@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mapAuthoringExample, mapDimensions, MAP_OPERATION_LIMIT, parseMapEdit, parseMapGenerate } from './map-authoring.js'
+import { mapAuthoringExample, mapDimensions, MAP_OPERATION_LIMIT, parseMapEdit, parseMapGenerate, suggestedMapMood } from './map-authoring.js'
 import { commandSelectionLimit } from '../budget/command-budget.js'
 import { splitNewTerrainJunctions } from '../geometry/terrain-junctions.js'
 import { indexEdges, withGeometryPairCounter } from '../geometry/edge-index.js'
@@ -17,6 +17,9 @@ import { appendWholePlantDefinitions } from '../../platform/browser/content/whol
 import { validateSceneSnapshot } from '../validation/snapshots.js'
 import { checkLandscapeAscents } from '../../application/workspace/landscape-map.js'
 import { VOLCANO_DEFAULTS } from './domains/volcano/contracts.js'
+import { rockPlateauRelief } from '../terrain-generation/rock-plateau.js'
+import { fitTerrainSketch } from '../terrain-generation/terrain-sketch.js'
+import { offsetTerrainGuide, riverGuideFromCorners } from '../terrain-generation/terrain-guide.js'
 
 const point = (x: number, y: number) => ({ x, y })
 const square = (x: number, y: number) => [point(x, y), point(x + 10, y), point(x + 10, y + 10), point(x, y + 10)]
@@ -31,6 +34,41 @@ function landscapeFixture(request: ReturnType<typeof parseMapGenerate>) {
 }
 
 describe('public map authoring contract', () => {
+  it('accepts river and woodland sketches in the ordinary recipe coordinate frame', () => {
+    const request = mapAuthoringExample('river')
+    expect(parseMapGenerate(request).recipe).toEqual({ kind: 'river', finish: 'canyon-detail-v1' })
+    const river = riverGuideFromCorners(point(16500, 4250), point(2000, 7800))
+    expect(river).toEqual({ widthMm: 3550, centerlineMm: [point(16500, 6025), point(2000, 6025)] })
+    const guide = { river, woodland: { boundaryMm: square(2000, 2250) } }
+    const parsed = parseMapGenerate({ ...request, recipe: { kind: 'river', guide } })
+    expect(parsed.recipe).toEqual({ kind: 'river', guide })
+    expect(mapDimensions(parsed)).toEqual({ widthMm: 24000, heightMm: 24000 })
+    expect(parseMapGenerate({ ...request, recipe: { kind: 'river', guide, finish: 'canyon-detail-v1' } }).recipe)
+      .toMatchObject({ guide, finish: 'canyon-detail-v1' })
+    expect(() => parseMapGenerate({ ...request, recipe: { kind: 'river', finish: 'unknown' } })).toThrow()
+    const bend = { centerlineMm: [point(3000, 4000), point(12000, 4000), point(12000, 9200)] }
+    expect(parseMapGenerate({ ...request, recipe: { kind: 'river', guide: { river: bend } } }).recipe).toMatchObject({ guide: { river: bend } })
+    expect(() => parseMapGenerate({ ...request, recipe: { kind: 'river', guide: offsetTerrainGuide(guide, point(9000, 0)) } })).toThrow(/整数毫米/)
+  })
+
+  it('fits exposed terrain sketches and keeps connected contour junctions exact', () => {
+    const sketch = [point(0, 3500), point(14000, 3500), point(14000, 7000), point(0, 7000)]
+    const outlined = fitTerrainSketch(sketch, [], 'bank')
+    expect(outlined.length).toBeGreaterThan(4)
+    expect(polygonInside(outlined, sketch)).toBe(true)
+    const shared = [point(14000, 4250), point(19000, 4250), point(19000, 6500), point(14000, 6500)]
+    expect(fitTerrainSketch(sketch, [shared], 'bank')).toEqual(sketch)
+  })
+
+  it('keeps existing requests neutral and opts into a default environment by subject', () => {
+    const request = mapAuthoringExample('interior-program')
+    expect(parseMapGenerate(request).mood).toBeUndefined()
+    expect(parseMapGenerate({ ...request, mood: 'auto' }).mood).toBe('auto')
+    expect(suggestedMapMood(parseMapGenerate(request).recipe)).toBe('warm-lit')
+    expect(parseMapEdit({ projectHash: '0'.repeat(64), floorId: 'main', operations: [{ kind: 'atmosphere', mood: 'damp' }] })
+      .operations).toEqual([{ kind: 'atmosphere', id: 'scene', mood: 'damp' }])
+  })
+
   it('shares volcanic defaults and admits requested sizes and independent entrance and breach before fitting', () => {
     const input = parseMapGenerate({ title: '火口', recipe: { kind: 'volcano' } })
     expect(input.recipe).toMatchObject({ kind: 'volcano', shape: VOLCANO_DEFAULTS.shape, entranceSide: VOLCANO_DEFAULTS.entranceSide,
@@ -54,6 +92,39 @@ describe('public map authoring contract', () => {
     expect(() => parseMapGenerate({ title: 'bank', operations })).toThrow()
     expect(() => parseMapEdit({ ...edit, operations })).toThrow()
     expect(() => parseMapGenerate({ title: 'bank', operations: [{ ...operations[0], priority: 10001 }] })).toThrow()
+  })
+
+  it('accepts an editable relief grid for land and rejects conflicting elevation inputs', () => {
+    const relief = { version: 1, columns: 3, rows: 2, offsetsMm: [0, 380, 0, 0, 260, -50] }
+    const terrain = { kind: 'terrain', id: 'bank', boundary: square(0, 0), elevationMm: 2200 }
+    const generate = (operation: unknown) => parseMapGenerate({ title: 'bank', operations: [operation] })
+    expect(generate({ ...terrain, relief }).operations[0]).toMatchObject({ ...terrain, relief })
+    expect(generate(terrain).operations[0]).not.toHaveProperty('relief')
+    expect(() => generate({ ...terrain, relief, water: 'rough' })).toThrow(/水面使用自身标高/)
+    expect(() => generate({ ...terrain, relief, crownMm: 700 })).toThrow(/请选择一种/)
+    expect(() => generate({ ...terrain, relief: { ...relief, offsetsMm: [0] } })).toThrow(/每个格点/)
+    expect(() => generate({ ...terrain, relief, form: 'flat' })).toThrow(/平顶地形/)
+  })
+
+  it('rounds rock shelves while holding a full-width route and elevation anchor', () => {
+    const outline = [point(0, 0), point(18000, 0), point(18000, 12000), point(0, 12000)]
+    const route = { a: point(8500, 2000), b: point(8500, 10000), radiusMm: 900 }
+    const anchor = { a: point(3200, 4600), b: point(3200, 4600), radiusMm: 0 }
+    const generate = (seed: string) => rockPlateauRelief(outline, 3600, seed, [route, anchor], captureExecutionBudget(taskBudgetProfile('standard')))!
+    const relief = generate('exposed ledge'), bounds = reliefBounds(outline)
+    expect(generate('exposed ledge')).toEqual(relief)
+    expect(generate('sheltered ledge').offsetsMm).not.toEqual(relief.offsetsMm)
+    expect(Math.max(...relief.offsetsMm)).toBeGreaterThan(350)
+    expect(Math.min(...relief.offsetsMm)).toBeLessThan(-100)
+    for (const y of [2000, 4500, 7250, 10000]) for (const x of [7600, 8500, 9400]) {
+      expect(sampleTerrainRelief(relief, bounds, point(x, y)).offsetMm).toBe(0)
+    }
+    expect(sampleTerrainRelief(relief, bounds, anchor.a).offsetMm).toBe(0)
+    const lower = rockPlateauRelief(outline, 3600, 'exposed ledge', [route, anchor], captureExecutionBudget(taskBudgetProfile('standard')),
+      undefined, p => p.x < 6000 ? 1200 : 3100)!
+    expect(sampleTerrainRelief(lower, bounds, point(0, 5400)).offsetMm).toBeLessThan(-1350)
+    expect(sampleTerrainRelief(lower, bounds, point(18000, 5400)).offsetMm).toBeGreaterThan(-650)
+    expect(sampleTerrainRelief(lower, bounds, anchor.a).offsetMm).toBe(0)
   })
 
   it('calibrates an image with two points and resolves one consistent fallback scale', () => {

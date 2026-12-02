@@ -1,4 +1,5 @@
 import type { ExecutionBudget } from '../budget/task-budget.js'
+import { naturalEdgeStyle } from '../visual/natural-edge-finish.js'
 import { connectionArcFrame } from '../geometry/connection-route.js'
 import { sampleAnchoredRoad } from '../geometry/automatic-road.js'
 import { landmarkRoutes, reachesLandmarkSide } from '../geometry/landmark-route.js'
@@ -811,6 +812,7 @@ export function shapeLandscape(scene: SceneDocument, floor: Floor, input: MapLan
     const rockReef = shapedReef && natural && row.cover === 'rock'
     const area = newArea(row.id, floorId, points, shapedReef ? Math.min(rockReef ? 350 : 170, elevation) : elevation,
       priority, { base: landscapePaint(scene, key === 'rockDry' && rockReef ? 'rockWet' : key, rockReef ? '#B6ADA4' : null), overlays: [] })
+    if (row.edgeFinish) area.edgeFinish = { base: naturalEdgeStyle(row.edgeFinish), local: {} }
     const box = reliefBounds(points), cell = Math.max(480, Math.max(box.width, box.height) / 96)
     const { heightAt: profile, correctionFields, preserveTerraces } = flat && !relevant.length
       ? { heightAt: () => area.groundElevationMm, correctionFields: 0, preserveTerraces: undefined }

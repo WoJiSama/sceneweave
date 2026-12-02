@@ -26,7 +26,7 @@ export const mapUsage = `Sceneweave map authoring
   node tools/harness/sceneweave.mjs map schema reference|generate|inspect|edit|catalog
   node tools/harness/sceneweave.mjs map reference --image ABS_IMAGE --input ABS_GUIDE_JSON --output NEW_ABS_DIR --allow map-authoring [--stage draft|complete] [--delivery receipt|copy] [--budget standard]
   node tools/harness/sceneweave.mjs map diagnose --input ABS_JSON --allow map-authoring [--budget standard] [--geometry full] [--output NEW_ABS_DIR]
-  node tools/harness/sceneweave.mjs map example [landscape-reference|landscape-ascent|landscape|interior|interior-program|forest|volcano|mixed|island|coast|layout]
+  node tools/harness/sceneweave.mjs map example [landscape-reference|landscape-ascent|landscape|interior|interior-program|exploration-sewer-brief|exploration-mine-brief|exploration-dungeon-brief|exploration|exploration-mine|forest|volcano|mixed|island|coast|river|layout]
   node tools/harness/sceneweave.mjs map catalog [--palette interior] [--kind props|materials] [--query TEXT] [--limit N] [--offset N]
   node tools/harness/sceneweave.mjs map generate --input ABS_JSON --output NEW_ABS_DIR --allow map-authoring [--stage draft|complete] [--delivery receipt|copy] [--budget standard]
   node tools/harness/sceneweave.mjs map inspect --project ABS_SCENEWEAVE --allow map-authoring [--floor ID] [--catalog props|materials] [--query TEXT] [--limit N] [--offset N]
@@ -498,8 +498,15 @@ export async function executeMap({ action, request: raw, image, project, candida
       ...(savedOblique ? { oblique: savedOblique.path } : {}),
       ...(savedDiagnostic ? { diagnostic: savedDiagnostic.path } : {}),
       ...(savedOverlay ? { overlay: savedOverlay.path } : {}), result: path.join(output, 'result.json') }
-    const blockingChecks = [...(record.routeChecks ?? []), ...(record.heightChecks ?? []), ...(record.ascentChecks ?? [])]
+    const design = record.exploration?.design
+    const blockingChecks = [...(record.routeChecks ?? []), ...(record.heightChecks ?? []), ...(record.ascentChecks ?? []), ...(record.exploration?.routes ?? []),
+      ...(design?.walkthroughs ?? []), ...(design?.gates ?? []), ...(design?.inaccessible ?? []), ...(design?.comparisons ?? [])]
       .filter(row => !row.ok && row.required !== false).map(row => ({ id: row.id, issues: row.issues ?? [], ...(!row.issues ? { riseMm: row.riseMm, minRiseMm: row.minRiseMm } : {}) }))
+    for (const area of record.exploration?.waters ?? []) {
+      if (!area.ok) blockingChecks.push({ id: area.id, issues: [{ code: 'EXPLORATION_WATER', message: '水域的标高或阻行检查失败。' }] })
+    }
+    if (record.exploration?.privateRoutesOk === false) blockingChecks.push({ id: 'host-only-route',
+      issues: [{ code: 'EXPLORATION_PRIVATE_ROUTE', message: '主持人通路的秘密入口或净宽检查失败。' }] })
     for (const issue of traced?.issues ?? []) if (issue.kind === 'design') blockingChecks.push({ id: issue.id, issues: [issue] })
     const fileLink = file => '<' + file.split(path.sep).join('/') + '>'
     const markdown = [...(paths.preview ? [`![地图正俯视](${fileLink(paths.preview)})`] : []),

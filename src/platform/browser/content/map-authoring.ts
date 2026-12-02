@@ -3,17 +3,19 @@ import { prepareDomainProject } from '../../../application/workspace/generation.
 import { prepareTerrainProject } from '../../../application/workspace/terrain.js'
 import { checkLandscapeAscents, landscapeLandmarks, LANDSCAPE_PAIR_ACCOUNTING, materializeLandscapeCandidate, shapeLandscapeCandidate } from '../../../application/workspace/landscape-map.js'
 import { checkMapHeights, checkMapRoutes, mapAssetCatalog, mapSceneSummary, prepareMapOperations } from '../../../application/workspace/map-authoring.js'
+import { prepareExplorationMap, reviewExploration } from '../../../application/workspace/exploration-map.js'
 import { fromVerifiedBundle, toBundle, type EditableProject } from '../../../application/workspace/project.js'
 import { defaultForestCampCoverages } from '../../../application/workspace/woodland-distribution.js'
-import { assertTaskBudget, BUDGET_DIMENSIONS, emptyBudgetUsage, measureTaskBudget, type BudgetUsage, type TaskBudgetProfile } from '../../../shared/budget/task-budget.js'
+import { accountBudgetExecution, assertTaskBudget, BUDGET_DIMENSIONS, captureGeometryPairBudget, emptyBudgetUsage, measureTaskBudget, type BudgetUsage, type TaskBudgetProfile } from '../../../shared/budget/task-budget.js'
 import { VOLCANO_DEFAULTS } from '../../../shared/generation/domains/volcano/contracts.js'
 import { reviewSavedVolcano } from '../../../shared/generation/domains/volcano/index.js'
 import { reviewSavedInterior } from '../../../shared/generation/domains/interior/review.js'
 import type { ProjectBundle } from '../../../shared/model/project.js'
-import { ERODED_COAST_VERSION } from '../../../shared/terrain-generation/generate.js'
+import { defaultTerrainAlgorithmVersion } from '../../../shared/terrain-generation/recipe-capabilities.js'
 import type { LandscapeRoadFailure, LandscapeWidthAttempt } from '../../../shared/terrain-generation/landscape-authoring.js'
-import { mapDimensions, parseMapEdit, parseMapGenerate, parseMapInspect, type MapGenerateRequest, type MapLandscapeRecipe, type MapOperation } from '../../../shared/generation/map-authoring.js'
+import { mapDimensions, parseMapEdit, parseMapGenerate, parseMapInspect, resolveMapGenerate, suggestedMapMood, type MapGenerateRequest, type MapLandscapeRecipe, type MapOperation } from '../../../shared/generation/map-authoring.js'
 import { polygonsOverlap, propFootprint, terrainPoints } from '../../../shared/geometry/geometry.js'
+import { withGeometryPairCounter } from '../../../shared/geometry/edge-index.js'
 import { roadEffectsPolygon } from '../../../shared/geometry/road-domain.js'
 import { publicTerrainView } from '../../../shared/geometry/visibility.js'
 import { PlayerCoverageError, projectScene } from '../../../shared/projection/projection.js'
@@ -28,7 +30,10 @@ import { runtime } from '../runtime.js'
 import { browserGenerationContent } from './generation-intent.js'
 import { createStarterProject } from './factories.js'
 import { createRefinedBlankProject } from './refined-blank.js'
-import { createCoastalAscentBlankProject, createForestCampBlankProject, createLandscapeBlankContent } from './shore-blank.js'
+import { createExplorationBlankProject } from './exploration-palette.js'
+import { createCoastalAscentBlankProject, createForestCampBlankProject, createInlandBlankProject, createLandscapeBlankContent } from './shore-blank.js'
+import { createRefinedInteriorDocument } from './refined-interior.js'
+import { REFINED_INTERIOR_ART, REFINED_INTERIOR_LICENSE } from '../../../shared/visual/interior-art.js'
 import { materializeVisualArtBatches } from './visual-art-project.js'
 
 const validation = browserProjectValidation
@@ -98,17 +103,37 @@ async function initialMap(input: MapGenerateRequest, profile: TaskBudgetProfile,
     const prepared = await landscapeGeometry(input, recipe, profile, draft, signal)
     return prepared.materialize(signal)
   }
+  if (recipe.kind === 'exploration') {
+    const base = await createExplorationBlankProject(recipe, options, signal)
+    return prepareExplorationMap(base, pickFloor(base.document), recipe, { runtime, validation: { ...validation, signal }, budget: profile })
+  }
   if (recipe.kind === 'layout') {
+    if (recipe.palette === 'landscape') {
+      const { scene, batches } = await createLandscapeBlankContent(options, signal)
+      const interior = createRefinedInteriorDocument()
+      const planks = interior.materials['refined-material-interior-material-planks']
+      const licenseRef = 'refined-planks-MIT'
+      scene.materials[planks.id] = { ...planks, licenseRef }
+      scene.assets[planks.textureAssetId] = { ...interior.assets[planks.textureAssetId], licenseRef }
+      const project = await materializeVisualArtBatches(scene, [...batches, {
+        artwork: REFINED_INTERIOR_ART.filter(art => art.key === 'interior-material-planks'), assetId: key => `refined-art-${key}`,
+        licenseText: REFINED_INTERIOR_LICENSE,
+      }], signal)
+      return { project, usage: emptyBudgetUsage() }
+    }
     const project = recipe.palette === 'coast' ? await createCoastalAscentBlankProject('coast', options)
       : recipe.palette === 'forest' ? await createForestCampBlankProject(options)
         : recipe.palette === 'interior' ? await createRefinedBlankProject('interior', options)
           : await createStarterProject(options)
     return { project, usage: emptyBudgetUsage() }
   }
-  if (recipe.kind === 'island' || recipe.kind === 'coast') {
-    const base = await createCoastalAscentBlankProject(recipe.kind, options)
+  if (recipe.kind === 'island' || recipe.kind === 'coast' || recipe.kind === 'river') {
+    const base = recipe.kind === 'river' ? await createInlandBlankProject(options, signal, recipe.finish, profile.profileId === 'small')
+      : await createCoastalAscentBlankProject(recipe.kind, options, signal)
     const candidate = await prepareTerrainProject(base, { sceneId: base.document.sceneId, widthMm, heightMm, seed: input.seed, kind: recipe.kind,
-      algorithmVersion: ERODED_COAST_VERSION, budgetProfileId: profile.profileId, quality: 'standard' }, { runtime, validation, budget: profile })
+      algorithmVersion: defaultTerrainAlgorithmVersion(recipe.kind), budgetProfileId: profile.profileId, quality: 'standard',
+      ...(recipe.kind === 'river' && recipe.guide ? { guide: recipe.guide } : {}),
+      ...(recipe.kind === 'river' && recipe.finish ? { finish: recipe.finish } : {}) }, { runtime, validation: { ...validation, signal }, budget: profile })
     return { project: candidate.project, usage: candidate.usage!, report: { skeleton: candidate.result.skeleton, activity: candidate.result.activity } }
   }
   const prepared = await prepareGenerationIntent(generationIntent(input), { runtime, content: browserGenerationContent, selectBudget: () => profile, signal })
@@ -137,8 +162,9 @@ function reviewed(document: SceneDocument, input: Pick<MapGenerateRequest, 'refe
     oblique: input.oblique ?? scene.hasTerrainHeightDifferences }
 }
 
-function reviewedGeneration(document: SceneDocument, floorId: string, request: MapGenerateRequest, enforce: boolean, roadFailures?: LandscapeRoadFailure[],
-  widthAttempts?: ReadonlyMap<string, LandscapeWidthAttempt[]>) {
+function reviewedGeneration(document: SceneDocument, floorId: string, request: MapGenerateRequest, enforce: boolean, {
+  roadFailures, widthAttempts, exploration,
+}: { roadFailures?: LandscapeRoadFailure[]; widthAttempts?: ReadonlyMap<string, LandscapeWidthAttempt[]>; exploration?: ReturnType<typeof reviewExploration> } = {}) {
   const roads = request.recipe.kind === 'landscape' ? request.recipe.routes.map(route => route.id) : []
   const floor = pickFloor(document, floorId)
   const review = reviewed(document, request, floorId, request.recipe.kind === 'landscape', roads, enforce, roadFailures)
@@ -149,16 +175,37 @@ function reviewedGeneration(document: SceneDocument, floorId: string, request: M
     if (failed) throw new OperationRejected('invalid_geometry', `${failed.label}复核失败：${failed.issues.map(issue => issue.message).join('；')}`)
     if (volcano.breach && !volcano.breach.ok) throw new OperationRejected('invalid_geometry', '保存工程的指定方向塌口未通过，须有贯通低口和两侧岩缘。')
   }
-  return { ...review, ...(volcano ? { volcanoShape: volcano.shape, routeChecks: [...review.routeChecks, ...volcano.routeChecks],
+  return { ...review, ...(exploration ? { exploration } : {}), ...(volcano ? { volcanoShape: volcano.shape, routeChecks: [...review.routeChecks, ...volcano.routeChecks],
     heightChecks: [...review.heightChecks, ...(volcano.breach ? [volcano.breach] : [])] } : {}),
     ascentChecks: checkLandscapeAscents(document, floor, request, enforce, widthAttempts), landmarks: landscapeLandmarks(document, floor, request) }
 }
 
+function reviewedExploration(project: EditableProject, floorId: string, request: MapGenerateRequest, enforce: boolean,
+  profile: TaskBudgetProfile, spentPairs: number, signal?: AbortSignal) {
+  const { recipe } = request
+  if (recipe.kind !== 'exploration') return { reviewPairs: 0 }
+  const { document, appearance } = project, floor = pickFloor(document, floorId)
+  const geometry = captureGeometryPairBudget(profile)
+  geometry.add(spentPairs)
+  const exploration = withGeometryPairCounter(count => {
+    signal?.throwIfAborted()
+    geometry.add(count)
+  }, () => {
+    const projection = recipe.design?.compare.some(row => row.by === 'exposure')
+      ? projectScene(document, 'player', appearance, { floorId }) : undefined
+    return reviewExploration(document, floor, recipe, enforce, projection, signal)
+  })
+  signal?.throwIfAborted()
+  return { exploration, reviewPairs: geometry.count() - spentPairs }
+}
+
 type GenerationReview = ReturnType<typeof reviewedGeneration>
-export function mapDiagnosticMarkers(result: Pick<GenerationReview, 'routeChecks' | 'heightChecks'> & Partial<Pick<GenerationReview, 'ascentChecks' | 'landmarks'>>) {
+export function mapDiagnosticMarkers(result: Pick<GenerationReview, 'routeChecks' | 'heightChecks'> & Partial<Pick<GenerationReview, 'ascentChecks' | 'landmarks' | 'exploration'>>) {
   const seen = new Set<string>()
   return [
-    ...[...result.routeChecks, ...(result.ascentChecks ?? [])].flatMap(check => check.ok ? [] : check.issues.flatMap(issue => issue.atMm
+    ...[...result.routeChecks, ...(result.ascentChecks ?? []), ...(result.exploration?.routes ?? []), ...(result.exploration?.design?.walkthroughs ?? []),
+      ...(result.exploration?.design?.gates ?? []), ...(result.exploration?.design?.inaccessible ?? []), ...(result.exploration?.design?.comparisons ?? [])]
+      .flatMap(check => check.ok ? [] : (check.issues ?? []).flatMap(issue => issue.atMm
       ? [{ id: check.id, atMm: issue.atMm, message: issue.message }] : [])),
     ...result.heightChecks.flatMap(check => check.ok || 'side' in check && check.riseMm === null ? [] : [{ id: check.id, atMm: check.highMm,
       message: `实际高差 ${check.riseMm ?? '未知'} mm，目标至少 ${check.minRiseMm} mm。` }]),
@@ -171,8 +218,9 @@ export function mapDiagnosticMarkers(result: Pick<GenerationReview, 'routeChecks
   }).slice(0, 12)
 }
 
-export function mapGeometryAcceptable(result: Pick<GenerationReview, 'routeChecks' | 'heightChecks' | 'ascentChecks'>) {
-  return [...result.routeChecks, ...result.heightChecks, ...result.ascentChecks].every(check => check.ok || 'required' in check && !check.required)
+export function mapGeometryAcceptable(result: Pick<GenerationReview, 'routeChecks' | 'heightChecks' | 'ascentChecks' | 'exploration'>) {
+  return (!result.exploration || result.exploration.ok)
+    && [...result.routeChecks, ...result.heightChecks, ...result.ascentChecks].every(check => check.ok || 'required' in check && !check.required)
 }
 
 export async function restyleMapCandidate(base: EditableProject, floorId: string, style: MapLandscapeRecipe['style'], profile: TaskBudgetProfile, signal?: AbortSignal) {
@@ -184,7 +232,7 @@ export async function restyleMapCandidate(base: EditableProject, floorId: string
 }
 
 export async function generateMapCandidate(raw: unknown, profile: TaskBudgetProfile, enforce = true, signal?: AbortSignal) {
-  const start = performance.now(), request = parseMapGenerate(raw)
+  const start = performance.now(), request = resolveMapGenerate(parseMapGenerate(raw))
   const initial = await initialMap(request, profile, !enforce, signal)
   return finishMapGeneration(initial, request, profile, start, enforce, signal)
 }
@@ -193,14 +241,19 @@ async function finishMapGeneration(initial: InitialMap, request: MapGenerateRequ
   const floor = pickFloor(initial.project.document)
   signal?.throwIfAborted()
   const preserveAspect = request.recipe.kind === 'landscape'
-  const composed = request.operations.length
-    ? await prepareMapOperations(initial.project, floor, request, { runtime, validation: { ...validation, signal }, budget: profile }, preserveAspect)
+  const mood = request.mood === 'auto' ? suggestedMapMood(request.recipe) : request.mood
+  const operations: MapOperation[] = mood ? [{ kind: 'atmosphere', id: 'scene', mood }, ...request.operations] : request.operations
+  const landscapeSeed = preserveAspect || request.recipe.kind === 'layout' && request.recipe.palette === 'landscape' ? request.seed : undefined
+  const composed = operations.length
+    ? await prepareMapOperations(initial.project, floor, { ...request, operations }, { runtime, validation: { ...validation, signal }, budget: profile, landscapeSeed }, preserveAspect)
     : { project: initial.project, usage: emptyBudgetUsage(), changes: [], geometryWork: undefined }
   signal?.throwIfAborted()
   const project = composed.project.document.title === request.title ? composed.project
     : { ...composed.project, document: { ...composed.project.document, title: request.title } }
-  const review = reviewedGeneration(project.document, floor.id, request, enforce, initial.roadFailures, initial.widthAttempts)
-  const usage = combinedUsage(profile, initial.usage, composed.usage, performance.now() - start)
+  const { exploration, reviewPairs } = reviewedExploration(project, floor.id, request, enforce, profile,
+    initial.usage.intersectionPairs + composed.usage.intersectionPairs, signal)
+  const review = reviewedGeneration(project.document, floor.id, request, enforce, { ...initial, exploration })
+  const usage = combinedUsage(profile, initial.usage, accountBudgetExecution({ ...composed.usage }, { intersectionPairs: reviewPairs }), performance.now() - start)
   return { project, usage, ...review, changes: composed.changes, recipe: request.recipe.kind,
     ...(composed.geometryWork ? { geometryWork: composed.geometryWork } : {}),
     // The recipe report describes the original automatic generation. The
@@ -212,10 +265,10 @@ async function finishMapGeneration(initial: InitialMap, request: MapGenerateRequ
 export async function prepareMapDiagnosis(raw: unknown, profile: TaskBudgetProfile, signal?: AbortSignal) {
   const start = performance.now(), request = parseMapGenerate(raw)
   const { recipe } = request
-  if (recipe.kind === 'landscape' && !request.operations.length) {
+  if (recipe.kind === 'landscape' && !request.operations.length && !request.mood) {
     const { scene, floor, candidate, materialize } = await landscapeGeometry(request, recipe, profile, true, signal)
     const { document } = candidate
-    const review = reviewedGeneration(document, floor.id, request, false, candidate.roadFailures, candidate.widthAttempts)
+    const review = reviewedGeneration(document, floor.id, request, false, candidate)
     const usage = assertTaskBudget(profile, measureTaskBudget(scene, document, undefined,
       { ...candidate.execution, intersectionPairs: candidate.execution.intersectionPairs + candidate.checkedPairs,
         activeExecutionMs: Math.ceil(performance.now() - start) }, LANDSCAPE_PAIR_ACCOUNTING))
@@ -238,9 +291,9 @@ export async function diagnoseMapCandidate(raw: unknown, profile: TaskBudgetProf
 
 export function mapDiagnosis(document: SceneDocument, review: GenerationReview, usage: BudgetUsage) {
   const floor = pickFloor(document, review.floorId), view = publicTerrainView(document)
-  const { scene, floorId, routeChecks, heightChecks, ascentChecks, landmarks, artStyle, oblique, volcanoShape } = review
+  const { scene, floorId, routeChecks, heightChecks, ascentChecks, landmarks, artStyle, oblique, volcanoShape, exploration } = review
   return { status: 'diagnosed' as const, ok: mapGeometryAcceptable(review), scene, floorId, routeChecks, heightChecks, ascentChecks, landmarks, artStyle, oblique, usage,
-    ...(volcanoShape ? { volcanoShape } : {}),
+    ...(volcanoShape ? { volcanoShape } : {}), ...(exploration ? { exploration } : {}),
     diagnosticMarkers: mapDiagnosticMarkers(review), geometry: { boundsMm: floor.boundsMm,
       land: Object.values(view.terrainAreas).filter(row => row.floorId === floor.id && !row.waterSurface)
         .map(row => ({ id: row.id, boundaryMm: terrainPoints(row) })),
@@ -298,16 +351,20 @@ export async function editMapCandidate(bytes: Uint8Array, raw: unknown, profile:
 }
 
 export function reviewSavedMap(bundle: ProjectBundle, action: 'generate' | 'edit', raw: unknown, floorId: string, profile: TaskBudgetProfile) {
+  const start = performance.now()
   const project = fromVerifiedBundle(bundle), { document } = project, floor = pickFloor(document, floorId)
   const usage = assertTaskBudget(profile, measureTaskBudget(document, document, { before: project, after: project }, {}, 'map-spatial-v2'))
   if (action === 'generate') {
-    const input = parseMapGenerate(raw)
+    const input = resolveMapGenerate(parseMapGenerate(raw))
     const interior = input.recipe.kind === 'interior' && input.recipe.program
       ? reviewSavedInterior(publicTerrainView(document), floor.id, input.seed, profile) : undefined
     if (interior && !interior.ok) throw new OperationRejected('invalid_geometry', `保存工程的室内需求未通过：${interior.issues.join('；')}`)
-    return { ...reviewedGeneration(document, floor.id, input, true),
+    const { exploration, reviewPairs } = reviewedExploration(project, floor.id, input, true, profile, usage.intersectionPairs)
+    return { ...reviewedGeneration(document, floor.id, input, true, { exploration }),
       ...(interior ? { interior } : {}),
-      usage, title: document.title, revision: document.revision }
+      usage: exploration ? assertTaskBudget(profile, accountBudgetExecution({ ...usage },
+        { intersectionPairs: reviewPairs, activeExecutionMs: Math.ceil(performance.now() - start) })) : usage,
+      title: document.title, revision: document.revision }
   }
   const input = parseMapEdit(raw)
   if (input.floorId !== floor.id) throw new Error('保存工程与编辑请求的楼层不符。')

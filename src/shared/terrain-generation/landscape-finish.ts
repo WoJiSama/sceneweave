@@ -55,8 +55,8 @@ export function landscapeCover(scene: SceneDocument, floor: Floor, area: Terrain
   const id = `landscape/cover/${zone.id}`
   const order = area.surfaceStyle?.overlays.find(row => row.id === id)?.renderOrder
     ?? Math.max(3, ...(area.surfaceStyle?.overlays.map(row => row.renderOrder) ?? [])) + 1
-  return { id, boundaryMm, paint: { ...landscapePaint(scene, material, tint), opacity: .9 },
-    blendWidthMm: Math.round(Math.min(850, Math.min(box.width, box.height) * .065)), renderOrder: order }
+  return { id, boundaryMm, paint: { ...landscapePaint(scene, material, zone.tint ?? tint), opacity: zone.opacity ?? .9 },
+    blendWidthMm: zone.blendMm ?? Math.round(Math.min(850, Math.min(box.width, box.height) * .065)), renderOrder: order }
 }
 
 function tracedCover(overlay: SurfaceOverlay, cover: MapCoverZone['cover'], floor: Floor, seed: string, meter: ExecutionBudget): SurfaceOverlay {

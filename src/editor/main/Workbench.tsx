@@ -241,6 +241,7 @@ const VolcanoGenerationPanel = lazyPanel(() => import('./VolcanoGenerationPanel'
 const MixedGenerationPanel = lazyPanel(() => import('./MixedGenerationPanel'), '林中建筑生成')
 const TerrainGenerationPanel = lazyPanel(() => import('./TerrainGenerationPanel'), '自然地形生成')
 const ReferenceMapPanel = lazyPanel(() => import('./ReferenceMapPanel'), '参考图地形')
+const ExplorationGenerationPanel = lazyPanel(() => import('./ExplorationGenerationPanel'), '探索场景生成')
 const TerrainCompositionPanel = lazyPanel(() => import('./TerrainCompositionPanel'), '多域地形生成')
 const RegionalPanel = lazyPanel(() => import('./RegionalPanel'), '区域地图')
 const GenerationExecutionSettings = lazyPanel(() => import('./GenerationExecutionSettings'), '生成执行设置')
@@ -305,6 +306,7 @@ const initialFormDrafts = () => Object.fromEntries(Object.keys(workspaceFormDraf
 const initialFormResets = () => Object.fromEntries(Object.keys(workspaceFormDraftLabels).map(key => [key, 0])) as Record<WorkspaceFormDraft, number>
 const generationTasks = [
   { id: 'interior', label: '室内布局', description: '房间、门与家具', size: [12000, 8000] },
+  { id: 'exploration', label: '探索场景', description: '洞道、跨水路线和秘密空间', size: [0, 0] },
   { id: 'forest', label: '森林与营地', description: '空地、路线与植被', size: [32000, 24000] },
   { id: 'volcano', label: '火山', description: '火口、高台与通路', size: [40000, 32000] },
   { id: 'mixed', label: '混合场景', description: '建筑与自然环境', size: [40000, 32000] },
@@ -588,7 +590,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const [terrainGuidePick, setTerrainGuidePick] = useState<{ mode: TerrainGuideTool; points: PointMm[]; cursor: PointMm | null }>()
   const generationFloor = completeProject?.document.mapMode === 'scene' ? completeProject.document.floors[activeFloorId] : undefined
   const generationTask = generationTasks.find(task => task.id === generationTab)!
-  const generationSize = generationFloor && generationTab !== 'regional' && generationTab !== 'reference'
+  const generationSize = generationFloor && generationTab !== 'regional' && generationTab !== 'reference' && generationTab !== 'exploration'
     ? generationBounds ?? (generationTab === 'natural' && emptyDrawingFloor && isTerrainGenerationSize(generationFloor.boundsMm)
       ? generationFloor.boundsMm : {
         ...generationFloor.boundsMm,
@@ -3027,6 +3029,12 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     </div>
     <div className="workspace-task-section" hidden={generationTab !== 'composition'}><DeferredPanel open={generationFormOpen && generationTab === 'composition'} name="多域地形生成"><TerrainCompositionPanel canvasSize={generationSize} busy={terrainBusy || busy || aiCritical} error={terrainError} disabled={!terrainPreview?.composition && !terrainBusy && !!workspaceTransitionReason(transient())} disabledReason={workspaceTransitionReason(transient())} candidate={terrainPreview?.composition?terrainPreview:null} onGenerate={generateComposition} onAdopt={adoptTerrain} onCancel={cancelTerrain} onExport={exportTerrain}/></DeferredPanel></div>
     <div className="workspace-task-section" hidden={generationTab !== 'regional'}><DeferredPanel open={generationFormOpen && generationTab === 'regional'} name="区域地图">{audience === 'gm' && <RegionalPanel key={panelKey + '-regional-' + regionalReset} document={completeProject?.document ?? null} busy={regionalBusy || busy} disabled={!!workspaceTransitionReason({ ...transient(), terrainPreview: domainOperations.summary().blocking || terrainBlocking(), busy: busy || domainOperations.summary().busy || terrainOperations.summary().busy || catalogBusy || aiCritical })} error={regionalError} candidate={regionalPreview} sourceComparison={regionalComparison} onPreviewCreate={input => previewRegional('create', input)} onPreviewEdit={input => previewRegional('edit', input)} onPreviewDrillDown={input => previewRegional('drillDown', input)} onCompareSource={compareRegional} onAdopt={adoptRegional} onCancel={cancelRegional} onDraftChange={setRegionalDraft}/>}</DeferredPanel></div>
+    <div className="workspace-task-section" hidden={generationTab !== 'exploration'}>
+      <DeferredPanel open={generationFormOpen && generationTab === 'exploration'} name="探索场景生成">
+        <ExplorationGenerationPanel active={generationFormOpen && generationTab === 'exploration'} disabled={toolDisabled([])}
+          onAdopt={project => { if (prepare(async () => project, '探索场景')) setGenerationDialogOpen(false) }}/>
+      </DeferredPanel>
+    </div>
     <div className="workspace-task-section" hidden={generationTab !== 'reference'}>
       <DeferredPanel open={generationFormOpen && generationTab === 'reference'} name="参考图地形">
         <ReferenceMapPanel active={generationFormOpen && generationTab === 'reference'} disabled={toolDisabled([])}

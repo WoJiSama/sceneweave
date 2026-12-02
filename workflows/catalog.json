@@ -3,7 +3,7 @@
   "workflows": [
     {
       "id": "sceneweave-map-authoring",
-      "version": 12,
+      "version": 21,
       "title": "通用助手制图",
       "summary": "从文字或参考图指定区域、地貌、路线或房间关系，生成真实地图，并在可编辑工程副本上局部调整。",
       "tags": ["地图", "通用助手", "生成", "编辑", "map", "authoring", "generate"],

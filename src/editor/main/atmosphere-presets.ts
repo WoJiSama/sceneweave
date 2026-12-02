@@ -8,6 +8,7 @@ import { canonicalJson } from '../../shared/validation/json'
 import { sha256Text } from '../../shared/validation/hash'
 import { visualBase } from '../../shared/visual/base'
 import { emptyVisualSystem, type VisualEnvironment, type VisualFilter, type VisualFog } from '../../shared/visual/types'
+import { mapMoodEnvironment } from '../../shared/generation/map-mood'
 
 export const ATMOSPHERE_PRESETS = [
   { id: 'neutral', name: '中性', description: '恢复中性全图环境，移除本预设的调色和薄雾。',
@@ -27,6 +28,12 @@ export const ATMOSPHERE_PRESETS = [
     environment: { ambientColor: '#7892BC', ambientOpacity: .28, exposure: .9, lightDirectionDeg: 315, contactShadowMm: 120, contactShadowOpacity: .19 },
     filter: { preset: 'moonlight', exposure: .96, saturation: .72, contrast: 1.04, vignette: .09, grain: 0 },
     fog: { color: '#AABBD5', opacity: .045, directionDeg: 315, scaleMm: 6000 } },
+  { id: 'warm-lit', name: '暖灯室内', description: '暖色环境，保留室内独立灯光及其冷暖差异。',
+    environment: mapMoodEnvironment('warm-lit'), filter: null, fog: null },
+  { id: 'damp', name: '冷湿地底', description: '压低色彩暖度，保留水岸和洞壁的接触阴影。',
+    environment: mapMoodEnvironment('damp'), filter: null, fog: null },
+  { id: 'abandoned', name: '废弃空间', description: '偏灰的环境与轻微暗部，保留单独设置的照明。',
+    environment: mapMoodEnvironment('abandoned'), filter: null, fog: null },
 ] as const satisfies readonly { id: string; name: string; description: string; environment: VisualEnvironment
   filter: Pick<VisualFilter, 'preset' | 'exposure' | 'saturation' | 'contrast' | 'vignette' | 'grain'> | null
   fog: Pick<VisualFog, 'color' | 'opacity' | 'directionDeg' | 'scaleMm'> | null }[]

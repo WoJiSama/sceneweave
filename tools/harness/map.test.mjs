@@ -157,6 +157,69 @@ function connect(workspace) {
   }
 }
 
+test('a secret excavation leaves the public oblique shadows and top image unchanged', { timeout: 120000 }, async t => {
+  const testWork = path.join(root, 'work')
+  await fs.mkdir(testWork, { recursive: true })
+  const workspace = await fs.mkdtemp(path.join(testWork, 'exploration-privacy-test-'))
+  t.after(async () => {
+    const checked = path.resolve(workspace)
+    assert.equal(path.dirname(checked), testWork)
+    assert.match(path.basename(checked), /^exploration-privacy-test-/)
+    await fs.rm(checked, { recursive: true, force: true })
+  })
+  const make = secretRoom => executeMap({ action: 'generate', stage: 'draft', deliveryMode: 'copy', workspace,
+    request: { title: '下水道玩家图保密', recipe: { kind: 'exploration-brief', setting: 'sewer', secretRoom } },
+    output: path.join(workspace, secretRoom ? 'hidden' : 'public') })
+  const withSecret = await make(true)
+  const withoutSecret = await make(false)
+  assert.deepEqual(withSecret.delivery.blockingChecks, [])
+  assert.equal(withSecret.artStyle, 'handDrawn')
+  assert(withSecret.paths.oblique && withoutSecret.paths.oblique)
+  for (const view of ['preview', 'oblique']) {
+    const images = await Promise.all([withSecret, withoutSecret].map(result => fs.readFile(result.paths[view])))
+    assert.equal(digest(images[0]), digest(images[1]), `Player ${view} pixels must remain independent of secret geometry`)
+  }
+})
+
+test('MCP plans and verifies an expanded dungeon with a single keyed route', { timeout: 150000 }, async t => {
+  const workspace = await fs.mkdtemp(path.join(tmpdir(), 'sceneweave-map-test-'))
+  const host = connect(workspace)
+  t.after(async () => {
+    try { await host.close() } finally {
+      const checked = path.resolve(workspace)
+      assert.equal(path.dirname(checked), path.resolve(tmpdir()))
+      assert.match(path.basename(checked), /^sceneweave-map-test-/)
+      await fs.rm(checked, { recursive: true, force: true })
+    }
+  })
+  await host.call('initialize', { protocolVersion: '2025-06-18' })
+  const { tools } = await host.call('tools/list')
+  assert(tools.find(row => row.name === 'sceneweave_map_example').inputSchema.properties.kind.enum.includes('exploration-dungeon-brief'))
+  const workflow = await host.tool('sceneweave_workflow', { action: 'read', workflowId: 'sceneweave-map-authoring' })
+  assert(workflow.workflow.version >= 18)
+  const example = await host.tool('sceneweave_map_example', { kind: 'exploration-dungeon-brief' })
+  const request = { ...example, widthMm: 32600, heightMm: 26000, recipe: { ...example.recipe, alternateRoute: false, secretRoom: true } }
+  const draft = await host.tool('sceneweave_map_generate', { request, stage: 'draft', output: 'dungeon' })
+  assert.deepEqual(draft.delivery.blockingChecks, [])
+  assert.equal(draft.artStyle, 'handDrawn')
+  assert.equal(draft.exploration.design.walkthroughs.at(-1).id, 'crypt-shortcut')
+  assert.equal(draft.exploration.design.gates[0].ok, true)
+  assert.equal(draft.exploration.privateRoutesOk, true)
+  const verified = await host.tool('sceneweave_map_verify', { candidate: 'dungeon', output: 'verified' })
+  assert.equal(verified.status, 'complete')
+  assert.equal(verified.diskVerification.changedPixels, 0)
+
+  const open = { ...example, recipe: { ...example.recipe, alternateRoute: false, keyedShortcut: false } }
+  const direct = await host.tool('sceneweave_map_diagnose', { request: open })
+  assert.equal(direct.ok, true)
+  assert.equal(direct.exploration.design.walkthroughs.at(-1).id, 'crypt-direct')
+  assert.deepEqual(direct.exploration.design.gates, [])
+  const mine = await host.tool('sceneweave_map_example', { kind: 'exploration-mine-brief' })
+  const hiddenMine = await host.tool('sceneweave_map_diagnose', { request: { ...mine, recipe: { ...mine.recipe, secretRoom: true } } })
+  assert.equal(hiddenMine.ok, true)
+  assert.equal(hiddenMine.exploration.privateRoutesOk, true)
+})
+
 test('MCP discovers fixed indoor assets and resolves precise openings against rooms in the same batch', { timeout: 150000 }, async t => {
   const workspace = await fs.mkdtemp(path.join(tmpdir(), 'sceneweave-map-test-'))
   const host = connect(workspace)
@@ -200,6 +263,9 @@ test('MCP discovers fixed indoor assets and resolves precise openings against ro
   assert.equal(edited.scene.objects.find(row => row.id === 'wide').widthMm, 2400)
   assert.deepEqual(edited.scene.objects.find(row => row.id === 'wide').presentation, { kind: 'frame' })
   assert.equal((await host.tool('sceneweave_map_inspect', { project: edited.relativeProject, request: { query: 'work-label' } })).objects[0].name, '工坊')
+  const lit = await host.tool('sceneweave_map_edit', { project: edited.relativeProject, output: 'warm-lit', stage: 'draft',
+    request: { projectHash: edited.projectHash, floorId: edited.floorId, operations: [{ kind: 'atmosphere', mood: 'warm-lit' }] } })
+  assert.deepEqual(lit.changes, [{ id: 'scene', kind: 'environment', status: 'updated' }])
 })
 
 test('CLI and MCP deliver real candidates, preserve a dense contour, and revise only the exact input', { timeout: 540000 }, async t => {

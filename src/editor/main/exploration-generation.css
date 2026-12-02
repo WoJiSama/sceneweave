@@ -1,0 +1,14 @@
+.exploration-generation { display: grid; gap: .8rem; }
+.exploration-generation fieldset { display: grid; gap: .6rem; padding: 0; margin: 0; min-width: 0; border: 0; }
+.exploration-generation fieldset > button { justify-self: start; }
+.exploration-generation h3, .exploration-generation p { margin: 0; }
+.exploration-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.exploration-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .55rem; padding-block: .5rem; }
+.exploration-fields label { display: grid; gap: .25rem; font-size: .85rem; }
+.exploration-fields input, .exploration-fields select { box-sizing: border-box; width: 100%; min-width: 0; }
+.exploration-plan { display: grid; gap: .55rem; }
+.exploration-plan > button { justify-self: start; }
+.exploration-generation ul { margin-block: .35rem; padding-inline-start: 1.25rem; }
+.exploration-generation li + li { margin-top: .28rem; }
+.exploration-preview { display: grid; gap: .6rem; }
+.exploration-preview img { display: block; width: 100%; height: auto; max-height: 72vh; object-fit: contain; }

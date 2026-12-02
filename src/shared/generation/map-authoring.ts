@@ -2,10 +2,20 @@ import { z } from 'zod'
 import { programmedInteriorLayoutParametersSchema } from './domains/interior/contracts.js'
 import { VOLCANO_DEFAULTS, volcanoBreachSchema, volcanoPercentSchema, volcanoShapeSchema, volcanoSideSchema, volcanoWidthSchema } from './domains/volcano/contracts.js'
 import { AUTOMATIC_ROAD_MAX_FIXED_POINTS, ROAD_LANDING_MIN_MM, ROAD_LANDING_MAX_MM } from '../geometry/road-surface.js'
+import { terrainReliefSchema } from '../geometry/terrain-relief.js'
 import { commandSelectionLimit } from '../budget/command-budget.js'
 import { doorPresentationSchema } from '../model/door-presentation.js'
 import { ART_STYLE_PRESETS } from '../visual/art-style.js'
 import { captureJson } from '../validation/json.js'
+import { explorationAtmosphere, explorationBriefSchema, explorationMood, explorationRecipeSchema } from './exploration.js'
+import { explorationBriefSize, resolveExplorationBrief } from './exploration-brief.js'
+import { mineExploration, sewerExploration } from './exploration-examples.js'
+import { mapMoodSchema, type MapMood } from './map-mood.js'
+import { naturalEdgeFieldSchema, naturalEdgePatchSchema, naturalEdgeStyleInputSchema } from '../visual/natural-edge-finish.js'
+import { waterSurfaceSchema } from '../ocean/contracts.js'
+import { color } from '../validation/primitives.js'
+import { CANYON_DETAIL_FINISH, isTerrainGenerationSize } from '../terrain-generation/recipe-capabilities.js'
+import { terrainGuideFits, terrainGuideSchema, terrainRiverGuideFollowsFlow } from '../terrain-generation/terrain-guide.js'
 
 export const MAP_AUTHORING_WORKFLOW = 'sceneweave-map-authoring'
 
@@ -31,7 +41,8 @@ const localRegion = z.union([
 ])
 const coverKind = z.enum(['grass', 'sand', 'rock'])
 const artStyle = z.enum(['original', ...ART_STYLE_PRESETS])
-const coverZone = z.object({ id, areaId: id, region: localRegion, cover: coverKind })
+const coverZone = z.object({ id, areaId: id, region: localRegion, cover: coverKind,
+  opacity: z.number().min(0).max(1).optional(), tint: color.optional(), blendMm: integer.min(0).max(2000).optional() })
 const sceneryZone = z.object({ id, areaId: id, region: localRegion,
   palette: z.enum(['woodland', 'scrub', 'stone']).default('woodland'), density: z.number().min(0).max(1).default(.86),
   pattern: z.enum(['meadow', 'grove']).optional() }).strict()
@@ -40,7 +51,8 @@ const routeAnchor = z.object({ at: point, elevationMm: integer.optional(),
 const land = z.object({ id, boundary: ring.optional(), at: point.optional(), radius: radius.optional(),
   form: z.enum(['natural', 'flat', 'reef']).default('natural'), shore: z.enum(['natural', 'hard', 'none']).default('natural'),
   outline: z.enum(['exact', 'smooth', 'traced']).default('exact'),
-  cover: z.enum(['natural', 'grass', 'sand', 'rock']).default('natural'), elevationMm: integer.min(-30000).max(30000).optional() }).strict()
+  cover: z.enum(['natural', 'grass', 'sand', 'rock']).default('natural'), elevationMm: integer.min(-30000).max(30000).optional(),
+  edgeFinish: naturalEdgeStyleInputSchema.optional() }).strict()
   .refine(row => row.boundary ? !row.at && !row.radius : !!row.at && !!row.radius, '给出轮廓，或同时给出中心和半径。')
 export const MAP_STRUCTURE_POINTS = 48
 export const MAP_SHALLOW_POINTS = 128
@@ -123,7 +135,9 @@ export const mapReferenceSchema = z.object({
 const interior = programmedInteriorLayoutParametersSchema.shape
 const recipeSchema = z.discriminatedUnion('kind', [
   landscapeRecipe,
-  z.object({ kind: z.literal('layout'), palette: z.enum(['starter', 'interior', 'coast', 'forest']).default('starter') }).strict(),
+  explorationRecipeSchema,
+  explorationBriefSchema,
+  z.object({ kind: z.literal('layout'), palette: z.enum(['starter', 'interior', 'coast', 'forest', 'landscape']).default('starter') }).strict(),
   z.object({ kind: z.literal('interior'), rooms: z.array(z.object({ id, purpose: label,
     minAreaM2: z.number().positive().max(10000).default(9), maxAreaM2: z.number().positive().max(10000).optional(), minClearSideMm: width.default(1800) }).strict()).min(1).max(24),
   relations: interior.relations.default([]), entranceRoom: id.optional(), furniture: z.boolean().default(true),
@@ -145,17 +159,29 @@ const recipeSchema = z.discriminatedUnion('kind', [
     purpose: label.default('休息室'), roomCount: z.number().int().min(1).max(4).default(2), furniture: z.boolean().default(true),
     vegetationMultiplier: z.number().min(0).max(2).default(1) }).strict(),
   z.object({ kind: z.enum(['island', 'coast']) }).strict(),
+  z.object({ kind: z.literal('river'), guide: terrainGuideSchema.optional(), finish: z.literal(CANYON_DETAIL_FINISH).optional() }).strict(),
 ])
 
 const operationSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('terrain'), id, boundary: ring, elevationMm: integer.default(0),
-    priority: z.number().int().min(-10000).max(10000).default(1), blocksMovement: z.boolean().default(false), ...placement }).strict(),
+    priority: z.number().int().min(-10000).max(10000).default(1), blocksMovement: z.boolean().default(false), ...placement,
+    tint: color.optional(), blendMm: integer.min(0).max(10000).optional(), crownMm: integer.min(100).max(3000).optional(),
+    relief: terrainReliefSchema.optional(), form: z.enum(['natural', 'flat']).optional(), outline: z.enum(['natural', 'exact']).optional(),
+    water: z.union([z.enum(['calm', 'shallow', 'rough']), waterSurfaceSchema]).optional(),
+    edgeFinish: naturalEdgeStyleInputSchema.optional() }).strict()
+    .refine(row => !row.water || (row.crownMm === undefined && !row.relief), '水面使用自身标高。起伏请设在陆地。')
+    .refine(row => row.form !== 'flat' || (row.crownMm === undefined && !row.relief), '平顶地形不接受冠高或高程网格。')
+    .refine(row => row.crownMm === undefined || !row.relief, '自动冠高和自定高程网格请选择一种。'),
   z.object({ kind: z.literal('room'), id, boundary: ring.max(256), purpose: label,
     thicknessMm: width.max(2000).default(180), support: ground.optional(), ...placement }).strict(),
   z.object({ kind: z.literal('path'), id, points: line, widthMm: width.default(1200),
-    supports: z.array(support).min(1).max(16).optional(), ...placement }).strict(),
+    supports: z.array(support).min(1).max(16).optional(), tint: color.optional(), blendMm: integer.min(0).max(10000).optional(), ...placement }).strict()
+    .refine(row => !!row.material || row.tint === undefined, '调整道路配色前请选择固定材质。'),
   z.object({ kind: z.literal('connection'), id, style: z.enum(['stairs', 'ramp']).default('stairs'), from: end, to: end,
-    widthMm: width.default(1200), layerId: id.optional() }).strict(),
+    widthMm: width.default(1200), layerId: id.optional(), material: id.optional(), tint: color.optional(), naturalRock: z.literal(true).optional() }).strict()
+    .refine(value => !value.naturalRock || value.style === 'stairs', '岩阶画法用于台阶。'),
+  z.object({ kind: z.literal('bridge'), id, points: line, widthMm: width.default(1550), elevationMm: integer, layerId: id.optional(),
+    rails: z.boolean().default(false), finish: z.enum(['timber', 'steel']).default('timber'), material: id.optional() }).strict(),
   z.object({ kind: z.literal('prop'), id, definitionId: id, at: point, support: support.optional(),
     rotationDeg: z.number().min(0).lt(360).default(0), layerId: id.optional() }).strict(),
   z.object({ kind: z.literal('opening'), id, wallId: targetId, fromVertexId: targetId, offsetMm: integer.nonnegative(),
@@ -170,10 +196,17 @@ const operationSchema = z.discriminatedUnion('kind', [
     .refine(value => value.boundary !== undefined || value.elevationMm !== undefined, '提供轮廓或高程'),
   z.object({ kind: z.literal('terrain-shape'), id, at: point, radiusMm: integer.min(350).max(15000),
     deltaMm: integer.min(-6000).max(6000) }).strict(),
+  z.object({ kind: z.literal('terrain-edge-finish'), id: targetId, edit: z.discriminatedUnion('scope', [
+    z.object({ scope: z.literal('outline'), style: naturalEdgeStyleInputSchema.nullable().optional(), patch: naturalEdgePatchSchema.optional() }).strict()
+      .refine(row => (row.style !== undefined) !== (row.patch !== undefined), '请提供完整大样或要调整的字段。'),
+    z.object({ scope: z.literal('span'), from: point, through: point.optional(), patch: naturalEdgePatchSchema.optional(),
+      reset: z.array(naturalEdgeFieldSchema).min(1).max(Object.keys(naturalEdgePatchSchema.shape).length).optional() }).strict(),
+  ]) }).strict(),
   z.object({ kind: z.literal('scenery-density'), id: targetId, density: z.number().min(0).max(1) }).strict(),
   sceneryZone.extend({ kind: z.literal('scenery-zone') }),
   coverZone.extend({ kind: z.literal('cover-zone') }).strict(),
   z.object({ kind: z.literal('art-style'), id: z.literal('scene').default('scene'), style: artStyle }).strict(),
+  z.object({ kind: z.literal('atmosphere'), id: z.literal('scene').default('scene'), mood: mapMoodSchema }).strict(),
   z.object({ kind: z.literal('path-update'), id, points: line.optional(), widthMm: width.optional(), around: around.optional() }).strict()
     .refine(value => value.points !== undefined || value.widthMm !== undefined || value.around !== undefined, '提供路线、宽度或绕行方向。')
     .refine(value => !value.around || !value.points || value.points.length === 2, { path: ['points'], message: '按方向绕行时，省略 points 沿用起终点，或只提供两个新端点。' }),
@@ -199,7 +232,7 @@ export const MAP_OPERATION_LIMIT = commandSelectionLimit()
 export const mapGenerateSchema = z.object({
   title: label, widthMm: dimension.optional(), heightMm: dimension.optional(), referenceScale: referenceScale.optional(),
   seed: label.default('sceneweave'), recipe: recipeSchema.default({ kind: 'layout', palette: 'starter' }),
-  operations: z.array(operationSchema).max(MAP_OPERATION_LIMIT).default([]), ...shared,
+  operations: z.array(operationSchema).max(MAP_OPERATION_LIMIT).default([]), mood: z.union([z.literal('auto'), mapMoodSchema]).optional(), ...shared,
 }).strict().superRefine((request, context) => {
   const { recipe, referenceScale, referenceSizePx } = request
   const issue = (path: string, message: string) => context.addIssue({ code: 'custom', path: [path], message })
@@ -220,8 +253,28 @@ export const mapGenerateSchema = z.object({
   if ((recipe.kind === 'island' || recipe.kind === 'coast') && (widthMm < 24000 || heightMm < 18000 || heightMm > 90000 || widthMm < heightMm || widthMm > heightMm * 1.8)) {
     context.addIssue({ code: 'custom', path: ['recipe'], message: '岩岛和海岸配方需要至少 24×18 米、宽高比 1–1.8，高度最多 90 米。' })
   }
+  if (recipe.kind === 'river') {
+    const size = { width: widthMm, height: heightMm }
+    if (!isTerrainGenerationSize(size)) issue('recipe', '河谷配方的范围须为 24–120 米宽、18–90 米高，宽高比 1–1.8。')
+    if (recipe.guide && (referenceSizePx || !terrainGuideFits(recipe.guide, size))) {
+      issue('recipe', '河道及林地草图使用生成范围内的整数毫米坐标。')
+    }
+    if (recipe.guide?.river && !terrainRiverGuideFollowsFlow(recipe.guide.river.centerlineMm, size)) {
+      issue('recipe', '河流草图须按主要流向排列，上下游间距至少为画布该方向的 15%。')
+    }
+  }
   if (recipe.kind === 'layout' && !request.operations.length) {
     context.addIssue({ code: 'custom', path: ['operations'], message: '自由构图至少需要一项操作。' })
+  }
+  if (recipe.kind === 'exploration' || recipe.kind === 'exploration-brief') {
+    if (referenceSizePx) issue('referenceSizePx', '探索场景使用整数毫米，不使用参考图像素。')
+    if (request.mood !== undefined) issue('mood', '探索场景请使用 recipe.mood，墨线和照明会各自适配。')
+    if (recipe.kind === 'exploration-brief') {
+      const minimum = explorationBriefSize(recipe.setting)
+      if (widthMm < minimum.widthMm || heightMm < minimum.heightMm) {
+        issue('recipe', `该题材需要至少 ${minimum.widthMm / 1000} × ${minimum.heightMm / 1000} 米来保留现有通路与落脚区。更小的地图可用坐标配方调整布局。`)
+      }
+    }
   }
   if (recipe.kind === 'interior' && recipe.rooms.some(room => room.maxAreaM2 !== undefined && room.maxAreaM2 < room.minAreaM2)) {
     issue('recipe', '房间最大净面积须大于或等于最小净面积。')
@@ -259,13 +312,34 @@ export type MapInspectRequest = z.infer<typeof mapInspectSchema>
 export type MapOperation = z.infer<typeof operationSchema>
 export type MapRouteCheck = MapGenerateRequest['checks'][number]
 export const parseMapGenerate = (input: unknown) => mapGenerateSchema.parse(captureJson(input))
+export function resolveMapGenerate(input: MapGenerateRequest): MapGenerateRequest {
+  const { recipe } = input
+  if (recipe.kind !== 'exploration-brief') return input
+  const dimensions = mapDimensions(input)
+  return { ...input, ...dimensions, recipe: resolveExplorationBrief(recipe, dimensions) }
+}
 export const parseMapEdit = (input: unknown) => mapEditSchema.parse(captureJson(input))
 export const parseMapInspect = (input: unknown) => mapInspectSchema.parse(captureJson(input))
 export const parseMapReference = (input: unknown) => mapReferenceSchema.parse(captureJson(input))
 
+export function suggestedMapMood(recipe: MapGenerateRequest['recipe']): MapMood {
+  switch (recipe.kind) {
+    case 'interior': return 'warm-lit'
+    case 'exploration': return explorationAtmosphere[explorationMood(recipe)]
+    case 'layout': return recipe.palette === 'interior' ? 'warm-lit' : recipe.palette === 'starter' ? 'neutral' : 'daylight'
+    case 'forest': case 'coast': case 'island': case 'river': return 'daylight'
+    default: return 'overcast'
+  }
+}
+
 export function mapDimensions(request: Pick<MapGenerateRequest, 'recipe' | 'widthMm' | 'heightMm' | 'referenceScale' | 'referenceSizePx'>) {
   const { widthMm, heightMm, recipe, referenceSizePx, referenceScale } = request
+  if (recipe.kind === 'exploration-brief') {
+    const defaults = explorationBriefSize(recipe.setting)
+    return { widthMm: widthMm ?? defaults.widthMm, heightMm: heightMm ?? defaults.heightMm }
+  }
   if (recipe.kind === 'volcano') return { widthMm: widthMm ?? VOLCANO_DEFAULTS.widthMm, heightMm: heightMm ?? VOLCANO_DEFAULTS.heightMm }
+  if (recipe.kind === 'river') return { widthMm: widthMm ?? 24000, heightMm: heightMm ?? 24000 }
   if (recipe.kind !== 'landscape') return { widthMm: widthMm ?? 40000, heightMm: heightMm ?? 32000 }
   if (!referenceSizePx) return { widthMm: widthMm ?? 64000, heightMm: heightMm ?? 48000 }
   const { width, height } = referenceSizePx
@@ -279,6 +353,11 @@ export function mapDimensions(request: Pick<MapGenerateRequest, 'recipe' | 'widt
 }
 
 const examples = {
+  exploration: sewerExploration,
+  'exploration-mine': mineExploration,
+  'exploration-sewer-brief': { title: '灰渠城下水道 · 北闸与沉砂室', recipe: { kind: 'exploration-brief', setting: 'sewer', secretRoom: true } },
+  'exploration-mine-brief': { title: '断锤矿井 · 采掘与转运', recipe: { kind: 'exploration-brief', setting: 'mine' } },
+  'exploration-dungeon-brief': { title: '旧礼堂地城', recipe: { kind: 'exploration-brief', setting: 'dungeon' } },
   'landscape-ascent': { title: '河岸瞭望坡', widthMm: 58000, heightMm: 42000, oblique: true,
     recipe: { kind: 'landscape', finish: 'natural', land: [
       { id: 'slope', at: { x: 500, y: 500 }, radius: { x: 490, y: 460 } },
@@ -332,6 +411,7 @@ const examples = {
   mixed: { title: '林中哨站', recipe: { kind: 'mixed' } },
   island: { title: '潮环岩岛', recipe: { kind: 'island' } },
   coast: { title: '海崖小径', recipe: { kind: 'coast' } },
+  river: { title: '溪谷木桥', seed: 'terrain-v1-0', recipe: { kind: 'river', finish: CANYON_DETAIL_FINISH }, oblique: true },
   layout: { title: '浅湾瞭望站', widthMm: 28000, heightMm: 20000, recipe: { kind: 'layout', palette: 'coast' }, oblique: true,
     referenceSizePx: { width: 280, height: 200 },
     operations: [
@@ -357,6 +437,8 @@ export function mapAuthoringCapabilities() {
     commands: {
       example: 'node tools/harness/sceneweave.mjs map example landscape',
       interiorExample: 'node tools/harness/sceneweave.mjs map example interior-program',
+      explorationExample: 'node tools/harness/sceneweave.mjs map example exploration',
+      explorationBrief: 'node tools/harness/sceneweave.mjs map example exploration-sewer-brief',
       catalog: 'node tools/harness/sceneweave.mjs map catalog --palette interior --kind props',
       referenceExample: 'node tools/harness/sceneweave.mjs map example landscape-reference',
       reference: 'node tools/harness/sceneweave.mjs map reference --image ABS_IMAGE --input ABS_GUIDE_JSON --output NEW_ABS_DIR --allow map-authoring',
@@ -381,6 +463,6 @@ export function mapAuthoringCapabilities() {
     delivery: { project: 'map.sceneweave', top: 'paths.preview', oblique: 'paths.oblique (on request or visible terrain height differences)', result: 'result.json',
       diagnostic: 'paths.diagnostic (locatable findings)', verify: '默认复用已有产物，仅保存回执；--delivery copy 生成独立交付。storage 报告各类字节。',
       draft: '已保存工程和真实预览，可局部编辑；满意后用 verify 核对同一份文件。', complete: '独立浏览器重新导入，实际通行与所有交付视图通过。' },
-    scope: '从原图和背景取样点提取可编辑轮廓，在叠图上复核。用少量地貌和通行意图出首图。ascent 从低处区域接至高处地标，around 指定绕行方向。室内用 program 表达外门与内门、走廊连接、服务台和桌椅组。精确布局可用 opening-at 按实际墙面中心附着门窗。编辑作用于精确工程副本的指定楼层。',
+    scope: '从原图和背景取样点提取可编辑轮廓，在叠图上复核。用少量地貌和通行意图出首图。ascent 从低处区域接至高处地标，around 指定绕行方向。室内用 program 表达外门与内门、走廊连接、服务台和桌椅组。探索场景用 spaces、passages 及 recipe.mood；其他配方可用 mood:auto 或明确环境。精确布局可用 opening-at 附着门窗。编辑作用于精确工程副本的指定楼层。',
   }
 }

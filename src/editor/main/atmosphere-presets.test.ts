@@ -54,7 +54,7 @@ describe('finite atmosphere recipes through existing visual transactions', () =>
       scene = applyCommands(scene, commands, context)
       expect(validateSceneDocument(scene).ok).toBe(true)
       expect(currentAtmospherePreset(scene)).toBe(preset.id)
-      expect(Object.keys(visualBase(scene)!.filters)).toEqual([ATMOSPHERE_EFFECT_IDS.filter])
+      expect(Object.keys(visualBase(scene)!.filters)).toEqual(preset.filter ? [ATMOSPHERE_EFFECT_IDS.filter] : [])
       expect(Object.keys(visualBase(scene)!.fogs)).toEqual(preset.fog ? [ATMOSPHERE_EFFECT_IDS.fog] : [])
       expect(atmospherePresetCommands(scene, 'layer', preset.id)).toEqual([])
       expect(scene.floors).toEqual(before.floors)
@@ -148,7 +148,8 @@ describe('finite atmosphere recipes through existing visual transactions', () =>
   it('preserves all five legacy command goldens from the previous frozen source',()=>{
     // work/detail-queue-20261110/verified-input/.../atmosphere-presets.ts
     // original source SHA256 ce3c4b961f8ad730803be50996771aa51e2ffa32f85896ac33bf97ef081141df.
-    expect(ATMOSPHERE_PRESETS.map(preset=>sha256Text(canonicalJson(atmospherePresetCommands(fixture(),'layer',preset.id))))).toEqual([
+    const legacyIds = ['neutral', 'daylight', 'overcast', 'dusk', 'moonlit'] as const
+    expect(legacyIds.map(id => sha256Text(canonicalJson(atmospherePresetCommands(fixture(), 'layer', id))))).toEqual([
       '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
       'f9c6ac7b0aaed6c750c672acb1a3faf7cb770352fb88eae0e37c56f713defc51',
       'b529475b6454e50d973699b5aa4c7dd54d3cd612c52f72644fbdbf2edb3087e5',

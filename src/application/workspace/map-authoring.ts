@@ -2,16 +2,20 @@ import type { MapGenerateRequest, MapInspectRequest, MapOperation } from '../../
 import type { CompositionCommand } from '../../shared/model/appearance.js'
 import type { BoundsMm, Floor, PointMm, SceneDocument, SurfaceRef } from '../../shared/model/scene.js'
 import { DECORATION_COLLECTIONS, LAYER_ENTITY_COLLECTIONS, SURFACE_RULE_COLLECTIONS } from '../../shared/model/scene.js'
+import { isFloorSizedCanvasGround } from '../../shared/model/canvas-ground.js'
 import { createPublicVisibility, publicTerrainView } from '../../shared/geometry/visibility.js'
-import { roomPoints, terrainPoints } from '../../shared/geometry/geometry.js'
-import { createReliefBrush } from '../../shared/geometry/terrain-relief-edit.js'
+import { pointInPolygon, roomPoints, terrainPoints } from '../../shared/geometry/geometry.js'
+import { createReliefBrush, mountainRelief } from '../../shared/geometry/terrain-relief-edit.js'
 import { createAutomaticRoadPlanner } from '../../shared/geometry/automatic-road.js'
 import { landmarkRoutes } from '../../shared/geometry/landmark-route.js'
 import { createRoadGround } from '../../shared/geometry/road-domain.js'
-import { reliefBounds } from '../../shared/geometry/terrain-relief.js'
+import { reliefBounds, sampleTerrainRelief } from '../../shared/geometry/terrain-relief.js'
+import { isTrailMaterial, trailEdgeBlendMm } from '../../shared/geometry/trail-appearance.js'
+import { rockPlateauRelief, type ReliefClearance } from '../../shared/terrain-generation/rock-plateau.js'
+import { fitTerrainSketch } from '../../shared/terrain-generation/terrain-sketch.js'
 import { createSupportQuery } from '../../shared/geometry/support-sample.js'
 import { AUTOMATIC_ROAD_MAX_FIXED_POINTS, AUTOMATIC_ROAD_VERSION } from '../../shared/geometry/road-surface.js'
-import { connectionArcFrame } from '../../shared/geometry/connection-route.js'
+import { connectionArcFrame, straightRockStairRoute } from '../../shared/geometry/connection-route.js'
 import { withGeometryPairCounter } from '../../shared/geometry/edge-index.js'
 import { splitNewTerrainJunctions } from '../../shared/geometry/terrain-junctions.js'
 import { checkGradedRoadOnValidScene, checkRouteOnValidScene } from '../../shared/geometry/terrain-travel.js'
@@ -20,8 +24,13 @@ import { roomOwnsWall } from '../../shared/commands/building.js'
 import { wideDoorPresentation } from '../../shared/model/door-presentation.js'
 import { projectScene, PlayerCoverageError } from '../../shared/projection/projection.js'
 import { SHORE_MATERIAL_IDS } from '../../shared/visual/shore-art.js'
+import { edgeSegmentRange, naturalEdgeStyle, nearestTerrainSegment, terrainEdgeAppearanceCommands } from '../../shared/visual/natural-edge-finish.js'
+import { WATER_PRESETS } from '../../shared/ocean/contracts.js'
+import { defaultMaterialPaint } from '../../shared/appearance/surface-paint.js'
 import { newMapArtStyle, upgradeSceneArtStyle } from '../../shared/visual/art-style.js'
+import { mapMoodEnvironment } from '../../shared/generation/map-mood.js'
 import { visualBase } from '../../shared/visual/base.js'
+import { signedVisualArea } from '../../shared/visual/geometry.js'
 import { canonicalJson } from '../../shared/validation/json.js'
 import { OperationRejected } from '../../shared/validation/operation-rejection.js'
 import { assertTaskBudget, captureExecutionBudget, captureGeometryPairBudget, measureDocumentBudget, measureTaskBudget, type ExecutionBudget, type TaskBudgetProfile } from '../../shared/budget/task-budget.js'
@@ -65,8 +74,10 @@ const shoreMaterials = {
   'sand-wet': SHORE_MATERIAL_IDS.sandWet,
 }
 
-function compileMapOperations(scene: SceneDocument, floor: Floor, input: Pick<MapGenerateRequest, 'operations' | 'referenceSizePx' | 'checks'>,
-  runtime: PrepareOptions['runtime'], preserveAspect: boolean, meter: ExecutionBudget) {
+type MapOperations = Pick<MapGenerateRequest, 'operations' | 'referenceSizePx' | 'checks' | 'heightChecks'>
+
+function compileMapOperations(scene: SceneDocument, floor: Floor, input: MapOperations,
+  runtime: PrepareOptions['runtime'], preserveAspect: boolean, meter: ExecutionBudget, landscapeSeed?: string) {
   const point = mapCoordinate(floor.boundsMm, input.referenceSizePx, preserveAspect)
   const origin = point({ x: 0, y: 0 })
   const size = (radius: PointMm) => {
@@ -75,6 +86,31 @@ function compileMapOperations(scene: SceneDocument, floor: Floor, input: Pick<Ma
   }
   const frame = { point, size }, clearances = landscapeRouteClearances(input.checks, floor, point)
   const plannedCovers = new Map<string, NonNullable<SceneDocument['terrainAreas'][string]['surfaceStyle']>>()
+  const plannedEdgeFinishes: SceneDocument['terrainAreas'] = {}
+  const pendingAreas = new Map<string, SceneDocument['terrainAreas'][string]>()
+  const fixedRelief: ReliefClearance[] = [], supportRelief = new Map<string, ReliefClearance[]>()
+  const fixedPoint = (at: PointMm, radiusMm: number): ReliefClearance => { const p = point(at); return { a: p, b: p, radiusMm } }
+  const pinSupport = (id: string, pins: ReliefClearance[]) => {
+    const saved = supportRelief.get(id)
+    if (saved) saved.push(...pins)
+    else supportRelief.set(id, [...pins])
+  }
+  for (const check of input.heightChecks) {
+    if (check.required) fixedRelief.push(fixedPoint(check.low, 0), fixedPoint(check.high, 0))
+  }
+  for (const row of input.operations) {
+    if (row.kind === 'path') {
+      const segments = row.points.slice(1).map((p, i) => ({ a: point(row.points[i]), b: point(p), radiusMm: row.widthMm / 2 }))
+      for (const ref of row.supports ?? []) if (ref.kind === 'terrainArea') pinSupport(ref.id, segments)
+    } else if (row.kind === 'room' && row.support) {
+      const { x, y, width, height } = reliefBounds(row.boundary.map(point))
+      const at = { x: x + width / 2, y: y + height / 2 }
+      pinSupport(row.support.id, [{ a: at, b: at, radiusMm: Math.hypot(width, height) / 2 + row.thicknessMm }])
+    } else if (row.kind === 'connection' || row.kind === 'bridge') {
+      const ends = row.kind === 'bridge' ? [row.points[0], row.points.at(-1)!] : [row.from.at, row.to.at]
+      fixedRelief.push(...ends.map(p => fixedPoint(p, row.widthMm * .76)))
+    }
+  }
   const exclusionCommands = (groupId: string, exclusions: SceneDocument['scatterGroups'][string]['exclusions']): CompositionCommand[] =>
     exclusions.map(({ id, boundaryMm, reason }) => ({ type: 'upsertScatterExclusion', groupId,
       exclusion: { id, boundaryMm, reason: reason === 'manual' ? 'manual' : 'entrance' } }))
@@ -91,6 +127,7 @@ function compileMapOperations(scene: SceneDocument, floor: Floor, input: Pick<Ma
     if (!row || row.floorId !== floor.id || !isPublic) throw new OperationRejected('outside_scope', `「${id}」不在本次指定楼层的公开编辑范围。`)
     return row
   }
+  const sceneryArea = (id: string) => pendingAreas.get(id) ?? requireTarget(own(scene.terrainAreas, id), visibility.terrainArea(id), id)
   type PlanSupport = Extract<MapOperation, { kind: 'path' }>['supports']
   const floorSupport = { kind: 'floor', id: floor.id } as const
   const support = (ref: NonNullable<PlanSupport>[number] | undefined): SurfaceRef => {
@@ -104,31 +141,109 @@ function compileMapOperations(scene: SceneDocument, floor: Floor, input: Pick<Ma
     const wall = own(scene.walls, id)
     return requireTarget(wall, !!wall && visibility.wall(id) && Object.values(scene.rooms).every(room => !roomOwnsWall(room, wall) || visibility.room(room.id)), id)
   }
-  const preparedRings = new Map(splitNewTerrainJunctions(input.operations.flatMap((row, index) => {
+  const newRings = input.operations.flatMap((row, index) => {
     if (row.kind !== 'terrain') return []
-    try { return [{ id: row.id, points: row.boundary.map(point) }] }
+    try { return [{ id: row.id, points: row.boundary.map(point), natural: row.outline === 'natural' }] }
     catch (error) { throw new Error(`operations[${index}]「${row.id}」：${error instanceof Error ? error.message : String(error)}`) }
-  })).map(row => [row.id, row.points]))
+  })
+  const existingRings = newRings.some(row => row.natural) ? Object.values(scene.terrainAreas)
+    .filter(area => area.floorId === floor.id && visibility.terrainArea(area.id) && !isFloorSizedCanvasGround(area, floor)).map(terrainPoints) : []
+  const preparedRings = new Map(splitNewTerrainJunctions(newRings.map(row => ({ id: row.id, points: row.natural
+    ? fitTerrainSketch(row.points, [...existingRings, ...newRings.filter(other => other !== row).map(other => other.points)], `${landscapeSeed ?? 'terrain-sketch'}/${row.id}`)
+    : row.points }))).map(row => [row.id, row.points]))
+  const lowerLand = input.operations.flatMap(row => {
+    if (row.kind !== 'terrain') return []
+    const boundary = preparedRings.get(row.id)!
+    return [{ id: row.id, boundary, bounds: reliefBounds(boundary), priority: row.priority, z: row.elevationMm, relief: row.relief }]
+  }).concat(Object.values(scene.terrainAreas).flatMap(area => {
+    if (area.floorId !== floor.id || areaIds.has(area.id) || !visibility.terrainArea(area.id)) return []
+    const boundary = terrainPoints(area)
+    return [{ id: area.id, boundary, bounds: reliefBounds(boundary), priority: area.coveragePriority, z: area.groundElevationMm, relief: area.relief }]
+  })).sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
   return input.operations.flatMap((row, index): CompositionCommand | CompositionCommand[] => {
     try {
       const layer = 'layerId' in row && row.layerId !== undefined ? { layerId: row.layerId } : {}
       const placed = { id: row.id, floorId: floor.id, ...layer }
       switch (row.kind) {
-        case 'terrain':
-          return { type: 'createTerrainArea', ...placed, boundaryMm: preparedRings.get(row.id)!, groundElevationMm: row.elevationMm,
-            coveragePriority: row.priority, blocksMovement: row.blocksMovement, ...material(row.material, 'terrain') }
+        case 'terrain': {
+          const mat = material(row.material ?? (row.water ? 'water' : undefined), 'terrain')
+          if (row.tint && !mat.materialRef) throw new Error('给地表着色前请选择材质。')
+          const surfaceStyle = mat.materialRef
+            ? { base: { ...defaultMaterialPaint(scene.materials[mat.materialRef.id], 'terrain'), tint: row.tint ?? null }, overlays: [] } : undefined
+          const settings = typeof row.water === 'string' ? { ...WATER_PRESETS[row.water], seed: row.id.slice(0, 120) } : row.water
+          const outline = preparedRings.get(row.id)!
+          const terrainMaterial = mat.materialRef?.id
+          const naturalRock = !row.water && row.form !== 'flat' && (row.form === 'natural' || landscapeSeed !== undefined
+            && (terrainMaterial === SHORE_MATERIAL_IDS.rockDry || terrainMaterial === SHORE_MATERIAL_IDS.rockWet))
+          const suppliedRelief = row.relief ?? (row.crownMm ? mountainRelief(outline, row.crownMm) : undefined)
+          if (suppliedRelief) meter.charge({ gridNodes: suppliedRelief.offsetsMm.length,
+            ...(row.crownMm ? { fieldEvaluations: suppliedRelief.offsetsMm.length * outline.length } : {}) })
+          const lowerAt = (p: PointMm) => {
+            for (const below of lowerLand) {
+              const { x, y, width, height } = below.bounds
+              if (below.priority >= row.priority || p.x < x || p.x > x + width || p.y < y || p.y > y + height) continue
+              meter.charge({ fieldEvaluations: below.boundary.length + 1 })
+              if (pointInPolygon(p, below.boundary)) return below.z + (below.relief ? sampleTerrainRelief(below.relief, below.bounds, p).offsetMm : 0)
+            }
+            return 0
+          }
+          const relief = suppliedRelief ?? (naturalRock ? rockPlateauRelief(outline, row.elevationMm, `${landscapeSeed ?? 'land'}/${row.id}`,
+            [...fixedRelief, ...(supportRelief.get(row.id) ?? [])], meter, floor.boundsMm, lowerAt) : undefined)
+          const edgeFinish = row.edgeFinish ?? (naturalRock && relief ? { ...naturalEdgeStyle('weathered-ledge'),
+            widthMm: 2280, grainMm: 2370, rubble: .23, weathering: .97, color: '#3C342D', accentColor: '#AB967B' } : undefined)
+          const area = { type: 'createTerrainArea' as const, ...placed, boundaryMm: outline, groundElevationMm: row.elevationMm,
+            coveragePriority: row.priority, blocksMovement: row.blocksMovement, ...(row.tint && surfaceStyle ? { surfaceStyle } : mat),
+            ...(row.blendMm !== undefined ? { boundaryBlendMm: row.blendMm } : {}),
+            ...(relief ? { relief, reliefFinish: 'weathered-v3' as const } : {}),
+            ...(edgeFinish ? { edgeFinish: { base: naturalEdgeStyle(edgeFinish), local: {} } } : {}) }
+          const normalized = signedVisualArea(outline) < 0 ? outline.toReversed() : outline
+          const ordered = normalized.length > 3 && normalized[0].x === normalized.at(-1)!.x && normalized[0].y === normalized.at(-1)!.y
+            ? normalized.slice(0, -1) : normalized
+          pendingAreas.set(row.id, { id: row.id, floorId: floor.id, editLocked: false, visibility: 'public', groundElevationMm: row.elevationMm,
+            coveragePriority: row.priority, blocksMovement: row.blocksMovement, blocksSight: false, movementCostMultiplier: 1, surfaceStyle: surfaceStyle ?? null,
+            boundaryMm: ordered.map((positionMm, i) => ({ id: `${row.id}:point:${i}`, segmentId: `${row.id}:segment:${i}`, positionMm })),
+            ...(area.relief ? { relief: area.relief, reliefFinish: area.reliefFinish } : {}),
+            ...(area.edgeFinish ? { edgeFinish: area.edgeFinish } : {}),
+            ...(settings ? { waterSurface: settings } : {}) })
+          return settings ? [area, { type: 'setWaterSurface', id: row.id, settings }] : area
+        }
         case 'room': {
           const host = support(row.support)
           if (host.kind === 'room') throw new Error('房间需要地面或地形支撑。')
           return { type: 'createRoom', ...placed, boundaryMm: row.boundary.map(point), purpose: row.purpose,
             thicknessMm: row.thicknessMm, supportRef: { kind: host.kind, id: host.id }, ...material(row.material, 'room') }
         }
-        case 'path':
+        case 'path': {
+          const supports = row.supports?.map(support) ?? [floorSupport]
+          const outdoor = landscapeSeed !== undefined && supports.every(ref => ref.kind !== 'room')
+          const defaultTrail = outdoor && !row.material
+          const mat = material(defaultTrail ? 'sand' : row.material, 'path'), ref = mat.materialRef
+          const tint = row.tint ?? (defaultTrail ? '#CBBA9D' : undefined)
+          const surface = ref && tint ? { surfaceStyle: {
+            base: { ...defaultMaterialPaint(scene.materials[ref.id], 'path'), tint }, overlays: [],
+          } } : mat
+          const blend = row.blendMm ?? (outdoor && isTrailMaterial(ref?.id) ? trailEdgeBlendMm(row.widthMm) : undefined)
           return { type: 'createPath', ...placed, centerlineMm: row.points.map(point), widthMm: row.widthMm,
-            supportRefs: row.supports?.map(support) ?? [floorSupport], ...material(row.material, 'path') }
-        case 'connection':
-          return { type: 'createTerrainConnection', ...placed, kind: row.style, widthMm: row.widthMm,
-            from: connectionEnd(row.from), to: connectionEnd(row.to) }
+            supportRefs: supports, ...(blend !== undefined && { boundaryBlendMm: blend }), ...surface }
+        }
+        case 'connection': {
+          const from = connectionEnd(row.from), to = connectionEnd(row.to), ref = material(row.material, 'terrain').materialRef
+          const route = row.naturalRock ? straightRockStairRoute(from.positionMm, to.positionMm, `${row.id}:course`, 300) : undefined
+          if (route && landscapeSeed !== undefined) route.renderProfile = 'naturalRockSteps10'
+          return { type: 'createTerrainConnection', ...placed, kind: row.style, widthMm: row.widthMm, from, to,
+            ...(ref ? { surfaceStyle: { base: { ...defaultMaterialPaint(scene.materials[ref.id], 'terrain'), tint: row.tint ?? null }, overlays: [] } } : {}),
+            ...(route ? { route } : {}) }
+        }
+        case 'bridge': {
+          const bridge = { type: 'setPathAssembly' as const, ...placed, centerlineMm: row.points.map(point), widthMm: row.widthMm,
+            recipe: { section: row.rails ? { kind: row.finish, lengthMm: 1100 } : { kind: 'none' }, sides: 'both', shoulderMm: 160, endClearanceMm: 160 },
+            bridge: { finish: row.finish, elevationMm: row.elevationMm, visibility: 'public',
+              ...(!row.material && row.finish === 'timber' && { deckAppearance: 'boards-v1' }) } } satisfies CompositionCommand
+          const ref = material(row.material, 'path').materialRef
+          return ref ? [bridge, { type: 'setVisualSurface', id: row.id, kind: 'path', style: {
+            base: { ...defaultMaterialPaint(scene.materials[ref.id], 'path'), alignment: 'route', rotationDeg: 90 }, overlays: [],
+          } }] : bridge
+        }
         case 'prop': {
           const definition = own(scene.propDefinitions, row.definitionId)
           if (!definition) throw new Error(`工程中没有固定物件定义「${row.definitionId}」。`)
@@ -176,6 +291,22 @@ function compileMapOperations(scene: SceneDocument, floor: Floor, input: Pick<Ma
           if (result.length !== 1 || result[0].area.id !== area.id) throw new OperationRejected('outside_scope', '此次塑形会影响相邻地形，请缩小半径。')
           return { type: 'updateTerrainArea', id: area.id, changes: { relief: result[0].relief } }
         }
+        case 'terrain-edge-finish': {
+          const original = sceneryArea(row.id)
+          const area = plannedEdgeFinishes[row.id] ?? original, edit = row.edit
+          const scope = edit.scope === 'outline' ? edit.style !== undefined ? { kind: 'base' as const, style: edit.style }
+            : { kind: 'base' as const, patch: edit.patch! } : {
+            kind: 'local' as const, segments: edgeSegmentRange(area, nearestTerrainSegment(area, point(edit.from)),
+              nearestTerrainSegment(area, point(edit.through ?? edit.from))), patch: edit.patch, reset: edit.reset,
+          }
+          const commands = terrainEdgeAppearanceCommands({ ...scene, terrainAreas: { ...scene.terrainAreas, [area.id]: area } }, [area.id], scope)
+          const command = commands[0]
+          if (command?.type === 'updateTerrainArea') {
+            const { edgeFinish: _, ...rest } = area
+            plannedEdgeFinishes[area.id] = { ...rest, ...(command.changes.edgeFinish ? { edgeFinish: command.changes.edgeFinish } : {}) }
+          }
+          return commands
+        }
         case 'scenery-density': {
           const group = requireTarget(own(scene.scatterGroups, row.id), visibility.scatterGroup(row.id), row.id)
           const domain = group.domain, area = domain.kind === 'area' && own(scene.terrainAreas, domain.areaId)
@@ -183,7 +314,7 @@ function compileMapOperations(scene: SceneDocument, floor: Floor, input: Pick<Ma
           return [...exclusionCommands(group.id, exclusions), { type: 'regenerateScatter', id: row.id, densityFactor: row.density }]
         }
         case 'scenery-zone': {
-          const area = requireTarget(own(scene.terrainAreas, row.areaId), visibility.terrainArea(row.areaId), row.areaId)
+          const area = sceneryArea(row.areaId)
           if (area.blocksMovement || area.waterSurface) throw new Error('请为布景区选择可承托物件的陆地。')
           const { config, exclusions, fieldEvaluations } = landscapeSceneryZone(scene, floor, area, row, frame, 'local-scenery')
           meter.charge({ fieldEvaluations })
@@ -191,7 +322,7 @@ function compileMapOperations(scene: SceneDocument, floor: Floor, input: Pick<Ma
             [...exclusions, ...landscapeSceneryExclusions(row.id, config.domain.boundaryMm, clearances)]), { type: 'regenerateScatter', id: row.id }]
         }
         case 'cover-zone': {
-          const area = requireTarget(own(scene.terrainAreas, row.areaId), visibility.terrainArea(row.areaId), row.areaId)
+          const area = sceneryArea(row.areaId)
           const style = plannedCovers.get(area.id) ?? area.surfaceStyle
           if (!style || area.waterSurface) throw new Error('请为地表覆盖选择已有材质的陆地。')
           const overlay = landscapeCover(scene, floor, { ...area, surfaceStyle: style }, row, frame)
@@ -201,6 +332,11 @@ function compileMapOperations(scene: SceneDocument, floor: Floor, input: Pick<Ma
           const surfaceStyle = { ...style, overlays }
           plannedCovers.set(area.id, surfaceStyle)
           return { type: 'updateTerrainArea', id: area.id, changes: { surfaceStyle } }
+        }
+        case 'atmosphere': {
+          if (Object.keys(scene.floors).length !== 1) throw new OperationRejected('outside_scope', '该操作仅修改单楼层工程的环境。多楼层请在编辑器选择本层氛围。')
+          if (scene.floors[floor.id].environment) throw new OperationRejected('outside_scope', '当前楼层有独立环境，请在编辑器修改本层氛围。')
+          return { type: 'setVisualEnvironment', environment: mapMoodEnvironment(row.mood) }
         }
         case 'art-style': {
           const style = scene.artStyle?.version === 1 ? upgradeSceneArtStyle(scene.artStyle) : scene.artStyle ?? newMapArtStyle()
@@ -350,6 +486,9 @@ function mapChanges(before: SceneDocument, after: SceneDocument, floorId: string
     }
   }
   const beforeVisual = visualBase(before), afterVisual = visualBase(after)
+  if (!same(beforeVisual?.environment, afterVisual?.environment)) {
+    changes.push({ id: 'scene', kind: 'environment', status: 'updated' })
+  }
   for (const field of ['boundaries', 'edgeLooks', 'lights', 'fogs', 'filters'] as const) {
     const previous: Record<string, Row> = beforeVisual?.[field] ?? {}, next: Record<string, Row> = afterVisual?.[field] ?? {}
     for (const id of new Set([...Object.keys(previous), ...Object.keys(next)])) {
@@ -405,11 +544,11 @@ function terrainBoundaryChanges(scene: SceneDocument, floor: Floor, area: SceneD
 }
 
 export async function prepareMapOperations(base: EditableProject, floor: Floor,
-  input: Pick<MapGenerateRequest, 'operations' | 'referenceSizePx' | 'checks'>, options: PrepareOptions & { budget: TaskBudgetProfile }, preserveAspect = false) {
+  input: MapOperations, options: PrepareOptions & { budget: TaskBudgetProfile; landscapeSeed?: string }, preserveAspect = false) {
   const started = performance.now()
   const pairs = captureGeometryPairBudget(options.budget), meter = captureExecutionBudget(options.budget)
   let commands
-  try { commands = withGeometryPairCounter(pairs.add, () => compileMapOperations(base.document, floor, input, options.runtime, preserveAspect, meter)) }
+  try { commands = withGeometryPairCounter(pairs.add, () => compileMapOperations(base.document, floor, input, options.runtime, preserveAspect, meter, options.landscapeSeed)) }
   catch (error) { throw scopedGeometryError(base.document, floor, error) }
   const project = await prepareCompositionCommands(base, commands, {
     ...options, terrainPairAccounting: 'map-spatial-v2', onGeometryPairs: pairs.add, onOperationCost: () => {},
@@ -485,6 +624,8 @@ export function mapSceneSummary(scene: SceneDocument, floor: Floor, query = '', 
   const entities = [
     ...rooms.map(row => ({ kind: 'room', id: row.id, purpose: row.purpose, boundary: roomPoints(view, row), support: row.supportRef, locked: row.editLocked })),
     ...areas.map(row => ({ kind: 'terrain', id: row.id, boundary: terrainPoints(row), elevationMm: row.groundElevationMm, locked: row.editLocked,
+      ...(row.edgeFinish ? { edgeFinish: row.edgeFinish, segments: row.boundaryMm.map(({ segmentId }) => segmentId) } : {}),
+      ...(row.waterSurface ? { water: row.waterSurface } : {}),
       ...(row.relief ? { relief: { minimumMm: row.groundElevationMm + Math.min(...row.relief.offsetsMm), maximumMm: row.groundElevationMm + Math.max(...row.relief.offsetsMm) } } : {}) })),
     ...paths.map(row => ({ kind: 'path', id: row.id, points: row.centerlineMm, widthMm: row.widthMm, locked: row.editLocked,
       ...(row.automaticRoute ? { anchors: row.automaticRoute.fixedPointsMm,
