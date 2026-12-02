@@ -103,7 +103,7 @@
         "提灯随餐桌移动，窗光贴合窗宽",
         "北侧餐桌和长凳可整组调整"
       ],
-      "projectHash": "7f1d20dffa76e26e202e392704f50369dd6b3bfd984d52c08180178ccf5006d9",
+      "projectHash": "f7acaa89fffe6ee7002757c2bfd3ffe7413cfc68c6d16c958c429ff2c3dc2ceb",
       "title": "余烬酒馆与旅舍 · 手绘构图候选",
       "boundsMm": {
         "x": 0,
@@ -119,41 +119,41 @@
       "file": "fantasy-stage1.png",
       "width": 1024,
       "height": 878,
-      "pngSha256": "f514d413643eea3f0e1d0c00d4436d9f344bde4f7eba8e38ffec6b90f7832214",
-      "rgbaSha256": "95c70275243d6229625292b4b3d59e77b1621a0f1ce02267bded8870ebe89952",
+      "pngSha256": "d23940fb3377f3d7fd12e9278dc1f2263a4670318d5a5b5a4edd8e42aeb1274f",
+      "rgbaSha256": "31eea05d9bd6d06166e0e4a0b74968c90335a2f258e9e0c1bbc05b0cf357f2ca",
       "fullFile": "fantasy-stage1-4k.png",
       "fullWidth": 4096,
       "fullHeight": 3511,
-      "fullPngSha256": "01b5110a0f2716cdc6543f1b33f6180502d901a4b965e6733aae150753cfb2ac",
-      "fullRgbaSha256": "ebebf9c4271107b2e967a55b6d3a1e26a82915a2b0f7f32ef0f0b169529615da",
+      "fullPngSha256": "de5dd67368a84e2065b063b4af99eb3dca14a55ce169e3e64d2773ea78870033",
+      "fullRgbaSha256": "92e1659a89c03fdeb32fb7e5b4f1697f8daee20fc7779774cae248214d49373e",
       "oblique": {
         "file": "fantasy-3d.webp",
         "width": 1024,
         "height": 800,
-        "sha256": "28936f4db62ac24b81f38c27f633ae4d6078e730eeab22d24d4099afc888a421",
+        "sha256": "e64a20fa46b054d00f034cec1fad6141fba24dd253ae1bffa5983dbff6091537",
         "fullFile": "fantasy-3d-detail.webp",
         "fullWidth": 2560,
         "fullHeight": 2000,
-        "fullSha256": "08475ac63819cf55d273bab38bbe054818317f7eb26e86a198cd7fab4372b342"
+        "fullSha256": "c1ff74597708995eda03c057cd8301fd957c861440d8c3a86da6a6df3969153c"
       },
       "artStyles": {
         "original": {
           "file": "fantasy-style-original.webp",
           "width": 1024,
           "height": 878,
-          "sha256": "131d84b86ebfaf6003f8d4944241c2cf4e0c7dab251b12b0cff62d9ca560cfdb"
+          "sha256": "dc395fe6cb854f5861355ca23855bff5b815cdba7106af4240cdf5f4fca461a3"
         },
         "handDrawn": {
           "file": "fantasy-style-handDrawn.webp",
           "width": 1024,
           "height": 878,
-          "sha256": "27baa1ff7ba88c757f853fd33e6f7ada4d53681cbe2a561fd32ed8d26f53f352"
+          "sha256": "381172f53c56dc2d54bb9bb514935afd74d6fce61dbd2e735bdd714dd66441b5"
         },
         "tea": {
           "file": "fantasy-style-tea.webp",
           "width": 1024,
           "height": 878,
-          "sha256": "23c863625b30b56eae4d1e74456214caac07e44be09a5ff58fe871b8cc3ae9cc"
+          "sha256": "1f31b4cbe5c00df9a49711f7b6db2636aaf785fabaebacaa3fb02ea45e9c17eb"
         },
         "lineArt": {
           "file": "fantasy-style-lineArt.webp",
@@ -163,8 +163,8 @@
         }
       },
       "archiveFile": "fantasy.sceneweave",
-      "archiveBytes": 1050846,
-      "archiveSha256": "3c618a890752b1d564302e1f21ed1dd5047a04c5a21e8b6e55ffd24e7fd33506"
+      "archiveBytes": 1050834,
+      "archiveSha256": "64d25b948f5e9ab6369e2ba005b08dcec776debc0107e83cf906678d9e268c47"
     },
     "ruins": {
       "name": "旧墓库",
@@ -221,7 +221,7 @@
         "旧木板铺面与双侧分节护栏",
         "可分别调整桥体与沿线构件"
       ],
-      "projectHash": "a15b278d4df24693781e684d26ef1eb970d193697ec66a976092183bbc2e2f72",
+      "projectHash": "58cf44f8d266c45b9cd832b110cb1fe25cdd53aaab2aab20f0449ce4629ba020",
       "title": "溪岸巡林补给站 · 温带荒野手绘候选",
       "boundsMm": {
         "x": 0,
@@ -231,32 +231,32 @@
       },
       "rooms": 2,
       "terrainAreas": 3,
-      "props": 69,
+      "props": 90,
       "prefabInstances": 0,
       "audience": "gm",
       "file": "wilderness-stage1.png",
       "width": 1024,
       "height": 791,
-      "pngSha256": "f677eb6369cf52f0393bbca312cf783462ea31c46b312eb5dbe0af9e4f303bb7",
-      "rgbaSha256": "cf9f9f914665b94bf1761e719c0640d54a2a7b8c885d0934590aedf93e0249a8",
+      "pngSha256": "48be75a3dabe783793112bd05af1b1f56c0c24cd5785622ba750e68bb558147d",
+      "rgbaSha256": "646da4ab024c6d26f13f745773b0746893f9a51350d2ac9fc71f1493b922ff3c",
       "fullFile": "wilderness-stage1-4k.png",
       "fullWidth": 4096,
       "fullHeight": 3165,
-      "fullPngSha256": "57bc3c6b134501819d26285e539cebe2614c71e823431bb4148627edb8d7f5fb",
-      "fullRgbaSha256": "0988f4da45c6e5476f2a54b7bab34c8aba9fd321466ae404d282b1cc54068d03",
+      "fullPngSha256": "1fe43ca2e6d2d81b0415f75d67b7924574bd30fe5207281249f827d644d20cb7",
+      "fullRgbaSha256": "6266a3b24ae478346a0f875bf77b88e29bc4153301782d5311cf7a2ec82721e5",
       "oblique": {
         "file": "wilderness-3d.webp",
         "width": 1024,
         "height": 800,
-        "sha256": "73bfd339c0c82601c48be3b5cd960198f82291b5cb788570d76fe3a581923dd2",
+        "sha256": "4c2632a008d2e9985cb7c5cd5482d0406f270e510c184e6d2919bbd5f7ceebbc",
         "fullFile": "wilderness-3d-detail.webp",
         "fullWidth": 2560,
         "fullHeight": 2000,
-        "fullSha256": "71adac1bc16faa576c226d8fa4cbb1820d9828808ade71db404a7962de4ac493"
+        "fullSha256": "9520edd55be9e4682b8846fe337ef6485b92e3406a7a464b28bba7c236d4406e"
       },
       "archiveFile": "wilderness.sceneweave",
-      "archiveBytes": 1106756,
-      "archiveSha256": "fa1034c7f31356f279b153d1df136bd0661c37e0ad5dde4c2222688a9451b7b7"
+      "archiveBytes": 1238668,
+      "archiveSha256": "f8552241a0fcefa665f566378b9b4efe996a6e1352cf013877a9e63dc4ab3fec"
     },
     "coast": {
       "name": "潮湾渔获补给站",
@@ -359,7 +359,7 @@
         "山肩观测区可单独聚焦",
         "面光随熔岩轮廓，岩壁保留余光"
       ],
-      "projectHash": "bdbdf158157915a750cf2fbeccdc046328a4c0dfce78c6a042c2cc3f748c6957",
+      "projectHash": "b5b4cba049932b9a08893cf8944636bc3facfa69f1f480aeb6c8d4636d378506",
       "title": "灰脊火口 · 自然岩坡与熔岩池",
       "boundsMm": {
         "x": 0,
@@ -375,26 +375,26 @@
       "file": "volcano-stage1.png",
       "width": 1024,
       "height": 778,
-      "pngSha256": "27f71894570b49d5dc6a1d751d459086bc6bdbc5f06b191e3dda351ebc22f93c",
-      "rgbaSha256": "d4f31dd9e949124f43604d47b9b5caa1298f768db5bcb42ad1e7c26dd6955d6e",
+      "pngSha256": "3195b97ce24def63baca77464f3c719646b675d73c761edbbc2c7ce1468f2fe4",
+      "rgbaSha256": "dfbe74997ff022f8b548f52cfdf1842809924b324b8b5c229cd4741489a86546",
       "fullFile": "volcano-stage1-4k.png",
       "fullWidth": 4096,
       "fullHeight": 3113,
-      "fullPngSha256": "86259e4ae8b8888bc6dcf2036b430ee1545769c8aa7324c65ce3f27284e1af4a",
-      "fullRgbaSha256": "02b14c9150d5ad62d4e00f3d4e7a3df5ce28e56645cfcea8b634d25f504fda20",
+      "fullPngSha256": "c22c452cccdb79d64d56235b1363735ddb0efa2107f7d9256173097f79888847",
+      "fullRgbaSha256": "2b69360067316154d9f9633f8a1b19e64771f88296f5dde805a921c00be50f4f",
       "oblique": {
         "file": "volcano-3d.webp",
         "width": 1024,
         "height": 800,
-        "sha256": "aee10e8c769ffaf64bb6bc2c74284d32db8956661f050f122195726122cfd1bf",
+        "sha256": "da7bb2b2f715958f5a09ef80dfd57ea06bf7a66bbee57a2a3c1f095d7eb41491",
         "fullFile": "volcano-3d-detail.webp",
         "fullWidth": 2560,
         "fullHeight": 2000,
-        "fullSha256": "5b335b88ffb15636fd41b4401a57c0d25fb27913f16c170e23789d0b96ceff6b"
+        "fullSha256": "174999425b38c35e5387066ff4d3243347ca8db4baf014b1aa631e36aeefa032"
       },
       "archiveFile": "volcano.sceneweave",
-      "archiveBytes": 1022418,
-      "archiveSha256": "364a910149bdb1193f9a5da527097074b69833c2026ec66059d421c3dfd84eae"
+      "archiveBytes": 1256106,
+      "archiveSha256": "4830b416e02c683f04cb7262784692fa8e94651f0418b1554dd22175b25a4469"
     },
     "cyberpunk": {
       "name": "碧脉冷却枢纽",

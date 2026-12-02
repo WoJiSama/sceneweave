@@ -30,7 +30,7 @@
       "提灯随餐桌移动，窗光贴合窗宽",
       "北侧餐桌和长凳可整组调整"
     ],
-    "projectHash": "7f1d20dffa76e26e202e392704f50369dd6b3bfd984d52c08180178ccf5006d9"
+    "projectHash": "f7acaa89fffe6ee7002757c2bfd3ffe7413cfc68c6d16c958c429ff2c3dc2ceb"
   },
   "ruins": {
     "name": "旧墓库",
@@ -52,7 +52,7 @@
       "旧木板铺面与双侧分节护栏",
       "可分别调整桥体与沿线构件"
     ],
-    "projectHash": "a15b278d4df24693781e684d26ef1eb970d193697ec66a976092183bbc2e2f72"
+    "projectHash": "58cf44f8d266c45b9cd832b110cb1fe25cdd53aaab2aab20f0449ce4629ba020"
   },
   "coast": {
     "name": "潮湾渔获补给站",
@@ -85,7 +85,7 @@
       "山肩观测区可单独聚焦",
       "面光随熔岩轮廓，岩壁保留余光"
     ],
-    "projectHash": "bdbdf158157915a750cf2fbeccdc046328a4c0dfce78c6a042c2cc3f748c6957"
+    "projectHash": "b5b4cba049932b9a08893cf8944636bc3facfa69f1f480aeb6c8d4636d378506"
   },
   "cyberpunk": {
     "name": "碧脉冷却枢纽",

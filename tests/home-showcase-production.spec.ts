@@ -58,6 +58,7 @@ test('production home prepares featured complete candidates without storing on b
     const images = cards.getByRole('img')
     for (const image of await images.all()) {
       await image.scrollIntoViewIfNeeded()
+      await expect(image).toHaveAttribute('src', /\/assets\/home-scenes\//)
       await image.evaluate((element: HTMLImageElement) => element.decode())
     }
     await page.screenshot({ path: info.outputPath(filename), fullPage: true })
@@ -242,23 +243,27 @@ for (const id of [...featuredSampleIds, 'coast', 'cyberpunk'] as const) test(`pr
   }
   if (id === 'fantasy') {
     const table = 'interior-fad2fafa73206b4072e31c1892f5e276734cf9d7'
+    const lantern = 'ember-table-1-lantern'
     await selectKeyboardProp(page, table)
     const position = page.getByRole('spinbutton', { name: '物件 X', exact: true })
     await position.fill(String((cold.document.props[table].positionMm.x + 200) / 1000))
     await position.press('Tab'); await keyboardWorkspaceSaved(page)
     const edited = await keyboardProjectBackup(page, info.outputPath('fantasy-edited.sceneweave'))
     expect(edited.document.props[table].positionMm.x).toBe(cold.document.props[table].positionMm.x + 200)
-    for (const child of ['ember-table-1-meal', 'ember-table-1-lantern']) {
+    for (const child of ['ember-table-1-meal', lantern]) {
       expect(edited.document.props[child].positionMm).toEqual({ ...cold.document.props[child].positionMm, x: cold.document.props[child].positionMm.x + 200 })
     }
     const vite = await createServer({ configFile: false, logLevel: 'error', cacheDir: info.outputPath('projection-cache'),
       server: { middlewareMode: true, hmr: false, watch: { ignored: ['**/*'] } }, optimizeDeps: { noDiscovery: true } })
     try {
       const { projectScene } = await vite.ssrLoadModule('/src/shared/projection/projection.ts') as typeof import('../src/shared/projection/projection')
-      const glow = (project: typeof cold) => projectScene(project.document, 'player', project.appearance).visual?.fixtureGlows?.find(light => light.radiusMm === 3600)
+      const fixture = cold.document.props[lantern].appearance.glow
+      if (!fixture) throw new Error('Missing dining lantern glow in the saved sample')
+      const glow = (project: typeof cold) => projectScene(project.document, 'player', project.appearance).visual?.fixtureGlows
+        ?.find(light => light.radiusMm === fixture.radiusMm && light.color === fixture.color)
       const beforeLight = glow(cold), movedLight = glow(edited)
-      expect(beforeLight?.positionMm).toEqual(cold.document.props['ember-table-1-lantern'].positionMm)
-      expect(movedLight?.positionMm).toEqual(edited.document.props['ember-table-1-lantern'].positionMm)
+      expect(beforeLight?.positionMm).toEqual(cold.document.props[lantern].positionMm)
+      expect(movedLight?.positionMm).toEqual(edited.document.props[lantern].positionMm)
     } finally { await vite.close() }
   }
   expect(errors).toEqual([])
