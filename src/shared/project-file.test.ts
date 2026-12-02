@@ -7,12 +7,13 @@ import { createCompositionContent } from './appearance/graph.js'
 import { LANDSCAPE_GROUND_SCATTER_VERSION } from './geometry/scatter-algorithm.js'
 import type { SceneDocument } from './model/scene.js'
 import type { ProjectBundle } from './model/project.js'
+import { WATER_PRESETS, type WaterSurface } from './ocean/contracts.js'
 import type { CompleteValidationOptions } from './ports/resources.js'
 import { createMemoryResources } from './project/resources.js'
 import type { HistoryArchive } from './project/history.js'
 import { exportHistoryArchive, exportProject, importHistoryArchive, importProject, importProjectArchive } from './project/file.js'
 import { PROJECT_EXTENSIONS_READER_VERSION, PROJECT_LANDSCAPE_READER_VERSION, PROJECT_READER_VERSION, PROJECT_TERRAIN_FINISH_READER_VERSION, PROJECT_REGION_OUTLINE_READER_VERSION,
-  PROJECT_WRITER_BUILD, ProjectReaderVersionError } from './project/format.js'
+  PROJECT_CANYON_DETAIL_READER_VERSION, PROJECT_INLAND_TERRAIN_READER_VERSION, PROJECT_NATURAL_EDGE_READER_VERSION, PROJECT_WEATHERED_EDGE_READER_VERSION, PROJECT_WRITER_BUILD, ProjectReaderVersionError } from './project/format.js'
 import { captureBytes, crc32, decodeUtf8, sha256Bytes } from './project/binary.js'
 import { parseBoundedJson } from './project/json.js'
 import { PACKAGE_LIMITS } from './project/limits.js'
@@ -110,20 +111,40 @@ describe('complete-v1 native portable container', () => {
     expect((await importProject(bytes, options)).project).toEqual(input.project)
     await expect(importProject(modify(bytes, (_, manifest) => { manifest.minReaderVersion = 2 }), options)).rejects.toThrow(/最低读取协议/)
   })
-  it('uses the terrain finish reader when the finish occurs only in selected history', async () => {
+  it.each([['weathered-v3', PROJECT_TERRAIN_FINISH_READER_VERSION], ['canyon-strata-v1', PROJECT_CANYON_DETAIL_READER_VERSION]] as const)(
+    'selects the reader for %s when the relief finish occurs only in history', async (reliefFinish, readerVersion) => {
     const input = archiveFixture(), snapshot = input.snapshots[0], previous = snapshot.bundle.project
     const { document, historyIdentity, appearance } = previous, floorId = Object.keys(document.floors)[0]
     const updated = applyCompositionDraftCommands({ document, historyIdentity, appearance }, [{ type: 'createTerrainArea', id: 'rock-slope', floorId,
       boundaryMm: [{ x: 1000, y: 1000 }, { x: 2500, y: 1000 }, { x: 2500, y: 2500 }, { x: 1000, y: 2500 }],
-      relief: { version: 1, rows: 2, columns: 2, offsetsMm: [0, 1500, 0, 1500] }, reliefFinish: 'weathered-v3' }], fixtureRuntime())
+      relief: { version: 1, rows: 2, columns: 2, offsetsMm: [0, 1500, 0, 1500] }, reliefFinish }], fixtureRuntime())
     snapshot.bundle.project = { ...previous, ...updated }
     snapshot.sourceRevision = updated.document.revision
     snapshot.contentHash = projectContentHash(snapshot.bundle.project)
     const bytes = await exportHistoryArchive(input, options)
-    expect(readJson(unzipSync(bytes)['manifest.json']).minReaderVersion).toBe(PROJECT_TERRAIN_FINISH_READER_VERSION)
+    expect(readJson(unzipSync(bytes)['manifest.json']).minReaderVersion).toBe(readerVersion)
     expect((await importHistoryArchive(bytes, options)).snapshots[0].bundle.project).toEqual(snapshot.bundle.project)
-    await expect(importHistoryArchive(modify(bytes, (_, m) => { m.minReaderVersion = PROJECT_LANDSCAPE_READER_VERSION }), options))
-      .rejects.toThrow(/最低读取协议 v4/)
+    await expect(importHistoryArchive(modify(bytes, (_, m) => { m.minReaderVersion = readerVersion - 1 }), options))
+      .rejects.toThrow(`最低读取协议 v${readerVersion}`)
+  })
+  it('negotiates the mountain stream appearance independently of older water surfaces', async () => {
+    const { project, resources } = fixture(), floorId = Object.keys(project.document.floors)[0]
+    const { document, historyIdentity, appearance } = project
+    const ground = applyCompositionDraftCommands({ document, historyIdentity, appearance }, [{ type: 'createTerrainArea', id: 'water', floorId, blocksMovement: true,
+      boundaryMm: [{ x: 1000, y: 1000 }, { x: 2500, y: 1000 }, { x: 2500, y: 2500 }, { x: 1000, y: 2500 }] }], fixtureRuntime())
+    const optionsByFlow = [[undefined, undefined], ['stream', PROJECT_NATURAL_EDGE_READER_VERSION], ['rapids', PROJECT_WEATHERED_EDGE_READER_VERSION],
+      ['mountain-stream', PROJECT_INLAND_TERRAIN_READER_VERSION], ['mountain-stream-v2', PROJECT_CANYON_DETAIL_READER_VERSION]] as const
+    for (const [flow, readerVersion] of optionsByFlow) {
+      const settings: WaterSurface = { ...WATER_PRESETS.rough, ...(flow ? { flow } : {}) }
+      const placed = applyCompositionDraftCommands(ground, [{ type: 'setWaterSurface', id: 'water', settings }], fixtureRuntime())
+      const bytes = await exportProject({ project: { ...project, ...placed }, resources }, options)
+      expect(readJson(unzipSync(bytes)['manifest.json']).minReaderVersion).toBe(readerVersion)
+      expect((await importProject(bytes, options)).project.document.terrainAreas.water.waterSurface).toEqual(settings)
+      if (readerVersion && readerVersion >= PROJECT_INLAND_TERRAIN_READER_VERSION) {
+        await expect(importProject(modify(bytes, (_, m) => { m.minReaderVersion = readerVersion - 1 }), options))
+          .rejects.toThrow(`最低读取协议 v${readerVersion}`)
+      }
+    }
   })
   it('declares the region outline reader only for projects containing the optional field', async () => {
     const { project, resources } = outdoorProject(), floorId = Object.keys(project.document.floors)[0]

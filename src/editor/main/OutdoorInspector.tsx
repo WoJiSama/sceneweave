@@ -25,6 +25,7 @@ import OutdoorCoordinates from './OutdoorCoordinates'
 import { effectiveEditLocked, effectiveLayerLocked } from '../../shared/commands/layers'
 import EntityLockNotice from './EntityLockNotice'
 import TerrainCliffStylePanel from './TerrainCliffStylePanel'
+import NaturalTerrainEdgePanel from './NaturalTerrainEdgePanel'
 import TerrainContourEditor from './TerrainContourEditor'
 import TerrainEdgeFinishPanel from './TerrainEdgeFinishPanel'
 import CarvedMountainTools from './CarvedMountainTools'
@@ -189,6 +190,7 @@ export default function OutdoorInspector({ scene, id, disabled, onPreview, onVis
         setReliefFinish(value || undefined)
       }}>
         <option value="">关闭</option><option value="weathered-v1">细岩层</option><option value="weathered-v2">风化岩面</option><option value="weathered-v3">断续露岩</option>
+        <option value="canyon-strata-v1">河谷岩层</option>
       </select></label>
       <button type="button" className="secondary" disabled={reliefFinish === area.reliefFinish} onClick={() => run(() => [
         { type: 'updateTerrainArea', id, changes: { reliefFinish: reliefFinish ?? null } },
@@ -304,6 +306,7 @@ export default function OutdoorInspector({ scene, id, disabled, onPreview, onVis
     {connection && <StaircaseTools key={`stairs-${id}-${JSON.stringify(connection)}`} scene={scene} id={id} disabled={disabled} onPreview={onVisualPreview ?? onPreview} onBoundaryEditor={onBoundaryEditor}/>}
     {connection && <TerrainInlayTools key={`inlay-${id}-${!!connection.terrainInlay}`} scene={scene} id={id} disabled={disabled} onPreview={onVisualPreview ?? onPreview}/>}
     {(area || connection?.carvedStrip) && <CarvedMountainTools key={`carved-${id}`} scene={scene} id={id} disabled={disabled} onPreview={onVisualPreview ?? onPreview}/>}
+    {area && !area.rockBody && !area.facade && <NaturalTerrainEdgePanel scene={scene} areaIds={[id]} disabled={disabled || locked} onPreview={onPreview} onFocus={onFocusCanvas}/>}
     {area && !area.rockBody && onVisualPreview && <TerrainCliffStylePanel key={`cliff-${area.id}`} scene={scene} areaId={area.id} disabled={disabled || effectiveEditLocked(scene, id)} onPreview={onVisualPreview}/>}
     <button className="secondary asset-wide" disabled={disabled || scene.userLayers[scene.entityLayers[id]]?.editLocked} onClick={() => onPreview([{ type: 'setEditLock', kind, id, locked: !entity.editLocked }], entity.editLocked ? '解除对象编辑锁' : '锁定对象编辑')}>{entity.editLocked ? '解除对象编辑锁' : '锁定对象编辑'}</button>
     {error && <p role="alert" className="asset-form-error">{error}</p>}

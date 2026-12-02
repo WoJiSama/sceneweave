@@ -1,6 +1,7 @@
 import type { BoundsMm, PointMm } from '../../../shared/model/scene.js'
 import { terrainRandomUnit } from '../../../shared/terrain-generation/field.js'
 import { directionToLight } from '../../../shared/visual/directional-light.js'
+import type { NaturalEdgeStyle } from '../../../shared/visual/natural-edge-finish.js'
 import type { VisualEnvironment } from '../../../shared/visual/types.js'
 
 const clamp = (value: number) => Math.max(0, Math.min(1, value))
@@ -22,15 +23,85 @@ function reliefNoise(bounds: BoundsMm, spacing: number, feature: string) {
   }
 }
 
+interface BeddedRelief {
+  elevationMm: number
+  style: NaturalEdgeStyle
+}
+
+/** Eroded bedding follows absolute elevations across a continuous land surface. */
+function paintBeddedRelief(image: ImageData, bounds: BoundsMm, heights: Float32Array, { elevationMm, style }: BeddedRelief,
+  light: ReturnType<typeof directionToLight>) {
+  const { width, height, data } = image
+  const stepX = bounds.width / width, stepY = bounds.height / height, step = Math.max(stepX, stepY)
+  const broadSpan = Math.max(2, Math.round(1340 / step)), nearSpan = Math.max(1, Math.round(280 / step))
+  const period = Math.max(390, style.grainMm * .31), weathering = style.weathering ?? 0
+  const fold = reliefNoise(bounds, Math.max(period * 4.5, 2900), 'bedrock folds')
+  const sediment = reliefNoise(bounds, Math.max(period * .86, step * 3), 'bedrock sediment')
+  const grain = reliefNoise(bounds, Math.max(period * .25, step * 1.7), 'bedrock grain')
+  const herbs = reliefNoise(bounds, Math.max(period * .15, step * 1.45), 'moss leaf clusters')
+  const crack = reliefNoise(bounds, Math.max(period * 1.40, step * 6), 'bedrock joints')
+  const dark = [1, 3, 5].map(i => parseInt(style.color.slice(i, i + 2), 16))
+  const pale = [1, 3, 5].map(i => parseInt(style.accentColor.slice(i, i + 2), 16))
+  const mossDark = [54, 61, 34], mossLight = [157, 150, 76]
+  const [sunX, sunY, sunZ] = light
+  const at = (x: number, y: number) => heights[Math.max(0, Math.min(height - 1, y)) * width + Math.max(0, Math.min(width - 1, x))]
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const dx = (at(x + nearSpan, y) - at(x - nearSpan, y)) / (2 * nearSpan * stepX)
+    const dy = (at(x, y + nearSpan) - at(x, y - nearSpan)) / (2 * nearSpan * stepY)
+    const grade = Math.hypot(dx, dy)
+    if (grade < .055) continue
+    const wx = bounds.x + (x + .5) * stepX, wy = bounds.y + (y + .5) * stepY
+    const mass = fold(wx, wy), silt = sediment(wx, wy), speckle = grain(wx, wy)
+    const heightMm = at(x, y), z = elevationMm + heightMm
+    const strata = (z + wx * .067 - wy * .052) / period + mass * .74 + silt * .21 + speckle * .036
+    const band = strata - Math.floor(strata)
+    const remaining = .28 + .72 * smooth((mass + .56 * silt + .51) / 1.06)
+    const fault = crack(wx, wy) + .30 * silt + .14 * Math.sin(z / 580 + mass * 1.7)
+    const fissure = 1 - smooth(Math.abs(fault) / .115)
+    const seam = remaining * smooth((band - .73) / .23)
+    const shelf = remaining * (1 - smooth(band / .23))
+    const joints = fissure * smooth((grade + silt * .18 - .12) / .53) * (.35 + .65 * smooth((mass + .32) / .74))
+    const slopeLight = (sunZ - dx * sunX - dy * sunY) / Math.hypot(dx, dy, 1)
+    const broadX = (at(x + broadSpan, y) - at(x - broadSpan, y)) / (2 * broadSpan * stepX)
+    const broadY = (at(x, y + broadSpan) - at(x, y - broadSpan)) / (2 * broadSpan * stepY)
+    const broadGrade = Math.hypot(broadX, broadY)
+    const u = Math.round(broadSpan * dx / grade), v = Math.round(broadSpan * dy / grade)
+    const bend = (at(x + u, y + v) + at(x - u, y - v) - 2 * heightMm) / Math.hypot(u * stepX, v * stepY)
+    const shoulder = smooth((-bend - .055) / .31) * smooth((broadGrade + .18 * silt - .115) / .36)
+    const shade = clamp(.54 + (slopeLight - sunZ) * .55 + .22 * mass + .103 * silt + .11 * speckle
+      + weathering * (.32 * shelf + .33 * shoulder - .42 * seam - .45 * joints))
+    const stone = Math.max(shoulder * .83, smooth((grade - .11 + .14 * mass + .10 * silt) / .48))
+    const atLedge = smooth((broadGrade - grade + .11) / .29)
+    const leaves = herbs(wx, wy)
+    const soil = smooth((.78 * silt + .56 * mass + .37 * speckle + .31 * leaves + .58 * style.grass - .10) / .79)
+    const moss = style.grass * soil * (.25 + .75 * atLedge) * (1 - smooth((grade - .27) / .51))
+      * (.70 + shelf * .30) * (1 - .52 * shoulder)
+    const mossShade = clamp(.52 + .29 * silt + .14 * speckle + .36 * leaves + .34 * (slopeLight - sunZ))
+    const mossFraction = clamp(moss * 1.99)
+    const i = (y * width + x) * 4
+    for (let channel = 0; channel < 3; channel++) {
+      data[i + channel] = mix(mix(dark[channel], pale[channel], shade),
+        mix(mossDark[channel], mossLight[channel], mossShade), mossFraction)
+    }
+    data[i + 3] = Math.max(stone * (220 + 30 * seam), moss * 250) * weathering
+  }
+}
+
 export function paintReliefOutcrops(ctx: CanvasRenderingContext2D, image: ImageData, bounds: BoundsMm, heights: Float32Array,
-  environment?: VisualEnvironment) {
+  environment?: VisualEnvironment, bedding?: BeddedRelief) {
+  const light = directionToLight(environment)
+  if (bedding) {
+    paintBeddedRelief(image, bounds, heights, bedding, light)
+    ctx.putImageData(image, 0, 0)
+    return
+  }
   const { width, height, data } = image
   const stepX = bounds.width / width, stepY = bounds.height / height
   const step = Math.max(stepX, stepY)
   const short = Math.max(1, Math.round(470 / step)), long = Math.max(short + 1, Math.round(1790 / step))
   const pocket = reliefNoise(bounds, Math.max(3740, step * 6), 'rock-exposure')
   const grain = reliefNoise(bounds, Math.max(340, step * 2), 'rock-weathering')
-  const [sunX, sunY, sunZ] = directionToLight(environment)
+  const [sunX, sunY, sunZ] = light
   const at = (x: number, y: number) => heights[Math.max(0, Math.min(height - 1, y)) * width + Math.max(0, Math.min(width - 1, x))]
   const east = (x: number, y: number, span: number) => (at(x + span, y) - at(x - span, y)) / (2 * span * stepX)
   const south = (x: number, y: number, span: number) => (at(x, y + span) - at(x, y - span)) / (2 * span * stepY)

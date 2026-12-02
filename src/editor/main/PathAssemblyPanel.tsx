@@ -7,6 +7,7 @@ import { PATH_ENDS } from '../../shared/path-assembly/bridge-link-contracts'
 import { DEFAULT_PLATFORM_FENCE_INSET_MM } from '../../shared/path-assembly/platform-fence-binding'
 import { isCoolantPipeSection, isPipeBoundary } from '../../shared/path-assembly/pipe-geometry'
 import { rootSurfaceElevation } from '../../shared/geometry/support-sample'
+import { isTrailMaterial } from '../../shared/geometry/trail-appearance'
 import { effectiveEditLocked } from '../../shared/commands/layers'
 import type { RouteWidthSection } from '../../shared/geometry/route-width'
 import { fenceRoutePoints } from '../../shared/path-assembly/fitted-layout'
@@ -41,13 +42,14 @@ export default function PathAssemblyPanel({ scene, layerId, path, fence, mode, d
   const previous = path?.assembly ?? fence?.fence, priorRecipe = previous?.recipe
   const bridge = path?.assembly?.bridge, isFence = mode === 'fence', converting = mode === 'bridge-conversion'
   const isBridge = !isFence && (!path || !!bridge || converting)
+  const timberDefault = converting || isBridge && !path && Object.values(scene.materials).some(item => isTrailMaterial(item.id))
   const editLocalWidth = !!path?.assembly && !isBridge && !Object.values(scene.pathAttachments ?? {}).some(row => row.pathId === path.id)
   const unit = scene.units.display
   const [pointsText, setPointsText] = useState(path ? pointText(path.centerlineMm) : fence ? pointText(fenceRoutePoints(fence)) : '')
   const [closed, setClosed] = useState(fence?.closed ?? false)
   const [width, setWidth] = useState(path?.widthMm ?? 2400)
   const [widthSections, setWidthSections] = useState<RouteWidthSection[]>(() => path?.widthSections ?? [])
-  const [finish, setFinish] = useState(bridge?.finish ?? (converting ? 'timber' : 'steel'))
+  const [finish, setFinish] = useState(bridge?.finish ?? (timberDefault ? 'timber' : 'steel'))
   const [roadMaterial, setRoadMaterial] = useState(path?.surfaceStyle?.base.materialRef.id ?? '')
   const [elevation, setElevation] = useState(bridge?.elevationMm ?? (converting && path?.supportRefs[0] ? rootSurfaceElevation(scene, path.supportRefs[0]) ?? 0 : 0))
   const [visibility, setVisibility] = useState(fence?.visibility ?? bridge?.visibility ?? path?.visibility ?? 'public')
@@ -55,12 +57,12 @@ export default function PathAssemblyPanel({ scene, layerId, path, fence, mode, d
   const [style, setStyle] = useState<StyleForm>(() => priorRecipe ? {
     source: sectionOption(priorRecipe.section), defaults: { lengthMm: 'lengthMm' in priorRecipe.section ? priorRecipe.section.lengthMm : 2000,
       dimensions: priorRecipe.dimensions, fit: priorRecipe.fit, lamps: priorRecipe.lamps, structure: path?.assembly?.recipe.structure },
-  } : converting ? { source: 'timber', defaults: styleDefaults(scene, 'timber') }
+  } : timberDefault ? { source: 'timber', defaults: styleDefaults(scene, 'timber') }
     : isFence ? { source: 'profile:ironPickets', defaults: styleDefaults(scene, 'profile:ironPickets') }
     : isBridge ? { source: 'profile:boxGirder', defaults: { ...styleDefaults(scene, 'profile:boxGirder'), lamps: { every: 2 } } }
     : { source: 'steel', defaults: styleDefaults(scene, 'steel') })
   const [sides, setSides] = useState<PathAssemblyRecipe['sides']>(path?.assembly?.recipe.sides ?? 'both')
-  const [shoulder, setShoulder] = useState(path?.assembly?.recipe.shoulderMm ?? (isBridge ? 720 : 460))
+  const [shoulder, setShoulder] = useState(path?.assembly?.recipe.shoulderMm ?? (isBridge ? timberDefault && !converting ? 210 : 720 : 460))
   const [endClearance, setEndClearance] = useState(priorRecipe?.endClearanceMm ?? (isFence ? 0 : 200))
   const [gaps, setGaps] = useState<NonNullable<PathAssemblyRecipe['gaps']>>(priorRecipe?.gaps ?? [])
   const priorBinding = fence?.fence?.platformBinding
@@ -108,7 +110,8 @@ export default function PathAssemblyPanel({ scene, layerId, path, fence, mode, d
         ...(editLocalWidth && (widthSections.length || path.widthSections) ? { widthSections: readPathWidthSections(widthSections) } : {}) }
       const commands: SceneCommand[] = [command]
       if (isBridge) {
-        command.bridge = { finish, elevationMm: elevation, visibility }
+        command.bridge = { finish, elevationMm: elevation, visibility,
+          ...(!bridge && finish === 'timber' && !roadMaterial && !recipe.structure && { deckAppearance: 'boards-v1' as const }) }
         if (converting) command.roadRange = roadRange
         if (!path && roadMaterial) commands.push({ type: 'updatePath', id,
           changes: { surfaceStyle: outdoorInspectorStyle(scene, roadMaterial, null, 'path') } })
@@ -182,12 +185,18 @@ export default function PathAssemblyPanel({ scene, layerId, path, fence, mode, d
     {!isFence && <NumberInput label="通行净宽" ariaLabel="装配通行净宽" value={width} displayUnit={unit} onCommit={setWidth}/>}
     {editLocalWidth && <PathLocalWidthFields sections={widthSections} setSections={setWidthSections} widthMm={width} unit={unit}/>}
     {isBridge && <>
-      <label>桥梁结构饰面<select aria-label="桥梁结构饰面" value={finish} onChange={event => setFinish(event.target.value as typeof finish)}>
+      <label>桥梁结构饰面<select aria-label="桥梁结构饰面" value={finish} onChange={event => {
+        const value = event.target.value as typeof finish
+        setFinish(value)
+        if (!path && value === 'timber' && style.source === 'profile:boxGirder') {
+          setStyle({ source: 'timber', defaults: styleDefaults(scene, 'timber') })
+        }
+      }}>
         <option value="steel">钢构</option><option value="timber">木构</option>
       </select></label>
       {!path && roadMaterialField}
       <NumberInput label="桥面高程" value={elevation} displayUnit={unit} onCommit={setElevation}/>
-      <small>路线两端接到与桥面等高的地面。遇到高差时可用阶梯或坡道接入。</small>
+      <small>新建木桥时，未选铺面会按桥跨排木板。路线两端接到与桥面等高的地面，遇到高差时可用阶梯或坡道接入。</small>
     </>}
     <StyleSourceSelect scene={scene} value={style.source} allowEmpty={!isFence} onChange={source => setStyle({ source, defaults: styleDefaults(scene, source) })}/>
     {(style.source === 'profile:coolantPipe' || style.source.startsWith('prefab:') && isCoolantPipeSection(scene.prefabDefinitions[style.source.slice(7)]?.members ?? []))

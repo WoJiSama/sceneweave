@@ -1,7 +1,8 @@
+import polygonClipping, { type MultiPolygon } from 'polygon-clipping'
 import { setCanvasBlur, supportsCanvasFilter } from './canvas-filter.js'
 import { horizontalDirectionToLight } from '../../../shared/visual/directional-light.js'
 import type { BoundsMm, PointMm, ShadowStyle } from '../../../shared/model/scene.js'
-import type { ProjectedVisualBoundary, ProjectedVisualFilter, Projection } from '../../../shared/projection/types.js'
+import type { ProjectedSurface, ProjectedVisualBoundary, ProjectedVisualFilter, Projection } from '../../../shared/projection/types.js'
 import { VISUAL_FILTER_TINTS } from '../../../shared/visual/visual-filter-color.js'
 import { prepareColorFilter } from './color-filter.js'
 import { checkCancelled } from '../../../shared/ports/resources.js'
@@ -100,6 +101,17 @@ function excludeHighGround(ctx: CanvasRenderingContext2D, projection: Projection
   for (const points of high.excludedRings) addRing(path, points)
   ctx.clip(path, 'evenodd')
 }
+
+function clipReplacedCliffPaint(ctx: CanvasRenderingContext2D, boundary: ProjectedVisualBoundary, bounds: BoundsMm, padding: number): void {
+  for (const i of boundary.replacedCliffSpans ?? []) {
+    const a = boundary.points[i], b = boundary.points[(i + 1) % boundary.points.length]
+    const path = new Path2D()
+    path.rect(bounds.x - padding, bounds.y - padding, bounds.width + padding * 2, bounds.height + padding * 2)
+    addRing(path, corridor(a, b, padding * 2))
+    ctx.clip(path, 'evenodd')
+  }
+}
+
 function connectionsFor(projection: Projection, boundary: ProjectedVisualBoundary): ProjectedConnection[] {
   return boundaryConnections(projection.connections, boundary.points, boundary.closed, boundary.terrainAreaIds)
 }
@@ -342,9 +354,15 @@ function drawCliffFace(ctx: CanvasRenderingContext2D, boundary: ProjectedVisualB
 
 /** Surface pass: continuous bands precede furniture and walls. */
 export function drawVisualBoundaries(ctx: CanvasRenderingContext2D, projection: Projection, signal?: AbortSignal, readFrequently = false, spatialTexture = false): void {
-  const visual = projection.visual
-  if (!visual) return
-  const byId = new Map(visual.boundaries.map(boundary => [boundary.id, boundary]))
+  const source = projection.visual
+  if (!source) return
+  const byId = new Map(source.boundaries.map(boundary => [boundary.id, boundary]))
+  const fullyReplaced = (look: VisualEdgeLook) => {
+    const boundary = look.kind === 'cliff' && byId.get(look.boundaryId)
+    return boundary && boundary.replacedCliffSpans?.length === boundary.points.length - Number(!boundary.closed)
+  }
+  const edgeLooks = source.edgeLooks.filter(look => !fullyReplaced(look))
+  const visual = edgeLooks.length === source.edgeLooks.length ? source : { ...source, edgeLooks }
   const spatialRock = (look: VisualEdgeLook) => spatialTexture && look.kind === 'cliff' && !!byId.get(look.boundaryId)?.terrainAreaIds.length
   // Share only geometry across compatible directed endpoints. Each record
   // still paints at its original position with its own high-side/opening clip.
@@ -378,8 +396,10 @@ export function drawVisualBoundaries(ctx: CanvasRenderingContext2D, projection: 
         if (!boundary) continue
         buffer.ctx.save(); clipInlayPaint(buffer.ctx, projection, look.id); buffer.ctx.fillStyle = `rgb(${Math.round(255 * (1 - look.opacity * .23))},${Math.round(255 * (1 - look.opacity * .21))},${Math.round(255 * (1 - look.opacity * .21))})`; excludeHighGround(buffer.ctx, projection, highGround(boundary)); clipConnectionOpenings(buffer.ctx, projection.bounds, connectionsFor(projection, boundary))
         const shift = look.widthMm * .85, dx = Math.cos(direction) * shift, dy = Math.sin(direction) * shift
+        const replaced = new Set(boundary.replacedCliffSpans)
         // A neutral-white darken mask takes the maximum shadow at joins, then multiplies once.
         for (let i = 0; i < boundary.points.length - (boundary.closed ? 0 : 1); i++) {
+          if (replaced.has(i)) continue
           const a = boundary.points[i], b = boundary.points[(i + 1) % boundary.points.length]
           buffer.ctx.fill(ringsPath([[a, b, { x: b.x + dx, y: b.y + dy }, { x: a.x + dx, y: a.y + dy }]]))
         }
@@ -396,9 +416,8 @@ export function drawVisualBoundaries(ctx: CanvasRenderingContext2D, projection: 
   }
   // The height-aware profile resolves all face intersections together before
   // any face is painted; subsequent shore/grass records retain their order.
-  const terrainCliffs = planTerrainCliffs(spatialTexture
-    ? { ...projection, visual: { ...visual, edgeLooks: visual.edgeLooks.filter(look => !spatialRock(look) || isWeatheredCliffProfile(look.renderProfile)) } }
-    : projection)
+  const terrainCliffs = planTerrainCliffs({ ...projection, visual: spatialTexture
+    ? { ...visual, edgeLooks: visual.edgeLooks.filter(look => !spatialRock(look) || isWeatheredCliffProfile(look.renderProfile)) } : visual })
   for (const face of terrainCliffs) {
     if (!face.shadowRings.length || spatialTexture && isWeatheredCliffProfile(face.look.renderProfile)) continue
     const boundary = byId.get(face.look.boundaryId)
@@ -441,12 +460,15 @@ export function drawVisualBoundaries(ctx: CanvasRenderingContext2D, projection: 
     const boundary = byId.get(look.boundaryId)
     if (!boundary || !intersectsVisualBounds(minMaxBounds(boundary.points, edgeLookPaintPadding(look)), projection.bounds)) continue
     const connections = connectionsFor(projection, boundary)
-    if (look.kind === 'cliff' && look.renderProfile === 'rockRelief5') {
-      drawRibbonTiles(ctx, projection, boundary, look, highGround(boundary), connections, ribbonByLook.get(look.id))
-      continue
-    }
     ctx.save()
     try {
+    if (look.kind === 'cliff') {
+      clipReplacedCliffPaint(ctx, boundary, projection.bounds, edgeLookPaintPadding(look))
+      if (look.renderProfile === 'rockRelief5') {
+        drawRibbonTiles(ctx, projection, boundary, look, highGround(boundary), connections, ribbonByLook.get(look.id))
+        continue
+      }
+    }
     clipInlayPaint(ctx, projection, look.id)
     clipConnectionOpenings(ctx, projection.bounds, connections)
     if (look.kind !== 'cliff') clipBoundaryTerrainCovers(ctx, projection, boundary, edgeLookPaintPadding(look))
@@ -519,6 +541,37 @@ function applyExposure(ctx: CanvasRenderingContext2D, projection: Projection, ex
   } finally { release(buffer.surface) }
 }
 
+function clipOutsideCanyonSun(ctx: CanvasRenderingContext2D, projection: Projection): void {
+  const { x, y, width, height } = projection.bounds
+  const canyon = (area: ProjectedSurface) => area.reliefFinish === 'canyon-strata-v1' || area.waterSurface?.flow === 'mountain-stream-v2'
+  const regions = (area: ProjectedSurface) => area.regionsMm ?? [{ outerMm: area.points, holesMm: [] }]
+  const polygons = (area: ProjectedSurface): MultiPolygon => regions(area).map(region =>
+    [region.outerMm, ...region.holesMm].map(ring => ring.map(p => [p.x, p.y])))
+  const clipOutside = (exposed: MultiPolygon) => {
+    if (!exposed.length) return
+    const outside = new Path2D(); outside.rect(x, y, width, height)
+    for (const component of exposed) for (const ring of component) addRing(outside, ring.map(([x, y]) => ({ x, y })))
+    ctx.clip(outside, 'evenodd')
+  }
+  const wet: MultiPolygon[] = []
+  for (let i = 0; i < projection.terrain.length; i++) {
+    const area = projection.terrain[i]
+    if (!canyon(area)) continue
+    const box = minMaxBounds(area.points)
+    const covers = [...projection.terrain.slice(i + 1).filter(above => !above.bridgeSupport && !canyon(above)), ...projection.rooms]
+      .filter(above => intersectsVisualBounds(minMaxBounds(above.points), box))
+    if (!intersectsVisualBounds(box, projection.bounds)) continue
+    // A painted room or other foreground surface keeps its own light grade.
+    const exposed = covers.length ? polygonClipping.difference(polygons(area), ...covers.map(polygons)) : polygons(area)
+    if (area.waterSurface?.flow === 'mountain-stream-v2') {
+      if (exposed.length) wet.push(exposed)
+    } else clipOutside(exposed)
+  }
+  // Adjacent reaches need one inverse mask. Intersecting their separate
+  // antialiased masks lets the sunlight wash through at the shared edge.
+  if (wet.length) clipOutside(wet.length === 1 ? wet[0] : polygonClipping.union(wet[0], ...wet.slice(1)))
+}
+
 /** Atmosphere only sees the audience-filtered projection. Final opaque masks run afterwards. */
 export function drawVisualAtmosphere(ctx: CanvasRenderingContext2D, projection: Projection, signal?: AbortSignal, readFrequently = false, amount = 1, includeFilters = true): void {
   const visual = projection.visual
@@ -536,6 +589,7 @@ export function drawVisualAtmosphere(ctx: CanvasRenderingContext2D, projection: 
     }
     ctx.globalAlpha = amount * Math.min(.45, directional.intensity * .16)
     ctx.fillStyle = directional.color
+    if (directional.kind === 'sun') clipOutsideCanyonSun(ctx, projection)
     ctx.fillRect(b.x, b.y, b.width, b.height)
     ctx.restore()
   }

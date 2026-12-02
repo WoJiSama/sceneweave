@@ -13,6 +13,12 @@ function WaterFields({ water, onChange }: { water: WaterSurface; onChange: (valu
     <label>浪花颜色<input aria-label="浪花颜色" type="color" value={water.highlightColor} onChange={event => onChange({ ...water, highlightColor: event.target.value })}/></label>
     <NumberInput label="浪纹间距" value={water.waveSpacingMm} onCommit={waveSpacingMm => onChange({ ...water, waveSpacingMm })}/>
     <NumberInput label="浪纹方向" unit="°" value={water.waveDirectionDeg} onCommit={waveDirectionDeg => onChange({ ...water, waveDirectionDeg })}/>
+    <label>水流表现<select aria-label="水流表现" value={water.flow ?? ''} onChange={event => {
+      const { flow: _, ...base } = water
+      const flow = event.target.value as WaterSurface['flow'] | ''
+      onChange(flow ? { ...base, flow } : base)
+    }}><option value="">水面浪纹</option><option value="stream">溪流与碎白水</option><option value="rapids">碎流与回水</option>
+      <option value="mountain-stream">山溪与跌水泡沫</option><option value="mountain-stream-v2">河谷的细流与跌水</option></select></label>
     <label>浪纹强度<input aria-label="浪纹强度" type="number" min={0} max={1} step={.05} value={water.waveStrength} onChange={event => onChange({ ...water, waveStrength: Number(event.target.value) })}/></label>
     <label>水体清澈度<input aria-label="水体清澈度" type="number" min={0} max={1} step={.05} value={water.clarity} onChange={event => onChange({ ...water, clarity: Number(event.target.value) })}/></label>
   </>

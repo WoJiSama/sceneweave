@@ -5,8 +5,8 @@ import { createRouteSupportCheck, pathPolygon } from '../src/shared/geometry/geo
 import { checkTerrainRoute } from '../src/shared/geometry/terrain-travel'
 import { planStaircase } from '../src/shared/stairs/geometry'
 import { projectScene } from '../src/shared/projection/projection'
-import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openSceneObjects, openTerrainTask } from './workspace-navigation-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
+import { openSceneObjects, openTerrainTask, openWorkspaceModule } from './workspace-navigation-helpers'
 import { openDetailsBySummary } from './workspace-ux-helpers'
 
 const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
@@ -46,6 +46,23 @@ async function adoptRoad(page: Page) {
   await review(page).getByRole('button', { name: '采用室外修改', exact: true }).click()
   await keyboardWorkspaceSaved(page)
 }
+
+test('selecting Road once on a narrow screen reveals its settings and can start drawing', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await createKeyboardProject(page, '窄屏画路')
+  await expect(page.getByTestId('workspace-layout')).toHaveAttribute('data-narrow', 'true')
+  const terrain = await openWorkspaceModule(page, '地形')
+  await terrain.getByRole('group', { name: '地形任务', exact: true }).getByRole('button', { name: /^绘制地形/ }).click()
+  await terrain.getByRole('group', { name: '室外任务', exact: true }).getByRole('button', { name: /^道路/ }).click()
+
+  const road = terrain.getByRole('region', { name: '道路参数', exact: true })
+  await expect(road.getByRole('heading', { name: '道路', exact: true })).toBeFocused()
+  await expect(road.getByLabel('室外通路净宽', { exact: true })).toBeInViewport()
+  await expect(page.getByTestId('workspace-inspector')).toHaveAttribute('data-open', 'false')
+  await road.getByRole('button', { name: '在画布拖画道路', exact: true }).click()
+  await expect(terrain).toHaveAttribute('data-open', 'false')
+  await expect(page.getByRole('status', { name: '地形绘制提示', exact: true })).toBeVisible()
+})
 
 test('dragged roads preserve a supported stroke and keep an excavated switchback and its stairs through undo and backup import', async ({ page }, info) => {
   test.setTimeout(240000)

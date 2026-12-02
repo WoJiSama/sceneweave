@@ -3,9 +3,14 @@ import { drawLineProfile } from './line-profiles.js'
 import type { BoundsMm, BridgeArt, PointMm } from '../../../shared/model/scene.js'
 import type { ProjectedBridge } from '../../../shared/projection/types.js'
 import { industrialFaceLight, shadeIndustrialFace, type IndustrialFaceEnvironment } from './industrial-face-light.js'
+import { connectionArcFrame } from '../../../shared/geometry/connection-route.js'
+import { connectionBandCenterline, polylineSides } from '../../../shared/geometry/geometry.js'
+import { terrainRandomUnit } from '../../../shared/terrain-generation/field.js'
 
 const steel = { outer: '#10191E', edge: '#303C42', trim: '#596C73', highlight: '#6C7E82', bolt: '#899999' }
 const timber = { outer: '#2D211A', edge: '#654631', trim: '#AD8257', highlight: '#BD9160', bolt: '#594034' }
+export const isRoughTimberDeck = (appearance: ProjectedBridge['deckAppearance']) =>
+  appearance === 'rough-boards-v1' || appearance === 'rough-boards-v2'
 
 export function drawBridgeContactShadow(ctx: CanvasRenderingContext2D, bridge: ProjectedBridge, offset: PointMm): void {
   const transform = ctx.getTransform()
@@ -18,14 +23,17 @@ export function drawBridgeContactShadow(ctx: CanvasRenderingContext2D, bridge: P
   ctx.restore()
 }
 
-export function drawBridgeDeckEdge(ctx: CanvasRenderingContext2D, cap: [PointMm, PointMm], finish: ProjectedBridge['finish']): void {
+export function drawBridgeDeckEdge(ctx: CanvasRenderingContext2D, cap: [PointMm, PointMm], finish: ProjectedBridge['finish'],
+  appearance?: ProjectedBridge['deckAppearance']): void {
   const [a, b] = cap, width = Math.hypot(b.x - a.x, b.y - a.y)
-  const inset = (p: PointMm) => ({ x: p.x + (a.y - b.y) * 54 / width, y: p.y + (b.x - a.x) * 54 / width })
+  const rough = finish === 'timber' && isRoughTimberDeck(appearance)
+  const depth = rough ? 22 : 54
+  const inset = (p: PointMm) => ({ x: p.x + (a.y - b.y) * depth / width, y: p.y + (b.x - a.x) * depth / width })
   const innerA = inset(a), innerB = inset(b), colors = finish === 'steel' ? steel : timber
   ctx.save()
-  ctx.fillStyle = colors.outer
+  ctx.fillStyle = rough ? colors.edge : colors.outer
   ctx.fill(ring([a, b, innerB, innerA]))
-  line(ctx, innerA.x, innerA.y, innerB.x, innerB.y, 17, colors.trim)
+  line(ctx, innerA.x, innerA.y, innerB.x, innerB.y, rough ? 9 : 17, colors.trim)
   ctx.restore()
 }
 
@@ -51,6 +59,174 @@ function ring(points: readonly PointMm[]): Path2D {
   for (const p of points.slice(1)) body.lineTo(p.x, p.y)
   body.closePath()
   return body
+}
+
+const mixPoint = (a: PointMm, b: PointMm, t: number) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+
+export function roughTimberDeckParts(bridge: ProjectedBridge) {
+  const centerline = connectionBandCenterline(bridge.centerlineMm), frame = connectionArcFrame(centerline)
+  const half = bridge.widthMm / 2, shoulder = bridge.boardShoulderMm ?? 0, deckWidth = bridge.widthMm + shoulder * 2
+  const { left, right, leftEnds, rightEnds } = polylineSides(centerline, deckWidth)
+  const detailed = bridge.deckAppearance === 'rough-boards-v2'
+  const palette = detailed ? ['#A07B52', '#AD885B', '#977851', '#9C754F', '#B89665', '#896642', '#A47D55', '#AF8A60']
+    : ['#936541', '#A77C51', '#936E4A', '#B0865B', '#9B7654', '#836348', '#A8845E']
+  const boards: { outline: [PointMm, PointMm, PointMm, PointMm]; wornOutline?: PointMm[]; color: string; seed: string }[] = [], beams: PointMm[][] = []
+  const pitch = Math.max(detailed ? 316 : 298, frame.length / 480)
+  for (const [span, end] of frame.distances.slice(1).entries()) {
+    const start = frame.distances[span], length = end - start
+    const count = Math.max(1, Math.round(length / pitch)), width = length / count
+    const spanEnd = (indices: number[]) => indices[span + 1] - Number(indices[span + 1] - indices[span] === 2)
+    const point = (station: number, across: number) => {
+      const t = (station - start) / length
+      return mixPoint(mixPoint(left[leftEnds[span]], left[spanEnd(leftEnds)], t),
+        mixPoint(right[rightEnds[span]], right[spanEnd(rightEnds)], t), .5 + across / deckWidth)
+    }
+    const at = (i: number) => start + width * (i + (i > 0 && i < count ? (terrainRandomUnit(`${span}/${i}`, 'plank width') - .5) * .54 : 0))
+    const beamHalf = Math.min(76, half * .15)
+    for (const side of [-1, 1]) {
+      const lane = side * half * .70, a = lane - beamHalf, b = lane + beamHalf
+      beams.push([point(start, a), point(start, b), point(end, b), point(end, a)])
+    }
+    for (let i = 0; i < count; i++) {
+      const seed = `${span}/${i}`, random = (key: string) => terrainRandomUnit(seed, key)
+      const clearance = detailed ? Math.min(width * .078, 9 + 9 * random('joint')) : Math.min(width * .065, 4 + 6 * random('joint'))
+      const front = at(i) + (i === 0 ? 0 : clearance), back = at(i + 1) - (i + 1 === count ? 0 : clearance)
+      const reach = (key: string) => half + (detailed ? Math.min(146, shoulder) * (.27 + .67 * random(key)) : Math.min(122, shoulder) * (.11 + .85 * random(key)))
+      const outline: (typeof boards)[number]['outline'] = [point(front, -reach('left front')), point(front, reach('right front')),
+        point(back, reach('right back')), point(back, -reach('left back'))]
+      const wornOutline = detailed ? outline.flatMap((point, k) => [
+        mixPoint(point, outline[(k + 3) % 4], (k % 2 ? .016 : .064) + random(`worn ${k}`) * .020),
+        mixPoint(point, outline[(k + 1) % 4], (k % 2 ? .064 : .016) + random(`split ${k}`) * .020),
+      ]) : undefined
+      boards.push({
+        outline, ...(wornOutline && { wornOutline }),
+        color: palette[Math.floor(random('wood pigment') * palette.length)], seed,
+      })
+    }
+  }
+  return { boards, beams }
+}
+
+function drawWornBoard(ctx: CanvasRenderingContext2D, board: ReturnType<typeof roughTimberDeckParts>['boards'][number]) {
+  const { outline: [a, b, c, d], wornOutline, seed, color } = board
+  const at = (u: number, v: number) => mixPoint(mixPoint(a, b, u), mixPoint(d, c, u), v)
+  const roll = (key: string) => terrainRandomUnit(seed, key)
+  const body = ring(wornOutline ?? board.outline)
+  ctx.fillStyle = color
+  ctx.fill(body)
+  ctx.save()
+  ctx.clip(body)
+  const split = (u: number, v: number, length: number, sway: number, width: number, color: string) => {
+    const from = at(u, v), curl = at(u + length * .56, v + sway), to = at(u + length, v - sway * .39)
+    ctx.strokeStyle = color; ctx.lineWidth = width
+    ctx.beginPath(); ctx.moveTo(from.x, from.y); ctx.quadraticCurveTo(curl.x, curl.y, to.x, to.y); ctx.stroke()
+  }
+  split(.01, .065, .98, .008, 27, '#F1CF989D')
+  split(.02, .18, .96, .029, 18, '#D8AC756B')
+  split(0, .93, 1, -.023, 37, '#412B24A9')
+  for (let j = 0; j < 12; j++) {
+    const u = roll(`start ${j}`) * .76, length = Math.min(1 - u, .16 + roll(`span ${j}`) * .61)
+    const v = .17 + roll(`line ${j}`) * .73, sway = (roll(`bend ${j}`) - .5) * .17
+    split(u, v, length, sway, 5 + roll(`weight ${j}`) * 17, j % 3 ? '#513922AC' : '#EAC18B9C')
+  }
+  const knotU = .11 + roll('knot location') * .78, knotV = .24 + roll('knot depth') * .49
+  if (roll('knot present') > .23) {
+    for (const [extent, arc, color] of [[.112, .26, '#553821B9'], [.078, .18, '#DDB783A2'], [.049, .14, '#503623E0']] as const) {
+      split(knotU - extent * .5, knotV, extent, arc, 13, color)
+      split(knotU - extent * .5, knotV, extent, -arc * .81, 13, color)
+    }
+  }
+  for (const u of [.174, .829]) {
+    const v = .43 + (roll(`peg ${u}`) - .5) * .29, pin = at(u, v)
+    dot(ctx, pin.x, pin.y, 18, '#473824')
+    const edge = at(u - .002, v - .018)
+    dot(ctx, edge.x, edge.y, 7, '#CEAA77')
+  }
+  ctx.restore()
+}
+
+function drawRoughTimberDeck(ctx: CanvasRenderingContext2D, bridge: ProjectedBridge) {
+  const { boards, beams } = roughTimberDeckParts(bridge)
+  ctx.save()
+  ctx.clip(ring(bridge.outline))
+  ctx.fillStyle = '#4D3627'
+  for (const beam of beams) ctx.fill(ring(beam))
+  for (const board of boards) {
+    if (board.wornOutline) { drawWornBoard(ctx, board); continue }
+    const { outline, color, seed } = board
+    const [a, b, c, d] = outline
+    const at = (u: number, v: number) => mixPoint(mixPoint(a, b, u), mixPoint(d, c, u), v)
+    ctx.fillStyle = color
+    ctx.fill(ring(outline))
+    const from = at(.025, .065), to = at(.975, .065)
+    line(ctx, from.x, from.y, to.x, to.y, 16, '#E9C69A75')
+    for (let n = 0; n < 3; n++) {
+      const row = .29 + n * .22, u = terrainRandomUnit(seed, `grain/${n}`)
+      const start = at(.10 + u * .29, row), bend = at(.53, row + .11 * (u - .45)), end = at(.91 - u * .20, row)
+      ctx.strokeStyle = n === 1 ? '#E4BE9495' : '#65463076'
+      ctx.lineWidth = 7 + u * 7
+      ctx.beginPath(); ctx.moveTo(start.x, start.y); ctx.quadraticCurveTo(bend.x, bend.y, end.x, end.y); ctx.stroke()
+    }
+    for (const u of [.17, .83]) {
+      const pin = at(u, .49)
+      dot(ctx, pin.x, pin.y, 14, '#503D2D')
+    }
+  }
+  ctx.restore()
+}
+
+/** Lay boards across the travel direction and fit the run to each span. */
+export function drawTimberDeck(ctx: CanvasRenderingContext2D, bridge: ProjectedBridge, surface: Path2D | readonly PointMm[]) {
+  if (isRoughTimberDeck(bridge.deckAppearance)) { drawRoughTimberDeck(ctx, bridge); return }
+  const clip = surface instanceof Path2D ? surface : ring(surface)
+  const centerline = connectionBandCenterline(bridge.centerlineMm)
+  const frame = connectionArcFrame(centerline), pitch = Math.max(310, frame.length / 640)
+  const { left, right, leftEnds, rightEnds } = polylineSides(centerline, bridge.widthMm)
+  const mix = (a: PointMm, b: PointMm, t: number) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+  const half = bridge.widthMm / 2, palette = ['#A58055', '#B09369', '#A4825E', '#9A754F', '#B7986D', '#AD865B']
+  ctx.save()
+  ctx.clip(clip)
+  ctx.clip(ring(bridge.outline))
+  ctx.fillStyle = '#543B2A'
+  ctx.fill(clip)
+  for (const [span, end] of frame.distances.slice(1).entries()) {
+    const start = frame.distances[span], length = end - start
+    const count = Math.max(1, Math.round(length / pitch)), width = length / count
+    const spanEnd = (indices: number[]) => indices[span + 1] - Number(indices[span + 1] - indices[span] === 2)
+    const boardPoint = (station: number, across: number) => {
+      const t = (station - start) / length
+      const a = mix(left[leftEnds[span]], left[spanEnd(leftEnds)], t)
+      const b = mix(right[rightEnds[span]], right[spanEnd(rightEnds)], t)
+      return mix(a, b, .5 + across / bridge.widthMm)
+    }
+    const at = (i: number) => start + width * (i + (i > 0 && i < count ? (terrainRandomUnit(`${span}/${i}`, 'plank width') - .5) * .29 : 0))
+    for (let i = 0; i < count; i++) {
+      const seed = `${span}/${i}`, random = (key: string) => terrainRandomUnit(seed, key)
+      const clearance = Math.min(width * .12, 9 + 5 * random('joint'))
+      const a = at(i) + clearance, b = at(i + 1) - clearance
+      const inset = 5 + random('worn end') * Math.min(42, half * .08)
+      const sides = half - inset
+      const frontLeft = boardPoint(a, -sides), frontRight = boardPoint(a, sides)
+      const backLeft = boardPoint(b, -sides), backRight = boardPoint(b, sides)
+      ctx.fillStyle = palette[Math.floor(random('wood pigment') * palette.length)]
+      ctx.fill(ring([frontLeft, frontRight, backRight, backLeft]))
+      line(ctx, frontLeft.x, frontLeft.y, frontRight.x, frontRight.y, Math.min(19, width * .12), '#D8B68C')
+      for (let k = 0; k < 4; k++) {
+        const across = (random(`grain start ${k}`) - .5) * sides
+        const position = a + (b - a) * (.24 + .18 * k)
+        const from = boardPoint(position, across - sides * .31), to = boardPoint(position, across + sides * (.17 + random(`grain span ${k}`) * .24))
+        const bend = boardPoint(position + (random(`grain bend ${k}`) - .54) * width * .21, across)
+        ctx.strokeStyle = k % 3 ? '#65442A64' : '#E9C89770'
+        ctx.lineWidth = Math.min(19, Math.max(6, width * .055))
+        ctx.beginPath(); ctx.moveTo(from.x, from.y); ctx.quadraticCurveTo(bend.x, bend.y, to.x, to.y); ctx.stroke()
+      }
+      for (const sign of [-1, 1]) {
+        const nail = boardPoint((a + b) / 2, sign * sides * .73)
+        dot(ctx, nail.x, nail.y, Math.min(23, width * .09), '#42382B')
+      }
+    }
+  }
+  ctx.restore()
 }
 
 const hardwarePaint = {
@@ -116,6 +292,7 @@ export function drawBridgeLandings(ctx: CanvasRenderingContext2D, bridge: Projec
  * and stiffeners over those same faces, including each bend and landing. */
 export function drawBridgeSides(ctx: CanvasRenderingContext2D, bridge: ProjectedBridge, offset: PointMm, perimeter: [PointMm, PointMm][],
   environment?: IndustrialFaceEnvironment): void {
+  if (isRoughTimberDeck(bridge.deckAppearance)) return
   const colors = bridge.finish === 'steel' ? steel : timber
   const faceEnvironment = bridge.structure && bridge.finish === 'steel' ? environment : undefined
   const points = bridge.outline, origin = points[0]
@@ -192,6 +369,7 @@ export function paintGirderFlanges(finish: ProjectedBridge['finish'], flange: (f
 
 /** Solid shoulders and perimeter cladding. The route owns the wearing surface. */
 export function drawBridgeStructure(ctx: CanvasRenderingContext2D, bridge: ProjectedBridge, perimeter?: Path2D): void {
+  if (isRoughTimberDeck(bridge.deckAppearance)) return
   const colors = bridge.finish === 'steel' ? steel : timber
   const outside = ring(bridge.outline)
   ctx.save()

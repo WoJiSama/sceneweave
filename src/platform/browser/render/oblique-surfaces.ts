@@ -4,10 +4,12 @@ import { reliefBounds, reliefGridPoint, reliefSegmentCuts } from '../../../share
 import { roadSpanTriangles, type RoadVertex } from '../../../shared/geometry/road-surface.js'
 import { connectionArcFrame } from '../../../shared/geometry/connection-route.js'
 import { playerMaskRings } from '../../../shared/projection/player-mask.js'
+import { defaultTimberDeck } from '../../../shared/projection/paths.js'
 import { planStaircase, staircasePatch, staircasePointAt } from '../../../shared/stairs/geometry.js'
 import { defaultStaircase } from '../../../shared/stairs/contracts.js'
 import { staircaseMaterial } from '../../../shared/stairs/catalog.js'
 import type { BoundsMm, PointMm, SurfaceStyle } from '../../../shared/model/scene.js'
+import type { WaterSurface } from '../../../shared/ocean/contracts.js'
 import { spatialOpeningRange, spatialWallHeight } from '../../../shared/model/building-height.js'
 import type { ProjectedConnection, ProjectedPath, ProjectedSurface, ProjectedTerrainEdge, Projection } from '../../../shared/projection/types.js'
 import type { StaircaseGeometry } from '../../../shared/stairs/geometry.js'
@@ -20,9 +22,17 @@ import { gradedRiserPalette, gradedRoadDecks, gradedStoneJoint } from './graded-
 import { ERODED_CLIFF_PROFILE, isWeatheredCliffProfile, spatialCliffProfile, STRATIFIED_CLIFF_PROFILE, weatheredCliffWidth } from '../../../shared/visual/terrain-cliff-plan.js'
 import type { VisualEdgeLook } from '../../../shared/visual/types.js'
 import { cliffStrata, strataColor } from './stratified-cliff.js'
-import { ERODED_ROCK_STEPS_PROFILE, planWeatheredRockSteps, usesWeatheredRockSteps } from './weathered-rock-steps.js'
+import { ERODED_ROCK_STEPS_PROFILE, planWeatheredRockSteps, usesCanyonRockSteps, usesWeatheredRockSteps } from './weathered-rock-steps.js'
 import { paintWeatheredCliffTexture, weatheredCliffPeriod, WEATHERED_CLIFF_TEXTURE_SIZE } from './weathered-cliff.js'
 import { terrainValueNoise } from '../../../shared/terrain-generation/field.js'
+import { drawBridgeStructure, drawTimberDeck, isRoughTimberDeck, roughTimberDeckParts } from './path-assembly.js'
+import { edgePatternNoise, mountainWaterfallChannels, naturalEdgeColor, naturalEdgeSection, waterfallFacePattern, weatheredLedgeCover, weatheredRockTone } from '../../../shared/visual/natural-edge-profile.js'
+import { canyonWallGrain } from './canyon-rock-paint.js'
+import { canyonWallSection, canyonWetRockTone, type CanyonWallSection } from './canyon-wall-section.js'
+import { terrainEdgeRuns } from './terrain-edge-bands.js'
+import { isTerrainCutFace, terrainReachToBounds, visibleTerrainSpan } from './terrain-edge-bounds.js'
+import { drawWhitewaterFace } from './mountain-stream-detail.js'
+import { detailWaterfallSection, naturalEdgeOpeningClearance, usesSharedWaterfallSection, type DetailWaterfallSection } from './waterfall-section.js'
 
 const rings = (polygon: Polygon) => polygon.map(ring => {
   const closed = ring.length > 1 && ring[0][0] === ring.at(-1)![0] && ring[0][1] === ring.at(-1)![1]
@@ -98,10 +108,13 @@ function stratifiedEdges(projection: Projection) {
   return looks
 }
 
-interface WeatheredCourse {
-  look: VisualEdgeLook
+interface CliffCourse {
   material: MeshMaterial
   u: (p: PointMm) => number
+}
+
+interface WeatheredCourse extends CliffCourse {
+  look: VisualEdgeLook
 }
 
 function weatheredEdges(input: SurfaceMeshes) {
@@ -146,8 +159,27 @@ function weatheredEdges(input: SurfaceMeshes) {
   return { courses, normals, vertexKey }
 }
 
+function naturalCliffNormals(edges: readonly ProjectedTerrainEdge[]) {
+  const values = new Map<string, PointMm>()
+  const key = (edge: ProjectedTerrainEdge, p: PointMm) => {
+    const owner = edge.neighborElevationMm > edge.elevationMm ? edge.neighborAreaId : edge.sourceAreaId
+    return JSON.stringify([owner, p.x, p.y, edge.naturalFinish?.form])
+  }
+  for (const edge of edges) {
+    if (!edge.naturalFinish) continue
+    const dx = edge.end.x - edge.start.x, dy = edge.end.y - edge.start.y, length = Math.hypot(dx, dy)
+    if (!length) continue
+    const direction = edge.neighborElevationMm > edge.elevationMm ? -1 : 1
+    for (const point of [edge.start, edge.end]) {
+      const id = key(edge, point), n = values.get(id) ?? { x: 0, y: 0 }
+      values.set(id, { x: n.x + direction * dy / length, y: n.y - direction * dx / length })
+    }
+  }
+  return (edge: ProjectedTerrainEdge, point: PointMm) => values.get(key(edge, point))
+}
+
 function addWeatheredCliff(input: SurfaceMeshes, edge: ProjectedTerrainEdge, course: WeatheredCourse,
-  outward: (p: PointMm) => PointMm, a: PointMm, b: PointMm, pz: number, qz: number, pl: number, ql: number) {
+  outward: (p: PointMm) => PointMm, a: PointMm, b: PointMm, pz: number, qz: number, pl: number, ql: number, cutFace: boolean) {
   const { projection, ground, mesh } = input
   const openings = projection.connections.filter(connection => !connection.inlayFootprintMm && connection.surfaceIds?.includes(edge.sourceAreaId))
     .flatMap(connection => {
@@ -165,7 +197,7 @@ function addWeatheredCliff(input: SurfaceMeshes, edge: ProjectedTerrainEdge, cou
   const section = (p: PointMm, high: number, low: number) => {
     const n = outward(p), rise = Math.max(0, high - low), width = weatheredCliffWidth(course.look, p, rise)
     const setback = Math.min(Infinity, ...openings.map(({ a, b, radius }) => distanceToSegment(p, a, b) - radius))
-    const reach = Math.min(width.foot * .68, Math.max(0, setback * .82))
+    const reach = cutFace ? 0 : Math.min(width.foot * .68, Math.max(0, setback * .82), terrainReachToBounds(p, n, projection.bounds))
     const shoulder = Math.max(0, .32 + .77 * terrainValueNoise(course.look.seed, 'eroded rock ledge', p.x / (1770 * scale), p.y / (1430 * scale)))
     const at = (reach: number) => ({ x: p.x + reach * n.x, y: p.y + reach * n.y })
     const toe = at(reach), neighbor = ground.levels.get(edge.neighborAreaId ?? '')
@@ -181,22 +213,181 @@ function addWeatheredCliff(input: SurfaceMeshes, edge: ProjectedTerrainEdge, cou
   }
 }
 
+function addNaturalCliff(input: SurfaceMeshes, edge: ProjectedTerrainEdge, a: PointMm, b: PointMm,
+  highA: number, highB: number, lowA: number, lowB: number, outward: (p: PointMm) => PointMm,
+  receiver: ProjectedSurface | undefined, cutFace: boolean, rockGrain?: HTMLCanvasElement, fallTexture?: HTMLCanvasElement, canyonWall?: CliffCourse,
+  fallSection?: DetailWaterfallSection) {
+  const style = edge.naturalFinish!, center = midpoint(a, b)
+  const water = style.form === 'waterfall'
+  const mountainFall = water && receiver?.waterSurface?.flow === 'mountain-stream'
+  const channels = mountainFall ? mountainWaterfallChannels(style, edge.start, edge.end) : undefined
+  const weathered = (style.form === 'layered' || style.form === 'stone') && !!style.weathering
+  const rise = (highA + highB - lowA - lowB) / 2
+  const normal = outward(center)
+  const clearance = fallSection ? undefined : naturalEdgeOpeningClearance(edge, input.projection.connections)
+  const rockA = canyonWall && canyonWallSection(style, a, highA - lowA, highA - input.zOffset)
+  const rockB = canyonWall && canyonWallSection(style, b, highB - lowB, highB - input.zOffset)
+  const section = (p: PointMm, high: number, low: number, rock?: CanyonWallSection) => {
+    if (fallSection) {
+      const rows = fallSection.rowsAt(fallSection.station(p))
+      const reach = terrainReachToBounds(p, fallSection.normal, input.projection.bounds)
+      const vertices = rows.map(row => {
+        const offset = (row.point.x - p.x) * fallSection.normal.x + (row.point.y - p.y) * fallSection.normal.y
+        const site = offset > reach ? { x: p.x + fallSection.normal.x * reach, y: p.y + fallSection.normal.y * reach } : row.point
+        return atHeight(site, mix(high, low, row.fall) + 2)
+      })
+      return { rows, vertices }
+    }
+    const profile = rock ?? naturalEdgeSection(style, p, high - low, mountainFall || !!fallTexture), n = outward(p)
+    const max = cutFace ? 0 : Math.min(terrainReachToBounds(p, n, input.projection.bounds),
+      (clearance?.(p) ?? Infinity) * .75, water ? 550 : edge.wetFoot ? 350 : 2200)
+    const reach = Math.min(profile.reach * (mountainFall || fallTexture ? .46 : water ? .28 : weathered ? .89 : .73), max)
+    const foot = { x: p.x + n.x * reach, y: p.y + n.y * reach }
+    const ground = receiver?.relief && weathered ? Math.min(high, input.ground.elevation(receiver, foot)) : low
+    const vertices = profile.rows.map(row => {
+      const width = reach * row.reach / Math.max(1, profile.reach)
+      return atHeight({ x: p.x + n.x * width, y: p.y + n.y * width }, mix(high, ground, row.fall) + 2)
+    })
+    return { rows: profile.rows, vertices }
+  }
+  const { vertices: left, rows: leftRows } = section(a, highA, lowA, rockA)
+  const { vertices: right, rows: rightRows } = section(b, highB, lowB, rockB)
+  if (fallTexture) {
+    const dx = edge.end.x - edge.start.x, dy = edge.end.y - edge.start.y
+    const u = fallSection?.station ?? ((p: PointMm) => ((p.x - edge.start.x) * dx + (p.y - edge.start.y) * dy) / (dx * dx + dy * dy))
+    const image: MeshMaterial = { image: fallTexture, privacy: input.privacy, unlit: true }
+    const leftU = u(a), rightU = u(b)
+    for (let j = 0; j < left.length - 1; j++) {
+      input.mesh.quad(image, [left[j + 1], right[j + 1], right[j], left[j]],
+        [[leftU, leftRows[j + 1].fall], [rightU, rightRows[j + 1].fall], [rightU, rightRows[j].fall], [leftU, leftRows[j].fall]])
+    }
+    return
+  }
+  const canyonProfile = canyonWall && canyonWallSection(style, center, rise, (highA + highB) / 2 - input.zOffset, !!edge.wetFoot)
+  const profile = canyonProfile ?? naturalEdgeSection(style, center, rise, mountainFall)
+  const flow = water ? profile.rows.map(row => waterfallFacePattern(style, center, row.fall, channels)) : undefined
+  const toe = midpoint({ x: left.at(-1)![0], y: left.at(-1)![1] }, { x: right.at(-1)![0], y: right.at(-1)![1] })
+  const effectiveReach = Math.hypot(toe.x - center.x, toe.y - center.y)
+  const grain = edgePatternNoise(style, center, 'facet', .8)
+  const fine = edgePatternNoise(style, center, 'small joints', .31)
+  const mat = (color: string): MeshMaterial => ({ color: colorRgb(color), privacy: input.privacy, ...(water ? { unlit: true } : {}) })
+  const period = Math.max(960, style.grainMm * 1.3)
+  const rockUV = ([x, y, z]: typeof left[number]): [number, number] => [(x * .814 + y * .58) / period, (z - x * .12 + y * .1) / period]
+  const interp = (p: typeof left[number], q: typeof left[number], t: number): typeof left[number] =>
+    [mix(p[0], q[0], t), mix(p[1], q[1], t), mix(p[2], q[2], t)]
+  for (let j = 0; j < left.length - 1; j++) {
+    const tone = flow ? (flow[j].tone + flow[j + 1].tone) * .5
+      : weathered ? weatheredRockTone(style, center, profile, j, !!edge.wetFoot && !canyonProfile?.wetRock)
+      : profile.light[j] + grain * .21 + fine * .085 * (j % 2 ? -1 : 1)
+    const face: [typeof left[number], typeof left[number], typeof left[number], typeof left[number]] = [left[j + 1], right[j + 1], right[j], left[j]]
+    const litTone = canyonProfile ? canyonWetRockTone(canyonProfile.wetRock, j, .29 + .65 * tone) : tone
+    const material = mat(naturalEdgeColor(style, litTone, rockGrain ? 1.10 : 1))
+    if (canyonWall && rockA && rockB) {
+      const u = canyonWall.u(a), v = canyonWall.u(b)
+      input.mesh.quad({ ...material, image: canyonWall.material.image, repeat: true }, face, [
+        [u, rockA.rows[j + 1].fall * .96], [v, rockB.rows[j + 1].fall * .96],
+        [v, rockB.rows[j].fall * .96], [u, rockA.rows[j].fall * .96],
+      ])
+      // Continuous vertex cover tapers the island to zero across neighbouring mesh slices.
+      if (!cutFace && Math.max(rockA.moss[j], rockB.moss[j]) > .005) {
+        const root = (wall: typeof left, rock: CanyonWallSection, width: number) => {
+          const q = interp(wall[j], wall[j + 1], .51 + .12 * rock.sediment + width * rock.moss[j])
+          q[2] += 5
+          return q
+        }
+        const soil = Math.max(0, Math.min(1, .47 + .32 * (rockA.lichen + rockB.lichen)))
+        const moss = { ...mat(naturalEdgeColor({ ...style, color: '#41432C', accentColor: '#97925B' }, soil)),
+          image: canyonWall.material.image, repeat: true }
+        input.mesh.quad(moss, [root(left, rockA, .36), root(right, rockB, .36),
+          root(right, rockB, -.40), root(left, rockA, -.40)], [[u, .42], [v, .42], [v, .30], [u, .30]])
+      }
+      continue
+    }
+    if (rockGrain) {
+      input.mesh.quad({ ...material, image: rockGrain, repeat: true }, face,
+        [rockUV(face[0]), rockUV(face[1]), rockUV(face[2]), rockUV(face[3])])
+    } else input.mesh.quad(material, face)
+    if (flow) {
+      const top = flow[j], bottom = flow[j + 1]
+      if (channels && top.end - top.start + bottom.end - bottom.start < .016) continue
+      const crest = (row: number, along: number): typeof left[number] => {
+        const [x, y, z] = interp(left[row], right[row], along)
+        const offset = cutFace ? 0 : Math.min(4, terrainReachToBounds({ x, y }, normal, input.projection.bounds))
+        return [x + normal.x * offset, y + normal.y * offset, z + 2]
+      }
+      input.mesh.quad(mat(naturalEdgeColor(style, (top.foamTone + bottom.foamTone) * .5)), [
+        crest(j + 1, bottom.start), crest(j + 1, bottom.end), crest(j, top.end), crest(j, top.start),
+      ])
+      continue
+    }
+    if (cutFace) continue
+    const pocket = edgePatternNoise(style, center, `soil pocket ${j}`, 1.28)
+    const cover = weathered ? weatheredLedgeCover(style, center, profile, j, rise, !!edge.wetFoot, effectiveReach) :
+      Number(!edge.wetFoot && profile.ledges.includes(j) && style.grass > 0 && pocket + fine * .49 > .47 - style.grass * .74)
+    if (cover > .035) {
+      const mound = (along: number, down: number) => {
+        const p = interp(interp(left[j], right[j], along), interp(left[j + 1], right[j + 1], along), down)
+        return [p[0], p[1], p[2] + 9] as typeof p
+      }
+      if (!weathered) {
+        for (const [t, u, color] of [[.08, .69, '#52542F'], [.39, .85, '#78804B'], [.55, .94, '#8A8955']] as const) {
+          input.mesh.quad(mat(color), [mound(t, .8), mound(u, .4), mound(u * .83, .13), mound(t + .1, .29)])
+        }
+        continue
+      }
+      const shade = ['#54542F', '#727440', '#8F8C4E', '#A49C61']
+      const start = Math.max(.04, .38 + fine * .28 - cover * .32)
+      const span = Math.min(.95 - start, .25 + cover * .78)
+      for (let k = 0; k < shade.length; k++) {
+        const t = start + span * k * .18, end = start + span * Math.min(1, .63 + k * .14)
+        const groove = fine * (k % 2 ? -.21 : .26)
+        input.mesh.quad(mat(shade[k]), [mound(t, .75 + groove), mound(end, .4 + groove), mound(mix(t, end, .83), .15 + groove), mound(t + span * .1, .29 + groove)])
+      }
+    }
+  }
+}
+
+/** Each clipped segment of the physical drop samples the same painted face. */
+function whitewaterFaceTexture(edge: ProjectedTerrainEdge, settings: WaterSurface, temporaryCanvas: NewCanvas, seed?: string) {
+  const width = Math.hypot(edge.end.x - edge.start.x, edge.end.y - edge.start.y)
+  const height = Math.max(160, Math.abs(edge.elevationMm - edge.neighborElevationMm))
+  const texture = temporaryCanvas(Math.max(32, Math.min(1024, Math.ceil(width / 4))),
+    Math.max(64, Math.min(512, Math.ceil(height / 4))))
+  const ctx = texture.getContext('2d')!
+  ctx.scale(texture.width / width, texture.height / height)
+  const wetRock = ctx.createLinearGradient(0, 0, 0, height)
+  wetRock.addColorStop(0, settings.color)
+  wetRock.addColorStop(.44, '#263D50')
+  wetRock.addColorStop(1, settings.color)
+  ctx.fillStyle = wetRock
+  ctx.fillRect(0, 0, width, height)
+  drawWhitewaterFace(ctx, { edge, top: [{ x: 0, y: 0 }, { x: width, y: 0 }],
+    foot: [{ x: 0, y: height }, { x: width, y: height }], bevels: [] }, settings, false, seed ? { seed } : undefined)
+  return texture
+}
+
 function addWeatheredRockStairs(input: SurfaceMeshes, connection: ProjectedConnection, painted: MeshMaterial) {
   const { mesh, ground, projection, zOffset } = input
+  const route = connection.route!
   const [fromId, toId] = connection.surfaceIds ?? []
   const from = fromId && ground.levels.get(fromId), to = toId && ground.levels.get(toId)
-  const plan = planWeatheredRockSteps(connection, from ? ground.elevation(from, connection.start) : zOffset + connection.fromElevationMm,
-    to ? ground.elevation(to, connection.end) : zOffset + connection.toElevationMm)
+  const embedded = usesCanyonRockSteps(connection, from || undefined, to || undefined)
+  const planned = usesWeatheredRockSteps(route.renderProfile) ? connection
+    : { ...connection, route: { ...route, renderProfile: ERODED_ROCK_STEPS_PROFILE } }
+  const plan = planWeatheredRockSteps(planned, from ? ground.elevation(from, connection.start) : zOffset + connection.fromElevationMm,
+    to ? ground.elevation(to, connection.end) : zOffset + connection.toElevationMm, embedded)
   if (!plan) return false
   const uv = textureUv(projection.bounds), stone = paintStyle(input, connection.style, '#AAA38E')
   const tile = connection.style?.base.tileSizeMm.width ?? 1250
   const rockUv = (p: PointMm): [number, number] => [p.x / tile, p.y / tile]
   const shade = (factor: number): MeshMaterial => ({ ...stone, color: stone.color?.map(color => color * factor) as SpatialColor })
+  const shoulderPaint = { ...painted, privacy: input.privacy }
+  const rims = embedded ? [from, to].flatMap(surface => surface ? polygonEdges(surface.points) : []) : []
   if (plan.bedding) addRockStairBedding(input, plan.bedding, plan.lowMm, plan.highMm, painted, [from || undefined, to || undefined])
   for (const landing of plan.landings) mesh.cap(painted, [landing.polygonMm], () => landing.elevationMm + 7, uv)
   for (const tread of plan.treads) {
     const z = tread.upperMm + 7, variation = tread.colorVariation
-    const cap = shade(1.06 + variation), face = shade(.82 + variation)
+    const cap = shade(1.06 + variation), face = shade((embedded ? .76 : .82) + variation)
     mesh.cap(cap, [tread.polygonMm], () => z, rockUv)
     for (let i = 1; i < tread.front.length; i++) {
       const a = tread.front[i - 1], b = tread.front[i]
@@ -206,6 +397,19 @@ function addWeatheredRockStairs(input: SurfaceMeshes, connection: ProjectedConne
     const wear = shade(1.17 + variation)
     for (const scuff of tread.scuffs) mesh.cap(wear, [scuff], () => z + 3, rockUv)
     if (tread.split) mesh.cap(shade(.67 + variation), [tread.joint], () => z + 3, rockUv)
+    // The eroded edge of each tread meets the actual side of the cut.
+    // Split at support breaks so a shoulder cannot bridge across a cliff.
+    for (const { inner, outer } of tread.shoulders ?? []) for (let i = 1; i < outer.length; i++) {
+      const point = (line: PointMm[], t: number) => ({ x: mix(line[i - 1].x, line[i].x, t), y: mix(line[i - 1].y, line[i].y, t) })
+      const cuts = segmentCuts(outer[i - 1], outer[i], rims)
+      for (let k = 1; k < cuts.length; k++) {
+        const a = point(outer, cuts[k - 1]), b = point(outer, cuts[k])
+        const c = point(inner, cuts[k]), d = point(inner, cuts[k - 1])
+        const bank = ground.surfaceAt(midpoint(a, b))
+        mesh.quad(shoulderPaint, [atHeight(a, ground.elevation(bank, a) + 1), atHeight(b, ground.elevation(bank, b) + 1), atHeight(c, z - 2), atHeight(d, z - 2)],
+          [uv(a), uv(b), uv(c), uv(d)])
+      }
+    }
     if (plan.bedding) continue
     // The open slot exposes either the stair's flank or the cut into the adjacent bank.
     for (const [index, side] of tread.sides.entries()) for (let i = 1; i < side.length; i++) {
@@ -342,8 +546,8 @@ function boxesMeet(a: BoundsMm, b: BoundsMm) {
 }
 
 function reliefEdgeSections(ground: SurfaceMeshes['ground'], source: ProjectedSurface, neighbor: ProjectedSurface | undefined,
-  a: PointMm, b: PointMm, detailCount: number) {
-  const cuts = [0, 1, ...Array.from({ length: detailCount - 1 }, (_, i) => (i + 1) / detailCount)]
+  a: PointMm, b: PointMm, detailCount: number, waterfall?: DetailWaterfallSection) {
+  const cuts = waterfall?.spanCuts(a, b) ?? [0, 1, ...Array.from({ length: detailCount - 1 }, (_, i) => (i + 1) / detailCount)]
   for (const area of [source, neighbor]) {
     if (area?.relief) cuts.push(...reliefSegmentCuts(area.relief, ground.boxes.get(area.id)!, a, b))
   }
@@ -469,7 +673,7 @@ export function addWorldSurfaces(input: SurfaceMeshes) {
   const { mesh, projection, ground, texture, temporaryCanvas, zOffset, blankGround, earthenSteps } = input
   const { bounds } = projection, uv = textureUv(bounds)
   const painted: MeshMaterial = { image: texture, unlit: true }
-  const extent: Polygon = [ring(rectangle(bounds))]
+  const outline = rectangle(bounds), border = polygonEdges(outline), extent: Polygon = [ring(outline)]
   const risers = projection.connections.filter(row => !row.inlayFootprintMm && !row.carvedFootprintMm)
   const crossings: NonNullable<ProjectedSurface['regionsMm']> = risers.map(c => ({ outerMm: connectionBand(c.route?.centerlineMm ?? [c.start, c.end], c.widthMm), holesMm: [] }))
   const seen: MultiPolygon = crossings.filter(row => row.outerMm.length >= 3).map(row => [ring(row.outerMm)])
@@ -552,32 +756,105 @@ export function addWorldSurfaces(input: SurfaceMeshes) {
   }
   const strata = stratifiedEdges(projection), strataColors = new Map<string, MeshMaterial>()
   const { courses, normals, vertexKey } = weatheredEdges(input)
-  for (const edge of [...projection.edges, ...projection.spatialReliefEdges ?? []]) {
+  const edges = [...projection.edges, ...projection.spatialReliefEdges ?? []]
+  const naturalNormal = naturalCliffNormals(edges)
+  const canyonCourses = new Map<ProjectedTerrainEdge, CliffCourse>()
+  const canyonEdges = edges.filter(edge => {
+    const high = ground.levels.get((edge.elevationMm >= edge.neighborElevationMm ? edge.sourceAreaId : edge.neighborAreaId) ?? '')
+    return high?.reliefFinish === 'canyon-strata-v1' && edge.naturalFinish?.form === 'layered'
+  })
+  if (canyonEdges.length) {
+    const grain = canyonWallGrain(temporaryCanvas)
+    for (const run of terrainEdgeRuns(canyonEdges)) {
+      const span = run.edges.reduce((total, row) => total + row.length, 0)
+      const desired = Math.max(3500, run.edges[0].edge.naturalFinish!.grainMm * 7)
+      const period = run.closed ? span / Math.max(1, Math.round(span / desired)) : desired
+      let distance = 0
+      for (const { edge, a, direction, length } of run.edges) {
+        const start = distance
+        canyonCourses.set(edge, { material: { image: grain, privacy: input.privacy },
+          u: p => (start + (p.x - a.x) * direction.x + (p.y - a.y) * direction.y) / period })
+        distance += length
+      }
+    }
+  }
+  const rockGrains = new Map<NonNullable<MeshMaterial['image']>, HTMLCanvasElement>()
+  const rockGrain = (image: MeshMaterial['image']) => {
+    if (!image) return
+    const cached = rockGrains.get(image)
+    if (cached) return cached
+    const grain = temporaryCanvas(256, 256)
+    const context = grain.getContext('2d')!
+    // The profile provides the rock color. A faint neutral texture adds grain without shading it twice.
+    context.fillStyle = '#fff'
+    context.fillRect(0, 0, grain.width, grain.height)
+    context.globalAlpha = .4
+    context.filter = 'grayscale(1)'
+    context.drawImage(image, 0, 0, grain.width, grain.height)
+    rockGrains.set(image, grain)
+    return grain
+  }
+  for (const edge of edges) {
     const source = ground.levels.get(edge.sourceAreaId), neighbor = edge.neighborAreaId ? ground.levels.get(edge.neighborAreaId) : undefined
     if (!source || edge.elevationMm === edge.neighborElevationMm && !source.relief && !neighbor?.relief) continue
+    const span = visibleTerrainSpan(edge, bounds, border)
+    if (!span.length) continue
+    const cutFace = isTerrainCutFace(edge, bounds)
     const sourcePaint = edge.surfaceStyle ?? source.style, neighborPaint = edge.surfaceStyle ?? neighbor?.style ?? source.style
     const material = paintStyle(input, sourcePaint, '#776b5a'), reverseMaterial = paintStyle(input, neighborPaint, '#776b5a')
-    const connected = crossings.concat(projection.bridgeEntrances?.flatMap(entry => entry.platform?.id === source.id ? entry.platform.edgeOpening : []) ?? [])
+    const fallSection = usesSharedWaterfallSection(edge, source, neighbor) ? detailWaterfallSection(edge, projection.connections) : undefined
+    const connected = crossings.concat(projection.bridgeEntrances?.flatMap(({ platform }) => platform
+      && (platform.id === source.id || fallSection && platform.id === edge.neighborAreaId) ? platform.edgeOpening : []) ?? [])
     const key = cliffCarrierKey(edge), look = strata.get(key), course = courses.get(key)
     const startNormal = normals.get(vertexKey(edge, edge.start)), endNormal = normals.get(vertexKey(edge, edge.end))
+    const naturalStart = naturalNormal(edge, edge.start), naturalEnd = naturalNormal(edge, edge.end)
     const dx = edge.end.x - edge.start.x, dy = edge.end.y - edge.start.y, length = Math.hypot(dx, dy)
+    const lower = edge.elevationMm > edge.neighborElevationMm ? neighbor : source
+    const waterfall = edge.naturalFinish?.form === 'waterfall'
+    const flow = waterfall ? lower?.waterSurface?.flow : undefined
+    const detailedFall = flow === 'mountain-stream-v2'
+    let fallTexture: HTMLCanvasElement | undefined
     const outward = (p: PointMm) => {
       const t = ((p.x - edge.start.x) * dx + (p.y - edge.start.y) * dy) / (length * length)
       const n = startNormal && endNormal ? { x: mix(startNormal.x, endNormal.x, t), y: mix(startNormal.y, endNormal.y, t) } : { x: dy, y: -dx }
       const magnitude = Math.hypot(n.x, n.y)
       return magnitude > .001 ? { x: n.x / magnitude, y: n.y / magnitude } : { x: dy / length, y: -dx / length }
     }
-    for (const [a, b] of exposedEdgeSegments([[edge.start, edge.end]], connected)) {
-      const count = course ? Math.min(32, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 480)) : 1
-      for (const { p: first, q: last, reversed } of reliefEdgeSections(ground, source, neighbor, a, b, Math.max(1, count))) {
+    for (const [a, b] of exposedEdgeSegments(span, connected)) {
+      const count = edge.naturalFinish
+        ? Math.min(108, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / (flow === 'mountain-stream' || detailedFall ? 112 : canyonCourses.has(edge) ? Math.max(100, edge.naturalFinish.grainMm * .13) : Math.max(220, edge.naturalFinish.grainMm * .27))))
+        : course ? Math.min(32, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 480)) : 1
+      for (const { p: first, q: last, reversed } of reliefEdgeSections(ground, source, neighbor, a, b, Math.max(1, count), fallSection)) {
         const p = reversed ? last.p : first.p, q = reversed ? first.p : last.p
         const pz = reversed ? last.neighborZ : first.sourceZ, qz = reversed ? first.neighborZ : last.sourceZ
         const pl = reversed ? last.sourceZ : first.neighborZ, ql = reversed ? first.sourceZ : last.neighborZ
         const sidePaint = reversed ? reverseMaterial : material
         const tile = (reversed ? neighborPaint : sourcePaint)?.base.tileSizeMm.width ?? 1200
+        if (edge.naturalFinish) {
+          const normal = (p: PointMm) => {
+            if (naturalStart && naturalEnd && reversed === (edge.elevationMm < edge.neighborElevationMm)) {
+              const t = ((p.x - edge.start.x) * dx + (p.y - edge.start.y) * dy) / (length * length)
+              const x = mix(naturalStart.x, naturalEnd.x, t), y = mix(naturalStart.y, naturalEnd.y, t), lengthMm = Math.hypot(x, y)
+              if (lengthMm > .01) return { x: x / lengthMm, y: y / lengthMm }
+            }
+            const n = outward(p)
+            return reversed ? { x: -n.x, y: -n.y } : n
+          }
+          const finish = edge.naturalFinish
+          const weathered = finish.weathering && (finish.form === 'layered' || finish.form === 'stone')
+          const grain = weathered ? rockGrain(sidePaint.image ?? (reversed ? material.image : reverseMaterial.image)) : undefined
+          const receiver = reversed ? source : neighbor
+          if (finish.form === 'waterfall' && receiver?.waterSurface?.flow === 'mountain-stream-v2') {
+            fallTexture ??= whitewaterFaceTexture(edge, receiver.waterSurface, temporaryCanvas, fallSection?.seed)
+          }
+          const canyonWall = (reversed ? neighbor : source)?.reliefFinish === 'canyon-strata-v1' ? canyonCourses.get(edge) : undefined
+          addNaturalCliff(input, edge, p, q, pz, qz, pl, ql, normal, receiver, cutFace, grain,
+            receiver?.waterSurface?.flow === 'mountain-stream-v2' ? fallTexture : undefined, canyonWall, fallSection)
+          continue
+        }
         if (course && !reversed) {
           if (course.look.opacity < 1) mesh.side(sidePaint, p, q, pl, ql, pz, qz, tile)
-          addWeatheredCliff(input, edge, course, outward, p, q, pz, qz, pl, ql)
+          addWeatheredCliff(input, edge, course, outward, p, q, pz, qz, pl, ql, cutFace)
           continue
         }
         if (!look || look.opacity < 1) {
@@ -605,8 +882,7 @@ export function addWorldSurfaces(input: SurfaceMeshes) {
   }
   for (const row of risers) {
     if (row.kind === 'stairs' && !row.staircase && row.route?.stairStyle === 'naturalRock') {
-      const route = usesWeatheredRockSteps(row.route.renderProfile) ? row.route : { ...row.route, renderProfile: ERODED_ROCK_STEPS_PROFILE }
-      if (addWeatheredRockStairs(input, { ...row, route }, painted)) continue
+      if (addWeatheredRockStairs(input, row, painted)) continue
     }
     const line = row.staircaseCenterlineMm ?? row.route?.centerlineMm ?? [row.start, row.end]
     const difference = row.toElevationMm - row.fromElevationMm
@@ -663,17 +939,50 @@ export function addWorldSurfaces(input: SurfaceMeshes) {
     const tile = row.style?.base.tileSizeMm.width ?? 850
     const material = paintStyle(input, row.style, bridge.finish === 'steel' ? '#63777d' : '#a3825c')
     const bottom = z - (bridge.relief?.depthMm ?? 220)
-    mesh.solid(material, bridge.outline, bottom, z, tile)
+    if (defaultTimberDeck(row)) {
+      const wood = (color: string): MeshMaterial => ({ color: colorRgb(color), privacy: input.privacy })
+      const rough = isRoughTimberDeck(bridge.deckAppearance) ? roughTimberDeckParts(bridge) : undefined
+      if (!rough) mesh.solid(wood('#755237'), bridge.outline, z - 120, z, tile, false)
+      const detailed = bridge.deckAppearance === 'rough-boards-v2'
+      const box = reliefBounds(bridge.outline), scale = detailed ? Math.min(1280 / Math.max(box.width, box.height), 1 / 8)
+        : Math.min(768 / Math.max(box.width, box.height), 1 / 22)
+      const deck = temporaryCanvas(Math.max(2, Math.ceil(box.width * scale)), Math.max(2, Math.ceil(box.height * scale)))
+      const paint = deck.getContext('2d')!
+      paint.setTransform(deck.width / box.width, 0, 0, deck.height / box.height, -box.x * deck.width / box.width, -box.y * deck.height / box.height)
+      drawBridgeStructure(paint, bridge)
+      drawTimberDeck(paint, bridge, row.points)
+      const boards: MeshMaterial = { image: deck, unlit: true, privacy: input.privacy }
+      if (rough) {
+        for (const beam of rough.beams) mesh.solid(wood('#644832'), beam, bottom, z - 48, tile)
+        for (const board of rough.boards) {
+          const outline = board.wornOutline ?? board.outline
+          mesh.solid(wood(board.color), outline, z - 48, z, tile, false)
+          mesh.cap(boards, [outline], () => z, textureUv(box))
+        }
+      } else {
+        mesh.cap(boards, [bridge.outline], () => z, textureUv(box))
+        const frame = connectionArcFrame(bridge.centerlineMm)
+        const beamWidth = Math.min(220, bridge.widthMm * .12)
+        for (const [index, end] of frame.distances.slice(1).entries()) {
+          const start = frame.distances[index], inset = Math.min(6, (end - start) * .02)
+          for (const side of [-1, 1]) {
+            const lane = side * bridge.widthMm * .32
+            mesh.solid(wood('#644832'), corridor(frame.at(start + inset, lane), frame.at(end - inset, lane), beamWidth), bottom, z - 85, tile)
+          }
+        }
+      }
+    } else mesh.solid(material, bridge.outline, bottom, z, tile)
     for (const landing of bridge.structure?.landings ?? []) mesh.solid(material, landing.outline, z - (bridge.relief?.depthMm ?? 180), z, tile)
     if (bridge.finish === 'timber') {
       const frame = connectionArcFrame(bridge.centerlineMm), count = Math.max(2, Math.min(12, Math.ceil(frame.length / 2600)))
-      const post = Math.min(220, bridge.widthMm * .14)
+      const post = Math.min(240, bridge.widthMm * .15)
+      const supportMaterial = defaultTimberDeck(row) ? { ...material, color: colorRgb('#76543B') } : material
       for (let i = 0; i < count; i++) for (const side of [-1, 1]) {
         const station = frame.length * (.12 + .76 * i / (count - 1)), p = frame.at(station, side * bridge.widthMm * .32)
         if (!pointInPolygon(p, bridge.outline)) continue
         const support = ground.groundAt(p)
         if (bottom - support < 125) continue
-        mesh.solid(material, rectangle({ x: p.x - post / 2, y: p.y - post / 2, width: post, height: post }), support - 20, bottom + 4, tile)
+        mesh.solid(supportMaterial, rectangle({ x: p.x - post / 2, y: p.y - post / 2, width: post, height: post }), support - 20, bottom + 4, tile)
       }
     }
   } else if (row.stairs) {
@@ -688,11 +997,12 @@ export function addWorldSurfaces(input: SurfaceMeshes) {
   for (const road of gradedRoads) addGradedRoad(input, road, painted)
 }
 
-export function addWorldWalls(input: SurfaceMeshes, walls: readonly WallGeometry[]) {
-  const { mesh, projection, ground, privacy } = input
+export function addWorldWalls(input: SurfaceMeshes, walls: readonly WallGeometry[], preservedWalls?: ReadonlySet<string>) {
+  const { mesh, projection, ground } = input
   for (const { wall, polygons } of walls) {
     const { floor, fade } = spatialWallFrame(projection, ground, wall)
-    const style = { ...paintStyle(input, wall.style, '#a99a7d'), wall: fade }
+    const privacy = preservedWalls?.has(wall.id) ? undefined : input.privacy
+    const style = { ...paintStyle(input, wall.style, '#a99a7d'), wall: fade, privacy }
     const tile = wall.style?.base.tileSizeMm.width ?? 650
     const height = spatialWallHeight(wall)
     for (const polygon of polygons) mesh.solid(style, polygon, floor, floor + height, tile)

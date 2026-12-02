@@ -93,10 +93,14 @@ export const publishPathStyleSchema = z.object({
 
 export type PublishPathStyleCommand = z.infer<typeof publishPathStyleSchema>
 
+const bridgeDeckAppearance = z.enum(['boards-v1', 'rough-boards-v1', 'rough-boards-v2'])
+export type BridgeDeckAppearance = z.infer<typeof bridgeDeckAppearance>
+
 const bridgeSettings = z.object({
   elevationMm: millimetres(-1000000, 1000000),
   finish: z.enum(['steel', 'timber']),
   visibility,
+  deckAppearance: bridgeDeckAppearance.optional(),
 }).strict()
 
 export const bridgeTemplateKeySchema = z.string().regex(/^[a-f0-9]{64}$/)

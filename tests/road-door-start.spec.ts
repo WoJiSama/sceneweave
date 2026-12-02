@@ -47,7 +47,7 @@ test('actual doorway starts the ordinary road draft with exact parameters, refus
     const shortcutWidth = inspector.getByLabel('门前道路净宽', { exact: true })
     await shortcutWidth.fill('1'); await shortcutWidth.press('Tab')
     await inspector.getByRole('button', { name: '从此门口接路', exact: true }).click()
-    const tools = target.getByTestId('workspace-inspector').locator('.outdoor-panel.workspace-tool-parameters')
+    const tools = target.getByTestId('workspace-resources').getByRole('region', { name: '道路参数', exact: true })
     await expect(tools).toBeVisible()
     await expect(target.getByTestId('workspace-module-navigation').getByRole('button', { name: '地形', exact: true })).toHaveAttribute('aria-current', 'page')
     await expect(tools.getByLabel('室外通路净宽', { exact: true })).toHaveValue('1')

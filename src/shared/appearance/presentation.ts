@@ -8,6 +8,7 @@ import { assertSimpleVisualPolyline } from '../visual/geometry.js'
 import { getPropUpdateTransaction } from '../validation/snapshots.js'
 import { directionalShadowStyle } from '../visual/directional-light.js'
 import type { VisualEnvironment } from '../visual/types.js'
+import { isCanyonCanopy } from '../visual/canyon-detail-art.js'
 
 /** Disposable paint inputs; fixed-source identity and orientation metadata stay in the GM graph. */
 export type PaintPresentation = Pick<FixedPresentation, 'mode' | 'rootAnchorMm' | 'groundShadowMm'>
@@ -82,11 +83,13 @@ export function nearSidePaintEnvelope(
  * not inherit the heavier top-down vegetation theme. Explicit overrides still
  * win, and `none` remains shadowless.
  */
-export function effectivePropShadow(prop: Pick<Prop, 'shadowClass' | 'shadowOverride'>, presentation?: PaintPresentation, themed?: ShadowStyle | null,
+export function effectivePropShadow(prop: Pick<Prop, 'shadowClass' | 'shadowOverride'> & Partial<Pick<Prop, 'definitionRef' | 'visualBoundsMm'>>, presentation?: PaintPresentation, themed?: ShadowStyle | null,
   environment?: VisualEnvironment): ShadowStyle | null {
   if (prop.shadowOverride) return prop.shadowOverride
+  const crown = isCanyonCanopy(prop.definitionRef) && prop.visualBoundsMm
+  const height = crown ? Math.min(3700, Math.max(920, Math.round(Math.min(crown.width, crown.height) * .86))) : 640
   if (environment && prop.shadowClass !== 'none') {
-    const directional = directionalShadowStyle(environment, prop.shadowClass === 'vegetation' ? 640 : 280, 3500)
+    const directional = directionalShadowStyle(environment, prop.shadowClass === 'vegetation' ? height : 280, 3500)
     if (directional) return directional
   }
   if (presentation?.mode === 'nearSide') {

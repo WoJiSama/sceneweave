@@ -224,6 +224,7 @@ const VisualPanel = lazyPanel(() => import('./VisualPanel'), '外观与氛围')
 const ArtStylePanel = lazyPanel(() => import('./ArtStylePanel'), '画风设置')
 const OutdoorToolsPanel = lazyPanel(() => import('./OutdoorToolsPanel'), '室外绘制工具')
 const OutdoorInspector = lazyPanel(() => import('./OutdoorInspector'), '室外对象属性')
+const NaturalTerrainEdgePanel = lazyPanel(() => import('./NaturalTerrainEdgePanel'), '地形边缘大样')
 const BuildingInspector = lazyPanel(() => import('./BuildingInspector'), '建筑对象属性')
 const SceneInspector = lazyPanel(() => import('./SceneInspector'), '场景对象属性')
 const DecorationPanel = lazyPanel(() => import('./DecorationPanel'), '植被与布景')
@@ -1477,7 +1478,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
       if (form) finishFormDraft(form, form === 'propAppearanceForm' || form === 'pathCheckForm' || form === 'terrainContourForm')
     }, '候选未通过，工程未修改')
   }
-  const previewOutdoor = (commands: SceneCommand[], description: string, selectionAfterAdopt?: string | null, form: 'outdoorForm' | 'outdoorInspector' | 'elevationForm' | 'sculptForm' = 'outdoorForm') => {
+  const previewOutdoor = (commands: SceneCommand[], description: string, selectionAfterAdopt?: string | null, form: 'outdoorForm' | 'outdoorInspector' | 'elevationForm' | 'sculptForm' | 'selectionForm' = 'outdoorForm') => {
     const clearing = scatterClearing && commands.length === 1 && commands[0].type === 'upsertScatterExclusion' && commands[0].groupId === scatterClearing.id
     if (!completeProject || audience !== 'gm' || !guard([form, ...(form === 'outdoorForm' || clearing ? ['outdoorSketch' as const] : [])])) return
     const resumeAutomaticRoad = outdoorSketch?.automaticRoad && outdoorSketch.automaticRoad.id === selectionAfterAdopt ? outdoorSketch : undefined
@@ -2734,6 +2735,19 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     setSidebar(module)
   }
   const openResources = (module: typeof sidebar) => { selectModule(module); revealPanel('resources') }
+  const chooseOutdoorTask = (task: OutdoorTask) => {
+    if (task !== outdoorTask && !guard(['outdoorForm', 'outdoorSketch'])) return
+    setOutdoorTask(task)
+    setDetailMode('outdoor')
+    setCatalogDetailOpen(false)
+    if (!outdoorTarget?.closest('.workspace-layout[data-narrow="true"]')) return
+    requestAnimationFrame(() => {
+      const heading = outdoorTarget.querySelector('h2')
+      if (!heading || heading.closest('[hidden],[inert]')) return
+      heading.focus({ preventScroll: true })
+      heading.scrollIntoView({ block: 'start' })
+    })
+  }
   const jumpToLibrarySection = (heading: HTMLHeadingElement | null) => {
     heading?.focus({ preventScroll: true })
     heading?.scrollIntoView({ block: 'start' })
@@ -2769,7 +2783,8 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
       const layers = Object.values(completeProject.document.userLayers).filter(layer => layer.floorId === start.floorId && !layer.editLocked && !effectiveHiddenLayers.has(layer.id))
       const layerId = layers.find(layer => layer.id === currentLayerId)?.id ?? layers[0]?.id
       if (!layerId) throw new Error('门口所在楼层没有可见且未锁定的绘图层。')
-      setCurrentLayerId(layerId); setOutdoorTab('draw'); setOutdoorTask('path'); setSidebar('outdoor'); inspect('outdoor')
+      setCurrentLayerId(layerId); setOutdoorTab('draw'); setOutdoorTask('path')
+      setDetailMode('outdoor'); setCatalogDetailOpen(false); openResources('outdoor')
       setRoadStart({ id: newId(), document: completeProject.document, checkpoint, start })
       setMessage('已准备门前道路首点；继续取点、预览并采用后才会写入工程。')
     } catch (error) { setMessage(error instanceof Error ? error.message : String(error)) }
@@ -2958,7 +2973,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
               selectedIds: baseMapPreview ? ids.filter(id => Object.hasOwn(authoringProject.document.props, id)) : ids, layerId: authoringLayerId, canPrepare: canPrepareAuthoring,
               onPreview: next => { setAiPreview(next); if (!next) setShowAiDraft(false) }, onRegionalPreview: receiveAiRegionalPreview,
               onAdopted: () => { setAiPreview(null); setShowAiDraft(false); if (baseMapPreview) { cancelTerrain(); setSelected(null); setSessionGeneration(value => value + 1) }; setHistoryRefresh(value => value + 1) }, onCritical: setAiCritical } : undefined}/>}</SelectionSubscriber></Suspense>}</div>
-          <div className="workspace-terrain-module" hidden={sidebar !== 'outdoor' || audience !== 'gm'}><TaskPicker label="地形任务" value={outdoorTab} onChange={setOutdoorTab} choices={[{ id: 'draw', label: '绘制地形' }, { id: 'edit', label: '修改地形' }, { id: 'dress', label: '布置植被' }, { id: 'regenerate', label: '局部重生成' }]}/><div className="workspace-task-section" hidden={outdoorTab !== 'draw'} onChangeCapture={event => { if (!(event.target as HTMLElement).closest('[data-aggregate-session-control]')) markFormDraft('outdoorForm') }} onPointerDownCapture={event => { if ((event.target as HTMLElement).closest('.staircase-cover-board') && !(event.target as HTMLElement).closest('fieldset[disabled]')) markFormDraft('outdoorForm') }} onClickCapture={event => { if ((event.target as HTMLElement).closest('.connection-route-fields button, .water-preset, .staircase-covers button')) markFormDraft('outdoorForm') }}><DeferredPanel open={sidebar === 'outdoor' && audience === 'gm' && outdoorTab === 'draw' && !!completeProject} name="室外绘制工具">{completeProject && <OutdoorToolsPanel detailsTarget={outdoorTarget} detailsActive={outdoorTab === 'draw'} activeTask={outdoorTask} onTaskChange={task => { if (task !== outdoorTask && !guard(['outdoorForm', 'outdoorSketch'])) return; setOutdoorTask(task); inspect('outdoor') }} onBrowseScene={openLayers} key={`${panelKey}-${formReset.outdoorForm}`} scene={toolScene ?? completeProject.document} layerId={currentLayerId}
+          <div className="workspace-terrain-module" hidden={sidebar !== 'outdoor' || audience !== 'gm'}><TaskPicker label="地形任务" value={outdoorTab} onChange={setOutdoorTab} choices={[{ id: 'draw', label: '绘制地形' }, { id: 'edit', label: '修改地形' }, { id: 'dress', label: '布置植被' }, { id: 'regenerate', label: '局部重生成' }]}/><div className="workspace-task-section" hidden={outdoorTab !== 'draw'} onChangeCapture={event => { if (!(event.target as HTMLElement).closest('[data-aggregate-session-control]')) markFormDraft('outdoorForm') }} onPointerDownCapture={event => { if ((event.target as HTMLElement).closest('.staircase-cover-board') && !(event.target as HTMLElement).closest('fieldset[disabled]')) markFormDraft('outdoorForm') }} onClickCapture={event => { if ((event.target as HTMLElement).closest('.connection-route-fields button, .water-preset, .staircase-covers button')) markFormDraft('outdoorForm') }}><DeferredPanel open={sidebar === 'outdoor' && audience === 'gm' && outdoorTab === 'draw' && !!completeProject} name="室外绘制工具">{completeProject && <OutdoorToolsPanel detailsTarget={outdoorTarget} detailsActive={outdoorTab === 'draw'} activeTask={outdoorTask} onTaskChange={chooseOutdoorTask} onBrowseScene={openLayers} key={`${panelKey}-${formReset.outdoorForm}`} scene={toolScene ?? completeProject.document} layerId={currentLayerId}
             disabled={toolDisabled(['outdoorSketch', 'outdoorForm']) || effectiveHiddenLayers.has(currentLayerId)} sketch={outdoorSketch} onOceanPreview={(commands, label) => preview(commands, label, undefined, 'outdoorForm')} onStylePreview={(commands, label) => preview(commands, label, undefined, 'outdoorForm')}
           onSketch={next => { if (!next) setOutdoorSketch(null); else if (guard('outdoorForm')) { setOutdoorSketch(next); markFormDraft('outdoorForm'); setDetailMode('outdoor'); setCatalogDetailOpen(false); enterCanvas() } }} onPreview={previewOutdoor} onSelect={select} onBoundaryEditor={editOutdoorFormBoundary} onRoadSettings={setRoadSettings} onRoadStrokeSettings={setRoadStrokeSettings} roadStart={roadStart} onRoadStartConsumed={id => setRoadStart(current => current?.id === id ? null : current)} onFinishReady={onOutdoorFinishReady} onAutomaticRoad={startAutomaticRoad}/>}
             <section className="workspace-terrain-more">
@@ -3145,7 +3160,13 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
         </section>}
       <Suspense fallback={<p role="status">正在打开对象属性…</p>}>
       {openingTool ? <OpeningPlacementPanel value={openingTool} unit={completeProject?.document.units.display ?? 'm'} disabled={busy} onChange={setOpeningTool} onCancel={() => setOpeningTool(null)}/> : project && placement && placementDrop && audience === 'gm' ? <PlacementInspector scene={placement.catalog?.document ?? project.document} prop={placementDrop.prop} automatic={placement.automatic} busy={busy} ready={placementReady} onChange={changes => setPlacement(current => current ? { ...current, prop: { ...current.prop, ...changes } } : null)} onSurface={surface => setPlacement(current => current ? { ...current, automatic: !surface, prop: { ...current.prop, supportRef: surface ?? { kind: 'floor', id: current.prop.floorId } } } : null)} onPlace={() => placeAt(placement.prop.positionMm)} onCancel={() => setPlacement(null)}/>
-            : visibleProject && selectedIds.length > 1 && audience === 'gm' ? <div onChangeCapture={() => markFormDraft('selectionForm')}><SelectionInspector key={`${panelKey}-${formReset.selectionForm}`} scene={project!.document} ids={selectedIds} summaryReader={selectionSummaryReader} busy={toolDisabled(['selectionForm'])} onAction={batchAction} onClear={() => select(null)}/></div>
+            : visibleProject && selectedIds.length > 1 && audience === 'gm' ? <div onChangeCapture={event => { if (!(event.target as HTMLElement).closest('[data-outdoor-view-control]')) markFormDraft('selectionForm') }}><SelectionInspector key={`${panelKey}-${formReset.selectionForm}`} scene={project!.document} ids={selectedIds} summaryReader={selectionSummaryReader} busy={toolDisabled(['selectionForm'])} onAction={batchAction} onClear={() => select(null)}/>
+              {completeProject && selectedIds.every(id => {
+                const area = completeProject.document.terrainAreas[id]
+                return area && !area.rockBody && !area.facade
+              }) && <NaturalTerrainEdgePanel key={`${selectedIds.join('|')}-${completeProject.document.revision}-${formReset.selectionForm}`}
+                scene={completeProject.document} areaIds={selectedIds} disabled={toolDisabled(['selectionForm'])}
+                onPreview={(commands, label) => previewOutdoor(commands, label, undefined, 'selectionForm')}/>}</div>
               : completeProject && selected && audience === 'gm' && (completeProject.document.decorations?.[selected] || completeProject.document.decorationClusters?.[selected]) ? <div onChangeCapture={() => markFormDraft('outdoorInspector')}><Suspense fallback={<p role="status">正在打开布景属性…</p>}><DecorationInspector onOpenLayers={openLayers} key={`${selected}-${completeProject.document.revision}-${formReset.outdoorInspector}`} scene={completeProject.document} id={selected} disabled={toolDisabled(['outdoorInspector'])} onPreview={(commands, label) => previewDecorations(commands, label, 'outdoorInspector')} onSelect={select}/></Suspense></div>
                 : completeProject && selected && audience === 'gm' && outdoorEntityKind(completeProject.document, selected) ? <div onChangeCapture={event => { if (!(event.target as HTMLElement).closest('[data-outdoor-view-control]')) markFormDraft('outdoorInspector') }} onPointerDownCapture={event => { if ((event.target as HTMLElement).closest('.staircase-cover-board') && !(event.target as HTMLElement).closest('fieldset[disabled]')) markFormDraft('outdoorInspector') }} onClickCapture={event => { if ((event.target as HTMLElement).closest('.connection-route-fields button, .water-preset, .staircase-covers button, [data-route-width-choices] button')) markFormDraft('outdoorInspector') }}><Suspense fallback={<p role="status">正在打开室外对象属性…</p>}><OutdoorInspector onOpenLayers={openLayers} key={`${selected}-${completeProject.document.revision}-${formReset.outdoorInspector}`} scene={completeProject.document} id={selected} disabled={toolDisabled(['outdoorInspector'])} onPreview={(commands, label) => previewOutdoor(commands, label, undefined, 'outdoorInspector')} onVisualPreview={(commands, label) => preview(commands, label, undefined, 'outdoorInspector')} onSelect={select} onBoundaryEditor={editOutdoorInspectorBoundary} onFocusCanvas={points => focusOutdoorBoundary('outdoorInspector', points)} onEditAutomaticRoad={path => startAutomaticRoad(path, path)}
                   contour={{ resetKey: formReset.terrainContourForm, disabled: toolDisabled(['terrainContourForm']), onBoundaryEditor: editTerrainContour,

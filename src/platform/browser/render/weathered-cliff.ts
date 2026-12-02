@@ -10,7 +10,7 @@ export function weatheredCliffPeriod(look: VisualEdgeLook, lengthMm: number) {
 
 /** An opaque continuous course, mapped by cumulative crest distance. A
  * mineral seam or fracture can cross any number of sampled boundary edges. */
-export function paintWeatheredCliffTexture(canvas: HTMLCanvasElement, look: VisualEdgeLook) {
+export function paintWeatheredCliffTexture(canvas: HTMLCanvasElement, look: Pick<VisualEdgeLook, 'color' | 'accentColor' | 'intensity' | 'seed'>) {
   const ctx = canvas.getContext('2d')!, { width, height } = canvas
   const sample = (channel: string, i: number) => terrainRandomUnit(look.seed, `weathered cliff/${channel}/${i}`)
   const stone = (tone: number, shade = 1) => strataColor(look, tone, shade)

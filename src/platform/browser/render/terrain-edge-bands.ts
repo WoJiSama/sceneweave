@@ -1,5 +1,6 @@
-import type { PointMm } from '../../../shared/model/scene.js'
-import type { ProjectedTerrainEdge, Projection } from '../../../shared/projection/types.js'
+import { reliefSegmentCuts, sampleTerrainRelief, type TerrainRelief } from '../../../shared/geometry/terrain-relief.js'
+import type { BoundsMm, PointMm } from '../../../shared/model/scene.js'
+import type { ProjectedSurface, ProjectedTerrainEdge, Projection } from '../../../shared/projection/types.js'
 import { shadowDirection } from '../../../shared/visual/directional-light.js'
 
 interface DirectedEdge {
@@ -31,6 +32,56 @@ const subtract = (a: PointMm, b: PointMm) => ({ x: a.x - b.x, y: a.y - b.y })
 const offset = (p: PointMm, direction: PointMm, mm: number) => ({ x: p.x + direction.x * mm, y: p.y + direction.y * mm })
 export const mixPoints = (a: PointMm, b: PointMm, t: number) => offset(a, subtract(b, a), t)
 
+export const CANYON_CONTACT_RISE_MM = 50
+
+export function isCanyonRockContact(edge: ProjectedTerrainEdge, source?: ProjectedSurface, neighbor?: ProjectedSurface) {
+  return edge.naturalFinish?.form === 'layered' && !!edge.naturalFinish.weathering && !edge.customFinish && !edge.shoreline
+    && source?.reliefFinish === 'canyon-strata-v1' && neighbor?.reliefFinish === 'canyon-strata-v1'
+    && !!source.relief && !!neighbor.relief && !source.waterSurface && !neighbor.waterSurface
+}
+
+/** The height difference is affine between the cuts of both saved reliefs. Only
+ * expose a wall where there is a sustained drop on one side of the contact. */
+export function exposedCanyonWalls(edge: ProjectedTerrainEdge, source: { grid: TerrainRelief; bounds: BoundsMm },
+  neighbor: { grid: TerrainRelief; bounds: BoundsMm }): ProjectedTerrainEdge[] {
+  const { start, end } = edge
+  const cuts = [...new Set([...reliefSegmentCuts(source.grid, source.bounds, start, end),
+    ...reliefSegmentCuts(neighbor.grid, neighbor.bounds, start, end)])].sort((a, b) => a - b)
+  const elevations = (t: number) => {
+    const site = mixPoints(start, end, t)
+    return [edge.elevationMm + sampleTerrainRelief(source.grid, source.bounds, site).offsetMm,
+      edge.neighborElevationMm + sampleTerrainRelief(neighbor.grid, neighbor.bounds, site).offsetMm] as const
+  }
+  const differences = cuts.map(t => { const [high, low] = elevations(t); return high - low })
+  const plan: { start: number; end: number; peak: number; peakRise: number }[] = []
+  for (const sign of [1, -1]) {
+    const runs: typeof plan = []
+    for (let i = 1; i < cuts.length; i++) {
+      const a = cuts[i - 1], b = cuts[i], left = differences[i - 1] * sign, right = differences[i] * sign
+      if (Math.max(left, right) <= CANYON_CONTACT_RISE_MM) continue
+      const cross = () => a + (b - a) * (CANYON_CONTACT_RISE_MM - left) / (right - left)
+      const from = left >= CANYON_CONTACT_RISE_MM ? a : cross(), to = right >= CANYON_CONTACT_RISE_MM ? b : cross()
+      if (to - from <= 1e-10) continue
+      const peakRise = Math.max(left, right), peak = left > right ? a : b, run = runs.at(-1)
+      if (run && left > CANYON_CONTACT_RISE_MM && Math.abs(run.end - from) < 1e-10) {
+        run.end = to
+        if (peakRise > run.peakRise) { run.peak = peak; run.peakRise = peakRise }
+      } else runs.push({ start: from, end: to, peak, peakRise })
+    }
+    plan.push(...runs)
+  }
+  const walls = plan.sort((a, b) => a.start - b.start)
+  const rise = (t: number) => { const [a, b] = elevations(t); return Math.abs(a - b) }
+  return walls.flatMap(({ start: from, end: to, peak, peakRise }) => {
+    // A local outcrop can open and close within the same saved segment.
+    const nodes = peakRise > Math.max(rise(from), rise(to)) + 1 ? [from, peak, to] : [from, to]
+    return nodes.slice(1).map((b, i) => {
+      const a = nodes[i], [elevationMm, neighborElevationMm] = elevations((a + b) / 2)
+      return { ...edge, kind: 'cliff' as const, start: mixPoints(start, end, a), end: mixPoints(start, end, b), elevationMm, neighborElevationMm }
+    })
+  })
+}
+
 /** Trace only unambiguous vertices on the same exposed carrier. For cliffs the
  * high side stays on the left, even when the canonical source is the low area. */
 export function terrainEdgeRuns(edges: readonly ProjectedTerrainEdge[]): TerrainEdgeRun[] {
@@ -38,7 +89,8 @@ export function terrainEdgeRuns(edges: readonly ProjectedTerrainEdge[]): Terrain
   for (const [order, edge] of edges.entries()) {
     const reverse = edge.kind === 'cliff' && edge.neighborElevationMm > edge.elevationMm
     const highAreaId = edge.kind === 'cliff' ? reverse ? edge.neighborAreaId : edge.sourceAreaId : null
-    const key = JSON.stringify([edge.kind, highAreaId ?? edge.sourceAreaId, Math.max(edge.elevationMm, edge.neighborElevationMm)])
+    const key = JSON.stringify([edge.kind, highAreaId ?? edge.sourceAreaId,
+      edge.naturalFinish ? 'natural' : Math.max(edge.elevationMm, edge.neighborElevationMm)])
     const a = reverse ? edge.end : edge.start, b = reverse ? edge.start : edge.end
     const { x, y } = subtract(b, a), length = Math.hypot(x, y)
     if (!length) continue
@@ -105,18 +157,38 @@ export function terrainShadow(edge: ProjectedTerrainEdge, projection: Pick<Proje
 /** A bounded miter shares identical feet on both segments. A sharp exterior
  * turn gets a bevel. At a short inside turn the quads overlap, so the band
  * keeps its coverage without folding either cell back across its own top. */
-export function terrainBandCells(run: TerrainEdgeRun, widthAt: (edge: ProjectedTerrainEdge) => number, side: 1 | -1): TerrainBandCell[] {
-  const widths = run.edges.map(row => widthAt(row.edge))
+export function terrainBandCells(run: TerrainEdgeRun, widthAt: (edge: ProjectedTerrainEdge, point: PointMm) => number, side: 1 | -1,
+  roundedRock = false): TerrainBandCell[] {
+  const rounded = (edge: ProjectedTerrainEdge) => edge.naturalFinish?.form === 'layered' || edge.wetFoot && edge.naturalFinish?.form === 'stone'
+  const widths = run.edges.map(({ edge, a, b }) => [widthAt(edge, a), widthAt(edge, b)] as const)
   const cells = run.edges.map(({ edge, a, b, direction }, index): TerrainBandCell => {
-    const normal = { x: direction.y, y: -direction.x }, width = widths[index] * side
-    return { edge, top: [a, b], foot: [offset(a, normal, width), offset(b, normal, width)], bevels: [] }
+    const normal = { x: direction.y, y: -direction.x }, [first, last] = widths[index]
+    return { edge, top: [a, b], foot: [offset(a, normal, first * side), offset(b, normal, last * side)], bevels: [] }
   })
   for (let i = run.closed ? 0 : 1; i < cells.length; i++) {
     const j = (i + cells.length - 1) % cells.length
     const before = run.edges[j], after = run.edges[i], u = before.direction, v = after.direction
     const left = cells[j], right = cells[i], a = left.foot[1], b = right.foot[0], vertex = after.a
-    const turn = cross(u, v), width = Math.max(widths[j], widths[i])
-    if (!widths[j] || !widths[i] || Math.abs(turn) < 1e-8) continue
+    const [beforeWidth, afterWidth] = [widths[j][1], widths[i][0]]
+    const turn = cross(u, v), width = Math.max(beforeWidth, afterWidth)
+    if (roundedRock && rounded(before.edge) && rounded(after.edge)) {
+      // Broad toes can exceed the length of a short side at a joint. The two
+      // beds share a bounded bisector; an inner turn cannot pull the foot
+      // backwards past either neighbouring cross-section.
+      const nx = u.y + v.y, ny = -u.x - v.x, norm = Math.hypot(nx, ny)
+      const inward = turn * side < 0 ? Math.abs(turn) / (norm || 1) : 0
+      const reach = Math.min((beforeWidth + afterWidth) / 2,
+        inward > .001 ? .45 * Math.min(before.length, after.length) / inward : Infinity)
+      left.foot[1] = right.foot[0] = norm > .01 ? offset(vertex, { x: nx / norm, y: ny / norm }, reach * side) : vertex
+      continue
+    }
+    if (!beforeWidth || !afterWidth) continue
+    if (Math.abs(turn) < 1e-8) {
+      if (before.edge.naturalFinish && after.edge.naturalFinish && u.x * v.x + u.y * v.y > 0) {
+        left.foot[1] = right.foot[0] = mixPoints(a, b, .5)
+      }
+      continue
+    }
     const gap = subtract(b, a), advance = cross(gap, v) / turn, retreat = cross(gap, u) / turn
     const miter = offset(a, u, advance)
     if (Math.hypot(miter.x - vertex.x, miter.y - vertex.y) <= 1.6 * width
@@ -128,5 +200,5 @@ export function terrainBandCells(run: TerrainEdgeRun, widthAt: (edge: ProjectedT
       right.bevels.push({ anchor: vertex, a: mid, b })
     }
   }
-  return cells.filter((_, i) => widths[i] > 0)
+  return cells.filter((_, i) => widths[i][0] > 0 || widths[i][1] > 0)
 }

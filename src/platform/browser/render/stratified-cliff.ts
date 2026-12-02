@@ -45,7 +45,7 @@ export function cliffStrata(look: VisualEdgeLook, a: PointMm, b: PointMm, riseMm
   return pieces
 }
 
-export function strataColor(look: VisualEdgeLook, tone: number, shade: number) {
+export function strataColor(look: Pick<VisualEdgeLook, 'color' | 'accentColor'>, tone: number, shade: number) {
   const depth = Math.max(0, Math.min(1, tone)), channel = (offset: number) => {
     const pale = Number.parseInt(look.accentColor.slice(offset, offset + 2), 16)
     const dark = Number.parseInt(look.color.slice(offset, offset + 2), 16)

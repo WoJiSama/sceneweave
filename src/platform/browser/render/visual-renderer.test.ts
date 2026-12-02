@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Projection } from '../../../shared/projection/types.js'
+import { WATER_PRESETS } from '../../../shared/ocean/contracts.js'
 import { emptyVisualSystem } from '../../../shared/visual/types.js'
 import { applyVisualFilters, drawVisualAtmosphere, drawVisualBoundaries } from './visual-renderer'
 import { lightVisibilityPolygon, occluderSegments, windowVisibilityPolygon } from './visual-geometry'
@@ -9,6 +10,7 @@ import type { VisualBoundary } from '../../../shared/visual/types.js'
 import { applyArtStyleGrades, captureLineArtEdges } from './art-style-grade.js'
 import { activeArtStyles, defaultSceneArtStyle } from '../../../shared/visual/art-style.js'
 import { neutralColorFilter } from '../../../shared/visual/color-filter.js'
+import { drawCanyonCastShadows } from './canyon-shadow.js'
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 function projection(): Projection {
@@ -38,6 +40,105 @@ describe('visual renderer bounded deterministic effects', () => {
     delete source.visual
     drawVisualAtmosphere(ctx, source)
     expect(create).not.toHaveBeenCalled()
+  })
+
+  it('leaves canyon sunlight on relief while keeping the existing color wash on an overlying room', () => {
+    const source = projection(), rectangle = (x: number, y: number, w: number, h: number) =>
+      [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }]
+    source.visual!.environment.directionalLight = { kind: 'sun', elevationDeg: 39, color: '#FFF0D9', intensity: .86, softness: .22 }
+    source.terrain.push({ id: 'canyon-floor', points: rectangle(0, 0, 330, 400), elevationMm: 200, priority: 1, style: null,
+      reliefFinish: 'canyon-strata-v1' })
+    source.rooms.push({ id: 'room', points: rectangle(60, 80, 150, 120), elevationMm: 200, priority: 2, style: null })
+    class TestPath {
+      rings: { x: number; y: number }[][] = []
+      moveTo(x: number, y: number) { this.rings.push([{ x, y }]) }
+      lineTo(x: number, y: number) { this.rings.at(-1)!.push({ x, y }) }
+      closePath() {}
+      rect(x: number, y: number, w: number, h: number) { this.rings.push(rectangle(x, y, w, h)) }
+    }
+    vi.stubGlobal('Path2D', TestPath)
+    const fill = vi.fn(), rings: TestPath[] = []
+    const ctx = { canvas: { width: 400, height: 400 }, save() {}, restore() {}, fillRect: fill,
+      clip: (path: TestPath) => rings.push(path) } as unknown as CanvasRenderingContext2D
+    drawVisualAtmosphere(ctx, source)
+    const isLit = (p: { x: number; y: number }) => rings.every(path => path.rings.filter(ring => pointInPolygon(p, ring)).length % 2 === 1)
+    expect(isLit({ x: 30, y: 35 })).toBe(false)
+    expect(isLit({ x: 100, y: 125 })).toBe(true)
+    expect(isLit({ x: 350, y: 35 })).toBe(true)
+    expect(fill).toHaveBeenCalledOnce()
+    expect(ctx.globalCompositeOperation).toBe('source-atop')
+  })
+
+  it('uses one sunlight exclusion boundary across touching mountain water and keeps a room in the wash', () => {
+    const source = projection()
+    const rectangle = (x: number, y: number, width: number, height: number) =>
+      [{ x, y }, { x: x + width, y }, { x: x + width, y: y + height }, { x, y: y + height }]
+    source.visual!.environment.directionalLight = { kind: 'sun', elevationDeg: 39, color: '#FFF0D9', intensity: .86, softness: .22 }
+    const waterSurface = { ...WATER_PRESETS.rough, flow: 'mountain-stream-v2' as const }
+    source.terrain.push(
+      { id: 'pool', points: rectangle(0, 0, 260, 180), elevationMm: 100, priority: 1, style: null, waterSurface },
+      { id: 'tail', points: rectangle(0, 180, 260, 200), elevationMm: 100, priority: 1, style: null, waterSurface },
+    )
+    source.rooms.push({ id: 'room', points: rectangle(30, 155, 45, 55), elevationMm: 200, priority: 2, style: null })
+    class TestPath {
+      rings: { x: number; y: number }[][] = []
+      moveTo(x: number, y: number) { this.rings.push([{ x, y }]) }
+      lineTo(x: number, y: number) { this.rings.at(-1)!.push({ x, y }) }
+      closePath() {}
+      rect(x: number, y: number, w: number, h: number) { this.rings.push(rectangle(x, y, w, h)) }
+    }
+    vi.stubGlobal('Path2D', TestPath)
+    const clip = vi.fn<(path: TestPath, rule: CanvasFillRule) => void>()
+    const ctx = { canvas: { width: 400, height: 400 }, save() {}, restore() {}, fillRect() {}, clip } as unknown as CanvasRenderingContext2D
+    drawVisualAtmosphere(ctx, source)
+    expect(clip).toHaveBeenCalledOnce()
+    const [[path, rule]] = clip.mock.calls
+    expect(rule).toBe('evenodd')
+    expect(path.rings).toHaveLength(3)
+    expect(path.rings.flat().some(point => point.y === 180)).toBe(false)
+    const isLit = (p: { x: number; y: number }) => path.rings.filter(ring => pointInPolygon(p, ring)).length % 2 === 1
+    expect(isLit({ x: 100, y: 180 })).toBe(false)
+    expect(isLit({ x: 50, y: 180 })).toBe(true)
+    expect(isLit({ x: 300, y: 180 })).toBe(true)
+  })
+
+  it('softens a canyon shadow across the light direction and keeps uncovered and masked ground clear', () => {
+    const source = projection()
+    const box = (x: number, y: number, w: number, h: number) =>
+      [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }]
+    source.bounds = { x: 0, y: 0, width: 4000, height: 4000 }
+    Object.assign(source.visual!.environment, { lightDirectionDeg: 0,
+      directionalLight: { kind: 'sun', elevationDeg: 39, color: '#FFF0D9', intensity: .86, softness: .42 } })
+    source.terrain = [
+      { id: 'ground', points: box(0, 0, 4000, 4000), elevationMm: 0, priority: 0, style: null },
+      { id: 'rock', points: box(500, 1200, 450, 1200), elevationMm: 1850, priority: 1, style: null, reliefFinish: 'canyon-strata-v1' },
+      { id: 'deck', points: box(1400, 1800, 240, 240), elevationMm: 750, priority: 2, style: null, bridgeSupport: true },
+    ]
+    let stamp: ImageData
+    const canvas = { width: 0, height: 0, getContext: () => ({
+      createImageData: (width: number, height: number) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
+      putImageData: (image: ImageData) => { stamp = image },
+    }) }
+    vi.stubGlobal('document', { createElement: () => canvas })
+    let alphaAt: (sx: number, sy: number) => number
+    const draw = vi.fn((_image: unknown, x: number, y: number, width: number, height: number) => {
+      alphaAt = (sx, sy) => stamp.data[(Math.floor((sy - y) / height * stamp.height) * stamp.width
+        + Math.floor((sx - x) / width * stamp.width)) * 4 + 3]
+    })
+    const ctx = { getTransform: () => ({ a: .1, b: 0, c: 0, d: .1 }), save() {}, restore() {}, transform() {},
+      drawImage: draw } as unknown as CanvasRenderingContext2D
+    drawCanyonCastShadows(ctx, source)
+    const interior = alphaAt!(1250, 1700), penumbra = alphaAt!(1250, 1070)
+    expect(interior).toBeGreaterThan(60)
+    expect(penumbra).toBeGreaterThan(0)
+    expect(penumbra).toBeLessThan(interior)
+    expect(alphaAt!(1250, 300)).toBe(0)
+    expect(alphaAt!(1520, 1920)).toBe(0)
+    expect(draw).toHaveBeenCalledOnce()
+
+    source.masks = [box(550, 1300, 20, 20)]
+    drawCanyonCastShadows(ctx, source)
+    expect(draw).toHaveBeenCalledOnce()
   })
   it('performs explicit color parameters and keeps alpha unchanged', () => {
     const source = projection(), { ctx, data } = pixelContext([200, 100, 50, 123]), filter = addFilter(source)

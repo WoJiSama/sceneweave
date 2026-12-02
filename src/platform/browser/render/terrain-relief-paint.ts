@@ -3,6 +3,7 @@ import type { ProjectedSurface } from '../../../shared/projection/types.js'
 import type { VisualEnvironment } from '../../../shared/visual/types.js'
 import { directionToLight } from '../../../shared/visual/directional-light.js'
 import { paintReliefOutcrops } from './relief-outcrop-paint.js'
+import { drawCanyonStrata } from './canyon-strata.js'
 
 const clamp = (x: number) => Math.max(0, Math.min(1, x))
 const ramp = (x: number) => { const t = clamp(x); return t * t * (3 - 2 * t) }
@@ -33,9 +34,11 @@ function paintBrokenRock(data: Uint8ClampedArray, i: number, x: number, y: numbe
  * supplies height and slope; both terrain views use the same brush. */
 export function drawWeatheredRelief(ctx: CanvasRenderingContext2D, area: ProjectedSurface, clip: Path2D, environment?: VisualEnvironment) {
   const relief = area.relief
-  if (!relief || !area.reliefFinish) return
+  if (!relief || (!area.reliefFinish && !area.naturalFinish)) return
+  if (area.reliefFinish === 'canyon-strata-v1') { drawCanyonStrata(ctx, area, clip, environment); return }
   const box = reliefBounds(area.points), canvas = document.createElement('canvas')
-  const scale = Math.min(920 / Math.max(box.width, box.height), 1 / 67)
+  const extent = Math.max(box.width, box.height)
+  const scale = area.naturalFinish ? Math.min(1220 / extent, 1 / 50) : Math.min(920 / extent, 1 / 67)
   const width = canvas.width = Math.max(3, Math.ceil(box.width * scale))
   const height = canvas.height = Math.max(3, Math.ceil(box.height * scale))
   const stepX = box.width / width, stepY = box.height / height
@@ -44,8 +47,9 @@ export function drawWeatheredRelief(ctx: CanvasRenderingContext2D, area: Project
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
     heights[y * width + x] = sampleTerrainRelief(relief, box, { x: box.x + (x + .5) * stepX, y: box.y + (y + .5) * stepY }).offsetMm
   }
-  if (area.reliefFinish === 'weathered-v3') paintReliefOutcrops(pigment, image, box, heights, environment)
-  else paintLegacyRelief(pigment, image, box, heights, area.elevationMm, area.reliefFinish)
+  if (area.naturalFinish || area.reliefFinish === 'weathered-v3') paintReliefOutcrops(pigment, image, box, heights, environment,
+    area.naturalFinish && { elevationMm: area.elevationMm, style: area.naturalFinish })
+  else if (area.reliefFinish) paintLegacyRelief(pigment, image, box, heights, area.elevationMm, area.reliefFinish)
   ctx.save(); ctx.clip(clip, 'evenodd')
   ctx.imageSmoothingEnabled = true
   ctx.drawImage(canvas, box.x, box.y, box.width, box.height)
@@ -90,7 +94,7 @@ function paintLegacyRelief(pigment: CanvasRenderingContext2D, image: ImageData, 
 
 export function drawTerrainReliefLight(ctx: CanvasRenderingContext2D, area: ProjectedSurface, clip: Path2D, environment?: VisualEnvironment) {
   const grid = area.relief
-  if (!grid) return
+  if (!grid || area.reliefFinish === 'canyon-strata-v1') return
   const { columns, rows, offsetsMm } = grid, bounds = reliefBounds(area.points)
   const [sunX, sunY, sunZ] = directionToLight(environment)
   const shade = document.createElement('canvas')

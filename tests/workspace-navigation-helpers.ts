@@ -2,7 +2,7 @@ import { expect, type Locator, type Page } from '@playwright/test'
 
 export type WorkspaceModule = '场景' | '生成' | '地形' | '建筑' | '素材与布景' | '素材' | '氛围' | 'AI' | '历史'
 
-type GenerationTask = '室内布局' | '森林与营地' | '火山' | '混合场景' | '自然地形' | '组合地貌' | '参考图地形' | '区域地图'
+type GenerationTask = '室内布局' | '探索场景' | '森林与营地' | '火山' | '混合场景' | '自然地形' | '组合地貌' | '参考图地形' | '区域地图'
 type TerrainTask = '绘制地形' | '修改地形' | '布置植被' | '局部重生成'
 type BuildingTask = '绘制房间' | '文字与线索' | '固定玩家遮罩' | '建筑组' | '拆分与组合结构'
 type OutdoorTask = '地形与高程' | '用途 / 危险区域' | '道路' | '桥梁' | '实体围栏' | '沿线样式' | '台阶 / 坡道' | '可控散布'
@@ -40,12 +40,13 @@ export async function openGenerationSettings(page: Page): Promise<void> {
   await openDetails(page.getByTestId('workspace-resources').locator('details.workspace-generation-settings'))
 }
 
-export async function openTerrainTask(page: Page, task: TerrainTask): Promise<void> {
+export async function openTerrainTask(page: Page, task: TerrainTask): Promise<Locator> {
   const panel = await openWorkspaceModule(page, '地形')
   const choice = panel.getByRole('group', { name: '地形任务', exact: true, includeHidden: true }).getByRole('button', { name: new RegExp(`^${task}`), includeHidden: true })
   await choice.click()
   await expect(choice).toHaveAttribute('aria-pressed', 'true')
   if (task === '绘制地形') await panel.getByRole('group', { name: '室外任务', exact: true }).getByRole('button', { name: /^地形与高程/ }).click()
+  return panel
 }
 
 /** Current two-pane layout: dismiss only narrow-screen drawers through their native close buttons. */
@@ -83,15 +84,11 @@ export async function openBuildingTask(page: Page, task: BuildingTask = '绘制�
 }
 
 export async function openOutdoorTask(page: Page, task: OutdoorTask = '地形与高程'): Promise<Locator> {
-  await openTerrainTask(page, '绘制地形')
+  const panel = await openTerrainTask(page, '绘制地形')
   const label = task === '台阶 / 坡道' ? '高差连接 / 坡道' : task
   if (task !== '地形与高程') {
-    const panel = await openWorkspaceModule(page, '地形')
     await panel.getByRole('group', { name: '室外任务', exact: true }).getByRole('button', { name: new RegExp(`^${label}`) }).click()
   }
-  // On narrow screens the task opens the inspector drawer. The form is in the content drawer.
-  const narrow = await page.getByTestId('workspace-layout').getAttribute('data-narrow') === 'true'
-  const panel = narrow ? await openWorkspaceModule(page, '地形') : page.getByTestId('workspace-resources')
   const parameters = panel.getByRole('region', { name: `${label}参数`, exact: true })
   await expect(parameters).toBeVisible()
   return parameters

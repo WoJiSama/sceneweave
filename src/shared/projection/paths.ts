@@ -7,12 +7,27 @@ import type { ProjectedDoorThreshold, ProjectedOpening, ProjectedPath, Projected
 import { projectRoutePaving } from './route-paving.js'
 import { buildRoadSurface } from '../geometry/road-surface.js'
 import { planStaircase } from '../stairs/geometry.js'
+import { isCanyonMaterial } from '../visual/canyon-detail-art.js'
 
 const fallbackPathEdge: EdgeStyle = { strokeWidthMm: 18, color: '#78745F', bandWidthMm: 100 }
 
 export const pathEdgeStyle = (theme: Projection['theme']): EdgeStyle => cloneJson(theme?.edgeStyles.path ?? fallbackPathEdge)
 /** Same finite decoration envelope as material-transition edges: half stroke + blur extent. */
 export const pathDecorationPadding = (style: EdgeStyle): number => Math.max(style.bandWidthMm * 1.7, style.strokeWidthMm / 2)
+
+export function defaultTimberDeck(path: ProjectedPath) {
+  const bridge = path.bridge
+  return bridge?.finish === 'timber' && bridge.deckAppearance && !bridge.structure && !path.style ? bridge : undefined
+}
+
+function roadEndBlends({ centerlineMm: points, widthMm, widthSections }: Path) {
+  const first = widthSections?.find(row => row.startPpm === 0)?.widthMm ?? widthMm
+  const last = widthSections?.find(row => row.endPpm === 1_000_000)?.widthMm ?? widthMm
+  return ([[points[0], points[1], first], [points.at(-1)!, points.at(-2)!, last]] as const).map(([point, next, widthMm]) => {
+    const dx = next.x - point.x, dy = next.y - point.y, length = Math.hypot(dx, dy)
+    return { point: { ...point }, inward: { x: dx / length, y: dy / length }, widthMm }
+  })
+}
 
 /** Call only after audience/support filtering. No source, layer or generation metadata is retained. */
 export function projectPath(path: Path, theme: Projection['theme'], masks: PointMm[][] = []): ProjectedPath {
@@ -25,16 +40,12 @@ export function projectPath(path: Path, theme: Projection['theme'], masks: Point
       covers: planStaircase(path.centerlineMm, path.widthMm, { ...path.staircase, layout: { kind: 'stretch', stepCount: 1 } }, path.widthSections).covers }
   } else if (path.automaticRoute && !path.assembly?.bridge) {
     result.groundBlendMm = Math.min(150, Math.round(Math.min(path.widthMm, ...(path.widthSections ?? []).map(row => row.widthMm)) / 9))
-    const points = path.centerlineMm
-    const first = path.widthSections?.find(row => row.startPpm === 0)?.widthMm ?? path.widthMm
-    const last = path.widthSections?.find(row => row.endPpm === 1_000_000)?.widthMm ?? path.widthMm
-    result.groundBlendEnds = ([[points[0], points[1], first], [points.at(-1)!, points.at(-2)!, last]] as const).map(([point, next, widthMm]) => {
-      const dx = next.x - point.x, dy = next.y - point.y, length = Math.hypot(dx, dy)
-      return { point: { ...point }, inward: { x: dx / length, y: dy / length }, widthMm }
-    })
+    result.groundBlendEnds = roadEndBlends(path)
   } else if (path.boundaryBlendMm && !path.assembly?.bridge && !path.staircase) {
     const minimumWidth = Math.min(path.widthMm, ...(path.widthSections ?? []).map(row => row.widthMm))
-    result.groundBlendMm = Math.min(path.boundaryBlendMm, Math.floor(minimumWidth / 5))
+    const canyonSoil = isCanyonMaterial(result.style?.base.materialRef.id, 'trail')
+    result.groundBlendMm = Math.min(path.boundaryBlendMm, Math.floor(canyonSoil ? minimumWidth * .28 : minimumWidth / 5))
+    if (canyonSoil) result.groundBlendEnds = roadEndBlends(path)
   }
   if (result.style?.base.alignment === 'route') result.paving = projectRoutePaving(path, result.style.base)
   if (path.staircase && !path.roadSurface) result.stairs = { centerlineMm: cloneJson(path.centerlineMm), widthMm: path.widthMm,
@@ -42,11 +53,16 @@ export function projectPath(path: Path, theme: Projection['theme'], masks: Point
   const assembly = path.assembly
   if (assembly?.bridge) {
     const { structure, shoulderMm } = assembly.recipe
+    const { deckAppearance } = assembly.bridge
+    const roughDeck = (deckAppearance === 'rough-boards-v1' || deckAppearance === 'rough-boards-v2')
+      && assembly.bridge.finish === 'timber' && !structure && !path.surfaceStyle
     const { outline, landings } = bridgeDeckGeometry(path, shoulderMm, structure?.bridgehead)
     const relief = structure ? structure.relief : { depthMm: Math.min(460, Math.max(200, path.widthMm * .20)), shadowOpacity: .24 }
     // A source covered by a player mask cannot reveal its silhouette outside that mask.
     const visibleRelief = relief && !masks.some(mask => polygonDistance(outline, mask) < 1e-6) ? relief : undefined
     result.bridge = { outline, centerlineMm: cloneJson(path.centerlineMm), widthMm: path.widthMm, finish: assembly.bridge.finish,
+      ...(deckAppearance === 'boards-v1' && { deckAppearance }),
+      ...(roughDeck && { deckAppearance, boardShoulderMm: shoulderMm }),
       ...(visibleRelief && { relief: { ...visibleRelief, elevationMm: assembly.bridge.elevationMm, ribSpacingMm: structure?.support.spacingMm ?? 2000 } }),
       ...(structure && { structure: { palette: structure.palette, landings: landings.map(({ side, outline }) => ({ side, outline })) } }) }
   }

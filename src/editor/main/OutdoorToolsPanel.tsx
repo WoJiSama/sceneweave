@@ -18,10 +18,13 @@ import type { VisualBoundaryEditor } from './VisualPanel'
 import { Mountain, PencilRuler, Sprout, Route } from 'lucide-react'
 import type { OutdoorCommand } from '../../shared/commands/outdoor'
 import type { PointMm, SceneDocument, SurfaceRef, TerrainConnection, VersionRef } from '../../shared/model/scene'
+import { isFloorSizedCanvasGround } from '../../shared/model/canvas-ground'
 import { checkRoadRouteAdvice, suggestRoadRoute, type RoadRouteAdvice } from './road-route-advice'
 import { excavationEndpoints, roadSketchShape, type RoadDrawingSettings, type RoadStrokeSettings } from '../native-canvas/road-sketch'
 import { mountainRelief } from '../../shared/geometry/terrain-relief-edit'
-import { createRouteSupportCheck } from '../../shared/geometry/geometry'
+import { createRouteSupportCheck, terrainPoints } from '../../shared/geometry/geometry'
+import { naturalEdgeStyle } from '../../shared/visual/natural-edge-finish'
+import { fitTerrainSketch } from '../../shared/terrain-generation/terrain-sketch'
 import { fitRoadWidth } from '../../shared/geometry/fit-road-width'
 import { createTerrainInlayCommand } from '../../shared/terrain-inlay/create'
 import type { RoadDoorStartInput } from './road-door-start'
@@ -30,6 +33,7 @@ import { appliedStyle, PathStyleFields, styleDefaults, StyleSourceSelect, type S
 import type { PathAssemblyRecipe } from '../../shared/path-assembly/contracts'
 import type { AutomaticRoadPlan } from '../../shared/geometry/automatic-road'
 import type { AutomaticRoadSession, AutomaticRoadSettings } from './useAutomaticRoad'
+import { isTrailMaterial, trailEdgeBlendMm } from '../../shared/geometry/trail-appearance'
 
 export type OutdoorSketch = { kind: 'polygon' | 'polyline'; purpose: 'terrain' | 'region' | 'path' | 'bridge' | 'fence' | 'connection'; points: PointMm[]; cursor: PointMm | null; roadStroke?: true; drawnSupports?: SurfaceRef[]; automaticRoad?: AutomaticRoadSession; automaticPlan?: AutomaticRoadPlan }
 export type OutdoorTask = OutdoorSketch['purpose'] | 'stairs' | 'scatter' | 'styles'
@@ -87,7 +91,10 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
   }
   const [points, setPoints] = useState('2000, 2000\n12000, 2000\n12000, 10000\n2000, 10000')
   const [material, setMaterial] = useState(Object.values(scene.materials).find(item => item.applicableSurfaces.includes('terrain'))?.id ?? ''), [elevation, setElevation] = useState('0'), [priority, setPriority] = useState('0')
-  const [roadMaterialId, setRoadMaterialId] = useState(Object.values(scene.materials).find(item => item.applicableSurfaces.includes('path'))?.id ?? '')
+  const [roadMaterialId, setRoadMaterialId] = useState(() => {
+    const paving = Object.values(scene.materials).filter(item => item.applicableSurfaces.includes('path'))
+    return (paving.find(item => isTrailMaterial(item.id)) ?? paving[0])?.id ?? ''
+  })
   const [visibility, setVisibility] = useState<'public' | 'gm'>('public'), [blocking, setBlocking] = useState(false), [regionKind, setRegionKind] = useState<'terrain' | 'hazard' | 'partition'>('terrain')
   const [partitionName, setPartitionName] = useState('')
   const [staircase, setStaircase] = useState(defaultStaircase)
@@ -136,6 +143,7 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
   useLayoutEffect(() => { onRoadStrokeSettings?.(roadStrokeSettings) }, [onRoadStrokeSettings, roadStrokeSettings])
   useLayoutEffect(() => () => onRoadStrokeSettings?.(null), [onRoadStrokeSettings])
   const [peakMm, setPeakMm] = useState(0)
+  const [terrainOutline, setTerrainOutline] = useState<'natural' | 'exact'>('natural')
   const [roadReview, setRoadReview] = useState<{ document: SceneDocument; settings: RoadDrawingSettings; points: string; mode: 'check' | 'suggest'; advice: RoadRouteAdvice } | null>(null)
   const currentRoadReview = tool === 'path' && roadReview?.document === scene && roadReview.settings === roadSettings && roadReview.points === points ? roadReview : null
   const name = useMemo(() => createEntityLabeler(scene), [scene])
@@ -157,10 +165,16 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
       let command: OutdoorCommand
       if (tool === 'terrain') {
         const finish = materialRef(material)
-        const boundaryMm = outdoorPoints(points)
+        const outline = outdoorPoints(points)
+        const natural = terrainOutline === 'natural' && scene.mapMode === 'scene'
+        const boundaryMm = natural ? fitTerrainSketch(outline, Object.values(scene.terrainAreas)
+          .filter(area => area.floorId === floorId && !isFloorSizedCanvasGround(area, scene.floors[floorId]))
+          .map(terrainPoints), `terrain-sketch/${material}/${peakMm}`) : outline
+        const relief = peakMm ? mountainRelief(boundaryMm, peakMm) : undefined
         command = { type: 'createTerrainArea', id: fresh('terrain'), ...common, boundaryMm,
           groundElevationMm: Number(elevation), coveragePriority: Number(priority), blocksMovement: blocking, ...(finish ? { materialRef: finish } : {}),
-          ...(peakMm ? { relief: mountainRelief(boundaryMm, peakMm) } : {}) }
+          ...(relief ? { relief } : {}),
+          ...(relief && boundaryMm !== outline ? { reliefFinish: 'weathered-v3', edgeFinish: { base: naturalEdgeStyle('weathered-ledge'), local: {} } } : {}) }
       } else if (tool === 'region') {
         if (regionKind === 'partition' && !partitionName.trim()) throw new Error('请为编辑分区命名。')
         command = { type: 'createRegion', id: fresh('region'), ...common, boundaryMm: outdoorPoints(points), kind: regionKind,
@@ -192,6 +206,8 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
         const fitted = roadSettings.fitWidth ? fitRoadWidth(centerlineMm, roadSettings.widthMm, createRouteSupportCheck(scene, floorId, supportRefs).band) : null
         if (roadSettings.fitWidth && !fitted) throw new Error('这段道路在可用净宽内仍超出承托范围。请在画布检查冲突位置。')
         command = { type: 'createPath', id: fresh('path'), ...common, centerlineMm, widthMm: roadSettings.widthMm, supportRefs: [...supportRefs],
+          ...(!roadSteps && isTrailMaterial(roadMaterial?.id) && supportRefs.every(ref => ref.kind !== 'room')
+            ? { boundaryBlendMm: trailEdgeBlendMm(roadSettings.widthMm) } : {}),
           ...(fitted?.sections.length ? { widthSections: fitted.sections } : {}), ...(roadSteps ? { staircase } : {}), ...(roadMaterial ? { materialRef: roadMaterial } : {}) }
         if (roadEdgeStyle.source !== 'none' || roadEdgeStyle.defaults.lamps) {
           const recipe = { ...appliedStyle(scene, roadEdgeStyle), sides: roadEdgeSide, shoulderMm: roadShoulder, endClearanceMm: 200 }
@@ -244,7 +260,7 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
   const fences = Object.values(visualBase(scene)?.boundaries ?? {}).filter(boundary => boundary.floorId === floorId && boundary.fence)
   const fence = fences.find(boundary => boundary.id === fenceId)
   const parameters = <section className="outdoor-panel workspace-tool-parameters" aria-label={split ? `${taskLabels[tool]}参数` : '室外制作工具'} hidden={split && !detailsActive} inert={split && !detailsActive}>
-    <div className="asset-section-heading"><Mountain size={17}/><h2>{split ? taskLabels[tool] : '室外制作'}</h2></div>
+    <div className="asset-section-heading"><Mountain size={17}/><h2 tabIndex={split ? -1 : undefined}>{split ? taskLabels[tool] : '室外制作'}</h2></div>
     {split && <p className="asset-muted">目标图层 · {scene.userLayers[layerId]?.name ?? '未选择'}。预览后确认采用。</p>}
     {tool === 'terrain' && onOceanPreview && <OceanCreateTools scene={scene} layerId={layerId} disabled={disabled} onPreview={onOceanPreview}/>}
     <fieldset disabled={disabled || !!sketch?.automaticRoad}>
@@ -271,6 +287,9 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
         <NumberInput label="地面高程" ariaLabel="地形高程" value={Number(elevation)} displayUnit={scene.units.display} onCommit={value => setElevation(String(value))}/>
         <NumberInput label="山丘高度（零为平地）" value={peakMm} displayUnit={scene.units.display} onCommit={setPeakMm}/>
       </div>}
+      {tool === 'terrain' && scene.mapMode === 'scene' && <label>地形轮廓<select aria-label="新建地形轮廓" value={terrainOutline} onChange={event => setTerrainOutline(event.target.value as typeof terrainOutline)}>
+        <option value="natural">自然草图</option><option value="exact">精确轮廓</option>
+      </select></label>}
       {tool === 'region' && <><label>区域用途<select aria-label="区域用途" value={regionKind} onChange={event => setRegionKind(event.target.value as typeof regionKind)}><option value="terrain">用途区域</option><option value="hazard">危险区域</option><option value="partition">编辑分区</option></select></label>
         {regionKind === 'partition' && <label>分区名称<input aria-label="分区名称" maxLength={80} value={partitionName} onChange={event => setPartitionName(event.target.value)}/></label>}
       </>}
@@ -347,7 +366,7 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
       <button className="primary asset-wide" onClick={run} disabled={disabled || !layerId}><Route size={14}/>预览室外修改</button>
       </div>
       {tool !== 'scatter' && <>
-        <OutdoorCoordinates text={points} onChange={value => { setPoints(value); onSketch(null) }} label={tool === 'path' ? '道路中心线' : connectionTool ? '连接路线节点' : '区域轮廓'} ariaLabel="室外坐标" minimum={minimum} unit={scene.units.display}/>
+        <OutdoorCoordinates text={points} onChange={value => { setPoints(value); if (tool === 'terrain') setTerrainOutline('exact'); onSketch(null) }} label={tool === 'path' ? '道路中心线' : connectionTool ? '连接路线节点' : '区域轮廓'} ariaLabel="室外坐标" minimum={minimum} unit={scene.units.display}/>
       </>}
       {tool === 'terrain' && <details className="outdoor-advanced"><summary>重叠地形的显示顺序</summary><label>覆盖优先级<input aria-label="地形覆盖优先级" type="number" step="1" value={priority} onChange={event => setPriority(event.target.value)}/></label><small>高程决定实际高度，优先级决定重叠时的覆盖顺序；同优先级地形不能重叠。</small></details>}
       {connectionTool && <details className="outdoor-advanced"><summary>{tool === 'stairs' ? '阶梯弯曲路线' : '路线形态与踏面'}</summary><ConnectionRouteFields appearanceControls={tool !== 'stairs'} enabled={scene.mapMode === 'scene'} text={points} draft={connectionRoute} onChange={setConnectionRoute} floorId={floorId} layerId={layerId} visibility={visibility} onBoundaryEditor={onBoundaryEditor}/></details>}

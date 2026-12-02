@@ -7,11 +7,12 @@ import { spatialOpeningRange, spatialWallHeight } from '../../../shared/model/bu
 import type { PointMm } from '../../../shared/model/scene.js'
 import type { Projection } from '../../../shared/projection/types.js'
 import { playerMaskContains } from '../../../shared/projection/player-mask.js'
+import { isCanyonCanopy } from '../../../shared/visual/canyon-detail-art.js'
 import { directionToLight } from '../../../shared/visual/directional-light.js'
 import { rectangle, type MeshMask, type SpatialPoint } from './oblique-mesh.js'
 import { projectGround, spatialWallFrame } from './projected-ground.js'
 
-interface ShadowSolid { ring: PointMm[]; bottom: number; top: number }
+interface ShadowSolid { ring: PointMm[]; bottom: number; top: number; preserved?: boolean }
 const SHADOW_EDGE = 512
 const RASTER_SAMPLE_BUDGET = 12_000_000
 const ellipse = (center: PointMm, width: number, height: number, count: number): PointMm[] => Array.from({ length: count }, (_, i) => {
@@ -19,26 +20,27 @@ const ellipse = (center: PointMm, width: number, height: number, count: number):
   return { x: center.x + Math.cos(angle) * width / 2, y: center.y + Math.sin(angle) * height / 2 }
 })
 
-function shadowSolids(projection: Projection, ground: ReturnType<typeof projectGround>, walls: readonly WallGeometry[]) {
+function shadowSolids(projection: Projection, ground: ReturnType<typeof projectGround>, walls: readonly WallGeometry[], preservedWalls?: ReadonlySet<string>) {
   const solids: ShadowSolid[] = []
-  const solid = (ring: PointMm[], bottom: number, top: number) => {
-    if (top - bottom > 20) solids.push({ ring, bottom, top })
+  const solid = (ring: PointMm[], bottom: number, top: number, preserved?: boolean) => {
+    if (top - bottom > 20) solids.push({ ring, bottom, top, preserved })
   }
   for (const { wall, polygons } of walls) {
     if (wall.blocksLight === false) continue
     const { floor } = spatialWallFrame(projection, ground, wall), height = spatialWallHeight(wall)
-    for (const polygon of polygons) solid(polygon, floor, floor + height)
+    const preserved = preservedWalls?.has(wall.id)
+    for (const polygon of polygons) solid(polygon, floor, floor + height, preserved)
     for (const opening of wall.openings) {
       const band = corridor(opening.start, opening.end, wall.thicknessMm)
       const legacy = !opening.vertical && wall.heightMm === undefined
       const [sill, head] = spatialOpeningRange(opening, height)
       if (!legacy || opening.kind === 'window') {
-        solid(band, floor, floor + (legacy ? height * .60 : sill))
-        solid(band, floor + head, floor + height)
+        solid(band, floor, floor + (legacy ? height * .60 : sill), preserved)
+        solid(band, floor + head, floor + height, preserved)
       }
       if (opening.state === 'closed') {
         const panel = corridor(opening.start, opening.end, Math.min(wall.thicknessMm, opening.kind === 'window' ? 45 : 65))
-        solid(panel, floor + sill, floor + head)
+        solid(panel, floor + sill, floor + head, preserved)
       }
     }
   }
@@ -46,6 +48,8 @@ function shadowSolids(projection: Projection, ground: ReturnType<typeof projectG
     const volume = projection.propVolumes?.[prop.id]
     if (!volume || volume.kind === 'flat' || volume.heightMm < 40 || prop.shadowClass === 'none' || prop.shadowOverride?.opacity === 0
       || prop.appearance.opacity < .22 || prop.waterAppearance && prop.waterAppearance.mode !== 'surface') continue
+    if (isCanyonCanopy(prop.definitionRef) && !projection.visual?.environment.directionalLight && !prop.shadowOverride
+      && !projection.theme?.shadowPresets[prop.shadowClass]?.opacity) continue
     const { baseMm, heightMm, kind } = volume
     const pose = (p: PointMm) => transformAttachmentPoint(p, prop.positionMm, prop.rotationDeg)
     const top = baseMm + heightMm
@@ -70,7 +74,7 @@ function shadowSolids(projection: Projection, ground: ReturnType<typeof projectG
 
 // Every point on the same light ray has the same shear-space coordinates.
 // Keep the highest blocker on that ray and compare it with the receiving height.
-function shadowDepth(solids: readonly ShadowSolid[], projection: Projection, shiftX: number, shiftY: number) {
+function shadowDepth(solids: readonly ShadowSolid[], projection: Projection, shiftX: number, shiftY: number, mixedPrivacy: boolean) {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
   let work = 0
   for (const { ring, bottom, top } of solids) {
@@ -91,11 +95,12 @@ function shadowDepth(solids: readonly ShadowSolid[], projection: Projection, shi
   minX -= step * 2; minY -= step * 2
   const width = Math.ceil((maxX - minX) / step) + 3, height = Math.ceil((maxY - minY) / step) + 3
   const depths = new Float32Array(width * height).fill(-Infinity)
+  const preservedDepths = mixedPrivacy ? new Float32Array(width * height).fill(-Infinity) : undefined
   const gridX = (x: number, z: number) => (x + z * shiftX - minX) / step
   const gridY = (y: number, z: number) => (y + z * shiftY - minY) / step
   const point = (p: PointMm, z: number): SpatialPoint => [gridX(p.x, z), gridY(p.y, z), z]
   const masks = projection.audience === 'player' ? projection.masks : []
-  const triangle = (a: SpatialPoint, b: SpatialPoint, c: SpatialPoint) => {
+  const triangle = (a: SpatialPoint, b: SpatialPoint, c: SpatialPoint, preserved?: boolean) => {
     const ux = b[0] - a[0], uy = b[1] - a[1], vx = c[0] - a[0], vy = c[1] - a[1]
     const det = ux * vy - uy * vx
     if (Math.abs(det) < 1e-8) return
@@ -108,27 +113,29 @@ function shadowDepth(solids: readonly ShadowSolid[], projection: Projection, shi
         const u = (px * vy - py * vx) / det, v = (ux * py - uy * px) / det
         if (u < -1e-8 || v < -1e-8 || u + v > 1 + 1e-8) continue
         const z = a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]), i = y * width + x
+        if (preserved && preservedDepths && z > preservedDepths[i]) preservedDepths[i] = z
         if (z <= depths[i]) continue
-        if (masks.length && playerMaskContains({ x: minX + (x + .5) * step - z * shiftX, y: minY + (y + .5) * step - z * shiftY }, masks, projection.maskPublicRooms)) continue
+        if (!preserved && masks.length && playerMaskContains({ x: minX + (x + .5) * step - z * shiftX, y: minY + (y + .5) * step - z * shiftY }, masks, projection.maskPublicRooms)) continue
         depths[i] = z
       }
     }
   }
-  const add = ({ ring, bottom, top }: ShadowSolid) => {
+  const add = ({ ring, bottom, top, preserved }: ShadowSolid) => {
     const low = ring.map(p => point(p, bottom)), high = ring.map(p => point(p, top))
-    for (let i = 2; i < ring.length; i++) triangle(high[0], high[i - 1], high[i])
+    for (let i = 2; i < ring.length; i++) triangle(high[0], high[i - 1], high[i], preserved)
     for (let i = 0; i < ring.length; i++) {
       const j = (i + 1) % ring.length
-      triangle(low[i], low[j], high[j]); triangle(low[i], high[j], high[i])
+      triangle(low[i], low[j], high[j], preserved); triangle(low[i], high[j], high[i], preserved)
     }
   }
-  const sample = (p: PointMm, z: number, softness: number) => {
+  const sample = (p: PointMm, z: number, softness: number, publicOnly = false) => {
+    const raster = publicOnly ? preservedDepths! : depths
     const x = Math.floor(gridX(p.x, z)), y = Math.floor(gridY(p.y, z))
     if (x <= 0 || y <= 0 || x >= width - 1 || y >= height - 1) return 0
     const i = y * width + x, threshold = z + Math.max(25, step * .24)
-    const hit = Number(depths[i] > threshold)
-    const nearby = Number(depths[i - 1] > threshold) + Number(depths[i + 1] > threshold)
-      + Number(depths[i - width] > threshold) + Number(depths[i + width] > threshold)
+    const hit = Number(raster[i] > threshold)
+    const nearby = Number(raster[i - 1] > threshold) + Number(raster[i + 1] > threshold)
+      + Number(raster[i - width] > threshold) + Number(raster[i + width] > threshold)
     return hit * (1 - softness) + nearby * softness * .25
   }
   return { add, sample }
@@ -172,14 +179,19 @@ function receivers(canvas: HTMLCanvasElement, projection: Projection, ground: Re
 }
 
 export async function bakeObliqueShadows(projection: Projection, ground: ReturnType<typeof projectGround>, walls: readonly WallGeometry[],
-  makeCanvas: (width: number, height: number) => HTMLCanvasElement, privacy?: MeshMask, signal?: AbortSignal, yieldControl?: () => Promise<void>) {
+  makeCanvas: (width: number, height: number) => HTMLCanvasElement, privacy?: MeshMask, signal?: AbortSignal,
+  yieldControl?: () => Promise<void>, preservedWalls?: ReadonlySet<string>) {
   const environment = projection.visual?.environment, light = environment?.directionalLight
   const opacity = Math.min(.46, (light?.intensity ?? .64) * (light?.kind === 'moon' ? .40 : .48))
   if (opacity <= 0) return
-  const solids = shadowSolids(projection, ground, walls)
+  const solids = shadowSolids(projection, ground, walls, preservedWalls)
   if (!solids.length) return
+  // Already visible public masonry may cast onto the opaque rock cover.
+  // Keep other occluders clipped at both source and receiver.
+  const maskedReceiver = privacy && !solids.every(solid => solid.preserved) ? privacy : undefined
+  const mixedPrivacy = !!maskedReceiver && solids.some(solid => solid.preserved)
   const [sunX, sunY, sunZ] = directionToLight(environment)
-  const depth = shadowDepth(solids, projection, -sunX / Math.max(.17, sunZ), -sunY / Math.max(.17, sunZ))
+  const depth = shadowDepth(solids, projection, -sunX / Math.max(.17, sunZ), -sunY / Math.max(.17, sunZ), mixedPrivacy)
   let deadline = performance.now() + 16
   const checkpoint = async () => {
     signal?.throwIfAborted()
@@ -197,6 +209,10 @@ export async function bakeObliqueShadows(projection: Projection, ground: ReturnT
   const width = Math.max(1, Math.round(bounds.width * scale)), height = Math.max(1, Math.round(bounds.height * scale))
   const shadow = makeCanvas(width, height), ctx = shadow.getContext('2d')!
   const image = ctx.createImageData(width, height), dx = bounds.width / width, dy = bounds.height / height
+  const receiverCover = mixedPrivacy ? (() => {
+    ctx.drawImage(maskedReceiver!.image, 0, 0, width, height)
+    return ctx.getImageData(0, 0, width, height).data
+  })() : undefined
   const flat = !projection.paths.some(path => path.gradedSurface) && !projection.inlays?.length && !projection.rocks?.length
     && ground.all.every(area => !area.relief && area.elevationMm === 0)
   const indexCanvas = flat ? undefined : makeCanvas(width, height)
@@ -210,15 +226,16 @@ export async function bakeObliqueShadows(projection: Projection, ground: ReturnT
     for (let x = 0; x < width; x++) {
       point.x = bounds.x + (x + .5) * dx
       const i = (y * width + x) * 4, z = heightAt?.(point, i) ?? 0
-      const alpha = depth.sample(point, z, soft)
+      const covered = receiverCover ? receiverCover[i + 3] / 255 : 0
+      const alpha = depth.sample(point, z, soft) * (1 - covered) + (covered ? depth.sample(point, z, soft, true) * covered : 0)
       if (!alpha) continue
       image.data[i] = color[0]; image.data[i + 1] = color[1]; image.data[i + 2] = color[2]; image.data[i + 3] = Math.round(alpha * opacity * 255)
     }
   }
   ctx.putImageData(image, 0, 0)
-  if (privacy) {
+  if (maskedReceiver && !mixedPrivacy) {
     ctx.globalCompositeOperation = 'destination-out'
-    ctx.drawImage(privacy.image, 0, 0, width, height)
+    ctx.drawImage(maskedReceiver.image, 0, 0, width, height)
   }
   return shadow
 }

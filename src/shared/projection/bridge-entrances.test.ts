@@ -8,7 +8,8 @@ import { DEFAULT_BRIDGE_RELIEF, DEFAULT_BRIDGE_STRUCTURE } from '../path-assembl
 import { bridgeSideOffset } from '../path-assembly/profiles.js'
 import { bridgeWalkCap, exposedEdgeSegments, fitSteelLandingFacades, planBridgeEntrances, replacePathCaps } from './bridge-entrances.js'
 import { projectEditorScene, projectScene } from './projection.js'
-import { projectPath } from './paths.js'
+import { defaultTimberDeck, projectPath } from './paths.js'
+import { WATER_PRESETS } from '../ocean/contracts.js'
 import type { ProjectedBridgeEntrance, ProjectedSurface } from './types.js'
 
 const p = (x: number, y: number) => ({ x, y })
@@ -99,6 +100,27 @@ describe('projected bridge entrances', () => {
     delete bridge.source.assembly!.bridge!.roadLinks
     expect(planBridgeEntrances(rows, land, [])[0]?.approach?.deckEdgeMm).toBeUndefined()
     expect(planBridgeEntrances([rows[1]], land, [])[0]?.approach).toBeUndefined()
+  })
+
+  it.each(['boards-v1', 'rough-boards-v1', 'rough-boards-v2'] as const)(
+    'joins an unlinked %s deck to a nearby trail only on visible level dry ground', deckAppearance => {
+    const { rows: [west, , bridge] } = fixture()
+    delete bridge.source.assembly!.recipe.structure
+    const settings = bridge.source.assembly!.bridge!
+    settings.finish = 'timber'
+    expect(defaultTimberDeck(projectPath(bridge.source, null))).toBeUndefined()
+    settings.deckAppearance = deckAppearance
+    west.source.supportRefs = [ref('west')]
+    west.source.centerlineMm = [p(-800, 0), p(1200, 0), p(2200, 0)]
+    west.source.boundaryBlendMm = 200
+    const rows = [west, bridge].map(row => ({ ...row, projected: projectPath(row.source, null) }))
+    expect(defaultTimberDeck(rows[1].projected)?.deckAppearance).toBe(deckAppearance)
+    const land = { ...surface('west', -3000, 5001), relief: { version: 1 as const, columns: 2, rows: 2, offsetsMm: [0, 0, 0, 0] } }
+    expect(planBridgeEntrances(rows, [land], [])[0]?.approach).toMatchObject({ pathId: 'in-west', deckEdgeMm: p(5000, 0) })
+    const raised = { ...land, relief: { ...land.relief, offsetsMm: [0, 130, 0, 130] } }
+    expect(planBridgeEntrances(rows, [raised], [])[0]?.approach).toBeUndefined()
+    expect(planBridgeEntrances(rows, [{ ...land, waterSurface: WATER_PRESETS.calm }], [])[0]?.approach).toBeUndefined()
+    expect(planBridgeEntrances(rows, [], [])).toEqual([])
   })
 
   it('derives the visible steel landing in both views while preserving the authored facade', () => {

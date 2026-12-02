@@ -1,7 +1,14 @@
+import polygonClipping from 'polygon-clipping'
+import { polygonsOverlap } from '../../../shared/geometry/geometry.js'
 import type { Prop } from '../../../shared/model/scene.js'
-import type { ProjectedSurface, Projection } from '../../../shared/projection/types.js'
+import type { ProjectedSurface, ProjectedTerrainEdge, Projection } from '../../../shared/projection/types.js'
 import { oceanWaves } from '../../../shared/ocean/waves.js'
 import { waterVisualBounds } from '../../../shared/ocean/presentation.js'
+import { canonicalJson } from '../../../shared/validation/json.js'
+import { drawFallFoam, drawRapids } from './stream-renderer.js'
+import { drawMountainFallFoam, drawMountainStream } from './mountain-stream-renderer.js'
+import { drawWhitewaterApproach, drawWhitewaterImpact, drawWhitewaterSill, drawWhitewaterStream } from './mountain-stream-detail.js'
+import { usesSharedWaterfallSection, waterfallFrame } from './waterfall-section.js'
 
 function surfacePath(area: ProjectedSurface): Path2D {
   const result = new Path2D()
@@ -13,26 +20,136 @@ function surfacePath(area: ProjectedSurface): Path2D {
   }
   return result
 }
+
+function sameStreamLevel(a: ProjectedSurface, b: ProjectedSurface) {
+  return a.waterSurface?.flow === 'mountain-stream-v2' && b.waterSurface?.flow === 'mountain-stream-v2'
+    && a.elevationMm === b.elevationMm && a.waterSurface.color === b.waterSurface.color
+}
+
+/** A level reach that only touches the pool cannot occlude it. Keep the inverse
+ * mask for overlaps and whenever the source footprint has visible cuts. */
+function disjointLevelWater(a: ProjectedSurface, b: ProjectedSurface) {
+  return !a.regionsMm && !b.regionsMm && sameStreamLevel(a, b) && !polygonsOverlap(a.points, b.points)
+}
+
+function waterEdgeKeys(area: ProjectedSurface) {
+  return area.points.map(({ x, y }, i) => {
+    const next = area.points[(i + 1) % area.points.length]
+    return [`${x},${y}`, `${next.x},${next.y}`].sort().join('|')
+  })
+}
+
+/** Paint the body and bed of matching reaches once, then draw their independently editable currents. */
+export function levelWaterBodies(projection: Projection) {
+  const filtered = new Set(projection.visual?.filters.flatMap(filter => filter.sourceEntityIds ?? []) ?? [])
+  const eligible = (area: ProjectedSurface) => area.waterSurface?.flow === 'mountain-stream-v2' && !area.boundaryBlendMm
+    && !area.relief && !area.facade && !area.regionsMm && !area.bridgeSupport
+    && !area.style?.overlays.length && !area.materialPatches?.length && !filtered.has(area.id)
+  const bodies = new Map<string, ProjectedSurface | null>(), areas = projection.terrain
+  for (let i = 0; i < areas.length; i++) {
+    const first = areas[i]
+    if (!eligible(first)) continue
+    const bed = canonicalJson(first.style?.base ?? null), edges = new Set(waterEdgeKeys(first))
+    let j = i + 1
+    for (; j < areas.length; j++) {
+      const next = areas[j]
+      if (!eligible(next) || !sameStreamLevel(first, next) || first.priority !== next.priority
+        || first.waterSurface!.clarity !== next.waterSurface!.clarity || bed !== canonicalJson(next.style?.base ?? null)) break
+      const nextEdges = waterEdgeKeys(next)
+      if (!nextEdges.some(key => edges.has(key))) break
+      for (const key of nextEdges) edges.add(key)
+    }
+    if (j === i + 1) continue
+    const polygon = (area: ProjectedSurface) => [area.points.map(({ x, y }): [number, number] => [x, y])]
+    const joined = polygonClipping.union(polygon(first), ...areas.slice(i + 1, j).map(polygon))
+    if (joined.length === 1 && joined[0].length === 1) {
+      const points = joined[0][0].slice(0, -1).map(([x, y]) => ({ x, y }))
+      bodies.set(first.id, { ...first, points })
+      for (const area of areas.slice(i + 1, j)) bodies.set(area.id, null)
+    }
+    i = j - 1
+  }
+  return bodies
+}
 /** Only audience-owned visible surfaces participate. Hidden geometry never cuts public water. */
-function clipWater(ctx: CanvasRenderingContext2D, area: ProjectedSurface, projection: Projection) {
-  ctx.clip(surfacePath(area), 'evenodd')
+function clipWater(ctx: CanvasRenderingContext2D, area: ProjectedSurface, projection: Projection, joined?: ProjectedSurface) {
+  const wet = surfacePath(area)
+  if (joined) wet.addPath(surfacePath(joined))
+  ctx.clip(wet, 'evenodd')
   const index = projection.terrain.findIndex(row => row.id === area.id)
   for (const cover of [...projection.terrain.slice(index + 1), ...projection.rooms]) {
+    if (cover === joined) continue
+    if (joined) {
+      if (disjointLevelWater(area, cover) && disjointLevelWater(joined, cover)) continue
+    } else if (area.waterSurface?.flow === 'mountain-stream-v2' && !area.regionsMm && !cover.regionsMm
+      && !polygonsOverlap(area.points, cover.points)) {
+      // A non-overlapping cover cannot hide this water. Passing its inverse
+      // path to Canvas can cut a false diagonal through the waterfall foam.
+      continue
+    }
     const outside = new Path2D(), b = projection.bounds
     outside.rect(b.x, b.y, b.width, b.height); outside.addPath(surfacePath(cover))
     ctx.clip(outside, 'evenodd')
   }
 }
-export function drawOceanWaves(ctx: CanvasRenderingContext2D, area: ProjectedSurface, projection: Projection) {
+
+export function drawWaterfallSills(ctx: CanvasRenderingContext2D, projection: Projection) {
+  const surfaces = new Map(projection.terrain.filter(area => area.waterSurface?.flow === 'mountain-stream-v2').map(area => [area.id, area]))
+  if (!surfaces.size) return
+  for (const edge of projection.edges) {
+    if (edge.naturalFinish?.form !== 'waterfall' || !edge.neighborAreaId) continue
+    const source = surfaces.get(edge.sourceAreaId), neighbor = surfaces.get(edge.neighborAreaId)
+    if (!source?.waterSurface || !neighbor?.waterSurface) continue
+    const [upper, lower] = edge.elevationMm > edge.neighborElevationMm
+      ? [source.waterSurface, neighbor.waterSurface] : [neighbor.waterSurface, source.waterSurface]
+    const first = projection.terrain.indexOf(source) < projection.terrain.indexOf(neighbor)
+    ctx.save()
+    try {
+      clipWater(ctx, first ? source : neighbor, projection, first ? neighbor : source)
+      const frame = usesSharedWaterfallSection(edge, source, neighbor) ? waterfallFrame(edge) : undefined
+      drawWhitewaterSill(ctx, edge, upper, lower, frame)
+    } finally { ctx.restore() }
+  }
+}
+export function drawOceanWaves(ctx: CanvasRenderingContext2D, area: ProjectedSurface, projection: Projection,
+  falls?: readonly ProjectedTerrainEdge[], lips?: readonly ProjectedTerrainEdge[]) {
   const water = area.waterSurface
-  if (!water || !water.waveStrength) return
+  if (!water || (!water.waveStrength && !falls?.length)) return
   ctx.save()
   try {
     clipWater(ctx, area, projection); ctx.lineCap = 'round'; ctx.strokeStyle = water.highlightColor
-    for (const wave of oceanWaves(area.points, water, projection.bounds)) {
-      ctx.globalAlpha = water.waveStrength * wave.strength; ctx.lineWidth = wave.widthMm
-      ctx.beginPath(); ctx.moveTo(wave.start.x, wave.start.y)
-      ctx.quadraticCurveTo(wave.control.x, wave.control.y, wave.end.x, wave.end.y); ctx.stroke()
+    if (water.waveStrength && water.flow === 'mountain-stream-v2') {
+      drawWhitewaterStream(ctx, area, water, projection)
+      if (lips?.length) drawWhitewaterApproach(ctx, water, lips, projection)
+    } else if (water.waveStrength && water.flow === 'mountain-stream') {
+      drawMountainStream(ctx, area, water, projection)
+    } else if (water.waveStrength && water.flow === 'rapids') {
+      drawRapids(ctx, area, water, projection)
+    } else if (water.waveStrength) {
+      for (const wave of oceanWaves(area.points, water, projection.bounds)) {
+        if (water.flow === 'stream') {
+          const vx = wave.end.x - wave.start.x, vy = wave.end.y - wave.start.y
+          const trace = (u: number, v: number, spread: number) => {
+            const x = wave.start.x + vx * u - vy * spread, y = wave.start.y + vy * u + vx * spread
+            ctx.moveTo(x, y)
+            ctx.quadraticCurveTo((x + wave.end.x) * .5 + (wave.control.x - wave.start.x - vx * .5),
+              (y + wave.end.y) * .5 + (wave.control.y - wave.start.y - vy * .5),
+              wave.start.x + vx * v - vy * spread, wave.start.y + vy * v + vx * spread)
+          }
+          ctx.globalAlpha = water.waveStrength * wave.strength * .33; ctx.lineWidth = wave.widthMm * 4.2
+          ctx.beginPath(); trace(-.09, .92, .12); ctx.stroke()
+          ctx.globalAlpha = water.waveStrength * wave.strength * .66; ctx.lineWidth = wave.widthMm * 1.2
+          ctx.beginPath(); trace(.04, .52, .09); trace(.47, .88, -.2); ctx.stroke()
+        }
+        ctx.globalAlpha = water.waveStrength * wave.strength; ctx.lineWidth = wave.widthMm
+        ctx.beginPath(); ctx.moveTo(wave.start.x, wave.start.y)
+        ctx.quadraticCurveTo(wave.control.x, wave.control.y, wave.end.x, wave.end.y); ctx.stroke()
+      }
+    }
+    if (falls?.length) {
+      if (water.flow === 'mountain-stream-v2') drawWhitewaterImpact(ctx, water, falls, area, projection)
+      else if (water.flow === 'mountain-stream') drawMountainFallFoam(ctx, water, falls)
+      else drawFallFoam(ctx, water, falls)
     }
   } finally { ctx.restore() }
 }

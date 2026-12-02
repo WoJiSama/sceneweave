@@ -8,10 +8,26 @@ import type { Prop } from '../model/scene.js'
 import { emptyTerrainDocument } from '../terrain-generation/compose.js'
 import { canonicalJson, cloneJson } from '../validation/json.js'
 import type { PreparationContext } from '../ports/runtime.js'
+import { CANYON_PLANT_DEFINITION_IDS } from '../visual/canyon-detail-art.js'
+import { emptyVisualSystem } from '../visual/types.js'
 
 const now = '2026-10-27T00:00:00.000Z'
 let sequence = 0
 const runtime = (): PreparationContext => ({ ids: { nextId: () => `presentation-test-${++sequence}` }, clock: { now: () => now } })
+
+it('casts canyon crowns with editable sunlight and leaves an unlit floor free of directional shadows', () => {
+  const crown = { shadowClass: 'vegetation' as const, shadowOverride: null,
+    definitionRef: { id: CANYON_PLANT_DEFINITION_IDS.oak, version: 1 },
+    visualBoundsMm: { x: -1500, y: -1500, width: 3000, height: 3000 } }
+  const base = emptyVisualSystem().environment
+  const sunlight = { ...base, lightDirectionDeg: 23, directionalLight: { kind: 'sun' as const, color: '#FFF0D9', elevationDeg: 39, intensity: .86, softness: .22 } }
+  expect(effectivePropShadow(crown, undefined, null, base)).toBeNull()
+  const original = effectivePropShadow(crown, undefined, null, sunlight)!
+  expect(original).toMatchObject({ directionDeg: 23 })
+  expect(original.offsetMm).toBeGreaterThan(2000)
+  expect(effectivePropShadow(crown, undefined, null, { ...sunlight, lightDirectionDeg: 200 })?.directionDeg).toBe(200)
+  expect(effectivePropShadow({ ...crown, shadowOverride: { ...original, opacity: 0 } }, undefined, null, sunlight)?.opacity).toBe(0)
+})
 
 function content(): CompositionContent {
   const source = createRefinedBlankDocument('island', { sceneId: 'presentation-test', title: '固定表现测试', widthMm: 24000, heightMm: 18000, preset: 'narrative', now })

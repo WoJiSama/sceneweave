@@ -1,4 +1,5 @@
 import type { VisualFilter } from '../visual/types.js'
+import type { BridgeDeckAppearance } from '../path-assembly/contracts.js'
 import type { BoundsMm, EdgeStyle, MaterialPaint, MaterialRef, Note, PointMm, Prop, StyleTheme, SurfaceStyle, TerrainEdge } from '../model/scene.js'
 
 export type Audience = 'gm' | 'player'
@@ -16,6 +17,7 @@ export interface ProjectedSurface { id: string; points: PointMm[]; style: Surfac
   waterSurface?: import('../ocean/contracts.js').WaterSurface
   relief?: import('../geometry/terrain-relief.js').TerrainRelief
   reliefFinish?: import('../model/scene.js').TerrainArea['reliefFinish']
+  naturalFinish?: import('../visual/natural-edge-finish.js').NaturalEdgeStyle
   /** Actual audience-owned top after visible cuts; source footprint stays in points for selection. */
   regionsMm?: { outerMm: PointMm[]; holesMm: PointMm[][] }[]
 }
@@ -52,6 +54,8 @@ export interface ProjectedTerrainInlay {
   scopedPaintIds?: string[]
 }
 export interface ProjectedTerrainEdge { id: string; start: PointMm; end: PointMm; sourceAreaId: string; neighborAreaId: string | null; elevationMm: number; neighborElevationMm: number; kind: TerrainEdge['kind']; shoreline: boolean; style: EdgeStyle; surfaceStyle: SurfaceStyle | null
+  naturalFinish?: import('../visual/natural-edge-finish.js').NaturalEdgeStyle
+  wetFoot?: true
   /** The carrier of a visible subsegment, used to keep visual boundary ownership after a cut. */
   sourceSpanMm?: [PointMm, PointMm]
   /** A declared band width is an explicit paint dimension. */
@@ -64,6 +68,8 @@ export interface ProjectedBridge {
   centerlineMm: PointMm[]
   widthMm: number
   finish: 'steel' | 'timber'
+  deckAppearance?: BridgeDeckAppearance
+  boardShoulderMm?: number
   relief?: { depthMm: number; shadowOpacity: number; elevationMm: number; ribSpacingMm: number }
   structure?: { palette: 'riveted' | 'alloy'; landings: { side: 'start' | 'end'; outline: [PointMm, PointMm, PointMm, PointMm] }[] }
 }
@@ -203,6 +209,8 @@ export interface ProjectedVisualBoundary {
   closed: boolean
   /** Public, projected supports only; no hidden relationship metadata is retained. */
   terrainAreaIds: string[]
+  /** Sample indices whose outgoing span is already painted by the terrain's edge finish. */
+  replacedCliffSpans?: number[]
   /** Explicit world decoration, rather than an unresolved path binding. */
   decorationOnly?: true
 }

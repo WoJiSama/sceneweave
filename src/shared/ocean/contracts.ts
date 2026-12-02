@@ -8,6 +8,7 @@ export const waterSurfaceSchema = z.object({
   waveSpacingMm: z.number().int().min(600).max(20000),
   waveDirectionDeg: z.number().finite().min(0).lt(360), waveStrength: unit,
   seed: z.string().min(1).max(128),
+  flow: z.enum(['stream', 'rapids', 'mountain-stream', 'mountain-stream-v2']).optional(),
 }).strict()
 export type WaterSurface = z.infer<typeof waterSurfaceSchema>
 const surfaceEffects = z.object({ ripples: unit, wakeLengthMm: z.number().int().min(0).max(10000) }).strict().optional()

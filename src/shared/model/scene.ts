@@ -122,6 +122,7 @@ export interface Prop extends Editable {
 }
 export interface TerrainPoint { id: Id; segmentId: Id; positionMm: PointMm }
 export interface TerrainArea extends Editable {
+  edgeFinish?: import('../visual/natural-edge-finish.js').TerrainEdgeFinish
   /** Visual facade attached to the exposed high side of this outline. */
   facade?: import('../appearance/terrain-facade.js').TerrainFacade | null
   /** Paint-only inward feather. Uses the same mask as local material overlays. */
@@ -134,7 +135,7 @@ export interface TerrainArea extends Editable {
   /** Saved height offsets relative to the area datum, in the terrain outline's bounds. */
   relief?: import('../geometry/terrain-relief.js').TerrainRelief
   /** Optional painted strata follow the actual relief, independent of support. */
-  reliefFinish?: 'weathered-v1' | 'weathered-v2' | 'weathered-v3'
+  reliefFinish?: 'weathered-v1' | 'weathered-v2' | 'weathered-v3' | 'canyon-strata-v1'
 }
 export interface EdgeStyle { strokeWidthMm: number; color: string; bandWidthMm: number }
 export interface TerrainEdge extends Editable {

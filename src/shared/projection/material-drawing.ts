@@ -1,6 +1,7 @@
 import type { PropDefinition, SceneDocument, VersionRef } from '../model/scene.js'
 import type { SceneArtStyle } from '../visual/art-style.js'
 import type { Projection } from './types.js'
+import { usesCanyonOriginalPaint } from '../visual/canyon-detail-art.js'
 
 export type MaterialBrush = 'wood' | 'stone' | 'earth' | 'grass' | 'foliage' | 'metal' | 'plaster' | 'cloth'
 
@@ -33,7 +34,8 @@ export function projectMaterialBrushes(scene: SceneDocument, projection: Project
   }
   const add = (assetId: string, definition: Pick<PropDefinition, 'tags' | 'name' | 'origin'>, surface: boolean) => {
     const source = scene.assets[assetId]
-    const eligible = source?.origin.kind === 'original' && definition.origin.kind === 'original' && !source.imageEnhancement && !source.imageRefinement
+    const eligible = source?.origin.kind === 'original' && definition.origin.kind === 'original'
+      && !source.imageEnhancement && !source.imageRefinement && !usesCanyonOriginalPaint(assetId)
     record(assetId, eligible ? brushFor(definition.tags, definition.name, surface) : undefined)
   }
   for (const material of Object.values(projection.materials)) add(material.textureAssetId, scene.materials[material.id], true)

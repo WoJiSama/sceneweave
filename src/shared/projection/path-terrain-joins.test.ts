@@ -7,7 +7,9 @@ import { applyCommands } from '../commands/commands.js'
 import { canonicalJson } from '../validation/json.js'
 import { validateSceneDocument } from '../validation/scene.js'
 import { visualBase } from '../visual/base.js'
+import { CANYON_MATERIAL_IDS } from '../visual/canyon-detail-art.js'
 import type { VisualFilter } from '../visual/types.js'
+import { projectPath } from './paths.js'
 import { projectionAssetConsumers } from './presentation-contract.js'
 import { projectEditorScene, projectScene } from './projection.js'
 
@@ -36,6 +38,23 @@ function filterFor(scene: ReturnType<typeof fixture>['scene'], target: VisualFil
 }
 
 describe('audience-owned road to terrain join relationships', () => {
+  it('softens open canyon trail ends while retaining the full physical route width', () => {
+    const { scene } = fixture(), road = scene.paths.road
+    road.boundaryBlendMm = 450
+    const ordinary = projectPath(road, null)
+    expect(ordinary.groundBlendMm).toBe(200)
+    expect(ordinary.groundBlendEnds).toBeUndefined()
+    road.surfaceStyle!.base.materialRef.id = CANYON_MATERIAL_IDS.trail
+
+    const canyon = projectPath(road, null)
+    expect(canyon.points).toEqual(ordinary.points)
+    expect(canyon.groundBlendMm).toBe(280)
+    expect(canyon.groundBlendEnds).toEqual([
+      { point: road.centerlineMm[0], inward: { x: 1, y: 0 }, widthMm: 1000 },
+      { point: road.centerlineMm[1], inward: { x: -1, y: 0 }, widthMm: 1000 },
+    ])
+  })
+
   it('binds exact visible same-layer single-height surfaces without changing physical or saved data', () => {
     const { scene } = fixture(), before = canonicalJson(scene)
     for (const audience of ['gm', 'player'] as const) {

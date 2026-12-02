@@ -1,6 +1,9 @@
 import { routeWidthFrame } from '../geometry/route-width.js'
 import polygonClipping, { type MultiPolygon } from 'polygon-clipping'
 import { TERRAIN_FACADES } from '../appearance/terrain-facade.js'
+import { defaultTimberDeck } from './paths.js'
+import { reliefBounds, sampleTerrainRelief } from '../geometry/terrain-relief.js'
+import { SHORE_MATERIAL_IDS } from '../visual/shore-art.js'
 import { corridor, pointInPolygon, polygonDistance, segmentCuts } from '../geometry/geometry.js'
 import type { BoundsMm, Path, PointMm } from '../model/scene.js'
 import { bridgeSideOffset } from '../path-assembly/profiles.js'
@@ -79,6 +82,24 @@ function tangentCurve(a: PointMm, b: PointMm, from: PointMm, to: PointMm, length
 
 interface BridgePathRow { projected: ProjectedPath; source: Path; elevationMm: number }
 
+function supportsTrailJoin(surface: ProjectedSurface, transition: PointMm[], elevationMm: number): boolean {
+  const material = surface.style?.base.materialRef.id
+  if (surface.waterSurface || material === SHORE_MATERIAL_IDS.waterDeep || material === SHORE_MATERIAL_IDS.waterShallow
+    || surface.elevationMm !== elevationMm) return false
+  if (!surface.relief) return true
+  const box = reliefBounds(surface.points), grid = surface.relief
+  const stepX = box.width / (grid.columns - 1), stepY = box.height / (grid.rows - 1)
+  const band = reliefBounds(transition)
+  const startX = Math.max(0, Math.floor((band.x - box.x) / stepX)), endX = Math.min(grid.columns - 1, Math.ceil((band.x + band.width - box.x) / stepX))
+  const startY = Math.max(0, Math.floor((band.y - box.y) / stepY)), endY = Math.min(grid.rows - 1, Math.ceil((band.y + band.height - box.y) / stepY))
+  // Checking all touched grid cells is conservative. The planar samples in
+  // those cells cannot exceed their corner heights.
+  for (let y = startY; y <= endY; y++) for (let x = startX; x <= endX; x++) {
+    if (Math.abs(grid.offsetsMm[y * grid.columns + x]) > 40) return false
+  }
+  return transition.every(p => Math.abs(sampleTerrainRelief(grid, box, p).offsetMm) <= 40)
+}
+
 /** A cut derives from a real deck entering the exposed, same-height top.
  * Nearby or overlapping different-height tops keep their own silhouettes. */
 export function planBridgeEntrances(rows: readonly BridgePathRow[], terrain: readonly ProjectedSurface[], rooms: readonly ProjectedSurface[], floor?: { id: string; boundsMm: BoundsMm }): ProjectedBridgeEntrance[] {
@@ -137,6 +158,8 @@ export function planBridgeEntrances(rows: readonly BridgePathRow[], terrain: rea
       for (const road of rows) {
         if (road.projected.bridge || road.elevationMm !== elevationMm) continue
         const supportIds = road.source.supportRefs.map(ref => ref.id)
+        const trail = defaultTimberDeck(projected) && road.projected.groundBlendMm && platform && !platform.waterSurface
+          && supportIds.includes(platform.id)
         const hasGround = elevationMm === 0 && road.source.supportRefs.some(ref => ref.kind === 'floor' && ref.id === floor?.id)
         if (!hasGround && !supportIds.includes(deckId) && (!entrance.platform || !supportIds.includes(entrance.platform.id)) && road.source.id !== link?.pathId) continue
         const widths = road.source.widthSections ? routeWidthFrame(road.source.centerlineMm, road.source.widthMm, road.source.widthSections) : null
@@ -150,7 +173,8 @@ export function planBridgeEntrances(rows: readonly BridgePathRow[], terrain: rea
           const inward = { x: -terminalRoad.direction.x, y: -terminalRoad.direction.y }
           const forward = dot(direction, inward), along = dot(delta, direction), side = dot(delta, left(direction))
           const linked = link?.pathId === road.source.id && link.end === roadEnd
-          if (forward < .55 || along < -Math.max(half, roadHalf) || along > reach + roadHalf + (linked ? 5 : 0) || Math.abs(side) > Math.max(half, roadHalf)) continue
+          const gap = trail ? Math.min(1900, bridge.widthMm) : linked ? 5 : 0
+          if (forward < .55 || along < -Math.max(half, roadHalf) || along > reach + roadHalf + gap || Math.abs(side) > Math.max(half, roadHalf)) continue
           const advance = Math.min(terminalRoad.length * .44, Math.max(0, (reach + Math.min(1200, roadHalf * .6) - along) / forward))
           const finish = move(terminalRoad.origin, inward, advance), length = dot(subtract(finish, start), direction)
           if (length < 120 + roadHalf * Math.abs(dot(inward, left(direction)))) continue
@@ -165,13 +189,13 @@ export function planBridgeEntrances(rows: readonly BridgePathRow[], terrain: rea
           if (!attached) continue
           const carriers = [deckPolygon, ...supportIds.flatMap(id => {
             const surface = supports.get(id)
-            return surface && id !== deckId && surface.elevationMm === elevationMm ? [polygonsOf(surface)] : []
+            return surface && id !== deckId && surface.elevationMm === elevationMm && (!trail || supportsTrailJoin(surface, transition, elevationMm)) ? [polygonsOf(surface)] : []
           })]
           if (hasGround) carriers.push(exposedGround())
           if (polygonClipping.difference(regionPolygon(transition), ...carriers).length) continue
           candidates.push({ entrance, linked, score: Math.hypot(along - reach * .5, side) + (1 - forward) * roadHalf,
             approach: { pathId: road.source.id, end: roadEnd, cap, sides, from: start, to: finish,
-              ...(linked && !structure && { deckEdgeMm: origin }) } })
+              ...((linked && !structure || trail) && { deckEdgeMm: origin }) } })
         }
       }
       entrances.push(entrance)

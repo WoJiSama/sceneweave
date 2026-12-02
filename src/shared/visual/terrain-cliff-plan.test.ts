@@ -81,6 +81,17 @@ describe('joint height-aware terrain cliff planning', () => {
     expect(totalArea(footprint(high[0]))).toBeGreaterThan(totalArea(footprint(low[0])) * 3)
   })
 
+  it('keeps the old cliff on the unedited segment of a terrain boundary', () => {
+    const sea = surface('sea', rect(0, 0, 18000, 12000), 0, 0)
+    const land = surface('land', [p(2000, 2000), p(16000, 2000), p(16000, 8000), p(9000, 8000), p(2000, 8000)], 2400, 1)
+    const source = fixture([sea, land], [{ id: 'south', points: land.points.slice(2), bound: [land.id], closed: false }])
+    expect(planTerrainCliffs(source).flatMap(row => row.cells).some(cell => cell.crest.some(point => point.x < 9000))).toBe(true)
+    source.visual!.boundaries[0].replacedCliffSpans = [1]
+    const remaining = planTerrainCliffs(source).flatMap(row => row.cells)
+    expect(remaining.length).toBeGreaterThan(0)
+    expect(remaining.every(cell => cell.crest.every(point => point.x >= 9000))).toBe(true)
+  })
+
   it('handles a concave headland and raised inner terrace without overlapping their face envelopes', () => {
     const sea = surface('concave-sea', rect(-4000, -4000, 32000, 26000), 0, 0)
     const main = surface('concave-main', [p(1000, 1000), p(20000, 1000), p(20000, 6500), p(13000, 6500), p(13000, 13000), p(20000, 13000), p(20000, 18000), p(1000, 18000)], 2800, 1)

@@ -15,6 +15,7 @@ import { projectVisualSystem } from '../visual/projection.js'
 import { directionToLight, wallShadowStyle } from '../visual/directional-light.js'
 import { activeArtStyles } from '../visual/art-style.js'
 import { isShoreWaterTerrain } from '../visual/shore-surfaces.js'
+import { resolvedNaturalEdge } from '../visual/natural-edge-finish.js'
 import { shorelinePaintPadding } from './shorelines.js'
 import { cloneJson } from '../validation/json.js'
 import { WALL_RELIEF_LIMIT_MM } from '../appearance/wall-edge-profile.js'
@@ -126,6 +127,12 @@ export function terrainDecorationPadding(scene: SceneDocument, theme: Projection
   return Math.max(cliff?.maxOffsetMm ?? 600, shore.bandWidthMm * .65 + shore.strokeWidthMm / 2,
     ...styles.map(style => Math.max(style.bandWidthMm * 1.7, style.strokeWidthMm / 2))) + (cliff?.opacity ? cliff.blurMm * 4 : 0)
 }
+function naturalTerrainPadding(area: TerrainArea) {
+  const finish = area.edgeFinish
+  if (!finish) return 0
+  const width = Object.values(finish.local).reduce((max, patch) => Math.max(max, patch.widthMm ?? 0), finish.base?.widthMm ?? 1650)
+  return width * 1.35 + 1600
+}
 /** Only this audience's surfaces enter coverage resolution. No GM hole/edge cache is reused. */
 function deriveTerrainEdges(scene: SceneDocument, areas: TerrainArea[], declarations: TerrainEdge[], theme: Projection['theme'], spatial: boolean) {
   const water = new Set(areas.filter(area => isShoreWaterTerrain(scene, area)).map(area => area.id))
@@ -136,6 +143,9 @@ function deriveTerrainEdges(scene: SceneDocument, areas: TerrainArea[], declarat
   const result = new Map<string, ProjectedTerrainEdge>()
   const reliefEdges = new Map<string, ProjectedTerrainEdge>()
   const shores = new Map<string, { points: [PointMm, PointMm]; areaIds: [string, string] }>()
+  const location = (areaId: string, a: PointMm, b: PointMm) => `${areaId}/${a.x},${a.y}/${b.x},${b.y}`
+  const styledSegments = new Map(areas.filter(area => area.edgeFinish).flatMap(area => area.boundaryMm.map((row, i) =>
+    [location(area.id, row.positionMm, area.boundaryMm[(i + 1) % area.boundaryMm.length].positionMm), row.segmentId] as const)))
   for (const area of [...areas].sort((a, b) => a.id.localeCompare(b.id))) for (let i = 0; i < area.boundaryMm.length; i++) {
     const vertex = area.boundaryMm[i], a = vertex.positionMm, b = area.boundaryMm[(i + 1) % area.boundaryMm.length].positionMm
     const dx = b.x - a.x, dy = b.y - a.y, length = Math.hypot(dx, dy)
@@ -145,16 +155,29 @@ function deriveTerrainEdges(scene: SceneDocument, areas: TerrainArea[], declarat
     if (inside?.id !== area.id || outside?.id === area.id) continue
     const declaration = declared.get(`${area.id}\0${vertex.segmentId}`), neighborElevationMm = outside?.groundElevationMm ?? 0
     const level = area.groundElevationMm === neighborElevationMm
+    const sourceFinish = area.rockBody || area.facade ? undefined : resolvedNaturalEdge(area.edgeFinish, vertex.segmentId)
+    const otherSegment = outside && styledSegments.get(location(outside.id, b, a))
+    const otherFinish = otherSegment && !outside?.rockBody && !outside?.facade ? resolvedNaturalEdge(outside?.edgeFinish, otherSegment) : undefined
+    const lowId = area.groundElevationMm >= neighborElevationMm ? outside?.id : area.id
+    const wetFoot = lowId !== undefined && water.has(lowId)
+    const suitable = (finish: typeof sourceFinish) => finish && (finish.form === 'waterfall'
+      ? !level && water.has(area.id) && !!outside && water.has(outside.id)
+      : !(water.has(area.id) && (!outside || water.has(outside.id))))
+    const sourceLocal = !!area.edgeFinish?.local[vertex.segmentId], otherLocal = !!(otherSegment && outside?.edgeFinish?.local[otherSegment])
+    const preferSource = sourceLocal === otherLocal ? area.groundElevationMm >= neighborElevationMm : sourceLocal
+    const ownFinish = suitable(sourceFinish) ? sourceFinish : undefined
+    const adjacentFinish = suitable(otherFinish) ? otherFinish : undefined
+    const naturalFinish = preferSource ? ownFinish ?? adjacentFinish : adjacentFinish ?? ownFinish
     const reliefOnly = level && !declaration && spatial && !!(area.relief || outside?.relief)
     const unpaintedShore = outside && level && water.has(area.id) !== water.has(outside.id)
       && !declaration?.shoreline && declaration?.kind !== 'shore'
-    if (level && !declaration && !unpaintedShore && !reliefOnly) continue
+    if (level && !declaration && !unpaintedShore && !reliefOnly && !naturalFinish) continue
     const key = [a, b].map(p => `${p.x},${p.y}`).sort().join('|')
     // A water material can define a shore even when the project has no painted edge.
     if (unpaintedShore && !shores.has(key)) {
       shores.set(key, { points: [clone(a), clone(b)], areaIds: [area.id, outside.id] })
     }
-    if (level && !declaration && !reliefOnly) continue
+    if (level && !declaration && !reliefOnly && !naturalFinish) continue
     const kind = level && !reliefOnly ? declaration?.kind ?? 'materialTransition' : 'cliff'
     const target = reliefOnly ? reliefEdges : result
     if (target.has(key)) continue
@@ -170,6 +193,7 @@ function deriveTerrainEdges(scene: SceneDocument, areas: TerrainArea[], declarat
     target.set(key, { id: declaration?.id ?? `derived-${area.id}-${vertex.segmentId}`, start: clone(a), end: clone(b), sourceAreaId: area.id, neighborAreaId: outside?.id ?? null, elevationMm: area.groundElevationMm, neighborElevationMm, kind, shoreline,
       style: clone(declaration?.styleOverride ?? theme?.edgeStyles[kind] ?? defaultEdgeStyles[kind]), surfaceStyle,
       ...(declaration?.styleOverride ? { customFinish: true } : {}),
+      ...(naturalFinish ? { naturalFinish: clone(naturalFinish), ...(wetFoot ? { wetFoot: true as const } : {}) } : {}),
       ...(shoreStyle ? { shorePaint: { style: clone(shoreStyle), waterSide } } : {}) })
   }
   const edges = [...result.values()].sort((a, b) => Math.max(a.elevationMm, a.neighborElevationMm) - Math.max(b.elevationMm, b.neighborElevationMm) || a.start.y - b.start.y || a.start.x - b.start.x || a.end.y - b.end.y || a.end.x - b.end.x)
@@ -366,7 +390,14 @@ function projectSceneInternal(scene: SceneDocument, audience: Audience, floorOut
   const audienceTerrain = floorValues(scene.terrainAreas).filter(a => audience === 'gm' || areaPublic(a.id))
   const visibleTerrain = audienceTerrain.filter(a => entityShown(a.id))
   const rooms = visibleRooms.map(r => ({ id: r.id, points: simplify(roomPoints(scene, r)), style: clone(r.floorStyle), elevationMm: r.groundElevationMm, priority: 0 })).sort((a, b) => compareLayer(a, b) || roomOrder.get(a.id)! - roomOrder.get(b.id)! || a.id.localeCompare(b.id))
-  const terrain: ProjectedSurface[] = visibleTerrain.map(a => ({ id: a.id, points: simplify(terrainPoints(a)), style: clone(a.surfaceStyle), elevationMm: a.groundElevationMm, priority: a.coveragePriority, ...(deckOwners.has(a.id) && { bridgeSupport: true as const }), ...(a.boundaryBlendMm ? { boundaryBlendMm: a.boundaryBlendMm } : {}), ...(a.waterSurface ? { waterSurface: clone(a.waterSurface) } : {}), ...(a.facade ? { facade: clone(a.facade) } : {}), ...(a.relief ? { relief: clone(a.relief) } : {}), ...(a.reliefFinish ? { reliefFinish: a.reliefFinish } : {}) })).sort((a, b) => a.priority - b.priority || compareLayer(a, b) || a.id.localeCompare(b.id))
+  const terrain: ProjectedSurface[] = visibleTerrain.map(a => {
+    const finish = a.edgeFinish?.base
+    return { id: a.id, points: simplify(terrainPoints(a)), style: clone(a.surfaceStyle), elevationMm: a.groundElevationMm, priority: a.coveragePriority,
+      ...(deckOwners.has(a.id) && { bridgeSupport: true as const }), ...(a.boundaryBlendMm ? { boundaryBlendMm: a.boundaryBlendMm } : {}),
+      ...(a.waterSurface ? { waterSurface: clone(a.waterSurface) } : {}), ...(a.facade ? { facade: clone(a.facade) } : {}),
+      ...(a.relief ? { relief: clone(a.relief) } : {}), ...(a.reliefFinish ? { reliefFinish: a.reliefFinish } : {}),
+      ...(a.relief && finish?.form === 'layered' && finish.weathering ? { naturalFinish: clone(finish) } : {}) }
+  }).sort((a, b) => a.priority - b.priority || compareLayer(a, b) || a.id.localeCompare(b.id))
   {
     const byId = new Map(terrain.map(area => [area.id, area]))
     for (const { rule, regionsMm } of resolveSurfaceRules(scene, floorValues(scene.surfaceRules), { audience, hiddenLayerIds })) {
@@ -656,7 +687,8 @@ function projectSceneInternal(scene: SceneDocument, audience: Audience, floorOut
     const edgePadding = terrainDecorationPadding(scene, theme, targetFloorId)
     for (const area of floorValues(scene.terrainAreas)) if (!areaPublic(area.id)) {
       const outline = terrainPoints(area)
-      const existing = inflate(pointsBounds([...outline, ...Object.values(area.rockBody?.shell?.verticesMm ?? {}).map(({ x, y }) => ({ x, y }))]), Math.max(edgePadding, area.rockBody ? 1100 : 0))
+      const existing = inflate(pointsBounds([...outline, ...Object.values(area.rockBody?.shell?.verticesMm ?? {}).map(({ x, y }) => ({ x, y }))]),
+        Math.max(edgePadding, naturalTerrainPadding(area), area.rockBody ? 1100 : 0))
       const footprint = [point(existing.x, existing.y), point(existing.x + existing.width, existing.y + existing.height)]
       if (area.facade) {
         const offset = terrainFacadeOffset(area.facade)

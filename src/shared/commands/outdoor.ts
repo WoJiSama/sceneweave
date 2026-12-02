@@ -20,6 +20,7 @@ import { connectionRouteSchema } from '../geometry/connection-route.js'
 import { staircaseSchema } from '../stairs/contracts.js'
 import { removePathAssemblyEntities } from '../path-assembly/commands.js'
 import { bridgeDeckIds } from '../path-assembly/contracts.js'
+import { retainTerrainEdgeFinishSegments } from '../visual/natural-edge-finish.js'
 import { createSupportQuery } from '../geometry/support-sample.js'
 import { carvedStripCutFootprints } from '../carved-rock/index.js'
 import { reliefBounds, reliefMatchesAlong } from '../geometry/terrain-relief.js'
@@ -43,7 +44,10 @@ const regionFields = sceneSchema.shape.regions.valueType.omit({ id: true, floorI
 /** Finite native scene operations; no arbitrary project or entity JSON patch. */
 export const outdoorCommandSchemas = [
   z.object({ type: z.literal('createTerrainArea'), ...base, ...areaFields.omit({ boundaryMm: true }).partial().shape, boundaryMm: z.array(point).min(3).max(2048), materialRef: version.optional() }).strict(),
-  z.object({ type: z.literal('updateTerrainArea'), id, changes: areaFields.partial().extend({ reliefFinish: areaFields.shape.reliefFinish.unwrap().nullable().optional() }).strict() }).strict(),
+  z.object({ type: z.literal('updateTerrainArea'), id, changes: areaFields.partial().extend({
+    reliefFinish: areaFields.shape.reliefFinish.unwrap().nullable().optional(),
+    edgeFinish: areaFields.shape.edgeFinish.unwrap().nullable().optional(),
+  }).strict() }).strict(),
   z.object({ type: z.literal('createTerrainEdge'), id, layerId: id.optional(), ...edgeFields.omit({ source: true, neighborAreaId: true }).partial().shape, source: edgeFields.shape.source }).strict(),
   z.object({ type: z.literal('updateTerrainEdge'), id, changes: edgeFields.partial().strict() }).strict(),
   z.object({ type: z.literal('createTerrainConnection'), ...base, ...connectionFields.omit({ visibility: true, openingId: true, blocksMovement: true, movementCostMultiplier: true, surfaceStyle: true }).shape,
@@ -265,6 +269,7 @@ function diffImpact(before: SceneDocument, after: SceneDocument, roots: readonly
     const points = (area?: TerrainArea) => Object.fromEntries((area?.boundaryMm ?? []).map(p => [p.id, p.positionMm]))
     const segments = (area?: TerrainArea) => Object.fromEntries((area?.boundaryMm ?? []).map((p, i, all) => [p.segmentId, [p.id, all[(i + 1) % all.length].id]]))
     commandCost += recordsCost(points(a), points(b)) + recordsCost(segments(a), segments(b))
+      + recordsCost(a?.edgeFinish?.local ?? {}, b?.edgeFinish?.local ?? {})
   }
   for (const groupId of new Set([...Object.keys(before.scatterGroups), ...Object.keys(after.scatterGroups)])) {
     const a = before.scatterGroups[groupId], b = after.scatterGroups[groupId]
@@ -403,15 +408,21 @@ function mutate(scene: SceneDocument, command: OutdoorCommand, context: Preparat
         ...(command.boundaryBlendMm !== undefined ? { boundaryBlendMm: command.boundaryBlendMm } : {}),
         ...(command.relief ? { relief: cloneJson(command.relief) } : {}),
         ...(command.reliefFinish ? { reliefFinish: command.reliefFinish } : {}),
+        ...(command.edgeFinish ? { edgeFinish: cloneJson(command.edgeFinish) } : {}),
         ...(command.facade ? { facade: cloneJson(command.facade) } : {}) }
       scene.entityLayers[command.id] = layer; break
     }
     case 'updateTerrainArea': {
       const area = required(scene.terrainAreas, command.id, '地形')
-      const { reliefFinish, ...changes } = cloneJson(command.changes)
+      const { reliefFinish, edgeFinish, ...changes } = cloneJson(command.changes)
+      const priorOutline = area.boundaryMm
       Object.assign(area, changes)
       if (reliefFinish === null) delete area.reliefFinish
       else if (reliefFinish !== undefined) area.reliefFinish = reliefFinish
+      if (edgeFinish === null) delete area.edgeFinish
+      else if (edgeFinish !== undefined) area.edgeFinish = edgeFinish
+      if (changes.boundaryMm && edgeFinish === undefined) retainTerrainEdgeFinishSegments(area, priorOutline)
+      if (edgeFinish && Object.keys(edgeFinish.local).some(id => !area.boundaryMm.some(row => row.segmentId === id))) throw new Error('局部大样引用不存在的边段。')
       break
     }
     case 'createTerrainEdge': {

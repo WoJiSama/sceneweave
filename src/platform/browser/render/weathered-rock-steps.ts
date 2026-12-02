@@ -1,6 +1,6 @@
 import { connectionArcFrame } from '../../../shared/geometry/connection-route.js'
 import type { PointMm } from '../../../shared/model/scene.js'
-import type { ProjectedConnection } from '../../../shared/projection/types.js'
+import type { ProjectedConnection, ProjectedSurface } from '../../../shared/projection/types.js'
 import { defaultStaircase } from '../../../shared/stairs/contracts.js'
 import { planStaircase, staircasePatch, staircasePointAt } from '../../../shared/stairs/geometry.js'
 import { terrainRandomUnit } from '../../../shared/terrain-generation/field.js'
@@ -10,7 +10,19 @@ export const ERODED_ROCK_STEPS_PROFILE = 'naturalRockSteps10' as const
 export const usesWeatheredRockSteps = (profile: NonNullable<ProjectedConnection['route']>['renderProfile']) =>
   profile === WEATHERED_ROCK_STEPS_PROFILE || profile === ERODED_ROCK_STEPS_PROFILE
 
-export function planWeatheredRockSteps(connection: ProjectedConnection, fromMm: number, toMm: number) {
+/** An explicitly embedded stair can pick up its actual rock bed in either view.
+ * Match the saved material reference, including after composition bakes the tint. */
+export function usesCanyonRockSteps(connection: ProjectedConnection, from?: ProjectedSurface, to?: ProjectedSurface) {
+  if (connection.route?.renderProfile !== ERODED_ROCK_STEPS_PROFILE
+    || from?.reliefFinish !== 'canyon-strata-v1' || to?.reliefFinish !== 'canyon-strata-v1') return false
+  const rock = connection.style?.base.materialRef
+  return !!rock && [from, to].some(support => {
+    const material = support.style?.base.materialRef
+    return material?.id === rock.id && material.version === rock.version
+  })
+}
+
+export function planWeatheredRockSteps(connection: ProjectedConnection, fromMm: number, toMm: number, embedded = false) {
   const { route, widthMm } = connection
   if (!route || fromMm === toMm) return
   const line = fromMm < toMm ? route.centerlineMm : route.centerlineMm.toReversed()
@@ -47,7 +59,11 @@ export function planWeatheredRockSteps(connection: ProjectedConnection, fromMm: 
     return [Math.min(.18, .074 + shoulder + .036 * Math.sin(t * 16 + 1) + .022 * Math.cos(t * 31)),
       Math.min(.18, .071 + shoulder + .044 * Math.cos(t * 13 + .5) + .025 * Math.sin(t * 25))] as const
   }
-  const adaptiveWidth = fitsBedding && widthMm > 1150 ? Math.min(1, (widthMm - 1150) / (widthMm * .36)) : 0
+  // Sink the worn flanks into a thin collar of source rock while retaining
+  // the full saved corridor. On the default 1160 mm flight the visible
+  // tread spans at least 1020 mm.
+  const adaptiveWidth = embedded && fitsBedding ? Math.min(.33, 75 / (widthMm * .18))
+    : fitsBedding && widthMm > 1150 ? Math.min(1, (widthMm - 1150) / (widthMm * .36)) : 0
   const stonePoint = (distance: number, lane: number) => {
     if (!adaptiveWidth) return at(distance, lane)
     const [right, left] = stoneMargins(distance)
@@ -75,7 +91,7 @@ export function planWeatheredRockSteps(connection: ProjectedConnection, fromMm: 
     const front = fronts[i], rear = fronts[i + 1], start = landing + i * depth
     const right = edge(front[0].distance, rear[0].distance, -.5), left = edge(front.at(-1)!.distance, rear.at(-1)!.distance, .5)
     const polygonMm = [right[0], ...right.slice(1, -1), ...rear.map(row => row.point), ...left.slice(1, -1).reverse(), ...front.slice(1).reverse().map(row => row.point)]
-    const noseDepth = Math.min(depth * .20, Math.max(30, (elevations[i + 1] - elevations[i]) * .51))
+    const noseDepth = Math.min(depth * (embedded ? .26 : .20), Math.max(30, (elevations[i + 1] - elevations[i]) * .51))
     const lip = front.map(row => stonePoint(row.distance + noseDepth, row.lane))
     const side = random(i, 'cleave') < .5 ? -1 : 1, cleave = side * (.12 + random(i, 'split') * .22)
     const fissure = [stonePoint(start + depth * .22, cleave), stonePoint(start + depth * .54, cleave - side * .068), stonePoint(start + depth * .90, cleave - side * .029)]
@@ -88,12 +104,16 @@ export function planWeatheredRockSteps(connection: ProjectedConnection, fromMm: 
       return [stonePoint(center - length, lane + wide), stonePoint(center, lane - wide),
         stonePoint(center + length, lane), stonePoint(center + length * .30, lane + wide * .49)]
     })
+    const shoulders = embedded && fitsBedding ? [
+      { inner: right, outer: edge(front[0].distance, rear[0].distance, -.5, fullWidthPoint) },
+      { inner: left, outer: edge(front.at(-1)!.distance, rear.at(-1)!.distance, .5, fullWidthPoint) },
+    ] : undefined
     return { polygonMm, front: front.map(row => row.point), lip, sides: [right, left], joint, facet, scuffs,
-      colorVariation: (random(i, 'stone') - .5) * (eroded ? .29 : .16), split: random(i, 'has joint') > .33,
+      shoulders, colorVariation: (random(i, 'stone') - .5) * (embedded ? .15 : eroded ? .29 : .16), split: random(i, 'has joint') > .33,
       lowerMm: elevations[i], upperMm: elevations[i + 1] }
   })
   const bedding = fitsBedding ? { pointAt: fullWidthPoint, stations, lengthMm: length, startMm: landing, endMm: length - highLanding } : undefined
-  return { treads, landings, depthMm: depth, lowMm, highMm, eroded, bedding }
+  return { treads, landings, depthMm: depth, lowMm, highMm, eroded, embedded, bedding }
 }
 
 export function weatheredStepColor(tint: string | null | undefined, shade: number): string {

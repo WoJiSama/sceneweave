@@ -1,4 +1,5 @@
 import type { PointMm, TerrainArea } from '../model/scene.js'
+import { indexEdges, observeGeometryPairs, type SegmentMm } from '../geometry/edge-index.js'
 import { VISUAL_LIMITS, type CubicSegment, type SampledBoundary, type TerrainBoundarySide, type VisualBoundary, type BoundarySample } from './types.js'
 
 const EPS = 1e-7
@@ -20,6 +21,7 @@ export function assertSimpleVisualPolyline(points: readonly PointMm[], closed: b
   if (points.length < (closed ? 3 : 2) || new Set(points.map(p => `${p.x},${p.y}`)).size !== points.length) throw new Error('曲线采样出现重复点、闭合退化或长度不足。')
   const count = closed ? points.length : points.length - 1
   if (closed && Math.abs(signedVisualArea(points)) < 1) throw new Error('闭合曲线采样面积必须非零。')
+  const find = count > 16 ? indexEdges(points.slice(0, count).map((p, i): SegmentMm => [p, points[(i + 1) % points.length]])) : undefined
   for (let i = 0; i < count; i++) {
     const a = points[i], b = points[(i + 1) % points.length]
     if (same(a, b)) throw new Error('曲线采样出现零长段。')
@@ -27,9 +29,14 @@ export function assertSimpleVisualPolyline(points: readonly PointMm[], closed: b
       const c = points[(i + 2) % points.length]
       if (Math.abs(cross(a, b, c)) < EPS && (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) <= 0) throw new Error('曲线含折返或尖点，请调整控制点。')
     }
-    for (let j = i + 1; j < count; j++) {
-      if (j === i + 1 || closed && i === 0 && j === count - 1) continue
-      if (intersects(a, b, points[j], points[(j + 1) % points.length])) throw new Error('曲线采样自交或自接触。')
+    const last = count - Number(closed && i === 0)
+    const candidates = find?.(a, b).filter(j => j > i + 1 && j < last)
+    if (candidates) {
+      observeGeometryPairs(candidates.length)
+      if (candidates.some(j => intersects(a, b, points[j], points[(j + 1) % points.length]))) throw new Error('曲线采样自交或自接触。')
+    } else {
+      observeGeometryPairs(Math.max(0, last - i - 2))
+      for (let j = i + 2; j < last; j++) if (intersects(a, b, points[j], points[(j + 1) % points.length])) throw new Error('曲线采样自交或自接触。')
     }
   }
 }

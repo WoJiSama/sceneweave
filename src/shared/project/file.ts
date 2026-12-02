@@ -13,7 +13,9 @@ import { parseBoundedJson } from './json.js'
 import { failPackage, hasExactKeys, isSha256, PACKAGE_LIMITS } from './limits.js'
 import { inspectBoundedZip, projectDocumentPath, projectEnvelopePathBudget, zipPathBudget, type BoundedZip } from './zip.js'
 import { checkProjectReader, PROJECT_EXTENSIONS_READER_VERSION, PROJECT_FORMAT, PROJECT_LANDSCAPE_READER_VERSION, PROJECT_REGION_OUTLINE_READER_VERSION, PROJECT_SCHEMA_VERSION,
-  PROJECT_TERRAIN_FINISH_READER_VERSION, PROJECT_VOLCANO_LAYOUT_READER_VERSION, PROJECT_INTERIOR_PROGRAM_READER_VERSION, PROJECT_MAP_LAYOUT_READER_VERSION, PROJECT_WRITER_BUILD } from './format.js'
+  PROJECT_TERRAIN_FINISH_READER_VERSION, PROJECT_VOLCANO_LAYOUT_READER_VERSION, PROJECT_INTERIOR_PROGRAM_READER_VERSION, PROJECT_NATURAL_EDGE_READER_VERSION,
+  PROJECT_WEATHERED_EDGE_READER_VERSION, PROJECT_MAP_LAYOUT_READER_VERSION, PROJECT_TIMBER_DECK_READER_VERSION,
+  PROJECT_INLAND_TERRAIN_READER_VERSION, PROJECT_CANYON_DETAIL_READER_VERSION, PROJECT_WRITER_BUILD } from './format.js'
 import { decodeSceneCoordinates, encodeSceneCoordinates } from '../aggregates/scene-coordinates.js'
 import { LANDSCAPE_GROUND_SCATTER_VERSION } from '../geometry/scatter-algorithm.js'
 import { VOLCANO_CALDERA_VERSION } from '../generation/domains/volcano/contracts.js'
@@ -39,8 +41,18 @@ const rootPaths = { scenePath: 'scene.json', identityPath: 'identity.json', appe
 const extensionsPath = (scenePath: string) => scenePath.replace(/scene\.json$/, 'extensions.json')
 const containsExtensions = (entries: ManifestEntry[]) => entries.some(entry => entry.role === 'extensions' || entry.role === 'snapshot-extensions')
 function documentReaderVersion(document: ProjectData['document'] | undefined) {
+  const terrain = Object.values(document?.terrainAreas ?? {})
   const recipes = Object.values(document?.generation?.legacy.recipes ?? {})
+  const decks = Object.values(document?.paths ?? {}).map(path => path?.assembly?.bridge?.deckAppearance)
+  if (terrain.some(area => area?.reliefFinish === 'canyon-strata-v1' || area?.waterSurface?.flow === 'mountain-stream-v2')
+    || decks.some(appearance => appearance === 'rough-boards-v2')) return PROJECT_CANYON_DETAIL_READER_VERSION
+  if (terrain.some(area => area?.waterSurface?.flow === 'mountain-stream')
+    || decks.some(appearance => appearance === 'rough-boards-v1')) return PROJECT_INLAND_TERRAIN_READER_VERSION
+  if (decks.some(Boolean)) return PROJECT_TIMBER_DECK_READER_VERSION
   if (document?.mapLayout || Object.values(document?.floors ?? {}).some(floor => floor?.mapGrid)) return PROJECT_MAP_LAYOUT_READER_VERSION
+  if (terrain.some(area => area?.waterSurface?.flow === 'rapids' || area?.edgeFinish?.base?.weathering !== undefined
+    || area?.edgeFinish && Object.values(area.edgeFinish.local).some(patch => patch.weathering !== undefined))) return PROJECT_WEATHERED_EDGE_READER_VERSION
+  if (terrain.some(area => area?.edgeFinish || area?.waterSurface?.flow)) return PROJECT_NATURAL_EDGE_READER_VERSION
   if (Object.values(document?.openings ?? {}).some(opening => opening?.presentation !== undefined)
     || recipes.some(recipe => 'domain' in recipe && recipe.domain === 'interior' && recipe.algorithmId === 'interior-layout' && recipe.algorithmVersion === INTERIOR_PROGRAM_VERSION)) {
     return PROJECT_INTERIOR_PROGRAM_READER_VERSION
@@ -51,7 +63,6 @@ function documentReaderVersion(document: ProjectData['document'] | undefined) {
     return PROJECT_VOLCANO_LAYOUT_READER_VERSION
   }
   if (Object.values(document?.regions ?? {}).some(region => region?.showOutlineInOutput !== undefined)) return PROJECT_REGION_OUTLINE_READER_VERSION
-  const terrain = Object.values(document?.terrainAreas ?? {})
   if (terrain.some(area => area?.reliefFinish === 'weathered-v3') || Object.values(document?.paths ?? {}).some(path => path?.roadFinish === 'terrain-v1')) {
     return PROJECT_TERRAIN_FINISH_READER_VERSION
   }

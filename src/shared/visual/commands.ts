@@ -14,6 +14,7 @@ import { VISUAL_ENTITY_COLLECTIONS, visualBindingEntityIds } from './diagnostics
 import { sampleVisualBoundary, terrainBoundaryChain } from './geometry.js'
 import { emptyVisualSystem, type VisualBoundary, type VisualEntity, type VisualSystem } from './types.js'
 import { visualBoundarySchema, visualEdgeLookSchema, visualEnvironmentSchema, visualFilterSchema, visualFogSchema, visualLightSchema } from './schema.js'
+import { retainTerrainEdgeFinishSegments } from './natural-edge-finish.js'
 import { getLegacyVisual, visual3TransitionSchema, type TerrainTransition } from '../terrain-generation/composition-contracts.js'
 import { materializedEdgeSchema } from '../terrain-generation/contracts.js'
 import { deformMaterializedEdge } from './deformation.js'
@@ -143,7 +144,9 @@ function replaceTerrainChain(scene: SceneDocument, boundary: VisualBoundary, sid
   })()
   const next = [...vertices, ...rest], oldSegments = new Map(area.boundaryMm.map((p, i, all) => [`${p.id}\0${all[(i + 1) % all.length].id}`, p.segmentId]))
   next.forEach((p, i) => { p.segmentId = oldSegments.get(`${p.id}\0${next[(i + 1) % next.length].id}`) ?? freshGeometryId(scene, context, used) })
+  const priorOutline = area.boundaryMm
   area.boundaryMm = next
+  retainTerrainEdgeFinishSegments(area, priorOutline)
 }
 function applyBoundary(scene: SceneDocument, boundary: VisualBoundary, context: PreparationContext): void {
   const visual = visualBase(scene)!, previous = own(visual.boundaries, boundary.id)

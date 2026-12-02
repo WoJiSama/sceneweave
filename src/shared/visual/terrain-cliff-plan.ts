@@ -112,8 +112,10 @@ export function planTerrainCliffs(projection: Pick<Projection, 'terrain' | 'visu
   for (const look of looks) {
     const boundary = boundaries.get(look.boundaryId)
     if (!boundary?.terrainAreaIds.length) continue // Decorative lines have no invented height.
+    const replaced = new Set(boundary.replacedCliffSpans)
     let active: Run | undefined
     for (let i = 0; i < boundary.points.length - (boundary.closed ? 0 : 1); i++) {
+      if (replaced.has(i)) { active = undefined; continue }
       const a = boundary.points[i], b = boundary.points[(i + 1) % boundary.points.length]
       const dx = b.x - a.x, dy = b.y - a.y, length = Math.hypot(dx, dy)
       if (!length) continue
@@ -149,6 +151,7 @@ export function planTerrainCliffs(projection: Pick<Projection, 'terrain' | 'visu
       }
     }
   }
+  if (!runs.length) return []
   // Join only equal actual height relationships and paint, including across
   // source boundary records. An ambiguous branch terminates the chain.
   const joined: Run[] = [], used = new Set<Run>()

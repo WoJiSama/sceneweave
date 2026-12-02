@@ -1,6 +1,6 @@
 import { setCanvasBlur } from './canvas-filter.js'
 import { wallGeometry } from '../../../shared/geometry/wall-paint-geometry.js'
-import { drawOceanWaves, drawWaterProp } from './ocean-renderer.js'
+import { drawOceanWaves, drawWaterfallSills, drawWaterProp, levelWaterBodies } from './ocean-renderer.js'
 import { drawSurfaceRuleMask } from './surface-mask.js'
 export { drawSurfaceRuleMask } from './surface-mask.js'
 import type { WallGeometry } from '../../../shared/geometry/wall-paint-geometry.js'
@@ -15,12 +15,16 @@ import { playerMaskRings } from '../../../shared/projection/player-mask.js'
 import { applyVisualFilters, drawDirectionalSpriteShadow, drawVisualAtmosphere, drawVisualBoundaries, drawVisualContacts, drawVisualEntity } from './visual-renderer'
 import { pathJunctionOutlines } from './path-junctions.js'
 import { bridgeSideOffset } from '../../../shared/path-assembly/profiles.js'
-import { drawBridgeBearingSeat, drawBridgeContactShadow, drawBridgeDeckEdge, drawBridgeLandings, drawBridgeSides, drawBridgeStructure, drawBridgeSymbol } from './path-assembly.js'
+import { drawBridgeBearingSeat, drawBridgeContactShadow, drawBridgeDeckEdge, drawBridgeLandings, drawBridgeSides, drawBridgeStructure, drawBridgeSymbol, drawTimberDeck } from './path-assembly.js'
+import { defaultTimberDeck } from '../../../shared/projection/paths.js'
+import { isTrailMaterial } from '../../../shared/geometry/trail-appearance.js'
+import { isCanyonMaterial } from '../../../shared/visual/canyon-detail-art.js'
 import { bridgeWalkCap, exposedEdgeSegments, replacePathCaps } from '../../../shared/projection/bridge-entrances.js'
 import { joinedPavingPaint } from '../../../shared/projection/route-paving.js'
 import { canonicalJson } from '../../../shared/validation/json.js'
 import type { BoundsMm, MaterialPaint, PointMm, Prop, ShadowStyle, SurfaceOverlay, SurfaceStyle } from '../../../shared/model/scene.js'
 import { checkCancelled } from '../../../shared/ports/resources.js'
+import { shadowDirection } from '../../../shared/visual/directional-light.js'
 import { drawRegionalProjection } from './regional-renderer.js'
 import { inspectImageBytes, normalizePngChunks } from '../../../shared/project/image-bytes.js'
 import { sha256Bytes } from '../../../shared/project/binary.js'
@@ -34,7 +38,7 @@ import { decorationPaintBounds } from '../../../shared/decorations/presentation.
 import { createEditorRenderPlan, editorPaintBounds } from './editor-render-plan'
 import type { EditorPropDetail } from './editor-render-plan'
 import { boundaryConnections, clipConnectionOpenings, connectionFrame, connectionPolygon, connectionSideSegments, drawConnectionCheeks } from './connection-geometry'
-import { polylineBand, polygonInside } from '../../../shared/geometry/geometry.js'
+import { distanceToSegment, polylineBand, polygonInside } from '../../../shared/geometry/geometry.js'
 import { connectionArcFrame } from '../../../shared/geometry/connection-route.js'
 import { connectionLandingBlend, connectionLandingDepthMm } from '../../../shared/geometry/connection-landings.js'
 import { naturalRockTreads } from './cliff-relief.js'
@@ -45,6 +49,10 @@ import { noteLabelPositions } from './note-label-layout.js'
 import { terrainInlayWallPaint, type InlayWallPaintPiece } from '../../../shared/terrain-inlay/wall-paint.js'
 import { drawTerrainSlopeFinish } from './terrain-slope-renderer.js'
 import { drawTerrainReliefLight, drawWeatheredRelief } from './terrain-relief-paint.js'
+import { drawCanyonCastShadows } from './canyon-shadow.js'
+import { canyonWallGrain, paintCanyonWall } from './canyon-rock-paint.js'
+import { drawWhitewaterFace } from './mountain-stream-detail.js'
+import { detailWaterfallSection, usesSharedWaterfallSection, type DetailWaterfallSection } from './waterfall-section.js'
 import { reliefBounds, sampleTerrainRelief } from '../../../shared/geometry/terrain-relief.js'
 import { drawStaircase } from './staircase-renderer.js'
 import { planStaircase, staircasePatch, staircasePointAt, type StaircaseGeometry } from '../../../shared/stairs/geometry.js'
@@ -56,17 +64,21 @@ import { planProjectedShorelines, shorelinePaintPadding } from '../../../shared/
 import { intersectsVisualBounds, variableOffsetPolyline } from './visual-geometry'
 import { drawTerrainFacadeFace } from './terrain-facade-renderer.js'
 import { planFacadeFaces, type FacadeOpenings } from './terrain-facade-geometry.js'
-import { cliffBandWidth, mixPoints, terrainBandCells, terrainEdgeRuns, terrainShadow, type TerrainBandCell, type TerrainEdgeRun } from './terrain-edge-bands.js'
+import { CANYON_CONTACT_RISE_MM, cliffBandWidth, exposedCanyonWalls, isCanyonRockContact, mixPoints, terrainBandCells, terrainEdgeRuns, terrainShadow, type TerrainBandCell, type TerrainEdgeRun } from './terrain-edge-bands.js'
+import { drawNaturalEdgeFace, drawWeatheredCrest } from './natural-terrain-edge.js'
 import { artStyleArtworkIds, artStyleSource } from '../../../shared/visual/art-style-sources.js'
 import { mixVectorArtStyle, paintArtStyleArtwork } from './art-style-artwork.js'
 import { applyArtStyleGrades, captureArtStyleTiles, captureArtStyleLineEdges, paintArtStyleMarks, type ArtStyleGradeSource } from './art-style-grade.js'
 import { ArtStyleLineGuide } from './art-style-line-guide.js'
+import { paintHandDrawnRockEdges } from './art-style-rock-edges.js'
 import { drawGroundPigment, drawSoilTrailGrain, paintedMaterialImages } from './material-drawing.js'
 import { bitmapLineSamplingPadding } from './bitmap-line-art.js'
 import { checkArtStyleSvg, colorArtStyleSvg } from './art-style-svg.js'
 import { activeLineArt, artStyleLightAmount, CURRENT_LINE_ART_PAINT_VERSION, preservesBitmapContours, usesSeparateArtStyle, type ActiveArtStyle, type ActiveArtStyles } from '../../../shared/visual/art-style.js'
 import type { NormalizedStaticSvg } from '../../../shared/ai/svg.js'
 import { PNG_MAX_LONG_EDGE, PNG_MAX_PIXELS } from './render-limits.js'
+import { excavationBoundary, excavationFloor } from '../../../shared/projection/excavation.js'
+import { explorationPalette } from '../../../shared/visual/exploration-art.js'
 
 export { connectionPolygon } from './connection-geometry.js'
 export { terrainFace, terrainShadow } from './terrain-edge-bands.js'
@@ -150,7 +162,7 @@ function regionsPath(regions: NonNullable<ProjectedSurface['regionsMm']>, path =
 function surfacePath(area: ProjectedSurface): Path2D {
   return area.regionsMm ? regionsPath(area.regionsMm) : polygonPath(area.points)
 }
-function drawPlayerMasks(ctx: CanvasRenderingContext2D, projection: Projection): void {
+function drawPlayerMasks(ctx: CanvasRenderingContext2D, projection: Projection, raster?: RasterSet): void {
   if (!projection.masks.length) return
   const publicRooms = projection.maskPublicRooms
   const path = new Path2D()
@@ -163,11 +175,60 @@ function drawPlayerMasks(ctx: CanvasRenderingContext2D, projection: Projection):
   } else {
     for (const box of projection.masks.map(pointsBounds)) path.rect(box.x, box.y, box.width, box.height)
   }
-  const bounds = pointsBounds(projection.masks.flat())
-  ctx.save(); ctx.fillStyle = '#D8D5C5'
-  ctx.clip(path, fillRule)
-  ctx.fillRect(bounds.x, bounds.y, bounds.width, bounds.height)
+  const points = projection.masks.flat()
+  const backdrop = raster && excavationFloor(projection)
+  ctx.save(); ctx.clip(path, fillRule)
+  if (backdrop && raster) {
+    // Composite the opaque public rock once so a fractional clip edge cannot
+    // show the fallback color between separate background and texture draws.
+    const paint = backdrop.paint
+    const texture = raster.spatialTexture === 'detail' && !paint.tint ? undefined : paintImage(ctx, paint, projection, raster)
+    drawPavementLayer(ctx, projection, raster, points, (target, local, left, top) => {
+      if (!texture) return fillSurface(target, null, { base: paint, overlays: [] }, local, raster, '#C3BEA8')
+      // Copy the same world-aligned texels as the public ground at this zoom.
+      target.resetTransform()
+      target.fillStyle = '#C3BEA8'; target.fillRect(0, 0, target.canvas.width, target.canvas.height)
+      target.globalAlpha = paint.opacity
+      target.drawImage(texture, -left, -top)
+    })
+  } else {
+    const bounds = pointsBounds(points)
+    ctx.fillStyle = '#D8D5C5'
+    ctx.fillRect(bounds.x, bounds.y, bounds.width, bounds.height)
+  }
   ctx.restore()
+}
+
+function drawExcavationEdges(ctx: CanvasRenderingContext2D, projection: Projection): void {
+  const excavation = excavationFloor(projection)
+  if (!excavation) return
+  // Derive the visible limit of the excavation from the already filtered
+  // surfaces. Do not draw seams across the open mouths of joined passages.
+  const segments = excavationBoundary(excavation), tone = explorationPalette[excavation.finish]
+  if (!segments.length) return
+  ctx.save()
+  const edge = new Path2D()
+  for (const [a, b] of segments) edge.addPath(linePath(a, b))
+  ctx.lineCap = 'round'
+  ctx.strokeStyle = tone.ink; ctx.lineWidth = 145; ctx.stroke(edge)
+  ctx.strokeStyle = tone.edge; ctx.lineWidth = 38; ctx.stroke(edge)
+  ctx.restore()
+}
+
+/** These walls belong to public rooms explicitly preserved by every overlapping mask. */
+export function publicExcavationWalls(projection: Projection): Set<string> {
+  const result = new Set<string>()
+  const roomEdges = projection.rooms.flatMap(room => ringSegments(room.points))
+  const masks = projection.masks.map((ring, index) => ({ bounds: pointsBounds(ring),
+    preservedEdges: (projection.maskPublicRooms?.[index] ?? []).flatMap(ringSegments) }))
+  const shadow = projection.visual?.environment.contactShadowMm ?? 0
+  for (const wall of projection.walls) {
+    const onEdge = ([a, b]: [PointMm, PointMm]) => distanceToSegment(wall.start, a, b) < 1e-6 && distanceToSegment(wall.end, a, b) < 1e-6
+    if (!roomEdges.some(onEdge)) continue
+    const envelope = expandedBounds([wall.start, wall.end], wall.thicknessMm + 4 * shadow)
+    if (masks.every(mask => !intersectsVisualBounds(envelope, mask.bounds) || mask.preservedEdges.some(onEdge))) result.add(wall.id)
+  }
+  return result
 }
 function worldTransform(ctx: CanvasRenderingContext2D, bounds: BoundsMm, scaleX: number, scaleY: number) { ctx.setTransform(scaleX, 0, 0, scaleY, -bounds.x * scaleX, -bounds.y * scaleY) }
 
@@ -402,19 +463,36 @@ function drawTerrainSurface(ctx: CanvasRenderingContext2D, area: ProjectedSurfac
   if (area.bridgeSupport && !area.style && !area.materialPatches?.length) return
   const paint = (target: CanvasRenderingContext2D) => {
     const path = surfacePath(area)
-    const paint = area.style?.base
-    const brush = paint && !area.waterSurface && projection.materialBrushes?.[projection.materials[paint.materialRef.id].textureAssetId]
-    fillSurface(target, path, area.style, projection, raster, area.waterSurface?.color ?? '#C3BEA8', area.materialPatches, area.waterSurface?.color, undefined,
-      brush && paint.opacity ? () => {
+    const paint = area.style?.base, water = area.waterSurface
+    const brush = paint && !water && projection.materialBrushes?.[projection.materials[paint.materialRef.id].textureAssetId]
+    const bedOpacity = paint && water?.flow === 'mountain-stream-v2' ? .67 * water.clarity * paint.opacity : 0
+    fillSurface(target, path, area.style, projection, raster, water?.color ?? '#C3BEA8', area.materialPatches, water?.color, undefined,
+      paint && bedOpacity ? () => {
+        // Keep the water color as the body and show the bed's small changes in tone below the current.
+        target.save()
+        try {
+          target.globalAlpha *= bedOpacity
+          target.globalCompositeOperation = 'soft-light'
+          if (paint.tint) {
+            target.resetTransform()
+            target.drawImage(paintImage(target, paint, projection, raster), 0, 0)
+          } else {
+            target.fillStyle = repeatMaterial(target, paint, projection, raster)
+            const { x, y, width, height } = projection.bounds
+            target.fillRect(x, y, width, height)
+          }
+        } finally { target.restore() }
+      } : brush && paint.opacity ? () => {
         target.save()
         target.globalAlpha *= paint.opacity
         drawGroundPigment(target, path, pointsBounds(area.points), brush)
         target.restore()
       } : undefined)
     const environment = projection.visual?.environment
-    if (area.reliefFinish === 'weathered-v3') drawTerrainReliefLight(target, area, path, environment)
+    const pigmentOverLight = area.naturalFinish || area.reliefFinish === 'weathered-v3' || area.reliefFinish === 'canyon-strata-v1'
+    if (pigmentOverLight) drawTerrainReliefLight(target, area, path, environment)
     drawWeatheredRelief(target, area, path, environment)
-    if (area.reliefFinish !== 'weathered-v3') drawTerrainReliefLight(target, area, path, environment)
+    if (!pigmentOverLight) drawTerrainReliefLight(target, area, path, environment)
   }
   if (!area.boundaryBlendMm) { paint(ctx); return }
   const layer = canvas(ctx.canvas.width, ctx.canvas.height), mask = canvas(ctx.canvas.width, ctx.canvas.height)
@@ -835,14 +913,19 @@ function terrainRunOpenings(projection: Projection, run: TerrainEdgeRun) {
 /** Clear the whole inward-facing lip at the opening, including flush contacts. */
 function terrainEdgePaint(projection: Projection): ProjectedTerrainEdge[] {
   const profiles = new Map(projection.terrain.flatMap(area => area.relief ? [[area.id, { grid: area.relief, bounds: reliefBounds(area.points) }] as const] : []))
+  const terrain = new Map(projection.terrain.map(area => [area.id, area]))
   const edges = profiles.size ? projection.edges.flatMap(edge => {
-    if (edge.kind !== 'cliff' || edge.customFinish) return [edge]
+    if (edge.kind !== 'cliff' && !edge.naturalFinish || edge.customFinish && !edge.naturalFinish) return [edge]
     const source = profiles.get(edge.sourceAreaId), neighbor = edge.neighborAreaId ? profiles.get(edge.neighborAreaId) : undefined
     if (!source && !neighbor) return [edge]
+    if (source && neighbor && edge.neighborAreaId && isCanyonRockContact(edge, terrain.get(edge.sourceAreaId), terrain.get(edge.neighborAreaId))) {
+      return exposedCanyonWalls(edge, source, neighbor)
+    }
     const p = { x: (edge.start.x + edge.end.x) / 2, y: (edge.start.y + edge.end.y) / 2 }
     const elevationMm = edge.elevationMm + (source ? sampleTerrainRelief(source.grid, source.bounds, p).offsetMm : 0)
     const neighborElevationMm = edge.neighborElevationMm + (neighbor ? sampleTerrainRelief(neighbor.grid, neighbor.bounds, p).offsetMm : 0)
-    return Math.abs(elevationMm - neighborElevationMm) < 400 ? [] : [{ ...edge, elevationMm, neighborElevationMm }]
+    return Math.abs(elevationMm - neighborElevationMm) < 400 && !edge.naturalFinish ? [] : [{ ...edge, elevationMm, neighborElevationMm,
+      ...(edge.naturalFinish && Math.abs(elevationMm - neighborElevationMm) >= 100 ? { kind: 'cliff' as const } : {}) }]
   }) : projection.edges
   const cuts = new Map<string, NonNullable<ProjectedSurface['regionsMm']>>()
   for (const { platform } of projection.bridgeEntrances ?? []) {
@@ -853,7 +936,9 @@ function terrainEdgePaint(projection: Projection): ProjectedTerrainEdge[] {
   return edges.flatMap(edge => {
     const carrier = edge.elevationMm > edge.neighborElevationMm ? edge.sourceAreaId : edge.neighborAreaId
     const openings = carrier !== null && edge.kind === 'cliff' ? cuts.get(carrier) : undefined
-    if (!openings) return [edge]
+    // The detailed face keeps its whole lip and strand seed. terrainRunOpenings
+    // clips its paint at the same bridge opening as the surrounding run.
+    if (!openings || usesSharedWaterfallSection(edge, terrain.get(edge.sourceAreaId), terrain.get(edge.neighborAreaId ?? ''))) return [edge]
     return exposedEdgeSegments([[edge.start, edge.end]], openings).map(([start, end]) => ({ ...edge, start, end }))
   })
 }
@@ -876,7 +961,7 @@ function drawTerrainLineInk(guide: ArtStyleLineGuide, projection: Projection): v
 function drawTerrainEdges(ctx: CanvasRenderingContext2D, projection: Projection, raster: RasterSet, sx: number, sy: number): void {
   const suppressed = new Set(projection.visual?.suppressedTerrainEdgeIds ?? [])
   const surfaces = new Map(projection.terrain.map(area => [area.id, area]))
-  for (const run of terrainEdgeRuns(projection.edges.filter(edge => !suppressed.has(edge.id)))) {
+  for (const run of terrainEdgeRuns(projection.edges.filter(edge => !suppressed.has(edge.id) && !edge.naturalFinish))) {
     const { kind } = run.edges[0].edge, cliff = projection.theme?.terrainCliff
     const { connections, clip } = terrainRunOpenings(projection, run)
     ctx.save(); clip(ctx)
@@ -936,6 +1021,124 @@ function drawTerrainEdges(ctx: CanvasRenderingContext2D, projection: Projection,
     ctx.restore()
   }
 }
+
+function drawNaturalTerrainEdges(ctx: CanvasRenderingContext2D, projection: Projection, raster: RasterSet, scale: number) {
+  const spatial = !!raster.spatialTexture
+  let wallGrain: HTMLCanvasElement | undefined
+  const styled = projection.edges.filter(edge => edge.naturalFinish)
+  if (!styled.length) return
+  const surfaces = new Map(projection.terrain.map(area => [area.id, area]))
+  const reliefBoxes = new Map(projection.terrain.flatMap(area => area.relief ? [[area.id, reliefBounds(area.points)] as const] : []))
+  const elevationAt = (id: string | null, fallback: number, at: PointMm) => {
+    const area = id === null ? undefined : surfaces.get(id)
+    return area ? area.elevationMm + (area.relief ? sampleTerrainRelief(area.relief, reliefBoxes.get(area.id)!, at).offsetMm : 0) : fallback
+  }
+  const light = projection.visual?.environment.lightDirectionDeg ?? 315
+  const shadow = shadowDirection(light)
+  for (const run of terrainEdgeRuns(styled)) {
+    const noDrop = run.edges[0].edge.kind !== 'cliff'
+    const high = run.highAreaId && surfaces.get(run.highAreaId)
+    ctx.save()
+    try {
+      terrainRunOpenings(projection, run).clip(ctx)
+      if (!spatial && high && high.naturalFinish && high.reliefFinish !== 'canyon-strata-v1' && !noDrop) {
+        const contact = new Map<string | null, { path: Path2D; points: PointMm[] }>()
+        for (const { edge, a, b, direction } of run.edges) {
+          const fall = Math.abs(edge.elevationMm - edge.neighborElevationMm)
+          if (edge.wetFoot || fall < 520 || direction.y * shadow.x - direction.x * shadow.y < .10) continue
+          const reach = Math.min(2850, fall * .76)
+          const footA = point(a.x + reach * shadow.x, a.y + reach * shadow.y)
+          const footB = point(b.x + reach * shadow.x, b.y + reach * shadow.y)
+          const receiver = edge.elevationMm > edge.neighborElevationMm ? edge.neighborAreaId : edge.sourceAreaId
+          const cast = contact.get(receiver) ?? { path: new Path2D(), points: [] }
+          addRing(cast.path, [a, b, footB, footA]); cast.points.push(a, b, footA, footB)
+          contact.set(receiver, cast)
+        }
+        for (const [receiver, cast] of contact) {
+          const bounds = expandedBounds(cast.points, 320)
+          if (!intersectsVisualBounds(bounds, projection.bounds)) continue
+          ctx.save()
+          if (clipShoreSurface(ctx, projection, receiver, bounds)) {
+            ctx.globalAlpha = .24; ctx.fillStyle = '#343027'; setCanvasBlur(ctx, scale * 210, '#343027'); ctx.fill(cast.path)
+          }
+          ctx.restore()
+        }
+      }
+      const arcStarts = new Map<ProjectedTerrainEdge, number>()
+      let length = 0
+      if (high && high.reliefFinish === 'canyon-strata-v1' && !noDrop && !spatial) {
+        for (const row of run.edges) {
+          arcStarts.set(row.edge, length)
+          length += row.length
+        }
+      }
+      const desired = Math.max(3500, run.edges[0].edge.naturalFinish!.grainMm * 7)
+      const period = length && run.closed ? length / Math.max(1, Math.round(length / desired)) : desired
+      const falls = new Map<ProjectedTerrainEdge, DetailWaterfallSection>()
+      for (const { edge } of run.edges) {
+        if (!usesSharedWaterfallSection(edge, surfaces.get(edge.sourceAreaId), surfaces.get(edge.neighborAreaId ?? ''))) continue
+        const section = detailWaterfallSection(edge, projection.connections)
+        if (section) falls.set(edge, section)
+      }
+      const cells = terrainBandCells(run, (edge, at) => {
+        const finish = edge.naturalFinish!
+        const section = falls.get(edge)
+        if (section) return section.reachAt(section.station(at))
+        if (edge.wetFoot && high && high.reliefFinish === 'canyon-strata-v1' && finish.form === 'stone' && finish.grass > 0) {
+          return Math.min(55, finish.widthMm * .22)
+        }
+        if (edge.wetFoot && finish.form !== 'waterfall') return Math.min(750, finish.widthMm * .46)
+        if (!high || !high.naturalFinish || noDrop || finish.form !== 'layered' || !finish.weathering) return finish.widthMm
+        const drop = Math.abs(elevationAt(edge.sourceAreaId, edge.elevationMm, at) - elevationAt(edge.neighborAreaId, edge.neighborElevationMm, at))
+        if (edge.neighborAreaId && isCanyonRockContact(edge, surfaces.get(edge.sourceAreaId), surfaces.get(edge.neighborAreaId))) {
+          return finish.widthMm * Math.max(0, Math.min(1, (drop - CANYON_CONTACT_RISE_MM) / (1350 - CANYON_CONTACT_RISE_MM)))
+        }
+        return finish.widthMm * Math.max(.10, Math.min(1, drop / 1350))
+      }, noDrop ? -1 : 1, !!high && high.reliefFinish === 'canyon-strata-v1' && !noDrop)
+      const cellsByEdge = new Map(cells.map(cell => [cell.edge, cell]))
+      for (const { edge, a, b } of run.edges) {
+        const section = falls.get(edge)
+        // Clearances at both ends can leave a visible sheet in the middle.
+        const cell: TerrainBandCell | undefined = cellsByEdge.get(edge)
+          ?? (section?.hasReach ? { edge, top: [a, b], foot: [a, b], bevels: [] } : undefined)
+        if (!cell) continue
+        const receiver = noDrop || edge.elevationMm <= edge.neighborElevationMm ? edge.sourceAreaId : edge.neighborAreaId
+        const water = surfaces.get(receiver ?? '')?.waterSurface
+        const finish = edge.naturalFinish!
+        const detailedFall = finish.form === 'waterfall' && water?.flow === 'mountain-stream-v2'
+        const mountainFall = finish.form === 'waterfall' && water?.flow === 'mountain-stream'
+        const canyonWall = high && high.reliefFinish === 'canyon-strata-v1' && finish.form === 'layered' && !noDrop
+        const levelsAt = (p: PointMm) => [elevationAt(edge.sourceAreaId, edge.elevationMm, p),
+          elevationAt(edge.neighborAreaId, edge.neighborElevationMm, p)] as const
+        const bounds = expandedBounds([...cell.top, ...cell.foot], finish.widthMm * .45 + 1200)
+        if (!intersectsVisualBounds(bounds, projection.bounds)) continue
+        ctx.save()
+        try {
+          if (clipShoreSurface(ctx, projection, receiver, bounds, !!water)) {
+            if (detailedFall) {
+              if (!spatial || noDrop) drawWhitewaterFace(ctx, cell, water, !samePoint(edge.start, cell.top[0]), section)
+            } else if (canyonWall && !spatial) {
+              paintCanyonWall(ctx, cell, projection.visual?.environment, false,
+                high.style?.base ? repeatMaterial(ctx, high.style.base, projection, raster) : undefined,
+                { image: wallGrain ??= canyonWallGrain(canvas), start: arcStarts.get(edge)!, period }, levelsAt)
+              if (finish.rubble) drawNaturalEdgeFace(ctx, cell, light, true)
+            } else drawNaturalEdgeFace(ctx, cell, light, spatial && !noDrop, mountainFall)
+          }
+        } finally { ctx.restore() }
+        if (high && !high.waterSurface && finish.form === 'layered' && finish.weathering && finish.grass > .15) {
+          ctx.save()
+          try {
+            if (clipShoreSurface(ctx, projection, high.id, bounds)) {
+              if (canyonWall) paintCanyonWall(ctx, cell, projection.visual?.environment, true, undefined, undefined, levelsAt)
+              else drawWeatheredCrest(ctx, cell, light)
+            }
+          } finally { ctx.restore() }
+        }
+      }
+    } finally { ctx.restore() }
+  }
+  if (wallGrain) disposeCanvas(wallGrain)
+}
 const defaultRoadColor = '#B49D77'
 const pavementOverlapMm = 55
 type Approach = NonNullable<ProjectedBridgeEntrance['approach']>
@@ -961,6 +1164,11 @@ function pavingSplice(ctx: CanvasRenderingContext2D, a: PointMm, b: PointMm, opa
 }
 
 function fillPavement(ctx: CanvasRenderingContext2D, outline: Path2D | null, path: ProjectedPath, projection: Projection, raster: RasterSet): void {
+  const timber = defaultTimberDeck(path)
+  if (timber) {
+    drawTimberDeck(ctx, timber, outline ?? polygonPath(path.points))
+    return
+  }
   const courses = path.paving, style = path.style
   if (!courses || courses.length < 2) {
     const base = courses?.[0]?.paint
@@ -1000,7 +1208,7 @@ function roadOutline(segments: [PointMm, PointMm][], caps: [PointMm, PointMm][])
 }
 
 function drawPavementLayer(ctx: CanvasRenderingContext2D, projection: Projection, raster: RasterSet,
-  points: PointMm[], paint: (target: CanvasRenderingContext2D, local: Projection) => void, outline?: Path2D): void {
+  points: PointMm[], paint: (target: CanvasRenderingContext2D, local: Projection, leftPx: number, topPx: number) => void, outline?: Path2D): void {
   const box = pointsBounds(points), b = projection.bounds
   const sx = ctx.canvas.width / b.width, sy = ctx.canvas.height / b.height
   const x0 = Math.max(0, Math.floor((box.x - b.x) * sx)), y0 = Math.max(0, Math.floor((box.y - b.y) * sy))
@@ -1012,7 +1220,7 @@ function drawPavementLayer(ctx: CanvasRenderingContext2D, projection: Projection
     const target = context(layer, raster.readFrequently)
     const bounds = { x: b.x + x0 / sx, y: b.y + y0 / sy, width: layer.width / sx, height: layer.height / sy }
     worldTransform(target, bounds, sx, sy)
-    paint(target, { ...projection, bounds })
+    paint(target, { ...projection, bounds }, x0, y0)
     ctx.save()
     if (outline) ctx.clip(outline)
     ctx.resetTransform(); ctx.drawImage(layer, x0, y0); ctx.restore()
@@ -1032,7 +1240,9 @@ function blendApproach(ctx: CanvasRenderingContext2D, projection: Projection, ra
     p.y - (b.x - a.x) / width * pavementOverlapMm)
   const points = [upstream(a), ...approachRing(approach), upstream(b)]
   drawPavementLayer(ctx, projection, raster, points, (target, local) => {
-    fillSurface(target, null, bridgePaint && bridge.style ? { ...bridge.style, base: bridgePaint } : bridge.style, local, raster, defaultRoadColor)
+    const timber = defaultTimberDeck(bridge)
+    if (timber) drawTimberDeck(target, timber, polygonPath(timber.outline))
+    else fillSurface(target, null, bridgePaint && bridge.style ? { ...bridge.style, base: bridgePaint } : bridge.style, local, raster, defaultRoadColor)
     target.globalCompositeOperation = 'destination-in'
     if (sharedPaving && bridgePaint !== roadPaint) {
       target.fillStyle = '#000'; target.fill(polygonPath(points))
@@ -1107,6 +1317,7 @@ function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster
   }
   for (const { id } of paintPaths) {
     const path = byId.get(id)!
+    if (raster.spatialTexture && defaultTimberDeck(path)) continue
     const bridge = path.bridge, relief = bridge?.relief
     const offset = relief?.depthMm ? bridgeSideOffset(relief.depthMm) : undefined
     const body = path.gradedSurface?.footprintMm ?? (bridge ? [...path.points, ...bridge.outline] : path.points)
@@ -1204,11 +1415,16 @@ function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster
         guide.cover(outline)
         guide.stroke(exterior, bridge ? .82 : .58, bridge ? 99 : 53, bridge ? 1.55 : 1.12)
       }
-      if (path.groundBlendMm && !caps.length) {
+      if (path.groundBlendMm && (!caps.length || roadEnds.some(({ bridgeId }) => defaultTimberDeck(byId.get(bridgeId)!)) && !path.doorThresholds?.length)) {
+        if (raster.spatialTexture) for (const { bridgeId } of roadEnds) {
+          const timber = defaultTimberDeck(byId.get(bridgeId)!)
+          if (timber) excludeRing(ctx, timber.outline, projection.bounds)
+        }
         drawPavementLayer(ctx, projection, raster, path.points, (target, local) => {
           fillPavement(target, null, path, local, raster)
           const material = path.style && projection.materials[path.style.base.materialRef.id]
-          if (!path.groundBlendEnds && material && projection.materialBrushes?.[material.textureAssetId] === 'earth') {
+          if (!path.groundBlendEnds && material && !isCanyonMaterial(material.id, 'trail')
+            && (isTrailMaterial(material.id) || projection.materialBrushes?.[material.textureAssetId] === 'earth')) {
             drawSoilTrailGrain(target, local.bounds, pointsBounds(path.points))
           }
           const stairs = path.stairs
@@ -1230,10 +1446,35 @@ function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster
           try {
             const maskContext = context(mask, raster.readFrequently)
             drawSurfaceRuleMask(maskContext, local.bounds, mask.width, mask.height, [{ outerMm: path.points, holesMm: [] }], path.groundBlendMm!, true)
-            erodeRoadPaintEdge(maskContext, path.points, path.groundBlendMm!, path.groundBlendEnds)
+            const blendEnds = isCanyonMaterial(material?.id, 'trail')
+              ? path.groundBlendEnds?.filter((_, index) => !roadEnds.some(({ approach }) => approach?.end === (index === 0 ? 'start' : 'end')))
+              : path.groundBlendEnds
+            erodeRoadPaintEdge(maskContext, path.points, path.groundBlendMm!, blendEnds)
+            for (const { approach } of roadEnds) if (approach) {
+              const sx = mask.width / local.bounds.width, sy = mask.height / local.bounds.height
+              const cap = [approach.sides[0][0], approach.sides[1][0]] as const
+              worldTransform(maskContext, local.bounds, sx, sy)
+              maskContext.strokeStyle = '#fff'; maskContext.lineWidth = path.groundBlendMm! * 2.3
+              maskContext.stroke(linePath(...cap))
+            }
             target.save(); target.resetTransform(); target.globalCompositeOperation = 'destination-in'; target.drawImage(mask, 0, 0); target.restore()
           } finally { disposeCanvas(mask) }
+          for (const { approach, bridgeId, end } of roadEnds) if (approach) {
+            const bridge = byId.get(bridgeId)!
+            if (!raster.spatialTexture || !defaultTimberDeck(bridge)) blendApproach(target, local, raster, approach, bridge, path, end)
+          }
         }, outline)
+        for (const { approach, bridgeId, end } of roadEnds) if (approach?.deckEdgeMm) {
+          const joined = byId.get(bridgeId)!.bridge!
+          const cap = bridgeWalkCap(joined, end)
+          drawBridgeDeckEdge(ctx, cap, joined.finish, joined.deckAppearance)
+          guide?.stroke(linePath(...cap), .57, 46)
+        }
+        ctx.restore()
+        return
+      }
+      if (defaultTimberDeck(path)) {
+        fillPavement(ctx, outline, path, projection, raster)
         ctx.restore()
         return
       }
@@ -1286,7 +1527,7 @@ function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster
       for (const { approach, bridgeId, end } of roadEnds) if (approach?.deckEdgeMm) {
         const joined = byId.get(bridgeId)!.bridge!
         const cap = bridgeWalkCap(joined, end)
-        drawBridgeDeckEdge(ctx, cap, joined.finish)
+        drawBridgeDeckEdge(ctx, cap, joined.finish, joined.deckAppearance)
         guide?.stroke(linePath(...cap), .57, 46)
       }
       for (const { cap: [outer], inside: [a, b] } of path.doorThresholds ?? []) {
@@ -1313,18 +1554,19 @@ function usesRockStepSideMask(profile: NonNullable<ProjectedConnection['route']>
 function drawRoutedConnectionBody(ctx: CanvasRenderingContext2D, projection: Projection, raster: RasterSet, c: ProjectedConnection): void {
   const route = c.route!, polygon = connectionPolygon(c), path = polygonPath(polygon)
   if (raster.spatialTexture && c.kind === 'stairs' && route.stairStyle === 'naturalRock') return
-  if (c.kind === 'stairs' && (route.renderProfile === 'naturalRockSteps9' || route.renderProfile === 'naturalRockSteps10')) {
+  const rockSteps = raster.rockSteps
+  if (c.kind === 'stairs' && rockSteps?.usesWeatheredRockSteps(route.renderProfile)) {
     if (raster.spatialTexture) return
     const ground = projectGround(projection), [fromId, toId] = c.surfaceIds ?? []
     const from = fromId && ground.levels.get(fromId), to = toId && ground.levels.get(toId)
-    const { planWeatheredRockSteps, drawWeatheredRockSteps } = raster.rockSteps!
-    const plan = planWeatheredRockSteps(c, from ? ground.elevation(from, c.start) : c.fromElevationMm, to ? ground.elevation(to, c.end) : c.toElevationMm)
+    const plan = rockSteps.planWeatheredRockSteps(c, from ? ground.elevation(from, c.start) : c.fromElevationMm,
+      to ? ground.elevation(to, c.end) : c.toElevationMm, rockSteps.usesCanyonRockSteps(c, from || undefined, to || undefined))
     if (plan) {
       ctx.save(); ctx.clip(path)
       const stone = new Path2D()
       for (const tread of plan.treads) addRing(stone, tread.polygonMm)
       fillSurface(ctx, stone, c.style, projection, raster, '#ACAA94')
-      drawWeatheredRockSteps(ctx, plan, c.style?.base.tint)
+      rockSteps.drawWeatheredRockSteps(ctx, plan, c.style?.base.tint)
       if (c.blocksMovement) { ctx.strokeStyle = '#9B493B'; ctx.lineWidth = 85; ctx.stroke(path) }
       ctx.restore()
       for (const tread of plan.treads) for (let i = 1; i < tread.front.length; i++) {
@@ -1758,6 +2000,7 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
   captureFrame = false, referenceLongEdge?: number): ArtStylePreviewFrame | undefined {
   const bounds = projection.bounds, sx = ctx.canvas.width / bounds.width, sy = ctx.canvas.height / bounds.height
   const guide = raster.lineGuide
+  const excavation = excavationFloor(projection), visual = projection.visual
   const sprites: ({ kind: 'prop'; value: Prop } | { kind: 'decoration'; value: ProjectedDecoration })[] = [
     ...projection.props.map(value => ({ kind: 'prop' as const, value })), ...(projection.decorations ?? []).map(value => ({ kind: 'decoration' as const, value })),
   ]
@@ -1794,7 +2037,9 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
     guide?.sprite(true, target => target.drawImage(image, boundsMm.x, boundsMm.y, boundsMm.width, boundsMm.height))
   }
   if (projection.regional) drawRegionalProjection(ctx, projection, sx, sy, raster.byAssetId)
+  const waterBodies = levelWaterBodies(projection)
   for (const area of projection.terrain) {
+    const waterBody = waterBodies.get(area.id)
     const rock = projection.rocks?.find(rock => rock.id === area.id)
     const openings: FacadeOpenings = []
     const landings = projection.bridgeEntrances?.flatMap(({ platform }) => platform?.id === area.id ? [platform] : []) ?? []
@@ -1821,21 +2066,41 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
         for (const face of faces) drawTerrainFacadeFace(target, face, area.facade, true, local.visual?.environment)
         target.restore()
       }
-      drawTerrainSurface(target, area, local, raster)
+      if (waterBody !== null) drawTerrainSurface(target, waterBody ?? area, local, raster)
       if (rock) drawRockBody(target, rock, !!raster.spatialTexture)
     }, !!raster.readFrequently)
   }
   for (const prop of projection.props) if (prop.waterAppearance && prop.waterAppearance.mode !== 'surface') {
     checkCancelled(signal); drawOceanSprite(ctx, prop, projection, raster, 'under')
   }
-  for (const area of projection.terrain) if (area.waterSurface) {
-    drawVisualEntity(ctx, projection, area.id, expandedBounds(area.points, 0), (target, local) => drawOceanWaves(target, area, local), !!raster.readFrequently)
+  const fallsByReceiver = new Map<string, ProjectedTerrainEdge[]>(), lipsBySource = new Map<string, ProjectedTerrainEdge[]>()
+  for (const edge of projection.edges) {
+    if (edge.naturalFinish?.form !== 'waterfall' || edge.elevationMm === edge.neighborElevationMm) continue
+    const sourceHigher = edge.elevationMm > edge.neighborElevationMm
+    const receiver = sourceHigher ? edge.neighborAreaId : edge.sourceAreaId
+    const source = sourceHigher ? edge.sourceAreaId : edge.neighborAreaId
+    const add = (id: string | null, bySurface: Map<string, ProjectedTerrainEdge[]>) => {
+      if (!id) return
+      const edges = bySurface.get(id)
+      if (edges) edges.push(edge)
+      else bySurface.set(id, [edge])
+    }
+    add(receiver, fallsByReceiver)
+    add(source, lipsBySource)
   }
+  for (const area of projection.terrain) if (area.waterSurface) {
+    drawVisualEntity(ctx, projection, area.id, expandedBounds(area.points, 0),
+      (target, local) => drawOceanWaves(target, area, local, fallsByReceiver.get(area.id), lipsBySource.get(area.id)), !!raster.readFrequently)
+  }
+  if (!raster.spatialTexture) drawWaterfallSills(ctx, projection)
   drawTerrainShorelines(ctx, projection, Math.max(sx, sy), signal)
   const edgeProjection = { ...projection, edges: terrainEdgePaint(projection) }
   drawTerrainEdges(ctx, edgeProjection, raster, sx, sy)
   if (guide) drawTerrainLineInk(guide, edgeProjection)
-  drawVisualBoundaries(ctx, projection, signal, !!raster.readFrequently, !!raster.spatialTexture)
+  drawExcavationEdges(ctx, projection)
+  const surfaceVisual = excavation && visual ? { ...visual, edgeLooks: visual.edgeLooks.filter(look => look.kind !== 'path') } : visual
+  drawVisualBoundaries(ctx, surfaceVisual === visual ? projection : { ...projection, visual: surfaceVisual }, signal, !!raster.readFrequently, !!raster.spatialTexture)
+  drawNaturalTerrainEdges(ctx, edgeProjection, raster, Math.max(sx, sy))
   drawTerrainInlays(ctx, projection, raster)
   if (guide) for (const inlay of projection.inlays ?? []) {
     guide.cover(polygonPath(inlay.footprintMm))
@@ -1851,27 +2116,52 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
   drawPaths(ctx, projection, raster, sx, sy)
   // A road color never conceals the explicit crossing's stair/ramp marks.
   if (pathsOverRooms) drawConnections(ctx, projection, raster)
+  if (excavation && visual && visual.edgeLooks.some(look => look.kind === 'path')) {
+    drawVisualBoundaries(ctx, { ...projection, visual: { ...visual, edgeLooks: visual.edgeLooks.filter(look => look.kind === 'path'),
+      transitions: [], materializedEdges: [] } }, signal, !!raster.readFrequently, !!raster.spatialTexture)
+  }
   // Projection owns the canonical layer/order/id sorting; keep its order through the wall split.
   drawSprites(true)
+  drawCanyonCastShadows(ctx, projection)
   checkCancelled(signal)
   const walls = wallGeometry(projection.walls)
-  if (projection.visual) {
-    const contacts = walls.flatMap(wall => wall.polygons)
+  const hasWallRelief = projection.walls.some(wall => wall.edgeProfile)
+  const looks = projection.artStyles, lineArt = activeLineArt(looks)
+  const maskWithBedrock = projection.audience === 'player' && !!excavation && !captureFrame && !projection.floorArtwork && !lineArt
+  const preservedWallIds = maskWithBedrock && !hasWallRelief ? publicExcavationWalls(projection) : new Set<string>()
+  const remainingWalls = preservedWallIds.size ? walls.filter(row => !preservedWallIds.has(row.wall.id)) : walls
+  if (visual) {
+    const contacts = remainingWalls.flatMap(wall => wall.polygons)
     drawVisualContacts(ctx, projection, contacts, !!raster.readFrequently, (target, local) => {
       for (const prop of projection.props) if (!prop.waterAppearance && prop.renderLayer !== 'ground' && prop.shadowClass !== 'none' && !projection.propPresentations?.[prop.id]) drawPropBody(target, prop, local, raster, sx, sy, 'image', false)
     })
   }
-  drawWallBody(ctx, projection, raster, sx, sy, projection.walls.some(wall => wall.edgeProfile) ? planWallRelief(walls).geometry : walls)
+  drawWallBody(ctx, projection, raster, sx, sy, hasWallRelief ? planWallRelief(walls).geometry : remainingWalls)
   if (guide) for (const wall of walls) for (const polygon of wall.polygons) guide.cover(polygonPath(polygon))
   const symbols = projection.walls.flatMap(wall => wall.openings.map(opening => ({ wall, opening })))
   if (projection.openingPaintOrder) {
     const rank = new Map(projection.openingPaintOrder.map((id, index) => [id, index]))
     symbols.sort((a, b) => (rank.get(a.opening.id) ?? 0) - (rank.get(b.opening.id) ?? 0))
   }
-  for (const { wall, opening } of symbols) if (opening.paintSymbol !== false) drawOpening(ctx, opening, wall, projection)
+  for (const { wall, opening } of symbols) if (opening.paintSymbol !== false && !preservedWallIds.has(wall.id)) drawOpening(ctx, opening, wall, projection)
   drawSprites(false)
-  const looks = projection.artStyles
-  const lineArt = activeLineArt(looks)
+  if (maskWithBedrock) {
+    // Grade the opaque rock and adjoining public masonry together. The light
+    // and annotations drawn after this pass come from the player projection.
+    drawPlayerMasks(ctx, projection, raster)
+  }
+  if (preservedWallIds.size) {
+    const publicWalls = projection.walls.filter(wall => preservedWallIds.has(wall.id))
+    const publicWallPaint = wallGeometry(publicWalls)
+    if (visual) drawVisualContacts(ctx, { ...projection, visual: { ...visual, contactRings: [] } },
+      publicWallPaint.flatMap(wall => wall.polygons), !!raster.readFrequently)
+    drawWallBody(ctx, { ...projection, walls: publicWalls }, raster, sx, sy, publicWallPaint)
+    for (const { wall, opening } of symbols) if (opening.paintSymbol !== false && preservedWallIds.has(wall.id)) drawOpening(ctx, opening, wall, projection)
+  }
+  const handDrawn = looks?.find(look => look.preset === 'handDrawn')
+  if (excavation?.edgeBrush && handDrawn && !lineArt && !projection.floorArtwork) {
+    paintHandDrawnRockEdges(ctx, projection, excavation, handDrawn, signal)
+  }
   const bitmapLine = !lineArt?.filter && raster.bitmapLine
   const preserveContours = preservesBitmapContours(lineArt)
   const artwork = projection.floorArtwork, floorBitmap = artwork && raster.byAssetId.get(artwork.assetId)
@@ -1922,7 +2212,7 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
   finishArtStyle(ctx, projection, signal, { marks, lineArtEdges, bitmapLine, referenceLongEdge, themeLineGuide })
   if (!marks) finishProjection(ctx, projection, signal, !!raster.readFrequently)
   // Mask the already filtered player paint last, including all derived layers.
-  if (projection.audience === 'player') drawPlayerMasks(ctx, projection)
+  if (projection.audience === 'player' && !maskWithBedrock) drawPlayerMasks(ctx, projection, raster)
   if (clipBoundsMm) ctx.restore()
   ctx.resetTransform()
 }

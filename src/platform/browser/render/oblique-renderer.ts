@@ -3,11 +3,14 @@ import { defaultDisplayFloorId, floorDisplayStack } from '../../../shared/floors
 import { wallGeometry } from '../../../shared/geometry/wall-paint-geometry.js'
 import { checkCancelled } from '../../../shared/ports/resources.js'
 import { getVerifiedProjectBundle, validateProjectBundle, validateProjectSnapshot } from '../../../shared/project/resources.js'
+import { excavationFloor } from '../../../shared/projection/excavation.js'
 import { projectEditorScene, projectScene } from '../../../shared/projection/projection.js'
 import type { Audience, Projection } from '../../../shared/projection/types.js'
 import { directionToLight } from '../../../shared/visual/directional-light.js'
 import { browserProjectValidation } from '../project-validation'
-import { decodeRequired, encodePng, PNG_MAX_LONG_EDGE, prepareRasterArtwork, renderRasterProjection, type RasterSources } from './canvas-renderer'
+import { decodeRequired, encodePng, PNG_MAX_LONG_EDGE, prepareRasterArtwork, publicExcavationWalls, renderRasterProjection, type RasterSources } from './canvas-renderer'
+import { pointsBounds } from './geometry.js'
+import { intersectsVisualBounds } from './visual-geometry.js'
 import { mountObliqueMesh, ObliqueMesh, rectangle, type SpatialPoint } from './oblique-mesh'
 import { DEFAULT_OBLIQUE_CAMERA, type ObliqueCamera } from './oblique-camera'
 import { addMapBase, addWorldSurfaces, addWorldWalls, colorRgb, planSpatialEarthenRoads, spatialPrivacyMask } from './oblique-surfaces'
@@ -138,6 +141,19 @@ async function prepare(input: ProjectBundle, options: ObliqueOptions,
       const earthenSteps = planSpatialEarthenRoads(projected)
       const zOffset = 0
       const ground = projectGround(projected, zOffset)
+      const wallStarted = performance.now()
+      const walls = wallGeometry(projected.walls)
+      const preservedWalls = audience === 'player' && projected.masks.length && !projected.floorArtwork && excavationFloor(projected)
+        && !projected.walls.some(wall => wall.edgeProfile) ? publicExcavationWalls(projected) : undefined
+      const publicWallRings = preservedWalls ? walls.flatMap(({ wall, polygons }) => preservedWalls.has(wall.id)
+        ? polygons.map(ring => ({ ring, bounds: pointsBounds(ring) })) : []) : []
+      // Keep the atlas paint under the preserved masonry as well. A clipped
+      // strip of the public floor outline can show through along the wall foot.
+      const maskPublicRooms = publicWallRings.length ? projected.masks.map((mask, index) => {
+        const bounds = pointsBounds(mask)
+        return [...(projected.maskPublicRooms?.[index] ?? []), ...publicWallRings.filter(row => intersectsVisualBounds(row.bounds, bounds)).map(row => row.ring)]
+      }) : projected.maskPublicRooms
+      metrics.shadowMs += performance.now() - wallStarted
       // Paint terrain decals in the surface atlas. A quad at four sampled
       // heights can cut through the relief between those corners.
       const decals = projected.props.filter(prop => {
@@ -147,7 +163,7 @@ async function prepare(input: ProjectBundle, options: ObliqueOptions,
       })
       const decalIds = new Set(decals.map(prop => prop.id))
       const base: Projection = {
-        ...projected, gridSizeMm: null, notes: [], regions: [], walls: [],
+        ...projected, maskPublicRooms, gridSizeMm: null, notes: [], regions: [], walls: [],
         props: decals, decorations: [], spritePaintOrder: projected.spritePaintOrder?.filter(id => decalIds.has(id)),
         paths: earthenSteps.size ? projected.paths.map(path => earthenSteps.has(path.id) ? { ...path, stairs: undefined } : path) : projected.paths,
         outputBackground: floorGround ? projected.outputBackground : { mode: 'transparent' },
@@ -165,9 +181,8 @@ async function prepare(input: ProjectBundle, options: ObliqueOptions,
       if (preview) await letBrowserPaint()
       checkCancelled(signal)
       const shadowStarted = performance.now()
-      const walls = wallGeometry(projected.walls)
       const privacy = spatialPrivacyMask(projected, temporaryCanvas)
-      const shadow = await bakeObliqueShadows(projected, ground, walls, temporaryCanvas, privacy, signal, preview ? letBrowserPaint : undefined)
+      const shadow = await bakeObliqueShadows(projected, ground, walls, temporaryCanvas, privacy, signal, preview ? letBrowserPaint : undefined, preservedWalls)
       applyObliqueShadows(texture, shadow)
       atlases.push({ key: texture, projection: base, longEdgePx, shadow })
       metrics.shadowMs += performance.now() - shadowStarted
@@ -178,7 +193,7 @@ async function prepare(input: ProjectBundle, options: ObliqueOptions,
       const surfaces = { mesh, projection: projected, texture, images, privacy, zOffset, blankGround: floorGround, temporaryCanvas, ground, earthenSteps }
       if (first) addMapBase(surfaces)
       addWorldSurfaces(surfaces)
-      addWorldWalls(surfaces, walls)
+      addWorldWalls(surfaces, walls, preservedWalls)
       await addSpatialProps(surfaces, decalIds, signal, preview ? letBrowserPaint : undefined)
       if (projected.masks.length && !floorGround) {
         // Paint the fixed mask into the actual scene. Geometry is already

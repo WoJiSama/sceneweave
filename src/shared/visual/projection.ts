@@ -17,6 +17,7 @@ import { terrainTransitionStrokePolygon } from './transition.js'
 import { planTerrainInlayVisualScope, terrainInlayCarrierRange } from '../terrain-inlay/visual-scope.js'
 import { presentationBounds } from '../appearance/presentation.js'
 import { normalizeLightDirection, projectLight } from './light-geometry.js'
+import { excavationBoundary, excavationFloor } from '../projection/excavation.js'
 
 const copy = <T>(value: T): T => cloneJson(value)
 const bounds = (points: PointMm[]): BoundsMm => ({ x: Math.min(...points.map(p => p.x)), y: Math.min(...points.map(p => p.y)), width: Math.max(...points.map(p => p.x)) - Math.min(...points.map(p => p.x)), height: Math.max(...points.map(p => p.y)) - Math.min(...points.map(p => p.y)) })
@@ -55,8 +56,20 @@ export function projectVisualSystem(scene: SceneDocument, visual: VisualSystem, 
   const floorId = resolvedFloor?.floorId ?? projection.floorId ?? (Object.keys(scene.floors).length === 1 ? Object.keys(scene.floors)[0] : undefined)
   if (floorId === undefined) throw new Error('多楼层视觉投影必须明确选择目标Floor。')
   const output = resolvedFloor ?? resolveFloorOutput(scene, floorId)
+  const excavation = excavationFloor(projection, floorId)
+  const occluders = projectedSightOccluders(projection)
+  const rockFaces = excavation?.finish === 'lit' ? excavationBoundary(excavation, true) : []
   const shown = (value: { floorId: string; layerId: string; visibility: string; enabled?: boolean }) => value.floorId === floorId && value.enabled !== false && !hiddenLayerIds?.has(value.layerId) && (audience === 'gm' || value.visibility === 'public')
   const terrains = new Set(projection.terrain.map(a => a.id)), paths = new Set(projection.paths.map(a => a.id))
+  const finishedSpans = new Map<string, Set<string>>()
+  for (const edge of [...projection.edges, ...projection.spatialReliefEdges ?? []]) {
+    if (edge.kind !== 'cliff' || !edge.naturalFinish) continue
+    const key = segmentKey(...(edge.sourceSpanMm ?? [edge.start, edge.end] as const))
+    const owners = finishedSpans.get(key) ?? new Set<string>()
+    owners.add(edge.sourceAreaId)
+    if (edge.neighborAreaId) owners.add(edge.neighborAreaId)
+    finishedSpans.set(key, owners)
+  }
   const boundaries: ProjectedVisualBoundary[] = []
   for (const boundary of Object.values(visual.boundaries).sort((a, b) => a.id.localeCompare(b.id))) {
     if (!shown(boundary) || boundary.fence && audience === 'player') continue
@@ -64,8 +77,17 @@ export function projectVisualSystem(scene: SceneDocument, visual: VisualSystem, 
     if (binding.kind === 'terrain' && !binding.sides.every(side => terrains.has(side.areaId))) continue
     if (binding.kind === 'path' && !paths.has(binding.pathId)) continue
     const sampled = sampleVisualBoundary(boundary)
+    const terrainAreaIds = binding.kind === 'terrain' ? binding.sides.map(side => side.areaId) : []
+    const replacedCliffSpans: number[] = []
+    if (terrainAreaIds.length && finishedSpans.size) {
+      const { points, closed } = sampled
+      for (let i = 0; i < points.length - Number(!closed); i++) {
+        const owners = finishedSpans.get(segmentKey(points[i], points[(i + 1) % points.length]))
+        if (terrainAreaIds.some(id => owners?.has(id))) replacedCliffSpans.push(i)
+      }
+    }
     boundaries.push({ id: boundary.id, points: copy(sampled.points), samples: copy(sampled.samples), lengthMm: sampled.lengthMm, closed: sampled.closed,
-      terrainAreaIds: binding.kind === 'terrain' ? binding.sides.map(side => side.areaId) : [], ...(binding.kind === 'decoration' ? { decorationOnly: true as const } : {}) })
+      terrainAreaIds, ...(replacedCliffSpans.length ? { replacedCliffSpans } : {}), ...(binding.kind === 'decoration' ? { decorationOnly: true as const } : {}) })
   }
   const boundaryIds = new Set(boundaries.map(b => b.id)), edgeLooks = Object.values(visual.edgeLooks).filter(look => shown(look) && boundaryIds.has(look.boundaryId)).sort((a, b) => a.id.localeCompare(b.id)).map(copy)
   const transitions: ProjectedVisualTransition[] = scene.visual?.version === 3
@@ -168,7 +190,8 @@ export function projectVisualSystem(scene: SceneDocument, visual: VisualSystem, 
       return value ? [copy(value)] : []
     }),
     fogs: Object.values(visual.fogs).filter(shown).sort((a, b) => a.id.localeCompare(b.id)).map(copy), filters,
-    ...projectedSightOccluders(projection),
+    ...occluders,
+    ...(rockFaces.length ? { occluderLines: [...(occluders.occluderLines ?? []), ...rockFaces] } : {}),
     contactRings: projection.props.filter(prop => !prop.waterAppearance && prop.renderLayer !== 'ground' && prop.shadowClass !== 'none').map(propVisualRing),
     suppressedTerrainEdgeIds: projection.edges.filter(edge => replacedSegments.has(segmentKey(edge.start, edge.end)) || projection.inlays?.length && boundaries.some(boundary => decorated.has(boundary.id)
       && boundary.points.some((a, i) => {
