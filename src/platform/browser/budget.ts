@@ -33,12 +33,13 @@ export function observeBudgetDevice(): BudgetDeviceObservation {
     ? 'constrained' : logicalProcessors >= 8 && (reportedMemoryGiB === null || reportedMemoryGiB >= 8) && calibrationMs <= 8 ? 'expanded' : 'standard'
   return observed = Object.freeze({ version: 1, device, logicalProcessors, reportedMemoryGiB, calibrationMs, checksum })
 }
-export function selectBrowserGenerationBudget(input: { widthMm: number; heightMm: number; quality: 'standard' | 'detailed'; surfaceRecipe?: 1; mode?: 'auto' | 'small' | 'standard' | 'expanded' }): TaskBudgetProfile {
+export function selectBrowserGenerationBudget(input: { widthMm: number; heightMm: number; quality: 'standard' | 'detailed'; surfaceRecipe?: 1 | 'canyon'; mode?: 'auto' | 'small' | 'standard' | 'expanded' }): TaskBudgetProfile {
   if (input.mode && input.mode !== 'auto') return taskBudgetProfile(input.mode)
   const device = observeBudgetDevice().device
   const selected = selectTaskBudget({ task: 'generation', widthMm: input.widthMm, heightMm: input.heightMm, quality: input.quality,
     device })
-  if (input.surfaceRecipe === 1 && selected.profileId === 'small') {
+  if (input.surfaceRecipe && selected.profileId === 'small') {
+    if (input.surfaceRecipe === 'canyon' && device === 'constrained') return selected
     if (device === 'constrained') throw new Error('本机自动检测暂不能为此配方选择标准容量。可改用「轻量底图」，或手动选择标准容量或扩展容量。')
     return taskBudgetProfile('standard')
   }

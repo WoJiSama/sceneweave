@@ -2,7 +2,8 @@ import { captureTerrainTaskBudget, terrainSemanticCost, terrainTaskUsage, type T
 import { parseTaskBudgetProfile, type TaskBudgetProfile, type BudgetUsage } from '../budget/task-budget.js'
 import { getLegacyGeneration, getLegacyVisual, legacyTerrainView } from './composition-contracts.js'
 import { z } from 'zod'
-import { surroundingsRequestSchema, surroundingsCurves, captureSurroundingsPreservation, surroundingsEntityHash, surroundingsOutputHash, regenerateSurroundingsScenery, type SurroundingsRequest } from './surroundings.js'
+import { surroundingsRequestSchema, surroundingsCurves, captureSurroundingsPreservation, surroundingsEntityHash, surroundingsOutputHash,
+  isInlandRiverBank, regenerateSurroundingsScenery, type SurroundingsRequest } from './surroundings.js'
 import type { BoundsMm, PointMm, SceneDocument, SurfaceOverlay } from '../model/scene.js'
 import type { VisualBoundary } from '../visual/types.js'
 import { visualBoundarySchema } from '../visual/schema.js'
@@ -10,6 +11,7 @@ import { visualBase } from '../visual/base.js'
 import { sampleVisualBoundary, visualSampleAtDistance } from '../visual/geometry.js'
 import { applyTerrainBoundaryShape } from '../visual/commands.js'
 import { polygonDistance, propFootprint, supportedPolygon, terrainPoints } from '../geometry/geometry.js'
+import { reliefBounds } from '../geometry/terrain-relief.js'
 import { checkTerrainRoute } from '../geometry/terrain-travel.js'
 import { sha256Text } from '../geometry/scatter.js'
 import { cloneJson, canonicalJson, inspectJsonInput } from '../validation/json.js'
@@ -259,6 +261,11 @@ function applyContour(scene: SceneDocument, request: TerrainEditRequest, boundar
   if(!previous||boundary.binding.kind!=='terrain'||previous.binding.kind!=='terrain')fail('仅支持现有地形共享轮廓的有限拖动。')
   if(previous.floorId!==request.floorId)fail('轮廓必须属于本次选择的Floor。')
   if(!same(previous.binding,boundary.binding)||previous.closed!==boundary.closed||!same(previous.segments.map(s=>s.id),boundary.segments.map(s=>s.id)))fail('此操作改变曲线拓扑或绑定；请分步创建新的明确拓扑。')
+  const riverBank = isInlandRiverBank(before, previous)
+  if (riverBank && (!same(previous.segments[0].start, boundary.segments[0].start)
+    || !same(previous.segments.at(-1)!.end, boundary.segments.at(-1)!.end))) {
+    fail('河岸两端连接保留的岸线。请拖动河弯控制点或曲线中间节点。')
+  }
   // A coast brush is an explicit geometry edit of this shared boundary and
   // both real sides. Automatic surroundings regeneration keeps its separate
   // managed-only authorization, including support and derived dependencies.
@@ -273,6 +280,13 @@ function applyContour(scene: SceneDocument, request: TerrainEditRequest, boundar
   assertLocalGeometry(before,scene,request.scopeMm)
   syncMaterializedEdges(before,scene,boundary,request.scopeMm)
   preserveSupport(before,scene,request,previous.binding.sides.map(side=>side.areaId))
+  if (riverBank && request.kind === 'contour' && request.linkMode === 'scenery') {
+    const changed = boundary.segments.flatMap((segment, index) => same(segment, previous.segments[index]) ? []
+      : [segment, previous.segments[index]].flatMap(row => [row.start, row.control1, row.control2, row.end]))
+    if (changed.length) regenerateSurroundingsScenery(scene, before, {
+      floorId: request.floorId, scopeMm: request.scopeMm, seed: hash(boundary.segments), regenerateScenery: true,
+    }, expand(reliefBounds(changed), 3400))
+  }
   if(request.linkMode==='contour')for(const edge of Object.values(getLegacyVisual(scene)?.materializedEdges ?? {}))if(edge.boundaryId===boundary.id&&!same(getLegacyVisual(before)?.materializedEdges[edge.id] ?? null,edge))fail('只改轮廓不能隐式重写物化过渡，请选择相关过渡。')
 }
 function deleteManagedProp(scene:SceneDocument,propId:string):void{

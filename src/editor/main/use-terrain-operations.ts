@@ -13,6 +13,7 @@ import type { TerrainEditClient } from '../../platform/browser/terrain-generatio
 import type { PreparationContext } from '../../shared/ports/runtime'
 import type { CompositionPresetInput } from '../../shared/terrain-generation/composition-presets'
 import type { TerrainEditRequest } from '../../shared/terrain-generation/edit'
+import { CANYON_DETAIL_FINISH, defaultTerrainAlgorithmVersion, INLAND_TERRAIN_VERSION } from '../../shared/terrain-generation/recipe-capabilities'
 import { captureJson } from '../../shared/validation/json'
 import type { BaseMapGenerationSettingsValue } from './BaseMapGenerationSettings'
 import type { PreparedCatalogEntryV1 } from './catalog'
@@ -89,23 +90,29 @@ export function useTerrainOperations({ workspace, runtime, sourceKey, onReleaseG
       const preset = connection.preset ?? 'default'
       const versions = baseMapPresetVersions[preset]
       const lightweight = preset === 'lightweight', highland = preset === 'highland'
+      const terrainAlgorithmVersion = owned.kind === 'terrain' ? versions.terrainAlgorithmVersion ?? defaultTerrainAlgorithmVersion(owned.input.kind) : undefined
+      const finish = owned.kind === 'terrain' && terrainAlgorithmVersion === INLAND_TERRAIN_VERSION && owned.input.kind === 'river'
+        ? CANYON_DETAIL_FINISH : undefined
       const blankOptions = { title: '程序底图候选', widthMm: input.widthMm, heightMm: input.heightMm, preset: 'narrative' as const, gridVisible: false, sceneId }
       const coastalAscent = preset === 'default' && owned.kind === 'terrain' && (owned.input.kind === 'island' || owned.input.kind === 'coast')
+      const quality = connection.quality ?? 'standard'
+      const profile = selectBrowserGenerationBudget({ widthMm: input.widthMm, heightMm: input.heightMm, quality,
+        surfaceRecipe: finish ? 'canyon' : lightweight ? undefined : 1, mode: connection.budgetMode })
       const basePromise = !lightweight
-        ? import('../../platform/browser/content/shore-blank').then(({ createShoreBlankProject, createCoastalAscentBlankProject }) => coastalAscent
+        ? import('../../platform/browser/content/shore-blank').then(({ createShoreBlankProject, createCoastalAscentBlankProject, createInlandBlankProject }) => coastalAscent
           ? createCoastalAscentBlankProject(palette, blankOptions, lease.signal)
-          : createShoreBlankProject(palette, blankOptions, lease.signal, highland || preset === 'surface-rules', highland))
+          : terrainAlgorithmVersion === INLAND_TERRAIN_VERSION ? createInlandBlankProject(blankOptions, lease.signal, finish, profile.profileId === 'small')
+            : createShoreBlankProject(palette, blankOptions, lease.signal, highland || preset === 'surface-rules', highland))
         : import('../../platform/browser/content/refined-blank').then(({ createRefinedBlankProject }) => createRefinedBlankProject(palette, blankOptions, lease.signal))
-      const [base, { prepareBaseMapRequestV3, defaultTerrainAlgorithmVersion }, { createBaseMapGenerationClient }] = await Promise.all([
+      const [base, { prepareBaseMapRequestV3 }, { createBaseMapGenerationClient }] = await Promise.all([
         basePromise, import('../../shared/terrain-generation/base-map-v3'), import('../../platform/browser/terrain-generation/base-map-client'),
       ])
       lease.assertCurrent()
-      const quality = connection.quality ?? 'standard'
-      const profile = selectBrowserGenerationBudget({ widthMm: input.widthMm, heightMm: input.heightMm, quality, ...(!lightweight ? { surfaceRecipe: 1 as const } : {}), mode: connection.budgetMode })
       const { ocean: wantsOcean, ...terrainInput } = owned.input as TerrainGenerationRequest
       const normalized = owned.kind === 'terrain'
         ? { kind: 'terrain' as const, input: {
-          ...terrainInput, sceneId, algorithmVersion: versions.terrainAlgorithmVersion ?? defaultTerrainAlgorithmVersion(terrainInput.kind),
+          ...terrainInput, sceneId, algorithmVersion: terrainAlgorithmVersion,
+          ...(finish && { finish }),
           budgetProfileId: profile.profileId, quality,
         } }
         : { kind: 'composition' as const, input: {

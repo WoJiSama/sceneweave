@@ -23,6 +23,8 @@ import { inspectSurfaceRuleChanges, isSurfaceRuleCommand } from '../../shared/su
 import type { AssetImportRequest } from '../../application/workspace/asset-batch'
 import type { AssetBatchReview } from './AssetBatchImportForm'
 import { getLegacyGeneration } from '../../shared/terrain-generation/composition-contracts.js'
+import { INLAND_TERRAIN_VERSION, isCoastalAscentVersion, isTerrainGenerationSize } from '../../shared/terrain-generation/recipe-capabilities'
+import { offsetTerrainGuide, riverGuideFromCorners, TERRAIN_RIVER_GUIDE, type TerrainGuide } from '../../shared/terrain-generation/terrain-guide'
 import type { InteriorGenerationUiRequest } from './InteriorGenerationPanel'
 import type { ForestGenerationUiRequest } from './ForestGenerationPanel'
 import type { VolcanoGenerationUiRequest } from './VolcanoGenerationPanel'
@@ -94,7 +96,7 @@ import { resolvePartitionOutput } from '../../shared/geometry/partitions'
 import { outdoorEntityKind } from './outdoor-entity-kind'
 import { inspectAttachmentChanges } from '../../shared/attachments/review'
 import { inspectVisualChanges, isVisualCommand } from '../../shared/visual/commands'
-import type { TerrainGenerationRequest } from './TerrainGenerationPanel'
+import type { TerrainGenerationRequest, TerrainGuideTool } from './TerrainGenerationPanel'
 import type { CanvasTerrainBrush } from '../native-canvas/AssetCanvas'
 import type { TerrainEditRequest } from '../../shared/terrain-generation/edit'
 import type { GenerationExecutionSettingsValue } from './GenerationExecutionSettings'
@@ -140,7 +142,7 @@ import SceneBoundsPanel from './SceneBoundsPanel'
 import { assertMaterialTargets, surfaceMaterialCommands } from './surface-material'
 import { WorkspacePresentationContext } from '../workspace/WorkspacePresentation'
 import { reviewBuildingPrivacy, type BuildingPrivacyRequest, type BuildingPrivacyReview } from './building-privacy-review'
-import { formatDistanceMm, type BuildingSketch, type CanvasWorldTool } from '../native-canvas/building-session'
+import { formatDistanceMm, rectangleFromPoints, rectanglePoints, type BuildingSketch, type CanvasWorldTool } from '../native-canvas/building-session'
 import { NumberInput } from '../native-canvas/controls'
 import LayerSelectionNotice from './LayerSelectionNotice'
 import { domainProject, hiddenEntities, scopedHiddenEntities, hitTestLayers, selectInBoundsLayers, selectionGeometryLayers, summarizeSelectionLayers, inheritSelectionGeometryForProject } from '../native-canvas/layer-view'
@@ -582,15 +584,22 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const [generationSettingsOpen, setGenerationSettingsOpen] = useState(false)
   const [generationBounds, setGenerationBounds] = useState<BoundsMm | null>(null)
   const [generationPick, setGenerationPick] = useState<{ first?: PointMm; cursor?: PointMm } | null>(null)
+  const [terrainGuide, setTerrainGuide] = useState<TerrainGuide>()
+  const [terrainGuidePick, setTerrainGuidePick] = useState<{ mode: TerrainGuideTool; points: PointMm[]; cursor: PointMm | null }>()
   const generationFloor = completeProject?.document.mapMode === 'scene' ? completeProject.document.floors[activeFloorId] : undefined
   const generationTask = generationTasks.find(task => task.id === generationTab)!
-  const generationSize = generationFloor && generationTab !== 'regional' && generationTab !== 'reference' ? generationBounds ?? {
-    ...generationFloor.boundsMm,
-    width: Math.min(generationFloor.boundsMm.width, generationTask.size[0]),
-    height: Math.min(generationFloor.boundsMm.height, generationTask.size[1]),
-  } : undefined
+  const generationSize = generationFloor && generationTab !== 'regional' && generationTab !== 'reference'
+    ? generationBounds ?? (generationTab === 'natural' && emptyDrawingFloor && isTerrainGenerationSize(generationFloor.boundsMm)
+      ? generationFloor.boundsMm : {
+        ...generationFloor.boundsMm,
+        width: Math.min(generationFloor.boundsMm.width, generationTask.size[0]),
+        height: Math.min(generationFloor.boundsMm.height, generationTask.size[1]),
+      }) : undefined
   const beginCanvasDrawing = () => { setMessage(null); setGenerationDialogOpen(false); enterCanvas() }
-  useEffect(() => { setGenerationBounds(null); setGenerationPick(null); setGenerationDialogOpen(false) }, [completeProject?.document.sceneId, activeFloorId])
+  useEffect(() => {
+    setGenerationBounds(null); setGenerationPick(null); setTerrainGuide(undefined); setTerrainGuidePick(undefined); setGenerationDialogOpen(false)
+  }, [completeProject?.document.sceneId, activeFloorId])
+  const guideInScope = generationSize && terrainGuide ? offsetTerrainGuide(terrainGuide, { x: -generationSize.x, y: -generationSize.y }) : undefined
   const canvasGenerationTarget = (width: number, height: number): CanvasGenerationTarget | undefined => generationFloor ? {
     floorId: activeFloorId, layerId: currentLayerId, boundsMm: {
       x: generationSize?.x ?? generationFloor.boundsMm.x, y: generationSize?.y ?? generationFloor.boundsMm.y, width, height,
@@ -2521,7 +2530,54 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     },
     onCancel: () => { setGenerationPick(null); setGenerationDialogOpen(true) },
   } : null
-  const canvasWorldTool = generationScopeTool ?? extensionTool ?? templateWorldTool ?? sculptWorldTool ?? elevationWorldTool ?? openingWorldTool ?? lightPlacementTool ?? terrainEditCanvas?.scopeTool ?? sightWorldTool ?? pipePortWorldTool ?? clearingTool ?? sightViewTool ?? (automaticRoad && audience === 'gm' ? automaticRoad.pending ? null : automaticRoad.canvas : outdoorSketch && audience === 'gm' ? {
+  const endTerrainGuidePick = () => { setTerrainGuidePick(undefined); setMessage(null); setGenerationDialogOpen(true) }
+  const terrainGuideTool: CanvasWorldTool | null = terrainGuidePick && generationSize && completeProject && audience === 'gm' ? {
+    kind: terrainGuidePick.mode === 'river-line' ? 'polyline' : 'rectangle',
+    points: terrainGuidePick.points, cursor: terrainGuidePick.cursor,
+    label: { 'river-frame': '河道长方形 · 点选对角', 'river-line': '河道走向 · 沿上游到下游取点 · Enter 完成',
+      'woodland-frame': '林地范围 · 点选对角' }[terrainGuidePick.mode],
+    snapMm: completeProject.document.units.snapMm,
+    onMove: cursor => setTerrainGuidePick(current => current && { ...current, cursor }),
+    onClearCursor: () => setTerrainGuidePick(current => current && { ...current, cursor: null }),
+    onPoint: point => {
+      const { x, y, width, height } = generationSize
+      if (point.x < x || point.y < y || point.x > x + width || point.y > y + height) {
+        setMessage('请在当前生成范围内取点。')
+        return
+      }
+      const { mode, points } = terrainGuidePick, first = points[0]
+      if (mode === 'river-line' || !first) {
+        if (points.some(previous => previous.x === point.x && previous.y === point.y)) return
+        if (points.length >= TERRAIN_RIVER_GUIDE.maxPoints) { setMessage('河道走向已到 24 点，按 Enter 完成。'); return }
+        setTerrainGuidePick({ mode, points: [...points, point], cursor: null })
+        return
+      }
+      try {
+        if (mode === 'river-frame') {
+          const river = riverGuideFromCorners(first, point)
+          setTerrainGuide(guide => ({ ...guide, river }))
+        } else {
+          const bounds = rectangleFromPoints(first, point)
+          if (bounds.width < 1000 || bounds.height < 1000) throw new Error('林地长方形的宽和高至少一米。')
+          const woodland = { boundaryMm: rectanglePoints(bounds) }
+          setTerrainGuide(guide => ({ ...guide, woodland }))
+        }
+        endTerrainGuidePick()
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : String(error))
+      }
+    },
+    onFinish: terrainGuidePick.mode === 'river-line' ? () => {
+      if (terrainGuidePick.points.length < 2) { setMessage('先沿上游到下游点选至少两个不同的点。'); return }
+      setTerrainGuide(guide => ({ ...guide, river: {
+        ...(guide?.river?.widthMm === undefined ? {} : { widthMm: guide.river.widthMm }),
+        centerlineMm: terrainGuidePick.points,
+      } }))
+      endTerrainGuidePick()
+    } : undefined,
+    onCancel: endTerrainGuidePick,
+  } : null
+  const canvasWorldTool = terrainGuideTool ?? generationScopeTool ?? extensionTool ?? templateWorldTool ?? sculptWorldTool ?? elevationWorldTool ?? openingWorldTool ?? lightPlacementTool ?? terrainEditCanvas?.scopeTool ?? sightWorldTool ?? pipePortWorldTool ?? clearingTool ?? sightViewTool ?? (automaticRoad && audience === 'gm' ? automaticRoad.pending ? null : automaticRoad.canvas : outdoorSketch && audience === 'gm' ? {
     kind: outdoorSketch.kind, points: outdoorSketch.points, cursor: outdoorSketch.cursor,
     road: outdoorSketch.purpose === 'path' ? roadSettings ?? undefined : undefined,
     roadStroke: outdoorSketch.roadStroke && roadStrokeSettings ? { settings: roadStrokeSettings, onEnd: (points: PointMm[], drawnSupports: SurfaceRef[]) => {
@@ -2830,6 +2886,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const chooseGeneration = (task: GenerationTask) => {
     if (task !== generationTab) setGenerationBounds(null)
     setGenerationPick(null)
+    setTerrainGuidePick(undefined)
     setGenerationTab(task); setGenerationDialogOpen(true)
   }
   const closeGenerationSettings = () => {
@@ -2889,7 +2946,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const localGenerationTools = <>{audience === 'gm' && completeProject && completeProject.document.mapMode === 'scene' && <LocalGenerationPanel key={`local-${completeProject.document.sceneId}-${completeProject.document.revision}-${localGenerationReset}`} document={completeProject.document} busy={localGenerationBusy || busy} disabled={catalogBusy || !!generationTransitionReason('local')} dirty={localGenerationDraft} error={localGenerationError} candidate={localGenerationPreview} onChange={changeLocalGeneration} onPreview={previewLocalGeneration} onAdopt={adoptLocalGeneration} onCancel={cancelLocalGeneration}/>}</>
   const generationTools = <section aria-label="生成地图">
     <TaskPicker label="生成场景类型" value={generationTab} onChange={chooseGeneration} choices={generationTasks}/>
-    {generationSummary.hasDraft && !generationDialogOpen && !generationPick && <button className="secondary asset-wide workspace-generation-resume" onClick={resumeDraft}>继续填写生成设置</button>}
+    {generationSummary.hasDraft && !generationDialogOpen && !generationPick && !terrainGuidePick && <button className="secondary asset-wide workspace-generation-resume" onClick={resumeDraft}>继续填写生成设置</button>}
     <details className="workspace-advanced workspace-generation-settings" onToggle={event => setGenerationSettingsOpen(event.currentTarget.open)}><summary>生成设置 · 配方、执行位置与细节</summary>
       <DeferredPanel open={generationSettingsOpen} name="生成设置"><GenerationExecutionSettings value={domainSettings} disabled={editDisabled} onChange={value => { for (const domain of GENERATION_DOMAINS) cancelDomain(domain, false); setDomainSettings(value) }}/><BaseMapGenerationSettings value={baseMapSettings} disabled={editDisabled} onChange={setBaseMapSettings}/></DeferredPanel>
     </details>
@@ -2932,20 +2989,37 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     <div className="workspace-task-section" hidden={generationTab !== 'mixed'}><DeferredPanel open={generationFormOpen && generationTab === 'mixed'} name="林中建筑生成"><MixedGenerationPanel canvasSize={generationSize} key={`mixed-${mixedReset}`} busy={mixedBusy || busy} disabled={audience !== 'gm' || aiCritical || !!generationTransitionReason('mixed')} dirty={mixedDraft} error={mixedError} candidate={mixedPreview} aiConnection={parameterAiConnection} onRunForestLoop={runForestCandidateLoop} onChange={changeMixed} onGenerate={generateMixed} onAdopt={adoptMixed} onCancel={() => cancelMixed(true, true)}/></DeferredPanel></div>
     <div className="workspace-task-section" hidden={generationTab !== 'natural'}>
       <DeferredPanel open={generationFormOpen && generationTab === 'natural'} name="自然地形生成">
-        <TerrainGenerationPanel canvasSize={generationSize} busy={terrainBusy || busy || aiCritical} error={terrainError}
+        <TerrainGenerationPanel canvasSize={generationSize} guide={guideInScope} busy={terrainBusy || busy || aiCritical} error={terrainError}
+          onDrawGuide={generationSize && (baseMapSettings.preset ?? 'default') === 'default' ? mode => {
+            if (!guard()) return
+            setTerrainGuidePick({ mode, points: [], cursor: null })
+            beginCanvasDrawing()
+          } : undefined}
+          onClearGuide={kind => {
+            cancelTerrain()
+            setTerrainGuide(guide => {
+              if (!guide) return undefined
+              const kept = { ...guide }
+              delete kept[kind]
+              return Object.keys(kept).length ? kept : undefined
+            })
+          }}
           disabled={!terrainPreview && !terrainBusy && !!workspaceTransitionReason(transient())} disabledReason={workspaceTransitionReason(transient()) ?? undefined}
           candidate={terrainPreview && !terrainPreview.composition ? {
             id: terrainPreview.project.document.sceneId, name: terrainPreview.project.document.title, ...terrainPreview.input,
             ocean: !!terrainPreview.ocean, oceanReport: terrainPreview.ocean,
+            ...('edgeFinish' in terrainPreview.input ? { edgeFinish: terrainPreview.input.edgeFinish } : {}),
             terrainCount: Object.keys(terrainPreview.project.document.terrainAreas).length,
             propCount: Object.keys(terrainPreview.project.document.props).length,
             connectionCount: Object.keys(terrainPreview.project.document.terrainConnections).length,
             budgetProfile: terrainPreview.baseMap?.budgetProfile,
             cost: { ...terrainPreview.cost, items: Object.entries(terrainPreview.cost.items).filter(([, value]) => value > 0).map(([label, value]) => ({ label, value })) },
             checks: [
-              terrainPreview.input.algorithmVersion === 10 || terrainPreview.input.algorithmVersion === 11 || terrainPreview.input.algorithmVersion === 12 || terrainPreview.input.algorithmVersion === 13
+              isCoastalAscentVersion(terrainPreview.input.algorithmVersion)
                 ? { label: '山脚到峰顶的完整通路', status: 'passed', detail: '已检查两段石阶、落脚处和贯通的 1.1 米净宽。' }
-                : { label: '活动空地与合法登高连接', status: 'passed', detail: '登高连接净宽 1.5 米；完整支撑与几何已检查。' },
+                : terrainPreview.input.algorithmVersion === INLAND_TERRAIN_VERSION
+                  ? { label: '活动空地与地形承托', status: 'passed', detail: '已检查完整地形和活动范围内的实际承托。' }
+                  : { label: '活动空地与合法登高连接', status: 'passed', detail: '登高连接净宽 1.5 米；完整支撑与几何已检查。' },
               ...(terrainPreview.result.route ? [{ label: '指定路线与完整转角净宽', status: 'passed' as const, detail: `净宽 ${terrainPreview.result.route.widthMm / 1000} 米；${terrainPreview.result.route.pointsMm.length - 1} 段道路已检查。` }] : []),
             ],
           } : null} onGenerate={generateTerrain} onAdopt={adoptTerrain} onCancel={cancelTerrain} onExport={exportTerrain}/>
@@ -3272,6 +3346,11 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
           {generationPick && <div className="workspace-generation-bar">
             <span role="status">{generationPick.first ? '再点一下范围的对角。' : '点选生成范围的第一个角，再点对角。'}</span>
             <button type="button" className="secondary" onClick={generationScopeTool?.onCancel}>返回生成设置</button>
+          </div>}
+          {terrainGuideTool && terrainGuidePick && <div className="workspace-generation-bar">
+            <span role="status">{terrainGuideTool.label}</span>
+            {terrainGuideTool.onFinish && <button type="button" className="primary" disabled={terrainGuidePick.points.length < 2} onClick={terrainGuideTool.onFinish}>使用河道走向</button>}
+            <button type="button" className="secondary" onClick={terrainGuideTool.onCancel}>返回生成设置</button>
           </div>}
           {completeProject && audience === 'gm' && <LayerSelectionNotice scene={completeProject.document} currentLayerId={currentLayerId} hiddenLayerIds={hiddenLayerIds} soloLayerId={soloLayerId} currentOnly={currentOnly} disabled={editDisabled}
             onOpenLayers={openLayers} onShow={id => changeSelectionView(() => setHiddenLayerIds(current => { const next = new Set(current); next.delete(id); return next }))} onExitSolo={() => changeSelectionView(() => setSoloLayerId(null))} onAllLayers={() => changeSelectionView(() => setCurrentOnly(false))}/>}

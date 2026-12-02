@@ -3,16 +3,23 @@ import { WorkspaceReview } from '../workspace/WorkspacePresentation'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Check, ChevronRight, Download, Mountain, RefreshCw, Waves, X } from 'lucide-react'
 import { TERRAIN_FIXED_SEEDS, type TerrainGenerationInput } from '../../shared/terrain-generation/generate'
+import { isTerrainGenerationSize } from '../../shared/terrain-generation/recipe-capabilities'
+import { TERRAIN_BRIDGE_ROUTE_HELP } from '../../shared/terrain-generation/route-failure'
+import { terrainGuideFits, terrainGuideSchema, terrainRiverGuideFollowsFlow, type TerrainGuide } from '../../shared/terrain-generation/terrain-guide'
+import { canonicalJson } from '../../shared/validation/json'
 import './terrain-generation.css'
 import { TaskBudgetProfileSchema, type TaskBudgetProfile } from '../../shared/budget/task-budget'
+import { NATURAL_EDGE_PRESETS, type NaturalEdgeStyleInput } from '../../shared/visual/natural-edge-finish'
+import { readPersonalEdgePresets } from './natural-edge-presets'
 
 export type TerrainGenerationKind = 'island' | 'coast' | 'river' | 'lake' | 'forest' | 'hill' | 'mixed'
-export type TerrainGenerationRequest = Pick<TerrainGenerationInput, 'seed' | 'kind' | 'widthMm' | 'heightMm' | 'route'> & { ocean?: boolean }
+export type TerrainGenerationRequest = Pick<TerrainGenerationInput, 'seed' | 'kind' | 'widthMm' | 'heightMm' | 'route'> & { ocean?: boolean; edgeFinish?: NaturalEdgeStyleInput; guide?: TerrainGuide }
+export type TerrainGuideTool = 'river-frame' | 'river-line' | 'woodland-frame'
 export const TERRAIN_GENERATION_REVIEW_SEEDS = TERRAIN_FIXED_SEEDS
 const KIND_OPTIONS: readonly { value: TerrainGenerationKind; label: string; detail: string }[] = [
   { value: 'island', label: '岩岛', detail: '离岸礁石 · 环山旧道' },
   { value: 'coast', label: '海岸', detail: '岬角 · 潮湾 · 登高石阶' },
-  { value: 'river', label: '河谷', detail: '河道 · 浅滩 · 两岸地面' },
+  { value: 'river', label: '河谷', detail: '曲流 · 高崖 · 跨河' },
   { value: 'lake', label: '内湖', detail: '湖岸 · 高地 · 静水边界' },
   { value: 'forest', label: '森林', detail: '林缘 · 林间空地 · 丘台' },
   { value: 'hill', label: '丘陵', detail: '缓坡 · 高差 · 坡顶活动区' },
@@ -52,6 +59,9 @@ export interface TerrainGenerationPanelProps {
   disabled?: boolean
   disabledReason?: string
   canvasSize?: SizeMm
+  guide?: TerrainGuide
+  onDrawGuide?: (tool: TerrainGuideTool) => void
+  onClearGuide?: (kind: keyof TerrainGuide) => void
 }
 
 const checkLabels = { passed: '已满足', failed: '需要调整', unchecked: '尚未检查' } as const
@@ -68,9 +78,9 @@ const aborted = (failure: unknown) => failure instanceof Error && failure.name =
 
 /** A presentation-only panel. The host owns candidates, resources, adoption and saving. */
 export default function TerrainGenerationPanel({
-  busy, error, candidate, onGenerate, onAdopt, onCancel, onExport, disabled = false, disabledReason, canvasSize,
+  busy, error, candidate, onGenerate, onAdopt, onCancel, onExport, disabled = false, disabledReason, canvasSize, guide, onDrawGuide, onClearGuide,
 }: TerrainGenerationPanelProps) {
-  const headingId = useId(), seedHintId = useId(), settingsHintId = useId()
+  const headingId = useId(), seedHintId = useId(), settingsHintId = useId(), crossingHintId = useId()
   const [kind, setKind] = useState<TerrainGenerationRequest['kind']>('island')
   const [seed, setSeed] = useState<string>(TERRAIN_GENERATION_REVIEW_SEEDS[0])
   const [size, setSize] = useState<string>(SIZE_OPTIONS[0].value)
@@ -78,6 +88,10 @@ export default function TerrainGenerationPanel({
   const [customHeightMm, setCustomHeightMm] = useState(18000)
   const [routeEnabled, setRouteEnabled] = useState(false)
   const [ocean, setOcean] = useState(false)
+  const [edgePreset, setEdgePreset] = useState('')
+  const personal = readPersonalEdgePresets()
+  const edgeFinish = Object.hasOwn(NATURAL_EDGE_PRESETS, edgePreset) ? edgePreset as keyof typeof NATURAL_EDGE_PRESETS
+    : personal.find(row => row.id === edgePreset)?.style
   const [route, setRoute] = useState<NonNullable<TerrainGenerationInput['route']>>({ from: { x: 3000, y: 13500 }, to: { x: 21000, y: 13500 }, widthMm: 1000, crossing: 'ford' })
   const [pending, setPending] = useState<'generate' | 'adopt' | 'export' | null>(null)
   const [localError, setLocalError] = useState<string | null>(null)
@@ -93,9 +107,16 @@ export default function TerrainGenerationPanel({
   const selectedSize = SIZE_OPTIONS.find(option => option.value === size)
   const widthMm = canvasSize?.width ?? (size === 'custom' ? customWidthMm : selectedSize?.widthMm ?? 0)
   const heightMm = canvasSize?.height ?? (size === 'custom' ? customHeightMm : selectedSize?.heightMm ?? 0)
-  const validSize = Number.isSafeInteger(widthMm) && widthMm >= 24000 && widthMm <= 120000
-    && Number.isSafeInteger(heightMm) && heightMm >= 18000 && heightMm <= 90000
-    && widthMm / heightMm >= 1 && widthMm / heightMm <= 1.8
+  const validSize = isTerrainGenerationSize({ width: widthMm, height: heightMm })
+  const riverGuide = kind === 'river' && onDrawGuide ? guide?.river : undefined
+  const woodlandGuide = (kind === 'river' || kind === 'forest') && onDrawGuide ? guide?.woodland : undefined
+  const activeGuide = riverGuide || woodlandGuide ? {
+    ...(riverGuide ? { river: riverGuide } : {}), ...(woodlandGuide ? { woodland: woodlandGuide } : {}),
+  } : undefined
+  const guideFits = !activeGuide || terrainGuideFits(activeGuide, { width: widthMm, height: heightMm })
+  const guideFollowsFlow = !riverGuide || terrainRiverGuideFollowsFlow(riverGuide.centerlineMm, { width: widthMm, height: heightMm })
+  const validGuideShape = !activeGuide || terrainGuideSchema.safeParse(activeGuide).success
+  const validGuide = guideFits && guideFollowsFlow && validGuideShape
   const supportsRoute = kind !== 'island' && kind !== 'coast'
   const activeOcean = !supportsRoute && ocean
   const activeRoute = supportsRoute && routeEnabled ? route : undefined
@@ -105,6 +126,8 @@ export default function TerrainGenerationPanel({
   const selectedIndex = TERRAIN_GENERATION_REVIEW_SEEDS.findIndex(value => value === cleanSeed)
   const candidateMatches = candidate !== null && candidate.seed === cleanSeed && candidate.kind === kind
     && candidate.widthMm === widthMm && candidate.heightMm === heightMm && JSON.stringify(candidate.route) === JSON.stringify(activeRoute) && !!candidate.ocean === activeOcean
+    && JSON.stringify(candidate.edgeFinish) === JSON.stringify(edgeFinish)
+    && canonicalJson(candidate.guide ?? null) === canonicalJson(activeGuide ?? null)
   const registered = TaskBudgetProfileSchema.safeParse(candidate?.budgetProfile)
   const requestedLimit = candidate?.cost.limit ?? 256
   const costLimit = registered.success && requestedLimit === registered.data.semanticTargets ? requestedLimit
@@ -130,9 +153,10 @@ export default function TerrainGenerationPanel({
     }
   }
   const generate = (nextSeed = cleanSeed) => {
-    if (!nextSeed.trim() || nextSeed.trim().length > 128 || !validSize || !validRoute) return
+    if (!nextSeed.trim() || nextSeed.trim().length > 128 || !validSize || !validRoute || !validGuide) return
     setSeed(nextSeed.trim())
-    void run('generate', () => onGenerate({ seed: nextSeed.trim(), kind, widthMm, heightMm, ...(activeOcean ? { ocean: true } : {}), ...(activeRoute ? { route: structuredClone(activeRoute) } : {}) }))
+    void run('generate', () => onGenerate({ seed: nextSeed.trim(), kind, widthMm, heightMm, ...(activeOcean ? { ocean: true } : {}), ...(activeRoute ? { route: structuredClone(activeRoute) } : {}),
+      ...(edgeFinish ? { edgeFinish } : {}), ...(activeGuide ? { guide: activeGuide } : {}) }))
   }
   const cancel = () => {
     if (pending === 'adopt' || pending === 'export') return
@@ -165,6 +189,22 @@ export default function TerrainGenerationPanel({
             <span>{option.label}<small>{option.detail}</small></span>
           </button>)}
         </div>
+        {onDrawGuide && (kind === 'river' || kind === 'forest') && <div role="group" aria-label="地形构图草图">
+          {kind === 'river' && <div className="workspace-form-actions">
+            <button type="button" className="secondary" disabled={!validSize} onClick={() => onDrawGuide('river-frame')}>在画布框出河道</button>
+            <button type="button" className="secondary" disabled={!validSize} onClick={() => onDrawGuide('river-line')}>在画布画河道走向</button>
+            {riverGuide && <button type="button" className="secondary" onClick={() => onClearGuide?.('river')}>清除河道草图</button>}
+          </div>}
+          <div className="workspace-form-actions">
+            <button type="button" className="secondary" disabled={!validSize} onClick={() => onDrawGuide('woodland-frame')}>在画布圈出林地</button>
+            {woodlandGuide && <button type="button" className="secondary" onClick={() => onClearGuide?.('woodland')}>清除林地草图</button>}
+          </div>
+          {riverGuide && <small>河道草图 {riverGuide.centerlineMm.length} 个点{riverGuide.widthMm ? `，参考宽 ${riverGuide.widthMm / 1000} 米` : ''}。</small>}
+          {woodlandGuide && <small>已圈出林地生长范围。</small>}
+          {!guideFits && <p className="terrain-generation-notice" role="status">草图超出生成范围，请重画草图或调整生成范围。</p>}
+          {guideFits && !guideFollowsFlow && <p className="terrain-generation-notice" role="status">沿主要流向从上游到下游取点，起终点至少跨过该方向画布长度的 15%。</p>}
+          {guideFits && guideFollowsFlow && !validGuideShape && <p className="terrain-generation-notice" role="status">草图发生重叠或交叉，请重新取点。</p>}
+        </div>}
         {!canvasSize && <>
         <label className="terrain-generation-size">画布尺寸
           <select aria-label="地形画布尺寸" value={size} onChange={event => {
@@ -192,17 +232,30 @@ export default function TerrainGenerationPanel({
             <small>输入整数毫米坐标。先寻找可行路线，再检查道路转角和完整净宽；找不到时保留当前工程。</small>
             {(['from', 'to'] as const).map(endpoint => <div className="terrain-route-point" key={endpoint}><span>{endpoint === 'from' ? '起点' : '终点'}</span>{(['x', 'y'] as const).map(axis => <label key={axis}>{axis.toUpperCase()}<input type="number" step="100" min="0" max={axis === 'x' ? widthMm : heightMm} aria-label={`路线${endpoint === 'from' ? '起点' : '终点'}${axis.toUpperCase()}`} value={route[endpoint][axis]} onChange={event => setRoute(value => ({ ...value, [endpoint]: { ...value[endpoint], [axis]: Number(event.target.value) } }))}/></label>)}</div>)}
             <label>通行净宽（毫米）<input type="number" step="100" min="400" max="3000" aria-label="路线净宽" value={route.widthMm} onChange={event => setRoute(value => ({ ...value, widthMm: Number(event.target.value) }))}/></label>
-            <label>渡水方式<select aria-label="路线渡水方式" value={route.crossing} onChange={event => setRoute(value => ({ ...value, crossing: event.target.value as typeof route.crossing }))}><option value="ground">只走地面</option><option value="ford">允许真实浅滩</option><option value="bridge">需要桥梁（当前未支持）</option></select></label>
+            <label>渡水方式<select aria-label="路线渡水方式" aria-describedby={crossingHintId} value={route.crossing} onChange={event => {
+              const crossing = event.target.value
+              if (crossing === 'ground' || crossing === 'ford') setRoute(value => ({ ...value, crossing }))
+            }}>
+              <option value="ground">只走地面</option>
+              <option value="ford">允许真实浅滩</option>
+              <option value="bridge" disabled>需要桥梁（采用地形后另建）</option>
+            </select></label>
+            <small id={crossingHintId}>{TERRAIN_BRIDGE_ROUTE_HELP}</small>
             {!validRoute && <p className="terrain-generation-notice">请填写范围内的不同整数端点和400–3000毫米净宽。</p>}
           </>}
         </div>}
+        <label>地形边缘大样<select aria-label="地形边缘大样" value={edgePreset} onChange={event => setEdgePreset(event.target.value)}>
+          <option value="">沿用地貌默认</option>
+          {Object.entries(NATURAL_EDGE_PRESETS).filter(([id]) => id !== 'waterfall').map(([id, row]) => <option key={id} value={id}>{row.label}</option>)}
+          {personal.filter(row => row.style.form !== 'waterfall').map(row => <option key={row.id} value={row.id}>我的 · {row.name}</option>)}
+        </select></label>
         <label className="terrain-generation-seed">构图方案
           <input aria-label="地形方案种子" aria-describedby={seedHintId} autoComplete="off" spellCheck={false} value={seed} maxLength={128}
             onChange={event => { setSeed(event.target.value); setLocalError(null) }}/>
         </label>
         <small id={seedHintId} className="terrain-generation-hint">更换方案内容可尝试另一种构图。</small>
         <details className="terrain-generation-series"><summary>技术详情 · 构图重现</summary><p>相同素材和设置下，使用同一种子可重现构图。构图方案输入的内容就是生成种子。</p></details>
-        <button className="primary terrain-generation-submit" type="submit" disabled={!validSeed || !validSize || !validRoute} aria-label="生成地形预览">
+        <button className="primary terrain-generation-submit" type="submit" disabled={!validSeed || !validSize || !validRoute || !validGuide} aria-label="生成地形预览">
           <RefreshCw size={14} aria-hidden="true"/>生成预览
         </button>
       </fieldset>
@@ -213,10 +266,10 @@ export default function TerrainGenerationPanel({
       <p>逐份生成并查看构图，可导出当前方案后继续比较。</p>
       <div className="terrain-generation-seeds" role="group" aria-label="五份固定地形方案">
         {TERRAIN_GENERATION_REVIEW_SEEDS.map((value, index) => <button key={value} type="button" aria-label={`生成第 ${index + 1} 份固定地形方案`}
-          aria-pressed={cleanSeed === value} disabled={disabled || occupied || !validSize || !validRoute} onClick={() => generate(value)}>{index + 1}</button>)}
+          aria-pressed={cleanSeed === value} disabled={disabled || occupied || !validSize || !validRoute || !validGuide} onClick={() => generate(value)}>{index + 1}</button>)}
       </div>
       {selectedIndex >= 0 && selectedIndex < TERRAIN_GENERATION_REVIEW_SEEDS.length - 1 && <button className="secondary terrain-generation-next" type="button"
-        disabled={disabled || occupied || !validSize || !validRoute} aria-label={`生成下一份固定地形方案 ${selectedIndex + 2}`} onClick={() => generate(TERRAIN_GENERATION_REVIEW_SEEDS[selectedIndex + 1])}>
+        disabled={disabled || occupied || !validSize || !validRoute || !validGuide} aria-label={`生成下一份固定地形方案 ${selectedIndex + 2}`} onClick={() => generate(TERRAIN_GENERATION_REVIEW_SEEDS[selectedIndex + 1])}>
         查看下一份<ChevronRight size={14} aria-hidden="true"/>
       </button>}
     </details>

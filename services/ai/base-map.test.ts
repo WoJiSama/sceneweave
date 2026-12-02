@@ -86,6 +86,19 @@ describe('stateless deterministic base-map HTTP service', () => {
     expect(complete).not.toHaveBeenCalled(); expect(store.count()).toBe(0)
   })
 
+  it('returns a safe reason code when a requested route cannot fit', async () => {
+    const { send, complete } = setup()
+    const { base, requestId, workspaceSceneId, checkpoint, operationEpoch } = fixture()
+    const request = prepareBaseMapRequest({ base, requestId, workspaceSceneId, checkpoint, operationEpoch, generation: { kind: 'terrain', input: {
+      sceneId: base.sceneId, kind: 'mixed', seed: TERRAIN_FIXED_SEEDS[0], widthMm: 24000, heightMm: 18000,
+      route: { from: { x: 0, y: 0 }, to: { x: 21000, y: 13500 }, widthMm: 1000, crossing: 'ground' },
+    } } })
+    const response = await send(request)
+    expect(response.status).toBe(409)
+    expect(await response.json()).toMatchObject({ error: { code: 'terrain_route_search_failed', retryable: false } })
+    expect(complete).not.toHaveBeenCalled()
+  })
+
   it('rejects false MIME types, invalid UTF-8, malformed lengths and excessive actual streamed bytes', async () => {
     const { app, headers, send, store, complete } = setup()
     const cases: [BodyInit, Record<string, string>, number][] = [

@@ -6,8 +6,42 @@ import { canonicalJson } from '../src/shared/validation/json.js'
 import { sha256Text } from '../src/shared/validation/hash.js'
 import type { SceneDocument } from '../src/shared/model/scene.js'
 import type { Workspace } from '../src/application/workspace/workspace.js'
+import { createKeyboardProject } from './keyboard-ux-helpers'
 
 type Dev={workspace:Workspace}
+test('natural terrain disables custom bridge requests and explains why a requested route cannot fit', async ({ page }) => {
+  test.setTimeout(120_000)
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await createKeyboardProject(page, '指定路线反馈', { widthMeters: 24, heightMeters: 18 })
+  await openGenerationTask(page, '自然地形')
+  const dialog = page.getByRole('dialog', { name: '自然地形', exact: true })
+  await dialog.getByRole('button', { name: '选择河谷地形', exact: true }).click()
+  await dialog.getByLabel('生成指定路线', { exact: true }).check()
+  const crossing = dialog.getByLabel('路线渡水方式', { exact: true })
+  await expect(crossing.locator('option[value="bridge"]')).toBeDisabled()
+  await expect(crossing).toHaveAccessibleDescription(/指定路线可走地面或已有浅滩/)
+  await crossing.selectOption('ground')
+  const startX = dialog.getByLabel('路线起点X', { exact: true })
+  const startY = dialog.getByLabel('路线起点Y', { exact: true })
+  await startX.fill('0')
+  await startY.fill('0')
+  const workbench = page.getByTestId('outdoor-workbench')
+  const revision = await workbench.getAttribute('data-revision')
+  const generate = dialog.getByRole('button', { name: '生成地形预览', exact: true })
+  await generate.click()
+  await expect(dialog.getByRole('alert')).toContainText('请移动起点或终点、调小净宽', { timeout: 45_000 })
+  await expect(startX).toHaveValue('0')
+  await expect(crossing).toHaveValue('ground')
+  await expect(workbench).toHaveAttribute('data-revision', revision!)
+
+  await startX.fill('3000')
+  await startY.fill('13500')
+  await crossing.selectOption('ford')
+  await dialog.getByRole('button', { name: '选择混合地形', exact: true }).click()
+  await generate.click()
+  await expect(page.getByRole('button', { name: '加入当前画布', exact: true })).toBeEnabled({ timeout: 60_000 })
+})
+
 test('T8 largest and custom canvases preserve exact Node and Worker results',async({page},info)=>{
   test.setTimeout(180000)
   await page.goto('/')

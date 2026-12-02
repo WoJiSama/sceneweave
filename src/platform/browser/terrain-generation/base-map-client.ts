@@ -1,13 +1,16 @@
+import { z } from 'zod'
 import {
   BASE_MAP_LIMITS, prepareBaseMapRequest, parseBaseMapResponse, type BaseMapRequest, type BaseMapResponse,
 } from '../../../shared/terrain-generation/base-map.js'
 import { parseBaseMapRequestV2, parseBaseMapResponseV2, type BaseMapRequestV2, type BaseMapResponseV2 } from '../../../shared/terrain-generation/base-map-v2.js'
 import { BASE_MAP_V3_LIMITS, parseBaseMapRequestV3, parseBaseMapResponseV3, type BaseMapRequestV3, type BaseMapResponseV3 } from '../../../shared/terrain-generation/base-map-v3.js'
 import { canonicalJson, captureJson, encodeUtf8, freezeJson } from '../../../shared/validation/json.js'
-import { requiredBaseMapSelector, requiredSurfaceRecipeVersion } from '../../../shared/ai/protocol.js'
-import { AiClient, normalizeAiBaseUrl, supportsBaseMapSelector, supportsContinuation } from '../ai/client.js'
+import { AiErrorSchema, requiredBaseMapSelector, requiredSurfaceRecipeVersion } from '../../../shared/ai/protocol.js'
+import { TERRAIN_BRIDGE_ROUTE_HELP, terrainRouteFailureMessage } from '../../../shared/terrain-generation/route-failure.js'
+import { AiClient, AiClientError, normalizeAiBaseUrl, supportsBaseMapSelector, supportsContinuation } from '../ai/client.js'
 
 const MAX_RESPONSE_BYTES = BASE_MAP_LIMITS.resultBytes + 4096
+const routeFaultSchema = z.object({ schemaVersion: z.literal(1), error: AiErrorSchema }).strict()
 
 export interface BaseMapWorker {
   onmessage: ((event: MessageEvent<unknown>) => void) | null
@@ -41,8 +44,9 @@ export class BaseMapGenerationClientError extends Error {
 }
 const abortError = () => new DOMException('已取消程序底图生成。', 'AbortError')
 const protocolError = () => new BaseMapGenerationClientError('protocol', '程序底图响应格式或身份校验失败，当前工程保持。')
-const generationError = () => new BaseMapGenerationClientError('generation_failed', '程序底图生成失败，请检查输入或缩小范围。')
+const generationError = (message = '程序底图生成失败，请检查输入或缩小范围。') => new BaseMapGenerationClientError('generation_failed', message)
 const staleError = () => new BaseMapGenerationClientError('stale', '当前工程或生成设置已经变化，已丢弃过期程序底图。')
+const unavailableError = () => new BaseMapGenerationClientError('unavailable', '后端尚未支持本次程序底图配方，请升级后端。')
 const serverError = (status: number) => new BaseMapGenerationClientError('generation_failed',
   status === 401 || status === 403 ? '后端拒绝访问，请检查应用凭据和允许的站点 Origin。'
     : status === 404 ? '后端尚未提供程序底图接口，请升级后端后再生成。'
@@ -111,6 +115,8 @@ export function createBaseMapGenerationClient(options: BaseMapGenerationClientOp
       catch { return false }
     }
     if (!current()) throw staleError()
+    const route = request.generation.kind === 'terrain' ? request.generation.input.route : undefined
+    if (route?.crossing === 'bridge') throw new BaseMapGenerationClientError('invalid_input', TERRAIN_BRIDGE_ROUTE_HELP)
     let server: { baseUrl: string; token: string } | undefined
     if (runOptions.server !== undefined) {
       try {
@@ -150,7 +156,10 @@ export function createBaseMapGenerationClient(options: BaseMapGenerationClientOp
         try {
           const captured = captureJson(rawResponse)
           if (encodeUtf8(canonicalJson(captured)).byteLength > maximumResponseBytes) throw protocolError()
-          if (captured && typeof captured === 'object' && 'type' in captured && captured.type === 'error') { finish(generationError()); return }
+          if (captured && typeof captured === 'object' && 'type' in captured && captured.type === 'error') {
+            finish(generationError(route && 'code' in captured ? terrainRouteFailureMessage(captured.code) : undefined))
+            return
+          }
           const response = freezeJson(request.version === 3 ? parseBaseMapResponseV3(request, captured) : request.version === 2 ? parseBaseMapResponseV2(request, captured) : parseBaseMapResponse(request, captured))
           if (!current()) throw staleError()
           finish(undefined, response)
@@ -176,18 +185,34 @@ export function createBaseMapGenerationClient(options: BaseMapGenerationClientOp
               const supported = selector
                 ? supportsBaseMapSelector(info, selector, request.version === 3 ? request.profileHash : '')
                 : supportsContinuation(info, 'baseMap', request.version === 3 ? { policyHash: request.profileHash } : request.policy, request.version, surfaceVersion)
-              if (!supported) { finish(new BaseMapGenerationClientError('unavailable', '后端尚未支持可接 AI 的程序底图策略，请升级后端；未降级或重发。')); return }
+              if (!supported) { finish(unavailableError()); return }
             }
             execution.generationCalls++
             response = await fetcher.call(globalThis, `${connection.baseUrl}/v1/terrain/basemap${request.version === 3 ? '?baseMapVersion=3' : ''}`, {
               method: 'POST', headers: { Authorization: `Bearer ${connection.token}`, 'Content-Type': 'application/json' },
               body: canonicalJson(request), signal: controller.signal, credentials: 'omit', cache: 'no-store', redirect: 'error',
             })
-          } catch { if (!settled) finish(new BaseMapGenerationClientError('network', '无法取得后端程序底图，请检查连接配置；未自动重发。')); return }
+          } catch (error) {
+            if (!settled) finish(error instanceof AiClientError && error.code === 'unsupported_base_map_selector' ? unavailableError()
+              : new BaseMapGenerationClientError('network', '无法取得后端程序底图，请检查连接配置；未自动重发。'))
+            return
+          }
           if (settled || active !== job) { await response.body?.cancel().catch(() => undefined); return }
           if (!current()) { await response.body?.cancel().catch(() => undefined); finish(staleError()); return }
-          if (!response.ok) { await response.body?.cancel().catch(() => undefined); finish(serverError(response.status)); return }
-          if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type')?.trim() ?? '')) {
+          const isJson = /^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type')?.trim() ?? '')
+          if (!response.ok) {
+            let message: string | undefined
+            if (route && response.status === 409 && isJson) {
+              try {
+                const fault = routeFaultSchema.parse(JSON.parse(await boundedResponseText(response, controller.signal, 1024)))
+                message = terrainRouteFailureMessage(fault.error.code)
+              } catch { /* Keep the local HTTP status message for unknown failures. */ }
+            } else await response.body?.cancel().catch(() => undefined)
+            if (!current()) { finish(staleError()); return }
+            finish(message ? generationError(message) : serverError(response.status))
+            return
+          }
+          if (!isJson) {
             await response.body?.cancel().catch(() => undefined); finish(protocolError()); return
           }
           try { accept(JSON.parse(await boundedResponseText(response, controller.signal, maximumResponseBytes))) }

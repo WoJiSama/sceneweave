@@ -6,15 +6,18 @@ import { canonicalJson, cloneJson } from '../validation/json.js'
 import { sha256Text } from '../geometry/scatter.js'
 import { terrainPoints, validateGeometry } from '../geometry/geometry.js'
 import { terrainTopologyRequestSchema, type TerrainTopologyRequest } from './contracts.js'
+import { retainTerrainEdgeFinishSegments } from '../visual/natural-edge-finish.js'
 
 const hash = (value: unknown) => sha256Text(canonicalJson(value))
 const same = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b)
 const generatedId = (operationId: string, suffix: string) => `terrain-topology-${hash(operationId).slice(0, 20)}-${suffix}`
 const signedArea = (ring: PointMm[]) => ring.reduce((sum, p, i) => { const n = ring[(i + 1) % ring.length]; return sum + p.x * n.y - n.x * p.y }, 0)
-const freshArea = (template: TerrainArea, id: string, ring: PointMm[], priority: number, surface = template.surfaceStyle): TerrainArea => ({
-  ...cloneJson(template), id, boundaryMm: ring.map((positionMm, index) => ({ id: `${id}-p${index}`, segmentId: `${id}-s${index}`, positionMm: { ...positionMm } })),
-  coveragePriority: priority, surfaceStyle: cloneJson(surface),
-})
+const freshArea = (template: TerrainArea, id: string, ring: PointMm[], priority: number, surface = template.surfaceStyle): TerrainArea => {
+  const area = { ...cloneJson(template), id, boundaryMm: ring.map((positionMm, index) => ({ id: `${id}-p${index}`, segmentId: `${id}-s${index}`, positionMm: { ...positionMm } })),
+    coveragePriority: priority, surfaceStyle: cloneJson(surface) }
+  retainTerrainEdgeFinishSegments(area, template.boundaryMm)
+  return area
+}
 
 type Rebinding = TerrainTopologyRequest['rebindings'][number]
 const referenceKey = (row: Pick<Rebinding, 'kind' | 'entityId' | 'previousAreaId'>) => canonicalJson([row.kind, row.entityId, row.previousAreaId])

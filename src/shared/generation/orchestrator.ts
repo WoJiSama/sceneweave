@@ -10,7 +10,7 @@ import { isNaturalReplayBridgeIdentity } from './natural-replay-contract.js'
 import { generationArtifactSchema, generationDiagnosticSchema, generationRecipeSchema, generationRequestSchema, generationWriteGrantSchema, hashGenerationValue, freezeArtifact, type ArtifactKind, type ArtifactReader, type GenerationArtifact, type GenerationCandidate, type GenerationConstraint, type GenerationDiagnostic, type GenerationFailureCode, type GenerationOperatorDescriptor, type GenerationRecipe, type GenerationRequest, type GenerationWriteGrant, type OperatorRef, type RecipeStep, type SpaceQueries, type OperatorContext, type GenerationStageReceipt } from './contracts.js'
 
 export class GenerationError extends Error {
-  constructor(readonly code: GenerationFailureCode, message: string) { super(message); this.name = 'GenerationError' }
+  constructor(readonly code: GenerationFailureCode, message: string, options?: ErrorOptions) { super(message, options); this.name = 'GenerationError' }
 }
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 const identity = (ref: OperatorRef) => `${ref.id}@${ref.version}`
@@ -272,7 +272,7 @@ export function runGeneration(raw: GenerationRequest, registry: GenerationRegist
         const diagnostic = { code: 'optional-declined', message: `${step.id}：${error.message}`.slice(0, 2000), artifactIds: [], hard: false }
         charge({ metadataRecords: 1, metadataBytes: encodeUtf8(canonicalJson(diagnostic)).length }); diagnostics.push(diagnostic); continue
       }
-      throw new GenerationError('operator-failed', `${step.id}：${error instanceof Error ? error.message : String(error)}`)
+      throw new GenerationError('operator-failed', `${step.id}：${error instanceof Error ? error.message : String(error)}`, { cause: error })
     }
     checkCancelled(); tick()
     let batch = result.outputs.map(freezeArtifact)

@@ -3,20 +3,25 @@ import { assertTaskBudget, captureExecutionBudget, measureTaskBudget, type Budge
 import { geometryIdentityIds } from '../../shared/commands/domain.js'
 import { findExposedTerrainEdge } from '../../shared/commands/outdoor.js'
 import { decorationFootprint } from '../../shared/decorations/geometry.js'
+import { applyFloorCommand } from '../../shared/floors/commands.js'
 import { connectionFootprint, pathPolygon, pointInPolygon, polygonsOverlap, propFootprint, roomPoints, supportedPolygon, terrainPoints, corridor } from '../../shared/geometry/geometry.js'
 import { advanceHistoryIdentity } from '../../shared/history/identity.js'
-import { isFloorSizedCanvasGround } from '../../shared/model/canvas-ground.js'
+import { canvasGroundId, isFloorSizedCanvasGround } from '../../shared/model/canvas-ground.js'
 import type { ProjectData } from '../../shared/model/project.js'
 import { DECORATION_COLLECTIONS, LAYER_ENTITY_COLLECTIONS, SURFACE_RULE_COLLECTIONS, type BoundsMm, type PointMm, type SceneDocument } from '../../shared/model/scene.js'
+import { assemblyMemberFingerprint, assemblyRouteFingerprint } from '../../shared/path-assembly/validation.js'
 import { checkCancelled, type CompleteValidationOptions } from '../../shared/ports/resources.js'
 import type { PreparationContext } from '../../shared/ports/runtime.js'
 import { projectResourceHashes } from '../../shared/project/source-resources.js'
 import { compositionInputHash, compositionOutputHash, dependencyInputHash, terrainRequirementInputHash } from '../../shared/terrain-generation/composition-integrity.js'
 import { evaluateTerrainRequirement } from '../../shared/terrain-generation/composition-requirements.js'
 import { constraintInputHash, generationInputHash, managedOutputHash, materializedBoundaryHash } from '../../shared/terrain-generation/integrity.js'
+import { CANYON_DETAIL_FINISH } from '../../shared/terrain-generation/recipe-capabilities.js'
 import { canonicalJson, captureJson } from '../../shared/validation/json.js'
 import { sha256Text } from '../../shared/validation/hash.js'
+import { visualBase } from '../../shared/visual/base.js'
 import { refreshTerrainTransition } from '../../shared/visual/transition.js'
+import { emptyVisualSystem } from '../../shared/visual/types.js'
 import { type EditableProject } from './project.js'
 import { materializeProject } from './prepare.js'
 
@@ -107,12 +112,32 @@ function verifyPlacement(scene: SceneDocument, { floorId, layerId, boundsMm }: C
   return { support, elevationMm: support.kind === 'floor' ? 0 : area!.groundElevationMm }
 }
 
+function useCanyonLightingOnBlankFloor(scene: SceneDocument, target: CanvasGenerationTarget, source: SceneDocument) {
+  const { floorId, boundsMm } = target, floor = scene.floors[floorId], candidate = Object.values(source.floors)[0].environment
+  if (!candidate?.directionalLight || !Object.values(source.generation.legacy.recipes).some(({ parameters }) =>
+    'finish' in parameters && parameters.finish === CANYON_DETAIL_FINISH)) return
+  if (floor.environment || floor.artwork || floor.underlayFloorId || floor.links?.length
+    || canonicalJson(boundsMm) !== canonicalJson(floor.boundsMm)) return
+  const visual = visualBase(scene)!
+  if (canonicalJson(visual.environment) !== canonicalJson(emptyVisualSystem().environment)
+    || [visual.lights, visual.fogs, visual.filters, visual.boundaries, visual.edgeLooks].some(rows =>
+      Object.values(rows).some(row => row.floorId === floorId))) return
+  if (Object.values(scene.floors).some(row => row.underlayFloorId === floorId || row.links?.some(link => link.targetFloorId === floorId))) return
+  if (Object.values(scene.userLayers).some(layer => layer.floorId === floorId && layer.editLocked)) return
+  const datumId = canvasGroundId(floorId), datum = scene.terrainAreas[datumId]
+  if (datum && (!isFloorSizedCanvasGround(datum, floor) || datum.editLocked || datum.surfaceStyle?.overlays.length)) return
+  if (Object.entries(scene.entityLayers).some(([id, layer]) => id !== datumId && scene.userLayers[layer]?.floorId === floorId)
+    || Object.values(scene.generation.compositions).some(row => row.floorId === floorId)
+    || Object.values(scene.generation.legacy.intents).some(row => row.floorId === floorId)) return
+  applyFloorCommand(scene, { type: 'setFloorEnvironment', id: floorId, environment: candidate })
+}
+
 // Generation supplies a strict, single-Floor snapshot. Map its world fields
 // into the destination while leaving definition-local coordinates untouched.
 const worldFields = new Set(['boundsMm', 'boundaryMm', 'positionMm', 'pointsMm', 'pointMm', 'anchorMm',
   'centerMm', 'centerlineMm', 'gridOriginMm', 'fromMm', 'toMm', 'viaMm', 'toPlatformViaMm', 'toCraterViaMm', 'routeHintMm',
   'start', 'end', 'control1', 'control2', 'outerMm', 'holesMm', 'polygons', 'regionsMm', 'clipMm', 'scopeMm',
-  'from', 'to', 'translationMm', 'verticesMm', 'floorVerticesMm'])
+  'from', 'to', 'translationMm', 'restMm', 'verticesMm', 'floorVerticesMm'])
 const fixedIdentityFields = new Set(['assetId', 'definitionId', 'materialId', 'catalogId', 'licenseRef', 'seed', 'seedKey', 'purpose', 'title', 'name', 'text', 'message'])
 
 function relocate<T>(input: T, mapping: ReadonlyMap<string, string>, offset: PointMm, recipes: readonly string[]): T {
@@ -161,6 +186,7 @@ export async function prepareCanvasGeneration(current: EditableProject, source: 
   const { resources, ...metadata } = current
   const project = { ...captureJson(metadata), resources }
   const scene = project.document, generation = scene.generation, floorId = target.floorId
+  useCanyonLightingOnBlankFloor(scene, target, original)
   const reserved = geometryIdentityIds(scene)
   for (const value of Object.values(project.historyIdentity)) if (typeof value === 'object' && value) for (const id of Object.keys(value)) reserved.add(id)
   const prefix = `generated-${sha256Text(original.sceneId).slice(0, 24)}`
@@ -195,6 +221,15 @@ export async function prepareCanvasGeneration(current: EditableProject, source: 
       room.groundElevationMm = roomGround.elevationMm
     }
     for (const prop of Object.values(placed.props)) if (prop.supportRef.kind === 'floor') prop.supportRef = roomGround.support
+  }
+  for (const path of Object.values(original.paths)) if (path.assembly) {
+    const relocated = placed.paths[mapping.get(path.id)!], assembly = relocated.assembly!
+    assembly.routeFingerprint = assemblyRouteFingerprint(relocated)
+    for (const [key, member] of Object.entries(path.assembly.members)) {
+      if (member.state !== 'placed' || member.fingerprint !== assemblyMemberFingerprint(original.props[member.propId], original.entityLayers[member.propId])) continue
+      const target = assembly.members[key]
+      if (target.state === 'placed') target.fingerprint = assemblyMemberFingerprint(placed.props[target.propId], placed.entityLayers[target.propId])
+    }
   }
   for (const edge of Object.values(placed.terrainEdges)) {
     const exposed = findExposedTerrainEdge(scene, edge.source)

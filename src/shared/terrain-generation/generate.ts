@@ -6,10 +6,12 @@ import { cloneJson, canonicalJson, inspectJsonInput, captureJson } from '../vali
 import { id, point, surfaceRef } from '../validation/primitives.js'
 import { sceneDocumentSchema, validateSceneDocument } from '../validation/scene.js'
 import { corridor, pointInPolygon, pointOnSurface, polygonDistance, polygonInside, polygonValid, polygonsOverlap, propFootprint, pathPolygon, supportedPolygon, terrainPoints, transformBounds, validateGeometry } from '../geometry/geometry.js'
+import { withGeometryPairCounter } from '../geometry/edge-index.js'
 import { visualCommandCost } from '../visual/commands.js'
 import { connectionRouteChangeCost } from '../commands/outdoor.js'
 import { assertTerrainConnectionClearances, checkTerrainRoute, searchTerrainRoute } from '../geometry/terrain-travel.js'
 import { sampleConnectionRoute, smoothConnectionControls, straightRockStairRoute } from '../geometry/connection-route.js'
+import { addCanyonAscent } from './canyon-ascent.js'
 import { sampleVisualBoundary, signedVisualArea } from '../visual/geometry.js'
 import type { CubicSegment, VisualBoundary, VisualEdgeLook } from '../visual/types.js'
 import { emptyVisualSystem } from '../visual/types.js'
@@ -26,6 +28,11 @@ import { COASTAL_ASCENT_VERSION, WEATHERED_COAST_VERSION, NATURAL_STONE_COAST_VE
 export { COASTAL_ASCENT_VERSION, WEATHERED_COAST_VERSION, NATURAL_STONE_COAST_VERSION, ERODED_COAST_VERSION, type CoastalAscentVersion } from './recipe-capabilities.js'
 
 import { BudgetUsageSchema, TaskBudgetProfileSchema, taskBudgetProfile, measureTaskBudget, assertTaskBudget, captureExecutionBudget, type ExecutionBudget, type BudgetUsage } from '../budget/task-budget.js'
+import { naturalEdgeStyle, naturalEdgeStyleInputSchema } from '../visual/natural-edge-finish.js'
+import { buildInlandTerrain, checkInlandCrossing, dressInlandTerrain } from './inland-terrain.js'
+import { terrainGuideSchema, terrainRiverGuideFollowsFlow } from './terrain-guide.js'
+import { CANYON_DETAIL_FINISH, INLAND_TERRAIN_VERSION } from './recipe-capabilities.js'
+import { TerrainRouteGenerationError } from './route-failure.js'
 export const TERRAIN_GENERATOR_VERSION = 'terrain-scene-v1' as const
 export const TERRAIN_FIXED_SEEDS = Object.freeze(['terrain-v1-0', 'terrain-v1-1', 'terrain-v1-2', 'terrain-v1-3', 'terrain-v1-4'])
 const routeInputSchema = z.object({ from: point, to: point, widthMm: z.number().int().min(400).max(3000), crossing: z.enum(['ground', 'ford', 'bridge']) }).strict()
@@ -37,7 +44,7 @@ export const terrainGenerationInputSchema = z.object({ sceneId: id, seed: z.stri
   .refine(value => value.algorithmVersion !== 2 || value.kind === 'island' || value.kind === 'coast', '岸线算法2仅支持岩岛和海岸。')
   .refine(value => value.algorithmVersion !== 3 || value.kind === 'island', '岸线算法3仅支持岩岛。')
 export const terrainGenerationInputV4Schema = z.object({ ...terrainGenerationInputSchema.shape, algorithmVersion: z.literal(4),
-  budgetProfileId: TaskBudgetProfileSchema.shape.profileId, quality: z.enum(['standard','detailed']) }).strict()
+  budgetProfileId: TaskBudgetProfileSchema.shape.profileId, quality: z.enum(['standard','detailed']), edgeFinish: naturalEdgeStyleInputSchema.optional() }).strict()
   .refine(value => value.widthMm / value.heightMm >= 1 && value.widthMm / value.heightMm <= 1.8, '首批地形范围宽高比须为1–1.8。')
 export type TerrainGenerationInputV4 = z.infer<typeof terrainGenerationInputV4Schema>
 export type TerrainGenerationInputV5 = Omit<TerrainGenerationInputV4,'algorithmVersion'> & {algorithmVersion:5}
@@ -59,7 +66,18 @@ export type TerrainGenerationInputV12 = z.infer<typeof terrainGenerationInputV12
 export const terrainGenerationInputV13Schema = z.object({ ...terrainGenerationInputV12Schema.shape, algorithmVersion: z.literal(ERODED_COAST_VERSION) }).strict()
   .refine(value => value.widthMm / value.heightMm >= 1 && value.widthMm / value.heightMm <= 1.8, '沿海地形范围宽高比须为1–1.8。')
 export type TerrainGenerationInputV13 = z.infer<typeof terrainGenerationInputV13Schema>
-export type TerrainGenerationInput = z.infer<typeof terrainGenerationInputSchema> | TerrainGenerationInputV4 | TerrainGenerationInputV5 | TerrainGenerationInputV8 | TerrainGenerationInputV9 | TerrainGenerationInputV10 | TerrainGenerationInputV11 | TerrainGenerationInputV12 | TerrainGenerationInputV13
+export const terrainGenerationInputV14Schema = z.object({ ...terrainGenerationInputV4Schema.shape,
+  kind: z.enum(['river', 'forest', 'mixed', 'lake', 'hill']), algorithmVersion: z.literal(INLAND_TERRAIN_VERSION), guide: terrainGuideSchema.optional(),
+  finish: z.literal(CANYON_DETAIL_FINISH).optional() }).strict()
+  .refine(value => !value.finish || value.kind === 'river', '山涧地表外观适用于河谷。')
+  .refine(value => value.widthMm / value.heightMm >= 1 && value.widthMm / value.heightMm <= 1.8, '内陆地形范围宽高比须为1–1.8。')
+  .refine(value => !value.guide?.river || value.kind === 'river' || value.kind === 'mixed', '河道导向需要河谷或混合地形。')
+  .refine(value => [...value.guide?.river?.centerlineMm ?? [], ...value.guide?.woodland?.boundaryMm ?? []]
+    .every(p => p.x >= 0 && p.x <= value.widthMm && p.y >= 0 && p.y <= value.heightMm), '地形草图须位于选定画布范围内。')
+  .refine(value => !value.guide?.river || terrainRiverGuideFollowsFlow(value.guide.river.centerlineMm, { width: value.widthMm, height: value.heightMm }),
+    '请按上游到下游顺序点选河道。首尾间距需达到画布长向的15%。')
+export type TerrainGenerationInputV14 = z.infer<typeof terrainGenerationInputV14Schema>
+export type TerrainGenerationInput = z.infer<typeof terrainGenerationInputSchema> | TerrainGenerationInputV4 | TerrainGenerationInputV5 | TerrainGenerationInputV8 | TerrainGenerationInputV9 | TerrainGenerationInputV10 | TerrainGenerationInputV11 | TerrainGenerationInputV12 | TerrainGenerationInputV13 | TerrainGenerationInputV14
 export interface TerrainManagedTarget { kind: 'terrainArea' | 'terrainConnection' | 'path' | 'prop' | 'visualBoundary' | 'visualEdgeLook'; id: string }
 export interface TerrainGenerationResult {
   document: SceneDocument
@@ -86,7 +104,8 @@ export const terrainGenerationResultSchema = z.object({
 function validateTerrainGenerationResult(result: TerrainGenerationResult, context: z.RefinementCtx): void {
   const cost = result.cost
   const connectionRouteCost = Object.values(result.document.terrainConnections).reduce((sum, connection) => sum + connectionRouteChangeCost(undefined, connection.route), 0)
-  if (cost.legacyTotal !== cost.physicalEntities + cost.terrainPoints + cost.terrainSegments + cost.pathPoints + cost.visualEntities + cost.curveSegments + cost.overlays + connectionRouteCost
+  const localEdgeCost = Object.values(result.document.terrainAreas).reduce((sum, area) => sum + Object.keys(area.edgeFinish?.local ?? {}).length, 0)
+  if (cost.legacyTotal !== cost.physicalEntities + cost.terrainPoints + cost.terrainSegments + cost.pathPoints + cost.visualEntities + cost.curveSegments + cost.overlays + connectionRouteCost + localEdgeCost
     || cost.total !== cost.legacyTotal + cost.recommendedGenerationRecords || cost.recommendedGenerationRecords !== generationRecordCost(result.managedTargets.length, result.activity.boundaryMm.length, result.route?.pointsMm.length ?? 0)) {
     context.addIssue({ code: 'custom', path: ['cost'], message: '生成实际展开成本向量不一致。' })
   }
@@ -134,6 +153,13 @@ export const terrainGenerationResultV4Schema = z.object({ ...terrainGenerationRe
   cost: terrainGenerationResultSchema.shape.cost.extend({total:safeCount}).strict(),
   executionUsage: z.lazy(() => BudgetUsageSchema),
 }).strict().superRefine(validateTerrainGenerationResult)
+export const terrainGenerationResultV14Schema = z.object({ ...terrainGenerationResultV4Schema.shape,
+  input: terrainGenerationInputV14Schema }).strict().superRefine((result, context) => {
+    validateTerrainGenerationResult(result, context)
+    if (result.input.kind !== 'river' && result.input.kind !== 'mixed') return
+    try { checkInlandCrossing(result.document) }
+    catch (error) { context.addIssue({ code: 'custom', path: ['document', 'paths'], message: error instanceof Error ? error.message : '河谷通路不完整。' }) }
+  })
 const generationRecordCost = (targets: number, activityPoints: number, routePoints = 0) => 1 + (1 + 2) + (1 + targets) + targets + (1 + activityPoints * 2) + 1 + (routePoints ? 2 * routePoints + 1 : 0)
 const p = (x: number, y: number): PointMm => ({ x: Math.round(x), y: Math.round(y) })
 const entity = (value: string, layerId = GROUND) => ({ id: value, floorId: FLOOR, layerId, visibility: 'public' as const, editLocked: false })
@@ -235,6 +261,22 @@ function chargeGeometryCheck(scene:SceneDocument,meter?:ExecutionBudget):void {
     +Object.values(scene.regions).reduce((sum,row)=>sum+row.boundaryMm.length,0)
   meter.charge({intersectionPairs:edges*edges})
 }
+
+function measureGeometryChecks<T>(meter: ExecutionBudget, check: () => T): T {
+  let pending = 0
+  const flush = () => {
+    if (!pending) return
+    const intersectionPairs = pending
+    pending = 0
+    meter.charge({ intersectionPairs })
+  }
+  try {
+    return withGeometryPairCounter(count => {
+      pending += count
+      if (pending >= 256) flush()
+    }, check)
+  } finally { flush() }
+}
 function findStairs(scene: SceneDocument, low: TerrainArea, high: TerrainArea, input: TerrainGenerationInput, activity: TerrainGenerationResult['activity'],meter?:ExecutionBudget,kind:'stairs'|'ramp'='stairs', coastal = false): void {
   const ring = terrainPoints(high), scale = Math.min(input.widthMm / 24000, input.heightMm / 18000)
   let lastErrors = ''
@@ -289,6 +331,26 @@ function activityArea(scene: SceneDocument, center: PointMm, input: TerrainGener
   const scale = Math.min(input.widthMm / 24000, input.heightMm / 18000), width = 2400 * scale, height = 2000 * scale
   const supportRef: SurfaceRef = { kind: 'terrainArea', id: 'terrain-high' }
   const positions = meter ? [[0, 0], [0, -240], [0, 240], [320, 0], [-320, 0], [280, 240], [-280, -240]] : [[0, 0]]
+  if (input.algorithmVersion === INLAND_TERRAIN_VERSION) {
+    const high = scene.terrainAreas[supportRef.id], alternatives = Object.values(scene.terrainAreas)
+      .filter(area => area !== high && area.relief && !area.blocksMovement && !area.waterSurface)
+      .sort((a, b) => b.groundElevationMm - a.groundElevationMm || (a.id < b.id ? -1 : 1))
+    for (const area of [high, ...alternatives]) {
+      const bounds = terrainPoints(area), ref = { kind: 'terrainArea' as const, id: area.id }
+      const left = Math.min(...bounds.map(p => p.x)), right = Math.max(...bounds.map(p => p.x))
+      const top = Math.min(...bounds.map(p => p.y)), bottom = Math.max(...bounds.map(p => p.y))
+      if (right - left < width || bottom - top < height) continue
+      const candidates = Array.from({ length: 42 }, (_, i) => p(left + width / 2 + (right - left - width) * (i % 7) / 6,
+        top + height / 2 + (bottom - top - height) * Math.floor(i / 7) / 5))
+      for (const pt of [center, ...candidates.sort((a, b) => Math.hypot(a.x-center.x, a.y-center.y) - Math.hypot(b.x-center.x, b.y-center.y))]) {
+        const boundaryMm = [p(pt.x - width / 2, pt.y - height / 2), p(pt.x + width / 2, pt.y - height / 2),
+          p(pt.x + width / 2, pt.y + height / 2), p(pt.x - width / 2, pt.y + height / 2)]
+        meter?.charge({ intersectionPairs: bounds.length * 4 })
+        if (supportedPolygon(scene, boundaryMm, ref, FLOOR)) return { id: 'terrain-activity', boundaryMm, supportRef: ref }
+      }
+    }
+    throw new Error('岩架没有足够的完整活动空间，请缩窄河框或增加两侧岸地。')
+  }
   const outline = terrainPoints(scene.terrainAreas[supportRef.id])
   for (const [dx, dy] of positions) {
     const x = center.x + dx * scale, y = center.y + dy * scale
@@ -533,8 +595,9 @@ function addT3River(scene: SceneDocument, input: TerrainGenerationInput, width: 
 
 function finalizeT3Result(scene: SceneDocument, blank: SceneDocument, input: TerrainGenerationInput, variant: number, bay: PointMm,
   plateauCenterMm: PointMm, activity: TerrainGenerationResult['activity'], route?: TerrainGenerationResult['route'],meter?:ExecutionBudget): TerrainGenerationResult {
-  chargeGeometryCheck(scene,meter)
-  const checked = validateSceneDocument(scene)
+  const measured = meter && input.algorithmVersion === INLAND_TERRAIN_VERSION && input.finish === CANYON_DETAIL_FINISH
+  if (!measured) chargeGeometryCheck(scene,meter)
+  const checked = measured ? measureGeometryChecks(meter, () => validateSceneDocument(scene)) : validateSceneDocument(scene)
   if (!checked.ok) throw new Error(checked.errors.map(issue => `${issue.entityId ?? ''}:${issue.code}`).join('；'))
   const document = checked.document, managedTargets: TerrainManagedTarget[] = [
     ...Object.keys(document.terrainAreas).map(id => ({ kind: 'terrainArea' as const, id })), ...Object.keys(document.terrainConnections).map(id => ({ kind: 'terrainConnection' as const, id })),
@@ -547,7 +610,7 @@ function finalizeT3Result(scene: SceneDocument, blank: SceneDocument, input: Ter
   const curveSegments = Object.values(visualBase(document)!.boundaries).reduce((sum, boundary) => sum + boundary.segments.length, 0)
   const overlays = Object.values(document.terrainAreas).reduce((sum, area) => sum + (area.surfaceStyle?.overlays.length ?? 0), 0)
   const recommendedGenerationRecords = generationRecordCost(managedTargets.length, activity.boundaryMm.length, route?.pointsMm.length ?? 0), total = legacyTotal + recommendedGenerationRecords
-  if (input.algorithmVersion !== 4 && total > 256) throw new Error(`完整生成实际成本${total}超过256（旧实体/采样/控制${legacyTotal}，规则/管理/活动${recommendedGenerationRecords}）。`)
+  if (input.algorithmVersion !== 4 && input.algorithmVersion !== INLAND_TERRAIN_VERSION && total > 256) throw new Error(`完整生成实际成本${total}超过256（旧实体/采样/控制${legacyTotal}，规则/管理/活动${recommendedGenerationRecords}）。`)
   const boundaries = Object.values(visualBase(document)!.boundaries)
   const names = { island: '岩岛', coast: '海岸', river: '林间渡河', lake: '静水内湖', forest: '林缘空地', hill: '缓坡丘陵', mixed: '河谷混合地貌' } as const
   return { document, input, skeleton: { variant, name: names[input.kind], bayDirection: bay,
@@ -576,9 +639,9 @@ function addT3Route(scene: SceneDocument, input: TerrainGenerationInput,meter?:E
   chargeGeometryCheck(scene,meter)
   const found = searchTerrainRoute(searchScene, { floorId: FLOOR, ...request, gridMm: 1500, maxNodes: 2048, maxSegments: 31 })
   meter?.charge({gridNodes:found.expandedNodes})
-  if (!found.ok) throw new Error(`指定路线未通过有限搜索：${found.issues.map(issue => issue.message).join('；')}`)
+  if (!found.ok) throw new TerrainRouteGenerationError('terrain_route_search_failed', `指定路线未通过有限搜索：${found.issues.map(issue => issue.message).join('；')}`)
   const checked = checkTerrainRoute(scene, { floorId: FLOOR, pointsMm: found.points, widthMm: request.widthMm })
-  if (!checked.ok) throw new Error(`指定路线完整转角净宽未通过：${checked.issues.map(issue => issue.message).join('；')}`)
+  if (!checked.ok) throw new TerrainRouteGenerationError('terrain_route_clearance_failed', `指定路线完整转角净宽未通过：${checked.issues.map(issue => issue.message).join('；')}`)
   const id = 'terrain-route'
   scene.paths[id] = { id, floorId: FLOOR, visibility: 'public', editLocked: false, centerlineMm: found.points.map(point => ({ ...point })), widthMm: request.widthMm,
     supportRefs: checked.supportRefs, surfaceStyle: paint(scene, materialKey(input.kind, 'low')), movementCostMultiplier: 1, renderOrder: 0 }
@@ -609,6 +672,12 @@ function generateT3TerrainDocument(blank: SceneDocument, input: TerrainGeneratio
     const forest = addTerrain(scene, 'terrain-forest', forestPoints, input, 'low', { coveragePriority: 2, blocksMovement: false, movementCostMultiplier: 1.35 })
     forest.surfaceStyle = paint(scene, materialKey(input.kind, 'high'))
     addT3Boundary(scene, 'terrain-forest-curve', forest, input, 'grass')
+  }
+  if ('edgeFinish' in input && input.edgeFinish) {
+    const base = naturalEdgeStyle(input.edgeFinish)
+    for (const area of Object.values(scene.terrainAreas)) {
+      if (area === high || area.id.startsWith('terrain-water') || area.id === 'terrain-lake') area.edgeFinish = { base: { ...base }, local: {} }
+    }
   }
   const activity = activityArea(scene, highCenter, input)
   if(forestLayout)findStairs(scene,low,high,input,activity,meter,'ramp')
@@ -653,12 +722,33 @@ export function generateCoastalGeometryV13(base: SceneDocument, rawInput: unknow
   const input = terrainGenerationInputV13Schema.parse(captureJson(rawInput))
   return generateTerrainCore(base, { ...input, algorithmVersion: 4 }, false, input.kind === 'coast' ? coastSkeletonV9(input) : undefined, ERODED_COAST_VERSION)
 }
+export function generateTerrainDocumentV14(base: SceneDocument, raw: unknown) {
+  const input = terrainGenerationInputV14Schema.parse(captureJson(raw))
+  if (input.route?.crossing === 'bridge') throw new TerrainRouteGenerationError('terrain_route_bridge_unsupported', '河谷已有接通两岸崖路的木桥。自定路线暂不支持另指定造桥位置。')
+  const blank = assertBlank(base, input), scene = cloneJson(blank)
+  const budget = taskBudgetProfile(input.budgetProfileId), meter = captureExecutionBudget(budget)
+  meter.charge({ candidateAttempts: 1 })
+  const fixed = TERRAIN_FIXED_SEEDS.indexOf(input.seed), variant = fixed >= 0 ? fixed : terrainHash32(input.seed + '/skeleton') % 5
+  const plan = buildInlandTerrain(scene, input, variant, meter)
+  const activity = activityArea(scene, plan.center, input, meter)
+  if (plan.detailedCanyon) addCanyonAscent(scene, plan, activity, meter)
+  const route = addT3Route(scene, input, meter)
+  dressInlandTerrain(scene, input, plan, activity.boundaryMm, meter)
+  const center = p((activity.boundaryMm[0].x + activity.boundaryMm[2].x) / 2, (activity.boundaryMm[0].y + activity.boundaryMm[2].y) / 2)
+  const result = finalizeT3Result(scene, blank, input, variant, variants[variant].bay, center, activity, route, meter)
+  const parseResult = () => terrainGenerationResultV14Schema.parse({ ...result, executionUsage: meter.snapshot(),
+    skeleton: { ...result.skeleton, name: plan.name } })
+  const validated = plan.detailedCanyon ? measureGeometryChecks(meter, parseResult) : parseResult()
+  const usage = meter.snapshot()
+  assertTaskBudget(budget, measureTaskBudget(blank, validated.document, undefined, usage))
+  return { ...validated, executionUsage: usage }
+}
 function generateTerrainCore(base:SceneDocument,input:TerrainGenerationInput,forestV8=false,coastV9?: ReturnType<typeof coastSkeletonV9>,
   ascentVersion?: CoastalAscentVersion):TerrainGenerationResult {
   const blank = assertBlank(base, input)
   const budget = input.algorithmVersion === 4 ? taskBudgetProfile(input.budgetProfileId) : undefined
   const meter = budget ? captureExecutionBudget(budget) : undefined
-  if (input.route?.crossing === 'bridge') throw new Error('当前不支持生成桥梁或跨层桥洞；请选择已有地面或真实浅滩，不会以道路图片替代桥梁支撑。')
+  if (input.route?.crossing === 'bridge') throw new TerrainRouteGenerationError('terrain_route_bridge_unsupported', '当前不支持生成桥梁或跨层桥洞；请选择已有地面或真实浅滩，不会以道路图片替代桥梁支撑。')
   if (input.route && ['island', 'coast'].includes(input.kind)) throw new Error('指定路线当前仅适用于河谷、内湖、森林、丘陵或混合配方。')
   const fixedIndex = TERRAIN_FIXED_SEEDS.indexOf(input.seed), variant = fixedIndex >= 0 ? fixedIndex : terrainHash32(`${input.seed}/skeleton`) % variants.length
   const recipe = variants[variant], bayLength = Math.hypot(recipe.bay.x, recipe.bay.y), bay = { x: recipe.bay.x / bayLength, y: recipe.bay.y / bayLength }
@@ -832,6 +922,10 @@ function generateTerrainCore(base:SceneDocument,input:TerrainGenerationInput,for
       }
       if (naturalStones && input.algorithmVersion === 4) {
         placeCoastalDressing(scene, seed, activity.boundaryMm, FLOOR, DETAILS, PROPS, coastalEdgeDetailScale(scale, input.quality))
+      }
+      if ('edgeFinish' in input && input.edgeFinish) {
+        const base = naturalEdgeStyle(input.edgeFinish)
+        for (const area of [high, low, scene.terrainAreas['terrain-bench']]) if (area) area.edgeFinish = { base: { ...base }, local: {} }
       }
       chargeGeometryCheck(scene,meter)
       const checked = validateSceneDocument(scene)

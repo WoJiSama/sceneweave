@@ -2,6 +2,7 @@ import { terrainGenerationInputV5Schema, terrainGenerationResultV5Schema, genera
 import { terrainGenerationInputV8Schema, terrainGenerationResultV8Schema, generateTerrainDocumentV8 } from '../../shared/terrain-generation/forest-generation-v8.js'
 import { terrainGenerationInputV9Schema, terrainGenerationResultV9Schema, generateTerrainDocumentV9 } from '../../shared/terrain-generation/coast-generation-v9.js'
 import { coastalGenerationRecipe } from '../../shared/terrain-generation/coastal-generation.js'
+import { INLAND_TERRAIN_VERSION } from '../../shared/terrain-generation/recipe-capabilities.js'
 import { terrainGenerationInputV6Schema, terrainGenerationResultV6Schema, generateTerrainDocumentV6, type TerrainGenerationResultV6,
   compositionPresetV6Schema } from '../../shared/terrain-generation/surface-rule-generation.js'
 import { terrainGenerationInputV7Schema, terrainGenerationResultV7Schema, generateTerrainDocumentV7, type TerrainGenerationResultV7,
@@ -17,7 +18,8 @@ import { createCompositionContent } from '../../shared/appearance/graph.js'
 import { materializeProject } from './prepare.js'
 import { constraintInputHash, generationInputHash, managedOutputHash } from '../../shared/terrain-generation/integrity.js'
 import { canonicalJson, captureJson, freezeJson } from '../../shared/validation/json.js'
-import { generateTerrainDocument, generateTerrainDocumentV4, terrainGenerationInputV4Schema, terrainGenerationResultV4Schema, terrainGenerationInputSchema, terrainGenerationResultSchema, type TerrainGenerationResult } from '../../shared/terrain-generation/generate.js'
+import { generateTerrainDocument, generateTerrainDocumentV4, terrainGenerationInputV4Schema, terrainGenerationResultV4Schema, terrainGenerationInputSchema, terrainGenerationResultSchema,
+  generateTerrainDocumentV14, terrainGenerationInputV14Schema, terrainGenerationResultV14Schema, type TerrainGenerationResult } from '../../shared/terrain-generation/generate.js'
 import { composeTerrainDocument, emptyTerrainDocument } from '../../shared/terrain-generation/compose.js'
 import type { terrainCommandCost } from '../../shared/terrain-generation/cost.js'
 import { assertTerrainBudget } from '../../shared/terrain-generation/cost.js'
@@ -48,7 +50,8 @@ export async function prepareTerrainProject(base:EditableProject,input:unknown,o
   const owned=await validateEditableProject(captureEditableDraft(base),options.validation), raw=captureJson(input)
   const version=options.budget&&raw&&typeof raw==='object'&&'algorithmVersion'in raw?raw.algorithmVersion:undefined
   const coastal = coastalGenerationRecipe(version)
-  const request=options.budget?(coastal?.input ?? (version===9?terrainGenerationInputV9Schema:version===8?terrainGenerationInputV8Schema:version===7?terrainGenerationInputV7Schema:version===6?terrainGenerationInputV6Schema:version===5?terrainGenerationInputV5Schema:terrainGenerationInputV4Schema)).parse(raw):terrainGenerationInputSchema.parse(raw)
+  const request=options.budget?(coastal?.input ?? (version===INLAND_TERRAIN_VERSION ? terrainGenerationInputV14Schema
+    : version===9?terrainGenerationInputV9Schema:version===8?terrainGenerationInputV8Schema:version===7?terrainGenerationInputV7Schema:version===6?terrainGenerationInputV6Schema:version===5?terrainGenerationInputV5Schema:terrainGenerationInputV4Schema)).parse(raw):terrainGenerationInputSchema.parse(raw)
   if (options.budget && request.algorithmVersion===7) {
     if (options.budget.profileId!==request.budgetProfileId) throw new Error('自动地表配方7与选定预算档位不同。')
     const result=terrainGenerationResultV7Schema.parse(generateTerrainDocumentV7(owned.document,request,options.birthToken))
@@ -73,8 +76,10 @@ export async function prepareTerrainProject(base:EditableProject,input:unknown,o
     if(cost.total!==result.cost.total)throw new Error('完整工程资源与历史物化后的自动地表成本不同。')
     return {project:materialized,cost,result:freezeJson(result),input:freezeJson(request),usage}
   }
-  const generator = coastal?.generate ?? (request.algorithmVersion===9 ? generateTerrainDocumentV9 : request.algorithmVersion===8 ? generateTerrainDocumentV8 : request.algorithmVersion===5 ? generateTerrainDocumentV5 : generateTerrainDocumentV4)
-  const budgetedSchema = coastal?.result ?? (request.algorithmVersion===9 ? terrainGenerationResultV9Schema : request.algorithmVersion===8 ? terrainGenerationResultV8Schema : request.algorithmVersion===5 ? terrainGenerationResultV5Schema : terrainGenerationResultV4Schema)
+  const generator = coastal?.generate ?? (request.algorithmVersion===INLAND_TERRAIN_VERSION ? generateTerrainDocumentV14
+    : request.algorithmVersion===9 ? generateTerrainDocumentV9 : request.algorithmVersion===8 ? generateTerrainDocumentV8 : request.algorithmVersion===5 ? generateTerrainDocumentV5 : generateTerrainDocumentV4)
+  const budgetedSchema = coastal?.result ?? (request.algorithmVersion===INLAND_TERRAIN_VERSION ? terrainGenerationResultV14Schema
+    : request.algorithmVersion===9 ? terrainGenerationResultV9Schema : request.algorithmVersion===8 ? terrainGenerationResultV8Schema : request.algorithmVersion===5 ? terrainGenerationResultV5Schema : terrainGenerationResultV4Schema)
   const generated=options.budget?generator(owned.document,request):generateTerrainDocument(owned.document,request)
   // Match the new transport's strict managed-map boundary. The composer owns
   // stable recipe-array order; legacy algorithms retain their original path.

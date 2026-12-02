@@ -13,6 +13,7 @@ import { naturalStoneAssetId, naturalStoneDefinitionId, type NaturalStoneKey } f
 import { terrainVariantV2AssetId } from '../../../shared/visual/terrain-variant-v2-specs.js'
 import { cloneJson } from '../../../shared/validation/json.js'
 import { newMapArtStyle } from '../../../shared/visual/art-style.js'
+import type { CanyonDetailFinish } from '../../../shared/terrain-generation/recipe-capabilities.js'
 import { visualBase } from '../../../shared/visual/base.js'
 import { createTerrainVariantCatalogDocument } from './terrain-variant-catalog.js'
 import { createTerrainVariantV2CatalogDocument } from './terrain-variant-v2-catalog.js'
@@ -141,6 +142,19 @@ export async function createShoreBlankProject(...args: Parameters<typeof createS
 
 export function createCoastalAscentBlankProject(palette: ShoreVisualPalette, options: BlankOptions, signal?: AbortSignal) {
   return createShoreBlankProject(palette, options, signal, false, false, undefined, 'naturalStone')
+}
+
+export async function createInlandBlankProject(options: BlankOptions, signal?: AbortSignal, finish?: CanyonDetailFinish, compact = false) {
+  const { scene, batches } = await createShoreBlankContent('island', options, signal, false, false,
+    new Set(finish ? ['fern-full-crown'] : ['pine-branched', 'oak-spreading', 'hazel-bush', 'fern-full-crown']), 'naturalStone')
+  if (finish) {
+    const { appendCanyonDetailArt } = await import('./canyon-detail-palette.js')
+    signal?.throwIfAborted()
+    // The river generator sets sunlight after it knows the valley orientation.
+    delete Object.values(scene.floors)[0].environment
+    batches.push(appendCanyonDetailArt(scene, compact))
+  }
+  return materializeVisualArtBatches(scene, batches, signal)
 }
 
 export function createLandscapeBlankContent(options: BlankOptions, signal?: AbortSignal) {

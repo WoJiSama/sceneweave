@@ -1,6 +1,6 @@
 import type { SceneDocument } from '../../shared/model/scene.js'
 import { getLegacyGeneration } from '../../shared/terrain-generation/composition-contracts.js'
-import { isCoastalAscentVersion, supportsProfiledTerrainEdit } from '../../shared/terrain-generation/recipe-capabilities.js'
+import { INLAND_TERRAIN_VERSION, isCoastalAscentVersion, supportsProfiledTerrainEdit } from '../../shared/terrain-generation/recipe-capabilities.js'
 import { parseTaskBudgetProfile, selectTaskBudget, taskBudgetProfile, type TaskBudgetProfile } from '../../shared/budget/task-budget.js'
 
 /** A new local task selects its own envelope from current persisted geometry.
@@ -16,6 +16,6 @@ export function selectTerrainEditBudget(document: SceneDocument, requested?: Tas
   if (requested) return parseTaskBudgetProfile(requested)
   const selected = selectTaskBudget({ task: 'local-edit', widthMm: document.exportBoundsMm.width,
     heightMm: document.exportBoundsMm.height, quality: 'standard', device: 'standard' })
-  const needsStandard = recipes.some(recipe => [5, 8, 9].includes(recipe.recipeVersion) || isCoastalAscentVersion(recipe.recipeVersion))
+  const needsStandard = recipes.some(recipe => [5, 8, 9, INLAND_TERRAIN_VERSION].includes(recipe.recipeVersion) || isCoastalAscentVersion(recipe.recipeVersion))
   return selected.profileId === 'small' && needsStandard ? taskBudgetProfile('standard') : selected
 }

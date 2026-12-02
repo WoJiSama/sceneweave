@@ -34,4 +34,5 @@ it('reports insufficient automatic device envelope before starting the surface t
   vi.spyOn(performance, 'now').mockImplementation(() => time++)
   const { selectBrowserGenerationBudget } = await import('./budget.js')
   expect(() => selectBrowserGenerationBudget({ widthMm: 24000, heightMm: 18000, quality: 'standard', surfaceRecipe: 1 })).toThrow('标准容量')
+  expect(selectBrowserGenerationBudget({ widthMm: 120000, heightMm: 90000, quality: 'standard', surfaceRecipe: 'canyon' }).profileId).toBe('small')
 })

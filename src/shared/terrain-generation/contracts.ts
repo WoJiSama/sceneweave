@@ -3,6 +3,8 @@ import { volcanoParametersSchema, volcanoParametersV2Schema } from '../generatio
 import { interiorLayoutParametersSchema, interiorFurnitureRoleSchema, interiorMaterialRoleSchema, supportedInteriorParametersSchema, approachedInteriorParametersSchema, directedInteriorLayoutParametersSchema, directedApproachedInteriorParametersSchema, programmedInteriorLayoutParametersSchema, INTERIOR_PROGRAM_VERSION } from '../generation/domains/interior/contracts.js'
 import { forestParametersSchema, forestFixedPropRoleSchema } from '../generation/domains/forest/contracts.js'
 import { mixedParametersSchema, mixedVolcanoParametersSchema, mixedMaterialRoleSchema, mixedPropRoleSchema, MIXED_VOLCANO_LAYOUT_VERSION } from '../generation/domains/mixed/contracts.js'
+import { terrainGuideSchema } from './terrain-guide.js'
+import { CANYON_DETAIL_FINISH, INLAND_TERRAIN_KINDS, INLAND_TERRAIN_VERSION } from './recipe-capabilities.js'
 
 /** Strict persisted terrain contracts. Algorithms, platform IO and scene validation are separate. */
 const id = z.string().min(1).max(256).refine(value => value !== '__proto__', '保留 ID')
@@ -34,7 +36,7 @@ export const generationReferenceSchema = z.object({ kind: z.enum(['terrainArea',
 const referenceList = z.array(generationReferenceSchema).max(8192).refine(unique, '引用不能重复')
 export const generationParametersSchema = z.object({ widthMm: nonnegative, minWidthMm: nonnegative, maxWidthMm: nonnegative,
   roughness: unit, densityFactor: unit }).strict().refine(value => value.minWidthMm <= value.maxWidthMm, '宽度范围无效')
-export const naturalGenerationRecipeSchema = z.object({ id, recipeVersion: positive, algorithmId: id, algorithmVersion: positive,
+const naturalRecipeBase = z.object({ id, recipeVersion: positive, algorithmId: id, algorithmVersion: positive,
   mapMode: z.enum(['scene', 'regional']), seed: z.string().min(1).max(128),
   parameters: z.object({ terrainKind: z.enum(['island', 'coast', 'river', 'lake', 'forest', 'hill', 'mixed']),
     seaElevationMm: int, landElevationMm: int, plateauElevationMm: int, roughness: unit, densityFactor: unit,
@@ -43,8 +45,21 @@ export const naturalGenerationRecipeSchema = z.object({ id, recipeVersion: posit
   props: z.array(z.object({ role: z.enum(['tree', 'rock', 'shrub', 'debris']), ref: versionRef }).strict()).max(64).refine(unique),
   precision: z.object({ sampleSpacingMm: positive, toleranceMm: positive, noiseCellMm: positive }).strict(),
 }).strict()
+const inlandGenerationRecipe = naturalRecipeBase.extend({
+  algorithmId: z.literal('terrain-scene-t3'), algorithmVersion: z.literal(INLAND_TERRAIN_VERSION), recipeVersion: z.literal(INLAND_TERRAIN_VERSION),
+  mapMode: z.literal('scene'),
+  parameters: naturalRecipeBase.shape.parameters.extend({
+    terrainKind: z.enum(INLAND_TERRAIN_KINDS), guide: terrainGuideSchema.optional(), finish: z.literal(CANYON_DETAIL_FINISH).optional(),
+  }),
+}).refine(({ parameters }) => !parameters.guide?.river || parameters.terrainKind === 'river' || parameters.terrainKind === 'mixed',
+  '河道导向需要河谷或混合地形。')
+  .refine(({ parameters }) => !parameters.finish || parameters.terrainKind === 'river', '河谷细节外观需要河谷地形。')
+export const naturalGenerationRecipeSchema = z.union([
+  naturalRecipeBase.refine(row => row.algorithmId !== 'terrain-scene-t3' || row.algorithmVersion !== INLAND_TERRAIN_VERSION),
+  inlandGenerationRecipe,
+])
 /** Independent domain source; old natural records retain their exact shape. */
-const interiorGenerationRecipeV2Schema = naturalGenerationRecipeSchema.extend({
+const interiorGenerationRecipeV2Schema = naturalRecipeBase.extend({
   domain: z.literal('interior'), recipeVersion: z.literal(2), algorithmId: z.literal('interior-layout'), algorithmVersion: z.literal(2), mapMode: z.literal('scene'),
   parameters: interiorLayoutParametersSchema,
   materials: z.array(z.object({ role: interiorMaterialRoleSchema, ref: versionRef }).strict()).max(3).refine(rows => new Set(rows.map(row => row.role)).size === rows.length),
@@ -98,7 +113,7 @@ const supportedInteriorGenerationRecipeV18Schema = supportedInteriorGenerationRe
 const supportedInteriorGenerationRecipeV19Schema = supportedInteriorGenerationRecipeV1Schema.extend({ recipeVersion: z.literal(19), algorithmVersion: z.literal(19), parameters: approachedInteriorParametersSchema }).strict()
 const supportedInteriorGenerationRecipeV20Schema = supportedInteriorGenerationRecipeV1Schema.extend({ recipeVersion: z.literal(20), algorithmVersion: z.literal(20), parameters: directedApproachedInteriorParametersSchema }).strict()
 export const supportedInteriorGenerationRecipeSchema = z.union([supportedInteriorGenerationRecipeV1Schema, supportedInteriorGenerationRecipeV2Schema, supportedInteriorGenerationRecipeV3Schema, supportedInteriorGenerationRecipeV4Schema, supportedInteriorGenerationRecipeV5Schema, supportedInteriorGenerationRecipeV6Schema, supportedInteriorGenerationRecipeV7Schema, supportedInteriorGenerationRecipeV8Schema, supportedInteriorGenerationRecipeV9Schema, supportedInteriorGenerationRecipeV10Schema, supportedInteriorGenerationRecipeV11Schema, supportedInteriorGenerationRecipeV12Schema, supportedInteriorGenerationRecipeV13Schema, supportedInteriorGenerationRecipeV14Schema, supportedInteriorGenerationRecipeV15Schema, supportedInteriorGenerationRecipeV16Schema, supportedInteriorGenerationRecipeV17Schema, supportedInteriorGenerationRecipeV18Schema, supportedInteriorGenerationRecipeV19Schema, supportedInteriorGenerationRecipeV20Schema])
-const forestGenerationRecipeV1Schema = naturalGenerationRecipeSchema.extend({
+const forestGenerationRecipeV1Schema = naturalRecipeBase.extend({
   domain: z.literal('forest'), recipeVersion: z.literal(1), algorithmId: z.literal('forest-layout'), algorithmVersion: z.literal(1), mapMode: z.literal('scene'),
   parameters: forestParametersSchema,
   materials: z.array(z.object({ role: z.enum(['ground', 'path']), ref: versionRef }).strict()).max(21).refine(unique),
@@ -106,7 +121,7 @@ const forestGenerationRecipeV1Schema = naturalGenerationRecipeSchema.extend({
 }).strict()
 const forestGenerationRecipeV2Schema = forestGenerationRecipeV1Schema.extend({ recipeVersion: z.literal(2), algorithmVersion: z.literal(2) }).strict()
 export const forestGenerationRecipeSchema = z.union([forestGenerationRecipeV1Schema, forestGenerationRecipeV2Schema])
-const volcanoGenerationRecipeV1Schema = naturalGenerationRecipeSchema.extend({
+const volcanoGenerationRecipeV1Schema = naturalRecipeBase.extend({
   domain: z.literal('volcano'), recipeVersion: z.literal(1), algorithmId: z.literal('volcano-layout'), algorithmVersion: z.literal(1), mapMode: z.literal('scene'),
   parameters: volcanoParametersSchema,
   materials: z.array(z.object({ role: z.enum(['ground', 'mountain', 'crater', 'platform', 'flow', 'route']), ref: versionRef }).strict()).length(6).refine(rows => new Set(rows.map(row => row.role)).size === rows.length),
@@ -115,7 +130,7 @@ const volcanoGenerationRecipeV1Schema = naturalGenerationRecipeSchema.extend({
 export const volcanoGenerationRecipeSchema = z.union([volcanoGenerationRecipeV1Schema, volcanoGenerationRecipeV1Schema.extend({
   recipeVersion: z.literal(2), algorithmVersion: z.literal(2), parameters: volcanoParametersV2Schema,
 })])
-const mixedGenerationRecipeV1Schema = naturalGenerationRecipeSchema.extend({
+const mixedGenerationRecipeV1Schema = naturalRecipeBase.extend({
   domain: z.literal('mixed'), recipeVersion: z.literal(1), algorithmId: z.literal('mixed-layout'), algorithmVersion: z.literal(1), mapMode: z.literal('scene'),
   parameters: mixedParametersSchema,
   materials: z.array(z.object({ role: mixedMaterialRoleSchema, ref: versionRef }).strict()).max(32).refine(unique),

@@ -7,6 +7,8 @@ import { TERRAIN_CONTRACT_LIMITS, type GenerationSystem1, type GenerationSystem3
 import { getLegacyGeneration, legacyTerrainView, type LegacyTerrainScene } from './composition-contracts.js'
 import { normalizeTerrainStroke, terrainStrokePolygon } from './stroke.js'
 import { surroundingsEntityHash, surroundingsOutputHash } from './surroundings.js'
+import { INLAND_TERRAIN_VERSION, supportsProfiledTerrainEdit } from './recipe-capabilities.js'
+import { offsetTerrainGuide, terrainGuideFits } from './terrain-guide.js'
 import { polygonBoolean } from '../geometry/polygon-boolean.js'
 import { checkTerrainRoute } from '../geometry/terrain-travel.js'
 import { openingEndpoints, roomPoints } from '../geometry/geometry.js'
@@ -275,6 +277,12 @@ export function validateTerrainContracts(input: SceneDocument): Issue[] {
   }
   for (const rule of Object.values(doc.generation.rules)) {
     const recipe = doc.generation.recipes[rule.recipeRef.id]
+    if (recipe && 'guide' in recipe.parameters && recipe.parameters.guide) {
+      const floor = doc.floors[rule.floorId]?.boundsMm
+      if (!floor || !terrainGuideFits(offsetTerrainGuide(recipe.parameters.guide, { x: -floor.x, y: -floor.y }), floor)) {
+        fail('TERRAIN_GUIDE_SCOPE', '地形草图需要位于生成规则所属楼层内。', recipe.id)
+      }
+    }
     if ((rule.kind === 'building') !== !!(recipe && 'domain' in recipe && recipe.domain === 'interior')) fail('BUILDING_RULE_RECIPE', '室内规则须引用对应领域的严格配方。', rule.id)
     if ((rule.kind === 'forest') !== !!(recipe && 'domain' in recipe && recipe.domain === 'forest')) fail('FOREST_RULE_RECIPE', '森林规则须引用对应领域的严格配方。', rule.id)
     if ((rule.kind === 'volcano') !== !!(recipe && 'domain' in recipe && recipe.domain === 'volcano')) fail('VOLCANO_RULE_RECIPE', '火山规则须引用对应领域严格配方。', rule.id)
@@ -429,8 +437,13 @@ export function detachChangedOutputs(beforeInput: SceneDocument, nextInput: Scen
     const inputHash = generationInputHash(nextInput, rule), outputHash = managedOutputHash(nextInput, rule)
     if (rule.inputHash !== inputHash || rule.managedOutputHash !== outputHash) {
       assertRuleUnlocked(rule.id)
+      const recipe = next.generation.recipes[rule.recipeRef.id]
+      // The inland generator tracks manual outputs independently. Other live outputs
+      // may still follow their own protected shore or scenery edits.
+      const retainIndependentOutputs = rule.kind === 'terrain' && rule.inputHash === inputHash
+        && recipe?.algorithmVersion === INLAND_TERRAIN_VERSION && supportsProfiledTerrainEdit(recipe)
       rule.inputHash = inputHash; rule.managedOutputHash = outputHash
-      if (rule.state === 'active') rule.state = 'paused'
+      if (rule.state === 'active' && !retainIndependentOutputs) rule.state = 'paused'
       cost++; changed = true
     }
   }

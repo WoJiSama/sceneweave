@@ -21,6 +21,7 @@ import { LANDSCAPE_GROUND_SCATTER_VERSION } from '../geometry/scatter-algorithm.
 import { VOLCANO_CALDERA_VERSION } from '../generation/domains/volcano/contracts.js'
 import { MIXED_VOLCANO_LAYOUT_VERSION } from '../generation/domains/mixed/contracts.js'
 import { INTERIOR_PROGRAM_VERSION } from '../generation/domains/interior/contracts.js'
+import { CANYON_DETAIL_FINISH, INLAND_TERRAIN_VERSION } from '../terrain-generation/recipe-capabilities.js'
 
 export type PackageRole = 'scene' | 'identity' | 'appearance' | 'sources' | 'extensions' | 'history'
   | 'snapshot-scene' | 'snapshot-identity' | 'snapshot-appearance' | 'snapshot-sources' | 'snapshot-extensions' | 'asset' | 'license' | 'source'
@@ -45,8 +46,11 @@ function documentReaderVersion(document: ProjectData['document'] | undefined) {
   const recipes = Object.values(document?.generation?.legacy.recipes ?? {})
   const decks = Object.values(document?.paths ?? {}).map(path => path?.assembly?.bridge?.deckAppearance)
   if (terrain.some(area => area?.reliefFinish === 'canyon-strata-v1' || area?.waterSurface?.flow === 'mountain-stream-v2')
+    || recipes.some(recipe => recipe.algorithmId === 'terrain-scene-t3' && recipe.algorithmVersion === INLAND_TERRAIN_VERSION
+      && 'finish' in recipe.parameters && recipe.parameters.finish === CANYON_DETAIL_FINISH)
     || decks.some(appearance => appearance === 'rough-boards-v2')) return PROJECT_CANYON_DETAIL_READER_VERSION
   if (terrain.some(area => area?.waterSurface?.flow === 'mountain-stream')
+    || recipes.some(recipe => recipe.algorithmId === 'terrain-scene-t3' && recipe.algorithmVersion === INLAND_TERRAIN_VERSION)
     || decks.some(appearance => appearance === 'rough-boards-v1')) return PROJECT_INLAND_TERRAIN_READER_VERSION
   if (decks.some(Boolean)) return PROJECT_TIMBER_DECK_READER_VERSION
   if (document?.mapLayout || Object.values(document?.floors ?? {}).some(floor => floor?.mapGrid)) return PROJECT_MAP_LAYOUT_READER_VERSION

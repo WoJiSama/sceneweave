@@ -2,6 +2,7 @@ import type { ReadableStreamReadResult } from 'node:stream/web'
 import { BASE_MAP_LIMITS, executeBaseMapRequest, type BaseMapResponse } from '../../src/shared/terrain-generation/base-map.js'
 import { executeBaseMapRequestV2, parseBaseMapRequestV2, type BaseMapRequestV2, type BaseMapResponseV2 } from '../../src/shared/terrain-generation/base-map-v2.js'
 import { BASE_MAP_V3_LIMITS, executeBaseMapRequestV3, parseBaseMapRequestV3, type BaseMapRequestV3, type BaseMapResponseV3 } from '../../src/shared/terrain-generation/base-map-v3.js'
+import { TerrainRouteGenerationError } from '../../src/shared/terrain-generation/route-failure.js'
 import { TaskFault, type BaseMapExecutionToken } from './store.js'
 
 interface BaseMapServiceOptions {
@@ -94,7 +95,12 @@ export function createBaseMapService(options: BaseMapServiceOptions) {
           if (!owner || !options.execution) throw new TaskFault('execution_checkpoint_missing')
           token = options.execution.begin(owner, prepared)
         }
-        try { result = token && options.execution?.measure ? options.execution.measure(token, () => execute(raw)) : execute(raw) } catch (error) { if (error instanceof TaskFault) throw error; throw new TaskFault('invalid_request', 400) }
+        try { result = token && options.execution?.measure ? options.execution.measure(token, () => execute(raw)) : execute(raw) }
+        catch (error) {
+          if (error instanceof TaskFault) throw error
+          if (error instanceof TerrainRouteGenerationError) throw new TaskFault(error.code)
+          throw new TaskFault('invalid_request', 400)
+        }
         // Synchronous execution has internal hard budgets; it is not preemptible.
         if (request.signal.aborted) throw cancelled()
         let body: string

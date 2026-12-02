@@ -9,6 +9,7 @@ import { visualBase } from '../visual/base.js'
 import { sampleVisualBoundary } from '../visual/geometry.js'
 import { terrainRandomUnit } from './field.js'
 import type { VisualBoundary } from '../visual/types.js'
+import { INLAND_TERRAIN_VERSION } from './recipe-capabilities.js'
 
 const id = z.string().min(1).max(128).refine(value => value !== '__proto__')
 const mm = z.number().int().safe().min(-1_000_000_000).max(1_000_000_000)
@@ -40,6 +41,18 @@ export function canRegenerateProp(scene: SceneDocument, prop: Prop): boolean {
   if (Object.values(scene.notes).some(note => note.anchor.type === 'entity' && note.anchor.entityId === prop.id)) return false
   if ([...Object.values(scene.prefabInstances), ...Object.values(scene.scatterGroups)].some(group => Object.values(group.members).some(member => member.propId === prop.id))) return false
   return true
+}
+
+export function isInlandRiverBank(scene: SceneDocument, boundary: VisualBoundary): boolean {
+  if (boundary.closed || boundary.binding.kind !== 'terrain' || boundary.binding.sides.length !== 2) return false
+  const waterSides = boundary.binding.sides.filter(side => !!scene.terrainAreas[side.areaId]?.waterSurface)
+  if (waterSides.length !== 1) return false
+  const generation = getLegacyGeneration(scene)
+  return !!generation && Object.values(generation.rules).some(rule => {
+    const recipe = generation.recipes[rule.recipeRef.id]
+    return recipe?.algorithmId === 'terrain-scene-t3' && recipe.algorithmVersion === INLAND_TERRAIN_VERSION
+      && rule.outputs.some(output => output.kind === 'visualBoundary' && output.entityId === boundary.id)
+  })
 }
 export function propVisualPolygon(prop: Prop): PointMm[] {
   const b = prop.visualBoundsMm, angle = prop.rotationDeg * Math.PI / 180
@@ -84,8 +97,10 @@ export function surroundingsCurves(scene: SceneDocument, request: SurroundingsRe
     if(!curve||curve.floorId!==request.floorId||curve.binding.kind!=='terrain')throw new Error('外围重生成需要同Floor的现存地形轮廓。')
     const next=cloneJson(curve), sampled=sampleVisualBoundary(curve)
     const margin=Math.max(300,...Object.values(visualBase(scene)!.edgeLooks).filter(look=>look.boundaryId===id&&look.enabled).map(look=>look.widthMm*3+look.repeatMm))
+    const anchors = isInlandRiverBank(scene, curve) ? [curve.segments[0].start, curve.segments.at(-1)!.end] : []
     const shift=(p:PointMm):PointMm=>{
-      if(!contains(p,request.scopeMm,margin+request.maxDisplacementMm)||protectedPolygons.some(ring=>pointRingDistance(p,ring)<request.maxDisplacementMm+margin))return p
+      if(anchors.some(anchor => p.x === anchor.x && p.y === anchor.y)
+        || !contains(p,request.scopeMm,margin+request.maxDisplacementMm)||protectedPolygons.some(ring=>pointRingDistance(p,ring)<request.maxDisplacementMm+margin))return p
       const nearest=sampled.samples.reduce((best,row)=>Math.hypot(row.positionMm.x-p.x,row.positionMm.y-p.y)<Math.hypot(best.positionMm.x-p.x,best.positionMm.y-p.y)?row:best)
       const amount=(terrainRandomUnit(request.seed,`surroundings/${id}/${p.x}/${p.y}`)*2-1)*request.maxDisplacementMm
       return {x:Math.round(p.x+nearest.tangent.y*amount),y:Math.round(p.y-nearest.tangent.x*amount)}
@@ -95,12 +110,13 @@ export function surroundingsCurves(scene: SceneDocument, request: SurroundingsRe
   })
 }
 /** Reuses stable live IDs and all non-geometry fields; never revives a deleted output. */
-export function regenerateSurroundingsScenery(scene: SceneDocument, before: SceneDocument, request: SurroundingsRequest): void {
+export function regenerateSurroundingsScenery(scene: SceneDocument, before: SceneDocument,
+  request: Pick<SurroundingsRequest, 'regenerateScenery' | 'floorId' | 'scopeMm' | 'seed'>, affected?: BoundsMm): void {
   if(!request.regenerateScenery)return
   const protectedPolygons=surroundingsProtectedPolygons(scene,request.floorId)
   const exclusions=Object.values(getLegacyGeneration(scene)!.exclusions).filter(row=>row.floorId===request.floorId).map(row=>row.boundaryMm)
   for(const prop of Object.values(scene.props).sort((a,b)=>a.id.localeCompare(b.id))){
-    if(prop.floorId!==request.floorId||!canRegenerateProp(before,prop)||!propVisualPolygon(prop).every(p=>contains(p,request.scopeMm))||!propFootprint(prop).every(p=>contains(p,request.scopeMm)))continue
+    if(prop.floorId!==request.floorId||affected&&!contains(prop.positionMm,affected)||!canRegenerateProp(before,prop)||!propVisualPolygon(prop).every(p=>contains(p,request.scopeMm))||!propFootprint(prop).every(p=>contains(p,request.scopeMm)))continue
     const owner=Object.values(getLegacyGeneration(before)!.ownership).find(row=>row.target.entityId===prop.id)!
     const rule=getLegacyGeneration(before)!.rules[owner.ruleId]
     if(rule.editLocked||before.userLayers[rule.layerId]?.editLocked)throw new Error(`外围自动布景规则已锁定：${rule.id}。`)
@@ -108,12 +124,12 @@ export function regenerateSurroundingsScenery(scene: SceneDocument, before: Scen
     for(let index=0;index<48;index++){
       prop.positionMm={x:Math.round(original.x+(terrainRandomUnit(request.seed,`${owner.outputKey}/${index}/x`)*2-1)*1800),y:Math.round(original.y+(terrainRandomUnit(request.seed,`${owner.outputKey}/${index}/y`)*2-1)*1800)}
       const footprint=propFootprint(prop),visual=propVisualPolygon(prop)
-      if(![...footprint,...visual].every(p=>contains(p,request.scopeMm))||!supportedPolygon(scene,footprint,prop.supportRef,prop.floorId))continue
+      if(affected&&!contains(prop.positionMm,affected)||![...footprint,...visual].every(p=>contains(p,request.scopeMm))||!supportedPolygon(scene,footprint,prop.supportRef,prop.floorId))continue
       if(protectedPolygons.some(ring=>polygonDistance(footprint,ring)<300||polygonDistance(visual,ring)<200)||exclusions.some(ring=>polygonDistance(footprint,ring)<1))continue
       if(Object.values(scene.props).some(other=>other.id!==prop.id&&other.floorId===prop.floorId&&polygonDistance(footprint,propFootprint(other))<300))continue
       break
     }
     const footprint=propFootprint(prop),visual=propVisualPolygon(prop)
-    if(![...footprint,...visual].every(p=>contains(p,request.scopeMm))||!supportedPolygon(scene,footprint,prop.supportRef,prop.floorId)||protectedPolygons.some(ring=>polygonDistance(footprint,ring)<300||polygonDistance(visual,ring)<200)||exclusions.some(ring=>polygonDistance(footprint,ring)<1)||Object.values(scene.props).some(other=>other.id!==prop.id&&other.floorId===prop.floorId&&polygonDistance(footprint,propFootprint(other))<300))prop.positionMm=original
+    if(affected&&!contains(prop.positionMm,affected)||![...footprint,...visual].every(p=>contains(p,request.scopeMm))||!supportedPolygon(scene,footprint,prop.supportRef,prop.floorId)||protectedPolygons.some(ring=>polygonDistance(footprint,ring)<300||polygonDistance(visual,ring)<200)||exclusions.some(ring=>polygonDistance(footprint,ring)<1)||Object.values(scene.props).some(other=>other.id!==prop.id&&other.floorId===prop.floorId&&polygonDistance(footprint,propFootprint(other))<300))prop.positionMm=original
   }
 }

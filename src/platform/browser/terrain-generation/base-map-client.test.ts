@@ -10,6 +10,7 @@ import { CONTINUATION_POLICY, BUDGET_POLICY_HASHES } from '../../../shared/ai/bu
 import type { ConnectionInfo } from '../../../shared/ai/protocol.js'
 import { prepareBaseMapRequestV3, executeBaseMapRequestV3, type BaseMapRequestV3, type BaseMapResponseV3 } from '../../../shared/terrain-generation/base-map-v3.js'
 import { TASK_BUDGET_PROFILES } from '../../../shared/budget/task-budget.js'
+import { CANYON_DETAIL_FINISH, INLAND_TERRAIN_VERSION } from '../../../shared/terrain-generation/recipe-capabilities.js'
 import type { BaseMapGenerationExecution } from './base-map-client.js'
 
 let terrainRequest: BaseMapRequest, terrainResponse: BaseMapResponse, compositionRequest: BaseMapRequest, compositionResponse: BaseMapResponse
@@ -50,6 +51,14 @@ const released = (worker: MockWorker) => {
 }
 const jsonResponse = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } })
 afterEach(() => { for (const client of clients.splice(0)) client.dispose(); vi.useRealTimers(); vi.restoreAllMocks() })
+
+function requestedRoute(crossing: 'ground' | 'bridge') {
+  const { base, requestId, workspaceSceneId, checkpoint, operationEpoch } = terrainRequest
+  return prepareBaseMapRequest({ base, requestId, workspaceSceneId, checkpoint, operationEpoch, generation: { kind: 'terrain', input: {
+    sceneId: base.sceneId, kind: 'mixed', seed: 'terrain-v1-0', widthMm: 48000, heightMm: 36000,
+    route: { from: { x: 0, y: 0 }, to: { x: 21000, y: 13500 }, widthMm: 1000, crossing },
+  } } })
+}
 
 describe('program base-map transport uses one explicit offline or server path', () => {
   it.each(['terrain', 'composition'] as const)('round trips the exact %s request through the offline Worker without network', async kind => {
@@ -98,6 +107,33 @@ describe('program base-map transport uses one explicit offline or server path', 
       await expect(pending).rejects.not.toThrow('sensitive fixture diagnostic'); released(workers[0])
     }
     expect(executeBaseMapWorkerRequest({ invalid: true })).toEqual({ type: 'error', message: '程序底图生成失败，请检查输入或缩小范围。' })
+  })
+
+  it('rejects custom bridges before starting either transport', async () => {
+    const { client, createWorker, fetcher } = setup(), request = requestedRoute('bridge')
+    for (const options of [{}, { server }]) {
+      await expect(client.generate(request, options)).rejects.toMatchObject({ code: 'invalid_input', message: expect.stringContaining('采用地形后用') })
+    }
+    expect(createWorker).not.toHaveBeenCalled()
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
+  it('surfaces allowlisted route feedback from the worker and the server without showing remote diagnostic text', async () => {
+    const request = requestedRoute('ground'), failure = executeBaseMapWorkerRequest(request)
+    expect(failure).toEqual({ type: 'error', code: 'terrain_route_search_failed' })
+    const offline = setup(), pending = offline.client.generate(request)
+    offline.workers[0].emit(failure)
+    const expected = { code: 'generation_failed', message: '本次未找到满足净宽的指定路线。请移动起点或终点、调小净宽，或在有浅滩时选择「允许真实浅滩」。' }
+    await expect(pending).rejects.toMatchObject(expected)
+    released(offline.workers[0])
+
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ schemaVersion: 1,
+      error: { code: 'terrain_route_search_failed', message: 'private server detail', retryable: false, requestState: 'not_sent' },
+    }), { status: 409, headers: { 'Content-Type': 'application/json' } }))
+    const remote = setup({ fetcher })
+    await expect(remote.client.generate(request, { server })).rejects.toMatchObject(expected)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(remote.createWorker).not.toHaveBeenCalled()
   })
 
   it('checks baseline guards before allocation and after receiving a valid result', async () => {
@@ -389,6 +425,28 @@ describe('profile-bound v3 base-map transport', () => {
     ])
     expect(current.mock.calls[1][1]?.body).toBe(canonicalJson(request))
     expect(currentClient.createWorker).not.toHaveBeenCalled()
+  })
+  it('requires the canyon finish capability before sending scene metadata', async () => {
+    const { base } = request
+    const generation = { kind: 'terrain', input: { sceneId: base.sceneId, kind: 'river', seed: 'terrain-v1-0',
+      algorithmVersion: INLAND_TERRAIN_VERSION, budgetProfileId: 'small', quality: 'standard',
+      widthMm: 24000, heightMm: 18000, finish: CANYON_DETAIL_FINISH } }
+    const canyon = prepareBaseMapRequestV3({ requestId: 'canyon-request', workspaceSceneId: 'current-workspace',
+      checkpoint: 4, operationEpoch: 7, base, flowId: 'canyon-flow', profile: TASK_BUDGET_PROFILES.small, generation })
+    const selector = 'terrain-scene-v14-canyon-detail-v1'
+    const older = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(capabilities({ baseMapSelectors: ['terrain-scene-v14'] })))
+    const { client, createWorker } = setup({ fetcher: older })
+    await expect(client.generate(canyon, { server })).rejects.toMatchObject({ code: 'unavailable' })
+    expect(older.mock.calls.map(([url]) => String(url))).toEqual([`https://ai.example.test/v1/capabilities?baseMapSelector=${selector}`])
+    expect(createWorker).not.toHaveBeenCalled()
+
+    const supported = vi.fn<typeof fetch>().mockImplementation(url => Promise.resolve(String(url).includes('/capabilities?')
+      ? jsonResponse(capabilities({ baseMapSelectors: [selector] })) : new Response('', { status: 503 })))
+    const current = setup({ fetcher: supported })
+    await expect(current.client.generate(canyon, { server })).rejects.toMatchObject({ code: 'generation_failed' })
+    expect(supported).toHaveBeenCalledTimes(2)
+    expect(supported.mock.calls[1][1]?.body).toBe(canonicalJson(canyon))
+    expect(current.createWorker).not.toHaveBeenCalled()
   })
   it('executes v3 in the Worker and preserves its multidimensional result without network', async () => {
     const { client, workers, fetcher } = setup(), pending = client.generate(request)
