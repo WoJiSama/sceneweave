@@ -37,6 +37,8 @@ export interface CompositionContent { document: SceneDocument; historyIdentity: 
 export type AppearanceScope = { kind: 'targets'; ids: string[] } | { kind: 'layer'; layerId: string }
 export interface AppearanceScopePlan { targetIds: string[]; inapplicableIds: string[]; affectedIds: string[]; commandCost: number }
 export type CompositionCommand = SceneCommand | PublishPathStyleCommand
+  | import('../floors/copy-map.js').CopyMap
+  | import('../floors/map-bases.js').MapBasisCommand
   | import('../appearance/prefab-revisions.js').PublishPrefabRevision
   | import('../appearance/prefab-revisions.js').SyncPrefabRevision
   | { type: 'setAppearanceAdjustment'; scope: AppearanceScope; adjustment: AppearanceAdjustment }

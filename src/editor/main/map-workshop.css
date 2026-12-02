@@ -1,0 +1,33 @@
+.map-workshop { position: relative; display: inline-flex; align-items: center; gap: .25rem; }
+.map-workshop__trigger, .map-workshop__actions button { display: inline-flex; align-items: center; gap: .33rem; }
+.map-workshop__panel {
+  position: absolute;
+  z-index: 12;
+  inset: calc(100% + .4rem) auto auto 0;
+  width: min(22rem, calc(100vw - 2rem));
+  max-height: min(72vh, 39rem);
+  overflow: auto;
+  padding: .8rem;
+  border: 1px solid #a8ad9b;
+  border-radius: .65rem;
+  background: #faf7ed;
+  color: #263f36;
+  box-shadow: 0 .5rem 1.5rem #243b3040;
+}
+.map-workshop__heading, .map-workshop__actions, .map-workshop__routes li {
+  display: flex; align-items: center; gap: .35rem; flex-wrap: wrap;
+}
+.map-workshop__heading { justify-content: space-between; margin-bottom: .5rem; }
+.map-workshop__row {
+  display: block; width: 100%; text-align: left; margin: .12rem 0; padding: .4rem .55rem;
+  border: 1px solid transparent; border-radius: .3rem; background: transparent; color: inherit; cursor: pointer;
+}
+.map-workshop__row:hover, .map-workshop__row[aria-pressed=true] { background: #e6ede2; border-color: #a5baad; }
+.map-workshop__place { margin: .45rem 0; padding-left: .55rem; border-left: 2px solid #c5cbb5; }
+.map-workshop__place h3 { font-size: .875rem; margin: .2rem 0; }
+.map-workshop__panel details { border-top: 1px solid #d9daca; margin-top: .5rem; padding-top: .45rem; }
+.map-workshop__panel fieldset { border: 0; padding: .4rem 0; display: grid; gap: .35rem; min-width: 0; }
+.map-workshop__panel label { display: grid; gap: .15rem; }
+.map-workshop__panel label.map-workshop__check { display: flex; align-items: center; gap: .35rem; }
+.map-workshop__routes { list-style: none; margin: .4rem 0; padding: 0; }
+.map-workshop__routes li { justify-content: space-between; margin: .2rem 0; }

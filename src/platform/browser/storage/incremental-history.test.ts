@@ -504,7 +504,7 @@ describe('explicit native IndexedDB schema4 upgrade', () => {
     const retained = row(); await source.table('projects').add(retained); source.close()
     await inspectProjectDatabase(name)
     const upgraded = db(name); await upgraded.open()
-    expect(upgraded.verno).toBe(4); expect(upgraded.backendDB().version).toBe(40)
+    expect(upgraded.verno).toBe(5); expect(upgraded.backendDB().version).toBe(50)
     expect(await upgraded.projects.get(retained.sceneId)).toEqual(retained)
     expect(await upgraded.historyVersions.count()).toBe(0)
   })

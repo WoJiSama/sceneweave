@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { EditableProject } from '../../application/workspace/project'
 import { toBundle } from '../../application/workspace/project'
 import { renderEditorProject } from '../../platform/browser/render/renderer'
+import { visibleMapFloors } from '../../shared/floors/map-layout'
 
 /** Generic multi-Floor overview. Ships and buildings use the same editor. */
 export default function FloorOverview({ project, floorId, disabled, onNavigate }: {
@@ -9,13 +10,13 @@ export default function FloorOverview({ project, floorId, disabled, onNavigate }
 }) {
   const [open, setOpen] = useState(false), [page, setPage] = useState(0)
   const [images, setImages] = useState<Record<string, string>>({}), [error, setError] = useState('')
-  const floors = Object.values(project.document.floors), rows = floors.slice(page * 12, (page + 1) * 12)
+  const floors = visibleMapFloors(project.document), rows = floors.slice(page * 12, (page + 1) * 12)
   useEffect(() => setPage(0), [project.document.sceneId, floors.length])
   useEffect(() => {
     if (!open) return
     const controller = new AbortController(); setImages({}); setError('')
     void (async () => {
-      for (const floor of Object.values(project.document.floors).slice(page * 12, (page + 1) * 12)) {
+      for (const floor of visibleMapFloors(project.document).slice(page * 12, (page + 1) * 12)) {
         let canvas: HTMLCanvasElement | undefined
         try {
           canvas = await renderEditorProject(toBundle(project), { audience: 'gm', floorId: floor.id, longEdgePx: 512, signal: controller.signal })

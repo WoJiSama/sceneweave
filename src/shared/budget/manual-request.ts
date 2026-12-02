@@ -137,6 +137,7 @@ export function planManualCommandWork(document: SceneDocument, input: readonly C
         break
       }
       case 'copyProp': targets.add(command.newId); break
+      case 'copyMap': case 'publishMapBasis': case 'openMapInstance': case 'syncMapInstances': uncertainExpansion = true; break
       case 'transformBuilding': add(buildingAggregateMembers(document, command.id).filter(ref => ref.kind !== 'vertex').map(ref => ref.id)); break
       case 'moveRoom': uncertainExpansion = true; break
       case 'moveVertex': case 'setWallBlocking': case 'setWallEdgeProfile': case 'setWallThickness': case 'reverseWall': case 'splitWall': {

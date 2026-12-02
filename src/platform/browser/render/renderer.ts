@@ -55,19 +55,21 @@ export async function renderEditorProject(input: ProjectBundle, options: EditorP
 }
 
 interface PreviewFrame { key: string; frame: NonNullable<ReturnType<ArtStylePreviewCache['readFrame']>> }
-let activeArtworkFrames: { owner: WeakRef<ProjectBundle>; frames: Map<string, PreviewFrame>; svg: Map<string, Promise<NormalizedStaticSvg>>;
+let activeArtworkFrames: { owner: WeakRef<ProjectBundle>; floorId?: string; frames: Map<string, PreviewFrame>; svg: Map<string, Promise<NormalizedStaticSvg>>;
   imageBlobs: Map<string, Promise<Blob>>; imageBytes: number } | undefined
-let previewProjections: { owner: WeakRef<ProjectBundle>; projections: Map<string, { source: Projection; drawing: Projection }> } | undefined
+let previewProjections: { owner: WeakRef<ProjectBundle>; floorId?: string; projections: Map<string, { source: Projection; drawing: Projection }> } | undefined
 const hasEditorRegionOutlines = (scene: ProjectBundle['project']['document']) =>
   Object.values(scene.regions).some(region => region.showOutlineInOutput === false)
 
 function fullMapProjections(bundle: ProjectBundle, editor: EditorProjectRenderOptions, floorId?: string) {
-  if (previewProjections?.owner.deref() !== bundle) previewProjections = { owner: new WeakRef(bundle), projections: new Map() }
+  if (previewProjections?.owner.deref() !== bundle || previewProjections.floorId !== floorId) {
+    previewProjections = { owner: new WeakRef(bundle), floorId, projections: new Map() }
+  }
   const { projections } = previewProjections, { document, appearance } = bundle.project
   const key = JSON.stringify([floorId, [...(editor.hiddenLayerIds ?? [])].sort()])
   let result = projections.get(key)
   if (result) return result
-  const source = projectScene(document, 'gm', appearance, { floorId })
+  const source = mapEditorProjection(document, appearance, floorId)
   const drawing = editor.hiddenLayerIds?.size || hasEditorRegionOutlines(document)
     ? projectEditorScene(document, { floorId, hiddenLayerIds: editor.hiddenLayerIds }, appearance) : source
   result = { source, drawing }
@@ -76,10 +78,17 @@ function fullMapProjections(bundle: ProjectBundle, editor: EditorProjectRenderOp
   return result
 }
 
+function mapEditorProjection(scene: ProjectBundle['project']['document'], appearance: ProjectBundle['project']['appearance'], floorId?: string) {
+  const floor = floorId ?? Object.keys(scene.floors)[0]
+  return scene.floors[floor]?.mapGrid
+    ? projectEditorScene(scene, { floorId }, appearance)
+    : projectScene(scene, 'gm', appearance, { floorId })
+}
+
 function artStylePreviewCache(bundle: ProjectBundle, drawing: Projection, editor: EditorProjectRenderOptions,
   readVerifiedRenderBlob: typeof verifiedRenderBlob): ArtStylePreviewCache {
-  if (activeArtworkFrames?.owner.deref() !== bundle) activeArtworkFrames = {
-    owner: new WeakRef(bundle), frames: new Map(), svg: new Map(), imageBlobs: new Map(), imageBytes: 0,
+  if (activeArtworkFrames?.owner.deref() !== bundle || activeArtworkFrames.floorId !== editor.floorId) activeArtworkFrames = {
+    owner: new WeakRef(bundle), floorId: editor.floorId, frames: new Map(), svg: new Map(), imageBlobs: new Map(), imageBytes: 0,
   }
   const session = activeArtworkFrames
   const { frames } = session
@@ -143,15 +152,19 @@ async function renderInternal(input: ProjectBundle, options: RenderOptions, edit
   ])
   const project = bundle.project, scene = project.document
   checkCancelled(options.signal)
-  if (editor && activeArtworkFrames && (options.audience !== 'gm' || activeArtworkFrames.owner.deref() !== bundle)) activeArtworkFrames = undefined
-  if (editor && previewProjections && (options.audience !== 'gm' || previewProjections.owner.deref() !== bundle)) previewProjections = undefined
+  if (editor && activeArtworkFrames && (options.audience !== 'gm' || activeArtworkFrames.owner.deref() !== bundle
+    || activeArtworkFrames.floorId !== options.floorId)) activeArtworkFrames = undefined
+  if (editor && previewProjections && (options.audience !== 'gm' || previewProjections.owner.deref() !== bundle
+    || previewProjections.floorId !== options.floorId)) previewProjections = undefined
   const sources = { assetRefs: scene.assets, assets: project.assets, resources: bundle.resources, vectorSources: project.authoringSources }
   const partition = options.partitionId ? resolvePartitionOutput(scene, options.partitionId, options.audience) : undefined
   if (partition && (editor || options.floorId !== undefined && options.floorId !== partition.region.floorId)) throw new Error('分区输出需要使用它所在的楼层。')
   // The unhidden audience closure is verified before session hiding, crop or LOD.
   const fullMapPreview = editor && options.audience === 'gm' && (draftStyle || scene.artStyle) && !editor.viewBoundsMm
     ? fullMapProjections(bundle, editor, options.floorId) : undefined
-  const projection = fullMapPreview?.source ?? projectScene(scene, options.audience, project.appearance, { floorId: partition?.region.floorId ?? options.floorId })
+  const projection = fullMapPreview?.source ?? (editor && options.audience === 'gm'
+    ? mapEditorProjection(scene, project.appearance, options.floorId)
+    : projectScene(scene, options.audience, project.appearance, { floorId: partition?.region.floorId ?? options.floorId }))
   const finishPartition = (result: HTMLCanvasElement) => {
     if (!partition) return result
     const { bounds, region } = partition, sx = result.width / bounds.width, sy = result.height / bounds.height
@@ -195,7 +208,9 @@ async function renderInternal(input: ProjectBundle, options: RenderOptions, edit
   let result: HTMLCanvasElement | undefined, context: CanvasRenderingContext2D | undefined
   try {
     for (const floor of stack) {
-      const layer = floor.id === floorId ? projection : projectScene(scene, options.audience, project.appearance, { floorId: floor.id })
+      const layer = floor.id === floorId ? projection : editor && options.audience === 'gm'
+        ? mapEditorProjection(scene, project.appearance, floor.id)
+        : projectScene(scene, options.audience, project.appearance, { floorId: floor.id })
       const left = Math.max(view.x, layer.bounds.x), top = Math.max(view.y, layer.bounds.y)
       const right = Math.min(view.x + view.width, layer.bounds.x + layer.bounds.width)
       const bottom = Math.min(view.y + view.height, layer.bounds.y + layer.bounds.height)

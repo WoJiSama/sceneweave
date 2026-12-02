@@ -523,7 +523,7 @@ export class Workspace {
     this.assertCheckpoint(checkpoint)
     const imported = await this.repository.importArchive(archive)
     this.assertCheckpoint(checkpoint)
-    const project = await fromBundle(imported.project, this.validation())
+    const project = fromVerifiedBundle(await validateProjectSnapshot(imported.project, this.validation()))
     this.assertCheckpoint(checkpoint)
     this.install(project)
     return { ...imported, project: this.requireProject() }

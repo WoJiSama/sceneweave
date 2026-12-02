@@ -92,7 +92,7 @@ describe('workspace snapshot persistence', () => {
     const { repo, workspace, owner } = await setup(true)
     const original = workspace.getState().project!, hash = Object.keys(original.assets)[0]
     const row = (await repo.database.resources.get(hash))!
-    await repo.database.resources.put({ ...row, bytes: new Uint8Array(row.bytes.length) })
+    await repo.database.resources.put({ ...row, bytes: new Uint8Array(original.assets[hash].sizeBytes) })
     await workspace.updateProp('item', { rotationDeg: 25 })
     await expect(workspace.flush()).rejects.toThrow(/字节|hash|SHA|冲突/)
     expect(workspace.getState()).toMatchObject({ status: 'error', canUndo: true,

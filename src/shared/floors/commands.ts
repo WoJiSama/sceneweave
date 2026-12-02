@@ -7,9 +7,11 @@ import { canonicalJson, captureJson } from '../validation/json.js'
 import { visualEnvironmentSchema } from '../visual/schema.js'
 import { resolveFloorOutput, validateFloorSettings } from './output.js'
 import { floorLinksSchema } from './links.js'
+import { applyMapCommand, isMapCommand, mapCommandSchemas } from './map-commands.js'
 
 const name=z.string().min(1).max(80).refine(value=>value.trim()===value,'名称须去除首尾空白且非空')
 export const floorCommandSchemas = [
+  ...mapCommandSchemas,
   z.object({type:z.literal('createFloor'),id,name,boundsMm:bounds,outputBoundsMm:bounds,newLayerId:id,layerName:name}).strict(),
   z.object({type:z.literal('renameFloor'),id,name}).strict(),
   z.object({type:z.literal('setFloorOutputBounds'),id,outputBoundsMm:bounds}).strict(),
@@ -86,6 +88,7 @@ function assertEmpty(scene:SceneDocument,floorId:string,appearance:AppearanceGra
 export function applyFloorCommand(scene:SceneDocument,input:FloorCommand,options:FloorCommandOptions={}):{commandCost:number} {
   const command=schema.parse(captureJson(input)),baseline=validateFloorSettings(scene)
   if(baseline.length)throw new Error(`当前Floor设置无效：${baseline.map(issue=>issue.message).join('；')}`)
+  if (isMapCommand(command)) return { commandCost: applyMapCommand(scene, command) }
   const floors:Record<string,Floor>={...scene.floors},layers:Record<string,UserLayer>={...scene.userLayers}
   let commandCost=0
   if(command.type==='createFloor') {

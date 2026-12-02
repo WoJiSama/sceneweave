@@ -2,6 +2,7 @@ import { pathAttachmentSchema } from '../path-attachments/contracts.js'
 import { roomFurnishingPlanSchema } from '../furnishing/contracts.js'
 import { waterSurfaceSchema } from '../ocean/contracts.js'
 import { floorLinksSchema } from '../floors/links.js'
+import { mapGridSchema, mapLayoutSchema, validateMapLayout } from '../floors/map-layout.js'
 import { validateOcean } from '../ocean/validation.js'
 import { attachmentSurfaceRecordSchema, attachmentRecordSchema } from '../attachments/contracts.js'
 import { terrainFacadeSchema } from '../appearance/terrain-facade.js'
@@ -66,7 +67,7 @@ const sceneShape = {
   exportBoundsMm: bounds,
   outputBackground: sceneOutputBackgroundSchema.optional(),
   artStyle: sceneArtStyleSchema.optional(),
-  floors: record(z.object({ id, name: z.string(), boundsMm: bounds, outputBoundsMm: bounds.optional(), artwork: floorArtwork.optional(), environment: visualEnvironmentSchema.optional(), links: floorLinksSchema.optional(), underlayFloorId: id.optional() }).strict()),
+  floors: record(z.object({ id, name: z.string(), boundsMm: bounds, outputBoundsMm: bounds.optional(), artwork: floorArtwork.optional(), environment: visualEnvironmentSchema.optional(), links: floorLinksSchema.optional(), underlayFloorId: id.optional(), mapGrid: mapGridSchema.optional() }).strict()),
   vertices: record(z.object({ ...editable, xMm: int, yMm: int }).strict()),
   regions: record(z.object({ ...editable, boundaryMm: z.array(point).min(3), kind: z.enum(['terrain', 'hazard', 'manualMask', 'partition']), name: z.string().trim().min(1).max(80).optional(),
     blocksMovement: z.boolean(), movementCostMultiplier: z.number().finite().min(1), visibility, preservePublicRooms: z.boolean().optional(),
@@ -133,7 +134,7 @@ const sceneShape = {
 
   userLayers: record(userLayerSchema), entityLayers: record(id),
   visual: createVisual3Schema(createVisual2Schema(visualSystemSchema)),
-  generation: generation5Schema, mapMode: z.enum(['scene', 'regional']), regional: regionalSchema.nullable(),
+  generation: generation5Schema, mapMode: z.enum(['scene', 'regional']), regional: regionalSchema.nullable(), mapLayout: mapLayoutSchema.optional(),
   decorations: record(decorationSchema).refine(rows => Object.keys(rows).length <= DECORATION_LIMITS.instances, '轻量装饰数量超过4096保护值。'),
   decorationClusters: record(decorationClusterSchema).refine(rows => Object.keys(rows).length <= DECORATION_LIMITS.clusters, '簇状布景数量超过64保护值。'),
   surfaceRules: record(surfaceRuleSchema).refine(rows => Object.keys(rows).length <= SURFACE_RULE_LIMITS.rules, '地表规则数量超过128保护值。'),
@@ -167,7 +168,7 @@ export function inspectSceneDocumentDomains(document: SceneDocument, geometry: R
   const dependencies = inspectDependencies(document)
   const oceanErrors = validateOcean(document)
   const errors = [...dependencies.errors, ...geometry.errors, ...validateVisualSystem(document), ...validateTerrainContracts(document), ...validateCompositionContracts(document), ...validateDecorations(document), ...validateSurfaceRules(document), ...validateAggregateCoordinates(document), ...validatePathAttachmentGeometry(document), ...inspectAttachments(document), ...inspectSceneWallReliefBudget(geometryDocumentForValidation(document))]
-  errors.push(...oceanErrors, ...inspectPathAssemblies(document), ...inspectBridgeRoadLinks(document), ...inspectPipeLinks(document))
+  errors.push(...oceanErrors, ...inspectPathAssemblies(document), ...inspectBridgeRoadLinks(document), ...inspectPipeLinks(document), ...validateMapLayout(document))
   for (const opening of Object.values(document.openings)) {
     const wall = Object.hasOwn(document.walls, opening.wallId) ? document.walls[opening.wallId] : undefined
     if (opening.presentation && opening.kind !== 'door') errors.push({ code: 'OPENING_PRESENTATION', entityId: opening.id, message: '开门表现仅适用于门。' })

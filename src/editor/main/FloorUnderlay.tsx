@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { SceneCommand } from '../../shared/commands/commands'
 import { floorDisplayStack } from '../../shared/floors/output'
+import { visibleMapFloors } from '../../shared/floors/map-layout'
 import type { SceneDocument } from '../../shared/model/scene'
 
 export default function FloorUnderlay({ scene, floorId, disabled, onDraftChange, onPreview }: {
@@ -10,7 +11,7 @@ export default function FloorUnderlay({ scene, floorId, disabled, onDraftChange,
 }) {
   const floor = scene.floors[floorId]
   const [target, setTarget] = useState(floor.underlayFloorId ?? '')
-  const others = Object.values(scene.floors).filter(row => row.id !== floorId)
+  const others = visibleMapFloors(scene).filter(row => row.id !== floorId)
   if (!others.length) return null
   const painted = floorDisplayStack(scene, floorId).map(row => row.name).join(' → ')
   return <details className="workspace-advanced" aria-label="楼层叠绘"><summary>楼层叠绘</summary>

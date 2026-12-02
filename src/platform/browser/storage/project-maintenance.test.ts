@@ -25,8 +25,9 @@ it('removes one corrupt owner by exact keys and only reclaims resources after pr
     const damagedId = damaged.project.document.sceneId, healthyId = healthy.project.document.sceneId
     await first.save(damaged, null); await first.save(healthy, null)
     const sha = damaged.project.document.assets.image.sha256
-    const existing = (await first.database.resources.get(sha))!
-    existing.bytes[0] ^= 1
+    const bytes = await damaged.resources.read(sha)
+    bytes[0] ^= 1
+    const existing = { sha256: sha, bytes }
     await first.database.resources.put(existing)
     first.close()
     expect((await second.load(healthyId))?.project).toEqual(healthy.project)

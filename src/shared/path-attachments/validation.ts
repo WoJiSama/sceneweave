@@ -32,7 +32,7 @@ function geometryView(scene: AttachmentScene): SceneDocument {
 export function records(scene: AttachmentScene): Record<string, PathAttachment> {
   return pathAttachmentRecordSchema.parse(captureJson(scene.pathAttachments ?? {}))
 }
-function actualAnchor(view: SceneDocument, row: PathAttachment): PathAttachmentAnchorWitness {
+export function derivePathAttachmentAnchor(view: SceneDocument, row: PathAttachment): PathAttachmentAnchorWitness {
   const path = view.paths[row.pathId]
   if (!path) throw new Error('附着道路已不存在；请先明确解除关系。')
   const port = resolveBuildingStructurePortGeometry(view, row.openingId, path.widthMm), visible = createPublicVisibility(view)
@@ -67,7 +67,7 @@ export function validatePathAttachmentGeometry(scene: AttachmentScene): Issue[] 
     if (paths.has(row.pathId)) throw new Error('首版每条道路只允许一个明确端点附着。')
     paths.add(row.pathId)
     if (scene.entityLayers[row.id] !== undefined) throw new Error('附着关系不是独立图层实体，编辑范围继承道路实际图层。')
-    if (!same(actualAnchor(view, row), row.anchor)) throw new Error('附着anchor的完整路线、保留tail、支撑或真实端口几何不一致。')
+    if (!same(derivePathAttachmentAnchor(view, row), row.anchor)) throw new Error('附着anchor的完整路线、保留tail、支撑或真实端口几何不一致。')
   } catch (error) { errors.push({ code: 'PATH_ATTACHMENT_GEOMETRY', message: message(error), entityId: row.id }) }
   return errors
 }

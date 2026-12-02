@@ -40,15 +40,16 @@ export async function createKeyboardProject(page: Page, title: string, size?: { 
   await keyboardWorkspaceSaved(page)
 }
 
-export async function placeKeyboardLamp(page: Page): Promise<void> {
+export async function placeKeyboardLamp(page: Page, at = { x: 4, y: 4 }): Promise<void> {
   await openWorkspaceModule(page, '素材')
   const library = page.getByRole('region', { name: '组件素材库', exact: true })
   await library.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
   await library.getByRole('button', { name: '放置组件 铜色桌灯', exact: true }).click()
   await openKeyboardPanel(page, 'inspector')
-  for (const axis of ['X', 'Y']) {
-    await page.getByLabel(`放置 ${axis}`, { exact: true }).fill('4')
-    await page.getByLabel(`放置 ${axis}`, { exact: true }).press('Tab')
+  for (const axis of ['x', 'y'] as const) {
+    const input = page.getByLabel(`放置 ${axis.toUpperCase()}`, { exact: true })
+    await input.fill(String(at[axis]))
+    await input.press('Tab')
   }
   await page.getByRole('button', { name: '在此放置', exact: true }).click()
   if (await page.getByTestId('workspace-layout').getAttribute('data-narrow') === 'true') {

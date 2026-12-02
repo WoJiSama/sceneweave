@@ -1,13 +1,14 @@
 import Dexie, { type Table } from 'dexie'
 import type { LicenseTextRecord, ProjectData } from '../../../shared/model/project.js'
 import { checkCancelled, type ResourceOptions } from '../../../shared/ports/resources.js'
-import { captureBytes, sha256Bytes } from '../../../shared/project/binary.js'
+import { sha256Bytes } from '../../../shared/project/binary.js'
 import { PACKAGE_LIMITS } from '../../../shared/project/limits.js'
 import { projectResourceRecords } from '../../../shared/project/source-resources.js'
 import { projectContentHash, validateProjectData } from '../../../shared/project/validate.js'
 import { encodeUtf8 } from '../../../shared/validation/json.js'
 import { PROJECT_TABLES, type ProjectDatabase, type StoredBytes } from './database.js'
 import { captureHistoryGraph, historyGraphProjects } from './incremental-history.js'
+import { scanStoredResources } from './resource-rows.js'
 
 export interface HistoryMaintenanceChecks {
   assertCurrent(row: import('./database.js').StoredProject): void
@@ -27,13 +28,6 @@ function exact(input: unknown, fields: readonly string[]): asserts input is Reco
   if (Reflect.ownKeys(input).length !== fields.length || !fields.every(key => descriptors[key]?.enumerable && 'value' in descriptors[key])) throw new Error('历史维护记录含未知、缺失或非数据字段。')
 }
 const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
-function resourceBytes(input: StoredBytes): Uint8Array {
-  exact(input, ['sha256', 'bytes'])
-  if (!hash(input.sha256)) throw new Error('历史维护资源hash无效。')
-  const bytes = captureBytes(input.bytes, PACKAGE_LIMITS.imageBytes)
-  if (!bytes.length || sha256Bytes(bytes) !== input.sha256) throw new Error('历史维护实际资源字节hash损坏。')
-  return bytes
-}
 function licenseBytes(input: LicenseTextRecord): number {
   exact(input, ['sha256', 'text'])
   if (!hash(input.sha256) || typeof input.text !== 'string') throw new Error('历史维护许可正文格式无效。')
@@ -103,17 +97,16 @@ export async function collectUnusedResources(database: ProjectDatabase, checks: 
 
   const unusedResources: string[] = [], unusedLicenses: string[] = []
   const result: UnusedResourceCollection = { resourceCount: 0, resourceBytes: 0, licenseCount: 0, licenseBytes: 0 }
-  await scanRows(database.resources, row => {
+  const resourceTable = transaction.table<StoredBytes, string>('resources'), licenseTable = transaction.table<LicenseTextRecord, string>('licenseTexts')
+  await scanStoredResources(resourceTable, (row, size) => {
     checkCancelled(options.signal)
     const expected = resources.get(row.sha256)
-    const size = expected === undefined && options.recoverOrphans
-      ? row.bytes instanceof Uint8Array ? row.bytes.byteLength : 0 : resourceBytes(row).length
     if (expected !== undefined) {
       if (expected !== size) throw new Error('历史维护引用资源实际长度不符。')
       resources.delete(row.sha256)
     } else { unusedResources.push(row.sha256); result.resourceCount++; result.resourceBytes += size }
-  })
-  await scanRows(database.licenseTexts, row => {
+  }, row => !!options.recoverOrphans && !resources.has(row.sha256))
+  await scanRows(licenseTable, row => {
     checkCancelled(options.signal)
     const expected = licenses.get(row.sha256)
     const size = expected === undefined && options.recoverOrphans
@@ -125,9 +118,14 @@ export async function collectUnusedResources(database: ProjectDatabase, checks: 
   })
   if (resources.size || licenses.size) throw new Error('历史维护引用的实际资源字节或许可正文缺失；没有清理。')
   checkCancelled(options.signal)
-  if (unusedResources.length) await database.resources.bulkDelete(unusedResources)
-  checkCancelled(options.signal)
-  if (unusedLicenses.length) await database.licenseTexts.bulkDelete(unusedLicenses)
-  checkCancelled(options.signal)
+  try {
+    if (unusedResources.length) await resourceTable.bulkDelete(unusedResources)
+    checkCancelled(options.signal)
+    if (unusedLicenses.length) await licenseTable.bulkDelete(unusedLicenses)
+    checkCancelled(options.signal)
+  } catch (error) {
+    if (transaction.active) transaction.abort()
+    throw error
+  }
   return result
 }

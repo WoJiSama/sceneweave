@@ -138,7 +138,7 @@ for (const fault of ['corrupt', 'missing'] as const) test(`production ${fault} c
     await expect(homeRow).toBeVisible()
     await expect(cold.locator('.workspace-unified')).toHaveCount(0)
     const injected = await contentBlock(page, before.document.sceneId, propId, fault)
-    expect(injected.before.databaseVersion).toBe(40)
+    expect(injected.before.databaseVersion).toBe(50)
     expect(injected.before.projectCount).toBe(1)
     expect(injected.before.revision).toBe(before.document.revision)
     expect(injected.before.actualHash).toBe(injected.before.blockHash)

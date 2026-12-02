@@ -6,7 +6,7 @@ import { sha256Text } from '../validation/hash.js'
 import { coveredEverywhere, connectionBand, pointInPolygon, polygonDistance, polygonsOverlap, terrainPoints } from '../geometry/geometry.js'
 import { planTerrainInlay } from './geometry.js'
 import { TERRAIN_INLAY_LIMITS, type TerrainInlaySource } from './contracts.js'
-import { terrainInlaySchema } from './persistence.js'
+import { terrainInlaySchema, type TerrainInlay } from './persistence.js'
 import { connectionArcFrame } from '../geometry/connection-route.js'
 import { reliefBounds, reliefLevelAlong } from '../geometry/terrain-relief.js'
 
@@ -144,6 +144,18 @@ export function inspectTerrainInlay(scene: SceneDocument, connection: TerrainCon
     }
     return []
   } catch (cause) { return [{ code: 'TERRAIN_INLAY', entityId: connection.id, message: cause instanceof Error ? cause.message : String(cause) }] }
+}
+
+/** Adopt only after the transaction has allocated the actual new identities. */
+export function terrainInlayIdentityProofs(connectionId: string, sources: readonly TerrainInlaySource[], identity: HistoryIdentity):
+  Pick<TerrainInlay, 'connectionBirthToken' | 'lineageId' | 'sourceProofs'> {
+  const connection = identity.outdoorTokens[connectionId]
+  if (!connection || connection.kind !== 'terrainConnection') throw new Error('跨台山路缺少真实连接出生证明。')
+  return { connectionBirthToken: connection.token, lineageId: identity.lineageId, sourceProofs: sources.map(source => {
+    const proof = identity.outdoorTokens[source.id]
+    if (!proof || proof.kind !== 'terrainArea') throw new Error('跨台源面缺少真实出生和拓扑证明。')
+    return { areaId: source.id, birthToken: proof.token, topologyToken: proof.topologyToken, topologyHash: proof.topologyHash, geometryHash: terrainInlayHash(source) }
+  }) }
 }
 
 /** Identity checks remain on the complete owner, separate from pure geometry. */

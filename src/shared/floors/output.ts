@@ -3,6 +3,7 @@ import type { VisualEnvironment } from '../visual/types.js'
 import { visualEnvironmentSchema } from '../visual/schema.js'
 import { visualBase } from '../visual/base.js'
 import { floorContainsPoint } from './links.js'
+import { mapBasisFloors } from './map-layout.js'
 
 export interface FloorOutput {
   floorId: string
@@ -17,10 +18,12 @@ const contains = (outer: BoundsMm, inner: BoundsMm): boolean => inner.x>=outer.x
 const DISPLAY_STACK_LIMIT = 4
 
 /** Open on the top of a stack. Independent floors retain their normal order. */
-export function defaultDisplayFloorId(scene: Pick<SceneDocument, 'floors'>): string | undefined {
+export function defaultDisplayFloorId(scene: Pick<SceneDocument, 'floors' | 'mapLayout'>): string | undefined {
+  if (scene.mapLayout?.entryFloorId && Object.hasOwn(scene.floors, scene.mapLayout.entryFloorId)) return scene.mapLayout.entryFloorId
   const floors = Object.values(scene.floors)
+  const privateFloors = mapBasisFloors(scene)
   const underlays = new Set(floors.map(floor => floor.underlayFloorId))
-  return floors.find(floor => !underlays.has(floor.id))?.id
+  return floors.find(floor => !underlays.has(floor.id) && !privateFloors.has(floor.id))?.id
 }
 
 /** Aligned floors ordered from the backdrop to the current floor. */
@@ -82,4 +85,11 @@ export function resolveFloorOutput(scene: SceneDocument, floorId: string): Floor
   const environment=visualEnvironmentSchema.safeParse(floor.environment??visualBase(scene)?.environment)
   if(!environment.success) throw new Error('Floor输出需要完整且严格的有效环境。')
   return {floorId,boundsMm:{...boundsMm},environment:{...environment.data}}
+}
+
+/** Grid maps are edited across the entire sheet even when cropped for printing. */
+export function resolveFloorEditorOutput(scene: SceneDocument, floorId: string): FloorOutput {
+  const result = resolveFloorOutput(scene, floorId)
+  const floor = scene.floors[floorId]
+  return floor.mapGrid ? { ...result, boundsMm: { ...floor.boundsMm } } : result
 }

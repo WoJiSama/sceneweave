@@ -66,8 +66,11 @@ async function inspectDownloads() {
     const rows = await readSavedImages(missing).catch(() => [])
     for (const [i, row] of rows.entries()) {
       const hash = missing[i]
-      if (row?.bytes instanceof Uint8Array && row.bytes.byteLength === manifest.assets[hash].sizeBytes && sha256Bytes(row.bytes) === hash) {
-        await storeFixedImage(cache, hash, row.bytes)
+      if (row?.sha256 !== hash) continue
+      const bytes = row.bytes instanceof Blob && row.bytes.size === manifest.assets[hash].sizeBytes
+        ? new Uint8Array(await row.bytes.arrayBuffer()) : row.bytes
+      if (bytes instanceof Uint8Array && bytes.byteLength === manifest.assets[hash].sizeBytes && sha256Bytes(bytes) === hash) {
+        await storeFixedImage(cache, hash, bytes)
         available.add(hash)
       }
     }

@@ -53,7 +53,7 @@ describe('save complete-content proof reuse', () => {
     const next = { project: cloneJson(input.project), resources: input.resources }
     next.project.document.revision = 1
     const snapshot = await validateProjectBundle(next, validation)
-    const stored = (await repo.database.resources.toArray())[0], corrupt = stored.bytes.slice()
+    const stored = (await repo.database.resources.toArray())[0], corrupt = await input.resources.read(stored.sha256)
     corrupt[corrupt.length - 1] ^= 1
     await repo.database.resources.put({ ...stored, bytes: corrupt })
     await expect(repo.saveSnapshot(snapshot, 0)).rejects.toThrow(/字节/)

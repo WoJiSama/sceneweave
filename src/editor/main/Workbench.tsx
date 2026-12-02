@@ -8,6 +8,10 @@ import { describeSceneTemplate, sceneTemplatePlacementSketch, type SceneTemplate
 import type { FloorArtworkImportRequest } from '../../application/workspace/prepare'
 import AssociatedNotes from './AssociatedNotes'
 import { defaultDisplayFloorId, floorDisplayStack, resolveFloorOutput } from '../../shared/floors/output'
+import { mapBasisFloors, mapDepartures, mapEndpointAt, mapEndpointPosition, mapGrid, owningMapPlace, visibleMapFloors, type MapEndpoint } from '../../shared/floors/map-layout'
+import { copiedMapId } from '../../shared/floors/copy-map'
+import MapWorkshop, { type MapRouteIntent } from './MapWorkshop'
+import type { MapCanvasTools } from '../native-canvas/MapCanvasOverlay'
 import ImageImportEntry from './ImageImportEntry'
 import type { SceneAssetTarget } from './SceneAssetEditor'
 import type { prepareImageEnhancementCandidate, ImageEnhancementSource } from '../../platform/browser/content/image-enhancement'
@@ -326,6 +330,12 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     return domainProject(completeProject)
   }, [completeProject])
   const [chosenFloorId, setChosenFloorId] = useState('')
+  const [mapPick, setMapPick] = useState<({ kind: 'link'; route: MapRouteIntent } | { kind: 'align' }) & {
+    checkpoint: number; fromFloorId: string; targetFloorId: string; from?: MapEndpoint
+  } | null>(null)
+  const [mapReturn, setMapReturn] = useState<{ sceneId: string; floorId: string; point: PointMm }[]>([])
+  const [mapUnderlay, setMapUnderlay] = useState<{ sceneId: string; floorId: string; referenceId: string }>()
+  const [showMapEntries, setShowMapEntries] = useState(true)
   const activeFloorId = completeProject ? (Object.hasOwn(completeProject.document.floors, chosenFloorId)
     ? chosenFloorId : defaultDisplayFloorId(completeProject.document) ?? '') : ''
   const emptyDrawingFloor = useMemo(() => !!completeProject && completeProject.document.mapMode === 'scene'
@@ -2175,6 +2185,12 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const visibleFloorId = visibleProject && visibleProject.document.sceneId !== completeProject?.document.sceneId
     ? defaultDisplayFloorId(visibleProject.document) ?? '' : activeFloorId
   const visibleFloor = visibleProject?.document.floors[visibleFloorId]
+  const viewBounds = visibleProject && visibleFloor ? resolveFloorOutput(visibleProject.document, visibleFloorId).boundsMm : undefined
+  const gridForView = visibleFloor?.mapGrid
+  const viewBoundsLabel = viewBounds && visibleProject ? gridForView
+    ? `${Number((viewBounds.width / gridForView.sizeMm).toFixed(2))} × ${Number((viewBounds.height / gridForView.sizeMm).toFixed(2))} 格 · 出图范围`
+    : `${formatDistanceMm(viewBounds.width, visibleProject.document.units.display)} × ${formatDistanceMm(viewBounds.height, visibleProject.document.units.display)} · 固定范围`
+    : '二维俯视'
   const activeGeneration = domainOperations.active()
   const preparingDomain = activeGeneration?.phase === 'preparing' && activeGeneration.domain !== 'local' ? activeGeneration.domain : null
   const activeGenerationState = activeGeneration && domainOperationState[activeGeneration.domain]
@@ -2529,10 +2545,16 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const changeSelectionView = (change: () => void) => { if (guard()) { change(); setMessage(null) } }
   const panelKey = `${completeProject?.document.sceneId ?? 'empty'}-${sessionGeneration}-${activeFloorId}`
   const changeFloor = (floorId: string) => {
-    if (!completeProject?.document.floors[floorId] || floorId === activeFloorId || !guard()) return
-    setFloorFocus(undefined); setChosenFloorId(floorId); setCurrentLayerId(Object.values(completeProject.document.userLayers).find(layer => layer.floorId === floorId)?.id ?? '')
+    const scene = compositionWorkspace.getDocument()
+    if (!scene?.floors[floorId] || mapBasisFloors(scene).has(floorId) || floorId === activeFloorId || !guard()) return false
+    focusMapFloor(floorId)
+    setMessage(`当前楼层：${scene.floors[floorId].name}。编辑、预览和PNG使用此层。`)
+    return true
+  }
+  const focusMapFloor = (floorId: string) => {
+    const scene = compositionWorkspace.getDocument()!
+    setFloorFocus(undefined); setChosenFloorId(floorId); setCurrentLayerId(Object.values(scene.userLayers).find(layer => layer.floorId === floorId)?.id ?? '')
     selectionSession.set([]); setInspectedLayerId(''); setSoloLayerId(null); setCurrentOnly(false); setMenu(null); clipboard.current = null
-    setMessage(`当前楼层：${completeProject.document.floors[floorId].name}。编辑、预览和PNG使用此层。`)
   }
   const navigateEntrance = (floorId: string, positionMm: PointMm) => {
     if (!completeProject || !guard()) return
@@ -2540,6 +2562,120 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     setFloorFocus({ floorId, sceneId: completeProject.document.sceneId, positionMm, sequence: performance.now() })
     setMessage(`入口定位：${completeProject.document.floors[floorId].name} (${positionMm.x}, ${positionMm.y}) mm。`)
   }
+  const changeMap = (commands: CompositionCommand[], selectFloor?: string, referenceFloor?: string) => {
+    if (!guard()) return
+    void action(async () => {
+      await compositionWorkspace.execute(commands)
+      if (selectFloor) {
+        focusMapFloor(selectFloor)
+        setMapReturn([])
+        if (referenceFloor) setMapUnderlay({ sceneId: compositionWorkspace.getDocument()!.sceneId, floorId: selectFloor, referenceId: referenceFloor })
+      }
+    }, '地图编辑')
+  }
+  const mapScene = completeProject?.document
+  const activeMapPick = mapPick?.checkpoint === compositionWorkspace.checkpoint() ? mapPick : null
+  const activeMapReturn = mapReturn.at(-1)
+  const mapUnderlayId = mapUnderlay?.sceneId === mapScene?.sceneId && mapUnderlay?.floorId === activeFloorId ? mapUnderlay?.referenceId : undefined
+  const mapEntries = mapScene?.mapLayout && audience === 'gm'
+    ? mapDepartures(mapScene, activeFloorId).filter(entry => !entry.anchor || !scopedHiddenIds.has(entry.anchor.id)) : []
+  const pendingMapEntries = mapScene && audience === 'gm' ? Object.values(mapScene.mapLayout?.instances ?? {}).flatMap(instance => {
+    const departure = instance.departure
+    if (departure?.floorId !== activeFloorId || departure.anchor && scopedHiddenIds.has(departure.anchor.id)) return []
+    const pointMm = mapEndpointPosition(mapScene, departure)
+    return pointMm ? [{ id: instance.id, name: instance.name, pointMm, anchor: departure.anchor, targetName: instance.name }] : []
+  }) : []
+  const openMapInstance = (id: string) => {
+    if (!guard()) return
+    void action(async () => {
+      const previous = compositionWorkspace.getDocument()!, previousInstance = previous.mapLayout?.instances?.[id]
+      if (!previousInstance) throw new Error('地点实例已不存在。')
+      if (!previousInstance.levels) await compositionWorkspace.execute([{ type: 'openMapInstance', id }])
+      const scene = compositionWorkspace.getDocument()!, instance = scene.mapLayout!.instances![id]
+      const floorId = instance.levels?.[instance.arrivalLevel]?.floorId
+      if (!floorId) throw new Error('没有可打开的抵达楼层。')
+      focusMapFloor(floorId)
+      const link = scene.mapLayout!.links[copiedMapId(id, 'entrance')]
+      if (link && link.from.floorId === activeFloorId) {
+        const point = mapEndpointPosition(previous, link.from)
+        if (point) setMapReturn(history => [...history.filter(step => step.sceneId === scene.sceneId).slice(-31), { sceneId: scene.sceneId, floorId: activeFloorId, point }])
+      }
+      if (link) setFloorFocus({ floorId, sceneId: scene.sceneId, positionMm: link.to.pointMm, sequence: performance.now() })
+    }, '打开实例')
+  }
+  const assignMapBasis = (basisId: string, versionId: string, arrivalLevel: string, name: string) => {
+    if (!mapScene) return
+    const ids = selectionSession.getSnapshot()
+    const endpoint = mapEndpointAt(mapScene, activeFloorId, mapScene.floors[activeFloorId].boundsMm, ids)
+    if (!endpoint.anchor || ids.length !== 1) { setMessage('请在当前地图选中一艘船、一道门或一处梯口。'); return }
+    changeMap([{ type: 'assignMapBasis', id: newId(), name, basisId, versionId, arrivalLevel, departure: endpoint }])
+  }
+  const startMapLink = (intent: MapRouteIntent, from?: MapEndpoint) => {
+    if (!mapScene || activeFloorId === intent.targetFloorId || !mapScene.floors[intent.targetFloorId] || mapBasisFloors(mapScene).has(intent.targetFloorId) || !guard()) return
+    if (!from) {
+      const selected = selectionSession.getSnapshot()
+      if (selected.length === 1) {
+        const candidate = mapEndpointAt(mapScene, activeFloorId, mapScene.floors[activeFloorId].boundsMm, selected)
+        if (candidate.anchor) from = candidate
+      }
+    }
+    setMapPick({ kind: 'link', route: intent, checkpoint: compositionWorkspace.checkpoint(), fromFloorId: activeFloorId,
+      targetFloorId: intent.targetFloorId, ...(from ? { from } : {}) })
+    if (from) changeFloor(intent.targetFloorId)
+    enterCanvas()
+  }
+  const startMapAlignment = (targetFloorId: string) => {
+    if (!guard()) return
+    setMapPick({ kind: 'align', checkpoint: compositionWorkspace.checkpoint(), fromFloorId: activeFloorId, targetFloorId })
+    enterCanvas()
+  }
+  const cancelMapPick = () => {
+    setMapPick(null)
+    if (activeMapPick && activeMapPick.fromFloorId !== activeFloorId) changeFloor(activeMapPick.fromFloorId)
+  }
+  const chooseMapPoint = (point: PointMm) => {
+    if (!mapScene || !activeMapPick || !guard()) return
+    const hit = pointHitTest?.(mapScene, point, Math.min(400, mapGrid(mapScene, activeFloorId).sizeMm / 4), { ...selectionOptions, memberMode: true }) ?? []
+    const endpoint = mapEndpointAt(mapScene, activeFloorId, point, hit)
+    if (!activeMapPick.from) {
+      if (activeFloorId !== activeMapPick.fromFloorId) return
+      setMapPick({ ...activeMapPick, from: endpoint })
+      changeFloor(activeMapPick.targetFloorId)
+      return
+    }
+    if (activeFloorId !== activeMapPick.targetFloorId) return
+    setMapPick(null)
+    if (activeMapPick.kind === 'align') {
+      changeMap([{ type: 'alignMapLevels', moving: activeMapPick.from, fixed: endpoint }], activeMapPick.fromFloorId, activeMapPick.targetFloorId)
+    } else {
+      const { id, name, direction } = activeMapPick.route
+      changeMap([{ type: 'setMapLink', link: { id, name, from: activeMapPick.from, to: endpoint, direction } }])
+    }
+  }
+  const mapPickHint = activeMapPick?.kind === 'align'
+    ? activeMapPick.from ? '点选参考层的对应落点。' : '点选当前层要对齐的梯口或位置。'
+    : activeMapPick?.from ? '点选目标图的门、梯口或空地。' : '点选起点的门、梯口或空地。'
+  const mapWorldTool: CanvasWorldTool | null = activeMapPick && audience === 'gm' && !editDisabled && !canvasWorldTool ? {
+    kind: 'polyline', points: [], cursor: null, snapMm: 1,
+    label: mapPickHint,
+    onPoint: chooseMapPoint, onMove: () => {}, onCancel: cancelMapPick,
+  } : null
+  const mapCanvasTools: MapCanvasTools | undefined = mapScene?.mapMode === 'scene' && audience === 'gm' && renderProject === completeProject ? {
+    entries: [...mapEntries.map(entry => ({ id: entry.link.id, name: entry.link.name, pointMm: entry.pointMm, anchor: entry.anchor, targetName: mapScene.floors[entry.targetFloorId].name })), ...pendingMapEntries],
+    showEntries: showMapEntries,
+    underlayId: mapUnderlayId,
+    onDrop: (targetFloorId, point, hits) => startMapLink({ id: newId(), name: `通往${mapScene.floors[targetFloorId]?.name ?? '地图'}`.slice(0, 80), targetFloorId, direction: 'both' },
+      mapEndpointAt(mapScene, activeFloorId, point, hits)),
+    onFollow: id => {
+      if (pendingMapEntries.some(entry => entry.id === id)) { openMapInstance(id); return }
+      const entry = mapEntries.find(row => row.link.id === id)
+      if (!entry || !guard() || !changeFloor(entry.targetFloorId)) return
+      setMapReturn(history => [...history.filter(step => step.sceneId === mapScene.sceneId).slice(-31), { sceneId: mapScene.sceneId, floorId: activeFloorId, point: entry.pointMm }])
+      setFloorFocus({ floorId: entry.targetFloorId, sceneId: mapScene.sceneId, positionMm: entry.targetMm, sequence: performance.now() })
+    },
+    onExpand: side => changeMap([{ type: 'expandMap', floorId: activeFloorId, side }]),
+    onMoveUnderlay: (floorId, offsetMm) => changeMap([{ type: 'setMapLevelOffset', floorId, offsetMm }]),
+  } : undefined
   const focusPartition = (id: string) => {
     if (!completeProject || scopedHiddenIds.has(id) || !guard()) return
     const region = completeProject.document.regions[id]
@@ -3094,6 +3230,10 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     ? outdoorBoundaryEditor : audience === 'gm' && boundaryEditor && (detailMode === 'visual' || formDrafts.visualForm)
       ? { ...boundaryEditor, owner: 'visualForm' as const } : null
   const canvasPanel = <main className="asset-center">
+          {activeMapPick && audience === 'gm' && <div className="workspace-canvas-hint" role="status">
+            <span>{mapPickHint}</span>
+            <button type="button" className="secondary" onClick={cancelMapPick}>{activeMapPick.kind === 'align' ? '取消对齐' : '取消连接'}</button>
+          </div>}
           {preparingTask && <div className="workspace-generation-bar" role="group" aria-label="画布生成进度">
             <span role="status" aria-label={`${preparingTask.label}候选状态`}>正在准备{preparingTask.label}…</span>
             <button className="secondary" type="button" onClick={() => {
@@ -3146,7 +3286,26 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
             <button type="button" className="primary" disabled={busy || editingBlocked || scatterClearing.points.length < 3} onClick={finishScatterClearing}>预览留空区</button>
             <button type="button" className="secondary" disabled={busy} onClick={() => setScatterClearing(null)}>取消圈定留空区</button>
           </div>}
-          <div className="asset-view-bar">{completeProject && <label className="workspace-floor-switch">当前楼层<select aria-label="当前楼层" value={activeFloorId} disabled={editDisabled} onChange={event => changeFloor(event.target.value)}>{Object.values(completeProject.document.floors).map(floor => <option key={floor.id} value={floor.id}>{floor.name}</option>)}</select></label>}<div role="group" aria-label="预览受众" className="asset-audience"><button disabled={editDisabled} aria-pressed={audience === 'gm'} onClick={() => { if (guard()) { setPartitionView(undefined); setAudience('gm') } }}>主持人</button><button disabled={editDisabled} aria-pressed={audience === 'player'} onClick={() => { if (guardAssetEditorDeparture() && guard()) { setPartitionView(undefined); setAudience('player'); setGroundView(false); setSelected(null); setDetailMode('selection'); setCatalogDetailOpen(false) } }}>玩家</button></div><div className="asset-view-actions"><span>{visibleProject && visibleFloor ? `${formatDistanceMm(resolveFloorOutput(visibleProject.document, visibleFloorId).boundsMm.width, visibleProject.document.units.display)} × ${formatDistanceMm(resolveFloorOutput(visibleProject.document, visibleFloorId).boundsMm.height, visibleProject.document.units.display)} · 固定范围` : '二维俯视 · 毫米世界坐标'}</span>{project && audience === 'gm' && <button className="secondary" disabled={busy || !!pendingArtStyle || !!comparison} aria-pressed={atmosphereBypass} title="暂时关闭氛围调色、点光、薄雾和滤镜，保留材质与高差阴影；仅影响主持人预览。" onClick={() => setAtmosphereBypass(value => !value)}>对比原色（仅预览）</button>}{project && audience === 'gm' && <button className="secondary" disabled={editDisabled} aria-pressed={groundView} onClick={() => setGroundView(value => !value)}>地面查看</button>}{project && (audience === 'gm' || activeSight) && <button className="secondary" disabled={busy || !activeSight && editDisabled} aria-pressed={!!activeSight} onClick={() => {
+          <div className="asset-view-bar">
+            {mapScene?.mapMode === 'scene' && audience === 'gm' && <MapWorkshop key={mapScene.sceneId} scene={mapScene} floorId={activeFloorId}
+              disabled={editDisabled || !!activeMapPick} canReturn={activeMapReturn?.sceneId === mapScene.sceneId && !!mapScene.floors[activeMapReturn.floorId]}
+              showEntries={showMapEntries} underlayId={mapUnderlayId}
+              onSelect={id => { if (changeFloor(id)) setMapReturn([]) }}
+              onReturn={() => {
+                if (!activeMapReturn || !guard()) return
+                navigateEntrance(activeMapReturn.floorId, activeMapReturn.point)
+                setMapReturn(history => history.slice(0, -1))
+              }}
+              onUnderlay={referenceId => setMapUnderlay(referenceId ? { sceneId: mapScene.sceneId, floorId: activeFloorId, referenceId } : undefined)}
+              onAlign={startMapAlignment}
+              onShowEntries={() => setShowMapEntries(value => !value)} onChange={changeMap} onLink={startMapLink}
+              onAssignBasis={assignMapBasis} onOpenInstance={openMapInstance}
+              onCopy={(name, asLevel) => {
+                const id = newId()
+                const placeId = asLevel ? owningMapPlace(mapScene, activeFloorId)?.id : undefined
+                changeMap([{ type: 'copyMap', floorId: activeFloorId, newFloorId: id, name, ...(placeId ? { placeId } : {}) }], id)
+              }}/>
+            }{completeProject && <label className="workspace-floor-switch">当前楼层<select aria-label="当前楼层" value={activeFloorId} disabled={editDisabled || !!activeMapPick} onChange={event => changeFloor(event.target.value)}>{visibleMapFloors(completeProject.document).map(floor => <option key={floor.id} value={floor.id}>{floor.name}</option>)}</select></label>}<div role="group" aria-label="预览受众" className="asset-audience"><button disabled={editDisabled} aria-pressed={audience === 'gm'} onClick={() => { if (guard()) { setPartitionView(undefined); setAudience('gm') } }}>主持人</button><button disabled={editDisabled} aria-pressed={audience === 'player'} onClick={() => { if (guardAssetEditorDeparture() && guard()) { setPartitionView(undefined); setAudience('player'); setGroundView(false); setSelected(null); setDetailMode('selection'); setCatalogDetailOpen(false) } }}>玩家</button></div><div className="asset-view-actions"><span>{viewBoundsLabel}</span>{project && audience === 'gm' && <button className="secondary" disabled={busy || !!pendingArtStyle || !!comparison} aria-pressed={atmosphereBypass} title="暂时关闭氛围调色、点光、薄雾和滤镜，保留材质与高差阴影；仅影响主持人预览。" onClick={() => setAtmosphereBypass(value => !value)}>对比原色（仅预览）</button>}{project && audience === 'gm' && <button className="secondary" disabled={editDisabled} aria-pressed={groundView} onClick={() => setGroundView(value => !value)}>地面查看</button>}{project && (audience === 'gm' || activeSight) && <button className="secondary" disabled={busy || !activeSight && editDisabled} aria-pressed={!!activeSight} onClick={() => {
               if (activeSight) { setSightView(null); return }
               if (completeProject && guard()) {
                 setSightView({ sceneId: completeProject.document.sceneId, floorId: activeFloorId, origin: null })
@@ -3196,7 +3355,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
             artStyleComparison={comparison ? { divider: artStyleDivider, onChange: setArtStyleDivider, style: artStyleA, onPaint: alternatives ? setPaintedArtStyleA : undefined,
               labels: alternatives ? [artStyleSideLabel('a', alternatives.a), artStyleSideLabel('b', alternatives.b)] : undefined } : undefined}
             selectionOptions={selectionOptions} pointHitTest={pointHitTest} boundsSelector={boundsSelector}
-            selectionGeometry={selectionGeometry} selectionSummaryReader={selectionSummaryReader} worldTool={canvasWorldTool}
+            selectionGeometry={selectionGeometry} selectionSummaryReader={selectionSummaryReader} worldTool={mapWorldTool ?? canvasWorldTool} mapTools={mapCanvasTools}
             terrainBrush={audience === 'gm' ? canopyBrush ?? terrainEditCanvas?.brush ?? (reliefMode && sidebar === 'outdoor' ? reliefBrush : null) : null} fillCopy={fillCopy} onFillCopyPreview={finishFillCopy} onFillCopyCancel={() => setFillCopy(null)}
             visualBoundary={terrainEditCanvas?.boundary ?? activeBoundaryEditor?.boundary}
             visualBoundaryNodesOnly={!terrainEditCanvas?.boundary && activeBoundaryEditor?.nodesOnly}
@@ -3364,7 +3523,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
         backupBlockedReason={exportBlockedReason} pngBlockedReason={exportBlockedReason ?? transitionReason}
         onNew={openNewScene} onImport={requestImport} onImageImport={() => request({ type: 'image-import' })} onSamples={showSamples}
         onReload={() => request({ type: 'reload' })} onBackup={() => backup()} onPng={(target, options) => exportImage(target, undefined, options)}
-        floorCount={completeProject ? Object.keys(completeProject.document.floors).length : 0} onAllPlayerFloors={exportAllPlayerFloors}
+        floorCount={completeProject ? visibleMapFloors(completeProject.document).length : 0} onAllPlayerFloors={exportAllPlayerFloors}
         onVtt={() => { if (completeProject && guard()) setUvtt({ project: completeProject, floorId: activeFloorId }) }} onSettings={showSettings}/>
         <div className="workspace-header-layout" ref={setLayoutControlsTarget}/></div></header>
       <WorkspaceBackupFeedback project={completeProject} attempt={backupAttempt}/>

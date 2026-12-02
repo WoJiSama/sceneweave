@@ -201,7 +201,8 @@ export async function validateProjectBundles(inputs: readonly ProjectBundle[], o
 
 // Complete verification without publication. Shared snapshot work may lose its
 // final consumer while an adapter is draining, so only its owner may publish.
-async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabilities: ValidationCapabilities, signal?: ResourceOptions['signal']): Promise<ProjectBundle[]> {
+async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabilities: ValidationCapabilities, signal?: ResourceOptions['signal'],
+  backing?: ResourceBytePort): Promise<ProjectBundle[]> {
   const { images, svg, legacySvg } = capabilities
   checkCancelled(signal)
   const records = new Map<string, AssetRecord>()
@@ -229,7 +230,7 @@ async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabili
   }
   const bytesByHash = new Map<string, Uint8Array>()
   let storedBytes = 0
-  for (const bundle of bundles) {
+  for (const bundle of backing ? [] : bundles) {
     for (const [hash, record] of Object.entries(bundle.project.assets)) {
       const bytes = captureBytes(await bundle.resources.read(hash), record.sizeBytes)
       checkCancelled(signal)
@@ -251,13 +252,16 @@ async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabili
       }
     }
   }
+  const read = backing ? (hash: string) => backing.read(hash) : async (hash: string) => bytesByHash.get(hash)!.slice()
   function* pixelChecks(): Generator<PixelTask> {
     for (const bundle of bundles) {
       const bitmapPipeline = createBitmapPixelPipelineLookup(bundle.project)
       for (const [hash, record] of Object.entries(bundle.project.assets)) {
         yield { weight: record.pixelWidth * record.pixelHeight * 2, async run({ signal }) {
           checkCancelled(signal)
-          checkedRaster(await images.decode(bytesByHash.get(hash)!.slice(), record, { signal }), record)
+          const bytes = await read(hash)
+          checkCancelled(signal)
+          checkedRaster(await images.decode(bytes, record, { signal }), record)
           checkCancelled(signal)
         } }
       }
@@ -265,7 +269,9 @@ async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabili
         const record = bundle.project.assets[bundle.project.document.assets[assetId].sha256]
         yield { weight: record.pixelWidth * record.pixelHeight * 4, async run({ signal }) {
           checkCancelled(signal)
-          const original = decodeUtf8(bytesByHash.get(source.sourceSha256)!), normalizedSource = decodeUtf8(bytesByHash.get(source.normalizedSha256)!)
+          const original = decodeUtf8(await read(source.sourceSha256))
+          const normalizedSource = decodeUtf8(await read(source.normalizedSha256))
+          checkCancelled(signal)
           const normalized = normalizeStaticSvg(original), reparsed = normalizeStaticSvg(normalizedSource)
           if (normalized.sourceSha256 !== source.sourceSha256 || normalized.sourceSizeBytes !== source.sourceSizeBytes
             || normalized.normalizedSha256 !== source.normalizedSha256 || normalized.normalizedSizeBytes !== source.normalizedSizeBytes
@@ -277,7 +283,7 @@ async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabili
           const rasterizer = source.processorVersion === 2 ? svg! : legacySvg!
           const expected = checkedRaster(await rasterizer.rasterize(normalized, { width: record.pixelWidth, height: record.pixelHeight }, { signal }), record)
           checkCancelled(signal)
-          const pngBytes = bytesByHash.get(record.sha256)!.slice()
+          const pngBytes = await read(record.sha256)
           const actual = checkedRaster(source.processorVersion === 2 ? decodeCanonicalPng(pngBytes) : await images.decode(pngBytes, record, { signal }), record)
           checkCancelled(signal)
           if (expected.rgba.some((channel, i) => channel !== actual.rgba[i])) throw new Error(`SVG实际栅格像素与PNG不一致：${assetId}。`)
@@ -289,7 +295,7 @@ async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabili
         const sourceAsset = bundle.project.document.assets[refinement.sourceAssetId], source = bundle.project.assets[sourceAsset.sha256]
         yield { weight: source.pixelWidth * source.pixelHeight * (refinement.kind === 'model' && refinement.patch ? 16 : 8), async run({ signal }) {
           checkCancelled(signal)
-          const sourceBytes = bytesByHash.get(source.sha256)!.slice()
+          const sourceBytes = await read(source.sha256)
           const exact = refinement.sourcePixelMode === 'rgba8'
             ? (await import('../image-enhancement/source-pixels.js')).tryDecodeDecontaminationSource(sourceBytes, source.mimeType) : undefined
           checkCancelled(signal)
@@ -316,7 +322,7 @@ async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabili
               const input = { width: original.width, height: original.height, data: original.rgba }
               const crop = cropModelPatch(input, modelPatchContext(input, refinement.patch))
               modelInput = { width: crop.width, height: crop.height, rgba: crop.data }
-              const output = decodeCanonicalPng(bytesByHash.get(asset.sha256)!.slice())
+              const output = decodeCanonicalPng(await read(asset.sha256))
               assertLocalModelPatch(input, { width: output.width, height: output.height, data: output.rgba }, refinement.patch, signal)
             }
             const inputHash = sha256Bytes(encodeCanonicalPng(modelInput))
@@ -336,7 +342,7 @@ async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabili
             import('../image-enhancement/pixels.js'), import('../image-enhancement/metadata.js'),
           ])
           checkCancelled(signal)
-          const sourceBytes = bytesByHash.get(source.sha256)!.slice()
+          const sourceBytes = await read(source.sha256)
           const exact = enhancement.recipe.direction === 'decontaminate' || enhancement.recipe.direction === 'contour'
             ? (await import('../image-enhancement/source-pixels.js')).tryDecodeDecontaminationSource(sourceBytes, source.mimeType) : undefined
           checkCancelled(signal)
@@ -345,7 +351,7 @@ async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabili
           checkCancelled(signal)
           const scope = expandImageEnhancementScopeMask(enhancement.scopeMask, original.width, original.height)
           const expected = applyImageEnhancement({ width: original.width, height: original.height, data: original.rgba }, enhancement.recipe, scope, signal)
-          const actual = checkedRaster(decodeCanonicalPng(bytesByHash.get(output.sha256)!.slice()), output)
+          const actual = checkedRaster(decodeCanonicalPng(await read(output.sha256)), output)
           checkCancelled(signal)
           if (expected.data.some((channel, index) => channel !== actual.rgba[index])) throw new Error(`画质增强真实像素与来源/配方不一致：${asset.id}。`)
         } }
@@ -358,12 +364,12 @@ async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabili
           if (!source || !output || output.mimeType !== 'image/png' || source.pixelWidth !== output.pixelWidth || source.pixelHeight !== output.pixelHeight) throw new Error('固定派生源/输出缺失，或PNG尺寸不匹配。')
           if (sourceAsset.licenseRef !== outputAsset.licenseRef || sourceAsset.origin.kind !== outputAsset.origin.kind || sourceAsset.origin.attribution !== outputAsset.origin.attribution || sourceAsset.origin.canEmbed !== outputAsset.origin.canEmbed) throw new Error('固定派生不得改变源许可或来源。')
           const software = bitmapPipeline(variant.sourceAssetId) === 'svg-rgba8-v1'
-          const sourceBytes = bytesByHash.get(source.sha256)!.slice()
+          const sourceBytes = await read(source.sha256)
           const original = checkedRaster(software ? decodeCanonicalPng(sourceBytes) : await images.decode(sourceBytes, source, { signal }), source)
           checkCancelled(signal)
           const expected = checkedRaster(software ? { ...original, rgba: transformRgba(original.rgba, variant.tint, variant.brightness) } : await images.transform(original, variant, { signal }), source)
           checkCancelled(signal)
-          const outputBytes = bytesByHash.get(output.sha256)!.slice()
+          const outputBytes = await read(output.sha256)
           const actual = checkedRaster(software ? decodeCanonicalPng(outputBytes) : await images.decode(outputBytes, output, { signal }), output)
           checkCancelled(signal)
           if (expected.rgba.some((channel, i) => channel !== actual.rgba[i])) throw new Error(`固定派生真实像素与源/参数不一致：${variant.id}。`)
@@ -373,10 +379,47 @@ async function verifyCapturedBundles(bundles: readonly ProjectBundle[], capabili
   }
   await validatePixels(pixelChecks(), images.validationConcurrency === 2 && (!svg || svg.validationConcurrency === 2) && (!legacySvg || legacySvg.validationConcurrency === 2), signal)
   checkCancelled(signal)
-  return bundles.map(bundle => ({ project: bundle.project, resources: scopedResourcePort(bytesByHash, new Set(projectResourceHashes(bundle.project))) }))
+  return bundles.map(bundle => ({ project: bundle.project, resources: backing ?? scopedResourcePort(bytesByHash, new Set(projectResourceHashes(bundle.project))) }))
 }
 export async function validateProjectBundle(input: ProjectBundle, options: CompleteValidationOptions): Promise<VerifiedProjectBundle> {
   return (await validateProjectBundles([input], options))[0]
+}
+function checkedResourceBacking(bundle: ProjectBundle): ResourceBytePort {
+  const sources = projectSourceRecords(bundle.project)
+  return Object.freeze({ async read(hash: string) {
+    const record = Object.hasOwn(bundle.project.assets, hash) ? bundle.project.assets[hash] : undefined
+    const size = record?.sizeBytes ?? sources.get(hash)
+    if (size === undefined) throw new Error(`资源不在本工程闭包内：${hash}。`)
+    const bytes = captureBytes(await bundle.resources.read(hash), size)
+    if (record) verifyBytes(bytes, record)
+    else if (bytes.length !== size || sha256Bytes(bytes) !== hash) throw new Error(`SVG源实际字节长度或SHA256不匹配：${hash}。`)
+    return bytes
+  } })
+}
+/** Cold storage owns a snapshot of native immutable byte handles. The
+ * validator checks every later read against the exact validated closure. */
+export async function validateBackedProjectBundle(input: ProjectBundle, options: CompleteValidationOptions): Promise<VerifiedProjectBundle> {
+  const bundle = captureBundle(input, certifyProjectData)
+  const capabilities = validationCapabilities([bundle.project], options)
+  const resources = checkedResourceBacking(bundle)
+  await verifyCapturedBundles([bundle], capabilities, options.signal, resources)
+  checkCancelled(options.signal)
+  return registerVerifiedBundle(bundle.project, resources, [capabilities])
+}
+/** After an atomic import, switch to the native handles only if every byte
+ * matches the already completely verified import. */
+export async function retainVerifiedProjectBacking(input: ProjectBundle, backing: ResourceBytePort, options: ResourceOptions = {}): Promise<VerifiedProjectBundle> {
+  const verified = getVerifiedProjectBundle(input)
+  if (!verified) throw new Error('资源切换须提供完整校验的工程。')
+  const capturedBacking = captureBundle({ project: verified.project, resources: backing }, () => verified.project)
+  const resources = checkedResourceBacking(capturedBacking)
+  for (const hash of projectResourceHashes(verified.project)) {
+    checkCancelled(options.signal)
+    const before = await verified.resources.read(hash), after = await resources.read(hash)
+    if (before.length !== after.length || !before.every((byte, index) => byte === after[index])) throw new Error('工程验证字节和存档字节不符。')
+  }
+  checkCancelled(options.signal)
+  return registerVerifiedBundle(verified.project, resources, capabilityProofs.get(verified) ?? [])
 }
 export const captureValidatedProjectBundle = validateProjectBundle
 /** Exact owned metadata plus an independently captured byte closure only. */

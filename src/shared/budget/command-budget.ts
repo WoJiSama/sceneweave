@@ -119,6 +119,11 @@ function manualEntries(document: SceneDocument, graph?: AppearanceGraph) {
       ...(source && graph ? { source, adjustments: effectiveAdjustments(graph, layerId, row.id) } : {}) } })
   }
   for (const [id, floor] of Object.entries(document.floors)) entries.set(`floor:${id}`, { id, value: floor })
+  if (document.mapLayout) {
+    for (const kind of ['places', 'links', 'draftRoutes', 'bases', 'instances'] as const) {
+      for (const [id, value] of Object.entries(document.mapLayout[kind] ?? {})) entries.set(`map:${kind}:${id}`, { id, value })
+    }
+  }
   // Scene-level settings are editable too, but receipts, fixed sources and
   // identity records are independently bounded metadata rather than user edits.
   const { schemaVersion: _version, sceneId: _id, revision: _revision, vertices: _vertices, rooms: _rooms,
@@ -128,7 +133,7 @@ function manualEntries(document: SceneDocument, graph?: AppearanceGraph) {
     prefabInstances: _prefabs, scatterGroups: _scatters, userLayers: _layers, entityLayers: _membership,
     assets: _assets, materials: _materials, propDefinitions: _propDefinitions, prefabDefinitions: _prefabDefinitions,
     styleThemes: _themes, generation: _generation, visual: _visual, regional: _regional,
-    decorations: _decorations, decorationClusters: _clusters, surfaceRules: _rules, aggregateCoordinates: _coordinates, ...settings } = document
+    decorations: _decorations, decorationClusters: _clusters, surfaceRules: _rules, aggregateCoordinates: _coordinates, mapLayout: _maps, ...settings } = document
   entries.set('scene:settings', { id: document.sceneId, value: settings })
   if (graph) for (const [id, layer] of Object.entries(document.userLayers)) {
     entries.set(`layer:${id}`, { id, value: { layer, adjustments: graph.layerAdjustments[id] ?? [] } })

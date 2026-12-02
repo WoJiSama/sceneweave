@@ -8,6 +8,8 @@ import { canonicalJson, encodeUtf8, inspectJsonInput } from '../validation/json.
 import { projectContentHash } from './validate.js'
 import { captureProjectBundleInput, getVerifiedProjectBundle, tryDerivedProjectBundle, validateProjectBundles, validateProjectSnapshot } from './resources.js'
 import { projectSourceRecords } from './source-resources.js'
+import { mapFloorDigest } from '../floors/copy-map.js'
+import { mapBasisFloors } from '../floors/map-layout.js'
 
 export interface SnapshotBundle extends SnapshotSummary { bundle: ProjectBundle }
 export interface HistoryArchive { current: ProjectBundle; snapshots: SnapshotBundle[] }
@@ -66,6 +68,13 @@ function* fixedProjectDefinitions(project: ProjectData): Generator<FixedDefiniti
   if (profile) yield { namespace: 'regional.profile', id: JSON.stringify([profile.id, profile.version]), value: profile,
     message: `固定制图样式版本冲突：${profile.id}@${profile.version}。` }
   yield* records('authoringSources', project.authoringSources)
+  for (const basis of Object.values(project.document.mapLayout?.bases ?? {})) for (const version of basis.versions) {
+    yield { namespace: 'mapLayout.basisVersions', id: JSON.stringify([basis.id, version.id]), value: { sourcePlaceId: basis.sourcePlaceId, version },
+      message: `已发布基准版本的定义不能更改：${basis.name}。` }
+  }
+  for (const id of mapBasisFloors(project.document)) yield {
+    namespace: 'mapLayout.basisFloors', id, value: mapFloorDigest(project, id), message: `已发布基准图的内容不能更改：${id}。`,
+  }
 }
 /** A newly visible identity may have existed on a retained branch before it was removed. */
 export function hasAddedFixedProjectDefinitions(previous: ProjectData, candidate: ProjectData): boolean {

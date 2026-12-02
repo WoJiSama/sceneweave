@@ -6,7 +6,7 @@ import type { SceneDocument } from '../model/scene.js'
 import type { PreparationContext } from '../ports/runtime.js'
 import { terrainInlayRequestSchema } from '../terrain-inlay/contracts.js'
 import { terrainInlayOriginalSchema, terrainInlayFinishSchema } from '../terrain-inlay/persistence.js'
-import { inspectTerrainInlay, terrainInlayHash } from '../terrain-inlay/scene.js'
+import { inspectTerrainInlay, terrainInlayHash, terrainInlayIdentityProofs } from '../terrain-inlay/scene.js'
 import { attachmentOwnerDependencyIds, assertAttachmentLocks } from '../attachments/dependencies.js'
 import { geometryIdentityIds } from './domain.js'
 import { assertTerrainInlayVisualLocks, inspectTerrainInlayVisualScope } from '../terrain-inlay/visual-scope.js'
@@ -83,8 +83,7 @@ export function applyTerrainInlayCommand(scene: SceneDocument, raw: TerrainInlay
   }
   if (connection.terrainInlay || connection.carvedStrip) throw Error('只能把现存原连接转换一次，不能覆盖人工填切结果。')
   if (terrainInlayHash(connection) !== command.expectedConnectionHash) throw Error('原连接已在候选之后改变，请重新准备。')
-  const original = terrainInlayOriginalSchema.parse(cloneJson(connection)), record = identity.outdoorTokens[connection.id]
-  if (!record || record.kind !== 'terrainConnection') throw Error('原连接缺少真实出生证明。')
+  const original = terrainInlayOriginalSchema.parse(cloneJson(connection))
   const geometry = cloneJson(command.geometry), allocated = geometryIdentityIds(scene)
   for (const layerId of Object.keys(scene.userLayers)) allocated.add(layerId)
   for (const pool of Object.values(identity)) if (pool && typeof pool === 'object') for (const id of Object.keys(pool)) allocated.add(id)
@@ -97,12 +96,7 @@ export function applyTerrainInlayCommand(scene: SceneDocument, raw: TerrainInlay
   const centerlineVertexIds = command.centerlineVertexIds.map(id => { const actual = map.get(id); if (!actual) throw Error('中心线引用缺少实际顶点。'); return actual })
   connection.terrainInlay = { algorithmId: 'terrain-inlay1', algorithmVersion: 1, geometry, centerlineVertexIds,
     ...(command.appearance ? { appearance: command.appearance } : {}), ...(command.finish ? { finish: cloneJson(command.finish) } : {}),
-    originalConnection: original, originalConnectionHash: terrainInlayHash(original), connectionBirthToken: record.token, lineageId: identity.lineageId,
-    sourceProofs: geometry.sources.map(source => {
-      const proof = identity.outdoorTokens[source.id]
-      if (!proof || proof.kind !== 'terrainArea') throw Error('跨台源面缺少真实出生和拓扑证明。')
-      return { areaId: source.id, birthToken: proof.token, topologyToken: proof.topologyToken, topologyHash: proof.topologyHash, geometryHash: terrainInlayHash(source) }
-    }) }
+    originalConnection: original, originalConnectionHash: terrainInlayHash(original), ...terrainInlayIdentityProofs(connection.id, geometry.sources, identity) }
   connection.kind = 'ramp'; delete connection.route
   const issues = inspectTerrainInlay(scene, connection)
   if (issues.length) throw Error(issues.map(issue => issue.message).join('；'))

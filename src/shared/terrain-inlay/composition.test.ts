@@ -62,6 +62,19 @@ afterEach(async () => {
 })
 
 describe('complete cross-terrace inlay transactions', () => {
+  it('copies a complete floor with independent mesh and source identities', () => {
+    const { result } = prepared(), adopted = applyCompositionDraftCommands(result, [command(result.document)], runtime)
+    const copy = applyCompositionDraftCommands(adopted, [{ type: 'copyMap', floorId, name: '山路副本', newFloorId: 'inlay-copy' }],
+      runtime, { budget: MANUAL_TRANSACTION_BUDGET })
+    const original = adopted.document.terrainConnections.road.terrainInlay!
+    const duplicate = Object.values(copy.document.terrainConnections).find(row => row.floorId === 'inlay-copy')!
+    const copiedMesh = duplicate.terrainInlay!
+    expect(copiedMesh.connectionBirthToken).not.toBe(original.connectionBirthToken)
+    expect(Object.keys(copiedMesh.geometry.faces).some(id => Object.hasOwn(original.geometry.faces, id))).toBe(false)
+    expect(validateTerrainInlayProofs(copy.document, copy.historyIdentity)).toEqual([])
+    expect(supportSampleAt(copy.document, 'inlay-copy', { x: 5000, y: 5000 })).toMatchObject({ zMm: 2000, walkable: true, sourceConnectionId: duplicate.id })
+    physical(copy.document)
+  })
   it('removes the road treatment while keeping the actual excavation and its contact heights', () => {
     const { result } = prepared()
     const adopted = applyCompositionDraftCommands(result, [{ ...command(result.document), finish: { kind: 'steps', treadDepthMm: 350 } }], runtime)

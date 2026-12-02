@@ -57,7 +57,7 @@ export interface StoredBinding {
   licenseHashes: string[]
   licenseBindings: LicenseBinding[]
 }
-export interface StoredBytes { sha256: string; bytes: Uint8Array }
+export interface StoredBytes { sha256: string; bytes: Uint8Array | Blob }
 export interface StoredHistoryMetadata { ownerSceneId: string; metadataVersion: number }
 export interface StorageState { key: 'epoch'; epoch: number }
 
@@ -165,8 +165,8 @@ function guardedFactory(factory: IDBFactory) {
       request.addEventListener('upgradeneeded', event => {
         if (event.oldVersion === 0) return
         try {
-          if (event.oldVersion !== 10 && event.oldVersion !== 20 && event.oldVersion !== 30) throw new Error('不支持升级既有工程数据库结构；原数据库保持原状。')
-          assertNativeShape(request.result, Object.keys(event.oldVersion === 10 ? PROJECT_STORES_V1 : event.oldVersion === 20 ? PROJECT_STORES_V2 : PROJECT_STORES_V3), request.transaction!)
+          if (![10, 20, 30, 40].includes(event.oldVersion)) throw new Error('不支持升级既有工程数据库结构；原数据库保持原状。')
+          assertNativeShape(request.result, Object.keys(event.oldVersion === 10 ? PROJECT_STORES_V1 : event.oldVersion === 20 ? PROJECT_STORES_V2 : event.oldVersion === 30 ? PROJECT_STORES_V3 : PROJECT_STORES), request.transaction!)
         } catch (error) {
           failure = error instanceof Error ? error : new Error('工程数据库升级前结构校验失败。')
           request.transaction!.abort()
@@ -196,7 +196,7 @@ export function inspectProjectDatabase(name: string): Promise<void> {
       const db = request.result
       try {
         if (settled) return
-        if (db.version !== 10 && db.version !== 20 && db.version !== 30 && db.version !== 40) throw new Error('不支持的新工程数据库结构版本；数据库保持原状。')
+        if (![10, 20, 30, 40, 50].includes(db.version)) throw new Error('不支持的新工程数据库结构版本；数据库保持原状。')
         const names = db.version === 10 ? Object.keys(PROJECT_STORES_V1) : db.version === 20 ? Object.keys(PROJECT_STORES_V2) : db.version === 30 ? Object.keys(PROJECT_STORES_V3) : [...PROJECT_TABLES]
         // Check store names before constructing a transaction against them;
         // foreign stores otherwise produce a browser NotFoundError first.
@@ -328,6 +328,11 @@ export class ProjectDatabase extends Dexie {
     })
     this.version(4).stores(PROJECT_STORES).upgrade(transaction => {
       // Additive only: original inline projects/history remain untouched.
+      assertNativeShape(transaction.idbtrans.db, PROJECT_TABLES, transaction.idbtrans)
+    })
+    this.version(5).stores(PROJECT_STORES).upgrade(transaction => {
+      // Native Blob handles augment the byte-row representation. Existing
+      // Uint8Array rows remain readable without a database-wide rewrite.
       assertNativeShape(transaction.idbtrans.db, PROJECT_TABLES, transaction.idbtrans)
     })
     for (const table of [this.projects, this.automaticSnapshots, this.snapshots, this.importedSnapshots]) coordinateHooks(table, 'project')

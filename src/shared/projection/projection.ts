@@ -31,7 +31,8 @@ import { regionalEntityVisibility } from '../terrain-generation/integrity.js'
 import { decorationPaintGeometry, decorationPaintBounds } from '../decorations/presentation.js'
 import { resolveSurfaceRules } from '../surface-rules/resolve.js'
 import { propPaintEnvelope } from './presentation-contract.js'
-import { resolveFloorOutput, type FloorOutput } from '../floors/output.js'
+import { resolveFloorEditorOutput, resolveFloorOutput, type FloorOutput } from '../floors/output.js'
+import { mapBasisFloors, mapGrid } from '../floors/map-layout.js'
 import { collectPlayerCoverageIssues, PlayerCoverageError, type PlayerCoverageIssue, type PlayerCoverageRequirement } from './privacy-coverage.js'
 import { playerMaskContains } from './player-mask.js'
 import { terrainFacadeOffset } from '../appearance/terrain-facade.js'
@@ -225,6 +226,7 @@ function checkedScene(input: SceneDocument): SceneDocument {
 /** Strict v3 audience filtering precedes textures, joins, shadows and resources. */
 export function projectScene(scene: SceneDocument, audience: Audience, appearance?: import('../model/appearance.js').AppearanceGraph, options: ProjectSceneOptions = {}): Projection {
   const checked = checkedScene(scene); copyScenePresentations(scene, checked); if (appearance) associateScenePresentations(checked, appearance)
+  if (options.floorId && audience === 'player' && mapBasisFloors(checked).has(options.floorId)) throw new Error('基准图须放入具体地点后才可出玩家地图。')
   const projection = projectSceneInternal(checked, audience, selectedFloorOutput(checked, options.floorId), undefined, options.floorId !== undefined, !!options.spatial, options.onVisibleWalls)
   if (options.spatial) projectSpatialProps(checked, projection)
   return projection
@@ -243,7 +245,9 @@ export function getPlayerCoverageDiagnostics(scene: SceneDocument, appearance?: 
 /** GM session hiding uses the intact source; no support or stored relationship is removed. */
 export function projectEditorScene(scene: SceneDocument, options: EditorProjectionOptions = {}, appearance?: import('../model/appearance.js').AppearanceGraph): Projection {
   const checked = checkedScene(scene); copyScenePresentations(scene, checked); if (appearance) associateScenePresentations(checked, appearance)
-  const projection = projectSceneInternal(checked, 'gm', selectedFloorOutput(checked, options.floorId), options.hiddenLayerIds?.size ? options.hiddenLayerIds : undefined, options.floorId !== undefined, !!options.spatial, undefined, true)
+  const floor = selectedFloorOutput(checked, options.floorId)
+  const output = checked.floors[floor.floorId].mapGrid ? resolveFloorEditorOutput(checked, floor.floorId) : floor
+  const projection = projectSceneInternal(checked, 'gm', output, options.hiddenLayerIds?.size ? options.hiddenLayerIds : undefined, options.floorId !== undefined, !!options.spatial, undefined, true)
   if (options.spatial) projectSpatialProps(checked, projection)
   return projection
 }
@@ -718,7 +722,8 @@ function projectSceneInternal(scene: SceneDocument, audience: Audience, floorOut
     const value = scenePresentation(scene, prop.id)
     return value?.mode === 'nearSide' ? [[prop.id, { mode: value.mode, rootAnchorMm: clone(value.rootAnchorMm), groundShadowMm: clone(value.groundShadowMm) }]] : []
   }))
-  const result: Projection = { ...(explicitFloor ? { floorId: targetFloorId } : {}), ...(Object.keys(propPresentations).length ? { propPresentations } : {}), ...(regional ? { regional } : {}), audience, sourceRevision: scene.revision, bounds, gridSizeMm: scene.units.gridVisible ? scene.units.gridSizeMm : null, rooms, terrain, walls: orderedWalls, ...(openingPaintOrder ? { openingPaintOrder } : {}), props, edges, paths, ...(pathJoinGroups.length ? { pathJoinGroups } : {}), ...(pathPaintOrder ? { pathPaintOrder } : {}), connections, notes: notes.sort((a, b) => compareLayer(a, b) || noteOrder.get(a.id)! - noteOrder.get(b.id)! || a.id.localeCompare(b.id)), regions, masks, theme, materials, assetIds: [...assetIds].sort(), limitations, diagnostics }
+  const grid = mapGrid(scene, targetFloorId)
+  const result: Projection = { ...(explicitFloor ? { floorId: targetFloorId } : {}), ...(Object.keys(propPresentations).length ? { propPresentations } : {}), ...(regional ? { regional } : {}), audience, sourceRevision: scene.revision, bounds, gridSizeMm: grid.visible ? grid.sizeMm : null, rooms, terrain, walls: orderedWalls, ...(openingPaintOrder ? { openingPaintOrder } : {}), props, edges, paths, ...(pathJoinGroups.length ? { pathJoinGroups } : {}), ...(pathPaintOrder ? { pathPaintOrder } : {}), connections, notes: notes.sort((a, b) => compareLayer(a, b) || noteOrder.get(a.id)! - noteOrder.get(b.id)! || a.id.localeCompare(b.id)), regions, masks, theme, materials, assetIds: [...assetIds].sort(), limitations, diagnostics }
   if (scene.outputBackground) result.outputBackground = clone(scene.outputBackground)
   if (floorArtwork) result.floorArtwork = clone(floorArtwork)
   if (lineArtShorelines.length) result.lineArtShorelines = lineArtShorelines

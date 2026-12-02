@@ -1,6 +1,10 @@
 import { OperationRejected } from '../validation/operation-rejection.js'
 import { reconcileDecorationMembers } from '../decorations/commands.js'
+import { copyMap, copyMapSchema } from '../floors/copy-map.js'
+import { applyMapBasisCommand, assertPublishedMapsUnchanged, isMapBasisCommand, mapBasisCommandSchemas } from '../floors/map-bases.js'
+import { rebindPathAttachmentProofs } from '../path-attachments/state.js'
 import { syncNewAttachmentProofs } from '../attachments/index.js'
+import { terrainInlayIdentityProofs } from '../terrain-inlay/scene.js'
 import { publishPathStyleSchema } from '../path-assembly/contracts.js'
 import { publishPathStyle } from '../path-assembly/publish-style.js'
 import { retainPathMemberAppearance } from '../path-assembly/commands.js'
@@ -110,6 +114,8 @@ function compositionSchemasForLimit(limit: number, budget?: CommandBudgetProfile
   const surfaceRef = z.object({ kind: z.enum(['floor', 'room', 'terrainArea']), id }).strict()
   const version = z.object({ id, version: z.number().int().positive() }).strict()
   const c3Schema = z.discriminatedUnion('type', [
+    copyMapSchema,
+    ...mapBasisCommandSchemas,
     z.object({ type: z.literal('setAppearanceAdjustment'), scope, adjustment: appearanceAdjustmentSchema }).strict(),
     z.object({ type: z.literal('toggleAppearanceAdjustment'), scope, adjustmentId: id, enabled: z.boolean() }).strict(),
     z.object({ type: z.literal('removeAppearanceAdjustment'), scope, adjustmentId: id }).strict(),
@@ -135,7 +141,7 @@ function schemasForBudget(budget?: CommandBudgetProfile): z.ZodType<CompositionC
   if (!schema) { schema = compositionSchemasForLimit(limit, budget); manualSchemas.set(limit, schema) }
   return schema
 }
-const c3Types = new Set(['setAppearanceAdjustment', 'toggleAppearanceAdjustment', 'removeAppearanceAdjustment', 'setAppearanceSource', 'publishPathStyle', 'publishPrefabRevision', 'syncPrefabRevision', 'createPrefab', 'instantiatePrefab', 'duplicatePrefab', 'deletePrefab', 'detachPrefabMember', 'resetPrefabMember'])
+const c3Types = new Set(['copyMap', ...mapBasisCommandSchemas.map(schema => schema.shape.type.value), 'setAppearanceAdjustment', 'toggleAppearanceAdjustment', 'removeAppearanceAdjustment', 'setAppearanceSource', 'publishPathStyle', 'publishPrefabRevision', 'syncPrefabRevision', 'createPrefab', 'instantiatePrefab', 'duplicatePrefab', 'deletePrefab', 'detachPrefabMember', 'resetPrefabMember'])
 const own = <T>(record: Record<string, T>, key: string): T | undefined => Object.hasOwn(record, key) ? record[key] : undefined
 /** Internal changed-entity accounting receives only independently parsed JSON records. */
 function equalOwnedEntity(left: unknown, right: unknown): boolean {
@@ -329,7 +335,18 @@ function applyCompositionCommandsInternal(input: CompositionContent, inputComman
   const source = ownedDraft ? certifyCompositionContent(input) : validateCompositionContent(input), issue = inspectJsonInput(inputCommands)
   if (issue) throw new Error(`组合指令无效：${issue.message}`)
   const parsed = schemasForBudget(budget).safeParse(inputCommands)
-  if (!parsed.success) throw new Error(`组合指令无效，单事务最多${commandSelectionLimit(budget)}条：${parsed.error.issues.map(issue => issue.message).join('；')}`)
+  if (!parsed.success) {
+    const limit = commandSelectionLimit(budget)
+    if (Array.isArray(inputCommands) && inputCommands.length > limit) {
+      throw new Error(`组合指令共 ${inputCommands.length} 条，单事务最多 ${limit} 条。`)
+    }
+    const details = parsed.error.issues.map(problem => {
+      const [index, ...field] = problem.path
+      const label = typeof index === 'number' ? `第 ${index + 1} 条指令` : '输入'
+      return `${label}${field.length ? `（${field.map(String).join('.')}）` : ''}：${problem.message}`
+    })
+    throw new Error(`组合指令无效：${details.join('；')}`)
+  }
   const commands = parsed.data as CompositionCommand[]
   for (const command of commands) if (['createTerrainArea', 'createTerrainEdge', 'createTerrainConnection', 'createPath', 'createScatter', 'createRegion', 'createFloor', 'bindPathAttachment', 'createRoom', 'addOpening'].includes(command.type) && 'id' in command) assertFresh(source, command.id)
   for (const command of commands) {
@@ -433,7 +450,19 @@ function applyCompositionCommandsInternal(input: CompositionContent, inputComman
     if (anyAppearance && !appearanceOnly) throw new Error('新外观派生须先完成资源准备，再保存/放置固定组合。')
     for (const command of commands) {
       const beforeTerrain = cloneJson(content), beforeCost = cost
-      switch (command.type) {
+      if (command.type === 'copyMap' || isMapBasisCommand(command)) {
+        consume(command.type === 'copyMap' ? copyMap(content, command, context).cost : applyMapBasisCommand(content, command, context))
+        const identity = identityTrace.capture(content.document)
+        syncNewAttachmentProofs(beforeTerrain.document, content.document, identity)
+        for (const connection of Object.values(content.document.terrainConnections)) {
+          if (connection.terrainInlay && !Object.hasOwn(beforeTerrain.document.terrainConnections, connection.id)) {
+            Object.assign(connection.terrainInlay, terrainInlayIdentityProofs(connection.id, connection.terrainInlay.geometry.sources, identity))
+          }
+        }
+        if (content.document.pathAttachments) {
+          content.document = rebindPathAttachmentProofs(content.document, identity) as SceneDocument
+        }
+      } else switch (command.type) {
         case 'setAppearanceAdjustment': case 'toggleAppearanceAdjustment': case 'removeAppearanceAdjustment': {
           const graph = content.appearance, record = command.scope.kind === 'layer' ? graph.layerAdjustments : graph.instanceAdjustments
           let kinds: AdjustmentKind[]
@@ -545,6 +574,7 @@ function applyCompositionCommandsInternal(input: CompositionContent, inputComman
   }
   content.historyIdentity = identityTrace.finish(content.document)
   reconcileAggregateMembers(source.document, content.document)
+  assertPublishedMapsUnchanged(source, content)
   onContentDraft?.(content)
   const result = ownedDraft
     ? commands.every(command => command.type === 'updateProp') ? certifyDerivedCompositionDraft(content, source.document) : certifyCompositionDraft(content)

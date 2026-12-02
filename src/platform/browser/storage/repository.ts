@@ -8,10 +8,11 @@ import type { CancellationSignal, CompleteValidationOptions, ResourceOptions } f
 import { checkCancelled } from '../../../shared/ports/resources.js'
 import { mergeIdentityRecords } from '../../../shared/history/identity.js'
 import { assertFixedProjectCompatible, validateSnapshotSummary, validateHistoryArchive, consumeHistoryArchive, type HistoryArchive, type SnapshotBundle } from '../../../shared/project/history.js'
-import { captureProjectBundleInput, createMemoryResources, getVerifiedProjectBundle, tryDerivedProjectBundle, validateProjectBundle, validateProjectSnapshot, validateProjectBundles, type VerifiedProjectBundle } from '../../../shared/project/resources.js'
+import { captureProjectBundleInput, createMemoryResources, getVerifiedProjectBundle, retainVerifiedProjectBacking, tryDerivedProjectBundle, validateBackedProjectBundle, validateProjectBundle, validateProjectSnapshot, validateProjectBundles, type VerifiedProjectBundle } from '../../../shared/project/resources.js'
 import { checkedContentBlock, createProjectMaterializer, isProjectBlockManifest, validateProjectBlockManifest, type ProjectContentBlock } from './content-blocks.js'
 import { CONTENT_PAYLOAD_FIELDS } from './content-block-middleware.js'
 import { waitForStorageTransaction } from './transaction-lifetime.js'
+import { capturedResourceRow, readCapturedResource, scanStoredResources, storedResourceSize, verifiedResourceRow, verifyStoredResource } from './resource-rows.js'
 import { canRetainEncodedSnapshot, matchingEncodedSnapshot, pinEncodedSnapshot, prepareEncodedProjectDelta, prepareEncodedSnapshot, releaseEncodedSnapshot, type ContentSlot, type EncodedSnapshot, type PreparedProjectDelta } from './content-context.js'
 import { inspectImageBytes } from '../../../shared/project/image-bytes.js'
 import { getProjectLocalTransaction, getProjectTransactionReceipt, projectContentHash, validateProjectData, releaseProjectLocalTransaction, releaseProjectTransactionReceipt } from '../../../shared/project/validate.js'
@@ -146,13 +147,6 @@ function binding(project: ProjectData, ownerSceneId: string, kind: BindingKind, 
 function assertBinding(record: StoredBinding | undefined, project: ProjectData, owner: string, kind: BindingKind, recordId: string): void {
   exact(record, ['ownerSceneId', 'kind', 'recordId', 'assetHashes', 'sourceHashes', 'licenseHashes', 'licenseBindings'])
   if (canonicalJson(record) !== canonicalJson(binding(project, owner, kind, recordId))) throw new Error('工程资源绑定缺失或与完整内容不符。')
-}
-function bytesOf(record: StoredBytes, maximum = 20 * 1024 * 1024): Uint8Array {
-  exact(record, ['sha256', 'bytes'])
-  if (!hashValue(record.sha256)) throw new Error('资源hash无效。')
-  const bytes = captureBytes(record.bytes, maximum)
-  if (!bytes.length || sha256Bytes(bytes) !== record.sha256) throw new Error('存档实际资源字节hash损坏。')
-  return bytes
 }
 /** Dexie cursor callbacks must not leak exceptions through its event wrapper. */
 function scanRows<T>(table: Pick<Table<T>, 'each'>, inspect: (row: T) => void): Promise<void> {
@@ -443,7 +437,7 @@ export class ProjectRepository implements ProjectStore, ProjectDirectoryStore {
         if (shared && (shared.bytes.size >= (shared.maximumCount ?? 768) || shared.byteLength + size > PROJECT_STORAGE_LIMITS.resourceBytes)) throw new Error('联合图片/SVG源超过数量或字节保护预算。')
         const row = await this.database.resources.get(hash)
         if (!row || row.sha256 !== hash) throw new Error('工程实际资源字节缺失。')
-        bytes = bytesOf(row, size)
+        bytes = await verifiedResourceRow(row, size)
         if (shared) { shared.bytes.set(hash, bytes); shared.byteLength += bytes.length }
       }
       if (bytes.length !== size) throw new Error('工程实际资源长度不符。')
@@ -453,12 +447,33 @@ export class ProjectRepository implements ProjectStore, ProjectDirectoryStore {
       }
       if (!shared) pairs.push([hash, bytes])
     }
+    await this.assertStoredLicenses(project)
+    return { project, resources: shared?.resources ?? createMemoryResources(new Map(pairs)) }
+  }
+  private async assertStoredLicenses(project: ProjectData): Promise<void> {
     for (const [hash, license] of Object.entries(project.licenses)) {
       const row = await this.database.licenseTexts.get(hash)
       exact(row, ['sha256', 'text'])
       if (row.sha256 !== hash || row.text !== license.text) throw new Error('工程实际许可正文缺失或损坏。')
     }
-    return { project, resources: shared?.resources ?? createMemoryResources(new Map(pairs)) }
+  }
+  private async captureMapResources(project: ProjectData, owner: string, signal?: CancellationSignal): Promise<ResourceBytePort> {
+    assertBinding(await this.database.resourceBindings.get([owner, 'current', 'current']), project, owner, 'current', 'current')
+    await this.assertStoredLicenses(project)
+    const handles = new Map<string, Uint8Array | Blob>()
+    for (const [hash, size] of projectResourceRecords(project)) {
+      checkCancelled(signal)
+      const row = await this.database.resources.get(hash)
+      if (!row || row.sha256 !== hash) throw new Error('工程实际资源字节缺失。')
+      const handle = capturedResourceRow(row, size)
+      if (storedResourceSize(handle) !== size) throw new Error('工程实际资源长度不符。')
+      handles.set(hash, handle)
+    }
+    return Object.freeze({ async read(hash: string) {
+      const handle = handles.get(hash)
+      if (!handle) throw new Error('资源不在本工程闭包内。')
+      return readCapturedResource(handle)
+    } })
   }
   async list(): Promise<ProjectSummary[]> {
     await this.open()
@@ -548,9 +563,11 @@ export class ProjectRepository implements ProjectStore, ProjectDirectoryStore {
       assertCurrent(row)
       if (row.status !== 'ready') return null
       assertMetadata(await this.database.historyMetadata.get(sceneId), sceneId)
+      if (row.project.document.mapLayout) return { project: row.project, resources: await this.captureMapResources(row.project, sceneId, options.signal) }
       return this.assembled(row.project, sceneId, 'current', 'current')
     })
-    return bundle ? validateProjectBundle(bundle, this.validation(options)) : null
+    if (!bundle) return null
+    return bundle.project.document.mapLayout ? validateBackedProjectBundle(bundle, this.validation(options)) : validateProjectBundle(bundle, this.validation(options))
   }
   async listAutomaticSnapshots(ownerSceneId: string): Promise<AutomaticSummary[]> {
     const history = await this.listHistoryVersions(ownerSceneId)
@@ -582,14 +599,17 @@ export class ProjectRepository implements ProjectStore, ProjectDirectoryStore {
           const bytes = captured[i], existing = existingRows[i]
           const exactSnapshotMatch = !!existing && bundle === verifiedSnapshot
           if (bytes.length !== size || !exactSnapshotMatch && sha256Bytes(bytes) !== hash) throw new Error('准备后的资源字节发生改变。')
+          const useBlob = !!bundle.project.document.mapLayout
           if (existing) {
             // An exact immutable input already owns the checked digest. Still
             // read the retained row in this transaction and compare every byte.
-            exact(existing, ['sha256', 'bytes'])
             if (existing.sha256 !== hash) throw new Error('相同资源hash的已有字节冲突。')
-            const before = exactSnapshotMatch ? captureBytes(existing.bytes, size) : bytesOf(existing)
+            const handle = capturedResourceRow(existing, size)
+            const before = handle instanceof Blob ? await waitForStorageTransaction(readCapturedResource(handle)) : handle
+            if (!exactSnapshotMatch) verifyStoredResource(before, hash)
             if (before.length !== bytes.length || !before.every((value, index) => value === bytes[index])) throw new Error('相同资源hash的已有字节冲突。')
-          } else await this.database.resources.add({ sha256: hash, bytes })
+            if (useBlob && !(handle instanceof Blob)) await this.database.resources.put({ sha256: hash, bytes: new Blob([bytes as Uint8Array<ArrayBuffer>]) })
+          } else await this.database.resources.add({ sha256: hash, bytes: useBlob ? new Blob([bytes as Uint8Array<ArrayBuffer>]) : bytes })
           checkCancelled(options.signal)
         }
       }
@@ -628,7 +648,12 @@ export class ProjectRepository implements ProjectStore, ProjectDirectoryStore {
     else if (table === 'historyHeads') size = historyHeadBytes(value)
     else if (table === 'historyPins') size = historyPinBytes(value)
     else if (table === 'projectContentBlocks') return { kind: 'documentBytes', bytes: checkedContentBlock(value).bytes.length }
-    else if (table === 'resources') return { kind: 'resourceBytes', bytes: bytesOf(value as StoredBytes).length }
+    else if (table === 'resources') {
+      const row = value as StoredBytes, bytes = capturedResourceRow(row)
+      // Only owned resource writes use the incremental cost hook. The write
+      // owner checks bytes before adding a Blob; cold audits re-read them.
+      return { kind: 'resourceBytes', bytes: bytes instanceof Blob ? storedResourceSize(bytes) : verifyStoredResource(bytes, row.sha256).length }
+    }
     else if (table === 'licenseTexts') {
       exact(value, ['sha256', 'text'])
       if (!hashValue(value.sha256) || typeof value.text !== 'string') throw new Error('库中许可正文hash损坏。')
@@ -640,7 +665,12 @@ export class ProjectRepository implements ProjectStore, ProjectDirectoryStore {
   }
   private async scanTotals(): Promise<StorageTotals> {
     const totals: StorageTotals = { documentBytes: 0, resourceBytes: 0 }
-    for (const table of ['projects', 'automaticSnapshots', 'snapshots', 'importedSnapshots', 'resources', 'licenseTexts', 'historyHeads', 'historyPins', 'projectContentBlocks']) {
+    const transaction = Dexie.currentTransaction!, signal = this.auditSignals.get(transaction)
+    await scanStoredResources(transaction.table<StoredBytes, string>('resources'), (_row, size) => {
+      checkCancelled(signal)
+      totals.resourceBytes += size
+    })
+    for (const table of ['projects', 'automaticSnapshots', 'snapshots', 'importedSnapshots', 'licenseTexts', 'historyHeads', 'historyPins', 'projectContentBlocks']) {
       await scanRows(this.database.table(table), row => { const cost = this.rowCost(table, row); if (cost && !Object.hasOwn(CONTENT_PAYLOAD_FIELDS, table)) totals[cost.kind] += cost.bytes })
       if (Object.hasOwn(CONTENT_PAYLOAD_FIELDS, table)) totals.documentBytes += await this.database.rawJsonBytes(table)
     }
@@ -981,6 +1011,7 @@ export class ProjectRepository implements ProjectStore, ProjectDirectoryStore {
     })
     const encodedSnapshot = prepareEncodedSnapshot(project)
     let retained = false
+    let installedProject = project
     try {
       await this.atomic(options, async () => {
         if (await this.database.projects.get(owner) || await this.database.historyMetadata.get(owner)
@@ -993,10 +1024,14 @@ export class ProjectRepository implements ProjectStore, ProjectDirectoryStore {
         await this.database.historyMetadata.add({ ownerSceneId: owner, metadataVersion: 0 })
         await this.installFamily(project, encodedSnapshot.encoded.contentHash, savedAt, snapshots)
         await this.assertBudgets(owner)
+        if (project.project.document.mapLayout) {
+          const backing = await this.captureMapResources(project.project, owner, options.signal)
+          installedProject = await waitForStorageTransaction(retainVerifiedProjectBacking(project, backing, options))
+        }
       })
       retained = this.retainSavedEncoding(encodedSnapshot, saveEpoch)
     } finally { if (!retained) releaseEncodedSnapshot(encodedSnapshot) }
-    return { project, snapshots: snapshots.map(summaryOf) }
+    return { project: installedProject, snapshots: snapshots.map(summaryOf) }
   }
   async listSnapshots(ownerSceneId: string): Promise<SnapshotSummary[]> {
     await this.ensureHistory(ownerSceneId)

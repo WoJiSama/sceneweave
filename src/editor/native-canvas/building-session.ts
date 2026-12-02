@@ -109,7 +109,11 @@ export function formatDistanceMm(distanceMm: number, display: 'm' | 'ft'): strin
   return `${(distanceMm / (display === 'ft' ? 304.8 : 1000)).toFixed(3)} ${display}`
 }
 
-export function formatRulerDistance(distanceMm: number, scene: Pick<SceneDocument, 'units' | 'presetSnapshot'>): string {
+export function formatRulerDistance(distanceMm: number, scene: Pick<SceneDocument, 'units' | 'presetSnapshot'>, grid?: import('../../shared/floors/map-layout').MapGrid): string {
+  if (grid) {
+    const cells = distanceMm / grid.sizeMm
+    return grid.scale ? `${Number((cells * grid.scale.distancePerCell).toFixed(2))} ${grid.scale.unit}` : `${Number(cells.toFixed(2))} 格`
+  }
   const mode = scene.presetSnapshot.distanceMode
   if (mode === 'metric') return formatDistanceMm(distanceMm, scene.units.display)
   const cells = distanceMm / scene.units.gridSizeMm

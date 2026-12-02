@@ -1,4 +1,5 @@
 import { validatePathAttachmentProofs } from '../path-attachments/validation.js'
+import { mapBasisFloors } from '../floors/map-layout.js'
 import { createPublicVisibility } from '../geometry/visibility.js'
 import { associateScenePresentations, inheritPropUpdatePresentations, propPresentation, validatePresentations } from '../appearance/presentation.js'
 import { presentationRecordSchema } from '../terrain-generation/contracts.js'
@@ -183,7 +184,9 @@ export function tryApplyPropUpdateCompositionTransaction(input: unknown, command
   if (!baseline) return
   const transaction = tryApplyPropUpdatesSnapshot(baseline.document, commands)
   if (!transaction) return
+  const immutable = mapBasisFloors(baseline.document)
   for (const step of transaction.steps) for (const change of step.changes) {
+    if (immutable.has(change.after.floorId)) throw new Error('请从基准原地点编辑后发布新版。')
     if (propPresentation(baseline.appearance, change.id)?.mode === 'nearSide' && change.after.rotationDeg !== 0) return
   }
   const contents = new Map<SceneDocument, CompositionContent>([[baseline.document, baseline]])

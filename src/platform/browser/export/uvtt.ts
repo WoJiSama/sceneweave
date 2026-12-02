@@ -3,6 +3,7 @@ import type { ProjectBundle } from '../../../shared/model/project.js'
 import { checkCancelled } from '../../../shared/ports/resources.js'
 import { validateProjectBundle } from '../../../shared/project/resources.js'
 import { buildUvttPlan, UVTT_TARGET as sourceTarget, type UvttPlan } from '../../../shared/export/uvtt.js'
+import { visibleMapFloors } from '../../../shared/floors/map-layout.js'
 import { uvttWallRuns } from '../../../shared/export/uvtt-wall-runs.js'
 import { createBrowserImagePort } from '../images/adapter.js'
 import { createBrowserSvgPort } from '../ai/svg-port.js'
@@ -77,7 +78,7 @@ export async function exportUvtt(input: ProjectBundle, signal?: AbortSignal, flo
 /** Separate scene files retain each Floor's own range and scale. */
 export async function exportUvttFloors(input: ProjectBundle, signal?: AbortSignal, wideMap = false): Promise<Blob> {
   const bundle = await validateBundle(input, signal), { document, appearance } = bundle.project
-  const plans = Object.keys(document.floors).map(floorId => buildUvttPlan(document, appearance, floorId, wideMap))
+  const plans = visibleMapFloors(document).map(floor => buildUvttPlan(document, appearance, floor.id, wideMap))
   const blocked = plans.find(plan => plan.report.blocked.length)
   if (blocked) throw new Error(blocked.report.blocked.join(' '))
   const entries: Record<string, Uint8Array> = {

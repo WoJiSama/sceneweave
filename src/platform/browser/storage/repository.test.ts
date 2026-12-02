@@ -119,7 +119,7 @@ describe('complete-v1 project repository', () => {
     const repo = repository(), before = (await indexedDB.databases()).map(db => db.name)
     expect(before).not.toContain(repo.database.name)
     await repo.open()
-    expect(repo.database.verno).toBe(4); expect(repo.database.backendDB().version).toBe(40)
+    expect(repo.database.verno).toBe(5); expect(repo.database.backendDB().version).toBe(50)
     expect(repo.database.tables.map(table => table.name).sort()).toEqual([...PROJECT_TABLES].sort())
     expect(repo.database.table('conversionJobs').schema.indexes.find(index => index.name === 'jobKey')?.unique).toBe(true)
     for (const name of ['sceneweave-m0', 'sceneweave-m1-outdoor', 'sceneweave-catalog-v1', 'sceneweave-library']) expect(() => repository(name)).toThrow(/不能/)

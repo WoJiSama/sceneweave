@@ -35,6 +35,7 @@ export interface Floor {
   links?: import('../floors/links.js').FloorLink[]
   /** Aligned paint-only context. Physical entities remain in their own Floor. */
   underlayFloorId?: Id
+  mapGrid?: import('../floors/map-layout.js').MapGrid
 }
 export interface Vertex extends Editable { xMm: number; yMm: number }
 export interface AssetRef {
@@ -273,6 +274,7 @@ export interface SceneDocument {
   }
   /** Every current project carries the complete scene capability set. */
   mapMode: 'scene' | 'regional'
+  mapLayout?: import('../floors/map-layout.js').MapLayout
   generation: GenerationSystem5
   regional: RegionalModel1 | null
   visual: VisualSystem3

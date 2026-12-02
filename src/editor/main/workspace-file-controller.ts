@@ -6,6 +6,7 @@ import { CancelledOperationError, checkCancelled } from '../../shared/ports/reso
 import { projectContentHash } from '../../shared/project/validate'
 import type { WorkspaceBackupAttempt } from './WorkspaceBackupFeedback'
 import { resolvePartitionOutput } from '../../shared/geometry/partitions'
+import { visibleMapFloors } from '../../shared/floors/map-layout'
 import { zipSync } from 'fflate'
 import { storageBytes } from '../../platform/browser/storage/local-retention'
 
@@ -138,7 +139,7 @@ export function createWorkspaceFileController(ports: WorkspaceFilePorts) {
     if (workspace.getState().project !== project) throw new Error('导出所属工程已有变化，请重新导出地图。')
     const bundle = toBundle(project), entries: Record<string, Uint8Array> = {}
     let index = 0, bytes = 0
-    for (const floor of Object.values(project.document.floors)) {
+    for (const floor of visibleMapFloors(project.document)) {
       const image = await renderImage(bundle, format, { audience: 'player', floorId: floor.id, longEdgePx })
       workspace.assertCheckpoint(checkpoint)
       if ((bytes += image.size) > 128 * 1024 * 1024) throw new Error('楼层图片超过 128 MiB，请降低长边或逐层导出。')

@@ -1,6 +1,7 @@
 import { OperationRejected } from '../validation/operation-rejection.js'
 import { moveRoomFurnitureSchema } from '../geometry/furniture-room.js'
 import { floorCommandSchemas, isFloorCommand, applyFloorCommand, type FloorCommand } from '../floors/commands.js'
+import { removeLostMapLinks } from '../floors/map-layout.js'
 import { waterCommandSchemas, isWaterCommand, applyWaterCommand, type WaterCommand } from '../ocean/commands.js'
 import { attachmentCommandSchemas, isAttachmentCommand, applyAttachmentCommand, followAttachments, type AttachmentCommand } from '../attachments/index.js'
 import { removePropAttachmentBindings } from '../attachments/commands.js'
@@ -466,6 +467,8 @@ function applyContent(scene: SceneDocument, commands: readonly SceneCommand[], c
     }
     let chargedCost = commandCost
     if (beforeTerrain) {
+      const removedMapLinks = removeLostMapLinks(next)
+      if (removedMapLinks) { commandCost += removedMapLinks; scope = undefined }
       const disabledLights = disableLostVisualLights(beforeTerrain, next)
       if (disabledLights) { commandCost += disabledLights; scope = undefined }
       if (!isDecorationCommand(command) && !isSurfaceRuleCommand(command)) reconcileDecorationMembers(beforeTerrain, next)

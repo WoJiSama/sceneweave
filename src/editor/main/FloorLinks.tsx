@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { PointMm, SceneDocument } from '../../shared/model/scene'
 import type { SceneCommand } from '../../shared/commands/commands'
 import { floorEntrances } from '../../shared/floors/links'
+import { visibleMapFloors } from '../../shared/floors/map-layout'
 import { NumberInput } from '../native-canvas/controls'
 
 export default function FloorLinks({ scene, floorId, disabled, onPreview, onNavigate, onDraftChange }: {
@@ -9,7 +10,7 @@ export default function FloorLinks({ scene, floorId, disabled, onPreview, onNavi
   onPreview: (commands: SceneCommand[], label: string) => void
   onNavigate: (floorId: string, positionMm: PointMm) => void; onDraftChange: () => void
 }) {
-  const floor = scene.floors[floorId], others = Object.values(scene.floors).filter(row => row.id !== floorId)
+  const floor = scene.floors[floorId], others = visibleMapFloors(scene).filter(row => row.id !== floorId)
   const [name, setName] = useState('楼梯入口'), [target, setTarget] = useState(others[0]?.id ?? '')
   const [from, setFrom] = useState<PointMm>({ x: floor.boundsMm.x + Math.round(floor.boundsMm.width / 2), y: floor.boundsMm.y + Math.round(floor.boundsMm.height / 2) })
   const [to, setTo] = useState<PointMm>(from), [aligned, setAligned] = useState(true)
