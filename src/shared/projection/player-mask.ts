@@ -9,12 +9,16 @@ export function playerMaskContains(point: PointMm, masks: readonly PointMm[][], 
 }
 
 /** Resolve each mask's room exemptions before uniting overlapping opaque areas. */
-export function playerMaskRings(masks: PointMm[][], publicRooms?: readonly PointMm[][][]): PointMm[][] {
-  if (!publicRooms?.some(rooms => rooms.length)) return masks
+export function playerMaskPolygons(masks: PointMm[][], publicRooms?: readonly PointMm[][][]): MultiPolygon {
   const pieces = masks.flatMap((mask, index) => {
     const polygon: Polygon = [mask.map(({ x, y }) => [x, y])]
-    const holes: MultiPolygon = (publicRooms[index] ?? []).map(room => [room.map(({ x, y }) => [x, y])])
+    const holes: MultiPolygon = (publicRooms?.[index] ?? []).map(room => [room.map(({ x, y }) => [x, y])])
     return holes.length ? polygonClipping.difference(polygon, holes) : [polygon]
   })
-  return pieces.length ? polygonClipping.union(pieces).flatMap(polygon => polygon.map(ring => ring.slice(0, -1).map(([x, y]) => ({ x, y })))) : []
+  return pieces.length ? polygonClipping.union(pieces) : []
+}
+
+export function playerMaskRings(masks: PointMm[][], publicRooms?: readonly PointMm[][][]): PointMm[][] {
+  if (!publicRooms?.some(rooms => rooms.length)) return masks
+  return playerMaskPolygons(masks, publicRooms).flatMap(polygon => polygon.map(ring => ring.slice(0, -1).map(([x, y]) => ({ x, y }))))
 }

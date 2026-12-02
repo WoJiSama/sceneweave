@@ -210,6 +210,33 @@ test('private wall heights and secret door state cannot change the player’s 3D
   expect(result).toEqual({ player: true, gm: false })
 })
 
+test('3D downloads distinguish player and GM output and omit the project title from the player filename', async ({ page }) => {
+  test.setTimeout(120_000)
+  await page.goto('./#home')
+  await page.locator('article[data-sample="ruins"]').getByRole('button', { name: '旧墓库', exact: true }).click()
+  await page.getByRole('dialog', { name: '确认打开工程', exact: true }).getByRole('button', { name: '保存并打开副本', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
+  const title = await page.getByRole('heading', { level: 1 }).innerText()
+  expect(title).toContain('墓库')
+  const results: Buffer[] = []
+  for (const [audience, filename] of [['主持人', `${title}-gm-3D.png`], ['玩家', 'sceneweave-player-3D.png']]) {
+    await page.getByRole('group', { name: '预览受众', exact: true }).getByRole('button', { name: audience, exact: true }).click()
+    await page.getByRole('button', { name: '斜俯视', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '斜俯视', exact: true })
+    await expect(dialog.locator('.oblique-heading')).toContainText(audience)
+    const pending = page.waitForEvent('download')
+    await dialog.getByRole('button', { name: '导出当前画面', exact: true }).click()
+    const download = await pending
+    expect(download.suggestedFilename()).toBe(filename)
+    const png = await readFile(await download.path())
+    expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a')
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([2560, 2000])
+    results.push(png)
+    await dialog.getByRole('button', { name: '返回俯视', exact: true }).click()
+  }
+  expect(results[0].equals(results[1])).toBe(false)
+})
+
 test('3D PNG pixels are independent of preview mode, zoom and texture detail', async ({ page }) => {
   test.setTimeout(120_000)
   await page.goto('./#home')

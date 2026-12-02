@@ -64,7 +64,8 @@ function ObliqueDialog({ bundle, audience, floorId, hiddenLayerIds, open, mode, 
       if (signal.aborted) return
       const url = URL.createObjectURL(output), link = document.createElement('a')
       link.href = url
-      link.download = `${bundle.project.document.title.replace(/[\\/:*?"<>|]/g, '-')}-3D.png`
+      link.download = audience === 'player' ? 'sceneweave-player-3D.png'
+        : `${bundle.project.document.title.replace(/[\\/:*?"<>|]/g, '-')}-gm-3D.png`
       link.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (failure) {

@@ -4,7 +4,7 @@ import type { SceneCommand } from '../../shared/commands/commands.js'
 import { cloneJson } from '../../shared/validation/json.js'
 import { roomPoints, pointInPolygon } from '../../shared/geometry/geometry.js'
 import { getPlayerCoverageDiagnostics } from '../../shared/projection/projection.js'
-import { coverageMaskCommands } from './privacy-mask-plan.js'
+import { coverageMaskCommands } from '../../application/workspace/privacy-mask-commands.js'
 
 export interface RoomPrivacyPlanOptions {
   scene: SceneDocument

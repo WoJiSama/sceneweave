@@ -6,7 +6,7 @@ import { roomPoints } from '../../shared/geometry/geometry.js'
 import { createPublicVisibility } from '../../shared/geometry/visibility.js'
 import { propPaintPolygon, propPresentation } from '../../shared/appearance/presentation.js'
 import { resolveFloorOutput } from '../../shared/floors/output.js'
-import { coverageMaskCommands } from './privacy-mask-plan.js'
+import { coverageMaskCommands } from '../../application/workspace/privacy-mask-commands.js'
 import polygonClipping from 'polygon-clipping'
 import { playerMaskContains } from '../../shared/projection/player-mask.js'
 
