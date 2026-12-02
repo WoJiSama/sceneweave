@@ -74,7 +74,8 @@ export function roomPoints(scene: Pick<SceneDocument, 'vertices'>, room: Room): 
 }
 export function pointInPolygon(p: PointMm, polygon: PointMm[], includeBoundary = true): boolean {
   let inside = false
-  for (const [a, b] of edges(polygon)) {
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i], b = polygon[(i + 1) % polygon.length]
     if (onSegment(p, a, b)) return includeBoundary
     if ((a.y > p.y) !== (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) inside = !inside
   }
@@ -147,6 +148,15 @@ export function polygonsOverlap(a: PointMm[], b: PointMm[]): boolean {
     for (const [x1, x2] of scanIntervals(a, y)) for (const [z1, z2] of scanIntervals(b, y)) if (Math.min(x2, z2) > Math.max(x1, z1) + EPS) return true
   }
   return false
+}
+/** Includes exact shared corners, overlapping segments and crossings. */
+export function polygonBoundariesMeet(a: PointMm[], b: PointMm[]): boolean {
+  const other = edges(b), candidates = indexEdges(other)
+  return edges(a).some(([from, to]) => {
+    const possible = candidates(from, to, EPS)
+    observeGeometryPairs(possible.length)
+    return possible.some(index => meet(from, to, ...other[index]))
+  })
 }
 export function segmentCuts(a: PointMm, b: PointMm, boundaries: [PointMm, PointMm][]): number[] {
   const result = [0, 1], dx = b.x - a.x, dy = b.y - a.y, length2 = dx * dx + dy * dy

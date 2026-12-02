@@ -14,13 +14,15 @@ import { visualBase } from '../visual/base.js'
 import { refreshScene5TransitionsAfterPhysicalEdit } from '../visual/derived-transitions.js'
 import { assertAggregateBuildingClearance } from './building-clearance.js'
 import { composeAggregateFrames, localToWorldBounds, localToWorldPoint, reparentAggregateFrame } from './coordinates.js'
-import { inspectAggregateDomain } from './domain-adapters.js'
-import { decodeSceneCoordinates, encodeSceneCoordinates } from './scene-coordinates.js'
+import { inspectNaturalTransformScope } from './domain-adapters.js'
+import { planNaturalReconnections } from './natural-reconnect.js'
+import { decodeSceneCoordinates, encodeSceneCoordinates, moveSharedAggregateMembers } from './scene-coordinates.js'
 import { aggregateWorldFrames, WORLD_FRAME } from './state.js'
 export { naturalTransformSurfaceIds } from './domain-adapters.js'
 
 export const naturalAggregateCommandSchema = z.object({ type: z.literal('transformAggregateNatural'), id, offsetMm: point, pivotMm: point,
   quarterTurns: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]),
+  crossing: z.enum(['linked', 'reconnect']).optional(),
 }).strict()
 export type NaturalAggregateCommand = z.infer<typeof naturalAggregateCommandSchema>
 export const isNaturalAggregateCommand = (command: { type: string }): command is NaturalAggregateCommand => command.type === 'transformAggregateNatural'
@@ -44,14 +46,17 @@ function transformFrame(command: NaturalAggregateCommand): AggregateFrame {
  * No scene certificate or retained internal-geometry proof is issued here. */
 export function applyNaturalAggregateCommand(scene: SceneDocument, input: NaturalAggregateCommand,
   options: { fixedUprightIds?: ReadonlySet<string> } = {}): { commandCost: number; affectedIds: string[] } {
-  const command = naturalAggregateCommandSchema.parse(captureJson(input)), scope = inspectAggregateDomain(scene, command.id, 'natural')
+  const command = naturalAggregateCommandSchema.parse(captureJson(input)), scope = inspectNaturalTransformScope(scene, command.id, command.crossing === 'linked')
   const state = scene.aggregateCoordinates!, groupIds = new Set(scope.groupIds)
-  let parentId = state.groups[command.id].parentId
-  while (parentId !== null) { groupIds.add(parentId); parentId = state.groups[parentId].parentId }
+  for (const rootId of scope.rootIds) {
+    for (let parent = state.groups[rootId].parentId; parent !== null && !groupIds.has(parent); parent = state.groups[parent].parentId) groupIds.add(parent)
+  }
   if ([...groupIds].some(id => state.groups[id].editLocked)) throw new Error('自然组、子组或祖先组已锁定。')
   if (command.quarterTurns === 0 && command.offsetMm.x === 0 && command.offsetMm.y === 0) return { commandCost: 0, affectedIds: [] }
   const external = scope.readDependencies.find(ref => ref.kind !== 'floor')
-  if (external) throw new Error(`「${external.id}」涉及未随动的支撑或跨组关系。请调整该对象的支撑，或一并选择完整地形范围。`)
+  if (command.crossing && command.quarterTurns !== 0) throw new Error('跨组联动和单侧重接适用于平移。')
+  const reconnect = command.crossing === 'reconnect' && external ? planNaturalReconnections(scene, scope) : undefined
+  if (external && !reconnect) throw new Error(`「${external.id}」涉及未随动的支撑或跨组关系。请预览单侧移动并重接，或联动相连自然组。`)
   const affected = new Set([...scope.members.map(ref => ref.id), ...scope.readDependencies.map(ref => ref.id)])
   // The original scene is unchanged until the final atomic assignment below.
   // Share this command's effective-layer view across every dependency query;
@@ -77,13 +82,27 @@ export function applyNaturalAggregateCommand(scene: SceneDocument, input: Natura
     if (row.editLocked || scene.userLayers[row.layerId]?.editLocked) throw new Error(`自然组视觉来源、派生结果或图层已锁定：${row.id}。`)
   }
   const frame = transformFrame(command), point = (value: PointMm) => ({ ...localToWorldPoint(frame, value) })
-  // This is the sole persisted coordinate representation, not a seed replay or
-  // a second geometry copy. Descendant local frames and manual member records
-  // retain their exact values while the root's world frame changes.
-  const local = encodeSceneCoordinates(scene), localState = local.aggregateCoordinates!, root = localState.groups[command.id]
-  const frames = aggregateWorldFrames(state), world = composeAggregateFrames(frame, scope.frame)
-  root.frame = reparentAggregateFrame(world, root.parentId === null ? WORLD_FRAME : frames.get(root.parentId)!)
+  // Descendant local frames and manual member records retain their exact
+  // values while the selected roots receive a common rigid transform.
+  const local = encodeSceneCoordinates(scene), localState = local.aggregateCoordinates!, frames = aggregateWorldFrames(state)
+  for (const id of scope.rootIds) {
+    const root = localState.groups[id], world = composeAggregateFrames(frame, frames.get(id)!)
+    root.frame = reparentAggregateFrame(world, root.parentId === null ? WORLD_FRAME : frames.get(root.parentId)!)
+  }
   const next = decodeSceneCoordinates(local), nextVisual = visualBase(next)!, legacy = getLegacyVisual(next)
+  moveSharedAggregateMembers(next, scope.sharedMembers, frame)
+  reconnect?.apply(next, point)
+  if (command.crossing === 'linked') for (const ref of scope.members) {
+    if (ref.kind !== 'path') continue
+    // The path intent and bridge link baselines are stored in world space.
+    const path = next.paths[ref.id], intent = path.automaticRoute
+    if (intent) {
+      intent.fixedPointsMm = intent.fixedPointsMm.map(point)
+      if (intent.algorithm === 'terrain-road3') for (const landing of intent.landings ?? []) landing.pointMm = point(landing.pointMm)
+    }
+    const roadLinks = path.assembly?.bridge?.roadLinks
+    for (const link of [roadLinks?.start, roadLinks?.end]) if (link && owned.has(link.pathId)) link.restMm = point(link.restMm)
+  }
   const generation = getLegacyGeneration(scene)!, nextGeneration = getLegacyGeneration(next)!
   const owners = Object.values(generation.ownership), recipeIds = new Set(owners.filter(owner => owner.target.kind === 'terrainArea' && owned.has(owner.target.entityId))
     .flatMap(owner => generation.rules[owner.ruleId]?.recipeRef.id ?? []))
@@ -128,7 +147,7 @@ export function applyNaturalAggregateCommand(scene: SceneDocument, input: Natura
   // Moving a surface can affect external Floor-supported content even when
   // no transition exists. Both the old and new physical neighborhoods remain
   // read dependencies; discovering them never expands movable ownership.
-  const physicalRoots = [...scope.members.map(ref => ref.id), ...derived.affectedIds]
+  const physicalRoots = [...scope.members.map(ref => ref.id), ...(reconnect?.ids ?? []), ...derived.affectedIds]
   for (const id of [...outdoorDependencies(scene, physicalRoots), ...outdoorDependencies(next, physicalRoots)]) {
     affected.add(id)
     if (isEntityEditLocked(lockDocument, id)) throw new Error(`自然组物理变化涉及锁定依赖：${id}。`)
@@ -138,6 +157,7 @@ export function applyNaturalAggregateCommand(scene: SceneDocument, input: Natura
   for (const path of Object.values(next.paths).filter(path => !owned.has(path.id))) for (const region of movedBlockingRegions) {
     if (path.floorId === region.floorId && polygonsOverlap(pathPolygon(path), region.boundaryMm)) throw new Error(`自然组区域 ${region.id} 与外部路线 ${path.id} 的完整净宽冲突。`)
   }
+  reconnect?.check(next)
   const commandCost = Math.max(1, terrainCommandCost(scene, next).total)
   Object.assign(scene, next)
   return { commandCost, affectedIds: [...affected].sort() }

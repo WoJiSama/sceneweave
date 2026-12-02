@@ -2,6 +2,8 @@ import { buildingAggregateMembers, inspectAggregateBuilding } from '../commands/
 import { AGGREGATE_ENTITY_COLLECTIONS, type AggregateEntityRef, type AggregateFrame, type AggregateRelationRef } from '../model/aggregate.js'
 import type { SceneDocument } from '../model/scene.js'
 import { getLegacyGeneration } from '../terrain-generation/composition-contracts.js'
+import { isFloorSizedCanvasGround } from '../model/canvas-ground.js'
+import { visualBase } from '../visual/base.js'
 import { aggregateAffectedClosure, aggregateEntityRelations } from './relations.js'
 import { aggregateWorldFrames } from './state.js'
 import { placedObjectIds, visitSharedSupportTypes } from './placement-relations.js'
@@ -149,6 +151,75 @@ export function inspectAggregateDomain(scene: SceneDocument, groupId: string, do
   }
   return { ...scope, readDependencies: reads }
 }
+
+export interface NaturalTransformScope extends AggregateDomainScope {
+  rootIds: string[]
+  sharedMembers: AggregateEntityRef[]
+}
+
+/** Find the complete set of groups coupled by saved physical or visual
+ * supports. Shared objects keep their current coordinate ownership. */
+export function inspectNaturalTransformScope(scene: SceneDocument, groupId: string, linked = false): NaturalTransformScope {
+  const current = inspectAggregateDomain(scene, groupId, 'natural')
+  if (!linked) return { ...current, rootIds: [groupId], sharedMembers: [] }
+  const groups = scene.aggregateCoordinates!.groups, owners = new Map<string, string>()
+  const neighbors = new Map<string, Set<string>>(), children = new Map<string, string[]>()
+  for (const group of Object.values(groups)) {
+    neighbors.set(group.id, new Set())
+    for (const ref of group.members) owners.set(ref.id, group.id)
+    if (group.parentId !== null) {
+      const list = children.get(group.parentId) ?? []
+      list.push(group.id)
+      children.set(group.parentId, list)
+    }
+  }
+  const connect = (ids: string[]) => {
+    const linked = [...new Set(ids.flatMap(id => owners.get(id) ?? []))]
+    // A star is sufficient for the transitive closure, even for a long road.
+    for (const id of linked.slice(1)) {
+      neighbors.get(linked[0])!.add(id)
+      neighbors.get(id)!.add(linked[0])
+    }
+  }
+  visitSharedSupportTypes((_kind, rows, hosts) => {
+    for (const row of Object.values(rows(scene))) connect([row.id, ...hosts(row)])
+  })
+  const commonEdges = new Map<string, string>()
+  for (const area of Object.values(scene.terrainAreas)) {
+    if (!owners.has(area.id) || isFloorSizedCanvasGround(area, scene.floors[area.floorId])) continue
+    const points = area.boundaryMm.map(({ positionMm: p }) => `${p.x},${p.y}`)
+    for (const [i, a] of points.entries()) {
+      const segment = area.floorId + '\0' + [a, points[(i + 1) % points.length]].sort().join('/')
+      const other = commonEdges.get(segment)
+      if (other) connect([area.id, other])
+      else commonEdges.set(segment, area.id)
+    }
+  }
+  for (const boundary of Object.values(visualBase(scene)!.boundaries)) {
+    if (boundary.binding.kind === 'terrain') connect(boundary.binding.sides.map(side => side.areaId))
+  }
+  const selected = new Set<string>(), pending = [groupId]
+  for (let i = 0; i < pending.length; i++) {
+    const id = pending[i]
+    if (selected.has(id)) continue
+    if (groups[id].floorId !== groups[groupId].floorId) throw new Error('相连自然组须位于同一楼层。')
+    selected.add(id)
+    pending.push(...neighbors.get(id)!, ...(children.get(id) ?? []))
+  }
+  const rootIds = [...selected].filter(id => !selected.has(groups[id].parentId ?? '')).sort()
+  const recorded = rootIds.flatMap(id => inspectAggregateMembership(scene, id, 'natural').members)
+  const seedRefs = recorded.filter(ref => ref.kind === 'terrainArea')
+  const keys = new Set(recorded.map(key))
+  const { members, external } = naturalPlacementScope(scene, seedRefs.map(ref => ref.id), keys)
+  const memberKeys = new Set(members.map(key))
+  if (recorded.some(ref => !memberKeys.has(key(ref)))) throw new Error('联动范围缺少已有的随动对象，请先核对组归属。')
+  const sharedMembers = members.filter(ref => !keys.has(key(ref)))
+  if (sharedMembers.some(ref => owners.has(ref.id))) throw new Error('跨组对象由未选择的组持有，请先检查它的组归属。')
+  const reads = [...readDependencies(scene, members), ...external]
+  return { ...current, seedRefs: sorted(seedRefs), members, groupIds: [...selected].sort(), rootIds, sharedMembers,
+    readDependencies: sorted([...new Map(reads.map(ref => [key(ref), ref])).values()]) }
+}
+
 /** Exact surfaces whose fixed appearance sources follow this world transform. */
 export function naturalTransformSurfaceIds(scope: AggregateDomainScope): string[] {
   return scope.members.filter(ref => ['room', 'wall', 'terrainArea', 'terrainEdge', 'terrainConnection', 'path'].includes(ref.kind)).map(ref => ref.id).sort()

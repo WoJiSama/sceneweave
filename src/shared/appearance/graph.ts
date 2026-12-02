@@ -6,7 +6,7 @@ import { sha256Text } from '../geometry/scatter.js'
 import { createPublicVisibility } from '../geometry/visibility.js'
 import { effectiveEditLocked, enumerateLayerEntities } from '../commands/layers.js'
 import { buildingTransformSurfaceIds, inspectAggregateBuilding, roomMoveParts, splitRoomWallId } from '../commands/building.js'
-import { inspectAggregateDomain } from '../aggregates/domain-adapters.js'
+import { inspectNaturalTransformScope } from '../aggregates/domain-adapters.js'
 import { naturalTransformSurfaceIds } from '../aggregates/natural-transform.js'
 import { validateSceneSnapshot } from '../validation/snapshots.js'
 import { captureJson, cloneJson } from '../validation/json.js'
@@ -252,7 +252,7 @@ function syncOwnedAppearanceGraph(content: CompositionContent, previousDocument?
         ? Object.hasOwn(previousDocument.aggregateCoordinates?.groups ?? {}, command.id)
         : own(previousDocument.rooms, command.id) || own(previousDocument.walls, command.id)) ? previousDocument : document
       const surfaceIds = command.type === 'transformAggregateNatural'
-        ? naturalTransformSurfaceIds(inspectAggregateDomain(scopeDocument, command.id, 'natural'))
+        ? naturalTransformSurfaceIds(inspectNaturalTransformScope(scopeDocument, command.id, command.crossing === 'linked'))
         : buildingTransformSurfaceIds(scopeDocument, command.type === 'transformAggregateBuilding' ? inspectAggregateBuilding(scopeDocument, command.id).seedId : command.id)
       for (const id of surfaceIds) {
         const sourceId = graph.surfaceSources[id], source = graph.sources[sourceId]

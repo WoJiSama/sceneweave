@@ -3,6 +3,7 @@ import { createServer } from 'vite'
 import { openWorkspaceModule, openSceneObjects, openBuildingTask } from './workspace-navigation-helpers'
 
 const NATURAL_TITLE = '自然组整体操作开发自检'
+const LINKED_TITLE = '相连自然组与跨组道路'
 const STRUCTURE_TITLE = '组拆合复制开发自检'
 const NATURAL_NOTE = '自然组主持人线索'
 const STRUCTURE_NOTE = '复制保留的主持人注记'
@@ -97,7 +98,7 @@ async function reopen(page: Page, title: string) {
 /** SSR prepares a normal complete-project package only. All browser changes
  * below use production UI, ordinary preview/adoption and repository saves.
  */
-async function fixtureFile(kind: 'natural' | 'structure'): Promise<Uint8Array> {
+async function fixtureFile(kind: 'natural' | 'linked' | 'structure'): Promise<Uint8Array> {
   const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
   try {
     const { fixture, runtime, validation } = await vite.ssrLoadModule('/src/application/workspace/test-fixtures.ts')
@@ -106,8 +107,8 @@ async function fixtureFile(kind: 'natural' | 'structure'): Promise<Uint8Array> {
     const source = fixture(), scene = source.project.document, floorId = 'blank-floor', layerId = scene.entityLayers.item
     scene.units.display = 'm'
     scene.props.other.appearance.symbol = 'crate'
-    if (kind === 'natural') {
-      scene.title = NATURAL_TITLE
+    if (kind !== 'structure') {
+      scene.title = kind === 'linked' ? LINKED_TITLE : NATURAL_TITLE
       scene.terrainAreas.ground = { id: 'ground', floorId, editLocked: false, visibility: 'public',
         boundaryMm: [{ x: 3000, y: 3000 }, { x: 13000, y: 3000 }, { x: 13000, y: 13000 }, { x: 3000, y: 13000 }]
           .map((positionMm, index) => ({ id: `ground-p${index}`, segmentId: `ground-s${index}`, positionMm })),
@@ -121,6 +122,22 @@ async function fixtureFile(kind: 'natural' | 'structure'): Promise<Uint8Array> {
       scene.notes.clue = { id: 'clue', floorId, editLocked: false, kind: 'note', text: NATURAL_NOTE, visibility: 'gm',
         anchor: { type: 'entity', entityKind: 'prop', entityId: 'item' } }
       for (const id of ['ground', 'road', 'clue']) scene.entityLayers[id] = layerId
+      if (kind === 'linked') {
+        const ground = scene.terrainAreas.ground
+        ground.boundaryMm[1].positionMm.x = ground.boundaryMm[2].positionMm.x = 19500
+        scene.terrainAreas.bank = { ...ground, id: 'bank', coveragePriority: 2,
+          boundaryMm: [{ x: 13000, y: 5000 }, { x: 17000, y: 5000 }, { x: 17000, y: 12000 }, { x: 13000, y: 12000 }]
+            .map((positionMm, index) => ({ id: `bank-p${index}`, segmentId: `bank-s${index}`, positionMm })) }
+        scene.entityLayers.bank = layerId
+        scene.paths.road.centerlineMm = [{ x: 9000, y: 8000 }, { x: 15000, y: 8000 }]
+        scene.paths.road.supportRefs.push({ kind: 'terrainArea', id: 'bank' })
+        const { naturalAggregateMembers } = await vite.ssrLoadModule('/src/shared/aggregates/domain-adapters.ts')
+        scene.aggregateCoordinates = { encoding: 'world', groups: Object.fromEntries(['ground', 'bank'].map(areaId => {
+          const id = areaId + '-group'
+          return [id, { id, floorId, parentId: null, editLocked: false, members: naturalAggregateMembers(scene, [areaId]),
+            frame: { translationMm: { x: 0, y: 0 }, quarterTurns: 0 } }]
+        })) }
+      }
     } else {
       scene.title = STRUCTURE_TITLE
       scene.notes.clue = { id: 'clue', floorId, editLocked: false, kind: 'note', text: STRUCTURE_NOTE, visibility: 'gm',
@@ -224,6 +241,44 @@ test('create and transform a natural group through production preview, undo and 
   await page.locator('[data-entity-id="other"]').click()
   await itemCoordinates(page, '18', '18')
   expect(errors).toEqual([])
+})
+
+test('reconnects one terrain group or moves all linked groups from the editor without changing ownership', async ({ page }) => {
+  test.setTimeout(150000)
+  await importOrdinaryFile(page, await fixtureFile('linked'), 'aggregate-linked.sceneweave')
+  const selectMove = async (button: string) => {
+    const tools = await naturalTools(page)
+    await tools.getByRole('combobox', { name: '自然组', exact: true }).selectOption('ground-group')
+    await number(tools, '自然组偏移 Y', '0.5')
+    await tools.getByRole('button', { name: button, exact: true }).click()
+    await adopt(page)
+  }
+  const inspectRoad = async (coordinates: string) => {
+    await openSceneObjects(page)
+    await page.locator('[data-entity-id="road"]').click()
+    const field = page.getByRole('textbox', { name: '室外对象坐标', exact: true })
+    if (!await field.isVisible()) await page.getByText('精确坐标 · 道路中心线', { exact: true }).click()
+    await expect(field).toHaveValue(coordinates)
+    const supports = page.getByRole('listbox', { name: '对象道路支撑', exact: true })
+    await expect.poll(() => supports.locator('option:checked').evaluateAll(options =>
+      options.map(option => (option as HTMLOptionElement).value).sort(),
+    )).toEqual(['terrainArea:bank', 'terrainArea:ground'])
+  }
+  await selectMove('预览单侧移动并重接')
+  await inspectRoad('9000, 8500\n15000, 8000')
+  await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
+  await saved(page)
+  await inspectRoad('9000, 8000\n15000, 8000')
+  await selectMove('预览相连自然组联动')
+  await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
+  await saved(page)
+  await page.getByRole('button', { name: '重做编辑', exact: true }).click()
+  await saved(page)
+  await reopen(page, LINKED_TITLE)
+  await inspectRoad('9000, 8500\n15000, 8500')
+  const tools = await naturalTools(page)
+  await expect(tools.getByRole('combobox', { name: '自然组', exact: true }).locator('option')).toHaveCount(2)
+  await expect(tools.getByText('联动范围包含 2 个自然组和 1 个共用对象。')).toBeVisible()
 })
 
 test('split, merge and copy an existing prop and note group using normal production review and cold open', async ({ page }, info) => {

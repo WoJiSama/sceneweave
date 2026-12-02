@@ -1,4 +1,4 @@
-import type { AggregateCoordinates, AggregateFrame } from '../model/aggregate.js'
+import type { AggregateCoordinates, AggregateEntityRef, AggregateFrame } from '../model/aggregate.js'
 import { AGGREGATE_ENTITY_COLLECTIONS } from '../model/aggregate.js'
 import type { ProjectData } from '../model/project.js'
 import type { MaterialPaint, PointMm, SceneDocument, SurfaceStyle } from '../model/scene.js'
@@ -58,6 +58,22 @@ function convert(scene: SceneDocument, to: 'world' | 'local'): SceneDocument {
   const errors = validateAggregateCoordinates({ ...scene, aggregateCoordinates: { ...inputState, encoding: 'world' } })
   if (errors.length) throw new Error(errors.map(issue => issue.message).join('；'))
   const frames = aggregateWorldFrames(inputState)
+  for (const group of Object.values(inputState.groups)) {
+    transformMembers(scene, group.members, frames.get(group.id)!, to)
+  }
+  // The visual layer is a separate world-space source, independent of the
+  // member coordinates stored here.
+  scene.aggregateCoordinates = { encoding: to, groups: inputState.groups }
+  return scene
+}
+
+/** Shared objects can follow several moved groups in world space without
+ * joining any one group. The caller owns the detached draft and its checks. */
+export function moveSharedAggregateMembers(scene: SceneDocument, members: readonly AggregateEntityRef[], frame: AggregateFrame): void {
+  transformMembers(scene, members, frame, 'world')
+}
+
+function transformMembers(scene: SceneDocument, members: readonly AggregateEntityRef[], frame: AggregateFrame, to: 'world' | 'local') {
   const transform = to === 'world' ? localToWorldPoint : worldToLocalPoint
   const transformBounds = to === 'world' ? localToWorldBounds : worldToLocalBounds
   const points = (frame: AggregateFrame, values: PointMm[]) => values.map(point => transform(frame, point))
@@ -72,9 +88,7 @@ function convert(scene: SceneDocument, to: 'world' | 'local'): SceneDocument {
     paint(frame, value.base)
     for (const overlay of value.overlays) { overlay.boundaryMm = points(frame, overlay.boundaryMm); paint(frame, overlay.paint) }
   }
-  for (const group of Object.values(inputState.groups)) {
-    const frame = frames.get(group.id)!
-    for (const ref of group.members) {
+  for (const ref of members) {
       switch (ref.kind) {
         case 'vertex': {
           const row = scene.vertices[ref.id], point = transform(frame, { x: row.xMm, y: row.yMm })
@@ -141,13 +155,7 @@ function convert(scene: SceneDocument, to: 'world' | 'local'): SceneDocument {
           break
         }
       }
-    }
   }
-  // The visual layer is a separate world-space source, not a second copy of
-  // member geometry. Its controls, source ancestry, Floor/global path checks,
-  // fixed definitions and AI provenance remain explicitly world referenced.
-  scene.aggregateCoordinates = { encoding: to, groups: inputState.groups }
-  return scene
 }
 
 /** Input must be a fully validated world view at an owning I/O/hash boundary. */

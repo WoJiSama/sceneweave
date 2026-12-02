@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { fixture, runtime } from '../../application/workspace/test-fixtures.js'
+import { MANUAL_TRANSACTION_BUDGET } from '../budget/command-budget.js'
 import { applyCommands } from '../commands/commands.js'
+import { sampleConnectionRoute, straightRockStairRoute } from '../geometry/connection-route.js'
 import { applyAggregateRepresentationCommand } from './commands.js'
-import { AGGREGATE_DOMAIN_ADAPTERS, inspectAggregateDomain, naturalAggregateMembers } from './domain-adapters.js'
+import { AGGREGATE_DOMAIN_ADAPTERS, inspectAggregateDomain, inspectNaturalTransformScope, naturalAggregateMembers } from './domain-adapters.js'
 import { canonicalJson } from '../validation/json.js'
 
 function scene() {
@@ -68,6 +70,40 @@ describe('shared aggregate domain adapters', () => {
     expect(linked.paths.crossing.supportRefs).toHaveLength(2)
     expect(() => applyCommands(linked, [{ type: 'transformAggregateNatural', id: 'ground-group', offsetMm: { x: -1000, y: 0 },
       pivotMm: { x: 0, y: 0 }, quarterTurns: 0 }], runtime)).toThrow(/未随动/)
+    const move = { type: 'transformAggregateNatural' as const, id: 'ground-group', offsetMm: { x: 0, y: 500 },
+      pivotMm: { x: 0, y: 0 }, quarterTurns: 0 as const }
+    const scope = inspectNaturalTransformScope(linked, move.id, true)
+    expect(scope.rootIds).toEqual(['bank-group', 'ground-group'])
+    expect(scope.sharedMembers).toEqual(expect.arrayContaining([{ kind: 'path', id: 'crossing' }, { kind: 'note', id: 'sign' }]))
+    const moved = applyCommands(linked, [{ ...move, crossing: 'linked' }], runtime)
+    expect(moved.paths.crossing.centerlineMm).toEqual([{ x: 12500, y: 6500 }, { x: 16000, y: 6500 }])
+    expect(moved.notes.sign).toEqual(linked.notes.sign)
+    for (const id of scope.rootIds) expect(moved.aggregateCoordinates!.groups[id].members).toEqual(linked.aggregateCoordinates!.groups[id].members)
+    const locked = structuredClone(linked)
+    locked.aggregateCoordinates!.groups['bank-group'].editLocked = true
+    expect(() => applyCommands(locked, [{ ...move, crossing: 'linked' }], runtime)).toThrow(/锁/)
+    expect(() => applyCommands(linked, [{ ...move, crossing: 'reconnect' }], runtime)).toThrow(/共边端点/)
+    const lower = scene()
+    lower.terrainAreas.ground.boundaryMm[1].positionMm.x = 19500
+    lower.terrainAreas.ground.boundaryMm[2].positionMm.x = 19500
+    const inset = applyCommands(lower, [{ type: 'createTerrainArea', id: 'bank', floorId, coveragePriority: 2,
+      boundaryMm: [{ x: 14000, y: 3000 }, { x: 18000, y: 3000 }, { x: 18000, y: 12000 }, { x: 14000, y: 12000 }] }], runtime)
+    const input = addRoad(groupBanks(inset))
+    const reconnected = applyCommands(input, [{ ...move, crossing: 'reconnect' }], runtime)
+    expect(reconnected.paths.crossing.centerlineMm).toEqual([{ x: 12500, y: 6500 }, { x: 16000, y: 6000 }])
+    expect(reconnected.paths.crossing.supportRefs).toEqual(input.paths.crossing.supportRefs)
+    expect(reconnected.terrainAreas.bank).toEqual(input.terrainAreas.bank)
+    expect(reconnected.notes.sign).toEqual(input.notes.sign)
+    expect(() => applyCommands(input, [{ ...move, crossing: 'reconnect', offsetMm: { x: -2500, y: 0 } }], runtime)).toThrow()
+    const rampInput = applyCommands(inset, [
+      { type: 'updateTerrainArea', id: 'bank', changes: { groundElevationMm: 1000 } },
+      { type: 'createTerrainConnection', id: 'ramp', floorId, kind: 'ramp', widthMm: 600,
+        from: { surfaceRef: { kind: 'terrainArea', id: 'ground' }, positionMm: { x: 12000, y: 6000 } },
+        to: { surfaceRef: { kind: 'terrainArea', id: 'bank' }, positionMm: { x: 16000, y: 6000 } } },
+    ], runtime)
+    const ramp = applyCommands(groupBanks(rampInput), [{ ...move, crossing: 'reconnect' }], runtime).terrainConnections.ramp
+    expect(ramp.from.positionMm).toEqual({ x: 12000, y: 6500 })
+    expect(ramp.to).toEqual(rampInput.terrainConnections.ramp.to)
     const oneBank = applyCommands(linked, [{ type: 'updatePath', id: 'crossing', changes: {
       centerlineMm: [{ x: 15000, y: 6000 }, { x: 16500, y: 6000 }], supportRefs: [{ kind: 'terrainArea', id: 'bank' }],
     } }], runtime)
@@ -81,9 +117,9 @@ describe('shared aggregate domain adapters', () => {
     } }], runtime)
     const annotated = applyCommands(legacy, [{ type: 'createNote', id: 'second-sign', floorId, kind: 'label', text: 'old crossing', visibility: 'gm',
       anchor: { type: 'entity', entityKind: 'path', entityId: 'crossing' } }], runtime)
-    const scope = inspectAggregateDomain(annotated, 'ground-group')
-    expect(scope.members.map(ref => ref.id)).toEqual(expect.arrayContaining(['crossing', 'sign', 'second-sign']))
-    expect(scope.readDependencies).toContainEqual({ kind: 'terrainArea', id: 'bank' })
+    const legacyScope = inspectAggregateDomain(annotated, 'ground-group')
+    expect(legacyScope.members.map(ref => ref.id)).toEqual(expect.arrayContaining(['crossing', 'sign', 'second-sign']))
+    expect(legacyScope.readDependencies).toContainEqual({ kind: 'terrainArea', id: 'bank' })
   })
 
   it('keeps a shared terrain edge and ramp external in either construction order and owns stairs down to the open Floor', () => {
@@ -108,7 +144,51 @@ describe('shared aggregate domain adapters', () => {
       }
       expect(inspectAggregateDomain(doc, 'bank-group').members).toContainEqual({ kind: 'terrainConnection', id: 'steps' })
       expect(naturalAggregateMembers(doc, ['ground', 'bank']).map(ref => ref.id)).toEqual(expect.arrayContaining(['cliff', 'ramp', 'steps']))
+      const options = { type: 'transformAggregateNatural' as const, id: 'ground-group', crossing: 'linked' as const,
+        offsetMm: { x: 0, y: 500 }, pivotMm: { x: 0, y: 0 }, quarterTurns: 0 as const }
+      const moved = applyCommands(doc, [options], runtime)
+      expect(moved.terrainConnections.ramp.from.positionMm).toEqual({ x: 12000, y: 6500 })
+      expect(moved.terrainConnections.ramp.to.positionMm).toEqual({ x: 16000, y: 6500 })
+      expect(moved.terrainEdges.cliff).toEqual(doc.terrainEdges.cliff)
+      expect(() => applyCommands(doc, [{ ...options, crossing: 'reconnect' }], runtime)).toThrow(/共同支撑/)
     }
+  })
+
+  it('reattaches one straight rock flight without moving its fixed landing or changing its style', () => {
+    const lower = scene(), floorId = 'blank-floor'
+    lower.terrainAreas.ground.boundaryMm[1].positionMm.x = 19500
+    lower.terrainAreas.ground.boundaryMm[2].positionMm.x = 19500
+    const from = { x: 12000, y: 6000 }, to = { x: 16000, y: 6000 }
+    const route = straightRockStairRoute(from, to, 'rock-flight', 280)
+    const input = groupBanks(applyCommands(lower, [
+      { type: 'createTerrainArea', id: 'bank', floorId, groundElevationMm: 1000, coveragePriority: 2,
+        boundaryMm: [{ x: 14000, y: 3000 }, { x: 18000, y: 3000 }, { x: 18000, y: 12000 }, { x: 14000, y: 12000 }] },
+      { type: 'createTerrainConnection', id: 'steps', floorId, kind: 'stairs', widthMm: 800, route,
+        from: { surfaceRef: { kind: 'terrainArea', id: 'ground' }, positionMm: from },
+        to: { surfaceRef: { kind: 'terrainArea', id: 'bank' }, positionMm: to } },
+    ], runtime))
+    const move = { type: 'transformAggregateNatural' as const, id: 'bank-group', crossing: 'reconnect' as const,
+      offsetMm: { x: -350, y: 500 }, pivotMm: { x: 0, y: 0 }, quarterTurns: 0 as const }
+    const moved = applyCommands(input, [move], runtime), stairs = moved.terrainConnections.steps
+    expect(stairs).toEqual({ ...input.terrainConnections.steps, to: { ...stairs.to, positionMm: { x: 15650, y: 6500 } },
+      route: straightRockStairRoute(from, { x: 15650, y: 6500 }, 'rock-flight', 280) })
+    expect(moved.terrainAreas.ground).toEqual(input.terrainAreas.ground)
+    expect(moved.aggregateCoordinates!.groups['bank-group'].members).toEqual(input.aggregateCoordinates!.groups['bank-group'].members)
+
+    const fine = { ...route, sampleSpacingMm: 32 }
+    const manual = { budget: MANUAL_TRANSACTION_BUDGET }
+    const dense = applyCommands(input, [{ type: 'updateTerrainConnection', id: 'steps',
+      changes: { route: { ...fine, centerlineMm: sampleConnectionRoute(fine) } } }], runtime, manual)
+    const reattached = applyCommands(dense, [{ ...move, offsetMm: { x: -350, y: 0 } }], runtime, manual).terrainConnections.steps
+    expect(reattached.route!.centerlineMm.length).toBeGreaterThan(128)
+    expect(reattached.route!.centerlineMm.at(-1)).toEqual({ x: 15650, y: 6000 })
+
+    const curved = { ...route, kind: 'cubic' as const, segments: [{ ...route.segments[0],
+      control1: { x: 13200, y: 6350 }, control2: { x: 14700, y: 6280 } }] }
+    const custom = applyCommands(input, [{ type: 'updateTerrainConnection', id: 'steps',
+      changes: { route: { ...curved, centerlineMm: sampleConnectionRoute(curved) } } }], runtime)
+    expect(() => applyCommands(custom, [move], runtime)).toThrow(/共同支撑/)
+    expect(input.terrainConnections.steps.route).toEqual(route)
   })
 
   it('respects a hand-grouped point note and an incomplete building baseline', () => {

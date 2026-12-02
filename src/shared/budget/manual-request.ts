@@ -9,6 +9,7 @@ import { visualBase } from '../visual/base.js'
 import { visualBindingEntityIds } from '../visual/diagnostics.js'
 import { MANUAL_TRANSACTION_BUDGET, MANUAL_TRANSACTION_BUDGETS, selectManualTransactionBudget, type ManualTransactionBudget } from './command-budget.js'
 import { requestsPathAttachmentTransaction } from '../path-attachments/transaction-budget.js'
+import { inspectNaturalTransformScope } from '../aggregates/domain-adapters.js'
 
 export interface ManualCommandWork {
   /** Conservative request expansion, used before preparing any candidate.
@@ -61,7 +62,21 @@ export function planManualCommandWork(document: SceneDocument, input: readonly C
   for (const command of commands) {
     switch (command.type) {
       case 'transformAggregateBuilding': case 'transformAggregateNatural': {
-        const rows = subtree(command.id), affected = rows.flatMap(group => [group.id, ...group.members.map(ref => ref.id)])
+        const rows = subtree(command.id)
+        let affected = rows.flatMap(group => [group.id, ...group.members.map(ref => ref.id)])
+        if (command.type === 'transformAggregateNatural' && command.crossing && rows.length) {
+          // Exact for a standalone transform. A preceding command in the
+          // batch can still change the scope seen by the command owner.
+          try {
+            const scope = inspectNaturalTransformScope(document, command.id, command.crossing === 'linked')
+            affected = [...scope.groupIds, ...scope.members.map(ref => ref.id)]
+            const dependencies = command.crossing === 'reconnect' ? scope.readDependencies.filter(ref => ref.kind !== 'floor') : scope.sharedMembers
+            add([...scope.rootIds, ...dependencies.map(ref => ref.id)])
+          } catch (cause) {
+            if (commands.length === 1) throw cause
+            uncertainExpansion = true
+          }
+        }
         transforms.push({ id: command.id, affected }); targets.add(command.id)
         for (const id of affected) if (id !== command.id) groupImpact.add(id)
         break

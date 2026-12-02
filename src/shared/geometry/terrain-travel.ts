@@ -6,6 +6,7 @@ import { createSupportQuery, type SupportSample } from './support-sample.js'
 import { bridgeDeckIds } from '../path-assembly/contracts.js'
 import { ROAD_RISER_LIMIT_MM, buildRoadSurface, roadFaceNormal, roadSpanTriangles } from './road-surface.js'
 import { reliefBounds } from './terrain-relief.js'
+import { indexEdges, observeGeometryPairs } from './edge-index.js'
 import type { Issue, Path, PointMm, SceneDocument, SurfaceRef, TerrainConnection } from '../model/scene.js'
 
 export interface TerrainTravelRequest { floorId: string; from: PointMm; to: PointMm; widthMm: number }
@@ -96,6 +97,7 @@ function checkTerrainBand(scene: SceneDocument, floorId: string, band: PointMm[]
   const deckIds = bridgeDeckIds(scene)
   const allBoundaries = [...boundaries, band, ...usable.map(item => item.polygon)]
   const allEdges = allBoundaries.flatMap(edges)
+  const findEdges = indexEdges(allEdges)
   const box = reliefBounds(band), travelEdges = edges(band)
   for (const { path, geometry, sampler } of query.roads) {
     const bounds = sampler.bounds
@@ -119,13 +121,18 @@ function checkTerrainBand(scene: SceneDocument, floorId: string, band: PointMm[]
     ...query.shellBoundaries.flatMap(polygon => edges(polygon).map(([a, b]) => ({ a, b, area: undefined, index: -1 }))), ...query.inlayBoundaries.flatMap(polygon => edges(polygon).map(([a, b]) => ({ a, b, area: undefined, index: -1 })))]
   for (const boundary of physicalEdges) {
     const { a, b, area, index } = boundary, length = Math.hypot(b.x - a.x, b.y - a.y)
-    if (!length) continue
-    const cuts = segmentCuts(a, b, allEdges)
+    if (!length || Math.max(a.x, b.x) < box.x || Math.min(a.x, b.x) > box.x + box.width
+      || Math.max(a.y, b.y) < box.y || Math.min(a.y, b.y) > box.y + box.height) continue
+    const cuts = segmentCuts(a, b, findEdges(a, b, EPS).map(i => allEdges[i]))
     for (let i = 1; i < cuts.length; i++) {
       const point = at(a, b, (cuts[i - 1] + cuts[i]) / 2)
       if (!pointInPolygon(point, band, false)) continue
       let offset = Math.min(0.01, length * (cuts[i] - cuts[i - 1]) / 10)
-      for (const [c, d] of allEdges) {
+      // Only a boundary within four sampling offsets can change this probe.
+      const nearby = findEdges(point, point, offset * 4 + EPS)
+      observeGeometryPairs(nearby.length)
+      for (const edge of nearby) {
+        const [c, d] = allEdges[edge]
         const dx = d.x - c.x, dy = d.y - c.y, l2 = dx * dx + dy * dy, t = l2 ? Math.max(0, Math.min(1, ((point.x - c.x) * dx + (point.y - c.y) * dy) / l2)) : 0
         const distance = Math.hypot(point.x - c.x - dx * t, point.y - c.y - dy * t)
         if (distance > EPS) offset = Math.min(offset, distance / 4)
@@ -150,6 +157,13 @@ function checkTerrainBand(scene: SceneDocument, floorId: string, band: PointMm[]
     }
   }
   return { ok: !issues.length, issues }
+}
+
+/** Authored connections use their footprint, including all saved samples. */
+export function checkConnectionOnValidScene(scene: SceneDocument, connection: TerrainConnection): TerrainTravelResult {
+  const band = connectionFootprint(connection)
+  if (band.length < 3) return { ok: false, issues: [{ code: 'INVALID_TERRAIN_TRAVEL', message: '高差连接需要有效的净宽范围。' }] }
+  return checkTerrainBand(scene, connection.floorId, band, connection.widthMm)
 }
 
 export interface TerrainConnectionFixture { connectionId: string; minWidthMm: number; approachDepthMm: number }

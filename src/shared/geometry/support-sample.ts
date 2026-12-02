@@ -1,4 +1,4 @@
-import type { GroundSurfaceRef, PointMm, SceneDocument, SurfaceRef } from '../model/scene.js'
+import type { BoundsMm, GroundSurfaceRef, PointMm, SceneDocument, SurfaceRef } from '../model/scene.js'
 import { createCarvedStripSampler } from '../carved-rock/index.js'
 import { createRockShellSampler } from '../rock-shell/index.js'
 import { createTerrainInlaySampler } from '../terrain-inlay/geometry.js'
@@ -19,6 +19,7 @@ export interface SupportSample {
   sourcePathId?: string
 }
 const EPS = 1e-7
+const contains = (p: PointMm, b: BoundsMm) => p.x >= b.x - EPS && p.y >= b.y - EPS && p.x <= b.x + b.width + EPS && p.y <= b.y + b.height + EPS
 const up = { x: 0, y: 0, z: 1 }
 export const rootSurfaceElevation = (scene: SceneDocument, ref: SurfaceRef): number | undefined => ref.kind === 'floor' ? scene.floors[ref.id] && 0 : ref.kind === 'terrainArea' ? scene.terrainAreas[ref.id]?.groundElevationMm : scene.rooms[ref.id]?.groundElevationMm
 
@@ -27,15 +28,19 @@ export const rootSurfaceElevation = (scene: SceneDocument, ref: SurfaceRef): num
 export function createSupportQuery(scene: SceneDocument, floorId: string, excludedAreaIds?: ReadonlySet<string>, includeRoads = true) {
   const floor = scene.floors[floorId]
   const areas = Object.values(scene.terrainAreas).filter(row => row.floorId === floorId && !excludedAreaIds?.has(row.id)).sort((a, b) => b.coveragePriority - a.coveragePriority || a.id.localeCompare(b.id))
-  const reliefs = new Map(areas.flatMap(area => area.relief ? [[area.id, { grid: area.relief, bounds: reliefBounds(terrainPoints(area)) }] as const] : []))
+  const terrain = areas.map(area => {
+    const outline = terrainPoints(area)
+    return { area, outline, bounds: reliefBounds(outline) }
+  })
+  const reliefs = new Map(terrain.flatMap(({ area, bounds }) => area.relief ? [[area.id, { grid: area.relief, bounds }] as const] : []))
   const invalidHosts = new Set<string>()
   const strips = Object.values(scene.terrainConnections).filter(row => row.floorId === floorId && row.carvedStrip).flatMap(connection => {
     try { return [{ connection, sampler: createCarvedStripSampler(connection.carvedStrip!) }] }
     catch { invalidHosts.add(connection.carvedStrip!.hostAreaId); return [] }
   })
-  const shells = areas.filter(area => area.rockBody?.shell).flatMap(area => {
-    try { return [{ area, sampler: createRockShellSampler(area.rockBody!.shell!) }] }
-    catch { invalidHosts.add(area.id); return [] }
+  const shells = terrain.filter(({ area }) => area.rockBody?.shell).flatMap(row => {
+    try { return [{ ...row, sampler: createRockShellSampler(row.area.rockBody!.shell!) }] }
+    catch { invalidHosts.add(row.area.id); return [] }
   })
   const shellBoundaries = shells.flatMap(row => row.sampler.triangles.map(face => face.verticesMm.map(({ x, y }) => ({ x, y }))))
   const inlays = Object.values(scene.terrainConnections).filter(row => row.floorId === floorId && row.terrainInlay).flatMap(connection => {
@@ -50,18 +55,17 @@ export function createSupportQuery(scene: SceneDocument, floorId: string, exclud
       return [{ path, geometry, sampler: createRoadSurfaceSampler(geometry) }]
     } catch { return [] }
   }) : []
-  const sourceBoundaries = [...areas.map(terrainPoints), ...strips.flatMap(row => row.sampler.cutFootprints), ...shellBoundaries, ...inlayBoundaries]
+  const sourceBoundaries = [...terrain.map(({ outline }) => outline), ...strips.flatMap(row => row.sampler.cutFootprints), ...shellBoundaries, ...inlayBoundaries]
   const boundaries = [...sourceBoundaries, ...roads.flatMap(({ geometry }) => [geometry.footprintMm, geometry.coreMm])]
-  const contains = (p: PointMm) => !!floor && p.x >= floor.boundsMm.x - EPS && p.y >= floor.boundsMm.y - EPS && p.x <= floor.boundsMm.x + floor.boundsMm.width + EPS && p.y <= floor.boundsMm.y + floor.boundsMm.height + EPS
   // The unchanged authored top wins its shared boundary. The outward shell is
   // a real owned surface only beyond that top, never a replacement top ring.
-  const shellHits = (p: PointMm) => shells.filter(row => !pointInPolygon(p, terrainPoints(row.area))).flatMap(row => {
+  const shellHits = (p: PointMm) => shells.filter(row => !contains(p, row.bounds) || !pointInPolygon(p, row.outline)).flatMap(row => {
     const actual = row.sampler.sample(p)
     return actual ? [{ row, actual }] : []
   })
   const rootAt = (p: PointMm): GroundSurfaceRef | null => {
-    if (!contains(p)) return null
-    const area = areas.find(row => pointInPolygon(p, terrainPoints(row)))
+    if (!floor || !contains(p, floor.boundsMm)) return null
+    const area = terrain.find(row => contains(p, row.bounds) && pointInPolygon(p, row.outline))?.area
     const hits = shellHits(p)
     if (hits.length > 1 || area && !isFlatCanvasGround(area) && hits.some(hit => hit.row.area.id !== area.id)) return null
     if (hits.length) return { kind: 'terrainArea', id: hits[0].row.area.id }
