@@ -52,6 +52,8 @@ Playwright升级后用`npx playwright install`安装匹配引擎；不要用旧�
 
 保存/历史/导入改动需检查完整往返、坏资源拒绝、取消/配额保全及CAS冲突；渲染/秘密改动需检查GM和player实际像素、隐藏几何变形及文件元数据。不能通过删断言、丢资源或缩小原目标把失败改为成功。
 
+矢量地图用 [Workspace 回归](../src/application/workspace/floors-and-attachments.test.ts) 检查锚点、楼层复制、基准同步与跨设备文件闭包，并用 [页面旅程](../tests/vector-map.spec.ts) 从地编列表、入口与导出菜单实际备份、导入和重开。比对城外与城内资源负载时，分别记录完整冷校验与编辑帧的读取和解码，并使用磁盘持久化的浏览器配置重启后测量。
+
 专用阶梯检查使用`src/shared/stairs/*.test.ts`和[页面旅程](../tests/staircase-tools.spec.ts)：覆盖完整踏面分割、重复/拉伸及纹理尺度、覆盖可逆、锁/过期候选、撤销重做、资源备份冷读与双受众PNG。可选私有岩岛用例仅在明确设置`SCENEWEAVE_STAIRCASE_REFERENCE`时执行，未提供输入时跳过；通用夹具通过不代表岩岛美术签收。
 
 图片完整补片边界衔接需检查旧 `context` 与 `context-blend` 重放、`context-blend-v2` 的同尺寸补区预算，以及移除、保护、前序推断和物件证据排除。实际作品按原尺寸及放大检查板缝、边缘和移转露底，分别冷开制作包、可编辑工程和个人库。

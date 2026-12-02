@@ -58,9 +58,13 @@ Windows PowerShell 可用 `| Set-Content -Encoding utf8NoBOM -LiteralPath <路�
 
 室内从 `map example interior-program` 开始。`program` 指定房间和走廊怎样连、外门朝向、桌椅组和服务台。自由布局可同批创建房间，再用 `opening-at` 按墙面上的中心点附着门窗。`map catalog --kind props --query TEXT` 查内置室内素材，已有工程用 `map inspect --catalog props`。网页与 MCP 提供对应入口。[制图步骤](workflows/map-authoring.md)
 
+探索场景从 `map example exploration-sewer-brief`、`exploration-mine-brief` 或 `exploration-dungeon-brief` 开始。先检查空间用途、连通关系和路线取舍，再用 `map generate --stage draft` 出图，在 `exploration.design` 查看入口走查、钥匙和路线对比。用 `map verify --editor reopen --delivery copy` 从保存的工程重新检查。自定坐标仍可从 `map example exploration` 开始。网页「生成 → 探索场景」可先看规划、编辑几何，再对照原画和内置手绘及玩家和主持人预览。 [制图步骤](workflows/map-authoring.md)
+
 参考图取样用原图整数像素。用 `map capabilities` 的 `referenceGuide` 查看如何标地貌和登高路线。程序自动拟合湾口、浅水、礁石和次要岸崖，按主要标记拟合台地、山脊和低地。打开 `paths.overlay` 核对形状和编号。局部可用 `keep` 保留礁石、`shallow` 取浅水色、`design.shallows` 圈浅水，或在地貌里用 `structure` 给范围和坡折线。可省略 `--stage` 单独提取轮廓。详细字段和关闭选项见[参考图步骤](workflows/map-authoring.md#reference)。
 
 用 `landscape` 指定主要轮廓和地貌。`outline: "smooth"` 按段平滑岸线并保留共享边。山脚到高处用 `ascent: { from: { at, radius }, toLandmarkId, minRiseMm }`，可加 `around: { landmarkId, side }` 指定绕行。程序按实际地形选落脚点和路线，核对净宽与起终点高差。允许收窄时可填 `ascent.minWidthMm`，实际降宽时回执给出被拒宽度和原因。运行 `map example landscape-ascent` 查看可执行的请求。已知途经点用 `via`。文字配方默认用每轴 0–1000 的相对坐标。参考图用 `referenceSizePx` 及像素锚点，地图等比对齐。有图中已知距离时用 `referenceScale` 标定。净宽、高程和绕行距离用毫米。室内布局用 `interior`，林地用 `forest`，精确坐标与对象组合用 `layout`。
+
+运行 `map example river` 可取得默认河谷的 `recipe.finish: "canyon-detail-v1"`。旧请求省略该字段时按原配方重放。可在 `recipe.guide` 内给河道中心线、参考宽和林地轮廓，坐标从画布左上角以整数毫米计。
 
 `ascent.staircase: "flight"` 可把主要高差集中成梯段。两端接入和实际踏步继续按净宽检查。`finish: "natural"` 按坡向和干湿分配岸边、岩面、地被并保留低地中的局部凸起。参考图提取自动启用。特殊凸起可设 `preserveRelief: true`。地表覆盖用 `covers`，每项给 `id`、`areaId`、`region` 和 `cover`（`grass`、`sand` 或 `rock`）。布景可选 `pattern: "meadow"` 或 `"grove"`。在 `checks` 中声明必须可走的走廊，布景会预留完整净宽。在 `heightChecks` 中可用 `id`、`low`、`high`、`minRiseMm` 核对实际高差。将 `required` 设为 `false` 可作观察项。
 
