@@ -2,7 +2,7 @@ import { resolveFloorOutput } from '../../shared/floors/output'
 import { WorkspaceReview } from '../workspace/WorkspacePresentation'
 import AiScopeFields, { initialExtendedScope, extendedAuthoringScope } from './AiScopeFields'
 import AiBriefChecks from './AiBriefChecks'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { Workspace, RegionalPreview } from '../../application/workspace/workspace'
 import type { TerrainPreview } from '../../application/workspace/terrain'
 import type { AtomicAuthorization, AtomicCandidate } from '../../application/workspace/atomic'
@@ -82,6 +82,7 @@ export default function AiAuthoringPane({ client, connected, task, host, disable
   const [useStyle, setUseStyle] = useState(false), [palette, setPalette] = useState('#D9BD83, #67836B, #488B99')
   const [lineWeight, setLineWeight] = useState(20), [textureScale, setTextureScale] = useState(1000), [density, setDensity] = useState(.45), [lightDirection, setLightDirection] = useState(135)
   const [sendVision, setSendVision] = useState(false)
+  const disclosureId = useId(), visionHintId = useId()
   const visionFloorSupported = !host || Object.keys(host.project.document.floors).length === 1
   useEffect(() => { if (!visionFloorSupported) setSendVision(false) }, [visionFloorSupported])
   const [prompt, setPrompt] = useState(''), [consent, setConsent] = useState(false), [placing, setPlacing] = useState(false)
@@ -320,36 +321,54 @@ export default function AiAuthoringPane({ client, connected, task, host, disable
     </> : <p>服务器仍在等待采用结果。可以继续查看地图，稍后刷新任务。</p>
   )
   const feedback = <>
-    {busy && activity && <p className="ai-operation-status" role="status" aria-label="AI 草稿操作状态" aria-live="polite" aria-atomic="true">{activity}</p>}{notice && <p role="status">{notice}</p>}{error && <p role="alert" className="ai-error">{error}</p>}
+    {busy && activity && <p className="ai-operation-status" role="status" aria-label="AI 草稿操作状态" aria-live="polite" aria-atomic="true">{activity}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {error && <p role="alert" className="ai-error">{error}</p>}
   </>
+  const hasScope = !!(targets.length || placing || extended.scene || extended.artwork || extended.visual)
   return <section className="ai-authoring" aria-label="AI 场景草稿">
     <h3>{unsupportedSurfaceBaseMap ? '程序底图暂不支持 AI 接续' : host?.baseMapPreview ? '在程序底图上继续修改' : '场景草稿'}</h3>
-    {draftStatus && <p role="status">{draftStatus}</p>}
-    {!unsupportedSurfaceBaseMap && <p>{host?.baseMapPreview
-      ? 'AI 可在明确授权内调整底图的公开物件与地形。失败或取消时底图仍可独立采用。审阅后保护原工程并一次打开新工程。'
-      : '可单独授权编辑物件、建筑、室外布置和视觉效果，并指定可用的固定素材。审阅本机校验通过的差异后，再保护当前工程并一次采用。'}</p>}
-    {host && <details open={!task?.authoring}><summary>新任务的授权范围</summary>
-      <div className="ai-actions"><button disabled={busy || disabled} onClick={() => setTargets([...host.selectedIds])}>使用画布选中对象</button><button disabled={busy || disabled} onClick={() => setTargets(whole)}>授权全部独立公开物件</button><button disabled={busy || disabled} onClick={() => setTargets([])}>清空对象范围</button></div>
-      <p>已授权 {targets.length} 件：{targets.join('、') || '无现存对象'}。秘密、组合/散布成员、锁定及带注记/路径依赖的对象会整笔拒绝。</p>
-      <div className="ai-actions"><label className="ai-check"><input type="checkbox" checked={transform} onChange={e => setTransform(e.target.checked)}/>移动 / 旋转</label><label className="ai-check"><input type="checkbox" checked={opacity} onChange={e => setOpacity(e.target.checked)}/>透明度</label><label className="ai-check"><input type="checkbox" checked={deleting} onChange={e => setDeleting(e.target.checked)}/>允许删除</label></div>
-      <label className="ai-check"><input type="checkbox" checked={placing} onChange={e => setPlacing(e.target.checked)}/>允许使用明确素材放置新物件</label>
-      {placing && <><label>放置表面<select aria-label="AI 放置表面" value={support} onChange={e => setSupport(e.target.value)}><option value="">请选择</option>{Object.keys(scene?.floors ?? {}).map(id => <option key={id} value={`floor:${id}`}>Floor · {scene?.floors[id].name}</option>)}{Object.values(scene?.rooms ?? {}).map(room => <option key={room.id} value={`room:${room.id}`}>房间 · {room.id}</option>)}{Object.values(scene?.terrainAreas ?? {}).map(area => <option key={area.id} value={`terrainArea:${area.id}`}>地形 · {area.id}</option>)}</select></label><p>当前图层 {host.layerId}；放置限制为当前导出范围 {scene?.exportBoundsMm.width} × {scene?.exportBoundsMm.height} mm。只接受公开支撑与完整几何。</p></>}
-      {(placing || extended.scene || extended.visual) && <><details><summary>授权本工程素材（{definitions.length}）</summary><button disabled={busy || disabled} onClick={() => setDefinitions(available.map(value => value.id))}>授权本工程全部物件素材</button>{available.map(definition => <label className="ai-check" key={definition.id}><input type="checkbox" checked={definitions.includes(definition.id)} onChange={() => toggleDefinition(definition.id)}/>{definition.name}</label>)}</details></>}
-      <AiScopeFields value={extended} onChange={setExtended} project={host.project} floorId={host.project.document.userLayers[host.layerId]?.floorId ?? Object.keys(host.project.document.floors)[0]} selectedIds={host.selectedIds} disabled={busy || disabled} baseMapContinuation={!!host.baseMapPreview} currentAuthoring={needsCurrentAuthoring}/>
-      <label>草稿要求<textarea aria-label="AI 草稿要求" value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="例如：把选中的椅子向右移动500毫米，并将透明度改为0.8。"/></label>
-      <details><summary>制作清单与统一风格</summary><label>场景类型<select aria-label="AI 场景类型" value={recipe} onChange={e => setRecipe(e.target.value as AuthoringBrief['recipe'])}><option value="custom">自定义</option><option value="beach">海岸</option><option value="island">岩岛</option><option value="interior">室内</option></select></label><label>逐项要求（每行一项，最多16项）<textarea aria-label="AI 制作清单" value={requirements} onChange={e => setRequirements(e.target.value)} placeholder="保留六米活动区\n沿岸布置三组可单独编辑的礁石\n上方入口保持通畅"/></label><label className="ai-check"><input type="checkbox" checked={useStyle} onChange={e => setUseStyle(e.target.checked)}/>使用明确风格参数</label>{useStyle && <><label>配色（十六进制，用逗号分隔）<input aria-label="AI 风格配色" value={palette} onChange={e => setPalette(e.target.value)}/></label>{([['线条毫米',lineWeight,setLineWeight],['纹理毫米',textureScale,setTextureScale],['细节密度',density,setDensity],['光照方向',lightDirection,setLightDirection]] as const).map(([label,value,setter]) => <label key={label}>{label}<input type="number" aria-label={`AI ${label}`} value={value} step={label === '细节密度' ? .05 : 1} onChange={e => setter(Number(e.target.value))}/></label>)}</>}<p>AI 按布局、材质、边缘、布景、环境、复核分阶段工作；文字目标的美术效果仍需人工核对。</p></details>
-      <details><summary>可核对目标</summary><AiBriefChecks value={checks} onChange={setChecks} project={host.project} bounds={extended.bounds ?? host.project.document.exportBoundsMm} definitionIds={definitions} materialIds={extended.materials} disabled={busy || disabled}/></details>
-      <label className="ai-check"><input type="checkbox" aria-label="AI 发送公开截图" checked={sendVision} disabled={!visionEnabled || !visionFloorSupported || busy || disabled} onChange={e => setSendVision(e.target.checked)}/>另行同意把明确范围的实际玩家画面发送给模型供应商（本次最多768像素，任务累计最多4张）</label><p>{!visionFloorSupported ? '截图复核当前支持单楼层工程。' : visionEnabled ? '截图用于复核当前草稿，经过玩家秘密过滤并绑定当前工程修订。截图随任务在自有后端保留七日，可删除。' : '截图复核需后端支持视觉输入和复核协议。'}</p>
-      <p className="ai-disclosure">发送范围：自有后端接收本次要求、完整工程元数据（含主持人字段）及授权范围，用于完整校验；除另行勾选的公开截图外，不发送图片字节；不发送历史快照。模型仅接收授权公开对象、必要支撑几何、授权素材名称/标签/尺寸及工具结果。任务保留七日，可删除。{(host?.baseMapPreview || needsCurrentAuthoring) && '删除任务正文后，不含对话与工程正文的流程防重置摘要仍保留至七日到期。'}</p>
-      <label className="ai-check"><input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)}/>同意向自有后端发送上述完整元数据，并向模型发送授权的公开内容</label>
-      <small>{host?.baseMapPreview ? `程序底图接续：生成最多 ${sourcePolicy.generationTargets}，AI 最多 ${sourcePolicy.aiTargets} 个语义目标，最终一次采用最多 ${sourcePolicy.finalAdoptionTargets}；完整账本保留。` : needsCurrentAuthoring ? '当前完整工程：最多16轮模型请求、64次工具、累计300秒；全部实际操作仍计入本次256上限，分阶段执行不会扩大额度。' : '固定技能 v1：独立物件 / 完整场景 / SVG与同化 / 视觉创作 · 最多16轮模型请求、64次工具、累计300秒、256条实际操作。'}</small>
-      {pending ? <div className="ai-actions"><button disabled={busy || disabled || !client} onClick={() => void start(pending)}>重试同一草稿请求</button><button disabled={busy} onClick={() => { setPending(null); setNotice('已停止本地重试，请查询服务器任务确认创建结果。') }}>停止草稿重试</button></div> : <button disabled={!client || disabled || busy || needsCurrentAuthoring && !currentAuthoringSupported || !!host?.baseMapPreview && !continuationSupported || !stop(task) || !consent || !prompt.trim() || utf8Size(prompt) > AI_LIMITS.promptBytes || !targets.length && !placing && !extended.scene && !extended.artwork && !extended.visual} onClick={() => void start()}>{host?.baseMapPreview ? '创建底图 AI 接续任务' : '创建独立草稿任务'}</button>}
-    </details>}
+    {draftStatus && <p className="ai-muted" role="status">{draftStatus}</p>}
+    {!candidate && feedback}
     {task?.authoring && <><p>草稿 {task.authoring.draftRevision} · {currentBaselineTask && 'budget' in task.authoring ? `当前工程实际操作 ${task.authoring.operationCost}/${AUTHORING_LIMITS.operations} · 最终采用 ${task.authoring.budget.finalAdoptionCost}/${AUTHORING_LIMITS.operations}` : 'budget' in task.authoring ? `生成 ${task.authoring.budget.generationCost}/${policy.generationTargets} · AI ${task.authoring.budget.aiCost}/${policy.aiTargets} · 最终采用 ${task.authoring.budget.finalAdoptionCost}/${policy.finalAdoptionTargets}` : `实际操作 ${task.authoring.operationCost}/${AUTHORING_LIMITS.operations}`} · 改动目标 {task.authoring.changedIds.length} 件。主工程只在最终采用时改变。</p>
       {'closeout' in task.authoring && task.authoring.closeout && <div className="ai-closeout" aria-label="AI 预算收束"><strong>{task.authoring.closeout.reviewable ? '已保留可供本机校验的合法草稿' : '已保留任务检查点'}</strong><p>收束原因：{({ time: '执行时间', request_budget: '模型请求预算', tool_budget: '工具调用预算', operation_budget: '实际操作预算', work_budget: '实际计算预算', completed: '本轮生成结束', cancelled: '用户取消' } as const)[task.authoring.closeout.reason]}；剩余实际操作 {task.authoring.closeout.remainingOperations}、模型请求 {task.authoring.closeout.remainingModelRequests}、工具调用 {task.authoring.closeout.remainingToolCalls}。</p><p>付费请求结果：{({ not_sent: '尚未发送', finished: '已结束', unknown: '未知，不会自动重发' } as const)[task.authoring.closeout.requestOutcome]}。本机重放和真实资源检查通过后，可检查差异、备份或保护当前并一次采用。</p><ol>{task.authoring.closeout.requirements.map(item => <li key={item.index}>清单第 {item.index + 1} 项：{({ pending: '待完成', claimed: 'AI 已声明，待核对', unsupported: '暂不支持', needs_human_review: '待人工核对' } as const)[item.status]}</li>)}</ol><small>外观仍未确认；收束与结构检查均不代表视觉验收或采用。</small></div>}
       {task.authoring.plan && <div aria-label="AI 制作进度"><p>当前阶段：{phaseLabel[task.authoring.plan.phase]}。清单状态来自 AI 的工具记录，画面效果仍需人工核对。</p><ol>{task.authoring.plan.requirements.map(item => <li key={item.index}>清单第 {item.index + 1} 项 · {requirementLabel[item.state]}{item.note && <p>{item.note}</p>}{!!item.evidenceIds.length && <small>关联 {item.evidenceIds.length} 项对象或素材</small>}</li>)}</ol></div>}
-      <button disabled={!client || !host || busy || disabled || pendingAdoption?.kind === 'release' && pendingAdoption.sending || !hasReviewableDraftRevision(task.authoring) && !regionArtifact} onClick={() => void fetchPreview(true, !!regionArtifact)}>重新检查草稿</button>
-      {candidate && <WorkspaceReview kind="ai"><section className="ai-conversation workspace-review-panel" aria-label="AI 草稿审阅">{feedback}<div className="ai-authoring"><div className="workspace-review-body"><h3>AI 草稿 · 当前修改</h3><p>本机完整校验通过，读依赖 {candidate.readIds.length} 项，写目标 {candidate.writeIds.length} 项。</p><AssetQualityReview resources={candidate.project.resources} assessments={candidate.assetQuality} acknowledgedKeys={qualityAcknowledgments} onAcknowledgedKeysChange={setQualityAcknowledgments} disabled={busy || disabled}/><ul aria-label="AI 草稿差异">{candidate.changes.map(change => { const collection = change.collection ?? 'props', prop = rowProp(change.after) ?? rowProp(change.before), action = changeAction(collection, change); return <li key={`${collection}:${change.id}`}><strong>{collectionLabel[collection] ?? collection} · {prop?.definitionRef ? candidate.project.document.propDefinitions[prop.definitionRef.id]?.name ?? '物件' : change.id} · {action}</strong>{collection === 'props' && <><p>原：{describeProp(rowProp(change.before))}</p><p>新：{describeProp(rowProp(change.after))}</p></>}<p>变化字段：{change.fields.join('、') || '关系'}</p><details><summary>对象 ID 与完整差异</summary><small>{change.id}</small><pre>{JSON.stringify({ before: change.before, after: change.after }, null, 2)}</pre></details></li> })}</ul></div><div className="workspace-review-actions"><button disabled={busy} onClick={() => void backup()}>下载完整草稿备份</button>{(['paused', 'failed'].includes(task.status) || task.status === 'cancelled' && continuationIdentity(task.authoring)?.schemaVersion === 4) && !task.authoring.claim && <button disabled={disabled || busy} onClick={() => void finishPaused()}>结束生成并审阅当前草稿</button>}<label className="ai-check"><input type="checkbox" checked={reviewed} disabled={busy} onChange={e => setReviewed(e.target.checked)}/>已检查范围和差异，采用前创建保护快照</label><button disabled={!canAdopt} onClick={() => void adopt()}>保护当前并一次采用 AI 草稿</button>{claimRecovery}<button type="button" disabled={busy || !!task.authoring.claim} onClick={() => { host?.workspace.cancelAtomicCandidate(candidate); preview(null); setNotice('暂不采用此草稿。任务继续保留，可重新绑定并校验后审阅。') }}>暂不采用此草稿</button></div></div></section></WorkspaceReview>}
+      <button type="button" className="ai-primary" disabled={!client || !host || busy || disabled || pendingAdoption?.kind === 'release' && pendingAdoption.sending || !hasReviewableDraftRevision(task.authoring) && !regionArtifact}
+        onClick={() => void fetchPreview(true, !!regionArtifact)}>重放校验并审阅</button>
+      {candidate && <WorkspaceReview kind="ai">
+        <section className="ai-conversation workspace-review-panel" aria-label="AI 草稿审阅">
+          {feedback}
+          <div className="ai-authoring">
+            <div className="workspace-review-body">
+              <h3>AI 草稿 · 当前修改</h3>
+              <p>本机完整校验通过，读依赖 {candidate.readIds.length} 项，写目标 {candidate.writeIds.length} 项。</p>
+              <AssetQualityReview resources={candidate.project.resources} assessments={candidate.assetQuality} acknowledgedKeys={qualityAcknowledgments}
+                onAcknowledgedKeysChange={setQualityAcknowledgments} disabled={busy || disabled}/>
+              <ul aria-label="AI 草稿差异">{candidate.changes.map(change => {
+                const collection = change.collection ?? 'props', prop = rowProp(change.after) ?? rowProp(change.before), action = changeAction(collection, change)
+                return <li key={`${collection}:${change.id}`}>
+                  <strong>{collectionLabel[collection] ?? collection} · {prop?.definitionRef ? candidate.project.document.propDefinitions[prop.definitionRef.id]?.name ?? '物件' : change.id} · {action}</strong>
+                  {collection === 'props' && <><p>原：{describeProp(rowProp(change.before))}</p><p>新：{describeProp(rowProp(change.after))}</p></>}
+                  <p>变化字段：{change.fields.join('、') || '关系'}</p>
+                  <details><summary>对象 ID 与完整差异</summary><small>{change.id}</small><pre>{JSON.stringify({ before: change.before, after: change.after }, null, 2)}</pre></details>
+                </li>
+              })}</ul>
+            </div>
+            <div className="workspace-review-actions">
+              <button type="button" disabled={busy} onClick={() => void backup()}>下载完整草稿备份</button>
+              {(['paused', 'failed'].includes(task.status) || task.status === 'cancelled' && continuationIdentity(task.authoring)?.schemaVersion === 4) && !task.authoring.claim &&
+                <button type="button" disabled={disabled || busy} onClick={() => void finishPaused()}>结束生成并审阅当前草稿</button>}
+              <label className="ai-check">
+                <input type="checkbox" checked={reviewed} disabled={busy} onChange={e => setReviewed(e.target.checked)}/>
+                已检查范围和差异，采用前创建保护快照
+              </label>
+              <button type="button" className="ai-primary" disabled={!canAdopt} onClick={() => void adopt()}>采用草稿</button>
+              {claimRecovery}
+              <button type="button" disabled={busy || !!task.authoring.claim} onClick={() => { host?.workspace.cancelAtomicCandidate(candidate); preview(null); setNotice('暂不采用此草稿。任务继续保留，可重新绑定并校验后审阅。') }}>暂不采用此草稿</button>
+            </div>
+          </div>
+        </section>
+      </WorkspaceReview>}
       {regionArtifact && task?.authoring && host && <div className="ai-region-candidate"><p>模型准备了独立区域下钻候选 · {regionArtifact.selectionMm.width / 1000} × {regionArtifact.selectionMm.height / 1000} m · 展开 {regionArtifact.actualOperationCost}/256</p><button disabled={disabled || regionalBusy || !candidate || !['ready', 'completed'].includes(task.status) || host.project.document.mapMode !== 'regional' || candidate.contentHash !== regionArtifact.atContentHash || candidate.draftRevision !== regionArtifact.atDraftRevision} onClick={() => void fetchRegionalPreview()}>{regionalBusy ? '正在本机验证完整候选…' : '取回并审阅独立区域候选'}</button><p>候选由本机按当前公开授权范围重放；完整制品会验证来源、资源、许可和实际几何，确认后才保存为独立工程。</p></div>}
       {!candidate && claimRecovery}
     </>}
@@ -359,6 +378,109 @@ export default function AiAuthoringPane({ client, connected, task, host, disable
         : value.sending ? '正在恢复草稿审阅。' : '草稿仍保留。服务器暂未确认上次采用已经结束。'}</p>
       {!value.sending && <button disabled={busy} onClick={() => void syncAdoption(value)}>{value.kind === 'confirm' ? '重试确认采用结果' : '重试恢复草稿审阅'}</button>}
     </div>)}
-    {!candidate && feedback}
+    {host && <details className="ai-authoring-form" open={!!pending || connected && !task?.authoring}>
+      <summary>新建草稿</summary>
+      <div className="ai-detail-body">
+        {!unsupportedSurfaceBaseMap && <p className="ai-muted">{host.baseMapPreview
+          ? 'AI 可在明确授权内调整底图的公开物件与地形。失败或取消时底图仍可独立采用。审阅后保护原工程并一次打开新工程。'
+          : '在授权范围内创建草稿。本机校验通过后，可审阅差异、保护当前工程并一次采用。'}</p>}
+        <label>草稿要求
+          <textarea aria-label="AI 草稿要求" rows={2} value={prompt} onChange={e => setPrompt(e.target.value)}
+            placeholder="例如：把选中的椅子向右移动500毫米，并将透明度改为0.8。"/>
+        </label>
+        <label>场景类型
+          <select aria-label="AI 场景类型" value={recipe} onChange={e => setRecipe(e.target.value as AuthoringBrief['recipe'])}>
+            <option value="custom">自定义</option>
+            <option value="beach">海岸</option>
+            <option value="island">岩岛</option>
+            <option value="interior">室内</option>
+          </select>
+        </label>
+        <label>制作清单（每行一项，最多16项）
+          <textarea aria-label="AI 制作清单" rows={2} value={requirements} onChange={e => setRequirements(e.target.value)}
+            placeholder={'保留六米活动区\n沿岸布置三组可单独编辑的礁石\n上方入口保持通畅'}/>
+        </label>
+        <div className="ai-actions">
+          <button type="button" disabled={busy || disabled} onClick={() => setTargets([...host.selectedIds])}>使用画布选中对象</button>
+          <small>已选 {targets.length} 件物件</small>
+        </div>
+        {!hasScope && <small>选择画布对象，或展开下方设置以授权场景创作。</small>}
+        <details className="workspace-advanced">
+          <summary>精细风格与授权范围</summary>
+          <div className="ai-detail-body">
+            <div className="ai-actions">
+              <button type="button" disabled={busy || disabled} onClick={() => setTargets(whole)}>授权全部独立公开物件</button>
+              <button type="button" disabled={busy || disabled} onClick={() => setTargets([])}>清空对象范围</button>
+            </div>
+            <p>已授权 {targets.length} 件：{targets.join('、') || '无现存对象'}。秘密、组合/散布成员、锁定及带注记/路径依赖的对象会整笔拒绝。</p>
+            <div className="ai-actions">
+              <label className="ai-check"><input type="checkbox" checked={transform} onChange={e => setTransform(e.target.checked)}/>移动 / 旋转</label>
+              <label className="ai-check"><input type="checkbox" checked={opacity} onChange={e => setOpacity(e.target.checked)}/>透明度</label>
+              <label className="ai-check"><input type="checkbox" checked={deleting} onChange={e => setDeleting(e.target.checked)}/>允许删除</label>
+            </div>
+            <label className="ai-check"><input type="checkbox" checked={placing} onChange={e => setPlacing(e.target.checked)}/>允许使用明确素材放置新物件</label>
+            {placing && <>
+              <label>放置表面
+                <select aria-label="AI 放置表面" value={support} onChange={e => setSupport(e.target.value)}>
+                  <option value="">请选择</option>
+                  {Object.keys(scene?.floors ?? {}).map(id => <option key={id} value={`floor:${id}`}>Floor · {scene?.floors[id].name}</option>)}
+                  {Object.values(scene?.rooms ?? {}).map(room => <option key={room.id} value={`room:${room.id}`}>房间 · {room.id}</option>)}
+                  {Object.values(scene?.terrainAreas ?? {}).map(area => <option key={area.id} value={`terrainArea:${area.id}`}>地形 · {area.id}</option>)}
+                </select>
+              </label>
+              <p>当前图层 {host.layerId}；放置限制为当前导出范围 {scene?.exportBoundsMm.width} × {scene?.exportBoundsMm.height} mm。只接受公开支撑与完整几何。</p>
+            </>}
+            {(placing || extended.scene || extended.visual) && <details className="workspace-inline-help">
+              <summary>授权本工程素材（{definitions.length}）</summary>
+              <div className="ai-detail-body">
+                <button type="button" disabled={busy || disabled} onClick={() => setDefinitions(available.map(value => value.id))}>授权本工程全部物件素材</button>
+                {available.map(definition => <label className="ai-check" key={definition.id}>
+                  <input type="checkbox" checked={definitions.includes(definition.id)} onChange={() => toggleDefinition(definition.id)}/>{definition.name}
+                </label>)}
+              </div>
+            </details>}
+            <AiScopeFields value={extended} onChange={setExtended} project={host.project}
+              floorId={host.project.document.userLayers[host.layerId]?.floorId ?? Object.keys(host.project.document.floors)[0]}
+              selectedIds={host.selectedIds} disabled={busy || disabled} baseMapContinuation={!!host.baseMapPreview} currentAuthoring={needsCurrentAuthoring}/>
+            <label className="ai-check"><input type="checkbox" checked={useStyle} onChange={e => setUseStyle(e.target.checked)}/>使用明确风格参数</label>
+            {useStyle && <>
+              <label>配色（十六进制，用逗号分隔）<input aria-label="AI 风格配色" value={palette} onChange={e => setPalette(e.target.value)}/></label>
+              <div className="ai-style-fields">
+                {([['线条毫米', lineWeight, setLineWeight], ['纹理毫米', textureScale, setTextureScale], ['细节密度', density, setDensity], ['光照方向', lightDirection, setLightDirection]] as const)
+                  .map(([label, value, setter]) => <label key={label}>{label}
+                    <input type="number" aria-label={`AI ${label}`} value={value} step={label === '细节密度' ? .05 : 1} onChange={e => setter(Number(e.target.value))}/>
+                  </label>)}
+              </div>
+            </>}
+            <p className="ai-muted">AI 按布局、材质、边缘、布景、环境、复核分阶段工作；文字目标的美术效果仍需人工核对。</p>
+            <details className="workspace-inline-help">
+              <summary>可核对目标</summary>
+              <AiBriefChecks value={checks} onChange={setChecks} project={host.project} bounds={extended.bounds ?? host.project.document.exportBoundsMm}
+                definitionIds={definitions} materialIds={extended.materials} disabled={busy || disabled}/>
+            </details>
+          </div>
+        </details>
+        <div className="ai-disclosure">
+          <p id={disclosureId}>发送范围：自有后端接收本次要求、完整工程元数据（含主持人字段）及授权范围，用于完整校验；除另行勾选的公开截图外，不发送图片字节；不发送历史快照。模型仅接收授权公开对象、必要支撑几何、授权素材名称/标签/尺寸及工具结果。任务保留七日，可删除。{(host.baseMapPreview || needsCurrentAuthoring) && '删除任务正文后，不含对话与工程正文的流程防重置摘要仍保留至七日到期。'}</p>
+          <label className="ai-check">
+            <input type="checkbox" aria-describedby={disclosureId} checked={consent} onChange={e => setConsent(e.target.checked)}/>
+            同意向自有后端发送上述完整元数据，并向模型发送授权的公开内容
+          </label>
+          <label className="ai-check">
+            <input type="checkbox" aria-label="AI 发送公开截图" aria-describedby={visionHintId} checked={sendVision}
+              disabled={!visionEnabled || !visionFloorSupported || busy || disabled} onChange={e => setSendVision(e.target.checked)}/>
+            另行同意把明确范围的实际玩家画面发送给模型供应商（本次最多768像素，任务累计最多4张）
+          </label>
+          <p id={visionHintId} className="ai-muted">{!visionFloorSupported ? '截图复核当前支持单楼层工程。' : visionEnabled ? '截图用于复核当前草稿，经过玩家秘密过滤并绑定当前工程修订。截图随任务在自有后端保留七日，可删除。' : '截图复核需后端支持视觉输入和复核协议。'}</p>
+        </div>
+        <small>{host.baseMapPreview ? `程序底图接续：生成最多 ${sourcePolicy.generationTargets}，AI 最多 ${sourcePolicy.aiTargets} 个语义目标，最终一次采用最多 ${sourcePolicy.finalAdoptionTargets}；完整账本保留。` : needsCurrentAuthoring ? '当前完整工程：最多16轮模型请求、64次工具、累计300秒；全部实际操作仍计入本次256上限，分阶段执行不会扩大额度。' : '固定技能 v1：独立物件 / 完整场景 / SVG与同化 / 视觉创作 · 最多16轮模型请求、64次工具、累计300秒、256条实际操作。'}</small>
+        {pending ? <div className="ai-actions">
+          <button type="button" disabled={busy || disabled || !client} onClick={() => void start(pending)}>重试同一草稿请求</button>
+          <button type="button" disabled={busy} onClick={() => { setPending(null); setNotice('已停止本地重试，请查询服务器任务确认创建结果。') }}>停止草稿重试</button>
+        </div> : <button type="button" className="ai-primary"
+          disabled={!client || disabled || busy || needsCurrentAuthoring && !currentAuthoringSupported || !!host.baseMapPreview && !continuationSupported || !stop(task) || !consent || !prompt.trim() || utf8Size(prompt) > AI_LIMITS.promptBytes || !hasScope}
+          onClick={() => void start()}>{host.baseMapPreview ? '创建底图 AI 接续任务' : '创建场景草稿'}</button>}
+      </div>
+    </details>}
   </section>
 }

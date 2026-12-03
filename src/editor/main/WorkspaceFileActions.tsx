@@ -1,11 +1,12 @@
 import { useId, useRef, useState } from 'react'
-import { AlertTriangle, CheckCircle2, Clock3, Download, LoaderCircle } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, ChevronDown, Clock3, Download, FilePlus2, FolderOpen, ImagePlus, Layers3, LoaderCircle, RotateCcw } from 'lucide-react'
 import type { WorkspaceState } from '../../application/workspace/workspace'
 import WorkspaceHelp, { closeWorkspaceDisclosure, onWorkspaceDisclosureEscape } from './WorkspaceHelp'
 import './workspace-file-actions.css'
 import type { MapImageOptions } from './workspace-file-controller'
 
-const saveLabels = { empty: '尚未打开工程', saved: '本地已保存', unsaved: '等待保存', saving: '正在保存', error: '保存失败', conflict: '版本冲突' }
+const saveLabels = { empty: '未打开地图', saved: '已保存', unsaved: '未保存', saving: '正在保存', error: '保存失败', conflict: '保存冲突' }
+const backupTitle = '备份包含主持人内容，请妥善保管'
 
 /** File operations keep the workspace's existing callbacks and session guard. */
 export default function WorkspaceFileActions({ status, imageDraft, hasProject, audience, fileBlockedReason, imageImportDisabled,
@@ -33,16 +34,14 @@ export default function WorkspaceFileActions({ status, imageDraft, hasProject, a
 }) {
   const disclosures = useId()
   const [format, setFormat] = useState<'png' | 'webp'>('png'), [longEdgePx, setLongEdgePx] = useState(4096)
-  const formatLabel = format === 'png' ? 'PNG' : 'WebP', imageOptions = { format, longEdgePx }
+  const imageOptions = { format, longEdgePx }
   const fileReasonId = `${disclosures}-file-reason`
-  const fileBackupReasonId = `${disclosures}-file-backup-reason`
-  const fileBackupId = `${disclosures}-file-backup`
-  const exportReasonId = `${disclosures}-export-reason`
-  const pngReasonId = `${disclosures}-png-reason`
-  const playerPngId = `${disclosures}-player-png`
-  const gmPngId = `${disclosures}-gm-png`
-  const exportBackupId = `${disclosures}-export-backup`
-  const pngDescriptionId = pngBlockedReason === backupBlockedReason ? exportReasonId : pngReasonId
+  const fileBackupReasonId = backupBlockedReason === fileBlockedReason ? fileReasonId : `${disclosures}-file-backup-reason`
+  const exportBackupReasonId = `${disclosures}-export-backup-reason`
+  const exportImageReasonId = pngBlockedReason === backupBlockedReason ? exportBackupReasonId : `${disclosures}-export-image-reason`
+  const fileDescription = fileBlockedReason ? fileReasonId : undefined
+  const imageDescription = pngBlockedReason ? exportImageReasonId : undefined
+  const playerCaptionId = `${disclosures}-player-caption`
   const fileMenu = useRef<HTMLDetailsElement>(null)
   const exportMenu = useRef<HTMLDetailsElement>(null)
 
@@ -58,65 +57,65 @@ export default function WorkspaceFileActions({ status, imageDraft, hasProject, a
   }
 
   return <>
-    <span role="status" className={`asset-save ${status}`} title="已采用的编辑自动保存在此浏览器、此站点。需要文件时，使用「文件」中的工程备份。">
+    <span role="status" className={`asset-save ${status}`} title="自动保存在当前浏览器，换设备前可下载 .sceneweave 备份">
       {status === 'saving' ? <LoaderCircle aria-hidden="true" size={14} className="spin"/> : status === 'error' || status === 'conflict' ? <AlertTriangle aria-hidden="true" size={14}/>
         : status === 'unsaved' ? <Clock3 aria-hidden="true" size={14}/> : status === 'saved' ? <CheckCircle2 aria-hidden="true" size={14}/> : null}
-      <span>{saveLabels[status]}{imageDraft ? ' · 图片草稿未采用' : ''}</span>
+      <span>{saveLabels[status]}{imageDraft ? ' · 图片草稿' : ''}</span>
     </span>
     <details className="workspace-file-menu" name={disclosures} ref={fileMenu} onKeyDown={onWorkspaceDisclosureEscape}>
       <summary>文件</summary>
       <div className="workspace-file-surface" role="group" aria-label="文件操作">
-        <p>自动保存只在此浏览器、此站点。换浏览器、设备或端口，以及清除站点数据前，请下载工程备份。</p>
-        <div className="workspace-file-choice">
-          <button type="button" className="secondary" disabled={!!backupBlockedReason} aria-describedby={backupBlockedReason ? `${fileBackupId} ${fileBackupReasonId}` : fileBackupId} onClick={() => runFileAction(onBackup)}>备份可编辑工程 · 含秘密</button>
-          <p id={fileBackupId}>.sceneweave 含实际资源、许可和秘密，可用「打开工程文件」继续编辑。备份不包含尚未采用的草稿。</p>
-          {backupBlockedReason && <p id={fileBackupReasonId} role="status">{backupBlockedReason}</p>}
-        </div>
-        <div className="workspace-file-secondary-actions">
-          {fileBlockedReason && <p id={fileReasonId} role="status">{fileBlockedReason}草稿与候选可用页面的返回入口继续。</p>}
-          <button type="button" className="secondary" disabled={!!fileBlockedReason} aria-describedby={fileBlockedReason ? fileReasonId : undefined} onClick={() => runFileAction(onNew)}>新建空白场景</button>
-          <button type="button" className="secondary" disabled={!!fileBlockedReason} aria-describedby={fileBlockedReason ? fileReasonId : undefined} onClick={() => runFileAction(onImport)}>打开工程文件</button>
-          <button type="button" className="secondary" disabled={imageImportDisabled} aria-describedby={imageImportDisabled && fileBlockedReason ? fileReasonId : undefined} onClick={() => runFileAction(onImageImport)}>从图片新建场景</button>
-          <button type="button" className="secondary" disabled={!!fileBlockedReason} aria-describedby={fileBlockedReason ? fileReasonId : undefined} onClick={() => runFileAction(onSamples)}>从样板开始</button>
-          <button type="button" className="secondary" disabled={!!fileBlockedReason || !hasProject} aria-describedby={fileBlockedReason ? fileReasonId : undefined} onClick={() => runFileAction(onReload)}>重新载入已保存版本</button>
-        </div>
+        <button type="button" className="workspace-file-item" disabled={!!fileBlockedReason} aria-describedby={fileDescription} onClick={() => runFileAction(onNew)}>
+          <FilePlus2 size={16} aria-hidden="true"/>新建空白地图
+        </button>
+        <button type="button" className="workspace-file-item" disabled={!!fileBlockedReason} aria-describedby={fileDescription} onClick={() => runFileAction(onSamples)}>
+          <Layers3 size={16} aria-hidden="true"/>从样板开始
+        </button>
+        <button type="button" className="workspace-file-item" disabled={!!fileBlockedReason} aria-describedby={fileDescription} onClick={() => runFileAction(onImport)}>
+          <FolderOpen size={16} aria-hidden="true"/>打开工程文件 (.sceneweave)
+        </button>
+        <button type="button" className="workspace-file-item" title={backupTitle} disabled={!!backupBlockedReason} aria-describedby={backupBlockedReason ? fileBackupReasonId : undefined} onClick={() => runFileAction(onBackup)}>
+          <Download size={16} aria-hidden="true"/>下载工程备份 (.sceneweave)
+        </button>
+        {fileBlockedReason && <p className="workspace-file-reason" id={fileReasonId} role="status">{fileBlockedReason}</p>}
+        {backupBlockedReason && backupBlockedReason !== fileBlockedReason && <p className="workspace-file-reason" id={fileBackupReasonId} role="status">{backupBlockedReason}</p>}
+        <details className="workspace-file-more" onKeyDown={onWorkspaceDisclosureEscape}>
+          <summary><ChevronDown size={15} aria-hidden="true"/>更多文件操作</summary>
+          <button type="button" className="workspace-file-item" disabled={imageImportDisabled} aria-describedby={imageImportDisabled ? fileDescription : undefined} onClick={() => runFileAction(onImageImport)}>
+            <ImagePlus size={16} aria-hidden="true"/>从图片拆件新建
+          </button>
+          <button type="button" className="workspace-file-item" disabled={!!fileBlockedReason || !hasProject} aria-describedby={fileDescription} onClick={() => runFileAction(onReload)}>
+            <RotateCcw size={16} aria-hidden="true"/>重新载入已保存版本
+          </button>
+        </details>
+        <p className="workspace-file-note">改动自动保存在本地浏览器</p>
       </div>
     </details>
-    <WorkspaceHelp disclosureGroup={disclosures}/>
     <details className="workspace-export-menu" name={disclosures} ref={exportMenu} onKeyDown={onWorkspaceDisclosureEscape}>
       <summary><Download aria-hidden="true" size={15}/>导出</summary>
       <div className="workspace-file-surface" role="group" aria-label="导出选项">
-        <p>可编辑工程需下载 .sceneweave 备份。自动保存只在此浏览器，不会下载文件。</p>
-        <p>导出会发起下载，请在浏览器下载列表确认。</p>
         <div className="workspace-export-image-options">
           <label>图片格式<select value={format} onChange={event => setFormat(event.target.value === 'webp' ? 'webp' : 'png')}>
             <option value="png">PNG</option><option value="webp">WebP</option>
           </select></label>
           <label>长边像素<select value={longEdgePx} onChange={event => setLongEdgePx(Number(event.target.value))}>
-            {[1024, 2048, 3072, 4096].map(size => <option key={size}>{size}</option>)}
+            {[1024, 2048, 3072, 4096].map(size => <option key={size} value={size}>{size} px</option>)}
           </select></label>
         </div>
         <div className="workspace-file-choice">
-          <button type="button" className="primary" disabled={!!pngBlockedReason} aria-describedby={pngBlockedReason ? `${playerPngId} ${pngDescriptionId}` : playerPngId} onClick={() => runDownload(() => onPng('player', imageOptions))}>玩家地图 {formatLabel}</button>
-          <p id={playerPngId}>导出当前楼层的图片，过滤秘密，可与玩家分享。</p>
+          <button type="button" className="primary" disabled={!!pngBlockedReason} aria-describedby={imageDescription ? `${playerCaptionId} ${imageDescription}` : playerCaptionId} onClick={() => runDownload(() => onPng('player', imageOptions))}>导出玩家地图</button>
+          <p id={playerCaptionId}>自动隐藏秘密房间与主持人线索</p>
         </div>
-        {audience === 'gm' && <div className="workspace-file-choice">
-          <button type="button" className="secondary" disabled={!!pngBlockedReason} aria-describedby={pngBlockedReason ? `${gmPngId} ${pngDescriptionId}` : gmPngId} onClick={() => runDownload(() => onPng('gm', imageOptions))}>主持人地图 {formatLabel} · 含秘密</button>
-          <p id={gmPngId}>导出当前楼层的完整图片，仅供主持人使用。</p>
-        </div>}
-        {floorCount > 1 && <div className="workspace-file-choice">
-          <button type="button" className="secondary" disabled={!!pngBlockedReason} onClick={() => runDownload(() => onAllPlayerFloors(imageOptions))}>全部楼层玩家地图 · ZIP</button>
-          <p>每层使用自己的导出范围，文件以楼层顺序编号。</p>
-        </div>}
-        <div className="workspace-file-choice">
-          <button type="button" className="secondary" disabled={!!backupBlockedReason} aria-describedby={backupBlockedReason ? `${exportBackupId} ${exportReasonId}` : exportBackupId} onClick={() => runDownload(onBackup)}>备份可编辑工程 · 含秘密</button>
-          <p id={exportBackupId}>保存完整工程及实际资源和许可，供主持人恢复编辑。</p>
-        </div>
-        {backupBlockedReason && <p id={exportReasonId} role="status">{backupBlockedReason}</p>}
-        {pngBlockedReason && pngBlockedReason !== backupBlockedReason && <p id={pngReasonId} role="status">{pngBlockedReason}</p>}
-        <div className="workspace-file-secondary-actions">
-          {audience === 'player' && hasProject && <p>主持人地图与 VTT 导出请先切换到主持人视图。</p>}
-          <button type="button" className="secondary" disabled={!!pngBlockedReason || !hasProject || audience !== 'gm'} aria-describedby={pngBlockedReason ? pngDescriptionId : undefined} onClick={onVtt}>VTT 导出</button>
+        {audience === 'gm' && <button type="button" className="workspace-file-item" disabled={!!pngBlockedReason} aria-describedby={imageDescription}
+          onClick={() => runDownload(() => onPng('gm', imageOptions))}>导出主持人地图（含秘密）</button>}
+        {floorCount > 1 && <button type="button" className="workspace-file-item" title="按各楼层的导出范围生成玩家地图" disabled={!!pngBlockedReason} aria-describedby={imageDescription}
+          onClick={() => runDownload(() => onAllPlayerFloors(imageOptions))}>导出全部楼层（ZIP）</button>}
+        <button type="button" className="workspace-file-item" title={backupTitle} disabled={!!backupBlockedReason} aria-describedby={backupBlockedReason ? exportBackupReasonId : undefined}
+          onClick={() => runDownload(onBackup)}>下载可编辑工程 (.sceneweave)</button>
+        {backupBlockedReason && <p className="workspace-file-reason" id={exportBackupReasonId} role="status">{backupBlockedReason}</p>}
+        {pngBlockedReason && pngBlockedReason !== backupBlockedReason && <p className="workspace-file-reason" id={exportImageReasonId} role="status">{pngBlockedReason}</p>}
+        <div className="workspace-export-utilities" title={audience === 'player' && hasProject ? '切换到主持人视图后可用' : undefined}>
+          <button type="button" className="secondary" disabled={!!pngBlockedReason || !hasProject || audience !== 'gm'} aria-describedby={imageDescription} onClick={onVtt}>VTT 导出</button>
           <button type="button" className="secondary" disabled={!hasProject || audience !== 'gm'} onClick={() => {
             if (exportMenu.current) closeWorkspaceDisclosure(exportMenu.current)
             onSettings()
@@ -124,5 +123,6 @@ export default function WorkspaceFileActions({ status, imageDraft, hasProject, a
         </div>
       </div>
     </details>
+    <WorkspaceHelp disclosureGroup={disclosures}/>
   </>
 }

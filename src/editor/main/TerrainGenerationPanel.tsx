@@ -174,14 +174,10 @@ export default function TerrainGenerationPanel({
     {(localError || error) && <p className="asset-form-error terrain-generation-error" role="alert">{localError || error}</p>}
   </>
   return <section className="terrain-generation-panel" aria-labelledby={headingId}>
-    <div className="asset-section-heading terrain-generation-heading">
-      <Mountain size={17} aria-hidden="true"/>
-      <h2 id={headingId}>生成自然地形</h2>
-    </div>
-    <p className="terrain-generation-intro">从岸线、河湖、森林或丘陵开始，保留高差与活动空地，生成后继续编辑。</p>
+    <h2 id={headingId}>生成自然地形</h2>
     <form aria-label="地形生成设置" aria-busy={occupied} onSubmit={event => { event.preventDefault(); if (validSeed && validSize) generate() }}>
-      <fieldset disabled={disabled || occupied}>
-        <legend>地形类型</legend>
+      <fieldset className="generation-form-fields" disabled={disabled || occupied}>
+        <h3>地貌类型</h3>
         <div className="terrain-generation-kinds" role="group" aria-label="地形类型">
           {KIND_OPTIONS.map(option => <button key={option.value} type="button" aria-label={`选择${option.label}地形`} aria-pressed={kind === option.value}
             onClick={() => { setKind(option.value); setLocalError(null) }}>
@@ -189,90 +185,92 @@ export default function TerrainGenerationPanel({
             <span>{option.label}<small>{option.detail}</small></span>
           </button>)}
         </div>
-        {onDrawGuide && (kind === 'river' || kind === 'forest') && <div role="group" aria-label="地形构图草图">
-          {kind === 'river' && <div className="workspace-form-actions">
-            <button type="button" className="secondary" disabled={!validSize} onClick={() => onDrawGuide('river-frame')}>在画布框出河道</button>
-            <button type="button" className="secondary" disabled={!validSize} onClick={() => onDrawGuide('river-line')}>在画布画河道走向</button>
-            {riverGuide && <button type="button" className="secondary" onClick={() => onClearGuide?.('river')}>清除河道草图</button>}
-          </div>}
-          <div className="workspace-form-actions">
-            <button type="button" className="secondary" disabled={!validSize} onClick={() => onDrawGuide('woodland-frame')}>在画布圈出林地</button>
-            {woodlandGuide && <button type="button" className="secondary" onClick={() => onClearGuide?.('woodland')}>清除林地草图</button>}
-          </div>
-          {riverGuide && <small>河道草图 {riverGuide.centerlineMm.length} 个点{riverGuide.widthMm ? `，参考宽 ${riverGuide.widthMm / 1000} 米` : ''}。</small>}
-          {woodlandGuide && <small>已圈出林地生长范围。</small>}
-          {!guideFits && <p className="terrain-generation-notice" role="status">草图超出生成范围，请重画草图或调整生成范围。</p>}
-          {guideFits && !guideFollowsFlow && <p className="terrain-generation-notice" role="status">沿主要流向从上游到下游取点，起终点至少跨过该方向画布长度的 15%。</p>}
-          {guideFits && guideFollowsFlow && !validGuideShape && <p className="terrain-generation-notice" role="status">草图发生重叠或交叉，请重新取点。</p>}
-        </div>}
-        {!canvasSize && <>
-        <label className="terrain-generation-size">画布尺寸
-          <select aria-label="地形画布尺寸" value={size} onChange={event => {
-            if (event.target.value === 'custom' && size !== 'custom') { setCustomWidthMm(widthMm); setCustomHeightMm(heightMm) }
-            setSize(event.target.value); setLocalError(null)
-          }}>
-            {SIZE_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.widthMm / 1000} × {option.heightMm / 1000} 米</option>)}
-            <option value="custom">自定义尺寸</option>
-          </select>
-        </label>
-        {size === 'custom' && <div className="terrain-generation-custom-size" role="group" aria-label="自定义地形尺寸">
-          <label>宽度（米）<input type="number" step="0.001" min="24" max="120" aria-label="地形宽度（米）" value={customWidthMm / 1000}
-            onChange={event => { setCustomWidthMm(Math.round(Number(event.target.value) * 1000)); setLocalError(null) }}/></label>
-          <label>高度（米）<input type="number" step="0.001" min="18" max="90" aria-label="地形高度（米）" value={customHeightMm / 1000}
-            onChange={event => { setCustomHeightMm(Math.round(Number(event.target.value) * 1000)); setLocalError(null) }}/></label>
-        </div>}
-        </>}
-        <small className="terrain-generation-hint">宽24–120米、高18–90米，宽高比1–1.8。编辑容量会按地图范围、画面细节和本机情况自动选择，也可在生成设置中选择档位；生成中不会自动降低画面细节。</small>
+        {!supportsRoute && <label className="generation-creative-check"><input type="checkbox" aria-label="生成海洋水面与布景" checked={ocean} onChange={event => setOcean(event.target.checked)}/>添加海面与舟船布景</label>}
         {!validSize && <p className="terrain-generation-notice" role="alert">请填写允许范围内的画布尺寸，宽高比须为1–1.8（宽度不少于高度）。</p>}
-        {!supportsRoute && <label><input type="checkbox" aria-label="生成海洋水面与布景" checked={ocean} onChange={event => setOcean(event.target.checked)}/>添加静态海面、浅水浪纹与舟船／海洋生物布景</label>}
-        {activeOcean && <p className="terrain-generation-hint">保留底图轮廓、岸线和通行。舟船与生物使用普通素材，空间不足会列出缺项；保存后可逐件编辑。</p>}
-        {supportsRoute && <div className="terrain-generation-route">
-          <label className="terrain-route-toggle"><input type="checkbox" aria-label="生成指定路线" checked={routeEnabled} onChange={event => setRouteEnabled(event.target.checked)}/>生成指定路线</label>
-          {routeEnabled && <>
-            <small>输入整数毫米坐标。先寻找可行路线，再检查道路转角和完整净宽；找不到时保留当前工程。</small>
-            {(['from', 'to'] as const).map(endpoint => <div className="terrain-route-point" key={endpoint}><span>{endpoint === 'from' ? '起点' : '终点'}</span>{(['x', 'y'] as const).map(axis => <label key={axis}>{axis.toUpperCase()}<input type="number" step="100" min="0" max={axis === 'x' ? widthMm : heightMm} aria-label={`路线${endpoint === 'from' ? '起点' : '终点'}${axis.toUpperCase()}`} value={route[endpoint][axis]} onChange={event => setRoute(value => ({ ...value, [endpoint]: { ...value[endpoint], [axis]: Number(event.target.value) } }))}/></label>)}</div>)}
-            <label>通行净宽（毫米）<input type="number" step="100" min="400" max="3000" aria-label="路线净宽" value={route.widthMm} onChange={event => setRoute(value => ({ ...value, widthMm: Number(event.target.value) }))}/></label>
-            <label>渡水方式<select aria-label="路线渡水方式" aria-describedby={crossingHintId} value={route.crossing} onChange={event => {
-              const crossing = event.target.value
-              if (crossing === 'ground' || crossing === 'ford') setRoute(value => ({ ...value, crossing }))
-            }}>
-              <option value="ground">只走地面</option>
-              <option value="ford">允许真实浅滩</option>
-              <option value="bridge" disabled>需要桥梁（采用地形后另建）</option>
-            </select></label>
-            <small id={crossingHintId}>{TERRAIN_BRIDGE_ROUTE_HELP}</small>
-            {!validRoute && <p className="terrain-generation-notice">请填写范围内的不同整数端点和400–3000毫米净宽。</p>}
-          </>}
-        </div>}
-        <label>地形边缘大样<select aria-label="地形边缘大样" value={edgePreset} onChange={event => setEdgePreset(event.target.value)}>
-          <option value="">沿用地貌默认</option>
-          {Object.entries(NATURAL_EDGE_PRESETS).filter(([id]) => id !== 'waterfall').map(([id, row]) => <option key={id} value={id}>{row.label}</option>)}
-          {personal.filter(row => row.style.form !== 'waterfall').map(row => <option key={row.id} value={row.id}>我的 · {row.name}</option>)}
-        </select></label>
-        <label className="terrain-generation-seed">构图方案
-          <input aria-label="地形方案种子" aria-describedby={seedHintId} autoComplete="off" spellCheck={false} value={seed} maxLength={128}
-            onChange={event => { setSeed(event.target.value); setLocalError(null) }}/>
-        </label>
-        <small id={seedHintId} className="terrain-generation-hint">更换方案内容可尝试另一种构图。</small>
-        <details className="terrain-generation-series"><summary>技术详情 · 构图重现</summary><p>相同素材和设置下，使用同一种子可重现构图。构图方案输入的内容就是生成种子。</p></details>
-        <button className="primary terrain-generation-submit" type="submit" disabled={!validSeed || !validSize || !validRoute || !validGuide} aria-label="生成地形预览">
+        {!guideFits && <p className="terrain-generation-notice" role="status">草图超出生成范围，请重画草图或调整生成范围。</p>}
+        {guideFits && !guideFollowsFlow && <p className="terrain-generation-notice" role="status">沿主要流向从上游到下游取点，起终点至少跨过该方向画布长度的 15%。</p>}
+        {guideFits && guideFollowsFlow && !validGuideShape && <p className="terrain-generation-notice" role="status">草图发生重叠或交叉，请重新取点。</p>}
+        {!validRoute && <p className="terrain-generation-notice" role="status">请在高级与精细参数中填写范围内的不同整数端点和400–3000毫米净宽。</p>}
+        {!validSeed && <p className="terrain-generation-notice" role="status">请在高级与精细参数中填写构图方案，最多128个字符。</p>}
+        <button className="primary terrain-generation-submit generation-preview-button" type="submit" disabled={!validSeed || !validSize || !validRoute || !validGuide} aria-label="生成地形预览">
           <RefreshCw size={14} aria-hidden="true"/>生成预览
         </button>
+        <details className="workspace-advanced generation-advanced">
+          <summary>高级与精细参数</summary>
+          <div className="generation-advanced-fields">
+            {onDrawGuide && (kind === 'river' || kind === 'forest') && <div role="group" aria-label="地形构图草图">
+              {kind === 'river' && <div className="workspace-form-actions">
+                <button type="button" className="secondary" disabled={!validSize} onClick={() => onDrawGuide('river-frame')}>在画布框出河道</button>
+                <button type="button" className="secondary" disabled={!validSize} onClick={() => onDrawGuide('river-line')}>在画布画河道走向</button>
+                {riverGuide && <button type="button" className="secondary" onClick={() => onClearGuide?.('river')}>清除河道草图</button>}
+              </div>}
+              <div className="workspace-form-actions">
+                <button type="button" className="secondary" disabled={!validSize} onClick={() => onDrawGuide('woodland-frame')}>在画布圈出林地</button>
+                {woodlandGuide && <button type="button" className="secondary" onClick={() => onClearGuide?.('woodland')}>清除林地草图</button>}
+              </div>
+              {riverGuide && <small>河道草图 {riverGuide.centerlineMm.length} 个点{riverGuide.widthMm ? `，参考宽 ${riverGuide.widthMm / 1000} 米` : ''}。</small>}
+              {woodlandGuide && <small>已圈出林地生长范围。</small>}
+            </div>}
+            {!canvasSize && <>
+              <label className="terrain-generation-size">画布尺寸
+                <select aria-label="地形画布尺寸" value={size} onChange={event => {
+                  if (event.target.value === 'custom' && size !== 'custom') { setCustomWidthMm(widthMm); setCustomHeightMm(heightMm) }
+                  setSize(event.target.value); setLocalError(null)
+                }}>
+                  {SIZE_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.widthMm / 1000} × {option.heightMm / 1000} 米</option>)}
+                  <option value="custom">自定义尺寸</option>
+                </select>
+              </label>
+              {size === 'custom' && <div className="terrain-generation-custom-size" role="group" aria-label="自定义地形尺寸">
+                <label>宽度（米）<input type="number" step="0.001" min="24" max="120" aria-label="地形宽度（米）" value={customWidthMm / 1000}
+                  onChange={event => { setCustomWidthMm(Math.round(Number(event.target.value) * 1000)); setLocalError(null) }}/></label>
+                <label>高度（米）<input type="number" step="0.001" min="18" max="90" aria-label="地形高度（米）" value={customHeightMm / 1000}
+                  onChange={event => { setCustomHeightMm(Math.round(Number(event.target.value) * 1000)); setLocalError(null) }}/></label>
+              </div>}
+            </>}
+            <small className="terrain-generation-hint">宽24–120米、高18–90米，宽高比1–1.8。编辑容量会按地图范围、画面细节和本机情况自动选择，也可在生成设置中选择档位；生成中不会自动降低画面细节。</small>
+            {activeOcean && <p className="terrain-generation-hint">海面带有浅水浪纹、舟船与海洋生物布景。底图轮廓、岸线和通行保持原样，空间不足会列出缺项；保存后可逐件编辑。</p>}
+            {supportsRoute && <div className="terrain-generation-route">
+              <label className="terrain-route-toggle"><input type="checkbox" aria-label="生成指定路线" checked={routeEnabled} onChange={event => setRouteEnabled(event.target.checked)}/>生成指定路线</label>
+              {routeEnabled && <>
+                <small>输入整数毫米坐标。先寻找可行路线，再检查道路转角和完整净宽；找不到时保留当前工程。</small>
+                {(['from', 'to'] as const).map(endpoint => <div className="terrain-route-point" key={endpoint}><span>{endpoint === 'from' ? '起点' : '终点'}</span>{(['x', 'y'] as const).map(axis => <label key={axis}>{axis.toUpperCase()}<input type="number" step="100" min="0" max={axis === 'x' ? widthMm : heightMm} aria-label={`路线${endpoint === 'from' ? '起点' : '终点'}${axis.toUpperCase()}`} value={route[endpoint][axis]} onChange={event => setRoute(value => ({ ...value, [endpoint]: { ...value[endpoint], [axis]: Number(event.target.value) } }))}/></label>)}</div>)}
+                <label>通行净宽（毫米）<input type="number" step="100" min="400" max="3000" aria-label="路线净宽" value={route.widthMm} onChange={event => setRoute(value => ({ ...value, widthMm: Number(event.target.value) }))}/></label>
+                <label>渡水方式<select aria-label="路线渡水方式" aria-describedby={crossingHintId} value={route.crossing} onChange={event => {
+                  const crossing = event.target.value
+                  if (crossing === 'ground' || crossing === 'ford') setRoute(value => ({ ...value, crossing }))
+                }}>
+                  <option value="ground">只走地面</option>
+                  <option value="ford">允许真实浅滩</option>
+                  <option value="bridge" disabled>需要桥梁（采用地形后另建）</option>
+                </select></label>
+                <small id={crossingHintId}>{TERRAIN_BRIDGE_ROUTE_HELP}</small>
+              </>}
+            </div>}
+            <label>地形边缘大样<select aria-label="地形边缘大样" value={edgePreset} onChange={event => setEdgePreset(event.target.value)}>
+              <option value="">沿用地貌默认</option>
+              {Object.entries(NATURAL_EDGE_PRESETS).filter(([id]) => id !== 'waterfall').map(([id, row]) => <option key={id} value={id}>{row.label}</option>)}
+              {personal.filter(row => row.style.form !== 'waterfall').map(row => <option key={row.id} value={row.id}>我的 · {row.name}</option>)}
+            </select></label>
+            <label className="terrain-generation-seed">构图方案
+              <input aria-label="地形方案种子" aria-describedby={seedHintId} autoComplete="off" spellCheck={false} value={seed} maxLength={128}
+                onChange={event => { setSeed(event.target.value); setLocalError(null) }}/>
+            </label>
+            <small id={seedHintId} className="terrain-generation-hint">更换种子可以试另一种构图。素材与设置相同时，使用同一种子可重现构图。</small>
+            <h3>对比五份固定方案</h3>
+            <p className="asset-muted">逐份生成并查看构图，可导出当前方案后继续比较。</p>
+            <div className="terrain-generation-seeds" role="group" aria-label="五份固定地形方案">
+              {TERRAIN_GENERATION_REVIEW_SEEDS.map((value, index) => <button key={value} type="button" aria-label={`生成第 ${index + 1} 份固定地形方案`}
+                aria-pressed={cleanSeed === value} disabled={disabled || occupied || !validSize || !validRoute || !validGuide} onClick={() => generate(value)}>{index + 1}</button>)}
+            </div>
+            {selectedIndex >= 0 && selectedIndex < TERRAIN_GENERATION_REVIEW_SEEDS.length - 1 && <button className="secondary terrain-generation-next" type="button"
+              disabled={disabled || occupied || !validSize || !validRoute || !validGuide} aria-label={`生成下一份固定地形方案 ${selectedIndex + 2}`} onClick={() => generate(TERRAIN_GENERATION_REVIEW_SEEDS[selectedIndex + 1])}>
+              查看下一份<ChevronRight size={14} aria-hidden="true"/>
+            </button>}
+          </div>
+        </details>
       </fieldset>
     </form>
-
-    <details className="terrain-generation-series">
-      <summary>对比五份固定方案</summary>
-      <p>逐份生成并查看构图，可导出当前方案后继续比较。</p>
-      <div className="terrain-generation-seeds" role="group" aria-label="五份固定地形方案">
-        {TERRAIN_GENERATION_REVIEW_SEEDS.map((value, index) => <button key={value} type="button" aria-label={`生成第 ${index + 1} 份固定地形方案`}
-          aria-pressed={cleanSeed === value} disabled={disabled || occupied || !validSize || !validRoute || !validGuide} onClick={() => generate(value)}>{index + 1}</button>)}
-      </div>
-      {selectedIndex >= 0 && selectedIndex < TERRAIN_GENERATION_REVIEW_SEEDS.length - 1 && <button className="secondary terrain-generation-next" type="button"
-        disabled={disabled || occupied || !validSize || !validRoute || !validGuide} aria-label={`生成下一份固定地形方案 ${selectedIndex + 2}`} onClick={() => generate(TERRAIN_GENERATION_REVIEW_SEEDS[selectedIndex + 1])}>
-        查看下一份<ChevronRight size={14} aria-hidden="true"/>
-      </button>}
-    </details>
 
     {!candidate && feedback}
 

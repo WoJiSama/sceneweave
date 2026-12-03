@@ -10,10 +10,6 @@
 }
 
 .workspace-unified .workspace-panel-header {
-  min-height: 42px;
-  height: auto;
-  gap: 5px;
-  padding-inline: 8px;
   background: var(--workspace-panel-surface);
   border-color: var(--workspace-panel-line);
 }
@@ -24,7 +20,7 @@
   min-width: 0;
   gap: 8px;
   color: var(--workspace-ink);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 650;
 }
 
@@ -38,6 +34,7 @@
 .workspace-unified .workspace-panel[data-collapsed=true] > .workspace-panel-header h2 { display: none; }
 
 .workspace-unified .workspace-panel-body {
+  padding: var(--workspace-panel-padding);
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: #bacbbb transparent;
@@ -51,6 +48,7 @@
 
 .workspace-unified .workspace-module-group > button {
   color: #415c4b;
+  font-size: 11px;
   font-weight: 500;
   white-space: normal;
 }
@@ -61,8 +59,7 @@
 }
 
 .workspace-unified .workspace-module-group > button[aria-current=page] {
-  background: #dbe9dd;
-  border-color: #b0c7b3;
+  background: #e0ebe1;
   color: #254c37;
 }
 
@@ -107,12 +104,12 @@
 }
 .workspace-unified .workspace-task-related .asset-wide { margin: 0; text-align: left; justify-content: flex-start; }
 
-.workspace-unified .workspace-terrain-module > .workspace-task-picker { padding: 12px 12px 6px; }
+.workspace-unified .workspace-terrain-module > .workspace-task-picker { padding: 0 0 6px; }
 .workspace-unified .workspace-terrain-module > .workspace-task-picker button { align-items: center; justify-content: center; min-height: 34px; }
 .workspace-unified .workspace-tool-picker.outdoor-panel > h3 { margin: 0 0 8px; }
 .workspace-unified .workspace-tool-picker.outdoor-panel > .workspace-task-picker { padding: 0 0 5px; }
 .workspace-terrain-more {
-  margin: 0 var(--workspace-panel-padding) var(--workspace-panel-padding);
+  margin: 0 0 var(--workspace-section-gap);
   border-top: 1px solid var(--workspace-panel-line);
 }
 .workspace-unified .workspace-panel-body .workspace-terrain-more > h3 { margin: 10px 0 6px; }
@@ -120,8 +117,8 @@
 .workspace-unified .workspace-terrain-content:not([hidden]) {
   min-width: 0;
   display: grid;
-  gap: 12px;
-  padding: 6px var(--workspace-panel-padding) 16px;
+  gap: var(--workspace-section-gap);
+  padding: 6px 0 4px;
 }
 .workspace-unified .workspace-terrain-content > :is(.terrain-generation-panel, .terrain-editing-panel) { padding-inline: 0; }
 .workspace-unified .terrain-vegetation-tools { display: grid; min-width: 0; gap: 12px; }
@@ -146,9 +143,6 @@
 .workspace-unified .workspace-tool-status { padding: 8px var(--workspace-panel-padding); background: #f4f6e9; color: #344b3d; }
 .workspace-unified .workspace-scene-actions { padding-bottom: 8px; border-bottom: 1px solid var(--workspace-panel-line); }
 .workspace-unified .workspace-panel-body .user-layer-panel { border-bottom: 1px solid var(--workspace-panel-line); }
-.workspace-unified .workspace-panel-body .asset-library:has(.asset-object-browser) { padding-top: 12px; }
-
-.workspace-unified .workspace-panel-body .workspace-catalog-browser { padding: var(--workspace-panel-padding); }
 .workspace-unified .workspace-panel-body .workspace-catalog-browser .workspace-catalog-tabs {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -209,8 +203,7 @@
 }
 .workspace-unified .workspace-panel-body .workspace-catalog-browser .catalog-select input { accent-color: var(--workspace-accent); }
 .workspace-library-section {
-  margin-inline: var(--workspace-panel-padding);
-  padding: 12px 0 10px;
+  padding: 9px 0 8px;
   border-top: 1px solid var(--workspace-panel-line);
 }
 .workspace-library-section-heading {
@@ -223,7 +216,6 @@
 }
 .workspace-library-section-heading h2 { margin: 0; }
 .workspace-library-section > :is(.theme-packs-panel, .theme-pack-review) summary { padding-left: 6px; }
-.workspace-unified .workspace-panel-body .workspace-catalog-detail { padding: var(--workspace-panel-padding); }
 .workspace-catalog-return { justify-content: space-between; margin-bottom: 8px; }
 .workspace-unified .workspace-catalog-detail .catalog-source { margin: 0; }
 .workspace-catalog-detail .catalog-source h2 { margin: 0; overflow-wrap: anywhere; }
@@ -273,13 +265,13 @@
 .workspace-inspector-lock { display: inline-flex; align-items: center; gap: 4px; color: var(--workspace-accent); font-size: 11px; }
 
 .workspace-unified .workspace-inspector .workspace-inspector-back {
-  margin: 5px var(--workspace-panel-padding) 0;
+  margin: 0 0 5px;
   padding-inline: 3px;
   width: fit-content;
 }
 .workspace-unified .workspace-inspector-section {
-  margin: 0 0 10px;
-  padding: 10px;
+  margin: 0 0 8px;
+  padding: 8px;
   min-width: 0;
   border: 1px solid var(--workspace-panel-line);
   border-radius: 8px;
@@ -345,8 +337,7 @@
     animation: ui-reveal var(--motion-quick) var(--motion-ease-out);
   }
 
-  .workspace-unified .asset-header-actions > details[open] > .workspace-file-surface,
-  .workspace-unified .workspace-layout[data-compact=true][data-map-options-open=true] .asset-viewport-toolbar {
+  .workspace-unified .asset-header-actions > details[open] > .workspace-file-surface {
     --motion-offset-y: -5px;
     animation: ui-reveal var(--motion-enter) var(--motion-ease-out);
   }

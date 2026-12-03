@@ -133,7 +133,7 @@ describe('finite atmosphere recipes through existing visual transactions', () =>
     expect(() => atmospherePresetCommands(multi, 'layer', 'moonlit')).toThrow(/持久出生/)
     const html = renderToStaticMarkup(createElement(AtmospherePresets, { scene:multi, layerId: 'layer', disabled: false, onPreview: () => {} }))
     expect(html).toContain('当前楼层');expect(html).not.toContain('尚未按楼层隔离')
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>预览氛围预设/)
+    for (const label of ['中性', '白昼', '阴天', '黄昏', '月夜']) expect(html).toMatch(new RegExp(`<button[^>]*disabled=""[^>]*>${label}<\\/button>`))
   })
 
   it('keeps existing strict effect-count limits and fails atomically when no slot remains', () => {

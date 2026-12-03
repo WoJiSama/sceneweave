@@ -4,7 +4,7 @@ import type { VisualBoundary } from '../../shared/visual/types'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import SceneweaveLoading from '../main-shell/SceneweaveLoading'
-import { Hand, Maximize, MousePointer2, ZoomIn, ZoomOut } from 'lucide-react'
+import { ChevronDown, Hand, Maximize, MousePointer2, ZoomIn, ZoomOut } from 'lucide-react'
 import { connectionBand, connectionFootprint, createRouteSupportCheck, pointInPolygon, polylineBand, openingEndpoints as openingEndpointsV2, propFootprint, roomPoints as roomPointsV2, terrainPoints as terrainPointsV2 } from '../../shared/geometry/geometry.js'
 import { prepareRoadSnapTargets, resolveRoadSnap, type RoadSnapResult } from './road-snapping'
 import { beginRoadStroke, roadSketchShape, type RoadStrokePreview } from './road-sketch'
@@ -238,6 +238,16 @@ export default function AssetCanvas({ floorId, project, selected, onSelect, audi
   const ids = audience !== 'gm' ? [] : selectionSession ? sessionIds : selectedIds ?? (selected ? [selected] : [])
   const [operation, setOperation] = useState<'replace' | 'add' | 'subtract'>('replace'), [intersect, setIntersect] = useState(false), [marquee, setMarquee] = useState<{ x: number; y: number; width: number; height: number } | null>(null), [selectionNotice, setSelectionNotice] = useState('')
   const [subgrid, setSubgrid] = useState<SubgridSnap | null>(null), [fillReport, setFillReport] = useState<FillCopyReport | null>(null)
+  const selectionPopover = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    if (audience !== 'gm') return
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      const disclosure = selectionPopover.current
+      if (disclosure?.open && event.target instanceof Node && !disclosure.contains(event.target)) disclosure.open = false
+    }
+    document.addEventListener('pointerdown', closeOnOutsidePointer, true)
+    return () => document.removeEventListener('pointerdown', closeOnOutsidePointer, true)
+  }, [audience])
   useEffect(() => {
     if (subgrid && (project.document.floors[floorId ?? Object.keys(project.document.floors)[0]]?.mapGrid?.sizeMm ?? project.document.units.gridSizeMm) < subgrid.divisions) {
       setSubgrid(null)
@@ -640,19 +650,76 @@ export default function AssetCanvas({ floorId, project, selected, onSelect, audi
       <button aria-label="放大地图" disabled={!ready || view.zoom >= MAX_VIEW_ZOOM_V2} onClick={() => zoom(1.25)}><ZoomIn size={15}/></button>
       <button aria-label="适应全图" disabled={!ready} onClick={fit} title="适应全图（0）"><Maximize size={15}/><span>全图</span></button>
   </>
+  const canvasToolActive = !!(placement || fillCopy || worldTool || terrainBrush)
+  const selectionOptionsActive = !!subgrid || operation !== 'replace' || intersect || memberMode
+  const subgridDisabled = !ready || disabled || !!fillCopy
+  let canvasHint = selectionNotice
+  if (wallOffsetMm) canvasHint = '拖动墙体调整位置 · Esc 取消'
+  else if (selectionMove) canvasHint = `${selectionMove.message ?? '松开预览移动'} · Esc 取消 · 当前工程未修改`
+  else if (fillCopy) {
+    canvasHint = fillReport
+      ? `副本 ${fillReport.count} 份 · 偏移 ${fillReport.stepMm.x}, ${fillReport.stepMm.y} mm · ${fillReport.overlaps.length} 处重叠${fillReport.issues.length ? ` · ${fillReport.issues[0]}` : ''}`
+      : selectionNotice || '拖动填充柄设置间距 · Esc 取消'
+  } else if (terrainBrush) canvasHint = terrainBrush.label
+  else if (worldTool) canvasHint = roadHint ?? worldTool.label ?? (worldTool.kind === 'ruler' ? '点击两点测距 · Esc 退出' : '点击画布取点 · Esc 取消')
+  else if (placement) canvasHint = '点击放置 · Esc 取消'
+  else if (!canvasHint && ready && canSelect && mode === 'select' && !dragging) canvasHint = '拖动对象移动 · 空白处框选 · 滚轮缩放 · 空格平移'
+
   return <div className="asset-map-wrap" aria-busy={previewPending}>
     {audience === 'gm' && <NotePrivacyNotice project={project} floorId={targetFloorId} disabled={disabled} onSelect={onSelect}/>}
-    <div className="asset-viewport-toolbar" role="group" aria-label="地图视口工具">
-      {toolControlsTarget ? createPortal(<div className="asset-external-tool-controls" role="group" aria-label="地图选择与平移">{toolControls}</div>, toolControlsTarget) : toolControls}
+    {toolControlsTarget && createPortal(<div className="asset-external-tool-controls" role="group" aria-label="地图选择与平移">{toolControls}</div>, toolControlsTarget)}
+    {viewControlsTarget && createPortal(<div className="asset-external-view-controls" role="group" aria-label="地图缩放与全图">{viewControls}</div>, viewControlsTarget)}
+    {(!toolControlsTarget || !viewControlsTarget) && <div className="asset-viewport-toolbar" role="group" aria-label="地图视口工具">
+      {!toolControlsTarget && toolControls}
       {!toolControlsTarget && !viewControlsTarget && <span className="asset-viewport-divider"/>}
-      {viewControlsTarget ? createPortal(<div className="asset-external-view-controls" role="group" aria-label="地图缩放与全图">{viewControls}</div>, viewControlsTarget) : viewControls}
-      {audience === 'gm' && <><button aria-label="全选可编辑对象" disabled={!ready || !canSelect || !!placement || !!fillCopy || !!worldTool || !!terrainBrush} onClick={selectAll}>全选</button><span className="asset-viewport-divider"/>{(['replace', 'add', 'subtract'] as const).map(value => <button key={value} aria-label={{ replace: '替换选择', add: '增加选择', subtract: '减去选择' }[value]} aria-pressed={operation === value} disabled={disabled || !!placement || !!fillCopy || !!worldTool || !!terrainBrush} onClick={() => setOperation(value)}>{{ replace: '替换', add: '增加', subtract: '减去' }[value]}</button>)}<label><input type="checkbox" aria-label="包含相交对象" checked={intersect} disabled={disabled || !!placement || !!fillCopy || !!worldTool || !!terrainBrush} onChange={event => setIntersect(event.target.checked)}/>相交</label><label><input type="checkbox" aria-label="选择组合成员" checked={memberMode} disabled={disabled || !!placement || !!fillCopy || !!worldTool || !!terrainBrush} onChange={event => onMemberMode?.(event.target.checked)}/>成员</label>
-        <label className="asset-subgrid-control"><span>子格</span><select aria-label="子格细分" value={subgrid?.divisions ?? 0} disabled={!ready || disabled || !!fillCopy} onChange={event => { const divisions = Number(event.target.value); setSubgrid(divisions ? { divisions: divisions as SubgridSnap['divisions'], anchor: subgrid?.anchor ?? 'intersection' } : null) }}><option value={0}>关闭</option><option value={1}>1×</option>{([2, 4, 8] as const).map(divisions => <option key={divisions} value={divisions} disabled={project.document.units.gridSizeMm < divisions}>1/{divisions}</option>)}</select></label>
-        {subgrid && <label className="asset-subgrid-control"><span>锚点</span><select aria-label="吸附锚点" value={subgrid.anchor} disabled={!ready || disabled || !!fillCopy} onChange={event => setSubgrid(value => value ? { ...value, anchor: event.target.value as SubgridSnap['anchor'] } : value)}><option value="intersection">格线</option><option value="center">格心</option></select></label>}
-      </>}
-      {fillCopy && <button className="secondary" aria-label="取消填充复制" disabled={disabled} onClick={() => { cancelFillDrag(false); setFillReport(null); onFillCopyCancel?.() }}>取消填充</button>}
-      <span className="asset-viewport-hint">{selectionMove ? `移动 ΔX ${selectionMove.offsetMm.x} · ΔY ${selectionMove.offsetMm.y} mm · 松开预览 · Escape 取消` : wallOffsetMm ? `拖边 ΔX ${wallOffsetMm.x} · ΔY ${wallOffsetMm.y} mm · 松开预览 · Escape 取消` : fillCopy ? `拖动填充柄 · ${fillCopy.count} 份 · Escape 取消` : terrainBrush ? terrainBrush.label : worldTool ? roadHint ?? worldTool.label ?? (worldTool.kind === 'ruler' ? '量尺 · 点击两点 · Escape 退出' : '点击绘图 · 按网格吸附 · Escape 退出') : placement ? '点击放置 · Escape 取消 · 空格拖动' : '拖动物件预览移动 · 滚轮缩放 · 空格拖动'}</span>
-    </div>
+      {!viewControlsTarget && viewControls}
+    </div>}
+    {(audience === 'gm' || fillCopy) && <div className="asset-viewport-actions">
+      {fillCopy && <button type="button" className="secondary" aria-label="取消填充复制" disabled={disabled} onClick={() => {
+        cancelFillDrag(false)
+        setFillReport(null)
+        onFillCopyCancel?.()
+      }}>取消填充</button>}
+      {audience === 'gm' && <details className="asset-selection-popover" ref={selectionPopover} data-active={selectionOptionsActive || undefined}
+        onBlur={event => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
+        }} onKeyDown={event => {
+          if (event.defaultPrevented || event.key !== 'Escape' || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || !event.currentTarget.open) return
+          event.stopPropagation()
+          if (event.target instanceof HTMLSelectElement && (!CSS.supports('selector(:open)') || event.target.matches(':open'))) return
+          event.preventDefault()
+          event.currentTarget.open = false
+          event.currentTarget.querySelector('summary')?.focus({ preventScroll: true })
+        }}>
+        <summary aria-description={selectionOptionsActive ? '已启用选择或吸附选项' : undefined}>选择与吸附<ChevronDown size={12} aria-hidden="true"/></summary>
+        <div className="asset-selection-options" role="group" aria-label="选择与吸附选项">
+          <button type="button" aria-label="全选可编辑对象" disabled={!ready || !canSelect || canvasToolActive} onClick={selectAll}>全选</button>
+          <div className="asset-selection-modes" role="group" aria-label="框选模式">
+            {([
+              { value: 'replace', label: '替换' },
+              { value: 'add', label: '增加' },
+              { value: 'subtract', label: '减去' },
+            ] as const).map(({ value, label }) => <button type="button" key={value}
+              aria-label={`${label}选择`}
+              aria-pressed={operation === value} disabled={disabled || canvasToolActive} onClick={() => setOperation(value)}>
+              {label}
+            </button>)}
+          </div>
+          <div className="asset-selection-flags">
+            <label><input type="checkbox" aria-label="包含相交对象" checked={intersect} disabled={disabled || canvasToolActive} onChange={event => setIntersect(event.target.checked)}/>相交</label>
+            <label><input type="checkbox" aria-label="选择组合成员" checked={memberMode} disabled={disabled || canvasToolActive} onChange={event => onMemberMode?.(event.target.checked)}/>成员</label>
+          </div>
+          <label className="asset-subgrid-control">子格细分<select aria-label="子格细分" value={subgrid?.divisions ?? 0} disabled={subgridDisabled} onChange={event => {
+            const divisions = Number(event.target.value) as 0 | SubgridSnap['divisions']
+            setSubgrid(divisions ? { divisions, anchor: subgrid?.anchor ?? 'intersection' } : null)
+          }}><option value={0}>关闭</option><option value={1}>1×</option>{([2, 4, 8] as const).map(divisions => <option key={divisions} value={divisions} disabled={project.document.units.gridSizeMm < divisions}>1/{divisions}</option>)}</select></label>
+          {subgrid && <label className="asset-subgrid-control">锚点<select aria-label="吸附锚点" value={subgrid.anchor} disabled={subgridDisabled} onChange={event => {
+            const anchor = event.target.value as SubgridSnap['anchor']
+            setSubgrid(value => value ? { ...value, anchor } : value)
+          }}><option value="intersection">格线</option><option value="center">格心</option></select></label>}
+        </div>
+      </details>}
+    </div>}
     <div ref={viewport} className={`asset-viewport${mode === 'pan' ? ' is-pan' : ''}${dragging ? ' is-dragging' : ''}${worldTool || terrainBrush ? ' building-world-tool' : ''}`} role="group" aria-label="地图视口" tabIndex={0}
       data-selected-ids={JSON.stringify(ids)} data-selection-detail={ids.length > 256 ? 'bounds' : ids.length > 32 ? 'outlines' : 'handles'} data-zoom={view.zoom} data-pan-x={view.panX} data-pan-y={view.panY} data-render-count={renderCount} data-refinement-count={refinementCount} data-refinement-pending={refinementPending}
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) { cancelRoadStroke(); cancelSelectionDrag(); endDrag(true); cancelMarquee(); cancelBrushStroke(); cancelWallDrag(); worldToolRef.current?.onClearCursor?.(); roadTarget.current = null; rawToolPoint.current = null; setRoadReleased(false); setRoadFeedback(null); elevationWheel.current.delta = 0 } }}
@@ -908,9 +975,6 @@ export default function AssetCanvas({ floorId, project, selected, onSelect, audi
         }
         publish(mergeSelection(ids, hit ? [hit] : [], event.altKey ? 'subtract' : event.shiftKey ? 'add' : operation))
       }}>
-      {selectionMove && <div role="status" data-testid="selection-drag-status" style={{ position: 'absolute', zIndex: 3, left: 8, bottom: 8, maxWidth: 'calc(100% - 16px)', padding: '4px 7px', background: '#f6f0ddee', color: '#24594b', fontSize: 11, pointerEvents: 'none' }}>
-        {selectionMove.message ?? `移动 ΔX ${selectionMove.offsetMm.x} · ΔY ${selectionMove.offsetMm.y} mm`}。Escape 取消，当前工程未修改。
-      </div>}
       <div className="asset-viewport-image" data-transparent={project.document.outputBackground?.mode === 'transparent' || undefined} style={{ width: rect.width, height: rect.height, transform: `translate(${rect.x}px, ${rect.y}px)`, visibility: showingPaint || showGenerationBase ? 'visible' : 'hidden' }}>
         <canvas ref={canvas} aria-label={comparingAlternatives ? '画风 B 侧' : audience === 'gm' ? '材质场景主持人预览' : '材质场景玩家预览'} style={afterClip ? { clipPath: afterClip, pointerEvents: 'none' } : undefined}/>
         {comparisonEnabled && <canvas ref={comparisonPaint.ref} className="art-style-before" aria-label={artStyleComparison?.labels ? '画风 A 侧' : '画风调整前'} style={{ clipPath: beforeClip, visibility: comparing && showingPaint ? 'visible' : 'hidden' }}/>}
@@ -1144,7 +1208,7 @@ export default function AssetCanvas({ floorId, project, selected, onSelect, audi
         {failed ? <div className="asset-preview-message" role="alert"><strong>此场景暂时无法绘制</strong><p>{error.message}</p><p>完整工程仍保留，可继续备份与修改。</p></div>
           : <SceneweaveLoading label="正在解码素材并绘制场景…"/>}
       </div>}
+      <div className="asset-selection-notice" role="status" data-testid={selectionMove ? 'selection-drag-status' : undefined}>{audience === 'gm' ? canvasHint : ''}</div>
     </div>
-    <div className="asset-selection-notice" role="status">{wallOffsetMm ? `拖边 ΔX ${wallOffsetMm.x} · ΔY ${wallOffsetMm.y} mm；松开后生成候选并检查完整依赖，当前工程未修改。` : fillCopy ? fillReport ? `副本 ${fillReport.count} 份 · 每份偏移 ${fillReport.stepMm.x}, ${fillReport.stepMm.y} mm · ${fillReport.overlaps.length} 处重叠${fillReport.issues.length ? ` · ${fillReport.issues[0]}` : ''}` : selectionNotice || `拖动中心填充柄设置间距与方向；子格吸附${subgrid ? ` 1/${subgrid.divisions} · ${subgrid.anchor === 'center' ? '格心' : '格线'}` : '关闭'}。` : terrainBrush ? terrainBrush.label : worldTool ? roadHint ?? worldTool.label ?? (worldTool.kind === 'ruler' ? '量尺只在本次会话显示，不写入工程或 PNG。' : '按网格吸附顶点，在建筑面板预览并采用；当前工程尚未改变。') : selectionNotice || (audience === 'gm' ? '拖动物件预览 · 空白拖动框选 · Shift 增选 · Option/Alt 减选' : '玩家预览仅提供视口操作')}</div>
   </div>
 }

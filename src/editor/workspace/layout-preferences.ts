@@ -3,9 +3,9 @@ export const LEGACY_WORKSPACE_LAYOUT_KEY = 'sceneweave:workspace-layout:v1'
 export const WORKSPACE_NARROW_WIDTH = 1080
 export const WORKSPACE_LAYOUT_LIMITS = Object.freeze({
   resources: { min: 220, max: 440 },
-  details: { min: 260, max: 480 },
-  navigation: 64,
-  separator: 8,
+  details: { min: 236, max: 480 },
+  navigation: 56,
+  separator: 6,
   collapsed: 36,
   canvas: 360,
 })
@@ -21,8 +21,8 @@ export interface WorkspaceLayoutPreferences {
 
 export const DEFAULT_WORKSPACE_LAYOUT: Readonly<WorkspaceLayoutPreferences> = Object.freeze({
   version: 2,
-  resourcesWidth: 280,
-  detailsWidth: 320,
+  resourcesWidth: 248,
+  detailsWidth: 268,
   resourcesCollapsed: false,
   inspectorCollapsed: false,
 })

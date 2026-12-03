@@ -5,8 +5,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from 'react-dom'
 import { createEntityLabeler } from './entity-label'
 import { NumberInput } from '../native-canvas/controls'
-import { OceanCreateTools } from './OceanTools'
 import type { SceneCommand } from '../../shared/commands/commands'
+import { WATER_PRESETS } from '../../shared/ocean/contracts'
 import OutdoorCoordinates from './OutdoorCoordinates'
 import { outdoorPoints, pointText } from './outdoor-coordinates'
 export { outdoorPoints, pointText } from './outdoor-coordinates'
@@ -19,6 +19,7 @@ import { Mountain, PencilRuler, Sprout, Route } from 'lucide-react'
 import type { OutdoorCommand } from '../../shared/commands/outdoor'
 import type { PointMm, SceneDocument, SurfaceRef, TerrainConnection, VersionRef } from '../../shared/model/scene'
 import { isFloorSizedCanvasGround } from '../../shared/model/canvas-ground'
+import { rank } from '../../shared/validation/primitives'
 import { checkRoadRouteAdvice, suggestRoadRoute, type RoadRouteAdvice } from './road-route-advice'
 import { excavationEndpoints, roadSketchShape, type RoadDrawingSettings, type RoadStrokeSettings } from '../native-canvas/road-sketch'
 import { mountainRelief } from '../../shared/geometry/terrain-relief-edit'
@@ -38,7 +39,18 @@ import { isTrailMaterial, trailEdgeBlendMm } from '../../shared/geometry/trail-a
 export type OutdoorSketch = { kind: 'polygon' | 'polyline'; purpose: 'terrain' | 'region' | 'path' | 'bridge' | 'fence' | 'connection'; points: PointMm[]; cursor: PointMm | null; roadStroke?: true; drawnSupports?: SurfaceRef[]; automaticRoad?: AutomaticRoadSession; automaticPlan?: AutomaticRoadPlan }
 export type OutdoorTask = OutdoorSketch['purpose'] | 'stairs' | 'scatter' | 'styles'
 const taskLabels: Record<OutdoorTask, string> = { terrain: '地形与高程', region: '用途 / 危险区域', path: '道路', bridge: '桥梁', fence: '实体围栏', styles: '沿线样式', connection: '高差连接 / 坡道', stairs: '阶梯工具', scatter: '可控散布' }
-const taskHints: Record<OutdoorTask, string> = { terrain: '绘制地形并设置真实高度', region: '标注区域用途与通行', path: '沿中心线铺设道路', bridge: '画桥面，沿两侧铺设构件', fence: '画栅栏，设置围合与开口', styles: '维护源节、尺寸和工程换版', connection: '连接不同高程的实际表面', stairs: '铺设、弯曲和局部覆盖完整阶梯', scatter: '按范围铺放素材并保留人工修改' }
+const taskHints: Record<OutdoorTask, string> = {
+  terrain: '圈出一片地面，选好材质和高度。',
+  region: '圈出用途区、危险区或编辑分区。',
+  path: '拖画或点出路线，再设置道路宽度。',
+  bridge: '画桥面，沿两侧布置桥栏等构件。',
+  fence: '沿绘制路线铺设围栏或管线。',
+  styles: '管理沿路线重复铺设的样式。',
+  connection: '用阶梯或坡道连接两处高差。',
+  stairs: '沿画出的路线铺阶。',
+  scatter: '选择范围和素材，布置成片植被。',
+}
+const createLabels = { terrain: '创建地面', region: '添加区域', path: '铺设道路', stairs: '添加阶梯', scatter: '布置植被' }
 export const surfaceValue = (ref: SurfaceRef) => `${ref.kind}:${ref.id}`
 export function parseSurface(value: string): SurfaceRef {
   const index = value.indexOf(':'), kind = value.slice(0, index), id = value.slice(index + 1)
@@ -58,6 +70,43 @@ export function MaterialSelect({ scene, value, onChange, label = '地形材质',
   return <label>{label}<select aria-label={label} value={value} onChange={event => onChange(event.target.value)}><option value="">无铺装</option>{materials.map(material => <option key={material.id} value={material.id}>{material.name}</option>)}</select></label>
 }
 const fresh = (prefix: string) => `${prefix}-${crypto.randomUUID()}`
+
+const waterPresetNames = { calm: '平静远海', shallow: '清澈浅水', rough: '风浪海面' } as const
+function AddWaterTools({ scene, layerId, disabled, onPreview }: {
+  scene: SceneDocument; layerId: string; disabled: boolean; onPreview: (commands: SceneCommand[], description: string) => void
+}) {
+  const [preset, setPreset] = useState<keyof typeof WATER_PRESETS>('calm')
+  const [error, setError] = useState<string | null>(null)
+  const floor = scene.floors[scene.userLayers[layerId]?.floorId]
+  const addWater = () => {
+    if (!floor) return
+    const terrain = Object.values(scene.terrainAreas).filter(area => area.floorId === floor.id)
+    const canvasGround = terrain.find(area => isFloorSizedCanvasGround(area, floor))
+    const priority = Math.min(0, ...terrain.filter(area => area !== canvasGround).map(area => area.coveragePriority)) - 1
+    if (!rank.safeParse(priority).success || canvasGround && priority <= canvasGround.coveragePriority) {
+      setError('请先提高最底层地形的显示顺序，再添加水域。')
+      return
+    }
+    setError(null)
+    const { x, y, width, height } = floor.boundsMm
+    const id = fresh('ocean')
+    onPreview([
+      { type: 'createTerrainArea', id, floorId: floor.id, layerId, boundaryMm: [{ x, y }, { x: x + width, y }, { x: x + width, y: y + height }, { x, y: y + height }], coveragePriority: priority, groundElevationMm: 0, blocksMovement: true },
+      { type: 'setWaterSurface', id, settings: { ...WATER_PRESETS[preset], seed: id } },
+    ], '铺设海面与浪纹')
+  }
+  return <details className="workspace-detail-disclosure" aria-label="海洋成图">
+    <summary>海面与浪纹</summary>
+    <p className="asset-muted">在本层的陆地下面铺一层海面。</p>
+    <fieldset disabled={disabled || !floor || scene.mapMode !== 'scene'}>
+      <label>海面预设<select aria-label="海面预设" value={preset} onChange={event => setPreset(event.target.value as typeof preset)}>
+        {Object.entries(waterPresetNames).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+      </select></label>
+      <button type="button" className="secondary asset-wide" onClick={addWater}>添加水域</button>
+      {error && <p role="alert" className="asset-form-error">{error}</p>}
+    </fieldset>
+  </details>
+}
 
 type Props = {
   scene: SceneDocument; layerId: string; disabled: boolean; sketch: OutdoorSketch | null
@@ -160,7 +209,7 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
     if (assemblyTool || tool === 'styles') return
     try {
       setError(null)
-      if ((tool === 'path' || connectionTool) && Number(width) <= 0) throw new Error('通路净宽须大于 0，请调整后重新预览。')
+      if ((tool === 'path' || connectionTool) && Number(width) <= 0) throw new Error('请将通路净宽设为大于 0 的数值。')
       const common = { floorId, layerId, visibility }
       let command: OutdoorCommand
       if (tool === 'terrain') {
@@ -261,13 +310,12 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
   const fence = fences.find(boundary => boundary.id === fenceId)
   const parameters = <section className="outdoor-panel workspace-tool-parameters" aria-label={split ? `${taskLabels[tool]}参数` : '室外制作工具'} hidden={split && !detailsActive} inert={split && !detailsActive}>
     <div className="asset-section-heading"><Mountain size={17}/><h2 tabIndex={split ? -1 : undefined}>{split ? taskLabels[tool] : '室外制作'}</h2></div>
-    {split && <p className="asset-muted">目标图层 · {scene.userLayers[layerId]?.name ?? '未选择'}。预览后确认采用。</p>}
-    {tool === 'terrain' && onOceanPreview && <OceanCreateTools scene={scene} layerId={layerId} disabled={disabled} onPreview={onOceanPreview}/>}
+    <p className="asset-muted">{taskHints[tool]}</p>
+    {tool === 'terrain' && onOceanPreview && <AddWaterTools scene={scene} layerId={layerId} disabled={disabled} onPreview={onOceanPreview}/>}
     <fieldset disabled={disabled || !!sketch?.automaticRoad}>
       {!split && <label>制作工具<select aria-label="室外制作工具" value={tool} onChange={event => chooseTask(event.target.value as OutdoorTask)}>{Object.entries(taskLabels).filter(([value]) => value !== 'styles' || onStylePreview).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>}
       {tool === 'styles' && onStylePreview ? <PathStylesPanel key={scene.revision} scene={scene} disabled={disabled} onPublish={onStylePreview} onReplace={onPreview}/>
         : assemblyTool ? <>
-          {tool === 'fence' && <p className="asset-muted">可沿绘制路线铺设围栏、冷却管或其他已保存的沿线样式。</p>}
           {tool === 'fence' && fences.length > 0 && <label>实体围栏<select aria-label="实体围栏" value={fence?.id ?? ''} onChange={event => { onSketch(null); setFenceId(event.target.value) }}>
             <option value="">绘制新围栏或管线</option>{fences.map((entry, index) => {
               const section = entry.fence!.recipe.section
@@ -303,17 +351,16 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
           <SurfaceSelect scene={scene} floorId={floorId} value={toSupport} onChange={setToSupport} label="连接终点表面"/>
           {tool !== 'stairs' && <label>连接类型<select aria-label="高差连接类型" value={connectionKind} onChange={event => setConnectionKind(event.target.value as typeof connectionKind)}><option value="stairs">台阶</option><option value="ramp">坡道</option></select></label>}
         </>}
-        <small>明确选择实际支撑面；道路图片和材质不改变高差或通行。</small>
       </>}
       {tool === 'stairs' && <StaircaseFields value={staircase} onChange={setStaircase} centerlineMm={(() => { try { const route = readConnectionRoute(points, connectionRoute); return route.route?.centerlineMm ?? route.points } catch { return undefined } })()} widthMm={Number(width)}/>}
       {tool === 'scatter' && <>
-        <div className="asset-section-heading"><Sprout size={15}/><h3>保留人工布景</h3></div>
+        <div className="asset-section-heading"><Sprout size={15}/><h3>布景范围与素材</h3></div>
         <label>散布域<select aria-label="散布域" value={domain} onChange={event => setDomain(event.target.value)}><option value="">选择地形、道路或边缘</option>{domains.map(item => <option key={item.value} value={item.value}>{item.name}</option>)}</select></label>
         <label>散布素材<select aria-label="散布素材" value={definition} onChange={event => setDefinition(event.target.value)}><option value="">选择固定素材</option>{Object.values(scene.propDefinitions).filter(item => !item.tags.includes('sceneweave:retained-appearance')).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
         <label>密度 0–1<input aria-label="散布密度" type="number" min="0" max="1" step="0.05" value={density} onChange={event => setDensity(event.target.value)}/></label>
         <NumberInput label="最小间距" ariaLabel="散布最小间距" value={Number(spacing)} displayUnit={scene.units.display} onCommit={value => setSpacing(String(value))}/>
         {domain.startsWith('edgeBand:') && <NumberInput label="边缘带宽" ariaLabel="散布边缘带宽" value={Number(width)} displayUnit={scene.units.display} onCommit={value => setWidth(String(value))}/>}
-        <small>先创建组，再选中组预览生成。完整结果与人工记录随工程保存；一次最多修改256个独立对象，几何和资源另行检查。</small>
+        <small>建好布景组后，选中它即可生成物件。</small>
       </>}
       {tool === 'path' && <>
         {scene.mapMode === 'scene' && onAutomaticRoad && <div className="workspace-form-actions">
@@ -324,7 +371,7 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
         {!excavateRoad && <label className="composition-check"><input type="checkbox" checked={automaticRoadWidth} onChange={event => setAutomaticRoadWidth(event.target.checked)}/>遇到窄地形时允许收窄默认宽度</label>}
         <label className="composition-check"><input type="checkbox" checked={smoothRoad} onChange={event => { setSmoothRoad(event.target.checked); setRoadReview(null) }}/>自动圆滑道路</label>
         {scene.mapMode === 'scene' && <label className="composition-check"><input type="checkbox" checked={excavateRoad} onChange={event => { setExcavateRoad(event.target.checked); setRoadReview(null) }}/>开凿山路</label>}
-        {excavateRoad && <p className="asset-muted">从一个地形平台画到另一个高程的平台。预览同一条路线的路面、补岩与切口。</p>}
+        {excavateRoad && <p className="asset-muted">从一处平台画到另一处，让山路沿坡开凿。</p>}
         <label className="composition-check"><input type="checkbox" checked={roadSteps} onChange={event => setRoadSteps(event.target.checked)}/>铺设台阶</label>
         {roadSteps && <StaircaseFields value={staircase} onChange={setStaircase} centerlineMm={(() => {
           try { return roadSketchShape(outdoorPoints(points, 2), { smooth: smoothRoad, excavate: excavateRoad }).centerlineMm } catch { return undefined }
@@ -337,19 +384,19 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
           </select></label>
           <NumberInput label="单侧边带宽" value={roadShoulder} displayUnit={scene.units.display} onCommit={setRoadShoulder}/>
         </details>}
-        <p className="asset-muted">默认吸附合法门前、道路端点与中心线；按住 Shift 临时自由取点，松开恢复。门前吸附首版仅支持公开、已打开且未上锁的正交外门。</p>
+        <p className="asset-muted">路线会吸附到可通行的门口和道路。按住 Shift 自由取点。</p>
         {!excavateRoad && <details className="outdoor-advanced"><summary>道路通行与绕行建议</summary>
-          <small>检查真实完整带宽、方端帽、转角、墙门与旋转物件占地。绕行保留全部原始经由点，最多共512个搜索节点、128个点；有限搜索失败不表示没有其他路线。检查和建议均不提交工程，也不阻止普通合法草稿。</small>
+          <small>按整条道路的宽度检查通行，或寻找保留原经由点的绕行路线。</small>
           <div className="workspace-form-actions">
-            <button type="button" className="secondary" onClick={() => reviewRoad('check')}>检查完整带宽通行</button>
-            <button type="button" className="secondary" onClick={() => reviewRoad('suggest')}>寻找有限绕行建议</button>
+            <button type="button" className="secondary" onClick={() => reviewRoad('check')}>检查通行</button>
+            <button type="button" className="secondary" onClick={() => reviewRoad('suggest')}>寻找绕行路线</button>
           </div>
           {currentRoadReview && <div role="status" className="asset-muted">
             {currentRoadReview.advice.ok ? <>
-              <p>{currentRoadReview.mode === 'check' ? '当前路线完整带宽可通行。' : '已找到保留全部经由点的有限路线建议。'}长度 {(currentRoadReview.advice.lengthMm / (scene.units.display === 'ft' ? 304.8 : 1000)).toFixed(2)} {scene.units.display}；展开 {currentRoadReview.advice.expandedNodes} 个节点。</p>
-              <p>当前支撑：{roadSettings?.supportRefs.map(ref => name(ref.id)).join('、') || '未选择'}。实际需要：{currentRoadReview.advice.supportRefs.map(ref => name(ref.id)).join('、') || '无'}。{currentRoadReview.advice.supportChanged ? '支撑有变化，使用前请确认；尚未改动草稿或工程。' : '支撑保持。'}</p>
+              <p>{currentRoadReview.mode === 'check' ? '当前宽度可通行。' : '已找到保留全部经由点的路线。'}全长 {(currentRoadReview.advice.lengthMm / (scene.units.display === 'ft' ? 304.8 : 1000)).toFixed(2)} {scene.units.display}。</p>
+              {currentRoadReview.advice.supportChanged && <p>建议路线需要这些地面 · {currentRoadReview.advice.supportRefs.map(ref => name(ref.id)).join('、')}</p>}
               {(currentRoadReview.mode === 'suggest' || currentRoadReview.advice.supportChanged) && <button type="button" className="secondary asset-wide" onClick={useRoadAdvice}>{currentRoadReview.advice.supportChanged ? '使用建议路线并改用所列支撑' : '使用建议路线'}</button>}
-            </> : <><p>本次完整带宽检查或有限搜索未通过，原草稿保持。</p>{currentRoadReview.advice.issues.map((issue, index) => <p key={`${issue.code}:${issue.entityId ?? ''}:${index}`}>{issue.message}{issue.entityId ? `（${name(issue.entityId)}）` : ''}</p>)}</>}
+            </> : <><p>{currentRoadReview.mode === 'check' ? '这条路线在当前宽度下无法通行。' : '这次没找到可通行的绕行路线。'}</p>{currentRoadReview.advice.issues.map((issue, index) => <p key={`${issue.code}:${issue.entityId ?? ''}:${index}`}>{issue.message}{issue.entityId ? `（${name(issue.entityId)}）` : ''}</p>)}</>}
           </div>}
         </details>}
       </>}
@@ -363,7 +410,9 @@ export default function OutdoorToolsPanel({ scene, layerId, disabled, sketch, on
       {tool !== 'scatter' && <>
         <button className="secondary asset-wide" onClick={() => onSketch(sketch?.purpose === sketchPurpose ? null : { kind: tool === 'path' || connectionTool ? 'polyline' : 'polygon', purpose: sketchPurpose as OutdoorSketch['purpose'], points: [], cursor: null })}><PencilRuler size={14}/>{sketch?.purpose === sketchPurpose ? '结束画布取点' : '在画布逐点绘制'}</button>
       </>}
-      <button className="primary asset-wide" onClick={run} disabled={disabled || !layerId}><Route size={14}/>预览室外修改</button>
+      {tool !== 'styles' && <button type="button" className="primary asset-wide" onClick={run} disabled={disabled || !layerId}>
+        <Route size={14}/>{tool === 'connection' ? (connectionKind === 'ramp' ? '铺设坡道' : createLabels.stairs) : createLabels[tool]}
+      </button>}
       </div>
       {tool !== 'scatter' && <>
         <OutdoorCoordinates text={points} onChange={value => { setPoints(value); if (tool === 'terrain') setTerrainOutline('exact'); onSketch(null) }} label={tool === 'path' ? '道路中心线' : connectionTool ? '连接路线节点' : '区域轮廓'} ariaLabel="室外坐标" minimum={minimum} unit={scene.units.display}/>

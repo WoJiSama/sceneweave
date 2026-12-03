@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Boxes, DoorOpen, MousePointer2, PencilRuler, Plus, Ruler, Scissors, X } from 'lucide-react'
+import { Boxes, DoorOpen, MousePointer2, PencilRuler, Plus, Ruler, Scissors, Shield, StickyNote, X } from 'lucide-react'
 import { newId } from './runtime'
 import type { SceneCommand } from '../../shared/commands/commands'
 import type { SceneDocument } from '../../shared/model/scene'
@@ -16,7 +16,7 @@ const AggregateStructurePanel = lazyPanel(() => import('./AggregateStructurePane
 
 export type BuildingTask = 'room' | 'note' | 'mask' | 'aggregate' | 'structure' | 'ruler'
 export type FinishRoom = (intent?: 'finish') => void
-const taskLabels: Record<BuildingTask, string> = { room: '房间参数', note: '文字与线索', mask: '固定玩家遮罩', aggregate: '建筑组', structure: '组合结构', ruler: '量尺' }
+const taskLabels: Record<BuildingTask, string> = { room: '房间参数', note: '文字与线索', mask: '秘密遮罩', aggregate: '建筑组', structure: '组合结构', ruler: '量尺' }
 type Props = {
   scene: SceneDocument; layerId: string; disabled: boolean; sketch: BuildingSketch | null
   onSketch: (sketch: BuildingSketch | null) => void
@@ -80,14 +80,14 @@ export default function BuildingPanel({ scene, layerId, disabled, sketch, onSket
   const measure = endpoints.length === 2 ? rulerDistance(endpoints[0]!, endpoints[1]!) : null
   const parameters = <section className="building-panel workspace-tool-parameters" aria-label={split ? taskLabels[task] : '建筑工具'} hidden={split && !detailsActive} inert={split && !detailsActive}>
     <div className="asset-section-heading"><PencilRuler size={16}/><h2>{split ? taskLabels[task] : '建筑工具'}</h2></div>
-    <p className="asset-muted">{split ? `目标图层 · ${scene.userLayers[layerId]?.name ?? '未选择'}。` : '画房间后，选中墙添加门窗。'}尺寸用{scene.units.display === 'ft' ? '英尺' : '米'}，墙厚用厘米；预览后确认采用。</p>
+    {(!split || task === 'room') && <p className="asset-muted">在画布拖画或直接输入尺寸创建房间，随时可撤销。</p>}
     <form hidden={split && task !== 'room'} inert={split && task !== 'room'} onKeyDown={event => {
       if (event.key === 'Enter' && event.target instanceof HTMLInputElement && !event.nativeEvent.isComposing && event.keyCode !== 229) event.preventDefault()
-    }} onSubmit={event => { event.preventDefault(); previewRoom() }}>
+    }} onSubmit={event => { event.preventDefault(); previewRoom('finish') }}>
       <fieldset className="workspace-form-fields" disabled={disabled || layerLocked}>
         <div className="workspace-form-pair"><label className="building-field">房间名称<input aria-label="房间名称" value={purpose} maxLength={200} onChange={event => setPurpose(event.target.value)}/></label>
         <label className="building-field">形状<select aria-label="房间形状" value={shape} onChange={event => { setShape(event.target.value as typeof shape); onSketch(null) }}><option value="rectangle">矩形</option><option value="orthogonal">正交多边形</option><option value="polygon">多边形 / 斜边</option></select></label></div>
-        {shape === 'orthogonal' && <p className="asset-muted">逐点按水平或垂直方向吸附。闭合时先垂直转离末段，再接回起点；需要时补一个直角拐点，重复或自交则拒绝。虚线包含待补的闭合边。</p>}
+        {shape === 'orthogonal' && <p className="asset-muted">沿水平或垂直方向点出拐角，虚线显示闭合边。</p>}
         {shape === 'rectangle' && <div className="workspace-form-pair">{(['width', 'height'] as const).map((key, index) => <NumberInput displayUnit={scene.units.display} key={key} label={['房间宽度', '房间高度'][index]} value={rect[key]} onCommit={value => { onSketch(null); setRect(current => ({ ...current, [key]: value })) }}/>)}</div>}
         <div className="workspace-form-pair"><NumberInput displayUnit="cm" label="新房间墙厚" value={thickness} onCommit={setThickness}/>
         <label className="building-field">地板材质<select aria-label="新房间地板材质" value={material} onChange={event => setMaterial(event.target.value)}><option value="">基础地板</option>{roomMaterials.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
@@ -95,7 +95,7 @@ export default function BuildingPanel({ scene, layerId, disabled, sketch, onSket
       </fieldset>
       <div className="building-tools"><button type="button" className="secondary" aria-pressed={sketch?.kind !== 'ruler' && !!sketch} disabled={disabled || layerLocked} onClick={() => onSketch({ kind: shape, points: [], cursor: null })}><MousePointer2 size={14}/>在图上画房间</button>{!split && <button type="button" className="secondary" aria-pressed={sketch?.kind === 'ruler'} disabled={disabled} onClick={() => onSketch({ kind: 'ruler', points: [], cursor: null })}><Ruler size={14}/>量尺</button>}</div>
       {sketch && <div className="building-sketch-status" role="status"><span>{sketch.kind === 'ruler' ? '依次点击起点与终点' : sketch.kind === 'rectangle' ? `点击矩形对角 · ${sketch.points.length}/2` : `${sketch.kind === 'orthogonal' ? '水平/垂直锁向 · ' : ''}依次点击顶点 · ${sketch.points.length} 点`}</span><button type="button" aria-label="取消绘图或量尺" onClick={() => onSketch(null)}><X size={14}/></button>{measure && <output aria-label="量尺结果">{formatRulerDistance(measure.distanceMm, scene)}<small>ΔX {measure.dxMm} · ΔY {measure.dyMm} mm</small></output>}</div>}
-      <button className="primary asset-wide" type="submit" disabled={disabled || layerLocked || !!drawingIncomplete}><Plus size={14}/>预览新房间</button>
+      <button className="primary asset-wide" type="submit" disabled={disabled || layerLocked || !!drawingIncomplete}><Plus size={14}/>创建房间</button>
       <details className="building-details workspace-advanced"><summary>{shape === 'rectangle' ? '精确位置' : '精确输入顶点坐标'}</summary><fieldset disabled={disabled || layerLocked}>{shape === 'rectangle' ? <div className="workspace-form-pair">{(['x', 'y'] as const).map((key, index) => <NumberInput displayUnit={scene.units.display} key={key} label={['房间起点 X', '房间起点 Y'][index]} value={rect[key]} onCommit={value => { onSketch(null); setRect(current => ({ ...current, [key]: value })) }}/>)}</div> : <label className="building-field">每行 x,y（mm）<textarea aria-label="房间多边形顶点" rows={5} value={boundary} onChange={event => { onSketch(null); setBoundary(event.target.value) }}/></label>}</fieldset></details>
     </form>
     <div hidden={split && task !== 'aggregate'} inert={split && task !== 'aggregate'}>
@@ -110,10 +110,10 @@ export default function BuildingPanel({ scene, layerId, disabled, sketch, onSket
     </div>
     {layerLocked && <p className="history-limit">当前图层已锁定，请先选择可编辑图层。</p>}
     {!split && <SceneBoundsPanel scene={scene} floorId={floorId} disabled={disabled || layerLocked} onPreview={run}/>}
-    <details className="building-details" hidden={split && task !== 'mask'} inert={split && task !== 'mask'} open={split ? true : undefined}><summary>固定玩家遮罩</summary><p className="asset-muted">遮罩覆盖秘密几何、墙厚与阴影。玩家出图仍会检查覆盖范围。</p><fieldset disabled={disabled || layerLocked}>{(['x', 'y', 'width', 'height'] as const).map((key, index) => <NumberInput displayUnit={scene.units.display} key={key} label={['遮罩 X', '遮罩 Y', '遮罩宽度', '遮罩高度'][index]} value={mask[key]} onCommit={value => setMask(current => ({ ...current, [key]: value }))}/>)}<button className="secondary asset-wide" onClick={() => run([{ type: 'upsertManualMask', id: newId(), floorId, boundsMm: mask, layerId }], '新增固定玩家遮罩')}>预览新增遮罩</button></fieldset></details>
-    <details className="building-details" hidden={split && task !== 'note'} inert={split && task !== 'note'} open={split ? true : undefined}><summary>文字与线索</summary><fieldset disabled={disabled || layerLocked}><label className="building-field">内容<textarea aria-label="新注记内容" value={noteText} onChange={event => setNoteText(event.target.value)} rows={3}/></label><label className="building-field">可见性<select aria-label="新注记可见性" value={noteVisibility} onChange={event => setNoteVisibility(event.target.value as typeof noteVisibility)}><option value="gm">仅主持人</option><option value="public">玩家可见</option></select></label><NumberInput displayUnit={scene.units.display} label="新注记 X" value={notePoint.x} onCommit={x => setNotePoint(p => ({ ...p, x }))}/><NumberInput displayUnit={scene.units.display} label="新注记 Y" value={notePoint.y} onCommit={y => setNotePoint(p => ({ ...p, y }))}/><button className="secondary asset-wide" disabled={!noteText.trim()} onClick={() => run([{ type: 'createNote', id: newId(), floorId, layerId, anchor: { type: 'point', positionMm: notePoint }, kind: 'note', text: noteText, visibility: noteVisibility }], '新增文字注记')}>预览新增注记</button></fieldset></details>
+    <details className="building-details" hidden={split && task !== 'mask'} inert={split && task !== 'mask'} open={split ? true : undefined}><summary>秘密遮罩</summary><p className="asset-muted">先检查玩家视图，确认遮罩盖住秘密区域和阴影。</p><fieldset disabled={disabled || layerLocked}>{(['x', 'y', 'width', 'height'] as const).map((key, index) => <NumberInput displayUnit={scene.units.display} key={key} label={['遮罩 X', '遮罩 Y', '遮罩宽度', '遮罩高度'][index]} value={mask[key]} onCommit={value => setMask(current => ({ ...current, [key]: value }))}/>)}<button type="button" className="secondary asset-wide" onClick={() => run([{ type: 'upsertManualMask', id: newId(), floorId, boundsMm: mask, layerId }], '新增固定玩家遮罩')}>预览并添加秘密遮罩</button></fieldset></details>
+    <details className="building-details" hidden={split && task !== 'note'} inert={split && task !== 'note'} open={split ? true : undefined}><summary>文字与线索</summary><fieldset disabled={disabled || layerLocked}><label className="building-field">内容<textarea aria-label="新注记内容" value={noteText} onChange={event => setNoteText(event.target.value)} rows={3}/></label><label className="building-field">可见性<select aria-label="新注记可见性" value={noteVisibility} onChange={event => setNoteVisibility(event.target.value as typeof noteVisibility)}><option value="gm">仅主持人</option><option value="public">玩家可见</option></select></label><NumberInput displayUnit={scene.units.display} label="新注记 X" value={notePoint.x} onCommit={x => setNotePoint(p => ({ ...p, x }))}/><NumberInput displayUnit={scene.units.display} label="新注记 Y" value={notePoint.y} onCommit={y => setNotePoint(p => ({ ...p, y }))}/><button type="button" className="primary asset-wide" disabled={!noteText.trim()} onClick={() => run([{ type: 'createNote', id: newId(), floorId, layerId, anchor: { type: 'point', positionMm: notePoint }, kind: 'note', text: noteText, visibility: noteVisibility }], '新增文字注记')}>添加注记</button></fieldset></details>
 
-    {split && <section hidden={task !== 'ruler'} inert={task !== 'ruler'} aria-label="量尺参数"><p className="asset-muted">在画布依次点击起点和终点；量尺不写入工程。</p>
+    {split && <section hidden={task !== 'ruler'} inert={task !== 'ruler'} aria-label="量尺参数"><p className="asset-muted">在画布依次点选起点和终点。</p>
       {!sketch && <button type="button" className="secondary asset-wide" disabled={disabled} onClick={() => onSketch({ kind: 'ruler', points: [], cursor: null })}><Ruler size={14}/>开始量尺</button>}
       {sketch?.kind === 'ruler' && <div className="building-sketch-status"><span>{sketch.points.length} / 2 点</span><button type="button" onClick={() => onSketch(null)}>退出量尺</button></div>}
       {measure && <output aria-label="量尺结果">{formatRulerDistance(measure.distanceMm, scene)}<small>ΔX {formatDistanceMm(measure.dxMm, scene.units.display)} · ΔY {formatDistanceMm(measure.dyMm, scene.units.display)}</small></output>}
@@ -134,12 +134,21 @@ export default function BuildingPanel({ scene, layerId, disabled, sketch, onSket
       {onOpenings && <button type="button" disabled={disabled} onClick={onOpenings}>
         <DoorOpen size={17} aria-hidden="true"/><span><strong>放置门窗</strong><small>点选墙面放置</small></span>
       </button>}
-      <h3>编辑结构</h3>
+      <button type="button" aria-pressed={detailsActive && task === 'note'} disabled={disabled} onClick={() => chooseTask('note')}>
+        <StickyNote size={17} aria-hidden="true"/><strong>文字与线索</strong>
+      </button>
+      <button type="button" aria-pressed={detailsActive && task === 'mask'} disabled={disabled} onClick={() => chooseTask('mask')}>
+        <Shield size={17} aria-hidden="true"/><strong>秘密遮罩</strong>
+      </button>
+      <button type="button" aria-pressed={detailsActive && task === 'ruler'} disabled={disabled} onClick={() => chooseTask('ruler')}>
+        <Ruler size={17} aria-hidden="true"/><strong>量尺</strong>
+      </button>
+      <h3>进阶结构</h3>
       <button type="button" aria-pressed={detailsActive && task === 'aggregate'} disabled={disabled} onClick={() => chooseTask('aggregate')}>
         <Boxes size={17} aria-hidden="true"/><span><strong>建筑组</strong><small>整栋创建、移动与旋转</small></span>
       </button>
       <button type="button" aria-pressed={detailsActive && task === 'structure'} disabled={disabled} onClick={() => chooseTask('structure')}>
-        <Scissors size={17} aria-hidden="true"/><span><strong>拆分与组合结构</strong><small>保留原有成员与依赖</small></span>
+        <Scissors size={17} aria-hidden="true"/><span><strong>组合结构</strong><small>拆分或组合构件</small></span>
       </button>
     </div>
     <div className="workspace-task-related">

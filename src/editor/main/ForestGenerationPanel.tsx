@@ -66,54 +66,59 @@ export default function ForestGenerationPanel({ busy, disabled, error, candidate
   const cancelAction = <button className="secondary asset-wide" disabled={disabled} onClick={onCancel}>取消森林与营地</button>
   return <section className="terrain-generation-panel forest-generation-panel" aria-label="森林与营地生成">
     <h2>森林与营地</h2>
-    <p>先留出活动空地与入口路线，再在真实地面上布置树木、灌木和草簇。</p>
-    <details className="workspace-detail-disclosure workspace-generation-help"><summary>生成与后续编辑说明</summary><p className="asset-muted">树群和林下草灌按各片区的空间布置。树下有苔地，开阔处有深浅草甸和细砾，裸土沿路肩过渡到活动空地。覆盖目标会按可用空间和生成容量折算。候选详情列出实际数量和缺项，路线按完整净宽校验。</p></details>
     {dirty && !busy && !candidate && !error && <p className="terrain-generation-notice" role="status">参数已修改，请预览当前设置。当前工程尚未改变。</p>}
     <form onSubmit={event => { event.preventDefault(); if (valid && !locked) void onGenerate({ title: cleanTitle, widthMm, heightMm, seed: cleanSeed, clearings: clearings.map(row => ({ ...row, boundsMm: { ...row.boundsMm } })), entranceSide, routeWidthMm, treeCoveragePpm, shrubCoveragePpm, grassCoveragePpm, woodlandDistribution }) }}>
-      <fieldset disabled={locked}>
-        <legend>地图与活动空间</legend>
-        {!canvasSize && <>
-        <label>工程名称<input aria-label="森林工程名称" value={title} maxLength={120} onChange={event => change(() => setTitle(event.target.value))}/></label>
-        <div className="forest-field-pair">
-          <label>地图宽（米）<input aria-label="森林地图宽米" type="number" min="1" max="200" step="0.1" value={widthMm / 1000} onChange={event => change(() => setWidthMm(mm(event.target.value)))}/></label>
-          <label>地图高（米）<input aria-label="森林地图高米" type="number" min="1" max="200" step="0.1" value={heightMm / 1000} onChange={event => change(() => setHeightMm(mm(event.target.value)))}/></label>
+      <fieldset className="generation-form-fields" disabled={locked}>
+        <div className="generation-creative-fields">
+          <label>植被分布<select aria-label="森林植被分布" value={woodlandDistribution} onChange={event => change(() => setWoodlandDistribution(event.target.value as NonNullable<ForestGenerationUiRequest['woodlandDistribution']>))}><option value="auto">自动适配林地</option><option value="uniform">均匀散布</option><option value="copses">疏密林地</option></select></label>
+          <label>入口方向<select aria-label="森林入口方向" value={entranceSide} onChange={event => change(() => setEntranceSide(event.target.value as ForestGenerationUiRequest['entranceSide']))}><option value="west">西侧</option><option value="east">东侧</option><option value="north">北侧</option><option value="south">南侧</option></select></label>
         </div>
-        </>}
-        <label>生成种子<input aria-label="森林生成种子" value={seed} maxLength={128} onChange={event => change(() => setSeed(event.target.value))}/></label>
-        <h3>活动空地 · {clearings.length}</h3>
-        <p className="asset-muted">位置从地图左上角起算。空地须完整留在地图内，树木与草灌会避让空地和路线。</p>
-        {clearings.map((clearing, index) => <fieldset className="forest-clearing" key={clearing.id}>
-          <legend>空地 {index + 1}</legend>
-          <div className="forest-field-pair">
-            <label>横向位置（米）<input aria-label={`空地${index + 1}横向位置米`} type="number" min="0" step="0.001" value={clearing.boundsMm.x / 1000} onChange={event => updateClearing(clearing.id, { x: mm(event.target.value) })}/></label>
-            <label>纵向位置（米）<input aria-label={`空地${index + 1}纵向位置米`} type="number" min="0" step="0.001" value={clearing.boundsMm.y / 1000} onChange={event => updateClearing(clearing.id, { y: mm(event.target.value) })}/></label>
-          </div>
-          <div className="forest-field-pair">
-            <label>空地宽（米）<input aria-label={`空地${index + 1}宽米`} type="number" min="0.001" step="0.001" value={clearing.boundsMm.width / 1000} onChange={event => updateClearing(clearing.id, { width: mm(event.target.value) })}/></label>
-            <label>空地高（米）<input aria-label={`空地${index + 1}高米`} type="number" min="0.001" step="0.001" value={clearing.boundsMm.height / 1000} onChange={event => updateClearing(clearing.id, { height: mm(event.target.value) })}/></label>
-          </div>
-          <button className="secondary" type="button" disabled={clearings.length <= 1} onClick={() => change(() => setClearings(clearings.filter(row => row.id !== clearing.id)))}>移除空地 {index + 1}</button>
-        </fieldset>)}
-        <button className="secondary asset-wide" type="button" disabled={clearings.length >= 4} onClick={() => change(() => {
-          const sequence = nextClearing.current++, id = `clearing-${sequence}`, width = Math.min(4000, widthMm), height = Math.min(4000, heightMm)
-          const x = sequence % 2 ? Math.max(0, widthMm - width - 1000) : Math.min(1000, Math.max(0, widthMm - width))
-          const y = sequence > 3 ? Math.max(0, heightMm - height - 1000) : Math.min(1000, Math.max(0, heightMm - height))
-          setClearings([...clearings, { id, boundsMm: { x, y, width, height } }])
-        })}>增加活动空地</button>
-        <h3>入口与路线</h3>
-        <label>入口方向<select aria-label="森林入口方向" value={entranceSide} onChange={event => change(() => setEntranceSide(event.target.value as ForestGenerationUiRequest['entranceSide']))}><option value="west">西侧</option><option value="east">东侧</option><option value="north">北侧</option><option value="south">南侧</option></select></label>
-        <label>路线净宽（米）<input aria-label="森林路线净宽米" type="number" min="0.1" max="10" step="0.1" value={routeWidthMm / 1000} onChange={event => change(() => setRouteWidthMm(mm(event.target.value)))}/></label>
-        <h3>植被覆盖目标</h3>
-        <label>植被分布<select aria-label="森林植被分布" value={woodlandDistribution} onChange={event => change(() => setWoodlandDistribution(event.target.value as NonNullable<ForestGenerationUiRequest['woodlandDistribution']>))}><option value="auto">自动适配林地</option><option value="uniform">均匀散布</option><option value="copses">疏密林地</option></select></label>
-        {woodlandDistribution === 'copses' && <p className="asset-muted">在不规则林斑里集中树群和林下灌草，保留片区之间的开阔地。实际数量以候选为准。</p>}
-        <label>树木（%）<input aria-label="森林树木覆盖百分比" type="number" min="0" max="100" step="0.1" value={treeCoveragePpm / 10000} onChange={event => change(() => setTreeCoveragePpm(ppm(event.target.value)))}/></label>
-        <div className="forest-field-pair">
-          <label>灌木（%）<input aria-label="森林灌木覆盖百分比" type="number" min="0" max="100" step="0.1" value={shrubCoveragePpm / 10000} onChange={event => change(() => setShrubCoveragePpm(ppm(event.target.value)))}/></label>
-          <label>草簇（%）<input aria-label="森林草簇覆盖百分比" type="number" min="0" max="100" step="0.1" value={grassCoveragePpm / 10000} onChange={event => change(() => setGrassCoveragePpm(ppm(event.target.value)))}/></label>
-        </div>
-        <p className="asset-muted">候选数量按素材尺寸、可用片区和本次生成容量换算。实际布置受支撑、占地与净空影响。</p>
         {!candidate && validationReason && <p id={validationId} className="asset-form-error" role="status">{validationReason}</p>}
-        <button className="primary asset-wide" type="submit" disabled={!valid} aria-describedby={!candidate && validationReason ? validationId : undefined}>{busy ? '正在准备森林与营地…' : '预览森林与营地'}</button>
+        <button className="primary asset-wide generation-preview-button" type="submit" disabled={!valid} aria-describedby={!candidate && validationReason ? validationId : undefined}>{busy ? '正在生成森林与营地…' : '预览森林与营地'}</button>
+        <details className="workspace-advanced generation-advanced">
+          <summary>高级与精细参数</summary>
+          <div className="generation-advanced-fields">
+            <p className="asset-muted">树群和林下草灌按各片区的空间布置。树下有苔地，开阔处有深浅草甸和细砾，裸土沿路肩过渡到活动空地。覆盖目标会按可用空间和生成容量折算。候选详情列出实际数量和缺项，路线按完整净宽校验。</p>
+            {!canvasSize && <>
+              <label>工程名称<input aria-label="森林工程名称" value={title} maxLength={120} onChange={event => change(() => setTitle(event.target.value))}/></label>
+              <div className="forest-field-pair">
+                <label>地图宽（米）<input aria-label="森林地图宽米" type="number" min="1" max="200" step="0.1" value={widthMm / 1000} onChange={event => change(() => setWidthMm(mm(event.target.value)))}/></label>
+                <label>地图高（米）<input aria-label="森林地图高米" type="number" min="1" max="200" step="0.1" value={heightMm / 1000} onChange={event => change(() => setHeightMm(mm(event.target.value)))}/></label>
+              </div>
+            </>}
+            <label>生成种子<input aria-label="森林生成种子" value={seed} maxLength={128} onChange={event => change(() => setSeed(event.target.value))}/></label>
+            <h3>活动空地 · {clearings.length}</h3>
+            <p className="asset-muted">位置从地图左上角起算。空地须完整留在地图内，树木与草灌会避让空地和路线。</p>
+            {clearings.map((clearing, index) => <fieldset className="forest-clearing" key={clearing.id}>
+              <legend>空地 {index + 1}</legend>
+              <div className="forest-field-pair">
+                <label>横向位置（米）<input aria-label={`空地${index + 1}横向位置米`} type="number" min="0" step="0.001" value={clearing.boundsMm.x / 1000} onChange={event => updateClearing(clearing.id, { x: mm(event.target.value) })}/></label>
+                <label>纵向位置（米）<input aria-label={`空地${index + 1}纵向位置米`} type="number" min="0" step="0.001" value={clearing.boundsMm.y / 1000} onChange={event => updateClearing(clearing.id, { y: mm(event.target.value) })}/></label>
+              </div>
+              <div className="forest-field-pair">
+                <label>空地宽（米）<input aria-label={`空地${index + 1}宽米`} type="number" min="0.001" step="0.001" value={clearing.boundsMm.width / 1000} onChange={event => updateClearing(clearing.id, { width: mm(event.target.value) })}/></label>
+                <label>空地高（米）<input aria-label={`空地${index + 1}高米`} type="number" min="0.001" step="0.001" value={clearing.boundsMm.height / 1000} onChange={event => updateClearing(clearing.id, { height: mm(event.target.value) })}/></label>
+              </div>
+              <button className="secondary" type="button" disabled={clearings.length <= 1} onClick={() => change(() => setClearings(clearings.filter(row => row.id !== clearing.id)))}>移除空地 {index + 1}</button>
+            </fieldset>)}
+            <button className="secondary asset-wide" type="button" disabled={clearings.length >= 4} onClick={() => change(() => {
+              const sequence = nextClearing.current++, id = `clearing-${sequence}`, width = Math.min(4000, widthMm), height = Math.min(4000, heightMm)
+              const x = sequence % 2 ? Math.max(0, widthMm - width - 1000) : Math.min(1000, Math.max(0, widthMm - width))
+              const y = sequence > 3 ? Math.max(0, heightMm - height - 1000) : Math.min(1000, Math.max(0, heightMm - height))
+              setClearings([...clearings, { id, boundsMm: { x, y, width, height } }])
+            })}>增加活动空地</button>
+            <h3>入口与路线</h3>
+            <label>路线净宽（米）<input aria-label="森林路线净宽米" type="number" min="0.1" max="10" step="0.1" value={routeWidthMm / 1000} onChange={event => change(() => setRouteWidthMm(mm(event.target.value)))}/></label>
+            <h3>植被覆盖目标</h3>
+            {woodlandDistribution === 'copses' && <p className="asset-muted">在不规则林斑里集中树群和林下灌草，保留片区之间的开阔地。实际数量以候选为准。</p>}
+            <label>树木（%）<input aria-label="森林树木覆盖百分比" type="number" min="0" max="100" step="0.1" value={treeCoveragePpm / 10000} onChange={event => change(() => setTreeCoveragePpm(ppm(event.target.value)))}/></label>
+            <div className="forest-field-pair">
+              <label>灌木（%）<input aria-label="森林灌木覆盖百分比" type="number" min="0" max="100" step="0.1" value={shrubCoveragePpm / 10000} onChange={event => change(() => setShrubCoveragePpm(ppm(event.target.value)))}/></label>
+              <label>草簇（%）<input aria-label="森林草簇覆盖百分比" type="number" min="0" max="100" step="0.1" value={grassCoveragePpm / 10000} onChange={event => change(() => setGrassCoveragePpm(ppm(event.target.value)))}/></label>
+            </div>
+            <p className="asset-muted">候选数量按素材尺寸、可用片区和本次生成容量换算。实际布置受支撑、占地与净空影响。</p>
+          </div>
+        </details>
       </fieldset>
     </form>
     {!candidate && feedback}

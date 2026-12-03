@@ -51,26 +51,96 @@
   overflow-wrap: anywhere;
 }
 
+.workspace-unified .asset-header-actions > :is(.workspace-file-menu, .workspace-export-menu) > .workspace-file-surface {
+  gap: 4px;
+  background: #fdfcf7;
+}
+
+.workspace-unified .asset-header-actions .workspace-file-surface .workspace-file-item {
+  width: 100%;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #355441;
+}
+
+.workspace-unified .asset-header-actions .workspace-file-item:not(:disabled):hover {
+  background: #edf2e6;
+  border-color: #d7e2ce;
+}
+
+.workspace-file-item svg { flex: none; }
+
+.workspace-file-more,
+.workspace-export-utilities {
+  margin-top: 3px;
+  padding-top: 6px;
+  border-top: 1px solid #dce4d5;
+}
+
+.workspace-file-more > summary {
+  display: flex;
+  min-height: 36px;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  list-style: none;
+  color: #51684e;
+  cursor: pointer;
+}
+
+.workspace-file-more > summary:hover { background: #edf2e6; }
+.workspace-file-more[open] > summary svg { transform: rotate(180deg); }
+
+.workspace-unified .workspace-file-surface .workspace-file-note {
+  padding: 4px 9px 0;
+}
+
+.workspace-unified .workspace-file-surface .workspace-file-reason {
+  padding: 4px 9px;
+  color: #735339;
+}
+
+.workspace-export-image-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.workspace-export-image-options label {
+  display: grid;
+  gap: 4px;
+}
+
 .workspace-file-choice {
   display: grid;
   gap: 2px;
 }
 
-.workspace-unified .workspace-file-surface .workspace-file-choice > p {
-  padding: 2px 4px 3px;
+.workspace-unified .asset-header-actions .workspace-file-choice > button {
+  justify-content: center;
+  text-align: center;
 }
 
-.workspace-file-secondary-actions {
+.workspace-unified .workspace-file-surface .workspace-file-choice > p {
+  padding: 2px 4px;
+  text-align: center;
+}
+
+.workspace-export-utilities {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
-  border-top: 1px solid #dce4d5;
-  margin-top: 2px;
-  padding-top: 9px;
 }
 
-.workspace-file-secondary-actions > p {
-  grid-column: 1 / -1;
+.workspace-unified .asset-header-actions .workspace-export-utilities > button {
+  justify-content: center;
+  padding: 6px;
+  text-align: center;
 }
 
 .workspace-help .workspace-file-surface dl > div {
@@ -132,6 +202,3 @@
     overflow-wrap: anywhere;
   }
 }
-.workspace-export-image-options { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
-.workspace-export-image-options label { display: inline-flex; align-items: center; gap: .35rem; }
-.workspace-export-image-options select { min-height: 28px; }

@@ -304,63 +304,71 @@ export default function ExplorationGenerationPanel({ active, disabled, onAdopt }
   const selectedStyle = request.operations.findLast(row => row.kind === 'art-style')?.style ?? request.recipe.style ?? 'original'
   const dimensions = mapDimensions(request)
   return <section aria-label="探索场景生成" className="exploration-generation">
-    <div className="exploration-actions">
-      {!brief && <button type="button" className="secondary" disabled={busy || disabled} onClick={() => selectRequest(briefSample('sewer'))}>按题材规划</button>}
-      <button type="button" className="secondary" disabled={busy || disabled} onClick={() => selectRequest(blank())}>从空白开始</button>
-      {manual && <>
-        <button type="button" className="secondary" disabled={busy || disabled} onClick={() => selectRequest(sample('sewer'))}>下水道示例</button>
-        <button type="button" className="secondary" disabled={busy || disabled} onClick={() => selectRequest(sample('mine'))}>矿井示例</button>
-      </>}
-      <button type="button" className="secondary" disabled={busy || disabled} onClick={() => selected.current?.click()}>导入配方</button>
-      <input ref={selected} hidden type="file" accept=".json,application/json" onChange={event => { void load(event.target.files?.[0]); event.target.value = '' }}/>
-    </div>
-    <fieldset disabled={busy || disabled}>
-      <div className="exploration-fields">
+    <fieldset className="generation-form-fields" disabled={busy || disabled}>
+      <div className="generation-creative-fields exploration-fields">
         {brief && <Select label="题材" value={brief.setting} choices={explorationSettings} onChange={setting => setting && chooseSetting(setting)}/>}
-        <label>地图名称<input value={request.title} onChange={event => setRequest({ ...request, title: event.target.value })}/></label>
-        <Meters label="地图宽（米）" value={request.widthMm} placeholder={brief && String(dimensions.widthMm / 1000)} onChange={widthMm => setRequest({ ...request, widthMm: brief ? widthMm : widthMm ?? 0 })}/>
-        <Meters label="地图高（米）" value={request.heightMm} placeholder={brief && String(dimensions.heightMm / 1000)} onChange={heightMm => setRequest({ ...request, heightMm: brief ? heightMm : heightMm ?? 0 })}/>
-        <Select label="画法" value={request.recipe.finish} choices={explorationFinishes} onChange={finish => finish && (brief ? editBrief({ finish }) : edit({ finish }))}/>
-        <Select label="氛围" value={request.recipe.mood} choices={explorationMoods} onChange={mood => mood && (brief ? editBrief({ mood }) : edit({ mood }))}/>
+        {manual && <Select label="氛围" value={manual.mood} choices={explorationMoods} onChange={mood => mood && edit({ mood })}/>}
         <Select label="成图画风" value={selectedStyle} choices={explorationArtStyles} onChange={style => style && chooseStyle(style)}/>
       </div>
-      {brief && <>
-        <div className="exploration-actions">
-          <label className="building-check"><input type="checkbox" checked={brief.alternateRoute} onChange={event => editBrief({ alternateRoute: event.target.checked })}/>安排备用路线</label>
-          <label className="building-check"><input type="checkbox" checked={brief.keyedShortcut} onChange={event => editBrief({ keyedShortcut: event.target.checked })}/>安排钥匙与栅门</label>
-          <label className="building-check"><input type="checkbox" checked={brief.secretRoom} onChange={event => editBrief({ secretRoom: event.target.checked })}/>安排秘密空间</label>
-        </div>
-        {plan && <DesignPlan recipe={plan.recipe} onEdit={() => selectRequest(plan.request)}/>}
-      </>}
-      {manual && <>
-        <DesignPlan recipe={manual}/>
-        <h3>空间</h3>
-        <p className="asset-muted">位置从画布左上角量起。先放入口和主要空间，再指定如何通行。</p>
-        {manual.spaces.map(row => <SpaceFields key={row.id} row={row} change={value => edit({ spaces: manual.spaces.map(old => old.id === row.id ? value : old) })}
-          remove={() => edit({ spaces: manual.spaces.filter(old => old.id !== row.id), passages: manual.passages.filter(link => link.from !== row.id && link.to !== row.id) })}/>)}
-        <button type="button" className="secondary" disabled={manual.spaces.length >= EXPLORATION_LIMITS.spaces} onClick={addSpace}>添加空间</button>
-        <h3>通路</h3>
-        {manual.passages.map(row => <PassageFields key={row.id} row={row} spaces={manual.spaces} change={value => edit({ passages: manual.passages.map(old => old.id === row.id ? value : old) })}
-          remove={() => edit({ passages: manual.passages.filter(old => old.id !== row.id) })}/>)}
-        <button type="button" className="secondary" disabled={manual.spaces.length < 2 || manual.passages.length >= EXPLORATION_LIMITS.passages} onClick={() => {
-          const [from, to] = manual.spaces, id = nextId('link', manual.passages)
-          edit({ passages: [...manual.passages, { id, from: from.id, to: to.id, kind: 'corridor', condition: 'open', deck: 'stone', via: [] }] })
-        }}>添加通路</button>
-        <h3>水道</h3>
-        {manual.channels.map(row => <ChannelFields key={row.id} row={row} change={value => edit({ channels: manual.channels.map(old => old.id === row.id ? value : old) })}
-          remove={() => edit({ channels: manual.channels.filter(old => old.id !== row.id) })}/>)}
-        <button type="button" className="secondary" disabled={manual.channels.length >= EXPLORATION_LIMITS.channels} onClick={() => edit({ channels: [...manual.channels, {
-          id: nextId('channel', manual.channels), points: [{ x: Math.round(dimensions.widthMm / 2), y: 400 }, { x: Math.round(dimensions.widthMm / 2), y: dimensions.heightMm - 400 }],
-          widthMm: 2000, dropMm: 1100,
-        }] })}>添加水道</button>
-      </>}
-      {(request.operations.some(row => row.kind !== 'art-style') || request.checks.length + request.heightChecks.length > 0) && <p className="asset-muted">已保留导入配方的坐标操作与附加检查。移动空间后请复核这些固定坐标。</p>}
     </fieldset>
     {error && <p className="asset-error" role="alert">{error}</p>}
     <div className="exploration-actions">
-      <button type="button" className="primary" disabled={disabled || busy || manual?.spaces.length === 0} onClick={() => void preview()}>{busy ? '正在生成…' : '生成探索预览'}</button>
+      <button type="button" className="primary generation-preview-button" disabled={disabled || busy || manual?.spaces.length === 0} onClick={() => void preview()}>{busy ? '正在生成…' : '生成探索预览'}</button>
       {busy && <button type="button" className="secondary" onClick={() => operation.current?.abort()}>取消生成</button>}
     </div>
+    <details className="workspace-advanced generation-advanced">
+      <summary>高级与精细参数</summary>
+      <fieldset className="generation-advanced-fields generation-form-fields" disabled={busy || disabled}>
+        <div className="exploration-actions">
+          {!brief && <button type="button" className="secondary" disabled={busy || disabled} onClick={() => selectRequest(briefSample('sewer'))}>按题材规划</button>}
+          <button type="button" className="secondary" disabled={busy || disabled} onClick={() => selectRequest(blank())}>从空白开始</button>
+          {manual && <>
+            <button type="button" className="secondary" disabled={busy || disabled} onClick={() => selectRequest(sample('sewer'))}>下水道示例</button>
+            <button type="button" className="secondary" disabled={busy || disabled} onClick={() => selectRequest(sample('mine'))}>矿井示例</button>
+          </>}
+          <button type="button" className="secondary" disabled={busy || disabled} onClick={() => selected.current?.click()}>导入配方</button>
+          <input ref={selected} hidden type="file" accept=".json,application/json" onChange={event => { void load(event.target.files?.[0]); event.target.value = '' }}/>
+        </div>
+        <div className="exploration-fields">
+          <label>地图名称<input value={request.title} onChange={event => setRequest({ ...request, title: event.target.value })}/></label>
+          <Meters label="地图宽（米）" value={request.widthMm} placeholder={brief && String(dimensions.widthMm / 1000)} onChange={widthMm => setRequest({ ...request, widthMm: brief ? widthMm : widthMm ?? 0 })}/>
+          <Meters label="地图高（米）" value={request.heightMm} placeholder={brief && String(dimensions.heightMm / 1000)} onChange={heightMm => setRequest({ ...request, heightMm: brief ? heightMm : heightMm ?? 0 })}/>
+          <Select label="画法" value={request.recipe.finish} choices={explorationFinishes} onChange={finish => finish && (brief ? editBrief({ finish }) : edit({ finish }))}/>
+          {brief && <Select label="氛围" value={brief.mood} choices={explorationMoods} onChange={mood => mood && editBrief({ mood })}/>}
+        </div>
+        {brief && <>
+          <div className="exploration-actions">
+            <label className="building-check"><input type="checkbox" checked={brief.alternateRoute} onChange={event => editBrief({ alternateRoute: event.target.checked })}/>安排备用路线</label>
+            <label className="building-check"><input type="checkbox" checked={brief.keyedShortcut} onChange={event => editBrief({ keyedShortcut: event.target.checked })}/>安排钥匙与栅门</label>
+            <label className="building-check"><input type="checkbox" checked={brief.secretRoom} onChange={event => editBrief({ secretRoom: event.target.checked })}/>安排秘密空间</label>
+          </div>
+          {plan && <DesignPlan recipe={plan.recipe} onEdit={() => selectRequest(plan.request)}/>}
+        </>}
+        {manual && <>
+          <DesignPlan recipe={manual}/>
+          <h3>空间</h3>
+          <p className="asset-muted">位置从画布左上角量起。先放入口和主要空间，再指定如何通行。</p>
+          {manual.spaces.map(row => <SpaceFields key={row.id} row={row} change={value => edit({ spaces: manual.spaces.map(old => old.id === row.id ? value : old) })}
+            remove={() => edit({ spaces: manual.spaces.filter(old => old.id !== row.id), passages: manual.passages.filter(link => link.from !== row.id && link.to !== row.id) })}/>)}
+          <button type="button" className="secondary" disabled={manual.spaces.length >= EXPLORATION_LIMITS.spaces} onClick={addSpace}>添加空间</button>
+          <h3>通路</h3>
+          {manual.passages.map(row => <PassageFields key={row.id} row={row} spaces={manual.spaces} change={value => edit({ passages: manual.passages.map(old => old.id === row.id ? value : old) })}
+            remove={() => edit({ passages: manual.passages.filter(old => old.id !== row.id) })}/>)}
+          <button type="button" className="secondary" disabled={manual.spaces.length < 2 || manual.passages.length >= EXPLORATION_LIMITS.passages} onClick={() => {
+            const [from, to] = manual.spaces, id = nextId('link', manual.passages)
+            edit({ passages: [...manual.passages, { id, from: from.id, to: to.id, kind: 'corridor', condition: 'open', deck: 'stone', via: [] }] })
+          }}>添加通路</button>
+          <h3>水道</h3>
+          {manual.channels.map(row => <ChannelFields key={row.id} row={row} change={value => edit({ channels: manual.channels.map(old => old.id === row.id ? value : old) })}
+            remove={() => edit({ channels: manual.channels.filter(old => old.id !== row.id) })}/>)}
+          <button type="button" className="secondary" disabled={manual.channels.length >= EXPLORATION_LIMITS.channels} onClick={() => edit({ channels: [...manual.channels, {
+            id: nextId('channel', manual.channels), points: [{ x: Math.round(dimensions.widthMm / 2), y: 400 }, { x: Math.round(dimensions.widthMm / 2), y: dimensions.heightMm - 400 }],
+            widthMm: 2000, dropMm: 1100,
+          }] })}>添加水道</button>
+        </>}
+        {(request.operations.some(row => row.kind !== 'art-style') || request.checks.length + request.heightChecks.length > 0) && <p className="asset-muted">已保留导入配方的坐标操作与附加检查。移动空间后请复核这些固定坐标。</p>}
+      </fieldset>
+    </details>
     {candidate && review && <section aria-label="探索预览" className="exploration-preview">
       <div className="exploration-actions">
         <button type="button" className="secondary" aria-pressed={audience === 'player'} onClick={() => setAudience('player')}>玩家图</button>

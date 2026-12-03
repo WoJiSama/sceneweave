@@ -39,8 +39,6 @@ const panels = ['resources', 'inspector'] as const
 const panelLabels: Record<Panel, string> = { resources: '内容面板', inspector: '当前详情' }
 const collapsedKeys = { resources: 'resourcesCollapsed', inspector: 'inspectorCollapsed' } as const
 const COMPACT_WORKSPACE_WIDTH = 760
-const mapOptionsToolbar = '.asset-viewport-toolbar'
-const mapOptionsControls = `${mapOptionsToolbar} :is(button, input, select):enabled`
 
 export default function WorkspaceLayout({ active, resources, inspector, modules, activeModule, onModuleChange,
   inspectorTitle, inspectorSummary, inspectorViewKey, sessionKey, panelRequest, tools, emptyFloorActions, layoutControlsTarget, footer, children }: WorkspaceLayoutProps) {
@@ -49,7 +47,6 @@ export default function WorkspaceLayout({ active, resources, inspector, modules,
   const [persistent, setPersistent] = useState(true)
   const [hostWidth, setHostWidth] = useState(() => typeof window === 'undefined' ? 1280 : window.innerWidth)
   const [drawer, setDrawer] = useState<Panel | null>(null)
-  const [mapOptionsOpen, setMapOptionsOpen] = useState(false)
   const [resizing, setResizing] = useState<ResizeSide | null>(null)
   const host = useRef<HTMLDivElement>(null)
   const resourcePanel = useRef<HTMLElement>(null)
@@ -58,8 +55,6 @@ export default function WorkspaceLayout({ active, resources, inspector, modules,
   const inspectorBody = useRef<HTMLDivElement>(null)
   const moduleNavigation = useRef<HTMLElement>(null)
   const layoutSettings = useRef<HTMLDetailsElement>(null)
-  const mapOptionsTrigger = useRef<HTMLButtonElement>(null)
-  const restoreMapOptionsFocus = useRef(false)
   const focusedLayoutControl = useRef<Panel | 'settings' | null>(null)
   const triggers = useRef<Partial<Record<Panel, HTMLButtonElement | null>>>({})
   const closeButtons = useRef<Partial<Record<Panel, HTMLButtonElement | null>>>({})
@@ -101,12 +96,6 @@ export default function WorkspaceLayout({ active, resources, inspector, modules,
       const width = Math.round(element.getBoundingClientRect().width)
       // Home keeps this mounted with display:none. Its zero must not erase a useful layout.
       if (width <= 0) return
-      const nextCompact = width <= COMPACT_WORKSPACE_WIDTH
-      if (element.dataset.compact !== String(nextCompact)) {
-        const focused = document.activeElement
-        restoreMapOptionsFocus.current = !nextCompact && focused === mapOptionsTrigger.current
-        setMapOptionsOpen(nextCompact && !!focused?.closest(mapOptionsToolbar))
-      }
       setHostWidth(width)
     }
     measure()
@@ -118,25 +107,8 @@ export default function WorkspaceLayout({ active, resources, inspector, modules,
 
   useEffect(() => {
     if (!active || !narrow) setDrawer(null)
-    if (!active) {
-      pendingPanelFocus.current = null
-      setMapOptionsOpen(false)
-    }
+    if (!active) pendingPanelFocus.current = null
   }, [active, narrow])
-  useLayoutEffect(() => {
-    if (!active) return
-    if (compact && mapOptionsOpen && !document.activeElement?.closest(mapOptionsToolbar)) {
-      const firstOption = host.current?.querySelector<HTMLElement>(mapOptionsControls) ?? mapOptionsTrigger.current
-      firstOption?.focus()
-    }
-    if (!compact && restoreMapOptionsFocus.current) {
-      restoreMapOptionsFocus.current = false
-      const firstControl = host.current?.querySelector<HTMLElement>(mapOptionsControls)
-        ?? host.current?.querySelector<HTMLButtonElement>('.workspace-canvas-tools button:enabled:not([hidden])')
-        ?? triggers.current.resources
-      firstControl?.focus()
-    }
-  }, [active, compact, mapOptionsOpen])
 
   useLayoutEffect(() => { moduleScroll.current.clear() }, [sessionKey])
   useLayoutEffect(() => {
@@ -183,7 +155,6 @@ export default function WorkspaceLayout({ active, resources, inspector, modules,
   const openPanel = (panel: Panel, focus = narrow) => {
     pendingPanelFocus.current = focus ? panel : null
     if (narrow) {
-      setMapOptionsOpen(false)
       const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
       const outsidePanel = opener && opener !== document.body && !panelRef(panel).current?.contains(opener)
       if (currentDrawer.current !== panel || outsidePanel) drawerReturnFocus.current = opener
@@ -221,33 +192,6 @@ export default function WorkspaceLayout({ active, resources, inspector, modules,
     if (!layoutSettings.current) return
     layoutSettings.current.open = false
     layoutSettings.current.querySelector('summary')?.focus()
-  }
-
-  const isMapOptionsTarget = (target: EventTarget | null) => target instanceof Element &&
-    (target === mapOptionsTrigger.current || !!target.closest(mapOptionsToolbar))
-
-  const closeMapOptions = () => {
-    mapOptionsTrigger.current?.focus({ preventScroll: true })
-    setMapOptionsOpen(false)
-  }
-
-  const toggleMapOptions = () => {
-    if (mapOptionsOpen) closeMapOptions()
-    else {
-      if (drawer) closeDrawer(false)
-      setMapOptionsOpen(true)
-    }
-  }
-
-  const mapOptionsKey = (event: KeyboardEvent<HTMLElement>) => {
-    if (!active || !compact || !mapOptionsOpen || !isMapOptionsTarget(event.target) || event.defaultPrevented ||
-      event.key !== 'Escape' || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
-    event.stopPropagation()
-    // Let the native grid picker handle Escape while it is open.
-    if (event.target instanceof HTMLSelectElement &&
-      (!CSS.supports('selector(:open)') || event.target.matches(':open'))) return
-    event.preventDefault()
-    closeMapOptions()
   }
 
   const drawerKey = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -446,7 +390,7 @@ export default function WorkspaceLayout({ active, resources, inspector, modules,
     <div ref={inspectorBody} id={`${layoutId}-inspector-content`} className="workspace-panel-body" hidden={!narrow && !inspectorVisible} inert={!inspectorVisible}>{inspector}</div>
   </section>
   return <div className="workspace-layout" ref={host} style={style} data-testid="workspace-layout" data-narrow={narrow}
-    data-compact={compact} data-map-options-open={compact && mapOptionsOpen}
+    data-compact={compact}
     data-resizing={resizing ?? undefined} data-dock-target={dockOverOtherSide ? 'true' : undefined} onKeyDown={drawerKey} onFocusCapture={event => {
       const target = event.target as HTMLElement
       lastPanelFocus.current = panels.some(panel => panelRef(panel).current?.contains(target)) ? target : null
@@ -463,19 +407,8 @@ export default function WorkspaceLayout({ active, resources, inspector, modules,
       </nav>
       {swapped ? inspectorPane : resourcesPane}
       {swapped ? renderSeparator('details', preferences.inspectorCollapsed) : renderSeparator('resources', preferences.resourcesCollapsed)}
-      <section className="workspace-canvas" aria-label="场景画布" onKeyDown={event => {
-        if (event.key === 'Escape') mapOptionsKey(event)
-        else toolbarKey(event)
-      }} onBlur={event => {
-        if (mapOptionsOpen && isMapOptionsTarget(event.target) && !isMapOptionsTarget(event.relatedTarget)) setMapOptionsOpen(false)
-      }}>
-        <div className="workspace-canvas-tools" role="toolbar" aria-label="画布工具">
-          {tools}
-          <button type="button" ref={mapOptionsTrigger} className="workspace-map-options-trigger" hidden={!compact}
-            aria-label="地图选项" title="地图选项" aria-expanded={mapOptionsOpen} onClick={toggleMapOptions}>
-            <SlidersHorizontal size={14} aria-hidden="true"/><span>选项</span>
-          </button>
-        </div>
+      <section className="workspace-canvas" aria-label="场景画布" onKeyDown={toolbarKey}>
+        <div className="workspace-canvas-tools" role="toolbar" aria-label="画布工具">{tools}</div>
         {!inspectorVisible && (!narrow || !drawer) && emptyFloorActions}
         {children}
       </section>
