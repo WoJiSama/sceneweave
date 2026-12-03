@@ -27,7 +27,16 @@ await mkdir(output, { recursive: true })
 const tooling = await startHarnessTooling(root, true)
 let browser
 try {
-  browser = await chromium.launch({ headless: true, args: ['--enable-unsafe-swiftshader'], ...(process.env.SCENEWEAVE_BROWSER_CHANNEL ? { channel: process.env.SCENEWEAVE_BROWSER_CHANNEL } : {}) })
+  const requestedChannel = process.env.SCENEWEAVE_BROWSER_CHANNEL
+  const channels = requestedChannel ? [requestedChannel] : ['chrome', 'msedge', undefined]
+  for (const channel of channels) {
+    try {
+      browser = await chromium.launch({ headless: true, args: ['--enable-unsafe-swiftshader'], channel })
+      break
+    } catch (error) {
+      if (channel === channels.at(-1)) throw error
+    }
+  }
   const entries = {}
   for (const [id, copy] of Object.entries(content)) {
     if (selected && selected !== id) continue
@@ -75,7 +84,7 @@ try {
           const { ART_STYLE_PRESETS, defaultSceneArtStyle } = await import('/src/shared/visual/art-style.ts')
           for (const active of ['original', ...ART_STYLE_PRESETS]) {
             const canvas = await renderEditorProject(bundle, { audience: 'gm', floorId: displayFloor, longEdgePx: 1024,
-              artStyleDraft: { ...defaultSceneArtStyle(), active } })
+              artStyleDraft: { ...defaultSceneArtStyle(), ...(document.artStyle?.version === 2 && document.artStyle.tabletopPaint ? { tabletopPaint: document.artStyle.tabletopPaint } : {}), active } })
             try {
               const image = canvas.toDataURL('image/webp', .94)
               if (!image.startsWith('data:image/webp;')) throw Error('Showcase renderer did not encode art style WebP')
