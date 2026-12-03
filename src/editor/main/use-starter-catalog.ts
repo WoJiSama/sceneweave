@@ -4,6 +4,7 @@ export type StarterCatalog = typeof import('../../platform/browser/content/start
 
 const loadStarter = () => import('../../platform/browser/content/starter-catalog')
 export const loadBuiltinIndex = () => import('../../platform/browser/content/builtin-index').then(module => module.default)
+export const loadTabletopPackIndex = () => import('../../platform/browser/content/tabletop-pack-catalog')
 
 export function useCatalogModule<T>(load: () => Promise<T>, enabled: boolean, demanded: boolean) {
   const [catalog, setCatalog] = useState<T>()

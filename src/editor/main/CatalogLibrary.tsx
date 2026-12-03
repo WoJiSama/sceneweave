@@ -22,9 +22,11 @@ import type { AssetImportRequest } from '../../application/workspace/asset-batch
 import { definitionPresentation } from '../../shared/appearance/presentation'
 import { CATALOG_CATEGORIES, catalogCategory, catalogSizeLabel, type CatalogCategory } from './catalog-categories'
 import './catalog-library.css'
-import { loadBuiltinIndex, useCatalogModule, type StarterCatalog } from './use-starter-catalog'
+import { loadBuiltinIndex, loadTabletopPackIndex, useCatalogModule, type StarterCatalog } from './use-starter-catalog'
 
-type Scope = 'starter' | 'builtin' | 'variants' | 'mine' | 'project'
+type Scope = 'tabletop' | 'starter' | 'builtin' | 'variants' | 'mine' | 'project'
+const TABLETOP_CATEGORIES = ['地板', '墙面', '家具', '自然植被', '营地', '遗迹'] as const
+type Category = CatalogCategory | typeof TABLETOP_CATEGORIES[number]
 type Draft = { keys: string[]; revision: number; tags: string; colors: CatalogColorV1[]; favorite: boolean }
 type Review = { records: CatalogBackupRecordV1[]; keys: string[]; organizationKeys: string[]; organizations: Record<string, CatalogOrganizationV1>; revision: number; strategy: 'keep-local' | 'replace-selected' }
 const KIND_LABELS: Record<CatalogKindV1, string> = { prop: '物件', material: '材质', prefab: '组合' }
@@ -87,7 +89,8 @@ export default function CatalogLibrary({
   const modular = project.document.presetSnapshot.starterPalette === 'standard-v1'
   const [scope, setScope] = useState<Scope>(modular ? 'starter' : 'project'), [filter, setFilter] = useState<CatalogFilterV1>(EMPTY_CATALOG_FILTER_V1)
   const builtin = useCatalogModule(loadBuiltinIndex, true, scope === 'builtin')
-  const [category, setCategory] = useState<CatalogCategory | 'all'>('all')
+  const tabletop = useCatalogModule(loadTabletopPackIndex, true, scope === 'tabletop')
+  const [category, setCategory] = useState<Category | 'all'>('all')
   const [selected, setSelected] = useState<string[]>([]), [detailKey, setDetailKey] = useState<string | null>(null)
   const [draft, setDraft] = useState<Draft | null>(null), [review, setReview] = useState<Review | null>(null)
   const [busy, setBusy] = useState(false), [status, setStatus] = useState(''), [error, setError] = useState('')
@@ -115,6 +118,7 @@ export default function CatalogLibrary({
   }), [])
   const currentItems = useMemo(() => describeCatalogItems(project), [project])
   const builtinItems = useMemo(() => builtin.catalog?.items ?? [], [builtin.catalog])
+  const tabletopItems = useMemo(() => tabletop.catalog?.items ?? [], [tabletop.catalog])
   const variantItems = useMemo(() => variantsProject ? describeCatalogItems(variantsProject) : [], [variantsProject])
   const mineItems = useMemo(() => snapshot.entries.map(entry => entry.item), [snapshot.entries])
   const starterItems = useMemo(() => {
@@ -122,14 +126,20 @@ export default function CatalogLibrary({
     return starter?.items.filter(item => !definitions.has(item.selector.kind + ':' + item.selector.definitionId)) ?? []
   }, [starter, currentItems])
   const commonItems = useMemo(() => [...currentItems, ...starterItems], [currentItems, starterItems])
-  const allItems = useMemo(() => new Map([...mineItems, ...builtinItems, ...variantItems, ...commonItems].map(item => [item.identity.key, item])), [mineItems, builtinItems, variantItems, commonItems])
+  const allItems = useMemo(() => new Map([...mineItems, ...builtinItems, ...tabletopItems, ...variantItems, ...commonItems].map(item => [item.identity.key, item])), [mineItems, builtinItems, tabletopItems, variantItems, commonItems])
   const currentKeys = useMemo(() => new Set(currentItems.map(item => item.identity.key)), [currentItems])
   const installed = useMemo(() => new Map(snapshot.entries.map(entry => [entry.item.identity.key, entry])), [snapshot.entries])
-  const sourceItems = scope === 'starter' ? commonItems : scope === 'project' ? currentItems : scope === 'builtin' ? builtinItems : scope === 'variants' ? variantItems : mineItems
+  const sourceItems = scope === 'tabletop' ? tabletopItems : scope === 'starter' ? commonItems : scope === 'project' ? currentItems : scope === 'builtin' ? builtinItems : scope === 'variants' ? variantItems : mineItems
+  const categoryOptions = scope === 'tabletop' ? TABLETOP_CATEGORIES.map(label => ({ id: label, label })) : CATALOG_CATEGORIES
+  const categoryLabel = categoryOptions.find(value => value.id === category)?.label
   const categories = useMemo(() => new Map(sourceItems.map(item => [item.identity.key, catalogCategory(item, catalogReadonlyTags(item))])), [sourceItems])
   const matchingItems = useMemo(() => filterCatalogItems(sourceItems, snapshot.organizations, filter), [sourceItems, snapshot.organizations, filter])
-  const found = useMemo(() => category === 'all' ? matchingItems : matchingItems.filter(item => categories.get(item.identity.key) === category), [matchingItems, categories, category])
+  const found = useMemo(() => category === 'all' ? matchingItems : matchingItems.filter(item =>
+    scope === 'tabletop' ? item.publisherTags.includes(category) : categories.get(item.identity.key) === category), [matchingItems, categories, category, scope])
   const detail = detailKey ? allItems.get(detailKey) : undefined
+  const tabletopDetailCategory = detail && tabletopItems.some(item => item.identity.key === detail.identity.key)
+    ? TABLETOP_CATEGORIES.find(label => detail.publisherTags.includes(label)) : undefined
+  const detailSize = detail && tabletopDetailCategory ? tabletop.catalog?.worldSizes.get(detail.selector.definitionId) : undefined
   const detailCuration = detail ? catalogCurationFor(detail) : undefined
   const detailOrganization = detail ? organizationOf(snapshot, detail.identity.key) : undefined
   const refinedSource = detailCuration?.refines ? allItems.get(detailCuration.refines) : undefined
@@ -188,6 +198,7 @@ export default function CatalogLibrary({
     if (!installed.has(key)) {
       if (starter && starterItems.some(row => row.identity.key === key)) return starter.loadItem(item.selector, signal)
       if (builtin.catalog && builtinItems.some(row => row.identity.key === key)) return builtin.catalog.loadItem(item.selector, signal)
+      if (tabletop.catalog && tabletopItems.some(row => row.identity.key === key)) return tabletop.catalog.loadItem(item.selector, signal)
       if (variantsProject && variantItems.some(row => row.identity.key === key)) return variantsProject
     }
     let pending = capsuleCache.current.get(key)
@@ -199,7 +210,7 @@ export default function CatalogLibrary({
       pending.catch(() => { if (capsuleCache.current.get(key) === pending) capsuleCache.current.delete(key) })
     }
     return pending
-  }, [project, currentKeys, installed, starter, starterItems, builtin.catalog, builtinItems, variantItems, variantsProject])
+  }, [project, currentKeys, installed, starter, starterItems, builtin.catalog, builtinItems, tabletop.catalog, tabletopItems, variantItems, variantsProject])
   const detailAttempt = detailKey ? thumbnailAttempts[detailKey] : undefined
   useEffect(() => {
     let active = true; setDetailProject(null)
@@ -295,6 +306,11 @@ export default function CatalogLibrary({
     keys.forEach(key => capsuleCache.current.delete(key)); setSnapshot(next); setSelected(value => value.filter(key => !keys.includes(key))); setRemoveConfirmation(false); setStatus(`已移除${keys.length}项个人安装条目及整理；工程、历史与其他素材保持。`)
   })
   const updateFilter = <K extends keyof CatalogFilterV1,>(key: K, value: CatalogFilterV1[K]) => setFilter(current => ({ ...current, [key]: value }))
+  const switchScope = (value: Scope) => {
+    if (value !== scope && (value === 'tabletop' || scope === 'tabletop')) setCategory('all')
+    setScope(value)
+    if (value === 'variants') onVariantsDemand?.()
+  }
   const toggleSelection = (key: string) => {
     if (!selected.includes(key) && selected.length >= CATALOG_LIMITS_V1.batch) { setError('单次最多明确选择64项，请先取消部分选择。'); return }
     setError(''); setSelected(current => toggleValue(current, key))
@@ -311,7 +327,7 @@ export default function CatalogLibrary({
     const next = before.entries.some(row => row.item.identity.key === key) ? before : await repo.commit(before.revision, { put: [entry] }, signal)
     await repo.load(key, signal)
     if (mounted.current && !signal.aborted) {
-      setSnapshot(next); setImageItemEdit(null); setScope('mine'); setDetailKey(key); setSelected([key]); setStatus('已保存素材编辑副本，可从我的素材重复采用。')
+      setSnapshot(next); setImageItemEdit(null); switchScope('mine'); setDetailKey(key); setSelected([key]); setStatus('已保存素材编辑副本，可从我的素材重复采用。')
     }
   }
   const detailContent = <section className="catalog-library workspace-catalog-detail" aria-label="素材详情面板" hidden={!detailVisible} inert={!detailVisible} onKeyDown={event => {
@@ -326,8 +342,8 @@ export default function CatalogLibrary({
       <h2>{detail.name}</h2>
       <div className="catalog-detail-preview"><CatalogThumbnail key={detailAttempt} item={detail} loadProject={loadProject} onThumbnailState={updateThumbnailState} eager/></div>
       <dl className="asset-facts">
-        <dt>用途分类</dt><dd>{CATALOG_CATEGORIES.find(value => value.id === catalogCategory(detail, catalogReadonlyTags(detail)))!.label}</dd>
-        <dt>物理范围</dt><dd>{detail.widthMm} × {detail.heightMm} mm</dd>
+        <dt>用途分类</dt><dd>{tabletopDetailCategory ?? CATALOG_CATEGORIES.find(value => value.id === catalogCategory(detail, catalogReadonlyTags(detail)))!.label}</dd>
+        <dt>物理范围</dt><dd>{detailSize?.width ?? detail.widthMm} × {detailSize?.height ?? detail.heightMm} mm</dd>
         <dt>私密性</dt><dd>{detail.visibility === 'gm' ? '私密组合；采用保留固定私密规则' : '公开固定素材'}</dd>
         <dt>我的素材</dt><dd>{!ready ? '尚未完成个人素材库读取' : installed.has(detail.identity.key) ? '已保存，可离线使用' : '尚未保存到个人库'}</dd>
       </dl>
@@ -393,9 +409,19 @@ export default function CatalogLibrary({
     <div className="workspace-catalog-content" hidden={managementOpen} inert={managementOpen}>
     <label className="composition-search"><Search size={14}/><input ref={searchInput} type="search" aria-label="搜索组件素材" placeholder="搜索树木、桌椅、石块…" value={filter.query} onChange={event => updateFilter('query', event.target.value)}/></label>
     {shortcuts}
-    <label className="catalog-source-filter">素材来源<select aria-label="素材来源" value={scope} onChange={event => { const value = event.target.value as Scope; setScope(value); if (value === 'variants') onVariantsDemand?.() }}>{modular && <option value="starter">常用与本工程</option>}<option value="project">本工程</option><option value="builtin">内置素材</option><option value="variants">地形素材包</option><option value="mine">我的素材</option></select></label>
-    <div className="catalog-categories" role="group" aria-label="素材用途分类"><button type="button" aria-pressed={category === 'all'} onClick={() => setCategory('all')}>全部</button>{CATALOG_CATEGORIES.map(value => <button type="button" key={value.id} aria-pressed={category === value.id} onClick={() => setCategory(value.id)}>{value.label}</button>)}</div>
+    <div className="catalog-source-switcher" role="group" aria-label="素材来源切换">
+      <button type="button" className="catalog-tabletop-scope" aria-pressed={scope === 'tabletop'} onClick={() => switchScope('tabletop')}>
+        手绘桌游包 <span className="catalog-tabletop-count">{tabletop.catalog?.items.length ?? 48}</span>
+      </button>
+      <label className="catalog-source-filter">素材来源<select aria-label="素材来源" value={scope} onChange={event => switchScope(event.target.value as Scope)}>
+        {modular && <option value="starter">常用与本工程</option>}<option value="tabletop">手绘桌游包</option><option value="project">本工程</option>
+        <option value="builtin">内置素材</option><option value="variants">地形素材包</option><option value="mine">我的素材</option>
+      </select></label>
+    </div>
+    <div className="catalog-categories" role="group" aria-label="素材用途分类"><button type="button" aria-pressed={category === 'all'} onClick={() => setCategory('all')}>全部</button>{categoryOptions.map(value => <button type="button" key={value.id} aria-pressed={category === value.id} onClick={() => setCategory(value.id)}>{value.label}</button>)}</div>
     {scope !== 'project' && scope !== 'starter' && <p className="asset-muted catalog-explanation">{onUse ? '确认添加后即可放置或应用。' : '勾选素材，预览添加到本工程。'}</p>}
+    {scope === 'tabletop' && !tabletop.catalog && !tabletop.error && <p role="status">正在读取手绘桌游包…</p>}
+    {scope === 'tabletop' && tabletop.error && <div><p role="alert" className="asset-form-error">手绘桌游包读取失败：{tabletop.error}</p><button className="secondary" onClick={tabletop.retry}>重试手绘桌游包</button></div>}
     {scope === 'builtin' && !builtin.catalog && !builtin.error && <p role="status">正在读取内置素材目录…</p>}
     {scope === 'builtin' && builtin.error && <div><p role="alert" className="asset-form-error">内置素材目录读取失败：{builtin.error}</p><button className="secondary" onClick={builtin.retry}>重试内置素材</button></div>}
     {scope === 'variants' && variantsLoading && <p role="status">正在读取地形变体的实际资源…</p>}
@@ -408,7 +434,7 @@ export default function CatalogLibrary({
       <label className="catalog-inline"><input type="checkbox" checked={filter.favoriteOnly} onChange={event => updateFilter('favoriteOnly', event.target.checked)}/><Heart size={13}/>仅收藏</label>
     </details>
     {hasFilters && <div className="catalog-filter-chips" aria-label="当前素材筛选条件">
-      {category !== 'all' && <FilterChip label={`用途：${CATALOG_CATEGORIES.find(value => value.id === category)!.label}`} onRemove={() => setCategory('all')}/>}
+      {categoryLabel && <FilterChip label={`用途：${categoryLabel}`} onRemove={() => setCategory('all')}/>}
       {filter.query && <FilterChip label={`关键词：${filter.query}`} onRemove={() => updateFilter('query', '')}/>}
       {filter.kinds.map(kind => <FilterChip key={kind} label={KIND_LABELS[kind]} onRemove={() => updateFilter('kinds', toggleValue(filter.kinds, kind))}/>)}
       {filter.publisherTags.map(tag => <FilterChip key={`publisher:${tag}`} label={`只读：${tag}`} onRemove={() => updateFilter('publisherTags', toggleValue(filter.publisherTags, tag))}/>)}
@@ -422,20 +448,24 @@ export default function CatalogLibrary({
       const key = item.identity.key, organization = organizationOf(snapshot, key), inProject = currentKeys.has(key)
       const showingDetail = detailKey === key && detailVisible
       const directUse = inProject || scope === 'starter'
+      const material = item.identity.kind === 'material'
+      const tabletopAction = material ? '应用材质' : '放置'
+      const addAction = scope === 'tabletop' ? tabletopAction : material ? '添加并应用' : '添加并放置'
+      const displaySize = scope === 'tabletop' ? tabletop.catalog?.worldSizes.get(item.selector.definitionId) : undefined
       return <article key={key} data-definition-id={item.selector.definitionId} className={showingDetail ? 'selected' : ''}>
         <label className="catalog-select"><input type="checkbox" aria-label={`选择素材 ${item.name}`} checked={selected.includes(key)} disabled={busy} onChange={() => toggleSelection(key)}/></label>
         <button className="catalog-item-main" aria-label={`查看素材 ${item.name}`} aria-pressed={showingDetail} onClick={() => {
           setDetailKey(showingDetail ? null : key)
           onDetailChange?.(!showingDetail)
         }}>
-          <CatalogThumbnail key={thumbnailAttempts[key]} item={item} loadProject={loadProject} onThumbnailState={updateThumbnailState}/><span className="catalog-item-copy"><strong>{item.name}{organization.favorite && <Heart size={12} aria-label="已收藏" fill="currentColor"/>}</strong><small>{KIND_LABELS[item.identity.kind]} · {catalogSizeLabel(item.widthMm, item.heightMm)}</small>{missingThumbnails.has(key) && <small className="catalog-item-warning">缩略图不可用 · 查看详情</small>}{item.visibility === 'gm' && <small>仅主持人可见</small>}</span>
+          <CatalogThumbnail key={thumbnailAttempts[key]} item={item} loadProject={loadProject} onThumbnailState={updateThumbnailState}/><span className="catalog-item-copy"><strong>{item.name}{organization.favorite && <Heart size={12} aria-label="已收藏" fill="currentColor"/>}</strong><small>{KIND_LABELS[item.identity.kind]} · {catalogSizeLabel(displaySize?.width ?? item.widthMm, displaySize?.height ?? item.heightMm)}</small>{missingThumbnails.has(key) && <small className="catalog-item-warning">缩略图不可用 · 查看详情</small>}{item.visibility === 'gm' && <small>仅主持人可见</small>}</span>
         </button>
         {missingThumbnails.has(key) && <button type="button" aria-label={`重试图片 ${item.name}`} onClick={() => retryThumbnail(key)}>重试图片</button>}
-        {directUse && <button className="catalog-place" disabled={disabled || busy} aria-label={`${item.identity.kind === 'material' ? '应用材质' : '放置组件'} ${item.name}`} onClick={() => item.identity.kind === 'prop' ? onPlace(item.selector.definitionId) : item.identity.kind === 'material' ? onMaterial(item.selector.definitionId) : onPrefab(item.selector.definitionId)}><Plus size={14}/>{item.identity.kind === 'material' ? '应用' : '放置'}</button>}
-        {!directUse && onUse && <button className="catalog-place catalog-add-use" disabled={disabled || busy} aria-label={`${item.identity.kind === 'material' ? '添加并应用' : '添加并放置'} ${item.name}`} onClick={() => useItem(item)}><Plus size={14}/>{item.identity.kind === 'material' ? '添加并应用' : '添加并放置'}</button>}
+        {directUse && <button className="catalog-place" disabled={disabled || busy} aria-label={`${scope === 'tabletop' ? tabletopAction : material ? '应用材质' : '放置组件'} ${item.name}`} onClick={() => item.identity.kind === 'prop' ? onPlace(item.selector.definitionId) : material ? onMaterial(item.selector.definitionId) : onPrefab(item.selector.definitionId)}><Plus size={14}/>{scope === 'tabletop' ? tabletopAction : material ? '应用' : '放置'}</button>}
+        {!directUse && onUse && <button className="catalog-place catalog-add-use" disabled={disabled || busy} aria-label={`${addAction} ${item.name}`} onClick={() => useItem(item)}><Plus size={14}/>{addAction}</button>}
       </article>
     })}</div>
-    {!found.length && !(scope === 'builtin' && !builtin.catalog) && !(scope === 'variants' && variantsLoading) && !(scope === 'mine' && (!ready || reading || !!readError)) && <p className="catalog-empty">{scope === 'mine' && !mineItems.length ? '还没有个人素材。可以从内置素材保存，或导入素材库备份。' : '当前来源没有匹配素材。试试切换素材来源，或清空筛选条件。'}</p>}
+    {!found.length && !(scope === 'tabletop' && !tabletop.catalog) && !(scope === 'builtin' && !builtin.catalog) && !(scope === 'variants' && variantsLoading) && !(scope === 'mine' && (!ready || reading || !!readError)) && <p className="catalog-empty">{scope === 'mine' && !mineItems.length ? '还没有个人素材。可以从内置素材保存，或导入素材库备份。' : '当前来源没有匹配素材。试试切换素材来源，或清空筛选条件。'}</p>}
     {found.length > limit && <button className="asset-wide" onClick={() => setLimit(value => value + 24)}>再显示24项（余{found.length - limit}项）</button>}
     </div>
     {detailTarget !== undefined ? detailTarget && createPortal(detailContent, detailTarget) : detailContent}

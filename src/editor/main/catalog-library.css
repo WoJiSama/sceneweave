@@ -19,6 +19,12 @@
 .catalog-source-filter { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
 .catalog-library .catalog-source-filter { font-size: 12px; }
 .catalog-source-filter select { flex: 1; min-width: 0; min-height: 30px; padding: 4px 5px; }
+.catalog-source-switcher { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
+.catalog-source-switcher .catalog-source-filter { flex: 1 1 155px; margin: 0; }
+.catalog-library .catalog-tabletop-scope { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 10px;
+  border: 1px solid #9caa82; border-radius: 999px; background: #edf1e4; color: #34492e; font-weight: 650; cursor: pointer; }
+.catalog-library .catalog-tabletop-scope[aria-pressed=true] { border-color: #485e3b; background: #485e3b; color: #fffdf4; }
+.catalog-tabletop-count { padding: 1px 5px; border-radius: 999px; background: #d7e1c8; color: #34492e; font-size: 11px; font-variant-numeric: tabular-nums; }
 .catalog-library .catalog-explanation { font-size: 12px; line-height: 1.45; margin: 4px 0; }
 .catalog-library .catalog-filters { padding: 3px 0; }
 .catalog-filters > summary { min-height: 28px; font-size: 12px; line-height: 1.4; }
