@@ -30,7 +30,7 @@
       "提灯随餐桌移动，窗光贴合窗宽",
       "北侧餐桌和长凳可整组调整"
     ],
-    "projectHash": "f7acaa89fffe6ee7002757c2bfd3ffe7413cfc68c6d16c958c429ff2c3dc2ceb"
+    "projectHash": "ed4c048ff0b7f5df2142c3517f276a2e09bd54ee9494a056ffe58b7f99bab889"
   },
   "ruins": {
     "name": "旧墓库",
@@ -41,7 +41,7 @@
       "暗门保留关闭与锁定状态",
       "玩家图隐藏藏室与私密线索"
     ],
-    "projectHash": "bbf8e2b87e7a1f2361b8444ab090fb823c0f0002be1a4cd774266d1e6efd1b58"
+    "projectHash": "24b9b16a93d18c4709af6119d2d8d44cc7b6d5a83c8590d8fdf8e8752a6f4a3a"
   },
   "wilderness": {
     "name": "溪岸巡林补给站",
@@ -52,7 +52,7 @@
       "旧木板铺面与双侧分节护栏",
       "可分别调整桥体与沿线构件"
     ],
-    "projectHash": "58cf44f8d266c45b9cd832b110cb1fe25cdd53aaab2aab20f0449ce4629ba020"
+    "projectHash": "cd0bb27d7a6128591bbe1c766ee2250886c2533ac226759a4c4fad54f9f54df1"
   },
   "coast": {
     "name": "潮湾渔获补给站",
@@ -85,7 +85,7 @@
       "山肩观测区可单独聚焦",
       "面光随熔岩轮廓，岩壁保留余光"
     ],
-    "projectHash": "b5b4cba049932b9a08893cf8944636bc3facfa69f1f480aeb6c8d4636d378506"
+    "projectHash": "c15ea9868a637d1a7669e5812a8e8f6510fdbf3c73bf36ef3c29d4abc8c60d5d"
   },
   "cyberpunk": {
     "name": "碧脉冷却枢纽",
