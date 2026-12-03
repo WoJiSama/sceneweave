@@ -7,13 +7,25 @@ import type { AssetRef, SceneDocument } from '../model/scene.js'
 import { projectScene } from '../projection/projection.js'
 import { artStyleSource } from './art-style-sources.js'
 import { activeArtStyles, activeLineArt, ART_STYLE_DEFAULTS, artStyleBrushKey, CURRENT_ART_STYLE_PAINT_VERSION, CURRENT_BITMAP_LINE_VERSION, CURRENT_LINE_ART_PAINT_VERSION, preservesBitmapContours,
-  defaultSceneArtStyle, enabledArtStylePresets, newMapArtStyle, sceneArtStyleSchema, setArtStyleEnabled, upgradeSceneArtStyle, type LegacySceneArtStyle } from './art-style.js'
+  defaultSceneArtStyle, enabledArtStylePresets, hasTabletopPaint, newMapArtStyle, sceneArtStyleSchema, setArtStyleEnabled, upgradeSceneArtStyle, type LegacySceneArtStyle } from './art-style.js'
 import { THEME_PACK_ART } from './theme-pack-art.js'
 import { HANDDRAWN_SURFACE_ART } from './handdrawn-surfaces.js'
 import builtin from '../../platform/browser/content/builtin-data.json'
 import { colorFilterSchema, colorCurveTable, neutralColorFilter } from './color-filter.js'
 
 const legacy = (): LegacySceneArtStyle => ({ version: 1, active: 'original', presets: structuredClone(ART_STYLE_DEFAULTS) })
+
+test('enables tabletop paint only in the new-map defaults or an explicit v2 theme', () => {
+  const saved = defaultSceneArtStyle(), created = newMapArtStyle()
+  expect(saved).not.toHaveProperty('tabletopPaint')
+  expect(created).toEqual({ ...saved, materialDrawing: 1, tabletopPaint: 1 })
+  expect(hasTabletopPaint(undefined)).toBe(false)
+  expect(hasTabletopPaint(legacy())).toBe(false)
+  expect(hasTabletopPaint(saved)).toBe(false)
+  expect(hasTabletopPaint(sceneArtStyleSchema.parse(created))).toBe(true)
+  expect(sceneArtStyleSchema.safeParse({ ...created, tabletopPaint: 0 }).success).toBe(false)
+  expect(sceneArtStyleSchema.safeParse({ ...legacy(), tabletopPaint: 1 }).success).toBe(false)
+})
 
 test('material drawing uses only visible fixed sources and is opt-in for stored themes', () => {
   const scene = toCurrentSceneDocument(structuredClone(builtin.project.document) as unknown as SceneDocument)

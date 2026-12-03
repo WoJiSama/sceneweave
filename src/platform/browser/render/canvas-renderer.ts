@@ -1,4 +1,8 @@
 import { setCanvasBlur } from './canvas-filter.js'
+import type { VisualRenderPreset } from './visual-preset.js'
+import { drawTabletopBanks, drawTabletopBridgeTrim, drawTabletopFloorContact, drawTabletopGlow, drawTabletopOpenDoorLeaf, drawTabletopPropShadow,
+  drawTabletopTrailFringe, drawTabletopWallCap, drawTabletopWallShadow, gradeTabletopPaint, tabletopWallFootprint,
+  TABLETOP_PAINT_PADDING_MM, type TabletopMaterials } from './tabletop-handpainted-2d.js'
 import { wallGeometry } from '../../../shared/geometry/wall-paint-geometry.js'
 import { drawOceanWaves, drawWaterfallSills, drawWaterProp, levelWaterBodies } from './ocean-renderer.js'
 import { drawSurfaceRuleMask } from './surface-mask.js'
@@ -90,6 +94,7 @@ export interface RasterSources {
   assets: Record<string, AssetRecord>
   resources: ResourceBytePort
   vectorSources?: Readonly<Record<string, SvgAuthoringSource>>
+  materialDefinitions?: TabletopMaterials
 }
 
 /** Monotonic elapsed milliseconds for one successful render, not GPU completion or memory peaks. */
@@ -115,6 +120,7 @@ export interface RenderMetrics {
 }
 export interface RenderOptions {
   audience: Audience; longEdgePx: number; signal?: AbortSignal
+  visualPreset?: VisualRenderPreset
   /** Explicit output target; legacy single-Floor calls may omit it. */
   floorId?: string
   /** Clip formal output to a saved editing partition on the requested floor. */
@@ -235,6 +241,7 @@ function worldTransform(ctx: CanvasRenderingContext2D, bounds: BoundsMm, scaleX:
 interface RasterSet { bitmaps: Map<string, ImageBitmap>; byAssetId: Map<string, ImageBitmap>; styled?: Map<string, HTMLCanvasElement>;
   paintCache?: { key: string; image: HTMLCanvasElement }; readFrequently?: boolean; bitmapLine?: boolean
   bitmapLineIds?: ReadonlySet<string>; lineGuide?: ArtStyleLineGuide; spatialTexture?: 'base' | 'detail'
+  tabletopMaterials?: TabletopMaterials
   rockSteps?: typeof import('./rock-step-paint.js') }
 
 function lineBitmapIds(projection: Projection, sources: RasterSources): Set<string> {
@@ -539,11 +546,11 @@ function drawRoomFloors(ctx: CanvasRenderingContext2D, projection: Projection, r
   flush()
 }
 
-function drawWallBody(ctx: CanvasRenderingContext2D, projection: Projection, raster: RasterSet, scaleX: number, scaleY: number, geometry: WallGeometry[]): void {
+function drawWallBody(ctx: CanvasRenderingContext2D, projection: Projection, raster: RasterSet, scaleX: number, scaleY: number, geometry: WallGeometry[], legacyShadow = true): void {
   if (!geometry.length) return
   const outline = projection.theme?.outline ?? { widthMm: 24, color: '#39443E' }
   const environment = projection.visual?.environment
-  const shadow = wallShadowStyle(projection.theme?.shadowPresets.wall, environment)
+  const shadow = legacyShadow ? wallShadowStyle(projection.theme?.shadowPresets.wall, environment) : undefined
   const directional = !!environment?.directionalLight?.intensity
   if (directional && shadow?.opacity) {
     const angle = shadow.directionDeg * Math.PI / 180, dx = Math.cos(angle) * shadow.offsetMm, dy = Math.sin(angle) * shadow.offsetMm
@@ -605,16 +612,23 @@ function drawWallBody(ctx: CanvasRenderingContext2D, projection: Projection, ras
   } finally { if (mask) disposeCanvas(mask); disposeCanvas(color); if (interior) disposeCanvas(interior) }
 }
 
-function drawOpening(ctx: CanvasRenderingContext2D, opening: ProjectedOpening, wall: ProjectedWall, projection: Projection): void {
+function drawOpening(ctx: CanvasRenderingContext2D, opening: ProjectedOpening, wall: ProjectedWall, projection: Projection, tabletop = false): void {
   const style = projection.theme?.openingStyle ?? { doorStrokeWidthMm: 24, windowStrokeWidthMm: 18, frameWidthMm: 60, doorFill: '#8B7355', windowFill: '#B2CBCC' }, outline = projection.theme?.outline.color ?? '#39443E'
   ctx.save(); ctx.translate(opening.start.x, opening.start.y); ctx.rotate(Math.atan2(opening.end.y - opening.start.y, opening.end.x - opening.start.x))
   const width = opening.widthMm, half = wall.thicknessMm / 2
   ctx.fillStyle = opening.kind === 'window' ? style.windowFill : style.doorFill; ctx.strokeStyle = outline; ctx.lineCap = 'butt'; ctx.lineJoin = 'miter'
   // Frames sit on solid wall outside the declared net opening interval.
+  if (tabletop) ctx.fillStyle = '#6B4424'
   if (style.frameWidthMm > 0) { ctx.fillRect(-style.frameWidthMm, -half, style.frameWidthMm, wall.thicknessMm); ctx.fillRect(width, -half, style.frameWidthMm, wall.thicknessMm) }
   if (opening.kind === 'window') {
+    if (tabletop) ctx.fillStyle = '#A6D8E4'
     ctx.fillRect(0, -half * .58, width, wall.thicknessMm * .58); ctx.lineWidth = style.windowStrokeWidthMm
     ctx.strokeRect(0, -half * .58, width, wall.thicknessMm * .58); ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(width, 0); ctx.moveTo(width / 2, -half * .58); ctx.lineTo(width / 2, half * .58); ctx.stroke()
+    if (tabletop) {
+      ctx.fillStyle = 'rgba(255, 243, 208, .72)'
+      ctx.fillRect(width * .09, -half * .39, width * .29, Math.min(16, half * .23))
+      ctx.fillRect(width * .63, -half * .39, width * .19, Math.min(16, half * .23))
+    }
   } else {
     ctx.lineWidth = style.doorStrokeWidthMm
     if (opening.state === 'closed') {
@@ -627,6 +641,10 @@ function drawOpening(ctx: CanvasRenderingContext2D, opening: ProjectedOpening, w
       const stroke = style.doorStrokeWidthMm, direction = opening.presentation?.side === 'right' ? -1 : 1
       const drawLeaf = (end: boolean) => {
         ctx.save(); ctx.translate(end ? width : 0, 0); ctx.scale(end ? -1 : 1, direction)
+        if (tabletop && drawTabletopOpenDoorLeaf(ctx, projection, radius, stroke)) {
+          ctx.restore()
+          return
+        }
         ctx.fillRect(-stroke, -radius, stroke * 2, radius); ctx.strokeRect(-stroke, -radius, stroke * 2, radius)
         ctx.globalAlpha = .55; ctx.lineWidth = Math.max(10, stroke * .6); ctx.setLineDash([55, 45]); ctx.beginPath(); ctx.arc(0, 0, radius, -Math.PI / 2, 0); ctx.stroke(); ctx.restore()
       }
@@ -701,10 +719,10 @@ function drawPropBody(ctx: CanvasRenderingContext2D, prop: Prop, projection: Pro
   } else symbol(ctx, prop)
   ctx.restore()
 }
-function drawProp(ctx: CanvasRenderingContext2D, prop: Prop, projection: Projection, raster: RasterSet, scaleX: number, scaleY: number, detail: EditorPropDetail = 'full'): void {
+function drawProp(ctx: CanvasRenderingContext2D, prop: Prop, projection: Projection, raster: RasterSet, scaleX: number, scaleY: number, detail: EditorPropDetail = 'full', castShadow = true): void {
   if (prop.waterAppearance) { drawOceanSprite(ctx, prop, projection, raster, 'over'); return }
   const clipped = raster.readFrequently && prop.appearance.kind === 'image'
-  if (!projection.visual && !clipped) { drawPropBody(ctx, prop, projection, raster, scaleX, scaleY, detail); return }
+  if (!projection.visual && !clipped) { drawPropBody(ctx, prop, projection, raster, scaleX, scaleY, detail, castShadow); return }
   const envelope = propPresentationEnvelope(projection, prop, { full: detail === 'full', outlinePaddingMm: detail === 'outline' ? .5 / Math.max(scaleX, scaleY) : 0 })
   // Canvas may defer thousands of blurred sprites until PNG readback. Bound
   // each formal software-raster draw to its complete body/shadow envelope so
@@ -723,8 +741,8 @@ function drawProp(ctx: CanvasRenderingContext2D, prop: Prop, projection: Project
       const transform = ctx.getTransform()
       ctx.resetTransform(); ctx.beginPath(); ctx.rect(left, top, right - left, bottom - top); ctx.clip(); ctx.setTransform(transform)
     }
-    if (!projection.visual) drawPropBody(ctx, prop, projection, raster, scaleX, scaleY, detail)
-    else drawVisualEntity(ctx, projection, prop.id, envelope.boundsMm, (target, local) => drawPropBody(target, prop, local, raster, scaleX, scaleY, detail), !!raster.readFrequently)
+    if (!projection.visual) drawPropBody(ctx, prop, projection, raster, scaleX, scaleY, detail, castShadow)
+    else drawVisualEntity(ctx, projection, prop.id, envelope.boundsMm, (target, local) => drawPropBody(target, prop, local, raster, scaleX, scaleY, detail, castShadow), !!raster.readFrequently)
   } finally { if (clipped) ctx.restore() }
 }
 function drawOceanSprite(ctx: CanvasRenderingContext2D, prop: Prop, projection: Projection, raster: RasterSet, phase: 'under' | 'over'): void {
@@ -1274,7 +1292,7 @@ function bridgePaintCap(bridge: NonNullable<ProjectedPath['bridge']>, end: Proje
   return [shift(cap[0]), shift(cap[1])]
 }
 
-function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster: RasterSet, sx: number, sy: number): void {
+function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster: RasterSet, sx: number, sy: number, tabletop = false): void {
   const entrances = projection.bridgeEntrances ?? []
   const byBridge = new Map<string, ProjectedBridgeEntrance[]>(), byRoad = new Map<string, ProjectedBridgeEntrance[]>()
   const append = (groups: Map<string, ProjectedBridgeEntrance[]>, id: string, entrance: ProjectedBridgeEntrance) => {
@@ -1322,7 +1340,7 @@ function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster
     const offset = relief?.depthMm ? bridgeSideOffset(relief.depthMm) : undefined
     const body = path.gradedSurface?.footprintMm ?? (bridge ? [...path.points, ...bridge.outline] : path.points)
     const bounds = expandedBounds(offset && bridge ? [...body, ...bridge.outline.map(({ x, y }) => point(x + offset.x, y + offset.y))] : body,
-      Math.max(path.edgeStyle.bandWidthMm * 2, offset && !bridge?.structure ? 144 : 0))
+      Math.max(path.edgeStyle.bandWidthMm * 2, offset && !bridge?.structure ? 144 : 0, tabletop ? 250 : 0))
     drawVisualEntity(ctx, projection, path.id, bounds, (ctx, projection) => {
       const outline = polygonPath(path.points), edge = path.edgeStyle
       const bridgeEnds = byBridge.get(path.id) ?? [], roadEnds = byRoad.get(path.id) ?? [], caps: [PointMm, PointMm][] = []
@@ -1360,6 +1378,7 @@ function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster
           raster.lineGuide.stroke(outline, .27, 41)
           for (const { lower } of graded.risers) raster.lineGuide.stroke(linePath(lower[1], lower[2]), .48, 33)
         }
+        if (tabletop) drawTabletopTrailFringe(ctx, projection, path, ringSegments(graded.footprintMm), [], raster.tabletopMaterials)
         ctx.restore()
         return
       }
@@ -1381,7 +1400,7 @@ function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster
               if (approach) excludeRing(ctx, approachRing(approach), projection.bounds)
               if (platform) excludeRegions(ctx, platform.shoulderCut, projection.bounds)
             }
-            drawBridgeContactShadow(ctx, bridge, offset)
+            if (!tabletop) drawBridgeContactShadow(ctx, bridge, offset)
           }
           drawBridgeSides(ctx, bridge, offset, perimeter, projection.visual?.environment)
           ctx.restore()
@@ -1470,11 +1489,13 @@ function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster
           drawBridgeDeckEdge(ctx, cap, joined.finish, joined.deckAppearance)
           guide?.stroke(linePath(...cap), .57, 46)
         }
+        if (tabletop) drawTabletopTrailFringe(ctx, projection, path, segments ?? ringSegments(path.points), caps, raster.tabletopMaterials)
         ctx.restore()
         return
       }
       if (defaultTimberDeck(path)) {
         fillPavement(ctx, outline, path, projection, raster)
+        if (tabletop && bridge) drawTabletopBridgeTrim(ctx, bridge, exterior)
         ctx.restore()
         return
       }
@@ -1497,6 +1518,7 @@ function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster
           target.stroke(exterior)
           target.restore()
         }, outline)
+        if (tabletop) drawTabletopTrailFringe(ctx, projection, path, segments ?? ringSegments(path.points), caps, raster.tabletopMaterials)
         ctx.restore()
         return
       }
@@ -1537,6 +1559,10 @@ function drawPaths(ctx: CanvasRenderingContext2D, projection: Projection, raster
         const sill = polygonPath([a, b, back(b), back(a)])
         ctx.fillStyle = 'rgba(11,19,22,.62)'; ctx.fill(sill)
         ctx.strokeStyle = 'rgba(196,190,164,.36)'; ctx.lineWidth = 16; ctx.stroke(linePath(back(a), back(b)))
+      }
+      if (tabletop) {
+        if (bridge) drawTabletopBridgeTrim(ctx, bridge, exterior)
+        else drawTabletopTrailFringe(ctx, projection, path, segments ?? ringSegments(path.points), caps, raster.tabletopMaterials)
       }
       if (bridge) {
         ctx.strokeStyle = 'rgba(14,23,25,.65)'; ctx.lineWidth = 66; ctx.lineJoin = 'round'; ctx.stroke(exterior)
@@ -1997,8 +2023,9 @@ function drawTerrainInlays(ctx: CanvasRenderingContext2D, projection: Projection
   }, !!raster.readFrequently)
 }
 function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, raster: RasterSet, signal?: AbortSignal, propDetails?: ReadonlyMap<string, EditorPropDetail>, clipBoundsMm?: BoundsMm,
-  captureFrame = false, referenceLongEdge?: number): ArtStylePreviewFrame | undefined {
+  captureFrame = false, referenceLongEdge?: number, visualPreset?: VisualRenderPreset, frameBounds = projection.bounds): ArtStylePreviewFrame | undefined {
   const bounds = projection.bounds, sx = ctx.canvas.width / bounds.width, sy = ctx.canvas.height / bounds.height
+  const tabletop = visualPreset === 'tabletop-handpainted', tabletop2D = tabletop && !raster.spatialTexture
   const guide = raster.lineGuide
   const excavation = excavationFloor(projection), visual = projection.visual
   const sprites: ({ kind: 'prop'; value: Prop } | { kind: 'decoration'; value: ProjectedDecoration })[] = [
@@ -2013,7 +2040,7 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
       checkCancelled(signal)
       if (sprite.kind === 'prop') {
         const prop = sprite.value, detail = propDetails?.get(prop.id)
-        drawProp(ctx, prop, projection, raster, sx, sy, detail)
+        drawProp(ctx, prop, projection, raster, sx, sy, detail, !tabletop || ground && !raster.spatialTexture)
         if (!prop.waterAppearance) {
           const bitmap = prop.appearance.kind === 'image' && detail !== 'outline' && !!raster.bitmapLineIds?.has(prop.appearance.assetId)
           guide?.sprite(bitmap, target => drawPropBody(target, prop, projection, raster, sx, sy, detail, false))
@@ -2102,6 +2129,8 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
   drawVisualBoundaries(ctx, surfaceVisual === visual ? projection : { ...projection, visual: surfaceVisual }, signal, !!raster.readFrequently, !!raster.spatialTexture)
   drawNaturalTerrainEdges(ctx, edgeProjection, raster, Math.max(sx, sy))
   drawTerrainInlays(ctx, projection, raster)
+  if (tabletop) drawTabletopBanks(ctx, projection, frameBounds, Math.max(sx, sy), !!raster.spatialTexture,
+    (target, id, paintBounds) => clipShoreSurface(target, projection, id, paintBounds, true), raster.tabletopMaterials, signal)
   if (guide) for (const inlay of projection.inlays ?? []) {
     guide.cover(polygonPath(inlay.footprintMm))
     const cut = new Path2D()
@@ -2113,7 +2142,8 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
   const pathsOverRooms = projection.pathPaintOrder !== undefined
   if (!pathsOverRooms) drawConnections(ctx, projection, raster)
   drawRoomFloors(ctx, projection, raster)
-  drawPaths(ctx, projection, raster, sx, sy)
+  if (tabletop && raster.spatialTexture) drawTabletopFloorContact(ctx, projection.rooms, Math.max(sx, sy))
+  drawPaths(ctx, projection, raster, sx, sy, tabletop)
   // A road color never conceals the explicit crossing's stair/ramp marks.
   if (pathsOverRooms) drawConnections(ctx, projection, raster)
   if (excavation && visual && visual.edgeLooks.some(look => look.kind === 'path')) {
@@ -2136,14 +2166,27 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
       for (const prop of projection.props) if (!prop.waterAppearance && prop.renderLayer !== 'ground' && prop.shadowClass !== 'none' && !projection.propPresentations?.[prop.id]) drawPropBody(target, prop, local, raster, sx, sy, 'image', false)
     })
   }
-  drawWallBody(ctx, projection, raster, sx, sy, hasWallRelief ? planWallRelief(walls).geometry : remainingWalls)
+  const wallPaint = hasWallRelief ? planWallRelief(walls).geometry : remainingWalls
+  if (tabletop2D) {
+    for (const prop of projection.props) {
+      checkCancelled(signal)
+      const detail = propDetails?.get(prop.id)
+      if (prop.renderLayer === 'ground' || prop.waterAppearance || detail === 'outline') continue
+      drawTabletopPropShadow(ctx, projection, prop,
+        target => drawPropBody(target, prop, projection, raster, sx, sy, detail, false), !!raster.readFrequently)
+    }
+  }
+  const tabletopWalls = tabletop2D && wallPaint.length ? tabletopWallFootprint(wallPaint) : undefined
+  if (tabletopWalls) drawTabletopWallShadow(ctx, tabletopWalls, Math.max(sx, sy))
+  drawWallBody(ctx, projection, raster, sx, sy, wallPaint, !tabletop)
+  if (tabletopWalls) drawTabletopWallCap(ctx, tabletopWalls, wallPaint)
   if (guide) for (const wall of walls) for (const polygon of wall.polygons) guide.cover(polygonPath(polygon))
   const symbols = projection.walls.flatMap(wall => wall.openings.map(opening => ({ wall, opening })))
   if (projection.openingPaintOrder) {
     const rank = new Map(projection.openingPaintOrder.map((id, index) => [id, index]))
     symbols.sort((a, b) => (rank.get(a.opening.id) ?? 0) - (rank.get(b.opening.id) ?? 0))
   }
-  for (const { wall, opening } of symbols) if (opening.paintSymbol !== false && !preservedWallIds.has(wall.id)) drawOpening(ctx, opening, wall, projection)
+  for (const { wall, opening } of symbols) if (opening.paintSymbol !== false && !preservedWallIds.has(wall.id)) drawOpening(ctx, opening, wall, projection, tabletop2D)
   drawSprites(false)
   if (maskWithBedrock) {
     // Grade the opaque rock and adjoining public masonry together. The light
@@ -2155,8 +2198,9 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
     const publicWallPaint = wallGeometry(publicWalls)
     if (visual) drawVisualContacts(ctx, { ...projection, visual: { ...visual, contactRings: [] } },
       publicWallPaint.flatMap(wall => wall.polygons), !!raster.readFrequently)
-    drawWallBody(ctx, { ...projection, walls: publicWalls }, raster, sx, sy, publicWallPaint)
-    for (const { wall, opening } of symbols) if (opening.paintSymbol !== false && preservedWallIds.has(wall.id)) drawOpening(ctx, opening, wall, projection)
+    drawWallBody(ctx, { ...projection, walls: publicWalls }, raster, sx, sy, publicWallPaint, !tabletop)
+    if (tabletop2D) drawTabletopWallCap(ctx, tabletopWallFootprint(publicWallPaint), publicWallPaint)
+    for (const { wall, opening } of symbols) if (opening.paintSymbol !== false && preservedWallIds.has(wall.id)) drawOpening(ctx, opening, wall, projection, tabletop2D)
   }
   const handDrawn = looks?.find(look => look.preset === 'handDrawn')
   if (excavation?.edgeBrush && handDrawn && !lineArt && !projection.floorArtwork) {
@@ -2176,9 +2220,14 @@ function drawProjection(ctx: CanvasRenderingContext2D, projection: Projection, r
       if (!separate) applyVisualFilters(ctx, projection, signal, !!raster.readFrequently,
         projection.visual!.filters.filter(filter => !filter.sourceEntityIds && !filter.colorFilter), atmosphereAmount)
     }
-    if (projection.outputBackground?.mode === 'transparent') paintWithPreservedAlpha(ctx, atmosphere, signal)
-    else atmosphere()
+    const paintAtmosphere = tabletop2D ? () => {
+      atmosphere()
+      drawTabletopGlow(ctx, projection, signal, !!raster.readFrequently, atmosphereAmount)
+    } : atmosphere
+    if (projection.outputBackground?.mode === 'transparent') paintWithPreservedAlpha(ctx, paintAtmosphere, signal)
+    else paintAtmosphere()
   }
+  if (tabletop) gradeTabletopPaint(ctx, projection, frameBounds, !!raster.spatialTexture, clipBoundsMm, signal)
   let marks: ImageData | undefined
   if (looks?.some(look => (look.parameters.paintVersion ?? 0) >= 3) && !clipBoundsMm
     && (projection.gridSizeMm || projection.notes.length || projection.regions.length)) {
@@ -2274,7 +2323,7 @@ export async function renderRasterProjection(sources: RasterSources, projection:
   const visibleProjection = editor?.drawingProjection ?? projection
   if (visibleProjection.audience !== projection.audience || visibleProjection.floorId !== projection.floorId
     || ['x', 'y', 'width', 'height'].some(key => visibleProjection.bounds[key as keyof BoundsMm] !== projection.bounds[key as keyof BoundsMm])) throw new Error('编辑绘制投影的Floor、受众或固定输出范围与完整投影不一致。')
-  const cache = editor && options.audience === 'gm' && !editor.viewBoundsMm && !publicCropMm && !clipBoundsMm && visibleProjection.artStyles ? previewCache : undefined
+  const cache = !options.visualPreset && editor && options.audience === 'gm' && !editor.viewBoundsMm && !publicCropMm && !clipBoundsMm && visibleProjection.artStyles ? previewCache : undefined
   const cached = cache?.readFrame()
   if (cached) {
     if (metrics) metrics.validationProjectionMs = performance.now() - started
@@ -2287,7 +2336,15 @@ export async function renderRasterProjection(sources: RasterSources, projection:
     }
     return output
   }
-  const plan = editor ? createEditorRenderPlan(visibleProjection, { viewBoundsMm: editor.viewBoundsMm, screenScalePxPerMm: editor.screenScalePxPerMm ?? options.longEdgePx / Math.max(visibleProjection.bounds.width, visibleProjection.bounds.height) }) : null
+  let plan = editor ? createEditorRenderPlan(visibleProjection, { viewBoundsMm: editor.viewBoundsMm, screenScalePxPerMm: editor.screenScalePxPerMm ?? options.longEdgePx / Math.max(visibleProjection.bounds.width, visibleProjection.bounds.height) }) : null
+  if (options.visualPreset === 'tabletop-handpainted' && editor?.viewBoundsMm && plan) {
+    const view = plan.boundsMm, pad = TABLETOP_PAINT_PADDING_MM
+    const padded = createEditorRenderPlan(visibleProjection, {
+      viewBoundsMm: { x: view.x - pad, y: view.y - pad, width: view.width + 2 * pad, height: view.height + 2 * pad },
+      screenScalePxPerMm: editor.screenScalePxPerMm ?? options.longEdgePx / Math.max(visibleProjection.bounds.width, visibleProjection.bounds.height),
+    })
+    plan = { ...padded, boundsMm: view }
+  }
   const paintIds = plan ? new Set(plan.surfacePresentations.map(entry => `${entry.kind}:${entry.id}`)) : null
   const bitmapLineIds = lineBitmapIds(visibleProjection, sources)
   const line = activeLineArt(visibleProjection.artStyles)
@@ -2302,8 +2359,9 @@ export async function renderRasterProjection(sources: RasterSources, projection:
   const preserveContours = preservesBitmapContours(line)
   const strokeScale = preserveContours && floorArtwork && floorAsset ? floorBitmapStrokeScale(floorArtwork, floorAsset.pixelWidth, floorAsset.pixelHeight, lineScale) : 1
   const linePadding = bitmapLine ? bitmapLineSamplingPadding(mapEdge * lineScale, preserveContours, strokeScale) / lineScale : 0
-  const drawingProjection = publicCropMm ? { ...visibleProjection, bounds: editorPaintBounds(visibleProjection, { boundsMm: publicCropMm, props: visibleProjection.props.map(prop => ({ prop, detail: 'full' as const, screenSizePx: 0, visualBoundsMm: visibleProjection.bounds, paintBoundsMm: visibleProjection.bounds })) }, linePadding) }
-    : plan ? { ...visibleProjection, bounds: editorPaintBounds(visibleProjection, plan, linePadding), props: plan.props.map(entry => entry.prop), decorations: plan.decorations,
+  const paintPadding = options.visualPreset === 'tabletop-handpainted' ? Math.max(linePadding, TABLETOP_PAINT_PADDING_MM) : linePadding
+  const drawingProjection = publicCropMm ? { ...visibleProjection, bounds: editorPaintBounds(visibleProjection, { boundsMm: publicCropMm, props: visibleProjection.props.map(prop => ({ prop, detail: 'full' as const, screenSizePx: 0, visualBoundsMm: visibleProjection.bounds, paintBoundsMm: visibleProjection.bounds })) }, paintPadding) }
+    : plan ? { ...visibleProjection, bounds: editorPaintBounds(visibleProjection, plan, paintPadding), props: plan.props.map(entry => entry.prop), decorations: plan.decorations,
       // Only paint is culled. Occluders, contacts, supports and boundary facts
       // remain the complete audience-owned dependency closure.
       ...(visibleProjection.visual ? { visual: { ...visibleProjection.visual,
@@ -2326,6 +2384,7 @@ export async function renderRasterProjection(sources: RasterSources, projection:
     metrics, residentAssetIds: plan ? editorResidentAssetIds(visibleProjection, plan) : undefined, cache,
   })
   raster.spatialTexture = options.spatialTexture
+  if (options.visualPreset === 'tabletop-handpainted') raster.tabletopMaterials = sources.materialDefinitions
   raster.bitmapLine = bitmapLine
   raster.bitmapLineIds = bitmapLineIds
   // Formal 4K output is read back for PNG encoding. Keep all of its temporary
@@ -2342,7 +2401,7 @@ export async function renderRasterProjection(sources: RasterSources, projection:
       const structure = !!(drawing.terrain.length || drawing.paths.length || drawing.connections.length)
       if (structure || bitmapLine) raster.lineGuide = new ArtStyleLineGuide(target.canvas.width, target.canvas.height, drawing.bounds, structure, bitmapLine, clip)
     }
-    try { return drawProjection(target, drawing, raster, options.signal, propDetails, clip, capture, referenceEdge) }
+    try { return drawProjection(target, drawing, raster, options.signal, propDetails, clip, capture, referenceEdge, options.visualPreset, visibleProjection.bounds) }
     finally { raster.lineGuide?.dispose(); raster.lineGuide = undefined }
   }
   try {

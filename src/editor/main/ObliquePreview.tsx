@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Box, Download, Move, RotateCcw, X } from 'lucide-react'
 import type { ProjectBundle } from '../../shared/model/project'
 import type { Audience } from '../../shared/projection/types'
+import { hasTabletopPaint } from '../../shared/visual/art-style'
 import { DEFAULT_OBLIQUE_CAMERA } from '../../platform/browser/render/oblique-camera'
 import type { ObliquePreviewMode } from '../../platform/browser/render/oblique-renderer'
 import { useObliqueView } from '../native-canvas/useObliqueView'
@@ -100,7 +101,7 @@ function ObliqueDialog({ bundle, audience, floorId, hiddenLayerIds, open, mode, 
       <label>俯角 <input type="range" aria-label="俯角" min={30} max={90} step={1} value={Math.round(camera.elevationDeg)} disabled={!ready} onChange={event => setCamera(current => ({ ...current, elevationDeg: Number(event.target.value) }))}/></label>
       <label>缩放 <input type="range" aria-label="3D 缩放" min={.65} max={4} step={.05} value={camera.zoom} disabled={!ready} onChange={event => setZoom(Number(event.target.value))}/></label>
       <label><input type="checkbox" checked={!!camera.fadeCanopy} onChange={event => setCamera(current => ({ ...current, fadeCanopy: event.target.checked }))}/>近处树冠淡出</label>
-      <label><input type="checkbox" checked={!!camera.showBase} disabled={!ready} onChange={event => setCamera(current => ({ ...current, showBase: event.target.checked }))}/>地图底座</label>
+      <label><input type="checkbox" checked={camera.showBase ?? hasTabletopPaint(bundle.project.document.artStyle)} disabled={!ready} onChange={event => setCamera(current => ({ ...current, showBase: event.target.checked }))}/>地图底座</label>
       <button type="button" className="secondary" onClick={() => setCamera(DEFAULT_OBLIQUE_CAMERA)} disabled={!ready}><RotateCcw size={15}/>重置视角</button>
       <button type="button" className="primary" disabled={!ready || exporting} onClick={() => void exportFrame()}><Download size={15}/>{exporting ? '正在出图…' : '导出当前画面'}</button>
       {exporting && <button type="button" className="secondary" onClick={() => exportTask.current?.abort()}>取消出图</button>}

@@ -6,23 +6,26 @@ import { getVerifiedProjectBundle, validateProjectBundle, validateProjectSnapsho
 import { excavationFloor } from '../../../shared/projection/excavation.js'
 import { projectEditorScene, projectScene } from '../../../shared/projection/projection.js'
 import type { Audience, Projection } from '../../../shared/projection/types.js'
+import { hasTabletopPaint } from '../../../shared/visual/art-style.js'
 import { directionToLight } from '../../../shared/visual/directional-light.js'
 import { browserProjectValidation } from '../project-validation'
 import { decodeRequired, encodePng, PNG_MAX_LONG_EDGE, prepareRasterArtwork, publicExcavationWalls, renderRasterProjection, type RasterSources } from './canvas-renderer'
 import { pointsBounds } from './geometry.js'
 import { intersectsVisualBounds } from './visual-geometry.js'
-import { mountObliqueMesh, ObliqueMesh, rectangle, type SpatialPoint } from './oblique-mesh'
+import { mountObliqueMesh, ObliqueMesh, ObliqueVertexBudgetError, rectangle, type SpatialPoint } from './oblique-mesh'
 import { DEFAULT_OBLIQUE_CAMERA, type ObliqueCamera } from './oblique-camera'
 import { addMapBase, addWorldSurfaces, addWorldWalls, colorRgb, planSpatialEarthenRoads, spatialPrivacyMask } from './oblique-surfaces'
 import { projectGround } from './projected-ground.js'
 import { addSpatialProps } from './oblique-props'
 import { applyObliqueShadows, bakeObliqueShadows } from './oblique-shadows'
+import type { VisualRenderPreset } from './visual-preset'
 
 export { DEFAULT_OBLIQUE_CAMERA, type ObliqueCamera } from './oblique-camera'
 export type ObliquePreviewMode = 'normal' | 'performance'
 
 interface ObliqueOptions {
   audience: Audience
+  visualPreset?: VisualRenderPreset
   floorId?: string
   signal?: AbortSignal
   hiddenLayerIds?: ReadonlySet<string>
@@ -77,12 +80,12 @@ function frameCanvas(width: number, height: number) {
   return canvas
 }
 
-function cameraSettings(input: ObliqueCamera): ObliqueCamera {
+function cameraSettings(input: ObliqueCamera, visualPreset?: VisualRenderPreset): ObliqueCamera {
   const { azimuthDeg, elevationDeg, zoom, targetMm, fadeCanopy, showBase } = input
   if (!Number.isFinite(azimuthDeg) || !Number.isFinite(elevationDeg) || !Number.isFinite(zoom)
     || elevationDeg < 30 || elevationDeg > 90 || zoom < .65 || zoom > 4
     || (targetMm && (!Number.isFinite(targetMm.x) || !Number.isFinite(targetMm.y)))) throw new Error('3D 取景参数不合法。')
-  return { azimuthDeg, elevationDeg, zoom, targetMm: targetMm && { ...targetMm }, fadeCanopy, showBase }
+  return { azimuthDeg, elevationDeg, zoom, targetMm: targetMm && { ...targetMm }, fadeCanopy, showBase: showBase ?? (visualPreset === 'tabletop-handpainted' ? true : undefined) }
 }
 
 async function prepare(input: ProjectBundle, options: ObliqueOptions,
@@ -100,6 +103,7 @@ async function prepare(input: ProjectBundle, options: ObliqueOptions,
   metrics.validationMs = performance.now() - started
   checkCancelled(signal)
   const { document: scene, appearance, assets, authoringSources } = bundle.project
+  const effectiveVisualPreset = options.visualPreset ?? (hasTabletopPaint(scene.artStyle) ? 'tabletop-handpainted' : undefined)
   const floorId = options.floorId ?? defaultDisplayFloorId(scene)
   if (!floorId) throw new Error('请先选择要取景的楼层。')
   const stack = floorDisplayStack(scene, floorId)
@@ -110,8 +114,11 @@ async function prepare(input: ProjectBundle, options: ObliqueOptions,
   metrics.projectionMs = performance.now() - started - metrics.validationMs
   const projection = projections.at(-1)!
   const bounds = projection.bounds
-  const sources: RasterSources = { assetRefs: scene.assets, assets, resources: bundle.resources, vectorSources: authoringSources }
-  const mesh = new ObliqueMesh()
+  const sources: RasterSources = { assetRefs: scene.assets, assets, resources: bundle.resources, vectorSources: authoringSources,
+    ...(effectiveVisualPreset && { materialDefinitions: scene.materials }) }
+  const painterly = effectiveVisualPreset === 'tabletop-handpainted'
+  let mesh = new ObliqueMesh(painterly)
+  const floors: ((target: ObliqueMesh, painterlyDetails: boolean) => Promise<void>)[] = []
   const ownedCanvases = new Set<HTMLCanvasElement>(), bitmaps = new Map<string, ImageBitmap>()
   const atlases: Atlas[] = []
   const maxAtlasEdge = previewMode === 'performance' ? PERFORMANCE_ATLAS_EDGE : preview ? 1536 : PNG_MAX_LONG_EDGE
@@ -130,7 +137,7 @@ async function prepare(input: ProjectBundle, options: ObliqueOptions,
     return canvas
   }
   const sun = directionToLight(projection.visual?.environment)
-  const background = colorRgb(projection.rooms.length && !projection.terrain.length ? '#272c2b' : projection.outputBackground?.mode === 'solid' ? projection.outputBackground.color : '#272d31')
+  const background = colorRgb(painterly ? '#23201e' : projection.rooms.length && !projection.terrain.length ? '#272c2b' : projection.outputBackground?.mode === 'solid' ? projection.outputBackground.color : '#272d31')
   try {
     for (const [index, projected] of projections.entries()) {
       if (preview) await letBrowserPaint()
@@ -174,7 +181,8 @@ async function prepare(input: ProjectBundle, options: ObliqueOptions,
       finally { for (const image of raster.styled?.values() ?? []) ownedCanvases.add(image) }
       metrics.artworkMs += performance.now() - artworkStarted
       const atlasStarted = performance.now()
-      const texture = await renderRasterProjection(sources, base, { audience, floorId: projected.floorId, longEdgePx, signal, spatialTexture: 'base', spatialRaster: raster })
+      const texture = await renderRasterProjection(sources, base, { audience, floorId: projected.floorId, longEdgePx, signal,
+        spatialTexture: 'base', spatialRaster: raster, visualPreset: effectiveVisualPreset })
       ownedCanvases.add(texture)
       metrics.atlasMs += performance.now() - atlasStarted
       metrics.atlasPixels += texture.width * texture.height
@@ -186,28 +194,50 @@ async function prepare(input: ProjectBundle, options: ObliqueOptions,
       applyObliqueShadows(texture, shadow)
       atlases.push({ key: texture, projection: base, longEdgePx, shadow })
       metrics.shadowMs += performance.now() - shadowStarted
-      const meshStarted = performance.now()
-      mesh.useLight(directionToLight(projected.visual?.environment))
-      const images = new Map<string, ImageBitmap | HTMLCanvasElement>(raster.byAssetId)
-      for (const [id, image] of raster.styled ?? []) images.set(id, image)
-      const surfaces = { mesh, projection: projected, texture, images, privacy, zOffset, blankGround: floorGround, temporaryCanvas, ground, earthenSteps }
-      if (first) addMapBase(surfaces)
-      addWorldSurfaces(surfaces)
-      addWorldWalls(surfaces, walls, preservedWalls)
-      await addSpatialProps(surfaces, decalIds, signal, preview ? letBrowserPaint : undefined)
-      if (projected.masks.length && !floorGround) {
-        // Paint the fixed mask into the actual scene. Geometry is already
-        // filtered and the same opaque mask also clips raised model fragments.
-        const [a, b, c, d] = rectangle(local).map(({ x, y }): SpatialPoint => [x, y, zOffset + 1])
-        mesh.quad({ image: texture, unlit: true, coverage: privacy }, [a, b, c, d])
+      const buildFloor = async (target: ObliqueMesh, painterlyDetails: boolean) => {
+        checkCancelled(signal)
+        const meshStarted = performance.now()
+        target.useLight(directionToLight(projected.visual?.environment))
+        const images = new Map<string, ImageBitmap | HTMLCanvasElement>(raster.byAssetId)
+        for (const [id, image] of raster.styled ?? []) images.set(id, image)
+        const surfaces = { mesh: target, painterlyDetails, projection: projected, texture, images, privacy, zOffset, blankGround: floorGround, temporaryCanvas, ground, earthenSteps }
+        if (first) addMapBase(surfaces)
+        addWorldSurfaces(surfaces)
+        addWorldWalls(surfaces, walls, preservedWalls)
+        await addSpatialProps(surfaces, decalIds, signal, preview ? letBrowserPaint : undefined)
+        if (projected.masks.length && !floorGround) {
+          // Paint the fixed mask into the actual scene. Geometry is already
+          // filtered and the same opaque mask also clips raised model fragments.
+          const [a, b, c, d] = rectangle(local).map(({ x, y }): SpatialPoint => [x, y, zOffset + 1])
+          target.quad({ image: texture, unlit: true, coverage: privacy }, [a, b, c, d])
+        }
+        metrics.meshMs += performance.now() - meshStarted
       }
-      metrics.meshMs += performance.now() - meshStarted
+      if (painterly) floors.push(buildFloor)
+      else await buildFloor(mesh, false)
+    }
+    if (painterly) {
+      const bakedCanvases = new Set(ownedCanvases)
+      try {
+        for (const buildFloor of floors) await buildFloor(mesh, true)
+      } catch (error) {
+        if (!(error instanceof ObliqueVertexBudgetError)) throw error
+        // Keep the atlas and lighting. Large scenes can reuse the original
+        // geometry density without spending another texture bake.
+        mesh.batches.clear()
+        for (const canvas of ownedCanvases) if (!bakedCanvases.has(canvas)) {
+          canvas.width = canvas.height = 0
+          ownedCanvases.delete(canvas)
+        }
+        mesh = new ObliqueMesh(true)
+        for (const buildFloor of floors) await buildFloor(mesh, false)
+      }
     }
     checkCancelled(signal)
     metrics.decodedImages = bitmaps.size
     metrics.triangles = mesh.triangleCount
     metrics.batches = mesh.batches.size
-    return { mesh, sun, background, bounds, sources, atlases, bundle, metrics, started, release }
+    return { mesh, sun, background, bounds, sources, atlases, bundle, visualPreset: effectiveVisualPreset, metrics, started, release }
   } catch (failure) {
     release()
     throw failure
@@ -241,7 +271,7 @@ export async function prepareObliquePreview(canvas: HTMLCanvasElement, input: Pr
   const baseTextureEdge = built.atlases[0].longEdgePx
   let mode = initialMode
   let refinement = new AbortController()
-  let camera = DEFAULT_OBLIQUE_CAMERA
+  let camera = cameraSettings(DEFAULT_OBLIQUE_CAMERA, built.visualPreset)
   let pendingRefinement: Promise<void> | undefined
   const drawPreview = () => {
     view.setDetailed(mode === 'normal' && (camera.zoom > 1.2 || Math.max(canvas.width, canvas.height) > baseTextureEdge))
@@ -277,7 +307,7 @@ export async function prepareObliquePreview(canvas: HTMLCanvasElement, input: Pr
         await letBrowserPaint()
         checkCancelled(active)
         const image = await renderRasterProjection(built.sources, atlas.projection, { audience: options.audience,
-          floorId: atlas.projection.floorId, longEdgePx, signal: active, spatialTexture: 'detail' })
+          floorId: atlas.projection.floorId, longEdgePx, signal: active, spatialTexture: 'detail', visualPreset: built.visualPreset })
         try {
           checkCancelled(active)
           applyObliqueShadows(image, atlas.shadow)
@@ -294,7 +324,7 @@ export async function prepareObliquePreview(canvas: HTMLCanvasElement, input: Pr
     bounds: built.bounds,
     cacheable,
     setMode,
-    draw: (next: ObliqueCamera) => { camera = cameraSettings(next); return drawPreview() },
+    draw: (next: ObliqueCamera) => { camera = cameraSettings(next, built.visualPreset); return drawPreview() },
     refine: (zoom: number, signal?: AbortSignal) => refine(Math.max(canvas.width, canvas.height), zoom, signal),
     exportPng(output: ObliqueOutput) {
       const signal = output.signal ? AbortSignal.any([output.signal, lifetime.signal]) : lifetime.signal
@@ -317,13 +347,14 @@ function outputSize({ longEdgePx, aspectRatio = 1.28 }: ObliqueOutput) {
 
 export async function renderObliqueProject(input: ProjectBundle, options: ObliqueOptions & ObliqueOutput) {
   const { longEdgePx, signal } = options
-  const camera = cameraSettings(options.camera ?? DEFAULT_OBLIQUE_CAMERA)
+  const camera = cameraSettings(options.camera ?? DEFAULT_OBLIQUE_CAMERA, options.visualPreset)
   const { width, height } = outputSize(options)
   const viewport = frameCanvas(width, height)
-  const view = mount(viewport, await prepare(input, options, { textureSize: Math.max(1536, longEdgePx), textureZoom: camera.zoom }), options)
+  const built = await prepare(input, options, { textureSize: Math.max(1536, longEdgePx), textureZoom: camera.zoom })
+  const view = mount(viewport, built, options)
   try {
     checkCancelled(signal)
-    view.draw(camera)
+    view.draw(cameraSettings(camera, built.visualPreset))
     const output = frameCanvas(width, height)
     const context = output.getContext('2d', { willReadFrequently: true })
     if (!context) throw new Error('无法读取 3D 出图缓冲。')

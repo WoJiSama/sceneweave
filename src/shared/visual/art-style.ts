@@ -63,6 +63,7 @@ const themeLineRecipeSchema = themeRecipeSchema.extend({ effects: themeLineEffec
 const sceneThemeSchema = z.object({
   version: z.literal(2),
   materialDrawing: z.literal(1).optional(),
+  tabletopPaint: z.literal(1).optional(),
   active: z.enum(artStyleModes),
   original: colorFilterSchema,
   presets: z.object({ handDrawn: themeRecipeSchema, tea: themeRecipeSchema, lineArt: themeLineRecipeSchema }).strict(),
@@ -128,9 +129,13 @@ export function defaultSceneArtStyle(): SceneTheme {
   return style
 }
 
-/** The material drawing is a base layer. Legacy projects keep their saved paint. */
+export function hasTabletopPaint(style: SceneArtStyle | undefined): boolean {
+  return style?.version === 2 && style.tabletopPaint === 1
+}
+
+/** New maps start with material brushwork and tabletop paint. */
 export function newMapArtStyle(): SceneTheme {
-  return { ...defaultSceneArtStyle(), materialDrawing: 1 }
+  return { ...defaultSceneArtStyle(), materialDrawing: 1, tabletopPaint: 1 }
 }
 
 export function enabledArtStylePresets(active: ArtStyleMode): readonly ArtStylePreset[] {

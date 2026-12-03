@@ -73,6 +73,7 @@ export function spatialPrivacyMask(projection: Projection, temporaryCanvas: NewC
 
 export interface SurfaceMeshes {
   mesh: ObliqueMesh
+  painterlyDetails?: boolean
   projection: Projection
   texture: HTMLCanvasElement
   images: ReadonlyMap<string, HTMLCanvasElement | ImageBitmap>
@@ -662,6 +663,23 @@ export function addMapBase(input: SurfaceMeshes) {
   }, blankGround ? 0 : Infinity)
   const top = (Number.isFinite(lowest) ? lowest : 0) - 2
   const { bounds } = projection, outline = rectangle(bounds)
+  const indoorPlinth = mesh.painterly && projection.rooms.length > 0 && !projection.terrain.length
+  if (indoorPlinth || input.painterlyDetails) {
+    const thickness = Math.max(550, Math.min(800, Math.max(bounds.width, bounds.height) * .032))
+    const rim = top - thickness, seam = rim + 155
+    const rimOutline = rectangle({ x: bounds.x - 70, y: bounds.y - 70, width: bounds.width + 140, height: bounds.height + 140 })
+    const facing: MeshMaterial = { mapBase: true, color: colorRgb(indoorPlinth ? '#3D2C23' : '#806247'),
+      grounding: { base: seam, depth: thickness * .55 } }
+    if (indoorPlinth) {
+      const cap: MeshMaterial = { mapBase: true, color: colorRgb('#2E2925'), unlit: true }
+      mesh.solid(cap, outline, seam, top, 800, true, facing)
+    } else mesh.solid(facing, outline, seam, top)
+    const walnut: MeshMaterial = { mapBase: true, color: colorRgb(indoorPlinth ? '#31221B' : '#493024') }
+    const bevel: MeshMaterial = { mapBase: true, color: colorRgb(indoorPlinth ? '#5B3E2E' : '#78563c') }
+    mesh.solid(walnut, rimOutline, rim, seam - 50, 800, false)
+    bevelBand(mesh, bevel, rimOutline, outline, seam - 50, seam)
+    return
+  }
   const thickness = Math.max(320, Math.min(2100, Math.max(bounds.width, bounds.height) * .036))
   const rim = top - thickness * .18, bed = top - thickness * .58
   mesh.solid({ mapBase: true, color: colorRgb('#6c5b45') }, outline, rim, top)
@@ -997,15 +1015,87 @@ export function addWorldSurfaces(input: SurfaceMeshes) {
   for (const road of gradedRoads) addGradedRoad(input, road, painted)
 }
 
+function bevelBand(mesh: ObliqueMesh, material: MeshMaterial, lower: PointMm[], upper: PointMm[], low: number, high: number) {
+  for (let i = 0; i < lower.length; i++) {
+    const next = (i + 1) % lower.length
+    mesh.quad(material, [atHeight(lower[i], low), atHeight(lower[next], low), atHeight(upper[next], high), atHeight(upper[i], high)])
+  }
+}
+
+function addPaintedWall(mesh: ObliqueMesh, { wall, polygons }: WallGeometry, style: MeshMaterial, floor: number, height: number, tile: number) {
+  const width = wall.thicknessMm
+  const material = (color: string): MeshMaterial => ({ color: colorRgb(color), wall: style.wall, privacy: style.privacy, grounding: style.grounding })
+  const footing = material('#77604a'), coping = material('#70533b'), bevel = material('#937558')
+  const timber = material('#6b4527'), sill = material('#946b46'), oak = material('#7d4e28')
+  const glass: MeshMaterial = { ...material('#9dc5ce'), opacity: .76, unlit: true }
+  const sillGlow: MeshMaterial = { ...material('#e6ce9b'), opacity: .55, unlit: true }
+  const masonry = (polygon: PointMm[], bottom: number, top: number) => {
+    const plinth = bottom === 0 ? Math.min(140, (top - bottom) * .24) : 0
+    const lip = top === height ? Math.min(82, (top - bottom) * .28) : 0
+    const shoulder = floor + top - lip
+    if (plinth > 0) mesh.solid(footing, polygon, floor, floor + plinth, tile, false)
+    mesh.solid(style, polygon, floor + bottom + plinth, shoulder, tile, !lip)
+    if (lip <= 0) return
+    const center = polygon.reduce((sum, p) => ({ x: sum.x + p.x / polygon.length, y: sum.y + p.y / polygon.length }), { x: 0, y: 0 })
+    const inset = polygon.map(p => {
+      const fraction = Math.min(.08, Math.min(width * .09, 14) / Math.max(1, Math.hypot(p.x - center.x, p.y - center.y)))
+      return { x: mix(p.x, center.x, fraction), y: mix(p.y, center.y, fraction) }
+    })
+    mesh.solid(coping, polygon, shoulder, floor + top - lip * .23, tile, false)
+    bevelBand(mesh, bevel, polygon, inset, floor + top - lip * .23, floor + top)
+    mesh.cap(coping, [inset], () => floor + top, () => [0, 0])
+  }
+  for (const polygon of polygons) masonry(polygon, 0, height)
+  for (const opening of wall.openings) {
+    const [bottom, top] = spatialOpeningRange(opening, height)
+    const a = opening.start, b = opening.end, length = Math.hypot(b.x - a.x, b.y - a.y)
+    if (length <= 0 || top <= bottom) continue
+    const along = (mm: number) => ({ x: mix(a.x, b.x, mm / length), y: mix(a.y, b.y, mm / length) })
+    const band = corridor(a, b, width)
+    if (bottom > 0) masonry(band, 0, bottom)
+    if (top < height) masonry(band, top, height)
+    const jamb = Math.min(64, length * .14), rail = Math.min(82, (top - bottom) * .15)
+    const segment = (material: MeshMaterial, from: number, to: number, depth: number, low: number, high: number) =>
+      mesh.solid(material, corridor(along(from), along(to), depth), floor + low, floor + high)
+    const frameDepth = width * .94, innerTop = top - rail
+    const innerBottom = bottom + (opening.kind === 'window' ? rail : Math.min(24, rail))
+    segment(opening.kind === 'window' ? sill : timber, 0, length, width * 1.08, bottom, innerBottom)
+    segment(timber, 0, length, frameDepth, innerTop, top)
+    segment(timber, 0, jamb, frameDepth, innerBottom, innerTop)
+    segment(timber, length - jamb, length, frameDepth, innerBottom, innerTop)
+    if (opening.kind === 'window') {
+      const mullion = Math.min(40, jamb * .7)
+      segment(timber, (length - mullion) / 2, (length + mullion) / 2, frameDepth * .62, innerBottom, innerTop)
+      if (opening.state === 'closed') {
+        const left = along(jamb), right = along(length - jamb), shine = floor + innerBottom + rail * .54
+        mesh.side(glass, left, right, shine, shine, floor + innerTop, floor + innerTop)
+        mesh.side(sillGlow, left, right, floor + innerBottom, floor + innerBottom, shine, shine)
+      }
+    } else if (opening.state === 'closed') {
+      const depth = Math.min(65, width * .5)
+      segment(oak, jamb, length - jamb, depth, innerBottom, innerTop)
+      for (const t of [.25, .5, .75]) {
+        const center = mix(jamb, length - jamb, t), groove = Math.min(5, jamb * .17)
+        segment(timber, center - groove, center + groove, depth + Math.min(5, width * .1), innerBottom, innerTop)
+      }
+    }
+  }
+}
+
 export function addWorldWalls(input: SurfaceMeshes, walls: readonly WallGeometry[], preservedWalls?: ReadonlySet<string>) {
   const { mesh, projection, ground } = input
-  for (const { wall, polygons } of walls) {
+  for (const geometry of walls) {
+    const { wall, polygons } = geometry
     const { floor, fade } = spatialWallFrame(projection, ground, wall)
     const privacy = preservedWalls?.has(wall.id) ? undefined : input.privacy
     const style = { ...paintStyle(input, wall.style, '#a99a7d'), wall: fade, privacy }
     const tile = wall.style?.base.tileSizeMm.width ?? 650
     const height = spatialWallHeight(wall)
-    for (const polygon of polygons) mesh.solid(style, polygon, floor, floor + height, tile)
+    if (input.painterlyDetails) {
+      addPaintedWall(mesh, geometry, { ...style, grounding: { base: floor, depth: height * .25 } }, floor, height, tile)
+      continue
+    }
+    for (const polygon of polygons) mesh.solid(input.mesh.painterly ? { ...style, grounding: { base: floor, depth: height * .25 } } : style, polygon, floor, floor + height, tile)
     for (const opening of wall.openings) {
       const width = wall.thicknessMm
       const frame: MeshMaterial = { color: colorRgb('#776049'), privacy, wall: fade }

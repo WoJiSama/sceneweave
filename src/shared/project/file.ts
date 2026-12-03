@@ -15,13 +15,14 @@ import { inspectBoundedZip, projectDocumentPath, projectEnvelopePathBudget, zipP
 import { checkProjectReader, PROJECT_EXTENSIONS_READER_VERSION, PROJECT_FORMAT, PROJECT_LANDSCAPE_READER_VERSION, PROJECT_REGION_OUTLINE_READER_VERSION, PROJECT_SCHEMA_VERSION,
   PROJECT_TERRAIN_FINISH_READER_VERSION, PROJECT_VOLCANO_LAYOUT_READER_VERSION, PROJECT_INTERIOR_PROGRAM_READER_VERSION, PROJECT_NATURAL_EDGE_READER_VERSION,
   PROJECT_WEATHERED_EDGE_READER_VERSION, PROJECT_MAP_LAYOUT_READER_VERSION, PROJECT_TIMBER_DECK_READER_VERSION,
-  PROJECT_INLAND_TERRAIN_READER_VERSION, PROJECT_CANYON_DETAIL_READER_VERSION, PROJECT_WRITER_BUILD } from './format.js'
+  PROJECT_INLAND_TERRAIN_READER_VERSION, PROJECT_CANYON_DETAIL_READER_VERSION, PROJECT_TABLETOP_PAINT_READER_VERSION, PROJECT_WRITER_BUILD } from './format.js'
 import { decodeSceneCoordinates, encodeSceneCoordinates } from '../aggregates/scene-coordinates.js'
 import { LANDSCAPE_GROUND_SCATTER_VERSION } from '../geometry/scatter-algorithm.js'
 import { VOLCANO_CALDERA_VERSION } from '../generation/domains/volcano/contracts.js'
 import { MIXED_VOLCANO_LAYOUT_VERSION } from '../generation/domains/mixed/contracts.js'
 import { INTERIOR_PROGRAM_VERSION } from '../generation/domains/interior/contracts.js'
 import { CANYON_DETAIL_FINISH, INLAND_TERRAIN_VERSION } from '../terrain-generation/recipe-capabilities.js'
+import { hasTabletopPaint } from '../visual/art-style.js'
 
 export type PackageRole = 'scene' | 'identity' | 'appearance' | 'sources' | 'extensions' | 'history'
   | 'snapshot-scene' | 'snapshot-identity' | 'snapshot-appearance' | 'snapshot-sources' | 'snapshot-extensions' | 'asset' | 'license' | 'source'
@@ -42,6 +43,7 @@ const rootPaths = { scenePath: 'scene.json', identityPath: 'identity.json', appe
 const extensionsPath = (scenePath: string) => scenePath.replace(/scene\.json$/, 'extensions.json')
 const containsExtensions = (entries: ManifestEntry[]) => entries.some(entry => entry.role === 'extensions' || entry.role === 'snapshot-extensions')
 function documentReaderVersion(document: ProjectData['document'] | undefined) {
+  if (hasTabletopPaint(document?.artStyle)) return PROJECT_TABLETOP_PAINT_READER_VERSION
   const terrain = Object.values(document?.terrainAreas ?? {})
   const recipes = Object.values(document?.generation?.legacy.recipes ?? {})
   const decks = Object.values(document?.paths ?? {}).map(path => path?.assembly?.bridge?.deckAppearance)

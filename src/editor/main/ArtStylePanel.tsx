@@ -1,7 +1,7 @@
-import { useState, type ReactNode } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import type { EditableProject } from '../../application/workspace/project'
 import { inspectImageEnhancementTarget } from '../../platform/browser/content/image-enhancement'
-import { ART_STYLE_DEFAULTS, ART_STYLE_PRESETS, CURRENT_BITMAP_LINE_VERSION, CURRENT_LINE_ART_PAINT_VERSION, defaultSceneArtStyle, enabledArtStylePresets, setArtStyleEnabled, upgradeSceneArtStyle,
+import { ART_STYLE_DEFAULTS, ART_STYLE_PRESETS, CURRENT_BITMAP_LINE_VERSION, CURRENT_LINE_ART_PAINT_VERSION, defaultSceneArtStyle, enabledArtStylePresets, hasTabletopPaint, setArtStyleEnabled, upgradeSceneArtStyle,
   type ArtStyleParameters, type ArtStylePreset, type ArtStyleRecipe, type SceneArtStyle, type SceneTheme, type ThemeEffects } from '../../shared/visual/art-style'
 import type { ColorFilter } from '../../shared/visual/color-filter'
 import { ArtStyleSlider, ColorFilterControls } from './ColorFilterControls'
@@ -78,6 +78,7 @@ function ThemeEffectsControls({ value, style, structured, onChange }: {
 
 export default function ArtStylePanel({ value, disabled, dirty, ready, comparing, alternatives, selectedSide, hasStructuredArtwork, selectedBitmap, localPaint, onChange, onCopyFilter, onToggleComparison, onSelectSide, onAdopt, onCancel }: Props) {
   const target = alternatives ? selectedSide : 'map'
+  const tabletopDescription = useId()
   const [editing, setEditing] = useState<Partial<Record<'map' | ArtStyleSide, ArtStylePreset>>>({})
   const enabled = enabledArtStylePresets(value.active)
   const selectedPreset = (style: SceneArtStyle, target: 'map' | ArtStyleSide) => {
@@ -123,6 +124,16 @@ export default function ArtStylePanel({ value, disabled, dirty, ready, comparing
     </label>
   })
   return <fieldset disabled={disabled} aria-label="全图画风">
+    {value.version === 2 && <section className="art-style-module">
+      <label className="art-style-toggle">
+        <input type="checkbox" checked={hasTabletopPaint(value)} aria-describedby={tabletopDescription} onChange={event => {
+          const { tabletopPaint: _paint, ...style } = value
+          onChange(event.currentTarget.checked ? { ...style, tabletopPaint: 1 } : style)
+        }}/>
+        <span>明快桌游手绘质感</span>
+      </label>
+      <p id={tabletopDescription} className="asset-muted">开启暖光壁影、水岸高光与 3D 沙盘底座，随时可关闭恢复纯原画。</p>
+    </section>}
     <div className="art-style-actions" role="group" aria-label="画风对比方式">
       <button type="button" className="secondary" aria-pressed={!!alternatives} onClick={() => onToggleComparison('alternatives')}>
         {alternatives ? '退出两侧对比' : '两侧画风对比'}
@@ -162,10 +173,10 @@ export default function ArtStylePanel({ value, disabled, dirty, ready, comparing
           : '当前画风可调色和加纸纹。可用的分层笔触取决于素材和画风版本。'}</p>
     </>}
     {value.version === 2 && filter && <>
-      <label className="asset-check"><input type="checkbox" checked={!!value.materialDrawing} onChange={event => {
+      <label className="art-style-toggle"><input type="checkbox" checked={!!value.materialDrawing} onChange={event => {
         const { materialDrawing: _drawing, ...rest } = value
         onChange(event.target.checked ? { ...rest, materialDrawing: 1 } : rest)
-      }}/>按材质绘制笔触</label>
+      }}/><span>按材质绘制笔触</span></label>
       <ColorFilterControls key={`${target}:${current ?? 'original'}`} value={filter} original={!current}
         onChange={next => onChange(withFilter(value, current, next))}/>
       {current && effects && <ThemeEffectsControls value={effects} style={current} structured={canPaintStructure}

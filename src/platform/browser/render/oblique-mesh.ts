@@ -19,6 +19,7 @@ export interface MeshMaterial {
   coverage?: MeshMask
   privacy?: MeshMask
   mapBase?: true
+  grounding?: { base: number; depth: number }
 }
 
 const radians = (n: number) => n * Math.PI / 180
@@ -30,7 +31,13 @@ export const atHeight = (point: PointMm, z: number): SpatialPoint => [point.x, p
 export const rectangle = ({ x, y, width, height }: BoundsMm): PointMm[] =>
   [{ x, y }, { x: x + width, y }, { x: x + width, y: y + height }, { x, y: y + height }]
 
+export class ObliqueVertexBudgetError extends Error {
+  constructor() { super('斜俯视几何超出预览预算，请缩小楼层内容后再试。') }
+}
+
 export class ObliqueMesh {
+  constructor(readonly painterly = false) {}
+
   readonly batches = new Map<MeshMaterial, number[]>()
   private readonly materialAliases = new WeakMap<MeshMaterial, MeshMaterial>()
   private readonly opaqueMaterials = new Map<string, MeshMaterial>()
@@ -69,12 +76,14 @@ export class ObliqueMesh {
     return existing
   }
 
-  triangle(material: MeshMaterial, points: [SpatialPoint, SpatialPoint, SpatialPoint], uv: [UV, UV, UV], normal?: SpatialPoint) {
-    if (this.vertexCount + 3 > 900_000) throw new Error('斜俯视几何超出预览预算，请缩小楼层内容后再试。')
+  triangle(material: MeshMaterial, points: [SpatialPoint, SpatialPoint, SpatialPoint], uv: [UV, UV, UV], normal?: SpatialPoint,
+    vertexNormals?: [SpatialPoint, SpatialPoint, SpatialPoint]) {
+    if (this.vertexCount + 3 > 900_000) throw new ObliqueVertexBudgetError()
     this.vertexCount += 3
     const [a, b, c] = points
     const u: SpatialPoint = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], v: SpatialPoint = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
     const n = normal ?? unit([u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]])
+    const grounding = material.grounding
     material = this.batchMaterial(material)
     let vertices = this.batches.get(material)
     if (!vertices) {
@@ -83,7 +92,8 @@ export class ObliqueMesh {
       this.batches.set(material, vertices)
     }
     for (let i = 0; i < 3; i++) {
-      vertices.push(...points[i], ...n, ...uv[i])
+      vertices.push(...points[i], ...(vertexNormals?.[i] ?? n), ...uv[i])
+      if (this.painterly) vertices.push(grounding ? Math.max(0, Math.min(1, (points[i][2] - grounding.base) / grounding.depth)) : 1)
       if (material.mapBase) this.baseBottom = Math.min(this.baseBottom, points[i][2])
       else this.bottom = Math.min(this.bottom, points[i][2])
       this.top = Math.max(this.top, points[i][2])
@@ -145,16 +155,27 @@ export class ObliqueMesh {
   }
 }
 
-const vertexSource = `
+const vertexSource = (painterly: boolean) => `
   attribute vec3 aPosition;
   attribute vec3 aNormal;
-  attribute vec2 aUv;
+  attribute vec2 aUv;${painterly ? `
+  attribute float aGrounding;
+  uniform float uStudio;
+  varying float vGrounding;` : ''}
   uniform vec3 uCenter;
   uniform vec2 uYaw, uPitch, uScale;
   uniform float uDepth;
   varying vec3 vNormal;
   varying vec2 vUv, vWorld;
-  void main() {
+  void main() {${painterly ? `
+      vGrounding = aGrounding;
+      if (uStudio > .5) {
+        vWorld = aPosition.xy;
+        vNormal = vec3(0.0, 0.0, 1.0);
+        vUv = vec2(0.0);
+        gl_Position = vec4(aPosition.xy, .999, 1.0);
+        return;
+      }` : ''}
     vec3 p = aPosition - uCenter;
     float x = dot(p.xy, uYaw);
     float y = dot(p.xy, vec2(-uYaw.y, uYaw.x));
@@ -166,7 +187,7 @@ const vertexSource = `
   }
 `
 
-const fragmentSource = `
+const fragmentSource = (painterly: boolean) => `
   precision highp float;
   uniform sampler2D uImage, uCoverage, uPrivacy;
   uniform vec4 uCoverageBounds, uPrivacyBounds;
@@ -174,7 +195,20 @@ const fragmentSource = `
   uniform float uOpacity, uRepeat, uUnlit, uAlphaCutoff;
   varying vec3 vNormal;
   varying vec2 vUv, vWorld;
-  void main() {
+${painterly ? `  uniform float uStudio;
+  uniform vec4 uStudioShadow;
+  varying float vGrounding;` : ''}
+  void main() {${painterly ? `
+      if (uStudio > .5) {
+        float falloff = smoothstep(.05, 1.26, length((vWorld - vec2(-.12, .18)) * vec2(.85, 1.0)));
+        vec3 backdrop = mix(vec3(52.0, 48.0, 43.0), vec3(26.0, 24.0, 22.0), falloff);
+        if (uStudioShadow.z > 0.0) {
+          vec2 shadow = (vWorld - uStudioShadow.xy) / uStudioShadow.zw;
+          backdrop *= mix(.67, 1.0, smoothstep(.43, 1.10, length(shadow)));
+        }
+        gl_FragColor = vec4(backdrop / 255.0, 1.0);
+        return;
+      }` : ''}
     vec2 coverageUv = (vWorld-uCoverageBounds.xy)/uCoverageBounds.zw;
     if (texture2D(uCoverage, coverageUv).a < .01) discard;
     vec2 privacyUv = (vWorld-uPrivacyBounds.xy)/uPrivacyBounds.zw;
@@ -182,8 +216,23 @@ const fragmentSource = `
     vec4 texel = texture2D(uImage, uRepeat > .5 ? fract(vUv) : vUv);
     if (texel.a < uAlphaCutoff) discard;
     vec3 n = normalize(vNormal);
+    ${painterly ? `
+    vec3 paint = texel.rgb/texel.a*uColor;
+    if (uUnlit < .5) {
+      float ndl = max(0.0, dot(n, uSun));
+      float up = n.z * .5 + .5;
+      vec3 skyColor = vec3(.82, .89, .99);
+      vec3 sunColor = vec3(1.03, .99, .92);
+      vec3 sky = skyColor * mix(.87, 1.0, smoothstep(.48, 1.0, up));
+      vec3 lit = mix(sky, sunColor, ndl * .90) + sunColor * (.07 * pow(ndl, 3.0));
+      float vertical = 1.0 - smoothstep(.20, .35, abs(n.z));
+      float contact = 1.0 - .18 * vertical * (1.0 - smoothstep(0.0, 1.0, vGrounding));
+      float gray = dot(paint, vec3(.2126, .7152, .0722));
+      paint = max(vec3(0.0), mix(vec3(gray), paint, 1.06)) * lit * contact;
+    }
+    gl_FragColor = vec4(paint, uOpacity * texel.a);` : `
     float shade = mix(.66 + .43*max(0.0,dot(n,uSun)), 1.0, uUnlit);
-    gl_FragColor = vec4(texel.rgb/texel.a*uColor*shade, uOpacity*texel.a);
+    gl_FragColor = vec4(texel.rgb/texel.a*uColor*shade, uOpacity*texel.a);`}
   }
 `
 
@@ -204,6 +253,8 @@ function compile(gl: WebGLRenderingContext | WebGL2RenderingContext, program: We
  * only update uniforms and translucent wall order. */
 export function mountObliqueMesh(canvas: HTMLCanvasElement, mesh: ObliqueMesh, bounds: BoundsMm, sun: SpatialPoint, background: SpatialColor,
   deterministicColor = false) {
+  const { painterly } = mesh
+  const stride = painterly ? 9 : 8
   const options = { alpha: false, antialias: true, preserveDrawingBuffer: true }
   const gl2 = canvas.getContext('webgl2', options) as WebGL2RenderingContext | null
   const gl = gl2 ?? (canvas.getContext('webgl', options) as WebGLRenderingContext | null)
@@ -231,8 +282,8 @@ export function mountObliqueMesh(canvas: HTMLCanvasElement, mesh: ObliqueMesh, b
     gl.getExtension('WEBGL_lose_context')?.loseContext()
   }
   try {
-    compile(gl, program, gl.VERTEX_SHADER, vertexSource)
-    compile(gl, program, gl.FRAGMENT_SHADER, fragmentSource)
+    compile(gl, program, gl.VERTEX_SHADER, vertexSource(painterly))
+    compile(gl, program, gl.FRAGMENT_SHADER, fragmentSource(painterly))
     gl.linkProgram(program)
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? '无法载入 3D 预览。')
     gl.useProgram(program)
@@ -240,6 +291,9 @@ export function mountObliqueMesh(canvas: HTMLCanvasElement, mesh: ObliqueMesh, b
     const u = Object.fromEntries(names.map(name => [name, gl.getUniformLocation(program, name)])) as Record<typeof names[number], WebGLUniformLocation>
     const attributes = [['aPosition', 3, 0], ['aNormal', 3, 3], ['aUv', 2, 6]].map(([name, size, offset]) =>
       ({ index: gl.getAttribLocation(program, String(name)), size: Number(size), offset: Number(offset) }))
+    if (painterly) attributes.push({ index: gl.getAttribLocation(program, 'aGrounding'), size: 1, offset: 8 })
+    const studio = painterly ? gl.getUniformLocation(program, 'uStudio') : null
+    const studioShadow = painterly ? gl.getUniformLocation(program, 'uStudioShadow') : null
     const powerOfTwo = (n: number) => n > 0 && (n & (n - 1)) === 0
     const canMip = (image: TextureSource) => !!gl2 || (powerOfTwo(image.width) && powerOfTwo(image.height))
     const anisotropy = gl.getExtension('EXT_texture_filter_anisotropic')
@@ -290,17 +344,18 @@ export function mountObliqueMesh(canvas: HTMLCanvasElement, mesh: ObliqueMesh, b
     const buffer = gl.createBuffer()!
     buffers.push(buffer)
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
-    const values = new Float32Array(mesh.triangleCount * 24)
+    const vertexCount = mesh.triangleCount * 3
+    const values = new Float32Array((vertexCount + (painterly ? 3 : 0)) * stride)
     let cursor = 0
     const addBatch = ([material, vertices]: BatchEntry) => {
-      const first = cursor / 8
+      const first = cursor / stride
       // Express positions relative to the output origin before float upload.
       // This preserves millimetre detail on maps authored far from zero.
       const min: SpatialPoint = [Infinity, Infinity, Infinity], max: SpatialPoint = [-Infinity, -Infinity, -Infinity]
-      for (let i = 0; i < vertices.length; i += 8, cursor += 8) {
+      for (let i = 0; i < vertices.length; i += stride, cursor += stride) {
         values[cursor] = vertices[i] - bounds.x
         values[cursor + 1] = vertices[i + 1] - bounds.y
-        for (let j = 2; j < 8; j++) values[cursor + j] = vertices[i + j]
+        for (let j = 2; j < stride; j++) values[cursor + j] = vertices[i + j]
         for (let j = 0; j < 3; j++) {
           min[j] = Math.min(min[j], values[cursor + j])
           max[j] = Math.max(max[j], values[cursor + j])
@@ -309,7 +364,7 @@ export function mountObliqueMesh(canvas: HTMLCanvasElement, mesh: ObliqueMesh, b
       const shaderRepeat = material.repeat && material.image && !canMip(material.image)
       const center = min.map((n, i) => (n + max[i]) / 2) as SpatialPoint
       const radius = min.map((n, i) => (max[i] - n) / 2) as SpatialPoint
-      return { material, first, center, radius, count: vertices.length / 8, light: mesh.materialLights.get(material) ?? defaultLight,
+      return { material, first, center, radius, count: vertices.length / stride, light: mesh.materialLights.get(material) ?? defaultLight,
         image: upload(material.image, material.repeat ? 'repeat' : 'color'),
         coverage: upload(material.coverage?.image, 'mask'), privacy: upload(material.privacy?.image ?? null, 'mask'), shaderRepeat }
     }
@@ -327,10 +382,16 @@ export function mountObliqueMesh(canvas: HTMLCanvasElement, mesh: ObliqueMesh, b
         count: rows.reduce((total, row) => total + row.count, 0) })
     }
     const individualBatches = fixed.concat(individualCrowns), combinedBatches = fixed.concat(combinedCrowns)
+    if (painterly) {
+      // One oversized screen-space triangle covers the viewport without a diagonal seam.
+      values.set([-1, -1], cursor)
+      values.set([3, -1], cursor + stride)
+      values.set([-1, 3], cursor + 2 * stride)
+    }
     gl.bufferData(gl.ARRAY_BUFFER, values, gl.STATIC_DRAW)
     for (const { index, size, offset } of attributes) {
       gl.enableVertexAttribArray(index)
-      gl.vertexAttribPointer(index, size, gl.FLOAT, false, 32, offset * 4)
+      gl.vertexAttribPointer(index, size, gl.FLOAT, false, stride * 4, offset * 4)
     }
     let detailed = false
     const setDetailed = (value: boolean) => { detailed = value }
@@ -347,7 +408,8 @@ export function mountObliqueMesh(canvas: HTMLCanvasElement, mesh: ObliqueMesh, b
     }
     gl.enable(gl.DEPTH_TEST)
     gl.depthFunc(gl.LEQUAL)
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+    if (painterly) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
     gl.uniform1i(u.uImage, 0)
     gl.uniform1i(u.uCoverage, 1)
     gl.uniform1i(u.uPrivacy, 2)
@@ -393,6 +455,20 @@ export function mountObliqueMesh(canvas: HTMLCanvasElement, mesh: ObliqueMesh, b
       gl.uniform2f(u.uScale, 2 * scale / canvas.width, 2 * scale / canvas.height)
       gl.uniform1f(u.uDepth, Math.hypot(bounds.width, bounds.height, mesh.top - bottom) * 4)
       gl.disable(gl.BLEND)
+      if (studio) {
+        if (camera.showBase && mesh.baseBottom < 0) {
+          const dx = bounds.width / 2 - centerX, dy = bounds.height / 2 - centerY
+          const x = (dx * cy + dy * sy) / halfWidth
+          const y = ((mesh.baseBottom - centerZ) * cp - (dy * cy - dx * sy) * sp) / halfHeight
+          const radiusY = (Math.abs(sy) * bounds.width + Math.abs(cy) * bounds.height) * sp / (2 * halfHeight)
+          gl.uniform4f(studioShadow, x, y - .048, spanX / (2 * halfWidth) + .05, radiusY + .075)
+        } else gl.uniform4f(studioShadow, 0, 0, 0, 0)
+        gl.depthMask(false)
+        gl.uniform1f(studio, 1)
+        gl.drawArrays(gl.TRIANGLES, vertexCount, 3)
+        gl.uniform1f(studio, 0)
+        gl.depthMask(true)
+      }
       const batches = camera.fadeCanopy && camera.zoom > 1.16 ? individualBatches : combinedBatches
       const translucent: { batch: ReturnType<typeof addBatch>; opacity: number; depth: number }[] = []
       let drawCalls = 0, drawnTriangles = 0

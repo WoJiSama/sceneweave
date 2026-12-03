@@ -12,7 +12,7 @@ import { editorViewBounds } from './editor-render-plan.js'
 import { planFloorShadows } from '../../../shared/projection/floor-shadows.js'
 import { drawFloorShadows } from './floor-shadows.js'
 import { resolvePartitionOutput } from '../../../shared/geometry/partitions.js'
-import { activeArtStyles, activeLineArt, artStyleBrushKey, artStyleLightAmount, sceneArtStyleSchema, usesSeparateArtStyle, type SceneArtStyle } from '../../../shared/visual/art-style.js'
+import { activeArtStyles, activeLineArt, artStyleBrushKey, artStyleLightAmount, hasTabletopPaint, sceneArtStyleSchema, usesSeparateArtStyle, type SceneArtStyle } from '../../../shared/visual/art-style.js'
 import type { NormalizedStaticSvg } from '../../../shared/ai/svg.js'
 import { checkArtStyleSvg } from './art-style-svg.js'
 import { projectMaterialBrushes } from '../../../shared/projection/material-drawing.js'
@@ -151,16 +151,20 @@ async function renderInternal(input: ProjectBundle, options: RenderOptions, edit
     import('./canvas-renderer'),
   ])
   const project = bundle.project, scene = project.document
+  const effectiveStyle = draftStyle ?? scene.artStyle
+  const atmosphereBypass = options.audience === 'gm' && editor?.atmosphereBypass
+  const effectiveVisualPreset = options.visualPreset ?? (!atmosphereBypass && hasTabletopPaint(effectiveStyle) ? 'tabletop-handpainted' : undefined)
   checkCancelled(options.signal)
   if (editor && activeArtworkFrames && (options.audience !== 'gm' || activeArtworkFrames.owner.deref() !== bundle
     || activeArtworkFrames.floorId !== options.floorId)) activeArtworkFrames = undefined
   if (editor && previewProjections && (options.audience !== 'gm' || previewProjections.owner.deref() !== bundle
     || previewProjections.floorId !== options.floorId)) previewProjections = undefined
-  const sources = { assetRefs: scene.assets, assets: project.assets, resources: bundle.resources, vectorSources: project.authoringSources }
+  const sources = { assetRefs: scene.assets, assets: project.assets, resources: bundle.resources, vectorSources: project.authoringSources,
+    ...(effectiveVisualPreset && { materialDefinitions: scene.materials }) }
   const partition = options.partitionId ? resolvePartitionOutput(scene, options.partitionId, options.audience) : undefined
   if (partition && (editor || options.floorId !== undefined && options.floorId !== partition.region.floorId)) throw new Error('分区输出需要使用它所在的楼层。')
   // The unhidden audience closure is verified before session hiding, crop or LOD.
-  const fullMapPreview = editor && options.audience === 'gm' && (draftStyle || scene.artStyle) && !editor.viewBoundsMm
+  const fullMapPreview = editor && options.audience === 'gm' && effectiveStyle && !editor.viewBoundsMm
     ? fullMapProjections(bundle, editor, options.floorId) : undefined
   const projection = fullMapPreview?.source ?? (editor && options.audience === 'gm'
     ? mapEditorProjection(scene, project.appearance, options.floorId)
@@ -183,7 +187,7 @@ async function renderInternal(input: ProjectBundle, options: RenderOptions, edit
   function drawable(source: Projection): Projection {
     const drawing = source === fullMapPreview?.source ? fullMapPreview.drawing : options.audience === 'gm' && editor && (editor.hiddenLayerIds?.size || hasEditorRegionOutlines(scene))
       ? projectEditorScene(scene, { floorId: source.floorId ?? options.floorId, hiddenLayerIds: editor.hiddenLayerIds }, project.appearance) : source
-    if (options.audience === 'gm' && editor?.atmosphereBypass) return atmosphereComparison(drawing)
+    if (atmosphereBypass) return atmosphereComparison(drawing)
     return draftStyle ? { ...drawing, artStyles: activeArtStyles(draftStyle), materialBrushes: projectMaterialBrushes(scene, drawing, draftStyle) } : drawing
   }
   function renderFloor(source: Projection, drawing: Projection, stacked = false) {
@@ -194,10 +198,10 @@ async function renderInternal(input: ProjectBundle, options: RenderOptions, edit
     } : floor
     // The unhidden audience closure is verified before session hiding, crop or LOD.
     const preview = editor && { ...editor, hiddenLayerIds: undefined, drawingProjection: align(options.audience === 'gm' && editor.groundView && !linkedFloor ? { ...drawing, groundView: true } : drawing) }
-    const cache = editor && !editor.viewBoundsMm && !stacked && drawing.audience === 'gm'
+    const cache = !effectiveVisualPreset && editor && !editor.viewBoundsMm && !stacked && drawing.audience === 'gm'
       && drawing.artStyles?.some(look => (look.parameters.paintVersion ?? 0) >= 3)
       ? artStylePreviewCache(bundle, drawing, editor, verifiedRenderBlob) : undefined
-    return renderRasterProjection(sources, align(source), { ...options, floorId: source.floorId ?? options.floorId,
+    return renderRasterProjection(sources, align(source), { ...options, visualPreset: effectiveVisualPreset, floorId: source.floorId ?? options.floorId,
       onMetrics: linkedFloor ? undefined : options.onMetrics }, preview, started, partition?.bounds, undefined, cache)
   }
   const floorId = projection.floorId ?? options.floorId ?? Object.keys(scene.floors)[0]
@@ -291,6 +295,10 @@ export async function exportPublicViewportPng(input: ProjectBundle, boundsMm: im
   const scene = bundle.project.document
   const projection = projectScene(scene, 'player', bundle.project.appearance, { floorId }), b = projection.bounds
   if (boundsMm.x < b.x || boundsMm.y < b.y || boundsMm.x + boundsMm.width > b.x + b.width || boundsMm.y + boundsMm.height > b.y + b.height) throw new Error('视觉回读范围须完全落在固定导出范围内。')
-  const sources = { assetRefs: scene.assets, assets: bundle.project.assets, resources: bundle.resources, vectorSources: bundle.project.authoringSources }
-  return encodePng(await renderRasterProjection(sources, projection, { audience: 'player', longEdgePx, signal, ...(floorId === undefined ? {} : { floorId }) }, undefined, undefined, { ...boundsMm }), signal)
+  const visualPreset = hasTabletopPaint(scene.artStyle) ? 'tabletop-handpainted' : undefined
+  const sources = { assetRefs: scene.assets, assets: bundle.project.assets, resources: bundle.resources, vectorSources: bundle.project.authoringSources,
+    ...(visualPreset && { materialDefinitions: scene.materials }) }
+  const canvas = await renderRasterProjection(sources, projection, { audience: 'player', longEdgePx, signal, visualPreset,
+    ...(floorId === undefined ? {} : { floorId }) }, undefined, undefined, { ...boundsMm })
+  return encodePng(canvas, signal)
 }

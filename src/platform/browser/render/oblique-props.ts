@@ -2,6 +2,7 @@ import { transformAttachmentPoint } from '../../../shared/attachments/contact.js
 import type { BoundsMm, PointMm } from '../../../shared/model/scene.js'
 import { atHeight, rectangle, type MeshMaterial, type SpatialColor } from './oblique-mesh'
 import { colorRgb, type SurfaceMeshes } from './oblique-surfaces'
+import { addPaintedTree, makeCanopyShadow, makeEmberHalo, makeTentRoof } from './tabletop-handpainted-3d'
 
 const scaleColor = (color: SpatialColor, ratio: number): SpatialColor => [color[0] * ratio, color[1] * ratio, color[2] * ratio]
 const ellipse = (x: number, y: number, rx: number, ry: number, count = 18) =>
@@ -54,7 +55,7 @@ function silhouetteHeights(profile: ReturnType<typeof textureProfile>, divisions
   return values.map(value => value / summit)
 }
 
-function woodSide(profile: ReturnType<typeof textureProfile>, canvas: HTMLCanvasElement) {
+function woodSide(profile: ReturnType<typeof textureProfile>, canvas: HTMLCanvasElement, painterly: boolean) {
   const ctx = canvas.getContext('2d')!, { crop, pixels, color, width, height } = profile
   const size = ctx.createImageData(canvas.width, canvas.height)
   const bottom = Math.floor((crop.y + crop.height * .93) * height)
@@ -71,7 +72,8 @@ function woodSide(profile: ReturnType<typeof textureProfile>, canvas: HTMLCanvas
     }
     for (let y = 0; y < canvas.height; y++) {
       const v = y / (canvas.height - 1), i = (y * canvas.width + x) * 4
-      const light = 1.05 - v * .19 - (v < .06 || v > .94 ? .10 : 0)
+      const seam = painterly && (y % 21 < 2) ? .10 : 0
+      const light = 1.05 - v * .19 - (v < .06 || v > .94 ? .10 : 0) - seam - (painterly ? .10 * v ** 3 : 0)
       for (let channel = 0; channel < 3; channel++) {
         const mean = color[channel] * 255, column = samples ? sums[channel] / samples : mean
         size.data[i + channel] = (column * .58 + mean * .42) * light
@@ -95,6 +97,14 @@ export async function addSpatialProps(input: SurfaceMeshes, decalIds: ReadonlySe
   shadowCtx.fillStyle = gradient; shadowCtx.fillRect(0, 0, 48, 48)
   const contact: MeshMaterial = { image: shadow, unlit: true, opacity: .42, privacy }
   const brushContact: MeshMaterial = { ...contact, opacity: .36, alphaCutoff: .008 }
+  const { painterly } = mesh
+  const rockContact: MeshMaterial = painterly ? { ...brushContact, opacity: .32 } : brushContact
+  const { painterlyDetails } = input
+  const canopyContact: MeshMaterial | undefined = painterlyDetails
+    ? { image: makeCanopyShadow(temporaryCanvas(64, 64)), unlit: true, opacity: .64, alphaCutoff: .005, privacy } : undefined
+  const emberHalo = painterlyDetails ? makeEmberHalo(temporaryCanvas(64, 64)) : undefined
+  const foliage = new Map<HTMLCanvasElement | ImageBitmap, HTMLCanvasElement>()
+  const tentRoofs = painterly ? new Map<HTMLCanvasElement | ImageBitmap, HTMLCanvasElement>() : undefined
   const bridgeColors = new Map<string, SpatialColor>()
   const divisions = projection.props.length > 1200 ? 4 : projection.props.length > 300 ? 6 : 10
   let nextYield = performance.now() + 16
@@ -125,24 +135,33 @@ export async function addSpatialProps(input: SurfaceMeshes, decalIds: ReadonlySe
       ...prop.footprintMm }
     const fitBody = appearance.kind === 'symbol' ? footprint : body
     const center = { x: fitBody.x + fitBody.width / 2, y: fitBody.y + fitBody.height / 2 }
+    const identity = painterly ? [prop.id, prop.definitionRef?.id, appearance.kind === 'image' ? appearance.assetId : appearance.bridgeArt].join(' ') : ''
+    const paintedRock = painterly && !!profile && (volume.kind === 'rock'
+      || /(?:^|[^a-z])(?:boulders?|rocks?)(?:[^a-z]|$)|岩石|岩块|巨石|礁石/i.test(identity))
+    const kind = paintedRock ? 'rock' : volume.kind
+    const heightMm = paintedRock && !volume.heightMm
+      ? Math.max(60, Math.min(2200, Math.min(body.width, body.height) * .36)) : volume.heightMm
     const groundZ = volume.baseMm + zOffset
-    const base = groundZ + 13 + Math.min(index, 4000) * .04, top = base + volume.heightMm
-    const { kind, heightMm } = volume
+    const base = groundZ + 13 + Math.min(index, 4000) * .04, top = base + heightMm
     const tint = appearance.tint ? colorRgb(appearance.tint) : undefined
     const wood = tint ?? profile?.color ?? bridgeColors.get(prop.supportRef.id) ?? colorRgb('#977750')
     if (kind === 'rail') bridgeColors.set(prop.supportRef.id, wood)
     const face: MeshMaterial = { image, color: tint ?? (image ? undefined : wood), opacity: appearance.opacity, privacy, unlit: !!appearance.glow }
-    const side: MeshMaterial = { color: scaleColor(wood, .94), opacity: appearance.opacity, privacy }
+    const furniture = painterly && (kind === 'box' || kind === 'table' || kind === 'seat' || kind === 'round' || kind === 'lamp')
+    const grounding = painterly ? { base, depth: Math.max(1, heightMm * .25) } : undefined
+    const timber: SpatialColor = furniture ? [wood[0] * 1.06, wood[1] * .99, wood[2] * .90] : wood
+    const side: MeshMaterial = { color: scaleColor(timber, .94), opacity: appearance.opacity, privacy, grounding }
     let sideImage = volume.sideAssetId ? images.get(volume.sideAssetId) : undefined
-    if (!sideImage && kind === 'box' && brush === 'wood' && image && profile) {
+    if (!sideImage && ((kind === 'box' && brush === 'wood') || (furniture && kind !== 'lamp')) && image && profile) {
       sideImage = woodSides.get(image)
       if (!sideImage) {
-        sideImage = woodSide(profile, temporaryCanvas(64, 64))
+        sideImage = woodSide(profile, temporaryCanvas(64, 64), painterly)
         woodSides.set(image, sideImage)
       }
     }
-    const sideTexture: MeshMaterial | undefined = sideImage ? { image: sideImage, color: tint, opacity: appearance.opacity, privacy } : undefined
-    const trim: MeshMaterial = { ...side, color: scaleColor(wood, .64) }
+    const sideTone: SpatialColor | undefined = furniture && !tint ? [1.06, .99, .90] : tint
+    const sideTexture: MeshMaterial | undefined = sideImage ? { image: sideImage, color: sideTone, opacity: appearance.opacity, privacy, grounding } : undefined
+    const trim: MeshMaterial = { ...side, color: scaleColor(timber, .64) }
     const layer = (material: MeshMaterial, rect: BoundsMm, a: number, b: number, cap = true) =>
       mesh.solid(material, rectangle(rect).map(pose), a, b, 800, cap, material === side ? sideTexture : undefined)
     const box = (x: number, y: number, width: number, height: number): BoundsMm => ({ x, y, width, height })
@@ -153,7 +172,13 @@ export async function addSpatialProps(input: SurfaceMeshes, decalIds: ReadonlySe
     if (heightMm > 40 && !prop.waterAppearance && !projection.terrain.some(area => area.waterSurface && area.id === prop.supportRef.id)) {
       const shade = box((kind === 'tree' ? body.x : fitBody.x) - 100, fitBody.y - 70, fitBody.width + 280, fitBody.height + 240)
       // Attached items shade the same surface on which they sit.
-      capQuad(brush ? brushContact : contact, shade, groundZ + 18)
+      if (kind === 'tree' && canopyContact) {
+        const canopyShade = box(body.x - body.width * .16, body.y - body.height * .13, body.width * 1.28, body.height * 1.29)
+        capQuad(canopyContact, canopyShade, groundZ + 19)
+      } else if (paintedRock) {
+        const rockShade = box(body.x - body.width * .14, body.y - body.height * .14, body.width * 1.28, body.height * 1.28)
+        capQuad(rockContact, rockShade, groundZ + 12)
+      } else capQuad(brush ? brushContact : contact, shade, groundZ + 18)
     }
     if (kind === 'flat') {
       const rect = image ? bounds : footprint
@@ -167,10 +192,11 @@ export async function addSpatialProps(input: SurfaceMeshes, decalIds: ReadonlySe
       })
       continue
     }
-    if (kind === 'rock' && image && profile && (brush === 'stone' || brush === 'foliage')) {
+    if (kind === 'rock' && image && profile && (paintedRock || brush === 'stone' || brush === 'foliage')) {
       const count = divisions + 1
       let heights = silhouetteProfiles.get(image)
       if (!heights) { heights = silhouetteHeights(profile, divisions); silhouetteProfiles.set(image, heights) }
+      const rockFace: MeshMaterial = paintedRock ? { ...face, grounding } : face
       const vertices = Array.from(heights, (_, i) => {
         const x = i % count, y = Math.floor(i / count), u = x / divisions, v = y / divisions
         const sourceY = appearance.mirrorY ? divisions - y : y
@@ -179,8 +205,27 @@ export async function addSpatialProps(input: SurfaceMeshes, decalIds: ReadonlySe
       })
       for (let y = 0; y < divisions; y++) for (let x = 0; x < divisions; x++) {
         const i = y * count + x, a = vertices[i], b = vertices[i + 1], c = vertices[i + count + 1], d = vertices[i + count]
-        mesh.quad(face, [a.point, b.point, c.point, d.point], [a.uv, b.uv, c.uv, d.uv])
+        mesh.quad(rockFace, [a.point, b.point, c.point, d.point], [a.uv, b.uv, c.uv, d.uv])
       }
+      continue
+    }
+    if (kind === 'tree' && painterlyDetails) {
+      const conifer = /(?:^|[^a-z])(?:pine|spruce|evergreen|conifer|larch|fir)(?:[^a-z]|$)/i.test(identity)
+      let canopyImage = image && foliage.get(image)
+      if (image && profile && !canopyImage) {
+        const size = projection.props.length > 300 ? 64 : 128
+        canopyImage = temporaryCanvas(size, size)
+        const ctx = canopyImage.getContext('2d')!
+        const [r, g, b] = profile.color.map(channel => Math.round(channel * 255))
+        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`
+        ctx.fillRect(0, 0, size, size)
+        ctx.drawImage(image, crop.x * image.width, crop.y * image.height, crop.width * image.width, crop.height * image.height, 0, 0, size, size)
+        foliage.set(image, canopyImage)
+      }
+      const crown: MeshMaterial = { ...face, image: canopyImage, canopy: positionMm, unlit: false,
+        color: tint ?? (canopyImage ? undefined : colorRgb(conifer ? '#476c4b' : '#668347')) }
+      const trunk: MeshMaterial = { color: colorRgb('#5c3e28'), grounding, opacity: appearance.opacity, privacy }
+      addPaintedTree(mesh, { body: fitBody, base, height: heightMm, pose, crown, trunk, id: prop.id, conifer, compact: projection.props.length > 300 })
       continue
     }
     if (kind === 'tree') {
@@ -215,10 +260,31 @@ export async function addSpatialProps(input: SurfaceMeshes, decalIds: ReadonlySe
       const ridgeA = { x: a.x, y: center.y }, ridgeB = { x: b.x, y: center.y }
       const pa = atHeight(pose(a), base), pb = atHeight(pose(b), base), pc = atHeight(pose(c), base), pd = atHeight(pose(d), base)
       const ra = atHeight(pose(ridgeA), top), rb = atHeight(pose(ridgeB), top)
-      mesh.quad(face, [pa, pb, rb, ra], [[0, 0], [1, 0], [1, .5], [0, .5]])
-      mesh.quad(face, [ra, rb, pc, pd], [[0, .5], [1, .5], [1, 1], [0, 1]])
-      mesh.triangle(sideTexture ?? side, [pd, pa, ra], [[0, 1], [1, 1], [.5, 0]])
-      mesh.triangle(sideTexture ?? side, [pb, pc, rb], [[0, 1], [1, 1], [.5, 0]])
+      if (tentRoofs) {
+        let roofImage = image && tentRoofs.get(image)
+        if (image && profile && !roofImage) {
+          roofImage = makeTentRoof(temporaryCanvas(256, 256), image, profile.color)
+          tentRoofs.set(image, roofImage)
+        }
+        const cream = colorRgb('#CEBC9F')
+        const roof: MeshMaterial = { ...face, image: roofImage, color: tint ?? (roofImage ? undefined : cream) }
+        const left = crop.x, right = left + crop.width, middle = crop.y + crop.height / 2
+        const near = crop.y + (appearance.mirrorY ? crop.height : 0)
+        const far = crop.y + (appearance.mirrorY ? 0 : crop.height)
+        mesh.quad(roof, [pa, pb, rb, ra], [[left, near], [right, near], [right, middle], [left, middle]])
+        mesh.quad(roof, [ra, rb, pc, pd], [[left, middle], [right, middle], [right, far], [left, far]])
+        const canvasEnd: MeshMaterial = { ...side, color: cream, unlit: true }
+        mesh.triangle(canvasEnd, [pd, pa, ra], [[0, 1], [1, 1], [.5, 0]])
+        mesh.triangle({ ...canvasEnd, color: colorRgb('#BFA98A') }, [pb, pc, rb], [[0, 1], [1, 1], [.5, 0]])
+        const pole = Math.min(95, heightMm * .044, body.height * .08)
+        layer({ ...trim, color: colorRgb('#4B3020') }, box(ridgeA.x - pole / 2, center.y - pole / 2, body.width + pole, pole),
+          top - pole * .22, top + pole * .62)
+      } else {
+        mesh.quad(face, [pa, pb, rb, ra], [[0, 0], [1, 0], [1, .5], [0, .5]])
+        mesh.quad(face, [ra, rb, pc, pd], [[0, .5], [1, .5], [1, 1], [0, 1]])
+        mesh.triangle(sideTexture ?? side, [pd, pa, ra], [[0, 1], [1, 1], [.5, 0]])
+        mesh.triangle(sideTexture ?? side, [pb, pc, rb], [[0, 1], [1, 1], [.5, 0]])
+      }
       continue
     }
     if (kind === 'table' || kind === 'seat') {
@@ -257,6 +323,20 @@ export async function addSpatialProps(input: SurfaceMeshes, decalIds: ReadonlySe
       }
     }
     if (image) capQuad(face, bounds, top, !!appearance.mirrorY)
+    const cold = /(?:^|[^a-z])(?:cold|unlit|extinguished)(?:[^a-z]|$)/i.test(identity)
+    const fire = /campfire|firepit|hearth|brazier|篝火|营火|火盆/i.test(identity)
+    const stove = /stove|炉灶/i.test(identity)
+    if (emberHalo && !cold && (kind === 'lamp' || fire || stove)) {
+      const radius = Math.min(530, Math.max(60, Math.min(fitBody.width, fitBody.height) * (stove ? .35 : .68)))
+      const low = top - radius * .12, high = top + radius * (stove ? .38 : .94)
+      const material: MeshMaterial = { image: emberHalo, opacity: (appearance.opacity ?? 1) * .62, unlit: true, alphaCutoff: .006, privacy }
+      for (const angle of [Math.PI / 4, Math.PI * 3 / 4]) {
+        const dx = radius * Math.cos(angle), dy = radius * Math.sin(angle)
+        const left = pose({ x: center.x - dx, y: center.y - dy }), right = pose({ x: center.x + dx, y: center.y + dy })
+        mesh.quad(material, [atHeight(left, low), atHeight(right, low), atHeight(right, high), atHeight(left, high)])
+      }
+      capQuad(material, box(center.x - radius, center.y - radius, radius * 2, radius * 2), top + 4)
+    }
   }
   for (const [index, value] of (projection.decorations ?? []).entries()) {
     if (index % 128 === 0) {
