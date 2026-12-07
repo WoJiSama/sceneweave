@@ -5,11 +5,11 @@ import type { ProjectData } from '../src/shared/model/project'
 import type { ObliquePreparationMetrics } from '../src/platform/browser/render/oblique-renderer'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openOutdoorTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 async function openTavern(page: Page) {
   await page.goto('./#home')
-  await page.locator('article[data-sample="fantasy"]').getByRole('button', { name: '余烬酒馆与旅舍', exact: true }).click()
+  await page.locator('article[data-sample="fantasy"]').getByRole('button', { name: '打开编辑', exact: true }).click()
   await page.getByRole('dialog', { name: '确认打开工程', exact: true }).getByRole('button', { name: '保存并打开副本', exact: true }).click()
   await keyboardWorkspaceSaved(page)
 }
@@ -213,7 +213,7 @@ test('private wall heights and secret door state cannot change the player’s 3D
 test('3D downloads distinguish player and GM output and omit the project title from the player filename', async ({ page }) => {
   test.setTimeout(120_000)
   await page.goto('./#home')
-  await page.locator('article[data-sample="ruins"]').getByRole('button', { name: '旧墓库', exact: true }).click()
+  await page.locator('article[data-sample="ruins"]').getByRole('button', { name: '打开编辑', exact: true }).click()
   await page.getByRole('dialog', { name: '确认打开工程', exact: true }).getByRole('button', { name: '保存并打开副本', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   const title = await page.getByRole('heading', { level: 1 }).innerText()
@@ -311,9 +311,10 @@ test('sample opens on the editable plane, rotates on demand, and exports the cur
   const pixels = () => canvas.evaluate(node => (node as HTMLCanvasElement).toDataURL())
   const first = await pixels()
   const base = preview.getByRole('checkbox', { name: '地图底座', exact: true })
-  await base.check()
-  await expect.poll(pixels).not.toBe(first)
+  await expect(base).toBeChecked()
   await base.uncheck()
+  await expect.poll(pixels).not.toBe(first)
+  await base.check()
   await expect.poll(pixels).toBe(first)
   await canvas.focus()
   await canvas.press('ArrowRight')
@@ -342,6 +343,7 @@ test('sample opens on the editable plane, rotates on demand, and exports the cur
   await expect(workbench).toHaveAttribute('data-revision', revision!)
   await trigger.click()
   await expect(canvas).toHaveAttribute('data-ready', 'true', { timeout: 40_000 })
+  await expect(base).toBeChecked()
   expect(await canvas.evaluate((node, initial) => node === initial, firstCanvas)).toBe(true)
   await expect(mode).toHaveValue('performance')
   await mode.selectOption('normal')
@@ -363,15 +365,14 @@ test('a tavern box lid supports a new lamp and shows the snap when the lamp is d
   const height = inspector.getByLabel('立体高度', { exact: true })
   await height.fill('0.79'); await height.press('Tab')
   await inspector.getByRole('button', { name: '预览立体设置', exact: true }).click()
-  const apply = async () => {
-    const review = page.getByRole('region', { name: '候选审阅', exact: true })
-    await review.getByLabel('确认完整影响范围', { exact: true }).check({ timeout: 15_000 })
-    await review.getByRole('button', { name: '采用视觉修改', exact: true }).click()
+  const saveEdit = async () => {
+    await expectDirectEdit(page)
     await keyboardWorkspaceSaved(page)
   }
-  await apply()
+  await saveEdit()
   await openWorkspaceModule(page, '素材')
   const library = page.getByRole('region', { name: '组件素材库', exact: true })
+  await library.getByLabel('素材来源', { exact: true }).selectOption('project')
   await library.getByLabel('搜索组件素材', { exact: true }).fill('锻铁六角提灯')
   await library.getByRole('button', { name: '放置组件 锻铁六角提灯', exact: true }).click()
   await expect(page.getByRole('button', { name: '在此放置', exact: true })).toBeEnabled()
@@ -400,7 +401,7 @@ test('a tavern box lid supports a new lamp and shows the snap when the lamp is d
   await selectKeyboardProp(page, lampId)
   await openDetailsBySummary(inspector, /^承托与挂接$/)
   await inspector.getByRole('button', { name: '预览解除附着', exact: true }).click()
-  await apply()
+  await saveEdit()
   const x = inspector.getByLabel('物件 X', { exact: true })
   await x.fill('13.7'); await x.press('Tab')
   await keyboardWorkspaceSaved(page)
@@ -412,7 +413,7 @@ test('a tavern box lid supports a new lamp and shows the snap when the lamp is d
   await expect(page.getByTestId('selection-drag-status')).toContainText('已对准承托面')
   await page.screenshot({ path: info.outputPath('tavern-lid-snap.png') })
   await page.mouse.up()
-  await apply()
+  await saveEdit()
   const attached = await keyboardProjectBackup(page, info.outputPath('lamp-snapped.sceneweave'))
   const relation = Object.values(attached.document.attachments!).find(row => row.child.id === lampId)!
   expect(relation).toMatchObject({ surfaceId: lid.id, mode: 'support', materialized: { contactElevationMm: 790 } })
@@ -431,9 +432,10 @@ test('a tavern box lid supports a new lamp and shows the snap when the lamp is d
 test('the natural volcano can be downloaded and reopened with the same editable relief in both views', async ({ page }, info) => {
   test.setTimeout(150_000)
   await createKeyboardProject(page, '火山生成入口检查')
-  await openWorkspaceModule(page, '素材')
-  const themes = page.getByRole('region', { name: '主题素材包', exact: true })
-  await themes.locator(':scope > details > summary').click()
+  const resources = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(resources, /^素材专题$/)
+  const themes = resources.getByRole('region', { name: '主题素材包', exact: true })
+  await openDetailsBySummary(themes, /^主题素材包 · 场景与画风$/)
   await openDetailsBySummary(themes, /^火山 ·/)
   const downloading = page.waitForEvent('download', { timeout: 90_000 })
   await themes.getByRole('button', { name: '下载场景 · 自然火口与熔岩池', exact: true }).click()
@@ -453,6 +455,7 @@ test('the natural volcano can be downloaded and reopened with the same editable 
   await page.getByRole('button', { name: '斜俯视', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '斜俯视', exact: true })
   await expect(dialog.locator('canvas')).toHaveAttribute('data-ready', 'true', { timeout: 40_000 })
+  await expect(dialog.getByRole('checkbox', { name: '地图底座', exact: true })).toHaveJSProperty('checked', reopened.document.artStyle?.version === 2 && reopened.document.artStyle.tabletopPaint === 1)
   await page.screenshot({ path: info.outputPath('natural-volcano-oblique.png') })
 })
 
@@ -460,7 +463,7 @@ test('terrain brush marks the fixed steps before applying the stroke and preserv
   test.setTimeout(120_000)
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.goto('./#home')
-  await page.locator('article[data-sample="volcano"]').getByRole('button', { name: '灰脊火口观测步道', exact: true }).click()
+  await page.locator('article[data-sample="volcano"]').getByRole('button', { name: '打开编辑', exact: true }).click()
   await page.getByRole('button', { name: '保存并打开副本', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   const readProject = async (name: string) => (await keyboardProjectBackup(page, info.outputPath(name + '.sceneweave'))).document
@@ -495,10 +498,7 @@ test('terrain brush marks the fixed steps before applying the stroke and preserv
   await tools.getByRole('button', { name: '保留承托地形' }).click()
   await expect(page.locator('[data-stair-support="preserve"]').first()).toBeVisible()
   await tools.getByRole('button', { name: '预览这笔起伏' }).click()
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(review).toBeVisible()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const changed = await readProject('volcano-protected-stroke')
   expect(changed.terrainAreas[mountain.id].relief).not.toEqual(mountain.relief)
@@ -514,11 +514,8 @@ test('one terrain stroke crosses two heights, preserves the fixed stair and surv
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '相邻高程笔刷', { widthMeters: 20, heightMeters: 20 })
   const read = (name: string) => keyboardProjectBackup(page, info.outputPath(`${name}.sceneweave`))
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  const adopt = async () => {
-    await expect(review).toBeVisible()
-    await review.getByLabel('确认完整影响范围', { exact: true }).check()
-    await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
+  const saveEdit = async () => {
+    await expectDirectEdit(page)
     await keyboardWorkspaceSaved(page)
   }
   const setNumber = async (form: Locator, label: string, value: string) => {
@@ -533,8 +530,8 @@ test('one terrain stroke crosses two heights, preserves the fixed stair and surv
     await setNumber(form, '地形高程', elevation)
     await openDetailsBySummary(form, /^重叠地形的显示顺序$/)
     await form.getByLabel('地形覆盖优先级', { exact: true }).fill('1')
-    await form.getByRole('button', { name: '预览室外修改', exact: true }).click()
-    await adopt()
+    await form.getByRole('button', { name: '创建地面', exact: true }).click()
+    await saveEdit()
   }
   const ground = await read('terraces-ground')
   const low = Object.values(ground.document.terrainAreas).find(area => area.groundElevationMm === 450)!
@@ -546,8 +543,8 @@ test('one terrain stroke crosses two heights, preserves the fixed stair and surv
   await setNumber(stairs, '室外通路净宽', '1')
   await openDetailsBySummary(stairs, /^精确坐标 · 连接路线节点$/)
   await stairs.getByLabel('室外坐标', { exact: true }).fill('6600,5450\n9500,5450')
-  await stairs.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adopt()
+  await stairs.getByRole('button', { name: '添加阶梯', exact: true }).click()
+  await saveEdit()
   const before = await read('terraces-before')
   await openWorkspaceModule(page, '地形')
   await page.getByRole('button', { name: '起伏笔刷', exact: true }).click()
@@ -571,7 +568,7 @@ test('one terrain stroke crosses two heights, preserves the fixed stair and surv
   await expect(prepare).toBeDisabled()
   await preserve.click()
   await prepare.click()
-  await adopt()
+  await saveEdit()
   const after = await read('terraces-after')
   expect(after.document.revision).toBe(before.document.revision + 1)
   for (const id of [low.id, high.id]) {

@@ -23,16 +23,15 @@ async function checkPreview(page: Page) {
     await expect(image).toBeVisible({ timeout: 60000 })
     expect(await image.evaluate((element: HTMLImageElement) => element.complete && element.naturalWidth > 0)).toBe(true)
   }
-  await review(page).getByLabel('确认完整影响范围', { exact: true }).check()
   const collateral = review(page).getByLabel('确认遮罩对公开内容的影响', { exact: true })
   if (await collateral.count()) {
-    await expect(review(page).getByRole('button', { name: '采用结构修改', exact: true })).toBeDisabled()
+    await expect(review(page).getByRole('button', { name: '应用修改', exact: true })).toBeDisabled()
     await collateral.check()
   }
 }
 async function adopt(page: Page) {
   await checkPreview(page)
-  await review(page).getByRole('button', { name: '采用结构修改', exact: true }).click()
+  await review(page).getByRole('button', { name: '应用修改', exact: true }).click()
   await expect(review(page)).toHaveCount(0); await keyboardWorkspaceSaved(page)
 }
 
@@ -60,7 +59,7 @@ for (const width of [1512, 390]) test(`room privacy is atomic, diagnoses failed 
   await maskControls.getByRole('button', { name: '更新遮罩并重检', exact: true }).click()
   await expect(maskControls.getByRole('region', { name: '保密覆盖诊断', exact: true })).toBeVisible()
   await expect(candidateWidth).toHaveValue('0.5')
-  await expect(review(page).getByRole('button', { name: '采用结构修改', exact: true })).toBeDisabled()
+  await expect(review(page).getByRole('button', { name: '应用修改', exact: true })).toBeDisabled()
   expect(await review(page).getByRole('img', { name: '候选玩家地图', exact: true }).getAttribute('src')).toBe(oldPlayer)
   await candidateWidth.fill(initialWidth); await candidateWidth.press('Tab')
   for (const details of await maskControls.locator('details').all()) {

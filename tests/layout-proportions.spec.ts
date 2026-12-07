@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
 import { openGenerationTask } from './workspace-navigation-helpers'
 import { keyboardWorkspaceSaved, keyboardProjectBackup } from './keyboard-ux-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 import { getLegacyGeneration } from '../src/shared/terrain-generation/composition-contracts'
 import { roomPoints } from '../src/shared/geometry/geometry'
 import { interiorEntityId, checkInteriorLayout } from '../src/shared/generation/domains/interior/index'
@@ -11,13 +12,10 @@ test('normal five-room request keeps a shortened real corridor through saving an
   test.setTimeout(180000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('布局比例原工程')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(dialog).toHaveCount(0); await keyboardWorkspaceSaved(page)
+  await page.getByTestId('workspace-home').getByRole('button', { name: '生成地图', exact: true }).click()
   await openGenerationTask(page, '室内布局')
   const panel = page.getByRole('region', { name: '室内布局生成', exact: true })
+  await openDetailsBySummary(panel, /^高级与精细参数$/)
   await panel.getByLabel('室内工程名称', { exact: true }).fill('五房间短走廊')
   await panel.getByLabel('室内建筑宽米', { exact: true }).fill('20')
   await panel.getByLabel('室内建筑高米', { exact: true }).fill('16')
@@ -43,10 +41,11 @@ test('normal five-room request keeps a shortened real corridor through saving an
   const generated = await keyboardProjectBackup(page, info.outputPath('generated.sceneweave'))
   const d = generated.document
   const recipe = Object.values(getLegacyGeneration(d)!.recipes).find(row => row.algorithmId === 'interior-layout')!
-  expect(recipe).toMatchObject({ recipeVersion: 10, algorithmVersion: 10 })
+  const algorithmVersion = 22
+  expect(recipe).toMatchObject({ recipeVersion: algorithmVersion, algorithmVersion })
   if (recipe.algorithmId !== 'interior-layout') throw Error('Missing interior recipe')
   const parameters = interiorLayoutParametersSchema.parse(recipe.parameters)
-  const input: InteriorGenerationInput = { version: 1, algorithmVersion: 10, seed: recipe.seed, parameters }
+  const input: InteriorGenerationInput = { version: 1, algorithmVersion, seed: recipe.seed, parameters }
   const actual = Object.values(d.rooms).map(room => {
     const points = roomPoints(d, room), x = Math.min(...points.map(p => p.x)), y = Math.min(...points.map(p => p.y))
     return { roomId: room.id, boundsMm: { x, y, width: Math.max(...points.map(p => p.x)) - x, height: Math.max(...points.map(p => p.y)) - y } }

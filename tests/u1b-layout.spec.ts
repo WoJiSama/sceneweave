@@ -6,7 +6,7 @@ import { keyboardProjectBackup } from './keyboard-ux-helpers'
 // Two small U1b smoke cases only. Creation uses the public Home form; DEV access
 // observes the active project and never installs fixtures or calls editor writes.
 const preferenceKey = 'sceneweave:workspace-layout:v2'
-const defaults = { version: 2, resourcesWidth: 280, detailsWidth: 320, resourcesCollapsed: false, inspectorCollapsed: false }
+const defaults = { version: 2, resourcesWidth: 248, detailsWidth: 268, resourcesCollapsed: false, inspectorCollapsed: false }
 type Dev = { workspace: Workspace }
 const home = (page: Page) => page.getByTestId('workspace-home')
 const layout = (page: Page) => page.getByTestId('workspace-layout')
@@ -25,14 +25,14 @@ async function settled(page: Page) {
   await expect(page.getByTestId('outdoor-workbench')).toBeVisible({ timeout: 30_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 30_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30_000 })
 }
 
 async function createBlank(page: Page, title: string) {
-  await home(page).getByRole('button', { name: '新建场景', exact: true }).click()
+  await home(page).getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill(title)
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog).toHaveCount(0)
   await settled(page)
 }
@@ -85,6 +85,8 @@ test('U1b desktop panels resize, fold, retain passive drafts and remember layout
   await expect(layout(page)).toBeVisible()
   const resourceSeparator = page.getByRole('separator', { name: '调整内容面板宽度', exact: true })
   const detailSeparator = page.getByRole('separator', { name: '调整当前详情宽度', exact: true })
+  await expect(resourceSeparator).toHaveAttribute('aria-valuenow', String(defaults.resourcesWidth))
+  await expect(detailSeparator).toHaveAttribute('aria-valuenow', String(defaults.detailsWidth))
   const initialWidth = Number(await resourceSeparator.getAttribute('aria-valuenow'))
   await resourceSeparator.focus()
   await resourceSeparator.press('ArrowRight')
@@ -115,6 +117,7 @@ test('U1b desktop panels resize, fold, retain passive drafts and remember layout
   await expect(resources(page).getByLabel('搜索场景对象', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: '折叠当前详情', exact: true }).click()
   await page.getByRole('button', { name: '展开当前详情', exact: true }).click()
+  await page.getByRole('button', { name: '返回当前工具与草稿', exact: true }).click()
   await expect(roomName).toHaveValue('布局切换保留的房间草稿')
   await expectSameCanvas(page)
   expect(await projectState(page)).toEqual(before)

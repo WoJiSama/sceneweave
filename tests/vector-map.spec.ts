@@ -6,10 +6,17 @@ test.use({ actionTimeout: 15_000 })
 
 const floorSelect = (page: Page) => page.getByLabel('当前楼层', { exact: true })
 async function maps(page: Page) {
-  await page.getByRole('button', { name: '切换地图', exact: true }).click()
-  const lists = page.getByRole('region', { name: '地编列表', exact: true })
+  const view = await mapViewOptions(page)
+  const toggle = view.getByRole('button', { name: '切换地图', exact: true })
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click()
+  const lists = view.getByRole('region', { name: '地编列表', exact: true })
   await expect(lists).toBeVisible()
   return lists
+}
+
+async function mapViewOptions(page: Page) {
+  await openDetailsBySummary(page.locator('details.workspace-view-more'), /^视图选项$/)
+  return page.getByRole('region', { name: '视图选项', exact: true })
 }
 
 async function importFile(page: Page, path: string) {
@@ -58,7 +65,7 @@ test('creates a square grid, expands an edge and keeps a two-way entrance in a c
   await keyboardWorkspaceSaved(page)
   await page.getByRole('button', { name: '进入 灯塔入口', exact: true }).click()
   await expect(floorSelect(page)).toHaveValue(insideId)
-  await page.getByRole('button', { name: '返回入口', exact: true }).click()
+  await (await mapViewOptions(page)).getByRole('button', { name: '返回入口', exact: true }).click()
   await expect(floorSelect(page)).toHaveValue(outside.id)
   await keyboardWorkspaceSaved(page)
 
@@ -134,7 +141,7 @@ test('publishes a ship blueprint and restores the edited and still unopened ship
   const canvas = await target.boundingBox()
   if (!canvas) throw new Error('Expected the rendered hold canvas.')
   await list.getByRole('button', { name: '商船甲板', exact: true }).dragTo(target, {
-    targetPosition: { x: canvas.width * .79, y: canvas.height * .68 },
+    targetPosition: { x: canvas.width * .42, y: canvas.height * .68 },
   })
   await expect(floorSelect(page)).toHaveValue(deckId)
   await keyboardWorkspaceSaved(page)
@@ -186,7 +193,7 @@ test('publishes a ship blueprint and restores the edited and still unopened ship
     await restored.getByRole('button', { name: '进入 逐潮号', exact: true }).click()
     await expect(floorSelect(restored)).toHaveValue(firstHold)
     await keyboardWorkspaceSaved(restored)
-    await restored.getByRole('button', { name: '返回入口', exact: true }).click()
+    await (await mapViewOptions(restored)).getByRole('button', { name: '返回入口', exact: true }).click()
     await keyboardWorkspaceSaved(restored)
     await restored.getByRole('button', { name: '进入 白鹭号', exact: true }).click()
     await keyboardWorkspaceSaved(restored)

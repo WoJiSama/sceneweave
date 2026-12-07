@@ -25,8 +25,8 @@ test('opens the released investigation map, edits it and cold-opens its full con
   await keyboardWorkspaceSaved(page)
   await page.reload()
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
-  const home = page.getByTestId('workspace-home')
-  const row = home.locator('.home-project-row').filter({ hasText: title })
+  const recent = page.getByRole('region', { name: '最近地图', exact: true })
+  const row = recent.locator('.home-project-row').filter({ has: page.getByRole('heading', { name: title, exact: true }) })
   // A file from a newer reader must leave the saved copy available.
   const future = zipSync({ 'manifest.json': new TextEncoder().encode(JSON.stringify({ format: originalManifest.format, schemaVersion: 2, minReaderVersion: 3 })) })
   await input.setInputFiles({ name: 'newer.sceneweave', mimeType: 'application/octet-stream', buffer: Buffer.from(future) })

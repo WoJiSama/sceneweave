@@ -4,7 +4,7 @@ import { unzipSync } from 'fflate'
 import { encodeCanonicalPng } from '../src/shared/project/png-rgba'
 import { inspectImageBytes } from '../src/shared/project/image-bytes'
 import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openExportMenu, openVttExport } from './workspace-ux-helpers'
+import { mapExportButton, openExportMenu, openVttExport } from './workspace-ux-helpers'
 
 const title = 'VTT 圆桌测试'
 const sampleImage = () => encodeCanonicalPng({ width: 128, height: 96, rgba: new Uint8ClampedArray(128 * 96 * 4).fill(240) })
@@ -47,7 +47,7 @@ test('imports VTT geometry, branches out to a bounded export and removes the rev
   const format = browserName === 'chromium' ? 'webp' : 'png'
   await menu.getByLabel('图片格式').selectOption(format)
   const imageEvent = page.waitForEvent('download')
-  await menu.getByRole('button', { name: format === 'webp' ? '玩家地图 WebP' : '玩家地图 PNG', exact: true }).click()
+  await (await mapExportButton(page, 'player')).click()
   const image = await imageEvent
   expect(image.suggestedFilename()).toBe(`sceneweave-player-map.${format}`)
   const output = await image.path()
@@ -82,7 +82,9 @@ test('imports VTT geometry, branches out to a bounded export and removes the rev
   await storage.getByRole('button', { name: '回收无引用数据', exact: true }).click()
   await expect(storage).toContainText('已回收 1 份资源')
   await storage.getByRole('button', { name: '关闭', exact: true }).click()
-  await expect(page.getByText('此浏览器还没有工程', { exact: true })).toBeVisible()
+  const recent = page.getByRole('region', { name: '最近地图', exact: true })
+  await expect(recent.getByText('还没有保存过的地图，从上方新建或打开一张样板试试吧', { exact: true })).toBeVisible()
+  await expect(recent.locator('.home-project-row')).toHaveCount(0)
 })
 
 test('imports a Foundry square-grid scene with an explicit background origin and retains the hidden door for the GM', async ({ page }, info) => {

@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openGenerationTask, openSceneObjects } from './workspace-navigation-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 test('the web generator saves directed entrances and edits the wide door presentation at its original width', async ({ page }, info) => {
   test.setTimeout(120_000)
@@ -10,16 +11,16 @@ test('the web generator saves directed entrances and edits the wide door present
   await page.getByTestId('workspace-home').getByRole('button', { name: '生成地图', exact: true }).click()
   await openGenerationTask(page, '室内布局')
   const panel = page.getByRole('region', { name: '室内布局生成', exact: true })
+  await openDetailsBySummary(panel, /^高级与精细参数$/)
   await panel.getByLabel('室内工程名称', { exact: true }).fill('社区活动室')
   await panel.getByLabel('室内建筑宽米', { exact: true }).fill('16')
   await panel.getByLabel('室内建筑高米', { exact: true }).fill('12')
   await panel.getByLabel('房间1用途', { exact: true }).fill('活动室')
   await panel.getByLabel('房间2用途', { exact: true }).fill('物资室')
-  await panel.locator('summary').filter({ hasText: '详细设置 · 面积、走廊与布置' }).click()
   await panel.getByLabel('房间1最小面积', { exact: true }).fill('48')
   await panel.getByLabel('房间2最大面积', { exact: true }).fill('52')
   await panel.getByLabel('室内建议通路净宽米', { exact: true }).fill('1')
-  await panel.locator('summary').filter({ hasText: '指定外门、内门与家具组' }).click()
+  await openDetailsBySummary(panel, /^指定外门、内门与家具组$/)
   await panel.getByRole('button', { name: '增加外门', exact: true }).click()
   await panel.getByLabel('外门1朝向', { exact: true }).selectOption('south')
   await panel.getByLabel('外门1净宽', { exact: true }).fill('1.6')
@@ -52,10 +53,10 @@ test('the web generator saves directed entrances and edits the wide door present
   await objects.locator(`[data-entity-id="${wideDoor.id}"]`).click()
   await page.getByLabel('门扇表现', { exact: true }).selectOption('frame')
   await page.getByRole('button', { name: '预览门窗修改', exact: true }).click()
-  await page.getByLabel('确认完整影响范围', { exact: true }).check()
-  await page.getByRole('button', { name: '采用结构修改', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const edited = await keyboardProjectBackup(page, info.outputPath('door-edited.sceneweave'))
+  expect(edited.document.revision).toBe(saved.document.revision + 1)
   expect(edited.document.openings[wideDoor.id]).toEqual({ ...wideDoor, presentation: { kind: 'frame' } })
   expect(errors).toEqual([])
 })

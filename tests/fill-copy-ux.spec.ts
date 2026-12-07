@@ -1,45 +1,24 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test } from '@playwright/test'
 import { openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
-import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { unzipSync } from 'fflate'
-import type { SceneDocument } from '../src/shared/model/scene'
-import { openDetailsBySummary, projectBackupButton } from './workspace-ux-helpers'
-
-async function settled(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
-  await expect(page.locator('.asset-busy')).toHaveCount(0)
-  await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30000 })
-}
-
-async function backup(page: Page, path: string) {
-  const downloaded = page.waitForEvent('download')
-  await (await projectBackupButton(page)).click()
-  await (await downloaded).saveAs(path)
-  await expect(page.locator('.asset-busy')).toHaveCount(0)
-  await page.locator('.workspace-export-menu > summary').click()
-  const files = unzipSync(new Uint8Array(await readFile(path)))
-  return {
-    document: JSON.parse(new TextDecoder().decode(files['scene.json'])) as SceneDocument,
-    hashes: Object.fromEntries(Object.entries(files).map(([path, bytes]) => [path, createHash('sha256').update(bytes).digest('hex')])),
-  }
-}
+import { keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 for (const unit of ['m', 'ft'] as const) test(`production fill-copy in ${unit} preserves cancellation and two copies adopt and undo once`, async ({ page }, info) => {
   test.setTimeout(180000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill('填充复制体验自检')
   if (unit === 'ft') await dialog.getByLabel('使用预设', { exact: true }).selectOption('tactical')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog).toHaveCount(0)
-  await settled(page)
+  await keyboardWorkspaceSaved(page)
 
   await openWorkspaceModule(page, '素材')
   const library = page.getByRole('region', { name: '组件素材库', exact: true })
+  await library.getByLabel('素材来源', { exact: true }).selectOption('starter')
   await library.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
   await library.getByRole('button', { name: '放置组件 铜色桌灯', exact: true }).click()
   await page.getByLabel('放置 X', { exact: true }).fill(unit === 'm' ? '4' : '13.123')
@@ -47,10 +26,11 @@ for (const unit of ['m', 'ft'] as const) test(`production fill-copy in ${unit} p
   await page.getByLabel('放置 Y', { exact: true }).fill(unit === 'm' ? '4' : '13.123')
   await page.getByLabel('放置 Y', { exact: true }).press('Tab')
   await page.getByRole('button', { name: '在此放置', exact: true }).click()
+  await expectDirectEdit(page)
   await page.getByRole('button', { name: '选择地图对象', exact: true }).click()
-  await settled(page)
+  await keyboardWorkspaceSaved(page)
 
-  const original = await backup(page, info.outputPath('fill-before.sceneweave'))
+  const original = await keyboardProjectBackup(page, info.outputPath('fill-before.sceneweave'))
   expect(original.document.units.display).toBe(unit)
   const offset = unit === 'm' ? { x: 1000, y: 250 } : { x: 1524, y: 381 }
   const [source] = Object.values(original.document.props)
@@ -88,31 +68,31 @@ for (const unit of ['m', 'ft'] as const) test(`production fill-copy in ${unit} p
     await expect(adopt).toBeEnabled()
     await expect(adopt).toBeInViewport({ ratio: 1 })
     await expect(revision).toHaveAttribute('data-revision', String(original.document.revision))
-    await settled(page)
+    await keyboardWorkspaceSaved(page)
   }
 
   await preview()
   await page.screenshot({ path: info.outputPath('fill-preview.png') })
   await review.getByRole('button', { name: '取消填充复制预览', exact: true }).click()
   await expect(review).toHaveCount(0)
-  await expect(page.locator('.asset-notice')).toContainText('已取消「填充复制 · 2 件」预览，工程未修改。')
+  await expect(page.getByRole('status').and(page.locator('.asset-notice[data-floating="true"]'))).toContainText('已取消预览。')
   await expect(undo).toBeEnabled()
   await expect(redo).toBeDisabled()
-  expect((await backup(page, info.outputPath('fill-cancelled.sceneweave'))).hashes).toEqual(original.hashes)
+  expect((await keyboardProjectBackup(page, info.outputPath('fill-cancelled.sceneweave'))).hashes).toEqual(original.hashes)
 
   await preview()
   await page.keyboard.press('Escape')
   await expect(review).toHaveCount(0)
-  await expect(page.locator('.asset-notice')).toContainText('已取消「填充复制 · 2 件」预览，工程未修改。')
-  expect((await backup(page, info.outputPath('fill-escape.sceneweave'))).hashes).toEqual(original.hashes)
+  await expect(page.getByRole('status').and(page.locator('.asset-notice[data-floating="true"]'))).toContainText('已取消预览。')
+  expect((await keyboardProjectBackup(page, info.outputPath('fill-escape.sceneweave'))).hashes).toEqual(original.hashes)
 
   await preview()
   await adopt.click()
+  await expect(page.getByRole('status').and(page.locator('.asset-notice[data-floating="true"]'))).toContainText('Ctrl+Z 可撤销')
   await expect(review).toHaveCount(0)
-  await settled(page)
-  await expect(page.locator('.asset-notice')).toContainText('作为一次编辑；可用顶部“撤销”整笔撤回。')
+  await keyboardWorkspaceSaved(page)
   await page.screenshot({ path: info.outputPath('fill-adopted.png') })
-  const adopted = await backup(page, info.outputPath('fill-adopted.sceneweave'))
+  const adopted = await keyboardProjectBackup(page, info.outputPath('fill-adopted.sceneweave'))
   expect(adopted.document.revision).toBe(original.document.revision + 1)
   expect(adopted.document.props[source.id]).toEqual(source)
   const copies = Object.values(adopted.document.props).filter(prop => prop.id !== source.id).sort((a, b) => a.positionMm.x - b.positionMm.x)
@@ -121,16 +101,17 @@ for (const unit of ['m', 'ft'] as const) test(`production fill-copy in ${unit} p
     expect(copy).toEqual({ ...source, id: copy.id, renderOrder: copy.renderOrder,
       positionMm: { x: source.positionMm.x + (index + 1) * offset.x, y: source.positionMm.y + (index + 1) * offset.y } })
     expect(adopted.document.entityLayers[copy.id]).toBe(original.document.entityLayers[source.id])
+    expect(adopted.identity.propTokens[copy.id]).toBeTruthy()
+    expect(adopted.identity.propTokens[copy.id]).not.toBe(original.identity.propTokens[source.id])
   }
 
   await undo.click()
-  await settled(page)
+  await keyboardWorkspaceSaved(page)
   await expect(redo).toBeEnabled()
-  const undone = await backup(page, info.outputPath('fill-undone.sceneweave'))
+  const undone = await keyboardProjectBackup(page, info.outputPath('fill-undone.sceneweave'))
   expect(undone.document).toEqual({ ...original.document, revision: original.document.revision + 2, updatedAt: undone.document.updatedAt })
-  const resources = (hashes: Record<string, string>) => Object.fromEntries(Object.entries(hashes).filter(([path]) => /^(assets\/|sources\/|licenses\/|sources\.json$)/.test(path)))
-  expect(resources(adopted.hashes)).toEqual(resources(original.hashes))
-  expect(resources(undone.hashes)).toEqual(resources(original.hashes))
+  expect(keyboardResourceHashes(adopted.hashes)).toEqual(keyboardResourceHashes(original.hashes))
+  expect(keyboardResourceHashes(undone.hashes)).toEqual(keyboardResourceHashes(original.hashes))
   expect(errors).toEqual([])
   await info.attach('fill-copy-facts.json', { body: JSON.stringify({ revisions: [original.document.revision, adopted.document.revision, undone.document.revision], source, copies, errors }), contentType: 'application/json' })
 })

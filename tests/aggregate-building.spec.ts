@@ -1,16 +1,15 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { openSceneObjects, openBuildingTask } from './workspace-navigation-helpers'
 import { createServer } from 'vite'
+import { decodeSceneCoordinates } from '../src/shared/aggregates/scene-coordinates'
+import { MANUAL_TRANSACTION_BUDGET, measureCommandBudget } from '../src/shared/budget/command-budget'
+import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
+import { expectDirectEdit } from './workspace-ux-helpers'
 
 const TITLE = '建筑组整体操作开发自检'
 const ROOM = '建筑组测试房间'
 const NOTE = '建筑组主持人线索'
 const detailIds = Array.from({ length: 101 }, (_, index) => `zz-group-review-item-${index}`)
-
-async function saved(page: Page) {
-  await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 30000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
-}
 
 async function buildingTools(page: Page) {
   await openBuildingTask(page, '建筑组')
@@ -48,7 +47,7 @@ test('create a building group, transform its members, undo and reopen the saved 
   test.setTimeout(120000)
   page.setDefaultTimeout(15000)
   // SSR only prepares an ordinary complete-project file. Browser operations use
-  // the production homepage, candidate review and repository-backed workspace.
+  // the production homepage and repository-backed workspace.
   const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
   let bytes: Uint8Array
   try {
@@ -96,34 +95,22 @@ test('create a building group, transform its members, undo and reopen the saved 
   await page.getByTestId('workspace-home').getByRole('button', { name: '打开工程文件', exact: true }).click()
   await (await chooser).setFiles({ name: 'aggregate-building.sceneweave', mimeType: 'application/octet-stream', buffer: Buffer.from(bytes) })
   const workbench = page.getByTestId('outdoor-workbench')
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
   await expect(workbench).toBeVisible()
-  await saved(page)
+  await keyboardWorkspaceSaved(page)
   await expect(workbench).toHaveAttribute('data-revision', '0')
 
   const tools = await buildingTools(page)
-  await tools.getByRole('button', { name: '创建建筑组', exact: true }).click()
-  await expect(review).toBeVisible()
-  await expect(review.getByLabel('分组变化', { exact: true })).toContainText(`创建分组 · ${13 + detailIds.length} 个直接成员`)
-  const scope = review.getByLabel('关联对象', { exact: true })
-  await expect(scope).toContainText(ROOM)
-  await expect(scope).toContainText('桌子')
-  await expect(scope).toContainText(NOTE)
-  await expect(scope).toContainText('道路 · 净宽 0.4 m')
-  await expect(scope).not.toContainText('木箱')
-  await expect(review.getByRole('button', { name: '采用结构修改', exact: true })).toBeDisabled()
-  await expect(workbench).toHaveAttribute('data-revision', '0')
-  await page.screenshot({ path: info.outputPath('aggregate-building-create-preview.png'), fullPage: true })
-  await review.getByRole('button', { name: '取消结构预览', exact: true }).click()
-  await expect(review).toHaveCount(0)
-  await expect(workbench).toHaveAttribute('data-revision', '0')
   await expect(tools.getByRole('combobox', { name: '建筑组', exact: true })).toHaveCount(0)
-
   await tools.getByRole('button', { name: '创建建筑组', exact: true }).click()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用结构修改', exact: true }).click()
-  await saved(page)
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   await expect(workbench).toHaveAttribute('data-revision', '1')
+  const baseline = await keyboardProjectBackup(page, info.outputPath('building-group.sceneweave'))
+  const [group] = Object.values(baseline.document.aggregateCoordinates!.groups)
+  expect(group.members).toHaveLength(13 + detailIds.length)
+  const ids = group.members.map(member => member.id)
+  expect(ids).toEqual(expect.arrayContaining(['room', 'item', 'door', 'room-path', 'item-note', ...detailIds]))
+  expect(ids).not.toContain('other')
   await expect(tools.getByRole('combobox', { name: '建筑组', exact: true }).locator('option')).toHaveCount(1)
   await expect(tools.getByRole('button', { name: '创建建筑组', exact: true })).toBeDisabled()
   await tools.getByRole('button', { name: '选择整栋', exact: true }).click()
@@ -141,54 +128,36 @@ test('create a building group, transform its members, undo and reopen the saved 
   await tools.getByRole('combobox', { name: '整栋旋转', exact: true }).selectOption('1')
   await commitNumber(tools, '整栋旋转支点 X', '6.5')
   await commitNumber(tools, '整栋旋转支点 Y', '6.5')
-  await tools.getByRole('button', { name: '预览整栋变换', exact: true }).click()
-  await expect(review).toBeVisible()
-  await expect(review).toContainText('整栋建筑变换')
-  await expect(review.getByLabel('关联对象', { exact: true })).toContainText('桌子')
-  const actualChanges = review.locator('.composition-preview-details')
-  const cards = actualChanges.locator('.composition-diff-item')
-  await expect(cards).toHaveCount(0)
-  await actualChanges.locator(':scope > summary').click()
-  const pages = actualChanges.getByRole('combobox', { name: '变化记录页码', exact: true })
-  await expect(pages).toHaveValue('0')
-  await expect(cards).toHaveCount(100)
-  const firstPage = await cards.allTextContents()
-  await pages.selectOption('1')
-  await expect(cards).not.toHaveCount(100)
-  const secondPage = await cards.allTextContents()
-  expect(secondPage.length).toBeGreaterThan(0)
-  expect(secondPage.length).toBeLessThan(100)
-  const reviewedIds = [...firstPage, ...secondPage].flatMap(text => text.match(/对象 ID：(zz-group-review-item-[0-9]+) · props/)?.[1] ?? [])
-  expect(reviewedIds.sort()).toEqual(detailIds.slice().sort())
-  await actualChanges.locator(':scope > summary').click()
-  await expect(cards).toHaveCount(0)
-  await actualChanges.locator(':scope > summary').click()
-  await expect(pages).toHaveValue('1')
-  const budget = review.getByLabel('普通事务保护详情', { exact: true })
-  await budget.locator('summary').click()
-  await expect(budget).toContainText('编辑目标1 / 256')
-  await expect(budget).toContainText(`组内影响${13 + detailIds.length} / 4096`)
-  await expect(budget).toContainText('组外依赖')
   await expect(workbench).toHaveAttribute('data-revision', '1')
-  await expect(review.getByRole('button', { name: '采用结构修改', exact: true })).toBeDisabled()
-  await page.screenshot({ path: info.outputPath('aggregate-building-transform-preview.png'), fullPage: true })
-  await review.getByRole('button', { name: '取消结构预览', exact: true }).click()
-  await expect(review).toHaveCount(0)
-  await expect(workbench).toHaveAttribute('data-revision', '1')
-  await itemCoordinates(page, '4.5', '4.5', '0')
-  await buildingTools(page)
   await tools.getByRole('button', { name: '预览整栋变换', exact: true }).click()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用结构修改', exact: true }).click()
-  await saved(page)
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   await expect(workbench).toHaveAttribute('data-revision', '2')
+  const transformed = await keyboardProjectBackup(page, info.outputPath('building-transformed.sceneweave'))
+  const beforeScene = decodeSceneCoordinates(baseline.document)
+  const afterScene = decodeSceneCoordinates(transformed.document)
+  const measure = measureCommandBudget(beforeScene, afterScene, {
+    before: { appearance: baseline.appearance, historyIdentity: baseline.identity },
+    after: { appearance: transformed.appearance, historyIdentity: transformed.identity },
+  })
+  expect(MANUAL_TRANSACTION_BUDGET).toMatchObject({ semanticTargets: 256, groupMemberLimit: 4096 })
+  // The transformed aggregate and the saved updatedAt in scene settings each count as one target.
+  expect(measure).toMatchObject({ semanticTargets: 2, groupMembers: 13 + detailIds.length, externalDependencies: expect.any(Number) })
+  for (const id of detailIds) {
+    const prop = beforeScene.props[id]
+    expect(afterScene.props[id]).toEqual({ ...prop, rotationDeg: 90,
+      positionMm: { x: 7500 - (prop.positionMm.y - 6500), y: 6500 + (prop.positionMm.x - 6500) } })
+  }
+  expect(afterScene.props.other).toEqual(beforeScene.props.other)
   await itemCoordinates(page, '9.5', '4.5', '90')
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
-  await saved(page)
+  await keyboardWorkspaceSaved(page)
   await expect(workbench).toHaveAttribute('data-revision', '3')
+  const undone = await keyboardProjectBackup(page, info.outputPath('building-transform-undone.sceneweave'))
+  expect(undone.document).toEqual({ ...baseline.document, revision: 3, updatedAt: undone.document.updatedAt })
   await itemCoordinates(page, '4.5', '4.5', '0')
   await page.getByRole('button', { name: '重做编辑', exact: true }).click()
-  await saved(page)
+  await keyboardWorkspaceSaved(page)
   await expect(workbench).toHaveAttribute('data-revision', '4')
   await itemCoordinates(page, '9.5', '4.5', '90')
 
@@ -196,7 +165,7 @@ test('create a building group, transform its members, undo and reopen the saved 
   await page.goto('./#home')
   await page.locator('.home-project-row').filter({ has: page.getByRole('heading', { name: TITLE, exact: true }) })
     .getByRole('button', { name: '打开', exact: true }).click()
-  await saved(page)
+  await keyboardWorkspaceSaved(page)
   await expect(workbench).toHaveAttribute('data-revision', '4')
   const reopenedMembers = await insideBuilding(page)
   await reopenedMembers.getByRole('button', { name: '桌子', exact: true }).click()
@@ -238,20 +207,15 @@ test('create a building group, transform its members, undo and reopen the saved 
   await itemCoordinates(page, '16', '16', '0')
   await expect(workbench).toHaveAttribute('data-revision', '4')
 
-  const adoptEdit = async () => {
-    await review.getByLabel('确认完整影响范围', { exact: true }).check()
-    await review.getByRole('button', { name: '采用结构修改', exact: true }).click()
-    await saved(page)
-  }
   await (await insideBuilding(page)).getByRole('button', { name: `${ROOM} · 墙 2`, exact: true }).click()
   await inspector.getByRole('combobox', { name: '开口类型', exact: true }).selectOption('window')
   await inspector.getByRole('button', { name: '预览新增门窗', exact: true }).click()
-  await adoptEdit()
+  await expectDirectEdit(page); await keyboardWorkspaceSaved(page)
   await (await insideBuilding(page)).getByRole('button', { name: `${ROOM} · 墙 2 · 窗 1`, exact: true }).click()
   await inspector.getByText('附着线索 / 文字', { exact: true }).click()
   await inspector.getByLabel('附着线索内容', { exact: true }).fill('新窗锁扣上的刻痕')
   await inspector.getByRole('button', { name: '预览附着线索', exact: true }).click()
-  await adoptEdit()
+  await expectDirectEdit(page); await keyboardWorkspaceSaved(page)
   await (await insideBuilding(page)).getByRole('button', { name: '新窗锁扣上的刻痕', exact: true }).click()
   await expect(inspector.getByRole('textbox', { name: '编辑注记内容', exact: true })).toHaveValue('新窗锁扣上的刻痕')
   await expect(workbench).toHaveAttribute('data-revision', '6')

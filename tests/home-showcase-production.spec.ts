@@ -6,6 +6,7 @@ import { createServer } from 'vite'
 import type { ProjectData } from '../src/shared/model/project'
 import { keyboardProjectBackup, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
 import { archiveUrl, featuredSampleIds, importSampleFile, showcaseManifest as manifest } from './home-showcase-helpers'
+import { expectDirectEdit } from './workspace-ux-helpers'
 
 const home = (page: Page) => page.getByTestId('workspace-home')
 const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
@@ -17,10 +18,10 @@ function unpack(bytes: Uint8Array) {
 async function requestCopy(page: Page, id: typeof featuredSampleIds[number], fromDetails = false) {
   const card = home(page).locator(`[data-sample="${id}"]`), { name, title, props } = manifest.entries[id]
   if (fromDetails) {
-    await card.getByRole('button', { name: name + '场景详情', exact: true }).click()
+    await card.getByRole('button', { name: `查看${name}详情`, exact: true }).click()
     const details = page.getByRole('dialog', { name: name + ' · 场景详情', exact: true })
     await details.getByRole('button', { name: '用此样板创建副本', exact: true }).click()
-  } else await card.getByRole('button', { name, exact: true }).click()
+  } else await card.getByRole('button', { name: '打开编辑', exact: true }).click()
   const candidate = page.getByRole('dialog', { name: '确认打开工程', exact: true })
   await expect(candidate).toBeVisible({ timeout: 30_000 })
   await expect(candidate).toContainText(title)
@@ -51,9 +52,11 @@ test('production home prepares featured complete candidates without storing on b
     return { left, top }
   }))
   const desktop = await gridPositions()
-  expect(new Set(desktop.map(card => card.left)).size).toBe(2)
-  expect(new Set(desktop.map(card => card.top)).size).toBe(2)
-  await expect(home(page)).toContainText('共 0 个工程')
+  expect(new Set(desktop.map(card => card.left)).size).toBe(4)
+  expect(new Set(desktop.map(card => card.top)).size).toBe(1)
+  const recent = home(page).getByRole('region', { name: '最近地图', exact: true })
+  const empty = '还没有保存过的地图，从上方新建或打开一张样板试试吧'
+  await expect(recent).toContainText(empty)
   const captureGallery = async (filename: string) => {
     const images = cards.getByRole('img')
     for (const image of await images.all()) {
@@ -70,7 +73,7 @@ test('production home prepares featured complete candidates without storing on b
     await card.scrollIntoViewIfNeeded()
     await expect(card.locator('.home-showcase-image:not(.home-showcase-angle) img')).toHaveJSProperty('naturalWidth', entry.width, { timeout: 20_000 })
     await expect(card.locator('.home-showcase-angle img')).toHaveJSProperty('naturalWidth', entry.oblique.width, { timeout: 20_000 })
-    await card.getByRole('button', { name: entry.name + '场景详情', exact: true }).click()
+    await card.getByRole('button', { name: `查看${entry.name}详情`, exact: true }).click()
     const details = page.getByRole('dialog', { name: entry.name + ' · 场景详情', exact: true })
     await expect(details.getByRole('img')).toHaveJSProperty('naturalWidth', entry.fullWidth, { timeout: 20_000 })
     await details.getByRole('button', { name: '3D 斜俯视', exact: true }).click()
@@ -82,7 +85,7 @@ test('production home prepares featured complete candidates without storing on b
     await expect(candidate).toHaveCount(0)
     await page.getByRole('button', { name: '回到首页', exact: true }).click()
     await page.reload(); await expect(home(page)).toBeVisible()
-    await expect(home(page)).toContainText('共 0 个工程')
+    await expect(recent).toContainText(empty)
     await expect(home(page).locator('[data-project-key]')).toHaveCount(0)
   }
   await page.setViewportSize({ width: 390, height: 844 })
@@ -165,7 +168,7 @@ for (const id of [...featuredSampleIds, 'coast', 'cyberpunk'] as const) test(`pr
     const brokenRoute = (url: URL) => url.pathname.endsWith('/assets/home-scenes/projects/' + brokenEntry.archiveFile)
     let requested = false
     await page.route(brokenRoute, route => { requested = true; return route.fulfill({ status: 200, contentType: 'application/octet-stream', body: Buffer.from('invalid-complete-project') }) })
-    await home(page).locator('[data-sample="fantasy"]').getByRole('button', { name: brokenEntry.name, exact: true }).click()
+    await home(page).locator('[data-sample="fantasy"]').getByRole('button', { name: '打开编辑', exact: true }).click()
     await expect.poll(() => requested).toBe(true)
     await expect(page.getByRole('dialog', { name: '准备打开工程', exact: true })).toHaveCount(0, { timeout: 30_000 })
     await expect(page.getByRole('dialog', { name: '确认打开工程', exact: true })).toHaveCount(0)
@@ -175,7 +178,8 @@ for (const id of [...featuredSampleIds, 'coast', 'cyberpunk'] as const) test(`pr
     expect((await keyboardProjectBackup(page, info.outputPath('after-invalid-template.sceneweave'))).hashes).toEqual(before.hashes)
     await page.getByRole('button', { name: '回到首页', exact: true }).click()
     await expect(home(page).locator('[data-project-key]')).toHaveCount(1)
-    await home(page).getByRole('button', { name: '继续编辑', exact: true }).first().click(); await keyboardWorkspaceSaved(page)
+    await home(page).getByRole('group', { name: '开始画地图', exact: true }).getByRole('button', { name: '继续编辑', exact: true }).click()
+    await keyboardWorkspaceSaved(page)
   }
 
   await page.reload()
@@ -230,9 +234,7 @@ for (const id of [...featuredSampleIds, 'coast', 'cyberpunk'] as const) test(`pr
     await dragPier(-300)
     await expect(page.getByTestId('bridge-link-follow').locator('polygon')).toBeAttached()
     await page.mouse.up()
-    const review = page.getByRole('region', { name: '候选审阅', exact: true })
-    await review.getByLabel('确认完整影响范围', { exact: true }).check()
-    await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
+    await expectDirectEdit(page)
     await keyboardWorkspaceSaved(page)
     const moved = await keyboardProjectBackup(page, info.outputPath('coast-dragged.sceneweave'))
     const movedPier = moved.document.paths[pier.id]

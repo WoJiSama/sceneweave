@@ -1,8 +1,8 @@
 import { expect, test, type Locator } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { closeWorkspaceDrawers, openSceneSettings } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { closeWorkspaceDrawers } from './workspace-navigation-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary, openExportMenu } from './workspace-ux-helpers'
 
 async function metres(scope: Locator, name: string, millimetres: number) {
   const field = scope.getByLabel(name, { exact: true })
@@ -17,28 +17,34 @@ test('expanding the map includes the new space in PNG while a deliberate crop st
   const floorId = Object.keys(before.document.floors)[0]
   const world = before.document.floors[floorId].boundsMm
   const expanded = { ...world, x: world.x - 5000, width: world.width + 5000 }
-  const review = page.getByRole('region', { name: '候选审阅', exact: true }).and(page.locator('.workspace-candidate-review'))
-  const settings = await openSceneSettings(page)
-  await openDetailsBySummary(settings, /^世界与导出范围$/)
+  const settings = page.getByTestId('workspace-inspector').locator('.workspace-project-tools')
+  const openBounds = async () => {
+    await (await openExportMenu(page)).getByRole('button', { name: '调整导出范围', exact: true }).click()
+    await openDetailsBySummary(settings, /^世界与导出范围$/)
+  }
+  await openBounds()
   const fields = settings.locator('.scene-bounds-settings')
   const wholeMap = fields.getByLabel('导出整张地图', { exact: true })
-  const preview = fields.getByRole('button', { name: '预览画布范围', exact: true })
+  const applyBounds = fields.getByRole('button', { name: '预览画布范围', exact: true })
   await expect(wholeMap).toBeChecked()
   await expect(fields.getByLabel('导出宽度', { exact: true })).toHaveCount(0)
   await metres(fields, '世界起点 X', expanded.x)
   await metres(fields, '世界宽度', expanded.width)
-  await preview.click()
-  await review.getByRole('button', { name: '取消结构预览', exact: true }).click()
   await expect(fields.getByLabel('世界起点 X', { exact: true })).toHaveValue(String(expanded.x / 1000))
-  const adopt = async () => {
-    await preview.click()
-    await review.getByLabel('确认完整影响范围', { exact: true }).check()
-    await review.getByRole('button', { name: '采用结构修改', exact: true }).click()
+  await page.getByRole('button', { name: '取消范围草稿', exact: true }).click()
+  expect((await keyboardProjectBackup(page, info.outputPath('bounds-cancelled.sceneweave'))).hashes).toEqual(before.hashes)
+  const apply = async () => {
+    await applyBounds.click()
+    await expectDirectEdit(page)
     await keyboardWorkspaceSaved(page)
   }
-  await adopt()
+  await openBounds()
+  await metres(fields, '世界起点 X', expanded.x)
+  await metres(fields, '世界宽度', expanded.width)
+  await apply()
   await closeWorkspaceDrawers(page)
   const after = await keyboardProjectBackup(page, info.outputPath('expanded.sceneweave'))
+  expect(after.document.revision).toBe(before.document.revision + 1)
   expect(after.document.floors[floorId].boundsMm).toEqual(expanded)
   expect(after.document.floors[floorId].outputBoundsMm ?? after.document.exportBoundsMm).toEqual(expanded)
   const downloading = page.waitForEvent('download')
@@ -51,17 +57,16 @@ test('expanding the map includes the new space in PNG while a deliberate crop st
   await keyboardWorkspaceSaved(page)
   await page.locator('.workspace-export-menu > summary').click()
 
-  await openSceneSettings(page)
-  await openDetailsBySummary(settings, /^世界与导出范围$/)
+  await openBounds()
   await wholeMap.uncheck()
   await metres(fields, '导出宽度', world.width)
-  await adopt()
+  await apply()
   await closeWorkspaceDrawers(page)
   const cropped = await keyboardProjectBackup(page, info.outputPath('cropped.sceneweave'))
+  expect(cropped.document.revision).toBe(after.document.revision + 1)
   expect(cropped.document.floors[floorId].boundsMm).toEqual(expanded)
   expect(cropped.document.floors[floorId].outputBoundsMm ?? cropped.document.exportBoundsMm).toEqual({ ...expanded, width: world.width })
-  await openSceneSettings(page)
-  await openDetailsBySummary(settings, /^世界与导出范围$/)
+  await openBounds()
   await expect(wholeMap).not.toBeChecked()
   await expect(fields.getByLabel('导出宽度', { exact: true })).toHaveValue(String(world.width / 1000))
 })

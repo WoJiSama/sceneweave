@@ -5,13 +5,13 @@ import { unzipSync } from 'fflate'
 import type { Workspace } from '../src/application/workspace/workspace'
 import { createKeyboardProject, keyboardProjectBackup } from './keyboard-ux-helpers'
 import { openVisualTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
 
 const helperPath = '/tests/helpers/art-style-browser.ts'
 
 const painted = (page: Page) => expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 45000 })
 const saved = async (page: Page) => {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 45000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 45000 })
   await painted(page)
 }
 const styleTool = (page: Page) => openVisualTask(page, '画风')
@@ -26,25 +26,39 @@ const changeSlider = async (page: Page, name: string, value: number) => {
   await slider.fill(String(value)); await expect(slider).toHaveValue(String(value))
 }
 const canvasHash = async (canvas: Locator) => createHash('sha256').update(await canvas.evaluate((element: HTMLCanvasElement) => element.toDataURL())).digest('hex')
+async function expectOriginalComparisonDisabled(page: Page) {
+  const options = page.locator('details.workspace-view-more')
+  await openDetailsBySummary(options, /^视图选项$/)
+  await expect(options.getByRole('button', { name: '原色对比', exact: true })).toBeDisabled()
+  await options.locator(':scope > summary').press('Escape')
+  await expect(options).not.toHaveAttribute('open')
+}
 
-test('new canvas material strokes preview, save, undo and preserve original image opacity', async ({ page }, info) => {
+test('new canvas material strokes and tabletop paint can be adopted and undone while preserving image opacity', async ({ page }, info) => {
   test.setTimeout(150_000)
   await createKeyboardProject(page, '默认材质笔触')
   const style = await styleTool(page)
   const toggle = style.getByRole('checkbox', { name: '按材质绘制笔触', exact: true })
+  const tabletop = style.getByRole('checkbox', { name: '明快桌游手绘质感', exact: true })
   await expect(toggle).toBeChecked()
+  await expect(tabletop).toBeChecked()
   await painted(page)
   const map = page.getByLabel('材质场景主持人预览', { exact: true })
   const initial = await canvasHash(map)
   await toggle.uncheck()
   await expect.poll(() => canvasHash(map)).not.toBe(initial)
+  await tabletop.uncheck()
   await style.getByRole('button', { name: '采用画风', exact: true }).click()
+  await expectDirectEdit(page)
   await saved(page)
   const backup = await keyboardProjectBackup(page, info.outputPath('without-strokes.sceneweave'))
   expect(backup.document.artStyle).not.toHaveProperty('materialDrawing')
+  expect(backup.document.artStyle).not.toHaveProperty('tabletopPaint')
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
   await saved(page)
   await expect.poll(() => canvasHash(map)).toBe(initial)
+  await expect(tabletop).toBeChecked()
+  await expect(toggle).toBeChecked()
   const raster = await page.evaluate(async () => {
     const module = '/src/platform/browser/render/material-drawing.ts'
     const { drawMaterialImage } = await import(module) as typeof import('../src/platform/browser/render/material-drawing')
@@ -174,7 +188,7 @@ test('both styles can be switched independently, compared, saved and restored', 
   await expect(style.getByRole('slider', { name: '厚重感', exact: true })).toBeEnabled()
   await expect(style.getByRole('button', { name: '采用画风' })).toBeVisible()
   await expect(page.locator('.workspace-session-feedback').getByRole('status').filter({ hasText: '正在预览全图画风' })).toBeVisible()
-  await expect(page.getByRole('button', { name: '对比原色（仅预览）', exact: true })).toBeDisabled()
+  await expectOriginalComparisonDisabled(page)
   await expect(await scene(page)).toEqual(original)
 
   await style.getByRole('button', { name: '前后对比', exact: true }).click()
@@ -341,7 +355,7 @@ test('each side of the split keeps its own style and only the chosen side is ado
   await expect(side('A')).toHaveText('A · 手绘')
   await expect(side('B')).toHaveText('B · 茶绘')
   await expect(side('B')).toHaveAttribute('aria-pressed', 'true')
-  await expect(page.getByRole('button', { name: '对比原色（仅预览）', exact: true })).toBeDisabled()
+  await expectOriginalComparisonDisabled(page)
   const [defaultA, defaultB] = await pair()
   expect(defaultA).not.toBe(originalPaint)
   expect(defaultB).not.toBe(originalPaint)
@@ -549,16 +563,20 @@ test('locally cleans an imported floor image and round-trips the original pixels
     if ((url.protocol === 'http:' || url.protocol === 'https:') && (url.origin !== localOrigin || url.pathname.includes('/image-edit'))) network.push(request.url())
   })
   await createKeyboardProject(page, '潮湾位图线稿', { widthMeters: 40, heightMeters: 32 })
-  await page.evaluate(() => {
+  await page.evaluate(async () => {
     const { workspace } = Reflect.get(window, '__sceneweaveOutdoorDev') as { workspace: Workspace }
-    const { units, presetSnapshot } = workspace.getState().project!.document
-    return workspace.execute([{
+    const { units, presetSnapshot, terrainAreas } = workspace.getState().project!.document
+    // Blank maps include editable terrain drawn over the floor bitmap.
+    const clearTerrain = Object.keys(terrainAreas).map(id => ({ type: 'deleteOutdoorEntity', kind: 'terrainArea', id } as const))
+    if (clearTerrain.length) await workspace.execute(clearTerrain)
+    await workspace.execute([{
       type: 'setSceneDisplay', display: units.display, distanceMode: presetSnapshot.distanceMode,
       gridSizeMm: units.gridSizeMm, snapMm: units.snapMm, gridVisible: false,
     }])
   })
   await saved(page)
   const scenePanel = await openWorkspaceModule(page, '场景')
+  await openDetailsBySummary(scenePanel, /^更多场景工具（图片拆件 \/ 底图 \/ 叠绘）$/)
   await openDetailsBySummary(scenePanel, /^楼层底图$/)
   const artwork = scenePanel.getByLabel('楼层底图', { exact: true })
   await artwork.getByLabel('底图文件', { exact: true }).setInputFiles('public/assets/home-scenes/coast-stage1.png')
@@ -566,12 +584,15 @@ test('locally cleans an imported floor image and round-trips the original pixels
   await artwork.getByLabel('底图许可', { exact: true }).fill('Sceneweave repository map artwork for local testing.')
   await artwork.getByLabel('允许将底图嵌入工程和出图', { exact: true }).check()
   await artwork.getByRole('button', { name: '预览更换底图', exact: true }).click()
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: '采用结构修改', exact: true }).click()
+  await expectDirectEdit(page)
+  await saved(page)
+  const style = await styleTool(page)
+  await style.getByRole('checkbox', { name: '明快桌游手绘质感', exact: true }).uncheck()
+  await style.getByRole('button', { name: '采用画风', exact: true }).click()
   await saved(page)
   const before = await keyboardProjectBackup(page, info.outputPath('coast-bitmap.sceneweave'))
+  expect(before.document.artStyle).not.toHaveProperty('tabletopPaint')
 
-  const style = await styleTool(page)
   const map = page.getByLabel('材质场景主持人预览', { exact: true })
   const original = await canvasHash(map)
   await style.getByRole('checkbox', { name: '线稿', exact: true }).check()

@@ -1,8 +1,8 @@
 import { expect, test } from '@playwright/test'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel, placeKeyboardLamp, selectKeyboardProp } from './keyboard-ux-helpers'
-import { reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, reloadSaved } from './workspace-ux-helpers'
 
-test('production keyboard clipboard keeps object data private, previews once and rejects changed or reopened sources', async ({ page }, info) => {
+test('production keyboard clipboard keeps object data private, pastes once and rejects changed or reopened sources', async ({ page }, info) => {
   test.setTimeout(180000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
@@ -14,6 +14,7 @@ test('production keyboard clipboard keeps object data private, previews once and
   await selectKeyboardProp(page, placedSource.id)
   await page.getByLabel('物件旋转', { exact: true }).fill('15')
   await page.getByLabel('物件旋转', { exact: true }).press('Tab')
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const original = await keyboardProjectBackup(page, info.outputPath('clipboard-original.sceneweave'))
   const source = original.document.props[placedSource.id]
@@ -21,17 +22,16 @@ test('production keyboard clipboard keeps object data private, previews once and
   const viewport = page.getByRole('group', { name: '地图视口', exact: true })
   const review = page.getByRole('region', { name: '候选审阅', exact: true })
   const revision = page.locator('.workspace-unified')
+  const notice = page.locator('.asset-notice:not(.workspace-backup-feedback)')
   const copy = async () => {
     await viewport.focus()
     await viewport.press('ControlOrMeta+C')
-    await expect(page.locator('.asset-notice')).toContainText('已复制 1 个独立物件')
+    await expect(notice).toContainText('已复制，在画布按 Ctrl / ⌘ + V 粘贴。')
   }
   const paste = async () => {
     await viewport.focus()
     await viewport.press('ControlOrMeta+V')
-    await expect(review).toContainText('粘贴所选 · 1 个独立物件')
-    await expect(review.getByRole('button', { name: '采用批量修改', exact: true })).toHaveCount(1)
-    await expect(review.getByRole('button', { name: '采用批量修改', exact: true })).toBeEnabled()
+    await expectDirectEdit(page)
     await keyboardWorkspaceSaved(page)
   }
 
@@ -49,22 +49,14 @@ test('production keyboard clipboard keeps object data private, previews once and
   await search.fill(source.id)
   expect((await keyboardProjectBackup(page, info.outputPath('clipboard-copied.sceneweave'))).hashes).toEqual(original.hashes)
 
-  await paste()
-  await expect(revision).toHaveAttribute('data-revision', String(original.document.revision))
-  await page.screenshot({ path: info.outputPath('clipboard-preview.png') })
-  await review.getByRole('button', { name: '取消批量预览', exact: true }).click()
+  await page.getByRole('button', { name: '平移地图', exact: true }).click()
+  await viewport.press('ControlOrMeta+V')
+  await page.getByRole('button', { name: '选择地图对象', exact: true }).click()
   await expect(review).toHaveCount(0)
-  expect((await keyboardProjectBackup(page, info.outputPath('clipboard-cancelled.sceneweave'))).hashes).toEqual(original.hashes)
-  await paste()
-  await viewport.focus()
-  await viewport.press('Escape')
-  await expect(review).toHaveCount(0)
-  expect((await keyboardProjectBackup(page, info.outputPath('clipboard-escape.sceneweave'))).hashes).toEqual(original.hashes)
+  expect((await keyboardProjectBackup(page, info.outputPath('clipboard-pan-guard.sceneweave'))).hashes).toEqual(original.hashes)
 
   await paste()
-  await review.getByRole('button', { name: '采用批量修改', exact: true }).click()
-  await expect(review).toHaveCount(0)
-  await keyboardWorkspaceSaved(page)
+  await page.screenshot({ path: info.outputPath('clipboard-pasted.png') })
   const adopted = await keyboardProjectBackup(page, info.outputPath('clipboard-adopted.sceneweave'))
   const copies = Object.values(adopted.document.props).filter(prop => prop.id !== source.id)
   expect(copies).toHaveLength(1)
@@ -84,6 +76,7 @@ test('production keyboard clipboard keeps object data private, previews once and
   await keyboardWorkspaceSaved(page)
   const undone = await keyboardProjectBackup(page, info.outputPath('clipboard-undone.sceneweave'))
   expect(undone.document).toEqual({ ...original.document, revision: original.document.revision + 2, updatedAt: undone.document.updatedAt })
+  expect(keyboardResourceHashes(undone.hashes)).toEqual(keyboardResourceHashes(original.hashes))
   await viewport.focus()
   await viewport.press('ControlOrMeta+Shift+Z')
   await keyboardWorkspaceSaved(page)
@@ -94,20 +87,23 @@ test('production keyboard clipboard keeps object data private, previews once and
   await copy()
   await page.getByLabel('物件 X', { exact: true }).fill('5')
   await page.getByLabel('物件 X', { exact: true }).press('Tab')
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const changed = await keyboardProjectBackup(page, info.outputPath('clipboard-source-changed.sceneweave'))
   expect(changed.document.props[source.id].positionMm.x).toBe(5000)
   await viewport.focus()
   await viewport.press('ControlOrMeta+V')
-  await expect(page.locator('.asset-notice')).toContainText('复制源已改变或删除，请重新复制后粘贴')
+  await expect(notice).toContainText('复制源已改变或删除，请重新复制后粘贴')
   await expect(review).toHaveCount(0)
   await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('clipboard-stale-rejected.sceneweave'))).hashes).toEqual(changed.hashes)
   await copy()
   await paste()
-  await viewport.focus()
-  await viewport.press('Escape')
-  await expect(review).toHaveCount(0)
+  await expect(revision).toHaveAttribute('data-revision', String(changed.document.revision + 1))
+  await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
+  const restored = await keyboardProjectBackup(page, info.outputPath('clipboard-fresh-paste-undone.sceneweave'))
+  expect(restored.document).toEqual({ ...changed.document, revision: changed.document.revision + 2, updatedAt: restored.document.updatedAt })
 
   // A normal text field keeps native text copy and paste; unrelated text cannot paste objects.
   await search.fill('仅供文本复制')
@@ -118,9 +114,9 @@ test('production keyboard clipboard keeps object data private, previews once and
   await expect(search).toHaveValue('仅供文本复制')
   await viewport.focus()
   await viewport.press('ControlOrMeta+V')
-  await expect(page.locator('.asset-notice')).toContainText('剪贴板中没有本次工程会话复制的物件')
+  await expect(notice).toContainText('剪贴板中没有本次工程会话复制的物件')
   await expect(review).toHaveCount(0)
-  expect((await keyboardProjectBackup(page, info.outputPath('clipboard-text-rejected.sceneweave'))).hashes).toEqual(changed.hashes)
+  expect((await keyboardProjectBackup(page, info.outputPath('clipboard-text-rejected.sceneweave'))).hashes).toEqual(restored.hashes)
 
   await selectKeyboardProp(page, source.id)
   await copy()
@@ -128,9 +124,9 @@ test('production keyboard clipboard keeps object data private, previews once and
   await keyboardWorkspaceSaved(page)
   await viewport.focus()
   await viewport.press('ControlOrMeta+V')
-  await expect(page.locator('.asset-notice')).toContainText('剪贴板中没有本次工程会话复制的物件')
+  await expect(notice).toContainText('剪贴板中没有本次工程会话复制的物件')
   await expect(review).toHaveCount(0)
-  expect((await keyboardProjectBackup(page, info.outputPath('clipboard-reopened.sceneweave'))).hashes).toEqual(changed.hashes)
+  expect((await keyboardProjectBackup(page, info.outputPath('clipboard-reopened.sceneweave'))).hashes).toEqual(restored.hashes)
   expect(errors).toEqual([])
   await info.attach('clipboard-facts.json', { body: JSON.stringify({ marker, source, copied, revisions: [original.document.revision, adopted.document.revision, undone.document.revision, redone.document.revision, changed.document.revision], errors }), contentType: 'application/json' })
 })

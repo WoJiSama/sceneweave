@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { unzipSync } from 'fflate'
 import type { EditableProject } from '../src/application/workspace/project'
-import { projectBackupButton } from './workspace-ux-helpers'
+import { openDetailsBySummary, projectBackupButton } from './workspace-ux-helpers'
 import { openWorkspaceModule, openSceneObjects } from './workspace-navigation-helpers'
 
 export async function keyboardWorkspaceSaved(page: Page): Promise<void> {
@@ -11,7 +11,7 @@ export async function keyboardWorkspaceSaved(page: Page): Promise<void> {
     save: await page.locator('.asset-save').count() ? (await page.locator('.asset-save').textContent())?.trim() : null,
     busy: await page.locator('.asset-busy').count(),
     rendering: await page.locator('.asset-map-wrap').count() ? await page.locator('.asset-map-wrap').getAttribute('aria-busy') : null,
-  }), { timeout: process.env.SCENEWEAVE_RESOURCE_WAIT_MS ? Number(process.env.SCENEWEAVE_RESOURCE_WAIT_MS) : 30000 }).toEqual({ save: '本地已保存', busy: 0, rendering: 'false' })
+  }), { timeout: process.env.SCENEWEAVE_RESOURCE_WAIT_MS ? Number(process.env.SCENEWEAVE_RESOURCE_WAIT_MS) : 30000 }).toEqual({ save: '已保存', busy: 0, rendering: 'false' })
 }
 
 export async function openKeyboardPanel(page: Page, panel: 'resources' | 'inspector' | 'navigation'): Promise<Locator> {
@@ -28,14 +28,15 @@ export async function openKeyboardPanel(page: Page, panel: 'resources' | 'inspec
 
 export async function createKeyboardProject(page: Page, title: string, size?: { widthMeters: number; heightMeters: number }): Promise<void> {
   await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill(title)
   if (size) {
+    await openDetailsBySummary(dialog, /^画布尺寸$/)
     await dialog.getByLabel('画布宽度', { exact: true }).fill(String(size.widthMeters))
     await dialog.getByLabel('画布高度', { exact: true }).fill(String(size.heightMeters))
   }
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog).toHaveCount(0, { timeout: 60000 })
   await keyboardWorkspaceSaved(page)
 }
@@ -43,6 +44,7 @@ export async function createKeyboardProject(page: Page, title: string, size?: { 
 export async function placeKeyboardLamp(page: Page, at = { x: 4, y: 4 }): Promise<void> {
   await openWorkspaceModule(page, '素材')
   const library = page.getByRole('region', { name: '组件素材库', exact: true })
+  await library.getByLabel('素材来源', { exact: true }).selectOption('starter')
   await library.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
   await library.getByRole('button', { name: '放置组件 铜色桌灯', exact: true }).click()
   await openKeyboardPanel(page, 'inspector')

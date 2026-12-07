@@ -1,8 +1,10 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFile, writeFile } from 'node:fs/promises'
+import { forestEntityId } from '../src/shared/generation/domains/forest'
+import { getLegacyGeneration } from '../src/shared/terrain-generation/composition-contracts'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, placeKeyboardLamp } from './keyboard-ux-helpers'
 import { openGenerationTask, openTerrainTask } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90000 })
@@ -30,17 +32,22 @@ for (const domain of ['forest', 'mixed'] as const) test(`production ${domain} ge
   await placeKeyboardLamp(page)
   const original = await keyboardProjectBackup(page, info.outputPath('original.sceneweave'))
 
+  // Open generation with no active canvas so adoption creates an independent project.
+  await page.getByRole('button', { name: '回到首页', exact: true }).click()
+  await page.reload()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '生成地图', exact: true }).click()
   await openGenerationTask(page, domain === 'forest' ? '森林与营地' : '混合场景')
   const panel = page.getByRole('region', { name: domain === 'forest' ? '森林与营地生成' : '混合场景生成', exact: true })
+  await openDetailsBySummary(panel, /^高级与精细参数$/)
   const title = `核心交付 ${domain}`
   await panel.getByLabel(domain === 'forest' ? '森林工程名称' : '混合工程名称', { exact: true }).fill(title)
-  // Keep the protected local edit within the ordinary 256-operation ceiling.
-  if (domain === 'forest') await panel.getByLabel('森林树木覆盖百分比', { exact: true }).fill('2')
+  // Keep enough trees for a protected local density edit within the ordinary operation ceiling.
+  if (domain === 'forest') await panel.getByLabel('森林树木覆盖百分比', { exact: true }).fill('30')
   if (domain === 'mixed') await panel.getByLabel('混合建筑房间数量', { exact: true }).fill('2')
   await panel.getByRole('button', { name: domain === 'forest' ? '预览森林与营地' : '预览混合场景', exact: true }).click()
   const inspector = page.getByTestId('workspace-inspector')
   await expect(inspector.getByLabel(domain === 'forest' ? '森林与营地候选摘要' : '混合候选摘要', { exact: true })).toBeVisible({ timeout: 90000 })
-  await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', String(original.document.revision))
+  await expect(page.locator('.asset-save')).toHaveText('未打开地图')
   await inspector.getByRole('button', { name: domain === 'forest' ? '保存为新工程' : '保存混合场景为新工程', exact: true }).click()
   await expect(page.getByRole('heading', { name: title, level: 1, exact: true })).toBeVisible({ timeout: 90000 })
   await saved(page)
@@ -54,8 +61,19 @@ for (const domain of ['forest', 'mixed'] as const) test(`production ${domain} ge
   const local = page.getByRole('region', { name: '受限局部重生成', exact: true })
   const forestRecipe = await local.getByLabel('局部生成配方', { exact: true }).locator('option').filter({ hasText: /^森林/ }).getAttribute('value')
   expect(forestRecipe).toBeTruthy()
+  const recipe = getLegacyGeneration(generated.document)?.recipes[forestRecipe!]
+  if (!recipe || !('domain' in recipe) || recipe.domain !== 'forest') throw new Error('The saved project must contain the selected forest recipe.')
+  const zone = recipe.parameters.zones.find(zone => {
+    const rule = generated.document.surfaceRules[forestEntityId(generated.document.sceneId, recipe.seed, `surface:${zone.id}:trees`)]
+    if (rule?.field !== 'trees') return false
+    const members = generated.document.decorationClusters[rule.clusterId]?.members
+    return members && Object.values(members).some(member => member.kind === 'prop' && member.state === 'managed' && member.entityId)
+  })
+  if (!zone) throw new Error('The saved forest recipe must contain a zone with managed trees.')
   await local.getByLabel('局部生成配方', { exact: true }).selectOption(forestRecipe!)
-  await local.getByLabel('局部植被覆盖百分比', { exact: true }).fill(domain === 'forest' ? '3' : '4')
+  await local.getByLabel('局部生成目标', { exact: true }).selectOption(zone.id)
+  await local.getByLabel('局部植被角色', { exact: true }).selectOption('tree')
+  await local.getByLabel('局部植被覆盖百分比', { exact: true }).fill(domain === 'forest' ? '0' : '4')
   await local.getByRole('button', { name: '预览局部重生成', exact: true }).click()
   await expect(inspector.getByLabel('局部重生成候选摘要', { exact: true })).toBeVisible({ timeout: 90000 })
   await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', String(generated.document.revision))

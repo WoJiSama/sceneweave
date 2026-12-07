@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, placeKeyboardLamp } from './keyboard-ux-helpers'
 import { openGenerationTask, closeWorkspaceDrawers, openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 
 // Normal production UI; only delivery of genuine worker results is delayed.
 
@@ -85,15 +86,18 @@ for (const scenario of [
     // while running, then exercise the retained undo stack after cancellation.
     if (undoDisabled || running) await expect(undo).toBeDisabled()
     else await expect(undo).toBeEnabled()
-    await expect(page.locator('.asset-save')).toHaveText('本地已保存')
+    await expect(page.locator('.asset-save')).toHaveText('已保存')
   }
 
   await openGenerationTask(page, scenario.task)
   const composition = scenario.task === '组合地貌'
   const settings = page.getByRole('dialog', { name: scenario.task, exact: true })
-  await settings.getByLabel('左上 X（米）').fill('8')
-  await settings.getByLabel('左上 Y（米）').fill('8')
+  const range = settings.getByRole('region', { name: '当前画布生成范围', exact: true })
+  await openDetailsBySummary(range, /^精确坐标与尺寸/)
+  await range.getByLabel('左上 X（米）', { exact: true }).fill('8')
+  await range.getByLabel('左上 Y（米）', { exact: true }).fill('8')
   const panel = settings.getByRole('region', { name: composition ? '通用地貌组合' : '生成自然地形', exact: true })
+  if (!composition) await openDetailsBySummary(panel, /^高级与精细参数$/)
   const seed = panel.getByLabel(composition ? '组合种子' : '地形方案种子', { exact: true })
   const seedValue = composition ? 'terrain-compose-0' : 'terrain-v1-0'
   await seed.fill(seedValue)
@@ -132,11 +136,14 @@ for (const scenario of [
   // A second real computation starts only after this click. Hold it too, so an
   // old candidate cannot masquerade as a successful retry while awaiting it.
   await openGenerationTask(page, scenario.task)
+  await openDetailsBySummary(range, /^精确坐标与尺寸/)
+  if (!composition) await openDetailsBySummary(panel, /^高级与精细参数$/)
   await expect(progress).toHaveCount(0)
   await expect(cancelRunning).toHaveCount(0)
   await expect(preview).toBeEnabled()
   await expect(seed).toHaveValue(seedValue)
-  await expect(settings.getByLabel('左上 X（米）')).toHaveValue('8')
+  await expect(range.getByLabel('左上 X（米）', { exact: true })).toHaveValue('8')
+  await expect(range.getByLabel('左上 Y（米）', { exact: true })).toHaveValue('8')
   if (composition) await expect(panel.getByLabel('组合岛屿数量', { exact: true })).toHaveValue('2')
   await preview.click()
   await expect(progress).toBeVisible()

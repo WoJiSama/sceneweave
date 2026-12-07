@@ -3,58 +3,50 @@ import { expect, test, type Page, type TestInfo } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { unzipSync, strFromU8 } from 'fflate'
-import { keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { closeWorkspaceDrawers, openBuildingTask, openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
 
 test.use({ actionTimeout: 15_000 })
 const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true }).and(page.locator('.workspace-candidate-review'))
 
-async function closeDrawers(page: Page) {
-  if (await page.getByTestId('workspace-layout').getAttribute('data-narrow') !== 'true') return
-  for (const [id, name] of [['resources', '内容面板'], ['inspector', '当前详情']] as const) {
-    const panel = page.getByTestId(`workspace-${id}`)
-    if (await panel.getAttribute('data-open') === 'true') await panel.getByRole('button', { name: `关闭${name}`, exact: true }).click()
-  }
-}
-
 async function number(page: Page, name: string, value: number) {
-  if (name.startsWith('房间起点')) {
-    const details = page.locator('.building-panel form details').filter({ has: page.getByLabel(name, { exact: true }) })
-    if (await details.getAttribute('open') === null) await details.locator('summary').click()
-  }
   const input = page.getByLabel(name, { exact: true })
   await input.fill(String(value)); await input.press('Tab')
 }
 
 async function adopt(page: Page) {
-  await expect(review(page)).toBeVisible()
-  await review(page).getByLabel('确认完整影响范围', { exact: true }).check()
-  await review(page).getByRole('button', { name: '采用结构修改', exact: true }).click()
-  await expect(review(page)).toHaveCount(0); await keyboardWorkspaceSaved(page)
-}
-
-async function building(page: Page) {
-  return openWorkspaceModule(page, '建筑')
+  const candidate = review(page)
+  await expect(candidate).toBeVisible()
+  const apply = candidate.getByRole('button', { name: '应用修改', exact: true })
+  const collateral = candidate.getByRole('checkbox', { name: '确认遮罩对公开内容的影响', exact: true })
+  if (await collateral.count()) {
+    await expect(apply).toBeDisabled()
+    await collateral.check()
+  }
+  await apply.click()
+  await expect(candidate).toHaveCount(0)
+  await keyboardWorkspaceSaved(page)
 }
 
 async function selectStructure(page: Page, id: string) {
-  const scene = await openWorkspaceModule(page, '场景')
+  const scene = await openSceneObjects(page, '结构')
   const allLayers = scene.getByRole('button', { name: '显示所有图层的对象', exact: true })
   if (await allLayers.isVisible()) await allLayers.click()
-  await scene.getByRole('group', { name: '场景对象分类', exact: true }).getByRole('button', { name: '结构', exact: true }).click()
   await scene.getByLabel('搜索场景对象', { exact: true }).fill(id)
   await scene.locator(`[data-entity-id="${id}"]`).click()
   return openKeyboardPanel(page, 'inspector')
 }
 
 async function room(page: Page, name: string, x: number, y: number, width: number, height: number) {
-  const resources = await building(page)
-  await resources.getByRole('group', { name: '建筑任务', exact: true }).getByRole('button', { name: /^绘制房间/ }).click()
+  const parameters = await openBuildingTask(page)
   await page.getByLabel('房间形状', { exact: true }).selectOption('rectangle')
   await page.getByLabel('房间名称', { exact: true }).fill(name)
+  await openDetailsBySummary(parameters, /^精确位置$/)
   for (const [label, value] of [['房间起点 X', x], ['房间起点 Y', y], ['房间宽度', width], ['房间高度', height]] as const) await number(page, label, value)
-  await page.getByRole('button', { name: '预览新房间', exact: true }).click(); await adopt(page)
+  await parameters.getByRole('button', { name: '创建房间', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
 }
 
 async function selectRoom(page: Page, id: string) {
@@ -62,14 +54,13 @@ async function selectRoom(page: Page, id: string) {
 }
 
 async function note(page: Page, text: string, visibility: 'public' | 'gm', x: number, y: number) {
-  await building(page)
-  await closeDrawers(page)
-  await page.getByRole('button', { name: '工具：注记', exact: true }).click()
-  await expect(page.getByTestId('workspace-inspector')).toHaveAttribute('data-open', 'true')
+  const parameters = await openBuildingTask(page, '文字与线索')
   await page.getByLabel('新注记内容', { exact: true }).fill(text)
   await page.getByLabel('新注记可见性', { exact: true }).selectOption(visibility)
   await number(page, '新注记 X', x); await number(page, '新注记 Y', y)
-  await page.getByRole('button', { name: '预览新增注记', exact: true }).click(); await adopt(page)
+  await parameters.getByRole('button', { name: '添加注记', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
 }
 
 async function image(page: Page, audience: 'player' | 'gm', path: string) {
@@ -111,7 +102,7 @@ async function image(page: Page, audience: 'player' | 'gm', path: string) {
 }
 
 async function reopen(page: Page, sceneId: string) {
-  await page.reload(); await expect(page.locator('.asset-save')).toHaveText('尚未打开工程')
+  await page.reload(); await expect(page.locator('.asset-save')).toHaveText('未打开地图')
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
   await page.locator(`[data-project-key="native:${sceneId}"]`).getByRole('button', { name: '打开', exact: true }).click()
   await keyboardWorkspaceSaved(page)
@@ -121,21 +112,13 @@ for (const width of [1512, 390]) test(`complete export journey and actual secret
   test.setTimeout(300_000)
   await page.setViewportSize({ width, height: width === 390 ? 844 : 982 })
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill(`含秘密交付 ${width}`)
-  await dialog.getByLabel('画布宽度', { exact: true }).fill('18'); await dialog.getByLabel('画布高度', { exact: true }).fill('12')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, `含秘密交付 ${width}`, { widthMeters: 18, heightMeters: 12 })
   await room(page, '玩家大厅', 1, 1, 5, 4)
   await note(page, 'PUBLIC LABEL', 'public', 2, 8)
-  await building(page)
-  await closeDrawers(page)
-  await page.getByRole('button', { name: '工具：遮罩', exact: true }).click()
-  await expect(page.getByTestId('workspace-inspector')).toHaveAttribute('data-open', 'true')
+  const maskParameters = await openBuildingTask(page, '固定玩家遮罩')
   for (const [label, value] of [['遮罩 X', 9], ['遮罩 Y', 1], ['遮罩宽度', 8], ['遮罩高度', 8]] as const) await number(page, label, value)
-  await page.getByRole('button', { name: '预览新增遮罩', exact: true }).click(); await adopt(page)
-  await closeDrawers(page)
+  await maskParameters.getByRole('button', { name: '预览并添加秘密遮罩', exact: true }).click(); await adopt(page)
+  await closeWorkspaceDrawers(page)
   const baseline = await keyboardProjectBackup(page, info.outputPath('public-control.sceneweave'))
   const control = await image(page, 'player', info.outputPath('player-control.png'))
   const publicRoom = Object.values(baseline.document.rooms)[0]
@@ -148,6 +131,7 @@ for (const width of [1512, 390]) test(`complete export journey and actual secret
   await inspector.getByRole('button', { name: '预览房间属性', exact: true }).click(); await adopt(page)
   await openWorkspaceModule(page, '素材')
   const components = page.getByRole('region', { name: '组件素材库', exact: true })
+  await components.getByLabel('素材来源', { exact: true }).selectOption('starter')
   await components.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
   await components.getByRole('button', { name: '放置组件 铜色桌灯', exact: true }).click()
   inspector = await openKeyboardPanel(page, 'inspector')
@@ -161,7 +145,9 @@ for (const width of [1512, 390]) test(`complete export journey and actual secret
   await openDetailsBySummary(inspector, /^附着线索 \/ 文字$/)
   await inspector.getByLabel('附着线索内容', { exact: true }).fill('PRIVATE ANCHOR CANARY')
   await inspector.getByLabel('附着线索可见性', { exact: true }).selectOption('public')
-  await inspector.getByRole('button', { name: '预览附着线索', exact: true }).click(); await adopt(page)
+  await inspector.getByRole('button', { name: '预览附着线索', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
 
   const wall = Object.values(baseline.document.walls).find(row => baseline.document.vertices[row.startVertexId].yMm === 1000 && baseline.document.vertices[row.endVertexId].yMm === 1000)!
   inspector = await selectStructure(page, wall.id)
@@ -169,7 +155,7 @@ for (const width of [1512, 390]) test(`complete export journey and actual secret
   await inspector.getByLabel('秘密开口', { exact: true }).check()
   await expect(inspector.getByLabel('揭示秘密开口', { exact: true })).not.toBeChecked()
   await inspector.getByRole('button', { name: '预览新增门窗', exact: true }).click(); await adopt(page)
-  await closeDrawers(page)
+  await closeWorkspaceDrawers(page)
   const backupPath = info.outputPath('complete-secret.sceneweave')
   const complete = await keyboardProjectBackup(page, backupPath)
   const prop = Object.values(complete.document.props)[0]
@@ -196,7 +182,7 @@ for (const width of [1512, 390]) test(`complete export journey and actual secret
   await expect(page.getByRole('alert').filter({ hasText: '玩家输出不安全' })).toContainText('固定遮罩未覆盖')
   await expect(review(page)).toHaveCount(0)
   page.off('download', record); expect(unexpectedDownloads).toBe(0)
-  await closeDrawers(page)
+  await closeWorkspaceDrawers(page)
   const refused = await keyboardProjectBackup(page, info.outputPath('refused-unchanged.sceneweave'))
   expect(refused.hashes).toEqual(complete.hashes)
   const restored = await image(page, 'player', info.outputPath('player-after-refusal.png'))

@@ -1,4 +1,4 @@
-import { openGenerationTask } from './workspace-navigation-helpers'
+import { openGenerationSettings, openGenerationTask, openWorkspaceModule } from './workspace-navigation-helpers'
 import { expect, test } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
 import { generateTerrainDocument } from '../src/shared/terrain-generation/generate.js'
@@ -7,6 +7,7 @@ import { sha256Text } from '../src/shared/validation/hash.js'
 import type { SceneDocument } from '../src/shared/model/scene.js'
 import type { Workspace } from '../src/application/workspace/workspace.js'
 import { createKeyboardProject } from './keyboard-ux-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 
 type Dev={workspace:Workspace}
 test('natural terrain disables custom bridge requests and explains why a requested route cannot fit', async ({ page }) => {
@@ -16,6 +17,7 @@ test('natural terrain disables custom bridge requests and explains why a request
   await openGenerationTask(page, '自然地形')
   const dialog = page.getByRole('dialog', { name: '自然地形', exact: true })
   await dialog.getByRole('button', { name: '选择河谷地形', exact: true }).click()
+  await openDetailsBySummary(dialog, /^高级与精细参数$/)
   await dialog.getByLabel('生成指定路线', { exact: true }).check()
   const crossing = dialog.getByLabel('路线渡水方式', { exact: true })
   await expect(crossing.locator('option[value="bridge"]')).toBeDisabled()
@@ -164,9 +166,11 @@ test('T3 real browser mixed terrain preview, adoption and cold persistence',asyn
   page.on('pageerror',error=>errors.push(error.message))
   await page.goto('/#workspace')
   await openGenerationTask(page, '自然地形')
-  await page.getByRole('button',{name:'选择混合地形',exact:true}).click()
-  await page.getByLabel('生成指定路线',{exact:true}).check()
-  await page.getByRole('button',{name:'生成地形预览',exact:true}).click()
+  const dialog = page.getByRole('dialog', { name: '自然地形', exact: true })
+  await dialog.getByRole('button',{name:'选择混合地形',exact:true}).click()
+  await openDetailsBySummary(dialog, /^高级与精细参数$/)
+  await dialog.getByLabel('生成指定路线',{exact:true}).check()
+  await dialog.getByRole('button',{name:'生成地形预览',exact:true}).click()
   await expect(page.getByRole('article',{name:'当前地形候选'})).toBeVisible({timeout:60000})
   await expect(page.getByRole('article',{name:'当前地形候选'})).toContainText('混合地貌')
   await expect(page.getByText('指定路线与完整转角净宽',{exact:true})).toBeVisible()
@@ -175,7 +179,7 @@ test('T3 real browser mixed terrain preview, adoption and cold persistence',asyn
   await expect(page.getByTestId('generation-sketch')).toHaveCount(0)
   await expect(page.getByRole('button',{name:'采用当前地形方案',exact:true})).toBeEnabled({timeout:60000})
   await page.getByRole('button',{name:'采用当前地形方案',exact:true}).click()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存',{timeout:60000})
+  await expect(page.locator('.asset-save')).toHaveText('已保存',{timeout:60000})
   const persisted=await page.evaluate(async()=>{
     const runtimePath='/src/platform/browser/runtime.ts',contractsPath='/src/shared/terrain-generation/composition-contracts.ts'
     const {projectRepository,validation}=await import(runtimePath) as typeof import('../src/platform/browser/runtime')
@@ -220,29 +224,42 @@ test('T8 exposes a bounded non-default canvas size and carries it into the candi
   test.setTimeout(180000)
   await page.goto('/#workspace')
   await openGenerationTask(page, '自然地形')
-  await page.getByRole('button',{name:'选择森林地形',exact:true}).click()
-  const generate=page.getByRole('button',{name:'生成地形预览',exact:true})
-  const size=page.getByLabel('地形画布尺寸',{exact:true})
+  const dialog = page.getByRole('dialog', { name: '自然地形', exact: true })
+  await dialog.getByRole('button',{name:'选择森林地形',exact:true}).click()
+  await openDetailsBySummary(dialog, /^高级与精细参数$/)
+  const generate=dialog.getByRole('button',{name:'生成地形预览',exact:true})
+  const size=dialog.getByLabel('地形画布尺寸',{exact:true})
+  const width=dialog.getByLabel('地形宽度（米）',{exact:true})
+  const route=dialog.getByLabel('生成指定路线',{exact:true})
+  const close=dialog.getByRole('button',{name:'关闭生成设置',exact:true})
   await expect(size.locator('option')).toHaveCount(6)
   await size.selectOption('36000x20000')
   await size.selectOption('custom')
-  await page.getByLabel('地形宽度（米）',{exact:true}).fill('36')
-  await page.getByLabel('地形高度（米）',{exact:true}).fill('20')
-  await page.getByLabel('生成指定路线',{exact:true}).check()
-  await expect(page.getByLabel('路线终点X',{exact:true})).toHaveAttribute('max','36000')
-  await expect(page.getByLabel('路线终点Y',{exact:true})).toHaveAttribute('max','20000')
-  await page.getByLabel('生成指定路线',{exact:true}).uncheck()
+  await width.fill('36')
+  await dialog.getByLabel('地形高度（米）',{exact:true}).fill('20')
+  await route.check()
+  await expect(dialog.getByLabel('路线终点X',{exact:true})).toHaveAttribute('max','36000')
+  await expect(dialog.getByLabel('路线终点Y',{exact:true})).toHaveAttribute('max','20000')
+  await route.uncheck()
   await expect(generate).toBeEnabled()
   await generate.click()
-  await expect(page.getByRole('article',{name:'当前地形候选'})).toBeVisible({timeout:60000})
-  await expect(page.getByRole('article',{name:'当前地形候选'})).toContainText('36 × 20 米')
-  await page.getByLabel('地形宽度（米）',{exact:true}).fill('48')
+  const candidate=page.getByRole('article',{name:'当前地形候选',exact:true})
+  const adopt=candidate.getByRole('button',{name:'采用当前地形方案',exact:true})
+  await expect(candidate).toBeVisible({timeout:60000})
+  await expect(candidate).toContainText('36 × 20 米')
+  await openGenerationTask(page, '自然地形')
+  await openDetailsBySummary(dialog, /^高级与精细参数$/)
+  await width.fill('48')
   await expect(generate).toBeDisabled()
-  await expect(page.getByRole('alert')).toContainText('宽高比')
-  await expect(page.getByRole('button',{name:'采用当前地形方案',exact:true})).toBeDisabled()
-  await page.getByLabel('地形宽度（米）',{exact:true}).fill('36')
-  await page.getByRole('button',{name:'采用当前地形方案',exact:true}).click()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存',{timeout:60000})
+  await expect(dialog.getByRole('alert')).toContainText('宽高比')
+  await close.click()
+  await expect(adopt).toBeDisabled()
+  await openGenerationTask(page, '自然地形')
+  await openDetailsBySummary(dialog, /^高级与精细参数$/)
+  await width.fill('36')
+  await close.click()
+  await adopt.click()
+  await expect(page.locator('.asset-save')).toHaveText('已保存',{timeout:60000})
   const bounds=await page.evaluate(async()=>{
     const runtimePath='/src/platform/browser/runtime.ts'
     const {projectRepository}=await import(runtimePath) as typeof import('../src/platform/browser/runtime')
@@ -302,7 +319,13 @@ test('T1 retains all five untouched island and coast packages, neutral whole vie
 test('T1 manual preview cancellation, independent adoption, tree and coast edits survive cold storage, undo and complete dual4K export',async({page},info)=>{
   test.setTimeout(300000)
   const errors:string[]=[];page.on('pageerror',error=>errors.push(error.message))
-  await page.goto('/#workspace');await openGenerationTask(page, '自然地形')
+  await page.goto('/#workspace')
+  await openWorkspaceModule(page, '生成')
+  await openGenerationSettings(page)
+  // The lightweight island recipe supplies generated trees for the movement check.
+  await page.getByLabel('程序底图生成配方', { exact: true }).selectOption('lightweight')
+  await openGenerationTask(page, '自然地形')
+  await page.getByRole('button', { name: '选择岩岛地形', exact: true }).click()
   await page.getByRole('button',{name:'生成地形预览',exact:true}).click()
   await expect(page.getByRole('article',{name:'当前地形候选'})).toBeVisible({timeout:60000})
   await page.getByRole('button',{name:'取消当前地形候选',exact:true}).click()
@@ -311,7 +334,7 @@ test('T1 manual preview cancellation, independent adoption, tree and coast edits
   await page.getByRole('button',{name:'生成地形预览',exact:true}).click()
   await expect(page.getByRole('button',{name:'采用当前地形方案',exact:true})).toBeEnabled({timeout:60000})
   await page.getByRole('button',{name:'采用当前地形方案',exact:true}).click()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存',{timeout:60000})
+  await expect(page.locator('.asset-save')).toHaveText('已保存',{timeout:60000})
   const result=await page.evaluate(async()=>{
     const workspace=(Reflect.get(window,'__sceneweaveOutdoorDev') as Dev).workspace
     const runtimePath='/src/platform/browser/runtime.ts',projectPath='/src/application/workspace/project.ts',filePath='/src/shared/project/file.ts',renderPath='/src/platform/browser/render/renderer.ts',basePath='/src/shared/visual/base.ts',jsonPath='/src/shared/validation/json.ts',validatePath='/src/shared/project/validate.ts'
@@ -324,29 +347,55 @@ test('T1 manual preview cancellation, independent adoption, tree and coast edits
     const {getLegacyGeneration}=await import(contractsPath) as typeof import('../src/shared/terrain-generation/composition-contracts')
     const {cloneJson}=await import(jsonPath) as typeof import('../src/shared/validation/json')
     const {projectContentHash}=await import(validatePath) as typeof import('../src/shared/project/validate')
-    const original=workspace.getState().project!,tree=Object.values(original.document.props).find(p=>p.definitionRef?.id.includes('tree-'))!
+    const geometryPath='/src/shared/geometry/geometry.ts'
+    const {propFootprint,supportedPolygon}=await import(geometryPath) as typeof import('../src/shared/geometry/geometry')
+    const original=workspace.getDocument()
+    if(!original)throw new Error('The adopted island project is missing')
+    const tree=Object.values(original.props).find(prop=>{
+      if(!prop.definitionRef || !original.propDefinitions[prop.definitionRef.id]?.tags.includes('tree'))return false
+      const moved={...prop,positionMm:{x:prop.positionMm.x+50,y:prop.positionMm.y}}
+      return supportedPolygon(original,propFootprint(moved),prop.supportRef,prop.floorId)
+    })
+    if(!tree)throw new Error('The lightweight island must have a generated tree that can move 50 mm east within its support')
+    const originalCurve=visualBase(original)?.boundaries['terrain-coast-curve']
+    if(!originalCurve?.segments.length)throw new Error('The generated island shoreline curve is missing')
     await workspace.updateProp(tree.id,{positionMm:{x:tree.positionMm.x+50,y:tree.positionMm.y}})
-    const curve=cloneJson(visualBase(workspace.getDocument()!)!.boundaries['terrain-coast-curve'])
+    const curve=cloneJson(originalCurve)
     curve.segments[0].control1.y+=50
     await workspace.execute([{type:'upsertVisualBoundary',boundary:curve}]);await workspace.flush()
-    const changed=workspace.getState().project!,changedHash=projectContentHash(toBundle(changed).project),sceneId=changed.document.sceneId
-    workspace.undo();workspace.redo();await workspace.flush()
-    const cold=(await projectRepository.load(sceneId))!,coldEditable=await fromBundle(cold,validation)
+    workspace.undo()
+    const undoneCurve=visualBase(workspace.getDocument()!)?.boundaries[curve.id]
+    workspace.redo()
+    await workspace.flush()
+    const saved=toBundle(workspace.getState().project!).project
+    const savedHash=projectContentHash(saved)
+    const cold=await projectRepository.load(saved.document.sceneId)
+    if(!cold)throw new Error('The edited island is missing from cold storage')
+    const coldHash=projectContentHash(cold.project),coldEditable=await fromBundle(cold,validation)
     await workspace.openPersisted(coldEditable)
     const bytes=await exportProject(toBundle(workspace.getState().project!),validation),imported=await importProject(bytes,validation)
     const encode=(bytes:Uint8Array)=>{let value='';for(let i=0;i<bytes.length;i+=32768)value+=String.fromCharCode(...bytes.subarray(i,i+32768));return btoa(value)}
     const pngs=[]
     for(const audience of ['gm','player'] as const){const blob=await exportPng(imported,{audience,longEdgePx:4096});pngs.push({audience,png:encode(new Uint8Array(await blob.arrayBuffer()))})}
     const generation=getLegacyGeneration(imported.project.document)!
-    return {schemaVersion:imported.project.schemaVersion,changedHash,contentHash:projectContentHash(imported.project),tree:imported.project.document.props[tree.id],originalTree:tree,
-      ownership:generation.ownership,rules:generation.rules,checks:generation.checks,revision:imported.project.document.revision,
+    return {schemaVersion:imported.project.schemaVersion,savedHash,coldHash,contentHash:projectContentHash(imported.project),tree:imported.project.document.props[tree.id],originalTree:tree,
+      originalCurve,undoneCurve,curve,importedCurve:visualBase(imported.project.document)?.boundaries[curve.id],
+      ownership:generation.ownership,rules:generation.rules,checks:generation.checks,
       package:encode(bytes),pngs}
   })
   expect(result.schemaVersion).toBe(1);expect(result.tree.positionMm.x).toBe(result.originalTree.positionMm.x+50)
   expect(Object.values(result.ownership).some(row=>row.target.entityId===result.tree.id&&row.manualFields.includes('geometry'))).toBe(true)
   expect(Object.values(result.rules).every(rule=>rule.state==='paused')).toBe(true)
   expect(Object.values(result.checks).every(check=>check.state==='unchecked')).toBe(true)
-  for(const png of result.pngs)await writeFile(info.outputPath(`edited-${png.audience}-4096.png`),Buffer.from(png.png,'base64'))
+  expect(result.undoneCurve).toEqual(result.originalCurve)
+  expect(result.importedCurve).toEqual(result.curve)
+  expect(result.coldHash).toBe(result.savedHash)
+  expect(result.contentHash).toBe(result.savedHash)
+  for(const png of result.pngs){
+    const bytes=Buffer.from(png.png,'base64')
+    expect(Math.max(bytes.readUInt32BE(16),bytes.readUInt32BE(20))).toBe(4096)
+    await writeFile(info.outputPath(`edited-${png.audience}-4096.png`),bytes)
+  }
   await writeFile(info.outputPath('edited.sceneweave'),Buffer.from(result.package,'base64'))
   expect(errors).toEqual([])
 })

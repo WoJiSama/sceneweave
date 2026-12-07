@@ -7,7 +7,7 @@ import { planStaircase } from '../src/shared/stairs/geometry'
 import { projectScene } from '../src/shared/projection/projection'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openSceneObjects, openTerrainTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 
@@ -40,10 +40,8 @@ async function dragRoad(page: Page, bounds: BoundsMm, points: PointMm[], during?
   await page.mouse.up()
 }
 
-async function adoptRoad(page: Page) {
-  await expect(review(page)).toBeVisible()
-  await review(page).getByLabel('确认完整影响范围', { exact: true }).check()
-  await review(page).getByRole('button', { name: '采用室外修改', exact: true }).click()
+async function appliedRoad(page: Page) {
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 }
 
@@ -107,8 +105,9 @@ test('dragged roads preserve a supported stroke and keep an excavated switchback
     await expect(page.locator('.asset-selection-notice')).toContainText('已按承托收窄受限路段')
   })
   await page.getByRole('group', { name: '地图视口', exact: true }).press('Enter')
-  await adoptRoad(page)
+  await appliedRoad(page)
   const automatic = (await keyboardProjectBackup(page, info.outputPath('automatic-width.sceneweave'))).document
+  expect(automatic.revision).toBe(original.document.revision + 1)
   const narrowRoad = Object.values(automatic.paths)[0]
   expect(narrowRoad.widthMm).toBe(2000)
   expect(narrowRoad.widthSections?.every(section => section.widthMm < narrowRoad.widthMm)).toBe(true)
@@ -125,8 +124,9 @@ test('dragged roads preserve a supported stroke and keep an excavated switchback
     await expect(page.getByTestId('road-outside-support')).toBeAttached()
   })
   await page.getByRole('group', { name: '地图视口', exact: true }).press('Enter')
-  await adoptRoad(page)
+  await appliedRoad(page)
   const supported = await keyboardProjectBackup(page, info.outputPath('supported.sceneweave'))
+  expect(supported.document.revision).toBe(automatic.revision + 2)
   const flatRoad = Object.values(supported.document.paths)[0]
   expect(flatRoad.supportRefs).toEqual([{ kind: 'terrainArea', id: 'low' }])
   expect(flatRoad.centerlineMm.at(-1)!.y).toBeGreaterThanOrEqual(1500)
@@ -139,7 +139,7 @@ test('dragged roads preserve a supported stroke and keep an excavated switchback
   await localWidth.fill('1.5')
   await localWidth.press('Tab')
   await page.getByRole('button', { name: '预览对象修改', exact: true }).click()
-  await adoptRoad(page)
+  await appliedRoad(page)
   const profiled = (await keyboardProjectBackup(page, info.outputPath('profiled.sceneweave'))).document.paths[flatRoad.id]
   expect(profiled).toEqual({ ...flatRoad, widthSections: [{ startPpm: 250_000, endPpm: 750_000, widthMm: 1500 }] })
   await page.getByText('沿线铺设构件', { exact: true }).click()
@@ -147,22 +147,23 @@ test('dragged roads preserve a supported stroke and keep an excavated switchback
   await assembly.getByLabel('重复源节', { exact: true }).selectOption('timber')
   await assembly.getByLabel('铺设侧', { exact: true }).selectOption('left')
   await assembly.getByRole('button', { name: '预览更新沿线构件', exact: true }).click()
-  await adoptRoad(page)
+  await appliedRoad(page)
   const fenced = (await keyboardProjectBackup(page, info.outputPath('fenced.sceneweave'))).document
   const rail = Object.values(fenced.paths[flatRoad.id].assembly!.members).find(member => member.state === 'placed')!
   if (rail.state !== 'placed') throw Error('The road should have a rail')
   expect(fenced.paths[flatRoad.id].widthSections).toEqual(profiled.widthSections)
+  await openDetailsBySummary(assembly, /^局部路宽$/)
   const fencedWidth = assembly.getByLabel('路段 1 净宽', { exact: true })
   await fencedWidth.fill('1.35')
   await fencedWidth.press('Tab')
   await assembly.getByRole('button', { name: '预览更新沿线构件', exact: true }).click()
-  await adoptRoad(page)
+  await appliedRoad(page)
   const adjusted = (await keyboardProjectBackup(page, info.outputPath('fenced-width.sceneweave'))).document
   expect(adjusted.paths[flatRoad.id].widthSections?.[0].widthMm).toBe(1350)
   expect(adjusted.props[rail.propId].positionMm).not.toEqual(fenced.props[rail.propId].positionMm)
   await page.getByText('沿道路铺阶', { exact: true }).click()
   await page.getByLabel('只铺路线的一段', { exact: true }).check()
-  await page.getByRole('button', { name: '预览道路铺阶', exact: true }).click(); await adoptRoad(page)
+  await page.getByRole('button', { name: '预览道路铺阶', exact: true }).click(); await appliedRoad(page)
   const paved = await keyboardProjectBackup(page, info.outputPath('road-stairs.sceneweave'))
   const stairsOnPath = paved.document.paths[flatRoad.id]
   expect(stairsOnPath.widthSections).toEqual(adjusted.paths[flatRoad.id].widthSections)
@@ -181,7 +182,7 @@ test('dragged roads preserve a supported stroke and keep an excavated switchback
   await tools.getByLabel('重复源节', { exact: true }).selectOption('profile:ironPickets')
   await tools.getByLabel('铺设侧', { exact: true }).selectOption('left')
   await dragRoad(page, bounds, [{ x: 2100, y: 3500 }, { x: 3300, y: 5400 }, { x: 4300, y: 7400 }])
-  await page.getByRole('group', { name: '地图视口', exact: true }).press('Enter'); await adoptRoad(page)
+  await page.getByRole('group', { name: '地图视口', exact: true }).press('Enter'); await appliedRoad(page)
   const smoothed = (await keyboardProjectBackup(page, info.outputPath('smoothed.sceneweave'))).document
   const curve = Object.values(smoothed.paths)[0]
   expect(curve.centerlineMm.length).toBeGreaterThan(3)
@@ -197,16 +198,28 @@ test('dragged roads preserve a supported stroke and keep an excavated switchback
   await tools.getByLabel('开凿山路', { exact: true }).check()
   await tools.getByLabel('铺设台阶', { exact: true }).check()
   await tools.getByLabel('只铺路线的一段', { exact: true }).check()
-  await dragRoad(page, bounds, [
-    { x: 2000, y: 3000 }, { x: 3900, y: 3000 }, { x: 3900, y: 10500 },
-    { x: 6100, y: 10500 }, { x: 6100, y: 3000 }, { x: 7000, y: 3000 },
-  ])
-  await page.getByRole('group', { name: '地图视口', exact: true }).press('Enter')
-  await expect(review(page).getByRole('region', { name: '山路填切影响范围', exact: true })).toBeVisible()
-  await expect(review(page)).toContainText('开凿山路并局部铺阶')
-  await adoptRoad(page)
+  const beforeCutRevision = smoothed.revision + 1
+  const prepareCut = async () => {
+    await dragRoad(page, bounds, [
+      { x: 2000, y: 3000 }, { x: 3900, y: 3000 }, { x: 3900, y: 10500 },
+      { x: 6100, y: 10500 }, { x: 6100, y: 3000 }, { x: 7000, y: 3000 },
+    ])
+    await page.getByRole('group', { name: '地图视口', exact: true }).press('Enter')
+    await expect(review(page).getByRole('region', { name: '山路填切影响范围', exact: true })).toBeVisible()
+    await expect(review(page)).toContainText('开凿山路并局部铺阶')
+    await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', String(beforeCutRevision))
+  }
+  await prepareCut()
+  await review(page).getByRole('button', { name: '取消室外预览', exact: true }).click()
+  await expect(review(page)).toHaveCount(0)
+  const beforeCut = await keyboardProjectBackup(page, info.outputPath('switchback-cancelled.sceneweave'))
+  expect(beforeCut.document).toEqual({ ...original.document, revision: beforeCutRevision, updatedAt: beforeCut.document.updatedAt })
+  await prepareCut()
+  await review(page).getByRole('button', { name: '应用修改', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
   const backupPath = info.outputPath('switchback.sceneweave')
   const adopted = await keyboardProjectBackup(page, backupPath)
+  expect(adopted.document.revision).toBe(beforeCutRevision + 1)
   const road = Object.values(adopted.document.terrainConnections)[0]
   expect(road).toMatchObject({ widthMm: 1000, staircase: { layout: { kind: 'repeat' }, range: { startPpm: 250_000, endPpm: 750_000 } } })
   const cut = road.terrainInlay!
@@ -226,7 +239,7 @@ test('dragged roads preserve a supported stroke and keep an excavated switchback
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   const undone = await keyboardProjectBackup(page, info.outputPath('undone.sceneweave'))
-  expect(undone.document.terrainConnections).toEqual(original.document.terrainConnections)
+  expect(undone.document).toEqual({ ...beforeCut.document, revision: beforeCutRevision + 2, updatedAt: undone.document.updatedAt })
   await page.reload()
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
   await importRoadProject(page, backupPath)

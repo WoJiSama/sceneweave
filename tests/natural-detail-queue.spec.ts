@@ -8,8 +8,8 @@ import { getLegacyGeneration } from '../src/shared/terrain-generation/compositio
 import { visualBase } from '../src/shared/visual/base'
 import type { SceneDocument } from '../src/shared/model/scene'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { openGenerationTask, openSamples, openVisualTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 async function exportMap(page: Page, audience: 'gm' | 'player', filename: string) {
@@ -18,12 +18,6 @@ async function exportMap(page: Page, audience: 'gm' | 'player', filename: string
   await page.locator('.workspace-export-menu > summary').click()
   const bytes = await readFile(filename), image = PNG.sync.read(bytes)
   return { image, hash: createHash('sha256').update(image.data).digest('hex') }
-}
-async function adoptVisual(page: Page) {
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用视觉修改', exact: true }).click()
-  await expect(review).toHaveCount(0); await keyboardWorkspaceSaved(page)
 }
 const physical = (document: SceneDocument) => {
   const scene = structuredClone(document)
@@ -36,10 +30,8 @@ test('new island layout delivers saved surfaces, neutral/effect paired PNGs, rea
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '新地表样板整合')
   const original = await keyboardProjectBackup(page, info.outputPath('original.sceneweave'))
-  await page.locator('.workspace-file-menu > summary').click()
-  await page.getByRole('group', { name: '文件操作', exact: true }).getByRole('button', { name: '从样板开始', exact: true }).click()
+  await openSamples(page)
   const samples = page.getByRole('region', { name: '场景样板', exact: true })
-  await openDetailsBySummary(samples, /^从样板开始$/)
   await samples.getByRole('button', { name: DETAILED_ISLAND_NAME, exact: true }).click()
   const opening = page.getByRole('dialog', { name: '确认打开工程', exact: true })
   await expect(opening).toBeVisible({ timeout: 90000 })
@@ -66,12 +58,13 @@ test('new island layout delivers saved surfaces, neutral/effect paired PNGs, rea
   await page.getByTestId('workspace-home').locator(`[data-project-key="native:${saved.document.sceneId}"]`).getByRole('button', { name: '打开', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('island-cold.sceneweave'))).hashes).toEqual(saved.hashes)
-  const visual = await openWorkspaceModule(page, '氛围')
-  await visual.getByRole('button', { name: /^氛围预设 ·/ }).click()
-  const presets = page.getByRole('region', { name: '氛围预设', exact: true })
-  await presets.getByLabel('氛围预设', { exact: true }).selectOption('neutral')
-  await presets.getByRole('button', { name: '预览氛围预设', exact: true }).click(); await adoptVisual(page)
+  const visual = await openVisualTask(page, '环境')
+  const presets = visual.getByRole('region', { name: '氛围预设', exact: true })
+  await presets.getByRole('button', { name: '中性', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const neutral = await keyboardProjectBackup(page, info.outputPath('island-neutral.sceneweave'))
+  expect(neutral.document.revision).toBe(saved.document.revision + 1)
   expect(physical(neutral.document)).toEqual(physical(saved.document))
   expect(keyboardResourceHashes(neutral.hashes)).toEqual(keyboardResourceHashes(saved.hashes))
   const neutralGm = await exportMap(page, 'gm', info.outputPath('island-neutral-gm.png'))
@@ -98,9 +91,10 @@ test('natural outpost densities use six fixed variants and preserve manual edits
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message))
   await createKeyboardProject(page, '自然哨站密度保全')
   const original = await keyboardProjectBackup(page, info.outputPath('original.sceneweave'))
-  await openWorkspaceModule(page, '素材')
-  const panel = page.getByRole('region', { name: '主题素材包', exact: true })
-  await panel.locator(':scope > details > summary').click()
+  const library = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(library, /^素材专题$/)
+  const panel = library.getByRole('region', { name: '主题素材包', exact: true })
+  await openDetailsBySummary(panel, /^主题素材包 · 场景与画风$/)
   await panel.getByLabel('选择主题包', { exact: true }).selectOption('wilderness')
   await openDetailsBySummary(panel, /^两份可编辑代表场景$/)
   const counts: number[] = [], ids: string[] = []
@@ -140,9 +134,8 @@ test('natural outpost densities use six fixed variants and preserve manual edits
   await selectKeyboardProp(page, prop.id)
   const inspector = await openKeyboardPanel(page, 'inspector')
   await inspector.getByLabel('物件 X', { exact: true }).fill(String((prop.positionMm.x + 1) / 1000)); await inspector.getByLabel('物件 X', { exact: true }).press('Enter')
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(review).toBeVisible(); await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用室外修改', exact: true }).click(); await expect(review).toHaveCount(0); await keyboardWorkspaceSaved(page)
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const edited = await keyboardProjectBackup(page, info.outputPath('outpost-edited.sceneweave'))
   expect(edited.document.props[prop.id].positionMm.x).toBe(prop.positionMm.x + 1)
   expect(Object.values(edited.document.scatterGroups[group.id].members).find(m => m.propId === prop.id)?.state).toBe('manual')
@@ -162,14 +155,16 @@ test('six fixed vegetation variants use ordinary catalog review, real raster byt
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message))
   await createKeyboardProject(page, '六件植被目录整合')
   const before = await keyboardProjectBackup(page, info.outputPath('before.sceneweave'))
-  await openWorkspaceModule(page, '素材')
-  const panel = page.getByRole('region', { name: '主题素材包', exact: true })
-  await panel.locator(':scope > details > summary').click()
+  const library = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(library, /^素材专题$/)
+  const panel = library.getByRole('region', { name: '主题素材包', exact: true })
+  await openDetailsBySummary(panel, /^主题素材包 · 场景与画风$/)
   await openDetailsBySummary(panel, /^植被细节 · 六件独立变体$/)
   await panel.getByRole('button', { name: '预览添加六件植被细节变体', exact: true }).click()
-  await expect(page.getByRole('button', { name: '采用组件修改', exact: true })).toBeVisible({ timeout: 90000 })
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  await expect(review).toBeVisible({ timeout: 90000 })
   await acknowledgeAssetQuality(page)
-  await page.getByRole('button', { name: '采用组件修改', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  await review.getByRole('button', { name: '应用修改', exact: true }).click(); await keyboardWorkspaceSaved(page)
   const added = await keyboardProjectBackup(page, info.outputPath('added.sceneweave'))
   const files = unzipSync(new Uint8Array(await readFile(info.outputPath('added.sceneweave'))))
   for (const spec of VEGETATION_DETAIL_SPECS) {
@@ -197,17 +192,19 @@ test('six fixed vegetation variants use ordinary catalog review, real raster byt
 
 test('production mixed v3 persists a full-width normal door approach through the Worker and cold read', { tag: '@production' }, async ({ page }, info) => {
   test.setTimeout(300000)
-  const { openGenerationTask } = await import('./workspace-navigation-helpers')
   const { resolveBuildingEntrancePort } = await import('../src/shared/generation/building-port')
   const { checkTerrainRoute } = await import('../src/shared/geometry/terrain-travel')
   const workers: string[] = [], errors: string[] = []
   page.on('worker', w => workers.push(w.url())); page.on('pageerror', e => errors.push(e.message))
   await createKeyboardProject(page, '生成器接门原工程')
   const original = await keyboardProjectBackup(page, info.outputPath('original.sceneweave'))
+  await page.getByRole('button', { name: '回到首页', exact: true }).click()
+  await page.reload()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '生成地图', exact: true }).click()
   await openGenerationTask(page, '混合场景')
   const panel = page.getByRole('region', { name: '混合场景生成', exact: true })
-  await expect(panel.getByLabel('混合接路算法版本', { exact: true })).toHaveValue('4')
-  await panel.locator('summary').filter({ hasText: '技术详情 · 布置与接路' }).click()
+  await openDetailsBySummary(panel, /^高级与精细参数$/)
+  await expect(panel.getByLabel('混合接路算法版本', { exact: true })).toHaveValue('19')
   await panel.getByLabel('混合接路算法版本', { exact: true }).selectOption('3')
   await expect(panel.getByLabel('混合接路算法版本', { exact: true })).toHaveValue('3')
   await panel.getByLabel('混合工程名称', { exact: true }).fill('第3版门前直入')
@@ -215,7 +212,7 @@ test('production mixed v3 persists a full-width normal door approach through the
   await panel.getByRole('button', { name: '预览混合场景', exact: true }).click()
   const candidate = page.getByTestId('workspace-inspector').getByLabel('混合候选摘要', { exact: true })
   await expect(candidate).toBeVisible({ timeout: 90000 })
-  await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', String(original.document.revision))
+  await expect(page.locator('.asset-save')).toHaveText('未打开地图')
   await candidate.getByRole('button', { name: '保存混合场景为新工程', exact: true }).click()
   await expect(page.getByRole('heading', { name: '第3版门前直入', level: 1, exact: true })).toBeVisible({ timeout: 90000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90000 })

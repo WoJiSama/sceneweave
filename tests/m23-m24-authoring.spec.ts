@@ -1,5 +1,5 @@
 import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { reloadSaved } from './workspace-ux-helpers'
+import { openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
 import { test, expect, type Page } from '@playwright/test'
 import { serve } from '@hono/node-server'
 import { randomBytes } from 'node:crypto'
@@ -54,15 +54,25 @@ test.afterAll(async () => { engine?.close(); if (server && 'closeAllConnections'
 
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0)
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存')
+  await expect(page.locator('.asset-save')).toHaveText('已保存')
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false')
 }
-async function createBlank(page: Page, name: string) {
-  await page.goto('/#home'); await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill(name)
-  await dialog.getByLabel('画布宽度', { exact: true }).fill('18'); await dialog.getByLabel('画布高度', { exact: true }).fill('12')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await expect(dialog).toHaveCount(0)
+async function createBlankWithLampDefinition(page: Page, title: string) {
+  await page.goto('./#workspace')
+  await expect(page.getByTestId('outdoor-workbench')).toBeVisible()
+  // Keep the lamp's actual asset bytes and licence in the saved baseline.
+  await page.evaluate(async title => {
+    const workbenchPath = '/src/editor/main/Workbench.tsx'
+    const factoriesPath = '/src/platform/browser/content/factories.ts'
+    const catalogPath = '/src/platform/browser/content/starter-catalog.ts'
+    const { nativeWorkspace } = await import(workbenchPath) as typeof import('../src/editor/main/Workbench')
+    const { createStarterProject } = await import(factoriesPath) as typeof import('../src/platform/browser/content/factories')
+    const { items, withItems } = await import(catalogPath) as typeof import('../src/platform/browser/content/starter-catalog')
+    const lamp = items.find(item => item.selector.kind === 'prop' && item.name === '铜色桌灯')
+    if (!lamp) throw new Error('Required starter catalog lamp missing')
+    const blank = await createStarterProject({ title, widthMm: 18_000, heightMm: 12_000, preset: 'investigation' })
+    await nativeWorkspace.adoptNew(await withItems(blank, [lamp.selector]))
+  }, title)
   await saved(page)
 }
 async function read(page: Page) {
@@ -79,23 +89,29 @@ async function read(page: Page) {
 test('authoring4 scene recipes survive real HTTP review, protected adoption, undo and native reopen', async ({ page }) => {
   test.setTimeout(120_000)
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message))
-  await createBlank(page, 'M2-3 当前协议小屋')
+  await createBlankWithLampDefinition(page, 'M2-3 当前协议小屋')
   const before = await read(page)
   expect(before.document.revision).toBe(0)
   await openWorkspaceModule(page, 'AI')
   const panel = page.getByRole('region', { name: 'AI 对话面板', exact: true }), authoring = page.getByRole('region', { name: 'AI 场景草稿', exact: true })
   const review = page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true })
+  await openDetailsBySummary(panel, /^连接 AI 后端$/)
   await panel.getByLabel('AI 后端地址', { exact: true }).fill(url); await panel.getByLabel('AI 应用凭据', { exact: true }).fill(token)
-  await panel.getByRole('button', { name: '连接 AI 后端', exact: true }).click(); await expect(panel.getByRole('button', { name: '查询最近任务', exact: true })).toBeEnabled()
+  await panel.locator('.ai-connection form').getByRole('button', { name: '连接 AI 后端', exact: true }).click()
+  await expect(panel.getByText('已连接 · controlled-m234', { exact: true })).toBeVisible()
+  await openDetailsBySummary(authoring, /^新建草稿$/)
+  await openDetailsBySummary(authoring, /^精细风格与授权范围$/)
   await authoring.getByLabel('AI 完整场景创作', { exact: true }).check()
-  await authoring.getByText('授权本工程素材（0）', { exact: true }).click(); await authoring.getByRole('checkbox', { name: '铜色桌灯', exact: true }).check()
+  await openDetailsBySummary(authoring, /^授权本工程素材（0）$/)
+  await authoring.getByRole('checkbox', { name: '铜色桌灯', exact: true }).check()
+  await expect(authoring.getByText('授权本工程素材（1）', { exact: true })).toBeVisible()
   await expect(authoring.getByLabel('AI 素材创作和同化', { exact: true })).toBeDisabled()
   await expect(authoring.getByLabel('AI 素材创作和同化', { exact: true })).not.toBeChecked()
   await authoring.getByLabel('AI 草稿要求', { exact: true }).fill('制作两间小屋、入口、道路与院落，放一盏固定桌灯并添加GM线索。')
   await authoring.getByRole('checkbox', { name: '同意向自有后端发送上述完整元数据，并向模型发送授权的公开内容', exact: true }).check()
   const creation = page.waitForResponse(response => new URL(response.url()).origin === url
     && new URL(response.url()).pathname === '/v1/tasks' && response.request().method() === 'POST')
-  await authoring.getByRole('button', { name: '创建独立草稿任务', exact: true }).click()
+  await authoring.getByRole('button', { name: '创建场景草稿', exact: true }).click()
   const response = await creation
   expect(response.status()).toBe(201)
   expect(response.request().postDataJSON()).toMatchObject({ authoring: { schemaVersion: 4,
@@ -108,8 +124,9 @@ test('authoring4 scene recipes survive real HTTP review, protected adoption, und
   await expect(review.getByLabel('AI 草稿差异')).toBeVisible()
   await expect(review.getByLabel('AI 草稿差异')).not.toContainText('SVG来源')
   expect(await read(page)).toEqual(before)
-  await review.getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check(); await review.getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
-  await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已采用', { timeout: 60_000 }); await expect(page.locator('.asset-save')).toHaveText('本地已保存')
+  await review.getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
+  await review.getByRole('button', { name: '采用草稿', exact: true }).click()
+  await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已采用', { timeout: 60_000 }); await expect(page.locator('.asset-save')).toHaveText('已保存')
   const adopted = await read(page)
   expect(Object.keys(adopted.document.rooms)).toHaveLength(2); expect(Object.keys(adopted.document.walls)).toHaveLength(7)
   expect(adopted.document.constraints.entranceOpeningIds).toEqual(['ai-door']); expect(adopted.document.notes['ai-clue'].visibility).toBe('gm')
@@ -150,14 +167,14 @@ test('retained SVG keeps real source pixels and licences through protected CAS, 
   const errors: string[] = [], taskPosts: string[] = []
   page.on('pageerror', e => errors.push(e.message))
   page.on('request', request => { if (request.method() === 'POST' && new URL(request.url()).pathname === '/v1/tasks') taskPosts.push(request.url()) })
-  await createBlank(page, 'M2-4 内部素材保全回放')
+  await createBlankWithLampDefinition(page, 'M2-4 内部素材保全回放')
   const originalBinding = await page.evaluate(async () => {
     const path = '/src/editor/main/Workbench.tsx'
     const { nativeWorkspace } = await import(path) as typeof import('../src/editor/main/Workbench')
     const project = nativeWorkspace.getState().project!, scene = project.document
     const floorId = Object.keys(scene.floors)[0], layerId = Object.keys(scene.userLayers)[0]
     const definition = Object.values(scene.propDefinitions).find(item => item.name === '铜色桌灯')
-    if (!definition) throw new Error('Required built-in lamp missing')
+    if (!definition) throw new Error('Required project lamp definition missing')
     const binding = project.licenseBindings.find(item => item.subjectKind === 'propDefinition' && item.subjectId === definition.id)
     if (!binding) throw new Error('Required original lamp licence missing')
     await nativeWorkspace.execute([{ type: 'addProp', id: 'retained-lamp', floorId, layerId,
@@ -167,7 +184,10 @@ test('retained SVG keeps real source pixels and licences through protected CAS, 
   })
   await saved(page)
   await openWorkspaceModule(page, 'AI')
-  await expect(page.getByRole('region', { name: 'AI 场景草稿', exact: true }).getByLabel('AI 素材创作和同化', { exact: true })).toBeDisabled()
+  const authoring = page.getByRole('region', { name: 'AI 场景草稿', exact: true })
+  await openDetailsBySummary(authoring, /^新建草稿$/)
+  await openDetailsBySummary(authoring, /^精细风格与授权范围$/)
+  await expect(authoring.getByLabel('AI 素材创作和同化', { exact: true })).toBeDisabled()
   const before = await read(page)
   const preparation = await page.evaluate(async sourceSvg => {
     const wp = '/src/editor/main/Workbench.tsx', hp = '/tests/helpers/m2-assimilation-browser.ts'

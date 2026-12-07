@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
 import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 async function inspectDoor(page: Page, id: string): Promise<Locator> {
   const scene = await openWorkspaceModule(page, '场景')
@@ -13,12 +13,13 @@ async function inspectDoor(page: Page, id: string): Promise<Locator> {
   return (await openKeyboardPanel(page, 'inspector')).getByLabel('建筑属性', { exact: true })
 }
 
-test('actual doorway starts the ordinary road draft with exact parameters, refuses an internal door and preserves cancel/adopt/undo', async ({ page, browser }, info) => {
+test('actual doorway starts an exact road draft, refuses an internal door and supports cancellation and direct undo', async ({ page, browser }, info) => {
   test.setTimeout(360_000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '从真实门口接路的普通页面旅程')
-  await openWorkspaceModule(page, '素材与布景')
+  const resources = await openWorkspaceModule(page, '素材与布景')
+  await openDetailsBySummary(resources, /^素材专题$/)
   const palette = page.getByRole('region', { name: '主题素材包', exact: true })
   await palette.locator(':scope > details > summary').click()
   await palette.getByLabel('选择主题包', { exact: true }).selectOption('wilderness')
@@ -71,11 +72,8 @@ test('actual doorway starts the ordinary road draft with exact parameters, refus
     await openDetailsBySummary(tools, /^精确坐标 · 道路中心线$/)
     const end = { x: anchor.x, y: anchor.y + 2000 }
     await coordinates.fill(`${anchor.x}, ${anchor.y}\n${end.x}, ${end.y}`)
-    await tools.getByRole('button', { name: '预览室外修改', exact: true }).click()
-    const review = target.getByRole('region', { name: '候选审阅', exact: true })
-    await review.getByLabel('确认完整影响范围', { exact: true }).check()
-    await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
-    await expect(review).toHaveCount(0); await keyboardWorkspaceSaved(target)
+    await tools.getByRole('button', { name: '铺设道路', exact: true }).click()
+    await expectDirectEdit(target); await keyboardWorkspaceSaved(target)
     const adopted = await keyboardProjectBackup(target, info.outputPath('door-road-adopted.sceneweave'))
     const created = Object.values(adopted.document.paths).filter(path => !before.document.paths[path.id])
     expect(created).toHaveLength(1)

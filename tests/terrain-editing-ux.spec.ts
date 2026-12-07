@@ -5,10 +5,10 @@ import { unzipSync } from 'fflate'
 import type { SceneDocument } from '../src/shared/model/scene'
 import { getLegacyGeneration } from '../src/shared/terrain-generation/composition-contracts'
 import { openGenerationTask, openSceneSettings, openTerrainTask } from './workspace-navigation-helpers'
-import { openDetailsBySummary, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
 
 async function saved(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0)
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 90000 })
 }
@@ -31,19 +31,23 @@ test('production terrain lengths and collapsed scope preserve integer-mm strokes
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await page.goto('./#workspace')
-  await openGenerationTask(page, '自然地形')
-  await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
-  await expect(page.getByRole('button', { name: '采用当前地形方案', exact: true })).toBeEnabled({ timeout: 90000 })
-  await page.getByRole('button', { name: '采用当前地形方案', exact: true }).click()
-  await saved(page)
 
   for (const unit of ['m', 'ft'] as const) {
+    // Start the feet case from an empty workspace to generate a fresh standalone project.
+    if (unit === 'ft') await page.reload()
+    await openGenerationTask(page, '自然地形')
+    await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
+    const adoptTerrain = page.getByRole('button', { name: '采用当前地形方案', exact: true })
+    await expect(adoptTerrain).toBeEnabled({ timeout: 90000 })
+    await adoptTerrain.click()
+    await saved(page)
+
     if (unit === 'ft') {
       const settings = await openSceneSettings(page)
       await openDetailsBySummary(settings, /^单位与格线$/)
       await settings.getByLabel('场景显示单位', { exact: true }).selectOption(unit)
       await settings.getByRole('button', { name: '预览显示设置', exact: true }).click()
-      await page.getByRole('button', { name: '采用显示设置', exact: true }).click()
+      await expectDirectEdit(page)
       await saved(page)
     }
     const original = await backup(page, info.outputPath(`terrain-${unit}-before.sceneweave`))
@@ -131,14 +135,6 @@ test('production terrain lengths and collapsed scope preserve integer-mm strokes
     await reloadSaved(page)
     await saved(page)
     expect((await backup(page, info.outputPath(`terrain-${unit}-reloaded.sceneweave`))).document).toEqual(redone.document)
-    // Reload clears in-memory undo, so test the next unit from a fresh generated baseline.
-    if (unit === 'm') {
-      await openGenerationTask(page, '自然地形')
-      await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
-      await expect(page.getByRole('button', { name: '采用当前地形方案', exact: true })).toBeEnabled({ timeout: 90000 })
-      await page.getByRole('button', { name: '采用当前地形方案', exact: true }).click()
-      await saved(page)
-    }
   }
   expect(errors).toEqual([])
 })

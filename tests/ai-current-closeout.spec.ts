@@ -1,5 +1,5 @@
 import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { projectBackupButton, reloadSaved } from './workspace-ux-helpers'
+import { openDetailsBySummary, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
 import { test, expect, type Page } from '@playwright/test'
 import { serve } from '@hono/node-server'
 import { createHash, randomBytes } from 'node:crypto'
@@ -105,7 +105,7 @@ test.afterEach(async ({}, info) => {
   }
 })
 async function saved(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 90000 })
 }
@@ -114,6 +114,8 @@ async function current(page: Page) {
   await (await projectBackupButton(page)).click()
   const filename = await (await pending).path()
   if (!filename) throw new Error('Expected the actual complete project download')
+  await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90000 })
+  await page.locator('.workspace-export-menu > summary').click()
   const files = unzipSync(new Uint8Array(await readFile(filename))), decode = new TextDecoder()
   const manifest = JSON.parse(decode.decode(files['manifest.json'])) as { schemaVersion: number; entries: { path: string; sizeBytes: number; sha256: string }[]; assetRecords: Record<string, unknown>; licenseBindings: unknown[] }
   const document = JSON.parse(decode.decode(files['scene.json'])) as SceneDocument
@@ -143,25 +145,43 @@ test('current-v1 staged draft preserves workspace navigation and uses fresh auth
       void response.json().then((snapshot: { id: string }) => { createdTaskId = snapshot.id }).catch(() => {})
     }
   })
-  await page.goto(new URL(process.env.SCENEWEAVE_TEST_BASE_URL ?? 'http://127.0.0.1:5173').pathname + '#home'); await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('AI当前完整工程阶段与真实图片链路')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await expect(dialog).toHaveCount(0); await saved(page)
+  await page.goto('./#workspace')
   await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-native-format', 'sceneweave-complete-project@1')
+  // Save the real fixed definition in the initial project for the AI placement grant.
+  await page.evaluate(async () => {
+    const workbenchPath = '/src/editor/main/Workbench.tsx'
+    const factoriesPath = '/src/platform/browser/content/factories.ts'
+    const catalogPath = '/src/platform/browser/content/starter-catalog.ts'
+    const { nativeWorkspace } = await import(workbenchPath) as typeof import('../src/editor/main/Workbench')
+    const { createStarterProject, prepareCanvasGround } = await import(factoriesPath) as typeof import('../src/platform/browser/content/factories')
+    const { items, withItems } = await import(catalogPath) as typeof import('../src/platform/browser/content/starter-catalog')
+    const lamp = items.find(item => item.selector.kind === 'prop' && item.name === '铜色桌灯')
+    if (!lamp) throw new Error('Required starter catalog lamp missing')
+    const blank = await createStarterProject({ title: 'AI当前完整工程阶段与真实图片链路', widthMm: 24_000, heightMm: 24_000,
+      preset: 'investigation', gridMap: true })
+    await nativeWorkspace.adoptNew(await withItems(await prepareCanvasGround(blank), [lamp.selector]))
+  })
+  await saved(page)
   const before = await current(page); expect(before.schemaVersion).toBe(1)
+  expect(before.document.props).toEqual({})
   await openWorkspaceModule(page, 'AI')
   const panel = page.getByRole('region', { name: 'AI 对话面板', exact: true }), authoring = panel.getByRole('region', { name: 'AI 场景草稿', exact: true })
   const review = page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true, includeHidden: true })
+  await openDetailsBySummary(panel, /^连接 AI 后端$/)
   await panel.getByLabel('AI 后端地址', { exact: true }).fill(backendUrl); await panel.getByLabel('AI 应用凭据', { exact: true }).fill(token)
-  await panel.getByRole('button', { name: '连接 AI 后端', exact: true }).click()
-  await expect(panel.getByRole('button', { name: '查询最近任务', exact: true })).toBeEnabled()
+  await panel.locator('.ai-connection form').getByRole('button', { name: '连接 AI 后端', exact: true }).click()
+  await expect(panel.getByText('已连接 · current-authoring-local-fixture', { exact: true })).toBeVisible()
+  await openDetailsBySummary(authoring, /^新建草稿$/)
+  await openDetailsBySummary(authoring, /^精细风格与授权范围$/)
   await authoring.getByRole('checkbox', { name: '允许使用明确素材放置新物件', exact: true }).check()
   await authoring.getByLabel('AI 放置表面', { exact: true }).selectOption('floor:' + Object.keys(before.document.floors)[0])
-  await authoring.getByText('授权本工程素材（0）', { exact: true }).click(); await authoring.getByRole('checkbox', { name: '铜色桌灯', exact: true }).check()
+  await openDetailsBySummary(authoring, /^授权本工程素材（0）$/)
+  await authoring.getByRole('checkbox', { name: '铜色桌灯', exact: true }).check()
+  await expect(authoring.getByText('授权本工程素材（1）', { exact: true })).toBeVisible()
   await authoring.getByLabel('AI 草稿要求', { exact: true }).fill('放一盏固定灯，阶段调整后等待我暂停，重新授权实际图片后做有限修正。')
   await authoring.getByRole('checkbox', { name: 'AI 发送公开截图', exact: true }).check()
   await authoring.getByRole('checkbox', { name: '同意向自有后端发送上述完整元数据，并向模型发送授权的公开内容', exact: true }).check()
-  await authoring.getByRole('button', { name: '创建独立草稿任务', exact: true }).click()
+  await authoring.getByRole('button', { name: '创建场景草稿', exact: true }).click()
   await expect.poll(() => waitingForPause, { timeout: 60000 }).toBe(true)
   expect(creates).toHaveLength(1); expect(creates[0].authoring?.schemaVersion).toBe(4)
   expect(capabilityUrls.some(value => {
@@ -172,7 +192,7 @@ test('current-v1 staged draft preserves workspace navigation and uses fresh auth
   expect((await current(page)).hash).toBe(before.hash)
   await panel.getByLabel('AI 继续补充要求', { exact: true }).fill('画面复核继续：另行授权本次实际公开图片，先提案后精确修正。')
   await panel.getByRole('checkbox', { name: 'AI 继续发送公开截图', exact: true }).check()
-  await panel.getByText('我确认继续会发起新的模型请求，可能产生费用；上一请求未知时不会自动重发。', { exact: true }).click()
+  await panel.getByRole('checkbox', { name: /^我确认继续会发起新的模型请求/ }).check()
   await panel.getByRole('button', { name: '确认继续任务', exact: true }).click()
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('草稿可审阅采用', { timeout: 90000 })
   const taskId = (await panel.innerText()).match(/任务 ([A-Za-z0-9_.:-]+) · 发起修订/)?.[1]
@@ -230,7 +250,7 @@ test('current-v1 staged draft preserves workspace navigation and uses fresh auth
   const archiveBytes = new Uint8Array(await readFile(archivePath!)), archive = unzipSync(archiveBytes)
   expect(JSON.parse(new TextDecoder().decode(archive['manifest.json']))).toMatchObject({ format: 'sceneweave-complete-project', schemaVersion: 1 })
   await expect(confirmation).toBeChecked()
-  await review.getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await review.getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已采用', { timeout: 90000 }); await saved(page)
   const adopted = await current(page), id = Object.keys(adopted.document.props)[0]
   expect(adopted.document.sceneId).toBe(before.document.sceneId); expect(adopted.document.revision).toBe(1)

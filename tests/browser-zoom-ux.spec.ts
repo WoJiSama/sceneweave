@@ -3,7 +3,7 @@ import { closeWorkspaceDrawers, openBuildingTask } from './workspace-navigation-
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { clickKeyboardWorldPoint, createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
+import { clickKeyboardWorldPoint, createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, placeKeyboardLamp } from './keyboard-ux-helpers'
 
 declare const chrome: { tabs: {
   query: (query: Record<string, unknown>) => Promise<Array<{ id?: number; url?: string }>>
@@ -40,6 +40,7 @@ test('real Chromium tab zoom at 200 percent keeps review, errors and keyboard co
     page.on('pageerror', error => errors.push(error.message))
     await page.goto(baseURL)
     await createKeyboardProject(page, '浏览器真实200%放大')
+    await placeKeyboardLamp(page, { x: 3, y: 3 })
     const original = await keyboardProjectBackup(page, info.outputPath('zoom-before.sceneweave'))
     const initial = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, dpr: devicePixelRatio }))
     const targetUrl = page.url()
@@ -147,10 +148,17 @@ test('real Chromium tab zoom at 200 percent keeps review, errors and keyboard co
       await writeFile(info.outputPath('browser-zoom-pointer-facts.json'), JSON.stringify(canvasClicks, null, 2))
     }
     const viewport = page.getByRole('group', { name: '地图视口', exact: true })
+    const hint = page.getByRole('status', { name: '房间绘制提示', exact: true })
+    await expect(hint.getByRole('button', { name: '完成房间', exact: true })).toBeEnabled()
     await viewport.focus()
-    await viewport.press('Enter')
+    await viewport.press('Escape')
+    await expect(hint).toHaveCount(0)
+    await page.getByRole('button', { name: '取消建筑草稿', exact: true }).press('Enter')
+
+    const mask = await openBuildingTask(page, '固定玩家遮罩')
+    await mask.getByRole('button', { name: '预览并添加秘密遮罩', exact: true }).press('Enter')
     const review = page.getByRole('region', { name: '候选审阅', exact: true })
-    await expect(review).toContainText('新建新房间')
+    await expect(review).toContainText('新增固定玩家遮罩')
     await keyboardWorkspaceSaved(page)
     const changes = review.locator('details.composition-preview-details')
     await changes.locator(':scope > summary').focus()
@@ -160,12 +168,16 @@ test('real Chromium tab zoom at 200 percent keeps review, errors and keyboard co
     await page.keyboard.press('Space')
     const scroll = await review.locator('.workspace-candidate-body').evaluate(node => ({ content: node.scrollHeight, visible: node.clientHeight }))
     expect(scroll.content).toBeGreaterThan(scroll.visible)
-    const confirm = review.getByLabel('确认完整影响范围', { exact: true })
+    const confirm = review.getByLabel('确认遮罩对公开内容的影响', { exact: true })
     const cancel = review.getByRole('button', { name: '取消结构预览', exact: true })
-    const adopt = review.getByRole('button', { name: '采用结构修改', exact: true })
+    const adopt = review.getByRole('button', { name: '应用修改', exact: true })
+    await expect(adopt).toBeDisabled()
+    await expect(confirm).toBeEnabled()
     await confirm.focus()
     await page.keyboard.press('Space')
     await expect(adopt).toBeEnabled()
+    await page.keyboard.press('Tab')
+    await expect(review.getByRole('button', { name: '返回调整秘密设置', exact: true })).toBeFocused()
     await page.keyboard.press('Tab')
     await expect(cancel).toBeFocused()
     await page.keyboard.press('Tab')

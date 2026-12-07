@@ -1,53 +1,17 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test } from '@playwright/test'
 import { openSceneObjects, openWorkspaceModule, openSceneSettings } from './workspace-navigation-helpers'
-import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { unzipSync } from 'fflate'
-import type { SceneDocument } from '../src/shared/model/scene'
-import { projectBackupButton, openNewScene } from './workspace-ux-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, placeKeyboardLamp, selectKeyboardProp } from './keyboard-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, openNewScene } from './workspace-ux-helpers'
 
-async function saved(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
-  await expect(page.locator('.asset-busy')).toHaveCount(0)
-  await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30000 })
-}
-
-async function backup(page: Page, path: string) {
-  const downloaded = page.waitForEvent('download')
-  await (await projectBackupButton(page)).click()
-  await (await downloaded).saveAs(path)
-  await expect(page.locator('.asset-busy')).toHaveCount(0)
-  await page.locator('.workspace-export-menu > summary').click()
-  const files = unzipSync(new Uint8Array(await readFile(path)))
-  return {
-    document: JSON.parse(new TextDecoder().decode(files['scene.json'])) as SceneDocument,
-    hashes: Object.fromEntries(Object.entries(files).map(([path, bytes]) => [path, createHash('sha256').update(bytes).digest('hex')])),
-  }
-}
-
-test('production canvas Delete and Backspace preview once with focus, draft, IME and lock guards', async ({ page }, info) => {
+test('production canvas Delete and Backspace apply once with focus, draft, IME and lock guards', async ({ page }, info) => {
   test.setTimeout(180000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('画布删除体验自检')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(dialog).toHaveCount(0)
-  await saved(page)
-  await openWorkspaceModule(page, '素材')
+  await createKeyboardProject(page, '画布删除体验自检')
+  await placeKeyboardLamp(page)
   const library = page.getByRole('region', { name: '组件素材库', exact: true })
-  await library.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
-  await library.getByRole('button', { name: '放置组件 铜色桌灯', exact: true }).click()
-  for (const axis of ['X', 'Y']) {
-    await page.getByLabel(`放置 ${axis}`, { exact: true }).fill('4')
-    await page.getByLabel(`放置 ${axis}`, { exact: true }).press('Tab')
-  }
-  await page.getByRole('button', { name: '在此放置', exact: true }).click()
-  await page.getByRole('button', { name: '选择地图对象', exact: true }).click()
-  await saved(page)
-  const original = await backup(page, info.outputPath('delete-original.sceneweave'))
+  const backup = (name: string) => keyboardProjectBackup(page, info.outputPath(`${name}.sceneweave`))
+  const original = await backup('delete-original')
   const [source] = Object.values(original.document.props)
   const navigation = await openSceneObjects(page, '物件与装饰')
   await navigation.getByRole('group', { name: '场景对象分类', exact: true }).getByRole('button', { name: '物件与装饰', exact: true }).click()
@@ -101,7 +65,7 @@ test('production canvas Delete and Backspace preview once with focus, draft, IME
   await page.getByRole('menu').getByRole('menuitem').first().press('Escape')
   await expect(page.getByRole('menu')).toHaveCount(0)
 
-  await openNewScene(page)
+  const dialog = await openNewScene(page)
   await expect(dialog).toBeVisible()
   await dialog.getByLabel('场景名称', { exact: true }).press('Backspace')
   await unchanged()
@@ -126,48 +90,92 @@ test('production canvas Delete and Backspace preview once with focus, draft, IME
   await unchanged()
   await viewport.press('Escape')
   await page.getByRole('button', { name: '选择地图对象', exact: true }).click()
-  expect((await backup(page, info.outputPath('delete-guarded.sceneweave'))).hashes).toEqual(original.hashes)
+  expect((await backup('delete-guarded')).hashes).toEqual(original.hashes)
 
   await select()
   await page.getByRole('button', { name: '锁定物件编辑', exact: true }).click()
-  await saved(page)
+  await keyboardWorkspaceSaved(page)
   await viewport.focus()
   await viewport.press('Delete')
-  await expect(page.locator('.asset-notice')).toContainText('选择含锁定对象')
+  await expect(page.locator('.asset-notice[role="alert"]')).toContainText('选择含锁定对象')
   await unchanged(original.document.revision + 1)
   await page.getByRole('button', { name: '解除物件编辑锁', exact: true }).click()
-  await saved(page)
-  const before = await backup(page, info.outputPath('delete-before.sceneweave'))
-  await viewport.focus()
-  await viewport.press('Delete')
-  await expect(review).toContainText('删除所选 · 1 个选择单元')
-  await expect(revision).toHaveAttribute('data-revision', String(before.document.revision))
-  await expect(review.getByRole('button', { name: '采用批量修改', exact: true })).toHaveCount(1)
-  await viewport.press('Backspace')
-  await expect(review.getByRole('button', { name: '采用批量修改', exact: true })).toHaveCount(1)
-  await page.keyboard.press('Escape')
-  await unchanged(before.document.revision)
-  expect((await backup(page, info.outputPath('delete-cancelled.sceneweave'))).hashes).toEqual(before.hashes)
-
-  await viewport.focus()
-  await viewport.press('Backspace')
-  await expect(review).toContainText('删除所选 · 1 个选择单元')
-  await saved(page)
-  await page.screenshot({ path: info.outputPath('delete-preview.png') })
-  await review.getByRole('button', { name: '采用批量修改', exact: true }).click()
-  await saved(page)
-  const adopted = await backup(page, info.outputPath('delete-adopted.sceneweave'))
-  expect(adopted.document.revision).toBe(before.document.revision + 1)
-  expect(Object.keys(adopted.document.props)).toHaveLength(0)
-  await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
-  await saved(page)
-  const undone = await backup(page, info.outputPath('delete-undone.sceneweave'))
-  expect(undone.document).toEqual({ ...before.document, revision: before.document.revision + 2, updatedAt: undone.document.updatedAt })
+  await keyboardWorkspaceSaved(page)
+  const before = await backup('delete-before')
+  for (const [index, key] of ['Delete', 'Backspace'].entries()) {
+    await select()
+    await viewport.press(key)
+    await expectDirectEdit(page)
+    await keyboardWorkspaceSaved(page)
+    await viewport.press(key)
+    const deleted = await backup(`${key}-applied`)
+    expect(deleted.document.revision).toBe(before.document.revision + index * 2 + 1)
+    expect(Object.keys(deleted.document.props)).toHaveLength(0)
+    await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
+    await keyboardWorkspaceSaved(page)
+    const undone = await backup(`${key}-undone`)
+    expect(undone.document).toEqual({ ...before.document, revision: before.document.revision + index * 2 + 2, updatedAt: undone.document.updatedAt })
+    expect(keyboardResourceHashes(undone.hashes)).toEqual(keyboardResourceHashes(before.hashes))
+  }
   await page.getByRole('group', { name: '预览受众', exact: true }).getByRole('button', { name: '玩家', exact: true }).click()
-  await saved(page)
+  await keyboardWorkspaceSaved(page)
   await viewport.focus()
   await viewport.press('Delete')
   await viewport.press('Backspace')
-  await unchanged(undone.document.revision)
+  await unchanged(before.document.revision + 4)
   expect(errors).toEqual([])
+})
+
+test('keyboard delete reviews eleven objects and cancellation preserves the complete archive', async ({ page }, info) => {
+  test.setTimeout(180000)
+  await createKeyboardProject(page, '批量删除审阅', { widthMeters: 18, heightMeters: 12 })
+  await placeKeyboardLamp(page)
+  const backup = (name: string) => keyboardProjectBackup(page, info.outputPath(`${name}.sceneweave`))
+  const lamp = await backup('single-lamp')
+  await selectKeyboardProp(page, Object.keys(lamp.document.props)[0])
+  await openDetailsBySummary(page, /^填充复制$/)
+  await page.getByLabel('填充副本数量', { exact: true }).fill('10')
+  const settings = page.locator('[data-fill-copy-settings]')
+  await openDetailsBySummary(settings, /^用数值设置间距$/)
+  await settings.getByLabel('填充间距 X', { exact: true }).fill('1')
+  await settings.getByLabel('填充间距 X', { exact: true }).press('Tab')
+  await settings.getByRole('button', { name: '预览数值填充', exact: true }).click()
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  await review.getByRole('button', { name: '采用填充复制', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
+  const before = await backup('bulk-before')
+  const lampIds = Object.keys(before.document.props)
+  expect(lampIds).toHaveLength(11)
+
+  const objects = await openSceneObjects(page, '物件与装饰')
+  await objects.getByLabel('搜索场景对象', { exact: true }).clear()
+  const [firstLamp, ...otherLamps] = lampIds
+  await objects.locator(`[data-entity-id="${firstLamp}"]`).click()
+  for (const id of otherLamps) {
+    await objects.locator(`[data-entity-id="${id}"]`).click({ modifiers: ['Shift'] })
+  }
+  await expect(page.getByRole('heading', { name: '已选择 11 个对象', exact: true })).toBeVisible()
+  const viewport = page.getByRole('group', { name: '地图视口', exact: true })
+  const adopt = review.getByRole('button', { name: '应用批量修改', exact: true })
+  await viewport.press('Delete')
+  await expect(review).toContainText('删除所选 · 11 个选择单元')
+  await expect(adopt).toBeEnabled()
+  await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', String(before.document.revision))
+  await review.getByRole('button', { name: '取消批量预览', exact: true }).click()
+  await expect(review).toHaveCount(0)
+  expect((await backup('bulk-cancelled')).hashes).toEqual(before.hashes)
+
+  await viewport.press('Backspace')
+  await expect(review).toContainText('删除所选 · 11 个选择单元')
+  await adopt.click()
+  await keyboardWorkspaceSaved(page)
+  const deleted = await backup('bulk-deleted')
+  expect(deleted.document.revision).toBe(before.document.revision + 1)
+  expect(deleted.document.props).toEqual({})
+  expect(deleted.document.terrainAreas).toEqual(before.document.terrainAreas)
+  await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
+  const undone = await backup('bulk-undone')
+  expect(undone.document).toEqual({ ...before.document, revision: before.document.revision + 2, updatedAt: undone.document.updatedAt })
+  expect(keyboardResourceHashes(undone.hashes)).toEqual(keyboardResourceHashes(before.hashes))
 })

@@ -1,9 +1,9 @@
 import { expect, test, type Page } from '@playwright/test'
 import { createServer } from 'vite'
 import { readFile, writeFile } from 'node:fs/promises'
-import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
+import { keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { closeWorkspaceDrawers, openSceneObjects } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton } from './workspace-ux-helpers'
 
 async function picture(page: Page, path: string, audience: 'gm' | 'player') {
   const pending = page.waitForEvent('download')
@@ -74,21 +74,17 @@ test('co-located public names and attached GM detail remain readable and private
   await page.getByLabel('编辑注记类型', { exact: true }).selectOption('label')
   await expect(page.getByLabel('编辑注记标题', { exact: true })).toHaveCount(0)
   await expect(page.getByLabel('编辑注记内容', { exact: true })).toHaveValue(initial.document.notes['c-private'].text)
-  await page.getByLabel('编辑注记类型', { exact: true }).selectOption('clue')
-  await page.getByLabel('编辑注记标题', { exact: true }).fill('柜后的旧信')
-  await page.getByLabel('编辑注记内容', { exact: true }).fill('新版主持人线索：信封来自昨日抵达的旅客')
-  await page.getByRole('button', { name: '预览注记修改', exact: true }).click()
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await review.getByRole('button', { name: '取消结构预览', exact: true }).click()
+  await page.getByRole('button', { name: '取消建筑属性草稿', exact: true }).click()
+  await expect(page.getByLabel('编辑注记类型', { exact: true })).toHaveValue('note')
   expect((await keyboardProjectBackup(page, info.outputPath('cancelled.sceneweave'))).hashes).toEqual(initial.hashes)
   await page.getByLabel('编辑注记类型', { exact: true }).selectOption('clue')
   await page.getByLabel('编辑注记标题', { exact: true }).fill('柜后的旧信')
   await page.getByLabel('编辑注记内容', { exact: true }).fill('新版主持人线索：信封来自昨日抵达的旅客')
   await page.getByRole('button', { name: '预览注记修改', exact: true }).click()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用结构修改', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const changed = await keyboardProjectBackup(page, info.outputPath('changed.sceneweave'))
+  expect(changed.document.revision).toBe(initial.document.revision + 1)
   expect(changed.document.notes['c-private']).toEqual({ ...initial.document.notes['c-private'], kind: 'clue', title: '柜后的旧信', text: '新版主持人线索：信封来自昨日抵达的旅客' })
   expect(changed.document.notes['c-private'].anchor).toEqual(initial.document.notes['c-private'].anchor)
   expect(changed.document.notes['a-room-name']).toEqual(initial.document.notes['a-room-name'])
@@ -98,9 +94,13 @@ test('co-located public names and attached GM detail remain readable and private
   expect(await readFile(info.outputPath('changed-gm-4096.png'))).not.toEqual(await readFile(info.outputPath('initial-gm-4096.png')))
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
   await keyboardWorkspaceSaved(page)
+  const undone = await keyboardProjectBackup(page, info.outputPath('undone.sceneweave'))
+  expect(undone.document).toEqual({ ...initial.document, revision: initial.document.revision + 2, updatedAt: undone.document.updatedAt })
+  expect(keyboardResourceHashes(undone.hashes)).toEqual(keyboardResourceHashes(initial.hashes))
   await page.getByRole('button', { name: '重做编辑', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   const final = await keyboardProjectBackup(page, info.outputPath('final.sceneweave'))
+  expect(final.document).toEqual({ ...changed.document, revision: initial.document.revision + 3, updatedAt: final.document.updatedAt })
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
   await page.reload()
   await page.locator(`[data-project-key="native:${final.document.sceneId}"]`).getByRole('button', { name: '打开', exact: true }).click()

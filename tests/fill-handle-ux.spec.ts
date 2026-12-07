@@ -1,12 +1,12 @@
 // Normal UI setup; facts only from actual project downloads and DOM events.
-import { closeWorkspaceDrawers, openWorkspaceModule } from './workspace-navigation-helpers'
+import { closeWorkspaceDrawers, openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
 import { expect, test, type Page, type TestInfo } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
 import {
   clickKeyboardWorldPoint, createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes,
   keyboardWorkspaceSaved, openKeyboardPanel, placeKeyboardLamp, selectKeyboardProp,
 } from './keyboard-ux-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 type Backup = Awaited<ReturnType<typeof keyboardProjectBackup>>
 type GestureEvent = { type: string; trusted: boolean; pointerId?: number; pointerType?: string }
@@ -37,6 +37,7 @@ async function placeSecondLamp(page: Page): Promise<void> {
   await closeDrawers(page)
   await openWorkspaceModule(page, '素材')
   const library = page.getByRole('region', { name: '组件素材库', exact: true })
+  await library.getByLabel('素材来源', { exact: true }).selectOption('starter')
   await library.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
   await library.getByRole('button', { name: '放置组件 铜色桌灯', exact: true }).click()
   const inspector = await openKeyboardPanel(page, 'inspector')
@@ -54,15 +55,19 @@ async function createLampGroup(page: Page, info: TestInfo, width: number): Promi
   await createKeyboardProject(page, `组合与填充柄 ${width}`)
   await placeKeyboardLamp(page)
   await placeSecondLamp(page)
-  await fit(page)
-  await page.getByRole('button', { name: '全选可编辑对象', exact: true }).click()
+  const objects = await openSceneObjects(page, '物件与装饰')
+  const lamps = objects.locator('.asset-entity-list [data-entity-id]').filter({ hasText: '铜色桌灯' })
+  await expect(lamps).toHaveCount(2)
+  await lamps.first().click()
+  await openWorkspaceModule(page, '场景')
+  await lamps.last().click({ modifiers: ['Shift'] })
   const inspector = await openKeyboardPanel(page, 'inspector')
   await expect(inspector.getByRole('heading', { name: '已选择 2 个对象', exact: true })).toBeVisible()
   await openDetailsBySummary(inspector, /^组合与重复布置$/)
   const tools = inspector.getByRole('region', { name: '固定组合工具', exact: true })
   await tools.getByLabel('新组合名称', { exact: true }).fill(groupName)
   await tools.getByRole('button', { name: '预览保存组合 · 2 件', exact: true }).click()
-  await review(page).getByRole('button', { name: '采用组件修改', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const grouped = await backup(page, info, 'group-created')
   expect(Object.keys(grouped.document.props)).toHaveLength(2)
@@ -74,9 +79,13 @@ async function createLampGroup(page: Page, info: TestInfo, width: number): Promi
 
   // Actual canvas selection must distinguish the whole group and its member.
   await fit(page)
+  await closeDrawers(page)
+  await openDetailsBySummary(page, /^选择与吸附$/)
   await page.getByLabel('选择组合成员', { exact: true }).uncheck()
   await clickKeyboardWorldPoint(page, grouped.document.props[memberIds[0]].positionMm, grouped.document.exportBoundsMm)
   await selected(page, group.id)
+  await closeDrawers(page)
+  await openDetailsBySummary(page, /^选择与吸附$/)
   await page.getByLabel('选择组合成员', { exact: true }).check()
   await clickKeyboardWorldPoint(page, grouped.document.props[memberIds[1]].positionMm, grouped.document.exportBoundsMm)
   await selected(page, memberIds[1])
@@ -88,6 +97,7 @@ async function createLampGroup(page: Page, info: TestInfo, width: number): Promi
   for (const [label, value] of [['物件 X', '4.25'], ['物件旋转', '35']]) {
     const input = memberInspector.getByLabel(label, { exact: true })
     await input.fill(value); await input.press('Tab')
+    await expectDirectEdit(page)
     await keyboardWorkspaceSaved(page)
   }
   await memberInspector.getByRole('button', { name: `选择整个${groupName}`, exact: true }).click()
@@ -98,6 +108,7 @@ async function createLampGroup(page: Page, info: TestInfo, width: number): Promi
   await selected(page, memberIds[0])
   await memberInspector.getByRole('button', { name: `选择整个${groupName}`, exact: true }).click()
   await closeDrawers(page)
+  await openDetailsBySummary(page, /^选择与吸附$/)
   await page.getByLabel('选择组合成员', { exact: true }).uncheck()
   // The two real members give a 4.750m group anchor. Quarter-grid snapping
   // keeps that Y exact while the drag requests a 2.000m horizontal step.
@@ -179,7 +190,7 @@ async function previewFill(page: Page, before: Backup): Promise<void> {
 
 async function coldBackup(page: Page, info: TestInfo, expected: Backup): Promise<void> {
   await page.reload()
-  await expect(page.locator('.asset-save')).toHaveText('尚未打开工程')
+  await expect(page.locator('.asset-save')).toHaveText('未打开地图')
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
   await page.getByTestId('workspace-home').locator(`[data-project-key="native:${expected.document.sceneId}"]`)
     .getByRole('button', { name: '打开', exact: true }).click()

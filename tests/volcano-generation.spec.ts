@@ -1,17 +1,13 @@
 import { openGenerationTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { createKeyboardProject } from './keyboard-ux-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 import { expect, test } from '@playwright/test'
 
 test('volcano preview keeps separate physics, invalidates changed parameters and saves a cold-open project', async ({ page }, info) => {
   test.setTimeout(180_000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('D5原工程')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(dialog).toHaveCount(0)
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
+  await createKeyboardProject(page, 'D5原工程')
   await page.goto('./#home')
   await page.reload()
   await page.getByTestId('workspace-home').getByRole('button', { name: '生成地图', exact: true }).click()
@@ -24,7 +20,6 @@ test('volcano preview keeps separate physics, invalidates changed parameters and
   await expect(candidate.getByLabel('火山地形形状', { exact: true })).toHaveText('自然火口，东侧塌口')
   await expect(candidate.getByLabel('火山实际生成结果', { exact: true })).toContainText('2 处高差连接、2 条路线')
   await expect(candidate.getByLabel('火山危险与外观设置', { exact: true })).toContainText('火口标记危险，允许移动，代价 ×2')
-  await expect(page.locator('.asset-view-actions')).toContainText('40.000 m × 32.000 m')
   await expect(page.getByLabel('材质场景主持人预览', { exact: true })).toBeVisible()
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 30000 })
   await page.screenshot({ path: info.outputPath('volcano-preview.png') })
@@ -41,7 +36,7 @@ test('volcano preview keeps separate physics, invalidates changed parameters and
   await candidate.getByRole('button', { name: '保存为新工程', exact: true }).click()
   await expect(page.getByRole('alert').filter({ hasText: '火山已完整保存并打开' })).toBeVisible({ timeout: 30000 })
   await expect(candidate).toHaveCount(0)
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30000 })
   await page.goto('./#home')
   await page.reload()
   const home = page.getByTestId('workspace-home')
@@ -50,8 +45,12 @@ test('volcano preview keeps separate physics, invalidates changed parameters and
   await expect(row).toHaveCount(1)
   await row.getByRole('button', { name: '打开', exact: true }).click()
   await expect(page.getByLabel('材质场景主持人预览', { exact: true })).toBeVisible({ timeout: 30000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 30000 })
+  const view = page.locator('details.workspace-view-more')
+  await openDetailsBySummary(view, /^视图选项$/)
+  await expect(view.getByText('40.000 m × 32.000 m · 固定范围', { exact: true })).toBeVisible()
+  await view.locator(':scope > summary').click()
   const scenePanel = await openWorkspaceModule(page, '场景')
   await scenePanel.getByRole('group', { name: '场景对象分类', exact: true }).getByRole('button', { name: '结构', exact: true }).click()
   await expect(scenePanel.locator('.asset-entity-list button[data-entity-id]').filter({ hasText: /^台阶 ·/ })).toHaveCount(2)

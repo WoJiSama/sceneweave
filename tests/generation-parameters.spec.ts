@@ -1,7 +1,9 @@
 import { expect, test, type Page } from '@playwright/test'
 import { z } from 'zod'
 import { AI_LIMITS, ConnectionInfoSchema, TaskSnapshotSchema } from '../src/shared/ai/protocol'
+import { createKeyboardProject } from './keyboard-ux-helpers'
 import { openGenerationTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 
 const backend = 'http://127.0.0.1:9876'
 const capability = ConnectionInfoSchema.parse({ schemaVersion: 1, model: 'deterministic-parameter-substitute', protocol: 'chat-completions',
@@ -16,25 +18,19 @@ const taskList = (tasks: unknown[] = []) => taskListSchema.parse({ schemaVersion
 const valid = JSON.stringify({ parameters: { roomCount: 2, title: '解析的林中哨站' }, ambiguities: ['房间共用休息用途，需确认'], unsupported: ['帐篷尚未支持'] })
 
 async function openAssistant(page: Page) {
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('参数解析保全原工程')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(dialog).toHaveCount(0)
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90000 })
+  await createKeyboardProject(page, '参数解析保全原工程')
   await openWorkspaceModule(page, 'AI')
   const panel = page.getByRole('region', { name: 'AI 对话面板', exact: true })
-  const settings = panel.locator('details.ai-connection')
-  if (await settings.getAttribute('open') === null) await settings.locator('summary').first().click()
+  await openDetailsBySummary(panel, /^连接 AI 后端$/)
   await panel.getByLabel('AI 后端地址', { exact: true }).fill(backend)
   await panel.getByLabel('AI 应用凭据', { exact: true }).fill('not-a-provider-key')
-  await panel.getByRole('button', { name: '连接 AI 后端', exact: true }).click()
-  await expect(panel.getByRole('button', { name: '查询最近任务', exact: true })).toBeEnabled()
+  await panel.locator('.ai-connection form').getByRole('button', { name: '连接 AI 后端', exact: true }).click()
+  await expect(panel.getByText('已连接 · deterministic-parameter-substitute', { exact: true })).toBeVisible()
   await openGenerationTask(page, '混合场景')
-  const mixed = page.getByRole('region', { name: '混合场景生成', exact: true })
+  const mixed = page.getByRole('dialog', { name: '混合场景', exact: true }).getByRole('region', { name: '混合场景生成', exact: true })
+  await openDetailsBySummary(mixed, /^高级与精细参数$/)
   const assistant = mixed.locator('details[aria-label="自然语言填参数试验"]')
-  await assistant.locator('summary').click()
+  await openDetailsBySummary(assistant, /^用自然语言填写参数 · 实验$/)
   await assistant.getByLabel('参数解析地图需求').fill('林中哨站，两间房，需要帐篷')
   return { mixed, assistant }
 }
@@ -64,7 +60,7 @@ test('parameter task proposes a reviewed form draft without generating or changi
   await expect(mixed.getByLabel('混合建筑房间数量')).toHaveValue('2')
   await expect(mixed.getByLabel('混合工程名称')).toHaveValue('解析的林中哨站')
   await expect(page.getByLabel('混合候选摘要', { exact: true })).toHaveCount(0)
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存')
+  await expect(page.locator('.asset-save')).toHaveText('已保存')
   expect(workers.length).toBe(workerCount)
   expect(creates).toHaveLength(1)
   expect(creates[0]).toMatchObject({ context: null, schemaVersion: 1 })

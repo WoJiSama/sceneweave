@@ -1,19 +1,20 @@
 import { openSceneObjects } from './workspace-navigation-helpers'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test } from '@playwright/test'
 import { createServer } from 'vite'
+import type { AggregateEditBoundaryImpact } from '../src/application/workspace/aggregate-boundary'
+import { decodeSceneCoordinates } from '../src/shared/aggregates/scene-coordinates'
+import type { SceneDocument } from '../src/shared/model/scene'
+import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
+import { expectDirectEdit } from './workspace-ux-helpers'
 
-async function saved(page: Page) {
-  await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 30000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
-}
-
-test('grouped prop and building inspectors preview boundary diagnostics before adoption', async ({ page }, info) => {
-  test.setTimeout(90000)
+test('grouped prop and wall edits keep aggregate boundary checks and apply directly', async ({ page }, info) => {
+  test.setTimeout(120000)
   page.setDefaultTimeout(15000)
   // Fixture assets use Vite's ?raw contract; load them through their owning
   // transform rather than making Playwright parse license text as JavaScript.
   const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
   let bytes: Uint8Array
+  let checked: SceneDocument
   try {
     const { fixture, validation, runtime } = await vite.ssrLoadModule('/src/application/workspace/test-fixtures.ts')
     const { exportProject } = await vite.ssrLoadModule('/src/shared/project/file.ts')
@@ -30,6 +31,17 @@ test('grouped prop and building inspectors preview boundary diagnostics before a
     const { advanceHistoryIdentity } = await vite.ssrLoadModule('/src/shared/history/identity.ts')
     source.project.historyIdentity = advanceHistoryIdentity(source.project.historyIdentity, before, scene, runtime)
     bytes = await exportProject(source, validation)
+    const { fromBundle } = await vite.ssrLoadModule('/src/application/workspace/project.ts')
+    const { prepareCompositionCommands } = await vite.ssrLoadModule('/src/application/workspace/prepare.ts')
+    const reports: AggregateEditBoundaryImpact[] = []
+    const settings = { runtime, validation, onAggregateBoundaryImpact: (impact: AggregateEditBoundaryImpact) => reports.push(impact) }
+    const project = await fromBundle(source, validation)
+    const rotated = await prepareCompositionCommands(project, [{ type: 'updateProp', id: 'item', changes: { rotationDeg: 30 } }], settings)
+    checked = (await prepareCompositionCommands(rotated, [{ type: 'setWallThickness', id: 'wall-0', thicknessMm: 300 }], settings)).document
+    expect(reports).toHaveLength(2)
+    expect(reports[0]).toMatchObject({ groups: [expect.objectContaining({ groupId: 'boundary-root' })], requiresFullDomainValidation: true })
+    expect(reports[1]).toMatchObject({ groups: expect.arrayContaining([expect.objectContaining({ groupId: 'building' })]),
+      requiresSceneWideFallback: true, requiresFullDomainValidation: true })
   } finally { await vite.close() }
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
@@ -38,62 +50,54 @@ test('grouped prop and building inspectors preview boundary diagnostics before a
   await page.getByTestId('workspace-home').getByRole('button', { name: '打开工程文件', exact: true }).click()
   await (await chooser).setFiles({ name: 'aggregate-boundary.sceneweave', mimeType: 'application/octet-stream', buffer: Buffer.from(bytes) })
   const workbench = page.getByTestId('outdoor-workbench')
-  await expect(workbench).toBeVisible(); await saved(page)
+  await expect(workbench).toBeVisible(); await keyboardWorkspaceSaved(page)
   await openSceneObjects(page, '物件与装饰')
   await page.locator('[data-entity-id="item"]').click()
   const rotation = page.getByRole('spinbutton', { name: '物件旋转', exact: true })
-  await rotation.fill('30'); await rotation.press('Enter')
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(review).toBeVisible()
+  await rotation.fill('30'); await rotation.press('Escape')
+  await expect(rotation).toHaveValue('0')
   await expect(workbench).toHaveAttribute('data-revision', '0')
-  const relations = page.getByLabel('位置关联检查', { exact: true })
-  await relations.locator('summary').click()
-  await expect(relations).toContainText('附近对象不一定阻挡移动')
-  await page.screenshot({ path: info.outputPath('aggregate-boundary-preview.png'), fullPage: true })
-  await review.getByRole('button', { name: '取消组件预览', exact: true }).click()
-  await expect(review).toHaveCount(0); await expect(workbench).toHaveAttribute('data-revision', '0')
   await rotation.fill('30'); await rotation.press('Enter')
-  await review.getByRole('button', { name: '采用组件修改', exact: true }).click(); await saved(page)
+  await expectDirectEdit(page); await keyboardWorkspaceSaved(page)
   await expect(workbench).toHaveAttribute('data-revision', '1')
-  await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await saved(page)
+  await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   await expect(workbench).toHaveAttribute('data-revision', '2')
   await expect(rotation).toHaveValue('0')
-  await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await saved(page)
+  await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   await page.reload()
   await page.goto('./#home')
   await page.locator('.home-project-row').filter({ has: page.getByRole('heading', { name: '聚合边界预览开发自检', exact: true }) })
     .getByRole('button', { name: '打开', exact: true }).click()
-  await saved(page)
+  await keyboardWorkspaceSaved(page)
   await openSceneObjects(page, '物件与装饰')
   await page.locator('[data-entity-id="item"]').click()
   await expect(page.getByRole('spinbutton', { name: '物件旋转', exact: true })).toHaveValue('30')
   await page.screenshot({ path: info.outputPath('aggregate-boundary.png'), fullPage: true })
-  // Structural preview uses the same real production entry, including the
-  // owning candidate review and its explicit full-scope confirmation.
   const structures = await openSceneObjects(page, '结构')
   await structures.locator('[data-entity-id="wall-0"]').click()
   const thickness = page.getByRole('spinbutton', { name: '编辑墙厚', exact: true })
   await thickness.fill('30'); await thickness.press('Tab')
-  await page.getByRole('button', { name: '预览墙厚修改', exact: true }).click()
-  await expect(review).toBeVisible()
-  const structuralRelations = page.getByLabel('位置关联检查', { exact: true })
-  await structuralRelations.locator('summary').click()
-  await expect(structuralRelations).toContainText('需结合全图检查')
+  await page.getByRole('button', { name: '取消建筑属性草稿', exact: true }).click()
+  await expect(thickness).toHaveValue('20')
   await expect(workbench).toHaveAttribute('data-revision', '3')
-  await page.screenshot({ path: info.outputPath('aggregate-building-preview.png'), fullPage: true })
-  await review.getByRole('button', { name: '取消结构预览', exact: true }).click()
-  await expect(workbench).toHaveAttribute('data-revision', '3')
+  await thickness.fill('30'); await thickness.press('Tab')
   await page.getByRole('button', { name: '预览墙厚修改', exact: true }).click()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用结构修改', exact: true }).click(); await saved(page)
+  await expectDirectEdit(page); await keyboardWorkspaceSaved(page)
   await expect(workbench).toHaveAttribute('data-revision', '4')
-  await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await saved(page)
+  await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  await expect(workbench).toHaveAttribute('data-revision', '5')
   await expect(page.getByRole('spinbutton', { name: '编辑墙厚', exact: true })).toHaveValue('20')
-  await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await saved(page)
+  await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   await page.reload(); await page.goto('./#home')
   await page.locator('.home-project-row').filter({ has: page.getByRole('heading', { name: '聚合边界预览开发自检', exact: true }) })
     .getByRole('button', { name: '打开', exact: true }).click()
-  await saved(page)
+  await keyboardWorkspaceSaved(page)
+  const backup = await keyboardProjectBackup(page, info.outputPath('aggregate-boundary-cold.sceneweave'))
+  const cold = decodeSceneCoordinates(backup.document)
+  expect(cold.revision).toBe(6)
+  expect(cold.props).toEqual(checked.props)
+  expect(cold.walls).toEqual(checked.walls)
+  expect(cold.aggregateCoordinates).toEqual(checked.aggregateCoordinates)
   await openSceneObjects(page, '结构')
   await structures.locator('[data-entity-id="wall-0"]').click()
   await expect(page.getByRole('spinbutton', { name: '编辑墙厚', exact: true })).toHaveValue('30')

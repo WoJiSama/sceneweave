@@ -1,6 +1,6 @@
-import { reloadSaved } from './workspace-ux-helpers'
+import { openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
 import { archiveUrl, featuredSampleIds, showcaseManifest, type MountedWorkspace as Dev } from './home-showcase-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { openBuildingTask, openWorkspaceModule } from './workspace-navigation-helpers'
 import { expect, test, type Page, type TestInfo } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { unzipSync } from 'fflate'
@@ -10,9 +10,11 @@ const homeSamples = await Promise.all(featuredSampleIds.map(async id => {
   const entry = showcaseManifest.entries[id]
   const files = unzipSync(await readFile(archiveUrl(id)))
   const source = JSON.parse(new TextDecoder().decode(files['scene.json'])) as { presetSnapshot: Record<string, unknown> }
-  return { name: entry.name, preset: source.presetSnapshot }
+  return { id, name: entry.name, preset: source.presetSnapshot }
 }))
 const home = (page: Page) => page.getByTestId('workspace-home')
+const sampleCopy = (page: Page, id: typeof featuredSampleIds[number]) =>
+  home(page).locator(`article[data-sample="${id}"]`).getByRole('button', { name: '打开编辑', exact: true })
 const row = (page: Page, key: string) => page.locator(`[data-project-key="${key}"]`)
 const openDialog = (page: Page) => page.getByRole('dialog', { name: '确认打开工程', exact: true })
 const pageErrors = new WeakMap<Page, string[]>()
@@ -32,7 +34,7 @@ async function report(info: TestInfo, name: string, value: unknown) {
 }
 async function settled(page: Page) {
   await expect(page.getByTestId('outdoor-workbench')).toBeVisible()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0)
 }
@@ -94,12 +96,15 @@ async function fileFromHome(page: Page, buffer: Buffer, name: string) {
 test('U1a default Home creates one native complete-v1 blank project through real UI', async ({ page }, info) => {
   test.setTimeout(150_000)
   await page.goto('/'); await expect(home(page).getByRole('heading', { level: 1 })).toBeVisible()
-  for (const name of ['新建场景', '打开工程文件', '刷新工程列表', ...homeSamples.map(sample => sample.name)]) await expect(home(page).getByRole('button', { name, exact: true })).toBeVisible()
-  await home(page).getByRole('button', { name: '新建场景', exact: true }).click()
+  for (const name of ['新建地图', '打开工程文件', '从图片拆件', '刷新地图列表']) await expect(home(page).getByRole('button', { name, exact: true })).toBeVisible()
+  for (const sample of homeSamples) await expect(sampleCopy(page, sample.id)).toBeVisible()
+  await expect(home(page).getByText('本地自动保存', { exact: true })).toBeVisible()
+  await home(page).getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill('U1a 首页创建原生完整工程')
+  await openDetailsBySummary(dialog, /^画布尺寸$/)
   await dialog.getByLabel('画布宽度', { exact: true }).fill('18'); await dialog.getByLabel('画布高度', { exact: true }).fill('12')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await expect(dialog).toHaveCount(0); await settled(page)
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click(); await expect(dialog).toHaveCount(0); await settled(page)
   const created = await current(page)
   expect(created.title).toBe('U1a 首页创建原生完整工程'); expect(created.revision).toBe(0)
   expect(Object.keys(created.document.props)).toHaveLength(0); expect(Object.keys(created.document.propDefinitions)).toHaveLength(0)
@@ -112,13 +117,13 @@ test('U1a default Home creates one native complete-v1 blank project through real
 
 for (const sample of homeSamples) test(`U1a Home sample ${sample.name} requires review before saving a complete editable copy`, async ({ page }, info) => {
   test.setTimeout(180_000)
-  await page.goto('/#home'); await home(page).getByRole('button', { name: sample.name, exact: true }).click()
+  await page.goto('/#home'); await sampleCopy(page, sample.id).click()
   await expect(openDialog(page)).toBeVisible({ timeout: 40_000 })
   const before = await page.evaluate(() => (Reflect.get(window, '__sceneweaveOutdoorDev') as Dev).workspace.getState().project?.document.sceneId ?? null)
   expect(before).toBeNull(); await openDialog(page).getByRole('button', { name: '取消', exact: true }).click()
   expect(await page.evaluate(() => (Reflect.get(window, '__sceneweaveOutdoorDev') as Dev).workspace.getState().project?.document.sceneId ?? null)).toBeNull()
   if (!(await home(page).isVisible())) await goHome(page)
-  await home(page).getByRole('button', { name: sample.name, exact: true }).click(); await adoptOpen(page)
+  await sampleCopy(page, sample.id).click(); await adoptOpen(page)
   const adopted = await current(page)
   expect(adopted.document.presetSnapshot).toEqual(sample.preset)
   expect(Object.keys(adopted.document.props).length).toBeGreaterThan(0); expect(Object.keys(adopted.assets).length).toBeGreaterThan(0)
@@ -176,13 +181,19 @@ test('U1a passive module browsing retains inputs and selection; active drawing a
   await page.evaluate(() => { location.hash = '#unknown-route' }); await expect(page).toHaveURL(/#workspace$/); await expect(home(page)).not.toBeVisible()
   await openBuilding(page); await expect(page.getByRole('button', { name: '取消绘图或量尺', exact: true })).toBeVisible()
   await page.getByRole('button', { name: '取消绘图或量尺', exact: true }).click()
+  await page.getByRole('button', { name: '取消建筑草稿', exact: true }).click()
   const before = await current(page)
-  await page.getByRole('button', { name: '预览新房间', exact: true }).click(); await expect(page.getByRole('button', { name: '采用结构修改', exact: true })).toBeVisible()
+  const mask = await openBuildingTask(page, '固定玩家遮罩')
+  await mask.getByRole('button', { name: '预览并添加秘密遮罩', exact: true }).click()
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  await expect(review).toContainText('新增固定玩家遮罩')
   await page.getByRole('button', { name: '回到首页', exact: true }).click(); await expect(page).toHaveURL(/#workspace$/)
   await page.evaluate(() => { location.hash = '#home' }); await expect(page).toHaveURL(/#workspace$/)
-  await expect(page.getByRole('button', { name: '采用结构修改', exact: true })).toBeVisible(); expect((await current(page)).contentHash).toBe(before.contentHash)
-  await page.getByRole('button', { name: '取消结构预览', exact: true }).click()
-  await goHome(page); await home(page).getByRole('button', { name: '继续编辑', exact: true }).first().click(); await settled(page)
+  await expect(review).toBeVisible(); expect((await current(page)).contentHash).toBe(before.contentHash)
+  await review.getByRole('button', { name: '取消结构预览', exact: true }).click()
+  await goHome(page)
+  await home(page).getByRole('group', { name: '开始画地图', exact: true }).getByRole('button', { name: '继续编辑', exact: true }).click()
+  await settled(page)
   expect((await current(page)).contentHash).toBe(before.contentHash)
   await report(info, 'u1a-navigation-guards.json', { method: 'Real pointer draft, module controls, candidate, Home button, hash assignment and browser history Back; no timer-based discard.', before, after: await current(page) })
 })
@@ -286,13 +297,14 @@ test('U1a cancelled real stock resource request cannot adopt a late blank candid
   const before = await seedCurrent(page), counts = await page.evaluate(async () => (Reflect.get(window, '__sceneweaveOutdoorDev') as Dev).repository.list())
   let release!: () => void, reached!: () => void
   const held = new Promise<void>(resolve => { release = resolve }), requested = new Promise<void>(resolve => { reached = resolve })
+  const stockImage = (url: URL) => url.pathname.endsWith('.png') && url.pathname.includes('/assets/') && !url.pathname.includes('/assets/home-scenes/')
   let heldUrl = ''
-  await page.route('**/assets/**/*.png', async route => { if (!heldUrl) { heldUrl = route.request().url(); reached() }; await held; await route.continue().catch(() => {}) })
   try {
-    await goHome(page); await home(page).getByRole('button', { name: '新建场景', exact: true }).click()
+    await goHome(page); await home(page).getByRole('button', { name: '新建地图', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
     await dialog.getByLabel('场景名称', { exact: true }).fill('U1a 不得迟到采用')
-    await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await requested
+    await page.route(stockImage, async route => { if (!heldUrl) { heldUrl = route.request().url(); reached() }; await held; await route.continue().catch(() => {}) })
+    await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click(); await requested
     await expect(dialog.getByRole('button', { name: '取消', exact: true })).toBeEnabled()
     await dialog.getByRole('button', { name: '取消', exact: true }).click(); release()
     await expect(dialog).toHaveCount(0); await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 30_000 })
@@ -300,7 +312,7 @@ test('U1a cancelled real stock resource request cannot adopt a late blank candid
     expect(heldUrl).toContain('.png'); expect(after.contentHash).toBe(before.contentHash); expect(after.canUndo).toBe(before.canUndo)
     expect(await page.evaluate(async () => (Reflect.get(window, '__sceneweaveOutdoorDev') as Dev).repository.list())).toEqual(counts)
     await report(info, 'u1a-cancel-pending-resource.json', { method: 'Real stock PNG fetch is held, UI cancels preparation, request is released after cancellation; no mocked decoder/save.', heldUrl, before, after })
-  } finally { release(); await page.unroute('**/assets/**/*.png') }
+  } finally { release(); await page.unroute(stockImage) }
 })
 
 test('U1a genuine cross-tab native CAS conflict blocks Home departure and preserves both branches', async ({ page, context }, info) => {

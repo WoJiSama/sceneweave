@@ -1,5 +1,5 @@
 import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
 import type { Workspace } from '../src/application/workspace/workspace'
 import type { WorkspaceRepository } from '../src/editor/main/repository'
 import { test, expect, type Page, type Locator } from '@playwright/test'
@@ -91,38 +91,51 @@ async function snapshots(page: Page) {
 }
 async function settled(page: Page) {
   await expect.poll(async () => { try { return (await state(page)).status } catch { return null } }, { timeout: 30_000 }).toBe('saved')
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0)
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30_000 })
 }
-async function createBlank(page: Page, title: string) {
-  await page.goto('/#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill(title)
-  await dialog.getByLabel('画布宽度', { exact: true }).fill('18'); await dialog.getByLabel('画布高度', { exact: true }).fill('12')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(dialog).toHaveCount(0); await settled(page)
+async function createBlankWithLampDefinition(page: Page, title: string) {
+  await page.goto('./#workspace')
+  await expect(page.getByTestId('outdoor-workbench')).toBeVisible()
+  // Add the catalog definition before the first save so the draft starts with empty props and undo history.
+  await page.evaluate(async title => {
+    const workbenchPath = '/src/editor/main/Workbench.tsx'
+    const factoriesPath = '/src/platform/browser/content/factories.ts'
+    const catalogPath = '/src/platform/browser/content/starter-catalog.ts'
+    const { nativeWorkspace } = await import(workbenchPath) as typeof import('../src/editor/main/Workbench')
+    const { createStarterProject, prepareCanvasGround } = await import(factoriesPath) as typeof import('../src/platform/browser/content/factories')
+    const { items, withItems } = await import(catalogPath) as typeof import('../src/platform/browser/content/starter-catalog')
+    const lamp = items.find(item => item.selector.kind === 'prop' && item.name === '铜色桌灯')
+    if (!lamp) throw new Error('Required starter catalog lamp missing')
+    const blank = await createStarterProject({ title, widthMm: 18_000, heightMm: 12_000, preset: 'investigation' })
+    await nativeWorkspace.adoptNew(await withItems(await prepareCanvasGround(blank), [lamp.selector]))
+  }, title)
+  await settled(page)
 }
 async function connect(page: Page) {
   await openWorkspaceModule(page, 'AI')
   const panel = page.getByRole('region', { name: 'AI 对话面板', exact: true })
+  await openDetailsBySummary(panel, /^连接 AI 后端$/)
   await panel.getByLabel('AI 后端地址', { exact: true }).fill(backendUrl)
   await panel.getByLabel('AI 应用凭据', { exact: true }).fill(token)
-  await panel.getByRole('button', { name: '连接 AI 后端', exact: true }).click()
-  await expect(panel.getByRole('button', { name: '查询最近任务', exact: true })).toBeEnabled()
+  await panel.locator('.ai-connection form').getByRole('button', { name: '连接 AI 后端', exact: true }).click()
+  await expect(panel.getByText('已连接 · deterministic-authoring-test', { exact: true })).toBeVisible()
   return panel
 }
 async function beginDraft(page: Page, panel: Locator, prompt = '在明确范围放一盏铜色桌灯，透明度0.6，移动到5000,4000并旋转30度。') {
   const authoring = panel.getByRole('region', { name: 'AI 场景草稿', exact: true })
+  await openDetailsBySummary(authoring, /^新建草稿$/)
+  await openDetailsBySummary(authoring, /^精细风格与授权范围$/)
   await authoring.getByRole('checkbox', { name: '允许使用明确素材放置新物件', exact: true }).check()
   const floor = Object.keys((await state(page)).document.floors)[0]
   await authoring.getByLabel('AI 放置表面', { exact: true }).selectOption('floor:' + floor)
-  await authoring.getByText('授权本工程素材（0）', { exact: true }).click()
+  await openDetailsBySummary(authoring, /^授权本工程素材（0）$/)
   await authoring.getByRole('checkbox', { name: '铜色桌灯', exact: true }).check()
+  await expect(authoring.getByText('授权本工程素材（1）', { exact: true })).toBeVisible()
   await authoring.getByLabel('AI 草稿要求', { exact: true }).fill(prompt)
   await authoring.getByRole('checkbox', { name: '同意向自有后端发送上述完整元数据，并向模型发送授权的公开内容', exact: true }).check()
-  await authoring.getByRole('button', { name: '创建独立草稿任务', exact: true }).click()
+  await authoring.getByRole('button', { name: '创建场景草稿', exact: true }).click()
   return authoring
 }
 const draftReview = (page: Page) => page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true })
@@ -138,8 +151,9 @@ async function createDraft(page: Page, panel: Locator) {
 test('M2-2 authorized tools make an isolated draft, then protected one-transaction adoption survives undo/redo and native reopen', async ({ page }, info) => {
   test.setTimeout(90_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await createBlank(page, 'M2-2 真实浏览器草稿采用')
+  await createBlankWithLampDefinition(page, 'M2-2 真实浏览器草稿采用')
   const before = await state(page), initial = modelRequests, panel = await connect(page)
+  await openDetailsBySummary(panel, /^模型思考程度与工作流$/)
   await panel.getByLabel('AI 思考程度', { exact: true }).selectOption('max')
   const creation = page.waitForResponse(response => {
     const url = new URL(response.url())
@@ -166,7 +180,7 @@ test('M2-2 authorized tools make an isolated draft, then protected one-transacti
   let releaseClaim!: () => void
   const claimGate = new Promise<void>(resolve => { releaseClaim = resolve })
   await page.route(backendUrl + '/v1/tasks/*/draft/claim', async route => { await claimGate; await route.continue() })
-  await draftReview(page).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await draftReview(page).getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(draftReview(page).getByRole('status', { name: 'AI 草稿操作状态', exact: true })).toHaveText('正在保护当前工程并一次采用 AI 草稿…')
   releaseClaim()
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已采用', { timeout: 30_000 })
@@ -189,7 +203,7 @@ test('M2-2 authorized tools make an isolated draft, then protected one-transacti
 
 test('M2-2 lost adoption replies let the host recheck and adopt the same draft', async ({ page }) => {
   test.setTimeout(90_000)
-  await createBlank(page, '采用请求中断后恢复')
+  await createBlankWithLampDefinition(page, '采用请求中断后恢复')
   const before = await state(page), initial = modelRequests, panel = await connect(page)
   const authoring = await createDraft(page, panel)
   const claimRoute = backendUrl + '/v1/tasks/*/draft/claim'
@@ -207,15 +221,15 @@ test('M2-2 lost adoption replies let the host recheck and adopt the same draft',
     await route.abort('failed')
   }, { times: 1 })
   await draftReview(page).getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await draftReview(page).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await draftReview(page).getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect.poll(() => lostReleaseReply).toBe(true)
-  const recheck = authoring.getByRole('button', { name: '重新检查草稿', exact: true })
+  const recheck = authoring.getByRole('button', { name: '重放校验并审阅', exact: true })
   await expect(recheck).toBeEnabled()
   expect(await state(page)).toEqual(before)
   await recheck.click()
   await expect(draftReview(page).getByLabel('AI 草稿差异', { exact: true }).locator(':scope > li')).toHaveCount(1)
   await draftReview(page).getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await draftReview(page).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await draftReview(page).getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已采用', { timeout: 30_000 })
   await settled(page)
   expect((await state(page)).document.revision).toBe(1)
@@ -225,7 +239,7 @@ test('M2-2 lost adoption replies let the host recheck and adopt the same draft',
 
 test('M2-2 a missing adoption confirmation never holds a saved map or adopts a second time', async ({ page }) => {
   test.setTimeout(90_000)
-  await createBlank(page, '后端确认中断后继续编辑')
+  await createBlankWithLampDefinition(page, '后端确认中断后继续编辑')
   const initial = modelRequests, panel = await connect(page)
   const authoring = await createDraft(page, panel)
   const appliedRoute = backendUrl + '/v1/tasks/*/draft/applied'
@@ -234,11 +248,11 @@ test('M2-2 a missing adoption confirmation never holds a saved map or adopts a s
   await page.route(appliedRoute, async route => { await confirmationGate; await route.abort('failed') }, { times: 1 })
   const firstConfirmation = page.waitForRequest(appliedRoute)
   await draftReview(page).getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await draftReview(page).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await draftReview(page).getByRole('button', { name: '采用草稿', exact: true }).click()
   const first = await firstConfirmation
   expect(first.method()).toBe('POST')
   try {
-    await expect(page.locator('.asset-save')).toHaveText('本地已保存')
+    await expect(page.locator('.asset-save')).toHaveText('已保存')
     expect((await state(page)).document.revision).toBe(1)
     expect(Object.values((await state(page)).document.props)).toHaveLength(1)
     const undo = page.getByRole('button', { name: '撤销编辑', exact: true })
@@ -265,13 +279,15 @@ test('M2-2 a missing adoption confirmation never holds a saved map or adopts a s
 test('M2-2 a manual edit invalidates old task adoption while the isolated complete draft remains downloadable', async ({ page }) => {
   test.setTimeout(90_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await createBlank(page, 'M2-2 旧基线保留')
+  await createBlankWithLampDefinition(page, 'M2-2 旧基线保留')
   const initial = modelRequests, panel = await connect(page)
   await createDraft(page, panel)
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '新建用户图层', exact: true }).click()
-  await page.getByLabel('新图层名称', { exact: true }).fill('任务之后的人工图层')
-  await page.getByRole('button', { name: '创建图层', exact: true }).click(); await settled(page)
+  const scene = await openWorkspaceModule(page, '场景')
+  await scene.getByRole('button', { name: '新建用户图层', exact: true }).click()
+  await scene.getByLabel('新图层名称', { exact: true }).fill('任务之后的人工图层')
+  await scene.getByRole('button', { name: '创建图层', exact: true }).click()
+  await expectDirectEdit(page)
+  await settled(page)
   const manual = await state(page); expect(manual.document.revision).toBe(1)
   await openWorkspaceModule(page, 'AI')
   await expect(panel).toContainText('工程已有新修订')
@@ -280,11 +296,11 @@ test('M2-2 a manual edit invalidates old task adoption while the isolated comple
   const download = await downloaded; expect(download.suggestedFilename()).toBe('sceneweave-ai-draft.sceneweave')
   const filename = await download.path(); expect(filename).not.toBeNull()
   const archive = unzipSync(new Uint8Array(await readFile(filename!))), decode = new TextDecoder()
-  const manifest = JSON.parse(decode.decode(archive['manifest.json'])), scene = JSON.parse(decode.decode(archive['scene.json']))
+  const manifest = JSON.parse(decode.decode(archive['manifest.json'])), draft = JSON.parse(decode.decode(archive['scene.json']))
   expect(manifest).toMatchObject({ format: 'sceneweave-complete-project', schemaVersion: 1, packageMode: 'complete', revision: 0 })
-  expect(Object.keys(scene.props)).toHaveLength(1); expect(scene.revision).toBe(0)
+  expect(Object.keys(draft.props)).toHaveLength(1); expect(draft.revision).toBe(0)
   await draftReview(page).getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await draftReview(page).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await draftReview(page).getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(draftReview(page).getByRole('alert')).toContainText('已有修改')
   await settled(page)
   const afterReject = await state(page)
@@ -296,7 +312,7 @@ test('M2-2 a manual edit invalidates old task adoption while the isolated comple
 test('M2-2 explicit pause and supplementary resume preserve earlier draft steps and adopt all steps once', async ({ page }) => {
   test.setTimeout(90_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await createBlank(page, 'M2-2 暂停续批')
+  await createBlankWithLampDefinition(page, 'M2-2 暂停续批')
   const before = await state(page), initial = modelRequests, panel = await connect(page)
   const creation = page.waitForResponse(response => {
     const url = new URL(response.url())
@@ -333,7 +349,7 @@ test('M2-2 explicit pause and supplementary resume preserve earlier draft steps 
   expect(continued.snapshot.text).not.toContain('迟到模型结果'); expect(modelRequests - initial).toBe(6)
   expect(await state(page)).toEqual(before)
   await draftReview(page).getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await draftReview(page).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await draftReview(page).getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已采用', { timeout: 30_000 })
   await expect(authoring).toContainText('保护快照和保存已完成', { timeout: 30_000 }); await settled(page)
   const adopted = await state(page), [prop] = Object.values(adopted.document.props)
@@ -348,16 +364,18 @@ test('M2-2 explicit pause and supplementary resume preserve earlier draft steps 
 test('M2-2 ready tasks survive a page refresh and explicitly reattach to the exact local baseline without another model request', async ({ page }) => {
   test.setTimeout(90_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await createBlank(page, 'M2-2 刷新重绑')
+  await createBlankWithLampDefinition(page, 'M2-2 刷新重绑')
   const before = await state(page), initial = modelRequests
   let panel = await connect(page)
   await createDraft(page, panel); expect(modelRequests - initial).toBe(5)
   expect(await state(page)).toEqual(before)
   await page.reload()
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
-  const savedRow = page.getByTestId('workspace-home').locator('.home-project-row').filter({ has: page.getByRole('heading', { name: 'M2-2 刷新重绑', exact: true }) })
+  const savedRow = page.getByTestId('workspace-home').getByRole('region', { name: '最近地图', exact: true })
+    .getByRole('article').filter({ has: page.getByRole('heading', { name: 'M2-2 刷新重绑', exact: true }) })
   await savedRow.getByRole('button', { name: '打开', exact: true }).click(); await settled(page)
   panel = await connect(page)
+  await openDetailsBySummary(panel, /^历史任务$/)
   await panel.getByRole('button', { name: '查询最近任务', exact: true }).click()
   const recent = panel.getByLabel('当前工程 AI 最近任务', { exact: true })
   await expect(recent.locator(':scope > li')).toHaveCount(1)
@@ -365,16 +383,16 @@ test('M2-2 ready tasks survive a page refresh and explicitly reattach to the exa
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('草稿可审阅采用')
   const authoring = panel.getByRole('region', { name: 'AI 场景草稿', exact: true })
   await expect(authoring).toContainText('此任务尚未绑定当前本机基线')
-  await expect(draftReview(page).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true })).toHaveCount(0)
+  await expect(draftReview(page).getByRole('button', { name: '采用草稿', exact: true })).toHaveCount(0)
   const reopened = await state(page)
   expect(reopened.document).toEqual(before.document); expect(reopened.identity).toEqual(before.identity); expect(reopened.appearance).toEqual(before.appearance)
   expect(modelRequests - initial).toBe(5); expect(await snapshots(page)).toEqual([])
-  await authoring.getByRole('button', { name: '重新检查草稿', exact: true }).click()
+  await authoring.getByRole('button', { name: '重放校验并审阅', exact: true }).click()
   await expect(draftReview(page).getByLabel('AI 草稿差异', { exact: true }).locator(':scope > li')).toHaveCount(1)
   await expect(draftReview(page)).toContainText('本机重放及实际素材校验通过')
   expect(await state(page)).toEqual(reopened); expect(modelRequests - initial).toBe(5)
   await draftReview(page).getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await draftReview(page).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await draftReview(page).getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已采用', { timeout: 30_000 })
   await expect(authoring).toContainText('保护快照和保存已完成', { timeout: 30_000 }); await settled(page)
   expect((await state(page)).document.revision).toBe(1); expect(await snapshots(page)).toHaveLength(1)
@@ -390,7 +408,7 @@ test('M2-2 a paused nonempty draft can finish for review and adopt without anoth
       controls.push((request.postDataJSON() as { action: string }).action)
     }
   })
-  await createBlank(page, 'M2-2 暂停草稿直接审阅')
+  await createBlankWithLampDefinition(page, 'M2-2 暂停草稿直接审阅')
   const before = await state(page), initial = modelRequests, panel = await connect(page)
   const creation = page.waitForResponse(response => {
     const url = new URL(response.url())
@@ -424,7 +442,7 @@ test('M2-2 a paused nonempty draft can finish for review and adopt without anoth
   expect(store.read(created.id).authoring!.state.steps).toEqual([firstStep])
   expect(await state(page)).toEqual(before); expect(await snapshots(page)).toEqual([])
   await draftReview(page).getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await draftReview(page).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await draftReview(page).getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已采用', { timeout: 30_000 })
   await expect(authoring).toContainText('保护快照和保存已完成', { timeout: 30_000 }); await settled(page)
   const adopted = await state(page), [prop] = Object.values(adopted.document.props)

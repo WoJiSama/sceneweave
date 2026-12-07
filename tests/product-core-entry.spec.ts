@@ -19,7 +19,9 @@ test('D1 首页生成地图打开现有生成面板', async ({ page }, info) => 
   await page.goto('./#home')
   const home = page.getByTestId('workspace-home')
   const generate = home.getByRole('button', { name: '生成地图', exact: true })
-  await expect(home.getByRole('region', { name: '当前编辑会话', exact: true })).toHaveCount(0)
+  const start = home.getByRole('group', { name: '开始画地图', exact: true })
+  await expect(start.getByRole('button', { name: '新建地图', exact: true })).toBeInViewport({ ratio: 1 })
+  await expect(start.getByRole('button', { name: '继续编辑', exact: true })).toHaveCount(0)
   await expect(generate).toBeInViewport({ ratio: 1 })
   await info.attach('首页空会话-390.png', { body: await page.screenshot(), contentType: 'image/png' })
 
@@ -29,7 +31,7 @@ test('D1 首页生成地图打开现有生成面板', async ({ page }, info) => 
   await expect(generation.getByRole('group', { name: '生成场景类型', exact: true })).toBeVisible()
 })
 
-test('D1 当前编辑会话卡继续同一会话并保留修订、快照名称输入和选区', async ({ page }, info) => {
+test('D1 首页继续编辑保留同一会话的修订、快照名称输入和选区', async ({ page }, info) => {
   test.setTimeout(90_000)
   const title = 'D1 首屏续编夹具'
   await createKeyboardProject(page, title)
@@ -49,9 +51,9 @@ test('D1 当前编辑会话卡继续同一会话并保留修订、快照名称�
 
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
   await expect(page).toHaveURL(/#home$/)
-  const current = page.getByTestId('workspace-home').getByRole('region', { name: '当前编辑会话', exact: true })
-  await expect(current.getByRole('heading', { name: title, exact: true })).toBeVisible()
-  const resume = current.getByRole('button', { name: '继续编辑', exact: true })
+  const home = page.getByTestId('workspace-home')
+  await expect(home.locator('.home-current-status')).toHaveText(`当前地图 ${title} · 已保存`)
+  const resume = home.getByRole('group', { name: '开始画地图', exact: true }).getByRole('button', { name: '继续编辑', exact: true })
   await expect(resume).toBeInViewport({ ratio: 1 })
   await info.attach('首页当前会话-1512.png', { body: await page.screenshot(), contentType: 'image/png' })
 

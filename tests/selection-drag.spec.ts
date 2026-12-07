@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, placeKeyboardLamp } from './keyboard-ux-helpers'
 import { closeWorkspaceDrawers, openSamples, openSceneObjects } from './workspace-navigation-helpers'
+import { expectDirectEdit } from './workspace-ux-helpers'
 
 async function sample(page: Page) {
   await createKeyboardProject(page, '真实选择拖动')
@@ -30,17 +31,17 @@ async function begin(page: Page, point: { x: number; y: number }, bounds: { x: n
   await page.mouse.move(a.x, a.y); await page.mouse.down(); await page.mouse.move(b.x, b.y, { steps: 8 })
   return { a, b, box }
 }
-async function adopt(page: Page) {
-  await page.getByRole('button', { name: '采用批量修改', exact: true }).click()
+async function applied(page: Page) {
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 }
 async function noCandidate(page: Page) {
   await expect(page.getByTestId('selection-drag-preview')).toHaveCount(0)
   await expect(page.getByTestId('selection-drag-status')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: '采用批量修改', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('region', { name: '候选审阅', exact: true, includeHidden: true })).toHaveCount(0)
 }
 
-test('real prefab drag is transient, cancelable and adopted as one complete undoable move', async ({ page }, info) => {
+test('real prefab drag is transient, cancelable and applies as one complete undoable move', async ({ page }, info) => {
   test.setTimeout(120_000)
   await sample(page)
   const original = await keyboardProjectBackup(page, info.outputPath('original.sceneweave'))
@@ -63,12 +64,8 @@ test('real prefab drag is transient, cancelable and adopted as one complete undo
   const repeated = await begin(page, point, bounds, 400)
   await expect(page.getByTestId('selection-drag-preview')).toBeVisible()
   expect(await page.getByLabel('材质场景主持人预览', { exact: true }).boundingBox()).toEqual(repeated.box)
-  await page.mouse.up()
-  await expect(page.getByRole('button', { name: '采用批量修改', exact: true })).toBeVisible()
   await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', String(original.document.revision))
-  await page.getByRole('button', { name: '取消批量预览', exact: true }).click(); await keyboardWorkspaceSaved(page)
-  expect((await keyboardProjectBackup(page, info.outputPath('cancel.sceneweave'))).hashes).toEqual(original.hashes)
-  await begin(page, point, bounds, 400); await page.mouse.up(); await adopt(page)
+  await page.mouse.up(); await applied(page)
   const moved = await keyboardProjectBackup(page, info.outputPath('moved.sceneweave'))
   expect(moved.document.revision).toBe(original.document.revision + 1)
   expect(moved.document.prefabInstances[id].anchorMm).toEqual({ x: group.anchorMm.x + 400, y: group.anchorMm.y })
@@ -76,12 +73,13 @@ test('real prefab drag is transient, cancelable and adopted as one complete undo
   for (const [key, prop] of Object.entries(original.document.props)) if (!members.includes(key)) expect(moved.document.props[key]).toEqual(prop)
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   const undone = await keyboardProjectBackup(page, info.outputPath('undone.sceneweave'))
-  expect(undone.document.props).toEqual(original.document.props); expect(undone.document.prefabInstances).toEqual(original.document.prefabInstances)
+  expect(undone.document).toEqual({ ...original.document, revision: original.document.revision + 2, updatedAt: undone.document.updatedAt })
   await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
-  expect((await keyboardProjectBackup(page, info.outputPath('redone.sceneweave'))).document.props).toEqual(moved.document.props)
+  const redone = await keyboardProjectBackup(page, info.outputPath('redone.sceneweave'))
+  expect(redone.document).toEqual({ ...moved.document, revision: original.document.revision + 3, updatedAt: redone.document.updatedAt })
   await page.getByRole('button', { name: '回到首页', exact: true }).click(); await page.reload()
   await page.locator(`[data-project-key="native:${original.document.sceneId}"]`).getByRole('button', { name: '打开', exact: true }).click(); await keyboardWorkspaceSaved(page)
-  expect((await keyboardProjectBackup(page, info.outputPath('cold.sceneweave'))).document.props).toEqual(moved.document.props)
+  expect((await keyboardProjectBackup(page, info.outputPath('cold.sceneweave'))).hashes).toEqual(redone.hashes)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
 })
 
@@ -109,8 +107,9 @@ test('unselected prop drag preserves clicks and interruption, lock and canvas bo
   // An unselected object can start a move; a blank click retains its selection semantics.
   await begin(page, { x: bounds.x + 1000, y: bounds.y + 1000 }, bounds, 0); await page.mouse.up()
   await expect(page.getByRole('group', { name: '地图视口', exact: true })).toHaveAttribute('data-selected-ids', '[]')
-  await begin(page, prop.positionMm, bounds, 600); await page.mouse.up(); await adopt(page)
+  await begin(page, prop.positionMm, bounds, 600); await page.mouse.up(); await applied(page)
   const moved = await keyboardProjectBackup(page, info.outputPath('moved.sceneweave'))
+  expect(moved.document.revision).toBe(original.document.revision + 1)
   expect(moved.document.props[prop.id]).toEqual({ ...prop, positionMm: { x: prop.positionMm.x + 600, y: prop.positionMm.y } })
   await select(page, prop.id, '物件与装饰')
   await page.getByRole('button', { name: '锁定物件编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)

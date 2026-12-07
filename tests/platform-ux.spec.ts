@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page, type TestInfo } from '@playwrigh
 import { closeWorkspaceDrawers, openBuildingTask } from './workspace-navigation-helpers'
 import { writeFile } from 'node:fs/promises'
 import { clickKeyboardWorldPoint, createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
-import { reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, reloadSaved } from './workspace-ux-helpers'
 
 type FocusFact = { step: string; key?: string; tag?: string; name?: string | null; outline?: string }
 
@@ -42,12 +42,10 @@ async function expandChanges(review: Locator, page: Page, focus: FocusFact[]): P
   expect(scroll.content).toBeGreaterThan(scroll.visible)
 }
 
-test('production browser main journey preserves text input, rectangle review, one undo and cold-read backup', async ({ page, browser, browserName }, info) => {
+test('production browser main journey preserves text input, direct rectangle editing, one undo and cold-read backup', async ({ page, browser, browserName }, info) => {
   test.setTimeout(180000)
   await page.setViewportSize({ width: 1512, height: 982 })
   const errors: string[] = [], focus: FocusFact[] = []
-  // Default macOS WebKit uses Option+Tab to include native buttons in sequential navigation.
-  const buttonTab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab'
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, `跨浏览器主流程 ${browserName}`)
   const original = await keyboardProjectBackup(page, info.outputPath('platform-before.sceneweave'))
@@ -99,44 +97,25 @@ test('production browser main journey preserves text input, rectangle review, on
     await expect(page.getByLabel('地图缩放比例', { exact: true })).toHaveText('100%')
     await expect(page.getByLabel('材质场景主持人预览', { exact: true })).toBeInViewport({ ratio: 1 })
     for (const point of [{ x: 1000, y: 1000 }, { x: 5000, y: 4000 }]) await clickKeyboardWorldPoint(page, point, original.document.exportBoundsMm)
-    await viewport.focus()
-    await keyboardFact(page, focus, 'Enter', 'finish two corners into review')
-    await expect(review).toContainText('新建新房间')
-    await keyboardWorkspaceSaved(page)
+    await expect(page.getByRole('button', { name: '完成房间', exact: true })).toBeEnabled()
     await expect(revision).toHaveAttribute('data-revision', String(original.document.revision))
   }
 
   await drawRoom()
-  const adopt = review.getByRole('button', { name: '采用结构修改', exact: true })
-  const cancel = review.getByRole('button', { name: '取消结构预览', exact: true })
-  await expect(adopt).toBeDisabled()
   await viewport.focus()
-  await keyboardFact(page, focus, 'Enter', 'Enter never adopts existing candidate')
-  await expect(adopt).toBeDisabled()
-  await expandChanges(review, page, focus)
-  await cancel.scrollIntoViewIfNeeded()
-  await expect(cancel).toBeInViewport({ ratio: 1 })
-  await page.screenshot({ path: info.outputPath('platform-candidate.png') })
-  const candidateSemantics = await review.ariaSnapshot()
-  await cancel.focus()
-  await keyboardFact(page, focus, 'Enter', 'cancel room candidate')
+  await keyboardFact(page, focus, 'Escape', 'cancel rectangle drawing')
+  await expect(page.getByRole('status', { name: '房间绘制提示', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: '取消建筑草稿', exact: true }).press('Enter')
   await expect(review).toHaveCount(0)
   await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('platform-cancelled.sceneweave'))).hashes).toEqual(original.hashes)
 
   await drawRoom()
-  const confirm = review.getByLabel('确认完整影响范围', { exact: true })
-  await confirm.focus()
-  await keyboardFact(page, focus, 'Space', 'confirm complete room scope')
-  await expect(adopt).toBeEnabled()
-  await keyboardFact(page, focus, buttonTab, 'reach candidate cancel')
-  await expect(cancel).toBeFocused()
-  await keyboardFact(page, focus, buttonTab, 'reach candidate adopt')
-  await expect(adopt).toBeFocused()
-  await expect(adopt).toBeInViewport({ ratio: 1 })
-  await keyboardFact(page, focus, 'Enter', 'adopt room as one edit')
-  await expect(review).toHaveCount(0)
+  await viewport.focus()
+  await keyboardFact(page, focus, 'Enter', 'finish the rectangle as one edit')
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
+  await page.screenshot({ path: info.outputPath('platform-room.png') })
   const adopted = await keyboardProjectBackup(page, info.outputPath('platform-adopted.sceneweave'))
   expect(adopted.document.revision).toBe(original.document.revision + 1)
   expect(Object.keys(adopted.document.rooms)).toHaveLength(1)
@@ -161,7 +140,7 @@ test('production browser main journey preserves text input, rectangle review, on
   expect(reloaded.appearance).toEqual(undone.appearance)
   const dimensions = await pageDimensions(page)
   expect(errors).toEqual([])
-  await savePlatformFacts(info, 'platform-main-facts', { browserName, browserVersion: browser.version(), dimensions, focus, helpSemantics, menuSemantics, candidateSemantics, revisions: [original.document.revision, adopted.document.revision, undone.document.revision, reloaded.document.revision], errors, excluded: ['native operating-system IME', 'native screen-reader speech', 'system clipboard across engines', 'browser zoom'] })
+  await savePlatformFacts(info, 'platform-main-facts', { browserName, browserVersion: browser.version(), dimensions, focus, helpSemantics, menuSemantics, revisions: [original.document.revision, adopted.document.revision, undone.document.revision, reloaded.document.revision], errors, excluded: ['native operating-system IME', 'native screen-reader speech', 'system clipboard across engines', 'browser zoom'] })
 })
 
 test('production reduced viewports preserve error semantics, keyboard drawers and expanded review controls', async ({ page, browser, browserName }, info) => {
@@ -171,10 +150,13 @@ test('production reduced viewports preserve error semantics, keyboard drawers an
   const buttonBackTab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Shift+Tab' : 'Shift+Tab'
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, `重排与可访问语义 ${browserName}`)
+  const room = await openBuildingTask(page)
+  await room.getByRole('button', { name: '创建房间', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const original = await keyboardProjectBackup(page, info.outputPath('platform-reflow-before.sceneweave'))
   const review = page.getByRole('region', { name: '候选审阅', exact: true })
   const revision = page.locator('.workspace-unified')
-  const viewport = page.getByRole('group', { name: '地图视口', exact: true })
 
   // These are CSS viewport/reflow checks, not a claim of real 200% browser zoom or screen-reader testing.
   for (const size of [{ width: 768, height: 500 }, { width: 390, height: 844 }]) {
@@ -226,27 +208,24 @@ test('production reduced viewports preserve error semantics, keyboard drawers an
     await keyboardFact(page, focus, 'Escape', `close ${size.width}px help`)
     await expect(help).toBeFocused()
 
-    await page.getByRole('button', { name: '工具：画房间', exact: true }).click()
-    await expect(page.getByRole('status', { name: '房间绘制提示', exact: true })).toBeVisible()
-    await expect(inspector).toHaveAttribute('data-open', 'false')
-    await expect(page.getByTestId('workspace-resources')).toHaveAttribute('data-open', 'false')
-    await closePlatformDrawers(page)
+    const mask = await openBuildingTask(page, '固定玩家遮罩')
+    await mask.getByRole('button', { name: '预览并添加秘密遮罩', exact: true }).press('Enter')
+    await expect(review).toContainText('新增固定玩家遮罩')
     await keyboardWorkspaceSaved(page)
-    await page.getByRole('button', { name: '适应全图', exact: true }).click()
-    await expect(page.getByLabel('地图缩放比例', { exact: true })).toHaveText('100%')
-    await expect(page.getByLabel('材质场景主持人预览', { exact: true })).toBeInViewport({ ratio: 1 })
-    for (const point of [{ x: 1000, y: 1000 }, { x: 5000, y: 4000 }]) await clickKeyboardWorldPoint(page, point, original.document.exportBoundsMm)
-    await viewport.focus()
-    await keyboardFact(page, focus, 'Enter', `finish ${size.width}px room into review`)
-    await expect(review).toContainText('新建新房间')
-    await keyboardWorkspaceSaved(page)
+    const comparison = review.getByRole('region', { name: '玩家与主持人对照预览', exact: true })
+    await expect(comparison.getByRole('img', { name: '候选主持人地图', exact: true })).toBeVisible({ timeout: 60_000 })
+    await expect(comparison.getByRole('img', { name: '候选玩家地图', exact: true })).toBeVisible({ timeout: 60_000 })
     await expandChanges(review, page, focus)
-    const confirm = review.getByLabel('确认完整影响范围', { exact: true })
+    const confirm = review.getByLabel('确认遮罩对公开内容的影响', { exact: true })
     const cancel = review.getByRole('button', { name: '取消结构预览', exact: true })
-    const adopt = review.getByRole('button', { name: '采用结构修改', exact: true })
+    const adopt = review.getByRole('button', { name: '应用修改', exact: true })
+    await expect(adopt).toBeDisabled()
+    await expect(confirm).toBeEnabled()
     await confirm.focus()
-    await keyboardFact(page, focus, 'Space', `confirm ${size.width}px room scope`)
+    await keyboardFact(page, focus, 'Space', `confirm ${size.width}px mask impact`)
     await expect(adopt).toBeEnabled()
+    await keyboardFact(page, focus, buttonTab, `reach ${size.width}px mask adjustment`)
+    await expect(review.getByRole('button', { name: '返回调整秘密设置', exact: true })).toBeFocused()
     await keyboardFact(page, focus, buttonTab, `reach ${size.width}px candidate cancel`)
     await expect(cancel).toBeFocused()
     await keyboardFact(page, focus, buttonTab, `reach ${size.width}px candidate adopt`)
@@ -258,7 +237,7 @@ test('production reduced viewports preserve error semantics, keyboard drawers an
     const dimensions = await pageDimensions(page)
     const candidateSemantics = await review.ariaSnapshot()
     await page.screenshot({ path: info.outputPath(`platform-review-${size.width}.png`) })
-    await keyboardFact(page, focus, 'Enter', `cancel ${size.width}px room`)
+    await keyboardFact(page, focus, 'Enter', `cancel ${size.width}px mask`)
     await expect(review).toHaveCount(0)
     await keyboardWorkspaceSaved(page)
     await expect(revision).toHaveAttribute('data-revision', String(original.document.revision))

@@ -1,4 +1,6 @@
 import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
+import { createKeyboardProject } from './keyboard-ux-helpers'
 import { visualBase } from '../src/shared/visual/base.js'
 import { expect, test, type Page } from '@playwright/test'
 import { serve } from '@hono/node-server'
@@ -58,7 +60,7 @@ test.afterAll(async () => {
 })
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 40_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 40_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 40_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 40_000 })
 }
 async function current(page: Page) {
@@ -76,26 +78,25 @@ test('a visual-only AI grant submits the complete brief, streams its plan and ad
     const url = new URL(request.url())
     if (url.origin === backendUrl && url.pathname === '/v1/tasks' && request.method() === 'POST') creates.push(request.postDataJSON() as CreateTaskRequest)
   })
-  await page.goto('/#home'); await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('只授权视觉的AI任务')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await expect(dialog).toHaveCount(0); await saved(page)
+  await createKeyboardProject(page, '只授权视觉的AI任务')
   const before = await current(page)
   await openWorkspaceModule(page, 'AI')
   const panel = page.getByRole('region', { name: 'AI 对话面板', exact: true }), authoring = page.getByRole('region', { name: 'AI 场景草稿', exact: true })
   const review = page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true })
+  await openDetailsBySummary(panel, /^连接 AI 后端$/)
   await panel.getByLabel('AI 后端地址', { exact: true }).fill(backendUrl); await panel.getByLabel('AI 应用凭据', { exact: true }).fill(token)
-  await panel.getByRole('button', { name: '连接 AI 后端', exact: true }).click()
-  await expect(panel.getByRole('button', { name: '查询最近任务', exact: true })).toBeEnabled()
+  await panel.locator('.ai-connection form').getByRole('button', { name: '连接 AI 后端', exact: true }).click()
+  await expect(panel.getByText('已连接 · visual-browser-deterministic', { exact: true })).toBeVisible()
+  await openDetailsBySummary(authoring, /^新建草稿$/)
+  await openDetailsBySummary(authoring, /^精细风格与授权范围$/)
   await authoring.getByRole('checkbox', { name: '移动 / 旋转', exact: true }).uncheck(); await authoring.getByRole('checkbox', { name: '透明度', exact: true }).uncheck()
   await authoring.getByLabel('AI 草稿要求', { exact: true }).fill('仅按清单新建点光和局部雾；所有其他场景内容保持。')
   await authoring.getByRole('checkbox', { name: '同意向自有后端发送上述完整元数据，并向模型发送授权的公开内容', exact: true }).check()
-  await authoring.getByText('制作清单与统一风格', { exact: true }).click()
   await authoring.getByLabel('AI 场景类型', { exact: true }).selectOption('custom'); await authoring.getByLabel('AI 制作清单', { exact: true }).fill(requirements.join('\n'))
   await authoring.getByRole('checkbox', { name: '使用明确风格参数', exact: true }).check()
   await authoring.getByLabel('AI 风格配色', { exact: true }).fill(style.palette.join(', '))
   for (const [label, value] of [['AI 线条毫米', style.lineWeightMm], ['AI 纹理毫米', style.textureScaleMm], ['AI 细节密度', style.detailDensity], ['AI 光照方向', style.lightDirectionDeg]] as const) await authoring.getByLabel(label, { exact: true }).fill(String(value))
-  await authoring.getByText('可核对目标', { exact: true }).click()
+  await openDetailsBySummary(authoring, /^可核对目标$/)
   const checks = authoring.getByRole('group', { name: 'AI 可核对目标', exact: true })
   await checks.getByRole('button', { name: '添加活动区净空', exact: true }).click()
   await checks.getByLabel('活动区宽（毫米）', { exact: true }).fill('4000')
@@ -104,7 +105,7 @@ test('a visual-only AI grant submits the complete brief, streams its plan and ad
   await checks.getByRole('button', { name: '添加高差与连接', exact: true }).click()
   await checks.getByRole('group', { name: '核对目标 2', exact: true }).getByRole('button', { name: '移除此目标', exact: true }).click()
   await expect(checks.getByRole('group', { name: /^核对目标/ })).toHaveCount(1)
-  const start = authoring.getByRole('button', { name: '创建独立草稿任务', exact: true })
+  const start = authoring.getByRole('button', { name: '创建场景草稿', exact: true })
   await expect(start).toBeDisabled()
   await authoring.getByLabel('AI 视觉场景创作', { exact: true }).check()
   await expect(authoring.getByLabel('AI 完整场景创作', { exact: true })).not.toBeChecked()
@@ -143,7 +144,7 @@ test('a visual-only AI grant submits the complete brief, streams its plan and ad
   expect(stored.snapshot.tools.every(value => value.success)).toBe(true); expect(requests).toBe(4)
   expect(stored.authoring!.state.steps).toHaveLength(1); expect(stored.authoring!.state.steps[0].operations.map(value => value.kind)).toEqual(['visualLight', 'visualFog'])
   await review.getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await review.getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await review.getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已采用', { timeout: 40_000 }); await expect(authoring).toContainText('保护快照和保存已完成', { timeout: 40_000 }); await saved(page)
   const adopted = await current(page)
   expect(adopted.revision).toBe(before.revision + 1); expect(visualBase(adopted.document)!.lights[lightId]).toMatchObject({ color: '#EAC582', intensity: .65, visibility: 'public' })

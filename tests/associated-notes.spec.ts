@@ -3,6 +3,7 @@ import { createServer } from 'vite'
 import { writeFile } from 'node:fs/promises'
 import { keyboardProjectBackup, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
 import { openSceneObjects } from './workspace-navigation-helpers'
+import { expectDirectEdit } from './workspace-ux-helpers'
 
 async function select(page: Page, id: string) {
   const list = await openSceneObjects(page)
@@ -80,7 +81,7 @@ test('associated notes remain read-only under locks, follow anchors, guard draft
   await page.getByLabel('门通行锁', { exact: true }).uncheck()
   await page.getByRole('button', { name: '预览门窗修改', exact: true }).click()
   const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(page.locator('.asset-notice')).toContainText('已锁定')
+  await expect(page.locator('.asset-notice[role="alert"]')).toContainText('已锁定')
   await expect(review).toHaveCount(0)
   await page.getByRole('button', { name: '取消建筑属性草稿', exact: true }).click()
   expect((await keyboardProjectBackup(page, info.outputPath('locked-rejected.sceneweave'))).hashes).toEqual(initial.hashes)
@@ -94,9 +95,7 @@ test('associated notes remain read-only under locks, follow anchors, guard draft
   await page.getByLabel('门窗状态', { exact: true }).selectOption('open')
   await page.getByLabel('门通行锁', { exact: true }).uncheck()
   await page.getByRole('button', { name: '预览门窗修改', exact: true }).click()
-  await expect(review).toBeVisible()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用结构修改', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   await select(page, 'archive-door')
   await expect(status).toHaveText('当前已采用门状态：开启 · 未锁 · 普通门')
@@ -114,9 +113,8 @@ test('associated notes remain read-only under locks, follow anchors, guard draft
   await page.getByLabel('编辑注记内容', { exact: true }).fill(text)
   await expect(reader.locator('.associated-note-text')).toHaveText('独立物件上的旧信。')
   await page.getByRole('button', { name: '预览注记修改', exact: true }).click()
-  await expect(review).toBeVisible()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用结构修改', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   await select(page, 'item')
   await expect(reader.locator('.associated-note-text')).toHaveText(text)
   expect(await page.evaluate(() => 'secret' in window)).toBe(false)

@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
-import { createKeyboardProject, keyboardWorkspaceSaved, placeKeyboardLamp } from './keyboard-ux-helpers'
-import { openSamples, openWorkspaceModule, type WorkspaceModule } from './workspace-navigation-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, placeKeyboardLamp } from './keyboard-ux-helpers'
+import { openBuildingTask, openSamples, openWorkspaceModule, type WorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit } from './workspace-ux-helpers'
 
 const modules: WorkspaceModule[] = ['场景', '生成', '地形', '建筑', '素材与布景', '氛围', 'AI', '历史']
 const resources = (page: Page) => page.getByTestId('workspace-resources')
@@ -73,12 +74,15 @@ test('IA desktop exposes eight direct modules and keeps selection while inspecti
 
   await openWorkspaceModule(page, '素材')
   const search = resources(page).getByLabel('搜索组件素材', { exact: true })
+  await resources(page).getByLabel('素材来源', { exact: true }).selectOption('starter')
   await search.fill('铜色桌灯')
   const shortcuts = resources(page).getByRole('group', { name: '素材区快捷入口', exact: true })
   for (const name of ['素材专题', '布景与模板']) {
     await shortcuts.getByRole('button', { name, exact: true }).click()
-    const section = resources(page).getByRole('region', { name, exact: true })
-    await expect(section.getByRole('heading', { name, exact: true })).toBeFocused()
+    const summary = resources(page).locator('details.workspace-library-section > summary').filter({ hasText: new RegExp(`^${name}$`) })
+    const section = summary.locator('..')
+    await expect(summary).toBeFocused()
+    await expect(section).toHaveAttribute('open', '')
     await section.getByRole('button', { name: '返回搜索', exact: true }).click()
     await expect(search).toBeFocused()
     await expect(search).toHaveValue('铜色桌灯')
@@ -112,7 +116,7 @@ test('IA desktop exposes eight direct modules and keeps selection while inspecti
   expect(await revision(page)).toBe(before)
 })
 
-test('IA room draft survives browsing and its candidate is reviewed only in the right pane', async ({ page }) => {
+test('IA room draft survives browsing and mask review stays in the right pane', async ({ page }) => {
   test.setTimeout(120000)
   await createKeyboardProject(page, '信息架构 · 草稿与候选')
   const before = await revision(page)
@@ -122,28 +126,38 @@ test('IA room draft survives browsing and its candidate is reviewed only in the 
   await expect(resources(page).getByLabel('房间名称', { exact: true })).toHaveCount(0)
   for (const module of ['素材', '地形', '场景'] as const) {
     await openWorkspaceModule(page, module)
+    await page.getByRole('button', { name: '返回当前工具与草稿', exact: true }).click()
     await expect(roomName).toHaveValue('跨模块保留的房间')
   }
   expect(await revision(page)).toBe(before)
-  await inspector(page).getByRole('button', { name: '预览新房间', exact: true }).click()
+  await inspector(page).getByRole('button', { name: '创建房间', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
+  const roomRevision = String(Number(before) + 1)
+  await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-revision', roomRevision)
+  const mask = await openBuildingTask(page, '固定玩家遮罩')
+  await mask.getByRole('button', { name: '预览并添加秘密遮罩', exact: true }).click()
   await expect(candidate(page)).toBeVisible({ timeout: 30000 })
   await expect(resources(page).getByRole('region', { name: '候选审阅', exact: true })).toHaveCount(0)
-  await expect(page.locator('.workspace-canvas').getByRole('button', { name: '采用结构修改', exact: true })).toHaveCount(0)
-  await expect(candidate(page).getByRole('button', { name: '采用结构修改', exact: true })).toBeDisabled()
-  await candidate(page).getByLabel('确认完整影响范围', { exact: true }).check()
+  await expect(page.locator('.workspace-canvas').getByRole('button', { name: '应用修改', exact: true })).toHaveCount(0)
+  const apply = candidate(page).getByRole('button', { name: '应用修改', exact: true })
+  const confirm = candidate(page).getByLabel('确认遮罩对公开内容的影响', { exact: true })
+  await expect(apply).toBeDisabled()
+  await confirm.check()
   await openWorkspaceModule(page, '素材')
+  await resources(page).getByLabel('素材来源', { exact: true }).selectOption('starter')
   await resources(page).getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
   await resources(page).getByRole('button', { name: '查看素材 铜色桌灯', exact: true }).click()
   await expect(candidate(page)).toBeHidden()
   await inspector(page).getByRole('button', { name: '返回候选审阅', exact: true }).click()
-  await expect(candidate(page).getByLabel('确认完整影响范围', { exact: true })).toBeChecked()
-  await expect(candidate(page).getByRole('button', { name: '采用结构修改', exact: true })).toBeEnabled()
+  await expect(confirm).toBeChecked()
+  await expect(apply).toBeEnabled()
   await candidate(page).getByRole('button', { name: '取消结构预览', exact: true }).click()
   await expect(candidate(page)).toHaveCount(0)
-  expect(await revision(page)).toBe(before)
+  expect(await revision(page)).toBe(roomRevision)
 })
 
-test('IA inspecting a layer preserves drawing layer and canvas selection until the explicit drawing action', async ({ page }) => {
+test('IA inspecting a layer preserves drawing layer and canvas selection until the explicit drawing action', async ({ page }, info) => {
   test.setTimeout(150000)
   await createKeyboardProject(page, '信息架构 · 图层范围')
   await placeKeyboardLamp(page)
@@ -168,7 +182,14 @@ test('IA inspecting a layer preserves drawing layer and canvas selection until t
   await expect(selectedCount(page)).toBeVisible()
   expect(await revision(page)).toBe(before)
   await openRoomParameters(page)
-  await expect(inspector(page).getByText('目标图层 · 只查看的图层。尺寸用米，墙厚用厘米；预览后确认采用。', { exact: true })).toBeVisible()
+  await inspector(page).getByRole('button', { name: '创建房间', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
+  const { document } = await keyboardProjectBackup(page, info.outputPath('drawing-layer.sceneweave'))
+  expect(document.revision).toBe(Number(before) + 1)
+  const roomIds = Object.keys(document.rooms)
+  expect(roomIds).toHaveLength(1)
+  expect(document.entityLayers[roomIds[0]]).toBe(newLayerId)
 })
 
 for (const width of [900, 390]) test(`IA narrow ${width} keeps one drawer and preserves a tool draft across module browsing`, async ({ page }, info) => {
@@ -219,13 +240,14 @@ test('IA independent filter region keeps its explicit boundary when fog draft ch
   const tools = resources(page).getByRole('navigation', { name: '视觉工具', exact: true })
   await tools.getByRole('button', { name: '滤镜', exact: true }).click()
   await inspector(page).getByLabel('视觉滤镜范围', { exact: true }).selectOption('entities')
-  await expect(inspector(page).getByRole('button', { name: '预览滤镜', exact: true })).toBeDisabled()
+  const apply = inspector(page).getByRole('button', { name: '应用滤镜', exact: true })
+  await expect(apply).toBeDisabled()
   await inspector(page).getByLabel('视觉滤镜范围', { exact: true }).selectOption('region')
-  await expect(inspector(page).getByRole('button', { name: '预览滤镜', exact: true })).toBeDisabled()
+  await expect(apply).toBeDisabled()
   await inspector(page).getByLabel('视觉滤镜区域来源', { exact: true }).selectOption({ label: '使用当前出图范围' })
   await inspector(page).locator('summary').filter({ hasText: /^滤镜区域轮廓坐标$/ }).click()
   await inspector(page).getByLabel('视觉滤镜点1x', { exact: true }).fill('100')
-  await expect(inspector(page).getByRole('button', { name: '预览滤镜', exact: true })).toBeEnabled()
+  await expect(apply).toBeEnabled()
   await tools.getByRole('button', { name: '雾', exact: true }).click()
   await inspector(page).locator('summary').filter({ hasText: /^雾区轮廓坐标$/ }).click()
   await inspector(page).getByLabel('视觉雾点1x', { exact: true }).fill('200')

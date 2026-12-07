@@ -7,6 +7,7 @@ import { archiveUrl, featuredSampleIds, showcaseManifest, type MountedWorkspace 
 const manifestSampleIds = ['investigation', 'modern', 'fantasy', 'ruins', 'wilderness', 'coast', 'island', 'volcano', 'cyberpunk'] as const
 const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
 const home = (page: Page) => page.getByTestId('workspace-home')
+const otherSampleIds = manifestSampleIds.filter(id => !featuredSampleIds.some(featured => featured === id))
 
 async function storedProjects(page: Page) {
   return page.evaluate(async () => {
@@ -27,7 +28,7 @@ async function waitForImage(image: ReturnType<Page['locator']>, width: number, h
 
 async function settled(page: Page) {
   await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-native-format', 'sceneweave-complete-project@1')
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30_000 })
 }
 
@@ -60,8 +61,7 @@ test('all delivered sample archives and native images match the manifest', async
 test('unfeatured samples still prepare independent editable copies without saving to the workspace', async ({ page }) => {
   test.setTimeout(120_000)
   await page.goto('/#home')
-  const featured = new Set<string>(featuredSampleIds)
-  for (const id of manifestSampleIds.filter(id => !featured.has(id))) {
+  for (const id of otherSampleIds) {
     const source = unzipSync(await readFile(archiveUrl(id)), { filter: file => file.name === 'identity.json' })
     const original = JSON.parse(new TextDecoder().decode(source['identity.json']))
     const copy = await page.evaluate(async sample => {
@@ -89,10 +89,20 @@ test('home shows the four featured scenes, writes nothing on browse or cancel, a
   await expect(page).toHaveURL(/#home$/)
   await expect(home(page).getByRole('button', { name: /查找旧工程|保全并转换|导入保全索引|转换旧个人素材库/ })).toHaveCount(0)
   await expect(page.getByTestId('preservation-files')).toHaveCount(0)
-  await expect(home(page).getByRole('status').filter({ hasText: '共 0 个工程' })).toBeVisible()
+  await expect(home(page).getByRole('region', { name: '最近地图', exact: true }))
+    .toContainText('还没有保存过的地图，从上方新建或打开一张样板试试吧')
   const initialProjects = await storedProjects(page)
   expect(initialProjects).toEqual([])
-  await expect(home(page).locator('article[data-sample] h3')).toHaveText(featuredSampleIds.map(id => showcaseManifest.entries[id].name))
+  const headings = home(page).locator('article[data-sample] h3')
+  const featuredNames = featuredSampleIds.map(id => showcaseManifest.entries[id].name)
+  await expect(headings).toHaveText(featuredNames)
+  const more = home(page).getByRole('button', { name: '查看更多题材样板（共 5 套）', exact: true })
+  await expect(more).toHaveAttribute('aria-expanded', 'false')
+  await more.click()
+  await expect(headings).toHaveText([...featuredNames, ...otherSampleIds.map(id => showcaseManifest.entries[id].name)])
+  await home(page).getByRole('button', { name: '收起其他题材样板', exact: true }).click()
+  await expect(headings).toHaveText(featuredNames)
+  expect(await storedProjects(page)).toEqual(initialProjects)
   for (const id of featuredSampleIds) {
     const entry = showcaseManifest.entries[id]
     const card = home(page).locator('article[data-sample="' + id + '"]')
@@ -123,7 +133,7 @@ test('home shows the four featured scenes, writes nothing on browse or cancel, a
     await expect(details).toHaveCount(0)
     await expect(opener).toBeFocused()
     expect(await storedProjects(page)).toEqual(initialProjects)
-    await card.getByRole('button', { name: entry.name, exact: true }).click()
+    await card.getByRole('button', { name: '打开编辑', exact: true }).click()
     const copy = page.getByRole('dialog', { name: '确认打开工程', exact: true })
     await expect(copy).toBeVisible({ timeout: 60_000 })
     await expect(copy).toContainText(entry.title)

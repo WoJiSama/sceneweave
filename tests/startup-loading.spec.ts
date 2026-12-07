@@ -2,11 +2,16 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openGenerationTask, openOutdoorTask, openSamples, openSceneObjects, openTerrainTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, openFileMenu } from './workspace-ux-helpers'
 
 const deferredTools = /^(CatalogLibrary|HistoryPanel|VisualPanel|ArtStylePanel|OutdoorToolsPanel|OutdoorInspector|BuildingInspector|SceneInspector|AggregateBuildingPanel|AggregateStructurePanel|AggregateNaturalPanel|InteriorGenerationPanel|ForestGenerationPanel|MixedGenerationPanel|TerrainGenerationPanel|TerrainCompositionPanel|RegionalPanel|UserLayerPanel|FloorArtworkPanel|SceneDisplayPanel|PathChecksPanel|CompositionChangesPanel|TerrainElevationTools|TerrainSculptTools|ReliefBrushTools)-/
 const advancedCode = /^(svg-worker-client|svg-raster-legacy|automatic-road(?:-planner)?|road-grading|rock-step-paint|composition-materialize|terrain-dressing)-[\w-]{8}\.js$/
 const deferredActions = /^(AuthoringGuide|atomic|authoring(?:-profile|-protocol(?:-v[1-4])?)?|forest-loop|island-dressing|bridge-template-revisions|generation-local|terrain-local|base-map-client|regional|algorithms|structure-plan|local-model-patch|source-pixels|image-enhancement)-[\w-]{8}\.js$/
+
+function emptyDirectory(page: Page) {
+  return page.getByRole('region', { name: '最近地图', exact: true })
+    .getByText('还没有保存过的地图，从上方新建或打开一张样板试试吧', { exact: true })
+}
 
 async function startupScripts(page: Page, since = 0) {
   return page.evaluate(start => (performance.getEntriesByType('resource') as PerformanceResourceTiming[])
@@ -63,7 +68,7 @@ test('the native logo is centered during bootstrap and page loading and follows 
     await expect(page.locator('.sceneweave-loading')).toHaveCount(0)
 
     await page.getByRole('link', { name: '织境首页', exact: true }).click()
-    const newScene = page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true })
+  const newScene = page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true })
     await newScene.click()
     const dialog = page.getByRole('dialog', { name: '新建空白场景' })
     await expect(dialog.getByRole('textbox', { name: '场景名称' })).toBeEditable()
@@ -93,7 +98,7 @@ test('production tutorial and blank workspace stay within their first-load scrip
   expect(tutorial.filter(script => /^(Workbench|WorkspaceHome|repository|resources)-/.test(script.name))).toEqual([])
 
   await page.goto('./#home')
-  await expect(page.getByTestId('workspace-home').getByText('共 0 个工程', { exact: false })).toBeVisible()
+  await expect(emptyDirectory(page)).toBeVisible()
   const unloaded = /^(Workbench|workspace-session|runtime|repository|task-queue|canvas-renderer|VttImportDialog|UvttExportDialog)-/
   const homeScripts = await startupScripts(page)
   expect(homeScripts.filter(script => unloaded.test(script.name))).toEqual([])
@@ -128,11 +133,15 @@ test('only visible homepage artwork downloads until the user visits the samples'
     return [new URL((img as HTMLImageElement).src).pathname.split('/').at(-1)!]
   }))
   expect([...new Set(artwork)].sort()).toEqual([...new Set(visibleFiles)].sort())
-  const sample = home.locator('article[data-sample="volcano"] img').first()
-  await expect(sample).not.toHaveAttribute('src', /.+/)
+  const more = home.getByRole('button', { name: /^查看更多题材样板/ })
+  const sample = home.locator('article[data-sample="coast"] img').first()
+  await expect(more).toHaveAttribute('aria-expanded', 'false')
+  await expect(sample).toHaveCount(0)
+  expect(artwork).not.toContain('coast-stage1.png')
+  await more.click()
   await sample.scrollIntoViewIfNeeded()
   await expect.poll(() => sample.evaluate(img => (img as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
-  expect(artwork).toContain('volcano-stage1.png')
+  expect(artwork).toContain('coast-stage1.png')
 })
 
 test('opening the new scene form pauses unfinished home previews and cancelling resumes them', async ({ page }) => {
@@ -153,7 +162,7 @@ test('opening the new scene form pauses unfinished home previews and cancelling 
     const oblique = images.nth(1)
     await expect.poll(() => oblique.evaluate(img => (img as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
 
-    const trigger = home.getByRole('button', { name: '新建场景', exact: true })
+    const trigger = home.getByRole('button', { name: '新建地图', exact: true })
     await trigger.click()
     const dialog = page.getByRole('dialog', { name: '新建空白场景' })
     await expect(dialog).toBeVisible()
@@ -192,14 +201,14 @@ test('homepage creation opens before the editor finishes downloading and saves t
 
   try {
     const packedAssets = page.waitForResponse(response => /\/blank-scene-.*\.zip$/.test(response.url()) && response.ok())
-    await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
+    await page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '新建空白场景' })
     const title = '弱网下填写空白场景'
     await dialog.getByLabel('场景名称', { exact: true }).fill(title)
     await expect.poll(() => editorRequested).toBe(true)
     const archive = await packedAssets
-    await expect(page.getByTestId('workspace-home').getByText('共 0 个工程', { exact: false })).toBeVisible()
-    await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+    await expect(emptyDirectory(page)).toBeVisible()
+    await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
     await expect(dialog.getByRole('status').filter({ hasText: '正在准备素材…' }).locator('.sceneweave-loading-mark')).toBeVisible()
     await expect(dialog.getByRole('button', { name: '取消', exact: true })).toBeEnabled()
     releaseEditor()
@@ -244,7 +253,7 @@ test('terrain and furniture fetch their selected resources and save them with th
   await terrain.getByLabel('室外坐标', { exact: true }).fill('1000,1000\n5000,1000\n5000,5000\n1000,5000')
   await terrain.getByLabel('地形材质', { exact: true }).selectOption({ label: '簇生草地' })
   expect(paths).toEqual([])
-  const preview = terrain.getByRole('button', { name: '预览室外修改', exact: true })
+  const applyTerrain = terrain.getByRole('button', { name: '创建地面', exact: true })
   const grassUrl = '**/' + metadata.paths[grass]
   await page.route(grassUrl, async route => {
     const response = await route.fetch()
@@ -252,13 +261,12 @@ test('terrain and furniture fetch their selected resources and save them with th
     damaged[damaged.length - 1] ^= 1
     await route.fulfill({ response, body: damaged })
   })
-  await preview.click()
+  await applyTerrain.click()
   await expect(page.getByRole('alert').filter({ hasText: '图片摘要不一致' })).toBeVisible()
   await expect(shell).toHaveAttribute('data-revision', revision!)
   await page.unroute(grassUrl)
-  await preview.click()
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click()
+  await applyTerrain.click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   expect(paths).toHaveLength(2)
   expect(paths.every(path => path.endsWith(metadata.paths[grass]))).toBe(true)
@@ -268,6 +276,7 @@ test('terrain and furniture fetch their selected resources and save them with th
 
   await openWorkspaceModule(page, '素材')
   const library = page.getByRole('region', { name: '组件素材库', exact: true })
+  await library.getByLabel('素材来源', { exact: true }).selectOption('starter')
   await library.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
   const place = library.getByRole('button', { name: '放置组件 铜色桌灯', exact: true })
   await place.click()
@@ -346,8 +355,7 @@ test('composing a new woodland loads the selected tree and adopts it together wi
   await form.getByLabel('主树群素材', { exact: true }).selectOption(tree.id)
   expect(paths).toEqual([])
   await form.getByRole('button', { name: '预览植被群落编排', exact: true }).click()
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const result = await keyboardProjectBackup(page, info.outputPath('woodland.sceneweave'))
   expect(paths.map(path => path.slice(path.indexOf('assets/')))).toEqual([template.paths[hash]])
@@ -387,6 +395,7 @@ test('the first canvas can be edited and optional tools download on their first 
   await page.mouse.click(box.x + box.width * .1, box.y + box.height * .15)
   await page.mouse.click(box.x + box.width * .35, box.y + box.height * .4)
   await page.getByRole('button', { name: '完成房间', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const shell = page.getByTestId('outdoor-workbench')
   await expect(shell).toHaveAttribute('data-revision', '1')
@@ -407,9 +416,10 @@ test('the first canvas can be edited and optional tools download on their first 
   await page.getByRole('button', { name: '返回所选对象', exact: true }).click()
 
   await page.getByRole('button', { name: '按用途布置房间', exact: true }).click()
-  const target = page.getByLabel('用途布置目标房间', { exact: true })
+  const library = page.getByTestId('workspace-resources')
+  await openDetailsBySummary(library, /^布景与模板$/)
+  const target = library.getByLabel('用途布置目标房间', { exact: true })
   await expect(target).toHaveValue(/.+/)
-  await expect(target).toBeFocused()
   expect(optional).toContainEqual(expect.stringMatching(/^CatalogLibrary-/))
   await page.getByRole('button', { name: '摆放单件', exact: true }).click()
   await expect(page.getByLabel('搜索组件素材', { exact: true })).toBeFocused()
@@ -454,43 +464,43 @@ test('the homepage falls back to the full directory when database enumeration fa
     })
   })
   await openProductionPage(page, 'home')
-  await expect(page.getByTestId('workspace-home').getByText('共 0 个工程', { exact: false })).toBeVisible()
+  await expect(emptyDirectory(page)).toBeVisible()
   expect(await page.evaluate(() => Reflect.get(window, '__startupOpenedDatabases'))).toContain('sceneweave-projects-dev-v1')
 })
 
 test('a damaged starter download keeps the form draft and leaves the project directory empty', async ({ page }) => {
   await openProductionPage(page, 'home')
   const home = page.getByTestId('workspace-home')
-  const trigger = home.getByRole('button', { name: '新建场景', exact: true })
+  const trigger = home.getByRole('button', { name: '新建地图', exact: true })
   await page.route('**/blank-scene-*.zip', route => route.fulfill({ body: Buffer.from('damaged') }))
   await trigger.click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景' })
   const name = dialog.getByLabel('场景名称', { exact: true })
   await name.fill('保留未提交的名称')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog.getByRole('alert')).toContainText('空白场景素材包不完整或摘要不一致')
   await expect(name).toHaveValue('保留未提交的名称')
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   await expect(trigger).toBeFocused()
-  await expect(home.getByText('共 0 个工程', { exact: false })).toBeVisible()
+  await expect(emptyDirectory(page)).toBeVisible()
 })
 
 test('a failed workbench download keeps the new scene draft without publishing a project', async ({ page }) => {
   await openProductionPage(page, 'home')
   await page.route('**/Workbench-*.js', route => route.abort('failed'))
   const home = page.getByTestId('workspace-home')
-  const trigger = home.getByRole('button', { name: '新建场景', exact: true })
+  const trigger = home.getByRole('button', { name: '新建地图', exact: true })
   await trigger.click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景' })
   const name = dialog.getByRole('textbox', { name: '场景名称' })
   await name.fill('工作台下载失败时保留名称')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog.getByRole('alert')).toContainText('工作区加载失败')
   await expect(name).toHaveValue('工作台下载失败时保留名称')
   await dialog.getByRole('button', { name: '取消', exact: true }).click()
   await expect(trigger).toBeFocused()
-  await expect(home.getByText('共 0 个工程', { exact: false })).toBeVisible()
+  await expect(emptyDirectory(page)).toBeVisible()
   expect(await page.evaluate(async () => (await indexedDB.databases()).some(database => database.name?.startsWith('sceneweave-projects-dev-v1')))).toBe(false)
 })
 
@@ -499,12 +509,13 @@ test('a failed image tool download keeps the active project and navigation avail
   const title = '分包加载失败后仍可编辑'
   await createKeyboardProject(page, title)
   await page.route('**/ImageImportTool-*.js', route => route.abort('failed'))
-  const resources = await openWorkspaceModule(page, '场景')
-  await resources.getByRole('button', { name: '从图片新建场景', exact: true }).click()
-  await expect(resources.getByText('图片导入工作台加载失败。', { exact: true })).toBeVisible()
+  const file = await openFileMenu(page)
+  await openDetailsBySummary(file, /^更多文件操作$/)
+  await file.getByRole('button', { name: '从图片拆件新建', exact: true }).click()
+  await expect(page.getByTestId('workspace-resources').getByRole('alert')).toHaveText('图片导入工作台加载失败。')
   await expect(page.getByRole('heading', { level: 1, name: title })).toBeVisible()
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
-  await expect(page.getByRole('region', { name: '当前编辑会话' })).toContainText(title)
+  await expect(page.getByTestId('workspace-home').locator('.home-current-status')).toContainText(title)
 })
 
 test('deferred panels and sample assets load from their normal workspace entries', async ({ page }) => {
@@ -515,6 +526,7 @@ test('deferred panels and sample assets load from their normal workspace entries
   const ai = await openWorkspaceModule(page, 'AI')
   await expect(ai.getByRole('region', { name: 'AI 对话面板' })).toBeVisible()
   const library = await openWorkspaceModule(page, '素材与布景')
+  await openDetailsBySummary(library, /^素材专题$/)
   await expect(library.getByText('主题素材包 · 场景与画风', { exact: true })).toBeVisible()
 
   await openSamples(page)

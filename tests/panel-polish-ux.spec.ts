@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test'
-import { openBuildingTask, openWorkspaceModule, openVisualTask, openSceneSettings } from './workspace-navigation-helpers'
+import { closeWorkspaceDrawers, openBuildingTask, openWorkspaceModule, openVisualTask, openSceneSettings } from './workspace-navigation-helpers'
 import { writeFile } from 'node:fs/promises'
-import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
+import { expectDirectEdit } from './workspace-ux-helpers'
 
 for (const width of [1512, 390]) test(`surface drafts and common panel states at ${width}px`, async ({ page, browser }, info) => {
   test.setTimeout(180000)
@@ -15,11 +16,14 @@ for (const width of [1512, 390]) test(`surface drafts and common panel states at
   await building.getByLabel('房间名称', { exact: true }).fill('铺装测试房间')
   const material = building.getByLabel('新房间地板材质', { exact: true })
   await material.selectOption(await material.locator('option').evaluateAll(options => options.find(option => option.getAttribute('value'))!.getAttribute('value')!))
-  await building.getByRole('button', { name: '预览新房间', exact: true }).click()
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用结构修改', exact: true }).click()
+  await building.getByRole('button', { name: '创建房间', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
+  await closeWorkspaceDrawers(page)
+  const viewport = page.getByRole('group', { name: '地图视口', exact: true })
+  await viewport.press('Shift+F10')
+  await page.getByRole('menuitem', { name: '清空选择', exact: true }).click()
+  await expect(viewport).toHaveAttribute('data-selected-ids', '[]')
   const before = await keyboardProjectBackup(page, info.outputPath('before.sceneweave'))
   const room = Object.values(before.document.rooms)[0]
   const visual = await openVisualTask(page, '铺装')
@@ -29,14 +33,14 @@ for (const width of [1512, 390]) test(`surface drafts and common panel states at
   await tileWidth.fill('2100')
   await visual.getByLabel('视觉纹理高 mm', { exact: true }).fill('1700')
   await visual.getByLabel('视觉纹理方向 °', { exact: true }).fill('22')
-  const phase = visual.locator('details').filter({ has: page.locator('summary').filter({ hasText: '对齐与相位 · 精细设置' }) })
+  const phase = visual.locator('details').filter({ has: page.locator('summary').filter({ hasText: /^对齐与偏移$/ }) })
   await phase.locator('summary').click()
   await phase.getByRole('combobox').selectOption('surface')
   await phase.getByLabel('视觉纹理原点X mm', { exact: true }).fill('725')
   await phase.getByLabel('视觉纹理原点Y mm', { exact: true }).fill('-250')
   const overlays = visual.locator('details').filter({ has: page.locator('summary').filter({ hasText: /^局部材质覆盖/ }) })
   await overlays.locator('summary').click()
-  await overlays.getByRole('button', { name: '添加明确局部覆盖', exact: true }).click()
+  await overlays.getByRole('button', { name: '添加局部覆盖', exact: true }).click()
   await overlays.getByLabel('视觉覆盖1透明度', { exact: true }).fill('0.25')
   for (const tab of ['环境', '灯光', '滤镜', '边界', '铺装'] as const) await openVisualTask(page, tab)
   await expect(target).toHaveValue(room.id)
@@ -55,13 +59,16 @@ for (const width of [1512, 390]) test(`surface drafts and common panel states at
   })
   await openWorkspaceModule(page, 'AI')
   const ai = page.getByRole('region', { name: 'AI 对话面板', exact: true })
-  await expect(ai.getByRole('heading', { name: 'AI 对话', exact: true, level: 2 })).toBeVisible()
-  const aiHeading = await ai.getByRole('heading', { name: 'AI 对话', exact: true, level: 2 }).evaluate(node => {
+  const assistantHeading = ai.getByRole('heading', { name: 'AI 助手', exact: true, level: 2 })
+  await expect(assistantHeading).toBeVisible()
+  const aiHeading = await assistantHeading.evaluate(node => {
     const css = getComputedStyle(node)
     return { font: css.fontFamily, size: css.fontSize, weight: css.fontWeight, color: css.color }
   })
   expect(aiHeading).toEqual(projectHeading)
-  const padding = await ai.evaluate(node => ({ left: getComputedStyle(node).paddingLeft, right: getComputedStyle(node).paddingRight }))
+  const padding = await page.getByTestId('workspace-resources').locator('.workspace-panel-body').evaluate(node => ({
+    left: getComputedStyle(node).paddingLeft, right: getComputedStyle(node).paddingRight,
+  }))
   // docs/reference/editor-and-architecture.md#workspace-information-density (2026-11-09):
   // panel gutters remain 12px at both viewport widths.
   expect(padding).toEqual({ left: '12px', right: '12px' })
@@ -78,12 +85,23 @@ for (const width of [1512, 390]) test(`surface drafts and common panel states at
   await page.screenshot({ path: info.outputPath('ai-panel.png'), animations: 'disabled' })
   await openVisualTask(page, '铺装')
   await expect(tileWidth).toHaveValue('2100')
-  await visual.getByRole('button', { name: '预览铺装', exact: true }).click()
-  await expect(review).toBeVisible()
-  await review.getByRole('button', { name: '取消视觉预览', exact: true }).click()
+  const draft = await keyboardProjectBackup(page, info.outputPath('material-draft.sceneweave'))
+  expect(draft.hashes).toEqual(before.hashes)
+  await visual.getByRole('button', { name: '应用材质', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
+  const applied = await keyboardProjectBackup(page, info.outputPath('material-applied.sceneweave'))
+  expect(applied.document.revision).toBe(before.document.revision + 1)
+  expect(applied.document.rooms[room.id].floorStyle).toMatchObject({
+    base: { tileSizeMm: { width: 2100, height: 1700 }, rotationDeg: 22, alignment: 'surface', originMm: { x: 725, y: -250 } },
+    overlays: [{ paint: { opacity: 0.25 } }],
+  })
+  await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   const after = await keyboardProjectBackup(page, info.outputPath('after.sceneweave'))
-  expect(after.hashes).toEqual(before.hashes)
+  expect(after.document).toEqual({ ...before.document, revision: applied.document.revision + 1, updatedAt: after.document.updatedAt })
+  expect(after.appearance).toEqual(before.appearance)
+  expect(keyboardResourceHashes(after.hashes)).toEqual(keyboardResourceHashes(before.hashes))
   await openVisualTask(page, '灯光')
   const input = visual.getByLabel('视觉灯光强度', { exact: true })
   await input.focus(); await page.keyboard.press('Tab'); await page.keyboard.press('Shift+Tab')
@@ -104,5 +122,5 @@ for (const width of [1512, 390]) test(`surface drafts and common panel states at
   expect(dimensions.scroll).toBeLessThanOrEqual(width)
   expect(errors).toEqual([])
   expect(aiRequests).toEqual([])
-  await writeFile(info.outputPath('polish-facts.json'), JSON.stringify({ width, browser: browser.version(), projectHeading, aiHeading, padding, regular, aiFocus, fieldFocus, disabledOpacity, dimensions, errors, aiRequests, unadoptedDraftsPreserved: true, cancelledPreviewHashesUnchanged: true }, null, 2))
+  await writeFile(info.outputPath('polish-facts.json'), JSON.stringify({ width, browser: browser.version(), projectHeading, aiHeading, padding, regular, aiFocus, fieldFocus, disabledOpacity, dimensions, errors, aiRequests, unadoptedDraftsPreserved: true, draftHashesUnchanged: true, surfaceRestoredByUndo: true }, null, 2))
 })

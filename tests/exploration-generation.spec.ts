@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openGenerationTask } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 import { sewerExploration } from '../src/shared/generation/exploration-examples'
 import { mapMoodEnvironment } from '../src/shared/generation/map-mood'
 import { visualBase } from '../src/shared/visual/base'
@@ -14,6 +15,7 @@ test('exploration generation previews both audiences and saves editable undergro
   await page.getByTestId('workspace-home').getByRole('button', { name: '生成地图', exact: true }).click()
   await openGenerationTask(page, '探索场景')
   const panel = page.getByRole('region', { name: '探索场景生成', exact: true })
+  await openDetailsBySummary(panel, /^高级与精细参数$/)
   const title = '灰渠城页面核验'
   const input = { ...sewerExploration, title, checks: [
     { id: 'gm-test-crossing', widthMm: 1200, points: [{ x: 15900, y: 5200 }, { x: 20100, y: 5200 }] },
@@ -103,6 +105,7 @@ test('exploration generation previews both audiences and saves editable undergro
 
   await openGenerationTask(page, '探索场景')
   const publicTitle = '灰渠城公开范围核验'
+  await openDetailsBySummary(panel, /^高级与精细参数$/)
   await loadRecipe({ ...input, title: publicTitle, recipe: { ...input.recipe, finish: 'lit', mood: 'worked',
     spaces: input.recipe.spaces.filter(space => space.visibility !== 'gm'),
     passages: input.recipe.passages.filter(passage => passage.condition !== 'secret') } })
@@ -134,6 +137,7 @@ test('imports editable outlines for a joined passage', async ({ page }, info) =>
   await page.getByTestId('workspace-home').getByRole('button', { name: '生成地图', exact: true }).click()
   await openGenerationTask(page, '探索场景')
   const panel = page.getByRole('region', { name: '探索场景生成', exact: true })
+  await openDetailsBySummary(panel, /^高级与精细参数$/)
   const points = (rows: [number, number][]) => rows.map(([x, y]) => ({ x, y }))
   const input = { title: '接续通廊', widthMm: 13000, heightMm: 7000, recipe: { kind: 'exploration', spaces: [
     { id: 'west', name: '西侧步道', role: 'walkway', at: { x: 3500, y: 4000 },
@@ -163,6 +167,7 @@ test('plans a mine before drawing and saves the built-in hand-drawn result', asy
   await openGenerationTask(page, '探索场景')
   const panel = page.getByRole('region', { name: '探索场景生成', exact: true })
   await panel.getByRole('combobox', { name: '题材', exact: true }).selectOption('mine')
+  await openDetailsBySummary(panel, /^高级与精细参数$/)
   await panel.getByRole('checkbox', { name: '安排秘密空间' }).uncheck()
   await expect(panel.getByRole('combobox', { name: '成图画风' })).toHaveValue('handDrawn')
   const design = panel.getByRole('region', { name: '探索规划' })
@@ -193,6 +198,7 @@ test('plans a mine before drawing and saves the built-in hand-drawn result', asy
 
   await openGenerationTask(page, '探索场景')
   await panel.getByRole('combobox', { name: '题材', exact: true }).selectOption('sewer')
+  await openDetailsBySummary(panel, /^高级与精细参数$/)
   await panel.getByRole('button', { name: '按当前规划编辑空间与通路' }).click()
   await expect(panel.getByRole('heading', { name: '空间', exact: true })).toBeVisible()
   await expect(panel.getByText('街井值守室 · 值班室', { exact: true })).toBeVisible()
