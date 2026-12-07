@@ -2845,8 +2845,10 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     libraryFocus.current = null
     if (focus.type === 'browse') catalogBrowse.current(focus.kind)
     else {
+      setLibraryDressingOpen(true)
       if (libraryDressing.current) libraryDressing.current.open = true
       requestAnimationFrame(() => {
+        if (libraryDressing.current) libraryDressing.current.open = true
         const control = shell.current?.querySelector<HTMLElement>('[aria-label="用途布置目标房间"]') ?? libraryDressing.current?.querySelector('summary')
         control?.scrollIntoView({ block: 'center' }); control?.focus({ preventScroll: true })
       })
@@ -2857,10 +2859,12 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     focusLibrary()
   }, [focusLibrary])
   useEffect(() => {
-    if (sidebar !== 'library' || audience !== 'gm') libraryFocus.current = null
-  }, [sidebar, audience])
+    if (sidebar !== 'library' || audience !== 'gm') { libraryFocus.current = null; return }
+    if (libraryDressingOpen && libraryDressing.current && !libraryDressing.current.open) libraryDressing.current.open = true
+  }, [sidebar, audience, libraryDressingOpen])
   const openFurnishing = () => {
     libraryFocus.current = { type: 'furnish' }
+    setLibraryDressingOpen(true)
     openResources('library')
     focusLibrary()
   }

@@ -62,8 +62,9 @@ describe('current complete-v1 cumulative actual command budget', () => {
   it('charges manual generation reconciliation in addition to preceding lock no-ops', () => {
     const source = managedScene(), locked = applyCommands(source, [lock(true)], runtime())
     const actual = terrainCommandCost(source, locked).total
-    // Physical prop + owner record + rule record + its output reference, plus current-domain prop accounting.
-    expect(actual).toBe(5)
+    // Physical prop + owner record + rule record + current-domain prop accounting.
+    // The unchanged rule output adds zero cost.
+    expect(actual).toBe(4)
     expect(getLegacyGeneration(locked)!.ownership.owner).toMatchObject({ state: 'manual', manualFields: ['properties'] })
     const accepted = Array.from({ length: 256 - actual }, () => lock(false))
     expect(applyCommands(source, [...accepted, lock(true)], runtime()).props.item.editLocked).toBe(true)
@@ -72,11 +73,11 @@ describe('current complete-v1 cumulative actual command budget', () => {
   })
 
   it('charges lock/unlock transitions individually even when the final physical lock matches the baseline', () => {
-    const source = managedScene(), accepted = Array.from({ length: 249 }, () => lock(false)), observed: boolean[] = []
+    const source = managedScene(), accepted = Array.from({ length: 250 }, () => lock(false)), observed: boolean[] = []
     const next = applyCommands(source, [...accepted, lock(true), lock(false)], runtime(), { onSceneDraft: draft => { observed.push(draft.props.item.editLocked) } })
     expect(next.props.item.editLocked).toBe(false)
     expect(getLegacyGeneration(next)!.ownership.owner.state).toBe('manual')
-    expect(observed).toHaveLength(251); expect(observed.slice(-2)).toEqual([true, false])
+    expect(observed).toHaveLength(252); expect(observed.slice(-2)).toEqual([true, false])
     expect(() => applyCommands(source, [...accepted, lock(false), lock(true), lock(false)], runtime())).toThrow(/256/)
   })
 

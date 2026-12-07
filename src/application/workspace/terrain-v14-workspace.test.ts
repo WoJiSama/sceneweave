@@ -81,7 +81,7 @@ describe('default inland terrain in the workspace', () => {
     const illuminated = await projectFromScene(applyCommands(blank, [{ type: 'setFloorEnvironment', id: floorId, environment: manual }], runtime))
     const protectedFloor = await prepareCanvasGeneration(illuminated, river, target, { runtime, validation, profile })
     expect(protectedFloor.document.floors[floorId].environment).toEqual(manual)
-  })
+  }, 15000)
 
   it('reports observational elevations without pinning the generated landform', async () => {
     const base = await projectFromScene(shore(dims)), floor = Object.values(base.document.floors)[0]

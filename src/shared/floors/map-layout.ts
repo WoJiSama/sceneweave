@@ -4,8 +4,7 @@ import type { Issue, PointMm, SceneDocument } from '../model/scene.js'
 import { id, point, positive } from '../validation/primitives.js'
 import { floorContainsPoint } from './links.js'
 
-export const INITIAL_MAP_CELLS = 24
-export const MAP_EXPANSION_CELLS = 8
+export { INITIAL_MAP_CELLS, MAP_EXPANSION_CELLS } from './map-constants.js'
 
 export const mapNameSchema = z.string().trim().min(1).max(80)
 export const mapGridSchema = z.object({

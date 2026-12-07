@@ -549,7 +549,12 @@ describe('native complete-v1 workspace and repository boundary', () => {
     let importingReturned = false, held = false, release!: () => void, reached!: () => void
     const waiting = new Promise<void>(resolve => { release = resolve }), started = new Promise<void>(resolve => { reached = resolve })
     const originalImport = repo.importArchive.bind(repo), originalDecode = validation.images.decode
-    vi.spyOn(repo, 'importArchive').mockImplementation(async (...args) => { const result = await originalImport(...args); importingReturned = true; return result })
+    vi.spyOn(repo, 'importArchive').mockImplementation(async (...args) => {
+      const result = await originalImport(...args)
+      importingReturned = true
+      // Return a fresh uncertified resource wrapper so adoptArchive enters full final byte capture after importArchive.
+      return { ...result, project: { project: result.project.project, resources: { read: (hash: string) => result.project.resources.read(hash) } } }
+    })
     vi.spyOn(validation.images, 'decode').mockImplementation(async (...args) => {
       if (importingReturned && !held) { held = true; reached(); await waiting }
       return originalDecode(...args)

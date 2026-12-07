@@ -340,7 +340,14 @@ function applyCompositionCommandsInternal(input: CompositionContent, inputComman
     if (Array.isArray(inputCommands) && inputCommands.length > limit) {
       throw new Error(`组合指令共 ${inputCommands.length} 条，单事务最多 ${limit} 条。`)
     }
-    const details = parsed.error.issues.map(problem => {
+    const details = parsed.error.issues.flatMap(problem => {
+      if (problem.code !== 'invalid_union' || problem.path.length !== 1 || typeof problem.path[0] !== 'number') return [problem]
+      // An unmatched command family reports an invalid union at the type discriminator.
+      const matchingBranches = problem.errors.filter(issues => issues.some(issue =>
+        issue.code !== 'invalid_union' || issue.path.length !== 1 || issue.path[0] !== 'type'))
+      if (matchingBranches.length !== 1) return [problem]
+      return matchingBranches[0].map(issue => ({ ...issue, path: [...problem.path, ...issue.path] }))
+    }).map(problem => {
       const [index, ...field] = problem.path
       const label = typeof index === 'number' ? `第 ${index + 1} 条指令` : '输入'
       return `${label}${field.length ? `（${field.map(String).join('.')}）` : ''}：${problem.message}`

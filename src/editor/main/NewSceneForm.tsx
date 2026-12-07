@@ -2,7 +2,7 @@ import { useState } from 'react'
 import SceneweaveLoading from '../main-shell/SceneweaveLoading'
 import { BLANK_PRESETS, BLANK_SCENE_LIMITS, validateBlankForm, type BlankPreset } from './blank-settings'
 import { formatLengthInput, parseLengthInput } from '../native-canvas/length-input'
-import { INITIAL_MAP_CELLS } from '../../shared/floors/map-layout'
+import { INITIAL_MAP_CELLS } from '../../shared/floors/map-constants'
 import './new-scene-form.css'
 
 export type NewSceneOptions = { title: string; widthMm: number; heightMm: number; preset: BlankPreset; gridMap?: true; visualPalette?: 'original' | 'island' | 'coast' | 'interior' }
