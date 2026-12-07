@@ -124,7 +124,7 @@
       "fullFile": "fantasy-stage1-4k.png",
       "fullWidth": 4096,
       "fullHeight": 3511,
-      "fullPngSha256": "696e5fa163e54ceeae395209aab11f6020b9fb1db46554f6fda66efd5c593581",
+      "fullPngSha256": "a2bc10ddd200a556e9512c0e39ce2dd745afa7413b03185abfef4dabefa26876",
       "fullRgbaSha256": "dbda6a5dbe815c9b0bca8ed7324613606d7f8a16a1e18d27f3c7976a175c2ece",
       "oblique": {
         "file": "fantasy-3d.webp",
@@ -196,7 +196,7 @@
       "fullFile": "ruins-stage1-4k.png",
       "fullWidth": 4096,
       "fullHeight": 3511,
-      "fullPngSha256": "2f8afcff3a66254e5c04d812f11dbc919b9af96ba03dacb9d809fc9b44875255",
+      "fullPngSha256": "03b52823863dc1d3b0a9fc0abd4a34cbbea0360614cad6101b5d426c098581a0",
       "fullRgbaSha256": "d9fc3cdd73c12707a53c872483e39e6e0e0ced2eb7eece612e2bf0657ba7b3cc",
       "oblique": {
         "file": "ruins-3d.webp",
@@ -242,7 +242,7 @@
       "fullFile": "wilderness-stage1-4k.png",
       "fullWidth": 4096,
       "fullHeight": 3165,
-      "fullPngSha256": "e20a1cc0c44c9e150ba0863ab3dfe7b5b3fe39269c5575b704d57a95a601359d",
+      "fullPngSha256": "550d374e7c86ecf1ee020804424161ddbba0700cf94509d7c82e6213c55fa2f3",
       "fullRgbaSha256": "06f4d9f993604e536114d623f8a25c406ce20ec33c4c730afdbef3e06cca90af",
       "oblique": {
         "file": "wilderness-3d.webp",
@@ -380,7 +380,7 @@
       "fullFile": "volcano-stage1-4k.png",
       "fullWidth": 4096,
       "fullHeight": 3113,
-      "fullPngSha256": "578a0fdd6ef34d560224caedea5445f391ddef5b19d1ea07032c4849ee298e26",
+      "fullPngSha256": "53aaaf71293e10b67c617ebdbd28a87d2ec0e349c00d911f688c0b02357bc5e5",
       "fullRgbaSha256": "ba6f7b3012fa28b803363cb2e2679012f231688d8c3d9d84bb67fa88ad1ae60e",
       "oblique": {
         "file": "volcano-3d.webp",
