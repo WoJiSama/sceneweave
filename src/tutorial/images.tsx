@@ -4,16 +4,16 @@ import { Check, Figure, LessonLink, tutorialImage, type TutorialChapter } from '
 export const images: TutorialChapter = {
   id: 'images', label: '图片拆解', title: '从平面图拆出可编辑物件',
   description: '先校准大小，再标记保留范围、物件与底材，检查物件移开后露出的区域。',
-  start: <>从首页或「文件」点「从图片新建场景」。练习使用<a href={tutorialImage('inn-player')} download="林边驿站源图.webp">林边驿站的玩家图</a>，尺寸为 1200 × 800 像素。也可换一张自己有权使用的俯视图。</>,
+  start: <>在首页点「从图片拆件」，或用工作台「文件 → 更多文件操作 → 从图片拆件新建」。练习使用<a href={tutorialImage('inn-player')} download="林边驿站源图.webp">林边驿站的玩家图</a>，尺寸为 1200 × 800 像素。也可换一张自己有权使用的俯视图。</>,
   sections: [
     { id: 'scale', title: '导入原图、标外框和比例尺', body: <>
       <ol>
         <li>在「原图」选择图像。让画布显示完整原图，记录像素尺寸。以下像素坐标以图片左上角为原点，在画布上按位置近似标点。</li>
-        <li>转到「结构」。用「编辑保留范围」圈住大厅的墙沿和家具。参考四角 <code>(196,196)</code>、<code>(604,196)</code>、<code>(604,538)</code>、<code>(196,538)</code>。这一步确定要留住哪些原画像素。</li>
+        <li>转到「比例与结构」。用「编辑保留范围」圈住大厅的墙沿和家具。参考四角 <code>(196,196)</code>、<code>(604,196)</code>、<code>(604,538)</code>、<code>(196,538)</code>。这一步确定要留住哪些原画像素。</li>
         <li>用「编辑房间轮廓」圈地板内缘，参考 <code>(204,204)</code> 到 <code>(596,530)</code> 的矩形四角，沿边顺序点击。房间轮廓决定实际地面和支撑范围。</li>
         <li>「编辑比例尺」依次点 <code>(230,495)</code> 和 <code>(430,495)</code> 附近。两点间实际距离填 <code>3000</code> 毫米。本例可将「比例依据」选为「已知实际尺寸」。换原图时用已知尺度的墙段或格线标定。没有实测尺寸时保留「暂定比例」。</li>
       </ol>
-      <Check>结构页显示房间轮廓和两个比例点，画布预览中的大厅约 6 × 5 米。保留外框罩过墙沿，房间轮廓沿内侧。</Check>
+      <Check>「比例与结构」显示房间轮廓和两个比例点，画布预览中的大厅约 6 × 5 米。保留外框罩过墙沿，房间轮廓沿内侧。</Check>
       <p>想给整张底图加线稿，可以按<LessonLink chapter="atmosphere" section="line-art">位图提线教程</LessonLink>从楼层底图开始。</p>
     </> },
     { id: 'selection', title: '沿圆桌抠取边缘', body: <>
@@ -49,7 +49,7 @@ export const images: TutorialChapter = {
         把圆桌向右移开后，椅子和大厅底图仍留在原处。
       </Figure>
       <details className="tutorial-details"><summary>练习图的完整许可</summary><pre className="tutorial-license">{license.trim()}</pre></details>
-      <p>要继续编辑已采用的地图，可以从「导出」下载工程备份。把备份带到另一浏览器配置重新打开，核对桌子的位置和底图。要继续修改选区和补底，从图片导入工作台打开制作工作包。</p>
+      <p>在「导出」点「下载可编辑工程 (.sceneweave)」，可在另一浏览器配置的首页用「打开工程文件」恢复地图，核对桌子的位置和底图。要继续修改选区和补底，在图片导入工作台点「打开制作工作包」。</p>
     </> },
   ],
 }

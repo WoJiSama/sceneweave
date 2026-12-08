@@ -398,7 +398,7 @@ export default function AiConversationPanel({ context, allowConnectionSetup = fa
           <dt>场景草稿</dt>
           <dd>需兼容后端和单独授权。在「场景草稿」中创建草稿、审阅差异并确认采用。</dd>
           <dt>图片流程</dt>
-          <dd>此面板仅供查阅图片制作步骤。拆件请使用「从图片新建场景」。</dd>
+          <dd>此面板仅供查阅图片制作步骤。拆件请使用「从图片拆件新建」。</dd>
         </dl>
         <p id={privacyId}>自有后端接收本次文字和工程标识，工程 ID 与修订号仅用于绑定任务。模型接收对话文字及只读工具的查询结果。服务器保留任务 7 日，可主动删除。</p>
         <p className="ai-muted">{context ? `当前工程 ID ${context.sceneId} · 修订 ${context.revision}` : '未打开工程，仅发送文字。'}

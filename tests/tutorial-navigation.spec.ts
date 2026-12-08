@@ -8,7 +8,7 @@ test('the home tutorial supports chapter and section links, browser history and 
   const article = page.getByRole('main', { name: '从零制作林边驿站', exact: true })
   await expect(article).toBeVisible()
   await article.getByRole('link', { name: '开始制作', exact: true }).click()
-  const firstStep = article.getByRole('heading', { name: '新建 18 × 12 米的场景', exact: true })
+  const firstStep = article.getByRole('heading', { name: '新建 18 × 12 米的地图', exact: true })
   await expect(page).toHaveURL(/#tutorial\/first-map\/create$/)
   await expect(firstStep).toBeFocused()
 
