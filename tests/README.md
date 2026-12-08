@@ -10,11 +10,19 @@ npm run ai:test
 npm run typecheck
 npm run build
 npx playwright install chromium
-npm run test:e2e
 npm run test:e2e:production
 ```
 
-定向运行使用`npx vitest run <文件>`、`npm run test:e2e -- tests/<文件>.spec.ts`或`npm run test:e2e:production -- tests/<文件>.spec.ts`。生产回归先运行`npm run build`，该入口会启动生产预览。两个入口都支持通过`SCENEWEAVE_TEST_BASE_URL`指定已启动的对应服务。系统浏览器用`SCENEWEAVE_BROWSER_CHANNEL=chrome`或`msedge`，默认使用Playwright Chromium。
+| 开发 E2E 命令 | 范围 |
+|---|---|
+| `npm run test:e2e:smoke` | 日常核心冒烟，目标 1–2 分钟 |
+| `npm run test:e2e` 或 `npm run test:e2e:fast` | 并行运行常规开发回归 |
+| `npm run test:e2e:heavy` | 4K 出图、生成矩阵和大型素材系列等重型回归 |
+| `npm run test:e2e:all` | 开发配置中的全部常规和重型用例 |
+
+常规开发回归本地最多 4 个 worker，CI 最多 2 个。重型回归按 CPU 数使用 1–2 个，生产回归默认 1 个。可用 `SCENEWEAVE_E2E_WORKERS` 指定 worker 数，或在命令后传入 `-- --workers=2`。
+
+定向运行使用 `npx vitest run <文件>`、`npm run test:e2e -- tests/<文件>.spec.ts` 或 `npm run test:e2e:production -- tests/<文件>.spec.ts`。明确传给 fast 入口的 spec 路径可选中重型文件。生产回归在 `npm run build` 后启动生产预览。开发和生产入口都支持通过 `SCENEWEAVE_TEST_BASE_URL` 指定已启动的对应服务。设置 `SCENEWEAVE_BROWSER_CHANNEL=chrome` 或 `msedge` 可使用系统浏览器，默认使用 Playwright Chromium。
 
 ## 按能力定位
 
@@ -36,7 +44,7 @@ npm run test:e2e:production
 
 部分历史、CAS、真实作品、秘密配对及多seed地形用例依赖显式环境变量和本机完整包。默认配置排除或未给输入时跳过；需要执行时先读对应文件和配置。不能把发现的用例数、skip或只加载成功写成通过。
 
-生产回归在设置`SCENEWEAVE_DETAIL_ARTIFACT`后可运行`detail-floor-privacy-acceptance.spec.ts`，设置`SCENEWEAVE_NOTE_PRIVACY_INPUTS`后可运行`note-privacy-notice.spec.ts`。布置及加载相关生产回归也可通过同一入口按文件选择。混合文件中专查生产构建的用例使用`@production`标记。
+设置 `SCENEWEAVE_DETAIL_ARTIFACT` 后，开发配置可运行 `detail-general-acceptance.spec.ts` 和 `detail-provenance-acceptance.spec.ts`，生产配置可运行 `detail-floor-privacy-acceptance.spec.ts`。生产回归在设置 `SCENEWEAVE_NOTE_PRIVACY_INPUTS` 后也可运行 `note-privacy-notice.spec.ts`。布置及加载相关生产回归也可通过同一入口按文件选择。混合文件中专查生产构建的用例使用 `@production` 标记。
 
 测试使用当前完整工程 v1 夹具。保留严格几何拒绝例和真实资源校验。
 

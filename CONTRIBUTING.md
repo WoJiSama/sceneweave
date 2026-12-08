@@ -21,7 +21,9 @@ npx playwright install chromium
 npx playwright test tests/<相关文件>.spec.ts
 ```
 
-全量入口为`npm test`、`npm run ai:test`和开发浏览器回归`npm run test:e2e`。生产浏览器回归在构建后运行`npm run test:e2e:production`。日常选择受改动影响的检查，具体用法见[检查方法](docs/testing.md)和[测试导航](tests/README.md)。共享层检查使用`npm run check:architecture`和`npm run check:shared`。
+日常用 `npm run test:e2e:smoke` 跑核心冒烟（目标 1–2 分钟），用 `npm run test:e2e` 或 `npm run test:e2e:fast` 并行跑常规开发回归。`npm run test:e2e:heavy` 跑 4K 出图、生成矩阵和大型素材系列等重型用例，`npm run test:e2e:all` 跑完整开发配置。用 `SCENEWEAVE_E2E_WORKERS` 可覆盖默认 worker 数。生产浏览器回归在构建后运行 `npm run test:e2e:production`。
+
+全量单测用 `npm test` 和 `npm run ai:test`。共享层检查用 `npm run check:architecture` 和 `npm run check:shared`。按改动选择检查，具体用法见[检查方法](docs/testing.md)和[测试导航](tests/README.md)。
 
 <a id="shared-workflows"></a>
 ## 共享工作流

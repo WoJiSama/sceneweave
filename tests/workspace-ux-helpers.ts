@@ -45,8 +45,12 @@ export async function projectBackupButton(page: Page): Promise<Locator> {
   return (await openExportMenu(page)).getByRole('button', { name: '下载可编辑工程 (.sceneweave)', exact: true })
 }
 
-export async function mapExportButton(page: Page, audience: 'gm' | 'player'): Promise<Locator> {
-  return (await openExportMenu(page)).getByRole('button', { name: audience === 'gm' ? '导出主持人地图（含秘密）' : '导出玩家地图', exact: true })
+export async function mapExportButton(page: Page, audience: 'gm' | 'player', longEdgePx?: number): Promise<Locator> {
+  const menu = await openExportMenu(page)
+  if (longEdgePx !== undefined) {
+    await menu.getByRole('combobox', { name: '长边像素', exact: true }).selectOption(String(longEdgePx))
+  }
+  return menu.getByRole('button', { name: audience === 'gm' ? '导出主持人地图（含秘密）' : '导出玩家地图', exact: true })
 }
 
 export async function openVttExport(page: Page): Promise<void> {

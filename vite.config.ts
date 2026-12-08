@@ -27,6 +27,6 @@ export default defineConfig({
   optimizeDeps: { entries: ['index.html'] },
   // Image work packages, model environments and review outputs are data. They
   // must not trigger source watching while the local editor is being used.
-  server: { watch: { ignored: ['**/work/**', '**/local-data/**'] } },
+  server: { watch: { ignored: ['**/work/**', '**/local-data/**', '**/test-results/**', '**/playwright-report/**'] } },
   test: { include: ['src/**/*.test.ts'], environment: 'node' },
 })

@@ -10,6 +10,7 @@ export default defineConfig({
   testDir: '.',
   testIgnore: [],
   grepInvert: undefined,
+  workers: Number(process.env.SCENEWEAVE_E2E_WORKERS) || 1,
   projects: process.env.SCENEWEAVE_CROSS_BROWSER ? [
     ...(development.projects ?? []), { name: 'firefox', use: { browserName: 'firefox' } },
     { name: 'webkit', use: { browserName: 'webkit' } },
