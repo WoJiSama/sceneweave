@@ -1,0 +1,256 @@
+import { describe, expect, it, vi } from 'vitest'
+import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
+import { WorldStore } from './commands.js'
+import type { ExporterPlugin, ThemePack3D } from './pack.js'
+import { PackRegistry } from './registry.js'
+import { parseWorldBlueprint, serializeWorldBlueprint } from './validate.js'
+import type { LightV2, OpeningV2, PointMm, PropV2, ResolvedMaskPolygonV2, WallV2, WorldDocumentV2 } from './world.js'
+
+const floorId = 'ground'
+const rect = (x0: number, y0: number, x1: number, y1: number): PointMm[] =>
+  [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }]
+
+function prop(id: string, x: number, patch: Partial<PropV2> = {}): PropV2 {
+  return {
+    id, floorId, name: id, category: 'generic', positionMm: { x, y: 700 }, elevationMm: 0, rotationDeg: 0,
+    sizeMm: { width: 300, depth: 300, height: 600 }, layer: 'object', visibility: 'public', ...patch,
+  }
+}
+
+function light(id: string, x: number, patch: Partial<LightV2> = {}): LightV2 {
+  return { id, floorId, positionMm: { x, y: 700 }, color: '#fff', radiusMm: 1200, intensity: 1, elevationMm: 700, visibility: 'public', ...patch }
+}
+
+function opening(id: string, offset: number, patch: Partial<OpeningV2> = {}): OpeningV2 {
+  return {
+    id, wallId: 'shared', kind: 'door', centerOffsetMm: offset, widthMm: 400,
+    sillMm: 0, heightMm: 2000, state: 'closed', locked: false, secret: false, revealed: false, ...patch,
+  }
+}
+
+function wall(id: string, roomIds: string[], openings: OpeningV2[] = []): WallV2 {
+  return {
+    id, floorId, style: 'tavern-masonry', startMm: { x: 4000, y: 0 }, endMm: { x: 4000, y: 4000 },
+    thicknessMm: 260, heightMm: 2500, elevationMm: 0, roomIds, blocksSight: true, blocksMovement: true, openings,
+  }
+}
+
+function world(): WorldDocumentV2 {
+  const roof = { style: 'gable', material: 'terracotta', overhangMm: 420, pitchDeg: 33, ridgeAxis: 'auto' } as const
+  return {
+    format: 'sceneweave-world', schemaVersion: 2, id: 'example', name: 'Example', packId: 'pack',
+    environment: { timeOfDay: 'dusk', weather: 'clear', artStyle2D: 'original', sunAzimuthDeg: 135, sunElevationDeg: 12 },
+    floors: [
+      { id: floorId, name: 'Ground', index: 0, elevationMm: 0, boundsMm: { x: -1000, y: -1000, width: 14000, height: 7000 } },
+      { id: 'upper', name: 'Upper', index: 1, elevationMm: 2500, boundsMm: { x: 0, y: 0, width: 0, height: 0 } },
+    ],
+    buildings: [
+      { id: 'inn', floorId, name: 'Inn', roomIds: ['lobby', 'vault'], wallStyle: 'tavern-masonry',
+        roof: { ...roof, hasChimney: true, chimneyPositionMm: { x: 4500, y: 2000 } }, visibility: 'public' },
+      { id: 'private-building', floorId, name: 'Private', roomIds: ['annex'], wallStyle: 'tavern-masonry', roof, visibility: 'gm' },
+    ],
+    rooms: [
+      { id: 'lobby', floorId, buildingId: 'inn', name: 'Lobby', purpose: 'hall', polygonMm: rect(0, 0, 4000, 4000),
+        visibility: 'public', elevationMm: 0, floorMaterial: 'wood-floor', floorTextureAssetId: 'wood' },
+      { id: 'vault', floorId, buildingId: 'inn', name: 'Vault', purpose: 'vault', polygonMm: rect(4000, 0, 6800, 4000),
+        visibility: 'gm', elevationMm: 0, floorMaterial: 'stone-floor', floorTextureAssetId: 'private-floor' },
+      { id: 'annex', floorId, buildingId: 'private-building', name: 'Annex', purpose: 'vault', polygonMm: rect(10000, 0, 12000, 4000),
+        visibility: 'gm', elevationMm: 0, floorMaterial: 'basalt-floor' },
+    ],
+    walls: [
+      wall('shared', ['lobby', 'vault'], [opening('ordinary-door', 600), opening('secret-door', 1600, { secret: true, locked: true }),
+        opening('found-door', 2600, { secret: true, revealed: true })]),
+      wall('vault-wall', ['vault']),
+      { ...wall('annex-wall', ['annex']), buildingId: 'private-building' },
+      { ...wall('free-wall', []), buildingId: 'private-building' },
+    ],
+    terrainAreas: [
+      { id: 'grass', floorId, kind: 'ground', polygonMm: rect(0, 0, 13000, 5000), priority: 0,
+        elevationMm: 0, material: 'ground-grass', visibility: 'public', textureAssetId: 'grass-texture' },
+      { id: 'secret-water', floorId, kind: 'water', polygonMm: rect(9000, 0, 10000, 4000), priority: 1,
+        elevationMm: -300, material: 'water-stream', visibility: 'gm', textureAssetId: 'private-water' },
+    ],
+    paths: [{ id: 'secret-road', floorId, kind: 'road', centerlineMm: [{ x: 5000, y: 0 }, { x: 6000, y: 1000 }],
+      widthMm: 700, elevationMm: 0, material: 'path-gravel', visibility: 'gm' }],
+    props: [prop('visible-prop', 1000, { roomId: 'lobby', textureAssetId: 'art', sideTextureAssetId: 'side', modelAssetId: 'model',
+      extras: { privatePackData: 'private data' } }), prop('on-threshold', 4000), prop('private-prop', 1000, { visibility: 'gm' }),
+    prop('wrong-room-reference', 1200, { roomId: 'vault', textureAssetId: 'private-prop-art' }),
+    prop('inside-vault', 4500, { roomId: 'lobby', textureAssetId: 'private-prop-art' }), prop('unassigned-vault-prop', 5000),
+    prop('upstairs', 17000, { floorId: 'upper' })],
+    lights: [light('visible-light', 1200), light('private-light', 1200, { visibility: 'gm' }),
+      light('inside-vault-light', 5500), light('wrong-room-light', 1500, { roomId: 'vault' })],
+    privacyMasks: [
+      { id: 'mask-private-name', floorId, polygonMm: rect(-1000, -1000, 6000, 5000), preservePublicRooms: true },
+      { id: 'mask-second', floorId, polygonMm: rect(3500, -500, 7500, 4500), preservePublicRooms: false },
+    ],
+    notes: [
+      { id: 'player-note', floorId, positionMm: { x: 1000, y: 1000 }, kind: 'label', text: 'Welcome', visibility: 'public' },
+      { id: 'private-note', floorId, positionMm: { x: 5500, y: 1000 }, kind: 'clue', text: 'Vault coordinates', visibility: 'gm' },
+    ],
+    assets: Object.fromEntries(['wood', 'grass-texture', 'art', 'side', 'model', 'private-floor', 'private-water', 'private-prop-art', 'unused']
+      .map(id => [id, { id, mimeType: id === 'model' ? 'model/gltf-binary' : 'image/png' }])),
+  }
+}
+
+function maskContains(masks: ResolvedMaskPolygonV2[], p: PointMm): boolean {
+  return masks.some(mask => pointInPolygonMm(p, mask.outerMm) && !mask.holesMm.some(hole => pointInPolygonMm(p, hole)))
+}
+
+describe('audience filtering', () => {
+  it('treats vertices, shared edges and closed-ring end points as outside the interior', () => {
+    const polygon = rect(0, 0, 200, 200)
+    polygon.push(polygon[0])
+    expect(pointInPolygonMm({ x: 100, y: 100 }, polygon)).toBe(true)
+    expect(pointInPolygonMm({ x: 0, y: 100 }, polygon)).toBe(false)
+    expect(pointInPolygonMm({ x: 200, y: 200 }, polygon)).toBe(false)
+    expect(pointInPolygonMm({ x: -1, y: 100 }, polygon)).toBe(false)
+    expect(pointInPolygonMm({ x: 100, y: 100 }, [...polygon].reverse())).toBe(true)
+  })
+
+  it('removes private topology, occupants, extras and unreferenced assets before derivation', () => {
+    const doc = world()
+    const gm = filterWorldForAudience(doc, 'gm')
+    const player = filterWorldForAudience(doc, 'player')
+
+    expect(gm.rooms).toHaveLength(3)
+    expect(gm.walls[0].openings).toHaveLength(3)
+    expect(gm.props).toHaveLength(6)
+    expect(gm.lights).toHaveLength(4)
+    expect(gm.notes).toHaveLength(2)
+    expect(gm.privacyMasks[0].holesMm).toHaveLength(1)
+    expect(player.rooms.map(room => room.id)).toEqual(['lobby'])
+    expect(player.buildings).toMatchObject([{ id: 'inn', roomIds: ['lobby'], roof: { hasChimney: false } }])
+    expect(player.buildings[0].roof.chimneyPositionMm).toBeUndefined()
+    expect(player.walls.map(wall => wall.id)).toEqual(['shared', 'free-wall'])
+    expect(player.walls[1].buildingId).toBeUndefined()
+    expect(player.walls[0]).toMatchObject({ roomIds: ['lobby'], startMm: doc.walls[0].startMm, endMm: doc.walls[0].endMm })
+    expect(player.walls[0].openings.map(opening => opening.id)).toEqual(['ordinary-door', 'found-door'])
+    expect(player.props.map(prop => prop.id)).toEqual(['visible-prop', 'on-threshold'])
+    expect(player.props[0].extras).toBeUndefined()
+    expect(player.lights.map(light => light.id)).toEqual(['visible-light'])
+    expect(player.notes.map(note => note.id)).toEqual(['player-note'])
+    expect(player.terrainAreas.map(area => area.id)).toEqual(['grass'])
+    expect(player.paths).toEqual([])
+    expect(Object.keys(player.assets).sort()).toEqual(['art', 'grass-texture', 'model', 'side', 'wood'])
+    expect(doc.walls[0].openings).toHaveLength(3)
+    expect(doc.props[0].extras).toBeDefined()
+  })
+
+  it('unions masks, retains holes for public rooms and covers rooms missing manual masks', () => {
+    const doc = world()
+    const { privacyMasks } = filterWorldForAudience(doc, 'player')
+    expect(privacyMasks).toHaveLength(2)
+    expect(privacyMasks[0].holesMm).toHaveLength(1)
+    expect(privacyMasks.map(mask => mask.id)).toEqual(['mask:0', 'mask:1'])
+    expect(maskContains(privacyMasks, { x: 3750, y: 2000 })).toBe(false)
+    expect(maskContains(privacyMasks, { x: 6500, y: 2000 })).toBe(true)
+    expect(maskContains(privacyMasks, { x: 11000, y: 2000 })).toBe(true)
+    expect(filterWorldForAudience({ ...doc, privacyMasks: [] }, 'player').privacyMasks).toEqual([])
+  })
+
+  it('isolates an explicit floor and uses geometry when its stored bounds are empty', () => {
+    const doc = world()
+    expect(filterWorldForAudience(doc, 'player').boundsMm).toEqual(doc.floors[0].boundsMm)
+    const view = filterWorldForAudience(doc, 'player', 'upper')
+    expect(view.floor.id).toBe('upper')
+    expect(view.props.map(prop => prop.id)).toEqual(['upstairs'])
+    expect(view.boundsMm).toEqual({ x: 17000, y: 700, width: 1, height: 1 })
+    expect(view.privacyMasks).toEqual([])
+    expect(() => filterWorldForAudience(doc, 'player', 'missing')).toThrow(/floor not found/)
+  })
+})
+
+describe('world blueprints', () => {
+  it('round trips valid v2 data and retains JSON extras while skipping unknown schema fields', () => {
+    const doc = world()
+    doc.extras = { future: [false, { tuning: 0.45, tags: ['x', null] }] }
+    const parsed = parseWorldBlueprint({ ...doc, futureField: 1 })
+    expect(parsed).toEqual(doc)
+    expect(parseWorldBlueprint(serializeWorldBlueprint(parsed))).toEqual(doc)
+  })
+
+  it.each(['__proto__', 'constructor', 'prototype'])('rejects the raw key %s even in an unknown branch', key => {
+    const raw = serializeWorldBlueprint(world())
+    const json = raw.replace(/}$/, `,"unknown":[{"${key}":{"polluted":true}}]}`)
+    expect(() => parseWorldBlueprint(json)).toThrow(/Unsafe JSON key/)
+  })
+
+  it('rejects poisoned objects, other versions and malformed physical geometry', () => {
+    const doc = world()
+    const poisoned: unknown = JSON.parse('{"nested":{"__proto__":{"polluted":true}}}')
+    expect(() => parseWorldBlueprint({ ...doc, extras: poisoned })).toThrow(/Unsafe JSON key/)
+    expect(() => parseWorldBlueprint({ ...doc, extras: { __proto__: { polluted: true } } })).toThrow(/plain JSON/)
+    expect(() => parseWorldBlueprint({ ...doc, schemaVersion: 3 })).toThrow()
+    expect(() => parseWorldBlueprint({ ...doc, props: [prop('fractional', 0.5)] })).toThrow()
+    expect(() => parseWorldBlueprint({ ...doc, walls: [wall('wrong', ['lobby'], [opening('door', 500)])] })).toThrow(/containing wall/)
+  })
+})
+
+describe('world commands', () => {
+  it('publishes atomic frozen snapshots and supports undo, redo and divergent edits', () => {
+    const initial = world()
+    const store = new WorldStore(initial)
+    const listener = vi.fn()
+    const unsubscribe = store.subscribe(listener)
+    const snapshot = store.getSnapshot()
+    const pos = { x: 1500, y: 1700 }
+
+    expect(store.canUndo()).toBe(false)
+    expect(store.setEnvironment({ timeOfDay: 'night' })).toBe(true)
+    expect(store.updateProp('visible-prop', { positionMm: pos, elevationMm: 780, rotationDeg: 20 })).toBe(true)
+    const raised = store.getSnapshot()
+    pos.x = 2200
+    expect(raised.props[0]).toMatchObject({ positionMm: { x: 1500, y: 1700 }, elevationMm: 780, rotationDeg: 20 })
+    expect(Object.isFrozen(raised.props[0].positionMm)).toBe(true)
+    expect(raised.rooms).toBe(snapshot.rooms)
+    expect(store.updateBuildingRoof('inn', { style: 'hip' })).toBe(true)
+    expect(store.toggleOpeningState('shared', 'ordinary-door')).toBe(true)
+    const edited = store.getSnapshot()
+    expect(edited.walls[0].openings[0].state).toBe('open')
+    expect(edited.buildings[0].roof.style).toBe('hip')
+    expect(store.toggleOpeningState('shared', 'secret-door')).toBe(false)
+    expect(store.updateProp('missing', { rotationDeg: 10 })).toBe(false)
+    expect(() => store.updateProp('visible-prop', { positionMm: { x: 1.2, y: 0 } })).toThrow()
+    expect(store.getSnapshot()).toBe(edited)
+    expect(listener).toHaveBeenCalledTimes(4)
+
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot().walls[0].openings[0].state).toBe('closed')
+    expect(store.setEnvironment({ timeOfDay: 'night' })).toBe(false)
+    expect(store.canRedo()).toBe(true)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(edited)
+    unsubscribe()
+    expect(store.undo()).toBe(true)
+    expect(store.updateBuildingRoof('inn', { style: 'flat' })).toBe(true)
+    expect(store.canRedo()).toBe(false)
+    expect(listener).toHaveBeenCalledTimes(6)
+    expect(initial.props[0].positionMm).toEqual({ x: 1000, y: 700 })
+  })
+})
+
+describe('pack registry', () => {
+  it('resolves packs and exporters by ID and disposes each pack once', () => {
+    const registry = new PackRegistry()
+    const pack: ThemePack3D = {
+      id: 'pack', name: 'Pack', description: 'Test pack',
+      getAtmosphere: vi.fn(), getSurfaceMaterial: vi.fn(), getRoofMaterial: vi.fn(), getWallMaterials: vi.fn(),
+      buildProp: () => null, disposeTextures: vi.fn(),
+    }
+    const exporter: ExporterPlugin = { id: 'json', name: 'JSON', extension: 'json',
+      exportView: view => ({ filename: 'view.json', mimeType: 'application/json', data: JSON.stringify(view) }) }
+    registry.registerPack(pack)
+    registry.registerExporter(exporter)
+    expect(() => registry.registerPack(pack)).toThrow(/already registered/)
+    expect(() => registry.registerExporter(exporter)).toThrow(/already registered/)
+    expect(registry.listPacks()).toEqual([pack])
+    expect(registry.listExporters()).toEqual([exporter])
+    expect(registry.getPack(pack.id)).toBe(pack)
+    expect(registry.getExporter(exporter.id)).toBe(exporter)
+    registry.disposeAll()
+    registry.disposeAll()
+    expect(pack.disposeTextures).toHaveBeenCalledOnce()
+    expect(registry.getPack(pack.id)).toBeUndefined()
+    expect(registry.listExporters()).toEqual([])
+  })
+})

@@ -1,0 +1,193 @@
+import polygonClipping from 'polygon-clipping'
+import type { MultiPolygon, Polygon, Ring } from 'polygon-clipping'
+import type {
+  Audience,
+  BoundsMm,
+  Id,
+  PointMm,
+  PrivacyMaskV2,
+  ResolvedMaskPolygonV2,
+  WorldDocumentV2,
+  WorldViewV2,
+} from './world.js'
+
+/** The boundary is excluded. Shared walls and door thresholds belong to neither room interior. */
+export function pointInPolygonMm(pt: PointMm, poly: PointMm[]): boolean {
+  let inside = false
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[j]
+    const b = poly[i]
+    const cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x)
+    if (cross === 0 && pt.x >= Math.min(a.x, b.x) && pt.x <= Math.max(a.x, b.x)
+      && pt.y >= Math.min(a.y, b.y) && pt.y <= Math.max(a.y, b.y)) return false
+    if ((a.y > pt.y) !== (b.y > pt.y) && (b.y > a.y ? cross > 0 : cross < 0)) inside = !inside
+  }
+  return inside
+}
+
+function polygon(points: PointMm[]): Polygon {
+  return [points.map(({ x, y }) => [x, y])]
+}
+
+function ringPoints(ring: Ring): PointMm[] {
+  return ring.slice(0, -1).map(([x, y]) => ({ x, y }))
+}
+
+function resolvedMasks(shapes: MultiPolygon, floorId: Id, prefix: string): ResolvedMaskPolygonV2[] {
+  return shapes.map(([outer, ...holes], index) => ({
+    id: `${prefix}:${index}`,
+    floorId,
+    outerMm: ringPoints(outer),
+    holesMm: holes.map(ringPoints),
+  }))
+}
+
+function gmMasks(masks: PrivacyMaskV2[], publicRooms: Polygon[]): ResolvedMaskPolygonV2[] {
+  return masks.flatMap(mask => {
+    const subject = polygon(mask.polygonMm)
+    const shapes = mask.preservePublicRooms && publicRooms.length
+      ? polygonClipping.difference(subject, ...publicRooms)
+      : polygonClipping.union(subject)
+    return resolvedMasks(shapes, mask.floorId, mask.id)
+  })
+}
+
+function enclosingBounds(points: Iterable<PointMm>, origin: PointMm): BoundsMm {
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const { x, y } of points) {
+    minX = Math.min(minX, x)
+    minY = Math.min(minY, y)
+    maxX = Math.max(maxX, x)
+    maxY = Math.max(maxY, y)
+  }
+  if (minX === Infinity) return { x: origin.x, y: origin.y, width: 1, height: 1 }
+  const x = Math.floor(minX)
+  const y = Math.floor(minY)
+  return { x, y, width: Math.max(1, Math.ceil(maxX) - x), height: Math.max(1, Math.ceil(maxY) - y) }
+}
+
+export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience, floorId?: Id): WorldViewV2 {
+  const floor = floorId === undefined ? doc.floors[0] : doc.floors.find(candidate => candidate.id === floorId)
+  if (!floor) throw new Error(`World floor not found${floorId === undefined ? '' : `: ${floorId}`}`)
+
+  const player = audience === 'player'
+  const onFloor = (entity: { floorId: Id }) => entity.floorId === floor.id
+  const visibleOnFloor = (entity: { floorId: Id; visibility: string }) =>
+    onFloor(entity) && (!player || entity.visibility === 'public')
+  const floorRooms = doc.rooms.filter(onFloor)
+  const publicRooms = floorRooms.filter(room => room.visibility === 'public')
+  const publicRoomIds = new Set(publicRooms.map(room => room.id))
+  const privateRooms = doc.rooms.filter(room => room.visibility !== 'public')
+  const privateRoomIds = new Set(privateRooms.map(room => room.id))
+  const hiddenRooms = privateRooms.filter(onFloor)
+  const inHiddenRoom = (position: PointMm) => hiddenRooms.some(room => pointInPolygonMm(position, room.polygonMm))
+  const visibleOccupant = (entity: { floorId: Id; visibility: string; roomId?: Id; positionMm: PointMm }) =>
+    visibleOnFloor(entity) && (!player || ((entity.roomId === undefined || !privateRoomIds.has(entity.roomId))
+      && !inHiddenRoom(entity.positionMm)))
+
+  const buildings = doc.buildings.filter(visibleOnFloor).flatMap(building => {
+    if (!player) return [building]
+    const roomIds = building.roomIds.filter(id => publicRoomIds.has(id))
+    if (!roomIds.length) return []
+    const roof = { ...building.roof }
+    const chimney = roof.chimneyPositionMm
+    if (chimney && (inHiddenRoom(chimney) || doc.props.some(prop => onFloor(prop)
+      && prop.positionMm.x === chimney.x && prop.positionMm.y === chimney.y && !visibleOccupant(prop)))) {
+      delete roof.chimneyPositionMm
+      roof.hasChimney = false
+    }
+    return [{ ...building, roomIds, roof }]
+  })
+  const buildingIds = new Set(buildings.map(building => building.id))
+  function visibleBuildingRef<T extends { buildingId?: Id }>(entity: T): T {
+    if (!player || entity.buildingId === undefined || buildingIds.has(entity.buildingId)) return entity
+    const filtered = { ...entity }
+    delete filtered.buildingId
+    return filtered
+  }
+  const rooms = (player ? publicRooms : floorRooms).map(visibleBuildingRef)
+  const walls = doc.walls.filter(onFloor).flatMap(wall => {
+    if (!player) return [wall]
+    const roomIds = wall.roomIds.filter(id => publicRoomIds.has(id))
+    if (wall.roomIds.length && !roomIds.length) return []
+    const openings = wall.openings.filter(opening => !opening.secret || opening.revealed)
+    return [visibleBuildingRef({ ...wall, roomIds, openings })]
+  })
+
+  const props = doc.props.filter(visibleOccupant).map(prop => {
+    if (!player || prop.extras === undefined) return prop
+    const filtered = { ...prop }
+    delete filtered.extras
+    return filtered
+  })
+  const lights = doc.lights.filter(visibleOccupant)
+  const terrainAreas = doc.terrainAreas.filter(visibleOnFloor)
+  const paths = doc.paths.filter(visibleOnFloor)
+  const notes = doc.notes.filter(visibleOnFloor)
+
+  const masks = doc.privacyMasks.filter(onFloor)
+  const publicRoomPolygons = publicRooms.map(room => polygon(room.polygonMm))
+  let privacyMasks: ResolvedMaskPolygonV2[]
+  if (player) {
+    const subjects = masks.map(mask => polygon(mask.polygonMm))
+    if (doc.privacyMasks.length) subjects.push(...hiddenRooms.map(room => polygon(room.polygonMm)))
+    const [first, ...rest] = subjects
+    let shapes = first ? polygonClipping.union(first, ...rest) : []
+    if (shapes.length && publicRoomPolygons.length && masks.some(mask => mask.preservePublicRooms)) {
+      shapes = polygonClipping.difference(shapes, ...publicRoomPolygons)
+    }
+    // Resolved geometry has view-local IDs, so neither hidden room IDs nor source mask IDs carry through.
+    privacyMasks = resolvedMasks(shapes, floor.id, 'mask')
+  } else {
+    privacyMasks = gmMasks(masks, publicRoomPolygons)
+  }
+
+  const referencedAssets = new Set<Id | undefined>()
+  if (player) {
+    for (const room of rooms) referencedAssets.add(room.floorTextureAssetId)
+    for (const area of terrainAreas) referencedAssets.add(area.textureAssetId)
+    for (const prop of props) {
+      referencedAssets.add(prop.textureAssetId)
+      referencedAssets.add(prop.sideTextureAssetId)
+      referencedAssets.add(prop.modelAssetId)
+    }
+  }
+  const assets = player
+    ? Object.fromEntries(Object.entries(doc.assets).filter(([id]) => referencedAssets.has(id)))
+    : doc.assets
+
+  function* visiblePoints() {
+    for (const room of rooms) yield* room.polygonMm
+    for (const wall of walls) yield* [wall.startMm, wall.endMm]
+    for (const area of terrainAreas) yield* area.polygonMm
+    for (const path of paths) yield* path.centerlineMm
+    for (const mask of privacyMasks) yield* mask.outerMm
+    for (const entity of [...props, ...lights, ...notes]) yield entity.positionMm
+  }
+  const boundsMm = floor.boundsMm.width > 0 && floor.boundsMm.height > 0
+    ? floor.boundsMm
+    : enclosingBounds(visiblePoints(), floor.boundsMm)
+
+  return {
+    sourceId: doc.id,
+    name: doc.name,
+    packId: doc.packId,
+    audience,
+    environment: doc.environment,
+    floor,
+    boundsMm,
+    buildings,
+    rooms,
+    walls,
+    terrainAreas,
+    paths,
+    props,
+    lights,
+    privacyMasks,
+    notes,
+    assets,
+  }
+}
