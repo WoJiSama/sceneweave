@@ -1,9 +1,7 @@
 import { strFromU8, unzipSync } from 'fflate'
 import polygonClipping from 'polygon-clipping'
 import type { Polygon } from 'polygon-clipping'
-import { sha256Bytes } from '../../shared/project/binary.js'
-import { inspectImageBytes } from '../../shared/project/image-bytes.js'
-import { PACKAGE_LIMITS } from '../../shared/project/limits.js'
+import { ARCHIVE_LIMITS, inspectImageBytes, sha256Bytes } from '../core/image-inspect.js'
 import { pointInPolygonMm } from '../core/audience.js'
 import { assertSafeJsonKeys, parseWorldBlueprint } from '../core/validate.js'
 import type {
@@ -694,7 +692,7 @@ export function convertV1ArchiveBytesToWorldV2(
   archiveBytes: Uint8Array,
   options: BridgeOptions & { includeAssetDataUrls?: boolean } = {},
 ): WorldDocumentV2 {
-  if (archiveBytes.length > PACKAGE_LIMITS.compressedBytes) throw new Error('V1 archive exceeds its compressed size limit')
+  if (archiveBytes.length > ARCHIVE_LIMITS.compressedBytes) throw new Error('V1 archive exceeds its compressed size limit')
   let expandedSize = 0
   const expectedSizes = new Map<string, number>()
   const entries = unzipSync(archiveBytes, {
@@ -703,8 +701,8 @@ export function convertV1ArchiveBytesToWorldV2(
       if (!scene && (options.includeAssetDataUrls === false || !imageEntry.test(name))) return false
       if (expectedSizes.has(name)) throw new Error(`Duplicate v1 archive entry: ${name}`)
       expandedSize += originalSize
-      if (originalSize < 1 || originalSize > (scene ? PACKAGE_LIMITS.sceneBytes : PACKAGE_LIMITS.imageBytes)
-        || expandedSize > PACKAGE_LIMITS.expandedBytes) throw new Error(`V1 archive entry exceeds its size limit: ${name}`)
+      if (originalSize < 1 || originalSize > (scene ? ARCHIVE_LIMITS.sceneBytes : ARCHIVE_LIMITS.imageBytes)
+        || expandedSize > ARCHIVE_LIMITS.expandedBytes) throw new Error(`V1 archive entry exceeds its size limit: ${name}`)
       expectedSizes.set(name, originalSize)
       return true
     },

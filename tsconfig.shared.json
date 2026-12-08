@@ -8,9 +8,9 @@
     "strict": true,
     "skipLibCheck": true,
     "verbatimModuleSyntax": true,
-    "rootDir": "src/shared",
+    "rootDir": "src/v2/core",
     "noEmit": true
   },
-  "include": ["src/shared/**/*.ts"],
-  "exclude": ["src/shared/**/*.test.ts"]
+  "include": ["src/v2/core/**/*.ts"],
+  "exclude": ["src/v2/core/**/*.test.ts"]
 }

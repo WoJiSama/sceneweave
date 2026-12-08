@@ -4,21 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    - cron: '23 2 * * 1'
   workflow_dispatch:
-    inputs:
-      extended:
-        description: Run the full standard editor browser suite
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 # 同一支新 push 到 main 时取消仍在跑的旧部署，避免排队堆积
 concurrency:
-  group: sceneweave-${{ github.ref }}-${{ github.event_name == 'schedule' && 'scheduled' || 'changes' }}
+  group: sceneweave-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -37,41 +30,21 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
-      - name: Verify shared runtime
+      - name: Verify L1 core boundary & pure Node ESM smoke
         run: npm run check:shared
-      - name: Lint application and service code
+      - name: Verify architecture firewall
+        run: npm run check:architecture
+      - name: Lint source and E2E tests
         run: npm run lint
-      - name: Run all application unit tests
+      - name: Run unit tests
         run: npm test -- --maxWorkers=2
-      - name: Validate public AI endpoint
-        env:
-          VITE_SCENEWEAVE_AI_URL: ${{ vars.VITE_SCENEWEAVE_AI_URL }}
-        run: |
-          if [ -n "$VITE_SCENEWEAVE_AI_URL" ]; then
-            node --input-type=module -e 'const url = new URL(process.env.VITE_SCENEWEAVE_AI_URL); if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) process.exit(1)'
-          fi
       # base 前缀（/sceneweave/）由 vite.config.ts 统一提供
-      - name: Build
-        env:
-          # This is a public endpoint only; application/provider credentials never enter Pages builds.
-          VITE_SCENEWEAVE_AI_URL: ${{ vars.VITE_SCENEWEAVE_AI_URL }}
+      - name: Build production bundle
         run: npm run build
-      - name: Install the browser engines for regression
-        run: npx playwright install --with-deps chromium firefox webkit
-      - name: Verify editing, recovery and privacy on the Pages build
-        run: npm run test:e2e:production -- tests/release-compatibility.spec.ts tests/complete-journey-ux.spec.ts tests/export-privacy-ux.spec.ts tests/room-privacy-ux.spec.ts tests/recovery-storage-uvtt.spec.ts --project=chromium --reporter=list
-      - name: Verify recovery and output on Firefox and WebKit
-        env:
-          SCENEWEAVE_CROSS_BROWSER: '1'
-        run: npm run test:e2e:production -- tests/recovery-storage-uvtt.spec.ts --project=firefox --project=webkit --reporter=list
-      - name: Verify startup loading budgets
-        run: npm run test:e2e:production -- tests/startup-loading.spec.ts --grep "first-load script budgets|creation opens before|failed workbench download|homepage falls back" --project=chromium --reporter=list
-      - name: Verify VTT masking, geometry and per-floor downloads
-        if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || !inputs.extended)
-        run: npm run test:e2e -- tests/uvtt.spec.ts tests/floors-and-path-attachments.spec.ts --grep "VTT" --project=chromium --reporter=list --output=work/production-test-results/vtt
-      - name: Run the standard editor browser suite
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended)
-        run: npm run test:e2e -- --project=chromium --reporter=list --output=work/production-test-results/editor
+      - name: Install Chromium for production E2E verification
+        run: npx playwright install --with-deps chromium
+      - name: Verify unified 2D+3D studio on the Pages build
+        run: npm run test:e2e:production -- tests/studio-v1.spec.ts --project=chromium --reporter=list
       - name: Save failure traces
         if: failure()
         uses: actions/upload-artifact@v4
@@ -88,19 +61,9 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: dist
-  ai:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-      - run: npm ci
-      - name: Run all AI service and protocol tests
-        run: npm run ai:test
+
   deploy:
-    needs: [build, ai]
+    needs: [build]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:

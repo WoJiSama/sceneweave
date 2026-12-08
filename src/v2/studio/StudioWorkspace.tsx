@@ -4,7 +4,7 @@ import {
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { BufferGeometry, Camera, Material, Object3D, Texture } from 'three'
-import { inspectImageBytes } from '../../shared/project/image-bytes.js'
+import { inspectImageBytes } from '../core/image-inspect.js'
 import { filterWorldForAudience, pointInPolygonMm } from '../core/audience.js'
 import type { WorldStore } from '../core/commands.js'
 import { PackRegistry } from '../core/registry.js'
