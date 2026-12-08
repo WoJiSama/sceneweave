@@ -1,6 +1,7 @@
 import { openSamples, openWorkspaceModule, openVisualTask } from './workspace-navigation-helpers'
-import { projectBackupButton, reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
 import { visualBase } from '../src/shared/visual/base.js'
+import { canvasGroundId, isFloorSizedCanvasGround } from '../src/shared/model/canvas-ground'
 import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import type { Workspace } from '../src/application/workspace/workspace'
@@ -13,10 +14,10 @@ test.afterEach(async ({ page }, info) => {
   expect(errors.get(page)).toEqual([])
 })
 async function settled(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 40_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 40_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 40_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 40_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 40_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 40_000 })
 }
 async function current(page: Page) {
   return page.evaluate(async () => {
@@ -34,7 +35,7 @@ async function openSample(page: Page, name: string) {
   await expect(dialog).toHaveCount(0); await settled(page)
 }
 
-test('original visual blank entry preserves the current scene on cancel and saves an empty full resource closure', async ({ page }, info) => {
+test('original visual blank entry preserves the current scene on cancel and saves an editable ground and full resource closure', async ({ page }, info) => {
   test.setTimeout(120_000)
   await openSample(page, '潮声浅湾 · 连续海岸')
   const original = await current(page)
@@ -43,7 +44,8 @@ test('original visual blank entry preserves the current scene on cancel and save
   await create.click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await expect(dialog.getByLabel('原创素材组', { exact: true })).toHaveValue('original')
-  await expect(dialog.getByLabel('原创素材组', { exact: true })).toContainText('通用视觉 · 24项')
+  await expect(dialog.getByLabel('原创素材组', { exact: true }).locator('option[value="original"]')).toHaveText('通用视觉')
+  await openDetailsBySummary(dialog, /^画布尺寸$/)
   await expect(dialog.getByLabel('画布宽度', { exact: true })).toHaveValue('24')
   await expect(dialog.getByLabel('画布高度', { exact: true })).toHaveValue('18')
   await dialog.getByLabel('场景名称', { exact: true }).fill('取消不创建视觉空白')
@@ -52,7 +54,7 @@ test('original visual blank entry preserves the current scene on cancel and save
   expect((await current(page)).contentHash).toBe(original.contentHash)
   await create.click()
   await dialog.getByLabel('场景名称', { exact: true }).fill('原创素材视觉空白')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog).toHaveCount(0, { timeout: 45_000 }); await settled(page)
   const created = await current(page)
   expect(created.sceneId).not.toBe(original.sceneId)
@@ -62,7 +64,15 @@ test('original visual blank entry preserves the current scene on cancel and save
   expect(Object.keys(created.document.assets)).toHaveLength(24)
   expect(Object.keys(created.document.materials)).toHaveLength(7)
   expect(Object.keys(created.document.propDefinitions)).toHaveLength(17)
-  for (const key of ['vertices', 'walls', 'openings', 'rooms', 'props', 'regions', 'notes', 'terrainAreas', 'terrainEdges', 'terrainConnections', 'paths', 'prefabInstances', 'scatterGroups', 'entityLayers'] as const) expect(created.document[key]).toEqual({})
+  for (const key of ['vertices', 'walls', 'openings', 'rooms', 'props', 'regions', 'notes', 'terrainEdges', 'terrainConnections', 'paths', 'prefabInstances', 'scatterGroups'] as const) expect(created.document[key]).toEqual({})
+  const [floor] = Object.values(created.document.floors)
+  const groundId = canvasGroundId(floor.id)
+  expect(Object.keys(created.document.terrainAreas)).toEqual([groundId])
+  const ground = created.document.terrainAreas[groundId]
+  expect(isFloorSizedCanvasGround(ground, floor)).toBe(true)
+  expect(ground.editLocked).toBe(false)
+  expect(created.document.entityLayers).toEqual({ [groundId]: expect.any(String) })
+  expect(created.document.artStyle).toMatchObject({ tabletopPaint: 1 })
   const saved = await page.evaluate(async ({ originalId, createdId }) => {
     const runtimePath = '/src/platform/browser/runtime.ts', projectPath = '/src/application/workspace/project.ts', helperPath = '/tests/helpers/visual-authoring-browser.ts', visualPath = '/src/shared/visual/types.ts'
     const { projectRepository, validation } = await import(runtimePath) as typeof import('../src/platform/browser/runtime')
@@ -152,7 +162,7 @@ test('player projection, PNG and public cropped PNG ignore private light, fog, f
   await info.attach('visual-private-pair.json', { body: JSON.stringify(pair), contentType: 'application/json' })
 })
 
-test('manual curve drag stays a draft, previews both bound sides, adopts once and undoes once with out-of-scope work intact', async ({ page }, info) => {
+test('manual curve drag stays a draft until Apply, then updates both bound sides in one reversible edit', async ({ page }, info) => {
   test.setTimeout(120_000)
   await openSample(page, '潮声浅湾 · 连续海岸')
   const before = await current(page)
@@ -166,19 +176,14 @@ test('manual curve drag stays a draft, previews both bound sides, adopts once an
   await page.mouse.down(); await page.mouse.move(position.x + position.width / 2 + 4, position.y + position.height / 2 + 3, { steps: 4 }); await page.mouse.up()
   await expect(handle).not.toHaveAttribute('cx', originalX!)
   expect((await current(page)).contentHash).toBe(before.contentHash)
-  await panel.getByRole('button', { name: '预览曲线与边带', exact: true }).click()
-  const candidate = page.locator('.asset-structure-preview')
-  await expect(candidate).toContainText('候选预览', { timeout: 30_000 })
-  const impact = await candidate.getByLabel('待采用视觉操作 ID', { exact: true }).inputValue()
-  expect(impact).toContain('beach-coast'); expect(impact).toContain('beach-sand'); expect(impact).toContain('beach-water')
-  expect((await current(page)).contentHash).toBe(before.contentHash)
-  await expect(candidate.getByRole('button', { name: '采用视觉修改', exact: true })).toBeDisabled()
-  await candidate.getByLabel('确认完整影响范围', { exact: true }).check(); await candidate.getByRole('button', { name: '采用视觉修改', exact: true }).click()
-  await expect(candidate).toHaveCount(0); await settled(page)
+  await panel.getByRole('button', { name: '应用边带', exact: true }).click()
+  await expectDirectEdit(page)
+  await settled(page)
   const adopted = await current(page)
   expect(adopted.revision).toBe(before.revision + 1)
   expect(visualBase(adopted.document)!.boundaries['beach-coast']).not.toEqual(visualBase(before.document)!.boundaries['beach-coast'])
-  expect(adopted.document.terrainAreas['beach-sand'].boundaryMm).not.toEqual(before.document.terrainAreas['beach-sand'].boundaryMm)
+  const affectedSurfaces = ['beach-sand', 'beach-water']
+  for (const id of affectedSurfaces) expect(adopted.document.terrainAreas[id].boundaryMm).not.toEqual(before.document.terrainAreas[id].boundaryMm)
   const unchanged = await page.evaluate(async ({ a, b }) => {
     const path = '/tests/helpers/visual-authoring-browser.ts', helper = await import(path) as typeof import('./helpers/visual-authoring-browser')
     return { before: helper.unchangedVisualScope(a), after: helper.unchangedVisualScope(b) }
@@ -195,7 +200,7 @@ test('manual curve drag stays a draft, previews both bound sides, adopts once an
   const file = await download, path = await file.path(); expect(path).not.toBeNull()
   const bytes = await readFile(path!)
   expect(bytes.subarray(0, 2).toString()).toBe('PK')
-  await info.attach('visual-manual-curve.json', { body: JSON.stringify({ before: before.document.visual, adopted: adopted.document.visual, revision: [before.revision, adopted.revision, undone.revision, redone.revision], impact, downloadBytes: bytes.length }), contentType: 'application/json' })
+  await info.attach('visual-manual-curve.json', { body: JSON.stringify({ before: before.document.visual, adopted: adopted.document.visual, revision: [before.revision, adopted.revision, undone.revision, redone.revision], affectedSurfaces, downloadBytes: bytes.length }), contentType: 'application/json' })
 })
 
 test('natural contour UI keeps its draft separate, updates real shore geometry and survives undo, redo and cold reopen', async ({ page }, info) => {
@@ -204,22 +209,18 @@ test('natural contour UI keeps its draft separate, updates real shore geometry a
   const before = await current(page), original = visualBase(before.document)!.boundaries['beach-coast']
   const panel = await openVisualTask(page, '边界')
   await panel.getByLabel('视觉已有曲线', { exact: true }).selectOption('beach-coast')
-  await panel.locator('summary').filter({ hasText: /^柔和转弯与自然起伏$/ }).click()
+  await openDetailsBySummary(panel, /^柔和转弯与自然起伏$/)
   await panel.getByLabel('视觉轮廓柔和强度', { exact: true }).fill('0.5')
   await panel.getByRole('button', { name: '柔和转弯草稿', exact: true }).click()
   await panel.getByRole('button', { name: '自然起伏草稿', exact: true }).click()
   expect((await current(page)).contentHash).toBe(before.contentHash)
-  await panel.getByRole('button', { name: '预览曲线与边带', exact: true }).click()
-  const candidate = page.locator('.asset-structure-preview')
-  await expect(candidate).toContainText('候选预览', { timeout: 30_000 })
-  const impact = await candidate.getByLabel('待采用视觉操作 ID', { exact: true }).inputValue()
-  for (const id of ['beach-coast', 'beach-sand', 'beach-water']) expect(impact).toContain(id)
-  expect((await current(page)).contentHash).toBe(before.contentHash)
-  const previewImage = info.outputPath('natural-contour-preview.png')
-  await page.screenshot({ path: previewImage }); await info.attach('natural-contour-preview.png', { path: previewImage, contentType: 'image/png' })
-  await candidate.getByLabel('确认完整影响范围', { exact: true }).check()
-  await candidate.getByRole('button', { name: '采用视觉修改', exact: true }).click(); await settled(page)
+  const draftImage = info.outputPath('natural-contour-draft.png')
+  await page.screenshot({ path: draftImage }); await info.attach('natural-contour-draft.png', { path: draftImage, contentType: 'image/png' })
+  await panel.getByRole('button', { name: '应用边带', exact: true }).click()
+  await expectDirectEdit(page)
+  await settled(page)
   const adopted = await current(page), changed = visualBase(adopted.document)!.boundaries['beach-coast']
+  expect(adopted.revision).toBe(before.revision + 1)
   expect(changed.segments).not.toEqual(original.segments)
   expect(changed.binding).toEqual(original.binding)
   expect(changed.segments.map(segment => [segment.id, segment.start, segment.end])).toEqual(original.segments.map(segment => [segment.id, segment.start, segment.end]))
@@ -251,17 +252,16 @@ test('visual history restores an existing light with protection and once undo, k
   await page.getByLabel('命名快照名称', { exact: true }).fill(name)
   await page.getByRole('button', { name: '保存快照', exact: true }).click(); await settled(page)
   const panel = await openVisualTask(page, '灯光')
-  await panel.getByRole('combobox', { name: /^灯光/ }).selectOption(id)
+  await panel.getByLabel('灯光', { exact: true }).selectOption(id)
   await panel.getByLabel('视觉灯光强度', { exact: true }).fill('0.35')
   await panel.getByRole('button', { name: '预览灯光', exact: true }).click()
-  const candidate = page.locator('.asset-structure-preview')
-  const impact = await candidate.getByLabel('待采用视觉操作 ID', { exact: true }).inputValue()
-  expect(impact.split(/\s*[,，、\n]\s*/)).toContain(id)
+  await expectDirectEdit(page)
+  await settled(page)
+  const lightEdited = await current(page), lightsBefore = visualBase(original.document)!.lights
+  expect(visualBase(lightEdited.document)!.lights).toEqual({ ...lightsBefore, [id]: { ...lightsBefore[id], intensity: .35 } })
   const remoteBedroomProps = Object.values(original.document.props).filter(prop => prop.roomId === 'inn-bedroom')
   expect(remoteBedroomProps.length).toBeGreaterThan(0)
-  for (const prop of remoteBedroomProps) expect(impact).not.toContain(prop.id)
-  await candidate.getByLabel('确认完整影响范围', { exact: true }).check()
-  await candidate.getByRole('button', { name: '采用视觉修改', exact: true }).click(); await settled(page)
+  for (const prop of remoteBedroomProps) expect(lightEdited.document.props[prop.id]).toEqual(prop)
   await page.evaluate(async () => {
     const workspace = (Reflect.get(window, '__sceneweaveOutdoorDev') as Dev).workspace
     const prop = Object.values(workspace.getState().project!.document.props)[0]
@@ -281,6 +281,7 @@ test('visual history restores an existing light with protection and once undo, k
   await selectHistoricalLight()
   const changes = page.getByRole('region', { name: '局部恢复差异', exact: true })
   await expect(changes).toContainText('本会话视觉参数')
+  await openDetailsBySummary(changes, /^完整实际范围 · /)
   await expect(changes.getByLabel('局部恢复完整实际范围', { exact: true })).toHaveValue(new RegExp(id))
   expect((await current(page)).contentHash).toBe(beforeRestore.contentHash)
   await page.getByRole('checkbox', { name: '确认恢复完整影响范围', exact: true }).check()
@@ -309,7 +310,7 @@ test('visual history restores an existing light with protection and once undo, k
   const reopened = await current(page)
   await openWorkspaceModule(page, '历史')
   await selectHistoricalLight()
-  await expect(page.getByRole('alert')).toContainText('本会话')
+  await expect(page.locator('.asset-notice[role="alert"]')).toContainText('本会话')
   await expect(changes).toHaveCount(0)
   expect((await current(page)).contentHash).toBe(reopened.contentHash)
   await info.attach('visual-history-protection.json', { body: JSON.stringify({ id, snapshots, revision: [original.revision, beforeRestore.revision, restored.revision, undone.revision], reopenRejected: true }), contentType: 'application/json' })

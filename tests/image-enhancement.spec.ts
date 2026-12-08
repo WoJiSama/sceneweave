@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { unzipSync } from 'fflate'
 import { decodeSelectionMask, encodeSelectionMask } from '../src/shared/image-import/selection-mask'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel, selectKeyboardProp } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary, openFileMenu } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 const width = 96, height = 64
@@ -55,8 +55,9 @@ async function mark(dialog: Locator, mode: string, points: Point[]): Promise<voi
 
 async function createSourceProject(page: Page, info: TestInfo, contaminatedEdge = false, contour = false) {
   await createKeyboardProject(page, '画质候选前的工程')
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  const file = await openFileMenu(page)
+  await openDetailsBySummary(file, /^更多文件操作$/)
+  await file.getByRole('button', { name: '从图片拆件新建', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   await dialog.getByRole('group', { name: '图片导入阶段', exact: true }).getByRole('button', { name: '原图与标定', exact: true }).click()
   await dialog.getByLabel('图片转工程原图', { exact: true }).setInputFiles({ name: 'quality-source.png', mimeType: 'image/png', buffer: sourcePng(contaminatedEdge, contour) })
@@ -300,9 +301,11 @@ test('local quality scopes survive review while stale candidates cannot replace 
   await paintScope(page, panel, [{ x: 15, y: 12 }, { x: 21, y: 16 }])
   await (await generate(panel, 3)).nth(2).click()
   await panel.getByRole('button', { name: '在场景中预览', exact: true }).click()
-  await expect(page.getByRole('button', { name: '取消图像预览', exact: true })).toBeVisible({ timeout: 60000 })
-  await page.getByRole('button', { name: '取消图像预览', exact: true }).click()
-  await page.getByTestId('scene-asset-editor').getByRole('button', { name: '继续编辑素材', exact: true }).click()
+  const cancelPreview = page.getByRole('button', { name: '取消图像预览', exact: true })
+  await expect(cancelPreview).toBeVisible({ timeout: 60000 })
+  await cancelPreview.click()
+  await expect(cancelPreview).toHaveCount(0)
+  await expect(panel.getByRole('button', { name: '在场景中预览', exact: true })).toBeVisible()
   await adopt(page, panel); await closeEnhancement(panel)
   const filename = info.outputPath('local-enhanced.sceneweave'), enhanced = await keyboardProjectBackup(page, filename)
   const asset = imageAsset(enhanced, piano.id), metadata = asset.imageEnhancement!

@@ -7,26 +7,24 @@ import { applyCompositionCommands } from '../src/shared/appearance/commands'
 import { createCompositionContent } from '../src/shared/appearance/graph'
 import { canonicalJson } from '../src/shared/validation/json'
 import { visualBase } from '../src/shared/visual/base'
+import { defaultSceneArtStyle } from '../src/shared/visual/art-style'
+import { canvasGroundId } from '../src/shared/model/canvas-ground'
 import type { SceneDocument, Prop } from '../src/shared/model/scene'
 import type { ProjectManifest } from '../src/shared/project/file'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { closeWorkspaceDrawers, openSceneObjects, openSceneSettings, openVisualTask } from './workspace-navigation-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
-const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 async function background(page: Page) {
-  const panel = await openWorkspaceModule(page, '氛围')
-  await panel.getByRole('navigation', { name: '视觉工具', exact: true }).getByRole('button', { name: '背景', exact: true }).click()
-  return page.getByTestId('workspace-inspector').getByRole('region', { name: '输出背景', exact: true })
+  return (await openVisualTask(page, '背景')).getByRole('region', { name: '输出背景', exact: true })
 }
-async function adopt(page: Page, kind: '显示设置' | '视觉修改') {
-  const candidate = review(page), confirm = candidate.getByLabel('确认完整影响范围', { exact: true })
-  if (await confirm.count()) await confirm.check()
-  await candidate.getByRole('button', { name: `采用${kind}`, exact: true }).click()
-  await expect(candidate).toHaveCount(0); await keyboardWorkspaceSaved(page)
+async function savedDirectEdit(page: Page) {
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
 }
 async function png(page: Page, audience: 'gm' | 'player', filename: string) {
+  await closeWorkspaceDrawers(page)
   const pending = page.waitForEvent('download')
   await (await mapExportButton(page, audience)).click(); await (await pending).saveAs(filename)
   await keyboardWorkspaceSaved(page); await page.locator('.workspace-export-menu > summary').click()
@@ -48,36 +46,52 @@ async function cold(page: Page, sceneId: string) {
   await keyboardWorkspaceSaved(page)
 }
 
-test('background controls preserve cancellation, one undo, cold files, empty alpha and narrow-screen access', async ({ page }, info) => {
+test('background controls reject invalid colors and preserve one-step undo, cold files, empty alpha and narrow-screen access', async ({ page }, info) => {
   test.setTimeout(180000)
   await page.setViewportSize({ width: 390, height: 844 })
-  await createKeyboardProject(page, '透明与纯色输出')
-  await page.getByRole('button', { name: /^米 · 格线.*吸附/ }).click()
-  const scene = page.getByRole('region', { name: '场景设置', exact: true })
+  await createKeyboardProject(page, '透明与纯色输出', { widthMeters: 24, heightMeters: 24 })
+  const scene = await openSceneSettings(page)
   await openDetailsBySummary(scene, /^单位与格线$/)
-  await scene.getByLabel('场景显示格线', { exact: true }).uncheck()
-  await scene.getByRole('button', { name: '预览显示设置', exact: true }).click(); await adopt(page, '显示设置')
+  await expect(scene.getByLabel('场景显示格线', { exact: true })).not.toBeChecked()
+  await closeWorkspaceDrawers(page)
+  const blank = await keyboardProjectBackup(page, info.outputPath('background-blank.sceneweave'))
+  const groundId = canvasGroundId(Object.keys(blank.document.floors)[0])
+  const objects = await openSceneObjects(page, '结构')
+  await objects.locator(`[data-entity-id="${groundId}"]`).click()
+  const inspector = page.getByTestId('workspace-inspector')
+  await inspector.getByRole('button', { name: '删除此对象', exact: true }).click()
+  await inspector.getByRole('button', { name: '预览删除室外对象', exact: true }).click()
+  await savedDirectEdit(page)
+  const style = await openVisualTask(page, '画风')
+  await style.getByRole('checkbox', { name: '明快桌游手绘质感', exact: true }).uncheck()
+  await style.getByRole('button', { name: '采用画风', exact: true }).click()
+  await savedDirectEdit(page)
+  await closeWorkspaceDrawers(page)
   const before = await keyboardProjectBackup(page, info.outputPath('background-before.sceneweave'))
+  expect(before.document.terrainAreas).toEqual({})
+  expect(before.document.artStyle).not.toHaveProperty('tabletopPaint')
   let tools = await background(page)
   await tools.getByLabel('输出背景方式', { exact: true }).selectOption('solid')
   await tools.getByLabel('输出背景颜色', { exact: true }).fill('#fff0')
-  await tools.getByRole('button', { name: '预览输出背景', exact: true }).click()
-  await expect(tools.getByRole('alert')).toBeVisible(); await expect(review(page)).toHaveCount(0)
+  await tools.getByRole('button', { name: '应用背景', exact: true }).click()
+  await expect(tools.getByRole('alert')).toBeVisible()
+  await expect(page.getByRole('region', { name: '候选审阅', exact: true, includeHidden: true })).toHaveCount(0)
+  await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-revision', String(before.document.revision))
   await tools.getByLabel('输出背景颜色', { exact: true }).fill('#345678')
-  await tools.getByRole('button', { name: '预览输出背景', exact: true }).click()
-  await expect(review(page).getByRole('article', { name: '输出背景变化', exact: true })).toContainText('默认背景 → 纯色 #345678')
-  await review(page).getByRole('button', { name: '取消显示预览', exact: true }).click(); await keyboardWorkspaceSaved(page)
-  expect((await keyboardProjectBackup(page, info.outputPath('background-cancelled.sceneweave'))).hashes).toEqual(before.hashes)
-  tools = await background(page)
-  await tools.getByLabel('输出背景方式', { exact: true }).selectOption('solid')
-  await tools.getByLabel('输出背景颜色', { exact: true }).fill('#345678')
-  await tools.getByRole('button', { name: '预览输出背景', exact: true }).click(); await adopt(page, '显示设置')
+  await tools.getByRole('button', { name: '应用背景', exact: true }).click()
+  await savedDirectEdit(page)
+  await closeWorkspaceDrawers(page)
   const solid = await keyboardProjectBackup(page, info.outputPath('background-solid.sceneweave'))
+  expect(solid.document.revision).toBe(before.document.revision + 1)
   expect(solid.document.outputBackground).toEqual({ mode: 'solid', color: '#345678' })
   const solidPng = await png(page, 'player', info.outputPath('background-solid.png'))
   expect(pixel(solidPng, { x: 1000, y: 1000 }, solid.document.exportBoundsMm)).toEqual([52, 86, 120, 255])
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
-  expect((await keyboardProjectBackup(page, info.outputPath('background-undo.sceneweave'))).document.outputBackground).toBeUndefined()
+  const undone = await keyboardProjectBackup(page, info.outputPath('background-undo.sceneweave'))
+  expect(undone.document).toEqual({ ...before.document, revision: solid.document.revision + 1, updatedAt: undone.document.updatedAt })
+  expect(undone.identity).toEqual(before.identity)
+  expect(undone.appearance).toEqual(before.appearance)
+  expect(keyboardResourceHashes(undone.hashes)).toEqual(keyboardResourceHashes(before.hashes))
   await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   const redone = await keyboardProjectBackup(page, info.outputPath('background-redone.sceneweave'))
   expect(redone.document.outputBackground).toEqual(solid.document.outputBackground)
@@ -86,7 +100,9 @@ test('background controls preserve cancellation, one undo, cold files, empty alp
   expect((await keyboardProjectBackup(page, info.outputPath('background-cold.sceneweave'))).hashes).toEqual(redone.hashes)
   tools = await background(page)
   await tools.getByLabel('输出背景方式', { exact: true }).selectOption('transparent')
-  await tools.getByRole('button', { name: '预览输出背景', exact: true }).click(); await adopt(page, '显示设置')
+  await tools.getByRole('button', { name: '应用背景', exact: true }).click()
+  await savedDirectEdit(page)
+  await closeWorkspaceDrawers(page)
   const transparent = await keyboardProjectBackup(page, info.outputPath('background-transparent.sceneweave'))
   expect(transparent.document.outputBackground).toEqual({ mode: 'transparent' })
   expect(keyboardResourceHashes(transparent.hashes)).toEqual(keyboardResourceHashes(before.hashes))
@@ -105,7 +121,12 @@ async function paintedFixture(page: Page, info: TestInfo) {
   let content = { document: plain.document, historyIdentity: plain.identity, appearance: plain.appearance }
   const floorId = Object.keys(plain.document.floors)[0], layerId = Object.keys(plain.document.userLayers)[0]
   const rect = (x: number, y: number, w: number, h: number) => [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }]
-  content = applyCompositionCommands(content, [{ type: 'setSceneDisplay', display: 'm', distanceMode: 'metric', gridSizeMm: 1000, snapMm: 100, gridVisible: false }], runtime)
+  content = applyCompositionCommands(content, [
+    { type: 'deleteOutdoorEntity', kind: 'terrainArea', id: canvasGroundId(floorId) },
+  ], runtime)
+  content = applyCompositionCommands(content, [
+    { type: 'setSceneArtStyle', style: defaultSceneArtStyle() },
+  ], runtime)
   const mat = Object.values(content.document.materials).find(value => value.applicableSurfaces.includes('terrain'))!
   content = applyCompositionCommands(content, [
     { type: 'createTerrainArea', id: 'public-paint', floorId, layerId, boundaryMm: rect(2000, 2000, 4000, 3500), materialRef: { id: mat.id, version: mat.version } },
@@ -146,7 +167,7 @@ async function paintedFixture(page: Page, info: TestInfo) {
 
 test('transparent production PNG preserves real surfaces, fractional color, effect alpha and opaque player secrets', async ({ page, browser }, info) => {
   test.setTimeout(240000)
-  await createKeyboardProject(page, '透明像素与秘密保全')
+  await createKeyboardProject(page, '透明像素与秘密保全', { widthMeters: 24, heightMeters: 24 })
   const files = await paintedFixture(page, info), home = new URL('./#home', page.url()).href
   const images = []
   for (const [name, file] of [['baseline', files.baseline], ['effects', files.effectFile], ['secret-variant', files.secretFile]] as const) {

@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { createRequire } from 'node:module'
+import { openDetailsBySummary, openFileMenu } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 const width = 96, height = 64
@@ -10,16 +11,17 @@ function sourcePng(): Buffer {
 }
 async function createProject(page: Page, title: string) {
   await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill(title)
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog).toHaveCount(0)
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30000 })
 }
 async function openTool(page: Page) {
-  await page.getByTestId('workspace-module-navigation').getByRole('button', { name: '场景', exact: true }).click()
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  const file = await openFileMenu(page)
+  await openDetailsBySummary(file, /^更多文件操作$/)
+  await file.getByRole('button', { name: '从图片拆件新建', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   await expect(dialog).toBeVisible()
   return dialog
@@ -50,12 +52,11 @@ test('loaded image annotations survive closing, navigation and a dismissed refre
   await mark(dialog, '房间轮廓', [{ x: 4, y: 4 }, { x: 92, y: 4 }, { x: 92, y: 60 }, { x: 4, y: 60 }])
   await dialog.getByRole('button', { name: '关闭图片拆解', exact: true }).click()
   expect(await beforeUnloadBlocked(page)).toBe(true)
-  await expect(page.locator('.asset-save')).toContainText('图片草稿未采用')
+  await expect(page.locator('.asset-save')).toContainText('图片草稿')
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
   await expect(page.getByTestId('workspace-home')).not.toBeVisible()
   await expect(page.locator('.workspace-project-title')).toContainText('图片草稿保护')
-  await page.locator('.workspace-file-menu > summary').click()
-  await expect(page.getByRole('button', { name: '新建空白场景', exact: true })).toBeDisabled()
+  await expect((await openFileMenu(page)).getByRole('button', { name: '新建空白地图', exact: true })).toBeDisabled()
   await page.locator('.workspace-file-menu > summary').click()
   const refreshDialog = page.waitForEvent('dialog')
   // Trigger the browser's actual refresh without a Playwright navigation wait:
@@ -70,7 +71,7 @@ test('loaded image annotations survive closing, navigation and a dismissed refre
   await expect(dialog.getByLabel('图片转工程原图', { exact: true })).toBeDisabled()
   await dialog.getByRole('button', { name: '丢弃图片草稿', exact: true }).click()
   await expect(dialog).not.toBeVisible()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存')
+  await expect(page.locator('.asset-save')).toHaveText('已保存')
   expect(await beforeUnloadBlocked(page)).toBe(false)
   dialog = await openTool(page)
   await expect(dialog).not.toContainText('96 × 64 px')
@@ -99,7 +100,7 @@ test('image preparation failures and cancelled or failed adoption keep the sourc
   await dialog.getByRole('checkbox', { name: '我确认有权将这些像素和派生素材嵌入工程及个人素材库', exact: true }).check()
   await dialog.getByRole('button', { name: '预览可编辑新工程', exact: true }).click()
   await expect(dialog).not.toBeVisible()
-  await expect(page.locator('.asset-notice')).toContainText('准备打开工程', { timeout: 30000 })
+  await expect(page.locator('.asset-notice[role="alert"]:not(.workspace-backup-feedback)')).toContainText('准备打开工程', { timeout: 30000 })
   await expect(page.getByRole('dialog', { name: '确认打开工程', exact: true })).toHaveCount(0)
   await expect(page.locator('.workspace-project-title')).toContainText('图片草稿原工程')
   expect(await beforeUnloadBlocked(page)).toBe(true)
@@ -138,12 +139,12 @@ test('image preparation failures and cancelled or failed adoption keep the sourc
   await candidate.getByRole('button', { name: '保存并打开副本', exact: true }).click()
   await expect(candidate).toBeVisible()
   await expect(candidate).toContainText('image draft adoption failure', { timeout: 30000 })
-  await expect(page.locator('.asset-save')).toContainText('图片草稿未采用')
+  await expect(page.locator('.asset-save')).toContainText('图片草稿')
   await expect(page.locator('.workspace-project-title')).toContainText('图片草稿原工程')
   await candidate.getByRole('button', { name: '保存并打开副本', exact: true }).click()
   await expect(candidate).toHaveCount(0)
   await expect(page.locator('.workspace-project-title')).toContainText('图片草稿采用结果')
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30000 })
   expect(await beforeUnloadBlocked(page)).toBe(false)
   dialog = await openTool(page)
   await expect(dialog).not.toContainText('96 × 64 px')
@@ -167,9 +168,8 @@ test('text edits before loading an image remain resumable and explicit discard r
   await expect(dialog.getByLabel('工程名称', { exact: true })).toHaveValue('尚未载入原图的草稿')
   await dialog.getByRole('button', { name: '丢弃图片草稿', exact: true }).click()
   await expect(dialog).not.toBeVisible()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存')
+  await expect(page.locator('.asset-save')).toHaveText('已保存')
   expect(await beforeUnloadBlocked(page)).toBe(false)
   // An old requestKey must not reopen a fresh native modal after the reset.
-  await page.locator('.workspace-file-menu > summary').click()
-  await expect(page.getByRole('button', { name: '新建空白场景', exact: true })).toBeEnabled()
+  await expect((await openFileMenu(page)).getByRole('button', { name: '新建空白地图', exact: true })).toBeEnabled()
 })

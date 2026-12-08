@@ -3,22 +3,19 @@ import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'vite'
-import { keyboardProjectBackup, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openOutdoorTask, openSceneObjects } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { canvasGroundId } from '../src/shared/model/canvas-ground'
 
 test.use({ actionTimeout: 15000 })
 
-const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
+const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true, includeHidden: true })
 async function number(page: Page, label: string, value: string) {
   const field = page.getByLabel(label, { exact: true }); await field.fill(value); await field.press('Tab')
 }
-async function adopt(page: Page) {
-  const candidate = review(page)
-  await expect(candidate).toBeVisible({ timeout: 90000 })
-  const confirmation = candidate.getByLabel('确认完整影响范围', { exact: true })
-  if (await confirmation.isVisible()) await confirmation.check()
-  await candidate.getByRole('button', { name: /^采用(?:结构|室外|视觉|组件)修改$/ }).click()
+async function savedDirectEdit(page: Page) {
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 }
 async function open(details: Locator) {
@@ -59,15 +56,11 @@ for (const { actualShell, nonorthogonal } of [
   { actualShell: false, nonorthogonal: false },
   { actualShell: true, nonorthogonal: false },
   { actualShell: true, nonorthogonal: true },
-]) test(`ordinary mountain tools${actualShell ? ' with actual shoulder and foot geometry' : ''}${nonorthogonal ? ' on a slanted host with an initial slanted edge' : ''} create a continuous physical cut, cancel/adopt it, undo/redo, and cold-reopen identical GM/player PNGs`, async ({ page }, info) => {
+]) test(`ordinary mountain tools${actualShell ? ' with actual shoulder and foot geometry' : ''}${nonorthogonal ? ' on a slanted host with an initial slanted edge' : ''} create a continuous physical cut, undo/redo, and cold-reopen identical GM/player PNGs`, async ({ page }, info) => {
   test.setTimeout(300000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('真实岩体与连续山路 UI 自检')
-  await dialog.getByRole('combobox', { name: '常用画布尺寸', exact: true }).selectOption(nonorthogonal ? '36000,24000' : '24000,18000')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, '真实岩体与连续山路 UI 自检', nonorthogonal
+    ? { widthMeters: 36, heightMeters: 24 } : { widthMeters: 24, heightMeters: 18 })
   const outdoor = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(outdoor, /^精确坐标 · 区域轮廓$/)
   const boundary = nonorthogonal
@@ -75,15 +68,24 @@ for (const { actualShell, nonorthogonal } of [
     : '6000,4000\n20000,4000\n20000,14000\n6000,14000'
   await outdoor.getByLabel('室外坐标', { exact: true }).fill(boundary)
   await number(page, '地形高程', '2')
-  await outdoor.getByRole('button', { name: '预览室外修改', exact: true }).click(); await adopt(page)
+  await outdoor.getByRole('button', { name: '创建地面', exact: true }).click(); await savedDirectEdit(page)
   const area = await keyboardProjectBackup(page, info.outputPath('terrain.sceneweave'))
-  const areaId = Object.keys(area.document.terrainAreas)[0]
-  expect(area.document.terrainAreas[areaId].groundElevationMm).toBe(2000)
+  const [drawnArea] = Object.values(area.document.terrainAreas).filter(row => row.id !== canvasGroundId(row.floorId))
+  expect(drawnArea.groundElevationMm).toBe(2000)
+  const areaId = drawnArea.id
+  // The mountain tool declares the lower approach on the Floor datum.
+  const groundId = canvasGroundId(drawnArea.floorId)
+  await selectStructure(page, groundId)
+  const inspector = page.getByTestId('workspace-inspector')
+  await inspector.getByRole('button', { name: '删除此对象', exact: true }).click()
+  await inspector.getByRole('button', { name: '预览删除室外对象', exact: true }).click()
+  await savedDirectEdit(page)
   await selectStructure(page, areaId)
   const tools = page.locator('[data-carved-mountain-tools]')
   await open(tools); await number(page, '岩体底高', '-0.5')
-  await tools.getByRole('button', { name: '预览建立岩体', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览建立岩体', exact: true }).click(); await savedDirectEdit(page)
   let rock = await keyboardProjectBackup(page, info.outputPath('rock.sceneweave'))
+  expect(rock.document.terrainAreas[groundId]).toBeUndefined()
   expect(rock.document.terrainAreas[areaId].rockBody).toEqual({ baseElevationMm: -500 })
   const sourceIndex = nonorthogonal ? 6 : 0, entryIndex = nonorthogonal ? 5 : 3
   const sourceSegment = rock.document.terrainAreas[areaId].boundaryMm[sourceIndex].segmentId
@@ -100,7 +102,7 @@ for (const { actualShell, nonorthogonal } of [
     if (nonorthogonal) for (let edge = 0; edge < 7; edge++) {
       await shellTools.getByRole('checkbox', { name: `第 ${edge + 1} 段保留竖直（源崖或入口）`, exact: true }).setChecked(edge === sourceIndex || edge === entryIndex)
     }
-    await shellTools.getByRole('button', { name: '预览岩肩与坡脚', exact: true }).click(); await adopt(page)
+    await shellTools.getByRole('button', { name: '预览岩肩与坡脚', exact: true }).click(); await savedDirectEdit(page)
     const original = rock.document.terrainAreas[areaId]
     rock = await keyboardProjectBackup(page, info.outputPath('rock-shell.sceneweave'))
     expect(rock.document.terrainAreas[areaId].boundaryMm).toEqual(original.boundaryMm)
@@ -122,22 +124,16 @@ for (const { actualShell, nonorthogonal } of [
     // This apron reaches the north/east corner. The adjacent slanted face was
     // not reserved as vertical, so the complete cut must be refused unchanged.
     await fillPath(18000); await tools.getByRole('button', { name: '预览山路与切壁', exact: true }).click()
-    await expect(page.getByRole('alert')).toContainText('保留山路源崖及完整入口边为竖直面')
+    await expect(page.locator('.asset-notice[role="alert"]')).toContainText('保留山路源崖及完整入口边为竖直面')
     await expect(review(page)).not.toBeVisible()
     const refused = await keyboardProjectBackup(page, info.outputPath('unreserved-slanted-cut.sceneweave'))
     expect(refused.hashes).toEqual(rock.hashes)
   }
   await fillPath(); await tools.getByRole('button', { name: '预览山路与切壁', exact: true }).click()
-  await expect(review(page)).toBeVisible()
-  await openDetailsBySummary(review(page), /^实际操作范围/)
-  const disclosed = (await review(page).locator('textarea[readonly]').inputValue()).split('\n')
-  expect(disclosed).toContain(areaId)
-  await page.screenshot({ path: info.outputPath('mountain-candidate.png') })
-  await review(page).getByRole('button', { name: /^取消(?:视觉|组件|室外|结构)预览$/ }).click(); await keyboardWorkspaceSaved(page)
-  const cancelled = await keyboardProjectBackup(page, info.outputPath('cancelled.sceneweave'))
-  expect(cancelled.hashes).toEqual(rock.hashes)
-  await fillPath(); await tools.getByRole('button', { name: '预览山路与切壁', exact: true }).click(); await adopt(page)
+  await savedDirectEdit(page)
+  await page.screenshot({ path: info.outputPath('mountain-applied.png') })
   const adopted = await keyboardProjectBackup(page, info.outputPath('carved.sceneweave'))
+  expect(adopted.document.revision).toBe(rock.document.revision + 1)
   const connection = Object.values(adopted.document.terrainConnections).find(row => row.carvedStrip)!
   const strip = connection.carvedStrip!
   expect(connection).toMatchObject({ kind: 'ramp', widthMm: 1000, from: { positionMm: { x: 6000, y: 6000 } }, to: { positionMm: { x: pathEndX, y: 6000 } } })
@@ -147,8 +143,10 @@ for (const { actualShell, nonorthogonal } of [
   expect(adopted.document.attachments![strip.attachmentId].proofs.child.birthToken).toBe(adopted.identity.outdoorTokens[connection.id].token)
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   const undone = await keyboardProjectBackup(page, info.outputPath('undone.sceneweave'))
-  expect(undone.document.terrainConnections[connection.id]).toBeUndefined()
-  expect(undone.document.terrainAreas[areaId]).toEqual(rock.document.terrainAreas[areaId])
+  expect(undone.document.terrainConnections).toEqual(rock.document.terrainConnections)
+  expect(undone.document.terrainAreas).toEqual(rock.document.terrainAreas)
+  expect(undone.document.attachments).toEqual(rock.document.attachments)
+  expect(undone.document.attachmentSurfaces).toEqual(rock.document.attachmentSurfaces)
   await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   const redone = await keyboardProjectBackup(page, info.outputPath('redone.sceneweave'))
   expect(redone.document.terrainConnections[connection.id].carvedStrip).toEqual(strip)
@@ -164,28 +162,24 @@ for (const { actualShell, nonorthogonal } of [
   await page.screenshot({ path: info.outputPath('mountain-cold.png') })
   expect(errors).toEqual([])
   await writeFile(info.outputPath('mountain-result.json'), JSON.stringify({ formalAcceptance: false, ordinaryProductionUI: true, areaId, connectionId: connection.id,
-    sourceSegment, actualShell, nonorthogonal, stations: strip.stations.length, faces: Object.keys(strip.faces).length, previewCancellationExact: true, undoRedo: true, coldArchiveExact: true, pngHashes: pictures, errors }, null, 2))
+    sourceSegment, actualShell, nonorthogonal, stations: strip.stations.length, faces: Object.keys(strip.faces).length, undoRedo: true, coldArchiveExact: true, pngHashes: pictures, errors }, null, 2))
 })
 
 test('ordinary mountain tools explain and disable carving when every source edge is slanted', async ({ page }, info) => {
   test.setTimeout(120000)
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('全斜边源崖拒绝 UI 自检')
-  await dialog.getByRole('combobox', { name: '常用画布尺寸', exact: true }).selectOption('24000,18000')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, '全斜边源崖拒绝 UI 自检', { widthMeters: 24, heightMeters: 18 })
   const outdoor = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(outdoor, /^精确坐标 · 区域轮廓$/)
   await outdoor.getByLabel('室外坐标', { exact: true }).fill('12000,4000\n18000,9000\n12000,14000\n6000,9000')
   await number(page, '地形高程', '2')
-  await outdoor.getByRole('button', { name: '预览室外修改', exact: true }).click(); await adopt(page)
+  await outdoor.getByRole('button', { name: '创建地面', exact: true }).click(); await savedDirectEdit(page)
   const area = await keyboardProjectBackup(page, info.outputPath('all-slanted.sceneweave'))
-  const id = Object.keys(area.document.terrainAreas)[0]
+  const [drawnArea] = Object.values(area.document.terrainAreas).filter(row => row.id !== canvasGroundId(row.floorId))
+  const id = drawnArea.id
   await selectStructure(page, id)
   const tools = page.locator('[data-carved-mountain-tools]')
   await open(tools); await number(page, '岩体底高', '-0.5')
-  await tools.getByRole('button', { name: '预览建立岩体', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览建立岩体', exact: true }).click(); await savedDirectEdit(page)
   await open(tools)
   await expect(tools.getByRole('combobox', { name: '山路源边', exact: true })).toBeDisabled()
   await expect(tools.getByRole('button', { name: '预览山路与切壁', exact: true })).toBeDisabled()
@@ -259,7 +253,7 @@ test('ordinary attachment tools bind to a real table face and preserve local pla
   await selectKeyboardProp(page, 'item')
   const tools = page.locator('[data-attachment-tools]')
   await open(tools); await number(page, '承托面离底高度', '0.8')
-  await tools.getByRole('button', { name: '预览建立顶面', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览建立顶面', exact: true }).click(); await savedDirectEdit(page)
   const withSurface = await keyboardProjectBackup(page, info.outputPath('table-surface.sceneweave'))
   const surfaceId = Object.keys(withSurface.document.attachmentSurfaces!)[0]
   expect(withSurface.document.attachmentSurfaces![surfaceId].owner).toEqual({ kind: 'prop', id: 'item' })
@@ -267,12 +261,10 @@ test('ordinary attachment tools bind to a real table face and preserve local pla
   await open(tools); await tools.getByRole('combobox', { name: '物件附着表面', exact: true }).selectOption(surfaceId)
   await number(page, '面上相对 X', '0.2'); await number(page, '面上相对 Y', '0')
   await tools.getByRole('button', { name: '预览附着', exact: true }).click()
-  await expect(review(page).getByLabel('关联对象', { exact: true })).toContainText('桌子')
-  await expect(review(page).getByLabel('关联对象', { exact: true })).toContainText('木箱')
-  await adopt(page)
+  await savedDirectEdit(page)
   const attached = await keyboardProjectBackup(page, info.outputPath('attached.sceneweave'))
   const relation = Object.values(attached.document.attachments!)[0]
-  expect(relation).toMatchObject({ mode: 'support', child: { kind: 'prop', id: 'other' }, anchor: { kind: 'horizontal', localMm: { x: 200, y: 0 } }, materialized: { contactElevationMm: 800 } })
+  expect(relation).toMatchObject({ mode: 'support', child: { kind: 'prop', id: 'other' }, surfaceId, anchor: { kind: 'horizontal', localMm: { x: 200, y: 0 } }, materialized: { contactElevationMm: 800 } })
   await selectKeyboardProp(page, 'item')
   await number(page, '物件 X', '7'); await keyboardWorkspaceSaved(page)
   await number(page, '物件 Y', '6.5'); await keyboardWorkspaceSaved(page)
@@ -304,10 +296,6 @@ test('moving or deleting a tavern table and its group preserves the correspondin
   const backup = (phase: string) => keyboardProjectBackup(page, info.outputPath(`${phase}.sceneweave`))
   const original = await backup('banquet'), bounds = original.document.exportBoundsMm
   const viewport = page.getByRole('group', { name: '地图视口', exact: true })
-  const adoptBatch = async () => {
-    await review(page).getByRole('button', { name: '采用批量修改', exact: true }).click()
-    await keyboardWorkspaceSaved(page)
-  }
   const chooseGroup = async () => {
     const list = await openSceneObjects(page, '组合')
     await list.getByLabel('搜索场景对象', { exact: true }).fill('dinner')
@@ -319,7 +307,7 @@ test('moving or deleting a tavern table and its group preserves the correspondin
     const x = box.x + (5500 - bounds.x) * box.width / bounds.width, y = box.y + (6200 - bounds.y) * box.height / bounds.height
     await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + 1200 * box.width / bounds.width, y, { steps: 5 })
     await expect(page.getByTestId('selection-drag-preview')).toBeVisible()
-    await page.mouse.up(); await adoptBatch()
+    await page.mouse.up(); await savedDirectEdit(page)
   }
   const undo = async () => {
     await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
@@ -337,7 +325,7 @@ test('moving or deleting a tavern table and its group preserves the correspondin
   for (const id of Object.keys(before.props)) expect(movedGroup.props[id].positionMm.x).toBe(before.props[id].positionMm.x + dx)
   await undo()
 
-  await selectKeyboardProp(page, 'item'); await viewport.press('Delete'); await adoptBatch()
+  await selectKeyboardProp(page, 'item'); await viewport.press('Delete'); await savedDirectEdit(page)
   const deletedTable = (await backup('deleted-table')).document
   expect(deletedTable.props.item).toBeUndefined()
   expect(deletedTable.props.other).toEqual(before.props.other)
@@ -345,7 +333,7 @@ test('moving or deleting a tavern table and its group preserves the correspondin
   expect(deletedTable.prefabInstances.dinner).toBeDefined()
   expect(deletedTable.attachments).toEqual({})
   await undo()
-  await chooseGroup(); await viewport.press('Delete'); await adoptBatch()
+  await chooseGroup(); await viewport.press('Delete'); await savedDirectEdit(page)
   const deletedGroup = (await backup('deleted-group')).document
   expect(deletedGroup.prefabInstances.dinner).toBeUndefined()
   expect(deletedGroup.props).toEqual({ other: before.props.other })
@@ -377,7 +365,7 @@ test('private table attachments reject an exposed clue and keep a secret clue ou
   await selectKeyboardProp(page, 'item')
   await open(tools)
   await tools.getByRole('button', { name: '预览建立顶面', exact: true }).click()
-  await adopt(page)
+  await savedDirectEdit(page)
   const withSurface = await keyboardProjectBackup(page, info.outputPath('private-table.sceneweave'))
   const surfaceId = Object.keys(withSurface.document.attachmentSurfaces!)[0]
   const previewBinding = async (id: string) => {
@@ -389,13 +377,13 @@ test('private table attachments reject an exposed clue and keep a secret clue ou
   }
 
   await previewBinding('public-clue')
-  await expect(page.getByRole('alert').filter({ hasText: '公开子物件不能依赖私密宿主或附着链' })).toBeVisible()
+  await expect(page.locator('.asset-notice[role="alert"]')).toContainText('公开子物件不能依赖私密宿主或附着链')
   await expect(review(page)).toBeHidden()
   const rejected = await keyboardProjectBackup(page, info.outputPath('public-binding-rejected.sceneweave'))
   expect(rejected.hashes).toEqual(withSurface.hashes)
 
   await previewBinding('other')
-  await adopt(page)
+  await savedDirectEdit(page)
   const attached = await keyboardProjectBackup(page, info.outputPath('secret-clue-attached.sceneweave'))
   const [relation] = Object.values(attached.document.attachments ?? {})
   expect(relation).toMatchObject({ child: { kind: 'prop', id: 'other' }, surfaceId, materialized: { contactElevationMm: 800 } })
@@ -403,7 +391,7 @@ test('private table attachments reject an exposed clue and keep a secret clue ou
 
   await open(tools)
   await tools.getByRole('button', { name: '预览解除附着', exact: true }).click()
-  await adopt(page)
+  await savedDirectEdit(page)
   const detached = await keyboardProjectBackup(page, info.outputPath('secret-clue-detached.sceneweave'))
   expect(detached.document.attachments?.[relation.id]).toBeUndefined()
   expect(detached.document.props.other).toMatchObject({ visibility: 'gm', positionMm: { x: 6200, y: 6000 }, supportRef: { kind: 'floor', id: 'blank-floor' } })
@@ -476,7 +464,7 @@ test('ordinary wall attachment tools reject a doorway overlap and carry a locked
   await tools.getByRole('combobox', { name: '挂接墙侧', exact: true }).selectOption('left')
   await number(page, '挂接区起距', '0'); await number(page, '挂接区终距', '7')
   await number(page, '挂接区底高', '0'); await number(page, '挂接区顶高', '3')
-  await tools.getByRole('button', { name: '预览建立挂接面', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览建立挂接面', exact: true }).click(); await savedDirectEdit(page)
   const withSurface = await keyboardProjectBackup(page, info.outputPath('wall-lamp-surface.sceneweave'))
   const surface = Object.values(withSurface.document.attachmentSurfaces!).find(row => row.owner.kind === 'wall')!
   expect(surface).toMatchObject({ owner: { kind: 'wall', id: 'wall-0' }, capabilities: ['hang'],
@@ -494,8 +482,7 @@ test('ordinary wall attachment tools reject a doorway overlap and carry a locked
   await page.screenshot({ path: info.outputPath('wall-lamp-door-refusal.png') })
   await number(page, '沿墙挂点距离', '2')
   await tools.getByRole('button', { name: '预览附着', exact: true }).click()
-  await expect(review(page).getByLabel('关联对象', { exact: true })).toContainText('壁灯')
-  await adopt(page)
+  await savedDirectEdit(page)
   const attached = await keyboardProjectBackup(page, info.outputPath('wall-lamp-attached.sceneweave'))
   const relation = Object.values(attached.document.attachments!)[0]
   expect(relation).toMatchObject({ mode: 'hang', child: { kind: 'prop', id: 'item' }, follow: 'follow', anchorState: 'manual', surfaceId: surface.id,
@@ -506,8 +493,7 @@ test('ordinary wall attachment tools reject a doorway overlap and carry a locked
   await selectStructure(page, 'wall-0')
   await number(page, '编辑墙厚', '40')
   await page.getByRole('button', { name: '预览墙厚修改', exact: true }).click()
-  await expect(review(page).getByLabel('关联对象', { exact: true })).toContainText('壁灯')
-  await adopt(page)
+  await savedDirectEdit(page)
   const moved = await keyboardProjectBackup(page, info.outputPath('wall-lamp-followed.sceneweave'))
   expect(moved.document.walls['wall-0'].thicknessMm).toBe(400)
   expect(moved.document.props.item).toMatchObject({ positionMm: { x: 5000, y: 3200 }, rotationDeg: 0 })
@@ -534,8 +520,7 @@ test('ordinary wall attachment tools reject a doorway overlap and carry a locked
   await openDetailsBySummary(page.getByLabel('建筑属性', { exact: true }), /^平移整面墙$/)
   await number(page, '墙平移 Y', '1')
   await page.getByRole('button', { name: '预览整墙平移', exact: true }).click()
-  await expect(review(page).getByLabel('关联对象', { exact: true })).toContainText('壁灯')
-  await adopt(page)
+  await savedDirectEdit(page)
   const carried = await keyboardProjectBackup(page, info.outputPath('wall-lamp-carried.sceneweave'))
   expect(carried.document.props.item).toMatchObject({ editLocked: true, positionMm: { x: 5000, y: 4200 } })
   expect(carried.document.props.item.appearance.glow).toEqual(cold.document.props.item.appearance.glow)

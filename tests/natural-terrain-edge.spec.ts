@@ -1,3 +1,4 @@
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 import { expect, test, type Page } from '@playwright/test'
 import type { SceneDocument } from '../src/shared/model/scene'
 import { createKeyboardProject, keyboardProjectBackup } from './keyboard-ux-helpers'
@@ -12,25 +13,22 @@ async function current(page: Page): Promise<SceneDocument> {
 }
 
 async function saved(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
 }
 
 async function openEdgePanel(page: Page, id = 'ridge') {
   const list = await openSceneObjects(page)
   await list.getByLabel('搜索场景对象', { exact: true }).fill(id)
   await list.locator(`.asset-entity-list [data-entity-id=${JSON.stringify(id)}]`).click()
-  const panel = page.getByRole('group', { name: '地形边缘大样', exact: true })
-  await page.locator('summary').filter({ hasText: /^地形边缘大样$/ }).click()
+  const inspector = page.getByRole('region', { name: '室外对象属性', exact: true })
+  await openDetailsBySummary(inspector, /^地形边缘大样$/)
+  const panel = inspector.getByRole('group', { name: '地形边缘大样', exact: true })
   await expect(panel).toBeVisible()
   return panel
 }
 
-async function adopt(page: Page) {
-  const banner = page.locator('.asset-structure-preview').first()
-  const button = banner.getByRole('button', { name: '采用室外修改', exact: true })
-  await expect(button).toBeDisabled()
-  await banner.getByLabel('确认完整影响范围', { exact: true }).check()
-  await button.click()
+async function applied(page: Page) {
+  await expectDirectEdit(page)
   await saved(page)
 }
 
@@ -67,20 +65,20 @@ test('edge defaults and per-field overrides survive the editor preview, undo and
   let panel = await openEdgePanel(page)
   await panel.getByLabel('选用大样', { exact: true }).selectOption('weathered-ledge')
   await panel.getByRole('button', { name: '预览地形边缘', exact: true }).click()
-  await adopt(page)
+  await applied(page)
   expect((await current(page)).terrainAreas.ridge.edgeFinish?.base).toMatchObject({ form: 'layered', weathering: .86 })
 
   panel = await openEdgePanel(page)
   await panel.getByLabel('作用范围', { exact: true }).selectOption('span')
   await panel.getByLabel('贴地草木', { exact: true }).fill('0.35')
   await panel.getByRole('button', { name: '预览地形边缘', exact: true }).click()
-  await adopt(page)
+  await applied(page)
   expect((await current(page)).terrainAreas.ridge.edgeFinish?.local[footprint[0].segmentId]).toEqual({ grass: .35 })
 
   panel = await openEdgePanel(page)
   await panel.getByLabel('边缘宽度（毫米）', { exact: true }).fill('1500')
   await panel.getByRole('button', { name: '预览地形边缘', exact: true }).click()
-  await adopt(page)
+  await applied(page)
   const ridge = (await current(page)).terrainAreas.ridge
   expect(ridge.boundaryMm).toEqual(footprint)
   expect(ridge.edgeFinish?.base?.widthMm).toBe(1500)
@@ -99,9 +97,8 @@ test('edge defaults and per-field overrides survive the editor preview, undo and
   const cold = await context.newPage()
   await cold.goto('/#home')
   await expect(cold.getByTestId('workspace-home')).toBeVisible({ timeout: 90_000 })
-  const resume = cold.getByRole('button', { name: '继续编辑', exact: true })
-  if (await resume.isVisible()) await resume.click()
-  else await cold.locator('.home-project-row').filter({ hasText: '独立编辑验证 · 层岩' }).getByRole('button', { name: '打开', exact: true }).click()
+  await cold.getByTestId('workspace-home').locator('.home-project-row').filter({ hasText: '独立编辑验证 · 层岩' })
+    .getByRole('button', { name: /^(打开|继续编辑)$/ }).click()
   await saved(cold)
   expect((await current(cold)).terrainAreas.ridge).toEqual(ridge)
   const reopenedPanel = await openEdgePanel(cold)
@@ -117,30 +114,42 @@ test('a generated river keeps its selected edge preset through adoption, local e
   await openGenerationTask(page, '自然地形')
   const generation = page.getByRole('region', { name: '生成自然地形', exact: true })
   await generation.getByRole('button', { name: '选择河谷地形', exact: true }).click()
+  await openDetailsBySummary(generation, /^高级与精细参数$/)
   await generation.getByLabel('地形方案种子', { exact: true }).fill('terrain-v1-0')
   await generation.getByLabel('地形边缘大样', { exact: true }).selectOption('weathered-ledge')
   await generation.getByRole('button', { name: '生成地形预览', exact: true }).click()
+  const preview = page.getByRole('group', { name: '当前画布生成预览', exact: true })
+  await expect(preview).toBeVisible({ timeout: 90_000 })
+  await preview.getByRole('button', { name: '候选详情', exact: true }).click()
   const candidate = page.getByRole('article', { name: '当前地形候选', exact: true })
   await expect(candidate).toContainText('河谷 · terrain-v1-0', { timeout: 90_000 })
   expect(await current(page)).toEqual(before)
-  await candidate.getByRole('button', { name: '采用当前地形方案', exact: true }).click()
+  await preview.getByRole('button', { name: '加入当前画布', exact: true }).click()
   await expect(candidate).toHaveCount(0, { timeout: 90_000 })
   await saved(page)
 
   const generated = await current(page)
   expect(generated.sceneId).toBe(before.sceneId)
   const bank = Object.values(generated.terrainAreas).find(area => area.groundElevationMm > 0 && area.edgeFinish?.base?.form === 'layered')
-  expect(bank?.edgeFinish).toMatchObject({ base: { form: 'layered', weathering: .86 }, local: {} })
-  const panel = await openEdgePanel(page, bank!.id)
+  if (!bank?.edgeFinish) throw new Error('Expected a layered canyon bank with the selected edge finish.')
+  const finish = bank.edgeFinish
+  expect(finish.base).toMatchObject({ form: 'layered', widthMm: 3050, rubble: .45, weathering: .95 })
+  const segment = bank.boundaryMm.find(row => finish.local[row.segmentId]?.weathering === .86)
+  if (!segment) throw new Error('Expected an exposed edge segment with the preset weathering.')
+  const { segmentId } = segment
+  const panel = await openEdgePanel(page, bank.id)
   await panel.getByLabel('作用范围', { exact: true }).selectOption('span')
+  await panel.getByLabel('起始边段', { exact: true }).selectOption(segmentId)
   await panel.getByLabel('贴地草木', { exact: true }).fill('0.31')
   await panel.getByRole('button', { name: '预览地形边缘', exact: true }).click()
-  await adopt(page)
+  await applied(page)
 
   const file = info.outputPath('river.sceneweave')
   const backup = await keyboardProjectBackup(page, file)
-  const edited = backup.document.terrainAreas[bank!.id]
-  expect(edited).toEqual({ ...bank, edgeFinish: { base: bank!.edgeFinish!.base, local: { [bank!.boundaryMm[0].segmentId]: { grass: .31 } } } })
+  const edited = backup.document.terrainAreas[bank.id]
+  expect(edited).toEqual({ ...bank, edgeFinish: { ...finish, local: {
+    ...finish.local, [segmentId]: { ...finish.local[segmentId], grass: .31 },
+  } } })
   expect(backup.document.terrainConnections).toEqual(generated.terrainConnections)
   expect(backup.document.paths).toEqual(generated.paths)
 

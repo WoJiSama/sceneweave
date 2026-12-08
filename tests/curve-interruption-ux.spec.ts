@@ -2,18 +2,30 @@ import { expect, test, type Page } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
 import { openGenerationTask, openTerrainTask, closeWorkspaceDrawers } from './workspace-navigation-helpers'
+import { reloadSaved } from './workspace-ux-helpers'
+import { visualBase } from '../src/shared/visual/base'
 
-async function closeDrawers(page: Page): Promise<void> {
-  await closeWorkspaceDrawers(page)
+async function findHitCurveHandle(page: Page) {
+  const handles = page.locator('svg.visual-controls circle[data-testid^="curve-handle-"]')
+  await expect(handles.first()).toBeVisible()
+  const count = await handles.count()
+  for (let index = 0; index < count; index++) {
+    const handle = handles.nth(index)
+    const box = await handle.boundingBox()
+    if (!box) continue
+    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    const hit = await handle.evaluate((node, p) => document.elementFromPoint(p.x, p.y) === node, point)
+    if (hit) return { handle, point }
+  }
+  throw new Error('Expected at least one directly hit-testable curve handle.')
 }
 
-async function chooseContour(page: Page): Promise<void> {
-  await openKeyboardPanel(page, 'resources')
+async function chooseContour(page: Page, boundaryId: string): Promise<void> {
   await openTerrainTask(page, '修改地形')
-  await page.getByLabel('地形编辑轮廓', { exact: true }).selectOption('terrain-coast-curve')
-  await closeDrawers(page)
+  await page.getByLabel('地形编辑轮廓', { exact: true }).selectOption(boundaryId)
+  await closeWorkspaceDrawers(page)
   await page.getByRole('button', { name: '适应全图', exact: true }).click()
-  await expect(page.getByTestId('curve-handle-0-control1')).toBeVisible()
+  await expect(page.locator('svg.visual-controls circle[data-testid^="curve-handle-"]').first()).toBeVisible()
 }
 
 async function geometry(page: Page) {
@@ -53,27 +65,33 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
     const errors: string[] = [], editWorkers: string[] = [], facts: unknown[] = []
     page.on('pageerror', error => errors.push(error.message))
     page.on('worker', worker => { if (/edit-worker/.test(worker.url())) editWorkers.push(worker.url()) })
-    await createKeyboardProject(page, `曲线中断恢复 ${size.width}`)
-    await openKeyboardPanel(page, 'resources')
+    await createKeyboardProject(page, '岸线拖动中断', { widthMeters: 24, heightMeters: 18 })
     await openGenerationTask(page, '自然地形')
     await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
-    await expect(page.getByRole('button', { name: '采用当前地形方案', exact: true })).toBeEnabled({ timeout: 90_000 })
-    await page.getByRole('button', { name: '采用当前地形方案', exact: true }).click()
+    const preview = page.getByRole('group', { name: '当前画布生成预览', exact: true })
+    const add = preview.getByRole('button', { name: '加入当前画布', exact: true })
+    await expect(add).toBeEnabled({ timeout: 90_000 })
+    await add.click()
+    await expect(preview).toHaveCount(0, { timeout: 90_000 })
     await keyboardWorkspaceSaved(page)
-    await closeDrawers(page)
+    // Reopen the generated baseline with an empty undo stack before testing interruptions.
+    await reloadSaved(page)
+    await keyboardWorkspaceSaved(page)
+    await closeWorkspaceDrawers(page)
     const before = await keyboardProjectBackup(page, info.outputPath('curve-before.sceneweave'))
     expect(before.document.units.display).toBe('m')
+    const shore = Object.values(visualBase(before.document)?.edgeLooks ?? {}).find(look => look.kind === 'shore')
+    if (!shore) throw new Error('Expected a shoreline on the adopted island.')
     const revision = page.locator('.workspace-unified')
     const undo = page.getByRole('button', { name: '撤销编辑', exact: true })
     await expect(undo).toBeDisabled()
     const cdp = await context.newCDPSession(page)
 
     for (const interruption of ['pointercancel', 'blur-handler', 'lostcapture'] as const) {
-      await chooseContour(page)
-      const controls = page.locator('svg.visual-controls'), handle = page.getByTestId('curve-handle-0-control1')
+      await chooseContour(page, shore.boundaryId)
+      const controls = page.locator('svg.visual-controls'), { handle, point } = await findHitCurveHandle(page)
       const original = await geometry(page), workerCount = editWorkers.length
       await observeGesture(page)
-      const box = (await handle.boundingBox())!, point = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
       expect(await handle.evaluate((node, p) => document.elementFromPoint(p.x, p.y) === node, point)).toBe(true)
       if (interruption === 'pointercancel') {
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...point, id: 7, radiusX: 1, radiusY: 1, force: 1 }] })
@@ -115,7 +133,7 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
       await expect(revision).toHaveAttribute('data-revision', String(before.document.revision))
       expect(editWorkers.length).toBe(workerCount)
       await expect(undo).toBeDisabled()
-      await closeDrawers(page)
+      await closeWorkspaceDrawers(page)
       await page.screenshot({ path: info.outputPath(`${interruption}-cancelled.png`) })
 
       // Prove a fresh gesture can capture and move the handle, then cancel it.
@@ -136,11 +154,10 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
       await expect(page.getByRole('article', { name: '本次地形影响', exact: true, includeHidden: true })).toHaveCount(0)
       expect(editWorkers.length).toBe(workerCount)
       await expect(revision).toHaveAttribute('data-revision', String(before.document.revision))
-      await openKeyboardPanel(page, 'inspector')
-      await page.getByRole('button', { name: '取消本次地形修改', exact: true }).click()
+      await page.getByTestId('workspace-resources').getByRole('button', { name: '取消本次地形修改', exact: true }).click()
       await keyboardWorkspaceSaved(page)
       await expect(undo).toBeDisabled()
-      await closeDrawers(page)
+      await closeWorkspaceDrawers(page)
       const after = await keyboardProjectBackup(page, info.outputPath(`${interruption}-recovered.sceneweave`))
       expect(after.hashes).toEqual(before.hashes)
       facts.push({ interruption, pointerId: down.pointerId, events, recoveryEvents: await gestureEvents(page), original, revision: before.document.revision, hashes: after.hashes })
@@ -148,11 +165,11 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
 
     // A full page reload and normal recent-project open verify the saved project, independently of the live form.
     await page.reload()
-    await expect(page.locator('.asset-save')).toHaveText('尚未打开工程')
+    await expect(page.locator('.asset-save')).toHaveText('未打开地图')
     await page.getByRole('button', { name: '回到首页', exact: true }).click()
     await page.getByTestId('workspace-home').locator(`[data-project-key="native:${before.document.sceneId}"]`).getByRole('button', { name: '打开', exact: true }).click()
     await keyboardWorkspaceSaved(page)
-    await closeDrawers(page)
+    await closeWorkspaceDrawers(page)
     expect((await keyboardProjectBackup(page, info.outputPath('curve-cold.sceneweave'))).hashes).toEqual(before.hashes)
     expect(errors).toEqual([])
     await cdp.detach()

@@ -7,8 +7,9 @@ import { unzipSync } from 'fflate'
 import type { BoundsMm, SceneDocument } from '../src/shared/model/scene'
 import { visualBase } from '../src/shared/visual/base'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openSamples, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { acknowledgeAssetQuality } from './asset-quality-helpers'
+import { openSamples, openSceneObjects, openVisualTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 // Every project/pixel below comes from the ordinary production page or its
 // complete-file download. No fixture factory or hidden product API creates it.
@@ -21,12 +22,6 @@ const root = resolve(process.env.SCENEWEAVE_DETAIL_VISUAL_DIR ?? 'work/detail-ac
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex')
 const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 const physical = (scene: SceneDocument) => Object.fromEntries((['floors', 'vertices', 'rooms', 'walls', 'openings', 'props', 'terrainAreas', 'terrainEdges', 'terrainConnections', 'paths', 'prefabInstances', 'scatterGroups', 'entityLayers', 'constraints'] as const).map(key => [key, scene[key]]))
-async function adopt(page: Page, kind: '视觉修改' | '显示设置' | '组件修改') {
-  const candidate = review(page), confirmation = candidate.getByLabel('确认完整影响范围', { exact: true })
-  if (await confirmation.count()) await confirmation.check()
-  await candidate.getByRole('button', { name: `采用${kind}`, exact: true }).click()
-  await expect(candidate).toHaveCount(0); await keyboardWorkspaceSaved(page)
-}
 async function freshImport(browser: Browser, sourcePage: Page, filename: string) {
   const context = await browser.newContext({ viewport: { width: 1512, height: 982 } }), page = await context.newPage()
   await page.goto(new URL('./#home', sourcePage.url()).href)
@@ -35,7 +30,7 @@ async function freshImport(browser: Browser, sourcePage: Page, filename: string)
   await (await choosing).setFiles(filename)
   // Full byte/pixel verification can exceed the helper's 30s import wait in
   // Firefox. This is bounded compatibility readiness, not a performance pass.
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90000 })
   await keyboardWorkspaceSaved(page)
   return { context, page }
 }
@@ -67,21 +62,32 @@ async function crop(image: Raster, bounds: BoundsMm, world: BoundsMm, filename: 
     pxPerMeter: image.width / bounds.width * 1000, scale: '1 output pixel = 1 crop pixel; no resampling', fileSha256: sha(bytes), rgbaSha256: sha(native.data) }
 }
 async function atmosphere(page: Page, preset: 'neutral' | 'dusk') {
-  const resources = await openWorkspaceModule(page, '氛围')
-  await resources.getByRole('button', { name: /^氛围预设 ·/ }).click()
-  const tools = page.getByRole('region', { name: '氛围预设', exact: true })
-  await tools.getByLabel('氛围预设', { exact: true }).selectOption(preset)
-  await tools.getByRole('button', { name: '预览氛围预设', exact: true }).click(); await adopt(page, '视觉修改')
+  const visual = await openVisualTask(page, '环境')
+  const tools = visual.getByRole('region', { name: '氛围预设', exact: true })
+  await tools.getByRole('button', { name: preset === 'neutral' ? '中性' : '黄昏', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
 }
 async function comparison(page: Page, before: Backup, dir: string) {
-  const canvas = page.getByLabel('材质场景主持人预览', { exact: true }), button = page.getByRole('button', { name: '对比原色（仅预览）', exact: true })
-  const initial = await canvas.screenshot({ path: resolve(dir, 'preview-effect.png') })
-  await button.click(); await expect(button).toHaveAttribute('aria-pressed', 'true')
-  await expect.poll(async () => sha(await canvas.screenshot())).not.toBe(sha(initial))
-  const bypass = await canvas.screenshot({ path: resolve(dir, 'preview-bypass.png') })
+  const canvas = page.getByLabel('材质场景主持人预览', { exact: true }), button = page.getByRole('button', { name: '原色对比', exact: true })
+  const view = page.locator('details.workspace-view-more')
+  const previewPixels = async () => Buffer.from((await canvas.evaluate(node => (node as HTMLCanvasElement).toDataURL('image/png'))).split(',')[1], 'base64')
+  const initial = await previewPixels()
+  await writeFile(resolve(dir, 'preview-effect.png'), initial)
+  await openDetailsBySummary(view, /^视图选项$/)
+  await button.click()
+  await expect(button).toHaveAttribute('aria-pressed', 'true')
+  await view.locator(':scope > summary').click()
+  await expect.poll(async () => sha(await previewPixels())).not.toBe(sha(initial))
+  await keyboardWorkspaceSaved(page)
+  const bypass = await previewPixels()
+  await writeFile(resolve(dir, 'preview-bypass.png'), bypass)
   expect((await backup(page, resolve(dir, 'effect-bypass-readonly.sceneweave'))).hashes).toEqual(before.hashes)
   const formal = await output(page, 'player', resolve(dir, 'effect-bypass-player.png'))
-  await button.click(); await expect(button).toHaveAttribute('aria-pressed', 'false')
+  await openDetailsBySummary(view, /^视图选项$/)
+  await button.click()
+  await expect(button).toHaveAttribute('aria-pressed', 'false')
+  await view.locator(':scope > summary').click()
   return { previewEffectSha256: sha(initial), previewBypassSha256: sha(bypass), formal }
 }
 async function matrix(page: Page, dir: string, source: Backup, crops: { name: string; bounds: BoundsMm }[]) {
@@ -129,13 +135,14 @@ test('formal visual island freezes normal import, both cliff profiles, neutral/e
     const target = imported.page, source = await backup(target, resolve(dir, 'imported.sceneweave'))
     expect(source.document.presetSnapshot.presetId).toBe('sceneweave-natural-detail-island')
     const old = await output(target, 'player', resolve(dir, 'profile2-default-player.png')), base = visualBase(source.document)!
-    const resources = await openWorkspaceModule(target, '氛围')
-    await resources.getByRole('navigation', { name: '视觉工具', exact: true }).getByRole('button', { name: '边界', exact: true }).click()
-    const tools = target.getByRole('region', { name: '曲线与边带', exact: true })
+    const parameters = await openVisualTask(target, '边界')
+    const tools = parameters.getByRole('region', { name: '曲线与边带', exact: true })
     for (const id of ['q1-crown-cliff', 'q1-coast-cliff']) {
       await tools.getByLabel('视觉已有曲线', { exact: true }).selectOption(base.edgeLooks[id].boundaryId)
       await tools.getByLabel('崖面层次画法', { exact: true }).selectOption('rockRelief3')
-      await tools.getByRole('button', { name: '预览曲线与边带', exact: true }).click(); await adopt(target, '视觉修改')
+      await tools.getByRole('button', { name: '应用边带', exact: true }).click()
+      await expectDirectEdit(target)
+      await keyboardWorkspaceSaved(target)
     }
     const profile3 = await backup(target, resolve(dir, 'profile3-imported.sceneweave'))
     expect(physical(profile3.document)).toEqual(physical(source.document)); expect(keyboardResourceHashes(profile3.hashes)).toEqual(keyboardResourceHashes(source.hashes))
@@ -160,7 +167,8 @@ test('formal visual outpost freezes normal sample file, four real scatter channe
     await page.goto('./#home')
     await copyFile(resolve(process.env.SCENEWEAVE_DETAIL_VISUAL_INPUTS, 'outpost/normal-source.sceneweave'), sourcePath)
   } else {
-    await createKeyboardProject(page, '哨站正式视觉来源'); await openWorkspaceModule(page, '素材')
+    await createKeyboardProject(page, '哨站正式视觉来源')
+    await openDetailsBySummary(await openWorkspaceModule(page, '素材'), /^素材专题$/)
     const packs = page.getByRole('region', { name: '主题素材包', exact: true })
     await openDetailsBySummary(packs, /^主题素材包 · 场景与画风$/); await packs.getByLabel('选择主题包', { exact: true }).selectOption('wilderness')
     await openDetailsBySummary(packs, /^两份可编辑代表场景$/); await packs.getByLabel('林中哨站植被密度', { exact: true }).selectOption('balanced')
@@ -192,24 +200,20 @@ test('formal visual outpost freezes normal sample file, four real scatter channe
 test('formal visual leafy fern uses ordinary catalogue, exact source/permission closure and transparent map-scale pixels', async ({ page }, info) => {
   test.setTimeout(info.project.name === 'chromium' ? 300000 : 900000)
   const dir = resolve(root, info.project.name, 'leafy-fern'); await mkdir(dir, { recursive: true })
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const creating = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await creating.getByLabel('场景名称', { exact: true }).fill('羽叶蕨实际尺度与透明度')
-  // Match the outpost's real 36×28m / 4096px scale; retain the initial 14m
-  // capture separately instead of presenting a larger sprite as the same scale.
-  await creating.getByLabel('画布宽度', { exact: true }).fill('36')
-  await creating.getByLabel('画布高度', { exact: true }).fill('28')
-  await creating.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(creating).toHaveCount(0); await keyboardWorkspaceSaved(page)
+  // Match the outpost's real 36×28m / 4096px scale.
+  await createKeyboardProject(page, '羽叶蕨实际尺度与透明度', { widthMeters: 36, heightMeters: 28 })
   const before = await backup(page, resolve(dir, 'before.sceneweave'))
-  await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(await openWorkspaceModule(page, '素材'), /^素材专题$/)
   const packs = page.getByRole('region', { name: '主题素材包', exact: true }); await openDetailsBySummary(packs, /^主题素材包 · 场景与画风$/)
   await openDetailsBySummary(packs, /^羽叶蕨 · 清晰叶面变体$/); await packs.getByRole('button', { name: '预览添加清晰羽叶蕨', exact: true }).click()
+  await expect(review(page)).toBeVisible({ timeout: 90_000 })
+  await openDetailsBySummary(review(page), /^核对实际变化 ·/)
   await expect(review(page).getByRole('img', { name: '待入库素材预览 舒叶羽状蕨', exact: true })).toBeVisible({ timeout: 90000 })
-  // This acknowledges technical fixture review only; it does not grant P3.
-  for (const choice of await review(page).getByRole('checkbox', { name: /^复核并保留素材 / }).all()) await choice.check()
-  await adopt(page, '组件修改')
+  await expect(review(page).getByRole('region', { name: '素材质量初筛', exact: true })).toBeVisible()
+  await acknowledgeAssetQuality(page)
+  await review(page).getByRole('button', { name: '应用修改', exact: true }).click()
+  await expect(review(page)).toHaveCount(0)
+  await keyboardWorkspaceSaved(page)
   const adopted = await backup(page, resolve(dir, 'adopted.sceneweave'))
   for (const [id, definition] of Object.entries(before.document.propDefinitions)) expect(adopted.document.propDefinitions[id]).toEqual(definition)
   const definition = Object.values(adopted.document.propDefinitions).find(row => row.catalogId === 'prop.sceneweave.leafy-fern-v1.shrub-splayed-fern-leafy')!
@@ -225,19 +229,35 @@ test('formal visual leafy fern uses ordinary catalogue, exact source/permission 
   const license = manifest.licenseBindings.find((row: { subjectId: string }) => row.subjectId === definition.id)
   expect(license.embedding).toBe('allowed'); expect(files[license.licensePath]).toBeTruthy()
   await writeFile(resolve(dir, 'license.txt'), files[license.licensePath])
+  // Remove the starter ground so transparent export exposes the fern's real alpha.
+  const ground = Object.keys(adopted.document.terrainAreas).find(id => id.startsWith('canvas-ground-'))
+  if (!ground) throw new Error('Expected the editable starter ground on a new map.')
+  const objects = await openSceneObjects(page, '结构')
+  await objects.getByLabel('搜索场景对象', { exact: true }).fill(ground)
+  await objects.locator('[data-entity-id=' + JSON.stringify(ground) + ']').click()
+  const outdoor = page.getByRole('region', { name: '室外对象属性', exact: true })
+  await outdoor.getByRole('button', { name: '删除此对象', exact: true }).click()
+  await outdoor.getByRole('button', { name: '预览删除室外对象', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
+  await openWorkspaceModule(page, '素材')
   const library = page.getByRole('region', { name: '组件素材库', exact: true })
+  await library.getByLabel('素材来源', { exact: true }).selectOption('project')
   await library.getByLabel('搜索组件素材', { exact: true }).fill('舒叶羽状蕨')
   await library.getByRole('button', { name: '放置组件 舒叶羽状蕨', exact: true }).click()
   for (const axis of ['X', 'Y']) { const input = page.getByLabel(`放置 ${axis}`, { exact: true }); await input.fill(axis === 'X' ? '8' : '8'); await input.press('Tab') }
   await page.getByRole('button', { name: '在此放置', exact: true }).click(); await keyboardWorkspaceSaved(page)
   await page.getByRole('button', { name: '选择地图对象', exact: true }).click()
-  const resources = await openWorkspaceModule(page, '氛围')
-  await resources.getByRole('navigation', { name: '视觉工具', exact: true }).getByRole('button', { name: '背景', exact: true }).click()
-  const background = page.getByRole('region', { name: '输出背景', exact: true }); await background.getByLabel('输出背景方式', { exact: true }).selectOption('transparent')
-  await background.getByRole('button', { name: '预览输出背景', exact: true }).click(); await adopt(page, '显示设置')
+  const parameters = await openVisualTask(page, '背景')
+  const background = parameters.getByRole('region', { name: '输出背景', exact: true })
+  await background.getByLabel('输出背景方式', { exact: true }).selectOption('transparent')
+  await background.getByRole('button', { name: '应用背景', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const complete = await backup(page, resolve(dir, 'transparent.sceneweave')), gm = await output(page, 'gm', resolve(dir, 'transparent-gm.png')), player = await output(page, 'player', resolve(dir, 'transparent-player.png'))
   expect(Object.values(complete.document.props).filter(prop => prop.definitionRef?.id === definition.id)).toHaveLength(1)
   expect(complete.document.exportBoundsMm).toEqual({ x: 0, y: 0, width: 36000, height: 28000 })
+  expect(complete.document.terrainAreas).toEqual({})
   expect(player.fact.alpha.clear).toBeGreaterThan(0); expect(player.fact.alpha.partial).toBeGreaterThan(0)
   const closeup = await crop(player.image, complete.document.exportBoundsMm, { x: 6600, y: 6600, width: 2800, height: 2800 }, resolve(dir, 'leafy-fern-map-native.png'))
   expect((await backup(page, resolve(dir, 'after-outputs.sceneweave'))).hashes).toEqual(complete.hashes)
@@ -327,13 +347,14 @@ test('prepare fixed 3000mm cliff fixture through ordinary panel before observing
   const imported = await freshImport(browser, page, baseline)
   try {
     const target = imported.page, before = await backup(target, resolve(dir, 'before.sceneweave')), base = visualBase(before.document)!, look = base.edgeLooks['q1-crown-cliff']
-    const resources = await openWorkspaceModule(target, '氛围')
-    await resources.getByRole('navigation', { name: '视觉工具', exact: true }).getByRole('button', { name: '边界', exact: true }).click()
-    const tools = target.getByRole('region', { name: '曲线与边带', exact: true })
+    const parameters = await openVisualTask(target, '边界')
+    const tools = parameters.getByRole('region', { name: '曲线与边带', exact: true })
     await tools.getByLabel('视觉已有曲线', { exact: true }).selectOption(look.boundaryId)
     // Freeze this one declared value before capturing any output. No iteration.
     await tools.getByLabel('视觉边带宽 mm', { exact: true }).fill('3000')
-    await tools.getByRole('button', { name: '预览曲线与边带', exact: true }).click(); await adopt(target, '视觉修改')
+    await tools.getByRole('button', { name: '应用边带', exact: true }).click()
+    await expectDirectEdit(target)
+    await keyboardWorkspaceSaved(target)
     const wide = await backup(target, resolve(dir, 'wide.sceneweave'))
     expect(physical(wide.document)).toEqual(physical(before.document)); expect(keyboardResourceHashes(wide.hashes)).toEqual(keyboardResourceHashes(before.hashes))
     expect(visualBase(wide.document)!.edgeLooks).toEqual({ ...base.edgeLooks, [look.id]: { ...look, widthMm: 3000 } })

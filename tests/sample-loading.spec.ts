@@ -1,5 +1,6 @@
 import { acknowledgeAssetQuality } from './asset-quality-helpers'
 import { openSceneSettings, openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 import { expect, test, type Page } from '@playwright/test'
 import type { MountedWorkspace } from './home-showcase-helpers'
 
@@ -27,7 +28,7 @@ async function current(page: Page) {
 
 async function settled(page: Page) {
   await expect(page.getByTestId('outdoor-workbench')).toBeVisible()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 30_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30_000 })
   await expect.poll(() => page.evaluate(() => {
@@ -38,16 +39,17 @@ async function settled(page: Page) {
 
 async function createBlank(page: Page, title: string) {
   await page.goto('/#home')
-  await home(page).getByRole('button', { name: '新建场景', exact: true }).click()
+  await home(page).getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill(title)
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog).toHaveCount(0); await settled(page)
 }
 
 async function placeExistingLamp(page: Page) {
   await openWorkspaceModule(page, '素材')
   const lib = library(page)
+  await lib.getByLabel('素材来源', { exact: true }).selectOption('starter')
   await lib.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
   await lib.getByRole('button', { name: '放置组件 铜色桌灯', exact: true }).click()
   await page.getByRole('button', { name: '在此放置', exact: true }).click(); await settled(page)
@@ -63,6 +65,7 @@ test('sample loading shows preparation before blocked archive bytes and cancels 
   const before = await current(page)
   expect(before.canUndo).toBe(true)
 
+  const openRuins = home(page).locator('[data-sample="ruins"]').getByRole('button', { name: '打开编辑', exact: true })
   let heldUrl = '', release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   const pattern = (url: URL) => url.pathname.endsWith('/assets/home-scenes/projects/ruins.sceneweave')
@@ -75,7 +78,7 @@ test('sample loading shows preparation before blocked archive bytes and cancels 
     await route.fulfill({ response }).catch(() => {})
   })
   try {
-    await home(page).getByRole('button', { name: '旧墓库', exact: true }).click()
+    await openRuins.click()
     const preparation = page.getByRole('dialog', { name: '准备打开工程', exact: true })
     await expect(preparation).toBeVisible()
     await expect(preparation.getByLabel('工程准备进度', { exact: true })).toBeVisible()
@@ -94,7 +97,7 @@ test('sample loading shows preparation before blocked archive bytes and cancels 
   }
 
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
-  await home(page).getByRole('button', { name: '旧墓库', exact: true }).click()
+  await openRuins.click()
   const candidate = page.getByRole('dialog', { name: '确认打开工程', exact: true })
   await expect(candidate).toBeVisible({ timeout: 30_000 })
   expect(await current(page)).toEqual(before)
@@ -131,7 +134,14 @@ test('builtin resources load only on explicit demand, allow a failed read to ret
     else await route.continue()
   })
   await lib.getByLabel('搜索组件素材', { exact: true }).fill('阔叶树冠·精修')
+  await openDetailsBySummary(lib, /^详细筛选/)
+  await lib.getByRole('button', { name: '绿色', exact: true }).click()
+  await lib.locator('.catalog-filters > summary').click()
+  expect(contentRequests).toHaveLength(0)
   await lib.getByLabel('素材来源', { exact: true }).selectOption('builtin')
+  await expect(lib.locator('.catalog-count')).toHaveText('1 项匹配', { timeout: 30_000 })
+  const canopy = lib.getByRole('button', { name: '查看素材 阔叶树冠·精修', exact: true })
+  await canopy.scrollIntoViewIfNeeded()
   const retry = lib.getByRole('button', { name: '重试图片 阔叶树冠·精修', exact: true })
   await expect(retry).toBeVisible({ timeout: 30_000 })
   expect(failures).toBe(1)
@@ -139,7 +149,7 @@ test('builtin resources load only on explicit demand, allow a failed read to ret
   expect(await current(page)).toEqual(before)
   await retry.click()
   await expect(retry).toHaveCount(0)
-  await expect.poll(() => lib.getByRole('button', { name: '查看素材 阔叶树冠·精修', exact: true }).locator('img').evaluate(img => (img as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
+  await expect.poll(() => canopy.locator('img').evaluate(img => (img as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
   const requestCount = contentRequests.length
   expect(requestCount).toBe(2)
   expect(await current(page)).toEqual(before)
@@ -150,13 +160,15 @@ test('builtin resources load only on explicit demand, allow a failed read to ret
   await expect(lib.getByLabel('素材来源', { exact: true })).toHaveValue('builtin')
   await expect(lib.locator('.catalog-count')).toHaveText('1 项匹配')
   expect(contentRequests).toHaveLength(requestCount)
+  const continuationAddedRequests = contentRequests.length - requestCount
   expect(await current(page)).toEqual(before)
-  await lib.getByLabel('搜索组件素材', { exact: true }).fill('')
-  await expect(lib.locator('.catalog-count')).toHaveText('62 项匹配')
+  const catalogItems = 85
+  await lib.getByRole('button', { name: '清空筛选', exact: true }).click()
+  await expect(lib.locator('.catalog-count')).toHaveText(`${catalogItems} 项匹配`)
   await page.unroute(pattern)
   await info.attach('builtin-demand.json', { body: JSON.stringify({ additionalContentRequestsBeforeDemand: 0,
     deliberateFailures: failures, additionalContentRequestsAfterRetry: requestCount,
-    catalogItems: 62, continuationAddedRequests: contentRequests.length - requestCount,
+    catalogItems, continuationAddedRequests,
     sceneRevision: before.document.revision }), contentType: 'application/json' })
 })
 
@@ -173,7 +185,8 @@ test('SCN-01 explicitly adopts only its required materials, furniture and groups
   await guide.getByLabel('制作基线', { exact: true }).selectOption('scn-01')
   await expect(guide).toContainText('所选教程还需 13 项固定素材')
   await guide.getByRole('button', { name: '预览采用本教程所需素材', exact: true }).click()
-  const adopt = page.getByRole('button', { name: '采用组件修改', exact: true })
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  const adopt = review.getByRole('button', { name: '应用修改', exact: true })
   await expect(adopt).toBeVisible({ timeout: 30_000 })
   expect(contentRequests).toBe(7)
   expect(await current(page)).toEqual(before)

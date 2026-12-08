@@ -4,7 +4,7 @@ import { visualBase } from '../src/shared/visual/base'
 import { validateHistoryIdentity } from '../src/shared/history/identity'
 import { keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openSamples, openVisualTask } from './workspace-navigation-helpers'
-import { projectBackupButton } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 type Backup = Awaited<ReturnType<typeof keyboardProjectBackup>>
 const shoreIds = ['beach-sand', 'beach-water'] as const
@@ -67,33 +67,28 @@ test('production natural contour uses ordinary backup evidence for draft, geomet
   const before = await backup('before'), original = visualBase(before.document)!.boundaries['beach-coast']
   await expect(page.getByRole('button', { name: '撤销编辑', exact: true })).toBeDisabled()
   const panel = await openVisualTask(page, '边界')
-  await panel.getByLabel('视觉已有曲线', { exact: true }).selectOption('beach-coast')
-  await panel.locator('summary').filter({ hasText: /^柔和转弯与自然起伏$/ }).click()
-  await panel.getByLabel('视觉轮廓柔和强度', { exact: true }).fill('0.5')
-  await panel.getByRole('button', { name: '柔和转弯草稿', exact: true }).click()
-  await panel.getByRole('button', { name: '自然起伏草稿', exact: true }).click()
+  const prepareDraft = async () => {
+    await panel.getByLabel('视觉已有曲线', { exact: true }).selectOption('beach-coast')
+    await openDetailsBySummary(panel, /^柔和转弯与自然起伏$/)
+    await panel.getByLabel('视觉轮廓柔和强度', { exact: true }).fill('0.5')
+    await panel.getByRole('button', { name: '柔和转弯草稿', exact: true }).click()
+    await panel.getByRole('button', { name: '自然起伏草稿', exact: true }).click()
+  }
+  await prepareDraft()
+  await expect(page.getByRole('button', { name: '撤销编辑', exact: true })).toBeDisabled()
   const draft = await backup('draft')
   expect(draft.hashes).toEqual(before.hashes)
-  await panel.getByRole('button', { name: '预览曲线与边带', exact: true }).click()
-  const candidate = page.locator('.asset-structure-preview')
-  await expect(candidate).toContainText('候选预览', { timeout: 30_000 })
-  const impact = await candidate.getByLabel('待采用视觉操作 ID', { exact: true }).inputValue()
-  for (const id of ['beach-coast', 'beach-sand', 'beach-water']) expect(impact).toContain(id)
   await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-revision', String(before.document.revision))
-  await expect(await projectBackupButton(page)).toBeDisabled()
-  await page.locator('.workspace-export-menu > summary').click()
-  await page.screenshot({ path: info.outputPath('natural-contour-preview.png') })
-  await candidate.getByRole('button', { name: '取消视觉预览', exact: true }).click()
-  await expect(candidate).toHaveCount(0); await keyboardWorkspaceSaved(page)
-  const cancelled = await backup('preview-cancelled')
+  await page.screenshot({ path: info.outputPath('natural-contour-draft.png') })
+  await page.getByRole('button', { name: '取消视觉草稿', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
+  const cancelled = await backup('draft-cancelled')
   expect(cancelled.hashes).toEqual(before.hashes)
 
-  await panel.getByRole('button', { name: '预览曲线与边带', exact: true }).click()
-  await expect(candidate).toContainText('候选预览', { timeout: 30_000 })
-  await expect(candidate.getByRole('button', { name: '采用视觉修改', exact: true })).toBeDisabled()
-  await candidate.getByLabel('确认完整影响范围', { exact: true }).check()
-  await candidate.getByRole('button', { name: '采用视觉修改', exact: true }).click()
-  await expect(candidate).toHaveCount(0); await keyboardWorkspaceSaved(page)
+  await prepareDraft()
+  await panel.getByRole('button', { name: '应用边带', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const adopted = await backup('adopted'), changed = visualBase(adopted.document)!.boundaries['beach-coast']
   expect(adopted.document.revision).toBe(before.document.revision + 1)
   expect(changed.segments).not.toEqual(original.segments)
@@ -140,10 +135,10 @@ test('production natural contour uses ordinary backup evidence for draft, geomet
   expect(errors).toEqual([])
   await writeFile(info.outputPath('result.json'), JSON.stringify({
     passed: true, formalAcceptance: false, ordinaryUI: true, source: 'normal complete-project downloads',
-    draftArchiveUnchanged: true, cancelledPreviewArchiveUnchanged: true,
+    draftArchiveUnchanged: true, cancelledDraftArchiveUnchanged: true,
     realGeometryChanged: shoreIds, outsideScopePreserved: true, originalBirthsPreserved: true,
     topologyAdvancesOnAdoptUndoRedo: true, sampledPointAndSegmentIdentitiesValidated: true,
     appearanceAndResourcesPreserved: true, undoRedoOnce: true, coldExactArchiveEntries: true,
-    revisions: [before.document.revision, adopted.document.revision, undone.document.revision, redone.document.revision], impact, errors,
+    revisions: [before.document.revision, adopted.document.revision, undone.document.revision, redone.document.revision], errors,
   }, null, 2))
 })

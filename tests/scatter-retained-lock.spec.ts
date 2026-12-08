@@ -2,18 +2,15 @@ import { expect, test, type Page } from '@playwright/test'
 import { polygonDistance, propFootprint } from '../src/shared/geometry/geometry'
 import { clickKeyboardWorldPoint, createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openSamples, openSceneObjects } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 async function select(page: Page, id: string, category: '组合' | '物件与装饰') {
   const objects = await openSceneObjects(page, category)
   await objects.getByLabel('搜索场景对象', { exact: true }).fill(id)
   await objects.locator(`[data-entity-id="${id}"]`).click()
 }
-async function adopt(page: Page) {
-  const review = page.locator('.workspace-candidate-review')
-  await expect(review.getByRole('button', { name: '采用室外修改', exact: true })).toBeVisible()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
+async function applied(page: Page) {
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 }
 
@@ -38,7 +35,7 @@ test('ordinary scatter regeneration retains a fixed member while group and layer
   await expect(inspector.getByLabel('对象散布密度', { exact: true })).toBeEnabled()
   await expect(inspector.getByRole('button', { name: '预览重新散布', exact: true })).toBeEnabled()
   await inspector.getByLabel('对象散布密度', { exact: true }).fill('.65')
-  await inspector.getByRole('button', { name: '预览重新散布', exact: true }).click(); await adopt(page)
+  await inspector.getByRole('button', { name: '预览重新散布', exact: true }).click(); await applied(page)
   const planted = await keyboardProjectBackup(page, info.outputPath('planted.sceneweave'))
   const pinned = fixed.document.props[member.propId!]
   const clearingTarget = Object.values(planted.document.scatterGroups[group.id].members).filter(row => row.state === 'managed' && row.propId && row.propId !== pinned.id)
@@ -51,18 +48,18 @@ test('ordinary scatter regeneration retains a fixed member while group and layer
   for (const point of [{ x: x - radius, y: y - radius }, { x: x + radius, y: y - radius }, { x: x + radius, y: y + radius }, { x: x - radius, y: y + radius }]) {
     await clickKeyboardWorldPoint(page, point, fixed.document.exportBoundsMm)
   }
-  await page.getByRole('button', { name: '预览留空区', exact: true }).click(); await adopt(page)
+  await page.getByRole('button', { name: '完成留空区', exact: true }).click(); await applied(page)
   const cleared = await keyboardProjectBackup(page, info.outputPath('cleared.sceneweave'))
   const clearing = cleared.document.scatterGroups[group.id].exclusions.find(row => !group.exclusions.some(previous => previous.id === row.id))!
   expect(clearing.reason).toBe('entrance')
   expect(cleared.document.props[clearingTarget.id]).toBeUndefined()
   expect(cleared.document.props[pinned.id]).toEqual(pinned)
   await inspector.getByLabel('对象散布密度', { exact: true }).fill('.85')
-  await inspector.getByRole('button', { name: '预览重新散布', exact: true }).click()
-  await page.getByRole('button', { name: '取消室外预览', exact: true }).click()
+  await page.getByRole('button', { name: '取消室外属性草稿', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('cancelled.sceneweave'))).hashes).toEqual(cleared.hashes)
-  await inspector.getByRole('button', { name: '预览重新散布', exact: true }).click(); await adopt(page)
+  await inspector.getByLabel('对象散布密度', { exact: true }).fill('.85')
+  await inspector.getByRole('button', { name: '预览重新散布', exact: true }).click(); await applied(page)
   const regenerated = await keyboardProjectBackup(page, info.outputPath('regenerated.sceneweave'))
   expect(regenerated.document.props[member.propId!]).toEqual(fixed.document.props[member.propId!])
   expect(regenerated.document.scatterGroups[group.id].densityFactor).toBe(.85)
@@ -76,7 +73,7 @@ test('ordinary scatter regeneration retains a fixed member while group and layer
   await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('redone.sceneweave'))).document.props).toEqual(regenerated.document.props)
   await select(page, group.id, '组合')
-  await inspector.getByRole('button', { name: '锁定对象编辑', exact: true }).click(); await adopt(page)
+  await inspector.getByRole('button', { name: '锁定对象编辑', exact: true }).click(); await applied(page)
   await expect(inspector.getByLabel('对象散布密度', { exact: true })).toBeDisabled()
   await expect(inspector.getByRole('button', { name: '预览重新散布', exact: true })).toBeDisabled()
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)

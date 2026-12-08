@@ -25,7 +25,7 @@ async function clothWork() {
 }
 async function open(page: Page, file: { name: string; mimeType: string; buffer: Buffer }) {
   await page.goto('/')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '从图片拆件', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   await dialog.getByLabel('打开图片制作工作包', { exact: true }).setInputFiles(file)
   await expect(dialog.getByRole('button', { name: '恢复蓝毯原始表面', exact: true })).toBeEnabled()
@@ -53,7 +53,7 @@ test('cloth work survives ordinary item edits and a fresh page, and can restore 
   try {
     const cold = await context.newPage()
     await cold.goto('/')
-    await cold.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+    await cold.getByTestId('workspace-home').getByRole('button', { name: '从图片拆件', exact: true }).click()
     const next = cold.getByRole('dialog', { name: '图片导入工作台', exact: true })
     await next.getByLabel('打开图片制作工作包', { exact: true }).setInputFiles(info.outputPath('edited.sceneweave-image-work'))
     await next.getByRole('button', { name: '恢复改名蓝毯原始表面', exact: true }).click()

@@ -5,7 +5,7 @@ import { checkTerrainRoute } from '../src/shared/geometry/terrain-travel.js'
 import type { BoundsMm, PointMm, Prop } from '../src/shared/model/scene.js'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openOutdoorTask, openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 async function worldClick(page: Page, point: PointMm, extent: { width: number; height: number }) {
   const canvas = page.locator('canvas[aria-label="材质场景主持人预览"]')
@@ -14,9 +14,15 @@ async function worldClick(page: Page, point: PointMm, extent: { width: number; h
   await page.mouse.click(box.x + box.width * point.x / extent.width, box.y + box.height * point.y / extent.height)
 }
 
-async function adoptChange(page: Page, kind: '室外' | '视觉' = '室外') {
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: '采用' + kind + '修改', exact: true }).click()
+async function applied(page: Page) {
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
+}
+
+async function adoptCatalogChange(page: Page) {
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  await review.getByRole('button', { name: '应用修改', exact: true }).click({ timeout: 45_000 })
+  await expect(review).toHaveCount(0)
   await keyboardWorkspaceSaved(page)
 }
 
@@ -40,14 +46,7 @@ test('draws two bridge styles through the same tool and exports a re-editable pr
   page.setDefaultTimeout(12000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const create = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await create.getByLabel('场景名称').fill('跨水桥梁 · 钢板与木栈桥')
-  await create.getByLabel('画布宽度').fill('34')
-  await create.getByLabel('画布高度').fill('20')
-  await create.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, '跨水桥梁 · 钢板与木栈桥', { widthMeters: 34, heightMeters: 20 })
 
   const terrain = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(terrain, /^精确坐标 · 区域轮廓$/)
@@ -55,8 +54,8 @@ test('draws two bridge styles through the same tool and exports a re-editable pr
   await terrain.getByLabel('地形高程', { exact: true }).fill('-0.35')
   await terrain.getByLabel('地形高程', { exact: true }).press('Tab')
   await terrain.getByLabel('区域阻挡移动', { exact: true }).check()
-  await terrain.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adoptChange(page)
+  await terrain.getByRole('button', { name: '创建地面', exact: true }).click()
+  await applied(page)
   const shoreObjects = await openSceneObjects(page, '结构')
   await shoreObjects.locator('[data-entity-id^="terrain-"]').click()
   const river = page.getByRole('region', { name: '室外对象属性', exact: true })
@@ -65,7 +64,7 @@ test('draws two bridge styles through the same tool and exports a re-editable pr
   await river.getByLabel('浪花颜色', { exact: true }).fill('#9EE1CC')
   await river.getByLabel('浪纹强度', { exact: true }).fill('0.24')
   await river.getByRole('button', { name: '预览水面外观', exact: true }).click()
-  await adoptChange(page, '视觉')
+  await applied(page)
 
   const steel = await openOutdoorTask(page, '桥梁')
   await steel.getByLabel('重复源节', { exact: true }).selectOption('steel')
@@ -75,7 +74,7 @@ test('draws two bridge styles through the same tool and exports a re-editable pr
   await worldClick(page, { x: 30000, y: 5100 }, dimensions)
   await expect(page.getByRole('status', { name: '地形绘制提示' })).toContainText('2 个点')
   await page.getByRole('group', { name: '地图视口', exact: true }).press('Enter')
-  await adoptChange(page)
+  await applied(page)
   const steelSnapshot = await keyboardProjectBackup(page, info.outputPath('straight.sceneweave'))
   const [steelPath] = Object.values(steelSnapshot.document.paths)
   expect(steelPath.assembly?.recipe.sides).toBe('both')
@@ -99,7 +98,7 @@ test('draws two bridge styles through the same tool and exports a re-editable pr
   await wood.getByLabel('开口结束里程 1').fill('5')
   await wood.getByLabel('开口结束里程 1').press('Tab')
   await wood.getByRole('button', { name: '预览桥梁', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
   const both = await keyboardProjectBackup(page, info.outputPath('before-adjustment.sceneweave'))
   const timber = Object.values(both.document.paths).find(path => path.id !== steelPath.id)!
   expect(timber.assembly?.bridge?.finish).toBe('timber')
@@ -125,7 +124,7 @@ test('draws two bridge styles through the same tool and exports a re-editable pr
   const route = steelPath.centerlineMm
   await inspector.getByLabel('沿线构件坐标', { exact: true }).fill(route.map(({ x, y }, i) => (i ? x + 800 : x) + ',' + y).join('\n'))
   await inspector.getByRole('button', { name: '预览更新沿线构件' }).click()
-  await adoptChange(page)
+  await applied(page)
 
   await png(page, info, 'gm')
   await png(page, info, 'player')
@@ -152,7 +151,7 @@ test('draws two bridge styles through the same tool and exports a re-editable pr
     const restored = fresh.getByRole('region', { name: '室外对象属性', exact: true })
     await restored.getByLabel('桥梁结构饰面', { exact: true }).selectOption('steel')
     await restored.getByRole('button', { name: '预览更新沿线构件' }).click()
-    await adoptChange(fresh)
+    await applied(fresh)
     const edited = await keyboardProjectBackup(fresh, info.outputPath('cold-edited.sceneweave'))
     expect(edited.document.paths[timber.id].assembly?.bridge?.finish).toBe('steel')
     expect(edited.document.paths[timber.id].surfaceStyle).toEqual(timber.surfaceStyle)
@@ -160,7 +159,7 @@ test('draws two bridge styles through the same tool and exports a re-editable pr
     expect(edited.document.paths[timber.id].assembly?.members).toEqual(timber.assembly?.members)
     await restored.getByLabel('桥上道路材质', { exact: true }).selectOption('')
     await restored.getByRole('button', { name: '预览更新道路铺装', exact: true }).click()
-    await adoptChange(fresh)
+    await applied(fresh)
     const repaved = await keyboardProjectBackup(fresh, info.outputPath('cold-repaved.sceneweave'))
     expect(repaved.document.paths).toEqual({ ...edited.document.paths, [timber.id]: { ...edited.document.paths[timber.id], surfaceStyle: null } })
     expect(repaved.document.terrainAreas).toEqual(edited.document.terrainAreas)
@@ -243,8 +242,7 @@ async function manageLineStyles(library: Locator) {
 
 async function publishStyle(page: Page, label: '预览新建样式' | '预览发布新版') {
   await page.getByRole('button', { name: label, exact: true }).click()
-  await page.getByRole('button', { name: '采用组件修改', exact: true }).click()
-  await keyboardWorkspaceSaved(page)
+  await applied(page)
 }
 
 test('reuses and reopens the same industrial structure on a straight and an edited bent bridge', async ({ page, browser }, info) => {
@@ -252,31 +250,24 @@ test('reuses and reopens the same industrial structure on a straight and an edit
   page.setDefaultTimeout(14000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const create = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await create.getByLabel('场景名称').fill('工业桥梁 · 直桥与折桥')
-  await create.getByLabel('画布宽度').fill('34')
-  await create.getByLabel('画布高度').fill('20')
-  await create.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, '工业桥梁 · 直桥与折桥', { widthMeters: 34, heightMeters: 20 })
 
-  await openWorkspaceModule(page, '素材')
+  const resources = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(resources, /^素材专题$/)
   const packs = page.getByRole('region', { name: '主题素材包', exact: true })
   await openDetailsBySummary(packs, /^主题素材包 · 场景与画风$/)
   await packs.getByLabel('选择主题包', { exact: true }).selectOption('modern')
   await packs.getByRole('button', { name: '加载所选主题包', exact: true }).click()
   await packs.getByRole('checkbox', { name: '选择主题素材 城市细粒沥青', exact: true }).check({ timeout: 45000 })
   await packs.getByRole('button', { name: '预览添加所选 1 项主题素材', exact: true }).click()
-  await page.getByRole('button', { name: '采用组件修改', exact: true }).click({ timeout: 45000 })
-  await keyboardWorkspaceSaved(page)
+  await adoptCatalogChange(page)
 
   const terrain = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(terrain, /^精确坐标 · 区域轮廓$/)
   const addTerrain = async (points: string) => {
     await terrain.getByLabel('室外坐标', { exact: true }).fill(points)
-    await terrain.getByRole('button', { name: '预览室外修改', exact: true }).click()
-    await adoptChange(page)
+    await terrain.getByRole('button', { name: '创建地面', exact: true }).click()
+    await applied(page)
   }
   await size(terrain, '地形高程', '-0.35')
   await terrain.getByLabel('区域阻挡移动', { exact: true }).check()
@@ -288,7 +279,7 @@ test('reuses and reopens the same industrial structure on a straight and an edit
   await inspector.getByLabel('水色', { exact: true }).fill('#146361')
   await inspector.getByLabel('浪花颜色', { exact: true }).fill('#80c0b1')
   await inspector.getByRole('button', { name: '预览水面外观', exact: true }).click()
-  await adoptChange(page, '视觉')
+  await applied(page)
 
   await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(terrain, /^精确坐标 · 区域轮廓$/)
@@ -320,7 +311,7 @@ test('reuses and reopens the same industrial structure on a straight and an edit
   await openDetailsBySummary(bridge, /^精确坐标 · 桥梁路线$/)
   await route.fill('9400,4750\n24900,4750')
   await bridge.getByRole('button', { name: '预览桥梁', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
   const straight = await keyboardProjectBackup(page, info.outputPath('industrial-straight.sceneweave'))
   const straightPath = Object.values(straight.document.paths)[0]
 
@@ -334,7 +325,7 @@ test('reuses and reopens the same industrial structure on a straight and an edit
   await size(bridge, '开口开始里程 1', '1.45')
   await size(bridge, '开口结束里程 1', '2.25')
   await bridge.getByRole('button', { name: '预览桥梁', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
   const both = await keyboardProjectBackup(page, info.outputPath('industrial-before-manual.sceneweave'))
   const bentPath = Object.values(both.document.paths).find(path => path.id !== straightPath.id)!
   expect(bentPath.assembly!.recipe.section).toEqual(straightPath.assembly!.recipe.section)
@@ -355,7 +346,7 @@ test('reuses and reopens the same industrial structure on a straight and an edit
   await inspector.getByLabel('沿线构件坐标', { exact: true }).fill('6500,11700\n15100,12100\n15100,16100\n24750,16100')
   await size(inspector, '装配通行净宽', '3.25')
   await inspector.getByRole('button', { name: '预览更新沿线构件', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
 
   const rerouted = await keyboardProjectBackup(page, info.outputPath('industrial-rerouted.sceneweave'))
   await replayEdit(page, '撤销编辑')
@@ -375,7 +366,7 @@ test('reuses and reopens the same industrial structure on a straight and an edit
     await openDetailsBySummary(inspector, /^边带与入口留空$/)
     await inspector.getByRole('button', { name: '移除开口', exact: true }).click()
     await inspector.getByRole('button', { name: '预览更新沿线构件', exact: true }).click()
-    await adoptChange(page)
+    await applied(page)
   })
   const file = info.outputPath('industrial-bridges.sceneweave'), delivered = await keyboardProjectBackup(page, file)
   expect(delivered.document.paths).toEqual(redone.document.paths)
@@ -431,7 +422,7 @@ test('reuses and reopens the same industrial structure on a straight and an edit
     await form.getByLabel('照地强度', { exact: true }).fill('0.65')
     await form.getByLabel('工业桥构件外观', { exact: true }).selectOption('alloy')
     await form.getByRole('button', { name: '预览更新沿线构件', exact: true }).click()
-    await adoptChange(fresh)
+    await applied(fresh)
     const edited = await keyboardProjectBackup(fresh, info.outputPath('industrial-cold-edited.sceneweave'))
     expect(edited.document.props[corner.id].appearance).toMatchObject({ bridgeArt: 'alloyCorner' })
     expect(edited.document.props[corner.id].footprintMm).toEqual(corner.footprintMm)
@@ -457,14 +448,13 @@ test('reuses and reopens the same industrial structure on a straight and an edit
     await importedLibrary.locator(`article[data-definition-id="${definition.id}"]`).getByRole('checkbox').check()
     await manageLineStyles(importedLibrary)
     await importedLibrary.getByRole('button', { name: '预览采用到本工程', exact: true }).click()
-    await target.getByRole('button', { name: '采用组件修改', exact: true }).click()
-    await keyboardWorkspaceSaved(target)
+    await adoptCatalogChange(target)
     const reusedForm = await openOutdoorTask(target, '桥梁')
     await reusedForm.getByLabel('重复源节').selectOption({ label: styleName + ' · v1' })
     await openDetailsBySummary(reusedForm, /^精确坐标 · 桥梁路线$/)
     await reusedForm.getByLabel('沿线构件坐标').fill('2800,2600\n9200,2600\n11000,6800')
     await reusedForm.getByRole('button', { name: '预览桥梁', exact: true }).click()
-    await adoptChange(target)
+    await applied(target)
     const reused = await keyboardProjectBackup(target, info.outputPath('industrial-cross-project.sceneweave'))
     const newPath = Object.values(reused.document.paths)[0]
     expect(newPath.assembly!.recipe.structure).toEqual(definition.pathStyle!.structure)
@@ -479,22 +469,15 @@ test('publishes and batch-upgrades fixed line styles on a bridge and closed fenc
   page.setDefaultTimeout(14000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const create = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await create.getByLabel('场景名称').fill('沿线构件 · 灯带桥与闭合围栏')
-  await create.getByLabel('画布宽度').fill('34')
-  await create.getByLabel('画布高度').fill('20')
-  await create.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, '沿线构件 · 灯带桥与闭合围栏', { widthMeters: 34, heightMeters: 20 })
 
   const terrain = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(terrain, /^精确坐标 · 区域轮廓$/)
   await terrain.getByLabel('室外坐标', { exact: true }).fill('12500,0\n22500,0\n22500,20000\n12500,20000')
   await size(terrain, '地形高程', '-0.35')
   await terrain.getByLabel('区域阻挡移动', { exact: true }).check()
-  await terrain.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adoptChange(page)
+  await terrain.getByRole('button', { name: '创建地面', exact: true }).click()
+  await applied(page)
   const shoreObjects = await openSceneObjects(page, '结构')
   await shoreObjects.locator('[data-entity-id^="terrain-"]').click()
   const river = page.getByRole('region', { name: '室外对象属性', exact: true })
@@ -502,7 +485,7 @@ test('publishes and batch-upgrades fixed line styles on a bridge and closed fenc
   await river.getByLabel('水色', { exact: true }).fill('#21434E')
   await river.getByLabel('浪花颜色', { exact: true }).fill('#88C0B8')
   await river.getByRole('button', { name: '预览水面外观', exact: true }).click()
-  await adoptChange(page, '视觉')
+  await applied(page)
 
   const styles = await openOutdoorTask(page, '沿线样式'), publish = styles.locator('details').first()
   await publish.getByLabel('样式名称').fill('深青合金灯带')
@@ -519,7 +502,7 @@ test('publishes and batch-upgrades fixed line styles on a bridge and closed fenc
   await openDetailsBySummary(bridge, /^边带与入口留空$/)
   await size(bridge, '单侧边带宽', '0.64')
   await bridge.getByRole('button', { name: '预览桥梁', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
 
   const fence = await openOutdoorTask(page, '实体围栏')
   await fence.getByLabel('闭合围栏', { exact: true }).check()
@@ -530,7 +513,7 @@ test('publishes and batch-upgrades fixed line styles on a bridge and closed fenc
   await size(fence, '开口开始里程 1', '2.2')
   await size(fence, '开口结束里程 1', '4.2')
   await fence.getByRole('button', { name: '预览实体围栏', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
 
   await openOutdoorTask(page, '沿线样式')
   await publish.getByLabel('样式系列', { exact: true }).selectOption({ label: '深青合金灯带 · v1' })
@@ -543,7 +526,7 @@ test('publishes and batch-upgrades fixed line styles on a bridge and closed fenc
   await batch.getByLabel('采用新样式的默认尺寸、节距和灯具').check()
   await batch.getByRole('button', { name: '选择全部可编辑路线' }).click()
   await batch.getByRole('button', { name: '预览批量更换 · 2 条', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
   const versioned = await keyboardProjectBackup(page, info.outputPath('batch-upgraded.sceneweave'))
   const defs = Object.values(versioned.document.prefabDefinitions).filter(item => item.pathStyle)
   expect(defs.map(item => item.version).sort()).toEqual([1, 2])
@@ -559,17 +542,17 @@ test('publishes and batch-upgrades fixed line styles on a bridge and closed fenc
   await fence.getByLabel('实体围栏', { exact: true }).selectOption(boundary.id)
   await fence.getByLabel('重复源节').selectOption('profile:wireMesh')
   await fence.getByRole('button', { name: '预览更新实体围栏', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
 
-  await openWorkspaceModule(page, '素材')
+  const resources = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(resources, /^素材专题$/)
   const packs = page.getByRole('region', { name: '主题素材包', exact: true })
   await openDetailsBySummary(packs, /^主题素材包 · 场景与画风$/)
   await packs.getByLabel('选择主题包', { exact: true }).selectOption('modern')
   await packs.getByRole('button', { name: '加载所选主题包', exact: true }).click()
   await packs.getByRole('checkbox', { name: '选择主题素材 城市细粒沥青', exact: true }).check({ timeout: 45000 })
   await packs.getByRole('button', { name: '预览添加所选 1 项主题素材', exact: true }).click()
-  await page.getByRole('button', { name: '采用组件修改', exact: true }).click({ timeout: 45000 })
-  await keyboardWorkspaceSaved(page)
+  await adoptCatalogChange(page)
 
   const road = await openOutdoorTask(page, '道路')
   await openDetailsBySummary(road, /^精确坐标 · 道路中心线$/)
@@ -580,8 +563,8 @@ test('publishes and batch-upgrades fixed line styles on a bridge and closed fenc
   expect(ground).toBeTruthy()
   await supports.selectOption(ground!)
   await road.getByLabel('道路材质', { exact: true }).selectOption({ label: '城市细粒沥青' })
-  await road.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adoptChange(page)
+  await road.getByRole('button', { name: '铺设道路', exact: true }).click()
+  await applied(page)
   const routes = await openSceneObjects(page, '结构')
   await routes.locator('[data-entity-id^="path-"]').click()
   const roadInspector = page.getByRole('region', { name: '室外对象属性', exact: true })
@@ -593,14 +576,14 @@ test('publishes and batch-upgrades fixed line styles on a bridge and closed fenc
   await openDetailsBySummary(roadAssembly, /^边带与入口留空$/)
   await size(roadAssembly, '单侧边带宽', '0.7')
   await roadAssembly.getByRole('button', { name: '预览更新沿线构件', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
 
   await openOutdoorTask(page, '沿线样式')
   await openDetailsBySummary(styles, /^批量更换工程中的沿线样式$/)
   await batch.getByLabel('重复源节').selectOption('profile:safetyBeam')
   await batch.getByRole('checkbox', { name: /道路 .*拼装混凝土隔离墩/ }).check()
   await batch.getByRole('button', { name: '预览批量更换 · 1 条', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
 
   await png(page, info, 'gm')
   await png(page, info, 'player')
@@ -651,8 +634,7 @@ test('publishes and batch-upgrades fixed line styles on a bridge and closed fenc
     await library.locator(`article[data-definition-id="${version2.id}"]`).getByRole('checkbox').check()
     await manageLineStyles(library)
     await library.getByRole('button', { name: '预览采用到本工程', exact: true }).click()
-    await target.getByRole('button', { name: '采用组件修改', exact: true }).click()
-    await keyboardWorkspaceSaved(target)
+    await adoptCatalogChange(target)
     const secondProject = await openOutdoorTask(target, '实体围栏')
     await secondProject.getByLabel('重复源节').selectOption({ label: '深青合金灯带 · v2' })
     await expect(secondProject.getByLabel('外观横向宽度')).toHaveValue('0.6')
@@ -660,7 +642,7 @@ test('publishes and batch-upgrades fixed line styles on a bridge and closed fenc
     await openDetailsBySummary(secondProject, /^精确坐标 · 围栏路线$/)
     await secondProject.getByLabel('沿线构件坐标').fill('1600,1600\n8000,1600\n8000,6100')
     await secondProject.getByRole('button', { name: '预览实体围栏', exact: true }).click()
-    await adoptChange(target)
+    await applied(target)
     const reused = await keyboardProjectBackup(target, info.outputPath('reused-line-style.sceneweave'))
     const [newFence] = Object.values(reused.document.visual.base.base.boundaries)
     expect(newFence.fence!.recipe.section).toMatchObject({ ref: { id: version2.id, version: 2 } })
@@ -676,21 +658,14 @@ test('reroutes a woodland palisade with a usable opening and preserves hand plac
   page.setDefaultTimeout(15000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const create = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await create.getByLabel('场景名称').fill('林地围场 · 木栅栏与入口')
-  await create.getByLabel('画布宽度').fill('18')
-  await create.getByLabel('画布高度').fill('14')
-  await create.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, '林地围场 · 木栅栏与入口', { widthMeters: 18, heightMeters: 14 })
 
   const terrain = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(terrain, /^精确坐标 · 区域轮廓$/)
   await terrain.getByLabel('室外坐标', { exact: true }).fill('0,0\n18000,0\n18000,14000\n0,14000')
   await terrain.getByLabel('地形材质', { exact: true }).selectOption({ label: '簇生草地' })
-  await terrain.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adoptChange(page)
+  await terrain.getByRole('button', { name: '创建地面', exact: true }).click()
+  await applied(page)
 
   await openWorkspaceModule(page, '素材')
   const library = page.getByRole('region', { name: '组件素材库', exact: true })
@@ -721,7 +696,7 @@ test('reroutes a woodland palisade with a usable opening and preserves hand plac
   await size(fence, '开口开始里程 1', '2.8')
   await size(fence, '开口结束里程 1', '4.6')
   await fence.getByRole('button', { name: '预览实体围栏', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
 
   const original = await keyboardProjectBackup(page, info.outputPath('woodland-first-fence.sceneweave'))
   const trees = Object.values(original.document.props).filter(prop => prop.definitionRef
@@ -748,7 +723,7 @@ test('reroutes a woodland palisade with a usable opening and preserves hand plac
   await openDetailsBySummary(edit, /^精确坐标 · 围栏路线$/)
   await edit.getByLabel('沿线构件坐标', { exact: true }).fill('3800,4700\n13500,4700\n14800,10700\n3800,10700')
   await edit.getByRole('button', { name: '预览更新实体围栏', exact: true }).click()
-  await adoptChange(page)
+  await applied(page)
   const updated = await keyboardProjectBackup(page, info.outputPath('woodland-rerouted.sceneweave'))
   const updatedBoundary = updated.document.visual.base.base.boundaries[boundary.id]
   expect(updatedBoundary.fence!.recipe.section).toMatchObject({ kind: 'profile', profile: 'woodPalisade' })
@@ -775,7 +750,7 @@ test('reroutes a woodland palisade with a usable opening and preserves hand plac
     await openDetailsBySummary(form, /^入口与端部留空$/)
     await form.getByRole('button', { name: '移除开口', exact: true }).click()
     await form.getByRole('button', { name: '预览更新实体围栏', exact: true }).click()
-    await adoptChange(page)
+    await applied(page)
   })
   const file = info.outputPath('woodland-fence.sceneweave')
   const delivered = await keyboardProjectBackup(page, file)

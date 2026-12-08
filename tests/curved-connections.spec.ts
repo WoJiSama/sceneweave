@@ -1,26 +1,23 @@
+import { createKeyboardProject } from './keyboard-ux-helpers'
 import { openOutdoorTask, openSceneObjects, openVisualTask } from './workspace-navigation-helpers'
-import { openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
 import { expect, test, type Page } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
+import { canvasGroundId } from '../src/shared/model/canvas-ground'
 import type { TerrainConnection } from '../src/shared/model/scene.js'
 
 const workbench = (page: Page) => page.getByTestId('outdoor-workbench')
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90000 })
 }
 async function blankProject(page: Page, title: string) {
-  await page.goto('/#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill(title)
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await saved(page)
+  await createKeyboardProject(page, title)
   await expect(workbench(page)).toHaveAttribute('data-native-format', 'sceneweave-complete-project@1')
 }
-async function adopt(page: Page, kind: '室外' | '视觉') {
-  await expect(page.getByRole('checkbox', { name: '确认完整影响范围', exact: true })).toBeVisible({ timeout: 90000 })
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: `采用${kind}修改`, exact: true }).click(); await saved(page)
+async function applied(page: Page) {
+  await expectDirectEdit(page)
+  await saved(page)
 }
 async function state(page: Page) {
   return page.evaluate(async () => {
@@ -43,23 +40,27 @@ test('complete-v1 UI edits a routed stair with canvas handles and cold-reopens i
   await tools.getByLabel('地形高程', { exact: true }).press('Tab')
   await openDetailsBySummary(tools, /^重叠地形的显示顺序$/)
   await tools.getByLabel('地形覆盖优先级', { exact: true }).fill('1')
-  await tools.getByRole('button', { name: '预览室外修改', exact: true }).click(); await adopt(page, '室外')
+  await tools.getByRole('button', { name: '创建地面', exact: true }).click(); await applied(page)
   const high = Object.values((await state(page)).document.terrainAreas).find(area => area.groundElevationMm === 1200)!.id
   tools = await openOutdoorTask(page, '台阶 / 坡道')
-  await openDetailsBySummary(tools, /^路线形态与踏面$/)
-  await tools.getByLabel('连接路线形态', { exact: true }).selectOption('polyline')
-  await openDetailsBySummary(tools, /^精确坐标 · 连接路线节点$/)
-  await tools.getByLabel('室外坐标', { exact: true }).fill('2000,3000\n5000,3000\n5000,7000\n10500,7000')
-  await tools.getByLabel('连接终点表面', { exact: true }).selectOption(`terrainArea:${high}`)
-  await tools.getByLabel('室外通路净宽', { exact: true }).fill('0.9')
-  await tools.getByLabel('室外通路净宽', { exact: true }).press('Tab')
-  await tools.getByLabel('连接踏面风格', { exact: true }).selectOption('wood')
+  const configureRoute = async () => {
+    await openDetailsBySummary(tools, /^路线形态与踏面$/)
+    await tools.getByLabel('连接路线形态', { exact: true }).selectOption('polyline')
+    await openDetailsBySummary(tools, /^精确坐标 · 连接路线节点$/)
+    await tools.getByLabel('室外坐标', { exact: true }).fill('2000,3000\n5000,3000\n5000,7000\n10500,7000')
+    await tools.getByLabel('连接终点表面', { exact: true }).selectOption(`terrainArea:${high}`)
+    await tools.getByLabel('室外通路净宽', { exact: true }).fill('0.9')
+    await tools.getByLabel('室外通路净宽', { exact: true }).press('Tab')
+    await tools.getByLabel('连接踏面风格', { exact: true }).selectOption('wood')
+  }
   const before = await state(page)
-  await tools.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await expect(page.getByRole('button', { name: '取消室外预览', exact: true })).toBeVisible({ timeout: 90000 })
+  await configureRoute()
+  await expect(tools.getByRole('button', { name: '添加阶梯', exact: true })).toBeEnabled()
   expect((await state(page)).hash).toBe(before.hash)
-  await page.getByRole('button', { name: '取消室外预览', exact: true }).click()
-  await tools.getByRole('button', { name: '预览室外修改', exact: true }).click(); await adopt(page, '室外')
+  await page.getByRole('button', { name: '取消室外草稿', exact: true }).click()
+  expect((await state(page)).hash).toBe(before.hash)
+  await configureRoute()
+  await tools.getByRole('button', { name: '添加阶梯', exact: true }).click(); await applied(page)
   const polyline = await state(page), id = Object.keys(polyline.document.terrainConnections)[0]
   expect(polyline.document.terrainConnections[id].route).toMatchObject({ kind: 'polyline', stairStyle: 'wood' })
   const objects = await openSceneObjects(page, '结构')
@@ -76,7 +77,7 @@ test('complete-v1 UI edits a routed stair with canvas handles and cold-reopens i
   await expect(inspector.getByLabel('连接曲线控制点', { exact: true })).not.toHaveValue(controls)
   expect((await state(page)).hash).toBe(polyline.hash)
   await inspector.getByLabel('连接踏面风格', { exact: true }).selectOption('naturalRock')
-  await inspector.getByRole('button', { name: '预览对象修改', exact: true }).click(); await adopt(page, '室外')
+  await inspector.getByRole('button', { name: '预览对象修改', exact: true }).click(); await applied(page)
   const curved = await state(page)
   expect(curved.document.terrainConnections[id].route?.kind).toBe('cubic')
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await saved(page)
@@ -138,7 +139,7 @@ test('ordinary fence component bends and stretches through one preview while wor
   await visual.getByRole('button', { name: '建立曲线草稿', exact: true }).click()
   await visual.getByLabel('视觉边带样式', { exact: true }).selectOption('fence')
   await visual.getByLabel('视觉细节间隔 mm', { exact: true }).fill('350')
-  await visual.getByRole('button', { name: '预览曲线与边带', exact: true }).click(); await adopt(page, '视觉')
+  await visual.getByRole('button', { name: '应用边带', exact: true }).click(); await applied(page)
   const before = await state(page), base = before.document.visual!.version === 3 ? before.document.visual!.base.base : null
   const boundaryId = Object.keys(base!.boundaries)[0], edgeId = Object.keys(base!.edgeLooks)[0]
   await visual.getByLabel('视觉已有曲线', { exact: true }).selectOption(boundaryId)
@@ -148,7 +149,7 @@ test('ordinary fence component bends and stretches through one preview while wor
   await visual.getByLabel('视觉组件拉伸倍数', { exact: true }).fill('1.1')
   await visual.getByRole('button', { name: '拉伸组件草稿', exact: true }).click()
   expect((await state(page)).hash).toBe(before.hash)
-  await visual.getByRole('button', { name: '预览曲线与边带', exact: true }).click(); await adopt(page, '视觉')
+  await visual.getByRole('button', { name: '应用边带', exact: true }).click(); await applied(page)
   const after = await state(page), current = after.document.visual!.version === 3 ? after.document.visual!.base.base : null
   expect(current!.boundaries[boundaryId].segments.map((segment: { id: string }) => segment.id)).toEqual(base!.boundaries[boundaryId].segments.map((segment: { id: string }) => segment.id))
   expect(current!.boundaries[boundaryId].segments).not.toEqual(base!.boundaries[boundaryId].segments)
@@ -173,18 +174,19 @@ test('actual UI creates a U switchback with opposite runs and traversal follows 
   await tools.getByLabel('地形高程', { exact: true }).press('Tab')
   await openDetailsBySummary(tools, /^重叠地形的显示顺序$/)
   await tools.getByLabel('地形覆盖优先级', { exact: true }).fill('1')
-  await tools.getByRole('button', { name: '预览室外修改', exact: true }).click(); await adopt(page, '室外')
-  const high = Object.keys((await state(page)).document.terrainAreas)[0]
+  await tools.getByRole('button', { name: '创建地面', exact: true }).click(); await applied(page)
+  const high = Object.values((await state(page)).document.terrainAreas).find(area => area.groundElevationMm === 1200)!
   tools = await openOutdoorTask(page, '台阶 / 坡道')
   await openDetailsBySummary(tools, /^路线形态与踏面$/)
   await tools.getByLabel('连接路线形态', { exact: true }).selectOption('polyline')
   await openDetailsBySummary(tools, /^精确坐标 · 连接路线节点$/)
   await tools.getByLabel('室外坐标', { exact: true }).fill('10000,2000\n4000,2000\n4000,7000\n10000,7000')
-  await tools.getByLabel('连接终点表面', { exact: true }).selectOption(`terrainArea:${high}`)
+  await tools.getByLabel('连接起点表面', { exact: true }).selectOption(`terrainArea:${canvasGroundId(high.floorId)}`)
+  await tools.getByLabel('连接终点表面', { exact: true }).selectOption(`terrainArea:${high.id}`)
   await tools.getByLabel('室外通路净宽', { exact: true }).fill('0.9')
   await tools.getByLabel('室外通路净宽', { exact: true }).press('Tab')
   await tools.getByLabel('连接踏面风格', { exact: true }).selectOption('stone')
-  await tools.getByRole('button', { name: '预览室外修改', exact: true }).click(); await adopt(page, '室外')
+  await tools.getByRole('button', { name: '添加阶梯', exact: true }).click(); await applied(page)
   const proof = await page.evaluate(async () => {
     const p = '/src/editor/main/Workbench.tsx', t = '/src/shared/geometry/terrain-travel.ts', r = '/src/platform/browser/render/renderer.ts', a = '/src/application/workspace/project.ts'
     const { nativeWorkspace } = await import(p), { checkTerrainRoute, checkTerrainTravel } = await import(t), { renderProject } = await import(r), { toBundle } = await import(a)

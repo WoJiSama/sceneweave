@@ -1,6 +1,6 @@
 import { openWorkspaceModule, openGenerationTask, openGenerationSettings } from './workspace-navigation-helpers'
 import type { Workspace } from '../src/application/workspace/workspace'
-import { mapExportButton, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
+import { mapExportButton, openDetailsBySummary, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
 import { visualBase } from '../src/shared/visual/base.js'
 import { test, expect, type Page, type Locator, type TestInfo } from '@playwright/test'
 import { serve } from '@hono/node-server'
@@ -100,28 +100,48 @@ async function persisted(page: Page, sceneId: string) {
   }, sceneId)
 }
 async function settled(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0)
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 90_000 })
 }
 async function createBlank(page: Page, title: string) {
   await page.goto('/#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill(title)
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog).toHaveCount(0); await settled(page)
 }
-async function generateIsland(page: Page) {
-  await openGenerationTask(page, '自然地形')
+async function createPreservedMap(page: Page, seed: string) {
+  // A regional map remains the active saved branch during standalone terrain generation.
+  await page.goto('./#workspace')
+  await openGenerationTask(page, '区域地图')
+  const settings = page.getByRole('dialog', { name: '区域地图', exact: true })
+  await settings.getByLabel('区域种子', { exact: true }).fill(seed)
+  await settings.getByRole('button', { name: '预览独立区域地图', exact: true }).click()
+  await expect(page.getByRole('article', { name: '区域候选', exact: true, includeHidden: true })).toHaveCount(1, { timeout: 90_000 })
+  await settings.getByRole('button', { name: '关闭生成设置', exact: true }).click()
+  const candidate = page.getByRole('article', { name: '区域候选', exact: true })
+  await candidate.getByRole('checkbox', { name: '确认区域候选范围', exact: true }).check()
+  await candidate.getByRole('button', { name: '保存并打开独立区域候选', exact: true }).click()
+  await expect(candidate).toHaveCount(0)
+  await settled(page)
+}
+async function generateBaseMap(page: Page) {
+  await openWorkspaceModule(page, '生成')
   await openGenerationSettings(page)
   await page.getByLabel('程序底图生成位置', { exact: true }).selectOption('worker')
-  await page.getByRole('button', { name: '选择岩岛地形', exact: true }).click()
-  await page.getByLabel('地形画布尺寸', { exact: true }).selectOption('24000x18000')
-  await page.getByLabel('地形方案种子', { exact: true }).fill('terrain-v1-0')
-  await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
+  await openGenerationTask(page, '自然地形')
+  const settings = page.getByRole('dialog', { name: '自然地形', exact: true })
+  // 混合 uses algorithm 5, which exercises the surface-version capability handshake.
+  await settings.getByRole('button', { name: '选择混合地形', exact: true }).click()
+  await openDetailsBySummary(settings, /^高级与精细参数$/)
+  await settings.getByLabel('地形画布尺寸', { exact: true }).selectOption('24000x18000')
+  await settings.getByLabel('地形方案种子', { exact: true }).fill('terrain-v1-0')
+  await settings.getByRole('button', { name: '生成地形预览', exact: true }).click()
   await expect(page.getByRole('article', { name: '当前地形候选', exact: true })).toBeVisible({ timeout: 90_000 })
   await expect(page.getByRole('button', { name: '继续用 AI 修改底图', exact: true })).toBeEnabled({ timeout: 90_000 })
+  await openDetailsBySummary(page.getByTestId('workspace-inspector'), /^技术详情 · 本次生成$/)
   await expect(page.getByLabel('程序底图本次预算', { exact: true })).toContainText('本机程序生成')
 }
 async function connectContinuation(page: Page) {
@@ -130,15 +150,20 @@ async function connectContinuation(page: Page) {
 }
 async function connectAi(page: Page) {
   const panel = page.getByRole('region', { name: 'AI 对话面板', exact: true })
-  await panel.getByLabel('AI 后端地址', { exact: true }).fill(backendUrl)
-  await panel.getByLabel('AI 应用凭据', { exact: true }).fill(token)
-  await panel.getByRole('button', { name: '连接 AI 后端', exact: true }).click()
+  await openDetailsBySummary(panel, /^连接 AI 后端$/)
+  const connection = panel.locator('.ai-connection form')
+  await connection.getByLabel('AI 后端地址', { exact: true }).fill(backendUrl)
+  await connection.getByLabel('AI 应用凭据', { exact: true }).fill(token)
+  await connection.getByRole('button', { name: '连接 AI 后端', exact: true }).click()
+  await openDetailsBySummary(panel, /^历史任务/)
   await expect(panel.getByRole('button', { name: '查询最近任务', exact: true })).toBeEnabled()
   return panel
 }
 async function beginContinuation(panel: Locator, prompt: string, visual = false) {
   const authoring = panel.page().getByRole('region', { name: 'AI 场景草稿', exact: true })
-  await expect(authoring).toContainText('在程序底图上继续修改')
+  await expect(authoring).toContainText('AI 可在明确授权内调整底图的公开物件与地形')
+  await openDetailsBySummary(authoring, /^新建草稿$/)
+  await openDetailsBySummary(authoring, /^精细风格与授权范围$/)
   await expect(authoring.getByRole('checkbox', { name: 'AI 素材创作和同化', exact: true })).toBeDisabled()
   await expect(authoring.getByRole('checkbox', { name: 'AI 视觉场景创作', exact: true })).toBeEnabled()
   if (visual) await authoring.getByRole('checkbox', { name: 'AI 视觉场景创作', exact: true }).check()
@@ -178,7 +203,7 @@ async function exportPngProof(page: Page, info: TestInfo, audience: 'gm' | 'play
   return { audience, bytes: bytes.length, ...pixels }
 }
 
-test('UI generates a profile-bound v3 island, continues one authorized prop and adopts a protected new project with complete undo, cold read and real exports', async ({ page }, info) => {
+test('UI generates a profile-bound v3 terrain map, continues one authorized prop and adopts a protected new project with complete undo, cold read and real exports', async ({ page }, info) => {
   test.setTimeout(300_000)
   const errors: string[] = [], creates: CreateTaskRequest[] = [], capabilities: string[] = []
   page.on('pageerror', error => errors.push(error.message))
@@ -188,9 +213,11 @@ test('UI generates a profile-bound v3 island, continues one authorized prop and 
     }
     if (request.url().startsWith(backendUrl + '/v1/capabilities?')) capabilities.push(request.url())
   })
-  await createBlank(page, '底图接续 · 保全原工程')
+  await createPreservedMap(page, '底图接续 · 保全原工程')
+  // Visit the AI module once so its connection panel is mounted for the candidate handoff.
+  await openWorkspaceModule(page, 'AI')
   const before = await state(page), initialRequests = modelRequests
-  await generateIsland(page); expect(await state(page)).toEqual(before)
+  await generateBaseMap(page); expect(await state(page)).toEqual(before)
   const panel = await connectContinuation(page), authoring = await beginContinuation(panel, '生成底图视觉接线：把明确授权的第一个现存底图物件透明度调为0.55，并按明确视觉授权新建公开点光；保留全部地形。', true)
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('草稿可审阅采用', { timeout: 90_000 })
   const review = page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true })
@@ -209,7 +236,7 @@ test('UI generates a profile-bound v3 island, continues one authorized prop and 
   const stored = store.read(task.id), draft = stored.authoring!
   if (draft.state.schemaVersion !== 4) throw new Error('Expected the persisted authoring4 ledger.')
   expect(start.policy.policyHash).toBe(createContinuationPolicyV2(source.request.profile).policyHash); expect(source.request.version).toBe(3)
-  expect(source.request.profile.profileId).toBe('standard'); expect(source.request.generation.kind === 'terrain' && source.request.generation.input.algorithmVersion).toBe(5); expect(start.policy.generationTargets).toBe(1024)
+  expect(source.request.profile.profileId).toBe('standard'); expect(source.request.generation).toMatchObject({ kind: 'terrain', input: { kind: 'mixed', algorithmVersion: 5, seed: 'terrain-v1-0' } }); expect(start.policy.generationTargets).toBe(1024)
   expect(capabilities.some(url => currentCapabilities(url, '1'))).toBe(true)
   await expect(page.getByLabel('程序底图本次预算', { exact: true })).toContainText(`编辑目标 ${source.response.generationBudget.semanticCost}/${start.policy.generationTargets}`)
   await expect(page.getByLabel('程序底图本次预算', { exact: true })).toContainText(`轮廓点 ${source.response.generationBudget.usage.geometryPoints}/${source.request.profile.limits.geometryPoints}`)
@@ -233,8 +260,9 @@ test('UI generates a profile-bound v3 island, continues one authorized prop and 
   await expect(page.locator('.ai-preview-banner')).toContainText('AI草稿预览 · 主工程未改变')
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 90_000 })
   await page.getByRole('button', { name: '查看程序底图', exact: true }).click(); expect(await state(page)).toEqual(before)
-  await page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true }).getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true }).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await expect(review.getByRole('button', { name: '采用草稿', exact: true })).toBeDisabled()
+  await review.getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
+  await review.getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(authoring).toContainText('保护快照和保存已完成', { timeout: 90_000 }); await settled(page)
   const adopted = await state(page), original = await persisted(page, before.document.sceneId)
   expect(adopted.schemaVersion).toBe(start.project.schemaVersion); expect(adopted.document.sceneId).toBe(start.project.document.sceneId); expect(adopted.document.revision).toBe(1)
@@ -277,13 +305,13 @@ test('UI generates a profile-bound v3 island, continues one authorized prop and 
 test('cancelled authoring4 with A=0 preserves its generated baseline for explicit protected adoption', async ({ page }) => {
   test.setTimeout(240_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await createBlank(page, '底图接续 · 取消后独立采用')
+  await createPreservedMap(page, '底图接续 · 取消后独立采用')
   const before = await state(page), initialRequests = modelRequests, capabilities: string[] = []
   page.on('request', request => { if (request.url().startsWith(backendUrl + '/v1/capabilities?')) capabilities.push(request.url()) })
   await openWorkspaceModule(page, 'AI')
   const panel = await connectAi(page)
   expect(capabilities.some(url => currentCapabilities(url))).toBe(true)
-  await generateIsland(page)
+  await generateBaseMap(page)
   await page.getByRole('button', { name: '继续用 AI 修改底图', exact: true }).click()
   await expect.poll(() => capabilities.some(url => currentCapabilities(url, '1'))).toBe(true)
   await beginContinuation(panel, '取消接续测试：读授权后等待，不要修改物件。')
@@ -293,13 +321,15 @@ test('cancelled authoring4 with A=0 preserves its generated baseline for explici
   expect(await state(page)).toEqual(before); expect((await persisted(page, before.document.sceneId)).snapshots).toEqual([])
   await expect(page.getByRole('button', { name: '继续用 AI 修改底图', exact: true })).toBeEnabled()
   const authoring = panel.page().getByRole('region', { name: 'AI 场景草稿', exact: true })
-  await authoring.getByRole('button', { name: '重新检查草稿', exact: true }).click()
-  await expect(page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true }).getByLabel('AI 草稿差异', { exact: true })).toContainText('地形区域', { timeout: 90000 })
-  await page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true }).getByRole('button', { name: '结束生成并审阅当前草稿', exact: true }).click()
+  await authoring.getByRole('button', { name: '重放校验并审阅', exact: true }).click()
+  const review = page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true })
+  await expect(review.getByLabel('AI 草稿差异', { exact: true })).toContainText('地形区域', { timeout: 90000 })
+  await review.getByRole('button', { name: '结束生成并审阅当前草稿', exact: true }).click()
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('草稿可审阅采用', { timeout: 90000 })
   await expect(authoring).toContainText('AI 0/1024')
-  await page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true }).getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true }).getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await expect(review.getByRole('button', { name: '采用草稿', exact: true })).toBeDisabled()
+  await review.getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
+  await review.getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(authoring).toContainText('保护快照和保存已完成', { timeout: 90000 }); await settled(page)
   const adopted = await state(page)
   expect(adopted.document.sceneId).not.toBe(before.document.sceneId); expect(adopted.document.revision).toBe(1)
@@ -334,7 +364,7 @@ test('explicit legacy v2 fixture remains readable through the v2 connection with
     page.on('request', request => { if (request.url().startsWith(backendUrl + '/v1/')) requests.push({ path: new URL(request.url()).pathname + new URL(request.url()).search, method: request.method() }) })
     await openWorkspaceModule(page, 'AI')
     const panel = await connectAi(page)
-    await panel.getByText('按任务 ID 查询', { exact: true }).click()
+    await openDetailsBySummary(panel, /^按任务 ID 查询$/)
     await panel.getByLabel('AI 任务 ID', { exact: true }).fill(created.snapshot.id)
     await panel.getByRole('button', { name: '按任务 ID 只读查询', exact: true }).click()
     await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已暂停')

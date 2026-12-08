@@ -30,7 +30,7 @@ async function state(page: Page) {
 }
 async function settled(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 120_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 120_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 120_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 120_000 })
 }
 
@@ -81,11 +81,11 @@ test('T9 UI cancels unchanged, adopts and cold-loads the complete current v1, an
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await page.goto('/#workspace'); await page.waitForFunction(() => Boolean(Reflect.get(window, '__sceneweaveOutdoorDev')))
   await page.evaluate(async () => {
-    const path = '/src/platform/browser/content/refined-blank.ts'
-    const { createRefinedBlankProject } = await import(path) as typeof import('../src/platform/browser/content/refined-blank')
+    const path = '/src/platform/browser/content/regional-symbols.ts'
+    const { createRegionalBlankProject } = await import(path) as typeof import('../src/platform/browser/content/regional-symbols')
     const { workspace } = Reflect.get(window, '__sceneweaveOutdoorDev') as Dev
-    const source = await createRefinedBlankProject('island', { title: 'T9保留当前工程', sceneId: 't9-ui-source',
-      widthMm: 48000, heightMm: 36000, preset: 'narrative', now: '2026-10-29T00:00:00.000Z' })
+    // A regional map keeps composition on the standalone save and cold-read path.
+    const source = await createRegionalBlankProject({ title: 'T9保留当前工程', sceneId: 't9-ui-source', now: '2026-10-29T00:00:00.000Z' })
     await workspace.adoptNew(source); await workspace.flush()
   })
   await settled(page); await openGenerationTask(page, '组合地貌')
@@ -95,6 +95,7 @@ test('T9 UI cancels unchanged, adopts and cold-loads the complete current v1, an
   await panel.getByLabel('组合种子', { exact: true }).fill('terrain-compose-0')
   await expect(panel).toContainText('48 × 36 米')
   const preview = async () => {
+    await openGenerationTask(page, '组合地貌')
     await panel.getByRole('button', { name: '预览地貌组合', exact: true }).click()
     await expect(candidate).toBeVisible({ timeout: 120_000 })
     await expect(candidate.getByRole('button', { name: '采用地貌组合', exact: true })).toBeEnabled({ timeout: 120_000 })
@@ -102,18 +103,6 @@ test('T9 UI cancels unchanged, adopts and cold-loads the complete current v1, an
   await preview(); expect(await state(page)).toEqual(before)
   await candidate.getByRole('button', { name: '取消组合预览', exact: true }).click()
   await expect(candidate).toHaveCount(0); expect(await state(page)).toEqual(before)
-  await preview(); await candidate.getByRole('button', { name: '采用地貌组合', exact: true }).click()
-  await expect(candidate).toHaveCount(0, { timeout: 120_000 }); await settled(page)
-  const adopted = await state(page)
-  expect(adopted.sceneId).not.toBe(before.sceneId); expect(adopted.schemaVersion).toBe(1)
-  expect(adopted.generationVersion).toBe(5); expect(adopted.hash).toBe(adopted.coldHash)
-  expect(adopted.count).toBe(before.count + 1)
-  expect(adopted.boundsMm).toEqual({ x: 0, y: 0, width: 48000, height: 36000 })
-  await reloadSaved(page)
-  await expect.poll(async () => (await state(page)).checkpoint, { timeout: 120_000 }).toBeGreaterThan(adopted.checkpoint)
-  await settled(page)
-  const reloaded = await state(page)
-  expect(reloaded.hash).toBe(adopted.hash); expect(reloaded.coldHash).toBe(adopted.hash)
   const failures = []
   for (const failure of ['save', 'coldRead'] as const) {
     const baseline = await state(page)
@@ -130,15 +119,27 @@ test('T9 UI cancels unchanged, adopts and cold-loads the complete current v1, an
       }
     }, failure)
     await candidate.getByRole('button', { name: '采用地貌组合', exact: true }).click()
-    await expect(page.getByRole('alert')).toContainText(failure === 'save' ? 'T9 injected target save failure' : '冷读失败', { timeout: 120_000 })
+    await expect(page.locator('.asset-notice[role="alert"]').filter({ hasText: '采用地形方案' })).toContainText(failure === 'save' ? 'T9 injected target save failure' : '冷读失败', { timeout: 120_000 })
     const retained = await state(page)
     expect(retained.sceneId).toBe(baseline.sceneId); expect(retained.hash).toBe(baseline.hash)
     expect(retained.coldHash).toBe(baseline.coldHash); expect(retained.checkpoint).toBe(baseline.checkpoint)
     expect(retained.count).toBe(baseline.count + (failure === 'coldRead' ? 1 : 0))
     failures.push({ failure, baseline, retained })
-    await candidate.getByRole('button', { name: '取消组合预览', exact: true }).click()
     await expect(candidate).toHaveCount(0)
+    await settled(page)
   }
+  await preview(); await candidate.getByRole('button', { name: '采用地貌组合', exact: true }).click()
+  await expect(candidate).toHaveCount(0, { timeout: 120_000 }); await settled(page)
+  const adopted = await state(page)
+  expect(adopted.sceneId).not.toBe(before.sceneId); expect(adopted.schemaVersion).toBe(1)
+  expect(adopted.generationVersion).toBe(5); expect(adopted.hash).toBe(adopted.coldHash)
+  expect(adopted.count).toBe(failures.at(-1)!.retained.count + 1)
+  expect(adopted.boundsMm).toEqual({ x: 0, y: 0, width: 48000, height: 36000 })
+  await reloadSaved(page)
+  await expect.poll(async () => (await state(page)).checkpoint, { timeout: 120_000 }).toBeGreaterThan(adopted.checkpoint)
+  await settled(page)
+  const reloaded = await state(page)
+  expect(reloaded.hash).toBe(adopted.hash); expect(reloaded.coldHash).toBe(adopted.hash)
   const sourceHash = await page.evaluate(async sceneId => {
     const path = '/src/shared/project/validate.ts', projectPath = '/src/application/workspace/project.ts'
     const { projectContentHash } = await import(path) as typeof import('../src/shared/project/validate')

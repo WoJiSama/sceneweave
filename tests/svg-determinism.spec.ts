@@ -111,7 +111,7 @@ function unchangedImport(source: PackageAudit, installed: PackageAudit) {
 
 async function ready(page: Page) {
   await expect(page.getByRole('dialog', { name: '检查完整工程', exact: true })).toHaveCount(0, { timeout: 120_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 120_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 120_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 120_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 120_000 })
 }

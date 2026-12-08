@@ -5,25 +5,18 @@ import { createServer } from 'vite'
 import type { TerrainConnection } from '../src/shared/model/scene'
 import { keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openSceneObjects, openTerrainTask } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
 
-const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 const stairLength = (connection: TerrainConnection) => {
   const points = connection.route?.centerlineMm ?? [connection.from.positionMm, connection.to.positionMm]
   return points.slice(1).reduce((sum, point, index) => sum + Math.hypot(point.x - points[index].x, point.y - points[index].y), 0)
 }
 const physical = (connection: TerrainConnection) => { const { staircase: _staircase, ...rest } = connection; return rest }
-async function adopt(page: Page) {
-  await expect(review(page)).toBeVisible()
-  const confirmation = review(page).getByLabel('确认完整影响范围', { exact: true })
-  if (await confirmation.count()) await confirmation.check()
-  await review(page).getByRole('button', { name: /^采用(?:结构|室外|视觉|组件)修改$/ }).click()
+async function applied(page: Page) {
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 }
-async function cancel(page: Page) {
-  await review(page).getByRole('button', { name: /^取消(?:视觉|组件|室外|结构)预览$/ }).click()
-  await keyboardWorkspaceSaved(page)
-}
+
 async function selectStair(page: Page, id: string) {
   const objects = await openSceneObjects(page, '结构')
   await objects.getByLabel('搜索场景对象', { exact: true }).fill(id)
@@ -110,12 +103,14 @@ test('production staircase creation, independent appearance, repeat/stretch, ben
     await tools.getByLabel('室外通路净宽', { exact: true }).press('Tab')
     await openDetailsBySummary(tools, /^精确坐标 · 连接路线节点$/)
     await tools.getByLabel('室外坐标', { exact: true }).fill('2000,6000\n9000,6000')
-    await tools.getByRole('button', { name: '预览室外修改', exact: true }).click()
-    await expect(review(page)).toContainText('创建独立阶梯')
+    const create = tools.getByRole('button', { name: '添加阶梯', exact: true })
+    await expect(create).toBeEnabled()
+    return create
   }
-  await configureCreation(); await cancel(page)
+  await configureCreation()
+  await page.getByRole('button', { name: '取消室外草稿', exact: true }).click()
   expect((await backup('cancelled-create')).hashes).toEqual(before.hashes)
-  await configureCreation(); await adopt(page)
+  await (await configureCreation()).click(); await applied(page)
   const created = await backup('created'), [connection] = Object.values(created.document.terrainConnections), id = connection.id
   expect(Object.keys(created.document.terrainConnections)).toHaveLength(1)
   expect(connection).toMatchObject({ kind: 'stairs', widthMm: 1000, staircase: { preset: 'cut-stone', material: 'limestone', layout: { kind: 'repeat', treadDepthMm: 300 }, covers: [] } })
@@ -126,7 +121,7 @@ test('production staircase creation, independent appearance, repeat/stretch, ben
   await tools.getByLabel('阶梯样式', { exact: true }).selectOption('timber')
   await tools.getByLabel('阶梯材质', { exact: true }).selectOption('oak')
   await tools.getByLabel('阶梯纹理尺度毫米', { exact: true }).fill('280')
-  await tools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await applied(page)
   const appearance = await backup('oak')
   expect(physical(appearance.document.terrainConnections[id])).toEqual(physical(connection))
   expect(appearance.document.terrainConnections[id].staircase).toMatchObject({ preset: 'timber', material: 'oak', textureScaleMm: 280 })
@@ -134,7 +129,7 @@ test('production staircase creation, independent appearance, repeat/stretch, ben
 
   tools = await shape(page, id)
   await tools.getByLabel('阶梯总长度毫米', { exact: true }).fill('7500')
-  await tools.getByRole('button', { name: '预览阶梯形状', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览阶梯形状', exact: true }).click(); await applied(page)
   const repeated = await backup('repeated'), repeatConnection = repeated.document.terrainConnections[id]
   expect(repeatConnection.staircase!.layout).toEqual({ kind: 'repeat', treadDepthMm: 300 })
   expect(stairLength(repeatConnection)).toBeCloseTo(7500, 0)
@@ -144,7 +139,7 @@ test('production staircase creation, independent appearance, repeat/stretch, ben
   await tools.getByLabel('阶梯续接方式', { exact: true }).selectOption('stretch')
   await expect(tools.getByLabel('阶梯固定级数', { exact: true })).toHaveValue('25')
   await tools.getByLabel('阶梯总长度毫米', { exact: true }).fill('7800')
-  await tools.getByRole('button', { name: '预览阶梯形状', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览阶梯形状', exact: true }).click(); await applied(page)
   const stretched = await backup('stretched'), stretchedConnection = stretched.document.terrainConnections[id]
   expect(stretchedConnection.staircase!.layout).toEqual({ kind: 'stretch', stepCount: 25 })
   expect(stairLength(stretchedConnection)).toBeCloseTo(7800, 0)
@@ -153,7 +148,7 @@ test('production staircase creation, independent appearance, repeat/stretch, ben
   tools = await shape(page, id)
   await tools.getByLabel('阶梯旋转角度', { exact: true }).fill('2')
   await tools.getByLabel('阶梯净宽毫米', { exact: true }).fill('1200')
-  await tools.getByRole('button', { name: '预览阶梯形状', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览阶梯形状', exact: true }).click(); await applied(page)
   const rotated = await backup('rotated'), rotatedConnection = rotated.document.terrainConnections[id]
   expect(rotatedConnection.from).toEqual(stretchedConnection.from)
   expect(rotatedConnection.to.positionMm.y).toBeGreaterThan(stretchedConnection.to.positionMm.y)
@@ -163,7 +158,7 @@ test('production staircase creation, independent appearance, repeat/stretch, ben
   await tools.getByLabel('连接路线形态', { exact: true }).selectOption('polyline')
   await openDetailsBySummary(tools, /^精确坐标 · 阶梯路线$/)
   await tools.getByLabel('阶梯路线节点', { exact: true }).fill('2000,6000\n5000,6150\n9800,6272')
-  await tools.getByRole('button', { name: '预览阶梯形状', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览阶梯形状', exact: true }).click(); await applied(page)
   const bent = await backup('bent'), bentConnection = bent.document.terrainConnections[id]
   expect(bentConnection.route).toMatchObject({ kind: 'polyline', segments: [{ end: { x: 5000, y: 6150 } }, { end: { x: 9800, y: 6272 } }] })
   expect(bentConnection.staircase!.layout).toEqual({ kind: 'stretch', stepCount: 25 })
@@ -174,7 +169,8 @@ test('production staircase creation, independent appearance, repeat/stretch, ben
   // guard even though it never dispatches a form input change event.
   await drawCover(page, tools)
   await expect(page.getByRole('button', { name: '撤销编辑', exact: true })).toBeDisabled()
-  await tools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await cancel(page)
+  await page.getByRole('button', { name: '取消室外属性草稿', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
   expect((await backup('cancelled-pointer-draft')).hashes).toEqual(bent.hashes)
   tools = await selectStair(page, id)
   await openDetailsBySummary(tools, /^局部覆盖与露出底层/)
@@ -187,7 +183,7 @@ test('production staircase creation, independent appearance, repeat/stretch, ben
   await drawCover(page, tools)
   await expect(tools.getByRole('button', { name: '移除第1处阶梯覆盖', exact: true })).toBeVisible()
   await page.screenshot({ path: info.outputPath('cover-editor.png') })
-  await tools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await applied(page)
   const covered = await backup('covered'), coveredConnection = covered.document.terrainConnections[id]
   expect(physical(coveredConnection)).toEqual(physical(bentConnection))
   expect(coveredConnection.staircase!.covers).toHaveLength(1)
@@ -196,7 +192,8 @@ test('production staircase creation, independent appearance, repeat/stretch, ben
   tools = await selectStair(page, id)
   await openDetailsBySummary(tools, /^局部覆盖与露出底层/)
   await tools.getByRole('button', { name: '清除覆盖，恢复阶梯', exact: true }).click()
-  await tools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await cancel(page)
+  await page.getByRole('button', { name: '取消室外属性草稿', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
   expect((await backup('cancelled-clear')).hashes).toEqual(covered.hashes)
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   expect((await backup('undone-cover')).document.terrainConnections[id]).toEqual(bentConnection)
@@ -263,7 +260,7 @@ test('reference island adds crisp independent stairs over the saved complete slo
   await tools.getByLabel('阶梯样式', { exact: true }).selectOption('carved-rock')
   await tools.getByLabel('阶梯材质', { exact: true }).selectOption('granite')
   await tools.getByLabel('阶梯踏面深度毫米', { exact: true }).fill('350')
-  await tools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await applied(page)
   const complete = await keyboardProjectBackup(page, info.outputPath('reference-staircase.sceneweave'))
   expect(physical(complete.document.terrainConnections[id])).toEqual(physical(original))
   const completePicture = await picture(page, info, 'reference-staircase', 'gm')
@@ -276,7 +273,7 @@ test('reference island adds crisp independent stairs over the saved complete slo
   await tools.getByLabel('阶梯覆盖路线终点百分比', { exact: true }).fill('70')
   await tools.getByLabel('阶梯覆盖横向终点百分比', { exact: true }).fill('15')
   await tools.getByRole('button', { name: '添加矩形覆盖', exact: true }).click()
-  await tools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await adopt(page)
+  await tools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await applied(page)
   const finished = await keyboardProjectBackup(page, info.outputPath('reference-covered.sceneweave'))
   expect(physical(finished.document.terrainConnections[id])).toEqual(physical(original))
   expect(finished.document.terrainConnections[id].staircase!.covers).toHaveLength(1)

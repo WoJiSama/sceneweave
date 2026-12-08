@@ -7,7 +7,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { basename, resolve } from 'node:path'
 import { unzipSync, strFromU8 } from 'fflate'
 import { openKeyboardPanel } from './keyboard-ux-helpers'
-import { mapExportButton, projectBackupButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary, projectBackupButton } from './workspace-ux-helpers'
 import type { SceneDocument, BoundsMm } from '../src/shared/model/scene'
 import { visualBase } from '../src/shared/visual/base'
 import { detachChangedOutputs } from '../src/shared/terrain-generation/integrity'
@@ -34,7 +34,6 @@ if (manifest.format !== 'sceneweave-formal-visual-fixtures' || manifest.version 
   || manifest.cases.length !== 5 || new Set(manifest.cases.map(row => row.kind)).size !== 5
   || !manifest.cases.some(row => row.kind === 'current-island')) throw new Error('Expected the four original regression fixtures plus the separate current-island algorithm7 production input.')
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
-const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 const progressByTest = new Map<string, FormalVisualProgress>()
 const progressByPage = new WeakMap<Page, FormalVisualProgress>()
 function measure<T>(page: Page, name: string, run: () => Promise<T>, summarize?: (result: T) => unknown): Promise<T> {
@@ -124,7 +123,7 @@ function sampledPhysics(document: SceneDocument) {
     { ...row, boundaryMm: row.boundaryMm.map(point => point.positionMm) }])) }
 }
 async function saved(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 120_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 120_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 120_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 120_000 })
 }
@@ -160,7 +159,7 @@ async function reopen(page: Page, sceneId: string) {
   return measure(page, 'cold reopen', () => reopenUnchecked(page, sceneId))
 }
 async function reopenUnchecked(page: Page, sceneId: string) {
-  await page.reload(); await expect(page.locator('.asset-save')).toHaveText('尚未打开工程')
+  await page.reload(); await expect(page.locator('.asset-save')).toHaveText('未打开地图')
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
   await page.locator(`[data-project-key="native:${sceneId}"]`).getByRole('button', { name: '打开', exact: true }).click()
   await saved(page)
@@ -170,11 +169,6 @@ async function select(page: Page, id: string, kind: '物件' | '结构') {
   await navigation.getByLabel('搜索场景对象', { exact: true }).fill(id)
   await navigation.locator(`.asset-virtual-row[data-entity-id="${id}"]`).click()
   return openKeyboardPanel(page, 'inspector')
-}
-async function adopt(page: Page, kind: 'prop' | 'wall' | 'connection' | 'visualBoundary') {
-  if (kind !== 'prop') await review(page).getByLabel('确认完整影响范围', { exact: true }).check()
-  await review(page).getByRole('button', { name: kind === 'prop' ? '采用组件修改' : kind === 'wall' ? '采用结构修改' : kind === 'visualBoundary' ? '采用视觉修改' : '采用室外修改', exact: true }).click()
-  await expect(review(page)).toHaveCount(0); await saved(page)
 }
 async function png(page: Page, audience: 'player' | 'gm', path: string, bounds: BoundsMm, crop?: BoundsMm) {
   return measure(page, `PNG ${basename(path)}`, () => pngUnchecked(page, audience, path, bounds, crop), value => value)
@@ -285,10 +279,9 @@ for (const fixture of manifest.cases) test(`${fixture.kind}: frozen current-v1 p
   expect(Object.values(baseline.document.scatterGroups).some(group => Object.values(group.members).some(member => member.propId === prop.id))).toBe(false)
   expect(Object.values(baseline.document.decorationClusters).some(group => Object.values(group.members).some(member => member.kind === 'prop' && member.entityId === prop.id))).toBe(false)
   const propX = page.getByRole('spinbutton', { name: '物件 X', exact: true })
-  // Independent Prop commits immediately through the finite command entry.
-  // Group-owned Props use a separate preview path, excluded explicitly above.
   await propX.fill(String((prop.positionMm.x + 1) / 1000)); await propX.press('Enter')
-  await saved(page); await expect(review(page)).toHaveCount(0)
+  await expectDirectEdit(page)
+  await saved(page)
   const propEdited = await backup(page, info.outputPath('prop-edited.sceneweave'))
   const expectedProp = structuredClone(baseline.document); expectedProp.props[prop.id].positionMm.x++
   expect(physics(propEdited.document)).toEqual(physics(expectedProp)); expect(fixedFiles(propEdited)).toEqual(fixedFiles(baseline))
@@ -310,19 +303,20 @@ for (const fixture of manifest.cases) test(`${fixture.kind}: frozen current-v1 p
   if (structure.kind === 'visualBoundary') {
     const panel = await openVisualTask(page)
     await panel.getByLabel('视觉已有曲线', { exact: true }).selectOption(structure.id)
-    await panel.locator('summary').filter({ hasText: /^控制点坐标 · / }).click()
+    await openDetailsBySummary(panel, /^控制点坐标 · /)
     await panel.locator('.visual-segment').nth(structure.segmentIndex!).getByLabel('视觉控制1y', { exact: true }).fill(String(structure.afterMm))
-    await panel.getByRole('button', { name: '预览曲线与边带', exact: true }).click()
+    await panel.getByRole('button', { name: /^应用(?:曲线|边带)$/ }).click()
   } else {
     await select(page, structure.id, '结构')
     const structureField = page.getByRole('spinbutton', { name: structure.kind === 'wall' ? '编辑墙厚' : '对象通路净宽', exact: true })
     await structureField.fill(String(structure.afterMm / (structure.kind === 'wall' ? 10 : 1000))); await structureField.press('Tab')
     await page.getByRole('button', { name: structure.kind === 'wall' ? '预览墙厚修改' : '预览对象修改', exact: true }).click()
   }
-  await expect(review(page)).toBeVisible()
-  await page.screenshot({ path: info.outputPath('structure-review.png') })
-  await adopt(page, structure.kind)
+  await expectDirectEdit(page)
+  await saved(page)
+  await page.screenshot({ path: info.outputPath('structure-applied.png') })
   const structureEdited = await backup(page, info.outputPath('structure-edited.sceneweave'))
+  expect(structureEdited.document.revision).toBe(structureBefore.document.revision + 1)
   const expectedStructure = structuredClone(structure.expectedDocument ?? structureBefore.document)
   if (structure.kind === 'wall') expectedStructure.walls[structure.id].thicknessMm = structure.afterMm
   else if (structure.kind === 'connection') expectedStructure.terrainConnections[structure.id].widthMm = structure.afterMm

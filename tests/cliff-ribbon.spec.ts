@@ -1,3 +1,4 @@
+import { expectDirectEdit } from './workspace-ux-helpers'
 import { expect, test } from '@playwright/test'
 import { openVisualTask } from './workspace-navigation-helpers'
 import type { SceneDocument } from '../src/shared/model/scene.js'
@@ -71,7 +72,7 @@ test('independent headland and positive crater keep native openings, high ground
   }
 })
 
-test('ordinary profile selection previews, adopts, undoes, redoes and survives a fresh page', async ({ page, context },info) => {
+test('ordinary profile selection applies directly, undoes, redoes and survives a fresh page', async ({ page, context },info) => {
   test.setTimeout(180000)
   const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message))
   await page.goto('/')
@@ -85,19 +86,19 @@ test('ordinary profile selection previews, adopts, undoes, redoes and survives a
     const p=await materializeVisualArt(scene,VISUAL_SAMPLE_ART,VISUAL_SAMPLE_LICENSE,(key:string)=>`visual-art-${key}`)
     const bytes:Uint8Array=await exportProject(toBundle(p),browserProjectValidation);return Array.from(bytes)
   })
-  await page.getByRole('button',{name:'打开工程文件',exact:true}).click()
-  await page.locator('input[type="file"]').last().setInputFiles({name:'独立岬角.sceneweave',mimeType:'application/octet-stream',buffer:Buffer.from(archive)})
-  const saved=async(p=page)=>{await expect(p.locator('.asset-save')).toHaveText('本地已保存',{timeout:120000});await expect(p.locator('.asset-map-wrap')).toHaveAttribute('aria-busy','false',{timeout:120000})}
+  const choosing = page.waitForEvent('filechooser')
+  await page.getByTestId('workspace-home').getByRole('button', { name: '打开工程文件', exact: true }).click()
+  await (await choosing).setFiles({name:'独立岬角.sceneweave',mimeType:'application/octet-stream',buffer:Buffer.from(archive)})
+  const saved=async(p=page)=>{await expect(p.locator('.asset-save')).toHaveText('已保存',{timeout:120000});await expect(p.locator('.asset-map-wrap')).toHaveAttribute('aria-busy','false',{timeout:120000})}
   await saved()
   const read=async(p=page)=>p.evaluate(async()=>{const module='/src/editor/main/Workbench.tsx';const {nativeWorkspace}=await import(module);const s=nativeWorkspace.getState();return {document:s.project.document,canUndo:s.canUndo}})
   const initial=await read(),panel=await openVisualTask(page,'边界')
   await panel.getByLabel('视觉已有曲线',{exact:true}).selectOption('part-a')
   await panel.getByLabel('崖面层次画法',{exact:true}).selectOption('rockRelief5')
-  await panel.getByRole('button',{name:'预览曲线与边带',exact:true}).click()
-  const adopt=page.getByRole('button',{name:'采用视觉修改',exact:true})
-  await expect(adopt).toBeVisible();await expect(adopt).toBeDisabled()
-  const pending=await read();expect(pending.document).toEqual(initial.document)
-  await page.getByLabel('确认完整影响范围',{exact:true}).check();await adopt.click();await saved()
+  expect((await read()).document).toEqual(initial.document)
+  await panel.getByRole('button', { name: '应用边带', exact: true }).click()
+  await expectDirectEdit(page)
+  await saved()
   const adopted=await read()
   const profile=(d:SceneDocument)=>d.visual!.base.base.edgeLooks['part-a-cliff'].renderProfile
   expect(profile(adopted.document)).toBe('rockRelief5')
@@ -110,5 +111,5 @@ test('ordinary profile selection previews, adopts, undoes, redoes and survives a
   const reopened=await read(cold);expect(reopened.document).toEqual(redone.document);expect(reopened.canUndo).toBe(false)
   expect(errors).toEqual([])
   await cold.screenshot({path:info.outputPath('profile-cold-open.png'),fullPage:true})
-  await info.attach('ui-profile-results.json',{body:JSON.stringify({profile:'rockRelief5',previewPreservedBaseline:true,undo:true,redo:true,coldSameDocument:true,initialRevision:initial.document.revision,finalRevision:reopened.document.revision,errors},null,2),contentType:'application/json'})
+  await info.attach('ui-profile-results.json',{body:JSON.stringify({profile:'rockRelief5',draftPreservedBaseline:true,undo:true,redo:true,coldSameDocument:true,initialRevision:initial.document.revision,finalRevision:reopened.document.revision,errors},null,2),contentType:'application/json'})
 })

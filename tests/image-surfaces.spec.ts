@@ -23,7 +23,7 @@ test('shared material geometry, evidence exclusions and explicit extraction sour
     active: { name: '测试椅', polygon: rectangle(40, 30, 10, 12), donor: [{ x: 8, y: 8 }, { x: 28, y: 25 }], renderLayer: 'object', blocksMovement: true, appearanceSource: 'original', selectionMask: { x: 40, y: 30, width: 10, height: 12, runs: [120, 255] } },
     rights: { licenseText: 'Synthetic original test pixels', attribution: 'Synthetic test', canEmbed: true }, notes: '', nextAction: '建立共用底材', scaleStatus: 'provisional', journal: [], reviews: [] }
   await page.goto('/')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '从图片拆件', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   await dialog.getByLabel('打开图片制作工作包', { exact: true }).setInputFiles({ name: 'surface.sceneweave-image-work', mimeType: 'application/octet-stream', buffer: Buffer.from(await writeImageWorkPackage(state, bytes, bytes)) })
   await expect(dialog.getByLabel('裁片来源', { exact: true })).toHaveValue('original')
@@ -50,7 +50,7 @@ test('shared material geometry, evidence exclusions and explicit extraction sour
   const context = await browser.newContext()
   try {
     const cold = await context.newPage(); await cold.goto('/')
-    await cold.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+    await cold.getByTestId('workspace-home').getByRole('button', { name: '从图片拆件', exact: true }).click()
     const restored = cold.getByRole('dialog', { name: '图片导入工作台', exact: true })
     await restored.getByLabel('打开图片制作工作包', { exact: true }).setInputFiles(filename)
     await expect(restored.getByRole('button', { name: '分析测试椅补底与邻域', exact: true })).toBeEnabled()

@@ -3,17 +3,18 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { unzipSync } from 'fflate'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 test('ordinary natural volcano download, import, rock colour edit and cold reopen preserve real geometry and resource closure', async ({ page }, info) => {
   test.setTimeout(240_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '火山下载前的原工程')
   const original = await keyboardProjectBackup(page, info.outputPath('original.sceneweave'))
-  await openWorkspaceModule(page, '素材与布景')
+  const resources = await openWorkspaceModule(page, '素材与布景')
+  await openDetailsBySummary(resources, /^素材专题$/)
   const panel = page.getByRole('region', { name: '主题素材包', exact: true })
-  await panel.locator(':scope > details > summary').click()
-  await panel.getByText('火山 · 灰岩、冷壳与熔岩', { exact: true }).click()
+  await openDetailsBySummary(panel, /^主题素材包 · 场景与画风$/)
+  await openDetailsBySummary(panel, /^火山 · 灰岩、冷壳与熔岩$/)
   const downloadStarted = Date.now()
   const downloaded = page.waitForEvent('download', { timeout: 120_000 })
   await panel.getByRole('button', { name: '下载场景 · 自然火口与熔岩池', exact: true }).click()
@@ -43,8 +44,8 @@ test('ordinary natural volcano download, import, rock colour edit and cold reope
   await openDetailsBySummary(inspector, /^路线形态与踏面$/)
   await inspector.getByLabel('岩阶色调', { exact: true }).selectOption('naturalRockSteps2')
   await inspector.getByRole('button', { name: '预览对象修改', exact: true }).click()
-  await page.getByLabel('确认完整影响范围', { exact: true }).check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const edited = await keyboardProjectBackup(page, info.outputPath('edited.sceneweave'))
   expect(edited.document.terrainConnections[id].route?.renderProfile).toBe('naturalRockSteps2')
   const connection = structuredClone(edited.document.terrainConnections[id]); connection.route!.renderProfile = 'naturalRockSteps4'

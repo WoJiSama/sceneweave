@@ -1,3 +1,5 @@
+import { createKeyboardProject } from './keyboard-ux-helpers'
+import { projectBackupButton } from './workspace-ux-helpers'
 import { expect, test, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -51,28 +53,19 @@ async function installWorkerGate(page: Page) {
 }
 
 async function backupHashes(page: Page) {
-  const menu = page.locator('.workspace-export-menu')
-  await menu.locator('summary').click()
   const downloaded = page.waitForEvent('download')
-  await menu.getByRole('button', { name: '备份可编辑工程 · 含秘密', exact: true }).click()
+  await (await projectBackupButton(page)).click()
   const filename = await (await downloaded).path()
   if (!filename) throw new Error('Expected the complete project download.')
   await expect(page.locator('.asset-busy')).toHaveCount(0)
-  await menu.locator('summary').click()
+  await page.locator('.workspace-export-menu > summary').click()
   const files = unzipSync(new Uint8Array(await readFile(filename)))
   return Object.fromEntries(Object.entries(files).map(([path, bytes]) => [path, createHash('sha256').update(bytes).digest('hex')]))
 }
 
 async function openComposition(page: Page) {
   await installWorkerGate(page)
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('组合体验原工程')
-  await dialog.getByLabel('常用画布尺寸', { exact: true }).selectOption('48000,36000')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(dialog).toHaveCount(0)
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
+  await createKeyboardProject(page, '组合体验原工程', { widthMeters: 48, heightMeters: 36 })
   const original = await backupHashes(page)
   const revision = await page.locator('.workspace-unified').getAttribute('data-revision')
   await openGenerationTask(page, '组合地貌')
@@ -86,7 +79,7 @@ async function expectOriginal(page: Page, revision: string | null) {
   await expect(page.getByRole('heading', { name: '组合体验原工程', level: 1, exact: true })).toBeVisible()
   await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', revision ?? '')
   await expect(page.getByRole('button', { name: '撤销编辑', exact: true })).toBeDisabled()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存')
+  await expect(page.locator('.asset-save')).toHaveText('已保存')
 }
 
 test('composition running cancel keeps parameters and the complete project and ignores a late real Worker result', async ({ page }, info) => {
@@ -141,15 +134,19 @@ test('composition failure keeps the project and only retries after an explicit c
   await expect(panel.getByLabel('组合岛屿数量', { exact: true })).toHaveValue('2')
   await panel.getByRole('button', { name: '重新预览地貌组合', exact: true }).click()
   await expect(panel.getByRole('alert')).toHaveCount(0)
-  await expect(candidate).toBeVisible({ timeout: 120000 })
-  await expect(candidate.getByRole('button', { name: '采用地貌组合', exact: true })).toBeEnabled()
+  const preview = page.getByRole('group', { name: '当前画布生成预览', exact: true })
+  await expect(preview.getByRole('button', { name: '加入当前画布', exact: true })).toBeEnabled({ timeout: 120000 })
+  await preview.getByRole('button', { name: '候选详情', exact: true }).click()
+  await expect(candidate).toBeVisible()
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 120000 })
   expect(await page.evaluate(() => (window as unknown as GatedWindow).__sceneweaveCompositionWorkerGate.posts)).toBe(2)
   await page.screenshot({ path: info.outputPath('composition-retried.png') })
-  await candidate.getByRole('button', { name: '取消组合预览', exact: true }).click()
+  await preview.getByRole('button', { name: '放弃生成', exact: true }).click()
+  await expect(preview).toHaveCount(0)
   await expect(candidate).toHaveCount(0)
   await openGenerationTask(page, '组合地貌')
-  await expect(panel.getByRole('status', { name: '地貌组合操作结果', exact: true })).toHaveText('已取消组合预览，当前工程未改变。')
+  await expect(panel.getByLabel('组合种子', { exact: true })).toHaveValue('terrain-compose-0')
+  await expect(panel.getByLabel('组合岛屿数量', { exact: true })).toHaveValue('2')
   await page.getByRole('button', { name: '关闭生成设置', exact: true }).click()
   await expectOriginal(page, revision)
   expect(await backupHashes(page)).toEqual(original)

@@ -1,5 +1,6 @@
 import { closeWorkspaceDrawers, openBuildingTask, openOutdoorTask, openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary, mapExportButton, reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, mapExportButton, reloadSaved } from './workspace-ux-helpers'
+import { placeKeyboardLamp } from './keyboard-ux-helpers'
 import { expect, test, chromium, type Page, type TestInfo } from '@playwright/test'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -21,15 +22,15 @@ async function readState(page: Page) {
   })
 }
 async function settled(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 45_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 45_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0)
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 45_000 })
 }
 async function blank(page: Page, title: string) {
-  await page.goto('/#home'); await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
+  await page.goto('/#home'); await page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill(title)
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await expect(dialog).toHaveCount(0); await settled(page)
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click(); await expect(dialog).toHaveCount(0); await settled(page)
 }
 
 test('private SVG and secret door edits leave player 4K pixels and metadata unchanged', async ({ page, browser }, info) => {
@@ -296,19 +297,18 @@ test('390px actual mixed-tool UI, named restore, reload, keyboard drawers and fa
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await page.setViewportSize({ width: 390, height: 844 }); await blank(page, 'M2 390px mixed acceptance')
   const building = await openBuildingTask(page)
-  const inspector = page.getByTestId('workspace-inspector'), review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await building.getByLabel('房间名称', { exact: true }).fill('窄屏值守室'); await building.getByRole('button', { name: '预览新房间', exact: true }).click()
-  await review.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check(); await review.getByRole('button', { name: '采用结构修改', exact: true }).click(); await settled(page)
-  await openWorkspaceModule(page, '素材')
-  const library = page.getByRole('region', { name: '组件素材库', exact: true })
-  await library.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯'); await library.getByRole('button', { name: '放置组件 铜色桌灯', exact: true }).click()
-  await page.getByRole('button', { name: '返回当前工具与草稿', exact: true }).click()
-  await expect(inspector).toHaveAttribute('data-open', 'true')
-  await inspector.getByRole('button', { name: '在此放置', exact: true }).click(); await settled(page)
+  const inspector = page.getByTestId('workspace-inspector')
+  await building.getByLabel('房间名称', { exact: true }).fill('窄屏值守室')
+  await building.getByRole('button', { name: '创建房间', exact: true }).click()
+  await expectDirectEdit(page)
+  await settled(page)
+  await placeKeyboardLamp(page)
   const outdoor = await openOutdoorTask(page)
   await openDetailsBySummary(outdoor, /^精确坐标 · 区域轮廓$/)
   await outdoor.getByLabel('室外坐标', { exact: true }).fill('10000,1000\n13000,1000\n13000,4500\n10000,4500')
-  await outdoor.getByRole('button', { name: '预览室外修改', exact: true }).click(); await review.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check(); await review.getByRole('button', { name: '采用室外修改', exact: true }).click(); await settled(page)
+  await outdoor.getByRole('button', { name: '创建地面', exact: true }).click()
+  await expectDirectEdit(page)
+  await settled(page)
   await openWorkspaceModule(page, '历史')
   await page.getByRole('button', { name: '新建命名快照', exact: true }).click(); await page.getByLabel('命名快照名称', { exact: true }).fill('390px mixed baseline'); await page.getByRole('button', { name: '保存快照', exact: true }).click(); await settled(page)
   const mixed = await readState(page), propId = Object.keys(mixed.document.props)[0]
@@ -316,13 +316,23 @@ test('390px actual mixed-tool UI, named restore, reload, keyboard drawers and fa
   await objects.getByLabel('搜索场景对象', { exact: true }).fill(propId); await objects.locator(`[data-entity-id="${propId}"]`).click()
   await openDetailsBySummary(inspector, /^外观与图层调整$/)
   await inspector.getByLabel('外观调整项目', { exact: true }).selectOption('opacity'); await inspector.getByLabel('外观透明度', { exact: true }).fill('0.55')
-  await inspector.getByRole('button', { name: '预览外观调整', exact: true }).click(); await review.getByRole('button', { name: '采用组件修改', exact: true }).click(); await settled(page)
+  await inspector.getByRole('button', { name: '预览外观调整', exact: true }).click()
+  await expectDirectEdit(page)
+  await settled(page)
+  const adjusted = await readState(page)
+  expect(adjusted.document.revision).toBe(mixed.document.revision + 1)
+  expect(adjusted.document.props[propId].appearance.opacity).toBe(.55)
+  expect(adjusted.appearance.instanceAdjustments[propId]).toEqual([expect.objectContaining({ kind: 'opacity', value: .55, enabled: true })])
   await openWorkspaceModule(page, '历史'); await page.getByRole('button', { name: '查看快照 390px mixed baseline', exact: true }).click()
   await inspector.getByLabel('局部恢复模式', { exact: true }).selectOption('appearance'); await inspector.getByRole('checkbox', { name: `恢复物件 ${propId}`, exact: true }).check()
   await inspector.getByRole('button', { name: '预览局部恢复 · 1 件', exact: true }).click()
   const restoreCandidate = inspector.getByRole('status', { name: '局部恢复候选', exact: true })
   await restoreCandidate.getByRole('checkbox', { name: '确认恢复完整影响范围', exact: true }).check(); await restoreCandidate.getByRole('button', { name: '保护当前并采用', exact: true }).click(); await settled(page)
-  const restored = await readState(page); expect(restored.document.props[propId].appearance.opacity).toBe(1); expect(restored.document.terrainAreas).toEqual(mixed.document.terrainAreas); expect(restored.document.rooms).toEqual(mixed.document.rooms)
+  const restored = await readState(page)
+  expect(restored.appearance.instanceAdjustments[propId]).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'opacity', value: 1, enabled: true })]))
+  expect(restored.document.props[propId].appearance.opacity).toBe(1)
+  expect(restored.document.terrainAreas).toEqual(mixed.document.terrainAreas)
+  expect(restored.document.rooms).toEqual(mixed.document.rooms)
   await closeWorkspaceDrawers(page)
   for (const [id, label] of [['resources', '内容面板'], ['inspector', '当前详情']] as const) {
     const trigger = page.getByRole('button', { name: label, exact: true }); await trigger.focus(); await trigger.press('Enter')
@@ -334,15 +344,20 @@ test('390px actual mixed-tool UI, named restore, reload, keyboard drawers and fa
   const pngDownload = await download; expect(pngDownload.suggestedFilename()).toBe('sceneweave-gm-map.png')
   const stream = await pngDownload.createReadStream(), chunks: Buffer[] = []; for await (const chunk of stream) chunks.push(Buffer.from(chunk))
   const pngBytes = Buffer.concat(chunks); expect(pngBytes.readUInt32BE(16)).toBe(4096)
+  await expect(page.locator('details.workspace-export-menu')).toHaveAttribute('open', '')
+  await page.locator('.workspace-export-menu > summary').click()
   await settled(page); expect((await readState(page)).document).toEqual(restored.document)
   const overflow = await page.evaluate(() => ({ viewport: innerWidth, width: document.documentElement.scrollWidth }))
   expect(overflow.width).toBeLessThanOrEqual(overflow.viewport)
   await reloadSaved(page); await settled(page); expect((await readState(page)).document).toEqual(restored.document)
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
   await page.getByTestId('native-project-file').setInputFiles({ name: 'truncated.sceneweave', mimeType: 'application/octet-stream', buffer: Buffer.from([80, 75, 3, 4, 0]) })
-  await expect(page.locator('.workspace-notice')).toContainText('请选择有效的 Sceneweave 完整工程 v1 文件。')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '继续编辑', exact: true }).first().click(); await settled(page); expect((await readState(page)).document).toEqual(restored.document)
-  await page.getByRole('button', { name: '关闭提示', exact: true }).click()
+  const importNotice = page.locator('.workspace-notice[role="status"]').filter({ hasText: '请选择有效的 Sceneweave 完整工程 v1 文件。' })
+  await expect(importNotice).toBeVisible()
+  await page.getByTestId('workspace-home').getByRole('group', { name: '开始画地图', exact: true }).getByRole('button', { name: '继续编辑', exact: true }).click()
+  await settled(page)
+  expect((await readState(page)).document).toEqual(restored.document)
+  await importNotice.getByRole('button', { name: '关闭提示', exact: true }).click()
   expect(errors).toEqual([])
   await info.attach('390px-mixed.png', { body: await page.screenshot(), contentType: 'image/png' }); await report(info, '390px-mixed.json', { overflow, propId, revision: restored.document.revision, pngWidth: pngBytes.readUInt32BE(16), pngHeight: pngBytes.readUInt32BE(20), errors })
 })
@@ -362,9 +377,9 @@ test('actual browser 200% tab zoom keeps essential UI reachable without document
     expect(nativeZoom).toBe(2)
     await expect.poll(() => page.evaluate(() => devicePixelRatio)).toBe(2)
     const dimensions = await page.evaluate(() => ({ viewport: innerWidth, dpr: devicePixelRatio, visualScale: visualViewport?.scale }))
-    await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
+    await page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true }); await dialog.getByLabel('场景名称', { exact: true }).fill('Actual 200 percent zoom')
-    await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await expect(dialog).toHaveCount(0); await settled(page)
+    await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click(); await expect(dialog).toHaveCount(0); await settled(page)
     const before = await readState(page)
     await closeWorkspaceDrawers(page)
     for (const [id, label] of [['resources', '内容面板'], ['inspector', '当前详情']] as const) {

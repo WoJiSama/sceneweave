@@ -4,7 +4,7 @@ import { createServer } from 'vite'
 import type { PointMm } from '../src/shared/model/scene'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openOutdoorTask, openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 async function openBackup(page: Page, bytes: Uint8Array) {
   const choosing = page.waitForEvent('filechooser')
@@ -52,23 +52,22 @@ test('dragging a bridge snaps one road, follows its end, and previews a reversib
     await page.mouse.move(b.x, b.y, { steps: 5 })
   }
   const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  async function adopt() {
+  async function finishDrag() {
     await page.mouse.up()
-    await review.getByLabel('确认完整影响范围', { exact: true }).check()
-    await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
+    await expectDirectEdit(page)
     await keyboardWorkspaceSaved(page)
   }
   await drag({ x: 10200, y: 6850 }, { x: 10200, y: 7150 })
   await expect(page.getByTestId('bridge-link-attach')).toBeAttached()
   await expect(page.getByTestId('selection-drag-status')).toContainText('放下将建立桥路链接')
-  await adopt()
+  await finishDrag()
   const linked = await keyboardProjectBackup(page, info.outputPath('linked.sceneweave'))
   expect(linked.document.paths.bridge.assembly!.bridge!.roadLinks).toEqual({ start: { pathId: 'west-road', end: 'end', restMm: { x: 5997, y: 7200 } } })
   expect(linked.document.paths['east-road']).toEqual(before.document.paths['east-road'])
 
   await drag({ x: 10200, y: 7200 }, { x: 10200, y: 6700 })
   await expect(page.getByTestId('bridge-link-follow').locator('polygon')).toBeAttached()
-  await adopt()
+  await finishDrag()
   const followed = await keyboardProjectBackup(page, info.outputPath('followed.sceneweave'))
   expect(followed.document.paths['west-road'].centerlineMm.slice(0, 2)).toEqual(linked.document.paths['west-road'].centerlineMm.slice(0, 2))
   expect(followed.document.paths['west-road'].centerlineMm.at(-1)!.y).toBe(6700)
@@ -84,7 +83,11 @@ test('dragging a bridge snaps one road, follows its end, and previews a reversib
 
   await drag({ x: 10200, y: 6700 }, { x: 10200, y: 3100 })
   await expect(page.getByTestId('bridge-link-break')).toBeAttached()
-  await adopt()
+  await page.mouse.up()
+  await expect(review).toContainText('移动桥梁并断开 1 处链接')
+  await review.getByRole('button', { name: '应用修改', exact: true }).click()
+  await expect(review).toHaveCount(0)
+  await keyboardWorkspaceSaved(page)
   const broken = await keyboardProjectBackup(page, info.outputPath('broken.sceneweave'))
   expect(broken.document.paths.bridge.assembly!.bridge!.roadLinks).toBeUndefined()
   expect(broken.document.paths['west-road']).toEqual(followed.document.paths['west-road'])
@@ -123,23 +126,21 @@ test('turns the middle of a road into a real bridge with two reversible approach
   await openDetailsBySummary(tools, /^精确坐标 · 道路中心线$/)
   await tools.getByLabel('室外坐标', { exact: true }).fill('1500,5500\n6200,5500\n7300,6000\n11000,6000\n15500,6000')
   const supports = tools.getByLabel('道路支撑表面', { exact: true })
-  const floor = await supports.locator('option[value^="floor:"]').getAttribute('value')
-  if (!floor) throw new Error('Missing floor support')
-  await supports.selectOption(floor)
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  async function adopt() {
-    await review.getByLabel('确认完整影响范围', { exact: true }).check()
-    await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
-    await keyboardWorkspaceSaved(page)
-  }
-  await tools.getByRole('button', { name: '预览室外修改', exact: true }).click(); await adopt()
+  const ground = await supports.locator('option[value^="terrainArea:canvas-ground-"]').getAttribute('value')
+  if (!ground) throw new Error('Missing editable canvas ground')
+  await supports.selectOption(ground)
+  await tools.getByRole('button', { name: '铺设道路', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const before = await keyboardProjectBackup(page, info.outputPath('plain-road.sceneweave')), original = Object.values(before.document.paths)[0]
   const objects = await openSceneObjects(page, '结构')
   await objects.getByLabel('搜索场景对象', { exact: true }).fill(original.id)
   await objects.locator(`[data-entity-id=${JSON.stringify(original.id)}]`).click()
   const inspector = page.getByRole('region', { name: '室外对象属性', exact: true })
   await openDetailsBySummary(inspector, /^将道路选段改成桥$/)
-  await inspector.getByRole('button', { name: '预览将选段改成桥', exact: true }).click(); await adopt()
+  await inspector.getByRole('button', { name: '预览将选段改成桥', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const converted = await keyboardProjectBackup(page, info.outputPath('converted.sceneweave'))
   const bridge = converted.document.paths[original.id], assembly = bridge.assembly!.bridge!
   const { start, end } = assembly.roadLinks!
@@ -167,13 +168,11 @@ test('places complete bridge templates and syncs new lamps to one extended bridg
   const clearance = form.getByLabel('两端留空长度', { exact: true })
   await clearance.fill('0'); await clearance.press('Tab')
   const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  const adopt = async (type: '室外' | '结构' | '批量') => {
-    const confirm = review.getByLabel('确认完整影响范围', { exact: true })
-    await expect(review).toBeVisible()
-    if (await confirm.isVisible()) await confirm.check()
-    await review.getByRole('button', { name: `采用${type}修改`, exact: true }).click(); await keyboardWorkspaceSaved(page)
+  const applied = async () => {
+    await expectDirectEdit(page)
+    await keyboardWorkspaceSaved(page)
   }
-  await form.getByRole('button', { name: '预览桥梁', exact: true }).click(); await adopt('室外')
+  await form.getByRole('button', { name: '预览桥梁', exact: true }).click(); await applied()
   const created = await keyboardProjectBackup(page, info.outputPath('bridge-source.sceneweave'))
   const bridge = Object.values(created.document.paths)[0]
   expect(Object.values(bridge.assembly!.members).filter(member => member.state === 'placed')).toHaveLength(12)
@@ -185,22 +184,26 @@ test('places complete bridge templates and syncs new lamps to one extended bridg
   const rail = bridge.assembly!.members['left:0:3:section:body']
   if (rail.state !== 'placed') throw new Error('Missing fourth rail')
   await select(rail.propId, '物件与装饰')
-  await page.getByRole('group', { name: '地图视口', exact: true }).press('Delete'); await adopt('批量')
-  await select(bridge.id, '结构')
-  await openWorkspaceModule(page, '素材')
+  await page.getByRole('group', { name: '地图视口', exact: true }).press('Delete'); await applied()
+  const openTemplates = async () => {
+    const resources = await openWorkspaceModule(page, '素材')
+    await openDetailsBySummary(resources, /^布景与模板$/)
+  }
   const library = page.getByRole('region', { name: '房间与建筑模板', exact: true })
+  await select(bridge.id, '结构')
+  await openTemplates()
   await openDetailsBySummary(library, /^保存当前整座桥$/)
   await library.getByLabel('桥梁模板名称', { exact: true }).fill('保留登船口木桥')
   await library.getByRole('button', { name: '将整座桥保存到模板库', exact: true }).click()
   await expect(library.getByLabel('我的场景模板')).toContainText('保留登船口木桥')
 
   await createKeyboardProject(page, '桥梁模块放置目标', { widthMeters: 22, heightMeters: 24 })
-  await openWorkspaceModule(page, '素材')
+  await openTemplates()
   await library.getByLabel('我的场景模板').selectOption({ label: '保留登船口木桥' })
   await library.getByLabel('场景模板X米', { exact: true }).fill('9')
   await library.getByLabel('场景模板Y米', { exact: true }).fill('3')
   await library.getByLabel('场景模板朝向', { exact: true }).selectOption('1')
-  await library.getByRole('button', { name: '预览放置场景模板', exact: true }).click(); await adopt('结构')
+  await library.getByRole('button', { name: '预览放置场景模板', exact: true }).click(); await applied()
   const placed = await keyboardProjectBackup(page, info.outputPath('bridge-placed.sceneweave'))
   const copy = Object.values(placed.document.paths)[0]
   expect(copy.id).not.toBe(bridge.id)
@@ -218,11 +221,11 @@ test('places complete bridge templates and syncs new lamps to one extended bridg
   await inspector.getByLabel('每隔几节放灯', { exact: true }).fill('1')
   const railWidth = inspector.getByLabel('外观横向宽度', { exact: true })
   await railWidth.fill('0.24'); await railWidth.press('Tab')
-  await inspector.getByRole('button', { name: '预览更新沿线构件', exact: true }).click(); await adopt('室外')
+  await inspector.getByRole('button', { name: '预览更新沿线构件', exact: true }).click(); await applied()
   const edited = await keyboardProjectBackup(page, info.outputPath('bridge-edited.sceneweave'))
   expect(edited.document.paths[copy.id].assembly!.bridge!.finish).toBe('timber')
   expect(edited.document.paths[copy.id].assembly!.members['left:0:3:section:body']).toEqual({ state: 'removed' })
-  await openWorkspaceModule(page, '素材')
+  await openTemplates()
   await openDetailsBySummary(library, /^桥梁模板版本$/)
   await library.getByRole('button', { name: '比较原桥梁模板', exact: true }).click()
   await expect(library.getByRole('checkbox', { name: '桥体饰面', exact: true })).not.toBeChecked()
@@ -235,7 +238,7 @@ test('places complete bridge templates and syncs new lamps to one extended bridg
 
   await library.getByLabel('我的场景模板').selectOption({ label: '保留登船口木桥' })
   await library.getByLabel('场景模板X米', { exact: true }).fill('16')
-  await library.getByRole('button', { name: '预览放置场景模板', exact: true }).click(); await adopt('结构')
+  await library.getByRole('button', { name: '预览放置场景模板', exact: true }).click(); await applied()
   const two = await keyboardProjectBackup(page, info.outputPath('two-bridges.sceneweave'))
   const target = Object.values(two.document.paths).find(path => path.id !== copy.id)!
   const [a, b] = target.centerlineMm
@@ -243,7 +246,7 @@ test('places complete bridge templates and syncs new lamps to one extended bridg
   await openDetailsBySummary(inspector, /^精确坐标 · 桥梁路线$/)
   await inspector.getByLabel('沿线构件坐标', { exact: true }).fill(`${a.x},${a.y}\n${b.x},${b.y + 4000}`)
   await railWidth.fill('0.27'); await railWidth.press('Tab')
-  await inspector.getByRole('button', { name: '预览更新沿线构件', exact: true }).click(); await adopt('室外')
+  await inspector.getByRole('button', { name: '预览更新沿线构件', exact: true }).click(); await applied()
   const extended = await keyboardProjectBackup(page, info.outputPath('bridge-extended.sceneweave'))
   const extendedBridge = extended.document.paths[target.id], expected = extendedBridge.assembly!
   expect(extendedBridge.centerlineMm[1].y - extendedBridge.centerlineMm[0].y).toBe(17000)
@@ -252,13 +255,15 @@ test('places complete bridge templates and syncs new lamps to one extended bridg
   expect(expected.members['left:0:8:section:body']).toBeUndefined()
 
   await select(target.id, '结构')
-  await openWorkspaceModule(page, '素材')
+  await openTemplates()
   await library.getByLabel('我的场景模板').selectOption({ label: revisionName })
   await openDetailsBySummary(library, /^桥梁模板版本$/)
   await library.getByRole('button', { name: `预览同步「${revisionName}」`, exact: true }).click()
   await expect(review).toContainText('采用沿线灯具')
   await expect(review).toContainText('保留手设构件尺寸')
-  await adopt('室外')
+  await review.getByRole('button', { name: '应用修改', exact: true }).click()
+  await expect(review).toHaveCount(0)
+  await keyboardWorkspaceSaved(page)
   const syncedPath = info.outputPath('bridge-synced.sceneweave'), synced = await keyboardProjectBackup(page, syncedPath)
   const upgraded = synced.document.paths[target.id]
   expect(upgraded.centerlineMm).toEqual(extendedBridge.centerlineMm)

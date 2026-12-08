@@ -5,7 +5,7 @@ import { chooseImageEditSize, decodeImageEditBase64, encodeImageEditBase64, imag
 import { decodeCanonicalPng, encodeCanonicalPng } from '../src/shared/project/png-rgba'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel, placeKeyboardLamp, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openVisualTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 import { assertLocalModelPatch } from '../src/shared/asset-refinement/local-model-patch'
 
 const serviceCors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' }
@@ -397,6 +397,7 @@ test('local model paint also works on a floor backdrop and preserves its world p
   const source = { width: 96, height: 80, rgba: new Uint8ClampedArray(96 * 80 * 4) }
   for (let i = 0; i < source.rgba.length; i += 4) source.rgba.set([112, 135, 119, 255], i)
   const scene = await openWorkspaceModule(page, '场景')
+  await openDetailsBySummary(scene, /^更多场景工具（/)
   const artwork = scene.getByLabel('楼层底图', { exact: true })
   await openDetailsBySummary(scene, /^楼层底图$/)
   await artwork.getByLabel('底图文件', { exact: true }).setInputFiles({ name: 'floor-artwork.png', mimeType: 'image/png', buffer: Buffer.from(encodeCanonicalPng(source)) })
@@ -404,8 +405,7 @@ test('local model paint also works on a floor backdrop and preserves its world p
   await artwork.getByLabel('底图许可', { exact: true }).fill('Original test pixels permitted for embedding.')
   await artwork.getByLabel('允许将底图嵌入工程和出图', { exact: true }).check()
   await artwork.getByRole('button', { name: '预览更换底图', exact: true }).click()
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: '采用结构修改', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const initial = await keyboardProjectBackup(page, info.outputPath('floor-before.sceneweave'))
   const floor = Object.values(initial.document.floors)[0]

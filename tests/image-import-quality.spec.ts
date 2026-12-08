@@ -3,8 +3,9 @@ import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
 import { unzipSync } from 'fflate'
 import type { ImageImportRecipe } from '../src/shared/image-import/recipe'
+import { readImageWorkPackage } from '../src/shared/image-import/workflow'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary, openFileMenu } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 const width = 400, height = 240
@@ -18,6 +19,13 @@ function sourcePng(): Buffer {
     png.data.set(object ? black : x < 200 ? blue : wood, (y * width + x) * 4)
   }
   return PNG.sync.write(png)
+}
+
+async function openTool(page: Page): Promise<Locator> {
+  const menu = await openFileMenu(page)
+  await openDetailsBySummary(menu, /^更多文件操作$/)
+  await menu.getByRole('button', { name: '从图片拆件新建', exact: true }).click()
+  return page.getByRole('dialog', { name: '图片导入工作台', exact: true })
 }
 
 async function clickPoints(dialog: Locator, points: Array<{ x: number; y: number }>): Promise<void> {
@@ -34,21 +42,27 @@ async function mark(dialog: Locator, mode: string, points: Array<{ x: number; y:
 
 async function downloadRecipe(dialog: Locator, page: Page, file: string): Promise<ImageImportRecipe> {
   await dialog.getByRole('group', { name: '图片导入阶段', exact: true }).getByRole('button', { name: '原图与标定', exact: true }).click()
-  const details = dialog.locator('details').filter({ hasText: '模型拆解提案 JSON' })
-  if (await details.getAttribute('open') === null) await details.locator('summary').click()
-  const pending = page.waitForEvent('download')
-  await dialog.getByRole('button', { name: '导出当前拆解提案', exact: true }).click()
-  await (await pending).saveAs(file)
+  await openDetailsBySummary(dialog, /^模型拆解提案 JSON$/)
+  const button = dialog.getByRole('button', { name: '导出当前拆解提案', exact: true })
+  await expect(button).toBeEnabled()
+  const [download] = await Promise.all([page.waitForEvent('download'), button.click()])
+  await download.saveAs(file)
   return JSON.parse(await readFile(file, 'utf8')) as ImageImportRecipe
+}
+
+async function downloadWorkDraft(dialog: Locator, page: Page, file: string) {
+  const progress = dialog.getByRole('region', { name: '可恢复制作进度', exact: true })
+  const button = progress.getByRole('button', { name: '导出制作工作包', exact: true })
+  const [download] = await Promise.all([page.waitForEvent('download'), button.click()])
+  await download.saveAs(file)
+  return (await readImageWorkPackage(new Uint8Array(await readFile(file)))).state.draft
 }
 
 test('near-view vertex edits preserve image coordinates and explicit repair regions survive adoption', async ({ page }, info) => {
   test.setTimeout(180000)
   page.setDefaultTimeout(15000)
   await createKeyboardProject(page, '近景修边前工程')
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
+  const dialog = await openTool(page)
   await dialog.getByRole('group', { name: '图片导入阶段', exact: true }).getByRole('button', { name: '原图与标定', exact: true }).click()
   await dialog.getByLabel('图片转工程原图', { exact: true }).setInputFiles({ name: 'two-surfaces.png', mimeType: 'image/png', buffer: sourcePng() })
   await expect(dialog).toContainText('400 × 240 px · 已拆 0 层')
@@ -67,10 +81,11 @@ test('near-view vertex edits preserve image coordinates and explicit repair regi
   await page.mouse.down()
   await page.mouse.move(bounds.x + 28 * 4, bounds.y + 24 * 4, { steps: 5 })
   await page.mouse.up()
-  const moved = await downloadRecipe(dialog, page, info.outputPath('moved-vertex.json'))
+  // Vertex drags mark the draft dirty. The work package captures its coordinates without clearing undo history.
+  const moved = await downloadWorkDraft(dialog, page, info.outputPath('moved-vertex.sceneweave-image-work'))
   expect(moved.roomPointsPx).toEqual([{ x: 28, y: 24 }, ...room.slice(1)])
   await dialog.getByRole('button', { name: '撤销标注', exact: true }).click()
-  const restored = await downloadRecipe(dialog, page, info.outputPath('restored-vertex.json'))
+  const restored = await downloadWorkDraft(dialog, page, info.outputPath('restored-vertex.sceneweave-image-work'))
   expect(restored.roomPointsPx).toEqual(room)
   const scrollPosition = () => canvas.evaluate(node => ({ left: node.parentElement!.scrollLeft, top: node.parentElement!.scrollTop }))
   await canvas.evaluate(node => { node.parentElement!.scrollLeft = 160; node.parentElement!.scrollTop = 80 })
@@ -98,6 +113,7 @@ test('near-view vertex edits preserve image coordinates and explicit repair regi
   await expect.poll(() => pixel(190)).toEqual(blue)
   await expect.poll(() => pixel(210)).toEqual(wood)
   const recipe = await downloadRecipe(dialog, page, info.outputPath('repair-regions.json'))
+  expect(recipe.roomPointsPx).toEqual(room)
   expect(recipe.layers[0].repair).toBe('seamless')
   expect(recipe.layers[0].cleanupPx).toBe(0)
   expect(recipe.layers[0].fills).toEqual([{ polygon: [{ x: 200, y: 80 }, { x: 220, y: 80 }, { x: 220, y: 140 }, { x: 200, y: 140 }], donor: { x: 280, y: 40, width: 40, height: 20 } }])
@@ -132,9 +148,7 @@ test('aligned repair remains explicit across recipe reload, two-material extract
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '纹理接缝对齐前工程')
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
+  const dialog = await openTool(page)
   await dialog.getByRole('group', { name: '图片导入阶段', exact: true }).getByRole('button', { name: '原图与标定', exact: true }).click()
   await dialog.getByLabel('图片转工程原图', { exact: true }).setInputFiles({ name: 'aligned-two-surfaces.png', mimeType: 'image/png', buffer: sourcePng() })
   await expect(dialog).toContainText('400 × 240 px · 已拆 0 层')
@@ -209,9 +223,7 @@ test('source diagnostics distinguish prior repairs from original evidence withou
   test.setTimeout(120000)
   page.setDefaultTimeout(15000)
   await createKeyboardProject(page, '拆层来源检查')
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
+  const dialog = await openTool(page)
   await dialog.getByRole('group', { name: '图片导入阶段', exact: true }).getByRole('button', { name: '原图与标定', exact: true }).click()
   await dialog.getByLabel('图片转工程原图', { exact: true }).setInputFiles({ name: 'source-evidence.png', mimeType: 'image/png', buffer: sourcePng() })
   await expect(dialog).toContainText('400 × 240 px · 已拆 0 层')

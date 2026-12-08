@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { unzipSync } from 'fflate'
 import type { HistoryIndex } from '../src/shared/project/file'
-import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel, placeKeyboardLamp } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, placeKeyboardLamp } from './keyboard-ux-helpers'
+import { openSceneSettings, openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 
 type SaveFailureName = 'QuotaExceededError' | 'UnknownError'
 type Backup = Awaited<ReturnType<typeof keyboardProjectBackup>>
@@ -57,14 +58,8 @@ async function clearSaveFault(page: Page): Promise<void> {
   await page.evaluate(() => Reflect.get(window, '__saveRecoveryFault')?.restore())
 }
 
-async function titleSettings(page: Page): Promise<Locator> {
-  const resources = await openWorkspaceModule(page, '场景')
-  await resources.getByRole('button', { name: '场景设置', exact: true }).click()
-  return (await openKeyboardPanel(page, 'inspector')).getByRole('region', { name: '场景设置', exact: true }).and(page.locator('.workspace-project-tools'))
-}
-
 async function rename(page: Page, title: string): Promise<void> {
-  const settings = await titleSettings(page)
+  const settings = await openSceneSettings(page)
   await settings.getByLabel('工程名称', { exact: true }).and(settings.locator('input:enabled')).fill(title)
   await settings.getByRole('button', { name: '保存名称', exact: true }).and(settings.locator('button:enabled')).click()
 }
@@ -148,8 +143,9 @@ for (const scenario of [
     await rename(page, editedTitle)
     const recovery = await failedSave(page, before)
     if (scenario.failure === 'QuotaExceededError') {
+      await expect(recovery).toContainText('本地存储空间不足。请先下载备份，通过「管理本地存储」整理后再重试。')
+      await openDetailsBySummary(recovery, /^查看具体原因$/)
       await expect(recovery).toContainText('浏览器存储空间不足')
-      await expect(recovery).toContainText('另存副本也需要此浏览器的可用空间')
     }
     await expect.poll(async () => (await faultFacts(page)).hits.length).toBe(1)
     // 120ms is the application's auto-save debounce. Wait through multiple
@@ -158,7 +154,7 @@ for (const scenario of [
     expect((await faultFacts(page)).hits).toHaveLength(1)
     // A draft does not enter a backup. Its separate guard still blocks creating
     // a copy, and the recovery explanation must describe that exact action.
-    const settings = await titleSettings(page)
+    const settings = await openSceneSettings(page)
     const draftTitle = `${editedTitle} 未采用草稿`
     await settings.getByLabel('工程名称', { exact: true }).fill(draftTitle)
     const copy = recovery.getByRole('button', { name: '另存副本', exact: true })
@@ -179,7 +175,7 @@ for (const scenario of [
     const ordinaryNotice = page.getByRole('button', { name: '关闭工坊提示', exact: true })
     if (await ordinaryNotice.isVisible()) await ordinaryNotice.click()
     await expect(recovery).toBeVisible()
-    await recovery.locator('summary').click()
+    await openDetailsBySummary(recovery, /^查看具体原因$/)
     await expect(recovery).toContainText(`保存恢复定向注入：${scenario.failure}`)
     for (const name of ['下载当前工程备份', '重试保存', '另存副本']) {
       clickTargets.push(await usableButton(recovery.getByRole('button', { name, exact: true })))
@@ -284,8 +280,8 @@ test('production cross-tab conflict offers backup and copy without replacing the
     await (await healthyHistoryDownload).saveAs(healthyHistoryPath)
     await expect(other.locator('.asset-busy')).toHaveCount(0)
     const healthyFeedback = other.getByRole('status', { name: '工程备份状态', exact: true })
-    await expect(healthyFeedback).toContainText('已发起此工程的文件下载')
-    await expect(healthyFeedback).toContainText('所选 1 份历史快照')
+    await expect(healthyFeedback).toHaveAttribute('data-state', 'started')
+    await expect(healthyFeedback).toContainText('已开始下载工程备份（.sceneweave）')
     const healthyHistoryFiles = unzipSync(new Uint8Array(await readFile(healthyHistoryPath)))
     const healthyIndex = JSON.parse(new TextDecoder().decode(healthyHistoryFiles['history.json'])) as HistoryIndex
     expect(JSON.parse(new TextDecoder().decode(healthyHistoryFiles['scene.json']))).toEqual(baseline.document)
@@ -299,7 +295,7 @@ test('production cross-tab conflict offers backup and copy without replacing the
 
     // With no pending write this stale page still reports saved. A history
     // archive must not silently substitute the other page's current project.
-    await expect(other.locator('.asset-save')).toHaveText('本地已保存')
+    await expect(other.locator('.asset-save')).toHaveText('已保存')
     await expect(other.locator('.workspace-unified')).toHaveAttribute('data-revision', String(baseline.document.revision))
     let rejectedHistoryDownloads = 0
     const receivedHistory = () => { rejectedHistoryDownloads++ }
@@ -307,12 +303,13 @@ test('production cross-tab conflict offers backup and copy without replacing the
     try {
       await history.getByRole('button', { name: '下载工程与所选历史 · 1 份', exact: true }).click()
       const feedback = other.getByRole('status', { name: '工程备份状态', exact: true })
+      await expect(feedback).toHaveAttribute('data-state', 'failed')
       await expect(feedback).toContainText('此浏览器中的已保存版本已变化')
-      await expect(feedback).toContainText('尚未发起本次文件下载')
+      await expect(feedback).toContainText('尚未下载历史备份')
       await expect(other.locator('.asset-busy')).toHaveCount(0)
       await expect(other.getByText(/此浏览器中的已保存版本已变化/)).toHaveCount(1)
       expect(rejectedHistoryDownloads).toBe(0)
-      await expect(other.locator('.asset-save')).toHaveText('本地已保存')
+      await expect(other.locator('.asset-save')).toHaveText('已保存')
       await expect(other.locator('.workspace-unified')).toHaveAttribute('data-revision', String(baseline.document.revision))
       await other.screenshot({ path: info.outputPath('cas-stale-history-backup-rejected-390.png') })
     } finally { other.off('download', receivedHistory) }
@@ -321,7 +318,7 @@ test('production cross-tab conflict offers backup and copy without replacing the
 
     const memoryTitle = `${baseline.document.title} 当前冲突分支`
     await rename(other, memoryTitle)
-    await expect(other.locator('.asset-save')).toHaveText('版本冲突')
+    await expect(other.locator('.asset-save')).toHaveText('保存冲突')
     await expect(other.locator('.asset-busy')).toHaveCount(0)
     await closeDrawers(other)
     const recovery = other.getByRole('alert', { name: '保存恢复选项', exact: true })

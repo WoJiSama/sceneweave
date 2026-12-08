@@ -1,3 +1,4 @@
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 import { expect, test } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { unzipSync } from 'fflate'
@@ -5,7 +6,7 @@ import { referenceTerrainPixels } from '../src/shared/generation/map-reference.t
 import { encodeCanonicalPng } from '../src/shared/project/png-rgba'
 import { checkGradedRoadOnValidScene } from '../src/shared/geometry/terrain-travel'
 import { projectEditorScene, projectScene } from '../src/shared/projection/projection'
-import { PROJECT_REGION_OUTLINE_READER_VERSION } from '../src/shared/project/format'
+import { PROJECT_TABLETOP_PAINT_READER_VERSION } from '../src/shared/project/format'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openGenerationTask, openSceneObjects } from './workspace-navigation-helpers'
 
@@ -18,7 +19,7 @@ test('页面从参考图取样，检查低处登顶后保存真实可编辑工�
   const png = encodeCanonicalPng({ width, height, rgba: data })
   await dialog.getByLabel('参考图片').setInputFiles({ name: 'inlet.png', mimeType: 'image/png', buffer: Buffer.from(png) })
   await dialog.getByLabel('地图名称').fill('沿湾高地')
-  await dialog.getByText('用像素坐标取点', { exact: true }).click()
+  await openDetailsBySummary(dialog, /^用像素坐标取点$/)
   const mark = async (x: number, y: number) => {
     await dialog.getByLabel('X 像素').fill(String(x))
     await dialog.getByLabel('Y 像素').fill(String(y))
@@ -87,10 +88,10 @@ test('页面从参考图取样，检查低处登顶后保存真实可编辑工�
   const archive = info.outputPath('reference.sceneweave')
   const { document, hashes } = await keyboardProjectBackup(page, archive)
   expect(document.title).toBe('沿湾高地')
-  expect(document.artStyle?.active).toBe('handDrawn')
+  expect(document.artStyle).toMatchObject({ version: 2, active: 'handDrawn', tabletopPaint: 1 })
   expect(document.exportBoundsMm.width).toBe(76000)
   const manifest = unzipSync(new Uint8Array(await readFile(archive)))['manifest.json']
-  expect(JSON.parse(new TextDecoder().decode(manifest)).minReaderVersion).toBe(PROJECT_REGION_OUTLINE_READER_VERSION)
+  expect(JSON.parse(new TextDecoder().decode(manifest)).minReaderVersion).toBe(PROJECT_TABLETOP_PAINT_READER_VERSION)
   expect(document.terrainAreas.main.reliefFinish).toBe('weathered-v3')
   expect(document.terrainAreas['main-lake-1'].blocksMovement).toBe(true)
   expect(document.terrainAreas['landscape/water'].surfaceStyle!.overlays).toContainEqual(expect.objectContaining({
@@ -117,9 +118,7 @@ test('页面从参考图取样，检查低处登顶后保存真实可编辑工�
   await expect(reliefFinish).toHaveValue('weathered-v3', { timeout: 15000 })
   await reliefFinish.selectOption('weathered-v2')
   await inspector.getByRole('button', { name: '预览坡面岩纹', exact: true }).click()
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   await page.reload()
   await page.getByRole('button', { name: '回到首页', exact: true }).click()

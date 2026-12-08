@@ -2,10 +2,10 @@ import { expect, test } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
 import { createKeyboardProject, placeKeyboardLamp, selectKeyboardProp, keyboardProjectBackup, keyboardWorkspaceSaved, keyboardResourceHashes } from './keyboard-ux-helpers'
 import { closeWorkspaceDrawers } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton } from './workspace-ux-helpers'
 
 const content = (s: object) => { const { revision: _revision, updatedAt: _updatedAt, ...rest } = s as Record<string, unknown>; return rest }
-test('one prop blocking flag is previewed, cancelable, undoable and preserved by cold reopen', async ({ page, browser }, info) => {
+test('one prop blocking flag applies immediately, respects editing locks and survives cold reopen', async ({ page, browser }, info) => {
   test.setTimeout(150000)
   const errors: string[] = [], events: unknown[] = []; page.on('pageerror', e => errors.push(e.message))
   await createKeyboardProject(page, '单件通行标记'); await placeKeyboardLamp(page)
@@ -13,14 +13,9 @@ test('one prop blocking flag is previewed, cancelable, undoable and preserved by
   const initial = await backup('initial'), prop = Object.values(initial.document.props)[0]
   expect(prop.blocksMovement).toBe(false); await selectKeyboardProp(page, prop.id)
   const block = page.getByRole('button', { name:'预览改为阻挡移动', exact:true })
-  await expect(block).toBeVisible(); await block.click()
-  const adopt = page.getByRole('button', { name:/^采用(?:组件修改|室外修改)$/ })
-  await expect(adopt).toBeVisible(); await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', String(initial.document.revision))
-  await page.getByRole('button', { name:/^取消(?:组件|室外)预览$/ }).click(); await keyboardWorkspaceSaved(page)
-  expect((await backup('cancelled')).hashes).toEqual(initial.hashes)
   await block.click()
-  const check = page.getByLabel('确认完整影响范围', { exact:true }); if (await check.count()) await check.check()
-  await adopt.click(); await keyboardWorkspaceSaved(page)
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const applied = await backup('applied')
   expect(applied.document.revision).toBe(initial.document.revision+1)
   expect(content(applied.document)).toEqual(content({ ...initial.document, props:{ ...initial.document.props, [prop.id]:{ ...prop, blocksMovement:true } } }))
@@ -32,7 +27,11 @@ test('one prop blocking flag is previewed, cancelable, undoable and preserved by
   // Remove the two lock transactions before testing a single obstruction undo.
   for(let i=0;i<2;i++){await page.getByRole('button',{name:'撤销编辑',exact:true}).click();await keyboardWorkspaceSaved(page)}
   await page.getByRole('button',{name:'撤销编辑',exact:true}).click(); await keyboardWorkspaceSaved(page)
-  expect(content((await backup('undone')).document)).toEqual(content(initial.document))
+  const undone = await backup('undone')
+  expect(content(undone.document)).toEqual(content(initial.document))
+  expect(undone.identity).toEqual(initial.identity)
+  expect(undone.appearance).toEqual(initial.appearance)
+  expect(keyboardResourceHashes(undone.hashes)).toEqual(keyboardResourceHashes(initial.hashes))
   await page.getByRole('button',{name:'重做编辑',exact:true}).click(); await keyboardWorkspaceSaved(page)
   const redone=await backup('redone'); expect(content(redone.document)).toEqual(content(applied.document))
   await closeWorkspaceDrawers(page); await page.getByRole('button',{name:'回到首页',exact:true}).click(); await page.reload()

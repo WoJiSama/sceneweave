@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 
 async function settled(page: Page) {
   await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-native-format', 'sceneweave-complete-project@1')
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30_000 })
 }
 
@@ -44,6 +44,7 @@ test('M2-0f native history file opens as an independent complete project and col
   })
   expect(retained).toBe(result.currentId)
   await page.reload(); await page.getByRole('button', { name: '回到首页', exact: true }).click()
-  await page.getByTestId('workspace-home').getByRole('button', { name: '打开', exact: true }).click(); await settled(page)
+  await page.getByTestId('workspace-home').locator(`[data-project-key="native:${result.currentId}"]`)
+    .getByRole('button', { name: '打开', exact: true }).click(); await settled(page)
   await expect(page.locator('.workspace-project-title h1')).toContainText(file.document.title)
 })

@@ -7,9 +7,11 @@ import type { SceneDocument, PointMm } from '../src/shared/model/scene'
 import { pathPolygon, polygonDistance, propFootprint, roomPoints } from '../src/shared/geometry/geometry'
 import { wallEnvelopePolygons } from '../src/shared/geometry/doorway-clearance'
 import { propPaintPolygon, propPresentation } from '../src/shared/appearance/presentation'
+import { buildVegetationCompositionPlan, type VegetationCompositionRequest } from '../src/shared/vegetation/composition-plan'
+import { acknowledgeAssetQuality } from './asset-quality-helpers'
 import { keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openTerrainTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { openTerrainTask, openVisualTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 const root = 'work/general-provenance'
 const artifactPath = process.env.SCENEWEAVE_DETAIL_ARTIFACT ?? 'work/detail-acceptance-20261110/final-artifact.json'
@@ -141,12 +143,15 @@ async function selectLayer(page: Page, project: Backup, layerId: string) {
 }
 async function palette(page: Page, info: TestInfo, before: Backup) {
   if (palettes.every(row => Object.values(before.document.propDefinitions).some(definition => definition.name === row.name))) return before
-  await openWorkspaceModule(page, '素材'); const catalogue = page.getByRole('region', { name: '主题素材包', exact: true })
+  const library = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(library, /^素材专题$/)
+  const catalogue = library.getByRole('region', { name: '主题素材包', exact: true })
   await openDetailsBySummary(catalogue, /^主题素材包 · 场景与画风$/); await openDetailsBySummary(catalogue, /^植被细节 · 六件独立变体$/)
   await catalogue.getByRole('button', { name: '预览添加六件植被细节变体', exact: true }).click()
   await expect(review(page)).toContainText('弯叶疏草簇', { timeout: 90_000 })
-  for (const box of await review(page).getByRole('checkbox', { name: /^复核并保留素材 / }).all()) await box.check()
-  await review(page).getByRole('button', { name: '采用组件修改', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  await expect(review(page).getByRole('region', { name: '素材质量初筛', exact: true })).toBeVisible()
+  await acknowledgeAssetQuality(page)
+  await review(page).getByRole('button', { name: '应用修改', exact: true }).click(); await keyboardWorkspaceSaved(page)
   const after = await backup(page, info, 'palette-adopted')
   for (const [id, value] of Object.entries(before.document.props)) expect(after.document.props[id]).toEqual(value)
   for (const [id, value] of Object.entries(before.document.propDefinitions)) expect(after.document.propDefinitions[id]).toEqual(value)
@@ -158,10 +163,9 @@ async function palette(page: Page, info: TestInfo, before: Backup) {
   return after
 }
 async function staticTools(page: Page, step: StaticStep) {
-  const resources = await openWorkspaceModule(page, '氛围')
-  await resources.getByRole('navigation', { name: '视觉工具', exact: true }).getByRole('button', { name: '铺装', exact: true }).click()
-  await openDetailsBySummary(page.getByTestId('workspace-inspector'), /^自然地表细节 · 草岩、路肩与营地$/)
-  const tools = page.getByRole('region', { name: '自然地表细节', exact: true })
+  const parameters = await openVisualTask(page, '铺装')
+  await openDetailsBySummary(parameters, /^自然地表细节 · 草岩、路肩与营地$/)
+  const tools = parameters.getByRole('region', { name: '自然地表细节', exact: true })
   await tools.getByLabel('地表细节用途', { exact: true }).selectOption(step.mode); await tools.getByLabel('细节目标地形', { exact: true }).selectOption(step.areaId)
   await tools.getByLabel('细节覆盖材质', { exact: true }).selectOption(step.materialId)
   if (step.mode === 'shoulder') {
@@ -183,22 +187,23 @@ async function submit(page: Page, info: TestInfo, before: Backup, tools: Locator
   // 15 s click deadline. Preserve that failure; this is a bounded functional
   // wait, not a performance claim or a change to the request/algorithm budget.
   await tools.getByRole('button', { name: button, exact: true }).click({ timeout: 60_000 })
-  await expect.poll(async () => await review(page).isVisible() ? 'candidate' : await tools.getByRole('alert').count() ? 'refusal' : 'waiting', { timeout: 30_000 }).not.toBe('waiting')
-  if (!await review(page).isVisible()) {
-    const reason = await tools.getByRole('alert').allTextContents(), refused = await backup(page, info, `${key}-refused`)
+  const success = page.locator('.asset-notice[data-floating="true"]').filter({ hasText: 'Ctrl+Z 可撤销' })
+  const refusal = tools.getByRole('alert').or(page.locator('.asset-notice[role="alert"]').filter({ hasText: /^(布景|修改)未应用/ }))
+  await expect.poll(async () => await success.isVisible() ? 'applied' : await refusal.count() ? 'refusal' : 'waiting', { timeout: 30_000 }).not.toBe('waiting')
+  if (!await success.isVisible()) {
+    const reason = await refusal.allTextContents(), refused = await backup(page, info, `${key}-refused`)
     expect(refused.hashes).toEqual(before.hashes)
     await writeFile(info.outputPath(`${key}-explicit-refusal.json`), JSON.stringify({ reason, savedProjectUnchanged: true, beforeHashes: before.hashes, afterHashes: refused.hashes,
       contract: 'docs/04-scene-document.md ordinary surface/community contracts: exact integer clipping, no holes, complete support, locks and compact budget; no input alteration or partial adoption' }, null, 2))
     throw new Error(`Explicit planner refusal; frozen input unchanged: ${reason.join('；')}`)
   }
-}
-async function adopt(page: Page, kind: '视觉' | '室外') {
-  await review(page).getByLabel('确认完整影响范围', { exact: true }).check(); await review(page).getByRole('button', { name: `采用${kind}修改`, exact: true }).click()
-  await expect(review(page)).toHaveCount(0); await keyboardWorkspaceSaved(page)
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
 }
 async function staticStep(page: Page, info: TestInfo, before: Backup, step: StaticStep, previous: Awaited<ReturnType<typeof output>>) {
-  const tools = await staticTools(page, step); await submit(page, info, before, tools, '预览自然地表细节', step.key); await adopt(page, '视觉')
+  const tools = await staticTools(page, step); await submit(page, info, before, tools, '预览自然地表细节', step.key)
   const after = await backup(page, info, `${step.key}-adopted`), allowed = step.supportIds ?? [step.areaId]
+  expect(after.document.revision).toBe(before.document.revision + 1)
   const a = structuredClone(before.document), b = structuredClone(after.document)
   for (const id of allowed) {
     const old = a.terrainAreas[id].surfaceStyle!, current = b.terrainAreas[id].surfaceStyle!
@@ -216,9 +221,10 @@ async function staticStep(page: Page, info: TestInfo, before: Backup, step: Stat
   return { project: await backup(page, info, `${step.key}-current`), png: currentPng }
 }
 async function communityStep(page: Page, info: TestInfo, before: Backup, request: Community, previous: Awaited<ReturnType<typeof output>>) {
-  await selectLayer(page, before, request.layerId); await openTerrainTask(page, '布置植被')
-  await openDetailsBySummary(page.getByTestId('workspace-inspector'), /^植被群落编排 · 主树、林缘与草灌$/)
-  const tools = page.getByRole('region', { name: '植被群落编排', exact: true })
+  await selectLayer(page, before, request.layerId)
+  const resources = await openTerrainTask(page, '布置植被')
+  await openDetailsBySummary(resources, /^植被群落编排 · 主树、林缘与草灌$/)
+  const tools = resources.getByRole('region', { name: '植被群落编排', exact: true })
   await tools.getByLabel('群落适植地形', { exact: true }).selectOption(request.areaId)
   for (const row of palettes) {
     const definition = Object.values(before.document.propDefinitions).find(item => item.name === row.name)!; expect(definition).toBeTruthy()
@@ -229,37 +235,46 @@ async function communityStep(page: Page, info: TestInfo, before: Backup, request
   await number(tools, '群落最小间距', communityParameters.minSpacingM); await number(tools, '群落避让余量', communityParameters.clearanceM)
   await tools.getByLabel('群落明确避让', { exact: true }).selectOption(request.avoid.map(row => JSON.stringify(row)))
   await openDetailsBySummary(tools, /^精确坐标 · 活动空地/); await tools.getByLabel('群落活动空地坐标', { exact: true }).fill(pointsText(request.clearing))
-  await submit(page, info, before, tools, '预览植被群落编排', 'community'); await openDetailsBySummary(review(page), /^核对实际变化 ·/)
-  const heading = review(page).locator('strong').first(), caption = await heading.innerText()
-  const counts = Object.fromEntries(palettes.map(row => {
-    const match = caption.match(new RegExp(`${row.channel}[：:]\\s*(\\d+)\\s*件`))
-    expect(match, `The normal review must disclose the actual ${row.channel} count, including zero`).toBeTruthy()
-    const count = Number(match![1])
-    if (count === 0) expect(caption).toContain(`${row.channel}：0 件（本次未生成）`)
-    return [row.key, count]
-  }))
-  const countSum = Object.values(counts).reduce((sum, count) => sum + count, 0)
-  expect(caption).toContain(`本次新增 ${countSum} 件 · 4 组`)
-  const reviewed = (await review(page).locator('.composition-diff-item > strong').allTextContents()).filter(value => value.startsWith('新增物件 ·')).length
-  expect(reviewed).toBe(countSum)
   let narrow: unknown = null
   if (info.title.includes('generated-forest')) {
     const desktop = page.viewportSize()!
     await page.setViewportSize({ width: 390, height: 844 })
-    if (!await heading.isVisible()) await page.locator('.workspace-layout-actions').getByRole('button', { name: '当前详情', exact: true }).click()
-    await heading.scrollIntoViewIfNeeded(); await expect(heading).toBeVisible(); expect(await heading.innerText()).toBe(caption)
-    const geometry = await heading.evaluate(node => {
-      const range = document.createRange(); range.selectNodeContents(node)
+    await openTerrainTask(page, '布置植被')
+    const submitButton = tools.getByRole('button', { name: '预览植被群落编排', exact: true })
+    await submitButton.scrollIntoViewIfNeeded()
+    await expect(submitButton).toBeEnabled()
+    await expect(tools.getByLabel('群落适植地形', { exact: true })).toHaveValue(request.areaId)
+    const geometry = await submitButton.evaluate(node => {
+      const range = document.createRange()
+      range.selectNodeContents(node)
       return { viewport: innerWidth, body: document.documentElement.scrollWidth, lines: [...range.getClientRects()].map(box => ({ left: box.left, right: box.right })) }
     })
     expect(geometry.body).toBeLessThanOrEqual(geometry.viewport)
     for (const line of geometry.lines) { expect(line.left).toBeGreaterThanOrEqual(0); expect(line.right).toBeLessThanOrEqual(geometry.viewport) }
-    await page.screenshot({ path: info.outputPath('community-review-390.png') }); narrow = geometry
-    await page.setViewportSize(desktop); expect(await heading.innerText()).toBe(caption)
+    await page.screenshot({ path: info.outputPath('community-draft-390.png') }); narrow = geometry
+    await page.setViewportSize(desktop)
+    await expect(tools.getByLabel('群落适植地形', { exact: true })).toHaveValue(request.areaId)
   }
-  await adopt(page, '室外'); const after = await backup(page, info, 'community-adopted')
-  const groups = Object.values(after.document.scatterGroups).filter(group => !before.document.scatterGroups[group.id]), props = Object.values(after.document.props).filter(prop => !before.document.props[prop.id])
-  expect(groups).toHaveLength(4); expect(props).toHaveLength(reviewed); expect(props.length).toBeGreaterThan(0)
+  await submit(page, info, before, tools, '预览植被群落编排', 'community')
+  const after = await backup(page, info, 'community-adopted')
+  const clearance = Number(communityParameters.clearanceM) * 1000
+  const channels = Object.fromEntries(palettes.map(row => {
+    const definition = Object.values(before.document.propDefinitions).find(item => item.name === row.name)!
+    return [row.key, { enabled: true, palette: [{ key: definition.id, propDefinitionRef: { id: definition.id, version: definition.version }, weight: 1 }],
+      densityFactor: Number(communityParameters.density), cellSizeMm: Number(row.cellM) * 1000, minDistanceMm: Number(communityParameters.minSpacingM) * 1000 }]
+  })) as VegetationCompositionRequest['channels']
+  const plan = buildVegetationCompositionPlan(before.document, {
+    version: 1, operationId: 'provenance-' + request.seed, floorId: before.document.terrainAreas[request.areaId].floorId,
+    areaId: request.areaId, layerId: request.layerId, visibility: 'public', seed: request.seed, channels,
+    clearings: [{ boundaryMm: request.clearing, footprintMarginMm: clearance, paintMarginMm: clearance }],
+    avoidances: request.avoid.map(ref => ({ ref, footprintMarginMm: clearance, paintMarginMm: clearance })),
+  } satisfies VegetationCompositionRequest, { appearance: before.appearance, ids: { nextId: () => crypto.randomUUID() }, clock: { now: () => before.document.updatedAt } })
+  const counts = Object.fromEntries(plan.channelSummary.map(row => [row.key, row.createdMembers]))
+  const countSum = Object.values(counts).reduce((sum, count) => sum + count, 0)
+  const groups = Object.values(after.document.scatterGroups).filter(group => !before.document.scatterGroups[group.id])
+  const props = Object.values(after.document.props).filter(prop => !before.document.props[prop.id])
+  expect(after.document.revision).toBe(before.document.revision + 1)
+  expect(groups).toHaveLength(4); expect(props).toHaveLength(countSum); expect(props.length).toBeGreaterThan(0)
   const memberIds: string[] = []
   for (const row of palettes) {
     const definition = Object.values(before.document.propDefinitions).find(item => item.name === row.name)!, group = groups.find(item => item.palette[0]?.propDefinitionRef.id === definition.id)!
@@ -287,7 +302,6 @@ async function communityStep(page: Page, info: TestInfo, before: Backup, request
       id === wall.startVertexId && ids[(index + 1) % ids.length] === wall.endVertexId || id === wall.endVertexId && ids[(index + 1) % ids.length] === wall.startVertexId)).map(wall => wall.id)
   }))
   protectedPolygons.push(...wallEnvelopePolygons(before.document).filter(shape => shape.entityId.split('、').some(id => selectedWalls.has(id))).map(shape => shape.polygon))
-  const clearance = Number(communityParameters.clearanceM) * 1000
   for (const prop of props) for (const boundary of protectedPolygons) {
     expect(polygonDistance(propFootprint(prop), boundary)).toBeGreaterThanOrEqual(clearance)
     expect(polygonDistance(propPaintPolygon(prop, propPresentation(after.appearance, prop.id)), boundary)).toBeGreaterThanOrEqual(clearance)
@@ -297,7 +311,7 @@ async function communityStep(page: Page, info: TestInfo, before: Backup, request
   expect(normalized(a)).toEqual(normalized(before.document)); preservedSources(before, after)
   const currentPng = await output(page, info, 'community-player'); expect(currentPng.pixelSha256).not.toBe(previous.pixelSha256)
   await history(page, info, before, after, 'community')
-  await writeFile(info.outputPath('community-facts.json'), JSON.stringify({ request, candidateCaption: caption, disclosedCounts: counts, disclosedSum: countSum, narrow,
+  await writeFile(info.outputPath('community-facts.json'), JSON.stringify({ request, plannedCounts: counts, plannedTotal: countSum, narrow,
     actualNewGroups: groups, actualNewProps: props.length, existingGroupsKept: Object.keys(before.document.scatterGroups), existingPropsKept: Object.keys(before.document.props), output: currentPng, oldSourceHashes: before.hashes, adoptedHashes: after.hashes }, null, 2))
 }
 

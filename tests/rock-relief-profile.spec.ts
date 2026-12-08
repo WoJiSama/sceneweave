@@ -1,43 +1,37 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Browser, type Page, type TestInfo } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
 import { visualBase } from '../src/shared/visual/base'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openSceneObjects, openVisualTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
-let downloadedCandidate: string
-
-function candidatePath(): string {
-  if (!downloadedCandidate) throw new Error('普通页面尚未下载 profile4 模板工程。')
-  return downloadedCandidate
-}
-
-test.beforeAll(async ({ browser }, info) => {
-  test.setTimeout(180_000)
+async function downloadCandidate(browser: Browser, info: TestInfo): Promise<string> {
   const context = await browser.newContext({ baseURL: info.project.use.baseURL })
   try {
     const page = await context.newPage()
     await createKeyboardProject(page, '岩面画法普通模板下载')
-    await openWorkspaceModule(page, '素材与布景')
+    const resources = await openWorkspaceModule(page, '素材与布景')
+    await openDetailsBySummary(resources, /^素材专题$/)
     const panel = page.getByRole('region', { name: '主题素材包', exact: true })
-    await panel.locator(':scope > details > summary').click()
-    await panel.getByText('火山 · 灰岩、冷壳与熔岩', { exact: true }).click()
+    await openDetailsBySummary(panel, /^主题素材包 · 场景与画风$/)
+    await openDetailsBySummary(panel, /^火山 · 灰岩、冷壳与熔岩$/)
     const pending = page.waitForEvent('download', { timeout: 120_000 })
     await panel.getByRole('button', { name: '下载场景 · 自然火口与熔岩池', exact: true }).click()
     const downloaded = await pending
     expect(downloaded.suggestedFilename()).toBe('natural-volcano.sceneweave')
-    downloadedCandidate = info.outputPath('natural-volcano-profile4.sceneweave')
-    await downloaded.saveAs(downloadedCandidate)
+    const path = info.outputPath('natural-volcano-profile4.sceneweave')
+    await downloaded.saveAs(path)
     await keyboardWorkspaceSaved(page)
+    return path
   } finally { await context.close() }
-})
+}
 
-async function importCandidate(page: Page): Promise<void> {
+async function importCandidate(page: Page, path: string): Promise<void> {
   await page.goto('./#home')
   const chooser = page.waitForEvent('filechooser')
   await page.getByTestId('workspace-home').getByRole('button', { name: '打开工程文件', exact: true }).click()
-  await (await chooser).setFiles(candidatePath())
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await (await chooser).setFiles(path)
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
   await keyboardWorkspaceSaved(page)
 }
 
@@ -51,11 +45,12 @@ function withoutVisual<T extends { revision: number; updatedAt: string; visual?:
   return rest
 }
 
-test('ordinary profile4 stairs changes to profile2 with safe cancel, undo-redo and cold archive', async ({ page }, info) => {
+test('ordinary profile4 stairs changes to profile2 with safe cancel, undo-redo and cold archive', async ({ page, browser }, info) => {
   test.setTimeout(240_000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await importCandidate(page)
+  const candidate = await downloadCandidate(browser, info)
+  await importCandidate(page, candidate)
 
   const backup = (name: string) => keyboardProjectBackup(page, info.outputPath(`${name}.sceneweave`))
   const before = await backup('profile4-before')
@@ -70,23 +65,16 @@ test('ordinary profile4 stairs changes to profile2 with safe cancel, undo-redo a
   const inspector = page.getByRole('region', { name: '室外对象属性', exact: true })
   await openDetailsBySummary(inspector, /^路线形态与踏面$/)
   await inspector.getByLabel('岩阶色调', { exact: true }).selectOption('naturalRockSteps2')
-  await inspector.getByRole('button', { name: '预览对象修改', exact: true }).click()
-
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(review).toBeVisible()
-  const scope = await review.getByLabel('待采用室外操作 ID', { exact: true }).inputValue()
-  expect(scope.split('\n')).toContain(stairsId)
-  await expect(review.getByRole('button', { name: '采用室外修改', exact: true })).toBeDisabled()
-  await review.getByRole('button', { name: '取消室外预览', exact: true }).click()
+  await expect(inspector.getByLabel('岩阶色调', { exact: true })).toHaveValue('naturalRockSteps2')
+  await page.getByRole('button', { name: '取消室外属性草稿', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   const cancelled = await backup('profile4-cancelled')
   expect(cancelled.hashes).toEqual(before.hashes)
 
+  await openDetailsBySummary(inspector, /^路线形态与踏面$/)
   await inspector.getByLabel('岩阶色调', { exact: true }).selectOption('naturalRockSteps2')
   await inspector.getByRole('button', { name: '预览对象修改', exact: true }).click()
-  const adoptedReview = page.getByRole('region', { name: '候选审阅', exact: true })
-  await adoptedReview.getByLabel('确认完整影响范围', { exact: true }).check()
-  await adoptedReview.getByRole('button', { name: '采用室外修改', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const adopted = await backup('profile2-adopted')
   expect(adopted.document.terrainConnections[stairsId].route).toEqual({ ...profile4Route, renderProfile: 'naturalRockSteps2' })
@@ -127,18 +115,19 @@ test('ordinary profile4 stairs changes to profile2 with safe cancel, undo-redo a
   await page.screenshot({ path: info.outputPath('profile2-cold.png') })
   expect(errors).toEqual([])
   await writeFile(info.outputPath('result.json'), JSON.stringify({
-    ordinaryUI: true, formalAcceptance: false, source: candidatePath(),
-    changedProfile: ['naturalRockSteps4', 'naturalRockSteps2'], scope: scope.split('\n'),
+    ordinaryUI: true, formalAcceptance: false, source: candidate,
+    changedProfile: ['naturalRockSteps4', 'naturalRockSteps2'],
     cancelledArchiveUnchanged: true, profileOnlyChange: true, identityAndAppearancePreserved: true,
     undoRedoOnce: true, coldExactArchiveEntries: true, errors,
   }, null, 2))
 })
 
-test('ordinary VisualPanel changes an existing rockRelief4 cliff to rockRelief3 without physical edits', async ({ page }, info) => {
+test('ordinary VisualPanel changes an existing rockRelief4 cliff to rockRelief3 without physical edits', async ({ page, browser }, info) => {
   test.setTimeout(240_000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await importCandidate(page)
+  const candidate = await downloadCandidate(browser, info)
+  await importCandidate(page, candidate)
   const backup = (name: string) => keyboardProjectBackup(page, info.outputPath(`${name}.sceneweave`))
   const before = await backup('cliff-relief4-before')
   const base = visualBase(before.document)
@@ -150,16 +139,8 @@ test('ordinary VisualPanel changes an existing rockRelief4 cliff to rockRelief3 
   const tools = await openVisualTask(page, '边界')
   await tools.getByLabel('视觉已有曲线', { exact: true }).selectOption(cliffLook.boundaryId)
   await tools.getByLabel('崖面层次画法', { exact: true }).selectOption('rockRelief3')
-  await tools.getByRole('button', { name: '预览曲线与边带', exact: true }).click()
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(review).toBeVisible()
-  const scope = await review.getByLabel('待采用视觉操作 ID', { exact: true }).inputValue()
-  expect(scope.split('\n')).toEqual(expect.arrayContaining([cliffLook.id, cliffLook.boundaryId]))
-  const binding = base!.boundaries[cliffLook.boundaryId].binding
-  if (binding.kind === 'terrain') expect(scope.split('\n')).toEqual(expect.arrayContaining(binding.sides.map(side => side.areaId)))
-  await expect(review.getByRole('button', { name: '采用视觉修改', exact: true })).toBeDisabled()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用视觉修改', exact: true }).click()
+  await tools.getByRole('button', { name: '应用边带', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 
   const after = await backup('cliff-relief3-adopted')
@@ -178,8 +159,8 @@ test('ordinary VisualPanel changes an existing rockRelief4 cliff to rockRelief3 
   await page.screenshot({ path: info.outputPath('cliff-relief3-adopted.png') })
   expect(errors).toEqual([])
   await writeFile(info.outputPath('result.json'), JSON.stringify({
-    ordinaryUI: true, formalAcceptance: false, source: candidatePath(),
-    changedProfile: ['rockRelief4', 'rockRelief3'], scope: scope.split('\n'),
+    ordinaryUI: true, formalAcceptance: false, source: candidate,
+    changedProfile: ['rockRelief4', 'rockRelief3'],
     profileOnlyChange: true, physicalDocumentPreserved: true, identityAndAppearancePreserved: true, errors,
   }, null, 2))
 })

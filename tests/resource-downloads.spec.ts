@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openOutdoorTask } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 const fixedImage = /\/assets\/sceneweave-handdrawn[^/]*\/[^/]+\.png$/
 const fixed = JSON.parse(await readFile(new URL('../src/platform/browser/content/builtin-data.json', import.meta.url), 'utf8')) as typeof import('../src/platform/browser/content/builtin-data.json')
@@ -74,7 +74,7 @@ test('a narrow picker lists missing resources without fetching pictures and resu
   await expect(dialog.getByRole('checkbox', { name: '深橡木书桌', exact: true })).toHaveCount(0)
   expect(requests).toHaveLength(expected.size)
   await dialog.getByRole('button', { name: '关闭自选下载' }).click()
-  await expect(page.getByText('此浏览器还没有工程', { exact: true })).toBeVisible()
+  await expect(page.getByText('还没有保存过的地图，从上方新建或打开一张样板试试吧', { exact: true })).toBeVisible()
 })
 
 test('download all covers the full unfiltered image set, keeps successes and retries just the failed file', async ({ page }) => {
@@ -139,9 +139,8 @@ test('the workspace uses its saved starter images and a prefetched material surv
   await openDetailsBySummary(terrain, /^精确坐标 · 区域轮廓$/)
   await terrain.getByLabel('室外坐标', { exact: true }).fill('1000,1000\n5000,1000\n5000,5000\n1000,5000')
   await terrain.getByLabel('地形材质', { exact: true }).selectOption({ label: '簇生草地' })
-  await terrain.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await cold.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await cold.getByRole('button', { name: '采用室外修改', exact: true }).click()
+  await terrain.getByRole('button', { name: '创建地面', exact: true }).click()
+  await expectDirectEdit(cold)
   await keyboardWorkspaceSaved(cold)
   const saved = await keyboardProjectBackup(cold, info.outputPath('after.sceneweave'))
   expect(saved.hashes['assets/' + grass + '.png']).toBe(grass)

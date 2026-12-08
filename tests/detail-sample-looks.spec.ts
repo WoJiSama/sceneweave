@@ -3,13 +3,14 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { unzipSync } from 'fflate'
-const DETAILED_ISLAND_NAME = '岬湾苔岛 · 地表细化'
+import { THEME_PACK_CATALOGS } from '../src/shared/assets/theme-pack-catalogs'
 import { visualBase } from '../src/shared/visual/base'
 import type { SceneDocument } from '../src/shared/model/scene'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { openSamples, openVisualTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
+const DETAILED_ISLAND_NAME = '岬湾苔岛 · 地表细化'
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 async function exportMap(page: Page, audience: 'gm' | 'player', filename: string) {
   const downloading = page.waitForEvent('download'); await (await mapExportButton(page, audience)).click()
@@ -17,12 +18,6 @@ async function exportMap(page: Page, audience: 'gm' | 'player', filename: string
   await page.locator('.workspace-export-menu > summary').click()
   const bytes = await readFile(filename), image = PNG.sync.read(bytes)
   return { image, hash: createHash('sha256').update(image.data).digest('hex') }
-}
-async function adoptVisual(page: Page) {
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用视觉修改', exact: true }).click()
-  await expect(review).toHaveCount(0); await keyboardWorkspaceSaved(page)
 }
 const physical = (document: SceneDocument) => {
   const scene = structuredClone(document)
@@ -35,10 +30,8 @@ test('new island layout delivers saved surfaces, neutral/effect paired PNGs, rea
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '新地表样板整合')
   const original = await keyboardProjectBackup(page, info.outputPath('original.sceneweave'))
-  await page.locator('.workspace-file-menu > summary').click()
-  await page.getByRole('group', { name: '文件操作', exact: true }).getByRole('button', { name: '从样板开始', exact: true }).click()
+  await openSamples(page)
   const samples = page.getByRole('region', { name: '场景样板', exact: true })
-  await openDetailsBySummary(samples, /^从样板开始$/)
   await samples.getByRole('button', { name: DETAILED_ISLAND_NAME, exact: true }).click()
   const opening = page.getByRole('dialog', { name: '确认打开工程', exact: true })
   await expect(opening).toBeVisible({ timeout: 90000 })
@@ -64,12 +57,13 @@ test('new island layout delivers saved surfaces, neutral/effect paired PNGs, rea
   await page.getByTestId('workspace-home').locator(`[data-project-key="native:${saved.document.sceneId}"]`).getByRole('button', { name: '打开', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('island-cold.sceneweave'))).hashes).toEqual(saved.hashes)
-  const visual = await openWorkspaceModule(page, '氛围')
-  await visual.getByRole('button', { name: /^氛围预设 ·/ }).click()
-  const presets = page.getByRole('region', { name: '氛围预设', exact: true })
-  await presets.getByLabel('氛围预设', { exact: true }).selectOption('neutral')
-  await presets.getByRole('button', { name: '预览氛围预设', exact: true }).click(); await adoptVisual(page)
+  const visual = await openVisualTask(page, '环境')
+  const presets = visual.getByRole('region', { name: '氛围预设', exact: true })
+  await presets.getByRole('button', { name: '中性', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const neutral = await keyboardProjectBackup(page, info.outputPath('island-neutral.sceneweave'))
+  expect(neutral.document.revision).toBe(saved.document.revision + 1)
   expect(physical(neutral.document)).toEqual(physical(saved.document))
   expect(keyboardResourceHashes(neutral.hashes)).toEqual(keyboardResourceHashes(saved.hashes))
   const neutralGm = await exportMap(page, 'gm', info.outputPath('island-neutral-gm.png'))
@@ -90,17 +84,19 @@ test('explicit daylight outpost keeps the original recipe, assets and current pr
   test.setTimeout(240000)
   await createKeyboardProject(page, '哨站氛围独立样板')
   const before = await keyboardProjectBackup(page, info.outputPath('outpost-current-before.sceneweave'))
-  await openWorkspaceModule(page, '素材')
+  const library = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(library, /^素材专题$/)
   const panel = page.getByRole('region', { name: '主题素材包', exact: true })
-  await panel.locator(':scope > details > summary').click()
+  await openDetailsBySummary(panel, /^主题素材包 · 场景与画风$/)
   await panel.getByLabel('选择主题包', { exact: true }).selectOption('wilderness')
   await openDetailsBySummary(panel, /^两份可编辑代表场景$/)
+  const outpost = THEME_PACK_CATALOGS.find(pack => pack.id === 'wilderness')!.scenarios[0]
   const documents: SceneDocument[] = [], resources: Record<string, string>[] = []
   let daylightFile = ''
-  for (const name of ['下载场景 · 林中哨站', '下载场景 · 林中哨站 · 清朗白昼']) {
+  for (const name of [`下载场景 · ${outpost.name}`, '下载场景 · 林中哨站 · 清朗白昼']) {
     const output = info.outputPath(documents.length ? 'outpost-daylight.sceneweave' : 'outpost-original.sceneweave')
     const downloading = page.waitForEvent('download')
-    const button = documents.length ? panel.getByRole('button', { name, exact: true }) : panel.getByRole('button', { name: /^下载场景 ·/ }).first()
+    const button = panel.getByRole('button', { name, exact: true })
     await button.click(); await (await downloading).saveAs(output)
     await expect(button).toBeEnabled()
     const files = unzipSync(new Uint8Array(await readFile(output)))

@@ -5,7 +5,7 @@ import { unzipSync } from 'fflate'
 import { decodeSelectionMask } from '../src/shared/image-import/selection-mask'
 import type { ImageImportRecipe } from '../src/shared/image-import/recipe'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel, selectKeyboardProp } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary, openFileMenu } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 const width = 96, height = 64
@@ -28,8 +28,9 @@ function sourcePng(): Buffer {
 
 async function openTool(page: Page): Promise<Locator> {
   await createKeyboardProject(page, '精细选区前的工程')
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  const file = await openFileMenu(page)
+  await openDetailsBySummary(file, /^更多文件操作$/)
+  await file.getByRole('button', { name: '从图片拆件新建', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   await dialog.getByRole('group', { name: '图片导入阶段', exact: true }).getByRole('button', { name: '原图与标定', exact: true }).click()
   await dialog.getByLabel('图片转工程原图', { exact: true }).setInputFiles({ name: 'fine-selection.png', mimeType: 'image/png', buffer: sourcePng() })

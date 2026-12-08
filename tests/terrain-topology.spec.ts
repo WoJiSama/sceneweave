@@ -1,4 +1,5 @@
 import { openTerrainTask } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 import { getLegacyGeneration } from '../src/shared/terrain-generation/composition-contracts.js'
 import { expect, test, type Page } from '@playwright/test'
 import type { Workspace } from '../src/application/workspace/workspace.js'
@@ -65,8 +66,8 @@ test('complex topology UI rejects frozen escape, requires explicit rebindings, a
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await page.goto('/#workspace'); await page.waitForFunction(() => Boolean(Reflect.get(window, '__sceneweaveOutdoorDev')))
   const fixture = await installRectangleFixture(page), before = await readState(page)
-  await openTerrainTask(page, '修改地形')
-  await page.getByRole('button', { name: '复杂地形拓扑', exact: false }).click()
+  const tools = (await openTerrainTask(page, '修改地形')).getByRole('region', { name: '局部地形编辑', exact: true })
+  await page.getByRole('button', { name: '复杂地形拓扑', exact: true }).click()
   await page.getByLabel('复杂拓扑操作', { exact: true }).selectOption('difference')
   await page.getByLabel('拓扑 clip 多边形', { exact: true }).fill(fixture.clip.map(point => `${point.x},${point.y}`).join('\n'))
   const rebindingSelects = page.locator('select[aria-label^="拓扑重绑"]')
@@ -77,12 +78,12 @@ test('complex topology UI rejects frozen escape, requires explicit rebindings, a
   await expect(preview).toBeDisabled()
   for (let index = 0; index < count; index++) await rebindingSelects.nth(index).selectOption('0')
   await expect(preview).toBeEnabled()
-  await page.locator('.terrain-editing-scope summary').click()
+  await openDetailsBySummary(tools, /^精确调整可写范围$/)
   const width = page.getByLabel('地形编辑范围宽', { exact: true })
   await width.fill('0.1')
   await width.press('Tab')
   await page.getByRole('button', { name: '预览局部地形修改', exact: true }).click()
-  await expect(page.locator('[role="alert"]')).toContainText(/范围|冻结/, { timeout: 90_000 })
+  await expect(tools.getByRole('alert')).toContainText(/范围|冻结/, { timeout: 90_000 })
   expect((await readState(page)).hash).toBe(before.hash)
   await page.getByLabel('地形编辑范围 X', { exact: true }).fill(String(fixture.bounds.x / 1000))
   await page.getByLabel('地形编辑范围 X', { exact: true }).press('Tab')
@@ -98,7 +99,7 @@ test('complex topology UI rejects frozen escape, requires explicit rebindings, a
   await page.getByLabel('确认本次地形影响范围', { exact: true }).check()
   await page.getByRole('button', { name: '保护并采用地形修改', exact: true }).click()
   await expect(page.getByRole('article', { name: '本次地形影响', exact: true })).toHaveCount(0, { timeout: 90_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
   const adopted = await readState(page)
   expect(adopted.document.generation.version).toBe(5)
   const legacy = getLegacyGeneration(adopted.document)
@@ -109,7 +110,7 @@ test('complex topology UI rejects frozen escape, requires explicit rebindings, a
   expect(adopted.cold?.document.terrainAreas).toEqual(adopted.document.terrainAreas)
   expect(adopted.snapshots.filter(row => row.kind === 'protection')).toHaveLength(before.snapshots.filter(row => row.kind === 'protection').length + 1)
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
   const undone = await readState(page)
   expect(undone.document.terrainAreas).toEqual(before.document.terrainAreas)
   expect(undone.document.generation?.version).toBe(before.document.generation?.version)

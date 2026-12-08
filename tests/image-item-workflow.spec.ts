@@ -6,7 +6,7 @@ import { sha256Bytes } from '../src/shared/project/binary'
 import { sha256Text } from '../src/shared/validation/hash'
 import { encodeSelectionMask } from '../src/shared/image-import/selection-mask'
 import { createKeyboardProject } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary, openFileMenu } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 const width = 96, height = 64
@@ -31,7 +31,7 @@ test('downloads and removes the selected saved image draft while keeping the new
   const workbench = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   const open = async () => {
     await page.goto('/')
-    await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+    await page.getByTestId('workspace-home').getByRole('button', { name: '从图片拆件', exact: true }).click()
   }
   for (const name of ['先做的草稿', '后做的草稿']) {
     await open()
@@ -89,7 +89,7 @@ test('portable model provenance survives browser refinement and another empty st
     notes: 'Synthetic provenance transport test only.', nextAction: '查看孔洞并局部修正', scaleStatus: 'provisional', journal: [], reviews: [] }
   const pack = await writeImageWorkPackage(state, bytes, bytes)
   await page.goto('/')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '从图片拆件', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   await dialog.getByLabel('打开图片制作工作包', { exact: true }).setInputFiles({ name: 'model.sceneweave-image-work', mimeType: 'application/octet-stream', buffer: Buffer.from(pack) })
   await expect(dialog.getByLabel('物件名称', { exact: true })).toHaveValue('模型候选')
@@ -106,7 +106,7 @@ test('portable model provenance survives browser refinement and another empty st
   try {
     const fresh = await context.newPage()
     await fresh.goto('/')
-    await fresh.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+    await fresh.getByTestId('workspace-home').getByRole('button', { name: '从图片拆件', exact: true }).click()
     const restored = fresh.getByRole('dialog', { name: '图片导入工作台', exact: true })
     await restored.getByLabel('打开图片制作工作包', { exact: true }).setInputFiles(filename)
     await expect(restored.getByLabel('物件名称', { exact: true })).toHaveValue('模型候选')
@@ -122,9 +122,13 @@ test('unfinished seeds survive reload and a portable package opens in empty brow
   test.setTimeout(180_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '制作草稿独立保存')
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
-  let dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
+  const openTool = async () => {
+    const menu = await openFileMenu(page)
+    await openDetailsBySummary(menu, /^更多文件操作$/)
+    await menu.getByRole('button', { name: '从图片拆件新建', exact: true }).click()
+    return page.getByRole('dialog', { name: '图片导入工作台', exact: true })
+  }
+  const dialog = await openTool()
   await dialog.getByRole('button', { name: '原图与标定', exact: true }).click()
   await dialog.getByLabel('图片转工程原图', { exact: true }).setInputFiles({ name: 'source.png', mimeType: 'image/png', buffer: image() })
   await expect(dialog).toContainText('96 × 64 px')
@@ -149,8 +153,7 @@ test('unfinished seeds survive reload and a portable package opens in empty brow
   expect(work.state.nextAction).toContain('中央孔洞')
 
   await page.reload()
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
-  dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
+  await openTool()
   await dialog.getByRole('button', { name: '继续上次拆分', exact: true }).click()
   await expect(dialog).toContainText('前景 1 笔 · 背景 1 笔')
   await expect(dialog.getByLabel('图片制作下一步', { exact: true })).toHaveValue('给中央孔洞补背景，然后生成选区。')
@@ -178,7 +181,7 @@ test('unfinished seeds survive reload and a portable package opens in empty brow
   try {
     const fresh = await context.newPage()
     await fresh.goto('/')
-    await fresh.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+    await fresh.getByTestId('workspace-home').getByRole('button', { name: '从图片拆件', exact: true }).click()
     const editor = fresh.getByRole('dialog', { name: '图片导入工作台', exact: true })
     await editor.getByLabel('打开图片制作工作包', { exact: true }).setInputFiles(filename)
     await expect(editor).toContainText('前景 1 笔 · 背景 1 笔')

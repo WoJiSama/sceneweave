@@ -1,5 +1,6 @@
 import { acknowledgeAssetQuality } from './asset-quality-helpers'
 import { openSamples, openSceneSettings, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
@@ -13,7 +14,7 @@ const library = (page: Page) => page.getByRole('region', { name: '组件素材�
 async function settled(page: Page) {
   await expect(page.getByTestId('outdoor-workbench')).toBeVisible()
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 30000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30000 })
 }
 async function current(page: Page) {
@@ -28,18 +29,17 @@ async function current(page: Page) {
 }
 async function blank(page: Page, recipe: string) {
   await page.goto('/#home')
-  await home(page).getByRole('button', { name: '新建场景', exact: true }).click()
+  await home(page).getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill(`M1-D 分步制作 ${recipe}`)
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog).toHaveCount(0); await settled(page)
 }
-async function adopt(page: Page) {
-  const button = page.getByRole('button', { name: /^采用(?:组件修改|结构修改|室外修改|显示设置)$/ })
-  await expect(button).toBeVisible({ timeout: 30000 })
-  const confirmation = page.getByRole('checkbox', { name: '确认完整影响范围', exact: true })
-  if (await confirmation.count()) await confirmation.check()
-  const maskImpact = page.getByRole('checkbox', { name: '确认遮罩对公开内容的影响', exact: true })
+async function adoptCandidate(page: Page) {
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  const button = review.getByRole('button', { name: '应用修改', exact: true })
+  await expect(review).toBeVisible({ timeout: 30000 })
+  const maskImpact = review.getByRole('checkbox', { name: '确认遮罩对公开内容的影响', exact: true })
   if (await maskImpact.count()) await maskImpact.check({ timeout: 30_000 })
   await acknowledgeAssetQuality(page)
   await expect(button).toBeEnabled({ timeout: 30000 }); await button.click(); await settled(page)
@@ -120,12 +120,16 @@ test('content simple: supplemental tags and refined comparison leave the origina
   expect(before.assetCount).toBe(2)
   await openWorkspaceModule(page, '素材')
   const lib = library(page)
+  const refinedCatalogId = 'prop.sw.tree-broadleaf.refined'
+  await lib.getByLabel('搜索组件素材', { exact: true }).fill('阔叶树冠·精修')
+  await openDetailsBySummary(lib, /^详细筛选/)
+  await lib.getByRole('button', { name: '绿色', exact: true }).click()
+  await lib.locator('.catalog-filters > summary').click()
   await lib.getByLabel('素材来源', { exact: true }).selectOption('builtin')
   await expect(lib.getByRole('button', { name: '刷新素材库', exact: true })).toBeEnabled({ timeout: 30000 })
-  await lib.getByLabel('搜索组件素材', { exact: true }).fill('阔叶树冠·精修')
   const row = lib.locator('.catalog-entries article')
   await expect(row).toHaveCount(1)
-  await row.getByRole('button', { name: /^查看素材/ }).click()
+  await row.getByRole('button', { name: '查看素材 阔叶树冠·精修', exact: true }).click()
   await expect(page.getByTestId('workspace-inspector').locator('.catalog-source')).toContainText('目录补充标签／颜色')
   const comparison = page.getByTestId('workspace-inspector').getByRole('group', { name: '精修素材与旧版对照', exact: true })
   await expect(comparison).toBeVisible()
@@ -136,13 +140,16 @@ test('content simple: supplemental tags and refined comparison leave the origina
   await lib.getByRole('group', { name: '素材库操作', exact: true }).getByRole('button', { name: /^导入\/管理/ }).click()
   if (!await lib.locator('.catalog-management').evaluate(element => (element as HTMLDetailsElement).open)) await lib.locator('.catalog-management > summary').click()
   await lib.getByRole('button', { name: '预览采用到本工程', exact: true }).click()
-  await expect(page.getByRole('button', { name: '取消组件预览', exact: true })).toBeVisible()
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  await expect(review.getByRole('button', { name: '取消预览', exact: true })).toBeVisible()
   expect(await current(page)).toEqual(before)
-  await adopt(page)
+  await expect(review.getByRole('region', { name: '素材质量初筛', exact: true })).toBeVisible({ timeout: 30000 })
+  await adoptCandidate(page)
   const after = await current(page)
   expect(after.assetCount).toBe(before.assetCount + 1)
   expect(after.document.props).toEqual(before.document.props)
-  expect(Object.values(after.document.propDefinitions).filter(item => item.catalogId.endsWith('tree-broadleaf.refined'))).toHaveLength(1)
+  expect(Object.values(after.document.propDefinitions).filter(item => item.catalogId.endsWith('tree-broadleaf.refined')))
+    .toEqual([expect.objectContaining({ id: 'content-p-refined-tree-broadleaf', catalogId: refinedCatalogId, version: 1 })])
   await lib.getByRole('group', { name: '素材库操作', exact: true }).getByRole('button', { name: '浏览素材', exact: true }).click()
   await expect(lib.getByRole('button', { name: '浏览素材', exact: true })).toHaveAttribute('aria-pressed', 'true')
   await lib.getByRole('button', { name: '放置组件 阔叶树冠·精修', exact: true }).click()
@@ -158,13 +165,12 @@ test('content simple: supplemental tags and refined comparison leave the origina
   await expect(page.getByRole('button', { name: '取消换图草稿', exact: true })).toBeVisible()
   expect((await current(page)).document).toEqual(placed.document)
   await page.getByRole('button', { name: '预览外观替换', exact: true }).click()
-  await expect(page.getByRole('button', { name: '取消组件预览', exact: true })).toBeVisible()
-  expect((await current(page)).document).toEqual(placed.document)
-  await adopt(page)
+  await expectDirectEdit(page)
+  await settled(page)
   const replaced = await current(page)
   expect(replaced.document.props[id].definitionRef?.id).toBe('b2-p-06')
   for (const key of ['footprintMm', 'footprintOffsetMm', 'visualBoundsMm', 'positionMm', 'rotationDeg', 'blocksMovement', 'blocksSight', 'supportRef', 'visibility'] as const) expect(replaced.document.props[id][key]).toEqual(placed.document.props[id][key])
-  await info.attach('appearance-swap.json', { body: JSON.stringify({ method: 'Real selected prop: source/mapping warning, pending form guards Home, preview has no mutation, ordinary adoption preserves physical and privacy fields.', placed, replaced }), contentType: 'application/json' })
+  await info.attach('appearance-swap.json', { body: JSON.stringify({ method: 'Real selected prop: source/mapping warning, The form draft guards Home until applied. Direct appearance replacement preserves physical and privacy fields.', placed, replaced }), contentType: 'application/json' })
   await info.attach('curation-and-adoption.json', { body: JSON.stringify({ method: 'Actual fixed old/refined PNG comparison and explicit preview/adopt; no scene mutation while browsing.', before, after }), contentType: 'application/json' })
 })
 
@@ -176,12 +182,15 @@ for (const recipe of ['scn-01', 'scn-04'] as const) test(`M1-D simple: ${recipe}
   expect(Object.keys(initial.document.rooms)).toHaveLength(0)
   const floorId = Object.keys(initial.document.floors)[0]
   expect(Object.keys(initial.document.terrainAreas)).toEqual([`canvas-ground-${floorId}`])
-  await openSceneSettings(page)
-  await page.locator('.workspace-authoring-details > summary').click()
   const guide = page.getByRole('region', { name: '场景分步制作', exact: true })
-  await guide.getByLabel('制作基线', { exact: true }).selectOption(recipe)
+  const openGuide = async () => {
+    const settings = await openSceneSettings(page)
+    await openDetailsBySummary(settings, /^制作教程 · 调查宅邸与海岸哨所$/)
+    await guide.getByLabel('制作基线', { exact: true }).selectOption(recipe)
+  }
+  await openGuide()
   await guide.getByRole('button', { name: '预览采用本教程所需素材', exact: true }).click()
-  await adopt(page)
+  await adoptCandidate(page)
   const equipped = await current(page)
   expect(equipped.assetCount).toBeGreaterThan(initial.assetCount)
   expect(Object.values(equipped.document.materials).map(material => material.catalogId)).toContain('material.sw.wood-dark')
@@ -193,7 +202,13 @@ for (const recipe of ['scn-01', 'scn-04'] as const) test(`M1-D simple: ${recipe}
     const id = await ready.getAttribute('data-authoring-stage'), before = await current(page)
     console.log(`${recipe}: preview ${id} at r${before.document.revision}`)
     await ready.getByRole('button', { name: /^预览本步/ }).click()
-    await adopt(page)
+    if (id === 'house-room-HS' || id === 'house-openings') {
+      await adoptCandidate(page)
+    } else {
+      await expectDirectEdit(page)
+      await settled(page)
+    }
+    if (!await guide.isVisible()) await openGuide()
     await expect(guide.locator(`li[data-authoring-stage="${id}"]`)).toHaveAttribute('data-status', 'complete')
     const after = await current(page)
     expect(after.document.revision).toBe(before.document.revision + 1)
@@ -214,6 +229,6 @@ for (const recipe of ['scn-01', 'scn-04'] as const) test(`M1-D simple: ${recipe}
     expect(Object.keys(result.document.prefabInstances)).toHaveLength(2)
   }
   await info.attach(`${recipe}.png`, { body: await page.screenshot(), contentType: 'image/png' })
-  await info.attach(`${recipe}.json`, { body: JSON.stringify({ method: 'Actual Home blank, ordinary finite preview/explicit dependency confirmation/adopt/native save for every guide stage. Not unassisted manual SCN acceptance or 4K/full regression.', initial, stages, result, errors }), contentType: 'application/json' })
+  await info.attach(`${recipe}.json`, { body: JSON.stringify({ method: 'Normal Home creation, direct application of routine guide stages, explicit review of private structure and openings, and native save with one revision per stage.', initial, stages, result, errors }), contentType: 'application/json' })
   expect(errors).toEqual([])
 })

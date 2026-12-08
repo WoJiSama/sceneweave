@@ -1,5 +1,7 @@
 import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { reloadSaved } from './workspace-ux-helpers'
+import { openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
+import { acknowledgeAssetQuality } from './asset-quality-helpers'
+import { createKeyboardProject } from './keyboard-ux-helpers'
 import { expect, test, type Page } from '@playwright/test'
 import type { AuthoringOperation } from '../src/shared/ai/authoring-protocol-v1'
 
@@ -23,17 +25,26 @@ async function commands(page: Page, commands: import('../src/shared/model/appear
 }
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 30_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30_000 })
 }
 async function create(page: Page) {
   const taskPosts: string[] = []
   page.on('request', request => { if (request.method() === 'POST' && new URL(request.url()).pathname === '/v1/tasks') taskPosts.push(request.url()) })
-  await page.goto('/#home'); await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('M2 冻结范围渐进同化验收')
-  await dialog.getByLabel('画布宽度', { exact: true }).fill('18'); await dialog.getByLabel('画布高度', { exact: true }).fill('12')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await expect(dialog).toHaveCount(0); await saved(page)
+  await createKeyboardProject(page, 'M2 冻结范围渐进同化验收', { widthMeters: 18, heightMeters: 12 })
+  const library = (await openWorkspaceModule(page, '素材')).getByRole('region', { name: '组件素材库', exact: true })
+  await library.getByLabel('素材来源', { exact: true }).selectOption('starter')
+  await library.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
+  await library.getByRole('checkbox', { name: '选择素材 铜色桌灯', exact: true }).check()
+  await library.getByRole('button', { name: /^导入\/管理/ }).click()
+  const management = library.getByRole('region', { name: '素材导入与管理', exact: true })
+  await openDetailsBySummary(management, /^批量添加与个人素材管理/)
+  await management.getByRole('button', { name: '预览采用到本工程', exact: true }).click()
+  const candidate = page.getByRole('region', { name: '候选审阅', exact: true })
+  await expect(candidate.getByRole('region', { name: '素材质量初筛', exact: true })).toBeVisible()
+  await acknowledgeAssetQuality(page)
+  await candidate.getByRole('button', { name: '应用修改', exact: true }).click()
+  await saved(page)
   await page.evaluate(async () => {
     const path = '/src/editor/main/Workbench.tsx', helper = '/tests/helpers/m2-assimilation-browser.ts'
     const { nativeWorkspace } = await import(path) as typeof import('../src/editor/main/Workbench')
@@ -41,7 +52,10 @@ async function create(page: Page) {
     return seedAssimilation(nativeWorkspace)
   }); await saved(page)
   await openWorkspaceModule(page, 'AI')
-  const artwork = page.getByRole('region', { name: 'AI 场景草稿', exact: true }).getByLabel('AI 素材创作和同化', { exact: true })
+  const authoring = page.getByRole('region', { name: 'AI 场景草稿', exact: true })
+  await openDetailsBySummary(authoring, /^新建草稿$/)
+  await openDetailsBySummary(authoring, /^精细风格与授权范围$/)
+  const artwork = authoring.getByLabel('AI 素材创作和同化', { exact: true })
   await expect(artwork).toBeDisabled(); await expect(artwork).not.toBeChecked()
   expect(taskPosts).toEqual([])
   return taskPosts

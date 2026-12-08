@@ -5,7 +5,7 @@ import { unzipSync } from 'fflate'
 import { acknowledgeAssetQuality } from './asset-quality-helpers'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
 import { closeWorkspaceDrawers, openBuildingTask, openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 import { decodeCanonicalPng } from '../src/shared/project/png-rgba'
 
 type Input = { project: string; items: { kind: 'prop' | 'material' | 'prefab'; definitionId: string; name: string }[] }
@@ -43,11 +43,10 @@ async function picture(page: Page, file: string, audience: 'gm' | 'player') {
   await (await pending).saveAs(file); await keyboardWorkspaceSaved(page)
   await page.locator('.workspace-export-menu > summary').click()
 }
-async function adopt(page: Page, structure = false) {
+async function adoptCatalog(page: Page) {
   const review = page.getByRole('region', { name: '候选审阅', exact: true })
   await expect(review).toBeVisible(); await acknowledgeAssetQuality(page)
-  if (structure) await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: structure ? '采用结构修改' : '采用组件修改', exact: true }).click()
+  await review.getByRole('button', { name: '应用修改', exact: true }).click()
   await keyboardWorkspaceSaved(page)
 }
 async function selectItems(page: Page, input: Input) {
@@ -124,13 +123,13 @@ test('a real inn exports selected fixed prop, material and prefab content, resto
       if (worker.url().startsWith('blob:') || /\/svg-worker-[^/]+\.js$/.test(worker.url())) svgWorkers.push(worker)
     })
     await createKeyboardProject(target, '旅舍素材跨设备 · 离线布景示例')
-    await openBuildingTask(target)
-    await target.getByLabel('房间形状', { exact: true }).selectOption('rectangle')
-    await target.getByLabel('房间名称', { exact: true }).fill('可复用客房与餐叙空间')
-    const roomPosition = target.locator('.building-panel form details').filter({ has: target.getByLabel('房间起点 X', { exact: true }) })
-    if (await roomPosition.getAttribute('open') === null) await roomPosition.locator('summary').click()
+    const roomForm = await openBuildingTask(target)
+    await roomForm.getByLabel('房间形状', { exact: true }).selectOption('rectangle')
+    await roomForm.getByLabel('房间名称', { exact: true }).fill('可复用客房与餐叙空间')
+    await openDetailsBySummary(roomForm, /^精确位置$/)
     for (const [label, value] of [['房间起点 X', '1'], ['房间起点 Y', '1'], ['房间宽度', '12'], ['房间高度', '8']]) await number(target, label, value)
-    await target.getByRole('button', { name: '预览新房间', exact: true }).click(); await adopt(target, true)
+    await roomForm.getByRole('button', { name: '创建房间', exact: true }).click()
+    await expectDirectEdit(target); await keyboardWorkspaceSaved(target)
     const before = await keyboardProjectBackup(target, info.outputPath('target-before-library.sceneweave'))
     const room = Object.values(before.document.rooms)[0]
     const mine = await browse(target, 'mine')
@@ -173,10 +172,10 @@ test('a real inn exports selected fixed prop, material and prefab content, resto
     const restoredLibrary = info.outputPath('restored.sceneweave-library'); await (await reexport).saveAs(restoredLibrary)
     expect(JSON.parse(await readFile(restoredLibrary, 'utf8'))).toEqual(packed)
     await mine.getByRole('button', { name: '预览采用到本工程', exact: true }).click()
-    await expect(target.getByRole('button', { name: '取消组件预览', exact: true })).toBeVisible({ timeout: 60000 })
-    await target.getByRole('button', { name: '取消组件预览', exact: true }).click()
+    const catalogReview = target.getByRole('region', { name: '候选审阅', exact: true })
+    await catalogReview.getByRole('button', { name: '取消预览', exact: true }).click({ timeout: 60000 })
     expect((await keyboardProjectBackup(target, info.outputPath('target-adoption-cancelled.sceneweave'))).hashes).toEqual(before.hashes)
-    await mine.getByRole('button', { name: '预览采用到本工程', exact: true }).click(); await adopt(target)
+    await mine.getByRole('button', { name: '预览采用到本工程', exact: true }).click(); await adoptCatalog(target)
     const adopted = await keyboardProjectBackup(target, info.outputPath('target-adopted.sceneweave'))
     expect(adopted.document.props).toEqual(before.document.props)
     const prop = input.items.find(row => row.kind === 'prop')!, prefab = input.items.find(row => row.kind === 'prefab')!, material = input.items.find(row => row.kind === 'material')!
@@ -194,16 +193,13 @@ test('a real inn exports selected fixed prop, material and prefab content, resto
     await mine.getByRole('button', { name: `放置组件 ${prefab.name}`, exact: true }).click(); await openKeyboardPanel(target, 'inspector')
     await target.getByLabel('组合放置X', { exact: true }).fill('9000'); await target.getByLabel('组合放置Y', { exact: true }).fill('5000')
     await target.getByLabel('组合支撑表面', { exact: true }).selectOption(JSON.stringify({ kind: 'room', id: room.id }))
-    await target.getByRole('button', { name: '预览放置组合', exact: true }).click(); await adopt(target)
-    const placing = target.getByRole('button', { name: '取消组合放置', exact: true }); if (await placing.isVisible()) await placing.click()
+    await target.getByRole('button', { name: '预览放置组合', exact: true }).click()
+    await expectDirectEdit(target); await keyboardWorkspaceSaved(target)
     const objects = await openSceneObjects(target)
     await objects.getByLabel('搜索场景对象', { exact: true }).fill(room.id); await objects.locator(`[data-entity-id="${room.id}"]`).click()
     await browse(target, 'project'); await mine.getByLabel('搜索组件素材', { exact: true }).fill(material.name)
     await mine.getByRole('button', { name: `应用材质 ${material.name}`, exact: true }).click()
-    await openKeyboardPanel(target, 'inspector')
-    const materialReview = target.getByRole('region', { name: '候选审阅', exact: true })
-    await materialReview.getByLabel('确认完整影响范围', { exact: true }).check()
-    await materialReview.getByRole('button', { name: '采用视觉修改', exact: true }).click()
+    await expectDirectEdit(target)
     await keyboardWorkspaceSaved(target)
     const offlineBackup = info.outputPath('target-final.sceneweave')
     const final = await keyboardProjectBackup(target, offlineBackup)

@@ -4,6 +4,7 @@ import { createServer } from 'vite'
 import { decodeCanonicalPng } from '../src/shared/project/png-rgba'
 import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openOutdoorTask, openSceneObjects } from './workspace-navigation-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 test('an in-map partition focuses, updates membership and crops a public PNG without changing the continuous road', async ({ page }, info) => {
   test.setTimeout(120000)
@@ -41,7 +42,8 @@ test('an in-map partition focuses, updates membership and crops a public PNG wit
   await expect(inspector.getByRole('button', { name: '所在分区 · 市集' })).toBeVisible()
   const fit = await canvas.boundingBox()
   if (!fit) throw Error('Missing map canvas')
-  await page.mouse.dblclick(fit.x + fit.width * .25, fit.y + fit.height * .16)
+  const bounds = before.document.exportBoundsMm
+  await page.mouse.dblclick(fit.x + fit.width * (6000 - bounds.x) / bounds.width, fit.y + fit.height * (3900 - bounds.y) / bounds.height)
   await expect(inspector.getByRole('group', { name: '分区操作', exact: true })).toBeVisible()
   await expect.poll(async () => (await canvas.boundingBox())?.width ?? 0).toBeGreaterThan(fit.width)
 
@@ -69,12 +71,10 @@ test('an in-map partition focuses, updates membership and crops a public PNG wit
   await keyboardWorkspaceSaved(page)
 
   const coords = inspector.getByLabel('室外对象坐标', { exact: true })
-  if (!await coords.isVisible()) await inspector.getByText('精确坐标 · 轮廓', { exact: true }).click()
+  await openDetailsBySummary(inspector, /^精确坐标 · 轮廓$/)
   await coords.fill('2000,2000\n7000,2000\n7000,7000\n4800,7000\n4800,3200\n2000,3200')
   await inspector.getByRole('button', { name: '预览对象修改', exact: true }).click()
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   await selectObject('item', '物件与装饰')
   await expect(inspector.getByRole('button', { name: /^所在分区/ })).toHaveCount(0)
@@ -90,9 +90,9 @@ test('an in-map partition focuses, updates membership and crops a public PNG wit
   const tools = await openOutdoorTask(page, '用途 / 危险区域')
   await tools.getByLabel('区域用途', { exact: true }).selectOption('partition')
   await tools.getByLabel('分区名称', { exact: true }).fill('重叠测试')
-  await tools.getByText('精确坐标 · 区域轮廓', { exact: true }).click()
+  await openDetailsBySummary(tools, /^精确坐标 · 区域轮廓$/)
   await tools.getByLabel('室外坐标', { exact: true }).fill('3000,3000\n5000,3000\n5000,5000\n3000,5000')
-  await tools.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await expect(page.getByRole('alert').filter({ hasText: '内部重叠' })).toBeVisible()
-  await expect(review).toHaveCount(0)
+  await tools.getByRole('button', { name: '添加区域', exact: true }).click()
+  await expect(page.locator('.asset-notice[role="alert"]').filter({ hasText: '内部重叠' })).toBeVisible()
+  await expect(page.getByRole('region', { name: '候选审阅', exact: true, includeHidden: true })).toHaveCount(0)
 })

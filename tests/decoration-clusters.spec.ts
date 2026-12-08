@@ -1,12 +1,13 @@
 import { openTerrainTask, openSceneObjects } from './workspace-navigation-helpers'
-import { reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
 import { expect, test, type Page } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
 import type { EditableProject } from '../src/application/workspace/project'
+import { createKeyboardProject } from './keyboard-ux-helpers'
 
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90000 })
 }
 async function state(page: Page) {
   return page.evaluate(async () => {
@@ -16,41 +17,48 @@ async function state(page: Page) {
     return { document: structuredClone(project.document), hash: projectContentHash(toBundle(project).project) }
   })
 }
-async function adopt(page: Page) {
-  await expect(page.getByRole('checkbox', { name: '确认完整影响范围', exact: true })).toBeVisible({ timeout: 90000 })
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click(); await saved(page)
+async function expectSavedDirectEdit(page: Page) {
+  await expectDirectEdit(page)
+  await saved(page)
 }
 
 test('real original sprites enter one clustered preview; individual manual move/delete survives regeneration, undo and complete cold IO', async ({ page }, info) => {
   test.setTimeout(300000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await page.goto('/#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('簇状布景真实素材UI')
-  await dialog.getByLabel('画布宽度', { exact: true }).fill('48')
-  await dialog.getByLabel('画布高度', { exact: true }).fill('36')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await saved(page)
+  await createKeyboardProject(page, '簇状布景真实素材UI', { widthMeters: 48, heightMeters: 36 })
   await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-native-format', 'sceneweave-complete-project@1')
   const empty = await state(page)
-  await openTerrainTask(page, '布置植被')
-  const panel = page.getByRole('region', { name: '簇状布景', exact: true })
-  await panel.getByLabel('布景种子', { exact: true }).fill('clustered-dressing-0')
-  await panel.getByRole('button', { name: /^预览所选布景素材/ }).click()
-  await expect(page.getByRole('button', { name: '取消室外预览', exact: true })).toBeVisible({ timeout: 90000 })
+  const terrain = await openTerrainTask(page, '布置植被')
+  const panel = terrain.locator('details.terrain-cluster-settings')
+  const clusterSummary = /^批量布景 · 按范围布置$/
+  await openDetailsBySummary(panel, clusterSummary)
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  const prepare = panel.getByRole('button', { name: /^预览所选布景素材/ })
+  const cancel = review.getByRole('button', { name: '取消室外预览', exact: true })
+  await prepare.click()
+  await expect(cancel).toBeVisible({ timeout: 90000 })
   expect((await state(page)).hash).toBe(empty.hash)
-  await page.getByRole('button', { name: '取消室外预览', exact: true }).click()
-  await panel.getByRole('button', { name: /^预览所选布景素材/ }).click(); await adopt(page)
+  await cancel.click()
+  expect((await state(page)).hash).toBe(empty.hash)
+  await prepare.click()
+  await review.getByRole('button', { name: '应用修改', exact: true }).click({ timeout: 90000 })
+  await saved(page)
   const sourced = await state(page)
   expect(sourced.document.decorations).toEqual({})
   expect(Object.keys(sourced.document.propDefinitions).length).toBe(Object.keys(empty.document.propDefinitions).length + 12)
+  await openDetailsBySummary(panel, clusterSummary)
+  await panel.getByLabel('布景种子', { exact: true }).fill('clustered-dressing-0')
   await panel.getByRole('button', { name: '预览簇状布景', exact: true }).click()
-  await expect(page.getByRole('button', { name: '取消室外预览', exact: true })).toBeVisible({ timeout: 90000 })
-  expect((await state(page)).hash).toBe(sourced.hash)
-  await page.getByRole('button', { name: '取消室外预览', exact: true }).click()
-  await panel.getByRole('button', { name: '预览簇状布景', exact: true }).click(); await adopt(page)
+  await expectSavedDirectEdit(page)
   const created = await state(page), cluster = Object.values(created.document.decorationClusters!)[0]
+  expect(created.document.revision).toBe(sourced.document.revision + 1)
+  await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await saved(page)
+  const undone = await state(page)
+  expect(undone.document.decorationClusters).toEqual(sourced.document.decorationClusters)
+  expect(undone.document.decorations).toEqual(sourced.document.decorations)
+  expect(undone.document.props).toEqual(sourced.document.props)
+  await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await saved(page)
+  expect((await state(page)).document.decorationClusters).toEqual(created.document.decorationClusters)
   expect(Object.keys(created.document.decorations!).length).toBeGreaterThan(0)
   expect(Object.keys(created.document.props).length).toBeGreaterThan(0)
   expect(new Set(Object.values(created.document.decorations!).map(row => row.scalePpm)).size).toBeGreaterThan(1)
@@ -60,7 +68,7 @@ test('real original sprites enter one clustered preview; individual manual move/
   await objects.locator(`[data-entity-id="${decoration.id}"]`).click()
   const inspector = page.getByRole('region', { name: '轻量装饰属性', exact: true })
   await inspector.getByLabel('装饰位置X', { exact: true }).fill(String(decoration.positionMm.x + 100))
-  await inspector.getByRole('button', { name: '预览装饰修改', exact: true }).click(); await adopt(page)
+  await inspector.getByRole('button', { name: '预览装饰修改', exact: true }).click(); await expectSavedDirectEdit(page)
   const moved = await state(page)
   expect(moved.document.decorations![decoration.id].positionMm.x).toBe(decoration.positionMm.x + 100)
   const member = Object.entries(moved.document.decorationClusters![cluster.id].members).find(([, row]) => row.entityId === decoration.id)!
@@ -68,13 +76,13 @@ test('real original sprites enter one clustered preview; individual manual move/
   await openSceneObjects(page)
   await objects.locator(`[data-entity-id="${cluster.id}"]`).click()
   await page.getByRole('region', { name: '轻量装饰属性', exact: true }).getByRole('button', { name: `轻量装饰 · ${other.id}`, exact: true }).click()
-  await inspector.getByRole('button', { name: '预览删除装饰', exact: true }).click(); await adopt(page)
+  await inspector.getByRole('button', { name: '预览删除装饰', exact: true }).click(); await expectSavedDirectEdit(page)
   const deleted = await state(page), deletedSlot = Object.entries(created.document.decorationClusters![cluster.id].members).find(([, row]) => row.entityId === other.id)![0]
   expect(deleted.document.decorations![other.id]).toBeUndefined()
   expect(deleted.document.decorationClusters![cluster.id].members[deletedSlot]).toMatchObject({ entityId: null, state: 'deleted' })
   await openSceneObjects(page)
   await objects.locator(`[data-entity-id="${cluster.id}"]`).click()
-  await inspector.getByRole('button', { name: '预览重新布景', exact: true }).click(); await adopt(page)
+  await inspector.getByRole('button', { name: '预览重新布景', exact: true }).click(); await expectSavedDirectEdit(page)
   const regenerated = await state(page)
   expect(regenerated.document.decorations![decoration.id]).toEqual(deleted.document.decorations![decoration.id])
   expect(regenerated.document.decorations![other.id]).toBeUndefined()

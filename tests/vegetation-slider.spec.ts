@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { openGenerationTask, openTerrainTask } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 
 test('vegetation coverage preserves its ppm range through pointer and keyboard edits', async ({ page }) => {
   test.setTimeout(120_000)
@@ -9,8 +10,9 @@ test('vegetation coverage preserves its ppm range through pointer and keyboard e
   const adopt = page.getByRole('button', { name: '采用当前地形方案', exact: true })
   await expect(adopt).toBeEnabled({ timeout: 90_000 }); await adopt.click()
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
-  await openTerrainTask(page, '布置植被')
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
+  const terrain = await openTerrainTask(page, '布置植被')
+  await openDetailsBySummary(terrain, /^连续地表与区域植被$/)
   const slider = page.getByRole('slider', { name: '区域植被目标覆盖率', exact: true })
   await expect(slider).toHaveValue('180000')
   await expect(slider).toHaveAttribute('min', '0')

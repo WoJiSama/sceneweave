@@ -2,6 +2,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel, placeKeyboardLamp, selectKeyboardProp } from './keyboard-ux-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 
 type Fault = 'corrupt' | 'missing'
 type BlockState = {
@@ -91,15 +92,18 @@ async function contentBlock(page: Page, sceneId: string, propId: string, fault: 
 }
 
 /** Passive observation only: return each original native request unchanged. */
-async function observeBlockReads(page: Page, target: BlockState): Promise<void> {
-  await page.evaluate(({ database, hash }) => {
+async function observeBlockReads(page: Page, target: BlockState, onNavigation = false): Promise<void> {
+  const observe = ({ database, hash }: { database: string; hash: string }) => {
     const original = IDBObjectStore.prototype.get, hits: NativeReadHit[] = []
     IDBObjectStore.prototype.get = function (this: IDBObjectStore, key: IDBValidKey) {
       if (this.transaction.db.name === database && this.name === 'projectContentBlocks' && key === hash) hits.push({ database, store: this.name, key: hash, mode: this.transaction.mode })
       return original.call(this, key)
     }
     Reflect.set(window, '__snapshotIntegrityReadObserver', { hits, restore: () => { IDBObjectStore.prototype.get = original } })
-  }, { database: target.database, hash: target.blockHash })
+  }
+  const targetBlock = { database: target.database, hash: target.blockHash }
+  if (onNavigation) await page.addInitScript(observe, targetBlock)
+  else await page.evaluate(observe, targetBlock)
 }
 
 async function observedBlockReads(page: Page): Promise<NativeReadHit[]> {
@@ -159,7 +163,7 @@ for (const fault of ['corrupt', 'missing'] as const) test(`production ${fault} c
     const recovery = page.getByRole('alert', { name: '保存恢复选项', exact: true })
     await expect(page.locator('.asset-save')).toHaveText('保存失败')
     await expect(recovery).toContainText('当前编辑仍保留在此页面')
-    await recovery.getByText('查看具体原因', { exact: true }).click()
+    await openDetailsBySummary(recovery, /^查看具体原因$/)
     await expect(recovery).toContainText(/工程内容块.*损坏/)
     await expect(page.getByRole('button', { name: '撤销编辑', exact: true })).toBeEnabled()
     await expect(page.locator('.asset-busy')).toHaveCount(0)
@@ -184,19 +188,19 @@ for (const fault of ['corrupt', 'missing'] as const) test(`production ${fault} c
 
     await observeBlockReads(cold, injected.before)
     await homeRow.getByRole('button', { name: '打开', exact: true }).click()
-    await expect(cold.locator('.asset-notice')).toContainText(/工程内容块.*损坏/)
+    await expect(cold.locator('.asset-notice[role="alert"]')).toContainText(/工程内容块.*损坏/)
     await expect(cold.locator('.asset-busy')).toHaveCount(0)
-    await expect(cold.locator('.asset-save')).toHaveText('尚未打开工程')
+    await expect(cold.locator('.asset-save')).toHaveText('未打开地图')
     await expect(cold.locator('.workspace-unified')).not.toHaveAttribute('data-revision', /.+/)
     await expect(cold.locator('.asset-map-wrap')).toHaveCount(0)
     const coldReads = await observedBlockReads(cold)
     expect(coldReads.length).toBeGreaterThan(0)
     await cold.screenshot({ path: info.outputPath('cold-open-refused.png') })
-    // A fresh directory reads its own envelope/title only. It must retain the
-    // record, disclose unchecked content, and still reject an actual Open.
+    // The recent-map directory reads the saved envelope without reading its content block.
+    await observeBlockReads(cold, injected.before, true)
     await cold.goto('./#home'); await cold.reload()
     const home = cold.getByTestId('workspace-home')
-    await expect(home.getByText('当前完整工程仓库。打开工程时会检查完整内容；目录中的未读取内容尚未检查。', { exact: true })).toBeVisible()
+    await expect(home.getByRole('heading', { name: '最近地图', exact: true })).toBeVisible()
     const refreshedRow = home.locator(`[data-project-key="native:${before.document.sceneId}"]`)
     await expect(refreshedRow).toBeVisible()
     await expect(home.locator('.home-project-row')).toHaveCount(1)
@@ -204,11 +208,13 @@ for (const fault of ['corrupt', 'missing'] as const) test(`production ${fault} c
     await expect(home.locator('.home-empty')).toHaveCount(0)
     await expect(home.locator('.home-continue')).toHaveCount(0)
     await expect(cold.locator('.workspace-unified')).toHaveCount(0)
+    const directoryReads = await observedBlockReads(cold)
+    expect(directoryReads).toEqual([])
     await observeBlockReads(cold, injected.before)
     await refreshedRow.getByRole('button', { name: '打开', exact: true }).click()
-    await expect(cold.locator('.asset-notice')).toContainText(/工程内容块.*损坏/)
+    await expect(cold.locator('.asset-notice[role="alert"]')).toContainText(/工程内容块.*损坏/)
     await expect(cold.locator('.asset-busy')).toHaveCount(0)
-    await expect(cold.locator('.asset-save')).toHaveText('尚未打开工程')
+    await expect(cold.locator('.asset-save')).toHaveText('未打开地图')
     await expect(cold.locator('.workspace-unified')).not.toHaveAttribute('data-revision', /.+/)
     await expect(cold.locator('.asset-map-wrap')).toHaveCount(0)
     const refreshedColdReads = await observedBlockReads(cold)
@@ -217,7 +223,7 @@ for (const fault of ['corrupt', 'missing'] as const) test(`production ${fault} c
     expect(afterCold.after).toEqual(injected.after)
     expect(errors).toEqual([])
     const facts = { fault, browserVersion: browser.version(), scope: 'temporary Playwright context; UI-created sole project; native current-manifest props block only',
-      injected, warmReads, coldReads, refreshedColdReads, afterWarm: afterWarm.after, afterCold: afterCold.after,
+      injected, warmReads, coldReads, directoryReads, refreshedColdReads, afterWarm: afterWarm.after, afterCold: afterCold.after,
       memory: { sceneId: memory.document.sceneId, revision: memory.document.revision, rotationDeg: memory.document.props[propId].rotationDeg, hashes: memory.hashes },
       undo: { revision: undone.document.revision, rotationDeg: undone.document.props[propId].rotationDeg, hashes: undone.hashes }, errors }
     const factsPath = info.outputPath('snapshot-storage-integrity-facts.json')
@@ -251,7 +257,7 @@ test('production warm encoding cannot bypass cross-tab CAS or replace either bra
     const committed = await keyboardProjectBackup(second, info.outputPath('cas-winner.sceneweave'))
 
     await rotation.fill('45'); await rotation.press('Tab')
-    await expect(first.locator('.asset-save')).toHaveText('版本冲突')
+    await expect(first.locator('.asset-save')).toHaveText('保存冲突')
     await expect(first.getByRole('button', { name: '撤销编辑', exact: true })).toBeEnabled()
     const memory = await keyboardProjectBackup(first, info.outputPath('cas-loser-memory.sceneweave'))
     expect(memory.document).toEqual({ ...baseline.document, revision: baseline.document.revision + 1,
@@ -261,7 +267,7 @@ test('production warm encoding cannot bypass cross-tab CAS or replace either bra
     expect(memory.identity).toEqual(baseline.identity); expect(memory.appearance).toEqual(baseline.appearance)
     expect(keyboardResourceHashes(memory.hashes)).toEqual(keyboardResourceHashes(baseline.hashes))
     await first.getByRole('button', { name: '撤销编辑', exact: true }).click()
-    await expect(first.locator('.asset-save')).toHaveText('版本冲突')
+    await expect(first.locator('.asset-save')).toHaveText('保存冲突')
     const undone = await keyboardProjectBackup(first, info.outputPath('cas-loser-undone.sceneweave'))
     expect(undone.document).toEqual({ ...baseline.document, revision: baseline.document.revision + 2, updatedAt: undone.document.updatedAt })
 

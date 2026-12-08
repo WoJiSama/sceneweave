@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'vite'
 import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openSceneObjects } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton } from './workspace-ux-helpers'
 
 const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 async function selectRoad(page: Page, id = 'inlay-road') {
@@ -18,8 +18,7 @@ async function selectRoad(page: Page, id = 'inlay-road') {
 async function adopt(page: Page) {
   const candidate = review(page)
   await expect(candidate).toBeVisible()
-  await candidate.getByLabel('确认完整影响范围', { exact: true }).check()
-  await candidate.getByRole('button', { name: /^采用(?:结构|室外|视觉|组件)修改$/ }).click()
+  await candidate.getByRole('button', { name: '应用修改', exact: true }).click()
   await keyboardWorkspaceSaved(page)
 }
 async function pngs(page: Page, info: TestInfo, phase: string) {
@@ -81,7 +80,7 @@ test('ordinary cross-terrace tools review both sources, cancel, adopt, undo/redo
   const dependencies = await scope.getByLabel('山路只读依赖与局部覆盖', { exact: true }).inputValue()
   expect(dependencies).toContain('inlay-low'); expect(dependencies).toContain('inlay-high')
   await page.screenshot({ path: info.outputPath('candidate.png') })
-  await review(page).getByRole('button', { name: /^取消(?:视觉|组件|室外|结构)预览$/ }).click()
+  await review(page).getByRole('button', { name: '取消预览', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('cancelled.sceneweave'))).hashes).toEqual(before.hashes)
   tools = await selectRoad(page)
@@ -95,30 +94,34 @@ test('ordinary cross-terrace tools review both sources, cancel, adopt, undo/redo
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('undone.sceneweave'))).document.terrainConnections['inlay-road']).toEqual(before.document.terrainConnections['inlay-road'])
   await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
-  let redone = await keyboardProjectBackup(page, info.outputPath('redone.sceneweave'))
-  expect(redone.document.terrainConnections['inlay-road'].terrainInlay).toEqual(inlay)
+  const geometryRedone = await keyboardProjectBackup(page, info.outputPath('redone.sceneweave'))
+  expect(geometryRedone.document.terrainConnections['inlay-road'].terrainInlay).toEqual(inlay)
+
   tools = await selectRoad(page)
   await tools.getByRole('button', { name: '预览融入山体', exact: true }).click()
-  await expect(review(page)).toContainText('只调整路面外观')
-  await review(page).getByRole('button', { name: /^取消(?:视觉|组件|室外|结构)预览$/ }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
-  expect((await keyboardProjectBackup(page, info.outputPath('paint-cancelled.sceneweave'))).hashes).toEqual(redone.hashes)
-  tools = await selectRoad(page)
-  await tools.getByRole('button', { name: '预览融入山体', exact: true }).click(); await adopt(page)
   const painted = await keyboardProjectBackup(page, info.outputPath('painted.sceneweave'))
   expect(painted.document.terrainConnections['inlay-road'].terrainInlay).toEqual({ ...inlay, appearance: 'source-ground' })
   expect(painted.document.terrainAreas).toEqual(before.document.terrainAreas)
-  tools = await selectRoad(page)
-  await tools.getByRole('button', { name: '预览单独铺装', exact: true }).click()
-  await expect(review(page)).toContainText('恢复山路单独铺装')
-  await review(page).getByRole('button', { name: /^取消(?:视觉|组件|室外|结构)预览$/ }).click()
-  await keyboardWorkspaceSaved(page)
-  expect((await keyboardProjectBackup(page, info.outputPath('independent-paint-cancelled.sceneweave'))).hashes).toEqual(painted.hashes)
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('paint-undone.sceneweave'))).document.terrainConnections['inlay-road'].terrainInlay).toEqual(inlay)
   await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
-  redone = await keyboardProjectBackup(page, info.outputPath('paint-redone.sceneweave'))
-  expect(redone.document.terrainConnections['inlay-road'].terrainInlay).toEqual({ ...inlay, appearance: 'source-ground' })
+  const paintRedone = await keyboardProjectBackup(page, info.outputPath('paint-redone.sceneweave'))
+  expect(paintRedone.document.terrainConnections['inlay-road'].terrainInlay).toEqual({ ...inlay, appearance: 'source-ground' })
+
+  tools = await selectRoad(page)
+  await tools.getByRole('button', { name: '预览单独铺装', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
+  const independent = await keyboardProjectBackup(page, info.outputPath('independent-paint.sceneweave'))
+  expect(independent.document.terrainConnections['inlay-road'].terrainInlay).toEqual(inlay)
+  expect(independent.document.terrainAreas).toEqual(before.document.terrainAreas)
+  await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  const redone = await keyboardProjectBackup(page, info.outputPath('independent-paint-undone.sceneweave'))
+  expect(redone.document).toEqual({ ...paintRedone.document, revision: redone.document.revision, updatedAt: redone.document.updatedAt })
+  expect(redone.appearance).toEqual(paintRedone.appearance)
+  expect(redone.identity).toEqual(paintRedone.identity)
   const pictures = await pngs(page, info, 'redone')
   await page.reload(); await page.getByRole('button', { name: '回到首页', exact: true }).click()
   await page.getByTestId('workspace-home').locator(`[data-project-key="native:${redone.document.sceneId}"]`).getByRole('button', { name: '打开', exact: true }).click()
@@ -151,7 +154,7 @@ test('real reference cross-terrace route preserves all stations and resources th
   expect(createHash('sha256').update(sourceBytes).digest('hex')).toBe('4b52770c3c616d759d4f00baa0ed24039949c50e6a9ad2ffa97f1ec7fd0a17e9')
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   const settled = async () => {
-    await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 180000 })
+    await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 180000 })
     await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 180000 })
     await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 180000 })
   }
@@ -181,8 +184,7 @@ test('real reference cross-terrace route preserves all stations and resources th
   const dependencies = await scope.getByLabel('山路只读依赖与局部覆盖', { exact: true }).inputValue()
   for (const id of ['tidal-main-rock', 'tidal-northeast-plateau', 'tidal-main-rock-curve-60-shore']) expect(dependencies).toContain(id)
   await page.screenshot({ path: info.outputPath('reference-candidate.png') })
-  await review(page).getByLabel('确认完整影响范围', { exact: true }).check()
-  await review(page).getByRole('button', { name: /^采用(?:结构|室外|视觉|组件)修改$/ }).click(); await settled()
+  await review(page).getByRole('button', { name: '应用修改', exact: true }).click(); await settled()
   const adopted = await keyboardProjectBackup(page, info.outputPath('reference-adopted.sceneweave'))
   const inlay = adopted.document.terrainConnections[connectionId].terrainInlay!
   expect(inlay.originalConnection).toEqual(original)

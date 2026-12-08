@@ -1,5 +1,6 @@
 import { openSamples } from './workspace-navigation-helpers'
 import { reloadSaved } from './workspace-ux-helpers'
+import { canvasGroundId, CANVAS_GROUND_PRIORITY } from '../src/shared/model/canvas-ground.js'
 import { visualBase } from '../src/shared/visual/base.js'
 import { expect, test, type Page, type Request, type Route } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
@@ -8,7 +9,7 @@ import type { SceneDocument } from '../src/shared/model/scene'
 
 type Dev = { workspace: Workspace }
 async function settled(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 45_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 45_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 45_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 45_000 })
 }
@@ -88,7 +89,7 @@ test('explicit legacy SVG recovery preserves its original CPU pixel contract for
   await info.attach('svg-cpu-pixels.json', { body: JSON.stringify(result), contentType: 'application/json' })
 })
 
-test('Q2 refined palette selection creates truly blank complete projects with actual 13/15/23-source closures', async ({ page }, info) => {
+test('Q2 refined palette selection creates complete maps with editable ground with actual 13/15/23-source closures', async ({ page }, info) => {
   test.setTimeout(150_000)
   await page.goto('/#workspace')
   const results = []
@@ -99,7 +100,7 @@ test('Q2 refined palette selection creates truly blank complete projects with ac
     await expect(dialog).toBeVisible()
     await dialog.getByLabel('原创素材组', { exact: true }).selectOption(palette.value)
     await dialog.getByLabel('场景名称', { exact: true }).fill(`Q2 ${palette.value} 空白素材`)
-    await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+    await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
     await expect(dialog).toHaveCount(0, { timeout: 45_000 }); await settled(page)
     const result = await page.evaluate(async () => {
       const project = (Reflect.get(window, '__sceneweaveOutdoorDev') as Dev).workspace.getState().project!
@@ -108,7 +109,17 @@ test('Q2 refined palette selection creates truly blank complete projects with ac
     })
     expect(result.schemaVersion).toBe(1)
     expect(result.document.title).toBe(`Q2 ${palette.value} 空白素材`)
-    for (const group of [result.document.props, result.document.rooms, result.document.walls, result.document.terrainAreas, result.document.prefabInstances, result.document.scatterGroups, result.document.notes]) expect(Object.keys(group)).toHaveLength(0)
+    for (const group of [result.document.props, result.document.rooms, result.document.walls, result.document.prefabInstances, result.document.scatterGroups, result.document.notes]) expect(Object.keys(group)).toHaveLength(0)
+    const floor = Object.values(result.document.floors)[0]
+    const groundId = canvasGroundId(floor.id)
+    expect(Object.keys(result.document.terrainAreas)).toEqual([groundId])
+    const ground = result.document.terrainAreas[groundId]
+    expect(ground).toMatchObject({ floorId: floor.id, coveragePriority: CANVAS_GROUND_PRIORITY, groundElevationMm: 0, editLocked: false })
+    const { x, y, width, height } = floor.boundsMm
+    expect(ground.boundaryMm.map(point => point.positionMm)).toEqual([
+      { x, y }, { x: x + width, y }, { x: x + width, y: y + height }, { x, y: y + height },
+    ])
+    expect(result.document.artStyle).toMatchObject({ version: 2, tabletopPaint: 1 })
     expect(Object.keys(visualBase(result.document)!.boundaries)).toHaveLength(0)
     expect(Object.keys(result.closure.sources)).toHaveLength(palette.sources)
     expect(Object.keys(result.closure.assets)).toHaveLength(palette.sources)

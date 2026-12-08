@@ -1,5 +1,6 @@
 import { openBuildingTask, openSceneObjects, openVisualTask } from './workspace-navigation-helpers'
-import { openVttExport } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, openVttExport } from './workspace-ux-helpers'
+import { createKeyboardProject } from './keyboard-ux-helpers'
 import { expect, test, type Download, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync } from 'fflate'
@@ -23,37 +24,27 @@ async function state(page: Page) {
   })
 }
 async function settled(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 40_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 40_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0)
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 40_000 })
 }
 async function number(page: Page, name: string, value: number) {
-  if (name.startsWith('房间起点')) {
-    const details = page.locator('.building-panel form details').filter({ has: page.getByLabel(name, { exact: true }) })
-    if (await details.getAttribute('open') === null) await details.locator('summary').click()
-  }
   const field = page.getByLabel(name, { exact: true }); await field.fill(String(value)); await field.press('Tab')
 }
 async function createBlank(page: Page) {
-  await page.goto('/#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('VTT 导出实际像素自检')
-  await dialog.getByLabel('画布宽度', { exact: true }).fill('18')
-  await dialog.getByLabel('画布高度', { exact: true }).fill('12')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(dialog).toHaveCount(0); await settled(page)
+  await createKeyboardProject(page, 'VTT 导出实际像素自检', { widthMeters: 18, heightMeters: 12 })
 }
-async function adopt(page: Page, kind: '结构' | '视觉' = '结构') {
-  await page.getByLabel('确认完整影响范围', { exact: true }).check()
-  await page.getByRole('button', { name: `采用${kind}修改`, exact: true }).click(); await settled(page)
+async function savedDirectEdit(page: Page) {
+  await expectDirectEdit(page)
+  await settled(page)
 }
 async function createRoom(page: Page, startX = 2000) {
-  await openBuildingTask(page)
+  const form = await openBuildingTask(page)
   await page.getByLabel('房间形状', { exact: true }).selectOption('rectangle')
   await page.getByLabel('房间名称', { exact: true }).fill('公开测试房间')
+  await openDetailsBySummary(form, /^精确位置$/)
   for (const [label, value] of [['房间起点 X', startX], ['房间起点 Y', 2000], ['房间宽度', 6000], ['房间高度', 4000]] as const) await number(page, label, value / 1000)
-  await page.getByRole('button', { name: '预览新房间', exact: true }).click(); await adopt(page)
+  await form.getByRole('button', { name: '创建房间', exact: true }).click(); await savedDirectEdit(page)
   return Object.keys((await state(page)).document.rooms)[0]
 }
 async function selectWall(page: Page, _roomId: string, wallId: string) {
@@ -85,14 +76,21 @@ test('VTT UI exports the actual player raster, proportional native walls/portals
   const wall = Object.values(document.walls).find(row => document.vertices[row.startVertexId].yMm === 2000 && document.vertices[row.endVertexId].yMm === 2000)!
   await selectWall(page, roomId, wall.id)
   await number(page, '开口近端偏移', 0.5); await number(page, '开口净宽', 0.9)
-  await page.getByRole('button', { name: '预览新增门窗', exact: true }).click(); await adopt(page)
+  await page.getByRole('button', { name: '预览新增门窗', exact: true }).click(); await savedDirectEdit(page)
+  const beforeSecret = await state(page)
+  await selectWall(page, roomId, wall.id)
   await number(page, '开口近端偏移', 3)
   await page.getByLabel('秘密开口', { exact: true }).check()
-  await page.getByRole('button', { name: '预览新增门窗', exact: true }).click(); await adopt(page)
+  await page.getByRole('button', { name: '预览新增门窗', exact: true }).click()
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  await expect(review).toBeVisible()
+  expect((await state(page)).contentHash).toBe(beforeSecret.contentHash)
+  await review.getByRole('button', { name: '应用修改', exact: true }).click()
+  await settled(page)
   await openVisualTask(page, '灯光')
   await number(page, '视觉灯光 X mm', 5000); await number(page, '视觉灯光 Y mm', 4000)
   await number(page, '视觉灯光半径 mm', 2500)
-  await page.getByRole('button', { name: '预览灯光', exact: true }).click(); await adopt(page, '视觉')
+  await page.getByRole('button', { name: '预览灯光', exact: true }).click(); await savedDirectEdit(page)
   const before = await state(page)
 
   await openVttExport(page)

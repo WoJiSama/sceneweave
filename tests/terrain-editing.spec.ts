@@ -1,5 +1,5 @@
-import { openGenerationTask, openTerrainTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
+import { openGenerationSettings, openGenerationTask, openTerrainTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, mapExportButton, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
 import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
@@ -13,13 +13,18 @@ async function rendered(page: Page) {
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 90_000 })
   await expect(page.locator('canvas[aria-label="材质场景主持人预览"]')).toBeVisible({ timeout: 90_000 })
 }
-async function generateIsland(page: Page) {
+async function generateIsland(page: Page, preset?: 'lightweight') {
   await page.goto('./#workspace')
+  if (preset) {
+    await openWorkspaceModule(page, '生成')
+    await openGenerationSettings(page)
+    await page.getByLabel('程序底图生成配方', { exact: true }).selectOption(preset)
+  }
   await openGenerationTask(page, '自然地形')
   await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
   await expect(page.getByRole('button', { name: '采用当前地形方案', exact: true })).toBeEnabled({ timeout: 90_000 })
   await page.getByRole('button', { name: '采用当前地形方案', exact: true }).click()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
   await rendered(page)
   await openTerrainTask(page, '修改地形')
   await expect(page.getByRole('heading', { name: '局部地形编辑', exact: true })).toBeVisible()
@@ -46,7 +51,7 @@ async function chooseEntity(page: Page, id: string, kind: '物件' | '结构' = 
   await page.locator(`.asset-entity-list [data-entity-id="${id}"]`).click()
 }
 async function saved(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90_000 }); await rendered(page)
 }
 async function contourPoint(page: Page) {
@@ -155,7 +160,7 @@ async function adopt(page: Page) {
   await page.getByLabel('确认本次地形影响范围', { exact: true }).check()
   await page.getByRole('button', { name: '保护并采用地形修改', exact: true }).click()
   await expect(page.getByRole('article', { name: '本次地形影响', exact: true })).toHaveCount(0, { timeout: 90_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 }); await rendered(page)
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 }); await rendered(page)
 }
 
 test('canvas selection exits terrain brush without adopting a draft', async ({ page }) => {
@@ -171,7 +176,7 @@ test('canvas selection exits terrain brush without adopting a draft', async ({ p
   await expect(page.getByRole('article', { name: '本次地形影响', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '清出空地', exact: true })).toHaveAttribute('aria-pressed', 'false')
   await expect(page.getByRole('button', { name: '取消本次地形修改', exact: true })).toHaveCount(0)
-  await page.locator('canvas[aria-label="材质场景主持人预览"]').click({ position: { x: 30, y: 30 } })
+  await page.getByLabel('材质场景主持人预览', { exact: true }).click()
   await expect(page.getByRole('article', { name: '本次地形影响', exact: true })).toHaveCount(0)
   expect((await contentState(page)).hash).toBe(original.hash)
 })
@@ -224,7 +229,7 @@ test('curve drag Escape restores the real canvas and release leaves no candidate
   await expect(page.locator('.terrain-editing-panel .terrain-generation-progress')).toHaveCount(0)
   await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', revision!)
   await expect(undo).toBeDisabled()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存')
+  await expect(page.locator('.asset-save')).toHaveText('已保存')
   await page.screenshot({ path: info.outputPath('curve-cancelled.png') })
   // Leave the contour tool before using the normal export entry, which guards drafts.
   await page.getByRole('button', { name: '取消本次地形修改', exact: true }).click()
@@ -263,19 +268,19 @@ test('T2 real pointer and keyboard multi-stroke drafts cancel safely and adopt a
   if (changed.generation?.version !== 2) throw new Error('Expected strict generation2 after terrain editing')
   expect(Object.keys(changed.generation.strokes)).toHaveLength(2)
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
   const undone = await contentState(page)
   expect(undone.generationVersion).toBe(original.generationVersion); expect(undone.props).toEqual(original.props)
   expect(undone.revision).toBe(changed.revision + 1)
   await page.getByRole('button', { name: '重做编辑', exact: true }).click()
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
   const redone = await contentState(page)
   expect(redone.generation).toEqual(changed.generation); expect(redone.revision).toBe(undone.revision + 1)
   const downloadEvent = page.waitForEvent('download')
   await (await projectBackupButton(page)).click()
   const download = await downloadEvent, path = info.outputPath('terrain-editing-multi.sceneweave'); await download.saveAs(path)
   await reloadSaved(page)
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 }); await rendered(page)
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 }); await rendered(page)
   expect((await contentState(page)).hash).toBe(redone.hash)
   const coldContext = await browser.newContext(), coldPage = await coldContext.newPage()
   try {
@@ -353,14 +358,18 @@ test('T2 all four brushes use current geometry, keep unrelated terrain and resou
 test('T2 UI moves and deletes trees then drags the coast while preserving manual and locked content; conflicts never write', async ({ page }, info) => {
   test.setTimeout(420_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await generateIsland(page)
+  // The lightweight island recipe includes managed trees for the move, delete and lock checks.
+  await generateIsland(page, 'lightweight')
   const original = await contentState(page), trees = Object.values(original.props).filter(prop => prop.definitionRef?.id.includes('tree-'))
   expect(trees.length).toBeGreaterThanOrEqual(3)
   const [moved, deleted, locked] = trees
   await chooseEntity(page, moved.id)
   const x = page.getByRole('spinbutton', { name: '物件 X', exact: true }); await x.fill(String((moved.positionMm.x + 10) / 1000)); await x.press('Tab'); await saved(page)
   expect((await contentState(page)).props[moved.id].positionMm.x).toBe(moved.positionMm.x + 10)
-  await chooseEntity(page, deleted.id); await page.getByRole('button', { name: '删除物件', exact: true }).click(); await saved(page)
+  await chooseEntity(page, deleted.id)
+  await page.getByRole('button', { name: '删除物件', exact: true }).click()
+  await expectDirectEdit(page)
+  await saved(page)
   expect((await contentState(page)).props[deleted.id]).toBeUndefined()
   await chooseEntity(page, locked.id); await page.getByRole('button', { name: '更多操作', exact: true }).click()
   await page.getByRole('menuitem', { name: '立即锁定所选', exact: true }).click(); await saved(page)
@@ -409,8 +418,8 @@ test('T2 UI moves and deletes trees then drags the coast while preserving manual
   expect((await contentState(page)).hash).toBe(coastal.hash); await cancelDraft(page)
   await chooseEntity(page, 'terrain-low', '结构')
   await page.getByRole('button', { name: '锁定对象编辑', exact: true }).click()
-  await page.getByLabel('确认完整影响范围', { exact: true }).check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click(); await saved(page)
+  await expectDirectEdit(page)
+  await saved(page)
   const lockedTerrain = await contentState(page)
   await strokeSetup(page, '添陆', 700)
   const p = await contourPoint(page), keyboard = page.getByRole('region', { name: '局部地形编辑', exact: true, includeHidden: true }).locator('details').filter({ has: page.locator('summary').filter({ hasText: /^键盘落笔$/ }) })

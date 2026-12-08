@@ -3,58 +3,30 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { unzipSync } from 'fflate'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { closeWorkspaceDrawers, openOutdoorTask, openSceneObjects, openSceneSettings } from './workspace-navigation-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 const highPoints = '7300,1000\n12500,1000\n12500,9000\n7300,9000'
 const crossingPoints = '4000,5000\n9000,5000'
 const clearPoints = '4000,8000\n9000,8000'
-const toolsFor = (page: Page) => page.getByTestId('workspace-inspector').locator('.outdoor-panel.workspace-tool-parameters')
+const connectionTools = (page: Page) => page.getByTestId('workspace-resources').getByRole('region', { name: '高差连接 / 坡道参数', exact: true })
 const reviewFor = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true }).and(page.locator('.workspace-candidate-review'))
 
-async function closeDrawers(page: Page): Promise<void> {
-  if (await page.getByTestId('workspace-layout').getAttribute('data-narrow') !== 'true') return
-  for (const [id, name] of [['resources', '内容面板'], ['inspector', '当前详情']] as const) {
-    const panel = page.getByTestId(`workspace-${id}`)
-    if (await panel.getAttribute('data-open') === 'true') {
-      await panel.getByRole('button', { name: `关闭${name}`, exact: true }).click()
-      await expect(panel).toHaveAttribute('data-open', 'false')
-    }
-  }
-}
-
-async function openTools(page: Page, task: '地形与高程' | '用途 / 危险区域' | '台阶 / 坡道') {
-  const resources = await openWorkspaceModule(page, '地形')
-  await resources.getByRole('group', { name: '室外任务', exact: true }).getByRole('button', { name: new RegExp(`^${task}`) }).click()
-  await expect(page.getByTestId('workspace-inspector')).toHaveAttribute('data-open', 'true')
-  return toolsFor(page)
-}
-
-async function adopt(page: Page): Promise<void> {
-  const review = reviewFor(page)
-  await expect(review).toBeVisible()
-  await closeDrawers(page)
-  await openKeyboardPanel(page, 'inspector')
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
-  await expect(review).toHaveCount(0)
-}
-
 async function area(page: Page, coordinates: string, elevation: string, priority: string): Promise<void> {
-  const tools = await openTools(page, '地形与高程')
+  const tools = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(tools, /^精确坐标 · 区域轮廓$/)
   await tools.getByLabel('室外坐标', { exact: true }).fill(coordinates)
   await tools.getByLabel('地形高程', { exact: true }).fill(elevation)
   await tools.getByLabel('地形高程', { exact: true }).press('Tab')
   await openDetailsBySummary(tools, /^重叠地形的显示顺序$/)
   await tools.getByLabel('地形覆盖优先级', { exact: true }).fill(priority)
-  await tools.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adopt(page)
+  await tools.getByRole('button', { name: '创建地面', exact: true }).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 }
 
 async function configureConnection(page: Page, floorId: string, highId: string, points = crossingPoints): Promise<void> {
-  const tools = await openTools(page, '台阶 / 坡道')
+  const tools = await openOutdoorTask(page, '台阶 / 坡道')
   await openDetailsBySummary(tools, /^精确坐标 · 连接路线节点$/)
   await tools.getByLabel('室外坐标', { exact: true }).fill(points)
   await tools.getByLabel('连接起点表面', { exact: true }).selectOption(`floor:${floorId}`)
@@ -64,19 +36,18 @@ async function configureConnection(page: Page, floorId: string, highId: string, 
 }
 
 async function cancelDraft(page: Page): Promise<void> {
-  await closeDrawers(page)
+  await closeWorkspaceDrawers(page)
   const cancel = page.getByRole('button', { name: '取消室外草稿', exact: true })
   if (await cancel.isVisible()) await cancel.click()
 }
 
 async function selectOutdoor(page: Page, id: string): Promise<void> {
-  const nav = await openWorkspaceModule(page, '场景')
+  const nav = await openSceneObjects(page, '结构')
   const allLayers = nav.getByRole('button', { name: '显示所有图层的对象', exact: true })
   if (await allLayers.isVisible()) await allLayers.click()
-  await nav.getByRole('group', { name: '场景对象分类', exact: true }).getByRole('button', { name: '结构', exact: true }).click()
   await nav.getByLabel('搜索场景对象', { exact: true }).fill(id)
-  await nav.locator('[data-entity-id]').click()
-  await closeDrawers(page)
+  await nav.locator(`[data-entity-id="${id}"]`).click()
+  await closeWorkspaceDrawers(page)
   await openKeyboardPanel(page, 'inspector')
 }
 
@@ -102,17 +73,18 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
     await createKeyboardProject(page, `连接失败保护 ${size.width}`)
     await area(page, highPoints, '1.2', '1')
     let baseline = await keyboardProjectBackup(page, info.outputPath('high-before.sceneweave'))
-    const [high] = Object.values(baseline.document.terrainAreas)
+    const high = Object.values(baseline.document.terrainAreas).find(area => area.groundElevationMm === 1200)!
     const floorId = high.floorId
     const fail = async (name: string, message: RegExp, inline = false) => {
-      const tools = toolsFor(page)
+      const tools = connectionTools(page)
       const input = await tools.getByLabel('室外坐标', { exact: true }).inputValue()
-      await tools.getByRole('button', { name: '预览室外修改', exact: true }).click()
-      const alert = inline ? tools.getByRole('alert') : page.locator('.asset-notice').filter({ hasText: '室外候选未通过' })
+      await tools.getByRole('button', { name: '添加阶梯', exact: true }).click()
+      const alert = inline ? tools.getByRole('alert') : page.locator('.asset-notice[role="alert"]').filter({ hasText: '室外修改未应用' })
       await expect(alert).toContainText(message)
       await expect(reviewFor(page)).toHaveCount(0)
       await keyboardWorkspaceSaved(page)
       await expect(tools.getByLabel('室外坐标', { exact: true })).toHaveValue(input)
+      if (!inline) await closeWorkspaceDrawers(page)
       await alert.scrollIntoViewIfNeeded()
       await expect(alert).toBeInViewport()
       const visible = await alert.evaluate(node => {
@@ -124,19 +96,19 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
       await page.screenshot({ path: info.outputPath(`${name}.png`) })
       messages.push({ name, ...visible })
       expect((await keyboardProjectBackup(page, info.outputPath(`${name}.sceneweave`))).hashes).toEqual(baseline.hashes)
-      await openKeyboardPanel(page, 'inspector')
+      await openKeyboardPanel(page, 'resources')
       await expect(tools.getByLabel('室外坐标', { exact: true })).toHaveValue(input)
     }
 
     await configureConnection(page, floorId, high.id, '4000,5000\n5000,5000')
-    await toolsFor(page).getByLabel('连接终点表面', { exact: true }).selectOption('')
-    await fail('missing-support', /明确选择支撑表面/, true)
-    await toolsFor(page).getByLabel('连接终点表面', { exact: true }).selectOption(`terrainArea:${high.id}`)
+    await connectionTools(page).getByLabel('连接终点表面', { exact: true }).selectOption('')
+    await fail('missing-support', /^请明确选择支撑表面。$/, true)
+    await connectionTools(page).getByLabel('连接终点表面', { exact: true }).selectOption(`terrainArea:${high.id}`)
     await fail('wrong-endpoint', /连接两端须落在各自的有效支撑面内/)
-    await toolsFor(page).getByLabel('室外坐标', { exact: true }).fill(crossingPoints)
-    await toolsFor(page).getByLabel('室外通路净宽', { exact: true }).fill('0')
-    await toolsFor(page).getByLabel('室外通路净宽', { exact: true }).press('Tab')
-    await fail('zero-width', /通路净宽须大于 0/, true)
+    await connectionTools(page).getByLabel('室外坐标', { exact: true }).fill(crossingPoints)
+    await connectionTools(page).getByLabel('室外通路净宽', { exact: true }).fill('0')
+    await connectionTools(page).getByLabel('室外通路净宽', { exact: true }).press('Tab')
+    await fail('zero-width', /^请将通路净宽设为大于 0 的数值。$/, true)
     await cancelDraft(page)
 
     // A real intermediate support makes this route cross two boundaries.
@@ -147,12 +119,12 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
     await cancelDraft(page)
 
     // This blocker occupies a different route, leaving the upper route clear.
-    const tools = await openTools(page, '用途 / 危险区域')
+    const tools = await openOutdoorTask(page, '用途 / 危险区域')
     await openDetailsBySummary(tools, /^精确坐标 · 区域轮廓$/)
     await tools.getByLabel('室外坐标', { exact: true }).fill('5500,6500\n6500,6500\n6500,7500\n5500,7500')
     await tools.getByLabel('区域阻挡移动', { exact: true }).check()
-    await tools.getByRole('button', { name: '预览室外修改', exact: true }).click()
-    await adopt(page)
+    await tools.getByRole('button', { name: '添加区域', exact: true }).click()
+    await expectDirectEdit(page)
     await keyboardWorkspaceSaved(page)
     baseline = await keyboardProjectBackup(page, info.outputPath('obstacle-before.sceneweave'))
     await configureConnection(page, floorId, high.id, '4000,7000\n9000,7000')
@@ -162,7 +134,7 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
     await selectOutdoor(page, high.id)
     const inspector = page.getByRole('region', { name: '室外对象属性', exact: true })
     await inspector.getByRole('button', { name: '锁定对象编辑', exact: true }).click()
-    await adopt(page)
+    await expectDirectEdit(page)
     await keyboardWorkspaceSaved(page)
     baseline = await keyboardProjectBackup(page, info.outputPath('locked-before.sceneweave'))
     expect(baseline.document.terrainAreas[high.id].editLocked).toBe(true)
@@ -176,17 +148,24 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
     await expect(inspector).toContainText('此对象自身有编辑锁')
     await expect(inspector.getByLabel('对象地形高程', { exact: true })).toBeDisabled()
     await inspector.getByRole('button', { name: '解除对象编辑锁', exact: true }).click()
-    await adopt(page)
+    await expectDirectEdit(page)
     await keyboardWorkspaceSaved(page)
     baseline = await keyboardProjectBackup(page, info.outputPath('unlocked-before.sceneweave'))
     await configureConnection(page, floorId, high.id, clearPoints)
-    await toolsFor(page).getByRole('button', { name: '预览室外修改', exact: true }).click()
-    await expect(reviewFor(page)).toContainText('创建高差连接')
-    await closeDrawers(page)
-    await openKeyboardPanel(page, 'inspector')
-    await reviewFor(page).getByRole('button', { name: '取消室外预览', exact: true }).click()
+    await expect(connectionTools(page).getByRole('button', { name: '添加阶梯', exact: true })).toBeEnabled()
+    await cancelDraft(page)
     await keyboardWorkspaceSaved(page)
     expect((await keyboardProjectBackup(page, info.outputPath('recovered-cancelled.sceneweave'))).hashes).toEqual(baseline.hashes)
+    await configureConnection(page, floorId, high.id, clearPoints)
+    await connectionTools(page).getByRole('button', { name: '添加阶梯', exact: true }).click()
+    await expectDirectEdit(page)
+    await keyboardWorkspaceSaved(page)
+    const recovered = await keyboardProjectBackup(page, info.outputPath('recovered.sceneweave'))
+    expect(Object.values(recovered.document.terrainConnections)).toEqual([expect.objectContaining({
+      floorId, widthMm: 900, kind: 'stairs', from: { surfaceRef: { kind: 'floor', id: floorId }, positionMm: { x: 4000, y: 8000 } },
+      to: { surfaceRef: { kind: 'terrainArea', id: high.id }, positionMm: { x: 9000, y: 8000 } },
+    })])
+    expect(recovered.document.terrainAreas).toEqual(baseline.document.terrainAreas)
     const width = await page.evaluate(() => ({ viewport: innerWidth, document: document.documentElement.scrollWidth }))
     expect(width.document).toBeLessThanOrEqual(width.viewport)
     expect(errors).toEqual([])
@@ -194,36 +173,33 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
   })
 }
 
-test('production connection preview preserves both branches after a real second-tab save', async ({ page, context, browser }, info) => {
+test('production direct connection edit preserves both branches after a real second-tab save', async ({ page, context, browser }, info) => {
   test.setTimeout(180000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '连接候选跨页保护')
   await area(page, highPoints, '1.2', '1')
   const before = await keyboardProjectBackup(page, info.outputPath('conflict-before.sceneweave'))
-  const [high] = Object.values(before.document.terrainAreas)
+  const high = Object.values(before.document.terrainAreas).find(area => area.groundElevationMm === 1200)!
   await configureConnection(page, high.floorId, high.id)
-  await toolsFor(page).getByRole('button', { name: '预览室外修改', exact: true }).click()
-  const review = reviewFor(page)
-  await expect(review).toContainText('创建高差连接')
+  const apply = connectionTools(page).getByRole('button', { name: '添加阶梯', exact: true })
+  await expect(apply).toBeEnabled()
+  await expect(reviewFor(page)).toHaveCount(0)
+  await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-revision', String(before.document.revision))
   await expect(page.getByRole('button', { name: '撤销编辑', exact: true })).toBeDisabled()
-  const tools = toolsFor(page)
-  await expect(tools.getByRole('button', { name: '预览室外修改', exact: true, includeHidden: true })).toBeDisabled()
 
   const other = await context.newPage()
   other.on('pageerror', error => errors.push(error.message))
   await openSavedHome(other, before.document.sceneId)
-  const otherScene = await openWorkspaceModule(other, '场景')
-  await otherScene.getByRole('button', { name: '场景设置', exact: true }).click()
-  const settings = (await openKeyboardPanel(other, 'inspector')).getByRole('region', { name: '场景设置', exact: true }).and(other.locator('.workspace-project-tools'))
+  const settings = await openSceneSettings(other)
   await settings.getByLabel('工程名称', { exact: true }).and(settings.locator('input:enabled')).fill('另一标签页已保存')
   await settings.getByRole('button', { name: '保存名称', exact: true }).and(settings.locator('button:enabled')).click()
   await keyboardWorkspaceSaved(other)
   const external = await keyboardProjectBackup(other, info.outputPath('external-saved.sceneweave'))
   expect(external.document.revision).toBe(before.document.revision + 1)
   expect(Object.keys(external.document.terrainConnections)).toHaveLength(0)
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
+  await apply.click()
+  await expectDirectEdit(page)
   const recovery = page.getByRole('alert', { name: '保存恢复选项', exact: true })
   await expect(recovery).toContainText('保存版本发生冲突')
   await expect(recovery).toContainText('当前编辑仍保留在此页面')
@@ -262,6 +238,6 @@ test('production connection preview preserves both branches after a real second-
   await openSavedHome(page, copied.document.sceneId)
   expect((await keyboardProjectBackup(page, info.outputPath('copy-cold.sceneweave'))).hashes).toEqual(copied.hashes)
   expect(errors).toEqual([])
-  await record(info, { browser: browser.version(), before: { id: before.document.sceneId, revision: before.document.revision }, external: { title: external.document.title, revision: external.document.revision }, retained: { revision: retained.document.revision, connections: Object.keys(retained.document.terrainConnections) }, copy: { id: copied.document.sceneId, revision: copied.document.revision }, errors, boundary: 'same-page edits are guarded; cross-tab CAS preserves separate branches instead of silently rejecting the local preview' })
+  await record(info, { browser: browser.version(), before: { id: before.document.sceneId, revision: before.document.revision }, external: { title: external.document.title, revision: external.document.revision }, retained: { revision: retained.document.revision, connections: Object.keys(retained.document.terrainConnections) }, copy: { id: copied.document.sceneId, revision: copied.document.revision }, errors, boundary: 'same-page edits are guarded; cross-tab CAS preserves separate branches alongside the applied local edit' })
   await other.close()
 })

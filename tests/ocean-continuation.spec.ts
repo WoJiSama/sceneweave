@@ -4,18 +4,13 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openGenerationTask, openSamples, openWorkspaceModule, setGenerationDimensions } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 const delivery = process.env.SCENEWEAVE_OCEAN_DELIVERY_DIR ? join(process.env.SCENEWEAVE_OCEAN_DELIVERY_DIR, 'continuation') : join(process.cwd(), 'work', 'ocean-continuation', 'delivery')
 async function png(page: Page, audience: 'gm' | 'player', path: string) {
   const download = page.waitForEvent('download'); await (await mapExportButton(page, audience)).click()
   await (await download).saveAs(path); await keyboardWorkspaceSaved(page); await page.locator('.workspace-export-menu > summary').click()
   return createHash('sha256').update(await readFile(path)).digest('hex')
-}
-async function adopt(page: Page) {
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  const checkbox = review.getByLabel('确认完整影响范围', { exact: true }); if (await checkbox.count()) await checkbox.check()
-  await review.getByRole('button', { name: /^采用/ }).click(); await expect(review).toHaveCount(0); await keyboardWorkspaceSaved(page)
 }
 async function cold(page: Page, sceneId: string) {
   await page.reload(); await page.getByRole('button', { name: '回到首页', exact: true }).click()
@@ -34,39 +29,58 @@ for (const [kind, name, ocean] of [['coast', '海岸', true], ['island', '岩岛
     await setGenerationDimensions(page, 36, 20)
     if (ocean) await page.getByLabel('生成海洋水面与布景', { exact: true }).check()
     await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
-    const candidate = page.getByLabel('当前地形候选', { exact: true })
+    const preview = page.getByRole('group', { name: '当前画布生成预览', exact: true })
+    const candidate = page.getByRole('article', { name: '当前地形候选', exact: true })
     await Promise.race([
-      candidate.waitFor({ state: 'visible', timeout: 150000 }),
+      preview.waitFor({ state: 'visible', timeout: 150000 }),
       page.locator('.terrain-generation-error:visible').first().waitFor({ state: 'visible', timeout: 150000 }).then(async () => { throw new Error(await page.locator('.terrain-generation-error:visible').first().innerText()) }),
     ])
     if (preserved) {
-      await page.getByRole('button', { name: '取消当前地形候选', exact: true }).click(); await keyboardWorkspaceSaved(page)
+      await preview.getByRole('button', { name: '放弃生成', exact: true }).click()
+      await expect(preview).toHaveCount(0); await keyboardWorkspaceSaved(page)
       expect((await keyboardProjectBackup(page, info.outputPath('cancelled.sceneweave'))).hashes).toEqual(preserved.hashes)
       await openGenerationTask(page, '自然地形')
       await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
-      await expect(candidate).toBeVisible({ timeout: 150000 })
+      await expect(preview).toBeVisible({ timeout: 150000 })
     }
     if (ocean) {
+      await preview.getByRole('button', { name: '候选详情', exact: true }).click()
       const oceanReport = candidate.getByText(/海洋步骤：/)
       await expect(oceanReport).toBeVisible()
       await writeFile(info.outputPath('ocean-report.txt'), await oceanReport.locator('..').innerText())
     }
-    await page.getByRole('button', { name: '采用当前地形方案', exact: true }).click()
-    await expect(candidate).toHaveCount(0, { timeout: 90000 }); await keyboardWorkspaceSaved(page)
+    await preview.getByRole('button', { name: '加入当前画布', exact: true }).click()
+    await expect(preview).toHaveCount(0, { timeout: 90000 }); await keyboardWorkspaceSaved(page)
     const file = info.outputPath(`${kind}.sceneweave`), initial = await keyboardProjectBackup(page, file)
     const water = Object.values(initial.document.terrainAreas).filter(area => area.waterSurface)
     const marine = Object.values(initial.document.props).filter(prop => prop.waterAppearance)
-    if (ocean) { expect(water.length).toBeGreaterThan(0); expect(marine.length).toBeGreaterThan(0) }
-    else expect(water).toEqual([])
+    if (ocean) {
+      expect(water.length).toBeGreaterThan(0)
+      expect(marine.length).toBeGreaterThan(0)
+    } else {
+      expect(marine).toEqual([])
+      if (kind === 'river') {
+        expect(water.length).toBeGreaterThanOrEqual(3)
+        for (const area of water) expect(area).toMatchObject({ waterSurface: { flow: 'mountain-stream-v2' }, blocksMovement: true })
+      } else expect(water).toEqual([])
+    }
     const gm = info.outputPath(`${kind}-gm.png`), player = info.outputPath(`${kind}-player.png`)
     await png(page, 'gm', gm); const playerHash = await png(page, 'player', player)
     if (ocean) {
       const prop = marine[0]; await selectKeyboardProp(page, prop.id)
+      await expect(page.getByRole('group', { name: '地图视口', exact: true })).toHaveAttribute('data-selected-ids', JSON.stringify([prop.id]))
       const rotation = page.getByTestId('workspace-inspector').getByLabel('物件旋转', { exact: true })
-      await rotation.fill(String((prop.rotationDeg + 90) % 360)); await rotation.press('Tab'); await keyboardWorkspaceSaved(page)
+      // A half-turn keeps the generated prop's centered footprint on its water support.
+      const angle = (prop.rotationDeg + 180) % 360
+      await expect(rotation).toHaveValue(String(prop.rotationDeg))
+      await rotation.fill(String(angle))
+      await rotation.press('Enter')
+      await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-revision', String(initial.document.revision + 1), { timeout: 90_000 })
+      await keyboardWorkspaceSaved(page)
       const edited = await keyboardProjectBackup(page, info.outputPath('ocean-edited.sceneweave'))
       expect(edited.document.props[prop.id].waterAppearance).toEqual(prop.waterAppearance)
-      expect(edited.document.props[prop.id].rotationDeg).not.toBe(prop.rotationDeg)
+      expect(edited.document.props[prop.id].supportRef).toEqual(prop.supportRef)
+      expect(edited.document.props[prop.id].rotationDeg).toBe(angle)
       await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
       expect((await keyboardProjectBackup(page, info.outputPath('ocean-undo.sceneweave'))).document.props).toEqual(initial.document.props)
     }
@@ -99,7 +113,8 @@ test('ordinary Floor entrances navigate both ways, edit, undo and cold load with
   const confirmation = page.getByRole('dialog', { name: '确认打开工程', exact: true }); await expect(confirmation).toBeVisible({ timeout: 90000 })
   await confirmation.getByRole('button', { name: '保存并打开副本', exact: true }).click(); await keyboardWorkspaceSaved(page)
   const file = info.outputPath('ship-links.sceneweave'), initial = await keyboardProjectBackup(page, file)
-  await openWorkspaceModule(page, '场景')
+  const scene = await openWorkspaceModule(page, '场景')
+  await openDetailsBySummary(scene, /^更多场景工具/)
   let panel = page.getByLabel('楼层入口关联', { exact: true }); await openDetailsBySummary(panel, /^楼层入口与定位$/)
   await panel.getByRole('button', { name: '前往 船舱 · A梯口', exact: true }).click()
   await expect(page.getByLabel('当前楼层', { exact: true })).toHaveValue('ship-cabin')
@@ -110,7 +125,9 @@ test('ordinary Floor entrances navigate both ways, edit, undo and cold load with
   panel = page.getByLabel('楼层入口关联', { exact: true }); await openDetailsBySummary(panel, /^楼层入口与定位$/)
   await panel.getByLabel('入口名称', { exact: true }).fill('新检修口')
   await panel.getByLabel('入口目标楼层', { exact: true }).selectOption('ship-hold')
-  await panel.getByRole('button', { name: '预览关联楼层入口', exact: true }).click(); await adopt(page)
+  await panel.getByRole('button', { name: '预览关联楼层入口', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const edited = await keyboardProjectBackup(page, info.outputPath('ship-links-edited.sceneweave'))
   expect(edited.document.floors['collection-floor'].links).toHaveLength(2)
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await keyboardWorkspaceSaved(page)
@@ -128,7 +145,8 @@ test('ordinary Floor entrances navigate both ways, edit, undo and cold load with
     await imported.goto('./#home'); await imported.getByTestId('native-project-file').setInputFiles(info.outputPath('ship-links-cold.sceneweave')); await keyboardWorkspaceSaved(imported)
     const parsed = await keyboardProjectBackup(imported, info.outputPath('ship-links-imported.sceneweave'))
     expect(parsed.document.floors).toEqual(edited.document.floors)
-    await openWorkspaceModule(imported, '场景')
+    const importedScene = await openWorkspaceModule(imported, '场景')
+    await openDetailsBySummary(importedScene, /^更多场景工具/)
     const importedLinks = imported.getByLabel('楼层入口关联', { exact: true }); await openDetailsBySummary(importedLinks, /^楼层入口与定位$/)
     await importedLinks.getByRole('button', { name: '前往 船舱 · A梯口', exact: true }).click()
     await expect(imported.getByTestId('floor-entrance-marker')).toBeVisible()

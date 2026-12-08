@@ -9,7 +9,7 @@ import { checkTerrainRoute } from '../src/shared/geometry/terrain-travel'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved,
   openKeyboardPanel, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 const geometry = (document: SceneDocument) => Object.fromEntries(([
   'floors', 'vertices', 'rooms', 'walls', 'openings', 'terrainAreas', 'terrainEdges',
@@ -41,21 +41,27 @@ test('wilderness v2 delivers the door-connected outpost layout and real mountain
   const pack = THEME_PACK_CATALOGS.find(pack => pack.id === 'wilderness')!
   expect(pack.fixedVersion).toBe(2)
   await createKeyboardProject(page, '温带荒野整改交付检查')
-  await openWorkspaceModule(page, '素材')
+  const library = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(library, /^素材专题$/)
   const panel = page.getByRole('region', { name: '主题素材包', exact: true })
-  await panel.locator(':scope > details > summary').click()
+  await openDetailsBySummary(panel, /^主题素材包 · 场景与画风$/)
   await panel.getByLabel('选择主题包', { exact: true }).selectOption('wilderness')
   await panel.getByRole('button', { name: '加载所选主题包', exact: true }).click()
   const { materials, props, prefabs } = pack.counts
   await expect(panel).toContainText(`已加载 ${materials} 材质、${props} 物件、${prefabs} 组合`, { timeout: 90_000 })
-  await expect.poll(() => panel.locator('img').evaluateAll((images, total) => images.length === total
-    && images.every(image => (image as HTMLImageElement).complete && (image as HTMLImageElement).naturalWidth > 0), materials + props + prefabs)).toBe(true)
+  const thumbnails = panel.locator('.theme-pack-items img')
+  await expect(thumbnails).toHaveCount(materials + props + prefabs)
+  for (const thumbnail of await thumbnails.all()) {
+    await thumbnail.scrollIntoViewIfNeeded()
+    await expect.poll(() => thumbnail.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true)
+  }
+  await thumbnails.first().scrollIntoViewIfNeeded()
   await panel.screenshot({ path: info.outputPath('wilderness-v2-palette.png') })
-  await panel.getByText('两份可编辑代表场景', { exact: true }).click()
-  for (const variant of [0, 1]) {
+  await openDetailsBySummary(panel, /^两份可编辑代表场景$/)
+  for (const [variant, scenario] of pack.scenarios.entries()) {
     const prefix = `wilderness-v2-${variant + 1}`, sourcePath = info.outputPath(`${prefix}.sceneweave`)
     const downloading = page.waitForEvent('download')
-    await panel.getByRole('button', { name: /^下载场景 ·/ }).nth(variant).click()
+    await panel.getByRole('button', { name: `下载场景 · ${scenario.name}`, exact: true }).click()
     await (await downloading).saveAs(sourcePath)
     await expect(panel.getByRole('button', { name: '加载所选主题包', exact: true })).toBeEnabled()
     const archive = unzipSync(new Uint8Array(await readFile(sourcePath)))
@@ -123,18 +129,11 @@ test('wilderness v2 delivers the door-connected outpost layout and real mountain
       const inspector = await openKeyboardPanel(target, 'inspector')
       await inspector.getByLabel('物件 X', { exact: true }).fill(String((prop.positionMm.x + 1) / 1000))
       await inspector.getByLabel('物件 X', { exact: true }).press('Enter')
-      if (variant === 0) {
-        // Managed scatter members use the ordinary outdoor dependency preview.
-        const review = target.getByRole('region', { name: '候选审阅', exact: true })
-        await expect(review).toBeVisible()
-        await review.getByLabel('确认完整影响范围', { exact: true }).check()
-        await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
-        await expect(review).toHaveCount(0)
-      }
+      await expectDirectEdit(target)
       await keyboardWorkspaceSaved(target)
       const edited = await keyboardProjectBackup(target, info.outputPath(`${prefix}-edited.sceneweave`))
       expect(edited.document.props[prop.id].positionMm.x).toBe(prop.positionMm.x + 1)
-      expect(edited.document.revision).toBeGreaterThan(cold.document.revision)
+      expect(edited.document.revision).toBe(cold.document.revision + 1)
       expect(keyboardResourceHashes(edited.hashes)).toEqual(keyboardResourceHashes(cold.hashes))
       const expectedProps = structuredClone(cold.document.props)
       expectedProps[prop.id].positionMm.x += 1

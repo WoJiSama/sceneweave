@@ -10,7 +10,7 @@ const width = 96, height = 80
 const rectangle = (x: number, y: number, w: number, h: number) => [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }]
 async function openWork(page: Page, file: string | { name: string; mimeType: string; buffer: Buffer }) {
   await page.goto('/')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '从图片拆件', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   await dialog.getByLabel('打开图片制作工作包', { exact: true }).setInputFiles(file)
   await expect(dialog.getByRole('button', { name: '分析测试椅补底与邻域', exact: true })).toBeEnabled()

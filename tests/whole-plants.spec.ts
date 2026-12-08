@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { unzipSync } from 'fflate'
 import { WHOLE_PLANT_LICENSE, WHOLE_PLANT_SPECS } from '../src/shared/visual/whole-plant-art'
 import { acknowledgeAssetQuality } from './asset-quality-helpers'
-import { keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
 import { openWorkspaceModule } from './workspace-navigation-helpers'
 import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
@@ -15,23 +15,19 @@ const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('he
 test('whole plants adopt through the ordinary catalogue, retain fixed sources, place individually and survive undo and cold read', async ({ page }, info) => {
   test.setTimeout(360_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const creating = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await creating.getByLabel('场景名称', { exact: true }).fill('十二种整株植物 · 摆放示例')
-  await creating.getByLabel('画布宽度', { exact: true }).fill('24')
-  await creating.getByLabel('画布高度', { exact: true }).fill('18')
-  await creating.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(creating).toHaveCount(0); await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, '十二种整株植物 · 摆放示例', { widthMeters: 24, heightMeters: 18 })
   const before = await keyboardProjectBackup(page, info.outputPath('before.sceneweave'))
-  await openWorkspaceModule(page, '素材')
+  const resources = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(resources, /^素材专题$/)
   const panel = page.getByRole('region', { name: '主题素材包', exact: true })
   await openDetailsBySummary(panel, /^主题素材包 · 场景与画风$/)
   await openDetailsBySummary(panel, /^整株植物 · 十二种林地与河岸植物$/)
   await panel.getByRole('button', { name: '预览添加十二种整株植物', exact: true }).click()
-  await expect(page.getByRole('button', { name: '采用组件修改', exact: true })).toBeVisible({ timeout: 90_000 })
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  const adopt = review.getByRole('button', { name: '应用修改', exact: true })
+  await expect(adopt).toBeVisible({ timeout: 90_000 })
   await acknowledgeAssetQuality(page)
-  await page.getByRole('button', { name: '采用组件修改', exact: true }).click()
+  await adopt.click()
   await keyboardWorkspaceSaved(page)
   const added = await keyboardProjectBackup(page, info.outputPath('added.sceneweave'))
   const files = unzipSync(new Uint8Array(await readFile(info.outputPath('added.sceneweave'))))

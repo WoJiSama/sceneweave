@@ -4,8 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { unzipSync } from 'fflate'
 import type { ImageImportRecipe } from '../src/shared/image-import/recipe'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { mapExportButton, openDetailsBySummary, openFileMenu } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 const width = 96, height = 64
@@ -38,8 +37,9 @@ function pixel(image: { width: number; data: Uint8Array }, x: number, y: number)
 test('refuses a legacy redraw, retains its annotations and saves source colors and black wall art', async ({ page }, info) => {
   test.setTimeout(120_000)
   await createKeyboardProject(page, '保真导入前工程')
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  const file = await openFileMenu(page)
+  await openDetailsBySummary(file, /^更多文件操作$/)
+  await file.getByRole('button', { name: '从图片拆件新建', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   await dialog.getByRole('group', { name: '图片导入阶段', exact: true }).getByRole('button', { name: '原图与标定', exact: true }).click()
   await dialog.getByLabel('图片转工程原图', { exact: true }).setInputFiles({ name: 'original.png', mimeType: 'image/png', buffer: fixture() })

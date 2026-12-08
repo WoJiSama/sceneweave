@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs'
 import {writeFile} from 'node:fs/promises'
 import {keyboardProjectBackup,keyboardResourceHashes,keyboardWorkspaceSaved,openKeyboardPanel} from './keyboard-ux-helpers'
 import {closeWorkspaceDrawers,openSceneObjects,openWorkspaceModule,openVisualTask} from './workspace-navigation-helpers'
-import {mapExportButton} from './workspace-ux-helpers'
+import {expectDirectEdit,mapExportButton,openDetailsBySummary} from './workspace-ux-helpers'
 
 type Input={input:string;roomId:string;materialId:string;materialName:string;target:string;outside:string;deleted:string;props:number}
 const cases:Record<string,Input>=process.env.SCENEWEAVE_HISTORY_CASES?JSON.parse(readFileSync(process.env.SCENEWEAVE_HISTORY_CASES,'utf8')):{}
@@ -87,28 +87,23 @@ for(const [key,width] of [['fantasy',1512],['modern',390]] as const)test(`comple
   expect(Object.keys(initial.document.props)).toHaveLength(fixture.props)
   expect(Object.keys(initial.document.rooms)).toHaveLength(5)
 
-  // Catalog use retains the selected room; cancellation cannot change the project.
+  // Applying from the catalog retains the selected room in a single transaction.
   await select(page,fixture.roomId)
-  const useMaterial=async()=>{
-    const library=await openWorkspaceModule(page,'素材与布景')
-    await library.getByLabel('素材来源',{exact:true}).selectOption('project')
-    await library.getByLabel('搜索组件素材',{exact:true}).fill(fixture.materialName)
-    await library.getByRole('button',{name:`应用材质 ${fixture.materialName}`,exact:true}).click()
-    await openKeyboardPanel(page,'inspector')
-    await expect(page.getByRole('region',{name:'候选审阅',exact:true})).toBeVisible()
-  }
-  await useMaterial()
-  await page.getByRole('button',{name:'取消视觉预览',exact:true}).click()
-  expect((await backup('material-cancelled')).hashes).toEqual(initial.hashes)
-  await useMaterial()
-  await page.getByLabel('确认完整影响范围',{exact:true}).check()
-  await page.getByRole('button',{name:'采用视觉修改',exact:true}).click()
+  const library=await openWorkspaceModule(page,'素材与布景')
+  await library.getByLabel('素材来源',{exact:true}).selectOption('project')
+  await library.getByLabel('搜索组件素材',{exact:true}).fill(fixture.materialName)
+  await library.getByRole('button',{name:`应用材质 ${fixture.materialName}`,exact:true}).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const material=await backup('material-applied')
   expect(material.document.rooms[fixture.roomId].floorStyle?.base.materialRef.id).toBe(fixture.materialId)
   expect(material.document.props).toEqual(initial.document.props)
   await undo()
-  expect(content((await backup('material-undone')).document)).toEqual(content(initial.document))
+  const materialUndone=await backup('material-undone')
+  expect(content(materialUndone.document)).toEqual(content(initial.document))
+  expect(materialUndone.identity).toEqual(initial.identity)
+  expect(materialUndone.appearance).toEqual(initial.appearance)
+  expect(keyboardResourceHashes(materialUndone.hashes)).toEqual(keyboardResourceHashes(initial.hashes))
   await redo()
   expect(content((await backup('material-redone')).document)).toEqual(content(material.document))
 
@@ -116,9 +111,8 @@ for(const [key,width] of [['fantasy',1512],['modern',390]] as const)test(`comple
   const visual=await openVisualTask(page,'铺装')
   await expect(visual.getByLabel('视觉铺装对象',{exact:true})).toHaveValue(fixture.roomId)
   await visual.getByLabel('视觉纹理方向 °',{exact:true}).fill('30')
-  await visual.getByRole('button',{name:'预览铺装',exact:true}).click()
-  await page.getByLabel('确认完整影响范围',{exact:true}).check()
-  await page.getByRole('button',{name:'采用视觉修改',exact:true}).click()
+  await visual.getByRole('button',{name:'应用材质',exact:true}).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const floorEdited=await backup('floor-edited')
   expect(floorEdited.document.rooms[fixture.roomId].floorStyle?.base.rotationDeg).toBe(30)
@@ -143,23 +137,23 @@ for(const [key,width] of [['fantasy',1512],['modern',390]] as const)test(`comple
   const layer=Object.values(layerCreated.document.userLayers).find(layer=>layer.name===layerName)!
   expect(layer).toBeTruthy()
   await select(page,fixture.target)
-  const layerPreview=async()=>{
-    navigation=await openWorkspaceModule(page,'场景')
-    await navigation.getByRole('button',{name:'移动所选到图层 · 1',exact:true}).click()
-    await navigation.getByLabel('图层操作目标',{exact:true}).selectOption(layer.id)
-    await navigation.getByRole('button',{name:'预览图层修改',exact:true}).click()
-    await openKeyboardPanel(page,'inspector')
-    await expect(page.getByRole('region',{name:'候选审阅',exact:true})).toBeVisible()
-  }
-  await layerPreview()
-  await page.getByRole('button',{name:'取消图层预览',exact:true}).click()
-  expect((await backup('layer-cancelled')).hashes).toEqual(layerCreated.hashes)
-  await layerPreview()
-  await page.getByRole('button',{name:'采用图层修改',exact:true}).click()
+  navigation=await openWorkspaceModule(page,'场景')
+  await navigation.getByRole('button',{name:'移动所选到图层 · 1',exact:true}).click()
+  await navigation.getByLabel('图层操作目标',{exact:true}).selectOption(layer.id)
+  await navigation.getByRole('button',{name:'预览图层修改',exact:true}).click()
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
   const layered=await backup('layer-moved')
   expect(layered.document.entityLayers[fixture.target]).toBe(layer.id)
   expect(layered.document.props).toEqual(floorEdited.document.props)
+  await undo()
+  const layerUndone=await backup('layer-undone')
+  expect(content(layerUndone.document)).toEqual(content(layerCreated.document))
+  expect(layerUndone.identity).toEqual(layerCreated.identity)
+  expect(layerUndone.appearance).toEqual(layerCreated.appearance)
+  expect(keyboardResourceHashes(layerUndone.hashes)).toEqual(keyboardResourceHashes(layerCreated.hashes))
+  await redo()
+  expect(content((await backup('layer-redone')).document)).toEqual(content(layered.document))
   await select(page,fixture.target)
   await number(page,'物件 X',(initial.document.props[fixture.target].positionMm.x+100)/1000)
   await keyboardWorkspaceSaved(page)
@@ -243,7 +237,8 @@ for(const [key,width] of [['fantasy',1512],['modern',390]] as const)test(`comple
   await expect(panel.getByLabel('保护快照列表',{exact:true}).locator('.history-snapshot-row')).toHaveCount(2)
   await panel.getByLabel('备份携带所选快照',{exact:true}).check()
   await panel.getByRole('button',{name:'全选',exact:true}).click()
-  await expect(panel.getByLabel('历史备份完整范围',{exact:true})).toHaveCount(1)
+  await openDetailsBySummary(panel,/^完整备份范围 · 3 份$/)
+  await expect(panel.getByLabel('历史备份完整范围',{exact:true})).toHaveValue(new RegExp(snapshotName))
   const historyDownload=page.waitForEvent('download',{timeout:60000})
   await panel.getByRole('button',{name:'下载工程与所选历史 · 3 份',exact:true}).click()
   await(await historyDownload).saveAs(info.outputPath('with-history.sceneweave'))

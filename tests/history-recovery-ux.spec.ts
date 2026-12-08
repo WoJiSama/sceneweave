@@ -1,7 +1,7 @@
 // Normal production UI; native API failures do not inject project data.
 import { expect, test, type Page, type TestInfo } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { closeWorkspaceDrawers, openWorkspaceModule } from './workspace-navigation-helpers'
 import {
   createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved,
   openKeyboardPanel, placeKeyboardLamp, selectKeyboardProp,
@@ -54,16 +54,6 @@ async function armFault(page: Page, kind: 'read' | 'protection'): Promise<void> 
   }, { key: faultKey, kind })
 }
 
-async function closeDrawers(page: Page): Promise<void> {
-  if (await page.getByTestId('workspace-layout').getAttribute('data-narrow') !== 'true') return
-  for (const [id, name] of [['resources', '内容面板'], ['inspector', '当前详情']] as const) {
-    const panel = page.getByTestId(`workspace-${id}`)
-    if (await panel.getAttribute('data-open') !== 'true') continue
-    await panel.getByRole('button', { name: `关闭${name}`, exact: true }).click()
-    await expect(panel).toHaveAttribute('data-open', 'false')
-  }
-}
-
 async function openHistory(page: Page) {
   const navigation = await openWorkspaceModule(page, '历史')
   const panel = navigation.getByRole('region', { name: '命名历史', exact: true })
@@ -85,7 +75,7 @@ async function createNamedSnapshot(page: Page, name: string): Promise<void> {
 
 async function inspectProp(page: Page, id: string) {
   await selectKeyboardProp(page, id)
-  await closeDrawers(page)
+  await closeWorkspaceDrawers(page)
   return openKeyboardPanel(page, 'inspector')
 }
 
@@ -128,7 +118,7 @@ async function previewTransformRestore(page: Page, name: string, id: string): Pr
 }
 
 async function backup(page: Page, info: TestInfo, name: string) {
-  await closeDrawers(page)
+  await closeWorkspaceDrawers(page)
   return keyboardProjectBackup(page, info.outputPath(`${name}.sceneweave`))
 }
 
@@ -179,7 +169,7 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
 
     // 1. A failed explicit refresh must retain the actual old list and scope.
     const { history, details } = await selectTransformRestore(page, snapshotName, prop.id)
-    await openWorkspaceModule(page, '历史')
+    await openKeyboardPanel(page, 'resources')
     const beforeRead = await faults(page)
     await armFault(page, 'read')
     await history.getByRole('button', { name: '刷新历史', exact: true }).click()
@@ -193,13 +183,16 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
     await expect(history).toHaveAttribute('aria-busy', 'false')
     await expect(history.getByRole('button', { name: `查看快照 ${snapshotName}`, exact: true })).toBeVisible()
     await expect(history.getByText('暂无命名快照', { exact: true })).toHaveCount(0)
+    await openKeyboardPanel(page, 'inspector')
     await expect(details.getByLabel('搜索历史物件', { exact: true })).toHaveValue('铜色桌灯')
     await expect(details.getByLabel(`恢复物件 ${prop.id}`, { exact: true })).toBeChecked()
     await expect(revision).toHaveAttribute('data-revision', String(tip.document.revision))
     expect((await faults(page)).hits.filter(hit => hit.kind === 'history-read')).toHaveLength(beforeRead.hits.filter(hit => hit.kind === 'history-read').length + 1)
+    await openKeyboardPanel(page, 'resources')
     await history.getByRole('button', { name: '重试读取历史', exact: true }).click()
     await expect(readFailure).toHaveCount(0)
     await expect(history.getByLabel('完整保存版本', { exact: true })).toBeEnabled()
+    await openKeyboardPanel(page, 'inspector')
     await expect(details.getByLabel('搜索历史物件', { exact: true })).toHaveValue('铜色桌灯')
     await expect(details.getByLabel(`恢复物件 ${prop.id}`, { exact: true })).toBeChecked()
     expect((await backup(page, info, 'history-read-recovered')).hashes).toEqual(tip.hashes)
@@ -214,7 +207,7 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
       const undoBefore = await undo.isEnabled()
       await previewTransformRestore(page, snapshotName, prop.id)
       await expect(page.locator('.asset-busy')).toHaveCount(0)
-      await closeDrawers(page)
+      await closeWorkspaceDrawers(page)
       const notice = page.locator('.asset-notice[role="alert"]')
       await expect(notice).toBeVisible()
       await expect(notice).toContainText(kind === 'entity' ? '铜色桌灯' : layerName)
@@ -243,7 +236,7 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
     const undoBefore = await undo.isEnabled()
     await previewTransformRestore(page, snapshotName, prop.id)
     await expect(page.getByRole('status', { name: '局部恢复候选', exact: true })).toBeVisible()
-    await closeDrawers(page)
+    await closeWorkspaceDrawers(page)
     const beforeProtection = await faults(page)
     await armFault(page, 'protection')
     await adoptRestore(page)
@@ -266,7 +259,7 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
     expect(keyboardResourceHashes(restored.hashes)).toEqual(keyboardResourceHashes(current.hashes))
     const historyAfterSuccess = await openHistory(page)
     await expect(historyAfterSuccess.getByLabel('保护快照列表', { exact: true }).locator('.history-snapshot-row')).toHaveCount(1)
-    await closeDrawers(page)
+    await closeWorkspaceDrawers(page)
     await undo.click()
     await expect(revision).toHaveAttribute('data-revision', String(restored.document.revision + 1))
     await keyboardWorkspaceSaved(page)
@@ -278,7 +271,7 @@ for (const size of [{ width: 1512, height: 982 }, { width: 390, height: 844 }]) 
     // A full reload discards the in-memory workspace and uses the normal recent
     // project open. The injected fault state resets; no fault is armed on reload.
     await page.reload()
-    await expect(page.locator('.asset-save')).toHaveText('尚未打开工程')
+    await expect(page.locator('.asset-save')).toHaveText('未打开地图')
     await page.getByRole('button', { name: '回到首页', exact: true }).click()
     await page.getByTestId('workspace-home').locator(`[data-project-key="native:${current.document.sceneId}"]`).getByRole('button', { name: '打开', exact: true }).click()
     await keyboardWorkspaceSaved(page)

@@ -1,5 +1,5 @@
-import { openGenerationTask, openGenerationSettings } from './workspace-navigation-helpers'
-import { projectBackupButton, reloadSaved } from './workspace-ux-helpers'
+import { openGenerationTask, openGenerationSettings, openWorkspaceModule, setGenerationDimensions } from './workspace-navigation-helpers'
+import { openDetailsBySummary, projectBackupButton, reloadSaved } from './workspace-ux-helpers'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -42,7 +42,7 @@ test.afterAll(async () => {
 
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
 }
 
 async function exportPackage(page: Page) {
@@ -78,43 +78,58 @@ test('normal production UI negotiates the v6 selector and saves a current v1 sur
   await page.goto(process.env.SCENEWEAVE_TEST_BASE_URL
     ? new URL('#home', process.env.SCENEWEAVE_TEST_BASE_URL).toString()
     : '/#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill('连续地表生产旅程')
+  await openDetailsBySummary(dialog, /^画布尺寸$/)
   await dialog.getByLabel('画布宽度', { exact: true }).fill('24')
   await dialog.getByLabel('画布高度', { exact: true }).fill('18')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await saved(page)
-  await openGenerationTask(page, '自然地形')
+  await openWorkspaceModule(page, '生成')
   await openGenerationSettings(page)
   await page.getByLabel('程序底图生成位置', { exact: true }).selectOption('server')
   await page.getByLabel('程序底图生成配方', { exact: true }).selectOption('surface-rules')
   await page.getByLabel('程序底图后端地址', { exact: true }).fill(backendUrl)
   await page.getByLabel('程序底图应用访问凭据', { exact: true }).fill(token)
-  await expect(page.getByText('规则地表会保存连续材质覆盖与区域植物簇；生成前校验素材、许可和预算。自动模式至少使用标准容量。', { exact: true })).toBeVisible()
+  await expect(page.getByText(/此配方在自动模式下至少使用标准容量/)).toBeVisible()
+  await expect(page.getByText('采用底图后可继续手工编辑。此配方当前仅支持手工接续。', { exact: true })).toBeVisible()
   const original = await exportPackage(page)
   const originalHash = packageHash(original)
 
   const candidate = page.getByRole('article', { name: '当前地形候选', exact: true })
+  const preview = page.getByRole('group', { name: '当前画布生成预览', exact: true })
+  await openGenerationTask(page, '自然地形')
+  await setGenerationDimensions(page, 24, 18)
   await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
-  await expect(candidate).toBeVisible({ timeout: 240_000 })
+  await preview.getByRole('button', { name: '候选详情', exact: true }).click({ timeout: 240_000 })
+  await expect(candidate).toBeVisible()
   await expect(candidate.getByRole('button', { name: '采用当前地形方案', exact: true })).toBeEnabled({ timeout: 90_000 })
-  await expect(page.locator('.asset-structure-preview')).toContainText('此规则候选当前仅可直接采用')
-  await expect(page.getByRole('button', { name: '继续用 AI 修改底图', exact: true })).toHaveCount(0)
-  await candidate.getByRole('button', { name: '取消当前地形候选', exact: true }).click()
-  await expect(candidate).toBeHidden()
+  await expect(page.getByTestId('workspace-inspector').getByRole('status').filter({ hasText: '自然地形候选 · 主工程尚未改变' })).toContainText('此规则候选当前仅可直接采用')
+  await expect(page.getByRole('button', { name: '继续用 AI 修改底图', exact: true, includeHidden: true })).toHaveCount(0)
+  await preview.getByRole('button', { name: '放弃生成', exact: true }).click()
+  await expect(preview).toHaveCount(0)
+  await expect(candidate).toHaveCount(0)
   expect(packageHash(await exportPackage(page))).toBe(originalHash)
 
+  await openGenerationTask(page, '自然地形')
+  await setGenerationDimensions(page, 24, 18)
   await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
-  await expect(candidate).toBeVisible({ timeout: 240_000 })
-  await expect(page.locator('.asset-structure-preview')).toContainText('此规则候选当前仅可直接采用')
-  await candidate.getByRole('button', { name: '采用当前地形方案', exact: true }).click()
-  await expect(candidate).toBeHidden({ timeout: 90_000 })
+  await preview.getByRole('button', { name: '候选详情', exact: true }).click({ timeout: 240_000 })
+  await expect(candidate).toBeVisible()
+  await expect(page.getByTestId('workspace-inspector').getByRole('status').filter({ hasText: '自然地形候选 · 主工程尚未改变' })).toContainText('此规则候选当前仅可直接采用')
+  await preview.getByRole('button', { name: '加入当前画布', exact: true }).click()
+  await expect(preview).toHaveCount(0, { timeout: 90_000 })
+  await expect(candidate).toHaveCount(0)
   await saved(page)
 
   const adopted = await exportPackage(page), adoptedHash = packageHash(adopted), state = packageScene(adopted)
   expect(state.manifest.schemaVersion).toBe(1)
   expect(state.scene.schemaVersion).toBe(1)
+  const baseline = packageScene(original).scene
+  expect(state.scene.sceneId).toBe(baseline.sceneId)
+  expect(state.scene.revision).toBe(baseline.revision + 1)
+  for (const [id, area] of Object.entries(baseline.terrainAreas)) expect(state.scene.terrainAreas[id]).toEqual(area)
   expect(Object.keys(state.scene.surfaceRules ?? {}).length).toBeGreaterThan(0)
   await expect(page.getByRole('button', { name: '继续用 AI 修改底图', exact: true })).toHaveCount(0)
 

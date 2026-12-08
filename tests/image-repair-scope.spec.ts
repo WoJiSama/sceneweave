@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { writeImageWorkPackage, readImageWorkPackage, type ImageWorkState } from '../src/shared/image-import/workflow'
 import { sha256Bytes } from '../src/shared/project/binary'
 import { createKeyboardProject, keyboardWorkspaceSaved, keyboardProjectBackup, selectKeyboardProp, openKeyboardPanel, keyboardResourceHashes } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary, openFileMenu } from './workspace-ux-helpers'
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 const width = 96, height = 80
 const rect = (x: number, y: number, w: number, h: number) => [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }]
@@ -34,9 +34,13 @@ test('independent repair scopes resume unfinished points, preserve selection and
     rights: { attribution: 'Original synthetic test', licenseText: 'CC0 synthetic pixels', canEmbed: true }, notes: '', nextAction: '圈移除和保护范围', scaleStatus: 'provisional', journal: [], reviews: [] }
   const pack = await writeImageWorkPackage(state, bytes, bytes)
   await createKeyboardProject(page, '保留旧工程')
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
-  let dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
+  const openTool = async () => {
+    const menu = await openFileMenu(page)
+    await openDetailsBySummary(menu, /^更多文件操作$/)
+    await menu.getByRole('button', { name: '从图片拆件新建', exact: true }).click()
+    return page.getByRole('dialog', { name: '图片导入工作台', exact: true })
+  }
+  const dialog = await openTool()
   await dialog.getByLabel('打开图片制作工作包', { exact: true }).setInputFiles({ name: 'wood.sceneweave-image-work', mimeType: 'application/octet-stream', buffer: Buffer.from(pack) })
   await dialog.getByRole('button', { name: '画移除范围', exact: true }).click()
   await clickPoint(dialog, 52, 20); await clickPoint(dialog, 68, 20)
@@ -45,8 +49,7 @@ test('independent repair scopes resume unfinished points, preserve selection and
   expect(incomplete.state.active?.removalMask).toBeUndefined()
   await expect(dialog.getByRole('status').filter({ hasText: '制作进度已保存' })).toBeVisible({ timeout: 20000 })
   await page.reload()
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
-  dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
+  await openTool()
   await dialog.getByRole('button', { name: '继续上次拆分', exact: true }).click()
   await dialog.getByRole('button', { name: '画移除范围', exact: true }).click()
   await clickPoint(dialog, 68, 40); await clickPoint(dialog, 52, 40)
@@ -91,7 +94,7 @@ test('independent repair scopes resume unfinished points, preserve selection and
   const context = await browser.newContext()
   try {
     const fresh = await context.newPage(); await fresh.goto('/')
-    await fresh.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+    await fresh.getByTestId('workspace-home').getByRole('button', { name: '从图片拆件', exact: true }).click()
     const restored = fresh.getByRole('dialog', { name: '图片导入工作台', exact: true })
     await restored.getByLabel('打开图片制作工作包', { exact: true }).setInputFiles(info.outputPath('scopes.sceneweave-image-work'))
     const back = await exportWork(restored, info.outputPath('cold-work.sceneweave-image-work'))

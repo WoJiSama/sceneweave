@@ -6,15 +6,12 @@ import type { Projection } from '../src/shared/projection/types.js'
 import type { Prop } from '../src/shared/model/scene.js'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openSamples, openSceneObjects, openOutdoorTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 const sampleName = '潮影航路 · 海洋成图'
-async function adopt(page: Page) {
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  const confirmation = review.getByLabel('确认完整影响范围', { exact: true })
-  if (await confirmation.count()) await confirmation.check()
-  await review.getByRole('button', { name: /^采用/ }).click()
-  await expect(review).toHaveCount(0); await keyboardWorkspaceSaved(page)
+async function applied(page: Page) {
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
 }
 async function exportMap(page: Page, audience: 'gm' | 'player', file: string) {
   const downloading = page.waitForEvent('download'); await (await mapExportButton(page, audience)).click()
@@ -128,7 +125,7 @@ test('normal ocean sample edits survive cancel, undo, redo, cold load and fresh 
   const waterProp = page.getByLabel('物件浸水效果', { exact: true })
   await openDetailsBySummary(waterProp, /^水面与水下表现$/)
   await waterProp.getByLabel('视觉深度', { exact: true }).fill('0.8')
-  await waterProp.getByRole('button', { name: '预览浸水效果', exact: true }).click(); await adopt(page)
+  await waterProp.getByRole('button', { name: '预览浸水效果', exact: true }).click(); await applied(page)
   const edited = await keyboardProjectBackup(page, info.outputPath('ocean-edited.sceneweave'))
   expect(edited.document.props['ocean-kraken'].waterAppearance).toEqual({ mode: 'partial', depth: .8, submergedFraction: .5 })
   expect(edited.document.props['ocean-kraken'].positionMm).toEqual(initial.document.props['ocean-kraken'].positionMm)
@@ -145,15 +142,14 @@ test('normal ocean sample edits survive cancel, undo, redo, cold load and fresh 
   const waterSurface = page.getByLabel('水面外观', { exact: true })
   await openDetailsBySummary(waterSurface, /^水面与静态浪纹/)
   await waterSurface.getByLabel('水体清澈度', { exact: true }).fill('0.3')
-  await waterSurface.getByRole('button', { name: '预览水面外观', exact: true }).click()
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await review.getByRole('button', { name: '取消视觉预览', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  await page.getByRole('button', { name: '取消室外属性草稿', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
   const cancelled = await keyboardProjectBackup(page, info.outputPath('ocean-cancel.sceneweave'))
   expect(cancelled.document).toEqual(redone.document)
   await openDetailsBySummary(waterSurface, /^水面与静态浪纹/)
   await waterSurface.getByLabel('水体清澈度', { exact: true }).fill('0.6')
   await waterSurface.getByLabel('浪纹强度', { exact: true }).fill('0.6')
-  await waterSurface.getByRole('button', { name: '预览水面外观', exact: true }).click(); await adopt(page)
+  await waterSurface.getByRole('button', { name: '预览水面外观', exact: true }).click(); await applied(page)
   const waterEdited = await keyboardProjectBackup(page, info.outputPath('ocean-water-edited.sceneweave'))
   expect(waterEdited.document.terrainAreas['ocean-open-water'].waterSurface).toMatchObject({ clarity: .6, waveStrength: .6 })
   expect(waterEdited.document.props).toEqual(edited.document.props)
@@ -186,19 +182,27 @@ test('blank scene creates water then places a catalog fish on an explicitly sele
   await createKeyboardProject(page, '手工海洋成图')
   const terrain = await openOutdoorTask(page)
   await openDetailsBySummary(terrain, /^海面与浪纹$/)
-  await terrain.getByRole('button', { name: '预览铺设海面', exact: true }).click(); await adopt(page)
+  await terrain.getByRole('button', { name: '添加水域', exact: true }).click(); await applied(page)
   const sea = await keyboardProjectBackup(page, info.outputPath('new-water.sceneweave'))
-  const supportId = Object.keys(sea.document.terrainAreas)[0]
-  expect(sea.document.terrainAreas[supportId].waterSurface).toBeTruthy()
-  await openWorkspaceModule(page, '素材')
+  const waterAreas = Object.values(sea.document.terrainAreas).filter(area => area.waterSurface)
+  expect(waterAreas).toHaveLength(1)
+  const supportId = waterAreas[0].id
+  const resources = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(resources, /^素材专题$/)
   const collection = page.getByRole('region', { name: '全场景素材系列', exact: true })
   await openDetailsBySummary(collection, /^全场景素材 ·/)
   await collection.getByLabel('全场景用途大类', { exact: true }).selectOption('nature')
   await collection.getByLabel('全场景物件类别', { exact: true }).selectOption('marine-life')
   await collection.getByRole('button', { name: '加载所选物件类别', exact: true }).click()
   await collection.getByLabel('选择素材 银鳞鱼群', { exact: true }).check({ timeout: 60000 })
-  await collection.getByRole('button', { name: '预览添加所选1件素材', exact: true }).click(); await adopt(page)
+  await collection.getByRole('button', { name: '预览添加所选1件素材', exact: true }).click()
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  await expect(review).toContainText('采用素材库 · 1 项素材')
+  await review.getByRole('button', { name: '应用修改', exact: true }).click()
+  await expect(review).toHaveCount(0)
+  await keyboardWorkspaceSaved(page)
   const library = page.getByRole('region', { name: '组件素材库', exact: true })
+  await library.getByLabel('素材来源', { exact: true }).selectOption('project')
   await library.getByLabel('搜索组件素材', { exact: true }).fill('银鳞鱼群')
   await library.getByRole('button', { name: '放置组件 银鳞鱼群', exact: true }).click()
   await page.getByLabel('放置表面', { exact: true }).selectOption(`terrainArea:${supportId}`)
@@ -210,6 +214,6 @@ test('blank scene creates water then places a catalog fish on an explicitly sele
   await selectKeyboardProp(page, fish.id)
   const waterProp = page.getByLabel('物件浸水效果', { exact: true }); await openDetailsBySummary(waterProp, /^水面与水下表现$/)
   await waterProp.getByLabel('浸水方式', { exact: true }).selectOption('submerged')
-  await waterProp.getByRole('button', { name: '预览浸水效果', exact: true }).click(); await adopt(page)
+  await waterProp.getByRole('button', { name: '预览浸水效果', exact: true }).click(); await applied(page)
   expect((await keyboardProjectBackup(page, info.outputPath('submerged-fish.sceneweave'))).document.props[fish.id].waterAppearance).toMatchObject({ mode: 'submerged' })
 })

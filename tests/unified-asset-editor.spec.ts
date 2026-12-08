@@ -4,6 +4,7 @@ import { imageEditCapabilities } from '../src/shared/asset-refinement/model-prot
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
 import { openWorkspaceModule } from './workspace-navigation-helpers'
 import { acknowledgeAssetQuality } from './asset-quality-helpers'
+import { openDetailsBySummary, openFileMenu } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 const sourceWidth = 400, sourceHeight = 240
@@ -191,7 +192,7 @@ test('a custom image stays flat by default and safely falls back to flat after a
   await form.getByLabel('素材完整许可', { exact: true }).fill('原图作者允许嵌入 Sceneweave 工程及素材备份。')
   await form.getByLabel('确认素材可嵌入工程', { exact: true }).check()
   await form.getByRole('button', { name: '预览素材导入', exact: true }).click()
-  const adopt = page.getByRole('button', { name: '采用组件修改', exact: true })
+  const adopt = page.getByRole('region', { name: '候选审阅', exact: true }).getByRole('button', { name: '应用修改', exact: true })
   await expect(adopt).toBeVisible({ timeout: 30_000 })
   await expect(page.getByRole('region', { name: '素材质量初筛', exact: true })).toBeVisible()
   await acknowledgeAssetQuality(page)
@@ -343,8 +344,12 @@ test('image workbench issues and totals locate their controls while stage change
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '统一图片导入工作台旅程')
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  const openImport = async () => {
+    const file = await openFileMenu(page)
+    await openDetailsBySummary(file, /^更多文件操作$/)
+    await file.getByRole('button', { name: '从图片拆件新建', exact: true }).click()
+  }
+  await openImport()
   const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   const stages = dialog.getByRole('group', { name: '图片导入阶段', exact: true })
   const issues = dialog.getByRole('region', { name: '导入待处理问题', exact: true })
@@ -353,11 +358,14 @@ test('image workbench issues and totals locate their controls while stage change
   await dialog.getByLabel('图片转工程原图', { exact: true }).setInputFiles({ name: 'unified-editor-original.png', mimeType: 'image/png', buffer: sourcePng() })
   await expect(overview).toContainText('400 × 240')
   await expect(overview).toContainText('0 层')
-  await expect(overview).toContainText('房间 0 点 · 标尺 0/2')
-  await issues.getByRole('button', { name: /标注房间内边界/ }).click()
+  await expect(overview).toContainText('保留底图 · 标尺 0/2')
+  const outline = rectangle(20, 20, 360, 200)
+  await mark(dialog, '房间轮廓', outline.slice(0, 1))
+  await stages.getByRole('button', { name: '原图与标定', exact: true }).click()
+  await issues.getByRole('button', { name: /补齐或清除房间轮廓/ }).click()
   await expect(stages.getByRole('button', { name: '结构与比例', exact: true })).toHaveAttribute('aria-pressed', 'true')
   await expect(dialog.getByRole('button', { name: '编辑房间轮廓', exact: true })).toBeFocused()
-  await mark(dialog, '房间轮廓', rectangle(20, 20, 360, 200))
+  await mark(dialog, '房间轮廓', outline.slice(1))
   await issues.getByRole('button', { name: /完成两点标尺与实际距离/ }).click()
   await expect(dialog.getByLabel('两点间实际距离（毫米）', { exact: true })).toBeFocused()
   await mark(dialog, '比例尺', [{ x: 40, y: 30 }, { x: 140, y: 30 }])
@@ -412,8 +420,8 @@ test('image workbench issues and totals locate their controls while stage change
   await dialog.screenshot({ path: info.outputPath('unified-image-workbench.png') })
   await dialog.getByRole('button', { name: '关闭图片拆解', exact: true }).click()
   await expect(dialog).not.toBeVisible()
-  await expect(page.locator('.asset-save')).toContainText('图片草稿未采用')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  await expect(page.locator('.asset-save')).toContainText('图片草稿')
+  await openImport()
   await expect(dialog).toBeVisible()
   await stages.getByRole('button', { name: '物件与补底', exact: true }).click()
   await expect(dialog.getByLabel('物件名称', { exact: true })).toHaveValue('未采用花盆')

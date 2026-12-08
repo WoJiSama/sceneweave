@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
-import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
 import { closeWorkspaceDrawers, openSceneObjects, openSamples, openVisualTask } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton } from './workspace-ux-helpers'
 
 const content = (scene: object) => {
   const { revision: _revision, updatedAt: _updatedAt, ...rest } = scene as Record<string, unknown>
@@ -12,17 +12,15 @@ async function select(page: Page, id: string, category: Parameters<typeof openSc
   const panel = await openSceneObjects(page, category)
   await panel.getByLabel('搜索场景对象', { exact: true }).fill(id)
   await panel.locator(`[data-entity-id="${id}"]`).click()
+  await openKeyboardPanel(page, 'inspector')
 }
 async function number(page: Page, label: string, value: string) {
   const field = page.getByLabel(label, { exact: true })
   await field.fill(value)
   await field.press('Tab')
 }
-async function adopt(page: Page, kind: 'component' | 'structure' | 'visual' = 'component') {
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(review).toBeVisible()
-  if (kind !== 'component') await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: { component: '采用组件修改', structure: '采用结构修改', visual: '采用视觉修改' }[kind], exact: true }).click()
+async function savedDirectEdit(page: Page) {
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 }
 async function undo(page: Page) {
@@ -65,41 +63,39 @@ test('VIS01 current production UI preserves angled openings, editable surfaces a
   expect(Object.keys(scene.prefabInstances['terrace-group'].members)).toHaveLength(3)
   for (const audience of ['gm', 'player'] as const) await picture(page, info.outputPath(`initial-${audience}-4096.png`), audience)
 
-  // The candidate cannot commit either geometry or attached-window changes on cancellation.
+  // A single undo reverses the vertex move and preserves the attached window.
   await select(page, 'study-v1', '顶点与边缘')
   await number(page, '建筑顶点 X', '7.8')
   await page.getByRole('button', { name: '预览顶点修改', exact: true }).click()
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(review).toBeVisible()
-  await review.getByRole('button', { name: '取消结构预览', exact: true }).click()
-  expect((await backup('vertex-cancelled')).hashes).toEqual(initial.hashes)
-  await number(page, '建筑顶点 X', '7.8')
-  await page.getByRole('button', { name: '预览顶点修改', exact: true }).click()
-  await adopt(page, 'structure')
+  await savedDirectEdit(page)
   const reshaped = await backup('vertex-adopted')
   expect(reshaped.document.vertices['study-v1'].xMm).toBe(7800)
   expect(reshaped.document.openings).toEqual(scene.openings)
   await page.screenshot({ path: info.outputPath('angled-wall-edited.png') })
   await undo(page)
-  expect(content((await backup('vertex-undo')).document)).toEqual(content(scene))
+  const vertexUndone = await backup('vertex-undo')
+  expect(content(vertexUndone.document)).toEqual(content(scene))
+  expect(vertexUndone.appearance).toEqual(initial.appearance)
+  expect(keyboardResourceHashes(vertexUndone.hashes)).toEqual(keyboardResourceHashes(initial.hashes))
 
   await select(page, 'study-w1', '结构')
   await page.getByRole('button', { name: '反转方向', exact: true }).click()
-  await adopt(page, 'structure')
+  await savedDirectEdit(page)
   const reversed = await backup('reversed-wall')
   expect(reversed.document.walls['study-w1'].startVertexId).toBe(scene.walls['study-w1'].endVertexId)
   expect(reversed.document.openings).toEqual(scene.openings)
   await undo(page)
+  await select(page, 'study-w1', '结构')
   await number(page, '编辑墙厚', '25')
   await page.getByRole('button', { name: '预览墙厚修改', exact: true }).click()
-  await adopt(page, 'structure')
+  await savedDirectEdit(page)
   const thickened = await backup('wall-thickened')
   expect(thickened.document.walls['study-w1'].thicknessMm).toBe(250)
   expect(thickened.document.openings).toEqual(scene.openings)
   await undo(page)
   await select(page, 'terrace-v1', '顶点与边缘')
   await number(page, '轮廓点 X', '13200')
-  await adopt(page)
+  await savedDirectEdit(page)
   const terrace = await backup('terrace-edited')
   expect(terrace.document.terrainAreas['terrace-area'].boundaryMm[1].positionMm.x).toBe(13200)
   expect(terrace.document.props).toEqual(scene.props)
@@ -109,8 +105,8 @@ test('VIS01 current production UI preserves angled openings, editable surfaces a
   await page.getByLabel('视觉铺装对象', { exact: true }).selectOption('study-room')
   await page.getByLabel('视觉铺装底材', { exact: true }).selectOption('b2-m-02')
   await page.getByLabel('视觉纹理方向 °', { exact: true }).fill('90')
-  await page.getByRole('button', { name: '预览铺装', exact: true }).click()
-  await adopt(page, 'visual')
+  await page.getByRole('button', { name: '应用材质', exact: true }).click()
+  await savedDirectEdit(page)
   const surface = await backup('surface-edited')
   expect(surface.document.rooms['study-room'].floorStyle?.base).toMatchObject({ materialRef: { id: 'b2-m-02', version: 1 }, rotationDeg: 90, tileSizeMm: { width: 2000, height: 2000 } })
   expect(surface.document.openings).toEqual(scene.openings)
@@ -132,6 +128,7 @@ test('VIS01 current production UI preserves angled openings, editable surfaces a
   for (const member of Object.values(scene.prefabInstances['study-group'].members)) expect(rotated.document.props[member.propId!].rotationDeg).toBe(15)
   await undo(page)
   expect(content((await backup('group-rotation-undo')).document)).toEqual(content(moved.document))
+  await select(page, 'study-group', '组合')
   await page.getByRole('button', { name: '拆开组合', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   const unpacked = await backup('group-unpacked')
@@ -150,7 +147,7 @@ test('VIS01 current production UI preserves angled openings, editable surfaces a
   await select(page, 'study-chair', '物件与装饰')
   await page.getByLabel('物件外观变体', { exact: true }).selectOption('b2-p-03')
   await page.getByRole('button', { name: '预览外观替换', exact: true }).click()
-  await adopt(page)
+  await savedDirectEdit(page)
   const final = await backup('final'), chair = final.document.props['study-chair'], oldChair = book.document.props['study-chair']
   for (const key of ['positionMm', 'rotationDeg', 'footprintMm', 'footprintOffsetMm', 'visualBoundsMm', 'blocksMovement', 'blocksSight', 'supportRef', 'visibility'] as const) expect(chair[key]).toEqual(oldChair[key])
   expect(chair.appearance).not.toEqual(oldChair.appearance)

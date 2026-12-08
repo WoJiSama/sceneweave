@@ -1,8 +1,10 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test'
 import { readFile, writeFile } from 'node:fs/promises'
-import { keyboardProjectBackup, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openSamples, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+
+test.describe.configure({ mode: 'parallel' })
 
 const roles = { bed: '床', storage: '储物柜', table: '桌子', seat: '座椅', work: '工作台', hearth: '炉台', shelf: '搁架' }
 const briefs = [
@@ -13,14 +15,13 @@ const briefs = [
 async function adopt(page: Page) {
   const review = page.getByRole('region', { name: '候选审阅', exact: true })
   await expect(review).toBeVisible({ timeout: 90000 })
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用结构修改', exact: true }).click()
+  await review.getByRole('button', { name: '应用修改', exact: true }).click()
   await keyboardWorkspaceSaved(page)
 }
 async function outputs(page: Page, info: TestInfo, prefix: string) {
   const results: Record<string, unknown> = {}
   for (const audience of ['gm', 'player'] as const) {
-    const pending = page.waitForEvent('download'); await (await mapExportButton(page, audience)).click()
+    const pending = page.waitForEvent('download'); await (await mapExportButton(page, audience, 1024)).click()
     const path = info.outputPath(`${prefix}-${audience}.png`); await (await pending).saveAs(path)
     await keyboardWorkspaceSaved(page); await page.locator('.workspace-export-menu > summary').click()
     results[audience] = await page.evaluate(async bytes => {
@@ -35,16 +36,13 @@ async function outputs(page: Page, info: TestInfo, prefix: string) {
 for (const brief of briefs) test(`${brief.id}: ordinary styled multi-room furnishing, review, cancel, undo, cold read and outputs`, async ({ page }, info) => {
   test.setTimeout(420000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home'); await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const newScene = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await newScene.getByLabel('场景名称', { exact: true }).fill(`${brief.id}独立建筑布置`)
-  await newScene.getByRole('button', { name: '创建空白场景', exact: true }).click(); await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, `${brief.id}独立建筑布置`)
   await openSamples(page); await page.getByRole('button', { name: brief.name, exact: true }).click()
   const open = page.getByRole('dialog', { name: '确认打开工程', exact: true }); await expect(open).toBeVisible({ timeout: 90000 })
   await open.getByRole('button', { name: '保存并打开副本', exact: true }).click(); await keyboardWorkspaceSaved(page)
   const before = await keyboardProjectBackup(page, info.outputPath(`${brief.id}-empty-building.sceneweave`))
   expect(Object.keys(before.document.rooms)).toHaveLength(brief.rooms.length); expect(Object.keys(before.document.props)).toHaveLength(0)
-  await openWorkspaceModule(page, '素材与布景')
+  await openDetailsBySummary(await openWorkspaceModule(page, '素材与布景'), /^布景与模板$/)
   const panel = page.getByRole('region', { name: '按用途布置现有房间', exact: true }), queue = panel.getByRole('region', { name: '本次建筑布置', exact: true })
   const review = page.getByRole('region', { name: '候选审阅', exact: true })
   for (const [index, counts] of brief.rooms.entries()) {
@@ -97,7 +95,7 @@ for (const brief of briefs) test(`${brief.id}: ordinary styled multi-room furnis
   expect(cold.document.rooms).toEqual(adopted.document.rooms); expect(cold.document.props).toEqual(adopted.document.props)
   const coldImages = await outputs(page, info, `${brief.id}-cold`); expect(coldImages).toEqual(images)
   if (brief.id === 'house') {
-    await openWorkspaceModule(page, '素材与布景')
+    await openDetailsBySummary(await openWorkspaceModule(page, '素材与布景'), /^布景与模板$/)
     await panel.getByLabel('用途布置目标房间', { exact: true }).selectOption('styled-house-room-1')
     await panel.getByLabel('用途布置家具来源', { exact: true }).selectOption('collection')
     await panel.getByLabel('用途布置年代', { exact: true }).selectOption('fantasy')
@@ -112,7 +110,9 @@ for (const brief of briefs) test(`${brief.id}: ordinary styled multi-room furnis
   const prop = Object.values(adopted.document.props)[0]
   await selectKeyboardProp(page, prop.id)
   const rotation = (prop.rotationDeg + 180) % 360, input = page.getByLabel('物件旋转', { exact: true })
-  await input.fill(String(rotation)); await input.press('Tab'); await keyboardWorkspaceSaved(page)
+  await input.fill(String(rotation)); await input.press('Tab')
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   await expect(input).toHaveValue(String(rotation))
   const edited = await keyboardProjectBackup(page, info.outputPath(`${brief.id}-continued.sceneweave`))
   expect(edited.document.props[prop.id].rotationDeg).toBe(rotation)

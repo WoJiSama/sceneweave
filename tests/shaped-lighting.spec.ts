@@ -7,18 +7,10 @@ import type { HomeShowcaseKind } from '../src/platform/browser/content/home-show
 import { importSampleFile } from './home-showcase-helpers'
 import { clickKeyboardWorldPoint, createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openSceneObjects, openVisualTask } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
 
-async function adopt(page: Page, kind: '视觉' | '结构' | '组件' = '视觉') {
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(review).toBeVisible({ timeout: 30_000 })
-  const button = review.getByRole('button', { name: `采用${kind}修改`, exact: true })
-  if (kind !== '组件') {
-    await expect(button).toBeDisabled()
-    await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  }
-  await button.click()
-  await expect(review).toHaveCount(0)
+async function savedDirectEdit(page: Page) {
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 }
 
@@ -71,24 +63,25 @@ test('canvas aiming, editable independent line, privacy, undo and saved PNG outp
   await form.getByLabel('灯光可见性', { exact: true }).selectOption('gm')
   await form.getByLabel('视觉灯光强度', { exact: true }).fill('1.4')
   await form.getByRole('button', { name: '预览灯光', exact: true }).click()
-  await adopt(page)
+  await savedDirectEdit(page)
   const lit = await save(page, info, 'spot')
   const spot = Object.values(visualBase(lit.document)!.lights)[0]
   expect(spot.shape).toMatchObject({ kind: 'spot', directionDeg: 0 })
   expect(spot.visibility).toBe('gm')
   expect(spot.positionMm.x).toBeCloseTo(4000, -2)
+  await form.getByLabel('灯光', { exact: true }).selectOption('')
   await form.getByLabel('灯光类型', { exact: true }).selectOption('line')
   await form.getByRole('button', { name: '在画布画线', exact: true }).click()
   await clickKeyboardWorldPoint(page, { x: 4200, y: 7000 }, bounds)
   await clickKeyboardWorldPoint(page, { x: 7900, y: 7100 }, bounds)
   await form.getByRole('button', { name: '预览灯光', exact: true }).click()
-  await adopt(page)
+  await savedDirectEdit(page)
   const both = await save(page, info, 'spot-and-line')
   const line = Object.values(visualBase(both.document)!.lights).find(light => light.shape?.kind === 'line')!
   expect(line.shape).toMatchObject({ kind: 'line', source: { kind: 'segment' } })
   await form.getByLabel('灯光', { exact: true }).selectOption(line.id)
   await form.getByRole('button', { name: '移除灯光', exact: true }).click()
-  await adopt(page)
+  await savedDirectEdit(page)
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   await reloadSaved(page)
@@ -116,14 +109,14 @@ test('tavern window stays linked when the actual opening is widened in the build
   await expect(form.getByLabel('发光窗户', { exact: true })).toHaveValue(id)
   await form.getByLabel('视觉光边柔度', { exact: true }).fill('0.6')
   await form.getByRole('button', { name: '预览灯光', exact: true }).click()
-  await adopt(page)
+  await savedDirectEdit(page)
   const objects = await openSceneObjects(page, '结构')
   await objects.getByLabel('搜索场景对象', { exact: true }).fill(id)
   await objects.locator(`[data-entity-id="${id}"]`).click()
   const width = page.getByLabel('开口净宽', { exact: true })
   await width.fill('2.4'); await width.press('Tab')
   await page.getByRole('button', { name: '预览门窗修改', exact: true }).click()
-  await adopt(page, '结构')
+  await savedDirectEdit(page)
   const wider = await save(page, info, 'window-wider')
   expect(wider.document.openings[id].widthMm).toBe(2400)
   const beam = projectScene(wider.document, 'player', wider.appearance).visual!.lights.find(light => light.id === 'ember-rain-window')!.shape
@@ -143,7 +136,7 @@ test('fixture spotlight uses the physical lamp transform and can be adjusted in 
   await expect(page.getByLabel('物件出光类型', { exact: true })).toHaveValue('spot')
   await page.getByLabel('物件内朝向 °', { exact: true }).fill('80')
   await page.getByRole('button', { name: '预览外观调整', exact: true }).click()
-  await adopt(page, '组件')
+  await savedDirectEdit(page)
   const next = await save(page, info, 'aimed-fixture')
   expect(next.document.props[id].appearance.glow?.beam?.directionDeg).toBe(80)
   expect(next.document.props[id].positionMm).toEqual(first.document.props[id].positionMm)
@@ -163,7 +156,7 @@ test('route and area hosts remain editable, and the same floor switches from sun
     await expect(form.getByLabel('灯光类型', { exact: true })).toHaveValue(kind)
     await form.getByLabel(field, { exact: true }).fill(kind === 'area' ? '0.55' : '1300')
     await form.getByRole('button', { name: '预览灯光', exact: true }).click()
-    await adopt(page)
+    await savedDirectEdit(page)
     const backup = await save(page, info, id + '-edited')
     const light = visualBase(backup.document)!.lights[lampId]
     if (kind === 'area') expect(light.shape).toMatchObject({ source: { kind: 'terrainArea', id: 'natural-volcano-lava-area' }, surfaceIntensity: .55 })
@@ -181,8 +174,8 @@ test('route and area hosts remain editable, and the same floor switches from sun
   await expect(form.getByLabel('平行光', { exact: true })).toHaveValue('sun')
   await form.getByLabel('平行光', { exact: true }).selectOption('moon')
   await form.getByLabel('视觉光源高度 °', { exact: true }).fill('50')
-  await form.getByRole('button', { name: '预览环境', exact: true }).click()
-  await adopt(page)
+  await form.getByRole('button', { name: '应用环境设置', exact: true }).click()
+  await savedDirectEdit(page)
   const moon = await save(page, info, 'island-moon')
   expect(visualBase(moon.document)!.environment.directionalLight).toMatchObject({ kind: 'moon', elevationDeg: 50 })
   await png(page, 'gm', moonPng)

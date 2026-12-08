@@ -8,10 +8,10 @@ import type { SceneDocument } from '../src/shared/model/scene'
 type Dev = { workspace: Workspace }
 
 async function settled(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 45_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 45_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 45_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 45_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 45_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 45_000 })
 }
 
 async function current(page: Page) {

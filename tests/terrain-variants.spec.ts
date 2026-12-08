@@ -1,4 +1,5 @@
 import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 import { acknowledgeAssetQuality } from './asset-quality-helpers'
 import { test, expect, type Page } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
@@ -14,11 +15,13 @@ async function manageCatalog(page: Page) {
   const button = lib(page).getByRole('group', { name: '素材库操作', exact: true }).getByRole('button', { name: /^导入\/管理/ })
   if (await button.getAttribute('aria-expanded') !== 'true') await button.click()
   await expect(button).toHaveAttribute('aria-expanded', 'true')
-  await expect(lib(page).getByRole('region', { name: '素材导入与管理', exact: true })).toBeVisible()
+  const management = lib(page).getByRole('region', { name: '素材导入与管理', exact: true })
+  await openDetailsBySummary(management, /^批量添加与个人素材管理/)
+  return management
 }
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90000 })
 }
 async function current(page: Page) {
   return page.evaluate(async () => {
@@ -32,13 +35,14 @@ async function current(page: Page) {
 test('twelve original terrain variants retain real alpha, fixed roots and complete offline closures in the UI', async ({ page }, info) => {
   test.setTimeout(300000)
   await page.goto('/#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
+  await page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill('地形变体真实浏览器')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await saved(page)
   await openWorkspaceModule(page, '素材')
   const library = lib(page)
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
   await browseCatalog(page)
   await library.getByLabel('素材来源', { exact: true }).selectOption('variants')
   await expect(library.locator('.catalog-entries > article')).toHaveCount(12, { timeout: 90000 })
@@ -47,23 +51,19 @@ test('twelve original terrain variants retain real alpha, fixed roots and comple
   await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-native-format', 'sceneweave-complete-project@1')
   const original = await current(page)
   for (const name of names) await library.getByRole('checkbox', { name: `选择素材 ${name}`, exact: true }).check()
-  await manageCatalog(page)
-  if (!await library.locator('.catalog-management').evaluate(element => (element as HTMLDetailsElement).open)) await library.locator('.catalog-management > summary').click()
-  await library.getByRole('button', { name: '预览采用到本工程', exact: true }).click()
-  await expect(page.getByRole('button', { name: '取消组件预览', exact: true })).toBeVisible({ timeout: 90000 })
+  await (await manageCatalog(page)).getByRole('button', { name: '预览采用到本工程', exact: true }).click()
+  await expect(review.getByRole('button', { name: '取消预览', exact: true })).toBeVisible({ timeout: 90000 })
   expect((await current(page)).hash).toBe(original.hash)
-  await page.getByRole('button', { name: '取消组件预览', exact: true }).click()
+  await review.getByRole('button', { name: '取消预览', exact: true }).click()
   await browseCatalog(page)
   await expect(library.getByRole('checkbox', { checked: true })).toHaveCount(12)
   await library.getByRole('button', { name: '清空选择', exact: true }).click()
   for (const name of names.filter(value => /草|碎岩|碎石/.test(value))) await library.getByRole('checkbox', { name: `选择素材 ${name}`, exact: true }).check()
   await expect(library.getByRole('checkbox', { checked: true })).toHaveCount(4)
-  await manageCatalog(page)
-  if (!await library.locator('.catalog-management').evaluate(element => (element as HTMLDetailsElement).open)) await library.locator('.catalog-management > summary').click()
-  await library.getByRole('button', { name: '预览采用到本工程', exact: true }).click()
-  await expect(page.getByRole('button', { name: '采用组件修改', exact: true })).toBeVisible({ timeout: 90000 })
+  await (await manageCatalog(page)).getByRole('button', { name: '预览采用到本工程', exact: true }).click()
+  await expect(review.getByRole('region', { name: '素材质量初筛', exact: true })).toBeVisible({ timeout: 90000 })
   await acknowledgeAssetQuality(page)
-  await page.getByRole('button', { name: '采用组件修改', exact: true }).click()
+  await review.getByRole('button', { name: '应用修改', exact: true }).click()
   await saved(page)
   expect((await current(page)).definitions.length).toBe(original.definitions.length + 4)
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await saved(page)
@@ -74,13 +74,11 @@ test('twelve original terrain variants retain real alpha, fixed roots and comple
   await library.getByLabel('素材来源', { exact: true }).selectOption('variants')
   const before = await current(page)
   for (const name of names) await library.getByRole('checkbox', { name: `选择素材 ${name}`, exact: true }).check()
-  await manageCatalog(page)
-  if (!await library.locator('.catalog-management').evaluate(element => (element as HTMLDetailsElement).open)) await library.locator('.catalog-management > summary').click()
-  await library.getByRole('button', { name: '预览采用到本工程', exact: true }).click()
-  await expect(page.getByRole('button', { name: '采用组件修改', exact: true })).toBeVisible({ timeout: 90000 })
+  await (await manageCatalog(page)).getByRole('button', { name: '预览采用到本工程', exact: true }).click()
+  await expect(review.getByRole('region', { name: '素材质量初筛', exact: true })).toBeVisible({ timeout: 90000 })
   expect((await current(page)).hash).toBe(before.hash)
   await acknowledgeAssetQuality(page)
-  await page.getByRole('button', { name: '采用组件修改', exact: true }).click(); await saved(page)
+  await review.getByRole('button', { name: '应用修改', exact: true }).click(); await saved(page)
   const adopted = await current(page)
   expect(adopted.definitions.length).toBe(before.definitions.length + 12)
   expect(adopted.revision).toBe(before.revision + 1); expect(adopted.props).toEqual(before.props)

@@ -7,9 +7,10 @@ import { readFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { unzipSync, zipSync, strToU8 } from 'fflate'
 import type { ProjectManifest } from '../src/shared/project/file'
+import { formatLengthInput } from '../src/editor/native-canvas/length-input'
 import { keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { closeWorkspaceDrawers, openSceneObjects, openSceneSettings, openVisualTask } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { closeWorkspaceDrawers, openBuildingTask, openSceneSettings } from './workspace-navigation-helpers'
+import { mapExportButton, openFileMenu } from './workspace-ux-helpers'
 
 type Input = { input: string; roomId: string; props: number; floorId?: string }
 type Backup = Awaited<ReturnType<typeof keyboardProjectBackup>>
@@ -74,13 +75,11 @@ function negativePackages(bytes: Buffer) {
 
 async function fileMenu(page: Page) {
   await closeWorkspaceDrawers(page)
-  const menu = page.locator('details.workspace-file-menu')
-  if (await menu.getAttribute('open') === null) await menu.locator('summary').click()
-  return menu
+  return openFileMenu(page)
 }
 async function openFile(page: Page, file: { name: string; buffer: Buffer }) {
   const chooser = page.waitForEvent('filechooser')
-  await (await fileMenu(page)).getByRole('button', { name: '打开工程文件', exact: true }).click()
+  await (await fileMenu(page)).getByRole('button', { name: '打开工程文件 (.sceneweave)', exact: true }).click()
   await (await chooser).setFiles({ ...file, mimeType: 'application/octet-stream' })
 }
 async function picture(page: Page, audience: 'gm' | 'player', path: string) {
@@ -123,8 +122,8 @@ for (const [key, width] of [['fantasy', 1512], ['modern', 390]] as const) test(`
     const settings = await openSceneSettings(page)
     await settings.getByLabel('工程名称', { exact: true }).fill(editedTitle)
     const draftMenu = await fileMenu(page)
-    await expect(draftMenu.getByRole('button', { name: '打开工程文件', exact: true })).toBeDisabled()
-    await draftMenu.locator('summary').click()
+    await expect(draftMenu.getByRole('button', { name: '打开工程文件 (.sceneweave)', exact: true })).toBeDisabled()
+    await page.locator('.workspace-file-menu > summary').click()
     // Reopen the existing detail drawer without changing the unfinished name.
     if (width === 390) await page.locator('.workspace-layout-actions').getByRole('button', { name: '当前详情', exact: true }).click()
     await expect(settings.getByLabel('工程名称', { exact: true })).toHaveValue(editedTitle)
@@ -137,25 +136,29 @@ for (const [key, width] of [['fantasy', 1512], ['modern', 390]] as const) test(`
     expect(edited.identity).toEqual(initial.identity); expect(edited.appearance).toEqual(initial.appearance)
     expect(keyboardResourceHashes(edited.hashes)).toEqual(keyboardResourceHashes(initial.hashes))
 
-    stage = 'visual-candidate'
+    stage = 'privacy-candidate'
     if (input.floorId) { await page.getByLabel('当前楼层', { exact: true }).selectOption(input.floorId); await keyboardWorkspaceSaved(page) }
-    const objects = await openSceneObjects(page)
-    const allLayers = objects.getByRole('button', { name: '显示所有图层的对象', exact: true })
-    if (await allLayers.isVisible()) await allLayers.click()
-    await objects.getByLabel('搜索场景对象', { exact: true }).fill(input.roomId)
-    await objects.locator(`[data-entity-id="${input.roomId}"]`).click()
-    const visual = await openVisualTask(page, '铺装')
-    await expect(visual.getByLabel('视觉铺装对象', { exact: true })).toHaveValue(input.roomId)
-    await visual.getByLabel('视觉纹理方向 °', { exact: true }).fill('30')
-    await visual.getByRole('button', { name: '预览铺装', exact: true }).click()
-    await expect(page.getByRole('region', { name: '候选审阅', exact: true })).toBeVisible()
+    const mask = await openBuildingTask(page, '固定玩家遮罩')
+    const room = edited.document.rooms[input.roomId]
+    const corners = room.boundaryVertexIds.map(id => edited.document.vertices[id])
+    const x = Math.min(...corners.map(vertex => vertex.xMm)), y = Math.min(...corners.map(vertex => vertex.yMm))
+    const widthMm = Math.max(...corners.map(vertex => vertex.xMm)) - x, heightMm = Math.max(...corners.map(vertex => vertex.yMm)) - y
+    for (const [label, mm] of [['遮罩 X', x], ['遮罩 Y', y], ['遮罩宽度', widthMm], ['遮罩高度', heightMm]] as const) {
+      const field = mask.getByLabel(label, { exact: true })
+      await field.fill(formatLengthInput(mm, edited.document.units.display))
+      await field.press('Tab')
+    }
+    await mask.getByRole('button', { name: '预览并添加秘密遮罩', exact: true }).click()
+    const review = page.getByRole('region', { name: '候选审阅', exact: true })
+    await expect(review).toBeVisible()
+    await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-revision', String(edited.document.revision))
     const candidateMenu = await fileMenu(page)
-    await expect(candidateMenu.getByRole('button', { name: '打开工程文件', exact: true })).toBeDisabled()
-    await candidateMenu.locator('summary').click()
-    if (width === 390) await page.locator('.workspace-layout-actions').getByRole('button', { name: '当前详情', exact: true }).click()
-    await expect(page.getByRole('region', { name: '候选审阅', exact: true })).toBeVisible()
+    await expect(candidateMenu.getByRole('button', { name: '打开工程文件 (.sceneweave)', exact: true })).toBeDisabled()
+    await page.locator('.workspace-file-menu > summary').click()
+    await page.getByRole('button', { name: '返回候选审阅', exact: true }).click()
+    await expect(review).toBeVisible()
     expect(pendingFileChoosers).toBe(0)
-    await page.getByRole('button', { name: '取消视觉预览', exact: true }).click()
+    await review.getByRole('button', { name: '取消结构预览', exact: true }).click()
     expect((await backup('candidate-cancelled')).hashes).toEqual(edited.hashes)
 
     const baselineImages = {
@@ -167,7 +170,7 @@ for (const [key, width] of [['fantasy', 1512], ['modern', 390]] as const) test(`
     for (const variant of variants) {
       stage = variant.name
       await writeFile(info.outputPath('input-' + variant.name + '.sceneweave'), variant.buffer)
-      const previous = page.locator('.workspace-notice')
+      const previous = page.locator('.workspace-notice').filter({ has: page.getByRole('button', { name: '关闭提示', exact: true }) })
       if (await previous.isVisible()) await previous.getByRole('button', { name: '关闭提示', exact: true }).click()
       await openFile(page, { name: variant.name + '.sceneweave', buffer: variant.buffer })
       await expect(page.getByRole('dialog', { name: '检查完整工程', exact: true })).toHaveCount(0, { timeout: 30000 })

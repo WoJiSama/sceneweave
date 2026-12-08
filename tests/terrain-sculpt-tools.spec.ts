@@ -1,37 +1,28 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { openOutdoorTask, openSceneObjects, openTerrainTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 type Point = { x: number; y: number }
 type Bounds = Point & { width: number; height: number }
-const reviewFor = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 
 async function commitNumber(scope: Locator, label: string, value: string): Promise<void> {
   const input = scope.getByLabel(label, { exact: true })
   await input.fill(value); await input.press('Tab')
 }
 
-async function adoptOutdoor(page: Page): Promise<void> {
-  const review = reviewFor(page)
-  await expect(review).toBeVisible()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
-  await expect(review).toHaveCount(0)
-  await keyboardWorkspaceSaved(page)
-}
-
 async function startSculpt(page: Page, areaId: string): Promise<Locator> {
-  const scene = await openWorkspaceModule(page, '场景')
+  const scene = await openSceneObjects(page, '结构')
   const allLayers = scene.getByRole('button', { name: '显示所有图层的对象', exact: true })
   if (await allLayers.isVisible()) await allLayers.click()
-  await scene.getByRole('group', { name: '场景对象分类', exact: true }).getByRole('button', { name: '结构', exact: true }).click()
   await scene.getByLabel('搜索场景对象', { exact: true }).fill(areaId)
   await scene.locator(`[data-entity-id="${areaId}"]`).click()
-  const resources = await openWorkspaceModule(page, '地形')
+  const resources = await openTerrainTask(page, '绘制地形')
+  await openDetailsBySummary(resources, /^进阶高程与自然组$/)
   await resources.getByRole('button', { name: '开始局部台地 / 洼地', exact: true }).click()
   const tools = page.getByTestId('workspace-inspector').getByRole('region', { name: '局部地形塑形工具', exact: true })
   await expect(tools).toBeVisible()
+  await expect(tools.getByRole('spinbutton', { name: '局部目标高程', exact: true })).toBeEditable()
   return tools
 }
 
@@ -54,17 +45,25 @@ test('local terrain scope creates real heights and cliff edges, adopts once, und
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '局部台地完整保存与撤销')
-  const resources = await openWorkspaceModule(page, '地形')
-  await resources.getByRole('group', { name: '室外任务', exact: true }).getByRole('button', { name: /^地形与高程/ }).click()
-  const outdoor = page.getByTestId('workspace-inspector').locator('.outdoor-panel.workspace-tool-parameters')
+  // Local sculpting requires a single bare surface with no overlapping terrain.
+  const scene = await openSceneObjects(page, '结构')
+  await scene.getByRole('button', { name: /^基础地面 · 高程/ }).click()
+  const ground = page.getByTestId('workspace-inspector').getByRole('region', { name: '室外对象属性', exact: true })
+  await ground.getByRole('button', { name: '删除此对象', exact: true }).click()
+  await ground.getByRole('button', { name: '预览删除室外对象', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
+  const outdoor = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(outdoor, /^精确坐标 · 区域轮廓$/)
   await outdoor.getByLabel('室外坐标', { exact: true }).fill('3000,3000\n7000,3000\n7000,7000\n3000,7000')
   await commitNumber(outdoor, '地形高程', '1')
-  await outdoor.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adoptOutdoor(page)
+  await outdoor.getByRole('button', { name: '创建地面', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const before = await keyboardProjectBackup(page, info.outputPath('sculpt-before.sceneweave'))
-  expect(Object.keys(before.document.terrainAreas)).toHaveLength(1)
-  const source = Object.values(before.document.terrainAreas)[0]
+  const areas = Object.values(before.document.terrainAreas)
+  expect(areas).toHaveLength(1)
+  const [source] = areas
   expect(source.groundElevationMm).toBe(1000)
   const points = [{ x: 4000, y: 4000 }, { x: 6000, y: 4000 }, { x: 6000, y: 6000 }, { x: 4000, y: 6000 }]
   let tools = await startSculpt(page, source.id)
@@ -80,13 +79,8 @@ test('local terrain scope creates real heights and cliff edges, adopts once, und
   await expect(tools).toContainText('已取 4 个点')
   await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', String(before.document.revision))
   const viewport = page.getByRole('group', { name: '地图视口', exact: true })
-  await viewport.focus(); await viewport.press('Enter')
-  const review = reviewFor(page)
-  await expect(review).toContainText('新增局部台地')
-  await expect(review.getByRole('button', { name: '采用室外修改', exact: true })).toBeDisabled()
-  await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', String(before.document.revision))
-  await page.screenshot({ path: info.outputPath('sculpt-candidate.png'), animations: 'disabled' })
-  await review.getByRole('button', { name: '取消室外预览', exact: true }).click()
+  await page.screenshot({ path: info.outputPath('sculpt-draft.png'), animations: 'disabled' })
+  await tools.getByRole('button', { name: '取消局部塑形草稿', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('sculpt-cancelled.sceneweave'))).hashes).toEqual(before.hashes)
 
@@ -104,17 +98,19 @@ test('local terrain scope creates real heights and cliff edges, adopts once, und
     preview.click(); cancel.click()
   })
   await keyboardWorkspaceSaved(page)
-  await expect(review).toHaveCount(0)
+  await expect(page.getByRole('region', { name: '候选审阅', exact: true, includeHidden: true })).toHaveCount(0)
   expect((await keyboardProjectBackup(page, info.outputPath('sculpt-pending-cancelled.sceneweave'))).hashes).toEqual(before.hashes)
 
   tools = await startSculpt(page, source.id)
   await commitNumber(tools, '局部目标高程', '2.5')
   await tools.getByRole('button', { name: '在画布画局部范围', exact: true }).click()
   await clickScope(page, points, before.document.exportBoundsMm)
-  await tools.getByRole('button', { name: '预览局部高程与崖边', exact: true }).click()
-  await adoptOutdoor(page)
+  await viewport.focus()
+  await viewport.press('Enter')
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const adopted = await keyboardProjectBackup(page, info.outputPath('sculpt-adopted.sceneweave'))
-  const created = Object.values(adopted.document.terrainAreas).filter(area => area.id !== source.id)
+  const created = Object.values(adopted.document.terrainAreas).filter(area => !before.document.terrainAreas[area.id])
   expect(created).toHaveLength(1)
   const local = created[0]
   expect(local.groundElevationMm).toBe(2500); expect(local.coveragePriority).toBe(source.coveragePriority + 1)

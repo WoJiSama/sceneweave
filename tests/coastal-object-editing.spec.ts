@@ -1,3 +1,5 @@
+import { createKeyboardProject } from './keyboard-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, projectBackupButton } from './workspace-ux-helpers'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SceneDocument } from '../src/shared/model/scene'
 import { pointInPolygon, terrainPoints } from '../src/shared/geometry/geometry'
@@ -10,7 +12,7 @@ const current = (page: Page): Promise<SceneDocument> => page.evaluate(async () =
 })
 
 async function saved(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 90_000 })
 }
 
@@ -31,16 +33,11 @@ test('a generated island stays editable through the scene inspector and a reopen
   page.setDefaultTimeout(15_000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto('/#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const setup = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await setup.getByLabel('场景名称', { exact: true }).fill('岩岛 · 页面编辑示例')
-  await setup.getByLabel('常用画布尺寸', { exact: true }).selectOption('24000,18000')
-  await setup.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await saved(page)
+  await createKeyboardProject(page, '岩岛 · 页面编辑示例', { widthMeters: 24, heightMeters: 18 })
   await openGenerationTask(page, '自然地形')
   await page.getByRole('button', { name: '选择岩岛地形', exact: true }).click()
   await setGenerationDimensions(page, 24, 18)
+  await openDetailsBySummary(page.getByRole('dialog', { name: '自然地形', exact: true }), /^高级与精细参数$/)
   await page.getByLabel('地形方案种子', { exact: true }).fill('terrain-v1-0')
   await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
   const addToCanvas = page.getByRole('button', { name: '加入当前画布', exact: true })
@@ -51,11 +48,8 @@ test('a generated island stays editable through the scene inspector and a reopen
 
   const inspect = page.getByTestId('workspace-inspector')
   const outdoor = inspect.getByRole('region', { name: '室外对象属性', exact: true })
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  const adopt = async (kind: '组件' | '视觉' | '室外') => {
-    if (kind !== '组件') await review.getByLabel('确认完整影响范围', { exact: true }).check()
-    await review.getByRole('button', { name: `采用${kind}修改`, exact: true }).click()
-    await expect(review).toHaveCount(0)
+  const applied = async () => {
+    await expectDirectEdit(page)
     await saved(page)
   }
   const search = async (term: string, category: '结构' | '物件与装饰', id?: string) => {
@@ -83,7 +77,7 @@ test('a generated island stays editable through the scene inspector and a reopen
   await expect(variants.locator('optgroup[label="自然岩石"] option')).toHaveCount(5)
   await variants.selectOption('natural-stone-v1-slab')
   await inspect.getByRole('button', { name: '预览外观替换', exact: true }).click()
-  await adopt('组件')
+  await applied()
   expect((await current(page)).props[stone.id]).toMatchObject({
     definitionRef: { id: 'natural-stone-v1-slab', version: 1 }, supportRef: stone.supportRef,
     footprintMm: stone.footprintMm, blocksMovement: stone.blocksMovement, rotationDeg: angle,
@@ -127,16 +121,15 @@ test('a generated island stays editable through the scene inspector and a reopen
   await expect(outdoor.getByLabel('对象地形高程', { exact: true })).toBeDisabled()
   await saved(page)
   await page.screenshot({ path: info.outputPath('reef-contour.png') })
-  await previewContour.click()
-  await expect(review.getByRole('button', { name: '采用视觉修改', exact: true })).toBeDisabled()
+  await expect(previewContour).toBeEnabled()
   expect(await current(page)).toEqual(beforeReef)
-  await review.getByRole('button', { name: '取消视觉预览', exact: true }).click()
+  await page.getByRole('button', { name: '取消轮廓草稿', exact: true }).click()
   expect(await current(page)).toEqual(beforeReef)
   await reefRow.click()
   await startContour.click()
   await dragHandle(page, page.getByTestId('curve-handle-2-start'), 18, -12)
   await previewContour.click()
-  await adopt('视觉')
+  await applied()
   const reef = (await current(page)).terrainAreas[reefId]
   expect(reef.boundaryMm).not.toEqual(beforeReef.terrainAreas[reefId].boundaryMm)
   expect(reef.relief).toEqual(beforeReef.terrainAreas[reefId].relief)
@@ -144,7 +137,7 @@ test('a generated island stays editable through the scene inspector and a reopen
   await (await search('崖壁', '结构', summit.id)).click()
   await outdoor.getByLabel('地形崖面画法', { exact: true }).selectOption('rockRelief7')
   await outdoor.getByRole('button', { name: '预览崖壁样式', exact: true }).click()
-  await adopt('视觉')
+  await applied()
   const styled = await current(page)
   const visual = styled.visual.base.base
   const cliffBoundary = Object.values(visual.boundaries).find(boundary => boundary.binding.kind === 'terrain' && boundary.binding.sides.some(side => side.areaId === summit.id))!
@@ -152,6 +145,7 @@ test('a generated island stays editable through the scene inspector and a reopen
   expect(styled.terrainAreas[summit.id]).toEqual(initial.terrainAreas[summit.id])
 
   await (await search('台阶', '结构', summitStair.id)).click()
+  await openDetailsBySummary(outdoor, /^路线形态与踏面$/)
   await expect(outdoor.getByLabel('连接踏面风格', { exact: true })).toHaveValue('naturalRock')
   await outdoor.getByLabel('在画布调整路线节点', { exact: true }).check()
   await expect(page.getByTestId('curve-handle-0-control1')).toHaveCount(0)
@@ -163,7 +157,7 @@ test('a generated island stays editable through the scene inspector and a reopen
   await outdoor.getByLabel('岩阶色调', { exact: true }).selectOption('naturalRockSteps8')
   await page.screenshot({ path: info.outputPath('stair-route.png') })
   await outdoor.getByRole('button', { name: '预览对象修改', exact: true }).click()
-  await adopt('室外')
+  await applied()
   const edited = await current(page), editedStair = edited.terrainConnections[summitStair.id]
   expect(editedStair.from.positionMm.x).toBeLessThan(summitStair.from.positionMm.x)
   expect(editedStair.from.positionMm.y).toBeGreaterThan(summitStair.from.positionMm.y)
@@ -183,10 +177,8 @@ test('a generated island stays editable through the scene inspector and a reopen
   expect((await current(page)).terrainConnections[summitStair.id]).toEqual(editedStair)
 
   const output = info.outputPath('edited-island.sceneweave')
-  const exportMenu = page.locator('details.workspace-export-menu')
-  await exportMenu.locator('summary').click()
   const download = page.waitForEvent('download')
-  await exportMenu.getByRole('button', { name: '备份可编辑工程 · 含秘密', exact: true }).click()
+  await (await projectBackupButton(page)).click()
   await (await download).saveAs(output)
   const cold = await browser.newContext()
   try {

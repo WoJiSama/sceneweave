@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'vite'
 import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openSceneObjects } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton } from './workspace-ux-helpers'
 
 const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 async function selectRoad(page: Page, id = 'slope-road') {
@@ -18,9 +18,8 @@ async function selectRoad(page: Page, id = 'slope-road') {
 async function adopt(page: Page) {
   const candidate = review(page)
   await expect(candidate).toBeVisible()
-  const confirmation = candidate.getByLabel('确认完整影响范围', { exact: true })
-  if (await confirmation.count()) await confirmation.check()
-  await candidate.getByRole('button', { name: /^采用(?:结构|室外|视觉|组件)修改$/ }).click()
+  await candidate.getByRole('button', { name: '应用修改', exact: true }).click()
+  await expect(candidate).toHaveCount(0)
   await keyboardWorkspaceSaved(page)
 }
 async function pngs(page: Page, info: TestInfo, phase: string) {
@@ -83,7 +82,7 @@ test('ordinary complete-slope tools cancel, adopt, undo/redo, change finish, col
   await expect(scope).toContainText('形成完整坡体')
   await expect(scope).toContainText('slope-low'); await expect(scope).toContainText('slope-high')
   await page.screenshot({ path: info.outputPath('slope-candidate.png') })
-  await review(page).getByRole('button', { name: /^取消(?:视觉|组件|室外|结构)预览$/ }).click()
+  await review(page).getByRole('button', { name: '取消预览', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('cancelled.sceneweave'))).hashes).toEqual(before.hashes)
   tools = await selectRoad(page)
@@ -102,8 +101,8 @@ test('ordinary complete-slope tools cancel, adopt, undo/redo, change finish, col
   const stairTools = page.locator('[data-staircase-tools]')
   await stairTools.getByLabel('阶梯踏面深度毫米', { exact: true }).fill('350')
   await stairTools.getByRole('button', { name: '预览阶梯外观', exact: true }).click()
-  await expect(review(page)).toContainText('阶梯')
-  await adopt(page)
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const finished = await keyboardProjectBackup(page, info.outputPath('steps.sceneweave'))
   expect(finished.document.terrainConnections['slope-road'].terrainInlay).toEqual(inlay)
   expect(finished.document.terrainConnections['slope-road'].staircase?.layout).toEqual({ kind: 'repeat', treadDepthMm: 350 })
@@ -165,7 +164,9 @@ test('real island rebuilds a complete slope with preserved grass, then changes o
   tools = await selectRoad(page, id)
   const stairTools = page.locator('[data-staircase-tools]')
   await stairTools.getByLabel('阶梯踏面深度毫米', { exact: true }).fill('350')
-  await stairTools.getByRole('button', { name: '预览阶梯外观', exact: true }).click(); await adopt(page)
+  await stairTools.getByRole('button', { name: '预览阶梯外观', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const finished = await keyboardProjectBackup(page, info.outputPath('reference-steps.sceneweave'))
   expect(finished.document.terrainConnections[id].terrainInlay).toEqual(inlay)
   expect(finished.document.terrainConnections[id].staircase?.layout).toEqual({ kind: 'repeat', treadDepthMm: 350 })

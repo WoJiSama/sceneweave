@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFile, writeFile } from 'node:fs/promises'
-import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
+import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
 import { closeWorkspaceDrawers, openSceneObjects, openSamples, openVisualTask, openSceneSettings } from './workspace-navigation-helpers'
-import { mapExportButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 const content = (scene: object) => {
   const { revision: _revision, updatedAt: _updatedAt, ...rest } = scene as Record<string, unknown>
@@ -12,16 +12,14 @@ async function select(page: Page, id: string, category: Parameters<typeof openSc
   const panel = await openSceneObjects(page, category)
   await panel.getByLabel('搜索场景对象', { exact: true }).fill(id)
   await panel.locator(`[data-entity-id="${id}"]`).click()
+  await openKeyboardPanel(page, 'inspector')
 }
 async function number(page: Page, label: string, value: string) {
   const field = page.getByLabel(label, { exact: true })
   await field.fill(value); await field.press('Tab')
 }
-async function adopt(page: Page, kind: 'component' | 'outdoor' | 'visual' = 'outdoor') {
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(review).toBeVisible()
-  if (kind !== 'component') await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: { component: '采用组件修改', outdoor: '采用室外修改', visual: '采用视觉修改' }[kind], exact: true }).click()
+async function savedDirectEdit(page: Page) {
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 }
 async function undo(page: Page) {
@@ -67,20 +65,20 @@ test('VIS02 current complete sample keeps shoreline, elevation, real connection 
   await expect(page.locator('.asset-travel-blocked')).toBeVisible()
   await select(page,'island-low-v0','顶点与边缘')
   await number(page,'轮廓点 X','3800')
-  const review=page.getByRole('region',{name:'候选审阅',exact:true})
-  await review.getByRole('button',{name:'取消组件预览',exact:true}).click()
-  expect((await backup('shore-cancelled')).hashes).toEqual(initial.hashes)
-  await number(page,'轮廓点 X','3800');await adopt(page,'component')
+  await savedDirectEdit(page)
   const shore=await backup('shore-edited')
   expect(shore.document.terrainAreas['island-low'].boundaryMm[0].positionMm.x).toBe(3800)
   expect(shore.document.terrainAreas['island-water'].surfaceStyle!.overlays[0].boundaryMm).not.toEqual(scene.terrainAreas['island-water'].surfaceStyle!.overlays[0].boundaryMm)
   expect(shore.document.props).toEqual(scene.props)
   await undo(page)
-  expect(content((await backup('shore-undone')).document)).toEqual(content(scene))
+  const shoreUndone=await backup('shore-undone')
+  expect(content(shoreUndone.document)).toEqual(content(scene))
+  expect(shoreUndone.appearance).toEqual(initial.appearance)
+  expect(keyboardResourceHashes(shoreUndone.hashes)).toEqual(keyboardResourceHashes(initial.hashes))
 
   await select(page,'island-high','结构')
   await number(page,'对象地形高程','4')
-  await page.getByRole('button',{name:'预览对象修改',exact:true}).click();await adopt(page)
+  await page.getByRole('button',{name:'预览对象修改',exact:true}).click();await savedDirectEdit(page)
   const high=await backup('high-raised')
   expect(high.document.terrainAreas['island-high'].groundElevationMm).toBe(4000)
   expect(high.document.terrainConnections).toEqual(scene.terrainConnections)
@@ -92,28 +90,28 @@ test('VIS02 current complete sample keeps shoreline, elevation, real connection 
   await select(page,'island-stairs','结构')
   await page.getByRole('button',{name:'删除此对象',exact:true}).click()
   await page.getByRole('button',{name:'预览删除室外对象',exact:true}).click()
-  await expect(page.locator('.asset-notice')).toContainText(/台阶|通路|连接/)
+  await expect(page.locator('.asset-notice[role="alert"]')).toContainText(/台阶|通路|连接/)
   expect((await backup('connection-delete-rejected')).hashes).toEqual(beforeDelete.hashes)
   expect((await backup('after-rejection')).document.terrainConnections).toEqual(scene.terrainConnections)
 
-  await openVisualTask(page,'铺装')
-  await page.getByLabel('视觉铺装对象',{exact:true}).selectOption('island-high')
-  await page.getByRole('button',{name:'重新读取此对象的已保存铺装',exact:true}).click()
-  await page.getByText('局部材质覆盖 · 1',{exact:true}).click()
+  const material=await openVisualTask(page,'铺装')
+  await material.getByLabel('视觉铺装对象',{exact:true}).selectOption('island-high')
+  await material.getByRole('button',{name:'还原已保存的材质',exact:true}).click()
+  await openDetailsBySummary(material,/^局部材质覆盖 · 1$/)
   await page.getByLabel('视觉覆盖1点8x',{exact:true}).fill('17700')
-  await page.getByRole('button',{name:'预览铺装',exact:true}).click();await adopt(page,'visual')
+  await material.getByRole('button',{name:'应用材质',exact:true}).click();await savedDirectEdit(page)
   expect((await backup('rock-cover-edited')).document.terrainAreas['island-high'].surfaceStyle!.overlays[0].boundaryMm[7].x).toBe(17700)
   await undo(page)
 
   const treeId=Object.values(scene.scatterGroups['island-trees'].members).find(m=>m.propId)!.propId!
   await select(page,treeId,'物件与装饰')
-  await number(page,'物件 X',String((scene.props[treeId].positionMm.x+100)/1000));await adopt(page)
+  await number(page,'物件 X',String((scene.props[treeId].positionMm.x+100)/1000));await savedDirectEdit(page)
   await page.getByRole('button',{name:'固定此物件',exact:true}).click();await keyboardWorkspaceSaved(page)
   const fixed=await backup('tree-moved-fixed')
   expect(fixed.document.props[treeId]).toMatchObject({positionMm:{x:scene.props[treeId].positionMm.x+100,y:scene.props[treeId].positionMm.y},editLocked:true})
   const shrubId=Object.values(scene.scatterGroups['island-shrubs'].members).find(m=>m.propId)!.propId!
   await select(page,shrubId,'物件与装饰')
-  await page.getByRole('button',{name:'删除并保留排除区',exact:true}).click();await adopt(page)
+  await page.getByRole('button',{name:'删除并保留排除区',exact:true}).click();await savedDirectEdit(page)
   const deleted=await backup('shrub-deleted')
   expect(deleted.document.props[shrubId]).toBeUndefined()
   const deletion=deleted.document.scatterGroups['island-shrubs'].exclusions.filter(e=>e.reason==='delete')
@@ -121,25 +119,26 @@ test('VIS02 current complete sample keeps shoreline, elevation, real connection 
   await select(page,'island-shrubs','组合')
   await page.getByLabel('对象散布密度',{exact:true}).fill('.5')
   await page.getByRole('button',{name:'预览重新散布',exact:true}).click()
-  await review.getByRole('button',{name:'取消室外预览',exact:true}).click()
-  expect((await backup('scatter-cancelled')).hashes).toEqual(deleted.hashes)
-  await page.getByRole('button',{name:'预览重新散布',exact:true}).click();await adopt(page)
+  await savedDirectEdit(page)
   const scattered=await backup('scatter-regenerated')
   expect(scattered.document.props[treeId]).toEqual(fixed.document.props[treeId])
   expect(scattered.document.props[shrubId]).toBeUndefined()
   expect(scattered.document.scatterGroups['island-shrubs'].exclusions).toEqual(deleted.document.scatterGroups['island-shrubs'].exclusions)
   expect(scattered.document.scatterGroups['island-shrubs'].densityFactor).toBe(.5)
   await undo(page)
-  expect((await backup('scatter-undone')).document.props).toEqual(deleted.document.props)
+  const scatterUndone=await backup('scatter-undone')
+  expect(scatterUndone.document.props).toEqual(deleted.document.props)
+  expect(scatterUndone.document.scatterGroups).toEqual(deleted.document.scatterGroups)
+  expect(keyboardResourceHashes(scatterUndone.hashes)).toEqual(keyboardResourceHashes(deleted.hashes))
   await page.getByRole('button',{name:'重做编辑',exact:true}).click();await keyboardWorkspaceSaved(page)
 
   await openVisualTask(page,'铺装')
   await page.getByLabel('视觉铺装对象',{exact:true}).selectOption('island-high')
-  await page.getByRole('button',{name:'重新读取此对象的已保存铺装',exact:true}).click()
+  await page.getByRole('button',{name:'还原已保存的材质',exact:true}).click()
   await page.getByLabel('视觉铺装底材',{exact:true}).selectOption('b3-m-03')
   await page.getByLabel('视觉纹理宽 mm',{exact:true}).fill('3000')
   await page.getByLabel('视觉纹理高 mm',{exact:true}).fill('3000')
-  await page.getByRole('button',{name:'预览铺装',exact:true}).click();await adopt(page,'visual')
+  await page.getByRole('button',{name:'应用材质',exact:true}).click();await savedDirectEdit(page)
   const final=await backup('final')
   expect(final.document.terrainAreas['island-high'].surfaceStyle!.base).toMatchObject({materialRef:{id:'b3-m-03'},tileSizeMm:{width:3000,height:3000}})
   expect(final.document.terrainConnections).toEqual(scene.terrainConnections)
@@ -165,7 +164,7 @@ test('VIS02 current complete sample keeps shoreline, elevation, real connection 
     await other.getByRole('button',{name:'预览对象修改',exact:true}).click()
     // The fixed tree remains a protected dependency after import, even though the
     // connection itself is editable. Keep that refusal and edit a free reef.
-    await expect(other.locator('.asset-notice').first()).toContainText('锁定')
+    await expect(other.locator('.asset-notice[role="alert"]')).toContainText('锁定')
     expect((await keyboardProjectBackup(other,info.outputPath('independent-stairs-lock-rejected.sceneweave'))).hashes).toEqual(imported.hashes)
     await other.getByRole('button',{name:'取消室外属性草稿',exact:true}).click()
     const scatteredIds=new Set(Object.values(scene.scatterGroups).flatMap(g=>Object.values(g.members).flatMap(m=>m.propId?[m.propId]:[])))
@@ -193,15 +192,13 @@ test('VIS02 regenerating the fixed canopy group retains its own moved and fixed 
   const initial=await keyboardProjectBackup(page,info.outputPath('initial.sceneweave'))
   const groupId='island-trees',treeId=Object.values(initial.document.scatterGroups[groupId].members).find(m=>m.propId)!.propId!
   await select(page,treeId,'物件与装饰')
-  await number(page,'物件 X',String((initial.document.props[treeId].positionMm.x+100)/1000));await adopt(page)
+  await number(page,'物件 X',String((initial.document.props[treeId].positionMm.x+100)/1000));await savedDirectEdit(page)
   await page.getByRole('button',{name:'固定此物件',exact:true}).click();await keyboardWorkspaceSaved(page)
   const fixed=await keyboardProjectBackup(page,info.outputPath('fixed.sceneweave'))
   await select(page,groupId,'组合')
   await page.getByLabel('对象散布密度',{exact:true}).fill('.5')
   await page.getByRole('button',{name:'预览重新散布',exact:true}).click()
-  await page.getByRole('button',{name:'取消室外预览',exact:true}).click()
-  expect((await keyboardProjectBackup(page,info.outputPath('cancelled.sceneweave'))).hashes).toEqual(fixed.hashes)
-  await page.getByRole('button',{name:'预览重新散布',exact:true}).click();await adopt(page)
+  await savedDirectEdit(page)
   const regenerated=await keyboardProjectBackup(page,info.outputPath('regenerated.sceneweave'))
   expect(regenerated.document.props[treeId]).toEqual(fixed.document.props[treeId])
   const key=Object.entries(fixed.document.scatterGroups[groupId].members).find(([,m])=>m.propId===treeId)![0]

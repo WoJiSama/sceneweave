@@ -1,5 +1,6 @@
 import { openBuildingTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, projectBackupButton } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, projectBackupButton } from './workspace-ux-helpers'
+import { createKeyboardProject, placeKeyboardLamp } from './keyboard-ux-helpers'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { unzipSync } from 'fflate'
@@ -10,7 +11,7 @@ import { projectContentHash } from '../src/shared/project/validate'
 
 const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
 async function settled(page: Page) {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 60_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 60_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0)
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 60_000 })
 }
@@ -122,28 +123,17 @@ async function named(page: Page, name: string) {
 test('complete saved versions retain both branches, cold reads, selected portable history and actual dual-audience pixels', async ({ page }, info) => {
   test.setTimeout(180_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('增量历史分支检查')
-  await dialog.getByLabel('画布宽度', { exact: true }).fill('18')
-  await dialog.getByLabel('画布高度', { exact: true }).fill('12')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await settled(page)
-
-  await openWorkspaceModule(page, '素材')
-  const library = page.getByRole('region', { name: '组件素材库', exact: true })
-  await library.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
-  await library.getByRole('button', { name: '放置组件 铜色桌灯', exact: true }).click()
-  await page.getByRole('button', { name: '在此放置', exact: true }).click(); await settled(page)
+  await createKeyboardProject(page, '增量历史分支检查', { widthMeters: 18, heightMeters: 12 })
+  await placeKeyboardLamp(page)
   const placed = await complete(page, info, 'placed'), propId = Object.keys(placed.current.document.props)[0]
   expect(propId).toBeTruthy()
 
   await openBuildingTask(page, '文字与线索')
   await page.getByLabel('新注记内容', { exact: true }).fill('只供主持人查看的历史标记')
   await page.getByLabel('新注记可见性', { exact: true }).selectOption('gm')
-  await page.getByRole('button', { name: '预览新增注记', exact: true }).click()
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: '采用结构修改', exact: true }).click(); await settled(page)
+  await page.getByRole('button', { name: '添加注记', exact: true }).click()
+  await expectDirectEdit(page)
+  await settled(page)
   const baseline = await complete(page, info, 'baseline'), baselineRevision = baseline.current.document.revision
   expect(Object.values(baseline.current.document.notes)).toEqual([expect.objectContaining({ visibility: 'gm' })])
   await named(page, '改变前')
@@ -175,7 +165,8 @@ test('complete saved versions retain both branches, cold reads, selected portabl
 
   await page.reload()
   await page.getByRole('button', { name: '回到首页', exact: true }).click()
-  await page.getByTestId('workspace-home').getByRole('button', { name: '打开', exact: true }).first().click(); await settled(page)
+  await page.getByTestId('workspace-home').locator(`[data-project-key="native:${forward.current.document.sceneId}"]`)
+    .getByRole('button', { name: '打开', exact: true }).click(); await settled(page)
   const cold = await complete(page, info, 'cold')
   expect(projectContentHash(cold.current)).toBe(projectContentHash(forward.current))
   await restore(page, baselineRevision)

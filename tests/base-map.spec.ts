@@ -1,4 +1,5 @@
-import { openGenerationTask, openGenerationSettings } from './workspace-navigation-helpers'
+import { openGenerationTask, openGenerationSettings, openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 import { writeFile } from 'node:fs/promises'
 import { test, expect, type Page } from '@playwright/test'
 import { serve } from '@hono/node-server'
@@ -139,21 +140,25 @@ test('the UI explicitly selects server generation, cancels without changing the 
   test.setTimeout(240_000)
   const errors:string[]=[];page.on('pageerror',error=>errors.push(error.message))
   const sent:any[]=[];page.on('request',request=>{if(request.url()===`${backendUrl}/v1/terrain/basemap?baseMapVersion=3`&&request.method()==='POST')sent.push(request.postDataJSON())})
-  await page.goto('/#workspace');await openGenerationTask(page, '组合地貌'); await openGenerationSettings(page)
+  await page.goto('/#workspace'); await openWorkspaceModule(page, '生成'); await openGenerationSettings(page)
   const before=await current(page)
   await page.getByLabel('程序底图生成位置',{exact:true}).selectOption('server')
   await page.getByLabel('程序底图后端地址',{exact:true}).fill(backendUrl)
   await page.getByLabel('程序底图应用访问凭据',{exact:true}).fill(token)
+  await openGenerationTask(page, '组合地貌')
   await page.getByRole('button',{name:'预览地貌组合',exact:true}).click()
   const candidate=page.getByRole('article',{name:'地貌组合候选',exact:true})
-  await expect(candidate).toBeVisible({timeout:90000});await expect(page.getByLabel('程序底图本次预算',{exact:true})).toContainText('服务端程序生成')
+  await expect(candidate).toBeVisible({timeout:90000})
+  await openDetailsBySummary(page.getByTestId('workspace-inspector'), /^技术详情 · 本次生成$/)
+  await expect(page.getByLabel('程序底图本次预算',{exact:true})).toContainText('服务端程序生成')
   expect(await current(page)).toEqual(before)
   await candidate.getByRole('button',{name:'取消组合预览',exact:true}).click();expect(await current(page)).toEqual(before)
+  await openGenerationTask(page, '组合地貌')
   await page.getByRole('button',{name:'预览地貌组合',exact:true}).click();await expect(candidate).toBeVisible({timeout:90000})
   await candidate.getByRole('button',{name:'采用地貌组合',exact:true}).click()
   await expect(candidate).toBeHidden({timeout:90000})
   await expect.poll(async()=>(await current(page))?.version,{timeout:90000}).toBe(1)
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存',{timeout:90000})
+  await expect(page.locator('.asset-save')).toHaveText('已保存',{timeout:90000})
   const after=await current(page);expect(after!.hash).toBe(after!.coldHash);expect(after!.sceneId).not.toBe(before?.sceneId)
   expect(sent).toHaveLength(2)
   for(const request of sent){expect(request).toMatchObject({protocol:'sceneweave-base-map',version:3,type:'generate'});expect(request.generation.kind).toBe('composition');expect(request.base.props).toEqual({});expect(request.base.notes).toEqual({});expect(request.base.schemaVersion).toBe(1);expect(request).not.toHaveProperty('historyIdentity');expect(request).not.toHaveProperty('resources')}

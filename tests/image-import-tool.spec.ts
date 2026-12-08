@@ -8,7 +8,7 @@ import { checkTerrainRoute } from '../src/shared/geometry/terrain-travel.js'
 import { projectScene } from '../src/shared/projection/projection.js'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openBuildingTask, openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary, openFileMenu } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 const width = 96, height = 64
@@ -38,8 +38,9 @@ function sourcePng(withSecret = false): Buffer {
 }
 
 async function openTool(page: Page, buffer = sourcePng(), filename = 'original-room.png'): Promise<Locator> {
-  await openWorkspaceModule(page, '场景')
-  await page.getByRole('button', { name: '从图片新建场景', exact: true }).click()
+  const file = await openFileMenu(page)
+  await openDetailsBySummary(file, /^更多文件操作$/)
+  await file.getByRole('button', { name: '从图片拆件新建', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '图片导入工作台', exact: true })
   await expect(dialog).toBeVisible()
   await dialog.getByRole('group', { name: '图片导入阶段', exact: true }).getByRole('button', { name: '原图与标定', exact: true }).click()
@@ -302,14 +303,6 @@ test('calibrates an unstructured map, extracts one item, and adds playable struc
   expect(moved({ x: 1450, y: 3250 })).toEqual(black)
   expect(moved({ x: 7750, y: 850 })).toEqual([61, 55, 51, 255])
 
-  const review = page.getByRole('region', { name: '候选审阅', exact: true }).and(page.locator('.workspace-candidate-review'))
-  const adoptStructure = async () => {
-    await review.getByLabel('确认完整影响范围', { exact: true }).check()
-    const collateral = review.getByLabel('确认遮罩对公开内容的影响', { exact: true })
-    if (await collateral.count()) await collateral.check()
-    await review.getByRole('button', { name: '采用结构修改', exact: true }).click()
-    await keyboardWorkspaceSaved(page)
-  }
   const selectStructure = async (id: string) => {
     const objects = await openSceneObjects(page, '结构')
     const all = objects.getByRole('button', { name: '显示所有图层的对象', exact: true })
@@ -328,8 +321,9 @@ test('calibrates an unstructured map, extracts one item, and adds playable struc
   for (const [label, value] of [['房间起点 X', '6.5'], ['房间起点 Y', '0.8'], ['房间宽度', '2.5'], ['房间高度', '2.1']]) {
     await setMetres(roomForm, label, value)
   }
-  await roomForm.getByRole('button', { name: '预览新房间', exact: true }).click()
-  await adoptStructure()
+  await roomForm.getByRole('button', { name: '创建房间', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const withRoom = (await keyboardProjectBackup(page, info.outputPath('03-room.sceneweave'))).document
   expect(checkTerrainRoute(withRoom, doorwayRoute).issues.map(issue => issue.code)).toContain('TERRAIN_TRAVEL_WALL')
   const [room] = Object.values(withRoom.rooms)
@@ -339,7 +333,8 @@ test('calibrates an unstructured map, extracts one item, and adds playable struc
   await setMetres(inspector, '开口净宽', '1')
   await inspector.getByLabel('门窗状态', { exact: true }).selectOption('open')
   await inspector.getByRole('button', { name: '预览新增门窗', exact: true }).click()
-  await adoptStructure()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const withDoor = (await keyboardProjectBackup(page, info.outputPath('04-door.sceneweave'))).document
   expect(checkTerrainRoute(withDoor, doorwayRoute)).toMatchObject({ ok: true })
 
@@ -348,8 +343,12 @@ test('calibrates an unstructured map, extracts one item, and adds playable struc
   await inspector.getByLabel(/^同时设为秘密入口 /).check()
   await inspector.getByLabel('秘密房间线索', { exact: true }).fill('底图验收 · 私藏账簿')
   await inspector.getByRole('button', { name: '预览房间属性', exact: true }).click()
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
   for (const audience of ['主持人', '玩家']) await expect(review.getByRole('img', { name: '候选' + audience + '地图', exact: true })).toBeVisible()
-  await adoptStructure()
+  const collateral = review.getByLabel('确认遮罩对公开内容的影响', { exact: true })
+  if (await collateral.count()) await collateral.check()
+  await review.getByRole('button', { name: '应用修改', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
   const file = info.outputPath('05-ready-for-table.sceneweave')
   const saved = await keyboardProjectBackup(page, file)
   expect(saved.document.floors[floor.id].artwork).toEqual(art)

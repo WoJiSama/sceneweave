@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
 import { openSamples, openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 async function openSample(page: Page, name: string) {
   await createKeyboardProject(page, '海洋精修前的独立工程')
@@ -13,10 +13,9 @@ async function openSample(page: Page, name: string) {
   await expect(confirmation).toBeVisible({ timeout: 90000 })
   await confirmation.getByRole('button', { name: '保存并打开副本', exact: true }).click(); await keyboardWorkspaceSaved(page)
 }
-async function adopt(page: Page) {
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  const checkbox = review.getByLabel('确认完整影响范围', { exact: true }); if (await checkbox.count()) await checkbox.check()
-  await review.getByRole('button', { name: /^采用/ }).click(); await expect(review).toHaveCount(0); await keyboardWorkspaceSaved(page)
+async function applied(page: Page) {
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
 }
 async function png(page: Page, audience: 'gm' | 'player', path: string) {
   const download = page.waitForEvent('download'); await (await mapExportButton(page, audience)).click()
@@ -64,7 +63,7 @@ test('nearshore battle uses ordinary terrain feather and movable persisted wake 
   await objects.locator('[data-entity-id="ocean-shallows"]').click()
   const feather = page.getByLabel('地形边缘羽化宽度', { exact: true })
   await feather.fill('0.75'); await feather.press('Tab')
-  await page.getByRole('button', { name: '预览对象修改', exact: true }).click(); await adopt(page)
+  await page.getByRole('button', { name: '预览对象修改', exact: true }).click(); await applied(page)
   const edited = await keyboardProjectBackup(page, info.outputPath('nearshore-feather.sceneweave'))
   expect(edited.document.terrainAreas['ocean-shallows'].boundaryBlendMm).toBe(750)
   expect(edited.document.props).toEqual(initial.document.props)
@@ -74,7 +73,7 @@ test('nearshore battle uses ordinary terrain feather and movable persisted wake 
   const water = page.getByLabel('物件浸水效果', { exact: true }); await openDetailsBySummary(water, /^水面与水下表现$/)
   await expect(water.getByLabel('启用水线与静态尾流', { exact: true })).toBeChecked()
   await water.getByLabel('静态尾流长度', { exact: true }).fill('3500'); await water.getByLabel('静态尾流长度', { exact: true }).press('Tab')
-  await water.getByRole('button', { name: '预览浸水效果', exact: true }).click(); await adopt(page)
+  await water.getByRole('button', { name: '预览浸水效果', exact: true }).click(); await applied(page)
   const changed = await keyboardProjectBackup(page, info.outputPath('nearshore-wake.sceneweave'))
   expect(changed.document.props['ocean-cutter'].waterAppearance).toMatchObject({ surfaceEffects: { wakeLengthMm: 3500 } })
   await page.reload(); await page.getByRole('button', { name: '回到首页', exact: true }).click()
@@ -89,7 +88,8 @@ test('three ship Floors expand in the common overview, edit independently and su
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await openSample(page, '逐潮号 · 三层船图')
   const initialPath = info.outputPath('ship.sceneweave'), initial = await keyboardProjectBackup(page, initialPath)
-  await openWorkspaceModule(page, '场景')
+  const scene = await openWorkspaceModule(page, '场景')
+  await openDetailsBySummary(scene, /^更多场景工具/)
   const overview = page.getByLabel('楼层地图总览', { exact: true }); await openDetailsBySummary(overview, /^展开楼层地图/)
   await expect(overview.locator('img')).toHaveCount(3, { timeout: 60000 })
   await expect.poll(() => overview.locator('img').evaluateAll(images => images.every(image => (image as HTMLImageElement).complete && (image as HTMLImageElement).naturalWidth > 0))).toBe(true)
@@ -106,11 +106,9 @@ test('three ship Floors expand in the common overview, edit independently and su
   await page.getByLabel('当前楼层', { exact: true }).selectOption('ship-cabin'); await keyboardWorkspaceSaved(page)
   await selectKeyboardProp(page, 'ship-captain-chair')
   const turn = page.getByLabel('物件旋转', { exact: true })
-  if (await turn.isVisible()) { await turn.fill('90'); await turn.press('Tab') }
-  else {
-    await page.getByRole('button', { name: '顺时针旋转90°', exact: true }).click()
-  }
-  await keyboardWorkspaceSaved(page)
+  await turn.fill('90')
+  await turn.press('Tab')
+  await applied(page)
   const changed = await keyboardProjectBackup(page, info.outputPath('ship-edited.sceneweave'))
   expect(changed.document.props['ship-captain-chair'].rotationDeg).not.toBe(initial.document.props['ship-captain-chair'].rotationDeg)
   for (const [id, prop] of Object.entries(initial.document.props)) if (prop.floorId !== 'ship-cabin') expect(changed.document.props[id]).toEqual(prop)

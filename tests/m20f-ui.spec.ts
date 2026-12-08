@@ -1,7 +1,9 @@
 import { openOutdoorTask, openBuildingTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary, reloadSaved } from './workspace-ux-helpers'
+import { createKeyboardProject, placeKeyboardLamp } from './keyboard-ux-helpers'
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
+import { canvasGroundId } from '../src/shared/model/canvas-ground'
 
 const home = (page: Page) => page.getByTestId('workspace-home')
 const library = (page: Page) => page.getByRole('region', { name: '组件素材库', exact: true })
@@ -20,19 +22,13 @@ async function state(page: Page) {
 }
 async function settled(page: Page) {
   await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-native-format', 'sceneweave-complete-project@1')
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30_000 })
   await expect(page.locator('.asset-busy')).toHaveCount(0)
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30_000 })
 }
 async function createBlank(page: Page, title: string) {
-  await page.goto('/#home')
-  await home(page).getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill(title)
-  await dialog.getByLabel('画布宽度', { exact: true }).fill('18')
-  await dialog.getByLabel('画布高度', { exact: true }).fill('12')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(dialog).toHaveCount(0); await settled(page)
+  await createKeyboardProject(page, title, { widthMeters: 18, heightMeters: 12 })
+  await settled(page)
 }
 async function chooseProp(page: Page, id: string) {
   await openWorkspaceModule(page, '场景')
@@ -41,10 +37,7 @@ async function chooseProp(page: Page, id: string) {
   await page.locator(`.asset-entity-list [data-entity-id="${id}"]`).click()
 }
 async function placeLamp(page: Page) {
-  await openWorkspaceModule(page, '素材')
-  await library(page).getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
-  await library(page).getByRole('button', { name: '放置组件 铜色桌灯', exact: true }).click()
-  await page.getByRole('button', { name: '在此放置', exact: true }).click(); await settled(page)
+  await placeKeyboardLamp(page)
   const current = await state(page), id = Object.keys(current.document.props).at(-1)
   if (!id) throw new Error('Expected a placed lamp.')
   return id
@@ -52,16 +45,15 @@ async function placeLamp(page: Page) {
 async function number(page: Page, label: string, value: number) {
   const input = page.getByRole('spinbutton', { name: label, exact: true }); await input.fill(String(value)); await input.press('Tab')
 }
-async function adopt(page: Page, kind: '组件' | '结构' | '室外' | '批量') {
-  const button = page.getByRole('button', { name: `采用${kind}修改`, exact: true })
-  if (kind === '结构' || kind === '室外') { await expect(button).toBeDisabled(); await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check() }
-  await button.click(); await expect(button).toHaveCount(0); await settled(page)
+async function savedDirectEdit(page: Page) {
+  await expectDirectEdit(page)
+  await settled(page)
 }
 async function opacity(page: Page, value: string) {
   await openDetailsBySummary(page.getByTestId('workspace-inspector'), /^外观与图层调整$/)
   await page.getByLabel('外观调整项目', { exact: true }).selectOption('opacity')
   await page.getByLabel('外观透明度', { exact: true }).fill(value)
-  await page.getByRole('button', { name: '预览外观调整', exact: true }).click(); await adopt(page, '组件')
+  await page.getByRole('button', { name: '预览外观调整', exact: true }).click(); await savedDirectEdit(page)
 }
 
 test('M2-0f native creation, box selection, context copy, layers and mounted Home continuation', async ({ page }, info) => {
@@ -72,13 +64,23 @@ test('M2-0f native creation, box selection, context copy, layers and mounted Hom
   await page.getByRole('button', { name: '选择地图对象', exact: true }).click()
   const canvas = page.getByLabel('材质场景主持人预览', { exact: true }), box = await canvas.boundingBox()
   if (!box) throw new Error('Expected a real native canvas.')
-  await page.mouse.move(box.x + 4, box.y + 4); await page.mouse.down()
-  await page.mouse.move(box.x + box.width - 4, box.y + box.height - 4, { steps: 6 }); await page.mouse.up()
+  const bounds = initial.document.exportBoundsMm
+  const screen = (x: number, y: number) => ({
+    x: box.x + (x - bounds.x) / bounds.width * box.width,
+    y: box.y + (y - bounds.y) / bounds.height * box.height,
+  })
+  const start = screen(2000, 3000), end = screen(6000, 6500)
+  await page.mouse.move(start.x, start.y); await page.mouse.down()
+  await page.mouse.move(end.x, end.y, { steps: 6 }); await page.mouse.up()
   await expect(page.locator('.asset-selection-notice')).toContainText('框选 1 个对象')
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button: 'right' })
-  await page.getByRole('menuitem', { name: '预览复制所选', exact: true }).click()
+  const lamp = initial.document.props[id].positionMm, anchor = screen(lamp.x, lamp.y)
+  await page.mouse.click(anchor.x, anchor.y, { button: 'right' })
   expect(Object.keys((await state(page)).document.props)).toHaveLength(1)
-  await adopt(page, '批量'); expect(Object.keys((await state(page)).document.props)).toHaveLength(2)
+  await page.getByRole('menuitem', { name: '预览复制所选', exact: true }).click()
+  await savedDirectEdit(page)
+  const copied = await state(page)
+  expect(copied.document.revision).toBe(initial.document.revision + 1)
+  expect(Object.keys(copied.document.props)).toHaveLength(2)
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await settled(page)
   expect(Object.keys((await state(page)).document.props)).toHaveLength(1)
   await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await settled(page)
@@ -203,9 +205,9 @@ test('M2-0f mixed native room, terrain, appearance and protected partial history
   await createBlank(page, 'M2-0f 混合工具与局部恢复')
   await openBuildingTask(page)
   await page.getByLabel('房间名称', { exact: true }).fill('原生值守室')
-  await page.getByRole('button', { name: '预览新房间', exact: true }).click()
-  expect(Object.keys((await state(page)).document.rooms)).toHaveLength(0)
-  await adopt(page, '结构')
+  await page.getByRole('button', { name: '创建房间', exact: true }).click()
+  await savedDirectEdit(page)
+  expect(Object.keys((await state(page)).document.rooms)).toHaveLength(1)
   const propId = await placeLamp(page)
   await opacity(page, '0.6')
   await openWorkspaceModule(page, '历史')
@@ -218,9 +220,9 @@ test('M2-0f mixed native room, terrain, appearance and protected partial history
   const tools = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(tools, /^精确坐标 · 区域轮廓$/)
   await tools.getByLabel('室外坐标', { exact: true }).fill('10000,1000\n16000,1000\n16000,4500\n10000,4500')
-  await tools.getByRole('button', { name: '预览室外修改', exact: true }).click(); await adopt(page, '室外')
+  await tools.getByRole('button', { name: '创建地面', exact: true }).click(); await savedDirectEdit(page)
   const beforeRestore = await state(page), terrain = beforeRestore.document.terrainAreas
-  expect(Object.keys(terrain)).toHaveLength(1)
+  expect(Object.keys(terrain).filter(id => id !== canvasGroundId(terrain[id].floorId))).toHaveLength(1)
   await chooseProp(page, propId)
   await openWorkspaceModule(page, '历史')
   await page.getByRole('button', { name: '查看快照 原生混合基线', exact: true }).click()
@@ -250,6 +252,7 @@ test('M2-0f native personal organization-only backup roundtrip keeps installatio
   await openWorkspaceModule(page, '素材')
   const lib = library(page), initial = await state(page)
   await expect(lib.getByRole('button', { name: '刷新素材库', exact: true })).toBeEnabled()
+  await lib.getByLabel('素材来源', { exact: true }).selectOption('starter')
   await lib.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
   await lib.getByRole('checkbox', { name: '选择素材 铜色桌灯', exact: true }).check()
   const manage = lib.getByRole('group', { name: '素材库操作', exact: true }).getByRole('button', { name: /^导入\/管理/ })

@@ -12,8 +12,9 @@ import { visualBase } from '../src/shared/visual/base'
 import type { ProjectManifest } from '../src/shared/project/file'
 import type { SceneDocument } from '../src/shared/model/scene'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
-import { closeWorkspaceDrawers, openSceneSettings, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary, openVttExport, reloadSaved } from './workspace-ux-helpers'
+import { closeWorkspaceDrawers, openBuildingTask, openSceneSettings, openVisualTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary, openVttExport, reloadSaved } from './workspace-ux-helpers'
+import { acknowledgeAssetQuality } from './asset-quality-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 test.use({ actionTimeout: 15_000 })
@@ -26,12 +27,16 @@ async function number(scope: Page | Locator, label: string, value: string) {
   const input = scope.getByLabel(label, { exact: true })
   await input.fill(value); await input.press('Tab')
 }
-async function adopt(page: Page, kind: '结构修改' | '视觉修改') {
-  await expect(review(page)).toBeVisible()
-  await expect(review(page).getByLabel('确认完整影响范围', { exact: true })).toBeVisible()
-  await review(page).getByLabel('确认完整影响范围', { exact: true }).check()
-  await review(page).getByRole('button', { name: `采用${kind}`, exact: true }).click()
-  await expect(review(page)).toHaveCount(0); await keyboardWorkspaceSaved(page)
+async function savedDirectEdit(page: Page) {
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
+}
+async function useOriginalPaintForPng(page: Page) {
+  const style = await openVisualTask(page, '画风')
+  await style.getByRole('checkbox', { name: '明快桌游手绘质感', exact: true }).uncheck()
+  await style.getByRole('button', { name: '采用画风', exact: true }).click()
+  await savedDirectEdit(page)
+  await closeWorkspaceDrawers(page)
 }
 async function png(page: Page, audience: 'gm' | 'player', filename: string) {
   const pending = page.waitForEvent('download')
@@ -57,8 +62,8 @@ function samePublicPixels(actual: Image, expected: Image) {
     maxAlphaDifference = Math.max(maxAlphaDifference, Math.abs(actual.data[i + 3] - expected.data[i + 3]))
     if (different) differentPixels++
   }
-  // Independent Chromium canvases can round a few wall-edge shadow/AA RGB
-  // samples by one byte. Geometry, alpha and every other pixel stay equal.
+  // With tabletop grading disabled, independent Chromium canvases can round
+  // a few wall-edge shadow/AA RGB samples by one byte.
   expect(maxAlphaDifference).toBe(0)
   expect(maxRgbDifference).toBeLessThanOrEqual(1)
   expect(differentPixels).toBeLessThanOrEqual(256)
@@ -90,21 +95,20 @@ test('ordinary multi-Floor UI keeps independent room/environment data, real audi
   test.setTimeout(360_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '普通多楼层独立输出')
+  await useOriginalPaintForPng(page)
   const original = await keyboardProjectBackup(page, info.outputPath('floors-original.sceneweave'))
+  expect(original.document.artStyle).not.toHaveProperty('tabletopPaint')
   const floorA = Object.keys(original.document.floors)[0], originalA = original.document.floors[floorA]
   const originalPng = await png(page, 'player', info.outputPath('floor-a-original-player.png'))
   dimensions(originalPng.image, original.document.exportBoundsMm)
 
-  const scenePanel = await openWorkspaceModule(page, '场景')
-  await scenePanel.getByRole('button', { name: '场景设置', exact: true }).click()
-  const settings = page.getByTestId('workspace-inspector').getByRole('region', { name: '场景设置', exact: true })
+  const settings = await openSceneSettings(page)
   await openDetailsBySummary(settings, /^楼层管理 ·/)
   const floors = settings.getByLabel('楼层管理', { exact: true })
   await floors.getByLabel('新楼层名称', { exact: true }).fill('B · 阁楼')
   await number(floors, '新楼层宽度', '12'); await number(floors, '新楼层高度', '15')
   await floors.getByRole('button', { name: '预览新建楼层', exact: true }).click()
-  await expect(review(page)).toContainText('新建独立楼层')
-  await adopt(page, '结构修改')
+  await savedDirectEdit(page)
   const created = await keyboardProjectBackup(page, info.outputPath('floors-created.sceneweave'))
   const floorB = Object.values(created.document.floors).find(floor => floor.name === 'B · 阁楼')!.id
   expect(created.document.floors[floorB].boundsMm).toEqual({ x: 0, y: 0, width: 12000, height: 15000 })
@@ -114,30 +118,27 @@ test('ordinary multi-Floor UI keeps independent room/environment data, real audi
   expect(Object.values(created.document.userLayers).some(layer => layer.floorId === floorB)).toBe(true)
   await page.getByRole('combobox', { name: '当前楼层', exact: true }).selectOption(floorB)
 
-  const building = await openWorkspaceModule(page, '建筑')
-  await building.getByRole('group', { name: '建筑任务', exact: true }).getByRole('button', { name: /^绘制房间/ }).click()
-  const room = page.getByTestId('workspace-inspector').getByRole('region', { name: '房间参数', exact: true })
+  const room = await openBuildingTask(page)
   await room.getByLabel('房间形状', { exact: true }).selectOption('rectangle')
   await room.getByLabel('房间名称', { exact: true }).fill('B层手工房间')
   await openDetailsBySummary(room, /^精确位置$/)
   for (const [label, value] of [['房间起点 X', '2'], ['房间起点 Y', '2'], ['房间宽度', '4'], ['房间高度', '3']] as const) await number(room, label, value)
-  await room.getByRole('button', { name: '预览新房间', exact: true }).click(); await adopt(page, '结构修改')
+  await room.getByRole('button', { name: '创建房间', exact: true }).click(); await savedDirectEdit(page)
   const roomSaved = await keyboardProjectBackup(page, info.outputPath('floor-b-room.sceneweave'))
   const roomB = Object.values(roomSaved.document.rooms).find(value => value.purpose === 'B层手工房间')!
   expect(roomB.floorId).toBe(floorB); expect(roomB.supportRef).toEqual({ kind: 'floor', id: floorB })
   expect(roomSaved.document.floors[floorA]).toEqual(created.document.floors[floorA])
 
-  const atmosphere = await openWorkspaceModule(page, '氛围')
-  await atmosphere.getByRole('navigation', { name: '视觉工具', exact: true }).getByRole('button', { name: '环境', exact: true }).click()
-  const visual = page.getByTestId('workspace-inspector').locator('.visual-panel.workspace-tool-parameters')
-  await expect(visual).toContainText('作用范围：当前楼层环境')
+  const visual = await openVisualTask(page, '环境')
+  const presets = visual.getByRole('region', { name: '氛围预设', exact: true })
+  await openDetailsBySummary(presets, /^预设配方与作用范围$/)
+  await expect(presets.getByText('光影、调色和薄雾作用于当前楼层「B · 阁楼」。', { exact: true })).toBeVisible()
   await visual.getByLabel('视觉环境色', { exact: true }).fill('#aabbcc')
   await visual.getByLabel('视觉环境强度', { exact: true }).fill('0.35')
   await visual.getByLabel('视觉环境曝光', { exact: true }).fill('0.8')
-  await visual.getByRole('button', { name: '预览环境', exact: true }).click()
-  await expect(review(page).getByLabel('确认完整影响范围', { exact: true })).toBeVisible()
-  await page.screenshot({ path: info.outputPath('floor-b-environment-candidate.png'), animations: 'disabled' })
-  await adopt(page, '视觉修改')
+  await visual.getByRole('button', { name: '应用环境设置', exact: true }).click()
+  await savedDirectEdit(page)
+  await page.screenshot({ path: info.outputPath('floor-b-environment-applied.png'), animations: 'disabled' })
   const withEnvironment = await keyboardProjectBackup(page, info.outputPath('floor-b-environment.sceneweave'))
   expect(withEnvironment.document.floors[floorB].environment).toMatchObject({ ambientColor: '#aabbcc', ambientOpacity: .35, exposure: .8 })
   expect(withEnvironment.document.floors[floorA]).toEqual(created.document.floors[floorA])
@@ -221,22 +222,19 @@ async function doorFixture(sourcePath: string, plain: Backup, outputPath: string
 test('closed locked doorway binds through ordinary UI and preserves real road tail through movement, undo and cold PNG output', async ({ page, browser }, info) => {
   test.setTimeout(360_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const creating = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await creating.getByLabel('场景名称', { exact: true }).fill('真实门路附着文件准备')
-  await creating.getByLabel('画布宽度', { exact: true }).fill('20')
-  await creating.getByLabel('画布高度', { exact: true }).fill('18')
-  await creating.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(creating).toHaveCount(0); await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, '真实门路附着文件准备', { widthMeters: 20, heightMeters: 18 })
+  await useOriginalPaintForPng(page)
 
   const library = (await openWorkspaceModule(page, '素材')).getByRole('region', { name: '组件素材库', exact: true })
+  await library.getByLabel('素材来源', { exact: true }).selectOption('starter')
   await library.getByLabel('搜索组件素材', { exact: true }).fill('露台石板')
   await library.getByLabel('选择素材 露台石板', { exact: true }).check()
   await library.getByRole('button', { name: /^导入\/管理/ }).click()
   await openDetailsBySummary(library, /^批量添加与个人素材管理/)
   await library.getByRole('button', { name: '预览采用到本工程', exact: true }).click()
-  await review(page).getByRole('button', { name: '采用组件修改', exact: true }).click()
+  await expect(review(page)).toBeVisible({ timeout: 90000 })
+  await acknowledgeAssetQuality(page)
+  await review(page).getByRole('button', { name: '应用修改', exact: true }).click()
   await keyboardWorkspaceSaved(page)
 
   const sourcePath = info.outputPath('attachment-source.sceneweave'), plain = await keyboardProjectBackup(page, sourcePath)
@@ -253,14 +251,13 @@ test('closed locked doorway binds through ordinary UI and preserves real road ta
     let tools = target.getByRole('region', { name: '门口持续道路关系', exact: true })
     await expect(tools).toContainText('门当前关闭且已上锁')
     const initialize = tools.getByRole('button', { name: '预览建立当前结构身份', exact: true })
-    if (await initialize.isVisible()) { await initialize.click(); await adopt(target, '结构修改'); inspector = await inspectDoor(target, 'ui-locked-door'); tools = target.getByRole('region', { name: '门口持续道路关系', exact: true }) }
+    if (await initialize.isVisible()) { await initialize.click(); await savedDirectEdit(target); inspector = await inspectDoor(target, 'ui-locked-door'); tools = target.getByRole('region', { name: '门口持续道路关系', exact: true }) }
     await tools.getByRole('combobox', { name: '门路附着道路', exact: true }).selectOption('ui-road')
     await tools.getByRole('combobox', { name: '门路附着端点', exact: true }).selectOption('start')
     await number(tools, '门前直入段长度', '1'); await number(tools, '最大端点位移', '1')
     await tools.getByRole('button', { name: '预览绑定门路', exact: true }).click()
-    await expect(review(target)).toBeVisible()
-    await target.screenshot({ path: info.outputPath('attachment-bind-candidate.png'), animations: 'disabled' })
-    await adopt(target, '结构修改')
+    await savedDirectEdit(target)
+    await target.screenshot({ path: info.outputPath('attachment-bound.png'), animations: 'disabled' })
     const bound = await keyboardProjectBackup(target, info.outputPath('attachment-bound.sceneweave'))
     const relation = Object.values(bound.document.pathAttachments!)[0]
     expect(relation.pathId).toBe('ui-road'); expect(relation.openingId).toBe('ui-locked-door')
@@ -275,7 +272,7 @@ test('closed locked doorway binds through ordinary UI and preserves real road ta
 
     inspector = await inspectDoor(target, 'ui-locked-door')
     await number(inspector, '开口近端偏移', '1.6')
-    await inspector.getByRole('button', { name: '预览门窗修改', exact: true }).click(); await adopt(target, '结构修改')
+    await inspector.getByRole('button', { name: '预览门窗修改', exact: true }).click(); await savedDirectEdit(target)
     const moved = await keyboardProjectBackup(target, info.outputPath('attachment-moved.sceneweave'))
     expect(moved.document.openings['ui-locked-door']).toMatchObject({ offsetMm: 1600, state: 'closed', locked: true })
     expect(moved.document.paths['ui-road'].centerlineMm.slice(2)).toEqual(bound.document.paths['ui-road'].centerlineMm.slice(2))
@@ -293,6 +290,7 @@ test('closed locked doorway binds through ordinary UI and preserves real road ta
     await reloadSaved(target); await keyboardWorkspaceSaved(target)
     const cold = await keyboardProjectBackup(target, info.outputPath('attachment-cold.sceneweave'))
     expect(cold.hashes).toEqual(redone.hashes)
+    expect(cold.document.artStyle).not.toHaveProperty('tabletopPaint')
     expect(cold.document.pathAttachments![relation.id].anchor).toEqual(moved.document.pathAttachments![relation.id].anchor)
     expect(cold.document.paths['ui-road'].centerlineMm.slice(2)).toEqual(bound.document.paths['ui-road'].centerlineMm.slice(2))
     const gm = await png(target, 'gm', info.outputPath('attachment-cold-gm.png')), player = await png(target, 'player', info.outputPath('attachment-cold-player.png'))
@@ -320,7 +318,7 @@ test('VTT exports the selected PNG and separate VTT scene files for all floors a
   await number(floors, '新楼层宽度', '12')
   await number(floors, '新楼层高度', '15')
   await floors.getByRole('button', { name: '预览新建楼层', exact: true }).click()
-  await adopt(page, '结构修改')
+  await savedDirectEdit(page)
   await closeWorkspaceDrawers(page)
   await page.getByRole('combobox', { name: '当前楼层', exact: true }).selectOption({ label: '阁楼' })
   await keyboardWorkspaceSaved(page)
@@ -333,7 +331,7 @@ test('VTT exports the selected PNG and separate VTT scene files for all floors a
   let downloaded: Download | undefined
   page.once('download', download => { downloaded = download })
   await dialog.getByRole('button', { name: '下载玩家 PNG 回退', exact: true }).click()
-  await expect(dialog.getByRole('status')).toHaveText('玩家 PNG 已生成。', { timeout: 12_000 })
+  await expect(dialog.getByRole('status')).toHaveText(/^玩家 PNG 已生成 · .+。$/, { timeout: 12_000 })
   await expect.poll(() => downloaded?.suggestedFilename()).toBe('sceneweave-player-map.png')
   const filename = info.outputPath('attic-fallback.png')
   await downloaded!.saveAs(filename)
@@ -341,7 +339,7 @@ test('VTT exports the selected PNG and separate VTT scene files for all floors a
   dimensions(fallback, { x: 0, y: 0, width: 12000, height: 15000 })
   expect(createHash('sha256').update(fallback.data).digest('hex')).toBe(original.hash)
   await dialog.getByLabel('导出楼层').selectOption('all')
-  await dialog.getByRole('checkbox').check()
+  await dialog.getByRole('checkbox', { name: '我已了解上述降级和导入后的检查事项', exact: true }).check()
   const received = page.waitForEvent('download')
   await dialog.getByRole('button', { name: '下载 VTT 导入包', exact: true }).click()
   const batch = await received

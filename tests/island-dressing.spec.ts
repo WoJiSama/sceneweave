@@ -1,10 +1,12 @@
-import { openGenerationTask, openGenerationSettings, openTerrainTask } from './workspace-navigation-helpers'
-import { reloadSaved } from './workspace-ux-helpers'
+import { openTerrainTask } from './workspace-navigation-helpers'
+import { expectDirectEdit, reloadSaved } from './workspace-ux-helpers'
 import { expect, test, type Page } from '@playwright/test'
 import { mkdir, writeFile } from 'node:fs/promises'
 import type { EditableProject } from '../src/application/workspace/project'
 import type { Workspace } from '../src/application/workspace/workspace'
 import { terrainPoints } from '../src/shared/geometry/geometry'
+import { estimateSurfaceRegionInstances } from '../src/shared/decorations/generate'
+import type { BaseMapGenerationExecution } from '../src/platform/browser/terrain-generation/base-map-client'
 import { applySurfaceRuleCommand } from '../src/shared/surface-rules/commands'
 import { surfaceRegionsFromStroke } from '../src/editor/main/canopy-brush'
 import type { AppearanceGraph } from '../src/shared/model/appearance'
@@ -15,7 +17,7 @@ import { manualChangedTargets, manualTransactionBudget } from '../src/shared/bud
 const root = process.env.SCENEWEAVE_ISLAND_DRESSING_OUTPUT ?? 'work/old-test-cleanup-20261111/generation/island-dressing'
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90000 })
 }
 async function state(page: Page) {
   return page.evaluate(async () => {
@@ -123,19 +125,42 @@ test('Worker island keeps its base through current v1 surface-rule dressing, com
     const url = new URL(request.url()), hostname = url.protocol === 'blob:' ? new URL(url.pathname).hostname : url.hostname
     if (hostname && !/^(127\.0\.0\.1|localhost)$/.test(hostname)) external.push(request.url())
   })
-  await page.goto('/#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await dialog.getByLabel('场景名称', { exact: true }).fill('自动布景岩岛开发样图')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await saved(page)
-  await openGenerationTask(page, '自然地形')
-  await openGenerationSettings(page)
-  await page.getByLabel('程序底图预算选择', { exact: true }).selectOption('standard')
-  await page.getByRole('button', { name: '生成地形预览', exact: true }).click()
-  const generationCandidate = page.getByRole('article', { name: '当前地形候选', exact: true })
-  await expect(generationCandidate).toBeVisible({ timeout: 90000 })
-  await generationCandidate.getByRole('button', { name: '采用当前地形方案', exact: true }).click()
-  await expect(generationCandidate).toBeHidden({ timeout: 90000 }); await saved(page)
+  await page.goto('/#workspace')
+  await page.waitForFunction(() => Boolean(Reflect.get(window, '__sceneweaveOutdoorDev')))
+  // Dressing requires the island v5 recipe. The studio's default island uses a newer recipe.
+  await page.evaluate(async () => {
+    const blankPath = '/src/platform/browser/content/shore-blank.ts'
+    const requestPath = '/src/shared/terrain-generation/base-map-v3.ts'
+    const clientPath = '/src/platform/browser/terrain-generation/base-map-client.ts'
+    const budgetPath = '/src/shared/budget/task-budget.ts'
+    const runtimePath = '/src/platform/browser/runtime.ts'
+    const { createShoreBlankProject } = await import(blankPath) as typeof import('../src/platform/browser/content/shore-blank')
+    const { prepareBaseMapRequestV3 } = await import(requestPath) as typeof import('../src/shared/terrain-generation/base-map-v3')
+    const { createBaseMapGenerationClient } = await import(clientPath) as typeof import('../src/platform/browser/terrain-generation/base-map-client')
+    const { taskBudgetProfile } = await import(budgetPath) as typeof import('../src/shared/budget/task-budget')
+    const { runtime } = await import(runtimePath) as typeof import('../src/platform/browser/runtime')
+    const { workspace } = Reflect.get(window, '__sceneweaveOutdoorDev') as { workspace: Workspace }
+    const sceneId = runtime.ids.nextId(), widthMm = 24000, heightMm = 18000
+    const base = await createShoreBlankProject('island', { title: '程序底图候选', widthMm, heightMm, preset: 'narrative', gridVisible: false, sceneId })
+    const profile = taskBudgetProfile('standard')
+    const request = prepareBaseMapRequestV3({
+      requestId: runtime.ids.nextId(), flowId: runtime.ids.nextId(), profile,
+      workspaceSceneId: 'empty-workspace', checkpoint: workspace.checkpoint(), operationEpoch: 1, base: base.document,
+      generation: { kind: 'terrain', input: { kind: 'island', seed: 'terrain-v1-0', sceneId, widthMm, heightMm,
+        algorithmVersion: 5, budgetProfileId: 'standard', quality: 'standard' } },
+    })
+    const client = createBaseMapGenerationClient()
+    try {
+      let execution: BaseMapGenerationExecution | undefined
+      const response = await client.generate(request, { onExecution: result => { execution = result } })
+      if (execution?.generationCalls !== 1) throw new Error('Expected exactly one real base-map worker call')
+      const preview = await workspace.previewBaseMapGeneration(base, request, response, { source: 'worker', generationExecution: execution })
+      await workspace.adoptTerrainGeneration(preview)
+    } finally {
+      client.dispose()
+    }
+  })
+  await saved(page)
   await expect(page.getByText('正在解码素材并绘制场景…', { exact: true })).toBeHidden({ timeout: 90000 })
   const base = await state(page)
   expect(base.document.schemaVersion).toBe(1)
@@ -153,40 +178,35 @@ test('Worker island keeps its base through current v1 surface-rule dressing, com
   // Installing the independent copy resets the current detail tool; reopen dressing for that project.
   await openTerrainTask(page, '布置植被')
   await expect(panel).toBeVisible()
-  await panel.getByRole('button', { name: '预览岩岛布景素材', exact: true }).click()
-  await expect(page.getByRole('checkbox', { name: '确认完整影响范围', exact: true })).toBeVisible({ timeout: 90000 })
-  const sourceReview = await page.locator('.asset-structure-preview').innerText()
+  const review = page.getByRole('region', { name: '候选审阅', exact: true, includeHidden: true })
+  const prepareSources = panel.getByRole('button', { name: '预览岩岛布景素材', exact: true })
+  await prepareSources.click()
+  await expect(review).toContainText('簇状布景固定素材 · 12 项', { timeout: 90_000 })
+  const sourceReview = await review.innerText()
   expect((await state(page)).hash).toBe(before.hash)
-  await page.getByRole('button', { name: '取消室外预览', exact: true }).click()
-  await panel.getByRole('button', { name: '预览岩岛布景素材', exact: true }).click()
-  await expect(page.getByRole('checkbox', { name: '确认完整影响范围', exact: true })).toBeVisible({ timeout: 90000 })
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click(); await saved(page)
+  await review.getByRole('button', { name: '取消室外预览', exact: true }).click()
+  expect((await state(page)).hash).toBe(before.hash)
+  await prepareSources.click()
+  await review.getByRole('button', { name: '应用修改', exact: true }).click()
+  await saved(page)
   const sourced = await state(page)
   expect(Object.keys(sourced.document.propDefinitions).length).toBe(Object.keys(before.document.propDefinitions).length + 12)
+
   await panel.getByRole('button', { name: '预览规则驱动岩岛布景', exact: true }).click()
-  await expect(page.getByRole('checkbox', { name: '确认完整影响范围', exact: true })).toBeVisible({ timeout: 90000 })
-  const review = page.locator('.asset-structure-preview')
-  await expect(review).toContainText(/固定素材与场景编辑 · \d+\/1024 个编辑对象/)
-  await expect(review).toContainText(/区域植被预计\d+件，候选\d+件/)
-  await expect(review).toContainText(/terrain-low：\d+\/20件/)
-  const dressingReview = await review.innerText()
-  const dressingBudget = dressingReview.match(/固定素材与场景编辑 · (\d+)\/(\d+) 个编辑对象/)!
-  const dressingCost = Number(dressingBudget[1]), dressingLimit = Number(dressingBudget[2])
-  expect(dressingLimit).toBe(manualTransactionBudget('expanded').semanticTargets)
+  const dressingApplied = page.getByRole('status').and(page.locator('.asset-notice[data-floating="true"]'))
+  await expect(dressingApplied).toContainText('已更新布景（Ctrl+Z 可撤销）', { timeout: 90_000 })
+  await expect(review).toHaveCount(0)
+  await saved(page)
+  const dressed = await state(page)
+  const dressingLimit = manualTransactionBudget('expanded').semanticTargets
+  const dressingCost = manualChangedTargets(sourced.document, { ...dressed.document, updatedAt: sourced.document.updatedAt },
+    { before: { appearance: sourced.appearance }, after: { appearance: dressed.appearance } }).length
+  expect(dressingLimit).toBe(1024)
   expect(dressingCost).toBeGreaterThan(0)
   expect(dressingCost).toBeLessThanOrEqual(dressingLimit)
-  expect((await state(page)).hash).toBe(sourced.hash)
-  await page.getByRole('button', { name: '取消室外预览', exact: true }).click()
-  expect((await state(page)).hash).toBe(sourced.hash)
-  await panel.getByRole('button', { name: '预览规则驱动岩岛布景', exact: true }).click()
-  await expect(page.getByRole('checkbox', { name: '确认完整影响范围', exact: true })).toBeVisible({ timeout: 90000 })
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click(); await saved(page)
-  const dressed = await state(page)
-  // Adoption stamps updatedAt after preparation; compare the edit itself.
-  expect(dressingCost).toBe(manualChangedTargets(sourced.document, { ...dressed.document, updatedAt: sourced.document.updatedAt },
-    { before: { appearance: sourced.appearance }, after: { appearance: dressed.appearance } }).length)
+  const lowerCluster = Object.values(dressed.document.decorationClusters).find(cluster => cluster.supportRef.id === 'terrain-low')!
+  expect(lowerCluster.maxInstances).toBe(20)
+  expect(Object.values(lowerCluster.members).filter(member => member.entityId && member.state === 'managed').length).toBeLessThanOrEqual(20)
   expect(dressed.document.revision).toBe(sourced.document.revision + 1)
   expect(Object.values(dressed.document.surfaceRules).map(rule => rule.field).sort()).toEqual(['grass', 'material', 'shrubs', 'trees'])
   expect(Object.keys(dressed.document.decorationClusters)).toHaveLength(4)
@@ -208,17 +228,10 @@ test('Worker island keeps its base through current v1 surface-rule dressing, com
 
   const beforeCliff = await state(page)
   await panel.getByRole('button', { name: '预览高台崖面细节', exact: true }).click()
-  await expect(page.getByRole('checkbox', { name: '确认完整影响范围', exact: true })).toBeVisible({ timeout: 90000 })
-  const cliffReview = await review.innerText()
-  expect(cliffReview).toMatch(/实际操作范围 · \d+ 项/)
-  expect((await state(page)).hash).toBe(beforeCliff.hash)
-  await page.getByRole('button', { name: '取消室外预览', exact: true }).click()
-  expect((await state(page)).hash).toBe(beforeCliff.hash)
-  await panel.getByRole('button', { name: '预览高台崖面细节', exact: true }).click()
-  await expect(page.getByRole('checkbox', { name: '确认完整影响范围', exact: true })).toBeVisible({ timeout: 90000 })
-  await page.getByRole('checkbox', { name: '确认完整影响范围', exact: true }).check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click(); await saved(page)
+  await expectDirectEdit(page)
+  await saved(page)
   const cliff = await state(page)
+  expect(cliff.document.visual).not.toEqual(beforeCliff.document.visual)
   expect(cliff.document.revision).toBe(beforeCliff.document.revision + 1)
   expect(cliff.document.props).toEqual(beforeCliff.document.props)
   expect(cliff.document.terrainAreas).toEqual(beforeCliff.document.terrainAreas)
@@ -264,11 +277,11 @@ test('Worker island keeps its base through current v1 surface-rule dressing, com
   expect(proof.outputs.find(row => row.name === 'gm')!.hash).toBe(proof.outputs.find(row => row.name === 'player')!.hash)
   for (const row of proof.outputs) await writeFile(`${root}/island-${row.name}-4k.png`, Buffer.from(row.png, 'base64'))
   await writeFile(`${root}/island-dressed.sceneweave`, Buffer.from(proof.package, 'base64'))
-  await writeFile(`${root}/proof.json`, JSON.stringify({ ...proof, sourceReview, dressingReview, cliffReview, errors, external, package: undefined, outputs: proof.outputs.map(({ png: _png, ...row }) => row) }, null, 2))
+  await writeFile(`${root}/proof.json`, JSON.stringify({ ...proof, sourceReview, dressingCost, dressingLimit, errors, external, package: undefined, outputs: proof.outputs.map(({ png: _png, ...row }) => row) }, null, 2))
   await info.attach('island-ui.png', { body: await page.screenshot(), contentType: 'image/png' })
 
   await openTerrainTask(page, '布置植被')
-  const decorations = page.getByRole('region', { name: '簇状布景', exact: true })
+  const decorations = page.getByRole('region', { name: '布置植被', exact: true })
   const treeBaseline = await state(page)
   expect(treeBaseline.hash).toBe(proof.hash)
   const canopyDefinitionId = 'terrain-variants-v1-prop-tree-wind-oak'
@@ -289,27 +302,22 @@ test('Worker island keeps its base through current v1 surface-rule dressing, com
   await decorations.getByLabel('地表规则支撑地形面', { exact: true }).selectOption(target.target.areaId)
   await decorations.getByLabel('地表规则画笔半径', { exact: true }).fill(String(target.radiusMm))
   await decorations.getByLabel('区域植被种子', { exact: true }).fill(target.seed)
+  const startTreeBrush = decorations.getByRole('button', { name: '开始地表涂绘', exact: true })
   const drawTree = async () => {
-    await decorations.getByRole('button', { name: '开始地表涂绘', exact: true }).click()
+    await startTreeBrush.click()
     const canvas = page.getByLabel('材质场景主持人预览', { exact: true }), box = await canvas.boundingBox()
     if (!box) throw new Error('Expected the real scene canvas for the tree-rule brush.')
     const bounds = treeBaseline.document.exportBoundsMm
     await page.mouse.click(box.x + box.width * (target.target.point.x - bounds.x) / bounds.width,
       box.y + box.height * (target.target.point.y - bounds.y) / bounds.height)
   }
-  const confirmation = page.getByRole('checkbox', { name: '确认完整影响范围', exact: true })
-  await drawTree()
-  await expect(confirmation).toBeVisible({ timeout: 90_000 })
-  const canopyReview = await page.locator('.asset-structure-preview').innerText()
-  expect(canopyReview).toMatch(/区域植被预计\d+件，候选\d+件/)
+  await startTreeBrush.click()
   expect((await state(page)).hash).toBe(treeBaseline.hash)
-  await writeFile(`${root}/tree-rule-candidate.txt`, canopyReview)
-  await page.getByRole('button', { name: '取消室外预览', exact: true }).click()
+  await decorations.getByRole('button', { name: '取消当前笔迹', exact: true }).click()
   expect((await state(page)).hash).toBe(treeBaseline.hash)
   await drawTree()
-  await expect(confirmation).toBeVisible({ timeout: 90_000 })
-  await confirmation.check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click(); await saved(page)
+  await expectDirectEdit(page)
+  await saved(page)
   const planted = await state(page)
   expect(planted.document.sceneId).toBe(treeBaseline.document.sceneId)
   expect(planted.document.schemaVersion).toBe(1)
@@ -335,10 +343,8 @@ test('Worker island keeps its base through current v1 surface-rule dressing, com
   const ruleEntry = decorations.getByLabel('已有地表规则', { exact: true }).locator('.asset-entry').last()
   await expect(ruleEntry).toContainText('树木')
   await ruleEntry.getByRole('button', { name: '调整覆盖', exact: true }).click()
-  await expect(confirmation).toBeVisible({ timeout: 90_000 })
-  expect((await state(page)).hash).toBe(beforeCoverageEdit.hash)
-  await confirmation.check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click(); await saved(page)
+  await expectDirectEdit(page)
+  await saved(page)
   const adjusted = await state(page), adjustedRule = adjusted.document.surfaceRules[treeRule.id]
   expect(adjusted.document.revision).toBe(beforeCoverageEdit.document.revision + 1)
   expect(adjustedRule.field).toBe('trees')
@@ -373,16 +379,20 @@ test('Worker island keeps its base through current v1 surface-rule dressing, com
   const grassBounds = beforeGrass.document.exportBoundsMm
   await page.mouse.click(grassBox.x + grassBox.width * (brushTarget.point.x - grassBounds.x) / grassBounds.width,
     grassBox.y + grassBox.height * (brushTarget.point.y - grassBounds.y) / grassBounds.height)
-  await expect(confirmation).toBeVisible({ timeout: 90_000 })
-  const paintedReview = await page.locator('.asset-structure-preview').innerText()
-  expect(paintedReview).toMatch(/区域植被预计\d+件，候选\d+件/)
-  expect((await state(page)).hash).toBe(beforeGrass.hash)
-  await confirmation.check()
-  await page.getByRole('button', { name: '采用室外修改', exact: true }).click(); await saved(page)
+  await expectDirectEdit(page)
+  await saved(page)
   const painted = await state(page)
   expect(painted.document.revision).toBe(beforeGrass.document.revision + 1)
   expect(Object.keys(painted.document.surfaceRules)).toHaveLength(Object.keys(beforeGrass.document.surfaceRules).length + 1)
   expect(Object.values(painted.document.surfaceRules).filter(rule => rule.field === 'grass')).toHaveLength(Object.values(beforeGrass.document.surfaceRules).filter(rule => rule.field === 'grass').length + 1)
+  const grassRule = Object.values(painted.document.surfaceRules).find(rule => rule.field === 'grass' && !beforeGrass.document.surfaceRules[rule.id])
+  if (!grassRule || grassRule.field !== 'grass') throw new Error('Expected the new grass surface rule')
+  const grassCluster = painted.document.decorationClusters[grassRule.clusterId]
+  const grassEstimate = estimateSurfaceRegionInstances(painted.document, grassCluster.palette, {
+    polygons: grassRule.regionsMm.map(region => ({ outer: region.outerMm, holes: region.holesMm })), coveragePpm: grassRule.coveragePpm,
+  })
+  const grassMembers = Object.values(grassCluster.members).filter(member => member.entityId && member.state === 'managed').length
+  expect(grassMembers).toBeLessThanOrEqual(grassEstimate)
   expect(painted.document.terrainAreas).toEqual(base.document.terrainAreas)
   expect(painted.document.paths).toEqual(base.document.paths)
   for (const [id, prop] of Object.entries(base.document.props)) expect(painted.document.props[id]).toEqual(prop)
@@ -438,7 +448,7 @@ test('Worker island keeps its base through current v1 surface-rule dressing, com
   await writeFile(`${root}/island-surface-rules.sceneweave`, Buffer.from(surfaceIo.package, 'base64'))
   await writeFile(`${root}/surface-rule-proof.json`, JSON.stringify({ sceneId: surfaceCold.document.sceneId,
     tree: { ruleId: treeRule.id, region: target.regionsMm, initialCoverage, adjustedCoverage: adjustedRule.coveragePpm,
-      managedMembers: target.managedCount, candidate: canopyReview }, grass: { candidate: paintedReview, revision: painted.document.revision },
+      managedMembers: target.managedCount }, grass: { ruleId: grassRule.id, estimatedMembers: grassEstimate, managedMembers: grassMembers, revision: painted.document.revision },
     coldHash: surfaceCold.hash, packageHash: surfaceIo.hash,
     outputs: surfaceIo.outputs.map(({ png: _png, ...row }) => row), crops: surfaceIo.crops.map(({ png, name }) => ({ name, bytes: Buffer.from(png, 'base64').byteLength })), errors, external }, null, 2))
   expect(errors).toEqual([]); expect(external).toEqual([])

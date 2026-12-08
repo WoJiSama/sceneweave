@@ -1,30 +1,21 @@
 import { openWorkspaceModule } from './workspace-navigation-helpers'
 import { expect, test, type Page } from '@playwright/test'
-import { readFile } from 'node:fs/promises'
-import { unzipSync } from 'fflate'
 import { createServer } from 'vite'
+import { measureCommandBudget, selectManualTransactionBudget } from '../src/shared/budget/command-budget'
+import { keyboardProjectBackup } from './keyboard-ux-helpers'
+import { expectDirectEdit } from './workspace-ux-helpers'
 
 const TITLE = 'T2 普通事务分档自检'
 
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 90000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 90000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 90000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 90000 })
 }
-async function backup(page: Page, file: string) {
-  const menu = page.locator('.workspace-export-menu')
-  if (!await menu.evaluate(node => (node as HTMLDetailsElement).open)) await menu.locator('summary').click()
-  const pending = page.waitForEvent('download')
-  await menu.getByRole('button', { name: '备份可编辑工程 · 含秘密', exact: true }).click()
-  await (await pending).saveAs(file); await saved(page)
-  const files = unzipSync(new Uint8Array(await readFile(file)))
-  return JSON.parse(new TextDecoder().decode(files['scene.json']))
-}
-
 test('normal UI moves 500 layer members in one frozen tier and preserves undo, redo and cold reopen', async ({ page }, info) => {
   test.setTimeout(240000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  // SSR prepares an ordinary project file; all editing, review, persistence and
+  // SSR prepares an ordinary project file; all editing, persistence and
   // readback below use the normal production UI and exported project bytes.
   const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
   let bytes: Uint8Array, layerId: string, layerName: string
@@ -52,6 +43,7 @@ test('normal UI moves 500 layer members in one frozen tier and preserves undo, r
   await (await chooser).setFiles({ name: 'manual-tier.sceneweave', mimeType: 'application/octet-stream', buffer: Buffer.from(bytes) })
   await expect(page.getByTestId('outdoor-workbench')).toBeVisible()
   await saved(page)
+  const before = await keyboardProjectBackup(page, info.outputPath('before.sceneweave'))
   await openWorkspaceModule(page, '场景')
   const layers = page.getByRole('region', { name: '用户图层', exact: true })
   await layers.getByRole('button', { name: `查看图层 ${layerName}`, exact: true }).click()
@@ -63,21 +55,25 @@ test('normal UI moves 500 layer members in one frozen tier and preserves undo, r
   await layers.getByRole('button', { name: '移动所选到图层 · 500', exact: true }).click()
   await layers.getByLabel('图层操作目标', { exact: true }).selectOption('target')
   await layers.getByRole('button', { name: '预览图层修改', exact: true }).click()
-  const review = page.getByRole('region', { name: '候选审阅', exact: true })
-  await expect(review).toBeVisible()
-  await review.locator('details.composition-preview-details > summary').click()
-  const details = page.getByLabel('普通事务保护详情', { exact: true })
-  await expect(details).not.toHaveAttribute('open', '')
-  await details.locator('summary').click()
-  await expect(details.getByText('编辑目标', { exact: true })).toBeVisible()
-  await expect(details).toContainText('500 / 512')
-  await page.getByRole('button', { name: '采用图层修改', exact: true }).click(); await saved(page)
-  const first = await backup(page, info.outputPath('adopted.sceneweave'))
+  await expectDirectEdit(page)
+  await saved(page)
+  const adopted = await keyboardProjectBackup(page, info.outputPath('adopted.sceneweave'))
+  const first = adopted.document
+  const beforeMetadata = { historyIdentity: before.identity, appearance: before.appearance }
+  const tier = selectManualTransactionBudget({ document: before.document, ...beforeMetadata }, 500)
+  expect(tier).toMatchObject({ tierId: 'standard', semanticTargets: 512 })
+  // Admission measures the move before adoption stamps the saved document.
+  const preparedDocument = { ...first, updatedAt: before.document.updatedAt }
+  const usage = measureCommandBudget(before.document, preparedDocument, {
+    before: beforeMetadata,
+    after: { historyIdentity: adopted.identity, appearance: adopted.appearance },
+  }, {}, tier)
+  expect(usage.semanticTargets).toBe(500)
   expect(first.revision).toBe(1); expect(Object.keys(first.props)).toHaveLength(500)
-  expect(Object.values(first.entityLayers).every(id => id === 'target')).toBe(true)
+  expect(first.entityLayers).toEqual(Object.fromEntries(Object.keys(before.document.props).map(id => [id, 'target'])))
   await page.getByRole('button', { name: '撤销编辑', exact: true }).click(); await saved(page)
-  const undone = await backup(page, info.outputPath('undone.sceneweave'))
-  expect(undone.revision).toBe(2); expect(Object.values(undone.entityLayers).every(id => id === layerId)).toBe(true)
+  const { document: undone } = await keyboardProjectBackup(page, info.outputPath('undone.sceneweave'))
+  expect(undone.revision).toBe(2); expect(undone.entityLayers).toEqual(before.document.entityLayers)
   await page.getByRole('button', { name: '重做编辑', exact: true }).click(); await saved(page)
   await page.screenshot({ path: info.outputPath('manual-tier.png'), fullPage: true })
   await page.reload()
@@ -85,7 +81,7 @@ test('normal UI moves 500 layer members in one frozen tier and preserves undo, r
   await page.locator('.home-project-row').filter({ has: page.getByRole('heading', { name: TITLE, exact: true }) })
     .getByRole('button', { name: '打开', exact: true }).click()
   await saved(page)
-  const cold = await backup(page, info.outputPath('cold.sceneweave'))
+  const { document: cold } = await keyboardProjectBackup(page, info.outputPath('cold.sceneweave'))
   expect(cold.revision).toBe(3); expect(cold.props).toEqual(first.props); expect(cold.entityLayers).toEqual(first.entityLayers)
   expect(JSON.stringify(cold)).not.toContain('budgetProfile'); expect(errors).toEqual([])
 })

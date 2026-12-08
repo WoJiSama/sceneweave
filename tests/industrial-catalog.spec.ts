@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openOutdoorTask, openSceneObjects, openSceneSettings, openVisualTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 import { acknowledgeAssetQuality } from './asset-quality-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
@@ -12,10 +12,15 @@ const steelPavingId = 'industrial-cyberpunk-material-deck-v2'
 test.use({ actionTimeout: 15_000 })
 const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 
-async function adopt(page: Page, kind: '组件' | '室外' | '结构' | '视觉') {
-  if (kind === '组件') await acknowledgeAssetQuality(page)
-  else await review(page).getByLabel('确认完整影响范围', { exact: true }).check()
-  await review(page).getByRole('button', { name: `采用${kind}修改`, exact: true }).click()
+async function expectSavedDirectEdit(page: Page) {
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
+}
+
+async function expectSavedFloorArtworkEdit(page: Page, action: '设置' | '移除') {
+  const notice = page.getByRole('status').and(page.locator('.asset-notice[data-floating="true"]'))
+  await expect(notice).toHaveText(`已${action}楼层底图（Ctrl+Z 可撤销）`, { timeout: 90_000 })
+  await expect(page.getByRole('region', { name: '候选审阅', exact: true, includeHidden: true })).toHaveCount(0)
   await keyboardWorkspaceSaved(page)
 }
 
@@ -29,14 +34,16 @@ async function terrain(page: Page, material: string, outline: string, elevationM
     await elevation.fill(String(elevationMetres))
     await elevation.press('Tab')
   }
-  await panel.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adopt(page, '室外')
+  await panel.getByRole('button', { name: '创建地面', exact: true }).click()
+  await expectSavedDirectEdit(page)
 }
 
-async function pixels(page: Page, filename: string, audience: 'player' | 'gm') {
-  const download = page.waitForEvent('download')
-  await (await mapExportButton(page, audience)).click()
-  await (await download).saveAs(filename)
+async function pixels(page: Page, filename: string, audience: 'player' | 'gm', longEdgePx?: number) {
+  const button = await mapExportButton(page, audience, longEdgePx)
+  await expect(button).toBeEnabled({ timeout: 30_000 })
+  const [download] = await Promise.all([page.waitForEvent('download', { timeout: 120_000 }), button.click()])
+  await download.saveAs(filename)
+  await keyboardWorkspaceSaved(page)
   await page.locator('details.workspace-export-menu > summary').click()
   const image = PNG.sync.read(await readFile(filename)) as { width: number; height: number; data: Uint8Array }
   return (u: number, v: number) => {
@@ -55,6 +62,10 @@ async function editorPixel(page: Page, u: number, v: number) {
 test('a hand-drawn steel bridge clears an existing platform railing and extends paving at a supported joint', async ({ page }, info) => {
   test.setTimeout(120_000)
   await createKeyboardProject(page, '钢桥接合', { widthMeters: 22, heightMeters: 20 })
+  const style = await openVisualTask(page, '画风')
+  await style.getByRole('checkbox', { name: '明快桌游手绘质感', exact: true }).uncheck()
+  await style.getByRole('button', { name: '采用画风', exact: true }).click()
+  await expectSavedDirectEdit(page)
   await terrain(page, '', '4000,1200\n16000,1200\n16000,4800\n4000,4800', 4)
   await terrain(page, '', '4000,17380\n16000,17380\n16000,19800\n4000,19800', 4)
   const platforms = await keyboardProjectBackup(page, info.outputPath('bridge-platforms.sceneweave'))
@@ -62,7 +73,7 @@ test('a hand-drawn steel bridge clears an existing platform railing and extends 
   const fence = await openOutdoorTask(page, '实体围栏')
   await fence.getByLabel('护栏平台', { exact: true }).selectOption(north.id)
   await fence.getByRole('button', { name: '预览平台护栏', exact: true }).click()
-  await adopt(page, '室外')
+  await expectSavedDirectEdit(page)
   const before = await keyboardProjectBackup(page, info.outputPath('railing-before-bridge.sceneweave'))
   const bound = Object.values(before.document.visual.base.base.boundaries).find(row => row.fence?.platformBinding?.platformId === north.id)!
   expect(bound.fence!.recipe.gaps ?? []).toEqual([])
@@ -75,7 +86,7 @@ test('a hand-drawn steel bridge clears an existing platform railing and extends 
   await openDetailsBySummary(form, /^工业桥构件$/)
   await form.getByLabel('显示梁腹和下层投影', { exact: true }).check()
   await form.getByRole('button', { name: '预览桥梁', exact: true }).click()
-  await adopt(page, '室外')
+  await expectSavedDirectEdit(page)
   const joined = await keyboardProjectBackup(page, info.outputPath('railing-and-bridge.sceneweave'))
   const updated = joined.document.visual.base.base.boundaries[bound.id]
   expect(updated.fence!.platformBinding).toEqual(bound.fence!.platformBinding)
@@ -98,8 +109,8 @@ test('paving follows both legs of a newly drawn road through the ordinary editor
   await openDetailsBySummary(form, /^精确坐标 · 道路中心线$/)
   await form.getByLabel('室外坐标', { exact: true }).fill('3700,6600\n12500,6600\n12500,15500')
   await form.getByLabel('道路材质', { exact: true }).selectOption('b2-m-03')
-  await form.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adopt(page, '室外')
+  await form.getByRole('button', { name: '铺设道路', exact: true }).click()
+  await expectSavedDirectEdit(page)
   const before = await keyboardProjectBackup(page, info.outputPath('hand-drawn-road-before.sceneweave'))
   const beforePixel = await pixels(page, info.outputPath('hand-drawn-road-world.png'), 'player')
   const road = Object.values(before.document.paths)[0]
@@ -107,11 +118,11 @@ test('paving follows both legs of a newly drawn road through the ordinary editor
 
   const pavement = await openVisualTask(page, '铺装')
   await pavement.getByLabel('视觉铺装对象', { exact: true }).selectOption(road.id)
-  await openDetailsBySummary(pavement, /^对齐与相位/)
+  await openDetailsBySummary(pavement, /^对齐与偏移$/)
   await pavement.getByRole('combobox', { name: '对齐', exact: true }).selectOption('route')
   await pavement.getByLabel('视觉相对路线方向 °', { exact: true }).fill('90')
-  await pavement.getByRole('button', { name: '预览铺装', exact: true }).click()
-  await adopt(page, '视觉')
+  await pavement.getByRole('button', { name: '应用材质', exact: true }).click()
+  await expectSavedDirectEdit(page)
   const after = await keyboardProjectBackup(page, info.outputPath('hand-drawn-road-route.sceneweave'))
   expect(after.document.paths[road.id]).toEqual({ ...road, surfaceStyle: {
     base: { ...road.surfaceStyle!.base, alignment: 'route', rotationDeg: 90 }, overlays: [],
@@ -133,6 +144,7 @@ test('adopts industrial fixed sources and stacks independently editable floors i
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '工业赛博朋克楼层叠绘')
   const materials = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(materials, /^素材专题$/)
   const packs = materials.getByLabel('主题素材包', { exact: true })
   await openDetailsBySummary(packs, /^主题素材包 ·/)
   await packs.getByLabel('查找主题包', { exact: true }).fill('赛博朋克')
@@ -142,7 +154,12 @@ test('adopts industrial fixed sources and stacks independently editable floors i
   await packs.getByRole('button', { name: '全选包内素材', exact: true }).click()
   await packs.getByRole('button', { name: '预览添加所选 33 项主题素材', exact: true }).click()
   await expect(review(page)).toContainText('33 项素材', { timeout: 90_000 })
-  await adopt(page, '组件')
+  await expect(review(page).getByRole('region', { name: '素材质量初筛', exact: true })).toBeVisible({ timeout: 90_000 })
+  await acknowledgeAssetQuality(page)
+  const applySources = review(page).getByRole('button', { name: '应用修改', exact: true })
+  await expect(applySources).toBeEnabled()
+  await applySources.click()
+  await keyboardWorkspaceSaved(page)
   const stored = await keyboardProjectBackup(page, info.outputPath('industrial-sources.sceneweave'))
   const lower = Object.keys(stored.document.floors)[0]
   expect(stored.document.materials[steelPavingId]).toMatchObject({ applicableSurfaces: expect.arrayContaining(['path']),
@@ -153,7 +170,9 @@ test('adopts industrial fixed sources and stacks independently editable floors i
 
   await terrain(page, 'industrial-cyberpunk-material-concrete-v1', '1000,1000\n10100,1000\n10100,9200\n1000,9200')
   const layout = await keyboardProjectBackup(page, info.outputPath('industrial-lower.sceneweave'))
-  const platform = Object.keys(layout.document.terrainAreas)[0]
+  const platforms = Object.keys(layout.document.terrainAreas).filter(id => !stored.document.terrainAreas[id])
+  expect(platforms).toHaveLength(1)
+  const [platform] = platforms
   const pipeForm = await openOutdoorTask(page, '实体围栏')
   await pipeForm.getByLabel('重复源节', { exact: true }).selectOption('prefab:' + pipeStyleId)
   await openDetailsBySummary(pipeForm, /^精确坐标 · 围栏路线$/)
@@ -166,7 +185,7 @@ test('adopts industrial fixed sources and stacks independently editable floors i
     await input.press('Tab')
   }
   await pipeForm.getByRole('button', { name: '预览实体围栏', exact: true }).click()
-  await adopt(page, '室外')
+  await expectSavedDirectEdit(page)
 
   const objects = await openSceneObjects(page)
   await objects.getByLabel('搜索场景对象', { exact: true }).fill(platform)
@@ -179,7 +198,7 @@ test('adopts industrial fixed sources and stacks independently editable floors i
   await stroke.fill('0.32')
   await stroke.press('Tab')
   await inspector.getByRole('button', { name: '预览平台边缘', exact: true }).click()
-  await adopt(page, '室外')
+  await expectSavedDirectEdit(page)
 
   const settings = await openSceneSettings(page)
   await openDetailsBySummary(settings, /^楼层管理 ·/)
@@ -190,7 +209,7 @@ test('adopts industrial fixed sources and stacks independently editable floors i
     await input.fill('12'); await input.press('Tab')
   }
   await floors.getByRole('button', { name: '预览新建楼层', exact: true }).click()
-  await adopt(page, '结构')
+  await expectSavedDirectEdit(page)
   const floorPicker = page.getByRole('combobox', { name: '当前楼层', exact: true })
   await floorPicker.selectOption({ label: '吊运甲板' })
   const upper = await floorPicker.inputValue()
@@ -199,11 +218,12 @@ test('adopts industrial fixed sources and stacks independently editable floors i
   const blankEditorPixel = await editorPixel(page, .22, .22)
 
   const scene = await openWorkspaceModule(page, '场景')
+  await openDetailsBySummary(scene, /^更多场景工具（/)
   const underlay = scene.getByLabel('楼层叠绘', { exact: true })
   await openDetailsBySummary(scene, /^楼层叠绘$/)
   await underlay.getByLabel('下方楼层', { exact: true }).selectOption(lower)
   await underlay.getByRole('button', { name: '预览楼层叠绘', exact: true }).click()
-  await adopt(page, '结构')
+  await expectSavedDirectEdit(page)
   await expect.poll(() => editorPixel(page, .22, .22)).not.toEqual(blankEditorPixel)
   const combined = await pixels(page, info.outputPath('industrial-combined-player.png'), 'player')
   expect(combined(.22, .22)).not.toEqual(standalone(.22, .22))
@@ -235,11 +255,12 @@ test('adopts industrial fixed sources and stacks independently editable floors i
     expect(keyboardResourceHashes(reopened.hashes)).toEqual(keyboardResourceHashes(saved.hashes))
     expect(reopened.document.visual.base.base.boundaries[pipe.id]).toEqual(pipe)
     const scene = await openWorkspaceModule(editor, '场景')
+    await openDetailsBySummary(scene, /^更多场景工具（/)
     await openDetailsBySummary(scene, /^楼层叠绘$/)
     await expect(scene.getByLabel('下方楼层', { exact: true })).toHaveValue(lower)
     await scene.getByLabel('下方楼层', { exact: true }).selectOption('')
     await scene.getByRole('button', { name: '预览楼层叠绘', exact: true }).click()
-    await adopt(editor, '结构')
+    await expectSavedDirectEdit(editor)
     const edited = await keyboardProjectBackup(editor, info.outputPath('industrial-reedited.sceneweave'))
     expect(edited.document.floors[upper].underlayFloorId).toBeUndefined()
     expect(edited.document.sceneId).toBe(reopened.document.sceneId)
@@ -250,9 +271,10 @@ test('adopts industrial fixed sources and stacks independently editable floors i
 
 
 test('generates, edits and reopens both industrial scenes with replaceable floor artwork', async ({ page, browser }, info) => {
-  test.setTimeout(650_000)
+  test.setTimeout(900_000)
   await createKeyboardProject(page, '工业代表场景下载')
   const materials = await openWorkspaceModule(page, '素材')
+  await openDetailsBySummary(materials, /^素材专题$/)
   const packs = materials.getByLabel('主题素材包', { exact: true })
   await openDetailsBySummary(packs, /^主题素材包 ·/)
   await packs.getByLabel('选择主题包', { exact: true }).selectOption('industrial')
@@ -362,7 +384,7 @@ test('generates, edits and reopens both industrial scenes with replaceable floor
         await glassDepth.fill('6.15')
         await glassDepth.press('Tab')
         await inspector.getByRole('button', { name: '预览建筑立面', exact: true }).click()
-        await adopt(editor, '室外')
+        await expectSavedDirectEdit(editor)
         const glass = await pixels(editor, info.outputPath(title + '-glass-landing.png'), 'gm')
         const bounds = document.floors.upper.outputBoundsMm!
         const at = (read: typeof glass, x: number, y: number) => read((x - bounds.x) / bounds.width, (y - bounds.y) / bounds.height)
@@ -378,7 +400,7 @@ test('generates, edits and reopens both industrial scenes with replaceable floor
       await depthInput.fill(String(depth / 1000))
       await depthInput.press('Tab')
       await inspector.getByRole('button', { name: '预览建筑立面', exact: true }).click()
-      await adopt(editor, '室外')
+      await expectSavedDirectEdit(editor)
 
       const lamp = Object.values(document.props).find(prop => prop.floorId === 'upper'
         && prop.id.startsWith('upper-pole-lamp-') && prop.definitionRef?.id === 'industrial-cyberpunk-prop-pole-lamp-v2')!
@@ -396,12 +418,12 @@ test('generates, edits and reopens both industrial scenes with replaceable floor
       await expect(glowRadius).toHaveValue(String(lamp.appearance.glow!.radiusMm))
       await glowRadius.fill('2350')
       await inspector.getByRole('button', { name: '预览外观调整', exact: true }).click()
-      await review(editor).getByRole('button', { name: '采用组件修改', exact: true }).click()
-      await keyboardWorkspaceSaved(editor)
+      await expectSavedDirectEdit(editor)
 
       await floor.selectOption(backdrop)
       await keyboardWorkspaceSaved(editor)
       const scene = await openWorkspaceModule(editor, '场景')
+      await openDetailsBySummary(scene, /^更多场景工具（/)
       await openDetailsBySummary(scene, /^楼层底图$/)
       const artwork = scene.getByLabel('楼层底图', { exact: true })
       await artwork.getByLabel('底图文件', { exact: true }).setInputFiles({ name: 'alternate-backdrop.png', mimeType: 'image/png', buffer: backgroundBytes })
@@ -409,19 +431,23 @@ test('generates, edits and reopens both industrial scenes with replaceable floor
       await artwork.getByLabel('底图许可', { exact: true }).fill('Original test pixels permitted for embedding.')
       await artwork.getByLabel('允许将底图嵌入工程和出图', { exact: true }).check()
       await artwork.getByRole('button', { name: '预览更换底图', exact: true }).click()
-      await adopt(editor, '结构')
+      await expectSavedFloorArtworkEdit(editor, '设置')
       await editor.getByRole('button', { name: '撤销编辑', exact: true }).click()
       await keyboardWorkspaceSaved(editor)
+      await openDetailsBySummary(scene, /^楼层底图$/)
       await expect(artwork).toContainText('Sceneweave original industrial cyberpunk artwork')
       await editor.getByRole('button', { name: '重做编辑', exact: true }).click()
       await keyboardWorkspaceSaved(editor)
-      await expect(artwork).toContainText('Sceneweave original browser test backdrop')
       await openDetailsBySummary(scene, /^楼层底图$/)
+      await expect(artwork).toContainText('Sceneweave original browser test backdrop')
       await artwork.getByRole('button', { name: '预览清除底图', exact: true }).click()
-      await adopt(editor, '结构')
+      await expectSavedFloorArtworkEdit(editor, '移除')
+      await openDetailsBySummary(scene, /^楼层底图$/)
       await expect(artwork.getByRole('button', { name: '预览清除底图', exact: true })).toHaveCount(0)
       await editor.getByRole('button', { name: '撤销编辑', exact: true }).click()
       await keyboardWorkspaceSaved(editor)
+      await openDetailsBySummary(scene, /^楼层底图$/)
+      await expect(artwork).toContainText('Sceneweave original browser test backdrop')
 
       await floor.selectOption('upper')
       await keyboardWorkspaceSaved(editor)
@@ -450,8 +476,14 @@ test('generates, edits and reopens both industrial scenes with replaceable floor
         expect(cold.document.props[lamp.id]).toEqual(edited.document.props[lamp.id])
         expect(cold.document.paths).toEqual(edited.document.paths)
         expect(keyboardResourceHashes(cold.hashes)).toEqual(keyboardResourceHashes(edited.hashes))
+        const style = await openVisualTask(reopened, '画风')
+        await style.getByRole('checkbox', { name: '明快桌游手绘质感', exact: true }).uncheck()
+        await style.getByRole('button', { name: '采用画风', exact: true }).click()
+        await expect(reopened.getByRole('status').and(reopened.locator('.asset-notice[data-floating="true"]'))).toContainText('Ctrl+Z 可撤销', { timeout: 60_000 })
+        await keyboardWorkspaceSaved(reopened)
+        // These exports sample the solid replacement artwork.
         for (const audience of ['player', 'gm'] as const) {
-          const pixel = await pixels(reopened, info.outputPath(title + '-' + audience + '.png'), audience)
+          const pixel = await pixels(reopened, info.outputPath(title + '-' + audience + '.png'), audience, 1024)
           expect(pixel(.02, .02)).toEqual([77, 33, 54, 255])
         }
       } finally { await reimport.close() }

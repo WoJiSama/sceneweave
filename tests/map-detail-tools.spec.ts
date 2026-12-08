@@ -7,34 +7,17 @@ import type { SceneDocument } from '../src/shared/model/scene'
 import type { ProjectManifest } from '../src/shared/project/file'
 import { applyCompositionCommands } from '../src/shared/appearance/commands'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openWorkspaceModule } from './workspace-navigation-helpers'
-import { openDetailsBySummary } from './workspace-ux-helpers'
+import { openOutdoorTask, openTerrainTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, openDetailsBySummary, openNewScene } from './workspace-ux-helpers'
 
 type Point = { x: number; y: number }
 type Bounds = Point & { width: number; height: number }
 const reviewFor = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 
-async function outdoorTools(page: Page, task: '地形与高程' | '道路'): Promise<Locator> {
-  const resources = await openWorkspaceModule(page, '地形')
-  await resources.getByRole('group', { name: '室外任务', exact: true }).getByRole('button', { name: new RegExp(`^${task}`) }).click()
-  const inspector = page.getByTestId('workspace-inspector')
-  await expect(inspector).toHaveAttribute('data-open', 'true')
-  return inspector.locator('.outdoor-panel.workspace-tool-parameters')
-}
-
 async function commitNumber(scope: Locator, label: string, value: string): Promise<void> {
   const input = scope.getByLabel(label, { exact: true })
   await input.fill(value)
   await input.press('Tab')
-}
-
-async function adoptOutdoor(page: Page): Promise<void> {
-  const review = reviewFor(page)
-  await expect(review).toBeVisible()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用室外修改', exact: true }).click()
-  await expect(review).toHaveCount(0)
-  await keyboardWorkspaceSaved(page)
 }
 
 /** Resolve real pointer coordinates from the rendered map, without an editor test API. */
@@ -65,7 +48,8 @@ async function startElevation(page: Page, areaId: string): Promise<Locator> {
   await scene.getByRole('group', { name: '场景对象分类', exact: true }).getByRole('button', { name: '结构', exact: true }).click()
   await scene.getByLabel('搜索场景对象', { exact: true }).fill(areaId)
   await scene.locator(`[data-entity-id="${areaId}"]`).click()
-  const resources = await openWorkspaceModule(page, '地形')
+  const resources = await openTerrainTask(page, '绘制地形')
+  await openDetailsBySummary(resources, /^进阶高程与自然组$/)
   await resources.getByRole('button', { name: '开始整面高程', exact: true }).click()
   const tools = page.getByTestId('workspace-inspector').getByRole('region', { name: '地形高程工具', exact: true })
   await expect(tools).toBeVisible()
@@ -73,19 +57,21 @@ async function startElevation(page: Page, areaId: string): Promise<Locator> {
   return tools
 }
 
-test('whole-surface elevation preserves saved material overlays through review, undo and cold reopen', async ({ page, browser }, info) => {
+test('whole-surface elevation preserves saved material overlays through direct apply, undo and cold reopen', async ({ page, browser }, info) => {
   test.setTimeout(180000)
   await createKeyboardProject(page, '带纯材质覆盖的整面升降')
-  const outdoor = await outdoorTools(page, '地形与高程')
+  const outdoor = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(outdoor, /^精确坐标 · 区域轮廓$/)
   await outdoor.getByLabel('室外坐标', { exact: true }).fill('3000,3000\n7000,3000\n7000,7000\n3000,7000')
-  await outdoor.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adoptOutdoor(page)
+  await outdoor.getByRole('button', { name: '创建地面', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const sourcePath = info.outputPath('plain.sceneweave')
   const plain = await keyboardProjectBackup(page, sourcePath)
   const archive = unzipSync(new Uint8Array(await readFile(sourcePath)))
   const document = JSON.parse(new TextDecoder().decode(archive['scene.json'])) as SceneDocument
-  const area = Object.values(document.terrainAreas)[0]
+  const area = Object.values(document.terrainAreas).find(area => !area.id.startsWith('canvas-ground-'))
+  if (!area) throw new Error('Expected the newly drawn surface above the canvas ground.')
   const paint = area.surfaceStyle!.base
   expect(document.materials[paint.materialRef.id].applicableSurfaces).toContain('terrain')
   area.surfaceStyle = { base: paint, overlays: [{ id: 'elevation-saved-material-overlay', paint: { ...paint, rotationDeg: 15, opacity: 0.65 },
@@ -121,7 +107,8 @@ test('whole-surface elevation preserves saved material overlays through review, 
     const tools = await startElevation(target, area.id)
     await commitNumber(tools, '整面目标高程', '0.3')
     await tools.getByRole('button', { name: '预览整面高程', exact: true }).click()
-    await adoptOutdoor(target)
+    await expectDirectEdit(target)
+    await keyboardWorkspaceSaved(target)
     const adopted = await keyboardProjectBackup(target, info.outputPath('painted-raised.sceneweave'))
     expect(adopted.document).toEqual({ ...before.document, revision: before.document.revision + 1, updatedAt: adopted.document.updatedAt,
       terrainAreas: { ...before.document.terrainAreas, [area.id]: { ...before.document.terrainAreas[area.id], groundElevationMm: 300 } } })
@@ -141,21 +128,24 @@ test('road canvas snaps by default, bypasses assistance while Shift is held and 
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '道路默认吸附与临时自由取点')
-  const tools = await outdoorTools(page, '道路')
+  const tools = await openOutdoorTask(page, '道路')
   await commitNumber(tools, '室外通路净宽', '1')
   await openDetailsBySummary(tools, /^精确坐标 · 道路中心线$/)
   const coordinates = tools.getByLabel('室外坐标', { exact: true })
   await coordinates.fill('3000,3000\n7000,3000')
-  await tools.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adoptOutdoor(page)
+  await tools.getByRole('button', { name: '铺设道路', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const before = await keyboardProjectBackup(page, info.outputPath('road-before.sceneweave'))
   expect(Object.keys(before.document.paths)).toHaveLength(1)
   const endpoint = { x: 7000, y: 3000 }
   expect(Object.values(before.document.paths)[0].centerlineMm).toEqual([{ x: 3000, y: 3000 }, endpoint])
 
-  await outdoorTools(page, '道路')
+  await openOutdoorTask(page, '道路')
   await openDetailsBySummary(tools, /^精确坐标 · 道路中心线$/)
   await tools.getByRole('button', { name: '在画布逐点绘制', exact: true }).click()
+  const viewport = page.getByRole('group', { name: '地图视口', exact: true })
+  const roadHint = viewport.locator('.asset-selection-notice[role="status"]')
   await page.getByRole('button', { name: '适应全图', exact: true }).click()
   await expect(page.getByLabel('地图缩放比例', { exact: true })).toHaveText('100%')
   // The offset is within the endpoint capture radius, but beyond the grid's
@@ -180,56 +170,61 @@ test('road canvas snaps by default, bypasses assistance while Shift is held and 
   await expect.poll(async () => (await readDraftPoints(coordinates)).at(-1)).toEqual(endpoint)
   await expect.poll(async () => (await readDraftPoints(coordinates)).length).toBe(3)
   await page.keyboard.down('Shift')
-  await expect(page.locator('.asset-viewport-hint')).toContainText('道路自由取点')
-  await coordinates.focus()
-  await expect(page.getByTestId('road-snap-target')).toHaveCount(0)
-  await expect(page.locator('.asset-viewport-hint')).toContainText('道路默认吸附')
-  await page.keyboard.up('Shift')
-  await page.getByRole('group', { name: '地图视口', exact: true }).focus()
+  try {
+    await expect(roadHint).toContainText('道路自由取点')
+    await coordinates.focus()
+    await expect(page.getByTestId('road-snap-target')).toHaveCount(0)
+    await expect(roadHint).toContainText('道路默认吸附')
+  } finally {
+    await page.keyboard.up('Shift')
+  }
+  await viewport.focus()
   await page.mouse.click(pointer.x, pointer.y)
   await expect.poll(async () => (await readDraftPoints(coordinates)).length).toBe(4)
   await expect.poll(async () => (await readDraftPoints(coordinates)).at(-1)).toEqual(endpoint)
   await expect(page.locator('.workspace-unified')).toHaveAttribute('data-revision', String(before.document.revision))
   await expect(reviewFor(page)).toHaveCount(0)
   await page.screenshot({ path: info.outputPath('road-snap-shift-restored.png'), animations: 'disabled' })
-  const viewport = page.getByRole('group', { name: '地图视口', exact: true })
   await viewport.focus()
   await viewport.press('Escape')
   await page.getByRole('button', { name: '取消室外草稿', exact: true }).click()
   await keyboardWorkspaceSaved(page)
   expect((await keyboardProjectBackup(page, info.outputPath('road-cancelled.sceneweave'))).hashes).toEqual(before.hashes)
-  await page.locator('.workspace-file-menu > summary').click()
-  await page.getByRole('group', { name: '文件操作', exact: true }).getByRole('button', { name: '新建空白场景', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
+  const dialog = await openNewScene(page)
   await dialog.getByLabel('场景名称', { exact: true }).fill('道路工具跨工程继续')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click()
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click()
   await expect(dialog).toHaveCount(0)
   await keyboardWorkspaceSaved(page)
-  const nextTools = await outdoorTools(page, '道路')
+  const nextTools = await openOutdoorTask(page, '道路')
   await nextTools.getByRole('button', { name: '在画布逐点绘制', exact: true }).click()
-  await expect(page.locator('.asset-viewport-hint')).toContainText('道路默认吸附')
-  await page.getByRole('group', { name: '地图视口', exact: true }).focus()
+  await expect(roadHint).toContainText('道路默认吸附')
+  await viewport.focus()
   await page.keyboard.down('Shift')
-  await expect(page.locator('.asset-viewport-hint')).toContainText('道路自由取点')
-  await page.keyboard.up('Shift')
-  await expect(page.locator('.asset-viewport-hint')).toContainText('道路默认吸附')
+  try {
+    await expect(roadHint).toContainText('道路自由取点')
+  } finally {
+    await page.keyboard.up('Shift')
+  }
+  await expect(roadHint).toContainText('道路默认吸附')
   expect(errors).toEqual([])
 })
 
-test('whole-surface wheel drafts require preview and adoption, cancel unchanged, undo once and leave normal wheel zoom intact', async ({ page }, info) => {
+test('whole-surface wheel drafts cancel unchanged, apply once and leave normal wheel zoom intact', async ({ page }, info) => {
   test.setTimeout(240000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, '整面高程草稿与撤销')
-  const outdoor = await outdoorTools(page, '地形与高程')
+  const outdoor = await openOutdoorTask(page, '地形与高程')
   await openDetailsBySummary(outdoor, /^精确坐标 · 区域轮廓$/)
   await outdoor.getByLabel('室外坐标', { exact: true }).fill('3000,3000\n7000,3000\n7000,7000\n3000,7000')
   await commitNumber(outdoor, '地形高程', '0')
-  await outdoor.getByRole('button', { name: '预览室外修改', exact: true }).click()
-  await adoptOutdoor(page)
+  await outdoor.getByRole('button', { name: '创建地面', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const before = await keyboardProjectBackup(page, info.outputPath('elevation-before.sceneweave'))
-  expect(Object.keys(before.document.terrainAreas)).toHaveLength(1)
-  const area = Object.values(before.document.terrainAreas)[0]
+  expect(Object.keys(before.document.terrainAreas)).toHaveLength(2)
+  const area = Object.values(before.document.terrainAreas).find(area => !area.id.startsWith('canvas-ground-'))
+  if (!area) throw new Error('Expected the newly drawn surface above the canvas ground.')
   expect(area.groundElevationMm).toBe(0)
   const revision = page.locator('.workspace-unified')
   const zoom = page.getByLabel('地图缩放比例', { exact: true })
@@ -283,19 +278,21 @@ test('whole-surface wheel drafts require preview and adoption, cancel unchanged,
   await expect(zoom).toHaveText('100%')
 
   const library = await openWorkspaceModule(page, '素材与布景')
+  await library.getByLabel('素材来源', { exact: true }).selectOption('starter')
   await library.getByLabel('搜索组件素材', { exact: true }).fill('铜色桌灯')
   await library.getByRole('button', { name: '查看素材 铜色桌灯', exact: true }).click()
   const catalog = page.getByTestId('workspace-inspector').getByRole('region', { name: '素材详情面板', exact: true })
   await expect(catalog).toBeVisible()
-  // Keep catalog details open after returning to the terrain module, so this
-  // checks the hidden-inspector guard independently of the module pause above.
+  // Return to the terrain module with catalog details still covering the inspector.
   await openWorkspaceModule(page, '地形')
   await expect(catalog).toBeVisible()
   await expect(tools).toBeHidden()
   await page.getByRole('button', { name: '适应全图', exact: true }).click()
   await wheel(-120)
   await expect(zoom).not.toHaveText('100%')
-  await catalog.getByRole('button', { name: '返回当前任务', exact: true }).click()
+  await catalog.getByRole('button', { name: '返回对象', exact: true }).click()
+  await expect(catalog).toBeHidden()
+  await page.getByRole('button', { name: '返回当前工具与草稿', exact: true }).click()
   await expect(tools).toBeVisible()
   await expect(target).toHaveValue('0.2')
   await page.getByRole('button', { name: '适应全图', exact: true }).click()
@@ -304,10 +301,10 @@ test('whole-surface wheel drafts require preview and adoption, cancel unchanged,
   await expect(zoom).toHaveText('100%')
   await expect(revision).toHaveAttribute('data-revision', String(before.document.revision))
   await tools.getByRole('button', { name: '从地面取高', exact: true }).click()
-  const samplePoint = await screenPoint(page, { x: 1000, y: 1000 }, before.document.exportBoundsMm)
+  const samplePoint = await screenPoint(page, { x: 2000, y: 5000 }, before.document.exportBoundsMm)
   await page.mouse.click(samplePoint.x, samplePoint.y)
   await expect(target).toHaveValue('0')
-  await expect(page.locator('.asset-notice')).toContainText('已读取')
+  await expect(page.locator('.asset-notice[role="alert"]')).toContainText('已读取')
   await expect(revision).toHaveAttribute('data-revision', String(before.document.revision))
   await tools.getByRole('button', { name: '启用整面滚轮升降', exact: true }).click()
   await wheel(-120)
@@ -334,7 +331,7 @@ test('whole-surface wheel drafts require preview and adoption, cancel unchanged,
   })
   await keyboardWorkspaceSaved(page)
   await expect(tools).toHaveCount(0)
-  await expect(page.locator('.asset-notice')).toContainText('已取消高程草稿，工程未修改。')
+  await expect(page.locator('.asset-notice[role="alert"]')).toContainText('已取消高程草稿，工程未修改。')
   await expect(review).toHaveCount(0)
   expect((await keyboardProjectBackup(page, info.outputPath('elevation-pending-preview-cancelled.sceneweave'))).hashes).toEqual(before.hashes)
   await expect(review).toHaveCount(0)
@@ -342,20 +339,12 @@ test('whole-surface wheel drafts require preview and adoption, cancel unchanged,
   tools = await enableWheel()
   await wheel(-120)
   await expect(tools.getByLabel('整面目标高程', { exact: true })).toHaveValue('0.1')
-  await tools.getByRole('button', { name: '预览整面高程', exact: true }).click()
-  await expect(review).toContainText('调整整面高程')
-  await expect(review.getByRole('button', { name: '采用室外修改', exact: true })).toBeDisabled()
   await expect(revision).toHaveAttribute('data-revision', String(before.document.revision))
-  await page.screenshot({ path: info.outputPath('elevation-preview.png'), animations: 'disabled' })
-  await review.getByRole('button', { name: '取消室外预览', exact: true }).click()
-  await keyboardWorkspaceSaved(page)
-  expect((await keyboardProjectBackup(page, info.outputPath('elevation-preview-cancelled.sceneweave'))).hashes).toEqual(before.hashes)
-
-  tools = await enableWheel()
-  await wheel(-120)
-  await expect(tools.getByLabel('整面目标高程', { exact: true })).toHaveValue('0.1')
+  await expect(review).toHaveCount(0)
+  await page.screenshot({ path: info.outputPath('elevation-draft.png'), animations: 'disabled' })
   await tools.getByRole('button', { name: '预览整面高程', exact: true }).click()
-  await adoptOutdoor(page)
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const adopted = await keyboardProjectBackup(page, info.outputPath('elevation-adopted.sceneweave'))
   expect(adopted.document).toEqual({
     ...before.document,

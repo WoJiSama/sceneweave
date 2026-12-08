@@ -1,4 +1,5 @@
 import { openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 import type { Workspace } from '../src/application/workspace/workspace'
 import { expect, test, type Page } from '@playwright/test'
 import { serve } from '@hono/node-server'
@@ -59,7 +60,7 @@ async function state(page: Page) {
 }
 async function saved(page: Page) {
   await expect(page.locator('.asset-busy')).toHaveCount(0, { timeout: 30_000 })
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 30_000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 30_000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 30_000 })
 }
 
@@ -72,21 +73,26 @@ test('request-limit failure keeps a valid local draft reviewable, downloadable a
       validationRequests.push({ url: request.url(), body: request.postDataJSON() })
     }
   })
-  await page.goto('/#home'); await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
+  await page.goto('/#home'); await page.getByTestId('workspace-home').getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建空白场景', exact: true })
   await dialog.getByLabel('场景名称', { exact: true }).fill('M2 请求耗尽后保全有效草稿')
-  await dialog.getByRole('button', { name: '创建空白场景', exact: true }).click(); await expect(dialog).toHaveCount(0); await saved(page)
+  await dialog.getByRole('button', { name: '创建空白地图', exact: true }).click(); await expect(dialog).toHaveCount(0); await saved(page)
   const original = await state(page), count = providerRequests
   await openWorkspaceModule(page, 'AI')
   const panel = page.getByRole('region', { name: 'AI 对话面板', exact: true }), authoring = page.getByRole('region', { name: 'AI 场景草稿', exact: true })
   const review = page.getByTestId('workspace-inspector').getByRole('region', { name: 'AI 草稿审阅', exact: true })
-  await panel.getByLabel('AI 后端地址', { exact: true }).fill(url); await panel.getByLabel('AI 应用凭据', { exact: true }).fill(token)
-  await panel.getByRole('button', { name: '连接 AI 后端', exact: true }).click()
+  await openDetailsBySummary(panel, /^连接 AI 后端$/)
+  const connection = panel.locator('.ai-connection form')
+  await connection.getByLabel('AI 后端地址', { exact: true }).fill(url); await connection.getByLabel('AI 应用凭据', { exact: true }).fill(token)
+  await connection.getByRole('button', { name: '连接 AI 后端', exact: true }).click()
+  await openDetailsBySummary(panel, /^历史任务/)
   await expect(panel.getByRole('button', { name: '查询最近任务', exact: true })).toBeEnabled()
+  await openDetailsBySummary(authoring, /^新建草稿$/)
+  await openDetailsBySummary(authoring, /^精细风格与授权范围$/)
   await authoring.getByLabel('AI 完整场景创作', { exact: true }).check()
   await authoring.getByLabel('AI 草稿要求', { exact: true }).fill('生成一条主持人线索；本测试模型随后反复自检直到请求次数耗尽。')
   await authoring.getByRole('checkbox', { name: '同意向自有后端发送上述完整元数据，并向模型发送授权的公开内容', exact: true }).check()
-  await authoring.getByRole('button', { name: '创建独立草稿任务', exact: true }).click()
+  await authoring.getByRole('button', { name: '创建场景草稿', exact: true }).click()
   // Current authoring4 preserves a legal delta at the budget boundary, then
   // the exact local candidate automatically completes browser validation.
   try {
@@ -131,7 +137,7 @@ test('request-limit failure keeps a valid local draft reviewable, downloadable a
   expect(retained.snapshot.tools.some(item => item.callId === `check-${count + 16}`)).toBe(false)
   expect(retained.snapshot.tools.every(item => item.success)).toBe(true)
   expect(await state(page)).toEqual(original)
-  await authoring.getByRole('button', { name: '重新检查草稿', exact: true }).click()
+  await authoring.getByRole('button', { name: '重放校验并审阅', exact: true }).click()
   await expect(review.getByRole('button', { name: '下载完整草稿备份', exact: true })).toBeEnabled()
   await expect(review.getByLabel('AI 草稿差异')).toContainText('preserved-gm-clue')
   expect(await state(page)).toEqual(original)
@@ -153,8 +159,9 @@ test('request-limit failure keeps a valid local draft reviewable, downloadable a
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('草稿可审阅采用')
   expect(store.read(task.id, 'maintainer').snapshot).toMatchObject({ status: 'ready', usage: { requests: 16 }, error: null })
   expect(providerRequests - count).toBe(16); expect(await state(page)).toEqual(original)
+  await expect(review.getByRole('button', { name: '采用草稿', exact: true })).toBeDisabled()
   await review.getByRole('checkbox', { name: '已检查范围和差异，采用前创建保护快照', exact: true }).check()
-  await review.getByRole('button', { name: '保护当前并一次采用 AI 草稿', exact: true }).click()
+  await review.getByRole('button', { name: '采用草稿', exact: true }).click()
   await expect(panel.locator('.ai-task-heading > strong')).toHaveText('已采用'); await saved(page)
   await expect(page.getByRole('button', { name: '地图未应用这些修改，恢复草稿审阅', exact: true })).toHaveCount(0)
   const adopted = await state(page)

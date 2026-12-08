@@ -1,7 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 import { writeFile } from 'node:fs/promises'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, placeKeyboardLamp } from './keyboard-ux-helpers'
-import { openGenerationTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { closeWorkspaceDrawers, openGenerationTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { openDetailsBySummary } from './workspace-ux-helpers'
 
 test.use({ actionTimeout: 15_000 })
 
@@ -83,29 +84,19 @@ async function deliver(page: Page, index: number): Promise<void> {
   }, index)
 }
 
-async function closeDrawers(page: Page): Promise<void> {
-  if (await page.getByTestId('workspace-layout').getAttribute('data-narrow') !== 'true') return
-  for (const [id, name] of [['resources', '内容面板'], ['inspector', '当前详情']] as const) {
-    const panel = page.getByTestId(`workspace-${id}`)
-    if (await panel.getAttribute('data-open') !== 'true') continue
-    await panel.getByRole('button', { name: `关闭${name}`, exact: true }).click()
-    await expect(panel).toHaveAttribute('data-open', 'false')
-  }
-}
-
 async function coldOpen(page: Page, id: string): Promise<void> {
   await page.goto('./#home'); await page.reload()
   const row = page.getByTestId('workspace-home').locator(`[data-project-key="native:${id}"]`)
   await expect(row).toBeVisible({ timeout: 30_000 })
   await row.getByRole('button', { name: '打开', exact: true }).click()
   await keyboardWorkspaceSaved(page)
-  await closeDrawers(page)
+  await closeWorkspaceDrawers(page)
 }
 
 const scenarios = [
   { domain: 'interior', task: '室内布局', panel: '室内布局生成', preview: '预览室内布局', candidate: '室内布局候选摘要', status: '室内布局候选状态', seed: '室内生成种子', seedValue: 'interior-1', size: { width: 1512, height: 982 } },
   { domain: 'forest', task: '森林与营地', panel: '森林与营地生成', preview: '预览森林与营地', candidate: '森林与营地候选摘要', status: '森林与营地候选状态', seed: '森林生成种子', seedValue: 'forest-1', size: { width: 1512, height: 982 } },
-  { domain: 'volcano', task: '火山', panel: '火山生成', preview: '预览火山', candidate: '火山候选摘要', status: '火山候选状态', seed: '火山生成种子', seedValue: 'volcano-1', size: { width: 1512, height: 982 } },
+  { domain: 'volcano', task: '火山', panel: '火山生成', preview: '预览火山', candidate: '火山候选摘要', status: '火山候选状态', seed: '火山生成种子', seedValue: 'sceneweave', size: { width: 1512, height: 982 } },
   { domain: 'mixed', task: '混合场景', panel: '混合场景生成', preview: '预览混合场景', candidate: '混合候选摘要', status: '混合场景候选状态', seed: '混合生成种子', seedValue: 'mixed-1', size: { width: 390, height: 844 } },
 ] as const satisfies readonly { domain: Domain; task: string; panel: string; preview: string; candidate: string; status: string; seed: string; seedValue: string; size: { width: number; height: number } }[]
 
@@ -123,7 +114,7 @@ for (const scenario of scenarios) test(`production ${scenario.domain} running Es
   await coldOpen(page, original.document.sceneId)
   await expect(page.getByRole('button', { name: '撤销编辑', exact: true })).toBeDisabled()
   await page.setViewportSize(scenario.size)
-  await closeDrawers(page)
+  await closeWorkspaceDrawers(page)
   await installDomainGate(page)
   if (scenario.domain === 'interior') {
     await page.emulateMedia({ reducedMotion: 'no-preference' })
@@ -139,10 +130,11 @@ for (const scenario of scenarios) test(`production ${scenario.domain} running Es
   }
   await openGenerationTask(page, scenario.task)
   const settings = page.getByRole('dialog', { name: scenario.task, exact: true })
-  await settings.getByLabel('左上 X（米）').fill('8')
-  await settings.getByLabel('左上 Y（米）').fill('8')
+  await openDetailsBySummary(settings, /^精确坐标与尺寸/)
+  await settings.getByLabel('左上 X（米）', { exact: true }).fill('8')
+  await settings.getByLabel('左上 Y（米）', { exact: true }).fill('8')
   const panel = settings.getByRole('region', { name: scenario.panel, exact: true })
-  if (scenario.domain === 'interior') await panel.locator('summary').filter({ hasText: '详细设置' }).click()
+  if (scenario.domain !== 'volcano') await openDetailsBySummary(panel, /^高级与精细参数$/)
   const status = page.getByRole('status', { name: scenario.status, exact: true, includeHidden: true })
   const inspector = page.getByTestId('workspace-inspector')
   const candidate = inspector.getByLabel(scenario.candidate, { exact: true })
@@ -150,6 +142,11 @@ for (const scenario of scenarios) test(`production ${scenario.domain} running Es
   try {
     await expect(panel.getByLabel(scenario.seed, { exact: true })).toHaveValue(scenario.seedValue)
     await panel.getByRole('button', { name: scenario.preview, exact: true }).click()
+    await expect(settings).toHaveCount(0)
+    await closeWorkspaceDrawers(page)
+    const viewport = page.getByRole('group', { name: '地图视口', exact: true })
+    await viewport.focus()
+    await expect(viewport).toBeFocused()
     await expect(status).toContainText(`正在准备${scenario.task}`)
     await page.waitForFunction(() => (Reflect.get(window, '__domainCancelGate') as DomainGate).pending.length === 1, undefined, { timeout: 90_000 })
     const calculated = await gateFacts(page)
@@ -171,14 +168,16 @@ for (const scenario of scenarios) test(`production ${scenario.domain} running Es
     await expect(page.getByRole('heading', { name: original.document.title, level: 1, exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: '撤销编辑', exact: true })).toBeDisabled()
     expect((await gateFacts(page)).terminations).toBe(1)
-    await closeDrawers(page)
+    await closeWorkspaceDrawers(page)
     await keyboardWorkspaceSaved(page)
     expect((await keyboardProjectBackup(page, info.outputPath('domain-escaped.sceneweave'))).hashes).toEqual(original.hashes)
     // No subsequent request is made until the explicit preview button below.
     expect((await gateFacts(page)).posts).toHaveLength(1)
 
     await openGenerationTask(page, scenario.task)
-    await expect(settings.getByLabel('左上 X（米）')).toHaveValue('8')
+    await openDetailsBySummary(settings, /^精确坐标与尺寸/)
+    await expect(settings.getByLabel('左上 X（米）', { exact: true })).toHaveValue('8')
+    if (scenario.domain !== 'volcano') await openDetailsBySummary(panel, /^高级与精细参数$/)
     await expect(panel.getByLabel(scenario.seed, { exact: true })).toHaveValue(scenario.seedValue)
     await panel.getByRole('button', { name: scenario.preview, exact: true }).click()
     await expect(status).toContainText(`正在准备${scenario.task}`)
@@ -201,7 +200,7 @@ for (const scenario of scenarios) test(`production ${scenario.domain} running Es
       await expect(page.getByTestId('generation-sketch')).toHaveCount(0)
     }
     await deliver(page, 1)
-    const preview = page.getByRole('group', { name: '当前画布生成预览' })
+    const preview = page.getByRole('group', { name: '当前画布生成预览', exact: true })
     await expect(preview).toBeVisible({ timeout: 90_000 })
     if (scenario.domain === 'interior') await expect(page.getByTestId('generation-sketch')).toHaveCount(0)
     await preview.getByRole('button', { name: '候选详情', exact: true }).click()
@@ -216,19 +215,20 @@ for (const scenario of scenarios) test(`production ${scenario.domain} running Es
     await expect(inspector.locator('.asset-error')).toHaveCount(0)
     await expect(revision).toHaveAttribute('data-revision', String(original.document.revision))
     expect((await gateFacts(page)).terminations).toBe(2)
-    await closeDrawers(page)
+    await closeWorkspaceDrawers(page)
     await openWorkspaceModule(page, '场景')
+    await closeWorkspaceDrawers(page)
     await page.locator('.workspace-session-feedback').getByRole('button', { name: '返回候选审阅', exact: true }).click()
     await expect(candidate).toBeVisible()
     await expect(revision).toHaveAttribute('data-revision', String(original.document.revision))
     await candidate.scrollIntoViewIfNeeded()
     await page.screenshot({ path: info.outputPath('domain-retry-candidate.png') })
     const candidateSemantics = await candidate.ariaSnapshot()
-    await closeDrawers(page)
+    await closeWorkspaceDrawers(page)
     await preview.getByRole('button', { name: '放弃生成', exact: true }).click()
     await expect(candidate).toHaveCount(0)
     await expect(status).toHaveCount(0)
-    await closeDrawers(page)
+    await closeWorkspaceDrawers(page)
     await keyboardWorkspaceSaved(page)
     await expect(page.getByRole('button', { name: '撤销编辑', exact: true })).toBeDisabled()
     expect((await keyboardProjectBackup(page, info.outputPath('domain-retry-cancelled.sceneweave'))).hashes).toEqual(original.hashes)

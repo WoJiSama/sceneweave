@@ -10,9 +10,10 @@ import type { ProjectManifest } from '../src/shared/project/file'
 import { canonicalJson } from '../src/shared/validation/json'
 import { visualBase } from '../src/shared/visual/base'
 import { LEAFY_FERN_LICENSE } from '../src/shared/visual/leafy-fern-art'
+import { acknowledgeAssetQuality } from './asset-quality-helpers'
 import { createKeyboardProject, keyboardProjectBackup, keyboardResourceHashes, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
-import { openTerrainTask, openWorkspaceModule } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { openSamples, openTerrainTask, openVisualTask, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 const { PNG } = createRequire(import.meta.url)('../node_modules/playwright-core/lib/utilsBundle.js')
 const reviewFor = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
@@ -24,12 +25,6 @@ const fixedContent = (backup: Awaited<ReturnType<typeof keyboardProjectBackup>>)
 
 async function commitNumber(scope: Locator, label: string, value: string): Promise<void> {
   const input = scope.getByLabel(label, { exact: true }); await input.fill(value); await input.press('Tab')
-}
-async function adopt(page: Page, kind: '视觉' | '室外'): Promise<void> {
-  const review = reviewFor(page)
-  await expect(review).toBeVisible(); await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: `采用${kind}修改`, exact: true }).click()
-  await expect(review).toHaveCount(0); await keyboardWorkspaceSaved(page)
 }
 async function coldReopen(page: Page, sceneId: string): Promise<void> {
   await page.reload(); await page.getByRole('button', { name: '回到首页', exact: true }).click()
@@ -53,39 +48,47 @@ async function pngCrop(image: any, path: string): Promise<void> {
 /** Build through ordinary shared commands, then enter through a real complete
  * file import. No sample factory, browser test API or hidden editor mutation. */
 async function ordinaryGroundFixture(page: Page, info: TestInfo, size = { widthM: 24, heightM: 18 }) {
-  await page.goto('./#home')
-  await page.getByTestId('workspace-home').getByRole('button', { name: '新建场景', exact: true }).click()
-  const creating = page.getByRole('dialog', { name: '新建空白场景', exact: true })
-  await creating.getByLabel('场景名称', { exact: true }).fill('任意地形上的自然细节')
-  await creating.getByLabel('画布宽度', { exact: true }).fill(String(size.widthM))
-  await creating.getByLabel('画布高度', { exact: true }).fill(String(size.heightM))
-  await creating.getByRole('button', { name: '创建空白场景', exact: true }).click()
-  await expect(creating).toHaveCount(0); await keyboardWorkspaceSaved(page)
+  await createKeyboardProject(page, '任意地形上的自然细节', { widthMeters: size.widthM, heightMeters: size.heightM })
+  const library = (await openWorkspaceModule(page, '素材')).getByRole('region', { name: '组件素材库', exact: true })
+  await library.getByLabel('素材来源', { exact: true }).selectOption('starter')
+  for (const name of ['露台石板', '簇生草地', '铜色桌灯', '阔叶树冠']) {
+    await library.getByLabel('搜索组件素材', { exact: true }).fill(name)
+    await library.getByRole('checkbox', { name: '选择素材 ' + name, exact: true }).check()
+  }
+  await library.getByRole('button', { name: /^导入\/管理/ }).click()
+  const management = library.getByRole('region', { name: '素材导入与管理', exact: true })
+  await openDetailsBySummary(management, /^批量添加与个人素材管理/)
+  await management.getByRole('button', { name: '预览采用到本工程', exact: true }).click()
+  const candidate = reviewFor(page)
+  await expect(candidate.getByRole('region', { name: '素材质量初筛', exact: true })).toBeVisible()
+  await acknowledgeAssetQuality(page)
+  await candidate.getByRole('button', { name: '应用修改', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
   const sourcePath = info.outputPath('ordinary-source.sceneweave'), blank = await keyboardProjectBackup(page, sourcePath)
   const scene = blank.document, floorId = Object.keys(scene.floors)[0], layerId = Object.keys(scene.userLayers)[0]
   const bounds = scene.floors[floorId].boundsMm
   const x = bounds.x + 1500, y = bounds.y + 1500, width = bounds.width - 3000, height = bounds.height - 3000
   expect(width).toBeGreaterThan(9000); expect(height).toBeGreaterThan(7000)
   const areaId = `ordinary-ground-${randomUUID()}`, pathId = `ordinary-path-${randomUUID()}`, propId = `ordinary-obstacle-${randomUUID()}`
-  const materials = Object.values(scene.materials).filter(material => material.applicableSurfaces.includes('terrain'))
-  expect(materials.length).toBeGreaterThanOrEqual(2)
-  const rock = materials.find(material => /岩|石|rock|stone/i.test(`${material.name} ${material.tags.join(' ')}`)) ?? materials[0]
-  const grass = materials.find(material => material.id !== rock.id && /草|苔|grass|moss/i.test(`${material.name} ${material.tags.join(' ')}`))
-    ?? materials.find(material => material.id !== rock.id)!
+  const rock = scene.materials['b2-m-03'], grass = scene.materials['b3-m-01']
+  expect(rock.applicableSurfaces).toContain('terrain')
+  expect(grass.applicableSurfaces).toContain('path')
   const paint: MaterialPaint = { materialRef: { id: rock.id, version: rock.version }, tileSizeMm: { width: 1730, height: 2270 },
     alignment: 'world', originMm: { x: 37, y: -81 }, rotationDeg: 17, tint: null, opacity: 1 }
   const manual = { id: `hand-painted-${randomUUID()}`, boundaryMm: rect(x + 500, y + 500, 800, 600),
     paint: { ...paint, opacity: .6 }, blendWidthMm: 80, renderOrder: 0 }
   const context = { ids: { nextId: () => randomUUID() }, clock: { now: () => scene.updatedAt } }
-  let prepared = applyCompositionCommands(fixedContent(blank), [
+  // The imported fixture uses the four installed definitions and its own complete resource closure.
+  // The starter palette adds uninstalled selector entries to the scene passed to the patch planner.
+  const { starterPalette: _starterPalette, ...presetSnapshot } = scene.presetSnapshot
+  let prepared = applyCompositionCommands({ ...fixedContent(blank), document: { ...scene, presetSnapshot } }, [
     { type: 'createTerrainArea', id: areaId, floorId, layerId, boundaryMm: rect(x, y, width, height), groundElevationMm: 0,
       surfaceStyle: { base: paint, overlays: [manual] } },
     { type: 'createPath', id: pathId, floorId, layerId, centerlineMm: [{ x: x + 2000, y: y + Math.floor(height / 2) },
       { x: x + width - 2000, y: y + Math.floor(height / 2) }], widthMm: 1200, supportRefs: [{ kind: 'terrainArea', id: areaId }],
       surfaceStyle: { base: { ...paint, materialRef: { id: grass.id, version: grass.version } }, overlays: [] } },
   ], context)
-  const definition = Object.values(prepared.document.propDefinitions).sort((a, b) =>
-    a.defaultFootprintMm.width * a.defaultFootprintMm.height - b.defaultFootprintMm.width * b.defaultFootprintMm.height)[0]
+  const definition = prepared.document.propDefinitions['b2-p-10']
   expect(definition).toBeTruthy()
   prepared = applyCompositionCommands(prepared, [{ type: 'addProp', id: propId, floorId, layerId,
     definitionRef: { id: definition.id, version: definition.version }, positionMm: { x: x + width - 2000, y: y + height - 2000 },
@@ -114,9 +117,7 @@ async function importOrdinary(browser: Browser, page: Page, path: string) {
   return { context, target }
 }
 async function surfaceDetails(page: Page, fixture: Awaited<ReturnType<typeof ordinaryGroundFixture>>, mode: 'natural' | 'shoulder') {
-  await openWorkspaceModule(page, '氛围')
-  await page.getByRole('navigation', { name: '视觉工具', exact: true }).getByRole('button', { name: '铺装', exact: true }).click()
-  const inspector = page.getByTestId('workspace-inspector')
+  const inspector = await openVisualTask(page, '铺装')
   await openDetailsBySummary(inspector, /^自然地表细节 · 草岩、路肩与营地$/)
   const tools = inspector.getByRole('region', { name: '自然地表细节', exact: true })
   await tools.getByLabel('地表细节用途', { exact: true }).selectOption(mode)
@@ -143,7 +144,7 @@ function physical(scene: SceneDocument) {
     .map(([id, { surfaceStyle: _style, ...area }]) => [id, area])), visual: undefined }
 }
 
-test('ordinary arbitrary terrain appends grass and road patches through review, source ancestry, undo and cold save', async ({ page, browser }, info) => {
+test('ordinary arbitrary terrain appends grass and road patches with direct apply, source ancestry, undo and cold save', async ({ page, browser }, info) => {
   test.setTimeout(300_000)
   const fixture = await ordinaryGroundFixture(page, info), { context, target } = await importOrdinary(browser, page, fixture.path)
   const errors: string[] = []; target.on('pageerror', error => errors.push(error.message))
@@ -151,31 +152,36 @@ test('ordinary arbitrary terrain appends grass and road patches through review, 
     const before = await keyboardProjectBackup(target, info.outputPath('surface-before.sceneweave'))
     expect(before.document.presetSnapshot.presetId).not.toContain('island')
     const originalPng = await playerPng(target, info.outputPath('surface-before-player.png'))
-    let tools = await surfaceDetails(target, fixture, 'natural')
-    await tools.getByRole('button', { name: '预览自然地表细节', exact: true }).click()
-    await expect(reviewFor(target)).toContainText('自然草岩覆盖')
-    await reviewFor(target).getByRole('button', { name: '取消视觉预览', exact: true }).click()
+    await surfaceDetails(target, fixture, 'natural')
+    await expect(target.locator('.workspace-unified')).toHaveAttribute('data-revision', String(before.document.revision))
+    await expect(reviewFor(target)).toHaveCount(0)
+    await target.getByRole('button', { name: '取消视觉草稿', exact: true }).click()
     await keyboardWorkspaceSaved(target)
     expect((await keyboardProjectBackup(target, info.outputPath('surface-cancelled.sceneweave'))).hashes).toEqual(before.hashes)
-    tools = await surfaceDetails(target, fixture, 'natural')
-    await tools.getByRole('button', { name: '预览自然地表细节', exact: true }).click(); await adopt(target, '视觉')
+    let tools = await surfaceDetails(target, fixture, 'natural')
+    await tools.getByRole('button', { name: '预览自然地表细节', exact: true }).click()
+    await expectDirectEdit(target)
+    await keyboardWorkspaceSaved(target)
     const natural = await keyboardProjectBackup(target, info.outputPath('surface-grass.sceneweave'))
     const style = natural.document.terrainAreas[fixture.areaId].surfaceStyle!
     expect(style.base).toEqual(fixture.paint); expect(style.overlays[0]).toEqual(fixture.manual)
     expect(style.overlays.length).toBeGreaterThan(1)
     for (const overlay of style.overlays.slice(1)) expect(overlay.paint).toMatchObject({ alignment: 'world', originMm: { x: 317, y: -223 },
       tileSizeMm: { width: 1370, height: 2110 }, rotationDeg: 23, materialRef: { id: fixture.grassId } })
+    expect(natural.document.revision).toBe(before.document.revision + 1)
     expect(physical(natural.document)).toEqual(physical(before.document))
     expect(keyboardResourceHashes(natural.hashes)).toEqual(keyboardResourceHashes(before.hashes))
     const firstSourceId = natural.appearance.surfaceSources[fixture.areaId]
     expect(natural.appearance.sources[firstSourceId].parentSourceId).toBe(before.appearance.surfaceSources[fixture.areaId])
     tools = await surfaceDetails(target, fixture, 'shoulder')
     await tools.getByRole('button', { name: '预览自然地表细节', exact: true }).click()
-    await expect(reviewFor(target)).toContainText('自然路肩'); await adopt(target, '视觉')
+    await expectDirectEdit(target)
+    await keyboardWorkspaceSaved(target)
     const shoulder = await keyboardProjectBackup(target, info.outputPath('surface-road.sceneweave'))
     expect(shoulder.document.terrainAreas[fixture.areaId].surfaceStyle!.overlays.length).toBeGreaterThan(style.overlays.length)
     expect(shoulder.appearance.sources[shoulder.appearance.surfaceSources[fixture.areaId]].parentSourceId).toBe(firstSourceId)
     for (const [id, source] of Object.entries(natural.appearance.sources)) expect(shoulder.appearance.sources[id]).toEqual(source)
+    expect(shoulder.document.revision).toBe(natural.document.revision + 1)
     expect(physical(shoulder.document)).toEqual(physical(before.document))
     const resultPng = await playerPng(target, info.outputPath('surface-road-player.png'))
     expect(resultPng.hash).not.toBe(originalPng.hash); await pngCrop(resultPng.image, info.outputPath('surface-road-player-crop.png'))
@@ -189,7 +195,7 @@ test('ordinary arbitrary terrain appends grass and road patches through review, 
   } finally { await context.close() }
 })
 
-test('independent leafy fern catalogue feeds two ordinary vegetation channels with real reviewed members and player pixels', async ({ page, browser }, info) => {
+test('independent leafy fern catalogue feeds two ordinary vegetation channels with real saved members and player pixels', async ({ page, browser }, info) => {
   test.setTimeout(300_000)
   // Leave enough space for the palette's complete 4.5 m rotating tree crown,
   // conservative road clearance and explicit clearing to produce both channels.
@@ -197,17 +203,19 @@ test('independent leafy fern catalogue feeds two ordinary vegetation channels wi
   const errors: string[] = []; target.on('pageerror', error => errors.push(error.message))
   try {
     const before = await keyboardProjectBackup(target, info.outputPath('fern-before.sceneweave'))
-    await openWorkspaceModule(target, '素材')
-    const catalogue = target.getByRole('region', { name: '主题素材包', exact: true })
+    const library = await openWorkspaceModule(target, '素材')
+    await openDetailsBySummary(library, /^素材专题$/)
+    const catalogue = library.getByRole('region', { name: '主题素材包', exact: true })
     await openDetailsBySummary(catalogue, /^主题素材包 · 场景与画风$/)
     await openDetailsBySummary(catalogue, /^羽叶蕨 · 清晰叶面变体$/)
     await catalogue.getByRole('button', { name: '预览添加清晰羽叶蕨', exact: true }).click()
     const review = reviewFor(target)
     await expect(review).toContainText('舒叶羽状蕨', { timeout: 90_000 })
+    await openDetailsBySummary(review, /^核对实际变化 ·/)
     await expect(review.getByRole('img', { name: '待入库素材预览 舒叶羽状蕨', exact: true })).toBeVisible()
-    const acknowledgments = review.getByRole('checkbox', { name: /^复核并保留素材 / })
-    for (const checkbox of await acknowledgments.all()) await checkbox.check()
-    await review.getByRole('button', { name: '采用组件修改', exact: true }).click()
+    await expect(review.getByRole('region', { name: '素材质量初筛', exact: true })).toBeVisible()
+    await acknowledgeAssetQuality(target)
+    await review.getByRole('button', { name: '应用修改', exact: true }).click()
     await expect(review).toHaveCount(0); await keyboardWorkspaceSaved(target)
     const adoptedAsset = await keyboardProjectBackup(target, info.outputPath('fern-adopted.sceneweave'))
     const fern = Object.values(adoptedAsset.document.propDefinitions).find(definition => !before.document.propDefinitions[definition.id] && definition.name === '舒叶羽状蕨')!
@@ -242,10 +250,9 @@ test('independent leafy fern catalogue feeds two ordinary vegetation channels wi
       expect(createHash('sha256').update(bytes).digest('hex')).toBe(binding.licensePath.replace(/^licenses\//, '').replace(/\.txt$/, ''))
     }
     const originalPng = await playerPng(target, info.outputPath('fern-before-community-player.png'))
-    await openTerrainTask(target, '布置植被')
-    const inspector = target.getByTestId('workspace-inspector')
-    await openDetailsBySummary(inspector, /^植被群落编排 · 主树、林缘与草灌$/)
-    const tools = inspector.getByRole('region', { name: '植被群落编排', exact: true })
+    const resources = await openTerrainTask(target, '布置植被')
+    await openDetailsBySummary(resources, /^植被群落编排 · 主树、林缘与草灌$/)
+    const tools = resources.getByRole('region', { name: '植被群落编排', exact: true })
     await tools.getByLabel('群落适植地形', { exact: true }).selectOption(fixture.areaId)
     const tree = Object.values(adoptedAsset.document.propDefinitions).find(definition => /树冠|tree/i.test(`${definition.name} ${definition.tags.join(' ')}`))
     expect(tree, 'The ordinary blank palette must expose an explicit tree definition').toBeTruthy()
@@ -260,18 +267,17 @@ test('independent leafy fern catalogue feeds two ordinary vegetation channels wi
     await openDetailsBySummary(tools, /^精确坐标 · 活动空地/)
     await tools.getByLabel('群落活动空地坐标', { exact: true }).fill(coordinateText(fixture.clearing))
     await tools.getByRole('button', { name: '预览植被群落编排', exact: true }).click()
-    await expect(reviewFor(target)).toContainText('植被群落')
-    await openDetailsBySummary(reviewFor(target), /^核对实际变化 ·/)
-    await expect(reviewFor(target)).toContainText('成员映射及人工记录')
-    const reviewedProps = (await reviewFor(target).locator('.composition-diff-item > strong').allTextContents()).filter(value => value.startsWith('新增物件 ·'))
-    expect(reviewedProps.length).toBeGreaterThan(1)
-    await target.screenshot({ path: info.outputPath('fern-community-review.png') })
-    await adopt(target, '室外')
+    await expectDirectEdit(target)
+    await keyboardWorkspaceSaved(target)
+    await target.screenshot({ path: info.outputPath('fern-community-applied.png') })
     const community = await keyboardProjectBackup(target, info.outputPath('fern-community.sceneweave'))
     const groups = Object.values(community.document.scatterGroups).filter(group => !adoptedAsset.document.scatterGroups[group.id])
     expect(groups).toHaveLength(2)
     const createdProps = Object.values(community.document.props).filter(prop => !adoptedAsset.document.props[prop.id])
-    expect(createdProps).toHaveLength(reviewedProps.length)
+    expect(community.document.revision).toBe(adoptedAsset.document.revision + 1)
+    expect(createdProps.length).toBeGreaterThan(1)
+    const memberIds = groups.flatMap(group => Object.values(group.members).map(member => member.propId))
+    expect(memberIds.sort()).toEqual(createdProps.map(prop => prop.id).sort())
     for (const group of groups) {
       const members = Object.values(group.members); expect(members.length).toBeGreaterThan(0)
       for (const member of members) {
@@ -300,10 +306,8 @@ test('independent leafy fern catalogue feeds two ordinary vegetation channels wi
 test('ordinary cliff profile select adopts rockRelief3 while the existing rockRelief2 sample remains independently editable', async ({ page }, info) => {
   test.setTimeout(300_000)
   await createKeyboardProject(page, '普通崖面画法选择')
-  await page.locator('.workspace-file-menu > summary').click()
-  await page.getByRole('group', { name: '文件操作', exact: true }).getByRole('button', { name: '从样板开始', exact: true }).click()
+  await openSamples(page)
   const samples = page.getByRole('region', { name: '场景样板', exact: true })
-  await openDetailsBySummary(samples, /^从样板开始$/)
   await samples.getByRole('button', { name: '岬湾苔岛 · 自然岩阶与崖面', exact: true }).click()
   const opening = page.getByRole('dialog', { name: '确认打开工程', exact: true })
   await expect(opening).toBeVisible({ timeout: 90_000 })
@@ -312,12 +316,13 @@ test('ordinary cliff profile select adopts rockRelief3 while the existing rockRe
   const base = visualBase(before.document)!, look = base.edgeLooks['q1-crown-cliff']
   expect(look.renderProfile).toBe('rockRelief2')
   const oldPng = await playerPng(page, info.outputPath('cliff-v2-player.png'))
-  await openWorkspaceModule(page, '氛围')
-  await page.getByRole('navigation', { name: '视觉工具', exact: true }).getByRole('button', { name: '边界', exact: true }).click()
-  const tools = page.getByTestId('workspace-inspector').getByRole('region', { name: '曲线与边带', exact: true })
+  const parameters = await openVisualTask(page, '边界')
+  const tools = parameters.getByRole('region', { name: '曲线与边带', exact: true })
   await tools.getByLabel('视觉已有曲线', { exact: true }).selectOption(look.boundaryId)
   await tools.getByLabel('崖面层次画法', { exact: true }).selectOption('rockRelief3')
-  await tools.getByRole('button', { name: '预览曲线与边带', exact: true }).click(); await adopt(page, '视觉')
+  await tools.getByRole('button', { name: '应用边带', exact: true }).click()
+  await expectDirectEdit(page)
+  await keyboardWorkspaceSaved(page)
   const after = await keyboardProjectBackup(page, info.outputPath('cliff-v3.sceneweave'))
   expect(visualBase(after.document)!.edgeLooks[look.id]).toEqual({ ...look, renderProfile: 'rockRelief3' })
   expect(visualBase(after.document)!.boundaries).toEqual(base.boundaries)

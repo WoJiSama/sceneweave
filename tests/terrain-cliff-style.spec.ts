@@ -1,3 +1,5 @@
+import { openSceneObjects } from './workspace-navigation-helpers'
+import { expectDirectEdit } from './workspace-ux-helpers'
 import { expect, test, type Page } from '@playwright/test'
 
 const current = (page: Page) => page.evaluate(async () => {
@@ -7,14 +9,13 @@ const current = (page: Page) => page.evaluate(async () => {
   return { document: structuredClone(state.project!.document), canUndo: state.canUndo, canRedo: state.canRedo }
 })
 const saved = async (page: Page) => {
-  await expect(page.locator('.asset-save')).toHaveText('本地已保存', { timeout: 120000 })
+  await expect(page.locator('.asset-save')).toHaveText('已保存', { timeout: 120000 })
   await expect(page.locator('.asset-map-wrap')).toHaveAttribute('aria-busy', 'false', { timeout: 120000 })
 }
 async function selectTerrain(page: Page, id: string) {
-  await page.getByRole('button', { name: '场景', exact: true }).click()
-  await page.getByRole('group', { name: '场景对象分类', exact: true }).getByRole('button', { name: '全部', exact: true }).click()
-  await page.getByLabel('搜索场景对象', { exact: true }).fill(id)
-  await page.locator(`.asset-entity-list [data-entity-id="${id}"]`).click()
+  const objects = await openSceneObjects(page)
+  await objects.getByLabel('搜索场景对象', { exact: true }).fill(id)
+  await objects.locator(`.asset-entity-list [data-entity-id="${id}"]`).click()
   await expect(page.getByRole('region', { name: '地形崖壁样式', exact: true })).toBeVisible()
 }
 
@@ -47,18 +48,15 @@ for (const existing of [false, true]) test(`terrain selection ${existing ? 'swit
   const panel = page.getByRole('region', { name: '地形崖壁样式', exact: true })
   if (existing) await panel.getByLabel('地形崖壁作用范围', { exact: true }).selectOption('independent-upper-coast')
   await panel.getByLabel('地形崖面画法', { exact: true }).selectOption('rockRelief7')
-  await panel.getByRole('button', { name: '预览崖壁样式', exact: true }).click()
-  const review = page.locator('.asset-structure-preview').first()
-  await expect(review.getByRole('button', { name: '采用视觉修改', exact: true })).toBeDisabled()
-  expect(await current(page)).toEqual(before)
-  await review.getByRole('button', { name: '取消视觉预览', exact: true }).click()
-  expect(await current(page)).toEqual(before)
+  expect((await current(page)).document).toEqual(before.document)
+  await page.getByRole('button', { name: '取消室外属性草稿', exact: true }).click()
+  expect((await current(page)).document).toEqual(before.document)
   await selectTerrain(page, 'independent-upper')
   if (existing) await panel.getByLabel('地形崖壁作用范围', { exact: true }).selectOption('independent-upper-coast')
   await panel.getByLabel('地形崖面画法', { exact: true }).selectOption('rockRelief7')
   await panel.getByRole('button', { name: '预览崖壁样式', exact: true }).click()
-  await review.getByLabel('确认完整影响范围', { exact: true }).check()
-  await review.getByRole('button', { name: '采用视觉修改', exact: true }).click(); await saved(page)
+  await expectDirectEdit(page)
+  await saved(page)
   const adopted = await current(page)
   expect(adopted.document.terrainAreas).toEqual(before.document.terrainAreas)
   expect(adopted.document.terrainConnections).toEqual(before.document.terrainConnections)
@@ -84,9 +82,8 @@ for (const existing of [false, true]) test(`terrain selection ${existing ? 'swit
   await page.close()
   const cold = await context.newPage(); cold.on('pageerror', error => errors.push(error.message)); await cold.goto('/#home')
   await expect(cold.getByTestId('workspace-home')).toBeVisible({ timeout: 120000 })
-  const resume = cold.getByRole('button', { name: '继续编辑', exact: true })
-  if (await resume.count()) await resume.first().click()
-  else await cold.locator('.home-project-row').filter({ hasText: '独立检查 · 选择地形生成崖壁样式' }).getByRole('button', { name: '打开', exact: true }).click()
+  await cold.getByTestId('workspace-home').locator('.home-project-row').filter({ hasText: '独立检查 · 选择地形生成崖壁样式' })
+    .getByRole('button', { name: /^(打开|继续编辑)$/ }).click()
   await saved(cold); const reopened = await current(cold)
   expect(reopened.document).toEqual(redone.document); expect(reopened.canUndo).toBe(false)
   const report = { initialRevision: before.document.revision, adoptedRevision: adopted.document.revision, undoRevision: undone.document.revision,

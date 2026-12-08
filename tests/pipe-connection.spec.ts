@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { createServer } from 'vite'
 import type { PointMm } from '../src/shared/model/scene'
 import { clickKeyboardWorldPoint, keyboardProjectBackup, keyboardWorkspaceSaved, selectKeyboardProp } from './keyboard-ux-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
 
 async function importBackup(page: Page, bytes: Uint8Array) {
   const choosing = page.waitForEvent('filechooser')
@@ -44,21 +45,18 @@ test('marks pipe ports on a device, snaps one endpoint, and previews a reversibl
   await importBackup(page, archive)
   const backup = (phase: string) => keyboardProjectBackup(page, info.outputPath(`${phase}.sceneweave`))
   const initial = await backup('before'), bounds = initial.document.exportBoundsMm
-  const review = (target: Page) => target.getByRole('region', { name: '候选审阅', exact: true })
-  async function adopt(target: Page, type: '室外' | '组件') {
-    const candidate = review(target), confirm = candidate.getByLabel('确认完整影响范围', { exact: true })
-    await expect(candidate).toBeVisible()
-    if (await confirm.isVisible()) await confirm.check()
-    await candidate.getByRole('button', { name: `采用${type}修改`, exact: true }).click()
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  async function savedDirectEdit(target: Page) {
+    await expectDirectEdit(target)
     await keyboardWorkspaceSaved(target)
   }
   for (const [name, x] of [['进水口', 7250], ['出水口', 8800]] as const) {
     await selectKeyboardProp(page, 'item')
-    const details = page.getByText('设备管口', { exact: true }).locator('..')
-    if (await details.getAttribute('open') === null) await details.locator('summary').click()
-    await details.getByRole('button', { name: `在画布标记${name}`, exact: true }).click()
+    const inspector = page.getByTestId('workspace-inspector')
+    await openDetailsBySummary(inspector, /^设备管口$/)
+    await inspector.getByRole('button', { name: `在画布标记${name}`, exact: true }).click()
     await clickKeyboardWorldPoint(page, { x, y: 8000 }, bounds)
-    await adopt(page, '组件')
+    await savedDirectEdit(page)
   }
   const ports = await backup('ports'), device = ports.document.props.item
   expect(device.pipePorts?.inlet?.x).toBeLessThan(-700)
@@ -77,7 +75,7 @@ test('marks pipe ports on a device, snaps one endpoint, and previews a reversibl
   await drag(device.positionMm, { x: 7050, y: 8000 })
   await expect(page.getByTestId('pipe-link-attach')).toBeAttached()
   await expect(page.getByTestId('selection-drag-status')).toContainText('放下将建立管端链接')
-  await page.mouse.up(); await adopt(page, '室外')
+  await page.mouse.up(); await savedDirectEdit(page)
   const linked = await backup('linked'), west = pipes(linked)['west-pipe'], position = linked.document.props.item.positionMm
   expect(west.fence?.pipeLinks).toEqual({ end: { propId: 'item', port: 'inlet', restMm: { x: 6300, y: 8000 } } })
   expect(position.x + device.pipePorts!.inlet!.x).toBe(6300)
@@ -85,7 +83,7 @@ test('marks pipe ports on a device, snaps one endpoint, and previews a reversibl
 
   await drag(position, { ...position, y: position.y + 500 })
   await expect(page.getByTestId('pipe-link-follow').locator('polyline')).toBeAttached()
-  await page.mouse.up(); await adopt(page, '室外')
+  await page.mouse.up(); await savedDirectEdit(page)
   const followed = await backup('followed'), followedPipe = pipes(followed)['west-pipe']
   expect(followedPipe.segments[0]).toEqual(west.segments[0])
   expect(followedPipe.segments.at(-1)?.end).toEqual({ x: 6300, y: 8500 })
@@ -94,11 +92,15 @@ test('marks pipe ports on a device, snaps one endpoint, and previews a reversibl
   await drag(moved, far)
   await expect(page.getByTestId('pipe-link-break')).toHaveAttribute('stroke', '#c83d36')
   await page.keyboard.press('Escape'); await page.mouse.up()
-  await expect(review(page)).toHaveCount(0)
+  await expect(page.getByRole('region', { name: '候选审阅', exact: true, includeHidden: true })).toHaveCount(0)
   expect((await backup('cancelled')).hashes).toEqual(followed.hashes)
   await drag(moved, far)
   await expect(page.getByTestId('pipe-link-break')).toBeAttached()
-  await page.mouse.up(); await adopt(page, '室外')
+  await page.mouse.up()
+  await expect(review).toBeVisible()
+  await expect(page.getByTestId('outdoor-workbench')).toHaveAttribute('data-revision', String(followed.document.revision))
+  await review.getByRole('button', { name: '应用修改', exact: true }).click()
+  await keyboardWorkspaceSaved(page)
   const detached = await backup('detached')
   expect(pipes(detached)['west-pipe'].fence?.pipeLinks).toBeUndefined()
   expect(pipes(detached)['west-pipe'].segments).toEqual(followedPipe.segments)
@@ -118,7 +120,7 @@ test('marks pipe ports on a device, snaps one endpoint, and previews a reversibl
     await selectKeyboardProp(fresh, 'item')
     const angle = fresh.getByLabel('物件旋转', { exact: true })
     await angle.fill('90'); await angle.press('Tab')
-    await adopt(fresh, '室外')
+    await savedDirectEdit(fresh)
     const rotated = await keyboardProjectBackup(fresh, info.outputPath('rotated.sceneweave'))
     const host = rotated.document.props.item, inlet = host.pipePorts!.inlet!
     expect(host.rotationDeg).toBe(90)

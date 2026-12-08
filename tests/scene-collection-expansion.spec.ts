@@ -4,14 +4,20 @@ import { SCENE_COLLECTION_AVAILABLE_CATEGORIES, SCENE_COLLECTION_ITEMS } from '.
 import { acknowledgeAssetQuality } from './asset-quality-helpers'
 import { createKeyboardProject, keyboardProjectBackup, keyboardWorkspaceSaved, openKeyboardPanel } from './keyboard-ux-helpers'
 import { openBuildingTask, openSceneObjects, openWorkspaceModule } from './workspace-navigation-helpers'
+import { expectDirectEdit, openDetailsBySummary } from './workspace-ux-helpers'
+
+test.describe.configure({ mode: 'parallel' })
 
 for (const group of ['kitchen','wash','lighting','farm','workshop','adventure','ritual','furnishing','period-equipment','architecture','nature','transport','surfaces-traces']) test(`${group}: every category loads real art and an explicit filtered item survives adoption, placement and cold read`, async ({ page }, info) => {
   test.setTimeout(900000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   await createKeyboardProject(page, `${group}独立素材`)
-  await openWorkspaceModule(page, '素材与布景')
-  const panel = page.getByRole('region', {name:'全场景素材系列',exact:true}), details = panel.locator(':scope > details')
-  if (await details.getAttribute('open') === null) await details.locator(':scope > summary').click()
+  const resources = await openWorkspaceModule(page, '素材与布景')
+  await openDetailsBySummary(resources, /^素材专题$/)
+  const panel = resources.getByRole('region', { name: '全场景素材系列', exact: true })
+  await openDetailsBySummary(panel, /^全场景素材 · 按生活与场所查找$/)
+  const review = page.getByRole('region', { name: '候选审阅', exact: true })
+  const adopt = review.getByRole('button', { name: '应用修改', exact: true })
   await panel.getByLabel('全场景用途大类',{exact:true}).selectOption(group)
   const categories = SCENE_COLLECTION_AVAILABLE_CATEGORIES.filter(row => row.group === group), selected = []
   const baseline = await keyboardProjectBackup(page, info.outputPath('baseline.sceneweave'))
@@ -34,13 +40,13 @@ for (const group of ['kitchen','wash','lighting','farm','workshop','adventure','
     const preview = async () => {
       await panel.getByRole('checkbox',{name:`选择素材 ${design.name}`,exact:true}).check()
       await panel.getByRole('button',{name:'预览添加所选1件素材',exact:true}).click()
-      await expect(page.getByRole('button',{name:'采用组件修改',exact:true})).toBeVisible({timeout:120000})
+      await expect(adopt).toBeVisible({ timeout: 120000 })
     }
     if (!index) {
-      await preview(); await page.getByRole('button',{name:'取消组件预览',exact:true}).click(); await keyboardWorkspaceSaved(page)
+      await preview(); await review.getByRole('button', { name: '取消预览', exact: true }).click(); await keyboardWorkspaceSaved(page)
       expect((await keyboardProjectBackup(page, info.outputPath('cancelled.sceneweave'))).hashes).toEqual(baseline.hashes)
     }
-    await preview(); await acknowledgeAssetQuality(page); await page.getByRole('button',{name:'采用组件修改',exact:true}).click(); await keyboardWorkspaceSaved(page)
+    await preview(); await acknowledgeAssetQuality(page); await adopt.click(); await keyboardWorkspaceSaved(page)
   }
   const adopted = await keyboardProjectBackup(page,info.outputPath('all-explicit-choices.sceneweave'))
   for (const design of selected) expect(adopted.document.propDefinitions[design.definitionId] ?? adopted.document.materials[design.definitionId]).toBeDefined()
@@ -55,23 +61,20 @@ for (const group of ['kitchen','wash','lighting','farm','workshop','adventure','
   await page.getByRole('button',{name:'在此放置',exact:true}).click();await keyboardWorkspaceSaved(page)
   if(group==='surfaces-traces') {
     const material=selected.find(row=>adopted.document.materials[row.definitionId])!
-    await openBuildingTask(page)
-    await page.getByLabel('房间形状',{exact:true}).selectOption('rectangle')
-    await page.getByRole('region',{name:'房间参数',exact:true}).locator('details').filter({has:page.locator('summary').filter({hasText:'精确位置'})}).locator('summary').click()
+    const roomForm = await openBuildingTask(page)
+    await roomForm.getByLabel('房间形状', { exact: true }).selectOption('rectangle')
+    await openDetailsBySummary(roomForm, /^精确位置$/)
     for(const[label,value]of [['房间起点 X','7'],['房间起点 Y','6'],['房间宽度','5'],['房间高度','3']]) {
       await page.getByLabel(label,{exact:true}).fill(value);await page.getByLabel(label,{exact:true}).press('Tab')
     }
-    await page.getByRole('button',{name:'预览新房间',exact:true}).click()
-    await page.getByLabel('确认完整影响范围',{exact:true}).check()
-    await page.getByRole('button',{name:'采用结构修改',exact:true}).click();await keyboardWorkspaceSaved(page)
+    await roomForm.getByRole('button', { name: '创建房间', exact: true }).click()
+    await expectDirectEdit(page); await keyboardWorkspaceSaved(page)
     const room=Object.values((await keyboardProjectBackup(page,info.outputPath('material-room.sceneweave'))).document.rooms)[0]
     const objects=await openSceneObjects(page,'结构');await objects.locator(`[data-entity-id="${room.id}"]`).click()
     await openWorkspaceModule(page,'素材与布景')
     await library.getByLabel('搜索组件素材',{exact:true}).fill(material.name)
-    await library.getByRole('button',{name:`应用材质 ${material.name}`,exact:true}).click();await openKeyboardPanel(page,'inspector')
-    const review=page.getByRole('region',{name:'候选审阅',exact:true})
-    await review.getByLabel('确认完整影响范围',{exact:true}).check()
-    await review.getByRole('button',{name:'采用视觉修改',exact:true}).click();await keyboardWorkspaceSaved(page)
+    await library.getByRole('button', { name: `应用材质 ${material.name}`, exact: true }).click()
+    await expectDirectEdit(page); await keyboardWorkspaceSaved(page)
     expect((await keyboardProjectBackup(page,info.outputPath('material-painted.sceneweave'))).document.rooms[room.id].floorStyle?.base.materialRef.id).toBe(material.definitionId)
   }
   const placed=await keyboardProjectBackup(page,info.outputPath('placed.sceneweave'))

@@ -4,11 +4,10 @@ import type { Path, PointMm } from '../src/shared/model/scene'
 import type { SceneCommand } from '../src/shared/commands/commands'
 import { keyboardProjectBackup, keyboardWorkspaceSaved } from './keyboard-ux-helpers'
 import { openOutdoorTask } from './workspace-navigation-helpers'
-import { mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
+import { expectDirectEdit, mapExportButton, openDetailsBySummary } from './workspace-ux-helpers'
 
 const canvas = (page: Page) => page.locator('canvas[aria-label="材质场景主持人预览"]')
 const overlay = (page: Page) => page.getByTestId('automatic-road-overlay')
-const review = (page: Page) => page.getByRole('region', { name: '候选审阅', exact: true })
 const controls = (page: Page) => page.locator('[aria-label="自动道路草稿"]')
 const landings = (path: Path) => path.automaticRoute?.algorithm === 'terrain-road3' ? path.automaticRoute.landings ?? [] : []
 
@@ -30,11 +29,8 @@ async function drag(page: Page, handle: Locator, target: PointMm) {
   await page.mouse.up()
 }
 
-async function adopt(page: Page) {
-  await expect(review(page)).toBeVisible()
-  const confirm = review(page).getByLabel('确认完整影响范围', { exact: true })
-  if (await confirm.count()) await confirm.check()
-  await review(page).getByRole('button', { name: '采用室外修改', exact: true }).click()
+async function applyRoadEdit(page: Page) {
+  await expectDirectEdit(page)
   await keyboardWorkspaceSaved(page)
 }
 
@@ -58,38 +54,44 @@ test('a snowline route retains a fixed bend and platform after regrade, reload a
   const input = info.outputPath('snow-pass-input.sceneweave')
   await writeFile(input, Uint8Array.from(bytes))
   await openArchive(page, input)
-  const tools = await openOutdoorTask(page, '道路')
-  const width = tools.getByLabel('室外通路净宽', { exact: true })
-  await width.fill('1.2'); await width.press('Tab')
-  await tools.getByLabel('道路材质', { exact: true }).selectOption({ label: '踩实褐壤' })
-  await tools.getByRole('button', { name: '在画布自动选路', exact: true }).click()
-  await expect(canvas(page)).toBeVisible()
-  const from = await screen(page, { x: 4300, y: 16000 }), to = await screen(page, { x: 22500, y: 16000 })
-  await page.mouse.click(from.x, from.y)
-  await page.mouse.move(to.x, to.y)
-  await expect(overlay(page).getByTestId('automatic-road-band')).toBeVisible()
-  await expect(overlay(page).locator('[data-auto-road-tread]').first()).toBeVisible()
-  await page.mouse.click(to.x, to.y)
-  const bend = overlay(page).locator('[data-road-handle="bend"]').first()
-  await expect(bend).toBeVisible()
   const shoulder = { x: 14600, y: 10200 }
-  await drag(page, bend, shoulder)
-  const pinned = overlay(page).locator('[data-road-handle="fixed"]')
-  await expect(pinned).toHaveCount(1)
-  const fixed = await pinned.evaluate(node => ({ x: Number(node.getAttribute('cx')), y: Number(node.getAttribute('cy')) }))
-  expect(Math.hypot(shoulder.x - fixed.x, shoulder.y - fixed.y)).toBeLessThan(175)
-  await controls(page).getByRole('button', { name: '固定歇脚平台', exact: true }).click()
-  await expect(overlay(page).locator('[data-auto-road-landing]').first()).toBeVisible()
-  const platformLength = controls(page).getByLabel('平台长度')
-  await platformLength.fill('1.65')
-  await platformLength.press('Tab')
-  await expect(platformLength).toHaveValue('1.65')
-  await controls(page).getByRole('button', { name: '预览自动道路', exact: true }).click()
-  await expect(review(page)).toContainText('铺设自动道路')
-  await review(page).getByRole('button', { name: '取消室外预览', exact: true }).click()
-  await expect(overlay(page).locator('[data-road-handle="fixed"]')).toHaveCount(1)
-  await controls(page).getByRole('button', { name: '预览自动道路', exact: true }).click()
-  await adopt(page)
+  const drawRoad = async () => {
+    const tools = await openOutdoorTask(page, '道路')
+    const width = tools.getByLabel('室外通路净宽', { exact: true })
+    await width.fill('1.2'); await width.press('Tab')
+    await tools.getByLabel('道路材质', { exact: true }).selectOption({ label: '踩实褐壤' })
+    await tools.getByRole('button', { name: '在画布自动选路', exact: true }).click()
+    await expect(canvas(page)).toBeVisible()
+    const from = await screen(page, { x: 4300, y: 16000 }), to = await screen(page, { x: 22500, y: 16000 })
+    await page.mouse.click(from.x, from.y)
+    await page.mouse.move(to.x, to.y)
+    await expect(overlay(page).getByTestId('automatic-road-band')).toBeVisible()
+    await expect(overlay(page).locator('[data-auto-road-tread]').first()).toBeVisible()
+    await page.mouse.click(to.x, to.y)
+    const bend = overlay(page).locator('[data-road-handle="bend"]').first()
+    await expect(bend).toBeVisible()
+    await drag(page, bend, shoulder)
+    const pinned = overlay(page).locator('[data-road-handle="fixed"]')
+    await expect(pinned).toHaveCount(1)
+    const fixed = await pinned.evaluate(node => ({ x: Number(node.getAttribute('cx')), y: Number(node.getAttribute('cy')) }))
+    expect(Math.hypot(shoulder.x - fixed.x, shoulder.y - fixed.y)).toBeLessThan(175)
+    await controls(page).getByRole('button', { name: '固定歇脚平台', exact: true }).click()
+    await expect(overlay(page).locator('[data-auto-road-landing]').first()).toBeVisible()
+    const platformLength = controls(page).getByLabel('平台长度')
+    await platformLength.fill('1.65')
+    await platformLength.press('Tab')
+    await expect(platformLength).toHaveValue('1.65')
+    return fixed
+  }
+  const before = await keyboardProjectBackup(page, info.outputPath('before-road.sceneweave'))
+  const discardedBend = await drawRoad()
+  await controls(page).getByRole('button', { name: '退出自动选路', exact: true }).click()
+  await expect(overlay(page)).toHaveCount(0)
+  expect((await keyboardProjectBackup(page, info.outputPath('cancelled-road.sceneweave'))).hashes).toEqual(before.hashes)
+  const fixed = await drawRoad()
+  expect(fixed).toEqual(discardedBend)
+  await controls(page).getByRole('button', { name: '铺设道路', exact: true }).click()
+  await applyRoadEdit(page)
 
   const first = await keyboardProjectBackup(page, info.outputPath('snow-pass.sceneweave'))
   const path = Object.values(first.document.paths)[0] as Path
@@ -121,15 +123,15 @@ test('a snowline route retains a fixed bend and platform after regrade, reload a
     await width.fill('1.25')
     await width.press('Tab')
     await inspector.getByRole('button', { name: '预览对象修改', exact: true }).click()
-    await adopt(cold)
+    await applyRoadEdit(cold)
     await openDetailsBySummary(inspector, /^踏步材质与覆盖$/)
     await inspector.getByLabel('阶梯材质', { exact: true }).selectOption('slate')
     await inspector.getByRole('button', { name: '预览踏步外观', exact: true }).click()
-    await adopt(cold)
+    await applyRoadEdit(cold)
     await cold.getByRole('button', { name: '调整自动道路', exact: true }).click()
     await drag(cold, overlay(cold).locator('[data-road-handle="start"]'), { x: 4000, y: 16000 })
-    await controls(cold).getByRole('button', { name: '预览自动道路', exact: true }).click()
-    await adopt(cold)
+    await controls(cold).getByRole('button', { name: '铺设道路', exact: true }).click()
+    await applyRoadEdit(cold)
     const moved = await keyboardProjectBackup(cold, info.outputPath('moved.sceneweave'))
     const actual = Object.values(moved.document.paths)[0] as Path
     expect(actual.automaticRoute?.fixedPointsMm.slice(1)).toEqual(path.automaticRoute?.fixedPointsMm.slice(1))
@@ -150,8 +152,8 @@ test('a snowline route retains a fixed bend and platform after regrade, reload a
     await expect(overlay(cold).locator('[data-road-handle="fixed"]')).toHaveCount(1)
     await controls(cold).getByRole('button', { name: '恢复此点自动', exact: true }).click()
     await expect(overlay(cold).locator('[data-road-handle="fixed"]')).toHaveCount(0)
-    await controls(cold).getByRole('button', { name: '预览自动道路', exact: true }).click()
-    await adopt(cold)
+    await controls(cold).getByRole('button', { name: '铺设道路', exact: true }).click()
+    await applyRoadEdit(cold)
     const restored = await keyboardProjectBackup(cold, info.outputPath('restored.sceneweave'))
     expect((Object.values(restored.document.paths)[0] as Path).automaticRoute?.fixedPointsMm).toHaveLength(2)
     expect(landings(Object.values(restored.document.paths)[0] as Path)).toHaveLength(0)
@@ -162,13 +164,13 @@ test('a snowline route retains a fixed bend and platform after regrade, reload a
 
     await openDetailsBySummary(inspector, /^踏步材质与覆盖$/)
     await inspector.getByRole('button', { name: '预览原有铺面', exact: true }).click()
-    await adopt(cold)
+    await applyRoadEdit(cold)
     const legacy = await keyboardProjectBackup(cold, info.outputPath('original-road-finish.sceneweave'))
     const { roadFinish: _finish, ...sameProfile } = actual
     expect(legacy.document.paths[path.id]).toEqual(sameProfile)
     await openDetailsBySummary(inspector, /^踏步材质与覆盖$/)
     await inspector.getByRole('button', { name: '预览接合路肩与梯段', exact: true }).click()
-    await adopt(cold)
+    await applyRoadEdit(cold)
     const integrated = await keyboardProjectBackup(cold, info.outputPath('integrated-road-finish.sceneweave'))
     expect(integrated.document.paths[path.id]).toEqual(actual)
   } finally { await cold.close() }
