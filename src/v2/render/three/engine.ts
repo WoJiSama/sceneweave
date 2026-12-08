@@ -479,6 +479,10 @@ export class SceneweaveThreeEngine {
     return this.renderer.domElement.toDataURL('image/png')
   }
 
+  getExportSceneRoot(): THREE.Object3D | null {
+    return this.disposed ? null : (this.mounted?.group ?? null)
+  }
+
   getStats() {
     const { triangles, calls } = this.renderer.info.render
     const persistent = this.tracker.getStats()

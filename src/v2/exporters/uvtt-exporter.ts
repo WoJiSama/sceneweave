@@ -1,0 +1,126 @@
+import type { ExporterPlugin } from '../core/pack.js'
+import type { PointMm, PropGlowV2, TimeOfDay, WorldViewV2 } from '../core/world.js'
+
+interface GridPoint {
+  x: number
+  y: number
+}
+
+interface UvttPortal {
+  position: GridPoint
+  bounds: [GridPoint, GridPoint]
+  rotation: number
+  closed: boolean
+  freestanding: false
+}
+
+interface UvttLight {
+  position: GridPoint
+  range: number
+  intensity: number
+  color: string
+  shadows: true
+}
+
+export interface UvttDocumentV03 {
+  format: 0.3
+  resolution: { map_origin: GridPoint; map_size: GridPoint; pixels_per_grid: number }
+  line_of_sight: [GridPoint, GridPoint][]
+  objects_line_of_sight: []
+  portals: UvttPortal[]
+  environment: { baked_lighting: true; ambient_light: string }
+  lights: UvttLight[]
+  image: string
+}
+
+export interface UvttOptions {
+  pixelsPerGrid?: number
+  gridSizeMm?: number
+  imagePngBase64?: string
+}
+
+const ambientColors: Record<TimeOfDay, string> = {
+  dawn: 'd8a489ff', noon: 'ffffffff', dusk: 'a089b4ff', night: '46547eff',
+}
+
+function rgbaHex(color: string): string {
+  const hex = color.trim().replace(/^#/, '').toLowerCase()
+  if (!/^(?:[\da-f]{3}|[\da-f]{4}|[\da-f]{6}|[\da-f]{8})$/.test(hex)) return 'ffffffff'
+  const expanded = hex.length <= 4 ? [...hex].map(digit => digit + digit).join('') : hex
+  return expanded.padEnd(8, 'f')
+}
+
+export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}): UvttDocumentV03 {
+  const { pixelsPerGrid = 140, gridSizeMm = 1000 } = options
+  if (!Number.isSafeInteger(pixelsPerGrid) || pixelsPerGrid <= 0) throw new RangeError('Pixels per grid must be a positive integer')
+  if (!Number.isSafeInteger(gridSizeMm) || gridSizeMm <= 0) throw new RangeError('Grid size must be a positive integer in millimetres')
+  const { x, y, width, height } = view.boundsMm
+  const toGrid = (point: PointMm): GridPoint => ({ x: (point.x - x) / gridSizeMm, y: (point.y - y) / gridSizeMm })
+  const lineOfSight: UvttDocumentV03['line_of_sight'] = []
+  const portals: UvttPortal[] = []
+  for (const wall of view.walls) {
+    const { startMm, endMm } = wall
+    const dx = endMm.x - startMm.x
+    const dy = endMm.y - startMm.y
+    const length = Math.hypot(dx, dy)
+    const rotation = Math.atan2(dy, dx)
+    const start = toGrid(startMm)
+    const atOffset = (offset: number): GridPoint => {
+      if (offset === length) return toGrid(endMm)
+      const fraction = offset / length / gridSizeMm
+      return { x: start.x + dx * fraction, y: start.y + dy * fraction }
+    }
+    const openings = wall.openings.map(opening => ({
+      opening,
+      from: Math.max(0, opening.centerOffsetMm - opening.widthMm / 2),
+      to: Math.min(length, opening.centerOffsetMm + opening.widthMm / 2),
+    }))
+    for (const { opening, from, to } of openings) {
+      portals.push({
+        position: atOffset(opening.centerOffsetMm), bounds: [atOffset(from), atOffset(to)], rotation,
+        closed: opening.state !== 'open', freestanding: false,
+      })
+    }
+    if (!wall.blocksSight) continue
+    openings.sort((a, b) => a.from - b.from)
+    let nextStart = 0
+    for (const { opening, from, to } of openings) {
+      if (opening.secret && !opening.revealed) continue
+      if (nextStart < from) lineOfSight.push([atOffset(nextStart), atOffset(from)])
+      nextStart = Math.max(nextStart, to)
+    }
+    if (nextStart < length) lineOfSight.push([atOffset(nextStart), atOffset(length)])
+  }
+
+  const lightAt = (positionMm: PointMm, glow: PropGlowV2): UvttLight => ({
+    position: toGrid(positionMm), range: glow.radiusMm / gridSizeMm, intensity: glow.intensity,
+    color: rgbaHex(glow.color), shadows: true,
+  })
+  return {
+    format: 0.3,
+    resolution: { map_origin: { x: 0, y: 0 }, map_size: { x: width / gridSizeMm, y: height / gridSizeMm }, pixels_per_grid: pixelsPerGrid },
+    line_of_sight: lineOfSight,
+    objects_line_of_sight: [],
+    portals,
+    environment: { baked_lighting: true, ambient_light: ambientColors[view.environment.timeOfDay] },
+    lights: [
+      ...view.lights.map(light => lightAt(light.positionMm, light)),
+      ...view.props.flatMap(prop => prop.glow ? [lightAt(prop.positionMm, prop.glow)] : []),
+    ],
+    image: options.imagePngBase64 ?? '',
+  }
+}
+
+export function createUvttExporter(getImagePngBase64?: (view: WorldViewV2) => Promise<string> | string): ExporterPlugin {
+  const extension = '.dd2vtt'
+  return {
+    id: 'uvtt', name: 'Universal VTT', extension,
+    async exportView(view) {
+      const imagePngBase64 = await getImagePngBase64?.(view)
+      return {
+        filename: `${view.name}${extension}`, mimeType: 'application/json',
+        data: JSON.stringify(buildUvttDocument(view, { imagePngBase64 })),
+      }
+    },
+  }
+}

@@ -1,0 +1,455 @@
+import { describe, expect, it, vi } from 'vitest'
+import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
+import { WorldStore } from './commands.js'
+import { createBlankWorld, createCyberpunkHubStarter } from './starter-scenes.js'
+import { addRoomWithSharedWalls, clampOpeningOnWall, computeClearanceWarnings, distancePointToSegmentMm, wallLengthMm } from './topology.js'
+import { parseWorldBlueprint } from './validate.js'
+import type { EmbeddedAssetV2, LightV2, PointMm, PropV2, WorldDocumentV2 } from './world.js'
+
+const ground = 'ground'
+const rect = (x0: number, y0: number, x1: number, y1: number): PointMm[] =>
+  [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }]
+
+function required<T>(result: T | undefined | null): T {
+  if (result === null || result === undefined) throw new Error('Expected the edit or lookup to succeed')
+  return result
+}
+
+function prop(floorId: string, positionMm: PointMm, patch: Partial<PropV2> = {}): Omit<PropV2, 'id'> {
+  return {
+    floorId, positionMm, name: 'Cargo', category: 'crate', elevationMm: 0, rotationDeg: 0,
+    sizeMm: { width: 400, depth: 400, height: 600 }, layer: 'object', visibility: 'public', ...patch,
+  }
+}
+
+function light(floorId: string, positionMm: PointMm, patch: Partial<LightV2> = {}): Omit<LightV2, 'id'> {
+  return { floorId, positionMm, color: '#aaf', elevationMm: 2200, radiusMm: 1800, intensity: 2, visibility: 'public', ...patch }
+}
+
+function verticalWalls(doc: WorldDocumentV2, x: number) {
+  return doc.walls.filter(wall => wall.startMm.x === x && wall.endMm.x === x)
+    .sort((a, b) => Math.min(a.startMm.y, a.endMm.y) - Math.min(b.startMm.y, b.endMm.y))
+}
+
+const image: EmbeddedAssetV2 = { id: 'cargo-image', mimeType: 'image/png', pixelWidth: 2, pixelHeight: 2 }
+
+describe('integer-millimetre geometry and wall topology', () => {
+  it('projects onto the segment including diagonals, endpoints and a zero-length segment', () => {
+    const a = { x: 0, y: 0 }
+    const b = { x: 3, y: 4 }
+    expect(wallLengthMm({ startMm: a, endMm: b })).toBe(5)
+    const hit = distancePointToSegmentMm({ x: 3, y: 0 }, a, b)
+    expect(hit.distMm).toBeCloseTo(2.4)
+    expect(hit.offsetMm).toBeCloseTo(1.8)
+    expect(hit.projectedMm).toEqual({ x: 1, y: 1 })
+    expect(distancePointToSegmentMm({ x: 3, y: 5 }, a, b)).toEqual({ distMm: 1, offsetMm: 5, projectedMm: b })
+    expect(distancePointToSegmentMm(b, a, a)).toEqual({ distMm: 5, offsetMm: 0, projectedMm: a })
+  })
+
+  it.each([0, 40])('reuses one shared wall for a reversed edge drawn %s mm from the wall', offset => {
+    const original = createBlankWorld()
+    const ring = [...rect(0.2, 0.2, 4000.2, 5000.2), { x: 0.4, y: 0.3 }]
+    const left = addRoomWithSharedWalls(original, { floorId: ground, name: 'West', polygonMm: ring })
+    const existing = required(verticalWalls(left.doc, 4000)[0])
+    const right = addRoomWithSharedWalls(left.doc, {
+      floorId: ground, name: 'East', polygonMm: rect(4000 + offset, 0, 7500, 5000),
+    })
+    expect(original.rooms).toEqual([])
+    expect(ring.at(-1)).toEqual({ x: 0.4, y: 0.3 })
+    expect(left.doc.rooms[0].polygonMm).toEqual(rect(0, 0, 4000, 5000))
+    expect(right.doc.rooms[1].polygonMm).toEqual(rect(4000, 0, 7500, 5000))
+    expect(right.buildingId).toBe(left.buildingId)
+    expect(right.doc.walls).toHaveLength(7)
+    expect(verticalWalls(right.doc, 4000)).toEqual([{ ...existing, roomIds: [left.roomId, right.roomId] }])
+  })
+
+  it('keeps parallel room edges outside the tolerance and overlapping edges on another floor independent', () => {
+    const store = new WorldStore(createBlankWorld())
+    const first = required(store.addRoom({ floorId: ground, polygonMm: rect(0, 0, 4000, 5000) }))
+    const distant = required(store.addRoom({ floorId: ground, polygonMm: rect(4041, 0, 7500, 5000) }))
+    const upper = required(store.addFloor({ name: 'Upper' }))
+    const upperRoom = required(store.addRoom({ floorId: upper, polygonMm: rect(0, 0, 4000, 5000) }))
+    const doc = store.getSnapshot()
+    expect(new Set([first.buildingId, distant.buildingId, upperRoom.buildingId]).size).toBe(3)
+    expect(doc.walls).toHaveLength(12)
+    expect(doc.walls.filter(wall => wall.floorId === upper && wall.elevationMm === 3000)).toHaveLength(4)
+  })
+
+  it('keeps openings on all three pieces of a partially shared wall and rebases their offsets', () => {
+    const store = new WorldStore(createBlankWorld())
+    const left = required(store.addRoom({ floorId: ground, polygonMm: rect(0, 0, 6000, 10000) }))
+    const wall = required(verticalWalls(store.getSnapshot(), 6000)[0])
+    const early = required(store.addOpening(wall.id, { kind: 'door', centerOffsetMm: 1700, widthMm: 780 }))
+    const middle = required(store.addOpening(wall.id, {
+      kind: 'door', centerOffsetMm: 5600, widthMm: 960, secret: true, locked: true, state: 'open',
+    }))
+    const late = required(store.addOpening(wall.id, { kind: 'window', centerOffsetMm: 8500, widthMm: 800, sillMm: 1100 }))
+    const before = store.getSnapshot()
+    const right = required(store.addRoom({ floorId: ground, polygonMm: rect(6000, 3000, 9000, 7500) }))
+    const after = store.getSnapshot()
+    const pieces = verticalWalls(after, 6000)
+    expect(pieces.map(piece => [piece.startMm.y, piece.endMm.y, piece.roomIds])).toEqual([
+      [0, 3000, [left.roomId]], [3000, 7500, [left.roomId, right.roomId]], [7500, 10000, [left.roomId]],
+    ])
+    expect(pieces[0].id).toBe(wall.id)
+    expect(new Set(pieces.map(piece => piece.id)).size).toBe(3)
+    expect(pieces[0].openings[0]).toMatchObject({ id: early, wallId: wall.id, centerOffsetMm: 1700 })
+    expect(pieces[1].openings[0]).toMatchObject({
+      id: middle, wallId: pieces[1].id, centerOffsetMm: 2600, widthMm: 960, secret: true, locked: true, state: 'open',
+    })
+    expect(pieces[2].openings[0]).toMatchObject({ id: late, wallId: pieces[2].id, centerOffsetMm: 1000, sillMm: 1100 })
+    expect(parseWorldBlueprint(after)).toEqual(after)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(after)
+  })
+
+  it('builds the uncovered ends of a new edge extending past an existing wall', () => {
+    const left = addRoomWithSharedWalls(createBlankWorld(), { floorId: ground, polygonMm: rect(0, 3000, 6000, 7000) })
+    const shared = verticalWalls(left.doc, 6000)[0]
+    const right = addRoomWithSharedWalls(left.doc, { floorId: ground, polygonMm: rect(6000, 1000, 9000, 9000) })
+    expect(verticalWalls(right.doc, 6000).map(wall => [Math.min(wall.startMm.y, wall.endMm.y), wallLengthMm(wall), wall.roomIds]))
+      .toEqual([[1000, 2000, [right.roomId]], [3000, 4000, [left.roomId, right.roomId]], [7000, 2000, [right.roomId]]])
+    expect(verticalWalls(right.doc, 6000)[1].id).toBe(shared.id)
+  })
+
+  it('can share multiple existing wall segments along one edge', () => {
+    const store = new WorldStore(createBlankWorld())
+    const north = required(store.addRoom({ floorId: ground, polygonMm: rect(0, 0, 4000, 3000) }))
+    const south = required(store.addRoom({ floorId: ground, polygonMm: rect(0, 3000, 4000, 7000) }))
+    const previous = verticalWalls(store.getSnapshot(), 4000)
+    const east = required(store.addRoom({ floorId: ground, polygonMm: rect(4000, 1500, 7500, 6000) }))
+    const walls = verticalWalls(store.getSnapshot(), 4000)
+    expect(walls.map(wall => [wall.startMm.y, wall.endMm.y, wall.roomIds])).toEqual([
+      [0, 1500, [north.roomId]], [1500, 3000, [north.roomId, east.roomId]],
+      [3000, 6000, [south.roomId, east.roomId]], [6000, 7000, [south.roomId]],
+    ])
+    expect(walls[0].id).toBe(previous[0].id)
+    expect(walls[2].id).toBe(previous[1].id)
+    expect(east.buildingId).toBe(north.buildingId)
+  })
+
+  it('rebases split diagonal openings along the wall rather than on a coordinate axis', () => {
+    const store = new WorldStore(createBlankWorld())
+    const a = { x: 0, y: 0 }
+    const b = { x: 6000, y: 6000 }
+    const first = required(store.addRoom({ floorId: ground, polygonMm: [a, b, { x: 0, y: 8000 }] }))
+    const diagonal = store.getSnapshot().walls[0]
+    const door = required(store.addOpening(diagonal.id, { kind: 'door', centerOffsetMm: 5300 }))
+    const start = { x: 2000, y: 2000 }
+    const end = { x: 5000, y: 5000 }
+    const second = required(store.addRoom({ floorId: ground, polygonMm: [end, start, { x: 6500, y: 2500 }] }))
+    const shared = required(store.getSnapshot().walls.find(wall => wall.roomIds.length === 2))
+    expect(shared).toMatchObject({ startMm: start, endMm: end, roomIds: [first.roomId, second.roomId] })
+    expect(shared.openings[0]).toMatchObject({ id: door, wallId: shared.id, widthMm: 900 })
+    expect(shared.openings[0].centerOffsetMm).toBeCloseTo(5300 - Math.hypot(start.x, start.y))
+  })
+
+  it('rejects a split through an opening and a degenerate polygon as atomic failures', () => {
+    const store = new WorldStore(createBlankWorld())
+    required(store.addRoom({ floorId: ground, polygonMm: rect(0, 0, 4000, 7000) }))
+    const wall = verticalWalls(store.getSnapshot(), 4000)[0]
+    required(store.addOpening(wall.id, { kind: 'door', centerOffsetMm: 3000 }))
+    expect(store.setName('Undo this')).toBe(true)
+    expect(store.undo()).toBe(true)
+    const before = store.getSnapshot()
+    const listener = vi.fn()
+    store.subscribe(listener)
+    expect(store.addRoom({ floorId: ground, polygonMm: rect(4000, 3000, 7500, 6000) })).toBeNull()
+    expect(store.addRoom({ floorId: ground, polygonMm: [{ x: 0, y: 0 }, { x: 1000, y: 0 }, { x: 2000, y: 0 }] })).toBeNull()
+    expect(store.addRoom({ floorId: ground, polygonMm: [
+      { x: 0, y: 8000 }, { x: 4000, y: 8000 }, { x: 2000, y: 8000 }, { x: 4000, y: 12000 }, { x: 0, y: 12000 },
+    ] })).toBeNull()
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.canRedo()).toBe(true)
+    expect(listener).not.toHaveBeenCalled()
+  })
+
+  it('merges buildings bridged by a room and preserves the established roof', () => {
+    const store = new WorldStore(createBlankWorld())
+    const west = required(store.addRoom({ floorId: ground, polygonMm: rect(0, 0, 3000, 4500), wallStyle: 'timber-cabin' }))
+    const east = required(store.addRoom({ floorId: ground, polygonMm: rect(6000, 0, 9000, 4500), wallStyle: 'ruins-stone' }))
+    const freeWall = required(store.addWall({ floorId: ground, startMm: { x: 1000, y: 6000 }, endMm: { x: 3500, y: 6000 } }))
+    expect(store.getSnapshot().buildings.map(building => building.roof.style)).toEqual(['gable', 'flat'])
+    expect(store.updateBuildingRoof(west.buildingId, { style: 'hip', material: 'slate', pitchDeg: 28 })).toBe(true)
+    const bridge = required(store.addRoom({ floorId: ground, polygonMm: rect(3000, 0, 6000, 4500) }))
+    const merged = store.getSnapshot()
+    expect(bridge.buildingId).toBe(west.buildingId)
+    expect(merged.buildings).toHaveLength(1)
+    expect(merged.buildings[0]).toMatchObject({
+      id: west.buildingId, roomIds: [west.roomId, east.roomId, bridge.roomId], roof: { style: 'hip', material: 'slate', pitchDeg: 28 },
+    })
+    expect(merged.rooms.every(room => room.buildingId === west.buildingId)).toBe(true)
+    expect(merged.walls.filter(wall => wall.roomIds.length === 2)).toHaveLength(2)
+    expect(merged.walls.filter(wall => wall.id !== freeWall).every(wall => wall.buildingId === west.buildingId)).toBe(true)
+    expect(store.updateBuildingWallStyle(west.buildingId, 'plaster-timber')).toBe(true)
+    const restyled = store.getSnapshot()
+    expect(restyled.buildings[0].wallStyle).toBe('plaster-timber')
+    expect(restyled.walls.filter(wall => wall.buildingId === west.buildingId).every(wall => wall.style === 'plaster-timber')).toBe(true)
+    expect(restyled.walls.find(wall => wall.id === freeWall)?.style).toBe('tavern-masonry')
+    expect(restyled.buildings[0].roof).toEqual(merged.buildings[0].roof)
+  })
+
+  it('deletes the room and its exclusive walls while retaining the neighbor wall and detaching occupants', () => {
+    const store = new WorldStore(createBlankWorld())
+    const left = required(store.addRoom({ floorId: ground, polygonMm: rect(0, 0, 4000, 5000) }))
+    const right = required(store.addRoom({ floorId: ground, polygonMm: rect(4000, 0, 8500, 5000) }))
+    const shared = verticalWalls(store.getSnapshot(), 4000)[0]
+    const opening = required(store.addOpening(shared.id, { kind: 'door', centerOffsetMm: 1800 }))
+    required(store.addProp(prop(ground, { x: 6000, y: 2000 }, { roomId: right.roomId })))
+    required(store.addLight(light(ground, { x: 6000, y: 3000 }, { roomId: right.roomId })))
+    expect(store.deleteRoom(right.roomId)).toBe(true)
+    const remaining = store.getSnapshot()
+    expect(remaining.rooms.map(room => room.id)).toEqual([left.roomId])
+    expect(remaining.buildings[0].roomIds).toEqual([left.roomId])
+    expect(remaining.walls).toHaveLength(4)
+    expect(remaining.walls.find(wall => wall.id === shared.id)).toMatchObject({
+      roomIds: [left.roomId], openings: [{ id: opening, wallId: shared.id }],
+    })
+    expect(remaining.props[0].roomId).toBeUndefined()
+    expect(remaining.lights[0].roomId).toBeUndefined()
+    expect(store.deleteRoom(right.roomId)).toBe(false)
+    expect(store.deleteRoom(left.roomId)).toBe(true)
+    expect(store.getSnapshot()).toMatchObject({ rooms: [], walls: [], buildings: [] })
+  })
+})
+
+describe('opening placement and player privacy', () => {
+  it('clamps openings into free spans, supports editing one in place, and refuses an overfull wall', () => {
+    const store = new WorldStore(createBlankWorld())
+    const wallId = required(store.addWall({ floorId: ground, startMm: { x: 0, y: 0 }, endMm: { x: 2200, y: 0 } }))
+    const door = required(store.addOpening(wallId, { kind: 'door', centerOffsetMm: -100, widthMm: 900 }))
+    const window = required(store.addOpening(wallId, { kind: 'window', centerOffsetMm: 600, widthMm: 900 }))
+    const wall = store.getSnapshot().walls[0]
+    expect(wall.openings.map(opening => opening.centerOffsetMm)).toEqual([500, 1400])
+    expect(clampOpeningOnWall(wall, 500, 900, door)).toEqual({ centerOffsetMm: 500, widthMm: 900 })
+    expect(clampOpeningOnWall(wall, 500, 900)).toBeNull()
+    expect(store.addOpening(wallId, { kind: 'door', centerOffsetMm: 500, widthMm: 400 })).toBeNull()
+    expect(store.updateOpening(wallId, door, { widthMm: 850, locked: true })).toBe(true)
+    expect(store.toggleOpeningState(wallId, door)).toBe(false)
+    expect(store.updateOpening(wallId, door, { widthMm: 1000 })).toBe(false)
+    expect(store.updateOpening(wallId, window, { heightMm: -400 })).toBe(false)
+    expect(store.deleteOpening(wallId, window)).toBe(true)
+    expect(store.updateOpening(wallId, door, { widthMm: 1000, state: 'open' })).toBe(true)
+    expect(store.getSnapshot().walls[0].openings[0]).toMatchObject({ id: door, centerOffsetMm: 550, state: 'open' })
+    expect(store.deleteOpening(wallId, window)).toBe(false)
+    expect(clampOpeningOnWall({ ...wall, endMm: { x: 1501, y: 0 }, openings: [] }, 1000, 2000)).toEqual({
+      centerOffsetMm: 750.5, widthMm: 1401,
+    })
+  })
+
+  it('derives player masks without passing through GM room, opening, occupant, note, or asset data', () => {
+    const store = new WorldStore(createBlankWorld())
+    const vault = required(store.addRoom({ floorId: ground, name: 'Hidden reactor', polygonMm: rect(4000, 0, 8000, 4000), visibility: 'gm' }))
+    expect(store.updateBuildingRoof(vault.buildingId, { hasChimney: true, chimneyPositionMm: { x: 5000, y: 2000 } })).toBe(true)
+    const lobby = required(store.addRoom({ floorId: ground, name: 'Public lobby', polygonMm: rect(0, 0, 4000, 4000) }))
+    const shared = verticalWalls(store.getSnapshot(), 4000)[0]
+    const door = required(store.addOpening(shared.id, { kind: 'door', centerOffsetMm: 2000, widthMm: 650, secret: true }))
+    const mask = required(store.addPrivacyMask({ floorId: ground, polygonMm: rect(2500, 0, 8100, 4000) }))
+    const privateAsset = { ...image, id: 'reactor-blueprint-image' }
+    const occupant = required(store.addProp(prop(ground, { x: 5500, y: 2000 }, { roomId: vault.roomId }), privateAsset))
+    const lamp = required(store.addLight(light(ground, { x: 5600, y: 2000 })))
+    const note = required(store.addNote({
+      floorId: ground, positionMm: { x: 6500, y: 2300 }, title: 'Reactor sequence', text: 'Pink before green', kind: 'clue', visibility: 'gm',
+    }))
+    const doc = store.getSnapshot()
+    const gm = filterWorldForAudience(doc, 'gm')
+    const player = filterWorldForAudience(doc, 'player')
+    expect(gm.rooms).toHaveLength(2)
+    expect(gm.walls.find(wall => wall.id === shared.id)?.openings[0].id).toBe(door)
+    expect(gm.assets[privateAsset.id]).toEqual(privateAsset)
+    expect(player.rooms.map(room => room.id)).toEqual([lobby.roomId])
+    expect(player.buildings[0]).toMatchObject({ id: lobby.buildingId, roomIds: [lobby.roomId] })
+    expect(player.buildings[0].roof.chimneyPositionMm).toBeUndefined()
+    expect(player.walls).toHaveLength(4)
+    expect(player.walls.find(wall => wall.id === shared.id)).toMatchObject({ roomIds: [lobby.roomId], openings: [] })
+    expect(player).toMatchObject({ props: [], lights: [], notes: [], assets: {} })
+    const masked = (point: PointMm) => player.privacyMasks.some(shape => pointInPolygonMm(point, shape.outerMm)
+      && shape.holesMm.every(hole => !pointInPolygonMm(point, hole)))
+    expect(masked({ x: 5500, y: 2000 })).toBe(true)
+    expect(masked({ x: 3500, y: 2000 })).toBe(false)
+    const playerJson = JSON.stringify(player)
+    for (const privateValue of [vault.roomId, vault.buildingId, door, mask, occupant, lamp, note, privateAsset.id, 'Hidden reactor', 'Pink before green']) {
+      expect(playerJson).not.toContain(JSON.stringify(privateValue))
+    }
+    expect(computeClearanceWarnings(gm).some(warning => warning.reason === 'narrow-door')).toBe(true)
+    expect(computeClearanceWarnings(player)).toEqual([])
+    expect(store.deleteRoom(vault.roomId)).toBe(true)
+    expect(store.getSnapshot().props[0]).toMatchObject({ visibility: 'gm' })
+    expect(store.getSnapshot().props[0].roomId).toBeUndefined()
+    expect(filterWorldForAudience(store.getSnapshot(), 'player')).toMatchObject({ props: [], lights: [], assets: {} })
+  })
+
+  it('reports narrow doors and encroaching scaled and rotated footprints without affecting history', () => {
+    const store = new WorldStore(createBlankWorld())
+    const wall = required(store.addWall({ floorId: ground, startMm: { x: 0, y: 0 }, endMm: { x: 6000, y: 0 } }))
+    const opening = required(store.addOpening(wall, { kind: 'door', centerOffsetMm: 2000, widthMm: 700 }))
+    required(store.addOpening(wall, { kind: 'window', centerOffsetMm: 5000, widthMm: 500 }))
+    const near = required(store.addProp(prop(ground, { x: 2000, y: 900 }, {
+      sizeMm: { width: 700, depth: 160, height: 1000 }, rotationDeg: 90, scale: 1.2,
+    })))
+    required(store.addProp(prop(ground, { x: 2000, y: 1600 })))
+    required(store.addProp(prop(ground, { x: 5000, y: 450 })))
+    const before = store.getSnapshot()
+    const view = filterWorldForAudience(before, 'gm')
+    const warnings = computeClearanceWarnings(view)
+    expect(warnings).toEqual([
+      { id: `${opening}:width`, positionMm: { x: 2000, y: 0 }, measuredMm: 700, requiredMm: 850, reason: 'narrow-door' },
+      { id: `${opening}:${near}:swing`, positionMm: { x: 2000, y: 0 }, measuredMm: 480, requiredMm: 600, reason: 'prop-in-door-swing' },
+    ])
+    expect(computeClearanceWarnings(view, 650)).toEqual([warnings[1]])
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.canUndo()).toBe(true)
+  })
+})
+
+describe('atomic world editing', () => {
+  it('round-trips multi-floor terrain, bridge, wall, prop, light, note, mask, and asset edits through history', () => {
+    const store = new WorldStore(createBlankWorld())
+    const snapshots = [store.getSnapshot()]
+    store.subscribe(doc => snapshots.push(doc))
+    expect(store.setName('Station')).toBe(true)
+    expect(store.setPackId('cyberpunk-industrial')).toBe(true)
+    const upper = required(store.addFloor({ name: 'Upper', elevationMm: 3400, boundsMm: { x: 0, y: 0, width: 10000, height: 8000 } }))
+    expect(store.renameFloor(upper, 'Service Level')).toBe(true)
+    const room = required(store.addRoom({ floorId: upper, polygonMm: rect(800, 800, 4600, 4200) }))
+    expect(store.updateRoom(room.roomId, { name: 'Mezzanine', floorMaterial: 'stone-floor', elevationMm: 3500 })).toBe(true)
+    const wall = required(store.addWall({ floorId: upper, startMm: { x: 600, y: 600 }, endMm: { x: 5000, y: 600 } }))
+    expect(store.updateWall(wall, { heightMm: 2900, blocksSight: false })).toBe(true)
+    required(store.addOpening(wall, { kind: 'door', centerOffsetMm: 1300 }))
+    const water = required(store.addTerrainArea({
+      id: 'water', floorId: upper, kind: 'water', polygonMm: rect(1000, 5400, 8000, 6800),
+      elevationMm: 3100, priority: 1, material: 'water-stream', visibility: 'public',
+    }))
+    expect(store.updateTerrainArea(water, { priority: 2 })).toBe(true)
+    const bridge = required(store.addPath({
+      floorId: upper, kind: 'bridge', centerlineMm: [{ x: 3500, y: 5000 }, { x: 3500, y: 7200 }],
+      widthMm: 1500, elevationMm: 3450, material: 'bridge-timber', visibility: 'public',
+    }))
+    expect(store.updatePath(bridge, { widthMm: 1700 })).toBe(true)
+    const placed = required(store.addProp(prop(upper, { x: 1800, y: 2100 }, { roomId: room.roomId }), image))
+    const copy = required(store.duplicateProp(placed, { x: 500, y: -300 }))
+    expect(copy).not.toBe(placed)
+    expect(store.getSnapshot().props[1]).toMatchObject({ id: copy, textureAssetId: image.id, positionMm: { x: 2300, y: 1800 } })
+    expect(store.deleteProp(copy)).toBe(true)
+    expect(store.getSnapshot().assets[image.id]).toEqual(image)
+    expect(store.upsertAsset({ ...image, pixelWidth: 4 })).toBe(true)
+    expect(store.upsertAsset({ ...image, pixelWidth: 4 })).toBe(false)
+    const lamp = required(store.addLight(light(upper, { x: 2700, y: 1800 }, { roomId: room.roomId })))
+    expect(store.updateLight(lamp, { intensity: 3 })).toBe(true)
+    const mask = required(store.addPrivacyMask({ floorId: upper, polygonMm: rect(800, 800, 3500, 3500), preservePublicRooms: false }))
+    const note = required(store.addNote({ floorId: upper, positionMm: { x: 2200, y: 1600 }, text: 'Supply access', kind: 'label', visibility: 'public' }))
+    expect(store.updateNote(note, { text: 'Service access' })).toBe(true)
+    expect(store.deleteWall(wall)).toBe(true)
+    expect(store.deleteTerrainArea(water)).toBe(true)
+    expect(store.deletePath(bridge)).toBe(true)
+    expect(store.deleteLight(lamp)).toBe(true)
+    expect(store.deletePrivacyMask(mask)).toBe(true)
+    expect(store.deleteNote(note)).toBe(true)
+
+    expect(store.deleteFloor(upper)).toBe(true)
+    const final = store.getSnapshot()
+    expect(final).toMatchObject({ rooms: [], buildings: [], walls: [], props: [], paths: [], lights: [], notes: [], privacyMasks: [] })
+    expect(final.terrainAreas).toHaveLength(1)
+    expect(final.assets[image.id].pixelWidth).toBe(4)
+    expect(store.deleteFloor(ground)).toBe(false)
+    const replacement = createCyberpunkHubStarter()
+    expect(store.replaceDocument(replacement)).toBe(true)
+    expect(store.getSnapshot()).toEqual(replacement)
+    expect(store.replaceDocument(replacement)).toBe(false)
+
+    const edits = [...snapshots]
+    expect(new Set(edits).size).toBe(edits.length)
+    expect(edits).toHaveLength(31)
+    for (const snapshot of edits.slice(0, -1).reverse()) {
+      expect(store.undo()).toBe(true)
+      expect(store.getSnapshot()).toBe(snapshot)
+    }
+    expect(store.undo()).toBe(false)
+    for (const snapshot of edits.slice(1)) {
+      expect(store.redo()).toBe(true)
+      expect(store.getSnapshot()).toBe(snapshot)
+    }
+    expect(store.redo()).toBe(false)
+  })
+
+  it('rejects unsafe input and invalid references without changing the snapshot or claiming an ID', () => {
+    const store = new WorldStore(createBlankWorld())
+    const before = store.getSnapshot()
+    const listener = vi.fn()
+    store.subscribe(listener)
+    expect(store.setPackId('')).toBe(false)
+    expect(store.addFloor({ name: 'Bad', elevationMm: 1.5 })).toBeNull()
+    expect(store.addLight(light('unknown', { x: 0, y: 0 }))).toBeNull()
+    expect(store.addProp(prop(ground, { x: 0, y: 0 }, { roomId: 'unknown' }), image)).toBeNull()
+    expect(store.upsertAsset({ id: 'unsafe', mimeType: 'image/png', dataUrl: 'https://example.invalid/not-embedded.png' })).toBe(false)
+    const accessor = vi.fn(() => ground)
+    const mask = { floorId: ground, polygonMm: rect(0, 0, 4000, 4000) }
+    Object.defineProperty(mask, 'floorId', { get: accessor })
+    expect(store.addPrivacyMask(mask)).toBeNull()
+    expect(accessor).not.toHaveBeenCalled()
+    expect(store.replaceDocument({ ...before, floors: [] })).toBe(false)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.canUndo()).toBe(false)
+    expect(listener).not.toHaveBeenCalled()
+
+    const id = required(store.addProp(prop(ground, { x: 0, y: 0 }), image))
+    expect(store.addProp({ ...prop(ground, { x: 100, y: 0 }), id })).toBeNull()
+    expect(store.addProp(prop(ground, { x: 100, y: 0 }), { ...image, pixelWidth: 3 })).toBeNull()
+    const firstCopy = required(store.duplicateProp(id))
+    expect(store.undo()).toBe(true)
+    const secondCopy = required(store.duplicateProp(id))
+    expect(secondCopy).not.toBe(firstCopy)
+    expect(store.canRedo()).toBe(false)
+    expect(Object.isFrozen(store.getSnapshot().props[0].positionMm)).toBe(true)
+  })
+})
+
+describe('native starter worlds', () => {
+  it.each([
+    ['outdoor', 24000, 18000, 'ground-grass', 'fantasy-medieval'],
+    ['indoor', 18000, 14000, 'wood-floor', 'fantasy-medieval'],
+    ['cyberpunk', 24000, 18000, 'basalt-floor', 'cyberpunk-industrial'],
+  ] as const)('creates a validated %s canvas with its own default ground', (theme, width, height, material, packId) => {
+    const doc = parseWorldBlueprint(createBlankWorld({ theme }))
+    expect(doc.packId).toBe(packId)
+    expect(doc.floors[0].boundsMm).toEqual({ x: 0, y: 0, width, height })
+    expect(doc.terrainAreas[0]).toMatchObject({ material, polygonMm: rect(0, 0, width, height), visibility: 'public' })
+    expect(doc).toMatchObject({ buildings: [], rooms: [], walls: [], props: [], lights: [] })
+    if (theme === 'cyberpunk') expect(doc.environment).toMatchObject({ timeOfDay: 'night', weather: 'rain' })
+  })
+
+  it('honors custom dimensions and returns independent blueprints', () => {
+    const initial = createBlankWorld({ name: 'My Canvas', widthMm: 9000, heightMm: 7000 })
+    const other = createBlankWorld({ name: 'My Canvas', widthMm: 9000, heightMm: 7000 })
+    expect(parseWorldBlueprint(initial)).toEqual(other)
+    initial.floors[0].boundsMm.width = 200
+    initial.terrainAreas[0].polygonMm[0].x = 200
+    expect(other.name).toBe('My Canvas')
+    expect(other.floors[0].boundsMm.width).toBe(9000)
+    expect(other.terrainAreas[0].polygonMm[0].x).toBe(0)
+  })
+
+  it('builds the hub with an open player route and a hidden server vault', () => {
+    const doc = parseWorldBlueprint(createCyberpunkHubStarter())
+    expect(doc).toEqual(createCyberpunkHubStarter())
+    expect(doc.packId).toBe('cyberpunk-industrial')
+    expect(doc.buildings).toHaveLength(1)
+    expect(doc.rooms.map(room => room.name)).toEqual(['Cargo Dock', 'Control Room', 'Server Vault'])
+    expect(doc.walls.filter(wall => wall.roomIds.length === 2)).toHaveLength(2)
+    expect(doc.terrainAreas.some(area => area.kind === 'water')).toBe(true)
+    expect(doc.paths.some(path => path.kind === 'bridge')).toBe(true)
+    expect(doc.props.some(item => item.name.includes('Console'))).toBe(true)
+    expect(doc.lights.length).toBeGreaterThan(0)
+    const player = filterWorldForAudience(doc, 'player')
+    expect(player.rooms.map(room => room.name)).toEqual(['Cargo Dock', 'Control Room'])
+    const openings = player.walls.flatMap(wall => wall.openings)
+    expect(openings.filter(opening => opening.kind === 'door' && opening.state === 'open').map(opening => opening.id).sort()).toEqual([
+      'bridge-access', 'dock-control-door', 'loading-door',
+    ])
+    expect(openings.some(opening => opening.id === 'control-viewport' && opening.kind === 'window')).toBe(true)
+    expect(player.privacyMasks).toHaveLength(1)
+    expect(JSON.stringify(player)).not.toMatch(/Server Vault|server-access|vault-server|vault-light|vault-clue|vault-mask/)
+  })
+})

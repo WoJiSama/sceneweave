@@ -62,6 +62,10 @@ function checkV2Import(fromRel, specifier, targetPath) {
     }
     return true
   }
+  if (sub === 'storage') {
+    if (targetPath) return isV2Target && (targetSub === 'core' || targetSub === 'storage')
+    return specifier === 'dexie' || specifier === 'fflate' || v2CorePackages.has(specifier)
+  }
   if (sub === 'studio' || sub === 'exporters') {
     if (targetPath) {
       if (isV2Target) return true

@@ -1,5 +1,15 @@
+import {
+  addRoomWithSharedWalls, clampOpeningOnWall, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM, DEFAULT_WALL_STYLE,
+  DEFAULT_WALL_THICKNESS_MM, removeRoomFromTopology, removeRoomReference, worldEntityIds,
+} from './topology.js'
+import type { AddRoomInput } from './topology.js'
 import { assertSafeJsonKeys, environmentSchema, parseWorldBlueprint, propSchema, roofSchema } from './validate.js'
-import type { EnvironmentV2, Id, PropV2, RoofSpecV2, WorldDocumentV2 } from './world.js'
+import type {
+  BoundsMm, EmbeddedAssetV2, EnvironmentV2, Id, LightV2, NoteV2, OpeningV2, PathV2, PointMm, PropV2,
+  RoomV2, RoofSpecV2, TerrainAreaV2, WallStyleKind, WallV2, WorldDocumentV2,
+} from './world.js'
+
+export type { AddRoomInput } from './topology.js'
 
 export class UndoStack<T> {
   private readonly past: T[] = []
@@ -54,15 +64,39 @@ function sameValue(a: object, b: object): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
 }
 
+function pickPatch<T extends object>(patch: T, keys: readonly (keyof T)[]): Partial<T> {
+  const picked: Partial<T> = {}
+  for (const key of keys) if (Object.hasOwn(patch, key)) picked[key] = patch[key]
+  return picked
+}
+
 type PropPatch = Partial<Omit<PropV2, 'id' | 'floorId'>>
+type RoomPatch = Partial<Pick<RoomV2, 'name' | 'purpose' | 'floorMaterial' | 'visibility' | 'elevationMm'>>
+type WallPatch = Partial<Pick<WallV2, 'thicknessMm' | 'heightMm' | 'style' | 'blocksSight' | 'blocksMovement'>>
+type OpeningPatch = Partial<Pick<OpeningV2, 'widthMm' | 'sillMm' | 'heightMm' | 'state' | 'locked' | 'secret' | 'revealed' | 'centerOffsetMm'>>
+type OpeningInput = Pick<OpeningV2, 'kind' | 'centerOffsetMm'>
+  & Partial<Pick<OpeningV2, 'widthMm' | 'sillMm' | 'heightMm' | 'secret' | 'state' | 'locked'>>
+type NewEntity<T> = Omit<T, 'id'> & { id?: Id }
 type WorldListener = (doc: WorldDocumentV2) => void
+
+type EditableCollection = 'terrainAreas' | 'paths' | 'lights' | 'notes'
+type EditableEntity<K extends EditableCollection> = WorldDocumentV2[K][number]
+type DeletableCollection = EditableCollection | 'walls' | 'props' | 'privacyMasks'
+type EditResult<T> = { doc: WorldDocumentV2; result: T }
+
+function roomExistsOnFloor(doc: WorldDocumentV2, roomId: unknown, floorId: Id): boolean {
+  return roomId === undefined || doc.rooms.some(room => room.id === roomId && room.floorId === floorId)
+}
 
 export class WorldStore {
   private readonly history: UndoStack<WorldDocumentV2>
   private readonly listeners = new Set<WorldListener>()
+  private readonly reservedIds: Set<Id>
 
   constructor(doc: WorldDocumentV2) {
-    this.history = new UndoStack(freezeSnapshot(parseWorldBlueprint(doc)))
+    const initial = freezeSnapshot(parseWorldBlueprint(doc))
+    this.history = new UndoStack(initial)
+    this.reservedIds = worldEntityIds(initial)
   }
 
   getSnapshot = (): WorldDocumentV2 => this.history.getSnapshot()
@@ -78,7 +112,76 @@ export class WorldStore {
   }
 
   private commit(next: WorldDocumentV2): boolean {
-    return this.history.push(freezeSnapshot(next)) && this.notify()
+    if (!this.history.push(freezeSnapshot(next))) return false
+    for (const id of worldEntityIds(next)) this.reservedIds.add(id)
+    return this.notify()
+  }
+
+  private edit<T>(input: unknown, apply: (doc: WorldDocumentV2) => EditResult<T> | null): T | null {
+    const before = this.getSnapshot()
+    let next: EditResult<T> | null
+    let validated: WorldDocumentV2
+    try {
+      assertSafeJsonKeys(input)
+      next = apply(before)
+      if (!next || next.doc === before) return null
+      validated = parseWorldBlueprint(next.doc)
+    } catch {
+      return null
+    }
+    return !sameValue(before, validated) && this.commit(validated) ? next.result : null
+  }
+
+  private change(input: unknown, apply: (doc: WorldDocumentV2) => WorldDocumentV2 | null): boolean {
+    return this.edit(input, doc => {
+      const next = apply(doc)
+      return next && { doc: next, result: true }
+    }) === true
+  }
+
+  private entityId(doc: WorldDocumentV2, kind: string, requested?: Id): Id | null {
+    if (requested === undefined) return createWorldIdAllocator(doc, this.reservedIds)(kind)
+    return this.reservedIds.has(requested) || worldEntityIds(doc).has(requested) ? null : requested
+  }
+
+  private addOnFloor<K extends EditableCollection>(key: K, kind: string, input: NewEntity<EditableEntity<K>>): Id | null {
+    return this.edit(input, doc => {
+      if (!doc.floors.some(floor => floor.id === input.floorId)) return null
+      if ('roomId' in input && !roomExistsOnFloor(doc, input.roomId, input.floorId)) return null
+      const id = this.entityId(doc, kind, input.id)
+      return id ? { doc: { ...doc, [key]: [...doc[key], { ...input, id }] }, result: id } : null
+    })
+  }
+
+  private updateOnFloor<K extends EditableCollection>(key: K, id: Id, patch: Partial<Omit<EditableEntity<K>, 'id' | 'floorId'>>): boolean {
+    return this.change(patch, doc => {
+      const entities: EditableEntity<K>[] = doc[key]
+      const index = entities.findIndex(entity => entity.id === id)
+      if (index < 0) return null
+      const before = entities[index]
+      if ('roomId' in patch && !roomExistsOnFloor(doc, patch.roomId, before.floorId)) return null
+      const next = { ...before, ...patch, id: before.id, floorId: before.floorId }
+      return { ...doc, [key]: entities.with(index, next) }
+    })
+  }
+
+  private deleteEntity(key: DeletableCollection, id: Id): boolean {
+    return this.change(id, doc => {
+      const remaining = doc[key].filter(entity => entity.id !== id)
+      return remaining.length < doc[key].length ? { ...doc, [key]: remaining } : null
+    })
+  }
+
+  setName(name: string): boolean {
+    return this.change(name, doc => ({ ...doc, name }))
+  }
+
+  setPackId(packId: string): boolean {
+    return this.change(packId, doc => ({ ...doc, packId }))
+  }
+
+  replaceDocument(doc: WorldDocumentV2): boolean {
+    return this.change(undefined, () => doc)
   }
 
   setEnvironment(patch: Partial<EnvironmentV2>): boolean {
@@ -88,24 +191,135 @@ export class WorldStore {
     return !sameValue(environment, doc.environment) && this.commit({ ...doc, environment })
   }
 
-  updateProp(propId: Id, patch: PropPatch): boolean {
-    const doc = this.getSnapshot()
-    const index = doc.props.findIndex(prop => prop.id === propId)
-    if (index < 0) return false
-    const before = doc.props[index]
-    assertSafeJsonKeys(patch)
-    const prop = propSchema.parse({ ...before, ...patch, id: before.id, floorId: before.floorId })
-    return !sameValue(prop, before) && this.commit({ ...doc, props: doc.props.with(index, prop) })
+  addFloor(input: { name: string; elevationMm?: number; boundsMm?: BoundsMm }): Id | null {
+    return this.edit(input, doc => {
+      const last = doc.floors.reduce((top, floor) => floor.index > top.index ? floor : top)
+      const id = createWorldIdAllocator(doc, this.reservedIds)('floor')
+      const floor = {
+        id, name: input.name, index: last.index + 1, elevationMm: input.elevationMm ?? last.elevationMm + 3000,
+        boundsMm: input.boundsMm ?? last.boundsMm,
+      }
+      return { doc: { ...doc, floors: [...doc.floors, floor] }, result: id }
+    })
   }
 
-  updateBuildingRoof(buildingId: Id, patch: Partial<RoofSpecV2>): boolean {
-    const doc = this.getSnapshot()
-    const index = doc.buildings.findIndex(building => building.id === buildingId)
-    if (index < 0) return false
-    const before = doc.buildings[index]
-    assertSafeJsonKeys(patch)
-    const roof = roofSchema.parse({ ...before.roof, ...patch })
-    return !sameValue(roof, before.roof) && this.commit({ ...doc, buildings: doc.buildings.with(index, { ...before, roof }) })
+  renameFloor(floorId: Id, name: string): boolean {
+    return this.change(name, doc => {
+      const index = doc.floors.findIndex(floor => floor.id === floorId)
+      return index < 0 ? null : { ...doc, floors: doc.floors.with(index, { ...doc.floors[index], name }) }
+    })
+  }
+
+  deleteFloor(floorId: Id): boolean {
+    return this.change(floorId, doc => {
+      const floors = doc.floors.filter(floor => floor.id !== floorId)
+      if (!floors.length || floors.length === doc.floors.length) return null
+      const keep = (entity: { floorId: Id }) => entity.floorId !== floorId
+      const removedRooms = new Map(doc.rooms.filter(room => !keep(room)).map(room => [room.id, room]))
+      const detachRoom = <T extends PropV2 | LightV2>(entity: T): T => {
+        const room = entity.roomId === undefined ? undefined : removedRooms.get(entity.roomId)
+        return room ? removeRoomReference(entity, room) : entity
+      }
+      return {
+        ...doc, floors, buildings: doc.buildings.filter(keep), rooms: doc.rooms.filter(keep), walls: doc.walls.filter(keep),
+        terrainAreas: doc.terrainAreas.filter(keep), paths: doc.paths.filter(keep), props: doc.props.filter(keep).map(detachRoom),
+        lights: doc.lights.filter(keep).map(detachRoom), privacyMasks: doc.privacyMasks.filter(keep), notes: doc.notes.filter(keep),
+      }
+    })
+  }
+
+  addRoom(input: AddRoomInput): { roomId: Id; buildingId: Id } | null {
+    return this.edit(input, doc => {
+      const next = addRoomWithSharedWalls(doc, input, this.reservedIds)
+      return { doc: next.doc, result: { roomId: next.roomId, buildingId: next.buildingId } }
+    })
+  }
+
+  updateRoom(roomId: Id, patch: RoomPatch): boolean {
+    return this.change(patch, doc => {
+      const index = doc.rooms.findIndex(room => room.id === roomId)
+      if (index < 0) return null
+      const fields = pickPatch(patch, ['name', 'purpose', 'floorMaterial', 'visibility', 'elevationMm'])
+      return { ...doc, rooms: doc.rooms.with(index, { ...doc.rooms[index], ...fields }) }
+    })
+  }
+
+  deleteRoom(roomId: Id): boolean {
+    return this.change(roomId, doc => removeRoomFromTopology(doc, roomId))
+  }
+
+  addWall(input: { floorId: Id; startMm: PointMm; endMm: PointMm; thicknessMm?: number; heightMm?: number; style?: WallStyleKind }): Id | null {
+    return this.edit(input, doc => {
+      const floor = doc.floors.find(candidate => candidate.id === input.floorId)
+      if (!floor) return null
+      const id = createWorldIdAllocator(doc, this.reservedIds)('wall')
+      const wall: WallV2 = {
+        id, floorId: floor.id, startMm: input.startMm, endMm: input.endMm, elevationMm: floor.elevationMm,
+        thicknessMm: input.thicknessMm ?? DEFAULT_WALL_THICKNESS_MM, heightMm: input.heightMm ?? DEFAULT_WALL_HEIGHT_MM,
+        style: input.style ?? DEFAULT_WALL_STYLE, roomIds: [], openings: [], blocksSight: true, blocksMovement: true,
+      }
+      return { doc: { ...doc, walls: [...doc.walls, wall] }, result: id }
+    })
+  }
+
+  updateWall(wallId: Id, patch: WallPatch): boolean {
+    return this.change(patch, doc => {
+      const index = doc.walls.findIndex(wall => wall.id === wallId)
+      if (index < 0) return null
+      const fields = pickPatch(patch, ['thicknessMm', 'heightMm', 'style', 'blocksSight', 'blocksMovement'])
+      return { ...doc, walls: doc.walls.with(index, { ...doc.walls[index], ...fields }) }
+    })
+  }
+
+  deleteWall(wallId: Id): boolean {
+    return this.deleteEntity('walls', wallId)
+  }
+
+  addOpening(wallId: Id, input: OpeningInput): Id | null {
+    return this.edit(input, doc => {
+      const index = doc.walls.findIndex(wall => wall.id === wallId)
+      if (index < 0) return null
+      const wall = doc.walls[index]
+      const door = input.kind === 'door'
+      const placement = clampOpeningOnWall(wall, input.centerOffsetMm, input.widthMm ?? (door ? 900 : 1000))
+      if (!placement) return null
+      const id = createWorldIdAllocator(doc, this.reservedIds)('opening')
+      const opening: OpeningV2 = {
+        ...placement, id, wallId, kind: input.kind, sillMm: input.sillMm ?? (door ? 0 : 900),
+        heightMm: input.heightMm ?? (door ? 2000 : 1000), state: input.state ?? 'closed',
+        locked: input.locked ?? false, secret: input.secret ?? false, revealed: false,
+      }
+      return { doc: { ...doc, walls: doc.walls.with(index, { ...wall, openings: [...wall.openings, opening] }) }, result: id }
+    })
+  }
+
+  updateOpening(wallId: Id, openingId: Id, patch: OpeningPatch): boolean {
+    return this.change(patch, doc => {
+      const wallIndex = doc.walls.findIndex(wall => wall.id === wallId)
+      if (wallIndex < 0) return null
+      const wall = doc.walls[wallIndex]
+      const index = wall.openings.findIndex(opening => opening.id === openingId)
+      if (index < 0) return null
+      const before = wall.openings[index]
+      const fields = pickPatch(patch, ['widthMm', 'sillMm', 'heightMm', 'state', 'locked', 'secret', 'revealed', 'centerOffsetMm'])
+      let opening = { ...before, ...fields }
+      if (opening.centerOffsetMm !== before.centerOffsetMm || opening.widthMm !== before.widthMm) {
+        const placement = clampOpeningOnWall(wall, opening.centerOffsetMm, opening.widthMm, openingId)
+        if (!placement) return null
+        opening = { ...opening, ...placement }
+      }
+      return { ...doc, walls: doc.walls.with(wallIndex, { ...wall, openings: wall.openings.with(index, opening) }) }
+    })
+  }
+
+  deleteOpening(wallId: Id, openingId: Id): boolean {
+    return this.change(openingId, doc => {
+      const index = doc.walls.findIndex(wall => wall.id === wallId)
+      if (index < 0) return null
+      const wall = doc.walls[index]
+      const openings = wall.openings.filter(opening => opening.id !== openingId)
+      return openings.length === wall.openings.length ? null : { ...doc, walls: doc.walls.with(index, { ...wall, openings }) }
+    })
   }
 
   toggleOpeningState(wallId: Id, openingId: Id): boolean {
@@ -119,6 +333,141 @@ export class WorldStore {
     const state = opening.state === 'open' ? 'closed' : 'open'
     const openings = wall.openings.with(index, { ...opening, state })
     return this.commit({ ...doc, walls: doc.walls.with(wallIndex, { ...wall, openings }) })
+  }
+
+  updateBuildingRoof(buildingId: Id, patch: Partial<RoofSpecV2>): boolean {
+    const doc = this.getSnapshot()
+    const index = doc.buildings.findIndex(building => building.id === buildingId)
+    if (index < 0) return false
+    const before = doc.buildings[index]
+    assertSafeJsonKeys(patch)
+    const roof = roofSchema.parse({ ...before.roof, ...patch })
+    return !sameValue(roof, before.roof) && this.commit({ ...doc, buildings: doc.buildings.with(index, { ...before, roof }) })
+  }
+
+  updateBuildingWallStyle(buildingId: Id, wallStyle: WallStyleKind): boolean {
+    return this.change(wallStyle, doc => {
+      const index = doc.buildings.findIndex(building => building.id === buildingId)
+      if (index < 0) return null
+      const building = doc.buildings[index]
+      const roomIds = new Set(building.roomIds)
+      for (const room of doc.rooms) if (room.buildingId === buildingId) roomIds.add(room.id)
+      return {
+        ...doc, buildings: doc.buildings.with(index, { ...building, wallStyle }),
+        walls: doc.walls.map(wall => wall.floorId === building.floorId && (wall.buildingId === buildingId
+          || wall.roomIds.some(id => roomIds.has(id))) ? { ...wall, style: wallStyle } : wall),
+      }
+    })
+  }
+
+  addTerrainArea(input: NewEntity<TerrainAreaV2>): Id | null {
+    return this.addOnFloor('terrainAreas', 'terrain', input)
+  }
+
+  updateTerrainArea(id: Id, patch: Partial<Omit<TerrainAreaV2, 'id' | 'floorId'>>): boolean {
+    return this.updateOnFloor('terrainAreas', id, patch)
+  }
+
+  deleteTerrainArea(id: Id): boolean {
+    return this.deleteEntity('terrainAreas', id)
+  }
+
+  addPath(input: NewEntity<PathV2>): Id | null {
+    return this.addOnFloor('paths', 'path', input)
+  }
+
+  updatePath(id: Id, patch: Partial<Omit<PathV2, 'id' | 'floorId'>>): boolean {
+    return this.updateOnFloor('paths', id, patch)
+  }
+
+  deletePath(id: Id): boolean {
+    return this.deleteEntity('paths', id)
+  }
+
+  addProp(input: NewEntity<PropV2>, asset?: EmbeddedAssetV2): Id | null {
+    return this.edit({ input, asset }, doc => {
+      if (!doc.floors.some(floor => floor.id === input.floorId) || !roomExistsOnFloor(doc, input.roomId, input.floorId)) return null
+      let assets = doc.assets
+      let prop = input
+      if (asset) {
+        const { id, mimeType, dataUrl, pixelWidth, pixelHeight } = asset
+        const embedded = { id, mimeType, dataUrl, pixelWidth, pixelHeight }
+        if (Object.hasOwn(assets, id) && !sameValue(assets[id], embedded)) return null
+        assets = { ...assets, [id]: embedded }
+        if (mimeType === 'model/gltf-binary') {
+          prop = { ...input, modelAssetId: input.modelAssetId ?? id }
+        } else if (input.sideTextureAssetId !== id) {
+          prop = { ...input, textureAssetId: input.textureAssetId ?? id }
+        }
+      }
+      const id = this.entityId({ ...doc, assets }, 'prop', input.id)
+      return id ? { doc: { ...doc, props: [...doc.props, { ...prop, id }], assets }, result: id } : null
+    })
+  }
+
+  updateProp(propId: Id, patch: PropPatch): boolean {
+    const doc = this.getSnapshot()
+    const index = doc.props.findIndex(prop => prop.id === propId)
+    if (index < 0) return false
+    const before = doc.props[index]
+    assertSafeJsonKeys(patch)
+    const prop = propSchema.parse({ ...before, ...patch, id: before.id, floorId: before.floorId })
+    return !sameValue(prop, before) && this.commit({ ...doc, props: doc.props.with(index, prop) })
+  }
+
+  duplicateProp(propId: Id, offsetMm: PointMm = { x: 300, y: 300 }): Id | null {
+    return this.edit(offsetMm, doc => {
+      const source = doc.props.find(prop => prop.id === propId)
+      if (!source) return null
+      const id = createWorldIdAllocator(doc, this.reservedIds)('prop')
+      const positionMm = { x: source.positionMm.x + offsetMm.x, y: source.positionMm.y + offsetMm.y }
+      return { doc: { ...doc, props: [...doc.props, { ...source, id, positionMm }] }, result: id }
+    })
+  }
+
+  deleteProp(propId: Id): boolean {
+    return this.deleteEntity('props', propId)
+  }
+
+  addLight(input: NewEntity<LightV2>): Id | null {
+    return this.addOnFloor('lights', 'light', input)
+  }
+
+  updateLight(id: Id, patch: Partial<Omit<LightV2, 'id' | 'floorId'>>): boolean {
+    return this.updateOnFloor('lights', id, patch)
+  }
+
+  deleteLight(id: Id): boolean {
+    return this.deleteEntity('lights', id)
+  }
+
+  addPrivacyMask(input: { floorId: Id; polygonMm: PointMm[]; preservePublicRooms?: boolean }): Id | null {
+    return this.edit(input, doc => {
+      if (!doc.floors.some(floor => floor.id === input.floorId)) return null
+      const id = createWorldIdAllocator(doc, this.reservedIds)('mask')
+      const mask = { id, floorId: input.floorId, polygonMm: input.polygonMm, preservePublicRooms: input.preservePublicRooms ?? true }
+      return { doc: { ...doc, privacyMasks: [...doc.privacyMasks, mask] }, result: id }
+    })
+  }
+
+  deletePrivacyMask(id: Id): boolean {
+    return this.deleteEntity('privacyMasks', id)
+  }
+
+  addNote(input: NewEntity<NoteV2>): Id | null {
+    return this.addOnFloor('notes', 'note', input)
+  }
+
+  updateNote(id: Id, patch: Partial<Omit<NoteV2, 'id' | 'floorId'>>): boolean {
+    return this.updateOnFloor('notes', id, patch)
+  }
+
+  deleteNote(id: Id): boolean {
+    return this.deleteEntity('notes', id)
+  }
+
+  upsertAsset(asset: EmbeddedAssetV2): boolean {
+    return this.change(asset, doc => ({ ...doc, assets: { ...doc.assets, [asset.id]: asset } }))
   }
 
   canUndo(): boolean {

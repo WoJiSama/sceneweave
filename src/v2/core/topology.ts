@@ -1,0 +1,506 @@
+import { pointInPolygonMm } from './audience.js'
+import type {
+  BuildingV2, Id, MaterialCategory, PointMm, PropV2, RoofSpecV2, RoomV2, Visibility, WallStyleKind,
+  WallV2, WorldDocumentV2, WorldViewV2,
+} from './world.js'
+
+export interface AddRoomInput {
+  floorId: Id
+  polygonMm: PointMm[]
+  name?: string
+  purpose?: string
+  elevationMm?: number
+  floorMaterial?: MaterialCategory
+  floorTextureAssetId?: Id
+  visibility?: Visibility
+  wallStyle?: WallStyleKind
+  wallThicknessMm?: number
+  wallHeightMm?: number
+}
+
+export interface ClearanceWarning {
+  id: Id
+  positionMm: PointMm
+  measuredMm: number
+  requiredMm: number
+  reason: 'narrow-door' | 'prop-in-door-swing'
+}
+
+const WALL_SNAP_MM = 40
+const MIN_ALIGNMENT = Math.cos(5 * Math.PI / 180)
+const OPENING_MARGIN_MM = 50
+const DOOR_SWING_MM = 600
+const EPSILON_MM = 1e-6
+
+export const DEFAULT_WALL_THICKNESS_MM = 220
+export const DEFAULT_WALL_HEIGHT_MM = 2700
+export const DEFAULT_WALL_STYLE: WallStyleKind = 'tavern-masonry'
+
+type WallSegment = Pick<WallV2, 'startMm' | 'endMm'>
+
+export function wallLengthMm(wall: WallSegment): number {
+  return Math.hypot(wall.endMm.x - wall.startMm.x, wall.endMm.y - wall.startMm.y)
+}
+
+function segmentFrame(startMm: PointMm, endMm: PointMm) {
+  const length = wallLengthMm({ startMm, endMm })
+  return {
+    startMm, endMm, length,
+    ux: length ? (endMm.x - startMm.x) / length : 0,
+    uy: length ? (endMm.y - startMm.y) / length : 0,
+  }
+}
+
+type SegmentFrame = ReturnType<typeof segmentFrame>
+
+function along(frame: SegmentFrame, point: PointMm): number {
+  return (point.x - frame.startMm.x) * frame.ux + (point.y - frame.startMm.y) * frame.uy
+}
+
+function pointAt(frame: SegmentFrame, offset: number): PointMm {
+  if (offset === 0) return frame.startMm
+  if (offset === frame.length) return frame.endMm
+  return { x: frame.startMm.x + frame.ux * offset, y: frame.startMm.y + frame.uy * offset }
+}
+
+function roundPoint(point: PointMm): PointMm {
+  const x = Math.round(point.x)
+  const y = Math.round(point.y)
+  if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y)) throw new RangeError('Expected finite millimetre coordinates')
+  return { x: x || 0, y: y || 0 }
+}
+
+function distance(a: PointMm, b: PointMm): number {
+  return Math.hypot(a.x - b.x, a.y - b.y)
+}
+
+function samePoint(a: PointMm, b: PointMm): boolean {
+  return a.x === b.x && a.y === b.y
+}
+
+function clamp(value: number, low: number, high: number): number {
+  return Math.max(low, Math.min(high, value))
+}
+
+export function distancePointToSegmentMm(pt: PointMm, a: PointMm, b: PointMm): {
+  distMm: number; offsetMm: number; projectedMm: PointMm
+} {
+  const frame = segmentFrame(a, b)
+  const offsetMm = clamp(along(frame, pt), 0, frame.length)
+  const projected = pointAt(frame, offsetMm)
+  return { distMm: distance(projected, pt), offsetMm, projectedMm: roundPoint(projected) }
+}
+
+export function clampOpeningOnWall(wall: WallV2, centerOffsetMm: number, widthMm: number, ignoreOpeningId?: Id): {
+  centerOffsetMm: number; widthMm: number
+} | null {
+  if (!Number.isFinite(centerOffsetMm) || !Number.isFinite(widthMm)) return null
+  const end = wallLengthMm(wall) - OPENING_MARGIN_MM
+  const width = Math.min(Math.round(widthMm), Math.floor(end - OPENING_MARGIN_MM))
+  if (width <= 0) return null
+
+  const occupied = wall.openings.filter(opening => opening.id !== ignoreOpeningId).map(opening => ({
+    start: opening.centerOffsetMm - opening.widthMm / 2,
+    end: opening.centerOffsetMm + opening.widthMm / 2,
+  })).sort((a, b) => a.start - b.start)
+  let freeStart = OPENING_MARGIN_MM
+  let closestCenter: number | undefined
+  for (const span of [...occupied, { start: end, end }]) {
+    const firstCenter = freeStart + width / 2
+    const lastCenter = Math.min(span.start, end) - width / 2
+    if (firstCenter <= lastCenter) {
+      const candidate = clamp(Math.round(centerOffsetMm), firstCenter, lastCenter)
+      if (closestCenter === undefined || Math.abs(centerOffsetMm - candidate) < Math.abs(centerOffsetMm - closestCenter)) {
+        closestCenter = candidate
+      }
+    }
+    freeStart = Math.max(freeStart, span.end)
+  }
+  return closestCenter === undefined ? null : { centerOffsetMm: closestCenter, widthMm: width }
+}
+
+export function worldEntityIds(doc: WorldDocumentV2): Set<Id> {
+  const ids = new Set([doc.id, ...Object.keys(doc.assets)])
+  for (const entities of [doc.floors, doc.buildings, doc.rooms, doc.walls, doc.terrainAreas, doc.paths,
+    doc.props, doc.lights, doc.privacyMasks, doc.notes]) {
+    for (const entity of entities) ids.add(entity.id)
+  }
+  for (const wall of doc.walls) for (const opening of wall.openings) ids.add(opening.id)
+  return ids
+}
+
+export function createWorldIdAllocator(doc: WorldDocumentV2, reservedIds?: ReadonlySet<Id>): (kind: string) => Id {
+  const ids = worldEntityIds(doc)
+  let sequence = 0
+  return kind => {
+    let id: Id
+    do { id = `${kind}-${++sequence}` } while (ids.has(id) || reservedIds?.has(id))
+    return id
+  }
+}
+
+function appendPoint(points: PointMm[], point: PointMm): void {
+  if (!points.length || !samePoint(points[points.length - 1], point)) points.push(point)
+}
+
+function turn(a: PointMm, b: PointMm, c: PointMm): number {
+  return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+function segmentsMeet(a: PointMm, b: PointMm, c: PointMm, d: PointMm): boolean {
+  if (Math.max(a.x, b.x) < Math.min(c.x, d.x) || Math.max(c.x, d.x) < Math.min(a.x, b.x)
+    || Math.max(a.y, b.y) < Math.min(c.y, d.y) || Math.max(c.y, d.y) < Math.min(a.y, b.y)) return false
+  return Math.sign(turn(a, b, c)) * Math.sign(turn(a, b, d)) <= 0
+    && Math.sign(turn(c, d, a)) * Math.sign(turn(c, d, b)) <= 0
+}
+
+function openRing(points: PointMm[]): PointMm[] {
+  if (points.length && samePoint(points[0], points[points.length - 1])) points.pop()
+  const unique = new Set(points.map(({ x, y }) => `${x},${y}`))
+  if (points.length < 3 || unique.size !== points.length) throw new RangeError('Room polygon needs distinct vertices')
+  let area = 0n
+  for (let index = 0; index < points.length; index++) {
+    const previous = points[(index + points.length - 1) % points.length]
+    const a = points[index]
+    const b = points[(index + 1) % points.length]
+    if (turn(previous, a, b) === 0 && (a.x - previous.x) * (b.x - a.x) + (a.y - previous.y) * (b.y - a.y) < 0) {
+      throw new RangeError('Room polygon cannot retrace an edge')
+    }
+    for (let other = index + 2; other < points.length; other++) {
+      if (index === 0 && other === points.length - 1) continue
+      if (segmentsMeet(a, b, points[other], points[(other + 1) % points.length])) {
+        throw new RangeError('Room polygon cannot cross itself')
+      }
+    }
+    area += BigInt(a.x) * BigInt(b.y) - BigInt(a.y) * BigInt(b.x)
+  }
+  if (area === 0n) throw new RangeError('Room polygon needs nonzero area')
+  return points
+}
+
+interface Span {
+  from: number
+  to: number
+}
+
+interface WallMatch extends Span {
+  wall: WallV2
+  frame: SegmentFrame
+  wallFrom: number
+  wallTo: number
+  error: number
+}
+
+/** The span is measured along the new edge, with wall offsets allowed to run in reverse. */
+function overlapOnEdge(edge: SegmentFrame, wall: WallV2): WallMatch | null {
+  const frame = segmentFrame(wall.startMm, wall.endMm)
+  const alignment = edge.ux * frame.ux + edge.uy * frame.uy
+  if (Math.abs(alignment) < MIN_ALIGNMENT) return null
+  const wallStartOnEdge = along(edge, frame.startMm)
+  const wallEndOnEdge = along(edge, frame.endMm)
+  const from = Math.max(0, Math.min(wallStartOnEdge, wallEndOnEdge))
+  const to = Math.min(edge.length, Math.max(wallStartOnEdge, wallEndOnEdge))
+  if (to - from < EPSILON_MM) return null
+
+  const wallFrom = clamp((from - wallStartOnEdge) / alignment, 0, frame.length)
+  const wallTo = clamp((to - wallStartOnEdge) / alignment, 0, frame.length)
+  const error = Math.max(distance(pointAt(edge, from), pointAt(frame, wallFrom)), distance(pointAt(edge, to), pointAt(frame, wallTo)))
+  if (error > WALL_SNAP_MM + EPSILON_MM) return null
+
+  const firstEnd = alignment > 0 ? 0 : frame.length
+  const lastEnd = frame.length - firstEnd
+  const startSnaps = distance(edge.startMm, pointAt(frame, firstEnd)) <= WALL_SNAP_MM
+  const endSnaps = distance(edge.endMm, pointAt(frame, lastEnd)) <= WALL_SNAP_MM
+  return {
+    wall, frame, error, from: startSnaps ? 0 : from, to: endSnaps ? edge.length : to,
+    wallFrom: startSnaps ? firstEnd : wallFrom, wallTo: endSnaps ? lastEnd : wallTo,
+  }
+}
+
+function matchWallSpans(edge: SegmentFrame, walls: WallV2[]): WallMatch[] {
+  const candidates = walls.flatMap(wall => {
+    const match = overlapOnEdge(edge, wall)
+    return match ? [match] : []
+  }).sort((a, b) => a.error - b.error || (b.to - b.from) - (a.to - a.from))
+  let unshared: Span[] = [{ from: 0, to: edge.length }]
+  const matches: WallMatch[] = []
+  for (const candidate of candidates) {
+    const offsetOnWall = (offset: number) => candidate.wallFrom
+      + (candidate.wallTo - candidate.wallFrom) * (offset - candidate.from) / (candidate.to - candidate.from)
+    unshared = unshared.flatMap(span => {
+      const from = Math.max(span.from, candidate.from)
+      const to = Math.min(span.to, candidate.to)
+      if (to - from < EPSILON_MM) return [span]
+      const wallFrom = offsetOnWall(from)
+      const wallTo = offsetOnWall(to)
+      if (samePoint(roundPoint(pointAt(candidate.frame, wallFrom)), roundPoint(pointAt(candidate.frame, wallTo)))) return [span]
+      matches.push({ ...candidate, from, to, wallFrom, wallTo })
+      const remainder: Span[] = []
+      if (from > span.from) remainder.push({ from: span.from, to: from })
+      if (to < span.to) remainder.push({ from: to, to: span.to })
+      return remainder
+    })
+    if (!unshared.length) break
+  }
+  return matches.sort((a, b) => a.from - b.from)
+}
+
+function sharedWallSpans(wall: WallV2, spans: Span[], roomId: Id, allocate: (kind: string) => Id): WallV2[] {
+  if (new Set(wall.roomIds).size >= 2) throw new RangeError('Shared wall already belongs to two rooms')
+  const frame = segmentFrame(wall.startMm, wall.endMm)
+  const shares: Span[] = []
+  for (const span of spans.sort((a, b) => a.from - b.from)) {
+    const previous = shares.at(-1)
+    if (previous && (span.from <= previous.to
+      || samePoint(roundPoint(pointAt(frame, previous.to)), roundPoint(pointAt(frame, span.from))))) {
+      previous.to = Math.max(previous.to, span.to)
+    } else {
+      shares.push({ ...span })
+    }
+  }
+
+  const segments: { from: number; to: number; shared: boolean }[] = []
+  let cursor = 0
+  for (const span of shares) {
+    if (span.from - cursor > EPSILON_MM) segments.push({ from: cursor, to: span.from, shared: false })
+    segments.push({ ...span, shared: true })
+    cursor = span.to
+  }
+  if (frame.length - cursor > EPSILON_MM) segments.push({ from: cursor, to: frame.length, shared: false })
+  const roomIds = [...wall.roomIds, roomId]
+  if (segments.length === 1) return [{ ...wall, roomIds }]
+
+  const pieces = segments.flatMap(segment => {
+    const startMm = roundPoint(pointAt(frame, segment.from))
+    const endMm = roundPoint(pointAt(frame, segment.to))
+    if (samePoint(startMm, endMm)) return []
+    const id = samePoint(startMm, wall.startMm) ? wall.id : allocate('wall')
+    const piece: WallV2 = { ...wall, id, startMm, endMm, roomIds: segment.shared ? roomIds : wall.roomIds, openings: [] }
+    return [{ ...segment, piece }]
+  })
+  for (const opening of wall.openings) {
+    const half = opening.widthMm / 2
+    const target = pieces.find(({ from, to }) => opening.centerOffsetMm - half >= from - EPSILON_MM
+      && opening.centerOffsetMm + half <= to + EPSILON_MM)
+    if (!target) throw new RangeError('A shared-wall split would cut through an opening')
+    const pieceFrame = segmentFrame(target.piece.startMm, target.piece.endMm)
+    const maxCenter = pieceFrame.length - half
+    if (maxCenter < half) throw new RangeError('An opening would not fit on its split wall')
+    const centerOffsetMm = clamp(along(pieceFrame, pointAt(frame, opening.centerOffsetMm)), half, maxCenter)
+    target.piece.openings.push({ ...opening, wallId: target.piece.id, centerOffsetMm })
+  }
+  return pieces.map(({ piece }) => piece)
+}
+
+function roofForWallStyle(style: WallStyleKind): RoofSpecV2 {
+  if (style === 'ruins-stone') return { style: 'flat', material: 'stone', overhangMm: 180, pitchDeg: 0, ridgeAxis: 'auto' }
+  if (style === 'timber-cabin') return { style: 'gable', material: 'wood-shingle', overhangMm: 450, pitchDeg: 34, ridgeAxis: 'auto' }
+  return { style: 'gable', material: 'terracotta', overhangMm: 420, pitchDeg: 33, ridgeAxis: 'auto' }
+}
+
+function groupBuilding(
+  doc: WorldDocumentV2, room: RoomV2, walls: WallV2[], wallStyle: WallStyleKind | undefined, allocate: (kind: string) => Id,
+): { building: BuildingV2; mergedIds: Set<Id> } {
+  const floorRooms = doc.rooms.filter(other => other.floorId === room.floorId)
+  const floorRoomIds = new Set([...floorRooms.map(other => other.id), room.id])
+  const floorBuildings = doc.buildings.filter(building => building.floorId === room.floorId)
+  const buildingMembers = new Map(floorBuildings.map(building => [building.id, new Set(building.roomIds)]))
+  for (const other of floorRooms) if (other.buildingId) buildingMembers.get(other.buildingId)?.add(other.id)
+
+  type Link = { roomIds: Id[]; buildingId?: Id }
+  const linksByRoom = new Map<Id, Link[]>()
+  const addLink = (link: Link) => {
+    for (const id of link.roomIds) {
+      if (!floorRoomIds.has(id)) continue
+      const links = linksByRoom.get(id)
+      if (links) links.push(link)
+      else linksByRoom.set(id, [link])
+    }
+  }
+  for (const wall of walls) if (wall.floorId === room.floorId) addLink({ roomIds: wall.roomIds })
+  for (const [buildingId, members] of buildingMembers) addLink({ roomIds: [...members], buildingId })
+
+  const roomIds = new Set([room.id])
+  const mergedIds = new Set<Id>()
+  const seen = new Set<Link>()
+  for (const id of roomIds) {
+    for (const link of linksByRoom.get(id) ?? []) {
+      if (seen.has(link)) continue
+      seen.add(link)
+      if (link.buildingId) mergedIds.add(link.buildingId)
+      for (const member of link.roomIds) if (floorRoomIds.has(member)) roomIds.add(member)
+    }
+  }
+  const visibility = room.visibility === 'public' || floorRooms.some(other => roomIds.has(other.id) && other.visibility === 'public')
+    ? 'public' : 'gm'
+  // Keep an established public building's metadata. Private building names and roofs stay out of a new public group.
+  const base = floorBuildings.find(building => mergedIds.has(building.id) && building.visibility === visibility)
+  const members = [...floorRooms.filter(other => roomIds.has(other.id)).map(other => other.id), room.id]
+  const style = wallStyle ?? DEFAULT_WALL_STYLE
+  const building: BuildingV2 = base ? { ...base, roomIds: members } : {
+    id: allocate('building'), floorId: room.floorId, name: `Building ${doc.buildings.length + 1}`,
+    roomIds: members, visibility, wallStyle: style, roof: roofForWallStyle(style),
+  }
+  return { building, mergedIds }
+}
+
+export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput, reservedIds?: ReadonlySet<Id>): {
+  doc: WorldDocumentV2; roomId: Id; buildingId: Id
+} {
+  const floor = doc.floors.find(candidate => candidate.id === input.floorId)
+  if (!floor) throw new RangeError(`Unknown floor: ${input.floorId}`)
+  const ring: PointMm[] = []
+  for (const point of input.polygonMm) appendPoint(ring, roundPoint(point))
+  openRing(ring)
+
+  const allocate = createWorldIdAllocator(doc, reservedIds)
+  const roomId = allocate('room')
+  const floorWalls = doc.walls.filter(wall => wall.floorId === floor.id)
+  const edges = ring.map((start, index) => {
+    const frame = segmentFrame(start, ring[(index + 1) % ring.length])
+    return { frame, matches: matchWallSpans(frame, floorWalls) }
+  })
+  const vertices = edges.map(({ matches }, index) => {
+    const previous = edges[(index + ring.length - 1) % ring.length]
+    const entering = previous.matches.at(-1)
+    const leaving = matches[0]
+    const start = leaving && leaving.from <= EPSILON_MM ? roundPoint(pointAt(leaving.frame, leaving.wallFrom)) : undefined
+    const end = entering && entering.to >= previous.frame.length - EPSILON_MM
+      ? roundPoint(pointAt(entering.frame, entering.wallTo)) : undefined
+    if (start && end) return distance(start, ring[index]) <= distance(end, ring[index]) ? start : end
+    return start ?? end ?? ring[index]
+  })
+
+  const claims = new Map<Id, Span[]>()
+  const boundary: PointMm[] = []
+  const exterior: WallSegment[] = []
+  const addExterior = (startMm: PointMm, endMm: PointMm) => {
+    if (!samePoint(startMm, endMm)) exterior.push({ startMm, endMm })
+    appendPoint(boundary, endMm)
+  }
+  for (const [index, { matches }] of edges.entries()) {
+    let start = vertices[index]
+    appendPoint(boundary, start)
+    for (const match of matches) {
+      addExterior(start, roundPoint(pointAt(match.frame, match.wallFrom)))
+      start = roundPoint(pointAt(match.frame, match.wallTo))
+      appendPoint(boundary, start)
+      const spans = claims.get(match.wall.id) ?? []
+      spans.push({ from: Math.min(match.wallFrom, match.wallTo), to: Math.max(match.wallFrom, match.wallTo) })
+      claims.set(match.wall.id, spans)
+    }
+    addExterior(start, vertices[(index + 1) % vertices.length])
+  }
+
+  const room: RoomV2 = {
+    id: roomId, floorId: floor.id, name: input.name ?? 'Room', purpose: input.purpose ?? '',
+    polygonMm: openRing(boundary), elevationMm: input.elevationMm ?? floor.elevationMm,
+    floorMaterial: input.floorMaterial ?? 'wood-floor', visibility: input.visibility ?? 'public',
+    floorTextureAssetId: input.floorTextureAssetId,
+  }
+  const walls = doc.walls.flatMap(wall => {
+    const shares = wall.floorId === floor.id ? claims.get(wall.id) : undefined
+    return shares ? sharedWallSpans(wall, shares, roomId, allocate) : [wall]
+  })
+  const { building, mergedIds } = groupBuilding(doc, room, walls, input.wallStyle, allocate)
+  const members = new Set(building.roomIds)
+  const buildingId = building.id
+  const newWalls: WallV2[] = exterior.map(segment => ({
+    ...segment, id: allocate('wall'), floorId: floor.id, buildingId, roomIds: [roomId], openings: [],
+    thicknessMm: input.wallThicknessMm ?? DEFAULT_WALL_THICKNESS_MM,
+    heightMm: input.wallHeightMm ?? DEFAULT_WALL_HEIGHT_MM, elevationMm: room.elevationMm,
+    style: input.wallStyle ?? building.wallStyle, blocksSight: true, blocksMovement: true,
+  }))
+  const buildings = doc.buildings.flatMap(existing => {
+    if (!mergedIds.has(existing.id)) return [existing]
+    return existing.id === buildingId ? [building] : []
+  })
+  if (!mergedIds.has(buildingId)) buildings.push(building)
+  return {
+    doc: {
+      ...doc, buildings,
+      rooms: [...doc.rooms.map(other => other.floorId === floor.id && members.has(other.id) ? { ...other, buildingId } : other),
+        { ...room, buildingId }],
+      walls: [...walls.map(wall => wall.floorId === floor.id && (wall.roomIds.some(id => members.has(id))
+        || (wall.buildingId !== undefined && mergedIds.has(wall.buildingId))) ? { ...wall, buildingId } : wall), ...newWalls],
+    },
+    roomId, buildingId,
+  }
+}
+
+export function removeRoomReference<T extends { roomId?: Id; floorId: Id; positionMm: PointMm; visibility: Visibility }>(
+  entity: T, room: RoomV2,
+): T {
+  const wasAssigned = entity.roomId === room.id
+  const preservePrivacy = room.visibility === 'gm' && (wasAssigned || (entity.floorId === room.floorId
+    && pointInPolygonMm(entity.positionMm, room.polygonMm)))
+  if (!wasAssigned && (!preservePrivacy || entity.visibility === 'gm')) return entity
+  const next = { ...entity, visibility: preservePrivacy ? 'gm' as const : entity.visibility }
+  if (wasAssigned) delete next.roomId
+  return next
+}
+
+export function removeRoomFromTopology(doc: WorldDocumentV2, roomId: Id): WorldDocumentV2 {
+  const removed = doc.rooms.find(room => room.id === roomId)
+  if (!removed) return doc
+  const emptyBuildings = new Set<Id>()
+  const buildings = doc.buildings.flatMap(building => {
+    if (!building.roomIds.includes(roomId) && building.id !== removed.buildingId) return [building]
+    const roomIds = building.roomIds.filter(id => id !== roomId)
+    if (roomIds.length) return [{ ...building, roomIds }]
+    emptyBuildings.add(building.id)
+    return []
+  })
+  function clearBuildingRef<T extends { buildingId?: Id }>(entity: T): T {
+    if (entity.buildingId === undefined || !emptyBuildings.has(entity.buildingId)) return entity
+    const next = { ...entity }
+    delete next.buildingId
+    return next
+  }
+  return {
+    ...doc, buildings,
+    rooms: doc.rooms.filter(room => room.id !== roomId).map(clearBuildingRef),
+    walls: doc.walls.flatMap(wall => {
+      if (!wall.roomIds.includes(roomId)) return [clearBuildingRef(wall)]
+      const roomIds = wall.roomIds.filter(id => id !== roomId)
+      return roomIds.length ? [clearBuildingRef({ ...wall, roomIds })] : []
+    }),
+    props: doc.props.map(prop => removeRoomReference(prop, removed)),
+    lights: doc.lights.map(light => removeRoomReference(light, removed)),
+  }
+}
+
+function distanceToPropFootprint(point: PointMm, prop: PropV2): number {
+  const angle = prop.rotationDeg * Math.PI / 180
+  const cos = Math.cos(angle)
+  const sin = Math.sin(angle)
+  const dx = point.x - prop.positionMm.x
+  const dy = point.y - prop.positionMm.y
+  const scale = prop.scale ?? 1
+  return Math.hypot(
+    Math.max(0, Math.abs(dx * cos + dy * sin) - prop.sizeMm.width * scale / 2),
+    Math.max(0, Math.abs(dy * cos - dx * sin) - prop.sizeMm.depth * scale / 2),
+  )
+}
+
+export function computeClearanceWarnings(view: WorldViewV2, minClearanceMm = 850): ClearanceWarning[] {
+  const warnings: ClearanceWarning[] = []
+  for (const wall of view.walls) {
+    const frame = segmentFrame(wall.startMm, wall.endMm)
+    for (const door of wall.openings) {
+      if (door.kind !== 'door') continue
+      const center = pointAt(frame, door.centerOffsetMm)
+      const positionMm = roundPoint(center)
+      if (door.widthMm < minClearanceMm) {
+        warnings.push({ id: `${door.id}:width`, positionMm, measuredMm: door.widthMm, requiredMm: minClearanceMm, reason: 'narrow-door' })
+      }
+      for (const prop of view.props) {
+        const measuredMm = distanceToPropFootprint(center, prop)
+        if (measuredMm <= DOOR_SWING_MM) {
+          warnings.push({ id: `${door.id}:${prop.id}:swing`, positionMm, measuredMm, requiredMm: DOOR_SWING_MM, reason: 'prop-in-door-swing' })
+        }
+      }
+    }
+  }
+  return warnings
+}

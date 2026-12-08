@@ -1,0 +1,392 @@
+import { readFileSync } from 'node:fs'
+import { IDBKeyRange, IDBFactory } from 'fake-indexeddb'
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
+import { BoxGeometry, Group, Mesh, MeshStandardMaterial, PointLight, ShaderMaterial } from 'three'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { convertV1ArchiveBytesToWorldV2 } from '../compat/v1-bridge.js'
+import { filterWorldForAudience } from '../core/audience.js'
+import { PackRegistry } from '../core/registry.js'
+import { parseWorldBlueprint } from '../core/validate.js'
+import type { OpeningV2, PointMm, PropV2, WorldDocumentV2 } from '../core/world.js'
+import { exportProjectArchiveV2, importProjectArchiveV2 } from '../storage/project-archive.js'
+import { createProjectStorage } from '../storage/project-db.js'
+import {
+  buildEchoisBlueprint, buildScene3DBundle, buildUvttDocument, createEchoisBlueprintExporter,
+  createGlbExporter, createScene3DJsonExporter, exportThreeGroupToGlb, registerDefaultExporters,
+} from './index.js'
+
+const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+const pngBytes = Uint8Array.from(atob(pngBase64), char => char.charCodeAt(0))
+const glbBytes = Uint8Array.of(0x67, 0x6c, 0x54, 0x46, 2, 0, 0, 0, 12, 0, 0, 0)
+const hallPolygon: PointMm[] = [{ x: -2000, y: 3000 }, { x: 2000, y: 3000 }, { x: 2000, y: 7000 }, { x: -2000, y: 7000 }]
+const vaultPolygon: PointMm[] = [{ x: -2000, y: 7000 }, { x: 2000, y: 7000 }, { x: 2000, y: 9000 }, { x: -2000, y: 9000 }]
+const floorId = 'crypt-floor'
+
+function opening(id: string, wallId: string, centerOffsetMm: number, secret = false): OpeningV2 {
+  return { id, wallId, kind: 'door', centerOffsetMm, widthMm: 1000, sillMm: 0, heightMm: 2100,
+    state: 'closed', locked: false, secret, revealed: false }
+}
+
+function sampleWorld(): WorldDocumentV2 {
+  const lantern: PropV2 = {
+    id: 'hall-lantern', name: 'Hall lantern', floorId, roomId: 'hall', category: 'lantern',
+    positionMm: { x: 0, y: 5000 }, elevationMm: 1450, rotationDeg: 90, sizeMm: { width: 260, depth: 300, height: 480 },
+    scale: 1.25, layer: 'object', visibility: 'public', modelAssetId: 'models/lantern',
+    glow: { color: '#fca', radiusMm: 2000, intensity: 0.8 }, extras: { private: 'editor-prop-metadata' },
+  }
+  return {
+    format: 'sceneweave-world', schemaVersion: 2, id: 'crypt', name: '旧墓库 🌘', packId: 'fantasy-medieval',
+    environment: { timeOfDay: 'dusk', weather: 'fog', artStyle2D: 'tea', sunAzimuthDeg: 240, sunElevationDeg: 12 },
+    floors: [{ id: floorId, name: 'Crypt', index: 1, elevationMm: 1200, boundsMm: { x: -2000, y: 3000, width: 8000, height: 6000 } }],
+    buildings: [{ id: 'crypt-building', name: 'Crypt', floorId, roomIds: ['hall', 'secret-vault'], visibility: 'public',
+      wallStyle: 'ruins-stone', roof: { style: 'flat', material: 'stone', overhangMm: 250, pitchDeg: 0, ridgeAxis: 'y' } }],
+    rooms: [
+      { id: 'hall', name: 'Hall', purpose: 'entry', floorId, buildingId: 'crypt-building', polygonMm: hallPolygon,
+        elevationMm: 1200, floorMaterial: 'stone-floor', floorTextureAssetId: 'fresco', visibility: 'public' },
+      { id: 'secret-vault', name: 'Hidden vault', purpose: 'hidden', floorId, buildingId: 'crypt-building', polygonMm: vaultPolygon,
+        elevationMm: 1200, floorMaterial: 'basalt-floor', floorTextureAssetId: 'vault-texture', visibility: 'gm' },
+    ],
+    walls: [
+      { id: 'vault-wall', floorId, buildingId: 'crypt-building', startMm: vaultPolygon[0], endMm: vaultPolygon[1],
+        thicknessMm: 200, heightMm: 2400, elevationMm: 1200, style: 'ruins-stone',
+        roomIds: ['hall', 'secret-vault'], blocksSight: true, blocksMovement: true,
+        openings: [opening('secret-door', 'vault-wall', 2000, true)] },
+      { id: 'hall-wall', floorId, buildingId: 'crypt-building', startMm: hallPolygon[0], endMm: hallPolygon[1],
+        thicknessMm: 200, heightMm: 2400, elevationMm: 1200, style: 'ruins-stone', roomIds: ['hall'],
+        blocksSight: true, blocksMovement: true, openings: [opening('hall-door', 'hall-wall', 1500)] },
+    ],
+    terrainAreas: [{ id: 'stream', floorId, kind: 'water', polygonMm: [{ x: 4000, y: 3000 }, { x: 6000, y: 3000 }, { x: 6000, y: 9000 }],
+      elevationMm: 670, priority: 0, material: 'water-stream', visibility: 'public' }],
+    paths: [{ id: 'crossing', floorId, kind: 'bridge', centerlineMm: [{ x: 3000, y: 6000 }, { x: 5000, y: 6000 }],
+      widthMm: 900, elevationMm: 1400, material: 'bridge-timber', visibility: 'public' }],
+    props: [lantern, { ...lantern, id: 'vault-altar', name: 'Vault altar', category: 'stone-altar', roomId: undefined,
+      positionMm: { x: 0, y: 8000 }, glow: { color: '#ff0000', radiusMm: 500, intensity: 8 } }],
+    lights: [
+      { id: 'entry-light', floorId, positionMm: { x: -1000, y: 5000 }, elevationMm: 2100, visibility: 'public',
+        color: '#65432180', radiusMm: 1500, intensity: 0.5 },
+      { id: 'vault-light', floorId, roomId: 'secret-vault', positionMm: { x: 0, y: 8250 }, elevationMm: 2300,
+        visibility: 'public', color: '#00ff00', radiusMm: 1000, intensity: 7 },
+    ],
+    privacyMasks: [{ id: 'vault-mask', floorId, polygonMm: [...hallPolygon.slice(0, 2), ...vaultPolygon.slice(2)], preservePublicRooms: true }],
+    notes: [{ id: 'vault-note', floorId, positionMm: { x: 0, y: 8000 }, kind: 'clue', text: 'vault editor note', visibility: 'gm' }],
+    assets: {
+      fresco: { id: 'fresco', mimeType: 'image/png', pixelWidth: 1, pixelHeight: 1, dataUrl: `data:image/png;base64,${pngBase64}` },
+      'models/lantern': { id: 'models/lantern', mimeType: 'model/gltf-binary', dataUrl: `data:model/gltf-binary;base64,${btoa(String.fromCharCode(...glbBytes))}` },
+      'vault-texture': { id: 'vault-texture', mimeType: 'image/png' },
+    },
+    extras: { private: 'editor-world-metadata' },
+  }
+}
+
+afterEach(() => vi.unstubAllGlobals())
+
+describe('v2 project archive', () => {
+  it('round-trips PNG and GLB bytes through ZIP entries with safe names', () => {
+    const doc = sampleWorld()
+    const archive = exportProjectArchiveV2(doc)
+    const entries = unzipSync(archive)
+    const worldJson = strFromU8(entries['world.json'])
+    const { assets } = JSON.parse(worldJson) as { assets: Record<string, { archiveEntry: string }> }
+    expect(worldJson).not.toContain('data:')
+    expect(assets.fresco.archiveEntry).toMatch(/^assets\/[\w-]+\.png$/)
+    expect(assets['models/lantern'].archiveEntry).toMatch(/^assets\/[\w-]+\.glb$/)
+    expect(entries[assets.fresco.archiveEntry]).toEqual(pngBytes)
+    expect(entries[assets['models/lantern'].archiveEntry]).toEqual(glbBytes)
+    expect(assets['vault-texture']).not.toHaveProperty('archiveEntry')
+    expect(importProjectArchiveV2(archive)).toEqual(parseWorldBlueprint(doc))
+  })
+
+  it.each(['../evil.txt', '/world.json', 'C:\\world.json', 'assets/__proto__.png'])('rejects unsafe entry %s', name => {
+    const bytes = zipSync({ ...unzipSync(exportProjectArchiveV2(sampleWorld())), [name]: new Uint8Array([1]) })
+    expect(() => importProjectArchiveV2(bytes)).toThrow(/unsafe project archive path/i)
+  })
+
+  it('rejects unsafe raw keys, invalid asset pointers, and unresolved object URLs', () => {
+    const doc = sampleWorld()
+    const entries = unzipSync(exportProjectArchiveV2(doc))
+    const json = strFromU8(entries['world.json'])
+    const zipWithWorld = (world: string) => zipSync({ ...entries, 'world.json': strToU8(world) })
+    expect(() => importProjectArchiveV2(zipWithWorld(`{"constructor": {},${json.slice(1)}`))).toThrow(/unsafe json key/i)
+    expect(() => importProjectArchiveV2(zipWithWorld(json.replace(/assets\/[\w-]+\.glb/, 'assets/absent.glb')))).toThrow(/missing/i)
+    doc.assets.fresco.dataUrl = 'blob:local-image'
+    expect(() => exportProjectArchiveV2(doc)).toThrow(/embed the bytes/i)
+  })
+
+  it('rejects over-budget ZIP entries before extraction', () => {
+    const bytes = zipSync({ 'world.json': strToU8('{}') })
+    const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    const centralOffset = header.getUint32(bytes.byteLength - 6, true)
+    header.setUint32(centralOffset + 24, 128 * 1024 * 1024 + 1, true)
+    expect(() => importProjectArchiveV2(bytes)).toThrow(/128 MB/)
+  })
+
+  it('rejects files that inflate beyond the declared size', () => {
+    const bytes = zipSync({ 'world.json': strToU8(' '.repeat(64_000)) })
+    const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    const centralOffset = header.getUint32(bytes.byteLength - 6, true)
+    header.setUint32(22, 2, true)
+    header.setUint32(centralOffset + 24, 2, true)
+    expect(() => importProjectArchiveV2(bytes)).toThrow(/declared size/)
+  })
+})
+
+describe('v2 project storage', () => {
+  it('validates and isolates projects in the headless memory fallback', async () => {
+    vi.stubGlobal('indexedDB', undefined)
+    const storage = createProjectStorage()
+    const doc = sampleWorld()
+    expect(await storage.listProjects()).toEqual([])
+    expect(await storage.loadProject('missing')).toBeUndefined()
+    expect(await storage.duplicateProject('missing')).toBeUndefined()
+    await storage.saveProject(doc)
+    expect(await storage.listProjects()).toEqual([{
+      id: doc.id, name: doc.name, packId: doc.packId, updatedAt: expect.any(Number), roomCount: 2, propCount: 2,
+    }])
+    const copy = (await storage.duplicateProject(doc.id, 'Copy of the crypt'))!
+    expect(copy.id).not.toBe(doc.id)
+    expect(copy).toEqual({ ...parseWorldBlueprint(doc), id: copy.id, name: 'Copy of the crypt' })
+    copy.props[0].name = 'Unsaved copy edit'
+    expect((await storage.loadProject(copy.id))?.props[0].name).toBe('Hall lantern')
+    await expect(storage.saveProject({ ...doc, floors: [] })).rejects.toThrow()
+    expect(await storage.loadProject(doc.id)).toEqual(parseWorldBlueprint(doc))
+    await storage.saveProject({ ...doc, name: 'Renamed project' })
+    expect(await storage.listProjects()).toHaveLength(2)
+    expect((await storage.loadProject(doc.id))?.name).toBe('Renamed project')
+    await storage.deleteProject(doc.id)
+    expect(await storage.loadProject(doc.id)).toBeUndefined()
+    expect(await storage.listProjects()).toMatchObject([{ id: copy.id, name: 'Copy of the crypt' }])
+  })
+
+  it('falls back when a browser denies access to IndexedDB', async () => {
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange)
+    vi.stubGlobal('indexedDB', { open: () => { throw new DOMException('IndexedDB is blocked', 'SecurityError') } })
+    const storage = createProjectStorage()
+    const doc = sampleWorld()
+    await storage.saveProject(doc)
+    expect((await storage.loadProject(doc.id))?.name).toBe(doc.name)
+  })
+
+  it('persists across storage instances and rejects an invalid stored document', async () => {
+    const indexedDB = new IDBFactory()
+    vi.stubGlobal('indexedDB', indexedDB)
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange)
+    const storage = createProjectStorage()
+    const doc = sampleWorld()
+    await storage.saveProject(doc)
+    const reopened = createProjectStorage()
+    expect(await reopened.loadProject(doc.id)).toEqual(parseWorldBlueprint(doc))
+    expect(await reopened.listProjects()).toMatchObject([{ id: doc.id }])
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('sceneweave-v2-projects')
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = db.transaction('projects', 'readwrite')
+        transaction.oncomplete = () => resolve()
+        transaction.onabort = () => reject(transaction.error)
+        transaction.objectStore('projects').put({ id: 'invalid', doc: {} })
+      })
+      await expect(reopened.loadProject('invalid')).rejects.toThrow()
+    } finally {
+      db.close()
+    }
+  })
+})
+
+describe('v2 audience-filtered exporters', () => {
+  it('keeps a hidden doorway solid and exports only public portals and lights in UVTT', () => {
+    const doc = sampleWorld()
+    const view = filterWorldForAudience(doc, 'player')
+    const result = buildUvttDocument(view, { imagePngBase64: pngBase64 })
+    expect(result).toMatchObject({ format: 0.3, resolution: { map_origin: { x: 0, y: 0 }, map_size: { x: 8, y: 6 }, pixels_per_grid: 140 },
+      objects_line_of_sight: [], environment: { baked_lighting: true, ambient_light: 'a089b4ff' }, image: pngBase64 })
+    expect(result.line_of_sight).toEqual([
+      [{ x: 0, y: 4 }, { x: 4, y: 4 }],
+      [{ x: 0, y: 0 }, { x: 1, y: 0 }], [{ x: 2, y: 0 }, { x: 4, y: 0 }],
+    ])
+    expect(result.portals).toEqual([{ position: { x: 1.5, y: 0 }, bounds: [{ x: 1, y: 0 }, { x: 2, y: 0 }],
+      rotation: 0, closed: true, freestanding: false }])
+    expect(result.lights).toEqual([
+      { position: { x: 1, y: 2 }, range: 1.5, color: '65432180', intensity: 0.5, shadows: true },
+      { position: { x: 2, y: 2 }, range: 2, color: 'ffccaaff', intensity: 0.8, shadows: true },
+    ])
+    expect(buildUvttDocument(filterWorldForAudience(doc, 'gm')).portals).toHaveLength(2)
+    doc.walls[0].openings[0].revealed = true
+    const revealed = buildUvttDocument(filterWorldForAudience(doc, 'player'), { gridSizeMm: 1000 })
+    expect(revealed.portals).toHaveLength(2)
+    expect(revealed.line_of_sight.slice(0, 2)).toEqual([
+      [{ x: 0, y: 4 }, { x: 1.5, y: 4 }], [{ x: 2.5, y: 4 }, { x: 4, y: 4 }],
+    ])
+  })
+
+  it('merges overlapping openings on a diagonal wall and emits no LOS for non-blocking walls', () => {
+    const view = filterWorldForAudience(sampleWorld(), 'player')
+    view.walls[0].endMm = { x: 1000, y: 11000 }
+    view.walls[0].openings = [opening('b', 'vault-wall', 2000), { ...opening('a', 'vault-wall', 1300), state: 'open' }]
+    view.walls[1].blocksSight = false
+    const result = buildUvttDocument(view, { gridSizeMm: 1000, pixelsPerGrid: 120 })
+    expect(result.resolution.pixels_per_grid).toBe(120)
+    expect(result.portals).toHaveLength(3)
+    expect(result.portals[1]).toMatchObject({ closed: false, rotation: Math.atan2(4, 3) })
+    expect(result.line_of_sight).toHaveLength(2)
+    expect(result.line_of_sight[0][0]).toEqual({ x: 0, y: 4 })
+    expect(result.line_of_sight[0][1].x).toBeCloseTo(0.48)
+    expect(result.line_of_sight[1][0].x).toBeCloseTo(1.5)
+    expect(result.line_of_sight[1][1]).toEqual({ x: 3, y: 8 })
+  })
+
+  it('exports metre-space geometry and strips hidden entities and editor metadata from the player 3D bundle', async () => {
+    const view = filterWorldForAudience(sampleWorld(), 'player')
+    const bundle = buildScene3DBundle(view)
+    expect(bundle).toMatchObject({
+      format: 'sceneweave-3d-bundle', version: 1, units: 'm', floor: { elevation: 1.2 },
+      bounds: { x: -2, y: 1.2, z: 3, width: 8, depth: 6 },
+      buildings: [{ roomIds: ['hall'], roof: { overhang: 0.25, ridgeAxis: 'z' } }],
+      props: [{ id: 'hall-lantern', position: { x: 0, y: 1.45, z: 5 }, size: { x: 0.26, y: 0.48, z: 0.3 },
+        yawRadians: -Math.PI / 2, scale: 1.25, glow: { radius: 2 } }],
+      lights: [{ id: 'entry-light', position: { x: -1, y: 2.1, z: 5 }, radius: 1.5 }],
+      terrainAreas: [{ kind: 'water', polygon: [{ x: 4, y: 0.67, z: 3 }, { x: 6, y: 0.67, z: 3 }, { x: 6, y: 0.67, z: 9 }] }],
+      paths: [{ kind: 'bridge', width: 0.9, centerline: [{ x: 3, y: 1.4, z: 6 }, { x: 5, y: 1.4, z: 6 }] }],
+    })
+    expect(bundle.rooms[0].polygon[0]).toEqual({ x: -2, y: 1.2, z: 3 })
+    expect(bundle.walls[1].openings).toMatchObject([{ id: 'hall-door', position: { x: -0.5, y: 1.2, z: 3 }, width: 1 }])
+    expect(bundle.privacyMasks).toHaveLength(1)
+    expect(Object.keys(bundle.assets)).toEqual(['fresco', 'models/lantern'])
+    const exported = await createScene3DJsonExporter().exportView(view)
+    expect(exported).toMatchObject({ filename: `${view.name}.scene3d.json`, mimeType: 'application/json', data: JSON.stringify(bundle) })
+    const json = String(exported.data)
+    for (const secret of ['secret-vault', 'secret-door', 'vault-altar', 'vault-light', 'vault-texture', 'vault-note', 'editor-']) {
+      expect(json).not.toContain(secret)
+    }
+  })
+
+  it('centres compact Echois placements, preserves presets, and measures their exact UTF-8 size', () => {
+    const view = filterWorldForAudience(sampleWorld(), 'player')
+    const result = buildEchoisBlueprint(view)
+    expect(result.blueprint).toEqual({
+      schemaVersion: 2, name: view.name, environment: { timeOfDay: 'dusk', weather: 'fog' },
+      structures: [{ t: 'building', x: -2, z: -1, r: 0, s: 4 }, { t: 'room', x: -2, z: -1, r: 0, s: 4 }],
+      customProps: [{ t: 'lantern', x: -2, z: -1, r: 90, s: 1.25 }],
+    })
+    expect(JSON.parse(result.json)).toEqual(result.blueprint)
+    expect(result.byteLength).toBe(new TextEncoder().encode(result.json).length)
+    expect(result.byteLength).toBeGreaterThan(result.json.length)
+    expect(result).toMatchObject({ fitsSingleVarBudget: true, warnings: [] })
+  })
+
+  it('clamps Echois coordinates and passes Chinese budget guidance through the plugin', async () => {
+    const view = filterWorldForAudience(sampleWorld(), 'player')
+    view.boundsMm = { x: -20000, y: -25000, width: 45000, height: 50000 }
+    const prop = view.props[0]
+    view.props = Array.from({ length: 50 }, (_, index) => ({ ...prop, id: `lantern-${index}`, positionMm: { x: 30000, y: -25000 } }))
+    const result = buildEchoisBlueprint(view)
+    expect(result.blueprint.customProps[0]).toMatchObject({ x: 18, z: -18 })
+    expect(result.byteLength).toBe(new TextEncoder().encode(result.json).length)
+    expect(result.byteLength).toBeGreaterThan(1950)
+    expect(result.fitsSingleVarBudget).toBe(false)
+    expect(result.warnings).toEqual([expect.stringContaining('36×36'), expect.stringContaining('多槽位')])
+    expect(await createEchoisBlueprintExporter().exportView(view)).toMatchObject({ data: result.json, warnings: result.warnings })
+
+    view.props = []
+    view.name = ''
+    const nameSize = 1950 - buildEchoisBlueprint(view).byteLength
+    view.name = 'a'.repeat(nameSize)
+    expect(buildEchoisBlueprint(view)).toMatchObject({ byteLength: 1950, fitsSingleVarBudget: true })
+    view.name += 'a'
+    expect(buildEchoisBlueprint(view)).toMatchObject({ byteLength: 1951, fitsSingleVarBudget: false })
+  })
+
+  it('preserves the shipped ruins project through the archive and exports its player view', () => {
+    const bytes = readFileSync(new URL('../../../public/assets/home-scenes/projects/ruins.sceneweave', import.meta.url))
+    const doc = importProjectArchiveV2(exportProjectArchiveV2(convertV1ArchiveBytesToWorldV2(bytes)))
+    expect(Object.values(doc.assets).some(asset => asset.dataUrl?.startsWith('data:image/png;base64,'))).toBe(true)
+    const gm = filterWorldForAudience(doc, 'gm')
+    const player = filterWorldForAudience(doc, 'player')
+    const vault = gm.rooms.find(room => room.visibility === 'gm')!
+    const secretWall = gm.walls.find(wall => wall.openings.some(door => door.secret))!
+    const [door] = secretWall.openings.filter(opening => opening.secret && !opening.revealed)
+    const playerBundle = buildScene3DBundle(player)
+    expect(playerBundle.rooms.map(room => room.id)).not.toContain(vault.id)
+    expect(playerBundle.walls.flatMap(wall => wall.openings.map(opening => opening.id))).not.toContain(door.id)
+    expect(playerBundle.privacyMasks.length).toBeGreaterThan(0)
+    expect(buildUvttDocument(player).portals.length).toBeLessThan(buildUvttDocument(gm).portals.length)
+    expect(buildUvttDocument(player).lights.length).toBeLessThan(buildUvttDocument(gm).lights.length)
+    expect(buildEchoisBlueprint(player).blueprint.customProps.length).toBeLessThan(buildEchoisBlueprint(gm).blueprint.customProps.length)
+  })
+})
+
+describe('v2 exporter plugins', () => {
+  it('registers plugins and passes the same audience view to the output hooks', async () => {
+    const view = filterWorldForAudience(sampleWorld(), 'player')
+    const registry = new PackRegistry()
+    const getImagePngBase64 = vi.fn(async () => pngBase64)
+    const getSceneRoot = vi.fn(() => null)
+    registerDefaultExporters(registry, { getImagePngBase64, getSceneRoot })
+    expect(registry.listExporters().map(plugin => [plugin.id, plugin.extension])).toEqual([
+      ['uvtt', '.dd2vtt'], ['scene3d-json', '.scene3d.json'], ['glb', '.glb'], ['echois-blueprint', '.echois.json'],
+    ])
+    const uvtt = await registry.getExporter('uvtt')!.exportView(view)
+    expect(uvtt.filename).toBe(`${view.name}.dd2vtt`)
+    expect(JSON.parse(String(uvtt.data)).image).toBe(pngBase64)
+    expect(getImagePngBase64).toHaveBeenCalledWith(view)
+    await expect(registry.getExporter('glb')!.exportView(view)).rejects.toThrow(/scene root/i)
+    expect(getSceneRoot).toHaveBeenCalledWith(view)
+  })
+
+  it('registers the exporters that can run without rendering hooks', async () => {
+    const registry = new PackRegistry()
+    registerDefaultExporters(registry)
+    expect(registry.listExporters().map(plugin => plugin.id)).toEqual(['uvtt', 'scene3d-json', 'echois-blueprint'])
+    const view = filterWorldForAudience(sampleWorld(), 'player')
+    const result = await registry.getExporter('uvtt')!.exportView(view)
+    expect(JSON.parse(String(result.data)).image).toBe('')
+  })
+
+  it('writes GLB geometry and materials while leaving the live group and helpers intact', async () => {
+    // Three uses FileReader for its binary writer, so supply its Blob-backed API in Node.
+    vi.stubGlobal('FileReader', class {
+      result: ArrayBuffer | null = null
+      onloadend?: () => void
+      readAsArrayBuffer(blob: Blob) {
+        void blob.arrayBuffer().then(result => {
+          this.result = result
+          this.onloadend?.()
+        })
+      }
+    })
+    const group = new Group()
+    const geometry = new BoxGeometry()
+    const material = new MeshStandardMaterial({ color: '#663311' })
+    const mesh = new Mesh(geometry, material)
+    mesh.name = 'kept mesh'
+    mesh.userData = { editor: 'discarded metadata' }
+    mesh.position.x = 2
+    const hidden = new Mesh(geometry, material)
+    hidden.name = 'hidden mesh'
+    hidden.visible = false
+    const light = new PointLight()
+    light.name = 'preview light'
+    const sky = new Mesh(geometry, new ShaderMaterial())
+    sky.name = 'sky-dome'
+    group.add(mesh, hidden, light, sky)
+
+    const glb = await exportThreeGroupToGlb(group)
+    const header = new DataView(glb.buffer, glb.byteOffset, glb.byteLength)
+    expect(header.getUint32(0, true)).toBe(0x46546c67)
+    expect(header.getUint32(4, true)).toBe(2)
+    expect(header.getUint32(8, true)).toBe(glb.byteLength)
+    const json = new TextDecoder().decode(glb.subarray(20, 20 + header.getUint32(12, true)))
+    const scene = JSON.parse(json)
+    expect(scene).toMatchObject({ nodes: [{ children: [1] }, { name: 'kept mesh', mesh: 0 }], meshes: [{}], materials: [{}] })
+    expect(scene.nodes[1].matrix[12]).toBe(2)
+    expect(json).not.toMatch(/hidden mesh|preview light|sky-dome|discarded metadata/)
+    expect(group.children).toEqual([mesh, hidden, light, sky])
+    expect(mesh.userData).toEqual({ editor: 'discarded metadata' })
+    const view = filterWorldForAudience(sampleWorld(), 'player')
+    expect(await createGlbExporter(() => group).exportView(view)).toMatchObject({
+      filename: `${view.name}.glb`, mimeType: 'model/gltf-binary', data: glb,
+    })
+  })
+})
