@@ -1,17 +1,12 @@
-import { visualBase } from '../../shared/visual/base'
 import PathAttachmentTools from './PathAttachmentTools'
 import { bridgeTemplateFieldLabels } from './bridge-template-labels'
-import type { RoomFurnishingReview as FurnishingReview } from '../../shared/furnishing/contracts'
 import { buildingFurnishingSchema, type StyledRoomFurnishing } from '../../shared/furnishing/palette'
 import type { SceneTemplateEntry, SceneTemplatePlacement } from '../../shared/scene-templates/content'
-import { describeSceneTemplate, sceneTemplatePlacementSketch, type SceneTemplateSketch } from '../../shared/scene-templates/preview'
+import { describeSceneTemplate, sceneTemplatePlacementSketch } from '../../shared/scene-templates/preview'
 import type { FloorArtworkImportRequest } from '../../application/workspace/prepare'
 import AssociatedNotes from './AssociatedNotes'
 import { defaultDisplayFloorId, floorDisplayStack, resolveFloorOutput } from '../../shared/floors/output'
-import { mapBasisFloors, mapDepartures, mapEndpointAt, mapEndpointPosition, mapGrid, owningMapPlace, visibleMapFloors, type MapEndpoint } from '../../shared/floors/map-layout'
-import { copiedMapId } from '../../shared/floors/copy-map'
-import MapWorkshop, { type MapRouteIntent } from './MapWorkshop'
-import type { MapCanvasTools } from '../native-canvas/MapCanvasOverlay'
+import { visibleMapFloors } from '../../shared/floors/map-layout'
 import ImageImportEntry from './ImageImportEntry'
 import type { SceneAssetTarget } from './SceneAssetEditor'
 import type { prepareImageEnhancementCandidate, ImageEnhancementSource } from '../../platform/browser/content/image-enhancement'
@@ -22,8 +17,7 @@ import { inspectSurfaceRuleChanges, isSurfaceRuleCommand } from '../../shared/su
 import type { AssetImportRequest } from '../../application/workspace/asset-batch'
 import type { AssetBatchReview } from './AssetBatchImportForm'
 import { getLegacyGeneration } from '../../shared/terrain-generation/composition-contracts.js'
-import { INLAND_TERRAIN_VERSION, isCoastalAscentVersion, isTerrainGenerationSize } from '../../shared/terrain-generation/recipe-capabilities'
-import { offsetTerrainGuide, riverGuideFromCorners, TERRAIN_RIVER_GUIDE, type TerrainGuide } from '../../shared/terrain-generation/terrain-guide'
+import { offsetTerrainGuide, type TerrainGuide } from '../../shared/terrain-generation/terrain-guide'
 import type { InteriorGenerationUiRequest } from './InteriorGenerationPanel'
 import type { ForestGenerationUiRequest } from './ForestGenerationPanel'
 import type { VolcanoGenerationUiRequest } from './VolcanoGenerationPanel'
@@ -38,14 +32,14 @@ import { domainOperationView, type DomainOperationLease } from './domain-operati
 import { GENERATION_DOMAINS, useDomainOperations, type GenerationDomain, type GenerationOperation, type GenerationOperationPreviewMap } from './use-domain-operations'
 import { useTerrainOperations, type TerrainGenerationIntent, type TerrainOperation } from './use-terrain-operations'
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { Archive, ArrowDown, ArrowLeft, BookOpen, Sparkles, Palette, Shapes, Shield, WandSparkles, Layers3, PencilRuler, LoaderCircle, LocateFixed, LockKeyhole, Move, Mountain, DoorOpen, Plus, Ruler, Search, StickyNote, Redo2, Undo2, Upload, X } from 'lucide-react'
+import { Archive, ArrowDown, ArrowLeft, BookOpen, Sparkles, Palette, Shapes, Shield, WandSparkles, Layers3, PencilRuler, Mountain, DoorOpen, Plus, Ruler, Search, StickyNote, Redo2, Undo2 } from 'lucide-react'
 import { WorkspaceRepository } from './repository'
 import type { CompositionPreview, RestorePreview, StructureRestorePreview, RegionalPreview } from '../../application/workspace/workspace'
 import type { RegionalCreateUiRequest, RegionalDrillDownUiRequest } from '../../application/workspace/regional'
 import type { RegionalEditRequest } from '../../shared/terrain-generation/regional-authoring'
 import { fromBundle } from '../../application/workspace/project'
 import { assessAddedCatalogQuality } from '../../application/workspace/asset-quality'
-import { assertAssetQualityAccepted, assetQualityAcknowledgmentsComplete, type AssetQualityAssessment } from '../../shared/assets/quality-review'
+import { assertAssetQualityAccepted } from '../../shared/assets/quality-review'
 import { toBundle, type EditableProject } from '../../application/workspace/project'
 import { exportProject } from '../../shared/project/file'
 import { exportHistoryBackup, exportProjectBackup } from '../../platform/browser/export/project-backup'
@@ -54,7 +48,6 @@ import { projectRepository, validation, runtime } from '../../platform/browser/r
 import { createStarterProject, createSampleProject, prepareCanvasGround } from '../../platform/browser/content/factories'
 import { canvasGroundId } from '../../shared/model/canvas-ground'
 import type { CanvasGenerationTarget } from '../../application/workspace/canvas-generation'
-import GenerationDialog, { GenerationSizeControls } from './GenerationDialog'
 import UnifiedGenerationStudio from './UnifiedGenerationStudio'
 import { createHomeShowcaseProject } from '../../platform/browser/content/home-showcase'
 import homeShowcase from '../../platform/browser/content/home-showcase-manifest.json'
@@ -64,17 +57,13 @@ import { isWaterCommand } from '../../shared/ocean/commands'
 import { outdoorPreviewError } from './outdoor-preview-error'
 import { historyPreviewError } from './history-preview-error'
 import { createPlacedProp, type SceneCommand } from '../../shared/commands/commands'
-import { inspectBuildingChanges, roomMoveParts } from '../../shared/commands/building'
+import { inspectBuildingChanges } from '../../shared/commands/building'
 import { effectiveEditLocked } from '../../shared/commands/layers'
-import type { BoundsMm, Path, SceneDocument, PointMm, Prop, SurfaceRef } from '../../shared/model/scene'
-import { defaultBuildingWallHeight, defaultOpeningHeight } from '../../shared/model/building-height'
-import { wideDoorPresentation } from '../../shared/model/door-presentation'
-import { attachmentLocalPoint } from '../../shared/attachments/contact'
-import { bindPropTopSnap, propTopSnap } from '../../shared/attachments/prop-top-snap'
-import { createFurnitureRoomQuery, furnitureRoom } from '../../shared/geometry/furniture-room'
+import type { BoundsMm, Path, SceneDocument, PointMm, Prop } from '../../shared/model/scene'
+import { bindPropTopSnap } from '../../shared/attachments/prop-top-snap'
+import { createFurnitureRoomQuery } from '../../shared/geometry/furniture-room'
 import { planFurnitureMove } from '../../shared/furnishing/room-move'
 import { furnitureDrop } from './furniture-drop'
-import { SIGHT_OCCLUDER_POINT_LIMIT } from '../../shared/validation/primitives'
 import type { CompositionCommand } from '../../shared/model/appearance'
 import type { FillCopyReport, FillCopyRequest } from '../../application/workspace/fill-copy'
 import { exportPng, exportWebp } from '../../platform/browser/render/renderer'
@@ -83,20 +72,18 @@ import type { PreparedCatalogEntryV1 } from './catalog'
 import type { OutdoorSketch, OutdoorTask } from './OutdoorToolsPanel'
 import { useAutomaticRoad, type AutomaticRoadSettings } from './useAutomaticRoad'
 import type { RoadDrawingSettings, RoadStrokeSettings } from '../native-canvas/road-sketch'
-import { createTerrainSculptToolState, type TerrainSculptToolState } from './terrain-sculpt-tools'
+import { createTerrainSculptToolState } from './terrain-sculpt-tools'
 import { prepareRoadDoorStart, type RoadDoorStartRequest, type RoadDoorStart } from './road-door-start'
-import { createTerrainElevationToolState, sampleTerrainElevation, stepTerrainElevation, type TerrainElevationToolState } from './terrain-elevation-tools'
-import { pathPolygon, roomPoints, terrainPoints } from '../../shared/geometry/geometry'
-import { prepareBridgeDrag } from '../../shared/path-assembly/bridge-links'
-import { preparePipeDeviceDrag } from '../../shared/path-assembly/commands'
-import { linkedPipes, pipePortLabels, type PipePort } from '../../shared/path-assembly/pipe-geometry'
+import { createTerrainElevationToolState } from './terrain-elevation-tools'
+import { roomPoints } from '../../shared/geometry/geometry'
+import { linkedPipes } from '../../shared/path-assembly/pipe-geometry'
 import { pointsBounds, projectEditorScene, projectScene } from '../../shared/projection/projection'
 import { previewSight } from '../native-canvas/sight-preview'
 import { resolvePartitionOutput } from '../../shared/geometry/partitions'
 import { outdoorEntityKind } from './outdoor-entity-kind'
 import { inspectAttachmentChanges } from '../../shared/attachments/review'
 import { inspectVisualChanges, isVisualCommand } from '../../shared/visual/commands'
-import type { TerrainGenerationRequest, TerrainGuideTool } from './TerrainGenerationPanel'
+import type { TerrainGenerationRequest } from './TerrainGenerationPanel'
 import type { CanvasTerrainBrush } from '../native-canvas/AssetCanvas'
 import type { TerrainEditRequest } from '../../shared/terrain-generation/edit'
 import type { GenerationExecutionSettingsValue } from './GenerationExecutionSettings'
@@ -104,7 +91,6 @@ import type { DomainGenerationClient } from '../../platform/browser/generation/c
 import type { DomainExecutionRequest } from '../../shared/generation/execution'
 import { sketchGeneratedFloor } from '../../platform/browser/generation/drawing'
 import { selectBrowserGenerationBudget } from '../../platform/browser/budget'
-import { CONTINUATION_POLICY } from '../../shared/ai/budget-policy'
 import { captureJson, equalCheckedJson } from '../../shared/validation/json'
 import type { BaseMapGenerationSettingsValue } from './BaseMapGenerationSettings'
 import type { VisualBoundaryEditor, VisualTab } from './VisualPanel'
@@ -125,7 +111,6 @@ import { nearProjectStorageLimit, rememberLocalProjects } from '../../platform/b
 import { downloadFile as download } from '../main-shell/recovery-file'
 import { createWorkspaceFileController, type MapImageOptions } from './workspace-file-controller'
 import OpeningPlacementPanel, { type OpeningTool } from './OpeningPlacementPanel'
-import { openingAtPoint } from './opening-placement'
 import { newId } from './runtime'
 import type { AiConnection } from './AiConversationPanel'
 import type { AtomicCandidate } from '../../application/workspace/atomic'
@@ -137,25 +122,23 @@ import { inspectTerrainInlayChanges, type TerrainInlayReview } from '../../appli
 import type { AssetImportFields } from './AssetImportForm'
 import BuildingPanel, { type BuildingTask, type FinishRoom } from './BuildingPanel'
 import RoomExtensionPanel from './RoomExtensionPanel'
-import { startRoomExtension, extensionBoundary, extensionDepth, extensionWallAt, type RoomExtensionDraft } from '../native-canvas/room-extension'
+import { startRoomExtension, type RoomExtensionDraft } from '../native-canvas/room-extension'
 import SceneBoundsPanel from './SceneBoundsPanel'
 import { assertMaterialTargets, surfaceMaterialCommands } from './surface-material'
 import { WorkspacePresentationContext } from '../workspace/WorkspacePresentation'
 import { reviewBuildingPrivacy, type BuildingPrivacyRequest, type BuildingPrivacyReview } from './building-privacy-review'
-import { formatDistanceMm, rectangleFromPoints, rectanglePoints, type BuildingSketch, type CanvasWorldTool } from '../native-canvas/building-session'
-import { NumberInput } from '../native-canvas/controls'
+import type { BuildingSketch, CanvasWorldTool } from '../native-canvas/building-session'
 import LayerSelectionNotice from './LayerSelectionNotice'
 import { domainProject, hiddenEntities, scopedHiddenEntities, hitTestLayers, selectInBoundsLayers, selectionGeometryLayers, summarizeSelectionLayers, inheritSelectionGeometryForProject } from '../native-canvas/layer-view'
 import TerrainTravelPanel from './TerrainTravelPanel'
 import AssetCanvas from '../native-canvas/AssetCanvas'
 import GenerationSketch from '../native-canvas/GenerationSketch'
-import ObliquePreview from './ObliquePreview'
-import NewSceneForm, { type NewSceneOptions } from './NewSceneForm'
+import type { NewSceneOptions } from './NewSceneForm'
 import PlacementInspector from './PlacementInspector'
 import SelectionInspector from './SelectionInspector'
-import SceneContextMenu, { type SceneMenu } from './SceneContextMenu'
+import type { SceneMenu } from './SceneContextMenu'
 import { normalizeSelection, selectionUnitId } from '../native-canvas/selection'
-import { selectionActionBehavior, selectionActionReason, selectionCommands, type SelectionAction } from '../native-canvas/selection-actions'
+import { selectionActionBehavior, selectionCommands, type SelectionAction } from '../native-canvas/selection-actions'
 import { requiresExplicitEditReview, type DirectEditKind } from './direct-edit-policy'
 import { captureSceneClipboard, pasteSceneClipboard, type SceneClipboard } from './scene-clipboard'
 import { SelectionSession } from '../native-canvas/selection-session'
@@ -169,6 +152,16 @@ import WorkspaceLayout from '../workspace/WorkspaceLayout'
 import WorkspaceNotice from './WorkspaceNotice'
 import { nativeWorkspace as compositionWorkspace, saveNewScene } from './workspace-session'
 import { imageImportDraftMatches, workspaceTransitionReason, workspaceFormDraftLabels, type WorkspaceDraft, type WorkspaceFormDraft, type WorkspaceTransient } from './session-guard'
+import { CanvasToolHints, CanvasViewBar, createCanvasWorldTools, createMapNavigation, createSelectionDrag,
+  type BuildingCanvasSketch, type ElevationSession, type FloorFocus, type GenerationPick, type MapPick, type MapReturn,
+  type MapUnderlay, type PipePortTool, type ScatterClearing, type SculptSession, type SightSketch, type SightView,
+  type TemplatePlacement, type TerrainGuidePick } from './WorkbenchCanvas'
+import { WorkbenchAssetEditor, WorkbenchBusyStatus, WorkbenchContextMenu, WorkbenchExportDialog, WorkbenchGenerationDialog, WorkbenchProjectDialog, type Candidate, type ProjectPreparation } from './WorkbenchModals'
+import { CandidateSelectionInspector, InspectorSelectionSummary, TerrainToolLoadError, WorkbenchReviewPanels, type CandidateDetailsState } from './WorkbenchReviewPanels'
+import { activeDisplayFloorId, allGenerationTasks, canvasGenerationSize, canvasOverlaySelector, currentLayerForFloor, describeViewBounds,
+  effectiveHiddenLayerIds, isComposingShortcut, isEmptyDrawingFloor, isWorkspaceCommandShortcut, isWorkspaceShortcutInput,
+  renderHiddenLayerIds, specializedGenerationTasks, terrainCandidateSummary, workbenchInspectorTitle,
+  type CatalogUse, type GenerationTask, type InspectorMode, type StructurePreview } from './workbench-derived'
 import './assets.css'
 import './layers.css'
 import './history.css'
@@ -183,12 +176,8 @@ import './workspace-sidebars.css'
 
 const AiConversationPanel = lazyView(() => import('./AiConversationPanel'),
   () => <p role="alert">AI 面板加载失败。</p>)
-const SceneAssetEditor = lazyView(() => import('./SceneAssetEditor'),
-  ({ onClose }) => <div role="alert"><p>素材编辑器加载失败。</p><button type="button" onClick={onClose}>关闭提示</button></div>)
 const ThemePacksPanel = lazyView(() => import('./ThemePacksPanel'),
   () => <p role="alert">素材专题加载失败。</p>)
-const UvttExportDialog = lazyView(() => import('./UvttExportDialog'),
-  ({ onClose }) => <div role="alert"><p>VTT 导出工具加载失败。</p><button type="button" onClick={onClose}>关闭提示</button></div>)
 const WorkspaceSampleTools = lazyView(() => import('./WorkspaceSampleTools'),
   () => <p role="alert">场景样板加载失败。</p>)
 const CatalogLibrary = lazyPanel(() => import('./CatalogLibrary'), '素材库')
@@ -209,20 +198,12 @@ const TerrainSculptTools = lazyView(() => import('./TerrainSculptTools'),
 const ReliefBrushTools = lazyView(() => import('./ReliefBrushTools'),
   ({ onCancel }) => <TerrainToolLoadError name="起伏笔刷" onCancel={onCancel}/>)
 const loadCandidateDetails = () => import('./CompositionChangesPanel')
-const TerrainInlayReviewPanel = lazyPanel(() => import('./TerrainInlayReviewPanel'), '地形铺装审阅')
-const RoomFurnishingReview = lazyPanel(() => import('./RoomFurnishingReview'), '房间布置审阅')
-const AssetQualityReview = lazyPanel(() => import('./AssetQualityReview'), '素材质量审阅')
-const PrivacyComparisonPreview = lazyPanel(() => import('./PrivacyComparisonPreview'), '秘密设置预览')
-const PrivacyMaskReviewControls = lazyPanel(() => import('./PrivacyMaskReviewControls'), '秘密遮罩参数')
-const PrivacyCoverageNotice = lazyPanel(() => import('./PrivacyCoverageNotice'), '秘密覆盖范围')
 const AggregateNaturalPanel = lazyPanel(() => import('./AggregateNaturalPanel'), '自然组工具')
 const ProjectAssetReviewPanel = lazyPanel(() => import('./ProjectAssetReviewPanel'), '工程素材审查')
 const DressingTemplateCapture = lazyPanel(() => import('./DressingTemplateCapture'), '布景模板')
 const RoomFurnishingPanel = lazyPanel(() => import('./RoomFurnishingPanel'), '用途布置')
 const SceneTemplateLibrary = lazyPanel(() => import('./SceneTemplateLibrary'), '场景模板')
 const HistoryPanel = lazyPanel(() => import('./HistoryPanel'), '工程历史')
-const RestoreChangesPanel = lazyPanel(async () => ({ default: (await import('./HistoryPanel')).RestoreChangesPanel }), '历史恢复审查')
-const StructureRestoreChangesPanel = lazyPanel(async () => ({ default: (await import('./StructureHistoryPanel')).StructureRestoreChangesPanel }), '结构恢复审查')
 const VisualPanel = lazyPanel(() => import('./VisualPanel'), '外观与氛围')
 const ArtStylePanel = lazyPanel(() => import('./ArtStylePanel'), '画风设置')
 const OutdoorToolsPanel = lazyPanel(() => import('./OutdoorToolsPanel'), '室外绘制工具')
@@ -236,22 +217,9 @@ const IslandDressingPanel = lazyPanel(() => import('./IslandDressingPanel'), '�
 const VegetationCompositionTools = lazyPanel(() => import('./VegetationCompositionTools'), '植被配置')
 const TerrainEditingPanel = lazyPanel(() => import('./TerrainEditingPanel'), '地形编辑')
 const LocalGenerationPanel = lazyPanel(() => import('./LocalGenerationPanel'), '局部重生成')
-const InteriorGenerationPanel = lazyPanel(() => import('./InteriorGenerationPanel'), '室内生成')
-const ForestGenerationPanel = lazyPanel(() => import('./ForestGenerationPanel'), '森林生成')
-const VolcanoGenerationPanel = lazyPanel(() => import('./VolcanoGenerationPanel'), '火山生成')
-const MixedGenerationPanel = lazyPanel(() => import('./MixedGenerationPanel'), '林中建筑生成')
-const TerrainGenerationPanel = lazyPanel(() => import('./TerrainGenerationPanel'), '自然地形生成')
-const ReferenceMapPanel = lazyPanel(() => import('./ReferenceMapPanel'), '参考图地形')
-const ExplorationGenerationPanel = lazyPanel(() => import('./ExplorationGenerationPanel'), '探索场景生成')
-const TerrainCompositionPanel = lazyPanel(() => import('./TerrainCompositionPanel'), '多域地形生成')
-const RegionalPanel = lazyPanel(() => import('./RegionalPanel'), '区域地图')
 const GenerationExecutionSettings = lazyPanel(() => import('./GenerationExecutionSettings'), '生成执行设置')
 const BaseMapGenerationSettings = lazyPanel(() => import('./BaseMapGenerationSettings'), '程序底图设置')
 const AuthoringGuide = lazyPanel(() => import('./AuthoringGuide'), '场景制作教程')
-
-function TerrainToolLoadError({ name, onCancel }: { name: string; onCancel: () => void }) {
-  return <div role="alert"><p>{name}加载失败。请检查网络后刷新页面。</p><button type="button" className="secondary" onClick={onCancel}>退出工具</button></div>
-}
 
 const createRefinedBlankProject: typeof import('../../platform/browser/content/refined-blank').createRefinedBlankProject = (...args) =>
   import('../../platform/browser/content/refined-blank').then(module => module.createRefinedBlankProject(...args))
@@ -278,54 +246,16 @@ const fileController = createWorkspaceFileController({
   exportWebp,
   download,
 })
-type Candidate = { project: EditableProject; checkpoint: number; description: string; imageDraftToken?: string }
 type ArtStyleComparisonSession =
   | { base: EditableProject; mode: 'baseline' }
   | { base: EditableProject; mode: 'alternatives'; sides: ArtStyleAlternatives; selectedSide: ArtStyleSide }
-type CatalogUse = { selector: CatalogSelectorV1; layerId: string; ids: string[] }
-type StructurePreview = { resumeAutomaticRoad?: OutdoorSketch; resumeExtension?: RoomExtensionDraft; libraryPublication?: { revision: number; entry: PreparedCatalogEntryV1 }; prefabRevisionNotes?: string[]; privacyIteration?: number; privacyAdjusting?: boolean; resumeForm?: WorkspaceFormDraft; privacyReview?: BuildingPrivacyReview; privacyReady?: boolean; publicPrivacyConfirmed?: boolean; furnishing?: FurnishingReview; inlayReview?: TerrainInlayReview[]; assetQuality?: readonly AssetQualityAssessment[]; qualityAcknowledgments?: readonly string[]; afterUse?: CatalogUse; assetBatch?: { count: number; addedDefinitions: number; operationCost: number }; fillCopy?: { report: FillCopyReport; cost: { total: number; limit: number } }; prepared: CompositionPreview; checkpoint: number; commands: CompositionCommand[]; document: SceneDocument; description: string; kind?: DirectEditKind; scopeIds?: string[]; layerIds?: string[]; selectionAfterAdopt?: string | null }
 type ManualReviewOptions = {
   batchDeleteCount?: number
   supportConflict?: boolean
   reviewDetails?: () => Partial<Pick<StructurePreview, 'kind' | 'scopeIds' | 'layerIds'>>
 }
-function AffectedObjectNames({ before, after, ids }: { before: SceneDocument; after: SceneDocument; ids: readonly string[] }) {
-  const labels = useMemo(() => {
-    const previousName = createEntityLabeler(before), nextName = createEntityLabeler(after)
-    return ids.filter(id => !before.vertices[id] && !after.vertices[id]).map(id => ({ id, name: nextName(id) === id ? previousName(id) : nextName(id) }))
-  }, [before, after, ids])
-  return <div className="workspace-scope-names" aria-label="关联对象">{labels.slice(0, 8).map(item => <span key={item.id}>{item.name}</span>)}{labels.length > 8 && <span>另 {labels.length - 8} 项</span>}</div>
-}
-
-function InspectorSelectionSummary({ scene, ids }: { scene: SceneDocument; ids: readonly string[] }) {
-  const name = useMemo(() => createEntityLabeler(scene), [scene])
-  const id = ids.length === 1 ? ids[0] : undefined
-  const title = id ? name(id) : `已选 ${ids.length} 个对象`
-  const layer = id ? scene.userLayers[scene.entityLayers[id]] : undefined
-  return <div className="workspace-inspector-summary" aria-label="当前选中对象" role="group">
-    <span className="workspace-inspector-summary-icon"><LocateFixed size={17} aria-hidden="true"/></span>
-    <div><strong title={title}>{title}</strong>{layer && <small title={layer.name}>{layer.name}</small>}</div>
-    {id && effectiveEditLocked(scene, id) && <span className="workspace-inspector-lock"><LockKeyhole size={13} aria-hidden="true"/>已锁定</span>}
-  </div>
-}
 const initialFormDrafts = () => Object.fromEntries(Object.keys(workspaceFormDraftLabels).map(key => [key, false])) as Record<WorkspaceFormDraft, boolean>
 const initialFormResets = () => Object.fromEntries(Object.keys(workspaceFormDraftLabels).map(key => [key, 0])) as Record<WorkspaceFormDraft, number>
-const generationTasks = [
-  { id: 'interior', label: '室内布局', description: '房间、门与家具', size: [12000, 8000] },
-  { id: 'forest', label: '森林与营地', description: '空地、路线与植被', size: [32000, 24000] },
-  { id: 'natural', label: '自然地形', description: '岩岛、海岸、河湖与丘陵', size: [24000, 18000] },
-  { id: 'mixed', label: '混合场景', description: '建筑与自然环境', size: [40000, 32000] },
-  { id: 'exploration', label: '探索场景', description: '洞道、跨水路线和秘密空间', size: [0, 0] },
-] as const
-const specializedGenerationTasks = [
-  { id: 'volcano', label: '火山', description: '火口、高台与通路', size: [40000, 32000] },
-  { id: 'composition', label: '组合地貌', description: '群岛、河谷与台地', size: [48000, 36000] },
-  { id: 'regional', label: '区域地图', description: '规划旅程与地点', size: [0, 0] },
-  { id: 'reference', label: '参考图地形', description: '从图片提取轮廓、标地貌和通路', size: [0, 0] },
-] as const
-const allGenerationTasks = [...generationTasks, ...specializedGenerationTasks]
-type GenerationTask = typeof allGenerationTasks[number]['id']
-
 type WorkbenchProps = {
   onBack: () => void
   onImportFile: (file: File) => void
@@ -344,26 +274,18 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     return domainProject(completeProject)
   }, [completeProject])
   const [chosenFloorId, setChosenFloorId] = useState('')
-  const [mapPick, setMapPick] = useState<({ kind: 'link'; route: MapRouteIntent } | { kind: 'align' }) & {
-    checkpoint: number; fromFloorId: string; targetFloorId: string; from?: MapEndpoint
-  } | null>(null)
-  const [mapReturn, setMapReturn] = useState<{ sceneId: string; floorId: string; point: PointMm }[]>([])
-  const [mapUnderlay, setMapUnderlay] = useState<{ sceneId: string; floorId: string; referenceId: string }>()
+  const [mapPick, setMapPick] = useState<MapPick | null>(null)
+  const [mapReturn, setMapReturn] = useState<MapReturn[]>([])
+  const [mapUnderlay, setMapUnderlay] = useState<MapUnderlay>()
   const [showMapEntries, setShowMapEntries] = useState(true)
-  const activeFloorId = completeProject ? (Object.hasOwn(completeProject.document.floors, chosenFloorId)
-    ? chosenFloorId : defaultDisplayFloorId(completeProject.document) ?? '') : ''
-  const emptyDrawingFloor = useMemo(() => !!completeProject && completeProject.document.mapMode === 'scene'
-    && !Object.entries(completeProject.document.entityLayers).some(([id, layer]) => id !== canvasGroundId(activeFloorId)
-      && completeProject.document.userLayers[layer]?.floorId === activeFloorId)
-    && !completeProject.document.floors[activeFloorId]?.artwork, [completeProject, activeFloorId])
+  const activeFloorId = activeDisplayFloorId(completeProject?.document, chosenFloorId)
+  const emptyDrawingFloor = useMemo(() => isEmptyDrawingFloor(completeProject?.document, activeFloorId), [completeProject, activeFloorId])
   const [storedLayerId, setCurrentLayerId] = useState(''), [hiddenLayerIds, setHiddenLayerIds] = useState<ReadonlySet<string>>(new Set()), [soloLayerId, setSoloLayerId] = useState<string | null>(null), [currentOnly, setCurrentOnly] = useState(false)
-  const currentLayerId = completeProject?.document.userLayers[storedLayerId]?.floorId === activeFloorId ? storedLayerId : Object.values(completeProject?.document.userLayers ?? {}).find(layer => layer.floorId === activeFloorId)?.id ?? ''
-  const renderHiddenLayers = useMemo(() => soloLayerId === null ? hiddenLayerIds
-    : new Set(Object.keys(completeProject?.document.userLayers ?? {}).filter(id => id !== soloLayerId || hiddenLayerIds.has(id))),
-  [completeProject?.document, hiddenLayerIds, soloLayerId])
-  const effectiveHiddenLayers = useMemo(() => new Set(Object.values(completeProject?.document.userLayers ?? {})
-    .filter(layer => layer.floorId !== activeFloorId || renderHiddenLayers.has(layer.id)).map(layer => layer.id)),
-  [completeProject?.document, activeFloorId, renderHiddenLayers])
+  const currentLayerId = currentLayerForFloor(completeProject?.document, storedLayerId, activeFloorId)
+  const renderHiddenLayers = useMemo(() => renderHiddenLayerIds(completeProject?.document, hiddenLayerIds, soloLayerId),
+    [completeProject?.document, hiddenLayerIds, soloLayerId])
+  const effectiveHiddenLayers = useMemo(() => effectiveHiddenLayerIds(completeProject?.document, activeFloorId, renderHiddenLayers),
+    [completeProject?.document, activeFloorId, renderHiddenLayers])
   const hiddenIds = useMemo(() => completeProject ? hiddenEntities(completeProject.document, effectiveHiddenLayers) : new Set<string>(), [completeProject?.document, effectiveHiddenLayers])
   const scopedHiddenIds = useMemo(() => completeProject ? scopedHiddenEntities(completeProject.document, hiddenIds, currentOnly ? currentLayerId : null) : hiddenIds, [completeProject?.document, hiddenIds, currentOnly, currentLayerId])
   const selectionOptions = useMemo(() => ({ hiddenIds: scopedHiddenIds }), [scopedHiddenIds])
@@ -371,7 +293,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const clipboard = useRef<SceneClipboard | null>(null)
   useEffect(() => { clipboard.current = null }, [project?.document.sceneId, sessionGeneration])
   const [authoringOpen, setAuthoringOpen] = useState(false)
-  const [detailMode, setDetailMode] = useState<'selection' | 'settings' | 'layer' | 'building' | 'outdoor' | 'elevation' | 'sculpt' | 'outdoorAggregate' | 'visual' | 'history' | 'review' | 'samples'>('selection')
+  const [detailMode, setDetailMode] = useState<InspectorMode>('selection')
   const [inspectedLayerId, setInspectedLayerId] = useState('')
   const [buildingTask, setBuildingTask] = useState<BuildingTask>('room')
   const [outdoorTask, setOutdoorTask] = useState<OutdoorTask>('terrain')
@@ -481,7 +403,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const setSelected = (id: string | null) => selectionSession.set(id ? [id] : [])
   const [layerMoveRequest, setLayerMoveRequest] = useState(0)
   const [memberMode, setMemberMode] = useState(false), [menu, setMenu] = useState<SceneMenu | null>(null), [fitRequest, setFitRequest] = useState(0)
-  const [floorFocus, setFloorFocus] = useState<{ floorId: string; sceneId: string; positionMm: PointMm; sequence: number; scope?: BoundsMm }>()
+  const [floorFocus, setFloorFocus] = useState<FloorFocus>()
   const [partitionView, setPartitionView] = useState<{ sceneId: string; id: string }>()
   const [aiPreview, setAiPreview] = useState<AtomicCandidate | null>(null), [showAiDraft, setShowAiDraft] = useState(false), [aiCritical, setAiCritical] = useState(false)
   const aiPreviewRef = useRef(aiPreview)
@@ -580,7 +502,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     void syncImageItems(document.sceneId, Object.keys(document.props))
   }, [completeProject?.document.sceneId, state.status])
 
-  const [preparation, setPreparation] = useState<{ abort: AbortController; description: string; progress: ContentLoadProgress | null; cancelling: boolean } | null>(null)
+  const [preparation, setPreparation] = useState<ProjectPreparation | null>(null)
   const cancelPreparation = () => { controller.current?.abort(); setPreparation(current => current ? { ...current, cancelling: true } : current) }
   const [sidebar, setSidebar] = useState<'scene' | 'generate' | 'building' | 'library' | 'outdoor' | 'visual' | 'ai' | 'history'>(() => startInBuilding ? 'building' : 'scene'), [historyRefresh, setHistoryRefresh] = useState(0)
   const [aiPanelOpened, setAiPanelOpened] = useState(false)
@@ -601,18 +523,12 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   }, [])
   const [generationSettingsOpen, setGenerationSettingsOpen] = useState(false)
   const [generationBounds, setGenerationBounds] = useState<BoundsMm | null>(null)
-  const [generationPick, setGenerationPick] = useState<{ first?: PointMm; cursor?: PointMm } | null>(null)
+  const [generationPick, setGenerationPick] = useState<GenerationPick | null>(null)
   const [terrainGuide, setTerrainGuide] = useState<TerrainGuide>()
-  const [terrainGuidePick, setTerrainGuidePick] = useState<{ mode: TerrainGuideTool; points: PointMm[]; cursor: PointMm | null }>()
+  const [terrainGuidePick, setTerrainGuidePick] = useState<TerrainGuidePick>()
   const generationFloor = completeProject?.document.mapMode === 'scene' ? completeProject.document.floors[activeFloorId] : undefined
   const generationTask = allGenerationTasks.find(task => task.id === generationTab)!
-  const generationSize = generationFloor && generationTab !== 'regional' && generationTab !== 'reference' && generationTab !== 'exploration'
-    ? generationBounds ?? (generationTab === 'natural' && emptyDrawingFloor && isTerrainGenerationSize(generationFloor.boundsMm)
-      ? generationFloor.boundsMm : {
-        ...generationFloor.boundsMm,
-        width: Math.min(generationFloor.boundsMm.width, generationTask.size[0]),
-        height: Math.min(generationFloor.boundsMm.height, generationTask.size[1]),
-      }) : undefined
+  const generationSize = canvasGenerationSize(generationFloor?.boundsMm, generationTask, generationBounds, emptyDrawingFloor)
   const beginCanvasDrawing = () => { setMessage(null); setGenerationDialogOpen(false); enterCanvas() }
   useEffect(() => {
     setGenerationBounds(null); setGenerationPick(null); setTerrainGuide(undefined); setTerrainGuidePick(undefined); setGenerationDialogOpen(false)
@@ -645,7 +561,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
 
   const [structure, setStructure] = useState<StructurePreview | null>(null), [audience, setAudience] = useState<'gm' | 'player'>('gm'), [groundView, setGroundView] = useState(false)
   const hasStructure = !!structure
-  const [candidateDetails, setCandidateDetails] = useState<{ panel: typeof import('./CompositionChangesPanel')['default'] } | { error: string }>()
+  const [candidateDetails, setCandidateDetails] = useState<CandidateDetailsState>()
   const CandidateDetails = candidateDetails && 'panel' in candidateDetails ? candidateDetails.panel : null
   useEffect(() => {
     if (!hasStructure || CandidateDetails) return
@@ -663,21 +579,21 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const toolScene = useMemo(() => completeProject && (starter?.toolChoices(completeProject.document) ?? completeProject.document), [starter, completeProject])
   const structureRef = useRef<StructurePreview | null>(null)
   structureRef.current = structure
-  const [sketch, setSketch] = useState<BuildingSketch | RoomExtensionDraft | null>(null)
+  const [sketch, setSketch] = useState<BuildingCanvasSketch | null>(null)
   const extension = sketch?.kind === 'extension' ? sketch : null
   const [openingTool, setOpeningTool] = useState<OpeningTool | null>(null)
   const [lightCanvasTool, setLightCanvasTool] = useState<CanvasWorldTool | null>(null)
   const [outdoorSketch, setOutdoorSketch] = useState<OutdoorSketch | null>(null)
-  const [sightSketch, setSightSketch] = useState<{ id: string; points: PointMm[]; cursor: PointMm | null } | null>(null)
-  const [pipePortTool, setPipePortTool] = useState<{ id: string; port: PipePort } | null>(null)
-  const [scatterClearing, setScatterClearing] = useState<{ id: string; reason: 'manual' | 'entrance'; points: PointMm[]; cursor: PointMm | null } | null>(null)
-  const [sightView, setSightView] = useState<{ sceneId: string; floorId: string; origin: PointMm | null } | null>(null)
+  const [sightSketch, setSightSketch] = useState<SightSketch | null>(null)
+  const [pipePortTool, setPipePortTool] = useState<PipePortTool | null>(null)
+  const [scatterClearing, setScatterClearing] = useState<ScatterClearing | null>(null)
+  const [sightView, setSightView] = useState<SightView | null>(null)
   const activeSight = sightView?.sceneId === completeProject?.document.sceneId && sightView?.floorId === activeFloorId ? sightView : null
   const [roadSettings, setRoadSettings] = useState<RoadDrawingSettings | null>(null)
   const [roadStrokeSettings, setRoadStrokeSettings] = useState<RoadStrokeSettings | null>(null)
-  const [elevationSession, setElevationSession] = useState<{ document: SceneDocument; checkpoint: number; ids: string[]; state: TerrainElevationToolState } | null>(null)
+  const [elevationSession, setElevationSession] = useState<ElevationSession | null>(null)
   const elevationEpoch = useRef(0)
-  const [sculptSession, setSculptSession] = useState<{ document: SceneDocument; checkpoint: number; ids: string[]; operationId: string; state: TerrainSculptToolState } | null>(null)
+  const [sculptSession, setSculptSession] = useState<SculptSession | null>(null)
   const sculptEpoch = useRef(0)
   const [roadStart, setRoadStart] = useState<{ id: string; document: SceneDocument; checkpoint: number; start: RoadDoorStart } | null>(null)
   const [atmosphereBypass, setAtmosphereBypass] = useState(false)
@@ -691,7 +607,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     editor ? { ...editor, owner: 'terrainContourForm' } : current?.owner === 'terrainContourForm' ? null : current), [])
   const [newScene, setNewScene] = useState(false), [visualNewScene, setVisualNewScene] = useState(false)
   const [prefabPlacement, setPrefabPlacement] = useState<{ definitionId: string; room?: { id: string; anchorMm: PointMm }; catalog?: EditableProject; checkpoint: number } | null>(null)
-  const [templatePlacement, setTemplatePlacement] = useState<{ entry: SceneTemplateEntry; sketch: SceneTemplateSketch; placement: SceneTemplatePlacement; repeat: boolean; follow: boolean; checkpoint: number } | null>(null)
+  const [templatePlacement, setTemplatePlacement] = useState<TemplatePlacement | null>(null)
   const [creatingStage, setCreatingStage] = useState<'preparing' | 'saving' | null>(null)
   const creatingStageRef = useRef<'preparing' | 'saving' | null>(null)
   const [placement, setPlacement] = useState<{ prop: Prop; automatic: boolean; checkpoint: number; catalog?: EditableProject } | null>(null)
@@ -836,7 +752,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     const unload = (event: BeforeUnloadEvent) => { if (workspaceTransitionReason(transientRef.current()) || !['empty', 'saved'].includes(compositionWorkspace.getState().status)) { event.preventDefault(); event.returnValue = '' } }
     const key = (event: KeyboardEvent) => {
       if (!activeRef.current) return
-      if (event.isComposing || event.keyCode === 229) return
+      if (isComposingShortcut(event)) return
       // Submitting a form disables its focused button. The native dialog still
       // owns Escape when focus temporarily falls back to the document body.
       if (document.querySelector('dialog.generation-dialog[open], dialog.resource-download-dialog[open]')) return
@@ -847,8 +763,8 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
       const generationOperation = domainOperations.active()
       if (generationOperation && generationOperation.phase !== 'draft') {
         const operation = generationOperation.domain
-        if (event.key === 'Escape' && !(event.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]')) { event.preventDefault(); cancelDomain(operation, generationOperation.phase !== 'preparing', operation === 'mixed') }
-        if ((event.metaKey || event.ctrlKey) && ['z', 'y', 's'].includes(event.key.toLowerCase()) && !(event.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]')) {
+        if (event.key === 'Escape' && !isWorkspaceShortcutInput(event.target)) { event.preventDefault(); cancelDomain(operation, generationOperation.phase !== 'preparing', operation === 'mixed') }
+        if (isWorkspaceCommandShortcut(event) && !isWorkspaceShortcutInput(event.target)) {
           event.preventDefault()
           setMessage(operation === 'local' ? '请先采用或取消局部重生成候选。' : `请先保存或取消${{ interior: '室内布局', forest: '森林与营地', volcano: '火山', mixed: '混合场景' }[operation]}候选。`)
         }
@@ -856,24 +772,24 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
       }
       const terrainState = terrainOperations.getSnapshot()
       if (terrainState.edit.phase !== 'idle') {
-        if (event.key === 'Escape' && !(event.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]')) { event.preventDefault(); cancelTerrainEditing() }
-        if ((event.metaKey || event.ctrlKey) && ['z', 'y', 's'].includes(event.key.toLowerCase()) && !(event.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]')) { event.preventDefault(); setMessage('请先采用或取消当前地形修改。') }
+        if (event.key === 'Escape' && !isWorkspaceShortcutInput(event.target)) { event.preventDefault(); cancelTerrainEditing() }
+        if (isWorkspaceCommandShortcut(event) && !isWorkspaceShortcutInput(event.target)) { event.preventDefault(); setMessage('请先采用或取消当前地形修改。') }
         return
       }
       if (terrainState.generation.phase === 'preparing' || terrainState.generation.phase === 'review') {
-        if (event.key === 'Escape' && !(event.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]')) { event.preventDefault(); cancelTerrain(); setMessage('已取消地形生成，当前工程和本地存档未改变。') }
+        if (event.key === 'Escape' && !isWorkspaceShortcutInput(event.target)) { event.preventDefault(); cancelTerrain(); setMessage('已取消地形生成，当前工程和本地存档未改变。') }
         return
       }
       if (regionalAbort.current || regionalPreviewRef.current) {
-        if (event.key === 'Escape' && !(event.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]')) { event.preventDefault(); cancelRegional(); setMessage('已取消区域生成，当前工程和本地存档未改变。') }
+        if (event.key === 'Escape' && !isWorkspaceShortcutInput(event.target)) { event.preventDefault(); cancelRegional(); setMessage('已取消区域生成，当前工程和本地存档未改变。') }
         return
       }
       if (terrainState.refresh.phase === 'preparing' || terrainState.refresh.phase === 'review') {
-        if (event.key === 'Escape' && !(event.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]')) { event.preventDefault(); cancelTerrainLocal() }
+        if (event.key === 'Escape' && !isWorkspaceShortcutInput(event.target)) { event.preventDefault(); cancelTerrainLocal() }
         return
       }
       if (previewRef.current) {
-        if (event.key === 'Escape' && !(event.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]')) {
+        if (event.key === 'Escape' && !isWorkspaceShortcutInput(event.target)) {
           event.preventDefault()
           if (structureRef.current) cancelStructurePreview(false)
           if (restoreRef.current || structureRestoreRef.current) setMessage('已取消历史恢复预览，工程未修改。')
@@ -883,11 +799,11 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
         }
         return
       }
-      if ((event.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]') || event.isComposing || document.querySelector('[role="dialog"],[role="menu"]')) return
+      if (isWorkspaceShortcutInput(event.target) || event.isComposing || document.querySelector('[role="dialog"],[role="menu"]')) return
       if (event.key === 'Escape' && transientRef.current().outdoorSketch && !transientRef.current().outdoorForm) { event.preventDefault(); setOpeningTool(null); setOutdoorSketch(null); setSightSketch(null); setPipePortTool(null); setScatterClearing(null); return }
       if (event.key === 'Escape' && placingRef.current) { event.preventDefault(); setPlacement(null); setFillCopy(null); return }
       if (event.key === 'Escape' && transientRef.current().prefabPlacement) { event.preventDefault(); setPrefabPlacement(null); finishFormDraft('prefabForm', true); return }
-      if ((event.metaKey || event.ctrlKey) && ['z', 'y', 's'].includes(event.key.toLowerCase())) {
+      if (isWorkspaceCommandShortcut(event)) {
         event.preventDefault()
         if (workspaceTransitionReason(transientRef.current())) { setMessage(workspaceTransitionReason(transientRef.current())); return }
         try {
@@ -906,7 +822,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     if (background) background.inert = true
     dialog.current?.querySelector<HTMLButtonElement>('button')?.focus()
     const key = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return
+      if (isComposingShortcut(event)) return
       if (event.key === 'Escape') {
         if (preparation) { event.preventDefault(); cancelPreparation() }
         else if (newScene && creatingStageRef.current === 'preparing') { controller.current?.abort(); setNewScene(false) }
@@ -2100,7 +2016,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
       if (adopted && kind === 'copy') selectionSession.set(commands.flatMap(command => command.type === 'copyProp' ? [command.newId] : []))
     }, '未能修改所选对象', '正在检查所选对象…')
   }
-  const canvasClipboardReady = () => active && audience === 'gm' && !editDisabled && !document.querySelector('[role="dialog"],[role="menu"],.workspace-help[open],.workspace-export-menu[open]') && guard()
+  const canvasClipboardReady = () => active && audience === 'gm' && !editDisabled && !document.querySelector(canvasOverlaySelector) && guard()
   const copySelection = () => {
     if (!completeProject || !canvasClipboardReady()) return null
     try {
@@ -2267,10 +2183,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const visibleFloor = visibleProject?.document.floors[visibleFloorId]
   const viewBounds = visibleProject && visibleFloor ? resolveFloorOutput(visibleProject.document, visibleFloorId).boundsMm : undefined
   const gridForView = visibleFloor?.mapGrid
-  const viewBoundsLabel = viewBounds && visibleProject ? gridForView
-    ? `${Number((viewBounds.width / gridForView.sizeMm).toFixed(2))} × ${Number((viewBounds.height / gridForView.sizeMm).toFixed(2))} 格 · 出图范围`
-    : `${formatDistanceMm(viewBounds.width, visibleProject.document.units.display)} × ${formatDistanceMm(viewBounds.height, visibleProject.document.units.display)} · 固定范围`
-    : '二维俯视'
+  const viewBoundsLabel = describeViewBounds(viewBounds, visibleProject?.document.units.display, gridForView)
   const viewFloors = completeProject ? visibleMapFloors(completeProject.document) : []
   const activeGeneration = domainOperations.active()
   const preparingDomain = activeGeneration?.phase === 'preparing' && activeGeneration.domain !== 'local' ? activeGeneration.domain : null
@@ -2295,7 +2208,6 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     } catch { return { error: '此处遮挡过密，暂时无法计算临时视野。' } }
   }, [activeSight, renderProject, visibleFloorId, audience, renderHiddenLayers])
   const baseMapPreview = terrainPreview?.continuationSource && !placedPreview ? terrainPreview : undefined
-  const baseMapGenerationBudget = terrainPreview?.continuationSource?.response.generationBudget
   const authoringProject = baseMapPreview?.project ?? completeProject
   const authoringLayerId = authoringProject?.document.userLayers[currentLayerId] ? currentLayerId : Object.keys(authoringProject?.document.userLayers ?? {})[0] ?? ''
   const canPrepareAuthoring = () => {
@@ -2410,7 +2322,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     }, '导出全部楼层', '正在逐层生成玩家地图…')
   }
   const canFinishCanvas = (completing: readonly WorkspaceDraft[]) => active && audience === 'gm' && !catalogBusy
-    && !document.querySelector('[role="dialog"],[role="menu"],.workspace-help[open],.workspace-export-menu[open]') && guard(completing)
+    && !document.querySelector(canvasOverlaySelector) && guard(completing)
   const startAutomaticRoad = (settings: AutomaticRoadSettings, existing?: Path) => {
     if (!completeProject || audience !== 'gm' || !guard(existing ? undefined : 'outdoorForm')) return
     const document = completeProject.document, layerId = existing ? document.entityLayers[existing.id] : currentLayerId
@@ -2426,389 +2338,44 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const automaticRoad = useAutomaticRoad(outdoorSketch, setOutdoorSketch, completeProject?.document, (commands, description, id) => {
     if (canFinishCanvas(['outdoorSketch', 'outdoorForm'])) previewOutdoor(commands, description, id)
   })
-  const updateExtension = (changes: Partial<Pick<RoomExtensionDraft, 'wall' | 'depthMm' | 'purpose'>>) =>
-    setSketch(current => current?.kind === 'extension' ? { ...current, ...changes } : current)
-  const previewExtension = (depthMm: number) => {
-    if (!completeProject || !extension?.wall || !canFinishCanvas(['sketch'])) return
-    if (extension.document !== compositionWorkspace.getState().project?.document || currentLayerId !== extension.layerId) {
-      setSketch(null); setMessage('工程或绘制图层已改变，请重新选择扩建外墙。'); return
-    }
-    if (!Number.isSafeInteger(depthMm) || depthMm <= 0) { setMessage('请向房间外侧取点，或输入大于零的进深。'); return }
-    const room = completeProject.document.rooms[extension.roomId], wall = extension.wall
-    updateExtension({ depthMm })
-    previewBuilding([{ type: 'createRoom', id: newId(), floorId: room.floorId, layerId: currentLayerId, boundaryMm: extensionBoundary(wall, depthMm),
-      purpose: extension.purpose, thicknessMm: wall.thicknessMm, supportRef: room.supportRef, visibility: room.visibility,
-      wallHeightMm: completeProject.document.walls[wall.id]?.heightMm ?? defaultBuildingWallHeight([room.purpose, extension.purpose]),
-      ...(room.floorStyle ? { materialRef: room.floorStyle.base.materialRef } : {}) }], `沿${room.purpose || '房间'}外墙新建${extension.purpose || '房间'}`, { ...extension, depthMm })
-  }
-  const extensionTool: CanvasWorldTool | null = extension && completeProject && audience === 'gm' ? {
-    kind: 'polygon', snapMm: 1, cursor: null, points: extension.wall && extension.depthMm > 0 ? extensionBoundary(extension.wall, extension.depthMm) : [],
-    label: '沿外墙扩建 · Esc 退出',
-    roomExtension: { walls: extension.walls, selectedId: extension.wall?.id, depthMm: extension.depthMm, chooseWall: (point, toleranceMm) => {
-      const wall = extensionWallAt(extension.walls, point, toleranceMm)
-      if (wall && wall.id !== extension.wall?.id) updateExtension({ wall, depthMm: extension.depthMm || 3000 })
-      return !!wall
-    } },
-    onMove: point => {
-      if (!extension.wall) return
-      const depthMm = extensionDepth(extension.wall, point, completeProject.document.units.snapMm)
-      if (depthMm !== extension.depthMm) updateExtension({ depthMm })
-    },
-    onPoint: point => {
-      if (extension.wall) previewExtension(extensionDepth(extension.wall, point, completeProject.document.units.snapMm))
-      else setMessage('请先点击高亮的外墙，再向外取点。')
-    },
-    onFinish: () => previewExtension(extension.depthMm), onCancel: () => setSketch(null),
-  } : null
-  const buildingWorldTool = sketch && sketch.kind !== 'extension' && audience === 'gm' ? { ...sketch, snapMm: project?.document.units.snapMm ?? 100, onCancel: () => setSketch(null),
-    label: sketch.kind === 'ruler' ? '量尺 · 点击两点 · Esc 退出' : '点击绘图 · Enter 完成 · Esc 退出',
-    onFinish: sketch.kind === 'ruler' ? undefined : () => {
-      if (!canFinishCanvas(['sketch', 'buildingForm'])) return
-      const minimum = sketch.kind === 'rectangle' ? 2 : 3
-      if (sketch.points.length < minimum) { setMessage(`${sketch.kind === 'rectangle' ? '矩形房间需要 2 个角点' : '多边形房间至少需要 3 个顶点'}，当前 ${sketch.points.length} 点；请继续取点。`); return }
-      if (finishBuilding) finishBuilding('finish')
-      else setMessage('请检查建筑设置和当前图层的编辑锁。')
-    },
-    onPoint: (point: PointMm) => setSketch(current => {
-      if (!current || current.kind === 'extension') return current
-      const points = current.kind !== 'polygon' && current.kind !== 'orthogonal' && current.points.length >= 2 ? [point] : [...current.points, point]
-      return { ...current, points, cursor: null }
-    }), onMove: (point: PointMm) => setSketch(current => current && current.kind !== 'extension' && !(!['polygon', 'orthogonal'].includes(current.kind) && current.points.length >= 2) ? { ...current, cursor: point } : current),
-  } : null
-  const openingWorldTool = openingTool && audience === 'gm' ? { kind: 'polyline' as const, points: [], cursor: null, snapMm: 1, label: '点击墙面放置门窗 · Escape 退出', onMove: () => {}, onCancel: () => setOpeningTool(null), onPoint: (point: PointMm) => {
-    if (!completeProject) return
-    try {
-      const attachment = openingAtPoint(completeProject.document, point, openingTool.widthMm, scopedHiddenIds)
-      const vertical = defaultOpeningHeight(completeProject.document.walls[attachment.wallId], openingTool.kind)
-      const presentation = wideDoorPresentation(openingTool.kind, attachment.widthMm)
-      previewBuilding([{ type: 'addOpening', id: newId(), ...attachment, kind: openingTool.kind, vertical, state: 'closed', locked: false, secret: false, revealed: false, layerId: currentLayerId,
-        ...(presentation ? { presentation } : {}) }], `新增${openingTool.kind === 'door' ? '门' : '窗'}`, 'openingTool')
-    } catch (error) { setMessage(error instanceof Error ? error.message : String(error)) }
-  } } : null
   const cancelElevation = () => { elevationEpoch.current++; setElevationSession(null); finishFormDraft('elevationForm', true); setMessage('已取消高程草稿，工程未修改。') }
   const elevationFresh = !!elevationSession && elevationSession.document === completeProject?.document && elevationSession.checkpoint === compositionWorkspace.checkpoint()
-  const elevationWorldTool: CanvasWorldTool | null = elevationSession && elevationFresh && !busy && !editingBlocked && !catalogDetailOpen && sidebar === 'outdoor' && detailMode === 'elevation' && elevationSession.state.mode !== 'idle' && audience === 'gm' ? {
-    kind: 'polyline', points: [], cursor: null, snapMm: 1,
-    label: elevationSession.state.mode === 'elevate' ? `整面高程 ${elevationSession.state.targetElevationMm} mm · 滚轮升降 · Esc 取消` : '点击地面取高 · Esc 取消',
-    elevation: { mode: elevationSession.state.mode, scopeMm: elevationSession.state.mode === 'elevate' && completeProject?.document.terrainAreas[elevationSession.ids[0]] ? terrainPoints(completeProject.document.terrainAreas[elevationSession.ids[0]]) : undefined, onStep: direction => setElevationSession(current => {
-      if (!current || current.document !== compositionWorkspace.getState().project?.document || current.checkpoint !== compositionWorkspace.checkpoint()) return current
-      try { return { ...current, state: stepTerrainElevation(current.state, direction) } } catch { return current }
-    }) }, onMove: () => {}, onCancel: cancelElevation,
-    onPoint: point => {
-      if (elevationSession.state.mode !== 'sample' || !completeProject) return
-      try {
-        const floorId = completeProject.document.terrainAreas[elevationSession.ids[0]]?.floorId ?? completeProject.document.userLayers[currentLayerId]?.floorId
-        if (!floorId) throw new Error('请先选择当前地形楼层。')
-        const sample = sampleTerrainElevation(completeProject.document, floorId, point)
-        setElevationSession(current => current ? { ...current, state: { ...current.state, targetElevationMm: sample.elevationMm, mode: 'idle' } } : current)
-        setMessage(`已读取「${createEntityLabeler(completeProject.document)(sample.surfaceRef.id)}」高程 ${sample.elevationMm} mm；仅设置工具参数。`)
-      } catch (error) { setMessage(error instanceof Error ? error.message : String(error)) }
-    },
-  } : null
   const cancelSculpt = () => { sculptEpoch.current++; setSculptSession(null); finishFormDraft('sculptForm', true); setMessage('已取消局部高程草稿，工程未修改。') }
   const sculptFresh = !!sculptSession && sculptSession.document === completeProject?.document && sculptSession.checkpoint === compositionWorkspace.checkpoint()
-  const sculptWorldTool: CanvasWorldTool | null = sculptSession && sculptFresh && !busy && !editingBlocked && !catalogDetailOpen && sidebar === 'outdoor' && detailMode === 'sculpt' && sculptSession.state.mode === 'polygon' && audience === 'gm' ? {
-    kind: 'polygon', points: sculptSession.state.points, cursor: sculptSession.state.cursor, snapMm: project?.document.units.snapMm ?? 100,
-    label: '绘制台地或洼地范围 · Enter 完成 · Esc 取消',
-    onCancel: cancelSculpt,
-    onPoint: point => setSculptSession(current => current && current.document === compositionWorkspace.getState().project?.document && current.checkpoint === compositionWorkspace.checkpoint() ? { ...current, state: { ...current.state, points: [...current.state.points, point], cursor: null } } : current),
-    onMove: point => setSculptSession(current => current ? { ...current, state: { ...current.state, cursor: point } } : current),
-    onClearCursor: () => setSculptSession(current => current ? { ...current, state: { ...current.state, cursor: null } } : current),
-    onFinish: () => { if (canFinishCanvas(['sculptForm'])) finishSculpt?.() },
-  } : null
-  const templateSketch = templatePlacement && completeProject ? sceneTemplatePlacementSketch(completeProject.document, templatePlacement.sketch, templatePlacement.placement) : null
-  const rotateTemplate = () => setTemplatePlacement(current => current ? { ...current, placement: { ...current.placement, quarterTurns: ((current.placement.quarterTurns + 1) % 4) as 0 | 1 | 2 | 3 } } : null)
-  const templateWorldTool: CanvasWorldTool | null = templatePlacement && templateSketch && audience === 'gm' && !busy && !editingBlocked ? {
-    kind: 'polygon', points: [], cursor: null, snapMm: completeProject?.document.units.snapMm ?? 100,
-    label: `模板「${templatePlacement.entry.name}」· 点击放置 · R 旋转 · Esc 退出`,
-    template: { ...templateSketch, onRotate: rotateTemplate }, onCancel: cancelTemplatePlacement,
-    onMove: anchorMm => setTemplatePlacement(current => current?.follow ? { ...current, placement: { ...current.placement, anchorMm } } : current),
-    onPoint: anchorMm => {
-      try { compositionWorkspace.assertCheckpoint(templatePlacement.checkpoint) } catch (error) { setMessage(String(error)); cancelTemplatePlacement(); return }
-      const placement = { ...templatePlacement.placement, anchorMm }
-      setTemplatePlacement(current => current ? { ...current, placement } : null)
-      void previewSceneTemplate(templatePlacement.entry, placement, new AbortController().signal).catch(error => setMessage(`模板未放置：${String(error)}`))
-    },
-  } : null
   const beginSightSketch = (id: string) => {
     if (!completeProject?.document.props[id] || audience !== 'gm' || !guard()) return
     setSightSketch({ id, points: [], cursor: null })
     enterCanvas()
   }
-  const finishSightSketch = () => {
-    const prop = sightSketch && completeProject?.document.props[sightSketch.id]
-    if (!prop || !sightSketch || !canFinishCanvas(['outdoorSketch'])) return
-    if (sightSketch.points.length < 2) { setMessage('遮挡线至少需要两个点。'); return }
-    preview([{ type: 'setPropSightOccluder', id: prop.id, component: {
-      id: prop.sightOccluder?.id ?? `sight-${crypto.randomUUID()}`,
-      pointsLocalMm: sightSketch.points.map(point => attachmentLocalPoint(point, prop)),
-      visibility: prop.sightOccluder?.visibility ?? 'public',
-    } }], '绘制物件的视线遮挡线')
-  }
-  const sightWorldTool = sightSketch && audience === 'gm' ? {
-    kind: 'polyline' as const, points: sightSketch.points, cursor: sightSketch.cursor, snapMm: 1,
-    label: '点击绘制遮挡线 · Enter 完成',
-    onPoint: (point: PointMm) => {
-      const previous = sightSketch.points.at(-1)
-      if (previous?.x === point.x && previous.y === point.y) return
-      if (sightSketch.points.length >= SIGHT_OCCLUDER_POINT_LIMIT) { setMessage('遮挡线最多 32 个点。'); return }
-      setSightSketch({ ...sightSketch, points: [...sightSketch.points, point], cursor: null })
-    },
-    onMove: (point: PointMm) => setSightSketch(current => current ? { ...current, cursor: point } : null),
-    onClearCursor: () => setSightSketch(current => current ? { ...current, cursor: null } : null),
-    onCancel: () => setSightSketch(null),
-    onFinish: finishSightSketch,
-  } : null
-  const sightViewTool: CanvasWorldTool | null = activeSight && !activeSight.origin && audience === 'gm' ? {
-    kind: 'polyline', points: [], cursor: null, snapMm: 1, label: '点击画布放置临时视点 · Escape 退出',
-    onPoint: origin => setSightView({ ...activeSight, origin }), onMove: () => {}, onCancel: () => setSightView(null),
-  } : null
-  const pipePortWorldTool: CanvasWorldTool | null = pipePortTool && audience === 'gm' ? {
-    kind: 'polyline', points: [], cursor: null, snapMm: 1, label: `点击画布标记${pipePortLabels[pipePortTool.port]} · Escape 退出`,
-    onPoint(point) {
-      const prop = completeProject?.document.props[pipePortTool.id]
-      if (!prop || !canFinishCanvas(['outdoorSketch'])) return
-      const ports = { ...prop.pipePorts, [pipePortTool.port]: attachmentLocalPoint(point, prop) }
-      preview([{ type: 'setPropPipePorts', id: prop.id, ports }], `标记${pipePortLabels[pipePortTool.port]}`)
-    }, onMove: () => {}, onCancel: () => setPipePortTool(null),
-  } : null
-  const finishScatterClearing = () => {
-    if (!scatterClearing || !canFinishCanvas(['outdoorSketch', 'outdoorInspector'])) return
-    if (scatterClearing.points.length < 3) { setMessage('留空区至少需要三个顶点。'); return }
-    const { id, reason, points } = scatterClearing
-    previewOutdoor([{ type: 'upsertScatterExclusion', groupId: id, clearGenerated: true, exclusion: { id: newId(), boundaryMm: points, reason } }], '圈定散布留空区', id, 'outdoorInspector')
-  }
-  const clearingTool: CanvasWorldTool | null = scatterClearing && audience === 'gm' ? {
-    ...scatterClearing, kind: 'polygon', snapMm: completeProject?.document.units.snapMm ?? 100,
-    label: '点击画布圈出留空区 · Enter 预览 · Escape 退出',
-    onPoint: point => setScatterClearing(current => current ? { ...current, points: [...current.points, point], cursor: null } : null),
-    onMove: cursor => setScatterClearing(current => current ? { ...current, cursor } : null),
-    onClearCursor: () => setScatterClearing(current => current ? { ...current, cursor: null } : null),
-    onCancel: () => setScatterClearing(null), onFinish: finishScatterClearing,
-  } : null
-  const lightPlacementTool = audience === 'gm' && sidebar === 'visual' && visualTab === 'light' && !catalogDetailOpen ? lightCanvasTool : null
-  const generationScopeTool: CanvasWorldTool | null = generationPick && completeProject && audience === 'gm' ? {
-    kind: 'rectangle', points: generationPick.first ? [generationPick.first] : [], cursor: generationPick.cursor ?? null,
-    label: '生成范围', snapMm: completeProject.document.units.snapMm,
-    onMove: cursor => setGenerationPick(current => current ? { ...current, cursor } : null),
-    onPoint: point => {
-      const first = generationPick.first
-      if (!first) { setGenerationPick({ first: point, cursor: point }); return }
-      const width = Math.abs(point.x - first.x), height = Math.abs(point.y - first.y)
-      if (width < 1000 || height < 1000) { setMessage('生成范围宽和高至少一米，请重新点选第二个角。'); return }
-      setGenerationBounds({ x: Math.min(point.x, first.x), y: Math.min(point.y, first.y), width, height })
-      setGenerationPick(null); setMessage(null); setGenerationDialogOpen(true)
-    },
-    onCancel: () => { setGenerationPick(null); setGenerationDialogOpen(true) },
-  } : null
-  const endTerrainGuidePick = () => { setTerrainGuidePick(undefined); setMessage(null); setGenerationDialogOpen(true) }
-  const terrainGuideTool: CanvasWorldTool | null = terrainGuidePick && generationSize && completeProject && audience === 'gm' ? {
-    kind: terrainGuidePick.mode === 'river-line' ? 'polyline' : 'rectangle',
-    points: terrainGuidePick.points, cursor: terrainGuidePick.cursor,
-    label: { 'river-frame': '河道长方形 · 点选对角', 'river-line': '河道走向 · 沿上游到下游取点 · Enter 完成',
-      'woodland-frame': '林地范围 · 点选对角' }[terrainGuidePick.mode],
-    snapMm: completeProject.document.units.snapMm,
-    onMove: cursor => setTerrainGuidePick(current => current && { ...current, cursor }),
-    onClearCursor: () => setTerrainGuidePick(current => current && { ...current, cursor: null }),
-    onPoint: point => {
-      const { x, y, width, height } = generationSize
-      if (point.x < x || point.y < y || point.x > x + width || point.y > y + height) {
-        setMessage('请在当前生成范围内取点。')
-        return
-      }
-      const { mode, points } = terrainGuidePick, first = points[0]
-      if (mode === 'river-line' || !first) {
-        if (points.some(previous => previous.x === point.x && previous.y === point.y)) return
-        if (points.length >= TERRAIN_RIVER_GUIDE.maxPoints) { setMessage('河道走向已到 24 点，按 Enter 完成。'); return }
-        setTerrainGuidePick({ mode, points: [...points, point], cursor: null })
-        return
-      }
-      try {
-        if (mode === 'river-frame') {
-          const river = riverGuideFromCorners(first, point)
-          setTerrainGuide(guide => ({ ...guide, river }))
-        } else {
-          const bounds = rectangleFromPoints(first, point)
-          if (bounds.width < 1000 || bounds.height < 1000) throw new Error('林地长方形的宽和高至少一米。')
-          const woodland = { boundaryMm: rectanglePoints(bounds) }
-          setTerrainGuide(guide => ({ ...guide, woodland }))
-        }
-        endTerrainGuidePick()
-      } catch (error) {
-        setMessage(error instanceof Error ? error.message : String(error))
-      }
-    },
-    onFinish: terrainGuidePick.mode === 'river-line' ? () => {
-      if (terrainGuidePick.points.length < 2) { setMessage('先沿上游到下游点选至少两个不同的点。'); return }
-      setTerrainGuide(guide => ({ ...guide, river: {
-        ...(guide?.river?.widthMm === undefined ? {} : { widthMm: guide.river.widthMm }),
-        centerlineMm: terrainGuidePick.points,
-      } }))
-      endTerrainGuidePick()
-    } : undefined,
-    onCancel: endTerrainGuidePick,
-  } : null
-  const canvasWorldTool = terrainGuideTool ?? generationScopeTool ?? extensionTool ?? templateWorldTool ?? sculptWorldTool ?? elevationWorldTool ?? openingWorldTool ?? lightPlacementTool ?? terrainEditCanvas?.scopeTool ?? sightWorldTool ?? pipePortWorldTool ?? clearingTool ?? sightViewTool ?? (automaticRoad && audience === 'gm' ? automaticRoad.pending ? null : automaticRoad.canvas : outdoorSketch && audience === 'gm' ? {
-    kind: outdoorSketch.kind, points: outdoorSketch.points, cursor: outdoorSketch.cursor,
-    road: outdoorSketch.purpose === 'path' ? roadSettings ?? undefined : undefined,
-    roadStroke: outdoorSketch.roadStroke && roadStrokeSettings ? { settings: roadStrokeSettings, onEnd: (points: PointMm[], drawnSupports: SurfaceRef[]) => {
-      setOutdoorSketch(current => current?.roadStroke ? { ...current, points, drawnSupports, cursor: null } : current)
-    } } : undefined,
-    snapMm: project?.document.units.snapMm ?? 100, label: outdoorSketch.roadStroke ? '按住拖画道路 · Enter 预览' : '室外草图 · 逐点取坐标 · Enter 预览 · Escape 退出',
-    onFinish: () => {
-      if (!canFinishCanvas(['outdoorSketch', 'outdoorForm'])) return
-      const minimum = outdoorSketch.kind === 'polyline' ? 2 : 3
-      if (outdoorSketch.points.length < minimum) { setMessage(`${minimum === 2 ? '道路和连接至少需要 2 个点' : '地形和区域至少需要 3 个顶点'}，当前 ${outdoorSketch.points.length} 点；请继续取点。`); return }
-      if (finishOutdoor) finishOutdoor()
-      else setMessage('室外设置或当前图层尚不可预览，请在地形面板检查参数与编辑锁。')
-    },
-    onCancel: () => setOutdoorSketch(null), onPoint: (point: PointMm) => setOutdoorSketch(current => current ? { ...current, points: current.purpose === 'connection' && current.points.length >= 2 ? [point] : [...current.points, point], cursor: null } : current),
-    onMove: (point: PointMm) => setOutdoorSketch(current => current ? { ...current, cursor: point } : current),
-    onClearCursor: () => setOutdoorSketch(current => current ? { ...current, cursor: null } : current),
-  } : buildingWorldTool)
+  const { canvasWorldTool, updateExtension, previewExtension, templateSketch, rotateTemplate,
+    finishSightSketch, finishScatterClearing, generationScopeTool, terrainGuideTool } = createCanvasWorldTools({
+    project, completeProject, audience, busy, editingBlocked, catalogDetailOpen, sidebar, detailMode, visualTab,
+    currentLayerId, scopedHiddenIds, canFinishCanvas, preview, previewBuilding, previewOutdoor, setMessage,
+    building: { sketch, extension, setSketch, finishBuilding, openingTool, setOpeningTool },
+    outdoor: { outdoorSketch, setOutdoorSketch, finishOutdoor, automaticRoad, roadSettings, roadStrokeSettings,
+      elevationSession, setElevationSession, elevationFresh, cancelElevation, sculptSession, setSculptSession, sculptFresh, cancelSculpt, finishSculpt,
+      scatterClearing, setScatterClearing },
+    generation: { generationSize, generationPick, terrainGuidePick, setGenerationPick, setGenerationBounds, setGenerationDialogOpen,
+      setTerrainGuidePick, setTerrainGuide, terrainEditScopeTool: terrainEditCanvas?.scopeTool },
+    template: { templatePlacement, setTemplatePlacement, cancelTemplatePlacement, previewSceneTemplate },
+    visual: { lightCanvasTool, sightSketch, setSightSketch, activeSight, setSightView, pipePortTool, setPipePortTool },
+  })
   const transitionReason = workspaceTransitionReason(transient())
   const exportBlockedReason = !completeProject ? '请先新建或打开工程，再导出地图或备份。'
     : busy || editingBlocked ? transitionReason ?? '当前操作尚未结束，请等待完成，或采用/取消候选后再导出。' : null
   const openLayers = () => openResources('scene')
   const changeSelectionView = (change: () => void) => { if (guard()) { change(); setMessage(null) } }
   const panelKey = `${completeProject?.document.sceneId ?? 'empty'}-${sessionGeneration}-${activeFloorId}`
-  const changeFloor = (floorId: string) => {
-    const scene = compositionWorkspace.getDocument()
-    if (!scene?.floors[floorId] || mapBasisFloors(scene).has(floorId) || floorId === activeFloorId || !guard()) return false
-    focusMapFloor(floorId)
-    setMessage(`当前楼层：${scene.floors[floorId].name}。编辑、预览和PNG使用此层。`)
-    return true
-  }
   const focusMapFloor = (floorId: string) => {
     const scene = compositionWorkspace.getDocument()!
     setFloorFocus(undefined); setChosenFloorId(floorId); setCurrentLayerId(Object.values(scene.userLayers).find(layer => layer.floorId === floorId)?.id ?? '')
     selectionSession.set([]); setInspectedLayerId(''); setSoloLayerId(null); setCurrentOnly(false); setMenu(null); clipboard.current = null
   }
-  const navigateEntrance = (floorId: string, positionMm: PointMm) => {
-    if (!completeProject || !guard()) return
-    if (floorId !== activeFloorId) changeFloor(floorId)
-    setFloorFocus({ floorId, sceneId: completeProject.document.sceneId, positionMm, sequence: performance.now() })
-    setMessage(`入口定位：${completeProject.document.floors[floorId].name} (${positionMm.x}, ${positionMm.y}) mm。`)
-  }
-  const changeMap = (commands: CompositionCommand[], selectFloor?: string, referenceFloor?: string) => {
-    if (!guard()) return
-    void action(async () => {
-      const checkpoint = compositionWorkspace.checkpoint()
-      await compositionWorkspace.execute(commands)
-      if (selectFloor) {
-        focusMapFloor(selectFloor)
-        setMapReturn([])
-        if (referenceFloor) setMapUnderlay({ sceneId: compositionWorkspace.getDocument()!.sceneId, floorId: selectFloor, referenceId: referenceFloor })
-      }
-      showEditResult(compositionWorkspace.checkpoint() !== checkpoint, '更新地图')
-    }, '地图修改未应用', '正在检查地图修改…')
-  }
-  const mapScene = completeProject?.document
-  const activeMapPick = mapPick?.checkpoint === compositionWorkspace.checkpoint() ? mapPick : null
-  const activeMapReturn = mapReturn.at(-1)
-  const mapUnderlayId = mapUnderlay?.sceneId === mapScene?.sceneId && mapUnderlay?.floorId === activeFloorId ? mapUnderlay?.referenceId : undefined
-  const mapEntries = mapScene?.mapLayout && audience === 'gm'
-    ? mapDepartures(mapScene, activeFloorId).filter(entry => !entry.anchor || !scopedHiddenIds.has(entry.anchor.id)) : []
-  const pendingMapEntries = mapScene && audience === 'gm' ? Object.values(mapScene.mapLayout?.instances ?? {}).flatMap(instance => {
-    const departure = instance.departure
-    if (departure?.floorId !== activeFloorId || departure.anchor && scopedHiddenIds.has(departure.anchor.id)) return []
-    const pointMm = mapEndpointPosition(mapScene, departure)
-    return pointMm ? [{ id: instance.id, name: instance.name, pointMm, anchor: departure.anchor, targetName: instance.name }] : []
-  }) : []
-  const openMapInstance = (id: string) => {
-    if (!guard()) return
-    void action(async () => {
-      const previous = compositionWorkspace.getDocument()!, previousInstance = previous.mapLayout?.instances?.[id]
-      if (!previousInstance) throw new Error('地点实例已不存在。')
-      if (!previousInstance.levels) await compositionWorkspace.execute([{ type: 'openMapInstance', id }])
-      const scene = compositionWorkspace.getDocument()!, instance = scene.mapLayout!.instances![id]
-      const floorId = instance.levels?.[instance.arrivalLevel]?.floorId
-      if (!floorId) throw new Error('没有可打开的抵达楼层。')
-      focusMapFloor(floorId)
-      const link = scene.mapLayout!.links[copiedMapId(id, 'entrance')]
-      if (link && link.from.floorId === activeFloorId) {
-        const point = mapEndpointPosition(previous, link.from)
-        if (point) setMapReturn(history => [...history.filter(step => step.sceneId === scene.sceneId).slice(-31), { sceneId: scene.sceneId, floorId: activeFloorId, point }])
-      }
-      if (link) setFloorFocus({ floorId, sceneId: scene.sceneId, positionMm: link.to.pointMm, sequence: performance.now() })
-      closeViewOptions()
-    }, '打开实例')
-  }
-  const assignMapBasis = (basisId: string, versionId: string, arrivalLevel: string, name: string) => {
-    if (!mapScene) return
-    const ids = selectionSession.getSnapshot()
-    const endpoint = mapEndpointAt(mapScene, activeFloorId, mapScene.floors[activeFloorId].boundsMm, ids)
-    if (!endpoint.anchor || ids.length !== 1) { setMessage('请在当前地图选中一艘船、一道门或一处梯口。'); return }
-    changeMap([{ type: 'assignMapBasis', id: newId(), name, basisId, versionId, arrivalLevel, departure: endpoint }])
-  }
-  const startMapLink = (intent: MapRouteIntent, from?: MapEndpoint) => {
-    if (!mapScene || activeFloorId === intent.targetFloorId || !mapScene.floors[intent.targetFloorId] || mapBasisFloors(mapScene).has(intent.targetFloorId) || !guard()) return
-    if (!from) {
-      const selected = selectionSession.getSnapshot()
-      if (selected.length === 1) {
-        const candidate = mapEndpointAt(mapScene, activeFloorId, mapScene.floors[activeFloorId].boundsMm, selected)
-        if (candidate.anchor) from = candidate
-      }
-    }
-    setMapPick({ kind: 'link', route: intent, checkpoint: compositionWorkspace.checkpoint(), fromFloorId: activeFloorId,
-      targetFloorId: intent.targetFloorId, ...(from ? { from } : {}) })
-    if (from) changeFloor(intent.targetFloorId)
-    closeViewOptions()
-    enterCanvas()
-  }
-  const startMapAlignment = (targetFloorId: string) => {
-    if (!guard()) return
-    setMapPick({ kind: 'align', checkpoint: compositionWorkspace.checkpoint(), fromFloorId: activeFloorId, targetFloorId })
-    closeViewOptions()
-    enterCanvas()
-  }
-  const cancelMapPick = () => {
-    setMapPick(null)
-    if (activeMapPick && activeMapPick.fromFloorId !== activeFloorId) changeFloor(activeMapPick.fromFloorId)
-  }
-  const chooseMapPoint = (point: PointMm) => {
-    if (!mapScene || !activeMapPick || !guard()) return
-    const hit = pointHitTest?.(mapScene, point, Math.min(400, mapGrid(mapScene, activeFloorId).sizeMm / 4), { ...selectionOptions, memberMode: true }) ?? []
-    const endpoint = mapEndpointAt(mapScene, activeFloorId, point, hit)
-    if (!activeMapPick.from) {
-      if (activeFloorId !== activeMapPick.fromFloorId) return
-      setMapPick({ ...activeMapPick, from: endpoint })
-      changeFloor(activeMapPick.targetFloorId)
-      return
-    }
-    if (activeFloorId !== activeMapPick.targetFloorId) return
-    setMapPick(null)
-    if (activeMapPick.kind === 'align') {
-      changeMap([{ type: 'alignMapLevels', moving: activeMapPick.from, fixed: endpoint }], activeMapPick.fromFloorId, activeMapPick.targetFloorId)
-    } else {
-      const { id, name, direction } = activeMapPick.route
-      changeMap([{ type: 'setMapLink', link: { id, name, from: activeMapPick.from, to: endpoint, direction } }])
-    }
-  }
-  const mapPickHint = activeMapPick?.kind === 'align'
-    ? activeMapPick.from ? '点选参考层的对应落点。' : '点选当前层要对齐的梯口或位置。'
-    : activeMapPick?.from ? '点选目标图的门、梯口或空地。' : '点选起点的门、梯口或空地。'
-  const mapWorldTool: CanvasWorldTool | null = activeMapPick && audience === 'gm' && !editDisabled && !canvasWorldTool ? {
-    kind: 'polyline', points: [], cursor: null, snapMm: 1,
-    label: mapPickHint,
-    onPoint: chooseMapPoint, onMove: () => {}, onCancel: cancelMapPick,
-  } : null
-  const mapCanvasTools: MapCanvasTools | undefined = mapScene?.mapMode === 'scene' && audience === 'gm' && renderProject === completeProject ? {
-    entries: [...mapEntries.map(entry => ({ id: entry.link.id, name: entry.link.name, pointMm: entry.pointMm, anchor: entry.anchor, targetName: mapScene.floors[entry.targetFloorId].name })), ...pendingMapEntries],
-    showEntries: showMapEntries,
-    underlayId: mapUnderlayId,
-    onDrop: (targetFloorId, point, hits) => startMapLink({ id: newId(), name: `通往${mapScene.floors[targetFloorId]?.name ?? '地图'}`.slice(0, 80), targetFloorId, direction: 'both' },
-      mapEndpointAt(mapScene, activeFloorId, point, hits)),
-    onFollow: id => {
-      if (pendingMapEntries.some(entry => entry.id === id)) { openMapInstance(id); return }
-      const entry = mapEntries.find(row => row.link.id === id)
-      if (!entry || !guard() || !changeFloor(entry.targetFloorId)) return
-      setMapReturn(history => [...history.filter(step => step.sceneId === mapScene.sceneId).slice(-31), { sceneId: mapScene.sceneId, floorId: activeFloorId, point: entry.pointMm }])
-      setFloorFocus({ floorId: entry.targetFloorId, sceneId: mapScene.sceneId, positionMm: entry.targetMm, sequence: performance.now() })
-    },
-    onExpand: side => changeMap([{ type: 'expandMap', floorId: activeFloorId, side }]),
-    onMoveUnderlay: (floorId, offsetMm) => changeMap([{ type: 'setMapLevelOffset', floorId, offsetMm }]),
-  } : undefined
+  const { changeFloor, navigateEntrance, mapWorldTool, mapCanvasTools, activeMapPick, mapPickHint, cancelMapPick, mapWorkshop } = createMapNavigation({
+    completeProject, renderProject, activeFloorId, audience, editDisabled, canvasWorldTool, pointHitTest, selectionOptions,
+    scopedHiddenIds, selectionSession, guard, action, focusMapFloor, setFloorFocus, closeViewOptions, enterCanvas, setMessage,
+    showEditResult, mapPick, setMapPick, mapReturn, setMapReturn, mapUnderlay, setMapUnderlay, showMapEntries, setShowMapEntries,
+  })
   const focusPartition = (id: string) => {
     if (!completeProject || scopedHiddenIds.has(id) || !guard()) return
     const region = completeProject.document.regions[id]
@@ -3053,83 +2620,67 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     !generationSummary.busy && (generationTab === 'interior' || generationTab === 'forest' || generationTab === 'volcano' || generationTab === 'mixed')
       ? generationTransitionReason(generationTab) : null
   const generationFormOpen = active && audience === 'gm' && generationDialogOpen
-  const generationSettingsDialog = <GenerationDialog open={generationFormOpen} title={generationTask.label} onClose={closeGenerationSettings}>
-      {generationFloor && generationSize && <GenerationSizeControls key={`${activeFloorId}-${generationTab}`} task={generationTab}
-        floorName={generationFloor.name} floorBounds={generationFloor.boundsMm} bounds={generationSize}
-        disabled={busy || generationSummary.busy || terrainBusy} pickDisabled={editingBlocked || busy}
-        onPick={() => {
-          if (!guard()) return
-          setGenerationPick({}); setGenerationDialogOpen(false); enterCanvas()
-        }}
-        onChange={bounds => {
-          if (generationPreview && 'profile' in generationPreview) {
-            const choice = domainOperations.active()?.domain
-            if (choice && choice !== 'local') cancelDomain(choice, false)
-          }
-          if (terrainPreview) cancelTerrain()
-          setGenerationBounds(bounds)
-        }}/>}
-      {generationSettingsBlockReason && <p className="terrain-generation-notice" role="status">{generationSettingsBlockReason}</p>}
-      {!generationSize && generationTab !== 'regional' && <p className="asset-muted">将生成并打开一个独立场景。</p>}
-      {generationTab === 'regional' && <p className="asset-muted">区域地图用于规划地点和旅程。新建时会打开独立的区域工程。</p>}
-      {transitionReason && !hasCandidate && !generationSummary.busy && !terrainBusy && <p className="asset-form-error" role="status">{transitionReason}</p>}
-    <div className="workspace-task-section" hidden={generationTab !== 'interior'}><DeferredPanel open={generationFormOpen && generationTab === 'interior'} name="室内生成"><InteriorGenerationPanel canvasSize={generationSize} key={`interior-${interiorReset}`} busy={interiorBusy || busy} disabled={audience !== 'gm' || aiCritical || !!generationTransitionReason('interior')} dirty={interiorDraft} error={interiorError} candidate={interiorPreview} onChange={changeInterior} onGenerate={generateInterior} onAdopt={adoptInterior} onCancel={() => cancelInterior()}/></DeferredPanel></div>
-    <div className="workspace-task-section" hidden={generationTab !== 'forest'}><DeferredPanel open={generationFormOpen && generationTab === 'forest'} name="森林生成"><ForestGenerationPanel canvasSize={generationSize} key={`forest-${forestReset}`} busy={forestBusy || busy} disabled={audience !== 'gm' || aiCritical || !!generationTransitionReason('forest')} dirty={forestDraft} error={forestError} candidate={forestPreview} onChange={changeForest} onGenerate={generateForest} onAdopt={adoptForest} onCancel={() => cancelForest()}/></DeferredPanel></div>
-    <div className="workspace-task-section" hidden={generationTab !== 'volcano'}><DeferredPanel open={generationFormOpen && generationTab === 'volcano'} name="火山生成"><VolcanoGenerationPanel canvasSize={generationSize} key={`volcano-${volcanoReset}`} busy={mixedBusy || volcanoBusy || busy} disabled={audience !== 'gm' || aiCritical || !!generationTransitionReason('volcano')} dirty={volcanoDraft} error={volcanoError} candidate={volcanoPreview} onChange={changeVolcano} onGenerate={generateVolcano} onAdopt={adoptVolcano} onCancel={() => cancelVolcano()}/></DeferredPanel></div>
-    <div className="workspace-task-section" hidden={generationTab !== 'mixed'}><DeferredPanel open={generationFormOpen && generationTab === 'mixed'} name="林中建筑生成"><MixedGenerationPanel canvasSize={generationSize} key={`mixed-${mixedReset}`} busy={mixedBusy || busy} disabled={audience !== 'gm' || aiCritical || !!generationTransitionReason('mixed')} dirty={mixedDraft} error={mixedError} candidate={mixedPreview} aiConnection={parameterAiConnection} onRunForestLoop={runForestCandidateLoop} onChange={changeMixed} onGenerate={generateMixed} onAdopt={adoptMixed} onCancel={() => cancelMixed(true, true)}/></DeferredPanel></div>
-    <div className="workspace-task-section" hidden={generationTab !== 'natural'}>
-      <DeferredPanel open={generationFormOpen && generationTab === 'natural'} name="自然地形生成">
-        <TerrainGenerationPanel canvasSize={generationSize} guide={guideInScope} busy={terrainBusy || busy || aiCritical} error={terrainError}
-          onDrawGuide={generationSize && (baseMapSettings.preset ?? 'default') === 'default' ? mode => {
-            if (!guard()) return
-            setTerrainGuidePick({ mode, points: [], cursor: null })
-            beginCanvasDrawing()
-          } : undefined}
-          onClearGuide={kind => {
-            cancelTerrain()
-            setTerrainGuide(guide => {
-              if (!guide) return undefined
-              const kept = { ...guide }
-              delete kept[kind]
-              return Object.keys(kept).length ? kept : undefined
-            })
-          }}
-          disabled={!terrainPreview && !terrainBusy && !!workspaceTransitionReason(transient())} disabledReason={workspaceTransitionReason(transient()) ?? undefined}
-          candidate={terrainPreview && !terrainPreview.composition ? {
-            id: terrainPreview.project.document.sceneId, name: terrainPreview.project.document.title, ...terrainPreview.input,
-            ocean: !!terrainPreview.ocean, oceanReport: terrainPreview.ocean,
-            ...('edgeFinish' in terrainPreview.input ? { edgeFinish: terrainPreview.input.edgeFinish } : {}),
-            terrainCount: Object.keys(terrainPreview.project.document.terrainAreas).length,
-            propCount: Object.keys(terrainPreview.project.document.props).length,
-            connectionCount: Object.keys(terrainPreview.project.document.terrainConnections).length,
-            budgetProfile: terrainPreview.baseMap?.budgetProfile,
-            cost: { ...terrainPreview.cost, items: Object.entries(terrainPreview.cost.items).filter(([, value]) => value > 0).map(([label, value]) => ({ label, value })) },
-            checks: [
-              isCoastalAscentVersion(terrainPreview.input.algorithmVersion)
-                ? { label: '山脚到峰顶的完整通路', status: 'passed', detail: '已检查两段石阶、落脚处和贯通的 1.1 米净宽。' }
-                : terrainPreview.input.algorithmVersion === INLAND_TERRAIN_VERSION
-                  ? { label: '活动空地与地形承托', status: 'passed', detail: '已检查完整地形和活动范围内的实际承托。' }
-                  : { label: '活动空地与合法登高连接', status: 'passed', detail: '登高连接净宽 1.5 米；完整支撑与几何已检查。' },
-              ...(terrainPreview.result.route ? [{ label: '指定路线与完整转角净宽', status: 'passed' as const, detail: `净宽 ${terrainPreview.result.route.widthMm / 1000} 米；${terrainPreview.result.route.pointsMm.length - 1} 段道路已检查。` }] : []),
-            ],
-          } : null} onGenerate={generateTerrain} onAdopt={adoptTerrain} onCancel={cancelTerrain} onExport={exportTerrain}/>
-      </DeferredPanel>
-    </div>
-    <div className="workspace-task-section" hidden={generationTab !== 'composition'}><DeferredPanel open={generationFormOpen && generationTab === 'composition'} name="多域地形生成"><TerrainCompositionPanel canvasSize={generationSize} busy={terrainBusy || busy || aiCritical} error={terrainError} disabled={!terrainPreview?.composition && !terrainBusy && !!workspaceTransitionReason(transient())} disabledReason={workspaceTransitionReason(transient())} candidate={terrainPreview?.composition?terrainPreview:null} onGenerate={generateComposition} onAdopt={adoptTerrain} onCancel={cancelTerrain} onExport={exportTerrain}/></DeferredPanel></div>
-    <div className="workspace-task-section" hidden={generationTab !== 'regional'}><DeferredPanel open={generationFormOpen && generationTab === 'regional'} name="区域地图">{audience === 'gm' && <RegionalPanel key={panelKey + '-regional-' + regionalReset} document={completeProject?.document ?? null} busy={regionalBusy || busy} disabled={!!workspaceTransitionReason({ ...transient(), terrainPreview: domainOperations.summary().blocking || terrainBlocking(), busy: busy || domainOperations.summary().busy || terrainOperations.summary().busy || catalogBusy || aiCritical })} error={regionalError} candidate={regionalPreview} sourceComparison={regionalComparison} onPreviewCreate={input => previewRegional('create', input)} onPreviewEdit={input => previewRegional('edit', input)} onPreviewDrillDown={input => previewRegional('drillDown', input)} onCompareSource={compareRegional} onAdopt={adoptRegional} onCancel={cancelRegional} onDraftChange={setRegionalDraft}/>}</DeferredPanel></div>
-    <div className="workspace-task-section" hidden={generationTab !== 'exploration'}>
-      <DeferredPanel open={generationFormOpen && generationTab === 'exploration'} name="探索场景生成">
-        <ExplorationGenerationPanel active={generationFormOpen && generationTab === 'exploration'} disabled={toolDisabled([])}
-          onAdopt={project => { if (prepare(async () => project, '探索场景')) setGenerationDialogOpen(false) }}/>
-      </DeferredPanel>
-    </div>
-    <div className="workspace-task-section" hidden={generationTab !== 'reference'}>
-      <DeferredPanel open={generationFormOpen && generationTab === 'reference'} name="参考图地形">
-        <ReferenceMapPanel active={generationFormOpen && generationTab === 'reference'} disabled={toolDisabled([])}
-          onAdopt={project => { if (prepare(async () => project, '参考图地形')) setGenerationDialogOpen(false) }}/>
-      </DeferredPanel>
-    </div>
-    </GenerationDialog>
+  const generationSettingsDialog = <WorkbenchGenerationDialog open={generationFormOpen} task={generationTab}
+    title={generationTask.label} onClose={closeGenerationSettings} hasCanvasSize={!!generationSize}
+    sizeControls={generationFloor && generationSize ? {
+      floorId: activeFloorId, floorName: generationFloor.name, floorBounds: generationFloor.boundsMm, bounds: generationSize,
+      disabled: busy || generationSummary.busy || terrainBusy, pickDisabled: editingBlocked || busy,
+      onPick: () => { if (guard()) { setGenerationPick({}); setGenerationDialogOpen(false); enterCanvas() } },
+      onChange: bounds => {
+        if (generationPreview && 'profile' in generationPreview) {
+          const choice = domainOperations.active()?.domain
+          if (choice && choice !== 'local') cancelDomain(choice, false)
+        }
+        if (terrainPreview) cancelTerrain()
+        setGenerationBounds(bounds)
+      },
+    } : null}
+    blockReason={generationSettingsBlockReason}
+    transitionMessage={transitionReason && !hasCandidate && !generationSummary.busy && !terrainBusy ? transitionReason : null}
+    resetKeys={{ interior: interiorReset, forest: forestReset, volcano: volcanoReset, mixed: mixedReset }}
+    interior={{ canvasSize: generationSize, busy: interiorBusy || busy, disabled: audience !== 'gm' || aiCritical || !!generationTransitionReason('interior'),
+      dirty: interiorDraft, error: interiorError, candidate: interiorPreview, onChange: changeInterior, onGenerate: generateInterior, onAdopt: adoptInterior, onCancel: () => cancelInterior() }}
+    forest={{ canvasSize: generationSize, busy: forestBusy || busy, disabled: audience !== 'gm' || aiCritical || !!generationTransitionReason('forest'),
+      dirty: forestDraft, error: forestError, candidate: forestPreview, onChange: changeForest, onGenerate: generateForest, onAdopt: adoptForest, onCancel: () => cancelForest() }}
+    volcano={{ canvasSize: generationSize, busy: mixedBusy || volcanoBusy || busy, disabled: audience !== 'gm' || aiCritical || !!generationTransitionReason('volcano'),
+      dirty: volcanoDraft, error: volcanoError, candidate: volcanoPreview, onChange: changeVolcano, onGenerate: generateVolcano, onAdopt: adoptVolcano, onCancel: () => cancelVolcano() }}
+    mixed={{ canvasSize: generationSize, busy: mixedBusy || busy, disabled: audience !== 'gm' || aiCritical || !!generationTransitionReason('mixed'),
+      dirty: mixedDraft, error: mixedError, candidate: mixedPreview, aiConnection: parameterAiConnection, onRunForestLoop: runForestCandidateLoop,
+      onChange: changeMixed, onGenerate: generateMixed, onAdopt: adoptMixed, onCancel: () => cancelMixed(true, true) }}
+    natural={{
+      canvasSize: generationSize, guide: guideInScope, busy: terrainBusy || busy || aiCritical, error: terrainError,
+      onDrawGuide: generationSize && (baseMapSettings.preset ?? 'default') === 'default' ? mode => {
+        if (!guard()) return
+        setTerrainGuidePick({ mode, points: [], cursor: null })
+        beginCanvasDrawing()
+      } : undefined,
+      onClearGuide: kind => {
+        cancelTerrain()
+        setTerrainGuide(guide => {
+          if (!guide) return undefined
+          const kept = { ...guide }
+          delete kept[kind]
+          return Object.keys(kept).length ? kept : undefined
+        })
+      },
+      disabled: !terrainPreview && !terrainBusy && !!workspaceTransitionReason(transient()), disabledReason: workspaceTransitionReason(transient()) ?? undefined,
+      candidate: terrainCandidateSummary(terrainPreview), onGenerate: generateTerrain, onAdopt: adoptTerrain, onCancel: cancelTerrain, onExport: exportTerrain,
+    }}
+    composition={{ canvasSize: generationSize, busy: terrainBusy || busy || aiCritical, error: terrainError,
+      disabled: !terrainPreview?.composition && !terrainBusy && !!workspaceTransitionReason(transient()), disabledReason: workspaceTransitionReason(transient()),
+      candidate: terrainPreview?.composition ? terrainPreview : null, onGenerate: generateComposition, onAdopt: adoptTerrain, onCancel: cancelTerrain, onExport: exportTerrain }}
+    regionalKey={panelKey + '-regional-' + regionalReset}
+    regional={audience === 'gm' ? {
+      document: completeProject?.document ?? null, busy: regionalBusy || busy,
+      disabled: !!workspaceTransitionReason({ ...transient(), terrainPreview: domainOperations.summary().blocking || terrainBlocking(), busy: busy || domainOperations.summary().busy || terrainOperations.summary().busy || catalogBusy || aiCritical }),
+      error: regionalError, candidate: regionalPreview, sourceComparison: regionalComparison,
+      onPreviewCreate: input => previewRegional('create', input), onPreviewEdit: input => previewRegional('edit', input),
+      onPreviewDrillDown: input => previewRegional('drillDown', input), onCompareSource: compareRegional,
+      onAdopt: adoptRegional, onCancel: cancelRegional, onDraftChange: setRegionalDraft,
+    } : null}
+    independentGenerationDisabled={toolDisabled([])}
+    onAdoptExploration={project => { if (prepare(async () => project, '探索场景')) setGenerationDialogOpen(false) }}
+    onAdoptReference={project => { if (prepare(async () => project, '参考图地形')) setGenerationDialogOpen(false) }}/>
   const resourcePanels = <div className="layer-library-stack history-library-stack">
           {hasCandidate && (sidebar === 'building' || sidebar === 'outdoor' || sidebar === 'library') && <p className="workspace-tool-status" role="status">
             正在查看预览。采用或放弃后即可使用编辑工具。
@@ -3314,22 +2865,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
       <button className="secondary" onClick={startTerrainTool}><Mountain size={15}/>画地形</button>
     </div>
   const candidateInspector = canInspectPreview && visibleCompleteProject &&
-    <SelectionSubscriber session={candidateSelection}>{ids => {
-      const scene = visibleCompleteProject.document, name = createEntityLabeler(scene)
-      const selected = ids.length === 1 ? ids[0] : null
-      return <aside className="asset-inspector" aria-label="候选对象详情">
-        <p className="asset-muted">{ids.length ? '正在查看预览对象。采用后可继续编辑。' : '点选预览里的对象查看属性。'}</p>
-        {ids.length > 1 && <ul>{ids.slice(0, 30).map(id => <li key={id}>{name(id)}</li>)}</ul>}
-        {selected && <dl className="asset-facts">
-          <dt>对象</dt><dd>{name(selected)}</dd>
-          <dt>楼层</dt><dd>{visibleFloor?.name}</dd>
-          {scene.rooms[selected] && <><dt>用途</dt><dd>{scene.rooms[selected].purpose}</dd></>}
-          {scene.props[selected] && <><dt>位置</dt><dd>{scene.props[selected].positionMm.x / 1000}, {scene.props[selected].positionMm.y / 1000} m</dd></>}
-          {scene.terrainAreas[selected] && <><dt>高程</dt><dd>{scene.terrainAreas[selected].groundElevationMm / 1000} m</dd></>}
-          {scene.paths[selected] && <><dt>宽度</dt><dd>{scene.paths[selected].widthMm / 1000} m</dd></>}
-        </dl>}
-      </aside>
-    }}</SelectionSubscriber>
+    <CandidateSelectionInspector scene={visibleCompleteProject.document} floorName={visibleFloor?.name} session={candidateSelection}/>
   const inspectorPanel = <SelectionSubscriber session={selectionSession}>{ids => {
     const selectedIds = ids, selected = ids.length === 1 ? ids[0] : null
     if (extension && completeProject && audience === 'gm') return <aside className="asset-inspector">
@@ -3399,67 +2935,23 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
         <details className="workspace-advanced" open={prefabToolsOpen} onToggle={event => setPrefabToolsOpen(event.currentTarget.open)}><summary>组合与重复布置</summary>{prefabTools}</details>
       </>}
     </aside> }}</SelectionSubscriber>
-  const reviewPanel = <>{(structureRestore || restore) && <Suspense fallback={<p role="status">正在打开历史恢复审查…</p>}>{structureRestore && <StructureRestoreChangesPanel preview={structureRestore} current={completeProject!}/>} {restore && <RestoreChangesPanel preview={restore} current={completeProject!}/>}</Suspense>}
-          {terrainLocalPreview && <div className="asset-structure-preview" role="status" aria-label="局部地形联动候选">
-            <div><strong>局部地形联动候选 · 主工程尚未改变</strong><span>影响 {terrainLocalPreview.result.changedIds.length} 项；范围外内容已保留。</span></div>
-            <button className="primary" disabled={busy} onClick={() => void adoptTerrainLocal()}>保护并采用</button>
-            <button className="secondary" disabled={busy} onClick={cancelTerrainLocal}>取消局部地形预览</button>
-          </div>}
-          {terrainPreview && <div className="asset-structure-preview" role="status"><div><strong>自然地形候选 · 主工程尚未改变</strong><span>请审阅下方方案，再采用或取消。</span>{terrainPreview.baseMap && <><span>{terrainPreview.baseMap.source === 'server' ? '服务端' : '本机'}程序生成。{Object.keys(terrainPreview.project.document.surfaceRules).length > 0 ? '此规则候选当前仅可直接采用，之后可手工编辑。' : terrainPreview.continuationSource ? '可直接采用底图，或在此底图上继续 AI 修改。' : '可直接采用合法底图。'}</span><details><summary>技术详情 · 本次生成</summary><span aria-label="程序底图本次预算">{terrainPreview.baseMap.source === 'server' ? '服务端' : '本机'}程序生成 · {terrainPreview.baseMap.version === 3 && terrainPreview.baseMap.budgetProfile ? `编辑目标 ${terrainPreview.baseMap.initialOperationCost}/${terrainPreview.baseMap.operationLimit} · ${terrainPreview.baseMap.budgetProfile.profileId} 档；轮廓点 ${terrainPreview.baseMap.budgetUsage?.geometryPoints ?? 0}/${terrainPreview.baseMap.budgetProfile.limits.geometryPoints}，计算采样 ${terrainPreview.baseMap.budgetUsage?.fieldEvaluations ?? 0}/${terrainPreview.baseMap.budgetProfile.limits.fieldEvaluations}。` : terrainPreview.baseMap.version === 2 ? baseMapGenerationBudget && 'complexityCost' in baseMapGenerationBudget ? `生成目标 ${baseMapGenerationBudget.semanticCost}/${CONTINUATION_POLICY.generationTargets}，余 ${CONTINUATION_POLICY.generationTargets - baseMapGenerationBudget.semanticCost}；展开复杂度 ${baseMapGenerationBudget.complexityCost}/256。` : `生成目标凭证不可用；已验证展开复杂度 ${terrainPreview.baseMap.initialOperationCost}/256。` : `本次编辑量 ${terrainPreview.baseMap.initialOperationCost}/256，余 ${terrainPreview.baseMap.remainingOperationCost}。`}生成额度独立记录。</span></details></>}{terrainPreview.continuationError && <span role="alert">此底图仍可独立采用；AI 接续不可用：{terrainPreview.continuationError}</span>}</div>{baseMapPreview && Object.keys(baseMapPreview.project.document.surfaceRules).length === 0 && <button className="primary" disabled={busy || terrainBusy || aiCritical} onClick={() => { if (canPrepareAuthoring()) { setSidebar('ai'); revealPanel('resources') } }}>继续用 AI 修改底图</button>}</div>}{structure && <section className="asset-structure-preview workspace-candidate-review" aria-label="候选审阅">
-            <div className="workspace-candidate-body">
-              <strong className="workspace-candidate-title">{structure.description} · 候选预览</strong>
-              <p className="workspace-confirm-help">{structure.libraryPublication ? '发布后，固定新版会出现在「我的素材」。旧实例可按需同步。' : '确认下方改动后点击应用（随时可 Ctrl+Z 撤销）。'}</p>
-              {!!structure.prefabRevisionNotes?.length && <ul aria-label="模块版本改动">{structure.prefabRevisionNotes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
-              {structure.privacyReview && <>
-                <Suspense fallback={<p role="status">正在打开秘密设置预览…</p>}>
-                  <PrivacyMaskReviewControls key={structure.privacyIteration ?? 0} scene={structure.document} floorId={structure.privacyReview.floorId}
-                    commands={structure.commands as SceneCommand[]} disabled={busy}
-                    onDraftChange={dirty => setStructure(current => current?.prepared === structure.prepared ? { ...current, privacyAdjusting: dirty, publicPrivacyConfirmed: undefined } : current)}
-                    onRecheck={(commands, onFailure) => recheckPrivacy(structure, commands, onFailure)}/>
-                  <PrivacyComparisonPreview project={structure.prepared.project} floorId={structure.privacyReview.floorId}
-                    publicImpacts={structure.privacyReview.publicImpacts}
-                    onReadyChange={ready => setStructure(current => current?.prepared === structure.prepared && current.privacyReady !== ready ? { ...current, privacyReady: ready } : current)}/>
-                  {structure.privacyReview.coverageIssues.length > 0 && <details><summary>查看本次补齐的具体范围</summary><PrivacyCoverageNotice scene={structure.document} issues={structure.privacyReview.coverageIssues} repaired/></details>}
-                </Suspense>
-              </>}
-              <Suspense fallback={<p role="status">正在打开候选详情…</p>}>
-                {structure.furnishing && <RoomFurnishingReview review={structure.furnishing}/>}
-                {!!structure.inlayReview?.length && <TerrainInlayReviewPanel scene={structure.prepared.document} rows={structure.inlayReview}/>}
-                {!!structure.assetQuality?.length && <AssetQualityReview resources={structure.prepared.project.resources} assessments={structure.assetQuality} acknowledgedKeys={structure.qualityAcknowledgments ?? []} disabled={busy} onAcknowledgedKeysChange={keys => setStructure(current => current?.prepared === structure.prepared ? { ...current, qualityAcknowledgments: keys } : current)}/>}
-              </Suspense>
-              {CandidateDetails ? <CandidateDetails current={completeProject!} candidate={structure.prepared.project} commands={structure.commands} budgetUsage={structure.prepared.budgetUsage} budgetProfile={structure.prepared.budgetProfile} aggregateBoundaryImpact={structure.prepared.aggregateBoundaryImpact}/>
-                : candidateDetails && 'error' in candidateDetails ? <p role="alert">{candidateDetails.error}</p> : <p role="status">正在加载实际改动…</p>}
-              {structure.layerIds && <span>{structure.layerIds.map(id => completeProject?.document.userLayers[id]?.name ?? id).join(' · ')}</span>}
-              {!!structure.scopeIds?.length && <><AffectedObjectNames before={completeProject!.document} after={structure.document} ids={structure.scopeIds}/>
-                <details className="layer-preview-scope"><summary>查看涉及对象</summary><textarea readOnly aria-label="涉及对象编号" rows={4} value={structure.scopeIds.join('\n')}/></details>
-              </>}
-              {structure.fillCopy && <div className="fill-copy-summary" aria-label="填充复制参数"><strong>填充复制 · {structure.fillCopy.report.sourceKind === 'prefab' ? '组合' : '独立物件'} · 新增 {structure.fillCopy.report.count} 份 · 独立编辑对象 {structure.fillCopy.cost.total}/{structure.fillCopy.cost.limit}</strong>
-              <p>每份偏移 {formatDistanceMm(structure.fillCopy.report.stepMm.x, structure.document.units.display)}, {formatDistanceMm(structure.fillCopy.report.stepMm.y, structure.document.units.display)}；方向 {Math.round(Math.atan2(structure.fillCopy.report.stepMm.y, structure.fillCopy.report.stepMm.x) * 180 / Math.PI)}°；首件 ({formatDistanceMm(structure.fillCopy.report.positions[0]!.x, structure.document.units.display)}, {formatDistanceMm(structure.fillCopy.report.positions[0]!.y, structure.document.units.display)}) · 末件 ({formatDistanceMm(structure.fillCopy.report.positions.at(-1)!.x, structure.document.units.display)}, {formatDistanceMm(structure.fillCopy.report.positions.at(-1)!.y, structure.document.units.display)})；支撑/锁依赖 {structure.fillCopy.report.dependencyIds.length} 项 · 重叠 {structure.fillCopy.report.overlaps.length} 处。</p>
-            </div>}
-            </div>
-            <div className="workspace-candidate-actions">
-              {structure.privacyReview && structure.privacyReview.publicImpacts.length > 0 && <label className="building-check"><input type="checkbox" aria-label="确认遮罩对公开内容的影响" checked={structure.publicPrivacyConfirmed ?? false} disabled={!structure.privacyReady || busy} onChange={event => setStructure(current => current?.prepared === structure.prepared ? { ...current, publicPrivacyConfirmed: event.target.checked } : current)}/>已检查玩家图，接受这些公开内容受到的遮挡</label>}
-              <div className="workspace-candidate-buttons">
-                {structure.privacyReview && <button className="secondary" disabled={busy} onClick={() => cancelStructurePreview(true)}>返回调整秘密设置</button>}
-                {structure.furnishing && <button className="secondary" disabled={busy} onClick={() => { cancelStructurePreview(); openFurnishing() }}>返回调整布置</button>}
-                <button className="secondary" disabled={busy} onClick={() => cancelStructurePreview(false)}>{structure.libraryPublication ? '取消发布模块'
-                  : structure.kind === 'image-enhancement' ? '取消图像预览' : structure.fillCopy ? '取消填充复制预览'
-                    : structure.afterUse ? '取消素材添加' : structure.assetBatch ? '取消素材导入预览'
-                      : structure.kind === 'batch' ? '取消批量预览' : structure.kind === 'outdoor' ? '取消室外预览'
-                        : structure.kind === 'building' ? '取消结构预览' : '取消预览'}</button>
-                <button className="primary" disabled={busy || !!structure.privacyReview && (!structure.privacyReady || structure.privacyAdjusting || structure.privacyReview.publicImpacts.length > 0 && !structure.publicPrivacyConfirmed)
-                  || !assetQualityAcknowledgmentsComplete(structure.assetQuality ?? [], structure.qualityAcknowledgments)} onClick={adoptStructurePreview}>
-                  {structure.libraryPublication ? '发布到我的素材' : structure.kind === 'image-enhancement' ? '采用图像候选' : structure.fillCopy ? '采用填充复制'
-                    : structure.afterUse ? structure.afterUse.selector.kind === 'material' ? '添加并应用材质' : '添加并继续放置'
-                      : structure.assetBatch ? '采用所选素材' : structure.kind === 'batch' ? '应用批量修改' : '应用修改'}
-                </button>
-              </div>
-            </div>
-          </section>}
-          {restore && <div className="asset-structure-preview history-restore-banner" role="status" aria-label="局部恢复候选"><div><strong>{restore.snapshot.name} · 局部恢复预览</strong><span>{restore.plan.request.ids.length} 件请求 · {restore.plan.changes.length} 件变化 · 当前 r{restore.currentRevision}</span><label className="building-check"><input type="checkbox" aria-label="确认恢复完整影响范围" checked={restoreConfirmed} onChange={event => setRestoreConfirmed(event.target.checked)}/>确认下方列出的全部依赖与跨层变化</label></div><button className="secondary" disabled={busy} onClick={() => { compositionWorkspace.cancelRestore(restore); setRestore(null); setMessage('已取消局部恢复预览，工程未修改。') }}>取消局部恢复</button><button className="primary" disabled={busy || !restore.plan.changed || !restoreConfirmed} onClick={() => void action(async () => { try { await compositionWorkspace.applyRestore(restore); setSelected(null); setMessage(`已保护恢复前工程并恢复「${restore.snapshot.name}」的所选内容，可撤销；保存状态见右上角。`) } finally { setRestore(null); setHistoryRefresh(value => value + 1) } }, '采用局部恢复')}>保护当前并采用</button></div>}
-          {structureRestore && <div className="asset-structure-preview history-restore-banner" role="status" aria-label="结构恢复候选"><div><strong>{structureRestore.snapshot.name} · 结构恢复预览</strong><span>{structureRestore.plan.request.ids.length} 项请求 · {structureRestore.plan.changes.length} 项变化 · 当前 r{structureRestore.currentRevision}</span></div><button className="secondary" disabled={busy} onClick={() => { compositionWorkspace.cancelStructureRestore(structureRestore); setStructureRestore(null); showTransientMessage('已取消结构恢复。') }}>取消结构恢复</button><button className="primary" disabled={busy || !structureRestore.plan.changed} onClick={() => void action(async () => { try { await compositionWorkspace.applyStructureRestore(structureRestore); setSelected(null); showTransientMessage('已恢复所选结构（Ctrl+Z 可撤销）') } finally { setStructureRestore(null); setHistoryRefresh(value => value + 1) } }, '采用结构恢复')}>保护当前并采用结构恢复</button></div>}
-
-</>
+  const reviewPanel = <WorkbenchReviewPanels completeProject={completeProject} structure={structure} busy={busy}
+    CandidateDetails={CandidateDetails} candidateDetails={candidateDetails} setStructure={setStructure} recheckPrivacy={recheckPrivacy}
+    openFurnishing={openFurnishing} cancelStructurePreview={cancelStructurePreview} adoptStructurePreview={adoptStructurePreview}
+    terrainLocalPreview={terrainLocalPreview} adoptTerrainLocal={adoptTerrainLocal} cancelTerrainLocal={cancelTerrainLocal}
+    terrainPreview={terrainPreview} baseMapPreview={baseMapPreview} terrainBusy={terrainBusy} aiCritical={aiCritical}
+    onContinue={() => { if (canPrepareAuthoring()) { setAiPanelOpened(true); setSidebar('ai'); revealPanel('resources') } }}
+    restore={restore} structureRestore={structureRestore} restoreConfirmed={restoreConfirmed} setRestoreConfirmed={setRestoreConfirmed}
+    onCancelRestore={restore => { compositionWorkspace.cancelRestore(restore); setRestore(null); setMessage('已取消局部恢复预览，工程未修改。') }}
+    onAdoptRestore={restore => void action(async () => {
+      try { await compositionWorkspace.applyRestore(restore); setSelected(null); setMessage(`已保护恢复前工程并恢复「${restore.snapshot.name}」的所选内容，可撤销；保存状态见右上角。`) }
+      finally { setRestore(null); setHistoryRefresh(value => value + 1) }
+    }, '采用局部恢复')}
+    onCancelStructureRestore={structureRestore => { compositionWorkspace.cancelStructureRestore(structureRestore); setStructureRestore(null); showTransientMessage('已取消结构恢复。') }}
+    onAdoptStructureRestore={structureRestore => void action(async () => {
+      try { await compositionWorkspace.applyStructureRestore(structureRestore); setSelected(null); showTransientMessage('已恢复所选结构（Ctrl+Z 可撤销）') }
+      finally { setStructureRestore(null); setHistoryRefresh(value => value + 1) }
+    }, '采用结构恢复')}/>
   const canvasPreviewActions = placedPreview ? terrainPreview ? { adopt: adoptTerrain, discard: cancelTerrain, task: terrainPreview.composition ? 'composition' as const : 'natural' as const }
     : interiorPreview ? { adopt: adoptInterior, discard: cancelInterior, task: 'interior' as const }
     : forestPreview ? { adopt: adoptForest, discard: cancelForest, task: 'forest' as const }
@@ -3476,139 +2968,41 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
     partitionOutline && { label: '分区', exit: '退出分区迷雾预览', run: () => setPartitionView(undefined) },
   ].filter(mode => !!mode)
   const canvasPanel = <main className="asset-center">
-          {activeMapPick && audience === 'gm' && <div className="workspace-canvas-hint" role="status">
-            <span>{mapPickHint}</span>
-            <button type="button" className="secondary" onClick={cancelMapPick}>{activeMapPick.kind === 'align' ? '取消对齐' : '取消连接'}</button>
-          </div>}
-          {preparingTask && <div className="workspace-generation-bar" role="group" aria-label="画布生成进度">
-            <span role="status" aria-label={`${preparingTask.label}候选状态`}>正在准备{preparingTask.label}…</span>
-            <button className="secondary" type="button" onClick={() => {
+          <CanvasToolHints audience={audience} busy={busy} editingBlocked={editingBlocked}
+            activeMapPick={activeMapPick} mapPickHint={mapPickHint} cancelMapPick={cancelMapPick}
+            preparingTask={preparingTask} onCancelPreparingGeneration={() => {
               if (preparingDomain) cancelDomain(preparingDomain, false, preparingDomain === 'mixed')
               setGenerationDialogOpen(false)
-            }}>取消{preparingTask.label}预览</button>
-          </div>}
-          {canvasPreviewActions && <div className="workspace-generation-bar" role="group" aria-label="当前画布生成预览">
-            <span role="status">生成预览。可点选对象查看，加入后可编辑。</span>
-            <button className="secondary" type="button" onClick={() => inspect('review')}>候选详情</button>
-            <button className="secondary" type="button" disabled={busy} onClick={() => { canvasPreviewActions.discard(false); chooseGeneration(canvasPreviewActions.task) }}>调整参数</button>
-            <button className="secondary" type="button" disabled={busy} onClick={() => { canvasPreviewActions.discard(); setDetailMode('selection') }}>放弃生成</button>
-            <button className="primary" type="button" disabled={busy} onClick={() => void canvasPreviewActions.adopt()}>加入当前画布</button>
-          </div>}
-          {generationPick && <div className="workspace-generation-bar">
-            <span role="status">{generationPick.first ? '再点一下范围的对角。' : '点选生成范围的第一个角，再点对角。'}</span>
-            <button type="button" className="secondary" onClick={generationScopeTool?.onCancel}>返回生成设置</button>
-          </div>}
-          {terrainGuideTool && terrainGuidePick && <div className="workspace-generation-bar">
-            <span role="status">{terrainGuideTool.label}</span>
-            {terrainGuideTool.onFinish && <button type="button" className="primary" disabled={terrainGuidePick.points.length < 2} onClick={terrainGuideTool.onFinish}>使用河道走向</button>}
-            <button type="button" className="secondary" onClick={terrainGuideTool.onCancel}>返回生成设置</button>
-          </div>}
-          {completeProject && audience === 'gm' && <LayerSelectionNotice scene={completeProject.document} currentLayerId={currentLayerId} hiddenLayerIds={hiddenLayerIds} soloLayerId={soloLayerId} currentOnly={currentOnly} disabled={editDisabled}
-            onOpenLayers={openLayers} onShow={id => changeSelectionView(() => setHiddenLayerIds(current => { const next = new Set(current); next.delete(id); return next }))} onExitSolo={() => changeSelectionView(() => setSoloLayerId(null))} onAllLayers={() => changeSelectionView(() => setCurrentOnly(false))}/>}
-          {extension && <div className="workspace-canvas-hint" role="status" aria-label="扩建房间提示">
-            <span>{extension.wall ? '向外拖动后松开，或点击新房间的外沿。' : '从高亮外墙向外拖出房间，也可以依次点击外墙和新房间的外沿。'}</span>
-            <button className="secondary" onClick={() => inspect('selection')}>填写尺寸</button><button className="secondary" onClick={() => setSketch(null)}>退出扩建</button>
-          </div>}
-          {sketch && sketch.kind !== 'extension' && <div className="workspace-canvas-hint" role="status" aria-label={sketch.kind === 'ruler' ? '量尺操作提示' : '房间绘制提示'}>
-            <span>{sketch.kind === 'ruler' ? '点击起点和终点测量距离。' : finishBuilding ? '确认轮廓后，按 Enter 完成。' : sketch.kind === 'rectangle' ? '点击矩形的两个对角。' : '点击至少三个顶点绘制房间。'}</span>
-            {finishBuilding && <button className="primary" disabled={busy || editingBlocked} onClick={() => finishBuilding('finish')}>完成房间</button>}
-            <button className="secondary" disabled={busy || editingBlocked} onClick={() => setSketch(null)}>退出{sketch.kind === 'ruler' ? '量尺' : '房间绘制'}</button>
-          </div>}
-          {automaticRoad?.pending && audience === 'gm' && <div className="workspace-canvas-hint">
-            {automaticRoad.loadError ? <span role="alert">{automaticRoad.loadError}</span> : <span role="status">正在加载自动选路工具…</span>}
-            <button type="button" className="secondary" onClick={automaticRoad.cancel}>退出自动选路</button>
-          </div>}
-          {automaticRoad && !automaticRoad.pending && audience === 'gm' && <div className="workspace-canvas-hint" aria-label="自动道路草稿">
-            <span role="status">{automaticRoad.problem ?? automaticRoad.label}{automaticRoad.lengthMm !== undefined && !automaticRoad.problem && completeProject && ` · ${formatDistanceMm(automaticRoad.lengthMm, completeProject.document.units.display)}${automaticRoad.steps ? ` · ${automaticRoad.steps} 级台阶` : ''}`}</span>
-            {automaticRoad.canEditLanding && (automaticRoad.landing && completeProject ? <fieldset className="workspace-form-pair" disabled={busy || editingBlocked}>
-              <NumberInput label="平台长度" value={automaticRoad.landing.lengthMm} displayUnit={completeProject.document.units.display} onCommit={lengthMm => automaticRoad.updateLanding({ lengthMm })}/>
-              <NumberInput label="平台高程" value={automaticRoad.landing.elevationMm} displayUnit={completeProject.document.units.display} onCommit={elevationMm => automaticRoad.updateLanding({ elevationMm })}/>
-              <button type="button" className="secondary" onClick={automaticRoad.restoreLanding}>恢复平台自动</button>
-            </fieldset> : <button type="button" className="secondary" disabled={busy || editingBlocked} onClick={() => automaticRoad.updateLanding()}>固定歇脚平台</button>)}
-            {automaticRoad.canRestore && <button type="button" className="secondary" disabled={busy || editingBlocked} onClick={automaticRoad.restore}>恢复此点自动</button>}
-            <button type="button" className="primary" disabled={busy || editingBlocked || !automaticRoad.ready} onClick={automaticRoad.finish}>铺设道路</button>
-            <button type="button" className="secondary" disabled={busy || editingBlocked} onClick={automaticRoad.cancel}>退出自动选路</button>
-          </div>}
-          {outdoorSketch && !automaticRoad && <div className="workspace-canvas-hint" role="status" aria-label="地形绘制提示">
-            <span>{outdoorSketch.points.length} 个点 · {finishOutdoor ? '按 Enter 完成绘制。' : '道路与连接至少两点，地形与区域至少三点。'}</span>
-            {finishOutdoor && <button className="primary" disabled={busy || editingBlocked} onClick={finishOutdoor}>完成绘制</button>}
-            <button className="secondary" disabled={busy || editingBlocked} onClick={() => setOutdoorSketch(null)}>退出地形绘制</button>
-          </div>}
-          {sightSketch && <div className="workspace-canvas-hint" role="status" aria-label="遮挡线绘制提示">
-            <span>在物件背面取点 · {sightSketch.points.length} 个点</span>
-            <button className="primary" disabled={busy || editingBlocked || sightSketch.points.length < 2} onClick={finishSightSketch}>完成遮挡线</button>
-            <button className="secondary" disabled={busy || editingBlocked} onClick={() => setSightSketch(null)}>取消绘制遮挡线</button>
-          </div>}
-          {openingTool && <div className="workspace-canvas-hint">点击目标墙面，门窗将以点击位置为中心。净宽可在「放置门窗」面板调整；Esc 退出。</div>}
-          {scatterClearing && <div className="workspace-canvas-hint" role="status" aria-label="留空区绘制提示">
-            <span>{scatterClearing.points.length} 个顶点</span>
-            <button type="button" className="primary" disabled={busy || editingBlocked || scatterClearing.points.length < 3} onClick={finishScatterClearing}>完成留空区</button>
-            <button type="button" className="secondary" disabled={busy} onClick={() => setScatterClearing(null)}>取消圈定留空区</button>
-          </div>}
-          <div className="asset-view-bar" style={{ display: 'flex', flexWrap: 'nowrap', position: 'relative', gap: 6 }}>
-            {viewFloors.length > 1 ? <div className="workspace-floor-switch">
-              <select aria-label="当前楼层" value={activeFloorId} disabled={editDisabled || !!activeMapPick} onChange={event => changeFloor(event.target.value)}>
-                {viewFloors.map(floor => <option key={floor.id} value={floor.id}>{floor.name}</option>)}
-              </select>
-            </div> : viewFloors.length === 1 && <span title={viewFloors[0].name} style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{viewFloors[0].name}</span>}
-            <div role="group" aria-label="预览受众" className="asset-audience" style={{ flex: 'none' }}>
-              <button disabled={editDisabled} aria-pressed={audience === 'gm'} onClick={() => { if (guard()) { setPartitionView(undefined); setAudience('gm') } }}>主持人</button>
-              <button disabled={editDisabled} aria-pressed={audience === 'player'} onClick={() => {
-                if (!guardAssetEditorDeparture() || !guard()) return
-                setPartitionView(undefined); setAudience('player'); setGroundView(false); setAtmosphereBypass(false)
-                setSelected(null); setDetailMode('selection'); setCatalogDetailOpen(false)
-              }}>玩家</button>
-            </div>
-            {obliqueBundle && visibleFloorId && <div className="asset-view-actions" role="group" aria-label="3D 斜俯视" title="3D 斜俯视" style={{ flex: 'none' }}>
-              <ObliquePreview bundle={obliqueBundle} floorId={visibleFloorId} audience={audience} hiddenLayerIds={renderHiddenLayers} disabled={editDisabled || !!pendingArtStyle || !!comparison}/>
-            </div>}
-            {exitInspectionModes.length > 0 && <div className="asset-view-actions" role="group" aria-label="退出当前查看模式" style={{ overflowX: 'auto', flexWrap: 'nowrap', gap: 4 }}>
-              {exitInspectionModes.map(mode => <button key={mode.label} type="button" className="secondary" aria-label={mode.exit} title={mode.exit} onClick={mode.run}
-                style={{ borderRadius: 999, flex: 'none', paddingInline: 5 }}>{mode.label} ×</button>)}
-            </div>}
-            {project && <details ref={viewOptions} className="workspace-view-more" style={{ position: 'static', marginInlineStart: 'auto' }} onKeyDown={event => {
-              if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing || !event.currentTarget.open
-                || (event.target as HTMLElement).closest('.map-workshop')?.querySelector('[aria-expanded="true"]')) return
-              event.preventDefault(); event.stopPropagation()
-              event.currentTarget.open = false; event.currentTarget.querySelector('summary')?.focus()
-            }}>
-              <summary>视图选项</summary>
-              <section aria-label="视图选项" style={{ width: 'min(212px, calc(100% - 8px))', minWidth: 0 }}>
-                  <span>{viewBoundsLabel}</span>
-                  {audience === 'gm' && <>
-                    <button type="button" className="secondary" disabled={busy || !!pendingArtStyle || !!comparison} aria-pressed={atmosphereBypass}
-                      title="仅在主持人预览中关闭调色、点光、薄雾和滤镜。" onClick={() => setAtmosphereBypass(value => !value)}>原色对比</button>
-                    <button type="button" className="secondary" disabled={editDisabled} aria-pressed={groundView} onClick={() => setGroundView(value => !value)}>地面查看</button>
-                    <button type="button" className="secondary" disabled={busy || !activeSight && editDisabled} aria-pressed={!!activeSight} onClick={event => {
-                      if (activeSight) { setSightView(null); return }
-                      if (!completeProject || !guard()) return
-                      setSightView({ sceneId: completeProject.document.sceneId, floorId: activeFloorId, origin: null })
-                      closeViewOptions()
-                      enterCanvas()
-                    }}>临时视野</button>
-                    {mapScene?.mapMode === 'scene' && <MapWorkshop key={mapScene.sceneId} scene={mapScene} floorId={activeFloorId}
-                      disabled={editDisabled || !!activeMapPick} canReturn={activeMapReturn?.sceneId === mapScene.sceneId && !!mapScene.floors[activeMapReturn.floorId]}
-                      showEntries={showMapEntries} underlayId={mapUnderlayId}
-                      onSelect={id => { if (changeFloor(id)) { setMapReturn([]); closeViewOptions() } }}
-                      onReturn={() => {
-                        if (!activeMapReturn || !guard()) return
-                        navigateEntrance(activeMapReturn.floorId, activeMapReturn.point)
-                        setMapReturn(history => history.slice(0, -1))
-                        closeViewOptions()
-                      }}
-                      onUnderlay={referenceId => setMapUnderlay(referenceId ? { sceneId: mapScene.sceneId, floorId: activeFloorId, referenceId } : undefined)}
-                      onAlign={startMapAlignment}
-                      onShowEntries={() => setShowMapEntries(value => !value)} onChange={changeMap} onLink={startMapLink}
-                      onAssignBasis={assignMapBasis} onOpenInstance={openMapInstance}
-                      onCopy={(name, asLevel) => {
-                        const id = newId()
-                        const placeId = asLevel ? owningMapPlace(mapScene, activeFloorId)?.id : undefined
-                        changeMap([{ type: 'copyMap', floorId: activeFloorId, newFloorId: id, name, ...(placeId ? { placeId } : {}) }], id)
-                      }}/>}
-                  </>}
-              </section>
-            </details>}
-          </div>
+            }}
+            canvasPreviewActions={canvasPreviewActions} inspect={inspect} chooseGeneration={chooseGeneration} setDetailMode={setDetailMode}
+            generationPick={generationPick} generationScopeTool={generationScopeTool} terrainGuidePick={terrainGuidePick} terrainGuideTool={terrainGuideTool}
+            extension={extension} sketch={sketch} setSketch={setSketch} finishBuilding={finishBuilding}
+            automaticRoad={automaticRoad} displayUnit={completeProject?.document.units.display}
+            outdoorSketch={outdoorSketch} setOutdoorSketch={setOutdoorSketch} finishOutdoor={finishOutdoor}
+            sightSketch={sightSketch} setSightSketch={setSightSketch} finishSightSketch={finishSightSketch}
+            openingTool={openingTool} scatterClearing={scatterClearing} setScatterClearing={setScatterClearing} finishScatterClearing={finishScatterClearing}
+            layerNotice={completeProject && audience === 'gm' && <LayerSelectionNotice scene={completeProject.document} currentLayerId={currentLayerId} hiddenLayerIds={hiddenLayerIds} soloLayerId={soloLayerId} currentOnly={currentOnly} disabled={editDisabled}
+              onOpenLayers={openLayers} onShow={id => changeSelectionView(() => setHiddenLayerIds(current => { const next = new Set(current); next.delete(id); return next }))} onExitSolo={() => changeSelectionView(() => setSoloLayerId(null))} onAllLayers={() => changeSelectionView(() => setCurrentOnly(false))}/>}/>
+          <CanvasViewBar viewFloors={viewFloors} activeFloorId={activeFloorId} editDisabled={editDisabled} mapPickActive={!!activeMapPick}
+            changeFloor={changeFloor} audience={audience}
+            onGm={() => { if (guard()) { setPartitionView(undefined); setAudience('gm') } }}
+            onPlayer={() => {
+              if (!guardAssetEditorDeparture() || !guard()) return
+              setPartitionView(undefined); setAudience('player'); setGroundView(false); setAtmosphereBypass(false)
+              setSelected(null); setDetailMode('selection'); setCatalogDetailOpen(false)
+            }}
+            oblique={obliqueBundle && visibleFloorId ? { bundle: obliqueBundle, floorId: visibleFloorId, audience, hiddenLayerIds: renderHiddenLayers,
+              disabled: editDisabled || !!pendingArtStyle || !!comparison } : null}
+            exitInspectionModes={exitInspectionModes} hasProject={!!project} viewOptions={viewOptions} viewBoundsLabel={viewBoundsLabel}
+            atmosphereBypass={atmosphereBypass} atmosphereDisabled={busy || !!pendingArtStyle || !!comparison} setAtmosphereBypass={setAtmosphereBypass}
+            groundView={groundView} setGroundView={setGroundView} sightActive={!!activeSight} sightDisabled={busy || !activeSight && editDisabled}
+            onToggleSight={() => {
+              if (activeSight) { setSightView(null); return }
+              if (!completeProject || !guard()) return
+              setSightView({ sceneId: completeProject.document.sceneId, floorId: activeFloorId, origin: null })
+              closeViewOptions()
+              enterCanvas()
+            }} mapWorkshop={mapWorkshop}/>
           {sightOverlay?.error && <p className="workspace-canvas-hint" role="status">{sightOverlay.error}</p>}
           {domainOperationState.local.phase === 'preparing' && <div className="asset-structure-preview" role="status" aria-label="局部重生成候选状态"><div><strong>正在准备局部重生成</strong><span>在地形的「局部重生成」中审阅实际修改与依赖，再保护并采用。</span></div><button className="secondary" disabled={busy} onClick={cancelLocalGeneration}>取消局部候选</button></div>}
           {regionalBusy && <div className="asset-structure-preview" role="status" aria-label="区域候选状态"><div><strong>{regionalBusy ? '正在准备区域完整候选' : '区域候选 · 主工程尚未改变'}</strong><span>在生成面板审阅后采用或取消。</span></div><button className="secondary" disabled={busy} onClick={cancelRegional}>取消区域预览</button></div>}
@@ -3666,128 +3060,12 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
               previewBuilding([{ type: 'translateWall', id: wallId, offsetMm }], '移动墙面', 'buildingInspector')
             }}
             onCopySelection={copySelection} onPasteSelection={pasteSelection}
-            onSelectionDragStart={ids => {
-              if (!active || !project || audience !== 'gm' || editDisabled || !guard()) return null
-              const targets = [...ids], checkpoint = compositionWorkspace.checkpoint()
-              if (targets.length === 1 && project.document.paths[targets[0]]?.assembly?.bridge) {
-                try {
-                  const plan = prepareBridgeDrag(project.document, targets[0], scopedHiddenIds, project.appearance)
-                  let current: ReturnType<typeof plan> | undefined
-                  return {
-                    preview(offsetMm, snapDistanceMm) {
-                      try {
-                        current = plan(offsetMm, snapDistanceMm)
-                        const { command, feedback, snapProblem } = current
-                        const message = feedback.some(link => link.state === 'break') ? '红色接头将在放下时断开'
-                          : command.attach ? '已吸附，放下将建立桥路链接' : feedback.length ? '相接路端随桥头调整' : snapProblem
-                        return { offsetMm: command.offsetMm, message, allowDrop: !!(command.attach || command.offsetMm.x || command.offsetMm.y),
-                          links: feedback.filter(link => !scopedHiddenIds.has(link.roadId)).map(({ state, from, to, path }) => ({ state, from, to, band: path && pathPolygon(path) })) }
-                      } catch (error) {
-                        current = undefined
-                        return { offsetMm, message: error instanceof Error ? error.message : String(error), allowDrop: false }
-                      }
-                    },
-                    finish() {
-                      if (!current) return
-                      try { compositionWorkspace.assertCheckpoint(checkpoint) }
-                      catch (error) { setMessage(error instanceof Error ? error.message : String(error)); return }
-                      const count = current.feedback.filter(link => link.state === 'break').length
-                      const label = count ? `移动桥梁并断开 ${count} 处链接` : current.command.attach ? '移动桥梁并建立桥路链接' : '移动桥梁与已连接路端'
-                      previewOutdoor([current.command], label, targets[0], 'outdoorInspector', count > 0)
-                    },
-                  }
-                } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); return null }
-              }
-              if (targets.length === 1 && project.document.rooms[targets[0]]) {
-                const id = targets[0], scene = project.document
-                if (effectiveEditLocked(scene, id)) { setMessage('请先解除房间或所属图层的锁定。'); return null }
-                const { sharedWalls } = roomMoveParts(scene, id)
-                return {
-                  preview: offsetMm => ({ offsetMm, message: sharedWalls.length ? '放下将分开红色共墙，共墙上的门窗留在原墙' : '移动这一间房',
-                    links: sharedWalls.map(wall => {
-                      const a = scene.vertices[wall.startVertexId], b = scene.vertices[wall.endVertexId]
-                      const from = { x: a.xMm, y: a.yMm }, to = { x: b.xMm, y: b.yMm }
-                      return { state: 'split' as const, from, to }
-                    }) }),
-                  finish(offsetMm) {
-                    try { compositionWorkspace.assertCheckpoint(checkpoint) }
-                    catch (error) { setMessage(error instanceof Error ? error.message : String(error)); return }
-                    previewBuilding([{ type: 'moveRoom', id, offsetMm, splitId: newId(), openingsToMove: [] }], '移动单间房及其墙面', 'buildingInspector')
-                  },
-                }
-              }
-              const reason = selectionActionReason(project.document, targets, 'move', compositionWorkspace.getManualBudget(targets.length))
-              if (reason) { setMessage(reason); return null }
-              if (targets.length === 1 && project.document.props[targets[0]]?.pipePorts && completeProject) {
-                const id = targets[0], plan = preparePipeDeviceDrag(project.document, id, runtime, completeProject.appearance, renderHiddenLayers)
-                let current: ReturnType<typeof plan> | undefined
-                return {
-                  preview(offsetMm, snapDistanceMm) {
-                    try {
-                      current = plan(offsetMm, snapDistanceMm)
-                      const { feedback, attach, problem } = current
-                      const message = feedback.some(link => link.state === 'break') ? '红色管端将在放下时断开'
-                        : attach ? '已吸附，放下将建立管端链接' : feedback.length ? '相接管端随设备调整' : problem
-                      return { offsetMm: current.offsetMm, message, allowDrop: !!(attach || offsetMm.x || offsetMm.y),
-                        links: feedback.filter(link => !renderHiddenLayers.has(project.document.visual.base.base.boundaries[link.pipeId].layerId))
-                          .map(link => ({ ...link, kind: 'pipe' as const })) }
-                    } catch (error) {
-                      current = undefined
-                      return { offsetMm, message: error instanceof Error ? error.message : String(error), allowDrop: false }
-                    }
-                  },
-                  finish() {
-                    if (!current) return
-                    try { compositionWorkspace.assertCheckpoint(checkpoint) }
-                    catch (error) { setMessage(error instanceof Error ? error.message : String(error)); return }
-                    const changes: SceneCommand[] = [furnitureMove({ type: 'updateProp', id, changes: { positionMm: current.positionMm } })]
-                    if (current.attach) changes.push(current.attach)
-                    const count = current.feedback.filter(link => link.state === 'break').length
-                    const label = count ? `移动设备并断开 ${count} 处管端链接` : current.attach ? '移动设备并连接管端' : '移动设备与相接管端'
-                    previewOutdoor(changes, label, id, 'outdoorInspector', count > 0)
-                  },
-                }
-              }
-              const item = targets.length === 1 ? project.document.props[targets[0]] : undefined
-              const prefab = targets.length === 1 ? project.document.prefabInstances[targets[0]] : undefined
-              if (item || prefab) {
-                let top: ReturnType<typeof propTopSnap>
-                let move: SceneCommand | undefined
-                const scene = project.document, id = targets[0], anchor = item?.positionMm ?? scene.prefabInstances[id].anchorMm
-                const first = item ?? Object.values(scene.prefabInstances[id].members).flatMap(m => m.propId ? [scene.props[m.propId]] : [])[0]
-                const roomName = (id?: string) => id ? scene.rooms[id]?.purpose || '房间' : '房间外'
-                return {
-                  preview(offsetMm) {
-                    const point = { x: anchor.x + offsetMm.x, y: anchor.y + offsetMm.y }
-                    move = furnitureMove(item ? { type: 'updateProp', id: item.id, changes: { positionMm: point } }
-                      : { type: 'transformPrefab', id, anchorMm: point })
-                    const change = move.type === 'moveRoomFurniture' ? move : undefined
-                    top = item && Object.keys(scene.attachmentSurfaces ?? {}).length ? propTopSnap(scene, item, point, scopedHiddenIds, change?.supportRef) : undefined
-                    if (top && item) {
-                      const roomId = top.supportRef.kind === 'room' ? top.supportRef.id : undefined
-                      move = item.supportRef.kind === top.supportRef.kind && item.supportRef.id === top.supportRef.id && furnitureRoom(item) === roomId
-                        ? undefined : { type: 'moveRoomFurniture', id, positionMm: top.positionMm, supportRef: top.supportRef, ...(roomId ? { roomId } : {}) }
-                    }
-                    return top ? {
-                      offsetMm: { x: top.positionMm.x - anchor.x, y: top.positionMm.y - anchor.y },
-                      allowDrop: true, message: '已对准承托面，放下将建立附着',
-                      links: [{ state: 'attach', from: anchor, to: top.positionMm, band: top.polygon }],
-                    } : change ? { offsetMm, roomOutline: change.roomId ? roomPoints(scene, scene.rooms[change.roomId]) : undefined,
-                      message: change.roomId && change.supportRef.kind !== 'room' ? `跨过房间边缘，保留归属「${roomName(change.roomId)}」`
-                        : `${roomName(first && furnitureRoom(first))} → ${roomName(change.roomId)}` } : { offsetMm }
-                  },
-                  finish(offsetMm) {
-                    if (!top) { batchAction('move', { dx: offsetMm.x, dy: offsetMm.y }, targets, checkpoint); return }
-                    try { compositionWorkspace.assertCheckpoint(checkpoint) }
-                    catch (failure) { setMessage(failure instanceof Error ? failure.message : String(failure)); return }
-                    preview([...(move?.type === 'moveRoomFurniture' ? [move] : []), bindPropTopSnap(top, id, newId())], '将物件放上承托面')
-                  },
-                }
-              }
-              return { finish: offsetMm => batchAction('move', { dx: offsetMm.x, dy: offsetMm.y }, targets, checkpoint) }
-            }}
+            onSelectionDragStart={createSelectionDrag({
+              active, project, completeProject, audience, editDisabled, guard, setMessage, previewBuilding, previewOutdoor, preview,
+              furnitureMove, batchAction, scopedHiddenIds, renderHiddenLayers,
+            })}
             onDeleteSelection={() => {
-              if (!active || editDisabled || document.querySelector('[role="dialog"],[role="menu"],.workspace-help[open],.workspace-export-menu[open]')) return
+              if (!active || editDisabled || document.querySelector(canvasOverlaySelector)) return
               batchAction('delete')
             }}
             selected={null} selectionSession={canvasSelection} inspectOnly={canInspectPreview} onSelect={select} onSelectMany={selectMany} onContext={openMenu} memberMode={memberMode} onMemberMode={setMemberMode}
@@ -3802,12 +3080,7 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
   const workspaceTools = <><div ref={setToolControlsTarget}/><button title="画矩形房间" aria-label="工具：画房间" disabled={editDisabled || !completeProject || audience === 'player'} aria-pressed={!!sketch && sketch.kind !== 'ruler'} onClick={() => startBuildingTool('rectangle')}><PencilRuler size={18}/><small>房间</small></button><button title="点击墙面放置门窗" aria-label="工具：门窗" disabled={editDisabled || !completeProject || audience === 'player'} aria-pressed={!!openingTool} onClick={startOpeningTool}><DoorOpen size={18}/><small>门窗</small></button><button title="绘制地形" aria-label="工具：画地形" disabled={editDisabled || !completeProject || audience === 'player'} aria-pressed={!!outdoorSketch} onClick={startTerrainTool}><Mountain size={18}/><small>地形</small></button><button title="选择待放置素材" aria-label="工具：放置素材" disabled={editDisabled || !completeProject || audience === 'player'} onClick={() => browseProps()}><Plus size={18}/><small>放置</small></button><button title="文字与线索" aria-label="工具：注记" disabled={editDisabled || !completeProject || audience === 'player'} onClick={showNotes}><StickyNote size={18}/><small>注记</small></button><button title="玩家遮罩" aria-label="工具：遮罩" disabled={editDisabled || !completeProject || audience === 'player'} onClick={() => { if (guard()) { setBuildingTask('mask'); setSidebar('building'); inspect('building') } }}><Shield size={18}/><small>遮罩</small></button><button title="量尺" aria-label="工具：量尺" disabled={editDisabled || !completeProject || audience === 'player'} aria-pressed={sketch?.kind === 'ruler'} onClick={() => startBuildingTool('ruler')}><Ruler size={18}/><small>量尺</small></button></>
   const workspaceFooter = <><div ref={setViewControlsTarget}/>{project && <button className="workspace-display-summary" disabled={audience === 'player'} onClick={showSettings} title="打开单位与格线设置">{project.document.units.display === 'm' ? '米' : '英尺'} · 格线{project.document.units.gridVisible ? '显示' : '隐藏'} · 吸附 {project.document.units.snapMm} mm</button>}<SelectionSubscriber session={selectionSession}>{ids => <span>已选 {ids.length} 项</span>}</SelectionSubscriber><span>{placement ? '放置物件' : prefabPlacement ? '放置组合' : sketch?.kind === 'ruler' ? '量尺' : extension ? '沿墙扩建' : sketch ? '绘制房间' : openingTool ? '放置门窗' : outdoorSketch ? '绘制室外' : '选择 / 平移'}</span><span>{audience === 'gm' ? '主持人视图' : '玩家视图'}</span></>
   const selectionTool = extension ? '沿墙扩建' : openingTool ? '放置门窗' : placement ? '放置物件' : prefabPlacement ? '放置组合' : null
-  const inspectorTitle = audience === 'player' ? '玩家输出预览' : catalogDetailOpen ? '素材详情' : ({
-    selection: selectionTool ?? '当前对象', settings: '场景设置', layer: '图层详情', building: '建筑参数',
-    outdoor: '所选对象', elevation: '整面高程', sculpt: '台地与洼地',
-    outdoorAggregate: '自然组', visual: '氛围参数',
-    history: '历史详情', review: '候选审阅', samples: '场景模板',
-  })[detailMode]
+  const inspectorTitle = workbenchInspectorTitle(audience, detailMode, catalogDetailOpen, selectionTool)
   const inspectorTask = detailMode === 'building' ? buildingTask : detailMode === 'outdoor' ? outdoorTask : detailMode === 'visual' ? visualTab : ''
   return <WorkspacePresentationContext.Provider value={{ ...presentation, aiReviewActive: !!aiPreview }}>
     <div className="asset-shell history-shell composition-shell outdoor-shell workspace-unified" ref={shell} data-testid="outdoor-workbench" data-native-format={`sceneweave-complete-project@${completeProject?.schemaVersion ?? 1}`} data-revision={project?.document.revision}
@@ -3885,23 +3158,21 @@ export default function Workbench({ onBack, onImportFile, active = true, startIn
         </>} tools={workspaceTools} emptyFloorActions={emptyFloorActions} footer={workspaceFooter}>{canvasPanel}</WorkspaceLayout>
       }}</SelectionSubscriber>
       {generationSettingsDialog}
-      {uvtt && <Suspense fallback={<p role="status">正在打开 VTT 导出工具…</p>}><UvttExportDialog {...uvtt} onClose={() => setUvtt(null)}/></Suspense>}
+      {uvtt && <WorkbenchExportDialog {...uvtt} onClose={() => setUvtt(null)}/>}
       <input hidden ref={file} type="file" accept=".sceneweave,.uvtt,.dd2vtt,.df2vtt,.json" aria-label="选择完整工程" onChange={event => { const selected = event.target.files?.[0]; event.target.value = ''; if (selected && guard()) onImportFile(selected) }}/>
-      {busy && !preparation && <div className="asset-busy" role="status"><LoaderCircle size={17} className="spin"/>{busyMessage}{backupController.current
-        ? <button onClick={() => backupController.current?.abort()}>取消备份</button>
-        : controller.current && <button onClick={() => controller.current?.abort()}>取消准备</button>}</div>}
+      {busy && !preparation && <WorkbenchBusyStatus message={busyMessage}
+        onCancelBackup={backupController.current ? () => backupController.current?.abort() : undefined}
+        onCancelPreparation={controller.current ? () => controller.current?.abort() : undefined}/>}
     </div>
-    {active && completeProject && audience === 'gm' && enhancementTarget && <Suspense fallback={<p role="status">正在打开素材编辑器…</p>}><SceneAssetEditor key={`${completeProject.document.sceneId}-${enhancementTarget.kind}-${enhancementTarget.id}-${enhancementTarget.localPaint ? 'local' : 'overview'}`} project={completeProject} target={enhancementTarget} disabled={editDisabled} previewActive={!!structure} resumeRequest={assetEditorResume} openForLocalPaint={enhancementTarget.localPaint} onDraftChange={onAssetEditorDraft} propertiesDirty={propAppearanceDraftOwners.current.editor || enhancementTarget.kind !== 'prop' && formDrafts.appearanceForm} onPreview={previewImageEnhancement} onRefinementPreview={previewImageRefinement} onClose={() => { assetEditorDraft.current = false; onEditorAppearanceDraft(false); if (enhancementTarget.kind !== 'prop') finishFormDraft('appearanceForm', true); else setFormReset(current => ({ ...current, propAppearanceForm: current.propAppearanceForm + 1 })); setEnhancementTarget(null) }} properties={enhancementTarget.kind === 'floorArtwork' ? <p className="asset-muted">仅修改此楼层底图框内的像素。可在场景预览后采用。</p> : enhancementTarget.kind === 'prop' ? <SceneInspector appearanceDefinitions={toolScene?.propDefinitions} project={completeProject} selected={enhancementTarget.id} busy={toolDisabled(['propAppearanceForm'])} appearanceResetKey={formReset.propAppearanceForm} onAppearanceDraftChange={onEditorAppearanceDraft} workspace={compositionWorkspace} onSelect={id => { select(id) }} onCommit={commit} onPreview={(commands, description) => preview(commands, description, undefined, Array.isArray(commands) && commands.some(command => (command.type === 'replacePropAppearance' || command.type === 'setPropWaterAppearance')) ? 'propAppearanceForm' : undefined)} onPropCommand={(commands, description, selectionAfterCommit) => editInspectorProp(enhancementTarget.id, commands, description, selectionAfterCommit)}/> : <div onChangeCapture={() => markFormDraft('appearanceForm')}><AppearancePanel project={completeProject} ids={[enhancementTarget.id]} layerId={completeProject.document.entityLayers[enhancementTarget.id]} scopeKind="targets" disabled={toolDisabled(['appearanceForm'])} onPreview={(commands, description) => preview(commands, description, undefined, 'appearanceForm')}/></div>}/></Suspense>}
-    {active && menu && project && <SceneContextMenu key={`${menu.checkpoint}-${menu.x}-${menu.y}-${menu.ids.join('|')}`} project={project} menu={menu} onMoveToLayer={() => { try { compositionWorkspace.assertCheckpoint(menu.checkpoint); selectionSession.set(menu.ids); setLayerMoveRequest(value => value + 1); openLayers() } catch (error) { setMessage(String(error)) } }} onClose={closeMenu} onAction={action => batchAction(action, undefined, menu.ids, menu.checkpoint)} onSelect={select} onFit={() => setFitRequest(value => value + 1)} onPlace={(id, point) => { try { compositionWorkspace.assertCheckpoint(menu.checkpoint); choosePlacement(id, point) } catch (error) { setMessage(String(error)) } }} onEdit={() => { inspect('selection'); requestAnimationFrame(() => requestAnimationFrame(() => { const input = shell.current?.querySelector<HTMLElement>('.asset-inspector input:not(:disabled)') ?? shell.current?.querySelector<HTMLElement>('.asset-inspector button:not(:disabled)'); input?.focus() })) }}/>}
-    {active && (candidate || newScene || preparation) && <div className="modal-scrim workspace-modal-scrim"><div ref={dialog} className="modal workspace-modal" role="dialog" aria-modal="true" aria-label={preparation ? '准备打开工程' : newScene ? '新建空白场景' : '确认打开工程'}>
-      <div className="modal-heading"><h2>{preparation ? '准备打开工程' : newScene ? '新建空白场景' : '确认打开工程'}</h2><button className="icon-button" disabled={preparation ? preparation.cancelling : busy && !(newScene && creatingStage === 'preparing')} aria-label={preparation ? '关闭准备窗口' : newScene ? '取消新建场景' : '取消打开工程'} onClick={() => { if (preparation) cancelPreparation(); else if (newScene) cancelNewScene(); else setCandidate(null) }}><X size={18}/></button></div>
-      {preparation ? <>
-        <p>{preparation.description}</p>
-        <p role="status">{preparation.cancelling ? '正在取消准备…' : preparation.progress?.phase === 'resources' ? `正在读取场景素材 ${preparation.progress.completed} / ${preparation.progress.total}` : preparation.progress?.phase === 'validation' ? '正在检查完整场景与素材…' : '正在准备场景…'}</p>
-        <progress className="asset-preparation-progress" aria-label="工程准备进度" max={preparation.progress?.total || 1} value={preparation.progress?.phase === 'resources' ? preparation.progress.completed : undefined}/>
-        <p className="asset-muted">准备完成后可审阅并打开副本，当前工程保持。</p>
-        <div className="modal-actions"><button className="secondary" disabled={preparation.cancelling} onClick={cancelPreparation}>取消准备</button></div>
-      </> : newScene ? <NewSceneForm visualPack={visualNewScene} busy={busy} cancellable={creatingStage === 'preparing'} failure={message ?? state.error} onCreate={createScene} onCancel={cancelNewScene}/> : candidate && <><p>{candidate.description}</p><div className="asset-candidate"><strong>{candidate.project.document.title}</strong><span>{Object.keys(candidate.project.assets).length} 张位图 · {Object.keys(candidate.project.document.props).length} 件物件 · 完整工程</span></div>{message && <p role="alert" className="asset-form-error">{message}</p>}<div className="modal-actions"><button className="secondary" disabled={busy} onClick={() => setCandidate(null)}>取消</button><button className="primary" disabled={busy} onClick={() => void action(async () => { await ready(); await compositionWorkspace.adoptNew(candidate.project, candidate.checkpoint); if (imageImportDraftMatches(imageImportDraftRef.current, candidate.imageDraftToken)) updateImageImportDraft(null); setCandidate(null); setSelected(null); setAudience('gm'); setSessionGeneration(value => value + 1) })}>保存并打开副本</button></div></>}
-    </div></div>}
+    {active && completeProject && audience === 'gm' && enhancementTarget && <WorkbenchAssetEditor project={completeProject} target={enhancementTarget} disabled={editDisabled} previewActive={!!structure} resumeRequest={assetEditorResume} openForLocalPaint={enhancementTarget.localPaint} onDraftChange={onAssetEditorDraft} propertiesDirty={propAppearanceDraftOwners.current.editor || enhancementTarget.kind !== 'prop' && formDrafts.appearanceForm} onPreview={previewImageEnhancement} onRefinementPreview={previewImageRefinement} onClose={() => { assetEditorDraft.current = false; onEditorAppearanceDraft(false); if (enhancementTarget.kind !== 'prop') finishFormDraft('appearanceForm', true); else setFormReset(current => ({ ...current, propAppearanceForm: current.propAppearanceForm + 1 })); setEnhancementTarget(null) }} properties={enhancementTarget.kind === 'floorArtwork' ? <p className="asset-muted">仅修改此楼层底图框内的像素。可在场景预览后采用。</p> : enhancementTarget.kind === 'prop' ? <SceneInspector appearanceDefinitions={toolScene?.propDefinitions} project={completeProject} selected={enhancementTarget.id} busy={toolDisabled(['propAppearanceForm'])} appearanceResetKey={formReset.propAppearanceForm} onAppearanceDraftChange={onEditorAppearanceDraft} workspace={compositionWorkspace} onSelect={id => { select(id) }} onCommit={commit} onPreview={(commands, description) => preview(commands, description, undefined, Array.isArray(commands) && commands.some(command => (command.type === 'replacePropAppearance' || command.type === 'setPropWaterAppearance')) ? 'propAppearanceForm' : undefined)} onPropCommand={(commands, description, selectionAfterCommit) => editInspectorProp(enhancementTarget.id, commands, description, selectionAfterCommit)}/> : <div onChangeCapture={() => markFormDraft('appearanceForm')}><AppearancePanel project={completeProject} ids={[enhancementTarget.id]} layerId={completeProject.document.entityLayers[enhancementTarget.id]} scopeKind="targets" disabled={toolDisabled(['appearanceForm'])} onPreview={(commands, description) => preview(commands, description, undefined, 'appearanceForm')}/></div>}/>}
+    {active && menu && project && <WorkbenchContextMenu project={project} menu={menu} onMoveToLayer={() => { try { compositionWorkspace.assertCheckpoint(menu.checkpoint); selectionSession.set(menu.ids); setLayerMoveRequest(value => value + 1); openLayers() } catch (error) { setMessage(String(error)) } }} onClose={closeMenu} onAction={action => batchAction(action, undefined, menu.ids, menu.checkpoint)} onSelect={select} onFit={() => setFitRequest(value => value + 1)} onPlace={(id, point) => { try { compositionWorkspace.assertCheckpoint(menu.checkpoint); choosePlacement(id, point) } catch (error) { setMessage(String(error)) } }} onEdit={() => { inspect('selection'); requestAnimationFrame(() => requestAnimationFrame(() => { const input = shell.current?.querySelector<HTMLElement>('.asset-inspector input:not(:disabled)') ?? shell.current?.querySelector<HTMLElement>('.asset-inspector button:not(:disabled)'); input?.focus() })) }}/>}
+    {active && (candidate || newScene || preparation) && <WorkbenchProjectDialog dialogRef={dialog} candidate={candidate} newScene={newScene}
+      preparation={preparation} busy={busy} visualNewScene={visualNewScene} preparingBlank={creatingStage === 'preparing'}
+      message={message} newSceneFailure={message ?? state.error} onCancelPreparation={cancelPreparation} onCancelNew={cancelNewScene}
+      onCancelCandidate={() => setCandidate(null)} onCreate={createScene} onAdopt={candidate => void action(async () => {
+        await ready(); await compositionWorkspace.adoptNew(candidate.project, candidate.checkpoint)
+        if (imageImportDraftMatches(imageImportDraftRef.current, candidate.imageDraftToken)) updateImageImportDraft(null)
+        setCandidate(null); setSelected(null); setAudience('gm'); setSessionGeneration(value => value + 1)
+      })}/>}
   </WorkspacePresentationContext.Provider>
 }
