@@ -37,6 +37,7 @@ export function useObliqueView(prepare: PrepareView, { enabled = true, visible =
   const introCamera = useRef<ObliqueCamera | null>(null)
   const hasOrbitInput = useRef(false)
   const drawFrame = useRef(0)
+  const refineSignal = useRef<AbortSignal>(null)
   const [phase, setPhase] = useState<'loading' | 'tilting' | 'ready'>('loading')
   const [error, setError] = useState('')
   const [backingEdge, setBackingEdge] = useState(0)
@@ -153,10 +154,18 @@ export function useObliqueView(prepare: PrepareView, { enabled = true, visible =
   }, [ready, visible, mode])
 
   useEffect(() => {
-    if (!visible || !ready || !backingEdge || mode === 'performance') return
+    if (!visible || !ready) return
     const controller = new AbortController()
-    const timer = setTimeout(() => void view.current?.refine(camera.zoom, controller.signal).catch(() => undefined), 240)
-    return () => { clearTimeout(timer); controller.abort() }
+    refineSignal.current = controller.signal
+    return () => { controller.abort(); refineSignal.current = null }
+  }, [ready, visible])
+
+  useEffect(() => {
+    if (!visible || !ready || !backingEdge || mode === 'performance') return
+    const signal = refineSignal.current ?? undefined
+    // The renderer decides whether an active bake already covers this zoom.
+    const timer = setTimeout(() => void view.current?.refine(camera.zoom, signal).catch(() => undefined), 240)
+    return () => clearTimeout(timer)
   }, [ready, visible, camera.zoom, backingEdge, mode])
 
   const zoom = (current: ObliqueCamera, amount: number, toward?: { x: number; y: number }) =>

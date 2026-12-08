@@ -1,11 +1,12 @@
 import type { ProjectBundle } from '../../../shared/model/project.js'
 import { defaultDisplayFloorId, floorDisplayStack } from '../../../shared/floors/output.js'
 import { wallGeometry } from '../../../shared/geometry/wall-paint-geometry.js'
-import { checkCancelled } from '../../../shared/ports/resources.js'
+import { CancelledOperationError, checkCancelled } from '../../../shared/ports/resources.js'
 import { getVerifiedProjectBundle, validateProjectBundle, validateProjectSnapshot } from '../../../shared/project/resources.js'
 import { excavationFloor } from '../../../shared/projection/excavation.js'
 import { projectEditorScene, projectScene } from '../../../shared/projection/projection.js'
 import type { Audience, Projection } from '../../../shared/projection/types.js'
+import { artStyleArtworkIds } from '../../../shared/visual/art-style-sources.js'
 import { hasTabletopPaint } from '../../../shared/visual/art-style.js'
 import { directionToLight } from '../../../shared/visual/directional-light.js'
 import { browserProjectValidation } from '../project-validation'
@@ -56,6 +57,13 @@ interface Atlas {
   longEdgePx: number
   shadow?: HTMLCanvasElement
 }
+type SpatialRaster = Awaited<ReturnType<typeof decodeRequired>>
+interface Refinement {
+  longEdgePx: number
+  controller: AbortController
+  work: Promise<void>
+  waiters: number
+}
 type ObliqueOutput = { longEdgePx: number; aspectRatio?: number; camera?: ObliqueCamera; signal?: AbortSignal }
 
 const ATLAS_PIXEL_BUDGET = 12_000_000
@@ -86,6 +94,93 @@ function cameraSettings(input: ObliqueCamera, visualPreset?: VisualRenderPreset)
     || elevationDeg < 30 || elevationDeg > 90 || zoom < .65 || zoom > 4
     || (targetMm && (!Number.isFinite(targetMm.x) || !Number.isFinite(targetMm.y)))) throw new Error('3D 取景参数不合法。')
   return { azimuthDeg, elevationDeg, zoom, targetMm: targetMm && { ...targetMm }, fadeCanopy, showBase: showBase ?? (visualPreset === 'tabletop-handpainted' ? true : undefined) }
+}
+
+function detailAtlasProjection(base: Projection): Projection {
+  // The base projection has already dropped the walls and mesh sprites. Trim
+  // their inherited material and bitmap references before caching any pixels.
+  const styles = [...base.rooms, ...base.terrain, ...base.paths, ...base.connections].map(surface => surface.style)
+    .concat(base.edges.map(edge => edge.surfaceStyle))
+  const paints = styles.flatMap(style => style ? [style.base, ...style.overlays.map(overlay => overlay.paint)] : [])
+    .concat(base.terrain.flatMap(area => (area.materialPatches ?? []).map(patch => patch.paint)))
+  const materialIds = new Set(paints.map(paint => paint.materialRef.id))
+  const materials = Object.fromEntries(Object.entries(base.materials).filter(([id]) => materialIds.has(id)))
+  const projection = { ...base, materials }
+  const assets = new Set(artStyleArtworkIds(projection))
+  if (base.floorArtwork) assets.add(base.floorArtwork.assetId)
+  for (const sprite of [...base.regional?.landmarks ?? [], ...base.regional?.symbols ?? []]) assets.add(sprite.assetId)
+  return { ...projection, assetIds: base.assetIds.filter(id => assets.has(id)) }
+}
+
+function createDetailRasterCache(sources: RasterSources) {
+  const controller = new AbortController(), { signal } = controller
+  const bitmaps = new Map<string, ImageBitmap>()
+  const loadedRasters = new Set<SpatialRaster>()
+  const releaseRaster = (raster: SpatialRaster) => {
+    for (const image of new Set(raster.styled?.values())) image.width = image.height = 0
+    raster.styled?.clear()
+    raster.byAssetId.clear()
+    raster.bitmaps.clear()
+  }
+  const load = async (base: Projection) => {
+    const projection = detailAtlasProjection(base)
+    // Match the standalone detail raster's decode options. The overview's
+    // explicitly premultiplied bitmaps are also used by the spatial mesh.
+    const raster = await decodeRequired(sources, projection, signal, { sharedBitmaps: bitmaps })
+    loadedRasters.add(raster)
+    try {
+      checkCancelled(signal)
+      await prepareRasterArtwork(sources, raster, projection, signal)
+      checkCancelled(signal)
+      return { projection, raster }
+    } catch (error) {
+      releaseRaster(raster)
+      loadedRasters.delete(raster)
+      throw error
+    }
+  }
+  const rasters = new Map<Projection, ReturnType<typeof load>>()
+  return {
+    get(projection: Projection) {
+      const cached = rasters.get(projection)
+      if (cached) return cached
+      // A new tier can reuse a floor whose inputs are still being prepared.
+      const work = load(projection).catch(error => { rasters.delete(projection); throw error })
+      rasters.set(projection, work)
+      return work
+    },
+    release() {
+      controller.abort()
+      for (const bitmap of bitmaps.values()) bitmap.close()
+      for (const raster of loadedRasters) releaseRaster(raster)
+      bitmaps.clear()
+      loadedRasters.clear()
+      rasters.clear()
+    },
+  }
+}
+
+async function waitForRefinement(request: Refinement, signal?: AbortSignal) {
+  const { controller, work } = request
+  const active = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+  checkCancelled(active)
+  request.waiters++
+  // Each caller can leave independently. Stop the bake once no one needs it.
+  let abort!: () => void
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => {
+      if (--request.waiters === 0) controller.abort()
+      reject(new CancelledOperationError())
+    }
+    active.addEventListener('abort', abort, { once: true })
+  })
+  try {
+    await Promise.race([work, cancelled])
+    checkCancelled(active)
+  } finally {
+    active.removeEventListener('abort', abort)
+    if (!active.aborted) request.waiters--
+  }
 }
 
 async function prepare(input: ProjectBundle, options: ObliqueOptions,
@@ -270,69 +365,82 @@ export async function prepareObliquePreview(canvas: HTMLCanvasElement, input: Pr
   const lifetime = new AbortController()
   const baseTextureEdge = built.atlases[0].longEdgePx
   let mode = initialMode
-  let refinement = new AbortController()
   let camera = cameraSettings(DEFAULT_OBLIQUE_CAMERA, built.visualPreset)
-  let pendingRefinement: Promise<void> | undefined
+  let pendingRefinement: Refinement | undefined
+  let detailRasters: ReturnType<typeof createDetailRasterCache> | undefined
   const drawPreview = () => {
     view.setDetailed(mode === 'normal' && (camera.zoom > 1.2 || Math.max(canvas.width, canvas.height) > baseTextureEdge))
     return view.draw(camera)
+  }
+  const releaseDetail = () => {
+    pendingRefinement?.controller.abort()
+    pendingRefinement = undefined
+    detailRasters?.release()
+    detailRasters = undefined
   }
   const setMode = (next: ObliquePreviewMode) => {
     if (next === mode || lifetime.signal.aborted) return false
     mode = next
     if (mode === 'performance') {
-      refinement.abort()
+      releaseDetail()
       view.clearColorDetails()
       for (const atlas of built.atlases) atlas.longEdgePx = baseTextureEdge
-    } else {
-      refinement = new AbortController()
     }
     return true
   }
-  const refine = async (viewportPx: number, zoom: number, signal?: AbortSignal) => {
+  const bakeDetail = async (longEdgePx: number, cache: ReturnType<typeof createDetailRasterCache>, active: AbortSignal) => {
+    for (const atlas of built.atlases) {
+      if (atlas.longEdgePx >= longEdgePx) continue
+      await letBrowserPaint()
+      checkCancelled(active)
+      const { projection, raster } = await cache.get(atlas.projection)
+      checkCancelled(active)
+      const image = await renderRasterProjection(built.sources, projection, { audience: options.audience,
+        floorId: projection.floorId, longEdgePx, signal: active, spatialTexture: 'detail', spatialRaster: raster, visualPreset: built.visualPreset })
+      try {
+        checkCancelled(active)
+        applyObliqueShadows(image, atlas.shadow)
+        view.replaceColorDetail(atlas.key, image)
+        atlas.longEdgePx = longEdgePx
+      } finally { image.width = image.height = 0 }
+    }
+    checkCancelled(active)
+    drawPreview()
+  }
+  const refine = async (zoom: number, signal?: AbortSignal) => {
     checkCancelled(lifetime.signal)
     checkCancelled(signal)
     if (mode === 'performance') return
-    const active = signal ? AbortSignal.any([signal, refinement.signal]) : refinement.signal
-    while (pendingRefinement) {
-      try { await pendingRefinement } catch { /* A later request has its own lifetime. */ }
-      checkCancelled(active)
-    }
-    checkCancelled(active)
+    const viewportPx = Math.max(canvas.width, canvas.height)
     const longEdgePx = textureEdge(viewportPx, zoom, built.atlases.length, view.maxTextureSize, ATLAS_PIXEL_BUDGET - built.metrics.atlasPixels)
     if (built.atlases.every(atlas => atlas.longEdgePx >= longEdgePx)) return
-    const work = (async () => {
-      for (const atlas of built.atlases) {
-        if (atlas.longEdgePx >= longEdgePx) continue
-        await letBrowserPaint()
-        checkCancelled(active)
-        const image = await renderRasterProjection(built.sources, atlas.projection, { audience: options.audience,
-          floorId: atlas.projection.floorId, longEdgePx, signal: active, spatialTexture: 'detail', visualPreset: built.visualPreset })
-        try {
-          checkCancelled(active)
-          applyObliqueShadows(image, atlas.shadow)
-          view.replaceColorDetail(atlas.key, image)
-          atlas.longEdgePx = longEdgePx
-        } finally { image.width = image.height = 0 }
-      }
-      drawPreview()
-    })()
-    pendingRefinement = work
-    try { await work } finally { if (pendingRefinement === work) pendingRefinement = undefined }
+    const pending = pendingRefinement
+    if (pending && !pending.controller.signal.aborted && pending.longEdgePx >= longEdgePx) return waitForRefinement(pending, signal)
+    pending?.controller.abort()
+    const controller = new AbortController()
+    detailRasters ??= createDetailRasterCache(built.sources)
+    const work = bakeDetail(longEdgePx, detailRasters, controller.signal).finally(() => {
+      if (pendingRefinement?.controller === controller) pendingRefinement = undefined
+    })
+    pendingRefinement = { longEdgePx, controller, work, waiters: 0 }
+    return waitForRefinement(pendingRefinement, signal)
   }
   return {
     bounds: built.bounds,
     cacheable,
     setMode,
     draw: (next: ObliqueCamera) => { camera = cameraSettings(next, built.visualPreset); return drawPreview() },
-    refine: (zoom: number, signal?: AbortSignal) => refine(Math.max(canvas.width, canvas.height), zoom, signal),
+    refine,
     exportPng(output: ObliqueOutput) {
       const signal = output.signal ? AbortSignal.any([output.signal, lifetime.signal]) : lifetime.signal
       // The same output preparation is used by the workbench and standalone export.
       return exportObliquePng(built.bundle, { ...options, ...output, camera: output.camera ?? camera, signal })
     },
     dispose: () => {
-      lifetime.abort(); refinement.abort(); view.dispose()
+      if (lifetime.signal.aborted) return
+      lifetime.abort()
+      releaseDetail()
+      view.dispose()
       for (const atlas of built.atlases) if (atlas.shadow) atlas.shadow.width = atlas.shadow.height = 0
     },
   }
