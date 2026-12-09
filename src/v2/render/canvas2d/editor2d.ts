@@ -1,14 +1,11 @@
-import polygonClipping from 'polygon-clipping'
-import type { Ring } from 'polygon-clipping'
-import { pointInPolygonMm } from '../../core/audience.js'
-import { isLayerLocked, propRotationAxes } from '../../core/commands.js'
-import type { BatchEntityRef } from '../../core/commands.js'
-import { measurePathDeckMm } from '../../core/world.js'
-import type { BoundsMm, Id, PathV2, PointMm, PropV2, WallV2, WorldViewV2 } from '../../core/world.js'
+import { createUnmaskedAreaTest, isLayerLocked, measurePathDeckMm, pointInPolygonMm, propRotationAxes } from '@sceneweave/core'
+import type { BatchEntityRef, BoundsMm, Id, PathV2, PointMm, PropV2, TerrainHeightfieldV2, WallV2, WorldViewV2 } from '@sceneweave/core'
+import { applyTerrainBrush, createEmptyHeightfield, sampleHeightfieldMm, type TerrainBrushMode } from '@sceneweave/terrain'
 import { createTextureCache2D, maskedForPlayer, pointInPrivacyMask2D, propLayerOrder2D, renderWorldView2D, visibleLayerView2D } from './renderer2d.js'
-import type { PreviewOverlay2D, Render2DOptions, Viewport2D } from './renderer2d.js'
+import type { CanvasOverlayDrawerV2, PreviewOverlay2D, Render2DOptions, Viewport2D } from './renderer2d.js'
 
 export type EditorTool2D = 'select' | 'room' | 'wall' | 'door' | 'window' | 'terrain' | 'water' | PathV2['kind'] | 'prop' | 'light' | 'mask' | 'note'
+export type Tool2D = EditorTool2D | 'terrain-sculpt'
 
 export type HitResult2D = BatchEntityRef | { kind: 'opening'; id: Id; wallId: Id } | {
   kind: 'wall' | 'path' | 'room' | 'terrainArea' | 'privacyMask'
@@ -55,13 +52,7 @@ export function screenToWorldMm(ptPx: ScreenPoint, viewport: Viewport2D): PointM
   return integerPoint(unproject(ptPx, viewport))
 }
 
-export function worldMmToScreen(ptMm: PointMm, viewport: Viewport2D): ScreenPoint {
-  const pxPerMm = viewport.zoomPxPerM / 1000
-  return {
-    x: viewport.widthPx / 2 + (ptMm.x - viewport.centerMm.x) * pxPerMm,
-    y: viewport.heightPx / 2 + (ptMm.y - viewport.centerMm.y) * pxPerMm,
-  }
-}
+export { worldMmToScreen } from './renderer2d.js'
 
 export function snapPointMm(pt: PointMm, stepMm: number): PointMm {
   if (!Number.isFinite(stepMm) || stepMm <= 0) return integerPoint(pt)
@@ -74,6 +65,12 @@ function distance(a: PointMm, b: PointMm): number {
 
 function samePoint(a: PointMm, b: PointMm): boolean {
   return a.x === b.x && a.y === b.y
+}
+
+function sameHeightfield(a: TerrainHeightfieldV2 | undefined, b: TerrainHeightfieldV2 | undefined): boolean {
+  return a === b || (a !== undefined && b !== undefined && samePoint(a.originMm, b.originMm)
+    && a.cellSizeMm === b.cellSizeMm && a.cols === b.cols && a.rows === b.rows
+    && a.rleMm.length === b.rleMm.length && a.rleMm.every((value, i) => value === b.rleMm[i]))
 }
 
 function projectToSegment(pt: PointMm, a: PointMm, b: PointMm) {
@@ -223,16 +220,12 @@ function clippedFootprint(prop: PropV2, box: BoundsMm): PointMm[] {
   return points
 }
 
-function toRing(points: PointMm[]): Ring {
-  return points.map(({ x, y }) => [x, y])
-}
-
-function exposedFootprint(view: WorldViewV2, points: PointMm[], masks: Ring[][]): boolean {
+function exposedFootprint(view: WorldViewV2, points: PointMm[], hasUnmaskedArea?: (points: PointMm[]) => boolean): boolean {
   if (!points.length) return false
-  if (!masks.length || points.some(point => !maskedForPlayer(view, point))) return true
+  if (!hasUnmaskedArea || points.some(point => !maskedForPlayer(view, point))) return true
   const first = points[0]
   const axis = points.every(p => p.y === first.y) ? 'x' : points.every(p => p.x === first.x) ? 'y' : null
-  if (!axis) return polygonClipping.difference([toRing(points)], ...masks).length > 0
+  if (!axis) return hasUnmaskedArea(points)
 
   // A zero-area contact can cross a gap between masks. Test each interval between mask edges.
   const across = axis === 'x' ? 'y' : 'x'
@@ -258,12 +251,11 @@ export function hitTestRectWorldView2D(source: WorldViewV2, rectMm: BoundsMm): H
   const view = visibleLayerView2D(source)
   const box = boundsBetween(rectMm, { x: rectMm.x + rectMm.width, y: rectMm.y + rectMm.height })
   const contains = (p: PointMm) => p.x >= box.x && p.x <= box.x + box.width && p.y >= box.y && p.y <= box.y + box.height
-  const maskRings = view.audience === 'player' ? view.privacyMasks.map(mask =>
-    [mask.outerMm, ...mask.holesMm].map(toRing)) : []
+  const hasUnmaskedArea = view.audience === 'player' && view.privacyMasks.length ? createUnmaskedAreaTest(view.privacyMasks) : undefined
   const hits: HitResult2D[] = []
   for (const prop of view.props) {
     if (maskedForPlayer(view, prop.positionMm)) continue
-    if (contains(prop.positionMm) || exposedFootprint(view, clippedFootprint(prop, box), maskRings)) hits.push({ kind: 'prop', id: prop.id })
+    if (contains(prop.positionMm) || exposedFootprint(view, clippedFootprint(prop, box), hasUnmaskedArea)) hits.push({ kind: 'prop', id: prop.id })
   }
   for (const [kind, entities] of [['light', view.lights], ['note', view.notes]] as const) {
     for (const entity of entities) {
@@ -317,6 +309,13 @@ export interface EditorToolConfig2D {
   lightRadiusMm?: number
 }
 
+export interface TerrainSculptConfig {
+  mode: TerrainBrushMode
+  radiusMm: number
+  strengthMm: number
+  targetElevationMm?: number
+}
+
 export type EditorDraft2D =
   | { tool: 'room' | 'terrain' | 'water' | 'mask'; polygonMm: PointMm[] }
   | { tool: 'wall'; startMm: PointMm; endMm: PointMm; thicknessMm: number }
@@ -335,6 +334,7 @@ export interface Editor2DCallbacks {
   onCreate?(draft: EditorDraft2D): void
   onMoveProp?(id: Id, newPosMm: PointMm): void
   onAddPropSightline?(propId: Id, segmentLocalMm: [PointMm, PointMm]): void
+  onCommitHeightfield?: (heightfield: TerrainHeightfieldV2) => void
 }
 
 export interface Canvas2DEditorOptions extends Editor2DCallbacks {
@@ -344,7 +344,11 @@ export interface Canvas2DEditorOptions extends Editor2DCallbacks {
 
 type RectTool = 'room' | 'terrain' | 'water' | 'mask'
 type PathTool = PathV2['kind']
+type TerrainSculptGesture = {
+  kind: 'sculpt'; pointerId: number; config: TerrainSculptConfig; base: TerrainHeightfieldV2; draft: TerrainHeightfieldV2; lastDabMm: PointMm
+}
 type Gesture =
+  | TerrainSculptGesture
   | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm }
   | { kind: 'draw'; pointerId: number; startPx: ScreenPoint; startMm: PointMm }
   | { kind: 'sightline'; pointerId: number; startMm: PointMm; propId: Id; transform: PropPlanTransform }
@@ -380,11 +384,11 @@ function clampZoom(zoom: number): number {
   return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom))
 }
 
-function isRectTool(tool: EditorTool2D): tool is RectTool {
+function isRectTool(tool: Tool2D): tool is RectTool {
   return tool === 'room' || tool === 'terrain' || tool === 'water' || tool === 'mask'
 }
 
-function isPathTool(tool: EditorTool2D): tool is PathTool {
+function isPathTool(tool: Tool2D): tool is PathTool {
   return tool === 'road' || tool === 'bridge' || tool === 'stairs' || tool === 'ramp'
 }
 
@@ -455,8 +459,9 @@ export class SceneweaveCanvas2DEditor {
   private movables: ReturnType<typeof indexMovables> = new Map()
   private viewport: Viewport2D = { centerMm: { x: 0, y: 0 }, zoomPxPerM: defaultPanZoom, widthPx: 1, heightPx: 1 }
   private options: Render2DOptions
-  private tool: EditorTool2D = 'select'
+  private tool: Tool2D = 'select'
   private toolConfig: EditorToolConfig2D = {}
+  private terrainSculptConfig: TerrainSculptConfig = { mode: 'raise', radiusMm: 2000, strengthMm: 500 }
   private sightlineEditPropId: Id | null = null
   private cursor: ScreenPoint | null = null
   private hoveredId: Id | null = null
@@ -517,7 +522,8 @@ export class SceneweaveCanvas2DEditor {
     if (scopeChanged) this.sightlineEditPropId = null
     const sightlineChanged = gesture?.kind === 'sightline' && (!target || target.rotationDeg !== gesture.transform.rotationDeg
       || (target.scale ?? 1) !== (gesture.transform.scale ?? 1) || !samePoint(target.positionMm, gesture.transform.positionMm))
-    if (scopeChanged || sightlineChanged || (gesture?.kind === 'move' && gesture.items.some(item => {
+    const heightfieldChanged = gesture?.kind === 'sculpt' && !sameHeightfield(this.view?.floor.heightfield, view.floor.heightfield)
+    if (scopeChanged || sightlineChanged || heightfieldChanged || (gesture?.kind === 'move' && gesture.items.some(item => {
       const current = this.movables.get(item.id)
       return current?.kind !== item.kind || current.locked || !samePoint(current.positionMm, gesture.origins.get(item.id)!)
     }))) this.cancelDraft()
@@ -532,13 +538,23 @@ export class SceneweaveCanvas2DEditor {
     this.invalidate()
   }
 
-  setTool(tool: EditorTool2D, toolConfig: EditorToolConfig2D = {}): void {
+  setTool(tool: Tool2D, toolConfig: EditorToolConfig2D = {}): void {
     this.cancelDraft()
     if (tool !== this.tool) this.sightlineEditPropId = null
     this.tool = tool
     this.toolConfig = toolConfig
     this.rotationDeg = toolConfig.prop?.rotationDeg ?? 0
     this.refreshHover()
+    this.invalidate()
+  }
+
+  setTerrainSculptConfig(config: TerrainSculptConfig): void {
+    const { radiusMm, strengthMm, targetElevationMm } = config
+    if (!Number.isFinite(radiusMm) || radiusMm < 0 || !Number.isFinite(strengthMm) || strengthMm < 0
+      || (targetElevationMm !== undefined && !Number.isFinite(targetElevationMm))) {
+      throw new RangeError('Invalid terrain sculpt config')
+    }
+    this.terrainSculptConfig = { ...config }
     this.invalidate()
   }
 
@@ -599,6 +615,10 @@ export class SceneweaveCanvas2DEditor {
     this.invalidate()
   }
 
+  setOverlayDrawers(drawers: readonly CanvasOverlayDrawerV2[]): void {
+    if (!this.disposed) this.setOptions({ overlayDrawers: [...drawers] })
+  }
+
   getViewport(): Viewport2D {
     return { ...this.viewport, centerMm: { ...this.viewport.centerMm } }
   }
@@ -626,6 +646,7 @@ export class SceneweaveCanvas2DEditor {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.options = { ...this.options, overlayDrawers: undefined }
     this.controller.abort()
     this.observer?.disconnect()
     if (this.frame !== undefined) this.host?.cancelAnimationFrame(this.frame)
@@ -675,6 +696,8 @@ export class SceneweaveCanvas2DEditor {
         return origin ? { ...entity, positionMm: { x: origin.x + gesture.deltaMm.x, y: origin.y + gesture.deltaMm.y } } : entity
       })
       view = { ...view, props: preview(view.props), lights: preview(view.lights), notes: preview(view.notes) }
+    } else if (gesture?.kind === 'sculpt') {
+      view = { ...view, floor: { ...view.floor, heightfield: gesture.draft } }
     }
     this.ctx.setTransform(this.canvas.width / this.viewport.widthPx, 0, 0, this.canvas.height / this.viewport.heightPx, 0, 0)
     renderWorldView2D(this.ctx, view, this.viewport, {
@@ -751,6 +774,10 @@ export class SceneweaveCanvas2DEditor {
       return pointsMm.length ? { kind: 'polyline', pointsMm, widthMm: this.pathWidth() } : null
     }
     if (!screen) return null
+    if (tool === 'terrain-sculpt' && !this.pinch) {
+      const { mode, radiusMm } = this.gesture?.kind === 'sculpt' ? this.gesture.config : this.terrainSculptConfig
+      return { kind: 'terrainBrush', pointMm: screenToWorldMm(screen, this.viewport), mode, radiusMm }
+    }
     if (tool === 'door' || tool === 'window') {
       const snap = this.openingAt(screen, tool)
       return snap && { kind: 'wallSnap', opening: tool, ...snap }
@@ -864,6 +891,22 @@ export class SceneweaveCanvas2DEditor {
     } else this.callbacks.onBatchMove?.(items, deltaMm)
   }
 
+  private beginSculpt(view: WorldViewV2, pointerId: number, point: ScreenPoint): TerrainSculptGesture {
+    const centerMm = screenToWorldMm(point, this.viewport)
+    const base = view.floor.heightfield ?? createEmptyHeightfield(view.boundsMm, 1000)
+    const brush = this.terrainSculptConfig
+    const config = brush.mode === 'flatten' && brush.targetElevationMm === undefined
+      ? { ...brush, targetElevationMm: sampleHeightfieldMm(base, centerMm.x, centerMm.y) } : brush
+    return { kind: 'sculpt', pointerId, config, base, lastDabMm: centerMm, draft: applyTerrainBrush(base, { ...config, centerMm }) }
+  }
+
+  private sculptPreview(gesture: TerrainSculptGesture, point: ScreenPoint): void {
+    const centerMm = screenToWorldMm(point, this.viewport)
+    if (distance(centerMm, gesture.lastDabMm) < gesture.config.radiusMm * 0.2) return
+    gesture.draft = applyTerrainBrush(gesture.draft, { ...gesture.config, centerMm })
+    gesture.lastDabMm = centerMm
+  }
+
   private panPreview(gesture: Extract<Gesture, { kind: 'pan' }>, point: ScreenPoint): void {
     const delta = 1000 / this.viewport.zoomPxPerM
     this.viewport.centerMm = {
@@ -942,7 +985,10 @@ export class SceneweaveCanvas2DEditor {
         transform: { positionMm: { ...prop.positionMm }, rotationDeg: prop.rotationDeg, scale: prop.scale },
       }
     } else if (this.tool === 'select') this.gesture = this.beginSelection(point, event)
-    else if (this.view.audience === 'gm') this.gesture = { kind: 'draw', pointerId, startPx: point, startMm: this.drawPoint(point) }
+    else if (this.view.audience === 'gm') {
+      this.gesture = this.tool === 'terrain-sculpt' ? this.beginSculpt(this.view, pointerId, point)
+        : { kind: 'draw', pointerId, startPx: point, startMm: this.drawPoint(point) }
+    }
     if (this.gesture && event.pointerType !== 'touch') this.canvas.setPointerCapture(pointerId)
     this.refreshHover()
     this.invalidate()
@@ -972,6 +1018,7 @@ export class SceneweaveCanvas2DEditor {
     if (gesture?.kind === 'pan') this.panPreview(gesture, point)
     if (gesture?.kind === 'move') this.movePreview(gesture, point)
     if (gesture?.kind === 'marquee') this.marqueePreview(gesture, point)
+    if (gesture?.kind === 'sculpt') this.sculptPreview(gesture, point)
     this.refreshHover()
     this.invalidate()
   }
@@ -991,6 +1038,10 @@ export class SceneweaveCanvas2DEditor {
     }
     if (gesture.kind === 'draw') this.commitDrawing(gesture, point)
     if (gesture.kind === 'move') this.finishMove(gesture, point)
+    if (gesture.kind === 'sculpt') {
+      this.sculptPreview(gesture, point)
+      if (gesture.draft !== gesture.base) this.callbacks.onCommitHeightfield?.(gesture.draft)
+    }
     if (gesture.kind === 'marquee' && this.view) {
       this.marqueePreview(gesture, point)
       if (gesture.bounds) {

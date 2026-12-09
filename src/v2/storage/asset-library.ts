@@ -3,9 +3,8 @@ import type { Table } from 'dexie'
 import { strToU8, Unzip, UnzipInflate, unzipSync, zipSync } from 'fflate'
 import type { UnzipFileInfo, Zippable } from 'fflate'
 import { z } from 'zod'
-import { inspectImageBytes } from '../core/image-inspect.js'
-import { assertSafeJsonKeys, propSchema } from '../core/validate.js'
-import type { EmbeddedAssetV2, Id, PointMm, PropCategory, PropV2, PropVolumeKind } from '../core/world.js'
+import { assertSafeJsonKeys, inspectImageBytes, propSchema } from '@sceneweave/core'
+import type { EmbeddedAssetV2, Id, PointMm, PropCategory, PropV2, PropVolumeKind } from '@sceneweave/core'
 
 export interface PersonalAssetBinaryV2 {
   mimeType: EmbeddedAssetV2['mimeType']

@@ -4,27 +4,33 @@ import {
 import { lazy, Suspense, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { BufferGeometry, Camera, Material, Object3D, Texture } from 'three'
-import { ARCHIVE_LIMITS, inspectImageBytes } from '../core/image-inspect.js'
-import { filterWorldForAudience, pointInPolygonMm } from '../core/audience.js'
-import { buildDefaultPropSightlinesMm, isLayerLocked, WorldStore, type BatchEntityRef } from '../core/commands.js'
-import { PackRegistry } from '../core/registry.js'
-import { computeClearanceWarnings } from '../core/topology.js'
+import {
+  ARCHIVE_LIMITS, buildDefaultPropSightlinesMm, computeClearanceWarnings, filterWorldForAudience, inspectImageBytes as inspectStaticImageBytes,
+  isLayerLocked, PackRegistry, pointInPolygonMm, WorldStore, type BatchEntityRef,
+} from '@sceneweave/core'
 import type {
   ArtStyle2D, Audience, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, Id, MaterialCategory, PathV2, PointMm, PropV2,
-  RoofMaterialKind, RoofMode, RoofStyle, TimeOfDay, Visibility, WallStyleKind, WeatherKind, WorldDocumentV2, WorldViewV2,
-} from '../core/world.js'
-import type { ThreeThemePack } from '../render/three/architecture.js'
-import { SceneweaveCanvas2DEditor } from '../render/canvas2d/editor2d.js'
-import { visibleLayerView2D } from '../render/canvas2d/renderer2d.js'
-import type { Editor2DCallbacks, EditorDraft2D, EditorTool2D, HitResult2D, PropStamp2D } from '../render/canvas2d/editor2d.js'
-import type { RenderMetrics3D, SceneweaveThreeEngine, StackedFloorView3D, SurfaceTextureMode, ThreeQuality } from '../render/three/engine.js'
-import type { bakePropTopDownDataUrl } from '../render/three/prop-adapter.js'
-import { createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportAssetLibraryZip, importAssetLibraryZip } from '../storage/asset-library.js'
-import type { PersonalAssetItemV2 } from '../storage/asset-library.js'
+  RoofMaterialKind, RoofMode, RoofStyle, StageMode3D, TimeOfDay, Visibility, WallStyleKind, WeatherKind, WorldDocumentV2, WorldViewV2,
+} from '@sceneweave/core'
+import { worldKitGameplayPlugin } from '@sceneweave/ext-worldkit-gameplay'
+import { atmospherePlusPlugin } from '@sceneweave/ext-atmosphere-plus'
+import { surfaceMaterialsPlugin } from '@sceneweave/ext-surface-materials'
+import { walkthroughPlugin } from '@sceneweave/ext-walkthrough'
+import { directorPlugin } from '@sceneweave/ext-director'
 import {
+  SceneweaveCanvas2DEditor, visibleLayerView2D, type Editor2DCallbacks, type EditorDraft2D, type HitResult2D, type PropStamp2D, type Tool2D,
+} from '@sceneweave/render-canvas2d'
+import { hasNonZeroHeightfield, heightfieldFromGrayscale, type TerrainBrushMode } from '@sceneweave/terrain'
+import type {
+  bakePropTopDownDataUrl, RenderMetrics3D, SceneweaveThreeEngine, StackedFloorView3D, SurfaceTextureMode, ThreeQuality, ThreeThemePack,
+} from '@sceneweave/render-three'
+import {
+  createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportAssetLibraryZip, importAssetLibraryZip,
   createTemplateLibraryStorage, exportTemplateLibraryZip, extractGroupTemplate, extractRoomTemplate, importTemplateLibraryZip, stampTemplateOntoStore,
-} from '../storage/template-library.js'
-import type { QuarterTurns, TemplateItemV2 } from '../storage/template-library.js'
+  type PersonalAssetItemV2, type QuarterTurns, type TemplateItemV2,
+} from '@sceneweave/storage'
+import { ExtensionSlotRender, ExtensionsTabPanel, useStudioExtensions, type InstalledStudioExtension } from './extension-host.js'
+import { loadThreeThemePack, STUDIO_PACK_LABELS } from './pack-registry.js'
 import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
 import type { PropCatalogItem, StudioPanelTab, StudioViewMode } from './studio-types.js'
 
@@ -53,14 +59,14 @@ const viewModes: Record<StudioViewMode, string> = { '2d': '2D 平面', split: '�
 const templateRotations = [0, 1, 2, 3] as const
 const roofModes: Record<RoofMode, string> = { exterior: '带顶', cutaway: '剖切', floor: '分层' }
 const audiences: Record<Audience, string> = { gm: '主持人 GM', player: '玩家' }
-const tabs: Record<StudioPanelTab, string> = { build: '建筑', terrain: '地形', props: '物件', atmosphere: '氛围', layers: '图层', privacy: '保密' }
-const packs = {
-  'fantasy-medieval': '奇幻中世纪',
-  'cyberpunk-industrial': '工业赛博朋克',
-  'cthulhu-investigation': '克苏鲁调查',
-  'modern-urban': '现代都市',
-  'ocean-archipelago': '远洋海岛',
-} as const
+const tabs: Record<StudioPanelTab, string> = { build: '建筑', terrain: '地形', props: '物件', atmosphere: '氛围', layers: '图层', privacy: '保密', extensions: '扩展' }
+const defaultExtensions: readonly InstalledStudioExtension[] = [
+  worldKitGameplayPlugin,
+  atmospherePlusPlugin,
+  surfaceMaterialsPlugin,
+  walkthroughPlugin,
+  directorPlugin,
+]
 const threeQualities: Record<ThreeQuality, string> = { high: '高画质', balanced: '流畅模式' }
 const threeQualityKey = 'sceneweave-v2-three-quality'
 
@@ -99,10 +105,12 @@ const propCategories = Object.fromEntries(PROP_CATALOG.map(item => [item.categor
 const propScales = { '0.8': '0.8×', '1': '1.0×', '1.25': '1.25×' }
 const pathWidths = { '1200': '1.2 m', '1600': '1.6 m', '2400': '2.4 m' }
 const buildTools = { select: '选择/移动', room: '画房间（自动共墙）', wall: '画墙', door: '开门', window: '开窗' }
-const toolHints: Record<EditorTool2D, string> = {
+const sculptModes: Record<TerrainBrushMode, string> = { raise: '抬升', lower: '凹陷', smooth: '平滑', flatten: '整平' }
+const stageModes: Record<StageMode3D, string> = { plinth: '沙盘底座', landscape: '无限远景山丘' }
+const toolHints: Record<Tool2D, string> = {
   select: '点击选择 · 拖动物件移动', room: '拖出房间 · 邻接边自动共墙', wall: '拖动绘制墙段', door: '点击墙面安装门', window: '点击墙面安装窗',
   terrain: '拖出地面区域', water: '拖出水域', road: '逐点绘制 · 双击或 Enter 完成', bridge: '逐点绘制 · 双击或 Enter 完成',
-  stairs: '逐点绘制楼梯 · 双击或 Enter 完成', ramp: '逐点绘制坡道 · 双击或 Enter 完成',
+  stairs: '逐点绘制楼梯 · 双击或 Enter 完成', ramp: '逐点绘制坡道 · 双击或 Enter 完成', 'terrain-sculpt': '拖动雕塑地形',
   prop: '点击放置 · R 旋转印章', light: '点击放置光源', mask: '拖出玩家遮罩', note: '点击放置注记',
 }
 const geometryCollections = ['layers', 'floors', 'buildings', 'rooms', 'walls', 'terrainAreas', 'paths', 'props', 'lights', 'privacyMasks', 'notes', 'assets'] as const
@@ -264,7 +272,7 @@ async function readPropFile(file: File, kind: 'model' | 'image'): Promise<{
     const dataUrl = await readDataUrl(new Blob([bytes], { type: mimeType }))
     return { asset: { id: crypto.randomUUID(), mimeType, dataUrl }, sizeMm, volumeKind: 'box' }
   }
-  const { mimeType, width, height } = inspectImageBytes(new Uint8Array(bytes), false)
+  const { mimeType, width, height } = inspectStaticImageBytes(new Uint8Array(bytes), false)
   if (mimeType !== 'image/png' && mimeType !== 'image/webp') throw new Error('请选择静态 PNG 或 WebP 图像。')
   const blob = new Blob([bytes], { type: mimeType })
   const bitmap = await createImageBitmap(blob)
@@ -281,6 +289,33 @@ async function readPropFile(file: File, kind: 'model' | 'image'): Promise<{
   return { asset: { id: crypto.randomUUID(), mimeType, dataUrl, pixelWidth: width, pixelHeight: height }, sizeMm, volumeKind: 'flat' }
 }
 
+async function readGrayscaleHeightmap(file: File) {
+  if (file.size > ARCHIVE_LIMITS.imageBytes) throw new Error('请选择 20 MiB 以内的高度图。')
+  const bytes = await file.arrayBuffer()
+  const { mimeType } = inspectStaticImageBytes(new Uint8Array(bytes), false)
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: mimeType }))
+  try {
+    const scale = Math.min(1, 128 / Math.max(bitmap.width, bitmap.height))
+    const width = Math.max(1, Math.round(bitmap.width * scale))
+    const height = Math.max(1, Math.round(bitmap.height * scale))
+    const surface = document.createElement('canvas')
+    surface.width = width
+    surface.height = height
+    const context = surface.getContext('2d')
+    if (!context) throw new Error('无法读取高度图像素。')
+    context.drawImage(bitmap, 0, 0, width, height)
+    const rgba = context.getImageData(0, 0, width, height).data
+    const grayscale = new Uint8Array(width * height)
+    for (let index = 0; index < grayscale.length; index++) {
+      const offset = index * 4
+      grayscale[index] = Math.round(0.299 * rgba[offset] + 0.587 * rgba[offset + 1] + 0.114 * rgba[offset + 2])
+    }
+    return { width, height, grayscale }
+  } finally {
+    bitmap.close()
+  }
+}
+
 declare global {
   interface Window {
     readonly __sceneweave3dMetrics?: () => RenderMetrics3D
@@ -295,19 +330,9 @@ interface ThreeRuntime {
   camera?: Camera
 }
 
-async function loadThreePack(packId: string): Promise<ThreeThemePack> {
-  switch (packId) {
-    case 'cyberpunk-industrial': return (await import('../packs/cyberpunk-industrial/index.js')).createCyberpunkIndustrialPack()
-    case 'cthulhu-investigation': return (await import('../packs/cthulhu-investigation/index.js')).createCthulhuInvestigationPack()
-    case 'modern-urban': return (await import('../packs/modern-urban/index.js')).createModernUrbanPack()
-    case 'ocean-archipelago': return (await import('../packs/ocean-archipelago/index.js')).createOceanArchipelagoPack()
-    default: return (await import('../packs/fantasy-medieval/index.js')).createFantasyMedievalPack()
-  }
-}
-
 async function startThree(host: HTMLDivElement, options: ConstructorParameters<typeof SceneweaveThreeEngine>[1]): Promise<ThreeRuntime> {
-  const [{ SceneweaveThreeEngine: Engine }, { bakePropTopDownDataUrl: bake }, three] = await Promise.all([
-    import('../render/three/engine.js'), import('../render/three/prop-adapter.js'), import('three'),
+  const [{ SceneweaveThreeEngine: Engine, bakePropTopDownDataUrl: bake }, three] = await Promise.all([
+    import('@sceneweave/render-three'), import('three'),
   ])
   return { engine: new Engine(host, options), registry: new PackRegistry(), bake, three }
 }
@@ -351,10 +376,10 @@ async function waitForSceneAssets(root: Object3D, cancelled: () => boolean = () 
 }
 
 async function exportGlb(view: WorldViewV2, surfaceMode: SurfaceTextureMode, quality: ThreeQuality): Promise<Uint8Array> {
-  const { exportThreeGroupToGlb } = await import('../exporters/glb-exporter.js')
+  const { exportThreeGroupToGlb } = await import('@sceneweave/exporters/glb')
   const runtime = await startThree(document.createElement('div'), { surfaceTextureMode: surfaceMode, quality })
   try {
-    const pack = await loadThreePack(view.packId)
+    const pack = await loadThreeThemePack(view.packId)
     runtime.registry.registerPack(pack)
     runtime.engine.setRoofMode('exterior')
     runtime.engine.loadView(view, pack)
@@ -389,9 +414,8 @@ async function bakeSelectedProp(runtime: ThreeRuntime, pack: ThreeThemePack, vie
 }
 
 async function bakeImportedModel(prop: PropV2, view: WorldViewV2): Promise<EmbeddedAssetV2> {
-  const [{ buildPropNode, bakePropTopDownDataUrl }, { ResourceTracker }, pack] = await Promise.all([
-    import('../render/three/prop-adapter.js'), import('../render/three/resource-tracker.js'),
-    loadThreePack(view.packId),
+  const [{ buildPropNode, bakePropTopDownDataUrl, ResourceTracker }, pack] = await Promise.all([
+    import('@sceneweave/render-three'), loadThreeThemePack(view.packId),
   ])
   const tracker = new ResourceTracker()
   try {
@@ -499,13 +523,15 @@ function pointOnPropPlane(runtime: ThreeRuntime, event: ReactPointerEvent<HTMLDi
 }
 
 interface WorkspaceProps {
+  plugins?: readonly InstalledStudioExtension[]
   store: WorldStore
   saveStatus: StudioSaveStatus
   onHome: () => void
   onRetrySave: () => void
 }
 
-export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: WorkspaceProps) {
+export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, plugins = defaultExtensions }: WorkspaceProps) {
+  const { host: extensionHost, enabledPlugins } = useStudioExtensions(plugins)
   const doc = useSyncExternalStore(store.subscribe, store.getSnapshot)
   const [viewMode, setViewMode] = useState<StudioViewMode>('2d')
   const [audience, setAudience] = useState<Audience>('gm')
@@ -517,7 +543,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   const [camera, setCamera] = useState<CameraPreset>('overview')
   const [tab, setTab] = useState<StudioPanelTab>('build')
   const [drawerOpen, setDrawerOpen] = useState(() => typeof window === 'undefined' ? true : window.innerWidth >= 900)
-  const [tool, setTool] = useState<EditorTool2D>('select')
+  const [tool, setTool] = useState<Tool2D>('select')
   const [selectedItems, setSelectedItems] = useState<HitResult2D[]>([])
   const [clipboard, setClipboard] = useState<BatchEntityRef[]>([])
   const [contextMenu, setContextMenu] = useState<ContextTarget | null>(null)
@@ -534,12 +560,17 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   const [saveToLibrary, setSaveToLibrary] = useState(true)
   const libraryInput = useRef<HTMLInputElement>(null)
   const underlayInput = useRef<HTMLInputElement>(null)
+  const heightmapInput = useRef<HTMLInputElement>(null)
   const [showGrid, setShowGrid] = useState(true)
   const [showClearance, setShowClearance] = useState(false)
   const [roomMaterial, setRoomMaterial] = useState<MaterialCategory>('wood-floor')
   const [wallStyle, setWallStyle] = useState<WallStyleKind>('tavern-masonry')
   const [defaultVisibility, setDefaultVisibility] = useState<Visibility>('public')
   const [terrainMaterial, setTerrainMaterial] = useState<keyof typeof terrainMaterials>('ground-grass')
+  const [sculptMode, setSculptMode] = useState<TerrainBrushMode>('raise')
+  const [sculptRadiusMm, setSculptRadiusMm] = useState(2500)
+  const [sculptStrengthMm, setSculptStrengthMm] = useState(400)
+  const [importingHeightmap, setImportingHeightmap] = useState(false)
   const [roadMaterial, setRoadMaterial] = useState<keyof typeof roadMaterials>('path-gravel')
   const [pathWidth, setPathWidth] = useState<keyof typeof pathWidths>('1600')
   const [pathSettings, setPathSettings] = useState<InclinedPathSettings>({
@@ -577,10 +608,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   const isGM = audience === 'gm'
   const show2D = viewMode !== '3d'
   const show3D = viewMode !== '2d'
-  const threePackId = Object.hasOwn(packs, doc.packId) ? doc.packId : 'fantasy-medieval'
+  const threePackId = Object.hasOwn(STUDIO_PACK_LABELS, doc.packId) ? doc.packId : 'fantasy-medieval'
   const activeThreePack = threePack?.id === threePackId ? threePack : null
   const activeFloor = doc.floors.find(floor => floor.id === floorId) ?? doc.floors[0]
-  const floorView = useMemo(() => filterWorldForAudience(doc, audience, activeFloor.id), [doc, audience, activeFloor.id])
+  const floorView = useMemo(() => filterWorldForAudience(doc, audience, activeFloor.id), [doc, audience, activeFloor.id, enabledPlugins])
   const view = useMemo(() => visibleLayerView2D(floorView), [floorView])
   const layers = useMemo(() => (doc.layers ?? []).toSorted((a, b) => a.order - b.order), [doc.layers])
   const visibleSelection = useMemo(() => selectedItems.filter(item => selectedInView(view, item)), [view, selectedItems])
@@ -594,6 +625,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   const selectedPath = hit?.kind === 'path' ? view.paths.find(path => path.id === hit.id) : undefined
   const selectedArea = hit?.kind === 'terrainArea' ? view.terrainAreas.find(area => area.id === hit.id) : undefined
   const selectedProp = hit?.kind === 'prop' ? view.props.find(prop => prop.id === hit.id) : undefined
+  const slotContext = { view, selectedProp, store }
   const selectedLight = hit?.kind === 'light' ? view.lights.find(light => light.id === hit.id) : undefined
   const selectedNote = hit?.kind === 'note' ? view.notes.find(note => note.id === hit.id) : undefined
   const layerOwner = selectedRoom ?? selectedWall ?? selectedArea ?? selectedPath ?? selectedProp ?? selectedLight ?? selectedNote
@@ -639,7 +671,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
     if (id) selectHit({ kind, id })
   }
 
-  function chooseTool(next: EditorTool2D) {
+  function chooseTool(next: Tool2D) {
     setSightlineEditPropId(null)
     setTool(next)
     if (viewMode === '3d' && next !== 'select' && next !== 'prop') setViewMode('split')
@@ -988,6 +1020,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
       },
       onSelectionChange: setSelectedItems,
       onCreate: createDraft, onMoveProp: moveProp,
+      onCommitHeightfield(heightfield) {
+        if (isGM && !modal) apply(() => store.setFloorHeightfield(activeFloor.id, heightfield))
+      },
       onAddPropSightline(propId, segment) {
         if (!editingSightlines || modal || sightlineEditPropId !== propId) return
         const prop = store.getSnapshot().props.find(item => item.id === propId)
@@ -1016,18 +1051,21 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
       onContextMenu: info => editorCallbacks.current.onContextMenu?.(info),
       onCreate: draft => editorCallbacks.current.onCreate?.(draft),
       onMoveProp: (id, position) => editorCallbacks.current.onMoveProp?.(id, position),
+      onCommitHeightfield: heightfield => editorCallbacks.current.onCommitHeightfield?.(heightfield),
       onAddPropSightline: (id, segment) => editorCallbacks.current.onAddPropSightline?.(id, segment),
     })
     const cancel = () => stopDrag()
     editor.current = instance
+    const detachOverlays = extensionHost.attachCanvas(instance)
     window.addEventListener('blur', cancel)
     return () => {
       window.removeEventListener('blur', cancel)
       cancel()
+      detachOverlays()
       instance.dispose()
       editor.current = null
     }
-  }, [show2D, audience])
+  }, [show2D, audience, extensionHost])
 
   useLayoutEffect(() => {
     editor.current?.setView(view)
@@ -1046,6 +1084,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
     stopDrag()
     editor.current?.setTool(isGM ? tool : 'select', { pathWidthMm, prop })
   }, [show2D, isGM, tool, stamp, pathWidthMm])
+
+  useLayoutEffect(() => {
+    editor.current?.setTerrainSculptConfig({ mode: sculptMode, radiusMm: sculptRadiusMm, strengthMm: sculptStrengthMm })
+  }, [show2D, audience, extensionHost, sculptMode, sculptRadiusMm, sculptStrengthMm])
 
   useLayoutEffect(() => {
     editor.current?.setSightlineEditPropId(editingSightlines ? sightlineEditPropId : null)
@@ -1102,7 +1144,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
     }
     let cancelled = false
     setThreeError(null)
-    void loadThreePack(threePackId).then(pack => {
+    void loadThreeThemePack(threePackId).then(pack => {
       if (cancelled) return pack.disposeTextures()
       runtime.registry.registerPack(pack)
       setThreePack(pack)
@@ -1138,7 +1180,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
         stopThreeDrag()
         engine.loadView(view, viewportPack(activeThreePack, view))
         captureSceneCamera(runtime, engine.getExportSceneRoot())
-      } else if (previous.view.environment !== view.environment) engine.setEnvironment(view.environment)
+      } else if (previous.view !== view) {
+        if (previous.view.environment !== view.environment) engine.setEnvironment(view.environment)
+        engine.syncLayerView(view)
+      }
       if (previous?.runtime !== runtime || previous.view !== view || previous.stackFloors !== stackFloors) {
         engine.setMultiFloorContext(getStackedFloorViews(doc, audience, activeFloor, stackFloors))
       }
@@ -1155,6 +1200,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
       syncingSelection.current = false
     }
   }, [show3D, runtime, activeThreePack, doc, view, audience, activeFloor, stackFloors, selectedProp?.id])
+
+  useLayoutEffect(() => {
+    if (show3D && runtime && activeThreePack && !threeError && applied.current?.runtime === runtime && applied.current.view.audience === audience) {
+      return extensionHost.attachThree(runtime.engine)
+    }
+  }, [extensionHost, show3D, runtime, activeThreePack, audience, threeError])
 
   useLayoutEffect(() => {
     if (!show3D || !runtime) return
@@ -1513,7 +1564,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
     try {
       if (file.size > ARCHIVE_LIMITS.imageBytes) throw new Error('请选择 20 MiB 以内的底图。')
       const buffer = await file.arrayBuffer()
-      const { mimeType, width, height } = inspectImageBytes(new Uint8Array(buffer), false)
+      const { mimeType, width, height } = inspectStaticImageBytes(new Uint8Array(buffer), false)
       const blob = new Blob([buffer], { type: mimeType })
       const bitmap = await createImageBitmap(blob)
       bitmap.close()
@@ -1533,8 +1584,36 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
     } catch (error) { setEditError(`无法导入底图 · ${detail(error)}`) }
   }
 
+  async function importHeightmap(file: File) {
+    if (!isGM || importingHeightmap) return
+    const floorId = activeFloor.id
+    setImportingHeightmap(true)
+    setEditError(null)
+    try {
+      const image = await readGrayscaleHeightmap(file)
+      const scope = currentScope.current
+      if (!scope?.gm || scope.floor !== floorId) return
+      const floor = store.getSnapshot().floors.find(item => item.id === floorId)
+      if (!floor) return
+      const { x, y, width, height } = floor.boundsMm
+      const heightfield = heightfieldFromGrayscale({
+        ...image, originMm: { x, y }, spanWidthMm: width, spanDepthMm: height,
+        cellSizeMm: 1000, minElevationMm: -1000, maxElevationMm: 4000,
+      })
+      store.setFloorHeightfield(floor.id, heightfield)
+    } catch (error) {
+      if (currentScope.current?.gm && currentScope.current.floor === floorId) {
+        setEditError(`无法导入高度图 · ${detail(error)}`)
+      }
+    } finally {
+      if (currentScope.current) setImportingHeightmap(false)
+    }
+  }
+
   function renderTerrain() {
     const underlay = activeFloor.underlay
+    const radiusMetres = `${sculptRadiusMm / 1000} m`
+    const strengthMillimetres = `${sculptStrengthMm} mm`
     const update = (patch: Partial<FloorUnderlayV2>) => underlay && apply(() => store.setFloorUnderlay(activeFloor.id, { ...underlay, ...patch }))
     const terrainTools = { select: '选择/移动', terrain: '绘制地面', water: '绘制水域/溪流', road: '绘制道路',
       bridge: doc.packId === 'cyberpunk-industrial' ? '架设钢桥' : '架设木桥', stairs: '绘制楼梯', ramp: '绘制坡道' }
@@ -1561,6 +1640,36 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
         {renderLayerField()}
         <DeleteButton onClick={() => apply(() => store.deleteTerrainArea(selectedArea.id))} />
       </PanelSection>}
+      <PanelSection title="地形起伏雕塑">
+        <button type="button" className="sw-button" aria-pressed={tool === 'terrain-sculpt'}
+          onClick={() => chooseTool('terrain-sculpt')}>地形雕塑</button>
+        <Segmented label="雕塑笔刷" choices={sculptModes} value={sculptMode} onChange={mode => {
+          setSculptMode(mode)
+          chooseTool('terrain-sculpt')
+        }} />
+        <label className="sw-field"><span>笔刷半径 · {radiusMetres}</span>
+          <input type="range" aria-label="笔刷半径" aria-valuetext={radiusMetres} min={1000} max={6000} step={500}
+            value={sculptRadiusMm} onChange={event => setSculptRadiusMm(event.currentTarget.valueAsNumber)} /></label>
+        <label className="sw-field"><span>雕塑强度 · {strengthMillimetres}</span>
+          <input type="range" aria-label="雕塑强度" aria-valuetext={strengthMillimetres} min={100} max={1500} step={100}
+            value={sculptStrengthMm} onChange={event => setSculptStrengthMm(event.currentTarget.valueAsNumber)} /></label>
+        <div className="sw-actions">
+          <button type="button" className="sw-button" disabled={importingHeightmap}
+            onClick={() => heightmapInput.current?.click()}>导入灰度高度图 (PNG)</button>
+          <input ref={heightmapInput} type="file" hidden accept="image/png,image/webp,image/jpeg" aria-label="导入灰度高度图"
+            disabled={importingHeightmap} onChange={event => {
+              const file = event.currentTarget.files?.[0]
+              event.currentTarget.value = ''
+              if (file) void importHeightmap(file)
+            }} />
+          <button type="button" className="sw-button" disabled={!hasNonZeroHeightfield(activeFloor.heightfield)}
+            onClick={() => apply(() => store.setFloorHeightfield(activeFloor.id, undefined))}>全部整平</button>
+        </div>
+      </PanelSection>
+      <PanelSection title="3D 舞台边缘">
+        <Segmented label="3D 舞台边缘" choices={stageModes} value={doc.environment.stageMode ?? 'plinth'}
+          onChange={stageMode => store.setEnvironment({ stageMode })} />
+      </PanelSection>
       <PanelSection title="描图底图参考层">
         {underlay ? <>
           <label className="sw-field"><span>不透明度 · {Math.round(underlay.opacity * 100)}%</span>
@@ -1621,6 +1730,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
           <button className="sw-button" type="button" onClick={() => void libraryAction(() => savePersonalProp(prop))}>存入个人素材库</button>}
         <DeleteButton onClick={() => apply(() => store.deleteProp(prop.id))} />
       </div>
+      <ExtensionSlotRender slot="prop" plugins={enabledPlugins} context={slotContext} />
     </PanelSection>
   }
 
@@ -1720,7 +1830,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   function renderAtmosphere() {
     return <>
       <PanelSection title="主题包">
-        <SelectField label="地图主题" choices={packs} value={doc.packId} onChange={packId => store.setPackId(packId)} />
+        <SelectField label="地图主题" choices={STUDIO_PACK_LABELS} value={doc.packId} onChange={packId => store.setPackId(packId)} />
       </PanelSection>
       <PanelSection title="画面">
         <div className="sw-field"><span>2D / 3D 画风</span><Segmented label="画风" choices={artStyles}
@@ -1746,6 +1856,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
           {saveGroupButton}<DeleteButton disabled={selectedLocked} onClick={() => apply(() => store.deleteLight(selectedLight.id))} />
         </div></>}
       </PanelSection>
+      <ExtensionSlotRender slot="atmosphere" plugins={enabledPlugins} context={slotContext} />
     </>
   }
 
@@ -1795,7 +1906,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   }
 
   const saveGroupButton = <button type="button" className="sw-button" onClick={saveGroupTemplate}>存为布景模板</button>
-  const renderPanel = { build: renderBuild, terrain: renderTerrain, props: renderProps, atmosphere: renderAtmosphere, layers: renderLayers, privacy: renderPrivacy }
+  const renderPanel = {
+    build: renderBuild, terrain: renderTerrain, props: renderProps, atmosphere: renderAtmosphere, layers: renderLayers, privacy: renderPrivacy,
+    extensions: () => <ExtensionsTabPanel host={extensionHost} context={slotContext} />,
+  }
 
   return <main className="sw-workspace" data-view={viewMode} data-drawer={drawerOpen}>
     <div className="sw-viewport" aria-label="场景画布">
@@ -1810,6 +1924,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
           onPointerUp={event => { updateThreeDrag(event); stopThreeDrag(event, true) }}
           onPointerCancel={event => stopThreeDrag(event)} onLostPointerCapture={event => stopThreeDrag(event)} />
         {viewMode === 'split' && <span className="sw-pane-label">Three.js 3D 实时同步</span>}
+        {activeThreePack && !threeError && <div className="sw-viewport3d-extensions">
+          <ExtensionSlotRender slot="viewport3d" plugins={enabledPlugins} context={slotContext} />
+        </div>}
         {threeError ? <div className="sw-canvas-message" role="alert">
           <strong>3D 视图暂时不可用</strong><p>{threeError}</p>
           <button className="sw-button" type="button" onClick={() => setThreeAttempt(attempt => attempt + 1)}>重试 3D</button>
@@ -1853,7 +1970,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
         <nav className="sw-drawer-tabs" aria-label="编辑类别">
           {entries(tabs).map(([key, label]) => <button key={key} type="button" aria-pressed={tab === key} onClick={() => setTab(key)}>{label}</button>)}
         </nav>
-        <div className="sw-drawer-body">{renderPanel[tab]()}</div>
+        <div className="sw-drawer-body" data-tab={tab}>{renderPanel[tab]()}</div>
       </> : <div className="sw-drawer-body sw-player-panel"><strong>玩家预览</strong><p className="sw-muted">当前显示玩家可见的地图。切回主持人视角继续编辑。</p></div>}
     </aside>}
 

@@ -1,8 +1,10 @@
 import earcut from 'earcut'
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
-import type { MaterialTriple, ThemePack3D } from '../../core/pack.js'
-import type { BuildingV2, EmbeddedAssetV2, OpeningV2, PointMm, RoofMode, RoomV2, WallV2, WorldViewV2 } from '../../core/world.js'
+import type {
+  BuildingV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RoofMode, RoomV2, ThemePack3D, WallV2, WorldViewV2,
+} from '@sceneweave/core'
+import { createTerrainProvider, hasNonZeroHeightfield, type TerrainProviderV2 } from '@sceneweave/terrain'
 import type { SurfaceTextureMode } from './engine.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
@@ -58,7 +60,7 @@ export function offsetRing(ring: PlanRing, distance: number): PlanRing {
   })
 }
 
-function triangulate(rings: PlanPolygon): { points: PlanRing; indices: number[] } {
+export function triangulate(rings: PlanPolygon): { points: PlanRing; indices: number[] } {
   const points: PlanRing = []
   const holes: number[] = []
   for (const [index, ring] of rings.entries()) {
@@ -447,6 +449,31 @@ function buildWall(
   return { group, height, normal, center: new THREE.Vector2(group.position.x + dx / 2, group.position.z + dz / 2) }
 }
 
+function addWallFoundation(parent: THREE.Group, wall: WallV2, outward: THREE.Vector2, terrain: TerrainProviderV2,
+  sampleStep: number, stone: THREE.Material, repeat: Tiling | undefined, tracker: ResourceTracker): void {
+  const [a, b] = planRing([wall.startMm, wall.endMm])
+  const half = wall.thicknessMm / 2000
+  const base = wall.elevationMm / 1000
+  const length = Math.hypot(b[0] - a[0], b[1] - a[1])
+  const steps = Math.max(1, Math.min(2048, Math.ceil(length / sampleStep)))
+  let lowest = base
+  // The wall centerline is already flat. Sample the exposed face and the ground beyond the room's blend band.
+  const offsets = wall.roomIds.length ? [0, half, half + 0.5] : [-half, 0, half]
+  for (let i = 0; i <= steps; i++) {
+    const x = THREE.MathUtils.lerp(a[0], b[0], i / steps), z = THREE.MathUtils.lerp(a[1], b[1], i / steps)
+    for (const offset of offsets) lowest = Math.min(lowest, terrain.getGroundHeightAt(x + outward.x * offset, z + outward.y * offset))
+  }
+  if (lowest >= base - 0.001) return
+  const corners: PlanRing = [a, b, b, a].map(([x, z], i) => {
+    const offset = i < 2 ? -half : half
+    return [x + outward.x * offset, z + outward.y * offset]
+  })
+  if (ringArea(corners) < 0) corners.reverse()
+  // Keep the footing anchored when cutaway mode shortens the wall above it.
+  const skirt = addMesh(parent, 'wall-foundation-skirt', tracker.trackGeometry(ringStrip(corners, corners, lowest - 0.04, base, repeat)), stone)
+  skirt.userData.wallId = wall.id
+}
+
 function expandFootprint(footprint: PlanPolygon[], distance: number): PlanPolygon[] {
   if (!footprint.length || distance <= 0) return footprint
   const expanded = footprint.map(([outer, ...holes]) => [offsetRing(outer, distance), ...holes.flatMap(hole => {
@@ -723,6 +750,7 @@ function addFloor(
 
 export function buildArchitecture(
   view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
+  terrainProvider = hasNonZeroHeightfield(view.floor.heightfield) ? createTerrainProvider(view) : undefined,
 ): ArchitectureScene {
   const group = new THREE.Group()
   group.name = 'architecture'
@@ -743,10 +771,16 @@ export function buildArchitecture(
   const marker = view.audience === 'gm' && view.walls.some(wall => wall.openings.some(opening => opening.kind === 'door' && opening.secret))
     ? tracker.trackMaterial(new THREE.MeshBasicMaterial({ color: '#ecb655', transparent: true, opacity: 0.88 })) : undefined
   for (const room of view.rooms) addFloor(group, room, view, pack, tracker, surfaceTextureMode)
+  const masonry = terrainProvider && view.walls.some(wall => wall.roomIds.length <= 1) ? pack.getSurfaceMaterial(THREE, 'stone-floor') : undefined
+  const foundation = masonry && surfaceMaterial(masonry, tracker)
+  const sampleStep = Math.min(0.25, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000)
   const walls = view.walls.flatMap(wall => {
     const built = buildWall(wall, view, paletteFor(wall.style), glass, marker)
     if (!built) return []
     group.add(built.group)
+    if (terrainProvider && built.normal && foundation) {
+      addWallFoundation(group, wall, built.normal, terrainProvider, sampleStep, foundation, masonry?.repeatMeters, tracker)
+    }
     return [built]
   })
   const roofs = view.buildings.map(building => buildRoof(building, view, pack, tracker, paletteFor(building.wallStyle)))

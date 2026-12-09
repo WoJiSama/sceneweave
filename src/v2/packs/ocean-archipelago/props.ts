@@ -1,6 +1,5 @@
 import type * as THREE from 'three'
-import type { BuiltProp3D, BuiltPropLight, PropBuildContext } from '../../core/pack.js'
-import type { PropCategory, PropV2 } from '../../core/world.js'
+import type { BuiltProp3D, BuiltPropLight, PropBuildContext, PropCategory, PropV2 } from '@sceneweave/core'
 
 type Vec3 = readonly [x: number, y: number, z: number]
 type Point = readonly [x: number, y: number]

@@ -1,5 +1,6 @@
 import polygonClipping from 'polygon-clipping'
 import type { MultiPolygon, Polygon, Ring } from 'polygon-clipping'
+import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js'
 import type {
   Audience,
   BoundsMm,
@@ -36,8 +37,18 @@ export function pointInResolvedMask(mask: ResolvedMaskPolygonV2, point: PointMm)
   return (pointInPolygonMm(point, outer) || onEdge()) && !mask.holesMm.some(hole => pointInPolygonMm(point, hole))
 }
 
+function toRing(points: PointMm[]): Ring {
+  return points.map(({ x, y }) => [x, y])
+}
+
 function polygon(points: PointMm[]): Polygon {
-  return [points.map(({ x, y }) => [x, y])]
+  return [toRing(points)]
+}
+
+/** Prepare the resolved masks once when testing multiple footprints against the same view. */
+export function createUnmaskedAreaTest(masks: readonly ResolvedMaskPolygonV2[]): (points: PointMm[]) => boolean {
+  const clips = masks.map(mask => [mask.outerMm, ...mask.holesMm].map(toRing))
+  return points => points.length >= 3 && polygonClipping.difference(polygon(points), ...clips).length > 0
 }
 
 function ringPoints(ring: Ring): PointMm[] {
@@ -80,15 +91,24 @@ function enclosingBounds(points: Iterable<PointMm>, origin: PointMm): BoundsMm {
   return { x, y, width: Math.max(1, Math.ceil(maxX) - x), height: Math.max(1, Math.ceil(maxY) - y) }
 }
 
-export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience, floorId?: Id): WorldViewV2 {
+export function filterWorldForAudience(
+  doc: WorldDocumentV2, audience: Audience, floorOrOptions?: Id | ExtensionOptions, options?: ExtensionOptions,
+): WorldViewV2 {
+  const floorId = typeof floorOrOptions === 'string' ? floorOrOptions : undefined
+  const registry = resolveExtensionRegistry(typeof floorOrOptions === 'object' ? floorOrOptions : options)
   const floor = floorId === undefined ? doc.floors[0] : doc.floors.find(candidate => candidate.id === floorId)
   if (!floor) throw new Error(`World floor not found${floorId === undefined ? '' : `: ${floorId}`}`)
 
   const player = audience === 'player'
-  let visibleFloor = floor
+  const visibleFloor = { ...floor, boundsMm: { ...floor.boundsMm } }
+  if (floor.heightfield) {
+    const { originMm, rleMm } = floor.heightfield
+    visibleFloor.heightfield = { ...floor.heightfield, originMm: { ...originMm }, rleMm: rleMm.slice() }
+  }
   if (player && floor.underlay && floor.underlay.visibility !== 'public') {
-    visibleFloor = { ...floor }
     delete visibleFloor.underlay
+  } else if (floor.underlay) {
+    visibleFloor.underlay = { ...floor.underlay, boundsMm: { ...floor.underlay.boundsMm } }
   }
   const onFloor = (entity: { floorId: Id }) => entity.floorId === floor.id
   const visibleOnFloor = (entity: { floorId: Id; visibility: string }) =>
@@ -182,6 +202,11 @@ export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience,
     : doc.assets
 
   function* visiblePoints() {
+    if (visibleFloor.heightfield) {
+      const { originMm, cols, rows, cellSizeMm } = visibleFloor.heightfield
+      yield originMm
+      yield { x: originMm.x + (cols - 1) * cellSizeMm, y: originMm.y + (rows - 1) * cellSizeMm }
+    }
     if (visibleFloor.underlay) {
       const { x, y, width, height } = visibleFloor.underlay.boundsMm
       yield { x, y }
@@ -195,7 +220,7 @@ export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience,
     for (const entity of [...props, ...lights, ...notes]) yield entity.positionMm
   }
   const boundsMm = floor.boundsMm.width > 0 && floor.boundsMm.height > 0
-    ? floor.boundsMm
+    ? visibleFloor.boundsMm
     : enclosingBounds(visiblePoints(), floor.boundsMm)
 
   function audienceEntities<T extends { layerId?: Id }>(entities: T[]): T[] {
@@ -207,13 +232,15 @@ export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience,
     })
   }
 
+  const extensions = registry.filterDocumentExtensions(doc, audience, floor.id)
   return {
+    ...(extensions !== undefined && { extensions }),
     ...(!player && doc.layers ? { layers: doc.layers } : {}),
     sourceId: doc.id,
     name: doc.name,
     packId: doc.packId,
     audience,
-    environment: doc.environment,
+    environment: { ...doc.environment },
     floor: visibleFloor,
     boundsMm,
     buildings,

@@ -1,7 +1,7 @@
 import { strToU8, Unzip, UnzipInflate, unzipSync, zipSync } from 'fflate'
 import type { UnzipFileInfo, Zippable } from 'fflate'
-import { parseWorldBlueprint } from '../core/validate.js'
-import type { EmbeddedAssetV2, WorldDocumentV2 } from '../core/world.js'
+import { parseWorldBlueprint } from '@sceneweave/core'
+import type { EmbeddedAssetV2, WorldDocumentV2 } from '@sceneweave/core'
 
 const maxUncompressedBytes = 128 * 1024 * 1024
 const unzipChunkBytes = 16 * 1024

@@ -4,27 +4,26 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 import { build } from 'esbuild'
+import { resolvePackageEntry } from './package-aliases.mjs'
 
 const [, , option, directory] = process.argv
 if (option !== '--workspace' || !directory || !path.isAbsolute(directory)) throw new Error('Usage: node tools/mcp-server.mjs --workspace <absolute-directory>')
 const root = await realpath(directory)
 if (!(await stat(root)).isDirectory()) throw new Error('Workspace must be a directory')
 
-// One in-memory bundle per server process. The entry points are fixed by the server.
-const bundle = await build({ stdin: { resolveDir: fileURLToPath(new URL('../', import.meta.url)), contents: `
-  export { z } from 'zod'
-  export { WorldStore } from './src/v2/core/commands.ts'
-  export { assertSafeJsonKeys } from './src/v2/core/validate.ts'
-  export { createBlankWorld } from './src/v2/core/starter-scenes.ts'
-  export { filterWorldForAudience } from './src/v2/core/audience.ts'
-  export { generateProceduralWorld, GENERATOR_PRESETS } from './src/v2/generators/index.ts'
-  export { aiPlanInputSchema } from './src/v2/ai/protocol.ts'
-  export { applyAiPlanToStore } from './src/v2/ai/executor.ts'
-  export { summarizeWorldForAiPrompt } from './src/v2/ai/prompt.ts'
-  export { importProjectArchiveV2, exportProjectArchiveV2 } from './src/v2/storage/project-archive.ts'
-  export { buildEchoisBlueprint } from './src/v2/exporters/echois-exporter.ts'
-  export { buildScene3DBundle } from './src/v2/exporters/scene3d-exporter.ts'
-` }, bundle: true, write: false, format: 'esm', target: 'es2023', platform: 'browser' })
+// One in-memory bundle per server process, resolved against the application's package entries.
+const bundle = await build({
+  absWorkingDir: fileURLToPath(new URL('../', import.meta.url)),
+  entryPoints: ['tools/mcp-api.ts'], tsconfig: 'tsconfig.json',
+  bundle: true, write: false, format: 'esm', target: 'es2023', platform: 'browser',
+  plugins: [{ name: 'sceneweave-packages', setup(build) {
+    build.onResolve({ filter: /^@sceneweave\// }, ({ path: specifier }) => {
+      const entry = resolvePackageEntry(specifier)
+      if (!entry) throw new Error(`Unknown Sceneweave entry: ${specifier}`)
+      return { path: entry }
+    })
+  } }],
+})
 const api = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`)
 const { z } = api
 

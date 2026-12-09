@@ -1,10 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
-import { WorldStore } from '../core/commands.js'
-import { createBlankWorld, createCyberpunkHubStarter } from '../core/starter-scenes.js'
-import { parseWorldBlueprint } from '../core/validate.js'
-import type { WorldDocumentV2 } from '../core/world.js'
-import { createProjectStorage } from '../storage/project-db.js'
-import type { ProjectSummaryV2 } from '../storage/project-db.js'
+import { createBlankWorld, createCyberpunkHubStarter, parseWorldBlueprint, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
+import { createProjectStorage, importProjectArchiveV2, type ProjectSummaryV2 } from '@sceneweave/storage'
 import { StudioHome } from './StudioHome.js'
 import type { BlankStarterKey, StarterShowcaseKey } from './studio-types.js'
 import './studio.css'
@@ -57,10 +53,7 @@ function copyProject(doc: WorldDocumentV2): WorldDocumentV2 {
 
 export async function loadShowcase(key: StarterShowcaseKey): Promise<WorldDocumentV2> {
   if (key === 'cyberpunk-hub') return { ...createCyberpunkHubStarter(), name: showcaseNames[key] }
-  const [{ importProjectArchiveV2 }, response] = await Promise.all([
-    import('../storage/project-archive.js'),
-    fetch(`${import.meta.env.BASE_URL}assets/home-scenes/projects/${key}.sceneweave2.zip`),
-  ])
+  const response = await fetch(`${import.meta.env.BASE_URL}assets/home-scenes/projects/${key}.sceneweave2.zip`)
   if (!response.ok) throw new Error(`样板下载失败（${response.status}）`)
   const doc = importProjectArchiveV2(new Uint8Array(await response.arrayBuffer()))
   return { ...doc, name: showcaseNames[key] }
@@ -70,7 +63,6 @@ async function readProjectFile(file: File): Promise<WorldDocumentV2> {
   const name = file.name.toLowerCase()
   if (name.endsWith('.json')) return parseWorldBlueprint(await file.text())
   if (name.endsWith('.sceneweave2.zip')) {
-    const { importProjectArchiveV2 } = await import('../storage/project-archive.js')
     return importProjectArchiveV2(new Uint8Array(await file.arrayBuffer()))
   }
   throw new Error('请选择 .sceneweave2.zip 或 .json 工程文件。')

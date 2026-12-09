@@ -1,5 +1,4 @@
-import type { AtmosphereLightingPreset, WeatherPreset } from '../../core/pack.js'
-import type { TimeOfDay, WeatherKind } from '../../core/world.js'
+import type { AtmosphereLightingPreset, TimeOfDay, WeatherKind, WeatherPreset } from '@sceneweave/core'
 
 const lightingPresets: Record<TimeOfDay, AtmosphereLightingPreset> = {
   dawn: {

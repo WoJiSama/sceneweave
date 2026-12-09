@@ -1,7 +1,6 @@
 import type * as Three from 'three'
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
-import type { BuiltProp3D, BuiltPropLight, PropBuildContext } from '../../core/pack.js'
-import type { PropCategory, PropV2 } from '../../core/world.js'
+import type { BuiltProp3D, BuiltPropLight, PropBuildContext, PropCategory, PropV2 } from '@sceneweave/core'
 
 type Point = [number, number, number]
 type Profile = [number, number][]

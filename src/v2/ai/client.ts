@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { Id, WorldDocumentV2 } from '../core/world.js'
+import type { Id, WorldDocumentV2 } from '@sceneweave/core'
 import { parseAiPlanFromText, type AiPlanV2 } from './protocol.js'
 import { buildAiSystemPrompt, summarizeWorldForAiPrompt } from './prompt.js'
 

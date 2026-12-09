@@ -1,5 +1,5 @@
-import type { ExporterPlugin } from '../core/pack.js'
-import type { PointMm, PropCategory, TimeOfDay, WeatherKind, WorldViewV2 } from '../core/world.js'
+import type { ExporterPlugin, PointMm, PropCategory, StageMode3D, TimeOfDay, WeatherKind, WorldViewV2 } from '@sceneweave/core'
+import { hasNonZeroHeightfield } from '@sceneweave/terrain'
 
 type StructureType = 'building' | 'room'
 
@@ -18,6 +18,7 @@ export interface EchoisBlueprintV2 {
   environment: { timeOfDay: TimeOfDay; weather: WeatherKind }
   customProps: EchoisPlacement<PropCategory>[]
   structures: EchoisPlacement<StructureType>[]
+  terrain?: { stageMode: StageMode3D; minElevationMm: number; maxElevationMm: number; hasHeightfield: boolean }
 }
 
 export interface EchoisBlueprintExport {
@@ -81,6 +82,17 @@ export function buildEchoisBlueprint(view: WorldViewV2): EchoisBlueprintExport {
     environment: { timeOfDay: view.environment.timeOfDay, weather: view.environment.weather },
     customProps: view.props.map(prop => place(prop.category, prop.positionMm, prop.rotationDeg % 360, prop.scale ?? 1)),
     structures,
+  }
+  const { heightfield, elevationMm } = view.floor
+  const stageMode = view.environment.stageMode ?? 'plinth'
+  if (stageMode === 'landscape' || hasNonZeroHeightfield(heightfield)) {
+    const runs = heightfield?.rleMm ?? []
+    let min = runs[1] ?? 0, max = min
+    for (let i = 3; i < runs.length; i += 2) {
+      min = Math.min(min, runs[i])
+      max = Math.max(max, runs[i])
+    }
+    blueprint.terrain = { stageMode, minElevationMm: elevationMm + min, maxElevationMm: elevationMm + max, hasHeightfield: !!heightfield }
   }
   const json = JSON.stringify(blueprint)
   const byteLength = new TextEncoder().encode(json).byteLength

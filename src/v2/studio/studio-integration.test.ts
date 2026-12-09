@@ -1,5 +1,11 @@
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it, vi } from 'vitest'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { coreExtensions } from '@sceneweave/core'
+import type { CanvasOverlayDrawerV2 } from '@sceneweave/render-canvas2d'
+import type { ThreeLayerContextV2, ThreeLayerFactoryV2 } from '@sceneweave/render-three'
+import { ExtensionSlotRender, ExtensionsTabPanel, StudioExtensionHost, type StudioExtensionPlugin, type StudioExtensionSlotContext } from './extension-host.js'
 import { applyAiPlanToStore } from '../ai/index.js'
 import { generateProceduralWorld } from '../generators/index.js'
 import { filterWorldForAudience } from '../core/audience.js'
@@ -299,5 +305,110 @@ describe('Studio native projects and reusable assets', () => {
     }
     expect(store.setFloorUnderlay(floor.id, { ...underlay, visibility: 'public' })).toBe(true)
     expect(filterWorldForAudience(store.getSnapshot(), 'player').assets[reference.id]).toEqual(reference)
+  })
+})
+
+describe('Studio extension host', () => {
+  it('hot-registers slots and scoped layers, persists switches, and immediately releases disabled plugins', () => {
+    const id = 'studio.integration'
+    const store = new WorldStore(createBlankWorld())
+    const data = { label: 'Public landmark', gmNote: 'Hidden route' }
+    store.setExtensionData(id, data)
+    const view = filterWorldForAudience(store.getSnapshot(), 'gm')
+    const context = { view, store }
+    const draw = vi.fn()
+    const dispose = vi.fn()
+    const sync = vi.fn()
+    const viewportSlot = vi.fn(({ state }: StudioExtensionSlotContext<typeof data>) => createElement('output', null, JSON.stringify(state)))
+    const plugin: StudioExtensionPlugin<typeof data> = {
+      id, name: 'Landmarks', description: 'Labels on the active floor',
+      core: { id, version: 1, filterForAudience: state => ({ label: state.label }) },
+      slots: {
+        extensions: ({ state }) => createElement('output', null, state?.label),
+        viewport3d: viewportSlot,
+      },
+      draw2d: draw,
+      mount3d: () => ({ sync, dispose }),
+    }
+    let saved: string | null = null
+    const storage = { getItem: () => saved, setItem: (key: string, value: string) => {
+      expect(key).toBe('sceneweave-v2-enabled-extensions')
+      saved = value
+    } }
+    const host = new StudioExtensionHost(coreExtensions, storage)
+    const panel = () => renderToStaticMarkup(createElement(ExtensionsTabPanel, { host, context }))
+    let drawers: readonly CanvasOverlayDrawerV2[] = []
+    const detach2d = host.attachCanvas({ setOverlayDrawers: next => { drawers = next } })
+    const detach3d = host.attachThree({ registerLayer: (mount: ThreeLayerFactoryV2) => {
+      const handle = mount({ view } as ThreeLayerContextV2)
+      handle.sync(view)
+      return () => handle.dispose()
+    } })
+    try {
+      expect(panel()).toContain('暂无已安装的扩展')
+      host.setPlugins([plugin])
+      expect(coreExtensions.has(id)).toBe(true)
+      expect(panel()).toContain('role="switch"')
+      expect(panel()).toContain('aria-checked="true"')
+      expect(panel()).toContain('<output>Public landmark</output>')
+      expect(sync).toHaveBeenCalledWith(view, data)
+      const player = filterWorldForAudience(store.getSnapshot(), 'player')
+      const projection = renderToStaticMarkup(createElement(ExtensionSlotRender, {
+        slot: 'viewport3d', plugins: host.getSnapshot().enabledPlugins, context: { store, view: player },
+      }))
+      expect(projection).toContain('Public landmark')
+      expect(projection).not.toContain('Hidden route')
+      const playerSlot = viewportSlot.mock.calls[0][0]
+      const update = vi.fn(() => data)
+      expect(playerSlot.setState(data)).toBe(false)
+      expect(playerSlot.patchState(update)).toBe(false)
+      expect(update).not.toHaveBeenCalled()
+      expect(drawers).toHaveLength(1)
+      const toScreen = (point: PointMm) => point
+      const canvas = {} as CanvasRenderingContext2D
+      drawers[0]({ ctx: canvas, view: player, worldToScreen: toScreen, zoomPxPerM: 42 })
+      expect(draw).toHaveBeenCalledWith({ canvas, view: player, toScreen, zoomPxPerM: 42, state: { label: data.label } })
+
+      host.setEnabled(id, false)
+      expect(coreExtensions.has(id)).toBe(false)
+      expect(dispose).toHaveBeenCalledTimes(1)
+      expect(drawers).toHaveLength(0)
+      expect(panel()).toContain('aria-checked="false"')
+      expect(panel()).not.toContain('<output>')
+      expect(filterWorldForAudience(store.getSnapshot(), 'player').extensions?.[id]).toBeUndefined()
+      const reopened = new StudioExtensionHost(coreExtensions, storage)
+      reopened.setPlugins([plugin])
+      expect(reopened.getSnapshot().enabledPlugins).toEqual([])
+      reopened.dispose()
+
+      host.setEnabled(id, true)
+      expect(panel()).toContain('<output>Public landmark</output>')
+      expect(coreExtensions.has(id)).toBe(true)
+      expect(sync).toHaveBeenCalledTimes(2)
+      host.setPlugins([])
+      expect(coreExtensions.has(id)).toBe(false)
+      expect(dispose).toHaveBeenCalledTimes(2)
+      expect(store.getSnapshot().extensions?.[id]).toEqual(data)
+    } finally {
+      detach2d()
+      detach3d()
+      host.dispose()
+    }
+    expect(dispose).toHaveBeenCalledTimes(2)
+  })
+
+  it('uses plugin defaults when storage is unavailable and cleans up a replaced descriptor', () => {
+    const storage = { getItem() { throw new Error('Storage denied') }, setItem() { throw new Error('Storage denied') } }
+    const host = new StudioExtensionHost(coreExtensions, storage)
+    const id = 'studio.defaults'
+    const plugin = { id, name: 'Preview', description: 'Preview controls', defaultEnabled: false, core: { id, version: 1 } }
+    try {
+      host.setPlugins([plugin])
+      expect(host.getSnapshot().enabledPlugins).toEqual([])
+      host.setEnabled(id, true)
+      host.setPlugins([{ ...plugin, core: { id, version: 2 } }])
+      expect(coreExtensions.get(id)?.version).toBe(2)
+    } finally { host.dispose() }
+    expect(coreExtensions.has(id)).toBe(false)
   })
 })

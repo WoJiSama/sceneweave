@@ -1,16 +1,22 @@
 {
   "compilerOptions": {
+    "paths": {
+      "@sceneweave/core": ["./src/v2/core/index.ts"],
+      "@sceneweave/terrain": ["./src/v2/terrain/index.ts"]
+    },
     "target": "ES2023",
     "lib": ["ES2023"],
     "types": [],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "strict": true,
+    "allowJs": true,
+    "checkJs": true,
     "skipLibCheck": true,
     "verbatimModuleSyntax": true,
-    "rootDir": "src/v2/core",
+    "rootDir": "src/v2",
     "noEmit": true
   },
-  "include": ["src/v2/core/**/*.ts"],
-  "exclude": ["src/v2/core/**/*.test.ts"]
+  "include": ["src/v2/core/**/*", "src/v2/terrain/**/*"],
+  "exclude": ["**/*.test.*", "**/*.spec.*"]
 }

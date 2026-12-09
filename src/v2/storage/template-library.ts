@@ -3,19 +3,15 @@ import type { Table } from 'dexie'
 import { Inflate, strFromU8, strToU8, zipSync } from 'fflate'
 import type { Zippable } from 'fflate'
 import { z } from 'zod'
-import { pointInPolygonMm } from '../core/audience.js'
-import { WorldStore } from '../core/commands.js'
-import type { BatchEntityRef } from '../core/commands.js'
-import { crc32, inspectImageBytes, sha256Bytes } from '../core/image-inspect.js'
-import type { ImageHeader } from '../core/image-inspect.js'
 import {
-  clampOpeningOnWall, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM, DEFAULT_WALL_STYLE, DEFAULT_WALL_THICKNESS_MM,
-  distancePointToSegmentMm, wallLengthMm, worldEntityIds,
-} from '../core/topology.js'
-import { assertSafeJsonKeys, propSchema, roofSchema } from '../core/validate.js'
+  assertSafeJsonKeys, clampOpeningOnWall, crc32, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM,
+  DEFAULT_WALL_STYLE, DEFAULT_WALL_THICKNESS_MM, distancePointToSegmentMm, inspectImageBytes, pointInPolygonMm,
+  propSchema, roofSchema, sha256Bytes, wallLengthMm, worldEntityIds, WorldStore,
+} from '@sceneweave/core'
 import type {
-  EmbeddedAssetV2, Id, LightV2, NoteV2, OpeningV2, PointMm, PropV2, RoofSpecV2, RoomV2, WallV2, WorldDocumentV2,
-} from '../core/world.js'
+  BatchEntityRef, EmbeddedAssetV2, Id, ImageHeader, LightV2, NoteV2, OpeningV2, PointMm, PropV2, RoofSpecV2,
+  RoomV2, WallV2, WorldDocumentV2,
+} from '@sceneweave/core'
 
 type LocalEntity<T> = Omit<T, 'id' | 'floorId' | 'roomId' | 'layerId'>
 type TemplateRoom = Pick<RoomV2, 'name' | 'purpose' | 'polygonMm' | 'floorMaterial' | 'floorTextureAssetId' | 'visibility'> & {

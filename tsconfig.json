@@ -1,5 +1,19 @@
 {
   "compilerOptions": {
+    "paths": {
+      "@sceneweave/core": ["./src/v2/core/index.ts"],
+      "@sceneweave/terrain": ["./src/v2/terrain/index.ts"],
+      "@sceneweave/render-canvas2d": ["./src/v2/render/canvas2d/index.ts"],
+      "@sceneweave/render-three": ["./src/v2/render/three/index.ts"],
+      "@sceneweave/pack-*": ["./src/v2/packs/*/index.ts"],
+      "@sceneweave/storage": ["./src/v2/storage/index.ts"],
+      "@sceneweave/exporters": ["./src/v2/exporters/index.ts"],
+      "@sceneweave/exporters/glb": ["./src/v2/exporters/glb-exporter.ts"],
+      "@sceneweave/generators": ["./src/v2/generators/index.ts"],
+      "@sceneweave/ai": ["./src/v2/ai/index.ts"],
+      "@sceneweave/ext-*": ["./src/v2/extensions/*/index.ts"],
+      "@sceneweave/worldkit-bridge": ["./src/v2/bridges/worldkit/index.ts"]
+    },
     "target": "ES2023",
     "lib": [
       "ES2023",
@@ -23,6 +37,7 @@
   "include": [
     "src",
     "tests",
+    "tools/mcp-api.ts",
     "vite.config.ts",
     "playwright.config.ts"
   ]

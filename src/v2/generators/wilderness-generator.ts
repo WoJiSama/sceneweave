@@ -1,6 +1,5 @@
-import { pointInPolygonMm } from '../core/audience.js'
-import { distancePointToSegmentMm } from '../core/topology.js'
-import type { PointMm, TerrainAreaV2 } from '../core/world.js'
+import { distancePointToSegmentMm, pointInPolygonMm } from '@sceneweave/core'
+import type { PointMm, TerrainAreaV2 } from '@sceneweave/core'
 import type { GeneratedProp, ScenePlan } from './index.js'
 
 function edgeDistance(point: PointMm, ring: PointMm[]) {

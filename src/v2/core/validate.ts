@@ -1,31 +1,9 @@
 import { z } from 'zod'
+import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js'
+import { assertSafeJsonKeys } from './safe-json.js'
 import type { WorldDocumentV2 } from './world.js'
 
-const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype'])
-
-/** Check raw input before a schema can strip unknown keys or traverse extras. */
-export function assertSafeJsonKeys(input: unknown): void {
-  const ancestors = new Set<object>()
-  const checked = new WeakSet<object>()
-  function visit(value: unknown): void {
-    if (typeof value !== 'object' || value === null || checked.has(value)) return
-    if (ancestors.has(value)) throw new Error('Blueprint input contains a circular reference')
-    const prototype: unknown = Object.getPrototypeOf(value)
-    if (Array.isArray(value) ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) {
-      throw new Error('Blueprint input must contain plain JSON objects and arrays')
-    }
-    ancestors.add(value)
-    for (const key of Object.getOwnPropertyNames(value)) {
-      if (forbiddenKeys.has(key)) throw new Error(`Unsafe JSON key: ${key}`)
-      const property = Object.getOwnPropertyDescriptor(value, key)!
-      if (!('value' in property)) throw new Error(`JSON property must contain data: ${key}`)
-      visit(property.value)
-    }
-    ancestors.delete(value)
-    checked.add(value)
-  }
-  visit(input)
-}
+export { assertSafeJsonKeys } from './safe-json.js'
 
 const id = z.string().min(1)
 const mm = z.number().int()
@@ -58,13 +36,33 @@ export const environmentSchema = z.object({
   artStyle2D: z.enum(['original', 'handDrawn', 'tea', 'lineArt']),
   sunAzimuthDeg: z.number(),
   sunElevationDeg: z.number(),
+  stageMode: z.enum(['plinth', 'landscape']).optional(),
 })
 
 const underlaySchema = z.object({
   assetId: id, boundsMm: z.object({ x: mm, y: mm, width: mm.positive(), height: mm.positive() }),
   opacity: z.number().min(0).max(1), locked: z.boolean().optional(), visibility: visibility.optional(),
 })
-const floorSchema = z.object({ id, name: z.string(), index: mm, elevationMm: mm, boundsMm, underlay: underlaySchema.optional() })
+export const terrainHeightfieldSchema = z.strictObject({
+  originMm: pointMm, cellSizeMm: mm.min(250).max(10000), cols: mm.min(2).max(257), rows: mm.min(2).max(257),
+  rleMm: z.array(mm).min(2).max(2 * 257 * 257),
+}).refine(({ rleMm, cols, rows }) => {
+  const size = cols * rows
+  if (rleMm.length % 2 || rleMm.length > 2 * size) return false
+  let total = 0
+  for (let i = 0; i < rleMm.length; i += 2) {
+    const count = rleMm[i], elevation = rleMm[i + 1]
+    if (count <= 0 || elevation < -50000 || elevation > 50000) return false
+    total += count
+    if (total > size) return false
+  }
+  return total === size
+}, { path: ['rleMm'], message: 'Expected positive runs with elevations in [-50000, 50000] covering every grid vertex' })
+
+const floorSchema = z.object({
+  id, name: z.string(), index: mm, elevationMm: mm, boundsMm, underlay: underlaySchema.optional(),
+  heightfield: terrainHeightfieldSchema.optional(),
+})
 
 export const roofSchema = z.object({
   style: z.enum(['gable', 'hip', 'flat', 'none']),
@@ -148,14 +146,20 @@ const worldSchema = z.object({
   rooms: z.array(roomSchema), walls: z.array(wallSchema), terrainAreas: z.array(terrainSchema),
   paths: z.array(pathSchema), props: z.array(propSchema), lights: z.array(lightSchema),
   privacyMasks: z.array(maskSchema), notes: z.array(noteSchema), assets: z.record(id, assetSchema), extras,
+  extensions: z.record(z.string(), z.unknown()).optional(),
 })
 
-export function parseWorldBlueprint(input: unknown): WorldDocumentV2 {
+export function parseWorldBlueprint(input: unknown, options?: ExtensionOptions): WorldDocumentV2 {
   const value: unknown = typeof input === 'string' ? JSON.parse(input) : input
   assertSafeJsonKeys(value)
-  return worldSchema.parse(value)
+  // Inspect the original namespace map before schema enumeration can discard non-JSON properties.
+  const rawExtensions = value !== null && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, 'extensions')?.value : undefined
+  const extensions = resolveExtensionRegistry(options).validateDocumentExtensions(rawExtensions)
+  const doc = worldSchema.parse(value)
+  if (extensions !== undefined) doc.extensions = extensions
+  return doc
 }
 
-export function serializeWorldBlueprint(doc: WorldDocumentV2): string {
-  return JSON.stringify(parseWorldBlueprint(doc), null, 2)
+export function serializeWorldBlueprint(doc: WorldDocumentV2, options?: ExtensionOptions): string {
+  return JSON.stringify(parseWorldBlueprint(doc, options), null, 2)
 }

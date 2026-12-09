@@ -1,7 +1,7 @@
 import { Dexie } from 'dexie'
 import type { Table } from 'dexie'
-import { parseWorldBlueprint } from '../core/validate.js'
-import type { WorldDocumentV2 } from '../core/world.js'
+import { parseWorldBlueprint } from '@sceneweave/core'
+import type { WorldDocumentV2 } from '@sceneweave/core'
 
 export interface ProjectSummaryV2 {
   id: string

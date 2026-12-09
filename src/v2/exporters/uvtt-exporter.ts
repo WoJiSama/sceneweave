@@ -1,6 +1,5 @@
-import { transformPropSightlinesToWorldMm } from '../core/commands.js'
-import type { ExporterPlugin } from '../core/pack.js'
-import type { PointMm, PropGlowV2, TimeOfDay, WorldViewV2 } from '../core/world.js'
+import { transformPropSightlinesToWorldMm } from '@sceneweave/core'
+import type { ExporterPlugin, PointMm, PropGlowV2, TimeOfDay, WorldViewV2 } from '@sceneweave/core'
 
 interface GridPoint {
   x: number

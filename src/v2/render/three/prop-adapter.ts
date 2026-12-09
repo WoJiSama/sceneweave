@@ -3,8 +3,8 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { clone as cloneSkinnedScene } from 'three/addons/utils/SkeletonUtils.js'
 import { z } from 'zod'
-import type { BuiltProp3D, BuiltPropLight } from '../../core/pack.js'
-import type { EmbeddedAssetV2, PropV2, WorldViewV2 } from '../../core/world.js'
+import type { BuiltProp3D, BuiltPropLight, EmbeddedAssetV2, PropV2, WorldViewV2 } from '@sceneweave/core'
+import type { TerrainProviderV2 } from '@sceneweave/terrain'
 import { addBox, addMesh, embeddedAssetUrl, surfaceMaterial } from './architecture.js'
 import type { ThreeThemePack } from './architecture.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -446,6 +446,7 @@ function mountBuiltinHeroModel(group: PropNode3D, prop: PropV2, packId: string, 
 export function buildPropNode(
   prop: PropV2, view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
   addLight: (group: THREE.Object3D, light: BuiltPropLight) => void = attachLight,
+  terrainProvider?: TerrainProviderV2,
 ): PropNode3D {
   const modelAsset = prop.modelAssetId ? view.assets[prop.modelAssetId] : undefined
   const modelUrl = modelAsset?.mimeType === 'model/gltf-binary' ? embeddedAssetUrl(modelAsset) : undefined
@@ -467,6 +468,9 @@ export function buildPropNode(
   })
   group.name = 'prop'
   group.position.set(prop.positionMm.x / 1000, prop.elevationMm / 1000, prop.positionMm.y / 1000)
+  if (terrainProvider && !prop.roomId) {
+    group.position.y = terrainProvider.getGroundHeightAt(group.position.x, group.position.z) + (prop.elevationMm - view.floor.elevationMm) / 1000
+  }
   group.rotation.y = -THREE.MathUtils.degToRad(prop.rotationDeg)
   group.scale.setScalar(scale)
   if (quality === 'balanced' && (prop.isDecoration || prop.layer === 'ground')) {

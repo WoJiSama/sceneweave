@@ -1,10 +1,9 @@
-import { pointInResolvedMask } from '../../core/audience.js'
-import { isLayerHidden, transformPropSightlinesToWorldMm } from '../../core/commands.js'
-import { measurePathDeckMm } from '../../core/world.js'
+import { isLayerHidden, measurePathDeckMm, pointInResolvedMask, transformPropSightlinesToWorldMm } from '@sceneweave/core'
 import type {
   ArtStyle2D, BoundsMm, EmbeddedAssetV2, Id, MaterialCategory, OpeningV2, PathSectionMm, PathV2, PointMm,
-  PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, TerrainAreaV2, WallV2, WorldViewV2,
-} from '../../core/world.js'
+  PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, TerrainAreaV2, TerrainHeightfieldV2, WallV2, WorldViewV2,
+} from '@sceneweave/core'
+import { decodeHeightfieldRle, hasNonZeroHeightfield, sampleHeightfieldNormal, type TerrainBrushMode } from '@sceneweave/terrain'
 import type { HitResult2D } from './editor2d.js'
 
 export interface Viewport2D {
@@ -13,6 +12,24 @@ export interface Viewport2D {
   widthPx: number
   heightPx: number
 }
+
+export function worldMmToScreen(ptMm: PointMm, viewport: Viewport2D) {
+  const pxPerMm = viewport.zoomPxPerM / 1000
+  return {
+    x: viewport.widthPx / 2 + (ptMm.x - viewport.centerMm.x) * pxPerMm,
+    y: viewport.heightPx / 2 + (ptMm.y - viewport.centerMm.y) * pxPerMm,
+  }
+}
+
+export interface CanvasOverlayDrawContextV2 {
+  readonly ctx: CanvasRenderingContext2D
+  readonly view: WorldViewV2
+  /** Canvas-local CSS pixels, with the backing-store scale already applied to ctx. */
+  worldToScreen(pointMm: PointMm): { x: number; y: number }
+  readonly zoomPxPerM: number
+}
+
+export type CanvasOverlayDrawerV2 = (context: CanvasOverlayDrawContextV2) => void
 
 type PropAppearance2D = Pick<PropV2, 'category' | 'rotationDeg' | 'sizeMm' | 'positionMm' | 'scale' | 'textureAssetId' | 'tint'>
 
@@ -25,9 +42,11 @@ export type PreviewOverlay2D = (
   | { kind: 'light'; pointMm: PointMm; radiusMm: number }
   | { kind: 'note'; pointMm: PointMm }
   | { kind: 'sightline'; startMm: PointMm; endMm: PointMm }
+  | { kind: 'terrainBrush'; pointMm: PointMm; radiusMm: number; mode: TerrainBrushMode }
 ) & { showSightlines?: boolean }
 
 export interface Render2DOptions {
+  overlayDrawers?: readonly CanvasOverlayDrawerV2[]
   showGrid?: boolean
   showSightlines?: boolean
   gridSizeMm?: number
@@ -440,6 +459,118 @@ function drawTerrain(ctx: Context, area: TerrainAreaV2, style: ArtStyle2D, pixel
       ctx.lineWidth = 0.8 * pixel
       organicOutline(ctx, area.polygonMm, 1.8 * pixel)
     }
+  }
+  ctx.restore()
+}
+
+const CONTOUR_STEP_MM = 500
+const INDEX_CONTOUR_STEP_MM = 2000
+const CONTOUR_STROKE_BATCH_SIZE = 4096
+
+type ContourSegmentMm = { elevationMm: number; major: boolean; a: PointMm; b: PointMm }
+type HeightfieldCells = { firstCol: number; endCol: number; firstRow: number; endRow: number }
+
+// Corners start at the upper left and run clockwise. Shared edges always interpolate in the same direction.
+const contourCorners = [[0, 0], [1, 0], [1, 1], [0, 1]] as const
+const contourEdges = [[0, 1], [1, 2], [3, 2], [0, 3]] as const
+const contourCases = [
+  [], [0, 3], [0, 1], [1, 3], [1, 2], [], [0, 2], [2, 3],
+  [2, 3], [0, 2], [], [1, 2], [1, 3], [0, 1], [0, 3], [],
+] as const
+const saddleAroundRightAndLeft = [0, 1, 2, 3] as const
+const saddleAroundTopLeftAndBottomRight = [0, 3, 1, 2] as const
+
+function contourCrossing(edge: 0 | 1 | 2 | 3, corners: readonly number[], elevationMm: number,
+  x: number, y: number, size: number): PointMm {
+  const [from, to] = contourEdges[edge]
+  const [x0, y0] = contourCorners[from]
+  const [x1, y1] = contourCorners[to]
+  const t = (elevationMm - corners[from]) / (corners[to] - corners[from])
+  return { x: x + Math.round((x0 + (x1 - x0) * t) * size), y: y + Math.round((y0 + (y1 - y0) * t) * size) }
+}
+
+function* marchContours(hf: TerrainHeightfieldV2, samples: Int32Array, stepMm: number,
+  { firstCol, endCol, firstRow, endRow }: HeightfieldCells, skipMajor = false): Generator<ContourSegmentMm> {
+  const { originMm, cellSizeMm: size, cols } = hf
+  for (let row = firstRow; row < endRow; row++) {
+    for (let col = firstCol; col < endCol; col++) {
+      const i = row * cols + col
+      const nw = samples[i], ne = samples[i + 1], se = samples[i + cols + 1], sw = samples[i + cols]
+      const first = (Math.floor(Math.min(nw, ne, se, sw) / stepMm) + 1) * stepMm
+      const last = Math.max(nw, ne, se, sw)
+      if (first > last) continue
+      const corners = [nw, ne, se, sw]
+      const x = originMm.x + col * size, y = originMm.y + row * size
+      for (let elevationMm = first; elevationMm <= last; elevationMm += stepMm) {
+        const major = elevationMm % INDEX_CONTOUR_STEP_MM === 0
+        if (major && skipMajor) continue
+        const mask = Number(nw >= elevationMm) + 2 * Number(ne >= elevationMm)
+          + 4 * Number(se >= elevationMm) + 8 * Number(sw >= elevationMm)
+        let edges: readonly (0 | 1 | 2 | 3)[] = contourCases[mask]
+        if (mask === 5 || mask === 10) {
+          // The bilinear saddle decides which opposite corners lie on the same side of the contour.
+          const determinant = (nw - elevationMm) * (se - elevationMm) - (ne - elevationMm) * (sw - elevationMm)
+          edges = determinant >= 0 ? saddleAroundRightAndLeft : saddleAroundTopLeftAndBottomRight
+        }
+        for (let j = 0; j < edges.length; j += 2) {
+          const a = contourCrossing(edges[j], corners, elevationMm, x, y, size)
+          const b = contourCrossing(edges[j + 1], corners, elevationMm, x, y, size)
+          if (a.x !== b.x || a.y !== b.y) yield { elevationMm, major, a, b }
+        }
+      }
+    }
+  }
+}
+
+/** Extracts floor-relative contours with shared endpoints rounded to whole millimetres. */
+export function extractContourSegmentsMm(hf: TerrainHeightfieldV2, stepMm = CONTOUR_STEP_MM): ContourSegmentMm[] {
+  if (!Number.isSafeInteger(stepMm) || stepMm <= 0) throw new RangeError('Contour spacing must be positive whole millimetres')
+  if (!hasNonZeroHeightfield(hf)) return []
+  return [...marchContours(hf, decodeHeightfieldRle(hf), stepMm, { firstCol: 0, endCol: hf.cols - 1, firstRow: 0, endRow: hf.rows - 1 })]
+}
+
+function drawHeightfield(ctx: Context, hf: TerrainHeightfieldV2 | undefined, style: ArtStyle2D, visible: BoundsMm, pixel: number): void {
+  if (!hf || !hasNonZeroHeightfield(hf)) return
+  const { originMm, cellSizeMm: size, cols, rows } = hf
+  const cells = {
+    firstCol: Math.max(0, Math.floor((visible.x - originMm.x - pixel) / size)),
+    endCol: Math.min(cols - 1, Math.ceil((visible.x + visible.width - originMm.x + pixel) / size)),
+    firstRow: Math.max(0, Math.floor((visible.y - originMm.y - pixel) / size)),
+    endRow: Math.min(rows - 1, Math.ceil((visible.y + visible.height - originMm.y + pixel) / size)),
+  }
+  if (cells.firstCol >= cells.endCol || cells.firstRow >= cells.endRow) return
+  const samples = decodeHeightfieldRle(hf)
+  const palette = palettes[style]
+  ctx.save()
+  for (let row = cells.firstRow; row < cells.endRow; row++) {
+    for (let col = cells.firstCol; col < cells.endCol; col++) {
+      const x = originMm.x + col * size, y = originMm.y + row * size
+      const normal = sampleHeightfieldNormal(hf, x + size / 2, y + size / 2, samples)
+      // Light from the upper left, with the illumination of level ground subtracted.
+      const light = (normal.y - normal.x - normal.z - 1) / Math.sqrt(3)
+      if (Math.abs(light) < 0.02) continue
+      ctx.fillStyle = light < 0 ? palette.ink : palette.paper
+      ctx.globalAlpha = Math.min(0.15, 0.18 * Math.abs(light))
+      ctx.fillRect(x, y, size, size)
+    }
+  }
+  ctx.lineCap = 'round'
+  for (const major of [false, true]) {
+    ctx.strokeStyle = major || style === 'original' ? palette.ink : palette.softInk
+    ctx.lineWidth = (major ? 1.5 : 0.9) * pixel
+    ctx.globalAlpha = (major ? 0.66 : 0.46) + (style === 'lineArt' ? 0.14 : 0)
+    ctx.beginPath()
+    let count = 0
+    for (const { a, b } of marchContours(hf, samples, major ? INDEX_CONTOUR_STEP_MM : CONTOUR_STEP_MM, cells, !major)) {
+      ctx.moveTo(a.x, a.y)
+      ctx.lineTo(b.x, b.y)
+      if (++count === CONTOUR_STROKE_BATCH_SIZE) {
+        ctx.stroke()
+        ctx.beginPath()
+        count = 0
+      }
+    }
+    if (count) ctx.stroke()
   }
   ctx.restore()
 }
@@ -1462,6 +1593,10 @@ function drawSightlines(ctx: Context, segments: [PointMm, PointMm][], pixel: num
   ctx.restore()
 }
 
+const terrainBrushColors: Record<TerrainBrushMode, string> = {
+  raise: '#dd9735', lower: '#698ebd', smooth: '#77a981', flatten: '#9e7ac4',
+}
+
 function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D, pixel: number, image?: HTMLImageElement): void {
   const ink = '#adf1e4'
   let label: { position: PointMm; text: string } | undefined
@@ -1560,6 +1695,16 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
     case 'note':
       ctx.setLineDash([])
       pin(ctx, preview.pointMm, pixel, ink, '#183c39')
+      break
+    case 'terrainBrush':
+      ctx.setLineDash([])
+      ctx.fillStyle = ctx.strokeStyle = terrainBrushColors[preview.mode]
+      ctx.lineWidth = 1.5 * pixel
+      circle(ctx, preview.pointMm.x, preview.pointMm.y, preview.radiusMm)
+      ctx.globalAlpha = 0.18
+      ctx.fill()
+      ctx.globalAlpha = 0.94
+      ctx.stroke()
       break
   }
   ctx.setLineDash([])
@@ -1674,6 +1819,8 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldVi
   const { centerMm, zoomPxPerM, widthPx, heightPx } = viewport
   if (![zoomPxPerM, widthPx, heightPx].every(value => Number.isFinite(value) && value > 0)) return
   const pixel = 1000 / zoomPxPerM
+  const drawers = options.overlayDrawers
+  const cssToBitmap = drawers?.length ? ctx.getTransform() : undefined
   const view = visibleLayerView2D(source)
   const style = view.environment.artStyle2D
   const palette = palettes[style]
@@ -1730,6 +1877,7 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldVi
     const terrain = view.terrainAreas.filter(area => intersectsBounds(area.polygonMm, visible, Math.max(330, 2 * pixel)))
       .sort((a, b) => a.priority - b.priority)
     for (const area of terrain) drawTerrain(ctx, area, style, pixel, texture(area.textureAssetId))
+    drawHeightfield(ctx, view.floor.heightfield, style, visible, pixel)
     const paths = view.paths.filter(path => intersectsBounds(path.centerlineMm, visible,
       (path.kind === 'stairs' || path.kind === 'ramp' ? path.widthMm : path.widthMm / 2) + 6 * pixel))
       .sort((a, b) => a.elevationMm - b.elevationMm)
@@ -1768,6 +1916,24 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldVi
     drawWalls(ctx, walls, view, pixel)
     drawAtmosphere(ctx, view, props, visible, transparent)
     drawHighlights(ctx, view, selectedIds, options.hoveredId, pixel)
+    if (drawers && cssToBitmap) {
+      const frame = { ...viewport, centerMm: { ...centerMm } }
+      const context: CanvasOverlayDrawContextV2 = { ctx, view, zoomPxPerM, worldToScreen: point => worldMmToScreen(point, frame) }
+      for (const draw of drawers) {
+        ctx.save()
+        try {
+          ctx.setTransform(cssToBitmap)
+          ctx.beginPath()
+          draw(context)
+        } catch (error) {
+          console.error('Canvas2D overlay draw failed', error)
+        } finally {
+          ctx.restore()
+          // The current path is separate from the canvas drawing state.
+          ctx.beginPath()
+        }
+      }
+    }
     drawMasks(ctx, view, visible, pixel)
     drawNotes(ctx, view, selectedIds, visible, pixel)
     if (view.audience === 'gm') {

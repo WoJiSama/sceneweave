@@ -1,12 +1,10 @@
 import { Box, Camera, Copy, Download, FileArchive, FileCode, ImageDown, LoaderCircle, Map, X } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
-import { filterWorldForAudience } from '../core/audience.js'
-import { parseWorldBlueprint, serializeWorldBlueprint } from '../core/validate.js'
-import type { Audience, WorldDocumentV2 } from '../core/world.js'
-import { buildEchoisBlueprint, buildScene3DBundle, buildUvttDocument } from '../exporters/index.js'
-import { renderWorldView2DToCanvas } from '../render/canvas2d/renderer2d.js'
-import { exportProjectArchiveV2 } from '../storage/project-archive.js'
+import { filterWorldForAudience, parseWorldBlueprint, serializeWorldBlueprint, type Audience, type WorldDocumentV2 } from '@sceneweave/core'
+import { buildEchoisBlueprint, buildScene3DBundle, buildUvttDocument } from '@sceneweave/exporters'
+import { renderWorldView2DToCanvas } from '@sceneweave/render-canvas2d'
+import { exportProjectArchiveV2 } from '@sceneweave/storage'
 import type { StudioBlueprintModalProps, StudioExportModalProps } from './studio-types.js'
 
 const PNG_DATA_PREFIX = 'data:image/png;base64,'
@@ -216,6 +214,23 @@ function ExportDialog({ doc, activeFloorId, defaultAudience, onClose, onCapture3
     })
   }
 
+  function exportWorldKit() {
+    if (!view) return
+    void runAction('导出 WorldKit 发布包', async () => {
+      const { exportWorldKitPackZip } = await import('@sceneweave/worldkit-bridge')
+      let staticGlbBytes: Uint8Array | undefined
+      let meshIssue = ''
+      try {
+        staticGlbBytes = (await onExportGlb(view)) ?? undefined
+      } catch (error) {
+        meshIssue = '3D 模型生成失败。' + messageOf(error)
+      }
+      const pack = await exportWorldKitPackZip(view, { staticGlbBytes })
+      if (active.current) downloadBlob(bytesToBlob(pack.bytes, 'application/zip'), pack.filename)
+      return [`已开始下载 ${pack.filename}。`, meshIssue, ...pack.warnings].filter(Boolean).join(' ')
+    })
+  }
+
   function exportBundle() {
     if (!view) return
     download('导出 3D 场景包', `${name}.scene3d.json`, () => (
@@ -326,6 +341,9 @@ function ExportDialog({ doc, activeFloorId, defaultAudience, onClose, onCapture3
             </button>
             <button type="button" className="sw-button" disabled={exportDisabled} onClick={downloadEchois}>
               <Download size={16} aria-hidden="true" /> 下载 .echois.json
+            </button>
+            <button type="button" className="sw-button" disabled={exportDisabled} onClick={exportWorldKit}>
+              <FileArchive size={16} aria-hidden="true" /> WorldKit 发布包 (.worldkit-pack.zip)
             </button>
           </div>
         </article>

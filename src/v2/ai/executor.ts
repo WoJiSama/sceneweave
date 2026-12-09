@@ -1,6 +1,5 @@
-import { WorldStore } from '../core/commands.js'
-import { removeRoomReference } from '../core/topology.js'
-import type { FloorV2, Id, LightV2, PropV2, WorldDocumentV2 } from '../core/world.js'
+import { removeRoomReference, WorldStore } from '@sceneweave/core'
+import type { FloorV2, Id, LightV2, PropV2, WorldDocumentV2 } from '@sceneweave/core'
 import { aiPlanSchema, type AiOperationV2, type AiPlanV2 } from './protocol.js'
 
 function emptyStats() {

@@ -1,6 +1,6 @@
 import { z } from 'zod'
-import { assertSafeJsonKeys, environmentSchema, parseWorldBlueprint, propSchema } from '../core/validate.js'
-import type { MaterialCategory, WallStyleKind } from '../core/world.js'
+import { assertSafeJsonKeys, environmentSchema, parseWorldBlueprint, propSchema } from '@sceneweave/core'
+import type { MaterialCategory, WallStyleKind } from '@sceneweave/core'
 
 const id = z.string().min(1)
 const roundMm = (value: number) => Math.round(value) + 0

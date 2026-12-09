@@ -1,108 +1,146 @@
-import { existsSync } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
-import { dirname, extname, relative, resolve } from 'node:path'
+import { posix, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
+import { resolvePackageEntry, validPackageId } from './package-aliases.mjs'
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const sourceRoot = resolve(root, 'src')
-const sourceRelative = path => relative(sourceRoot, path).replaceAll('\\', '/')
-
-const corePackages = new Set(['zod', 'earcut', 'polygon-clipping'])
-const threePackages = new Set(['three', 'earcut', 'polygon-clipping', 'zod'])
-const storagePackages = new Set(['dexie', 'fflate', 'zod', 'earcut', 'polygon-clipping'])
-const isThreeSpecifier = specifier => specifier === 'three' || specifier.startsWith('three/')
-
-const files = []
-async function walk(folder) {
-  if (!existsSync(folder)) return
-  for (const item of await readdir(folder, { withFileTypes: true })) {
-    const path = resolve(folder, item.name)
-    if (item.isDirectory()) await walk(path)
-    else if (['.ts', '.tsx'].includes(extname(path)) && !/\.test\.tsx?$/.test(path)) files.push(path)
-  }
+const sourceRoot = fileURLToPath(new URL('../src/v2/', import.meta.url))
+function publicEntry(specifier) {
+  const entry = resolvePackageEntry(specifier)
+  return entry && relative(sourceRoot, entry).replaceAll('\\', '/').replace(/\.ts$/, '.js')
 }
-await walk(resolve(sourceRoot, 'v2'))
-
-function checkV2Import(fromRel, specifier, targetPath) {
-  const parts = fromRel.split('/')
-  const sub = parts[1] // core | packs | render | storage | exporters | studio
-  const targetParts = targetPath ? targetPath.split('/') : null
-  const isV2Target = targetParts?.[0] === 'v2'
-  const targetSub = isV2Target ? targetParts[1] : null
-
-  if (sub === 'core') {
-    if (targetPath) return isV2Target && targetSub === 'core'
-    return corePackages.has(specifier)
-  }
-  if (sub === 'packs') {
-    const packName = parts[2]
-    if (targetPath) {
-      if (!isV2Target) return false
-      if (targetSub === 'core') return true
-      return targetSub === 'packs' && targetParts[2] === packName
-    }
-    return isThreeSpecifier(specifier) || corePackages.has(specifier)
-  }
-  if (sub === 'render') {
-    const engine = parts[2] // canvas2d | three
-    if (targetPath) {
-      if (!isV2Target) return false
-      return targetSub === 'core' || (targetSub === 'render' && targetParts[2] === engine)
-    }
-    if (engine === 'three') return isThreeSpecifier(specifier) || threePackages.has(specifier)
-    return corePackages.has(specifier)
-  }
-  if (sub === 'storage') {
-    if (targetPath) return isV2Target && (targetSub === 'core' || targetSub === 'storage')
-    return storagePackages.has(specifier)
-  }
-  if (sub === 'exporters') {
-    if (targetPath) {
-      return isV2Target && (targetSub === 'core' || targetSub === 'exporters' || targetSub === 'render')
-    }
-    return isThreeSpecifier(specifier) || storagePackages.has(specifier)
-  }
-  if (sub === 'generators') {
-    if (targetPath) return isV2Target && (targetSub === 'core' || targetSub === 'generators')
-    return corePackages.has(specifier)
-  }
-  if (sub === 'ai') {
-    if (targetPath) return isV2Target && (targetSub === 'core' || targetSub === 'ai')
-    return corePackages.has(specifier)
-  }
-  if (sub === 'studio') {
-    if (targetPath) return isV2Target || targetPath.endsWith('.css')
-    return true
-  }
-  return false
+const glbEntry = 'exporters/glb-exporter.js'
+const pureLibraries = ['zod', 'earcut', 'polygon-clipping']
+const storageLibraries = ['dexie', 'fflate', ...pureLibraries]
+const policies = {
+  core: { packages: [], external: pureLibraries },
+  terrain: { packages: ['core'], external: pureLibraries },
+  'render/canvas2d': { packages: ['core', 'terrain'], external: pureLibraries },
+  'render/three': { packages: ['core', 'terrain'], external: ['three', ...pureLibraries] },
+  packs: { packages: ['core'], external: ['three', ...pureLibraries] },
+  storage: { packages: ['core'], external: storageLibraries },
+  exporters: { packages: ['core', 'terrain', 'render/canvas2d', 'render/three'], external: ['three', ...storageLibraries] },
+  generators: { packages: ['core', 'terrain'], external: pureLibraries },
+  ai: { packages: ['core'], external: pureLibraries },
+  extensions: { packages: ['core', 'terrain'], external: ['three', 'react', 'lucide-react', 'zod'] },
+  bridges: { packages: ['core', 'terrain', 'exporters', 'render/three'], external: ['fflate', 'three', ...pureLibraries] },
+  studio: { packages: '*', external: '*' },
 }
 
-for (const path of files) {
-  const fromRel = sourceRelative(path)
-  const syntax = ts.createSourceFile(path, await readFile(path, 'utf8'), ts.ScriptTarget.Latest, true)
-  const inspect = specifier => {
-    const targetPath = specifier.startsWith('.') ? sourceRelative(resolve(dirname(path), specifier)) : null
-    if (!checkV2Import(fromRel, specifier, targetPath)) {
-      throw new Error(`架构依赖越界：${relative(root, path)} → ${specifier}`)
-    }
+function packageOf(file) {
+  const [layer, id] = file.split('/')
+  const dir = ['render', 'packs', 'extensions', 'bridges'].includes(layer) ? `${layer}/${id}` : layer
+  if (!file.startsWith(`${dir}/`)) return undefined
+  if (['packs', 'extensions', 'bridges'].includes(layer)) return validPackageId.test(id) ? dir : undefined
+  return Object.hasOwn(policies, dir) ? dir : undefined
+}
+
+function allowsExternal(policy, specifier) {
+  const [name, ...subpath] = specifier.split('/')
+  if (specifier.startsWith('src/v2/') || specifier.startsWith('v2/')) return false
+  if (policy.external === '*') {
+    // Studio may use other npm libraries. Filesystem paths and unknown logical aliases still fail closed.
+    return name !== '@sceneweave' && /^(?:node:|@)?[\w-][\w.-]*$/.test(name) &&
+      (!name.startsWith('@') || subpath.length > 0) && subpath.every(part => /^[\w-][\w.-]*$/.test(part))
   }
-  const visit = node => {
-    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-      inspect(node.moduleSpecifier.text)
+  if (!policy.external.includes(name)) return false
+  if (!subpath.length) return true
+  return ['three', 'react', 'react-dom'].includes(name) && subpath.every(part => /^[\w-][\w.-]*$/.test(part))
+}
+
+const platformCalls = new Set(['crypto.randomUUID', 'crypto.getRandomValues', 'Date.now', 'Math.random', 'performance.now', 'structuredClone'])
+const testFile = /\.(?:test|spec)\.[cm]?[jt]sx?$/
+
+export function checkSource(file, text) {
+  const owner = packageOf(file)
+  if (!owner) throw new Error(`${file}: unknown Sceneweave package`)
+  const policy = policies[owner] ?? policies[owner.split('/')[0]]
+  const pure = owner === 'core' || owner === 'terrain'
+  const syntax = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
+  function fail(node, reason) {
+    const { line, character } = syntax.getLineAndCharacterOfPosition(node.getStart(syntax))
+    throw new Error(`${file}:${line + 1}:${character + 1}: ${reason}`)
+  }
+  function inspect(node, mode) {
+    if (!ts.isStringLiteralLike(node)) fail(node, 'module paths must be string literals')
+    const specifier = node.text
+    let target = publicEntry(specifier)
+    if (specifier.startsWith('./') || specifier.startsWith('../')) {
+      if (/[\\%?#\x00-\x1f]/.test(specifier)) fail(node, `invalid relative module path ${specifier}`)
+      target = relative(sourceRoot, resolve(sourceRoot, posix.dirname(file), specifier)).replaceAll('\\', '/')
+      if (owner === 'studio' && target.endsWith('.css') && target.startsWith('../') && !target.startsWith('../../../')) return
     }
-    if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
-      inspect(node.argument.literal.text)
-    }
-    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-      if (node.arguments.length !== 1 || !ts.isStringLiteral(node.arguments[0])) {
-        throw new Error(`架构层不接受动态模块路径：${relative(root, path)}`)
+    if (!target) {
+      const extensionModel = owner.startsWith('extensions/') && posix.basename(file) === 'model.ts'
+      if (!allowsExternal(policy, specifier) || (extensionModel && specifier !== 'zod')) {
+        fail(node, `dependency outside ${owner}: ${specifier}`)
       }
-      inspect(node.arguments[0].text)
+      if (owner === 'studio' && mode === 'static' && (specifier === 'three' || specifier.startsWith('three/'))) {
+        fail(node, 'load Three.js with import() in Studio')
+      }
+      return
+    }
+    const destination = packageOf(target)
+    if (!destination || (destination !== owner && policy.packages !== '*' && !policy.packages.includes(destination))) {
+      fail(node, `dependency outside ${owner}: ${specifier}`)
+    }
+    const publicGlb = specifier === '@sceneweave/exporters/glb' && target === glbEntry
+    if (destination !== owner && target !== `${destination}/index.js` && !publicGlb) {
+      fail(node, `use the public entry of ${destination}: ${specifier}`)
+    }
+    if (owner === 'studio' && mode === 'static' && (destination === 'render/three' || destination.startsWith('packs/'))) {
+      fail(node, `load ${destination} with import() in Studio`)
+    }
+    if (target === glbEntry && mode === 'static' && (owner === 'studio' || owner === 'exporters')) {
+      fail(node, `load the GLB implementation with import() in ${owner}`)
+    }
+    const localCss = destination === owner && (owner === 'studio' || owner.startsWith('extensions/')) && target.endsWith('.css')
+    if ((!target.endsWith('.js') && !localCss) || testFile.test(target)) {
+      fail(node, `expected a production ESM .js module: ${specifier}`)
+    }
+  }
+  if (syntax.referencedFiles.length || (pure && (syntax.typeReferenceDirectives.length || syntax.libReferenceDirectives.length))) {
+    fail(syntax, 'use package imports for dependencies instead of triple-slash references')
+  }
+  function visit(node) {
+    if (ts.isImportDeclaration(node)) inspect(node.moduleSpecifier, node.importClause?.isTypeOnly ? 'type' : 'static')
+    if (ts.isExportDeclaration(node) && node.moduleSpecifier) inspect(node.moduleSpecifier, node.isTypeOnly ? 'type' : 'static')
+    if (ts.isImportTypeNode(node)) {
+      if (!ts.isLiteralTypeNode(node.argument)) fail(node, 'import types require literal module paths')
+      inspect(node.argument.literal, 'type')
+    }
+    if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) fail(node, 'use ESM imports')
+    if (ts.isCallExpression(node)) {
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        if (!node.arguments.length) fail(node, 'missing dynamic import path')
+        inspect(node.arguments[0], 'dynamic')
+      } else {
+        const callee = node.expression.getText(syntax)
+        if (callee === 'require' || callee === 'import.meta.glob') fail(node, 'use explicit ESM imports')
+        if (pure && platformCalls.has(callee.replace(/^globalThis\./, ''))) fail(node, `platform call in ${owner}: ${callee}`)
+      }
     }
     ts.forEachChild(node, visit)
   }
   visit(syntax)
 }
 
-process.stdout.write(`Sceneweave 架构防火墙依赖边界通过（${files.length} 个源码模块）。\n`)
+export async function productionFiles(dir) {
+  return (await readdir(dir, { recursive: true })).map(file => file.replaceAll('\\', '/'))
+    .filter(file => /\.[cm]?[jt]sx?$/.test(file) && !testFile.test(file)).sort()
+}
+
+async function checkArchitecture() {
+  const files = await productionFiles(sourceRoot)
+  const errors = []
+  const active = new Set(files.map(packageOf))
+  for (const owner of active) {
+    if (owner && owner !== 'studio' && !files.includes(`${owner}/index.ts`)) errors.push(`Missing public entry: ${owner}/index.ts`)
+  }
+  const results = await Promise.allSettled(files.map(async file => checkSource(file, await readFile(resolve(sourceRoot, file), 'utf8'))))
+  for (const result of results) if (result.status === 'rejected') errors.push(result.reason.message)
+  if (errors.length) throw new Error(errors.join('\n'))
+  console.log(`Sceneweave 架构防火墙依赖边界通过（${files.length} 个源码模块）。`)
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await checkArchitecture()

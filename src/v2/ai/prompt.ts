@@ -1,6 +1,5 @@
-import { createBlankWorld } from '../core/starter-scenes.js'
-import { environmentSchema, propSchema } from '../core/validate.js'
-import type { Id, WorldDocumentV2 } from '../core/world.js'
+import { createBlankWorld, environmentSchema, propSchema } from '@sceneweave/core'
+import type { Id, WorldDocumentV2 } from '@sceneweave/core'
 import { aiMaterialSchema, aiWallStyleSchema } from './protocol.js'
 
 export const AI_QUICK_PROMPTS = [

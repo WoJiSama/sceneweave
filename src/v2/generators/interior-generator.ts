@@ -1,4 +1,4 @@
-import type { PointMm } from '../core/world.js'
+import type { PointMm } from '@sceneweave/core'
 import type { ScenePlan } from './index.js'
 
 /** Service wings open onto a continuous main hall. The free west gable is the public entrance. */

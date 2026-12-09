@@ -16,10 +16,10 @@ npm run dev
 ## 常用检查命令
 
 ```sh
-npm run check:shared       # L1 微内核纯 Node ESM 无 DOM 编译与冒烟测试
-npm run check:architecture # AST 依赖防火墙校验（含 generators、ai 与 5 套主题包边界）
+npm run check:shared       # core + terrain 双内核纯 Node ESM 无 DOM 编译与冒烟测试
+npm run check:architecture # AST 逻辑包单入口防火墙校验（@sceneweave/* 与扩展/桥接边界）
 npm run lint               # ESLint 检查 src/ 与 tests/
-npm test                   # Vitest 单元测试（全部 src/v2/**/*.test.ts）
+npm test                   # Vitest 单元测试（全仓 src/v2/**/*.test.ts 与防火墙测试）
 npm run test:mcp           # 本机 stdio MCP Server 端到端协议与路径隔离测试
 npm run typecheck          # 架构防火墙 + TypeScript 类型检查
 npm run build              # 完整生产构建（输出到 dist/，base 为 /sceneweave/）
@@ -51,7 +51,7 @@ npm run mcp -- --workspace /absolute/path/to/work
 
 ## 修改与交付原则
 
-- 当前模型、防火墙规则、存储与玩家零泄漏约束见 [当前架构](docs/architecture.md)。
-- 新增主题包时只增补 `src/v2/packs/<pack-id>/` 并在工作台按需动态注册，不得修改 `src/v2/core/` 或 `src/v2/render/` 内部逻辑。
+- 当前逻辑包分层、单入口防火墙、隐私与存储约束见 [当前架构](docs/architecture.md)。
+- 新增主题包请增补 `src/v2/packs/<pack-id>/`，新增功能扩展请增补独立 `src/v2/extensions/<ext-id>/`（`model.ts` 保持零 DOM、3D 运行时通过 `ctx.three` 借用，严禁扩展间互引）。
 - 修改功能时同步必要源码/schema、测试，以及 `docs/completed.md` / `docs/roadmap.md` 的一句能力或缺口说明。临时输出放忽略的 `work/`。
 - 提交、推送和部署按当前任务授权执行；检查许可、密钥及私人资料，只提交本次相关改动。

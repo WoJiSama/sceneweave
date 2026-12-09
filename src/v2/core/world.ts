@@ -14,6 +14,7 @@ export type Visibility = 'public' | 'gm'
 export type TimeOfDay = 'dawn' | 'noon' | 'dusk' | 'night'
 export type WeatherKind = 'clear' | 'rain' | 'snow' | 'fog'
 export type ArtStyle2D = 'original' | 'handDrawn' | 'tea' | 'lineArt'
+export type StageMode3D = 'plinth' | 'landscape'
 export type RoofMode = 'exterior' | 'cutaway' | 'floor'
 export type RoofStyle = 'gable' | 'hip' | 'flat' | 'none'
 export type RoofMaterialKind = 'terracotta' | 'slate' | 'wood-shingle' | 'thatch' | 'stone'
@@ -120,6 +121,8 @@ export interface EnvironmentV2 {
   artStyle2D: ArtStyle2D
   sunAzimuthDeg: number
   sunElevationDeg: number
+  /** Omitted in older blueprints, which use the plinth stage. */
+  stageMode?: StageMode3D
 }
 
 export interface FloorUnderlayV2 {
@@ -132,6 +135,16 @@ export interface FloorUnderlayV2 {
   visibility?: Visibility
 }
 
+/** Row-major vertex samples, in millimetres relative to the floor datum. */
+export interface TerrainHeightfieldV2 {
+  originMm: PointMm
+  cellSizeMm: number
+  cols: number
+  rows: number
+  /** Flat [count, elevationMm] pairs whose counts sum to cols * rows. */
+  rleMm: number[]
+}
+
 export interface FloorV2 {
   id: Id
   name: string
@@ -139,6 +152,7 @@ export interface FloorV2 {
   elevationMm: number
   boundsMm: BoundsMm
   underlay?: FloorUnderlayV2
+  heightfield?: TerrainHeightfieldV2
 }
 
 export interface RoofSpecV2 {
@@ -418,6 +432,8 @@ export interface WorldDocumentV2 {
   privacyMasks: PrivacyMaskV2[]
   notes: NoteV2[]
   assets: Record<Id, EmbeddedAssetV2>
+  /** Per-plugin JSON payloads, keyed by a safe extension ID. */
+  extensions?: Record<string, unknown>
   extras?: Record<string, unknown>
 }
 
@@ -454,4 +470,6 @@ export interface WorldViewV2 {
   privacyMasks: ResolvedMaskPolygonV2[]
   notes: NoteV2[]
   assets: Record<Id, EmbeddedAssetV2>
+  /** Player views contain only projections explicitly published by registered filters. */
+  extensions?: Record<string, unknown>
 }

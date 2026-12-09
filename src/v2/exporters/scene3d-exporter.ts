@@ -1,8 +1,7 @@
-import type { ExporterPlugin } from '../core/pack.js'
 import type {
-  Audience, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, LightV2, OpeningV2, PathV2, PointMm,
-  PropGlowV2, PropV2, RoofSpecV2, RoomV2, TerrainAreaV2, WallV2, WorldViewV2,
-} from '../core/world.js'
+  Audience, BuildingV2, EmbeddedAssetV2, EnvironmentV2, ExporterPlugin, FloorV2, LightV2, OpeningV2, PathV2,
+  PointMm, PropGlowV2, PropV2, RoofSpecV2, RoomV2, TerrainAreaV2, WallV2, WorldViewV2,
+} from '@sceneweave/core'
 
 interface Point3D {
   x: number

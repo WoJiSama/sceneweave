@@ -1,5 +1,5 @@
 import type * as THREE from 'three'
-import type { ThemePack3D } from '../../core/pack.js'
+import type { ThemePack3D } from '@sceneweave/core'
 import { getOceanArchipelagoAtmosphere } from './atmosphere.js'
 import { buildOceanArchipelagoProp } from './props.js'
 import { createOceanArchipelagoTextures } from './textures.js'

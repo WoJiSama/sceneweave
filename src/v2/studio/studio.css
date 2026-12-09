@@ -206,6 +206,37 @@ body > #root > .sw-busy { position: fixed; inset: auto 14px 14px auto; box-shado
   font-size: .72rem;
   pointer-events: none;
 }
+.sw-viewport3d-extensions {
+  position: absolute;
+  z-index: 2;
+  top: var(--sw-top);
+  left: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+  width: max-content;
+  max-width: calc(100% - 16px);
+  pointer-events: none;
+}
+.sw-viewport3d-extensions:empty { display: none; }
+.sw-pane-label + .sw-viewport3d-extensions { top: calc(var(--sw-top) + 30px); }
+.sw-viewport3d-extensions :is(button, input, label, select, textarea, summary, a[href]) { pointer-events: auto; }
+/* Apply the Studio palette over the walkthrough capsule's standalone styles. */
+.sw-viewport3d-extensions > [role="group"] {
+  border-color: var(--sw-line-strong) !important;
+  background: var(--sw-glass) !important;
+  color: var(--sw-text) !important;
+  box-shadow: 0 5px 16px rgb(16 12 9 / 45%);
+}
+.sw-viewport3d-extensions > [role="group"] > span { color: var(--sw-muted) !important; }
+.sw-viewport3d-extensions input { accent-color: var(--sw-gold) !important; }
+.sw-viewport3d-extensions button:hover { background: rgb(255 241 219 / 8%) !important; }
+.sw-viewport3d-extensions button[aria-pressed="true"] {
+  border-color: var(--sw-line-strong) !important;
+  background: var(--sw-gold-soft) !important;
+  color: var(--sw-gold) !important;
+}
 .sw-canvas-message {
   position: absolute;
   z-index: 2;
@@ -302,13 +333,13 @@ input.sw-project-name:hover, input.sw-project-name:focus { border-color: var(--s
 .sw-drawer-tabs {
   display: grid;
   flex: none;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 2px;
   padding: 6px;
   border-bottom: 1px solid var(--sw-line);
   background: rgb(18 15 12 / 23%);
 }
-.sw-drawer-tabs button { min-height: 30px; padding-inline: 3px; white-space: nowrap; border-color: transparent; background: transparent; }
+.sw-drawer-tabs button { min-width: 0; min-height: 30px; padding-inline: 2px; white-space: nowrap; border-color: transparent; background: transparent; }
 .sw-drawer-body {
   min-height: 0;
   overflow: auto;
@@ -317,6 +348,41 @@ input.sw-project-name:hover, input.sw-project-name:focus { border-color: var(--s
   scrollbar-color: #786450 transparent;
   padding: 4px 12px 11px;
 }
+.sw-drawer-body:is([data-tab="extensions"], [data-tab="atmosphere"]) > .sw-panel-section {
+  margin-block: 7px;
+  padding: 9px;
+  border: 1px solid var(--sw-line);
+  border-radius: 8px;
+  background: rgb(14 10 8 / 23%);
+}
+.sw-extension-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sw-extension-heading [role="switch"] {
+  flex: none;
+  padding-inline: 8px;
+  border-radius: 999px;
+  color: var(--sw-muted);
+  white-space: nowrap;
+}
+.sw-extension-heading [role="switch"]::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+.sw-extension-heading [aria-checked="true"] {
+  border-color: var(--sw-line-strong);
+  background: var(--sw-gold-soft);
+  color: var(--sw-gold);
+}
+.sw-drawer-body[data-tab="extensions"] summary {
+  padding: 5px 8px;
+  border: 1px solid var(--sw-line);
+  border-radius: 6px;
+  background: rgb(255 241 219 / 4%);
+  cursor: pointer;
+}
+.sw-extension-empty { margin-block: 8px 0; padding: 12px; border: 1px solid var(--sw-line); border-radius: 7px; }
 .sw-player-panel { display: grid; gap: 6px; padding: 12px; }
 .sw-panel-section { display: grid; min-width: 0; gap: 8px; padding-block: 10px; }
 .sw-panel-section + .sw-panel-section { border-top: 1px solid var(--sw-line); }
@@ -342,7 +408,9 @@ input.sw-project-name:hover, input.sw-project-name:focus { border-color: var(--s
 .sw-field { display: grid; min-width: 0; gap: 5px; }
 .sw-field > span, .sw-check { color: var(--sw-muted); font-size: .76rem; }
 .sw-check { display: flex; align-items: center; gap: 6px; }
-.sw-panel-section :where(input:not([type="checkbox"], [type="radio"]), select), .sw-modal :where(select, textarea, input[type="number"], input:not([type]), input[type="text"], input[type="url"], input[type="password"]) {
+.sw-panel-section :where(input:not([type="checkbox"], [type="radio"]), select),
+.sw-drawer-body[data-tab="extensions"] textarea,
+.sw-modal :where(select, textarea, input[type="number"], input:not([type]), input[type="text"], input[type="url"], input[type="password"]) {
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -354,6 +422,17 @@ input.sw-project-name:hover, input.sw-project-name:focus { border-color: var(--s
   font-size: .82rem;
 }
 .sw-panel-section select, .sw-modal select { min-height: 30px; }
+.sw-drawer-body[data-tab="extensions"] textarea { resize: vertical; }
+.sw-drawer-body[data-tab="atmosphere"] input[type="file"]::file-selector-button {
+  margin-inline-end: 7px;
+  padding: 3px 7px;
+  border: 1px solid var(--sw-line);
+  border-radius: 5px;
+  background: var(--sw-gold-soft);
+  color: var(--sw-gold);
+  font: inherit;
+  cursor: pointer;
+}
 .sw-catalog {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -573,6 +652,7 @@ input.sw-project-name:hover, input.sw-project-name:focus { border-color: var(--s
   .sw-workspace[data-view="split"] .sw-viewport { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); }
   .sw-workspace[data-view="split"] .sw-viewport-3d { border-left: 0; border-top: 1px solid var(--sw-line-strong); }
   .sw-workspace[data-view="split"] .sw-viewport-3d .sw-pane-label { top: var(--sw-gutter); }
+  .sw-workspace[data-view="split"] .sw-viewport3d-extensions { top: calc(var(--sw-gutter) + 30px); }
   .sw-drawer {
     position: fixed;
     inset: auto 8px 8px;

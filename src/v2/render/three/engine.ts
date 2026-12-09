@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
-import type { AtmosphereLightingPreset, BuiltPropLight, WeatherPreset } from '../../core/pack.js'
-import type { ArtStyle2D, EnvironmentV2, RoofMode, WorldViewV2 } from '../../core/world.js'
+import type { ArtStyle2D, AtmosphereLightingPreset, BuiltPropLight, EnvironmentV2, RoofMode, WeatherPreset, WorldViewV2 } from '@sceneweave/core'
+import { createTerrainProvider, hasNonZeroHeightfield, type TerrainProviderV2 } from '@sceneweave/terrain'
 import { buildArchitecture } from './architecture.js'
 import type { ArchitectureScene, ThreeThemePack } from './architecture.js'
 import { buildPropNode } from './prop-adapter.js'
@@ -18,6 +18,27 @@ export interface RenderMetrics3D {
   textures: number
   quality: ThreeQuality
 }
+
+export interface ThreeLayerContextV2 {
+  /** Available when the engine mounts, so a plugin can share its Three.js runtime. */
+  readonly three: typeof THREE
+  readonly scene: THREE.Scene
+  readonly camera: THREE.PerspectiveCamera
+  readonly renderer: THREE.WebGLRenderer
+  readonly controls: OrbitControls
+  /** Filtered view at registration. Subsequent views arrive through the handle. */
+  readonly view: WorldViewV2 | null
+}
+
+export interface ThreeLayerHandleV2 {
+  sync(view: WorldViewV2): void
+  /** Seconds since the previous animation frame and total simulated seconds. */
+  update?(dt: number, elapsed: number): void
+  /** Detach the layer's objects and release its resources. */
+  dispose(): void
+}
+
+export type ThreeLayerFactoryV2 = (context: ThreeLayerContextV2) => ThreeLayerHandleV2
 
 export type SelectedEntity3D = PropEntity3D
 /** Each sibling is a floor view already filtered for the active audience. */
@@ -61,6 +82,8 @@ interface MountedSurfaces {
   tracker: ResourceTracker
   architecture: ArchitectureScene
   terrain: TerrainScene
+  stageMode: NonNullable<EnvironmentV2['stageMode']>
+  terrainProvider?: TerrainProviderV2
 }
 interface MountedView {
   group: THREE.Group
@@ -258,13 +281,25 @@ class WeatherLayer {
 function mountSurfaces(view: WorldViewV2, pack: ThreeThemePack, mode: SurfaceTextureMode): MountedSurfaces {
   const tracker = new ResourceTracker()
   try {
-    const terrain = buildTerrain(view, pack, tracker, mode)
-    const architecture = buildArchitecture(view, pack, tracker, mode)
-    return { tracker, terrain, architecture }
+    const terrainProvider = hasNonZeroHeightfield(view.floor.heightfield) ? createTerrainProvider(view) : undefined
+    const terrain = buildTerrain(view, pack, tracker, mode, true, terrainProvider)
+    const architecture = buildArchitecture(view, pack, tracker, mode, terrainProvider)
+    return { tracker, terrain, architecture, terrainProvider, stageMode: view.environment.stageMode ?? 'plinth' }
   } catch (error) {
     tracker.disposeAll()
     throw error
   }
+}
+
+function playableBounds(view: WorldViewV2, group: THREE.Group, terrain: TerrainScene): THREE.Box3 {
+  const { x, y, width, height } = view.boundsMm
+  const datum = view.floor.elevationMm / 1000
+  const bounds = new THREE.Box3(new THREE.Vector3(x / 1000, datum, y / 1000), new THREE.Vector3((x + width) / 1000, datum, (y + height) / 1000))
+  for (const child of group.children) {
+    if (child !== terrain.group) bounds.expandByObject(child)
+    else for (const surface of child.children) if (surface.name !== 'distant-landscape') bounds.expandByObject(surface)
+  }
+  return bounds
 }
 
 function mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuality, mode: SurfaceTextureMode): MountedView {
@@ -280,7 +315,7 @@ function mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQualit
       { color: new THREE.Color(light.color), intensity: light.intensity, distance: light.distance, decay: 2 }, light.flicker)
     const props = new Map<string, PropNode3D>()
     for (const prop of view.props) {
-      const node = buildPropNode(prop, view, pack, tracker, quality, addLight)
+      const node = buildPropNode(prop, view, pack, tracker, quality, addLight, surfaces.terrainProvider)
       // Legacy pack meshes can contain native lights. Anchor them to the prop so a later model swap preserves their offsets.
       for (const light of node.getObjectsByProperty('isPointLight', true) as THREE.PointLight[]) {
         const offset = node.worldToLocal(light.getWorldPosition(new THREE.Vector3()))
@@ -298,9 +333,7 @@ function mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQualit
     }
     const { x, y, width, height } = view.boundsMm
     const datum = view.floor.elevationMm / 1000
-    const bounds = new THREE.Box3(
-      new THREE.Vector3(x / 1000, datum, y / 1000), new THREE.Vector3((x + width) / 1000, datum, (y + height) / 1000),
-    ).union(new THREE.Box3().setFromObject(group))
+    const bounds = playableBounds(view, group, surfaces.terrain)
     const center = new THREE.Vector3((x + width / 2) / 1000, (bounds.min.y + bounds.max.y) / 2, (y + height / 2) / 1000)
     return { group, tracker, view, surfaces, pack, props, lights, bounds, center, datum }
   } catch (error) {
@@ -323,8 +356,9 @@ function mountStackedFloor({ view, relative }: StackedFloorView3D, active: Mount
   const content = new THREE.Group()
   content.position.y = -datum
   floor.add(content)
-  const terrain = buildTerrain(view, active.pack, tracker, mode, false)
-  const architecture = buildArchitecture({ ...view, buildings: [] }, active.pack, tracker, mode)
+  const terrainProvider = hasNonZeroHeightfield(view.floor.heightfield) ? createTerrainProvider(view) : undefined
+  const terrain = buildTerrain(view, active.pack, tracker, mode, false, terrainProvider)
+  const architecture = buildArchitecture({ ...view, buildings: [] }, active.pack, tracker, mode, terrainProvider)
   content.add(terrain.group, architecture.group)
 
   const styled = new WeakSet<THREE.Material>()
@@ -358,7 +392,7 @@ function mountStackedFloor({ view, relative }: StackedFloorView3D, active: Mount
   styleObject(content, false)
   for (const prop of view.props) {
     // Context floors are unlit by their own props.
-    const node = buildPropNode(prop, view, active.pack, tracker, quality, () => {})
+    const node = buildPropNode(prop, view, active.pack, tracker, quality, () => {}, terrainProvider)
     styleObject(node, true)
     // Embedded GLBs and pack models replace their initial representation asynchronously.
     node.addEventListener('childadded', ({ child }) => { if (!tracker.isDisposed()) styleObject(child, true) })
@@ -395,6 +429,9 @@ export class SceneweaveThreeEngine {
   private readonly pointer = new THREE.Vector2()
   private press?: { id: number; x: number; y: number }
   private mounted?: MountedView
+  /** Can be newer than the geometry after a lightweight host edit. */
+  private layerView: WorldViewV2 | null = null
+  private readonly layers = new Map<() => void, ThreeLayerHandleV2>()
   private siblingViews: readonly StackedFloorView3D[] = []
   private multiFloorGroup?: { group: THREE.Group; tracker: ResourceTracker; bounds: THREE.Box3 }
   private targetAtmosphere?: Atmosphere
@@ -455,7 +492,52 @@ export class SceneweaveThreeEngine {
 
   loadView(view: WorldViewV2, pack: ThreeThemePack): void {
     if (this.disposed) throw new Error('The Three.js engine has been disposed')
-    this.installView(mountView(view, pack, this.quality, this.surfaceTextureMode))
+    const next = mountView(view, pack, this.quality, this.surfaceTextureMode)
+    this.layerView = view
+    this.installView(next)
+  }
+
+  registerLayer(factory: ThreeLayerFactoryV2): () => void {
+    if (this.disposed) throw new Error('The Three.js engine has been disposed')
+    const handle = factory({ three: THREE, scene: this.scene, camera: this.camera, renderer: this.renderer, controls: this.controls, view: this.layerView })
+    const unregister = () => {
+      if (!this.layers.delete(unregister)) return
+      try { handle.dispose() } catch (error) { console.error('Three.js layer disposal failed', error) }
+    }
+    this.layers.set(unregister, handle)
+    try {
+      if (this.disposed) throw new Error('The Three.js engine has been disposed')
+      if (this.layerView) handle.sync(this.layerView)
+    } catch (error) {
+      unregister()
+      throw error
+    }
+    return unregister
+  }
+
+  /** Publish a filtered view after a lightweight host edit, preserving the mounted geometry. */
+  syncLayerView(view: WorldViewV2): void {
+    if (this.disposed) return
+    this.layerView = view
+    this.syncLayers()
+  }
+
+  private syncLayers(): void {
+    const view = this.layerView
+    if (view) this.visitLayers(layer => { if (this.layerView === view) layer.sync(view) })
+  }
+
+  private visitLayers(visit: (layer: ThreeLayerHandleV2) => void): void {
+    if (!this.layers.size) return
+    // A callback can disable another layer or mount one that already received its initial sync.
+    for (const unregister of [...this.layers.keys()]) {
+      const handle = this.layers.get(unregister)
+      if (!handle) continue
+      try { visit(handle) } catch (error) {
+        unregister()
+        console.error('Three.js layer callback failed', error)
+      }
+    }
   }
 
   getQuality(): ThreeQuality {
@@ -465,7 +547,7 @@ export class SceneweaveThreeEngine {
   setQuality(quality: ThreeQuality): void {
     if (this.disposed || quality === this.quality) return
     const mounted = this.mounted
-    const next = mounted && mountView(mounted.view, mounted.pack, quality, this.surfaceTextureMode)
+    const next = mounted && mountView(this.layerView ?? mounted.view, mounted.pack, quality, this.surfaceTextureMode)
     this.quality = quality
     this.applyQualityBudget()
     if (next) this.installView(next)
@@ -507,6 +589,7 @@ export class SceneweaveThreeEngine {
     this.resizeLightPool(Math.min(next.lights.length, qualityBudgets[this.quality].pointLights))
     this.rankLights(next)
     this.updateSelectionRing()
+    this.syncLayers()
     this.renderFrame()
     if (previousSelection && !preserveSelection) this.onSelect?.(null)
   }
@@ -520,6 +603,7 @@ export class SceneweaveThreeEngine {
       if (wasStacked !== Boolean(this.multiFloorGroup)) this.setCameraPreset(this.preset)
       else this.updateCameraRange(this.mounted)
       this.fitSunShadow()
+      if (wasStacked || this.multiFloorGroup) this.syncLayers()
       this.renderFrame()
     }
   }
@@ -559,31 +643,38 @@ export class SceneweaveThreeEngine {
     }
   }
 
+  private replaceSurfaces(mounted: MountedView, view: WorldViewV2, mode: SurfaceTextureMode): void {
+    const next = mountSurfaces(view, mounted.pack, mode)
+    next.architecture.applyRoofMode(this.roofMode, this.camera.position)
+    next.architecture.setWindowLighting(this.windowColor, this.windowIntensity)
+    next.terrain.animate(this.elapsed)
+    const previous = mounted.surfaces
+    mounted.group.remove(previous.terrain.group, previous.architecture.group)
+    mounted.group.add(next.terrain.group, next.architecture.group)
+    mounted.surfaces = next
+    mounted.bounds = playableBounds(view, mounted.group, next.terrain)
+    mounted.center.y = (mounted.bounds.min.y + mounted.bounds.max.y) / 2
+    previous.tracker.disposeAll()
+    this.renderer.renderLists.dispose()
+  }
+
   setSurfaceTextureMode(mode: SurfaceTextureMode): void {
     if (this.disposed || mode === this.surfaceTextureMode) return
     const mounted = this.mounted
-    if (mounted) {
-      const next = mountSurfaces(mounted.view, mounted.pack, mode)
-      next.architecture.applyRoofMode(this.roofMode, this.camera.position)
-      next.architecture.setWindowLighting(this.windowColor, this.windowIntensity)
-      next.terrain.animate(this.elapsed)
-      const previous = mounted.surfaces
-      mounted.group.remove(previous.terrain.group, previous.architecture.group)
-      mounted.group.add(next.terrain.group, next.architecture.group)
-      mounted.surfaces = next
-      previous.tracker.disposeAll()
-      this.renderer.renderLists.dispose()
-    }
+    if (mounted) this.replaceSurfaces(mounted, this.layerView ?? mounted.view, mode)
     this.surfaceTextureMode = mode
     if (mounted) {
       this.refreshMultiFloorContext()
+      this.syncLayers()
       this.renderFrame()
     }
   }
 
   setRoofMode(mode: RoofMode): void {
+    const changed = this.roofMode !== mode
     this.roofMode = mode
     this.mounted?.surfaces.architecture.applyRoofMode(mode, this.camera.position, mode === 'exterior' ? 1 : 0)
+    if (changed && this.mounted) this.syncLayers()
   }
 
   setArtStyle2D(style: ArtStyle2D): void {
@@ -592,12 +683,21 @@ export class SceneweaveThreeEngine {
 
   setEnvironment(environment: EnvironmentV2): void {
     this.setArtStyle2D(environment.artStyle2D)
+    // Preserve direct environment edits for rebuilds. The host publishes its complete view via syncLayerView.
+    if (this.layerView && environment !== this.layerView.environment) this.layerView = { ...this.layerView, environment }
     const mounted = this.mounted
     if (!mounted) return
-    if (environment !== mounted.view.environment) mounted.view = { ...mounted.view, environment }
     const { lighting, weather } = mounted.pack.getAtmosphere(environment.timeOfDay, environment.weather)
     this.targetAtmosphere = atmosphereState(lighting, weather, environment)
     for (const layer of this.weather) layer.configure(weather, this.quality)
+    if (mounted.surfaces.stageMode !== (environment.stageMode ?? 'plinth')) {
+      this.replaceSurfaces(mounted, this.layerView ?? { ...mounted.view, environment }, this.surfaceTextureMode)
+      this.refreshMultiFloorContext()
+      this.updateCameraRange(mounted)
+      this.fitSunShadow()
+      this.syncLayers()
+      this.renderFrame()
+    }
   }
 
   setCameraPreset(preset: CameraPreset): void {
@@ -709,6 +809,8 @@ export class SceneweaveThreeEngine {
     canvas.removeEventListener('pointermove', this.onPointerMove)
     canvas.removeEventListener('pointerup', this.onPointerUp)
     canvas.removeEventListener('pointercancel', this.onPointerCancel)
+    for (const unregister of this.layers.keys()) unregister()
+    this.layerView = null
     this.controls.dispose()
     this.multiFloorGroup?.tracker.disposeAll()
     this.multiFloorGroup = undefined
@@ -846,6 +948,7 @@ export class SceneweaveThreeEngine {
   }
 
   private renderFrame(): void {
+    if (this.disposed) return
     this.updateLights()
     this.sky.dome.position.copy(this.camera.position)
     this.renderer.render(this.scene, this.camera)
@@ -868,6 +971,7 @@ export class SceneweaveThreeEngine {
       }
       for (const layer of this.weather) layer.update(this.elapsed, 1 - Math.exp(-dt * 5), bounds)
     }
+    this.visitLayers(layer => layer.update?.(dt, this.elapsed))
     this.renderFrame()
   }
 

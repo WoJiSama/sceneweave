@@ -459,9 +459,29 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
     errors.push(`${dialog.type()}: ${dialog.message()}`)
     await dialog.dismiss()
   })
+  const scripts = new Set<string>()
+  page.on('request', request => {
+    if (request.resourceType() === 'script') scripts.add(new URL(request.url()).pathname)
+  })
+  const packRequests = () => [...scripts].flatMap(path => {
+    const match = path.match(/\/packs\/([^/]+)\/index\.ts$|\/pack-(.+)-[\w-]{8}\.js$/)
+    return match ? [match[1] ?? match[2]] : []
+  })
+  const requestedThree = () => [...scripts].some(path => /\/(?:render-three-|three\.module[.-]|three\.js$|v2\/render\/three\/)/.test(path))
   await page.goto('./')
   const newIndoor = page.getByRole('button', { name: '新建室内建筑', exact: true })
   const canvas2D = page.locator('.sw-canvas2d')
+
+  const checkExtensionsDrawer = async () => {
+    const tabs = page.getByRole('navigation', { name: '编辑类别' })
+    await expect(tabs.getByRole('button')).toHaveCount(7)
+    await tabs.getByRole('button', { name: '扩展', exact: true }).click()
+    await expect(page.getByRole('complementary', { name: '编辑面板' }).getByRole('switch')).toHaveCount(5)
+    expect(await tabs.evaluate(nav => {
+      const buttons = [...nav.querySelectorAll('button')]
+      return nav.scrollWidth === nav.clientWidth && buttons.every(button => button.offsetTop === buttons[0].offsetTop && button.scrollWidth <= button.clientWidth)
+    })).toBe(true)
+  }
 
   await test.step('Desktop ThemePacks and 3D quality', async () => {
     await newIndoor.click()
@@ -475,11 +495,14 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
     await page.mouse.up()
     await expect(page.locator('.sw-map-counts')).toContainText('房间 1')
 
+    await checkExtensionsDrawer()
     await page.getByRole('navigation', { name: '编辑类别' }).getByRole('button', { name: '氛围' }).click()
     const theme = page.getByRole('combobox', { name: '地图主题' })
     const themeNames = ['奇幻中世纪', '工业赛博朋克', '克苏鲁调查', '现代都市', '远洋海岛']
     await expect.poll(async () => (await theme.locator('option').allTextContents()).sort()).toEqual(themeNames.sort())
     await theme.selectOption({ label: '克苏鲁调查' })
+    expect(packRequests(), 'Theme packs requested by Home or 2D').toEqual([])
+    expect(requestedThree(), 'Three.js requested by Home or 2D').toBe(false)
     await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '3D 沙盘' }).click()
 
     const canvas3D = page.locator('.sw-three-host canvas')
@@ -493,11 +516,16 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
         .every(value => Number.isFinite(value) && value >= 0)
     }).toBe(true)
 
+    await expect.poll(packRequests).toEqual(['cthulhu-investigation'])
+    expect(requestedThree()).toBe(true)
     const quality = page.getByRole('group', { name: '3D 画质档位' })
     await quality.getByRole('button', { name: '流畅模式' }).click()
     await expect.poll(async () => (await readMetrics())?.quality).toBe('balanced')
-    for (const label of ['现代都市', '远洋海岛']) {
+    for (const [id, label] of [['modern-urban', '现代都市'], ['ocean-archipelago', '远洋海岛'],
+      ['fantasy-medieval', '奇幻中世纪'], ['cyberpunk-industrial', '工业赛博朋克']]) {
       await theme.selectOption({ label })
+      await expect.poll(packRequests).toContain(id)
+      await expect(page.getByText('正在准备 3D 沙盘…')).toHaveCount(0)
       await expect(theme.locator('option:checked')).toHaveText(label)
       await expect(canvas3D).toBeVisible()
       await expect(page.getByRole('alert')).toHaveCount(0)
@@ -521,6 +549,7 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
       await panel.click()
       await expect(panel).toHaveAttribute('aria-expanded', 'true')
       await expect(drawer).toBeVisible()
+      await checkExtensionsDrawer()
       const box = await drawer.boundingBox()
       if (!box) throw new Error('Expected a visible editor drawer')
       expect(box.y).toBeGreaterThan(viewport.height * 0.35)
@@ -531,5 +560,192 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
     })
   }
 
+  expect(errors).toEqual([])
+})
+
+test('sculpts outdoor terrain in one undo step and renders the landscape stage', async ({ page }) => {
+  const errors = trackErrors(page)
+  page.on('dialog', async dialog => {
+    errors.push(`${dialog.type()}: ${dialog.message()}`)
+    await dialog.dismiss()
+  })
+  await page.goto('./')
+  await page.getByRole('button', { name: '新建野外地形', exact: true }).click()
+  await page.getByRole('button', { name: '地形', exact: true }).click()
+
+  const sculpt = page.getByRole('region', { name: '地形起伏雕塑' })
+  const level = sculpt.getByRole('button', { name: '全部整平' })
+  await expect(level).toBeDisabled()
+  await sculpt.getByRole('group', { name: '雕塑笔刷' }).getByRole('button', { name: '抬升' }).click()
+  await expect(sculpt.getByRole('button', { name: '地形雕塑', exact: true })).toHaveAttribute('aria-pressed', 'true')
+
+  const canvas = page.getByLabel('编辑战术地图')
+  await expect(canvas).toBeVisible()
+  const box = await canvas.boundingBox()
+  if (!box) throw new Error('Expected a visible 2D canvas')
+  const strokeY = box.y + box.height * 0.52
+  await page.mouse.move(box.x + box.width * 0.42, strokeY)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * 0.58, strokeY, { steps: 8 })
+  await page.mouse.up()
+
+  const sculpted = (await readWorkspaceBlueprint(page)).floors[0].heightfield
+  expect(sculpted).toBeDefined()
+  expect(sculpted?.rleMm.some((value, index) => index % 2 === 1 && value > 0)).toBe(true)
+  const toolbar = page.getByLabel('编辑器工具栏')
+  await toolbar.getByRole('button', { name: '撤销', exact: true }).click()
+  expect((await readWorkspaceBlueprint(page)).floors[0].heightfield).toBeUndefined()
+  await toolbar.getByRole('button', { name: '重做', exact: true }).click()
+  expect((await readWorkspaceBlueprint(page)).floors[0].heightfield).toEqual(sculpted)
+
+  const landscape = page.getByRole('group', { name: '3D 舞台边缘' }).getByRole('button', { name: '无限远景山丘' })
+  await landscape.click()
+  await expect(landscape).toHaveAttribute('aria-pressed', 'true')
+  await toolbar.getByRole('button', { name: '3D 沙盘' }).click()
+  await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0)).toBeGreaterThan(0)
+  await expect(page.locator('.sw-three-host canvas')).toBeVisible()
+  await expect(page.getByRole('alert')).toHaveCount(0)
+
+  for (const width of [1280, 1440, 1512]) {
+    await page.setViewportSize({ width, height: 900 })
+    await expect.poll(() => toolbar.evaluate(bar => {
+      const bounds = bar.getBoundingClientRect()
+      const centerY = bounds.top + bounds.height / 2
+      const controls = Array.from(bar.querySelectorAll('button, input'), el => el.getBoundingClientRect())
+      return { overflow: bar.scrollWidth - bar.clientWidth, insideViewport: bounds.left >= 0 && bounds.right <= window.innerWidth,
+        singleRow: controls.every(rect => rect.top <= centerY && rect.bottom >= centerY) }
+    }), { message: `Toolbar layout at ${width}px` }).toEqual({ overflow: 0, insideViewport: true, singleRow: true })
+  }
+
+  await level.click()
+  const leveled = await readWorkspaceBlueprint(page)
+  expect(leveled.floors[0].heightfield).toBeUndefined()
+  expect(leveled.environment.stageMode).toBe('landscape')
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test('wires all five Wave H extensions and keeps Home and 2D free of 3D downloads', async ({ page }) => {
+  const errors = trackErrors(page)
+  page.on('dialog', async dialog => {
+    errors.push(dialog.type() + ': ' + dialog.message())
+    await dialog.dismiss()
+  })
+  const threeScript = /\/(?:three[./_-]|render-three-|v2\/render\/three\/)/
+  const packScript = /\/(?:pack-|v2\/packs\/)/
+  const sceneScripts = new Set<string>()
+  page.on('request', request => {
+    if (request.resourceType() !== 'script') return
+    const pathname = new URL(request.url()).pathname
+    if (threeScript.test(pathname) || packScript.test(pathname)) sceneScripts.add(pathname)
+  })
+
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('./')
+  await expect(page.getByRole('heading', { name: '织境 · Sceneweave' })).toBeVisible()
+  expect([...sceneScripts], 'Home scene scripts').toEqual([])
+
+  await page.getByRole('button', { name: '新建室内建筑', exact: true }).click()
+  const canvas = page.getByLabel('编辑战术地图')
+  await expect(canvas).toBeVisible()
+  await page.getByRole('button', { name: '画房间（自动共墙）' }).click()
+  const box = await canvas.boundingBox()
+  if (!box) throw new Error('Expected a visible 2D canvas')
+  await page.mouse.move(box.x + box.width * 0.35, box.y + box.height * 0.35)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * 0.58, box.y + box.height * 0.58, { steps: 8 })
+  await page.mouse.up()
+  await expect(page.locator('.sw-map-counts')).toContainText('房间 1')
+
+  const drawer = page.getByRole('complementary', { name: '编辑面板' })
+  const tabs = drawer.getByRole('navigation', { name: '编辑类别' })
+  const extensions = tabs.getByRole('button', { name: '扩展', exact: true })
+  await extensions.click()
+  await expect(drawer.getByRole('switch')).toHaveCount(5)
+  for (const name of ['WorldKit 玩法', '天象与动态物件', '地表材质', '漫游与战争迷雾', '导演分镜（WorldKit-Director v1）']) {
+    const toggle = drawer.getByRole('switch', { name, exact: true })
+    await expect(toggle).toBeVisible()
+    await expect(toggle).toBeEnabled()
+    await expect(toggle).toHaveAttribute('aria-checked', 'true')
+  }
+  await drawer.getByRole('button', { name: '添加传送门' }).click()
+  await expect(drawer.getByRole('textbox', { name: '传送门名称' })).toHaveValue('新传送门')
+  const colliders = drawer.getByRole('checkbox', { name: '显示 3D 碰撞盒线框' })
+  await colliders.check()
+  await expect(colliders).toBeChecked()
+  await drawer.getByRole('button', { name: '环绕开场' }).click()
+  await expect(drawer.getByRole('button', { name: '导出 Director JSON' })).toBeVisible()
+
+  await tabs.getByRole('button', { name: '氛围', exact: true }).click()
+  const sky = drawer.getByRole('combobox', { name: '天空效果' })
+  await sky.selectOption({ label: '极光' })
+  await expect(sky).toHaveValue('aurora')
+  const grass = drawer.getByRole('combobox', { name: '草坡地表预设' })
+  await grass.selectOption({ label: '凛冬积雪' })
+  await expect(grass).toHaveValue('snow')
+  expect([...sceneScripts], 'Home and 2D scene scripts before switching to 3D').toEqual([])
+
+  const toolbar = page.getByLabel('编辑器工具栏')
+  await toolbar.getByRole('button', { name: '3D 沙盘' }).click()
+  await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0)).toBeGreaterThan(0)
+  expect([...sceneScripts].some(url => threeScript.test(url))).toBe(true)
+  expect([...sceneScripts].some(url => packScript.test(url))).toBe(true)
+
+  const capsule = page.locator('.sw-viewport-3d .sw-viewport3d-extensions')
+  const firstPerson = capsule.getByRole('button', { name: '1P 漫游', exact: true })
+  const fog = capsule.getByRole('button', { name: '3D 迷雾', exact: true })
+  const freeCamera = capsule.getByRole('button', { name: '自由', exact: true })
+  await expect(capsule).toBeVisible()
+  await expect(capsule).toHaveCSS('pointer-events', 'none')
+  await expect(firstPerson).toHaveCSS('pointer-events', 'auto')
+  expect(await capsule.evaluate(bar => {
+    const { left, top, width } = bar.getBoundingClientRect()
+    return document.elementFromPoint(left + width / 2, top + 2)?.matches('.sw-three-host canvas')
+  })).toBe(true)
+  await firstPerson.click()
+  await expect(firstPerson).toHaveAttribute('aria-pressed', 'true')
+  await fog.click()
+  await expect(fog).toHaveAttribute('aria-pressed', 'true')
+  await freeCamera.click()
+  await expect(freeCamera).toHaveAttribute('aria-pressed', 'true')
+
+  await extensions.click()
+  const walkthrough = drawer.getByRole('switch', { name: '漫游与战争迷雾', exact: true })
+  await walkthrough.click()
+  await expect(walkthrough).toHaveAttribute('aria-checked', 'false')
+  await expect(capsule).toBeHidden()
+  await walkthrough.click()
+  await expect(walkthrough).toHaveAttribute('aria-checked', 'true')
+  await expect(fog).toHaveAttribute('aria-pressed', 'true')
+
+  for (const width of [1280, 1440, 1512]) {
+    await page.setViewportSize({ width, height: 900 })
+    await expect.poll(() => toolbar.evaluate(bar => {
+      const bounds = bar.getBoundingClientRect()
+      const centerY = bounds.top + bounds.height / 2
+      const controls = Array.from(bar.querySelectorAll('button, input'), control => control.getBoundingClientRect())
+      return {
+        overflow: bar.scrollWidth - bar.clientWidth,
+        insideViewport: bounds.left >= 0 && bounds.right <= window.innerWidth,
+        singleRow: controls.every(rect => rect.top <= centerY && rect.bottom >= centerY),
+      }
+    }), { message: 'Toolbar layout at ' + width + 'px' }).toEqual({ overflow: 0, insideViewport: true, singleRow: true })
+  }
+
+  for (const viewport of [{ width: 390, height: 844 }, { width: 820, height: 1180 }]) {
+    await page.setViewportSize(viewport)
+    await expect.poll(() => capsule.evaluate(bar => {
+      const bounds = bar.getBoundingClientRect()
+      const pane = bar.parentElement!.getBoundingClientRect()
+      const controls = Array.from(bar.querySelectorAll('button, input'), control => control.getBoundingClientRect())
+      return {
+        pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        capsuleFits: bounds.left >= pane.left && bounds.right <= pane.right
+          && controls.every(rect => rect.left >= bounds.left && rect.right <= bounds.right),
+      }
+    }), { message: 'Capsule layout at ' + viewport.width + 'px' }).toEqual({ pageOverflow: 0, capsuleFits: true })
+  }
+
+  await expect(page.getByRole('alert')).toHaveCount(0)
   expect(errors).toEqual([])
 })

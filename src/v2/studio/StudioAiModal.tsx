@@ -3,10 +3,8 @@ import type { FormEvent } from 'react'
 import {
   AI_PROVIDER_PRESETS, AI_QUICK_PROMPTS, applyAiPlanToStore, requestAiMapPlan,
   type AiExecutionReport, type AiProviderConfig, type AiReferenceImage,
-} from '../ai/index.js'
-import type { WorldStore } from '../core/commands.js'
-import { ARCHIVE_LIMITS, inspectImageBytes } from '../core/image-inspect.js'
-import type { WorldDocumentV2 } from '../core/world.js'
+} from '@sceneweave/ai'
+import { ARCHIVE_LIMITS, inspectImageBytes, type WorldDocumentV2, type WorldStore } from '@sceneweave/core'
 
 type Props = { store: WorldStore; activeFloorId: string; onUndo: () => void; onClose: () => void }
 type Settings = { label: string; config: AiProviderConfig; remember: boolean }

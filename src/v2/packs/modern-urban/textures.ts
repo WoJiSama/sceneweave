@@ -1,6 +1,5 @@
 import type * as THREE from 'three'
-import type { MaterialTriple } from '../../core/pack.js'
-import type { MaterialCategory, RoofMaterialKind, WallStyleKind } from '../../core/world.js'
+import type { MaterialCategory, MaterialTriple, RoofMaterialKind, WallStyleKind } from '@sceneweave/core'
 
 const size = 256
 

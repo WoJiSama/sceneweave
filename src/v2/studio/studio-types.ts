@@ -1,8 +1,8 @@
-import type { Audience, PropCategory, PropGlowV2, PropV2, WorldDocumentV2, WorldViewV2 } from '../core/world.js'
-import type { ProjectSummaryV2 } from '../storage/project-db.js'
+import type { Audience, PropCategory, PropGlowV2, PropV2, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
+import type { ProjectSummaryV2 } from '@sceneweave/storage'
 
 export type StudioViewMode = '2d' | 'split' | '3d'
-export type StudioPanelTab = 'build' | 'terrain' | 'props' | 'atmosphere' | 'layers' | 'privacy'
+export type StudioPanelTab = 'build' | 'terrain' | 'props' | 'atmosphere' | 'layers' | 'privacy' | 'extensions'
 export type StarterShowcaseKey = 'fantasy' | 'wilderness' | 'ruins' | 'cyberpunk-hub'
 export type BlankStarterKey = 'outdoor' | 'indoor' | 'cyberpunk'
 

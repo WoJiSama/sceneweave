@@ -1,111 +1,83 @@
-import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import ts from 'typescript'
+import { checkSource, productionFiles } from './check-architecture.mjs'
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const coreDir = join(root, 'src/v2/core')
-const allowedCorePackages = new Set(['zod', 'earcut', 'polygon-clipping'])
-
-const files = []
-async function walk(folder) {
-  for (const item of await readdir(folder, { withFileTypes: true })) {
-    const path = join(folder, item.name)
-    if (item.isDirectory()) await walk(path)
-    else if (item.name.endsWith('.ts') && !item.name.endsWith('.test.ts')) files.push(path)
-  }
-}
-await walk(coreDir)
-
-for (const path of files) {
-  const source = await readFile(path, 'utf8')
-  const syntax = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true)
-  const inspectImport = specifier => {
-    if (allowedCorePackages.has(specifier)) return
-    if (!specifier.startsWith('.') || !specifier.endsWith('.js') || relative(coreDir, resolve(dirname(path), specifier)).startsWith('..')) {
-      throw new Error(`L1 微内核越界依赖：${relative(root, path)} → ${specifier}`)
-    }
-  }
-  const visit = node => {
-    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-      inspectImport(node.moduleSpecifier.text)
-    }
-    if (ts.isCallExpression(node)) {
-      const callee = node.expression.getText(syntax)
-      if (/^(?:crypto\.randomUUID|Date\.now|Math\.random|performance\.now|structuredClone)$/.test(callee)) {
-        throw new Error(`L1 微内核含未注入的平台调用：${relative(root, path)}`)
-      }
-      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-        if (node.arguments.length !== 1 || !ts.isStringLiteral(node.arguments[0])) throw new Error('L1 微内核不接受动态模块路径。')
-        inspectImport(node.arguments[0].text)
-      }
-    }
-    ts.forEachChild(node, visit)
-  }
-  visit(syntax)
+const root = fileURLToPath(new URL('../', import.meta.url))
+const sourceRoot = join(root, 'src/v2')
+const kernels = ['core', 'terrain']
+let checked = 0
+for (const kernel of kernels) {
+  const files = await productionFiles(join(sourceRoot, kernel))
+  for (const file of files) checkSource(`${kernel}/${file}`, await readFile(join(sourceRoot, kernel, file), 'utf8'))
+  checked += files.length
 }
 
-const temporary = await mkdtemp(join(tmpdir(), 'sceneweave-core-node-'))
+function runNode(args, cwd) {
+  const result = spawnSync(process.execPath, args, { cwd, encoding: 'utf8', windowsHide: true })
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error(result.stdout + result.stderr)
+}
+
+const workDir = join(root, 'work')
+await mkdir(workDir, { recursive: true })
+const temporary = await mkdtemp(join(workDir, 'shared-esm-'))
+if (dirname(temporary) !== workDir) throw new Error(`Unexpected temporary directory: ${temporary}`)
 try {
-  const compiled = spawnSync(
-    process.execPath,
-    [join(root, 'node_modules/typescript/bin/tsc'), '--project', 'tsconfig.shared.json', '--noEmit', 'false', '--outDir', temporary],
-    { cwd: root, encoding: 'utf8' },
-  )
-  if (compiled.status !== 0) throw new Error(compiled.stdout + compiled.stderr)
-  await writeFile(join(temporary, 'package.json'), '{"type":"module"}\n')
-  await symlink(join(root, 'node_modules'), join(temporary, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
-
-  const starterUrl = pathToFileURL(join(temporary, 'starter-scenes.js')).href
-  const commandsUrl = pathToFileURL(join(temporary, 'commands.js')).href
-  const validateUrl = pathToFileURL(join(temporary, 'validate.js')).href
-  const audienceUrl = pathToFileURL(join(temporary, 'audience.js')).href
-  const imageUrl = pathToFileURL(join(temporary, 'image-inspect.js')).href
-
+  // Native ESM resolves both @sceneweave/core and ../core/index.js in the emitted layout.
+  const scope = join(temporary, 'node_modules', '@sceneweave')
+  runNode([fileURLToPath(import.meta.resolve('typescript/bin/tsc')), '--project', 'tsconfig.shared.json', '--noEmit', 'false', '--outDir', scope], root)
+  for (const kernel of kernels) {
+    await writeFile(join(scope, kernel, 'package.json'), JSON.stringify({ type: 'module', exports: './index.js' }))
+  }
   const smoke = `
-    import assert from 'node:assert/strict';
-    for (const name of ['window','document','ImageBitmap','OffscreenCanvas','createImageBitmap']) {
-      Object.defineProperty(globalThis, name, { value: undefined });
+    import assert from 'node:assert/strict'
+    for (const name of ['window', 'self', 'document', 'navigator', 'Image', 'ImageBitmap', 'OffscreenCanvas',
+      'createImageBitmap', 'requestAnimationFrame', 'cancelAnimationFrame', 'indexedDB', 'localStorage', 'sessionStorage', 'fetch',
+      'crypto', 'performance', 'structuredClone']) {
+      Object.defineProperty(globalThis, name, { value: undefined })
     }
-    const { createBlankWorld, createCyberpunkHubStarter } = await import(${JSON.stringify(starterUrl)});
-    const { WorldStore } = await import(${JSON.stringify(commandsUrl)});
-    const { parseWorldBlueprint } = await import(${JSON.stringify(validateUrl)});
-    const { filterWorldForAudience } = await import(${JSON.stringify(audienceUrl)});
-    const { sha256Bytes } = await import(${JSON.stringify(imageUrl)});
+    Object.defineProperty(Date, 'now', { value: undefined })
+    Object.defineProperty(Math, 'random', { value: undefined })
+    const { createEmptyHeightfield, applyTerrainBrush, createTerrainProvider, compileColliders } = await import('@sceneweave/terrain')
+    const { createBlankWorld, createCyberpunkHubStarter, WorldStore, parseWorldBlueprint,
+      filterWorldForAudience, sha256Bytes } = await import('@sceneweave/core')
 
-    const blank = createBlankWorld('indoor');
-    const parsed = parseWorldBlueprint(JSON.stringify(blank));
-    assert.equal(parsed.schemaVersion, 2);
-
-    const store = new WorldStore(parsed);
-    const floorId = parsed.floors[0].id;
+    const blank = createBlankWorld({ theme: 'indoor' })
+    const parsed = parseWorldBlueprint(JSON.stringify(blank))
+    assert.equal(parsed.schemaVersion, 2)
+    const store = new WorldStore(parsed)
+    const floorId = parsed.floors[0].id
     const added = store.addRoom({
-      floorId,
-      name: '暗室',
+      floorId, name: '暗室',
       polygonMm: [{ x: 2000, y: 2000 }, { x: 6000, y: 2000 }, { x: 6000, y: 5000 }, { x: 2000, y: 5000 }],
-      floorMaterial: 'stone-floor',
-      visibility: 'gm',
-    });
-    assert.ok(added);
-    assert.equal(store.getSnapshot().rooms.some(r => r.id === added.roomId), true);
-    const playerView = filterWorldForAudience(store.getSnapshot(), 'player');
-    assert.equal(playerView.rooms.some(r => r.id === added.roomId), false);
-
-    assert.equal(store.undo(), true);
-    assert.equal(store.getSnapshot().rooms.some(r => r.id === added.roomId), false);
-    assert.equal(store.redo(), true);
-    assert.equal(store.getSnapshot().rooms.some(r => r.id === added.roomId), true);
-
-    const cyber = parseWorldBlueprint(JSON.stringify(createCyberpunkHubStarter()));
-    assert.equal(cyber.packId, 'cyberpunk-industrial');
-    assert.match(sha256Bytes(new Uint8Array([1, 2, 3])), /^[0-9a-f]{64}$/);
-    console.log('L1 微内核纯 Node ESM 冒烟通过：schema 校验、共墙房间命令/撤销、玩家零泄漏过滤、双主题样板与 SHA-256 均不依赖 DOM 或浏览器运行时。');
+      floorMaterial: 'stone-floor', visibility: 'gm',
+    })
+    assert.ok(added)
+    assert.ok(store.getSnapshot().rooms.some(r => r.id === added.roomId))
+    assert.equal(filterWorldForAudience(store.getSnapshot(), 'player').rooms.some(r => r.id === added.roomId), false)
+    assert.equal(store.undo(), true)
+    assert.equal(store.getSnapshot().rooms.some(r => r.id === added.roomId), false)
+    assert.equal(store.redo(), true)
+    assert.ok(store.getSnapshot().rooms.some(r => r.id === added.roomId))
+    const field = createEmptyHeightfield(parsed.floors[0].boundsMm)
+    const hill = applyTerrainBrush(field, { mode: 'raise', centerMm: { x: 4000, y: 4000 }, radiusMm: 3000, strengthMm: 1200 })
+    assert.ok(store.setFloorHeightfield(floorId, hill))
+    assert.ok(store.setEnvironment({ stageMode: 'landscape' }))
+    const gm = filterWorldForAudience(store.getSnapshot(), 'gm')
+    const player = filterWorldForAudience(store.getSnapshot(), 'player')
+    assert.equal(player.environment.stageMode, 'landscape')
+    assert.equal(createTerrainProvider(gm).getHeightAt(4, 4), 0)
+    assert.equal(createTerrainProvider(player).getHeightAt(4, 4), 1.2)
+    assert.ok(compileColliders(gm).some(box => box.kind === 'solid' && box.tag === 'wall'))
+    assert.equal(compileColliders(player).length, 0)
+    const cyber = parseWorldBlueprint(JSON.stringify(createCyberpunkHubStarter()))
+    assert.equal(cyber.packId, 'cyberpunk-industrial')
+    assert.match(sha256Bytes(new Uint8Array([1, 2, 3])), /^[0-9a-f]{64}$/)
   `
-  const executed = spawnSync(process.execPath, ['--input-type=module', '-e', smoke], { cwd: root, encoding: 'utf8' })
-  if (executed.status !== 0) throw new Error(executed.stdout + executed.stderr)
-  process.stdout.write(`L1 微内核无 DOM 边界与原生 Node 编译通过（${files.length} 个源码模块）。\n${executed.stdout}`)
+  runNode(['--input-type=module', '-e', smoke], temporary)
+  console.log(`无 DOM 编译与原生 Node ESM 冒烟通过：${kernels.join(' + ')}（${checked} 个源码模块）。`)
 } finally {
   await rm(temporary, { recursive: true, force: true })
 }

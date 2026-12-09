@@ -5,7 +5,7 @@ import type { BatchEntityRef } from './commands.js'
 import { createBlankWorld, createCyberpunkHubStarter } from './starter-scenes.js'
 import { addRoomWithSharedWalls, clampOpeningOnWall, computeClearanceWarnings, distancePointToSegmentMm, wallLengthMm } from './topology.js'
 import { parseWorldBlueprint } from './validate.js'
-import type { EmbeddedAssetV2, LightV2, PointMm, PropV2, WorldDocumentV2 } from './world.js'
+import type { EmbeddedAssetV2, LightV2, PointMm, PropV2, TerrainHeightfieldV2, WorldDocumentV2 } from './world.js'
 
 const ground = 'ground'
 const rect = (x0: number, y0: number, x1: number, y1: number): PointMm[] =>
@@ -786,6 +786,99 @@ describe('local prop sightlines', () => {
     expect(store.getSnapshot()).toBe(saved)
     expect(store.redo()).toBe(true)
     expect(store.setPropSightlines(id, null)).toBe(false)
+  })
+})
+
+describe('floor heightfields and 3D stage modes', () => {
+  const field = (): TerrainHeightfieldV2 => ({ originMm: { x: -250, y: 500 }, cellSizeMm: 250, cols: 2, rows: 3, rleMm: [2, -50000, 4, 50000] })
+
+  it('sets, clears, undoes and redoes one floor in single snapshots independent of the input', () => {
+    const store = new WorldStore(createBlankWorld())
+    const upstairs = required(store.addFloor({ name: 'Upper' }))
+    const initial = store.getSnapshot(), input = field(), listener = vi.fn()
+    store.subscribe(listener)
+    expect(store.setFloorHeightfield(ground, undefined)).toBe(false)
+    expect(store.setFloorHeightfield('missing', input)).toBe(false)
+    expect(store.setFloorHeightfield(upstairs, input)).toBe(true)
+    const sculpted = store.getSnapshot()
+    input.originMm.x++
+    input.rleMm[1] = 100
+    expect(sculpted.floors[0]).toBe(initial.floors[0])
+    expect(sculpted.floors[1].heightfield).toEqual(field())
+    expect(store.setFloorHeightfield(upstairs, field())).toBe(false)
+    expect(listener).toHaveBeenCalledTimes(1)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(initial)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(sculpted)
+    expect(store.setFloorHeightfield(upstairs, undefined)).toBe(true)
+    const cleared = store.getSnapshot()
+    expect(cleared.floors[1]).not.toHaveProperty('heightfield')
+    expect(store.setFloorHeightfield(upstairs, undefined)).toBe(false)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(sculpted)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(cleared)
+  })
+
+  it('validates grid limits, signed integer elevations and complete positive RLE pairs at both boundaries', () => {
+    const store = new WorldStore(createBlankWorld()), initial = store.getSnapshot()
+    const invalid: Partial<TerrainHeightfieldV2>[] = [
+      { originMm: { x: 0.5, y: 0 } }, { cellSizeMm: 249 }, { cellSizeMm: 10001 }, { cellSizeMm: 500.1 },
+      { cols: 1 }, { cols: 258 }, { rows: 2.5 }, { rows: 258 }, { rleMm: [] }, { rleMm: [6, 0, 1] },
+      { rleMm: [0, 0, 6, 2] }, { rleMm: [-1, 0, 7, 0] }, { rleMm: [2.5, 0, 3.5, 0] },
+      { rleMm: [5, 0] }, { rleMm: [7, 0] }, { rleMm: [6, -50001] }, { rleMm: [6, 50001] },
+      { rleMm: [6, 0.5] }, { rleMm: [6, NaN] }, { rleMm: [6, Infinity] },
+    ]
+    for (const patch of invalid) {
+      const heightfield = { ...field(), ...patch }
+      expect(store.setFloorHeightfield(ground, heightfield)).toBe(false)
+      expect(() => parseWorldBlueprint({ ...initial, floors: [{ ...initial.floors[0], heightfield }] })).toThrow()
+    }
+    expect(store.getSnapshot()).toBe(initial)
+    expect(store.undo()).toBe(false)
+    expect(store.setFloorHeightfield(ground, { ...field(), cols: 257, rows: 257, cellSizeMm: 10000, rleMm: [257 * 257, 0] })).toBe(true)
+  })
+
+  it('keeps legacy blueprints sparse and round-trips explicit stage choices through undo, redo and JSON', () => {
+    const initial = parseWorldBlueprint(JSON.stringify(createBlankWorld()))
+    expect(initial.schemaVersion).toBe(2)
+    expect(initial.environment).not.toHaveProperty('stageMode')
+    expect(initial.floors[0]).not.toHaveProperty('heightfield')
+    expect(() => parseWorldBlueprint({ ...initial, environment: { ...initial.environment, stageMode: 'ocean' } })).toThrow()
+    const store = new WorldStore(initial)
+    expect(store.setEnvironment({ stageMode: 'landscape' })).toBe(true)
+    const landscape = store.getSnapshot()
+    expect(store.setEnvironment({ stageMode: 'landscape' })).toBe(false)
+    expect(parseWorldBlueprint(JSON.stringify(landscape)).environment.stageMode).toBe('landscape')
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot().environment).not.toHaveProperty('stageMode')
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(landscape)
+    expect(store.setEnvironment({ stageMode: 'plinth' })).toBe(true)
+    expect(store.getSnapshot().environment.stageMode).toBe('plinth')
+    expect(store.setEnvironment({ stageMode: undefined })).toBe(true)
+    expect(store.getSnapshot().environment).not.toHaveProperty('stageMode')
+  })
+
+  it('gives both audiences independent height samples, origin and stage, including auto-fit floor bounds', () => {
+    const doc = createBlankWorld(), floor = doc.floors[0]
+    doc.terrainAreas = []
+    doc.environment.stageMode = 'landscape'
+    floor.heightfield = field()
+    floor.boundsMm = { x: 0, y: 0, width: 0, height: 0 }
+    const restored = parseWorldBlueprint(JSON.stringify(doc))
+    for (const audience of ['gm', 'player'] as const) {
+      const view = filterWorldForAudience(restored, audience)
+      expect(view.environment.stageMode).toBe('landscape')
+      expect(view.floor.heightfield).toEqual(field())
+      expect(view.boundsMm).toEqual({ x: -250, y: 500, width: 250, height: 500 })
+      view.environment.stageMode = 'plinth'
+      view.floor.heightfield!.rleMm[0] = 100
+      view.floor.heightfield!.originMm.y = 0
+      expect(restored.environment.stageMode).toBe('landscape')
+      expect(restored.floors[0].heightfield).toEqual(field())
+    }
   })
 })
 

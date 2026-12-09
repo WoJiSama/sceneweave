@@ -1,4 +1,4 @@
-import type { PropCategory } from '../core/world.js'
+import type { PropCategory } from '@sceneweave/core'
 import type { PropCatalogItem } from './studio-types.js'
 
 export const PROP_GROUP_LABELS: Record<PropCatalogItem['group'], string> = {

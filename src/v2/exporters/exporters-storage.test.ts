@@ -314,6 +314,26 @@ describe('v2 audience-filtered exporters', () => {
     expect(result).toMatchObject({ fitsSingleVarBudget: true, warnings: [] })
   })
 
+  it('summarizes signed heightfield runs at the floor datum without serializing the grid', () => {
+    const view = filterWorldForAudience(sampleWorld(), 'player')
+    view.floor.heightfield = { originMm: { x: 0, y: 0 }, cellSizeMm: 500, cols: 257, rows: 257,
+      rleMm: [1, -480, 257 * 257 - 1, 2300] }
+    const result = buildEchoisBlueprint(view)
+    expect(JSON.parse(result.json).terrain).toEqual({ stageMode: 'plinth', minElevationMm: 720, maxElevationMm: 3500, hasHeightfield: true })
+    expect(result.json).not.toMatch(/rleMm|originMm/)
+    expect(result.fitsSingleVarBudget).toBe(true)
+    view.floor.heightfield.rleMm = [257 * 257, 0]
+    expect(buildEchoisBlueprint(view).blueprint.terrain).toBeUndefined()
+    view.environment.stageMode = 'landscape'
+    expect(buildEchoisBlueprint(view).blueprint.terrain).toEqual({ stageMode: 'landscape', minElevationMm: 1200, maxElevationMm: 1200, hasHeightfield: true })
+    delete view.floor.heightfield
+    expect(buildEchoisBlueprint(view).blueprint.terrain?.hasHeightfield).toBe(false)
+    view.name += 'a'.repeat(1950 - buildEchoisBlueprint(view).byteLength)
+    expect(buildEchoisBlueprint(view)).toMatchObject({ byteLength: 1950, fitsSingleVarBudget: true })
+    view.name += '山'
+    expect(buildEchoisBlueprint(view)).toMatchObject({ byteLength: 1953, fitsSingleVarBudget: false, warnings: [expect.stringContaining('1,950')] })
+  })
+
   it('clamps Echois coordinates and passes Chinese budget guidance through the plugin', async () => {
     const view = filterWorldForAudience(sampleWorld(), 'player')
     view.boundsMm = { x: -20000, y: -25000, width: 45000, height: 50000 }

@@ -1,11 +1,10 @@
-import { createBlankWorld } from '../core/starter-scenes.js'
-import { addRoomWithSharedWalls, clampOpeningOnWall, wallLengthMm } from '../core/topology.js'
-import type { AddRoomInput } from '../core/topology.js'
-import { parseWorldBlueprint } from '../core/validate.js'
+import {
+  addRoomWithSharedWalls, clampOpeningOnWall, createBlankWorld, parseWorldBlueprint, wallLengthMm,
+} from '@sceneweave/core'
 import type {
-  ArtStyle2D, MaterialCategory, PointMm, PropCategory, PropV2, RoofMaterialKind, RoofStyle, RoomV2, TimeOfDay, WallV2,
-  WeatherKind, WorldDocumentV2,
-} from '../core/world.js'
+  AddRoomInput, ArtStyle2D, MaterialCategory, PointMm, PropCategory, PropV2, RoofMaterialKind, RoofStyle, RoomV2,
+  TimeOfDay, WallV2, WeatherKind, WorldDocumentV2,
+} from '@sceneweave/core'
 import { createSeededRng } from './rng.js'
 import { generateInterior } from './interior-generator.js'
 import { generateDungeon } from './dungeon-generator.js'

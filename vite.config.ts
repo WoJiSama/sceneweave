@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import packageInfo from './package.json'
+import { packageAliases } from './tools/package-aliases.mjs'
 
 function writerBuild(): string {
   const version = packageInfo.version
@@ -27,10 +28,28 @@ export default defineConfig({
   // dev/测试保持根路径。素材加载统一走 import.meta.env.BASE_URL
   base: process.env.NODE_ENV === 'production' ? '/sceneweave/' : '/',
   plugins: [react()],
+  resolve: {
+    alias: [
+      ...packageAliases,
+      {
+        find: /^@sceneweave\//,
+        replacement: '@sceneweave/',
+        customResolver(id) { throw new Error(`Unknown Sceneweave entry: ${id}`) },
+      },
+    ],
+  },
   optimizeDeps: { entries: ['index.html'] },
   build: {
     rollupOptions: {
       output: {
+        chunkFileNames({ facadeModuleId, name }) {
+          const entry = facadeModuleId?.replaceAll('\\', '/')
+          const pack = entry?.match(/\/src\/v2\/packs\/([^/]+)\/index\.ts$/)
+          if (pack) return `assets/pack-${pack[1]}-[hash].js`
+          if (entry?.endsWith('/src/v2/render/three/index.ts')) return 'assets/render-three-[hash].js'
+          if (name === 'pack-registry') return 'assets/studio-pack-registry-[hash].js'
+          return 'assets/[name]-[hash].js'
+        },
         manualChunks(id) {
           if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(id)) return 'vendor-react'
           if (/\/node_modules\/(?:zod|dexie|fflate|polygon-clipping|earcut)\//.test(id)) return 'vendor-data'
@@ -40,5 +59,5 @@ export default defineConfig({
     },
   },
   server: { watch: { ignored: ['**/work/**', '**/local-data/**', '**/test-results/**', '**/playwright-report/**'] } },
-  test: { include: ['src/**/*.test.ts'], environment: 'node' },
+  test: { include: ['src/**/*.test.ts', 'tools/architecture.test.mjs'], environment: 'node' },
 })

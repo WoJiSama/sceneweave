@@ -1,13 +1,15 @@
 import { pointInPolygonMm } from './audience.js'
+import { isSafeExtensionId, resolveExtensionRegistry, type ExtensionOptions, type ExtensionRegistry } from './extensions.js'
+import { cloneSafeJson, freezeSnapshot, sameJsonValue } from './safe-json.js'
 import {
   addRoomWithSharedWalls, clampOpeningOnWall, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM, DEFAULT_WALL_STYLE,
   DEFAULT_WALL_THICKNESS_MM, removeRoomFromTopology, removeRoomReference, worldEntityIds,
 } from './topology.js'
 import type { AddRoomInput } from './topology.js'
-import { assertSafeJsonKeys, environmentSchema, parseWorldBlueprint, propSchema, roofSchema } from './validate.js'
+import { assertSafeJsonKeys, environmentSchema, parseWorldBlueprint, propSchema, roofSchema, terrainHeightfieldSchema } from './validate.js'
 import type {
   BoundsMm, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, Id, LightV2, NoteV2, OpeningV2, PathV2, PointMm, PropV2,
-  RoomV2, RoofSpecV2, TerrainAreaV2, UserLayerV2, WallStyleKind, WallV2, WorldDocumentV2,
+  RoomV2, RoofSpecV2, TerrainAreaV2, TerrainHeightfieldV2, UserLayerV2, WallStyleKind, WallV2, WorldDocumentV2,
 } from './world.js'
 
 export type { AddRoomInput } from './topology.js'
@@ -104,14 +106,6 @@ export class UndoStack<T> {
   }
 }
 
-function freezeSnapshot<T>(value: T): T {
-  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
-    for (const child of Object.values(value)) freezeSnapshot(child)
-    Object.freeze(value)
-  }
-  return value
-}
-
 function sameValue(a: object, b: object): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
 }
@@ -195,9 +189,11 @@ export class WorldStore {
   private readonly history: UndoStack<WorldDocumentV2>
   private readonly listeners = new Set<WorldListener>()
   private readonly reservedIds: Set<Id>
+  private readonly extensionRegistry: ExtensionRegistry
 
-  constructor(doc: WorldDocumentV2) {
-    const initial = freezeSnapshot(parseWorldBlueprint(doc))
+  constructor(doc: WorldDocumentV2, options?: ExtensionOptions) {
+    this.extensionRegistry = resolveExtensionRegistry(options)
+    const initial = freezeSnapshot(parseWorldBlueprint(doc, this.extensionRegistry))
     this.history = new UndoStack(initial)
     this.reservedIds = worldIdsWithLayers(initial)
   }
@@ -228,7 +224,13 @@ export class WorldStore {
       assertSafeJsonKeys(input)
       next = apply(before)
       if (!next || next.doc === before || (protectLayers && !preservesLockedEntities(before, next.doc))) return null
-      validated = parseWorldBlueprint(next.doc)
+      if (before.extensions !== undefined && next.doc.extensions === before.extensions) {
+        // An unrelated edit keeps the previously accepted payloads, including data from a hot-disabled plugin.
+        validated = parseWorldBlueprint({ ...next.doc, extensions: undefined }, this.extensionRegistry)
+        validated.extensions = before.extensions
+      } else {
+        validated = parseWorldBlueprint(next.doc, this.extensionRegistry)
+      }
     } catch {
       return null
     }
@@ -285,13 +287,60 @@ export class WorldStore {
   }
 
   replaceDocument(doc: WorldDocumentV2): boolean {
-    return this.change(undefined, () => doc, false)
+    const before = this.getSnapshot()
+    if (doc === before) return false
+    let next: WorldDocumentV2
+    try {
+      next = parseWorldBlueprint(doc, this.extensionRegistry)
+    } catch {
+      return false
+    }
+    return this.getSnapshot() === before && !sameValue(before, next) && this.commit(next)
+  }
+
+  /** Replace one namespace, or remove it with undefined. Geometry stays shared with the previous snapshot. */
+  setExtensionData(extensionId: string, data: unknown): boolean {
+    if (!isSafeExtensionId(extensionId)) return false
+    const before = this.getSnapshot()
+    const extensions = { ...before.extensions }
+    const present = Object.hasOwn(extensions, extensionId)
+    if (data === undefined) {
+      if (!present) return false
+      delete extensions[extensionId]
+    } else {
+      let value: unknown
+      try {
+        value = this.extensionRegistry.validateDocumentExtensions({ [extensionId]: data })[extensionId]
+      } catch {
+        return false
+      }
+      if (this.getSnapshot() !== before || (present && sameJsonValue(extensions[extensionId], value))) return false
+      extensions[extensionId] = value
+    }
+    const next: WorldDocumentV2 = { ...before, extensions }
+    if (!Object.keys(extensions).length) delete next.extensions
+    return this.commit(next)
+  }
+
+  /** The updater edits an isolated copy of the stored wire payload. */
+  patchExtensionData<T = Record<string, unknown>>(extensionId: string, updater: (current: T | undefined) => T | undefined): boolean {
+    if (!isSafeExtensionId(extensionId)) return false
+    const before = this.getSnapshot()
+    const current = before.extensions && Object.hasOwn(before.extensions, extensionId) ? before.extensions[extensionId] : undefined
+    let next: T | undefined
+    try {
+      next = updater(current === undefined ? undefined : cloneSafeJson(current) as T)
+    } catch {
+      return false
+    }
+    return this.getSnapshot() === before && this.setExtensionData(extensionId, next)
   }
 
   setEnvironment(patch: Partial<EnvironmentV2>): boolean {
     const doc = this.getSnapshot()
     assertSafeJsonKeys(patch)
     const environment = environmentSchema.parse({ ...doc.environment, ...patch })
+    if (environment.stageMode === undefined) delete environment.stageMode
     return !sameValue(environment, doc.environment) && this.commit({ ...doc, environment })
   }
 
@@ -352,6 +401,25 @@ export class WorldStore {
       const index = doc.floors.findIndex(floor => floor.id === floorId)
       return index < 0 ? null : { ...doc, floors: doc.floors.with(index, { ...doc.floors[index], name }) }
     })
+  }
+
+  setFloorHeightfield(floorId: Id, heightfield: TerrainHeightfieldV2 | undefined): boolean {
+    const doc = this.getSnapshot()
+    const index = doc.floors.findIndex(floor => floor.id === floorId)
+    if (index < 0 || doc.floors[index].heightfield === heightfield) return false
+    const floor = { ...doc.floors[index] }
+    if (heightfield === undefined) delete floor.heightfield
+    else {
+      try {
+        assertSafeJsonKeys(heightfield)
+        const next = terrainHeightfieldSchema.parse(heightfield)
+        if (floor.heightfield && sameValue(floor.heightfield, next)) return false
+        floor.heightfield = next
+      } catch {
+        return false
+      }
+    }
+    return this.commit({ ...doc, floors: doc.floors.with(index, floor) })
   }
 
   setFloorUnderlay(floorId: Id, underlay: FloorUnderlayV2 | null): boolean {

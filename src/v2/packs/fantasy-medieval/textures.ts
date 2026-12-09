@@ -1,6 +1,5 @@
 import type * as Three from 'three'
-import type { MaterialTriple } from '../../core/pack.js'
-import type { MaterialCategory, RoofMaterialKind, WallStyleKind } from '../../core/world.js'
+import type { MaterialCategory, MaterialTriple, RoofMaterialKind, WallStyleKind } from '@sceneweave/core'
 
 const TILE = 256
 const TAU = Math.PI * 2
