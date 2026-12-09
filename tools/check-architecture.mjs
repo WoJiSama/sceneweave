@@ -11,7 +11,6 @@ const sourceRelative = path => relative(sourceRoot, path).replaceAll('\\', '/')
 const corePackages = new Set(['zod', 'earcut', 'polygon-clipping'])
 const threePackages = new Set(['three', 'earcut', 'polygon-clipping', 'zod'])
 const storagePackages = new Set(['dexie', 'fflate', 'zod', 'earcut', 'polygon-clipping'])
-const compatPackages = new Set(['fflate', 'polygon-clipping', 'zod'])
 const isThreeSpecifier = specifier => specifier === 'three' || specifier.startsWith('three/')
 
 const files = []
@@ -27,7 +26,7 @@ await walk(resolve(sourceRoot, 'v2'))
 
 function checkV2Import(fromRel, specifier, targetPath) {
   const parts = fromRel.split('/')
-  const sub = parts[1] // core | packs | render | storage | compat | exporters | studio
+  const sub = parts[1] // core | packs | render | storage | exporters | studio
   const targetParts = targetPath ? targetPath.split('/') : null
   const isV2Target = targetParts?.[0] === 'v2'
   const targetSub = isV2Target ? targetParts[1] : null
@@ -58,15 +57,19 @@ function checkV2Import(fromRel, specifier, targetPath) {
     if (targetPath) return isV2Target && (targetSub === 'core' || targetSub === 'storage')
     return storagePackages.has(specifier)
   }
-  if (sub === 'compat') {
-    if (targetPath) return isV2Target && (targetSub === 'core' || targetSub === 'compat')
-    return compatPackages.has(specifier)
-  }
   if (sub === 'exporters') {
     if (targetPath) {
       return isV2Target && (targetSub === 'core' || targetSub === 'exporters' || targetSub === 'render')
     }
     return isThreeSpecifier(specifier) || storagePackages.has(specifier)
+  }
+  if (sub === 'generators') {
+    if (targetPath) return isV2Target && (targetSub === 'core' || targetSub === 'generators')
+    return corePackages.has(specifier)
+  }
+  if (sub === 'ai') {
+    if (targetPath) return isV2Target && (targetSub === 'core' || targetSub === 'ai')
+    return corePackages.has(specifier)
   }
   if (sub === 'studio') {
     if (targetPath) return isV2Target || targetPath.endsWith('.css')

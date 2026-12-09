@@ -64,7 +64,7 @@ function safeProjectName(name: string): string {
   return Array.from(slug).slice(0, 48).join('').replace(/-+$/, '') || 'project'
 }
 
-function downloadBlob(blob: Blob, filename: string): void {
+export function downloadBlob(blob: Blob, filename: string): void {
   const link = document.createElement('a')
   const url = URL.createObjectURL(blob)
   link.href = url
@@ -499,4 +499,21 @@ function BlueprintDialog({ doc, onClose, onApplyBlueprint }: StudioBlueprintModa
       </div>
     </StudioDialog>
   )
+}
+
+export function StudioShortcutsModal({ onClose }: { onClose: () => void }) {
+  return <StudioDialog title="快捷键与操作指南" onClose={onClose}>
+    <dl className="sw-shortcuts">
+      <dt>1 / 2 / 3</dt><dd>切换平面、分屏、沙盘</dd>
+      <dt>Shift + 点击</dt><dd>增减选中项，拖动空白处可框选</dd>
+      <dt>Ctrl + Z / Y</dt><dd>撤销 / 重做</dd>
+      <dt>Ctrl + C / V / D</dt><dd>复制 / 粘贴 / 创建副本</dd>
+      <dt>R / Delete</dt><dd>旋转物件 90° / 删除所选项</dd>
+      <dt>空格 + 拖动</dt><dd>平移 2D 画布</dd>
+      <dt>Shift + 拖动</dt><dd>在 3D 沙盘中移动所选物件</dd>
+      <dt>地形 → 描图底图</dt><dd>导入参考图，调整大小和位置</dd>
+      <dt>物件 → 个人素材库</dt><dd>保存素材，在其他工程中放置</dd>
+    </dl>
+    <p className="sw-muted">Mac 使用 ⌘ 代替 Ctrl。按 ? 或 Esc 关闭。</p>
+  </StudioDialog>
 }

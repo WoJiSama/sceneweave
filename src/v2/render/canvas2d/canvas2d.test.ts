@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { filterWorldForAudience } from '../../core/audience.js'
 import type { OpeningV2, PointMm, PropV2, WallV2, WorldDocumentV2 } from '../../core/world.js'
-import { findClosestWallSnap, hitTestWorldView2D, screenToWorldMm, snapPointMm, worldMmToScreen } from './editor2d.js'
+import { findClosestWallSnap, hitTestRectWorldView2D, hitTestWorldView2D, SceneweaveCanvas2DEditor, screenToWorldMm, snapPointMm, worldMmToScreen } from './editor2d.js'
+import type { Editor2DCallbacks } from './editor2d.js'
 import { renderWorldView2D } from './renderer2d.js'
-import type { Viewport2D } from './renderer2d.js'
+import type { TextureCache2D, Viewport2D } from './renderer2d.js'
 
 const floorId = 'ground'
 const rectangle = (x0: number, y0: number, x1: number, y1: number): PointMm[] =>
@@ -115,6 +116,55 @@ describe('Canvas2D hit testing', () => {
   })
 })
 
+function selectionWorld(): WorldDocumentV2 {
+  const doc = world()
+  doc.props = [prop('table', { x: 1000, y: 1000 }, { rotationDeg: 45, scale: 2 })]
+  doc.lights = [{ id: 'lamp', floorId, positionMm: { x: 2600, y: 2000 }, elevationMm: 0, color: '#fff',
+    radiusMm: 3000, intensity: 1, visibility: 'public' }]
+  doc.notes = [{ id: 'memo', floorId, positionMm: { x: 3000, y: 3000 }, kind: 'note', visibility: 'public', text: 'Memo' }]
+  return doc
+}
+
+const table = { kind: 'prop', id: 'table' } as const
+const lamp = { kind: 'light', id: 'lamp' } as const
+const memo = { kind: 'note', id: 'memo' } as const
+
+describe('Canvas2D marquee hit testing', () => {
+  it('uses the scaled, rotated prop footprint and the light and note anchors, including boundary contacts', () => {
+    const view = filterWorldForAudience(selectionWorld(), 'gm')
+    expect(hitTestRectWorldView2D(view, { x: 3000, y: 3000, width: -1300, height: -1300 })).toEqual([table, lamp, memo])
+    expect(hitTestRectWorldView2D(view, { x: 1800, y: 100, width: 50, height: 80 })).toEqual([])
+    expect(hitTestRectWorldView2D(view, { x: 2500, y: 2000, width: 100, height: 0 })).toEqual([lamp])
+    expect(hitTestRectWorldView2D(view, { x: 1750, y: 1750, width: 0, height: 0 })).toEqual([table])
+    const quarterTurn = { ...view, props: [prop('table', { x: 0, y: 0 })] }
+    for (const x of [-200, 200]) for (const y of [-600, 600]) {
+      expect(hitTestRectWorldView2D(quarterTurn, { x, y, width: 0, height: 0 })).toEqual([table])
+    }
+  })
+
+  it('excludes opaque mask intersections and hidden centers while retaining visible fragments and public-room holes', () => {
+    const doc = selectionWorld()
+    doc.rooms = []
+    doc.props = [prop('table', { x: 750, y: 1000 }, { rotationDeg: 0, sizeMm: { width: 4000, depth: 1000, height: 500 } }),
+      prop('covered', { x: 1150, y: 1000 })]
+    doc.lights[0].positionMm = { x: 1200, y: 1100 }
+    doc.notes[0].positionMm = { x: 1100, y: 1150 }
+    doc.privacyMasks = [1000, 1800].map(x => ({ id: `mask-${x}`, floorId,
+      polygonMm: rectangle(x, 500, x + 400, 1500), preservePublicRooms: false }))
+    const player = filterWorldForAudience(doc, 'player')
+    const covered = { x: 1050, y: 1050, width: 200, height: 200 }
+    expect(hitTestRectWorldView2D(filterWorldForAudience(doc, 'gm'), covered)).toEqual([table, { kind: 'prop', id: 'covered' }, lamp, memo])
+    expect(hitTestRectWorldView2D(player, covered)).toEqual([])
+    expect(hitTestRectWorldView2D(player, { x: 950, y: 1050, width: 100, height: 30 })).toEqual([table])
+    for (const height of [0, 100]) {
+      expect(hitTestRectWorldView2D(player, { x: 1100, y: 1100, width: 800, height })).toEqual([table])
+    }
+    doc.rooms = [world().rooms[0]]
+    doc.privacyMasks[0].preservePublicRooms = true
+    expect(hitTestRectWorldView2D(filterWorldForAudience(doc, 'player'), covered)).toEqual([table, { kind: 'prop', id: 'covered' }, lamp, memo])
+  })
+})
+
 describe('Canvas2D wall placement', () => {
   it('projects onto the wall vector and clamps to the actual segment endpoints', () => {
     const doc = world()
@@ -147,15 +197,151 @@ function recordingContext() {
     restore: () => Object.assign(state, stack.pop()),
     fill: record, fillRect: () => record(), fillText: (text: string) => labels.push(text),
     measureText: (text: string) => ({ width: text.length * 6 }),
-    createRadialGradient: () => ({ addColorStop: noop }),
-    setLineDash: noop, clearRect: noop, translate: noop, scale: noop, rotate: noop,
+    createRadialGradient: () => ({ addColorStop: noop }), createLinearGradient: () => ({ addColorStop: noop }),
+    setLineDash: noop, setTransform: noop, clearRect: noop, translate: noop, scale: noop, rotate: noop,
     rect: noop, roundRect: noop, strokeRect: noop, beginPath: noop, closePath: noop,
     moveTo: noop, lineTo: noop, arc: noop, ellipse: noop, stroke: noop, clip: noop,
   })
   return { ctx: context as unknown as CanvasRenderingContext2D, fills, labels }
 }
 
+function testEditor(callbacks: Editor2DCallbacks) {
+  const { ctx } = recordingContext()
+  const rect = { left: 32, top: 48, width: 900, height: 650 }
+  const capture = new Set<number>()
+  const canvas = Object.assign(new EventTarget(), {
+    width: rect.width, height: rect.height, style: { touchAction: '', width: '', height: '' }, ownerDocument: { defaultView: null },
+    getContext: () => ctx, getBoundingClientRect: () => rect, focus: vi.fn(), hasAttribute: () => true,
+    setPointerCapture: (id: number) => capture.add(id), releasePointerCapture: (id: number) => capture.delete(id),
+    hasPointerCapture: (id: number) => capture.has(id),
+  })
+  const doc = selectionWorld()
+  const editor = new SceneweaveCanvas2DEditor(canvas as unknown as HTMLCanvasElement, {
+    ...callbacks, view: filterWorldForAudience(doc, 'gm'), renderOptions: { showGrid: false, transparentBackground: true },
+  })
+  function send(type: string, worldMm: PointMm, shiftKey = false) {
+    const px = worldMmToScreen(worldMm, editor.getViewport())
+    const event = Object.assign(new Event(type, { cancelable: true }), {
+      clientX: rect.left + px.x, clientY: rect.top + px.y, button: type === 'contextmenu' ? 2 : 0, pointerId: 1, shiftKey,
+    })
+    canvas.dispatchEvent(event)
+    return event
+  }
+  function tap(worldMm: PointMm, shiftKey = false) {
+    send('pointerdown', worldMm, shiftKey)
+    send('pointerup', worldMm, shiftKey)
+  }
+  return { editor, ctx, doc, send, tap }
+}
+
+describe('Canvas2D selection gestures', () => {
+  it('toggles individual hits and unions a reverse marquee dragged from room background', () => {
+    const onSelectionChange = vi.fn()
+    const { editor, ctx, doc, send, tap } = testEditor({ onSelectionChange })
+    editor.setSelected(table)
+    tap(doc.lights[0].positionMm, true)
+    expect(onSelectionChange).toHaveBeenLastCalledWith([table, lamp])
+    editor.setOptions({ selectedId: lamp.id })
+    tap(doc.lights[0].positionMm, true)
+    expect(onSelectionChange).toHaveBeenLastCalledWith([table])
+    const start = { x: 3350, y: 3250 }, end = { x: 2450, y: 1850 }
+    const stroke = vi.spyOn(ctx, 'strokeRect')
+    send('pointerdown', start, true)
+    send('pointermove', end, true)
+    expect(stroke).toHaveBeenCalledWith(end.x, end.y, 900, 1400)
+    expect(onSelectionChange).toHaveBeenCalledTimes(2)
+    send('pointerup', end, true)
+    expect(onSelectionChange).toHaveBeenLastCalledWith([table, lamp, memo])
+    send('pointerdown', start)
+    send('pointerup', end)
+    expect(onSelectionChange).toHaveBeenLastCalledWith([lamp, memo])
+    tap(start)
+    expect(onSelectionChange).toHaveBeenLastCalledWith([{ kind: 'room', id: 'hall' }])
+    editor.dispose()
+  })
+
+  it('previews all three kinds from a selected light and commits one delta, preserving single-prop dragging', () => {
+    const onBatchMove = vi.fn(), onMoveProp = vi.fn()
+    const { editor, ctx, doc, send } = testEditor({ onBatchMove, onMoveProp })
+    editor.setSelectedItems([table, lamp, memo, lamp])
+    const start = doc.lights[0].positionMm, end = { x: 2850, y: 2350 }
+    send('pointerdown', start)
+    const translates = vi.spyOn(ctx, 'translate'), arcs = vi.spyOn(ctx, 'arc'), text = vi.spyOn(ctx, 'fillText')
+    send('pointermove', end)
+    expect(translates).toHaveBeenCalledWith(1250, 1350)
+    expect(arcs.mock.calls.some(([x, y]) => x === end.x && y === end.y)).toBe(true)
+    expect(text.mock.calls.some(([label, x]) => label === 'Memo' && x === 3250)).toBe(true)
+    expect(doc.props[0].positionMm).toEqual({ x: 1000, y: 1000 })
+    expect(onBatchMove).not.toHaveBeenCalled()
+    send('pointerup', end)
+    expect(onBatchMove.mock.calls).toEqual([[[table, lamp, memo], { x: 250, y: 350 }]])
+    expect(onMoveProp).not.toHaveBeenCalled()
+    editor.setSelectedId(table.id)
+    send('pointerdown', doc.props[0].positionMm)
+    send('pointerup', { x: 1300, y: 1200 })
+    expect(onMoveProp.mock.calls).toEqual([[table.id, { x: 1300, y: 1200 }]])
+    editor.setSelected(memo)
+    send('pointerdown', doc.notes[0].positionMm)
+    send('pointerup', { x: 3100, y: 3200 })
+    expect(onBatchMove).toHaveBeenLastCalledWith([memo], { x: 100, y: 200 })
+    editor.dispose()
+  })
+
+  it('cancels an in-flight group on audience change and disposes the context-menu listener', () => {
+    const onBatchMove = vi.fn(), onContextMenu = vi.fn(), onSelectionChange = vi.fn()
+    const { editor, doc, send } = testEditor({ onBatchMove, onContextMenu, onSelectionChange })
+    const worldMm = doc.props[0].positionMm
+    editor.setSelectedItems([table, memo])
+    send('pointerdown', worldMm)
+    send('pointermove', { x: 1400, y: 1500 })
+    doc.privacyMasks.push({ id: 'cover', floorId, polygonMm: rectangle(500, 500, 1800, 1800), preservePublicRooms: false })
+    editor.setView(filterWorldForAudience(doc, 'player'))
+    send('pointerup', { x: 1400, y: 1500 })
+    expect(onBatchMove).not.toHaveBeenCalled()
+    expect(onSelectionChange).toHaveBeenLastCalledWith([])
+    const event = send('contextmenu', worldMm)
+    expect(event.defaultPrevented).toBe(true)
+    expect(onContextMenu).toHaveBeenCalledWith({ clientX: event.clientX, clientY: event.clientY,
+      worldMm, hit: { kind: 'privacyMask', id: 'mask:0' } })
+    editor.dispose()
+    expect(send('contextmenu', worldMm).defaultPrevented).toBe(false)
+    expect(onContextMenu).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('Canvas2D privacy composition', () => {
+  it.each(['original', 'lineArt'] as const)('draws the tracing image behind the map at the given opacity in %s', style => {
+    const doc = world()
+    doc.environment.artStyle2D = style
+    const asset = { id: 'tracing', mimeType: 'image/png' as const, dataUrl: 'data:image/png;base64,AQID' }
+    doc.assets[asset.id] = asset
+    const underlay = { assetId: asset.id, opacity: 0.37, boundsMm: { x: 100, y: 220, width: 5000, height: 3000 } }
+    const image = {} as HTMLImageElement
+    const cache: TextureCache2D = { get: vi.fn(a => a?.dataUrl === asset.dataUrl ? image : undefined), preload: vi.fn() }
+    for (const [audience, visibility] of [['gm', undefined], ['player', undefined], ['player', 'gm'], ['player', 'public']] as const) {
+      doc.floors[0].underlay = { ...underlay, visibility }
+      const view = filterWorldForAudience(doc, audience)
+      const { ctx, fills } = recordingContext()
+      const draw = vi.fn(() => {
+        expect(ctx.globalAlpha).toBe(underlay.opacity)
+        expect(fills).toHaveLength(0)
+      })
+      ctx.drawImage = draw
+      vi.mocked(cache.get).mockClear()
+      renderWorldView2D(ctx, view, { centerMm: { x: 3500, y: 2200 }, widthPx: 900, heightPx: 650, zoomPxPerM: 100 },
+        { transparentBackground: true, showGrid: false }, cache)
+      if (audience === 'gm' || visibility === 'public') {
+        expect(cache.get).toHaveBeenCalledWith(asset)
+        expect(draw.mock.calls).toEqual([[image, 100, 220, 5000, 3000]])
+      } else {
+        expect(cache.get).not.toHaveBeenCalledWith(asset)
+        expect(draw).not.toHaveBeenCalled()
+      }
+      expect(fills.length).toBeGreaterThan(0)
+      expect(fills[0].alpha).toBe(1)
+    }
+  })
+
   it('renders the secret marker only for GMs, including after a secret door is revealed', () => {
     const doc = world()
     doc.walls[0].openings[1].revealed = true

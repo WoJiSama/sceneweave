@@ -3,7 +3,6 @@ import { IDBKeyRange, IDBFactory } from 'fake-indexeddb'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { BoxGeometry, Group, Mesh, MeshStandardMaterial, PointLight, ShaderMaterial } from 'three'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { convertV1ArchiveBytesToWorldV2 } from '../compat/v1-bridge.js'
 import { filterWorldForAudience } from '../core/audience.js'
 import { PackRegistry } from '../core/registry.js'
 import { parseWorldBlueprint } from '../core/validate.js'
@@ -299,8 +298,10 @@ describe('v2 audience-filtered exporters', () => {
   })
 
   it('preserves the shipped ruins project through the archive and exports its player view', () => {
-    const bytes = readFileSync(new URL('../../../public/assets/home-scenes/projects/ruins.sceneweave', import.meta.url))
-    const doc = importProjectArchiveV2(exportProjectArchiveV2(convertV1ArchiveBytesToWorldV2(bytes)))
+    const bytes = readFileSync(new URL('../../../public/assets/home-scenes/projects/ruins.sceneweave2.zip', import.meta.url))
+    const native = importProjectArchiveV2(bytes)
+    const doc = importProjectArchiveV2(exportProjectArchiveV2(native))
+    expect(doc).toEqual(native)
     expect(Object.values(doc.assets).some(asset => asset.dataUrl?.startsWith('data:image/png;base64,'))).toBe(true)
     const gm = filterWorldForAudience(doc, 'gm')
     const player = filterWorldForAudience(doc, 'player')

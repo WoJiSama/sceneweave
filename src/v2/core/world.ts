@@ -122,12 +122,23 @@ export interface EnvironmentV2 {
   sunElevationDeg: number
 }
 
+export interface FloorUnderlayV2 {
+  assetId: Id
+  boundsMm: BoundsMm
+  /** Image opacity from 0 to 1. */
+  opacity: number
+  locked?: boolean
+  /** Private to the GM unless explicitly made public. */
+  visibility?: Visibility
+}
+
 export interface FloorV2 {
   id: Id
   name: string
   index: number
   elevationMm: number
   boundsMm: BoundsMm
+  underlay?: FloorUnderlayV2
 }
 
 export interface RoofSpecV2 {

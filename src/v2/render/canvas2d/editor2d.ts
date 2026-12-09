@@ -1,12 +1,15 @@
+import polygonClipping from 'polygon-clipping'
+import type { Ring } from 'polygon-clipping'
 import { pointInPolygonMm } from '../../core/audience.js'
-import type { Id, PointMm, PropV2, WallV2, WorldViewV2 } from '../../core/world.js'
-import { createTextureCache2D, pointInPrivacyMask2D, propLayerOrder2D, renderWorldView2D } from './renderer2d.js'
+import type { BatchEntityRef } from '../../core/commands.js'
+import type { BoundsMm, Id, PointMm, PropV2, WallV2, WorldViewV2 } from '../../core/world.js'
+import { createTextureCache2D, maskedForPlayer, pointInPrivacyMask2D, propLayerOrder2D, renderWorldView2D } from './renderer2d.js'
 import type { PreviewOverlay2D, Render2DOptions, Viewport2D } from './renderer2d.js'
 
 export type EditorTool2D = 'select' | 'room' | 'wall' | 'door' | 'window' | 'terrain' | 'water' | 'road' | 'bridge' | 'prop' | 'light' | 'mask' | 'note'
 
-export type HitResult2D = { kind: 'opening'; id: Id; wallId: Id } | {
-  kind: 'prop' | 'note' | 'light' | 'wall' | 'path' | 'room' | 'terrainArea' | 'privacyMask'
+export type HitResult2D = BatchEntityRef | { kind: 'opening'; id: Id; wallId: Id } | {
+  kind: 'wall' | 'path' | 'room' | 'terrainArea' | 'privacyMask'
   id: Id
 }
 
@@ -65,10 +68,16 @@ function projectToSegment(pt: PointMm, a: PointMm, b: PointMm) {
   return { along, across, offset, length, point: { x: a.x + offset * ux, y: a.y + offset * uy } }
 }
 
-function propContains(prop: PropV2, point: PointMm, tolerance: number): boolean {
-  const radians = prop.rotationDeg * Math.PI / 180
+function propAxes(rotationDeg: number) {
+  const radians = (rotationDeg % 360) * Math.PI / 180
   const cos = Math.cos(radians)
   const sin = Math.sin(radians)
+  // Exact quarter turns keep millimetre-aligned edge contacts selectable.
+  return rotationDeg % 90 === 0 ? { cos: Math.round(cos), sin: Math.round(sin) } : { cos, sin }
+}
+
+function propContains(prop: PropV2, point: PointMm, tolerance: number): boolean {
+  const { cos, sin } = propAxes(prop.rotationDeg)
   const x = point.x - prop.positionMm.x
   const y = point.y - prop.positionMm.y
   const scale = prop.scale ?? 1
@@ -80,7 +89,7 @@ export function hitTestWorldView2D(view: WorldViewV2, ptMm: PointMm, toleranceMm
   const tolerance = Number.isFinite(toleranceMm) ? Math.max(0, toleranceMm) : 120
   const mask = view.privacyMasks.findLast(candidate => pointInPrivacyMask2D(candidate, ptMm))
   if (mask && view.audience === 'player') return { kind: 'privacyMask', id: mask.id }
-  const hidden = (point: PointMm) => view.audience === 'player' && view.privacyMasks.some(candidate => pointInPrivacyMask2D(candidate, point))
+  const hidden = (point: PointMm) => maskedForPlayer(view, point)
 
   let openingHit: HitResult2D | null = null
   let openingDistance = Infinity
@@ -145,6 +154,88 @@ export function hitTestWorldView2D(view: WorldViewV2, ptMm: PointMm, toleranceMm
   return mask ? { kind: 'privacyMask', id: mask.id } : null
 }
 
+function boundsBetween(a: PointMm, b: PointMm): BoundsMm {
+  return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), width: Math.abs(a.x - b.x), height: Math.abs(a.y - b.y) }
+}
+
+/** Clip the rotated footprint to the four marquee edges, retaining edge and point contacts. */
+function clippedFootprint(prop: PropV2, box: BoundsMm): PointMm[] {
+  const scale = (prop.scale ?? 1) / 2
+  const w = prop.sizeMm.width * scale
+  const h = prop.sizeMm.depth * scale
+  const { cos, sin } = propAxes(prop.rotationDeg)
+  let points = rectangle({ x: -w, y: -h }, { x: w, y: h }).map(({ x, y }) => ({
+    x: prop.positionMm.x + x * cos - y * sin, y: prop.positionMm.y + x * sin + y * cos,
+  }))
+  for (const [axis, edge, sign] of [['x', box.x, 1], ['x', box.x + box.width, -1],
+    ['y', box.y, 1], ['y', box.y + box.height, -1]] as const) {
+    let a = points.at(-1)
+    if (!a) break
+    const clipped: PointMm[] = []
+    for (const b of points) {
+      const from = (a[axis] - edge) * sign
+      const to = (b[axis] - edge) * sign
+      if ((from < 0) !== (to < 0)) {
+        const t = from / (from - to)
+        clipped.push({ x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y), [axis]: edge })
+      }
+      if (to >= 0) clipped.push(b)
+      a = b
+    }
+    points = clipped
+  }
+  return points
+}
+
+function toRing(points: PointMm[]): Ring {
+  return points.map(({ x, y }) => [x, y])
+}
+
+function exposedFootprint(view: WorldViewV2, points: PointMm[], masks: Ring[][]): boolean {
+  if (!points.length) return false
+  if (!masks.length || points.some(point => !maskedForPlayer(view, point))) return true
+  const first = points[0]
+  const axis = points.every(p => p.y === first.y) ? 'x' : points.every(p => p.x === first.x) ? 'y' : null
+  if (!axis) return polygonClipping.difference([toRing(points)], ...masks).length > 0
+
+  // A zero-area contact can cross a gap between masks. Test each interval between mask edges.
+  const across = axis === 'x' ? 'y' : 'x'
+  const min = Math.min(...points.map(p => p[axis]))
+  const max = Math.max(...points.map(p => p[axis]))
+  if (min === max) return false
+  const cuts = [min, max]
+  for (const mask of view.privacyMasks) for (const ring of [mask.outerMm, ...mask.holesMm]) {
+    for (let i = 0; i < ring.length; i++) {
+      const a = ring[i], b = ring[(i + 1) % ring.length]
+      if (a[across] === first[across] && a[axis] > min && a[axis] < max) cuts.push(a[axis])
+      if ((a[across] > first[across]) === (b[across] > first[across])) continue
+      const t = (first[across] - a[across]) / (b[across] - a[across])
+      const cut = a[axis] + t * (b[axis] - a[axis])
+      if (cut > min && cut < max) cuts.push(cut)
+    }
+  }
+  cuts.sort((a, b) => a - b)
+  return cuts.some((cut, i) => i > 0 && cut > cuts[i - 1] && !maskedForPlayer(view, { ...first, [axis]: (cuts[i - 1] + cut) / 2 }))
+}
+
+export function hitTestRectWorldView2D(view: WorldViewV2, rectMm: BoundsMm): HitResult2D[] {
+  const box = boundsBetween(rectMm, { x: rectMm.x + rectMm.width, y: rectMm.y + rectMm.height })
+  const contains = (p: PointMm) => p.x >= box.x && p.x <= box.x + box.width && p.y >= box.y && p.y <= box.y + box.height
+  const maskRings = view.audience === 'player' ? view.privacyMasks.map(mask =>
+    [mask.outerMm, ...mask.holesMm].map(toRing)) : []
+  const hits: HitResult2D[] = []
+  for (const prop of view.props) {
+    if (maskedForPlayer(view, prop.positionMm)) continue
+    if (contains(prop.positionMm) || exposedFootprint(view, clippedFootprint(prop, box), maskRings)) hits.push({ kind: 'prop', id: prop.id })
+  }
+  for (const [kind, entities] of [['light', view.lights], ['note', view.notes]] as const) {
+    for (const entity of entities) {
+      if (contains(entity.positionMm) && !maskedForPlayer(view, entity.positionMm)) hits.push({ kind, id: entity.id })
+    }
+  }
+  return hits
+}
+
 export interface WallSnap2D {
   wallId: Id
   centerOffsetMm: number
@@ -197,12 +288,18 @@ export type EditorDraft2D =
   | { tool: 'light'; positionMm: PointMm; radiusMm: number }
   | { tool: 'note'; positionMm: PointMm }
 
-export interface Canvas2DEditorOptions {
-  view?: WorldViewV2
-  renderOptions?: Render2DOptions
+export interface Editor2DCallbacks {
   onSelect?(hit: HitResult2D | null): void
+  onSelectionChange?(items: HitResult2D[]): void
+  onBatchMove?(items: HitResult2D[], deltaMm: PointMm): void
+  onContextMenu?(info: { clientX: number; clientY: number; worldMm: PointMm; hit: HitResult2D | null }): void
   onCreate?(draft: EditorDraft2D): void
   onMoveProp?(id: Id, newPosMm: PointMm): void
+}
+
+export interface Canvas2DEditorOptions extends Editor2DCallbacks {
+  view?: WorldViewV2
+  renderOptions?: Render2DOptions
 }
 
 type RectTool = 'room' | 'terrain' | 'water' | 'mask'
@@ -210,7 +307,25 @@ type PathTool = 'road' | 'bridge'
 type Gesture =
   | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm }
   | { kind: 'draw'; pointerId: number; startPx: ScreenPoint; startMm: PointMm }
-  | { kind: 'move'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; prop: PropV2; positionMm: PointMm; moved: boolean }
+  | { kind: 'marquee'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; hit: HitResult2D | null; additive: boolean; bounds?: BoundsMm }
+  | { kind: 'move'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; anchorMm: PointMm; deltaMm: PointMm;
+      items: BatchEntityRef[]; origins: Map<Id, PointMm>; clickSelection?: HitResult2D[]; moved: boolean }
+
+function isMovable(hit: HitResult2D | null): hit is BatchEntityRef {
+  return hit?.kind === 'prop' || hit?.kind === 'light' || hit?.kind === 'note'
+}
+
+function uniqueHits(items: readonly HitResult2D[]): HitResult2D[] {
+  return [...new Map(items.map(item => [`${item.kind}:${item.id}`, item])).values()]
+}
+
+function indexMovables(view: WorldViewV2) {
+  const index = new Map<Id, { kind: BatchEntityRef['kind']; positionMm: PointMm }>()
+  for (const [kind, entities] of [['prop', view.props], ['light', view.lights], ['note', view.notes]] as const) {
+    for (const { id, positionMm } of entities) if (!maskedForPlayer(view, positionMm)) index.set(id, { kind, positionMm })
+  }
+  return index
+}
 
 const defaultStamp: PropStamp2D = { category: 'crate', sizeMm: { width: 750, depth: 650, height: 620 } }
 const defaultPanZoom = 50
@@ -294,6 +409,7 @@ export class SceneweaveCanvas2DEditor {
   private managedWidth?: string
   private managedHeight?: string
   private view?: WorldViewV2
+  private movables: ReturnType<typeof indexMovables> = new Map()
   private viewport: Viewport2D = { centerMm: { x: 0, y: 0 }, zoomPxPerM: defaultPanZoom, widthPx: 1, heightPx: 1 }
   private options: Render2DOptions
   private tool: EditorTool2D = 'select'
@@ -346,8 +462,20 @@ export class SceneweaveCanvas2DEditor {
 
   setView(view: WorldViewV2): void {
     const fit = !this.view || view.sourceId !== this.view.sourceId || view.floor.id !== this.view.floor.id
-    if (fit || this.view?.audience !== view.audience) this.cancelDraft()
+    const scopeChanged = this.view && (fit || this.view.audience !== view.audience)
+    const selection = this.selectedItems
+    this.movables = indexMovables(view)
+    const gesture = this.gesture
+    if (scopeChanged || (gesture?.kind === 'move' && gesture.items.some(item => {
+      const current = this.movables.get(item.id)
+      return current?.kind !== item.kind || !samePoint(current.positionMm, gesture.origins.get(item.id)!)
+    }))) this.cancelDraft()
     this.view = view
+    const remaining = scopeChanged ? [] : selection.filter(item => !isMovable(item) || this.movables.get(item.id)?.kind === item.kind)
+    if (remaining.length !== selection.length || (scopeChanged && this.options.selectedId)) {
+      this.setSelectedItems(remaining)
+      this.callbacks.onSelectionChange?.([...remaining])
+    }
     if (fit) this.fitToView()
     this.refreshHover()
     this.invalidate()
@@ -363,11 +491,44 @@ export class SceneweaveCanvas2DEditor {
   }
 
   setSelectedId(id: Id | null): void {
-    this.options = { ...this.options, selectedId: id }
+    this.options = { ...this.options, selectedId: id, selectedItem: null, selectedItems: undefined }
     this.invalidate()
   }
 
+  private get selectedItems(): readonly HitResult2D[] {
+    const items = this.options.selectedItems ?? []
+    const id = this.options.selectedId
+    const movable = id ? this.movables.get(id) : undefined
+    const primary = this.options.selectedItem ?? (id && movable ? { kind: movable.kind, id } : null)
+    return primary && !items.some(item => item.id === primary.id && item.kind === primary.kind) ? [...items, primary] : items
+  }
+
+  setSelectedItems(items: HitResult2D[]): void {
+    const selectedItems = uniqueHits(items)
+    const selectedItem = selectedItems.at(-1) ?? null
+    this.options = { ...this.options, selectedItems, selectedItem, selectedId: selectedItem?.id ?? null }
+    this.invalidate()
+  }
+
+  setSelected(item: HitResult2D | null): void {
+    this.setSelectedItems(item ? [item] : [])
+  }
+
+  private selectItems(items: HitResult2D[]): void {
+    const previous = this.selectedItems
+    this.setSelectedItems(items)
+    const next = [...this.selectedItems]
+    this.callbacks.onSelect?.(next.at(-1) ?? null)
+    if (previous.length !== next.length || previous.some((item, i) => item.kind !== next[i].kind || item.id !== next[i].id)) {
+      this.callbacks.onSelectionChange?.(next)
+    }
+  }
+
   setOptions(opts: Render2DOptions): void {
+    if (opts.selectedId !== undefined && opts.selectedId !== this.options.selectedId
+      && opts.selectedItem === undefined && opts.selectedItems === undefined) {
+      this.options = { ...this.options, selectedItem: undefined, selectedItems: undefined }
+    }
     this.options = { ...this.options, ...opts }
     this.invalidate()
   }
@@ -440,13 +601,19 @@ export class SceneweaveCanvas2DEditor {
     this.frame = undefined
     if (!this.view || this.disposed) return
     const gesture = this.gesture
-    const view = gesture?.kind === 'move' && gesture.moved
-      ? { ...this.view, props: this.view.props.map(prop => prop.id === gesture.prop.id ? { ...prop, positionMm: gesture.positionMm } : prop) }
-      : this.view
+    let view = this.view
+    if (gesture?.kind === 'move' && gesture.moved) {
+      const preview = <T extends { id: Id; positionMm: PointMm }>(entities: T[]) => entities.map(entity => {
+        const origin = gesture.origins.get(entity.id)
+        return origin ? { ...entity, positionMm: { x: origin.x + gesture.deltaMm.x, y: origin.y + gesture.deltaMm.y } } : entity
+      })
+      view = { ...view, props: preview(view.props), lights: preview(view.lights), notes: preview(view.notes) }
+    }
     this.ctx.setTransform(this.canvas.width / this.viewport.widthPx, 0, 0, this.canvas.height / this.viewport.heightPx, 0, 0)
     renderWorldView2D(this.ctx, view, this.viewport, {
       ...this.options,
       hoveredId: this.cursor ? this.hoveredId : this.options.hoveredId,
+      marqueeMm: gesture?.kind === 'marquee' ? gesture.bounds : this.options.marqueeMm,
       previewOverlay: this.preview() ?? this.options.previewOverlay,
     }, this.textures)
   }
@@ -568,11 +735,55 @@ export class SceneweaveCanvas2DEditor {
   private movePreview(gesture: Extract<Gesture, { kind: 'move' }>, point: ScreenPoint): void {
     if (!gesture.moved && distance(gesture.startPx, point) <= 3) return
     const raw = unproject(point, this.viewport)
-    gesture.positionMm = snapPointMm({
-      x: gesture.prop.positionMm.x + raw.x - gesture.startMm.x,
-      y: gesture.prop.positionMm.y + raw.y - gesture.startMm.y,
+    const target = snapPointMm({
+      x: gesture.anchorMm.x + raw.x - gesture.startMm.x,
+      y: gesture.anchorMm.y + raw.y - gesture.startMm.y,
     }, this.toolConfig.snapMm ?? 0)
+    gesture.deltaMm = { x: target.x - gesture.anchorMm.x, y: target.y - gesture.anchorMm.y }
     gesture.moved = true
+  }
+
+  private marqueePreview(gesture: Extract<Gesture, { kind: 'marquee' }>, point: ScreenPoint): void {
+    if (gesture.bounds || distance(gesture.startPx, point) > TAP_PX) {
+      gesture.bounds = boundsBetween(gesture.startMm, screenToWorldMm(point, this.viewport))
+    }
+  }
+
+  private beginSelection(point: ScreenPoint, event: PointerEvent): Gesture | null {
+    const hit = this.pick(point)
+    const { pointerId, shiftKey } = event
+    if (!isMovable(hit)) return { kind: 'marquee', pointerId, startPx: point, startMm: screenToWorldMm(point, this.viewport), hit, additive: shiftKey }
+
+    const selected = this.selectedItems.filter(isMovable)
+    const member = selected.some(item => item.kind === hit.kind && item.id === hit.id)
+    let clickSelection: HitResult2D[] | undefined
+    if (member && shiftKey) clickSelection = selected.filter(item => item.kind !== hit.kind || item.id !== hit.id)
+    else if (member && selected.length > 1) clickSelection = [hit]
+    else this.selectItems(shiftKey ? [...selected, hit] : [hit])
+
+    const anchorMm = this.movables.get(hit.id)?.positionMm
+    if (!anchorMm || this.view?.audience !== 'gm') {
+      if (clickSelection) this.selectItems(clickSelection)
+      return null
+    }
+    const items = this.selectedItems.filter(isMovable).filter(item => this.movables.get(item.id)?.kind === item.kind)
+    const origins = new Map(items.map(item => [item.id, this.movables.get(item.id)!.positionMm]))
+    return { kind: 'move', pointerId, startPx: point, startMm: unproject(point, this.viewport), anchorMm,
+      items, origins, deltaMm: { x: 0, y: 0 }, moved: false, clickSelection }
+  }
+
+  private finishMove(gesture: Extract<Gesture, { kind: 'move' }>, point: ScreenPoint): void {
+    if (this.view?.audience !== 'gm') return
+    this.movePreview(gesture, point)
+    if (!gesture.moved) {
+      if (gesture.clickSelection) this.selectItems(gesture.clickSelection)
+      return
+    }
+    const { deltaMm, items } = gesture
+    if (!items.length || (!deltaMm.x && !deltaMm.y)) return
+    if (items.length === 1 && items[0].kind === 'prop' && this.callbacks.onMoveProp) {
+      this.callbacks.onMoveProp(items[0].id, { x: gesture.anchorMm.x + deltaMm.x, y: gesture.anchorMm.y + deltaMm.y })
+    } else this.callbacks.onBatchMove?.(items, deltaMm)
   }
 
   private panPreview(gesture: Extract<Gesture, { kind: 'pan' }>, point: ScreenPoint): void {
@@ -605,19 +816,10 @@ export class SceneweaveCanvas2DEditor {
     this.cursor = point
     this.pathClickReady = false
     const pointerId = event.pointerId
-    let hit: HitResult2D | null | undefined
     if (pan) this.gesture = { kind: 'pan', pointerId, startPx: point, centerMm: { ...this.viewport.centerMm } }
-    else if (this.tool === 'select') {
-      hit = this.pick(point)
-      const prop = hit?.kind === 'prop' && this.view.audience === 'gm' && this.view.props.find(prop => prop.id === hit?.id)
-      if (prop) this.gesture = {
-        kind: 'move', pointerId, startPx: point, startMm: unproject(point, this.viewport),
-        prop, positionMm: prop.positionMm, moved: false,
-      }
-      this.setSelectedId(hit?.id ?? null)
-    } else if (this.view.audience === 'gm') this.gesture = { kind: 'draw', pointerId, startPx: point, startMm: this.drawPoint(point) }
+    else if (this.tool === 'select') this.gesture = this.beginSelection(point, event)
+    else if (this.view.audience === 'gm') this.gesture = { kind: 'draw', pointerId, startPx: point, startMm: this.drawPoint(point) }
     if (this.gesture) this.canvas.setPointerCapture(pointerId)
-    if (hit !== undefined) this.callbacks.onSelect?.(hit)
     this.refreshHover()
     this.invalidate()
   }
@@ -629,6 +831,7 @@ export class SceneweaveCanvas2DEditor {
     this.cursor = point
     if (gesture?.kind === 'pan') this.panPreview(gesture, point)
     if (gesture?.kind === 'move') this.movePreview(gesture, point)
+    if (gesture?.kind === 'marquee') this.marqueePreview(gesture, point)
     this.refreshHover()
     this.invalidate()
   }
@@ -641,12 +844,13 @@ export class SceneweaveCanvas2DEditor {
     this.endGesture()
     if (gesture.kind === 'pan') this.panPreview(gesture, point)
     if (gesture.kind === 'draw') this.commitDrawing(gesture, point)
-    if (gesture.kind === 'move' && this.view?.audience === 'gm') {
-      this.movePreview(gesture, point)
-      const prop = this.view.props.find(prop => prop.id === gesture.prop.id)
-      if (prop && gesture.moved && samePoint(prop.positionMm, gesture.prop.positionMm) && !samePoint(prop.positionMm, gesture.positionMm)) {
-        this.callbacks.onMoveProp?.(prop.id, gesture.positionMm)
-      }
+    if (gesture.kind === 'move') this.finishMove(gesture, point)
+    if (gesture.kind === 'marquee' && this.view) {
+      this.marqueePreview(gesture, point)
+      if (gesture.bounds) {
+        const hits = hitTestRectWorldView2D(this.view, gesture.bounds)
+        this.selectItems(gesture.additive || event.shiftKey ? [...this.selectedItems.filter(isMovable), ...hits] : hits)
+      } else if (!gesture.additive && !event.shiftKey) this.selectItems(gesture.hit ? [gesture.hit] : [])
     }
     this.refreshHover()
     this.invalidate()
@@ -722,5 +926,11 @@ export class SceneweaveCanvas2DEditor {
     this.invalidate()
   }
 
-  private onContextMenu = (event: MouseEvent): void => event.preventDefault()
+  private onContextMenu = (event: MouseEvent): void => {
+    event.preventDefault()
+    if (!this.view) return
+    const point = this.screenPoint(event)
+    this.callbacks.onContextMenu?.({ clientX: event.clientX, clientY: event.clientY,
+      worldMm: screenToWorldMm(point, this.viewport), hit: this.pick(point) })
+  }
 }

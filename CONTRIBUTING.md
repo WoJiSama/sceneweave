@@ -11,15 +11,16 @@ npm ci
 npm run dev
 ```
 
-默认地址为 `http://127.0.0.1:5173`。本地工程自动保存在当前 Origin 的 IndexedDB 中；清理浏览器数据或切换端口前，建议先导出 `.sceneweave2.zip` 备份。
+默认地址为 `http://127.0.0.1:5173`。本地工程与跨工程个人素材库自动保存在当前 Origin 的 IndexedDB 中；清理浏览器数据或切换端口前，建议导出 `.sceneweave2.zip` 与个人素材库 `.zip` 备份。
 
 ## 常用检查命令
 
 ```sh
 npm run check:shared       # L1 微内核纯 Node ESM 无 DOM 编译与冒烟测试
-npm run check:architecture # AST 依赖防火墙校验（core / packs / render / storage / compat / exporters / studio）
+npm run check:architecture # AST 依赖防火墙校验（含 generators 与 ai 隔离边界）
 npm run lint               # ESLint 检查 src/ 与 tests/
 npm test                   # Vitest 单元测试（全部 src/v2/**/*.test.ts）
+npm run test:mcp           # 本机 stdio MCP Server 端到端协议与路径隔离测试
 npm run typecheck          # 架构防火墙 + TypeScript 类型检查
 npm run build              # 完整生产构建（输出到 dist/，base 为 /sceneweave/）
 ```
@@ -39,7 +40,13 @@ npm run test:e2e
 npm run build && npm run test:e2e:production
 ```
 
-需要保留失败或通过运行的截图、下载包与 trace 时可设 `SCENEWEAVE_KEEP_TEST_OUTPUT=1`。
+### 本机 stdio MCP Server
+
+供 Claude / Codex / Antigravity 等外部 Agent 在指定工作区目录内读写 `.sceneweave2.zip`、调用程序化生成器与增量改图协议：
+
+```sh
+npm run mcp -- --workspace /absolute/path/to/work
+```
 
 ## 修改与交付原则
 

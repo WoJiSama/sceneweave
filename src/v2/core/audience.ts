@@ -74,6 +74,11 @@ export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience,
   if (!floor) throw new Error(`World floor not found${floorId === undefined ? '' : `: ${floorId}`}`)
 
   const player = audience === 'player'
+  let visibleFloor = floor
+  if (player && floor.underlay && floor.underlay.visibility !== 'public') {
+    visibleFloor = { ...floor }
+    delete visibleFloor.underlay
+  }
   const onFloor = (entity: { floorId: Id }) => entity.floorId === floor.id
   const visibleOnFloor = (entity: { floorId: Id; visibility: string }) =>
     onFloor(entity) && (!player || entity.visibility === 'public')
@@ -154,12 +159,19 @@ export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience,
       referencedAssets.add(prop.sideTextureAssetId)
       referencedAssets.add(prop.modelAssetId)
     }
+    if (visibleFloor.underlay) referencedAssets.add(visibleFloor.underlay.assetId)
+    else if (floor.underlay) referencedAssets.delete(floor.underlay.assetId)
   }
   const assets = player
     ? Object.fromEntries(Object.entries(doc.assets).filter(([id]) => referencedAssets.has(id)))
     : doc.assets
 
   function* visiblePoints() {
+    if (visibleFloor.underlay) {
+      const { x, y, width, height } = visibleFloor.underlay.boundsMm
+      yield { x, y }
+      yield { x: x + width, y: y + height }
+    }
     for (const room of rooms) yield* room.polygonMm
     for (const wall of walls) yield* [wall.startMm, wall.endMm]
     for (const area of terrainAreas) yield* area.polygonMm
@@ -177,7 +189,7 @@ export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience,
     packId: doc.packId,
     audience,
     environment: doc.environment,
-    floor,
+    floor: visibleFloor,
     boundsMm,
     buildings,
     rooms,

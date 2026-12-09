@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
 import { WorldStore } from './commands.js'
+import type { BatchEntityRef } from './commands.js'
 import { createBlankWorld, createCyberpunkHubStarter } from './starter-scenes.js'
 import { addRoomWithSharedWalls, clampOpeningOnWall, computeClearanceWarnings, distancePointToSegmentMm, wallLengthMm } from './topology.js'
 import { parseWorldBlueprint } from './validate.js'
@@ -403,6 +404,164 @@ describe('atomic world editing', () => {
     expect(secondCopy).not.toBe(firstCopy)
     expect(store.canRedo()).toBe(false)
     expect(Object.isFrozen(store.getSnapshot().props[0].positionMm)).toBe(true)
+  })
+})
+
+describe('floor tracing underlays', () => {
+  const underlay = { assetId: image.id, boundsMm: { x: -350, y: 75, width: 8000, height: 4000 }, opacity: 0.4 }
+
+  it('validates, updates and removes a floor underlay through undo and redo', () => {
+    const doc = createBlankWorld()
+    doc.assets[image.id] = image
+    const store = new WorldStore(doc)
+    const initial = store.getSnapshot()
+    expect(store.setFloorUnderlay(ground, null)).toBe(false)
+    expect(store.setFloorUnderlay('other', underlay)).toBe(false)
+    expect(store.setFloorUnderlay(ground, { ...underlay, assetId: 'missing' })).toBe(false)
+    expect(store.setFloorUnderlay(ground, { ...underlay, opacity: 1.1 })).toBe(false)
+    expect(store.setFloorUnderlay(ground, { ...underlay, boundsMm: { ...underlay.boundsMm, width: 0 } })).toBe(false)
+    expect(store.getSnapshot()).toBe(initial)
+    expect(store.canUndo()).toBe(false)
+    expect(store.setFloorUnderlay(ground, underlay)).toBe(true)
+    const added = store.getSnapshot()
+    expect(added.floors[0].underlay).toEqual(underlay)
+    expect(store.setFloorUnderlay(ground, underlay)).toBe(false)
+    const update = { ...underlay, opacity: 0, locked: true, visibility: 'public' as const }
+    expect(store.setFloorUnderlay(ground, update)).toBe(true)
+    const updated = store.getSnapshot()
+    expect(parseWorldBlueprint(JSON.stringify(updated)).floors[0].underlay).toEqual(update)
+    expect(store.setFloorUnderlay(ground, null)).toBe(true)
+    const removed = store.getSnapshot()
+    expect(removed.floors[0]).not.toHaveProperty('underlay')
+    expect(removed.assets[image.id]).toEqual(image)
+    for (const snapshot of [updated, added, initial]) {
+      expect(store.undo()).toBe(true)
+      expect(store.getSnapshot()).toBe(snapshot)
+    }
+    for (const snapshot of [added, updated, removed]) {
+      expect(store.redo()).toBe(true)
+      expect(store.getSnapshot()).toBe(snapshot)
+    }
+  })
+
+  it('filters private underlay metadata, bytes and auto-bounds until the floor explicitly publishes them', () => {
+    const doc = createBlankWorld()
+    doc.floors[0].boundsMm = { x: 0, y: 0, width: 0, height: 0 }
+    doc.terrainAreas = []
+    doc.assets[image.id] = { ...image, dataUrl: 'data:image/png;base64,AQID' }
+    const store = new WorldStore(doc)
+    const originalBounds = filterWorldForAudience(store.getSnapshot(), 'player').boundsMm
+    for (const visibility of [undefined, 'gm', 'public'] as const) {
+      const layer = visibility ? { ...underlay, visibility } : underlay
+      expect(store.setFloorUnderlay(ground, layer)).toBe(true)
+      const snapshot = store.getSnapshot()
+      const player = filterWorldForAudience(snapshot, 'player')
+      if (visibility === 'public') {
+        expect(player.floor.underlay).toEqual(layer)
+        expect(player.assets[image.id]).toEqual(doc.assets[image.id])
+        expect(player.boundsMm).toEqual(underlay.boundsMm)
+      } else {
+        expect(player.floor).not.toHaveProperty('underlay')
+        expect(player.assets).not.toHaveProperty(image.id)
+        expect(player.boundsMm).toEqual(originalBounds)
+      }
+      expect(filterWorldForAudience(snapshot, 'gm').floor.underlay).toEqual(layer)
+      expect(snapshot.floors[0].underlay).toEqual(layer)
+    }
+    const upper = required(store.addFloor({ name: 'Upper' }))
+    expect(filterWorldForAudience(store.getSnapshot(), 'player', upper).assets).toEqual({})
+    required(store.addProp(prop(ground, { x: 0, y: 0 }, { textureAssetId: image.id })))
+    expect(store.setFloorUnderlay(ground, underlay)).toBe(true)
+    expect(filterWorldForAudience(store.getSnapshot(), 'player').assets).not.toHaveProperty(image.id)
+  })
+})
+
+describe('batch entity commands', () => {
+  const selection: BatchEntityRef[] = [{ kind: 'note', id: 'memo' }, { kind: 'prop', id: 'box' }, { kind: 'light', id: 'lamp' }]
+
+  function scene() {
+    const store = new WorldStore(createBlankWorld())
+    const secret = required(store.addRoom({ floorId: ground, visibility: 'gm', polygonMm: rect(0, 0, 2000, 2000) })).roomId
+    const hall = required(store.addRoom({ floorId: ground, polygonMm: rect(2000, 0, 4000, 2000) })).roomId
+    const upper = required(store.addFloor({ name: 'Upper' }))
+    required(store.addRoom({ floorId: upper, polygonMm: rect(0, 0, 5000, 5000) }))
+    required(store.addProp({ ...prop(ground, { x: 1700, y: 500 }, { rotationDeg: 350, roomId: secret }), id: 'box' }, image))
+    required(store.addProp({ ...prop(upper, { x: 100, y: 200 }), id: 'upstairs' }))
+    required(store.addLight({ ...light(ground, { x: 1900, y: 700 }), id: 'lamp' }))
+    required(store.addNote({ floorId: ground, id: 'memo', positionMm: { x: 150, y: 350 }, text: 'Memo', kind: 'note', visibility: 'gm' }))
+    return { store, hall }
+  }
+
+  function roundTrip(store: WorldStore, before: WorldDocumentV2) {
+    const after = store.getSnapshot()
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(after)
+  }
+
+  it('moves mixed selections once, rounds millimetres and preserves privacy across room boundaries', () => {
+    const { store, hall } = scene()
+    const before = store.getSnapshot()
+    const listener = vi.fn()
+    store.subscribe(listener)
+    expect(store.batchMoveEntities(ground, selection, { x: 0.3, y: -0.4 })).toBe(false)
+    expect(store.batchMoveEntities('absent', selection, { x: 50, y: 50 })).toBe(false)
+    expect(store.batchMoveEntities(ground, selection, { x: Infinity, y: 50 })).toBe(false)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.batchMoveEntities(ground, [...selection, selection[1], { kind: 'prop', id: 'upstairs' }], { x: 500.6, y: -199.7 })).toBe(true)
+    const moved = store.getSnapshot()
+    expect(listener).toHaveBeenCalledTimes(1)
+    expect(moved.props[0]).toMatchObject({ positionMm: { x: 2201, y: 300 }, roomId: hall, visibility: 'gm' })
+    expect(moved.lights[0]).toMatchObject({ positionMm: { x: 2401, y: 500 }, roomId: hall, visibility: 'gm' })
+    expect(moved.notes[0].positionMm).toEqual({ x: 651, y: 150 })
+    expect(moved.props[1]).toEqual(before.props[1])
+    expect(filterWorldForAudience(moved, 'player').props).toEqual([])
+    roundTrip(store, before)
+    expect(store.batchMoveEntities(ground, selection, { x: 2500, y: 0 })).toBe(true)
+    expect(store.getSnapshot().props[0]).not.toHaveProperty('roomId')
+    expect(store.getSnapshot().lights[0]).not.toHaveProperty('roomId')
+  })
+
+  it('normalizes all matching rotations and deletes by entity kind in single history steps', () => {
+    const { store } = scene()
+    const before = store.getSnapshot()
+    expect(store.batchRotateProps(['missing'], 10)).toBe(false)
+    expect(store.batchRotateProps(['box'], 360)).toBe(false)
+    expect(store.batchRotateProps(['box', 'upstairs', 'box'], -375)).toBe(true)
+    expect(store.getSnapshot().props.map(p => p.rotationDeg)).toEqual([335, 345])
+    roundTrip(store, before)
+    const rotated = store.getSnapshot()
+    expect(store.batchDeleteEntities([{ kind: 'light', id: 'box' }])).toBe(false)
+    expect(store.batchDeleteEntities([...selection, selection[1]])).toBe(true)
+    expect(store.getSnapshot().props).toEqual([rotated.props[1]])
+    expect(store.getSnapshot()).toMatchObject({ lights: [], notes: [], assets: { [image.id]: image } })
+    roundTrip(store, rotated)
+    expect(store.updateProp('upstairs', { rotationDeg: -90 })).toBe(true)
+    expect(store.batchRotateProps(['upstairs'], -270)).toBe(true)
+    expect(store.getSnapshot().props[0].rotationDeg).toBe(0)
+  })
+
+  it('copies each matched source once, keeps selection order and reserves deterministic IDs across undo branches', () => {
+    const { store, hall } = scene()
+    const before = store.getSnapshot()
+    const items: BatchEntityRef[] = [...selection, selection[0], { kind: 'prop', id: 'upstairs' }, { kind: 'note', id: 'box' }]
+    expect(store.batchDuplicateEntities('absent', items)).toBeNull()
+    expect(store.batchDuplicateEntities(ground, [])).toBeNull()
+    const ids = required(store.batchDuplicateEntities(ground, items))
+    const copied = store.getSnapshot()
+    expect(ids.map(ref => ref.kind)).toEqual(selection.map(ref => ref.kind))
+    expect(new Set([...ids, ...selection].map(ref => ref.id)).size).toBe(6)
+    expect(copied.notes).toEqual([before.notes[0], { ...before.notes[0], id: ids[0].id, positionMm: { x: 650, y: 850 } }])
+    expect(copied.props).toEqual([...before.props, { ...before.props[0], id: ids[1].id, roomId: hall, visibility: 'gm', positionMm: { x: 2200, y: 1000 } }])
+    expect(copied.lights).toEqual([...before.lights, { ...before.lights[0], id: ids[2].id, roomId: hall, visibility: 'gm', positionMm: { x: 2400, y: 1200 } }])
+    expect(scene().store.batchDuplicateEntities(ground, items)).toEqual(ids)
+    roundTrip(store, before)
+    expect(store.undo()).toBe(true)
+    const branch = required(store.batchDuplicateEntities(ground, items, { x: -200, y: 0 }))
+    expect(branch.every(copy => ids.every(previous => previous.id !== copy.id))).toBe(true)
+    expect(store.getSnapshot().notes.at(-1)?.positionMm).toEqual({ x: -50, y: 350 })
+    expect(store.canRedo()).toBe(false)
   })
 })
 

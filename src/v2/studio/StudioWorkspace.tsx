@@ -1,28 +1,41 @@
 import {
-  Box, Download, FileCode2, Home, Minus, PanelRight, Plus, Redo2, Undo2, Upload,
+  Bot, Box, Download, FileCode2, Home, Minus, PanelRight, Plus, Redo2, Sparkles, Undo2, Upload,
 } from 'lucide-react'
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { BufferGeometry, Camera, Material, Object3D, Texture } from 'three'
-import { inspectImageBytes } from '../core/image-inspect.js'
+import { ARCHIVE_LIMITS, inspectImageBytes } from '../core/image-inspect.js'
 import { filterWorldForAudience, pointInPolygonMm } from '../core/audience.js'
-import type { WorldStore } from '../core/commands.js'
+import { WorldStore, type BatchEntityRef } from '../core/commands.js'
 import { PackRegistry } from '../core/registry.js'
 import { computeClearanceWarnings } from '../core/topology.js'
 import type {
-  ArtStyle2D, Audience, EmbeddedAssetV2, EnvironmentV2, FloorV2, Id, MaterialCategory, PointMm, PropV2,
+  ArtStyle2D, Audience, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, Id, MaterialCategory, PointMm, PropV2,
   RoofMaterialKind, RoofMode, RoofStyle, TimeOfDay, Visibility, WallStyleKind, WeatherKind, WorldDocumentV2, WorldViewV2,
 } from '../core/world.js'
 import type { ThreeThemePack } from '../render/three/architecture.js'
 import { SceneweaveCanvas2DEditor } from '../render/canvas2d/editor2d.js'
-import type { EditorDraft2D, EditorTool2D, HitResult2D, PropStamp2D } from '../render/canvas2d/editor2d.js'
+import type { Editor2DCallbacks, EditorDraft2D, EditorTool2D, HitResult2D, PropStamp2D } from '../render/canvas2d/editor2d.js'
 import type { SceneweaveThreeEngine, SurfaceTextureMode } from '../render/three/engine.js'
 import type { bakePropTopDownDataUrl } from '../render/three/prop-adapter.js'
+import { createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportAssetLibraryZip, importAssetLibraryZip } from '../storage/asset-library.js'
+import type { PersonalAssetItemV2 } from '../storage/asset-library.js'
 import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
 import type { PropCatalogItem, StudioPanelTab, StudioViewMode } from './studio-types.js'
 
+const StudioGeneratorModal = lazy(() => import('./StudioGeneratorModal.js'))
+const StudioAiModal = lazy(() => import('./StudioAiModal.js'))
 const StudioBlueprintModal = lazy(async () => ({ default: (await import('./StudioModals.js')).StudioBlueprintModal }))
 const StudioExportModal = lazy(async () => ({ default: (await import('./StudioModals.js')).StudioExportModal }))
+
+const StudioShortcutsModal = lazy(async () => ({ default: (await import('./StudioModals.js')).StudioShortcutsModal }))
+
+const library = createAssetLibraryStorage()
+
+type ContextTarget = Parameters<NonNullable<Editor2DCallbacks['onContextMenu']>>[0]
+function isMovable(hit: HitResult2D): hit is BatchEntityRef {
+  return hit.kind === 'prop' || hit.kind === 'light' || hit.kind === 'note'
+}
 
 export type StudioSaveStatus = { kind: 'saved' | 'saving' } | { kind: 'error'; message: string }
 
@@ -333,6 +346,47 @@ async function bakeSelectedProp(runtime: ThreeRuntime, view: WorldViewV2, prop: 
   } }, 112)
 }
 
+async function bakeImportedModel(prop: PropV2, view: WorldViewV2): Promise<EmbeddedAssetV2> {
+  const [{ buildPropNode, bakePropTopDownDataUrl }, { ResourceTracker }, pack] = await Promise.all([
+    import('../render/three/prop-adapter.js'), import('../render/three/resource-tracker.js'),
+    view.packId === 'cyberpunk-industrial'
+      ? import('../packs/cyberpunk-industrial/index.js').then(module => module.createCyberpunkIndustrialPack())
+      : import('../packs/fantasy-medieval/index.js').then(module => module.createFantasyMedievalPack()),
+  ])
+  const tracker = new ResourceTracker()
+  try {
+    const node = buildPropNode(prop, view, pack, tracker, 'high')
+    await waitForSceneAssets(node)
+    node.position.set(0, 0, 0)
+    node.rotation.set(0, 0, 0)
+    const dataUrl = node.userData.entity.tier === 'A' && bakePropTopDownDataUrl(prop, { ...pack, buildProp: () => ({ object: node }) }, 112)
+    if (!dataUrl) throw new Error('无法生成模型俯视图。')
+    return { id: crypto.randomUUID(), mimeType: 'image/png', dataUrl, pixelWidth: 112, pixelHeight: 112 }
+  } finally {
+    tracker.disposeAll()
+    pack.disposeTextures()
+  }
+}
+
+function libraryBinary(asset?: EmbeddedAssetV2) {
+  if (!asset?.dataUrl?.startsWith('data:')) return undefined
+  const { mimeType, dataUrl, pixelWidth, pixelHeight } = asset
+  return { mimeType, dataUrl, pixelWidth, pixelHeight }
+}
+
+function MeterInput({ label, mm, positive, onCommit }: {
+  label: string; mm: number; positive?: boolean; onCommit: (mm: number) => void
+}) {
+  return <label className="sw-field"><span>{label} (m)</span><input key={mm} type="number" step="0.001"
+    min={positive ? 0.001 : undefined} defaultValue={mm / 1000} onBlur={event => {
+      const input = event.currentTarget
+      const next = Math.round(input.valueAsNumber * 1000)
+      if (input.validity.valid && Number.isSafeInteger(next) && (!positive || next > 0)) {
+        if (next !== mm) onCommit(next)
+      } else input.value = String(mm / 1000)
+    }} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} /></label>
+}
+
 interface DragPreview {
   pointerId: number
   x: number
@@ -396,7 +450,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   const [tab, setTab] = useState<StudioPanelTab>('build')
   const [drawerOpen, setDrawerOpen] = useState(true)
   const [tool, setTool] = useState<EditorTool2D>('select')
-  const [selected, setSelected] = useState<HitResult2D | null>(null)
+  const [selectedItems, setSelectedItems] = useState<HitResult2D[]>([])
+  const [clipboard, setClipboard] = useState<BatchEntityRef[]>([])
+  const [contextMenu, setContextMenu] = useState<ContextTarget | null>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [libraryItems, setLibraryItems] = useState<PersonalAssetItemV2[]>([])
+  const libraryRevision = useRef(0)
+  const [saveToLibrary, setSaveToLibrary] = useState(true)
+  const libraryInput = useRef<HTMLInputElement>(null)
+  const underlayInput = useRef<HTMLInputElement>(null)
   const [showGrid, setShowGrid] = useState(true)
   const [showClearance, setShowClearance] = useState(false)
   const [roomMaterial, setRoomMaterial] = useState<MaterialCategory>('wood-floor')
@@ -410,7 +472,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   const [stamp, setStamp] = useState<PropCatalogItem | null>(null)
   const [noteScope, setNoteScope] = useState<Visibility>('gm')
   const [noteText, setNoteText] = useState('')
-  const [modal, setModal] = useState<'blueprint' | 'export' | null>(null)
+  const [modal, setModal] = useState<'blueprint' | 'export' | 'shortcuts' | 'generator' | 'ai' | null>(null)
   const [editError, setEditError] = useState<string | null>(null)
   const [importing, setImporting] = useState(false)
   const [runtime, setRuntime] = useState<ThreeRuntime | null>(null)
@@ -434,7 +496,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   const show3D = viewMode !== '2d'
   const activeFloor = doc.floors.find(floor => floor.id === floorId) ?? doc.floors[0]
   const view = useMemo(() => filterWorldForAudience(doc, audience, activeFloor.id), [doc, audience, activeFloor.id])
-  const hit = selectedInView(view, selected)
+  const visibleSelection = useMemo(() => selectedItems.filter(item => selectedInView(view, item)), [view, selectedItems])
+  const movable = visibleSelection.filter(isMovable)
+  const copied = clipboard.filter(item => selectedInView(view, item))
+  const hit = visibleSelection.length === 1 ? visibleSelection[0] : null
   const selectedRoom = hit?.kind === 'room' ? view.rooms.find(room => room.id === hit.id) : undefined
   const selectedWall = hit?.kind === 'wall' || hit?.kind === 'opening'
     ? view.walls.find(wall => wall.id === (hit.kind === 'opening' ? hit.wallId : hit.id)) : undefined
@@ -463,7 +528,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   }
 
   function selectHit(next: HitResult2D | null) {
-    setSelected(next)
+    setSelectedItems(next ? [next] : [])
+    inspectHit(next)
+  }
+
+  function inspectHit(next: HitResult2D | null) {
     if (!isGM) return
     switch (next?.kind) {
       case 'prop': setTab('props'); break
@@ -485,7 +554,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
 
   function changeFloor(next: FloorV2['id']) {
     setFloorId(next)
-    setSelected(null)
+    setSelectedItems([])
+    setContextMenu(null)
     setEditError(null)
   }
 
@@ -498,7 +568,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   function changeAudience(next: Audience) {
     if (next === audience) return
     setAudience(next)
-    setSelected(null)
+    setSelectedItems([])
+    setContextMenu(null)
+    setClipboard([])
     setEditError(null)
   }
 
@@ -575,6 +647,59 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
     apply(() => store.updateProp(id, { positionMm, roomId: room?.id, visibility }))
   }
 
+  async function refreshLibrary() {
+    const revision = ++libraryRevision.current
+    const items = await library.listAssets()
+    if (revision === libraryRevision.current) setLibraryItems(items)
+  }
+
+  useEffect(() => {
+    void refreshLibrary().catch(() => {})
+    return () => { libraryRevision.current++ }
+  }, [])
+
+  async function savePersonalProp(prop: PropV2) {
+    const assets = store.getSnapshot().assets
+    const modelAsset = libraryBinary(assets[prop.modelAssetId ?? ''])
+    const textureAsset = libraryBinary(assets[prop.textureAssetId ?? ''])
+    const { name, category, layer, sizeMm, volumeKind } = prop
+    await library.saveAsset({ name, category, layer, sizeMm, volumeKind, modelAsset, textureAsset, tags: [] })
+    await refreshLibrary()
+  }
+
+  async function libraryAction(action: () => Promise<void>) {
+    setEditError(null)
+    try { await action() } catch (error) { setEditError(`个人素材库 · ${detail(error)}`) }
+  }
+
+  // Attach media and its owner in one undo step. A rejected edit discards the staged assets.
+  function commitAssetEdit<T>(edit: (draft: WorldStore) => T | null): T {
+    const draft = new WorldStore(store.getSnapshot())
+    const result = edit(draft)
+    if (result == null || result === false || !store.replaceDocument(draft.getSnapshot())) throw new Error('无法应用素材编辑。')
+    return result
+  }
+
+  function placeLibraryItem(item: PersonalAssetItemV2) {
+    apply(() => {
+      const { x, y, width, height } = activeFloor.boundsMm
+      const position = { x: Math.round(x + width / 2), y: Math.round(y + height / 2) }
+      let placement = createPropAndAssetsFromPersonalItem(item, activeFloor.id, position)
+      if (placement.assets.some(asset => {
+        const existing = doc.assets[asset.id]
+        return existing && (existing.dataUrl !== asset.dataUrl || existing.mimeType !== asset.mimeType
+          || existing.pixelWidth !== asset.pixelWidth || existing.pixelHeight !== asset.pixelHeight)
+      })) placement = createPropAndAssetsFromPersonalItem(item, activeFloor.id, position, crypto.randomUUID())
+      const room = roomAt(view, position)
+      const id = commitAssetEdit(draft => {
+        for (const asset of placement.assets) if (!doc.assets[asset.id] && !draft.upsertAsset(asset)) return null
+        return draft.addProp({ ...placement.prop, id: crypto.randomUUID(), roomId: room?.id, elevationMm: room?.elevationMm ?? activeFloor.elevationMm })
+      })
+      selectNew('prop', id)
+      setTool('select')
+    })
+  }
+
   async function importProp(file: File, kind: 'model' | 'image') {
     if (!isGM || importing) return
     const importedOn = activeFloor.id
@@ -589,10 +714,27 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
       const { x, y, width, height } = currentView.boundsMm
       const positionMm = { x: Math.round(x + width / 2), y: Math.round(y + height / 2) }
       const room = roomAt(currentView, positionMm)
-      selectNew('prop', apply(() => store.addProp({ floorId: importedOn, positionMm, roomId: room?.id,
+      const prop: PropV2 = { id: crypto.randomUUID(), floorId: importedOn, positionMm, roomId: room?.id,
         name: file.name.replace(/\.[^.]*$/, '') || '导入物件', category: 'generic', sizeMm, volumeKind,
         elevationMm: room?.elevationMm ?? currentView.floor.elevationMm, rotationDeg: 0, layer: 'object', visibility: 'public',
-      }, asset)))
+      }
+      let bakeError: string | undefined
+      let texture: EmbeddedAssetV2 | undefined
+      if (kind === 'model') {
+        prop.modelAssetId = asset.id
+        try { texture = await bakeImportedModel(prop, { ...currentView, assets: { ...currentView.assets, [asset.id]: asset } }) }
+        catch (error) { bakeError = detail(error) }
+        if (!currentScope.current?.gm || currentScope.current.floor !== importedOn) return
+        if (texture) prop.textureAssetId = texture.id
+      } else prop.textureAssetId = asset.id
+      const id = texture ? commitAssetEdit(draft => {
+        if (!draft.upsertAsset(texture)) return null
+        return draft.addProp(prop, asset)
+      }) : apply(() => store.addProp(prop, asset))
+      if (!id) return
+      selectNew('prop', id)
+      if (saveToLibrary) await libraryAction(() => savePersonalProp(prop))
+      if (bakeError) setEditError(`模型已导入，俯视图未生成 · ${bakeError}`)
       setTool('select')
     } catch (error) {
       if (currentScope.current) setEditError(`无法导入物件 · ${detail(error)}`)
@@ -672,11 +814,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
     }
   }
 
-  const editorCallbacks = useRef<{
-    select: (hit: HitResult2D | null) => void
-    create: (draft: EditorDraft2D) => void
-    move: (id: Id, position: PointMm) => void
-  } | null>(null)
+  const editorCallbacks = useRef<Editor2DCallbacks>({})
   const onThreeSelection = useRef<(id: Id | null) => void>(() => {})
   useLayoutEffect(() => {
     const header = toolbar.current
@@ -692,27 +830,40 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   useLayoutEffect(() => {
     currentScope.current = { gm: isGM, floor: activeFloor.id }
     editorCallbacks.current = {
-      select(next) {
+      onSelect(next) {
         const preview = drag.current
         if (preview && next?.kind === 'prop') {
           preview.node = propNode(preview.root, next.id)
           preview.id = next.id
           preview.origin = view.props.find(prop => prop.id === next.id)?.positionMm
         }
-        selectHit(next)
+        inspectHit(next)
       },
-      create: createDraft, move: moveProp,
+      onSelectionChange: setSelectedItems,
+      onCreate: createDraft, onMoveProp: moveProp,
+      onBatchMove(items, deltaMm) {
+        const refs = items.filter(isMovable)
+        if (isGM && !modal && refs.length) apply(() => store.batchMoveEntities(activeFloor.id, refs, deltaMm))
+      },
+      onContextMenu(info) {
+        if (!isGM || modal) return
+        if (!info.hit || !visibleSelection.some(item => item.kind === info.hit?.kind && item.id === info.hit.id)) selectHit(info.hit)
+        setContextMenu(info)
+      },
     }
     onThreeSelection.current = id => selectHit(id ? { kind: 'prop', id } : null)
-    return () => { currentScope.current = null; editorCallbacks.current = null }
+    return () => { currentScope.current = null; editorCallbacks.current = {} }
   })
 
   useLayoutEffect(() => {
     if (!show2D || !canvas.current) return
     const instance = new SceneweaveCanvas2DEditor(canvas.current, {
-      onSelect: next => editorCallbacks.current?.select(next),
-      onCreate: draft => editorCallbacks.current?.create(draft),
-      onMoveProp: (id, position) => editorCallbacks.current?.move(id, position),
+      onSelect: next => editorCallbacks.current.onSelect?.(next),
+      onSelectionChange: items => editorCallbacks.current.onSelectionChange?.(items),
+      onBatchMove: (items, delta) => editorCallbacks.current.onBatchMove?.(items, delta),
+      onContextMenu: info => editorCallbacks.current.onContextMenu?.(info),
+      onCreate: draft => editorCallbacks.current.onCreate?.(draft),
+      onMoveProp: (id, position) => editorCallbacks.current.onMoveProp?.(id, position),
     })
     const cancel = () => stopDrag()
     editor.current = instance
@@ -744,8 +895,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
   }, [show2D, isGM, tool, stamp, pathWidth])
 
   useLayoutEffect(() => {
-    editor.current?.setOptions({ showGrid, showClearanceHints: showClearance, clearanceWarnings: clearance, selectedId: hit?.id ?? null })
-  }, [show2D, audience, showGrid, showClearance, clearance, hit?.id])
+    editor.current?.setOptions({ showGrid, showClearanceHints: showClearance, clearanceWarnings: clearance })
+  }, [show2D, audience, showGrid, showClearance, clearance])
+
+  useLayoutEffect(() => {
+    editor.current?.setSelectedItems(visibleSelection)
+  }, [show2D, audience, visibleSelection])
 
   useEffect(() => {
     if (!show3D || !threeHost.current) return
@@ -831,29 +986,125 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
     return () => { cancelled = true }
   }, [show3D, isGM, runtime, selectedProp, view, thumbnail?.key, thumbKey])
 
+  function duplicate(refs: BatchEntityRef[], offsetMm?: PointMm) {
+    if (!refs.length) return
+    const items = apply(() => store.batchDuplicateEntities(activeFloor.id, refs, offsetMm))
+    if (items?.length) {
+      setSelectedItems(items)
+      inspectHit(items.at(-1)!)
+      chooseTool('select')
+    }
+  }
+
+  function rotateSelection() {
+    const props = movable.filter(item => item.kind === 'prop')
+    if (props.length) apply(() => store.batchRotateProps(props.map(prop => prop.id), 90))
+  }
+
+  function deleteSelection() {
+    const deleted = apply(() => {
+      if (movable.length) return store.batchDeleteEntities(movable)
+      switch (hit?.kind) {
+        case 'room': return store.deleteRoom(hit.id)
+        case 'wall': return store.deleteWall(hit.id)
+        case 'opening': return store.deleteOpening(hit.wallId, hit.id)
+        case 'path': return store.deletePath(hit.id)
+        case 'terrainArea': return store.deleteTerrainArea(hit.id)
+        case 'privacyMask': return store.deletePrivacyMask(hit.id.replace(/:\d+$/, ''))
+      }
+    })
+    if (deleted) setSelectedItems([])
+  }
+
+  function movableEntity(ref: BatchEntityRef) {
+    const entities = ref.kind === 'prop' ? view.props : ref.kind === 'light' ? view.lights : view.notes
+    return entities.find(entity => entity.id === ref.id)
+  }
+
+  function toggleVisibility(ref: BatchEntityRef) {
+    const entity = movableEntity(ref)
+    if (!entity) return
+    const visibility = entity.visibility === 'gm' ? 'public' : 'gm'
+    apply(() => {
+      switch (ref.kind) {
+        case 'prop': return store.updateProp(ref.id, { visibility })
+        case 'light': return store.updateLight(ref.id, { visibility })
+        case 'note': return store.updateNote(ref.id, { visibility })
+      }
+    })
+  }
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current
+    if (!contextMenu || !menu) return
+    const position = () => {
+      menu.style.left = `${Math.max(0, Math.min(contextMenu.clientX, window.innerWidth - menu.offsetWidth - 4))}px`
+      menu.style.top = `${Math.max(0, Math.min(contextMenu.clientY, window.innerHeight - menu.offsetHeight - 4))}px`
+    }
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !menu.contains(event.target)) setContextMenu(null)
+    }
+    position()
+    menu.focus({ preventScroll: true })
+    window.addEventListener('resize', position)
+    window.addEventListener('pointerdown', closeOutside, true)
+    return () => {
+      window.removeEventListener('resize', position)
+      window.removeEventListener('pointerdown', closeOutside, true)
+    }
+  }, [contextMenu])
+
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        stopDrag()
-        stopThreeDrag()
-      }
-      if (modal || event.isComposing || event.altKey || (event.target instanceof HTMLElement
-        && event.target.closest('input, textarea, select, [contenteditable]'))) return
+      if (event.isComposing || event.altKey || (event.target instanceof HTMLElement
+        && (event.target.isContentEditable || event.target.closest('input, textarea, select')))) return
       const key = event.key.toLowerCase()
       const modifier = event.ctrlKey || event.metaKey
-      if (modifier && isGM && (key === 'z' || key === 'y')) {
+      if (!modifier && (key === '?' || (event.shiftKey && event.code === 'Slash')) && (!modal || modal === 'shortcuts')) {
+        event.preventDefault()
+        setContextMenu(null)
+        if (!event.repeat) setModal(modal ? null : 'shortcuts')
+        return
+      }
+      if (modal) return
+      if (key === 'escape') {
+        stopDrag()
+        stopThreeDrag()
+        setContextMenu(null)
+        return
+      }
+      if (!modifier && (key === '1' || key === '2' || key === '3')) {
+        setContextMenu(null)
+        setViewMode(key === '1' ? '2d' : key === '2' ? 'split' : '3d')
+        return
+      }
+      if (!isGM) return
+      if (modifier && (key === 'z' || key === 'y')) {
         event.preventDefault()
         if (key === 'y' || event.shiftKey) store.redo()
         else store.undo()
-      } else if (!modifier) {
-        if (key === '1') setViewMode('2d')
-        if (key === '2') setViewMode('split')
-        if (key === '3') setViewMode('3d')
-      }
+      } else if (modifier && key === 'd') {
+        event.preventDefault()
+        if (!event.repeat) duplicate(movable)
+      } else if (modifier && key === 'c' && movable.length) {
+        event.preventDefault()
+        setClipboard(movable)
+      } else if (modifier && key === 'v' && copied.length) {
+        event.preventDefault()
+        if (!event.repeat) duplicate(copied)
+      } else if (!modifier && (key === 'delete' || key === 'backspace') && visibleSelection.length) {
+        event.preventDefault()
+        deleteSelection()
+      } else if (!modifier && key === 'r' && movable.some(item => item.kind === 'prop')) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        if (!event.repeat) rotateSelection()
+      } else return
+      setContextMenu(null)
     }
-    window.addEventListener('keydown', keyboard)
-    return () => window.removeEventListener('keydown', keyboard)
-  }, [isGM, modal, store])
+    window.addEventListener('keydown', keyboard, true)
+    return () => window.removeEventListener('keydown', keyboard, true)
+  })
 
   async function capturePng() {
     const current = applied.current
@@ -891,12 +1142,20 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
       }
       return [id, asset]
     }))
-    const replacement = { ...next, id: current.id, assets }
+    replaceScene({ ...next, assets })
+  }
+
+  function replaceScene(next: WorldDocumentV2) {
+    const current = store.getSnapshot()
+    const replacement = { ...next, id: current.id }
     if (!store.replaceDocument(replacement) && JSON.stringify(replacement) !== JSON.stringify(current)) {
-      throw new Error('工作区未能应用蓝图。')
+      throw new Error('工作区未能应用地图。')
     }
-    setSelected(null)
+    setSelectedItems([])
+    setContextMenu(null)
+    setClipboard([])
     setThumbnail(null)
+    requestAnimationFrame(() => editor.current?.fitToView())
     setModal(null)
   }
 
@@ -948,7 +1207,35 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
     </>
   }
 
+  async function importUnderlay(file: File) {
+    const floorId = activeFloor.id
+    setEditError(null)
+    try {
+      if (file.size > ARCHIVE_LIMITS.imageBytes) throw new Error('请选择 20 MiB 以内的底图。')
+      const buffer = await file.arrayBuffer()
+      const { mimeType, width, height } = inspectImageBytes(new Uint8Array(buffer), false)
+      const blob = new Blob([buffer], { type: mimeType })
+      const bitmap = await createImageBitmap(blob)
+      bitmap.close()
+      const dataUrl = await readDataUrl(blob)
+      const floor = store.getSnapshot().floors.find(item => item.id === floorId)
+      if (!currentScope.current?.gm || currentScope.current.floor !== floorId || !floor || floor.underlay) return
+      const bounds = floor.boundsMm
+      const scale = Math.min(bounds.width / width, bounds.height / height)
+      const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale))
+      const assetId = crypto.randomUUID()
+      commitAssetEdit(draft => {
+        if (!draft.upsertAsset({ id: assetId, mimeType, dataUrl, pixelWidth: width, pixelHeight: height })) return false
+        return draft.setFloorUnderlay(floorId, { assetId, opacity: 0.45, visibility: 'gm', boundsMm: {
+          x: bounds.x + Math.round((bounds.width - w) / 2), y: bounds.y + Math.round((bounds.height - h) / 2), width: w, height: h,
+        } })
+      })
+    } catch (error) { setEditError(`无法导入底图 · ${detail(error)}`) }
+  }
+
   function renderTerrain() {
+    const underlay = activeFloor.underlay
+    const update = (patch: Partial<FloorUnderlayV2>) => underlay && apply(() => store.setFloorUnderlay(activeFloor.id, { ...underlay, ...patch }))
     const terrainTools = { terrain: '绘制地面', water: '绘制水域/溪流', road: '绘制道路',
       bridge: doc.packId === 'cyberpunk-industrial' ? '架设钢桥' : '架设木桥' }
     return <>
@@ -957,6 +1244,31 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
         <SelectField label="地面材质" choices={terrainMaterials} value={terrainMaterial} onChange={setTerrainMaterial} />
         <SelectField label="道路材质" choices={roadMaterials} value={roadMaterial} onChange={setRoadMaterial} />
         <SelectField label="道路与桥梁宽度" choices={pathWidths} value={pathWidth} onChange={setPathWidth} />
+      </PanelSection>
+      <PanelSection title="描图底图参考层">
+        {underlay ? <>
+          <label className="sw-field"><span>不透明度 · {Math.round(underlay.opacity * 100)}%</span>
+            <input type="range" min="0.1" max="1" step="0.05" value={underlay.opacity}
+              onChange={event => update({ opacity: event.currentTarget.valueAsNumber })} /></label>
+          <div className="sw-underlay-grid">
+            <MeterInput label="宽度" mm={underlay.boundsMm.width} positive onCommit={width => update({ boundsMm: {
+              ...underlay.boundsMm, width, height: Math.max(1, Math.round(underlay.boundsMm.height * width / underlay.boundsMm.width)),
+            } })} />
+            <MeterInput label="偏移 X" mm={underlay.boundsMm.x} onCommit={x => update({ boundsMm: { ...underlay.boundsMm, x } })} />
+            <MeterInput label="偏移 Y" mm={underlay.boundsMm.y} onCommit={y => update({ boundsMm: { ...underlay.boundsMm, y } })} />
+          </div>
+          <label className="sw-check"><input type="checkbox" checked={underlay.visibility === 'public'}
+            onChange={event => update({ visibility: event.currentTarget.checked ? 'public' : 'gm' })} />允许玩家视图与导出可见（默认仅主持人可见）</label>
+          <button type="button" className="sw-button" onClick={() => apply(() => store.setFloorUnderlay(activeFloor.id, null))}>移除底图</button>
+        </> : <>
+          <button type="button" className="sw-button" onClick={() => underlayInput.current?.click()}>导入描图底图 (PNG/WebP/JPG)</button>
+          <input ref={underlayInput} type="file" hidden accept="image/png,image/webp,image/jpeg" onChange={event => {
+            const file = event.currentTarget.files?.[0]
+            event.currentTarget.value = ''
+            if (file) void importUnderlay(file)
+          }} />
+        </>}
+        <p className="sw-muted">默认仅主持人可见，不会泄漏到玩家视角或玩家导出。</p>
       </PanelSection>
       {(selectedPath || selectedArea) && <PanelSection title={selectedPath ? '所选道路或桥梁' : '所选地形'}>
         <DeleteButton onClick={() => apply(() => selectedPath ? store.deletePath(selectedPath.id) : store.deleteTerrainArea(selectedArea!.id))} />
@@ -991,6 +1303,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
         onChange={scale => store.updateProp(prop.id, { scale: Number(scale) })} />
       <div className="sw-actions">
         <button className="sw-button" type="button" onClick={() => selectNew('prop', apply(() => store.duplicateProp(prop.id)))}>复制</button>
+        {(libraryBinary(doc.assets[prop.textureAssetId ?? '']) || libraryBinary(doc.assets[prop.modelAssetId ?? ''])) &&
+          <button className="sw-button" type="button" onClick={() => void libraryAction(() => savePersonalProp(prop))}>存入个人素材库</button>}
         <DeleteButton onClick={() => apply(() => store.deleteProp(prop.id))} />
       </div>
     </PanelSection>
@@ -1016,6 +1330,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
         {!catalog.length && <p className="sw-muted">没有匹配的物件</p>}
       </PanelSection>
       <PanelSection title="导入本地物件">
+        <label className="sw-check"><input type="checkbox" checked={saveToLibrary}
+          onChange={event => setSaveToLibrary(event.currentTarget.checked)} />同时保存到个人素材库</label>
         <div className="sw-actions">
           <button type="button" className="sw-button" disabled={importing} onClick={() => modelInput.current?.click()}>
             <Upload size={14} aria-hidden="true" /> 导入 GLB
@@ -1035,6 +1351,35 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
           if (file) void importProp(file, 'image')
         }} />
         {importing && <p className="sw-muted" role="status">正在读取素材…</p>}
+      </PanelSection>
+      <PanelSection title="个人素材库">
+        <div className="sw-actions">
+          <button className="sw-button" type="button" disabled={!libraryItems.length} onClick={() => void libraryAction(async () => {
+            const { downloadBlob } = await import('./StudioModals.js')
+            const bytes = exportAssetLibraryZip(await library.listAssets())
+            downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }), '个人素材库.sceneweave-assets.zip')
+          })}>导出库 (.zip)</button>
+          <button className="sw-button" type="button" onClick={() => libraryInput.current?.click()}>导入库 (.zip)</button>
+          <input ref={libraryInput} type="file" accept=".zip" hidden onChange={event => {
+            const file = event.currentTarget.files?.[0]
+            event.currentTarget.value = ''
+            if (file) void libraryAction(async () => {
+              if (file.size > 128 * 1024 * 1024) throw new Error('素材库不能超过 128 MiB。')
+              const bytes = new Uint8Array(await file.arrayBuffer())
+              let items: PersonalAssetItemV2[]
+              try { items = importAssetLibraryZip(bytes) }
+              catch { throw new Error('无法读取素材库，请选择完整的素材库 ZIP 文件。') }
+              await library.importMany(items)
+              await refreshLibrary()
+            })
+          }} />
+        </div>
+        {libraryItems.length ? <ul className="sw-personal-library">{libraryItems.map(item => <li key={item.id}>
+          {item.textureAsset ? <img loading="lazy" src={item.textureAsset.dataUrl} alt="" /> : <Box size={24} aria-hidden="true" />}
+          <span><strong>{item.name}</strong><small>{item.modelAsset ? '3D GLB' : '2D'}</small></span>
+          <button className="sw-button" type="button" onClick={() => placeLibraryItem(item)}>放置</button>
+          <DeleteButton onClick={() => void libraryAction(async () => { await library.deleteAsset(item.id); await refreshLibrary() })} />
+        </li>)}</ul> : <p className="sw-muted">暂无个人素材</p>}
       </PanelSection>
     </>
   }
@@ -1149,10 +1494,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
           onClick={() => store.undo()}><Undo2 size={16} aria-hidden="true" /></button>
         <button type="button" className="sw-icon-button" title="重做（Ctrl+Y / Ctrl+Shift+Z）" aria-label="重做" disabled={!isGM || !store.canRedo()}
           onClick={() => store.redo()}><Redo2 size={16} aria-hidden="true" /></button>
+        <button type="button" className="sw-button" disabled={!isGM} onClick={() => setModal('generator')}><Sparkles size={15} aria-hidden="true" /> 生成</button>
+        <button type="button" className="sw-button" disabled={!isGM} aria-label="AI 地图助手" onClick={() => setModal('ai')}><Bot size={15} aria-hidden="true" /> AI</button>
         <button type="button" className="sw-button" disabled={!isGM} onClick={() => setModal('blueprint')}><FileCode2 size={15} aria-hidden="true" /> 蓝图</button>
         <button type="button" className="sw-button" onClick={() => setModal('export')}><Download size={15} aria-hidden="true" /> 导出</button>
         <button type="button" className="sw-button" aria-expanded={drawerOpen} aria-controls={controlsId}
           onClick={() => setDrawerOpen(open => !open)}><PanelRight size={15} aria-hidden="true" /> 面板</button>
+        <button type="button" className="sw-icon-button" aria-label="快捷键与操作指南" title="快捷键与操作指南 (?)"
+          onClick={() => setModal('shortcuts')}>?</button>
       </div>
     </header>
 
@@ -1164,6 +1513,36 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
         <div className="sw-drawer-body">{renderPanel[tab]()}</div>
       </> : <div className="sw-drawer-body sw-player-panel"><strong>玩家预览</strong><p className="sw-muted">当前显示玩家可见的地图。切回主持人视角继续编辑。</p></div>}
     </aside>}
+
+    {isGM && movable.length > 1 && <div className="sw-batch-bar" role="toolbar" aria-label="批量操作">
+      <strong>已选 {movable.length} 项</strong>
+      <button className="sw-button" type="button" disabled={!movable.some(item => item.kind === 'prop')} onClick={rotateSelection}>旋转 90°</button>
+      <button className="sw-button" type="button" onClick={() => duplicate(movable)}>复制</button>
+      <DeleteButton onClick={deleteSelection} />
+      <button className="sw-button" type="button" onClick={() => setSelectedItems([])}>取消选择</button>
+    </div>}
+    {contextMenu && isGM && !modal && <div className="sw-context-menu" ref={menuRef} role="menu" tabIndex={-1} aria-label="画布操作"
+      onKeyDown={event => {
+        if (event.key === 'Tab') { setContextMenu(null); return }
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+        event.preventDefault()
+        const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled'))
+        const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
+        buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus()
+      }} onClick={event => { if ((event.target as Element).closest('button')) setContextMenu(null) }}>
+      {movable.some(item => item.kind === 'prop') && <button type="button" role="menuitem" onClick={rotateSelection}>旋转 90°</button>}
+      {!!movable.length && <>
+        <button type="button" role="menuitem" onClick={() => setClipboard(movable)}>复制 <kbd>Ctrl+C</kbd></button>
+        <button type="button" role="menuitem" onClick={() => duplicate(movable)}>创建副本 <kbd>Ctrl+D</kbd></button>
+      </>}
+      {movable.length === 1 && <button type="button" role="menuitem" onClick={() => toggleVisibility(movable[0])}>
+        {movableEntity(movable[0])?.visibility === 'gm' ? '设为公开' : '仅主持人可见'}</button>}
+      <button type="button" role="menuitem" disabled={!copied.length} onClick={() => {
+        const origin = copied.length && movableEntity(copied[0])?.positionMm
+        if (origin) duplicate(copied, { x: Math.round(contextMenu.worldMm.x - origin.x), y: Math.round(contextMenu.worldMm.y - origin.y) })
+      }}>粘贴到此位置</button>
+      {(hit || movable.length > 0) && <button type="button" role="menuitem" className="sw-danger-text" onClick={deleteSelection}>删除 <kbd>Delete</kbd></button>}
+    </div>}
 
     <div className="sw-workspace-footer">
       <div className="sw-floor-controls" aria-label="楼层">
@@ -1194,7 +1573,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave }: Work
     </div>}
 
     {modal && <Suspense fallback={<div className="sw-canvas-message sw-modal-loading" role="status">正在打开…</div>}>
-      {modal === 'blueprint' ? <StudioBlueprintModal open doc={doc} onClose={() => setModal(null)} onApplyBlueprint={applyBlueprint} />
+      {modal === 'shortcuts' ? <StudioShortcutsModal onClose={() => setModal(null)} />
+        : modal === 'generator' ? <StudioGeneratorModal packId={doc.packId} onClose={() => setModal(null)} onApply={replaceScene} />
+        : modal === 'ai' ? <StudioAiModal store={store} activeFloorId={activeFloor.id} onClose={() => setModal(null)} onUndo={() => store.undo()} />
+        : modal === 'blueprint' ? <StudioBlueprintModal open doc={doc} onClose={() => setModal(null)} onApplyBlueprint={applyBlueprint} />
         : <StudioExportModal open doc={doc} activeFloorId={activeFloor.id} defaultAudience={audience}
         onClose={() => setModal(null)} onCapture3DPng={capturePng} onExportGlb={exportView => exportGlb(exportView, surfaceMode)} />}
     </Suspense>}

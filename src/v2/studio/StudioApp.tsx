@@ -11,6 +11,7 @@ import './studio.css'
 import type { StudioSaveStatus } from './StudioWorkspace.js'
 
 const StudioWorkspace = lazy(async () => ({ default: (await import('./StudioWorkspace.js')).StudioWorkspace }))
+const StudioGeneratorModal = lazy(() => import('./StudioGeneratorModal.js'))
 const StudioBlueprintModal = lazy(async () => ({ default: (await import('./StudioModals.js')).StudioBlueprintModal }))
 const saveDelayMs = 600
 const blankNames: Record<BlankStarterKey, string> = { outdoor: '空白野外', indoor: '空白室内', cyberpunk: '工业场景' }
@@ -54,14 +55,14 @@ function copyProject(doc: WorldDocumentV2): WorldDocumentV2 {
   return { ...doc, id }
 }
 
-async function loadShowcase(key: StarterShowcaseKey): Promise<WorldDocumentV2> {
+export async function loadShowcase(key: StarterShowcaseKey): Promise<WorldDocumentV2> {
   if (key === 'cyberpunk-hub') return { ...createCyberpunkHubStarter(), name: showcaseNames[key] }
-  const [{ convertV1ArchiveBytesToWorldV2 }, response] = await Promise.all([
-    import('../compat/v1-bridge.js'),
-    fetch(`${import.meta.env.BASE_URL}assets/home-scenes/projects/${key}.sceneweave`),
+  const [{ importProjectArchiveV2 }, response] = await Promise.all([
+    import('../storage/project-archive.js'),
+    fetch(`${import.meta.env.BASE_URL}assets/home-scenes/projects/${key}.sceneweave2.zip`),
   ])
   if (!response.ok) throw new Error(`样板下载失败（${response.status}）`)
-  const doc = convertV1ArchiveBytesToWorldV2(new Uint8Array(await response.arrayBuffer()))
+  const doc = importProjectArchiveV2(new Uint8Array(await response.arrayBuffer()))
   return { ...doc, name: showcaseNames[key] }
 }
 
@@ -72,11 +73,7 @@ async function readProjectFile(file: File): Promise<WorldDocumentV2> {
     const { importProjectArchiveV2 } = await import('../storage/project-archive.js')
     return importProjectArchiveV2(new Uint8Array(await file.arrayBuffer()))
   }
-  if (name.endsWith('.sceneweave')) {
-    const { convertV1ArchiveBytesToWorldV2 } = await import('../compat/v1-bridge.js')
-    return convertV1ArchiveBytesToWorldV2(new Uint8Array(await file.arrayBuffer()))
-  }
-  throw new Error('请选择 .sceneweave2.zip、.sceneweave 或 .json 工程文件。')
+  throw new Error('请选择 .sceneweave2.zip 或 .json 工程文件。')
 }
 
 async function withProjectLock<T>(id: string, action: () => Promise<T>): Promise<T> {
@@ -90,7 +87,7 @@ export function StudioApp() {
   const [busyLabel, setBusyLabel] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [saveStatus, setSaveStatus] = useState<StudioSaveStatus>({ kind: 'saving' })
-  const [blueprintOpen, setBlueprintOpen] = useState(false)
+  const [homeModal, setHomeModal] = useState<'generator' | 'blueprint' | null>(null)
   const [blueprintSeed] = useState(() => createBlankWorld({ name: '导入蓝图' }))
   const inOperation = useRef(false)
   const visitedShortcut = useRef<string | null>(null)
@@ -172,7 +169,7 @@ export function StudioApp() {
     const store = new WorldStore(doc)
     setSaveStatus({ kind: saved ? 'saved' : 'saving' })
     setScreen({ kind: 'workspace', session: { store, saved: saved ? store.getSnapshot() : null, pending: null } })
-    setBlueprintOpen(false)
+    setHomeModal(null)
   }, [])
 
   const runHomeTask = useCallback((label: string, action: () => void | Promise<void>) => {
@@ -247,8 +244,11 @@ export function StudioApp() {
         setRecentProjects(current => current.filter(project => project.id !== id))
       })}
       onImportArchiveFile={file => runHomeTask('正在导入工程…', async () => open(copyProject(await readProjectFile(file))))}
-      onOpenBlueprintImport={() => setBlueprintOpen(true)} />
-    {blueprintOpen && <Suspense fallback={<p className="sw-busy" role="status">正在打开蓝图…</p>}><StudioBlueprintModal open doc={blueprintSeed} onClose={() => setBlueprintOpen(false)}
+      onOpenGenerator={() => setHomeModal('generator')} onOpenBlueprintImport={() => setHomeModal('blueprint')} />
+    {homeModal === 'generator' && <Suspense fallback={<p className="sw-busy" role="status">正在打开生成器…</p>}>
+      <StudioGeneratorModal packId="fantasy-medieval" onClose={() => setHomeModal(null)} onApply={doc => open(copyProject(doc))} />
+    </Suspense>}
+    {homeModal === 'blueprint' && <Suspense fallback={<p className="sw-busy" role="status">正在打开蓝图…</p>}><StudioBlueprintModal open doc={blueprintSeed} onClose={() => setHomeModal(null)}
       onApplyBlueprint={doc => open(copyProject(doc))} /></Suspense>}
   </>
 }

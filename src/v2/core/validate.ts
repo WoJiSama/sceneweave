@@ -58,7 +58,11 @@ export const environmentSchema = z.object({
   sunElevationDeg: z.number(),
 })
 
-const floorSchema = z.object({ id, name: z.string(), index: mm, elevationMm: mm, boundsMm })
+const underlaySchema = z.object({
+  assetId: id, boundsMm: z.object({ x: mm, y: mm, width: mm.positive(), height: mm.positive() }),
+  opacity: z.number().min(0).max(1), locked: z.boolean().optional(), visibility: visibility.optional(),
+})
+const floorSchema = z.object({ id, name: z.string(), index: mm, elevationMm: mm, boundsMm, underlay: underlaySchema.optional() })
 
 export const roofSchema = z.object({
   style: z.enum(['gable', 'hip', 'flat', 'none']),

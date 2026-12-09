@@ -26,6 +26,7 @@ export interface StudioHomeProps {
   onDuplicateStoredProject: (id: string) => void
   onDeleteStoredProject: (id: string) => void
   onImportArchiveFile: (file: File) => void
+  onOpenGenerator: () => void
   onOpenBlueprintImport: () => void
 }
 

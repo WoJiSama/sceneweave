@@ -1,4 +1,4 @@
-import { ArrowUpRight, Box, ClipboardPaste, House, LoaderCircle, Trees, Upload } from 'lucide-react'
+import { ArrowUpRight, Box, ClipboardPaste, House, LoaderCircle, Sparkles, Trees, Upload } from 'lucide-react'
 import { useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import type { StarterShowcaseKey, StudioHomeProps } from './studio-types.js'
@@ -61,21 +61,24 @@ export function StudioHome(props: StudioHomeProps) {
         <h1>织境 · Sceneweave</h1>
         <p>一次绘制，2D 战棋与 3D 立体沙盘实时同源——支持可剖切屋顶、玩家零泄漏导出、.glb 3D 模型与多题材主题包。</p>
         <div className="sw-home-actions">
-          <button type="button" className="sw-button sw-button-primary" disabled={isBusy} onClick={() => props.onCreateBlank('outdoor')}>
-            <Trees size={17} aria-hidden="true" /> 新建野外地形 (24×18m)
+          <button type="button" className="sw-button sw-button-primary" disabled={isBusy} title="新建 24×18m 空白野外地形" onClick={() => props.onCreateBlank('outdoor')}>
+            <Trees size={17} aria-hidden="true" /> 新建野外地形
           </button>
-          <button type="button" className="sw-button" disabled={isBusy} onClick={() => props.onCreateBlank('indoor')}>
-            <House size={17} aria-hidden="true" /> 新建室内建筑 (18×14m)
+          <button type="button" className="sw-button" disabled={isBusy} title="新建 18×14m 空白室内建筑" onClick={() => props.onCreateBlank('indoor')}>
+            <House size={17} aria-hidden="true" /> 新建室内建筑
           </button>
-          <button type="button" className="sw-button" disabled={isBusy} onClick={() => props.onCreateBlank('cyberpunk')}>
-            <Box size={17} aria-hidden="true" /> 新建赛博码头 (24×18m)
+          <button type="button" className="sw-button" disabled={isBusy} title="新建 24×18m 空白赛博码头" onClick={() => props.onCreateBlank('cyberpunk')}>
+            <Box size={17} aria-hidden="true" /> 新建赛博码头
           </button>
-          <button type="button" className="sw-button" disabled={isBusy} onClick={() => archiveInput.current?.click()}>
-            <Upload size={17} aria-hidden="true" /> 导入工程包 (.sceneweave2.zip / .sceneweave)
+          <button type="button" className="sw-button" disabled={isBusy} onClick={props.onOpenGenerator}>
+            <Sparkles size={17} aria-hidden="true" /> 参数生成地图
           </button>
-          <input ref={archiveInput} type="file" accept=".zip,.sceneweave,.json" hidden disabled={isBusy} onChange={importArchive} />
+          <button type="button" className="sw-button" disabled={isBusy} title="导入 .sceneweave2.zip 或 .json 工程包" onClick={() => archiveInput.current?.click()}>
+            <Upload size={17} aria-hidden="true" /> 导入工程包
+          </button>
+          <input ref={archiveInput} type="file" accept=".zip,.json" hidden disabled={isBusy} onChange={importArchive} />
           <button type="button" className="sw-button" disabled={isBusy} onClick={props.onOpenBlueprintImport}>
-            <ClipboardPaste size={17} aria-hidden="true" /> 粘贴 AI / JSON 蓝图
+            <ClipboardPaste size={17} aria-hidden="true" /> 粘贴蓝图 JSON
           </button>
         </div>
       </header>

@@ -169,3 +169,133 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     expect(errors).toEqual([])
   })
 })
+
+async function readWorkspaceBlueprint(page: Page) {
+  await page.getByRole('button', { name: '蓝图', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '工程蓝图' })
+  await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
+  const blueprint: import('../src/v2/core/world.js').WorldDocumentV2 = JSON.parse(
+    await dialog.getByLabel('格式化工程蓝图').innerText(),
+  )
+  await dialog.getByRole('button', { name: '关闭' }).click()
+  return blueprint
+}
+
+test('generates a masked dungeon, filters the player delivery, and undoes a wilderness replacement', async ({ page }) => {
+  const errors = trackErrors(page)
+  await page.goto('./')
+  await page.getByRole('button', { name: '参数生成地图' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: '探索地城', exact: true }).click()
+  await dialog.getByRole('spinbutton', { name: '种子' }).fill('42')
+  await expect(dialog.getByRole('checkbox', { name: '生成带遮罩的秘密藏室' })).toBeChecked()
+  await dialog.getByRole('button', { name: '生成并应用到画布' }).click()
+  await expect(page.locator('.sw-canvas2d')).toBeVisible()
+
+  const dungeon = await readWorkspaceBlueprint(page)
+  const publicRooms = dungeon.rooms.filter(room => room.visibility === 'public')
+  const publicProps = dungeon.props.filter(prop => prop.visibility === 'public')
+  const privateRooms = dungeon.rooms.filter(room => room.visibility !== 'public')
+  const privateProps = dungeon.props.filter(prop => prop.visibility !== 'public')
+  const privateNotes = dungeon.notes.filter(note => note.visibility !== 'public')
+  const secretDoors = dungeon.walls.flatMap(wall => wall.openings.filter(door => door.secret && !door.revealed))
+  expect(publicRooms.length).toBeGreaterThan(0)
+  expect(privateRooms).toHaveLength(1)
+  expect(privateProps.length).toBeGreaterThan(0)
+  expect(secretDoors.length).toBeGreaterThan(0)
+  expect(privateNotes.length).toBeGreaterThan(0)
+  const counts = page.locator('.sw-map-counts')
+  const gmCounts = `房间 ${dungeon.rooms.length} · 物件 ${dungeon.props.length}`
+  await expect(counts).toHaveText(gmCounts)
+
+  const audience = page.getByRole('group', { name: '受众' })
+  await audience.getByRole('button', { name: '玩家' }).click()
+  await expect(counts).toHaveText(`房间 ${publicRooms.length} · 物件 ${publicProps.length}`)
+  for (const name of ['蓝图', '生成', 'AI 地图助手']) {
+    await expect(page.getByRole('button', { name, exact: true })).toBeDisabled()
+  }
+  await page.getByRole('button', { name: '导出', exact: true }).click()
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    dialog.getByRole('button', { name: /导出 \.scene3d\.json/ }).click(),
+  ])
+  const json = await readFile((await download.path())!, 'utf8')
+  const bundle: import('../src/v2/exporters/scene3d-exporter.js').Scene3DBundleV1 = JSON.parse(json)
+  expect(bundle.audience).toBe('player')
+  expect(bundle.privacyMasks.length).toBeGreaterThan(0)
+  for (const [actual, expected] of [[bundle.rooms, publicRooms], [bundle.props, publicProps],
+    [bundle.lights, dungeon.lights.filter(light => light.visibility === 'public')]] as const) {
+    expect(actual.map(item => item.id).sort()).toEqual(expected.map(item => item.id).sort())
+  }
+  const secrets = [...privateRooms.flatMap(room => [room.id, room.name]), ...secretDoors.map(door => door.id),
+    ...privateProps.map(prop => prop.id), ...privateNotes.flatMap(note => [note.id, note.text])]
+  for (const secret of secrets) expect(json).not.toContain(JSON.stringify(secret))
+  await dialog.getByRole('button', { name: '关闭' }).click()
+
+  await audience.getByRole('button', { name: '主持人 GM' }).click()
+  await expect(counts).toHaveText(gmCounts)
+  await page.getByRole('button', { name: '生成', exact: true }).click()
+  await dialog.getByRole('button', { name: '林溪营地', exact: true }).click()
+  await dialog.getByRole('spinbutton', { name: '种子' }).fill('42')
+  await dialog.getByRole('button', { name: '生成并应用到画布' }).click()
+  const camp = await readWorkspaceBlueprint(page)
+  expect(camp.id).toBe(dungeon.id)
+  expect(camp.paths.some(path => path.kind === 'bridge')).toBe(true)
+  expect(camp.rooms.length).toBeLessThan(dungeon.rooms.length)
+  await expect(counts).toHaveText(`房间 ${camp.rooms.length} · 物件 ${camp.props.length}`)
+  await page.getByRole('button', { name: '撤销', exact: true }).click()
+  await expect(counts).toHaveText(gmCounts)
+  expect(await readWorkspaceBlueprint(page)).toEqual(dungeon)
+  expect(errors).toEqual([])
+})
+
+test('applies one BYOK room, lantern and light patch, undoes it once, and opens keyboard help', async ({ page }) => {
+  const errors = trackErrors(page)
+  const positionMm = { x: 2000, y: 2000 }
+  const plan = {
+    mode: 'patch', summary: '已添加守夜室、提灯与暖光。', operations: [
+      { type: 'addRoom', name: '守夜室', polygonMm: [
+        { x: 1000, y: 1000 }, { x: 5000, y: 1000 }, { x: 5000, y: 5000 }, { x: 1000, y: 5000 },
+      ] },
+      { type: 'addProp', category: 'lantern', name: '守夜提灯', positionMm },
+      { type: 'addLight', positionMm, color: '#ffb35c', radiusMm: 3000, intensity: 2 },
+    ],
+  } satisfies import('../src/v2/ai/protocol.js').AiPlanV2
+  await page.route('https://api.openai.com/v1/chat/completions', route => route.fulfill({
+    json: { choices: [{ message: { role: 'assistant', content: JSON.stringify(plan) } }] },
+  }))
+  await page.goto('./')
+  await page.getByRole('button', { name: /新建室内建筑/ }).click()
+  const counts = page.locator('.sw-map-counts')
+  await expect(counts).toHaveText('房间 0 · 物件 0')
+  const blank = await readWorkspaceBlueprint(page)
+  expect(blank.lights).toHaveLength(0)
+  await page.getByRole('button', { name: 'AI 地图助手' }).click()
+  const ai = page.getByRole('dialog')
+  await ai.getByLabel(/API Key/i).fill('test-key')
+  await ai.getByPlaceholder(/^描述想新增的房间/).fill('添加守夜室、一盏提灯和暖光。')
+  await ai.getByRole('button', { name: '发送并应用' }).click()
+  await expect(ai).toContainText(plan.summary)
+  await expect(ai).toContainText(/\+1\s*房间\s*·\s*\+1\s*物件\s*·\s*\+1\s*灯光\s*·\s*\+0\s*遮罩/)
+  await expect(counts).toHaveText('房间 1 · 物件 1')
+  await ai.getByRole('button', { name: '撤销本次 AI 修改' }).click()
+  await expect(counts).toHaveText('房间 0 · 物件 0')
+  await page.keyboard.press('Escape')
+  expect(await readWorkspaceBlueprint(page)).toEqual(blank)
+  await expect(page.getByRole('button', { name: '撤销', exact: true })).toBeDisabled()
+
+  await page.keyboard.press('Control+y')
+  await expect(counts).toHaveText('房间 1 · 物件 1')
+  const restored = await readWorkspaceBlueprint(page)
+  expect(restored.rooms.map(room => room.name)).toEqual(['守夜室'])
+  expect(restored.props.map(prop => prop.category)).toEqual(['lantern'])
+  expect(restored.lights).toHaveLength(1)
+  expect(restored.lights[0]).toMatchObject({ positionMm, color: '#ffb35c', radiusMm: 3000, intensity: 2 })
+  await page.keyboard.press('Shift+Slash')
+  const help = page.getByRole('dialog', { name: '快捷键与操作指南' })
+  await expect(help).toBeVisible()
+  await expect(help.getByText('撤销 / 重做', { exact: true })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(help).toBeHidden()
+  expect(errors).toEqual([])
+})

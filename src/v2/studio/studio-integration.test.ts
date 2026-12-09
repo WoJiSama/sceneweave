@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { readFile } from 'node:fs/promises'
+import { describe, expect, it, vi } from 'vitest'
+import { applyAiPlanToStore } from '../ai/index.js'
+import { generateProceduralWorld } from '../generators/index.js'
 import { filterWorldForAudience } from '../core/audience.js'
 import { WorldStore } from '../core/commands.js'
 import { PackRegistry } from '../core/registry.js'
@@ -11,6 +14,9 @@ import { createCyberpunkIndustrialPack } from '../packs/cyberpunk-industrial/ind
 import { createFantasyMedievalPack } from '../packs/fantasy-medieval/index.js'
 import { exportProjectArchiveV2, importProjectArchiveV2 } from '../storage/project-archive.js'
 
+import { createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportAssetLibraryZip, importAssetLibraryZip } from '../storage/asset-library.js'
+import { loadShowcase } from './StudioApp.js'
+
 function rect(left: number, top: number, right: number, bottom: number): PointMm[] {
   return [{ x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom }]
 }
@@ -21,6 +27,23 @@ function required<T>(value: T | null | undefined): T {
 }
 
 describe('Studio authoring journey', () => {
+  it('keeps a generated project editable through an AI turn, archive reload and undo', () => {
+    const dungeon = generateProceduralWorld({ archetype: 'dungeon', seed: 83 })
+    const store = new WorldStore(dungeon)
+    const report = applyAiPlanToStore(store, {
+      mode: 'patch', summary: 'Light the entrance', operations: [{ type: 'addLight',
+        positionMm: { x: 500, y: 500 }, color: '#ffe5af', radiusMm: 2200, intensity: 1 }],
+    }, dungeon.floors[0].id)
+    expect(report).toMatchObject({ ok: true, stats: { lightsAdded: 1 } })
+    const restored = importProjectArchiveV2(exportProjectArchiveV2(store.getSnapshot()))
+    expect(restored.id).toBe(dungeon.id)
+    expect(restored.lights).toHaveLength(dungeon.lights.length + 1)
+    expect(filterWorldForAudience(restored, 'player').rooms).toHaveLength(dungeon.rooms.length - 1)
+    store.undo()
+    expect(store.getSnapshot()).toEqual(dungeon)
+    expect(store.canUndo()).toBe(false)
+  })
+
   it('edits shared rooms, archives the full project, and exports only the player view', () => {
     const store = new WorldStore(createBlankWorld({ theme: 'outdoor' }))
     const floorId = store.getSnapshot().floors[0].id
@@ -127,5 +150,67 @@ describe('Studio authoring journey', () => {
     } finally {
       registry.disposeAll()
     }
+  })
+})
+
+describe('Studio native projects and reusable assets', () => {
+  it.each(['fantasy', 'wilderness', 'ruins'] as const)('opens the native %s showcase', async key => {
+    const fetchArchive = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      expect(url).toBe(`${import.meta.env.BASE_URL}assets/home-scenes/projects/${key}.sceneweave2.zip`)
+      const file = new URL(`../../../public/assets/home-scenes/projects/${key}.sceneweave2.zip`, import.meta.url)
+      return new Response(new Uint8Array(await readFile(file)))
+    })
+    try {
+      const doc = await loadShowcase(key)
+      expect(fetchArchive).toHaveBeenCalledTimes(1)
+      expect(doc.schemaVersion).toBe(2)
+      expect(doc.props.length).toBeGreaterThan(0)
+      expect(Object.values(doc.assets).some(asset => asset.dataUrl?.startsWith('data:'))).toBe(true)
+      expect(new WorldStore(doc).getSnapshot().floors.length).toBeGreaterThan(0)
+    } finally { fetchArchive.mockRestore() }
+  })
+
+  it('places a library backup in a fresh project and keeps private tracing media out of player exports', async () => {
+    const image = { mimeType: 'image/png', pixelWidth: 1, pixelHeight: 1,
+      dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGM4m+n9HwAGCQKB2IKg4gAAAABJRU5ErkJggg==' } as const
+    const library = createAssetLibraryStorage()
+    const original = await library.saveAsset({ name: '刻印', category: 'generic', layer: 'object', tags: [],
+      sizeMm: { width: 400, height: 300, depth: 200 }, textureAsset: image })
+    const bytes = exportAssetLibraryZip([original])
+    await library.deleteAsset(original.id)
+    await library.importMany(importAssetLibraryZip(bytes))
+    const item = required(await library.getAsset(original.id))
+    expect(item).toEqual(original)
+    const store = new WorldStore(createBlankWorld())
+    const floor = store.getSnapshot().floors[0]
+    const { assets, prop } = createPropAndAssetsFromPersonalItem(item, floor.id, { x: 500, y: 1000 })
+    for (const asset of assets) expect(store.upsertAsset(asset)).toBe(true)
+    const id = required(store.addProp(prop))
+    const noteId = required(store.addNote({ floorId: floor.id, positionMm: prop.positionMm, kind: 'note', text: '密记', visibility: 'gm' }))
+    const selection = [{ kind: 'prop', id }, { kind: 'note', id: noteId }] as const
+    expect(store.batchMoveEntities(floor.id, selection, { x: 50, y: -20 })).toBe(true)
+    expect(store.batchRotateProps([id], 90)).toBe(true)
+    const copies = required(store.batchDuplicateEntities(floor.id, selection))
+    expect(copies).toHaveLength(2)
+    expect(store.getSnapshot().props.at(-1)).toMatchObject({ positionMm: { x: 1050, y: 1480 }, rotationDeg: 90, textureAssetId: prop.textureAssetId })
+    expect(store.batchDeleteEntities(copies)).toBe(true)
+    expect(store.undo()).toBe(true)
+    const reference = { ...image, id: 'private-reference',
+      dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACnRFWHRUaXRsZQBGZXJuzTwFfAAAAA1JREFUeJxjSA7Q+A8AA9AB23CwUsUAAAAASUVORK5CYII=' }
+    expect(store.upsertAsset(reference)).toBe(true)
+    const underlay = { assetId: reference.id, boundsMm: floor.boundsMm, opacity: 0.45, visibility: 'gm' } as const
+    expect(store.setFloorUnderlay(floor.id, underlay)).toBe(true)
+    const doc = importProjectArchiveV2(exportProjectArchiveV2(store.getSnapshot()))
+    expect(filterWorldForAudience(doc, 'gm').floor.underlay).toEqual(underlay)
+    const player = filterWorldForAudience(doc, 'player')
+    expect(player.floor.underlay).toBeUndefined()
+    expect(player.assets).toHaveProperty(prop.textureAssetId!)
+    for (const output of [player, buildScene3DBundle(player), buildEchoisBlueprint(player), buildUvttDocument(player)]) {
+      expect(JSON.stringify(output)).not.toContain(reference.id)
+      expect(JSON.stringify(output)).not.toContain(reference.dataUrl)
+      expect(JSON.stringify(output)).not.toContain('密记')
+    }
+    expect(store.setFloorUnderlay(floor.id, { ...underlay, visibility: 'public' })).toBe(true)
+    expect(filterWorldForAudience(store.getSnapshot(), 'player').assets[reference.id]).toEqual(reference)
   })
 })

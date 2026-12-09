@@ -1,3 +1,4 @@
+import { pointInPolygonMm } from './audience.js'
 import {
   addRoomWithSharedWalls, clampOpeningOnWall, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM, DEFAULT_WALL_STYLE,
   DEFAULT_WALL_THICKNESS_MM, removeRoomFromTopology, removeRoomReference, worldEntityIds,
@@ -5,11 +6,12 @@ import {
 import type { AddRoomInput } from './topology.js'
 import { assertSafeJsonKeys, environmentSchema, parseWorldBlueprint, propSchema, roofSchema } from './validate.js'
 import type {
-  BoundsMm, EmbeddedAssetV2, EnvironmentV2, Id, LightV2, NoteV2, OpeningV2, PathV2, PointMm, PropV2,
+  BoundsMm, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, Id, LightV2, NoteV2, OpeningV2, PathV2, PointMm, PropV2,
   RoomV2, RoofSpecV2, TerrainAreaV2, WallStyleKind, WallV2, WorldDocumentV2,
 } from './world.js'
 
 export type { AddRoomInput } from './topology.js'
+export type BatchEntityRef = { kind: 'prop' | 'light' | 'note'; id: Id }
 
 export class UndoStack<T> {
   private readonly past: T[] = []
@@ -86,6 +88,26 @@ type EditResult<T> = { doc: WorldDocumentV2; result: T }
 
 function roomExistsOnFloor(doc: WorldDocumentV2, roomId: unknown, floorId: Id): boolean {
   return roomId === undefined || doc.rooms.some(room => room.id === roomId && room.floorId === floorId)
+}
+
+type MovableEntity = PropV2 | LightV2 | NoteV2
+
+function batchIds(items: readonly BatchEntityRef[]) {
+  const ids = { prop: new Set<Id>(), light: new Set<Id>(), note: new Set<Id>() }
+  for (const { kind, id } of items) ids[kind].add(id)
+  return ids
+}
+
+function translateEntity<T extends MovableEntity>(entity: T, offset: PointMm, rooms: RoomV2[]): T {
+  const positionMm = { x: entity.positionMm.x + offset.x, y: entity.positionMm.y + offset.y }
+  if ('text' in entity) return { ...entity, positionMm }
+  const room = rooms.findLast(candidate => pointInPolygonMm(positionMm, candidate.polygonMm))
+  const previousRoom = rooms.find(candidate => candidate.id === entity.roomId)
+    ?? rooms.findLast(candidate => pointInPolygonMm(entity.positionMm, candidate.polygonMm))
+  const moved = { ...entity, positionMm, roomId: room?.id }
+  if (!room) delete moved.roomId
+  if (previousRoom?.visibility === 'gm' && room?.visibility !== 'gm') moved.visibility = 'gm'
+  return moved
 }
 
 export class WorldStore {
@@ -207,6 +229,17 @@ export class WorldStore {
     return this.change(name, doc => {
       const index = doc.floors.findIndex(floor => floor.id === floorId)
       return index < 0 ? null : { ...doc, floors: doc.floors.with(index, { ...doc.floors[index], name }) }
+    })
+  }
+
+  setFloorUnderlay(floorId: Id, underlay: FloorUnderlayV2 | null): boolean {
+    return this.change(underlay, doc => {
+      const index = doc.floors.findIndex(floor => floor.id === floorId)
+      if (index < 0 || (underlay !== null && !Object.hasOwn(doc.assets, underlay.assetId))) return null
+      const floor = { ...doc.floors[index] }
+      if (underlay === null) delete floor.underlay
+      else floor.underlay = underlay
+      return { ...doc, floors: doc.floors.with(index, floor) }
     })
   }
 
@@ -464,6 +497,65 @@ export class WorldStore {
 
   deleteNote(id: Id): boolean {
     return this.deleteEntity('notes', id)
+  }
+
+  batchMoveEntities(floorId: Id, items: readonly BatchEntityRef[], deltaMm: PointMm): boolean {
+    return this.change({ items, deltaMm }, doc => {
+      if (!Number.isFinite(deltaMm.x) || !Number.isFinite(deltaMm.y)) return null
+      const offset = { x: Math.round(deltaMm.x), y: Math.round(deltaMm.y) }
+      if (offset.x === 0 && offset.y === 0) return null
+      const ids = batchIds(items)
+      const rooms = doc.rooms.filter(room => room.floorId === floorId)
+      const move = <T extends MovableEntity>(entities: T[], selected: Set<Id>) => entities.map(entity =>
+        entity.floorId === floorId && selected.has(entity.id) ? translateEntity(entity, offset, rooms) : entity)
+      return { ...doc, props: move(doc.props, ids.prop), lights: move(doc.lights, ids.light), notes: move(doc.notes, ids.note) }
+    })
+  }
+
+  batchRotateProps(ids: readonly Id[], deltaDeg: number): boolean {
+    return this.change({ ids, deltaDeg }, doc => {
+      if (!Number.isFinite(deltaDeg)) return null
+      const selected = new Set(ids)
+      const props = doc.props.map(prop => {
+        if (!selected.has(prop.id)) return prop
+        const angle = (prop.rotationDeg % 360 + deltaDeg % 360) % 360
+        return { ...prop, rotationDeg: angle > 0 ? angle : (angle + 360) % 360 }
+      })
+      return { ...doc, props }
+    })
+  }
+
+  batchDeleteEntities(items: readonly BatchEntityRef[]): boolean {
+    return this.change(items, doc => {
+      const ids = batchIds(items)
+      return {
+        ...doc, props: doc.props.filter(prop => !ids.prop.has(prop.id)),
+        lights: doc.lights.filter(light => !ids.light.has(light.id)), notes: doc.notes.filter(note => !ids.note.has(note.id)),
+      }
+    })
+  }
+
+  batchDuplicateEntities(floorId: Id, items: readonly BatchEntityRef[], offsetMm: PointMm = { x: 500, y: 500 }): BatchEntityRef[] | null {
+    return this.edit({ items, offsetMm }, doc => {
+      const rooms = doc.rooms.filter(room => room.floorId === floorId)
+      const allocate = createWorldIdAllocator(doc, this.reservedIds)
+      const result: BatchEntityRef[] = []
+      const next = { ...doc, props: [...doc.props], lights: [...doc.lights], notes: [...doc.notes] }
+      function copier<T extends MovableEntity>(kind: BatchEntityRef['kind'], entities: T[]) {
+        const sources = new Map(entities.filter(entity => entity.floorId === floorId).map(entity => [entity.id, entity]))
+        return (sourceId: Id) => {
+          const source = sources.get(sourceId)
+          if (!source) return
+          sources.delete(sourceId)
+          const id = allocate(kind)
+          entities.push({ ...translateEntity(source, offsetMm, rooms), id })
+          result.push({ kind, id })
+        }
+      }
+      const copy = { prop: copier('prop', next.props), light: copier('light', next.lights), note: copier('note', next.notes) }
+      for (const { kind, id } of items) copy[kind](id)
+      return result.length ? { doc: next, result } : null
+    })
   }
 
   upsertAsset(asset: EmbeddedAssetV2): boolean {
