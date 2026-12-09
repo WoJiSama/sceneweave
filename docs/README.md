@@ -9,6 +9,7 @@
 | 四层微内核架构、防火墙边界、隐私与存储 | [当前架构](architecture.md) |
 | 统一 2D+3D 引擎与主题包重置规格 | [架构重置规格](reference/v2-architecture-reset.md) |
 | 旧版能力选择性吸纳与 Wave A/B 规划 | [选择性吸纳规格](reference/v2-selective-absorption.md) |
+| 质感跃迁、高阶复用与全端生态（Wave C/D/E） | [二期演进规格](reference/v2-phase2-roadmap.md) |
 | 怎样选择和执行检查 | [检查方法](testing.md) |
 | 素材、3D 模型与许可证约定 | [素材说明](assets.md) |
 | 本地安装、命令与贡献流程 | [CONTRIBUTING](../CONTRIBUTING.md) |

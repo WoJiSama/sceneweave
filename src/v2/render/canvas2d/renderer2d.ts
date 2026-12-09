@@ -1,6 +1,8 @@
-import { pointInPolygonMm } from '../../core/audience.js'
+import { pointInResolvedMask } from '../../core/audience.js'
+import { isLayerHidden, transformPropSightlinesToWorldMm } from '../../core/commands.js'
+import { measurePathDeckMm } from '../../core/world.js'
 import type {
-  ArtStyle2D, BoundsMm, EmbeddedAssetV2, Id, MaterialCategory, OpeningV2, PathV2, PointMm,
+  ArtStyle2D, BoundsMm, EmbeddedAssetV2, Id, MaterialCategory, OpeningV2, PathSectionMm, PathV2, PointMm,
   PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, TerrainAreaV2, WallV2, WorldViewV2,
 } from '../../core/world.js'
 import type { HitResult2D } from './editor2d.js'
@@ -14,7 +16,7 @@ export interface Viewport2D {
 
 type PropAppearance2D = Pick<PropV2, 'category' | 'rotationDeg' | 'sizeMm' | 'positionMm' | 'scale' | 'textureAssetId' | 'tint'>
 
-export type PreviewOverlay2D =
+export type PreviewOverlay2D = (
   | { kind: 'rect'; startMm: PointMm; endMm: PointMm }
   | { kind: 'line'; startMm: PointMm; endMm: PointMm; widthMm?: number }
   | { kind: 'polygon' | 'polyline'; pointsMm: PointMm[]; widthMm?: number }
@@ -22,9 +24,12 @@ export type PreviewOverlay2D =
   | { kind: 'prop'; prop: PropAppearance2D }
   | { kind: 'light'; pointMm: PointMm; radiusMm: number }
   | { kind: 'note'; pointMm: PointMm }
+  | { kind: 'sightline'; startMm: PointMm; endMm: PointMm }
+) & { showSightlines?: boolean }
 
 export interface Render2DOptions {
   showGrid?: boolean
+  showSightlines?: boolean
   gridSizeMm?: number
   selectedId?: Id | null
   selectedItem?: HitResult2D | null
@@ -359,36 +364,82 @@ function fillSurface(ctx: Context, material: MaterialCategory, style: ArtStyle2D
   }
 }
 
-function drawTerrain(ctx: Context, area: TerrainAreaV2, style: ArtStyle2D, pixel: number, image?: HTMLImageElement): void {
-  const palette = palettes[style]
-  ctx.save()
+function shorelineRipples(ctx: Context, points: PointMm[], inset: number, amplitude: number): void {
+  const area = points.reduce((sum, p, i) => {
+    const q = points[(i + 1) % points.length]
+    return sum + p.x * q.y - q.x * p.y
+  }, 0)
+  const sign = Math.sign(area)
   ctx.beginPath()
-  trace(ctx, area.polygonMm, true)
-  if (area.kind === 'water') {
-    ctx.globalAlpha = 0.86
-    fillSurface(ctx, 'water-stream', style, image)
-    ctx.save()
-    ctx.clip()
-    ctx.globalAlpha = style === 'lineArt' ? 0.14 : 0.34
-    ctx.strokeStyle = style === 'lineArt' ? palette.ink : '#315d64'
-    ctx.lineWidth = Math.max(180, 5 * pixel)
-    ctx.stroke()
-    ctx.restore()
-    ctx.globalAlpha = 0.85
-    ctx.strokeStyle = palette.foam
-    ctx.lineWidth = 1.45 * pixel
-  } else {
-    fillSurface(ctx, area.material, style, image)
-    ctx.globalAlpha = 0.48
-    ctx.strokeStyle = palette.softInk
-    ctx.lineWidth = 1.25 * pixel
+  for (const [i, a] of points.entries()) {
+    const b = points[(i + 1) % points.length]
+    const length = Math.hypot(b.x - a.x, b.y - a.y)
+    const trim = Math.min(inset * 1.6, length * 0.18)
+    if (length < inset * 2) continue
+    const ux = (b.x - a.x) / length
+    const uy = (b.y - a.y) / length
+    const x = a.x - sign * uy * inset
+    const y = a.y + sign * ux * inset
+    const waves = Math.min(64, Math.ceil((length - 2 * trim) / 520))
+    const stride = (length - 2 * trim) / waves
+    ctx.moveTo(x + ux * trim, y + uy * trim)
+    for (let j = 0; j < waves; j++) {
+      const mid = trim + (j + 0.5) * stride
+      const end = trim + (j + 1) * stride
+      const sway = (j % 2 ? -1 : 1) * amplitude
+      ctx.quadraticCurveTo(x + ux * mid - uy * sway, y + uy * mid + ux * sway, x + ux * end, y + uy * end)
+    }
   }
   ctx.stroke()
-  if (style === 'handDrawn') {
+}
+
+function drawTerrain(ctx: Context, area: TerrainAreaV2, style: ArtStyle2D, pixel: number, image?: HTMLImageElement): void {
+  const palette = palettes[style]
+  const ink = style === 'lineArt'
+  ctx.save()
+  if (area.kind === 'ground' && area.priority > 0 && !ink) {
+    const tones = surfaceTones(area.material, style)
+    const feather = Math.max(115, Math.min(260, 4.5 * pixel))
+    ctx.strokeStyle = tones[0]
+    for (const [width, alpha] of [[2.3, 0.12], [1.5, 0.24], [0.7, 0.46]]) {
+      ctx.lineWidth = width * feather
+      ctx.globalAlpha = alpha
+      organicOutline(ctx, area.polygonMm, feather * width * 0.075)
+    }
+  }
+  ctx.beginPath()
+  trace(ctx, area.polygonMm, true)
+  ctx.globalAlpha = area.kind === 'water' ? 0.86 : 1
+  fillSurface(ctx, area.kind === 'water' ? 'water-stream' : area.material, style, image)
+  if (area.kind === 'water') {
+    ctx.clip()
+    const band = Math.max(180, Math.min(360, 5 * pixel))
+    ctx.strokeStyle = ink ? palette.water : palette.foam
+    for (const [width, alpha] of [[2, 0.20], [1, 0.32]]) {
+      ctx.lineWidth = band * width
+      ctx.globalAlpha = alpha
+      ctx.stroke()
+    }
+    ctx.strokeStyle = ink ? palette.ink : palette.foam
+    ctx.lineWidth = 1.4 * pixel
+    ctx.globalAlpha = 0.8
+    ctx.stroke()
+    ctx.lineCap = 'round'
+    ctx.lineWidth = pixel * 0.8
+    ctx.globalAlpha = ink ? 0.46 : 0.67
+    shorelineRipples(ctx, area.polygonMm, band * 0.43, band * 0.09)
+    ctx.globalAlpha *= 0.65
+    shorelineRipples(ctx, area.polygonMm, band * 0.95, band * 0.14)
+  } else if (ink || area.priority <= 0) {
     ctx.strokeStyle = palette.softInk
-    ctx.globalAlpha = 0.29
-    ctx.lineWidth = 0.8 * pixel
-    organicOutline(ctx, area.polygonMm, pixel * 1.8)
+    ctx.globalAlpha = ink ? 0.73 : 0.48
+    ctx.lineWidth = (ink ? 0.95 : 1.25) * pixel
+    ctx.stroke()
+    if (style === 'handDrawn') {
+      ctx.globalAlpha = 0.29
+      ctx.lineWidth = 0.8 * pixel
+      organicOutline(ctx, area.polygonMm, 1.8 * pixel)
+    }
   }
   ctx.restore()
 }
@@ -469,6 +520,105 @@ function drawBridge(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number
       const bevel = Math.min(pixel, plankWidth * 0.14)
       line(ctx, x - acrossX + ux * bevel, y - acrossY + uy * bevel, x + acrossX + ux * bevel, y + acrossY + uy * bevel)
     }
+  }
+  if (path.railing) {
+    const deck = measurePathDeckMm(path)
+    if (deck) drawDeckRails(ctx, deck.corners, palette, pixel, width)
+  }
+  ctx.restore()
+}
+
+function deckOutline(ctx: Context, sections: PathSectionMm[]): void {
+  ctx.beginPath()
+  trace(ctx, [...sections.map(section => section.left), ...sections.map(section => section.right).reverse()], true)
+}
+
+function drawDeckRails(ctx: Context, corners: PathSectionMm[], palette: Palette, pixel: number, width: number): void {
+  for (const side of ['left', 'right'] as const) {
+    ctx.beginPath()
+    trace(ctx, corners.map(section => ({ x: section.center.x + (section[side].x - section.center.x) * 0.87,
+      y: section.center.y + (section[side].y - section.center.y) * 0.87 })))
+    ctx.globalAlpha = 0.8
+    ctx.strokeStyle = palette.ink
+    ctx.lineWidth = Math.min(width * 0.09, Math.max(46, 1.7 * pixel))
+    ctx.stroke()
+    ctx.strokeStyle = palette.lightWood
+    ctx.lineWidth *= 0.44
+    ctx.stroke()
+  }
+}
+
+function drawInclinedPath(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number): void {
+  const deck = measurePathDeckMm(path)
+  if (!deck) return
+  const { corners, fromElevationMm, toElevationMm } = deck
+  const palette = palettes[style]
+  ctx.save()
+  deckOutline(ctx, corners)
+  fillSurface(ctx, path.material, style)
+  ctx.strokeStyle = palette.ink
+  ctx.globalAlpha = 0.76
+  ctx.lineWidth = Math.min(path.widthMm * 0.07, 1.3 * pixel)
+  ctx.stroke()
+  if (path.kind === 'stairs') {
+    const count = path.stepCount ?? Math.min(64, Math.max(2, Math.round(deck.lengthMm / 290)))
+    for (const [i, span] of deck.split(count).entries()) {
+      if (i % 2) {
+        deckOutline(ctx, span)
+        ctx.fillStyle = palette.paper
+        ctx.globalAlpha = 0.20
+        ctx.fill()
+      }
+      if (i > 0) {
+        const { left, right } = span[0]
+        ctx.globalAlpha = 0.83
+        line(ctx, left.x, left.y, right.x, right.y)
+      }
+    }
+  } else if (fromElevationMm !== toElevationMm) {
+    const shade = (section: PathSectionMm) => {
+      const t = section.distanceMm / deck.lengthMm
+      return mixHex(palette.ink, palette.paper, toElevationMm < fromElevationMm ? 1 - t : t)
+    }
+    ctx.globalAlpha = style === 'lineArt' ? 0.14 : 0.26
+    for (let i = 1; i < corners.length; i++) {
+      const a = corners[i - 1]
+      const b = corners[i]
+      const gradient = ctx.createLinearGradient(a.center.x, a.center.y, b.center.x, b.center.y)
+      gradient.addColorStop(0, shade(a))
+      gradient.addColorStop(1, shade(b))
+      deckOutline(ctx, [a, b])
+      ctx.fillStyle = gradient
+      ctx.fill()
+    }
+  }
+  if (path.railing !== false) drawDeckRails(ctx, corners, palette, pixel, path.widthMm)
+  if (fromElevationMm !== toElevationMm) {
+    let longest = 1
+    for (let i = 2; i < corners.length; i++) {
+      if (corners[i].distanceMm - corners[i - 1].distanceMm > corners[longest].distanceMm - corners[longest - 1].distanceMm) longest = i
+    }
+    const a = corners[longest - 1]
+    const b = corners[longest]
+    const size = Math.min(path.widthMm * 0.32, (b.distanceMm - a.distanceMm) * 0.27)
+    ctx.translate((a.center.x + b.center.x) / 2, (a.center.y + b.center.y) / 2)
+    ctx.rotate(Math.atan2(b.center.y - a.center.y, b.center.x - a.center.x) + (toElevationMm < fromElevationMm ? Math.PI : 0))
+    ctx.beginPath()
+    if (path.kind === 'stairs') {
+      ctx.moveTo(-size, 0)
+      ctx.lineTo(size, 0)
+    }
+    ctx.moveTo(size * 0.12, -size * 0.52)
+    ctx.lineTo(size, 0)
+    ctx.lineTo(size * 0.12, size * 0.52)
+    ctx.lineCap = 'round'
+    ctx.globalAlpha = 0.72
+    ctx.strokeStyle = palette.paper
+    ctx.lineWidth = Math.min(size * 0.28, 3.6 * pixel)
+    ctx.stroke()
+    ctx.strokeStyle = palette.ink
+    ctx.lineWidth *= 0.48
+    ctx.stroke()
   }
   ctx.restore()
 }
@@ -1167,19 +1317,10 @@ function traceMask(ctx: Context, mask: ResolvedMaskPolygonV2): void {
   for (const hole of mask.holesMm) trace(ctx, hole, true)
 }
 
-export function pointInPrivacyMask2D(mask: ResolvedMaskPolygonV2, point: PointMm): boolean {
-  const outer = mask.outerMm
-  const onEdge = () => outer.some((a, i) => {
-    const b = outer[(i + 1) % outer.length]
-    return (b.x - a.x) * (point.y - a.y) === (b.y - a.y) * (point.x - a.x)
-      && point.x >= Math.min(a.x, b.x) && point.x <= Math.max(a.x, b.x)
-      && point.y >= Math.min(a.y, b.y) && point.y <= Math.max(a.y, b.y)
-  })
-  return (pointInPolygonMm(point, outer) || onEdge()) && !mask.holesMm.some(hole => pointInPolygonMm(point, hole))
-}
+export { pointInResolvedMask as pointInPrivacyMask2D }
 
 export function maskedForPlayer(view: WorldViewV2, point: PointMm): boolean {
-  return view.audience === 'player' && view.privacyMasks.some(mask => pointInPrivacyMask2D(mask, point))
+  return view.audience === 'player' && view.privacyMasks.some(mask => pointInResolvedMask(mask, point))
 }
 
 function drawMasks(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number): void {
@@ -1304,6 +1445,23 @@ function drawWarnings(ctx: Context, warnings: NonNullable<Render2DOptions['clear
   ctx.restore()
 }
 
+function drawSightlines(ctx: Context, segments: [PointMm, PointMm][], pixel: number): void {
+  if (!segments.length) return
+  ctx.save()
+  ctx.strokeStyle = '#ffbc42'
+  ctx.fillStyle = '#ff66b5'
+  ctx.lineWidth = 2 * pixel
+  ctx.setLineDash([6 * pixel, 4 * pixel])
+  for (const [a, b] of segments) {
+    line(ctx, a.x, a.y, b.x, b.y)
+    for (const point of [a, b]) {
+      circle(ctx, point.x, point.y, 3 * pixel)
+      ctx.fill()
+    }
+  }
+  ctx.restore()
+}
+
 function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D, pixel: number, image?: HTMLImageElement): void {
   const ink = '#adf1e4'
   let label: { position: PointMm; text: string } | undefined
@@ -1313,6 +1471,9 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
   ctx.lineWidth = 2 * pixel
   ctx.setLineDash([6 * pixel, 4 * pixel])
   switch (preview.kind) {
+    case 'sightline':
+      drawSightlines(ctx, [[preview.startMm, preview.endMm]], pixel)
+      break
     case 'rect': {
       const x = Math.min(preview.startMm.x, preview.endMm.x)
       const y = Math.min(preview.startMm.y, preview.endMm.y)
@@ -1449,6 +1610,7 @@ function drawHighlights(ctx: Context, view: WorldViewV2, selectedIds: ReadonlySe
     const path = view.paths.find(path => path.id === id)
     const wall = view.walls.find(wall => wall.id === id || wall.openings.some(opening => opening.id === id))
     const mask = view.audience === 'gm' ? view.privacyMasks.find(mask => mask.id === id) : undefined
+    if (!polygon && !path && !wall && !mask) continue
     ctx.save()
     ctx.strokeStyle = selectedIds.has(id) ? SELECTION : '#f6e9cf'
     ctx.lineWidth = (selectedIds.has(id) ? 1.8 : 1.15) * pixel
@@ -1497,11 +1659,22 @@ function drawBackdrop(ctx: Context, viewport: Viewport2D, style: ArtStyle2D): vo
   ctx.fillRect(0, 0, viewport.widthPx, viewport.heightPx)
 }
 
-export function renderWorldView2D(ctx: CanvasRenderingContext2D, view: WorldViewV2, viewport: Viewport2D,
+/** The GM canvas and its hit tests share the same workspace visibility. */
+export function visibleLayerView2D(view: WorldViewV2): WorldViewV2 {
+  const layers = view.layers
+  if (view.audience !== 'gm' || !layers?.some(layer => !layer.visible)) return view
+  const visible = (entity: { layerId?: Id }) => !isLayerHidden(layers, entity.layerId)
+  return { ...view, layers: layers.filter(layer => layer.visible), rooms: view.rooms.filter(visible), walls: view.walls.filter(visible),
+    terrainAreas: view.terrainAreas.filter(visible), paths: view.paths.filter(visible), props: view.props.filter(visible),
+    lights: view.lights.filter(visible), notes: view.notes.filter(visible) }
+}
+
+export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldViewV2, viewport: Viewport2D,
   options: Render2DOptions = {}, textureCache: TextureCache2D = defaultTextureCache): void {
   const { centerMm, zoomPxPerM, widthPx, heightPx } = viewport
   if (![zoomPxPerM, widthPx, heightPx].every(value => Number.isFinite(value) && value > 0)) return
   const pixel = 1000 / zoomPxPerM
+  const view = visibleLayerView2D(source)
   const style = view.environment.artStyle2D
   const palette = palettes[style]
   const bounds = view.boundsMm
@@ -1554,10 +1727,11 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, view: WorldView
         ctx.restore()
       }
     }
-    const terrain = view.terrainAreas.filter(area => intersectsBounds(area.polygonMm, visible, 2 * pixel))
+    const terrain = view.terrainAreas.filter(area => intersectsBounds(area.polygonMm, visible, Math.max(330, 2 * pixel)))
       .sort((a, b) => a.priority - b.priority)
     for (const area of terrain) drawTerrain(ctx, area, style, pixel, texture(area.textureAssetId))
-    const paths = view.paths.filter(path => intersectsBounds(path.centerlineMm, visible, path.widthMm / 2 + 6 * pixel))
+    const paths = view.paths.filter(path => intersectsBounds(path.centerlineMm, visible,
+      (path.kind === 'stairs' || path.kind === 'ramp' ? path.widthMm : path.widthMm / 2) + 6 * pixel))
       .sort((a, b) => a.elevationMm - b.elevationMm)
     for (const path of paths) if (path.kind === 'road') drawRoad(ctx, path, style, pixel)
     for (const path of paths) if (path.kind === 'bridge') drawBridge(ctx, path, style, pixel, visible)
@@ -1577,6 +1751,7 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, view: WorldView
       ctx.stroke()
       ctx.restore()
     }
+    for (const path of paths) if (path.kind === 'stairs' || path.kind === 'ramp') drawInclinedPath(ctx, path, style, pixel)
     if (options.showGrid ?? true) drawGrid(ctx, visible, options.gridSizeMm ?? 1000, pixel, style)
 
     const props = view.props.filter(prop => !maskedForPlayer(view, prop.positionMm))
@@ -1596,6 +1771,10 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, view: WorldView
     drawMasks(ctx, view, visible, pixel)
     drawNotes(ctx, view, selectedIds, visible, pixel)
     if (view.audience === 'gm') {
+      const showSightlines = options.showSightlines || options.previewOverlay?.showSightlines || (selectedIds.size > 0 && props.some(prop => selectedIds.has(prop.id)))
+      if (showSightlines) {
+        for (const prop of props) if (prop.sightlineSegmentsMm?.length) drawSightlines(ctx, transformPropSightlinesToWorldMm(prop), pixel)
+      }
       if (options.showClearanceHints && options.clearanceWarnings) drawWarnings(ctx, options.clearanceWarnings, pixel)
       const preview = options.previewOverlay
       if (preview) drawPreview(ctx, preview, style, pixel, preview.kind === 'prop' ? texture(preview.prop.textureAssetId) : undefined)
@@ -1647,6 +1826,8 @@ export async function renderWorldView2DToCanvas(view: WorldViewV2,
   await textures.preload(Array.from(ids, id => id === undefined ? undefined : view.assets[id]))
   // Use the full integer bitmap when one axis ends between pixels at the requested scale.
   ctx.scale(bitmapWidth / widthPx, bitmapHeight / heightPx)
-  renderWorldView2D(ctx, view, { centerMm: { x: x + width / 2, y: y + height / 2 }, zoomPxPerM, widthPx, heightPx }, options, textures)
+  // A saved GM image and its exported geometry use the same full audience view.
+  const exportView = view.layers ? { ...view, layers: undefined } : view
+  renderWorldView2D(ctx, exportView, { centerMm: { x: x + width / 2, y: y + height / 2 }, zoomPxPerM, widthPx, heightPx }, options, textures)
   return canvas
 }

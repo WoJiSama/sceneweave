@@ -1,6 +1,8 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js'
+import { clone as cloneSkinnedScene } from 'three/addons/utils/SkeletonUtils.js'
+import { z } from 'zod'
 import type { BuiltProp3D, BuiltPropLight } from '../../core/pack.js'
 import type { EmbeddedAssetV2, PropV2, WorldViewV2 } from '../../core/world.js'
 import { addBox, addMesh, embeddedAssetUrl, surfaceMaterial } from './architecture.js'
@@ -25,7 +27,85 @@ export type PropNode3D = THREE.Group & {
 }
 
 type Size = [width: number, height: number, depth: number]
+// Templates contain only static fallback meshes. Each prop gets its own transforms and shares the view's draw resources.
+const fallbackTemplates = new WeakMap<ResourceTracker, Map<string, THREE.Group>>()
 const assetsByTracker = new WeakMap<ResourceTracker, WeakMap<EmbeddedAssetV2, THREE.Texture>>()
+
+const heroModelDirectory = `${import.meta.env?.BASE_URL ?? '/'}assets/models/`
+const heroModelFilename = /^[a-z0-9][a-z0-9._-]*\.glb$/i
+const millimeters = z.number().int().positive()
+const heroModelManifestSchema = z.object({
+  format: z.literal('sceneweave-hero-models'),
+  schemaVersion: z.literal(1),
+  license: z.string().min(1),
+  attribution: z.string().min(1),
+  models: z.array(z.object({
+    id: z.string().min(1),
+    category: z.string().min(1),
+    file: z.string().regex(heroModelFilename),
+    packIds: z.array(z.string().min(1)).optional(),
+    license: z.string().min(1),
+    defaultSizeMm: z.object({ width: millimeters, depth: millimeters, height: millimeters }),
+  })),
+})
+export type HeroModelManifest = z.infer<typeof heroModelManifestSchema>
+
+// A null manifest disables further browser requests until the cache is cleared.
+let builtinHeroManifest: Promise<HeroModelManifest | null> | null | undefined
+const builtinHeroScenes = new Map<string, Promise<THREE.Group | null>>()
+const builtinHeroResources = new WeakMap<ResourceTracker, {
+  geometries: WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>
+  materials: WeakMap<THREE.Material, THREE.Material>
+  textures: WeakMap<THREE.Texture, THREE.Texture>
+}>()
+
+export function resolveBuiltinHeroModelUrl(category: PropV2['category'], packId: string, manifest: HeroModelManifest): string | null {
+  const matches = manifest.models.filter(model => model.category === category && heroModelFilename.test(model.file))
+  const match = matches.find(model => model.packIds?.includes(packId)) ?? matches.find(model => model.packIds === undefined)
+  return match ? heroModelDirectory + match.file : null
+}
+
+export function clearBuiltinHeroModelCache(): void {
+  builtinHeroManifest = undefined
+  builtinHeroScenes.clear()
+}
+
+async function fetchBuiltinHeroManifest(): Promise<HeroModelManifest | null> {
+  try {
+    const response = await fetch(heroModelDirectory + 'manifest.json')
+    if (response.ok) {
+      const result = heroModelManifestSchema.safeParse(await response.json())
+      if (result.success) return result.data
+    }
+  } catch {
+    // Offline or unavailable assets leave the procedural geometry in place.
+  }
+  return null
+}
+
+function getBuiltinHeroManifest(): Promise<HeroModelManifest | null> | undefined {
+  if (builtinHeroManifest === null || typeof document === 'undefined' || typeof fetch !== 'function') return undefined
+  if (!builtinHeroManifest) {
+    const request = Promise.resolve().then(fetchBuiltinHeroManifest).then(manifest => {
+      if (!manifest && builtinHeroManifest === request) builtinHeroManifest = null
+      return manifest
+    })
+    builtinHeroManifest = request
+  }
+  return builtinHeroManifest
+}
+
+function loadBuiltinHeroScene(url: string): Promise<THREE.Group | null> {
+  let request = builtinHeroScenes.get(url)
+  if (!request) {
+    request = Promise.resolve().then(() => new GLTFLoader().loadAsync(url)).then(({ scene }) => {
+      const bounds = new THREE.Box3().setFromObject(scene)
+      return bounds.isEmpty() || ![...bounds.min.toArray(), ...bounds.max.toArray()].every(Number.isFinite) ? null : scene
+    }).catch(() => null)
+    builtinHeroScenes.set(url, request)
+  }
+  return request
+}
 
 function embeddedTexture(asset: EmbeddedAssetV2 | undefined, tracker: ResourceTracker): THREE.Texture | undefined {
   if (!asset || asset.mimeType === 'model/gltf-binary' || typeof document === 'undefined') return undefined
@@ -109,7 +189,7 @@ function buildVolume(
       break
     }
     case 'rock': {
-      const rock = addMesh(group, 'rock-volume', new THREE.IcosahedronGeometry(0.5, 1), top)
+      const rock = addMesh(group, 'rock-volume', new THREE.IcosahedronGeometry(0.5, quality === 'high' ? 1 : 0), top)
       rock.position.y = height / 2
       rock.scale.set(width, height, depth)
       break
@@ -119,9 +199,9 @@ function buildVolume(
       trunk.color.multiplyScalar(0.65)
       const crown = texture ? top : surfaceMaterial(pack.getSurfaceMaterial(THREE, 'ground-moss'), tracker)
       const radius = Math.min(width, depth) * 0.075
-      const stem = addMesh(group, 'tree-trunk', new THREE.CylinderGeometry(radius * 0.58, radius, height * 0.58, 9), trunk)
+      const stem = addMesh(group, 'tree-trunk', new THREE.CylinderGeometry(radius * 0.58, radius, height * 0.58, quality === 'high' ? 9 : 6), trunk)
       stem.position.y = height * 0.29
-      const leaves = addMesh(group, 'tree-crown', new THREE.IcosahedronGeometry(0.5, 2), crown)
+      const leaves = addMesh(group, 'tree-crown', new THREE.IcosahedronGeometry(0.5, quality === 'high' ? 2 : 1), crown)
       leaves.scale.set(width, height * 0.74, depth)
       leaves.position.y = height * 0.63
       break
@@ -189,6 +269,26 @@ function buildCard(
   for (const x of [-width / 2, width / 2]) {
     addBox(group, 'standee-jamb', [rim, cardHeight, rim], [x, cardHeight / 2, 0], frame)
   }
+}
+
+function addFallbackMeshes(group: THREE.Group, prop: PropV2, size: Size, pack: ThreeThemePack, tracker: ResourceTracker,
+  quality: ThreeQuality, texture?: THREE.Texture, sideTexture?: THREE.Texture): void {
+  let templates = fallbackTemplates.get(tracker)
+  if (!templates) {
+    templates = new Map()
+    fallbackTemplates.set(tracker, templates)
+  }
+  const key = JSON.stringify([pack.id, prop.category, prop.volumeKind, prop.layer, prop.tint, size, prop.sizeMm.height,
+    quality, texture?.uuid, sideTexture?.uuid, prop.volumeKind === 'lamp' ? prop.glow?.color : null])
+  let template = templates.get(key)
+  if (!template) {
+    template = new THREE.Group()
+    if (prop.volumeKind && prop.volumeKind !== 'flat') buildVolume(template, prop, size, pack, tracker, quality, texture, sideTexture)
+    else buildCard(template, prop, size, pack, tracker, texture)
+    tracker.trackObject(template)
+    templates.set(key, template)
+  }
+  for (const mesh of template.children) group.add(mesh.clone())
 }
 
 function glbSizeM(sizeMm: PropV2['sizeMm']): Size {
@@ -277,8 +377,75 @@ async function loadEmbeddedGlb(url: string, sizeMm: PropV2['sizeMm'], tracker: R
   return undefined
 }
 
+function cloneResource<T extends { clone(): T }>(source: T, copies: WeakMap<T, T>): T {
+  const existing = copies.get(source)
+  if (existing) return existing
+  const copy = source.clone()
+  copies.set(source, copy)
+  return copy
+}
+
+function cloneBuiltinHeroScene(scene: THREE.Group, tracker: ResourceTracker): THREE.Object3D {
+  let resources = builtinHeroResources.get(tracker)
+  if (!resources) {
+    resources = { geometries: new WeakMap(), materials: new WeakMap(), textures: new WeakMap() }
+    builtinHeroResources.set(tracker, resources)
+  }
+  const { geometries, materials, textures } = resources
+  const copyMaterial = (source: THREE.Material) => {
+    const existing = materials.get(source)
+    if (existing) return existing
+    const copy = source.clone()
+    for (const [key, texture] of Object.entries(source)) {
+      if (!(texture instanceof THREE.Texture)) continue
+      // The view owns the texture copy. Its decoded image still belongs to the cached scene.
+      tracker.trackSharedTexture(texture)
+      Reflect.set(copy, key, cloneResource(texture, textures))
+    }
+    materials.set(source, copy)
+    return copy
+  }
+  const model = scene.getObjectByProperty('type', 'SkinnedMesh') ? cloneSkinnedScene(scene) : scene.clone(true)
+  // Share draw resources among instances in this view so other views can dispose independently.
+  model.traverse(node => {
+    if (node instanceof THREE.Light) node.layers.disableAll()
+    if (node instanceof THREE.Mesh || node instanceof THREE.Line || node instanceof THREE.Points) {
+      node.geometry = cloneResource(node.geometry, geometries)
+      node.material = Array.isArray(node.material) ? node.material.map(copyMaterial) : copyMaterial(node.material)
+    }
+  })
+  return model
+}
+
+function mountBuiltinHeroModel(group: PropNode3D, prop: PropV2, packId: string, tracker: ResourceTracker): void {
+  const manifestRequest = getBuiltinHeroManifest()
+  if (!manifestRequest) return
+  void manifestRequest.then(async manifest => {
+    if (!manifest || tracker.isDisposed() || builtinHeroManifest !== manifestRequest) return
+    const url = resolveBuiltinHeroModelUrl(prop.category, packId, manifest)
+    if (!url) return
+    const scene = await loadBuiltinHeroScene(url)
+    if (!scene || tracker.isDisposed() || builtinHeroManifest !== manifestRequest) return
+    const model = tracker.trackObject(normalizeLoadedGlbScene(cloneBuiltinHeroScene(scene, tracker), prop.sizeMm))
+    const fallbacks = group.children.filter(child => !(child instanceof THREE.Light))
+    group.add(model)
+    for (const fallback of fallbacks) {
+      const lights: THREE.Light[] = []
+      fallback.traverse(node => { if (node instanceof THREE.Light) lights.push(node) })
+      // The mounted light pool holds references to the original point lights.
+      for (const light of lights) group.attach(light)
+      fallback.removeFromParent()
+    }
+    group.userData.animators = []
+    group.userData.entity.tier = 'A'
+  }).catch(() => {
+    // Keep the procedural geometry if the model cannot be installed.
+  })
+}
+
 export function buildPropNode(
   prop: PropV2, view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
+  addLight: (group: THREE.Object3D, light: BuiltPropLight) => void = attachLight,
 ): PropNode3D {
   const modelAsset = prop.modelAssetId ? view.assets[prop.modelAssetId] : undefined
   const modelUrl = modelAsset?.mimeType === 'model/gltf-binary' ? embeddedAssetUrl(modelAsset) : undefined
@@ -302,13 +469,12 @@ export function buildPropNode(
   group.position.set(prop.positionMm.x / 1000, prop.elevationMm / 1000, prop.positionMm.y / 1000)
   group.rotation.y = -THREE.MathUtils.degToRad(prop.rotationDeg)
   group.scale.setScalar(scale)
+  if (quality === 'balanced' && (prop.isDecoration || prop.layer === 'ground')) {
+    group.addEventListener('childadded', ({ child }) => child.traverse(node => { node.castShadow = false }))
+  }
   const addFallback = (topTexture: THREE.Texture | undefined) => {
-    if (fallbackTier === 'B') {
-      const sideTexture = prop.sideTextureAssetId ? embeddedTexture(view.assets[prop.sideTextureAssetId], tracker) : undefined
-      buildVolume(group, prop, [width, height, depth], pack, tracker, quality, topTexture, sideTexture)
-    } else {
-      buildCard(group, prop, [width, height, depth], pack, tracker, topTexture)
-    }
+    const sideTexture = fallbackTier === 'B' && prop.sideTextureAssetId ? embeddedTexture(view.assets[prop.sideTextureAssetId], tracker) : undefined
+    addFallbackMeshes(group, prop, [width, height, depth], pack, tracker, quality, topTexture, sideTexture)
     group.userData.entity.tier = fallbackTier
   }
   let emitsLight = false
@@ -337,15 +503,18 @@ export function buildPropNode(
     })
     group.add(tracker.trackObject(built.object, true))
     for (const light of built.lights ?? []) {
-      attachLight(group, light)
+      addLight(group, light)
       emitsLight ||= light.intensity > 0
     }
   } else {
     addFallback(texture)
   }
   if (prop.glow && !emitsLight) {
-    attachLight(group, { x: 0, y: Math.max(0.1 / scale, height * 0.75), z: 0, color: prop.glow.color,
+    addLight(group, { x: 0, y: Math.max(0.1 / scale, height * 0.75), z: 0, color: prop.glow.color,
       distance: Math.max(0.1, prop.glow.radiusMm / 1000), intensity: prop.glow.intensity, flicker: prop.glow.flicker })
+  }
+  if (!prop.modelAssetId && !prop.textureAssetId && !tracker.isDisposed()) {
+    mountBuiltinHeroModel(group, prop, view.packId, tracker)
   }
   return tracker.trackObject(group)
 }

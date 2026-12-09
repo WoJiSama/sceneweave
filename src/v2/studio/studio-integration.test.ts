@@ -15,7 +15,9 @@ import { createFantasyMedievalPack } from '../packs/fantasy-medieval/index.js'
 import { exportProjectArchiveV2, importProjectArchiveV2 } from '../storage/project-archive.js'
 
 import { createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportAssetLibraryZip, importAssetLibraryZip } from '../storage/asset-library.js'
+import { createTemplateLibraryStorage, exportTemplateLibraryZip, extractGroupTemplate, importTemplateLibraryZip, stampTemplateOntoStore } from '../storage/template-library.js'
 import { loadShowcase } from './StudioApp.js'
+import { getStackedFloorViews } from './StudioWorkspace.js'
 
 function rect(left: number, top: number, right: number, bottom: number): PointMm[] {
   return [{ x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom }]
@@ -127,6 +129,59 @@ describe('Studio authoring journey', () => {
     }
   })
 
+  it('undoes stair and ramp edits and filters both sides of the active floor for stacked 3D', () => {
+    const store = new WorldStore(createBlankWorld({ theme: 'indoor' }))
+    const singleFloor = store.getSnapshot()
+    const lower = singleFloor.floors[0]
+    expect(getStackedFloorViews(singleFloor, 'player', lower, true)).toEqual([])
+    const middleId = required(store.addFloor({ name: '2F' }))
+    const upperId = required(store.addFloor({ name: '3F' }))
+    const note = required(store.addNote({ floorId: lower.id, positionMm: { x: 1200, y: 900 },
+      kind: 'note', text: 'Hidden under the landing', visibility: 'gm' }))
+    const before = store.getSnapshot()
+    const common = { centerlineMm: [{ x: 1000, y: 1500 }, { x: 4200, y: 1500 }],
+      widthMm: 1600, railing: true, material: 'stone-floor' as const, visibility: 'public' as const }
+    const stairs = { ...common, floorId: lower.id, kind: 'stairs' as const, elevationMm: 0, fromElevationMm: 0, toElevationMm: 1200, stepCount: 7 }
+    const ramp = { ...common, floorId: upperId, kind: 'ramp' as const, elevationMm: 6000, fromElevationMm: 6000, toElevationMm: 5200 }
+    const stairsId = required(store.addPath(stairs))
+    const stairsOnly = store.getSnapshot()
+    const rampId = required(store.addPath(ramp))
+    const created = store.getSnapshot()
+    expect(created.paths).toEqual([{ ...stairs, id: stairsId }, { ...ramp, id: rampId }])
+
+    const stairEdit = { elevationMm: -100, fromElevationMm: -100, toElevationMm: 1500,
+      stepCount: 9, railing: false, widthMm: 2125, material: 'wood-floor' as const }
+    const rampEdit = { toElevationMm: 4500, railing: false, widthMm: 1850, visibility: 'gm' as const }
+    expect(store.updatePath(stairsId, stairEdit)).toBe(true)
+    const stairsEdited = store.getSnapshot()
+    expect(store.updatePath(rampId, rampEdit)).toBe(true)
+    const edited = store.getSnapshot()
+    expect(edited.paths).toEqual([{ ...stairs, ...stairEdit, id: stairsId }, { ...ramp, ...rampEdit, id: rampId }])
+    for (const snapshot of [stairsEdited, created, stairsOnly, before]) {
+      expect(store.undo()).toBe(true)
+      expect(store.getSnapshot()).toEqual(snapshot)
+    }
+    for (const snapshot of [stairsOnly, created, stairsEdited, edited]) {
+      expect(store.redo()).toBe(true)
+      expect(store.getSnapshot()).toEqual(snapshot)
+    }
+
+    const doc = { ...edited, floors: edited.floors.toReversed() }
+    const middle = required(doc.floors.find(floor => floor.id === middleId))
+    expect(getStackedFloorViews(doc, 'gm', middle, false)).toEqual([])
+    const gm = getStackedFloorViews(doc, 'gm', middle, true)
+    expect(gm).toMatchObject([
+      { relative: 'below', view: { floor: { id: lower.id }, paths: [{ id: stairsId }], notes: [{ id: note }] } },
+      { relative: 'above', view: { floor: { id: upperId }, paths: [{ id: rampId }] } },
+    ])
+    const player = getStackedFloorViews(doc, 'player', middle, true)
+    expect(player).toMatchObject([
+      { relative: 'below', view: { audience: 'player', floor: { id: lower.id }, paths: [{ id: stairsId }], notes: [] } },
+      { relative: 'above', view: { audience: 'player', floor: { id: upperId }, paths: [], notes: [] } },
+    ])
+    for (const secret of [rampId, note, 'Hidden under the landing']) expect(JSON.stringify(player)).not.toContain(JSON.stringify(secret))
+  })
+
   it('switches the active pack in place with undo and round-trips the selected theme', () => {
     const fantasy = createFantasyMedievalPack()
     const industrial = createCyberpunkIndustrialPack()
@@ -154,6 +209,38 @@ describe('Studio authoring journey', () => {
 })
 
 describe('Studio native projects and reusable assets', () => {
+  it('keeps GM layer visibility and player sightlines independent across a rotated group template backup', async () => {
+    const source = new WorldStore(createBlankWorld())
+    const floorId = source.getSnapshot().floors[0].id
+    const upperId = required(source.addFloor({ name: '2F' }))
+    const layerId = required(source.addLayer('家具层'))
+    const positionMm = { x: 1000, y: 2000 }
+    const prop = required(source.addProp({ name: '长桌', category: 'trestle-table', layer: 'object', layerId, floorId, positionMm,
+      sizeMm: { width: 1000, depth: 600, height: 700 }, elevationMm: 0, rotationDeg: 0, visibility: 'public' }))
+    expect(source.setPropSightlines(prop, [[{ x: -500, y: 0 }, { x: 500, y: 0 }]])).toBe(true)
+    const note = required(source.addNote({ floorId, layerId, positionMm, kind: 'note', text: '桌下的机关', visibility: 'gm' }))
+    expect(source.updateLayer(layerId, { visible: false, locked: true })).toBe(true)
+    const doc = source.getSnapshot()
+    const upper = required(doc.floors.find(floor => floor.id === upperId))
+    expect(getStackedFloorViews(doc, 'gm', upper, true)[0].view).toMatchObject({ props: [], notes: [] })
+    expect(getStackedFloorViews(doc, 'player', upper, true)[0].view).toMatchObject({ props: [{ id: prop }], notes: [] })
+
+    const library = createTemplateLibraryStorage()
+    const refs = [{ kind: 'prop', id: prop }, { kind: 'note', id: note }] as const
+    const item = await library.saveTemplate(extractGroupTemplate(doc, floorId, refs, '餐桌'))
+    const [restored] = importTemplateLibraryZip(exportTemplateLibraryZip([item]))
+    const target = new WorldStore(createBlankWorld({ theme: 'indoor' }))
+    const before = target.getSnapshot()
+    expect(stampTemplateOntoStore(target, restored, before.floors[0].id, { x: 3000, y: 4000 }, 1).ok).toBe(true)
+    expect(target.getSnapshot().props[0]).not.toHaveProperty('layerId')
+    expect(target.getSnapshot().notes[0].text).toBe('桌下的机关')
+    const player = filterWorldForAudience(target.getSnapshot(), 'player')
+    expect(player.notes).toEqual([])
+    expect(buildUvttDocument(player).objects_line_of_sight).toEqual([[{ x: 3, y: 3.5 }, { x: 3, y: 4.5 }]])
+    expect(target.undo()).toBe(true)
+    expect(target.getSnapshot()).toBe(before)
+  })
+
   it.each(['fantasy', 'wilderness', 'ruins'] as const)('opens the native %s showcase', async key => {
     const fetchArchive = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
       expect(url).toBe(`${import.meta.env.BASE_URL}assets/home-scenes/projects/${key}.sceneweave2.zip`)

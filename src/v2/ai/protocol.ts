@@ -3,8 +3,11 @@ import { assertSafeJsonKeys, environmentSchema, parseWorldBlueprint, propSchema 
 import type { MaterialCategory, WallStyleKind } from '../core/world.js'
 
 const id = z.string().min(1)
-const mm = z.int()
-const point = propSchema.shape.positionMm.strict()
+const roundMm = (value: number) => Math.round(value) + 0
+const roundedMm = z.number().transform(roundMm).pipe(z.int())
+const positiveMm = roundedMm.pipe(z.number().positive())
+const nonnegativeMm = roundedMm.pipe(z.number().nonnegative())
+const point = propSchema.shape.positionMm.strict().extend({ x: roundedMm, y: roundedMm })
 const polygonMm = z.array(point).min(3)
 const visibility = propSchema.shape.visibility.optional()
 export const aiMaterialSchema = z.enum([
@@ -21,27 +24,52 @@ export const aiOperationSchema = z.discriminatedUnion('type', [
     floorMaterial: aiMaterialSchema.optional(), wallStyle: aiWallStyleSchema.optional(), visibility }),
   z.strictObject({ type: z.literal('deleteRoom'), roomId: id }),
   z.strictObject({ type: z.literal('addWall'), startMm: point, endMm: point, style: aiWallStyleSchema.optional(),
-    thicknessMm: mm.positive().optional(), heightMm: mm.positive().optional() }),
-  z.strictObject({ type: z.literal('addOpening'), wallId: id, kind: z.enum(['door', 'window']), centerOffsetMm: mm.nonnegative(),
-    widthMm: mm.positive().optional(), secret: z.boolean().optional(), state: z.enum(['open', 'closed']).optional(), locked: z.boolean().optional() }),
+    thicknessMm: positiveMm.optional(), heightMm: positiveMm.optional() }),
+  z.strictObject({ type: z.literal('addOpening'), wallId: id, kind: z.enum(['door', 'window']), centerOffsetMm: roundedMm,
+    widthMm: positiveMm.optional(), secret: z.boolean().optional(), state: z.enum(['open', 'closed']).optional(), locked: z.boolean().optional() }),
   z.strictObject({ type: z.literal('addTerrainArea'), kind: z.enum(['ground', 'water']), polygonMm, material: aiMaterialSchema,
-    elevationMm: mm.optional(), priority: mm.optional(), visibility }),
+    elevationMm: roundedMm.optional(), priority: z.int().optional(), visibility }),
   z.strictObject({ type: z.literal('addPath'), kind: z.enum(['road', 'bridge']), centerlineMm: z.array(point).min(2),
-    widthMm: mm.positive(), material: aiMaterialSchema, elevationMm: mm.optional(), visibility }),
+    widthMm: positiveMm, material: aiMaterialSchema, elevationMm: roundedMm.optional(), visibility }),
   z.strictObject({ type: z.literal('addProp'), name: z.string(), category: propSchema.shape.category, positionMm: point,
-    sizeMm: propSchema.shape.sizeMm.strict().optional(), rotationDeg: z.number().optional(), elevationMm: mm.optional(),
+    sizeMm: propSchema.shape.sizeMm.strict().extend({ width: positiveMm, depth: positiveMm, height: nonnegativeMm }).optional(),
+    rotationDeg: z.number().optional(), elevationMm: roundedMm.optional(),
     layer: propSchema.shape.layer.optional(), visibility, tint: propSchema.shape.tint,
-    glow: propSchema.shape.glow.unwrap().unwrap().strict().nullish() }),
+    glow: propSchema.shape.glow.unwrap().unwrap().strict().extend({ radiusMm: nonnegativeMm }).nullish() }),
   z.strictObject({ type: z.literal('moveProp'), propId: id, positionMm: point, rotationDeg: z.number().optional() }),
   z.strictObject({ type: z.literal('deleteProp'), propId: id }),
-  z.strictObject({ type: z.literal('addLight'), positionMm: point, color: z.string(), radiusMm: mm.nonnegative(),
-    intensity: z.number().nonnegative(), elevationMm: mm.optional(), visibility }),
+  z.strictObject({ type: z.literal('addLight'), positionMm: point, color: z.string(), radiusMm: nonnegativeMm,
+    intensity: z.number().nonnegative(), elevationMm: roundedMm.optional(), visibility }),
   z.strictObject({ type: z.literal('addPrivacyMask'), polygonMm, preservePublicRooms: z.boolean().optional() }),
   z.strictObject({ type: z.literal('addNote'), positionMm: point, text: z.string(), title: z.string().optional(),
     kind: z.enum(['note', 'clue', 'label']).optional(), visibility }),
   z.strictObject({ type: z.literal('clearFloor') }),
 ])
 export type AiOperationV2 = z.infer<typeof aiOperationSchema>
+
+function roundBlueprintMm(world: unknown, preserveOpeningOffsets = false): unknown {
+  function visit(value: unknown, measurement = false): unknown {
+    if (measurement && typeof value === 'number' && Number.isFinite(value)) return roundMm(value)
+    if (Array.isArray(value)) return value.map(item => visit(item, measurement))
+    if (value === null || typeof value !== 'object') return value
+    return Object.fromEntries(Object.entries(value).map(([key, child]) => {
+      if (key === 'extras' || key === 'assets' || (preserveOpeningOffsets && key === 'centerOffsetMm')) return [key, child]
+      return [key, visit(child, measurement || key.endsWith('Mm'))]
+    }))
+  }
+  return visit(world)
+}
+
+function parseRoundedBlueprint(world: unknown) {
+  try {
+    return parseWorldBlueprint(roundBlueprintMm(world))
+  } catch (error) {
+    if (!(error instanceof z.ZodError) || !error.issues.every(issue =>
+      issue.code === 'custom' && issue.path[0] === 'walls' && issue.path.at(-1) === 'centerOffsetMm')) throw error
+    // An exact-fit opening in an existing blueprint can need a fractional center.
+    return parseWorldBlueprint(roundBlueprintMm(world, true))
+  }
+}
 
 // The input schema is also the schema advertised to MCP clients.
 export const aiPlanInputSchema = z.discriminatedUnion('mode', [
@@ -56,7 +84,7 @@ export const aiPlanSchema = z.preprocess((input, ctx) => {
   return input
 }, aiPlanInputSchema).transform((plan, ctx) => {
   if (plan.mode === 'patch') return plan
-  try { return { ...plan, world: parseWorldBlueprint(plan.world) } } catch (error) {
+  try { return { ...plan, world: parseRoundedBlueprint(plan.world) } } catch (error) {
     ctx.addIssue({ code: 'custom', message: error instanceof Error ? error.message : 'Invalid world blueprint' })
     return z.NEVER
   }

@@ -4,6 +4,7 @@ import development from '../playwright.config'
 
 const externalUrl = process.env.SCENEWEAVE_TEST_BASE_URL
 const baseURL = externalUrl ?? 'http://127.0.0.1:4173/sceneweave/'
+const crossBrowser = process.env.SCENEWEAVE_CROSS_BROWSER === '1'
 
 export default defineConfig({
   ...development,
@@ -11,6 +12,13 @@ export default defineConfig({
   workers: Number(process.env.SCENEWEAVE_E2E_WORKERS) || 1,
   outputDir: '../work/production-test-results',
   use: { ...development.use, baseURL },
+  projects: crossBrowser
+    ? [
+        ...(development.projects ?? []),
+        { name: 'firefox', use: { browserName: 'firefox' } },
+        { name: 'webkit', use: { browserName: 'webkit' } },
+      ]
+    : development.projects,
   webServer: externalUrl
     ? undefined
     : {

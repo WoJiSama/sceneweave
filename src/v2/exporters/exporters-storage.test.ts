@@ -200,7 +200,7 @@ describe('v2 audience-filtered exporters', () => {
     const view = filterWorldForAudience(doc, 'player')
     const result = buildUvttDocument(view, { imagePngBase64: pngBase64 })
     expect(result).toMatchObject({ format: 0.3, resolution: { map_origin: { x: 0, y: 0 }, map_size: { x: 8, y: 6 }, pixels_per_grid: 140 },
-      objects_line_of_sight: [], environment: { baked_lighting: true, ambient_light: 'a089b4ff' }, image: pngBase64 })
+      objects_line_of_sight: [], environment: { baked_lighting: true, ambient_light: 'ffa089b4' }, image: pngBase64 })
     expect(result.line_of_sight).toEqual([
       [{ x: 0, y: 4 }, { x: 4, y: 4 }],
       [{ x: 0, y: 0 }, { x: 1, y: 0 }], [{ x: 2, y: 0 }, { x: 4, y: 0 }],
@@ -208,8 +208,8 @@ describe('v2 audience-filtered exporters', () => {
     expect(result.portals).toEqual([{ position: { x: 1.5, y: 0 }, bounds: [{ x: 1, y: 0 }, { x: 2, y: 0 }],
       rotation: 0, closed: true, freestanding: false }])
     expect(result.lights).toEqual([
-      { position: { x: 1, y: 2 }, range: 1.5, color: '65432180', intensity: 0.5, shadows: true },
-      { position: { x: 2, y: 2 }, range: 2, color: 'ffccaaff', intensity: 0.8, shadows: true },
+      { position: { x: 1, y: 2 }, range: 1.5, color: '80654321', intensity: 0.5, shadows: true },
+      { position: { x: 2, y: 2 }, range: 2, color: 'ffffccaa', intensity: 0.8, shadows: true },
     ])
     expect(buildUvttDocument(filterWorldForAudience(doc, 'gm')).portals).toHaveLength(2)
     doc.walls[0].openings[0].revealed = true
@@ -218,6 +218,45 @@ describe('v2 audience-filtered exporters', () => {
     expect(revealed.line_of_sight.slice(0, 2)).toEqual([
       [{ x: 0, y: 4 }, { x: 1.5, y: 4 }], [{ x: 2.5, y: 4 }, { x: 4, y: 4 }],
     ])
+  })
+
+  it.each([
+    ['#fca', 'ffffccaa', 'ffccaaff'],
+    ['#ffb35c', 'ffffb35c', 'ffb35cff'],
+    [' #1A28 ', '8811aa22', '11aa2288'],
+    ['#65432180', '80654321', '65432180'],
+    ['invalid', 'ffffffff', 'ffffffff'],
+  ])('encodes %s in default ARGB and explicit RGBA modes', (color, argb, rgba) => {
+    const view = filterWorldForAudience(sampleWorld(), 'player')
+    view.lights[0].color = color
+    expect(buildUvttDocument(view).lights[0].color).toBe(argb)
+    const explicit = buildUvttDocument(view, { colorFormat: 'rgba' })
+    expect(explicit.lights[0].color).toBe(rgba)
+    expect(explicit.environment.ambient_light).toBe('a089b4ff')
+  })
+
+  it('exports rotated public object sightlines in grid coordinates, including props on hidden GM layers', () => {
+    const doc = sampleWorld()
+    const [lantern, vaultProp] = doc.props
+    doc.layers = [{ id: 'prep', name: 'Encounter setup', visible: false, locked: true, order: 0 }]
+    lantern.layerId = 'prep'
+    lantern.sightlineSegmentsMm = [[{ x: -80, y: 40 }, { x: 120, y: -80 }], [{ x: 0, y: 0 }, { x: 0, y: 80 }]]
+    const privateLines: [PointMm, PointMm][] = [[{ x: -175, y: 30 }, { x: 55, y: -90 }]]
+    vaultProp.sightlineSegmentsMm = privateLines
+    doc.props.push({ ...lantern, id: 'gm-only', positionMm: { x: 1000, y: 4000 }, visibility: 'gm', sightlineSegmentsMm: privateLines },
+      { ...lantern, id: 'masked', roomId: undefined, positionMm: { x: 4300, y: 4200 }, sightlineSegmentsMm: privateLines })
+    doc.privacyMasks.push({ id: 'cover', floorId, preservePublicRooms: false,
+      polygonMm: [{ x: 4200, y: 4100 }, { x: 4400, y: 4100 }, { x: 4400, y: 4300 }, { x: 4200, y: 4300 }] })
+    const reopened = importProjectArchiveV2(exportProjectArchiveV2(doc))
+    expect(reopened.layers).toEqual(doc.layers)
+    expect(reopened.props[0]).toMatchObject({ layerId: 'prep', sightlineSegmentsMm: lantern.sightlineSegmentsMm })
+    const player = filterWorldForAudience(reopened, 'player')
+    const uvtt = buildUvttDocument(player, { gridSizeMm: 500 })
+    expect(uvtt.objects_line_of_sight).toEqual([
+      [{ x: 3.9, y: 3.8 }, { x: 4.2, y: 4.3 }], [{ x: 4, y: 4 }, { x: 3.8, y: 4 }],
+    ])
+    expect(buildUvttDocument(filterWorldForAudience(reopened, 'gm')).objects_line_of_sight).toHaveLength(5)
+    expect(buildUvttDocument({ ...player, props: [] }, { gridSizeMm: 500 }).line_of_sight).toEqual(uvtt.line_of_sight)
   })
 
   it('merges overlapping openings on a diagonal wall and emits no LOS for non-blocking walls', () => {

@@ -161,9 +161,19 @@ export interface BuildingV2 {
   visibility: Visibility
 }
 
+/** GM workspace grouping and editing controls. Player privacy is resolved independently. */
+export interface UserLayerV2 {
+  id: Id
+  name: string
+  order: number
+  visible: boolean
+  locked: boolean
+}
+
 export interface RoomV2 {
   id: Id
   floorId: Id
+  layerId?: Id
   buildingId?: Id
   name: string
   purpose: string
@@ -193,6 +203,7 @@ export interface OpeningV2 {
 export interface WallV2 {
   id: Id
   floorId: Id
+  layerId?: Id
   buildingId?: Id
   startMm: PointMm
   endMm: PointMm
@@ -210,6 +221,7 @@ export interface WallV2 {
 export interface TerrainAreaV2 {
   id: Id
   floorId: Id
+  layerId?: Id
   kind: 'ground' | 'water'
   polygonMm: PointMm[]
   elevationMm: number
@@ -222,12 +234,90 @@ export interface TerrainAreaV2 {
 export interface PathV2 {
   id: Id
   floorId: Id
-  kind: 'road' | 'bridge'
+  layerId?: Id
+  kind: 'road' | 'bridge' | 'stairs' | 'ramp'
   centerlineMm: PointMm[]
   widthMm: number
   elevationMm: number
+  /** Stairs and ramps default to elevationMm at the start and elevationMm + 1200 at the end. */
+  fromElevationMm?: number
+  toElevationMm?: number
+  /** Explicit tread count. A solid flight otherwise uses one riser per roughly 180 mm of rise. */
+  stepCount?: number
+  /** Optional side railings on stairs, ramps and bridges. */
+  railing?: boolean
   material: MaterialCategory
   visibility: Visibility
+}
+
+/** A cross section of a path deck. Distances are measured along the original polyline. */
+export interface PathSectionMm {
+  center: PointMm
+  left: PointMm
+  right: PointMm
+  distanceMm: number
+}
+
+function deckSection(center: PointMm, distanceMm: number, nx: number, ny: number): PathSectionMm {
+  return { center, distanceMm, left: { x: center.x + nx, y: center.y + ny }, right: { x: center.x - nx, y: center.y - ny } }
+}
+
+/** Drawing and picking share unrounded cross sections. Every division retains the bends it crosses. */
+export function measurePathDeckMm(path: PathV2) {
+  const points = path.centerlineMm.filter((point, i, all) => !i || point.x !== all[i - 1].x || point.y !== all[i - 1].y)
+  if (points.length < 2 || path.widthMm <= 0) return
+  const half = path.widthMm / 2
+  const edges = points.slice(1).map((point, i) => {
+    const dx = point.x - points[i].x
+    const dy = point.y - points[i].y
+    const length = Math.hypot(dx, dy)
+    return { length, nx: -dy / length, ny: dx / length }
+  })
+  let lengthMm = 0
+  const corners = points.map((point, i) => {
+    const before = edges[Math.max(0, i - 1)]
+    const after = edges[Math.min(i, edges.length - 1)]
+    if (i) lengthMm += before.length
+    // Bisect the turn so both legs share one edge. Limit the miter at switchbacks.
+    const x = before.nx + after.nx
+    const y = before.ny + after.ny
+    const norm = Math.hypot(x, y)
+    if (norm < 1e-6) return deckSection(point, lengthMm, half * after.nx, half * after.ny)
+    const scale = half * Math.min(2 / norm, 2) / norm
+    return deckSection(point, lengthMm, x * scale, y * scale)
+  })
+  function split(divisions: number): PathSectionMm[][] {
+    const spans: PathSectionMm[][] = []
+    let edgeIndex = 0
+    let start = corners[0]
+    for (let i = 1; i <= divisions; i++) {
+      const endDistance = lengthMm * (i / divisions)
+      const span = [start]
+      while (corners[edgeIndex + 1].distanceMm < endDistance - 1e-7) span.push(corners[++edgeIndex])
+      const a = corners[edgeIndex]
+      const b = corners[edgeIndex + 1]
+      if (Math.abs(b.distanceMm - endDistance) < 1e-7) {
+        start = b
+        edgeIndex++
+      } else {
+        const edge = edges[edgeIndex]
+        const along = endDistance - a.distanceMm
+        const t = along / edge.length
+        const center = { x: a.center.x + (b.center.x - a.center.x) * t, y: a.center.y + (b.center.y - a.center.y) * t }
+        const corner = t < 0.5 ? a : b
+        const blend = Math.max(0, 1 - Math.min(along, edge.length - along) / Math.min(edge.length / 2, path.widthMm))
+        const nx = edge.nx * half
+        const ny = edge.ny * half
+        start = deckSection(center, endDistance, nx + (corner.left.x - corner.center.x - nx) * blend,
+          ny + (corner.left.y - corner.center.y - ny) * blend)
+      }
+      span.push(start)
+      spans.push(span)
+    }
+    return spans
+  }
+  return { lengthMm, corners, split, fromElevationMm: path.fromElevationMm ?? path.elevationMm,
+    toElevationMm: path.toElevationMm ?? path.elevationMm + 1200 }
 }
 
 export interface PropGlowV2 {
@@ -240,6 +330,7 @@ export interface PropGlowV2 {
 export interface PropV2 {
   id: Id
   floorId: Id
+  layerId?: Id
   name: string
   category: PropCategory
   /** Center position in world mm. */
@@ -250,6 +341,8 @@ export interface PropV2 {
   /** Physical footprint size in mm (width = local X, depth = local Y in 2D plan). */
   sizeMm: { width: number; depth: number; height: number }
   scale?: number
+  /** Sight blockers in integer millimetres relative to the prop centre, before scale and rotation. */
+  sightlineSegmentsMm?: [PointMm, PointMm][]
   layer: 'ground' | 'object' | 'canopy'
   visibility: Visibility
   roomId?: Id
@@ -267,6 +360,7 @@ export interface PropV2 {
 export interface LightV2 {
   id: Id
   floorId: Id
+  layerId?: Id
   positionMm: PointMm
   elevationMm: number
   color: string
@@ -288,6 +382,7 @@ export interface PrivacyMaskV2 {
 export interface NoteV2 {
   id: Id
   floorId: Id
+  layerId?: Id
   positionMm: PointMm
   title?: string
   text: string
@@ -312,6 +407,7 @@ export interface WorldDocumentV2 {
   packId: string
   environment: EnvironmentV2
   floors: FloorV2[]
+  layers?: UserLayerV2[]
   buildings: BuildingV2[]
   rooms: RoomV2[]
   walls: WallV2[]
@@ -346,6 +442,7 @@ export interface WorldViewV2 {
   environment: EnvironmentV2
   floor: FloorV2
   boundsMm: BoundsMm
+  layers?: UserLayerV2[]
   buildings: BuildingV2[]
   rooms: RoomV2[]
   walls: WallV2[]

@@ -2,7 +2,7 @@
 import { filterWorldForAudience } from '../core/audience.js'
 import { WorldStore } from '../core/commands.js'
 import { createBlankWorld } from '../core/starter-scenes.js'
-import { applyAiPlanToStore, parseAiPlanFromText, summarizeWorldForAiPrompt, requestAiMapPlan,
+import { aiPlanSchema, applyAiPlanToStore, parseAiPlanFromText, summarizeWorldForAiPrompt, requestAiMapPlan,
   AI_PROVIDER_PRESETS, type AiOperationV2, type AiPlanV2, type AiProviderKind } from './index.js'
 
 const { test, expect, vi } = import.meta.vitest!
@@ -19,18 +19,128 @@ test('parses raw plans and fenced JSON amid prose, preserving literal fences in 
   }
   expect(parseAiPlanFromText(JSON.stringify({ ...patch(), summary: '```' })).summary).toBe('```')
 })
-test('rejects unknown fields, noninteger coordinates, large batches, invalid worlds and unsafe keys', () => {
+test('rejects unknown fields, invalid enums, large batches, invalid worlds and unsafe keys', () => {
+  const world = createBlankWorld()
   const invalid = [
     { ...patch(), spare: true }, { ...patch(), operations: Array(129).fill({ type: 'clearFloor' }) },
     { ...patch(), operations: [{ type: 'setEnvironment', patch: { weather: 'rain', wind: 2 } }] },
-    { ...patch(), operations: [{ type: 'addPrivacyMask', polygonMm: [{ x: 1.5, y: 2 }, ...polygonMm] }] },
+    { ...patch(), operations: [{ type: 'addPrivacyMask', polygonMm: [{ x: 1.5, y: 2, z: 3 }, ...polygonMm] }] },
+    { ...patch(), operations: [{ type: 'addOpening', wallId: 'wall', kind: 'arch', centerOffsetMm: 200.1 }] },
+    { mode: 'replace', summary: '', world: { ...world, environment: { ...world.environment, timeOfDay: 'midnight' } } },
     { mode: 'replace', summary: '', world: { ...createBlankWorld(), floors: [] } },
   ]
   for (const plan of invalid) expect(() => parseAiPlanFromText(JSON.stringify(plan))).toThrow()
   for (const key of ['__proto__', 'prototype', 'constructor']) {
     const unsafe = raw.replace('"type":', `"extras":{"${key}":{}},"type":`)
     expect(() => parseAiPlanFromText(unsafe)).toThrow(/Unsafe JSON key/)
+    const world = { ...createBlankWorld(), extras: { [key]: {} } }
+    expect(() => parseAiPlanFromText(JSON.stringify({ mode: 'replace', summary: '', world }))).toThrow(/Unsafe JSON key/)
   }
+})
+
+test.each([NaN, Infinity, -Infinity, '2450.5', 'wide', true, {}, Number.MAX_VALUE])(
+  'rejects invalid millimetre input %j in patch and replace plans', value => {
+    const operation = { type: 'addProp', name: 'Crate', category: 'crate', positionMm: { x: value, y: 0 } }
+    expect(() => aiPlanSchema.parse({ ...patch(), operations: [operation] })).toThrow()
+    const world = createBlankWorld()
+    const floor = world.floors[0]
+    const floors = [{ ...floor, boundsMm: { ...floor.boundsMm, width: value } }]
+    expect(() => aiPlanSchema.parse({ mode: 'replace', summary: '', world: { ...world, floors } })).toThrow()
+  },
+)
+
+test('rounds patch coordinates and dimensions before applying a turn', () => {
+  const plan = parseAiPlanFromText(JSON.stringify(patch(
+    { type: 'addWall', startMm: { x: -0.4, y: 1200.0001 }, endMm: { x: 4800.4, y: 1200.0001 }, thicknessMm: 219.6, heightMm: 2450.5 },
+    { type: 'addOpening', wallId: '@wall:1', kind: 'door', centerOffsetMm: 1500.5, widthMm: 900.49 },
+    { type: 'addProp', name: 'Lantern', category: 'lantern', positionMm: { x: 2000.5, y: 1000.4 },
+      sizeMm: { width: 600.5, depth: 580.3, height: 0.4 }, rotationDeg: 22.75, elevationMm: 1200.0001,
+      glow: { color: '#ffb35c', radiusMm: 1250.5, intensity: 0.45 } },
+    { type: 'addLight', positionMm: { x: 550.49, y: 1100.5 }, color: '#ffb35c', radiusMm: 800.5, intensity: 0.5, elevationMm: 1250.5 },
+    { type: 'addPath', kind: 'road', material: 'path-gravel', centerlineMm: [origin, { x: 2500.5, y: 2000.4 }],
+      widthMm: 900.5, elevationMm: -250.6 },
+  )))
+  const store = newStore()
+  expect(applyAiPlanToStore(store, plan)).toMatchObject({ ok: true, appliedCount: 5, errors: [] })
+  const { walls: [wall], props: [prop], lights: [light], paths: [path] } = store.getSnapshot()
+  expect(wall).toMatchObject({ startMm: { x: 0, y: 1200 }, endMm: { x: 4800, y: 1200 }, thicknessMm: 220, heightMm: 2451,
+    openings: [{ centerOffsetMm: 1501, widthMm: 900 }] })
+  expect(Object.is(wall.startMm.x, 0)).toBe(true)
+  expect(prop).toMatchObject({ positionMm: { x: 2001, y: 1000 }, sizeMm: { width: 601, depth: 580, height: 0 },
+    rotationDeg: 22.75, elevationMm: 1200, glow: { radiusMm: 1251, intensity: 0.45 } })
+  expect(light).toMatchObject({ positionMm: { x: 550, y: 1101 }, radiusMm: 801, elevationMm: 1251, intensity: 0.5 })
+  expect(path).toMatchObject({ centerlineMm: [origin, { x: 2501, y: 2000 }], widthMm: 901, elevationMm: -251 })
+})
+
+test('rounds replace blueprint bounds and nested measurements before applying', () => {
+  const world = createBlankWorld({ name: 'Rounded blueprint' })
+  const floor = world.floors[0]
+  floor.boundsMm = { x: -0.4, y: -10.6, width: 24000.5, height: 18000.0001 }
+  floor.elevationMm = 1200.0001
+  world.terrainAreas[0].polygonMm[0] = { x: 1.5, y: 2.49 }
+  world.environment.sunAzimuthDeg = 135.25
+  world.extras = { positionMm: { x: 1.5, y: 2.49 } }
+  world.walls.push({ id: 'span', floorId: floor.id, startMm: { x: 0.2, y: 0.2 }, endMm: { x: 4800.1, y: 0.2 },
+    thicknessMm: 220.5, heightMm: 2700.1, elevationMm: 1200.0001, style: 'tavern-masonry',
+    roomIds: [], blocksSight: true, blocksMovement: true, openings: [{ id: 'entry', wallId: 'span', kind: 'door',
+      centerOffsetMm: 650.5, widthMm: 900.2, sillMm: 0.4, heightMm: 2000.5, state: 'closed', locked: false, secret: false, revealed: false }] })
+  world.props.push({ id: 'lantern', floorId: floor.id, name: 'Lantern', category: 'lantern', positionMm: { x: 2450.5, y: 2200.4 },
+    sizeMm: { width: 200.1, depth: 235.5, height: 440.49 }, rotationDeg: 15.25, elevationMm: 1200.0001,
+    layer: 'object', visibility: 'public', glow: { color: '#ffb35c', radiusMm: 501.5, intensity: 0.8 } })
+  const plan = parseAiPlanFromText(JSON.stringify({ mode: 'replace', summary: '', world }))
+  const store = newStore()
+  expect(applyAiPlanToStore(store, plan)).toMatchObject({ ok: true, appliedCount: 1, errors: [] })
+  const after = store.getSnapshot()
+  expect(after.floors[0]).toMatchObject({ elevationMm: 1200, boundsMm: { x: 0, y: -11, width: 24001, height: 18000 } })
+  expect(after.terrainAreas[0].polygonMm[0]).toEqual({ x: 2, y: 2 })
+  expect(after.walls[0]).toMatchObject({ startMm: origin, endMm: { x: 4800, y: 0 }, thicknessMm: 221,
+    heightMm: 2700, elevationMm: 1200, openings: [{ centerOffsetMm: 651, widthMm: 900, sillMm: 0, heightMm: 2001 }] })
+  expect(after.props[0]).toMatchObject({ positionMm: { x: 2451, y: 2200 }, sizeMm: { width: 200, depth: 236, height: 440 },
+    rotationDeg: 15.25, elevationMm: 1200, glow: { radiusMm: 502, intensity: 0.8 } })
+  expect(after.environment.sunAzimuthDeg).toBe(135.25)
+  expect(after.extras).toEqual(world.extras)
+})
+
+test('keeps a fractional center when replacement rounding would make an exact-fit opening invalid', () => {
+  const source = newStore()
+  const wallId = source.addWall({ floorId: source.getSnapshot().floors[0].id, startMm: origin, endMm: { x: 1501, y: 0 } })!
+  expect(source.addOpening(wallId, { kind: 'door', centerOffsetMm: 750, widthMm: 1401 })).toBeTruthy()
+  const world = structuredClone(source.getSnapshot())
+  world.walls[0].openings[0].widthMm = 1501
+  world.floors[0].elevationMm = 1200.0001
+  const store = newStore()
+  expect(applyAiPlanToStore(store, { mode: 'replace', summary: '', world }).ok).toBe(true)
+  expect(store.getSnapshot().walls[0].openings[0]).toMatchObject({ centerOffsetMm: 750.5, widthMm: 1501 })
+  expect(store.getSnapshot().floors[0].elevationMm).toBe(1200)
+})
+
+test('clamps AI openings to both wall ends and trims oversized widths', () => {
+  const store = newStore()
+  const plan = patch(
+    { type: 'addWall', startMm: origin, endMm: { x: 4800, y: 0 } },
+    { type: 'addOpening', wallId: '@wall:1', kind: 'door', centerOffsetMm: 200.1, widthMm: 900.1 },
+    { type: 'addOpening', wallId: '@wall:1', kind: 'window', centerOffsetMm: 5000.1, widthMm: 900 },
+    { type: 'addWall', startMm: { x: 0, y: 6000 }, endMm: { x: 1501, y: 6000 } },
+    { type: 'addOpening', wallId: '@wall:4', kind: 'door', centerOffsetMm: -200.1, widthMm: 2000 },
+  )
+  expect(applyAiPlanToStore(store, plan)).toMatchObject({ ok: true, appliedCount: 5, stats: { openingsAdded: 3 } })
+  const [long, short] = store.getSnapshot().walls
+  expect(long.openings).toMatchObject([{ centerOffsetMm: 500, widthMm: 900 }, { centerOffsetMm: 4300, widthMm: 900 }])
+  expect(short.openings).toMatchObject([{ centerOffsetMm: 750.5, widthMm: 1401 }])
+})
+
+test.each(['@wall:2', 'missing'])('aborts an opening turn for unusable wall %s', wallId => {
+  const store = newStore()
+  const before = store.getSnapshot()
+  const plan = patch(
+    { type: 'setName', name: 'Uncommitted' },
+    { type: 'addWall', startMm: origin, endMm: { x: 80, y: 0 } },
+    { type: 'addOpening', wallId, kind: 'door', centerOffsetMm: 20, widthMm: 900 },
+  )
+  const report = applyAiPlanToStore(store, plan)
+  expect(report).toMatchObject({ ok: false, appliedCount: 0, stats: { openingsAdded: 0 } })
+  expect(report.errors[0]).toContain('addOpening')
+  expect(store.getSnapshot()).toBe(before)
 })
 
 test('commits a complete turn once, attaches doors and hides a secret room and its contents', () => {

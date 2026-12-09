@@ -28,6 +28,17 @@ export default defineConfig({
   base: process.env.NODE_ENV === 'production' ? '/sceneweave/' : '/',
   plugins: [react()],
   optimizeDeps: { entries: ['index.html'] },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(id)) return 'vendor-react'
+          if (/\/node_modules\/(?:zod|dexie|fflate|polygon-clipping|earcut)\//.test(id)) return 'vendor-data'
+          if (id.includes('/node_modules/lucide-react/')) return 'vendor-icons'
+        },
+      },
+    },
+  },
   server: { watch: { ignored: ['**/work/**', '**/local-data/**', '**/test-results/**', '**/playwright-report/**'] } },
   test: { include: ['src/**/*.test.ts'], environment: 'node' },
 })

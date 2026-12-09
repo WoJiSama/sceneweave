@@ -3,7 +3,8 @@ import { addRoomWithSharedWalls, clampOpeningOnWall, wallLengthMm } from '../cor
 import type { AddRoomInput } from '../core/topology.js'
 import { parseWorldBlueprint } from '../core/validate.js'
 import type {
-  ArtStyle2D, MaterialCategory, PointMm, PropCategory, PropV2, RoomV2, TimeOfDay, WallV2, WeatherKind, WorldDocumentV2,
+  ArtStyle2D, MaterialCategory, PointMm, PropCategory, PropV2, RoofMaterialKind, RoofStyle, RoomV2, TimeOfDay, WallV2,
+  WeatherKind, WorldDocumentV2,
 } from '../core/world.js'
 import { createSeededRng } from './rng.js'
 import { generateInterior } from './interior-generator.js'
@@ -30,19 +31,148 @@ export const GENERATOR_PRESETS = [
   { archetype: 'wilderness', title: '林溪营地', subtitle: '穿过林地与浅溪，沿桥抵达营地', defaultName: '溪岸营地', defaultSecretRoom: false },
 ] as const
 
+interface ServiceRoomProfile {
+  purpose: string
+  props: readonly [GeneratedProp, GeneratedProp]
+}
+
+interface GeneratorProfile {
+  industrial: boolean
+  exterior: WallV2['style']
+  cabin: WallV2['style']
+  floor: MaterialCategory
+  roofs: readonly RoofStyle[]
+  shingles: readonly RoofMaterialKind[]
+  colors: readonly string[]
+  table: GeneratedProp
+  seat: GeneratedProp
+  rooms: readonly [string, string, string, string, string]
+  vault: {
+    name: string
+    cacheName: string
+    clueTitle: string
+    text: string
+    cacheCategory?: GeneratedProp
+    floor?: MaterialCategory
+  }
+  environment?: { timeOfDay: TimeOfDay; weather: WeatherKind }
+  interior?: {
+    ground: MaterialCategory
+    serviceRooms: readonly [ServiceRoomProfile, ServiceRoomProfile, ServiceRoomProfile, ServiceRoomProfile]
+  }
+  dungeon?: {
+    galleryName: string
+    galleryProp: GeneratedProp
+    wallStyle: WallV2['style']
+    floor: MaterialCategory
+    chambers: readonly { name: string; prop: GeneratedProp }[]
+    chamberLight: GeneratedProp
+  }
+  wilderness?: {
+    ground: MaterialCategory
+    road: MaterialCategory
+    shelterName: string
+    tentName: string
+    campLight: GeneratedProp
+    coastal?: boolean
+  }
+}
+
 const profiles = {
-  fantasy: {
+  'fantasy-medieval': {
     industrial: false, exterior: 'tavern-masonry', cabin: 'timber-cabin', floor: 'wood-floor',
     roofs: ['gable', 'hip'], shingles: ['terracotta', 'wood-shingle', 'slate'],
     colors: ['#ffb35c', '#ff8c3a'], table: 'trestle-table', seat: 'wooden-bench',
     rooms: ['主厅', '厨房', '客房', '储藏室', '随从房'],
+    vault: { name: '密藏室', cacheName: '封蜡宝箱', clueTitle: '封印的来历', text: '宝箱的蜡印与失踪信使的纹章相同。' },
   },
-  cyber: {
+  'cyberpunk-industrial': {
     industrial: true, exterior: 'plaster-timber', cabin: 'plaster-timber', floor: 'basalt-floor',
     roofs: ['flat'], shingles: ['stone', 'slate'], colors: ['#39e6ff', '#ff9b3d', '#ff4fd8'],
     table: 'watch-table', seat: 'stool', rooms: ['控制大厅', '机房', '休眠舱', '货仓', '值班室'],
+    vault: { name: '离线档案库', cacheName: '封存数据匣', clueTitle: '封印的来历', text: '数据匣保存着失踪运输队的最后坐标。' },
   },
-} as const
+  'cthulhu-investigation': {
+    industrial: false, exterior: 'tavern-masonry', cabin: 'plaster-timber', floor: 'wood-floor',
+    roofs: ['gable', 'hip'], shingles: ['slate'], colors: ['#e8b86d', '#7eb894', '#c9935b'],
+    table: 'watch-table', seat: 'wooden-bench', rooms: ['书房大厅', '密档室', '起居室', '地下储藏室', '玄关'],
+    environment: { timeOfDay: 'dusk', weather: 'fog' },
+    vault: {
+      name: '禁忌档案室', cacheName: '神秘卷宗箱', clueTitle: '明晚的借阅记录',
+      text: '卷宗的借阅记录写着调查员的名字，日期却是明晚。煤气灯泛绿时，墙里便传来翻页声。',
+    },
+    interior: { ground: 'ground-loam', serviceRooms: [
+      { purpose: 'archive', props: ['tool-rack', 'watch-table'] },
+      { purpose: 'living', props: ['trestle-table', 'wooden-bench'] },
+      { purpose: 'stores', props: ['crate', 'barrel'] },
+      { purpose: 'foyer', props: ['wooden-bench', 'tool-rack'] },
+    ] },
+    dungeon: {
+      galleryName: '地下接待厅与档案走廊', galleryProp: 'watch-table',
+      wallStyle: 'ruins-stone', floor: 'stone-floor', chamberLight: 'candle-cluster', chambers: [
+        { name: '抄录室', prop: 'watch-table' }, { name: '封存库', prop: 'crate' },
+        { name: '仪式间', prop: 'stone-altar' }, { name: '标本室', prop: 'tool-rack' },
+      ],
+    },
+    wilderness: {
+      ground: 'ground-loam', road: 'path-gravel', shelterName: '旧园丁小屋', tentName: '调查营帐', campLight: 'brazier',
+    },
+  },
+  'modern-urban': {
+    industrial: false, exterior: 'plaster-timber', cabin: 'plaster-timber', floor: 'basalt-floor',
+    roofs: ['flat'], shingles: ['stone', 'slate'], colors: ['#f4f7ff', '#ffdca8', '#78c5ff'],
+    table: 'watch-table', seat: 'stool', rooms: ['开放办公区', '茶水间', '会议室', '设备间', '接待处'],
+    environment: { timeOfDay: 'noon', weather: 'clear' },
+    vault: {
+      name: '机密资料室', cacheName: '加密文件柜', cacheCategory: 'tool-rack', clueTitle: '凌晨三点的门禁记录',
+      text: '一张已注销的工牌在凌晨三点刷开了机房。调出当时的监控，只能看到前一晚的录像。',
+    },
+    interior: { ground: 'ground-gravel', serviceRooms: [
+      { purpose: 'kitchen', props: ['counter-kitchen', 'stool'] },
+      { purpose: 'meeting', props: ['watch-table', 'wooden-bench'] },
+      { purpose: 'equipment', props: ['tool-rack', 'crate'] },
+      { purpose: 'reception', props: ['counter-kitchen', 'stool'] },
+    ] },
+    dungeon: {
+      galleryName: '门禁前厅与设备走廊', galleryProp: 'watch-table',
+      wallStyle: 'plaster-timber', floor: 'basalt-floor', chamberLight: 'lantern', chambers: [
+        { name: '监控室', prop: 'watch-table' }, { name: '配电室', prop: 'tool-rack' },
+        { name: '库房', prop: 'crate' }, { name: '值班室', prop: 'wooden-bench' },
+      ],
+    },
+    wilderness: {
+      ground: 'ground-gravel', road: 'path-cobble', shelterName: '河岸巡查站', tentName: '应急帐篷', campLight: 'lantern',
+    },
+  },
+  'ocean-archipelago': {
+    industrial: false, exterior: 'timber-cabin', cabin: 'timber-cabin', floor: 'wood-floor',
+    roofs: ['hip', 'gable'], shingles: ['wood-shingle', 'terracotta'], colors: ['#ffc96b', '#ff9b42', '#7be3d4'],
+    table: 'trestle-table', seat: 'wooden-bench', rooms: ['港务大厅', '补给库', '船长室', '观测室', '栈桥小屋'],
+    environment: { timeOfDay: 'dawn', weather: 'clear' },
+    vault: {
+      name: '海盗暗舱', cacheName: '防水铁箱', clueTitle: '无灯礁的潮汐表', floor: 'wood-floor',
+      text: '铁箱里的潮汐表圈出了无灯礁。退潮后，礁石上的三道凿痕会指向沉船的货舱。',
+    },
+    interior: { ground: 'ground-loam', serviceRooms: [
+      { purpose: 'stores', props: ['crate', 'barrel'] },
+      { purpose: 'quarters', props: ['watch-table', 'wooden-bench'] },
+      { purpose: 'lookout', props: ['watch-table', 'tool-rack'] },
+      { purpose: 'shelter', props: ['wooden-bench', 'crate'] },
+    ] },
+    dungeon: {
+      galleryName: '码头入口与下层舱道', galleryProp: 'watch-table',
+      wallStyle: 'timber-cabin', floor: 'wood-floor', chamberLight: 'lantern', chambers: [
+        { name: '湿货舱', prop: 'barrel' }, { name: '索具库', prop: 'tool-rack' },
+        { name: '走私货仓', prop: 'crate' }, { name: '海图室', prop: 'watch-table' },
+      ],
+    },
+    wilderness: {
+      ground: 'ground-loam', road: 'path-gravel', shelterName: '潮滩守望屋', tentName: '海滩营帐', campLight: 'campfire', coastal: true,
+    },
+  },
+} as const satisfies Record<string, GeneratorProfile>
+
+export type GeneratorPackId = keyof typeof profiles
 
 type Dimensions = readonly [width: number, depth: number, height: number]
 const dimensions = {
@@ -65,7 +195,7 @@ function rectangle(x: number, y: number, width: number, height: number): PointMm
 /** One private, mutable construction context per call. Only the parsed document reaches the caller. */
 class ScenePlan {
   readonly rng
-  readonly theme
+  readonly theme: GeneratorProfile
   readonly size
   readonly secret
   readonly floorId
@@ -79,16 +209,17 @@ class ScenePlan {
     this.size = options.size ?? 'medium'
     this.secret = options.includeSecretRoom ?? preset.defaultSecretRoom
     const packId = options.packId ?? 'fantasy-medieval'
-    this.theme = packId === 'cyberpunk-industrial' ? profiles.cyber : profiles.fantasy
+    this.theme = Object.hasOwn(profiles, packId) ? profiles[packId as GeneratorPackId] : profiles['fantasy-medieval']
     const theme = this.theme.industrial ? 'cyberpunk' : options.archetype === 'wilderness' ? 'outdoor' : 'indoor'
     this.doc = createBlankWorld({ theme, name: options.name ?? preset.defaultName })
     this.doc.packId = packId
     this.doc.id = `generated-${packId}-${options.archetype}-${this.size}-${seed >>> 0}`
     this.floorId = this.doc.floors[0].id
     const env = this.doc.environment
-    env.timeOfDay = options.timeOfDay ?? (options.archetype === 'dungeon' ? 'night' : env.timeOfDay)
+    const defaults = this.theme.environment
+    env.timeOfDay = options.timeOfDay ?? (options.archetype === 'dungeon' ? 'night' : defaults?.timeOfDay ?? env.timeOfDay)
     env.sunElevationDeg = { dawn: 12, noon: 50, dusk: 14, night: 5 }[env.timeOfDay]
-    env.weather = options.weather ?? env.weather
+    env.weather = options.weather ?? defaults?.weather ?? env.weather
     env.artStyle2D = options.artStyle2D ?? env.artStyle2D
   }
 
@@ -112,8 +243,9 @@ class ScenePlan {
   roof(chimney?: PointMm) {
     const building = this.doc.buildings[0]
     building.name = this.doc.name
-    building.roof = { style: this.rng.pick(this.theme.roofs), material: this.rng.pick(this.theme.shingles),
-      pitchDeg: this.theme.industrial ? 0 : 32, ridgeAxis: 'auto', overhangMm: 250,
+    const style = this.rng.pick(this.theme.roofs)
+    building.roof = { style, material: this.rng.pick(this.theme.shingles),
+      pitchDeg: style === 'flat' ? 0 : 32, ridgeAxis: 'auto', overhangMm: 250,
       ...(chimney ? { hasChimney: true, chimneyPositionMm: chimney } : {}) }
   }
 
@@ -155,12 +287,13 @@ class ScenePlan {
   }
 
   vault(x: number, y: number, width: number, depth: number) {
-    const room = this.room(x, y, width, depth, this.theme.industrial ? '离线档案库' : '密藏室', 'vault',
-      this.doc.buildings[0].wallStyle, 'stone-floor', true)
-    const cache = this.prop('crate', x + 1000, y + 1000, room, this.theme.industrial ? '封存数据匣' : '封蜡宝箱')
+    const vault = this.theme.vault
+    const room = this.room(x, y, width, depth, vault.name, 'vault',
+      this.doc.buildings[0].wallStyle, vault.floor ?? 'stone-floor', true)
+    const cache = this.prop(vault.cacheCategory ?? 'crate', x + 1000, y + 1000, room, vault.cacheName)
     this.illuminate(this.prop('lantern', x + width - 650, y + 650, room))
     this.doc.notes.push({ id: 'vault-clue', floorId: this.floorId, positionMm: cache.positionMm, visibility: 'gm',
-      kind: 'clue', title: '封印的来历', text: this.theme.industrial ? '数据匣保存着失踪运输队的最后坐标。' : '宝箱的蜡印与失踪信使的纹章相同。' })
+      kind: 'clue', title: vault.clueTitle, text: vault.text })
     this.doc.privacyMasks.push({ id: 'vault-mask', floorId: this.floorId, polygonMm: room.polygonMm, preservePublicRooms: true })
   }
 }

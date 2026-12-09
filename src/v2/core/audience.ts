@@ -25,6 +25,17 @@ export function pointInPolygonMm(pt: PointMm, poly: PointMm[]): boolean {
   return inside
 }
 
+export function pointInResolvedMask(mask: ResolvedMaskPolygonV2, point: PointMm): boolean {
+  const outer = mask.outerMm
+  const onEdge = () => outer.some((a, i) => {
+    const b = outer[(i + 1) % outer.length]
+    return (b.x - a.x) * (point.y - a.y) === (b.y - a.y) * (point.x - a.x)
+      && point.x >= Math.min(a.x, b.x) && point.x <= Math.max(a.x, b.x)
+      && point.y >= Math.min(a.y, b.y) && point.y <= Math.max(a.y, b.y)
+  })
+  return (pointInPolygonMm(point, outer) || onEdge()) && !mask.holesMm.some(hole => pointInPolygonMm(point, hole))
+}
+
 function polygon(points: PointMm[]): Polygon {
   return [points.map(({ x, y }) => [x, y])]
 }
@@ -122,12 +133,6 @@ export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience,
     return [visibleBuildingRef({ ...wall, roomIds, openings })]
   })
 
-  const props = doc.props.filter(visibleOccupant).map(prop => {
-    if (!player || prop.extras === undefined) return prop
-    const filtered = { ...prop }
-    delete filtered.extras
-    return filtered
-  })
   const lights = doc.lights.filter(visibleOccupant)
   const terrainAreas = doc.terrainAreas.filter(visibleOnFloor)
   const paths = doc.paths.filter(visibleOnFloor)
@@ -149,6 +154,16 @@ export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience,
   } else {
     privacyMasks = gmMasks(masks, publicRoomPolygons)
   }
+
+  const props = doc.props.filter(visibleOccupant).map(prop => {
+    if (!player) return prop
+    const maskedSightlines = prop.sightlineSegmentsMm !== undefined && privacyMasks.some(mask => pointInResolvedMask(mask, prop.positionMm))
+    if (prop.extras === undefined && !maskedSightlines) return prop
+    const filtered = { ...prop }
+    delete filtered.extras
+    if (maskedSightlines) delete filtered.sightlineSegmentsMm
+    return filtered
+  })
 
   const referencedAssets = new Set<Id | undefined>()
   if (player) {
@@ -183,7 +198,17 @@ export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience,
     ? floor.boundsMm
     : enclosingBounds(visiblePoints(), floor.boundsMm)
 
+  function audienceEntities<T extends { layerId?: Id }>(entities: T[]): T[] {
+    if (!player) return entities
+    return entities.map(entity => {
+      const visible = { ...entity }
+      delete visible.layerId
+      return visible
+    })
+  }
+
   return {
+    ...(!player && doc.layers ? { layers: doc.layers } : {}),
     sourceId: doc.id,
     name: doc.name,
     packId: doc.packId,
@@ -192,14 +217,14 @@ export function filterWorldForAudience(doc: WorldDocumentV2, audience: Audience,
     floor: visibleFloor,
     boundsMm,
     buildings,
-    rooms,
-    walls,
-    terrainAreas,
-    paths,
-    props,
-    lights,
+    rooms: audienceEntities(rooms),
+    walls: audienceEntities(walls),
+    terrainAreas: audienceEntities(terrainAreas),
+    paths: audienceEntities(paths),
+    props: audienceEntities(props),
+    lights: audienceEntities(lights),
     privacyMasks,
-    notes,
+    notes: audienceEntities(notes),
     assets,
   }
 }

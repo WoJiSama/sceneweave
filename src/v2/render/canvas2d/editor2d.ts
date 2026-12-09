@@ -1,12 +1,14 @@
 import polygonClipping from 'polygon-clipping'
 import type { Ring } from 'polygon-clipping'
 import { pointInPolygonMm } from '../../core/audience.js'
+import { isLayerLocked, propRotationAxes } from '../../core/commands.js'
 import type { BatchEntityRef } from '../../core/commands.js'
-import type { BoundsMm, Id, PointMm, PropV2, WallV2, WorldViewV2 } from '../../core/world.js'
-import { createTextureCache2D, maskedForPlayer, pointInPrivacyMask2D, propLayerOrder2D, renderWorldView2D } from './renderer2d.js'
+import { measurePathDeckMm } from '../../core/world.js'
+import type { BoundsMm, Id, PathV2, PointMm, PropV2, WallV2, WorldViewV2 } from '../../core/world.js'
+import { createTextureCache2D, maskedForPlayer, pointInPrivacyMask2D, propLayerOrder2D, renderWorldView2D, visibleLayerView2D } from './renderer2d.js'
 import type { PreviewOverlay2D, Render2DOptions, Viewport2D } from './renderer2d.js'
 
-export type EditorTool2D = 'select' | 'room' | 'wall' | 'door' | 'window' | 'terrain' | 'water' | 'road' | 'bridge' | 'prop' | 'light' | 'mask' | 'note'
+export type EditorTool2D = 'select' | 'room' | 'wall' | 'door' | 'window' | 'terrain' | 'water' | PathV2['kind'] | 'prop' | 'light' | 'mask' | 'note'
 
 export type HitResult2D = BatchEntityRef | { kind: 'opening'; id: Id; wallId: Id } | {
   kind: 'wall' | 'path' | 'room' | 'terrainArea' | 'privacyMask'
@@ -21,6 +23,27 @@ function unproject(pt: ScreenPoint, viewport: Viewport2D): PointMm {
     x: viewport.centerMm.x + (pt.x - viewport.widthPx / 2) * mmPerPixel,
     y: viewport.centerMm.y + (pt.y - viewport.heightPx / 2) * mmPerPixel,
   }
+}
+
+function pinchFrame(a: ScreenPoint, b: ScreenPoint) {
+  return { midPx: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, distPx: distance(a, b) }
+}
+
+type PinchFrame = ReturnType<typeof pinchFrame>
+
+function viewportFromPinch(start: Viewport2D, from: PinchFrame, to: PinchFrame, minZoom: number, maxZoom: number): Viewport2D {
+  const ratio = from.distPx > 0 && to.distPx > 0 ? to.distPx / from.distPx : 1
+  const zoomPxPerM = Math.min(maxZoom, Math.max(minZoom, start.zoomPxPerM * ratio))
+  const anchorMm = unproject(from.midPx, start)
+  return { ...start, zoomPxPerM, centerMm: {
+    x: anchorMm.x - (to.midPx.x - start.widthPx / 2) * 1000 / zoomPxPerM,
+    y: anchorMm.y - (to.midPx.y - start.heightPx / 2) * 1000 / zoomPxPerM,
+  } }
+}
+
+export function computePinchViewport(startViewport: Viewport2D, startA: ScreenPoint, startB: ScreenPoint,
+  nextA: ScreenPoint, nextB: ScreenPoint, minZoom: number, maxZoom: number): Viewport2D {
+  return viewportFromPinch(startViewport, pinchFrame(startA, startB), pinchFrame(nextA, nextB), minZoom, maxZoom)
 }
 
 function integerPoint(pt: PointMm): PointMm {
@@ -68,24 +91,46 @@ function projectToSegment(pt: PointMm, a: PointMm, b: PointMm) {
   return { along, across, offset, length, point: { x: a.x + offset * ux, y: a.y + offset * uy } }
 }
 
-function propAxes(rotationDeg: number) {
-  const radians = (rotationDeg % 360) * Math.PI / 180
-  const cos = Math.cos(radians)
-  const sin = Math.sin(radians)
-  // Exact quarter turns keep millimetre-aligned edge contacts selectable.
-  return rotationDeg % 90 === 0 ? { cos: Math.round(cos), sin: Math.round(sin) } : { cos, sin }
+type PropPlanTransform = Pick<PropV2, 'positionMm' | 'rotationDeg' | 'scale'>
+
+function propLocalPoint(prop: PropPlanTransform, point: PointMm): PointMm {
+  const { cos, sin } = propRotationAxes(prop.rotationDeg)
+  const x = point.x - prop.positionMm.x, y = point.y - prop.positionMm.y
+  const scale = prop.scale ?? 1
+  return { x: (x * cos + y * sin) / scale, y: (y * cos - x * sin) / scale }
 }
 
 function propContains(prop: PropV2, point: PointMm, tolerance: number): boolean {
-  const { cos, sin } = propAxes(prop.rotationDeg)
-  const x = point.x - prop.positionMm.x
-  const y = point.y - prop.positionMm.y
-  const scale = prop.scale ?? 1
-  return Math.abs(x * cos + y * sin) <= prop.sizeMm.width * scale / 2 + tolerance
-    && Math.abs(y * cos - x * sin) <= prop.sizeMm.depth * scale / 2 + tolerance
+  const local = propLocalPoint(prop, point)
+  const margin = tolerance / (prop.scale ?? 1)
+  return Math.abs(local.x) <= prop.sizeMm.width / 2 + margin && Math.abs(local.y) <= prop.sizeMm.depth / 2 + margin
 }
 
-export function hitTestWorldView2D(view: WorldViewV2, ptMm: PointMm, toleranceMm = 120): HitResult2D | null {
+function pathContains(path: PathV2, point: PointMm, tolerance: number): boolean {
+  if (path.kind === 'stairs' || path.kind === 'ramp') {
+    const deck = measurePathDeckMm(path)
+    return deck?.corners.slice(1).some((end, i) => {
+      const start = deck.corners[i]
+      const quad = [start.left, end.left, end.right, start.right]
+      return pointInPolygonMm(point, quad) || quad.some((a, j) => {
+        const projection = projectToSegment(point, a, quad[(j + 1) % 4])
+        return distance(point, projection?.point ?? a) <= tolerance
+      })
+    }) ?? false
+  }
+  return path.centerlineMm.slice(1).some((b, i) => {
+    const a = path.centerlineMm[i]
+    const projection = projectToSegment(point, a, b)
+    if (projection && path.kind === 'bridge' && ((i === 0 && projection.along < -tolerance)
+      || (i === path.centerlineMm.length - 2 && projection.along > projection.length + tolerance))) return false
+    return distance(point, projection?.point ?? a) <= path.widthMm / 2 + tolerance
+  })
+}
+
+const pathLayer: Record<PathV2['kind'], number> = { road: 0, bridge: 1, stairs: 2, ramp: 2 }
+
+export function hitTestWorldView2D(source: WorldViewV2, ptMm: PointMm, toleranceMm = 120): HitResult2D | null {
+  const view = visibleLayerView2D(source)
   const tolerance = Number.isFinite(toleranceMm) ? Math.max(0, toleranceMm) : 120
   const mask = view.privacyMasks.findLast(candidate => pointInPrivacyMask2D(candidate, ptMm))
   if (mask && view.audience === 'player') return { kind: 'privacyMask', id: mask.id }
@@ -130,19 +175,10 @@ export function hitTestWorldView2D(view: WorldViewV2, ptMm: PointMm, toleranceMm
   if (light) return { kind: 'light', id: light.id }
   if (wallHit) return wallHit
 
-  let topPath: WorldViewV2['paths'][number] | undefined
+  let topPath: PathV2 | undefined
   for (const path of view.paths) {
-    for (let i = 1; i < path.centerlineMm.length; i++) {
-      const a = path.centerlineMm[i - 1]
-      const b = path.centerlineMm[i]
-      const projection = projectToSegment(ptMm, a, b)
-      if (projection && path.kind === 'bridge' && ((i === 1 && projection.along < -tolerance)
-        || (i === path.centerlineMm.length - 1 && projection.along > projection.length + tolerance))) continue
-      if (distance(ptMm, projection?.point ?? a) > path.widthMm / 2 + tolerance) continue
-      if (!topPath || (path.kind === 'bridge' && topPath.kind === 'road')
-        || (path.kind === topPath.kind && path.elevationMm >= topPath.elevationMm)) topPath = path
-      break
-    }
+    if (pathContains(path, ptMm, tolerance) && (!topPath || pathLayer[path.kind] > pathLayer[topPath.kind]
+      || (pathLayer[path.kind] === pathLayer[topPath.kind] && path.elevationMm >= topPath.elevationMm))) topPath = path
   }
   if (topPath) return { kind: 'path', id: topPath.id }
   const room = view.rooms.reduce<WorldViewV2['rooms'][number] | undefined>((top, candidate) =>
@@ -163,7 +199,7 @@ function clippedFootprint(prop: PropV2, box: BoundsMm): PointMm[] {
   const scale = (prop.scale ?? 1) / 2
   const w = prop.sizeMm.width * scale
   const h = prop.sizeMm.depth * scale
-  const { cos, sin } = propAxes(prop.rotationDeg)
+  const { cos, sin } = propRotationAxes(prop.rotationDeg)
   let points = rectangle({ x: -w, y: -h }, { x: w, y: h }).map(({ x, y }) => ({
     x: prop.positionMm.x + x * cos - y * sin, y: prop.positionMm.y + x * sin + y * cos,
   }))
@@ -218,7 +254,8 @@ function exposedFootprint(view: WorldViewV2, points: PointMm[], masks: Ring[][])
   return cuts.some((cut, i) => i > 0 && cut > cuts[i - 1] && !maskedForPlayer(view, { ...first, [axis]: (cuts[i - 1] + cut) / 2 }))
 }
 
-export function hitTestRectWorldView2D(view: WorldViewV2, rectMm: BoundsMm): HitResult2D[] {
+export function hitTestRectWorldView2D(source: WorldViewV2, rectMm: BoundsMm): HitResult2D[] {
+  const view = visibleLayerView2D(source)
   const box = boundsBetween(rectMm, { x: rectMm.x + rectMm.width, y: rectMm.y + rectMm.height })
   const contains = (p: PointMm) => p.x >= box.x && p.x <= box.x + box.width && p.y >= box.y && p.y <= box.y + box.height
   const maskRings = view.audience === 'player' ? view.privacyMasks.map(mask =>
@@ -243,7 +280,8 @@ export interface WallSnap2D {
   angleRad: number
 }
 
-export function findClosestWallSnap(view: WorldViewV2, ptMm: PointMm, maxDistMm = 450): WallSnap2D | null {
+export function findClosestWallSnap(source: WorldViewV2, ptMm: PointMm, maxDistMm = 450): WallSnap2D | null {
+  const view = visibleLayerView2D(source)
   if (!(maxDistMm >= 0)) return null
   const masks = view.audience === 'player' ? view.privacyMasks : []
   if (masks.some(mask => pointInPrivacyMask2D(mask, ptMm))) return null
@@ -284,6 +322,7 @@ export type EditorDraft2D =
   | { tool: 'wall'; startMm: PointMm; endMm: PointMm; thicknessMm: number }
   | { tool: 'door' | 'window'; wallId: Id; centerOffsetMm: number; widthMm: number }
   | { tool: 'road' | 'bridge'; centerlineMm: PointMm[]; widthMm: number }
+  | { tool: 'stairs' | 'ramp'; kind: 'path'; pathKind: 'stairs' | 'ramp'; centerlineMm: PointMm[]; widthMm: number }
   | ({ tool: 'prop'; positionMm: PointMm; rotationDeg: number } & PropStamp2D)
   | { tool: 'light'; positionMm: PointMm; radiusMm: number }
   | { tool: 'note'; positionMm: PointMm }
@@ -295,6 +334,7 @@ export interface Editor2DCallbacks {
   onContextMenu?(info: { clientX: number; clientY: number; worldMm: PointMm; hit: HitResult2D | null }): void
   onCreate?(draft: EditorDraft2D): void
   onMoveProp?(id: Id, newPosMm: PointMm): void
+  onAddPropSightline?(propId: Id, segmentLocalMm: [PointMm, PointMm]): void
 }
 
 export interface Canvas2DEditorOptions extends Editor2DCallbacks {
@@ -303,10 +343,11 @@ export interface Canvas2DEditorOptions extends Editor2DCallbacks {
 }
 
 type RectTool = 'room' | 'terrain' | 'water' | 'mask'
-type PathTool = 'road' | 'bridge'
+type PathTool = PathV2['kind']
 type Gesture =
   | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm }
   | { kind: 'draw'; pointerId: number; startPx: ScreenPoint; startMm: PointMm }
+  | { kind: 'sightline'; pointerId: number; startMm: PointMm; propId: Id; transform: PropPlanTransform }
   | { kind: 'marquee'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; hit: HitResult2D | null; additive: boolean; bounds?: BoundsMm }
   | { kind: 'move'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; anchorMm: PointMm; deltaMm: PointMm;
       items: BatchEntityRef[]; origins: Map<Id, PointMm>; clickSelection?: HitResult2D[]; moved: boolean }
@@ -320,9 +361,11 @@ function uniqueHits(items: readonly HitResult2D[]): HitResult2D[] {
 }
 
 function indexMovables(view: WorldViewV2) {
-  const index = new Map<Id, { kind: BatchEntityRef['kind']; positionMm: PointMm }>()
+  const index = new Map<Id, { kind: BatchEntityRef['kind']; positionMm: PointMm; locked: boolean }>()
   for (const [kind, entities] of [['prop', view.props], ['light', view.lights], ['note', view.notes]] as const) {
-    for (const { id, positionMm } of entities) if (!maskedForPlayer(view, positionMm)) index.set(id, { kind, positionMm })
+    for (const { id, positionMm, layerId } of entities) {
+      if (!maskedForPlayer(view, positionMm)) index.set(id, { kind, positionMm, locked: isLayerLocked(view, layerId) })
+    }
   }
   return index
 }
@@ -342,7 +385,7 @@ function isRectTool(tool: EditorTool2D): tool is RectTool {
 }
 
 function isPathTool(tool: EditorTool2D): tool is PathTool {
-  return tool === 'road' || tool === 'bridge'
+  return tool === 'road' || tool === 'bridge' || tool === 'stairs' || tool === 'ramp'
 }
 
 function positiveMm(value: number | undefined, fallback: number): number {
@@ -414,9 +457,12 @@ export class SceneweaveCanvas2DEditor {
   private options: Render2DOptions
   private tool: EditorTool2D = 'select'
   private toolConfig: EditorToolConfig2D = {}
+  private sightlineEditPropId: Id | null = null
   private cursor: ScreenPoint | null = null
   private hoveredId: Id | null = null
   private gesture: Gesture | null = null
+  private readonly touches = new Map<number, ScreenPoint>()
+  private pinch: { ids: [number, number]; frame: PinchFrame; viewport: Viewport2D } | 'await-release' | null = null
   private pathPoints: PointMm[] = []
   private pathClickReady = false
   private rotationDeg = 0
@@ -460,15 +506,20 @@ export class SceneweaveCanvas2DEditor {
     if (callbacks.view) this.setView(callbacks.view)
   }
 
-  setView(view: WorldViewV2): void {
+  setView(source: WorldViewV2): void {
+    const view = visibleLayerView2D(source)
     const fit = !this.view || view.sourceId !== this.view.sourceId || view.floor.id !== this.view.floor.id
     const scopeChanged = this.view && (fit || this.view.audience !== view.audience)
     const selection = this.selectedItems
     this.movables = indexMovables(view)
     const gesture = this.gesture
-    if (scopeChanged || (gesture?.kind === 'move' && gesture.items.some(item => {
+    const target = this.editableSightlineProp(view)
+    if (scopeChanged) this.sightlineEditPropId = null
+    const sightlineChanged = gesture?.kind === 'sightline' && (!target || target.rotationDeg !== gesture.transform.rotationDeg
+      || (target.scale ?? 1) !== (gesture.transform.scale ?? 1) || !samePoint(target.positionMm, gesture.transform.positionMm))
+    if (scopeChanged || sightlineChanged || (gesture?.kind === 'move' && gesture.items.some(item => {
       const current = this.movables.get(item.id)
-      return current?.kind !== item.kind || !samePoint(current.positionMm, gesture.origins.get(item.id)!)
+      return current?.kind !== item.kind || current.locked || !samePoint(current.positionMm, gesture.origins.get(item.id)!)
     }))) this.cancelDraft()
     this.view = view
     const remaining = scopeChanged ? [] : selection.filter(item => !isMovable(item) || this.movables.get(item.id)?.kind === item.kind)
@@ -483,11 +534,26 @@ export class SceneweaveCanvas2DEditor {
 
   setTool(tool: EditorTool2D, toolConfig: EditorToolConfig2D = {}): void {
     this.cancelDraft()
+    if (tool !== this.tool) this.sightlineEditPropId = null
     this.tool = tool
     this.toolConfig = toolConfig
     this.rotationDeg = toolConfig.prop?.rotationDeg ?? 0
     this.refreshHover()
     this.invalidate()
+  }
+
+  setSightlineEditPropId(propId: Id | null): void {
+    if (propId === this.sightlineEditPropId) return
+    this.cancelDraft()
+    this.sightlineEditPropId = propId
+    this.refreshHover()
+    this.invalidate()
+  }
+
+  private editableSightlineProp(view = this.view): PropV2 | undefined {
+    if (this.sightlineEditPropId === null || view?.audience !== 'gm') return
+    const prop = view.props.find(prop => prop.id === this.sightlineEditPropId)
+    if (prop && !isLayerLocked(view, prop.layerId)) return prop
   }
 
   setSelectedId(id: Id | null): void {
@@ -564,6 +630,7 @@ export class SceneweaveCanvas2DEditor {
     this.observer?.disconnect()
     if (this.frame !== undefined) this.host?.cancelAnimationFrame(this.frame)
     this.cancelDraft()
+    this.clearTouches()
     if (this.canvas.style.touchAction === 'none') this.canvas.style.touchAction = this.originalTouchAction
     if (this.managedWidth && this.canvas.style.width === this.managedWidth) this.canvas.style.width = this.originalWidth
     if (this.managedHeight && this.canvas.style.height === this.managedHeight) this.canvas.style.height = this.originalHeight
@@ -612,6 +679,7 @@ export class SceneweaveCanvas2DEditor {
     this.ctx.setTransform(this.canvas.width / this.viewport.widthPx, 0, 0, this.canvas.height / this.viewport.heightPx, 0, 0)
     renderWorldView2D(this.ctx, view, this.viewport, {
       ...this.options,
+      showSightlines: this.options.showSightlines || !!this.editableSightlineProp(),
       hoveredId: this.cursor ? this.hoveredId : this.options.hoveredId,
       marqueeMm: gesture?.kind === 'marquee' ? gesture.bounds : this.options.marqueeMm,
       previewOverlay: this.preview() ?? this.options.previewOverlay,
@@ -629,7 +697,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private refreshHover(): void {
-    this.hoveredId = this.tool === 'select' && !this.gesture && this.cursor ? this.pick(this.cursor)?.id ?? null : null
+    this.hoveredId = this.tool === 'select' && this.sightlineEditPropId === null && !this.gesture && this.cursor ? this.pick(this.cursor)?.id ?? null : null
   }
 
   private applyZoom(factor: number, anchor: ScreenPoint): void {
@@ -660,7 +728,7 @@ export class SceneweaveCanvas2DEditor {
     const snap = findClosestWallSnap(this.view, point, max)
     if (!snap) return null
     const wall = this.view.walls.find(wall => wall.id === snap.wallId)
-    const fit = wall && fitOpening(wall, snap, widthMm)
+    const fit = wall && !isLayerLocked(this.view, wall.layerId) && fitOpening(wall, snap, widthMm)
     return fit ? { ...fit, widthMm } : null
   }
 
@@ -671,6 +739,10 @@ export class SceneweaveCanvas2DEditor {
   private preview(): PreviewOverlay2D | null {
     if (this.view?.audience !== 'gm' || this.gesture?.kind === 'pan') return null
     const screen = this.cursor
+    if (this.sightlineEditPropId !== null) {
+      return this.gesture?.kind === 'sightline' && screen
+        ? { kind: 'sightline', startMm: this.gesture.startMm, endMm: screenToWorldMm(screen, this.viewport) } : null
+    }
     const tool = this.tool
     if (isPathTool(tool)) {
       const point = screen && this.drawPoint(screen)
@@ -726,10 +798,12 @@ export class SceneweaveCanvas2DEditor {
 
   private finishPath(): void {
     if (!isPathTool(this.tool) || this.pathPoints.length < 2 || this.view?.audience !== 'gm') return
-    const draft = { tool: this.tool, centerlineMm: this.pathPoints, widthMm: this.pathWidth() }
+    const tool = this.tool
+    const geometry = { centerlineMm: this.pathPoints, widthMm: this.pathWidth() }
     this.pathPoints = []
     this.pathClickReady = false
-    this.callbacks.onCreate?.(draft)
+    this.callbacks.onCreate?.(tool === 'stairs' || tool === 'ramp'
+      ? { ...geometry, tool, kind: 'path', pathKind: tool } : { ...geometry, tool })
   }
 
   private movePreview(gesture: Extract<Gesture, { kind: 'move' }>, point: ScreenPoint): void {
@@ -761,12 +835,16 @@ export class SceneweaveCanvas2DEditor {
     else if (member && selected.length > 1) clickSelection = [hit]
     else this.selectItems(shiftKey ? [...selected, hit] : [hit])
 
-    const anchorMm = this.movables.get(hit.id)?.positionMm
-    if (!anchorMm || this.view?.audience !== 'gm') {
+    const anchor = this.movables.get(hit.id)
+    if (!anchor || anchor.locked || this.view?.audience !== 'gm') {
       if (clickSelection) this.selectItems(clickSelection)
       return null
     }
-    const items = this.selectedItems.filter(isMovable).filter(item => this.movables.get(item.id)?.kind === item.kind)
+    const anchorMm = anchor.positionMm
+    const items = this.selectedItems.filter(isMovable).filter(item => {
+      const movable = this.movables.get(item.id)
+      return movable?.kind === item.kind && !movable.locked
+    })
     const origins = new Map(items.map(item => [item.id, this.movables.get(item.id)!.positionMm]))
     return { kind: 'move', pointerId, startPx: point, startMm: unproject(point, this.viewport), anchorMm,
       items, origins, deltaMm: { x: 0, y: 0 }, moved: false, clickSelection }
@@ -797,17 +875,57 @@ export class SceneweaveCanvas2DEditor {
   private endGesture(): void {
     const gesture = this.gesture
     this.gesture = null
-    if (gesture && this.canvas.hasPointerCapture(gesture.pointerId)) this.canvas.releasePointerCapture(gesture.pointerId)
+    // Touch capture belongs to the contact, including the transition from a draft to a pinch.
+    if (gesture && !this.touches.has(gesture.pointerId) && this.canvas.hasPointerCapture(gesture.pointerId)) {
+      this.canvas.releasePointerCapture(gesture.pointerId)
+    }
   }
 
   private cancelDraft(): void {
     this.endGesture()
+    if (this.pinch) this.pinch = 'await-release'
     this.pathPoints = []
     this.pathClickReady = false
   }
 
+  private clearTouches(): void {
+    this.pinch = null
+    for (const id of this.touches.keys()) {
+      if (this.canvas.hasPointerCapture(id)) this.canvas.releasePointerCapture(id)
+    }
+    this.touches.clear()
+  }
+
+  private finishTouch(event: PointerEvent): boolean {
+    if (!this.touches.delete(event.pointerId)) return false
+    if (this.canvas.hasPointerCapture(event.pointerId)) this.canvas.releasePointerCapture(event.pointerId)
+    if (!this.pinch) return false
+    if (!this.touches.size) this.pinch = null
+    else if (this.pinch !== 'await-release' && this.pinch.ids.includes(event.pointerId)) this.pinch = 'await-release'
+    return true
+  }
+
   private onPointerDown = (event: PointerEvent): void => {
-    if (!this.view || this.gesture) return
+    if (!this.view) return
+    if (event.pointerType === 'touch') {
+      if (this.gesture && !this.touches.size) return
+      const point = this.screenPoint(event)
+      this.touches.set(event.pointerId, point)
+      this.canvas.setPointerCapture(event.pointerId)
+      if (this.touches.size >= 2) {
+        event.preventDefault()
+        if (!this.pinch) {
+          this.cancelDraft()
+          const [first, second] = this.touches.entries()
+          this.pinch = { ids: [first[0], second[0]], frame: pinchFrame(first[1], second[1]), viewport: this.getViewport() }
+          this.cursor = null
+          this.refreshHover()
+          this.invalidate()
+        }
+        return
+      }
+    } else if (this.touches.size) return
+    if (this.gesture) return
     const pan = event.button === 1 || event.button === 2 || (event.button === 0 && this.space)
     if (!pan && event.button !== 0) return
     event.preventDefault()
@@ -817,14 +935,36 @@ export class SceneweaveCanvas2DEditor {
     this.pathClickReady = false
     const pointerId = event.pointerId
     if (pan) this.gesture = { kind: 'pan', pointerId, startPx: point, centerMm: { ...this.viewport.centerMm } }
-    else if (this.tool === 'select') this.gesture = this.beginSelection(point, event)
+    else if (this.sightlineEditPropId !== null && this.view.audience === 'gm') {
+      const prop = this.editableSightlineProp()
+      if (prop) this.gesture = {
+        kind: 'sightline', pointerId, startMm: screenToWorldMm(point, this.viewport), propId: prop.id,
+        transform: { positionMm: { ...prop.positionMm }, rotationDeg: prop.rotationDeg, scale: prop.scale },
+      }
+    } else if (this.tool === 'select') this.gesture = this.beginSelection(point, event)
     else if (this.view.audience === 'gm') this.gesture = { kind: 'draw', pointerId, startPx: point, startMm: this.drawPoint(point) }
-    if (this.gesture) this.canvas.setPointerCapture(pointerId)
+    if (this.gesture && event.pointerType !== 'touch') this.canvas.setPointerCapture(pointerId)
     this.refreshHover()
     this.invalidate()
   }
 
   private onPointerMove = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') {
+      if (!this.touches.has(event.pointerId)) return
+      this.touches.set(event.pointerId, this.screenPoint(event))
+    }
+    const pinch = this.pinch
+    if (pinch) {
+      if (pinch !== 'await-release' && pinch.ids.includes(event.pointerId)) {
+        const [a, b] = pinch.ids
+        const frame = pinchFrame(this.touches.get(a)!, this.touches.get(b)!)
+        this.viewport = viewportFromPinch(pinch.viewport, pinch.frame, frame, MIN_ZOOM, MAX_ZOOM)
+        pinch.frame = frame
+        pinch.viewport = this.viewport
+        this.invalidate()
+      }
+      return
+    }
     const gesture = this.gesture
     if (gesture && gesture.pointerId !== event.pointerId) return
     const point = this.screenPoint(event)
@@ -837,12 +977,18 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private onPointerUp = (event: PointerEvent): void => {
+    if (this.finishTouch(event)) return
     const gesture = this.gesture
     if (!gesture || gesture.pointerId !== event.pointerId) return
     const point = this.screenPoint(event)
     this.cursor = point.x >= 0 && point.x <= this.viewport.widthPx && point.y >= 0 && point.y <= this.viewport.heightPx ? point : null
     this.endGesture()
     if (gesture.kind === 'pan') this.panPreview(gesture, point)
+    if (gesture.kind === 'sightline' && this.editableSightlineProp()?.id === gesture.propId) {
+      const a = integerPoint(propLocalPoint(gesture.transform, gesture.startMm))
+      const b = integerPoint(propLocalPoint(gesture.transform, screenToWorldMm(point, this.viewport)))
+      if (!samePoint(a, b)) this.callbacks.onAddPropSightline?.(gesture.propId, [a, b])
+    }
     if (gesture.kind === 'draw') this.commitDrawing(gesture, point)
     if (gesture.kind === 'move') this.finishMove(gesture, point)
     if (gesture.kind === 'marquee' && this.view) {
@@ -857,6 +1003,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private onPointerCancel = (event: PointerEvent): void => {
+    if (this.finishTouch(event)) return
     if (this.gesture?.pointerId !== event.pointerId) return
     this.endGesture()
     this.refreshHover()
@@ -883,7 +1030,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private onWheel = (event: WheelEvent): void => {
-    if (!this.view || this.gesture) return
+    if (!this.view || this.gesture || this.pinch) return
     event.preventDefault()
     const units = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.viewport.heightPx : 1
     this.cursor = this.screenPoint(event)
@@ -922,13 +1069,14 @@ export class SceneweaveCanvas2DEditor {
     this.cursor = null
     this.pathClickReady = false
     this.endGesture()
+    this.clearTouches()
     this.refreshHover()
     this.invalidate()
   }
 
   private onContextMenu = (event: MouseEvent): void => {
     event.preventDefault()
-    if (!this.view) return
+    if (!this.view || this.pinch) return
     const point = this.screenPoint(event)
     this.callbacks.onContextMenu?.({ clientX: event.clientX, clientY: event.clientY,
       worldMm: screenToWorldMm(point, this.viewport), hit: this.pick(point) })

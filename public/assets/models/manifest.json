@@ -1,0 +1,236 @@
+{
+  "format": "sceneweave-hero-models",
+  "schemaVersion": 1,
+  "license": "MIT",
+  "attribution": "Sceneweave Original Procedural Low-Poly Hero Pack (replaceable with any CC0 .glb)",
+  "models": [
+    {
+      "id": "hero-trestle-table",
+      "category": "trestle-table",
+      "file": "trestle-table.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 1800,
+        "depth": 850,
+        "height": 760
+      }
+    },
+    {
+      "id": "hero-wooden-bench",
+      "category": "wooden-bench",
+      "file": "wooden-bench.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 1500,
+        "depth": 380,
+        "height": 450
+      }
+    },
+    {
+      "id": "hero-stool",
+      "category": "stool",
+      "file": "stool.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 400,
+        "depth": 400,
+        "height": 460
+      }
+    },
+    {
+      "id": "hero-bed",
+      "category": "bed",
+      "file": "bed.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 950,
+        "depth": 2050,
+        "height": 800
+      }
+    },
+    {
+      "id": "hero-counter-kitchen",
+      "category": "counter-kitchen",
+      "file": "counter-kitchen.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 1800,
+        "depth": 650,
+        "height": 900
+      }
+    },
+    {
+      "id": "hero-stove-masonry",
+      "category": "stove-masonry",
+      "file": "stove-masonry.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 1200,
+        "depth": 850,
+        "height": 1100
+      }
+    },
+    {
+      "id": "hero-barrel",
+      "category": "barrel",
+      "file": "barrel.glb",
+      "packIds": [
+        "fantasy-medieval",
+        "cyberpunk-industrial"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 650,
+        "depth": 650,
+        "height": 900
+      }
+    },
+    {
+      "id": "hero-crate",
+      "category": "crate",
+      "file": "crate.glb",
+      "packIds": [
+        "fantasy-medieval",
+        "cyberpunk-industrial"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 850,
+        "depth": 650,
+        "height": 620
+      }
+    },
+    {
+      "id": "hero-lantern",
+      "category": "lantern",
+      "file": "lantern.glb",
+      "packIds": [
+        "fantasy-medieval",
+        "cyberpunk-industrial"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 270,
+        "depth": 270,
+        "height": 470
+      }
+    },
+    {
+      "id": "hero-pine-tree",
+      "category": "pine-tree",
+      "file": "pine-tree.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 2300,
+        "depth": 2200,
+        "height": 5200
+      }
+    },
+    {
+      "id": "hero-broadleaf-tree",
+      "category": "broadleaf-tree",
+      "file": "broadleaf-tree.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 3500,
+        "depth": 3200,
+        "height": 5600
+      }
+    },
+    {
+      "id": "hero-tent",
+      "category": "tent",
+      "file": "tent.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 2200,
+        "depth": 1700,
+        "height": 1450
+      }
+    },
+    {
+      "id": "hero-campfire",
+      "category": "campfire",
+      "file": "campfire.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 1050,
+        "depth": 1000,
+        "height": 660
+      }
+    },
+    {
+      "id": "hero-sarcophagus",
+      "category": "sarcophagus",
+      "file": "sarcophagus.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 970,
+        "depth": 2180,
+        "height": 870
+      }
+    },
+    {
+      "id": "hero-stone-altar",
+      "category": "stone-altar",
+      "file": "stone-altar.glb",
+      "packIds": [
+        "fantasy-medieval"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 1450,
+        "depth": 880,
+        "height": 1050
+      }
+    },
+    {
+      "id": "hero-watch-table",
+      "category": "watch-table",
+      "file": "watch-table.glb",
+      "packIds": [
+        "fantasy-medieval",
+        "cyberpunk-industrial"
+      ],
+      "license": "MIT",
+      "defaultSizeMm": {
+        "width": 1340,
+        "depth": 720,
+        "height": 1220
+      }
+    }
+  ]
+}

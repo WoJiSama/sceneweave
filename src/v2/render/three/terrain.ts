@@ -1,6 +1,7 @@
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
-import type { MaterialCategory, PathV2, TerrainAreaV2, WorldViewV2 } from '../../core/world.js'
+import { measurePathDeckMm } from '../../core/world.js'
+import type { PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '../../core/world.js'
 import {
   addBeam, addBox, addMesh, meshGeometry, offsetRing, openRing, planRing, pointInRing, ringArea, ringStrip, surfaceGeometry, surfaceMaterial,
   texturedSurfaceMaterial,
@@ -43,13 +44,15 @@ function addPlinth(group: THREE.Group, view: WorldViewV2, top: number, pack: Thr
   plinth.name = 'diorama-plinth'
   plinth.userData.plinth = true
   group.add(plinth)
-  addBox(plinth, 'plinth-body', [spanX - 0.016, 0.48, spanZ - 0.016], [centerX, top - 0.31, centerZ], material)
-  addBox(plinth, 'plinth-upper-edge', [spanX, 0.07, spanZ], [centerX, top - 0.035, centerZ], lip)
-  addBox(plinth, 'plinth-walnut-trim', [spanX, 0.10, spanZ], [centerX, top - 0.60, centerZ], walnut)
+  // Keep the plinth deck slightly below y = top so priority-0 ground planes never Z-fight with the plinth lip.
+  const deck = top - 0.004
+  addBox(plinth, 'plinth-body', [spanX - 0.016, 0.48, spanZ - 0.016], [centerX, deck - 0.31, centerZ], material)
+  addBox(plinth, 'plinth-upper-edge', [spanX, 0.07, spanZ], [centerX, deck - 0.035, centerZ], lip)
+  addBox(plinth, 'plinth-walnut-trim', [spanX, 0.10, spanZ], [centerX, deck - 0.60, centerZ], walnut)
 }
 
-function insetBank(ring: PlanRing, width: number): PlanRing {
-  for (let inset = width; inset >= 0.018; inset *= 0.5) {
+function insetBank(ring: PlanRing, width: number, holes: PlanRing[] = []): PlanRing {
+  for (let inset = width; inset >= 0.00025; inset *= 0.5) {
     const inner = offsetRing(ring, -inset)
     if (Math.sign(ringArea(inner)) !== Math.sign(ringArea(ring))) continue
     const clipped = clipping.intersection([ring], [inner])
@@ -58,7 +61,7 @@ function insetBank(ring: PlanRing, width: number): PlanRing {
         const j = (i + 1) % inner.length
         return (inner[j][0] - x) * (ring[j][0] - ring[i][0]) + (inner[j][1] - z) * (ring[j][1] - ring[i][1]) > 0
       })
-      if (consistent) return inner
+      if (consistent && holes.every(hole => !clipping.difference([hole], [inner]).length)) return inner
     }
   }
   return ring
@@ -102,6 +105,18 @@ function addWater(
   const mesh = addMesh(water, 'water-surface', surfaceGeometry([waterline], surfaceY, surface.repeatMeters), material)
   mesh.castShadow = false
   mesh.renderOrder = 1
+  const shallow = insetBank(waterline, 0.24)
+  if (shallow !== waterline) {
+    const tint = tracker.trackMaterial(new THREE.MeshBasicMaterial({ color: '#b1e8db', transparent: true,
+      opacity: 0.38, vertexColors: true, depthWrite: false, side: THREE.DoubleSide }))
+    const strip = ringStrip(waterline, shallow, surfaceY + 0.002, surfaceY + 0.002)
+    const colors: number[] = []
+    for (let i = 0; i < strip.getAttribute('position').count; i++) colors.push(1, 1, 1, i % 2 === 0 ? 1 : 0)
+    strip.setAttribute('color', new THREE.Float32BufferAttribute(colors, 4))
+    const rim = addMesh(water, 'shallow-water-rim', strip, tint)
+    rim.castShadow = rim.receiveShadow = false
+    rim.renderOrder = 2
+  }
 
   // Only the scene's water sampler moves. The texture cached by the pack is also used by other views.
   const animated = [material.map, material.bumpMap, material.roughnessMap].map(texture => {
@@ -268,6 +283,13 @@ function buildBridge(
       const end = pointAt(THREE.MathUtils.lerp(deckStart, deckEnd, (i + 1) / spans), offset, 0.174)
       addBeam(bridge, 'bridge-oak-stringer', start, end, 0.21, 0.17, oak)
     }
+    if (path.railing) {
+      const count = THREE.MathUtils.clamp(Math.ceil(length / 1.25), 1, 96)
+      addPathRailing(bridge, Array.from({ length: count + 1 }, (_, i) => {
+        const foot = pointAt(length * i / count, side * width * 0.435)
+        return { foot, top: foot.y + 0.72 }
+      }), oak, width)
+    }
     for (const fraction of [0.29, 0.71]) {
       const top = pointAt(fraction * length, offset, 0.19)
       if (top.y > pierBottom) {
@@ -283,8 +305,127 @@ function buildBridge(
   }
 }
 
+function addPathRailing(group: THREE.Group, stations: { foot: THREE.Vector3; top: number }[], material: THREE.Material, width: number): void {
+  const bar = Math.min(0.070, width * 0.06)
+  let previous: THREE.Vector3 | undefined
+  for (const { foot, top } of stations) {
+    const tip = new THREE.Vector3(foot.x, top, foot.z)
+    addBox(group, 'path-rail-post', [bar, top - foot.y, bar], [foot.x, (top + foot.y) / 2, foot.z], material)
+    if (previous) addBeam(group, 'path-handrail', previous, tip, bar * 0.8, bar * 1.12, material)
+    previous = tip
+  }
+}
+
+function solidDeckGeometry(sections: PathSectionMm[], height: (section: PathSectionMm) => number, base: number,
+  repeat: [number, number] = [1, 1]): THREE.BufferGeometry {
+  const positions: number[] = []
+  const uvs: number[] = []
+  const indices: number[] = []
+  const quad = (a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, d: THREE.Vector3, horizontal = false) => {
+    const start = positions.length / 3
+    for (const p of [a, b, c, d]) {
+      positions.push(p.x, p.y, p.z)
+      if (horizontal) uvs.push(p.x / repeat[0], p.z / repeat[1])
+      else uvs.push(Math.hypot(p.x - a.x, p.z - a.z) / repeat[0], p.y / repeat[1])
+    }
+    indices.push(start, start + 1, start + 2, start, start + 2, start + 3)
+  }
+  const edges = sections.map(section => {
+    const y = height(section)
+    const left = new THREE.Vector3(section.left.x / 1000, y, section.left.y / 1000)
+    const right = new THREE.Vector3(section.right.x / 1000, y, section.right.y / 1000)
+    const center = new THREE.Vector3(section.center.x / 1000, y, section.center.y / 1000)
+    return { left, right, center, lowLeft: left.clone().setY(base), lowRight: right.clone().setY(base) }
+  })
+  for (let i = 1; i < edges.length; i++) {
+    const a = edges[i - 1]
+    const b = edges[i]
+    quad(a.left, b.left, b.center, a.center, true)
+    quad(a.center, b.center, b.right, a.right, true)
+    quad(a.lowRight, b.lowRight, b.lowLeft, a.lowLeft, true)
+    quad(a.lowLeft, b.lowLeft, b.left, a.left)
+    quad(a.right, b.right, b.lowRight, a.lowRight)
+  }
+  const first = edges[0]
+  const last = edges[edges.length - 1]
+  quad(first.lowRight, first.lowLeft, first.left, first.right)
+  quad(last.lowLeft, last.lowRight, last.right, last.left)
+  return meshGeometry(positions, uvs, indices)
+}
+
+function buildInclinedPath(group: THREE.Group, path: PathV2, datum: number, pack: ThreeThemePack, tracker: ResourceTracker): void {
+  const deck = measurePathDeckMm(path)
+  if (!deck) return
+  const from = deck.fromElevationMm / 1000
+  const to = deck.toElevationMm / 1000
+  const base = Math.min(datum, path.elevationMm / 1000, from, to)
+  const stairs = path.kind === 'stairs'
+  const count = stairs ? path.stepCount ?? THREE.MathUtils.clamp(Math.round(Math.abs(to - from) / 0.18), 2, 64) : 1
+  const grade = (section: PathSectionMm) => THREE.MathUtils.lerp(from, to, section.distanceMm / deck.lengthMm)
+  // The first and last tread surfaces meet their authored landings in either direction.
+  const treadTop = (i: number) => THREE.MathUtils.lerp(from, to, i / (count - 1))
+  const triple = pack.getSurfaceMaterial(THREE, path.material)
+  const material = surfaceMaterial(triple, tracker)
+  const solid = new THREE.Group()
+  solid.name = path.kind
+  solid.userData.pathId = path.id
+  group.add(solid)
+  for (const [i, span] of deck.split(count).entries()) {
+    const height = stairs ? () => treadTop(i) : grade
+    const bottom = stairs || from === to ? Math.min(base, height(span[0]) - 0.025) : base
+    addMesh(solid, stairs ? 'stair-tread' : 'ramp-wedge', solidDeckGeometry(span, height, bottom, triple.repeatMeters), material)
+  }
+  if (path.railing === false) return
+  const rail = tracker.trackMaterial(material.clone())
+  rail.color.multiplyScalar(0.55)
+  const spans = deck.split(THREE.MathUtils.clamp(Math.ceil(deck.lengthMm / 1250), 1, 128))
+  const stations = spans.flatMap((span, i) => i ? span.slice(1) : span)
+  for (const side of ['left', 'right'] as const) {
+    addPathRailing(solid, stations.map(section => {
+      const i = Math.min(count - 1, Math.floor(section.distanceMm / deck.lengthMm * count))
+      const foot = new THREE.Vector3(THREE.MathUtils.lerp(section.center.x, section[side].x, 0.87) / 1000,
+        stairs ? treadTop(i) : grade(section), THREE.MathUtils.lerp(section.center.y, section[side].y, 0.87) / 1000)
+      return { foot, top: grade(section) + 0.72 + (stairs ? Math.abs(to - from) / count : 0) }
+    }), rail, path.widthMm / 1000)
+  }
+}
+
+interface GroundPatch {
+  outer: PlanRing
+  plateau: PlanRing
+  top: number
+  feet: number[]
+}
+
+function triangleHeight(x: number, z: number, a: PlanPoint, b: PlanPoint, c: PlanPoint, ay: number, by: number, cy: number): number | undefined {
+  const bx = b[0] - a[0], bz = b[1] - a[1], cx = c[0] - a[0], cz = c[1] - a[1]
+  const det = bx * cz - bz * cx
+  if (Math.abs(det) < 1e-12) return
+  const u = ((x - a[0]) * cz - (z - a[1]) * cx) / det
+  const v = (bx * (z - a[1]) - bz * (x - a[0])) / det
+  if (u >= -1e-8 && v >= -1e-8 && u + v <= 1 + 1e-8) return ay + u * (by - ay) + v * (cy - ay)
+}
+
+function patchHeight({ outer, plateau, feet, top }: GroundPatch, x: number, z: number): number | undefined {
+  if (pointInRing(x, z, plateau)) return top
+  for (let i = 0; i < outer.length; i++) {
+    const j = (i + 1) % outer.length
+    const a = outer[i], b = outer[j]
+    if (plateau === outer) {
+      // Include boundary samples for adjoining banks and coincident ground layers.
+      if (x >= Math.min(a[0], b[0]) && x <= Math.max(a[0], b[0]) && z >= Math.min(a[1], b[1]) && z <= Math.max(a[1], b[1])
+        && Math.abs((x - a[0]) * (b[1] - a[1]) - (z - a[1]) * (b[0] - a[0])) < 1e-9) return top
+    } else {
+      const height = triangleHeight(x, z, a, plateau[i], b, feet[i], top, feet[j])
+        ?? triangleHeight(x, z, plateau[i], plateau[j], b, top, top, feet[j])
+      if (height !== undefined) return height
+    }
+  }
+}
+
 export function buildTerrain(
   view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
+  includePlinth = true,
 ): TerrainScene {
   const group = new THREE.Group()
   group.name = 'terrain'
@@ -295,44 +436,65 @@ export function buildTerrain(
   })
   const ground = regions.filter(region => region.area.kind === 'ground')
   const water = regions.filter(region => region.area.kind === 'water')
+  const patches: GroundPatch[] = []
   const groundHeight: GroundHeight = (x, z) => {
     let height: number | undefined
-    for (const region of ground) {
-      if (pointInRing(x, z, region.ring)) height = Math.max(height ?? -Infinity, region.y)
+    for (const patch of patches) {
+      const y = patchHeight(patch, x, z)
+      if (y !== undefined) height = Math.max(height ?? -Infinity, y)
     }
     return height
   }
   const pierBottom = Math.min(datum - 0.8, ...water.map(({ area }) => area.elevationMm / 1000 - 0.18))
   const plinthTop = Math.min(datum, ...ground.map(region => region.y), ...water.map(({ area }) => area.elevationMm / 1000 - 0.18),
     ...view.rooms.map(room => room.elevationMm / 1000), ...view.walls.map(wall => wall.elevationMm / 1000),
-    ...view.paths.map(path => path.kind === 'bridge' ? pierBottom : path.elevationMm / 1000))
-  addPlinth(group, view, plinthTop, pack, tracker)
+    ...view.paths.map(path => path.kind === 'bridge' ? pierBottom : Math.min(path.elevationMm,
+      path.fromElevationMm ?? path.elevationMm, path.toElevationMm ?? path.elevationMm) / 1000))
+  if (includePlinth) addPlinth(group, view, plinthTop, pack, tracker)
   const holes = water.map(({ ring }) => [ring])
   const soil = pack.getSurfaceMaterial(THREE, 'ground-loam')
   const earth = surfaceMaterial(soil, tracker)
   earth.side = THREE.DoubleSide
   const animateWater: ((elapsedSec: number) => void)[] = []
 
-  for (const region of regions) {
-    const { area, ring, y } = region
-    if (area.kind === 'water') {
-      animateWater.push(addWater(group, region, groundHeight, datum, pack, tracker))
-      continue
-    }
+  for (const { area, ring, y } of ground.sort((a, b) => a.y - b.y)) {
     const triple = pack.getSurfaceMaterial(THREE, area.material)
     const material = texturedSurfaceMaterial(triple, tracker, view, area.textureAssetId, surfaceTextureMode, [3, 3], 0.5)
     for (const polygon of holes.length ? clipping.difference([ring], ...holes) : [[ring]]) {
-      const rings = polygon.map(openRing)
-      const mesh = addMesh(group, 'terrain-ground', surfaceGeometry(rings, y, triple.repeatMeters), material)
+      const [outer, ...cutouts] = polygon.map(openRing)
+      const support = (x: number, z: number) => Math.min(y, groundHeight(x, z) ?? datum)
+      const feet = outer.map(([x, z]) => support(x, z))
+      const rise = Math.min(y, area.elevationMm / 1000) - feet.reduce((low, foot) => Math.min(low, foot), Infinity)
+      const plateau = rise > 0 ? insetBank(outer, THREE.MathUtils.clamp(0.22 + rise * 0.14, 0.22, 0.38), cutouts) : outer
+      const mesh = addMesh(group, 'terrain-ground', surfaceGeometry([plateau, ...cutouts], y, triple.repeatMeters), material)
       mesh.userData.terrainId = area.id
       mesh.castShadow = false
-      if (y > plinthTop) {
-        for (const outline of rings) addMesh(group, 'ground-skirt', ringStrip(outline, outline, plinthTop, y, soil.repeatMeters), earth)
+      if (plateau !== outer) {
+        const strip = ringStrip(outer, plateau, support, y, triple.repeatMeters, ringArea(outer) < 0)
+        // Continue the plateau's plan-space texture across the bevel without a seam.
+        const positions = strip.getAttribute('position')
+        const uv = strip.getAttribute('uv')
+        const [tileX, tileZ] = triple.repeatMeters ?? [1, 1]
+        for (let i = 0; i < positions.count; i++) uv.setXY(i, positions.getX(i) / tileX, positions.getZ(i) / tileZ)
+        const bevel = addMesh(group, 'sloped-ground-skirt', strip, material)
+        bevel.userData.terrainId = area.id
       }
+      if (y > plinthTop) {
+        if (plateau === outer || feet.some(foot => foot > plinthTop)) {
+          addMesh(group, 'ground-skirt', ringStrip(outer, outer, plinthTop, plateau === outer ? y : support, soil.repeatMeters), earth)
+        }
+        for (const hole of cutouts) addMesh(group, 'ground-skirt', ringStrip(hole, hole, plinthTop, y, soil.repeatMeters), earth)
+      }
+      patches.push({ outer, plateau, feet, top: y })
     }
   }
+  for (const region of water) animateWater.push(addWater(group, region, groundHeight, datum, pack, tracker))
   for (const path of view.paths) {
     if (path.widthMm <= 0) continue
+    if (path.kind === 'stairs' || path.kind === 'ramp') {
+      buildInclinedPath(group, path, datum, pack, tracker)
+      continue
+    }
     const curve = roundedCenterline(path)
     if (!curve) continue
     if (path.kind === 'bridge') buildBridge(group, path, curve, groundHeight, pierBottom, pack, tracker)

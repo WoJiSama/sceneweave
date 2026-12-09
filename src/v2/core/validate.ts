@@ -48,6 +48,8 @@ const propCategory = z.enum([
   'rubble-pile', 'iron-cage', 'chain-ring', 'generic',
 ])
 const onFloor = { id, floorId: id }
+const layerable = { ...onFloor, layerId: id.optional() }
+export const userLayerSchema = z.object({ id, name: z.string().min(1).max(80), order: mm, visible: z.boolean(), locked: z.boolean() })
 const boundsMm = z.object({ x: mm, y: mm, width: mm.nonnegative(), height: mm.nonnegative() })
 
 export const environmentSchema = z.object({
@@ -78,7 +80,7 @@ const buildingSchema = z.object({
   ...onFloor, name: z.string(), roomIds: z.array(id), wallStyle, roof: roofSchema, visibility,
 })
 const roomSchema = z.object({
-  ...onFloor, buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
+  ...layerable, buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
   elevationMm: mm, floorMaterial: material, floorTextureAssetId: id.optional(), visibility,
 })
 const openingSchema = z.object({
@@ -87,7 +89,7 @@ const openingSchema = z.object({
   state: z.enum(['open', 'closed']), locked: z.boolean(), secret: z.boolean(), revealed: z.boolean(),
 })
 const wallSchema = z.object({
-  ...onFloor, buildingId: id.optional(), startMm: pointMm, endMm: pointMm,
+  ...layerable, buildingId: id.optional(), startMm: pointMm, endMm: pointMm,
   thicknessMm: mm.positive(), heightMm: mm.positive(), elevationMm: mm, style: wallStyle,
   roomIds: z.array(id), blocksSight: z.boolean(), blocksMovement: z.boolean(), openings: z.array(openingSchema),
 }).superRefine((wall, ctx) => {
@@ -104,30 +106,33 @@ const wallSchema = z.object({
   })
 })
 const terrainSchema = z.object({
-  ...onFloor, kind: z.enum(['ground', 'water']), polygonMm: ringMm, elevationMm: mm,
+  ...layerable, kind: z.enum(['ground', 'water']), polygonMm: ringMm, elevationMm: mm,
   priority: mm, material, textureAssetId: id.optional(), visibility,
 })
 const pathSchema = z.object({
-  ...onFloor, kind: z.enum(['road', 'bridge']), centerlineMm: z.array(pointMm).min(2),
-  widthMm: mm.positive(), elevationMm: mm, material, visibility,
+  ...layerable, kind: z.enum(['road', 'bridge', 'stairs', 'ramp']), centerlineMm: z.array(pointMm).min(2),
+  widthMm: mm.positive(), elevationMm: mm, fromElevationMm: mm.optional(), toElevationMm: mm.optional(),
+  stepCount: mm.min(2).max(64).optional(), railing: z.boolean().optional(), material, visibility,
 })
 const glow = z.object({
   color: z.string(), radiusMm: mm.nonnegative(), intensity: z.number().nonnegative(), flicker: z.number().nonnegative().optional(),
 })
 
 export const propSchema = z.object({
-  ...onFloor, name: z.string(), category: propCategory, positionMm: pointMm, elevationMm: mm, rotationDeg: z.number(),
+  ...layerable, name: z.string(), category: propCategory, positionMm: pointMm, elevationMm: mm, rotationDeg: z.number(),
   sizeMm: z.object({ width: mm.positive(), depth: mm.positive(), height: mm.nonnegative() }), scale: z.number().positive().optional(),
+  sightlineSegmentsMm: z.array(z.tuple([pointMm, pointMm]).refine(([a, b]) => a.x !== b.x || a.y !== b.y,
+    { message: 'Sightline endpoints must be distinct' })).max(32).optional(),
   layer: z.enum(['ground', 'object', 'canopy']), visibility, roomId: id.optional(), isDecoration: z.boolean().optional(),
   volumeKind: z.enum(['flat', 'box', 'table', 'seat', 'round', 'rock', 'tree', 'tent', 'rail', 'lamp']).optional(),
   textureAssetId: id.optional(), sideTextureAssetId: id.optional(), modelAssetId: id.optional(),
   glow: glow.nullish(), tint: z.string().nullish(), extras,
 })
 
-const lightSchema = glow.extend({ ...onFloor, positionMm: pointMm, elevationMm: mm, visibility, roomId: id.optional() })
+const lightSchema = glow.extend({ ...layerable, positionMm: pointMm, elevationMm: mm, visibility, roomId: id.optional() })
 const maskSchema = z.object({ ...onFloor, polygonMm: ringMm, preservePublicRooms: z.boolean() })
 const noteSchema = z.object({
-  ...onFloor, positionMm: pointMm, title: z.string().optional(), text: z.string(),
+  ...layerable, positionMm: pointMm, title: z.string().optional(), text: z.string(),
   kind: z.enum(['note', 'clue', 'label']), visibility,
 })
 const assetSchema = z.object({
@@ -138,6 +143,7 @@ const assetSchema = z.object({
 
 const worldSchema = z.object({
   format: z.literal('sceneweave-world'), schemaVersion: z.literal(2), id, name: z.string(), packId: id,
+  layers: z.array(userLayerSchema).max(64).optional(),
   environment: environmentSchema, floors: z.array(floorSchema).min(1), buildings: z.array(buildingSchema),
   rooms: z.array(roomSchema), walls: z.array(wallSchema), terrainAreas: z.array(terrainSchema),
   paths: z.array(pathSchema), props: z.array(propSchema), lights: z.array(lightSchema),

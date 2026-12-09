@@ -42,11 +42,13 @@ function scatter(scene: ScenePlan, width: number, height: number, water: Terrain
 
 export function generateWilderness(scene: ScenePlan) {
   const { rng, theme, floorId, doc } = scene
+  const { wilderness } = theme
+  const coastal = wilderness?.coastal ?? false
   const [width, height] = { small: [18000, 14000], medium: [24000, 18000], large: [30000, 22000] }[scene.size]
   const point = (u: number, v: number) => ({ x: rng.snap(width * u), y: rng.snap(height * v) })
-  scene.ground(width, height, theme.industrial ? 'ground-loam' : 'ground-grass')
+  scene.ground(width, height, wilderness?.ground ?? (theme.industrial ? 'ground-loam' : 'ground-grass'))
   const hills: Pick<TerrainAreaV2, 'id' | 'material' | 'elevationMm' | 'polygonMm'>[] = [
-    { id: 'moss-bank', material: 'ground-moss', elevationMm: 300,
+    { id: coastal ? 'sand-bank' : 'moss-bank', material: coastal ? 'ground-gravel' : 'ground-moss', elevationMm: 300,
       polygonMm: [point(0, 0.70), point(0.18, 0.72), point(0.32, 0.84), point(0.36, 1), point(0, 1)] },
     { id: 'gravel-shelf', material: 'ground-gravel', elevationMm: 300,
       polygonMm: [point(0.66, 0), point(1, 0), point(1, 0.31), point(0.86, 0.34), point(0.72, 0.24)] },
@@ -59,35 +61,37 @@ export function generateWilderness(scene: ScenePlan) {
 
   const crossX = rng.snap(width * 0.5 + rng.int(-450, 450))
   const crossY = rng.snap(height * 0.50 + rng.int(-300, 300))
-  const halfWidth = rng.int(8, 12) * 100
+  const halfWidth = rng.int(8, 12) * 100 + (coastal ? 600 : 0)
   const bend = rng.int(10, 18) * 100
   // A straight reach under the deck supplies two parallel banks and dry abutments.
   const reaches = [{ x: crossX - bend, y: 0 }, { x: crossX + bend, y: rng.snap(height * 0.24) },
     { x: crossX, y: crossY - 1500 }, { x: crossX, y: crossY + 1500 },
     { x: crossX - bend, y: rng.snap(height * 0.78) }, { x: crossX + bend, y: height }]
-  const water: TerrainAreaV2 = { id: 'stream', floorId, kind: 'water', material: 'water-stream', priority: 4,
+  const water: TerrainAreaV2 = { id: coastal ? 'tidal-channel' : 'stream', floorId, kind: 'water', material: 'water-stream', priority: 4,
     elevationMm: -350, visibility: 'public', polygonMm: [...reaches.map(({ x, y }) => ({ x: x - halfWidth, y })),
       ...reaches.toReversed().map(({ x, y }) => ({ x: x + halfWidth, y }))] }
   doc.terrainAreas.push(water)
   const west = { x: crossX - halfWidth - 950, y: crossY }
   const east = { x: crossX + halfWidth + 950, y: crossY }
-  const road = { floorId, kind: 'road', material: theme.industrial ? 'path-cobble' : 'path-gravel',
+  const road = { floorId, kind: 'road', material: wilderness?.road ?? (theme.industrial ? 'path-cobble' : 'path-gravel'),
     widthMm: 1500, elevationMm: 0, visibility: 'public' } as const
   doc.paths.push({ ...road, id: 'west-trail', centerlineMm: [point(0, 0.59), point(0.18, 0.52), point(0.29, 0.55), west] },
     { ...road, id: 'east-trail', centerlineMm: [east, point(0.73, 0.47), point(0.84, 0.51), point(1, 0.60)] },
-    { ...road, id: 'stream-bridge', kind: 'bridge', material: 'bridge-timber', centerlineMm: [west, east], elevationMm: 240, widthMm: 1900 })
+    { ...road, id: `${water.id}-bridge`, kind: 'bridge', material: 'bridge-timber', centerlineMm: [west, east], elevationMm: 240, widthMm: 1900 })
 
-  if (scene.size !== 'small' || rng.chance(0.6)) {
-    const cabin = scene.room(1000, 1000, 4100, 3200, theme.industrial ? '巡检站' : '巡林小屋', 'shelter', theme.cabin)
+  if (wilderness || scene.size !== 'small' || rng.chance(0.6)) {
+    const name = wilderness?.shelterName ?? (theme.industrial ? '巡检站' : '巡林小屋')
+    const cabin = scene.room(1000, 1000, 4100, 3200, name, 'shelter', theme.cabin)
     scene.roof()
     const doorWall = scene.doc.walls.find(wall => wall.startMm.y === 4200 && wall.endMm.y === 4200)!
     scene.opening(doorWall, 'door')
     scene.prop(theme.table, 2350, 1850, cabin)
     scene.illuminate(scene.prop('lantern', 4450, 1650, cabin))
   }
-  scene.prop('tent', width - 2200, height - 2300, undefined, theme.industrial ? '作业帐篷' : '巡林帐篷')
-  const fire = scene.prop(theme.industrial ? 'brazier' : 'campfire', width - 4700, height - 2400)
-  scene.illuminate(fire, theme.industrial ? '#ff9b3d' : '#ff8c3a')
+  const tentName = wilderness?.tentName ?? (theme.industrial ? '作业帐篷' : '巡林帐篷')
+  scene.prop('tent', width - 2200, height - 2300, undefined, tentName)
+  const campLight = scene.prop(wilderness?.campLight ?? (theme.industrial ? 'brazier' : 'campfire'), width - 4700, height - 2400)
+  scene.illuminate(campLight, wilderness ? undefined : theme.industrial ? '#ff9b3d' : '#ff8c3a')
   scene.prop(theme.industrial ? 'bridge-rail' : 'fallen-log', width - 4700, height - 900)
   scene.prop(theme.industrial ? 'crate' : 'rucksack', width - 1150, height - 750)
   scatter(scene, width, height, water, patches)

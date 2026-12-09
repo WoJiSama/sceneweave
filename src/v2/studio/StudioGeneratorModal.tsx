@@ -3,10 +3,17 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { filterWorldForAudience } from '../core/audience.js'
 import type { WorldDocumentV2 } from '../core/world.js'
 import { GENERATOR_PRESETS, generateProceduralWorld } from '../generators/index.js'
-import type { GeneratorArchetype, GeneratorSize } from '../generators/index.js'
+import type { GeneratorArchetype, GeneratorPackId, GeneratorSize } from '../generators/index.js'
 
 const covers = { interior: 'fantasy', dungeon: 'ruins', wilderness: 'wilderness' }
 const sizes = { small: '小', medium: '中', large: '大' } as const
+const themePackLabels = {
+  'fantasy-medieval': '奇幻中世纪',
+  'cyberpunk-industrial': '工业赛博朋克',
+  'cthulhu-investigation': '克苏鲁调查',
+  'modern-urban': '现代都市',
+  'ocean-archipelago': '远洋海岛',
+} satisfies Record<GeneratorPackId, string>
 const randomSeed = () => Math.floor(Math.random() * 999999) + 1
 
 interface GeneratorModalProps {
@@ -60,8 +67,8 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
         </div>
         <div className="sw-generator-settings">
           <label>主题包<select value={packId} onChange={event => setPackId(event.target.value)}>
-            <option value="fantasy-medieval">奇幻中世纪</option><option value="cyberpunk-industrial">工业赛博朋克</option>
-            {!['fantasy-medieval', 'cyberpunk-industrial'].includes(initialPackId) && <option value={initialPackId}>{initialPackId}</option>}
+            {Object.entries(themePackLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            {!Object.hasOwn(themePackLabels, initialPackId) && <option value={initialPackId}>{initialPackId}</option>}
           </select></label>
           <div>地图大小<div className="sw-segmented" role="group" aria-label="地图大小">
             {(Object.keys(sizes) as GeneratorSize[]).map(value => <button type="button" key={value}

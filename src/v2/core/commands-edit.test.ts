@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
-import { WorldStore } from './commands.js'
+import { buildDefaultPropSightlinesMm, isLayerHidden, isLayerLocked, transformPropSightlinesToWorldMm, WorldStore } from './commands.js'
 import type { BatchEntityRef } from './commands.js'
 import { createBlankWorld, createCyberpunkHubStarter } from './starter-scenes.js'
 import { addRoomWithSharedWalls, clampOpeningOnWall, computeClearanceWarnings, distancePointToSegmentMm, wallLengthMm } from './topology.js'
@@ -375,6 +375,33 @@ describe('atomic world editing', () => {
     expect(store.redo()).toBe(false)
   })
 
+  it.each(['stairs', 'ramp'] as const)('round-trips %s elevations and railings through blueprint validation and history', kind => {
+    const store = new WorldStore(createBlankWorld())
+    const initial = store.getSnapshot()
+    const path = { floorId: ground, kind, centerlineMm: [{ x: 0, y: 0 }, { x: 1600, y: 0 }, { x: 1600, y: 800 }],
+      widthMm: 950, elevationMm: -200, fromElevationMm: -200, toElevationMm: 1060, stepCount: 7, railing: false,
+      material: 'stone-floor' as const, visibility: 'public' as const }
+    const id = required(store.addPath(path))
+    const created = store.getSnapshot()
+    expect(created.paths).toContainEqual({ ...path, id })
+    expect(store.updatePath(id, { fromElevationMm: 1200, toElevationMm: -480, stepCount: 10, railing: true })).toBe(true)
+    const edited = store.getSnapshot()
+    expect(parseWorldBlueprint(JSON.stringify(edited)).paths[0]).toEqual({ ...path, id, fromElevationMm: 1200,
+      toElevationMm: -480, stepCount: 10, railing: true })
+    for (const invalid of [{ stepCount: 1 }, { stepCount: 65 }, { stepCount: 3.5 }, { toElevationMm: 12.5 }]) {
+      expect(store.updatePath(id, invalid)).toBe(false)
+    }
+    expect(store.getSnapshot()).toBe(edited)
+    for (const previous of [created, initial]) {
+      expect(store.undo()).toBe(true)
+      expect(store.getSnapshot()).toBe(previous)
+    }
+    for (const next of [created, edited]) {
+      expect(store.redo()).toBe(true)
+      expect(store.getSnapshot()).toBe(next)
+    }
+  })
+
   it('rejects unsafe input and invalid references without changing the snapshot or claiming an ID', () => {
     const store = new WorldStore(createBlankWorld())
     const before = store.getSnapshot()
@@ -562,6 +589,203 @@ describe('batch entity commands', () => {
     expect(branch.every(copy => ids.every(previous => previous.id !== copy.id))).toBe(true)
     expect(store.getSnapshot().notes.at(-1)?.positionMm).toEqual({ x: -50, y: 350 })
     expect(store.canRedo()).toBe(false)
+  })
+})
+
+const layerKinds = [['room', 'rooms'], ['wall', 'walls'], ['terrainArea', 'terrainAreas'], ['path', 'paths'],
+  ['prop', 'props'], ['light', 'lights'], ['note', 'notes']] as const
+
+describe('independent GM user layers', () => {
+  it('assigns, clears and reorders layers and restores every reference with one undo of deletion', () => {
+    const store = new WorldStore(createCyberpunkHubStarter())
+    const initial = store.getSnapshot()
+    const first = required(store.addLayer('Structure'))
+    const added = store.getSnapshot()
+    expect(added.layers).toEqual([{ id: first, name: 'Structure', order: 0, visible: true, locked: false }])
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(initial)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(added)
+    const second = required(store.addLayer('Details'))
+    expect(store.updateLayer(first, { name: 'Upper structure', order: 9, visible: false })).toBe(true)
+    expect(store.getSnapshot().layers).toMatchObject([{ name: 'Upper structure', order: 9, visible: false }, { id: second, order: 1 }])
+    for (const [kind, key] of layerKinds) expect(store.setEntityLayer({ kind, id: initial[key][0].id }, first)).toBe(true)
+    const ref = { kind: 'prop', id: initial.props[0].id } as const
+    expect(store.setEntityLayer(ref, 'absent')).toBe(false)
+    expect(store.setEntityLayer({ ...ref, id: 'absent' }, first)).toBe(false)
+    expect(store.setEntityLayer(ref, null)).toBe(true)
+    expect(store.getSnapshot().props[0]).not.toHaveProperty('layerId')
+    expect(store.setEntityLayer(ref, second)).toBe(true)
+    const upper = required(store.addFloor({ name: 'Upper' }))
+    const upstairs = required(store.addLight({ ...light(upper, { x: 100, y: 100 }), layerId: first }))
+    expect(store.updateLayer(first, { locked: true })).toBe(true)
+    const grouped = store.getSnapshot()
+    expect(store.deleteLayer(first)).toBe(true)
+    const removed = store.getSnapshot()
+    for (const [, key] of layerKinds) expect(removed[key].some(item => item.layerId === first)).toBe(false)
+    expect(removed.lights.find(item => item.id === upstairs)).not.toHaveProperty('layerId')
+    expect(removed.props[0]).toMatchObject({ layerId: second, layer: initial.props[0].layer })
+    expect(removed.layers?.map(layer => layer.id)).toEqual([second])
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(grouped)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(removed)
+  })
+
+  it('validates layer limits and reserves IDs across document loads and undo branches', () => {
+    const store = new WorldStore(createBlankWorld())
+    expect(store.addLayer('')).toBeNull()
+    expect(store.addLayer('x'.repeat(81))).toBeNull()
+    const first = required(store.addLayer('x'.repeat(80)))
+    expect(store.updateLayer(first, { order: 0.5 })).toBe(false)
+    expect(store.undo()).toBe(true)
+    expect(store.addLayer('Replacement')).not.toBe(first)
+    const doc = createBlankWorld()
+    doc.layers = Array.from({ length: 64 }, (_, i) => ({ id: 'layer-' + (i + 1), order: i, name: 'L', visible: true, locked: false }))
+    const full = new WorldStore(doc)
+    expect(full.addLayer('Overflow')).toBeNull()
+    expect(full.addProp({ ...prop(ground, { x: 0, y: 0 }), id: 'layer-2' })).toBeNull()
+    expect(full.deleteLayer('layer-2')).toBe(true)
+    expect(full.addLayer('Available slot')).toBe('layer-65')
+  })
+
+  it('keeps the complete player view identical when a GM hides every grouped entity', () => {
+    const doc = createCyberpunkHubStarter()
+    doc.props[0].sightlineSegmentsMm = [[{ x: -50, y: 0 }, { x: 50, y: 0 }]]
+    const expected = filterWorldForAudience(doc, 'player')
+    const id = 'gm-workspace-only'
+    doc.layers = [{ id, name: 'Unannounced encounter', visible: false, locked: true, order: 0 }]
+    for (const [, key] of layerKinds) for (const entity of doc[key]) entity.layerId = id
+    const gm = filterWorldForAudience(doc, 'gm')
+    expect(gm.layers).toEqual(doc.layers)
+    for (const [, key] of layerKinds) expect(gm[key][0].layerId).toBe(id)
+    expect(isLayerHidden(gm.layers, id)).toBe(true)
+    expect(isLayerLocked(doc, id)).toBe(true)
+    expect(isLayerHidden(undefined, id)).toBe(false)
+    expect(isLayerLocked(doc, 'absent')).toBe(false)
+    const player = filterWorldForAudience(doc, 'player')
+    expect(player).toEqual(expected)
+    expect(player).not.toHaveProperty('layers')
+    expect(JSON.stringify(player)).not.toMatch(/gm-workspace-only|Unannounced encounter|layerId/)
+    expect(player.props[0].sightlineSegmentsMm).toEqual(doc.props[0].sightlineSegmentsMm)
+  })
+
+  it('protects locked entities from individual edits, removals and direct layer reassignment', () => {
+    const store = new WorldStore(createCyberpunkHubStarter())
+    const layer = required(store.addLayer('Fixed'))
+    const doc = store.getSnapshot()
+    for (const [kind, key] of layerKinds) expect(store.setEntityLayer({ kind, id: doc[key][0].id }, layer)).toBe(true)
+    expect(store.updateLayer(layer, { locked: true })).toBe(true)
+    const before = store.getSnapshot()
+    const room = doc.rooms[0].id, wall = doc.walls[0].id, area = doc.terrainAreas[0].id, road = doc.paths[0].id
+    const box = doc.props[0].id, lamp = doc.lights[0].id, memo = doc.notes[0].id
+    expect(store.updateRoom(room, { name: 'Changed' })).toBe(false)
+    expect(store.deleteRoom(room)).toBe(false)
+    expect(store.updateWall(wall, { blocksSight: false })).toBe(false)
+    expect(store.deleteWall(wall)).toBe(false)
+    expect(store.updateTerrainArea(area, { priority: 9 })).toBe(false)
+    expect(store.deleteTerrainArea(area)).toBe(false)
+    expect(store.updatePath(road, { widthMm: 1 })).toBe(false)
+    expect(store.deletePath(road)).toBe(false)
+    expect(store.updateProp(box, { name: 'Changed' })).toBe(false)
+    expect(store.deleteProp(box)).toBe(false)
+    expect(store.updateLight(lamp, { intensity: 13 })).toBe(false)
+    expect(store.deleteLight(lamp)).toBe(false)
+    expect(store.updateNote(memo, { text: 'Changed' })).toBe(false)
+    expect(store.deleteNote(memo)).toBe(false)
+    expect(store.setPropSightlines(box, [[{ x: 0, y: 0 }, { x: 10, y: 0 }]])).toBe(false)
+    expect(store.setEntityLayer({ kind: 'prop', id: box }, null)).toBe(false)
+    expect(store.setEntityLayer({ kind: 'prop', id: doc.props[1].id }, layer)).toBe(false)
+    expect(store.updateProp(doc.props[1].id, { layerId: layer })).toBe(false)
+    expect(store.updateLight(lamp, { layerId: undefined })).toBe(false)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.updateLayer(layer, { locked: false })).toBe(true)
+    expect(store.updateProp(box, { name: 'Changed' })).toBe(true)
+  })
+
+  it('preserves a locked shared-wall boundary and its attached door throughout room edits', () => {
+    const store = new WorldStore(createBlankWorld())
+    const { roomId } = required(store.addRoom({ floorId: ground, polygonMm: rect(0, 0, 4000, 4000) }))
+    const wall = verticalWalls(store.getSnapshot(), 4000)[0]
+    const door = required(store.addOpening(wall.id, { kind: 'door', centerOffsetMm: 2000 }))
+    const layer = required(store.addLayer('Fixed boundary'))
+    expect(store.setEntityLayer({ kind: 'wall', id: wall.id }, layer)).toBe(true)
+    expect(store.updateLayer(layer, { locked: true })).toBe(true)
+    const before = store.getSnapshot()
+    expect(store.toggleOpeningState(wall.id, door)).toBe(false)
+    expect(store.updateOpening(wall.id, door, { secret: true })).toBe(false)
+    expect(store.deleteOpening(wall.id, door)).toBe(false)
+    expect(store.addRoom({ floorId: ground, polygonMm: rect(4000, 0, 6000, 1000) })).toBeNull()
+    expect(store.deleteRoom(roomId)).toBe(false)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.updateRoom(roomId, { name: 'Renamed room' })).toBe(true)
+    expect(store.getSnapshot().walls).toEqual(before.walls)
+  })
+
+  it('skips locked props, lights and notes in mixed batches and leaves all-locked batches out of history', () => {
+    const doc = createBlankWorld()
+    const position = { x: 1000, y: 700 }, delta = { x: 45, y: -27 }
+    doc.layers = [{ id: 'fixed', name: 'Fixed', visible: true, locked: true, order: 1 }]
+    const locked: BatchEntityRef[] = [], free: BatchEntityRef[] = []
+    for (const group of ['fixed', 'free']) {
+      const layerId = group === 'fixed' ? 'fixed' : undefined
+      doc.props.push({ ...prop(ground, position), id: group + '-prop', layerId })
+      doc.lights.push({ ...light(ground, position), id: group + '-light', layerId })
+      doc.notes.push({ id: group + '-note', floorId: ground, positionMm: position, kind: 'note', text: group, visibility: 'public', layerId })
+      for (const kind of ['prop', 'light', 'note'] as const) (layerId ? locked : free).push({ kind, id: group + '-' + kind })
+    }
+    const store = new WorldStore(doc), mixed = [...locked, ...free]
+    expect(store.batchMoveEntities(ground, locked, delta)).toBe(false)
+    expect(store.batchRotateProps([locked[0].id], 45)).toBe(false)
+    expect(store.batchDeleteEntities(locked)).toBe(false)
+    expect(store.canUndo()).toBe(false)
+    expect(store.batchMoveEntities(ground, mixed, delta)).toBe(true)
+    for (const key of ['props', 'lights', 'notes'] as const) {
+      expect(store.getSnapshot()[key].map(entity => entity.positionMm)).toEqual([position, { x: 1045, y: 673 }])
+    }
+    expect(store.batchRotateProps([locked[0].id, free[0].id], 45)).toBe(true)
+    expect(store.getSnapshot().props.map(p => p.rotationDeg)).toEqual([0, 45])
+    const rotated = store.getSnapshot()
+    expect(store.batchDeleteEntities(mixed)).toBe(true)
+    for (const key of ['props', 'lights', 'notes'] as const) expect(store.getSnapshot()[key]).toEqual([rotated[key][0]])
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(rotated)
+  })
+})
+
+describe('local prop sightlines', () => {
+  it('fits integer crosses and longitudinal spines inside odd, narrow and deep footprints', () => {
+    const defaults = (category: PropV2['category'], width: number, depth: number) =>
+      buildDefaultPropSightlinesMm({ category, sizeMm: { width, depth, height: 0 } })
+    expect(defaults('boulder', 301, 281)).toEqual([[{ x: -150, y: -140 }, { x: 150, y: 140 }], [{ x: -150, y: 140 }, { x: 150, y: -140 }]])
+    expect(defaults('counter-kitchen', 1601, 301)).toEqual([[{ x: -800, y: 0 }, { x: 800, y: 0 }]])
+    expect(defaults('tool-rack', 1, 7)).toEqual([[{ x: 0, y: -3 }, { x: 0, y: 3 }]])
+    expect(defaults('crate', 1, 1)).toEqual([])
+  })
+
+  it('validates and clears segments atomically, and scales, rotates and rounds endpoints about the prop centre', () => {
+    const store = new WorldStore(createBlankWorld())
+    const id = required(store.addProp(prop(ground, { x: 1000, y: -200 }, { rotationDeg: 90, scale: 1.5 })))
+    const segment: [PointMm, PointMm] = [{ x: -40, y: 20 }, { x: 20, y: -10 }]
+    expect(store.setPropSightlines(id, [segment])).toBe(true)
+    const saved = store.getSnapshot()
+    expect(transformPropSightlinesToWorldMm(saved.props[0])).toEqual([[{ x: 970, y: -260 }, { x: 1015, y: -170 }]])
+    expect(transformPropSightlinesToWorldMm({ ...saved.props[0], rotationDeg: -45, scale: undefined })).toEqual([
+      [{ x: 986, y: -158 }, { x: 1007, y: -221 }],
+    ])
+    expect(transformPropSightlinesToWorldMm({ ...saved.props[0], scale: 0.001 })).toEqual([])
+    const invalidSegments: [PointMm, PointMm][][] = [[[segment[0], segment[0]]], [[{ x: 0.5, y: 0 }, segment[1]]], Array(33).fill(segment)]
+    for (const invalid of invalidSegments) {
+      expect(store.setPropSightlines(id, invalid)).toBe(false)
+    }
+    expect(store.getSnapshot()).toBe(saved)
+    expect(store.setPropSightlines(id, null)).toBe(true)
+    expect(store.getSnapshot().props[0]).not.toHaveProperty('sightlineSegmentsMm')
+    expect(transformPropSightlinesToWorldMm(store.getSnapshot().props[0])).toEqual([])
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(saved)
+    expect(store.redo()).toBe(true)
+    expect(store.setPropSightlines(id, null)).toBe(false)
   })
 })
 

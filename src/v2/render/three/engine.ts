@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
-import type { AtmosphereLightingPreset, WeatherPreset } from '../../core/pack.js'
+import type { AtmosphereLightingPreset, BuiltPropLight, WeatherPreset } from '../../core/pack.js'
 import type { ArtStyle2D, EnvironmentV2, RoofMode, WorldViewV2 } from '../../core/world.js'
 import { buildArchitecture } from './architecture.js'
 import type { ArchitectureScene, ThreeThemePack } from './architecture.js'
@@ -10,7 +10,22 @@ import { ResourceTracker } from './resource-tracker.js'
 import { buildTerrain } from './terrain.js'
 import type { TerrainScene } from './terrain.js'
 
+export type { ThreeQuality } from './prop-adapter.js'
+export interface RenderMetrics3D {
+  drawCalls: number
+  triangles: number
+  geometries: number
+  textures: number
+  quality: ThreeQuality
+}
+
 export type SelectedEntity3D = PropEntity3D
+/** Each sibling is a floor view already filtered for the active audience. */
+export interface StackedFloorView3D {
+  view: WorldViewV2
+  relative: 'below' | 'above'
+}
+
 export type SurfaceTextureMode = 'blend-2d' | 'pure-3d'
 
 const artStyleFilters: Record<ArtStyle2D, string> = {
@@ -28,11 +43,19 @@ interface EngineOptions {
 }
 
 type Atmosphere = ReturnType<typeof atmosphereState>
+const qualityBudgets = {
+  balanced: { pixelRatio: 1, shadowSize: 1024, pointLights: 12 },
+  high: { pixelRatio: 2, shadowSize: 2048, pointLights: 24 },
+} satisfies Record<ThreeQuality, { pixelRatio: number; shadowSize: number; pointLights: number }>
+
+type PointLightSettings = Pick<THREE.PointLight, 'color' | 'intensity' | 'distance' | 'decay'>
 interface LightSource {
-  light: THREE.PointLight
-  position: THREE.Vector3
+  parent: THREE.Object3D
+  offset: THREE.Vector3
+  settings: PointLightSettings
   flicker: number
   phase: number
+  rank: number
 }
 interface MountedSurfaces {
   tracker: ResourceTracker
@@ -179,7 +202,7 @@ class WeatherLayer {
   configure(preset: WeatherPreset, quality: ThreeQuality): void {
     this.targetOpacity = 0
     if (preset.particleKind !== this.kind || preset.particleCount <= 0) return
-    const count = Math.max(1, Math.round(preset.particleCount * (quality === 'high' ? 1 : 0.63)))
+    const count = Math.max(1, Math.round(preset.particleCount * (quality === 'high' ? 1 : 0.5)))
     const stride = this.kind === 'rain' ? 6 : 3
     if (this.positions.length < count * stride) {
       this.positions = new Float32Array(count * stride)
@@ -249,24 +272,30 @@ function mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQualit
   const group = new THREE.Group().add(surfaces.terrain.group, surfaces.architecture.group)
   const tracker = new ResourceTracker()
   try {
+    const lights: LightSource[] = []
+    const collect = (parent: THREE.Object3D, offset: THREE.Vector3, settings: PointLightSettings, flicker = 0) => {
+      if (settings.intensity > 0) lights.push({ parent, offset, settings, flicker, phase: lights.length * 2.39996, rank: 0 })
+    }
+    const addLight = (parent: THREE.Object3D, light: BuiltPropLight) => collect(parent, new THREE.Vector3(light.x, light.y, light.z),
+      { color: new THREE.Color(light.color), intensity: light.intensity, distance: light.distance, decay: 2 }, light.flicker)
     const props = new Map<string, PropNode3D>()
     for (const prop of view.props) {
-      const node = buildPropNode(prop, view, pack, tracker, quality)
+      const node = buildPropNode(prop, view, pack, tracker, quality, addLight)
+      // Legacy pack meshes can contain native lights. Anchor them to the prop so a later model swap preserves their offsets.
+      for (const light of node.getObjectsByProperty('isPointLight', true) as THREE.PointLight[]) {
+        const offset = node.worldToLocal(light.getWorldPosition(new THREE.Vector3()))
+        collect(node, offset, light, Number(light.userData.flicker) || 0)
+        for (const child of [...light.children]) light.parent?.attach(child)
+        light.removeFromParent()
+        light.dispose()
+      }
       props.set(prop.id, node)
       group.add(node)
     }
     for (const light of view.lights) {
-      const source = new THREE.PointLight(light.color, light.intensity, light.radiusMm / 1000, 2)
-      source.position.set(light.positionMm.x / 1000, light.elevationMm / 1000, light.positionMm.y / 1000)
-      source.userData.flicker = light.flicker ?? 0
-      group.add(source)
+      addLight(group, { x: light.positionMm.x / 1000, y: light.elevationMm / 1000, z: light.positionMm.y / 1000,
+        color: light.color, intensity: light.intensity, distance: light.radiusMm / 1000, flicker: light.flicker })
     }
-    const lights: LightSource[] = []
-    group.traverse(node => {
-      if (!(node instanceof THREE.PointLight)) return
-      node.layers.disableAll() // The pooled lights are the only point lights submitted to the renderer.
-      lights.push({ light: node, position: new THREE.Vector3(), flicker: Number(node.userData.flicker) || 0, phase: lights.length * 2.39996 })
-    })
     const { x, y, width, height } = view.boundsMm
     const datum = view.floor.elevationMm / 1000
     const bounds = new THREE.Box3(
@@ -281,6 +310,63 @@ function mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQualit
   }
 }
 
+function mountStackedFloor({ view, relative }: StackedFloorView3D, active: MountedView, tracker: ResourceTracker,
+  quality: ThreeQuality, mode: SurfaceTextureMode): THREE.Group {
+  const ghost = relative === 'above'
+  const floor = new THREE.Group()
+  floor.name = 'stacked-floor-' + relative
+  floor.userData.floorId = view.floor.id
+  const datum = view.floor.elevationMm / 1000
+  floor.position.y = (view.floor.elevationMm - active.view.floor.elevationMm) / 1000
+    || (view.floor.index - active.view.floor.index) * 3 || (ghost ? 3 : -3)
+  // The builders emit absolute elevations. Rebase once before placing this floor relative to the active datum.
+  const content = new THREE.Group()
+  content.position.y = -datum
+  floor.add(content)
+  const terrain = buildTerrain(view, active.pack, tracker, mode, false)
+  const architecture = buildArchitecture({ ...view, buildings: [] }, active.pack, tracker, mode)
+  content.add(terrain.group, architecture.group)
+
+  const styled = new WeakSet<THREE.Material>()
+  const propVariants = new WeakMap<THREE.Material, THREE.Material>()
+  function floorMaterial(source: THREE.Material, prop: boolean): THREE.Material {
+    if (styled.has(source)) return source
+    const cached = propVariants.get(source)
+    if (cached) return cached
+    // Hero instances can share a source material across upper and lower floors in this tracker.
+    const material = prop ? tracker.trackMaterial(source.clone()) : source
+    if (prop) propVariants.set(source, material)
+    material.opacity = ghost ? 0.28 : 0.92
+    if (ghost) {
+      material.transparent = true
+      material.depthWrite = false
+    } else if ('color' in material && material.color instanceof THREE.Color) {
+      material.color.multiplyScalar(0.83)
+    }
+    styled.add(material)
+    return material
+  }
+  function styleObject(node: THREE.Object3D, prop: boolean): void {
+    if (!prop && node.userData.privacyMask) return
+    if (node instanceof THREE.Light) node.layers.disableAll()
+    if (node instanceof THREE.Mesh || node instanceof THREE.Line || node instanceof THREE.Points || node instanceof THREE.Sprite) {
+      if (ghost) node.castShadow = false
+      node.material = Array.isArray(node.material) ? node.material.map(m => floorMaterial(m, prop)) : floorMaterial(node.material, prop)
+    }
+    for (const child of node.children) styleObject(child, prop)
+  }
+  styleObject(content, false)
+  for (const prop of view.props) {
+    // Context floors are unlit by their own props.
+    const node = buildPropNode(prop, view, active.pack, tracker, quality, () => {})
+    styleObject(node, true)
+    // Embedded GLBs and pack models replace their initial representation asynchronously.
+    node.addEventListener('childadded', ({ child }) => { if (!tracker.isDisposed()) styleObject(child, true) })
+    content.add(node)
+  }
+  return floor
+}
+
 export class SceneweaveThreeEngine {
   private readonly scene = new THREE.Scene()
   private readonly tracker = new ResourceTracker()
@@ -289,14 +375,16 @@ export class SceneweaveThreeEngine {
   private readonly controls: OrbitControls
   private readonly browser: Window
   private readonly observer?: ResizeObserver
-  private readonly quality: ThreeQuality
+  private quality: ThreeQuality
   private readonly onSelect?: (hit: SelectedEntity3D | null) => void
   private readonly sky = buildSky(this.tracker)
   private readonly fog = new THREE.Fog('#d0d6d9', 35, 110)
   private readonly sun = new THREE.DirectionalLight('#fff1d7', 2)
   private readonly hemisphere = new THREE.HemisphereLight('#bddaff', '#6e5647', 1.1)
   private readonly ambient = new THREE.AmbientLight('#fff2e6', 0.25)
-  private readonly pointPool: THREE.PointLight[]
+  private readonly pointPool: THREE.PointLight[] = []
+  private readonly lightPosition = new THREE.Vector3()
+  private readonly rankedCameraPosition = new THREE.Vector3()
   private readonly sunDirection = new THREE.Vector3(-0.5, 1, 0.46).normalize()
   private readonly sunTarget = new THREE.Quaternion()
   private readonly sunOrientation = new THREE.Quaternion()
@@ -307,6 +395,8 @@ export class SceneweaveThreeEngine {
   private readonly pointer = new THREE.Vector2()
   private press?: { id: number; x: number; y: number }
   private mounted?: MountedView
+  private siblingViews: readonly StackedFloorView3D[] = []
+  private multiFloorGroup?: { group: THREE.Group; tracker: ResourceTracker; bounds: THREE.Box3 }
   private targetAtmosphere?: Atmosphere
   private selectedId: string | null = null
   private roofMode: RoofMode = 'exterior'
@@ -333,21 +423,21 @@ export class SceneweaveThreeEngine {
     this.renderer.shadowMap.type = THREE.PCFShadowMap
     const canvas = this.renderer.domElement
     canvas.style.display = 'block'
+    canvas.style.touchAction = 'none'
     container.appendChild(canvas)
 
     this.controls = new OrbitControls(this.camera, canvas)
+    if (THREE.TOUCH) this.controls.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN }
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.085
     this.controls.maxPolarAngle = Math.PI * 0.47
     this.controls.minDistance = 0.55
     this.sun.castShadow = true
-    this.sun.shadow.mapSize.set(2048, 2048)
     this.sun.shadow.bias = -0.0004
     this.sun.shadow.normalBias = 0.025
     this.sun.shadow.radius = 2.3
-    this.pointPool = Array.from({ length: this.quality === 'high' ? 8 : 4 }, () => new THREE.PointLight(0xffffff, 0, 1, 2))
     this.scene.fog = this.fog
-    this.scene.add(this.sky.dome, this.sun, this.sun.target, this.hemisphere, this.ambient, this.ring, ...this.pointPool,
+    this.scene.add(this.sky.dome, this.sun, this.sun.target, this.hemisphere, this.ambient, this.ring,
       ...this.weather.map(layer => layer.object))
 
     canvas.addEventListener('pointerdown', this.onPointerDown)
@@ -358,14 +448,41 @@ export class SceneweaveThreeEngine {
       this.observer = new ResizeObserver(() => this.resize())
       this.observer.observe(container)
     }
-    this.resize()
+    this.applyQualityBudget()
     this.setCameraPreset('overview')
     this.frameId = this.browser.requestAnimationFrame(this.animate)
   }
 
   loadView(view: WorldViewV2, pack: ThreeThemePack): void {
     if (this.disposed) throw new Error('The Three.js engine has been disposed')
-    const next = mountView(view, pack, this.quality, this.surfaceTextureMode)
+    this.installView(mountView(view, pack, this.quality, this.surfaceTextureMode))
+  }
+
+  getQuality(): ThreeQuality {
+    return this.quality
+  }
+
+  setQuality(quality: ThreeQuality): void {
+    if (this.disposed || quality === this.quality) return
+    const mounted = this.mounted
+    const next = mounted && mountView(mounted.view, mounted.pack, quality, this.surfaceTextureMode)
+    this.quality = quality
+    this.applyQualityBudget()
+    if (next) this.installView(next)
+  }
+
+  private applyQualityBudget(): void {
+    const { shadowSize } = qualityBudgets[this.quality]
+    const shadow = this.sun.shadow
+    shadow.map?.dispose()
+    shadow.map = null
+    shadow.mapSize.set(shadowSize, shadowSize)
+    shadow.needsUpdate = true
+    this.resize()
+  }
+
+  private installView(next: MountedView): void {
+    const { view } = next
     const previous = this.mounted
     const sameFloor = previous?.view.sourceId === view.sourceId && previous.view.floor.id === view.floor.id
     const previousSelection = this.selectedId
@@ -379,17 +496,67 @@ export class SceneweaveThreeEngine {
     }
     this.mounted = next
     this.scene.add(next.group)
+    if (previous && (!sameFloor || previous.view.audience !== view.audience)) this.siblingViews = []
+    this.refreshMultiFloorContext()
     if (!sameFloor) this.setCameraPreset(this.preset)
     else this.updateCameraRange(next)
     next.surfaces.architecture.applyRoofMode(this.roofMode, this.camera.position)
     this.setEnvironment(view.environment)
     this.applyAtmosphere(previous ? 0 : 1)
     this.fitSunShadow()
+    this.resizeLightPool(Math.min(next.lights.length, qualityBudgets[this.quality].pointLights))
     this.rankLights(next)
-    this.updateLights()
     this.updateSelectionRing()
     this.renderFrame()
     if (previousSelection && !preserveSelection) this.onSelect?.(null)
+  }
+
+  setMultiFloorContext(siblings: readonly StackedFloorView3D[]): void {
+    if (this.disposed) return
+    this.siblingViews = [...siblings]
+    const wasStacked = Boolean(this.multiFloorGroup)
+    this.refreshMultiFloorContext()
+    if (this.mounted) {
+      if (wasStacked !== Boolean(this.multiFloorGroup)) this.setCameraPreset(this.preset)
+      else this.updateCameraRange(this.mounted)
+      this.fitSunShadow()
+      this.renderFrame()
+    }
+  }
+
+  private refreshMultiFloorContext(): void {
+    if (this.multiFloorGroup) {
+      this.multiFloorGroup.group.removeFromParent()
+      this.multiFloorGroup.tracker.disposeAll()
+      this.multiFloorGroup = undefined
+      this.renderer.renderLists.dispose()
+    }
+    const active = this.mounted
+    if (!active) return
+    const seen = new Set([active.view.floor.id])
+    this.siblingViews = this.siblingViews.filter(({ view }) => {
+      if (view.audience !== active.view.audience || view.sourceId !== active.view.sourceId || view.packId !== active.view.packId
+        || seen.has(view.floor.id)) return false
+      seen.add(view.floor.id)
+      return true
+    })
+    const plinth = active.surfaces.terrain.group.getObjectByName('diorama-plinth')
+    plinth?.traverse(node => node.layers.enable(0))
+    if (!this.siblingViews.length) return
+    const group = new THREE.Group()
+    group.name = 'multi-floor-context'
+    group.position.y = active.datum
+    const tracker = new ResourceTracker()
+    try {
+      for (const sibling of this.siblingViews) group.add(mountStackedFloor(sibling, active, tracker, this.quality, this.surfaceTextureMode))
+      this.multiFloorGroup = { group, tracker, bounds: new THREE.Box3().setFromObject(group) }
+      this.scene.add(group)
+      // Let lower rooms show through the display base. The active export geometry stays intact.
+      if (this.siblingViews.some(sibling => sibling.relative === 'below')) plinth?.traverse(node => node.layers.disable(0))
+    } catch (error) {
+      tracker.disposeAll()
+      throw error
+    }
   }
 
   setSurfaceTextureMode(mode: SurfaceTextureMode): void {
@@ -408,7 +575,10 @@ export class SceneweaveThreeEngine {
       this.renderer.renderLists.dispose()
     }
     this.surfaceTextureMode = mode
-    if (mounted) this.renderFrame()
+    if (mounted) {
+      this.refreshMultiFloorContext()
+      this.renderFrame()
+    }
   }
 
   setRoofMode(mode: RoofMode): void {
@@ -424,6 +594,7 @@ export class SceneweaveThreeEngine {
     this.setArtStyle2D(environment.artStyle2D)
     const mounted = this.mounted
     if (!mounted) return
+    if (environment !== mounted.view.environment) mounted.view = { ...mounted.view, environment }
     const { lighting, weather } = mounted.pack.getAtmosphere(environment.timeOfDay, environment.weather)
     this.targetAtmosphere = atmosphereState(lighting, weather, environment)
     for (const layer of this.weather) layer.configure(weather, this.quality)
@@ -432,8 +603,10 @@ export class SceneweaveThreeEngine {
   setCameraPreset(preset: CameraPreset): void {
     this.preset = preset
     const mounted = this.mounted
+    const bounds = mounted && this.displayBounds(mounted)
     const center = mounted?.center.clone() ?? new THREE.Vector3()
-    const radius = mounted ? Math.max(1, mounted.bounds.getSize(new THREE.Vector3()).length() / 2) : 6
+    if (this.multiFloorGroup && bounds && preset !== 'street') bounds.getCenter(center)
+    const radius = bounds ? Math.max(1, bounds.getSize(new THREE.Vector3()).length() / 2) : 6
     const halfFov = THREE.MathUtils.degToRad(this.camera.fov / 2)
     const angle = Math.min(halfFov, Math.atan(Math.tan(halfFov) * this.camera.aspect))
     let direction = new THREE.Vector3(0.86, 0.84, 1)
@@ -483,20 +656,32 @@ export class SceneweaveThreeEngine {
     return this.disposed ? null : (this.mounted?.group ?? null)
   }
 
+  getRenderMetrics(): RenderMetrics3D {
+    const { render, memory } = this.renderer.info
+    return {
+      drawCalls: this.disposed ? 0 : render.calls,
+      triangles: this.disposed ? 0 : render.triangles,
+      geometries: this.disposed ? 0 : memory.geometries,
+      textures: this.disposed ? 0 : memory.textures,
+      quality: this.quality,
+    }
+  }
+
   getStats() {
-    const { triangles, calls } = this.renderer.info.render
+    const { triangles, drawCalls } = this.getRenderMetrics()
     const persistent = this.tracker.getStats()
     const props = this.mounted?.tracker.getStats()
     const surfaces = this.mounted?.surfaces.tracker.getStats()
+    const siblings = this.multiFloorGroup?.tracker.getStats()
     const propTiers = { A: 0, B: 0, C: 0 }
     for (const prop of this.mounted?.props.values() ?? []) propTiers[prop.userData.entity.tier]++
     return {
-      triangles: this.disposed ? 0 : triangles,
-      calls: this.disposed ? 0 : calls,
+      triangles,
+      calls: drawCalls,
       tracked: {
-        geometries: persistent.geometries + (props?.geometries ?? 0) + (surfaces?.geometries ?? 0),
-        materials: persistent.materials + (props?.materials ?? 0) + (surfaces?.materials ?? 0),
-        textures: persistent.textures + (props?.textures ?? 0) + (surfaces?.textures ?? 0),
+        geometries: persistent.geometries + (props?.geometries ?? 0) + (surfaces?.geometries ?? 0) + (siblings?.geometries ?? 0),
+        materials: persistent.materials + (props?.materials ?? 0) + (surfaces?.materials ?? 0) + (siblings?.materials ?? 0),
+        textures: persistent.textures + (props?.textures ?? 0) + (surfaces?.textures ?? 0) + (siblings?.textures ?? 0),
       },
       propTiers,
       activeLights: this.activeLights,
@@ -507,7 +692,7 @@ export class SceneweaveThreeEngine {
     if (this.disposed) return
     const width = Math.max(1, this.container.clientWidth)
     const height = Math.max(1, this.container.clientHeight)
-    const ratio = Math.min(this.browser.devicePixelRatio || 1, 2)
+    const ratio = Math.min(this.browser.devicePixelRatio || 1, qualityBudgets[this.quality].pixelRatio)
     if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio)
     this.renderer.setSize(width, height)
     this.camera.aspect = this.container.clientWidth && this.container.clientHeight ? width / height : 1
@@ -525,6 +710,10 @@ export class SceneweaveThreeEngine {
     canvas.removeEventListener('pointerup', this.onPointerUp)
     canvas.removeEventListener('pointercancel', this.onPointerCancel)
     this.controls.dispose()
+    this.multiFloorGroup?.tracker.disposeAll()
+    this.multiFloorGroup = undefined
+    this.siblingViews = []
+    this.resizeLightPool(0)
     this.scene.clear()
     this.mounted?.surfaces.tracker.disposeAll()
     this.mounted?.tracker.disposeAll()
@@ -539,8 +728,12 @@ export class SceneweaveThreeEngine {
     canvas.remove()
   }
 
+  private displayBounds(mounted: MountedView): THREE.Box3 {
+    return this.multiFloorGroup ? mounted.bounds.clone().union(this.multiFloorGroup.bounds) : mounted.bounds
+  }
+
   private updateCameraRange(mounted: MountedView, distance = 0): void {
-    const span = mounted.bounds.getSize(new THREE.Vector3()).length()
+    const span = this.displayBounds(mounted).getSize(new THREE.Vector3()).length()
     this.controls.maxDistance = Math.max(35, span * 4, distance)
     this.camera.far = Math.max(300, span * 8, distance * 2)
     this.camera.updateProjectionMatrix()
@@ -549,7 +742,8 @@ export class SceneweaveThreeEngine {
   private fitSunShadow(): void {
     const mounted = this.mounted
     if (!mounted) return
-    const { bounds, center } = mounted
+    const bounds = this.displayBounds(mounted)
+    const center = this.multiFloorGroup ? bounds.getCenter(new THREE.Vector3()) : mounted.center
     const span = bounds.getSize(new THREE.Vector3()).length()
     this.sun.target.position.copy(center)
     this.sun.position.copy(center).addScaledVector(this.sunDirection, Math.max(12, span * 1.25))
@@ -568,32 +762,43 @@ export class SceneweaveThreeEngine {
     shadowCamera.updateProjectionMatrix()
   }
 
-  private rankLights(mounted: MountedView): void {
-    const { lights, center } = mounted
-    const ranks = new Map<LightSource, number>()
-    for (const source of lights) {
-      source.light.getWorldPosition(source.position)
-      const distance = Math.hypot(source.position.x - center.x, source.position.z - center.z)
-      ranks.set(source, source.light.intensity / (1 + distance / Math.max(2, source.light.distance)))
+  private resizeLightPool(count: number): void {
+    for (const light of this.pointPool.splice(count)) {
+      light.removeFromParent()
+      light.dispose()
     }
-    lights.sort((a, b) => ranks.get(b)! - ranks.get(a)!)
+    while (this.pointPool.length < count) {
+      const light = new THREE.PointLight()
+      this.pointPool.push(light)
+      this.scene.add(light)
+    }
+  }
+
+  private rankLights({ lights }: MountedView): void {
+    this.rankedCameraPosition.copy(this.camera.position)
+    if (lights.length <= this.pointPool.length) return
+    for (const source of lights) {
+      source.parent.localToWorld(this.lightPosition.copy(source.offset))
+      const distanceSq = this.lightPosition.distanceToSquared(this.camera.position)
+      source.rank = source.settings.intensity / (1 + distanceSq / Math.max(4, source.settings.distance ** 2))
+    }
+    lights.sort((a, b) => b.rank - a.rank)
   }
 
   private updateLights(): void {
+    const mounted = this.mounted
     this.activeLights = 0
+    if (!mounted) return
+    if (this.camera.position.distanceToSquared(this.rankedCameraPosition) > 0.01) this.rankLights(mounted)
     for (const [index, light] of this.pointPool.entries()) {
-      const source = this.mounted?.lights[index]
-      if (!source || source.light.intensity <= 0) {
-        light.intensity = 0
-        continue
-      }
-      source.light.getWorldPosition(light.position)
-      light.color.copy(source.light.color)
-      light.distance = source.light.distance
-      light.decay = source.light.decay
+      const source = mounted.lights[index]
+      source.parent.localToWorld(light.position.copy(source.offset))
+      light.color.copy(source.settings.color)
+      light.distance = source.settings.distance
+      light.decay = source.settings.decay
       const phase = source.phase
       const flicker = Math.min(1, source.flicker) * (0.65 * Math.sin(this.elapsed * 7.4 + phase) + 0.35 * Math.sin(this.elapsed * 13.1 + phase * 2.1))
-      light.intensity = source.light.intensity * this.pointMultiplier * (1 + flicker)
+      light.intensity = source.settings.intensity * this.pointMultiplier * (1 + flicker)
       if (light.intensity > 0) this.activeLights++
     }
   }
@@ -641,6 +846,7 @@ export class SceneweaveThreeEngine {
   }
 
   private renderFrame(): void {
+    this.updateLights()
     this.sky.dome.position.copy(this.camera.position)
     this.renderer.render(this.scene, this.camera)
   }
@@ -662,7 +868,6 @@ export class SceneweaveThreeEngine {
       }
       for (const layer of this.weather) layer.update(this.elapsed, 1 - Math.exp(-dt * 5), bounds)
     }
-    this.updateLights()
     this.renderFrame()
   }
 
@@ -693,7 +898,7 @@ export class SceneweaveThreeEngine {
     let selected: string | null = null
     for (const { object } of this.raycaster.intersectObject(this.mounted.group)) {
       let hit: PropEntity3D | undefined
-      let visible = object.name !== 'window-pane' && object.name !== 'water-surface'
+      let visible = object.name !== 'window-pane' && object.name !== 'water-surface' && object.name !== 'shallow-water-rim'
       for (let node: THREE.Object3D | null = object; node && visible; node = node.parent) {
         visible = node.visible && node.name !== 'gm-privacy-overlay'
         if (node.parent === this.mounted.group) hit = node.userData.entity as PropEntity3D | undefined

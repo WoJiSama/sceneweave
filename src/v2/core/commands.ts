@@ -7,11 +7,61 @@ import type { AddRoomInput } from './topology.js'
 import { assertSafeJsonKeys, environmentSchema, parseWorldBlueprint, propSchema, roofSchema } from './validate.js'
 import type {
   BoundsMm, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, Id, LightV2, NoteV2, OpeningV2, PathV2, PointMm, PropV2,
-  RoomV2, RoofSpecV2, TerrainAreaV2, WallStyleKind, WallV2, WorldDocumentV2,
+  RoomV2, RoofSpecV2, TerrainAreaV2, UserLayerV2, WallStyleKind, WallV2, WorldDocumentV2,
 } from './world.js'
 
 export type { AddRoomInput } from './topology.js'
 export type BatchEntityRef = { kind: 'prop' | 'light' | 'note'; id: Id }
+
+const layerCollections = {
+  room: 'rooms', wall: 'walls', terrainArea: 'terrainAreas', path: 'paths', prop: 'props', light: 'lights', note: 'notes',
+} as const
+export type LayerEntityRef = { kind: keyof typeof layerCollections; id: Id }
+
+export function isLayerLocked(doc: Pick<WorldDocumentV2, 'layers'>, layerId?: Id): boolean {
+  return layerId !== undefined && !!doc.layers?.some(layer => layer.id === layerId && layer.locked)
+}
+
+export function isLayerHidden(layers: readonly UserLayerV2[] | undefined, layerId?: Id): boolean {
+  return layerId !== undefined && !!layers?.some(layer => layer.id === layerId && !layer.visible)
+}
+
+const longitudinalProps = new Set<PropV2['category']>([
+  'trestle-table', 'watch-table', 'counter-kitchen', 'tool-rack', 'wooden-bench', 'stone-bench', 'bridge-rail', 'fallen-log',
+])
+
+export function buildDefaultPropSightlinesMm(prop: Pick<PropV2, 'sizeMm' | 'category'>): [PointMm, PointMm][] {
+  const { width, depth } = prop.sizeMm
+  const x = Math.floor(width / 2), y = Math.floor(depth / 2)
+  // A 1 × 1 mm footprint contains only one integer point.
+  if (!x && !y) return []
+  if (!x || !y || longitudinalProps.has(prop.category) || Math.max(width, depth) >= 1.5 * Math.min(width, depth)) {
+    return width >= depth ? [[{ x: -x, y: 0 }, { x, y: 0 }]] : [[{ x: 0, y: -y }, { x: 0, y }]]
+  }
+  return [[{ x: -x, y: -y }, { x, y }], [{ x: -x, y }, { x, y: -y }]]
+}
+
+export function propRotationAxes(rotationDeg: number) {
+  const radians = (rotationDeg % 360) * Math.PI / 180
+  const cos = Math.cos(radians), sin = Math.sin(radians)
+  return rotationDeg % 90 === 0 ? { cos: Math.round(cos), sin: Math.round(sin) } : { cos, sin }
+}
+
+export function transformPropSightlinesToWorldMm(prop: PropV2): [PointMm, PointMm][] {
+  if (!prop.sightlineSegmentsMm?.length) return []
+  const { cos, sin } = propRotationAxes(prop.rotationDeg)
+  const scale = prop.scale ?? 1
+  const transform = ({ x, y }: PointMm): PointMm => ({
+    x: Math.round(prop.positionMm.x + (x * cos - y * sin) * scale) + 0,
+    y: Math.round(prop.positionMm.y + (x * sin + y * cos) * scale) + 0,
+  })
+  const segments: [PointMm, PointMm][] = []
+  for (const [a, b] of prop.sightlineSegmentsMm) {
+    const start = transform(a), end = transform(b)
+    if (start.x !== end.x || start.y !== end.y) segments.push([start, end])
+  }
+  return segments
+}
 
 export class UndoStack<T> {
   private readonly past: T[] = []
@@ -66,6 +116,37 @@ function sameValue(a: object, b: object): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
 }
 
+function worldIdsWithLayers(doc: WorldDocumentV2): Set<Id> {
+  const ids = worldEntityIds(doc)
+  for (const layer of doc.layers ?? []) ids.add(layer.id)
+  return ids
+}
+
+function canAssignLayer(doc: WorldDocumentV2, layerId?: Id): boolean {
+  return layerId === undefined || (!!doc.layers?.some(layer => layer.id === layerId) && !isLayerLocked(doc, layerId))
+}
+
+function withEntityLayer<T extends { layerId?: Id }>(entity: T, layerId: Id | null): T {
+  const next = { ...entity }
+  if (layerId === null) delete next.layerId
+  else next.layerId = layerId
+  return next
+}
+
+/** Check the complete atomic edit, including indirect changes to shared walls and room occupants. */
+function preservesLockedEntities(before: WorldDocumentV2, after: WorldDocumentV2): boolean {
+  if (!before.layers?.some(layer => layer.locked)) return true
+  const lockedIds = new Set(before.layers.filter(layer => layer.locked).map(layer => layer.id))
+  const locked = (entity: { layerId?: Id }) => entity.layerId !== undefined && lockedIds.has(entity.layerId)
+  for (const key of Object.values(layerCollections)) {
+    if (before[key] === after[key]) continue
+    const previous = before[key].filter(locked)
+    const next = after[key].filter(locked)
+    if (previous.length !== next.length || previous.some((entity, i) => entity !== next[i] && !sameValue(entity, next[i]))) return false
+  }
+  return true
+}
+
 function pickPatch<T extends object>(patch: T, keys: readonly (keyof T)[]): Partial<T> {
   const picked: Partial<T> = {}
   for (const key of keys) if (Object.hasOwn(patch, key)) picked[key] = patch[key]
@@ -118,7 +199,7 @@ export class WorldStore {
   constructor(doc: WorldDocumentV2) {
     const initial = freezeSnapshot(parseWorldBlueprint(doc))
     this.history = new UndoStack(initial)
-    this.reservedIds = worldEntityIds(initial)
+    this.reservedIds = worldIdsWithLayers(initial)
   }
 
   getSnapshot = (): WorldDocumentV2 => this.history.getSnapshot()
@@ -135,18 +216,18 @@ export class WorldStore {
 
   private commit(next: WorldDocumentV2): boolean {
     if (!this.history.push(freezeSnapshot(next))) return false
-    for (const id of worldEntityIds(next)) this.reservedIds.add(id)
+    for (const id of worldIdsWithLayers(next)) this.reservedIds.add(id)
     return this.notify()
   }
 
-  private edit<T>(input: unknown, apply: (doc: WorldDocumentV2) => EditResult<T> | null): T | null {
+  private edit<T>(input: unknown, apply: (doc: WorldDocumentV2) => EditResult<T> | null, protectLayers = true): T | null {
     const before = this.getSnapshot()
     let next: EditResult<T> | null
     let validated: WorldDocumentV2
     try {
       assertSafeJsonKeys(input)
       next = apply(before)
-      if (!next || next.doc === before) return null
+      if (!next || next.doc === before || (protectLayers && !preservesLockedEntities(before, next.doc))) return null
       validated = parseWorldBlueprint(next.doc)
     } catch {
       return null
@@ -154,11 +235,11 @@ export class WorldStore {
     return !sameValue(before, validated) && this.commit(validated) ? next.result : null
   }
 
-  private change(input: unknown, apply: (doc: WorldDocumentV2) => WorldDocumentV2 | null): boolean {
+  private change(input: unknown, apply: (doc: WorldDocumentV2) => WorldDocumentV2 | null, protectLayers = true): boolean {
     return this.edit(input, doc => {
       const next = apply(doc)
       return next && { doc: next, result: true }
-    }) === true
+    }, protectLayers) === true
   }
 
   private entityId(doc: WorldDocumentV2, kind: string, requested?: Id): Id | null {
@@ -168,7 +249,7 @@ export class WorldStore {
 
   private addOnFloor<K extends EditableCollection>(key: K, kind: string, input: NewEntity<EditableEntity<K>>): Id | null {
     return this.edit(input, doc => {
-      if (!doc.floors.some(floor => floor.id === input.floorId)) return null
+      if (!doc.floors.some(floor => floor.id === input.floorId) || !canAssignLayer(doc, input.layerId)) return null
       if ('roomId' in input && !roomExistsOnFloor(doc, input.roomId, input.floorId)) return null
       const id = this.entityId(doc, kind, input.id)
       return id ? { doc: { ...doc, [key]: [...doc[key], { ...input, id }] }, result: id } : null
@@ -181,6 +262,7 @@ export class WorldStore {
       const index = entities.findIndex(entity => entity.id === id)
       if (index < 0) return null
       const before = entities[index]
+      if (!canAssignLayer(doc, patch.layerId)) return null
       if ('roomId' in patch && !roomExistsOnFloor(doc, patch.roomId, before.floorId)) return null
       const next = { ...before, ...patch, id: before.id, floorId: before.floorId }
       return { ...doc, [key]: entities.with(index, next) }
@@ -203,7 +285,7 @@ export class WorldStore {
   }
 
   replaceDocument(doc: WorldDocumentV2): boolean {
-    return this.change(undefined, () => doc)
+    return this.change(undefined, () => doc, false)
   }
 
   setEnvironment(patch: Partial<EnvironmentV2>): boolean {
@@ -211,6 +293,46 @@ export class WorldStore {
     assertSafeJsonKeys(patch)
     const environment = environmentSchema.parse({ ...doc.environment, ...patch })
     return !sameValue(environment, doc.environment) && this.commit({ ...doc, environment })
+  }
+
+  addLayer(name: string): Id | null {
+    return this.edit(name, doc => {
+      const layers = doc.layers ?? []
+      const id = createWorldIdAllocator(doc, this.reservedIds)('layer')
+      const lastOrder = layers.reduce((highest, layer) => Math.max(highest, layer.order), -1)
+      const order = Math.min(lastOrder + 1, Number.MAX_SAFE_INTEGER)
+      return { doc: { ...doc, layers: [...layers, { id, name, order, visible: true, locked: false }] }, result: id }
+    })
+  }
+
+  updateLayer(layerId: Id, patch: Partial<Pick<UserLayerV2, 'name' | 'visible' | 'locked' | 'order'>>): boolean {
+    return this.change(patch, doc => {
+      const layers = doc.layers ?? []
+      const index = layers.findIndex(layer => layer.id === layerId)
+      if (index < 0) return null
+      const fields = pickPatch(patch, ['name', 'visible', 'locked', 'order'])
+      return { ...doc, layers: layers.with(index, { ...layers[index], ...fields }) }
+    })
+  }
+
+  deleteLayer(layerId: Id): boolean {
+    return this.change(layerId, doc => {
+      if (!doc.layers?.some(layer => layer.id === layerId)) return null
+      const clear = <T extends { layerId?: Id }>(entity: T) => entity.layerId === layerId ? withEntityLayer(entity, null) : entity
+      return { ...doc, layers: doc.layers.filter(layer => layer.id !== layerId), rooms: doc.rooms.map(clear), walls: doc.walls.map(clear),
+        terrainAreas: doc.terrainAreas.map(clear), paths: doc.paths.map(clear), props: doc.props.map(clear),
+        lights: doc.lights.map(clear), notes: doc.notes.map(clear) }
+    }, false)
+  }
+
+  setEntityLayer(ref: LayerEntityRef, layerId: Id | null): boolean {
+    return this.change({ ref, layerId }, doc => {
+      if (layerId !== null && !canAssignLayer(doc, layerId)) return null
+      const key = layerCollections[ref.kind]
+      const entity = doc[key].find(item => item.id === ref.id)
+      if (!entity || isLayerLocked(doc, entity.layerId) || entity.layerId === (layerId ?? undefined)) return null
+      return { ...doc, [key]: doc[key].map(item => item === entity ? withEntityLayer(item, layerId) : item) }
+    })
   }
 
   addFloor(input: { name: string; elevationMm?: number; boundsMm?: BoundsMm }): Id | null {
@@ -361,7 +483,7 @@ export class WorldStore {
     if (wallIndex < 0) return false
     const wall = doc.walls[wallIndex]
     const index = wall.openings.findIndex(opening => opening.id === openingId)
-    if (index < 0 || wall.openings[index].locked) return false
+    if (index < 0 || wall.openings[index].locked || isLayerLocked(doc, wall.layerId)) return false
     const opening = wall.openings[index]
     const state = opening.state === 'open' ? 'closed' : 'open'
     const openings = wall.openings.with(index, { ...opening, state })
@@ -420,6 +542,7 @@ export class WorldStore {
   addProp(input: NewEntity<PropV2>, asset?: EmbeddedAssetV2): Id | null {
     return this.edit({ input, asset }, doc => {
       if (!doc.floors.some(floor => floor.id === input.floorId) || !roomExistsOnFloor(doc, input.roomId, input.floorId)) return null
+      if (!canAssignLayer(doc, input.layerId)) return null
       let assets = doc.assets
       let prop = input
       if (asset) {
@@ -443,9 +566,22 @@ export class WorldStore {
     const index = doc.props.findIndex(prop => prop.id === propId)
     if (index < 0) return false
     const before = doc.props[index]
+    if (isLayerLocked(doc, before.layerId)) return false
     assertSafeJsonKeys(patch)
+    if (!canAssignLayer(doc, patch.layerId)) return false
     const prop = propSchema.parse({ ...before, ...patch, id: before.id, floorId: before.floorId })
     return !sameValue(prop, before) && this.commit({ ...doc, props: doc.props.with(index, prop) })
+  }
+
+  setPropSightlines(propId: Id, segmentsMm: [PointMm, PointMm][] | null): boolean {
+    return this.change(segmentsMm, doc => {
+      const index = doc.props.findIndex(prop => prop.id === propId)
+      if (index < 0) return null
+      const prop = { ...doc.props[index] }
+      if (segmentsMm === null) delete prop.sightlineSegmentsMm
+      else prop.sightlineSegmentsMm = segmentsMm
+      return { ...doc, props: doc.props.with(index, prop) }
+    })
   }
 
   duplicateProp(propId: Id, offsetMm: PointMm = { x: 300, y: 300 }): Id | null {
@@ -507,7 +643,7 @@ export class WorldStore {
       const ids = batchIds(items)
       const rooms = doc.rooms.filter(room => room.floorId === floorId)
       const move = <T extends MovableEntity>(entities: T[], selected: Set<Id>) => entities.map(entity =>
-        entity.floorId === floorId && selected.has(entity.id) ? translateEntity(entity, offset, rooms) : entity)
+        entity.floorId === floorId && selected.has(entity.id) && !isLayerLocked(doc, entity.layerId) ? translateEntity(entity, offset, rooms) : entity)
       return { ...doc, props: move(doc.props, ids.prop), lights: move(doc.lights, ids.light), notes: move(doc.notes, ids.note) }
     })
   }
@@ -517,7 +653,7 @@ export class WorldStore {
       if (!Number.isFinite(deltaDeg)) return null
       const selected = new Set(ids)
       const props = doc.props.map(prop => {
-        if (!selected.has(prop.id)) return prop
+        if (!selected.has(prop.id) || isLayerLocked(doc, prop.layerId)) return prop
         const angle = (prop.rotationDeg % 360 + deltaDeg % 360) % 360
         return { ...prop, rotationDeg: angle > 0 ? angle : (angle + 360) % 360 }
       })
@@ -528,10 +664,9 @@ export class WorldStore {
   batchDeleteEntities(items: readonly BatchEntityRef[]): boolean {
     return this.change(items, doc => {
       const ids = batchIds(items)
-      return {
-        ...doc, props: doc.props.filter(prop => !ids.prop.has(prop.id)),
-        lights: doc.lights.filter(light => !ids.light.has(light.id)), notes: doc.notes.filter(note => !ids.note.has(note.id)),
-      }
+      const keep = (kind: BatchEntityRef['kind'], entity: MovableEntity) => !ids[kind].has(entity.id) || isLayerLocked(doc, entity.layerId)
+      return { ...doc, props: doc.props.filter(prop => keep('prop', prop)), lights: doc.lights.filter(light => keep('light', light)),
+        notes: doc.notes.filter(note => keep('note', note)) }
     })
   }
 
@@ -545,7 +680,7 @@ export class WorldStore {
         const sources = new Map(entities.filter(entity => entity.floorId === floorId).map(entity => [entity.id, entity]))
         return (sourceId: Id) => {
           const source = sources.get(sourceId)
-          if (!source) return
+          if (!source || isLayerLocked(doc, source.layerId)) return
           sources.delete(sourceId)
           const id = allocate(kind)
           entities.push({ ...translateEntity(source, offsetMm, rooms), id })

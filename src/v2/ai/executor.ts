@@ -52,9 +52,12 @@ function applyOperation(draft: WorldStore, floor: FloorV2, op: AiOperationV2, tu
       return wall
     }
     case 'addOpening': {
+      const turnWallId = turnWalls.get(op.wallId)
       const wall = doc.walls.find(wall => onFloor(wall) && wall.id === op.wallId)
-        ?? doc.walls.find(wall => onFloor(wall) && wall.id === turnWalls.get(op.wallId))
-      return wall && draft.addOpening(wall.id, op)
+        ?? doc.walls.find(wall => onFloor(wall) && wall.id === turnWallId)
+      if (!wall) return false
+      // WorldStore.addOpening uses clampOpeningOnWall to fit the width and center to a free span.
+      return draft.addOpening(wall.id, op)
     }
     case 'addTerrainArea': return draft.addTerrainArea({ ...op, floorId, elevationMm: op.elevationMm ?? floor.elevationMm,
       priority: op.priority ?? 1, visibility: op.visibility ?? 'public' })

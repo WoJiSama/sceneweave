@@ -1,3 +1,4 @@
+import { transformPropSightlinesToWorldMm } from '../core/commands.js'
 import type { ExporterPlugin } from '../core/pack.js'
 import type { PointMm, PropGlowV2, TimeOfDay, WorldViewV2 } from '../core/world.js'
 
@@ -26,32 +27,37 @@ export interface UvttDocumentV03 {
   format: 0.3
   resolution: { map_origin: GridPoint; map_size: GridPoint; pixels_per_grid: number }
   line_of_sight: [GridPoint, GridPoint][]
-  objects_line_of_sight: []
+  objects_line_of_sight: [GridPoint, GridPoint][]
   portals: UvttPortal[]
   environment: { baked_lighting: true; ambient_light: string }
   lights: UvttLight[]
   image: string
 }
 
+type UvttColorFormat = 'argb' | 'rgba'
+
 export interface UvttOptions {
   pixelsPerGrid?: number
   gridSizeMm?: number
   imagePngBase64?: string
+  /** Channel order for eight-digit colors. Defaults to ARGB. */
+  colorFormat?: UvttColorFormat
 }
 
 const ambientColors: Record<TimeOfDay, string> = {
-  dawn: 'd8a489ff', noon: 'ffffffff', dusk: 'a089b4ff', night: '46547eff',
+  dawn: '#d8a489', noon: '#ffffff', dusk: '#a089b4', night: '#46547e',
 }
 
-function rgbaHex(color: string): string {
+function formatColor(color: string, format: UvttColorFormat): string {
   const hex = color.trim().replace(/^#/, '').toLowerCase()
   if (!/^(?:[\da-f]{3}|[\da-f]{4}|[\da-f]{6}|[\da-f]{8})$/.test(hex)) return 'ffffffff'
   const expanded = hex.length <= 4 ? [...hex].map(digit => digit + digit).join('') : hex
-  return expanded.padEnd(8, 'f')
+  const rgba = expanded.padEnd(8, 'f')
+  return format === 'argb' ? rgba.slice(6) + rgba.slice(0, 6) : rgba
 }
 
 export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}): UvttDocumentV03 {
-  const { pixelsPerGrid = 140, gridSizeMm = 1000 } = options
+  const { pixelsPerGrid = 140, gridSizeMm = 1000, colorFormat = 'argb' } = options
   if (!Number.isSafeInteger(pixelsPerGrid) || pixelsPerGrid <= 0) throw new RangeError('Pixels per grid must be a positive integer')
   if (!Number.isSafeInteger(gridSizeMm) || gridSizeMm <= 0) throw new RangeError('Grid size must be a positive integer in millimetres')
   const { x, y, width, height } = view.boundsMm
@@ -92,17 +98,22 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
     if (nextStart < length) lineOfSight.push([atOffset(nextStart), atOffset(length)])
   }
 
+  const objectSightlines: [GridPoint, GridPoint][] = []
+  for (const prop of view.props) {
+    for (const [a, b] of transformPropSightlinesToWorldMm(prop)) objectSightlines.push([toGrid(a), toGrid(b)])
+  }
+
   const lightAt = (positionMm: PointMm, glow: PropGlowV2): UvttLight => ({
     position: toGrid(positionMm), range: glow.radiusMm / gridSizeMm, intensity: glow.intensity,
-    color: rgbaHex(glow.color), shadows: true,
+    color: formatColor(glow.color, colorFormat), shadows: true,
   })
   return {
     format: 0.3,
     resolution: { map_origin: { x: 0, y: 0 }, map_size: { x: width / gridSizeMm, y: height / gridSizeMm }, pixels_per_grid: pixelsPerGrid },
     line_of_sight: lineOfSight,
-    objects_line_of_sight: [],
+    objects_line_of_sight: objectSightlines,
     portals,
-    environment: { baked_lighting: true, ambient_light: ambientColors[view.environment.timeOfDay] },
+    environment: { baked_lighting: true, ambient_light: formatColor(ambientColors[view.environment.timeOfDay], colorFormat) },
     lights: [
       ...view.lights.map(light => lightAt(light.positionMm, light)),
       ...view.props.flatMap(prop => prop.glow ? [lightAt(prop.positionMm, prop.glow)] : []),

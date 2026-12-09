@@ -4,6 +4,7 @@ import type { ScenePlan } from './index.js'
 /** Service wings open onto a continuous main hall. The free west gable is the public entrance. */
 export function generateInterior(scene: ScenePlan) {
   const { rng, theme } = scene
+  const { interior } = theme
   const serviceCount = { small: 2, medium: 3, large: 4 }[scene.size]
   const columns = Math.ceil(serviceCount / 2)
   const widths = Array.from({ length: columns }, () => rng.int(11, 14) * 500)
@@ -14,7 +15,8 @@ export function generateInterior(scene: ScenePlan) {
   const north = 1400 + (scene.secret ? vaultDepth : 0)
   const hallY = north + wingDepth
   const span = widths.reduce((sum, width) => sum + width, 0)
-  scene.ground(span + west * 2, hallY + hallDepth + wingDepth + 1400, theme.industrial ? 'ground-gravel' : 'ground-loam')
+  const ground = interior?.ground ?? (theme.industrial ? 'ground-gravel' : 'ground-loam')
+  scene.ground(span + west * 2, hallY + hallDepth + wingDepth + 1400, ground)
   const hall = scene.room(west, hallY, span, hallDepth, theme.rooms[0], 'hall')
   let chimney: PointMm | undefined
   let x = west
@@ -28,10 +30,15 @@ export function generateInterior(scene: ScenePlan) {
     for (const [side, y] of [north, hallY + hallDepth].entries()) {
       const index = column * 2 + side + 1
       if (index > serviceCount) continue
-      const purpose = ['hall', 'kitchen', 'quarters', 'stores', 'quarters'][index]
+      const serviceRoom = interior?.serviceRooms[index - 1]
+      const purpose = serviceRoom?.purpose ?? ['hall', 'kitchen', 'quarters', 'stores', 'quarters'][index]
       const room = scene.room(x, y, width, wingDepth, theme.rooms[index], purpose, theme.exterior,
         purpose === 'kitchen' ? 'stone-floor' : theme.floor)
-      if (purpose === 'quarters') {
+      if (serviceRoom) {
+        const [nearProp, farProp] = serviceRoom.props
+        scene.prop(nearProp, x + 1500, y + 1150, room)
+        scene.prop(farProp, x + width - 1150, y + 1150, room)
+      } else if (purpose === 'quarters') {
         scene.prop('bed', x + 1400, y + 1600, room, theme.industrial ? '休眠舱床' : '客床')
         scene.prop('crate', x + width - 1150, y + 1100, room)
       } else if (purpose === 'stores') {

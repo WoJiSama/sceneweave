@@ -1,13 +1,17 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { filterWorldForAudience } from '../../core/audience.js'
 import type { AtmosphereLightingPreset, MaterialTriple } from '../../core/pack.js'
-import type { EmbeddedAssetV2, OpeningV2, PointMm, PropV2, WallV2, WorldViewV2 } from '../../core/world.js'
+import type { EmbeddedAssetV2, OpeningV2, PathV2, PointMm, PropV2, WallV2, WorldDocumentV2, WorldViewV2 } from '../../core/world.js'
 import { buildArchitecture } from './architecture.js'
 import type { ThreeThemePack } from './architecture.js'
+import { SceneweaveThreeEngine } from './engine.js'
 import { bakePropTopDownDataUrl, buildPropNode, normalizeLoadedGlbScene } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { buildTerrain } from './terrain.js'
+
+vi.mock('three', async importOriginal => ({ ...await importOriginal<typeof THREE>(), WebGLRenderer: vi.fn() }))
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -308,11 +312,109 @@ describe('buildTerrain', () => {
     expect(tracker.getStats()).toEqual({ geometries: 0, materials: 0, textures: 0 })
   })
 
+  it('fits the plateau and its slope to the layer beneath and keeps the shallow rim inside the waterline', () => {
+    const land = { floorId: 'floor', kind: 'ground', material: 'ground-rock', visibility: 'public' } as const
+    const tracker = new ResourceTracker()
+    const { group } = buildTerrain(fixtureView({ terrainAreas: [
+      { ...land, id: 'base', elevationMm: 0, priority: 0, polygonMm: rect(0, 0, 12000, 12000) },
+      { ...land, id: 'hill', elevationMm: 400, priority: 1, polygonMm: rect(1000, 1000, 8500, 8500) },
+      { ...land, id: 'crown', elevationMm: 1200, priority: 2, polygonMm: rect(3000, 3000, 6000, 6000).reverse() },
+      { ...land, id: 'lake', kind: 'water', material: 'water-stream', elevationMm: -470, priority: 3, polygonMm: rect(7500, 2000, 11000, 7000) },
+    ], paths: [{ id: 'terrace-trail', floorId: 'floor', kind: 'road', elevationMm: 0, widthMm: 180,
+      centerlineMm: [{ x: 2600, y: 4000 }, { x: 3900, y: 4000 }], material: 'path-gravel', visibility: 'public' }] }), mockPack(), tracker)
+    group.updateMatrixWorld(true)
+    const skirts = meshes(group, mesh => mesh.name === 'sloped-ground-skirt')
+    expect(skirts).toHaveLength(2)
+    const crown = skirts.find(mesh => mesh.userData.terrainId === 'crown')!
+    const bounds = new THREE.Box3().setFromObject(crown)
+    expect(bounds.min.y).toBeCloseTo(0.402)
+    expect(bounds.max.y).toBeCloseTo(1.204)
+    const shoulder = rayHits([crown], [3.13, 4, 4], [0, -1, 0])[0]
+    expect(shoulder.point.y).toBeGreaterThan(bounds.min.y)
+    expect(shoulder.point.y).toBeLessThan(bounds.max.y)
+    const trail = rayHits([meshNamed(group, 'road-ribbon')], [3.13, 4, 4], [0, -1, 0])[0]
+    expect(trail.point.y - shoulder.point.y).toBeCloseTo(0.016, 4)
+    const top = meshes(group, mesh => mesh.name === 'terrain-ground' && mesh.userData.terrainId === 'crown')
+    expect(rayHits(top, [3.13, 4, 4], [0, -1, 0])).toHaveLength(0)
+    expect(rayHits(top, [4, 4, 4], [0, -1, 0])[0].point.y).toBeCloseTo(1.204)
+    const water = new THREE.Box3().setFromObject(meshNamed(group, 'water-surface'))
+    const rim = meshNamed(group, 'shallow-water-rim')
+    expect(rim.material).toMatchObject({ transparent: true, depthWrite: false })
+    const shoreTint = rim.geometry.getAttribute('color')
+    expect([shoreTint.getW(0), shoreTint.getW(1)]).toEqual([1, 0])
+    expect(rayHits([rim], [water.max.x - 0.10, 4, 4.5], [0, -1, 0])).toHaveLength(1)
+    expect(rayHits([rim], [9, 4, 4.5], [0, -1, 0])).toHaveLength(0)
+    expect(rayHits([rim, ...skirts], [water.max.x - 0.9, 4, 4.5], [0, -1, 0])).toHaveLength(0)
+    tracker.disposeAll()
+  })
+
+  it('builds one grounded solid per tread across bends and a closed, descending ramp wedge', () => {
+    const stairs: PathV2 = { id: 'flight', floorId: 'floor', kind: 'stairs', elevationMm: 0, fromElevationMm: 200, toElevationMm: 1400,
+      widthMm: 800, stepCount: 4, material: 'stone-floor', visibility: 'public',
+      centerlineMm: [{ x: 0, y: 0 }, { x: 2500, y: 0 }, { x: 2500, y: 0 }, { x: 2500, y: 1500 }] }
+    const ramp: PathV2 = { ...stairs, kind: 'ramp', id: 'ramp', fromElevationMm: 1600, toElevationMm: 400, railing: false,
+      centerlineMm: stairs.centerlineMm.map(p => ({ ...p, y: p.y + 4000 })) }
+    const tracker = new ResourceTracker()
+    const { group } = buildTerrain(fixtureView({ paths: [stairs, ramp] }), mockPack(), tracker)
+    group.updateMatrixWorld(true)
+    const flight = group.getObjectByName('stairs')!
+    const treads = meshes(flight, mesh => mesh.name === 'stair-tread')
+    expect(treads).toHaveLength(4)
+    for (const [i, tread] of treads.entries()) {
+      const bounds = new THREE.Box3().setFromObject(tread)
+      expect(bounds.min.y).toBeCloseTo(0)
+      expect(bounds.max.y).toBeCloseTo(0.2 + i * 0.4)
+    }
+    expect(rayHits(treads, [2.5, 4, 0.24], [0, -1, 0])[0].point.y).toBeCloseTo(1.0)
+    expect(rayHits(treads, [2.5, 0.05, 3], [0, 0, -1])[0].point.z).toBeCloseTo(1.5)
+    expect(meshes(flight, mesh => mesh.name === 'path-rail-post').length).toBeGreaterThan(4)
+    expect(meshes(flight, mesh => mesh.name === 'path-handrail').some(mesh => Math.abs(mesh.quaternion.z) > 0.01)).toBe(true)
+    const wedge = meshNamed(group, 'ramp-wedge')
+    expect(rayHits([wedge], [1, 4, 4], [0, -1, 0])[0].point.y).toBeCloseTo(1.3, 5)
+    expect(rayHits([wedge], [2.5, 4, 5.4], [0, -1, 0])[0].point.y).toBeCloseTo(0.43, 5)
+    expect(rayHits([wedge], [1, -1, 4], [0, 1, 0])[0].point.y).toBeCloseTo(0)
+    expect(rayHits([wedge], [1, 0.05, 3], [0, 0, 1])[0].point.z).toBeCloseTo(3.6)
+    expect(wedge.parent?.getObjectByName('path-rail-post')).toBeUndefined()
+    tracker.disposeAll()
+  })
+
+  it('resolves omitted heights and counts and skips paths with no run', () => {
+    const stairs: PathV2 = { id: 'default', floorId: 'floor', kind: 'stairs', widthMm: 900, elevationMm: -400,
+      centerlineMm: [{ x: 0, y: 0 }, { x: 2000, y: 0 }], railing: false, material: 'wood-floor', visibility: 'public' }
+    const tracker = new ResourceTracker()
+    const { group } = buildTerrain(fixtureView({ paths: [stairs, { ...stairs, id: 'empty', centerlineMm: [{ x: 0, y: 0 }, { x: 0, y: 0 }] }] }), mockPack(), tracker)
+    const steps = meshes(group, mesh => mesh.name === 'stair-tread')
+    expect(steps).toHaveLength(7)
+    const first = new THREE.Box3().setFromObject(steps[0])
+    expect(first.max.y).toBeCloseTo(-0.4)
+    expect(first.min.y).toBeLessThan(first.max.y)
+    expect(new THREE.Box3().setFromObject(steps[6]).max.y).toBeCloseTo(0.8)
+    expect(group.getObjectByName('path-handrail')).toBeUndefined()
+    tracker.disposeAll()
+  })
+
+  it('meets both landings on a descending flight and adds bridge rails only when requested', () => {
+    const path: PathV2 = { id: 'down', floorId: 'floor', kind: 'stairs', elevationMm: 0, widthMm: 1100,
+      fromElevationMm: 1850, toElevationMm: 250, stepCount: 5, material: 'wood-floor', visibility: 'public',
+      centerlineMm: [{ x: 1000, y: 1000 }, { x: 3600, y: 1000 }] }
+    const tracker = new ResourceTracker()
+    const { group } = buildTerrain(fixtureView({ paths: [path, { ...path, id: 'legacy', kind: 'bridge' },
+      { ...path, id: 'railed', kind: 'bridge', railing: true }] }), mockPack(), tracker)
+    const treads = meshes(group, mesh => mesh.name === 'stair-tread')
+    expect(new THREE.Box3().setFromObject(treads[0]).max.y).toBeCloseTo(1.85)
+    expect(new THREE.Box3().setFromObject(treads[4]).max.y).toBeCloseTo(0.25)
+    for (const bridge of group.children.filter(node => node.name === 'timber-bridge')) {
+      expect(Boolean(bridge.getObjectByName('path-handrail'))).toBe(bridge.userData.pathId === 'railed')
+    }
+    tracker.disposeAll()
+  })
+
   it('adds a 0.6 m display margin around interior scenes', () => {
     const tracker = new ResourceTracker()
     const { group } = buildTerrain(fixtureView({ rooms: [room] }), mockPack(), tracker)
     const plinth = new THREE.Box3().setFromObject(group.getObjectByName('diorama-plinth')!)
     expect(plinth.getSize(new THREE.Vector3()).toArray()).toEqual([expect.closeTo(13.2), expect.closeTo(0.65), expect.closeTo(13.2)])
+    expect(plinth.max.y).toBeLessThan(0)
     tracker.disposeAll()
   })
 })
@@ -467,6 +569,259 @@ async function glbFixture(scene: THREE.Group, scenes = [scene]) {
   const parsed = await new GLTFLoader().parseAsync('{"asset":{"version":"2.0"},"scenes":[{}]}', '')
   return { ...parsed, scene, scenes }
 }
+
+function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeEngine>[1] = {}) {
+  let frame: FrameRequestCallback
+  const browser = { devicePixelRatio: 3, requestAnimationFrame: (callback: FrameRequestCallback) => { frame = callback; return 1 },
+    cancelAnimationFrame: vi.fn() }
+  const ownerDocument = Object.assign(new EventTarget(), { defaultView: browser })
+  const canvas = Object.assign(new EventTarget(), { ownerDocument, style: { touchAction: '' }, clientWidth: 800, clientHeight: 600,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }), remove: vi.fn(),
+    setPointerCapture: vi.fn(), releasePointerCapture: vi.fn() })
+  const container = { ownerDocument, clientWidth: 800, clientHeight: 600, appendChild: vi.fn() } as unknown as HTMLElement
+  let pixelRatio = 1
+  const renderer = {
+    domElement: canvas, shadowMap: {}, renderLists: { dispose: vi.fn() },
+    info: { render: { triangles: 0, calls: 0 }, memory: { geometries: 0, textures: 0 } },
+    getPixelRatio: () => pixelRatio, setPixelRatio: (ratio: number) => { pixelRatio = ratio }, setSize: vi.fn(),
+    render: vi.fn((scene: THREE.Scene, camera: THREE.Camera) => { scene.updateMatrixWorld(); camera.updateMatrixWorld() }),
+    dispose: vi.fn(), forceContextLoss: vi.fn(),
+  }
+  vi.mocked(THREE.WebGLRenderer).mockImplementation(function () { return renderer as unknown as THREE.WebGLRenderer })
+  return { engine: new SceneweaveThreeEngine(container, options), renderer, canvas, frame: (time: number) => frame(time) }
+}
+
+describe('SceneweaveThreeEngine rendering budgets', () => {
+  it('switches pixel ratio, shadow maps, prop detail and live weather in place', () => {
+    const { engine, renderer, canvas } = createTestEngine({ quality: 'high' })
+    const view = fixtureView({ props: [{ ...testProp, volumeKind: 'round', isDecoration: true }] })
+    const pack = mockPack({ getAtmosphere: (_time, weather) => ({ lighting, weather: { fogDensityMultiplier: 1, sunMultiplier: 1,
+      particleKind: weather === 'rain' ? 'rain' : 'none', particleCount: 80, particleColor: '#ffffff' } }) })
+    try {
+      engine.loadView(view, pack)
+      engine.setEnvironment({ ...view.environment, weather: 'rain' })
+      const root = engine.getExportSceneRoot()!
+      const scene = root.parent!
+      const sun = scene.getObjectByProperty('type', 'DirectionalLight') as THREE.DirectionalLight
+      const rain = scene.getObjectByName('weather-rain') as THREE.LineSegments
+      const detail = meshNamed(root, 'round-volume')
+      const freeGeometry = vi.spyOn(detail.geometry, 'dispose')
+      sun.shadow.map = new THREE.WebGLRenderTarget(2048, 2048)
+      const freeHighMap = vi.spyOn(sun.shadow.map, 'dispose')
+      expect(canvas.style.touchAction).toBe('none')
+      expect(renderer.getPixelRatio()).toBe(2)
+      expect(sun.shadow.mapSize.toArray()).toEqual([2048, 2048])
+      expect(rain.geometry.drawRange.count).toBe(160)
+      expect(detail.castShadow).toBe(true)
+
+      engine.setQuality('balanced')
+      const balanced = engine.getExportSceneRoot()!
+      const simpler = meshNamed(balanced, 'round-volume')
+      expect(engine.getQuality()).toBe('balanced')
+      expect(engine.getRenderMetrics().quality).toBe('balanced')
+      expect(renderer.getPixelRatio()).toBe(1)
+      expect(sun.shadow.mapSize.toArray()).toEqual([1024, 1024])
+      expect(sun.shadow.map).toBeNull()
+      expect(freeHighMap).toHaveBeenCalledOnce()
+      expect(freeGeometry).toHaveBeenCalledOnce()
+      expect(simpler.geometry.getAttribute('position').count).toBeLessThan(detail.geometry.getAttribute('position').count)
+      expect(simpler.castShadow).toBe(false)
+      expect(rain.geometry.drawRange.count).toBe(80)
+      sun.shadow.map = new THREE.WebGLRenderTarget(1024, 1024)
+      const freeBalancedMap = vi.spyOn(sun.shadow.map, 'dispose')
+      engine.setQuality('balanced')
+      expect(engine.getExportSceneRoot()).toBe(balanced)
+      expect(freeBalancedMap).not.toHaveBeenCalled()
+
+      engine.setQuality('high')
+      expect(engine.getQuality()).toBe('high')
+      expect(engine.getRenderMetrics().quality).toBe('high')
+      expect(renderer.getPixelRatio()).toBe(2)
+      expect(sun.shadow.mapSize.toArray()).toEqual([2048, 2048])
+      expect(freeBalancedMap).toHaveBeenCalledOnce()
+      expect(meshNamed(engine.getExportSceneRoot()!, 'round-volume').castShadow).toBe(true)
+      expect(rain.geometry.drawRange.count).toBe(160)
+    } finally {
+      engine.dispose()
+    }
+    expect(renderer.dispose).toHaveBeenCalledOnce()
+    expect(engine.getStats().tracked).toEqual({ geometries: 0, materials: 0, textures: 0 })
+  })
+
+  it('reads finite frame and memory counters from renderer.info on each request', () => {
+    const { engine, renderer } = createTestEngine({ quality: 'high' })
+    try {
+      expect(engine.getRenderMetrics()).toEqual({ drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
+      Object.assign(renderer.info.render, { calls: 31, triangles: 2051 })
+      Object.assign(renderer.info.memory, { geometries: 11, textures: 7 })
+      const { quality, ...metrics } = engine.getRenderMetrics()
+      expect(quality).toBe('high')
+      expect(metrics).toEqual({ drawCalls: 31, triangles: 2051, geometries: 11, textures: 7 })
+      expect(Object.values(metrics).every(value => Number.isFinite(value) && value >= 0)).toBe(true)
+    } finally {
+      engine.dispose()
+    }
+    expect(engine.getRenderMetrics()).toEqual({ drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
+  })
+
+  it('reuses a camera-ranked pool for 500 emitting props and standalone lights and releases every resource', () => {
+    const props = Array.from({ length: 500 }, (_, i) => ({ ...testProp, id: 'lamp-' + i, positionMm: { x: i * 1000, y: 0 } }))
+    const view = fixtureView({ props, lights: [{ id: 'beacon', floorId: 'floor', positionMm: { x: 250000, y: 0 },
+      elevationMm: 1300, color: '#00ff00', intensity: 100000, radiusMm: 4500, visibility: 'public' }] })
+    const pack = mockPack({ buildProp: (_three, prop) => {
+      if (prop.id === 'lamp-0') return { object: new THREE.Group(),
+        lights: [{ x: 0, y: 1, z: 0, color: '#ff0000', intensity: 2, distance: 4.5 }] }
+      if (prop.id !== 'lamp-1') return null
+      const fixture = new THREE.Group()
+      fixture.position.y = 0.2
+      const bulb = new THREE.PointLight('#0000ff', 2, 4.5)
+      bulb.position.y = 0.3
+      const lens = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial())
+      lens.name = 'lamp-lens'
+      return { object: fixture.add(bulb.add(lens)) }
+    } })
+    const { engine, renderer, frame } = createTestEngine({ quality: 'balanced' })
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!
+      const scene = root.parent!
+      const allPointLights = () => scene.getObjectsByProperty('isPointLight', true) as THREE.PointLight[]
+      const pool = allPointLights()
+      expect(root.getObjectsByProperty('name', 'prop')).toHaveLength(500)
+      expect(root.getObjectsByProperty('isPointLight', true)).toHaveLength(0)
+      expect(pool).toHaveLength(12)
+      expect(engine.getStats().activeLights).toBe(12)
+      const camera = renderer.render.mock.calls.at(-1)![1]
+      camera.position.set(0, 2, 1)
+      frame(16)
+      expect(pool.some(light => light.color.getHexString() === 'ff0000')).toBe(true)
+      expect(pool.some(light => light.color.getHexString() === '00ff00')).toBe(true)
+      expect(root.getObjectByName('lamp-lens')).toBeDefined()
+      const nativeBulb = () => pool.find(light => light.color.getHexString() === '0000ff')!
+      expect(nativeBulb().position.y).toBeCloseTo(1.23)
+      engine.nudgePropTransform('lamp-1', { elevationMm: 200 })
+      expect(nativeBulb().position.y).toBeCloseTo(1.43)
+      camera.position.set(499, 2, 1)
+      frame(32)
+      expect(pool.some(light => light.position.x === 499)).toBe(true)
+      expect(pool.some(light => light.color.getHexString() === 'ff0000')).toBe(false)
+      expect(allPointLights().every((light, i) => light === pool[i])).toBe(true)
+
+      engine.setQuality('high')
+      expect(allPointLights()).toHaveLength(24)
+      engine.setQuality('balanced')
+      expect(allPointLights()).toHaveLength(12)
+      expect(allPointLights().every((light, i) => light === pool[i])).toBe(true)
+      expect(engine.getStats().tracked.geometries).toBeGreaterThan(0)
+    } finally {
+      engine.dispose()
+    }
+    expect(engine.getStats()).toMatchObject({ activeLights: 0, tracked: { geometries: 0, materials: 0, textures: 0 } })
+    expect(renderer.forceContextLoss).toHaveBeenCalledOnce()
+  })
+})
+
+describe('SceneweaveThreeEngine stacked floors', () => {
+  it('mounts filtered floors at their datums, keeps masks opaque, picks only the active floor and releases replaced resources', async () => {
+    const onSelect = vi.fn()
+    const { engine, canvas, renderer } = createTestEngine({ onSelect })
+    try {
+      const template = fixtureView()
+      const floors = [{ ...template.floor, id: 'lower', index: 1, elevationMm: 700 },
+        { ...template.floor, id: 'middle', index: 2, elevationMm: 4200 },
+        { ...template.floor, id: 'upper', index: 3, elevationMm: 4200 }]
+      const doc: WorldDocumentV2 = { format: 'sceneweave-world', schemaVersion: 2, id: 'stack', packId: 'fixture', name: 'Stack',
+        environment: template.environment, floors, terrainAreas: [], paths: [], lights: [], notes: [], assets: { model: glbAsset },
+        buildings: floors.map(f => ({ ...building, id: f.id + '-building', floorId: f.id, roomIds: [f.id + '-room'] })),
+        rooms: floors.map(f => ({ ...room, id: f.id + '-room', floorId: f.id, buildingId: f.id + '-building', elevationMm: f.elevationMm })),
+        walls: [{ ...frontWall, floorId: 'upper', buildingId: 'upper-building', roomIds: ['upper-room'], elevationMm: 4200,
+          openings: [{ ...doorOpening, revealed: false }] }],
+        props: floors.map(f => ({ ...testProp, id: f.id + '-prop', floorId: f.id, positionMm: { x: 3000, y: 3000 },
+          elevationMm: f.elevationMm, volumeKind: 'box', modelAssetId: f.id === 'upper' ? 'model' : undefined })),
+        privacyMasks: [{ id: 'source-mask', floorId: 'upper', polygonMm: rect(9500, 9500, 10000, 10000), preservePublicRooms: false }] }
+      doc.rooms.push({ ...room, id: 'secret-room', name: 'Secret vault', visibility: 'gm', floorId: 'upper', polygonMm: rect(8000, 8000, 9000, 9000) })
+      doc.props.push({ ...testProp, floorId: 'upper', id: 'secret-prop', roomId: 'secret-room', positionMm: { x: 8500, y: 8500 } })
+      const pack = mockPack()
+      const lateMesh = () => {
+        const node = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial())
+        node.name = 'finished-model'
+        return glbFixture(new THREE.Group().add(node))
+      }
+      vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(lateMesh)
+      const view = (id: string, audience: 'gm' | 'player' = 'player') => filterWorldForAudience(doc, audience, id)
+      engine.loadView(view('middle', 'gm'), pack)
+      engine.setMultiFloorContext([{ view: view('upper', 'gm'), relative: 'above' }])
+      const gmScene = engine.getExportSceneRoot()!.parent!
+      expect(gmScene.getObjectByName('gm-secret-door-marker')).toBeDefined()
+      engine.loadView(view('middle'), pack)
+      const root = engine.getExportSceneRoot()!
+      const scene = root.parent!
+      expect(scene.getObjectByName('multi-floor-context')).toBeUndefined()
+      const baseline = engine.getStats().tracked
+      const stack = [{ view: view('lower'), relative: 'below' }, { view: view('upper'), relative: 'above' }] as const
+      engine.setMultiFloorContext([{ view: view('upper', 'gm'), relative: 'above' }, ...stack, stack[0]])
+      const context = scene.getObjectByName('multi-floor-context')!
+      expect(context.children).toHaveLength(2)
+      expect(root.getObjectByName(context.name)).toBeUndefined()
+      const [below, above] = context.children
+      expect([below.position.y, above.position.y]).toEqual([-3.5, 3])
+      const lowerFloor = meshNamed(below, 'room-floor')
+      const upperFloor = meshNamed(above, 'room-floor')
+      expect(new THREE.Box3().setFromObject(lowerFloor).min.y).toBeCloseTo(0.708)
+      expect(new THREE.Box3().setFromObject(upperFloor).min.y).toBeCloseTo(7.208)
+      expect(lowerFloor.material).toMatchObject({ opacity: 0.92, depthWrite: true })
+      expect(upperFloor.material).toMatchObject({ opacity: 0.28, transparent: true, depthWrite: false })
+      expect(meshNamed(root, 'room-floor').material.opacity).toBe(1)
+      expect(meshes(context, mesh => !!mesh.userData.roof || mesh.name.includes('roof') || mesh.userData.roomId === 'secret-room')).toHaveLength(0)
+      expect(context.getObjectByName('gm-secret-door-marker')).toBeUndefined()
+      expect(context.getObjectByName('door-leaf')).toBeUndefined()
+      const props: string[] = []
+      context.traverse(node => { if (node.userData.entity) props.push(node.userData.entity.id) })
+      expect(props).toEqual(['lower-prop', 'upper-prop'])
+      const mask = above.getObjectByName('player-privacy-mask')!
+      for (const mesh of meshes(mask, () => true)) expect(mesh.material).toMatchObject({ transparent: false, depthWrite: true, opacity: 1 })
+      await vi.waitFor(() => expect(meshNamed(above, 'finished-model').material).toMatchObject({ transparent: true, depthWrite: false, opacity: 0.28 }))
+      expect(engine.getStats().tracked.geometries).toBeGreaterThan(baseline.geometries)
+      engine.setRoofMode('floor')
+      engine.setCameraPreset('tactical')
+      const camera = renderer.render.mock.calls.at(-1)![1]
+      camera.updateMatrixWorld()
+      const target = new THREE.Vector3(3, 4.8, 3).project(camera)
+      const ray = vi.spyOn(THREE.Raycaster.prototype, 'intersectObject')
+      for (const type of ['pointerdown', 'pointerup']) canvas.dispatchEvent(Object.assign(new Event(type), { pointerId: 1, isPrimary: true,
+        button: 0, pointerType: 'mouse', clientX: (target.x + 1) * 400, clientY: (1 - target.y) * 300 }))
+      expect(ray.mock.calls.at(-1)?.[0]).toBe(root)
+      expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'middle-prop' }))
+      const parked = above.getObjectByName('prop')!
+      const position = parked.position.clone()
+      engine.nudgePropTransform('upper-prop', { elevationMm: 1000 })
+      expect(parked.position).toEqual(position)
+      const geometryDisposed = vi.spyOn(lowerFloor.geometry, 'dispose')
+      const ghostDisposed = vi.spyOn(meshNamed(above, 'finished-model').material, 'dispose')
+      engine.setMultiFloorContext([])
+      expect(context.parent).toBeNull()
+      expect(geometryDisposed).toHaveBeenCalledOnce()
+      expect(ghostDisposed).toHaveBeenCalledOnce()
+      expect(engine.getStats().tracked).toEqual(baseline)
+      expect(engine.getExportSceneRoot()).toBe(root)
+      engine.setMultiFloorContext(stack)
+      const replaced = scene.getObjectByName('multi-floor-context')!
+      const replacedMaterial = vi.spyOn(meshNamed(replaced, 'room-floor').material, 'dispose')
+      engine.setSurfaceTextureMode('pure-3d')
+      expect(replaced.parent).toBeNull()
+      expect(replacedMaterial).toHaveBeenCalledOnce()
+      const last = scene.getObjectByName('multi-floor-context')!
+      const disposed = vi.spyOn(meshNamed(last, 'room-floor').geometry, 'dispose')
+      engine.dispose()
+      expect(last.parent).toBeNull()
+      expect(disposed).toHaveBeenCalledOnce()
+      expect(engine.getExportSceneRoot()).toBeNull()
+      expect(engine.getStats().tracked).toEqual({ geometries: 0, materials: 0, textures: 0 })
+    } finally {
+      engine.dispose()
+    }
+  })
+})
 
 describe('buildPropNode', () => {
   it.each(['data URL', 'object URL'])('replaces and releases the placeholder after loading a real GLB from a %s', async source => {

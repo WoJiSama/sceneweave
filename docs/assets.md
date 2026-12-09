@@ -2,12 +2,13 @@
 
 ## 2D 与 3D 素材路线
 
-- **程序化基础构件**：墙体、屋顶、水体、地形、木桥及两套主题包（`fantasy-medieval` 与 `cyberpunk-industrial`）的常用物件均由轻量程序化几何与 Canvas PBR 纹理生成，不增加首屏体积。
+- **内置原创 MIT `.glb` 主角模型包**：[public/assets/models/manifest.json](../public/assets/models/manifest.json) 随仓库内置 16 件由 [tools/build-hero-models.mjs](../tools/build-hero-models.mjs) 确定性生成的轻量原创 `.glb` 3D 主角件（总计约 1.20 MB，单件 ≤ 150 KB），在 3D 模式下按物件品类懒加载并跨实例复用缓存资源，离线或缺失时自动无感回退到程序化几何。
+- **程序化基础构件与 5 套主题包**：墙体、屋顶、水体、柔坡地形、实体楼梯/坡道、木桥以及 5 套零侵入主题包（`fantasy-medieval`、`cyberpunk-industrial`、`cthulhu-investigation`、`modern-urban`、`ocean-archipelago`）的材质纹理与物件均按需懒加载，不阻塞首页与 2D 首屏。
 - **2D 血脉融合**：导入或内置的 2D 地表与物件贴图在 3D 模式中可直接叠加粗糙度/凹凸贴图与真实阴影（支持在 `2D 血脉融合` 与 `纯 3D PBR` 间切换），并随 2D 四画风（原画/手绘/茶绘/线稿）同步调色。
-- **`.glb` 与 PNG 扩展**：支持在工作台导入外部标准 `.glb` 3D 模型（自动归一化至 `sizeMm` 并贴地 `y = 0`，同时离屏烘焙 2D 俯视缩略图）以及静态 PNG/WebP 2D 物件（3D 中支持分级回退展现）。导入前使用 [image-inspect.ts](../src/v2/core/image-inspect.ts) 校验图片容器与尺寸上限。
+- **外部 `.glb` 与 PNG 扩展**：支持在工作台导入外部标准 `.glb` 3D 模型（自动归一化至 `sizeMm` 并贴地 `y = 0`，同时离屏烘焙 2D 俯视缩略图）以及静态 PNG/WebP 2D 物件（3D 中支持分级回退展现）。导入前使用 [image-inspect.ts](../src/v2/core/image-inspect.ts) 校验图片容器与尺寸上限。
 
 ## 许可约定
 
-- 原创代码与文档采用根目录 [MIT License](../LICENSE)。
+- 原创代码、内置程序化生成 `.glb` 主角模型与文档均采用根目录 [MIT License](../LICENSE)。
 - 首页样板包与封面图（`public/assets/home-scenes/`）随仓库提供用于演示与回归；若后续引入第三方 `.glb`、图片或规则书内容，须分别核对各自许可证与署名要求，不将仓库 MIT 延伸到外部素材。
 - 美术与视觉效果的最终签收由用户基于实际渲染截图完成，自动化测试通过不代替美术签收。
