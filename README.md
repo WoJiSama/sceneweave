@@ -19,7 +19,7 @@
 
 | 导出格式 | 用途 |
 | --- | --- |
-| **WorldKit 发布包 (`.worldkit-pack.zip`)** | 一键打包玩家过滤静态 `.glb`、`≤ 35 KiB` 回声岛 `ei/export` Zone 模块（内置 RLE `TerrainProvider` + 3D 碰撞盒）、`director-script.json` 与开箱即用 `starter-room.html` / `echois.json`。 |
+| **WorldKit 发布包 (`.worldkit-pack.zip`)** | 按当前受众打包回声岛 `ei/export` Zone 模块（内置 RLE `TerrainProvider` 与 3D 碰撞盒）及 `starter-room.html` / `echois.json`，可附带静态 `.glb` 与导演剧本。主题包 HTML 超过 35 KiB 时提示。 |
 | **2D PNG / WebP** | 按受众与所选分辨率导出正俯视高清战棋图（含等高线与四画风）。 |
 | **UVTT (`.dd2vtt`)** | 含玩家过滤后的墙体、门窗、Foundry ARGB 光源与公开物件 `objects_line_of_sight`。 |
 | **3D PNG / `.glb`** | 从 3D / 分屏导出高清立体图或标准二进制 `.glb` 3D 网格资产。 |

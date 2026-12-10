@@ -690,6 +690,21 @@ test('wires all five Wave H extensions and keeps Home and 2D free of 3D download
   await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0)).toBeGreaterThan(0)
   expect([...sceneScripts].some(url => threeScript.test(url))).toBe(true)
   expect([...sceneScripts].some(url => packScript.test(url))).toBe(true)
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test('toggles the 3D walkthrough and keeps its controls within desktop and mobile layouts', async ({ page }) => {
+  const errors = trackErrors(page)
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('./')
+  await page.getByRole('button', { name: '新建室内建筑', exact: true }).click()
+  const toolbar = page.getByLabel('编辑器工具栏')
+  const drawer = page.getByRole('complementary', { name: '编辑面板' })
+  const extensions = drawer.getByRole('navigation', { name: '编辑类别' }).getByRole('button', { name: '扩展', exact: true })
+
+  await toolbar.getByRole('button', { name: '3D 沙盘' }).click()
+  await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0)).toBeGreaterThan(0)
 
   const capsule = page.locator('.sw-viewport-3d .sw-viewport3d-extensions')
   const firstPerson = capsule.getByRole('button', { name: '1P 漫游', exact: true })

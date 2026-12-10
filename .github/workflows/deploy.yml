@@ -46,7 +46,7 @@ jobs:
       - name: Install browsers for production E2E verification
         run: npx playwright install --with-deps chromium firefox webkit
       - name: Verify unified 2D+3D studio on the Pages build
-        run: npm run test:e2e:production -- tests/studio-v1.spec.ts --project=chromium --reporter=list
+        run: npm run test:e2e:production -- --project=chromium --reporter=list
       - name: Verify homepage and 2D editing in Firefox and WebKit
         env:
           SCENEWEAVE_CROSS_BROWSER: '1'

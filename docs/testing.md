@@ -14,10 +14,10 @@
 | 本机 MCP 测试 | `npm run test:mcp` | Node test runner 验证 stdio JSON-RPC 2.0 协议、受众隐私过滤与工作区路径隔离 |
 | 类型与生产构建 | `npm run typecheck` / `npm run build` | TypeScript 全量检查与 Vite 生产分包构建（`base: /sceneweave/`） |
 | 开发环境 E2E | `npm run test:e2e` | Playwright 运行 [studio-v1.spec.ts](../tests/studio-v1.spec.ts) |
-| 生产构建 E2E | `npm run test:e2e:production` | 对 `dist/` 启动 `/sceneweave/` 预览并运行 [studio-v1.spec.ts](../tests/studio-v1.spec.ts)（设 `SCENEWEAVE_CROSS_BROWSER=1` 可同时运行 Firefox 与 WebKit 核心冒烟） |
+| 生产构建 E2E | `npm run test:e2e:production` | 对 `dist/` 启动 `/sceneweave/` 预览并在 Chromium 中运行 Playwright 发现的全部生产 E2E 用例（设 `SCENEWEAVE_CROSS_BROWSER=1` 可启用 Firefox 与 WebKit 项目） |
 | 大场景性能与内存压测 | `npm run bench:perf` | 运行 [tools/perf-benchmark.mjs](../tools/perf-benchmark.mjs)，实测 Chrome 下 500 与 2,000 物件的 2D/3D 帧率、Draw Call、几何体与 JS 堆内存 |
 
-CI 工作流（[.github/workflows/deploy.yml](../.github/workflows/deploy.yml)）在每次 PR 和 `main` 推送时执行核心检查及 Chromium / Firefox / WebKit 生产构建回归，并在 `main` 验证通过后自动发布到 GitHub Pages。
+CI 工作流（[.github/workflows/deploy.yml](../.github/workflows/deploy.yml)）在每次 PR 和 `main` 推送时执行核心检查。生产构建由 Chromium 运行全量回归，由 Firefox 和 WebKit 冒烟验证首页、2D 绘房与存档。`main` 通过验证后自动发布到 GitHub Pages。
 
 <a id="external"></a>
 ## 外部软件与美术验收
