@@ -1,6 +1,8 @@
 ﻿import { BufferGeometry, InstancedMesh, Material, ShaderMaterial, SkinnedMesh, Texture } from 'three'
 import type { Object3D } from 'three'
 
+type Drawable = Object3D & { geometry?: BufferGeometry; material?: Material | Material[] }
+
 export class ResourceTracker {
   private readonly geometries = new Set<BufferGeometry>()
   private readonly materials = new Set<Material>()
@@ -12,7 +14,7 @@ export class ResourceTracker {
 
   trackObject<T extends Object3D>(object: T, packTextures = false): T {
     object.traverse(node => {
-      const drawable = node as Object3D & { geometry?: BufferGeometry; material?: Material | Material[] }
+      const drawable = node as Drawable
       if (drawable.geometry) this.trackGeometry(drawable.geometry)
       if (drawable.material) {
         const materials = Array.isArray(drawable.material) ? drawable.material : [drawable.material]
@@ -73,6 +75,26 @@ export class ResourceTracker {
 
   disposeTexture(texture: Texture): void {
     if (this.textures.delete(texture)) texture.dispose()
+  }
+
+  /** Retire replaced draw resources after checking the live view for shared references. */
+  disposeDetached(detached: readonly Object3D[], root: Object3D): void {
+    if (!detached.length || this.disposed) return
+    const geometries = new Set<BufferGeometry>()
+    const materials = new Set<Material>()
+    const collect = (node: Drawable, detached: boolean) => {
+      const update = <T>(set: Set<T>, value: T) => { if (detached) set.add(value); else set.delete(value) }
+      if (node.geometry) update(geometries, node.geometry)
+      if (node.material) {
+        for (const material of Array.isArray(node.material) ? node.material : [node.material]) update(materials, material)
+      }
+      if (node.customDepthMaterial) update(materials, node.customDepthMaterial)
+      if (node.customDistanceMaterial) update(materials, node.customDistanceMaterial)
+    }
+    for (const object of detached) object.traverse(node => collect(node, true))
+    root.traverse(node => collect(node, false))
+    for (const geometry of geometries) this.disposeGeometry(geometry)
+    for (const material of materials) this.disposeMaterial(material)
   }
 
   disposeAll(): void {

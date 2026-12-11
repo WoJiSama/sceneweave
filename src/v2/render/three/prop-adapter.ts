@@ -417,7 +417,10 @@ function cloneBuiltinHeroScene(scene: THREE.Group, tracker: ResourceTracker): TH
   return model
 }
 
-function mountBuiltinHeroModel(group: PropNode3D, prop: PropV2, packId: string, tracker: ResourceTracker): void {
+function mountBuiltinHeroModel(
+  group: PropNode3D, prop: PropV2, packId: string, tracker: ResourceTracker,
+  onReplaced?: (object: THREE.Object3D) => void,
+): void {
   const manifestRequest = getBuiltinHeroManifest()
   if (!manifestRequest) return
   void manifestRequest.then(async manifest => {
@@ -435,6 +438,7 @@ function mountBuiltinHeroModel(group: PropNode3D, prop: PropV2, packId: string, 
       // The mounted light pool holds references to the original point lights.
       for (const light of lights) group.attach(light)
       fallback.removeFromParent()
+      onReplaced?.(fallback)
     }
     group.userData.animators = []
     group.userData.entity.tier = 'A'
@@ -447,6 +451,7 @@ export function buildPropNode(
   prop: PropV2, view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
   addLight: (group: THREE.Object3D, light: BuiltPropLight) => void = attachLight,
   terrainProvider?: TerrainProviderV2,
+  onReplaced?: (object: THREE.Object3D) => void,
 ): PropNode3D {
   const modelAsset = prop.modelAssetId ? view.assets[prop.modelAssetId] : undefined
   const modelUrl = modelAsset?.mimeType === 'model/gltf-binary' ? embeddedAssetUrl(modelAsset) : undefined
@@ -518,7 +523,7 @@ export function buildPropNode(
       distance: Math.max(0.1, prop.glow.radiusMm / 1000), intensity: prop.glow.intensity, flicker: prop.glow.flicker })
   }
   if (!prop.modelAssetId && !prop.textureAssetId && !tracker.isDisposed()) {
-    mountBuiltinHeroModel(group, prop, view.packId, tracker)
+    mountBuiltinHeroModel(group, prop, view.packId, tracker, built?.ownsDrawResources ? onReplaced : undefined)
   }
   return tracker.trackObject(group)
 }
