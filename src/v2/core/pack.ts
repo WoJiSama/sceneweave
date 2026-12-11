@@ -74,6 +74,8 @@ export interface BuiltPropLight {
 
 export interface BuiltProp3D<TObject = unknown> {
   object: TObject
+  /** Geometry and materials are exclusive to this representation and may be freed when it is replaced. */
+  ownsDrawResources?: true
   castShadow?: boolean
   receiveShadow?: boolean
   lights?: BuiltPropLight[]

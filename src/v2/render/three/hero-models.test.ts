@@ -200,7 +200,7 @@ describe('lazy built-in model loading', () => {
     let finishLoad!: (gltf: GLTF) => void
     const loading = new Promise<GLTF>(resolve => { finishLoad = resolve })
     const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockReturnValue(loading)
-    const pack = fixturePack(() => {
+    const pack = fixturePack((_three, prop) => {
       const body = new THREE.Group()
       body.name = 'procedural-crate'
       body.position.set(0.1, 0, 0)
@@ -208,14 +208,16 @@ describe('lazy built-in model loading', () => {
       light.name = 'procedural-light'
       light.position.set(0, 0.35, 0.1)
       body.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial()), light)
-      return { object: body, animators: [vi.fn()] }
+      return { object: body, ownsDrawResources: prop.id === testProp.id ? true : undefined, animators: [vi.fn()] }
     })
     const tracker = newTracker()
     const otherView = newTracker()
     const tornDown = newTracker()
     const sceneView = view('cyberpunk-industrial')
-    const first = buildPropNode(testProp, sceneView, pack, tracker, 'balanced')
-    const second = buildPropNode({ ...testProp, id: 'second' }, sceneView, pack, tracker, 'balanced')
+    const onReplaced = vi.fn()
+    const first = buildPropNode(testProp, sceneView, pack, tracker, 'balanced', undefined, undefined, onReplaced)
+    const kept = vi.fn()
+    const second = buildPropNode({ ...testProp, id: 'second' }, sceneView, pack, tracker, 'balanced', undefined, undefined, kept)
     const other = buildPropNode(testProp, sceneView, pack, otherView, 'balanced')
     const late = buildPropNode(testProp, sceneView, pack, tornDown, 'balanced')
     const fallback = first.getObjectByName('procedural-crate')!
@@ -229,6 +231,8 @@ describe('lazy built-in model loading', () => {
     await vi.waitFor(() => expect(first.getObjectByName('hero-crate')).toBeDefined())
     expect(fetch).toHaveBeenCalledExactlyOnceWith(assetBase + 'manifest.json')
     expect(fallback.parent).toBeNull()
+    expect(onReplaced).toHaveBeenCalledExactlyOnceWith(fallback)
+    expect(kept).not.toHaveBeenCalled()
     expect(light.parent).toBe(first)
     expect(light.getWorldPosition(new THREE.Vector3()).distanceTo(lightPosition)).toBeCloseTo(0)
     expect(first.userData.animators).toEqual([])

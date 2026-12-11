@@ -101,6 +101,32 @@ function rayHits(objects: THREE.Object3D[], at: [number, number, number], toward
 }
 
 describe('ResourceTracker', () => {
+  it('releases detached model resources while retaining those still shared by live objects', () => {
+    const tracker = new ResourceTracker()
+    const sharedGeometry = new THREE.BoxGeometry()
+    const sharedMaterial = new THREE.MeshStandardMaterial()
+    const replacedGeometry = new THREE.SphereGeometry()
+    const replacedMaterial = new THREE.MeshStandardMaterial()
+    const stale = tracker.trackObject(new THREE.Group().add(
+      new THREE.Mesh(sharedGeometry, replacedMaterial), new THREE.Mesh(replacedGeometry, sharedMaterial),
+    ))
+    const retained = tracker.trackObject(new THREE.Mesh(sharedGeometry, sharedMaterial))
+    retained.visible = false
+    const root = new THREE.Group().add(new THREE.Group().add(retained))
+    const [keptGeometry, keptMaterial, retiredGeometry, retiredMaterial] = [sharedGeometry, sharedMaterial, replacedGeometry, replacedMaterial]
+      .map(resource => vi.spyOn(resource, 'dispose'))
+    tracker.disposeDetached([stale], root)
+    expect(retiredGeometry).toHaveBeenCalledOnce()
+    expect(retiredMaterial).toHaveBeenCalledOnce()
+    expect(keptGeometry).not.toHaveBeenCalled()
+    expect(keptMaterial).not.toHaveBeenCalled()
+    tracker.disposeAll()
+    expect(retiredGeometry).toHaveBeenCalledOnce()
+    expect(retiredMaterial).toHaveBeenCalledOnce()
+    expect(keptGeometry).toHaveBeenCalledOnce()
+    expect(keptMaterial).toHaveBeenCalledOnce()
+  })
+
   it('disposes unique scene resources and preserves pack textures on repeated teardown', () => {
     const tracker = new ResourceTracker()
     expect(tracker.isDisposed()).toBe(false)
@@ -1095,6 +1121,238 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
     }
     expect(engine.getStats()).toMatchObject({ activeLights: 0, tracked: { geometries: 0, materials: 0, textures: 0 } })
     expect(renderer.forceContextLoss).toHaveBeenCalledOnce()
+  })
+})
+
+describe('SceneweaveThreeEngine static prop batches', () => {
+  it('batches matching draw resources while preserving selection, live transforms and the export hierarchy', () => {
+    const onSelect = vi.fn()
+    const { engine, renderer, canvas, frame } = createTestEngine({ onSelect })
+    const geometry = new THREE.BoxGeometry(0.6, 1, 0.6)
+    const material = new THREE.MeshStandardMaterial({ color: '#ddaa77' })
+    const alternate = material.clone()
+    alternate.color.set('#0022ff')
+    const props = ['left', 'right', 'variant', 'animated'].map((id, i) => ({
+      ...testProp, id, positionMm: { x: 2000 + i * 2000, y: 3000 }, elevationMm: 0, rotationDeg: 0, glow: undefined,
+    }))
+    const pack = mockPack({ buildProp: (_three, prop) => {
+      const object = new THREE.Mesh(geometry, prop.id === 'variant' ? alternate : material)
+      object.name = 'shape'
+      object.position.y = 0.5
+      return { object, castShadow: true, receiveShadow: true, animators: prop.id === 'animated' ? [() => {}] : undefined }
+    } })
+    const masks: number[][] = []
+    renderer.render.mockImplementation((scene, camera) => {
+      camera.updateMatrixWorld()
+      masks.push(scene.getObjectsByProperty('name', 'shape').map(node => node.layers.mask))
+    })
+    try {
+      engine.loadView(fixtureView({ props }), pack)
+      const root = engine.getExportSceneRoot()!
+      const scene = root.parent!
+      const group = scene.getObjectByName('static-prop-batches')!
+      expect(group.children).toHaveLength(1)
+      const mesh = group.children[0] as THREE.InstancedMesh
+      expect(mesh).toMatchObject({ isInstancedMesh: true, count: 2, castShadow: true, receiveShadow: true })
+      expect(mesh.geometry).toBe(geometry)
+      expect(mesh.material).toBe(material)
+      expect(masks.at(-1)).toEqual([0, 0, 1, 1])
+      expect(root.getObjectsByProperty('isInstancedMesh', true)).toHaveLength(0)
+      expect(root.getObjectsByProperty('name', 'shape').map(node => node.layers.mask)).toEqual([1, 1, 1, 1])
+
+      const camera = renderer.render.mock.calls.at(-1)![1]
+      const target = new THREE.Vector3(4, 0.5, 3).project(camera)
+      for (const type of ['pointerdown', 'pointerup']) canvas.dispatchEvent(Object.assign(new Event(type), { pointerId: 1, isPrimary: true,
+        button: 0, pointerType: 'mouse', clientX: (target.x + 1) * 400, clientY: (1 - target.y) * 300 }))
+      expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'right' }))
+      const ring = scene.getObjectByName('selection-ring')!
+      expect(ring.visible).toBe(true)
+
+      const right = root.children.find(node => node.userData.entity?.id === 'right')!
+      right.position.x = 5
+      engine.nudgePropTransform('right', { rotationDeg: 45, elevationMm: 150 })
+      frame(16)
+      const actual = new THREE.Matrix4()
+      mesh.getMatrixAt(1, actual)
+      const source = meshNamed(right, 'shape')
+      expect(actual.elements).toEqual(source.matrixWorld.elements.map(Math.fround))
+      expect(ring.position.x).toBe(5)
+
+      const stop = engine.registerLayer(() => ({
+        sync() {},
+        update() { source.position.y = 2 },
+        dispose() { source.position.y = 0.5 },
+      }))
+      frame(32)
+      mesh.getMatrixAt(1, actual)
+      expect(actual.elements[13]).toBeCloseTo(2.15)
+      stop()
+      frame(48)
+      mesh.getMatrixAt(1, actual)
+      expect(actual.elements[13]).toBeCloseTo(0.65)
+
+      const released = vi.fn()
+      mesh.addEventListener('dispose', released)
+      source.material = alternate
+      frame(64)
+      expect(released).toHaveBeenCalledOnce()
+      expect(group.children).toHaveLength(1)
+      expect((group.children[0] as THREE.InstancedMesh).material).toBe(alternate)
+      expect(masks.at(-1)).toEqual([1, 0, 0, 1])
+      const variantReleased = vi.fn()
+      const variantBatch = group.children[0] as THREE.InstancedMesh
+      variantBatch.addEventListener('dispose', variantReleased)
+      renderer.render.mockImplementationOnce(() => { throw new Error('test render failure') })
+      expect(() => engine.capturePng()).toThrow('test render failure')
+      expect(root.getObjectsByProperty('name', 'shape').map(node => node.layers.mask)).toEqual([1, 1, 1, 1])
+      engine.loadView(fixtureView({ audience: 'player', props: [props[0]] }), pack)
+      expect(variantReleased).toHaveBeenCalledOnce()
+      expect(group.parent).toBeNull()
+      expect(scene.getObjectByName('static-prop-batches')!.children).toHaveLength(0)
+      expect(engine.getExportSceneRoot()!.getObjectsByProperty('name', 'prop')).toHaveLength(1)
+      expect(ring.visible).toBe(false)
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('preserves tangent-space normal maps and excludes mesh-local normal maps or custom shader programs', () => {
+    const { engine, renderer, frame } = createTestEngine()
+    const geometry = new THREE.BoxGeometry()
+    const normalMap = new THREE.Texture()
+    const tangent = new THREE.MeshStandardMaterial({ normalMap })
+    const objectSpace = new THREE.MeshStandardMaterial({ normalMap, normalMapType: THREE.ObjectSpaceNormalMap })
+    const custom = new THREE.MeshStandardMaterial()
+    custom.customProgramCacheKey = () => 'custom'
+    const withDefines = new THREE.MeshPhongMaterial()
+    const materials = [tangent, objectSpace, custom, withDefines]
+    const props = materials.flatMap((_material, index) => [0, 1].map(instance => ({
+      ...testProp, id: `${index}/${instance}`, rotationDeg: instance * 90, positionMm: { x: index * 1000, y: instance * 2000 },
+    })))
+    const pack = mockPack({ buildProp: (_three, prop) => {
+      const object = new THREE.Mesh(geometry, materials[Number(prop.id[0])])
+      object.name = 'normal-map-test'
+      return { object }
+    } })
+    const masks: number[][] = []
+    renderer.render.mockImplementation(scene => {
+      masks.push(scene.getObjectsByProperty('name', 'normal-map-test').map(node => node.layers.mask))
+    })
+    try {
+      engine.loadView(fixtureView({ props }), pack)
+      const group = engine.getExportSceneRoot()!.parent!.getObjectByName('static-prop-batches')!
+      expect(group.children.map(node => (node as THREE.InstancedMesh).material)).toEqual([tangent, withDefines])
+      expect(masks.at(-1)).toEqual([0, 0, 1, 1, 1, 1, 0, 0])
+      withDefines.defines = { CUSTOM_NORMAL: 1 }
+      frame(16)
+      expect(group.children.map(node => (node as THREE.InstancedMesh).material)).toEqual([tangent])
+      expect(masks.at(-1)).toEqual([0, 0, 1, 1, 1, 1, 1, 1])
+      tangent.normalMapType = THREE.ObjectSpaceNormalMap
+      frame(32)
+      expect(group.children).toHaveLength(0)
+      expect(masks.at(-1)).toEqual([1, 1, 1, 1, 1, 1, 1, 1])
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('combines unique vertex-colored shapes and lets a moving shape return to its own draw path', () => {
+    const { engine, frame } = createTestEngine()
+    const props = Array.from({ length: 5 }, (_, i) => ({
+      ...testProp, id: 'sculpt-' + i, positionMm: { x: (1 + i * 2) * 1000, y: 3000 },
+      rotationDeg: i * 15, scale: 1 + i * 0.1,
+    }))
+    const pack = mockPack({ buildProp: (_three, prop) => {
+      const i = Number(prop.id.at(-1))
+      const geometry = new THREE.BoxGeometry(i * 0.1 + 1, 1, 1)
+      const colors = Array.from({ length: geometry.getAttribute('position').count }, () => [i * 0.1, 0.3, 0.4]).flat()
+      geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+      const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.93 })
+      const object = new THREE.Mesh(geometry, material)
+      object.name = 'sculpture'
+      return { object }
+    } })
+    try {
+      engine.loadView(fixtureView({ props }), pack)
+      const root = engine.getExportSceneRoot()!
+      const group = root.parent!.getObjectByName('static-prop-batches')!
+      expect(group.children).toHaveLength(1)
+      const merged = group.children[0] as THREE.Mesh
+      const originals = root.getObjectsByProperty('name', 'sculpture') as THREE.Mesh[]
+      expect(merged).not.toBeInstanceOf(THREE.InstancedMesh)
+      expect(merged.geometry.index!.count).toBe(5 * 36)
+      const positions = merged.geometry.getAttribute('position')
+      const colors = merged.geometry.getAttribute('color')
+      const vertex = new THREE.Vector3()
+      let offset = 0
+      for (const original of originals) {
+        const position = original.geometry.getAttribute('position')
+        const color = original.geometry.getAttribute('color')
+        for (let i = 0; i < position.count; i++) {
+          vertex.fromBufferAttribute(position, i).applyMatrix4(original.matrixWorld)
+          expect(new THREE.Vector3().fromBufferAttribute(positions, offset + i).distanceTo(vertex)).toBeLessThan(0.00001)
+          expect(colors.getX(offset + i)).toBe(color.getX(i))
+        }
+        offset += position.count
+      }
+      const released = vi.fn()
+      merged.geometry.addEventListener('dispose', released)
+      engine.nudgePropTransform('sculpt-2', { rotationDeg: 30 })
+      frame(16)
+      expect(released).toHaveBeenCalledOnce()
+      const replacement = group.children[0] as THREE.Mesh
+      expect(replacement.geometry.index!.count).toBe(4 * 36)
+      engine.nudgePropTransform('sculpt-2', { rotationDeg: 30 })
+      frame(32)
+      expect(group.children[0]).toBe(replacement)
+      expect(originals[2].layers.mask).toBe(1)
+
+      // Layers can install compatible meshes first and add a custom shader later.
+      const customShader = vi.fn()
+      const material = originals[0].material as THREE.MeshStandardMaterial
+      material.onBeforeCompile = customShader
+      frame(48)
+      expect(group.children).toHaveLength(0)
+      expect(originals[0].layers.mask).toBe(1)
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('rebuilds when async model replacements arrive and excludes transparent drawables', () => {
+    const { engine, frame } = createTestEngine()
+    const props = ['left', 'right'].map((id, index) => ({
+      ...testProp, id, positionMm: { x: (2 + index * 2) * 1000, y: 3000 },
+    }))
+    const pack = mockPack({ buildProp: () => ({
+      object: new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()),
+    }) })
+    try {
+      engine.loadView(fixtureView({ props }), pack)
+      const root = engine.getExportSceneRoot()!
+      const group = root.parent!.getObjectByName('static-prop-batches')!
+      expect(group.children).toHaveLength(0)
+      const geometry = new THREE.BoxGeometry()
+      const body = new THREE.MeshStandardMaterial()
+      const glass = new THREE.MeshStandardMaterial({ transparent: true, opacity: 0.5 })
+      for (const prop of root.getObjectsByProperty('name', 'prop')) {
+        prop.clear()
+        prop.add(new THREE.Group().add(new THREE.Mesh(geometry, body), new THREE.Mesh(geometry, glass)))
+      }
+      frame(16)
+      expect(group.children).toHaveLength(1)
+      const batch = group.children[0] as THREE.InstancedMesh
+      expect(batch.material).toBe(body)
+      const released = vi.fn()
+      batch.addEventListener('dispose', released)
+      engine.dispose()
+      expect(released).toHaveBeenCalledOnce()
+      geometry.dispose()
+      body.dispose()
+      glass.dispose()
+    } finally {
+      engine.dispose()
+    }
   })
 })
 

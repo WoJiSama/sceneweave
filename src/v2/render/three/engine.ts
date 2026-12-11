@@ -7,6 +7,7 @@ import type { ArchitectureScene, ThreeThemePack } from './architecture.js'
 import { buildPropNode } from './prop-adapter.js'
 import type { PropEntity3D, PropNode3D, ThreeQuality } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
+import { StaticPropBatches } from './static-prop-batches.js'
 import { buildTerrain } from './terrain.js'
 import type { TerrainScene } from './terrain.js'
 
@@ -92,6 +93,8 @@ interface MountedView {
   surfaces: MountedSurfaces
   pack: ThreeThemePack
   props: Map<string, PropNode3D>
+  batches: StaticPropBatches
+  replacedProps: THREE.Object3D[]
   lights: LightSource[]
   bounds: THREE.Box3
   center: THREE.Vector3
@@ -314,8 +317,10 @@ function mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQualit
     const addLight = (parent: THREE.Object3D, light: BuiltPropLight) => collect(parent, new THREE.Vector3(light.x, light.y, light.z),
       { color: new THREE.Color(light.color), intensity: light.intensity, distance: light.distance, decay: 2 }, light.flicker)
     const props = new Map<string, PropNode3D>()
+    const replacedProps: THREE.Object3D[] = []
+    const onReplaced = (object: THREE.Object3D) => { replacedProps.push(object) }
     for (const prop of view.props) {
-      const node = buildPropNode(prop, view, pack, tracker, quality, addLight, surfaces.terrainProvider)
+      const node = buildPropNode(prop, view, pack, tracker, quality, addLight, surfaces.terrainProvider, onReplaced)
       // Legacy pack meshes can contain native lights. Anchor them to the prop so a later model swap preserves their offsets.
       for (const light of node.getObjectsByProperty('isPointLight', true) as THREE.PointLight[]) {
         const offset = node.worldToLocal(light.getWorldPosition(new THREE.Vector3()))
@@ -335,7 +340,7 @@ function mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQualit
     const datum = view.floor.elevationMm / 1000
     const bounds = playableBounds(view, group, surfaces.terrain)
     const center = new THREE.Vector3((x + width / 2) / 1000, (bounds.min.y + bounds.max.y) / 2, (y + height / 2) / 1000)
-    return { group, tracker, view, surfaces, pack, props, lights, bounds, center, datum }
+    return { group, tracker, view, surfaces, pack, props, batches: new StaticPropBatches(group, props), replacedProps, lights, bounds, center, datum }
   } catch (error) {
     surfaces.tracker.disposeAll()
     tracker.disposeAll()
@@ -572,12 +577,13 @@ export class SceneweaveThreeEngine {
     if (!preserveSelection) this.selectedId = null
     if (previous) {
       this.scene.remove(previous.group)
+      previous.batches.dispose()
       previous.surfaces.tracker.disposeAll()
       previous.tracker.disposeAll()
       this.renderer.renderLists.dispose()
     }
     this.mounted = next
-    this.scene.add(next.group)
+    this.scene.add(next.group, next.batches.group)
     if (previous && (!sameFloor || previous.view.audience !== view.audience)) this.siblingViews = []
     this.refreshMultiFloorContext()
     if (!sameFloor) this.setCameraPreset(this.preset)
@@ -816,6 +822,7 @@ export class SceneweaveThreeEngine {
     this.multiFloorGroup = undefined
     this.siblingViews = []
     this.resizeLightPool(0)
+    this.mounted?.batches.dispose()
     this.scene.clear()
     this.mounted?.surfaces.tracker.disposeAll()
     this.mounted?.tracker.disposeAll()
@@ -951,7 +958,23 @@ export class SceneweaveThreeEngine {
     if (this.disposed) return
     this.updateLights()
     this.sky.dome.position.copy(this.camera.position)
-    this.renderer.render(this.scene, this.camera)
+    const { scene, camera, renderer } = this
+    if (!this.mounted) {
+      renderer.render(scene, camera)
+      return
+    }
+    const { tracker, replacedProps, batches } = this.mounted
+    const autoUpdate = scene.matrixWorldAutoUpdate
+    if (autoUpdate) scene.updateMatrixWorld()
+    scene.matrixWorldAutoUpdate = false
+    try {
+      batches.render(() => {
+        if (replacedProps.length) tracker.disposeDetached(replacedProps.splice(0), scene)
+        renderer.render(scene, camera)
+      })
+    } finally {
+      scene.matrixWorldAutoUpdate = autoUpdate
+    }
   }
 
   private readonly animate = (now: number): void => {

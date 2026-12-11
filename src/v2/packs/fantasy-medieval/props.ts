@@ -1361,6 +1361,7 @@ export function buildFantasyProp(
   }))
   return {
     object,
+    ownsDrawResources: true,
     castShadow: true,
     receiveShadow: true,
     lights: lights.length ? lights : undefined,
