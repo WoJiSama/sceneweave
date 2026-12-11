@@ -695,6 +695,8 @@ test('wires all five Wave H extensions and keeps Home and 2D free of 3D download
 })
 
 test('toggles the 3D walkthrough and keeps its controls within desktop and mobile layouts', async ({ page }) => {
+  // Software WebGL on CI makes pointer actions and viewport resizes wait on several slow frames.
+  test.setTimeout(120_000)
   const errors = trackErrors(page)
   await page.setViewportSize({ width: 1280, height: 900 })
   await page.goto('./')
