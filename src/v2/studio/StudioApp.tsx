@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
-import { createBlankWorld, createCyberpunkHubStarter, parseWorldBlueprint, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
+import { createBlankWorld, createCyberpunkHubStarter, ExtensionRegistry, MINIATURE_ID, parseWorldBlueprint, tokenDescriptor, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
+import type { MiniaturePreset } from '@sceneweave/pack-miniatures'
 import { createProjectStorage, importProjectArchiveV2, type ProjectSummaryV2 } from '@sceneweave/storage'
 import { StudioHome } from './StudioHome.js'
 import type { BlankStarterKey, StarterShowcaseKey } from './studio-types.js'
@@ -7,6 +8,7 @@ import './studio.css'
 import type { StudioSaveStatus } from './StudioWorkspace.js'
 
 const StudioWorkspace = lazy(async () => ({ default: (await import('./StudioWorkspace.js')).StudioWorkspace }))
+const TokenWorkshop = lazy(() => import('./miniatures/TokenWorkshop.js'))
 const StudioGeneratorModal = lazy(() => import('./StudioGeneratorModal.js'))
 const StudioBlueprintModal = lazy(async () => ({ default: (await import('./StudioModals.js')).StudioBlueprintModal }))
 const saveDelayMs = 600
@@ -158,7 +160,13 @@ export function StudioApp() {
   }, [storage])
 
   const open = useCallback((doc: WorldDocumentV2, saved = false) => {
-    const store = new WorldStore(doc)
+    let registry: ExtensionRegistry | undefined
+    if (doc.packId === 'miniatures') {
+      if (!Object.hasOwn(doc.extensions ?? {}, MINIATURE_ID)) throw new Error('棋子工程缺少骨架数据')
+      registry = new ExtensionRegistry()
+      registry.register(tokenDescriptor)
+    }
+    const store = new WorldStore(doc, registry)
     setSaveStatus({ kind: saved ? 'saved' : 'saving' })
     setScreen({ kind: 'workspace', session: { store, saved: saved ? store.getSnapshot() : null, pending: null } })
     setHomeModal(null)
@@ -180,6 +188,12 @@ export function StudioApp() {
   const openShowcase = useCallback((key: StarterShowcaseKey) => {
     runHomeTask(`正在打开${showcaseNames[key]}…`, async () => open(copyProject(await loadShowcase(key))))
   }, [open, runHomeTask])
+
+  async function newMiniature(preset: MiniaturePreset) {
+    const { createMiniature, miniatureNames } = await import('@sceneweave/pack-miniatures')
+    const doc = copyProject(createBlankWorld({ name: miniatureNames[preset] }))
+    open({ ...doc, packId: 'miniatures', extensions: { [MINIATURE_ID]: createMiniature(preset) } })
+  }
 
   useEffect(() => {
     if (session) return
@@ -212,12 +226,21 @@ export function StudioApp() {
         inOperation.current = false
       }
     }
+    if (session.store.getSnapshot().packId === 'miniatures') return <Suspense fallback={<main className="sw-recovery" role="status">正在打开棋子工坊…</main>}>
+      <TokenWorkshop key={session.store.getSnapshot().id} store={session.store} saveStatus={saveStatus} onHome={leave}
+        onRetrySave={() => { void flush(session) }} onNew={async preset => {
+          if (inOperation.current) return
+          inOperation.current = true
+          try { if (await flush(session)) await newMiniature(preset) } finally { inOperation.current = false }
+        }} />
+    </Suspense>
     return <Suspense fallback={<main className="sw-recovery" role="status">正在打开工作区…</main>}><StudioWorkspace key={session.store.getSnapshot().id} store={session.store} saveStatus={saveStatus}
       onHome={() => { void leave() }} onRetrySave={() => { void flush(session) }} /></Suspense>
   }
 
   return <>
     <StudioHome recentProjects={recentProjects} busyLabel={busyLabel} errorMessage={errorMessage}
+      onOpenMiniatures={() => runHomeTask('正在打开棋子工坊…', () => newMiniature('crawler'))}
       onCreateBlank={theme => runHomeTask('正在新建工程…', () => open(copyProject(createBlankWorld({ theme, name: blankNames[theme] }))))}
       onOpenShowcase={openShowcase}
       onOpenStoredProject={id => runHomeTask('正在读取本地工程…', async () => {

@@ -6,6 +6,7 @@
 
 | 能力 | 可以做什么 / 从哪里用 |
 |---|---|
+| Token 棋子绘制 | 首页打开岩甲兽，可换裂钳穴兽、盲脊沙虫或从虫形胚子起步。钳、掘足、头甲、三瓣口器、软环节、感须与尾钩可跨怪物拼装，落位前可预览位置并沿三轴旋转。步足可成对安装并一步撤销，左右钳可独立调整。增减体节会带上背甲与步足，拖头可弯曲骨架。支持分区上色、多姿势、跨角色收藏、本地保存、原生工程包备份和当前视角的 1024 像素透明 PNG 导出。人形样板另有捏脸、换装和腕踝摆姿。[棋子工坊](../src/v2/studio/miniatures/TokenWorkshop.tsx) · [四只地穴怪物的可编辑工程与棋盘 PNG](../public/assets/miniatures/cavern-pack.zip) |
 | 首页与示范场景 | [index.html](../index.html) / [StudioHome.tsx](../src/v2/studio/StudioHome.tsx) 提供 4 套原生 `.sceneweave2.zip` / 代码样板与新引擎实机 3D 封面（余烬酒馆与旅舍、溪岸巡林补给站、旧墓库、冷媒转运枢纽），支持新建空白野外/室内/赛博工程、参数生成地图、导入 `.sceneweave2.zip` / JSON、粘贴蓝图以及基于 IndexedDB 的本地工程库。 |
 | 可拆包逻辑微内核与扩展宿主 | 全仓推行 `@sceneweave/*` 逻辑包单入口架构（`check:architecture` 强制拦截跨模块深层导入与插件互引）；[src/v2/core](../src/v2/core/index.ts) 实现零 DOM 的 `WorldDocumentV2`（含 glTF 风格 `extensions` 命名空间、未知扩展无损透传、玩家默认 fail-closed 过滤与原子撤销）、整数毫米共墙拓扑、用户图层、物件遮挡线与 `ExtensionRegistry`；[extension-host.tsx](../src/v2/studio/extension-host.tsx) 提供动态「扩展」页签与各模块热启停开关。 |
 | 混合分层统一地形内核 | [src/v2/terrain](../src/v2/terrain/index.ts)（`@sceneweave/terrain`，与 `core` 共同通过纯 Node 无 DOM 校验）提供紧凑量化 RLE 高度场（36×36 m 起伏约 2.5 KB）、抬升/凹陷/平滑/整平 4 把雕塑笔刷、灰度高度图 PNG 安全导入、房间地基自动整平与外墙防悬空石基裙边、野外物件自动贴地，以及 1:1 兼容 `WorldKit-Core` 的 `TerrainProvider` 与 3D AABB `compileColliders`。 |
