@@ -1,4 +1,5 @@
 import { attachTokenKit, collectTokenSegment, insertTokenSegment, shellSurfacePoint, tokenSchema } from '@sceneweave/core'
+import { blockSegmentKit } from './block-burrower.js'
 import type { TokenDesign, TokenForm, TokenKit, TokenPaint, TokenPart, TokenShellSection, TokenVector } from '@sceneweave/core'
 import { drum, flesh, node, oval, relief, sweep } from './sculpt.js'
 import { cavernKits } from './cavern.js'
@@ -154,11 +155,11 @@ export function repeatCrawlerSegment(design: TokenDesign, selection: TokenPart):
   let joint = selection
   while (joint.parent && joint.role !== 'segment') joint = design.parts.find(p => p.id === joint.parent)!
   const source = joint.role === 'segment' ? joint : design.parts.find(p => p.parent === joint.id && p.role === 'segment')
-  const repeat = source ? collectTokenSegment(design.parts,source.id) : segmentKit()
+  const repeat = source ? collectTokenSegment(design.parts,source.id) : design.style === 'block' ? blockSegmentKit : segmentKit()
   let n = design.parts.filter(p => p.role === 'segment').length + 1
   while (design.parts.some(p => p.name === '体节 ' + n)) n++
-  repeat.parts[0].name = '体节 ' + n
-  return insertTokenSegment(design, joint.id, repeat, Boolean(source))
+  const [root, ...children] = repeat.parts
+  return insertTokenSegment(design, joint.id, { ...repeat, parts: [{ ...root, name: '体节 ' + n }, ...children] }, Boolean(source))
 }
 
 export function fitCrawlerSaddle(design: TokenDesign, selected?: TokenPart): string {

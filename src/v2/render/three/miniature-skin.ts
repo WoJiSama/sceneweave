@@ -54,13 +54,29 @@ function distance(lobe: Lobe, x: number, y: number, z: number) {
   return (1 - length) * lobe.radius
 }
 
+function bindSkin(geometry: THREE.BufferGeometry, material: THREE.Material, rig: MiniatureRig) {
+  const mesh = new THREE.SkinnedMesh(geometry, material)
+  mesh.bind(new THREE.Skeleton(rig.bones, rig.inverseBind), new THREE.Matrix4())
+  mesh.frustumCulled = false
+  mesh.castShadow = mesh.receiveShadow = true
+  return mesh
+}
+
 // Bake a single surface in the bind pose. Shared vertex weights carry both sides of a socket
 // through subsequent poses, including when one neck turns independently of the other.
 export function buildMiniatureSkin(design: TokenDesign, rig: MiniatureRig, highlighted?: ReadonlySet<string>): THREE.SkinnedMesh {
   const all = collectLobes(rig), lobes = all.filter(lobe => !lobe.carve), hollows = all.filter(lobe => lobe.carve)
+  if (!lobes.length) {
+    const geometry = new THREE.BufferGeometry()
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute([], 3))
+    geometry.setAttribute('skinIndex', new THREE.Uint16BufferAttribute([], 4))
+    geometry.setAttribute('skinWeight', new THREE.Float32BufferAttribute([], 4))
+    const mesh = bindSkin(geometry, new THREE.MeshBasicMaterial(), rig)
+    mesh.visible = false
+    return mesh
+  }
   const box = new THREE.Box3()
   for (const lobe of lobes) box.union(lobe.bounds)
-  if (box.isEmpty()) box.set(new THREE.Vector3(-10, -10, -10), new THREE.Vector3(10, 10, 10))
   const detailed = hollows.length > 0 || lobes.some(l => l.boxiness)
   const resolution = detailed ? 76 : 54, blend = detailed ? 40 : 55
   const rawSize = box.getSize(new THREE.Vector3())
@@ -161,9 +177,5 @@ export function buildMiniatureSkin(design: TokenDesign, rig: MiniatureRig, highl
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
   geometry.setAttribute('skinIndex', new THREE.BufferAttribute(indices, 4))
   geometry.setAttribute('skinWeight', new THREE.BufferAttribute(weights, 4))
-  const mesh = new THREE.SkinnedMesh(geometry, material)
-  mesh.bind(new THREE.Skeleton(rig.bones, rig.inverseBind), new THREE.Matrix4())
-  mesh.frustumCulled = false
-  mesh.castShadow = mesh.receiveShadow = true
-  return mesh
+  return bindSkin(geometry, material, rig)
 }

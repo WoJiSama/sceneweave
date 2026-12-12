@@ -98,6 +98,15 @@
 .tk-select, .tk-pose-save input { width: 100%; border: 1px solid var(--tk-line); padding: 7px; background: #201c19; border-radius: 4px; font-size: 12px; }
 .tk-pose-save { margin: 8px 0; }
 .tk-hint { margin: 9px 0; padding: 0 4px; color: var(--sw-muted); font-size: 12px; line-height: 1.6; }
+.tk-skin-import { display: flex; align-items: flex-start; gap: 8px; }
+.tk-skin-preview {
+  image-rendering: pixelated; flex: 0 0 auto; border: 1px solid var(--tk-line); border-radius: 4px; background: #211d19;
+}
+.tk-skin-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.tk-base-field { display: grid; gap: 5px; margin: 9px 0; font-size: 12px; color: #cbbdab; }
+.tk-base-rim { display: flex; align-items: center; gap: 5px; margin: 12px 0; font-size: 12px; color: #cbbdab; }
+.tk-base-rim input { accent-color: var(--tk-gold); }
+.tk-base-panel .tk-swatches { margin-top: 10px; }
 .tk-swatches { display: grid; grid-template-columns: repeat(2, 1fr); gap: 9px 4px; margin-bottom: 14px; }
 .tk-swatches label { display: flex; gap: 5px; align-items: center; font-size: 12px; }
 .tk-swatches input { width: 28px; height: 25px; border: 0; padding: 0; cursor: pointer; background: transparent; }

@@ -2,13 +2,14 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import type { TokenDesign, TokenVector } from '@sceneweave/core'
+import { TOKEN_BASE_THICKNESS_MM } from '@sceneweave/core'
 import { activeTokenPose, tokenMm } from './miniature-rig.js'
 import { MiniatureModel } from './miniature-model.js'
 import { formMatrix } from './miniature-skin.js'
 import { ResourceTracker } from './resource-tracker.js'
 export { changeMiniatureSpine } from './miniature-rig.js'
 
-export type MiniatureMode = 'build' | 'pose' | 'paint'
+export type MiniatureMode = 'build' | 'pose' | 'paint' | 'base'
 export type MiniatureGesture = 'target' | 'turn' | 'move'
 interface PlacementHit { id: string; local: TokenVector; world: TokenVector }
 export interface MiniatureCallbacks {
@@ -47,12 +48,16 @@ export class MiniatureViewport {
   private placementTimer?: number
   private hoveredPlacement?: PlacementHit
   private design?: TokenDesign
+  private atlasImage?: HTMLImageElement
+  private atlas?: THREE.Texture
+  private baseImage?: HTMLImageElement
+  private baseTexture?: THREE.Texture
   private geometryKey = ''
   private previewTimer?: number
   private pendingPreview?: TokenDesign
   private selection = ''
   private mode: MiniatureMode = 'build'
-  private armed = false
+  private armed: false | 'part' | 'base' = false
   private drag?: Drag
   private faceDrag?: FaceDrag
   private tap?: { x: number; y: number; id: number }
@@ -105,10 +110,37 @@ export class MiniatureViewport {
     this.canvas.addEventListener('drop', this.drop)
     this.resize()
   }
-  setDesign(design: TokenDesign) {
+  setDesign(design: TokenDesign, image?: HTMLImageElement, baseImage?: HTMLImageElement) {
     this.stopPreview()
     this.stopPlacementAim()
     this.clearPlacement()
+    if (image !== this.atlasImage) {
+      if (this.atlas) this.resources.disposeTexture(this.atlas)
+      this.atlasImage = image
+      this.atlas = undefined
+      if (image) {
+        const atlas = new THREE.Texture(image)
+        atlas.colorSpace = THREE.SRGBColorSpace
+        atlas.minFilter = atlas.magFilter = THREE.NearestFilter
+        atlas.generateMipmaps = false
+        atlas.needsUpdate = true
+        this.atlas = this.resources.trackTexture(atlas)
+      }
+      this.geometryKey = ''
+    }
+    if (baseImage !== this.baseImage) {
+      if (this.baseTexture) this.resources.disposeTexture(this.baseTexture)
+      this.baseImage = baseImage
+      this.baseTexture = undefined
+      if (baseImage) {
+        const texture = new THREE.Texture(baseImage)
+        texture.colorSpace = THREE.SRGBColorSpace
+        texture.wrapS = texture.wrapT = THREE.RepeatWrapping
+        texture.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy())
+        texture.needsUpdate = true
+        this.baseTexture = this.resources.trackTexture(texture)
+      }
+    }
     this.design = design
     this.display(design)
   }
@@ -127,16 +159,20 @@ export class MiniatureViewport {
     this.previewTimer = undefined; this.pendingPreview = undefined
   }
   private display(design: TokenDesign) {
-    const key = JSON.stringify([design.parts, design.palette, design.footprintMm, design.base])
+    const key = JSON.stringify([design.parts, design.palette, design.base === 'none'])
     const first = !this.model
     if (key !== this.geometryKey) {
-      const next = new MiniatureModel(design)
+      const next = new MiniatureModel(design, undefined, this.atlas, this.baseTexture)
       if (this.model) { this.scene.remove(this.model.object); this.model.dispose() }
       this.model = next
       next.object.visible = !this.placement
       this.scene.add(next.object)
       this.geometryKey = key
-    } else this.model?.pose(activeTokenPose(design))
+    } else {
+      this.model?.setBase(design, this.baseTexture)
+      this.model?.pose(activeTokenPose(design))
+    }
+    this.ground.position.y = design.base === 'none' ? -95 : -(design.baseStyle?.thicknessMm ?? TOKEN_BASE_THICKNESS_MM.initial) - 2
     this.decorate()
     if (first) this.frameModel()
     this.invalidate()
@@ -144,7 +180,7 @@ export class MiniatureViewport {
   setPlacement(design: TokenDesign, highlighted: string[]) {
     const key = JSON.stringify([design, highlighted])
     if (key === this.placementKey) return
-    const model = new MiniatureModel(design, new Set(highlighted))
+    const model = new MiniatureModel(design, new Set(highlighted), this.atlas, this.baseTexture)
     this.clearPlacement()
     this.placement = model
     this.placementKey = key
@@ -161,7 +197,7 @@ export class MiniatureViewport {
     if (this.model) this.model.object.visible = true
     this.invalidate()
   }
-  setTools(mode: MiniatureMode, selection: string, armed: boolean) {
+  setTools(mode: MiniatureMode, selection: string, armed: false | 'part' | 'base') {
     this.stopPlacementAim()
     this.mode = mode; this.selection = selection; this.armed = armed
     this.canvas.style.cursor = armed ? 'crosshair' : 'grab'
@@ -170,13 +206,13 @@ export class MiniatureViewport {
   }
   position(id: string) { return this.model?.rig.indices.has(id) ? tokenMm(this.model.rig.point(id)) : undefined }
   socket(id: string, world: TokenVector) { return this.model?.rig.localSocket(id, new THREE.Vector3(...world)) }
-  frameModel() {
+  frameModel(showBase = false) {
     if (!this.model) return
     const box = new THREE.Box3().setFromObject(this.model.object)
     const center = box.getCenter(new THREE.Vector3()), size = box.getSize(new THREE.Vector3())
     this.controls.target.copy(center)
-    if (size.y < Math.max(size.x,size.z) * 0.72) {
-      const direction = new THREE.Vector3(1.28, .9, .82).normalize()
+    if (showBase || size.y < Math.max(size.x,size.z) * 0.72) {
+      const direction = (showBase ? new THREE.Vector3(.68, 1.55, 1.08) : new THREE.Vector3(1.28, .9, .82)).normalize()
       this.controls.target.copy(this.fitMeshes(this.camera,direction,center,.86,.76))
     } else {
       const span = Math.max(size.y, size.x / Math.max(0.35, this.camera.aspect), 400)
@@ -276,11 +312,13 @@ export class MiniatureViewport {
     const rig = this.model?.rig
     if (!rig) return
     this.marker.visible = this.mode !== 'paint' && rig.indices.has(this.selection)
+      && (this.mode !== 'base' || !!this.model?.scenery.has(this.selection))
     if (this.marker.visible) this.marker.position.copy(rig.point(this.selection))
     for (const [id, handle] of this.handles) if (this.mode !== 'pose' || !rig.indices.has(id)) {
       handle.remove(); this.handles.delete(id)
     }
-    if (this.mode === 'pose') for (const p of rig.parts.filter(p => ['head', 'hand', 'foot', 'segment', 'tail'].includes(p.role))) {
+    if (this.mode === 'pose') for (const p of rig.parts.filter(p => ['head', 'hand', 'foot', 'segment', 'tail'].includes(p.role)
+      || (this.design?.playerSkin && ['upperArm', 'thigh'].includes(p.role)))) {
       let handle = this.handles.get(p.id)
       if (!handle) {
         handle = document.createElement('button')
@@ -330,16 +368,14 @@ export class MiniatureViewport {
     if (joint && this.handles.has(joint)) return { id: joint, point: this.model.rig.point(joint) }
     for (const intersection of this.ray.intersectObject(this.model.object)) {
       const id = this.model.pick(intersection)
-      if (id) return { id, point: intersection.point }
+      if (id && ((this.mode !== 'base' && this.armed !== 'base') || this.model.scenery.has(id))) return { id, point: intersection.point }
     }
   }
   private baseHit() {
-    if (!this.design) return
-    const point = this.ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3())
-    if (!point) return
-    const radius = this.design.footprintMm / 2
-    if (this.design.base === 'square' ? Math.max(Math.abs(point.x), Math.abs(point.z)) > radius : Math.hypot(point.x, point.z) > radius) return
-    return { id: this.design.parts[0].id, point }
+    const top = this.model?.baseTop
+    if (!this.design || !top) return
+    const hit = this.ray.intersectObject(top).find(item => (item.face?.normal.y ?? 0) > .9)
+    if (hit) return { id: this.design.parts[0].id, point: hit.point }
   }
   private placementHit(event: MouseEvent): PlacementHit | undefined {
     if (!this.model) return
@@ -388,9 +424,9 @@ export class MiniatureViewport {
     const selected = part.id === this.selection
     if (this.mode === 'pose') {
       while (['detail', 'gear', 'mark'].includes(part.role) && part.parent) part = rig.parts[rig.indices.get(part.parent)!]
-    } else if (this.mode !== 'build' || !selected) return
+    } else if (this.mode === 'paint' || !selected) return
     const axialHead = this.design.bodyPlan === 'segmented' && part.role === 'head' && rig.parts[rig.indices.get(part.parent ?? '') ?? -1]?.role === 'segment'
-    const gesture: MiniatureGesture = this.mode === 'build' ? 'move' : (axialHead || ['hand', 'foot'].includes(part.role)) ? 'target' : 'turn'
+    const gesture: MiniatureGesture = this.mode !== 'pose' ? 'move' : (axialHead || ['hand', 'foot'].includes(part.role)) ? 'target' : 'turn'
     const origin = rig.point(part.id)
     const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(this.camera.getWorldDirection(new THREE.Vector3()), origin)
     const start = this.ray.ray.intersectPlane(plane, new THREE.Vector3())
@@ -458,7 +494,7 @@ export class MiniatureViewport {
       this.faceDrag = undefined; this.tap = undefined; event.stopImmediatePropagation()
       if (this.canvas.hasPointerCapture(event.pointerId)) this.canvas.releasePointerCapture(event.pointerId)
       if (face.value !== face.radius) this.callbacks.sculpt(face.id, face.form, face.value)
-      else if (this.design) this.setDesign(this.design)
+      else if (this.design) this.setDesign(this.design, this.atlasImage, this.baseImage)
       return
     }
     const drag = this.drag
@@ -492,7 +528,7 @@ export class MiniatureViewport {
   private cancel = (event: PointerEvent) => {
     if (this.drag?.pointer !== event.pointerId && this.faceDrag?.pointer !== event.pointerId) return
     this.drag = undefined; this.faceDrag = undefined; this.tap = undefined
-    if (this.design) this.setDesign(this.design)
+    if (this.design) this.setDesign(this.design, this.atlasImage, this.baseImage)
     this.decorate(); this.invalidate()
   }
   private over = (event: DragEvent) => {

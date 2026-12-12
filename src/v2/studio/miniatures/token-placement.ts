@@ -10,6 +10,7 @@ export function placeTokenKit(design: TokenDesign, kit: TokenKit, selection: str
   let id = ''
   const next = editToken(design, draft => {
     const root = kit.parts[0]
+    if (root.role === 'scenery' && draft.base === 'none') throw new Error('请先选择一种底座形状。')
     const hit = site && draft.parts.find(p => p.id === site.id)
     const world = hit && site?.world
     let parent = hit ?? draft.parts.find(p => p.id === selection) ?? draft.parts[0]
@@ -27,7 +28,8 @@ export function placeTokenKit(design: TokenDesign, kit: TokenKit, selection: str
     if (hit && world && parent.id !== hit.id) at = socket(parent.id, world)
     if (root.role === 'scenery' && parent.role !== 'scenery') {
       parent = draft.parts[0]
-      at = [world?.[0] ?? 380, root.at[1], world?.[2] ?? 240]
+      const radius = draft.footprintMm / 2
+      at = [world?.[0] ?? Math.min(380, Math.round(radius * .54)), root.at[1], world?.[2] ?? Math.min(240, Math.round(radius * .34))]
     }
     if (paired) {
       const [x, y, z] = at ?? root.at

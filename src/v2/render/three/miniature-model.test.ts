@@ -1,11 +1,73 @@
-import { describe, expect, it } from 'vitest'
-import { Mesh, SkinnedMesh, Vector3 } from 'three'
-import { createMiniature } from '@sceneweave/pack-miniatures'
-import { editableTokenPose } from '@sceneweave/core'
+import { describe, expect, it, vi } from 'vitest'
+import { Box3, Mesh, MeshStandardMaterial, SkinnedMesh, Texture, Vector3 } from 'three'
+import { createMiniature, miniatureBaseDecorations, miniatureBasePresets, setPlayerSkinArms } from '@sceneweave/pack-miniatures'
+import { attachTokenKit, editableTokenPose, editToken } from '@sceneweave/core'
 import { changeMiniatureSpine, MiniatureRig, tokenMm } from './miniature-rig.js'
 import { MiniatureModel } from './miniature-model.js'
 
 describe('miniature skeleton and bind surface', () => {
+  it('changes plate thickness below the figure and hides the full decoration branch when the base is removed', () => {
+    const original = createMiniature('blockPlayer')
+    const { shape, style } = miniatureBasePresets.find(preset => preset.id === 'summoning')!
+    const design = editToken(original, d => {
+      d.base = shape
+      d.baseStyle = { ...style, thicknessMm: 217 }
+      const wall = attachTokenKit(d, miniatureBaseDecorations[0], d.parts[0].id, [441, 0, 200])
+      attachTokenKit(d, miniatureBaseDecorations[1], wall, [0, 73, 0])
+    })
+    const model = new MiniatureModel(design)
+    const hidden = new MiniatureModel({ ...design, base: 'none' })
+    try {
+      const plate = () => new Box3().setFromObject(model.baseTop!.parent!)
+      expect(plate().min.y).toBe(-217)
+      expect(plate().max.y).toBe(0)
+      expect(plate().getSize(new Vector3()).z).toBe(1200)
+      expect(model.baseTop!.geometry.getAttribute('position').count).toBe(7)
+      const standing = model.rig.point('head')
+      const surface = model.baseTop
+      model.setBase({ ...design, baseFinish: { kind: 'mossy', intensity: 65 } })
+      expect(model.baseTop).toBe(surface)
+      model.setBase({ ...design, baseStyle: { ...design.baseStyle!, thicknessMm: 382 } })
+      expect(plate().min.y).toBe(-382)
+      expect(plate().max.y).toBe(0)
+      expect(model.rig.point('head')).toEqual(standing)
+      expect(hidden.baseTop).toBeUndefined()
+      expect(hidden.rig.parts.map(p => p.id)).toEqual(original.parts.map(p => p.id))
+      expect(hidden.rig.point('head')).toEqual(standing)
+    } finally { model.dispose(); hidden.dispose() }
+  })
+
+  it('maps each cuboid to its skin net and resizes slim arms without touching their poses or attachments', () => {
+    const standing = createMiniature('blockPlayer')
+    const slim = editToken(standing, d => setPlayerSkinArms(d, 'slim'))
+    expect(slim.poses).toEqual(standing.poses)
+    const atlas = new Texture()
+    const model = new MiniatureModel(slim, undefined, atlas)
+    const disposed = vi.fn()
+    atlas.addEventListener('dispose', disposed)
+    try {
+      const meshes = (id: string) => model.rig.bones[model.rig.indices.get(id)!].children.filter(child => child instanceof Mesh)
+      const [head, hat] = meshes('head')
+      const [arm, sleeve] = meshes('right-arm')
+      const uv = (mesh: Mesh, i: number) => {
+        const attr = mesh.geometry.getAttribute('uv')
+        return [attr.getX(i) * 64, (1 - attr.getY(i)) * 64]
+      }
+      expect([0, 4, 8, 12, 16, 20].map(i => uv(head, i))).toEqual([[16, 8], [0, 8], [8, 0], [16, 8], [8, 8], [24, 8]])
+      expect(uv(hat, 16)).toEqual([40, 8])
+      expect([uv(arm, 16), uv(arm, 17), uv(sleeve, 16)]).toEqual([[44, 20], [47, 20], [44, 36]])
+      expect((arm.material as MeshStandardMaterial).map).toBe(atlas)
+      expect((hat.material as MeshStandardMaterial).transparent).toBe(true)
+      expect((hat.material as MeshStandardMaterial).alphaTest).toBeGreaterThan(0)
+      expect((head.material as MeshStandardMaterial).alphaTest).toBe(0)
+      expect(arm.scale.x).toBe(84)
+      expect(slim.parts.find(p => p.name === '方块法杖')).toEqual(standing.parts.find(p => p.name === '方块法杖'))
+      expect(editToken(slim, d => setPlayerSkinArms(d, 'classic'))).toEqual(standing)
+    } finally { model.dispose() }
+    expect(disposed).not.toHaveBeenCalled()
+    atlas.dispose()
+  })
+
   it('bends a plated chain to the head target while the rear anchor stays planted', () => {
     const d = createMiniature('crawler'), model = new MiniatureModel(d)
     try {

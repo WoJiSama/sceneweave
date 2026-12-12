@@ -1,10 +1,7 @@
 import { Color, MeshStandardMaterial } from 'three'
 import type { TokenPaint } from '@sceneweave/core'
 
-// Pigment lives in the undeformed surface coordinates. It follows joints and keeps the same
-// physical grain size on a small tooth, a stretched sleeve and the ground beneath the figure.
-const paintNoise = `
-varying vec3 vPigmentMm;
+export const pigmentNoiseGLSL = `
 float pigmentHash(vec3 p) {
   p = fract(p * vec3(.1031, .1030, .0973));
   p += dot(p, p.yxz + 33.33);
@@ -18,6 +15,9 @@ float pigmentNoise(vec3 p) {
              mix(mix(pigmentHash(i + vec3(0,0,1)), pigmentHash(i + vec3(1,0,1)), f.x),
                  mix(pigmentHash(i + vec3(0,1,1)), pigmentHash(i + vec3(1,1,1)), f.x), f.y), f.z);
 }`
+
+// Pigment in the bind pose follows joints and keeps a consistent physical grain size.
+const paintNoise = 'varying vec3 vPigmentMm;\n' + pigmentNoiseGLSL
 
 export function miniaturePaint(region: TokenPaint, color: string, vertexColors = true, trim?: string, plate = false) {
   const metallic = region === 'metal' || region === 'gold'

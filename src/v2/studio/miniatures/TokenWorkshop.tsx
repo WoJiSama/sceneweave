@@ -1,13 +1,18 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowLeft, Bone, Boxes, Brush, Check, ChevronDown, Circle, Download, FlipHorizontal2, Focus, Footprints,
   Hand, Layers3, Maximize, MousePointer2, Plus, Redo2, Rotate3D, Save, Shield, Sparkles, Star, Undo2, X } from 'lucide-react'
-import { attachTokenKit, collectTokenKit, editableTokenPose, editToken, MINIATURE_ID, reconnectTokenPart, removeTokenBranch, removeTokenSegment, tokenColor, tokenPaints, tokenSubtree } from '@sceneweave/core'
+import { attachTokenKit, collectTokenKit, editableTokenPose, editToken, MINIATURE_ID, reconnectTokenPart, removeTokenBranch, removeTokenSegment, tokenColor, tokenPaints, tokenSceneryIds, tokenSubtree } from '@sceneweave/core'
 import type { TokenDesign, TokenKit, TokenPaint, TokenPart, TokenVector, WorldStore } from '@sceneweave/core'
 import { createMiniatureLibrary, exportProjectArchiveV2 } from '@sceneweave/storage'
+import type { StoredMiniatureBase } from '@sceneweave/storage'
 import type { MiniaturePreset } from '@sceneweave/pack-miniatures'
 import type { MiniatureCallbacks, MiniatureGesture, MiniatureMode, MiniatureViewport } from '@sceneweave/render-three'
 import type { StudioSaveStatus } from '../StudioWorkspace.js'
+import { PlayerSkinPanel } from './PlayerSkinPanel.js'
+import { TokenBaseDimensions, TokenBasePanel } from './TokenBasePanel.js'
 import { EditableName, TokenSlider, VectorControls } from './TokenControls.js'
+import { decodeBaseTexture } from './base-texture.js'
+import { decodeSkinImage } from './player-skin.js'
 import { placeTokenKit } from './token-placement.js'
 import type { PlacementSite } from './token-placement.js'
 import './miniatures.css'
@@ -32,8 +37,21 @@ function PartIcon({ part, size = 17 }: { part: TokenPart; size?: number }) {
 type Pack = typeof import('@sceneweave/pack-miniatures')
 type KitEntry = { id: string; kit: TokenKit }
 const noRotation: TokenVector = [0, 0, 0]
+const attachKit = (design: TokenDesign, kit: TokenKit, parent: TokenPart, at?: TokenVector) => attachTokenKit(design, kit, parent.id, at)
 interface Props {
   store: WorldStore; saveStatus: StudioSaveStatus; onHome(): void; onRetrySave(): void; onNew(preset: MiniaturePreset): Promise<void>
+}
+
+function useTokenImage(url: string | undefined, decode: (url: string) => Promise<HTMLImageElement>) {
+  const [loaded, setLoaded] = useState<{ url: string; image?: HTMLImageElement; error?: string }>()
+  useEffect(() => {
+    if (!url) return
+    let live = true
+    void decode(url).then(image => { if (live) setLoaded({ url, image }) })
+      .catch(error => { if (live) setLoaded({ url, error: String(error) }) })
+    return () => { live = false }
+  }, [url, decode])
+  return loaded?.url === url ? loaded : undefined
 }
 
 export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, onNew }: Props) {
@@ -41,10 +59,15 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
   const design = doc.extensions![MINIATURE_ID] as TokenDesign
   const pose = design.poses.find(p => p.id === design.activePose)!
   const segmented = design.bodyPlan === 'segmented'
+  const block = design.style === 'block'
+  const skinUrl = design.playerSkin && doc.assets[design.playerSkin.assetId]?.dataUrl
+  const baseTextureId = design.base !== 'none' && design.baseStyle?.pattern === 'image' ? design.baseStyle.textureAssetId : undefined
+  const baseUrl = baseTextureId ? doc.assets[baseTextureId]?.dataUrl : undefined
   const [selected, select] = useState(() => design.parts.find(p => p.role === (segmented ? 'segment' : 'head'))?.id ?? design.parts[0].id)
   const part = design.parts.find(p => p.id === selected) ?? design.parts[0]
   const [mode, setMode] = useState<MiniatureMode>('build')
-  const [group, setGroup] = useState<typeof groups[number]>('身体')
+  const baseMode = mode === 'base'
+  const [group, setGroup] = useState<typeof groups[number]>(design.playerSkin ? '装备' : '身体')
   const [armed, arm] = useState<string | null>(null)
   const [site, setSite] = useState<PlacementSite>()
   const [paired, setPaired] = useState(false)
@@ -52,6 +75,7 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
   const [axis, setAxis] = useState(1)
   const [pack, setPack] = useState<Pack>()
   const [favorites, setFavorites] = useState<KitEntry[]>([])
+  const [savedBases, setSavedBases] = useState<StoredMiniatureBase[]>([])
   const [hover, setHover] = useState('')
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
@@ -61,9 +85,18 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
   const host = useRef<HTMLDivElement>(null)
   const library = useRef<ReturnType<typeof createMiniatureLibrary> | null>(null)
   const latest = useRef<MiniatureCallbacks>(null!)
-  const catalog = segmented ? pack?.crawlerKits : pack?.miniatureKits
-  const entries: KitEntry[] = [...(catalog ?? []).map((kit, i) => ({ id: 'kit-' + i, kit })), ...favorites]
+  const currentSkin = useTokenImage(skinUrl, decodeSkinImage)
+  const currentBase = useTokenImage(baseUrl, decodeBaseTexture)
+  const image = currentSkin?.image
+  const baseImage = currentBase?.image
+  const awaitingImages = Boolean((skinUrl && !image) || (baseUrl && !baseImage))
+  const scenery = useMemo(() => tokenSceneryIds(design.parts), [design.parts])
+  const tokenKits = segmented ? (block ? pack?.blockBurrowerKits : pack?.crawlerKits) : (block ? pack?.blockPlayerKits : pack?.miniatureKits)
+  const catalog = [...(tokenKits ?? []), ...(pack?.miniatureBaseDecorations ?? [])]
+  const attachPart = (segmented ? pack?.attachCrawlerPart : design.playerSkin ? pack?.attachBlockPlayerPart : undefined) ?? attachKit
+  const entries: KitEntry[] = [...catalog.map((kit, i) => ({ id: 'kit-' + i, kit })), ...favorites]
   const targetKit = entries.find(e => e.id === armed)?.kit
+  const placementKind = targetKit ? targetKit.parts[0].role === 'scenery' ? 'base' : 'part' : false
   const canPair = segmented && targetKit?.parts[0].role === 'leg'
   function chooseKit(id: string | null) {
     arm(id); setSite(undefined); setRotation(noRotation); setPaired(false); setNotice('')
@@ -72,19 +105,18 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
   const placement = useMemo(() => {
     if (!targetKit) return
     try {
-      return placeTokenKit(design, targetKit, part.id, site, rotation, canPair && paired,
-        (id, point) => view?.socket(id, point),
-        segmented && pack ? pack.attachCrawlerPart : (d, kit, parent, at) => attachTokenKit(d, kit, parent.id, at))
+      return placeTokenKit(design, targetKit, part.id, site, rotation, canPair && paired, (id, point) => view?.socket(id, point), attachPart)
     } catch (e) { return { error: String(e) } }
-  }, [design, targetKit, part.id, site, rotation, canPair, paired, view, segmented, pack])
+  }, [design, targetKit, part.id, site, rotation, canPair, paired, view, attachPart])
   const report = (e: unknown) => setError(e instanceof Error ? e.message : String(e))
+  const message = (text: string, error?: unknown) => { setNotice(text); if (error) report(error); else setError('') }
   const commit = (fn: (draft: TokenDesign) => void) => {
     try {
       const before = store.getSnapshot().extensions![MINIATURE_ID] as TokenDesign
       const next = editToken(before, fn)
       store.setExtensionData(MINIATURE_ID, next)
       setError('')
-    } catch (e) { view?.setDesign(store.getSnapshot().extensions![MINIATURE_ID] as TokenDesign); report(e) }
+    } catch (e) { view?.setDesign(store.getSnapshot().extensions![MINIATURE_ID] as TokenDesign, image, baseImage); report(e) }
   }
   const updatePart = (patch: Partial<TokenPart>) => commit(d => Object.assign(d.parts.find(p => p.id === part.id)!, patch))
   const previewPart = (patch: Partial<TokenPart>) => view?.previewDesign({ ...design,
@@ -96,8 +128,7 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
       const before = store.getSnapshot().extensions![MINIATURE_ID] as TokenDesign
       const prepared = before === design && point === site && kit === targetKit && placement && 'next' in placement
         ? placement : placeTokenKit(before, kit, part.id, point, kit === targetKit ? rotation : noRotation,
-          kit === targetKit && canPair && paired, (id, world) => view?.socket(id, world),
-          segmented && pack ? pack.attachCrawlerPart : (d, item, parent, at) => attachTokenKit(d, item, parent.id, at))
+          kit === targetKit && canPair && paired, (id, world) => view?.socket(id, world), attachPart)
       store.setExtensionData(MINIATURE_ID, prepared.next)
       select(prepared.id); chooseKit(null); setError(''); setNotice('已接上' + (kit === targetKit && paired ? '一对步足' : kit.name))
     } catch (e) { report(e) }
@@ -134,18 +165,20 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
     const db = createMiniatureLibrary()
     library.current = db
     void db.list().then(items => { if (live) setFavorites(items) }).catch(e => { if (live) report(e) })
+    void db.listBases().then(items => { if (live) setSavedBases(items) }).catch(e => { if (live) report(e) })
     return () => { live = false; viewport?.dispose(); db.close(); library.current = null }
   }, [])
   useEffect(() => {
-    try { view?.setDesign(design) } catch (e) { setViewError('无法显示棋子 · ' + String(e)) }
-  }, [view, design])
-  useEffect(() => { view?.setTools(mode, part.id, Boolean(armed)) }, [view, mode, part.id, armed])
+    if (!view || awaitingImages) return
+    try { view.setDesign(design, image, baseImage); setViewError('') } catch (e) { setViewError('无法显示棋子 · ' + String(e)) }
+  }, [view, design, image, baseImage, awaitingImages])
+  useEffect(() => { view?.setTools(mode, part.id, placementKind) }, [view, mode, part.id, placementKind])
   useEffect(() => {
-    if (!view) return
+    if (!view || awaitingImages) return
     if (placement && 'next' in placement) {
       try { view.setPlacement(placement.next, placement.added) } catch (e) { report(e) }
     } else view.clearPlacement()
-  }, [view, placement])
+  }, [view, placement, awaitingImages, image, baseImage])
   useEffect(() => {
     function key(event: KeyboardEvent) {
       if (event.key === 'Escape') { chooseKit(null); return }
@@ -163,6 +196,10 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
       const row = await library.current!.add(collectTokenKit(design.parts, part.id))
       setFavorites(current => [...current, row]); setGroup('收藏'); setNotice('已收藏' + row.kit.name)
     } catch (e) { report(e) }
+  }
+  async function saveBase(entry: Omit<StoredMiniatureBase, 'id'>) {
+    const row = await library.current!.addBase(entry)
+    setSavedBases(items => [...items, row])
   }
   async function spine(insert: boolean) {
     try {
@@ -193,9 +230,20 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
       downloadBlob(blob,doc.name + '-' + pose.name + '.png')
     } catch (e) { report(e) }
   }
-  function tab(value: MiniatureMode) { setMode(value); chooseKit(null) }
+  function tab(value: MiniatureMode) {
+    if (value === 'base' && !baseMode) {
+      select(design.parts[0].id)
+      setGroup('底座')
+      view?.frameModel(true)
+    } else if (baseMode && value !== 'base') setGroup(design.playerSkin ? '装备' : '身体')
+    setMode(value); chooseKit(null); setHover('')
+  }
+  function previewBase(patch: Partial<TokenDesign>) { view?.previewDesign({ ...design, ...patch }) }
   const axialHead = segmented && part.role === 'head' && design.parts.find(p => p.id === part.parent)?.role === 'segment'
-  const inks = tokenPaints.filter(region => region !== 'shell' || segmented || design.parts.some(p => p.forms.some(f => f.paint === 'shell')))
+  const forms = design.parts.flatMap(p => p.forms)
+  const inks = design.playerSkin ? tokenPaints.filter(region => forms.some(f => f.paint === region && !f.atlas)
+    || (design.base !== 'none' && ['stone', 'leather', 'gold'].includes(region)))
+    : tokenPaints.filter(region => region !== 'shell' || segmented || forms.some(f => f.paint === 'shell'))
   const branch = new Set(tokenSubtree(design.parts, part.id).map(p => p.id))
   const children = new Map<string | null, TokenPart[]>()
   for (const item of design.parts) {
@@ -205,7 +253,11 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
   function treeRows(id: string | null, level: number): { part: TokenPart; level: number }[] {
     return (children.get(id) ?? []).flatMap(item => [{ part: item, level }, ...treeRows(item.id, level + 1)])
   }
-  const available = group === '收藏' ? favorites : entries.filter(e => e.id.startsWith('kit-') && kitGroup(e.kit.parts[0]) === group)
+  const available = (group === '收藏' ? favorites : entries.filter(e => e.id.startsWith('kit-') && kitGroup(e.kit.parts[0]) === group))
+    .filter(entry => !baseMode || entry.kit.parts[0].role === 'scenery')
+  const categories = groups.filter(g => baseMode ? g === '底座' || g === '收藏'
+    : !block || !pack || g === '收藏' || catalog.some(kit => kitGroup(kit.parts[0]) === g))
+  const partRows = treeRows(null, 0).filter(row => !baseMode || scenery.has(row.part.id))
   return <main className="tk-workshop">
     <header className="tk-header">
       <button className="sw-icon-button" aria-label="返回首页" title="返回首页" onClick={onHome}><ArrowLeft size={18} /></button>
@@ -213,10 +265,11 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
       <div className="tk-project-actions">
         <label className="tk-new"><Plus size={15} /><select aria-label="新建棋子" value="" onChange={e => {
           if (e.target.value) void onNew(e.target.value as MiniaturePreset).catch(report)
-        }}><option value="">新建棋子</option><optgroup label="地穴生物"><option value="crawler">岩甲兽</option><option value="larva">虫形胚子</option>
+        }}><option value="">新建棋子</option><optgroup label="方块棋子"><option value="blockPlayer">方块人 · MC 皮肤</option>
+          <option value="blockBurrower">方块裂钳穴兽</option></optgroup><optgroup label="地穴生物"><option value="crawler">岩甲兽</option><option value="larva">虫形胚子</option>
           <option value="burrower">裂钳穴兽</option><option value="sandworm">盲脊沙虫</option></optgroup>
         <optgroup label="人形骨架"><option value="blank">人形胚子</option><option value="ogre">双头食人魔</option><option value="shaman">独眼萨满</option></optgroup></select></label>
-        <button className="sw-button" disabled={!view} onClick={exportImage}><Download size={15} />导出 PNG</button>
+        <button className="sw-button" disabled={!view || awaitingImages} onClick={exportImage}><Download size={15} />导出 PNG</button>
         <button className="sw-button" onClick={backup}><Save size={15} />备份工程</button>
       </div>
       <div className="tk-history"><button className="sw-icon-button" aria-label="撤销" disabled={!store.canUndo()} onClick={() => store.undo()}><Undo2 size={16} /></button>
@@ -227,19 +280,24 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
     {(error || saveStatus.kind === 'error') && <div className="sw-error-banner" role="alert">{saveStatus.kind === 'error' ? saveStatus.message : error}</div>}
     <div className="tk-desk">
       <aside className="tk-left" aria-label="部件与骨架">
-        <section><h2><Boxes size={17} />部件库</h2>
-          <div className="tk-categories">{groups.map(g => <button key={g} aria-pressed={g === group} onClick={() => { setGroup(g); chooseKit(null) }}>{segmented && g === '五官' ? '角与触须' : g}</button>)}</div>
+        <section><h2><Boxes size={17} />{baseMode ? '底座装饰库' : '部件库'}</h2>
+          <div className="tk-categories">{categories.map(g => <button key={g} aria-pressed={g === group}
+            onClick={() => { setGroup(g); chooseKit(null) }}>{g === '底座' ? '装饰' : segmented && g === '五官' ? (block ? '钳肢' : '角与触须') : g}</button>)}</div>
           <div className="tk-kits">{available.map(({ id, kit }) => <button key={id} draggable aria-pressed={armed === id} title={'拼接' + kit.name}
+            disabled={design.base === 'none' && kit.parts[0].role === 'scenery'}
             onDragStart={event => {
-              event.dataTransfer.setData('application/x-sceneweave-part', id); event.dataTransfer.effectAllowed = 'copy'; setMode('build')
+              event.dataTransfer.setData('application/x-sceneweave-part', id); event.dataTransfer.effectAllowed = 'copy'
+              if (!baseMode) setMode('build')
               if (armed !== id) chooseKit(id)
             }}
             onDragEnd={() => chooseKit(null)}
-            onClick={() => { setMode('build'); chooseKit(armed === id ? null : id) }}>
+            onClick={() => { if (!baseMode) setMode('build'); chooseKit(armed === id ? null : id) }}>
             <PartIcon part={kit.parts[0]} size={20} /><span>{kit.name}</span><Plus size={12} /></button>)}</div>
           {group === '收藏' && !available.length && <p className="tk-hint">选中一个部件，点击「收藏组合」即可在其他棋子上复用。</p>}
+          {baseMode && design.base === 'none' && <p className="tk-hint">选好底座形状后即可放置装饰。</p>}
           {targetKit && <button className="sw-button sw-button-primary tk-attach" disabled={Boolean(placement && 'error' in placement)}
-            onClick={() => attach()}>接到{placement && 'parent' in placement ? placement.parent.name : part.name}</button>}
+            onClick={() => attach()}>{placementKind === 'base' && placement && 'parent' in placement && !placement.parent.parent ? '放到底座'
+              : '接到' + (placement && 'parent' in placement ? placement.parent.name : part.name)}</button>}
           {targetKit?.parts.length === 1 && part.kitFamily === 'spur' && targetKit.parts[0].kitFamily === 'spur' &&
             <button className="sw-button tk-attach" onClick={() => commit(d => {
               const current = d.parts.find(p => p.id === part.id)!
@@ -247,8 +305,8 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
               chooseKit(null)
             })}>替换所选角刺</button>}
         </section>
-        <section className="tk-tree-section"><h2><Bone size={17} />部件树 <small>{design.parts.length}</small></h2>
-          <div className="tk-tree" aria-label="部件树">{treeRows(null, 0).map(({ part: p, level }) => {
+        <section className="tk-tree-section"><h2><Bone size={17} />{baseMode ? '已放置装饰' : '部件树'} <small>{partRows.length}</small></h2>
+          <div className="tk-tree" aria-label="部件树">{partRows.map(({ part: p, level }) => {
             return <button key={p.id} aria-pressed={part.id === p.id} data-part-id={p.id} style={{ paddingLeft: 9 + Math.min(level, 6) * 10 }}
               onClick={() => { selectPart(p.id); setNotice('') }}><PartIcon part={p} size={13} />{p.name}</button>
           })}</div>
@@ -256,9 +314,9 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
       </aside>
       <section className="tk-stage" aria-label="棋子预览">
         <div className="tk-view" ref={host} />
-        <nav className="tk-modes" aria-label="编辑模式">{([['build', '塑形', Boxes], ['pose', '摆姿', Rotate3D], ['paint', '彩绘', Brush]] as const)
+        <nav className="tk-modes" aria-label="编辑模式">{([['build', '塑形', Boxes], ['pose', '摆姿', Rotate3D], ['paint', '彩绘', Brush], ['base', '底座', Circle]] as const)
           .map(([key, title, Icon]) => <button key={key} aria-pressed={mode === key} onClick={() => tab(key)}><Icon size={16} />{title}</button>)}</nav>
-        {viewError && <p className="tk-view-error" role="alert">{viewError}</p>}
+        {(viewError || currentSkin?.error || currentBase?.error) && <p className="tk-view-error" role="alert">{viewError || currentSkin?.error || currentBase?.error}</p>}
         {!view && !viewError && <p className="tk-view-error" role="status">正在准备 3D 视口…</p>}
         {targetKit && <div className="tk-placement" role="group" aria-label="部件落位预览">
           <div className="tk-placement-controls">
@@ -275,14 +333,19 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
           </div>
           {placement && 'error' in placement && <p role="status">{placement.error}</p>}
         </div>}
-        <footer className="tk-stage-foot"><span><MousePointer2 size={14} />{targetKit ? '移动或轻触表面预览 · 点击或确认落位'
-          : hover || (mode === 'pose' ? (segmented ? '拖头部探身 · 拖体节或尾扇转向' : '拖腕踝摆姿，拖头部转向') : '拖空白处旋转 · 滚轮或双指缩放')}</span>
-          <button className="sw-icon-button" aria-label="全身取景" title="全身取景" onClick={() => view?.frameModel()}><Maximize size={15} /></button></footer>
+        <footer className="tk-stage-foot"><span><MousePointer2 size={14} />{targetKit ? (placementKind === 'base' ? '移动或轻触台面预览 · 点击或确认落位' : '移动或轻触表面预览 · 点击或确认落位')
+          : hover || (mode === 'pose' ? (segmented ? '拖头部探身 · 拖体节或尾扇转向'
+            : block ? '拖动头部、手臂或腿来摆姿' : '拖腕踝摆姿，拖头部转向') : '拖空白处旋转 · 滚轮或双指缩放')}</span>
+          <button className="sw-icon-button" aria-label="全身取景" title="全身取景" onClick={() => view?.frameModel(baseMode)}><Maximize size={15} /></button></footer>
       </section>
       <aside className="tk-inspector" aria-label="棋子属性">
-        <section key={part.id}><div className="tk-part-heading"><span><PartIcon part={part} size={20} /></span><div><small>{roleNames[part.role]}</small>
+        {baseMode && <TokenBasePanel store={store} design={design} edit={commit} preview={previewBase} presets={pack?.miniatureBasePresets ?? []}
+          saved={savedBases} save={saveBase} onMessage={message} />}
+        {!baseMode && design.playerSkin && skinUrl && pack && <PlayerSkinPanel store={store} skin={design.playerSkin} imageUrl={skinUrl}
+          resizeArms={pack.setPlayerSkinArms} onMessage={message} />}
+        {(!baseMode || (design.base !== 'none' && scenery.has(part.id))) && <section key={part.id}><div className="tk-part-heading"><span><PartIcon part={part} size={20} /></span><div><small>{roleNames[part.role]}</small>
           <EditableName label="部件名称" value={part.name} onCommit={name => updatePart({ name })} /></div></div>
-        {mode === 'build' && <>
+        {(mode === 'build' || baseMode) && <>
           <h3>部件塑形</h3><VectorControls names={['宽度', '高度', '厚度']} value={part.scale} min={15} max={500} unit="%" factor={100}
             onPreview={scale => previewPart({ scale })} onCommit={scale => updatePart({ scale })} />
           <TokenSlider label="弯曲" value={Math.round(part.bend * 100)} min={-200} max={200} unit="%" onPreview={v => previewPart({ bend: v / 100 })} onCommit={v => updatePart({ bend: v / 100 })} />
@@ -291,14 +354,15 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
           <details><summary>连接位置与朝向 <ChevronDown size={14} /></summary>
             {part.parent && <label className="tk-parent">连接到<select aria-label="连接部位" value={part.parent} onChange={e => {
               const id = e.target.value; commit(d => reconnectTokenPart(d, part.id, id))
-            }}>{design.parts.filter(p => !branch.has(p.id)).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
+            }}>{design.parts.filter(p => !branch.has(p.id) && (!baseMode || !p.parent || scenery.has(p.id)))
+              .map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
             <VectorControls names={['左右', '上下', '前后']} value={part.at} min={-30000} max={30000} unit="mm" onPreview={at => previewPart({ at })} onCommit={at => updatePart({ at })} />
             <VectorControls names={['俯仰', '转向', '侧倾']} value={part.rotation} min={-180} max={180} unit="°" onPreview={rotation => previewPart({ rotation })} onCommit={rotation => updatePart({ rotation })} />
           </details>
           <div className="tk-actions">
             {part.parent && <button className="sw-button" onClick={() => commit(d => select(attachTokenKit(d, collectTokenKit(d.parts, part.id), part.parent!, undefined, true)))}><FlipHorizontal2 size={14} />镜像复制</button>}
             <button className="sw-button" onClick={favorite}><Star size={14} />收藏组合</button>
-            {segmented && <button className="sw-button" disabled={!pack} onClick={() => commit(d => select(pack!.repeatCrawlerSegment(d,part)))}><Plus size={14} />增添体节</button>}
+            {!baseMode && segmented && <button className="sw-button" disabled={!pack} onClick={() => commit(d => select(pack!.repeatCrawlerSegment(d,part)))}><Plus size={14} />增添体节</button>}
             {!segmented && ['spine', 'body'].includes(part.role) && <button className="sw-button" onClick={() => spine(true)}><Plus size={14} />增添脊椎</button>}
             {part.role === 'segment' ? <button className="sw-button" onClick={() => commit(d => select(removeTokenSegment(d,part.id)))}><X size={14} />移除体节</button> :
             part.parent && <button className="sw-button" onClick={() => part.role === 'spine' ? void spine(false) :
@@ -312,15 +376,15 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
             <details><summary>{axialHead ? '探身目标' : '腕踝目标'} <ChevronDown size={14} /></summary><VectorControls names={['目标左右', '目标高度', '目标前后']}
               value={pose.targets[part.id] ?? view?.position(part.id) ?? [0, 0, 0]} min={-4500} max={4500} unit="mm" onCommit={v => gesture(part.id, 'target', v)} /></details></>}
         </>}
-        {mode === 'paint' && <><h3>分区调色</h3><div className="tk-swatches">{inks.map(color =>
+        {mode === 'paint' && inks.length > 0 && <><h3>分区调色</h3><div className="tk-swatches">{inks.map(color =>
           <label key={color}><input type="color" aria-label={regions[color] + '颜色'} value={tokenColor(design,color)} onChange={e => {
             const value = e.currentTarget.value; commit(d => { d.palette[color] = value })
-          }} />{regions[color]}</label>)}</div>
+          }} />{design.playerSkin && color === 'warpaint' ? '法杖晶石' : regions[color]}</label>)}</div>
           {entries.some(e => e.kit.parts[0].role === 'mark') && <button className="sw-button" onClick={() => {
             const entry = entries.find(e => e.kit.parts[0].role === 'mark')
             if (entry) { setMode('build'); chooseKit(entry.id); setGroup('五官') }
           }}><Brush size={14} />放置战纹</button>}</>}
-        </section>
+        </section>}
         {mode === 'pose' ? <section><h2><Rotate3D size={16} />姿势库</h2>
           <select aria-label="当前姿势" className="tk-select" value={pose.id} onChange={e => { const id = e.target.value; commit(d => { d.activePose = id }) }}>
             {design.poses.map(p => <option key={p.id} value={p.id}>{p.name}{p.draft ? '（草稿）' : ''}</option>)}</select>
@@ -335,15 +399,14 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
           {design.poses.length > 1 && <button className="sw-button" onClick={() => commit(d => {
             d.poses = d.poses.filter(p => p.id !== d.activePose); d.activePose = d.poses[0].id
           })}><X size={14} />移除当前姿势</button>}
-        </section> : <section><h2><Shield size={16} />穿戴</h2><button className="sw-button" disabled={!pack} onClick={() => commit(d => {
+        </section> : !baseMode && !block && <section><h2><Shield size={16} />穿戴</h2><button className="sw-button" disabled={!pack} onClick={() => commit(d => {
           if (segmented) select(pack!.fitCrawlerSaddle(d,part))
           else pack!.dressMiniature(d)
         })}><Layers3 size={15} />{segmented ? '装上行旅驮具' : '穿上部落套装'}</button></section>}
-        <section><h2><Circle size={16} />底座与占格</h2>
-          <div className="tk-categories">{([['round', '圆形'], ['square', '方形'], ['none', '无底座']] as const).map(([key, name]) =>
-            <button key={key} aria-pressed={design.base === key} onClick={() => commit(d => { d.base = key })}>{name}</button>)}</div>
-          <TokenSlider label="占格尺寸" value={design.footprintMm} min={250} max={6000} unit="mm" onCommit={v => commit(d => { d.footprintMm = v })} />
-        </section>
+        {!baseMode && <section><h2><Circle size={16} />底座与占格</h2>
+          <TokenBaseDimensions design={design} edit={commit} preview={previewBase} />
+          <button className="sw-button" onClick={() => tab('base')}>编辑底座</button>
+        </section>}
         {notice && <p className="tk-hint" role="status">{notice}</p>}
       </aside>
     </div>

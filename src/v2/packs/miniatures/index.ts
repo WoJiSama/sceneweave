@@ -6,9 +6,15 @@ import { apron, armWrap, boot, club, cuff, greave, harness, hood, ironCap, mantl
 import { flesh, form, node, oval, tip } from './sculpt.js'
 import { createCrawler } from './crawler.js'
 import { createBurrower, createSandworm } from './cavern.js'
+import { blockStaffKit, createBlockPlayer } from './block-player.js'
+import { createBlockBurrower } from './block-burrower.js'
 export { attachCrawlerPart, crawlerKits, fitCrawlerSaddle, repeatCrawlerSegment } from './crawler.js'
+export { blockBurrowerKits } from './block-burrower.js'
+export { attachBlockPlayerPart, setPlayerSkinArms } from './block-player.js'
+export { miniatureBaseDecorations, miniatureBasePresets } from './bases.js'
 
-export const miniatureNames = { crawler: '岩甲兽', larva: '虫形胚子', burrower: '裂钳穴兽', sandworm: '盲脊沙虫', ogre: '双头食人魔', shaman: '独眼萨满', blank: '人形胚子' }
+export const miniatureNames = { crawler: '岩甲兽', larva: '虫形胚子', burrower: '裂钳穴兽', sandworm: '盲脊沙虫',
+  blockBurrower: '方块裂钳穴兽', blockPlayer: '方块人', ogre: '双头食人魔', shaman: '独眼萨满', blank: '人形胚子' }
 export type MiniaturePreset = keyof typeof miniatureNames
 const horn = node('horn', null, '弯角', 'detail', [78, 185, 1], [
   tip('bone', [0, 51, 0], [32, 76, 33], [0, 0, -16], -0.85),
@@ -26,6 +32,7 @@ const kitOf = (p: TokenPart): TokenKit => ({ name: p.name, parts: [p] })
 export const miniatureKits: TokenKit[] = [headKit(), headKit(true), limbKit(true, 1), limbKit(false, 1),
   ...[horn, ...headKit().parts.filter(p => ['eye1', 'ear1', 'tusk1', 'nose'].includes(p.id)).map(p => ({ ...p, parent: null })),
     shoulder, sleeve, armWrap, cuff, apron, harness, hood, riteMask, mantle, robe, ironCap, elderMane, staff, club, greave, boot, mark, stair, relic, stoneGround()].map(kitOf)]
+export const blockPlayerKits = [blockStaffKit, kitOf(stair), kitOf(stoneGround())]
 
 export function dressMiniature(design: TokenDesign, outfit: 'warrior' | 'ogre' | 'shaman' = 'warrior') {
   const attach = (gear: TokenPart, parent: TokenPart) => {
@@ -57,6 +64,8 @@ export function createMiniature(preset: MiniaturePreset): TokenDesign {
   if (preset === 'crawler' || preset === 'larva') return createCrawler(preset === 'crawler')
   if (preset === 'burrower') return createBurrower()
   if (preset === 'sandworm') return createSandworm()
+  if (preset === 'blockBurrower') return createBlockBurrower()
+  if (preset === 'blockPlayer') return createBlockPlayer()
   const lean = preset === 'shaman', ogre = preset === 'ogre'
   const body = node('pelvis', null, '骨盆', 'body', [0, ogre ? 699 : 826, ogre ? -44 : 0], [flesh([0, 17, 0], [249, 170, 170], undefined, 0.28)])
   const waist = node('waist', 'pelvis', '腰椎', 'spine', [lean ? -24 : 0, ogre ? 163 : 195, -3], [
