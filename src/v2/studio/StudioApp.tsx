@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
-import { createBlankWorld, createCyberpunkHubStarter, parseWorldBlueprint, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
+import { createBlankWorld, createCyberpunkHubStarter, ExtensionRegistry, MINIATURE_ID, parseWorldBlueprint, tokenDescriptor, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
+import type { MiniaturePreset } from '@sceneweave/pack-miniatures'
 import { createProjectStorage, importProjectArchiveV2, type ProjectSummaryV2 } from '@sceneweave/storage'
 import { StudioHome } from './StudioHome.js'
 import type { BlankStarterKey, StarterShowcaseKey } from './studio-types.js'
@@ -7,6 +8,7 @@ import './studio.css'
 import type { StudioSaveStatus } from './StudioWorkspace.js'
 
 const StudioWorkspace = lazy(async () => ({ default: (await import('./StudioWorkspace.js')).StudioWorkspace }))
+const TokenWorkshop = lazy(() => import('./miniatures/TokenWorkshop.js'))
 const StudioGeneratorModal = lazy(() => import('./StudioGeneratorModal.js'))
 const StudioBlueprintModal = lazy(async () => ({ default: (await import('./StudioModals.js')).StudioBlueprintModal }))
 const saveDelayMs = 600
@@ -157,8 +159,22 @@ export function StudioApp() {
     return () => { cancelled = true }
   }, [storage])
 
-  const open = useCallback((doc: WorldDocumentV2, saved = false) => {
-    const store = new WorldStore(doc)
+  const open = useCallback(async (doc: WorldDocumentV2, saved = false) => {
+    let registry: ExtensionRegistry | undefined
+    if (doc.packId === 'miniatures') {
+      if (!Object.hasOwn(doc.extensions ?? {}, MINIATURE_ID)) throw new Error('棋子工程缺少骨架数据')
+      registry = new ExtensionRegistry()
+      registry.register(tokenDescriptor)
+    }
+    const store = new WorldStore(doc, registry)
+    if (registry) {
+      const design = tokenDescriptor.parse(store.getSnapshot().extensions![MINIATURE_ID])
+      const baseTextureId = design.baseStyle?.textureAssetId
+      await Promise.all([
+        design.playerSkin && import('./miniatures/player-skin.js').then(({ validateSkinAsset }) => validateSkinAsset(design, doc.assets)),
+        baseTextureId && import('./miniatures/base-texture.js').then(({ validateBaseTexture }) => validateBaseTexture(doc.assets[baseTextureId])),
+      ])
+    }
     setSaveStatus({ kind: saved ? 'saved' : 'saving' })
     setScreen({ kind: 'workspace', session: { store, saved: saved ? store.getSnapshot() : null, pending: null } })
     setHomeModal(null)
@@ -180,6 +196,18 @@ export function StudioApp() {
   const openShowcase = useCallback((key: StarterShowcaseKey) => {
     runHomeTask(`正在打开${showcaseNames[key]}…`, async () => open(copyProject(await loadShowcase(key))))
   }, [open, runHomeTask])
+
+  async function newMiniature(preset: MiniaturePreset) {
+    const { createMiniature, miniatureNames } = await import('@sceneweave/pack-miniatures')
+    const doc = copyProject(createBlankWorld({ name: miniatureNames[preset] }))
+    const design = createMiniature(preset)
+    if (design.playerSkin) {
+      const { loadSampleSkin } = await import('./miniatures/player-skin.js')
+      const asset = await loadSampleSkin(design.playerSkin.arms, design.playerSkin.assetId)
+      doc.assets[asset.id] = asset
+    }
+    await open({ ...doc, packId: 'miniatures', extensions: { [MINIATURE_ID]: design } })
+  }
 
   useEffect(() => {
     if (session) return
@@ -212,18 +240,27 @@ export function StudioApp() {
         inOperation.current = false
       }
     }
+    if (session.store.getSnapshot().packId === 'miniatures') return <Suspense fallback={<main className="sw-recovery" role="status">正在打开棋子工坊…</main>}>
+      <TokenWorkshop key={session.store.getSnapshot().id} store={session.store} saveStatus={saveStatus} onHome={leave}
+        onRetrySave={() => { void flush(session) }} onNew={async preset => {
+          if (inOperation.current) return
+          inOperation.current = true
+          try { if (await flush(session)) await newMiniature(preset) } finally { inOperation.current = false }
+        }} />
+    </Suspense>
     return <Suspense fallback={<main className="sw-recovery" role="status">正在打开工作区…</main>}><StudioWorkspace key={session.store.getSnapshot().id} store={session.store} saveStatus={saveStatus}
       onHome={() => { void leave() }} onRetrySave={() => { void flush(session) }} /></Suspense>
   }
 
   return <>
     <StudioHome recentProjects={recentProjects} busyLabel={busyLabel} errorMessage={errorMessage}
+      onOpenMiniatures={() => runHomeTask('正在打开棋子工坊…', () => newMiniature('crawler'))}
       onCreateBlank={theme => runHomeTask('正在新建工程…', () => open(copyProject(createBlankWorld({ theme, name: blankNames[theme] }))))}
       onOpenShowcase={openShowcase}
       onOpenStoredProject={id => runHomeTask('正在读取本地工程…', async () => {
         const doc = await storage.loadProject(id)
         if (!doc) throw new Error('找不到这个本地工程。')
-        open(doc, true)
+        await open(doc, true)
       })}
       onDuplicateStoredProject={id => runHomeTask('正在复制工程…', async () => {
         const name = recentProjects.find(project => project.id === id)?.name
@@ -238,9 +275,10 @@ export function StudioApp() {
       onImportArchiveFile={file => runHomeTask('正在导入工程…', async () => open(copyProject(await readProjectFile(file))))}
       onOpenGenerator={() => setHomeModal('generator')} onOpenBlueprintImport={() => setHomeModal('blueprint')} />
     {homeModal === 'generator' && <Suspense fallback={<p className="sw-busy" role="status">正在打开生成器…</p>}>
-      <StudioGeneratorModal packId="fantasy-medieval" onClose={() => setHomeModal(null)} onApply={doc => open(copyProject(doc))} />
+      <StudioGeneratorModal packId="fantasy-medieval" onClose={() => setHomeModal(null)}
+        onApply={doc => runHomeTask('正在打开生成地图…', () => open(copyProject(doc)))} />
     </Suspense>}
     {homeModal === 'blueprint' && <Suspense fallback={<p className="sw-busy" role="status">正在打开蓝图…</p>}><StudioBlueprintModal open doc={blueprintSeed} onClose={() => setHomeModal(null)}
-      onApplyBlueprint={doc => open(copyProject(doc))} /></Suspense>}
+      onApplyBlueprint={doc => runHomeTask('正在打开蓝图…', () => open(copyProject(doc)))} /></Suspense>}
   </>
 }

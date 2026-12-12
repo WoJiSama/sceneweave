@@ -7,6 +7,7 @@
 
 | 事项 | 剩下要解决什么 |
 |---|---|
+| 棋子工坊 | 地穴怪物的最终美术观感（含岩甲兽的甲片交叠）与人形样板的肩颈轮廓待用户签收，手写笔手感待实体平板核验。回声岛与其他平台的独立棋子导入适配留待后续。 |
 | 回声岛线上房间实机导入 | 将导出的 `.worldkit-pack.zip`（`echois-*-static.glb` 上传素材库 + `echois-pack.html` 发布为依赖包 + `starter-room.html` 装配）与 `director-script.json` 在真实回声岛线上房间中实机运行验证多人同步、3D 战争迷雾与导演过场。 |
 | 外部 VTT 实机导入 | 在真实 Foundry VTT（Universal Battlemap Importer）中实机导入 `.dd2vtt`，核对 ARGB 灯色、墙门比例、公开物件 `objects_line_of_sight` 与玩家视角。 |
 | 真实云端/本地大模型联调 | 用真实 OpenAI / Gemini / DeepSeek / Ollama 端点实测长指令与参考图出图质量。 |

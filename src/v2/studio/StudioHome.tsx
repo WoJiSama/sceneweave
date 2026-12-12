@@ -1,4 +1,4 @@
-import { ArrowUpRight, Box, ClipboardPaste, House, LoaderCircle, Sparkles, Trees, Upload } from 'lucide-react'
+import { ArrowUpRight, Box, ChessKnight, ClipboardPaste, House, LoaderCircle, Sparkles, Trees, Upload } from 'lucide-react'
 import { useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import type { StarterShowcaseKey, StudioHomeProps } from './studio-types.js'
@@ -26,6 +26,7 @@ const SHOWCASES: readonly { key: StarterShowcaseKey; title: string; image: strin
 const PACK_LABELS = new Map([
   ['fantasy-medieval', '奇幻中世纪'],
   ['cyberpunk-industrial', '工业赛博朋克'],
+  ['miniatures', '3D 棋子'],
 ])
 const absoluteTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short', hour12: false })
 const relativeTime = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
@@ -72,6 +73,9 @@ export function StudioHome(props: StudioHomeProps) {
           </button>
           <button type="button" className="sw-button" disabled={isBusy} onClick={props.onOpenGenerator}>
             <Sparkles size={17} aria-hidden="true" /> 参数生成地图
+          </button>
+          <button type="button" className="sw-button" disabled={isBusy} onClick={props.onOpenMiniatures}>
+            <ChessKnight size={17} aria-hidden="true" /> Token 棋子绘制
           </button>
           <button type="button" className="sw-button" disabled={isBusy} title="导入 .sceneweave2.zip 或 .json 工程包" onClick={() => archiveInput.current?.click()}>
             <Upload size={17} aria-hidden="true" /> 导入工程包
@@ -128,7 +132,7 @@ export function StudioHome(props: StudioHomeProps) {
                       <span className="sw-tag sw-pack-badge" data-pack={project.packId}>
                         {PACK_LABELS.get(project.packId) ?? project.packId}
                       </span>
-                      <span>{project.roomCount} 间房间 · {project.propCount} 个摆件</span>
+                      {project.packId !== 'miniatures' && <span>{project.roomCount} 间房间 · {project.propCount} 个摆件</span>}
                       <ProjectTime updatedAt={project.updatedAt} now={now} />
                     </div>
                   </div>
