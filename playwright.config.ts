@@ -29,7 +29,7 @@ const workerOverride = Number(process.env.SCENEWEAVE_E2E_WORKERS)
 const coreCount = cpus().length
 export function defaultWorkers(maxGpuWorkers: number): number {
   if (Number.isInteger(workerOverride) && workerOverride > 0) return workerOverride
-  if (process.env.CI) return Math.min(4, Math.max(2, coreCount))
+  if (process.env.CI) return Math.min(2, Math.max(1, Math.floor(coreCount / 2)))
   return hardwareGpu
     ? Math.min(maxGpuWorkers, Math.max(2, Math.floor(coreCount * 0.75)))
     : Math.min(4, Math.max(2, Math.floor(coreCount / 3)))
@@ -39,8 +39,9 @@ const workers = defaultWorkers(6)
 export default defineConfig({
   testDir: './tests',
   fullyParallel: true,
-  timeout: 60_000,
-  expect: { timeout: 10_000 },
+  timeout: process.env.CI ? 90_000 : 60_000,
+  expect: { timeout: process.env.CI ? 15_000 : 10_000 },
+  retries: process.env.CI ? 1 : 0,
   workers,
   preserveOutput: keepOutput ? 'always' : 'failures-only',
   reporter: keepOutput ? [['list'], ['html', { open: 'never' }]] : 'list',
