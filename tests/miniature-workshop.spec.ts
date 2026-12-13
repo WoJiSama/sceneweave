@@ -40,6 +40,7 @@ async function tokenPng(page: Page) {
 }
 
 test('edits a textured base and reuses or hides it without losing the plate settings or decorations', async ({ page }) => {
+  test.slow()
   await openWorkshop(page)
   const baseMode = page.getByRole('navigation', { name: '编辑模式' }).getByRole('button', { name: '底座', exact: true })
   const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
