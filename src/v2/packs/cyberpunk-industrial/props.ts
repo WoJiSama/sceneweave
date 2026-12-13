@@ -481,9 +481,14 @@ function tree(model: PropModel, kind: 'pine' | 'broadleaf' | 'willow' | 'dead'):
   planter(model, 0.14, 0.62)
   model.cylinder('trunk', [0.18, 0.65, 0.17], [0, 0.433, 0], 'oxide', 0.57)
   if (kind === 'pine') {
-    for (let i = 0; i < 3; i++) {
-      const span = 0.95 - i * 0.19
-      model.cylinder('conifer-crown', [span, 0.41, span], [0, 0.59 + i * 0.15, 0], i === 2 ? 'leafTip' : 'leaf', 0.12)
+    const seeded = model.prop.modelSeed !== undefined
+    const phase = seeded ? model.context.rand() * Math.PI * 2 : 0
+    const sway = seeded ? 0.06 + model.context.rand() * 0.12 : 0
+    for (let level = 0; level < 3; level++) {
+      const span = (0.95 - level * 0.19) * (seeded ? 0.9 + model.context.rand() * 0.2 : 1)
+      const offset = sway * level / 2
+      model.cylinder('conifer-crown', [span, 0.41, span],
+        [offset * Math.cos(phase), 0.59 + level * 0.15, offset * Math.sin(phase)], level === 2 ? 'leafTip' : 'leaf', 0.12)
     }
     return
   }

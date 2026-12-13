@@ -19,9 +19,20 @@
 .tk-brand > span, .tk-part-heading small { font-size: 11px; color: var(--sw-muted); letter-spacing: .08em; }
 .tk-name { width: min(100%, 240px); min-width: 0; padding: 0; border: 0; background: transparent; font: 600 20px/1.4 Georgia, "Songti SC", SimSun, serif; }
 .tk-project-actions, .tk-history, .tk-new, .tk-saved, .tk-pose-save { display: flex; align-items: center; gap: 6px; }
-.tk-project-actions { margin-left: auto; }
+.tk-project-actions { margin-left: auto; flex-wrap: wrap; }
+.tk-project-actions > button { white-space: nowrap; }
 .tk-new { border: 1px solid var(--tk-line); border-radius: 7px; padding: 0 7px; }
 .tk-new select { border: 0; background: var(--sw-bg); height: 30px; max-width: 118px; font-size: 13px; }
+.tk-model-actions { position: relative; }
+.tk-model-actions summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; }
+.tk-model-actions summary::-webkit-details-marker { display: none; }
+.tk-model-menu {
+  position: absolute; z-index: 8; inset-block-start: calc(100% + 5px); inset-inline-end: 0;
+  display: grid; min-inline-size: max-content; gap: 6px; padding: 8px;
+  background: var(--sw-bg); border: 1px solid var(--tk-line); border-radius: 8px;
+  box-shadow: 0 8px 24px #0006;
+}
+.tk-model-menu .tk-hint { width: 170px; white-space: normal; margin: 0; }
 .tk-saved { font-size: 12px; color: #b6c8a7; white-space: nowrap; }
 .tk-desk { flex: 1; min-height: 0; display: grid; grid-template-columns: clamp(186px, 17vw, 264px) minmax(0, 1fr) clamp(232px, 20vw, 305px); }
 .tk-left, .tk-inspector { min-height: 0; overflow: auto; background: var(--tk-paper); scrollbar-width: thin; scrollbar-color: #655547 transparent; }
@@ -119,7 +130,7 @@
   .tk-workshop { height: auto; min-height: 100dvh; }
   .tk-header { flex-wrap: wrap; gap: 5px 8px; min-height: 64px; padding: 8px; }
   .tk-brand { flex: 1; } .tk-brand .tk-name { max-width: 150px; font-size: 16px; }
-  .tk-project-actions { margin-left: 0; }
+  .tk-project-actions { margin-left: 0; flex-wrap: wrap; }
   .tk-history { margin-left: auto; }
   .tk-project-actions .sw-button, .tk-new select { font-size: 11px; }
   .tk-desk { grid-template-columns: minmax(116px,.8fr) minmax(180px,1.2fr); }

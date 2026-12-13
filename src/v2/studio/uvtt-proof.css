@@ -1,0 +1,17 @@
+.sw-export-card[data-proof="true"] { grid-column: 1 / -1; }
+.sw-uvtt-proof {
+  --wall: #65e9f6;
+  --object: #e9a6ff;
+  --portal: #ff9b54;
+  --light: #ffe06b;
+  display: grid;
+  gap: 8px;
+  width: 100%;
+}
+.sw-uvtt-proof label { display: inline-flex; gap: 4px; align-items: center; padding: 5px 5px 5px 0; }
+.sw-uvtt-proof label:nth-child(1) { color: var(--wall); }
+.sw-uvtt-proof label:nth-child(2) { color: var(--object); }
+.sw-uvtt-proof label:nth-child(3) { color: var(--portal); }
+.sw-uvtt-proof label:nth-child(4) { color: var(--light); }
+.sw-uvtt-proof input { accent-color: currentColor; }
+.sw-uvtt-proof svg { display: block; width: 100%; max-height: 52dvh; background: #17130f; border-radius: 5px; }

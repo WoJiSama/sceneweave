@@ -3,10 +3,19 @@ import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
 import { WorldStore } from './commands.js'
 import type { ExporterPlugin, ThemePack3D } from './pack.js'
 import { PackRegistry } from './registry.js'
+import { sameJsonValue } from './safe-json.js'
 import { parseWorldBlueprint, serializeWorldBlueprint } from './validate.js'
 import type { LightV2, OpeningV2, PointMm, PropV2, ResolvedMaskPolygonV2, WallV2, WorldDocumentV2 } from './world.js'
 
 const floorId = 'ground'
+it('compares snapshots independently of key order and omitted optional fields while keeping array order', () => {
+  const before = { grid: undefined, assets: { paper: { id: 'paper', pixelWidth: undefined } }, rooms: ['inn', 'stable'] }
+  expect(sameJsonValue(before, { rooms: ['inn', 'stable'], assets: { paper: { id: 'paper' } } })).toBe(true)
+  expect(sameJsonValue(before, { ...before, rooms: ['stable', 'inn'] })).toBe(false)
+  expect(sameJsonValue(before, { ...before, grid: null })).toBe(false)
+  expect(sameJsonValue(before, { ...before, assets: { paper: { id: 'paper', pixelWidth: 4 } } })).toBe(false)
+})
+
 const rect = (x0: number, y0: number, x1: number, y1: number): PointMm[] =>
   [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }]
 
@@ -146,6 +155,23 @@ describe('audience filtering', () => {
     expect(maskContains(privacyMasks, { x: 6500, y: 2000 })).toBe(true)
     expect(maskContains(privacyMasks, { x: 11000, y: 2000 })).toBe(true)
     expect(filterWorldForAudience({ ...doc, privacyMasks: [] }, 'player').privacyMasks).toEqual([])
+  })
+
+  it('excludes masked token data, assets and lights and labels inside a secret room from player deliveries', () => {
+    const doc = world()
+    doc.props.push(prop('masked-beast', 8400, { textureAssetId: 'unused',
+      token: { footprint: { mode: 'cells', columns: 1, rows: 1 } } }))
+    doc.lights.push(light('covered-light', 8400))
+    doc.privacyMasks.push({ id: 'cover', floorId, polygonMm: rect(8200, 0, 8700, 1300), preservePublicRooms: false })
+    doc.notes.push({ id: 'backup', floorId, positionMm: { x: 5000, y: 700 }, kind: 'label', text: 'Secret stash', visibility: 'public' })
+    const hidden = /masked-beast|unused|covered-light|Secret stash/
+    expect(JSON.stringify(filterWorldForAudience(doc, 'gm'))).toMatch(hidden)
+    expect(JSON.stringify(filterWorldForAudience(doc, 'player'))).not.toMatch(hidden)
+    doc.privacyMasks = []
+    doc.floors[0].underlay = { assetId: 'wood', boundsMm: doc.floors[0].boundsMm, visibility: 'public', opacity: 1 }
+    const covered = filterWorldForAudience(doc, 'player')
+    expect(maskContains(covered.privacyMasks, { x: 5000, y: 700 })).toBe(true)
+    expect(covered.notes.map(note => note.text)).not.toContain('Secret stash')
   })
 
   it('isolates an explicit floor and uses geometry when its stored bounds are empty', () => {

@@ -107,6 +107,26 @@ describe('WorldKit publisher', () => {
     expect(world.setProps).toHaveBeenCalledWith(pack.animatedProps)
   })
 
+  it('keeps the physical 300 mm ford threshold and bridge passability independent of visual liquid settings', () => {
+    const doc = mapDocument()
+    const pool = doc.terrainAreas.find(area => area.id === 'pool')!
+    for (const depth of [300, 301]) {
+      pool.elevationMm = -depth
+      pool.fluid = { liquid: 'lava', mode: 'river', bank: 'rock', depthMm: 1200, surfaceElevationMm: -30,
+        centerlineMm: [point(1.5,-4), point(1.5,4)], seed: 654345 }
+      const view = filterWorldForAudience(doc, 'player')
+      const source = compileWorldKitZoneBundle(view).zonePackJs
+      expect(source).not.toMatch(/centerlineMm|654345|bankOverrides|surfaceElevationMm/)
+      const zone = evaluateModule(source, host(), {}).zones[0]
+      for (const provider of [createTerrainProvider(view, { centered: true }), zone.terrain]) {
+        expect(provider.isInsidePlayable(1.5, 0.65)).toBe(depth === 300)
+        expect(provider.getSurfaceType(1.5, 0.65)).toBe('water')
+        expect(provider.isInsidePlayable(1.5, 0)).toBe(true)
+        expect(provider.getSurfaceType(1.5, 0)).toBe('bridge')
+      }
+    }
+  })
+
   it('matches native millimetre sampling across relief, foundation bands, water, bends, stair edges, and map bounds', () => {
     const view = gm(), reference = createTerrainProvider(view, { centered: true })
     const terrain = evaluateModule(compileWorldKitZoneBundle(view).zonePackJs, host(), {}).zones[0].terrain
@@ -353,6 +373,7 @@ function tinyGlb() {
 
 // Optional local upstream release bundles supplied via env vars without vendoring either engine.
 const coreFixture = process.env.SCENEWEAVE_WORLDKIT_CORE_FIXTURE
+const coreRelease = process.env.SCENEWEAVE_WORLDKIT_CORE_VERSION ?? '2.9.0'
 const directorFixture = process.env.SCENEWEAVE_WORLDKIT_DIRECTOR_FIXTURE
 const hasCoreFixture = Boolean(coreFixture && existsSync(coreFixture))
 const hasDirectorFixture = Boolean(directorFixture && existsSync(directorFixture))
@@ -364,9 +385,10 @@ function loadRelease(file: string, EI = host()) {
 }
 
 describe('upstream Echois release contracts', () => {
-  it.skipIf(!hasCoreFixture)('mounts the pack in WorldKit-Core 2.9.0 ZoneManager and exercises real terrain, collisions and triggers', async () => {
+  it.skipIf(!hasCoreFixture)(`mounts the pack in WorldKit-Core ${coreRelease} ZoneManager and exercises real terrain, collisions and triggers`, async () => {
     const EI = host(), kit = loadRelease(coreFixture!, EI)
-    expect(kit.version).toBe('2.9.0')
+    expect(['2.9.0', '2.12.0']).toContain(coreRelease)
+    expect(kit.version).toBe(coreRelease)
     const view = gm(), compiled = compileWorldKitZoneBundle(view)
     const pack = new Function('THREE','EI',exportBody(compiled.echoisPackHtml))(THREE, EI)
     const bus = new kit.core.EventBus(), root = new THREE.Group(), scene = new THREE.Scene()

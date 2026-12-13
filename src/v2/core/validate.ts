@@ -1,5 +1,8 @@
 import { z } from 'zod'
+import { cleanPointsMm, isSimplePolylineMm, isSimpleRingMm, MAX_BRUSH_WIDTH_MM, MIN_BRUSH_WIDTH_MM, polylineLengthMm } from './drawing.js'
 import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js'
+import { isFluidGuideInsideMm, MAX_FLUID_BANK_OVERRIDES, MAX_FLUID_CENTERLINE_POINTS, MAX_FLUID_POLYGON_POINTS, MAX_FLUID_WIDTH_POINTS } from './fluid.js'
+import { MAX_NATURAL_STROKE_POINTS, MAX_NATURAL_STROKES, NATURAL_BIOMES, NATURAL_SEASONS } from './natural-surface.js'
 import { assertSafeJsonKeys } from './safe-json.js'
 import type { WorldDocumentV2 } from './world.js'
 
@@ -27,8 +30,37 @@ const propCategory = z.enum([
 ])
 const onFloor = { id, floorId: id }
 const layerable = { ...onFloor, layerId: id.optional() }
-export const userLayerSchema = z.object({ id, name: z.string().min(1).max(80), order: mm, visible: z.boolean(), locked: z.boolean() })
+export const userLayerSchema = z.object({ id, name: z.string().min(1).max(80), order: mm, visible: z.boolean(), locked: z.boolean(), assemblyId: id.optional() })
 const boundsMm = z.object({ x: mm, y: mm, width: mm.nonnegative(), height: mm.nonnegative() })
+const mapRegionSchema = z.object({
+  id, name: z.string().trim().min(1).max(100), floorId: id,
+  boundsMm: boundsMm.extend({ width: mm.positive(), height: mm.positive() }),
+})
+const sceneryBindings = z.array(z.object({
+  sourceId: id, localId: id.optional(), fingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(), layerId: id.optional(),
+  footprintMode: z.enum(['cells', 'physical']).optional(), sourceFootprintMode: z.enum(['cells', 'physical']).optional(),
+})).superRefine((bindings, ctx) => {
+  const sources = new Set<string>(), instances = new Set<string>()
+  for (const [index, binding] of bindings.entries()) {
+    if (sources.has(binding.sourceId) || (binding.localId !== undefined && instances.has(binding.localId))) {
+      ctx.addIssue({ code: 'custom', path: [index], message: 'Expected unique source and local scenery IDs' })
+    }
+    sources.add(binding.sourceId)
+    if (binding.localId !== undefined) instances.add(binding.localId)
+  }
+})
+const assemblySchema = z.object({
+  id, name: z.string().min(1).max(100), floorId: id, anchorMm: pointMm,
+  quarterTurns: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]),
+  editLayerId: id, parentId: id.optional(),
+  source: z.object({ mapId: id, floorId: id, anchorMm: pointMm.optional(), updatedAt: mm.nonnegative().optional(),
+    includeBaseGround: z.boolean().optional() }).optional(),
+  scenery: z.object({ version: z.literal(1), props: sceneryBindings, notes: sceneryBindings }).optional(),
+})
+
+export const tacticalGridSchema = z.object({
+  kind: z.enum(['square', 'none', 'hex']), sizeMm: mm.positive(), originMm: pointMm, unit: z.enum(['m', 'ft', 'cell']),
+})
 
 export const environmentSchema = z.object({
   timeOfDay: z.enum(['dawn', 'noon', 'dusk', 'night']),
@@ -59,9 +91,32 @@ export const terrainHeightfieldSchema = z.strictObject({
   return total === size
 }, { path: ['rleMm'], message: 'Expected positive runs with elevations in [-50000, 50000] covering every grid vertex' })
 
+const naturalFraction = z.number().min(0).max(1)
+const naturalColor = z.string().regex(/^#[\da-f]{6}$/i)
+const naturalBiome = z.enum(NATURAL_BIOMES)
+const naturalStroke = {
+  pointsMm: z.array(z.strictObject({ x: mm, y: mm })).min(1).max(MAX_NATURAL_STROKE_POINTS),
+  radiusMm: mm.min(25).max(100000), strength: naturalFraction,
+}
+export const naturalSurfaceSchema = z.strictObject({
+  enabled: z.boolean().optional(), biome: naturalBiome, season: z.enum(NATURAL_SEASONS), seed: mm.min(0).max(2147483647),
+  wear: naturalFraction, wetness: naturalFraction,
+  grass: z.strictObject({
+    density: naturalFraction, heightMm: mm.min(10).max(2000), rootColor: naturalColor, tipColor: naturalColor,
+    windStrength: naturalFraction, windAngleDeg: z.number().min(0).max(360), gust: naturalFraction,
+    sheen: naturalFraction, clumping: naturalFraction, bend: naturalFraction, radiusMm: mm.min(100).max(5000),
+    recoverySec: z.number().min(0).max(30),
+  }),
+  strokes: z.array(z.discriminatedUnion('kind', [
+    z.strictObject({ ...naturalStroke, kind: z.literal('biome'), biome: naturalBiome }),
+    z.strictObject({ ...naturalStroke, kind: z.enum(['wear', 'wetness', 'grass']), value: naturalFraction }),
+    z.strictObject({ ...naturalStroke, kind: z.enum(['erase', 'lock', 'unlock']) }),
+  ])).max(MAX_NATURAL_STROKES),
+})
+
 const floorSchema = z.object({
   id, name: z.string(), index: mm, elevationMm: mm, boundsMm, underlay: underlaySchema.optional(),
-  heightfield: terrainHeightfieldSchema.optional(),
+  heightfield: terrainHeightfieldSchema.optional(), nature: naturalSurfaceSchema.optional(),
 })
 
 export const roofSchema = z.object({
@@ -76,10 +131,18 @@ export const roofSchema = z.object({
 
 const buildingSchema = z.object({
   ...onFloor, name: z.string(), roomIds: z.array(id), wallStyle, roof: roofSchema, visibility,
+  facade: z.strictObject({ seed: z.number().int().min(0).max(0xffffffff), weathering: z.number().min(0).max(1) }).optional(),
+})
+export const frontageSchema = z.strictObject({
+  storeys: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+  roofTone: z.enum(['clay', 'ochre', 'slate', 'teal', 'sage', 'plum']),
+  terrace: z.enum(['open', 'garden', 'stairs', 'planters']).optional(),
+  wallStyle, roof: roofSchema,
 })
 const roomSchema = z.object({
   ...layerable, buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
   elevationMm: mm, floorMaterial: material, floorTextureAssetId: id.optional(), visibility,
+  frontage: frontageSchema.optional(),
 })
 const openingSchema = z.object({
   id, wallId: id, kind: z.enum(['door', 'window']), centerOffsetMm: z.number().nonnegative(),
@@ -103,11 +166,72 @@ const wallSchema = z.object({
     }
   })
 })
+const fluidContactBank = z.enum(['soil', 'sand', 'rock', 'wood', 'masonry', 'metal'])
+const fluidBank = z.enum([...fluidContactBank.options, 'auto', 'open'])
+const fluidRatio = z.number().min(0).max(1)
+const fluidBankWidth = mm.min(0).max(6000)
+const fluidWidth = mm.min(MIN_BRUSH_WIDTH_MM).max(MAX_BRUSH_WIDTH_MM)
+const fluidBankAnchor = z.strictObject({
+  pointMm, outwardMm: pointMm.refine(({ x, y }) => {
+    const length = Math.hypot(x, y)
+    return length >= 990 && length <= 1010
+  }, 'Expected an outward unit vector scaled to 1000'),
+  guideDistanceMm: mm.nonnegative().optional(), guideSide: z.union([z.literal(-1), z.literal(1)]).optional(),
+})
+const fluidBankOverride = z.strictObject({
+  start: fluidBankAnchor, end: fluidBankAnchor, lengthMm: mm.positive(), patch: z.strictObject({
+    bank: fluidBank.optional(), hard: z.boolean().optional(), decorative: z.boolean().optional(),
+    bankWidthMm: fluidBankWidth.optional(), wetness: fluidRatio.optional(),
+  }),
+})
+export const fluidSettingsSchema = z.strictObject({
+  liquid: z.enum(['water', 'coolant', 'lava']), mode: z.enum(['still', 'river', 'canal']), bank: fluidBank,
+  surfaceElevationMm: mm.optional(), depthMm: mm.min(1).max(100_000).optional(),
+  centerlineMm: z.array(pointMm).min(2).max(MAX_FLUID_CENTERLINE_POINTS).optional(), reversed: z.boolean().optional(),
+  footprint: z.literal('stroke').optional(), widthMm: fluidWidth.optional(),
+  widthPoints: z.array(z.strictObject({ distanceMm: mm.nonnegative(), widthMm: fluidWidth })).max(MAX_FLUID_WIDTH_POINTS).optional(),
+  speedMmPerSec: mm.min(0).max(10_000).optional(), bankWidthMm: fluidBankWidth.optional(),
+  bankOverrides: z.array(fluidBankOverride).max(MAX_FLUID_BANK_OVERRIDES).optional(),
+  opacity: fluidRatio.optional(), bedMaterial: material.optional(), erosion: fluidRatio.optional(), wetness: fluidRatio.optional(),
+  ripple: fluidRatio.optional(), glint: fluidRatio.optional(), foam: fluidRatio.optional(), decorationDensity: fluidRatio.optional(),
+  seed: mm.min(0).max(0xffffffff).optional(), styleVersion: z.literal(1).optional(),
+}).superRefine((fluid, ctx) => {
+  const { centerlineMm, footprint, widthPoints } = fluid
+  if ((footprint === 'stroke' && !centerlineMm) || (centerlineMm && centerlineMm.length <= MAX_FLUID_CENTERLINE_POINTS && !isSimplePolylineMm(centerlineMm))) {
+    ctx.addIssue({ code: 'custom', path: ['centerlineMm'], message: 'Expected a simple fluid guide with distinct points' })
+  }
+  if (widthPoints?.length && centerlineMm && centerlineMm.length <= MAX_FLUID_CENTERLINE_POINTS) {
+    const lengthMm = Math.round(polylineLengthMm(centerlineMm))
+    if (footprint !== 'stroke' || widthPoints.some((point, i) => point.distanceMm > lengthMm
+      || (i > 0 && point.distanceMm <= widthPoints[i - 1].distanceMm))) {
+      ctx.addIssue({ code: 'custom', path: ['widthPoints'], message: 'Expected ordered, unique width stations along a brush guide' })
+    }
+  } else if (widthPoints?.length) {
+    ctx.addIssue({ code: 'custom', path: ['widthPoints'], message: 'Width stations require a brush guide' })
+  }
+})
+
 const terrainSchema = z.object({
+  townSurface: z.boolean().optional(),
   ...layerable, kind: z.enum(['ground', 'water']), polygonMm: ringMm, elevationMm: mm,
-  priority: mm, material, textureAssetId: id.optional(), visibility,
+  priority: mm, material, textureAssetId: id.optional(), visibility, fluid: fluidSettingsSchema.optional(), fluidContact: fluidContactBank.optional(),
+}).superRefine((area, ctx) => {
+  if (area.kind === 'ground') {
+    if (area.fluid) ctx.addIssue({ code: 'custom', path: ['fluid'], message: 'Fluid settings require a liquid area' })
+    return
+  }
+  if (area.fluidContact) ctx.addIssue({ code: 'custom', path: ['fluidContact'], message: 'Contact material requires a solid surface' })
+  if (area.polygonMm.length > MAX_FLUID_POLYGON_POINTS || !isSimpleRingMm(cleanPointsMm(area.polygonMm, true), 1)) {
+    ctx.addIssue({ code: 'custom', path: ['polygonMm'], message: `Expected a simple water polygon with at most ${MAX_FLUID_POLYGON_POINTS} vertices` })
+  } else if (area.fluid?.centerlineMm && !isFluidGuideInsideMm(area.fluid.centerlineMm, area.polygonMm)) {
+    ctx.addIssue({ code: 'custom', path: ['fluid', 'centerlineMm'], message: 'Fluid guide must stay inside the water polygon' })
+  }
+  if (area.fluid?.surfaceElevationMm !== undefined && Math.abs(area.fluid.surfaceElevationMm - area.elevationMm) > 100_000) {
+    ctx.addIssue({ code: 'custom', path: ['fluid', 'surfaceElevationMm'], message: 'Fluid surface must be within 100 metres of its physical terrain elevation' })
+  }
 })
 const pathSchema = z.object({
+  townSurface: z.boolean().optional(),
   ...layerable, kind: z.enum(['road', 'bridge', 'stairs', 'ramp']), centerlineMm: z.array(pointMm).min(2),
   widthMm: mm.positive(), elevationMm: mm, fromElevationMm: mm.optional(), toElevationMm: mm.optional(),
   stepCount: mm.min(2).max(64).optional(), railing: z.boolean().optional(), material, visibility,
@@ -116,19 +240,35 @@ const glow = z.object({
   color: z.string(), radiusMm: mm.nonnegative(), intensity: z.number().nonnegative(), flicker: z.number().nonnegative().optional(),
 })
 
+const propSizeMm = z.object({ width: mm.positive(), depth: mm.positive(), height: mm.nonnegative() })
+export const tokenFootprintSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('cells'), columns: mm.positive(), rows: mm.positive() }),
+  z.object({ mode: z.literal('physical'), widthMm: mm.positive(), depthMm: mm.positive() }),
+])
+export const mapTokenAppearanceSchema = z.object({
+  poseId: id,
+  poses: z.array(z.object({ id, name: z.string().min(1).max(80), modelAssetId: id, textureAssetId: id, sizeMm: propSizeMm })).min(1).max(32),
+  baseFootprintMm: mm.positive().optional(),
+}).refine(({ poseId, poses }) => new Set(poses.map(pose => pose.id)).size === poses.length && poses.some(pose => pose.id === poseId),
+  { path: ['poseId'], message: 'Expected an active pose and unique pose IDs' })
+const mapTokenSchema = z.object({
+  footprint: tokenFootprintSchema, authoredScaleAndAnchor: z.literal(true).optional(), appearance: mapTokenAppearanceSchema.optional(),
+})
+
 export const propSchema = z.object({
   ...layerable, name: z.string(), category: propCategory, positionMm: pointMm, elevationMm: mm, rotationDeg: z.number(),
-  sizeMm: z.object({ width: mm.positive(), depth: mm.positive(), height: mm.nonnegative() }), scale: z.number().positive().optional(),
+  sizeMm: propSizeMm, scale: z.number().positive().optional(),
+  modelSeed: z.number().int().min(0).max(0xffffffff).optional(),
   sightlineSegmentsMm: z.array(z.tuple([pointMm, pointMm]).refine(([a, b]) => a.x !== b.x || a.y !== b.y,
     { message: 'Sightline endpoints must be distinct' })).max(32).optional(),
-  layer: z.enum(['ground', 'object', 'canopy']), visibility, roomId: id.optional(), isDecoration: z.boolean().optional(),
+  layer: z.enum(['ground', 'object', 'canopy']), visibility, roomId: id.optional(), isDecoration: z.boolean().optional(), fluidContact: fluidContactBank.optional(),
   volumeKind: z.enum(['flat', 'box', 'table', 'seat', 'round', 'rock', 'tree', 'tent', 'rail', 'lamp']).optional(),
   textureAssetId: id.optional(), sideTextureAssetId: id.optional(), modelAssetId: id.optional(),
-  glow: glow.nullish(), tint: z.string().nullish(), extras,
+  glow: glow.nullish(), tint: z.string().nullish(), token: mapTokenSchema.optional(), extras,
 })
 
 const lightSchema = glow.extend({ ...layerable, positionMm: pointMm, elevationMm: mm, visibility, roomId: id.optional() })
-const maskSchema = z.object({ ...onFloor, polygonMm: ringMm, preservePublicRooms: z.boolean() })
+const maskSchema = z.object({ ...layerable, polygonMm: ringMm, preservePublicRooms: z.boolean() })
 const noteSchema = z.object({
   ...layerable, positionMm: pointMm, title: z.string().optional(), text: z.string(),
   kind: z.enum(['note', 'clue', 'label']), visibility,
@@ -141,12 +281,67 @@ const assetSchema = z.object({
 
 const worldSchema = z.object({
   format: z.literal('sceneweave-world'), schemaVersion: z.literal(2), id, name: z.string(), packId: id,
-  layers: z.array(userLayerSchema).max(64).optional(),
+  grid: tacticalGridSchema.optional(),
+  layers: z.array(userLayerSchema).max(4096).refine(layers => layers.filter(layer => !layer.assemblyId).length <= 64).optional(),
+  assemblies: z.array(assemblySchema).max(4096).optional(),
+  regions: z.array(mapRegionSchema).max(4096).optional(),
   environment: environmentSchema, floors: z.array(floorSchema).min(1), buildings: z.array(buildingSchema),
   rooms: z.array(roomSchema), walls: z.array(wallSchema), terrainAreas: z.array(terrainSchema),
   paths: z.array(pathSchema), props: z.array(propSchema), lights: z.array(lightSchema),
   privacyMasks: z.array(maskSchema), notes: z.array(noteSchema), assets: z.record(id, assetSchema), extras,
   extensions: z.record(z.string(), z.unknown()).optional(),
+}).superRefine((doc, ctx) => {
+  if (doc.regions?.length) {
+    const frames = new Map(doc.floors.map(floor => [floor.id, floor.boundsMm]))
+    const seen = new Set<string>()
+    doc.regions.forEach(({ id, floorId, boundsMm: box }, index) => {
+      const frame = frames.get(floorId)
+      if (seen.has(id) || !frame || box.x < frame.x || box.y < frame.y
+        || !Number.isSafeInteger(box.x + box.width) || !Number.isSafeInteger(box.y + box.height)
+        || box.x + box.width > frame.x + frame.width || box.y + box.height > frame.y + frame.height) {
+        ctx.addIssue({ code: 'custom', path: ['regions', index], message: 'Expected a unique region inside its floor' })
+      }
+      seen.add(id)
+    })
+  }
+  if (doc.assemblies?.length || doc.layers?.some(layer => layer.assemblyId !== undefined)) {
+    const assemblies = new Map(doc.assemblies?.map(group => [group.id, group]))
+    const layers = new Map(doc.layers?.map(layer => [layer.id, layer]))
+    const floorIds = new Set(doc.floors.map(floor => floor.id))
+    const validParents = new Set<string>()
+    doc.assemblies?.forEach((group, index) => {
+      if (assemblies.size !== doc.assemblies!.length || !floorIds.has(group.floorId) || layers.get(group.editLayerId)?.assemblyId !== group.id) {
+        ctx.addIssue({ code: 'custom', path: ['assemblies', index], message: 'Expected unique assembly, an existing floor and an owned editing layer' })
+      }
+      const visited = new Set<string>()
+      let parent: typeof group | undefined = group
+      while (parent && !validParents.has(parent.id)) {
+        visited.add(parent.id)
+        if (parent.parentId === undefined) break
+        if (visited.has(parent.parentId) || !assemblies.has(parent.parentId)) {
+          ctx.addIssue({ code: 'custom', path: ['assemblies', index, 'parentId'], message: 'Expected an existing acyclic parent assembly' })
+          return
+        }
+        parent = assemblies.get(parent.parentId)
+      }
+      for (const id of visited) validParents.add(id)
+    })
+    doc.layers?.forEach((layer, index) => {
+      if (layer.assemblyId !== undefined && (!assemblies.has(layer.assemblyId) || layers.size !== doc.layers!.length)) {
+        ctx.addIssue({ code: 'custom', path: ['layers', index, 'assemblyId'], message: 'Expected a unique layer with an existing assembly' })
+      }
+    })
+  }
+  for (const [index, prop] of doc.props.entries()) {
+    const appearance = prop.token?.appearance
+    if (!appearance) continue
+    const active = appearance.poses.find(pose => pose.id === appearance.poseId)
+    if (active?.modelAssetId !== prop.modelAssetId || active?.textureAssetId !== prop.textureAssetId
+      || appearance.poses.some(pose => doc.assets[pose.modelAssetId]?.mimeType !== 'model/gltf-binary'
+        || doc.assets[pose.textureAssetId]?.mimeType !== 'image/png')) {
+      ctx.addIssue({ code: 'custom', path: ['props', index, 'token', 'appearance'], message: 'Expected embedded assets for every token pose' })
+    }
+  }
 })
 
 export function parseWorldBlueprint(input: unknown, options?: ExtensionOptions): WorldDocumentV2 {

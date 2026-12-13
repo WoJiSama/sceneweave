@@ -222,7 +222,6 @@
       "category": "watch-table",
       "file": "watch-table.glb",
       "packIds": [
-        "fantasy-medieval",
         "cyberpunk-industrial"
       ],
       "license": "MIT",

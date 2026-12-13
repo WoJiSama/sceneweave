@@ -3,10 +3,12 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { clone as cloneSkinnedScene } from 'three/addons/utils/SkeletonUtils.js'
 import { z } from 'zod'
+import { getTacticalGrid, getTokenFootprintMm, usesAuthoredTokenTransform } from '@sceneweave/core'
 import type { BuiltProp3D, BuiltPropLight, EmbeddedAssetV2, PropV2, WorldViewV2 } from '@sceneweave/core'
 import type { TerrainProviderV2 } from '@sceneweave/terrain'
 import { addBox, addMesh, embeddedAssetUrl, surfaceMaterial } from './architecture.js'
 import type { ThreeThemePack } from './architecture.js'
+import { colorBuiltinMaterial } from './builtin-material-color.js'
 import { ResourceTracker } from './resource-tracker.js'
 
 export type ThreeQuality = 'high' | 'balanced'
@@ -23,6 +25,7 @@ export type PropNode3D = THREE.Group & {
     entity: PropEntity3D
     footprintM: [number, number]
     animators: NonNullable<BuiltProp3D<THREE.Object3D>['animators']>
+    staticBatchingDisabled?: true
   }
 }
 
@@ -52,12 +55,17 @@ export type HeroModelManifest = z.infer<typeof heroModelManifestSchema>
 
 // A null manifest disables further browser requests until the cache is cleared.
 let builtinHeroManifest: Promise<HeroModelManifest | null> | null | undefined
+let readyManifest: HeroModelManifest | undefined
+const readyModels = new Map<string, THREE.Group>()
 const builtinHeroScenes = new Map<string, Promise<THREE.Group | null>>()
 const builtinHeroResources = new WeakMap<ResourceTracker, {
   geometries: WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>
   materials: WeakMap<THREE.Material, THREE.Material>
   textures: WeakMap<THREE.Texture, THREE.Texture>
 }>()
+const fittedGlbTemplates = new WeakMap<ResourceTracker, WeakMap<THREE.Group, Map<string, THREE.Group>>>()
+const rigidGlbScenes = new WeakMap<THREE.Group, boolean>()
+const { onBeforeRender, onAfterRender, onBeforeShadow, onAfterShadow } = THREE.Object3D.prototype
 
 export function resolveBuiltinHeroModelUrl(category: PropV2['category'], packId: string, manifest: HeroModelManifest): string | null {
   const matches = manifest.models.filter(model => model.category === category && heroModelFilename.test(model.file))
@@ -67,6 +75,8 @@ export function resolveBuiltinHeroModelUrl(category: PropV2['category'], packId:
 
 export function clearBuiltinHeroModelCache(): void {
   builtinHeroManifest = undefined
+  readyManifest = undefined
+  readyModels.clear()
   builtinHeroScenes.clear()
 }
 
@@ -87,7 +97,10 @@ function getBuiltinHeroManifest(): Promise<HeroModelManifest | null> | undefined
   if (builtinHeroManifest === null || typeof document === 'undefined' || typeof fetch !== 'function') return undefined
   if (!builtinHeroManifest) {
     const request = Promise.resolve().then(fetchBuiltinHeroManifest).then(manifest => {
-      if (!manifest && builtinHeroManifest === request) builtinHeroManifest = null
+      if (builtinHeroManifest === request) {
+        if (manifest) readyManifest = manifest
+        else builtinHeroManifest = null
+      }
       return manifest
     })
     builtinHeroManifest = request
@@ -98,13 +111,43 @@ function getBuiltinHeroManifest(): Promise<HeroModelManifest | null> | undefined
 function loadBuiltinHeroScene(url: string): Promise<THREE.Group | null> {
   let request = builtinHeroScenes.get(url)
   if (!request) {
-    request = Promise.resolve().then(() => new GLTFLoader().loadAsync(url)).then(({ scene }) => {
+    request = Promise.resolve().then(() => new GLTFLoader().loadAsync(url)).then(({ scene, animations }) => {
       const bounds = new THREE.Box3().setFromObject(scene)
-      return bounds.isEmpty() || ![...bounds.min.toArray(), ...bounds.max.toArray()].every(Number.isFinite) ? null : scene
+      if (bounds.isEmpty() || ![...bounds.min.toArray(), ...bounds.max.toArray()].every(Number.isFinite)) return null
+      if (animations?.length) rigidGlbScenes.set(scene, false)
+      if (builtinHeroScenes.get(url) === request) readyModels.set(url, scene)
+      return scene
     }).catch(() => null)
     builtinHeroScenes.set(url, request)
   }
   return request
+}
+
+function allowsPackModel(prop: PropV2): boolean {
+  return prop.sizeMm.height > 0 && prop.volumeKind !== 'flat'
+}
+
+function allowsBuiltinHeroModel(prop: PropV2): boolean {
+  return allowsPackModel(prop) && !prop.modelAssetId && !prop.textureAssetId && !prop.sideTextureAssetId && !prop.tint
+}
+
+/** Warm only the built-ins that can replace a procedural build in this filtered view. */
+export async function preloadBuiltinHeroModels(view: WorldViewV2, pack: ThreeThemePack): Promise<void> {
+  if (!pack.canUseCachedModel) return
+  const categories = new Set<PropV2['category']>()
+  for (const prop of view.props) {
+    if (allowsBuiltinHeroModel(prop) && pack.canUseCachedModel(prop)) categories.add(prop.category)
+  }
+  if (!categories.size) return
+  const request = getBuiltinHeroManifest()
+  const manifest = await request
+  if (!manifest || request !== builtinHeroManifest) return
+  const urls = new Set<string>()
+  for (const category of categories) {
+    const url = resolveBuiltinHeroModelUrl(category, view.packId, manifest)
+    if (url) urls.add(url)
+  }
+  await Promise.all([...urls].map(loadBuiltinHeroScene))
 }
 
 function embeddedTexture(asset: EmbeddedAssetV2 | undefined, tracker: ResourceTracker): THREE.Texture | undefined {
@@ -127,9 +170,9 @@ function embeddedTexture(asset: EmbeddedAssetV2 | undefined, tracker: ResourceTr
   return texture
 }
 
-function seededRandom(id: string): () => number {
-  let seed = 0x811c9dc5
-  for (let i = 0; i < id.length; i++) seed = Math.imul(seed ^ id.charCodeAt(i), 0x01000193)
+function seededRandom(id: string | number): () => number {
+  let seed = typeof id === 'number' ? id : 0x811c9dc5
+  if (typeof id === 'string') for (let i = 0; i < id.length; i++) seed = Math.imul(seed ^ id.charCodeAt(i), 0x01000193)
   return () => {
     seed = (seed + 0x6d2b79f5) | 0
     let bits = Math.imul(seed ^ (seed >>> 15), 1 | seed)
@@ -237,6 +280,11 @@ function buildVolume(
   }
 }
 
+function prefersGroundDecal(prop: PropV2, texture: THREE.Texture | undefined): boolean {
+  return prop.volumeKind === 'flat'
+    || (texture !== undefined && prop.sizeMm.height === 0 && (prop.layer === 'ground' || prop.isDecoration === true))
+}
+
 function buildCard(
   group: THREE.Group, prop: PropV2, [width, height, depth]: Size, pack: ThreeThemePack,
   tracker: ResourceTracker, texture?: THREE.Texture,
@@ -247,6 +295,7 @@ function buildCard(
     map: texture ?? null,
     side: THREE.DoubleSide,
     transparent: Boolean(texture),
+    depthWrite: !flat || !texture,
     alphaTest: 0.12,
     polygonOffset: flat,
     polygonOffsetFactor: -1,
@@ -288,32 +337,39 @@ function addFallbackMeshes(group: THREE.Group, prop: PropV2, size: Size, pack: T
     tracker.trackObject(template)
     templates.set(key, template)
   }
-  for (const mesh of template.children) group.add(mesh.clone())
+  for (const mesh of template.children) {
+    const instance = mesh.clone()
+    // Keep the decal's clearance above the rendered floor as the footprint scales.
+    if (instance.name === 'ground-decal') instance.position.y /= group.scale.y
+    group.add(instance)
+  }
 }
 
 function glbSizeM(sizeMm: PropV2['sizeMm']): Size {
   return [Math.max(0.05, sizeMm.width / 1000), Math.max(0.05, sizeMm.height / 1000), Math.max(0.05, sizeMm.depth / 1000)]
 }
 
-export function normalizeLoadedGlbScene(root: THREE.Object3D, sizeMm: PropV2['sizeMm']): THREE.Group {
+export function normalizeLoadedGlbScene(root: THREE.Object3D, sizeMm: PropV2['sizeMm'], authoredScaleAndAnchor = false): THREE.Group {
   const group = new THREE.Group().add(root)
   group.updateMatrixWorld(true)
-  const bounds = new THREE.Box3().setFromObject(root)
-  const size = bounds.getSize(new THREE.Vector3())
-  if (!bounds.isEmpty() && [...bounds.min.toArray(), ...bounds.max.toArray(), ...size.toArray()].every(Number.isFinite)) {
-    const [width, height, depth] = glbSizeM(sizeMm)
-    // A flat axis adds no constraint to the uniform fit.
-    const axisFit = (target: number, span: number) => span > 0 ? target / span : Infinity
-    const scale = Math.min(axisFit(width, size.x), axisFit(height, size.y), axisFit(depth, size.z))
-    if (Number.isFinite(scale) && scale > 0) {
-      root.scale.multiplyScalar(scale)
+  if (!authoredScaleAndAnchor) {
+    const bounds = new THREE.Box3().setFromObject(root)
+    const size = bounds.getSize(new THREE.Vector3())
+    if (!bounds.isEmpty() && [...bounds.min.toArray(), ...bounds.max.toArray(), ...size.toArray()].every(Number.isFinite)) {
+      const [width, height, depth] = glbSizeM(sizeMm)
+      // A flat axis adds no constraint to the uniform fit.
+      const axisFit = (target: number, span: number) => span > 0 ? target / span : Infinity
+      const scale = Math.min(axisFit(width, size.x), axisFit(height, size.y), axisFit(depth, size.z))
+      if (Number.isFinite(scale) && scale > 0) {
+        root.scale.multiplyScalar(scale)
+        root.updateMatrix()
+        bounds.setFromObject(root)
+      }
+      const center = bounds.getCenter(new THREE.Vector3())
+      root.position.sub(center.setY(bounds.min.y))
       root.updateMatrix()
-      bounds.setFromObject(root)
+      group.updateMatrixWorld(true)
     }
-    const center = bounds.getCenter(new THREE.Vector3())
-    root.position.sub(center.setY(bounds.min.y))
-    root.updateMatrix()
-    group.updateMatrixWorld(true)
   }
   root.traverse(node => {
     if (node instanceof THREE.Mesh) {
@@ -324,25 +380,35 @@ export function normalizeLoadedGlbScene(root: THREE.Object3D, sizeMm: PropV2['si
   return group
 }
 
-function addGlbPlaceholder(group: THREE.Group, sizeMm: PropV2['sizeMm'], tracker: ResourceTracker): () => void {
-  const size = glbSizeM(sizeMm)
-  const placeholder = new THREE.Group()
-  placeholder.name = 'glb-loading-placeholder'
-  placeholder.position.y = size[1] / 2
-  const box = new THREE.Mesh(new THREE.BoxGeometry(...size), new THREE.MeshBasicMaterial({
+function glbPlaceholder(tracker: ResourceTracker) {
+  const box = tracker.trackObject(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial({
     color: '#706b61', opacity: 0.23, transparent: true, depthWrite: false,
-  }))
-  const frame = new THREE.LineSegments(new THREE.EdgesGeometry(box.geometry), new THREE.LineBasicMaterial({
+  })))
+  const frame = tracker.trackObject(new THREE.LineSegments(new THREE.EdgesGeometry(box.geometry), new THREE.LineBasicMaterial({
     color: '#d9b472', opacity: 0.8, transparent: true, depthWrite: false,
-  }))
-  placeholder.add(box, frame)
-  group.add(tracker.trackObject(placeholder))
+  })))
+  return { box, frame, users: 0 }
+}
+
+const glbPlaceholders = new WeakMap<ResourceTracker, ReturnType<typeof glbPlaceholder>>()
+
+function addGlbPlaceholder(group: THREE.Group, sizeMm: PropV2['sizeMm'], tracker: ResourceTracker): () => void {
+  const resources = glbPlaceholders.get(tracker) ?? glbPlaceholder(tracker)
+  glbPlaceholders.set(tracker, resources)
+  const placeholder = new THREE.Group().add(resources.box.clone(), resources.frame.clone())
+  placeholder.name = 'glb-loading-placeholder'
+  placeholder.scale.set(...glbSizeM(sizeMm))
+  placeholder.position.y = placeholder.scale.y / 2
+  resources.users++
+  group.add(placeholder)
   return () => {
     placeholder.removeFromParent()
-    tracker.disposeGeometry(box.geometry)
-    tracker.disposeGeometry(frame.geometry)
-    tracker.disposeMaterial(box.material)
-    tracker.disposeMaterial(frame.material)
+    if (--resources.users) return
+    glbPlaceholders.delete(tracker)
+    tracker.disposeGeometry(resources.box.geometry)
+    tracker.disposeGeometry(resources.frame.geometry)
+    tracker.disposeMaterial(resources.box.material)
+    tracker.disposeMaterial(resources.frame.material)
   }
 }
 
@@ -351,7 +417,52 @@ function trackGlbScenes(gltf: GLTF, tracker: ResourceTracker): void {
   for (const scene of new Set([gltf.scene, ...gltf.scenes])) tracker.trackObject(scene)
 }
 
-async function loadEmbeddedGlb(url: string, sizeMm: PropV2['sizeMm'], tracker: ResourceTracker): Promise<THREE.Group | undefined> {
+function hasRigidModelNodes(root: THREE.Object3D): boolean {
+  let rigid = true
+  root.traverse(node => {
+    if (!rigid) return
+    const prototype = Object.getPrototypeOf(node)
+    rigid = !node.animations.length && node.onBeforeRender === onBeforeRender && node.onAfterRender === onAfterRender
+      && node.onBeforeShadow === onBeforeShadow && node.onAfterShadow === onAfterShadow
+    if (node instanceof THREE.Mesh && prototype === THREE.Mesh.prototype) {
+      const materials = Array.isArray(node.material) ? node.material : [node.material]
+      rigid &&= !node.morphTargetInfluences && !(node.geometry instanceof THREE.InstancedBufferGeometry)
+        && node.raycast === THREE.Mesh.prototype.raycast
+        && !node.customDepthMaterial && !node.customDistanceMaterial
+        && materials.every(material => !(material instanceof THREE.ShaderMaterial)
+          && material.onBeforeCompile === THREE.Material.prototype.onBeforeCompile
+          && material.customProgramCacheKey === THREE.Material.prototype.customProgramCacheKey
+          && material.onBeforeRender === THREE.Material.prototype.onBeforeRender)
+    } else rigid &&= prototype === THREE.Group.prototype || prototype === THREE.Object3D.prototype
+  })
+  return rigid
+}
+
+type EmbeddedModelAsset = {
+  url: string
+  request?: Promise<GLTF | undefined>
+  scene?: THREE.Group
+  separateInstances?: true
+}
+const embeddedModels = new WeakMap<ResourceTracker, WeakMap<EmbeddedAssetV2, EmbeddedModelAsset | null>>()
+
+function embeddedModelAsset(asset: EmbeddedAssetV2 | undefined, tracker: ResourceTracker): EmbeddedModelAsset | undefined {
+  if (asset?.mimeType !== 'model/gltf-binary') return
+  let assets = embeddedModels.get(tracker)
+  if (!assets) {
+    assets = new WeakMap()
+    embeddedModels.set(tracker, assets)
+  }
+  const cached = assets.get(asset)
+  if (cached !== undefined) return cached ?? undefined
+  const url = embeddedAssetUrl(asset)
+  const entry = url ? { url } : null
+  assets.set(asset, entry)
+  return entry ?? undefined
+}
+
+async function fetchEmbeddedGlb(url: string, tracker: ResourceTracker): Promise<GLTF | undefined> {
+  if (tracker.isDisposed()) return
   let gltf: GLTF | undefined
   try {
     const manager = new THREE.LoadingManager().setURLModifier(resourceUrl => {
@@ -360,11 +471,8 @@ async function loadEmbeddedGlb(url: string, sizeMm: PropV2['sizeMm'], tracker: R
     })
     gltf = await new GLTFLoader(manager).loadAsync(url)
     if (!tracker.isDisposed()) {
-      const model = normalizeLoadedGlbScene(gltf.scene, sizeMm)
-      // Preserve the engine's atmosphere and light pool when the model arrives.
-      model.traverse(node => { if (node instanceof THREE.Light) node.layers.disableAll() })
       trackGlbScenes(gltf, tracker)
-      return model
+      return gltf
     }
   } catch {
     // The prop can still use its volume or card representation.
@@ -375,6 +483,67 @@ async function loadEmbeddedGlb(url: string, sizeMm: PropV2['sizeMm'], tracker: R
     unused.disposeAll()
   }
   return undefined
+}
+
+function fitGlbTemplate(
+  scene: THREE.Group, tracker: ResourceTracker, sizeMm: PropV2['sizeMm'], clone: () => THREE.Object3D, authored = false,
+): THREE.Group {
+  let scenes = fittedGlbTemplates.get(tracker)
+  if (!scenes) {
+    scenes = new WeakMap()
+    fittedGlbTemplates.set(tracker, scenes)
+  }
+  let sizes = scenes.get(scene)
+  if (!sizes) {
+    sizes = new Map()
+    scenes.set(scene, sizes)
+  }
+  const { width, height, depth } = sizeMm
+  const key = authored ? 'authored' : `${width}/${height}/${depth}`
+  const cached = sizes.get(key)
+  if (cached) return cached.clone(true)
+  const fitted = normalizeLoadedGlbScene(clone(), sizeMm, authored)
+  if (sizes.size >= 64) return fitted
+  sizes.set(key, fitted)
+  return fitted.clone(true)
+}
+
+async function mountEmbeddedGlb(
+  group: PropNode3D, asset: EmbeddedModelAsset, prop: PropV2, tracker: ResourceTracker,
+): Promise<THREE.Group | undefined> {
+  const authored = usesAuthoredTokenTransform(prop.token)
+  if (asset.separateInstances) {
+    const gltf = await fetchEmbeddedGlb(asset.url, tracker)
+    return gltf && !tracker.isDisposed() ? mountUnsharedGlb(group, gltf, prop, authored) : undefined
+  }
+  const request = asset.request ??= fetchEmbeddedGlb(asset.url, tracker)
+  const gltf = await request
+  if (!gltf) {
+    if (asset.request === request) asset.request = undefined
+    return
+  }
+  if (tracker.isDisposed()) return
+  if (asset.separateInstances) {
+    // The first consumer claimed the animated scene. Each subsequent actor needs its own copy from the loader.
+    const separate = await fetchEmbeddedGlb(asset.url, tracker)
+    return separate && !tracker.isDisposed() ? mountUnsharedGlb(group, separate, prop, authored) : undefined
+  }
+  if (asset.scene || (!gltf.animations.length && hasRigidModelNodes(gltf.scene))) {
+    asset.scene = gltf.scene
+    asset.request = undefined
+    return fitGlbTemplate(gltf.scene, tracker, prop.sizeMm, () => gltf.scene.clone(true), authored)
+  }
+  asset.separateInstances = true
+  asset.request = undefined
+  return mountUnsharedGlb(group, gltf, prop, authored)
+}
+
+function mountUnsharedGlb(group: PropNode3D, gltf: GLTF, prop: PropV2, authored: boolean): THREE.Group {
+  group.userData.staticBatchingDisabled = true
+  const model = normalizeLoadedGlbScene(gltf.scene, prop.sizeMm, authored)
+  // Preserve the engine's atmosphere and light pool when the model arrives.
+  model.traverse(node => { if (node instanceof THREE.Light) node.layers.disableAll() })
+  return model
 }
 
 function cloneResource<T extends { clone(): T }>(source: T, copies: WeakMap<T, T>): T {
@@ -417,9 +586,27 @@ function cloneBuiltinHeroScene(scene: THREE.Group, tracker: ResourceTracker): TH
   return model
 }
 
+function buildBuiltinHeroModel(scene: THREE.Group, prop: PropV2, tracker: ResourceTracker, palette?: ThreeThemePack): THREE.Group {
+  const clone = () => cloneBuiltinHeroScene(scene, tracker)
+  if (prop.modelSeed === undefined) return normalizeLoadedGlbScene(clone(), prop.sizeMm)
+  let rigid = rigidGlbScenes.get(scene)
+  if (rigid === undefined) {
+    rigid = hasRigidModelNodes(scene)
+    rigidGlbScenes.set(scene, rigid)
+  }
+  if (!rigid) return normalizeLoadedGlbScene(clone(), prop.sizeMm)
+  const model = fitGlbTemplate(scene, tracker, prop.sizeMm, clone)
+  if (palette?.builtinMaterialMultiplier) model.traverse(node => {
+    if (!(node instanceof THREE.Mesh) || Array.isArray(node.material)) return
+    const factors = palette.builtinMaterialMultiplier?.(prop, node.material.name)
+    if (factors) node.material = colorBuiltinMaterial(node.material, factors, tracker)
+  })
+  return model
+}
+
 function mountBuiltinHeroModel(
   group: PropNode3D, prop: PropV2, packId: string, tracker: ResourceTracker,
-  onReplaced?: (object: THREE.Object3D) => void,
+  palette?: ThreeThemePack, onReplaced?: (object: THREE.Object3D) => void,
 ): void {
   const manifestRequest = getBuiltinHeroManifest()
   if (!manifestRequest) return
@@ -429,7 +616,7 @@ function mountBuiltinHeroModel(
     if (!url) return
     const scene = await loadBuiltinHeroScene(url)
     if (!scene || tracker.isDisposed() || builtinHeroManifest !== manifestRequest) return
-    const model = tracker.trackObject(normalizeLoadedGlbScene(cloneBuiltinHeroScene(scene, tracker), prop.sizeMm))
+    const model = tracker.trackObject(buildBuiltinHeroModel(scene, prop, tracker, palette))
     const fallbacks = group.children.filter(child => !(child instanceof THREE.Light))
     group.add(model)
     for (const fallback of fallbacks) {
@@ -447,27 +634,78 @@ function mountBuiltinHeroModel(
   })
 }
 
+type StaticModel = BuiltProp3D<THREE.Object3D>
+const staticTemplates = new WeakMap<ResourceTracker, WeakMap<ThreeThemePack, Map<string, StaticModel>>>()
+const maxStaticTemplates = 192
+
+function buildPackProp(
+  prop: PropV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
+  texture?: THREE.Texture, resourceScope?: object,
+): StaticModel | null {
+  const build = () => pack.buildProp(THREE, prop, {
+    rand: seededRandom(prop.modelSeed ?? prop.id), embeddedTexture: texture, quality, resourceScope,
+  })
+  if (prop.modelSeed === undefined || prop.textureAssetId || prop.sideTextureAssetId || prop.modelAssetId
+    || prop.token || prop.glow || !pack.canShareSeededModel?.(prop)) return build()
+  let packs = staticTemplates.get(tracker)
+  if (!packs) {
+    packs = new WeakMap()
+    staticTemplates.set(tracker, packs)
+  }
+  let models = packs.get(pack)
+  if (!models) {
+    models = new Map()
+    packs.set(pack, models)
+  }
+  const { width, depth, height } = prop.sizeMm
+  const key = JSON.stringify([prop.category, prop.modelSeed, width, depth, height, quality, prop.tint, !!prop.isDecoration])
+  const cached = models.get(key)
+  if (cached) return { ...cached, object: cached.object.clone() }
+  const result = build()
+  // A detached template never inherits selection changes or another instance's local transform.
+  if (models.size < maxStaticTemplates && result && !result.lights?.length && !result.animators?.length
+    && hasRigidModelNodes(result.object)) {
+    // Shared draw resources stay with the mounted view when a built-in asset replaces the fallback.
+    const shared = { ...result, ownsDrawResources: undefined }
+    models.set(key, { ...shared, object: result.object.clone(true) })
+    return shared
+  }
+  return result
+}
+
 export function buildPropNode(
   prop: PropV2, view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
   addLight: (group: THREE.Object3D, light: BuiltPropLight) => void = attachLight,
   terrainProvider?: TerrainProviderV2,
   onReplaced?: (object: THREE.Object3D) => void,
+  resourceScope?: object,
 ): PropNode3D {
-  const modelAsset = prop.modelAssetId ? view.assets[prop.modelAssetId] : undefined
-  const modelUrl = modelAsset?.mimeType === 'model/gltf-binary' ? embeddedAssetUrl(modelAsset) : undefined
+  const embedded = embeddedModelAsset(prop.modelAssetId ? view.assets[prop.modelAssetId] : undefined, tracker)
   const loadTexture = () => prop.textureAssetId ? embeddedTexture(view.assets[prop.textureAssetId], tracker) : undefined
-  const texture = modelUrl ? undefined : loadTexture()
-  const built = modelUrl ? null : pack.buildProp(THREE, prop, { rand: seededRandom(prop.id), embeddedTexture: texture, quality })
-  const fallbackTier = prop.volumeKind && prop.volumeKind !== 'flat' ? 'B' : 'C'
-  const tier: PropEntity3D['tier'] = modelUrl || built ? 'A' : fallbackTier
+  const texture = embedded ? undefined : loadTexture()
+  // A quality change often remounts thousands of already decoded objects. Do not build
+  // and upload a second procedural scene only to replace it on the next microtask.
+  const builtinCandidate = allowsBuiltinHeroModel(prop) && !tracker.isDisposed()
+  const packAllowsBuiltin = builtinCandidate && pack.canUseCachedModel?.(prop)
+  const builtin = builtinCandidate && (prop.modelSeed === undefined || packAllowsBuiltin !== false)
+  const readyUrl = builtin && readyManifest && packAllowsBuiltin
+    ? resolveBuiltinHeroModelUrl(prop.category, view.packId, readyManifest) : null
+  const ready = readyUrl && readyModels.get(readyUrl)
+  const palette = packAllowsBuiltin ? pack : undefined
+  const model = ready && buildBuiltinHeroModel(ready, prop, tracker, palette)
+  const built = !embedded && !model && allowsPackModel(prop)
+    ? buildPackProp(prop, pack, tracker, quality, texture, resourceScope) : null
+  const tier: PropEntity3D['tier'] = embedded || model || built ? 'A' : 'C'
   const scale = prop.scale ?? 1
   const width = prop.sizeMm.width / 1000
   const depth = prop.sizeMm.depth / 1000
   const height = Math.max(0.025, prop.sizeMm.height / 1000)
+  const occupied = prop.token ? getTokenFootprintMm(prop.token, getTacticalGrid(view)) : undefined
+  const footprintM: [number, number] = occupied ? [occupied.width / 1000, occupied.depth / 1000] : [width * scale, depth * scale]
   const group: PropNode3D = Object.assign(new THREE.Group(), {
     userData: {
       entity: { kind: 'prop' as const, id: prop.id, name: prop.name, category: prop.category, tier },
-      footprintM: [width * scale, depth * scale] as [number, number],
+      footprintM,
       animators: built?.animators ?? [],
     },
   })
@@ -482,14 +720,22 @@ export function buildPropNode(
     group.addEventListener('childadded', ({ child }) => child.traverse(node => { node.castShadow = false }))
   }
   const addFallback = (topTexture: THREE.Texture | undefined) => {
+    const volumeKind = prefersGroundDecal(prop, topTexture) ? 'flat' : prop.volumeKind
+    const fallback = volumeKind === prop.volumeKind ? prop : { ...prop, volumeKind }
+    const fallbackTier = volumeKind && volumeKind !== 'flat' ? 'B' : 'C'
     const sideTexture = fallbackTier === 'B' && prop.sideTextureAssetId ? embeddedTexture(view.assets[prop.sideTextureAssetId], tracker) : undefined
-    addFallbackMeshes(group, prop, [width, height, depth], pack, tracker, quality, topTexture, sideTexture)
+    addFallbackMeshes(group, fallback, [width, height, depth], pack, tracker, quality, topTexture, sideTexture)
     group.userData.entity.tier = fallbackTier
   }
   let emitsLight = false
-  if (modelUrl) {
+  if (model) {
+    group.add(model)
+  } else if (embedded?.scene) {
+    const scene = embedded.scene
+    group.add(fitGlbTemplate(scene, tracker, prop.sizeMm, () => scene.clone(true), usesAuthoredTokenTransform(prop.token)))
+  } else if (embedded) {
     const removePlaceholder = addGlbPlaceholder(group, prop.sizeMm, tracker)
-    void loadEmbeddedGlb(modelUrl, prop.sizeMm, tracker).then(model => {
+    void mountEmbeddedGlb(group, embedded, prop, tracker).then(model => {
       if (tracker.isDisposed()) return
       if (model) {
         removePlaceholder()
@@ -522,8 +768,8 @@ export function buildPropNode(
     addLight(group, { x: 0, y: Math.max(0.1 / scale, height * 0.75), z: 0, color: prop.glow.color,
       distance: Math.max(0.1, prop.glow.radiusMm / 1000), intensity: prop.glow.intensity, flicker: prop.glow.flicker })
   }
-  if (!prop.modelAssetId && !prop.textureAssetId && !tracker.isDisposed()) {
-    mountBuiltinHeroModel(group, prop, view.packId, tracker, built?.ownsDrawResources ? onReplaced : undefined)
+  if (builtin && !model) {
+    mountBuiltinHeroModel(group, prop, view.packId, tracker, palette, built?.ownsDrawResources ? onReplaced : undefined)
   }
   return tracker.trackObject(group)
 }
@@ -542,7 +788,7 @@ export function bakePropTopDownDataUrl(prop: PropV2, pack: ThreeThemePack, sizeP
     renderer.outputColorSpace = THREE.SRGBColorSpace
     renderer.toneMapping = THREE.ACESFilmicToneMapping
 
-    const built = pack.buildProp(THREE, prop, { rand: seededRandom(prop.id), quality: 'high' })
+    const built = pack.buildProp(THREE, prop, { rand: seededRandom(prop.modelSeed ?? prop.id), quality: 'high' })
     if (!built) return null
     const object = tracker.trackObject(built.object, true)
     const bounds = new THREE.Box3().setFromObject(object)

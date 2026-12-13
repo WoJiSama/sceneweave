@@ -1,11 +1,13 @@
 /// <reference types="vitest/importMeta" />
 import { filterWorldForAudience, pointInPolygonMm } from '../core/audience.js'
+import { polygonAreaMm2 } from '../core/drawing.js'
 import { computeClearanceWarnings, distancePointToSegmentMm, wallLengthMm } from '../core/topology.js'
 import { parseWorldBlueprint } from '../core/validate.js'
-import type { PointMm, WorldDocumentV2 } from '../core/world.js'
+import { measurePathDeckMm, type PointMm, type WorldDocumentV2 } from '../core/world.js'
 import { GENERATOR_PRESETS, generateProceduralWorld } from './index.js'
 import type { GeneratorArchetype, GeneratorPackId, GeneratorSize } from './index.js'
 import { createSeededRng } from './rng.js'
+import { streetFootprint, streetFootprintsOverlap } from './street-obstacles.js'
 
 const { describe, expect, it } = import.meta.vitest!
 const sizes: GeneratorSize[] = ['small', 'medium', 'large']
@@ -112,7 +114,11 @@ function verifyWilderness(doc: WorldDocumentV2, size: GeneratorSize) {
   expect([width, height]).toEqual({ small: [18000, 14000], medium: [24000, 18000], large: [30000, 22000] }[size])
   const ground = doc.terrainAreas.filter(area => area.kind === 'ground')
   expect(new Set(ground.map(area => area.elevationMm))).toEqual(new Set([0, 300, 600]))
-  const water = doc.terrainAreas.find(area => area.kind === 'water')!.polygonMm
+  const area = doc.terrainAreas.find(area => area.kind === 'water')!
+  const water = area.polygonMm
+  expect(area.fluid).toMatchObject({ liquid: 'water', mode: 'river', bank: 'auto' })
+  expect(area.fluid?.centerlineMm?.[0].y).toBe(0)
+  expect(area.fluid?.centerlineMm?.at(-1)?.y).toBe(height)
   const bridge = doc.paths.find(path => path.kind === 'bridge')!
   const [a, b] = bridge.centerlineMm
   expect(pointInPolygonMm(a, water)).toBe(false)
@@ -146,6 +152,121 @@ function verifyWilderness(doc: WorldDocumentV2, size: GeneratorSize) {
   }
 }
 
+function verifyStreet(doc: WorldDocumentV2, size: GeneratorSize) {
+  const { width, height } = doc.floors[0].boundsMm
+  const terraced = doc.packId === 'fantasy-medieval'
+  const shared = doc.walls.filter(wall => wall.roomIds.length === 2)
+  expect(doc.rooms.length).toBeGreaterThanOrEqual((terraced ? { small: 17, medium: 28, large: 65 } : { small: 4, medium: 8, large: 18 })[size])
+  if (terraced) {
+    expect(shared.length).toBeGreaterThan(doc.rooms.length * 0.55)
+    expect(shared.every(wall => wall.openings.length === 0)).toBe(true)
+    expect(doc.buildings.every(building => building.roomIds.length >= 1 && building.roomIds.length <= 5)).toBe(true)
+    expect(doc.buildings.some(building => building.roomIds.length >= 3)).toBe(true)
+    const frontages = doc.rooms.map(room => room.frontage!)
+    expect(frontages.every(frontage => frontage?.roof.overhangMm <= 210)).toBe(true)
+    expect(frontages.map(frontage => frontage.storeys)).toEqual(expect.arrayContaining([1, 2, 3]))
+    expect(new Set(frontages.map(frontage => frontage.roofTone)).size).toBeGreaterThanOrEqual(4)
+    const flat = frontages.filter(frontage => frontage.roof.style === 'flat').length / frontages.length
+    expect(flat).toBeGreaterThanOrEqual(0.20)
+    expect(flat).toBeLessThanOrEqual(0.38)
+    expect(frontages.some(frontage => frontage.roof.style === 'hip' && frontage.roof.pitchDeg >= 58)).toBe(true)
+    const paving = doc.terrainAreas.find(area => area.id === 'district-paving')!
+    const occupancy = doc.rooms.reduce((area, room) => area + polygonAreaMm2(room.polygonMm), 0) / polygonAreaMm2(paving.polygonMm)
+    expect(occupancy).toBeGreaterThan(size === 'small' ? 0.28 : 0.34)
+    expect(doc.terrainAreas.filter(area => area.id.startsWith('pavement-')).length).toBeGreaterThanOrEqual(5)
+    expect(doc.paths.some(path => path.id === 'quay-walk')).toBe(true)
+    if (size !== 'small') expect(doc.paths.some(path => path.id.startsWith('porch-crooked-lane:'))).toBe(true)
+    if (size === 'large') {
+      expect(doc.terrainAreas.some(area => area.id === 'bridge-green' && area.material === 'ground-grass')).toBe(true)
+      expect(doc.paths.filter(path => path.id.startsWith('porch-quay-front-')).length).toBeGreaterThanOrEqual(4)
+      expect(doc.paths.some(path => path.id.startsWith('porch-artisan-lane:'))).toBe(true)
+      expect(frontages.some(frontage => frontage.storeys === 4 && frontage.roof.style === 'hip')).toBe(true)
+    }
+    expect(doc.terrainAreas.every(area => area.kind === 'ground' ? area.townSurface === true : area.townSurface === undefined)).toBe(true)
+    expect(doc.paths.every(path => path.kind === 'road' ? path.townSurface === true : path.townSurface === undefined)).toBe(true)
+  } else {
+    expect(doc.rooms).toHaveLength(doc.buildings.length)
+    expect(shared).toHaveLength(0)
+  }
+  expect(doc.walls).toHaveLength(doc.rooms.length * 4 - shared.length)
+  expect(doc.paths.some(path => path.kind === 'road')).toBe(true)
+  const approaches = doc.paths.filter(path => path.id.startsWith('porch-'))
+  expect(approaches).toHaveLength(doc.rooms.length)
+  const mainRoads = doc.paths.filter(path => path.id.startsWith('high-street-'))
+  expect(mainRoads).toHaveLength((size === 'large' ? 2 : 1) + Number(terraced))
+  const roadNetwork = terraced ? doc.paths.filter(path => path.kind === 'road' && !path.id.startsWith('porch-')) : mainRoads
+  const reachedDoors = new Set<string>()
+  for (const { centerlineMm: [threshold, end] } of approaches) {
+    expect(roadNetwork.some(road => road.centerlineMm.slice(1).some((p, i) => {
+      const { distMm } = distancePointToSegmentMm(end, road.centerlineMm[i], p)
+      return Math.abs(distMm - road.widthMm / 2) < 3
+    }))).toBe(true)
+    const door = doc.walls.flatMap(wall => {
+      const { distMm, offsetMm } = distancePointToSegmentMm(threshold, wall.startMm, wall.endMm)
+      return distMm >= 250 ? [] : wall.openings.filter(o => o.kind === 'door' && Math.abs(o.centerOffsetMm - offsetMm) < 80)
+    })
+    expect(door).toHaveLength(1)
+    reachedDoors.add(door[0].id)
+  }
+  expect(reachedDoors.size).toBe(doc.rooms.length)
+  const bridge = doc.paths.find(p => p.kind === 'bridge')!
+  if (terraced) {
+    const walkable = new Map([...roadNetwork, bridge].map(path => {
+      const { corners } = measurePathDeckMm(path)!
+      return [path.id, corners.slice(1).map((next, i) => streetFootprint([corners[i].left, next.left, next.right, corners[i].right]))] as const
+    }))
+    const connected = new Set([bridge.id])
+    for (const id of connected) for (const [next, polygons] of walkable) {
+      if (!connected.has(next) && walkable.get(id)!.some(strip => polygons.some(other => streetFootprintsOverlap(strip, other)))) {
+        connected.add(next)
+      }
+    }
+    expect(connected).toEqual(new Set(walkable.keys()))
+  }
+  const river = doc.terrainAreas.find(p => p.kind === 'water')!
+  const [a, b] = bridge.centerlineMm
+  expect(pointInPolygonMm({ x: a.x, y: (a.y + b.y) / 2 }, river.polygonMm)).toBe(true)
+  expect(bridge.centerlineMm.every(p => !pointInPolygonMm(p, river.polygonMm))).toBe(true)
+  const trees = doc.props.filter(p => p.modelSeed !== undefined).length
+  expect(trees).toBeGreaterThan(terraced ? 0 : 5)
+  if (terraced) expect(trees).toBeLessThanOrEqual(size === 'large' ? 16 : 13)
+  expect(computeClearanceWarnings(filterWorldForAudience(doc, 'gm'))).toEqual([])
+  for (const building of doc.buildings) {
+    const rooms = doc.rooms.filter(r => r.buildingId === building.id)
+    expect(building.roomIds).toEqual(rooms.map(room => room.id))
+    expect(building.facade).toBeDefined()
+    expect(rooms.every(room => room.polygonMm.every(p => p.x > 0 && p.x < width && p.y > 0 && p.y < height))).toBe(true)
+    const openings = doc.walls.filter(w => w.buildingId === building.id).flatMap(w => w.openings)
+    expect(openings.filter(o => o.kind === 'door')).toHaveLength(rooms.length)
+    expect(openings.some(o => o.kind === 'window')).toBe(true)
+  }
+  expect(verifyPlayerView(doc).privacyMasks).toEqual([])
+}
+
+it('preserves low sun at dawn and dusk when the street is generated away from noon', () => {
+  for (const [timeOfDay, elevation] of [['dawn', 12], ['dusk', 14]] as const) {
+    const world = generateProceduralWorld({ archetype: 'street', size: 'small', seed: 718, timeOfDay })
+    expect(world.environment).toMatchObject({ timeOfDay, sunElevationDeg: elevation })
+  }
+})
+
+it.each([0, 42, 716, 718])('plants a small grove and seat clear of entrances at the bridge for seed %i', seed => {
+  const doc = generateProceduralWorld({ archetype: 'street', packId: 'fantasy-medieval', size: 'large', seed })
+  const court = doc.terrainAreas.find(area => area.id === 'bridge-green')!.polygonMm
+  const props = doc.props.filter(prop => pointInPolygonMm(prop.positionMm, court))
+  expect(props.map(prop => prop.category).sort()).toEqual(['broadleaf-tree', 'broadleaf-tree', 'pine-tree', 'stone-bench'])
+  expect(new Set(props.filter(prop => prop.layer === 'canopy').map(prop => prop.sizeMm.height)).size).toBe(3)
+  for (const prop of props) {
+    const radius = Math.hypot(prop.sizeMm.width, prop.sizeMm.depth) / 2
+    for (const [i, start] of court.entries()) {
+      expect(distancePointToSegmentMm(prop.positionMm, start, court[(i + 1) % court.length]).distMm).toBeGreaterThan(radius)
+    }
+    for (const path of doc.paths) for (const [i, end] of path.centerlineMm.slice(1).entries()) {
+      expect(distancePointToSegmentMm(prop.positionMm, path.centerlineMm[i], end).distMm).toBeGreaterThan(radius + path.widthMm / 2 + 300)
+    }
+  }
+})
+
 for (const packId of packs) {
   for (const preset of GENERATOR_PRESETS) {
     describe(`${packId} ${preset.archetype}`, () => {
@@ -161,7 +282,9 @@ for (const packId of packs) {
           expect(doc[key], key).not.toHaveLength(0)
         }
         if (packId === 'cyberpunk-industrial') expect(doc.environment).toMatchObject({ timeOfDay: 'night', weather: 'rain' })
-        if (archetype === 'wilderness') {
+        if (archetype === 'street') {
+          verifyStreet(doc, size)
+        } else if (archetype === 'wilderness') {
           verifyWilderness(doc, size)
           expect(verifyPlayerView(doc).privacyMasks).toEqual([])
         } else {
@@ -176,10 +299,11 @@ for (const packId of packs) {
         if (archetype === 'interior' || (archetype === 'dungeon' && !legacyPacks.some(id => id === packId))) {
           expect(doc.walls.some(w => w.roomIds.length === 1 && w.openings.some(o => o.kind === 'window'))).toBe(true)
         }
-        if (archetype !== 'dungeon') {
+        if (archetype !== 'dungeon' && !(packId === 'fantasy-medieval' && archetype === 'street')) {
           const flat = packId === 'cyberpunk-industrial' || packId === 'modern-urban'
           expect(flat ? ['flat'] : ['gable', 'hip']).toContain(doc.buildings[0].roof.style)
-          expect(doc.buildings[0].roof.pitchDeg).toBe(flat ? 0 : 32)
+          if (archetype === 'street' && !flat) expect(doc.buildings.every(b => b.roof.pitchDeg >= 24 && b.roof.pitchDeg <= 43)).toBe(true)
+          else expect(doc.buildings[0].roof.pitchDeg).toBe(flat ? 0 : 32)
         }
       })
     })

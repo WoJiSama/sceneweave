@@ -1,4 +1,5 @@
 import { pointInPolygonMm } from './audience.js'
+import { cleanPointsMm, isSimpleRingMm, MIN_POLYGON_AREA_MM2, roundPointMm, translatePointMm } from './drawing.js'
 import type {
   BuildingV2, Id, MaterialCategory, PointMm, PropV2, RoofSpecV2, RoomV2, Visibility, WallStyleKind,
   WallV2, WorldDocumentV2, WorldViewV2,
@@ -7,6 +8,7 @@ import type {
 export interface AddRoomInput {
   floorId: Id
   polygonMm: PointMm[]
+  layerId?: Id
   name?: string
   purpose?: string
   elevationMm?: number
@@ -26,7 +28,7 @@ export interface ClearanceWarning {
   reason: 'narrow-door' | 'prop-in-door-swing'
 }
 
-const WALL_SNAP_MM = 40
+export const WALL_SNAP_MM = 40
 const MIN_ALIGNMENT = Math.cos(5 * Math.PI / 180)
 const OPENING_MARGIN_MM = 50
 const DOOR_SWING_MM = 600
@@ -63,13 +65,6 @@ function pointAt(frame: SegmentFrame, offset: number): PointMm {
   return { x: frame.startMm.x + frame.ux * offset, y: frame.startMm.y + frame.uy * offset }
 }
 
-function roundPoint(point: PointMm): PointMm {
-  const x = Math.round(point.x)
-  const y = Math.round(point.y)
-  if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y)) throw new RangeError('Expected finite millimetre coordinates')
-  return { x: x || 0, y: y || 0 }
-}
-
 function distance(a: PointMm, b: PointMm): number {
   return Math.hypot(a.x - b.x, a.y - b.y)
 }
@@ -88,7 +83,7 @@ export function distancePointToSegmentMm(pt: PointMm, a: PointMm, b: PointMm): {
   const frame = segmentFrame(a, b)
   const offsetMm = clamp(along(frame, pt), 0, frame.length)
   const projected = pointAt(frame, offsetMm)
-  return { distMm: distance(projected, pt), offsetMm, projectedMm: roundPoint(projected) }
+  return { distMm: distance(projected, pt), offsetMm, projectedMm: roundPointMm(projected) }
 }
 
 export function clampOpeningOnWall(wall: WallV2, centerOffsetMm: number, widthMm: number, ignoreOpeningId?: Id): {
@@ -119,6 +114,31 @@ export function clampOpeningOnWall(wall: WallV2, centerOffsetMm: number, widthMm
   return closestCenter === undefined ? null : { centerOffsetMm: closestCenter, widthMm: width }
 }
 
+/** Keep opening order and reserve enough space for every later opening when shortening a wall. */
+export function resizeWallWithOpenings(wall: WallV2, startMm: PointMm, endMm: PointMm): WallV2 | null {
+  const resized = { ...wall, startMm, endMm }
+  const length = wallLengthMm(resized)
+  if (length < 200) return null
+  const previousLength = wallLengthMm(wall)
+  if (!wall.openings.length || length === previousLength) return resized
+
+  const empty = { ...resized, openings: [] }
+  const offsets = new Map<Id, number>()
+  let freeStart = OPENING_MARGIN_MM
+  let remainingWidth = wall.openings.reduce((sum, opening) => sum + opening.widthMm, 0)
+  if (remainingWidth > length - 2 * OPENING_MARGIN_MM) return null
+  for (const opening of wall.openings.toSorted((a, b) => a.centerOffsetMm - b.centerOffsetMm)) {
+    const placement = clampOpeningOnWall(empty, opening.centerOffsetMm / previousLength * length, opening.widthMm)
+    if (!placement || placement.widthMm !== opening.widthMm) return null
+    remainingWidth -= opening.widthMm
+    const half = opening.widthMm / 2
+    const center = clamp(placement.centerOffsetMm, freeStart + half, length - OPENING_MARGIN_MM - remainingWidth - half)
+    offsets.set(opening.id, center)
+    freeStart = center + half
+  }
+  return { ...resized, openings: wall.openings.map(opening => ({ ...opening, centerOffsetMm: offsets.get(opening.id)! })) }
+}
+
 export function worldEntityIds(doc: WorldDocumentV2): Set<Id> {
   const ids = new Set([doc.id, ...Object.keys(doc.assets)])
   for (const entities of [doc.floors, doc.buildings, doc.rooms, doc.walls, doc.terrainAreas, doc.paths,
@@ -126,11 +146,19 @@ export function worldEntityIds(doc: WorldDocumentV2): Set<Id> {
     for (const entity of entities) ids.add(entity.id)
   }
   for (const wall of doc.walls) for (const opening of wall.openings) ids.add(opening.id)
+  for (const group of doc.assemblies ?? []) {
+    ids.add(group.id)
+    for (const binding of [...group.scenery?.props ?? [], ...group.scenery?.notes ?? []]) {
+      if (binding.localId !== undefined) ids.add(binding.localId)
+    }
+  }
+  for (const region of doc.regions ?? []) ids.add(region.id)
   return ids
 }
 
 export function createWorldIdAllocator(doc: WorldDocumentV2, reservedIds?: ReadonlySet<Id>): (kind: string) => Id {
   const ids = worldEntityIds(doc)
+  for (const layer of doc.layers ?? []) ids.add(layer.id)
   let sequence = 0
   return kind => {
     let id: Id
@@ -143,39 +171,10 @@ function appendPoint(points: PointMm[], point: PointMm): void {
   if (!points.length || !samePoint(points[points.length - 1], point)) points.push(point)
 }
 
-function turn(a: PointMm, b: PointMm, c: PointMm): number {
-  return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-}
-
-function segmentsMeet(a: PointMm, b: PointMm, c: PointMm, d: PointMm): boolean {
-  if (Math.max(a.x, b.x) < Math.min(c.x, d.x) || Math.max(c.x, d.x) < Math.min(a.x, b.x)
-    || Math.max(a.y, b.y) < Math.min(c.y, d.y) || Math.max(c.y, d.y) < Math.min(a.y, b.y)) return false
-  return Math.sign(turn(a, b, c)) * Math.sign(turn(a, b, d)) <= 0
-    && Math.sign(turn(c, d, a)) * Math.sign(turn(c, d, b)) <= 0
-}
-
-function openRing(points: PointMm[]): PointMm[] {
-  if (points.length && samePoint(points[0], points[points.length - 1])) points.pop()
-  const unique = new Set(points.map(({ x, y }) => `${x},${y}`))
-  if (points.length < 3 || unique.size !== points.length) throw new RangeError('Room polygon needs distinct vertices')
-  let area = 0n
-  for (let index = 0; index < points.length; index++) {
-    const previous = points[(index + points.length - 1) % points.length]
-    const a = points[index]
-    const b = points[(index + 1) % points.length]
-    if (turn(previous, a, b) === 0 && (a.x - previous.x) * (b.x - a.x) + (a.y - previous.y) * (b.y - a.y) < 0) {
-      throw new RangeError('Room polygon cannot retrace an edge')
-    }
-    for (let other = index + 2; other < points.length; other++) {
-      if (index === 0 && other === points.length - 1) continue
-      if (segmentsMeet(a, b, points[other], points[(other + 1) % points.length])) {
-        throw new RangeError('Room polygon cannot cross itself')
-      }
-    }
-    area += BigInt(a.x) * BigInt(b.y) - BigInt(a.y) * BigInt(b.x)
-  }
-  if (area === 0n) throw new RangeError('Room polygon needs nonzero area')
-  return points
+function roomRing(points: readonly PointMm[], minAreaMm2: number): PointMm[] {
+  const ring = cleanPointsMm(points, true)
+  if (!isSimpleRingMm(ring, minAreaMm2)) throw new RangeError('Room requires a simple polygon with sufficient area')
+  return ring
 }
 
 interface Span {
@@ -217,7 +216,7 @@ function overlapOnEdge(edge: SegmentFrame, wall: WallV2): WallMatch | null {
   }
 }
 
-function matchWallSpans(edge: SegmentFrame, walls: WallV2[]): WallMatch[] {
+function matchWallSpans(edge: SegmentFrame, walls: readonly WallV2[]): WallMatch[] {
   const candidates = walls.flatMap(wall => {
     const match = overlapOnEdge(edge, wall)
     return match ? [match] : []
@@ -233,7 +232,7 @@ function matchWallSpans(edge: SegmentFrame, walls: WallV2[]): WallMatch[] {
       if (to - from < EPSILON_MM) return [span]
       const wallFrom = offsetOnWall(from)
       const wallTo = offsetOnWall(to)
-      if (samePoint(roundPoint(pointAt(candidate.frame, wallFrom)), roundPoint(pointAt(candidate.frame, wallTo)))) return [span]
+      if (samePoint(roundPointMm(pointAt(candidate.frame, wallFrom)), roundPointMm(pointAt(candidate.frame, wallTo)))) return [span]
       matches.push({ ...candidate, from, to, wallFrom, wallTo })
       const remainder: Span[] = []
       if (from > span.from) remainder.push({ from: span.from, to: from })
@@ -252,7 +251,7 @@ function sharedWallSpans(wall: WallV2, spans: Span[], roomId: Id, allocate: (kin
   for (const span of spans.sort((a, b) => a.from - b.from)) {
     const previous = shares.at(-1)
     if (previous && (span.from <= previous.to
-      || samePoint(roundPoint(pointAt(frame, previous.to)), roundPoint(pointAt(frame, span.from))))) {
+      || samePoint(roundPointMm(pointAt(frame, previous.to)), roundPointMm(pointAt(frame, span.from))))) {
       previous.to = Math.max(previous.to, span.to)
     } else {
       shares.push({ ...span })
@@ -271,8 +270,8 @@ function sharedWallSpans(wall: WallV2, spans: Span[], roomId: Id, allocate: (kin
   if (segments.length === 1) return [{ ...wall, roomIds }]
 
   const pieces = segments.flatMap(segment => {
-    const startMm = roundPoint(pointAt(frame, segment.from))
-    const endMm = roundPoint(pointAt(frame, segment.to))
+    const startMm = roundPointMm(pointAt(frame, segment.from))
+    const endMm = roundPointMm(pointAt(frame, segment.to))
     if (samePoint(startMm, endMm)) return []
     const id = samePoint(startMm, wall.startMm) ? wall.id : allocate('wall')
     const piece: WallV2 = { ...wall, id, startMm, endMm, roomIds: segment.shared ? roomIds : wall.roomIds, openings: [] }
@@ -300,6 +299,7 @@ function roofForWallStyle(style: WallStyleKind): RoofSpecV2 {
 
 function groupBuilding(
   doc: WorldDocumentV2, room: RoomV2, walls: WallV2[], wallStyle: WallStyleKind | undefined, allocate: (kind: string) => Id,
+  original?: BuildingV2,
 ): { building: BuildingV2; mergedIds: Set<Id> } {
   const floorRooms = doc.rooms.filter(other => other.floorId === room.floorId)
   const floorRoomIds = new Set([...floorRooms.map(other => other.id), room.id])
@@ -333,12 +333,19 @@ function groupBuilding(
   }
   const visibility = room.visibility === 'public' || floorRooms.some(other => roomIds.has(other.id) && other.visibility === 'public')
     ? 'public' : 'gm'
-  // Keep an established public building's metadata. Private building names and roofs stay out of a new public group.
-  const base = floorBuildings.find(building => mergedIds.has(building.id) && building.visibility === visibility)
+  // Reuse the original building when its last room is reinserted, including when it absorbs a neighbor.
+  if (original && !buildingMembers.get(original.id)?.size) mergedIds.add(original.id)
+  const inherited = original && (visibility === 'gm' || original.visibility === 'public') ? original : undefined
+  const base = inherited && mergedIds.has(inherited.id) ? inherited
+    : floorBuildings.find(building => mergedIds.has(building.id) && building.visibility === visibility)
   const members = [...floorRooms.filter(other => roomIds.has(other.id)).map(other => other.id), room.id]
   const style = wallStyle ?? DEFAULT_WALL_STYLE
-  const building: BuildingV2 = base ? { ...base, roomIds: members } : {
-    id: allocate('building'), floorId: room.floorId, name: `Building ${doc.buildings.length + 1}`,
+  // A detached room can inherit its former roof even when the neighbors still own the original ID.
+  // A newly public group must only inherit publicly visible metadata.
+  const metadata = inherited ?? base
+  const id = base?.id ?? allocate('building')
+  const building: BuildingV2 = metadata ? { ...metadata, id, roomIds: members, visibility } : {
+    id, floorId: room.floorId, name: `Building ${doc.buildings.length + 1}`,
     roomIds: members, visibility, wallStyle: style, roof: roofForWallStyle(style),
   }
   return { building, mergedIds }
@@ -349,13 +356,56 @@ export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput
 } {
   const floor = doc.floors.find(candidate => candidate.id === input.floorId)
   if (!floor) throw new RangeError(`Unknown floor: ${input.floorId}`)
-  const ring: PointMm[] = []
-  for (const point of input.polygonMm) appendPoint(ring, roundPoint(point))
-  openRing(ring)
-
   const allocate = createWorldIdAllocator(doc, reservedIds)
-  const roomId = allocate('room')
-  const floorWalls = doc.walls.filter(wall => wall.floorId === floor.id)
+  const room: RoomV2 = {
+    id: allocate('room'), floorId: floor.id, name: input.name ?? 'Room', purpose: input.purpose ?? '',
+    ...(input.layerId !== undefined && { layerId: input.layerId }),
+    polygonMm: roomRing(input.polygonMm, 0), elevationMm: input.elevationMm ?? floor.elevationMm,
+    floorMaterial: input.floorMaterial ?? 'wood-floor', visibility: input.visibility ?? 'public',
+    floorTextureAssetId: input.floorTextureAssetId,
+  }
+  return insertRoomWithSharedWalls(doc, room, allocate, input)
+}
+
+interface RoomWallSource {
+  wall: WallV2
+  frame: SegmentFrame
+}
+
+function lineDistanceMm(frame: SegmentFrame, point: PointMm): number {
+  return Math.abs((point.x - frame.startMm.x) * frame.uy - (point.y - frame.startMm.y) * frame.ux)
+}
+
+function collinear(frame: SegmentFrame, segment: WallSegment): boolean {
+  return lineDistanceMm(frame, segment.startMm) <= EPSILON_MM && lineDistanceMm(frame, segment.endMm) <= EPSILON_MM
+}
+
+function inheritExteriorWall(wall: WallV2, sources: readonly RoomWallSource[]): WallV2 {
+  let longestOverlap = 0
+  let original: WallV2 | undefined
+  for (const source of sources) {
+    const { frame } = source
+    const exact = (samePoint(frame.startMm, wall.startMm) && samePoint(frame.endMm, wall.endMm))
+      || (samePoint(frame.startMm, wall.endMm) && samePoint(frame.endMm, wall.startMm))
+    if (exact && source.wall.roomIds.length === 1) {
+      // Keep the original direction, wall ID, and even fractional offsets on diagonal walls.
+      return { ...source.wall, startMm: frame.startMm, endMm: frame.endMm, buildingId: wall.buildingId }
+    }
+    if (!collinear(frame, wall)) continue
+    const a = along(frame, wall.startMm), b = along(frame, wall.endMm)
+    const overlap = Math.min(frame.length, Math.max(a, b)) - Math.max(0, Math.min(a, b))
+    if (overlap > longestOverlap) {
+      longestOverlap = overlap
+      original = source.wall
+    }
+  }
+  return original ? {
+    ...wall, layerId: original.layerId, style: original.style, thicknessMm: original.thicknessMm,
+    heightMm: original.heightMm, elevationMm: original.elevationMm, blocksSight: original.blocksSight, blocksMovement: original.blocksMovement,
+  } : wall
+}
+
+function resolveRoomBoundary(ring: readonly PointMm[], floorWalls: readonly WallV2[], minAreaMm2: number) {
   const edges = ring.map((start, index) => {
     const frame = segmentFrame(start, ring[(index + 1) % ring.length])
     return { frame, matches: matchWallSpans(frame, floorWalls) }
@@ -364,9 +414,9 @@ export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput
     const previous = edges[(index + ring.length - 1) % ring.length]
     const entering = previous.matches.at(-1)
     const leaving = matches[0]
-    const start = leaving && leaving.from <= EPSILON_MM ? roundPoint(pointAt(leaving.frame, leaving.wallFrom)) : undefined
+    const start = leaving && leaving.from <= EPSILON_MM ? roundPointMm(pointAt(leaving.frame, leaving.wallFrom)) : undefined
     const end = entering && entering.to >= previous.frame.length - EPSILON_MM
-      ? roundPoint(pointAt(entering.frame, entering.wallTo)) : undefined
+      ? roundPointMm(pointAt(entering.frame, entering.wallTo)) : undefined
     if (start && end) return distance(start, ring[index]) <= distance(end, ring[index]) ? start : end
     return start ?? end ?? ring[index]
   })
@@ -382,8 +432,8 @@ export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput
     let start = vertices[index]
     appendPoint(boundary, start)
     for (const match of matches) {
-      addExterior(start, roundPoint(pointAt(match.frame, match.wallFrom)))
-      start = roundPoint(pointAt(match.frame, match.wallTo))
+      addExterior(start, roundPointMm(pointAt(match.frame, match.wallFrom)))
+      start = roundPointMm(pointAt(match.frame, match.wallTo))
       appendPoint(boundary, start)
       const spans = claims.get(match.wall.id) ?? []
       spans.push({ from: Math.min(match.wallFrom, match.wallTo), to: Math.max(match.wallFrom, match.wallTo) })
@@ -392,25 +442,61 @@ export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput
     addExterior(start, vertices[(index + 1) % vertices.length])
   }
 
-  const room: RoomV2 = {
-    id: roomId, floorId: floor.id, name: input.name ?? 'Room', purpose: input.purpose ?? '',
-    polygonMm: openRing(boundary), elevationMm: input.elevationMm ?? floor.elevationMm,
-    floorMaterial: input.floorMaterial ?? 'wood-floor', visibility: input.visibility ?? 'public',
-    floorTextureAssetId: input.floorTextureAssetId,
+  return { polygonMm: roomRing(boundary, minAreaMm2), claims, exterior }
+}
+
+/** Resolve the draft ring against the current floor's walls before editing the topology. */
+export function previewRoomBoundaryMm(
+  points: readonly PointMm[], floorWalls: readonly WallV2[], editingRoomId?: Id,
+): readonly PointMm[] | null {
+  try {
+    const minAreaMm2 = editingRoomId === undefined ? 0 : MIN_POLYGON_AREA_MM2
+    const ring = roomRing(points, minAreaMm2)
+    const walls = editingRoomId === undefined ? floorWalls : detachRoomWalls(floorWalls, editingRoomId)
+    const { polygonMm, claims } = resolveRoomBoundary(ring, walls, minAreaMm2)
+    for (const wall of walls) {
+      const spans = claims.get(wall.id)
+      if (spans) sharedWallSpans(wall, spans, editingRoomId ?? '', () => wall.id)
+    }
+    return polygonMm
+  } catch {
+    return null
+  }
+}
+
+function insertRoomWithSharedWalls(
+  doc: WorldDocumentV2, room: RoomV2, allocate: (kind: string) => Id,
+  defaults: Pick<AddRoomInput, 'wallStyle' | 'wallHeightMm' | 'wallThicknessMm'>,
+  original?: { building?: BuildingV2; walls: RoomWallSource[] },
+) {
+  const { id: roomId, floorId, polygonMm: ring } = room
+  const floorWalls = doc.walls.filter(wall => wall.floorId === floorId)
+  const { polygonMm, claims, exterior } = resolveRoomBoundary(ring, floorWalls, original ? MIN_POLYGON_AREA_MM2 : 0)
+  if (doc.assemblies?.length && claims.size) {
+    const layers = new Map(doc.layers?.map(layer => [layer.id, layer.assemblyId]))
+    const roomLayers = new Map(doc.rooms.map(room => [room.id, room.layerId]))
+    const owner = layers.get(room.layerId ?? '')
+    for (const wall of floorWalls) {
+      if (!claims.has(wall.id)) continue
+      const adjacentLayers = wall.roomIds.map(id => roomLayers.get(id))
+      if (wall.layerId !== undefined || !wall.roomIds.length) adjacentLayers.push(wall.layerId)
+      if (adjacentLayers.some(layer => layers.get(layer ?? '') !== owner)) throw new RangeError('不同建筑组不能共用墙体。')
+    }
   }
   const walls = doc.walls.flatMap(wall => {
-    const shares = wall.floorId === floor.id ? claims.get(wall.id) : undefined
+    const shares = wall.floorId === floorId ? claims.get(wall.id) : undefined
     return shares ? sharedWallSpans(wall, shares, roomId, allocate) : [wall]
   })
-  const { building, mergedIds } = groupBuilding(doc, room, walls, input.wallStyle, allocate)
+  const { building, mergedIds } = groupBuilding(doc, room, walls, defaults.wallStyle, allocate, original?.building)
   const members = new Set(building.roomIds)
   const buildingId = building.id
-  const newWalls: WallV2[] = exterior.map(segment => ({
-    ...segment, id: allocate('wall'), floorId: floor.id, buildingId, roomIds: [roomId], openings: [],
-    thicknessMm: input.wallThicknessMm ?? DEFAULT_WALL_THICKNESS_MM,
-    heightMm: input.wallHeightMm ?? DEFAULT_WALL_HEIGHT_MM, elevationMm: room.elevationMm,
-    style: input.wallStyle ?? building.wallStyle, blocksSight: true, blocksMovement: true,
-  }))
+  const newWalls = exterior.map(segment => inheritExteriorWall({
+    ...segment, id: allocate('wall'), floorId, buildingId, roomIds: [roomId], openings: [],
+    ...(room.layerId !== undefined && { layerId: room.layerId }),
+    thicknessMm: defaults.wallThicknessMm ?? DEFAULT_WALL_THICKNESS_MM,
+    heightMm: defaults.wallHeightMm ?? DEFAULT_WALL_HEIGHT_MM, elevationMm: room.elevationMm,
+    style: defaults.wallStyle ?? building.wallStyle, blocksSight: true, blocksMovement: true,
+  }, original?.walls ?? []))
   const buildings = doc.buildings.flatMap(existing => {
     if (!mergedIds.has(existing.id)) return [existing]
     return existing.id === buildingId ? [building] : []
@@ -419,12 +505,130 @@ export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput
   return {
     doc: {
       ...doc, buildings,
-      rooms: [...doc.rooms.map(other => other.floorId === floor.id && members.has(other.id) ? { ...other, buildingId } : other),
-        { ...room, buildingId }],
-      walls: [...walls.map(wall => wall.floorId === floor.id && (wall.roomIds.some(id => members.has(id))
+      rooms: [...doc.rooms.map(other => other.floorId === floorId && members.has(other.id) ? { ...other, buildingId } : other),
+        { ...room, polygonMm, buildingId }],
+      walls: [...walls.map(wall => wall.floorId === floorId && (wall.roomIds.some(id => members.has(id))
         || (wall.buildingId !== undefined && mergedIds.has(wall.buildingId))) ? { ...wall, buildingId } : wall), ...newWalls],
     },
     roomId, buildingId,
+  }
+}
+
+function detachRoomWalls(walls: readonly WallV2[], roomId: Id, floorId?: Id, rooms?: readonly RoomV2[]): WallV2[] {
+  return walls.flatMap(wall => {
+    if ((floorId !== undefined && wall.floorId !== floorId) || !wall.roomIds.includes(roomId)) return [wall]
+    const roomIds = wall.roomIds.filter(id => id !== roomId)
+    if (!roomIds.length) return []
+    const owner = roomIds.length === 1 ? rooms?.find(room => room.id === roomIds[0]) : undefined
+    return [{ ...wall, roomIds, style: owner?.frontage?.wallStyle ?? wall.style }]
+  })
+}
+
+function sameRing(a: readonly PointMm[], b: readonly PointMm[]): boolean {
+  if (a.length !== b.length) return false
+  const first = b.findIndex(point => samePoint(point, a[0]))
+  return first >= 0 && (a.every((point, i) => samePoint(point, b[(first + i) % b.length]))
+    || a.every((point, i) => samePoint(point, b[(first - i + b.length) % b.length])))
+}
+
+function restoreRoomOpenings(walls: WallV2[], room: RoomV2, sources: RoomWallSource[], moving: boolean): WallV2[] | null {
+  const result = walls.slice()
+  const targets = walls.flatMap((wall, index) => wall.floorId === room.floorId && wall.roomIds.includes(room.id)
+    ? [{ index, frame: segmentFrame(wall.startMm, wall.endMm) }] : [])
+  const retainedIds = new Set(targets.map(({ index }) => walls[index].id))
+  for (const { wall, frame } of sources) {
+    // A neighbor retains every shared opening. A surviving exclusive wall already carries its own openings.
+    if (wall.roomIds.length !== 1 || !wall.openings.length || retainedIds.has(wall.id)) continue
+    const candidates = targets.filter(target => collinear(frame, target.frame) || (moving && overlapOnEdge(frame, walls[target.index])))
+    for (const opening of wall.openings) {
+      const center = pointAt(frame, opening.centerOffsetMm)
+      let covered = false
+      let best: { index: number; offset: number; error: number } | undefined
+      for (const target of candidates) {
+        const offset = along(target.frame, center)
+        if (offset < -EPSILON_MM || offset > target.frame.length + EPSILON_MM) continue
+        covered = true
+        const placement = clampOpeningOnWall(result[target.index], offset, opening.widthMm)
+        if (placement?.widthMm !== opening.widthMm) continue
+        const error = distance(center, pointAt(target.frame, placement.centerOffsetMm))
+        if (!best || error < best.error) best = { index: target.index, offset: placement.centerOffsetMm, error }
+      }
+      if (!best) {
+        // Deleting an edge removes its openings. A surviving edge or a translation must accommodate the full width.
+        if (covered || moving) return null
+        continue
+      }
+      const target = result[best.index]
+      result[best.index] = { ...target, openings: [...target.openings, { ...opening, wallId: target.id, centerOffsetMm: best.offset }] }
+    }
+  }
+  return result
+}
+
+/** Rebuild a room boundary. A move supplies the displacement of the original wall frames. */
+export function reshapeRoomWithSharedWalls(
+  doc: WorldDocumentV2, roomId: Id, polygonMm: readonly PointMm[], reservedIds?: ReadonlySet<Id>, translationMm?: PointMm,
+): WorldDocumentV2 | null {
+  const room = doc.rooms.find(candidate => candidate.id === roomId)
+  if (!room || !doc.floors.some(floor => floor.id === room.floorId)) return null
+  try {
+    const ring = roomRing(polygonMm, MIN_POLYGON_AREA_MM2)
+    const previousRing = cleanPointsMm(room.polygonMm, true)
+    if (sameRing(ring, previousRing)) return doc
+    const offset = translationMm && roundPointMm(translationMm)
+    const originals = doc.walls.filter(wall => wall.floorId === room.floorId && wall.roomIds.includes(roomId)).map(wall => ({
+      wall, frame: segmentFrame(offset ? translatePointMm(wall.startMm, offset) : wall.startMm,
+        offset ? translatePointMm(wall.endMm, offset) : wall.endMm),
+    }))
+    const building = doc.buildings.find(candidate => candidate.floorId === room.floorId && candidate.id === room.buildingId)
+      ?? doc.buildings.find(candidate => candidate.floorId === room.floorId && candidate.roomIds.includes(roomId))
+    const detached = {
+      ...doc, rooms: doc.rooms.filter(other => other !== room), walls: detachRoomWalls(doc.walls, roomId, room.floorId, doc.rooms),
+      buildings: doc.buildings.map(other => other.roomIds.includes(roomId)
+        ? { ...other, roomIds: other.roomIds.filter(id => id !== roomId) } : other),
+    }
+    const exclusive = originals.filter(({ wall }) => wall.roomIds.length === 1)
+    const reference = (exclusive.find(({ wall }) => wall.style === building?.wallStyle) ?? exclusive[0] ?? originals[0])?.wall
+    const defaults = {
+      wallStyle: reference?.style ?? building?.wallStyle, wallThicknessMm: reference?.thicknessMm, wallHeightMm: reference?.heightMm,
+    }
+    const changedRoom = { ...room, polygonMm: ring }
+    const chimney = room.frontage?.roof.chimneyPositionMm
+    if (room.frontage && chimney && offset) {
+      changedRoom.frontage = { ...room.frontage, roof: { ...room.frontage.roof, chimneyPositionMm: translatePointMm(chimney, offset) } }
+    }
+    const { doc: next, buildingId } = insertRoomWithSharedWalls(detached, changedRoom, createWorldIdAllocator(doc, reservedIds),
+      defaults, { building, walls: originals.map(source => source.wall.roomIds.length === 2 && room.frontage
+        ? { ...source, wall: { ...source.wall, style: room.frontage.wallStyle } } : source) })
+    const standalone = next.buildings.find(item => item.id === buildingId && item.roomIds.length === 1)
+    if (standalone && changedRoom.frontage) {
+      standalone.roof = changedRoom.frontage.roof
+      standalone.wallStyle = changedRoom.frontage.wallStyle
+    }
+    const roomsById = new Map(next.rooms.map(other => [other.id, other]))
+    const reshaped = roomsById.get(roomId)!
+    if (sameRing(reshaped.polygonMm, previousRing)) return doc
+    const walls = restoreRoomOpenings(next.walls, room, originals, !!offset)
+    if (!walls) return null
+    // Retain entity and shared-owner order for picking and locked-layer comparisons.
+    const wallsById = new Map(walls.map(wall => [wall.id, wall]))
+    const orderedWalls: WallV2[] = []
+    for (const old of doc.walls) {
+      const wall = wallsById.get(old.id)
+      if (!wall) continue
+      wallsById.delete(old.id)
+      const sameOwners = wall.roomIds.length === old.roomIds.length && old.roomIds.every(id => wall.roomIds.includes(id))
+      orderedWalls.push(sameOwners ? { ...wall, roomIds: old.roomIds } : wall)
+    }
+    const updateOccupant = <T extends Pick<PropV2, 'floorId' | 'roomId' | 'positionMm' | 'visibility'>>(entity: T) =>
+      entity.floorId !== room.floorId || pointInPolygonMm(entity.positionMm, reshaped.polygonMm) ? entity : removeRoomReference(entity, room)
+    return {
+      ...next, rooms: doc.rooms.map(other => roomsById.get(other.id)!), walls: [...orderedWalls, ...wallsById.values()],
+      props: doc.props.map(updateOccupant), lights: doc.lights.map(updateOccupant),
+    }
+  } catch (error) {
+    if (error instanceof RangeError) return null
+    throw error
   }
 }
 
@@ -447,7 +651,10 @@ export function removeRoomFromTopology(doc: WorldDocumentV2, roomId: Id): WorldD
   const buildings = doc.buildings.flatMap(building => {
     if (!building.roomIds.includes(roomId) && building.id !== removed.buildingId) return [building]
     const roomIds = building.roomIds.filter(id => id !== roomId)
-    if (roomIds.length) return [{ ...building, roomIds }]
+      if (roomIds.length) {
+        const remaining = roomIds.length === 1 ? doc.rooms.find(room => room.id === roomIds[0])?.frontage : undefined
+        return [{ ...building, roomIds, ...(remaining && { roof: remaining.roof, wallStyle: remaining.wallStyle }) }]
+      }
     emptyBuildings.add(building.id)
     return []
   })
@@ -460,11 +667,7 @@ export function removeRoomFromTopology(doc: WorldDocumentV2, roomId: Id): WorldD
   return {
     ...doc, buildings,
     rooms: doc.rooms.filter(room => room.id !== roomId).map(clearBuildingRef),
-    walls: doc.walls.flatMap(wall => {
-      if (!wall.roomIds.includes(roomId)) return [clearBuildingRef(wall)]
-      const roomIds = wall.roomIds.filter(id => id !== roomId)
-      return roomIds.length ? [clearBuildingRef({ ...wall, roomIds })] : []
-    }),
+    walls: detachRoomWalls(doc.walls, roomId, removed.floorId, doc.rooms).map(clearBuildingRef),
     props: doc.props.map(prop => removeRoomReference(prop, removed)),
     lights: doc.lights.map(light => removeRoomReference(light, removed)),
   }
@@ -490,7 +693,7 @@ export function computeClearanceWarnings(view: WorldViewV2, minClearanceMm = 850
     for (const door of wall.openings) {
       if (door.kind !== 'door') continue
       const center = pointAt(frame, door.centerOffsetMm)
-      const positionMm = roundPoint(center)
+      const positionMm = roundPointMm(center)
       if (door.widthMm < minClearanceMm) {
         warnings.push({ id: `${door.id}:width`, positionMm, measuredMm: door.widthMm, requiredMm: minClearanceMm, reason: 'narrow-door' })
       }

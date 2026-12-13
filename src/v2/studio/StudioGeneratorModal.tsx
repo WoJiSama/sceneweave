@@ -4,7 +4,7 @@ import { filterWorldForAudience, type WorldDocumentV2 } from '@sceneweave/core'
 import { GENERATOR_PRESETS, generateProceduralWorld, type GeneratorArchetype, type GeneratorSize } from '@sceneweave/generators'
 import { STUDIO_PACK_LABELS } from './pack-registry.js'
 
-const covers = { interior: 'fantasy', dungeon: 'ruins', wilderness: 'wilderness' }
+const covers = { interior: 'fantasy', dungeon: 'ruins', wilderness: 'wilderness', street: 'street' }
 const sizes = { small: '小', medium: '中', large: '大' } as const
 const randomSeed = () => Math.floor(Math.random() * 999999) + 1
 
@@ -29,15 +29,23 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
     return () => dialog.close()
   }, [])
 
+  const indoor = archetype === 'interior' || archetype === 'dungeon'
+  const town = packId === 'fantasy-medieval'
+  const validSeed = !!seed && Number.isSafeInteger(Number(seed))
   const preview = useMemo(() => {
-    if (!seed || !Number.isSafeInteger(Number(seed))) return null
-    const world = generateProceduralWorld({ archetype, packId, size, seed: Number(seed), includeSecretRoom })
+    if (!validSeed) return null
+    let world: WorldDocumentV2
+    try {
+      world = generateProceduralWorld({ archetype, packId, size, seed: Number(seed), includeSecretRoom })
+    } catch {
+      return null
+    }
     const player = filterWorldForAudience(world, 'player')
     const secretRooms = world.rooms.filter(room => room.visibility === 'gm').length
     const privateEntities = [...player.rooms, ...player.props, ...player.lights, ...player.notes].filter(entity => entity.visibility === 'gm').length
     const hiddenOpenings = player.walls.flatMap(wall => wall.openings).filter(opening => opening.secret && !opening.revealed).length
     return { world, secretRooms, playerRooms: player.rooms.length, privateCount: privateEntities + hiddenOpenings }
-  }, [archetype, packId, size, seed, includeSecretRoom])
+  }, [archetype, packId, size, seed, validSeed, includeSecretRoom])
 
   return <dialog ref={dialogRef} className="sw-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sw-generator-title"
     onCancel={event => { event.preventDefault(); onClose() }} onClick={event => { if (event.target === event.currentTarget) onClose() }}>
@@ -54,7 +62,8 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
               setSecretRoom(preset.defaultSecretRoom)
             }}>
             <img alt="" src={`${import.meta.env.BASE_URL}assets/home-scenes/${covers[preset.archetype]}-stage1.png`} />
-            <strong>{preset.title}</strong><small>{preset.subtitle}</small>
+            <strong>{preset.title}</strong><small>{town && preset.archetype === 'street'
+              ? '共墙排屋、栏杆天台与桥头小巷' : preset.subtitle}</small>
           </button>)}
         </div>
         <div className="sw-generator-settings">
@@ -71,15 +80,18 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
             <button className="sw-icon-button" aria-label="随机种子" title="随机种子" type="button" onClick={() => setSeed(String(randomSeed()))}><Dice5 size={18} /></button>
           </div></div>
         </div>
-        <label className="sw-generator-secret" title={archetype === 'wilderness' ? '室内建筑与探索地城支持秘密藏室' : undefined}>
-          <input type="checkbox" disabled={archetype === 'wilderness'} checked={includeSecretRoom} onChange={event => setSecretRoom(event.target.checked)} />
+        <label className="sw-generator-secret" title={indoor ? undefined : '室内建筑与探索地城支持秘密藏室'}>
+          <input type="checkbox" disabled={!indoor} checked={includeSecretRoom} onChange={event => setSecretRoom(event.target.checked)} />
           生成带遮罩的秘密藏室
         </label>
         <div className="sw-generator-preview" role="status">{preview ? <>
           <div><strong>{preview.world.name}</strong> {preview.secretRooms > 0 && <span className="sw-tag">秘密藏室 × {preview.secretRooms}</span>}</div>
-          <span>房间 {preview.world.rooms.length} · 墙体 {preview.world.walls.length} · 物件 {preview.world.props.length} · 灯光 {preview.world.lights.length}</span>
+          {town && archetype === 'street' ? <span>
+            {preview.world.rooms.length} 户 · {preview.world.buildings.filter(b => b.roomIds.length > 1).length} 组连排
+            {' · '}{preview.world.rooms.filter(r => r.frontage?.roof.style === 'flat').length} 座天台
+          </span> : <span>房间 {preview.world.rooms.length} · 墙体 {preview.world.walls.length} · 物件 {preview.world.props.length} · 灯光 {preview.world.lights.length}</span>}
           <small><ShieldCheck size={15} aria-hidden="true" /> 玩家可见 {preview.playerRooms} 个房间 · {preview.privateCount === 0 ? '保密实体零泄漏' : `检测到 ${preview.privateCount} 个保密实体`}</small>
-        </> : '请输入有效的整数种子。'}</div>
+        </> : validSeed ? '当前参数无法生成有效布局，请更换种子或地图大小。' : '请输入有效的整数种子。'}</div>
         {error && <p className="sw-error-banner" role="alert">{error}</p>}
         <div className="sw-modal-actions"><button type="button" className="sw-button sw-button-primary" disabled={!preview || preview.privateCount > 0} onClick={() => {
           if (!preview) return

@@ -1,0 +1,198 @@
+import * as THREE from 'three'
+import { createNaturalField, type TerrainBoundsM } from '@sceneweave/terrain'
+import type { WorldViewV2 } from '@sceneweave/core'
+import { createNaturalDetailTexture, createNaturalGroundTextures, terrainRandom } from './natural-textures.js'
+import type { ResourceTracker } from './resource-tracker.js'
+
+const naturalVertex = /* glsl */ `
+varying vec2 vNaturalPosition;
+uniform vec2 naturalOrigin;
+#ifdef SCENEWEAVE_NATURAL_SHOULDER
+  attribute float naturalShoulder;
+  varying float vNaturalShoulder;
+#endif
+`
+
+const naturalVaryings = /* glsl */ `
+vNaturalPosition = position.xz - naturalOrigin;
+#ifdef SCENEWEAVE_NATURAL_SHOULDER
+  vNaturalShoulder = naturalShoulder;
+#endif
+`
+
+const naturalFragment = /* glsl */ `
+varying vec2 vNaturalPosition;
+uniform sampler2D naturalBiomes;
+uniform sampler2D naturalResponse;
+uniform highp sampler2DArray naturalDetail;
+uniform vec2 naturalOffset;
+#ifdef SCENEWEAVE_NATURAL_SHOULDER
+  varying float vNaturalShoulder;
+#endif
+
+vec4 groundDetail(vec2 coordinates, vec2 dx, vec2 dy, float scale, float layer) {
+  return textureGrad(naturalDetail, vec3(coordinates * scale, layer), dx * scale, dy * scale);
+}
+`
+
+const naturalColor = /* glsl */ `
+vec4 weights = texture2D(naturalBiomes, vMapUv);
+float rockWeight = max(0.0, 1.0 - dot(weights, vec4(1.0)));
+vec4 response = texture2D(naturalResponse, vMapUv);
+// Direction comes from the floor plane. Derivatives are uniform across neighbouring fragments.
+vec2 p = mat2(0.92, 0.39, -0.39, 0.92) * vNaturalPosition + naturalOffset;
+vec2 dx = dFdx(p), dy = dFdy(p);
+vec4 details = vec4(0.0);
+if (weights.r > 0.005) details += weights.r * groundDetail(p, dx, dy, 0.48, 0.0);
+if (weights.g > 0.005) {
+  mat2 bendAxes = mat2(0.66, 0.83, 0.35, -0.27);
+  vec2 wave = bendAxes * p, warp = vec2(0.92, 0.84);
+  vec2 dune = p + warp * sin(wave);
+  vec2 rate = warp * cos(wave);
+  vec2 duneDx = dx + rate * (bendAxes * dx), duneDy = dy + rate * (bendAxes * dy);
+  vec4 sand = groundDetail(dune, duneDx, duneDy, 0.41, 1.0);
+  float windward = 0.40 + 0.60 * smoothstep(0.28, 0.78, 0.51 + 0.24 * sin(p.x * 0.51 + p.y * 0.36) + 0.21 * sin(p.y * 0.68));
+  float exposed = (1.0 - smoothstep(0.16, 0.56, response.r)) * (1.0 - smoothstep(0.22, 0.74, response.g));
+  float distanceFade = 1.0 - smoothstep(6.0, 29.0, length(vViewPosition));
+  sand.rgb = mix(vec3(0.53, 0.5, 0.5), sand.rgb, 0.13 + 0.87 * exposed * windward * distanceFade);
+  details += weights.g * sand;
+}
+if (weights.b > 0.005) details += weights.b * groundDetail(p, dx, dy, 0.42, 2.0);
+if (weights.a > 0.005) {
+  vec4 mud = groundDetail(p, dx, dy, 0.50, 3.0);
+  mud.gb = mix(mud.gb, vec2(0.5), smoothstep(0.46, 0.92, response.g) * 0.46);
+  details += weights.a * mud;
+}
+if (rockWeight > 0.005) {
+  vec4 rock = groundDetail(p, dx, dy, 0.33, 4.0);
+  float ledges = 0.19 + 0.81 * smoothstep(0.22, 0.87, rockWeight);
+  rock.rgb = mix(vec3(0.51, 0.5, 0.5), rock.rgb, ledges);
+  details += rockWeight * rock;
+}
+float wear = response.r * mix(0.72, 1.20, response.a);
+float wet = response.g * mix(0.80, 1.13, response.a);
+float relief = 1.0 - 0.48 * wear;
+diffuseColor.rgb *= mix(1.0, mix(0.46, 1.48, details.r), relief);
+diffuseColor.rgb *= mix(vec3(1.0), vec3(0.83, 0.91, 0.96), wet * wet);
+#ifdef SCENEWEAVE_NATURAL_SHOULDER
+  float verge = smoothstep(0.02, 0.98, vNaturalShoulder + (details.r - 0.5) * 0.24);
+  diffuseColor.rgb *= mix(vec3(1.0), vec3(0.84, 0.78, 0.69), verge * (0.53 + 0.45 * response.a));
+#endif
+`
+
+const naturalRoughness = /* glsl */ `
+roughnessFactor = clamp(details.a - wet * wet * (0.28 + 0.22 * weights.a) - wear * 0.15, 0.27, 0.99);
+`
+
+const naturalNormal = /* glsl */ `
+vec2 slope = mat2(0.92, -0.39, 0.39, 0.92) * (details.gb * 2.0 - 1.0) * relief;
+normal = normalize(normal - mat3(viewMatrix) * vec3(slope.x, 0.0, slope.y));
+`
+
+const roadVertex = /* glsl */ `
+attribute vec3 naturalRoadEdge;
+varying vec3 vNaturalRoadEdge;
+varying vec2 vNaturalRoadPosition;
+uniform vec2 naturalOrigin;
+`
+
+const roadFragment = /* glsl */ `
+varying vec3 vNaturalRoadEdge;
+varying vec2 vNaturalRoadPosition;
+uniform float naturalRoadFade;
+uniform highp sampler2DArray naturalDetail;
+uniform sampler2D naturalGroundColor;
+uniform vec2 naturalInverseSpan;
+`
+
+const roadFade = /* glsl */ `
+vec2 edge = vNaturalRoadPosition;
+float gravel = texture(naturalDetail, vec3(edge * 1.3, 3.0)).r;
+float erosion = texture(naturalDetail, vec3(edge * 0.31 + vec2(1.38, -0.89), 4.0)).r;
+float width = min(vNaturalRoadEdge.y - abs(vNaturalRoadEdge.x), vNaturalRoadEdge.z) / naturalRoadFade;
+float cover = smoothstep(0.04, 1.0, width + (erosion - 0.52) * 0.70 + (gravel - 0.5) * 0.52);
+vec3 verge = texture2D(naturalGroundColor, edge * naturalInverseSpan).rgb;
+diffuseColor.rgb = mix(verge, diffuseColor.rgb, smoothstep(0.12, 0.91, cover));
+diffuseColor.a *= cover * smoothstep(0.0, 0.16, width);
+`
+
+export type NaturalGround = NonNullable<ReturnType<typeof createNaturalGround>>
+
+export function createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, tracker: ResourceTracker) {
+  const nature = view.floor.nature
+  if (!nature || nature.enabled === false) return
+  const field = createNaturalField(view)
+  const { albedo, weights, response } = createNaturalGroundTextures(field, bounds, nature.seed)
+  const spanX = Math.max(0.001, bounds.maxX - bounds.minX), spanZ = Math.max(0.001, bounds.maxZ - bounds.minZ)
+  const uniforms = {
+    naturalOrigin: { value: new THREE.Vector2(bounds.minX, bounds.minZ) },
+    naturalOffset: { value: new THREE.Vector2(terrainRandom(3, 19, nature.seed) * 4, terrainRandom(6, 2, nature.seed) * 4) },
+    naturalDetail: { value: tracker.trackTexture(createNaturalDetailTexture()) },
+    naturalBiomes: { value: tracker.trackTexture(weights) },
+    naturalResponse: { value: tracker.trackTexture(response) },
+  }
+  tracker.trackTexture(albedo)
+  const roughness = { meadow: 0.85, sand: 0.94, snow: 0.83, mud: 0.61, rock: 0.77 }[nature.biome]
+  const materials = new Map<boolean, THREE.MeshStandardMaterial>()
+  function material(shoulder: boolean) {
+    const existing = materials.get(shoulder)
+    if (existing) return existing
+    // The mapped PBR material also supplies the static view used by glTF.
+    const result = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness, map: albedo })
+    result.name = shoulder ? 'Natural road shoulder' : 'Natural ground'
+    result.userData.naturalSurface = true
+    result.customProgramCacheKey = () => shoulder ? 'sceneweave-natural-shoulder' : 'sceneweave-natural-ground'
+    result.onBeforeCompile = shader => {
+      Object.assign(shader.uniforms, uniforms)
+      const define = shoulder ? '#define SCENEWEAVE_NATURAL_SHOULDER\n' : ''
+      shader.vertexShader = `${define}${naturalVertex}\n${shader.vertexShader}`
+        .replace('#include <begin_vertex>', `#include <begin_vertex>\n${naturalVaryings}`)
+      shader.fragmentShader = `${define}${naturalFragment}\n${shader.fragmentShader}`
+        .replace('#include <map_fragment>', `#include <map_fragment>\n${naturalColor}`)
+        .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>\n${naturalRoughness}`)
+        .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\n${naturalNormal}`)
+    }
+    materials.set(shoulder, tracker.trackMaterial(result))
+    return result
+  }
+
+  function apply(geometry: THREE.BufferGeometry, shoulder?: { width: number; fade: number; tileWidth: number }) {
+    const positions = geometry.getAttribute('position')
+    if (shoulder) {
+      const uv = geometry.getAttribute('uv'), feather = new Float32Array(positions.count)
+      for (let i = 0; i < positions.count; i++) {
+        const across = Math.abs(uv.getY(i) * shoulder.tileWidth - shoulder.width / 2)
+        feather[i] = THREE.MathUtils.clamp((shoulder.width / 2 - across) / shoulder.fade, 0, 1)
+      }
+      geometry.setAttribute('naturalShoulder', new THREE.BufferAttribute(feather, 1))
+    }
+    const uv = new Float32Array(positions.count * 2)
+    for (let i = 0; i < positions.count; i++) {
+      uv[i * 2] = (positions.getX(i) - bounds.minX) / spanX
+      uv[i * 2 + 1] = (positions.getZ(i) - bounds.minZ) / spanZ
+    }
+    geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2))
+    return material(Boolean(shoulder))
+  }
+
+  function featherRoad(material: THREE.MeshStandardMaterial, width: number): void {
+    material.alphaHash = true
+    material.customProgramCacheKey = () => 'sceneweave-natural-road-edge'
+    material.onBeforeCompile = shader => {
+      shader.uniforms.naturalDetail = uniforms.naturalDetail
+      shader.uniforms.naturalOrigin = uniforms.naturalOrigin
+      shader.uniforms.naturalRoadFade = { value: Math.min(0.32, width * 0.29) }
+      shader.uniforms.naturalGroundColor = { value: albedo }
+      shader.uniforms.naturalInverseSpan = { value: new THREE.Vector2(1 / spanX, 1 / spanZ) }
+      shader.vertexShader = `${roadVertex}\n${shader.vertexShader}`.replace('#include <begin_vertex>', /* glsl */ `
+        #include <begin_vertex>
+        vNaturalRoadEdge = naturalRoadEdge;
+        vNaturalRoadPosition = position.xz - naturalOrigin;
+      `)
+      shader.fragmentShader = `${roadFragment}\n${shader.fragmentShader}`
+        .replace('#include <alphahash_fragment>', `${roadFade}\n#include <alphahash_fragment>`)
+    }
+  }
+
+  return { apply, featherRoad, field, settings: nature }
+}

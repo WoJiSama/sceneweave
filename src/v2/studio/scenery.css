@@ -1,0 +1,31 @@
+.sw-scenery-body { display: grid; gap: 13px; font-size: .84rem; }
+.sw-street-layout { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.sw-street-layout span { color: var(--sw-muted); font-size: .8rem; }
+.sw-frontage-tones { display: flex; flex-wrap: wrap; gap: 5px; margin: 7px 0 12px; }
+.sw-frontage-tones button { display: flex; align-items: center; justify-content: center; flex: 1; min-width: 32px; height: 32px; padding: 3px; border-radius: 6px; border: 1px solid transparent; background: transparent; cursor: pointer; }
+.sw-frontage-tones button[aria-pressed="true"], .sw-frontage-tones button:hover { border-color: var(--sw-gold); }
+.sw-frontage-tones i { width: 100%; height: 100%; border-radius: 3px; }
+.sw-scenery-settings { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end; gap: 14px; }
+.sw-scenery-settings > * { display: grid; gap: 6px; min-width: 0; }
+.sw-scenery-settings .sw-button { flex-shrink: 0; }
+.sw-scenery-settings .sw-segmented { flex-wrap: nowrap; }
+.sw-scenery-settings .sw-segmented button { flex: 1; }
+.sw-scenery-settings input { min-width: 0; width: 100%; }
+.sw-scenery-settings input[type="range"] { margin: 0; accent-color: var(--sw-gold); min-height: 32px; }
+.sw-scenery-house { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sw-scenery-house label { display: flex; align-items: center; gap: 8px; }
+.sw-scenery-house select { max-width: 13rem; }
+.sw-scenery-house span { margin-right: auto; color: var(--sw-gold); }
+.sw-scenery .sw-map-preview canvas { height: clamp(200px, 39dvh, 395px); }
+.sw-scenery-help, .sw-scenery .sw-modal-actions span { margin: 0; color: var(--sw-muted); font-size: .8rem; line-height: 1.6; }
+.sw-scenery .sw-modal-actions { border-top: 1px solid var(--sw-line); padding-top: 12px; }
+.sw-scenery .sw-modal-actions span { margin-right: auto; }
+@media (max-width: 680px) {
+  .sw-scenery-settings { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 9px; }
+  .sw-scenery-settings > :last-child { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; }
+  .sw-scenery-settings .sw-generator-seed { flex: 1; }
+  .sw-scenery-settings .sw-segmented button { padding-inline: 3px; font-size: .8rem; }
+  .sw-scenery .sw-modal-actions span { flex-basis: 100%; }
+  .sw-scenery .sw-modal-actions { justify-content: end; }
+  .sw-scenery .sw-map-preview canvas { height: clamp(168px, 29dvh, 320px); }
+}

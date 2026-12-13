@@ -3,10 +3,14 @@ import type {
   PropV2,
   RoofMaterialKind,
   TimeOfDay,
+  TownRoofTone,
   WallStyleKind,
   WeatherKind,
   WorldViewV2,
 } from './world.js'
+
+/** Bounded model variants for repeated placements. Position, rotation and scale remain per instance. */
+export const FILL_MODEL_SEEDS = [1, 5, 19] as const
 
 /**
  * Pure L1 ThemePack & Exporter Plugin Contracts.
@@ -83,7 +87,9 @@ export interface BuiltProp3D<TObject = unknown> {
 }
 
 export interface PropBuildContext<TTexture = unknown> {
-  /** Deterministic pseudo-random helper in [0, 1) keyed by prop ID. */
+  /** Opaque cache identity for immutable geometry/materials shared only within this mounted view. */
+  readonly resourceScope?: object
+  /** Deterministic helper in [0, 1) keyed by modelSeed when specified, otherwise by prop ID. */
   rand: () => number
   /** Optional decoded 2D texture from embedded asset (for Tier B/C fallback or tabletop decal). */
   embeddedTexture?: TTexture
@@ -91,15 +97,52 @@ export interface PropBuildContext<TTexture = unknown> {
   quality: 'high' | 'balanced'
 }
 
+/** Palette for procedural banks. Theme packs own these colours even when they have no painted shoreline assets. */
+export interface FluidStyle3D {
+  shallow: string
+  deep: string
+  foam: string
+  stone: readonly string[]
+  foliage: readonly string[]
+}
+
+/** Theme-specific finishes for an opted-in building's exterior walls. */
+export interface FacadeStyle3D {
+  corner?: {
+    kind: 'post' | 'quoins'
+    color: string
+    widthMm: number
+    reliefMm: number
+  }
+  baseWeathering?: {
+    stainColor: string
+    mossColor: string
+    patchesPerMeter: number
+  }
+}
+
+export interface TownMaterials3D<TTexture = unknown> {
+  wall: MaterialTriple<TTexture>
+  roof: MaterialTriple<TTexture>
+  terrace: MaterialTriple<TTexture>
+  trimColor: string
+  sillColor: string
+  doorColor: string
+  glassColor: string
+  ironColor: string
+}
+
 export interface ThemePack3D<TThree = unknown, TObject = unknown, TTexture = unknown> {
   readonly id: string
   readonly name: string
   readonly description: string
-  getAtmosphere(timeOfDay: TimeOfDay, weather: WeatherKind): {
+  readonly fluidStyle?: FluidStyle3D
+  getAtmosphere(timeOfDay: TimeOfDay, weather: WeatherKind, context?: { townSurface: boolean }): {
     lighting: AtmosphereLightingPreset
     weather: WeatherPreset
   }
   getSurfaceMaterial(three: TThree, category: MaterialCategory): MaterialTriple<TTexture>
+  getTownGroundMaterial?(three: TThree, category: MaterialCategory): MaterialTriple<TTexture> | undefined
   getRoofMaterial(three: TThree, material: RoofMaterialKind): MaterialTriple<TTexture>
   getWallMaterials(three: TThree, style: WallStyleKind): {
     exterior: MaterialTriple<TTexture>
@@ -107,6 +150,22 @@ export interface ThemePack3D<TThree = unknown, TObject = unknown, TTexture = unk
     cap: MaterialTriple<TTexture>
     trimColor: string
   }
+  getFacadeStyle?(style: WallStyleKind): FacadeStyle3D | undefined
+  getTownMaterials?(three: TThree, style: WallStyleKind, tone: TownRoofTone): TownMaterials3D<TTexture>
+  /** Opt in only for static meshes determined by the seed, category, size, quality, tint and decoration flag.
+   * Shared resources live inside one mounted view. Each prop still has a separate scene node. */
+  canShareSeededModel?(prop: PropV2): boolean
+  /** Optional static overview mesh per template. X/Z are centered, the base is at Y=0 and each axis spans one unit.
+   * A new untextured mesh is owned and disposed by the requesting renderer. Undefined keys keep the authored model. */
+  readonly overviewModels?: {
+    key(prop: PropV2): string | undefined
+    build(three: TThree, key: string): TObject | null
+  }
+  /** True when a ready built-in GLB can replace the recipe without losing any pack-provided lights. */
+  canUseCachedModel?(prop: PropV2): boolean
+  /** Linear RGB multiplier for a named surface of a seeded built-in static model.
+   * Use a finite palette keyed by category, material name and model seed. */
+  builtinMaterialMultiplier?(prop: PropV2, materialName: string): readonly [number, number, number] | undefined
   /**
    * Build a Tier-A procedural 3D representation for the prop.
    * Return `null` to let the 3D engine automatically fall back to Tier-B (volume) or Tier-C (2.5D standee).

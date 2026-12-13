@@ -1,12 +1,18 @@
 import earcut from 'earcut'
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type {
-  BuildingV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RoofMode, RoomV2, ThemePack3D, WallV2, WorldViewV2,
+  BuildingV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RoofMaterialKind, RoofMode, RoomV2, ThemePack3D, TownRoofTone, WallV2, WorldViewV2,
 } from '@sceneweave/core'
-import { createTerrainProvider, hasNonZeroHeightfield, type TerrainProviderV2 } from '@sceneweave/terrain'
+import { createRoofShelter, createTerrainProvider, hasNonZeroHeightfield, type RoofDeck, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
 import type { SurfaceTextureMode } from './engine.js'
 import type { ResourceTracker } from './resource-tracker.js'
+import {
+  addTownGables, addTownStoreys, addTownTerrace, planTownRooms, townOutline,
+  type NeighbourRoofHeight, type TownPalette, type TownRoomPlan,
+} from './town-frontage.js'
+import { addWallFacadeDetails, facadeCornerClearance, prepareWallFacades, type FacadeCorner, type WallEnd, type WallFacade } from './wall-facade.js'
 
 export type ThreeThemePack = ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture>
 export type PlanPoint = [x: number, z: number]
@@ -17,25 +23,57 @@ type Tiling = [number, number]
 
 export interface ArchitectureScene {
   group: THREE.Group
+  readonly roofShelter?: RoofShelter
   applyRoofMode(mode: RoofMode, cameraPosition: THREE.Vector3, blend?: number): void
   setWindowLighting(color: THREE.ColorRepresentation, intensity: number): void
 }
 
+function planPoint({ x, y }: PointMm): PlanPoint {
+  return [x / 1000, y / 1000]
+}
+
 export function planRing(points: PointMm[]): PlanRing {
-  return openRing(points.map(({ x, y }) => [x / 1000, y / 1000]))
+  return openRing(points.map(planPoint))
+}
+
+export function footprintRing(points: PointMm[]): PlanRing {
+  // A footprint must enclose more than one square millimetre to support a floor, roof or terrain surface.
+  return polygonRing(points.map(planPoint), 1e-6)
+}
+
+function sameVertex(a: PlanPoint, b: PlanPoint): boolean {
+  return Math.fround(a[0]) === Math.fround(b[0]) && Math.fround(a[1]) === Math.fround(b[1])
 }
 
 export function openRing(ring: PlanRing): PlanRing {
-  const unique = ring.filter(([x, z], index) => index === 0 || x !== ring[index - 1][0] || z !== ring[index - 1][1])
-  if (unique.length > 1 && unique[0][0] === unique.at(-1)![0] && unique[0][1] === unique.at(-1)![1]) unique.pop()
-  return unique
+  const points: PlanRing = []
+  for (const point of ring) {
+    if (!Number.isFinite(point[0]) || !Number.isFinite(point[1])) return []
+    if (!points.length || !sameVertex(point, points[points.length - 1])) points.push(point)
+  }
+  if (points.length > 1 && sameVertex(points[0], points[points.length - 1])) points.pop()
+  return points
 }
 
 export function ringArea(ring: PlanRing): number {
-  return ring.reduce((area, [x, z], i) => {
-    const [nextX, nextZ] = ring[(i + 1) % ring.length]
-    return area + x * nextZ - nextX * z
-  }, 0) / 2
+  let twiceArea = 0
+  for (let i = 2; i < ring.length; i++) {
+    const [ax, az] = ring[i - 1], [bx, bz] = ring[i], [x, z] = ring[0]
+    twiceArea += (ax - x) * (bz - z) - (az - z) * (bx - x)
+  }
+  return twiceArea / 2
+}
+
+function polygonRing(ring: PlanRing, minimumArea = 0): PlanRing {
+  const points = openRing(ring)
+  const outline = points.filter(([x, z], i) => {
+    const a = points[(i + points.length - 1) % points.length], b = points[(i + 1) % points.length]
+    const dx = b[0] - a[0], dz = b[1] - a[1]
+    // Drop only intermediate points on a straight run, within a micrometre of its chord.
+    return (x - a[0]) * (x - b[0]) + (z - a[1]) * (z - b[1]) > 0
+      || Math.abs((x - a[0]) * dz - (z - a[1]) * dx) > 1e-6 * Math.hypot(dx, dz)
+  })
+  return Math.abs(ringArea(outline)) > minimumArea ? outline : []
 }
 
 export function pointInRing(x: number, z: number, ring: PlanRing): boolean {
@@ -48,25 +86,39 @@ export function pointInRing(x: number, z: number, ring: PlanRing): boolean {
   return inside
 }
 
-export function offsetRing(ring: PlanRing, distance: number): PlanRing {
-  const sign = Math.sign(ringArea(ring))
+function edgeNormals(ring: PlanRing): PlanRing {
   return ring.map(([x, z], i) => {
-    const [prevX, prevZ] = ring[(i + ring.length - 1) % ring.length]
-    const [nextX, nextZ] = ring[(i + 1) % ring.length]
-    const before = new THREE.Vector2(z - prevZ, prevX - x).normalize().multiplyScalar(sign)
-    const after = new THREE.Vector2(nextZ - z, x - nextX).normalize().multiplyScalar(sign)
-    const miter = before.clone().add(after).multiplyScalar(distance / Math.max(0.25, 1 + before.dot(after)))
-    return [x + miter.x, z + miter.y]
+    const next = ring[(i + 1) % ring.length]
+    const dx = next[0] - x, dz = next[1] - z, length = Math.hypot(dx, dz)
+    return length ? [dz / length, -dx / length] : [0, 0]
   })
+}
+
+function miterPoint([x, z]: PlanPoint, before: PlanPoint, after: PlanPoint, distance: number): PlanPoint {
+  const nx = before[0] + after[0], nz = before[1] + after[1]
+  const length = Math.hypot(nx, nz)
+  if (!length) return [x + after[0] * distance, z + after[1] * distance]
+  // The unit bisector projects length / 2 onto either edge normal. Limit its travel to two overhangs.
+  const travel = distance * Math.min(2, 2 / length)
+  return [x + nx / length * travel, z + nz / length * travel]
+}
+
+export function offsetRing(ring: PlanRing, distance: number): PlanRing {
+  const normals = edgeNormals(ring), signed = distance * Math.sign(ringArea(ring))
+  return ring.map((p, i) => miterPoint(p, normals[(i + ring.length - 1) % ring.length], normals[i], signed))
 }
 
 export function triangulate(rings: PlanPolygon): { points: PlanRing; indices: number[] } {
   const points: PlanRing = []
   const holes: number[] = []
-  for (const [index, ring] of rings.entries()) {
-    if (ring.length < 3) continue
-    if (index > 0) holes.push(points.length)
-    points.push(...ring)
+  for (const [i, ring] of rings.entries()) {
+    const outline = polygonRing(ring)
+    if (!outline.length) {
+      if (i === 0) return { points, indices: [] }
+      continue
+    }
+    if (i) holes.push(points.length)
+    points.push(...outline)
   }
   return { points, indices: earcut(points.flat(), holes, 2) }
 }
@@ -83,19 +135,30 @@ export function surfaceGeometry(rings: PlanPolygon, height: Height, repeat: Tili
     positions.push(x, heightAt(height, x, z), z)
     uvs.push(x / repeat[0], z / repeat[1])
   }
-  for (let i = 0; i < indices.length; i += 3) {
-    const [a, b, c] = [points[indices[i]], points[indices[i + 1]], points[indices[i + 2]]]
-    const facesUp = (b[1] - a[1]) * (c[0] - a[0]) > (b[0] - a[0]) * (c[1] - a[1])
-    if (facesUp !== upward) [indices[i + 1], indices[i + 2]] = [indices[i + 2], indices[i + 1]]
-  }
-  return meshGeometry(positions, uvs, indices)
+  return meshGeometry(positions, uvs, indices, upward)
 }
 
-export function meshGeometry(positions: number[], uvs: number[], indices: number[]): THREE.BufferGeometry {
+export function meshGeometry(positions: number[], uvs: number[], indices: number[], upward?: boolean): THREE.BufferGeometry {
   const geometry = new THREE.BufferGeometry()
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+  const position = new THREE.Float32BufferAttribute(positions, 3)
+  geometry.setAttribute('position', position)
+  // Grid cuts, flush skirts and ramp landings can coincide after conversion to GPU coordinates.
+  const p = position.array
+  let drawable: number[] | undefined
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3
+    const bx = p[b] - p[a], by = p[b + 1] - p[a + 1], bz = p[b + 2] - p[a + 2]
+    const cx = p[c] - p[a], cy = p[c + 1] - p[a + 1], cz = p[c + 2] - p[a + 2]
+    const normalY = bz * cx - bx * cz
+    if (normalY === 0 && (upward !== undefined || (by * cz === bz * cy && bx * cy === by * cx))) {
+      drawable ??= indices.slice(0, i)
+    } else if (upward !== undefined && (normalY > 0) !== upward) {
+      drawable ??= indices.slice(0, i)
+      drawable.push(indices[i], indices[i + 2], indices[i + 1])
+    } else if (drawable) drawable.push(indices[i], indices[i + 1], indices[i + 2])
+  }
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
-  geometry.setIndex(indices)
+  geometry.setIndex(drawable ?? indices)
   geometry.computeVertexNormals()
   return geometry
 }
@@ -106,6 +169,7 @@ export function ringStrip(
   const positions: number[] = []
   const uvs: number[] = []
   const indices: number[] = []
+  if (lower.length < 3 || lower.length !== upper.length) return meshGeometry(positions, uvs, indices)
   let distance = 0
   for (let i = 0; i < lower.length; i++) {
     const j = (i + 1) % lower.length
@@ -288,6 +352,11 @@ type WallPalette = {
   repeat: [Tiling, Tiling, Tiling]
 }
 
+type RoofPalette = {
+  tile(kind: RoofMaterialKind): { material: THREE.MeshStandardMaterial; repeat?: Tiling }
+  flue(): THREE.MeshStandardMaterial
+}
+
 function buildWallPalette(pack: ThreeThemePack, style: WallV2['style'], tracker: ResourceTracker): WallPalette {
   const { exterior, interior, cap, trimColor } = pack.getWallMaterials(THREE, style)
   return {
@@ -297,6 +366,72 @@ function buildWallPalette(pack: ThreeThemePack, style: WallV2['style'], tracker:
     trim: tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: trimColor, roughness: 0.78 })),
     iron: tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: '#34302a', metalness: 0.72, roughness: 0.44 })),
     repeat: [exterior.repeatMeters ?? [1, 1], interior.repeatMeters ?? [1, 1], cap.repeatMeters ?? [1, 1]],
+  }
+}
+
+function buildRoofPalette(pack: ThreeThemePack, tracker: ResourceTracker): RoofPalette {
+  const tiles = new Map<RoofMaterialKind, ReturnType<RoofPalette['tile']>>()
+  let flue: THREE.MeshStandardMaterial | undefined
+  return {
+    tile(kind) {
+      const current = tiles.get(kind)
+      if (current) return current
+      const triple = pack.getRoofMaterial(THREE, kind)
+      const tile = { material: surfaceMaterial(triple, tracker), repeat: triple.repeatMeters }
+      tiles.set(kind, tile)
+      return tile
+    },
+    flue() {
+      return flue ??= tracker.trackMaterial(new THREE.MeshStandardMaterial({
+        color: '#211814', emissive: '#ee7a35', emissiveIntensity: 0.38, roughness: 0.96,
+      }))
+    },
+  }
+}
+
+function townPalettes(pack: ThreeThemePack, tracker: ResourceTracker) {
+  const palettes = new Map<string, TownPalette>()
+  const materials = new Map<string, THREE.MeshStandardMaterial>()
+  const getMaterial = (triple: MaterialTriple<THREE.Texture>) => {
+    const key = JSON.stringify([
+      triple.map?.id, triple.bumpMap?.id, triple.roughnessMap?.id, triple.color, triple.roughness,
+      triple.metalness, triple.bumpScale, triple.transparent, triple.opacity, triple.emissive, triple.emissiveIntensity,
+    ])
+    const current = materials.get(key)
+    if (current) return current
+    const material = surfaceMaterial(triple, tracker)
+    materials.set(key, material)
+    return material
+  }
+  const surface = (triple: MaterialTriple<THREE.Texture>) => ({ material: getMaterial(triple), repeat: triple.repeatMeters })
+  const solid = (color: string, roughness: number, metalness = 0) => getMaterial({ color, roughness, metalness })
+  return (style: WallV2['style'], tone: TownRoofTone, material: RoofMaterialKind): TownPalette => {
+    const key = `${style}/${tone}/${pack.getTownMaterials ? '' : material}`
+    const current = palettes.get(key)
+    if (current) return current
+    const styled = pack.getTownMaterials?.(THREE, style, tone)
+    const fallback = !styled && pack.getWallMaterials(THREE, style)
+    const wall = styled?.wall ?? { color: fallback ? fallback.exterior.color : '#d7c9b7', roughness: 0.86, metalness: 0 }
+    const trim = styled?.trimColor ?? (fallback ? fallback.trimColor : '#4a392f')
+    const sill = styled?.sillColor ?? '#c6b9a5'
+    const palette = {
+      wall: surface(wall),
+      roof: surface(styled?.roof ?? pack.getRoofMaterial(THREE, material)),
+      terrace: surface(styled?.terrace ?? pack.getSurfaceMaterial(THREE, 'stone-floor')),
+      get garden() {
+        const lawn = styled && pack.getTownGroundMaterial?.(THREE, 'ground-grass')
+        return lawn && getMaterial(lawn)
+      },
+      trim: solid(trim, 0.84),
+      sill: solid(sill, 0.84),
+      partition: solid('#e8e0d3', 0.94),
+      door: solid(styled?.doorColor ?? trim, 0.72),
+      glass: solid(styled?.glassColor ?? '#657884', 0.26, 0.18),
+      iron: solid(styled?.ironColor ?? '#393839', 0.68, 0.22),
+      foliage: pack.fluidStyle?.foliage.length ? solid(pack.fluidStyle.foliage[0], 0.95) : undefined,
+    }
+    palettes.set(key, palette)
+    return palette
   }
 }
 
@@ -319,7 +454,8 @@ function exteriorSign(wall: WallV2, view: WorldViewV2, dx: number, dz: number): 
 
 function addOpening(
   wall: THREE.Group, opening: OpeningV2, openingBounds: { left: number; right: number; sill: number; head: number },
-  thickness: number, palette: WallPalette, glass: THREE.Material, outward: number, marker?: THREE.Material,
+  thickness: number, palette: WallPalette, glass: THREE.Material, outward: number,
+  marker?: THREE.Material, town?: TownPalette, wallLength?: number,
 ): void {
   const { left, right, sill, head } = openingBounds
   const width = right - left
@@ -332,20 +468,28 @@ function addOpening(
 
   const trim = Math.min(0.073, width * 0.14, height * 0.14)
   const frameDepth = thickness + 0.038
-  addBox(openingGroup, 'left-jamb', [trim, height, frameDepth], [left + trim / 2, sill + height / 2, 0], palette.trim)
-  addBox(openingGroup, 'right-jamb', [trim, height, frameDepth], [right - trim / 2, sill + height / 2, 0], palette.trim)
-  addBox(openingGroup, 'header-trim', [width, trim, frameDepth], [center, head - trim / 2, 0], palette.trim)
+  const frame = town?.trim ?? palette.trim
+  addBox(openingGroup, 'left-jamb', [trim, height, frameDepth], [left + trim / 2, sill + height / 2, 0], frame)
+  addBox(openingGroup, 'right-jamb', [trim, height, frameDepth], [right - trim / 2, sill + height / 2, 0], frame)
+  addBox(openingGroup, 'header-trim', [width, trim, frameDepth], [center, head - trim / 2, 0], frame)
   const clearWidth = width - 2 * trim
   const clearHeight = height - trim
+  const margin = Math.max(0, Math.min(0.09, left, (wallLength ?? right) - right))
+  if (town && outward) {
+    const lintel = Math.min(0.11, trim * 1.6)
+    addBox(openingGroup, 'town-opening-lintel', [width + 2 * margin, lintel, 0.087],
+      [center, head + lintel / 2, outward * (thickness / 2 + 0.036)], town.sill)
+  }
 
   if (opening.kind === 'window') {
-    addBox(openingGroup, 'window-sill-ledge', [width + trim, trim, thickness + 0.105], [center, sill + trim / 2, 0], palette.trim)
+    addBox(openingGroup, 'window-sill-ledge', [width + (town ? 2 * margin : trim), trim, thickness + 0.105],
+      [center, sill + trim / 2, 0], town?.sill ?? palette.trim)
     const pane = addBox(openingGroup, 'window-pane', [clearWidth, clearHeight - trim, 0.024],
-      [center, sill + height / 2, 0], glass)
+      [center, sill + height / 2, 0], town?.glass ?? glass)
     pane.castShadow = false
     const mullion = Math.min(0.028, trim / 2)
-    addBox(openingGroup, 'window-mullion', [mullion, clearHeight - trim, 0.045], [center, sill + height / 2, 0], palette.trim)
-    addBox(openingGroup, 'window-mullion', [clearWidth, mullion, 0.045], [center, sill + height / 2, 0], palette.trim)
+    addBox(openingGroup, 'window-mullion', [mullion, clearHeight - trim, 0.045], [center, sill + height / 2, 0], frame)
+    addBox(openingGroup, 'window-mullion', [clearWidth, mullion, 0.045], [center, sill + height / 2, 0], frame)
     return
   }
 
@@ -357,16 +501,17 @@ function addOpening(
   openingGroup.add(leaf)
   const doorDepth = Math.min(0.085, thickness * 0.62)
   addBox(leaf, 'wood-door', [clearWidth - trim * 0.12, clearHeight - trim * 0.24, doorDepth],
-    [clearWidth / 2, clearHeight / 2, 0], palette.trim)
-  const panel = palette.interior
+    [clearWidth / 2, clearHeight / 2, 0], town?.door ?? palette.trim)
+  const panel = town?.door ?? palette.interior
   addBox(leaf, 'inset-door-panel', [clearWidth * 0.77, clearHeight * 0.82, doorDepth + 0.009],
     [clearWidth / 2, clearHeight / 2, 0], panel)
   const hardwareFace = outward || 1
   const edge = hardwareFace * (doorDepth / 2 + 0.011)
+  const iron = town?.iron ?? palette.iron
   for (const y of [clearHeight * 0.24, clearHeight * 0.77]) {
-    addBox(leaf, 'iron-strap-hinge', [clearWidth * 0.48, trim * 0.66, 0.019], [clearWidth * 0.25, y, edge], palette.iron)
+    addBox(leaf, 'iron-strap-hinge', [clearWidth * (town ? 0.26 : 0.48), trim * 0.66, 0.019], [clearWidth * 0.25, y, edge], iron)
   }
-  const handle = addMesh(leaf, 'iron-ring-handle', new THREE.TorusGeometry(trim * 0.52, trim * 0.12, 6, 14), palette.iron)
+  const handle = addMesh(leaf, 'iron-ring-handle', new THREE.TorusGeometry(trim * 0.52, trim * 0.12, 6, 14), iron)
   handle.position.set(clearWidth * 0.82, clearHeight * 0.47, edge + hardwareFace * 0.015)
   if (marker && opening.secret) {
     const bar = addBox(openingGroup, 'gm-secret-door-marker', [width * 0.76, 0.018, frameDepth + 0.016],
@@ -376,14 +521,127 @@ function addOpening(
   }
 }
 
+// Coefficients of the end face in the wall's local X/Z axes, per metre of half-thickness.
+interface WallCuts { start: PlanPoint; end: PlanPoint; corners?: FacadeCorner[] }
+const squareCuts: WallCuts = { start: [0, 1], end: [0, 1] }
+
+function wallJointCuts(walls: WallV2[], audience: WorldViewV2['audience'], facades: ReadonlyMap<string, WallFacade>): Map<WallV2, WallCuts> {
+  interface End { wall: WallV2; end: WallEnd; dx: number; dz: number; clearance: number }
+  const ends = new Map<string, End[]>(), cuts = new Map<WallV2, WallCuts>()
+  for (const wall of walls) {
+    const dx = wall.endMm.x - wall.startMm.x, dz = wall.endMm.y - wall.startMm.y, length = Math.hypot(dx, dz)
+    if (length <= 1 || wall.thicknessMm <= 0 || wall.heightMm <= 0) continue
+    for (const end of ['start', 'end'] as const) {
+      const point = end === 'start' ? wall.startMm : wall.endMm, sign = end === 'start' ? 1 : -1
+      const key = `${wall.floorId}/${point.x}/${point.y}/${wall.elevationMm}`
+      const neighbors = ends.get(key) ?? []
+      // A miter must stop before any opening and leave room for the joint at the other end.
+      let clearance = length / 2
+      for (const opening of wall.openings) {
+        if (audience === 'player' && opening.secret && !opening.revealed) continue
+        const center = end === 'start' ? opening.centerOffsetMm : length - opening.centerOffsetMm
+        clearance = Math.min(clearance, center - opening.widthMm / 2)
+      }
+      neighbors.push({ wall, end, dx: sign * dx / length, dz: sign * dz / length, clearance })
+      ends.set(key, neighbors)
+    }
+  }
+  for (const neighbors of ends.values()) {
+    if (neighbors.length !== 2) continue
+    const [a, b] = neighbors
+    if (a.wall.thicknessMm !== b.wall.thicknessMm) continue
+    const cross = a.dx * b.dz - a.dz * b.dx, dot = a.dx * b.dx + a.dz * b.dz
+    if (Math.abs(cross) < 1e-8) continue
+    const shear = (1 + dot) / cross, half = a.wall.thicknessMm / 2
+    const clearance = Math.min(a.clearance, b.clearance)
+    if (clearance <= 0) continue
+    const scale = Math.min(1, 2 / Math.hypot(shear, 1), clearance / (half * Math.abs(shear)))
+    const buildingId = a.wall.buildingId
+    const wrap = scale === 1 && clearance >= facadeCornerClearance * 1000
+      && buildingId !== undefined && buildingId === b.wall.buildingId && facades.get(buildingId)?.corner
+      && a.wall.heightMm === b.wall.heightMm && a.wall.roomIds.length === 1 && b.wall.roomIds.length === 1
+    for (const [node, sign] of [[a, 1], [b, -1]] as const) {
+      const cut = cuts.get(node.wall) ?? { ...squareCuts }
+      const along = sign * shear * scale
+      cut[node.end] = [along, scale]
+      if (wrap) (cut.corners ??= []).push({ end: node.end, along, alternate: sign < 0 })
+      cuts.set(node.wall, cut)
+    }
+  }
+  return cuts
+}
+
+type WallOpeningBounds = { opening: OpeningV2; left: number; right: number; sill: number; head: number }
+
+function townWallGeometry(
+  length: number, height: number, thickness: number, cuts: WallCuts, openings: WallOpeningBounds[], repeat: Tiling,
+): THREE.BufferGeometry {
+  const rectangle = (left: number, bottom: number, right: number, top: number): PlanPolygon =>
+    [[[left, bottom], [right, bottom], [right, top], [left, top]]]
+  const base = rectangle(0, 0, length, height)
+  const cutouts = openings.map(({ left, sill, right, head }) => rectangle(left, sill, right, head))
+  const polygons = cutouts.length ? clipping.difference(base, ...cutouts) : [base]
+  const positions: number[] = [], uv: number[] = [], side: number[] = [], caps: number[] = []
+  const push = ([x, y]: PlanPoint, side: number, u: number, v: number) => {
+    const z = side * thickness / 2
+    const cut = Math.abs(x) < 1e-8 ? cuts.start : Math.abs(x - length) < 1e-8 ? cuts.end : undefined
+    const i = positions.length / 3
+    positions.push(x + (cut ? z * cut[0] : 0), y, (cut?.[1] ?? 1) * z)
+    uv.push(u / repeat[0], v / repeat[1])
+    return i
+  }
+  for (const [outline, ...holes] of polygons) {
+    const outer = openRing(outline)
+    const rings = [ringArea(outer) > 0 ? outer : outer.reverse(), ...holes.map(hole => {
+      const ring = openRing(hole)
+      return ringArea(ring) < 0 ? ring : ring.reverse()
+    })]
+    const { points, indices } = triangulate(rings)
+    if (!indices.length) continue
+    for (const sign of [-1, 1]) {
+      const start = positions.length / 3
+      for (const point of points) push(point, sign, ...point)
+      for (let i = 0; i < indices.length; i += 3) {
+        const a = indices[i], b = indices[i + 1], c = indices[i + 2]
+        const [ax, ay] = points[a], [bx, by] = points[b], [cx, cy] = points[c]
+        const normal = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if (normal * sign > 0) side.push(start + a, start + b, start + c)
+        else side.push(start + a, start + c, start + b)
+      }
+    }
+    for (const ring of rings) for (const [i, a] of ring.entries()) {
+      const b = ring[(i + 1) % ring.length]
+      const distance = Math.hypot(b[0] - a[0], b[1] - a[1])
+      if (distance <= 0.000001) continue
+      const first = push(a, 1, 0, thickness)
+      push(a, -1, 0, 0)
+      push(b, 1, distance, thickness)
+      push(b, -1, distance, 0)
+      caps.push(first, first + 1, first + 2, first + 2, first + 1, first + 3)
+    }
+  }
+  const geometry = meshGeometry(positions, uv, [...side, ...caps])
+  const total = geometry.index!.count
+  let sideCount = side.length
+  if (total !== side.length + caps.length) {
+    const visibleFaces = meshGeometry(positions, uv, side)
+    sideCount = visibleFaces.index!.count
+    visibleFaces.dispose()
+  }
+  if (sideCount) geometry.addGroup(0, sideCount, 0)
+  if (total > sideCount) geometry.addGroup(sideCount, total - sideCount, 1)
+  return geometry
+}
+
 function buildWall(
-  wall: WallV2, view: WorldViewV2, palette: WallPalette, glass: THREE.Material, marker?: THREE.Material,
+  wall: WallV2, view: WorldViewV2, cuts: WallCuts, palette: WallPalette, glass: THREE.Material, marker?: THREE.Material,
+  facade?: WallFacade, town?: TownPalette,
 ): { group: THREE.Group; center: THREE.Vector2; height: number; normal?: THREE.Vector2 } | undefined {
   const [dx, dz] = [(wall.endMm.x - wall.startMm.x) / 1000, (wall.endMm.y - wall.startMm.y) / 1000]
   const length = Math.hypot(dx, dz)
   const height = wall.heightMm / 1000
   const thickness = wall.thicknessMm / 1000
-  if (length <= 0 || height <= 0 || thickness <= 0) return undefined
+  if (!(length > 0.001 && height > 0 && thickness > 0)) return undefined
 
   const group = new THREE.Group()
   group.name = 'wall'
@@ -404,8 +662,22 @@ function buildWall(
     mesh.userData.wallPart = name
     const position = mesh.geometry.getAttribute('position')
     const uv = mesh.geometry.getAttribute('uv')
-    for (const { materialIndex, start: first, count } of mesh.geometry.groups) {
+    if ((start === 0 && cuts.start !== squareCuts.start) || (end === length && cuts.end !== squareCuts.end)) {
+      for (let i = 0; i < position.count; i++) {
+        const localX = position.getX(i), localZ = position.getZ(i)
+        const cut = localX < 0 && start === 0 ? cuts.start : localX > 0 && end === length ? cuts.end : undefined
+        if (cut) position.setXYZ(i, localX + localZ * cut[0], position.getY(i), localZ * cut[1])
+      }
+      mesh.geometry.computeVertexNormals()
+    }
+    const faces = mesh.geometry.groups
+    mesh.geometry.clearGroups()
+    for (const { materialIndex, start: first, count } of faces) {
       const face = materialIndex ?? 0
+      const previous = mesh.geometry.groups.at(-1)
+      // Keep each face's UV projection, but submit adjacent faces of the same material together.
+      if (previous && materials[previous.materialIndex ?? 0] === materials[face]) previous.count += count
+      else mesh.geometry.addGroup(first, count, face)
       const repeat = face >= 4 ? palette.repeat[materials[face] === palette.exterior ? 0 : 1] : palette.repeat[2]
       for (let i = first; i < first + count; i++) {
         const vertex = mesh.geometry.index!.getX(i)
@@ -425,21 +697,43 @@ function buildWall(
     const right = clamp((opening.centerOffsetMm + opening.widthMm / 2) / 1000, 0, length)
     const sill = clamp(opening.sillMm / 1000, 0, height)
     const head = clamp((opening.sillMm + opening.heightMm) / 1000, 0, height)
-    return right > left && head > sill ? [{ opening, left, right, sill, head }] : []
+    return right - left >= 0.001 && head - sill >= 0.001 ? [{ opening, left, right, sill, head }] : []
   })
-  // Each strip removes the union of the opening intervals across its width.
-  const edges = [...new Set([0, length, ...openings.flatMap(({ left, right }) => [left, right])])].sort((a, b) => a - b)
-  for (let i = 1; i < edges.length; i++) {
-    const [left, right] = [edges[i - 1], edges[i]]
-    const openingsInStrip = openings.filter(opening => opening.left < right && opening.right > left).sort((a, b) => a.sill - b.sill)
-    let bottom = 0
-    for (const { sill, head } of openingsInStrip) {
-      addSolid(bottom === 0 ? 'wall-sill' : 'wall-between-openings', left, right, bottom, sill)
-      bottom = Math.max(bottom, head)
+  if (town) {
+    const geometry = townWallGeometry(length, height, thickness, cuts, openings, town.wall.repeat ?? [1, 1])
+    if (geometry.index?.count) {
+      const wall = addMesh(group, 'wall-solid', geometry, outward ? [town.wall.material, town.sill] : [town.partition, town.partition])
+      wall.userData.wallPart = 'wall-solid'
+    } else geometry.dispose()
+  } else {
+    // Each strip removes the union of the opening intervals across its width.
+    const edges = [...new Set([0, length, ...openings.flatMap(({ left, right }) => [left, right])])].sort((a, b) => a - b)
+    for (let i = 1; i < edges.length; i++) {
+      const [left, right] = [edges[i - 1], edges[i]]
+      const openingsInStrip = openings.filter(opening => opening.left < right && opening.right > left).sort((a, b) => a.sill - b.sill)
+      let bottom = 0
+      for (const { sill, head } of openingsInStrip) {
+        addSolid(bottom === 0 ? 'wall-sill' : 'wall-between-openings', left, right, bottom, sill)
+        bottom = Math.max(bottom, head)
+      }
+      addSolid(openingsInStrip.length ? 'wall-lintel' : 'wall-solid', left, right, bottom, height)
     }
-    addSolid(openingsInStrip.length ? 'wall-lintel' : 'wall-solid', left, right, bottom, height)
   }
-  for (const cut of openings) addOpening(group, cut.opening, cut, thickness, palette, glass, outward, marker)
+  for (const cut of openings) addOpening(group, cut.opening, cut, thickness, palette, glass, outward, marker, town, length)
+  if (town && outward) {
+    const stops = [0, length, ...openings.filter(opening => opening.sill < 0.21).flatMap(({ left, right }) => [left - 0.02, right + 0.02])]
+      .map(stop => clamp(stop, 0, length)).sort((a, b) => a - b)
+    for (let i = 1; i < stops.length; i++) {
+      const [start, end] = [stops[i - 1], stops[i]]
+      if (end - start <= 0.08 || openings.some(opening => opening.sill < 0.21 && opening.left - 0.019 < end && opening.right + 0.019 > start)) continue
+      const margin = Math.min(0.027, (end - start) / 8)
+      const plinth = addBox(group, 'wall-town-plinth', [end - start - margin * 2, 0.185, 0.07],
+        [(start + end) / 2, 0.0925, outward * (thickness / 2 + 0.028)], town.sill)
+      plinth.userData.ignorePlacement = true
+    }
+  } else if (facade && outward && wall.roomIds.length === 1) {
+    addWallFacadeDetails(group, { wall, length, height, thickness, outward, openings, corners: cuts.corners ?? [] }, facade)
+  }
   group.traverse(node => {
     if (node instanceof THREE.Mesh) {
       node.userData.wallId = wall.id
@@ -449,9 +743,9 @@ function buildWall(
   return { group, height, normal, center: new THREE.Vector2(group.position.x + dx / 2, group.position.z + dz / 2) }
 }
 
-function addWallFoundation(parent: THREE.Group, wall: WallV2, outward: THREE.Vector2, terrain: TerrainProviderV2,
+function addWallFoundation(parent: THREE.Group, wall: WallV2, cuts: WallCuts, outward: THREE.Vector2, terrain: TerrainProviderV2,
   sampleStep: number, stone: THREE.Material, repeat: Tiling | undefined, tracker: ResourceTracker): void {
-  const [a, b] = planRing([wall.startMm, wall.endMm])
+  const a = planPoint(wall.startMm), b = planPoint(wall.endMm)
   const half = wall.thicknessMm / 2000
   const base = wall.elevationMm / 1000
   const length = Math.hypot(b[0] - a[0], b[1] - a[1])
@@ -463,53 +757,125 @@ function addWallFoundation(parent: THREE.Group, wall: WallV2, outward: THREE.Vec
     const x = THREE.MathUtils.lerp(a[0], b[0], i / steps), z = THREE.MathUtils.lerp(a[1], b[1], i / steps)
     for (const offset of offsets) lowest = Math.min(lowest, terrain.getGroundHeightAt(x + outward.x * offset, z + outward.y * offset))
   }
-  if (lowest >= base - 0.001) return
+  const dx = (b[0] - a[0]) / length, dz = (b[1] - a[1]) / length
   const corners: PlanRing = [a, b, b, a].map(([x, z], i) => {
-    const offset = i < 2 ? -half : half
-    return [x + outward.x * offset, z + outward.y * offset]
+    const [along, across] = i === 0 || i === 3 ? cuts.start : cuts.end
+    const side = i < 2 ? half : -half
+    return [x + side * (dx * along - dz * across), z + side * (dz * along + dx * across)]
   })
+  for (const p of corners) lowest = Math.min(lowest, terrain.getGroundHeightAt(...p))
+  if (lowest >= base - 0.001) return
   if (ringArea(corners) < 0) corners.reverse()
   // Keep the footing anchored when cutaway mode shortens the wall above it.
   const skirt = addMesh(parent, 'wall-foundation-skirt', tracker.trackGeometry(ringStrip(corners, corners, lowest - 0.04, base, repeat)), stone)
   skirt.userData.wallId = wall.id
 }
 
+function roofPolygons(polygons: clipping.MultiPolygon): PlanPolygon[] {
+  return polygons.flatMap(([outer, ...holes]) => {
+    const boundary = polygonRing(outer)
+    return boundary.length ? [[boundary, ...holes.map(h => polygonRing(h)).filter(h => h.length)]] : []
+  })
+}
+
+function boundaryBands(footprint: PlanPolygon[], distance: number): clipping.MultiPolygon {
+  // With CCW exteriors and CW holes, a positive distance sweeps outwards. Each edge and joint
+  // contributes locally, including where an offset would cross another arm of a concave polygon.
+  const bands: clipping.MultiPolygon = []
+  for (const polygon of footprint) for (const ring of polygon) {
+    const normals = edgeNormals(ring)
+    for (let i = 0; i < ring.length; i++) {
+      const a = ring[i], b = ring[(i + 1) % ring.length]
+      const before = normals[(i + ring.length - 1) % ring.length], after = normals[i]
+      const start: PlanPoint = [a[0] + after[0] * distance, a[1] + after[1] * distance]
+      bands.push([[a, start, [b[0] + after[0] * distance, b[1] + after[1] * distance], b]])
+      if ((before[0] * after[1] - before[1] * after[0]) * distance > 0) {
+        bands.push([[a, [a[0] + before[0] * distance, a[1] + before[1] * distance], miterPoint(a, before, after, distance), start]])
+      }
+    }
+  }
+  return bands
+}
+
+function sweepFootprint(footprint: PlanPolygon[], distance: number, operation: 'union' | 'intersection'): PlanPolygon[] {
+  // Put both operands on the same micrometre lattice. Nearly coincident floating-point edges
+  // in a sampled shoreline can otherwise leave the polygon sweep with an unclosed contour.
+  const microns = 1e6
+  const fixed = footprint.map(p => p.map(r => r.map(([x, z]): PlanPoint => [Math.round(x * microns), Math.round(z * microns)])))
+  const bands = boundaryBands(fixed, distance * microns)
+  for (const polygon of bands) for (const ring of polygon) for (const p of ring) {
+    p[0] = Math.round(p[0])
+    p[1] = Math.round(p[1])
+  }
+  return clipping[operation](fixed, bands).map(p => p.map(r => r.map(([x, z]): PlanPoint => [x / microns, z / microns])))
+}
+
 function expandFootprint(footprint: PlanPolygon[], distance: number): PlanPolygon[] {
-  if (!footprint.length || distance <= 0) return footprint
-  const expanded = footprint.map(([outer, ...holes]) => [offsetRing(outer, distance), ...holes.flatMap(hole => {
-    const inset = offsetRing(hole, -distance)
-    const survives = inset.every(([x, z]) => pointInRing(x, z, hole)) && Math.abs(ringArea(inset)) < Math.abs(ringArea(hole))
-    // Once an inset passes the opposite edge, a ring can reappear with its original winding.
-    const noInvertedEdges = inset.every(([x, z], i) => {
-      const j = (i + 1) % inset.length
-      return (inset[j][0] - x) * (hole[j][0] - hole[i][0]) + (inset[j][1] - z) * (hole[j][1] - hole[i][1]) > 0
-    })
-    return survives && noInvertedEdges ? [inset] : []
-  })])
-  return clipping.union(footprint, expanded).map(polygon => polygon.map(openRing))
+  return footprint.length && distance > 0 ? roofPolygons(sweepFootprint(footprint, distance, 'union')) : footprint
+}
+
+export function interiorBand(ring: PlanRing, width: number): PlanPolygon[] {
+  const outline = polygonRing(ring)
+  if (!outline.length) return []
+  if (ringArea(outline) < 0) outline.reverse()
+  return sweepFootprint([[outline]], -width, 'intersection')
 }
 
 function inPolygon(x: number, z: number, [outer, ...holes]: PlanPolygon): boolean {
   return pointInRing(x, z, outer) && !holes.some(ring => pointInRing(x, z, ring))
 }
 
-function roofProfile(polygon: PlanPolygon, roof: BuildingV2['roof'], base: number) {
-  const outer = polygon[0]
+interface RoofFrame {
+  frontageAxis: 'x' | 'y'
+  toLocal(x: number, z: number): PlanPoint
+  toWorld(x: number, z: number): PlanPoint
+}
+
+function roofFrame(building: BuildingV2 | undefined, rooms: RoomV2[], frontage = false): RoofFrame | undefined {
+  // Generated detached houses start their room ring at the frontage. Uploaded and freeform
+  // footprints keep the world-axis roof directions they already use.
+  if ((!building?.facade && !frontage) || rooms.length !== 1 || rooms[0].polygonMm.length !== 4) return
+  const [a, b, c, d] = rooms[0].polygonMm
+  const dx = b.x - a.x, dz = b.y - a.y
+  const length = Math.hypot(dx, dz)
+  if (length < 1 || Math.hypot(c.x - b.x - d.x + a.x, c.y - b.y - d.y + a.y) > 3) return
+  const cos = dx / length, sin = dz / length
+  if (Math.abs((d.x - a.x) * cos + (d.y - a.y) * sin) > 3) return
+  const frontageAxis = Math.abs(dx) > Math.abs(dz) || (Math.abs(dx) === Math.abs(dz) && dx * dz > 0) ? 'x' : 'y'
+  const x0 = a.x / 1000, z0 = a.y / 1000
+  return {
+    frontageAxis,
+    toLocal: (x, z) => [(x - x0) * cos + (z - z0) * sin, -(x - x0) * sin + (z - z0) * cos],
+    toWorld: (x, z) => [x0 + x * cos - z * sin, z0 + x * sin + z * cos],
+  }
+}
+
+function roofProfile(polygon: PlanPolygon, roof: BuildingV2['roof'], base: number, frame?: RoofFrame, frontage = false) {
+  const outer = frame ? polygon[0].map(([x, z]) => frame.toLocal(x, z)) : polygon[0]
   const xs = outer.map(point => point[0])
   const zs = outer.map(point => point[1])
   const [x0, x1, z0, z1] = [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)]
-  const alongX = roof.ridgeAxis === 'x' || (roof.ridgeAxis === 'auto' && x1 - x0 >= z1 - z0)
+  const alongX = roof.ridgeAxis === 'auto' ? x1 - x0 >= z1 - z0 : roof.ridgeAxis === (frame?.frontageAxis ?? 'x')
   const [u0, u1, v0, v1] = alongX ? [x0, x1, z0, z1] : [z0, z1, x0, x1]
-  const fromUV = (u: number, v: number): PlanPoint => alongX ? [u, v] : [v, u]
+  const fromUV = (u: number, v: number): PlanPoint => {
+    const [x, z] = alongX ? [u, v] : [v, u]
+    return frame ? frame.toWorld(x, z) : [x, z]
+  }
+  const toUV = (x: number, z: number): PlanPoint => {
+    const [localX, localZ] = frame ? frame.toLocal(x, z) : [x, z]
+    return alongX ? [localX, localZ] : [localZ, localX]
+  }
   const half = (v1 - v0) / 2
   const ridge = (v0 + v1) / 2
-  const rise = THREE.MathUtils.clamp(half * Math.tan(THREE.MathUtils.degToRad(THREE.MathUtils.clamp(roof.pitchDeg, 5, 75))), 1.4, 3.4)
   const hip = roof.style === 'hip'
-  const inset = hip ? Math.min(half, (u1 - u0) / 2) : 0
+  const endRun = (u1 - u0) / 2
+  const inset = hip ? (frontage ? endRun : Math.min(half, endRun)) : 0
+  const rise = THREE.MathUtils.clamp((frontage && hip ? Math.min(half, endRun) : half)
+    * Math.tan(THREE.MathUtils.degToRad(THREE.MathUtils.clamp(roof.pitchDeg, 5, 75))), frontage ? 0.18 : 1.4, frontage ? 5.8 : 3.4)
   const [start, end] = [u0 + inset, u1 - inset]
   const planes = [(u: number, v: number) => rise * (v - v0) / half, (u: number, v: number) => rise * (v1 - v) / half]
   if (hip) planes.push((u: number) => rise * (u - u0) / inset, (u: number) => rise * (u1 - u) / inset)
-  const slopes = planes.map(plane => (x: number, z: number) => alongX ? plane(x, z) : plane(z, x))
+  const slopes = planes.map(plane => (x: number, z: number) => plane(...toUV(x, z)))
   const height = (x: number, z: number) => base + Math.min(...slopes.map(slope => slope(x, z)))
   const faces = [
     [fromUV(u0, v0), fromUV(u1, v0), fromUV(end, ridge), fromUV(start, ridge)],
@@ -517,17 +883,32 @@ function roofProfile(polygon: PlanPolygon, roof: BuildingV2['roof'], base: numbe
   ]
   if (hip) faces.push([fromUV(u0, v0), fromUV(start, ridge), fromUV(u0, v1)],
     [fromUV(u1, v0), fromUV(u1, v1), fromUV(end, ridge)])
-  return { fromUV, height, slopes, faces, alongX, ridge, start, end, peak: base + rise }
+  return { fromUV, toUV, height, slopes, faces, ridge, start, end, peak: base + rise }
+}
+
+function roofFaceClipper(polygon: PlanPolygon, frame?: RoofFrame) {
+  if (!frame) return (face: PlanRing) => roofPolygons(clipping.intersection(polygon, [face]))
+  // A rotated face and its eave can be a few rounding bits apart in world coordinates.
+  // Clip both rings on the same micrometre grid in the roof frame.
+  const microns = 1e6
+  const localRing = (ring: PlanRing): PlanRing => ring.map(([x, z]) => {
+    const [u, v] = frame.toLocal(x, z)
+    return [Math.round(u * microns), Math.round(v * microns)]
+  })
+  const local = polygon.map(localRing)
+  return (face: PlanRing) => roofPolygons(clipping.intersection(local, [localRing(face)]).map(clip =>
+    clip.map(ring => ring.map(([x, z]) => frame.toWorld(x / microns, z / microns)))))
 }
 
 function splitRoofEdges(ring: PlanRing, slopes: ((x: number, z: number) => number)[]): PlanRing {
-  return ring.flatMap((point, i) => {
+  return openRing(ring.flatMap((point, i) => {
     const end = ring[(i + 1) % ring.length]
     const cuts = new Set([0])
     for (let a = 0; a < slopes.length; a++) {
       for (let b = a + 1; b < slopes.length; b++) {
         const from = slopes[a](...point) - slopes[b](...point)
         const to = slopes[a](...end) - slopes[b](...end)
+        if (from === to) continue
         const t = from / (from - to)
         if (t > 0.000001 && t < 0.999999) cuts.add(t)
       }
@@ -535,11 +916,11 @@ function splitRoofEdges(ring: PlanRing, slopes: ((x: number, z: number) => numbe
     return [...cuts].sort((a, b) => a - b).map((t): PlanPoint => [
       THREE.MathUtils.lerp(point[0], end[0], t), THREE.MathUtils.lerp(point[1], end[1], t),
     ])
-  })
+  }))
 }
 
 function addRidge(group: THREE.Group, polygon: PlanPolygon, profile: ReturnType<typeof roofProfile>, material: THREE.Material): void {
-  const { fromUV, alongX, ridge, start, end, peak } = profile
+  const { fromUV, toUV, ridge, start, end, peak } = profile
   if (end - start < 0.001) {
     const [x, z] = fromUV(start, ridge)
     if (inPolygon(x, z, polygon)) addBox(group, 'roof-ridge-cap', [0.18, 0.10, 0.18], [x, peak, z], material)
@@ -548,12 +929,11 @@ function addRidge(group: THREE.Group, polygon: PlanPolygon, profile: ReturnType<
   const cuts = new Set([start, end])
   for (const ring of polygon) {
     for (let i = 0; i < ring.length; i++) {
-      const next = ring[(i + 1) % ring.length]
-      const cross = alongX ? 1 : 0
-      const along = alongX ? 0 : 1
-      const t = (ridge - ring[i][cross]) / (next[cross] - ring[i][cross])
+      const [u, v] = toUV(...ring[i])
+      const [nextU, nextV] = toUV(...ring[(i + 1) % ring.length])
+      const t = (ridge - v) / (nextV - v)
       if (t >= 0 && t <= 1) {
-        const intersection = THREE.MathUtils.lerp(ring[i][along], next[along], t)
+        const intersection = THREE.MathUtils.lerp(u, nextU, t)
         if (intersection > start && intersection < end) cuts.add(intersection)
       }
     }
@@ -561,6 +941,7 @@ function addRidge(group: THREE.Group, polygon: PlanPolygon, profile: ReturnType<
   const edges = [...cuts].sort((a, b) => a - b)
   for (let i = 1; i < edges.length; i++) {
     const [a, b] = [edges[i - 1], edges[i]]
+    if (b - a < 0.001) continue
     if (!inPolygon(...fromUV((a + b) / 2, ridge), polygon)) continue
     const [[ax, az], [bx, bz]] = [fromUV(a, ridge), fromUV(b, ridge)]
     addBeam(group, 'roof-ridge-cap', new THREE.Vector3(ax, peak + 0.012, az), new THREE.Vector3(bx, peak + 0.012, bz), 0.115, 0.19, material)
@@ -569,7 +950,7 @@ function addRidge(group: THREE.Group, polygon: PlanPolygon, profile: ReturnType<
 
 function addChimney(
   group: THREE.Group, footprint: PlanPolygon[], building: BuildingV2, roofHeight: Height,
-  pack: ThreeThemePack, tracker: ResourceTracker,
+  materials: RoofPalette,
 ): void {
   let site: PlanPoint | undefined
   const specified = building.roof.chimneyPositionMm
@@ -594,72 +975,79 @@ function addChimney(
   if (!site) return
   const [x, z] = site
   const y = heightAt(roofHeight, x, z)
-  const stone = surfaceMaterial(pack.getRoofMaterial(THREE, 'stone'), tracker)
+  const stone = materials.tile('stone').material
   addBox(group, 'stone-chimney', [0.62, 1.44, 0.55], [x, y + 0.21, z], stone)
   addBox(group, 'chimney-coping', [0.75, 0.13, 0.68], [x, y + 0.96, z], stone)
-  const flue = tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: '#211814', emissive: '#ee7a35', emissiveIntensity: 0.38, roughness: 0.96 }))
-  addBox(group, 'chimney-flue', [0.44, 0.022, 0.37], [x, y + 1.028, z], flue)
+  addBox(group, 'chimney-flue', [0.44, 0.022, 0.37], [x, y + 1.028, z], materials.flue())
 }
 
 function addParapet(group: THREE.Group, ring: PlanRing, y: number, stone: THREE.Material): void {
+  const walls: THREE.BufferGeometry[] = [], copings: THREE.BufferGeometry[] = [], merlons: THREE.BufferGeometry[] = []
+  const lengths = ring.map(([x, z], i) => Math.hypot(ring[(i + 1) % ring.length][0] - x, ring[(i + 1) % ring.length][1] - z))
+  const spacing = Math.max(0.69, lengths.reduce((sum, length) => sum + length, 0) / 256)
   for (let i = 0; i < ring.length; i++) {
-    const [a, b] = [ring[i], ring[(i + 1) % ring.length]]
-    const start = new THREE.Vector3(a[0], y + 0.125, a[1])
-    const end = new THREE.Vector3(b[0], y + 0.125, b[1])
-    const length = start.distanceTo(end)
+    const [a, b] = [ring[i], ring[(i + 1) % ring.length]], length = lengths[i]
     if (length < 0.02) continue
-    addBeam(group, 'parapet-wall', start, end, 0.25, 0.22, stone)
-    addBeam(group, 'parapet-coping', start.clone().add(new THREE.Vector3(0, 0.115, 0)),
-      end.clone().add(new THREE.Vector3(0, 0.115, 0)), 0.062, 0.28, stone)
-    const count = Math.max(1, Math.round(length / 0.69))
-    for (let j = 0; j < count; j++) {
-      const position = start.clone().lerp(end, (j + 0.5) / count)
-      position.y = y + 0.36
-      const block = addBox(group, 'parapet-merlon', [length / count * 0.53, 0.25, 0.22], position.toArray(), stone)
-      block.rotation.y = -Math.atan2(b[1] - a[1], b[0] - a[0])
-    }
+    const angle = -Math.atan2(b[1] - a[1], b[0] - a[0])
+    const box = (width: number, height: number, depth: number, along: number, lift: number) =>
+      new THREE.BoxGeometry(width, height, depth).rotateY(angle).translate(
+        THREE.MathUtils.lerp(a[0], b[0], along), y + lift, THREE.MathUtils.lerp(a[1], b[1], along))
+    walls.push(box(length, 0.25, 0.22, 0.5, 0.125))
+    copings.push(box(length, 0.062, 0.28, 0.5, 0.24))
+    const count = Math.max(1, Math.round(length / spacing))
+    for (let j = 0; j < count; j++) merlons.push(box(length / count * 0.53, 0.25, 0.22, (j + 0.5) / count, 0.36))
+  }
+  // Plain indexed meshes also keep the trims available to material overrides and static GLB exports.
+  for (const [name, boxes] of [['parapet-wall', walls], ['parapet-coping', copings], ['parapet-merlon', merlons]] as const) {
+    if (boxes.length) addMesh(group, name, mergeGeometries(boxes), stone)
   }
 }
 
 function buildRoof(
-  building: BuildingV2, view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, palette: WallPalette,
+  building: BuildingV2, view: WorldViewV2, materials: RoofPalette, palette: WallPalette,
+  decks: RoofDeck[], onlyRooms?: RoomV2[], excluded?: PlanPolygon[],
 ): THREE.Group {
   const group = new THREE.Group()
   group.name = 'roof'
   group.userData.roofGroup = true
   group.userData.buildingId = building.id
-  const rooms = view.rooms.filter(room => building.roomIds.includes(room.id) || room.buildingId === building.id)
-  const rings = rooms.map(room => planRing(room.polygonMm)).filter(ring => ring.length >= 3)
+  const rooms = onlyRooms ?? view.rooms.filter(room => building.roomIds.includes(room.id) || room.buildingId === building.id)
+  const rings = rooms.map(room => footprintRing(room.polygonMm)).filter(ring => ring.length >= 3)
   const { roof } = building
   if (roof.style === 'none' || !rings.length) return group
 
-  const footprint = clipping.union([rings[0]], ...rings.slice(1).map(ring => [ring])).map(polygon => polygon.map(openRing))
-  const roofs = expandFootprint(footprint, Math.max(0, roof.overhangMm / 1000))
+  const footprint = roofPolygons(clipping.union([rings[0]], ...rings.slice(1).map(ring => [ring])))
+  const expanded = expandFootprint(footprint, Math.max(0, roof.overhangMm / 1000))
+  const roofs = excluded?.length ? roofPolygons(clipping.difference(expanded, ...excluded)) : expanded
+  const frame = roofFrame(building, rooms)
   const roomIds = new Set(rooms.map(room => room.id))
-  const walls = view.walls.filter(wall => wall.buildingId === building.id || wall.roomIds.some(id => roomIds.has(id)))
+  const walls = view.walls.filter(wall => (!onlyRooms && wall.buildingId === building.id) || wall.roomIds.some(id => roomIds.has(id)))
   const base = walls.length ? Math.max(...walls.map(wall => (wall.elevationMm + wall.heightMm) / 1000))
     : Math.max(...rooms.map(room => room.elevationMm / 1000)) + 2.65
-  const tile = pack.getRoofMaterial(THREE, roof.material)
-  const material = surfaceMaterial(tile, tracker)
+  const { material, repeat } = materials.tile(roof.material)
+  function addDeck(name: string, rings: PlanPolygon, height: Height): void {
+    const geometry = surfaceGeometry(rings, height, repeat)
+    addMesh(group, name, geometry, material)
+    if (geometry.index?.count) decks.push({ positions: geometry.getAttribute('position').array, indices: geometry.index.array })
+  }
 
   for (const polygon of roofs) {
     if (roof.style === 'flat') {
-      addMesh(group, 'flat-roof-deck', surfaceGeometry(polygon, base + 0.24, tile.repeatMeters), material)
-      addMesh(group, 'roof-underside', surfaceGeometry(polygon, base, tile.repeatMeters, false), material)
+      addDeck('flat-roof-deck', polygon, base + 0.24)
+      addMesh(group, 'roof-underside', surfaceGeometry(polygon, base, repeat, false), material)
       for (const ring of polygon) {
-        addMesh(group, 'flat-roof-slab-edge', ringStrip(ring, ring, base, base + 0.24, tile.repeatMeters), material)
+        addMesh(group, 'flat-roof-slab-edge', ringStrip(ring, ring, base, base + 0.24, repeat), material)
         addParapet(group, ring, base + 0.24, material)
       }
       continue
     }
-    const profile = roofProfile(polygon, roof, base + 0.18)
+    const profile = roofProfile(polygon, roof, base + 0.18, frame)
+    const clipFace = roofFaceClipper(polygon, frame)
     const underside = (x: number, z: number) => profile.height(x, z) - 0.16
     for (const face of profile.faces) {
-      const pieces = clipping.intersection(polygon, [face])
-      for (const piece of pieces) {
-        const rings = piece.map(openRing)
-        addMesh(group, 'pitched-roof-deck', surfaceGeometry(rings, profile.height, tile.repeatMeters), material)
-        addMesh(group, 'roof-underside', surfaceGeometry(rings, underside, tile.repeatMeters, false), material)
+      for (const rings of clipFace(face)) {
+        addDeck('pitched-roof-deck', rings, profile.height)
+        addMesh(group, 'roof-underside', surfaceGeometry(rings, underside, repeat, false), material)
       }
     }
     for (const outline of polygon) {
@@ -684,10 +1072,126 @@ function buildRoof(
     addRidge(group, polygon, profile, palette.trim)
   }
   if (roof.hasChimney && roof.style !== 'flat') {
-    const profiles = roofs.map(polygon => ({ polygon, profile: roofProfile(polygon, roof, base + 0.18) }))
-    addChimney(group, footprint, building, (x, z) => profiles.find(({ polygon }) => inPolygon(x, z, polygon))?.profile.height(x, z) ?? base,
-      pack, tracker)
+    const profiles = roofs.map(polygon => ({ polygon, profile: roofProfile(polygon, roof, base + 0.18, frame) }))
+    addChimney(group, footprint, building, (x, z) => profiles.find(({ polygon }) => inPolygon(x, z, polygon))?.profile.height(x, z) ?? base, materials)
   }
+  return group
+}
+
+function townRoofShape(plan: TownRoomPlan) {
+  const { roof } = plan.frontage
+  const outline = townOutline(plan, roof.overhangMm / 1000)
+  const polygon = [ringArea(outline) > 0 ? outline : outline.toReversed()]
+  const frame = roofFrame(undefined, [plan.room], true)
+  const profile = roof.style === 'gable' || roof.style === 'hip' ? roofProfile(polygon, roof, plan.top + 0.16, frame, true) : undefined
+  return { plan, outline, polygon, frame, profile }
+}
+
+type TownRoofShape = ReturnType<typeof townRoofShape>
+
+/** A narrow raised edge separates tiles on the gable end from roofs visible behind it.
+ * Inset the entire trim into its own deck so it never crosses a party wall. */
+function gableEdgeTrim(eave: PlanRing, profile: ReturnType<typeof roofProfile>) {
+  const positions: number[] = [], uvs: number[] = [], indices: number[] = []
+  const width = Math.min(0.065, (profile.end - profile.start) * 0.1)
+  for (const [i, a] of eave.entries()) {
+    const b = eave[(i + 1) % eave.length]
+    const [u, v] = profile.toUV(...a), [s, t] = profile.toUV(...b)
+    if (Math.abs(v - t) < 0.01 || Math.abs(u - s) > 0.006) continue
+    const inset = u < (profile.start + profile.end) / 2 ? width : -width
+    const offset = positions.length / 3
+    for (const [x, z] of [a, b, profile.fromUV(s + inset, t), profile.fromUV(u + inset, v)]) {
+      positions.push(x, profile.height(x, z) + 0.023, z)
+      uvs.push(x, z)
+    }
+    indices.push(offset, offset + 1, offset + 2, offset, offset + 2, offset + 3)
+  }
+  return meshGeometry(positions, uvs, indices, true)
+}
+
+function townAdjoiningRoofHeight(
+  adjacent: TownRoofShape | undefined,
+  start: PlanPoint, end: PlanPoint, outward: PlanPoint,
+): number {
+  if (!adjacent) return Infinity
+  const { plan, profile } = adjacent
+  if (!profile) return plan.top + (plan.frontage.roof.style === 'flat' ? 1.22 : 0)
+  const samples = [0, 0.18].flatMap(offset => {
+    const edge = [start, end].map(([x, z]): PlanPoint => [x + offset * outward[0], z + offset * outward[1]])
+    return splitRoofEdges(edge, profile.slopes)
+  })
+  return Math.max(...samples.map(([x, z]) => profile.height(x, z)))
+}
+
+function buildTownRoof(
+  building: BuildingV2, shape: TownRoofShape, palette: TownPalette, materials: RoofPalette, decks: RoofDeck[],
+  adjoiningRoof: NeighbourRoofHeight,
+): THREE.Group {
+  const { plan, outline, polygon, frame, profile } = shape
+  const group = new THREE.Group()
+  group.name = 'roof'
+  group.userData = { roofGroup: true, buildingId: building.id, roomId: plan.room.id, frontage: true }
+  addTownStoreys(group, plan, palette, adjoiningRoof)
+  const { roof } = plan.frontage
+  if (roof.style === 'none') return group
+  const registerDeck = (geometry: THREE.BufferGeometry) => {
+    if (geometry.index?.count) decks.push({ positions: geometry.getAttribute('position').array, indices: geometry.index.array })
+  }
+  if (roof.style === 'flat') {
+    const top = plan.top + 0.21
+    const deck = surfaceGeometry(polygon, top, palette.terrace.repeat)
+    addMesh(group, 'flat-roof-deck', deck, palette.terrace.material)
+    registerDeck(deck)
+    addMesh(group, 'roof-underside', surfaceGeometry(polygon, plan.top, palette.terrace.repeat, false), palette.sill)
+    addMesh(group, 'roof-terrace-edge', ringStrip(polygon[0], polygon[0], plan.top, top), palette.trim)
+    addTownTerrace(group, plan, palette, outline, top)
+    const canopy = group.getObjectByName('town-terrace-cover')
+    if (canopy instanceof THREE.Mesh) registerDeck(canopy.geometry)
+    return group
+  }
+  if (!profile) return group
+  const clipFace = roofFaceClipper(polygon, frame)
+  const underside = (x: number, z: number) => profile.height(x, z) - 0.145
+  const repeat = palette.roof.repeat ?? [1, 1]
+  for (const [i, face] of profile.faces.entries()) {
+    const slope = profile.slopes[i]
+    const alongU = i < 2
+    const change = Math.abs(slope(...profile.fromUV(alongU ? 0 : 1, alongU ? 1 : 0)) - slope(...profile.fromUV(0, 0)))
+    const riseDistance = Math.hypot(1, change) / change
+    for (const rings of clipFace(face)) {
+      const deck = surfaceGeometry(rings, profile.height, repeat)
+      const position = deck.getAttribute('position'), uv = deck.getAttribute('uv')
+      for (let vertex = 0; vertex < position.count; vertex++) {
+        const x = position.getX(vertex), z = position.getZ(vertex), [u, v] = profile.toUV(x, z)
+        uv.setXY(vertex, (alongU ? u : v) / repeat[0], slope(x, z) * riseDistance / repeat[1])
+      }
+      addMesh(group, 'pitched-roof-deck', deck, palette.roof.material)
+      registerDeck(deck)
+      addMesh(group, 'roof-underside', surfaceGeometry(rings, underside, repeat, false), palette.trim)
+    }
+  }
+  const eave = splitRoofEdges(polygon[0], profile.slopes)
+  if (frame && roof.style === 'gable') {
+    const fascia = ringStrip(eave, eave, underside, (x, z) => profile.height(x, z) + 0.023)
+    const trim = gableEdgeTrim(eave, profile)
+    addMesh(group, 'roof-eave-fascia', mergeGeometries([fascia, trim]), palette.trim)
+    fascia.dispose()
+    trim.dispose()
+  } else addMesh(group, 'roof-eave-fascia', ringStrip(eave, eave, underside, profile.height), palette.trim)
+  const support = townOutline(plan)
+  const body = splitRoofEdges(ringArea(support) > 0 ? support : support.toReversed(), profile.slopes)
+  addMesh(group, 'town-roof-wall-cap', ringStrip(body, body, plan.top, underside, palette.wall.repeat), palette.wall.material)
+  if (roof.style === 'hip') {
+    const [x, z] = profile.fromUV(profile.start, profile.ridge)
+    if (inPolygon(x, z, polygon)) {
+      const finial = new THREE.ConeGeometry(0.083, 0.44, 6).translate(x, profile.peak + 0.19, z)
+      addMesh(group, 'roof-tower-finial', finial, palette.iron)
+    }
+  } else {
+    addRidge(group, polygon, profile, palette.trim)
+    addTownGables(group, plan, palette, underside, adjoiningRoof)
+  }
+  if (roof.hasChimney) addChimney(group, [[plan.ring]], { ...building, roof }, profile.height, materials)
   return group
 }
 
@@ -739,7 +1243,7 @@ function addPrivacyMasks(group: THREE.Group, view: WorldViewV2, tracker: Resourc
 function addFloor(
   group: THREE.Group, room: RoomV2, view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, surfaceTextureMode: SurfaceTextureMode,
 ): void {
-  const polygon = planRing(room.polygonMm)
+  const polygon = footprintRing(room.polygonMm)
   if (polygon.length < 3) return
   const triple = pack.getSurfaceMaterial(THREE, room.floorMaterial)
   const material = texturedSurfaceMaterial(triple, tracker, view, room.floorTextureAssetId, surfaceTextureMode, triple.repeatMeters ?? [2.4, 2.4], 0.55)
@@ -774,22 +1278,48 @@ export function buildArchitecture(
   const masonry = terrainProvider && view.walls.some(wall => wall.roomIds.length <= 1) ? pack.getSurfaceMaterial(THREE, 'stone-floor') : undefined
   const foundation = masonry && surfaceMaterial(masonry, tracker)
   const sampleStep = Math.min(0.25, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000)
+  const facades = prepareWallFacades(view.buildings, pack, tracker)
+  const town = planTownRooms(view)
+  const townRoofs = new Map([...town].map(([id, plan]) => [id, townRoofShape(plan)]))
+  const adjoiningRoof: NeighbourRoofHeight = (id, a, b, normal) => townAdjoiningRoofHeight(townRoofs.get(id), a, b, normal)
+  const paletteForTown = townPalettes(pack, tracker)
+  const townPalette = ({ frontage }: TownRoomPlan) => paletteForTown(frontage.wallStyle, frontage.roofTone, frontage.roof.material)
+  const joints = wallJointCuts(view.walls, view.audience, facades)
   const walls = view.walls.flatMap(wall => {
-    const built = buildWall(wall, view, paletteFor(wall.style), glass, marker)
+    const cuts = joints.get(wall) ?? squareCuts
+    const facade = wall.buildingId && facades.get(wall.buildingId)
+    const plan = wall.roomIds.map(id => town.get(id)).find(candidate => candidate !== undefined)
+    const surface = plan && paletteForTown(wall.style, plan.frontage.roofTone, plan.frontage.roof.material)
+    const built = buildWall(wall, view, cuts, paletteFor(wall.style), glass, marker, facade || undefined, surface)
     if (!built) return []
     group.add(built.group)
     if (terrainProvider && built.normal && foundation) {
-      addWallFoundation(group, wall, built.normal, terrainProvider, sampleStep, foundation, masonry?.repeatMeters, tracker)
+      addWallFoundation(group, wall, cuts, built.normal, terrainProvider, sampleStep, foundation, masonry?.repeatMeters, tracker)
     }
     return [built]
   })
-  const roofs = view.buildings.map(building => buildRoof(building, view, pack, tracker, paletteFor(building.wallStyle)))
+  const decks: RoofDeck[] = []
+  const roofPalette = buildRoofPalette(pack, tracker)
+  const roofs = view.buildings.flatMap(building => {
+    if (!town.size) return [buildRoof(building, view, roofPalette, paletteFor(building.wallStyle), decks)]
+    const rooms = view.rooms.filter(room => building.roomIds.includes(room.id) || room.buildingId === building.id)
+    const frontages = rooms.flatMap(room => { const plan = town.get(room.id); return plan ? [plan] : [] })
+    if (!frontages.length) return [buildRoof(building, view, roofPalette, paletteFor(building.wallStyle), decks)]
+    const traditional = rooms.filter(room => !town.has(room.id))
+    const result = frontages.map(plan => buildTownRoof(building, townRoofs.get(plan.room.id)!, townPalette(plan), roofPalette, decks, adjoiningRoof))
+    if (traditional.length) {
+      const excluded = frontages.map(plan => [townOutline(plan, plan.frontage.roof.overhangMm / 1000)])
+      result.push(buildRoof(building, view, roofPalette, paletteFor(building.wallStyle), decks, traditional, excluded))
+    }
+    return result
+  })
   for (const roof of roofs) group.add(roof)
   addPrivacyMasks(group, view, tracker)
   tracker.trackObject(group)
 
   return {
     group,
+    roofShelter: createRoofShelter(decks),
     applyRoofMode(mode, cameraPosition, blend = 1) {
       for (const roof of roofs) roof.visible = mode === 'exterior'
       for (const wall of walls) {

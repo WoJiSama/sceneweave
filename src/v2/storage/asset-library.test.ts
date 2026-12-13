@@ -111,6 +111,17 @@ describe.each(['IndexedDB', 'memory'])('personal asset storage in %s', backend =
 })
 
 describe('personal asset persistence', () => {
+  it('retains static token footprint and independent physical dimensions after library export and placement', () => {
+    const item = modelItem()
+    item.tokenFootprint = { mode: 'cells', columns: 2, rows: 1 }
+    const [restored] = importAssetLibraryZip(exportAssetLibraryZip([item]))
+    const { prop, assets } = createPropAndAssetsFromPersonalItem(restored, 'hall', { x: 2000, y: 3500 })
+    expect(prop.token).toEqual({ footprint: item.tokenFootprint })
+    expect(prop.sizeMm).toEqual(item.sizeMm)
+    expect(assets.map(asset => asset.dataUrl)).toEqual(expect.arrayContaining([glb.dataUrl, png.dataUrl]))
+    expect(() => exportAssetLibraryZip([{ ...item, tokenFootprint: { mode: 'cells', columns: 0, rows: 1 } }])).toThrow()
+  })
+
   it('shares the asset database across instances and validates stored data on read', async () => {
     const indexedDB = new IDBFactory()
     vi.stubGlobal('indexedDB', indexedDB)

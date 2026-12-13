@@ -6,7 +6,7 @@ import { z } from 'zod'
 import {
   assertSafeJsonKeys, clampOpeningOnWall, crc32, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM,
   DEFAULT_WALL_STYLE, DEFAULT_WALL_THICKNESS_MM, distancePointToSegmentMm, inspectImageBytes, pointInPolygonMm,
-  propSchema, roofSchema, sha256Bytes, wallLengthMm, worldEntityIds, WorldStore,
+  frontageSchema, propSchema, roofSchema, sha256Bytes, wallLengthMm, worldEntityIds, WorldStore,
 } from '@sceneweave/core'
 import type {
   BatchEntityRef, EmbeddedAssetV2, Id, ImageHeader, LightV2, NoteV2, OpeningV2, PointMm, PropV2, RoofSpecV2,
@@ -19,6 +19,7 @@ type TemplateRoom = Pick<RoomV2, 'name' | 'purpose' | 'polygonMm' | 'floorMateri
   wallThicknessMm: number
   wallHeightMm: number
   roof?: RoofSpecV2
+  frontage?: Omit<NonNullable<RoomV2['frontage']>, 'roof' | 'wallStyle'>
 }
 type TemplateOpening = Omit<OpeningV2, 'id' | 'wallId' | 'centerOffsetMm'> & {
   edgeIndex: number
@@ -92,6 +93,7 @@ const templateRoomSchema = z.strictObject({
   wallStyle: z.enum(['tavern-masonry', 'timber-cabin', 'ruins-stone', 'plaster-timber']),
   wallThicknessMm: mm.positive(), wallHeightMm: mm.positive(),
   roof: roofSchema.extend({ chimneyPositionMm: pointSchema.optional() }).strict().optional(),
+  frontage: frontageSchema.omit({ roof: true, wallStyle: true }).optional(),
 })
 const templateOpeningSchema = z.strictObject({
   edgeIndex: mm.nonnegative(), offsetFromEdgeStartMm: z.number().nonnegative(), kind: z.enum(['door', 'window']),
@@ -188,6 +190,10 @@ function* assetReferences(props: TemplateContents['props'], floorTextureAssetId?
     if (prop.textureAssetId !== undefined) yield { id: prop.textureAssetId, model: false }
     if (prop.sideTextureAssetId !== undefined) yield { id: prop.sideTextureAssetId, model: false }
     if (prop.modelAssetId !== undefined) yield { id: prop.modelAssetId, model: true }
+    for (const pose of prop.token?.appearance?.poses ?? []) {
+      yield { id: pose.modelAssetId, model: true }
+      yield { id: pose.textureAssetId, model: false }
+    }
   }
 }
 
@@ -337,7 +343,7 @@ export function extractRoomTemplate(doc: WorldDocumentV2, roomId: Id, name?: str
   const buildings = doc.buildings.filter(building => building.floorId === floorId)
   const building = buildings.find(building => building.id === source.buildingId)
     ?? buildings.find(building => building.roomIds.includes(roomId))
-  const roof = building && { ...building.roof }
+  const roof = source.frontage ? { ...source.frontage.roof } : building && { ...building.roof }
   if (roof?.chimneyPositionMm) roof.chimneyPositionMm = relativePoint(roof.chimneyPositionMm, center)
 
   const edges = polygonEdges(polygonMm).map((segment, edgeIndex) => ({ ...segment, edgeIndex }))
@@ -355,7 +361,9 @@ export function extractRoomTemplate(doc: WorldDocumentV2, roomId: Id, name?: str
     ...content, kind: 'room', name: nameSchema.parse(name ?? source.name), tags: [], footprintMm: { width, height }, openings,
     room: {
       name: source.name, purpose, polygonMm: polygonMm.map(point => relativePoint(point, center)), floorMaterial, visibility,
-      wallStyle: wall?.style ?? building?.wallStyle ?? DEFAULT_WALL_STYLE,
+      wallStyle: source.frontage?.wallStyle ?? wall?.style ?? building?.wallStyle ?? DEFAULT_WALL_STYLE,
+      ...(source.frontage && { frontage: { storeys: source.frontage.storeys, roofTone: source.frontage.roofTone,
+        ...(source.frontage.terrace && { terrace: source.frontage.terrace }) } }),
       wallThicknessMm: wall?.thicknessMm ?? DEFAULT_WALL_THICKNESS_MM, wallHeightMm: wall?.heightMm ?? DEFAULT_WALL_HEIGHT_MM,
       ...(floorTextureAssetId !== undefined && { floorTextureAssetId }), ...(roof && { roof }),
     },
@@ -438,18 +446,24 @@ export function stampTemplateOntoStore(
       return { x: center.x + x, y: center.y + y }
     }
     if (item.kind === 'room') {
-      const { roof, polygonMm, floorTextureAssetId, ...room } = item.room
+      const { roof, frontage, polygonMm, floorTextureAssetId, ...room } = item.room
       const polygon = polygonMm.map(place)
       const added = draft.addRoom({ ...room, floorId, polygonMm: polygon, floorTextureAssetId: assetId(floorTextureAssetId) })
       if (!added) throw new Error('Could not add template room')
       roomId = added.roomId
       const building = draft.getSnapshot().buildings.find(building => building.id === added.buildingId)
-      if (roof && building?.roomIds.length === 1) {
+      if (frontage && !roof) throw new Error('Expected a roof for this street unit')
+      if (roof && building && (frontage || building.roomIds.length === 1)) {
         const { ridgeAxis, chimneyPositionMm, ...spec } = roof
-        draft.updateBuildingRoof(added.buildingId, {
+        const placed: RoofSpecV2 = {
           ...spec, ridgeAxis: quarterTurns % 2 && ridgeAxis !== 'auto' ? (ridgeAxis === 'x' ? 'y' : 'x') : ridgeAxis,
           ...(chimneyPositionMm && { chimneyPositionMm: place(chimneyPositionMm) }),
-        })
+        }
+        if (frontage) {
+          if (!draft.updateRoomFrontage(roomId, { ...frontage, wallStyle: room.wallStyle, roof: placed })) {
+            throw new Error('Could not place the street unit')
+          }
+        } else draft.updateBuildingRoof(added.buildingId, placed)
       }
       stampOpenings(draft, roomId, polygon, item.openings)
     }
@@ -460,9 +474,14 @@ export function stampTemplateOntoStore(
       addedRefs.push({ kind, id })
     }
     for (const prop of item.props) {
+      const appearance = prop.token?.appearance
+      const token = appearance ? { ...prop.token!, appearance: { ...appearance, poses: appearance.poses.map(pose => ({
+        ...pose, modelAssetId: assetId(pose.modelAssetId)!, textureAssetId: assetId(pose.textureAssetId)!,
+      })) } } : prop.token
       addRef('prop', draft.addProp({
         ...prop, ...roomRef, floorId, positionMm: place(prop.positionMm), rotationDeg: (prop.rotationDeg + quarterTurns * 90) % 360,
         modelAssetId: assetId(prop.modelAssetId), textureAssetId: assetId(prop.textureAssetId), sideTextureAssetId: assetId(prop.sideTextureAssetId),
+        ...(token && { token }),
       }))
     }
     for (const light of item.lights) addRef('light', draft.addLight({ ...light, ...roomRef, floorId, positionMm: place(light.positionMm) }))

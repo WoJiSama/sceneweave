@@ -296,17 +296,18 @@ export class MiniatureViewport {
       this.marker.quaternion.copy(this.camera.quaternion)
       this.renderer.render(this.scene, this.camera)
       for (const [id, handle] of this.handles) {
-        const point = this.model!.rig.point(id).project(this.camera)
-        handle.hidden = Math.abs(point.x) > 1 || Math.abs(point.y) > 1 || Math.abs(point.z) > 1
-        handle.style.left = (point.x + 1) * 50 + '%'
-        handle.style.top = (1 - point.y) * 50 + '%'
+        this.projectHandle(handle, this.model!.rig.point(id))
       }
       for (const [i, handle] of this.faceHandles) {
-        const point = new THREE.Vector3(1, 0, 0).applyMatrix4(this.faceFrame(i)).project(this.camera)
-        handle.style.left = (point.x + 1) * 50 + '%'; handle.style.top = (1 - point.y) * 50 + '%'
-        handle.hidden = Math.abs(point.x) > 1 || Math.abs(point.y) > 1 || Math.abs(point.z) > 1
+        this.projectHandle(handle, new THREE.Vector3(1, 0, 0).applyMatrix4(this.faceFrame(i)))
       }
     })
+  }
+  private projectHandle(handle: HTMLButtonElement, point: THREE.Vector3) {
+    point.project(this.camera)
+    handle.style.left = (point.x + 1) * 50 + '%'
+    handle.style.top = (1 - point.y) * 50 + '%'
+    handle.hidden = !(Math.abs(point.x) <= 1 && Math.abs(point.y) <= 1 && Math.abs(point.z) <= 1)
   }
   private decorate() {
     const rig = this.model?.rig
@@ -322,6 +323,7 @@ export class MiniatureViewport {
       let handle = this.handles.get(p.id)
       if (!handle) {
         handle = document.createElement('button')
+        handle.hidden = true
         handle.type = 'button'; handle.dataset.joint = p.id; handle.className = 'tk-joint'
         handle.onclick = event => { if (event.detail === 0) this.callbacks.select(p.id) }
         this.handles.set(p.id, handle); this.host.append(handle)
@@ -338,6 +340,7 @@ export class MiniatureViewport {
       let handle = this.faceHandles.get(i)
       if (!handle) {
         handle = document.createElement('button')
+        handle.hidden = true
         handle.type = 'button'; handle.className = 'tk-joint tk-face-point'; handle.dataset.facePoint = String(i)
         handle.onkeydown = event => {
           if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
@@ -358,6 +361,7 @@ export class MiniatureViewport {
   }
   private aim(event: MouseEvent) {
     const rect = this.canvas.getBoundingClientRect()
+    this.camera.updateMatrixWorld()
     this.ray.setFromCamera(new THREE.Vector2(2 * (event.clientX - rect.left) / rect.width - 1,
       1 - 2 * (event.clientY - rect.top) / rect.height), this.camera)
   }
@@ -491,6 +495,7 @@ export class MiniatureViewport {
   private up = (event: PointerEvent) => {
     const face = this.faceDrag
     if (face && event.pointerId === face.pointer) {
+      this.move(event)
       this.faceDrag = undefined; this.tap = undefined; event.stopImmediatePropagation()
       if (this.canvas.hasPointerCapture(event.pointerId)) this.canvas.releasePointerCapture(event.pointerId)
       if (face.value !== face.radius) this.callbacks.sculpt(face.id, face.form, face.value)
@@ -499,6 +504,7 @@ export class MiniatureViewport {
     }
     const drag = this.drag
     if (drag && event.pointerId === drag.pointer) {
+      this.move(event)
       this.drag = undefined; this.tap = undefined
       event.stopImmediatePropagation()
       if (this.canvas.hasPointerCapture(event.pointerId)) this.canvas.releasePointerCapture(event.pointerId)

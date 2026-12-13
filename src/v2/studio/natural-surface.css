@@ -1,0 +1,53 @@
+.sw-natural-surface details {
+  display: grid;
+  border: 1px solid var(--sw-line);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.sw-natural-surface summary {
+  cursor: pointer;
+  color: var(--sw-text);
+  font-size: .8rem;
+  line-height: 1.5;
+}
+
+.sw-natural-surface details > :not(summary) { margin-top: 8px; }
+.sw-natural-surface .sw-path-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr)); }
+.sw-natural-surface input { min-width: 0; }
+.sw-natural-surface input[type="color"] { height: 30px; padding: 2px; }
+
+.sw-natural-parameters { display: grid; gap: 3px; }
+.sw-natural-parameter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr) 3.45rem;
+  align-items: center;
+  gap: 7px;
+}
+
+.sw-natural-parameter > label {
+  color: var(--sw-muted);
+  font-size: .74rem;
+  line-height: 1.25;
+}
+
+.sw-natural-parameter input[type="range"] {
+  height: 30px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--sw-gold);
+  touch-action: none;
+}
+
+.sw-natural-parameter input[type="number"] {
+  height: 28px;
+  padding: 3px 6px;
+  text-align: end;
+  font-size: .76rem;
+  font-variant-numeric: tabular-nums;
+  appearance: textfield;
+}
+
+.sw-natural-parameter input[type="number"]::-webkit-inner-spin-button { appearance: none; }

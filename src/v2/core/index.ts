@@ -1,8 +1,24 @@
 export * from './world.js'
 export * from './validate.js'
+export { sameJsonValue } from './safe-json.js'
 export * from './audience.js'
 export * from './commands.js'
+export { detachAssemblyMap, getAssemblyFloors, getAssemblyFocus, getAssemblySourceAnchor, planAssemblyDuplicate,
+  planAssemblyImport, planAssemblyMove, planAssemblyUpdate, retainFloorAssemblies,
+  type AssemblyImportV2, type AssemblyPlacementV2, type AssemblyReferenceV2 } from './assembly.js'
+export { assemblySceneryKeepIssue, type AssemblySceneryChange, type AssemblySceneryMode } from './assembly-scenery.js'
+export { expandedBoundsMm, previewFloorExpansion, type FloorExpansionMm } from './floor-bounds.js'
+export * from './tactical-grid.js'
+export * from './underlay-calibration.js'
+export { getMapTokenAssetIds, getTokenFootprintMm, usesAuthoredTokenTransform } from './map-token.js'
 export * from './topology.js'
+export {
+  constrainAnglePointMm, generateScatterPointsMm, isSimplePolygonMm, MAX_BRUSH_STROKE_POINTS, polygonAreaMm2, polylineLengthMm,
+  simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm, simplifyPolylineMm, smoothPolygonChaikinMm, smoothPolylineChaikinMm,
+  strokeFluidFootprintMm, strokeFootprintMm, type FluidStrokeFootprintMm, type ScatterPlacementMm, type StrokeFootprintMm,
+} from './drawing.js'
+export * from './fluid.js'
+export * from './natural-surface.js'
 export * from './pack.js'
 export * from './registry.js'
 export * from './extensions.js'

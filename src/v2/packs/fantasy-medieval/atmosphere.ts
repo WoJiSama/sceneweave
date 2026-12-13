@@ -72,11 +72,13 @@ function mixColor(first: string, second: string, amount: number): string {
   return `#${channels.join('')}`
 }
 
-export function getFantasyAtmosphere(timeOfDay: TimeOfDay, weather: WeatherKind): {
+export function getFantasyAtmosphere(timeOfDay: TimeOfDay, weather: WeatherKind, context?: { townSurface: boolean }): {
   lighting: AtmosphereLightingPreset
   weather: WeatherPreset
 } {
-  const base = daylight[timeOfDay]
+  const base = context?.townSurface && timeOfDay === 'noon' && weather === 'clear'
+    ? { ...daylight.noon, fogNearM: 53, fogFarM: 165, exposure: 1.06, skyHorizon: '#e0e6e4', skyBottom: '#bbc6b4' }
+    : daylight[timeOfDay]
   const { cloudColor, nightCloudColor, cloudCover, fill, ...effects } = weatherStyles[weather]
   const clouds = timeOfDay === 'night' ? nightCloudColor : cloudColor
   return {

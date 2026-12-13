@@ -9,8 +9,14 @@ import { createSeededRng } from './rng.js'
 import { generateInterior } from './interior-generator.js'
 import { generateDungeon } from './dungeon-generator.js'
 import { generateWilderness } from './wilderness-generator.js'
+import { generateStreet } from './street-generator.js'
 
-export type GeneratorArchetype = 'interior' | 'dungeon' | 'wilderness'
+export { planStreet, type StreetLot, type StreetOptions } from './street-planner.js'
+export { HOUSE_CATALOG_SIZE, buildCatalogHouse, canPlaceCatalogHouse, type HouseCatalogPlacement } from './house-catalog.js'
+export { MAX_WOODLAND_TREES, planWoodland, type WoodlandOptions } from './woodland-planner.js'
+export { MAX_FILL_PROPS, planPropFill, type FillItem, type FillOptions, type FillSource } from './prop-fill.js'
+
+export type GeneratorArchetype = 'interior' | 'dungeon' | 'wilderness' | 'street'
 export type GeneratorSize = 'small' | 'medium' | 'large'
 export interface GeneratorOptions {
   archetype: GeneratorArchetype
@@ -28,6 +34,7 @@ export const GENERATOR_PRESETS = [
   { archetype: 'interior', title: '室内建筑', subtitle: '共墙厅堂、生活设施与可剖切屋顶', defaultName: '边境驿站', defaultSecretRoom: false },
   { archetype: 'dungeon', title: '探索地城', subtitle: '沿廊探索地下室群，寻找封存的密室', defaultName: '地下封存库', defaultSecretRoom: true },
   { archetype: 'wilderness', title: '林溪营地', subtitle: '穿过林地与浅溪，沿桥抵达营地', defaultName: '溪岸营地', defaultSecretRoom: false },
+  { archetype: 'street', title: '河畔街区', subtitle: '沿街民居、林地与跨河木桥', defaultName: '河畔街区', defaultSecretRoom: false },
 ] as const
 
 interface ServiceRoomProfile {
@@ -209,7 +216,8 @@ class ScenePlan {
     this.secret = options.includeSecretRoom ?? preset.defaultSecretRoom
     const packId = options.packId ?? 'fantasy-medieval'
     this.theme = Object.hasOwn(profiles, packId) ? profiles[packId as GeneratorPackId] : profiles['fantasy-medieval']
-    const theme = this.theme.industrial ? 'cyberpunk' : options.archetype === 'wilderness' ? 'outdoor' : 'indoor'
+    const outdoor = options.archetype === 'wilderness' || options.archetype === 'street'
+    const theme = this.theme.industrial ? 'cyberpunk' : outdoor ? 'outdoor' : 'indoor'
     this.doc = createBlankWorld({ theme, name: options.name ?? preset.defaultName })
     this.doc.packId = packId
     this.doc.id = `generated-${packId}-${options.archetype}-${this.size}-${seed >>> 0}`
@@ -301,7 +309,7 @@ export type { ScenePlan }
 
 export function generateProceduralWorld(options: GeneratorOptions): WorldDocumentV2 {
   const scene = new ScenePlan(options)
-  const generate = { interior: generateInterior, dungeon: generateDungeon, wilderness: generateWilderness }
+  const generate = { interior: generateInterior, dungeon: generateDungeon, wilderness: generateWilderness, street: generateStreet }
   generate[options.archetype](scene)
   return parseWorldBlueprint(scene.doc)
 }

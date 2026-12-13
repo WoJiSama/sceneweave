@@ -1,0 +1,366 @@
+import * as THREE from 'three'
+import type { FluidContactBankV2 } from '@sceneweave/core'
+import type { FluidBoundarySegment, FluidProfile, FluidSample } from '@sceneweave/terrain'
+import { addMesh, meshGeometry, ringArea, surfaceMaterial, triangulate } from './architecture.js'
+import type { PlanPoint, PlanRing, ThreeThemePack } from './architecture.js'
+import type { ThreeQuality } from './prop-adapter.js'
+import type { ResourceTracker } from './resource-tracker.js'
+import { gridStrips } from './terrain-grid.js'
+
+export interface FluidGroundGrid {
+  x: number[]
+  z: number[]
+  boundaryPoints: PlanRing
+  recordStageEdge(x: number, z: number): void
+}
+
+type Bank = FluidContactBankV2 | 'open'
+const { clamp, lerp, smoothstep } = THREE.MathUtils
+
+function bankTransitions(profile: FluidProfile) {
+  const cells = new Map<string, { x: number; z: number; a: FluidBoundarySegment; b: FluidBoundarySegment; width: number }[]>()
+  const cellSize = 3.2
+  const shore = (segment: FluidBoundarySegment) => segment.visible && segment.kind !== 'open' && segment.kind !== 'seam'
+  const segments = profile.boundaries
+  for (let i = 0; i < segments.length; i++) {
+    const a = segments[i], b = segments[(i + 1) % segments.length]
+    if (!shore(a) || !shore(b) || a.bank === b.bank && a.hard === b.hard) continue
+    if (Math.hypot(a.endMm.x - b.startMm.x, a.endMm.y - b.startMm.y) > 1) continue
+    const x = a.endMm.x / 1000, z = a.endMm.y / 1000
+    const width = clamp(Math.max(a.bedReachMm, b.bedReachMm) / 1000 * 0.63, 0.29, 1.27)
+    const cell = Math.floor(x / cellSize) + ',' + Math.floor(z / cellSize)
+    if (!cells.has(cell)) cells.set(cell, [])
+    cells.get(cell)!.push({ x, z, a, b, width })
+  }
+
+  return (x: number, z: number, sample: FluidSample) => {
+    if (!cells.size || !sample.bankPointMm) return undefined
+    const ix = Math.floor(x / cellSize), iz = Math.floor(z / cellSize)
+    let nearest: { a: FluidBoundarySegment; b: FluidBoundarySegment; weight: number; influence: number } | undefined
+    for (let j = iz - 1; j <= iz + 1; j++) {
+      for (let i = ix - 1; i <= ix + 1; i++) {
+        for (const join of cells.get(i + ',' + j) ?? []) {
+          const dx = x - join.x, dz = z - join.z
+          const bX = sample.bankPointMm.x / 1000 - join.x, bZ = sample.bankPointMm.y / 1000 - join.z
+          if (Math.hypot(bX, bZ) > join.width * 1.25) continue
+          const normalX = (join.a.outward.x + join.b.outward.x) * 0.5
+          const normalZ = (join.a.outward.y + join.b.outward.y) * 0.5
+          const along = dx * -normalZ + dz * normalX
+          const offset = Math.max(0, -dx * normalX - dz * normalZ)
+          const influence = (1 - smoothstep(Math.abs(along), join.width * 0.55, join.width))
+            * smoothstep(offset, 0.018, 0.17)
+            * (1 - smoothstep(offset, join.width * 1.22, join.width * 2.12))
+          if (influence <= (nearest?.influence ?? 0)) continue
+          nearest = { a: join.a, b: join.b, weight: smoothstep(along, -join.width, join.width), influence }
+        }
+      }
+    }
+    return nearest
+  }
+}
+
+export function fluidHeightSampler(profile: FluidProfile, groundHeight: (x: number, z: number) => number) {
+  const level = profile.surfaceElevationMm / 1000
+  const { erosion } = profile.settings
+  const transitionAt = bankTransitions(profile)
+  const edgeDepths = new WeakMap<FluidBoundarySegment, number>()
+  function bankHeight(x: number, z: number, sample: FluidSample) {
+    const { bankWidthMm, bedReachMm, bankPointMm, bankHard, bank, depthMm } = sample
+    const bed = level - depthMm / 1000
+    if (bankHard || !bankPointMm) return bed
+    const distance = sample.distanceToBankMm
+    if (distance >= bedReachMm) return bed
+    const ground = groundHeight(bankPointMm.x / 1000, bankPointMm.y / 1000)
+    const shoulder = Math.max(bankWidthMm, 1) * (bank === 'sand' ? 0.77 : 0.51)
+    const tread = clamp(distance / shoulder, 0, 1)
+    const rise = Math.max(0.009, ground - level) * (1 - tread) ** (bank === 'sand' ? 1.14 : 1.58)
+    const relief = 0.8 * Math.sin(4.85 * x + 3.53 * z) * Math.sin(4.13 * z - 2.44 * x)
+      + 0.38 * Math.sin(11.7 * x + 6.3 * z) * Math.sin(8.8 * z - 3.1 * x)
+    const wash = erosion * 0.076 * relief * Math.sin(Math.PI * smoothstep(distance, 0, bedReachMm))
+    return bed + rise + wash
+  }
+
+  function bedSample(sample: FluidSample, segment: FluidBoundarySegment): FluidSample {
+    let edgeDepth = edgeDepths.get(segment)
+    if (edgeDepth === undefined) {
+      edgeDepth = profile.sampleBoundary(segment, 0.5).depthMm
+      edgeDepths.set(segment, edgeDepth)
+    }
+    const depthMm = lerp(edgeDepth, profile.settings.depthMm, smoothstep(sample.distanceToBankMm, 0, Math.max(segment.bedReachMm, 1)))
+    return { ...sample, bank: segment.bank, bankHard: segment.hard, bankWidthMm: segment.bankWidthMm, bedReachMm: segment.bedReachMm,
+      wetWidthMm: segment.wetWidthMm, depthMm }
+  }
+
+  function heightAt(x: number, z: number, sample = profile.sample(x * 1000, z * 1000)) {
+    const y = bankHeight(x, z, sample), join = transitionAt(x, z, sample)
+    if (!join) return y
+    const a = bankHeight(x, z, bedSample(sample, join.a)), b = bankHeight(x, z, bedSample(sample, join.b))
+    return lerp(y, lerp(a, b, join.weight), join.influence)
+  }
+  return { level, heightAt, transitionAt, bedSample }
+}
+
+export type FluidHeightSampler = ReturnType<typeof fluidHeightSampler>
+
+interface CliffBuilder {
+  positions: number[]
+  uvs: number[]
+  colors: number[]
+  indices: number[]
+}
+
+function cliffBuilder(): CliffBuilder { return { positions: [], uvs: [], colors: [], indices: [] } }
+
+function bankMaterial(bank: Bank, pack: ThreeThemePack, tracker: ResourceTracker) {
+  const category = bank === 'wood' ? 'bridge-timber' : bank === 'masonry' ? 'stone-floor'
+    : bank === 'rock' || bank === 'metal' ? 'ground-rock' : 'ground-gravel'
+  const triple = pack.getSurfaceMaterial(THREE, category)
+  const material = surfaceMaterial(triple, tracker)
+  material.vertexColors = true
+  material.side = THREE.DoubleSide
+  if (bank === 'metal') {
+    material.color.set('#839bab')
+    material.map = material.bumpMap = material.roughnessMap = null
+    material.metalness = 0.52
+    material.roughness = 0.42
+  } else if (bank === 'rock') {
+    material.color.set('#a8a094')
+    material.map = material.bumpMap = material.roughnessMap = null
+    material.emissive.set('#666353')
+    material.emissiveIntensity = 0.034
+    material.roughness = 0.93
+  }
+  return { material, repeat: triple.repeatMeters ?? [1, 1] }
+}
+
+function bankTint(profile: FluidProfile, sample: FluidSample, x: number, y: number, z: number): [number, number, number] {
+  const above = y - profile.surfaceElevationMm / 1000
+  const wetWidth = Math.max(0.02, sample.wetWidthMm * 0.001)
+  const variation = 0.89 + 0.10 * Math.sin(x * 1.75 + z * 2.9) * Math.sin(z * 3.58 - x * 1.63)
+    + 0.09 * Math.cos(11 * x + 7 * z) * Math.cos(4 * x - 7 * z)
+  const wet = (1 - smoothstep(above, -0.025, wetWidth * 0.88)) * smoothstep(sample.wetWidthMm, 0, 95)
+  const shore = (1 - smoothstep(sample.distanceToBankMm, 0, Math.max(100, sample.bankWidthMm))) * wet
+  if (profile.settings.liquid === 'lava') {
+    const char = 1 - 0.69 * shore
+    return [variation * char * 0.78, variation * char * 0.58, variation * char * 0.51]
+  }
+  if (profile.settings.liquid === 'coolant') {
+    return [variation * (1 - wet * 0.37), variation * (1 - wet * 0.22), variation * (1 - wet * 0.09)]
+  }
+  if (sample.bank === 'sand') {
+    return [variation * (1.38 - 0.29 * wet), variation * (1.20 - 0.31 * wet), variation * (0.93 - 0.25 * wet)]
+  }
+  const turfReach = 155 + 78 * Math.sin(x * 2.83 + z * 4.23) * Math.cos(z * 2.46 - x * 2.39)
+  const turf = sample.bank === 'soil' ? (1 - smoothstep(sample.distanceToBankMm, 0, turfReach)) * (1 - wet) : 0
+  return [variation * (1.04 - 0.23 * wet - 0.32 * turf), variation * (1.03 - 0.066 * wet + 0.15 * turf),
+    variation * (0.95 - 0.10 * wet - 0.20 * turf)]
+}
+
+export function fluidTessellation(profile: FluidProfile, polygons: PlanRing[][], quality: ThreeQuality, budgetFactor = 1) {
+  const { x, y, width, height } = profile.boundsMm
+  const area = polygons.reduce((sum, [shell, ...holes]) =>
+    sum + Math.abs(ringArea(shell)) - holes.reduce((total, hole) => total + Math.abs(ringArea(hole)), 0), 0)
+  const high = quality === 'high'
+  const baseSpacing = Math.min(high ? 0.145 : 0.25, Math.max(0.035, Math.min(width, height) / 4400))
+  const spacing = Math.max(baseSpacing, Math.sqrt(area / ((high ? 7600 : 3400) * budgetFactor)), Math.max(width, height) / 260000)
+  const stations = (origin: number, span: number) => {
+    const count = Math.max(1, Math.ceil(span / 1000 / spacing))
+    return Array.from({ length: count + 1 }, (_, i) => (origin + span * i / count) / 1000)
+  }
+  const axes = { x: stations(x, width), z: stations(y, height), spacing }
+  const points: PlanRing = [], indices: number[] = []
+  const vertexMap = new Map<string, number>()
+  function vertex([px, pz]: PlanPoint) {
+    px = Math.fround(px)
+    pz = Math.fround(pz)
+    const key = px + ',' + pz
+    const stored = vertexMap.get(key)
+    if (stored !== undefined) return stored
+    const index = points.length
+    points.push([px, pz])
+    vertexMap.set(key, index)
+    return index
+  }
+  for (const polygon of polygons) {
+    const face = triangulate(polygon)
+    for (let i = 0; i < face.indices.length; i += 3) {
+      const triangle = face.indices.slice(i, i + 3).map(index => face.points[index])
+      for (const row of gridStrips(triangle, 1, axes.z)) {
+        for (const cell of gridStrips(row, 0, axes.x)) {
+          if (cell.length < 3) continue
+          const corners = cell.map(vertex)
+          for (let k = 2; k < corners.length; k++) indices.push(corners[0], corners[k - 1], corners[k])
+        }
+      }
+    }
+  }
+  return { points, indices, ...axes }
+}
+
+type FluidTessellation = ReturnType<typeof fluidTessellation>
+
+export function addFluidBed(
+  group: THREE.Group, profile: FluidProfile, tessellation: FluidTessellation, samples: readonly FluidSample[],
+  heights: FluidHeightSampler, bedHeight: readonly number[], pack: ThreeThemePack, tracker: ResourceTracker,
+): void {
+  const triple = pack.getSurfaceMaterial(THREE, profile.settings.bedMaterial)
+  const material = surfaceMaterial(triple, tracker)
+  material.vertexColors = true
+  material.side = THREE.DoubleSide
+  const [repeatX, repeatZ] = triple.repeatMeters ?? [1, 1]
+  const positions: number[] = [], uvs: number[] = [], colors: number[] = []
+  for (let i = 0; i < tessellation.points.length; i++) {
+    const [x, z] = tessellation.points[i], y = bedHeight[i]
+    positions.push(x, y, z)
+    uvs.push(x / repeatX, z / repeatZ)
+    const sample = samples[i]
+    const base = bankTint(profile, sample, x, y, z), join = heights.transitionAt(x, z, sample)
+    if (join) {
+      const a = bankTint(profile, heights.bedSample(sample, join.a), x, y, z)
+      const b = bankTint(profile, heights.bedSample(sample, join.b), x, y, z)
+      base.forEach((value, i) => colors.push(lerp(value, lerp(a[i], b[i], join.weight), join.influence)))
+    } else colors.push(...base)
+  }
+  const geometry = meshGeometry(positions, uvs, tessellation.indices, true)
+  const indices = geometry.index!
+  const bank: number[] = [], bed: number[] = []
+  for (let i = 0; i < indices.count; i += 3) {
+    const triangle = [indices.getX(i), indices.getX(i + 1), indices.getX(i + 2)]
+    const isShore = triangle.filter(vertex => {
+      const sample = samples[vertex]
+      return !sample.bankHard && sample.distanceToBankMm < sample.bankWidthMm * 1.1
+    }).length >= 2
+    const bucket = isShore ? bank : bed
+    bucket.push(...triangle)
+  }
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+  geometry.setIndex(bed.length ? bed : bank)
+  if (geometry.index!.count) addMesh(group, 'riverbed-floor', geometry, material).castShadow = false
+  if (bank.length && bed.length) {
+    const bankGeometry = new THREE.BufferGeometry()
+    for (const [name, data] of Object.entries(geometry.attributes)) bankGeometry.setAttribute(name, data)
+    bankGeometry.setIndex(bank)
+    addMesh(group, 'sloped-riverbank', bankGeometry, material).castShadow = false
+  }
+}
+
+function segmentStations(segment: FluidBoundarySegment, tessellation: FluidTessellation, ground?: FluidGroundGrid): PlanRing {
+  const { startMm: a, endMm: b } = segment
+  const x = a.x / 1000, z = a.y / 1000, dx = (b.x - a.x) / 1000, dz = (b.y - a.y) / 1000
+  const cuts = new Set([0, 1])
+  const insert = (t: number) => { if (t > 0 && t < 1) cuts.add(t) }
+  if (dx) for (const line of [...tessellation.x, ...(ground?.x ?? [])]) insert((line - x) / dx)
+  if (dz) for (const line of [...tessellation.z, ...(ground?.z ?? [])]) insert((line - z) / dz)
+  const lengthSq = dx * dx + dz * dz
+  if (ground && lengthSq) {
+    for (const [px, pz] of ground.boundaryPoints) {
+      if (Math.abs((px - x) * dz - (pz - z) * dx) <= 1e-8 * Math.sqrt(lengthSq)) {
+        insert(((px - x) * dx + (pz - z) * dz) / lengthSq)
+      }
+    }
+  }
+  const points: PlanRing = []
+  for (const t of [...cuts].sort((s, q) => s - q)) {
+    const sx = Math.fround(x + t * dx), sz = Math.fround(z + t * dz)
+    if (points.at(-1)?.[0] === sx && points.at(-1)?.[1] === sz) continue
+    points.push([sx, sz])
+    ground?.recordStageEdge(sx, sz)
+  }
+  return points
+}
+
+export function addFluidCliffs(
+  group: THREE.Group, profile: FluidProfile, tessellation: FluidTessellation, surface: FluidHeightSampler,
+  groundHeight: (x: number, z: number) => number, pack: ThreeThemePack, tracker: ResourceTracker, grid?: FluidGroundGrid,
+  shoreHeight = groundHeight,
+): void {
+  const walls = new Map<Bank, CliffBuilder>(), outer = cliffBuilder()
+  const level = surface.level
+  for (const segment of profile.boundaries) {
+    if (!segment.visible || segment.kind === 'seam') continue
+    const stations = segmentStations(segment, tessellation, grid)
+    if (segment.kind === 'open' || stations.length < 2) continue
+    if (segment.hard) {
+      if (!walls.has(segment.bank)) walls.set(segment.bank, cliffBuilder())
+      const wall = walls.get(segment.bank)!
+      const first = wall.positions.length / 3
+      let distance = segment.distanceStartMm / 1000
+      for (let i = 0; i < stations.length; i++) {
+        const [x, z] = stations[i]
+        if (i) distance += Math.hypot(x - stations[i - 1][0], z - stations[i - 1][1])
+        // Float32 shoreline coordinates can fall infinitesimally outside the authored ring.
+        // Extend the facing under the deepest adjacent bed so clipped floor triangles overlap it.
+        const bottom = level - profile.settings.depthMm / 1000 - 0.025
+        const top = Math.max((segment.kind === 'interface' ? groundHeight : shoreHeight)(x, z), level + 0.032)
+        const layers = [bottom, clamp(level - 0.17, bottom, top), clamp(level - 0.015, bottom, top),
+          clamp(level + 0.026, bottom, top), clamp(level + Math.max(0.06, segment.wetWidthMm / 1000), bottom, top), top]
+        for (const [index, y] of layers.entries()) {
+          const damp = 1 - smoothstep(y, level - 0.025, level + Math.max(0.055, segment.wetWidthMm / 1000))
+          const line = 1 - smoothstep(Math.abs(y - level - 0.023), 0.006, 0.09)
+          const strata = Math.sin(y * 21 + 2.3 * Math.sin(distance * 3.1) + 0.7 * Math.sin(distance * 9.36))
+          const joints = Math.sin((distance + 0.23 * Math.sin(y * 10)) * 11.7)
+          const grit = 0.95 + 0.10 * Math.cos(x * 4.8 + z * 6.9) * Math.cos(x * 3.6 - z * 2.45)
+            + (segment.bank === 'rock' ? 0.19 * strata + 0.07 * joints : segment.bank === 'metal' ? 0.14 * joints : 0)
+          const color = profile.settings.liquid === 'lava' ? [grit * (1 - 0.76 * damp), grit * (1 - 0.83 * damp), grit * (1 - 0.86 * damp)]
+            : profile.settings.liquid === 'coolant' ? [grit * (1 - 0.45 * damp), grit * (1 - 0.24 * damp) + 0.19 * line, grit * (1 - 0.10 * damp) + 0.24 * line]
+              : [grit * (1 - 0.38 * damp), grit * (1 - 0.29 * damp), grit * (1 - 0.27 * damp)]
+          const isCorner = i === 0 || i === stations.length - 1
+          const relief = segment.bank === 'rock' && !isCorner && index > 0 && index < layers.length - 1
+            ? Math.max(0, 0.014 + 0.024 * strata + 0.018 * joints) * (1 - smoothstep(y, top - 0.057, top)) : 0
+          wall.positions.push(x - segment.outward.x * relief, y, z - segment.outward.y * relief)
+          wall.uvs.push(distance, y)
+          wall.colors.push(...color)
+        }
+        if (i) {
+          const previous = first + (i - 1) * layers.length, current = first + i * layers.length
+          for (let j = 0; j < layers.length - 1; j++) {
+            wall.indices.push(previous + j, previous + j + 1, current + j, current + j, previous + j + 1, current + j + 1)
+          }
+        }
+      }
+    } else {
+      const first = outer.positions.length / 3
+      for (let i = 0; i < stations.length; i++) {
+        const [x, z] = stations[i], low = shoreHeight(x, z)
+        const high = Math.max(low, surface.heightAt(x, z))
+        outer.positions.push(x, low, z, x, high, z)
+        outer.uvs.push(x + z, low, x + z, high)
+        outer.colors.push(0.52, 0.45, 0.38, 0.65, 0.57, 0.49)
+        if (i) {
+          const a = first + (i - 1) * 2, b = a + 2
+          outer.indices.push(a, a + 1, b, b, a + 1, b + 1)
+        }
+      }
+    }
+  }
+  function addCliff(name: string, bank: Bank, { positions, uvs, colors, indices }: CliffBuilder) {
+    if (!indices.length) return
+    const { material, repeat } = bankMaterial(bank, pack, tracker)
+    for (let i = 0; i < uvs.length; i++) uvs[i] /= repeat[i % 2]
+    const geometry = meshGeometry(positions, uvs, indices)
+    if (!geometry.index!.count) {
+      geometry.dispose()
+      return
+    }
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+    const mesh = addMesh(group, name, geometry, material)
+    mesh.userData.fluidBank = bank
+    mesh.castShadow = false
+  }
+  addCliff('riverbank-outer-face', 'soil', outer)
+  for (const [bank, wall] of walls) addCliff('fluid-retaining-wall', bank, wall)
+}
+
+export function sampleFluidOpening(profile: FluidProfile, surface: FluidHeightSampler) {
+  const openings = profile.boundaries.filter(segment => segment.visible && segment.kind === 'open')
+  return (x: number, z: number) => {
+    for (const { startMm: a, endMm: b, lengthMm } of openings) {
+      const dx = b.x - a.x, dz = b.y - a.y, px = x * 1000 - a.x, pz = z * 1000 - a.y
+      if (Math.abs(px * dz - pz * dx) > lengthMm * 0.02) continue
+      const progress = (px * dx + pz * dz) / lengthMm
+      if (progress < -0.02 || progress > lengthMm + 0.02) continue
+      return surface.heightAt(x, z)
+    }
+    return undefined
+  }
+}

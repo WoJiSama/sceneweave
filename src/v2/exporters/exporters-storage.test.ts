@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { IDBKeyRange, IDBFactory } from 'fake-indexeddb'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
-import { BoxGeometry, Group, Mesh, MeshStandardMaterial, PointLight, ShaderMaterial } from 'three'
+import { BoxGeometry, Float32BufferAttribute, Group, Mesh, MeshStandardMaterial, PointLight, ShaderMaterial } from 'three'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { filterWorldForAudience } from '../core/audience.js'
 import { PackRegistry } from '../core/registry.js'
@@ -14,9 +14,9 @@ import {
   createGlbExporter, createScene3DJsonExporter, exportThreeGroupToGlb, registerDefaultExporters,
 } from './index.js'
 
-const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACnRFWHRUaXRsZQBGZXJuzTwFfAAAAA1JREFUeJxjSA7Q+A8AA9AB23CwUsUAAAAASUVORK5CYII='
 const pngBytes = Uint8Array.from(atob(pngBase64), char => char.charCodeAt(0))
-const glbBytes = Uint8Array.of(0x67, 0x6c, 0x54, 0x46, 2, 0, 0, 0, 12, 0, 0, 0)
+const glbBytes = Uint8Array.from(atob('Z2xURgIAAABIAAAANAAAAEpTT057ImFzc2V0Ijp7InZlcnNpb24iOiIyLjAifSwic2NlbmUiOjAsInNjZW5lcyI6W3t9XX0g'), char => char.charCodeAt(0))
 const hallPolygon: PointMm[] = [{ x: -2000, y: 3000 }, { x: 2000, y: 3000 }, { x: 2000, y: 7000 }, { x: -2000, y: 7000 }]
 const vaultPolygon: PointMm[] = [{ x: -2000, y: 7000 }, { x: 2000, y: 7000 }, { x: 2000, y: 9000 }, { x: -2000, y: 9000 }]
 const floorId = 'crypt-floor'
@@ -80,6 +80,28 @@ function sampleWorld(): WorldDocumentV2 {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('v2 project archive', () => {
+  it('persists editable water in the archive and IndexedDB but only publishes visual metre units to Scene3D', async () => {
+    const doc = sampleWorld()
+    const water = doc.terrainAreas[0]
+    water.fluid = { liquid: 'coolant', mode: 'canal', bank: 'metal', bankWidthMm: 85,
+      speedMmPerSec: 475, reversed: true, depthMm: 623, surfaceElevationMm: 850, seed: 2345612,
+      centerlineMm: [{ x: 5500, y: 3100 }, { x: 5500, y: 7100 }],
+      bankOverrides: [{ start: { pointMm: { x: 6000, y: 3200 }, outwardMm: { x: 1000, y: 0 } },
+        end: { pointMm: { x: 6000, y: 4500 }, outwardMm: { x: 1000, y: 0 } }, lengthMm: 1300, patch: { bank: 'wood' } }] }
+    doc.terrainAreas.push({ ...water, id: 'gm-volcano', visibility: 'gm', fluid: { liquid: 'lava', mode: 'still', bank: 'rock' } })
+    const unpacked = importProjectArchiveV2(exportProjectArchiveV2(doc))
+    vi.stubGlobal('indexedDB', new IDBFactory())
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange)
+    await createProjectStorage().saveProject(unpacked)
+    const loaded = (await createProjectStorage().loadProject(doc.id))!
+    expect(loaded.terrainAreas).toEqual(doc.terrainAreas)
+    expect(loaded.assets).toEqual(doc.assets)
+    const published = buildScene3DBundle(filterWorldForAudience(loaded, 'player'))
+    expect(published.terrainAreas).toMatchObject([{ id: 'stream', fluid: { liquid: 'coolant', mode: 'canal', bank: 'metal',
+      speed: 0.475, depth: 0.623, surfaceElevation: 0.85, bankWidth: 0.085 } }])
+    expect(JSON.stringify(published.terrainAreas)).not.toMatch(/gm-volcano|lava|bankOverrides|2345612|centerlineMm/)
+  })
+
   it('round-trips PNG and GLB bytes through ZIP entries with safe names', () => {
     const doc = sampleWorld()
     const archive = exportProjectArchiveV2(doc)
@@ -117,6 +139,21 @@ describe('v2 project archive', () => {
     const centralOffset = header.getUint32(bytes.byteLength - 6, true)
     header.setUint32(centralOffset + 24, 128 * 1024 * 1024 + 1, true)
     expect(() => importProjectArchiveV2(bytes)).toThrow(/128 MB/)
+  })
+
+  it('rejects corrupt binaries even when names and media references still match', () => {
+    const doc = sampleWorld()
+    const files = unzipSync(exportProjectArchiveV2(doc))
+    const paths = Object.keys(files)
+    const png = paths.find(path => path.endsWith('.png'))!
+    const model = paths.find(path => path.endsWith('.glb'))!
+    files[png][files[png].length - 1] ^= 1
+    expect(() => importProjectArchiveV2(zipSync(files))).toThrow(/CRC/)
+    files[png] = pngBytes
+    files[model][0] = 0
+    expect(() => importProjectArchiveV2(zipSync(files))).toThrow(/GLB/)
+    doc.assets.fresco.pixelWidth = 2
+    expect(() => exportProjectArchiveV2(doc)).toThrow(/dimensions/)
   })
 
   it('rejects files that inflate beyond the declared size', () => {
@@ -195,6 +232,43 @@ describe('v2 project storage', () => {
 })
 
 describe('v2 audience-filtered exporters', () => {
+  it('delivers real grid and footprint sizes in metres without alternate poses or library metadata', () => {
+    const doc = sampleWorld()
+    doc.grid = { kind: 'square', unit: 'ft', sizeMm: 1524, originMm: { x: -762, y: 305 } }
+    const prop = doc.props[0]
+    prop.token = { footprint: { mode: 'cells', columns: 2, rows: 1 }, appearance: {
+      poseId: 'private-pose', poses: [{ id: 'private-pose', name: '保密造型', modelAssetId: prop.modelAssetId!,
+        textureAssetId: 'fresco', sizeMm: prop.sizeMm }],
+    } }
+    prop.textureAssetId = 'fresco'
+    const bundle = buildScene3DBundle(filterWorldForAudience(doc, 'player'))
+    expect(bundle.grid).toEqual({ kind: 'square', size: 1.524, origin: { x: -.762, y: 1.2, z: .305 } })
+    expect(bundle.props[0].footprint).toEqual({ width: 3.048, depth: 1.524, columns: 2, rows: 1 })
+    expect(JSON.stringify(bundle)).not.toMatch(/private-pose|保密造型|appearance/)
+  })
+
+  it.each([1000, 1500, 1524])('uses the same %i mm grid frame for the bitmap, walls, doors, object sightlines and lights', sizeMm => {
+    const doc = sampleWorld()
+    doc.grid = { sizeMm, kind: 'square', unit: 'm', originMm: { x: -675, y: 400 } }
+    doc.props[0].sightlineSegmentsMm = [[{ x: 0, y: 0 }, { x: 100, y: 0 }]]
+    const view = filterWorldForAudience(doc, 'player')
+    const boundsMm = { x: -3000, y: 2000, width: 9000, height: 8500 }
+    for (const pixelsPerGrid of [72, 144]) {
+      const result = buildUvttDocument(view, { pixelsPerGrid, boundsMm })
+      const { map_origin: origin, map_size: extent } = result.resolution
+      expect(origin).toEqual({ x: -2325 / sizeMm, y: 1600 / sizeMm })
+      expect(extent).toEqual({ x: 9000 / sizeMm, y: 8500 / sizeMm })
+      const px = (p: PointMm) => (p.x - origin.x) * result.resolution.pixels_per_grid
+      const factor = pixelsPerGrid / sizeMm
+      expect(px(result.line_of_sight[0][0])).toBeCloseTo(1000 * factor)
+      expect(px(result.portals[0].position)).toBeCloseTo(2500 * factor)
+      expect(px(result.objects_line_of_sight[0][0])).toBeCloseTo(3000 * factor)
+      expect(px(result.lights[0].position)).toBeCloseTo(2000 * factor)
+      expect(result.lights[0].range * pixelsPerGrid).toBeCloseTo(1500 * factor)
+      expect(result.portals).toHaveLength(1)
+    }
+  })
+
   it('keeps a hidden doorway solid and exports only public portals and lights in UVTT', () => {
     const doc = sampleWorld()
     const view = filterWorldForAudience(doc, 'player')
@@ -448,5 +522,29 @@ describe('v2 exporter plugins', () => {
     expect(await createGlbExporter(() => group).exportView(view)).toMatchObject({
       filename: `${view.name}.glb`, mimeType: 'model/gltf-binary', data: glb,
     })
+
+    const water = new Mesh(geometry.clone(), new MeshStandardMaterial({ vertexColors: true }))
+    water.name = 'water-surface'
+    water.userData.fluidAreaId = 'gm-only-id'
+    const count = water.geometry.attributes.position.count
+    water.geometry.setAttribute('color', new Float32BufferAttribute(new Float32Array(3 * count).fill(0.4), 3))
+    water.geometry.setAttribute('fluidControl', new Float32BufferAttribute(new Float32Array(4 * count), 4))
+    water.geometry.setAttribute('fluidFlow', new Float32BufferAttribute(new Float32Array(4 * count), 4))
+    const rock = new Mesh(geometry, material)
+    rock.name = 'river-stone'
+    rock.visible = false
+    rock.userData.fluidDecoration = true
+    group.add(water, rock)
+    const exported = await exportThreeGroupToGlb(group)
+    const text = new TextDecoder().decode(exported.subarray(20, 20 + new DataView(exported.buffer).getUint32(12, true)))
+    expect(text).toContain('river-stone')
+    expect(text).toContain('COLOR_0')
+    expect(text).not.toMatch(/fluidControl|fluidFlow|gm-only-id|fluidDecoration/i)
+    const model = JSON.parse(text)
+    const surface = model.nodes.find((node: { name: string }) => node.name === 'water-surface')
+    expect(model.meshes[surface.mesh].primitives[0].attributes).not.toHaveProperty('TEXCOORD_0')
+    expect(water.geometry.hasAttribute('fluidFlow')).toBe(true)
+    expect(water.geometry.hasAttribute('uv')).toBe(true)
+    expect(rock.visible).toBe(false)
   })
 })

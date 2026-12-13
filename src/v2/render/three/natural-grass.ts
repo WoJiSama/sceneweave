@@ -1,0 +1,330 @@
+import * as THREE from 'three'
+import { pointInResolvedMask } from '@sceneweave/core'
+import type { NaturalSurfaceV2, WorldViewV2 } from '@sceneweave/core'
+import type { NaturalField, NaturalSample, TerrainBoundsM } from '@sceneweave/terrain'
+import { GrassFootprints, grassFootprintShader } from './grass-footprints.js'
+import { terrainNoise, terrainRandom } from './natural-textures.js'
+import type { ThreeQuality } from './prop-adapter.js'
+import type { ResourceTracker } from './resource-tracker.js'
+
+const chunkSize = 5
+const grassQuality = {
+  balanced: { grid: 23, blades: 3, near: 9, far: 19, visible: 18, cache: 42 },
+  high: { grid: 27, blades: 4, near: 12, far: 25, visible: 26, cache: 64 },
+} as const
+
+const grassAttributes = /* glsl */ `
+attribute vec4 grassAnchor;
+attribute vec4 grassTraits;
+attribute vec3 grassGroundTint;
+uniform float grassTime, grassHeight, grassGust;
+uniform vec2 grassWind;
+uniform vec2 grassRange;
+varying vec3 vGrassColor;
+varying vec3 vGrassGround;
+`
+
+const grassVertex = /* glsl */ `
+float blade = position.z;
+float variety = fract(grassAnchor.w * 2.463 + blade * 0.38197);
+float angle = grassAnchor.w * 6.28318530718 + blade * 2.39996 + (variety - 0.5) * 0.72;
+vec2 growth = vec2(cos(angle), sin(angle));
+vec2 across = vec2(growth.y, -growth.x);
+float lod = 1.0 - smoothstep(grassRange.x, grassRange.y, distance(cameraPosition, grassAnchor.xyz));
+float height = grassHeight * grassTraits.x * mix(0.54, 1.20, variety);
+vec2 leafOffset = growth * mix(0.017, 0.089, variety) * (0.55 + 0.48 * grassTraits.x);
+vec2 root = grassAnchor.xz + leafOffset;
+float time = grassTime;
+vec2 wavePoint = mod(grassAnchor.xz, 4096.0);
+float phase = dot(wavePoint, vec2(1.32, 0.68)) - time * 2.1;
+float broad = 0.46 + 0.54 * sin(phase * 0.44 + sin(phase * 0.18) * 1.1);
+float wave = sin(phase + blade * 0.29) * (0.32 + grassGust * 0.53 * broad);
+vec2 wind = grassWind * (0.25 + wave + broad * 0.36 * grassGust);
+vec3 pressure = vec3(0.0);
+#ifdef SCENEWEAVE_GRASS_BEND
+  pressure = grassPressure(grassAnchor.xz, time);
+#endif
+float h = position.y;
+float scaledHeight = height * lod;
+float rise = scaledHeight * (1.0 - 0.86 * pressure.z);
+vec2 sway = scaledHeight * (growth * mix(0.30, 0.92, variety) + wind + pressure.xy * 1.12);
+float width = mix(0.007, 0.014, variety) * min(2.2, sqrt(height * 4.5)) * lod;
+float bladeWidth = width * mix(0.30 + 1.40 * h, 1.03 - 0.72 * h, smoothstep(0.11, 0.77, h));
+vec2 ground = root + sway * h * h + across * (position.x * bladeWidth + grassTraits.y * h * h * width * 0.6);
+vec3 grassPosition = vec3(ground.x, grassAnchor.y + dot(leafOffset, grassTraits.zw) + h * rise, ground.y);
+vec3 tangent = vec3(2.0 * h * sway.x, max(0.001, rise), 2.0 * h * sway.y);
+vec3 objectNormal = normalize(cross(vec3(across.x, position.x * 0.28, across.y), tangent));
+vGrassColor = vec3(h, variety, grassTraits.y);
+vGrassGround = grassGroundTint;
+`
+
+const grassFragment = /* glsl */ `
+uniform vec3 grassRootColor, grassTipColor;
+uniform float grassSheen;
+varying vec3 vGrassColor;
+varying vec3 vGrassGround;
+`
+
+const grassColor = /* glsl */ `
+float bladeTip = smoothstep(0.05, 1.0, vGrassColor.x);
+vec3 bladeRoot = mix(grassRootColor * 1.08, vGrassGround * 1.05, 0.42);
+vec3 bladeColor = mix(bladeRoot, grassTipColor, bladeTip * mix(0.75, 1.0, vGrassColor.z));
+float variation = mix(0.86, 1.15, fract(vGrassColor.y + vGrassColor.z * 0.64));
+bladeColor *= variation;
+diffuseColor.rgb *= bladeColor;
+`
+
+interface GrassChunk {
+  mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshStandardMaterial>
+  count: number
+}
+
+type GroundHeight = (xM: number, zM: number) => number | undefined
+type GrassBudget = typeof grassQuality[keyof typeof grassQuality]
+
+function bladeGeometry(blades: number) {
+  const positions = [], indices = []
+  for (let blade = 0; blade < blades; blade++) {
+    const offset = positions.length / 3
+    for (const h of [0, 0.34, 0.71]) positions.push(-1, h, blade, 1, h, blade)
+    positions.push(0, 1, blade)
+    indices.push(offset, offset + 1, offset + 2, offset + 1, offset + 3, offset + 2,
+      offset + 2, offset + 3, offset + 4, offset + 3, offset + 5, offset + 4, offset + 4, offset + 5, offset + 6)
+  }
+  return { positions: new Float32Array(positions), indices: new Uint16Array(indices) }
+}
+
+export class NaturalGrassRendering {
+  readonly group = new THREE.Group()
+  private readonly budget: GrassBudget
+  private readonly material: THREE.MeshStandardMaterial
+  private readonly bladeMesh: ReturnType<typeof bladeGeometry>
+  private readonly footprints?: GrassFootprints
+  private readonly time = { value: 0 }
+  private readonly chunks = new Map<string, GrassChunk>()
+  private readonly emptyChunks = new Set<string>()
+  private readonly outsideView = new Set<string>()
+  private readonly candidates: { x: number; z: number; distance: number }[] = []
+  private readonly boundsBox = new THREE.Box3()
+  private readonly frustum = new THREE.Frustum()
+  private readonly projection = new THREE.Matrix4()
+  private readonly cameraPosition = new THREE.Vector3(Infinity, Infinity, Infinity)
+  private readonly cameraRotation = new THREE.Quaternion()
+  private readonly protectedAreas: { mask: WorldViewV2['privacyMasks'][number]; minX: number; maxX: number; minZ: number; maxZ: number }[]
+  private aspect = 0
+  private fov = 0
+  private pending = false
+  private visibleChunks = 0
+  private visibleTufts = 0
+
+  constructor(view: WorldViewV2, private readonly settings: NaturalSurfaceV2, private readonly field: NaturalField,
+    private readonly bounds: TerrainBoundsM, private readonly elevations: [number, number], private readonly groundAt: GroundHeight,
+    quality: ThreeQuality, private readonly tracker: ResourceTracker) {
+    this.group.name = 'natural-grass'
+    this.group.userData.ignorePlacement = true
+    this.group.userData.viewportOnly = true
+    this.budget = grassQuality[quality]
+    this.bladeMesh = bladeGeometry(this.budget.blades)
+    this.protectedAreas = view.audience === 'player' ? view.privacyMasks.map(mask => {
+      const xs = mask.outerMm.map(point => point.x), zs = mask.outerMm.map(point => point.y)
+      return { mask, minX: Math.min(...xs), maxX: Math.max(...xs), minZ: Math.min(...zs), maxZ: Math.max(...zs) }
+    }) : []
+    const grass = settings.grass
+    this.material = tracker.trackMaterial(new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, roughness: 0.85 }))
+    this.material.name = 'Natural grass blades'
+    const angle = THREE.MathUtils.degToRad(grass.windAngleDeg)
+    const uniforms = {
+      grassTime: this.time, grassHeight: { value: grass.heightMm / 1000 }, grassGust: { value: grass.gust },
+      grassWind: { value: new THREE.Vector2(Math.cos(angle), Math.sin(angle)).multiplyScalar(grass.windStrength) },
+      grassRange: { value: new THREE.Vector2(this.budget.near, this.budget.far) },
+      grassRootColor: { value: new THREE.Color(grass.rootColor) }, grassTipColor: { value: new THREE.Color(grass.tipColor) },
+      grassSheen: { value: grass.sheen },
+    }
+    const recovery = Math.max(0.05, grass.recoverySec)
+    if (grass.bend > 0) {
+      this.footprints = new GrassFootprints(bounds.minX, bounds.minZ, recovery)
+      tracker.trackTexture(this.footprints.texture)
+    }
+    this.material.customProgramCacheKey = () => this.footprints ? 'sceneweave-grass-bend' : 'sceneweave-grass'
+    this.material.onBeforeCompile = shader => {
+      Object.assign(shader.uniforms, uniforms)
+      const bend = this.footprints ? `#define SCENEWEAVE_GRASS_BEND\n${grassFootprintShader}` : ''
+      if (this.footprints) Object.assign(shader.uniforms, {
+        grassFootprints: { value: this.footprints.texture }, grassFootprintOrigin: { value: this.footprints.origin },
+        grassBend: { value: new THREE.Vector2(grass.bend, recovery) },
+      })
+      shader.vertexShader = `${bend}\n${grassAttributes}\n${shader.vertexShader}`
+        .replace('#include <beginnormal_vertex>', grassVertex)
+        .replace('#include <begin_vertex>', 'vec3 transformed = grassPosition;')
+      shader.fragmentShader = `${grassFragment}\n${shader.fragmentShader}`
+        .replace('#include <color_fragment>', `#include <color_fragment>\n${grassColor}`)
+        .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\nnormal = normalize(normal + mat3(viewMatrix) * vec3(0.0, 0.63, 0.0));')
+        .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor -= grassSheen * (0.30 + 0.28 * bladeTip);')
+    }
+  }
+
+  private isProtected(x: number, z: number): boolean {
+    return this.protectedAreas.some(({ mask, minX, maxX, minZ, maxZ }) =>
+      x >= minX && x <= maxX && z >= minZ && z <= maxZ && pointInResolvedMask(mask, { x, y: z }))
+  }
+
+  private createChunk(cx: number, cz: number): GrassChunk | undefined {
+    const { seed, grass } = this.settings, { grid } = this.budget
+    const total = grid * grid
+    const order = Uint16Array.from({ length: total }, (_, i) => i)
+    const chunkSeed = Math.floor(terrainRandom(cx, cz, seed) * 0x7fffffff)
+    // Keep the lower-detail prefix representative of the whole chunk.
+    for (let i = total - 1; i > 0; i--) {
+      const j = Math.floor(terrainRandom(i, 17, chunkSeed) * (i + 1))
+      const before = order[i]; order[i] = order[j]; order[j] = before
+    }
+    const anchor = [], traits = [], tint = []
+    const color = new THREE.Color()
+    const { minX, minZ, maxX, maxZ } = this.bounds
+    let low = Infinity, high = -Infinity, sample: NaturalSample | undefined
+    for (const i of order) {
+      const gx = cx * grid + i % grid, gz = cz * grid + Math.floor(i / grid)
+      const cellX = gx / grid * chunkSize, cellZ = gz / grid * chunkSize
+      const cellSize = chunkSize / grid, warp = cellSize * (0.78 + 1.05 * grass.clumping)
+      const xMm = Math.round((cellX + cellSize * terrainRandom(gx, gz, seed + 51) +
+        warp * (terrainNoise(cellX * 2.7, cellZ * 2.7, seed + 51) - 0.5)) * 1000)
+      const zMm = Math.round((cellZ + cellSize * terrainRandom(gz, gx, seed + 613) +
+        warp * (terrainNoise(cellX * 2.7, cellZ * 2.7, seed + 613) - 0.5)) * 1000)
+      const x = xMm / 1000, z = zMm / 1000
+      if (x < minX || x > maxX || z < minZ || z > maxZ || this.isProtected(xMm, zMm)) continue
+      sample = this.field.sample(xMm, zMm, sample)
+      const place = sample.grass * grass.density
+      if (terrainRandom(gx, gz, seed + 127) >= place) continue
+      const height = this.groundAt(x, z)
+      if (height === undefined) continue
+      const y = height - 0.010
+      anchor.push(x, y, z, terrainRandom(gz, gx, seed + 433))
+      const patch = terrainNoise(x * 0.66, z * 0.66, seed + 77) * 0.70 + terrainNoise(x * 2.8, z * 2.8, seed + 47) * 0.30
+      const variation = terrainRandom(gx, gz, seed + 241)
+      const colony = THREE.MathUtils.lerp(variation, patch, 0.44 + grass.clumping * 0.56)
+      const stem = THREE.MathUtils.smoothstep(colony, 0.40, 0.76)
+      const scale = (0.27 + 0.98 * stem) * (0.77 + variation * 0.46) * (1 - sample.wear * 0.48)
+      const slopeX = ((this.groundAt(x + 0.056, z) ?? height) - height) / 0.056
+      const slopeZ = ((this.groundAt(x, z + 0.056) ?? height) - height) / 0.056
+      traits.push(scale, patch, THREE.MathUtils.clamp(slopeX, -2.5, 2.5), THREE.MathUtils.clamp(slopeZ, -2.5, 2.5))
+      color.set(sample.color)
+      tint.push(Math.round(color.r * 255), Math.round(color.g * 255), Math.round(color.b * 255))
+      low = Math.min(low, y); high = Math.max(high, y)
+    }
+    const count = anchor.length / 4
+    if (!count) return
+    const geometry = this.tracker.trackGeometry(new THREE.InstancedBufferGeometry())
+    geometry.setIndex(new THREE.BufferAttribute(this.bladeMesh.indices.slice(), 1))
+    geometry.setAttribute('position', new THREE.BufferAttribute(this.bladeMesh.positions.slice(), 3))
+    geometry.setAttribute('grassAnchor', new THREE.InstancedBufferAttribute(new Float32Array(anchor), 4))
+    geometry.setAttribute('grassTraits', new THREE.InstancedBufferAttribute(new Float32Array(traits), 4))
+    geometry.setAttribute('grassGroundTint', new THREE.InstancedBufferAttribute(new Uint8Array(tint), 3, true))
+    geometry.instanceCount = count
+    const lift = grass.heightMm / 1000 * 2.2, padding = lift * 1.25 + 0.16
+    geometry.boundingBox = new THREE.Box3(new THREE.Vector3(cx * chunkSize - padding, low, cz * chunkSize - padding),
+      new THREE.Vector3((cx + 1) * chunkSize + padding, high + lift, (cz + 1) * chunkSize + padding))
+    geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new THREE.Sphere())
+    const mesh = new THREE.Mesh(geometry, this.material)
+    mesh.name = 'natural-grass-chunk'
+    mesh.raycast = () => {}
+    mesh.castShadow = false
+    mesh.receiveShadow = true
+    this.group.add(mesh)
+    return { mesh, count }
+  }
+
+  update(camera: THREE.PerspectiveCamera, elapsedSec: number): void {
+    this.time.value = elapsedSec
+    this.footprints?.upload()
+    const framingChanged = this.aspect !== camera.aspect || this.fov !== camera.fov ||
+      this.cameraPosition.distanceToSquared(camera.position) >= 0.0025 || this.cameraRotation.angleTo(camera.quaternion) >= 0.008
+    if (!this.pending && !framingChanged) return
+    if (framingChanged) this.outsideView.clear()
+    this.pending = false
+    this.aspect = camera.aspect; this.fov = camera.fov
+    this.cameraPosition.copy(camera.position); this.cameraRotation.copy(camera.quaternion)
+    camera.updateMatrixWorld()
+    this.frustum.setFromProjectionMatrix(this.projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse))
+    const near = this.budget.near, far = this.budget.far
+    const { bounds, candidates } = this
+    const x0 = Math.floor(Math.max(bounds.minX, camera.position.x - far) / chunkSize)
+    const z0 = Math.floor(Math.max(bounds.minZ, camera.position.z - far) / chunkSize)
+    const x1 = Math.ceil(Math.min(bounds.maxX, camera.position.x + far) / chunkSize)
+    const z1 = Math.ceil(Math.min(bounds.maxZ, camera.position.z + far) / chunkSize)
+    candidates.length = 0
+    for (let z = z0; z < z1; z++) for (let x = x0; x < x1; x++) {
+      this.boundsBox.min.set(x * chunkSize - 0.25, this.elevations[0], z * chunkSize - 0.25)
+      this.boundsBox.max.set((x + 1) * chunkSize + 0.25, this.elevations[1], (z + 1) * chunkSize + 0.25)
+      const distance = this.boundsBox.distanceToPoint(camera.position)
+      if (distance < far && this.frustum.intersectsBox(this.boundsBox)) candidates.push({ x, z, distance })
+    }
+    candidates.sort((a, b) => a.distance - b.distance)
+    for (const chunk of this.chunks.values()) chunk.mesh.visible = false
+    this.visibleChunks = this.visibleTufts = 0
+    let builds = 3
+    for (const { x, z, distance } of candidates) {
+      if (this.visibleChunks >= this.budget.visible) break
+      const key = `${x},${z}`
+      if (this.outsideView.has(key)) continue
+      if (this.emptyChunks.delete(key)) {
+        this.emptyChunks.add(key)
+        continue
+      }
+      let chunk = this.chunks.get(key)
+      if (chunk === undefined) {
+        if (builds <= 0) { this.pending = true; continue }
+        chunk = this.createChunk(x, z)
+        builds--
+      } else this.chunks.delete(key)
+      if (!chunk) {
+        this.emptyChunks.add(key)
+        continue
+      }
+      this.chunks.set(key, chunk)
+      if (!this.frustum.intersectsBox(chunk.mesh.geometry.boundingBox!)) {
+        this.outsideView.add(key)
+        continue
+      }
+      const fraction = 1 - 0.84 * THREE.MathUtils.smoothstep(distance, near * 0.63, far)
+      chunk.mesh.geometry.instanceCount = Math.max(1, Math.round(chunk.count * fraction))
+      chunk.mesh.visible = true
+      this.visibleChunks++
+      this.visibleTufts += chunk.mesh.geometry.instanceCount
+    }
+    for (const [key, chunk] of this.chunks) {
+      if (this.chunks.size <= this.budget.cache) break
+      if (chunk.mesh.visible) continue
+      this.group.remove(chunk.mesh)
+      this.tracker.disposeGeometry(chunk.mesh.geometry)
+      this.chunks.delete(key)
+    }
+    // Remember every empty candidate a stationary camera can see, without keeping empty meshes.
+    const emptyLimit = (Math.ceil(far * 2 / chunkSize) + 2) ** 2
+    for (const key of this.emptyChunks) {
+      if (this.emptyChunks.size <= emptyLimit) break
+      this.emptyChunks.delete(key)
+    }
+  }
+
+  stamp(xM: number, yM: number, zM: number, elapsedSec: number, radiusM = 0, fromX = xM, fromZ = zM): void {
+    if (!this.footprints || ![xM, yM, zM, elapsedSec, radiusM, fromX, fromZ].every(Number.isFinite)) return
+    const ground = this.groundAt(xM, zM)
+    if (ground === undefined || Math.abs(yM - ground) > 0.52 || this.isProtected(Math.round(xM * 1000), Math.round(zM * 1000))) return
+    const radius = this.settings.grass.radiusMm / 1000 + THREE.MathUtils.clamp(radiusM, 0, 2)
+    // A direct edit across the map is a fresh contact. Only trace reasonably local drags.
+    if (Math.hypot(xM - fromX, zM - fromZ) > 8) { fromX = xM; fromZ = zM }
+    this.footprints.stamp(fromX, fromZ, xM, zM, radius, elapsedSec)
+  }
+
+  inherit(previous: NaturalGrassRendering | undefined): void {
+    if (previous?.footprints) this.footprints?.inherit(previous.footprints)
+  }
+
+  pressureAt(xM: number, zM: number, elapsedSec: number): number {
+    return (this.footprints?.pressureAt(xM, zM, elapsedSec) ?? 0) * this.settings.grass.bend
+  }
+
+  stats() {
+    return { chunks: this.visibleChunks, tufts: this.visibleTufts, cachedChunks: this.chunks.size }
+  }
+}

@@ -8,6 +8,7 @@ const root = new URL('../', import.meta.url)
 const viewport = { width: 1280, height: 800 }
 const sampleFrames = 60
 const warmupFrames = 10
+const sustained = process.argv.includes('--sustained')
 const propSizes = {
   'trestle-table': [1800, 850, 760],
   barrel: [580, 580, 850],
@@ -138,7 +139,7 @@ async function launchBrowser() {
   }
 }
 
-async function sampleMotion(page, canvas, mode) {
+async function sampleMotion(page, canvas, mode, count) {
   const box = await canvas.boundingBox()
   if (!box) throw new Error(`The ${mode} canvas is not visible.`)
   const is2D = mode === '2d'
@@ -151,18 +152,26 @@ async function sampleMotion(page, canvas, mode) {
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
   await page.mouse.down({ button })
   try {
-    return await gesture.evaluate(async ({ element, down }, { is2D, sampleFrames, warmupFrames }) => {
+    return await gesture.evaluate(async ({ element, down }, { is2D, count, sampleFrames, warmupFrames }) => {
       if (!down || !element.hasPointerCapture(down.pointerId)) throw new Error('Studio did not capture the benchmark pointer.')
       const { pointerId, pointerType, isPrimary, buttons, clientX, clientY } = down
       const pointer = { bubbles: true, cancelable: true, pointerId, pointerType, isPrimary, buttons, clientX, clientY }
       const frameDeltasMs = []
       const panFrames = 40
       let previousTime
+      let lastRender = -1
       // The real press establishes pointer capture. Dispatch movement in page so each frame receives input.
-      for (let frame = -warmupFrames; frame <= sampleFrames; frame++) {
+      for (let frame = -warmupFrames; frame <= count; frame++) {
         const time = await new Promise(resolve => requestAnimationFrame(resolve))
+        if (!is2D && frame >= 0) {
+          const { frame: render, drawCalls, triangles } = window.__sceneweave3dMetrics()
+          if (!Number.isInteger(render) || render <= lastRender || !drawCalls || !triangles) {
+            throw new Error(`Missing WebGL render at motion sample ${frame}.`)
+          }
+          lastRender = render
+        }
         if (frame > 0) frameDeltasMs.push(time - previousTime)
-        if (frame === sampleFrames) break
+        if (frame === count) break
         previousTime = time
         if (is2D && frame >= panFrames) {
           if (frame === panFrames) {
@@ -173,24 +182,28 @@ async function sampleMotion(page, canvas, mode) {
             deltaY: frame < 50 ? -7 : 7,
           }))
         } else {
-          const progress = (frame + warmupFrames) / (warmupFrames + (is2D ? panFrames : sampleFrames) - 1)
+          // Repeat the original sweep at the same speed for the longer orbit.
+          const progress = ((frame + warmupFrames) % (warmupFrames + sampleFrames)) / (warmupFrames + (is2D ? panFrames : sampleFrames) - 1)
           const sweep = is2D ? progress : (1 - Math.cos(progress * Math.PI * 2)) / 2
           pointer.clientX = clientX + (is2D ? 42 : 76) * sweep
           pointer.clientY = clientY + 12 * Math.sin(progress * Math.PI * 2)
           element.dispatchEvent(new PointerEvent('pointermove', { ...pointer, button: -1 }))
         }
       }
-      const webgl = is2D ? null : window.__sceneweave3dMetrics()
+      const webgl = is2D ? null : {
+        ...window.__sceneweave3dMetrics(),
+        bufferWidth: element.width, bufferHeight: element.height,
+      }
       return { frameDeltasMs, webgl }
-    }, { is2D, sampleFrames, warmupFrames })
+    }, { is2D, count, sampleFrames, warmupFrames })
   } finally {
     await page.mouse.up({ button })
     await gesture.dispose()
   }
 }
 
-async function measure(page, cdp, canvas, mode) {
-  const { frameDeltasMs, webgl } = await sampleMotion(page, canvas, mode)
+async function measure(page, cdp, canvas, mode, count = sampleFrames) {
+  const { frameDeltasMs, webgl } = await sampleMotion(page, canvas, mode, count)
   const { metrics } = await cdp.send('Performance.getMetrics')
   const heap = Object.fromEntries(metrics.map(({ name, value }) => [name, value]))
   if (!(heap.JSHeapUsedSize > 0 && heap.JSHeapTotalSize >= heap.JSHeapUsedSize)) {
@@ -206,10 +219,12 @@ async function measure(page, cdp, canvas, mode) {
   const sorted = frameDeltasMs.toSorted((a, b) => a - b)
   const middle = (sorted.length - 1) / 2
   return {
-    mode: mode === '2d' ? '2d' : '3d', ...webgl, frameDeltasMs,
+    mode: mode === '2d' ? '2d' : '3d', ...webgl, sampleFrames: count, frameDeltasMs,
     fpsAvg: 1000 * frameDeltasMs.length / frameDeltasMs.reduce((sum, delta) => sum + delta, 0),
     frameP50Ms: (sorted[Math.floor(middle)] + sorted[Math.ceil(middle)]) / 2,
     frameP95Ms: sorted[Math.ceil(sorted.length * 0.95) - 1],
+    frameP99Ms: sorted[Math.ceil(sorted.length * 0.99) - 1],
+    framesOver10Ms: sorted.filter(delta => delta > 10).length,
     jsHeapUsedMB: heap.JSHeapUsedSize / 1_000_000,
     jsHeapTotalMB: heap.JSHeapTotalSize / 1_000_000,
   }
@@ -243,13 +258,17 @@ async function measureScenario(browser, url, scenario, propCount) {
     for (const [mode, label] of [['high', '高画质'], ['balanced', '流畅模式']]) {
       await quality.getByRole('button', { name: label, exact: true }).click()
       await canvas.waitFor()
-      await page.waitForFunction(mode => {
+      await page.waitForFunction(({ mode, propCount }) => {
         const metrics = window.__sceneweave3dMetrics?.()
-        return metrics?.quality === mode && metrics.drawCalls > 0 && metrics.triangles > 0
-      }, mode, { timeout: 20_000 })
+        return metrics?.quality === mode && metrics.propCount === propCount && metrics.drawCalls > 0 && metrics.triangles > 0
+      }, { mode, propCount }, { timeout: 20_000 })
       await page.waitForLoadState('networkidle')
       await overview.click()
       measurements.push(await measure(page, cdp, canvas, mode))
+      if (sustained && propCount === 2_000 && mode === 'balanced') {
+        await overview.click()
+        measurements.push(await measure(page, cdp, canvas, mode, 1440))
+      }
     }
     const webglRenderer = await canvas.evaluate(element => {
       const gl = element.getContext('webgl2')
@@ -257,6 +276,9 @@ async function measureScenario(browser, url, scenario, propCount) {
       const debug = gl.getExtension('WEBGL_debug_renderer_info')
       return gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER)
     })
+    if (measurements.some(row => row.mode === '3d' && row.propCount !== propCount)) {
+      throw new Error('The mounted prop count changed during the benchmark.')
+    }
     if (errors.length) throw new Error(`Studio page errors: ${errors.join(' | ')}`)
     return { scenario, propCount, roomCount: doc.rooms.length, webglRenderer, measurements }
   } finally {
@@ -268,14 +290,15 @@ function printSummary(report) {
   const lines = [
     `Browser ${report.browserChannel} ${report.browserVersion} · ${report.viewport.width}×${report.viewport.height} · ${report.webglRenderer}`,
     '',
-    '| Scenario | Props | Mode | FPS avg | P50 (ms) | P95 (ms) | Draw calls | Triangles | Geometries | Textures | JS heap used / total (MB) |',
-    '| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Scenario | Props | Mode | FPS avg | P50 (ms) | P95 (ms) | P99 (ms) | Over 10 ms | Draw calls | Triangles | Geometries | Textures | JS heap used / total (MB) |',
+    '| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ]
   for (const { scenario, propCount, measurements } of report.scenarios) {
     for (const row of measurements) {
-      const mode = row.quality ? `3D ${row.quality}` : '2D'
+      const mode = row.quality ? `3D ${row.quality}${row.sampleFrames > sampleFrames ? ' sustained' : ''}` : '2D'
       const columns = [
         scenario, propCount, mode, row.fpsAvg.toFixed(2), row.frameP50Ms.toFixed(2), row.frameP95Ms.toFixed(2),
+        row.frameP99Ms.toFixed(2), `${row.framesOver10Ms}/${row.sampleFrames}`,
         row.drawCalls ?? '—', row.triangles ?? '—', row.geometries ?? '—', row.textures ?? '—',
         `${row.jsHeapUsedMB.toFixed(1)} / ${row.jsHeapTotalMB.toFixed(1)}`,
       ]

@@ -55,7 +55,7 @@ export function generateWilderness(scene: ScenePlan) {
       polygonMm: [point(0.78, 0), point(1, 0), point(1, 0.17), point(0.90, 0.22), point(0.81, 0.15)] },
   ]
   const patches: TerrainAreaV2[] = hills.map((patch, i) => ({ ...patch,
-    floorId, priority: i + 1, kind: 'ground', visibility: 'public' }))
+    floorId, priority: i + 1, kind: 'ground', visibility: 'public', ...(patch.id === 'sand-bank' && { fluidContact: 'sand' }) }))
   doc.terrainAreas.push(...patches)
 
   const crossX = rng.snap(width * 0.5 + rng.int(-450, 450))
@@ -67,7 +67,8 @@ export function generateWilderness(scene: ScenePlan) {
     { x: crossX, y: crossY - 1500 }, { x: crossX, y: crossY + 1500 },
     { x: crossX - bend, y: rng.snap(height * 0.78) }, { x: crossX + bend, y: height }]
   const water: TerrainAreaV2 = { id: coastal ? 'tidal-channel' : 'stream', floorId, kind: 'water', material: 'water-stream', priority: 4,
-    elevationMm: -350, visibility: 'public', polygonMm: [...reaches.map(({ x, y }) => ({ x: x - halfWidth, y })),
+    elevationMm: -350, visibility: 'public', fluid: { liquid: 'water', mode: 'river', bank: 'auto', centerlineMm: reaches, widthMm: halfWidth * 2 },
+    polygonMm: [...reaches.map(({ x, y }) => ({ x: x - halfWidth, y })),
       ...reaches.toReversed().map(({ x, y }) => ({ x: x + halfWidth, y }))] }
   doc.terrainAreas.push(water)
   const west = { x: crossX - halfWidth - 950, y: crossY }

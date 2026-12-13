@@ -1,10 +1,15 @@
-import { isLayerHidden, measurePathDeckMm, pointInResolvedMask, transformPropSightlinesToWorldMm } from '@sceneweave/core'
+import { getTacticalGrid, getTokenFootprintMm, hexCellCenterMm, hexCellCornersMm, isLayerHidden, isLayerLocked, measurePathDeckMm,
+  pointInResolvedMask, propRotationAxes, transformPropSightlinesToWorldMm } from '@sceneweave/core'
 import type {
-  ArtStyle2D, BoundsMm, EmbeddedAssetV2, Id, MaterialCategory, OpeningV2, PathSectionMm, PathV2, PointMm,
-  PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, TerrainAreaV2, TerrainHeightfieldV2, WallV2, WorldViewV2,
+  ArtStyle2D, BoundsMm, EmbeddedAssetV2, Id, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
+  PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, WallV2, WorldViewV2,
 } from '@sceneweave/core'
-import { decodeHeightfieldRle, hasNonZeroHeightfield, sampleHeightfieldNormal, type TerrainBrushMode } from '@sceneweave/terrain'
+import { decodeHeightfieldRle, hasNonZeroHeightfield, sampleHeightfieldNormal, terrainAreaOrder, usesNaturalSurfaceColor, type TerrainBrushMode } from '@sceneweave/terrain'
+import { canvasFluidField, paintFluid } from './fluid-paint.js'
+import { drawNaturalGround2D } from './natural-paint.js'
 import type { HitResult2D } from './editor2d.js'
+import type { SnapGuide2D } from './snap2d.js'
+import { boundsOfPlanPoints, MIN_INDEXED_ITEMS, overlapBounds, pointBounds, spatialQuery } from './spatial-index2d.js'
 
 export interface Viewport2D {
   centerMm: PointMm
@@ -31,24 +36,157 @@ export interface CanvasOverlayDrawContextV2 {
 
 export type CanvasOverlayDrawerV2 = (context: CanvasOverlayDrawContextV2) => void
 
-type PropAppearance2D = Pick<PropV2, 'category' | 'rotationDeg' | 'sizeMm' | 'positionMm' | 'scale' | 'textureAssetId' | 'tint'>
+export type PropAppearance2D = Pick<PropV2, 'category' | 'rotationDeg' | 'sizeMm' | 'positionMm' | 'scale' | 'textureAssetId' | 'tint' | 'token'>
+
+export interface SelectionHandle2D {
+  kind: 'vertex' | 'midpoint' | 'start' | 'end' | 'opening-edge' | 'rotation' | 'scale'
+  /** Midpoints use the starting vertex of the edge. Scale corners run clockwise from local top-left. */
+  index: number
+  pointMm: PointMm
+  /** Canvas-local CSS pixels at the viewport used to compute this handle. */
+  screenPx: { x: number; y: number }
+}
 
 export type PreviewOverlay2D = (
+  | { kind?: 'overlay' }
   | { kind: 'rect'; startMm: PointMm; endMm: PointMm }
   | { kind: 'line'; startMm: PointMm; endMm: PointMm; widthMm?: number }
-  | { kind: 'polygon' | 'polyline'; pointsMm: PointMm[]; widthMm?: number }
+  | { kind: 'polygon' | 'polyline'; pointsMm: readonly PointMm[]; widthMm?: number; freehand?: boolean }
   | { kind: 'wallSnap'; pointMm: PointMm; angleRad: number; widthMm: number; opening: OpeningV2['kind'] }
-  | { kind: 'prop'; prop: PropAppearance2D }
+  | { kind: 'prop'; prop: PropAppearance2D; group?: readonly PropAppearance2D[] }
   | { kind: 'light'; pointMm: PointMm; radiusMm: number }
   | { kind: 'note'; pointMm: PointMm }
   | { kind: 'sightline'; startMm: PointMm; endMm: PointMm }
   | { kind: 'terrainBrush'; pointMm: PointMm; radiusMm: number; mode: TerrainBrushMode }
-) & { showSightlines?: boolean }
+  | { kind: 'naturalBrush'; pointMm: PointMm; radiusMm: number; mode: NaturalSurfaceStrokeV2['kind']; pointsMm: readonly PointMm[] }
+) & {
+  showSightlines?: boolean
+  handles?: readonly SelectionHandle2D[]
+  hud?: { pointMm: PointMm; text: string }
+  guide?: SnapGuide2D
+  expansion?: { boundsMm: BoundsMm; pointMm: PointMm }
+  sketch?: {
+    pointsMm: readonly PointMm[]
+    placedPointsMm?: readonly PointMm[]
+    cursorMm?: PointMm
+    closed?: boolean
+    closeHover?: boolean
+    invalid?: boolean
+    freehand?: boolean
+  }
+  scatter?: {
+    centerMm: PointMm
+    radiusMm: number
+    pointsMm: readonly PointMm[]
+    stamps?: readonly PropAppearance2D[]
+  }
+}
+
+/** Compute editable handles from the current GM view. The returned indices refer to the supplied geometry. */
+export function computeSelectionHandles2D(view: WorldViewV2, selection: { kind: string; id: Id; wallId?: Id },
+  viewport: Viewport2D): SelectionHandle2D[] {
+  const handles: SelectionHandle2D[] = []
+  if (view.audience !== 'gm' || !Number.isFinite(viewport.zoomPxPerM) || viewport.zoomPxPerM <= 0) return handles
+  const { id, kind } = selection
+  const editable = (entity: { layerId?: Id }) => !isLayerHidden(view.layers, entity.layerId) && !isLayerLocked(view, entity.layerId)
+  function add(kind: SelectionHandle2D['kind'], index: number, x: number, y: number) {
+    const pointMm = { x: Math.round(x) + 0, y: Math.round(y) + 0 }
+    handles.push({ kind, index, pointMm, screenPx: worldMmToScreen(pointMm, viewport) })
+  }
+  let points: readonly PointMm[] | undefined
+  switch (kind) {
+    case 'room': {
+      const room = view.rooms.find(room => room.id === id)
+      if (room && editable(room)) points = room.polygonMm
+      break
+    }
+    case 'terrainArea': {
+      const area = view.terrainAreas.find(area => area.id === id)
+      if (area && editable(area)) points = area.polygonMm
+      break
+    }
+    case 'privacyMask':
+      points = view.privacyMasks.find(mask => mask.id === id)?.outerMm
+      break
+    case 'path': {
+      const path = view.paths.find(path => path.id === id)
+      if (path && editable(path)) points = path.centerlineMm
+      break
+    }
+    case 'wall':
+    case 'opening': {
+      const wall = kind === 'opening' && selection.wallId === undefined
+        ? view.walls.find(wall => wall.openings.some(opening => opening.id === id))
+        : view.walls.find(wall => wall.id === (kind === 'wall' ? id : selection.wallId))
+      if (!wall || !editable(wall)) break
+      const { startMm, endMm } = wall
+      if (kind === 'wall') {
+        add('start', 0, startMm.x, startMm.y)
+        add('end', 1, endMm.x, endMm.y)
+        break
+      }
+      const opening = wall.openings.find(opening => opening.id === id)
+      const dx = endMm.x - startMm.x, dy = endMm.y - startMm.y
+      const length = Math.hypot(dx, dy)
+      if (!opening || !length) break
+      for (const [index, side] of [-1, 1].entries()) {
+        const t = (opening.centerOffsetMm + side * opening.widthMm / 2) / length
+        add('opening-edge', index, startMm.x + dx * t, startMm.y + dy * t)
+      }
+      break
+    }
+    case 'prop': {
+      const prop = view.props.find(prop => prop.id === id)
+      if (!prop || !editable(prop)) break
+      const { width, depth } = propFootprint(prop)
+      const { cos, sin } = propRotationAxes(prop.rotationDeg)
+      const center = prop.positionMm
+      function localHandle(kind: 'scale' | 'rotation', index: number, x: number, y: number) {
+        add(kind, index, center.x + x * cos - y * sin, center.y + x * sin + y * cos)
+      }
+      localHandle('scale', 0, -width / 2, -depth / 2)
+      localHandle('scale', 1, width / 2, -depth / 2)
+      localHandle('scale', 2, width / 2, depth / 2)
+      localHandle('scale', 3, -width / 2, depth / 2)
+      localHandle('rotation', 0, 0, -depth / 2 - 24 * 1000 / viewport.zoomPxPerM)
+      break
+    }
+  }
+  if (points) {
+    for (const [i, p] of points.entries()) add('vertex', i, p.x, p.y)
+    const edgeCount = kind === 'path' ? points.length - 1 : points.length
+    for (let i = 0; i < edgeCount; i++) {
+      const a = points[i], b = points[(i + 1) % points.length]
+      add('midpoint', i, (a.x + b.x) / 2, (a.y + b.y) / 2)
+    }
+  }
+  return handles
+}
+
+/** Pick the closest handle within nine canvas-local CSS pixels, preserving array order on ties. */
+export function hitTestHandle2D(handles: readonly SelectionHandle2D[], screenPoint: { x: number; y: number }): SelectionHandle2D | null {
+  let hit: SelectionHandle2D | null = null
+  let bestDistance = 9
+  for (const handle of handles) {
+    const distance = Math.hypot(handle.screenPx.x - screenPoint.x, handle.screenPx.y - screenPoint.y)
+    if (distance < bestDistance || (!hit && distance === bestDistance)) {
+      hit = handle
+      bestDistance = distance
+    }
+  }
+  return hit
+}
 
 export interface Render2DOptions {
+  /** Temporary host preview, excluded from player images and file exports. */
+  hideFluidDecorations?: boolean
+  showNaturalProtection?: boolean
   overlayDrawers?: readonly CanvasOverlayDrawerV2[]
   showGrid?: boolean
+  showGuides?: boolean
   showSightlines?: boolean
+  grid?: TacticalGridV2
+  /** Legacy size override. Prefer grid for an export-specific grid. */
   gridSizeMm?: number
   selectedId?: Id | null
   selectedItem?: HitResult2D | null
@@ -62,48 +200,105 @@ export interface Render2DOptions {
   transparentBackground?: boolean
 }
 
+type PreviewReplacements<T> = ReadonlyMap<T, T>
+type PositionedReplacements = {
+  props: PreviewReplacements<PropV2>
+  lights: PreviewReplacements<WorldViewV2['lights'][number]>
+  notes: PreviewReplacements<WorldViewV2['notes'][number]>
+}
+
 export interface TextureCache2D {
   get(asset: EmbeddedAssetV2 | undefined): HTMLImageElement | undefined
   preload(assets: Iterable<EmbeddedAssetV2 | undefined>): Promise<void>
 }
 
-export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D {
-  type Entry = { url: string; image?: HTMLImageElement; ready: Promise<void> }
-  const images = new WeakMap<EmbeddedAssetV2, Entry>()
+export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D & { clear(): void } {
+  type Entry = { url: string; image?: HTMLImageElement; ready: Promise<void>; cancel: () => void; asset: WeakRef<EmbeddedAssetV2> }
+  let dormant = new WeakMap<EmbeddedAssetV2, { url: string; image?: WeakRef<HTMLImageElement> }>()
+  let images = new WeakMap<EmbeddedAssetV2, Entry>()
+  const retained = new Set<Entry>()
+  const loading = new Set<Entry>()
+  // Keep recently used editor images strongly reachable. Export uses a short-lived cache for the whole output.
+  const retentionLimit = 192
 
-  function load(asset: EmbeddedAssetV2 | undefined): Entry | undefined {
+  function load(asset: EmbeddedAssetV2 | undefined): Pick<Entry, 'image' | 'ready'> | undefined {
     const url = asset?.dataUrl
     if (typeof Image === 'undefined' || !asset || asset.mimeType === 'model/gltf-binary' || !url
       || !(url.startsWith(`data:${asset.mimeType};base64,`) || url.startsWith('blob:'))) return
     const cached = images.get(asset)
-    if (cached?.url === url) return cached
-
+    if (cached?.url === url) {
+      if (retained.delete(cached)) retained.add(cached)
+      return cached
+    }
+    cached?.cancel()
+    if (cached) retained.delete(cached)
+    images.delete(asset)
+    const previous = dormant.get(asset)
+    if (previous?.url === url) {
+      const image = previous.image?.deref()
+      if (image || !previous.image) return { image, ready: Promise.resolve() }
+    }
     const image = new Image()
+    let resolve!: () => void
+    let active = true
+    const settle = () => {
+      if (!active) return
+      active = false
+      loading.delete(entry)
+      image.onload = null
+      image.onerror = null
+      resolve()
+    }
+    const fail = () => {
+      if (!active) return
+      dormant.set(asset, { url })
+      images.delete(asset)
+      settle()
+    }
     const entry: Entry = {
       url,
-      ready: new Promise(resolve => {
-        const settle = () => {
-          image.onload = null
-          image.onerror = null
-          resolve()
-        }
-        image.onerror = settle
-        image.onload = async () => {
-          try {
-            await image.decode?.()
-            if (image.naturalWidth && image.naturalHeight) entry.image = image
-          } catch {
-            // A failed decode leaves the procedural surface or symbol in place.
-          } finally {
-            settle()
-          }
-          if (entry.image) onImageLoaded?.()
-        }
-      }),
+      asset: new WeakRef(asset),
+      ready: new Promise<void>(done => { resolve = done }),
+      cancel() {
+        settle()
+        image.removeAttribute?.('src')
+      },
+    }
+    image.onerror = fail
+    image.onload = async () => {
+      try {
+        await image.decode?.()
+      } catch {
+        fail()
+        return
+      }
+      if (!active) return
+      if (!image.naturalWidth || !image.naturalHeight) return fail()
+      entry.image = image
+      settle()
+      if (onImageLoaded) {
+        retained.add(entry)
+        trim()
+        onImageLoaded()
+      }
     }
     images.set(asset, entry)
+    if (onImageLoaded) loading.add(entry)
     image.src = url
     return entry
+  }
+
+  function trim() {
+    if (retained.size <= retentionLimit) return
+    for (const entry of retained) {
+      retained.delete(entry)
+      const asset = entry.asset.deref()
+      if (asset && entry.image) {
+        dormant.set(asset, { url: entry.url, image: new WeakRef(entry.image) })
+        images.delete(asset)
+      }
+      if (retained.size <= retentionLimit) break
+    }
   }
 
   return {
@@ -111,10 +306,16 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
     async preload(assets) {
       await Promise.all(Array.from(assets, asset => load(asset)?.ready))
     },
+    clear() {
+      for (const entry of loading) entry.cancel()
+      images = new WeakMap()
+      retained.clear()
+      dormant = new WeakMap()
+    },
   }
 }
 
-const defaultTextureCache = createTextureCache2D()
+const defaultTextureCaches = new WeakMap<CanvasRenderingContext2D, TextureCache2D>()
 const DEG = Math.PI / 180
 const TAU = 2 * Math.PI
 const SELECTION = '#ffd17a'
@@ -383,36 +584,8 @@ function fillSurface(ctx: Context, material: MaterialCategory, style: ArtStyle2D
   }
 }
 
-function shorelineRipples(ctx: Context, points: PointMm[], inset: number, amplitude: number): void {
-  const area = points.reduce((sum, p, i) => {
-    const q = points[(i + 1) % points.length]
-    return sum + p.x * q.y - q.x * p.y
-  }, 0)
-  const sign = Math.sign(area)
-  ctx.beginPath()
-  for (const [i, a] of points.entries()) {
-    const b = points[(i + 1) % points.length]
-    const length = Math.hypot(b.x - a.x, b.y - a.y)
-    const trim = Math.min(inset * 1.6, length * 0.18)
-    if (length < inset * 2) continue
-    const ux = (b.x - a.x) / length
-    const uy = (b.y - a.y) / length
-    const x = a.x - sign * uy * inset
-    const y = a.y + sign * ux * inset
-    const waves = Math.min(64, Math.ceil((length - 2 * trim) / 520))
-    const stride = (length - 2 * trim) / waves
-    ctx.moveTo(x + ux * trim, y + uy * trim)
-    for (let j = 0; j < waves; j++) {
-      const mid = trim + (j + 0.5) * stride
-      const end = trim + (j + 1) * stride
-      const sway = (j % 2 ? -1 : 1) * amplitude
-      ctx.quadraticCurveTo(x + ux * mid - uy * sway, y + uy * mid + ux * sway, x + ux * end, y + uy * end)
-    }
-  }
-  ctx.stroke()
-}
-
-function drawTerrain(ctx: Context, area: TerrainAreaV2, style: ArtStyle2D, pixel: number, image?: HTMLImageElement): void {
+function drawTerrain(ctx: Context, view: WorldViewV2, area: TerrainAreaV2, style: ArtStyle2D, pixel: number,
+  hideDecorations: boolean, image?: HTMLImageElement): void {
   const palette = palettes[style]
   const ink = style === 'lineArt'
   ctx.save()
@@ -428,27 +601,12 @@ function drawTerrain(ctx: Context, area: TerrainAreaV2, style: ArtStyle2D, pixel
   }
   ctx.beginPath()
   trace(ctx, area.polygonMm, true)
-  ctx.globalAlpha = area.kind === 'water' ? 0.86 : 1
-  fillSurface(ctx, area.kind === 'water' ? 'water-stream' : area.material, style, image)
-  if (area.kind === 'water') {
+  const fluid = area.kind === 'water' ? canvasFluidField(view).profile(area) : undefined
+  ctx.globalAlpha = 1
+  fillSurface(ctx, fluid?.settings.bedMaterial ?? area.material, style, image)
+  if (fluid) {
     ctx.clip()
-    const band = Math.max(180, Math.min(360, 5 * pixel))
-    ctx.strokeStyle = ink ? palette.water : palette.foam
-    for (const [width, alpha] of [[2, 0.20], [1, 0.32]]) {
-      ctx.lineWidth = band * width
-      ctx.globalAlpha = alpha
-      ctx.stroke()
-    }
-    ctx.strokeStyle = ink ? palette.ink : palette.foam
-    ctx.lineWidth = 1.4 * pixel
-    ctx.globalAlpha = 0.8
-    ctx.stroke()
-    ctx.lineCap = 'round'
-    ctx.lineWidth = pixel * 0.8
-    ctx.globalAlpha = ink ? 0.46 : 0.67
-    shorelineRipples(ctx, area.polygonMm, band * 0.43, band * 0.09)
-    ctx.globalAlpha *= 0.65
-    shorelineRipples(ctx, area.polygonMm, band * 0.95, band * 0.14)
+    paintFluid(ctx, fluid, area, style, pixel, hideDecorations)
   } else if (ink || area.priority <= 0) {
     ctx.strokeStyle = palette.softInk
     ctx.globalAlpha = ink ? 0.73 : 0.48
@@ -754,28 +912,63 @@ function drawInclinedPath(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: 
   ctx.restore()
 }
 
-function drawGrid(ctx: Context, visible: BoundsMm, stepMm: number, pixel: number, style: ArtStyle2D): void {
-  if (stepMm <= 0 || !Number.isFinite(stepMm)) return
-  const step = stepMm * Math.max(1, Math.ceil(5 * pixel / stepMm))
+function drawGrid(ctx: Context, visible: BoundsMm, grid: TacticalGridV2, pixel: number, style: ArtStyle2D): void {
+  const { kind, sizeMm, originMm } = grid
+  if (kind === 'none' || !(sizeMm > 0) || !Number.isFinite(sizeMm + originMm.x + originMm.y)) return
   ctx.save()
   ctx.strokeStyle = style === 'original' ? '#171c1b' : palettes[style].ink
-  ctx.lineWidth = 0.75 * pixel
+  // Keep a grid readable when a high-resolution tactical image is scaled down to fit a screen.
+  ctx.lineWidth = Math.min(4.5 * pixel, Math.max(0.75 * pixel, sizeMm * 0.015))
+  if (kind === 'hex') drawHexGrid(ctx, visible, grid, pixel)
+  else drawSquareGrid(ctx, visible, originMm, sizeMm * Math.max(1, Math.ceil(5 * pixel / sizeMm)))
+  ctx.restore()
+}
+
+function drawSquareGrid(ctx: Context, visible: BoundsMm, originMm: PointMm, step: number): void {
+  const right = visible.x + visible.width, bottom = visible.y + visible.height
+  const lastColumn = Math.floor((right - originMm.x) / step), lastRow = Math.floor((bottom - originMm.y) / step)
+  const firstColumn = Math.ceil((visible.x - originMm.x) / step), firstRow = Math.ceil((visible.y - originMm.y) / step)
+  if (![firstColumn, lastColumn, firstRow, lastRow].every(Number.isSafeInteger)) return
   for (const major of [false, true]) {
-    ctx.globalAlpha = major ? 0.24 : 0.14
+    ctx.globalAlpha = major ? 0.32 : 0.20
     ctx.beginPath()
-    for (let x = Math.ceil(visible.x / step); x <= Math.floor((visible.x + visible.width) / step); x++) {
-      if ((x % 5 === 0) !== major) continue
-      ctx.moveTo(x * step, visible.y)
-      ctx.lineTo(x * step, visible.y + visible.height)
+    for (let column = firstColumn; column <= lastColumn; column++) {
+      if ((column % 5 === 0) !== major) continue
+      const x = originMm.x + column * step
+      ctx.moveTo(x, visible.y)
+      ctx.lineTo(x, bottom)
     }
-    for (let y = Math.ceil(visible.y / step); y <= Math.floor((visible.y + visible.height) / step); y++) {
-      if ((y % 5 === 0) !== major) continue
-      ctx.moveTo(visible.x, y * step)
-      ctx.lineTo(visible.x + visible.width, y * step)
+    for (let row = firstRow; row <= lastRow; row++) {
+      if ((row % 5 === 0) !== major) continue
+      const y = originMm.y + row * step
+      ctx.moveTo(visible.x, y)
+      ctx.lineTo(right, y)
     }
     ctx.stroke()
   }
-  ctx.restore()
+}
+
+function drawHexGrid(ctx: Context, visible: BoundsMm, grid: TacticalGridV2, pixel: number): void {
+  const { sizeMm, originMm } = grid
+  // Substituting larger hexagons would shift their edges. Hide them at scales where the cells are too small to read.
+  if (sizeMm < 8 * pixel) return
+  const radius = sizeMm / Math.sqrt(3), rowStep = sizeMm * Math.sqrt(3) / 2
+  const left = (visible.x - originMm.x) / sizeMm - 0.5
+  const right = (visible.x + visible.width - originMm.x) / sizeMm + 0.5
+  const top = Math.ceil((visible.y - radius - originMm.y) / rowStep)
+  const bottom = Math.floor((visible.y + visible.height + radius - originMm.y) / rowStep)
+  if (![top, bottom, Math.ceil(left - bottom / 2), Math.floor(right - top / 2)].every(Number.isSafeInteger)) return
+  ctx.globalAlpha = 0.22
+  ctx.beginPath()
+  for (let row = top; row <= bottom; row++) {
+    for (let column = Math.ceil(left - row / 2); column <= Math.floor(right - row / 2); column++) {
+      const corners = hexCellCornersMm(hexCellCenterMm(grid, column, row), sizeMm)
+      ctx.moveTo(corners[0].x, corners[0].y)
+      // The adjacent cell contributes each of the three remaining edges.
+      for (const { x, y } of corners.slice(1, 4)) ctx.lineTo(x, y)
+    }
+  }
+  ctx.stroke()
 }
 
 function drawPropSymbol(ctx: Context, prop: PropAppearance2D, style: ArtStyle2D): void {
@@ -1157,20 +1350,90 @@ function drawPropSymbol(ctx: Context, prop: PropAppearance2D, style: ArtStyle2D)
 
 export const propLayerOrder2D: Readonly<Record<PropV2['layer'], number>> = { ground: 0, object: 1, canopy: 2 }
 
+function compareProps(a: PropV2, b: PropV2): number {
+  return propLayerOrder2D[a.layer] - propLayerOrder2D[b.layer] || a.elevationMm - b.elevationMm
+}
+
 function propFootprint(prop: PropAppearance2D): { width: number; depth: number } {
   const scale = prop.scale ?? 1
   return { width: prop.sizeMm.width * scale, depth: prop.sizeMm.depth * scale }
+}
+
+const PROP_SHADOW_TRAVEL_MM = 850
+const PROP_SHADOW_SCALE = 0.69
+
+// Radius covers every rotation, including oversized artwork, shifted shadows and token bases.
+export const queryProps = spatialQuery<PropV2>((prop, gridSizeMm) => {
+  const { width, depth } = propFootprint(prop)
+  const token = prop.token && getTokenFootprintMm(prop.token, { sizeMm: gridSizeMm })
+  const radius = Math.max(Math.hypot(width, depth) * 0.7 + PROP_SHADOW_TRAVEL_MM,
+    token ? Math.hypot(token.width, token.depth) / 2 : 0)
+  return pointBounds(prop.positionMm, radius)
+})
+
+export const queryTerrain = spatialQuery<TerrainAreaV2>(area => boundsOfPlanPoints(area.polygonMm))
+export const queryRooms = spatialQuery<WorldViewV2['rooms'][number]>(room => boundsOfPlanPoints(room.polygonMm))
+export const queryPaths = spatialQuery<PathV2>(path => boundsOfPlanPoints(path.centerlineMm,
+  path.kind === 'road' || (path.kind === 'bridge' && !path.railing) ? path.widthMm / 2 : path.widthMm))
+export const queryWalls = spatialQuery<WallV2>(wall => boundsOfPlanPoints([wall.startMm, wall.endMm],
+  wall.thicknessMm / 2 + wall.openings.reduce((width, opening) => Math.max(width, opening.widthMm), 0)))
+export const queryNotes = spatialQuery<WorldViewV2['notes'][number]>(note => pointBounds(note.positionMm))
+export const queryLights = spatialQuery<WorldViewV2['lights'][number]>(light => pointBounds(light.positionMm, light.radiusMm))
+const queryMasks = spatialQuery<ResolvedMaskPolygonV2>(mask => boundsOfPlanPoints(mask.outerMm))
+const propsByView = new WeakMap<readonly PropV2[], ReadonlySet<Id>>()
+const sightlinesByProp = new WeakMap<PropV2, [PointMm, PointMm][]>()
+
+function includesSelectedProp(props: readonly PropV2[], selectedIds: ReadonlySet<Id>): boolean {
+  if (!selectedIds.size) return false
+  let ids = propsByView.get(props)
+  if (!ids || ids.size !== props.length) {
+    ids = new Set(props.map(prop => prop.id))
+    propsByView.set(props, ids)
+  }
+  for (const id of selectedIds) if (ids.has(id)) return true
+  return false
+}
+
+function propSightlines(prop: PropV2): [PointMm, PointMm][] {
+  let segments = sightlinesByProp.get(prop)
+  if (!segments) {
+    segments = transformPropSightlinesToWorldMm(prop)
+    sightlinesByProp.set(prop, segments)
+  }
+  return segments
+}
+
+const querySightlines = spatialQuery<PropV2>(prop => prop.sightlineSegmentsMm?.length
+  ? boundsOfPlanPoints(propSightlines(prop).flat()) : undefined)
+
+const originalOrders = new WeakMap<readonly object[], ReadonlyMap<object, number>>()
+
+function queryWithReplacements<T extends object>(query: (items: readonly T[], bounds: BoundsMm, padding: number, variant: number) => T[],
+  items: readonly T[], visible: BoundsMm, padding: number, variant = 0, replacements?: PreviewReplacements<T>): T[] {
+  const candidates = query(items, visible, padding, variant)
+  if (!replacements?.size) return candidates
+  const unchanged = candidates.filter(item => !replacements.has(item))
+  const changed = query([...replacements.values()], visible, padding, variant)
+  if (!changed.length) return unchanged
+  let order = originalOrders.get(items)
+  if (!order || order.size !== items.length) {
+    order = new Map(items.map((item, i) => [item, i]))
+    originalOrders.set(items, order)
+  }
+  const replacementOrder = new Map([...replacements].map(([old, next]) => [next, order.get(old)!]))
+  const index = (item: T) => replacementOrder.get(item) ?? order.get(item)!
+  return unchanged.concat(changed).sort((a, b) => index(a) - index(b))
 }
 
 function drawPropShadow(ctx: Context, prop: PropV2, view: WorldViewV2): void {
   const { width, depth } = propFootprint(prop)
   const angle = view.environment.sunAzimuthDeg * DEG
   const sunHeight = Math.max(0.22, Math.sin(view.environment.sunElevationDeg * DEG))
-  const offset = Math.min(850, (70 + Math.max(0, prop.elevationMm) * 0.20 + prop.sizeMm.height * 0.14) / sunHeight)
+  const offset = Math.min(PROP_SHADOW_TRAVEL_MM, (70 + Math.max(0, prop.elevationMm) * 0.20 + prop.sizeMm.height * 0.14) / sunHeight)
   ctx.save()
   ctx.translate(prop.positionMm.x - Math.sin(angle) * offset, prop.positionMm.y + Math.cos(angle) * offset)
   ctx.rotate(prop.rotationDeg * DEG)
-  ctx.scale(width * 0.69, depth * 0.69)
+  ctx.scale(width * PROP_SHADOW_SCALE, depth * PROP_SHADOW_SCALE)
   const shadow = ctx.createRadialGradient(0, 0, 0.27, 0, 0, 1)
   shadow.addColorStop(0, prop.isDecoration ? 'rgba(26, 22, 20, 0.23)' : 'rgba(27, 24, 20, 0.43)')
   shadow.addColorStop(0.65, 'rgba(27, 24, 20, 0.23)')
@@ -1200,8 +1463,22 @@ function paintProp(ctx: Context, prop: PropAppearance2D, style: ArtStyle2D, widt
   }
 }
 
+function drawTokenFootprint(ctx: Context, { width, depth }: { width: number; depth: number }, pixel: number, emphasized: boolean): void {
+  ctx.save()
+  ctx.beginPath()
+  ctx.roundRect(-width / 2, -depth / 2, width, depth, Math.min(3 * pixel, width / 8, depth / 8))
+  ctx.strokeStyle = '#183c39'
+  ctx.lineWidth = 2.5 * pixel
+  ctx.stroke()
+  ctx.strokeStyle = emphasized ? SELECTION : '#adf1e4'
+  ctx.lineWidth = 1.2 * pixel
+  ctx.setLineDash([5 * pixel, 3 * pixel])
+  ctx.stroke()
+  ctx.restore()
+}
+
 function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DOptions, selected: boolean, pixel: number,
-  image?: HTMLImageElement): void {
+  image?: HTMLImageElement, tokenFootprint?: { width: number; depth: number }): void {
   const style = view.environment.artStyle2D
   const { width, depth } = propFootprint(prop)
   if (style !== 'lineArt') drawPropShadow(ctx, prop, view)
@@ -1209,7 +1486,9 @@ function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DO
   ctx.translate(prop.positionMm.x, prop.positionMm.y)
   ctx.rotate(prop.rotationDeg * DEG)
   paintProp(ctx, prop, style, width, depth, image ?? opts.bakedPropThumbnails?.get(prop.id))
-  if (selected || prop.id === opts.hoveredId) {
+  if (tokenFootprint) drawTokenFootprint(ctx, tokenFootprint, pixel, selected)
+  const hasTransformFrame = view.audience === 'gm' && selected && opts.previewOverlay?.handles?.some(handle => handle.kind === 'scale')
+  if ((selected || prop.id === opts.hoveredId) && !hasTransformFrame) {
     const gap = pixel * 3
     const top = -depth / 2 - gap
     ctx.strokeStyle = selected ? SELECTION : '#f6e9cf'
@@ -1285,7 +1564,8 @@ function drawOpening(ctx: Context, opening: OpeningV2, thickness: number, angle:
   } else {
     const swing = opening.state === 'open' ? 72 * DEG : 0
     const length = width - jamb
-    const leafThickness = Math.min(thickness * 0.68, Math.max(32, 3.2 * pixel))
+    // A closed door on the outer edge has only half its symbol inside the image.
+    const leafThickness = Math.min(thickness * 0.68, Math.max(swing ? 32 : thickness / 2, 3.2 * pixel))
     if (swing) {
       ctx.strokeStyle = c.softInk
       ctx.lineWidth = 0.9 * pixel
@@ -1300,9 +1580,12 @@ function drawOpening(ctx: Context, opening: OpeningV2, thickness: number, angle:
     ctx.rotate(swing)
     ctx.fillStyle = c.lightWood
     ctx.strokeStyle = c.ink
-    ctx.lineWidth = 1.1 * pixel
+    ctx.lineWidth = Math.max(1.1 * pixel, leafThickness * 0.13)
     ctx.fillRect(0, -leafThickness / 2, length, leafThickness)
     ctx.strokeRect(0, -leafThickness / 2, length, leafThickness)
+    if (!swing && length > 5 * leafThickness && leafThickness > 3 * pixel) {
+      for (const x of [length * 0.17, length * 0.83]) line(ctx, x, -leafThickness / 2, x, leafThickness / 2)
+    }
     ctx.fillStyle = c.ink
     circle(ctx, length - Math.min(length / 4, 60), 0, Math.min(leafThickness / 4, 1.45 * pixel))
     ctx.fill()
@@ -1379,6 +1662,15 @@ const defaultGlows: Partial<Record<PropCategory, PropGlowV2>> = {
   brazier: { color: '#ffad59', radiusMm: 1800, intensity: 0.85 },
 }
 
+function getPropGlow(prop: PropV2): PropGlowV2 | null | undefined {
+  return prop.glow === undefined ? defaultGlows[prop.category] : prop.glow
+}
+
+const queryPropGlows = spatialQuery<PropV2>(prop => {
+  const glow = getPropGlow(prop)
+  if (glow && glow.radiusMm > 0 && glow.intensity > 0) return pointBounds(prop.positionMm, glow.radiusMm)
+})
+
 function drawLight(ctx: Context, center: PointMm, glow: PropGlowV2, strength: number): void {
   const radius = glow.radiusMm
   if (!(radius > 0 && glow.intensity > 0)) return
@@ -1396,14 +1688,15 @@ function drawLight(ctx: Context, center: PointMm, glow: PropGlowV2, strength: nu
   ctx.fillRect(center.x - radius, center.y - radius, radius * 2, radius * 2)
 }
 
-function drawAtmosphere(ctx: Context, view: WorldViewV2, props: PropV2[], visible: BoundsMm, transparent: boolean): void {
+function drawAtmosphere(ctx: Context, view: WorldViewV2, visible: BoundsMm, transparent: boolean, replacements?: PositionedReplacements): void {
   const { timeOfDay, artStyle2D } = view.environment
+  const lights = queryWithReplacements(queryLights, view.lights, visible, artStyle2D === 'lineArt' ? 100 : 0, 0, replacements?.lights)
   if (artStyle2D === 'lineArt') {
     ctx.save()
     ctx.strokeStyle = palettes.lineArt.softInk
     ctx.lineWidth = 25
-    for (const light of view.lights) {
-      if (maskedForPlayer(view, light.positionMm) || !nearBounds(light.positionMm, visible, 95)) continue
+    for (const light of lights) {
+      if (maskedForPlayer(view, light.positionMm) || !nearBounds(light.positionMm, visible, 99)) continue
       circle(ctx, light.positionMm.x, light.positionMm.y, 85)
       ctx.stroke()
     }
@@ -1431,14 +1724,15 @@ function drawAtmosphere(ctx: Context, view: WorldViewV2, props: PropV2[], visibl
   }
   const strength = { dawn: 0.48, noon: 0.28, dusk: 0.68, night: 0.85 }[timeOfDay]
   if (!transparent) ctx.globalCompositeOperation = artStyle2D === 'original' ? 'screen' : 'source-over'
-  for (const light of view.lights) {
+  for (const light of lights) {
     if (!maskedForPlayer(view, light.positionMm) && nearBounds(light.positionMm, visible, light.radiusMm)) {
       drawLight(ctx, light.positionMm, light, strength)
     }
   }
-  for (const prop of props) {
-    const glow = prop.glow === undefined ? defaultGlows[prop.category] : prop.glow
-    if (glow && nearBounds(prop.positionMm, visible, glow.radiusMm)) drawLight(ctx, prop.positionMm, glow, strength)
+  const glows = queryWithReplacements(queryPropGlows, view.props, visible, 0, 0, replacements?.props).sort(compareProps)
+  for (const prop of glows) {
+    const glow = getPropGlow(prop)
+    if (glow && !maskedForPlayer(view, prop.positionMm)) drawLight(ctx, prop.positionMm, glow, strength)
   }
   ctx.restore()
 }
@@ -1451,12 +1745,14 @@ function traceMask(ctx: Context, mask: ResolvedMaskPolygonV2): void {
 export { pointInResolvedMask as pointInPrivacyMask2D }
 
 export function maskedForPlayer(view: WorldViewV2, point: PointMm): boolean {
-  return view.audience === 'player' && view.privacyMasks.some(mask => pointInResolvedMask(mask, point))
+  if (view.audience !== 'player') return false
+  const masks = view.privacyMasks.length >= MIN_INDEXED_ITEMS ? queryMasks(view.privacyMasks, pointBounds(point)) : view.privacyMasks
+  return masks.some(mask => pointInResolvedMask(mask, point))
 }
 
-function drawMasks(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number): void {
+function drawMasks(ctx: Context, view: WorldViewV2, masks: readonly ResolvedMaskPolygonV2[], visible: BoundsMm, pixel: number): void {
   ctx.save()
-  for (const mask of view.privacyMasks) {
+  for (const mask of masks) {
     ctx.beginPath()
     traceMask(ctx, mask)
     ctx.fillStyle = view.audience === 'player' ? '#14161a' : 'rgba(175, 118, 224, 0.24)'
@@ -1516,13 +1812,16 @@ function pin(ctx: Context, position: PointMm, pixel: number, fill: string, ink: 
   ctx.stroke()
 }
 
-function drawNotes(ctx: Context, view: WorldViewV2, selectedIds: ReadonlySet<Id>, visible: BoundsMm, pixel: number): void {
-  if (!view.notes.length) return
+function drawNotes(ctx: Context, view: WorldViewV2, masks: readonly ResolvedMaskPolygonV2[], selectedIds: ReadonlySet<Id>,
+  visible: BoundsMm, pixel: number, replacements?: PositionedReplacements): void {
+  // A note's label can reach over a hundred CSS pixels beyond its pin at any zoom.
+  const notes = queryWithReplacements(queryNotes, view.notes, visible, 120 * pixel, 0, replacements?.notes)
+  if (!notes.length) return
   const c = palettes[view.environment.artStyle2D]
   ctx.save()
   if (view.audience === 'player') {
     // Intersect the visible complement of each mask so labels cannot draw over opaque coverage.
-    for (const mask of view.privacyMasks) {
+    for (const mask of masks) {
       ctx.beginPath()
       const { x, y, width, height } = view.boundsMm
       ctx.rect(x, y, width, height)
@@ -1530,8 +1829,8 @@ function drawNotes(ctx: Context, view: WorldViewV2, selectedIds: ReadonlySet<Id>
       ctx.clip('evenodd')
     }
   }
-  for (const note of view.notes) {
-    if (maskedForPlayer(view, note.positionMm) || !nearBounds(note.positionMm, visible, 120 * pixel)) continue
+  for (const note of notes) {
+    if (maskedForPlayer(view, note.positionMm)) continue
     const { x, y } = note.positionMm
     const selected = selectedIds.has(note.id)
     const fill = note.visibility === 'gm' || selected ? SELECTION : c.paper
@@ -1597,7 +1896,151 @@ const terrainBrushColors: Record<TerrainBrushMode, string> = {
   raise: '#dd9735', lower: '#698ebd', smooth: '#77a981', flatten: '#9e7ac4',
 }
 
-function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D, pixel: number, image?: HTMLImageElement): void {
+const naturalBrushColors: Record<NaturalSurfaceStrokeV2['kind'], string> = {
+  biome: '#f9c879', wear: '#e29f74', wetness: '#8fc5ed', grass: '#b8e087', erase: '#eef0e8', lock: '#d9b7ef', unlock: '#e8cdf5',
+}
+
+/** Join edge midpoints with quadratic curves. Open strokes retain both sampled endpoints. */
+function traceFreehand(ctx: Context, points: readonly PointMm[], closed: boolean): void {
+  if (points.length < 3) {
+    trace(ctx, points)
+    return
+  }
+  const first = points[0], last = points[points.length - 1]
+  if (closed) ctx.moveTo((last.x + first.x) / 2, (last.y + first.y) / 2)
+  else ctx.moveTo(first.x, first.y)
+  for (let i = closed ? 0 : 1; i < points.length - 1; i++) {
+    const point = points[i], next = points[i + 1]
+    ctx.quadraticCurveTo(point.x, point.y, (point.x + next.x) / 2, (point.y + next.y) / 2)
+  }
+  if (closed) ctx.quadraticCurveTo(last.x, last.y, (last.x + first.x) / 2, (last.y + first.y) / 2)
+  else ctx.lineTo(last.x, last.y)
+}
+
+function drawSketch(ctx: Context, sketch: NonNullable<PreviewOverlay2D['sketch']>, pixel: number): void {
+  const { pointsMm, cursorMm, closed, closeHover, freehand, invalid } = sketch
+  if (!pointsMm.length) return
+  const ink = invalid ? '#ff7775' : '#adf1e4'
+  const close = !!(closed || closeHover)
+  ctx.save()
+  ctx.strokeStyle = ink
+  ctx.fillStyle = invalid ? 'rgba(235, 73, 72, 0.16)' : 'rgba(101, 214, 192, 0.22)'
+  ctx.lineWidth = 2 * pixel
+  ctx.setLineDash(freehand ? [] : [6 * pixel, 4 * pixel])
+  ctx.beginPath()
+  if (freehand) {
+    const last = pointsMm[pointsMm.length - 1]
+    const extend = cursorMm && !closeHover && (last.x !== cursorMm.x || last.y !== cursorMm.y)
+    traceFreehand(ctx, extend ? [...pointsMm, cursorMm] : pointsMm, close)
+  } else {
+    trace(ctx, pointsMm)
+    if (cursorMm && !closeHover) ctx.lineTo(cursorMm.x, cursorMm.y)
+  }
+  if (close && pointsMm.length >= 3) {
+    ctx.closePath()
+    ctx.fill()
+  }
+  ctx.stroke()
+  ctx.setLineDash([])
+  if (!freehand) {
+    ctx.fillStyle = ink
+    for (const point of sketch.placedPointsMm ?? pointsMm) {
+      circle(ctx, point.x, point.y, 2.5 * pixel)
+      ctx.fill()
+    }
+    const first = sketch.placedPointsMm?.[0]
+    if (closed && first) {
+      circle(ctx, first.x, first.y, 5 * pixel)
+      ctx.stroke()
+    }
+  }
+  if (closeHover && !freehand) {
+    circle(ctx, pointsMm[0].x, pointsMm[0].y, 7 * pixel)
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
+function drawScatter(ctx: Context, scatter: NonNullable<PreviewOverlay2D['scatter']>, pixel: number,
+  style: ArtStyle2D, texture: (id?: Id) => HTMLImageElement | undefined): void {
+  const { centerMm, radiusMm, stamps } = scatter
+  ctx.save()
+  ctx.lineWidth = 1.5 * pixel
+  ctx.fillStyle = 'rgba(101, 214, 192, 0.12)'
+  circle(ctx, centerMm.x, centerMm.y, Math.max(0, radiusMm))
+  ctx.fill()
+  if (stamps?.length) {
+    for (const prop of stamps) {
+      const { width, depth } = propFootprint(prop)
+      ctx.save()
+      ctx.translate(prop.positionMm.x, prop.positionMm.y)
+      ctx.rotate(prop.rotationDeg * DEG)
+      ctx.globalAlpha *= 0.45
+      paintProp(ctx, prop, style, width, depth, texture(prop.textureAssetId))
+      ctx.restore()
+    }
+  } else {
+    ctx.fillStyle = 'rgba(173, 241, 228, 0.7)'
+    ctx.strokeStyle = '#183c39'
+    for (const point of scatter.pointsMm) {
+      circle(ctx, point.x, point.y, 3.5 * pixel)
+      ctx.fill()
+      ctx.stroke()
+    }
+  }
+  ctx.strokeStyle = '#adf1e4'
+  ctx.setLineDash([6 * pixel, 4 * pixel])
+  circle(ctx, centerMm.x, centerMm.y, Math.max(0, radiusMm))
+  ctx.stroke()
+  ctx.restore()
+}
+
+/** Draw outside the board clip so boundary vertices and rotation handles can be seen and picked. */
+function drawHandles(ctx: Context, handles: readonly SelectionHandle2D[]): void {
+  const corners = handles.filter(handle => handle.kind === 'scale').sort((a, b) => a.index - b.index)
+  ctx.lineWidth = 1.5
+  if (corners.length === 4) {
+    ctx.strokeStyle = SELECTION
+    ctx.beginPath()
+    trace(ctx, corners.map(corner => corner.screenPx), true)
+    ctx.stroke()
+    const rotation = handles.find(handle => handle.kind === 'rotation')
+    if (rotation) {
+      const a = corners[0].screenPx, b = corners[1].screenPx
+      line(ctx, (a.x + b.x) / 2, (a.y + b.y) / 2, rotation.screenPx.x, rotation.screenPx.y)
+    }
+  }
+  for (const { kind, screenPx: { x, y } } of handles) {
+    ctx.fillStyle = kind === 'rotation' ? SELECTION : '#d4fff5'
+    ctx.strokeStyle = '#183c39'
+    if (kind === 'vertex') {
+      ctx.fillStyle = '#ffffff'
+      ctx.strokeStyle = SELECTION
+    }
+    if (kind === 'midpoint') {
+      ctx.beginPath()
+      ctx.moveTo(x, y - 6)
+      ctx.lineTo(x + 6, y)
+      ctx.lineTo(x, y + 6)
+      ctx.lineTo(x - 6, y)
+      ctx.closePath()
+    } else if (kind === 'scale' || kind === 'opening-edge') {
+      ctx.beginPath()
+      ctx.rect(x - 4, y - 4, 8, 8)
+    } else {
+      circle(ctx, x, y, 4.5)
+    }
+    ctx.fill()
+    ctx.stroke()
+    if (kind === 'midpoint') {
+      line(ctx, x - 2.5, y, x + 2.5, y)
+      line(ctx, x, y - 2.5, x, y + 2.5)
+    }
+  }
+}
+
+function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D, pixel: number, grid: TacticalGridV2,
+  texture: (id: Id | undefined, token?: boolean) => HTMLImageElement | undefined): void {
   const ink = '#adf1e4'
   let label: { position: PointMm; text: string } | undefined
   ctx.save()
@@ -1625,6 +2068,8 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
       const points = preview.kind === 'line' ? [preview.startMm, preview.endMm] : preview.pointsMm
       if (!points.length) break
       ctx.beginPath()
+      const freehand = preview.kind !== 'line' && preview.freehand
+      if (freehand) ctx.setLineDash([])
       trace(ctx, points, preview.kind === 'polygon')
       if (preview.kind === 'polygon') ctx.fill()
       if (preview.widthMm && preview.kind !== 'polygon') {
@@ -1638,7 +2083,7 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
         ctx.restore()
       }
       ctx.stroke()
-      for (const point of points) {
+      for (const point of freehand ? [] : points) {
         circle(ctx, point.x, point.y, 2.6 * pixel)
         ctx.save()
         ctx.fillStyle = ink
@@ -1672,17 +2117,22 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
       break
     }
     case 'prop': {
-      const { prop } = preview
-      const { width, depth } = propFootprint(prop)
-      ctx.translate(prop.positionMm.x, prop.positionMm.y)
-      ctx.rotate(prop.rotationDeg * DEG)
-      ctx.save()
-      ctx.globalAlpha = 0.62
-      ctx.setLineDash([])
-      paintProp(ctx, prop, style, width, depth, image)
-      ctx.restore()
-      ctx.strokeRect(-width / 2, -depth / 2, width, depth)
-      tag(ctx, { x: 0, y: -depth / 2 - 13 * pixel }, `${metres(width)} × ${metres(depth)} m · ${Math.round(prop.rotationDeg)}°`, pixel, '#183c39', ink)
+      for (const prop of preview.group ?? [preview.prop]) {
+        const { width, depth } = propFootprint(prop)
+        ctx.save()
+        ctx.translate(prop.positionMm.x, prop.positionMm.y)
+        ctx.rotate(prop.rotationDeg * DEG)
+        ctx.save()
+        ctx.globalAlpha = 0.62
+        ctx.setLineDash([])
+        paintProp(ctx, prop, style, width, depth, texture(prop.textureAssetId, !!prop.token))
+        ctx.restore()
+        if (prop.token) drawTokenFootprint(ctx, getTokenFootprintMm(prop.token, grid), pixel, false)
+        ctx.strokeRect(-width / 2, -depth / 2, width, depth)
+        if (!preview.group && !preview.hud) tag(ctx, { x: 0, y: -depth / 2 - 13 * pixel },
+          `${metres(width)} × ${metres(depth)} m · ${Math.round(prop.rotationDeg)}°`, pixel, '#183c39', ink)
+        ctx.restore()
+      }
       break
     }
     case 'light':
@@ -1706,9 +2156,35 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
       ctx.globalAlpha = 0.94
       ctx.stroke()
       break
+    case 'naturalBrush': {
+      const { pointMm, pointsMm, radiusMm, mode } = preview
+      const color = naturalBrushColors[mode]
+      ctx.setLineDash([])
+      ctx.lineCap = 'round'
+      ctx.globalAlpha = 0.22
+      ctx.strokeStyle = ctx.fillStyle = color
+      if (pointsMm.length > 1) {
+        ctx.beginPath()
+        trace(ctx, pointsMm)
+        ctx.lineWidth = radiusMm * 2
+        ctx.stroke()
+      } else {
+        circle(ctx, pointMm.x, pointMm.y, radiusMm)
+        ctx.fill()
+      }
+      circle(ctx, pointMm.x, pointMm.y, Math.max(radiusMm, 4 * pixel))
+      ctx.globalAlpha = 0.9
+      ctx.strokeStyle = '#292824'
+      ctx.lineWidth = 3 * pixel
+      ctx.stroke()
+      ctx.strokeStyle = color
+      ctx.lineWidth = 1.3 * pixel
+      ctx.stroke()
+      break
+    }
   }
   ctx.setLineDash([])
-  if (label) tag(ctx, label.position, label.text, pixel, '#183c39', ink)
+  if (label && !preview.hud) tag(ctx, label.position, label.text, pixel, '#183c39', ink)
   ctx.restore()
 }
 
@@ -1717,29 +2193,16 @@ function nearBounds(point: PointMm, bounds: BoundsMm, margin: number): boolean {
     && point.y >= bounds.y - margin && point.y <= bounds.y + bounds.height + margin
 }
 
-function intersectsBounds(points: readonly PointMm[], bounds: BoundsMm, margin: number): boolean {
-  let left = Infinity
-  let right = -Infinity
-  let top = Infinity
-  let bottom = -Infinity
-  for (const point of points) {
-    left = Math.min(left, point.x)
-    right = Math.max(right, point.x)
-    top = Math.min(top, point.y)
-    bottom = Math.max(bottom, point.y)
-  }
-  return left <= bounds.x + bounds.width + margin && right >= bounds.x - margin
-    && top <= bounds.y + bounds.height + margin && bottom >= bounds.y - margin
-}
-
-function drawHighlights(ctx: Context, view: WorldViewV2, selectedIds: ReadonlySet<Id>, hoveredId: Id | null | undefined, pixel: number): void {
+function drawHighlights(ctx: Context, view: WorldViewV2, visible: BoundsMm, selectedIds: ReadonlySet<Id>,
+  hoveredId: Id | null | undefined, props: readonly PropV2[], pixel: number, replacements?: PositionedReplacements): void {
   const ids = new Set(selectedIds)
   if (hoveredId) ids.add(hoveredId)
   if (!ids.size) return
-  for (const prop of view.props) ids.delete(prop.id)
-  for (const note of view.notes) ids.delete(note.id)
+  for (const prop of props) ids.delete(prop.id)
+  if (!ids.size) return
+  for (const note of queryWithReplacements(queryNotes, view.notes, visible, 120 * pixel, 0, replacements?.notes)) ids.delete(note.id)
   ctx.save()
-  for (const light of view.lights) {
+  for (const light of queryWithReplacements(queryLights, view.lights, visible, 9 * pixel, 0, replacements?.lights)) {
     if (!ids.delete(light.id) || maskedForPlayer(view, light.positionMm)) continue
     ctx.strokeStyle = selectedIds.has(light.id) ? SELECTION : '#f6e9cf'
     ctx.lineWidth = (selectedIds.has(light.id) ? 1.8 : 1.15) * pixel
@@ -1748,13 +2211,19 @@ function drawHighlights(ctx: Context, view: WorldViewV2, selectedIds: ReadonlySe
     ctx.stroke()
   }
   ctx.restore()
+  if (!ids.size) return
+  const rooms = queryRooms(view.rooms, visible, 2 * pixel)
+  const terrain = queryTerrain(view.terrainAreas, visible, 2 * pixel)
+  const paths = queryPaths(view.paths, visible, 2 * pixel)
+  const walls = queryWalls(view.walls, visible, 2 * pixel)
+  const masks = view.audience === 'gm' ? queryMasks(view.privacyMasks, visible, 2 * pixel) : []
   for (const id of ids) {
-    const room = view.rooms.find(room => room.id === id)
-    const area = view.terrainAreas.find(area => area.id === id)
+    const room = rooms.find(room => room.id === id)
+    const area = terrain.find(area => area.id === id)
     const polygon = room?.polygonMm ?? area?.polygonMm
-    const path = view.paths.find(path => path.id === id)
-    const wall = view.walls.find(wall => wall.id === id || wall.openings.some(opening => opening.id === id))
-    const mask = view.audience === 'gm' ? view.privacyMasks.find(mask => mask.id === id) : undefined
+    const path = paths.find(path => path.id === id)
+    const wall = walls.find(wall => wall.id === id || wall.openings.some(opening => opening.id === id))
+    const mask = masks.find(mask => mask.id === id)
     if (!polygon && !path && !wall && !mask) continue
     ctx.save()
     ctx.strokeStyle = selectedIds.has(id) ? SELECTION : '#f6e9cf'
@@ -1791,6 +2260,23 @@ function visibleBoardRect(bounds: BoundsMm, viewport: Viewport2D, pixel: number)
   }
 }
 
+function visibleSurfaces(view: WorldViewV2, visible: BoundsMm, pixel: number, grid: TacticalGridV2, replacements?: PositionedReplacements) {
+  const terrain = queryTerrain(view.terrainAreas, visible, Math.max(380, 4 * pixel))
+  // Paint visible liquids in shared visual order, including ties at different surface heights.
+  if (terrain.some(area => area.kind === 'water')) {
+    const order = new Map(canvasFluidField(view).areas.map((area, rank) => [area, rank]))
+    terrain.sort((a, b) => a.kind === 'water' && b.kind === 'water'
+      ? (order.get(b) ?? 0) - (order.get(a) ?? 0) : terrainAreaOrder(b, a))
+  } else terrain.sort((a, b) => a.priority - b.priority)
+  const rooms = queryRooms(view.rooms, visible, 5 * pixel).sort((a, b) => a.elevationMm - b.elevationMm)
+  const props = queryWithReplacements(queryProps, view.props, visible, 18 * pixel, grid.sizeMm, replacements?.props)
+    .filter(prop => !maskedForPlayer(view, prop.positionMm)).sort(compareProps)
+  const underlay = view.floor.underlay
+  return { terrain, rooms, props, underlay: underlay && overlapBounds(underlay.boundsMm, visible) ? underlay : undefined }
+}
+
+type VisibleSurfaces = ReturnType<typeof visibleSurfaces>
+
 function drawBackdrop(ctx: Context, viewport: Viewport2D, style: ArtStyle2D): void {
   let paint: string | CanvasGradient = palettes[style].table
   if (style === 'original') {
@@ -1804,6 +2290,90 @@ function drawBackdrop(ctx: Context, viewport: Viewport2D, style: ArtStyle2D): vo
   ctx.fillRect(0, 0, viewport.widthPx, viewport.heightPx)
 }
 
+function drawExpansion(ctx: Context, original: BoundsMm, expanded: BoundsMm, pixel: number): void {
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(expanded.x, expanded.y, expanded.width, expanded.height)
+  ctx.rect(original.x, original.y, original.width, original.height)
+  ctx.fillStyle = 'rgba(101, 214, 192, 0.24)'
+  ctx.fill('evenodd')
+  ctx.strokeStyle = '#adf1e4'
+  ctx.lineWidth = 2 * pixel
+  ctx.setLineDash([7 * pixel, 5 * pixel])
+  ctx.strokeRect(expanded.x, expanded.y, expanded.width, expanded.height)
+  ctx.restore()
+}
+
+function drawCursorTag(ctx: Context, viewport: Viewport2D, x: number, y: number, text: string, invalid: boolean): void {
+  ctx.font = '600 11px system-ui, sans-serif'
+  const halfWidth = Math.min(ctx.measureText(text).width, 210) / 2 + 7
+  const side = x + 12 + 2 * halfWidth <= viewport.widthPx ? 1 : -1
+  const labelX = Math.max(halfWidth, Math.min(viewport.widthPx - halfWidth, x + side * (12 + halfWidth)))
+  tag(ctx, { x: labelX, y }, text, 1, invalid ? '#49272b' : '#183c39', invalid ? '#ffb0a9' : '#adf1e4')
+}
+
+const guideLabels: Record<NonNullable<SnapGuide2D['kind']>, string> = {
+  grid: '格点', endpoint: '端点', edge: '贴边', midpoint: '中点', align: '对齐', spacing: '等距', wall: '附墙',
+  close: '闭合起点', shared: '共墙', angle: '角度约束',
+}
+
+function drawSnapGuide(ctx: Context, guide: SnapGuide2D, viewport: Viewport2D): void {
+  const { x, y } = worldMmToScreen(guide.pointMm, viewport)
+  const ink = guide.invalid ? '#ff8b82' : '#adf1e4'
+  const origin = guide.fromMm && worldMmToScreen(guide.fromMm, viewport)
+  const showOffset = origin && Math.hypot(x - origin.x, y - origin.y) >= 4
+  if (guide.segments?.length || showOffset) {
+    ctx.beginPath()
+    for (const [start, end] of guide.segments ?? []) {
+      const a = worldMmToScreen(start, viewport), b = worldMmToScreen(end, viewport)
+      ctx.moveTo(a.x, a.y)
+      ctx.lineTo(b.x, b.y)
+    }
+    if (showOffset) {
+      ctx.moveTo(origin.x, origin.y)
+      ctx.lineTo(x, y)
+    }
+    ctx.lineWidth = 1.5
+    ctx.strokeStyle = ink
+    ctx.setLineDash([5, 4])
+    ctx.stroke()
+    ctx.setLineDash([])
+  }
+
+  ctx.beginPath()
+  if (guide.invalid) {
+    ctx.moveTo(x - 4, y - 4)
+    ctx.lineTo(x + 4, y + 4)
+    ctx.moveTo(x + 4, y - 4)
+    ctx.lineTo(x - 4, y + 4)
+  } else if (guide.kind === 'grid' || guide.kind === 'shared') ctx.rect(x - 4, y - 4, 8, 8)
+  else if (guide.kind === 'endpoint' || guide.kind === 'spacing') {
+    ctx.moveTo(x, y - 6)
+    ctx.lineTo(x + 6, y)
+    ctx.lineTo(x, y + 6)
+    ctx.lineTo(x - 6, y)
+    ctx.closePath()
+  } else if (guide.kind === 'midpoint') {
+    ctx.moveTo(x, y - 6)
+    ctx.lineTo(x + 6, y + 4)
+    ctx.lineTo(x - 6, y + 4)
+    ctx.closePath()
+  } else {
+    const radius = guide.kind === 'close' ? 7 : guide.kind ? 4.5 : 2.5
+    ctx.arc(x, y, radius, 0, Math.PI * 2)
+    if (guide.kind === 'close') {
+      ctx.moveTo(x + 2.5, y)
+      ctx.arc(x, y, 2.5, 0, Math.PI * 2)
+    }
+  }
+  ctx.strokeStyle = '#183c39'
+  ctx.lineWidth = 3
+  ctx.stroke()
+  ctx.strokeStyle = ink
+  ctx.lineWidth = 1.5
+  ctx.stroke()
+}
+
 /** The GM canvas and its hit tests share the same workspace visibility. */
 export function visibleLayerView2D(view: WorldViewV2): WorldViewV2 {
   const layers = view.layers
@@ -1815,19 +2385,41 @@ export function visibleLayerView2D(view: WorldViewV2): WorldViewV2 {
 }
 
 export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldViewV2, viewport: Viewport2D,
-  options: Render2DOptions = {}, textureCache: TextureCache2D = defaultTextureCache): void {
+  options: Render2DOptions = {}, textureCache?: TextureCache2D): void {
+  if (!textureCache) {
+    textureCache = defaultTextureCaches.get(ctx)
+    if (!textureCache) {
+      textureCache = createTextureCache2D()
+      defaultTextureCaches.set(ctx, textureCache)
+    }
+  }
+  drawWorldView(ctx, visibleLayerView2D(source), viewport, options, textureCache)
+}
+
+/** Position previews are transient overlays of the current, already layer-filtered editor snapshot. */
+export function renderWorldPositionPreview2D(ctx: Context, view: WorldViewV2, viewport: Viewport2D,
+  options: Render2DOptions, textures: TextureCache2D, replacements: PositionedReplacements): void {
+  drawWorldView(ctx, view, viewport, options, textures, undefined, replacements)
+}
+
+function drawWorldView(ctx: Context, view: WorldViewV2, viewport: Viewport2D,
+  options: Render2DOptions, textureCache: TextureCache2D, prepared?: VisibleSurfaces, replacements?: PositionedReplacements): void {
   const { centerMm, zoomPxPerM, widthPx, heightPx } = viewport
   if (![zoomPxPerM, widthPx, heightPx].every(value => Number.isFinite(value) && value > 0)) return
   const pixel = 1000 / zoomPxPerM
   const drawers = options.overlayDrawers
   const cssToBitmap = drawers?.length ? ctx.getTransform() : undefined
-  const view = visibleLayerView2D(source)
   const style = view.environment.artStyle2D
   const palette = palettes[style]
-  const bounds = view.boundsMm
+  const preview = view.audience === 'gm' ? options.previewOverlay : undefined
+  const guide = (options.showGuides ?? true) ? preview?.guide : undefined
+  const expansion = preview?.expansion
+  const originalBounds = view.boundsMm
+  const bounds = expansion?.boundsMm ?? originalBounds
   const visible = visibleBoardRect(bounds, viewport, pixel)
   const transparent = options.transparentBackground === true
-  const texture = (id: Id | undefined) => id !== undefined && style !== 'lineArt' ? textureCache.get(view.assets[id]) : undefined
+  const grid = options.grid ?? getTacticalGrid(view)
+  const texture = (id: Id | undefined, token = false) => id !== undefined && (style !== 'lineArt' || token) ? textureCache.get(view.assets[id]) : undefined
   const selectedIds = new Set(options.selectedItems?.map(item => item.id))
   if (options.selectedId) selectedIds.add(options.selectedId)
   if (options.selectedItem) selectedIds.add(options.selectedItem.id)
@@ -1856,17 +2448,37 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldVi
       ctx.fillRect(bounds.x, bounds.y, bounds.width, bounds.height)
       ctx.strokeStyle = palette.frame
       ctx.lineWidth = 2.6 * pixel
-      ctx.strokeRect(bounds.x, bounds.y, bounds.width, bounds.height)
+      ctx.strokeRect(originalBounds.x, originalBounds.y, originalBounds.width, originalBounds.height)
     }
+    if (expansion) drawExpansion(ctx, originalBounds, bounds, pixel)
     if (visible.width <= 0 || visible.height <= 0) return
     ctx.beginPath()
     ctx.rect(bounds.x, bounds.y, bounds.width, bounds.height)
     ctx.clip()
 
-    const underlay = view.floor.underlay
+    const { terrain, rooms, props, underlay } = prepared ?? visibleSurfaces(view, visible, pixel, grid, replacements)
+    const hideDecorations = view.audience === 'gm' && options.hideFluidDecorations === true
+    const useNature = view.floor.nature && view.floor.nature.enabled !== false
+    if (useNature) {
+      ctx.save()
+      const { x, y, width, height } = originalBounds
+      ctx.beginPath()
+      ctx.rect(x, y, width, height)
+      ctx.clip()
+      drawNaturalGround2D(ctx, view, expansion ? visibleBoardRect(originalBounds, viewport, pixel) : visible, pixel,
+        view.audience === 'gm' && options.showNaturalProtection === true)
+      ctx.restore()
+      if (!transparent) ctx.strokeRect(x, y, width, height)
+    }
+    // The starter ground is opaque. Keep the reference above it but below painted features.
+    let firstFeature = 0
     if (underlay) {
       const image = textureCache.get(view.assets[underlay.assetId])
       if (image) {
+        while (firstFeature < terrain.length && terrain[firstFeature].kind === 'ground' && terrain[firstFeature].priority <= 0) {
+          const area = terrain[firstFeature++]
+          if (!useNature || !usesNaturalSurfaceColor(area)) drawTerrain(ctx, view, area, style, pixel, hideDecorations, texture(area.textureAssetId))
+        }
         const { x, y, width, height } = underlay.boundsMm
         ctx.save()
         ctx.globalAlpha = underlay.opacity
@@ -1874,18 +2486,15 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldVi
         ctx.restore()
       }
     }
-    const terrain = view.terrainAreas.filter(area => intersectsBounds(area.polygonMm, visible, Math.max(330, 2 * pixel)))
-      .sort((a, b) => a.priority - b.priority)
-    for (const area of terrain) drawTerrain(ctx, area, style, pixel, texture(area.textureAssetId))
+    for (let i = firstFeature; i < terrain.length; i++) {
+      const area = terrain[i]
+      if (!useNature || !usesNaturalSurfaceColor(area)) drawTerrain(ctx, view, area, style, pixel, hideDecorations, texture(area.textureAssetId))
+    }
     drawHeightfield(ctx, view.floor.heightfield, style, visible, pixel)
-    const paths = view.paths.filter(path => intersectsBounds(path.centerlineMm, visible,
-      (path.kind === 'stairs' || path.kind === 'ramp' ? path.widthMm : path.widthMm / 2) + 6 * pixel))
-      .sort((a, b) => a.elevationMm - b.elevationMm)
+    const paths = queryPaths(view.paths, visible, 8 * pixel).sort((a, b) => a.elevationMm - b.elevationMm)
     for (const path of paths) if (path.kind === 'road') drawRoad(ctx, path, style, pixel)
     for (const path of paths) if (path.kind === 'bridge') drawBridge(ctx, path, style, pixel, visible)
 
-    const rooms = view.rooms.filter(room => intersectsBounds(room.polygonMm, visible, 5 * pixel))
-      .sort((a, b) => a.elevationMm - b.elevationMm)
     for (const room of rooms) {
       ctx.save()
       ctx.beginPath()
@@ -1900,25 +2509,27 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldVi
       ctx.restore()
     }
     for (const path of paths) if (path.kind === 'stairs' || path.kind === 'ramp') drawInclinedPath(ctx, path, style, pixel)
-    if (options.showGrid ?? true) drawGrid(ctx, visible, options.gridSizeMm ?? 1000, pixel, style)
-
-    const props = view.props.filter(prop => !maskedForPlayer(view, prop.positionMm))
-      .sort((a, b) => propLayerOrder2D[a.layer] - propLayerOrder2D[b.layer] || a.elevationMm - b.elevationMm)
-    for (const prop of props) {
-      const { width, depth } = propFootprint(prop)
-      if (nearBounds(prop.positionMm, visible, Math.hypot(width, depth) * 0.7 + 850 + 15 * pixel)) {
-        drawProp(ctx, prop, view, options, selectedIds.has(prop.id), pixel, texture(prop.textureAssetId))
-      }
+    if (options.showGrid ?? true) {
+      drawGrid(ctx, visible, options.grid === undefined && options.gridSizeMm !== undefined
+        ? { ...grid, sizeMm: options.gridSizeMm } : grid, pixel, style)
     }
-    const walls = view.walls.filter(wall => intersectsBounds([wall.startMm, wall.endMm], visible,
-      wall.thicknessMm / 2 + wall.openings.reduce((width, opening) => Math.max(width, opening.widthMm), 0) + 22 * pixel))
-      .map(wallSpan).filter(span => span !== null)
+
+    for (const prop of props) {
+      const tokenFootprint = prop.token && getTokenFootprintMm(prop.token, grid)
+      drawProp(ctx, prop, view, options, selectedIds.has(prop.id), pixel, texture(prop.textureAssetId, !!prop.token), tokenFootprint)
+    }
+    const walls = queryWalls(view.walls, visible, 27 * pixel).map(wallSpan).filter(span => span !== null)
     drawWalls(ctx, walls, view, pixel)
-    drawAtmosphere(ctx, view, props, visible, transparent)
-    drawHighlights(ctx, view, selectedIds, options.hoveredId, pixel)
+    drawAtmosphere(ctx, view, visible, transparent, replacements)
+    drawHighlights(ctx, view, visible, selectedIds, options.hoveredId, props, pixel, replacements)
     if (drawers && cssToBitmap) {
       const frame = { ...viewport, centerMm: { ...centerMm } }
-      const context: CanvasOverlayDrawContextV2 = { ctx, view, zoomPxPerM, worldToScreen: point => worldMmToScreen(point, frame) }
+      const overlayView = replacements ? { ...view,
+        props: view.props.map(prop => replacements.props.get(prop) ?? prop),
+        lights: view.lights.map(light => replacements.lights.get(light) ?? light),
+        notes: view.notes.map(note => replacements.notes.get(note) ?? note),
+      } : view
+      const context: CanvasOverlayDrawContextV2 = { ctx, view: overlayView, zoomPxPerM, worldToScreen: point => worldMmToScreen(point, frame) }
       for (const draw of drawers) {
         ctx.save()
         try {
@@ -1934,16 +2545,22 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldVi
         }
       }
     }
-    drawMasks(ctx, view, visible, pixel)
-    drawNotes(ctx, view, selectedIds, visible, pixel)
+    const masks = queryMasks(view.privacyMasks, visible, 2 * pixel)
+    drawMasks(ctx, view, masks, visible, pixel)
+    drawNotes(ctx, view, masks, selectedIds, visible, pixel, replacements)
     if (view.audience === 'gm') {
-      const showSightlines = options.showSightlines || options.previewOverlay?.showSightlines || (selectedIds.size > 0 && props.some(prop => selectedIds.has(prop.id)))
+      const showSightlines = options.showSightlines || options.previewOverlay?.showSightlines
+        || includesSelectedProp(view.props, selectedIds)
       if (showSightlines) {
-        for (const prop of props) if (prop.sightlineSegmentsMm?.length) drawSightlines(ctx, transformPropSightlinesToWorldMm(prop), pixel)
+        const propsWithSightlines = queryWithReplacements(querySightlines, view.props, visible, 5 * pixel, 0, replacements?.props)
+        for (const prop of propsWithSightlines.sort(compareProps)) drawSightlines(ctx, propSightlines(prop), pixel)
       }
       if (options.showClearanceHints && options.clearanceWarnings) drawWarnings(ctx, options.clearanceWarnings, pixel)
-      const preview = options.previewOverlay
-      if (preview) drawPreview(ctx, preview, style, pixel, preview.kind === 'prop' ? texture(preview.prop.textureAssetId) : undefined)
+      if (preview?.kind && preview.kind !== 'overlay') {
+        drawPreview(ctx, preview, style, pixel, grid, texture)
+      }
+      if (preview?.sketch) drawSketch(ctx, preview.sketch, pixel)
+      if (preview?.scatter) drawScatter(ctx, preview.scatter, pixel, style, texture)
     }
     if (options.marqueeMm) {
       const { x, y, width, height } = options.marqueeMm
@@ -1958,16 +2575,45 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldVi
     }
   } finally {
     ctx.restore()
+    if (preview?.handles?.length || preview?.hud || expansion || guide) {
+      ctx.save()
+      try {
+        ctx.globalAlpha = 1
+        ctx.globalCompositeOperation = 'source-over'
+        ctx.setLineDash([])
+        if (preview?.handles?.length) drawHandles(ctx, preview.handles)
+        if (guide) drawSnapGuide(ctx, guide, viewport)
+        const anchor = expansion?.pointMm ?? preview?.hud?.pointMm ?? guide?.pointMm
+        if (anchor) {
+          const { x, y } = worldMmToScreen(anchor, viewport)
+          const labels = [
+            expansion && `扩图至 ${bounds.width / 1000} × ${bounds.height / 1000} m`,
+            preview?.hud?.text,
+            guide?.kind && guide.kind !== 'grid' && guideLabels[guide.kind],
+          ].filter((label): label is string => !!label)
+          const stackHeight = 20 * labels.length
+          const labelY = Math.max(10, Math.min(heightPx - stackHeight + 10, y > stackHeight + 10 ? y - stackHeight : y + 20))
+          const invalid = !!(preview?.guide?.invalid || preview?.sketch?.invalid)
+          labels.forEach((label, i) => drawCursorTag(ctx, viewport, x, labelY + 20 * i, label, invalid))
+        }
+      } finally {
+        ctx.restore()
+      }
+    }
   }
 }
 
-export async function renderWorldView2DToCanvas(view: WorldViewV2,
-  options: { longEdgePx?: number; showGrid?: boolean; transparentBackground?: boolean; pixelPerMeter?: number } = {},
-): Promise<HTMLCanvasElement> {
+export interface Raster2DOptions extends Pick<Render2DOptions, 'grid' | 'showGrid' | 'transparentBackground'> {
+  boundsMm?: BoundsMm
+  longEdgePx?: number
+  pixelPerMeter?: number
+}
+
+export async function renderWorldView2DToCanvas(view: WorldViewV2, options: Raster2DOptions = {}): Promise<HTMLCanvasElement> {
   if (typeof document === 'undefined') throw new Error('Canvas2D export requires a browser document')
-  const { x, y, width, height } = view.boundsMm
+  const { x, y, width, height } = options.boundsMm ?? view.boundsMm
   const zoomPxPerM = options.pixelPerMeter ?? (options.longEdgePx ?? 2048) * 1000 / Math.max(width, height)
-  if (![width, height, zoomPxPerM].every(value => Number.isFinite(value) && value > 0)) {
+  if (![x, y].every(Number.isFinite) || ![width, height, zoomPxPerM].every(value => Number.isFinite(value) && value > 0)) {
     throw new RangeError('Canvas2D export requires positive bounds and resolution')
   }
   const widthPx = width * zoomPxPerM / 1000
@@ -1982,18 +2628,27 @@ export async function renderWorldView2DToCanvas(view: WorldViewV2,
     throw new Error('Unable to allocate Canvas2D export at the requested resolution')
   }
   const textures = createTextureCache2D()
+  // Keep the original bounds for clipping map content away from any export padding.
+  const exportView = view.layers ? { ...view, layers: undefined } : view
+  const viewport = { centerMm: { x: x + width / 2, y: y + height / 2 }, zoomPxPerM, widthPx, heightPx }
+  const pixel = 1000 / zoomPxPerM
+  const visible = visibleBoardRect(exportView.boundsMm, viewport, pixel)
+  const surfaces = visible.width > 0 && visible.height > 0
+    ? visibleSurfaces(exportView, visible, pixel, options.grid ?? getTacticalGrid(exportView)) : undefined
   const ids = new Set<Id | undefined>()
-  if (view.floor.underlay) ids.add(view.floor.underlay.assetId)
-  if (view.environment.artStyle2D !== 'lineArt') {
-    for (const room of view.rooms) ids.add(room.floorTextureAssetId)
-    for (const area of view.terrainAreas) ids.add(area.textureAssetId)
-    for (const prop of view.props) if (!maskedForPlayer(view, prop.positionMm)) ids.add(prop.textureAssetId)
+  if (surfaces) {
+    if (surfaces.underlay) ids.add(surfaces.underlay.assetId)
+    const lineArt = exportView.environment.artStyle2D === 'lineArt'
+    if (!lineArt) {
+      for (const room of surfaces.rooms) ids.add(room.floorTextureAssetId)
+      for (const area of surfaces.terrain) ids.add(area.textureAssetId)
+    }
+    for (const prop of surfaces.props) if (prop.token || !lineArt) ids.add(prop.textureAssetId)
   }
   await textures.preload(Array.from(ids, id => id === undefined ? undefined : view.assets[id]))
   // Use the full integer bitmap when one axis ends between pixels at the requested scale.
   ctx.scale(bitmapWidth / widthPx, bitmapHeight / heightPx)
-  // A saved GM image and its exported geometry use the same full audience view.
-  const exportView = view.layers ? { ...view, layers: undefined } : view
-  renderWorldView2D(ctx, exportView, { centerMm: { x: x + width / 2, y: y + height / 2 }, zoomPxPerM, widthPx, heightPx }, options, textures)
+  drawWorldView(ctx, exportView, viewport, options, textures, surfaces)
+  textures.clear()
   return canvas
 }

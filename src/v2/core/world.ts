@@ -1,3 +1,5 @@
+import type { NaturalSurfaceV2 } from './natural-surface.js'
+
 /**
  * Sceneweave v2 L1 Core World Model — Pure, Renderer-Agnostic, Theme-Agnostic.
  *
@@ -115,6 +117,17 @@ export interface BoundsMm {
   height: number
 }
 
+export type MapLengthUnit = 'm' | 'ft' | 'cell'
+
+export interface TacticalGridV2 {
+  kind: 'square' | 'none' | 'hex'
+  /** Square cell width or horizontal spacing between adjacent hex centers. */
+  sizeMm: number
+  /** A square grid intersection or the center of hex (0, 0). */
+  originMm: PointMm
+  unit: MapLengthUnit
+}
+
 export interface EnvironmentV2 {
   timeOfDay: TimeOfDay
   weather: WeatherKind
@@ -153,6 +166,7 @@ export interface FloorV2 {
   boundsMm: BoundsMm
   underlay?: FloorUnderlayV2
   heightfield?: TerrainHeightfieldV2
+  nature?: NaturalSurfaceV2
 }
 
 export interface RoofSpecV2 {
@@ -165,6 +179,17 @@ export interface RoofSpecV2 {
   chimneyPositionMm?: PointMm
 }
 
+export type TownRoofTone = 'clay' | 'ochre' | 'slate' | 'teal' | 'sage' | 'plum'
+
+/** A separate exterior for one unit of a shared building. Storeys include the playable ground floor. */
+export interface FrontageV2 {
+  storeys: 1 | 2 | 3 | 4
+  roofTone: TownRoofTone
+  terrace?: 'open' | 'garden' | 'stairs' | 'planters'
+  wallStyle: WallStyleKind
+  roof: RoofSpecV2
+}
+
 export interface BuildingV2 {
   id: Id
   floorId: Id
@@ -172,6 +197,8 @@ export interface BuildingV2 {
   roomIds: Id[]
   wallStyle: WallStyleKind
   roof: RoofSpecV2
+  /** Optional, deterministic exterior detailing. Authored walls and openings stay authoritative. */
+  facade?: { seed: number; weathering: number }
   visibility: Visibility
 }
 
@@ -182,6 +209,39 @@ export interface UserLayerV2 {
   order: number
   visible: boolean
   locked: boolean
+  /** The assembly that owns the entities in this layer. Omitted for ordinary map layers. */
+  assemblyId?: Id
+}
+
+export interface AssemblyV2 {
+  id: Id
+  name: string
+  floorId: Id
+  anchorMm: PointMm
+  quarterTurns: 0 | 1 | 2 | 3
+  editLayerId: Id
+  parentId?: Id
+  /** Provenance of an independent copy. Spatial operations use the current local content. */
+  source?: { mapId: Id; floorId: Id; anchorMm?: PointMm; updatedAt?: number; includeBaseGround?: boolean }
+  /** Compact baseline for local scenery overrides. Absent in copies placed before tracking was available. */
+  scenery?: AssemblySceneryV2
+}
+
+export interface AssemblySceneryBindingV2 {
+  sourceId: Id
+  /** Absent when a locally deleted object was suppressed during an update. */
+  localId?: Id
+  /** Absent when the source removed an object and the local decision is still retained. */
+  fingerprint?: string
+  layerId?: Id
+  footprintMode?: TokenFootprintV2['mode']
+  sourceFootprintMode?: TokenFootprintV2['mode']
+}
+
+export interface AssemblySceneryV2 {
+  version: 1
+  props: AssemblySceneryBindingV2[]
+  notes: AssemblySceneryBindingV2[]
 }
 
 export interface RoomV2 {
@@ -196,6 +256,7 @@ export interface RoomV2 {
   elevationMm: number
   floorMaterial: MaterialCategory
   floorTextureAssetId?: Id
+  frontage?: FrontageV2
   visibility: Visibility
 }
 
@@ -232,17 +293,86 @@ export interface WallV2 {
   openings: OpeningV2[]
 }
 
+export type FluidLiquidV2 = 'water' | 'coolant' | 'lava'
+export type FluidModeV2 = 'still' | 'river' | 'canal'
+export type FluidContactBankV2 = 'soil' | 'sand' | 'rock' | 'wood' | 'masonry' | 'metal'
+export type FluidBankV2 = 'auto' | 'open' | FluidContactBankV2
+
+export interface FluidBankAnchorV2 {
+  pointMm: PointMm
+  /** An outward unit direction scaled to 1000 and rounded, independent of flowing direction. */
+  outwardMm: PointMm
+  guideDistanceMm?: number
+  guideSide?: -1 | 1
+}
+
+export interface FluidBankPatchV2 {
+  bank?: FluidBankV2
+  hard?: boolean
+  decorative?: boolean
+  bankWidthMm?: number
+  wetness?: number
+}
+
+export interface FluidBankOverrideV2 {
+  /** Endpoints are ordered along the positively oriented boundary ring. */
+  start: FluidBankAnchorV2
+  end: FluidBankAnchorV2
+  lengthMm: number
+  /** An empty patch restores the area's automatic response over this interval. */
+  patch: FluidBankPatchV2
+}
+
+export interface FluidWidthPointV2 {
+  /** Distance down the authored centreline, independent of flowing direction. */
+  distanceMm: number
+  widthMm: number
+}
+
+export interface FluidSettingsV2 {
+  liquid: FluidLiquidV2
+  mode: FluidModeV2
+  bank: FluidBankV2
+  surfaceElevationMm?: number
+  depthMm?: number
+  centerlineMm?: PointMm[]
+  reversed?: boolean
+  /** Brush-authored bodies extend their saved polygon when the width changes. */
+  footprint?: 'stroke'
+  widthMm?: number
+  widthPoints?: FluidWidthPointV2[]
+  speedMmPerSec?: number
+  bankOverrides?: FluidBankOverrideV2[]
+  bankWidthMm?: number
+  opacity?: number
+  bedMaterial?: MaterialCategory
+  erosion?: number
+  wetness?: number
+  ripple?: number
+  glint?: number
+  foam?: number
+  decorationDensity?: number
+  seed?: number
+  styleVersion?: 1
+}
+
 export interface TerrainAreaV2 {
   id: Id
   floorId: Id
   layerId?: Id
   kind: 'ground' | 'water'
+  /** Use the pack's quieter urban surface when available. */
+  townSurface?: boolean
   polygonMm: PointMm[]
   elevationMm: number
   priority: number
   material: MaterialCategory
   textureAssetId?: Id
   visibility: Visibility
+  /** Water appearance and editable flow geometry. The physical bed remains elevationMm. */
+  fluid?: FluidSettingsV2
+  /** Explicit contact material when this is a ground surface. */
+  fluidContact?: FluidContactBankV2
 }
 
 export interface PathV2 {
@@ -250,6 +380,7 @@ export interface PathV2 {
   floorId: Id
   layerId?: Id
   kind: 'road' | 'bridge' | 'stairs' | 'ramp'
+  townSurface?: boolean
   centerlineMm: PointMm[]
   widthMm: number
   elevationMm: number
@@ -341,6 +472,31 @@ export interface PropGlowV2 {
   flicker?: number
 }
 
+export type TokenFootprintV2 = { mode: 'cells'; columns: number; rows: number }
+  | { mode: 'physical'; widthMm: number; depthMm: number }
+
+export interface MapTokenPoseV2 {
+  id: Id
+  name: string
+  modelAssetId: Id
+  textureAssetId: Id
+  sizeMm: PropV2['sizeMm']
+}
+
+export interface MapTokenAppearanceV2 {
+  poseId: Id
+  poses: MapTokenPoseV2[]
+  baseFootprintMm?: number
+}
+
+export interface MapTokenV2 {
+  footprint: TokenFootprintV2
+  /** A baked GLB carries its own metre scale and placement origin. */
+  authoredScaleAndAnchor?: true
+  /** GM editor snapshots reference baked visual assets for all available poses. */
+  appearance?: MapTokenAppearanceV2
+}
+
 export interface PropV2 {
   id: Id
   floorId: Id
@@ -355,12 +511,15 @@ export interface PropV2 {
   /** Physical footprint size in mm (width = local X, depth = local Y in 2D plan). */
   sizeMm: { width: number; depth: number; height: number }
   scale?: number
+  /** Public procedural model variation, independent of this instance's ID and transform. */
+  modelSeed?: number
   /** Sight blockers in integer millimetres relative to the prop centre, before scale and rotation. */
   sightlineSegmentsMm?: [PointMm, PointMm][]
   layer: 'ground' | 'object' | 'canopy'
   visibility: Visibility
   roomId?: Id
   isDecoration?: boolean
+  fluidContact?: FluidContactBankV2
   /** Optional Tier-B fallback volume kind & embedded 2D texture / GLB asset. */
   volumeKind?: PropVolumeKind
   textureAssetId?: Id
@@ -368,6 +527,7 @@ export interface PropV2 {
   modelAssetId?: Id
   glow?: PropGlowV2 | null
   tint?: string | null
+  token?: MapTokenV2
   extras?: Record<string, unknown>
 }
 
@@ -388,6 +548,7 @@ export interface LightV2 {
 export interface PrivacyMaskV2 {
   id: Id
   floorId: Id
+  layerId?: Id
   polygonMm: PointMm[]
   /** When true, public room interiors are subtracted before rendering/export. */
   preservePublicRooms: boolean
@@ -413,15 +574,27 @@ export interface EmbeddedAssetV2 {
   pixelHeight?: number
 }
 
+/** A GM bookmark for framing part of a floor. It never changes the floor or the tactical grid. */
+export interface MapRegionV2 {
+  id: Id
+  name: string
+  floorId: Id
+  boundsMm: BoundsMm
+}
+
 export interface WorldDocumentV2 {
   format: 'sceneweave-world'
   schemaVersion: 2
   id: Id
   name: string
   packId: string
+  /** Older maps omit this field and use a 1 m square grid at the world origin. */
+  grid?: TacticalGridV2
   environment: EnvironmentV2
   floors: FloorV2[]
   layers?: UserLayerV2[]
+  assemblies?: AssemblyV2[]
+  regions?: MapRegionV2[]
   buildings: BuildingV2[]
   rooms: RoomV2[]
   walls: WallV2[]
@@ -455,6 +628,7 @@ export interface WorldViewV2 {
   name: string
   packId: string
   audience: Audience
+  grid?: TacticalGridV2
   environment: EnvironmentV2
   floor: FloorV2
   boundsMm: BoundsMm

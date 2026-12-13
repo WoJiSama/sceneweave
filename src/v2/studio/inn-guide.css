@@ -1,0 +1,17 @@
+.sw-inn-guide {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  margin: 6px 0;
+  border: 1px solid var(--sw-line-strong);
+  background: rgb(65 52 35 / 50%);
+  border-radius: 9px;
+}
+.sw-inn-guide header { display: flex; align-items: center; gap: 8px; color: var(--sw-gold); }
+.sw-inn-guide header span { margin-left: auto; font-variant-numeric: tabular-nums; }
+.sw-inn-guide .sw-icon-button { width: 26px; min-height: 26px; padding: 2px; }
+.sw-inn-guide progress { width: 100%; height: 4px; accent-color: var(--sw-gold); }
+.sw-inn-guide p { line-height: 1.5; margin: 3px 0 0; color: var(--sw-muted); }
+.sw-inn-guide summary { cursor: pointer; color: var(--sw-gold); font-size: .8rem; }
+.sw-inn-guide img { width: 100%; margin-top: 7px; border-radius: 5px; }
+.sw-inn-guide .sw-modal-actions button { min-height: 34px; flex-grow: 1; }

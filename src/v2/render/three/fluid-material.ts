@@ -1,0 +1,173 @@
+import * as THREE from 'three'
+import type { FluidLiquidV2 } from '@sceneweave/core'
+import type { FluidProfile } from '@sceneweave/terrain'
+import type { ThreeThemePack } from './architecture.js'
+import {
+  fluidFragmentColor, fluidFragmentInputs, fluidFragmentNormal, fluidVertexInputs, fluidVertexSetup,
+} from './fluid-surface-shader.js'
+import type { ThreeQuality } from './prop-adapter.js'
+import type { ResourceTracker } from './resource-tracker.js'
+
+export type FluidDebugView = 'surface' | 'depth' | 'flow' | 'speed' | 'obstacles' | 'normal'
+const debugViews: readonly FluidDebugView[] = ['surface', 'depth', 'flow', 'speed', 'obstacles', 'normal']
+const noiseTextures = new WeakMap<ResourceTracker, THREE.DataTexture>()
+let noiseData: Uint8Array | undefined
+
+interface FluidPalette {
+  shallow: THREE.Color
+  deep: THREE.Color
+  foam: THREE.Color
+}
+
+export function fluidPalette(liquid: FluidLiquidV2, pack: ThreeThemePack): FluidPalette {
+  const colors = liquid === 'coolant' ? ['#4aadd0', '#175194', '#8ae9f3']
+    : liquid === 'lava' ? ['#fa5221', '#563131', '#ffb13f']
+      : [pack.fluidStyle?.shallow ?? '#519e90', pack.fluidStyle?.deep ?? '#176585', pack.fluidStyle?.foam ?? '#e6f7fa']
+  return { shallow: new THREE.Color(colors[0]), deep: new THREE.Color(colors[1]), foam: new THREE.Color(colors[2]) }
+}
+
+const tileSize = 256
+
+function generateNoise() {
+  let seed = 5053
+  const random = () => {
+    seed = Math.imul(seed, 1664525) + 1013904223
+    return (seed >>> 0) / 4294967296
+  }
+  const field = new Float32Array(tileSize * tileSize)
+  const ease = (value: number) => value * value * (3 - 2 * value)
+  for (const [period, amplitude] of [[8, 0.50], [16, 0.30], [32, 0.16], [64, 0.08], [128, 0.035]]) {
+    const lattice = Float32Array.from({ length: period ** 2 }, () => random() * 2 - 1)
+    const at = (x: number, y: number) => lattice[(y % period) * period + (x % period)]
+    for (let y = 0; y < tileSize; y++) {
+      const v = y / tileSize * period, j = Math.floor(v), w = ease(v - j)
+      for (let x = 0; x < tileSize; x++) {
+        const u = x / tileSize * period, i = Math.floor(u), t = ease(u - i)
+        const a = THREE.MathUtils.lerp(at(i, j), at(i + 1, j), t)
+        const b = THREE.MathUtils.lerp(at(i, j + 1), at(i + 1, j + 1), t)
+        field[y * tileSize + x] += amplitude * THREE.MathUtils.lerp(a, b, w)
+      }
+    }
+  }
+  const bytes = new Uint8Array(tileSize * tileSize * 4)
+  const height = (x: number, y: number) => field[((y + tileSize) % tileSize) * tileSize + (x + tileSize) % tileSize]
+  const byte = (value: number) => Math.round(THREE.MathUtils.clamp(127.5 + 127.5 * value, 0, 255))
+  for (let y = 0; y < tileSize; y++) {
+    for (let x = 0; x < tileSize; x++) {
+      const k = (y * tileSize + x) * 4
+      bytes[k] = byte((height(x + 1, y) - height(x - 1, y)) * 5.1)
+      bytes[k + 1] = byte((height(x, y + 1) - height(x, y - 1)) * 5.1)
+      bytes[k + 2] = byte(height(x, y))
+      bytes[k + 3] = 255
+    }
+  }
+  return bytes
+}
+
+function waveTexture(tracker: ResourceTracker): THREE.DataTexture {
+  const existing = noiseTextures.get(tracker)
+  if (existing) return existing
+  const texture = tracker.trackTexture(new THREE.DataTexture(noiseData ??= generateNoise(), tileSize, tileSize))
+  texture.name = 'fluid-wave-field'
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping
+  texture.magFilter = THREE.LinearFilter
+  texture.minFilter = THREE.LinearMipmapLinearFilter
+  texture.generateMipmaps = true
+  texture.needsUpdate = true
+  noiseTextures.set(tracker, texture)
+  return texture
+}
+
+export function createFluidRenderState() {
+  const phaseSets = new Map<number, Map<boolean, { value: THREE.Vector4[] }>>()
+  const uniforms = {
+    fluidToWorld: { value: new THREE.Matrix4() },
+    fluidSceneColor: { value: null as THREE.Texture | null },
+    fluidSceneDepth: { value: null as THREE.DepthTexture | null },
+    fluidRefraction: { value: 0 },
+    fluidDebug: { value: 0 },
+    fluidShowDecoration: { value: 1 },
+    fluidSkyTop: { value: new THREE.Color('#7393b7') },
+    fluidSkyHorizon: { value: new THREE.Color('#d0d6d9') },
+  }
+  return {
+    uniforms,
+    phasesFor(scale: number, coolant: boolean) {
+      if (!phaseSets.has(scale)) phaseSets.set(scale, new Map())
+      const variants = phaseSets.get(scale)!
+      if (!variants.has(coolant)) variants.set(coolant, { value: Array.from({ length: 6 }, () => new THREE.Vector4()) })
+      return variants.get(coolant)!
+    },
+    animate(seconds: number) {
+      const time = Number.isFinite(seconds) ? Math.max(0, seconds) : 0
+      for (const [scale, variants] of phaseSets) {
+        for (const [coolant, { value: phases }] of variants) {
+          const sx = coolant ? 0.25 : 0.355, sy = coolant ? 0.29 : 0.81
+          for (let i = 0; i < phases.length; i++) {
+            const still = i === 5
+            const speed = still ? 0 : 0.20 * 1.55 ** i * scale
+            const across = still ? 0.017 : 0
+            const u = -speed * 0.68, v = (coolant ? 0.035 : 0.023) + across
+            // Wrap each frequency in its own repeatable texture space to retain precision after long sessions.
+            phases[i].set(still ? 0 : (-speed * sx * time) % 1, (across * sy * time) % 1,
+              ((u * 0.89 - v * 0.18) * time) % 1, ((u * 0.13 + v * 1.21) * time) % 1)
+          }
+        }
+      }
+    },
+    setRefraction(target?: THREE.WebGLRenderTarget, weight = 1) {
+      uniforms.fluidSceneColor.value = target?.depthTexture ? target.texture : null
+      uniforms.fluidSceneDepth.value = target?.depthTexture ?? null
+      uniforms.fluidRefraction.value = target?.depthTexture ? weight : 0
+    },
+    setSky(top: THREE.Color, horizon: THREE.Color) {
+      uniforms.fluidSkyTop.value.copy(top)
+      uniforms.fluidSkyHorizon.value.copy(horizon)
+    },
+    setDebug(view: FluidDebugView) { uniforms.fluidDebug.value = Math.max(0, debugViews.indexOf(view)) },
+    setDecorations(visible: boolean) { uniforms.fluidShowDecoration.value = visible ? 1 : 0 },
+  }
+}
+
+export type FluidRenderState = ReturnType<typeof createFluidRenderState>
+
+export function setUpFluidSurface(
+  mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>, profile: FluidProfile, palette: FluidPalette,
+  quality: ThreeQuality, tracker: ResourceTracker, renderState: FluidRenderState,
+): boolean {
+  const { liquid, opacity, ripple, glint, foam, speedMmPerSec } = profile.settings
+  const material = mesh.material
+  const high = quality === 'high'
+  const refractive = high && liquid !== 'lava' && opacity < 0.995
+  const velocity = profile.hasReliableFlow ? Math.max(0.001, speedMmPerSec / 950) : 1
+  const uniforms = {
+    ...renderState.uniforms,
+    fluidPhases: renderState.phasesFor(velocity, liquid === 'coolant'),
+    fluidBandScale: { value: velocity },
+    fluidNoise: { value: waveTexture(tracker) },
+    fluidLiquid: { value: liquid === 'lava' ? 2 : liquid === 'coolant' ? 1 : 0 },
+    fluidResponse: { value: new THREE.Vector3(ripple * 1.63, glint * (liquid === 'coolant' ? 0.87 : 1.55), liquid === 'water' ? foam * 1.48 : 0) },
+    fluidShallow: { value: palette.shallow },
+    fluidDeep: { value: palette.deep },
+    fluidFoamColor: { value: palette.foam },
+  }
+  const vertexCode = '#include <common>' + '\n' + fluidVertexInputs
+  const fragmentCode = (high ? '#define SCENEWEAVE_FLUID_HIGH\n' : '') + '#include <common>\n' + fluidFragmentInputs
+  material.customProgramCacheKey = () => 'sceneweave-fluid-' + quality
+  material.onBeforeCompile = shader => {
+    Object.assign(shader.uniforms, uniforms)
+    // Lava and deliberately opaque materials must ignore a capture made for another body of water.
+    if (!refractive) shader.uniforms.fluidRefraction = { value: 0 }
+    shader.vertexShader = shader.vertexShader.replace('#include <common>', vertexCode)
+      .replace('#include <project_vertex>', '#include <project_vertex>\n' + fluidVertexSetup)
+    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', fragmentCode)
+      .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n' + fluidFragmentNormal)
+      .replace('#include <opaque_fragment>', fluidFragmentColor + '\n#include <opaque_fragment>')
+  }
+  if (refractive) {
+    mesh.onBeforeRender = (_renderer, _scene, camera) => {
+      if (uniforms.fluidRefraction.value) uniforms.fluidToWorld.value.multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse)
+    }
+  }
+  return refractive
+}

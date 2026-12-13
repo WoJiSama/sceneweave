@@ -1,6 +1,8 @@
 import type * as Three from 'three'
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { BuiltProp3D, BuiltPropLight, PropBuildContext, PropCategory, PropV2 } from '@sceneweave/core'
+import { seededVariant } from './seeded-palette.js'
 
 type Point = [number, number, number]
 type Profile = [number, number][]
@@ -26,6 +28,10 @@ interface LocalLight extends BuiltPropLight {
   offsetInMetres: boolean
 }
 
+function organicMaterial(three: typeof Three): Three.MeshStandardMaterial {
+  return new three.MeshStandardMaterial({ vertexColors: true, roughness: 0.93 })
+}
+
 /** Prop recipes use proportions. The finished assembly is fitted to the physical dimensions once. */
 class Sculpt {
   readonly body: Three.Group
@@ -34,8 +40,9 @@ class Sculpt {
   readonly lights: LocalLight[] = []
   readonly animators: Animator[] = []
   private readonly materials = new Map<string, Three.MeshStandardMaterial>()
+  private sharedOrganicMaterial?: Three.MeshStandardMaterial
 
-  constructor(readonly three: typeof Three, context: PropBuildContext<Three.Texture>) {
+  constructor(readonly three: typeof Three, context: PropBuildContext<Three.Texture>, private readonly shareOrganic = false) {
     this.body = new three.Group()
     this.segments = context.quality === 'high' ? 16 : 12
     this.rand = context.rand
@@ -171,7 +178,8 @@ class Sculpt {
         normals.setXYZ(i, normal.x, normal.y, normal.z)
       }
     }
-    const mesh = this.mesh(geometry, new this.three.MeshStandardMaterial({ vertexColors: true, roughness: 0.93 }), at)
+    const material = this.shareOrganic ? (this.sharedOrganicMaterial ??= organicMaterial(this.three)) : organicMaterial(this.three)
+    const mesh = this.mesh(geometry, material, at)
     mesh.scale.set(...size)
     mesh.rotation.y = phase
     return mesh
@@ -183,7 +191,15 @@ class Sculpt {
   }
 }
 
-function contactShadow(s: Sculpt, width: number, depth: number, strength: number): Three.Mesh {
+// Views own their GPU resources independently. Sharing them across trackers would let one
+// view's disposal invalidate another, so the cache dies with the mount that requested it.
+const viewMeshes = new WeakMap<object, Map<string, Three.Mesh>>()
+const viewTreeTemplates = new WeakMap<object, Map<string, Three.Group>>()
+
+function contactShadow(s: Sculpt, width: number, depth: number, strength: number, cache?: Map<string, Three.Mesh>): Three.Mesh {
+  const key = `shadow/${width}/${depth}/${strength}`
+  const cached = cache?.get(key)
+  if (cached) return cached.clone()
   const positions = [0, 0, 0]
   const colors = [1, 1, 1, strength]
   const indices = []
@@ -215,6 +231,8 @@ function contactShadow(s: Sculpt, width: number, depth: number, strength: number
   mesh.position.y = 0.004
   mesh.castShadow = false
   mesh.receiveShadow = true
+  mesh.userData.groundDecal = true
+  cache?.set(key, mesh)
   return mesh
 }
 
@@ -565,7 +583,14 @@ function tableware(s: Sculpt): void {
   handle.scale.y = 1.33
 }
 
-function marketStall(s: Sculpt): void {
+const marketPalettes = [
+  { canopy: ['#9b5948', '#d6bb8d', '#a5634e'], produce: ['#9d5136', '#b57836', '#d0a257'] },
+  { canopy: ['#357271', '#ebd7b1', '#477d7b'], produce: ['#678446', '#7a983e', '#c6cc5d'] },
+  { canopy: ['#c69241', '#f3dfb1', '#b97c37'], produce: ['#874448', '#603750', '#b56b73'] },
+]
+
+function marketStall(s: Sculpt, prop: PropV2): void {
+  const { canopy, produce } = marketPalettes[prop.modelSeed === undefined ? 0 : seededVariant(prop.modelSeed)]
   for (const side of [-1, 1]) {
     for (const z of [-0.39, 0.39]) {
       s.beam([side * 0.41, 0, z], [side * 0.408, 0.86 - z * 0.105, z], 0.059, 0.065, oak[0])
@@ -577,7 +602,7 @@ function marketStall(s: Sculpt): void {
   s.box([0.88, 0.309, 0.041], [0, 0.282, 0.345], oak[2])
   s.box([0.9, 0.054, 0.11], [0, 0.185, 0.336], oak[0])
   for (const z of [-0.409, 0.427]) s.beam([-0.475, 0.852 - z * 0.105, z], [0.475, 0.852 - z * 0.105, z], 0.046, 0.041, oak[1])
-  const cloth = ['#9b5948', '#d6bb8d', '#a5634e'].map(color => new s.three.MeshStandardMaterial({ color, side: s.three.DoubleSide, roughness: 1 }))
+  const cloth = canopy.map(color => new s.three.MeshStandardMaterial({ color, side: s.three.DoubleSide, roughness: 1 }))
   for (let i = 0; i < 8; i++) {
     const left = -0.53 + i * 0.1325
     const right = left + 0.1325
@@ -594,7 +619,7 @@ function marketStall(s: Sculpt): void {
     for (let i = 0; i < 5; i++) {
       const theta = i * TAU / 5
       s.organic([0.091, 0.1, 0.096], [x + 0.084 * Math.cos(theta), 0.618, 0.12 + 0.084 * Math.sin(theta)],
-        i % 2 ? '#9d5136' : '#b57836', '#d0a257', 1, 0.06)
+        i % 2 ? produce[0] : produce[1], produce[2], 1, 0.06)
     }
   }
 }
@@ -692,7 +717,7 @@ function pine(s: Sculpt): void {
   }
 }
 
-function deciduous(s: Sculpt, willow: boolean): void {
+function deciduous(s: Sculpt, willow: boolean, varyColor = false): void {
   const lean = (willow ? 0.19 : 0.07) * (s.rand() + 0.44)
   const foot: Point = [-lean * 0.7, 0.017, 0.018]
   const fork: Point = [-lean * 0.13, 0.416, -0.029]
@@ -704,6 +729,12 @@ function deciduous(s: Sculpt, willow: boolean): void {
   roots(s, foot, wood, 0.26)
   const rotation = s.rand() * TAU
   const greens = willow ? ['#63734a', '#7b8e57', '#8b9b61'] : ['#526c49', '#658051', '#7e905b']
+  if (varyColor) {
+    const hue = (s.rand() - 0.5) * 0.07, saturation = (s.rand() - 0.5) * 0.09, lightness = (s.rand() - 0.5) * 0.1
+    for (let i = 0; i < greens.length; i++) {
+      greens[i] = '#' + new s.three.Color(greens[i]).offsetHSL(hue, saturation, lightness).getHexString()
+    }
+  }
   s.organic([0.57, 0.43, 0.59], [crown[0] - 0.03, 0.791, -0.025], greens[0], greens[2], 1, 0.21)
   for (let i = 0; i < 7; i++) {
     const angle = rotation + i * TAU / 7
@@ -869,10 +900,12 @@ function grass(s: Sculpt, flowers: boolean): void {
   leaves.add()
 }
 
-function boulder(s: Sculpt): void {
-  s.organic([1.07, 1.09, 0.98], [0, 0.454, 0.01], '#766f65', '#87906a', 1, 0.21, 0.17).rotation.z = (s.rand() - 0.5) * 0.4
-  s.organic([0.584, 0.629, 0.664], [0.188, 0.359, 0.114], '#847c6c', '#929175', 1, 0.23, 0.15).rotation.x = 0.35
-  s.organic([0.334, 0.222, 0.394], [-0.351, 0.082, 0.309], '#746e64', '#8d8b76', 0, 0.17)
+function boulder(s: Sculpt, prop: PropV2): void {
+  const tint = prop.tint ? new s.three.Color(prop.tint) : undefined
+  const stone = (fallback: string, brightness: number) => tint ? '#' + tint.clone().multiplyScalar(brightness).getHexString() : fallback
+  s.organic([1.07, 1.09, 0.98], [0, 0.454, 0.01], stone('#766f65', 0.65), stone('#87906a', 1.15), 1, 0.21, 0.17).rotation.z = (s.rand() - 0.5) * 0.4
+  s.organic([0.584, 0.629, 0.664], [0.188, 0.359, 0.114], stone('#847c6c', 0.78), stone('#929175', 1.34), 1, 0.23, 0.15).rotation.x = 0.35
+  s.organic([0.334, 0.222, 0.394], [-0.351, 0.082, 0.309], stone('#746e64', 0.58), stone('#8d8b76', 1.02), 0, 0.17)
 }
 
 function fallenLog(s: Sculpt): void {
@@ -1126,6 +1159,62 @@ function brazier(s: Sculpt): void {
   s.light([0, 0.93, 0], '#ff7c32', 1.37, 5.3, 0.18)
 }
 
+function mergeOpaqueParts(s: Sculpt): void {
+  const batches = new Map<Three.Material, Map<string, Three.Mesh[]>>()
+  for (const part of s.body.children) {
+    if (!(part instanceof s.three.Mesh) || Array.isArray(part.material) || part.material.transparent
+      || !part.castShadow || !part.receiveShadow) continue
+    const layout = Object.keys(part.geometry.attributes).sort().join('/')
+    let layouts = batches.get(part.material)
+    if (!layouts) {
+      layouts = new Map()
+      batches.set(part.material, layouts)
+    }
+    const parts = layouts.get(layout)
+    if (parts) parts.push(part)
+    else layouts.set(layout, [part])
+  }
+
+  for (const [material, layouts] of batches) for (const parts of layouts.values()) {
+    if (parts.length < 2) continue
+    const indexed = parts.some(part => part.geometry.index !== null)
+    const geometries = parts.map(part => {
+      part.updateMatrix()
+      const geometry = part.geometry.clone().applyMatrix4(part.matrix)
+      // Keep the tube indices when batching them with the rounded feet.
+      if (indexed && !geometry.index) {
+        geometry.setIndex(Array.from({ length: geometry.getAttribute('position').count }, (_, i) => i))
+      }
+      return geometry
+    })
+    const geometry = mergeGeometries(geometries)
+    for (const source of geometries) source.dispose()
+    if (geometry) {
+      s.mesh(geometry, material, [0, 0, 0])
+      s.body.remove(...parts)
+      for (const part of parts) part.geometry.dispose()
+    }
+  }
+}
+
+function shareBrazierParts(s: Sculpt, cache: Map<string, Three.Mesh>): void {
+  // The five metal and stone parts are independent of the random ember and flame phases.
+  let partIndex = 0
+  for (const mesh of s.body.children) {
+    if (!(mesh instanceof s.three.Mesh) || !(mesh.material instanceof s.three.MeshStandardMaterial)
+      || mesh.material.transparent || mesh.material.emissive.getHex() !== 0) continue
+    const key = `brazier/${s.segments}/${partIndex++}`
+    const part = cache.get(key)
+    if (part) {
+      mesh.geometry.dispose()
+      mesh.material.dispose()
+      mesh.geometry = part.geometry
+      mesh.material = part.material
+    } else cache.set(key, mesh)
+    mesh.userData.staticPart = true
+  }
+}
+
 function candles(s: Sculpt): void {
   vessel(s, [[0, 0], [0.368, 0], [0.403, 0.034], [0.472, 0.129], [0.464, 0.181], [0.418, 0.185], [0.37, 0.114], [0, 0.069]],
     [0, 0.012, 0], limestoneShade)
@@ -1268,6 +1357,12 @@ function chainRing(s: Sculpt): void {
   }
 }
 
+const animatedOrLit: ReadonlySet<PropCategory> = new Set(['stove-masonry', 'forge', 'lantern', 'campfire', 'brazier', 'candle-cluster'])
+
+export function canShareFantasyProp(prop: PropV2): boolean {
+  return prop.category !== 'generic' && !animatedOrLit.has(prop.category)
+}
+
 const recipes: Record<Exclude<PropCategory, 'generic'>, (sculpt: Sculpt, prop: PropV2) => void> = {
   'trestle-table': s => trestle(s, false),
   'watch-table': s => trestle(s, true),
@@ -1288,7 +1383,7 @@ const recipes: Record<Exclude<PropCategory, 'generic'>, (sculpt: Sculpt, prop: P
   forge: s => hearth(s, true),
   'tool-rack': toolRack,
   'pine-tree': pine,
-  'broadleaf-tree': s => deciduous(s, false),
+  'broadleaf-tree': (s, prop) => deciduous(s, false, prop.modelSeed !== undefined),
   'willow-tree': s => deciduous(s, true),
   'dead-tree': deadTree,
   shrub,
@@ -1320,18 +1415,45 @@ const recipes: Record<Exclude<PropCategory, 'generic'>, (sculpt: Sculpt, prop: P
   'chain-ring': chainRing,
 }
 
+/** A saved model seed reproduces the shape in previews, separate views and exports. */
+function modelRandom(seed: number): () => number {
+  return () => {
+    seed = (seed + 0x6d2b79f5) >>> 0
+    let bits = Math.imul(seed ^ (seed >>> 15), seed | 1)
+    bits ^= bits + Math.imul(bits ^ (bits >>> 7), bits | 61)
+    return ((bits ^ (bits >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+function cloneTreeTemplate(template: Three.Group): BuiltProp3D<Three.Object3D> {
+  return { object: template.clone(true), castShadow: true, receiveShadow: true }
+}
+
 export function buildFantasyProp(
   three: typeof Three,
   prop: PropV2,
   context: PropBuildContext<Three.Texture>,
 ): BuiltProp3D<Three.Object3D> | null {
   if (prop.category === 'generic') return null
-  const sculpt = new Sculpt(three, context)
+  const scope = context.resourceScope
+  const seeded = prop.modelSeed !== undefined && canShareFantasyProp(prop)
+  // These recipes have always used the saved tree seed directly for their sculpted canopy.
+  const treeSeed = prop.category === 'pine-tree' || prop.category === 'broadleaf-tree' ? prop.modelSeed : undefined
+  const { width: widthMm, height: heightMm, depth: depthMm } = prop.sizeMm
+  const treeKey = treeSeed !== undefined && scope
+    ? `${prop.category}/${treeSeed}/${widthMm}/${heightMm}/${depthMm}/${context.quality}/${prop.isDecoration === true}`
+    : undefined
+  const cachedTree = treeKey && scope && viewTreeTemplates.get(scope)?.get(treeKey)
+  if (cachedTree) return cloneTreeTemplate(cachedTree)
+
+  const sculpt = new Sculpt(three, treeSeed === undefined ? context : { ...context, rand: modelRandom(treeSeed) }, seeded)
+  const cache = scope ? viewMeshes.get(scope) ?? new Map<string, Three.Mesh>() : undefined
+  if (scope && cache) viewMeshes.set(scope, cache)
   recipes[prop.category](sculpt, prop)
 
-  const width = prop.sizeMm.width / 1000
-  const height = prop.sizeMm.height / 1000
-  const depth = prop.sizeMm.depth / 1000
+  const width = widthMm / 1000
+  const height = heightMm / 1000
+  const depth = depthMm / 1000
   // Bake rotated pieces before fitting so both the vertices and the cached geometry bounds agree.
   const transform = new three.Matrix4()
   const origin = new three.Vector3()
@@ -1348,11 +1470,20 @@ export function buildFantasyProp(
   const scale = new three.Vector3(width / size.x, height / size.y, depth / size.z)
   sculpt.body.scale.copy(scale)
   sculpt.body.position.set(-center.x * scale.x, -bounds.min.y * scale.y, -center.z * scale.z)
+  const batchBrazier = prop.category === 'brazier' && (cache || context.quality === 'balanced')
+  if (batchBrazier || seeded) mergeOpaqueParts(sculpt)
+  if (batchBrazier && cache) shareBrazierParts(sculpt, cache)
 
   const object = new three.Group()
   object.name = `fantasy-medieval/${prop.category}`
   object.add(sculpt.body)
-  if (height >= 0.004) object.add(contactShadow(sculpt, width, depth, prop.isDecoration ? 0.29 : 0.43))
+  if (height >= 0.004) object.add(contactShadow(sculpt, width, depth, prop.isDecoration ? 0.29 : 0.43, cache))
+  if (treeKey && scope) {
+    const templates = viewTreeTemplates.get(scope) ?? new Map<string, Three.Group>()
+    templates.set(treeKey, object)
+    viewTreeTemplates.set(scope, templates)
+    return cloneTreeTemplate(object)
+  }
   const lights = sculpt.lights.map(({ x, y, z, offsetInMetres, ...light }) => ({
     ...light,
     x: offsetInMetres ? x : (x - center.x) * scale.x,

@@ -87,6 +87,17 @@ const propCategories = Object.keys(propLandmarks) as (keyof typeof propLandmarks
 afterEach(() => vi.unstubAllGlobals())
 
 describe('cyberpunk-industrial materials', () => {
+  it('uses raised metal corners and leaves heavier oxidation on dockside wall panels', () => {
+    const pack = createCyberpunkIndustrialPack()
+    const styles = walls.map(style => pack.getFacadeStyle!(style)!)
+    expect(styles.every(style => style.corner?.kind === 'post' && style.baseWeathering)).toBe(true)
+    expect(new Set(styles.map(style => style.corner?.color)).size).toBe(walls.length)
+    const plate = pack.getFacadeStyle!('ruins-stone')!
+    const ribbed = pack.getFacadeStyle!('plaster-timber')!
+    expect(plate.corner!.reliefMm).toBeGreaterThan(ribbed.corner!.reliefMm)
+    expect(plate.baseWeathering!.patchesPerMeter).toBeGreaterThan(ribbed.baseWeathering!.patchesPerMeter)
+  })
+
   it('provides plain PBR materials for every category in Node', () => {
     expect(typeof document).toBe('undefined')
     const pack = createCyberpunkIndustrialPack()
@@ -188,10 +199,20 @@ describe('cyberpunk-industrial atmosphere', () => {
 describe('cyberpunk-industrial props', () => {
   const pack = createCyberpunkIndustrialPack()
 
+  it('builds seeded planter variants and preserves the legacy pine canopy', () => {
+    const crowns = (rand: number, modelSeed?: number, id = 'planter-tree') =>
+      pack.buildProp(THREE, fixture('pine-tree', { modelSeed, id }), { ...context, rand: () => rand })!.object
+        .getObjectsByProperty('name', 'conifer-crown').map(node => [node.position.toArray(), node.scale.toArray()])
+    expect(crowns(0.2)).toEqual(crowns(0.8))
+    expect(crowns(0.2, 5)).toEqual(crowns(0.2, 5, 'other-id'))
+    expect(crowns(0.2, 5)).not.toEqual(crowns(0.8, 19))
+  })
+
   it.each(propCategories)('builds %s at its exact local bounds with contact shading', category => {
     const prop = fixture(category)
     for (const quality of ['high', 'balanced'] as const) {
       const built = pack.buildProp(THREE, prop, { ...context, quality })!
+      expect(pack.canShareSeededModel?.(prop), category).toBe(!built.lights?.length && !built.animators?.length)
       const { object } = built
       expectBounds(object, prop.sizeMm)
       const part = object.getObjectByName(propLandmarks[category])
@@ -205,6 +226,12 @@ describe('cyberpunk-industrial props', () => {
       expect(colors.getW(0)).toBeGreaterThan(0)
       expect(colors.getW(colors.count - 1)).toBe(0)
     }
+  })
+
+  it('leaves the generic fallback to the renderer', () => {
+    const prop = fixture('generic')
+    expect(pack.canShareSeededModel?.(prop)).toBe(false)
+    expect(pack.buildProp(THREE, prop, context)).toBeNull()
   })
 
   it.each([

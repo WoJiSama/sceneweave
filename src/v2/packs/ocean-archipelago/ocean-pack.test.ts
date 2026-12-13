@@ -58,6 +58,16 @@ function stubCanvases() {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('ocean-archipelago materials', () => {
+  it('uses masonry quoins and marine-painted posts on coastal facades', () => {
+    const styles = walls.map(style => pack.getFacadeStyle!(style)!)
+    expect(styles.map(style => style.corner?.kind)).toEqual(['quoins', 'post', 'quoins', 'post'])
+    expect(new Set(styles.map(style => style.corner?.color)).size).toBe(walls.length)
+    expect(styles.every(style => style.baseWeathering?.mossColor.match(hexColor))).toBe(true)
+    const harborPost = styles[3].corner!
+    const blue = new THREE.Color(harborPost.color)
+    expect(blue.b).toBeGreaterThan(blue.r)
+  })
+
   it('provides the complete material catalog in Node', () => {
     expect(typeof document).toBe('undefined')
     expect(pack).toMatchObject({ id: 'ocean-archipelago', name: '远洋海岛' })
@@ -233,6 +243,7 @@ describe('ocean-archipelago props', () => {
     const prop = fixture(category)
     for (const quality of ['high', 'balanced'] as const) {
       const built = pack.buildProp(THREE, prop, { ...context, quality })!
+      expect(pack.canShareSeededModel?.(prop), category).toBe(!built.lights?.length && !built.animators?.length)
       expect(built.object).toBeInstanceOf(THREE.Object3D)
       expectBounds(built.object, prop.sizeMm)
       const landmark = built.object.getObjectByName(propLandmarks[category]) as THREE.Mesh
@@ -260,6 +271,18 @@ describe('ocean-archipelago props', () => {
       expect(high.getObjectsByProperty('name', 'coconut').length).toBeGreaterThan(2)
       const getFrond = (object: THREE.Object3D) => object.getObjectByName('palm-frond') as THREE.Mesh
       expect(getFrond(high).geometry.getAttribute('position').count).toBeGreaterThan(getFrond(balanced).geometry.getAttribute('position').count)
+    }
+  })
+
+  it('varies both palms’ fronds independently of identity', () => {
+    for (const category of ['pine-tree', 'broadleaf-tree'] as const) {
+      const frondVertices = (rand: number, modelSeed: number, id: string = category) => {
+        const { object } = pack.buildProp(THREE, fixture(category, { modelSeed, id }), { ...context, rand: () => rand })!
+        const frond = object.getObjectByName('palm-frond') as THREE.Mesh
+        return frond.geometry.getAttribute('position').array
+      }
+      expect(frondVertices(0.19, 5)).toEqual(frondVertices(0.19, 5, 'other-palm'))
+      expect(frondVertices(0.19, 5)).not.toEqual(frondVertices(0.71, 19))
     }
   })
 

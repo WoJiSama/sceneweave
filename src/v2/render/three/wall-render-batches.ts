@@ -1,0 +1,488 @@
+import * as THREE from 'three'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { canInstance } from './instance-transform.js'
+import type { ResourceTracker } from './resource-tracker.js'
+import { buildWallRegions, updateWallRegion, wallVertexLimit, type WallDrawMesh, type WallRegion } from './wall-region-batches.js'
+
+type WallMesh = THREE.Mesh<THREE.BufferGeometry, THREE.Material | THREE.Material[]>
+type Section = Pick<THREE.GeometryGroup, 'start' | 'count' | 'materialIndex'>
+type Part = {
+  source: WallMesh
+  geometry: THREE.BufferGeometry
+  detail: boolean
+  materials: THREE.Material[]
+  materialArray: boolean
+  sections: Section[]
+  index: THREE.BufferAttribute
+  indexVersion: number
+  attributes: { name: string; attribute: THREE.BufferAttribute; version: number }[]
+}
+type Detail = { part: Part; bounds: THREE.Sphere; height: number; hidden: boolean }
+type RenderBatch = { proxy: THREE.Mesh; sources: WallMesh[] }
+type WallParts = { wall: THREE.Object3D; parts: Part[] }
+type Batch = RenderBatch & WallParts & {
+  detail: boolean
+  roofCenter?: THREE.Vector3
+  localTransforms: Map<THREE.Object3D, { parent: THREE.Object3D | null; matrix: THREE.Matrix4 }>
+  proxy: WallDrawMesh
+}
+type InstanceBatch = RenderBatch & {
+  proxy: THREE.InstancedMesh<THREE.BufferGeometry, THREE.Material[]>
+  members: { wall: THREE.Object3D; matrix: THREE.Matrix4 }[]
+  origin: THREE.Vector3
+}
+type RegionBatch = WallRegion<Batch> & RenderBatch & { fallback: Batch[] }
+type FastBatches = { instances: InstanceBatch[]; regions: RegionBatch[]; ordinary: Batch[]; geometries: THREE.BufferGeometry[] }
+
+export interface WallRenderViewport {
+  camera: THREE.PerspectiveCamera | THREE.OrthographicCamera
+  viewportHeight: number
+}
+
+const { onBeforeRender, onAfterRender, onBeforeShadow, onAfterShadow } = THREE.Object3D.prototype
+const attributes = ['position', 'normal', 'uv'] as const
+const minimumWallCount = 8
+const hideDetailPixels = 1.2
+const showDetailPixels = 1.8
+// Bound the upload's float32 translation magnitudes and the proxy's culling footprint.
+const instanceRange = 256
+
+function opaqueWallMaterial(material: THREE.Material): boolean {
+  if (!(material instanceof THREE.MeshStandardMaterial) || Object.getPrototypeOf(material) !== THREE.MeshStandardMaterial.prototype) return false
+  return material.visible && !material.transparent && material.opacity === 1 && material.alphaTest === 0 && !material.alphaHash && !material.wireframe
+    && material.depthTest && material.depthWrite && material.colorWrite && material.depthFunc === THREE.LessEqualDepth
+    && material.blending === THREE.NormalBlending && !material.stencilWrite && !material.clippingPlanes
+    && !material.displacementMap && (!material.normalMap || material.normalMapType !== THREE.ObjectSpaceNormalMap)
+    && Object.keys(material.defines ?? {}).length === 1 && material.defines?.STANDARD === ''
+    && material.onBeforeCompile === THREE.Material.prototype.onBeforeCompile
+    && material.customProgramCacheKey === THREE.Material.prototype.customProgramCacheKey
+    && material.onBeforeRender === THREE.Material.prototype.onBeforeRender
+}
+
+function ordinaryWallMesh(mesh: WallMesh): boolean {
+  return Object.getPrototypeOf(mesh) === THREE.Mesh.prototype && mesh.visible && mesh.layers.mask === 1 && mesh.frustumCulled
+    && !mesh.morphTargetInfluences && !mesh.customDepthMaterial && !mesh.customDistanceMaterial
+    && mesh.onBeforeRender === onBeforeRender && mesh.onAfterRender === onAfterRender
+    && mesh.onBeforeShadow === onBeforeShadow && mesh.onAfterShadow === onAfterShadow
+}
+
+function wallPart(node: THREE.Object3D): Part | undefined {
+  if (!(node instanceof THREE.Mesh)) return
+  const source: WallMesh = node
+  if (!ordinaryWallMesh(source)) return
+  const geometry = source.geometry
+  const index = geometry.index, count = index?.count
+  if (!count || count % 3 || geometry.drawRange.start !== 0 || geometry.drawRange.count !== Infinity
+    || Object.keys(geometry.attributes).length !== attributes.length || Object.keys(geometry.morphAttributes).length) return
+  const channels: Part['attributes'] = []
+  for (const name of attributes) {
+    const attribute = geometry.getAttribute(name)
+    if (!(attribute instanceof THREE.BufferAttribute) || !(attribute.array instanceof Float32Array) || attribute.normalized
+      || attribute.itemSize !== (name === 'uv' ? 2 : 3)) return
+    channels.push({ name, attribute, version: attribute.version })
+  }
+  if (!channels[0].attribute.count || channels.some(channel => channel.attribute.count !== channels[0].attribute.count)) return
+  const material = source.material
+  const materialArray = Array.isArray(material)
+  const materials = materialArray ? [...material] : [material]
+  if (!materials.every(opaqueWallMaterial)) return
+  const sections = materialArray ? geometry.groups.map(group => ({ ...group })) : [{ start: 0, count, materialIndex: 0 }]
+  let next = 0
+  for (const { start, count: length, materialIndex } of sections) {
+    if (start !== next || !length || length % 3 || !materials[materialIndex ?? 0]) return
+    next += length
+  }
+  if (index && next === count) {
+    const detail = source.userData.wallDetailLod === true && !source.castShadow
+    return { source, geometry, detail, materials, materialArray, sections, index, indexVersion: index.version, attributes: channels }
+  }
+}
+
+function matchesPart({ source, geometry, materials, materialArray, sections, index, indexVersion, attributes }: Part): boolean {
+  const sameMaterial = Array.isArray(source.material)
+    ? source.material.length === materials.length && source.material.every((material, index) => material === materials[index])
+    : source.material === materials[0]
+  if (source.geometry !== geometry || Array.isArray(source.material) !== materialArray || !sameMaterial || !ordinaryWallMesh(source)
+    || geometry.index !== index || index.version !== indexVersion || geometry.drawRange.start !== 0 || geometry.drawRange.count !== Infinity
+    || attributes.some(({ name, attribute, version }) => geometry.getAttribute(name) !== attribute || attribute.version !== version)) return false
+  return !materialArray || (geometry.groups.length === sections.length && geometry.groups.every((group, i) => {
+    const section = sections[i]
+    return group.start === section.start && group.count === section.count && group.materialIndex === section.materialIndex
+  }))
+}
+
+function makeBatch({ wall, parts }: WallParts, allowSameDrawCount = false): Batch | undefined {
+  const ranges = new Map<THREE.Material, Section[]>()
+  let offset = 0, draws = 0, vertices = 0
+  for (const { index, attributes, materials, sections } of parts) {
+    vertices += attributes[0].attribute.count
+    if (vertices > wallVertexLimit) return
+    for (const { start, count, materialIndex } of sections) {
+      const material = materials[materialIndex ?? 0]
+      const range = { start: offset + start, count }
+      const matches = ranges.get(material)
+      if (matches) matches.push(range)
+      else ranges.set(material, [range])
+      draws++
+    }
+    offset += index.count
+  }
+  if (!allowSameDrawCount && draws <= ranges.size) return
+
+  const localTransforms: Batch['localTransforms'] = new Map()
+  const matrices: THREE.Matrix4[] = []
+  for (const { source } of parts) {
+    const local = new THREE.Matrix4()
+    let node: THREE.Object3D | null = source
+    for (; node && node !== wall; node = node.parent) {
+      local.premultiply(node.matrix)
+      if (!localTransforms.has(node)) localTransforms.set(node, { parent: node.parent, matrix: node.matrix.clone() })
+    }
+    if (node !== wall || !(local.determinant() > 0)) return
+    matrices.push(local)
+  }
+  const copies = parts.map(({ geometry }, index) => new THREE.BufferGeometry().copy(geometry).applyMatrix4(matrices[index]))
+  let geometry: THREE.BufferGeometry | null
+  try { geometry = mergeGeometries(copies) } finally { for (const copy of copies) copy.dispose() }
+  if (!geometry?.index) { geometry?.dispose(); return }
+
+  const originalIndex = geometry.index.array
+  const reordered = originalIndex.slice()
+  let first = 0, slot = 0
+  for (const sections of ranges.values()) {
+    const start = first
+    for (const section of sections) {
+      reordered.set(originalIndex.subarray(section.start, section.start + section.count), first)
+      first += section.count
+    }
+    geometry.addGroup(start, first - start, slot++)
+  }
+  geometry.setIndex(new THREE.BufferAttribute(reordered, 1))
+  const proxy = new THREE.Mesh(geometry, [...ranges.keys()])
+  configureProxy(proxy, parts[0].source, 'render-wall-batch')
+  return { wall, parts, localTransforms, proxy, detail: parts[0].detail, sources: parts.map(({ source }) => source) }
+}
+
+function configureProxy(proxy: THREE.Mesh, source: THREE.Mesh, name: string): void {
+  proxy.name = name
+  proxy.raycast = () => {}
+  proxy.visible = false
+  proxy.matrixWorldAutoUpdate = false
+  proxy.castShadow = source.castShadow
+  proxy.receiveShadow = source.receiveShadow
+}
+
+function visibleWall(wall: THREE.Object3D, includeHiddenRoof = false): boolean {
+  if (!wall.parent) return false
+  for (let node: THREE.Object3D | null = wall; node; node = node.parent) {
+    if ((!node.visible && !(includeHiddenRoof && node === wall)) || node.renderOrder !== 0) return false
+  }
+  return true
+}
+
+function shapeBuffers(geometry: THREE.BufferGeometry) {
+  return [geometry.index!.array, ...attributes.map(name => geometry.getAttribute(name).array)]
+}
+
+function wallShapeKey({ geometry, material, castShadow, receiveShadow }: Batch['proxy']): string {
+  let hash = 2_166_136_261
+  for (const array of shapeBuffers(geometry)) {
+    const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength)
+    for (const byte of bytes) hash = Math.imul(hash ^ byte, 16_777_619)
+  }
+  const groups = geometry.groups.map(({ start, count, materialIndex }) => `${start},${count},${materialIndex}`)
+  return `${+castShadow}/${+receiveShadow}/${material.map(m => m.id).join(',')}/${groups.join('/')}/${hash}`
+}
+
+function sameShape(a: THREE.BufferGeometry, b: THREE.BufferGeometry): boolean {
+  const aBuffers = shapeBuffers(a), bBuffers = shapeBuffers(b)
+  return aBuffers.every((array, i) => {
+    const other = bBuffers[i]
+    return array.constructor === other.constructor && array.length === other.length && array.every((value, j) => value === other[j])
+  })
+}
+
+function nearby(a: THREE.Matrix4, b: THREE.Matrix4): boolean {
+  return Math.abs(a.elements[12] - b.elements[12]) <= instanceRange
+    && Math.abs(a.elements[13] - b.elements[13]) <= instanceRange
+    && Math.abs(a.elements[14] - b.elements[14]) <= instanceRange
+}
+
+function setInstanceMatrix({ proxy, origin }: InstanceBatch, index: number, matrix: THREE.Matrix4, scratch: THREE.Matrix4): void {
+  const { elements } = matrix
+  scratch.copy(matrix).setPosition(elements[12] - origin.x, elements[13] - origin.y, elements[14] - origin.z)
+  proxy.setMatrixAt(index, scratch)
+}
+
+function instanceWalls(batches: Batch[], scratch: THREE.Matrix4): InstanceBatch {
+  const first = batches[0].proxy
+  const members = batches.map(({ wall }) => ({ wall, matrix: wall.matrixWorld.clone() }))
+  const proxy = new THREE.InstancedMesh(first.geometry, first.material, members.length)
+  configureProxy(proxy, first, 'render-wall-instances')
+  proxy.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+  // Keep instance translations relative to a nearby origin, so large world offsets retain precision.
+  const origin = new THREE.Vector3().setFromMatrixPosition(members[0].matrix)
+  proxy.matrixWorld.makeTranslation(origin)
+  const batch = { proxy, members, origin, sources: batches.flatMap(({ sources }) => sources) }
+  members.forEach(({ matrix }, index) => setInstanceMatrix(batch, index, matrix, scratch))
+  proxy.computeBoundingSphere()
+  return batch
+}
+
+/** Render opaque walls and roofs together and leave the original meshes available to picking and export. */
+export class WallRenderBatches {
+  readonly group = new THREE.Group()
+  readonly hasFastCandidates: boolean
+  private readonly batches: Batch[] = []
+  private readonly unmatched: WallParts[] = []
+  private readonly roofs: WallParts[] = []
+  private readonly details: Detail[] = []
+  private readonly scratchMatrix = new THREE.Matrix4()
+  private readonly scratchPosition = new THREE.Vector3()
+  private fast: FastBatches | undefined
+  private fastDirty = false
+
+  constructor(architecture: THREE.Group, private readonly tracker: ResourceTracker) {
+    this.group.name = 'wall-render-batches'
+    let wallCount = 0, roofCount = 0
+    for (const wall of architecture.children) {
+      const roof = wall.userData.roofGroup === true
+      if (!(wall instanceof THREE.Group) || (!roof && wall.name !== 'wall')) continue
+      const partsByDrawState = new Map<number, Part[]>()
+      wall.updateWorldMatrix(false, true)
+      const collect = (node: THREE.Object3D) => {
+        if (node.renderOrder !== 0) return
+        const part = wallPart(node)
+        if (!part) return
+        if (part.detail) {
+          part.geometry.computeBoundingBox()
+          part.geometry.computeBoundingSphere()
+          const bounds = part.geometry.boundingBox!
+          this.details.push({ part, bounds: part.geometry.boundingSphere!, height: bounds.max.y - bounds.min.y, hidden: false })
+        }
+        const key = Number(part.source.castShadow) * 4 + Number(part.source.receiveShadow) * 2 + Number(part.detail)
+        const members = partsByDrawState.get(key)
+        if (members) members.push(part)
+        else partsByDrawState.set(key, [part])
+      }
+      if (roof) {
+        for (const child of wall.children) child.traverseVisible(collect)
+        if (partsByDrawState.size) roofCount++
+        for (const parts of partsByDrawState.values()) this.roofs.push({ wall, parts })
+        continue
+      }
+      wall.traverseVisible(collect)
+      if (partsByDrawState.size) wallCount++
+      for (const parts of partsByDrawState.values()) {
+        const batch = makeBatch({ wall, parts })
+        if (!batch) {
+          this.unmatched.push({ wall, parts })
+          continue
+        }
+        this.batches.push(batch)
+        tracker.trackGeometry(batch.proxy.geometry)
+        this.group.add(batch.proxy)
+      }
+    }
+    this.hasFastCandidates = wallCount >= minimumWallCount || roofCount >= 2
+  }
+
+  dispose(): void {
+    this.group.removeFromParent()
+    this.releaseFast()
+    for (const { proxy } of this.batches) this.tracker.disposeGeometry(proxy.geometry)
+    this.group.clear()
+    this.batches.length = 0
+    this.unmatched.length = 0
+    this.roofs.length = 0
+    this.details.length = 0
+  }
+
+  invalidateFast(): void {
+    this.fastDirty = true
+  }
+
+  private releaseFast(): void {
+    if (!this.fast) return
+    for (const { proxy } of this.fast.instances) {
+      proxy.removeFromParent()
+      proxy.dispose()
+    }
+    for (const { proxy } of this.fast.regions) proxy.removeFromParent()
+    for (const geometry of this.fast.geometries) this.tracker.disposeGeometry(geometry)
+    this.fast = undefined
+  }
+
+  private buildFast(): FastBatches {
+    const buckets = new Map<string, Batch[][]>()
+    const candidates: Batch[] = []
+    const consider = (batch: Batch) => {
+      if (!canInstance(batch.wall.matrixWorld) || !this.matches(batch)) return
+      candidates.push(batch)
+      const key = `${+batch.detail}/${wallShapeKey(batch.proxy)}`
+      const layouts = buckets.get(key) ?? []
+      const layout = layouts.find(([first]) => nearby(first.wall.matrixWorld, batch.wall.matrixWorld)
+        && sameShape(first.proxy.geometry, batch.proxy.geometry))
+      if (layout) layout.push(batch)
+      else if (layouts.length) layouts.push([batch])
+      else buckets.set(key, [[batch]])
+    }
+    for (const batch of this.batches) consider(batch)
+    const extra: THREE.BufferGeometry[] = []
+    for (const parts of this.unmatched) {
+      const batch = makeBatch(parts, true)
+      if (!batch) continue
+      extra.push(batch.proxy.geometry)
+      consider(batch)
+    }
+    for (const parts of this.roofs) {
+      if (!canInstance(parts.wall.matrixWorld)) continue
+      const batch = makeBatch(parts, true)
+      if (!batch) continue
+      const { geometry } = batch.proxy
+      extra.push(geometry)
+      // Roof geometry is already in plan coordinates. Its centre sets the cell without moving its source meshes.
+      if (!this.matches(batch, true, true)) continue
+      geometry.computeBoundingBox()
+      batch.roofCenter = geometry.boundingBox!.getCenter(new THREE.Vector3())
+      candidates.push(batch)
+    }
+
+    const instances: InstanceBatch[] = []
+    const grouped = new Set<Batch>()
+    const shared = new Set<THREE.BufferGeometry>()
+    for (const layouts of buckets.values()) for (const layout of layouts) {
+      if (layout.length < 2) continue
+      const batch = instanceWalls(layout, this.scratchMatrix)
+      instances.push(batch)
+      shared.add(batch.proxy.geometry)
+      for (const member of layout) grouped.add(member)
+      this.group.add(batch.proxy)
+    }
+    const originalBatches = new Set(this.batches)
+    const regions = buildWallRegions(candidates.filter(batch => !grouped.has(batch))).map((region): RegionBatch => {
+      const members = region.members.map(({ batch }) => batch)
+      configureProxy(region.proxy, members[0].proxy, members[0].roofCenter ? 'render-roof-region' : 'render-wall-region')
+      for (const member of members) {
+        grouped.add(member)
+        shared.add(member.proxy.geometry)
+      }
+      this.group.add(region.proxy)
+      return { ...region, sources: members.flatMap(({ sources }) => sources), fallback: members.filter(member => originalBatches.has(member)) }
+    })
+    const geometries = extra.filter(geometry => {
+      if (!shared.has(geometry)) { geometry.dispose(); return false }
+      this.tracker.trackGeometry(geometry)
+      return true
+    })
+    for (const { proxy } of regions) geometries.push(this.tracker.trackGeometry(proxy.geometry))
+    return { instances, regions, ordinary: this.batches.filter(batch => !grouped.has(batch)), geometries }
+  }
+
+  /** Fast rendering requires stable wall descendants. The caller updates world matrices before rendering. */
+  render(draw: () => void, enabled = true, fast = false, viewport?: WallRenderViewport): void {
+    if (!enabled) { draw(); return }
+    if (!fast || this.fastDirty) this.releaseFast()
+    if (fast && !this.fast) this.fast = this.buildFast()
+    this.fastDirty = false
+    const active: RenderBatch[] = []
+    const distant = this.distantDetails(viewport)
+    const unbatchedDetails: WallMesh[] = []
+    const show = (batch: RenderBatch) => {
+      active.push(batch)
+      // A proxy spanning the threshold stays visible until all of its details are distant.
+      batch.proxy.visible = !distant || !batch.sources.every(source => distant.has(source))
+      for (const source of batch.sources) source.layers.mask = 0
+    }
+    const showOrdinary = (batch: Batch) => {
+      if (!this.matches(batch)) return
+      batch.proxy.matrixWorld.copy(batch.wall.matrixWorld)
+      show(batch)
+    }
+    try {
+      if (this.fast) {
+        for (const batch of this.fast.instances) if (this.prepareInstances(batch)) show(batch)
+        for (const region of this.fast.regions) {
+          if (region.proxy.material.every(opaqueWallMaterial) && region.members.every(({ batch }) => this.matches(batch, false))
+            && updateWallRegion(region)) show(region)
+          else for (const batch of region.fallback) showOrdinary(batch)
+        }
+      }
+      for (const batch of this.fast?.ordinary ?? this.batches) showOrdinary(batch)
+      if (distant) for (const source of distant) {
+        if (source.layers.mask !== 1) continue
+        source.layers.mask = 0
+        unbatchedDetails.push(source)
+      }
+      draw()
+    } finally {
+      for (const { proxy, sources } of active) {
+        proxy.visible = false
+        for (const source of sources) source.layers.mask = 1
+      }
+      for (const source of unbatchedDetails) source.layers.mask = 1
+    }
+  }
+
+  private distantDetails(viewport: WallRenderViewport | undefined): Set<WallMesh> | undefined {
+    if (!viewport || !this.details.length || !(viewport.viewportHeight > 0) || !Number.isFinite(viewport.viewportHeight)) return
+    const { camera, viewportHeight } = viewport
+    camera.updateWorldMatrix(true, false)
+    const pixelsPerMeter = Math.abs(camera.projectionMatrix.elements[5]) * viewportHeight / 2
+    const perspective = camera instanceof THREE.PerspectiveCamera
+    let distant: Set<WallMesh> | undefined
+    for (const detail of this.details) {
+      const { part, bounds, height } = detail
+      const { source } = part
+      const { elements } = source.matrixWorld
+      const worldHeight = height * Math.hypot(elements[4], elements[5], elements[6])
+      let distance = 1
+      if (perspective) {
+        const center = this.scratchPosition.copy(bounds.center).applyMatrix4(source.matrixWorld).applyMatrix4(camera.matrixWorldInverse)
+        distance = Math.max(camera.near, -center.z - bounds.radius * source.matrixWorld.getMaxScaleOnAxis())
+      }
+      const projected = worldHeight * pixelsPerMeter / distance
+      const threshold = detail.hidden ? showDetailPixels : hideDetailPixels
+      detail.hidden = projected < threshold && source.userData.wallDetailLod === true && !source.castShadow
+        && matchesPart(part) && part.materials.every(opaqueWallMaterial)
+      if (detail.hidden) {
+        distant ??= new Set()
+        distant.add(source)
+      }
+    }
+    return distant
+  }
+
+  private prepareInstances(batch: InstanceBatch): boolean {
+    const { proxy, members } = batch
+    if (!proxy.material.every(opaqueWallMaterial)) return false
+    let changed = false
+    let valid = true
+    for (let index = 0; index < members.length; index++) {
+      const { wall, matrix } = members[index]
+      if (!visibleWall(wall)) { valid = false; break }
+      if (matrix.equals(wall.matrixWorld)) continue
+      if (!nearby(proxy.matrixWorld, wall.matrixWorld) || !canInstance(wall.matrixWorld)) { valid = false; break }
+      matrix.copy(wall.matrixWorld)
+      setInstanceMatrix(batch, index, matrix, this.scratchMatrix)
+      changed = true
+    }
+    if (changed) {
+      proxy.instanceMatrix.needsUpdate = true
+      proxy.computeBoundingSphere()
+    }
+    return valid
+  }
+
+  private matches({ wall, proxy, parts, localTransforms }: Batch, checkMaterials = true, includeHiddenRoof = false): boolean {
+    if (!visibleWall(wall, includeHiddenRoof) || (checkMaterials && !proxy.material.every(opaqueWallMaterial))) return false
+    for (const [node, { parent, matrix }] of localTransforms) {
+      if (node.parent !== parent || !node.visible || node.renderOrder !== 0 || !node.matrix.equals(matrix)) return false
+    }
+    for (const part of parts) {
+      const { source } = part
+      if (source.castShadow !== proxy.castShadow || source.receiveShadow !== proxy.receiveShadow || !matchesPart(part)) return false
+    }
+    return true
+  }
+}

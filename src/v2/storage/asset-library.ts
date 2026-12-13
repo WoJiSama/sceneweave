@@ -3,7 +3,8 @@ import type { Table } from 'dexie'
 import { strToU8, Unzip, UnzipInflate, unzipSync, zipSync } from 'fflate'
 import type { UnzipFileInfo, Zippable } from 'fflate'
 import { z } from 'zod'
-import { assertSafeJsonKeys, inspectImageBytes, propSchema } from '@sceneweave/core'
+import { dataUrlFromBytes, readBinary, verifyBinaryBytes } from './archive-io.js'
+import { assertSafeJsonKeys, propSchema, tokenFootprintSchema, type TokenFootprintV2 } from '@sceneweave/core'
 import type { EmbeddedAssetV2, Id, PointMm, PropCategory, PropV2, PropVolumeKind } from '@sceneweave/core'
 
 export interface PersonalAssetBinaryV2 {
@@ -22,6 +23,7 @@ export interface PersonalAssetItemV2 {
   volumeKind?: PropVolumeKind
   sizeMm: PropV2['sizeMm']
   tags: string[]
+  tokenFootprint?: TokenFootprintV2
   /** Embedded GLB model, when present. */
   modelAsset?: PersonalAssetBinaryV2
   /** Imported image or baked top-down thumbnail of the model. */
@@ -57,6 +59,7 @@ const itemFields = {
   id: propSchema.shape.id, name: nameSchema, category: propSchema.shape.category, layer: propSchema.shape.layer,
   volumeKind: propSchema.shape.volumeKind, sizeMm: propSchema.shape.sizeMm.strict(), tags: z.array(z.string()),
   createdAt: timestamp, updatedAt: timestamp,
+  tokenFootprint: tokenFootprintSchema.optional(),
 }
 const hasMedia = (item: { modelAsset?: unknown; textureAsset?: unknown }) => !!(item.modelAsset || item.textureAsset)
 const mediaRequired = 'A personal asset must contain a model or a texture'
@@ -79,54 +82,6 @@ const manifestSchema = z.strictObject({
 
 function assertArchiveSize(size: number): void {
   if (size > maxArchiveBytes) throw new Error('Asset library archive exceeds the 128 MiB uncompressed limit')
-}
-
-function verifyBinaryBytes(asset: Omit<PersonalAssetBinaryV2, 'dataUrl'>, bytes: Uint8Array): void {
-  if (!bytes.length || bytes.length > maxBinaryBytes) throw new Error('Asset library media is empty or exceeds 20 MiB')
-  if (asset.mimeType === 'model/gltf-binary') {
-    const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    if (bytes.length < 12 || header.getUint32(0, true) !== 0x46546c67 || header.getUint32(4, true) !== 2
-      || header.getUint32(8, true) !== bytes.length) {
-      throw new Error('Invalid GLB 2.0 header or length')
-    }
-    return
-  }
-  const image = inspectImageBytes(bytes, false)
-  if (image.mimeType !== asset.mimeType) throw new Error('Image bytes do not match their declared MIME type')
-  if ((asset.pixelWidth !== undefined && asset.pixelWidth !== image.width)
-    || (asset.pixelHeight !== undefined && asset.pixelHeight !== image.height)) {
-    throw new Error('Image dimensions do not match its bytes')
-  }
-}
-
-function readBinary(asset: PersonalAssetBinaryV2, archivedBytes = 0): Uint8Array {
-  const prefix = `data:${asset.mimeType};base64,`
-  if (!asset.dataUrl.startsWith(prefix)) throw new Error('Expected an embedded base64 data URL matching the asset MIME type')
-  const base64 = asset.dataUrl.slice(prefix.length)
-  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0
-  const size = base64.length / 4 * 3 - padding
-  if (!base64.length || base64.length % 4) throw new Error('Invalid embedded asset base64')
-  if (size > maxBinaryBytes) throw new Error('Asset library media exceeds 20 MiB')
-  assertArchiveSize(archivedBytes + size)
-  if (/[^A-Za-z0-9+/]/.test(base64.slice(0, base64.length - padding))) throw new Error('Invalid embedded asset base64')
-  const bytes = new Uint8Array(size)
-  const chunkLength = 16 * 1024 // Decode complete base64 quartets without a second full-size binary string.
-  let written = 0
-  for (let offset = 0; offset < base64.length; offset += chunkLength) {
-    const chunk = atob(base64.slice(offset, offset + chunkLength))
-    for (let i = 0; i < chunk.length; i++) bytes[written++] = chunk.charCodeAt(i)
-  }
-  verifyBinaryBytes(asset, bytes)
-  return bytes
-}
-
-function dataUrlFromBytes(mimeType: PersonalAssetBinaryV2['mimeType'], bytes: Uint8Array): string {
-  const chunks = [`data:${mimeType};base64,`]
-  const chunkLength = 12 * 1024 // Only the last chunk can need padding.
-  for (let offset = 0; offset < bytes.length; offset += chunkLength) {
-    chunks.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + chunkLength))))
-  }
-  return chunks.join('')
 }
 
 function verifyItemMedia(item: PersonalAssetItemV2): PersonalAssetItemV2 {
@@ -348,13 +303,14 @@ export function importAssetLibraryZip(bytes: Uint8Array): PersonalAssetItemV2[] 
 export function createPropAndAssetsFromPersonalItem(
   item: PersonalAssetItemV2, floorId: Id, positionMm: PointMm, assetIdPrefix = 'personal',
 ): { prop: Omit<PropV2, 'id'>; assets: EmbeddedAssetV2[] } {
-  const { id, name, category, sizeMm, layer, volumeKind, modelAsset, textureAsset } = parseItem(item)
+  const { id, name, category, sizeMm, layer, volumeKind, modelAsset, textureAsset, tokenFootprint } = parseItem(item)
   assertSafeJsonKeys(positionMm)
   const prop: Omit<PropV2, 'id'> = {
     floorId: propSchema.shape.floorId.parse(floorId), positionMm: propSchema.shape.positionMm.strict().parse(positionMm),
     name, category, sizeMm, layer, elevationMm: 0, rotationDeg: 0, visibility: 'public',
   }
   if (volumeKind !== undefined) prop.volumeKind = volumeKind
+  if (tokenFootprint) prop.token = { footprint: tokenFootprint }
   const assets: EmbeddedAssetV2[] = []
   if (modelAsset) {
     prop.modelAssetId = `${assetIdPrefix}-${id}-model`

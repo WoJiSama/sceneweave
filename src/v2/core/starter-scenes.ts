@@ -1,5 +1,6 @@
 import { addRoomWithSharedWalls, clampOpeningOnWall, distancePointToSegmentMm } from './topology.js'
-import type { EnvironmentV2, MaterialCategory, OpeningV2, PointMm, PropV2, WorldDocumentV2 } from './world.js'
+import { assertSafeJsonKeys, tacticalGridSchema } from './validate.js'
+import type { EnvironmentV2, MaterialCategory, OpeningV2, PointMm, PropV2, TacticalGridV2, WorldDocumentV2 } from './world.js'
 
 type StarterTheme = 'outdoor' | 'indoor' | 'cyberpunk'
 
@@ -8,6 +9,7 @@ interface BlankWorldOptions {
   theme?: StarterTheme
   widthMm?: number
   heightMm?: number
+  grid?: TacticalGridV2
 }
 
 const blankThemes = {
@@ -44,9 +46,12 @@ export function createBlankWorld(options: BlankWorldOptions = {}): WorldDocument
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
     throw new RangeError('Starter dimensions must be positive millimetres')
   }
+  assertSafeJsonKeys(options.grid)
+  const grid = options.grid === undefined ? undefined : tacticalGridSchema.parse(options.grid)
   const floorId = 'ground'
   return {
     format: 'sceneweave-world', schemaVersion: 2, id: `blank-${theme}`, name: options.name ?? defaults.name,
+    ...(grid && { grid }),
     packId: defaults.packId, environment: { ...defaults.environment },
     floors: [{ id: floorId, name: defaults.floorName, index: 0, elevationMm: 0, boundsMm: { x: 0, y: 0, width, height } }],
     rooms: [], buildings: [], walls: [],
@@ -153,6 +158,8 @@ export function createCyberpunkHubStarter(): WorldDocumentV2 {
     buildings: vault.doc.buildings.map(building => ({ ...building, name: '冷媒转运枢纽' })),
     terrainAreas: [...blank.terrainAreas, {
       id: 'coolant-canal', floorId, kind: 'water', polygonMm: rectangle(15800, 1300, 18700, 16700),
+      fluid: { liquid: 'coolant', mode: 'canal', bank: 'metal', speedMmPerSec: 480, depthMm: 600,
+        centerlineMm: [{ x: 17250, y: 1300 }, { x: 17250, y: 16700 }] },
       material: 'water-stream', elevationMm: -440, priority: 1, visibility: 'public',
     }],
     paths: [{

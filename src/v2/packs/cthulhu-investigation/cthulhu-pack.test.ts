@@ -109,6 +109,14 @@ const landmarks = {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('cthulhu-investigation materials', () => {
+  it('contrasts weathered stone quoins with half-timbered facade posts', () => {
+    const pack = createCthulhuInvestigationPack()
+    const styles = walls.map(style => pack.getFacadeStyle!(style)!)
+    expect(styles.map(style => style.corner?.kind)).toEqual(['quoins', 'post', 'quoins', 'post'])
+    expect(new Set(styles.map(style => style.corner?.color)).size).toBe(walls.length)
+    expect(styles[2].baseWeathering!.patchesPerMeter).toBeGreaterThan(styles[3].baseWeathering!.patchesPerMeter)
+  })
+
   it('identifies the pack and supplies every material without a DOM', () => {
     expect(typeof document).toBe('undefined')
     const pack = createCthulhuInvestigationPack()
@@ -224,12 +232,23 @@ describe('cthulhu-investigation atmosphere', () => {
 describe('cthulhu-investigation props', () => {
   const pack = createCthulhuInvestigationPack()
 
+  it('varies gnarled pine and broadleaf roots independently of instance identity', () => {
+    for (const category of ['pine-tree', 'broadleaf-tree'] as const) {
+      const roots = (rand: number, modelSeed: number, id: string = category) =>
+        pack.buildProp(THREE, fixture(category, { modelSeed, id }), { ...context, rand: () => rand })!.object
+          .getObjectsByProperty('name', 'exposed-tree-root').map(root => root.position.toArray())
+      expect(roots(0.2, 5)).toEqual(roots(0.2, 5, 'other-id'))
+      expect(roots(0.2, 5)).not.toEqual(roots(0.8, 19))
+    }
+  })
+
   it.each(propSchema.shape.category.options)('builds %s with a distinct mesh and exact grounded bounds in both quality tiers', category => {
     const prop = fixture(category)
     for (const quality of ['high', 'balanced'] as const) {
       const built = pack.buildProp(THREE, prop, { ...context, quality })!
       expect(built.object.getObjectByName(landmarks[category])).toBeInstanceOf(THREE.Mesh)
       expectBounds(built.object, prop.sizeMm)
+      expect(pack.canShareSeededModel?.(prop), category).toBe(!built.lights?.length && !built.animators?.length)
       const meshes: Mesh[] = []
       built.object.traverse(node => {
         expect(node.scale.toArray().every(Number.isFinite)).toBe(true)

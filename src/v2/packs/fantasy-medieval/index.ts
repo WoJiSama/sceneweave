@@ -1,20 +1,62 @@
 import type * as Three from 'three'
-import type { ThemePack3D } from '@sceneweave/core'
+import type { FacadeStyle3D, ThemePack3D, WallStyleKind } from '@sceneweave/core'
 import { getFantasyAtmosphere } from './atmosphere.js'
-import { buildFantasyProp } from './props.js'
+import { fantasyTreeOverviewModels } from './overview-trees.js'
+import { builtinMaterialMultiplier } from './seeded-palette.js'
+import { buildFantasyProp, canShareFantasyProp } from './props.js'
 import { createFantasyTextures } from './textures.js'
+import { createTownTextures } from './town-textures.js'
+
+// Leave luminous recipes in charge of their light positions and flicker even on a cache hit.
+const staticModels = new Set(['trestle-table', 'wooden-bench', 'stool', 'bed', 'counter-kitchen', 'barrel',
+  'crate', 'pine-tree', 'broadleaf-tree', 'tent', 'sarcophagus', 'stone-altar'])
+
+const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
+  'tavern-masonry': {
+    corner: { kind: 'quoins', color: '#9a856a', widthMm: 300, reliefMm: 55 },
+    baseWeathering: { stainColor: '#75624e', mossColor: '#626749', patchesPerMeter: 0.5 },
+  },
+  'plaster-timber': {
+    corner: { kind: 'post', color: '#51372a', widthMm: 190, reliefMm: 56 },
+    baseWeathering: { stainColor: '#8e7963', mossColor: '#77734e', patchesPerMeter: 0.38 },
+  },
+  'timber-cabin': {
+    corner: { kind: 'post', color: '#624630', widthMm: 230, reliefMm: 64 },
+    baseWeathering: { stainColor: '#604e3b', mossColor: '#626745', patchesPerMeter: 0.42 },
+  },
+  'ruins-stone': {
+    corner: { kind: 'quoins', color: '#858172', widthMm: 280, reliefMm: 57 },
+    baseWeathering: { stainColor: '#686459', mossColor: '#676c49', patchesPerMeter: 0.6 },
+  },
+}
 
 export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Object3D, Three.Texture> {
   const textures = createFantasyTextures()
+  const townTextures = createTownTextures()
   return {
     id: 'fantasy-medieval',
     name: 'Fantasy Medieval',
     description: 'Handcrafted taverns, wooded trails, and weathered ruins with warm miniature materials and lighting.',
     getAtmosphere: getFantasyAtmosphere,
+    fluidStyle: {
+      shallow: '#418576', deep: '#16596a', foam: '#c9efef',
+      stone: ['#a8977e', '#847c6b', '#8e7961', '#736e66', '#c3ae8a', '#697065'],
+      foliage: ['#648245', '#7b9443', '#96a34e', '#b5a75a'],
+    },
     getSurfaceMaterial: textures.getSurfaceMaterial,
     getRoofMaterial: textures.getRoofMaterial,
     getWallMaterials: textures.getWallMaterials,
+    getFacadeStyle: style => facadeStyles[style],
+    getTownMaterials: townTextures.get,
+    getTownGroundMaterial: townTextures.getGround,
+    overviewModels: fantasyTreeOverviewModels,
+    canShareSeededModel: canShareFantasyProp,
+    builtinMaterialMultiplier,
+    canUseCachedModel: prop => staticModels.has(prop.category),
     buildProp: buildFantasyProp,
-    disposeTextures: textures.disposeAll,
+    disposeTextures() {
+      townTextures.disposeAll()
+      textures.disposeAll()
+    },
   }
 }

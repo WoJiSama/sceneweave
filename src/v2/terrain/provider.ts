@@ -3,6 +3,7 @@ import {
   type MaterialCategory, type PathSectionMm, type PathV2, type PointMm, type TerrainAreaV2, type WorldViewV2,
 } from '@sceneweave/core'
 import { decodeHeightfieldRle, normalFromSlopes, sampleHeightfieldMm, smoothstep } from './heightfield.js'
+import { roadEndFootprintsMm } from './road-ends.js'
 
 export type TerrainSurfaceType = 'ground' | 'water' | 'road' | 'wood' | 'stone' | 'stairs' | 'bridge'
 
@@ -126,6 +127,7 @@ export function createTerrainProvider(view: WorldViewV2, options: { centered?: b
   const roomAt = (p: PointMm) => rooms.find(({ room, bounds }) => covers(p, room.polygonMm, bounds))?.room
   const pathRank = { stairs: 3, ramp: 3, bridge: 2, road: 1 }
   const paths = view.paths.toSorted((a, b) => pathRank[b.kind] - pathRank[a.kind]).map(path => ({ kind: path.kind, spans: terrainPathSpans(path) }))
+  let roadEnds: { ring: PointMm[]; bounds: PlanBounds }[] | undefined
 
   function groundMm(p: PointMm): number {
     let foundationWeight = 0, weightedElevation = 0
@@ -177,6 +179,8 @@ export function createTerrainProvider(view: WorldViewV2, options: { centered?: b
       for (const path of paths) {
         if (path.spans.some(span => deckHeightMm(p, span) !== undefined)) return path.kind === 'ramp' ? 'stairs' : path.kind
       }
+      roadEnds ??= roadEndFootprintsMm(view).map(ring => ({ ring, bounds: planBounds(ring) }))
+      if (roadEnds.some(({ ring, bounds }) => covers(p, ring, bounds))) return 'road'
       const room = roomAt(p)
       if (room) return materialSurface(room.floorMaterial)
       const area = areaAt(p)

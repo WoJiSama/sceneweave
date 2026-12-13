@@ -172,6 +172,17 @@ describe('modern-urban atmosphere', () => {
 })
 
 describe('modern-urban materials', () => {
+  it('finishes each facade with its own post and keeps the glass mullions slender', () => {
+    const pack = createModernUrbanPack()
+    const styles = walls.map(style => pack.getFacadeStyle!(style)!)
+    expect(styles.every(style => style.corner?.kind === 'post' && style.baseWeathering)).toBe(true)
+    expect(new Set(styles.map(style => style.corner?.color)).size).toBe(walls.length)
+    const glass = pack.getFacadeStyle!('tavern-masonry')!
+    const concrete = pack.getFacadeStyle!('ruins-stone')!
+    expect(glass.corner!.widthMm).toBeLessThan(concrete.corner!.widthMm)
+    expect(glass.baseWeathering!.patchesPerMeter).toBeLessThan(concrete.baseWeathering!.patchesPerMeter)
+  })
+
   it('covers every surface, roof and wall face with physically sized Node fallbacks', () => {
     vi.stubGlobal('document', undefined)
     const pack = createModernUrbanPack()
@@ -256,6 +267,8 @@ describe('modern-urban prop models', () => {
     for (const quality of ['high', 'balanced'] as const) {
       const built = pack.buildProp(THREE, prop, { ...context, quality })
       const object = built!.object
+      const hasLineMesh = object.getObjectByProperty('type', 'LineSegments') !== undefined
+      expect(pack.canShareSeededModel?.(prop), category).toBe(!hasLineMesh && !built?.lights?.length && !built?.animators?.length)
       expect(object.name).toBe(`modern-urban-${category}`)
       expectBounds(object, prop.sizeMm)
       expect(object.getObjectByName(landmarks[category])).toBeDefined()
@@ -284,6 +297,15 @@ describe('modern-urban prop models', () => {
     const high = buildModernUrbanProp(THREE, enclosure, context).object.getObjectByName('utility-chain-link') as THREE.LineSegments
     const balanced = buildModernUrbanProp(THREE, enclosure, { ...context, quality: 'balanced' }).object.getObjectByName('utility-chain-link') as THREE.LineSegments
     expect(high.geometry.getAttribute('position').count).toBeGreaterThan(balanced.geometry.getAttribute('position').count)
+  })
+
+  it('builds seeded street tree variants and keeps legacy conifers replayable', () => {
+    const crowns = (rand: number, modelSeed?: number, id = 'street-tree') =>
+      pack.buildProp(THREE, fixture('pine-tree', { modelSeed, id }), { ...context, rand: () => rand })!.object
+        .getObjectsByProperty('name', 'trimmed-conifer-crown').map(node => [node.position.toArray(), node.scale.toArray()])
+    expect(crowns(0.2)).toEqual(crowns(0.8))
+    expect(crowns(0.2, 5)).toEqual(crowns(0.2, 5, 'other-id'))
+    expect(crowns(0.2, 5)).not.toEqual(crowns(0.8, 19))
   })
 
   it.each([['lantern', '#ffe9c5'], ['brazier', '#ffbb72'], ['candle-cluster', '#ffe9c5'], ['campfire', '#ffb164']] as const)(

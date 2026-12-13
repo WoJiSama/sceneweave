@@ -1,7 +1,7 @@
 import {
   assertSafeJsonKeys, measurePathDeckMm, type MaterialCategory, type PointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { compileColliders, createTerrainProvider, hasNonZeroHeightfield, type TerrainProviderV2 } from '@sceneweave/terrain'
+import { compileColliders, createTerrainProvider, hasNonZeroHeightfield, roadEndFootprintsMm, terrainAreaOrder, type TerrainProviderV2 } from '@sceneweave/terrain'
 import { z } from 'zod'
 
 export const WORLDKIT_CORE_REF = { sbid: '1b8603ff3dd057958260634d436a4861', ver: '9' } as const
@@ -185,8 +185,9 @@ function terrainData(view: WorldViewV2, origin: PointMm, terrain: TerrainProvide
   })
   const field = view.floor.heightfield
   const grid = field && { origin: relative(field.originMm), step: field.cellSizeMm, cols: field.cols, rows: field.rows, runs: encodeRuns(field.rleMm) }
-  const areas = view.terrainAreas.toSorted((a, b) => Number(b.kind === 'water') - Number(a.kind === 'water') || b.priority - a.priority || b.elevationMm - a.elevationMm)
-  return { bounds: terrain.getBounds(), datum: view.floor.elevationMm, grid, paths,
+  const areas = view.terrainAreas.toSorted(terrainAreaOrder)
+  const roadEnds = roadEndFootprintsMm(view).map(ring => ring.map(point => relative(point).map(value => Math.round(value * 1000) / 1000)))
+  return { bounds: terrain.getBounds(), datum: view.floor.elevationMm, grid, paths, ...(roadEnds.length ? { roadEnds } : {}),
     rooms: view.rooms.map(r => patch(r.polygonMm, r.elevationMm, surfaceOf(r.floorMaterial))),
     areas: areas.map(a => patch(a.polygonMm, a.elevationMm, a.kind === 'water' ? 'water' : surfaceOf(a.material))) }
 }
@@ -235,6 +236,7 @@ function createTerrain(data) {
   function near([left,right,back,front], x, z, margin = 0) {
     return x >= left-margin && x <= right+margin && z >= back-margin && z <= front+margin
   }
+  const roadEnds = (data.roadEnds ?? []).map(ring => ({ ring, box: extents(ring) }))
   for (const layer of [...rooms,...areas]) layer.box = extents(layer.ring)
   for (const path of paths) {
     path.spans = path.levels.map(([low,high],i) => {
@@ -299,6 +301,7 @@ function createTerrain(data) {
     getSurfaceType(x,z) {
       x *= 1000; z *= 1000
       for (const path of paths) if (path.spans.some(span => deck(span,x,z) !== undefined)) return path.kind === 'ramp' ? 'stairs' : path.kind
+      if (layerAt(roadEnds,x,z)) return 'road'
       return layerAt(rooms,x,z)?.surface ?? layerAt(areas,x,z)?.surface ?? 'ground'
     },
     isInsidePlayable(x,z) {

@@ -413,9 +413,14 @@ function streetTree(model: PropModel, kind: 'pine' | 'broadleaf' | 'willow' | 'b
   treeGrate(model)
   model.cylinder('street-tree-trunk', [0.143, 0.65, 0.146], [0, 0.413, 0], 'bark', { top: 0.58 })
   if (kind === 'pine') {
+    const seeded = model.prop.modelSeed !== undefined
+    const phase = seeded ? model.view.rand() * Math.PI * 2 : 0
+    const sway = seeded ? 0.04 + model.view.rand() * 0.08 : 0
     for (let level = 0; level < 3; level++) {
-      const width = 0.89 - level * 0.196
-      model.cylinder('trimmed-conifer-crown', [width, 0.405, width], [0, 0.549 + 0.156 * level, 0],
+      const width = (0.89 - level * 0.196) * (seeded ? 0.92 + model.view.rand() * 0.16 : 1)
+      const offset = sway * level / 2
+      model.cylinder('trimmed-conifer-crown', [width, 0.405, width],
+        [offset * Math.cos(phase), 0.549 + 0.156 * level, offset * Math.sin(phase)],
         level === 2 ? 'leafTip' : 'leaf', { top: 0.09 })
     }
     return

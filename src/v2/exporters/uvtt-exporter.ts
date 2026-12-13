@@ -1,5 +1,5 @@
-import { transformPropSightlinesToWorldMm } from '@sceneweave/core'
-import type { ExporterPlugin, PointMm, PropGlowV2, TimeOfDay, WorldViewV2 } from '@sceneweave/core'
+import { getTacticalGrid, transformPropSightlinesToWorldMm } from '@sceneweave/core'
+import type { BoundsMm, ExporterPlugin, PointMm, PropGlowV2, TimeOfDay, WorldViewV2 } from '@sceneweave/core'
 
 interface GridPoint {
   x: number
@@ -38,6 +38,8 @@ type UvttColorFormat = 'argb' | 'rgba'
 export interface UvttOptions {
   pixelsPerGrid?: number
   gridSizeMm?: number
+  /** Output extent, including any whole-cell padding. */
+  boundsMm?: BoundsMm
   imagePngBase64?: string
   /** Channel order for eight-digit colors. Defaults to ARGB. */
   colorFormat?: UvttColorFormat
@@ -56,11 +58,15 @@ function formatColor(color: string, format: UvttColorFormat): string {
 }
 
 export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}): UvttDocumentV03 {
-  const { pixelsPerGrid = 140, gridSizeMm = 1000, colorFormat = 'argb' } = options
+  const { pixelsPerGrid = 140, gridSizeMm = getTacticalGrid(view).sizeMm, colorFormat = 'argb' } = options
   if (!Number.isSafeInteger(pixelsPerGrid) || pixelsPerGrid <= 0) throw new RangeError('Pixels per grid must be a positive integer')
   if (!Number.isSafeInteger(gridSizeMm) || gridSizeMm <= 0) throw new RangeError('Grid size must be a positive integer in millimetres')
-  const { x, y, width, height } = view.boundsMm
-  const toGrid = (point: PointMm): GridPoint => ({ x: (point.x - x) / gridSizeMm, y: (point.y - y) / gridSizeMm })
+  const bounds = options.boundsMm ?? view.boundsMm
+  const { width, height } = bounds
+  // In UVTT the image starts at map_origin. Vertices, portals and lights are in that same grid frame.
+  // Legacy direct callers without an explicit grid used the top-left of the floor as zero.
+  const origin = view.grid?.originMm ?? view.boundsMm
+  const toGrid = (point: PointMm): GridPoint => ({ x: (point.x - origin.x) / gridSizeMm, y: (point.y - origin.y) / gridSizeMm })
   const lineOfSight: UvttDocumentV03['line_of_sight'] = []
   const portals: UvttPortal[] = []
   for (const wall of view.walls) {
@@ -108,7 +114,7 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
   })
   return {
     format: 0.3,
-    resolution: { map_origin: { x: 0, y: 0 }, map_size: { x: width / gridSizeMm, y: height / gridSizeMm }, pixels_per_grid: pixelsPerGrid },
+    resolution: { map_origin: toGrid(bounds), map_size: { x: width / gridSizeMm, y: height / gridSizeMm }, pixels_per_grid: pixelsPerGrid },
     line_of_sight: lineOfSight,
     objects_line_of_sight: objectSightlines,
     portals,

@@ -744,7 +744,8 @@ const recipes = [
   ['campfire', campfire, fantasy, 1050, 1000, 660],
   ['sarcophagus', sarcophagus, fantasy, 970, 2180, 870],
   ['stone-altar', stoneAltar, fantasy, 1450, 880, 1050],
-  ['watch-table', watchTable, shared, 1340, 720, 1220],
+  // The dual-screen console would replace the medieval pack's wooden writing desk.
+  ['watch-table', watchTable, ['cyberpunk-industrial'], 1340, 720, 1220],
 ]
 
 function buildScene(source, category, sizeMm, licenseText) {

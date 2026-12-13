@@ -1,15 +1,16 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ExtensionRegistry, filterWorldForAudience } from '@sceneweave/core'
+import { createBlankWorld, createNaturalSurface, ExtensionRegistry, filterWorldForAudience } from '@sceneweave/core'
 import { createEmptyHeightfield, createTerrainProvider, encodeHeightfieldRle } from '@sceneweave/terrain'
 import type {
   AtmosphereLightingPreset, EmbeddedAssetV2, MaterialTriple, OpeningV2, PathV2, PointMm, PropV2, WallV2, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
-  bakePropTopDownDataUrl, buildArchitecture, buildPropNode, buildTerrain, normalizeLoadedGlbScene, ResourceTracker, SceneweaveThreeEngine,
+  bakePropTopDownDataUrl, buildArchitecture, buildPropNode, buildTerrain, clearBuiltinHeroModelCache, normalizeLoadedGlbScene, ResourceTracker, SceneweaveThreeEngine,
 } from '@sceneweave/render-three'
 import type { ThreeLayerContextV2, ThreeThemePack } from '@sceneweave/render-three'
+import { NaturalGrassRendering } from './natural-grass.js'
 
 vi.mock('three', async importOriginal => ({ ...await importOriginal<typeof THREE>(), WebGLRenderer: vi.fn() }))
 
@@ -98,6 +99,64 @@ function meshes(group: THREE.Object3D, matches: (mesh: THREE.Mesh) => boolean): 
 
 function rayHits(objects: THREE.Object3D[], at: [number, number, number], toward: [number, number, number]) {
   return new THREE.Raycaster(new THREE.Vector3(...at), new THREE.Vector3(...toward)).intersectObjects(objects, false)
+}
+
+function fluidDepthAt(mesh: THREE.Mesh, x: number, z: number): number | undefined {
+  const hit = rayHits([mesh], [x, 5, z], [0, -1, 0])[0]
+  if (!hit?.face || !hit.barycoord) return
+  const data = mesh.geometry.getAttribute('fluidControl')
+  const { a, b, c } = hit.face
+  const weight = hit.barycoord
+  return data.getX(a) * weight.x + data.getX(b) * weight.y + data.getX(c) * weight.z
+}
+
+function pointsMm(pairs: [number, number][]): PointMm[] {
+  return pairs.map(([x, y]) => ({ x, y }))
+}
+
+function radialRing(count: number, cx: number, cy: number, rx: number, ry: number, lobes = 0): PointMm[] {
+  return Array.from({ length: count }, (_, i) => {
+    const angle = 2 * Math.PI * i / count, scale = 1 + lobes * Math.cos(3 * angle)
+    return { x: Math.round(cx + rx * scale * Math.cos(angle)), y: Math.round(cy + ry * scale * Math.sin(angle)) }
+  })
+}
+
+function freehandRoom(count: number): PointMm[] {
+  const [a, b, ...rest] = radialRing(count - 2, 5500, 5600, 3500, 2500, 0.12)
+  // A one-millimetre pen movement followed by a nearly collinear run.
+  return [a, { x: a.x, y: a.y + 1 }, { x: Math.round((a.x + b.x) / 2), y: Math.round((a.y + b.y) / 2) }, b, ...rest]
+}
+
+function expectMeshBuffers(root: THREE.Object3D): number {
+  root.updateWorldMatrix(true, true)
+  let triangles = 0
+  for (const mesh of meshes(root, () => true)) {
+    const geometry: THREE.BufferGeometry = mesh.geometry
+    const { position, normal, uv } = geometry.attributes
+    expect(mesh.matrixWorld.elements.every(Number.isFinite), mesh.name).toBe(true)
+    expect([position.itemSize, normal.itemSize, uv.itemSize], mesh.name).toEqual([3, 3, 2])
+    expect([normal.count, uv.count], mesh.name).toEqual([position.count, position.count])
+    expect(Object.values(geometry.attributes).every(a => a.array.every(Number.isFinite)), mesh.name).toBe(true)
+    const count = geometry.index?.count ?? position.count
+    expect(count, mesh.name).toBeGreaterThanOrEqual(3)
+    expect(count % 3, mesh.name).toBe(0)
+    if (geometry.index) expect(geometry.index.array.every(i => i >= 0 && i < position.count), mesh.name).toBe(true)
+    triangles += count / 3
+  }
+  return triangles
+}
+
+function projectedArea(mesh: THREE.Mesh): number {
+  const p = mesh.geometry.getAttribute('position'), index = mesh.geometry.index!
+  let area = 0
+  for (let i = 0; i < index.count; i += 3) {
+    const a = index.getX(i), b = index.getX(i + 1), c = index.getX(i + 2)
+    // Top faces in X/Z wind clockwise. An inverted or zero-area triangle fails the coverage check.
+    const twiceArea = (p.getZ(b) - p.getZ(a)) * (p.getX(c) - p.getX(a)) - (p.getX(b) - p.getX(a)) * (p.getZ(c) - p.getZ(a))
+    if (twiceArea <= 0) throw new Error(`Invalid top triangle in ${mesh.name}`)
+    area += twiceArea / 2
+  }
+  return area
 }
 
 describe('ResourceTracker', () => {
@@ -249,6 +308,114 @@ describe('buildArchitecture', () => {
     tracker.disposeAll()
   })
 
+  describe.each([
+    { name: 'L', outline: pointsMm([[1000, 1000], [8800, 1000], [8800, 3200], [3200, 3200], [3200, 8600], [1000, 8600]]),
+      inside: [[2.1, 6.1], [6.2, 2.1]], outside: [6.2, 6.4] },
+    { name: 'T', outline: pointsMm([[1000, 1000], [9000, 1000], [9000, 3100], [6000, 3100], [6000, 8500], [4000, 8500], [4000, 3100], [1000, 3100]]).reverse(),
+      inside: [[5.1, 6.1], [2.2, 2.2]], outside: [2.2, 6.1] },
+    { name: 'U', outline: pointsMm([[1000, 1000], [9000, 1000], [9000, 8800], [6800, 8800], [6400, 3200], [3300, 3200], [3000, 8800], [1000, 8800]]),
+      inside: [[2.2, 6.4], [7.8, 6.5]], outside: [4.9, 6.6] },
+    { name: 'acute V-notch', outline: pointsMm([[1000, 1000], [9000, 1000], [9000, 9000], [6700, 9000], [5000, 3000], [3300, 9000], [1000, 9000]]),
+      inside: [[2.2, 7.3], [8.1, 7.3]], outside: [5, 7.5] },
+    ...[8, 16, 24, 48].map(n => ({ name: `${n}-vertex`, outline: n === 8 ? radialRing(n, 5500, 5600, 3500, 2500) : freehandRoom(n).reverse(),
+      inside: [[5.4, 5.5], [6.5, 5.7]], outside: [1, 1] })),
+  ])('$name polygon room', ({ outline, inside, outside }) => {
+    it.each(['gable', 'hip', 'flat'] as const)('covers the floor and eaves with a bounded %s roof', style => {
+      const tracker = new ResourceTracker()
+      try {
+        const { group } = buildArchitecture(fixtureView({ rooms: [{ ...room, polygonMm: [...outline, outline[0]] }],
+          buildings: [{ ...building, roof: { ...building.roof, style, hasChimney: false } }] }), mockPack(), tracker)
+        group.updateMatrixWorld(true)
+        const floor = meshNamed(group, 'room-floor'), roof = group.getObjectByName('roof')!
+        const decks = meshes(roof, m => m.name.endsWith('roof-deck'))
+        const area = Math.abs(outline.reduce((sum, a, i) => {
+          const b = outline[(i + 1) % outline.length]
+          return sum + a.x * b.y - b.x * a.y
+        }, 0)) / 2e6
+        expectMeshBuffers(floor)
+        expect(projectedArea(floor)).toBeCloseTo(area, 4)
+        expect(decks.reduce((sum, deck) => sum + projectedArea(deck), 0)).toBeGreaterThan(area)
+        for (const [x, z] of inside) expect(rayHits(decks, [x, 12, z], [0, -1, 0]).length).toBeGreaterThan(0)
+        expect(rayHits([floor, ...decks], [outside[0], 12, outside[1]], [0, -1, 0])).toHaveLength(0)
+        const floorBox = new THREE.Box3().setFromObject(floor), roofBox = new THREE.Box3().setFromObject(roof, true)
+        const margin = 2 * building.roof.overhangMm / 1000 + 0.15 // Includes parapet coping.
+        for (const axis of ['x', 'z'] as const) {
+          expect(roofBox.min[axis]).toBeGreaterThanOrEqual(floorBox.min[axis] - margin)
+          expect(roofBox.max[axis]).toBeLessThanOrEqual(floorBox.max[axis] + margin)
+        }
+        expect(expectMeshBuffers(roof)).toBeLessThan(60 * outline.length + 512)
+        if (style === 'flat') expect(meshes(roof, m => m.name.startsWith('parapet-'))).toHaveLength(3)
+      } finally { tracker.disposeAll() }
+    })
+  })
+
+  it.each([
+    { name: 'across the front', facade: { seed: 8, weathering: 0.4 }, axis: 'x', turn: false, direction: [1, 0, 1] },
+    { name: 'down the depth', facade: { seed: 8, weathering: 0.4 }, axis: 'y', turn: false, direction: [-1, 0, 1] },
+    { name: 'across the rotated front', facade: { seed: 8, weathering: 0.4 }, axis: 'y', turn: true, direction: [-1, 0, 1] },
+    { name: 'on the legacy world axis', facade: undefined, axis: 'x', turn: false, direction: [1, 0, 0] },
+  ] as const)('aligns a diagonal roof ridge $name', ({ facade, axis, turn, direction }) => {
+    const outline = pointsMm([[6500, 4000], [10_500, 8000], [7700, 10_800], [3700, 6800]])
+    const polygonMm = turn ? outline.map(({ x, y }) => ({ x: 14_000 - y, y: x })) : outline
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildArchitecture(fixtureView({ rooms: [{ ...room, polygonMm }],
+        buildings: [{ ...building, facade, roof: { ...building.roof, ridgeAxis: axis, hasChimney: false } }] }), mockPack(), tracker)
+      const ridge = meshNamed(group, 'roof-ridge-cap')
+      const bearing = new THREE.Vector3(1, 0, 0).applyQuaternion(ridge.quaternion)
+      expect(Math.abs(bearing.dot(new THREE.Vector3(...direction).normalize()))).toBeCloseTo(1, 8)
+      expectMeshBuffers(group)
+    } finally { tracker.disposeAll() }
+  })
+
+  it.each([30, 8])('limits the overhang at a %i-degree tip to two overhang widths', angle => {
+    const halfBase = Math.round(8000 * Math.tan(THREE.MathUtils.degToRad(angle / 2)))
+    const outline = pointsMm([[10000, 6000], [2000, 6000 + halfBase], [2000, 6000 - halfBase]])
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildArchitecture(fixtureView({ rooms: [{ ...room, polygonMm: outline }], buildings: [{ ...building,
+        roof: { ...building.roof, style: 'hip', overhangMm: 500, hasChimney: false } }] }), mockPack(), tracker)
+      const decks = meshes(group, m => m.name === 'pitched-roof-deck')
+      const tip = Math.max(...decks.map(mesh => new THREE.Box3().setFromObject(mesh).max.x))
+      expect(tip).toBeCloseTo(11, 5)
+      expect(rayHits(decks, [10.3, 12, 6.01], [0, -1, 0]).length).toBeGreaterThan(0)
+      expectMeshBuffers(group)
+    } finally { tracker.disposeAll() }
+  })
+
+  it('retains both courtyard lobes when the eaves meet across a narrow neck', () => {
+    const rooms = [rect(0, 0, 12000, 2000), rect(0, 6000, 12000, 8000), rect(0, 2000, 2000, 6000),
+      rect(10000, 2000, 12000, 6000), rect(5000, 2000, 7000, 3900), rect(5000, 4100, 7000, 6000)].map((polygonMm, i) => ({ ...room, id: `wing-${i}`, polygonMm }))
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildArchitecture(fixtureView({ rooms, buildings: [building] }), mockPack(), tracker)
+      const decks = meshes(group, m => m.name === 'pitched-roof-deck')
+      expect(rayHits(decks, [6.1, 12, 4], [0, -1, 0]).length).toBeGreaterThan(0)
+      for (const x of [3.2, 8.6]) expect(rayHits(decks, [x, 12, 4], [0, -1, 0])).toHaveLength(0)
+      expectMeshBuffers(group)
+    } finally { tracker.disposeAll() }
+  })
+
+  it('skips collapsed and sub-square-millimetre outlines and vanishing wall segments on a slope', () => {
+    const outlines = [pointsMm([[3000, 3000], [3000, 3000], [3000, 3000]]), pointsMm([[1000, 1000], [3000, 3000], [4000, 4000]]),
+      pointsMm([[2000, 2000], [2001, 2000], [2000, 2001]])]
+    const view = sculptedView((x, z) => 12 * x - 45 * z, {
+      rooms: outlines.map((polygonMm, i) => ({ ...room, id: `collapsed-${i}`, polygonMm })), buildings: [building],
+      walls: [0, 1].map(length => ({ ...frontWall, id: `short-${length}`, endMm: { ...frontWall.startMm, x: frontWall.startMm.x + length } })),
+      terrainAreas: outlines.map((polygonMm, i) => ({ id: `sliver-${i}`, kind: i ? 'water' : 'ground', material: i ? 'water-stream' : 'ground-rock',
+        floorId: 'floor', elevationMm: 0, priority: 1, visibility: 'public', polygonMm })),
+    })
+    const tracker = new ResourceTracker()
+    try {
+      const architecture = buildArchitecture(view, mockPack(), tracker).group
+      expect(meshes(architecture, () => true)).toHaveLength(0)
+      const terrain = buildTerrain(view, mockPack(), tracker).group
+      expect(terrain.getObjectByName('recessed-water')).toBeUndefined()
+      expect(meshes(terrain, m => Boolean(m.userData.terrainId))).toHaveLength(0)
+      expectMeshBuffers(terrain)
+    } finally { tracker.disposeAll() }
+  })
+
   it('seals player masks from the sides and base, keeps public holes open and omits secret markers', () => {
     const view = fixtureView({
       audience: 'player', rooms: [room], walls: [{ ...frontWall, openings: [doorOpening] }],
@@ -288,19 +455,99 @@ describe('buildArchitecture', () => {
 })
 
 describe('buildTerrain', () => {
+  it('mounts a mapped natural surface on an empty floor and fully restores the disabled floor', () => {
+    const view = fixtureView(), pack = mockPack(), tracker = new ResourceTracker()
+    const natural = createNaturalSurface()
+    const check = (enabled: boolean, biome: 'meadow' | 'sand') => buildTerrain({ ...view,
+      floor: { ...view.floor, nature: { ...natural, enabled, biome } } }, pack, tracker)
+    try {
+      const meadow = check(true, 'meadow'), sand = check(true, 'sand')
+      const a = meshNamed(meadow.group, 'terrain-ground'), b = meshNamed(sand.group, 'terrain-ground')
+      expect(a.userData.naturalSurface).toBe(true)
+      const meadowMap = (a.material as THREE.MeshStandardMaterial).map as THREE.DataTexture
+      const sandMap = (b.material as THREE.MeshStandardMaterial).map as THREE.DataTexture
+      expect(meadowMap.colorSpace).toBe(THREE.SRGBColorSpace)
+      expect(meadowMap.image.data!.slice(0, 12)).not.toEqual(sandMap.image.data!.slice(0, 12))
+      expect(meadow.group.getObjectByName('natural-grass')).toBeUndefined()
+      const off = check(false, 'meadow')
+      expect(off.group.getObjectByName('terrain-ground')).toBeUndefined()
+      expect(off.grass).toBeUndefined()
+    } finally {
+      tracker.disposeAll()
+    }
+  })
+
+  it('anchors instanced grass on the drawn relief and excludes road, water, rooms, and the player cover', () => {
+    const view = sculptedView((x, z) => 105 * x + 72 * z, { audience: 'player', rooms: [room],
+      terrainAreas: [{ id: 'creek', floorId: 'floor', kind: 'water', polygonMm: rect(10200, 1000, 11600, 11000),
+        elevationMm: -200, priority: 2, material: 'water-stream', visibility: 'public' }],
+      paths: [{ id: 'walk', floorId: 'floor', kind: 'road', widthMm: 1000, elevationMm: 0, material: 'path-gravel', visibility: 'public',
+        centerlineMm: [{ x: 1000, y: 7300 }, { x: 9300, y: 7300 }] }],
+      privacyMasks: [{ id: 'masked', floorId: 'floor', outerMm: rect(1000, 8300, 5000, 11300), holesMm: [] }] })
+    const nature = createNaturalSurface()
+    nature.grass.density = 1
+    view.floor.nature = nature
+    const tracker = new ResourceTracker()
+    try {
+      const terrain = buildTerrain(view, mockPack(), tracker), grass = terrain.grass!
+      const camera = new THREE.PerspectiveCamera(70, 1, 0.05, 120)
+      camera.position.set(6, 8, 12); camera.lookAt(6, 0, 5)
+      for (let i = 0; i < 8; i++) grass.update(camera, i / 60)
+      expect(grass.stats().tufts).toBeGreaterThan(50)
+      const ground = meshes(terrain.group, mesh => mesh.name === 'terrain-ground')
+      for (const chunk of meshes(grass.group, () => true).slice(0, 4)) {
+        expect(chunk.geometry).toBeInstanceOf(THREE.InstancedBufferGeometry)
+        expect(chunk.castShadow).toBe(false)
+        const anchors = chunk.geometry.getAttribute('grassAnchor')
+        for (let i = 0; i < anchors.count; i++) {
+          const x = anchors.getX(i), z = anchors.getZ(i)
+          expect(x > 1.05 && x < 6.95 && z > 2.05 && z < 5.95).toBe(false)
+          expect(x > 1.05 && x < 9.25 && Math.abs(z - 7.3) < 0.45).toBe(false)
+          expect(x > 10.22 && x < 11.58 && z > 1.05 && z < 10.95).toBe(false)
+          expect(x >= 1 && x <= 5 && z >= 8.3 && z <= 11.3).toBe(false)
+        }
+        const x = anchors.getX(0), z = anchors.getZ(0)
+        expect(anchors.getY(0)).toBeCloseTo(rayHits(ground, [x, 9, z], [0, -1, 0])[0].point.y - 0.01, 4)
+        expect(rayHits([chunk], [x, 9, z], [0, -1, 0])).toHaveLength(0)
+      }
+    } finally {
+      tracker.disposeAll()
+    }
+  })
+
+  it('settles the chunk budget after surveying a grassless view on a large floor', () => {
+    const view = fixtureView(), tracker = new ResourceTracker(), nature = createNaturalSurface('sand')
+    const field = { sample: vi.fn(() => ({ grass: 0, wear: 0, wetness: 0, road: 0, water: 0, indoor: 0, locked: 0,
+      biomes: { meadow: 0, sand: 1, snow: 0, mud: 0, rock: 0 }, color: '#a3956c' })) }
+    const camera = new THREE.PerspectiveCamera(171, 1, 0.05, 120)
+    camera.position.set(58, 4, 59); camera.lookAt(58, 0, 59.01)
+    try {
+      const grass = new NaturalGrassRendering(view, nature, field, { minX: 0, minZ: 0, maxX: 120, maxZ: 120 }, [0, 1], () => 0, 'high', tracker)
+      for (let i = 0; i < 50; i++) grass.update(camera, i / 60)
+      const samples = field.sample.mock.calls.length
+      expect(samples).toBeGreaterThan(64 * 27 * 27)
+      for (let i = 50; i < 65; i++) grass.update(camera, i / 60)
+      expect(field.sample.mock.calls).toHaveLength(samples)
+      expect(grass.stats()).toEqual({ chunks: 0, tufts: 0, cachedChunks: 0 })
+    } finally {
+      tracker.disposeAll()
+    }
+  })
+
   it('cuts ground out above a recessed stream and builds textured trails and a supported arched bridge', () => {
-    const sharedWater = new THREE.Texture()
-    const waterDisposed = vi.fn()
-    sharedWater.addEventListener('dispose', waterDisposed)
+    const sharedBed = new THREE.Texture()
+    const bedTextureDisposed = vi.fn()
+    sharedBed.addEventListener('dispose', bedTextureDisposed)
     const defaultPack = mockPack()
     const pack = mockPack({ getSurfaceMaterial(three, material) {
       const triple = defaultPack.getSurfaceMaterial(three, material)
-      return material === 'water-stream' ? { ...triple, map: sharedWater } : triple
+      return material === 'ground-gravel' ? { ...triple, map: sharedBed } : triple
     } })
     const view = fixtureView({
       terrainAreas: [
         { id: 'grass', floorId: 'floor', kind: 'ground', polygonMm: rect(0, 0, 12000, 12000), elevationMm: 0, priority: 1, material: 'ground-grass', visibility: 'public' },
-        { id: 'creek', floorId: 'floor', kind: 'water', polygonMm: rect(4000, 1000, 8000, 11000), elevationMm: -470, priority: 2, material: 'water-stream', visibility: 'public' },
+        { id: 'creek', floorId: 'floor', kind: 'water', polygonMm: rect(4000, 1000, 8000, 11000), elevationMm: -470, priority: 2, material: 'water-stream', visibility: 'public',
+          fluid: { liquid: 'water', mode: 'river', bank: 'soil', depthMm: 340, centerlineMm: pointsMm([[6000, 1000], [6000, 11000]]) } },
       ],
       paths: [
         { id: 'road', floorId: 'floor', kind: 'road', centerlineMm: [{ x: 1000, y: 1700 }, { x: 2000, y: 3100 }, { x: 1000, y: 5000 }], widthMm: 900, elevationMm: 0, material: 'path-gravel', visibility: 'public' },
@@ -321,11 +568,21 @@ describe('buildTerrain', () => {
     expect(rayHits([water], [6, 4, 7], [0, -1, 0])[0].point.y).toBeCloseTo(-0.31)
     expect(water.material.transparent).toBe(true)
     expect(meshNamed(creek, 'sloped-riverbank').geometry.getAttribute('position').count).toBeGreaterThanOrEqual(16)
-    const flowing = (water.material as THREE.MeshStandardMaterial).map!
-    expect(flowing).not.toBe(sharedWater)
-    animate(15)
-    expect(flowing.offset.x).toBeGreaterThan(0)
-    expect(sharedWater.offset.toArray()).toEqual([0, 0])
+    expect((bed.material as THREE.MeshStandardMaterial).map).toBe(sharedBed)
+    expect(fluidDepthAt(water, 6, 7)).toBeCloseTo(0.34)
+    const shader = { ...THREE.ShaderLib.standard, uniforms: { ...THREE.ShaderLib.standard.uniforms } } as Parameters<THREE.Material['onBeforeCompile']>[0]
+    water.material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+    const track = shader.uniforms.fluidPhases.value as THREE.Vector4[]
+    expect(shader.vertexShader).toContain('vFluidPath = uv')
+    animate(15.7)
+    expect(track[2].x).not.toBe(0)
+    expect(track[5].x).toBe(0)
+    animate(3600)
+    expect(track.every(phase => phase.toArray().every(value => Math.abs(value) < 1))).toBe(true)
+    const noise = shader.uniforms.fluidNoise.value as THREE.Texture
+    const noiseDisposed = vi.fn()
+    noise.addEventListener('dispose', noiseDisposed)
+    expect(sharedBed.offset.toArray()).toEqual([0, 0])
     const road = meshNamed(group, 'road-ribbon')
     expect(road.geometry.getAttribute('position').count).toBeGreaterThan(8)
     expect(rayHits([road], [1.001, 4, 1.702], [0, -1, 0])[0].point.y).toBeCloseTo(0.018)
@@ -341,18 +598,44 @@ describe('buildTerrain', () => {
     const plinth = new THREE.Box3().setFromObject(group.getObjectByName('diorama-plinth')!)
     expect(plinth.getSize(new THREE.Vector3()).toArray()).toEqual([12, expect.closeTo(0.65), 12])
     tracker.disposeAll()
-    expect(waterDisposed).not.toHaveBeenCalled()
+    expect(bedTextureDisposed).not.toHaveBeenCalled()
+    expect(noiseDisposed).toHaveBeenCalledOnce()
     expect(tracker.getStats()).toEqual({ geometries: 0, materials: 0, textures: 0 })
   })
 
-  it('fits the plateau and its slope to the layer beneath and keeps the shallow rim inside the waterline', () => {
+  it('reduces only fine gravel and complete blades at a distance and restores the original batches', () => {
+    const tracker = new ResourceTracker()
+    const view = fixtureView({ terrainAreas: [
+      { id: 'lake', floorId: 'floor', kind: 'water', material: 'water-stream', visibility: 'public', priority: 1,
+        elevationMm: -470, polygonMm: rect(2000, 2000, 10000, 9000),
+        fluid: { liquid: 'water', mode: 'still', bank: 'soil', decorationDensity: 1 } },
+    ] })
+    const terrain = buildTerrain(view, mockPack(), tracker, 'blend-2d', true, undefined, 'high')
+    const pebbles = terrain.group.getObjectByName('riverbed-pebbles') as THREE.InstancedMesh
+    const stones = terrain.group.getObjectByName('bank-stones') as THREE.InstancedMesh
+    const reeds = meshNamed(terrain.group, 'bank-reeds').geometry
+    const full = pebbles.count, large = stones.count
+    terrain.setFluidDetail(0)
+    expect(pebbles.count).toBeLessThan(full)
+    expect(pebbles.count).toBeGreaterThan(0)
+    expect(stones.count).toBe(large)
+    expect(reeds.drawRange.count % 9).toBe(0)
+    expect(reeds.drawRange.count).toBeLessThan(reeds.getAttribute('position').count)
+    terrain.setFluidDetail(1)
+    expect(pebbles.count).toBe(full)
+    expect(reeds.drawRange.count).toBe(Infinity)
+    tracker.disposeAll()
+  })
+
+  it('fits the plateau and its slope to the layer beneath and confines the shallows to the waterline', () => {
     const land = { floorId: 'floor', kind: 'ground', material: 'ground-rock', visibility: 'public' } as const
     const tracker = new ResourceTracker()
     const { group } = buildTerrain(fixtureView({ terrainAreas: [
       { ...land, id: 'base', elevationMm: 0, priority: 0, polygonMm: rect(0, 0, 12000, 12000) },
       { ...land, id: 'hill', elevationMm: 400, priority: 1, polygonMm: rect(1000, 1000, 8500, 8500) },
       { ...land, id: 'crown', elevationMm: 1200, priority: 2, polygonMm: rect(3000, 3000, 6000, 6000).reverse() },
-      { ...land, id: 'lake', kind: 'water', material: 'water-stream', elevationMm: -470, priority: 3, polygonMm: rect(7500, 2000, 11000, 7000) },
+      { ...land, id: 'lake', kind: 'water', material: 'water-stream', elevationMm: -470, priority: 3, polygonMm: rect(7500, 2000, 11000, 7000),
+        fluid: { liquid: 'water', mode: 'still', bank: 'soil', decorationDensity: 0 } },
     ], paths: [{ id: 'terrace-trail', floorId: 'floor', kind: 'road', elevationMm: 0, widthMm: 180,
       centerlineMm: [{ x: 2600, y: 4000 }, { x: 3900, y: 4000 }], material: 'path-gravel', visibility: 'public' }] }), mockPack(), tracker)
     group.updateMatrixWorld(true)
@@ -370,15 +653,42 @@ describe('buildTerrain', () => {
     const top = meshes(group, mesh => mesh.name === 'terrain-ground' && mesh.userData.terrainId === 'crown')
     expect(rayHits(top, [3.13, 4, 4], [0, -1, 0])).toHaveLength(0)
     expect(rayHits(top, [4, 4, 4], [0, -1, 0])[0].point.y).toBeCloseTo(1.204)
-    const water = new THREE.Box3().setFromObject(meshNamed(group, 'water-surface'))
-    const rim = meshNamed(group, 'shallow-water-rim')
-    expect(rim.material).toMatchObject({ transparent: true, depthWrite: false })
-    const shoreTint = rim.geometry.getAttribute('color')
-    expect([shoreTint.getW(0), shoreTint.getW(1)]).toEqual([1, 0])
-    expect(rayHits([rim], [water.max.x - 0.10, 4, 4.5], [0, -1, 0])).toHaveLength(1)
-    expect(rayHits([rim], [9, 4, 4.5], [0, -1, 0])).toHaveLength(0)
-    expect(rayHits([rim, ...skirts], [water.max.x - 0.9, 4, 4.5], [0, -1, 0])).toHaveLength(0)
+    const water = meshNamed(group, 'water-surface'), boundsWater = new THREE.Box3().setFromObject(water)
+    expect(water.material).toMatchObject({ transparent: true, depthWrite: false, vertexColors: true })
+    expect(fluidDepthAt(water, boundsWater.max.x - 0.10, 4.5)).toBeLessThan(0.16)
+    expect(fluidDepthAt(water, 9, 4.5)).toBeGreaterThan(0.30)
+    expect(fluidDepthAt(water, boundsWater.max.x + 0.001, 4.5)).toBeUndefined()
+    expect(rayHits(skirts, [boundsWater.max.x - 0.9, 4, 4.5], [0, -1, 0])).toHaveLength(0)
     tracker.disposeAll()
+  })
+
+  it('closes oblique retaining walls below their bed and uses one facing when the river bisects flat ground', () => {
+    const terrainAreas: WorldViewV2['terrainAreas'] = [
+      { id: 'ground', floorId: 'floor', kind: 'ground', material: 'ground-gravel', visibility: 'public',
+        elevationMm: 0, priority: 0, polygonMm: rect(0, 0, 12000, 12000) },
+      { id: 'channel', floorId: 'floor', kind: 'water', material: 'water-stream', visibility: 'public',
+        elevationMm: -300, priority: 2, polygonMm: pointsMm([[2500, 0], [4900, 0], [8700, 12000], [5100, 12000]]),
+        fluid: { liquid: 'water', mode: 'river', bank: 'masonry', surfaceElevationMm: -300, depthMm: 580,
+          centerlineMm: pointsMm([[3700, 0], [6900, 12000]]) } },
+    ]
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(fixtureView({ terrainAreas }), mockPack(), tracker)
+      group.updateMatrixWorld(true)
+      const retaining = meshNamed(group, 'fluid-retaining-wall')
+      const points = retaining.geometry.getAttribute('position')
+      expect(points.count).toBeGreaterThan(60)
+      for (let i = 0; i < points.count; i += 6) {
+        expect(points.getY(i)).toBeLessThanOrEqual(-0.88)
+        expect(points.getY(i + 5)).toBeGreaterThan(-0.05)
+      }
+      const z = 6.17, x = 4.9 + 3.8 * z / 12
+      const rayOrigin: [number, number, number] = [x - 0.25, -0.48, z]
+      expect(rayHits([retaining], rayOrigin, [1, 0, 0])[0].point.x).toBeCloseTo(x, 5)
+      const skirts = meshes(group, mesh => mesh.name === 'ground-skirt')
+      expect(rayHits(skirts, rayOrigin, [1, 0, 0]).every(hit => hit.point.x > x + 0.1)).toBe(true)
+      expect(rayHits([retaining], [3.7, -0.48, -0.2], [0, 0, 1])[0]?.point.z ?? Infinity).toBeGreaterThan(0.5)
+    } finally { tracker.disposeAll() }
   })
 
   it('builds one grounded solid per tread across bends and a closed, descending ramp wedge', () => {
@@ -606,16 +916,17 @@ async function glbFixture(scene: THREE.Group, scenes = [scene]) {
 function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeEngine>[1] = {}) {
   let frame: FrameRequestCallback
   const browser = { devicePixelRatio: 3, requestAnimationFrame: (callback: FrameRequestCallback) => { frame = callback; return 1 },
-    cancelAnimationFrame: vi.fn() }
+    cancelAnimationFrame: vi.fn(), setTimeout, clearTimeout }
   const ownerDocument = Object.assign(new EventTarget(), { defaultView: browser })
   const canvas = Object.assign(new EventTarget(), { ownerDocument, style: { touchAction: '' }, clientWidth: 800, clientHeight: 600,
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }), remove: vi.fn(),
+    toDataURL: vi.fn(() => 'data:image/png;base64,'),
     setPointerCapture: vi.fn(), releasePointerCapture: vi.fn() })
   const container = { ownerDocument, clientWidth: 800, clientHeight: 600, appendChild: vi.fn() } as unknown as HTMLElement
   let pixelRatio = 1
   const renderer = {
     domElement: canvas, shadowMap: {}, renderLists: { dispose: vi.fn() },
-    info: { render: { triangles: 0, calls: 0 }, memory: { geometries: 0, textures: 0 } },
+    info: { render: { frame: 0, triangles: 0, calls: 0 }, memory: { geometries: 0, textures: 0 } },
     getPixelRatio: () => pixelRatio, setPixelRatio: (ratio: number) => { pixelRatio = ratio }, setSize: vi.fn(),
     render: vi.fn((scene: THREE.Scene, camera: THREE.Camera) => { scene.updateMatrixWorld(); camera.updateMatrixWorld() }),
     dispose: vi.fn(), forceContextLoss: vi.fn(),
@@ -623,6 +934,200 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
   vi.mocked(THREE.WebGLRenderer).mockImplementation(function () { return renderer as unknown as THREE.WebGLRenderer })
   return { engine: new SceneweaveThreeEngine(container, options), renderer, canvas, frame: (time: number) => frame(time) }
 }
+
+describe('Three view prop placement', () => {
+  function clientAt(camera: THREE.Camera, at: THREE.Vector3, eye: THREE.Vector3): [number, number] {
+    camera.position.copy(eye)
+    camera.lookAt(at)
+    camera.updateMatrixWorld()
+    const ndc = at.clone().project(camera)
+    return [(ndc.x + 1) * 400, (1 - ndc.y) * 300]
+  }
+
+  it('picks a tabletop, its room floor and each accessible side of a wall with independent selection', () => {
+    const onSelect = vi.fn()
+    const { engine, renderer, canvas } = createTestEngine({ onSelect })
+    const desk: PropV2 = { ...testProp, id: 'desk', name: 'Desk', category: 'generic', glow: undefined,
+      roomId: room.id, volumeKind: 'table', positionMm: { x: 3200, y: 3900 }, elevationMm: room.elevationMm,
+      sizeMm: { width: 1400, depth: 900, height: 800 }, rotationDeg: 0 }
+    const view = fixtureView({ rooms: [room], walls: [{ ...frontWall, openings: [] }], props: [desk] })
+    const pack = mockPack()
+    try {
+      engine.loadView(view, pack)
+      const camera = renderer.render.mock.calls.at(-1)![1]
+      const deskNode = engine.getExportSceneRoot()!.getObjectByName('prop')!
+      const top = new THREE.Box3().setFromObject(deskNode).max.y
+      const aim = new THREE.Vector3(3.2, top, 3.9)
+      const screen = clientAt(camera, aim, new THREE.Vector3(3.3, 5, 4.1))
+      expect(engine.pickPlacement(...screen)).toMatchObject({ kind: 'surface', targetId: desk.id, roomId: room.id,
+        positionMm: desk.positionMm, elevationMm: Math.round(top * 1000) })
+      expect(engine.pickPlacement(...screen, { mode: 'ground' })).toMatchObject({ kind: 'ground', targetId: room.id, elevationMm: room.elevationMm })
+      expect(engine.pickPlacement(...screen, { mode: 'surface', rotationDeg: -90 })).toMatchObject({ kind: 'surface', rotationDeg: 270 })
+      expect(engine.pickPlacement(...screen, { ignorePropId: desk.id })).toMatchObject({ kind: 'ground', targetId: room.id })
+
+      const tap = () => {
+        for (const type of ['pointerdown', 'pointerup']) canvas.dispatchEvent(Object.assign(new Event(type), {
+          pointerId: 1, isPrimary: true, button: 0, pointerType: 'mouse', clientX: screen[0], clientY: screen[1],
+        }))
+      }
+      const raycast = vi.spyOn(THREE.Raycaster.prototype, 'intersectObject')
+      engine.setSelectionEnabled(false)
+      tap()
+      expect(raycast).not.toHaveBeenCalled()
+      expect(onSelect).not.toHaveBeenCalled()
+      engine.setSelectionEnabled(true)
+      tap()
+      expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ id: desk.id }))
+
+      const outside = clientAt(camera, new THREE.Vector3(4, 1.3, 1.88), new THREE.Vector3(4, 1.3, 0.75))
+      expect(engine.pickPlacement(...outside, { mode: 'wall', sizeMm: { depth: 400 } })).toMatchObject({
+        kind: 'wall', positionMm: { x: 4000, y: 1680 }, rotationDeg: 180, elevationMm: 1300, targetId: frontWall.id,
+      })
+      const inside = clientAt(camera, new THREE.Vector3(4, 1.3, 2.12), new THREE.Vector3(4, 1.3, 3.1))
+      expect(engine.pickPlacement(...inside, { mode: 'wall', sizeMm: { depth: 400 } })).toMatchObject({
+        kind: 'wall', positionMm: { x: 4000, y: 2320 }, rotationDeg: 0, elevationMm: 1300, roomId: room.id, targetId: frontWall.id,
+      })
+      expect(engine.pickPlacement(...inside, { mode: 'wall', sizeMm: { width: 900, depth: 400 }, scale: 1.5, rotationDeg: 90 })).toMatchObject({
+        kind: 'wall', positionMm: { x: 4000, y: 2795 }, rotationDeg: 90, elevationMm: 1300, roomId: room.id, targetId: frontWall.id,
+      })
+      engine.loadView({ ...view, audience: 'player' }, pack)
+      expect(engine.pickPlacement(...inside)).toBeNull()
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('reuses the placement overlay, excludes it from exports and clears it across audiences', () => {
+    const { engine, renderer } = createTestEngine()
+    const view = fixtureView({ rooms: [room] })
+    const pack = mockPack()
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!
+      const scene = root.parent!
+      const camera = renderer.render.mock.calls.at(-1)![1]
+      const screen = clientAt(camera, new THREE.Vector3(4, 0.508, 4), new THREE.Vector3(4.2, 6, 4.2))
+      const placement = engine.pickPlacement(...screen, { mode: 'ground', rotationDeg: 90 })!
+      const preview = { kind: 'prop' as const, placement, sizeMm: { width: 800, depth: 400, height: 600 }, scale: 1.5,
+        footprintMm: { width: 1500, depth: 3000 } }
+      expect(scene.getObjectByName('placement-preview')).toBeUndefined()
+      engine.setPlacementPreview(preview)
+      const overlay = scene.getObjectByName('placement-preview')!
+      const box = overlay.getObjectByName('placement-volume')!
+      const geometry = (box.children[0] as THREE.Mesh).geometry
+      const release = vi.spyOn(geometry, 'dispose')
+      expect(overlay.position.toArray()).toEqual([4, 0.5, 4])
+      expect(overlay.rotation.y).toBeCloseTo(-Math.PI / 2)
+      expect(box.scale.x).toBeCloseTo(1.2)
+      expect(box.scale.y).toBeCloseTo(0.9)
+      expect(overlay.getObjectByName('placement-footprint')!.scale.toArray()).toEqual([1.5, 1, 3])
+
+      engine.setPlacementPreview(null)
+      expect(overlay.visible).toBe(false)
+      engine.setPlacementPreview(preview)
+      expect(scene.getObjectByName('placement-preview')).toBe(overlay)
+      expect((box.children[0] as THREE.Mesh).geometry).toBe(geometry)
+      expect(root.getObjectByName('placement-preview')).toBeUndefined()
+      renderer.render.mockImplementationOnce(() => { expect(overlay.visible).toBe(false) })
+      expect(engine.capturePng()).toBe('data:image/png;base64,')
+      expect(overlay.visible).toBe(true)
+
+      engine.syncLayerView({ ...view, audience: 'player' })
+      expect(overlay.visible).toBe(false)
+      engine.setPlacementPreview(preview)
+      expect(overlay.visible).toBe(false)
+      expect(engine.pickPlacement(...screen)).toBeNull()
+      engine.loadView(view, pack)
+      expect(root.parent).toBeNull()
+      expect(overlay.visible).toBe(false)
+      engine.dispose()
+      expect(overlay.parent).toBeNull()
+      expect(release).toHaveBeenCalledTimes(1)
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('rotates every piece of a furniture set around its anchor and preserves each piece heading', () => {
+    const { engine } = createTestEngine()
+    try {
+      engine.loadView(fixtureView(), mockPack())
+      const sizeMm = { width: 2000, height: 900, depth: 600 }
+      const stool = { width: 400, height: 500, depth: 400 }
+      const placement = { kind: 'ground' as const, positionMm: { x: 4500, y: 5000 }, elevationMm: 0, worldElevationMm: 0, rotationDeg: 90 }
+      engine.setPlacementPreview({ kind: 'prop', placement, sizeMm, parts: [
+        { sizeMm, offsetMm: { x: 0, y: 0 }, rotationDeg: 90 },
+        { sizeMm: stool, offsetMm: { x: -650, y: 750 }, rotationDeg: 15 },
+        { sizeMm: stool, offsetMm: { x: 0, y: 750 }, rotationDeg: 0 },
+        { sizeMm: stool, offsetMm: { x: 650, y: 750 }, rotationDeg: 0 },
+      ] })
+      const overlay = engine.getExportSceneRoot()!.parent!.getObjectByName('placement-preview')!
+      const boxes = overlay.getObjectsByProperty('name', 'placement-volume')
+      expect(boxes).toHaveLength(4)
+      const firstStool = boxes[1].getWorldPosition(new THREE.Vector3())
+      expect(firstStool.x).toBeCloseTo(3.75)
+      expect(firstStool.z).toBeCloseTo(4.35)
+      expect(boxes[0].rotation.y).toBeCloseTo(-Math.PI / 2)
+      expect(boxes[1].rotation.y).toBeCloseTo(-Math.PI / 12)
+      expect((boxes[0].children[0] as THREE.Mesh).geometry).toBe((boxes[1].children[0] as THREE.Mesh).geometry)
+      engine.setPlacementPreview({ kind: 'prop', placement, sizeMm })
+      expect(boxes.filter(box => box.visible)).toEqual([boxes[0]])
+      expect(boxes[0].rotation.y).toBeCloseTo(0)
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('picks the exposed room floor in cutaway mode and previews a corner or a rectangle', () => {
+    const { engine, renderer } = createTestEngine()
+    try {
+      engine.loadView(fixtureView({ rooms: [room], buildings: [building], walls: [frontWall] }), mockPack())
+      const camera = renderer.render.mock.calls.at(-1)![1]
+      const screen = clientAt(camera, new THREE.Vector3(4, 0.508, 4), new THREE.Vector3(4.2, 8, 4.2))
+      const options = { mode: 'ground' as const }
+      expect(engine.pickPlacement(...screen, options)).toBeNull()
+      engine.setRoofMode('cutaway')
+      const placement = engine.pickPlacement(...screen, options)!
+      expect(placement).toMatchObject({ kind: 'ground', targetId: room.id, worldElevationMm: 500 })
+      const preview = { kind: 'rectangle' as const, tool: 'room' as const, worldElevationMm: placement.worldElevationMm,
+        startMm: placement.positionMm, endMm: placement.positionMm }
+      engine.setPlacementPreview(preview)
+      const overlay = engine.getExportSceneRoot()!.parent!.getObjectByName('placement-preview')!
+      const footprint = overlay.getObjectByName('placement-footprint')!
+      expect(footprint.scale.toArray()).toEqual([0.16, 1, 0.16])
+      engine.setPlacementPreview({ ...preview, endMm: { x: 6000, y: 3000 } })
+      expect(overlay.position.toArray()).toEqual([5, 0.5, 3.5])
+      expect(footprint.scale.toArray()).toEqual([2, 1, 1])
+      expect(overlay.getObjectByName('placement-heading')!.visible).toBe(false)
+      engine.setRoofMode('exterior')
+      expect(overlay.visible).toBe(false)
+    } finally {
+      engine.dispose()
+    }
+  })
+
+  it('converts ground and prop contact heights to the stored floor datum over sculpted terrain', () => {
+    const { engine, renderer } = createTestEngine()
+    const floor = { ...fixtureView().floor, elevationMm: 2600 }
+    const box: PropV2 = { ...testProp, id: 'box', category: 'generic', volumeKind: 'box', glow: undefined,
+      positionMm: { x: 3800, y: 3100 }, elevationMm: 2600, sizeMm: { width: 800, depth: 800, height: 600 }, rotationDeg: 0 }
+    const view = sculptedView(() => 400, { floor, props: [box] })
+    try {
+      engine.loadView(view, mockPack())
+      const camera = renderer.render.mock.calls.at(-1)![1]
+      const ground = clientAt(camera, new THREE.Vector3(2.5, 3, 2.5), new THREE.Vector3(2.6, 6, 2.6))
+      expect(engine.pickPlacement(...ground, { mode: 'ground' })).toMatchObject({ kind: 'ground',
+        positionMm: { x: 2500, y: 2500 }, elevationMm: 2600, worldElevationMm: 3000 })
+      const propNode = engine.getExportSceneRoot()!.getObjectByName('prop')!
+      const top = new THREE.Box3().setFromObject(propNode).max.y
+      const surface = clientAt(camera, new THREE.Vector3(3.8, top, 3.1), new THREE.Vector3(4, 6, 3.1))
+      expect(engine.pickPlacement(...surface, { mode: 'surface' })).toMatchObject({ kind: 'surface', targetId: box.id,
+        positionMm: box.positionMm, elevationMm: Math.round((top - 0.4) * 1000), worldElevationMm: Math.round(top * 1000) })
+    } finally {
+      engine.dispose()
+    }
+  })
+})
 
 describe('sculpted terrain and landscape stages', () => {
   it('welds smooth, textured ground around water and a rotated flat room, and closes the sampled perimeter down to the deck', () => {
@@ -636,6 +1141,7 @@ describe('sculpted terrain and landscape stages', () => {
       ],
     })
     const provider = createTerrainProvider(view)
+    const land = createTerrainProvider({ ...view, terrainAreas: view.terrainAreas.filter(area => area.kind === 'ground') })
     const tracker = new ResourceTracker(), albedo = new THREE.Texture()
     const pack = mockPack({ getSurfaceMaterial: () => ({ color: '#ffffff', map: albedo, roughness: 0.8, metalness: 0, repeatMeters: [2, 4] }) })
     const { group } = buildTerrain(view, pack, tracker)
@@ -648,7 +1154,7 @@ describe('sculpted terrain and landscape stages', () => {
     let heightError = 0, uvError = 0, normalError = 0
     for (let i = 0; i < position.count; i++) {
       const x = position.getX(i), z = position.getZ(i)
-      heightError = Math.max(heightError, Math.abs(position.getY(i) - provider.getGroundHeightAt(x, z)))
+      heightError = Math.max(heightError, Math.abs(position.getY(i) - land.getGroundHeightAt(x, z)))
       uvError = Math.max(uvError, Math.abs(uv.getX(i) - x / 2), Math.abs(uv.getY(i) - z / 4))
       normalError = Math.max(normalError, Math.abs(1 - Math.hypot(normal.getX(i), normal.getY(i), normal.getZ(i))))
     }
@@ -678,6 +1184,64 @@ describe('sculpted terrain and landscape stages', () => {
     expect(shared).not.toHaveBeenCalled()
     expect(tracker.getStats()).toEqual({ geometries: 0, materials: 0, textures: 0 })
   })
+
+  it('keeps both land and sloping banks at the dry height along a diagonal river cut', () => {
+    const channel = { id: 'channel', floorId: 'floor', kind: 'water', material: 'water-stream', visibility: 'public',
+      elevationMm: -470, priority: 2, polygonMm: pointsMm([[2713, 0], [4907, 0], [8561, 12000], [5603, 12000]]),
+      fluid: { liquid: 'water', mode: 'river', bank: 'soil', surfaceElevationMm: -470, depthMm: 580,
+        centerlineMm: pointsMm([[3810, 0], [7082, 12000]]) } } as const
+    const view = sculptedView(() => 320, { terrainAreas: [channel] })
+    view.floor.nature = createNaturalSurface()
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(view, mockPack(), tracker)
+      const ground = meshNamed(group, 'terrain-ground').geometry.getAttribute('position')
+      const bank = meshNamed(group, 'sloped-riverbank').geometry.getAttribute('position')
+      const onShore = (x: number, z: number) => z > 0.15 && z < 11.85 &&
+        (Math.abs(x - (2.713 + 2.89 * z / 12)) < 0.00001 || Math.abs(x - (4.907 + 3.654 * z / 12)) < 0.00001)
+      for (const [positions, tolerance] of [[ground, 0.00001], [bank, 0.004]] as const) {
+        let boundaryCount = 0
+        for (let i = 0; i < positions.count; i++) {
+          if (!onShore(positions.getX(i), positions.getZ(i))) continue
+          expect(Math.abs(positions.getY(i) - 0.32)).toBeLessThan(tolerance)
+          boundaryCount++
+        }
+        expect(boundaryCount).toBeGreaterThan(25)
+      }
+      const water = meshNamed(group, 'water-surface')
+      expect(rayHits([water], [5.4, 3, 6], [0, -1, 0])[0].point.y).toBeCloseTo(-0.47, 6)
+      expect(fluidDepthAt(water, 5.4, 6)).toBeGreaterThan(0.42)
+      const provider = createTerrainProvider(view)
+      expect(provider.getGroundHeightAt(5.4, 6)).toBe(-0.47)
+      expect(provider.getSurfaceType(5.4, 6)).toBe('water')
+      const skirt = meshNamed(group, 'ground-skirt').geometry.getAttribute('position')
+      const dryEnds = new Set([Math.fround(2.713), Math.fround(4.907), Math.fround(5.603), Math.fround(8.561)])
+      for (let i = 1; i < skirt.count; i += 2) {
+        if (dryEnds.has(skirt.getX(i))) expect(skirt.getY(i)).toBeCloseTo(0.32, 5)
+      }
+    } finally {
+      tracker.disposeAll()
+    }
+  })
+
+  it('keeps a retaining face between water levels at the liquid interface height', () => {
+    const ground = { floorId: 'floor', kind: 'water', material: 'water-stream', visibility: 'public' } as const
+    const view = sculptedView(() => 320, { terrainAreas: [
+      { ...ground, id: 'lower', elevationMm: -550, priority: 0, polygonMm: rect(0, 0, 12000, 12000) },
+      { ...ground, id: 'upper', elevationMm: -300, priority: 1, polygonMm: rect(4000, 4000, 8000, 8000),
+        fluid: { mode: 'still', liquid: 'coolant', bank: 'masonry', depthMm: 580 } },
+    ] })
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(view, mockPack(), tracker)
+      const body = group.children.find(node => node.userData.terrainId === 'upper')!
+      const wall = meshNamed(body, 'fluid-retaining-wall')
+      expect(new THREE.Box3().setFromObject(wall).max.y).toBeCloseTo(-0.268, 6)
+    } finally {
+      tracker.disposeAll()
+    }
+  })
+
 
   it('closes the downhill side of an oblique shoreline at every clipped ground station', () => {
     const view = sculptedView(() => -1800, { terrainAreas: [{ id: 'pond', floorId: 'floor', kind: 'water', material: 'water-stream',
@@ -842,6 +1406,200 @@ describe('sculpted terrain and landscape stages', () => {
     expect(tracker.getStats()).toEqual({ geometries: 0, materials: 0, textures: 0 })
   })
 
+  it('joins diagonal chain walls and their stone skirts while leaving the door and window apertures clear', () => {
+    const [a, corner, b] = pointsMm([[2000, 3000], [6000, 7000], [10000, 3000]])
+    const walls = [{ ...frontWall, id: 'door-leg', startMm: a, endMm: corner, roomIds: [],
+      openings: [{ ...doorOpening, wallId: 'door-leg', centerOffsetMm: 2100, secret: false }] },
+    { ...frontWall, id: 'window-leg', startMm: corner, endMm: b, roomIds: [],
+      openings: [{ ...windowOpening, wallId: 'window-leg', centerOffsetMm: 3100 }] }]
+    const view = sculptedView((x, z) => -1400 + 45 * x + 60 * z, { walls })
+    const tracker = new ResourceTracker(), provider = createTerrainProvider(view)
+    try {
+      const { group } = buildArchitecture(view, mockPack(), tracker)
+      group.updateMatrixWorld(true)
+      expectMeshBuffers(group)
+      const solids = meshes(group, m => Boolean(m.userData.wallPart))
+      expect(solids.every(m => m.geometry.groups.length === 3)).toBe(true)
+      const skirts = meshes(group, m => m.name === 'wall-foundation-skirt')
+      expect(skirts).toHaveLength(2)
+      for (const wall of walls) {
+        const opening = wall.openings[0], dx = (wall.endMm.x - wall.startMm.x) / 1000, dz = (wall.endMm.y - wall.startMm.y) / 1000
+        const length = Math.hypot(dx, dz), nx = -dz / length, nz = dx / length, base = wall.elevationMm / 1000
+        const t = opening.centerOffsetMm / 1000 / length, x = wall.startMm.x / 1000 + dx * t, z = wall.startMm.y / 1000 + dz * t
+        const across = (y: number, parts: THREE.Object3D[]) => rayHits(parts, [x + nx, y, z + nz], [-nx, 0, -nz])
+        expect(across(base + 1.3, solids)).toHaveLength(0)
+        expect(across(base + 2.5, solids)[0].object.name).toBe('wall-lintel')
+        if (opening.kind === 'window') {
+          expect(across(base + 0.4, solids)[0].object.name).toBe('wall-sill')
+          expect(across(base + 1.3, [meshNamed(group, 'window-pane')]).length).toBeGreaterThan(0)
+        } else expect(across(base + 1.3, [meshNamed(group, 'wood-door')])).toHaveLength(0)
+        const skirt = skirts.find(m => m.userData.wallId === wall.id)!, p = skirt.geometry.getAttribute('position')
+        for (let i = 0; i < p.count; i += 2) {
+          expect(p.getY(i)).toBeLessThan(provider.getGroundHeightAt(p.getX(i), p.getZ(i)) - 0.039)
+          expect(p.getY(i + 1)).toBeCloseTo(base, 6)
+        }
+      }
+      // The outer tip of the joint sits beyond both square segment ends.
+      for (const x of [5.99, 6.01]) expect(rayHits(solids, [x, 5, 7.13], [0, -1, 0])[0].point.y).toBeCloseTo(3.3)
+      expect(rayHits(skirts, [6.01, -0.1, 8], [0, 0, -1])[0].point.z).toBeGreaterThan(7.13)
+    } finally { tracker.disposeAll() }
+  })
+
+  it('moves the cutout with a reshaped shared diagonal wall and preserves the old station as solid', () => {
+    const a = { x: 2000, y: 2000 }, b = { x: 8000, y: 8000 }
+    const diagonal = (offset: number) => ({ ...frontWall, startMm: a, endMm: b, roomIds: ['room', 'neighbor'],
+      openings: [{ ...windowOpening, centerOffsetMm: offset }] })
+    const view = fixtureView({ rooms: [{ ...room, polygonMm: [a, { x: 8000, y: 2000 }, b] },
+      { ...room, id: 'neighbor', polygonMm: [a, b, { x: 2000, y: 8000 }] }], walls: [diagonal(2000)] })
+    const { engine } = createTestEngine(), pack = mockPack()
+    try {
+      const hit = (t: number, dx: number, dz: number) => {
+        const root = engine.getExportSceneRoot()!, wall = root.getObjectByName('wall')!
+        root.updateMatrixWorld(true)
+        const length = Math.hypot(dx, dz), nx = -dz / length, nz = dx / length
+        const solids = meshes(wall, m => Boolean(m.userData.wallPart))
+        return rayHits(solids, [2 + dx / length * t + nx, 1.9, 2 + dz / length * t + nz], [-nx, 0, -nz])
+      }
+      engine.loadView(view, pack)
+      expect(hit(2, 6, 6)).toHaveLength(0)
+      const endMm = { x: 9000, y: 6500 }
+      engine.loadView({ ...view, rooms: view.rooms.map(r => ({ ...r, polygonMm: r.polygonMm.map(p => p === b ? endMm : p) })),
+        walls: [{ ...diagonal(4100), endMm }] }, pack)
+      expect(hit(4.1, 7, 4.5)).toHaveLength(0)
+      expect(hit(2, 7, 4.5)[0].object.name).toBe('wall-solid')
+      expect(engine.getExportSceneRoot()!.getObjectByName('window-frame')!.userData.openingId).toBe(windowOpening.id)
+    } finally { engine.dispose() }
+  })
+
+  it('drapes a freehand road, lake, meandering river and sixty scattered trees on the same sculpted terrain', () => {
+    const centerlineMm = Array.from({ length: 20 }, (_, i) => ({ x: 700 + 850 * i, y: Math.round(2900 + 950 * Math.sin(i * 0.42)) }))
+    const shore = (offset: number) => centerlineMm.map(({ x, y }) => ({ x, y: y + offset }))
+    const road: PathV2 = { id: 'curved-road', floorId: 'floor', kind: 'road', material: 'path-gravel',
+      elevationMm: 0, widthMm: 750, centerlineMm: shore(2800), visibility: 'public' }
+    const lake = radialRing(32, 11500, 10700, 3100, 2400, 0.34).reverse()
+    const ground = { floorId: 'floor', kind: 'ground', material: 'ground-grass', elevationMm: 0, priority: 0, visibility: 'public' } as const
+    const water = { ...ground, kind: 'water', material: 'water-stream', elevationMm: -450, priority: 3 } as const
+    const props: PropV2[] = Array.from({ length: 60 }, (_, i) => ({ ...testProp, id: `tree-${i}`, category: 'pine-tree', volumeKind: 'tree',
+      glow: null, elevationMm: 0, rotationDeg: (i * 137) % 360, scale: 0.75 + (i % 6) / 10,
+      positionMm: { x: 600 + (i % 10) * 570 + (i * 139) % 201, y: 8200 + Math.floor(i / 10) * 1150 + (i * 193) % 421 } }))
+    const view = sculptedView((x, z) => Math.round(55 * x + 35 * z + 490 * Math.sin(x * 0.64) * Math.cos(z * 0.5)), {
+      boundsMm: { x: 0, y: 0, width: 18000, height: 16000 }, props,
+      terrainAreas: [{ ...ground, id: 'meadow', polygonMm: rect(0, 0, 18000, 16000) },
+        { ...ground, id: 'moss', material: 'ground-moss', priority: 2, polygonMm: radialRing(64, 9100, 7500, 5900, 5400, 0.12) },
+        { ...water, id: 'lake', polygonMm: lake }, { ...water, id: 'river', polygonMm: [...shore(-800), ...shore(800).reverse()] }], paths: [road],
+    })
+    const provider = createTerrainProvider(view), { engine } = createTestEngine({ quality: 'balanced' })
+    try {
+      engine.loadView(view, mockPack())
+      const root = engine.getExportSceneRoot()!, terrain = root.getObjectByName('terrain')!
+      terrain.updateMatrixWorld(true)
+      const terrainTriangles = expectMeshBuffers(terrain)
+      expect(terrainTriangles).toBeLessThan(24000)
+      const land = meshes(terrain, m => m.name === 'terrain-ground')
+      const top = (targets: THREE.Object3D[], x: number, z: number) => rayHits(targets, [x, 8, z], [0, -1, 0])
+      expect(new Set(top(land, 7.4, 7.5).map(hit => hit.object.userData.terrainId))).toEqual(new Set(['moss']))
+      expect(top(land, 0.3, 0.4)[0].object.userData.terrainId).toBe('meadow')
+      const waters = terrain.children.filter(node => node.name === 'recessed-water')
+      expect(waters.map(node => node.userData.terrainId)).toEqual(['lake', 'river'])
+      for (const body of waters) {
+        const surface = meshNamed(body, 'water-surface')
+        expect(projectedArea(surface)).toBeGreaterThan(5)
+        expect(surface.geometry.index!.count / 3).toBeLessThan(5200)
+        const middle = centerlineMm[10]
+        const [x, z] = body.userData.terrainId === 'lake' ? [11.5, 10.7] : [middle.x / 1000, middle.y / 1000]
+        expect(top(land, x, z)).toHaveLength(0)
+        expect(top([surface], x, z)[0].point.y).toBeCloseTo(-0.45, 6)
+        expect(fluidDepthAt(surface, x, z), body.userData.terrainId).toBeGreaterThan(0.22)
+        expect(top([meshNamed(body, 'riverbed-floor')], x, z)[0].point.y).toBeLessThan(-0.45)
+      }
+      // This notch is inside the lake's convex hull and should still be dry.
+      expect(top([meshNamed(waters[0], 'water-surface')], 9.1, 10.7)).toHaveLength(0)
+      expect(top(land, 9.1, 10.7).length).toBeGreaterThan(0)
+      const ribbon = meshNamed(terrain, 'road-ribbon')
+      expect(projectedArea(ribbon)).toBeGreaterThan(road.widthMm / 1000 * 16)
+      for (const i of [2, 6, 10, 15, 18]) {
+        const { x, y } = road.centerlineMm[i], roadY = top([ribbon], x / 1000, y / 1000)[0].point.y
+        expect(roadY - top(land, x / 1000, y / 1000)[0].point.y).toBeCloseTo(0.016, 5)
+      }
+      const trees = root.children.filter(n => n.name === 'prop')
+      expect(trees.map(n => n.userData.entity.id)).toEqual(props.map(p => p.id))
+      for (const [i, node] of trees.entries()) {
+        const { x, y } = props[i].positionMm, groundY = provider.getGroundHeightAt(x / 1000, y / 1000)
+        expect(node.position.toArray()).toEqual([x / 1000, groundY, y / 1000])
+        expect(new THREE.Box3().setFromObject(meshNamed(node, 'tree-trunk'), true).min.y).toBeCloseTo(groundY, 5)
+        expect(expectMeshBuffers(node)).toBeLessThan(200)
+      }
+    } finally { engine.dispose() }
+    expect(engine.getStats().tracked).toEqual({ geometries: 0, materials: 0, textures: 0 })
+  })
+
+  it.each([
+    { count: 20, radius: 3000, lobes: 0.34, phase: 0 }, { count: 64, radius: 3000, lobes: 0.34, phase: 0 },
+    { count: 50, radius: 3090, lobes: 0.2, phase: 30 },
+  ])('keeps the bed and shallows inside a $count-point lake with a one-millimetre pen stroke', ({ count, radius, lobes, phase }) => {
+    const [a, b, ...rest] = radialRing(count - 2, 5800, 6200, radius, 2350, lobes)
+    const polygonMm = [a, { x: a.x, y: a.y + 1 }, { x: Math.round((a.x + b.x) / 2), y: Math.round((a.y + b.y) / 2) }, b, ...rest]
+    const view = sculptedView((x, z) => Math.round(810 * Math.sin(0.34 * x + phase) * Math.cos(0.55 * z)), { terrainAreas: [{
+      id: 'lake', floorId: 'floor', kind: 'water', material: 'water-stream', elevationMm: -300, priority: 1, visibility: 'public', polygonMm,
+    }] })
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(view, mockPack(), tracker)
+      const surface = meshNamed(group, 'water-surface'), bed = meshNamed(group, 'riverbed-floor')
+      const slope = meshNamed(group, 'sloped-riverbank')
+      const area = projectedArea(surface), shallows = projectedArea(slope)
+      expect(shallows).toBeGreaterThan(2)
+      expect(shallows).toBeLessThan(area * 0.8)
+      expect(projectedArea(bed) + shallows).toBeCloseTo(area, 5)
+      expect(expectMeshBuffers(surface)).toBeLessThan(4500)
+      for (const mesh of [bed, slope]) {
+        const p = mesh.geometry.getAttribute('position'), index = mesh.geometry.index!
+        for (let i = 0; i < index.count; i += 99) {
+          const a = index.getX(i), b = index.getX(i + 1), c = index.getX(i + 2)
+          const x = (p.getX(a) + p.getX(b) + p.getX(c)) / 3, z = (p.getZ(a) + p.getZ(b) + p.getZ(c)) / 3
+          expect(fluidDepthAt(surface, x, z)).toBeCloseTo(Math.max(0, -0.30 - (p.getY(a) + p.getY(b) + p.getY(c)) / 3), 1)
+        }
+      }
+    } finally { tracker.disposeAll() }
+  })
+
+  it('keeps a wide road finite through a tight switchback and a repeated endpoint', () => {
+    const road: PathV2 = { id: 'switchback', floorId: 'floor', kind: 'road', material: 'path-gravel', widthMm: 1800,
+      elevationMm: 0, visibility: 'public', centerlineMm: pointsMm([[1500, 2500], [7000, 2500], [7001, 2501], [1800, 2850], [1800, 2850]]) }
+    const tracker = new ResourceTracker()
+    try {
+      const terrain = buildTerrain(sculptedView((x, z) => 60 * x + 17 * z, { paths: [road] }), mockPack(), tracker).group
+      const ribbon = meshNamed(terrain, 'road-ribbon'), bounds = new THREE.Box3().setFromObject(ribbon)
+      expect(projectedArea(ribbon)).toBeGreaterThan(10)
+      expect(expectMeshBuffers(ribbon)).toBeLessThan(6000)
+      expect(bounds.min.x).toBeGreaterThan(0.5)
+      expect(bounds.max.x).toBeLessThan(8)
+      const uv = ribbon.geometry.getAttribute('uv')
+      expect(uv.array.every(v => Math.abs(v) < 12)).toBe(true)
+    } finally { tracker.disposeAll() }
+  })
+
+  it.each(['bridge', 'stairs', 'ramp'] as const)('follows a twenty-station curved %s through short and repeated segments', kind => {
+    const points = Array.from({ length: 20 }, (_, i) => ({ x: 1000 + 470 * i, y: Math.round(4000 + 1050 * Math.sin(i / 3)) }))
+    const path: PathV2 = { id: 'trail', floorId: 'floor', kind, material: 'wood-floor', visibility: 'public', widthMm: 750,
+      elevationMm: 400, fromElevationMm: 400, toElevationMm: 1600, stepCount: 8, railing: true,
+      centerlineMm: [points[0], { ...points[0], x: points[0].x + 1 }, ...points.slice(1, 10), ...points.slice(9)] }
+    const tracker = new ResourceTracker()
+    try {
+      const terrain = buildTerrain(sculptedView((x, z) => 13 * x + 17 * z, { paths: [path] }), mockPack(), tracker).group
+      const deck = terrain.getObjectByName(kind === 'bridge' ? 'timber-bridge' : kind)!
+      deck.updateMatrixWorld(true)
+      expect(expectMeshBuffers(deck)).toBeLessThan(4500)
+      const tops = meshes(deck, m => ['bridge-deck-plank', 'stair-tread', 'ramp-wedge'].includes(m.name))
+      expect(tops.length).toBeGreaterThanOrEqual(kind === 'stairs' ? 8 : 1)
+      const { x, y } = points[9]
+      expect(rayHits(tops, [x / 1000, 5, y / 1000], [0, -1, 0]).length).toBeGreaterThan(0)
+      const bounds = new THREE.Box3().setFromObject(deck, true)
+      expect(bounds.min.x).toBeGreaterThan(0.4)
+      expect(bounds.max.x).toBeLessThan(10.6)
+    } finally { tracker.disposeAll() }
+  })
+
   it('retains the flat ground topology and four-millimetre plinth inset for an all-zero heightfield', () => {
     const view = sculptedView(() => 0, { terrainAreas: [{ id: 'base', floorId: 'floor', kind: 'ground', material: 'ground-grass',
       elevationMm: 0, priority: 0, visibility: 'public', polygonMm: rect(0, 0, 12000, 12000) }] })
@@ -995,6 +1753,55 @@ describe('SceneweaveThreeEngine extension layers', () => {
 })
 
 describe('SceneweaveThreeEngine rendering budgets', () => {
+  it('maintains a press trail across a prop drag, recovers it, and clears it for the next audience', () => {
+    const { engine, frame } = createTestEngine(), pack = mockPack()
+    const prop: PropV2 = { ...testProp, elevationMm: 0, positionMm: { x: 3000, y: 3000 }, visibility: 'gm' }
+    const view = fixtureView({ props: [prop] })
+    view.floor.nature = createNaturalSurface()
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!
+      expect(root.getObjectByName('natural-grass')).toBeUndefined()
+      expect(root.parent?.getObjectByName('natural-grass')).toBeDefined()
+      const dragged = root.getObjectByName('prop')!
+      dragged.position.x = 6
+      engine.nudgePropTransform(prop.id, {})
+      frame(16)
+      expect(engine.getNaturalGrassPressure(4.5, 3)).toBeGreaterThan(0.45)
+      const committed = { ...view, props: [{ ...prop, positionMm: { x: 6000, y: 3000 } }] }
+      engine.loadView(committed, pack)
+      expect(engine.getNaturalGrassPressure(4.5, 3)).toBeGreaterThan(0.45)
+      for (let i = 1; i <= 20; i++) frame(16 + i * 100)
+      expect(engine.getNaturalGrassPressure(4.5, 3)).toBe(0)
+      engine.getExportSceneRoot()!.getObjectByName('prop')!.position.z = 5
+      frame(2116)
+      expect(engine.getNaturalGrassPressure(6, 4)).toBeGreaterThan(0.45)
+      engine.loadView({ ...committed, audience: 'player', props: [] }, pack)
+      expect(engine.getNaturalGrassPressure(6, 4)).toBe(0)
+      expect(root.parent).toBeNull()
+
+      const publicProp = { ...committed.props[0], visibility: 'public' as const }
+      const player = { ...committed, audience: 'player' as const, props: [publicProp] }
+      engine.loadView(player, pack)
+      engine.getExportSceneRoot()!.getObjectByName('prop')!.position.x = 8
+      frame(2216)
+      expect(engine.getNaturalGrassPressure(7, 3)).toBeGreaterThan(0.45)
+      const covered = { ...player, privacyMasks: [{ id: 'cover', floorId: 'floor', outerMm: rect(1000, 8000, 3000, 10000), holesMm: [] }] }
+      engine.loadView(covered, pack)
+      expect(engine.getNaturalGrassPressure(7, 3)).toBe(0)
+      engine.getExportSceneRoot()!.getObjectByName('prop')!.position.x = 8
+      frame(2316)
+      expect(engine.getNaturalGrassPressure(7, 3)).toBeGreaterThan(0.45)
+      engine.loadView({ ...covered, props: [{ ...publicProp, id: 'replacement', positionMm: { x: 10000, y: 2000 } }] }, pack)
+      expect(engine.getNaturalGrassPressure(7, 3)).toBe(0)
+      engine.nudgePropTransform('replacement', { elevationMm: 250 })
+      frame(2416)
+      expect(engine.getNaturalGrassPressure(10, 2)).toBe(0)
+    } finally {
+      engine.dispose()
+    }
+  })
+
   it('switches pixel ratio, shadow maps, prop detail and live weather in place', () => {
     const { engine, renderer, canvas } = createTestEngine({ quality: 'high' })
     const view = fixtureView({ props: [{ ...testProp, volumeKind: 'round', isDecoration: true }] })
@@ -1054,17 +1861,18 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
   it('reads finite frame and memory counters from renderer.info on each request', () => {
     const { engine, renderer } = createTestEngine({ quality: 'high' })
     try {
-      expect(engine.getRenderMetrics()).toEqual({ drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
-      Object.assign(renderer.info.render, { calls: 31, triangles: 2051 })
+      expect(engine.getRenderMetrics()).toEqual({ frame: 0, propCount: 0, drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
+      Object.assign(renderer.info.render, { frame: 9, calls: 31, triangles: 2051 })
       Object.assign(renderer.info.memory, { geometries: 11, textures: 7 })
-      const { quality, ...metrics } = engine.getRenderMetrics()
+      const { quality, grass, ...metrics } = engine.getRenderMetrics()
       expect(quality).toBe('high')
-      expect(metrics).toEqual({ drawCalls: 31, triangles: 2051, geometries: 11, textures: 7 })
+      expect(grass).toBeUndefined()
+      expect(metrics).toEqual({ frame: 9, propCount: 0, drawCalls: 31, triangles: 2051, geometries: 11, textures: 7 })
       expect(Object.values(metrics).every(value => Number.isFinite(value) && value >= 0)).toBe(true)
     } finally {
       engine.dispose()
     }
-    expect(engine.getRenderMetrics()).toEqual({ drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
+    expect(engine.getRenderMetrics()).toEqual({ frame: 0, propCount: 0, drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
   })
 
   it('reuses a camera-ranked pool for 500 emitting props and standalone lights and releases every resource', () => {
@@ -1124,7 +1932,418 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
   })
 })
 
+describe('SceneweaveThreeEngine wall render batches', () => {
+  it('batches unfurnished streets across layouts only while layers preserve static meshes', () => {
+    const { engine, frame, renderer } = createTestEngine()
+    const walls = Array.from({ length: 9 }, (_, i): WallV2 => ({
+      ...frontWall, id: 'shop-' + i, buildingId: undefined, roomIds: [],
+      startMm: { x: 300, y: i * 1200 }, endMm: { x: 6000 + 150 * i, y: i * 1200 },
+      openings: [{ ...windowOpening, id: 'window-' + i, wallId: 'shop-' + i }],
+    }))
+    try {
+      engine.loadView(fixtureView({ walls }), mockPack())
+      const root = engine.getExportSceneRoot()!
+      const region = () => root.parent!.getObjectByName('render-wall-region')
+      const checkFrame = (time: number, expected: boolean) => {
+        renderer.render.mockImplementationOnce(() => {
+          expect(region()?.visible ?? false).toBe(expected)
+          expect(root.getObjectByName('render-wall-region')).toBeUndefined()
+          expect(meshNamed(root, 'window-pane').layers.mask).toBe(1)
+        })
+        frame(time)
+        expect(region()?.visible ?? false).toBe(false)
+        expect(meshNamed(root, 'window-mullion').layers.mask).toBe(1)
+      }
+      checkFrame(16, true)
+      const unregister = engine.registerLayer(() => ({ sync() {}, dispose() {} }))
+      checkFrame(32, false)
+      unregister()
+      checkFrame(48, true)
+      renderer.render.mockImplementationOnce(() => {
+        expect(region()?.visible).toBe(false)
+        expect(meshNamed(root, 'window-mullion').layers.mask).toBe(1)
+      })
+      engine.capturePng()
+    } finally { engine.dispose() }
+  })
+
+  it('reduces opaque passes and preserves mitered wall geometry, openings, cutaway and picking', () => {
+    const { engine, frame, renderer } = createTestEngine()
+    const turn: WallV2 = { ...frontWall, id: 'angled-return', startMm: frontWall.endMm,
+      endMm: { x: 9700, y: 5000 }, openings: [] }
+    const view = fixtureView({ rooms: [room], buildings: [building], walls: [frontWall, turn] })
+    const pack = mockPack()
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!
+      const wall = root.getObjectByName('wall')!
+      const batchGroup = root.parent!.getObjectByName('wall-render-batches')!
+      expect(batchGroup.children).toHaveLength(1)
+      expect(root.getObjectByName('wall-render-batches')).toBeUndefined()
+      const proxy = batchGroup.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.Material[]>
+      const pane = meshNamed(wall, 'window-pane')
+      const marker = meshNamed(wall, 'gm-secret-door-marker')
+      const opaque = meshes(wall, mesh => mesh !== pane && mesh !== marker)
+      const draws = opaque.reduce((sum, mesh) => sum + (Array.isArray(mesh.material) ? mesh.geometry.groups.length : 1), 0)
+      const indices = opaque.reduce((sum, mesh) => sum + mesh.geometry.index!.count, 0)
+      expect(proxy.geometry.groups.length).toBeLessThan(draws)
+      expect(proxy.geometry.index!.count).toBe(indices)
+      expect(proxy.material).not.toContain(pane.material)
+      expect(proxy.material).not.toContain(marker.material)
+      expect(proxy.castShadow).toBe(true)
+      expect(proxy.receiveShadow).toBe(true)
+
+      const originalsByMaterial = new Map<THREE.Material, number>()
+      const proxyPositions = proxy.geometry.getAttribute('position'), proxyUvs = proxy.geometry.getAttribute('uv')
+      let offset = 0
+      for (const mesh of opaque) {
+        const material = mesh.material
+        const sections = Array.isArray(material) ? mesh.geometry.groups : [{ count: mesh.geometry.index!.count, materialIndex: 0 }]
+        for (const { count, materialIndex = 0 } of sections) {
+          const key = Array.isArray(material) ? material[materialIndex] : material
+          originalsByMaterial.set(key, (originalsByMaterial.get(key) ?? 0) + count)
+        }
+        const positions = mesh.geometry.getAttribute('position')
+        const uv = mesh.geometry.getAttribute('uv')
+        for (let i = 0; i < positions.count; i++) {
+          const originalPosition = new THREE.Vector3().fromBufferAttribute(positions, i).applyMatrix4(mesh.matrixWorld)
+          const renderedPosition = new THREE.Vector3().fromBufferAttribute(proxyPositions, offset + i).applyMatrix4(proxy.matrixWorld)
+          expect(renderedPosition.distanceTo(originalPosition)).toBeLessThan(0.000001)
+          expect([proxyUvs.getX(offset + i), proxyUvs.getY(offset + i)]).toEqual([uv.getX(i), uv.getY(i)])
+        }
+        offset += positions.count
+      }
+      expect(new Map(proxy.geometry.groups.map(({ count, materialIndex = 0 }) => [proxy.material[materialIndex], count])))
+        .toEqual(originalsByMaterial)
+
+      const camera = renderer.render.mock.calls.at(-1)![1]
+      camera.position.set(4, 1.3, 3.1)
+      camera.lookAt(new THREE.Vector3(4, 1.3, 2.12))
+      expect(engine.pickPlacement(400, 300, { mode: 'wall' })).toMatchObject({ targetId: frontWall.id })
+      const ray = new THREE.Raycaster(camera.position, new THREE.Vector3(0, 0, -1))
+      expect(ray.intersectObject(batchGroup)).toEqual([])
+      const expectLayers = () => {
+        expect(proxy.visible).toBe(true)
+        expect(opaque.every(node => node.layers.mask === 0)).toBe(true)
+        expect(pane.layers.mask).toBe(1)
+        expect(marker.layers.mask).toBe(1)
+        expect(proxy.matrixWorld.equals(wall.matrixWorld)).toBe(true)
+      }
+      camera.position.set(4, 3, -3)
+      engine.setRoofMode('cutaway')
+      renderer.render.mockImplementationOnce(expectLayers)
+      frame(100)
+      expect(wall.scale.y).toBeLessThan(1)
+      engine.setRoofMode('floor')
+      renderer.render.mockImplementationOnce(expectLayers)
+      frame(200)
+      engine.setRoofMode('exterior')
+      renderer.render.mockImplementationOnce(expectLayers)
+      frame(300)
+      expect(wall.scale.y).toBe(1)
+      expect(opaque.every(node => node.layers.mask === 1)).toBe(true)
+    } finally { engine.dispose() }
+  })
+
+  it('falls back after render edits, restores original masks, and retires batches on surface or view changes', () => {
+    const { engine, frame, renderer } = createTestEngine()
+    const view = fixtureView({ walls: [frontWall], rooms: [room] })
+    const pack = mockPack()
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!, scene = root.parent!
+      const solid = meshNamed(root, 'wall-solid')
+      const opaqueMaterial = Array.isArray(solid.material) ? solid.material[0] : solid.material
+      const group = scene.getObjectByName('wall-render-batches')!
+      const batch = group.children[0] as THREE.Mesh
+      const dispose = vi.spyOn(batch.geometry, 'dispose')
+      renderer.render.mockImplementationOnce(() => {
+        expect(solid.layers.mask).toBe(0)
+        throw new Error('wall draw failed')
+      })
+      expect(() => frame(8)).toThrow('wall draw failed')
+      expect(solid.layers.mask).toBe(1)
+      renderer.render.mockImplementationOnce(() => {
+        expect(solid.layers.mask).toBe(1)
+        expect(batch.visible).toBe(false)
+      })
+      expect(engine.capturePng()).toBe('data:image/png;base64,')
+
+      const defaultShader = opaqueMaterial.onBeforeCompile
+      opaqueMaterial.onBeforeCompile = () => {}
+      renderer.render.mockImplementationOnce(() => { expect(solid.layers.mask).toBe(1) })
+      frame(16)
+      expect(batch.visible).toBe(false)
+      opaqueMaterial.onBeforeCompile = defaultShader
+      const position = solid.geometry.getAttribute('position')
+      position.needsUpdate = true
+      renderer.render.mockImplementationOnce(() => { expect(solid.layers.mask).toBe(1) })
+      frame(32)
+      expect(batch.visible).toBe(false)
+
+      engine.setSurfaceTextureMode('pure-3d')
+      expect(group.parent).toBeNull()
+      expect(dispose).toHaveBeenCalledOnce()
+      const updated = scene.getObjectByName('wall-render-batches')!
+      const replacement = updated.children[0] as THREE.Mesh
+      const release = vi.spyOn(replacement.geometry, 'dispose')
+      const newSolid = meshNamed(root, 'wall-solid')
+      const material = newSolid.material
+      const variant = new THREE.MeshStandardMaterial({ color: 'red' })
+      const unregister = engine.registerLayer(() => ({
+        sync() { newSolid.material = variant },
+        dispose() { newSolid.material = material; variant.dispose() },
+      }))
+      renderer.render.mockImplementationOnce(() => {
+        expect(newSolid.layers.mask).toBe(1)
+        expect(replacement.visible).toBe(false)
+      })
+      frame(48)
+      unregister()
+      renderer.render.mockImplementationOnce(() => {
+        expect(newSolid.layers.mask).toBe(0)
+        expect(replacement.visible).toBe(true)
+      })
+      frame(64)
+
+      engine.loadView({ ...view, audience: 'player' }, pack)
+      expect(updated.parent).toBeNull()
+      expect(release).toHaveBeenCalledOnce()
+      const player = scene.getObjectByName('wall-render-batches')!
+      const playerRelease = vi.spyOn((player.children[0] as THREE.Mesh).geometry, 'dispose')
+      expect(engine.getExportSceneRoot()!.getObjectByName('wall-render-batches')).toBeUndefined()
+      engine.dispose()
+      expect(player.parent).toBeNull()
+      expect(playerRelease).toHaveBeenCalledOnce()
+    } finally { engine.dispose() }
+  })
+})
+
+describe('large 3D maps', () => {
+  const boundsMm = { x: 0, y: 0, width: 190_000, height: 84_000 }
+  const props = Array.from({ length: 144 }, (_, i) => ({
+    ...testProp, id: 'box-' + i, positionMm: { x: (1 + i % 12) * 1000, y: (1 + Math.floor(i / 12)) * 1000 },
+    glow: undefined, rotationDeg: 0, elevationMm: 0,
+  }))
+
+  it('skips preloading on small views and falls back when a large map has a stalled model server', async () => {
+    vi.useFakeTimers()
+    const { engine } = createTestEngine()
+    const pack = mockPack({ canUseCachedModel: () => true })
+    const fetch = vi.fn(() => new Promise<Response>(() => {}))
+    vi.stubGlobal('document', {})
+    vi.stubGlobal('fetch', fetch)
+    try {
+      await engine.prepareViewModels(fixtureView({ props: [props[0]] }), pack)
+      expect(fetch).not.toHaveBeenCalled()
+      const view = fixtureView({ props, boundsMm })
+      const ready = engine.prepareViewModels(view, pack)
+      await vi.advanceTimersByTimeAsync(800)
+      await ready
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(engine.getRenderMetrics().propCount).toBe(0)
+      engine.loadView(view, pack)
+      expect(engine.getRenderMetrics().propCount).toBe(props.length)
+    } finally {
+      engine.dispose()
+      clearBuiltinHeroModelCache()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps distant ground visible and restores the authored fog and depth range close up', () => {
+    const { engine, renderer, frame } = createTestEngine()
+    try {
+      engine.loadView(fixtureView({ boundsMm }), mockPack())
+      const [scene, camera] = renderer.render.mock.calls.at(-1)!
+      if (!(camera instanceof THREE.PerspectiveCamera)) throw new Error('Expected the orbit camera')
+      const distance = camera.position.distanceTo(new THREE.Vector3(95, 0, 42))
+      const fog = scene.fog as THREE.Fog
+      expect(distance).toBeGreaterThan(lighting.fogFarM)
+      expect(fog.far).toBeGreaterThan(distance + 105)
+      expect(camera.near).toBeGreaterThan(1)
+      expect(camera.near).toBeLessThan(camera.position.y)
+      engine.setCameraPreset('street')
+      frame(16)
+      expect(camera.near).toBeCloseTo(0.05)
+      expect(fog.near).toBeCloseTo(lighting.fogNearM)
+      expect(fog.far).toBeCloseTo(lighting.fogFarM)
+    } finally { engine.dispose() }
+  })
+
+  it.each(['balanced', 'high'] as const)('reuses a compact %s draw list, follows edits and restores originals on capture, errors and layer changes', quality => {
+    const { engine, renderer, frame } = createTestEngine({ quality })
+    const geometry = new THREE.BoxGeometry(0.65, 1, 0.65)
+    const material = new THREE.MeshStandardMaterial()
+    const pack = mockPack({ buildProp: () => ({ object: new THREE.Mesh(geometry, material) }) })
+    try {
+      engine.loadView(fixtureView({ props, boundsMm }), pack)
+      const root = engine.getExportSceneRoot()!
+      const originals = root.children
+      const scene = root.parent!
+      const batches = scene.getObjectByName('static-prop-batches')!
+      const batch = batches.children[0] as THREE.InstancedMesh
+      expect(batch.count).toBe(props.length)
+      const first = root.getObjectByName('prop')!
+      const matrix = new THREE.Matrix4()
+      const update = vi.spyOn(first, 'updateMatrixWorld')
+      renderer.render.mockImplementationOnce(() => {
+        expect(root.getObjectByName('prop')).toBeUndefined()
+        throw new Error('interrupted')
+      })
+      expect(() => frame(15)).toThrow('interrupted')
+      expect(root.children).toBe(originals)
+      expect(update).not.toHaveBeenCalled()
+      first.position.x = 21
+      engine.nudgePropTransform(props[0].id, { rotationDeg: 45, elevationMm: 200 })
+      frame(31)
+      expect(batches.children[0]).toBe(batch)
+      batch.getMatrixAt(0, matrix)
+      expect(matrix.elements).toEqual(first.children[0].matrixWorld.elements.map(Math.fround))
+      expect(matrix.elements[12]).toBe(21)
+      expect(matrix.elements[13]).toBeCloseTo(0.2)
+      renderer.render.mockImplementationOnce(() => {
+        expect(root.children).toBe(originals)
+        expect(root.getObjectsByProperty('name', 'prop')).toHaveLength(props.length)
+        expect(batches.visible).toBe(false)
+      })
+      engine.capturePng()
+      expect(batches.visible).toBe(true)
+      const retired = vi.spyOn(batch, 'dispose')
+      const unregister = engine.registerLayer(() => ({
+        sync() {}, update() { first.children[0].position.y++ }, dispose() {},
+      }))
+      frame(47)
+      expect(retired).toHaveBeenCalledTimes(1)
+      frame(63)
+      const dynamic = batches.children[0] as THREE.InstancedMesh
+      dynamic.getMatrixAt(0, matrix)
+      expect(matrix.elements[13]).toBeCloseTo(2.2)
+      unregister()
+      frame(79)
+      const recompiled = batches.children[0] as THREE.InstancedMesh
+      expect(recompiled.count).toBe(props.length)
+      first.clear().add(new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ transparent: true })))
+      frame(95)
+      expect((batches.children[0] as THREE.InstancedMesh).count).toBe(props.length - 1)
+      expect(first.children[0].layers.mask).toBe(1)
+      engine.loadView(fixtureView({ audience: 'player' }), mockPack())
+      expect(batches.parent).toBeNull()
+      expect(engine.getExportSceneRoot()!.parent!.getObjectByName('static-prop-batches')!.children).toHaveLength(0)
+    } finally { engine.dispose() }
+  })
+
+  it('keeps animated, transparent and moved baked shapes out of the static draw list', () => {
+    const { engine, frame, renderer } = createTestEngine()
+    const shadow = new THREE.MeshBasicMaterial({ transparent: true, polygonOffset: true, depthWrite: false, vertexColors: true })
+    const stamp = new THREE.PlaneGeometry(1, 1)
+    const glass = new THREE.MeshStandardMaterial({ transparent: true, opacity: 0.8 })
+    const pack = mockPack({ buildProp: (_three, prop) => {
+      const decal = new THREE.Mesh(stamp, shadow)
+      decal.userData.groundDecal = true
+      if (prop.id === props[0].id) {
+        const flame = new THREE.Mesh(stamp, glass)
+        flame.name = 'flame'
+        return { object: new THREE.Group().add(decal, flame), animators: [() => { flame.position.y++ }] }
+      }
+      const geometry = new THREE.BoxGeometry()
+      geometry.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(geometry.attributes.position.count * 3), 3))
+      const rock = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ vertexColors: true }))
+      rock.name = 'stone'
+      return { object: new THREE.Group().add(decal, rock) }
+    } })
+    try {
+      engine.loadView(fixtureView({ props }), pack)
+      const root = engine.getExportSceneRoot()!
+      const proxies = root.parent!.getObjectByName('static-prop-batches')!
+      const decal = proxies.children.find(child => child instanceof THREE.InstancedMesh) as THREE.InstancedMesh
+      expect(decal.count).toBe(props.length)
+      expect(decal.material).toBe(shadow)
+      const baked = proxies.children.find(child => !(child instanceof THREE.InstancedMesh)) as THREE.Mesh
+      const freed = vi.spyOn(baked.geometry, 'dispose')
+      renderer.render.mockImplementationOnce(() => {
+        expect(root.getObjectByName('stone')).toBeUndefined()
+        expect(root.getObjectByName('flame')!.position.y).toBe(1)
+      })
+      frame(16)
+      engine.nudgePropTransform(props[1].id, { elevationMm: 750 })
+      renderer.render.mockImplementationOnce(() => {
+        expect(root.getObjectsByProperty('name', 'stone')).toHaveLength(1)
+        expect(root.getObjectByName('stone')!.matrixWorld.elements[13]).toBeCloseTo(0.75)
+      })
+      frame(32)
+      expect(freed).toHaveBeenCalledOnce()
+      expect(root.getObjectsByProperty('name', 'prop')).toHaveLength(props.length)
+      expect(root.getObjectByName('flame')!.position.y).toBe(2)
+    } finally { engine.dispose() }
+  })
+})
+
 describe('SceneweaveThreeEngine static prop batches', () => {
+  it('uses opt-in silhouettes only in the distant interactive view, preserving detailed picking and captures', () => {
+    const { engine, frame, renderer, canvas } = createTestEngine()
+    Object.assign(canvas, { height: 720, width: 960 })
+    const geometry = new THREE.BoxGeometry(.6, 1.2, .6)
+    const material = new THREE.MeshStandardMaterial({ color: '#558366' })
+    const simplified = new THREE.ConeGeometry(.5, 1, 4).translate(0, .5, 0)
+    const colors = new Float32Array(simplified.getAttribute('position').count * 3).fill(.6)
+    simplified.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+    const freed = vi.fn()
+    simplified.addEventListener('dispose', freed)
+    const build = vi.fn(() => new THREE.Mesh(simplified, new THREE.MeshStandardMaterial({ vertexColors: true })))
+    const pack = mockPack({
+      buildProp: (_, prop) => ({
+        object: new THREE.Mesh(geometry, material), castShadow: true, receiveShadow: true,
+        lights: prop.id === 'model-0' ? [{ x: 0, y: 1, z: 0, color: '#ffddbb', distance: 1, intensity: 1 }] : undefined,
+      }),
+      overviewModels: { key: () => 'one', build },
+    })
+    const boundsMm = { x: 0, y: 0, width: 650000, height: 650000 }
+    const props = Array.from({ length: 256 }, (_, i): PropV2 => ({
+      ...testProp, id: 'model-' + i, category: 'pine-tree', volumeKind: 'tree', layer: 'canopy',
+      positionMm: { x: 280000 + (i % 16) * 5000, y: 280000 + Math.floor(i / 16) * 5000 },
+      elevationMm: 0, modelSeed: 1, glow: undefined,
+    }))
+    const view = fixtureView({ boundsMm, floor: { ...fixtureView().floor, boundsMm }, props })
+    let distant = 0, detailed = 0
+    renderer.render.mockImplementation(scene => {
+      distant = detailed = 0
+      scene.traverseVisible(node => {
+        if (!(node instanceof THREE.Mesh) || node.layers.mask !== 1) return
+        const count = node instanceof THREE.InstancedMesh ? node.count : 1
+        if (node.geometry === simplified) distant += count
+        if (node.geometry === geometry) detailed += count
+      })
+    })
+    try {
+      engine.loadView(view, pack)
+      frame(16)
+      // A pack-supplied light keeps its original prop in the draw, even with no glow field.
+      expect([distant, detailed]).toEqual([props.length - 1, 1])
+      const root = engine.getExportSceneRoot()!
+      expect(root.getObjectsByProperty('name', 'prop')).toHaveLength(props.length)
+      engine.capturePng()
+      expect([distant, detailed]).toEqual([0, props.length])
+      engine.setCameraPreset('street')
+      frame(32)
+      expect([distant, detailed]).toEqual([0, props.length])
+      engine.setCameraPreset('tactical')
+      frame(48)
+      expect([distant, detailed]).toEqual([props.length - 1, 1])
+      const unregister = engine.registerLayer(() => ({ sync() {}, dispose() {} }))
+      frame(64)
+      expect([distant, detailed]).toEqual([0, props.length])
+      unregister()
+      frame(80)
+      expect([distant, detailed]).toEqual([props.length - 1, 1])
+      expect(build).toHaveBeenCalledTimes(1)
+      engine.nudgePropTransform(props[1].id, { elevationMm: 220 })
+      frame(96)
+      expect([distant, detailed]).toEqual([0, props.length])
+    } finally { engine.dispose() }
+    expect(freed).toHaveBeenCalledTimes(1)
+  })
+
   it('batches matching draw resources while preserving selection, live transforms and the export hierarchy', () => {
     const onSelect = vi.fn()
     const { engine, renderer, canvas, frame } = createTestEngine({ onSelect })
@@ -1459,6 +2678,43 @@ describe('SceneweaveThreeEngine stacked floors', () => {
 })
 
 describe('buildPropNode', () => {
+  it.each(['gm', 'player'] as const)('fits imported token models and preserves workshop model anchors in the %s view', async audience => {
+    vi.stubGlobal('ProgressEvent', Event)
+    const rawModel = { ...glbAsset, dataUrl: `data:${glbAsset.mimeType};base64,${triangleGlb().toString('base64')}` }
+    const doc = createBlankWorld()
+    const floorId = doc.floors[0].id
+    const footprint = { mode: 'cells', columns: 1, rows: 1 } as const
+    const sizeMm = { width: 1000, height: 1500, depth: 1500 }
+    const imported: PropV2 = {
+      ...testProp, floorId, sizeMm, positionMm: { x: 0, y: 0 }, rotationDeg: 0, elevationMm: 0, glow: null,
+      modelAssetId: rawModel.id, token: { footprint },
+    }
+    const workshop: PropV2 = {
+      ...imported, id: 'workshop', textureAssetId: 'preview', token: { footprint, appearance: {
+        poseId: 'standing', poses: [{ id: 'standing', name: 'Standing', modelAssetId: rawModel.id, textureAssetId: 'preview', sizeMm }],
+      } },
+    }
+    doc.props = [imported, workshop]
+    doc.assets = { [rawModel.id]: rawModel, preview: { id: 'preview', mimeType: 'image/png' } }
+    const view = filterWorldForAudience(doc, audience)
+    const tracker = new ResourceTracker()
+    try {
+      const pack = mockPack()
+      const [staticNode, workshopNode] = view.props.map(prop => buildPropNode(prop, view, pack, tracker, 'balanced'))
+      for (const node of [staticNode, workshopNode]) {
+        await vi.waitFor(() => expect(node.getObjectByName('loaded-triangle')).toBeInstanceOf(THREE.Mesh))
+      }
+      const fitted = new THREE.Box3().setFromObject(staticNode)
+      expect(fitted.min.toArray()).toEqual([-0.5, 0, -0.75])
+      expect(fitted.max.toArray()).toEqual([0.5, 1.5, 0.75])
+      const authored = new THREE.Box3().setFromObject(workshopNode)
+      expect(authored.min.toArray()).toEqual([2, 3, 4])
+      expect(authored.max.toArray()).toEqual([6, 9, 10])
+    } finally {
+      tracker.disposeAll()
+    }
+  })
+
   it.each(['data URL', 'object URL'])('replaces and releases the placeholder after loading a real GLB from a %s', async source => {
     vi.stubGlobal('ProgressEvent', Event)
     const glb = triangleGlb()

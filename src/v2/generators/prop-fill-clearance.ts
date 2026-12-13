@@ -1,0 +1,129 @@
+import {
+  getTacticalGrid, getTokenFootprintMm, measurePathDeckMm, propRotationAxes, transformPropSightlinesToWorldMm,
+  wallLengthMm, type PathV2, type PointMm, type PropV2, type RoomV2, type WorldDocumentV2,
+} from '@sceneweave/core'
+import { roadEdgeWidthMm } from '@sceneweave/terrain'
+import { FLAT_ROOF_COPING_MM, streetFootprint, streetFootprintsOverlap } from './street-obstacles.js'
+
+type Footprint = ReturnType<typeof streetFootprint>
+type Bounds = Footprint['bounds']
+
+interface Blocker {
+  shape: Footprint
+  paddingMm: number
+  styles?: string | readonly string[]
+}
+
+/** Index short edges and props locally, retaining only the large bounds in a fallback list. */
+export class FillClearance {
+  private readonly all: Blocker[] = []
+  private readonly spanning: Blocker[] = []
+  private readonly cells = new Map<string, Blocker[]>()
+
+  constructor(private readonly cellMm: number) {}
+
+  add(shape: Footprint, paddingMm = 0, styles?: Blocker['styles']) {
+    const blocker: Blocker = { shape, paddingMm, styles }
+    this.all.push(blocker)
+    if (this.visitCells(shape.bounds, paddingMm, key => {
+      const cell = this.cells.get(key)
+      if (cell) cell.push(blocker)
+      else this.cells.set(key, [blocker])
+    }) === undefined) this.spanning.push(blocker)
+  }
+
+  blocks(shape: Footprint, gapMm: number, style?: string): boolean {
+    const matches = (row: Blocker) => (style === undefined || (typeof row.styles === 'string' ? style === row.styles : row.styles?.includes(style)))
+      && streetFootprintsOverlap(shape, row.shape, row.paddingMm + gapMm)
+    if (this.spanning.some(matches)) return true
+    const found = this.visitCells(shape.bounds, gapMm, key => this.cells.get(key)?.some(matches))
+    return found ?? this.all.some(matches)
+  }
+
+  private visitCells(bounds: Bounds, margin: number, visit: (key: string) => boolean | void): boolean | undefined {
+    const { minX, minY, maxX, maxY } = bounds
+    const x0 = Math.floor((minX - margin) / this.cellMm), x1 = Math.floor((maxX + margin) / this.cellMm)
+    const y0 = Math.floor((minY - margin) / this.cellMm), y1 = Math.floor((maxY + margin) / this.cellMm)
+    if (![x0, x1, y0, y1].every(Number.isSafeInteger) || (x1 - x0 + 1) * (y1 - y0 + 1) > 64) return
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) if (visit(`${x}/${y}`)) return true
+    return false
+  }
+}
+
+export function roadHalfWidthMm(path: PathV2): number {
+  return path.widthMm / 2 + roadEdgeWidthMm + 31
+}
+
+export function propFootprint(point: PointMm, widthMm: number, depthMm: number, heading: number): Footprint {
+  const { cos, sin } = propRotationAxes(heading)
+  return streetFootprint([[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, y]) => ({
+    x: point.x + (x * widthMm * cos - y * depthMm * sin) / 2,
+    y: point.y + (x * widthMm * sin + y * depthMm * cos) / 2,
+  })))
+}
+
+const DOOR_SWING_MM = 700
+const WATER_EDGE_MM = 150
+const MAX_OBSTACLE_VERTICES = 300_000
+
+export function collectFillBlockers(
+  doc: WorldDocumentV2, floorId: string, cellMm: number, room?: RoomV2, chosenRoad?: PathV2, setbackMm = 0,
+) {
+  const obstacles = new FillClearance(cellMm)
+  let vertices = 0
+  function add(points: PointMm[], paddingMm = 0) {
+    vertices += points.length
+    if (vertices <= MAX_OBSTACLE_VERTICES && points.length >= 2) obstacles.add(streetFootprint(points), paddingMm)
+  }
+
+  const roofByBuilding = new Map(doc.buildings.filter(building => building.floorId === floorId).map(building => [building.id, building.roof]))
+  for (const other of doc.rooms) {
+    if (other.floorId !== floorId || other === room) continue
+    const roof = other.frontage?.roof ?? (other.buildingId ? roofByBuilding.get(other.buildingId) : undefined)
+    const eaves = roof && roof.style !== 'none' && !room
+      ? 2 * roof.overhangMm + (roof.style === 'flat' ? Math.SQRT2 * FLAT_ROOF_COPING_MM : 0) : 0
+    add(other.polygonMm, eaves)
+  }
+  for (const mask of doc.privacyMasks) if (mask.floorId === floorId) add(mask.polygonMm)
+  for (const area of doc.terrainAreas) {
+    if (area.floorId === floorId && area.kind === 'water') add(area.polygonMm, WATER_EDGE_MM)
+  }
+  for (const path of doc.paths) {
+    if (path.floorId !== floorId) continue
+    if (vertices + path.centerlineMm.length * 4 > MAX_OBSTACLE_VERTICES) return
+    if (path.kind !== 'road' || path.centerlineMm.length > 2) {
+      const corners = measurePathDeckMm(path)?.corners ?? []
+      for (let i = 1; i < corners.length; i++) {
+        const a = corners[i - 1], b = corners[i]
+        add([a.left, b.left, b.right, a.right], path === chosenRoad ? setbackMm + roadEdgeWidthMm : 100)
+      }
+    }
+    if (path.kind === 'road' || path.kind === 'bridge') {
+      for (let i = 1; i < path.centerlineMm.length; i++) {
+        add([path.centerlineMm[i - 1], path.centerlineMm[i]], roadHalfWidthMm(path) + (path === chosenRoad ? setbackMm : 100))
+      }
+    }
+  }
+  for (const wall of doc.walls) {
+    if (wall.floorId !== floorId) continue
+    const { startMm: a, endMm: b, thicknessMm } = wall
+    add([a, b], thicknessMm / 2 + 25)
+    const length = wallLengthMm(wall)
+    if (!length) continue
+    for (const opening of wall.openings) {
+      if (opening.kind !== 'door') continue
+      const along = (offset: number) => ({ x: a.x + (b.x - a.x) * offset / length, y: a.y + (b.y - a.y) * offset / length })
+      add([along(opening.centerOffsetMm - opening.widthMm / 2), along(opening.centerOffsetMm + opening.widthMm / 2)], DOOR_SWING_MM)
+    }
+  }
+  const grid = getTacticalGrid(doc)
+  for (const prop of doc.props) {
+    if (prop.floorId !== floorId) continue
+    const { width, depth } = prop.token ? getTokenFootprintMm(prop.token, grid) : prop.sizeMm
+    const scale = prop.token ? 1 : prop.scale ?? 1
+    add(propFootprint(prop.positionMm, width * scale, depth * scale, prop.rotationDeg).points)
+    for (const segment of transformPropSightlinesToWorldMm(prop)) add(segment)
+  }
+  return vertices <= MAX_OBSTACLE_VERTICES ? obstacles : undefined
+}
+

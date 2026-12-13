@@ -3,5 +3,8 @@ export * from './prop-adapter.js'
 export * from './architecture.js'
 export * from './terrain.js'
 export * from './resource-tracker.js'
+export type { PropPlacement3D, PropPlacementMode3D, PropPlacementOptions3D } from './placement.js'
+export type { PlacementPreview3D } from './placement-preview.js'
 export type { MiniatureCallbacks, MiniatureGesture, MiniatureMode, MiniatureViewport } from './miniature-viewport.js'
 export const loadMiniatureRenderer = () => import('./miniature-viewport.js')
+export const loadMapTokenBaker = () => import('./map-token-bake.js')

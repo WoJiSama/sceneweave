@@ -1,5 +1,7 @@
 export * from './asset-library.js'
+export { verifyEmbeddedGlb } from './archive-io.js'
 export * from './project-archive.js'
+export * from './map-archive.js'
 export * from './project-db.js'
 export * from './template-library.js'
 export * from './miniature-library.js'

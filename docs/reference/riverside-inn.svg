@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="712" height="482" viewBox="0 0 712 482" role="img" aria-labelledby="title description"
+     font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" text-anchor="middle">
+  <title id="title">河畔旅店 · 一层</title>
+  <desc id="description">主持人制图示意。每格一米，旅店宽十二米、深八米。南门通向大厅，东侧为账房和仅主持人可见的库房。虚线标出暗门。</desc>
+  <defs>
+    <pattern id="boards" width="96" height="28" patternUnits="userSpaceOnUse">
+      <rect width="96" height="28" fill="#f1e7cf"/>
+      <path d="M0 0H96M0 14H96M30 0V14M76 14V28" fill="none" stroke="#c9ac78" opacity=".45"/>
+    </pattern>
+    <pattern id="grid" width="48" height="48" x="68" y="48" patternUnits="userSpaceOnUse">
+      <path d="M0 48V0H48" stroke="#65877c" opacity=".65" fill="none" stroke-width="1.6"/>
+    </pattern>
+    <g id="table">
+      <g fill="#b98956" stroke="#795535" stroke-width="2.4">
+        <rect x="-28" y="-41" width="56" height="12" rx="4"/>
+        <rect x="-28" y="29" width="56" height="12" rx="4"/>
+        <rect x="-43" y="-21" width="86" height="42" rx="5"/>
+      </g>
+      <path d="M-41 -8H41M-41 8H41" stroke="#8c633d"/>
+      <circle cx="-18" r="9" fill="#f8e7bd" stroke="#987243" stroke-width="2"/>
+      <circle cx="20" cy="4" r="5" fill="#f9e5ac" stroke="#835b2e" stroke-width="2"/>
+    </g>
+    <g id="barrel">
+      <circle r="19" fill="#c9a570" stroke="#82613d" stroke-width="3"/>
+      <circle r="14" fill="none" stroke="#977448" stroke-width="2"/>
+      <path d="M-6 -13v26M4 -13v26" stroke="#967044" stroke-width="2"/>
+    </g>
+    <g id="window">
+      <rect x="-34" y="-5" width="68" height="10" fill="#afd1cf" stroke="#334940" stroke-width="2"/>
+      <path d="M-34 0H34M0 -5V5" stroke="#334940" stroke-width="2"/>
+    </g>
+  </defs>
+  <rect width="712" height="482" fill="#f9f7ee" rx="12"/>
+  <g fill="#36584f" font-size="17">
+    <path fill="none" stroke="#768e7f" stroke-width="1.5"
+          d="M68 30V19M68 25H318 M394 25H644M644 19V30M49 48H37M43 48V208M43 272V432M37 432H49"/>
+    <text x="356" y="30">12 m</text>
+    <text x="42" y="246">8 m</text>
+    <text x="265" y="466">入口</text>
+    <text x="575" y="466" font-size="15">一格 1 米</text>
+  </g>
+  <rect x="68" y="48" width="576" height="384" fill="url(#boards)"/>
+  <rect x="452" y="240" width="192" height="192" fill="#e6d4c6"/>
+  <rect x="68" y="48" width="576" height="384" fill="url(#grid)"/>
+  <g fill="#bb8852" stroke="#765033" stroke-width="3">
+    <path d="M110 86h223v40H150v62h-40Z"/>
+    <path d="M499 78h103v47H499z"/>
+  </g>
+  <g stroke="#94704a" stroke-width="2" fill="#edd9aa">
+    <circle cx="186" cy="147" r="10"/><circle cx="226" cy="147" r="10"/>
+    <circle cx="266" cy="147" r="10"/><circle cx="306" cy="147" r="10"/>
+  </g>
+  <use xlink:href="#table" x="158" y="273"/>
+  <use xlink:href="#table" x="343" y="273"/>
+  <use xlink:href="#barrel" x="392" y="99"/>
+  <use xlink:href="#barrel" x="406" y="138"/>
+  <use xlink:href="#barrel" x="381" y="173"/>
+  <use xlink:href="#barrel" x="493" y="388"/>
+  <use xlink:href="#barrel" x="535" y="388"/>
+  <use xlink:href="#barrel" x="577" y="388"/>
+  <path fill="none" stroke="#334940" stroke-width="10" stroke-linecap="square"
+        d="M224 432H68V48H644V432H306M452 48V127M452 194V292M452 361V432M452 240H644"/>
+  <use xlink:href="#window" x="68" y="144" transform="rotate(90 68 144)"/>
+  <use xlink:href="#window" x="548" y="48"/>
+  <use xlink:href="#window" x="164" y="432"/>
+  <g fill="none" stroke="#80593b" stroke-width="3">
+    <path d="M452 132H510M229 432V360"/>
+    <path d="M510 132a58 58 0 0 1-58 58M229 360a72 72 0 0 1 72 72" stroke-dasharray="4 4" stroke-width="1.8"/>
+  </g>
+  <g fill="#243f38" font-weight="bold" font-size="20" stroke="#f5efdb" stroke-width="6" paint-order="stroke">
+    <text x="258" y="211">大厅</text>
+    <text x="555" y="206">账房</text>
+    <text x="548" y="286" stroke="#e6d4c6">库房</text>
+  </g>
+  <path d="M452 298V355" fill="none" stroke="#9a482a" stroke-width="8" stroke-dasharray="8 4"/>
+  <text x="419" y="351" font-size="16" fill="#83391d">暗门</text>
+  <rect x="497" y="302" width="102" height="31" rx="6" fill="#873e23"/>
+  <text x="548" y="323" fill="#fffaf3" font-size="15">仅主持人</text>
+</svg>

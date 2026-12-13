@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
-import { filterWorldForAudience, WorldStore } from '@sceneweave/core'
+import { filterWorldForAudience, hexCellCornersMm, isSimplePolygonMm, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
+  strokeFootprintMm, WorldStore } from '@sceneweave/core'
 import type { OpeningV2, PathV2, PointMm, PropV2, TerrainHeightfieldV2, WallV2, WorldDocumentV2 } from '@sceneweave/core'
 import { applyTerrainBrush, createEmptyHeightfield, encodeHeightfieldRle, sampleHeightfieldMm } from '@sceneweave/terrain'
 import {
-  computePinchViewport, extractContourSegmentsMm, findClosestWallSnap, hitTestRectWorldView2D, hitTestWorldView2D, renderWorldView2D,
+  computePinchViewport, computeSelectionHandles2D, createTextureCache2D, hitTestHandle2D, extractContourSegmentsMm, findClosestWallSnap, hitTestRectWorldView2D, hitTestWorldView2D, renderWorldView2D,
   renderWorldView2DToCanvas, SceneweaveCanvas2DEditor, screenToWorldMm, snapPointMm, worldMmToScreen,
 } from './index.js'
-import type { CanvasOverlayDrawContextV2, Editor2DCallbacks, TerrainSculptConfig, TextureCache2D, Tool2D, Viewport2D } from './index.js'
+import type { Canvas2DEditorOptions, CanvasOverlayDrawContextV2, Editor2DCallbacks, TerrainSculptConfig, TextureCache2D, Tool2D, Viewport2D } from './index.js'
+import { pointBounds, spatialQuery } from './spatial-index2d.js'
 
 const floorId = 'ground'
 const rectangle = (x0: number, y0: number, x1: number, y1: number): PointMm[] =>
@@ -118,6 +120,20 @@ describe('Canvas2D hit testing', () => {
     const view = filterWorldForAudience(doc, 'gm')
     expect(hitTestWorldView2D(view, { x: 1800, y: 2390 }, 0)).toEqual({ kind: 'prop', id: 'table' })
     expect(hitTestWorldView2D(view, { x: 2240, y: 1700 }, 0)).toEqual({ kind: 'room', id: 'hall' })
+  })
+
+  it('picks overlapping water in the same surface order used for painting', () => {
+    const doc = world()
+    const polygonMm = rectangle(800, 4200, 3600, 5100)
+    const base = { floorId, polygonMm, elevationMm: -300, visibility: 'public' } as const
+    const river = { ...base, id: 'creek', priority: 1, kind: 'water', material: 'water-stream' } as const
+    doc.terrainAreas.push({ ...base, id: 'bank', priority: 99, kind: 'ground', material: 'ground-rock' },
+      { ...river, id: 'higher-private', visibility: 'gm', priority: 2 },
+      { ...river, id: 'first-visible', fluid: { liquid: 'coolant', mode: 'canal', bank: 'metal', surfaceElevationMm: -80 } },
+      { ...river, id: 'same-elevation', fluid: { liquid: 'lava', mode: 'still', bank: 'rock', surfaceElevationMm: -80 } }, river)
+    const point = { x: 1800, y: 4600 }
+    expect(hitTestWorldView2D(filterWorldForAudience(doc, 'gm'), point, 0)).toEqual({ kind: 'terrainArea', id: 'higher-private' })
+    expect(hitTestWorldView2D(filterWorldForAudience(doc, 'player'), point, 0)).toEqual({ kind: 'terrainArea', id: 'first-visible' })
   })
 
   it('only picks players’ filtered rooms, openings and props', () => {
@@ -270,40 +286,392 @@ function recordingContext() {
   return { ctx: context as unknown as CanvasRenderingContext2D, strokes, fills, labels }
 }
 
-function testEditor(callbacks: Editor2DCallbacks, devicePixelRatio?: number) {
-  const { ctx, fills, strokes } = recordingContext()
+function testEditor(options: Canvas2DEditorOptions, devicePixelRatio?: number, size = { width: 900, height: 650 }) {
+  const { ctx, fills, strokes, labels } = recordingContext()
   const host = devicePixelRatio === undefined ? null : Object.assign(new EventTarget(), { devicePixelRatio })
-  const rect = { left: 32, top: 48, width: 900, height: 650 }
+  const ownerDocument: { defaultView: typeof host; activeElement?: EventTarget } = { defaultView: host }
+  const rect = { left: 32, top: 48, ...size }
   const capture = new Set<number>()
   const canvas = Object.assign(new EventTarget(), {
-    width: rect.width, height: rect.height, style: { touchAction: '', width: '', height: '' }, ownerDocument: { defaultView: host },
-    getContext: () => ctx, getBoundingClientRect: () => rect, focus: vi.fn(), hasAttribute: () => true,
+    width: rect.width, height: rect.height, style: { touchAction: '', width: '', height: '' }, ownerDocument,
+    getContext: () => ctx, getBoundingClientRect: () => rect,
+    focus: vi.fn(() => { ownerDocument.activeElement = canvas }), hasAttribute: () => true,
     setPointerCapture: (id: number) => capture.add(id), releasePointerCapture: (id: number) => capture.delete(id),
     hasPointerCapture: (id: number) => capture.has(id),
   })
   const doc = selectionWorld()
   const editor = new SceneweaveCanvas2DEditor(canvas as unknown as HTMLCanvasElement, {
-    ...callbacks, view: filterWorldForAudience(doc, 'gm'), renderOptions: { showGrid: false, transparentBackground: true },
+    ...options, view: filterWorldForAudience(doc, 'gm'), renderOptions: { showGrid: false, transparentBackground: true },
   })
-  function send(type: string, worldMm: PointMm, shiftKey = false, detail = 1) {
+  function send(type: string, worldMm: PointMm, shiftKey = false, detail = 1, altKey = false) {
     const px = worldMmToScreen(worldMm, editor.getViewport())
     const event = Object.assign(new Event(type, { cancelable: true }), {
-      clientX: rect.left + px.x, clientY: rect.top + px.y, button: type === 'contextmenu' ? 2 : 0, pointerId: 1, shiftKey, detail,
+      clientX: rect.left + px.x, clientY: rect.top + px.y, button: type === 'contextmenu' ? 2 : 0, pointerId: 1, shiftKey, altKey, detail,
     })
     canvas.dispatchEvent(event)
     return event
   }
-  function tap(worldMm: PointMm, shiftKey = false) {
-    send('pointerdown', worldMm, shiftKey)
-    send('pointerup', worldMm, shiftKey)
+  function tap(worldMm: PointMm, shiftKey = false, altKey = false) {
+    send('pointerdown', worldMm, shiftKey, 1, altKey)
+    send('pointerup', worldMm, shiftKey, 1, altKey)
   }
   function touch(type: string, pointerId: number, px: PointMm) {
     canvas.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), {
       pointerType: 'touch', pointerId, button: 0, clientX: rect.left + px.x, clientY: rect.top + px.y,
     }))
   }
-  return { editor, ctx, doc, host, fills, strokes, send, tap, touch, capture }
+  function wheel(deltaY: number, px: PointMm) {
+    canvas.dispatchEvent(Object.assign(new Event('wheel', { cancelable: true }), {
+      deltaMode: 0, deltaY, clientX: rect.left + px.x, clientY: rect.top + px.y,
+    }))
+  }
+  function click(point: PointMm, shiftKey = false, detail = 1) {
+    tap(point, shiftKey)
+    send('click', point, shiftKey, detail)
+  }
+  function key(key: string, phase = 'keydown') {
+    if (!host) throw new Error('Keyboard gestures require a window')
+    host.dispatchEvent(Object.assign(new Event(phase, { cancelable: true }), { key }))
+  }
+  function drag(from: PointMm, to: PointMm, shiftKey = false) {
+    send('pointerdown', from, shiftKey)
+    send('pointermove', to, shiftKey)
+    send('pointerup', to, shiftKey)
+  }
+  return { editor, ctx, doc, host, fills, strokes, labels, send, tap, click, key, drag, touch, wheel, capture }
 }
+
+describe('Canvas2D overview zoom', () => {
+  it.each([{ width: 1500, height: 980 }, { width: 320, height: 240 }])(
+    'fits a 200 m floor and leaves room to zoom out on a $width × $height canvas', size => {
+      const { editor, doc, touch, wheel } = testEditor({}, 1, size)
+      const bounds = { x: -50000, y: 8000, width: 200000, height: 200000 }
+      doc.floors[0].boundsMm = bounds
+      editor.setView(filterWorldForAudience(doc, 'gm'))
+      editor.fitToView()
+      const fit = editor.getViewport()
+      expect(fit.zoomPxPerM).toBeLessThan(8)
+      expect(worldMmToScreen(bounds, fit).y).toBeCloseTo(28)
+      expect(worldMmToScreen({ x: bounds.x + bounds.width, y: bounds.y + bounds.height }, fit).y).toBeCloseTo(size.height - 28)
+
+      const center = { x: size.width / 2, y: size.height / 2 }
+      wheel(1500, center)
+      expect(editor.getViewport().zoomPxPerM).toBeCloseTo(fit.zoomPxPerM / 2)
+      expect(worldMmToScreen({ x: bounds.x, y: bounds.y - 20000 }, editor.getViewport()).y).toBeGreaterThan(28)
+
+      editor.fitToView()
+      touch('pointerdown', 1, { x: center.x - 50, y: center.y })
+      touch('pointerdown', 2, { x: center.x + 50, y: center.y })
+      touch('pointermove', 2, { x: center.x - 40, y: center.y })
+      const pinched = editor.getViewport()
+      expect(pinched.zoomPxPerM).toBeCloseTo(fit.zoomPxPerM / 2)
+      expect(worldMmToScreen(fit.centerMm, pinched).x).toBeCloseTo(center.x - 45)
+      touch('pointerup', 1, { x: center.x - 50, y: center.y })
+      touch('pointerup', 2, { x: center.x - 40, y: center.y })
+
+      doc.floors[0].boundsMm = { ...bounds, width: 210000 }
+      editor.setView(filterWorldForAudience(doc, 'gm'))
+      expect(editor.getViewport()).toEqual(pinched)
+      editor.dispose()
+    },
+  )
+
+  it('keeps the usual minimum zoom on a small map and compact canvas', () => {
+    const { editor, doc } = testEditor({}, 1, { width: 390, height: 280 })
+    doc.floors[0].boundsMm = { x: 0, y: 0, width: 18000, height: 14000 }
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.fitToView()
+    expect(editor.getViewport().zoomPxPerM).toBeCloseTo(16)
+    editor.zoomBy(0.001)
+    expect(editor.getViewport().zoomPxPerM).toBe(8)
+    editor.dispose()
+  })
+
+  it('keeps grid drawing proportional to canvas size when looking far out', () => {
+    const { editor, doc, strokes } = testEditor({}, 1, { width: 320, height: 240 })
+    doc.floors[0].boundsMm = { x: 0, y: 0, width: 100_000_000, height: 100_000_000 }
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.fitToView()
+    editor.setOptions({ showGrid: true, gridSizeMm: 250 })
+    strokes.length = 0
+    editor.zoomBy(0.001)
+    const gridLines = strokes.filter(stroke => stroke.color === '#171c1b').reduce((sum, stroke) => sum + stroke.path.length / 2, 0)
+    expect(gridLines).toBeGreaterThan(0)
+    expect(gridLines).toBeLessThan((320 + 240) / 5)
+    editor.dispose()
+  })
+})
+
+describe('Canvas2D tactical grid', () => {
+  it('follows hex centers only on request, respects Alt, and stops rounding on a gridless board', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, tap } = testEditor({ onCreate })
+    doc.grid = { kind: 'hex', sizeMm: 1000, unit: 'm', originMm: { x: 2000, y: 2200 } }
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    const point = { x: 2400, y: 1400 }
+    const check = (positionMm: PointMm) => expect(onCreate).toHaveBeenLastCalledWith({ tool: 'note', positionMm })
+    editor.setTool('note', { snapMode: 'grid', followGrid: true })
+    tap(point)
+    check({ x: 2500, y: 1334 })
+    tap(point, false, true)
+    check(point)
+    editor.setTool('note', { snapMode: 'grid', snapMm: 1000 })
+    tap(point)
+    check({ x: 2000, y: 1200 })
+    doc.grid.kind = 'none'
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setTool('note', { snapMode: 'grid', followGrid: true })
+    tap(point)
+    check(point)
+    editor.dispose()
+  })
+
+  it('centers odd and even token footprints on the correct squares', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, tap } = testEditor({ onCreate })
+    doc.grid = { kind: 'square', sizeMm: 1524, unit: 'ft', originMm: { x: 400, y: -250 } }
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    for (const columns of [1, 2]) {
+      editor.setTool('prop', { snapMode: 'grid', followGrid: true, prop: {
+        category: 'generic', sizeMm: { width: 200, height: 1000, depth: 250 },
+        token: { footprint: { mode: 'cells', columns, rows: 1 } },
+      } })
+      tap({ x: 1490, y: 600 })
+      expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({
+        tool: 'prop', positionMm: { x: columns === 1 ? 1162 : 1924, y: 512 },
+      }))
+    }
+    editor.dispose()
+  })
+
+  it('draws the map grid from its own origin and applies a custom editing step separately', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, strokes, tap } = testEditor({ onCreate })
+    const originMm = { x: 400, y: -250 }
+    doc.grid = { kind: 'square', sizeMm: 1524, originMm, unit: 'ft' }
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setTool('note', { snapMode: 'grid', snapMm: 250 })
+    strokes.length = 0
+    editor.setOptions({ showGrid: true })
+    const columns = strokes.filter(stroke => stroke.color === '#171c1b').flatMap(({ path }) => path.filter((point, i) =>
+      i % 2 === 0 && point[0] === path[i + 1][0]).map(([x]) => x))
+    expect(columns).toContain(originMm.x)
+    expect(columns).toContain(originMm.x + 1524)
+    expect(columns).not.toContain(originMm.x + 250)
+    tap({ x: 642, y: 1100 })
+    expect(onCreate).toHaveBeenLastCalledWith({ tool: 'note', positionMm: { x: 650, y: 1000 } })
+
+    editor.setTool('note', { snapMode: 'grid', snapMm: 1524 })
+    tap({ x: 1840, y: 1230 })
+    expect(onCreate).toHaveBeenLastCalledWith({ tool: 'note', positionMm: { x: 1924, y: 1274 } })
+    editor.dispose()
+  })
+
+  it('draws pointy-top hexes around the persisted origin and supports a gridless map', () => {
+    const { editor, strokes, doc } = testEditor({})
+    const centerMm = { x: 2300, y: 2100 }
+    doc.grid = { kind: 'hex', sizeMm: 1500, originMm: centerMm, unit: 'm' }
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setOptions({ showGrid: true })
+    const corners = hexCellCornersMm(centerMm, 1500).slice(0, 4).map(({ x, y }) => [x, y])
+    expect(strokes.find(stroke => stroke.color === '#171c1b')?.path).toEqual(expect.arrayContaining(corners))
+    const zoom = editor.getViewport().zoomPxPerM
+    editor.centerOn(centerMm)
+    expect(editor.getViewport()).toMatchObject({ centerMm, zoomPxPerM: zoom })
+    expect(worldMmToScreen(centerMm, editor.getViewport())).toEqual({ x: 450, y: 325 })
+
+    strokes.length = 0
+    doc.grid = { ...doc.grid, kind: 'none' }
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    expect(strokes.some(stroke => stroke.color === '#171c1b')).toBe(false)
+    editor.dispose()
+  })
+
+  it('uses the requested export bounds and grid while clipping source content to the original board', async () => {
+    const { ctx, strokes } = recordingContext()
+    const canvas = { width: 0, height: 0, getContext: () => ctx }
+    vi.stubGlobal('document', { createElement: () => canvas })
+    class ImageStub {
+      naturalWidth = 64
+      naturalHeight = 64
+      onload?: () => void
+      set src(_: string) { this.onload?.() }
+    }
+    vi.stubGlobal('Image', ImageStub)
+    const clipRect = vi.spyOn(ctx, 'rect')
+    const clip = vi.spyOn(ctx, 'clip')
+    const drawImage = vi.fn()
+    ctx.drawImage = drawImage
+    const doc = world()
+    doc.walls = []
+    doc.rooms = []
+    doc.props = []
+    const boundsMm = { x: -2000, y: -1500, width: 6000, height: 4500 }
+    doc.assets.reference = { id: 'reference', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AQID' }
+    doc.floors[0].underlay = { assetId: 'reference', boundsMm, opacity: 0.5 }
+    const view = filterWorldForAudience(doc, 'gm')
+    const grid = { kind: 'square', sizeMm: 1500, originMm: { x: 410, y: 300 }, unit: 'm' } as const
+    try {
+      const result = await renderWorldView2DToCanvas(view, { boundsMm, grid, pixelPerMeter: 100, transparentBackground: true })
+      expect([result.width, result.height]).toEqual([600, 450])
+      expect(clipRect).toHaveBeenCalledWith(-1000, -1000, 9000, 6500)
+      expect(drawImage).toHaveBeenCalledWith(expect.any(ImageStub), -2000, -1500, 6000, 4500)
+      expect(clip.mock.invocationCallOrder[0]).toBeLessThan(drawImage.mock.invocationCallOrder[0])
+      const lines = strokes.filter(stroke => stroke.color === '#171c1b').flatMap(stroke => stroke.path)
+      expect(lines).toContainEqual([1910, -1000])
+      expect(lines).toContainEqual([410, 3000])
+      const gridLines = strokes.filter(stroke => stroke.color === '#171c1b')
+      expect(gridLines.every(stroke => stroke.width > 10)).toBe(true)
+      expect(gridLines[1].alpha).toBeGreaterThan(gridLines[0].alpha)
+      expect(lines.every(([x, y]) => x >= -1000 && x <= 4000 && y >= -1000 && y <= 3000)).toBe(true)
+      expect(view.boundsMm).toEqual(doc.floors[0].boundsMm)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('Canvas2D viewport partitioning', () => {
+  it('reuses a large snapshot index and keeps original order, negative cells and spanning geometry', () => {
+    const boundsFor = vi.fn((p: { position: PointMm; radius: number }) => pointBounds(p.position, p.radius))
+    const query = spatialQuery(boundsFor)
+    const objects = Array.from({ length: 5000 }, (_, i) => ({ position: { x: (i + 1) * 9000, y: 400000 }, radius: 25 }))
+    objects[47] = { position: { x: -5100, y: -8100 }, radius: 800 }
+    objects[381] = { position: { x: 0, y: 0 }, radius: 100000 }
+    objects[3901] = { position: { x: -5990, y: -7800 }, radius: 30 }
+    const queryBounds = { x: -6000, y: -8000, width: 650, height: 300 }
+    expect(query(objects, queryBounds)).toEqual([objects[47], objects[381], objects[3901]])
+    expect(boundsFor).toHaveBeenCalledTimes(objects.length)
+    expect(query(objects, { x: -5400, y: -7950, width: 1, height: 1 })).toEqual([objects[47], objects[381]])
+    expect(boundsFor).toHaveBeenCalledTimes(objects.length)
+  })
+
+  it('retains rotated token footprints, nearby labels, lights, shadows and far-reaching sightlines', () => {
+    const doc = world()
+    doc.rooms = []
+    doc.walls = []
+    doc.floors[0].boundsMm = { x: -20000, y: -20000, width: 160000, height: 160000 }
+    doc.props = Array.from({ length: 256 }, (_, i) => prop(`prop-${i}`, { x: 30000 + i * 2000, y: 20000 }))
+    const frame = { centerMm: { x: 4500, y: 4000 }, widthPx: 400, heightPx: 400, zoomPxPerM: 100 }
+    const token = prop('token', { x: 7350, y: 4400 }, {
+      token: { footprint: { mode: 'cells', columns: 2, rows: 1 } }, rotationDeg: 45,
+      sizeMm: { width: 240, depth: 240, height: 400 }, scale: 1,
+    })
+    const glow = prop('offscreen glow', { x: 9300, y: 4000 }, { category: 'campfire', glow: { color: '#f33', radiusMm: 4800, intensity: 1 } })
+    const shadow = prop('offscreen shadow', { x: 7250, y: 4200 }, { elevationMm: 2300, rotationDeg: 0 })
+    const line = prop('remote sightline', { x: 11000, y: 3800 }, { rotationDeg: 0,
+      sightlineSegmentsMm: [[{ x: -6100, y: 0 }, { x: -4800, y: 0 }]] })
+    doc.props.push(token, glow, shadow, line)
+    doc.notes.push({ id: 'outside label', floorId, kind: 'label', text: 'A note wide enough to cross the edge of the crop',
+      positionMm: { x: 7000, y: 5000 }, visibility: 'public' })
+    doc.lights.push({ id: 'outside light', floorId, color: '#ff66bb', elevationMm: 0, radiusMm: 2100, intensity: 2,
+      positionMm: { x: 8200, y: 3600 }, visibility: 'public' })
+    const { ctx, labels, strokes } = recordingContext()
+    const outline = vi.spyOn(ctx, 'roundRect')
+    const radial = vi.spyOn(ctx, 'createRadialGradient')
+    const translate = vi.spyOn(ctx, 'translate')
+    const view = filterWorldForAudience(doc, 'gm')
+    renderWorldView2D(ctx, view, frame, { showGrid: false, transparentBackground: true, showSightlines: true, grid: {
+      kind: 'square', originMm: { x: 0, y: 0 }, sizeMm: 1500, unit: 'm',
+    } })
+    expect(outline).toHaveBeenCalledWith(-1500, -750, 3000, 1500, 30)
+    expect(radial).toHaveBeenCalledWith(9300, 4000, 0, 9300, 4000, 4800)
+    expect(radial).toHaveBeenCalledWith(8200, 3600, 0, 8200, 3600, 2100)
+    expect(translate.mock.calls.some(([x, y]) => x < 6850 && y < 4200 && y > 3500)).toBe(true)
+    expect(labels).toContain(doc.notes[0].text)
+    expect(strokes).toContainEqual(expect.objectContaining({ color: '#ffbc42', path: [[4900, 3800], [6200, 3800]] }))
+  })
+
+  it('reuses the static index when an edited prop moves across a viewport edge', () => {
+    const onMoveProp = vi.fn()
+    const { editor, doc, send, ctx } = testEditor({ onMoveProp })
+    const crate = prop('crate', { x: 6000, y: 1500 }, { rotationDeg: 0 })
+    doc.rooms = []
+    doc.walls = []
+    doc.props = [crate, ...Array.from({ length: 150 }, (_, i) => prop(`elsewhere-${i}`, { x: 30000 + i * 2200, y: 10000 }))]
+    doc.floors[0].boundsMm = { x: 0, y: 0, width: 400000, height: 400000 }
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.zoomBy(1000)
+    editor.centerOn({ x: 6500, y: 1500 })
+    editor.setTool('select', { snapMode: 'free' })
+    send('pointerdown', crate.positionMm)
+    const translate = vi.spyOn(ctx, 'translate')
+    const positionMm = { x: 7900, y: 1600 }
+    send('pointermove', positionMm)
+    expect(translate).toHaveBeenCalledWith(positionMm.x, positionMm.y)
+    expect(translate).not.toHaveBeenCalledWith(crate.positionMm.x, crate.positionMm.y)
+    expect(onMoveProp).not.toHaveBeenCalled()
+    send('pointerup', positionMm)
+    expect(onMoveProp).toHaveBeenCalledWith(crate.id, positionMm)
+    editor.dispose()
+  })
+
+  it('cancels pending image loads when the editing view is released', async () => {
+    const loads: ImageStub[] = []
+    class ImageStub {
+      onload: (() => Promise<void>) | null = null
+      onerror: (() => void) | null = null
+      naturalWidth = 8
+      naturalHeight = 8
+      removeAttribute = vi.fn()
+      set src(_: string) { loads.push(this) }
+    }
+    vi.stubGlobal('Image', ImageStub)
+    try {
+      const loaded = vi.fn()
+      const cache = createTextureCache2D(loaded)
+      const asset = { id: 'reference', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AQID' } as const
+      const pending = cache.preload([asset])
+      const staleOnLoad = loads[0].onload!
+      cache.clear()
+      await pending
+      await staleOnLoad()
+      expect(loaded).not.toHaveBeenCalled()
+      expect(loads[0].removeAttribute).toHaveBeenCalledWith('src')
+      expect(cache.get(asset)).toBeUndefined()
+      await loads[1].onload!()
+      expect(loaded).toHaveBeenCalledOnce()
+      expect(cache.get(asset)).toBe(loads[1])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('Canvas2D token footprint', () => {
+  it.each(['cells', 'physical'] as const)('renders and picks a %s footprint independently of the token art', mode => {
+    const doc = world()
+    doc.environment.artStyle2D = 'lineArt'
+    const texture = { id: 'token-art', mimeType: 'image/png' as const, dataUrl: 'data:image/png;base64,AQID' }
+    doc.assets[texture.id] = texture
+    doc.props = [prop('token', { x: 2400, y: 2100 }, {
+      sizeMm: { width: 400, depth: 320, height: 1200 }, textureAssetId: texture.id, scale: 1.25,
+      token: { footprint: mode === 'cells' ? { mode, columns: 1, rows: 2 } : { mode, widthMm: 1000, depthMm: 2000 } },
+    })]
+    const { ctx } = recordingContext()
+    const outline = vi.spyOn(ctx, 'roundRect')
+    const draw = vi.fn()
+    ctx.drawImage = draw
+    const image = { complete: true, naturalWidth: 256 } as HTMLImageElement
+    const cache: TextureCache2D = { get: asset => asset?.id === texture.id ? image : undefined, preload: vi.fn() }
+    const frame = { centerMm: { x: 3500, y: 2500 }, zoomPxPerM: 100, widthPx: 900, heightPx: 650 }
+    const point = { x: 3650, y: 2100 }
+    for (const sizeMm of [1000, 1500]) {
+      outline.mockClear()
+      draw.mockClear()
+      doc.grid = { kind: 'square', sizeMm, originMm: { x: 0, y: 0 }, unit: 'm' }
+      const view = filterWorldForAudience(doc, 'player')
+      renderWorldView2D(ctx, view, frame, { showGrid: false }, cache)
+      const extent = mode === 'cells' ? sizeMm : 1000
+      expect(outline).toHaveBeenCalledWith(-extent / 2, -extent, extent, extent * 2, expect.any(Number))
+      expect(draw).toHaveBeenCalledWith(image, -250, -200, 500, 400)
+      const box = { ...point, width: 1, height: 1 }
+      const fromFootprint = mode === 'cells' && sizeMm === 1500
+      expect(hitTestWorldView2D(view, point, 0)?.kind === 'prop').toBe(fromFootprint)
+      expect(hitTestRectWorldView2D(view, box)).toEqual(fromFootprint ? [{ kind: 'prop', id: 'token' }] : [])
+    }
+  })
+})
 
 describe('Canvas2D extension overlays', () => {
   it('projects millimetres into canvas-local CSS pixels at the current pan and zoom and isolates each drawer', () => {
@@ -415,9 +783,58 @@ describe('Canvas2D terrain and inclined paths', () => {
     const water = recordingContext()
     renderWorldView2D(water.ctx, view, frame, options)
     const shore = water.strokes.filter(stroke => stroke.clipDepth === 2)
-    expect(shore[0].width).toBeGreaterThan(shore[1].width)
-    expect(shore[0].alpha).toBeLessThan(shore[1].alpha)
+    // Erosion varies the width along the shore. Compare passes over the same group of segments.
+    const nextBand = shore.find(stroke => stroke.alpha > shore[0].alpha)!
+    expect(nextBand.path).toEqual(shore[0].path)
+    expect(shore[0].width).toBeGreaterThan(nextBand.width)
+    expect(shore[0].alpha).toBeLessThan(nextBand.alpha)
     expect(shore.filter(stroke => stroke.path.some(p => p.length === 4))).toHaveLength(2)
+  })
+
+  it('batches long straight banks at overview scale without closing the river outlets', () => {
+    const view = empty()
+    view.floor = { ...view.floor, boundsMm: { x: 0, y: 0, width: 190000, height: 84000 } }
+    view.boundsMm = view.floor.boundsMm
+    view.terrainAreas = [{ id: 'long-river', floorId, kind: 'water', elevationMm: -320, priority: 1, material: 'water-stream',
+      polygonMm: rectangle(0, 39500, 190000, 44500), visibility: 'public',
+      fluid: { mode: 'river', liquid: 'water', bank: 'soil', centerlineMm: [{ x: 0, y: 42000 }, { x: 190000, y: 42000 }] } }]
+    const output = recordingContext()
+    renderWorldView2D(output.ctx, view, { ...frame, centerMm: { x: 95000, y: 42000 }, zoomPxPerM: 4 }, options)
+    const shore = output.strokes.filter(stroke => stroke.clipDepth === 2)
+    expect(shore).toHaveLength(4)
+    for (const stroke of shore) {
+      expect(stroke.path).toHaveLength(4)
+      expect(stroke.path[0][1]).toBe(stroke.path[1][1])
+      expect(stroke.path[2][1]).toBe(stroke.path[3][1])
+    }
+  })
+
+  it('omits open banks and internal joins, and keeps fluid details anchored to world coordinates on crop', () => {
+    const view = empty()
+    const region = { floorId, kind: 'water', elevationMm: -400, priority: 4, material: 'water-stream', visibility: 'public',
+      fluid: { mode: 'still', liquid: 'water', bank: 'soil', seed: 44, decorationDensity: 1 } } as const
+    view.terrainAreas = [{ ...region, id: 'a', polygonMm: rectangle(0, 0, 3000, 3600) },
+      { ...region, id: 'b', polygonMm: rectangle(3000, 0, 6500, 3600) }]
+    const draw = (source = view, viewport = frame, hideFluidDecorations = false) => {
+      const output = recordingContext()
+      renderWorldView2D(output.ctx, source, viewport, { ...options, hideFluidDecorations })
+      return output
+    }
+    const full = draw(), crop = draw(view, { ...frame, widthPx: 150, heightPx: 128 })
+    expect(crop.strokes).toEqual(full.strokes)
+    expect(full.strokes.some(s => s.path.some(p => p.length === 4))).toBe(true)
+    // Each two-command subpath is an independent shallow-band segment. Its endpoints must not join across the seam.
+    const seam = full.strokes.some(s => s.width > 100 && s.path.some(([x, y], i) =>
+      i % 2 === 1 && x === 3000 && s.path[i - 1][0] === x && s.path[i - 1][1] !== y))
+    expect(seam).toBe(false)
+    const bare = draw(view, frame, true)
+    expect(bare.fills.length).toBeLessThan(full.fills.length)
+    expect(bare.strokes).toEqual(full.strokes)
+    const player = { ...view, audience: 'player' as const }
+    expect(draw(player, frame, true).fills).toEqual(draw(player).fills)
+    const open = draw({ ...view, terrainAreas: view.terrainAreas.map(area =>
+      ({ ...area, fluid: { ...region.fluid, bank: 'open', ripple: 0 } })) })
+    expect(open.strokes.every(s => !s.path.length)).toBe(true)
   })
 
   it('draws perpendicular stair treads, alternating shading, a graded ramp and uphill arrows', () => {
@@ -987,5 +1404,936 @@ describe('Canvas2D privacy composition', () => {
     expect(fills[mask]).toEqual({ color: '#14161a', alpha: 1, composite: 'source-over', rule: 'evenodd' })
     expect(labels).toEqual(['Hall'])
     expect(view.privacyMasks[0].holesMm).toHaveLength(1)
+  })
+})
+
+describe('Canvas2D drawing gestures', () => {
+  const corners = rectangle(500, 500, 3500, 2500)
+
+  it.each(['start', 'double-click', 'Enter'] as const)('finishes a room polygon with %s after removing a misplaced vertex', finish => {
+    const onCreate = vi.fn()
+    const { editor, click, key } = testEditor({ onCreate }, 1)
+    editor.setTool('room', { shapeMode: 'polygon', snapMm: 0 })
+    click(corners[0])
+    click({ x: 800, y: 1800 })
+    key('Backspace')
+    for (const p of corners.slice(1)) click(p)
+    expect(onCreate).not.toHaveBeenCalled()
+    if (finish === 'start') click(corners[0])
+    else if (finish === 'double-click') click(corners[3], false, 2)
+    else key('Enter')
+    expect(onCreate.mock.calls).toEqual([[{ tool: 'room', polygonMm: corners }]])
+    editor.dispose()
+  })
+
+  it('rejects a crossed room outline and starts a fresh polygon after Escape', () => {
+    const onCreate = vi.fn()
+    const { editor, click, key } = testEditor({ onCreate }, 1)
+    editor.setTool('room', { shapeMode: 'polygon' })
+    for (const i of [0, 2, 1, 3]) click(corners[i])
+    key('Enter')
+    expect(onCreate).not.toHaveBeenCalled()
+    key('Escape')
+    for (const p of corners) click(p)
+    key('Escape')
+    key('Enter')
+    expect(onCreate).not.toHaveBeenCalled()
+    for (const p of corners.slice(1)) click(p)
+    key('Enter')
+    expect(onCreate.mock.calls).toEqual([[{ tool: 'room', polygonMm: corners.slice(1) }]])
+    editor.dispose()
+  })
+
+  it('keeps placed vertices when switching the snap mode and when pinching', () => {
+    const onPointDraftChange = vi.fn(), onCreate = vi.fn()
+    const { editor, click, touch } = testEditor({ onPointDraftChange, onCreate }, 1)
+    editor.setTool('room', { shapeMode: 'polygon', snapMode: 'free' })
+    click(corners[0])
+    click(corners[1])
+    editor.setTool('room', { shapeMode: 'polygon', snapMode: 'grid', snapMm: 500 })
+    touch('pointerdown', 1, { x: 420, y: 320 })
+    touch('pointerdown', 2, { x: 480, y: 380 })
+    touch('pointermove', 2, { x: 500, y: 390 })
+    touch('pointerup', 1, { x: 420, y: 320 })
+    touch('pointerup', 2, { x: 500, y: 390 })
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 2, canFinish: false })
+    click(corners[2])
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 3, canFinish: true })
+    expect(editor.undoDraftPoint()).toBe(true)
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 2, canFinish: false })
+    click(corners[2])
+    click(corners[3])
+    expect(editor.finishDraft()).toBe(true)
+    expect(onPointDraftChange).toHaveBeenLastCalledWith(null)
+    expect(onCreate.mock.calls).toEqual([[{ tool: 'room', polygonMm: corners }]])
+    editor.dispose()
+  })
+
+  it('keeps the pointer release position when the browser rounds the click event across a snap boundary', () => {
+    const onCreate = vi.fn()
+    const { editor, tap, send, click } = testEditor({ onCreate })
+    editor.setTool('wall', { wallMode: 'chain', snapMode: 'grid', snapMm: 250 })
+    tap({ x: 1624.9, y: 500 })
+    send('click', { x: 1635, y: 500 })
+    click({ x: 2500, y: 1500 })
+    expect(editor.finishDraft()).toBe(true)
+    expect(onCreate.mock.calls).toEqual([[{ tool: 'wall', thicknessMm: 240,
+      startMm: { x: 1500, y: 500 }, endMm: { x: 2500, y: 1500 } }]])
+    editor.dispose()
+  })
+
+  it('takes another vertex at overview zoom when the pointer is too far from the starting point to close', () => {
+    const onPointDraftChange = vi.fn(), onCreate = vi.fn()
+    const { editor, click } = testEditor({ onPointDraftChange, onCreate })
+    editor.setTool('room', { shapeMode: 'polygon', snapMode: 'free' })
+    editor.zoomBy(0.001)
+    const points = [...corners.slice(0, 3), { x: corners[0].x, y: corners[0].y + 600 }]
+    for (const point of points) click(point)
+    expect(onCreate).not.toHaveBeenCalled()
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 4, canFinish: true })
+    expect(editor.finishDraft()).toBe(true)
+    expect(onCreate).toHaveBeenCalledWith({ tool: 'room', polygonMm: points })
+    editor.dispose()
+  })
+
+  it('keeps a room draft editable when its shared edge would split an existing door', () => {
+    const onPointDraftChange = vi.fn(), onCreate = vi.fn()
+    const { editor, doc, click, labels } = testEditor({ onPointDraftChange, onCreate })
+    doc.rooms = doc.rooms.slice(0, 1)
+    doc.walls[0].roomIds = ['hall']
+    doc.walls[0].openings = [opening('door', 900)]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setTool('room', { shapeMode: 'polygon', snapMode: 'free' })
+    for (const point of rectangle(4000, 900, 6500, 4000)) click(point)
+    expect(labels).toContain('轮廓无法闭合')
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 4, canFinish: false })
+    expect(editor.finishDraft()).toBe(false)
+    expect(editor.cancelDraft()).toBe(true)
+    expect(onCreate).not.toHaveBeenCalled()
+
+    const polygonMm = rectangle(4000, 0, 6500, 4000)
+    for (const point of polygonMm) click(point)
+    expect(editor.finishDraft()).toBe(true)
+    expect(onCreate.mock.calls).toEqual([[{ tool: 'room', polygonMm }]])
+    const store = new WorldStore(doc)
+    const added = store.addRoom({ floorId, polygonMm })!
+    expect(store.getSnapshot().walls.find(wall => wall.id === 'partition')).toMatchObject({
+      roomIds: ['hall', added.roomId], openings: [opening('door', 900)],
+    })
+    editor.dispose()
+  })
+
+  it.each(['water', 'terrain', 'room', 'mask', 'road', 'stairs', 'ramp', 'bridge'] as const)(
+    'smooths a freehand %s stroke and commits only on release', tool => {
+      const onCreate = vi.fn()
+      const { editor, send } = testEditor({ onCreate })
+      const area = ['water', 'terrain', 'room', 'mask'].includes(tool)
+      const stroke = [corners[0], { x: 1500, y: 500 }, corners[1], corners[2], corners[3]]
+      editor.setTool(tool, { shapeMode: 'freehand', snapMm: 0, pathWidthMm: 700 })
+      send('pointerdown', stroke[0])
+      for (const p of stroke.slice(1)) send('pointermove', p)
+      expect(onCreate).not.toHaveBeenCalled()
+      send('pointerup', stroke[stroke.length - 1])
+      expect(onCreate).toHaveBeenCalledTimes(1)
+      if (area) {
+        const polygonMm = simplifyAndSmoothPolygonMm(stroke)
+        expect(onCreate).toHaveBeenCalledWith({ tool, polygonMm })
+        expect(isSimplePolygonMm(polygonMm)).toBe(true)
+      } else {
+        expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({ tool, widthMm: 700,
+          centerlineMm: simplifyAndSmoothPolylineMm(stroke) }))
+      }
+      editor.dispose()
+    })
+
+  it.each([
+    [0, 1361, 2833], [250, 1250, 2750], [500, 1500, 3000], [1000, 1000, 3000],
+  ] as const)('uses a %i mm grid for the chain and commits all segments together', (snapMm, x, y) => {
+    const onCreateWallChain = vi.fn(), onCreate = vi.fn()
+    const { editor, click, key } = testEditor({ onCreateWallChain, onCreate }, 1)
+    editor.setTool('wall', { wallMode: 'chain', snapMm, wallThicknessMm: 180 })
+    click({ x: 2000, y: 0 })
+    click({ x: 1361, y: 2833 })
+    click({ x: 0, y: 4000 })
+    expect(onCreateWallChain).not.toHaveBeenCalled()
+    key('Enter')
+    expect(onCreateWallChain.mock.calls).toEqual([[{ thicknessMm: 180,
+      pointsMm: [{ x: 2000, y: 0 }, { x, y }, { x: 0, y: 4000 }] }]])
+    expect(onCreate).not.toHaveBeenCalled()
+    editor.dispose()
+  })
+
+  it('magnetically starts a wall chain on an endpoint and locks the next segment to 45 degrees', () => {
+    const onCreateWallChain = vi.fn<NonNullable<Editor2DCallbacks['onCreateWallChain']>>()
+    const { editor, click, key, doc } = testEditor({ onCreateWallChain }, 1)
+    editor.setTool('wall', { wallMode: 'chain', snapMm: 0 })
+    click({ x: 4022, y: 11 })
+    click({ x: 5300, y: 1050 }, true)
+    key('Enter')
+    expect(onCreateWallChain).toHaveBeenCalledTimes(1)
+    const { pointsMm } = onCreateWallChain.mock.calls[0][0]
+    expect(pointsMm).toHaveLength(2)
+    const [a, b] = pointsMm
+    expect(a).toEqual(doc.walls[0].startMm)
+    expect(b.x - a.x).toBeGreaterThan(0)
+    expect(b.x - a.x).toBe(b.y - a.y)
+    editor.dispose()
+  })
+
+  it('snaps a single wall drag to an existing endpoint and constrains its free end with Shift', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, send } = testEditor({ onCreate })
+    const { startMm } = doc.walls[0]
+    editor.setTool('wall', { wallMode: 'single', snapMm: 0, wallThicknessMm: 180 })
+    send('pointerdown', { x: startMm.x + 20, y: startMm.y + 15 })
+    const cursor = { x: startMm.x + 1400, y: startMm.y + 1000 }
+    send('pointermove', cursor, true)
+    expect(onCreate).not.toHaveBeenCalled()
+    send('pointerup', cursor, true)
+    expect(onCreate.mock.calls).toEqual([[{ tool: 'wall', thicknessMm: 180, startMm,
+      endMm: { x: startMm.x + 1200, y: startMm.y + 1200 } }]])
+    editor.dispose()
+  })
+
+  it('falls back to ordered onCreate segments after Backspace removes a wall-chain point', () => {
+    const onCreate = vi.fn()
+    const { editor, click, key } = testEditor({ onCreate }, 1)
+    const [a, b, c, discarded] = corners
+    editor.setTool('wall', { wallMode: 'chain', snapMm: 0, wallThicknessMm: 175 })
+    click(a)
+    click(b)
+    click(discarded)
+    key('Backspace')
+    click(c)
+    expect(onCreate).not.toHaveBeenCalled()
+    key('Enter')
+    key('Enter')
+    expect(onCreate.mock.calls).toEqual([
+      [{ tool: 'wall', startMm: a, endMm: b, thicknessMm: 175 }],
+      [{ tool: 'wall', startMm: b, endMm: c, thicknessMm: 175 }],
+    ])
+    editor.dispose()
+  })
+
+  it('shows live rectangle dimensions and area in metres and clears them after release', () => {
+    const { editor, send, labels } = testEditor({})
+    editor.setTool('room', { shapeMode: 'rect', snapMm: 500 })
+    send('pointerdown', corners[0])
+    labels.length = 0
+    send('pointermove', corners[2])
+    const dimensions = /3(?:\.0+)?\s*(?:m\s*)?×\s*2(?:\.0+)?\s*m/
+    expect(labels.join(' ')).toMatch(dimensions)
+    expect(labels.join(' ')).toMatch(/6(?:\.0+)?\s*m²/)
+    labels.length = 0
+    send('pointerup', corners[2])
+    expect(labels.join(' ')).not.toMatch(dimensions)
+    editor.dispose()
+  })
+})
+
+describe('Canvas2D terrain paint', () => {
+  it.each(['terrain', 'water'] as const)('previews the exact buffered polygon, then commits one %s stroke on release', tool => {
+    const onCreate = vi.fn()
+    const { editor, labels, send, strokes } = testEditor({ onCreate })
+    const widthMm = 1250
+    const samples = [{ x: 1310, y: 1570 }, { x: 4200, y: 1660 }, { x: 5700, y: 2810 }]
+    editor.setTool(tool, { shapeMode: 'brush', brushWidthMm: widthMm, snapMode: 'grid', snapMm: 1000 })
+    send('pointerdown', samples[0])
+    send('pointermove', samples[1])
+    send('pointermove', samples[2])
+    expect(onCreate).not.toHaveBeenCalled()
+    expect(labels).toContain('直径 1.25 m')
+    const footprint = strokeFootprintMm(samples, widthMm)
+    if ('reason' in footprint) throw new Error(footprint.reason)
+    expect(strokes).toContainEqual(expect.objectContaining({ color: '#adf1e4', dash: [],
+      path: footprint.polygonMm.map(({ x, y }) => [x, y]) }))
+    send('pointerup', { x: samples[2].x + 4, y: samples[2].y - 3 })
+    expect(onCreate.mock.calls).toEqual([[{ tool, polygonMm: footprint.polygonMm }]])
+    editor.dispose()
+  })
+
+  it('explains a hole, leaves the map untouched, and accepts the next stamp', () => {
+    const onCreate = vi.fn(), onDrawingError = vi.fn()
+    const { editor, labels, send, tap } = testEditor({ onCreate, onDrawingError })
+    const loop = rectangle(1000, 1500, 4300, 4500)
+    editor.setTool('terrain', { shapeMode: 'brush', brushWidthMm: 500 })
+    send('pointerdown', loop[0])
+    for (const point of [...loop.slice(1), loop[0]]) send('pointermove', point)
+    expect(labels).toContain('笔划围成孔洞，可分段绘制')
+    send('pointerup', loop[0])
+    expect(onCreate).not.toHaveBeenCalled()
+    expect(onDrawingError).toHaveBeenCalledOnce()
+    expect(onDrawingError).toHaveBeenCalledWith('笔划围成孔洞，可分段绘制')
+    labels.length = 0
+    tap(loop[0])
+    expect(onCreate.mock.calls).toEqual([[{ tool: 'terrain', ...strokeFootprintMm([loop[0]], 500) }]])
+    expect(labels).not.toContain('笔划围成孔洞，可分段绘制')
+    editor.dispose()
+  })
+})
+
+describe('Canvas2D automatic placement guides', () => {
+  it('lets a much closer wall edge win over a nearby endpoint within the magnet radius', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, labels, drag } = testEditor({ onCreate })
+    doc.walls = [{ ...doc.walls[0], startMm: { x: 4000, y: 500 }, endMm: { x: 4000, y: 4000 }, openings: [] }]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.zoomBy(100)
+    editor.setTool('wall', { snapMode: 'smart', snapMm: 250 })
+    drag({ x: 3400, y: 1000 }, { x: 4002, y: 529 })
+    expect(labels).toContain('贴边')
+    expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({ endMm: { x: 4000, y: 529 } }))
+    editor.dispose()
+  })
+
+  it('intersects the wall along the chosen Shift direction even when a nearby endpoint is on a different ray', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, labels, drag } = testEditor({ onCreate })
+    doc.walls = [{ ...doc.walls[0], startMm: { x: 2300, y: 2000 }, endMm: { x: 2300, y: 4000 }, openings: [] }]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.zoomBy(0.1)
+    editor.setTool('wall', { snapMode: 'smart', snapMm: 0 })
+    drag({ x: 1800, y: 1500 }, { x: 2280, y: 1660 }, true)
+    expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({ endMm: { x: 2280, y: 1500 } }))
+    drag({ x: 1800, y: 2000 }, { x: 2250, y: 2195 }, true)
+    expect(labels).toContain('贴边')
+    expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({ endMm: { x: 2300, y: 2500 } }))
+    editor.dispose()
+  })
+
+  it('prefers a wall endpoint over the editing grid and previews the point used by each mode', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, labels, send } = testEditor({ onCreate })
+    const startMm = { x: 3795, y: 150 }
+    doc.walls = [{ ...doc.walls[0], startMm, endMm: { x: startMm.x, y: 1800 }, openings: [] }]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    const from = { x: 2000, y: 1000 }, cursor = { x: 3825, y: 190 }
+    for (const [config, preview, endMm] of [
+      [{ snapMode: 'smart' }, '端点', startMm],
+      [{ snapMode: 'smart', snapToEndpoints: false }, '贴边', { x: startMm.x, y: cursor.y }],
+      [{ snapMode: 'smart', snapToEndpoints: false, snapToEdges: false }, undefined, { x: 3750, y: 250 }],
+      [{ snapMode: 'grid' }, undefined, { x: 3750, y: 250 }],
+      [{ snapMode: 'free' }, undefined, cursor],
+    ] as const) {
+      editor.setTool('wall', { ...config, snapMm: 250 })
+      send('pointerdown', from)
+      labels.length = 0
+      send('pointermove', cursor)
+      expect(labels.find(label => label === '端点' || label === '贴边')).toBe(preview)
+      send('pointerup', cursor)
+      expect(onCreate).toHaveBeenLastCalledWith({ tool: 'wall', startMm: from, endMm, thicknessMm: 240 })
+    }
+    editor.dispose()
+  })
+
+  it('limits a geometric snap in CSS pixels at close zoom and in millimetres at overview zoom', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, drag } = testEditor({ onCreate })
+    const startMm = { x: 4100, y: 1000 }
+    doc.walls = [{ ...doc.walls[0], startMm, endMm: { x: startMm.x, y: 4000 }, openings: [] }]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setTool('wall', { snapMode: 'smart', snapMm: 0, snapToEdges: false })
+    const from = { x: 2000, y: 2500 }, near = { x: 4020, y: 1000 }, far = { x: 3500, y: 1000 }
+    editor.zoomBy(100)
+    drag(from, near)
+    expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({ endMm: near }))
+    editor.zoomBy(0.001)
+    drag(from, near)
+    expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({ endMm: startMm }))
+    drag(from, far)
+    expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({ endMm: far }))
+    editor.dispose()
+  })
+
+  it('updates the hover guide when Alt is pressed and still projects a bypassed opening onto the wall', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, ctx, labels, send, tap, key } = testEditor({ onCreate }, 1)
+    const wall = doc.walls[0]
+    wall.openings = []
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setTool('door', { snapMode: 'smart' })
+    const center = { x: 4030, y: 1950 }
+    const translate = vi.spyOn(ctx, 'translate')
+    send('pointermove', center)
+    expect(labels).toContain('中点')
+    expect(translate).toHaveBeenCalledWith(4000, 2000)
+    tap(center)
+    expect(onCreate).toHaveBeenLastCalledWith({ tool: 'door', wallId: wall.id, centerOffsetMm: 2000, widthMm: 900 })
+    labels.length = 0
+    translate.mockClear()
+    key('Alt')
+    expect(labels).toContain('附墙')
+    expect(translate).toHaveBeenCalledWith(4000, 1950)
+    tap(center, false, true)
+    expect(onCreate).toHaveBeenLastCalledWith({ tool: 'door', wallId: wall.id, centerOffsetMm: 1950, widthMm: 900 })
+    labels.length = 0
+    key('Alt', 'keyup')
+    expect(labels).toContain('中点')
+    editor.dispose()
+  })
+
+  it.each(['locked', 'short'] as const)('places an opening on the nearby usable wall when the closest wall is %s', obstruction => {
+    const onCreate = vi.fn()
+    const { editor, doc, tap, ctx, send } = testEditor({ onCreate })
+    const original = doc.walls[0]
+    original.openings = []
+    doc.layers = [{ id: 'locked', name: 'Locked', locked: true, visible: true, order: 0 }]
+    doc.walls.push({ ...original, id: obstruction, roomIds: [],
+      layerId: obstruction === 'locked' ? 'locked' : undefined,
+      startMm: { x: 4030, y: obstruction === 'short' ? 1700 : 0 },
+      endMm: { x: 4030, y: obstruction === 'short' ? 2300 : 4000 } })
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setTool('door', { snapMode: 'smart' })
+    const translate = vi.spyOn(ctx, 'translate')
+    const cursor = { x: 4035, y: 2025 }
+    send('pointermove', cursor)
+    expect(translate).toHaveBeenCalledWith(4000, 2000)
+    tap(cursor)
+    expect(onCreate).toHaveBeenLastCalledWith({ tool: 'door', wallId: original.id, centerOffsetMm: 2000, widthMm: 900 })
+    editor.dispose()
+  })
+
+  it('previews every prop in a group around its snapped and rotated origin', () => {
+    const onCreate = vi.fn()
+    const { editor, ctx, send, tap } = testEditor({ onCreate })
+    const sizeMm = { width: 600, depth: 400, height: 500 }
+    editor.setTool('prop', { snapMode: 'grid', snapMm: 250, prop: { category: 'trestle-table', sizeMm, rotationDeg: 90 },
+      propGroup: [
+        { category: 'trestle-table', sizeMm, offsetMm: { x: 0, y: 0 }, rotationDeg: 0 },
+        { category: 'crate', sizeMm, offsetMm: { x: 900, y: 600 }, rotationDeg: 180 },
+      ] })
+    const translate = vi.spyOn(ctx, 'translate'), rotate = vi.spyOn(ctx, 'rotate')
+    const cursor = { x: 2390, y: 3255 }
+    send('pointermove', cursor)
+    expect(translate).toHaveBeenCalledWith(2500, 3250)
+    expect(translate).toHaveBeenCalledWith(1900, 4150)
+    expect(rotate).toHaveBeenCalledWith(Math.PI * 1.5)
+    tap(cursor)
+    expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({ positionMm: { x: 2500, y: 3250 }, rotationDeg: 90 }))
+    editor.dispose()
+  })
+
+  it('previews equal gaps, midpoints and alignments for furniture and applies them with guides hidden', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, labels, send, tap } = testEditor({ onCreate })
+    const sizeMm = { width: 400, depth: 400, height: 1000 }
+    doc.props = [prop('seat-a', { x: 1500, y: 4000 }, { sizeMm }), prop('seat-b', { x: 3000, y: 4000 }, { sizeMm })]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setTool('prop', { snapMode: 'smart', snapMm: 0, prop: { category: 'crate', sizeMm } })
+    for (const [cursor, label, positionMm] of [
+      [{ x: 4435, y: 4040 }, '等距', { x: 4500, y: 4000 }],
+      [{ x: 2310, y: 4030 }, '中点', { x: 2250, y: 4000 }],
+      [{ x: 3650, y: 4070 }, '对齐', { x: 3650, y: 4000 }],
+    ] as const) {
+      editor.setOptions({ showGuides: true })
+      labels.length = 0
+      send('pointermove', cursor)
+      expect(labels).toContain(label)
+      labels.length = 0
+      editor.setOptions({ showGuides: false })
+      expect(labels).not.toContain(label)
+      tap(cursor)
+      expect(onCreate).toHaveBeenLastCalledWith(expect.objectContaining({ tool: 'prop', positionMm }))
+    }
+    editor.dispose()
+  })
+})
+
+describe('Canvas2D floor expansion', () => {
+  it('previews a snapped rectangle outside the old board, then keeps its viewport after commit', () => {
+    const onCreate = vi.fn()
+    const { editor, doc, labels, fills, send } = testEditor({ onCreate, autoExpandBounds: true })
+    const viewport = editor.getViewport()
+    const original = { ...doc.floors[0].boundsMm }
+    const start = { x: 6500, y: 4500 }, cursor = { x: 8480, y: 5830 }
+    editor.setTool('room', { shapeMode: 'rect', snapMm: 250 })
+    send('pointerdown', start)
+    labels.length = 0
+    fills.length = 0
+    send('pointermove', cursor)
+    expect(labels).toContain('扩图至 9.5 × 6.75 m')
+    expect(fills).toContainEqual(expect.objectContaining({ color: 'rgba(101, 214, 192, 0.24)', rule: 'evenodd' }))
+    expect(onCreate).not.toHaveBeenCalled()
+    expect(doc.floors[0].boundsMm).toEqual(original)
+    labels.length = 0
+    send('pointerup', cursor)
+    expect(onCreate.mock.calls).toEqual([[{ tool: 'room', polygonMm: rectangle(6500, 4500, 8500, 5750) }]])
+    expect(labels).not.toContain('扩图至 9.5 × 6.75 m')
+    doc.floors[0].boundsMm = { ...original, width: 9500, height: 6750 }
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    expect(editor.getViewport()).toEqual(viewport)
+    editor.dispose()
+  })
+
+  it('only expands a freehand outline as far as its smoothed geometry', () => {
+    const onCreate = vi.fn()
+    const { editor, labels, send } = testEditor({ onCreate, autoExpandBounds: true })
+    const stroke = [{ x: 7000, y: 500 }, { x: 8500, y: 2000 }, { x: 7000, y: 3500 }]
+    editor.setTool('terrain', { shapeMode: 'freehand' })
+    send('pointerdown', stroke[0])
+    send('pointermove', stroke[1])
+    expect(labels.some(text => text.startsWith('扩图至'))).toBe(false)
+    send('pointermove', stroke[2])
+    expect(labels).toContain('扩图至 9.125 × 6.5 m')
+    send('pointerup', stroke[2])
+    expect(onCreate.mock.calls).toEqual([[{ tool: 'terrain', polygonMm: simplifyAndSmoothPolygonMm(stroke) }]])
+    editor.dispose()
+  })
+
+  it.each([
+    { wallX: 8020, drawnX: 7990, width: 9020, label: '扩图至 9.02 × 6.5 m' },
+    { wallX: 7990, drawnX: 8020, width: 9000, label: undefined },
+  ])('matches the committed room when a hidden layer wall at $wallX mm shifts the boundary', ({ wallX, drawnX, width, label }) => {
+    let store: WorldStore
+    const onCreate: Editor2DCallbacks['onCreate'] = draft => {
+      if (draft.tool === 'room') expect(store.addRoom({ floorId, polygonMm: draft.polygonMm })).not.toBeNull()
+    }
+    const { editor, doc, labels, send } = testEditor({ onCreate, autoExpandBounds: true })
+    doc.layers = [{ id: 'hidden', name: 'Hidden layer', visible: false, locked: false, order: 0 }]
+    doc.walls.push({ ...doc.walls[0], id: 'on-boundary', roomIds: [], openings: [], layerId: 'hidden',
+      startMm: { x: wallX, y: 4500 }, endMm: { x: wallX, y: 5300 } })
+    store = new WorldStore(doc, { expandFloorBounds: true })
+    editor.setView(filterWorldForAudience(store.getSnapshot(), 'gm'))
+    editor.setTool('room', { shapeMode: 'rect', snapMm: 0 })
+    const cursor = { x: drawnX, y: 5300 }
+    send('pointerdown', { x: 6400, y: 4500 })
+    labels.length = 0
+    send('pointermove', cursor)
+    expect(labels.find(text => text.startsWith('扩图至'))).toBe(label)
+    send('pointerup', cursor)
+    expect(store.getSnapshot().floors[0].boundsMm.width).toBe(width)
+    editor.dispose()
+  })
+
+  it('ignores the old walls removed by a room move when previewing its expansion', () => {
+    let store: WorldStore
+    const { editor, doc, labels, send } = testEditor({
+      autoExpandBounds: true,
+      onMoveRoom: (id, delta) => { expect(store.moveRoom(id, delta)).toBe(true) },
+    })
+    store = new WorldStore(doc, { expandFloorBounds: true })
+    const room = store.addRoom({ floorId, polygonMm: rectangle(6200, 4500, 8000, 5300) })!
+    editor.setView(filterWorldForAudience(store.getSnapshot(), 'gm'))
+    editor.setTool('select', { snapMm: 0 })
+    editor.setSelected({ id: room.roomId, kind: 'room' })
+    const start = { x: 7100, y: 4900 }, cursor = { x: 7130, y: 4900 }
+    send('pointerdown', start)
+    labels.length = 0
+    send('pointermove', cursor)
+    expect(labels).toContain('扩图至 9.03 × 6.5 m')
+    send('pointerup', cursor)
+    expect(store.getSnapshot().floors[0].boundsMm.width).toBe(9030)
+    editor.dispose()
+  })
+
+  it('clears the wall-chain and its preview on Escape without a drawing command', () => {
+    const onCreateWallChain = vi.fn()
+    const { editor, click, key, labels } = testEditor({ onCreateWallChain, autoExpandBounds: true }, 1)
+    editor.setTool('wall', { wallMode: 'chain' })
+    click({ x: 500, y: 1000 })
+    click({ x: -1500, y: 1000 })
+    expect(labels).toContain('扩图至 9.5 × 6.5 m')
+    labels.length = 0
+    key('Escape')
+    key('Enter')
+    expect(labels.some(text => text.startsWith('扩图至'))).toBe(false)
+    expect(onCreateWallChain).not.toHaveBeenCalled()
+    editor.dispose()
+  })
+
+  it('previews a clicked path through the last placed vertex before Enter commits it', () => {
+    const onCreate = vi.fn()
+    const { editor, click, key, labels, send } = testEditor({ onCreate, autoExpandBounds: true }, 1)
+    const first = { x: 7000, y: 4900 }, last = { x: 8100, y: 5800 }
+    editor.setTool('road', { snapMm: 0, pathWidthMm: 500 })
+    click(first)
+    click(last)
+    labels.length = 0
+    send('pointerleave', last)
+    expect(labels).toContain('扩图至 9.1 × 6.8 m')
+    expect(onCreate).not.toHaveBeenCalled()
+    key('Enter')
+    expect(onCreate.mock.calls).toEqual([[{ tool: 'road', centerlineMm: [first, last], widthMm: 500 }]])
+    editor.dispose()
+  })
+
+  it('previews an existing wall endpoint dragged past the boundary', () => {
+    const onUpdateWallGeometry = vi.fn()
+    const { editor, doc, labels, send } = testEditor({ onUpdateWallGeometry, autoExpandBounds: true })
+    const wall = doc.walls[0]
+    const endMm = { x: 4000, y: 6000 }
+    editor.setSelected({ kind: 'wall', id: wall.id })
+    send('pointerdown', wall.endMm)
+    send('pointermove', endMm)
+    expect(labels).toContain('扩图至 9 × 7 m')
+    expect(onUpdateWallGeometry).not.toHaveBeenCalled()
+    send('pointerup', endMm)
+    expect(onUpdateWallGeometry.mock.calls).toEqual([[wall.id, { endMm }]])
+    editor.dispose()
+  })
+
+  it('does not show expansion in player rendering even if an editor preview is supplied', () => {
+    const { ctx, fills, labels } = recordingContext()
+    renderWorldView2D(ctx, filterWorldForAudience(world(), 'player'), viewport, {
+      previewOverlay: { expansion: { boundsMm: { x: -1000, y: -1000, width: 9500, height: 6500 }, pointMm: { x: 8500, y: 1000 } } },
+    })
+    expect(fills.some(fill => fill.color === 'rgba(101, 214, 192, 0.24)')).toBe(false)
+    expect(labels.some(text => text.startsWith('扩图至'))).toBe(false)
+  })
+})
+
+describe('Canvas2D selection handles', () => {
+  const hall = { kind: 'room', id: 'hall' } as const
+  const wall = { kind: 'wall', id: 'partition' } as const
+  const door = { kind: 'opening', wallId: wall.id, id: 'door' } as const
+
+  it.each([40, 160])('projects and picks handles in canvas pixels at %i px/m', zoomPxPerM => {
+    const frame = { ...viewport, zoomPxPerM }
+    const view = filterWorldForAudience(world(), 'gm')
+    const handles = computeSelectionHandles2D(view, hall, frame)
+    const ring = view.rooms[0].polygonMm
+    expect(handles).toHaveLength(2 * ring.length)
+    ring.forEach((point, index) => {
+      const next = ring[(index + 1) % ring.length]
+      const midpoint = { x: (point.x + next.x) / 2, y: (point.y + next.y) / 2 }
+      for (const [kind, pointMm] of [['vertex', point], ['midpoint', midpoint]] as const) {
+        const screenPx = worldMmToScreen(pointMm, frame)
+        expect(hitTestHandle2D(handles, { x: screenPx.x + 2, y: screenPx.y - 1 }))
+          .toMatchObject({ kind, index, pointMm, screenPx })
+      }
+    })
+    expect(hitTestHandle2D(handles, worldMmToScreen({ x: 2000, y: 2000 }, frame))).toBeNull()
+    const wallHandles = computeSelectionHandles2D(view, wall, frame)
+    expect(wallHandles).toHaveLength(2)
+    for (const [kind, point] of [['start', view.walls[0].startMm], ['end', view.walls[0].endMm]] as const) {
+      expect(hitTestHandle2D(wallHandles, worldMmToScreen(point, frame))).toMatchObject({ kind, pointMm: point })
+    }
+    const edges = computeSelectionHandles2D(view, door, frame)
+    expect(edges).toHaveLength(2)
+    for (const y of [500, 1300]) {
+      const pointMm = { x: 4000, y }
+      expect(hitTestHandle2D(edges, worldMmToScreen(pointMm, frame))).toMatchObject({ kind: 'opening-edge', pointMm })
+    }
+  })
+
+  it.each([
+    ['room', 'onReshapeRoom', 'onMoveRoom'],
+    ['terrainArea', 'onUpdateTerrainPolygon', 'onMoveTerrainArea'],
+    ['privacyMask', 'onUpdatePrivacyMaskPolygon', 'onMovePrivacyMask'],
+    ['path', 'onUpdatePathPoints', 'onMovePath'],
+  ] as const)('drags vertices, inserts at an edge, deletes a vertex, and moves the %s body',
+    (kind, editCallback, moveCallback) => {
+      const edit = vi.fn(), move = vi.fn()
+      const { editor, doc, send, click, key, drag } = testEditor({
+        [editCallback]: edit, [moveCallback]: move,
+      }, 1)
+      const points = rectangle(0, 0, 4000, 3000)
+      doc.rooms = kind === 'room' ? [{ ...doc.rooms[0], polygonMm: points }] : []
+      doc.walls = []; doc.props = []; doc.lights = []; doc.notes = []
+      if (kind === 'terrainArea') doc.terrainAreas.push({ id: 'grass', floorId, kind: 'ground', polygonMm: points,
+        elevationMm: 0, priority: 1, material: 'ground-moss', visibility: 'public' })
+      if (kind === 'privacyMask') doc.privacyMasks.push({ id: 'cover', floorId, polygonMm: points, preservePublicRooms: false })
+      if (kind === 'path') doc.paths.push({ id: 'trail', floorId, kind: 'road', centerlineMm: points, widthMm: 600,
+        elevationMm: 0, material: 'stone-floor', visibility: 'public' })
+      const view = filterWorldForAudience(doc, 'gm')
+      const id = kind === 'room' ? hall.id : kind === 'path' ? 'trail' : kind === 'terrainArea' ? 'grass' : view.privacyMasks[0].id
+      const selection = { kind, id }
+      editor.setView(view)
+      editor.setTool('select', { snapMm: 0 })
+      editor.setSelected(selection)
+      const handles = computeSelectionHandles2D(view, selection, editor.getViewport())
+      expect(handles.filter(h => h.kind === 'vertex')).toHaveLength(points.length)
+      expect(handles.filter(h => h.kind === 'midpoint')).toHaveLength(kind === 'path' ? points.length - 1 : points.length)
+      const replacement = { x: 3500, y: 600 }
+      send('pointerdown', points[1])
+      send('pointermove', replacement)
+      expect(edit).not.toHaveBeenCalled()
+      send('pointerup', replacement)
+      expect(edit.mock.calls.map(call => call[1])).toEqual([[points[0], replacement, points[2], points[3]]])
+
+      // The parent owns the document. Each subsequent gesture starts from the original view.
+      drag({ x: 2000, y: 0 }, { x: 2250, y: -500 })
+      expect(edit.mock.calls[1][1]).toEqual([points[0], { x: 2250, y: -500 }, ...points.slice(1)])
+      if (kind === 'path') send('contextmenu', points[1])
+      else { click(points[1]); key('Delete') }
+      expect(edit.mock.calls[2][1]).toEqual([points[0], points[2], points[3]])
+      const body = { x: 750, y: kind === 'path' ? 0 : 1000 }
+      drag(body, { x: body.x + 500, y: body.y + 750 })
+      const sourceId = kind === 'privacyMask' ? doc.privacyMasks[0].id : id
+      expect(move.mock.calls).toEqual([[sourceId, { x: 500, y: 750 }]])
+      expect(edit).toHaveBeenCalledTimes(3)
+      expect(edit.mock.calls.map(call => call[0])).toEqual([sourceId, sourceId, sourceId])
+      editor.dispose()
+    })
+
+  it('right-clicks a source vertex when public-room clipping splits the selected mask', () => {
+    const onUpdatePrivacyMaskPolygon = vi.fn()
+    const { editor, doc, send } = testEditor({ onUpdatePrivacyMaskPolygon })
+    const polygonMm = rectangle(0, -500, 5000, 3500)
+    doc.rooms = [{ ...doc.rooms[0], polygonMm: rectangle(1800, -1000, 2600, 4000) }]
+    doc.privacyMasks = [{ id: 'cover', floorId, polygonMm, preservePublicRooms: true }]
+    const gmView = filterWorldForAudience(doc, 'gm')
+    expect(gmView.privacyMasks).toHaveLength(2)
+    const fragment = gmView.privacyMasks.find(mask => mask.outerMm.some(p => p.x === 1800))!
+    editor.setView(gmView, doc.privacyMasks)
+    editor.setSelected({ kind: 'privacyMask', id: fragment.id })
+    send('contextmenu', { x: 1800, y: -500 })
+    expect(onUpdatePrivacyMaskPolygon).not.toHaveBeenCalled()
+    send('contextmenu', polygonMm[1])
+    expect(onUpdatePrivacyMaskPolygon.mock.calls).toEqual([['cover', [polygonMm[0], polygonMm[2], polygonMm[3]]]])
+    editor.dispose()
+  })
+
+  it('preserves the minimum vertex count of a triangle and a two-point path', () => {
+    const onReshapeRoom = vi.fn(), onUpdatePathPoints = vi.fn()
+    const { editor, doc, send } = testEditor({ onReshapeRoom, onUpdatePathPoints })
+    doc.rooms[0].polygonMm = doc.rooms[0].polygonMm.slice(0, 3)
+    const centerlineMm = [{ x: 1000, y: 4800 }, { x: 3500, y: 4800 }]
+    doc.paths.push({ id: 'trail', floorId, kind: 'road', centerlineMm, widthMm: 400,
+      elevationMm: 0, material: 'stone-floor', visibility: 'public' })
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setSelected(hall)
+    send('contextmenu', doc.rooms[0].polygonMm[0])
+    editor.setSelected({ kind: 'path', id: 'trail' })
+    send('contextmenu', centerlineMm[0])
+    expect(onReshapeRoom).not.toHaveBeenCalled()
+    expect(onUpdatePathPoints).not.toHaveBeenCalled()
+    editor.dispose()
+  })
+
+  it('moves an independent wall endpoint and translates the wall by dragging its body', () => {
+    const onUpdateWallGeometry = vi.fn(), onMoveWall = vi.fn()
+    const { editor, doc, drag } = testEditor({ onUpdateWallGeometry, onMoveWall })
+    doc.walls[0].roomIds = []
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setSelected(wall)
+    const endMm = { x: 4500, y: 4250 }
+    drag(doc.walls[0].endMm, endMm)
+    expect(onUpdateWallGeometry.mock.calls).toEqual([[wall.id, expect.objectContaining({ endMm })]])
+    drag({ x: 4000, y: 1900 }, { x: 4500, y: 2650 })
+    expect(onMoveWall.mock.calls).toEqual([[wall.id, { x: 500, y: 750 }]])
+    editor.dispose()
+  })
+
+  it('drags an independent wall endpoint onto another wall or along a Shift-locked diagonal', () => {
+    const onUpdateWallGeometry = vi.fn()
+    const { editor, doc, drag } = testEditor({ onUpdateWallGeometry })
+    const target = doc.walls[0].endMm
+    const independent = { ...doc.walls[0], id: 'freestanding', roomIds: [], openings: [],
+      startMm: { x: 1000, y: 2000 }, endMm: { x: 1000, y: 3500 } }
+    doc.walls.push(independent)
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setTool('select', { snapMm: 0 })
+    editor.setSelected({ kind: 'wall', id: independent.id })
+    drag(independent.endMm, { x: target.x - 20, y: target.y + 15 })
+    drag(independent.endMm, { x: 2400, y: 3000 }, true)
+    expect(onUpdateWallGeometry.mock.calls).toEqual([
+      [independent.id, expect.objectContaining({ endMm: target })],
+      [independent.id, expect.objectContaining({ endMm: { x: 2200, y: 3200 } })],
+    ])
+    editor.dispose()
+  })
+
+  it.each(['door', 'window'] as const)('slides a %s along its wall and resizes it using an edge', kind => {
+    const onUpdateOpeningGeometry = vi.fn<NonNullable<Editor2DCallbacks['onUpdateOpeningGeometry']>>()
+    const { editor, doc, drag } = testEditor({ onUpdateOpeningGeometry })
+    doc.walls[0].openings = [{ ...doc.walls[0].openings[0], kind }]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setTool('select', { snapMm: 0 })
+    editor.setSelected(door)
+    drag({ x: 4000, y: 900 }, { x: 4600, y: 1650 })
+    expect(onUpdateOpeningGeometry.mock.calls).toEqual([[wall.id, door.id, expect.objectContaining({ centerOffsetMm: 1650 })]])
+    drag({ x: 4000, y: 1300 }, { x: 4150, y: 1600 })
+    expect(onUpdateOpeningGeometry).toHaveBeenCalledTimes(2)
+    const [wallId, openingId, patch] = onUpdateOpeningGeometry.mock.calls[1]
+    expect([wallId, openingId]).toEqual([wall.id, door.id])
+    expect(patch.widthMm).toBeGreaterThan(800)
+    expect((patch.centerOffsetMm ?? 900) + patch.widthMm! / 2).toBe(1600)
+    editor.dispose()
+  })
+
+  it('rotates a prop with Shift and scales it uniformly from a corner within both limits', () => {
+    const onTransformProp = vi.fn<NonNullable<Editor2DCallbacks['onTransformProp']>>()
+    const { editor, doc, drag } = testEditor({ onTransformProp })
+    const center = { x: 2000, y: 2000 }
+    doc.props = [prop(table.id, center, { rotationDeg: 0, scale: 1, sizeMm: { width: 2000, depth: 1000, height: 750 } })]
+    const view = filterWorldForAudience(doc, 'gm')
+    editor.setView(view)
+    editor.setTool('select', { snapMm: 0 })
+    editor.setSelected(table)
+    const handles = computeSelectionHandles2D(view, table, editor.getViewport())
+    const rotation = handles.find(h => h.kind === 'rotation')!
+    expect(rotation.pointMm.x).toBe(center.x)
+    expect(rotation.pointMm.y).toBeLessThan(center.y - 500)
+    drag(rotation.pointMm, { x: center.x + 1000, y: center.y - 850 }, true)
+    expect(onTransformProp.mock.calls[0]).toEqual([table.id, expect.objectContaining({ rotationDeg: 45 })])
+    const corners = rectangle(1000, 1500, 3000, 2500)
+    expect(handles.filter(h => h.kind === 'scale').map(h => h.pointMm)).toEqual(expect.arrayContaining(corners))
+    expect(handles).toHaveLength(5)
+    for (const [factor, expected] of [[1.5, 1.5], [0.1, 0.25], [5, 4]]) {
+      drag(corners[2], { x: center.x + factor * 1000, y: center.y + factor * 500 })
+      expect(onTransformProp).toHaveBeenLastCalledWith(table.id, expect.objectContaining({ scale: expected }))
+    }
+    expect(onTransformProp).toHaveBeenCalledTimes(4)
+    editor.dispose()
+  })
+
+  it('cancels an active vertex drag when setView locks its layer before release', () => {
+    const onReshapeRoom = vi.fn()
+    const { editor, doc, send, capture } = testEditor({ onReshapeRoom })
+    const layer = { id: 'architecture', name: 'Architecture', visible: true, locked: false, order: 0 }
+    doc.rooms[0].layerId = layer.id
+    doc.layers = [layer]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setSelected(hall)
+    const original = rectangle(0, 0, 4000, 4000)
+    const moved = { x: 750, y: 500 }
+    let rendered: PointMm[] = []
+    editor.setOverlayDrawers([({ view }) => { rendered = view.rooms.find(room => room.id === hall.id)!.polygonMm }])
+    send('pointerdown', original[0])
+    send('pointermove', moved)
+    expect(rendered).toEqual([moved, ...original.slice(1)])
+    expect(capture.has(1)).toBe(true)
+    doc.layers = [{ ...layer, locked: true }]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    expect(rendered).toEqual(original)
+    expect(capture.has(1)).toBe(false)
+    send('pointermove', { x: 1000, y: 500 })
+    send('pointerup', { x: 1000, y: 500 })
+    expect(onReshapeRoom).not.toHaveBeenCalled()
+    expect(doc.rooms[0].polygonMm).toEqual(original)
+    editor.dispose()
+  })
+
+  it('previews a crossing vertex drag with a dashed warning and discards it on release', () => {
+    const onReshapeRoom = vi.fn()
+    const { editor, doc, send, drag, strokes } = testEditor({ onReshapeRoom })
+    const original = rectangle(0, 0, 4000, 4000)
+    const valid = { x: 500, y: 500 }, crossing = { x: 4500, y: 2000 }
+    const warningPath = [crossing, ...original.slice(1)].map(p => [p.x, p.y])
+    editor.setSelected(hall)
+    send('pointerdown', original[0])
+    send('pointermove', valid)
+    strokes.length = 0
+    send('pointermove', crossing)
+    expect(strokes).toContainEqual(expect.objectContaining({
+      color: '#ff7775', path: warningPath, dash: expect.arrayContaining([expect.any(Number)]),
+    }))
+    expect(onReshapeRoom).not.toHaveBeenCalled()
+    strokes.length = 0
+    send('pointerup', crossing)
+    expect(strokes.some(stroke => stroke.color === '#ff7775')).toBe(false)
+    expect(onReshapeRoom).not.toHaveBeenCalled()
+    expect(doc.rooms[0].polygonMm).toEqual(original)
+    drag(original[0], valid)
+    expect(onReshapeRoom.mock.calls).toEqual([[hall.id, [valid, ...original.slice(1)]]])
+    editor.dispose()
+  })
+
+  it.each(['locked', 'player'] as const)('refuses handles and geometry edits in the %s view', mode => {
+    const onReshapeRoom = vi.fn(), onMoveRoom = vi.fn()
+    const { editor, doc, drag, send } = testEditor({ onReshapeRoom, onMoveRoom })
+    if (mode === 'locked') {
+      doc.layers = [{ id: 'fixed', name: 'Fixed', visible: true, locked: true, order: 0 }]
+      doc.rooms[0].layerId = 'fixed'
+    }
+    const view = filterWorldForAudience(doc, mode === 'locked' ? 'gm' : 'player')
+    editor.setView(view)
+    editor.setSelected(hall)
+    expect(computeSelectionHandles2D(view, hall, editor.getViewport())).toEqual([])
+    const vertex = doc.rooms[0].polygonMm[0]
+    drag(vertex, { x: 500, y: 250 })
+    send('contextmenu', vertex)
+    drag({ x: 500, y: 2500 }, { x: 750, y: 2750 })
+    expect(onReshapeRoom).not.toHaveBeenCalled()
+    expect(onMoveRoom).not.toHaveBeenCalled()
+    editor.dispose()
+  })
+})
+
+describe('Canvas2D prop scatter brush', () => {
+  const scatter = { radiusMm: 600, spacingMm: 400, maxCount: 12, variantCount: 3,
+    scaleMin: 0.85, scaleMax: 1.15, randomRotation: false }
+
+  function paintStroke() {
+    const onScatterProps = vi.fn<NonNullable<Editor2DCallbacks['onScatterProps']>>()
+    const onCreate = vi.fn()
+    const { editor, doc, send } = testEditor({ onScatterProps, onCreate })
+    const existing = doc.props[0].positionMm
+    const end = { x: existing.x + 4000, y: existing.y }
+    editor.setTool('prop-scatter', { scatter, snapMm: 0 })
+    send('pointerdown', existing)
+    send('pointermove', { x: existing.x + 1500, y: existing.y })
+    send('pointermove', end)
+    expect(onScatterProps).not.toHaveBeenCalled()
+    send('pointerup', end)
+    expect(onScatterProps).toHaveBeenCalledTimes(1)
+    expect(onCreate).not.toHaveBeenCalled()
+    const [placements] = onScatterProps.mock.calls[0]
+    expect(placements.length).toBeGreaterThan(1)
+    expect(placements.length).toBeLessThanOrEqual(scatter.maxCount)
+    for (const [i, p] of placements.entries()) {
+      const { x, y } = p.positionMm
+      expect(Number.isInteger(x) && Number.isInteger(y)).toBe(true)
+      const nearestX = Math.max(existing.x, Math.min(end.x, x))
+      expect(Math.hypot(x - nearestX, y - existing.y)).toBeLessThanOrEqual(scatter.radiusMm)
+      expect(Math.hypot(x - existing.x, y - existing.y)).toBeGreaterThanOrEqual(scatter.spacingMm * 0.75)
+      for (const other of placements.slice(0, i)) {
+        expect(Math.hypot(x - other.positionMm.x, y - other.positionMm.y)).toBeGreaterThanOrEqual(scatter.spacingMm)
+      }
+      expect(p.rotationDeg).toBe(0)
+      expect([0, 1, 2]).toContain(p.variantIndex)
+      expect(p.scale).toBeGreaterThanOrEqual(scatter.scaleMin)
+      expect(p.scale).toBeLessThanOrEqual(scatter.scaleMax)
+    }
+    editor.dispose()
+    return placements
+  }
+
+  it('replays the same stroke deterministically and commits one spaced batch on release', () => {
+    const first = paintStroke()
+    expect(paintStroke()).toEqual(first)
+  })
+
+  it('paints translucent scatter stamps during the stroke and commits the previewed variants', () => {
+    const onScatterProps = vi.fn<NonNullable<Editor2DCallbacks['onScatterProps']>>()
+    const { editor, send, fills } = testEditor({ onScatterProps })
+    const tints = ['#dd3377', '#338855']
+    const previewStamps = tints.map(tint => ({ category: 'bed' as const, tint,
+      sizeMm: { width: 600, depth: 900, height: 300 } }))
+    editor.setTool('prop-scatter', { scatter: { ...scatter, variantCount: tints.length, previewStamps } })
+    const end = { x: 3500, y: 2400 }
+    send('pointerdown', { x: 500, y: 2400 })
+    fills.length = 0
+    send('pointermove', end)
+    const stamps = fills.filter(fill => tints.some(tint => tint === fill.color))
+    expect(stamps.length).toBeGreaterThan(0)
+    expect(stamps.every(fill => fill.alpha > 0 && fill.alpha < 1)).toBe(true)
+    expect(onScatterProps).not.toHaveBeenCalled()
+    fills.length = 0
+    send('pointerup', end)
+    expect(onScatterProps).toHaveBeenCalledTimes(1)
+    const [placements] = onScatterProps.mock.calls[0]
+    for (const [variant, tint] of tints.entries()) {
+      expect(stamps.filter(fill => fill.color === tint)).toHaveLength(placements.filter(p => p.variantIndex === variant).length)
+    }
+    expect(fills.some(fill => tints.some(tint => tint === fill.color))).toBe(false)
+    editor.dispose()
+  })
+
+  it('discards a cancelled stroke and commits a subsequent single tap', () => {
+    const onScatterProps = vi.fn<NonNullable<Editor2DCallbacks['onScatterProps']>>()
+    const { editor, send, tap } = testEditor({ onScatterProps })
+    editor.setTool('prop-scatter', { scatter })
+    const start = { x: 2000, y: 2400 }, end = { x: 3300, y: 2400 }
+    send('pointerdown', start)
+    send('pointermove', end)
+    send('pointercancel', end)
+    send('pointerup', end)
+    expect(onScatterProps).not.toHaveBeenCalled()
+    tap(start)
+    expect(onScatterProps).toHaveBeenCalledTimes(1)
+    expect(onScatterProps.mock.calls[0][0].length).toBeGreaterThan(0)
+    editor.dispose()
   })
 })

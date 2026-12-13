@@ -1,0 +1,254 @@
+import { readFile } from 'node:fs/promises'
+import * as THREE from 'three'
+import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js'
+import { createBlankWorld, filterWorldForAudience, type PropCategory, type PropV2, type WorldDocumentV2 } from '@sceneweave/core'
+import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ThreeThemePack } from './architecture.js'
+import { buildPropNode } from './prop-adapter.js'
+import { ResourceTracker } from './resource-tracker.js'
+import { StaticPropBatches } from './static-prop-batches.js'
+
+const assetUrl = 'data:model/gltf-binary;base64,Z2xURg=='
+const trackers: ResourceTracker[] = []
+const mounted: StaticPropBatches[] = []
+
+afterEach(() => {
+  for (const batches of mounted.splice(0)) batches.dispose()
+  for (const tracker of trackers.splice(0)) tracker.disposeAll()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+const prop = (index: number, patch: Partial<PropV2> = {}): PropV2 => ({
+  id: `prop-${index}`, name: 'Scattered prop', floorId: 'ground', category: 'crate', layer: 'object', visibility: 'public',
+  positionMm: { x: 2000 + index * 1650, y: 3000 }, elevationMm: 150, rotationDeg: index * 31,
+  sizeMm: { width: 850, height: 620, depth: 650 }, scale: 0.7 + index * 0.04,
+  ...patch,
+})
+
+function fixture(buildProp: ThreeThemePack['buildProp'] = () => null): ThreeThemePack {
+  const surface = { color: '#958066', roughness: 0.86, metalness: 0 }
+  return {
+    id: 'fill-fixture', name: 'Fill fixture', description: 'Static prop draw resources', buildProp,
+    getAtmosphere() { throw new Error('unused') },
+    getSurfaceMaterial: () => surface,
+    getRoofMaterial: () => surface,
+    getWallMaterials: () => ({ exterior: surface, interior: surface, cap: surface, trimColor: '#725740' }),
+    disposeTextures() {},
+  }
+}
+
+function mount(doc: WorldDocumentV2, pack = fixture(), player = false) {
+  const view = filterWorldForAudience(doc, player ? 'player' : 'gm')
+  const tracker = new ResourceTracker()
+  trackers.push(tracker)
+  const root = new THREE.Group()
+  const scene = new THREE.Scene().add(root)
+  const scope = {}
+  const nodes = view.props.map(source => buildPropNode(source, view, pack, tracker, 'balanced', undefined, undefined, undefined, scope))
+  root.add(...nodes)
+  const batches = new StaticPropBatches(root, new Map(nodes.map(node => [node.userData.entity.id, node])))
+  mounted.push(batches)
+  scene.add(batches.group)
+  scene.updateMatrixWorld()
+  return { batches, nodes, root, scene, tracker, view }
+}
+
+function meshes(root: THREE.Object3D): THREE.Mesh[] {
+  const result: THREE.Mesh[] = []
+  root.traverse(node => { if (node instanceof THREE.Mesh) result.push(node) })
+  return result
+}
+
+describe('bulk placement draw resources', () => {
+  it('loads a repeated rigid GLB once per filtered mount and shares it over independent fitted nodes', async () => {
+    vi.stubGlobal('ProgressEvent', Event)
+    const doc = createBlankWorld()
+    const bytes = await readFile(new URL('../../../../public/assets/models/crate.glb', import.meta.url))
+    doc.assets.model = { id: 'model', mimeType: 'model/gltf-binary', dataUrl: `data:model/gltf-binary;base64,${bytes.toString('base64')}` }
+    doc.assets.private = { ...doc.assets.model, id: 'private' }
+    doc.props = Array.from({ length: 12 }, (_, i) => prop(i, {
+      modelAssetId: i === 11 ? 'private' : 'model', visibility: i === 11 ? 'gm' : 'public',
+      ...(i % 2 && { sizeMm: { width: 1500, height: 1230, depth: 1260 } }),
+    }))
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync')
+    const { batches, nodes, root, tracker, view } = mount(doc, fixture(), true)
+    expect(nodes).toHaveLength(11)
+    expect(Object.keys(view.assets)).toEqual(['model'])
+    expect(tracker.getStats()).toEqual({ geometries: 2, materials: 2, textures: 0 })
+    const placeholder = nodes[0].getObjectByName('glb-loading-placeholder')!
+    const disposePlaceholder = vi.spyOn(meshes(placeholder)[0].geometry, 'dispose')
+    await vi.waitFor(() => expect(nodes.every(node => node.getObjectByName('hero-crate'))).toBe(true))
+    expect(load).toHaveBeenCalledOnce()
+    expect(disposePlaceholder).toHaveBeenCalledOnce()
+    const models = nodes.map(node => meshes(node))
+    expect(models[0].length).toBeGreaterThan(2)
+    expect(new Set(models.flatMap(model => model.map(part => part.geometry))).size).toBe(models[0].length)
+    expect(models[1][0]).not.toBe(models[0][0])
+    expect(models[1][0].material).toBe(models[0][0].material)
+    expect(new THREE.Box3().setFromObject(nodes[0]).min.y).toBeCloseTo(0.15)
+    expect(new THREE.Box3().setFromObject(nodes[1]).getSize(new THREE.Vector3()).y)
+      .toBeGreaterThan(new THREE.Box3().setFromObject(nodes[0]).getSize(new THREE.Vector3()).y)
+
+    const sources = root.children
+    batches.renderStable(() => {
+      expect(root.children).toEqual([])
+      const proxies = batches.group.children as THREE.InstancedMesh[]
+      expect(proxies).toHaveLength(models[0].length)
+      expect(proxies.every(proxy => proxy.isInstancedMesh && proxy.count === nodes.length)).toBe(true)
+      const first = proxies.find(proxy => proxy.geometry === models[0][0].geometry)!
+      const actual = new THREE.Matrix4()
+      first.getMatrixAt(1, actual)
+      expect(actual.elements).toEqual(models[1][0].matrixWorld.elements.map(Math.fround))
+      expect(new THREE.Raycaster(new THREE.Vector3(2, 10, 3), new THREE.Vector3(0, -1, 0)).intersectObject(batches.group)).toEqual([])
+    })
+    expect(root.children).toBe(sources)
+    expect(root.getObjectsByProperty('isInstancedMesh', true)).toEqual([])
+
+    const alreadyLoaded = buildPropNode(view.props[0], view, fixture(), tracker, 'balanced')
+    expect(alreadyLoaded.getObjectByName('hero-crate')).toBeDefined()
+    expect(meshes(alreadyLoaded)[0].geometry).toBe(models[0][0].geometry)
+    const second = mount(doc, fixture(), true)
+    await vi.waitFor(() => expect(second.nodes[0].getObjectByName('hero-crate')).toBeDefined())
+    expect(load).toHaveBeenCalledTimes(2)
+    const otherGeometry = meshes(second.nodes[0])[0].geometry
+    expect(otherGeometry).not.toBe(models[0][0].geometry)
+    const release = vi.spyOn(otherGeometry, 'dispose')
+    batches.dispose()
+    tracker.disposeAll()
+    expect(release).not.toHaveBeenCalled()
+  })
+
+  it('leaves animated GLB actors as individual draws', async () => {
+    const doc = createBlankWorld()
+    doc.assets.model = { id: 'model', mimeType: 'model/gltf-binary', dataUrl: assetUrl }
+    doc.props = [prop(0, { modelAssetId: 'model' }), prop(1, { modelAssetId: 'model' })]
+    const geometry = new THREE.BoxGeometry()
+    const material = new THREE.MeshStandardMaterial()
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(async () => {
+      const part = new THREE.Mesh(geometry, material)
+      part.name = 'animated-part'
+      const scene = new THREE.Group().add(part)
+      return { scene, scenes: [scene], animations: [new THREE.AnimationClip('Move', 1)] } as GLTF
+    })
+    const { batches, nodes, root } = mount(doc)
+    await vi.waitFor(() => expect(nodes.every(node => node.getObjectByName('animated-part'))).toBe(true))
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(nodes[1].getObjectByName('animated-part')).not.toBe(nodes[0].getObjectByName('animated-part'))
+    batches.renderStable(() => {
+      expect(root.children).toEqual(nodes)
+      expect(batches.group.children).toHaveLength(0)
+    })
+  })
+
+  it('shares owned procedural templates for bounded seeds across placed scales and rotations', () => {
+    const doc = createBlankWorld()
+    const categories: PropCategory[] = ['flower-patch', 'boulder', 'crate', 'trestle-table']
+    const seeds = [1, 5, 19]
+    doc.props = Array.from({ length: 24 }, (_, index) => prop(index % 12, {
+      id: `fill-${index}`, category: categories[index % categories.length],
+      modelSeed: seeds[index % seeds.length], rotationDeg: index * 19, scale: 0.65 + index * 0.025,
+    }))
+    const build = vi.fn<ThreeThemePack['buildProp']>((_three, _prop, context) => ({
+      object: new THREE.Mesh(new THREE.BoxGeometry(context.rand(), 1, 1), new THREE.MeshStandardMaterial()),
+      ownsDrawResources: true,
+    }))
+    const pack = { ...fixture(build), canShareSeededModel: () => true }
+    const { batches, nodes } = mount(doc, pack)
+    expect(build).toHaveBeenCalledTimes(categories.length * seeds.length)
+    expect(meshes(nodes[0])[0].geometry).toBe(meshes(nodes[12])[0].geometry)
+    expect(meshes(nodes[0])[0].geometry).not.toBe(meshes(nodes[4])[0].geometry)
+    batches.renderStable(() => {
+      const proxies = batches.group.children as THREE.InstancedMesh[]
+      expect(proxies).toHaveLength(categories.length * seeds.length)
+      expect(proxies.every(proxy => proxy.isInstancedMesh && proxy.count === 2)).toBe(true)
+    })
+    expect(nodes[12].scale.x).not.toBe(nodes[0].scale.x)
+    expect(nodes[12].rotation.y).not.toBe(nodes[0].rotation.y)
+  })
+
+  it('uses full fantasy palette templates alongside independent animated lights', () => {
+    const doc = createBlankWorld()
+    const categories: PropCategory[] = ['flower-patch', 'grass-tuft', 'boulder', 'tent', 'barrel', 'crate', 'trestle-table', 'wooden-bench']
+    const seeds = [1, 5, 19]
+    doc.props = categories.flatMap((category, i) => seeds.flatMap((modelSeed, j) => [0, 1].map(copy => prop(0, {
+      id: `${category}-${modelSeed}-${copy}`, category, modelSeed, rotationDeg: 31 + copy * 78, scale: 0.82 + copy * 0.34,
+      positionMm: { x: 1000 + 2200 * i, y: 1000 + j * 3000 + copy * 1400 },
+    }))))
+    doc.props.push(...[0, 1].map(index => prop(index, { id: `fire-${index}`, category: 'campfire', modelSeed: 5 })))
+    const pack = createFantasyMedievalPack()
+    const build = vi.spyOn(pack, 'buildProp')
+    try {
+      const { batches, nodes, root } = mount(doc, pack)
+      expect(build).toHaveBeenCalledTimes(categories.length * seeds.length + 2)
+      const staticNodes = nodes.slice(0, -2)
+      for (let i = 0; i < staticNodes.length; i += 2) {
+        const a = meshes(staticNodes[i]), b = meshes(staticNodes[i + 1])
+        expect(a.map(mesh => mesh.geometry)).toEqual(b.map(mesh => mesh.geometry))
+        expect(a[0]).not.toBe(b[0])
+      }
+      const live = nodes.slice(-2)
+      expect(live.every(node => node.userData.animators.length > 0 && node.getObjectByProperty('isPointLight', true))).toBe(true)
+      expect(meshes(live[0]).some(mesh => Array.isArray(mesh.material) ? false : mesh.material.transparent)).toBe(true)
+      batches.renderStable(() => {
+        expect(root.children).toEqual(live)
+        expect(batches.group.children.every(proxy => proxy instanceof THREE.InstancedMesh)).toBe(true)
+        expect(batches.group.children.length).toBeLessThan(staticNodes.flatMap(meshes).length / 2 + 1)
+        expect(live.every(node => Boolean(node.getObjectByProperty('isPointLight', true)))).toBe(true)
+      })
+      expect(root.children).toEqual(nodes)
+    } finally { pack.disposeTextures() }
+  })
+
+  it('balances overview cells without leaving thin edge strips in their own draw batches', () => {
+    const doc = createBlankWorld({ widthMm: 134_000, heightMm: 134_000 })
+    const positions = [1500, 32_000, 64_000, 66_000, 97_000, 133_000]
+    doc.props = positions.flatMap((x, column) => positions.map((y, row) => prop(0, {
+      id: `site-${column}-${row}`, positionMm: { x, y },
+    })))
+    const geometry = new THREE.BoxGeometry()
+    const material = new THREE.MeshStandardMaterial()
+    const { batches, nodes, root } = mount(doc, fixture(() => ({ object: new THREE.Mesh(geometry, material) })))
+    batches.renderStable(() => {
+      const proxies = batches.group.children as THREE.InstancedMesh[]
+      expect(proxies.map(proxy => proxy.count).sort((a, b) => a - b)).toEqual([4, 8, 8, 16])
+      expect(root.children).toEqual([])
+      for (const proxy of proxies) {
+        proxy.computeBoundingBox()
+        expect(proxy.boundingBox!.getSize(new THREE.Vector3()).x).toBeLessThan(72)
+      }
+    })
+    expect(root.children).toEqual(nodes)
+  })
+
+  it('groups multi-material meshes only with the same ordered material identities', () => {
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 4 }, (_, i) => prop(i))
+    const geometry = new THREE.BoxGeometry()
+    geometry.groups.forEach((group, i) => { group.materialIndex = i % 2 })
+    const wood = new THREE.MeshStandardMaterial({ color: '#bd945a' })
+    const metal = new THREE.MeshStandardMaterial({ color: '#606468', metalness: 0.65 })
+    const glass = new THREE.MeshStandardMaterial({ transparent: true, opacity: 0.7 })
+    const material = [[wood, metal], [wood, metal], [metal, wood], [wood, glass]]
+    const pack = fixture((_three, source) => ({ object: new THREE.Mesh(geometry, material[Number(source.id.slice(5))]) }))
+    const { batches, nodes } = mount(doc, pack)
+    const originals = nodes.map(node => meshes(node)[0])
+    const masks = () => originals.map(mesh => mesh.layers.mask)
+    batches.render(() => {
+      const [batch] = batches.group.children as THREE.InstancedMesh[]
+      expect(batches.group.children).toHaveLength(1)
+      expect(batch.geometry).toBe(geometry)
+      expect(batch.material).toEqual([wood, metal])
+      expect(batch.count).toBe(2)
+      expect(masks()).toEqual([0, 0, 1, 1])
+    })
+    expect(masks()).toEqual([1, 1, 1, 1])
+    material[1].reverse()
+    batches.render(() => {
+      expect((batches.group.children[0] as THREE.InstancedMesh).material).toEqual([metal, wood])
+      expect(masks()).toEqual([1, 0, 0, 1])
+    })
+    expect(masks()).toEqual([1, 1, 1, 1])
+  })
+})

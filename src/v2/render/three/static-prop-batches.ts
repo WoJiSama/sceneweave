@@ -1,16 +1,29 @@
 import * as THREE from 'three'
+import { builtinMaterialColor, type BuiltinMaterialColor } from './builtin-material-color.js'
+import { canInstance } from './instance-transform.js'
 import { buildMergedPropMesh, changedMergeMember, matchesMergedPropMaterial, mergeMember, mergePropMeshKey } from './merged-prop-mesh.js'
 import type { MergedPropMesh, MergeMember } from './merged-prop-mesh.js'
 import type { PropNode3D } from './prop-adapter.js'
 
-type PropMesh = THREE.Mesh<THREE.BufferGeometry, THREE.Material>
-type Member = { source: PropMesh; matrix: THREE.Matrix4 }
+type PropMaterial = THREE.Material | THREE.Material[]
+type PropMesh = THREE.Mesh<THREE.BufferGeometry, PropMaterial>
+type SingleMaterialMesh = THREE.Mesh<THREE.BufferGeometry, THREE.Material>
+type Member = { source: PropMesh; matrix: THREE.Matrix4; color?: BuiltinMaterialColor }
 type Batch = { mesh: THREE.InstancedMesh; members: Member[] }
 type MergedBatch = { mesh: MergedPropMesh; members: MergeMember[] }
-type Candidate = { mesh: PropMesh; location: string }
+type Candidate = { mesh: PropMesh; location: string; color?: BuiltinMaterialColor }
+type StaticPlan = {
+  omitted: Set<THREE.Object3D>
+  partial: PropMesh[]
+  instances: Map<PropMesh, { mesh: THREE.InstancedMesh; index: number }>
+  baked: Set<PropMesh>
+}
 
 // Keep batches local enough for frustum and shadow culling when looking at part of a floor.
 const cellSize = 24
+const overviewCellSize = 64
+const maxOverviewCellSize = 72
+const maxBalancedOverviewSpan = overviewCellSize * 3
 const mergedVertexLimit = 65_535
 const { onBeforeRender, onAfterRender, onBeforeShadow, onAfterShadow } = THREE.Object3D.prototype
 
@@ -34,26 +47,46 @@ function isBatchMaterial(material: THREE.Material): boolean {
     && material.onBeforeRender === THREE.Material.prototype.onBeforeRender
 }
 
+// A pack may opt matching, unlit contact shadows into instancing. General transparent
+// surfaces, including glass and fire, still need Three's individual depth ordering.
+function isGroundDecal(mesh: PropMesh): boolean {
+  const m = mesh.material
+  return mesh.userData.groundDecal === true && !mesh.castShadow && m instanceof THREE.MeshBasicMaterial
+    && m.visible && m.transparent && m.depthTest && !m.depthWrite && m.vertexColors && !m.map && !m.alphaMap
+    && m.blending === THREE.NormalBlending && m.polygonOffset && !m.stencilWrite && !m.clippingPlanes
+    && m.onBeforeCompile === THREE.Material.prototype.onBeforeCompile
+    && m.onBeforeRender === THREE.Material.prototype.onBeforeRender
+}
+
+function hasSingleMaterial(mesh: PropMesh): mesh is SingleMaterialMesh {
+  return !Array.isArray(mesh.material)
+}
+
+function isBatchAppearance(mesh: PropMesh): boolean {
+  const { material, geometry } = mesh
+  if (!Array.isArray(material)) return isBatchMaterial(material)
+  return material.length > 0 && material.every(isBatchMaterial) && geometry.groups.length > 0
+    && geometry.groups.every(group => group.materialIndex !== undefined && Boolean(material[group.materialIndex]))
+}
+
+function sameMaterials(a: PropMaterial, b: PropMaterial): boolean {
+  return Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((material, i) => material === b[i]) : a === b
+}
+
+function batchMaterialColor(material: PropMaterial, checked: Map<THREE.Material, BuiltinMaterialColor | null>): BuiltinMaterialColor | undefined {
+  if (Array.isArray(material)) return
+  const color = builtinMaterialColor(material, checked)
+  if (color && isBatchMaterial(material) && isBatchMaterial(color.base)) return color
+}
+
 function isBatchMesh(node: THREE.Object3D): node is PropMesh {
   return node instanceof THREE.Mesh && Object.getPrototypeOf(node) === THREE.Mesh.prototype
-    && !Array.isArray(node.material) && !(node.geometry instanceof THREE.InstancedBufferGeometry)
+    && !(node.geometry instanceof THREE.InstancedBufferGeometry)
     && Boolean(node.geometry.getAttribute('position')) && !node.morphTargetInfluences
+    && !Object.keys(node.geometry.morphAttributes).length
     && node.layers.mask === 1 && node.frustumCulled && !node.customDepthMaterial && !node.customDistanceMaterial
     && node.onBeforeRender === onBeforeRender && node.onAfterRender === onAfterRender
     && node.onBeforeShadow === onBeforeShadow && node.onAfterShadow === onAfterShadow
-}
-
-function canInstance(matrix: THREE.Matrix4): boolean {
-  // Three's instanced normal calculation supports orthogonal axes and positive determinant.
-  const e = matrix.elements
-  const [a, b, c, , d, f, g, , h, i, j] = e
-  const aa = a * a + b * b + c * c
-  const bb = d * d + f * f + g * g
-  const cc = h * h + i * i + j * j
-  return Number.isFinite(e[12] + e[13] + e[14]) && matrix.determinant() > 0
-    && Math.abs(a * d + b * f + c * g) <= 1e-7 * Math.sqrt(aa * bb)
-    && Math.abs(a * h + b * i + c * j) <= 1e-7 * Math.sqrt(aa * cc)
-    && Math.abs(d * h + f * i + g * j) <= 1e-7 * Math.sqrt(bb * cc)
 }
 
 function isVisible(node: THREE.Object3D, root: THREE.Group): boolean {
@@ -64,12 +97,37 @@ function isVisible(node: THREE.Object3D, root: THREE.Group): boolean {
   return false
 }
 
+function fixedCells(size: number): (x: number, z: number) => string {
+  return (x, z) => `${Math.floor(x / size)}/${Math.floor(z / size)}`
+}
+
+function overviewCells(props: Iterable<PropNode3D>): (x: number, z: number) => string {
+  let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity
+  for (const { position: { x, z } } of props) {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) continue
+    minX = Math.min(minX, x)
+    minZ = Math.min(minZ, z)
+    maxX = Math.max(maxX, x)
+    maxZ = Math.max(maxZ, z)
+  }
+  const width = maxX - minX, depth = maxZ - minZ
+  // Preserve established local culling on broad floors.
+  if (Math.max(width, depth) > maxBalancedOverviewSpan) return fixedCells(overviewCellSize)
+  const columns = Math.max(1, Math.ceil(width / maxOverviewCellSize))
+  const rows = Math.max(1, Math.ceil(depth / maxOverviewCellSize))
+  const stepX = Math.max(overviewCellSize, width / columns), stepZ = Math.max(overviewCellSize, depth / rows)
+  // Align to this layout and absorb a thin remainder cell within the culling budget.
+  return (x, z) => `${Math.min(columns - 1, Math.floor((x - minX) / stepX))}/${Math.min(rows - 1, Math.floor((z - minZ) / stepZ))}`
+}
+
 /** A render-only sibling of the authoritative floor hierarchy. */
 export class StaticPropBatches {
   readonly group = new THREE.Group()
   private readonly batches: Batch[] = []
   private readonly merged: MergedBatch[] = []
   private readonly moving = new WeakSet<PropMesh>()
+  private plan?: StaticPlan
+  private readonly moved = new Set<PropNode3D>()
   private dirty = true
 
   constructor(private readonly root: THREE.Group, private readonly props: ReadonlyMap<string, PropNode3D>) {
@@ -84,7 +142,17 @@ export class StaticPropBatches {
 
   private readonly invalidate = () => { this.dirty = true }
 
+  invalidateFast(): void {
+    if (this.plan) this.invalidate()
+  }
+
+  move(prop: PropNode3D): void {
+    if (this.plan) this.moved.add(prop)
+  }
+
   private clear(): void {
+    this.plan = undefined
+    this.moved.clear()
     for (const { mesh } of this.batches) mesh.dispose()
     this.batches.length = 0
     for (const { mesh } of this.merged) mesh.geometry.dispose()
@@ -101,13 +169,14 @@ export class StaticPropBatches {
     }
   }
 
-  private rebuild(): void {
+  private rebuild(stable = false): void {
     this.clear()
     this.dirty = false
     const buckets = new Map<string, Candidate[]>()
-    const mergeBuckets = new Map<string, PropMesh[]>()
+    const mergeBuckets = new Map<string, SingleMaterialMesh[]>()
+    const checked = new Map<THREE.Material, BuiltinMaterialColor | null>()
     const considerMerge = ({ mesh, location }: Candidate) => {
-      if (this.moving.has(mesh)) return
+      if (this.moving.has(mesh) || !hasSingleMaterial(mesh)) return
       const appearance = mergePropMeshKey(mesh)
       if (appearance === undefined) return
       const key = `${location}/${appearance}`
@@ -115,18 +184,25 @@ export class StaticPropBatches {
       if (bucket) bucket.push(mesh)
       else mergeBuckets.set(key, [mesh])
     }
+    const cellFor = stable ? overviewCells(this.props.values()) : fixedCells(cellSize)
     for (const prop of this.props.values()) {
-      if (prop.userData.animators.length || !isVisible(prop, this.root)) continue
+      const animated = prop.userData.animators.length > 0
+      if (prop.userData.staticBatchingDisabled || (!stable && animated) || !isVisible(prop, this.root)) continue
       const { x, z } = prop.position
-      const cell = `${Math.floor(x / cellSize)}/${Math.floor(z / cellSize)}`
+      const cell = cellFor(x, z)
       prop.traverseVisible(node => {
-        if (!isBatchMesh(node) || !isBatchMaterial(node.material) || !isVisible(node, this.root)) return
-        const candidate = { mesh: node, location: `${cell}/${+node.castShadow}/${+node.receiveShadow}` }
+        if (!isBatchMesh(node) || !isVisible(node, this.root)) return
+        const decal = stable && isGroundDecal(node)
+        if (animated && !decal && node.userData.staticPart !== true) return
+        if (!decal && !isBatchAppearance(node)) return
+        const color = decal ? undefined : batchMaterialColor(node.material, checked)
+        const candidate = { mesh: node, location: `${cell}/${+node.castShadow}/${+node.receiveShadow}`, color }
         if (!canInstance(node.matrixWorld)) {
           considerMerge(candidate)
           return
         }
-        const key = `${candidate.location}/${node.geometry.id}/${node.material.id}`
+        const material = Array.isArray(node.material) ? `[${node.material.map(material => material.id).join(',')}]` : (color?.base ?? node.material).id
+        const key = `${candidate.location}/${node.geometry.id}/${material}`
         const bucket = buckets.get(key)
         if (bucket) bucket.push(candidate)
         else buckets.set(key, [candidate])
@@ -138,14 +214,18 @@ export class StaticPropBatches {
         continue
       }
       const first = sources[0].mesh
-      const mesh = new THREE.InstancedMesh(first.geometry, first.material, sources.length)
+      const material = Array.isArray(first.material) ? [...first.material] : sources[0].color?.base ?? first.material
+      const mesh = new THREE.InstancedMesh(first.geometry, material, sources.length)
+      mesh.raycast = () => {}
       mesh.castShadow = first.castShadow
       mesh.receiveShadow = first.receiveShadow
-      const members = sources.map(({ mesh: source }, index) => {
+      const members = sources.map(({ mesh: source, color }, index) => {
         mesh.setMatrixAt(index, source.matrixWorld)
-        return { source, matrix: source.matrixWorld.clone() }
+        if (color) mesh.setColorAt(index, color.multiplier)
+        return { source, matrix: source.matrixWorld.clone(), color }
       })
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
       mesh.computeBoundingSphere()
       this.group.add(mesh)
       this.batches.push({ mesh, members })
@@ -164,30 +244,103 @@ export class StaticPropBatches {
       }
       this.addMergedBatch(sources.slice(start))
     }
+    if (stable) this.plan = this.compilePlan()
   }
 
-  private addMergedBatch(sources: PropMesh[]): void {
+  private compilePlan(): StaticPlan {
+    const instances: StaticPlan['instances'] = new Map()
+    const baked = new Set<PropMesh>()
+    for (const { mesh, members } of this.batches) {
+      members.forEach(({ source }, index) => instances.set(source, { mesh, index }))
+    }
+    for (const { members } of this.merged) for (const { source } of members) baked.add(source)
+    const omitted = new Set<THREE.Object3D>()
+    const partial: PropMesh[] = []
+    for (const prop of this.props.values()) {
+      const start = partial.length
+      let complete = !prop.userData.animators.length
+      prop.traverseVisible(node => {
+        if (node instanceof THREE.Mesh && (instances.has(node) || baked.has(node))) partial.push(node)
+        else if (!(node instanceof THREE.Group || node.type === 'Object3D')) complete = false
+      })
+      if (complete && partial.length > start) {
+        omitted.add(prop)
+        partial.length = start
+      }
+    }
+    return { omitted, partial, instances, baked }
+  }
+
+  private applyMoves(plan: StaticPlan): void {
+    const changed = new Set<THREE.InstancedMesh>()
+    for (const prop of this.moved) {
+      prop.updateWorldMatrix(true, true)
+      prop.traverse(node => {
+        if (!(node instanceof THREE.Mesh)) return
+        if (plan.baked.has(node)) {
+          // Bake only once more, leaving this moving piece out of the next merge.
+          this.moving.add(node)
+          this.invalidate()
+        }
+        const slot = plan.instances.get(node)
+        if (!slot) return
+        if (!canInstance(node.matrixWorld)) { this.invalidate(); return }
+        slot.mesh.setMatrixAt(slot.index, node.matrixWorld)
+        changed.add(slot.mesh)
+      })
+    }
+    for (const mesh of changed) {
+      mesh.instanceMatrix.needsUpdate = true
+      mesh.computeBoundingSphere()
+    }
+    this.moved.clear()
+  }
+
+  /** Scope the compact draw list to matrix updates and rendering. No reparenting,
+   * no persistent visibility edits, and no extra objects in the export hierarchy. */
+  renderStable(draw: () => void): void {
+    if (!this.dirty && this.plan && this.moved.size) this.applyMoves(this.plan)
+    if (this.dirty || !this.plan) {
+      this.root.updateWorldMatrix(true, true)
+      this.rebuild(true)
+    }
+    const { omitted, partial } = this.plan!
+    const children = this.root.children
+    this.root.children = children.filter(child => !omitted.has(child))
+    for (const source of partial) source.layers.disableAll()
+    try {
+      draw()
+    } finally {
+      this.root.children = children
+      for (const source of partial) source.layers.set(0)
+    }
+  }
+
+  private addMergedBatch(sources: SingleMaterialMesh[]): void {
     if (sources.length < 4) return
     const members = sources.map(mergeMember)
     const mesh = buildMergedPropMesh(members)
     if (!mesh) return
+    mesh.raycast = () => {}
     this.group.add(mesh)
     this.merged.push({ mesh, members })
   }
 
   /** The caller updates world matrices once before preparing the batches. */
   render(draw: () => void): void {
-    if (this.dirty) this.rebuild()
+    if (this.dirty || this.plan) this.rebuild()
+    const checked = new Map<THREE.Material, BuiltinMaterialColor | null>()
     for (const { mesh, members } of this.batches) {
-      if (Array.isArray(mesh.material) || !isBatchMaterial(mesh.material)) {
+      if (!isBatchAppearance(mesh)) {
         this.invalidate()
         break
       }
       let changed = false
       for (let i = 0; i < members.length; i++) {
-        const { source, matrix } = members[i]
+        const { source, matrix, color } = members[i]
+        const current = batchMaterialColor(source.material, checked)
         const moved = !matrix.equals(source.matrixWorld)
-        if (source.geometry !== mesh.geometry || source.material !== mesh.material
+        if (source.geometry !== mesh.geometry || current !== color || !sameMaterials(current?.base ?? source.material, mesh.material)
           || source.castShadow !== mesh.castShadow || source.receiveShadow !== mesh.receiveShadow
           || !isBatchMesh(source) || !isVisible(source, this.root)
           || (moved && !canInstance(source.matrixWorld))) {

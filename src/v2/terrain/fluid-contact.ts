@@ -1,0 +1,251 @@
+import {
+  getTacticalGrid, getTokenFootprintMm, measureFluidCenterlineMm, projectFluidCenterlineSegmentMm, propRotationAxes,
+  type BoundsMm, type FluidCenterlineSegmentMm, type FluidContactBankV2, type MaterialCategory, type PointMm, type WorldViewV2,
+} from '@sceneweave/core'
+import { bridgePlankCornersMm, measureFluidBridgeDeckMm, sliceBridgePlankMm, type FluidBridgeGroundSampler } from './fluid-bridge.js'
+import { advance, difference, fluidRing, mix, padBounds, pointBounds, segmentBounds, smoothstep01, spatialIndex, unit, type FluidRing } from './fluid-geometry.js'
+import { hasNonZeroHeightfield } from './heightfield.js'
+import { createTerrainProvider } from './provider.js'
+
+export function materialBank(material: MaterialCategory): FluidContactBankV2 {
+  switch (material) {
+    case 'wood-floor': case 'bridge-timber': return 'wood'
+    case 'path-cobble': case 'stone-floor': return 'masonry'
+    case 'basalt-floor': case 'ground-rock': return 'rock'
+    case 'ground-gravel': case 'path-gravel': return 'sand'
+    default: return 'soil'
+  }
+}
+
+interface SolidContact {
+  shape: FluidRing
+  lowMm: number
+  highMm: number
+  bank?: FluidContactBankV2
+  rank: number
+  protected: boolean
+  contactLevelMm?: number
+  obstacle?: { center: PointMm; radiusMm: number; minExposureMm?: number; ellipse?: RockEllipse }
+}
+
+interface RockEllipse {
+  cos: number
+  sin: number
+  halfWidthMm: number
+  halfDepthMm: number
+}
+
+interface FluidContactOptions {
+  nearby(bounds: BoundsMm): boolean
+  isFullyMasked(ring: FluidRing): boolean
+  bridgeGroundHeightMm?: FluidBridgeGroundSampler
+  flatGroundHeightMm: FluidBridgeGroundSampler
+  pierBottomMm: number
+  liquidLevelsAt(bounds: BoundsMm, lowMm: number, highMm: number): number[]
+}
+
+const CONTACT_REACH_MM = 120
+const ZERO_REACTION = { obstacle01: 0, wake01: 0, turn: 0 }
+
+function rectangle(center: PointMm, axis: PointMm, alongMm: number, acrossMm: number) {
+  const across = { x: -axis.y, y: axis.x }
+  const at = (a: number, b: number) => advance(advance(center, axis, a * alongMm / 2), across, b * acrossMm / 2)
+  return fluidRing([at(-1, -1), at(1, -1), at(1, 1), at(-1, 1)])
+}
+
+function ringDistance(shape: FluidRing, point: PointMm, limitMm = Infinity): number {
+  if (shape.contains(point)) return 0
+  return shape.index.nearest(point, edge => projectFluidCenterlineSegmentMm(edge, point), limitMm)?.separationMm ?? Infinity
+}
+
+function rockDistanceMm({ cos, sin, halfWidthMm, halfDepthMm }: RockEllipse, offset: PointMm): number {
+  const x = (offset.x * cos + offset.y * sin) / halfWidthMm
+  const y = (offset.y * cos - offset.x * sin) / halfDepthMm
+  const scaled = Math.hypot(x, y)
+  // Outside the ellipse, convert the normalized distance using the local gradient.
+  return scaled <= 1 ? 0 : scaled * (scaled - 1) / Math.hypot(x / halfWidthMm, y / halfDepthMm)
+}
+
+function rockExtentMm({ cos, sin, halfWidthMm, halfDepthMm }: RockEllipse, x: number, y: number): number {
+  return Math.min(2500, Math.hypot((x * cos + y * sin) * halfWidthMm, (y * cos - x * sin) * halfDepthMm))
+}
+
+export function createFluidContacts(view: WorldViewV2, options: FluidContactOptions) {
+  const { nearby, isFullyMasked, pierBottomMm, liquidLevelsAt } = options
+  const grid = getTacticalGrid(view)
+  const solids: SolidContact[] = []
+  const add = (solid: SolidContact) => { if (!isFullyMasked(solid.shape)) solids.push(solid) }
+  for (const room of view.rooms) {
+    if (room.polygonMm.length < 3) continue
+    const shape = fluidRing(room.polygonMm)
+    if (nearby(shape.bounds)) add({ shape, lowMm: -Infinity, highMm: room.elevationMm, rank: 6,
+      bank: materialBank(room.floorMaterial), protected: true })
+  }
+  for (const wall of view.walls) {
+    const length = Math.hypot(wall.endMm.x - wall.startMm.x, wall.endMm.y - wall.startMm.y)
+    if (!length || !nearby(padBounds(segmentBounds(wall.startMm, wall.endMm), wall.thicknessMm / 2))) continue
+    const axis = unit(difference(wall.endMm, wall.startMm))
+    const shape = rectangle(advance(wall.startMm, axis, length / 2), axis, length, wall.thicknessMm)
+    add({ shape, lowMm: wall.elevationMm - CONTACT_REACH_MM, highMm: wall.elevationMm + wall.heightMm,
+      bank: wall.style === 'timber-cabin' ? 'wood' : 'masonry', rank: 7, protected: true })
+  }
+
+  const datumMm = view.floor.elevationMm
+  // Match the authored elevation offset used for grounded 3D props on sculpted floors.
+  const sculpted = hasNonZeroHeightfield(view.floor.heightfield)
+  const terrain = sculpted || (!options.bridgeGroundHeightMm && view.environment.stageMode === 'landscape') ? createTerrainProvider(view) : undefined
+  const sampleGroundMm: FluidBridgeGroundSampler = options.bridgeGroundHeightMm ?? (terrain
+    ? point => terrain.getGroundHeightAt(point.x / 1000, point.y / 1000) * 1000 : options.flatGroundHeightMm)
+  for (const prop of view.props) {
+    const { width, depth } = prop.token ? getTokenFootprintMm(prop.token, grid) : prop.sizeMm
+    const scale = prop.scale ?? 1
+    const radiusMm = Math.min(2500, Math.hypot(width, depth) * scale / 2)
+    if (!nearby(pointBounds(prop.positionMm, Math.hypot(width, depth) * scale / 2))) continue
+    const { cos, sin } = propRotationAxes(prop.rotationDeg)
+    const shape = rectangle(prop.positionMm, { x: cos, y: sin }, width * scale, depth * scale)
+    const ground = sculpted && terrain && !prop.roomId ? terrain.getGroundHeightAt(prop.positionMm.x / 1000, prop.positionMm.y / 1000) * 1000 : datumMm
+    const lowMm = prop.elevationMm + ground - datumMm
+    const highMm = lowMm + prop.sizeMm.height * scale
+    const rock = prop.volumeKind === 'rock' || prop.category === 'boulder'
+    const bank = prop.fluidContact ?? (rock ? 'rock' : undefined)
+    // Keep the solid footprint for spatial checks. Only the fluid response uses the rock silhouette.
+    const ellipse = rock ? { cos, sin, halfWidthMm: Math.max(0.5, width * scale / 2), halfDepthMm: Math.max(0.5, depth * scale / 2) } : undefined
+    add({ shape, lowMm, highMm, bank, rank: 5, protected: false,
+      obstacle: prop.sizeMm.height > 0 && prop.volumeKind !== 'flat' && !prop.token ? { center: prop.positionMm, radiusMm, ellipse } : undefined })
+  }
+
+  function addPathStrip(span: FluidCenterlineSegmentMm, startMm: number, endMm: number, width: number, highMm: number, bank: FluidContactBankV2) {
+    if (endMm <= startMm || !nearby(padBounds(spanBounds(span), width / 2))) return
+    const center = advance(span.startMm, span.flow, (startMm + endMm) / 2 - span.distanceMm)
+    const shape = rectangle(center, span.flow, endMm - startMm, width)
+    add({ shape, lowMm: -Infinity, highMm, bank, rank: 4, protected: true })
+  }
+
+  function addBridge(path: WorldViewV2['paths'][number], bank: FluidContactBankV2) {
+    if (!path.centerlineMm.some((point, i, all) => i > 0 && nearby(padBounds(segmentBounds(all[i - 1], point), path.widthMm / 2)))) return
+    const measured = measureFluidBridgeDeckMm(path, sampleGroundMm)
+    if (!measured) return
+    const deck = measured
+    const { lengthMm, approachMm } = deck
+    function addApproach(startMm: number, endMm: number) {
+      const a = deck.widthAt(startMm) / 2, b = deck.widthAt(endMm) / 2
+      const corners = [deck.pointAt(startMm, a), deck.pointAt(startMm, -a), deck.pointAt(endMm, -b), deck.pointAt(endMm, b)]
+      const shape = fluidRing(corners)
+      const highMm = Math.max(...corners.map(point => point.elevationMm))
+      if (nearby(shape.bounds)) add({ shape, lowMm: -Infinity, highMm, bank, rank: 4, protected: true })
+    }
+
+    const rampSteps = Math.max(2, Math.ceil(approachMm / 230))
+    const rampStep = approachMm / rampSteps
+    for (const base of [0, lengthMm - approachMm]) {
+      for (let i = 0; i < rampSteps; i++) addApproach(base + i * rampStep, base + (i + 1) * rampStep)
+    }
+    for (const corners of bridgePlankCornersMm(deck)) {
+      let x = Infinity, y = Infinity, maxX = -Infinity, maxY = -Infinity, lowMm = Infinity, highMm = -Infinity
+      for (const corner of corners) {
+        x = Math.min(x, corner.x)
+        y = Math.min(y, corner.z)
+        maxX = Math.max(maxX, corner.x)
+        maxY = Math.max(maxY, corner.z)
+        lowMm = Math.min(lowMm, corner.y)
+        highMm = Math.max(highMm, corner.y)
+      }
+      for (const level of liquidLevelsAt({ x, y, width: maxX - x, height: maxY - y }, lowMm, highMm)) {
+        const slice = sliceBridgePlankMm(corners, level)
+        if (slice.length < 3) continue
+        add({ shape: fluidRing(slice), lowMm: level, highMm: level, contactLevelMm: level, bank, rank: 4, protected: true })
+      }
+    }
+    for (const { centerMm, topMm, widthMm } of deck.piers) {
+      if (topMm <= pierBottomMm || !nearby(pointBounds(centerMm, widthMm / 2))) continue
+      add({ shape: rectangle(centerMm, { x: 1, y: 0 }, widthMm, widthMm), lowMm: pierBottomMm,
+        highMm: topMm, rank: 5, bank, protected: false, obstacle: { center: centerMm, radiusMm: widthMm * Math.SQRT1_2, minExposureMm: 0 } })
+    }
+  }
+
+  for (const path of view.paths) {
+    const bank = materialBank(path.material)
+    if (path.kind === 'bridge') {
+      addBridge(path, bank)
+      continue
+    }
+    const spans = measureFluidCenterlineMm(path.centerlineMm)
+    const last = spans.at(-1)
+    if (!last) continue
+    const lengthMm = last.distanceMm + last.lengthMm
+    const elevationAt = (distanceMm: number) => mix(path.fromElevationMm ?? path.elevationMm,
+      path.toElevationMm ?? path.elevationMm, distanceMm / lengthMm)
+    for (const span of spans) addPathStrip(span, span.distanceMm, span.distanceMm + span.lengthMm, path.widthMm,
+      elevationAt(span.distanceMm + span.lengthMm / 2), bank)
+  }
+
+  const index = spatialIndex(solids, contact => contact.shape.bounds)
+  const obstacleIndex = spatialIndex(solids.filter(solid => solid.obstacle), solid =>
+    padBounds(solid.shape.bounds, Math.min(6000, solid.obstacle!.radiusMm * 5 + 400)))
+
+  function at(point: PointMm, surfaceMm: number): SolidContact | undefined {
+    let best: SolidContact | undefined, bestDistance = Infinity
+    index.search(pointBounds(point, CONTACT_REACH_MM), contact => {
+      if ((!contact.bank && !contact.protected) || contact.lowMm > surfaceMm + 1 || contact.highMm < surfaceMm - 35) return
+      if (contact.contactLevelMm !== undefined && contact.contactLevelMm !== surfaceMm) return
+      const reachMm = contact.contactLevelMm === undefined ? CONTACT_REACH_MM : 0.001
+      const distance = ringDistance(contact.shape, point, reachMm)
+      if (distance > reachMm) return
+      if (!best || contact.rank > best.rank || contact.rank === best.rank && distance < bestDistance) {
+        best = contact
+        bestDistance = distance
+      }
+    })
+    return best
+  }
+
+  function cuts(span: FluidCenterlineSegmentMm, insert: (distance: number) => void) {
+    index.search(padBounds(spanBounds(span), CONTACT_REACH_MM), solid => {
+      if (solid.bank || solid.protected) solid.shape.cuts(span, insert)
+    })
+  }
+
+  function blocksDecoration(point: PointMm, radiusMm: number): boolean {
+    return index.search(pointBounds(point, radiusMm), solid => ringDistance(solid.shape, point, radiusMm + 1e-6) <= radiusMm)
+  }
+
+  function reaction(point: PointMm, levelMm: number, flow: PointMm) {
+    let obstacle01 = 0, wake01 = 0, turn = 0
+    obstacleIndex.search(pointBounds(point), solid => {
+      const { center, radiusMm, minExposureMm = 12, ellipse } = solid.obstacle!
+      if (solid.lowMm > levelMm || solid.highMm < levelMm + minExposureMm) return
+      const offset = difference(point, center)
+      const side = offset.y * flow.x - offset.x * flow.y
+      const crossMm = ellipse ? rockExtentMm(ellipse, -flow.y, flow.x) : radiusMm
+      const fringeMm = ellipse ? Math.min(radiusMm, ellipse.halfWidthMm, ellipse.halfDepthMm) : radiusMm
+      const distance = ellipse ? rockDistanceMm(ellipse, offset) : ringDistance(solid.shape, point, radiusMm + 150)
+      const obstacle = 1 - smoothstep01(distance / (fringeMm * 0.7 + 100))
+      if (obstacle > obstacle01) {
+        obstacle01 = obstacle
+        turn = Math.sign(side) * obstacle * smoothstep01(Math.abs(side) / Math.max(1, crossMm)) * 0.85
+      }
+      if (!flow.x && !flow.y) return
+      const longMm = ellipse ? rockExtentMm(ellipse, flow.x, flow.y) : radiusMm
+      const along = offset.x * flow.x + offset.y * flow.y - (ellipse ? longMm * 0.45 : 0)
+      const lengthMm = Math.min(5500, longMm * 2 + crossMm * 3 + 300)
+      if (along <= 0 || along >= lengthMm) return
+      const width = crossMm * (0.65 + 0.65 * along / lengthMm) + 30
+      const wake = smoothstep01(along / Math.max(crossMm, 1)) * (1 - smoothstep01(along / lengthMm)) * (1 - smoothstep01(Math.abs(side) / width))
+      wake01 = Math.max(wake01, wake)
+    })
+    return obstacle01 || wake01 ? { obstacle01, wake01, turn } : ZERO_REACTION
+  }
+
+  // Match the same spatial query as reaction(). Preserve traversal order for overlapping wakes.
+  function obstacleInputs(bounds: BoundsMm) {
+    const inputs: unknown[] = []
+    obstacleIndex.search(bounds, ({ shape, lowMm, highMm, obstacle }) => {
+      inputs.push([shape.points, lowMm, highMm, obstacle])
+    })
+    return inputs
+  }
+
+  return { at, cuts, blocksDecoration, reaction, obstacleInputs }
+}
+
+function spanBounds({ startMm, endMm }: FluidCenterlineSegmentMm) { return segmentBounds(startMm, endMm) }

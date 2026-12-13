@@ -1,0 +1,41 @@
+.sw-map-settings { display: grid; gap: 12px; }
+.sw-map-settings p, .sw-map-settings summary, .sw-map-settings output, .sw-export-metric {
+  margin: 0;
+  color: var(--sw-muted);
+  line-height: 1.6;
+  font-size: .81rem;
+}
+.sw-map-settings summary { cursor: pointer; }
+.sw-map-settings .sw-measure-readout { color: var(--sw-gold); font-variant-numeric: tabular-nums; }
+.sw-measure-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(116px, 100%), 1fr));
+  gap: 8px;
+  align-items: end;
+}
+.sw-map-preview { position: relative; border: 1px solid var(--sw-line); border-radius: 8px; overflow: hidden; }
+.sw-map-preview canvas { display: block; width: 100%; height: clamp(190px, 34dvh, 360px); }
+.sw-map-preview canvas[data-active="true"] { cursor: crosshair; touch-action: none; }
+.sw-map-preview > button { position: absolute; top: 5px; right: 5px; }
+.sw-map-presets, .sw-map-presets > div { display: flex; gap: 4px; flex-wrap: wrap; }
+.sw-map-presets { margin: 8px 0; }
+.sw-map-settings .sw-modal-actions { gap: 6px 10px; }
+.sw-map-settings .sw-modal-actions input[type="text"] { width: auto; flex: 1; }
+.sw-crop-settings { display: grid; width: 100%; gap: 8px; }
+.sw-crop-settings .sw-field { display: grid; justify-items: start; gap: 4px; }
+.sw-crop-settings .sw-map-preview canvas { height: clamp(200px, 33dvh, 330px); }
+.sw-export-settings .sw-export-metric { width: 100%; }
+.sw-measure-fields .sw-field span { overflow-wrap: anywhere; }
+.sw-telemetry .sw-map-size { color: var(--sw-gold); }
+.sw-floor-controls .sw-quick-player { color: var(--sw-gold); }
+.sw-region-row, .sw-player-image + .sw-modal-actions { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
+.sw-region-row { padding-block: 8px; border-top: 1px solid var(--sw-line); }
+.sw-region-row .sw-item-info { overflow-wrap: anywhere; }
+.sw-player-image { display: grid; place-items: center; min-height: 140px; background: #17130f; border-radius: 8px; overflow: hidden; }
+.sw-player-image img { display: block; max-width: 100%; max-height: min(55dvh, 580px); object-fit: contain; }
+.sw-map-settings:has(.sw-player-image) select { width: auto; margin-left: auto; }
+.sw-player-image + .sw-modal-actions a { text-decoration: none; }
+@media (max-width: 550px) {
+  .sw-measure-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sw-map-settings .sw-segmented { flex-wrap: wrap; }
+}

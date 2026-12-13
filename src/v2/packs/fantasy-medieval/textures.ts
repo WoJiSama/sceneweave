@@ -306,17 +306,24 @@ function ground(colors: [string, string, string], detail: GroundDetail): Recipe 
       return
     }
     if (detail === 'rock') {
-      for (let row = 0; row < 16; row++) {
-        const phase = rand() * TAU
-        const y = row * TILE / 16 + rand() * 8
-        const points = Array.from({ length: 33 }, (_, i): XY => {
-          const t = i / 32
-          return [t * TILE, y + 7 * Math.sin(t * TAU + phase) + 2.4 * Math.sin(t * TAU * 4 + phase)]
+      // Broken strata with occasional cross fractures. Wrap short marks over all four tile edges.
+      for (let i = 0; i < 47; i++) {
+        const x = rand() * TILE, y = rand() * TILE
+        const length = 8 + rand() ** 1.6 * 70
+        const heading = (i % 4 === 0 ? -0.98 : 0.36) + (rand() - 0.5) * 0.72
+        const dx = Math.cos(heading), dy = Math.sin(heading)
+        const count = 4 + Math.floor(length / 10)
+        const width = 0.55 + rand() * 1.35
+        const path = Array.from({ length: count + 1 }, (_, k): XY => {
+          const s = length * (k / count - 0.5)
+          const shift = (rand() - 0.5) * (k % 2 === 0 ? 7 : 3.4)
+          return [dx * s + dy * shift, dy * s - dx * shift]
         })
-        for (const shift of [-TILE, 0, TILE]) {
-          line(channels, points.map(([x, py]) => [x, py + shift]), ['#504c43', 94, 242], 1.6, 0.65)
-          line(channels, points.map(([x, py]) => [x, py + shift - 2]), ['#b6a994', 189, 208], 1.0, 0.68)
-        }
+        tileMark(x, y, length / 2 + 6, (u, v) => {
+          const fracture = path.map(([px, py]): XY => [px + u, py + v])
+          line(channels, fracture, ['#514f49', 87, 242], width, 0.54)
+          line(channels, fracture.map(([px, py]) => [px + dy, py - dx]), ['#c6bb9f', 184, 209], width * 0.6, 0.46)
+        })
       }
     }
     const patches = periodicNoise(6, rand)

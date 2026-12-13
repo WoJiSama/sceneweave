@@ -89,6 +89,34 @@ function buildSampleRoomWorld() {
 }
 
 describe('Cross-project template library (Wave D2)', () => {
+  it('collects alternate token pose assets and remaps their references when stamping', () => {
+    const source = new WorldStore(createBlankWorld())
+    const floorId = source.getSnapshot().floors[0].id
+    const sizeMm = { width: 1200, depth: 1600, height: 850 }
+    const asset = { id: 'miniature-model', mimeType: 'model/gltf-binary', dataUrl: VALID_GLB_DATA_URL } as const
+    const image = { mimeType: 'image/png', dataUrl: VALID_PNG_DATA_URL, pixelWidth: 1, pixelHeight: 1 } as const
+    const added = source.placeMapToken({
+      floorId, name: 'Burrower', positionMm: { x: 2000, y: 1500 }, footprint: { mode: 'cells', columns: 1, rows: 1 },
+      assets: [asset, { ...image, id: 'crawl-png' }, { ...image, id: 'alert-png' }],
+      appearance: { poseId: 'crawl', poses: [
+        { id: 'crawl', name: 'Crawl', modelAssetId: asset.id, textureAssetId: 'crawl-png', sizeMm },
+        { id: 'alert', name: 'Alert', modelAssetId: asset.id, textureAssetId: 'alert-png', sizeMm },
+      ] },
+    })!
+    const extracted = extractGroupTemplate(source.getSnapshot(), floorId, [{ kind: 'prop', id: added }], 'Burrower')
+    expect(Object.keys(extracted.assets).sort()).toEqual(['alert-png', 'crawl-png', 'miniature-model'])
+    const destination = new WorldStore(createBlankWorld())
+    expect(destination.upsertAsset({ ...asset, id: 'alert-png' })).toBe(true)
+    const stamped = stampTemplateOntoStore(destination, { ...extracted, id: 'token-set', createdAt: 0, updatedAt: 0 }, floorId, { x: 2000, y: 2000 })
+    expect(stamped.ok).toBe(true)
+    const token = destination.getSnapshot().props[0]
+    expect(token.token?.appearance?.poses[1].textureAssetId).not.toBe('alert-png')
+    expect(destination.setMapTokenPose(token.id, 'alert')).toBe(true)
+    const active = destination.getSnapshot().props[0]
+    expect(destination.getSnapshot().assets[active.textureAssetId!]).toMatchObject(image)
+    expect(destination.getSnapshot().assets['alert-png']).toMatchObject({ mimeType: 'model/gltf-binary' })
+  })
+
   it('supports IndexedDB CRUD and graceful memory fallback', async () => {
     Object.defineProperty(globalThis, 'indexedDB', { value: new IDBFactory(), configurable: true, writable: true })
     Object.defineProperty(globalThis, 'IDBKeyRange', { value: IDBKeyRange, configurable: true, writable: true })
@@ -151,6 +179,24 @@ describe('Cross-project template library (Wave D2)', () => {
       expect(targetStore.getSnapshot().lights.length).toBe(0)
       expect(targetStore.getSnapshot().notes.length).toBe(0)
     }
+  })
+
+  it('preserves a street unit and rotates its ridge and chimney when reused as a room', () => {
+    const { store, roomId, floorId } = buildSampleRoomWorld()
+    const roof = { style: 'gable', material: 'slate', ridgeAxis: 'x', pitchDeg: 32, overhangMm: 140,
+      hasChimney: true, chimneyPositionMm: { x: 4900, y: 3500 } } as const
+    const unit = { storeys: 3, roofTone: 'plum', wallStyle: 'ruins-stone', terrace: 'garden', roof } as const
+    expect(store.updateRoomFrontage(roomId, unit)).toBe(true)
+    const template = { ...extractRoomTemplate(store.getSnapshot(), roomId), id: 'row-house', createdAt: 1, updatedAt: 1 }
+    const target = new WorldStore(createBlankWorld())
+    const result = stampTemplateOntoStore(target, template, floorId, { x: 8000, y: 7000 }, 1)
+    expect(result.ok).toBe(true)
+    const rotated = target.getSnapshot()
+    expect(rotated.rooms[0].frontage).toEqual({ ...unit,
+      roof: { ...roof, ridgeAxis: 'y', chimneyPositionMm: { x: 8000, y: 7900 } } })
+    expect(rotated.buildings[0].roof).toEqual(rotated.rooms[0].frontage?.roof)
+    expect(target.undo()).toBe(true)
+    expect(target.getSnapshot().rooms).toHaveLength(0)
   })
 
   it('extracts a full room template and stamps it rotated 90 deg with shared-wall merging & openings', async () => {

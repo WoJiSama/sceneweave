@@ -1,8 +1,29 @@
 import type * as THREE from 'three'
-import type { ThemePack3D } from '@sceneweave/core'
+import type { FacadeStyle3D, PropCategory, ThemePack3D, WallStyleKind } from '@sceneweave/core'
 import { getModernUrbanAtmosphere } from './atmosphere.js'
 import { buildModernUrbanProp } from './props.js'
 import { createModernUrbanTextures } from './textures.js'
+
+const litProps: ReadonlySet<PropCategory> = new Set(['lantern', 'campfire', 'brazier', 'candle-cluster'])
+
+const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
+  'tavern-masonry': {
+    corner: { kind: 'post', color: '#4b5b64', widthMm: 135, reliefMm: 26 },
+    baseWeathering: { stainColor: '#666c6e', mossColor: '#626f6a', patchesPerMeter: 0.2 },
+  },
+  'plaster-timber': {
+    corner: { kind: 'post', color: '#b5bdb8', widthMm: 166, reliefMm: 31 },
+    baseWeathering: { stainColor: '#9b9f97', mossColor: '#81897c', patchesPerMeter: 0.31 },
+  },
+  'ruins-stone': {
+    corner: { kind: 'post', color: '#777f7c', widthMm: 232, reliefMm: 47 },
+    baseWeathering: { stainColor: '#717876', mossColor: '#667469', patchesPerMeter: 0.36 },
+  },
+  'timber-cabin': {
+    corner: { kind: 'post', color: '#5d5148', widthMm: 171, reliefMm: 33 },
+    baseWeathering: { stainColor: '#605951', mossColor: '#686858', patchesPerMeter: 0.29 },
+  },
+}
 
 export function createModernUrbanPack(): ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture> {
   const textures = createModernUrbanTextures()
@@ -11,9 +32,17 @@ export function createModernUrbanPack(): ThemePack3D<typeof THREE, THREE.Object3
     name: '现代都市',
     description: 'Contemporary city blocks with asphalt streets, tiled offices, concrete apartments, streetlights, and urban furnishings.',
     getAtmosphere: getModernUrbanAtmosphere,
+    fluidStyle: {
+      shallow: '#65968c', deep: '#2b5363', foam: '#d7ebf4',
+      stone: ['#9e9486', '#c3bba9', '#737778', '#8d8573', '#626261'],
+      foliage: ['#689548', '#7e9851', '#929754'],
+    },
     getSurfaceMaterial: textures.getSurfaceMaterial,
     getRoofMaterial: textures.getRoofMaterial,
     getWallMaterials: textures.getWallMaterials,
+    getFacadeStyle: style => facadeStyles[style],
+    // The utility enclosure has a separate line mesh for its chain-link fence.
+    canShareSeededModel: prop => prop.category !== 'iron-cage' && !litProps.has(prop.category),
     buildProp: buildModernUrbanProp,
     disposeTextures: textures.disposeAll,
   }
