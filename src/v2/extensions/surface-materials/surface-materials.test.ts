@@ -4,9 +4,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, ExtensionRegistry, filterWorldForAudience, WorldStore } from '@sceneweave/core'
 import {
   GRASS_STYLE_RECIPES, GRASS_STYLES, ROAD_STYLE_RECIPES, ROAD_STYLES, SURFACE_SLOTS,
-  mount3d, surfaceMaterialsCore, surfaceMaterialsPlugin, surfaceMaterialsSchema,
+  surfaceMaterialsCore, surfaceMaterialsPlugin, surfaceMaterialsSchema,
 } from '@sceneweave/ext-surface-materials'
 
+const mount3d = await surfaceMaterialsPlugin.load3d()
 type LayerContext = Parameters<typeof mount3d>[0]
 
 const firstUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQ8ij6DwADSAHc4n7BagAAAABJRU5ErkJggg=='
@@ -47,8 +48,8 @@ class TestMaterial {
   clone() { return new TestMaterial(this.color.value, this.map, this.roughness) }
 }
 
-function mesh(name: string, material: TestMaterial | (TestMaterial | object)[] = new TestMaterial()) {
-  return { name, isMesh: true, material, geometry: {} }
+function mesh(name: string, material: TestMaterial | (TestMaterial | object)[] = new TestMaterial(), naturalSurface = false) {
+  return { name, isMesh: true, material, geometry: {}, userData: { naturalSurface } }
 }
 
 function layerFixture(meshes: ReturnType<typeof mesh>[]) {
@@ -159,10 +160,12 @@ describe('surface materials model', () => {
 })
 
 describe('surface materials plugin', () => {
-  it('registers the Atmosphere panel and disables the whole control group in player view', () => {
-    expect(Object.keys(surfaceMaterialsPlugin.slots)).toEqual(['atmosphere'])
+  it('registers the Atmosphere panel and disables the whole control group in player view', async () => {
+    const slots = await surfaceMaterialsPlugin.loadSlots()
+    expect(surfaceMaterialsPlugin.defaultEnabled).toBe(true)
+    expect(Object.keys(slots)).toEqual(['atmosphere'])
     const props = { view: gmView, state: surfaceMaterialsSchema.parse({ grassStyle: 'meadow' }), setState: vi.fn(), patchState: vi.fn() }
-    const render = (audience: 'gm' | 'player') => renderToStaticMarkup(createElement(surfaceMaterialsPlugin.slots.atmosphere, {
+    const render = (audience: 'gm' | 'player') => renderToStaticMarkup(createElement(slots.atmosphere, {
       ...props, view: { ...props.view, audience },
     }))
     const gm = render('gm')
@@ -180,6 +183,19 @@ describe('surface materials plugin', () => {
 })
 
 describe('surface materials 3D layer', () => {
+  it('preserves natural ground while keeping the road and ordinary terrain overrides', () => {
+    const natural = new TestMaterial(), plain = new TestMaterial(), road = new TestMaterial()
+    const { context } = layerFixture([mesh('terrain-ground', natural, true), mesh('terrain-ground', plain), mesh('road-ribbon', road)])
+    const layer = mount3d({ ...context, state: surfaceMaterialsSchema.parse({ grassStyle: 'desert', roadStyle: 'cobble' }) })
+    try {
+      expect(natural.color.getHex()).toBe(0x37594b)
+      expect(plain.color.getHex()).toBe(colorHex(GRASS_STYLE_RECIPES.desert.tint))
+      expect(road.color.getHex()).toBe(colorHex(ROAD_STYLE_RECIPES.cobble.tint))
+    } finally {
+      layer.dispose()
+    }
+  })
+
   it('updates all semantic faces in place with presets and custom overrides, then restores their exact originals', () => {
     const slots = {
       ground: ['terrain-ground', 'sloped-ground-skirt', 'distant-landscape'],

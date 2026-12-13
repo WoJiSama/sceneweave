@@ -1,7 +1,7 @@
-import { ARCHIVE_LIMITS, pointInPolygonMm, type CoreExtensionDescriptor } from '@sceneweave/core'
+import { ARCHIVE_LIMITS, NATURAL_SEASONS, pointInPolygonMm, type CoreExtensionDescriptor, type WorldViewV2 } from '@sceneweave/core'
 import { z } from 'zod'
 
-const seasonSchema = z.enum(['spring', 'autumn', 'winter', 'blight'])
+const seasonSchema = z.enum(NATURAL_SEASONS)
 const skyEffectSchema = z.enum(['auto', 'aurora', 'galaxy', 'bloodmoon', 'storm'])
 const propMotionSchema = z.enum(['none', 'spin', 'float', 'sway', 'patrol', 'pulse'])
 const propIdSchema = z.string().min(1).refine(id => !['__proto__', 'constructor', 'prototype'].includes(id))
@@ -47,7 +47,12 @@ export type Season = AtmospherePlusState['season']
 export type SkyEffect = AtmospherePlusState['skyEffect']
 export type PropMotion = z.infer<typeof propMotionSchema>
 
-export const SEASON_LABELS: Readonly<Record<Season, string>> = { spring: '春', autumn: '秋', winter: '冬', blight: '枯萎' }
+export const SEASON_LABELS: Readonly<Record<Season, string>> = { spring: '春', summer: '夏', autumn: '秋', winter: '冬', blight: '枯萎' }
+
+export function activeFloorSeason(view: WorldViewV2): Season | undefined {
+  const nature = view.floor.nature
+  if (nature && nature.enabled !== false) return nature.season
+}
 export const SKY_EFFECT_LABELS: Readonly<Record<SkyEffect, string>> = {
   auto: '自动', aurora: '极光', galaxy: '银河', bloodmoon: '血月', storm: '风暴',
 }

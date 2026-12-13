@@ -1,8 +1,8 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { ARCHIVE_LIMITS, inspectImageBytes, type PropV2, type WorldViewV2 } from '@sceneweave/core'
 import {
-  atmospherePlusSchema, DEFAULT_WEATHER_CONFIG, PROP_MOTION_LABELS, SEASON_LABELS, SKY_EFFECT_LABELS, WEATHER_PRESETS,
-  type AtmospherePlusState, type WeatherConfig,
+  activeFloorSeason, atmospherePlusSchema, DEFAULT_WEATHER_CONFIG, PROP_MOTION_LABELS, SEASON_LABELS, SKY_EFFECT_LABELS, WEATHER_PRESETS,
+  type AtmospherePlusState, type Season, type WeatherConfig,
 } from './model.js'
 
 interface SlotContext {
@@ -10,6 +10,7 @@ interface SlotContext {
   selectedProp?: PropV2
   state: AtmospherePlusState | undefined
   patchState<TWire = AtmospherePlusState>(updater: (current: TWire | undefined) => TWire | undefined): boolean
+  setNaturalSeason?(season: Season): boolean
 }
 
 const defaultState = atmospherePlusSchema.parse({})
@@ -40,14 +41,15 @@ function editWeather(ctx: SlotContext, change: Partial<WeatherConfig>) {
   edit(ctx, state => ({ ...state, weatherConfig: { ...(state.weatherConfig ?? DEFAULT_WEATHER_CONFIG), ...change } }))
 }
 
-function ChoiceField<T extends string>({ label, value, choices, onChange }: {
+function ChoiceField<T extends string>({ label, value, choices, onChange, disabled }: {
   label: string
   value: T
   choices: Readonly<Record<T, string>>
   onChange: (value: T) => void
+  disabled?: boolean
 }) {
   return <label className="sw-field"><span>{label}</span>
-    <select value={value} onChange={event => onChange(event.currentTarget.value as T)}>
+    <select value={value} disabled={disabled} onChange={event => onChange(event.currentTarget.value as T)}>
       {(Object.keys(choices) as T[]).map(key => <option key={key} value={key}>{choices[key]}</option>)}
     </select>
   </label>
@@ -73,6 +75,7 @@ async function readPanorama(file: File): Promise<string> {
 
 export function AtmospherePlusPanel(ctx: SlotContext) {
   const state = ctx.state ?? defaultState
+  const floorSeason = activeFloorSeason(ctx.view)
   const enabled = state.weatherConfig?.enabled ?? false
   const weather = state.weatherConfig ?? DEFAULT_WEATHER_CONFIG
   const [panoramaError, setPanoramaError] = useState('')
@@ -99,8 +102,11 @@ export function AtmospherePlusPanel(ctx: SlotContext) {
     <h3>天象、四季与粒子天气</h3>
     <fieldset className="sw-locked-fields" disabled={ctx.view.audience !== 'gm'}>
       <div className="sw-path-fields">
-        <ChoiceField label="季节" value={state.season} choices={SEASON_LABELS}
-          onChange={season => edit(ctx, current => ({ ...current, season }))} />
+        <ChoiceField label="季节" value={floorSeason ?? state.season} choices={SEASON_LABELS} disabled={!!floorSeason && !ctx.setNaturalSeason}
+          onChange={season => {
+            if (floorSeason) ctx.setNaturalSeason?.(season)
+            else edit(ctx, current => ({ ...current, season }))
+          }} />
         <ChoiceField label="天空效果" value={state.skyEffect} choices={SKY_EFFECT_LABELS}
           onChange={skyEffect => edit(ctx, current => ({ ...current, skyEffect }))} />
       </div>

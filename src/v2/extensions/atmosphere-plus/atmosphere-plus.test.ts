@@ -12,6 +12,7 @@ import {
 } from './index.js'
 
 const three = await vi.importActual<typeof THREE>('three')
+const mount3d = await atmospherePlusPlugin.load3d()
 const panoramaUrl = 'data:image/png;base64,iVBORw0KGgo='
 const world = () => createBlankWorld({ widthMm: 12000, heightMm: 12000 })
 const state = (input: Partial<AtmospherePlusState> = {}) => atmospherePlusSchema.parse(input)
@@ -35,7 +36,7 @@ function propGroup(id: string) {
 function layerFixture(view = filterWorldForAudience(world(), 'gm'), initialState?: AtmospherePlusState, scene = new three.Scene()) {
   const camera = new three.PerspectiveCamera()
   camera.position.set(2, 8, 6)
-  const layer = atmospherePlusPlugin.mount3d({ three, scene, camera, view, state: initialState })
+  const layer = mount3d({ three, scene, camera, view, state: initialState })
   const group = scene.getObjectByName('ext-atmosphere-plus') as THREE.Group
   expect(group).toBeInstanceOf(three.Group)
   return { scene, camera, layer, group, view }
@@ -60,8 +61,9 @@ describe('atmosphere-plus model and slots', () => {
     expect(state()).toEqual({ season: 'spring', skyEffect: 'auto', propMotions: {}, propClips: {} })
     expect(atmospherePlusCore.parse({ season: 'winter', skyEffect: 'aurora', propClips: { lamp: 'Idle' } }))
       .toMatchObject({ season: 'winter', skyEffect: 'aurora', propClips: { lamp: 'Idle' } })
+    expect(atmospherePlusCore.parse({ season: 'summer' })).toMatchObject({ season: 'summer' })
     for (const input of [
-      null, { season: 'summer' }, { skyEffect: 'moon' }, { skyTextureAssetId: '' }, { propClips: { lamp: 12 } },
+      null, { season: 'monsoon' }, { skyEffect: 'moon' }, { skyTextureAssetId: '' }, { propClips: { lamp: 12 } },
       { propMotions: { lamp: 'fly' } }, { propMotions: { constructor: 'spin' } }, { weatherConfig: { enabled: true } },
     ]) expect(atmospherePlusSchema.safeParse(input).success).toBe(false)
   })
@@ -146,8 +148,8 @@ describe('atmosphere-plus model and slots', () => {
     expect(store.getSnapshot().extensions?.['atmosphere-plus']).toMatchObject({ weatherConfig: WEATHER_PRESETS.ashEmbers })
   })
 
-  it('renders both slots and disables their player controls', () => {
-    const { atmosphere, prop: propSlot } = atmospherePlusPlugin.slots
+  it('renders both slots and disables their player controls', async () => {
+    const { atmosphere, prop: propSlot } = await atmospherePlusPlugin.loadSlots()
     const view = filterWorldForAudience(world(), 'player')
     const context = { view, state: state({ weatherConfig: WEATHER_PRESETS.reverseSnow }), patchState: () => false }
     const html = renderToStaticMarkup(createElement(atmosphere, context))

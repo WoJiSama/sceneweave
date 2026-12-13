@@ -1,171 +1,153 @@
-import { ArrowUpRight, Box, ChessKnight, ClipboardPaste, House, LoaderCircle, Sparkles, Trees, Upload } from 'lucide-react'
-import { useRef, useState } from 'react'
-import type { ChangeEvent } from 'react'
-import type { StarterShowcaseKey, StudioHomeProps } from './studio-types.js'
+import { ChessKnight, ClipboardPaste, Map, Plus, Sparkles, Upload } from 'lucide-react'
+import { useRef } from 'react'
+import type { ChangeEvent, KeyboardEvent } from 'react'
+import { StudioMapDirectory } from './StudioMapDirectory.js'
+import type { StudioMapDirectoryProps } from './StudioMapDirectory.js'
+import { StudioTokenHome, type StudioTokenHomeProps } from './StudioTokenHome.js'
+import { StudioHomeStatus, StudioStarterCards, type HomeActionError } from './studio-home-ui.js'
+import { useHomeIntent, type HomeIntentHandlers } from './studio-loading.js'
+import type { StarterShowcaseKey } from './studio-types.js'
 
-const BASE = import.meta.env.BASE_URL
-const SHOWCASES: readonly { key: StarterShowcaseKey; title: string; image: string; tags: string[] }[] = [
+const tabs = ['maps', 'tokens'] as const
+export type HomeTab = typeof tabs[number]
+const tabLabels: Record<HomeTab, string> = { maps: '地图工坊', tokens: 'Token 棋子' }
+
+interface StudioHomeProps {
+  tab: HomeTab
+  onChangeTab: (tab: HomeTab) => void
+  directory: Omit<StudioMapDirectoryProps, 'busy' | 'onCreateMap' | 'onImportMap' | 'intent'>
+  tokens: Omit<StudioTokenHomeProps, 'drafts' | 'busy' | 'intent'>
+  busyLabel: string | null
+  error: HomeActionError | null
+  modalOpen: boolean
+  onReadLegacyDirectory?: () => void
+  prefetchMaps: () => void
+  prefetchTokens: () => void
+  onOpenNewMap: (containerId: string | null) => void
+  onOpenShowcase: (key: StarterShowcaseKey) => void
+  onImportArchiveFile: (file: File, containerId: string | null) => void
+  onOpenGenerator: () => void
+  onOpenBlueprintImport: () => void
+}
+
+const SHOWCASES: readonly { key: StarterShowcaseKey; title: string; thumb: string; tags: string[] }[] = [
   {
-    key: 'fantasy', title: '余烬酒馆与旅舍', image: 'fantasy-stage1.png',
+    key: 'fantasy', title: '余烬酒馆与旅舍', thumb: 'fantasy.webp',
     tags: ['奇幻室内', '暖光', '可剖切屋顶'],
   },
   {
-    key: 'wilderness', title: '溪岸巡林补给站', image: 'wilderness-stage1.png',
+    key: 'wilderness', title: '溪岸巡林补给站', thumb: 'wilderness.webp',
     tags: ['野外林溪', '木桥', '带顶木屋'],
   },
   {
-    key: 'ruins', title: '旧墓库', image: 'ruins-stage1.png',
+    key: 'ruins', title: '旧墓库', thumb: 'ruins.webp',
     tags: ['地下遗迹', '秘密藏室', '零泄漏遮罩'],
   },
   {
-    key: 'cyberpunk-hub', title: '冷媒转运枢纽', image: 'cyberpunk-stage1.png',
+    key: 'cyberpunk-hub', title: '冷媒转运枢纽', thumb: 'cyberpunk.webp',
     tags: ['赛博朋克', '独立主题包', '雨夜霓虹'],
   },
 ]
 
-const PACK_LABELS = new Map([
-  ['fantasy-medieval', '奇幻中世纪'],
-  ['cyberpunk-industrial', '工业赛博朋克'],
-  ['miniatures', '3D 棋子'],
-])
-const absoluteTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short', hour12: false })
-const relativeTime = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
-
-function ProjectTime({ updatedAt, now }: { updatedAt: number; now: number }) {
-  const date = new Date(updatedAt)
-  if (Number.isNaN(date.getTime())) return <span>更新时间未知</span>
-  const formatted = absoluteTime.format(date)
-  const minutesAgo = Math.floor((now - updatedAt) / 60_000)
-  let label = formatted
-  if (minutesAgo === 0) label = '刚刚'
-  else if (minutesAgo > 0 && minutesAgo < 60) label = relativeTime.format(-minutesAgo, 'minute')
-  else if (minutesAgo < 1440 && minutesAgo >= 60) label = relativeTime.format(-Math.floor(minutesAgo / 60), 'hour')
-  return <time dateTime={date.toISOString()} title={formatted}>{label}</time>
+export function StudioShowcases({ disabled, intent, onOpenShowcase }: {
+  disabled: boolean
+  intent?: HomeIntentHandlers
+  onOpenShowcase: StudioHomeProps['onOpenShowcase']
+}) {
+  return <StudioStarterCards kind="maps" cards={SHOWCASES} disabled={disabled} intent={intent} onOpen={onOpenShowcase} />
 }
 
 export function StudioHome(props: StudioHomeProps) {
   const archiveInput = useRef<HTMLInputElement>(null)
-  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
+  const archiveContainer = useRef<string | null>(null)
   const isBusy = Boolean(props.busyLabel)
-  const now = Date.now()
-  const projects = [...props.recentProjects].sort((a, b) => b.updatedAt - a.updatedAt)
+  const mapsActive = props.tab === 'maps'
+  const mapIntent = useHomeIntent(props.prefetchMaps, mapsActive && !isBusy && !props.modalOpen)
+  const tokenIntent = useHomeIntent(props.prefetchTokens, !mapsActive && !isBusy && !props.modalOpen)
+
+  function navigateTabs(event: KeyboardEvent<HTMLDivElement>) {
+    let next: HomeTab
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') next = mapsActive ? 'tokens' : 'maps'
+    else if (event.key === 'Home' || event.key === 'End') next = event.key === 'Home' ? 'maps' : 'tokens'
+    else return
+
+    event.preventDefault()
+    props.onChangeTab(next)
+    event.currentTarget.querySelector<HTMLButtonElement>(`#sw-home-tab-${next}`)?.focus()
+  }
 
   function importArchive(event: ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0]
     event.currentTarget.value = ''
-    if (file) props.onImportArchiveFile(file)
+    if (file) props.onImportArchiveFile(file, archiveContainer.current)
+  }
+
+  function chooseArchive(containerId: string | null) {
+    archiveContainer.current = containerId
+    archiveInput.current?.click()
   }
 
   return (
     <main className="sw-home">
-      <header className="sw-home-hero">
-        <h1>织境 · Sceneweave</h1>
-        <p>一次绘制，2D 战棋与 3D 立体沙盘实时同源——支持可剖切屋顶、玩家零泄漏导出、.glb 3D 模型与多题材主题包。</p>
-        <div className="sw-home-actions">
-          <button type="button" className="sw-button sw-button-primary" disabled={isBusy} title="新建 24×18m 空白野外地形" onClick={() => props.onCreateBlank('outdoor')}>
-            <Trees size={17} aria-hidden="true" /> 新建野外地形
-          </button>
-          <button type="button" className="sw-button" disabled={isBusy} title="新建 18×14m 空白室内建筑" onClick={() => props.onCreateBlank('indoor')}>
-            <House size={17} aria-hidden="true" /> 新建室内建筑
-          </button>
-          <button type="button" className="sw-button" disabled={isBusy} title="新建 24×18m 空白赛博码头" onClick={() => props.onCreateBlank('cyberpunk')}>
-            <Box size={17} aria-hidden="true" /> 新建赛博码头
-          </button>
-          <button type="button" className="sw-button" disabled={isBusy} onClick={props.onOpenGenerator}>
-            <Sparkles size={17} aria-hidden="true" /> 参数生成地图
-          </button>
-          <button type="button" className="sw-button" disabled={isBusy} onClick={props.onOpenMiniatures}>
-            <ChessKnight size={17} aria-hidden="true" /> Token 棋子绘制
-          </button>
-          <button type="button" className="sw-button" disabled={isBusy} title="导入 .sceneweave2.zip 或 .json 工程包" onClick={() => archiveInput.current?.click()}>
-            <Upload size={17} aria-hidden="true" /> 导入工程包
-          </button>
-          <input ref={archiveInput} type="file" accept=".zip,.json" hidden disabled={isBusy} onChange={importArchive} />
-          <button type="button" className="sw-button" disabled={isBusy} onClick={props.onOpenBlueprintImport}>
-            <ClipboardPaste size={17} aria-hidden="true" /> 粘贴蓝图 JSON
-          </button>
+      <header className="sw-home-topbar">
+        <div className="sw-home-nav">
+          <span className="sw-home-brand">
+            <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" width={32} height={32} />
+            织境
+          </span>
+          <div className="sw-home-tabs" role="tablist" aria-label="工坊分类" onKeyDown={navigateTabs}>
+            {tabs.map(tab => {
+              const Icon = tab === 'maps' ? Map : ChessKnight
+              return <button key={tab} type="button" role="tab" id={`sw-home-tab-${tab}`} aria-controls={`sw-home-panel-${tab}`}
+                aria-selected={props.tab === tab} tabIndex={props.tab === tab ? 0 : -1} onClick={() => props.onChangeTab(tab)}>
+                <Icon size={17} aria-hidden="true" />{tabLabels[tab]}
+              </button>
+            })}
+          </div>
         </div>
       </header>
+      <div className="sw-home-content">
+        {!props.modalOpen && <StudioHomeStatus error={props.error} busyLabel={props.busyLabel} />}
+        {props.onReadLegacyDirectory && <div className="sw-home-notice">
+          <span>发现旧版工程，可以读取并更新本地目录。</span>
+          <button type="button" className="sw-button" disabled={isBusy} onClick={props.onReadLegacyDirectory}>读取旧版工程</button>
+        </div>}
+        <div role="tabpanel" id="sw-home-panel-maps" aria-labelledby="sw-home-tab-maps" hidden={!mapsActive}>
+          {mapsActive && <>
+            <header className="sw-home-hero">
+              <div>
+                <h1>地图工坊</h1>
+                <p>绘制 2D 战术图，在同一场景中搭建 3D 沙盘。</p>
+              </div>
+              <div className="sw-home-actions">
+                <button type="button" className="sw-button sw-button-primary" disabled={isBusy} aria-haspopup="dialog"
+                  onClick={() => props.onOpenNewMap(null)} {...mapIntent}><Plus size={17} aria-hidden="true" /> 新建地图</button>
+                <button type="button" className="sw-button" disabled={isBusy} aria-haspopup="dialog"
+                  onClick={props.onOpenGenerator} {...mapIntent}><Sparkles size={17} aria-hidden="true" /> 参数生成地图</button>
+                <button type="button" className="sw-button" disabled={isBusy}
+                  title="导入织境工程、Universal VTT 地图或 JSON 蓝图" onClick={() => chooseArchive(null)}>
+                  <Upload size={17} aria-hidden="true" /> 导入地图 / 工程
+                </button>
+                <input ref={archiveInput} type="file" accept=".zip,.json,.dd2vtt,.uvtt,.df2vtt" hidden disabled={isBusy} onChange={importArchive} />
+                <button type="button" className="sw-button" disabled={isBusy} aria-haspopup="dialog"
+                  onClick={props.onOpenBlueprintImport} {...mapIntent}><ClipboardPaste size={17} aria-hidden="true" /> 粘贴蓝图 JSON</button>
+              </div>
+            </header>
 
-      {props.errorMessage && <p className="sw-error-banner" role="alert">{props.errorMessage}</p>}
-      {props.busyLabel && <p className="sw-busy" role="status"><LoaderCircle size={16} aria-hidden="true" /> {props.busyLabel}</p>}
+            <section className="sw-home-section" aria-labelledby="sw-showcase-heading">
+              <h2 id="sw-showcase-heading">精选示范场景</h2>
+              <StudioShowcases disabled={isBusy} intent={mapIntent} onOpenShowcase={props.onOpenShowcase} />
+            </section>
 
-      <section className="sw-home-section" aria-labelledby="sw-showcase-heading">
-        <h2 id="sw-showcase-heading">精选示范场景</h2>
-        <div className="sw-home-grid">
-          {SHOWCASES.map(scene => (
-            <button
-              key={scene.key} type="button" className="sw-showcase-card" data-showcase={scene.key}
-              disabled={isBusy} onClick={() => props.onOpenShowcase(scene.key)}
-            >
-              <img className="sw-showcase-image" src={`${BASE}assets/home-scenes/${scene.image}`} alt={scene.title} decoding="sync" />
-              <span className="sw-showcase-body">
-                <span className="sw-showcase-title">
-                  <strong>{scene.title}</strong>
-                  <ArrowUpRight size={18} aria-hidden="true" />
-                </span>
-                <span className="sw-showcase-tags">
-                  {scene.tags.map(tag => <span key={tag} className="sw-tag">{tag}</span>)}
-                </span>
-              </span>
-            </button>
-          ))}
+            <StudioMapDirectory {...props.directory} busy={isBusy} intent={mapIntent}
+              onCreateMap={props.onOpenNewMap} onImportMap={chooseArchive} />
+          </>}
         </div>
-      </section>
-
-      <section className="sw-home-section sw-project-library" aria-labelledby="sw-projects-heading">
-        <header className="sw-section-heading">
-          <h2 id="sw-projects-heading">本地工程库</h2>
-          <p>IndexedDB 自动保存</p>
-        </header>
-        {projects.length === 0 ? (
-          <p className="sw-empty-state">暂无本地工程。新建地图或打开示范场景即可开始。</p>
-        ) : (
-          <ul className="sw-project-list">
-            {projects.map(project => {
-              const confirmingDelete = pendingDeleteId === project.id
-              return (
-                <li key={project.id} className="sw-project-row">
-                  <div className="sw-project-info">
-                    <h3>{project.name || '未命名工程'}</h3>
-                    <div className="sw-project-meta">
-                      <span className="sw-tag sw-pack-badge" data-pack={project.packId}>
-                        {PACK_LABELS.get(project.packId) ?? project.packId}
-                      </span>
-                      {project.packId !== 'miniatures' && <span>{project.roomCount} 间房间 · {project.propCount} 个摆件</span>}
-                      <ProjectTime updatedAt={project.updatedAt} now={now} />
-                    </div>
-                  </div>
-                  <div className="sw-project-actions">
-                    <button type="button" className="sw-button" disabled={isBusy} onClick={() => props.onOpenStoredProject(project.id)}>
-                      继续编辑
-                    </button>
-                    <button type="button" className="sw-button" disabled={isBusy} onClick={() => props.onDuplicateStoredProject(project.id)}>
-                      复制
-                    </button>
-                    <button
-                      type="button" className="sw-button sw-button-danger" disabled={isBusy}
-                      onClick={() => {
-                        if (confirmingDelete) {
-                          setPendingDeleteId(null)
-                          props.onDeleteStoredProject(project.id)
-                        } else {
-                          setPendingDeleteId(project.id)
-                        }
-                      }}
-                    >
-                      {confirmingDelete ? '确认删除' : '删除'}
-                    </button>
-                    {confirmingDelete && (
-                      <button type="button" className="sw-button" onClick={() => setPendingDeleteId(null)}>取消</button>
-                    )}
-                  </div>
-                </li>
-              )
-            })}
-          </ul>
-        )}
-      </section>
+        <div role="tabpanel" id="sw-home-panel-tokens" aria-labelledby="sw-home-tab-tokens" hidden={mapsActive}>
+          {!mapsActive && <StudioTokenHome {...props.tokens} busy={isBusy} intent={tokenIntent}
+            drafts={props.directory.directory.maps.filter(map => map.packId === 'miniatures')} />}
+        </div>
+      </div>
     </main>
   )
 }

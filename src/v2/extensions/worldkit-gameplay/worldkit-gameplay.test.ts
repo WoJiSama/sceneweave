@@ -7,8 +7,11 @@ import {
   DEFAULT_WORLDKIT_GAMEPLAY_STATE, DEFAULT_WORLDKIT_PHYSICS, parseWorldKitGameplayState, worldKitGameplayCore,
   worldKitGameplayPlugin, worldKitGameplaySchema, type WorldKitGameplayState, type WorldKitPortal, type WorldKitTrigger,
 } from './index.js'
+import { drawWorldKitGameplay2D, mountWorldKitGameplay3D } from './overlay.js'
 
 vi.mock('three', () => { throw new Error('The extension must use the Three.js runtime provided by its layer context') })
+
+const { extensions: WorldKitGameplayPanel } = await worldKitGameplayPlugin.loadSlots()
 
 const portal: WorldKitPortal = {
   id: 'gate', label: 'Open gate', xMm: 2800, yMm: 3600, radiusMm: 1500, targetZoneId: 'public-zone',
@@ -107,9 +110,9 @@ describe('WorldKit gameplay Canvas overlay', () => {
       toScreen: ({ x, y }: { x: number; y: number }) => ({ x: x / 20 + 10, y: y / 20 + 15 }),
       zoomPxPerM: 50,
     }
-    worldKitGameplayPlugin.draw2d({ ...ctx, state: undefined })
+    drawWorldKitGameplay2D({ ...ctx, state: undefined })
     expect(canvas.save).not.toHaveBeenCalled()
-    worldKitGameplayPlugin.draw2d({ ...ctx, state })
+    drawWorldKitGameplay2D({ ...ctx, state })
     expect(canvas.arc).toHaveBeenCalledTimes(5)
     expect(canvas.arc).toHaveBeenCalledWith(150, 195, 75, 0, 2 * Math.PI)
     expect(canvas.arc).toHaveBeenCalledWith(180, 155, 100, 0, 2 * Math.PI)
@@ -169,9 +172,9 @@ function layerHarness() {
     MeshBasicMaterial: Material, LineBasicMaterial: Material, Mesh, LineSegments, AdditiveBlending: 2, DoubleSide: 2,
   }
   const scene = new Node()
-  type Context = Parameters<typeof worldKitGameplayPlugin.mount3d>[0]
+  type Context = Parameters<typeof mountWorldKitGameplay3D>[0]
   function mount(view: WorldViewV2 | null, state: WorldKitGameplayState | undefined) {
-    return worldKitGameplayPlugin.mount3d({
+    return mountWorldKitGameplay3D({
       three: runtime as unknown as Context['three'], scene: scene as unknown as Context['scene'], view, state,
     })
   }
@@ -302,7 +305,7 @@ describe('WorldKit gameplay Studio slot', () => {
     const registry = registeredExtension()
     const store = new WorldStore(doc, registry)
     const readState = () => parseWorldKitGameplayState(store.getSnapshot().extensions?.[id])
-    const panel = () => worldKitGameplayPlugin.slots.extensions({
+    const panel = () => WorldKitGameplayPanel({
       view: filterWorldForAudience(store.getSnapshot(), 'gm', registry), state: readState(),
       setState: data => store.setExtensionData(id, data),
       patchState: updater => store.patchExtensionData(id, updater),
@@ -328,7 +331,7 @@ describe('WorldKit gameplay Studio slot', () => {
 
   it('hides GM-only data and disables the player panel controls', () => {
     const patchState = vi.fn()
-    const player = worldKitGameplayPlugin.slots.extensions({
+    const player = WorldKitGameplayPanel({
       view: filterWorldForAudience(createBlankWorld(), 'player'), state, setState: vi.fn(), patchState,
     })
     const markup = renderToStaticMarkup(player)

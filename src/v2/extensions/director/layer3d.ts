@@ -1,6 +1,10 @@
 import type * as THREE from 'three'
 import type { WorldViewV2 } from '@sceneweave/core'
-import { directorPathPolyline, directorPointPosition, evaluateDirectorFrame, type DirectorExtensionState, type DirectorFrame, type WorldKitDirectorScriptV1 } from './model.js'
+import type { DirectorExtensionState, WorldKitDirectorScriptV1 } from './model.js'
+import { channelFor, type DirectorPlaybackDriver, type DirectorPlaybackState } from './playback.js'
+import { directorPathPolyline, directorPointPosition, evaluateDirectorFrame, type DirectorFrame } from './script.js'
+
+export { getDirectorPlayback, type DirectorPlaybackState, type DirectorPlaybackController } from './playback.js'
 
 export interface DirectorLayerContext {
   readonly three: typeof THREE
@@ -11,56 +15,6 @@ export interface DirectorLayerContext {
   readonly view: WorldViewV2 | null
   readonly state: DirectorExtensionState | undefined
 }
-export interface DirectorPlaybackState {
-  readonly status: 'stopped' | 'playing' | 'paused'
-  readonly timeSec: number
-  readonly ready: boolean
-  readonly frame?: DirectorFrame
-}
-export interface DirectorPlaybackController {
-  play(): void
-  pause(): void
-  stop(): void
-  seek(timeSec: number): void
-  getState(): DirectorPlaybackState
-  subscribe(listener: () => void): () => void
-  getViewport(): HTMLElement | null
-}
-const idle: DirectorPlaybackState = { status: 'stopped', ready: false, timeSec: 0 }
-type Driver = Pick<DirectorPlaybackController, 'play' | 'pause' | 'seek' | 'stop' | 'getViewport'>
-class PlaybackChannel implements DirectorPlaybackController {
-  private listeners = new Set<() => void>()
-  private snapshot = idle
-  driver?: Driver
-  play = () => this.driver?.play()
-  pause = () => this.driver?.pause()
-  stop = () => this.driver?.stop()
-  seek = (time: number) => this.driver?.seek(time)
-  getViewport = () => this.driver?.getViewport() ?? null
-  getState = () => this.snapshot
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener)
-    return () => { this.listeners.delete(listener) }
-  }
-  publish(state: DirectorPlaybackState) {
-    this.snapshot = state
-    for (const listener of this.listeners) listener()
-  }
-  release(driver: Driver) {
-    if (driver !== this.driver) return
-    this.driver = undefined
-    this.publish(idle)
-  }
-}
-// The host passes the same immutable audience projection to the HUD, inspector and layer.
-// Two studios with the same document ID still have separate cameras and transports.
-const channels = new WeakMap<WorldViewV2, PlaybackChannel>()
-function channelFor(view: WorldViewV2) {
-  let channel = channels.get(view)
-  if (!channel) { channel = new PlaybackChannel(); channels.set(view, channel) }
-  return channel
-}
-export const getDirectorPlayback = (view: WorldViewV2): DirectorPlaybackController => channelFor(view)
 
 function visualizePaths(ctx: DirectorLayerContext, paths: NonNullable<WorldKitDirectorScriptV1['paths']>, view: WorldViewV2) {
   const T = ctx.three, group = new T.Group()
@@ -105,7 +59,7 @@ export function mount3d(ctx: DirectorLayerContext) {
   const capture = () => ({ position: camera.position.clone(), quaternion: camera.quaternion.clone(), target: controls.target.clone(),
     fov: camera.fov, far: camera.far, enabled: controls.enabled })
   let baseline: ReturnType<typeof capture> | undefined
-  let view: WorldViewV2 | undefined, script: WorldKitDirectorScriptV1 | undefined, channel: PlaybackChannel | undefined
+  let view: WorldViewV2 | undefined, script: WorldKitDirectorScriptV1 | undefined, channel: ReturnType<typeof channelFor> | undefined
   let status: DirectorPlaybackState['status'] = 'stopped', timeSec = 0, frame: DirectorFrame | undefined
   let drawnSignature = '', removePaths: (() => void) | undefined
   let disposed = false
@@ -160,7 +114,7 @@ export function mount3d(ctx: DirectorLayerContext) {
     } else restore()
     channel?.publish({ ready: !!script, timeSec, status, frame })
   }
-  const driver: Driver = {
+  const driver: DirectorPlaybackDriver = {
     play() { if (script && status !== 'playing') present('playing', timeSec >= script.duration ? 0 : timeSec) },
     pause() { if (status === 'playing') present('paused', timeSec) },
     stop() { if (script) present('stopped', 0) },
@@ -200,6 +154,7 @@ export function mount3d(ctx: DirectorLayerContext) {
   }
   if (ctx.view) sync(ctx.view, ctx.state)
   return {
+    preservesStaticMeshes: true,
     sync,
     update(dt: number, _elapsed?: number) {
       if (disposed || channel?.driver !== driver || !script || status === 'stopped') return

@@ -1,11 +1,12 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { WorldViewV2 } from '@sceneweave/core'
-import { getDirectorPlayback } from './layer3d.js'
+import { getDirectorPlayback } from './playback.js'
 import {
-  createPresetDirectorScript, directorPointPosition, directorRigSchema, evaluateDirectorFrame, serializeWorldKitDirectorJson,
-  validateWorldKitDirectorScript, type DirectorExtensionState, type DirectorFrame, type DirectorPathV1, type DirectorShotV1,
+  directorRigSchema, validateWorldKitDirectorScript, type DirectorExtensionState, type DirectorPathV1, type DirectorShotV1,
   type DirectorTrackV1, type DirectorVec3, type WorldKitDirectorScriptV1,
 } from './model.js'
+import { createPresetDirectorScript, directorPointPosition, evaluateDirectorFrame, serializeWorldKitDirectorJson,
+  type DirectorFrame } from './script.js'
 
 export interface DirectorSlotProps {
   view: WorldViewV2

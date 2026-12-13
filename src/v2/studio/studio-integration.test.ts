@@ -2,10 +2,12 @@ import { readFile } from 'node:fs/promises'
 import { describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { coreExtensions } from '@sceneweave/core'
+import { coreExtensions, ExtensionRegistry, generateScatterPointsMm } from '@sceneweave/core'
 import type { CanvasOverlayDrawerV2 } from '@sceneweave/render-canvas2d'
 import type { ThreeLayerContextV2, ThreeLayerFactoryV2 } from '@sceneweave/render-three'
-import { ExtensionSlotRender, ExtensionsTabPanel, StudioExtensionHost, type StudioExtensionPlugin, type StudioExtensionSlotContext } from './extension-host.js'
+import { ExtensionSlotRender, ExtensionsTabPanel, StudioExtensionHost, type StudioExtensionManifest,
+  type StudioExtensionPlugin, type StudioExtensionSlotContext } from './extension-host.js'
+import { preparePlayerPack } from './map-player-pack.js'
 import { applyAiPlanToStore } from '../ai/index.js'
 import { generateProceduralWorld } from '../generators/index.js'
 import { filterWorldForAudience } from '../core/audience.js'
@@ -50,6 +52,78 @@ describe('Studio authoring journey', () => {
     store.undo()
     expect(store.getSnapshot()).toEqual(dungeon)
     expect(store.canUndo()).toBe(false)
+  })
+
+  it('undoes a scatter stroke in one step and restores its placements from the project archive', () => {
+    const store = new WorldStore(createBlankWorld({ theme: 'outdoor' }))
+    const before = store.getSnapshot()
+    const categories = ['pine-tree', 'shrub'] as const
+    const placements = generateScatterPointsMm([{ x: 2000, y: 3000 }, { x: 8000, y: 4000 }], {
+      seed: 83, radiusMm: 800, spacingMm: 600, maxCount: 8, variantCount: categories.length,
+    })
+    expect(placements.length).toBeGreaterThan(1)
+    const inputs = placements.map(({ positionMm, rotationDeg, scale, variantIndex }) => ({
+      floorId: before.floors[0].id, category: categories[variantIndex], name: 'Woodland planting',
+      layer: 'object' as const, visibility: 'public' as const, sizeMm: { width: 800, depth: 800, height: 1800 },
+      positionMm, rotationDeg, scale, elevationMm: 0,
+    }))
+    const ids = store.addPropsBatch(inputs)
+    expect(new Set(ids).size).toBe(inputs.length)
+    const planted = store.getSnapshot()
+    expect(planted.props).toMatchObject(inputs.map((input, i) => ({ ...input, id: ids[i] })))
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toEqual(before)
+    expect(store.redo()).toBe(true)
+
+    const restored = importProjectArchiveV2(exportProjectArchiveV2(store.getSnapshot()))
+    expect(restored.props).toEqual(planted.props)
+    const scene = buildScene3DBundle(filterWorldForAudience(restored, 'player'))
+    expect(scene.props).toMatchObject(inputs.map((input, i) => ({
+      id: ids[i], category: input.category, scale: input.scale,
+      position: { x: input.positionMm.x / 1000, y: 0, z: input.positionMm.y / 1000 },
+      yawRadians: input.rotationDeg * (-Math.PI / 180),
+    })))
+  })
+
+  it('round-trips a reshaped and moved room while keeping its neighbor and doorway in place', () => {
+    const store = new WorldStore(createBlankWorld())
+    const floorId = store.getSnapshot().floors[0].id
+    const westPolygon = rect(1000, 1000, 5000, 7000)
+    const west = required(store.addRoom({ floorId, polygonMm: westPolygon })).roomId
+    const east = required(store.addRoom({ floorId, polygonMm: rect(5000, 1000, 9000, 7000) })).roomId
+    const shared = required(store.getSnapshot().walls.find(wall => wall.roomIds.length === 2))
+    const door = required(store.addOpening(shared.id, { kind: 'door', centerOffsetMm: 3000, state: 'open' }))
+    const before = store.getSnapshot()
+    const outline = [{ x: 5000, y: 1000 }, { x: 9000, y: 1000 }, { x: 9000, y: 7000 },
+      { x: 6500, y: 7000 }, { x: 6500, y: 5500 }, { x: 5000, y: 5500 }]
+    expect(store.reshapeRoom(east, outline)).toBe(true)
+    const reshaped = store.getSnapshot()
+    expect(reshaped.rooms.find(room => room.id === east)?.polygonMm).toEqual(outline)
+    const doorWall = required(reshaped.walls.find(wall => wall.openings.some(opening => opening.id === door)))
+    expect([...doorWall.roomIds].sort()).toEqual([west, east].sort())
+
+    const delta = { x: 2000, y: 500 }
+    expect(store.moveRoom(east, delta)).toBe(true)
+    const moved = store.getSnapshot()
+    for (const snapshot of [reshaped, before]) {
+      expect(store.undo()).toBe(true)
+      expect(store.getSnapshot()).toEqual(snapshot)
+    }
+    for (const snapshot of [reshaped, moved]) {
+      expect(store.redo()).toBe(true)
+      expect(store.getSnapshot()).toEqual(snapshot)
+    }
+
+    const restored = importProjectArchiveV2(exportProjectArchiveV2(store.getSnapshot()))
+    expect(restored.rooms.find(room => room.id === west)?.polygonMm).toEqual(westPolygon)
+    expect(restored.rooms.find(room => room.id === east)?.polygonMm).toEqual(
+      outline.map(({ x, y }) => ({ x: x + delta.x, y: y + delta.y })),
+    )
+    expect(restored.walls.filter(wall => wall.roomIds.length === 2)).toHaveLength(0)
+    expect(restored.walls.filter(wall => wall.openings.some(opening => opening.id === door)))
+      .toMatchObject([{ roomIds: [west] }])
+    const player = filterWorldForAudience(restored, 'player')
+    expect(buildUvttDocument(player).portals).toMatchObject([{ position: { x: 5, y: 4 }, closed: false }])
   })
 
   it('edits shared rooms, archives the full project, and exports only the player view', () => {
@@ -410,5 +484,142 @@ describe('Studio extension host', () => {
       expect(coreExtensions.get(id)?.version).toBe(2)
     } finally { host.dispose() }
     expect(coreExtensions.has(id)).toBe(false)
+  })
+
+  it('registers a lazy document descriptor once, then loads renderers only for an active view', async () => {
+    const registry = new ExtensionRegistry()
+    const host = new StudioExtensionHost(registry)
+    const id = 'studio.lazy'
+    const blank = createBlankWorld()
+    const doc = { ...blank, extensions: { [id]: { label: 'Gate', privateNote: 'Hidden route' } } }
+    const draw2d = vi.fn()
+    const sync = vi.fn()
+    const dispose = vi.fn()
+    const mount = vi.fn(() => ({ preservesStaticMeshes: true, sync, dispose }))
+    let resolveLayer!: (factory: typeof mount) => void
+    const layer = new Promise<typeof mount>(resolve => { resolveLayer = resolve })
+    const loadSlots = vi.fn(async () => ({}))
+    const load2d = vi.fn(async () => draw2d)
+    const load3d = vi.fn(() => layer)
+    const plugin = {
+      id, name: 'Gate', description: 'Public gate',
+      core: { id, version: 1, filterForAudience: (state: { label: string }) => ({ label: state.label }) },
+      loadSlots, load2d, load3d,
+    }
+    const manifest: StudioExtensionManifest = {
+      id, name: plugin.name, description: plugin.description, slots: ['extensions'],
+      has2d: true, has3d: true, load: vi.fn(async () => plugin),
+    }
+    const setOverlayDrawers = vi.fn()
+    const detach2d = host.attachCanvas({ setOverlayDrawers })
+    let view = filterWorldForAudience(blank, 'player', registry)
+    const registerLayer = vi.fn((factory: ThreeLayerFactoryV2) => {
+      const handle = factory({ view } as ThreeLayerContextV2)
+      expect(handle.preservesStaticMeshes).toBe(true)
+      handle.sync(view)
+      return () => handle.dispose()
+    })
+    const detach3d = host.attachThree({ registerLayer })
+    try {
+      host.setPlugins([manifest])
+      host.setView(view)
+      await host.ensureDocumentExtensionsReady(blank)
+      expect(manifest.load).not.toHaveBeenCalled()
+      expect(filterWorldForAudience(doc, 'player', registry).extensions).toBeUndefined()
+      const revision = host.getSnapshot().registryRevision
+      await Promise.all([host.ensureDocumentExtensionsReady(doc), host.ensureDocumentExtensionsReady(doc)])
+      expect(manifest.load).toHaveBeenCalledTimes(1)
+      expect(host.getSnapshot().registryRevision).toBeGreaterThan(revision)
+      expect(loadSlots).not.toHaveBeenCalled()
+      expect(load2d).not.toHaveBeenCalled()
+      expect(load3d).not.toHaveBeenCalled()
+
+      view = filterWorldForAudience(doc, 'player', registry)
+      expect(view.extensions).toEqual({ [id]: { label: 'Gate' } })
+      host.setView(view)
+      await vi.waitFor(() => expect(setOverlayDrawers).toHaveBeenCalledWith([expect.any(Function)]))
+      expect(load2d).toHaveBeenCalledTimes(1)
+      expect(load3d).toHaveBeenCalledTimes(1)
+      const drawers = setOverlayDrawers.mock.lastCall![0] as CanvasOverlayDrawerV2[]
+      drawers[0]({ ctx: {} as CanvasRenderingContext2D, view, worldToScreen: point => point, zoomPxPerM: 42 })
+      expect(draw2d).toHaveBeenCalledWith(expect.objectContaining({ state: { label: 'Gate' } }))
+
+      const staleEngine = { registerLayer }
+      detach3d()
+      const detachDisabled = host.attachThree(staleEngine)
+      host.setEnabled(id, false)
+      resolveLayer(mount)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      detachDisabled()
+      expect(registerLayer).not.toHaveBeenCalled()
+      expect(registry.has(id)).toBe(false)
+
+      host.setEnabled(id, true)
+      const detachActive = host.attachThree({ registerLayer })
+      try {
+        await vi.waitFor(() => expect(sync).toHaveBeenCalledWith(view, { label: 'Gate' }))
+        expect(load3d).toHaveBeenCalledTimes(1)
+      } finally { detachActive() }
+      expect(dispose).toHaveBeenCalledTimes(1)
+    } finally {
+      detach2d()
+      detach3d()
+      host.dispose()
+    }
+  })
+
+  it('shows lazy panel failures and retries the requested slot', async () => {
+    const view = filterWorldForAudience(createBlankWorld(), 'gm')
+    const store = new WorldStore(createBlankWorld())
+    const host = new StudioExtensionHost(new ExtensionRegistry())
+    const loadSlots = vi.fn()
+      .mockRejectedValueOnce(new Error('Panel unavailable'))
+      .mockResolvedValueOnce({ extensions: () => createElement('output', null, 'Gate controls') })
+    const metadata = { id: 'studio.retry', name: 'Gate', description: 'Gate controls' }
+    const manifest: StudioExtensionManifest = {
+      ...metadata, slots: ['extensions'], has2d: false, has3d: false,
+      load: async () => ({ ...metadata, loadSlots }),
+    }
+    const render = () => renderToStaticMarkup(createElement(ExtensionsTabPanel, { host, context: { store, view } }))
+    try {
+      host.setPlugins([manifest])
+      expect(render()).toContain('正在加载扩展面板')
+      host.requestSlots(manifest)
+      await vi.waitFor(() => expect(host.getPlugin(manifest)).toBeDefined())
+      host.requestSlots(manifest)
+      await vi.waitFor(() => expect(render()).toContain('扩展面板加载失败'))
+      expect(render()).toContain('重试')
+      host.requestSlots(manifest, true)
+      await vi.waitFor(() => expect(render()).toContain('<output>Gate controls</output>'))
+      expect(loadSlots).toHaveBeenCalledTimes(2)
+    } finally { host.dispose() }
+  })
+
+  it('loads core projections for a player package from the map directory', async () => {
+    const blank = createBlankWorld()
+    const publicGate = { id: 'gate', label: 'Open gate', xMm: 1000, yMm: 1000, radiusMm: 1500, targetZoneId: 'public-zone' }
+    const privateGate = { ...publicGate, id: 'secret', label: 'Hidden gate', secret: true, targetZoneId: 'private-zone' }
+    const doc = {
+      ...blank, extensions: {
+        'worldkit-gameplay': { portals: [publicGate, privateGate] },
+        'surface-materials': { roadStyle: 'marble' },
+        unknown: { notes: 'private' },
+      },
+    }
+    const { id, name, packId, floors } = doc
+    const storage = {
+      listDirectory: async () => ({ maps: [{ id, name, packId, floors, updatedAt: 0, roomCount: 0, propCount: 0, containerId: null }],
+        containers: [], links: [] }),
+      loadProject: async () => doc,
+    }
+    const [view] = await preparePlayerPack(storage, { kind: 'map', mapId: id })
+    expect(view.audience).toBe('player')
+    expect(view.extensions).toMatchObject({
+      'worldkit-gameplay': { portals: [publicGate] },
+      'surface-materials': { roadStyle: 'marble' },
+    })
+    expect(Object.keys(view.extensions!).sort()).toEqual(['surface-materials', 'worldkit-gameplay'])
+    expect(coreExtensions.has('worldkit-gameplay')).toBe(false)
+    expect(coreExtensions.has('surface-materials')).toBe(false)
   })
 })

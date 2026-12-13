@@ -10,6 +10,7 @@ function publicEntry(specifier) {
   return entry && relative(sourceRoot, entry).replaceAll('\\', '/').replace(/\.ts$/, '.js')
 }
 const glbEntry = 'exporters/glb-exporter.js'
+const homeIndexEntry = 'storage/home-index.js'
 const pureLibraries = ['zod', 'earcut', 'polygon-clipping']
 const storageLibraries = ['dexie', 'fflate', ...pureLibraries]
 const policies = {
@@ -64,6 +65,9 @@ export function checkSource(file, text) {
   function inspect(node, mode) {
     if (!ts.isStringLiteralLike(node)) fail(node, 'module paths must be string literals')
     const specifier = node.text
+    if (file === 'storage/home-index.ts' && mode !== 'type') {
+      fail(node, `home index must have no runtime dependencies: ${specifier}`)
+    }
     let target = publicEntry(specifier)
     if (specifier.startsWith('./') || specifier.startsWith('../')) {
       if (/[\\%?#\x00-\x1f]/.test(specifier)) fail(node, `invalid relative module path ${specifier}`)
@@ -85,10 +89,12 @@ export function checkSource(file, text) {
       fail(node, `dependency outside ${owner}: ${specifier}`)
     }
     const publicGlb = specifier === '@sceneweave/exporters/glb' && target === glbEntry
-    if (destination !== owner && target !== `${destination}/index.js` && !publicGlb) {
+    const publicHomeIndex = specifier === '@sceneweave/storage/home-index' && target === homeIndexEntry
+    if (destination !== owner && target !== `${destination}/index.js` && !publicGlb && !publicHomeIndex) {
       fail(node, `use the public entry of ${destination}: ${specifier}`)
     }
-    if (owner === 'studio' && mode === 'static' && (destination === 'render/three' || destination.startsWith('packs/'))) {
+    if (owner === 'studio' && mode === 'static'
+      && (destination === 'render/three' || destination.startsWith('packs/') || destination.startsWith('extensions/'))) {
       fail(node, `load ${destination} with import() in Studio`)
     }
     if (target === glbEntry && mode === 'static' && (owner === 'studio' || owner === 'exporters')) {

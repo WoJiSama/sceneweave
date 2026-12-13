@@ -1,14 +1,44 @@
 import { defineConfig } from '@playwright/test'
+import { existsSync } from 'node:fs'
 import { cpus } from 'node:os'
+import { join } from 'node:path'
 
 const keepOutput = process.env.SCENEWEAVE_KEEP_TEST_OUTPUT === '1'
+const gpuMode = (process.env.SCENEWEAVE_E2E_GPU ?? (process.env.CI ? 'off' : 'auto')).toLowerCase()
+
+function chromiumLaunchArgs(): string[] {
+  if (gpuMode === 'off' || gpuMode === 'software' || gpuMode === 'false' || gpuMode === '0') return []
+  if (gpuMode === 'vulkan' || gpuMode === 'd3d11' || gpuMode === 'metal' || gpuMode === 'gl') {
+    return ['--use-gl=angle', `--use-angle=${gpuMode}`, '--ignore-gpu-blocklist']
+  }
+  if (gpuMode === 'auto') {
+    if (process.platform === 'win32') {
+      const vulkanDll = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'vulkan-1.dll')
+      if (existsSync(vulkanDll)) return ['--use-gl=angle', '--use-angle=vulkan', '--ignore-gpu-blocklist']
+    }
+    if (process.platform === 'darwin') {
+      return ['--use-gl=angle', '--use-angle=metal', '--ignore-gpu-blocklist']
+    }
+  }
+  return []
+}
+
+const launchArgs = chromiumLaunchArgs()
+export const hardwareGpu = launchArgs.length > 0
 const workerOverride = Number(process.env.SCENEWEAVE_E2E_WORKERS)
-const workers = Number.isInteger(workerOverride) && workerOverride > 0
-  ? workerOverride
-  : Math.min(process.env.CI ? 2 : 3, Math.max(1, Math.floor(cpus().length / 2)))
+const coreCount = cpus().length
+export function defaultWorkers(maxGpuWorkers: number): number {
+  if (Number.isInteger(workerOverride) && workerOverride > 0) return workerOverride
+  if (process.env.CI) return Math.min(4, Math.max(2, coreCount))
+  return hardwareGpu
+    ? Math.min(maxGpuWorkers, Math.max(2, Math.floor(coreCount * 0.75)))
+    : Math.min(4, Math.max(2, Math.floor(coreCount / 3)))
+}
+const workers = defaultWorkers(6)
 
 export default defineConfig({
   testDir: './tests',
+  fullyParallel: true,
   timeout: 60_000,
   expect: { timeout: 10_000 },
   workers,
@@ -27,6 +57,7 @@ export default defineConfig({
         browserName: 'chromium',
         viewport: { width: 1512, height: 982 },
         channel: process.env.SCENEWEAVE_BROWSER_CHANNEL,
+        ...(launchArgs.length ? { launchOptions: { args: launchArgs } } : {}),
       },
     },
   ],

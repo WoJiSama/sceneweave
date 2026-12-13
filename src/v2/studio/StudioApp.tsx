@@ -1,17 +1,68 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
-import { createBlankWorld, createCyberpunkHubStarter, ExtensionRegistry, MINIATURE_ID, parseWorldBlueprint, tokenDescriptor, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ExtensionRegistry, WorldDocumentV2, WorldStore } from '@sceneweave/core'
 import type { MiniaturePreset } from '@sceneweave/pack-miniatures'
-import { createProjectStorage, importProjectArchiveV2, type ProjectSummaryV2 } from '@sceneweave/storage'
-import { StudioHome } from './StudioHome.js'
-import type { BlankStarterKey, StarterShowcaseKey } from './studio-types.js'
-import './studio.css'
+import type { createMiniatureLibrary, createProjectStorage, MapArchiveScope, MapDirectoryImportV2, MapLinkV2, MapLocationV2, StoredMiniature } from '@sceneweave/storage'
+import { readHomeMapDirectory, readHomeMiniatures, type HomeMiniatureSummary, type MapDirectoryV2, type MapSummaryV2 } from '@sceneweave/storage/home-index'
+import { StudioHome, type HomeTab } from './StudioHome.js'
+import { StudioNewTokenModal } from './StudioTokenHome.js'
+import type { HomeActionError } from './studio-home-ui.js'
+import { cacheStudioImport, lazyStudioView } from './studio-loading.js'
+import type { DirectoryEdit } from './StudioMapDirectory.js'
+import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioAtlasProps, StudioBlueprintModalProps } from './studio-types.js'
+import type { UnderlayMapDraft } from './underlay-import.js'
+import type { UvttMap } from './uvtt-import.js'
+import './studio-home.css'
 import type { StudioSaveStatus } from './StudioWorkspace.js'
 
-const StudioWorkspace = lazy(async () => ({ default: (await import('./StudioWorkspace.js')).StudioWorkspace }))
-const TokenWorkshop = lazy(() => import('./miniatures/TokenWorkshop.js'))
-const StudioGeneratorModal = lazy(() => import('./StudioGeneratorModal.js'))
-const StudioBlueprintModal = lazy(async () => ({ default: (await import('./StudioModals.js')).StudioBlueprintModal }))
+const loadCore = cacheStudioImport(() => import('@sceneweave/core'))
+const loadStorage = cacheStudioImport(() => import('@sceneweave/storage'))
+const loadMiniaturePack = cacheStudioImport(() => import('@sceneweave/pack-miniatures'))
+const loadWorkspace = cacheStudioImport(() => import('./StudioWorkspace.js'))
+const loadTokenWorkshop = cacheStudioImport(() => import('./miniatures/TokenWorkshop.js'))
+const loadWorkspaceStyles = cacheStudioImport(() => import('./studio-workspace-styles.css'))
+const loadTokenStyles = cacheStudioImport(() => import('./miniatures/miniatures.css'))
+const loadNewMapModal = cacheStudioImport(() => import('./StudioNewMapModal.js'))
+const loadGeneratorModal = cacheStudioImport(() => import('./StudioGeneratorModal.js'))
+const loadDirectoryExport = cacheStudioImport(() => import('./StudioDirectoryExport.js'))
+const loadUvttImport = cacheStudioImport(() => import('./StudioUvttImport.js'))
+const loadHomeBlueprintModal = cacheStudioImport(async () => {
+  const [{ createBlankWorld }, { StudioBlueprintModal }] = await Promise.all([loadCore(), import('./StudioModals.js')])
+  function HomeBlueprintDialog(props: Omit<StudioBlueprintModalProps, 'doc'>) {
+    const [doc] = useState(() => createBlankWorld({ name: '导入蓝图' }))
+    return <StudioBlueprintModal {...props} doc={doc} />
+  }
+  return { default: HomeBlueprintDialog }
+})
+const StudioWorkspace = lazyStudioView(async () => {
+  const [{ StudioWorkspace }] = await Promise.all([loadWorkspace(), loadWorkspaceStyles()])
+  return { default: StudioWorkspace }
+})
+const TokenWorkshop = lazyStudioView(async () => {
+  const [workshop] = await Promise.all([loadTokenWorkshop(), loadTokenStyles()])
+  return workshop
+})
+const StudioNewMapModal = lazy(loadNewMapModal)
+const StudioGeneratorModal = lazy(loadGeneratorModal)
+const StudioHomeBlueprintModal = lazy(loadHomeBlueprintModal)
+const StudioDirectoryExport = lazy(loadDirectoryExport)
+const StudioUvttImport = lazy(loadUvttImport)
+
+function prefetchMaps() {
+  void Promise.all([loadCore(), loadStorage(), loadWorkspace()]).catch(() => {})
+}
+
+function prefetchTokens() {
+  void Promise.all([loadCore(), loadStorage(), loadMiniaturePack(), loadTokenWorkshop()]).catch(() => {})
+}
+
+async function withMiniatureLibrary<T>(action: (library: ReturnType<typeof createMiniatureLibrary>) => Promise<T>) {
+  const { createMiniatureLibrary } = await loadStorage()
+  const library = createMiniatureLibrary()
+  try { return await action(library) } finally { library.close() }
+}
+
 const saveDelayMs = 600
+const cachedMapLimit = 2
 const blankNames: Record<BlankStarterKey, string> = { outdoor: '空白野外', indoor: '空白室内', cyberpunk: '工业场景' }
 const showcaseNames: Record<StarterShowcaseKey, string> = {
   fantasy: '余烬酒馆与旅舍', wilderness: '溪岸巡林补给站', ruins: '旧墓库', 'cyberpunk-hub': '冷媒转运枢纽',
@@ -21,11 +72,18 @@ interface WorkspaceSession {
   store: WorldStore
   saved: WorldDocumentV2 | null
   pending: Promise<void> | null
+  containerId: string | null
 }
 
-type Screen = { kind: 'home' } | { kind: 'workspace'; session: WorkspaceSession }
+type Screen = { kind: 'home' } | {
+  kind: 'workspace'; session: WorkspaceSession; arrival: MapLocationV2 | null
+  workshopOrigin?: MapLocationV2; returnToken?: StudioAtlasProps['returnToken']; innPractice?: boolean
+}
+type HomeModal = { kind: 'new-map'; containerId: string | null } | { kind: 'new-token' | 'generator' | 'blueprint' }
+  | { kind: 'archive'; scope: MapArchiveScope }
+  | { kind: 'uvtt'; source: UvttMap; name: string; containerId: string | null }
 
-function shortcutScene(location: Location): StarterShowcaseKey | null {
+function shortcutScene(location: Pick<Location, 'search' | 'hash'>): StarterShowcaseKey | null {
   const hash = location.hash.slice(1)
   const key = new URLSearchParams(location.search).get('scene')
     ?? new URLSearchParams(hash.slice(hash.indexOf('?') + 1)).get('scene')
@@ -33,10 +91,23 @@ function shortcutScene(location: Location): StarterShowcaseKey | null {
   return Object.hasOwn(showcaseNames, key) ? key as StarterShowcaseKey : null
 }
 
-function clearShortcut() {
+const isTokenHash = (hash: string) => hash === '#tokens' || hash === '#tab=tokens'
+
+function readHomeTab(): HomeTab {
+  const { search, hash } = window.location
+  const tab = new URLSearchParams(search).get('tab')
+  return tab === 'tokens' || (tab === null && isTokenHash(hash)) ? 'tokens' : 'maps'
+}
+
+function writeHomeTab(tab: HomeTab, clearScene = false) {
   const url = new URL(window.location.href)
-  url.searchParams.delete('scene')
-  url.hash = ''
+  if (tab === 'tokens') url.searchParams.set('tab', 'tokens')
+  else url.searchParams.delete('tab')
+  if (isTokenHash(url.hash)) url.hash = ''
+  if (clearScene) {
+    url.searchParams.delete('scene')
+    if (shortcutScene({ search: '', hash: url.hash })) url.hash = ''
+  }
   window.history.replaceState(window.history.state, '', url)
 }
 
@@ -44,28 +115,49 @@ function detail(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function copyProject(doc: WorldDocumentV2): WorldDocumentV2 {
+function assertEmbeddedAssets(doc: WorldDocumentV2) {
   if (Object.values(doc.assets).some(asset => asset.dataUrl?.startsWith('blob:'))) {
     throw new Error('工程引用了临时素材地址。请导入内嵌素材的完整工程。')
   }
+}
+
+function copyProject(doc: WorldDocumentV2): WorldDocumentV2 {
+  assertEmbeddedAssets(doc)
   const id = crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
     byte => byte.toString(16).padStart(2, '0')).join('')
   return { ...doc, id }
 }
 
 export async function loadShowcase(key: StarterShowcaseKey): Promise<WorldDocumentV2> {
-  if (key === 'cyberpunk-hub') return { ...createCyberpunkHubStarter(), name: showcaseNames[key] }
+  if (key === 'cyberpunk-hub') {
+    const { createCyberpunkHubStarter } = await loadCore()
+    return { ...createCyberpunkHubStarter(), name: showcaseNames[key] }
+  }
   const response = await fetch(`${import.meta.env.BASE_URL}assets/home-scenes/projects/${key}.sceneweave2.zip`)
   if (!response.ok) throw new Error(`样板下载失败（${response.status}）`)
-  const doc = importProjectArchiveV2(new Uint8Array(await response.arrayBuffer()))
+  const [bytes, { importProjectArchiveV2 }] = await Promise.all([response.arrayBuffer(), loadStorage()])
+  const doc = importProjectArchiveV2(new Uint8Array(bytes))
   return { ...doc, name: showcaseNames[key] }
+}
+
+async function readArchiveBytes(file: File): Promise<Uint8Array> {
+  const { ARCHIVE_LIMITS } = await loadCore()
+  if (file.size > ARCHIVE_LIMITS.compressedBytes) {
+    throw new Error(`ZIP 工程包大小超出 ${ARCHIVE_LIMITS.compressedBytes / 1024 / 1024} MiB。`)
+  }
+  if (file.size < 22) throw new Error('ZIP 工程包不完整。')
+  return new Uint8Array(await file.arrayBuffer())
 }
 
 async function readProjectFile(file: File): Promise<WorldDocumentV2> {
   const name = file.name.toLowerCase()
-  if (name.endsWith('.json')) return parseWorldBlueprint(await file.text())
+  if (name.endsWith('.json')) {
+    const { parseWorldBlueprint } = await loadCore()
+    return parseWorldBlueprint(await file.text())
+  }
   if (name.endsWith('.sceneweave2.zip')) {
-    return importProjectArchiveV2(new Uint8Array(await file.arrayBuffer()))
+    const [bytes, { importProjectArchiveV2 }] = await Promise.all([readArchiveBytes(file), loadStorage()])
+    return importProjectArchiveV2(bytes)
   }
   throw new Error('请选择 .sceneweave2.zip 或 .json 工程文件。')
 }
@@ -75,22 +167,47 @@ async function withProjectLock<T>(id: string, action: () => Promise<T>): Promise
 }
 
 export function StudioApp() {
-  const [storage] = useState(createProjectStorage)
+  const storageRef = useRef<Promise<ReturnType<typeof createProjectStorage>> | undefined>(undefined)
+  const getStorage = useCallback(() => {
+    return storageRef.current ??= loadStorage()
+      .then(({ createProjectStorage }) => createProjectStorage())
+      .catch(error => {
+        storageRef.current = undefined
+        throw error
+      })
+  }, [])
+  const directoryStorage = useMemo(() => ({
+    async listDirectory() { return (await getStorage()).listDirectory() },
+    async loadProject(id: string) { return (await getStorage()).loadProject(id) },
+  }), [getStorage])
   const [screen, setScreen] = useState<Screen>({ kind: 'home' })
-  const [recentProjects, setRecentProjects] = useState<ProjectSummaryV2[]>([])
+  const [homeTab, setHomeTab] = useState(readHomeTab)
+  const [directory, setDirectory] = useState<MapDirectoryV2>({ maps: [], containers: [], links: [] })
+  const [legacyDirectory, setLegacyDirectory] = useState(false)
+  const [miniatures, setMiniatures] = useState<HomeMiniatureSummary[] | null>(null)
+  const [miniatureRevision, setMiniatureRevision] = useState(0)
+  const [containerId, setContainerId] = useState<string | null>(null)
   const [busyLabel, setBusyLabel] = useState<string | null>(null)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [homeError, setHomeError] = useState<HomeActionError | null>(null)
+  const [atlasError, setAtlasError] = useState<string | null>(null)
   const [saveStatus, setSaveStatus] = useState<StudioSaveStatus>({ kind: 'saving' })
-  const [homeModal, setHomeModal] = useState<'generator' | 'blueprint' | null>(null)
-  const [blueprintSeed] = useState(() => createBlankWorld({ name: '导入蓝图' }))
+  const [homeModal, setHomeModal] = useState<HomeModal | null>(null)
   const inOperation = useRef(false)
   const visitedShortcut = useRef<string | null>(null)
+  const openedMaps = useRef(new Map<string, WorkspaceSession>())
   const session = screen.kind === 'workspace' ? screen.session : null
 
-  const remember = useCallback((summary: ProjectSummaryV2) => {
-    setRecentProjects(current => [summary, ...current.filter(project => project.id !== summary.id)]
-      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)))
+  const remember = useCallback((summary: MapSummaryV2) => {
+    setDirectory(current => ({
+      ...current, maps: [summary, ...current.maps.filter(map => map.id !== summary.id)]
+        .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
+    }))
   }, [])
+
+  const refreshDirectory = useCallback(async () => {
+    setDirectory(await directoryStorage.listDirectory())
+    setLegacyDirectory(false)
+  }, [directoryStorage])
 
   const flush = useCallback(async (active: WorkspaceSession) => {
     try {
@@ -99,11 +216,10 @@ export function StudioApp() {
           const snapshot = active.store.getSnapshot()
           setSaveStatus({ kind: 'saving' })
           active.pending = withProjectLock(snapshot.id, async () => {
-            const stored = await storage.loadProject(snapshot.id)
-            if (JSON.stringify(stored ?? null) !== JSON.stringify(active.saved)) {
-              throw new Error('此工程已在另一窗口更改。请导出当前工程副本以保留修改。')
-            }
-            remember(await storage.saveProject(snapshot))
+            const storage = await getStorage()
+            const summary = await storage.saveProject(snapshot, active.saved === null ? active.containerId : undefined, active.saved)
+            active.containerId = summary.containerId
+            remember(summary)
             active.saved = snapshot
           }).finally(() => { active.pending = null })
         }
@@ -115,7 +231,7 @@ export function StudioApp() {
       setSaveStatus({ kind: 'error', message: detail(error) })
       return false
     }
-  }, [remember, storage])
+  }, [getStorage, remember])
 
   useEffect(() => {
     if (!session) return
@@ -149,24 +265,47 @@ export function StudioApp() {
     }
   }, [flush, session])
 
+  const readDirectoryIndex = useCallback(async (signal: AbortSignal) => {
+    try {
+      const index = await readHomeMapDirectory()
+      if (signal.aborted) return
+      if ('needsFullStorage' in index) setLegacyDirectory(true)
+      else setDirectory(index)
+    } catch (error) {
+      if (!signal.aborted) setHomeError({ message: `无法读取本地工程 · ${detail(error)}`,
+        retry: () => { setHomeError(null); void readDirectoryIndex(signal) } })
+    }
+  }, [])
+
   useEffect(() => {
+    const controller = new AbortController()
+    void readDirectoryIndex(controller.signal)
+    return () => controller.abort()
+  }, [readDirectoryIndex])
+
+  useEffect(() => {
+    if (session || homeTab !== 'tokens') return
     let cancelled = false
-    void storage.listProjects().then(projects => {
-      if (!cancelled) setRecentProjects(projects)
-    }).catch((error: unknown) => {
-      if (!cancelled) setErrorMessage(`无法读取本地工程 · ${detail(error)}`)
+    void readHomeMiniatures().then(rows => {
+      if (!cancelled) setMiniatures(rows)
     })
     return () => { cancelled = true }
-  }, [storage])
+  }, [homeTab, miniatureRevision, session])
 
-  const open = useCallback(async (doc: WorldDocumentV2, saved = false) => {
+  const makeSession = useCallback(async (doc: WorldDocumentV2, saved: boolean, containerId: string | null) => {
+    const { ExtensionRegistry, MINIATURE_ID, sameJsonValue, tokenDescriptor, WorldStore } = await loadCore()
+    const cached = saved ? openedMaps.current.get(doc.id) : undefined
+    if (cached && sameJsonValue(cached.saved, doc)) {
+      cached.containerId = containerId
+      return cached
+    }
     let registry: ExtensionRegistry | undefined
     if (doc.packId === 'miniatures') {
       if (!Object.hasOwn(doc.extensions ?? {}, MINIATURE_ID)) throw new Error('棋子工程缺少骨架数据')
       registry = new ExtensionRegistry()
       registry.register(tokenDescriptor)
     }
-    const store = new WorldStore(doc, registry)
+    const store = new WorldStore(doc, { extensions: registry, expandFloorBounds: doc.packId !== 'miniatures' })
     if (registry) {
       const design = tokenDescriptor.parse(store.getSnapshot().extensions![MINIATURE_ID])
       const baseTextureId = design.baseStyle?.textureAssetId
@@ -175,110 +314,485 @@ export function StudioApp() {
         baseTextureId && import('./miniatures/base-texture.js').then(({ validateBaseTexture }) => validateBaseTexture(doc.assets[baseTextureId])),
       ])
     }
-    setSaveStatus({ kind: saved ? 'saved' : 'saving' })
-    setScreen({ kind: 'workspace', session: { store, saved: saved ? store.getSnapshot() : null, pending: null } })
+    return { store, saved: saved ? store.getSnapshot() : null, pending: null, containerId: registry ? null : containerId }
+  }, [])
+
+  const activate = useCallback((next: WorkspaceSession, arrival: MapLocationV2 | null = null,
+    options?: { workshopOrigin?: MapLocationV2; returnToken?: StudioAtlasProps['returnToken']; innPractice?: boolean }) => {
+    const doc = next.store.getSnapshot()
+    if (doc.packId !== 'miniatures') {
+      const cache = openedMaps.current
+      cache.delete(doc.id)
+      cache.set(doc.id, next)
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined && cache.size > cachedMapLimit) cache.delete(oldest)
+    }
+    setSaveStatus({ kind: next.saved ? 'saved' : 'saving' })
+    setScreen({ kind: 'workspace', session: next, arrival, ...options })
+    setAtlasError(null)
     setHomeModal(null)
   }, [])
 
-  const runHomeTask = useCallback((label: string, action: () => void | Promise<void>) => {
+  const open = useCallback(async (doc: WorldDocumentV2, options: {
+    saved?: boolean; previous?: WorkspaceSession; containerId?: string | null; workshopOrigin?: MapLocationV2; innPractice?: boolean
+  } = {}) => {
+    const next = await makeSession(doc, options.saved === true, options.containerId ?? null)
+    if (options.previous && !(await flush(options.previous))) return
+    setBusyLabel(doc.packId === 'miniatures' ? '正在打开棋子工坊…' : '正在打开工作区…')
+    activate(next, null, { workshopOrigin: options.workshopOrigin, innPractice: options.innPractice })
+  }, [activate, flush, makeSession])
+
+  const runTask = useCallback(async (label: string, action: () => void | Promise<void>) => {
     if (inOperation.current) return
     inOperation.current = true
     setBusyLabel(label)
-    setErrorMessage(null)
-    void Promise.resolve().then(action).catch((error: unknown) => {
-      setErrorMessage(detail(error))
-    }).finally(() => {
+    try {
+      await action()
+    } finally {
       setBusyLabel(null)
       inOperation.current = false
-    })
+    }
   }, [])
 
-  const openShowcase = useCallback((key: StarterShowcaseKey) => {
-    runHomeTask(`正在打开${showcaseNames[key]}…`, async () => open(copyProject(await loadShowcase(key))))
+  const runHomeTask = useCallback(function startHomeTask(label: string, action: () => void | Promise<void>) {
+    void runTask(label, async () => {
+      setHomeError(null)
+      try {
+        await action()
+      } catch (error) {
+        setHomeError({ message: detail(error), retry: () => startHomeTask(label, action) })
+      }
+    })
+  }, [runTask])
+
+  function runDirectoryTask(label: string, change: () => Promise<void>) {
+    let committed = false
+    runHomeTask(label, async () => {
+      if (!committed) {
+        await change()
+        committed = true
+      }
+      await refreshDirectory()
+    })
+  }
+
+  function runWorkspaceTask(label: string, action: () => void | Promise<void>) {
+    void runTask(label, async () => {
+      setAtlasError(null)
+      try { await action() } catch (error) { setAtlasError(detail(error)) }
+    })
+  }
+
+  const openShowcase = useCallback((key: StarterShowcaseKey, containerId: string | null = null) => {
+    runHomeTask('正在加载地图引擎…', async () => {
+      await loadCore()
+      if (key !== 'cyberpunk-hub') setBusyLabel('正在下载示范场景…')
+      const doc = await loadShowcase(key)
+      setBusyLabel('正在打开工作区…')
+      await open(copyProject(doc), { containerId })
+    })
   }, [open, runHomeTask])
 
-  async function newMiniature(preset: MiniaturePreset) {
-    const { createMiniature, miniatureNames } = await import('@sceneweave/pack-miniatures')
-    const doc = copyProject(createBlankWorld({ name: miniatureNames[preset] }))
+  function createBlankMap(theme: BlankStarterKey, size?: BlankMapSize, containerId: string | null = null) {
+    runHomeTask('正在加载地图引擎…', async () => {
+      const { createBlankWorld } = await loadCore()
+      await open(copyProject(createBlankWorld({ ...size, theme, name: blankNames[theme] })), { containerId })
+    })
+  }
+
+  function createMapFromUnderlay(input: UnderlayMapDraft, containerId: string | null, innPractice = false) {
+    runHomeTask('正在创建描图地图…', async () => {
+      const { createBlankWorld, WorldStore } = await loadCore()
+      const { size, asset, underlay } = input
+      const doc = copyProject(createBlankWorld({ ...size, theme: 'indoor', name: innPractice ? '河畔旅店' : '描图地图' }))
+      const floor = doc.floors[0]
+      const draft = new WorldStore(doc)
+      if (!draft.upsertAsset(asset) || !draft.setFloorUnderlay(floor.id, underlay)) {
+        throw new Error('无法将底图加入工程。')
+      }
+      await open(draft.getSnapshot(), { containerId, innPractice })
+    })
+  }
+
+  async function newMiniature(preset: MiniaturePreset, options: {
+    previous?: WorkspaceSession; workshopOrigin?: MapLocationV2; skin?: File
+  } = {}) {
+    const [{ createBlankWorld, MINIATURE_ID }, { createMiniature, miniatureNames }] = await Promise.all([
+      loadCore(), loadMiniaturePack(),
+    ])
+    const name = options.skin?.name.replace(/\.png$/i, '').trim().slice(0, 100).trim() || miniatureNames[preset]
+    const doc = copyProject(createBlankWorld({ name }))
     const design = createMiniature(preset)
     if (design.playerSkin) {
-      const { loadSampleSkin } = await import('./miniatures/player-skin.js')
-      const asset = await loadSampleSkin(design.playerSkin.arms, design.playerSkin.assetId)
+      const { loadSampleSkin, readPlayerSkin } = await import('./miniatures/player-skin.js')
+      if (options.skin) setBusyLabel('正在校验 MC 皮肤…')
+      const asset = options.skin
+        ? await readPlayerSkin(options.skin, design.playerSkin.assetId)
+        : await loadSampleSkin(design.playerSkin.arms, design.playerSkin.assetId)
+      if (options.skin) design.playerSkin.sample = false
       doc.assets[asset.id] = asset
     }
-    await open({ ...doc, packId: 'miniatures', extensions: { [MINIATURE_ID]: design } })
+    await open({ ...doc, packId: 'miniatures', extensions: { [MINIATURE_ID]: design } }, options)
+  }
+
+  async function openMiniatureCopy(row: StoredMiniature, previous?: WorkspaceSession, workshopOrigin?: MapLocationV2) {
+    const { createBlankWorld, MINIATURE_ID } = await loadCore()
+    const doc = copyProject(createBlankWorld({ name: row.name }))
+    await open({ ...doc, packId: 'miniatures', assets: row.sourceAssets, extensions: { [MINIATURE_ID]: row.design } },
+      { previous, workshopOrigin })
   }
 
   useEffect(() => {
     if (session) return
-    const openShortcut = () => {
+    const syncLocation = () => {
+      setHomeTab(readHomeTab())
       const { location } = window
       if (visitedShortcut.current === location.href || inOperation.current) return
       visitedShortcut.current = location.href
       const key = shortcutScene(location)
       if (key) openShowcase(key)
     }
-    openShortcut()
-    window.addEventListener('hashchange', openShortcut)
-    window.addEventListener('popstate', openShortcut)
+    syncLocation()
+    window.addEventListener('hashchange', syncLocation)
+    window.addEventListener('popstate', syncLocation)
     return () => {
-      window.removeEventListener('hashchange', openShortcut)
-      window.removeEventListener('popstate', openShortcut)
+      window.removeEventListener('hashchange', syncLocation)
+      window.removeEventListener('popstate', syncLocation)
     }
   }, [openShowcase, session])
 
-  if (session) {
-    const leave = async () => {
-      if (inOperation.current) return
-      inOperation.current = true
-      try {
-        if (await flush(session)) {
-          if (shortcutScene(window.location)) clearShortcut()
-          setScreen({ kind: 'home' })
+  function changeHomeTab(tab: HomeTab) {
+    writeHomeTab(tab)
+    setHomeTab(tab)
+  }
+
+  function openHomeModal(modal: HomeModal, label: string, load: () => Promise<unknown>) {
+    runHomeTask(label, async () => {
+      await load()
+      setHomeModal(modal)
+    })
+  }
+
+  function openNewMap(target: string | null) {
+    openHomeModal({ kind: 'new-map', containerId: target }, '正在打开新建地图…', loadNewMapModal)
+    prefetchMaps()
+  }
+
+  function openNewToken() {
+    setHomeError(null)
+    setHomeModal({ kind: 'new-token' })
+    prefetchTokens()
+  }
+
+  function closeHomeModal() {
+    setHomeError(null)
+    setHomeModal(null)
+  }
+
+  function selectTokenPreset(preset: MiniaturePreset) {
+    runHomeTask('正在加载棋子工坊…', () => newMiniature(preset))
+  }
+
+  async function openStoredMap(id: string, active?: WorkspaceSession) {
+    const doc = await directoryStorage.loadProject(id)
+    if (!doc || (active && doc.packId === 'miniatures')) throw new Error('找不到这张本地地图。')
+    const next = await makeSession(doc, true, directory.maps.find(map => map.id === id)?.containerId ?? null)
+    if (active && !(await flush(active))) return
+    setBusyLabel(doc.packId === 'miniatures' ? '正在打开棋子工坊…' : '正在打开工作区…')
+    activate(next)
+  }
+
+  async function followMapLink(active: WorkspaceSession, linkId: string) {
+    const [storage, { resolveMapLocation }] = await Promise.all([getStorage(), loadStorage()])
+    const link = await storage.loadMapLink(linkId)
+    if (!link) throw new Error('找不到此入口。')
+    const activeId = active.store.getSnapshot().id
+    const outgoing = link.source.mapId === activeId
+    const origin = outgoing ? link.source : link.bidirectional && link.target?.mapId === activeId ? link.target : null
+    const destination = outgoing ? link.target : link.source
+    if (!origin) throw new Error('此入口不在当前地图。')
+    if (!destination) throw new Error('此入口尚未关联目标。')
+    const target = await storage.loadProject(destination.mapId)
+    const arrival = target && target.packId !== 'miniatures' && resolveMapLocation(target, destination)
+    if (!target || !arrival) throw new Error('找不到入口关联的地图、楼层或落点。')
+    const next = await makeSession(target, true, directory.maps.find(map => map.id === target.id)?.containerId ?? null)
+    if (!(await flush(active))) return
+    if (!resolveMapLocation(active.store.getSnapshot(), origin)) throw new Error('找不到当前楼层上的入口。')
+    activate(next, arrival)
+  }
+
+  function saveMapLink(active: WorkspaceSession, link: MapLinkV2) {
+    runWorkspaceTask('正在保存入口…', async () => {
+      if (link.source.mapId !== active.store.getSnapshot().id) throw new Error('请返回入口的来源地图编辑。')
+      if (!(await flush(active))) return
+      const storage = await getStorage()
+      await storage.putMapLink(link)
+      await refreshDirectory()
+    })
+  }
+
+  function editDirectory(edit: DirectoryEdit) {
+    runDirectoryTask('正在保存目录…', async () => {
+      const storage = await getStorage()
+      switch (edit.kind) {
+        case 'create-container': await storage.createContainer(edit.containerKind, edit.name, edit.parentId); break
+        case 'rename-container': await storage.renameContainer(edit.id, edit.name); break
+        case 'move-container': await storage.moveContainer(edit.id, edit.parentId); break
+        case 'delete-container':
+          try {
+            await storage.deleteContainer(edit.id)
+          } catch (error) {
+            await refreshDirectory().catch(() => {})
+            throw error
+          }
+          return
+        case 'move-map': await storage.moveProject(edit.id, edit.containerId); break
+        case 'rename-map': {
+          await withProjectLock(edit.id, () => storage.renameProject(edit.id, edit.name))
+          const cached = openedMaps.current.get(edit.id)
+          if (cached?.saved) {
+            const { sameJsonValue } = await loadCore()
+            const renamed = await storage.loadProject(edit.id)
+            if (sameJsonValue({ ...cached.saved, name: edit.name }, renamed)) {
+              cached.store.setName(edit.name)
+              cached.saved = cached.store.getSnapshot()
+            } else {
+              openedMaps.current.delete(edit.id)
+            }
+          }
+          break
         }
-      } finally {
-        inOperation.current = false
       }
+    })
+  }
+
+  function duplicateProject(id: string, label: string) {
+    runDirectoryTask(`正在复制${label}…`, async () => {
+      const name = directory.maps.find(map => map.id === id)?.name
+      const storage = await getStorage()
+      if (!(await storage.duplicateProject(id, name && `${name} · 副本`))) throw new Error(`找不到要复制的${label}。`)
+    })
+  }
+
+  function deleteProject(id: string, incoming: readonly MapLinkV2[]) {
+    runDirectoryTask('正在删除本地副本…', async () => {
+      const storage = await getStorage()
+      try {
+        await withProjectLock(id, () => storage.deleteProject(id, incoming))
+        openedMaps.current.delete(id)
+      } catch (error) {
+        await refreshDirectory().catch(() => {})
+        throw error
+      }
+    })
+  }
+
+  function openSavedMiniature(id: string) {
+    runHomeTask('正在读取棋子副本…', async () => {
+      const miniature = await withMiniatureLibrary(library => library.getMiniature(id))
+      if (!miniature) throw new Error('找不到这枚已收藏的棋子。')
+      await openMiniatureCopy(miniature)
+    })
+  }
+
+  function editSavedMiniature(label: string, change: (library: ReturnType<typeof createMiniatureLibrary>) => Promise<unknown>) {
+    runHomeTask(label, async () => {
+      const result = await withMiniatureLibrary(change)
+      setMiniatureRevision(revision => revision + 1)
+      if (!result) throw new Error('这枚棋子已从个人棋子库移除。')
+    })
+  }
+
+  function importArchive(file: File, target: string | null, fromTokens = false) {
+    const filename = file.name.toLowerCase()
+    if (fromTokens && filename.endsWith('.png')) {
+      runHomeTask('正在加载棋子工坊…', () => newMiniature('blockPlayer', { skin: file }))
+      return
     }
-    if (session.store.getSnapshot().packId === 'miniatures') return <Suspense fallback={<main className="sw-recovery" role="status">正在打开棋子工坊…</main>}>
-      <TokenWorkshop key={session.store.getSnapshot().id} store={session.store} saveStatus={saveStatus} onHome={leave}
-        onRetrySave={() => { void flush(session) }} onNew={async preset => {
-          if (inOperation.current) return
-          inOperation.current = true
-          try { if (await flush(session)) await newMiniature(preset) } finally { inOperation.current = false }
-        }} />
-    </Suspense>
-    return <Suspense fallback={<main className="sw-recovery" role="status">正在打开工作区…</main>}><StudioWorkspace key={session.store.getSnapshot().id} store={session.store} saveStatus={saveStatus}
-      onHome={() => { void leave() }} onRetrySave={() => { void flush(session) }} /></Suspense>
+    if (!fromTokens && /\.(?:dd2vtt|uvtt|df2vtt)$/.test(filename)) {
+      runHomeTask('正在读取 Universal VTT 地图…', async () => {
+        const [{ readUvttMap }] = await Promise.all([import('./uvtt-import.js'), loadUvttImport()])
+        const source = await readUvttMap(file)
+        const name = file.name.replace(/\.[^.]+$/, '').trim() || 'Universal VTT 地图'
+        setHomeModal({ kind: 'uvtt', source, name, containerId: target })
+      })
+      return
+    }
+    if (!fromTokens && filename.endsWith('.zip') && !filename.endsWith('.sceneweave2.zip')) {
+      runDirectoryTask('正在导入地图目录…', async () => {
+        if (filename.endsWith('.sceneweave-player.zip')) throw new Error('请解压玩家地图包查看其中的战术图。')
+        const [bytes, { importMapArchive }] = await Promise.all([readArchiveBytes(file), loadStorage()])
+        const batch = importMapArchive(bytes)
+        const folderImport: MapDirectoryImportV2 = target === null ? batch : {
+          ...batch,
+          containers: batch.containers.map(node => node.parentId === null
+            ? { ...node, kind: 'group', parentId: target } : node),
+          maps: batch.maps.map(map => ({ ...map, containerId: map.containerId ?? target })),
+        }
+        const storage = await getStorage()
+        await storage.importDirectory(folderImport)
+        setContainerId(target ?? folderImport.containers.find(node => node.parentId === null)?.id ?? null)
+      })
+      return
+    }
+
+    let next: WorkspaceSession | undefined
+    runHomeTask('正在导入工程…', async () => {
+      if (!next) {
+        const imported = await readProjectFile(file)
+        assertEmbeddedAssets(imported)
+        const storage = await getStorage()
+        const projects = await storage.listProjects()
+        const doc = projects.some(map => map.id === imported.id) ? copyProject(imported) : imported
+        const session = await makeSession(doc, true, target)
+        await storage.importDirectory({ maps: [{ doc, containerId: session.containerId }], containers: [], links: [] })
+        next = session
+      }
+      await refreshDirectory()
+      activate(next)
+    })
+  }
+
+  const archiveScope = homeModal?.kind === 'archive' ? homeModal.scope : null
+  const archiveMapId = archiveScope?.kind === 'container' ? undefined : archiveScope?.mapId
+  const archiveDialog = archiveScope && <Suspense fallback={<p className="sw-busy" role="status">正在打开导出…</p>}>
+    <StudioDirectoryExport storage={directoryStorage} scope={archiveScope} onClose={closeHomeModal}
+      floors={directory.maps.find(map => map.id === archiveMapId)?.floors ?? []} />
+  </Suspense>
+
+  if (session) {
+    const origin = screen.kind === 'workspace' ? screen.workshopOrigin : undefined
+    const isMiniature = session.store.getSnapshot().packId === 'miniatures'
+    const leave = () => runHomeTask('正在返回首页…', async () => {
+      if (await flush(session)) {
+        const tab = isMiniature ? 'tokens' : 'maps'
+        writeHomeTab(tab, true)
+        setHomeTab(tab)
+        if (!isMiniature) setContainerId(session.containerId)
+        setHomeModal(null)
+        setScreen({ kind: 'home' })
+        await refreshDirectory()
+      }
+    })
+    if (isMiniature) return <TokenWorkshop key={session.store.getSnapshot().id}
+        loading="正在加载棋子工坊…" onBack={leave} store={session.store} saveStatus={saveStatus} busyLabel={busyLabel}
+        onHome={leave} onRetrySave={() => { void flush(session) }}
+        onOpenSaved={row => runTask('正在打开棋子副本…', () => openMiniatureCopy(row, session, origin))}
+        onReturnMap={origin && (token => runTask('正在返回地图…', async () => {
+          if (!(await flush(session))) return
+          const doc = await directoryStorage.loadProject(origin.mapId)
+          if (!doc || doc.packId === 'miniatures') throw new Error('原地图已移除，棋子工程已保存在本地。')
+          const next = await makeSession(doc, true, directory.maps.find(map => map.id === origin.mapId)?.containerId ?? null)
+          const location = doc.floors.some(floor => floor.id === origin.floorId) ? origin : null
+          activate(next, location, { returnToken: token })
+        }))}
+        onNew={preset => runTask('正在新建棋子…', () => newMiniature(preset, { previous: session, workshopOrigin: origin }))} />
+    const activeId = session.store.getSnapshot().id
+    const atlas: StudioAtlasProps = {
+      maps: directory.maps.filter(map => map.packId !== 'miniatures'),
+      links: directory.links,
+      arrival: screen.kind === 'workspace' ? screen.arrival : null,
+      busy: Boolean(busyLabel),
+      error: atlasError,
+      onOpenMap: id => {
+        if (id !== activeId) runWorkspaceTask('正在打开地图…', () => openStoredMap(id, session))
+      },
+      onFollowLink: id => runWorkspaceTask('正在前往关联地图…', () => followMapLink(session, id)),
+      onSaveLink: link => saveMapLink(session, link),
+      onDeleteLink: id => runWorkspaceTask('正在移除入口…', async () => {
+        const storage = await getStorage()
+        await storage.deleteMapLink(id)
+        await refreshDirectory()
+      }),
+      onPreviewMap: directoryStorage.loadProject,
+      loadLinks: async () => (await directoryStorage.listDirectory()).links,
+      onOpenWorkshop: (location, item) => runTask('正在打开棋子工坊…', () => item
+        ? openMiniatureCopy(item, session, location) : newMiniature('crawler', { previous: session, workshopOrigin: location })),
+      returnToken: screen.kind === 'workspace' ? screen.returnToken : undefined,
+      onSaveAssemblyMap: async doc => {
+        // Splitting off a building must never overwrite an existing map, even in another tab.
+        const storage = await getStorage()
+        await storage.importDirectory({ maps: [{ doc, containerId: session.containerId }], containers: [], links: [] })
+        await refreshDirectory()
+      },
+      onExportScope: scope => runWorkspaceTask('正在准备导出…', async () => {
+        if (await flush(session)) {
+          await loadDirectoryExport()
+          setHomeModal({ kind: 'archive', scope })
+        }
+      }),
+    }
+    return <>
+      <StudioWorkspace key={activeId} loading="正在打开工作区…" onBack={leave} store={session.store} saveStatus={saveStatus} atlas={atlas}
+        innPractice={screen.kind === 'workspace' && screen.innPractice}
+        onHome={leave} onRetrySave={() => { void flush(session) }} />
+      {archiveDialog}
+    </>
   }
 
   return <>
-    <StudioHome recentProjects={recentProjects} busyLabel={busyLabel} errorMessage={errorMessage}
-      onOpenMiniatures={() => runHomeTask('正在打开棋子工坊…', () => newMiniature('crawler'))}
-      onCreateBlank={theme => runHomeTask('正在新建工程…', () => open(copyProject(createBlankWorld({ theme, name: blankNames[theme] }))))}
+    <StudioHome tab={homeTab} onChangeTab={changeHomeTab} directory={{
+      directory, containerId, onChangeContainer: setContainerId, onEdit: editDirectory,
+      onOpenMap: id => runHomeTask('正在读取本地地图…', () => openStoredMap(id)),
+      onDuplicateMap: id => duplicateProject(id, '地图'),
+      onDeleteMap: deleteProject,
+      onExportScope: scope => openHomeModal({ kind: 'archive', scope }, '正在打开导出…', loadDirectoryExport),
+    }} tokens={{
+      miniatures,
+      onOpenNew: openNewToken, onSelectPreset: selectTokenPreset,
+      onImportFile: file => importArchive(file, null, true),
+      onOpenMiniature: openSavedMiniature,
+      onRenameMiniature: (id, name) => editSavedMiniature('正在重命名棋子…', library => library.renameMiniature(id, name)),
+      onDeleteMiniature: id => editSavedMiniature('正在删除棋子…', library => library.deleteMiniature(id)),
+      onOpenDraft: id => runHomeTask('正在读取棋子草稿…', () => openStoredMap(id)),
+      onDuplicateDraft: id => duplicateProject(id, '草稿'),
+      onRenameDraft: (id, name) => editDirectory({ kind: 'rename-map', id, name }),
+      onDeleteDraft: id => deleteProject(id, []),
+    }} busyLabel={busyLabel} error={homeError} modalOpen={homeModal !== null} prefetchMaps={prefetchMaps} prefetchTokens={prefetchTokens}
+      onReadLegacyDirectory={legacyDirectory ? () => runHomeTask('正在读取旧版工程…', refreshDirectory) : undefined}
+      onOpenNewMap={openNewMap}
       onOpenShowcase={openShowcase}
-      onOpenStoredProject={id => runHomeTask('正在读取本地工程…', async () => {
-        const doc = await storage.loadProject(id)
-        if (!doc) throw new Error('找不到这个本地工程。')
-        await open(doc, true)
-      })}
-      onDuplicateStoredProject={id => runHomeTask('正在复制工程…', async () => {
-        const name = recentProjects.find(project => project.id === id)?.name
-        const doc = await storage.duplicateProject(id, name && `${name} · 副本`)
-        if (!doc) throw new Error('找不到要复制的工程。')
-        setRecentProjects(await storage.listProjects())
-      })}
-      onDeleteStoredProject={id => runHomeTask('正在删除本地副本…', async () => {
-        await withProjectLock(id, () => storage.deleteProject(id))
-        setRecentProjects(current => current.filter(project => project.id !== id))
-      })}
-      onImportArchiveFile={file => runHomeTask('正在导入工程…', async () => open(copyProject(await readProjectFile(file))))}
-      onOpenGenerator={() => setHomeModal('generator')} onOpenBlueprintImport={() => setHomeModal('blueprint')} />
-    {homeModal === 'generator' && <Suspense fallback={<p className="sw-busy" role="status">正在打开生成器…</p>}>
-      <StudioGeneratorModal packId="fantasy-medieval" onClose={() => setHomeModal(null)}
-        onApply={doc => runHomeTask('正在打开生成地图…', () => open(copyProject(doc)))} />
+      onImportArchiveFile={importArchive}
+      onOpenGenerator={() => openHomeModal({ kind: 'generator' }, '正在打开生成器…', loadGeneratorModal)}
+      onOpenBlueprintImport={() => openHomeModal({ kind: 'blueprint' }, '正在打开蓝图…', loadHomeBlueprintModal)} />
+    {homeModal?.kind === 'new-token' && <StudioNewTokenModal busyLabel={busyLabel} error={homeError}
+      onClose={closeHomeModal} onSelect={selectTokenPreset} />}
+    {homeModal?.kind === 'new-map' && <Suspense fallback={<p className="sw-busy" role="status">正在打开新建地图…</p>}>
+      <StudioNewMapModal busyLabel={busyLabel} error={homeError} onClose={closeHomeModal}
+        onCreateBlank={(theme, size) => createBlankMap(theme, size, homeModal.containerId)}
+        onCreateFromUnderlay={draft => createMapFromUnderlay(draft, homeModal.containerId)}
+        onStartInn={(size, draft) => {
+          const containerId = homeModal.containerId
+          if (draft) createMapFromUnderlay(draft, containerId, true)
+          else runHomeTask('正在新建旅店…', async () => {
+            const { createBlankWorld } = await loadCore()
+            await open(copyProject(createBlankWorld({ ...size, theme: 'indoor', name: '河畔旅店' })), { containerId, innPractice: true })
+          })
+        }}
+        onOpenShowcase={key => openShowcase(key, homeModal.containerId)} />
     </Suspense>}
-    {homeModal === 'blueprint' && <Suspense fallback={<p className="sw-busy" role="status">正在打开蓝图…</p>}><StudioBlueprintModal open doc={blueprintSeed} onClose={() => setHomeModal(null)}
-      onApplyBlueprint={doc => runHomeTask('正在打开蓝图…', () => open(copyProject(doc)))} /></Suspense>}
+    {homeModal?.kind === 'generator' && <Suspense fallback={<p className="sw-busy" role="status">正在打开生成器…</p>}>
+      <StudioGeneratorModal packId="fantasy-medieval" onClose={closeHomeModal}
+        onApply={doc => {
+          closeHomeModal()
+          runHomeTask('正在打开生成地图…', () => open(copyProject(doc)))
+        }} />
+    </Suspense>}
+    {homeModal?.kind === 'blueprint' && <Suspense fallback={<p className="sw-busy" role="status">正在打开蓝图…</p>}>
+      <StudioHomeBlueprintModal open onClose={closeHomeModal}
+        onApplyBlueprint={doc => {
+          closeHomeModal()
+          runHomeTask('正在打开蓝图…', () => open(copyProject(doc)))
+        }} />
+    </Suspense>}
+    {homeModal?.kind === 'uvtt' && <Suspense fallback={<p className="sw-busy" role="status">正在打开 UVTT 导入…</p>}>
+      <StudioUvttImport source={homeModal.source} name={homeModal.name} busyLabel={busyLabel} error={homeError}
+        onClose={closeHomeModal}
+        onApply={options => runHomeTask('正在导入地图…', async () => {
+          const { buildWorldFromUvtt } = await import('./uvtt-import.js')
+          await open(copyProject(buildWorldFromUvtt(homeModal.source, options)), { containerId: homeModal.containerId })
+        })} />
+    </Suspense>}
+    {archiveDialog}
   </>
 }

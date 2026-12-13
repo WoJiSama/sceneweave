@@ -3,8 +3,12 @@ import type { WorldViewV2 } from '@sceneweave/core'
 import { compileColliders, createTerrainProvider } from '@sceneweave/terrain'
 import {
   computeFogOfWarGrid, defaultPhysics, eyeHeight, insetCoordinate, overlapsFootprint, resolveCharacterMove,
-  walkthroughSchema, type CharacterMotionState, type WalkthroughState,
-} from './model.js'
+  type CharacterMotionState,
+} from './physics.js'
+import { walkthroughSchema, type WalkthroughState } from './model.js'
+import { previewFor } from './preview.js'
+
+export { previewFor, resetExplored } from './preview.js'
 
 export interface Walkthrough3DContext {
   readonly three: typeof THREE
@@ -14,31 +18,8 @@ export interface Walkthrough3DContext {
   readonly renderer: Pick<THREE.WebGLRenderer, 'domElement'>
   readonly view: WorldViewV2 | null
   readonly state: WalkthroughState | undefined
+  readonly stampGrass?: (xM: number, yM: number, zM: number, radiusM?: number, fromX?: number, fromZ?: number) => void
 }
-
-// The host passes the same filtered snapshot to its capsule and layer. A late mount can read the
-// current local override, and unrelated workspaces or audiences never receive its events.
-class PreviewChannel {
-  local?: Partial<WalkthroughState>
-  private readonly listeners = new Set<(reset: boolean) => void>()
-  subscribe(listener: (reset: boolean) => void) {
-    this.listeners.add(listener)
-    return () => { this.listeners.delete(listener) }
-  }
-  setLocal(local?: Partial<WalkthroughState>) {
-    if (this.local === local) return
-    this.local = local
-    for (const listener of this.listeners) listener(false)
-  }
-  resetExplored() { for (const listener of this.listeners) listener(true) }
-}
-const previews = new WeakMap<WorldViewV2, PreviewChannel>()
-export function previewFor(view: WorldViewV2) {
-  let channel = previews.get(view)
-  if (!channel) { channel = new PreviewChannel(); previews.set(view, channel) }
-  return channel
-}
-export function resetExplored(view: WorldViewV2) { previewFor(view).resetExplored() }
 
 function collisionWorld(view: WorldViewV2) {
   const terrain = createTerrainProvider(view)
@@ -307,6 +288,7 @@ export function mount3d(ctx: Walkthrough3DContext) {
     const before = body
     if (dt > 0) body = resolveCharacterMove(body, input.read(yaw), dt, world.terrain, world.colliders)
     const { x, y, z } = body, dx = x - before.x, dz = z - before.z, distance = Math.hypot(dx, dz)
+    if (body.grounded && distance > 1e-6) ctx.stampGrass?.(x, y, z, defaultPhysics.radius, before.x, before.z)
     stride += distance * 8
     const damping = 1 - Math.exp(-dt * 17)
     bob += ((settings.headBob && body.grounded && distance > 1e-6 ? 0.025 * Math.sin(stride) : 0) - bob) * damping
@@ -405,7 +387,7 @@ export function mount3d(ctx: Walkthrough3DContext) {
   if (ctx.view) {
     try { sync(ctx.view, ctx.state) } catch (error) { dispose(); throw error }
   }
-  return { sync, dispose, update(dt: number, elapsed: number) {
+  return { preservesStaticMeshes: true, sync, dispose, update(dt: number, elapsed: number) {
     if (disposed) return
     pose(dt)
     if (fog) { fog.clock.value = elapsed; refreshSight() }

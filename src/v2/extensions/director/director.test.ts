@@ -5,13 +5,15 @@ import { createTerrainProvider } from '@sceneweave/terrain'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import directorPlugin, {
-  createPresetDirectorScript, directorCore, DirectorPanel, DirectorViewport, evaluateDirectorFrame, evaluateEase, getDirectorPlayback,
-  sampleDirectorPath, serializeWorldKitDirectorJson, validateWorldKitDirectorScript, worldKitDirectorScriptV1Schema,
+  directorCore, validateWorldKitDirectorScript, worldKitDirectorScriptV1Schema,
   type DirectorEase, type DirectorExtensionState, type DirectorPathV1, type DirectorShotV1, type DirectorVec3, type WorldKitDirectorScriptV1,
 } from './index.js'
+import { getDirectorPlayback } from './playback.js'
+import { createPresetDirectorScript, evaluateDirectorFrame, evaluateEase, sampleDirectorPath, serializeWorldKitDirectorJson } from './script.js'
 
 // Only the test harness supplies the engine. Loading the package itself has no Three runtime import.
 const three = await vi.importActual<typeof THREE>('three')
+const mount = await directorPlugin.load3d()
 const base: WorldKitDirectorScriptV1 = { schemaVersion: 1, id: 'test', title: '夜航', duration: 8 }
 const viewFor = (audience: 'gm' | 'player' = 'gm') => filterWorldForAudience(createBlankWorld(), audience)
 function approxVec(actual: DirectorVec3, expected: DirectorVec3, precision = 8) {
@@ -243,10 +245,12 @@ describe('terrain presets and audience projection', () => {
     const malformed = { ...doc, extensions: { director: { ...privateState, publishToPlayer: true, script: { ...base, duration: -1 } } } }
     expect(filterWorldForAudience(malformed, 'player', registry).extensions).toBeUndefined()
   })
-  it('exposes the two Studio slots and keeps unpublished text out of player markup', () => {
+  it('exposes the two Studio slots and keeps unpublished text out of player markup', async () => {
     const view = viewFor(), state = project(complete), props = { view, state, patchState: () => false }
     expect(directorPlugin.core).toBe(directorCore)
-    expect(Object.keys(directorPlugin.slots).sort()).toEqual(['extensions', 'viewport3d'])
+    const slots = await directorPlugin.loadSlots()
+    const { extensions: DirectorPanel, viewport3d: DirectorViewport } = slots
+    expect(Object.keys(slots).sort()).toEqual(['extensions', 'viewport3d'])
     const gm = renderToStaticMarkup(createElement(DirectorPanel, props))
     for (const text of ['导演分镜（WorldKit-Director v1）', '一键俯冲巡览', '环绕开场', '3D 显示航线预览', '允许玩家查看剧本', '添加控制点', '添加镜头', '添加轨道', '播放预览', '暂停', '停止', '导出 Director JSON']) expect(gm).toContain(text)
     expect(renderToStaticMarkup(createElement(DirectorViewport, props))).toBe('')
@@ -257,7 +261,6 @@ describe('terrain presets and audience projection', () => {
 })
 
 describe('injected Three scene and transport lifetime', () => {
-  const mount = directorPlugin.mount3d
   function disposalSpies(scene: THREE.Scene) {
     const resources = new Set<{ dispose(): void }>()
     scene.traverse(object => {

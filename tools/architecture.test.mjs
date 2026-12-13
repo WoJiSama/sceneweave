@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,12 +18,14 @@ const { options } = ts.parseJsonConfigFileContent(appConfig, ts.sys, root)
 const entries = [
   ['core', 'core/index.ts'], ['terrain', 'terrain/index.ts'], ['render-canvas2d', 'render/canvas2d/index.ts'],
   ['render-three', 'render/three/index.ts'], ['ai', 'ai/index.ts'], ['generators', 'generators/index.ts'],
-  ['storage', 'storage/index.ts'], ['exporters', 'exporters/index.ts'], ['exporters/glb', 'exporters/glb-exporter.ts'],
+  ['storage', 'storage/index.ts'], ['storage/home-index', 'storage/home-index.ts'],
+  ['exporters', 'exporters/index.ts'], ['exporters/glb', 'exporters/glb-exporter.ts'],
   ['worldkit-bridge', 'bridges/worldkit/index.ts'], ['pack-fantasy-medieval', 'packs/fantasy-medieval/index.ts'],
   ['pack-new-pack', 'packs/new-pack/index.ts'], ['ext-director', 'extensions/director/index.ts'],
   ['ext-future-addon', 'extensions/future-addon/index.ts'],
 ]
-const invalid = ['core/world', 'core/index.js', 'core-extra', 'storage/', 'exporters/glb/extra', 'worldkit-bridge/private',
+const invalid = ['core/world', 'core/index.js', 'core-extra', 'storage/', 'storage/home-index.js', 'storage/home-index/extra',
+  'exporters/glb/extra', 'worldkit-bridge/private',
   'unknown', 'compat', 'ext-', 'pack-', 'ext-..', 'pack-.', 'ext-../core', 'pack-foo/../../storage', 'ext-foo/../bar',
   'pack-foo\\index.js', 'ext-foo/model', 'pack-foo?raw', 'ext-%2e%2e%2fcore', 'ext-foo#anything']
 
@@ -80,6 +83,7 @@ describe('production import firewall', () => {
     ['packs/new-pack/props.ts', "import type { Object3D } from 'three'"],
     ['packs/new-pack/index.ts', "export * from './internal/props.js'"],
     ['storage/archive.ts', "import 'fflate'; import 'dexie'; import 'zod'"],
+    ['storage/home-index.ts', "import type { MapDirectoryV2 } from './project-db.js'"],
     ['generators/level.ts', "import '@sceneweave/terrain'; import '@sceneweave/core'"],
     ['ai/plan.ts', "import type { WorldStore } from '../core/index.js'"],
     ['extensions/future-addon/model.ts', "import { z } from 'zod'; export * from '@sceneweave/terrain'"],
@@ -94,7 +98,9 @@ describe('production import firewall', () => {
     ['studio/view.ts', "import type { T } from '@sceneweave/pack-new-pack'; import('@sceneweave/render-three')"],
     ['studio/view.ts', "export type * from '../render/three/index.js'; import('../packs/new-pack/index.js')"],
     ['studio/view.ts', "import '../bridges/other/index.js'"],
+    ['studio/view.ts', "import { readHomeMapDirectory } from '@sceneweave/storage/home-index'"],
     ['studio/view.ts', "import type { T } from '@sceneweave/exporters/glb'; import('@sceneweave/ext-future-addon')"],
+    ['studio/view.ts', "import type { T } from '@sceneweave/ext-future-addon'"],
     ['studio/view.ts', 'import(`@sceneweave/worldkit-bridge`); import("@sceneweave/pack-new-pack")'],
   ]
   it.each(allowed)('allows %s → %s', (file, source) => expect(() => checkSource(file, source)).not.toThrow())
@@ -102,6 +108,7 @@ describe('production import firewall', () => {
   const forbidden = [
     ['studio/view.ts', "import '../storage/private.css'"],
     ['studio/view.ts', "import 'src/v2/core/world.js'"],
+    ['studio/view.ts', "import '@sceneweave/ext-future-addon'"],
     ['terrain/file.ts', "import 'fflate'"],
     ['extensions/custom/file.ts', "import 'earcut'"],
     ['bridges/other/file.ts', "import type { T } from '../../studio/index.js'"],
@@ -115,6 +122,7 @@ describe('production import firewall', () => {
     ['studio/view.ts', "import { type T } from 'three'"],
     ['studio/view.ts', "export { T } from 'three/addons/loaders/GLTFLoader.js'"],
     ['core/index.ts', "export * from '@sceneweave/terrain'"],
+    ['core/index.ts', "import type { MapDirectoryV2 } from '@sceneweave/storage/home-index'"],
     ['core/model.ts', "import type { T } from 'three'"],
     ['core/model.ts', "export * from '../terrain/index.js'"],
     ['core/model.ts', "import './local'"],
@@ -145,6 +153,13 @@ describe('production import firewall', () => {
     ['studio/view.ts', "import { exportThreeGroupToGlb } from '@sceneweave/exporters/glb'"],
     ['exporters/compile.ts', "import '@sceneweave/storage'"],
     ['storage/index.ts', "export type { T } from '@sceneweave/exporters'"],
+    ['storage/home-index.ts', "import 'dexie'"],
+    ['storage/home-index.ts', "import 'zod'"],
+    ['storage/home-index.ts', "import('fflate')"],
+    ['storage/home-index.ts', "import '@sceneweave/core'"],
+    ['storage/home-index.ts', "import '@sceneweave/storage'"],
+    ['storage/home-index.ts', "export * from './project-db.js'"],
+    ['studio/view.ts', "import '../storage/home-index.js'"],
     ['studio/view.ts', "export * from '../core/private.js'"],
     ['studio/view.ts', "type A = import('../render/three/engine.js').Size"],
     ['studio/view.ts', "import('../packs/new-pack/props.js')"],
@@ -165,7 +180,9 @@ describe('production import firewall', () => {
   it.each(forbidden)('rejects %s → %s', (file, source) => expect(() => checkSource(file, source)).toThrow())
 })
 
-function withTerrainFixture(check) {
+const execFileAsync = promisify(execFile)
+
+async function withTerrainFixture(check) {
   const work = join(root, 'work')
   mkdirSync(work, { recursive: true })
   const fixture = mkdtempSync(join(work, 'terrain-firewall-'))
@@ -176,20 +193,26 @@ function withTerrainFixture(check) {
       cpSync(join(root, file), join(fixture, file))
     }
     mkdirSync(join(fixture, 'src/v2/terrain'), { recursive: true })
-    check(fixture)
+    await check(fixture)
   } finally {
     rmSync(fixture, { recursive: true, force: true })
   }
 }
 
-function runSharedCheck(fixture) {
-  const result = spawnSync(process.execPath, ['tools/check-shared.mjs'], { cwd: fixture, encoding: 'utf8', windowsHide: true, timeout: 25000 })
-  if (result.error) throw result.error
-  return result
+async function runSharedCheck(fixture) {
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, ['tools/check-shared.mjs'], {
+      cwd: fixture, encoding: 'utf8', windowsHide: true, timeout: 25000,
+    })
+    return { status: 0, stdout, stderr }
+  } catch (error) {
+    if (typeof error?.code !== 'number') throw error
+    return { status: error.code, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }
+  }
 }
 
-it('rejects direct browser globals in core and terrain, including in functions never called by the smoke test', { timeout: 30000 }, () => {
-  withTerrainFixture(fixture => {
+it.concurrent('rejects direct browser globals in core and terrain, including in functions never called by the smoke test', { timeout: 30000 }, async () => {
+  await withTerrainFixture(async fixture => {
     const core = join(fixture, 'src/v2/core')
     const terrain = join(fixture, 'src/v2/terrain')
     mkdirSync(core)
@@ -208,7 +231,7 @@ it('rejects direct browser globals in core and terrain, including in functions n
       'export const cwd = () => process.cwd()',
     ].join('\n'))
     writeFileSync(join(terrain, 'terrain.test.ts'), 'const testOnly: never = 123')
-    const result = runSharedCheck(fixture)
+    const result = await runSharedCheck(fixture)
     expect(result.status).toBe(1)
     const diagnostics = [...normalize(result.stderr).matchAll(/src\/v2\/(\S+\.ts)\((\d+),\d+\): error TS/g)]
     expect(diagnostics.map(([, file, line]) => `${file}:${line}`).sort()).toEqual([
@@ -218,8 +241,8 @@ it('rejects direct browser globals in core and terrain, including in functions n
   })
 })
 
-it('executes the public terrain entry in native Node and surfaces initialization failures', { timeout: 30000 }, () => {
-  withTerrainFixture(fixture => {
+it.concurrent('executes the public terrain entry in native Node and surfaces initialization failures', { timeout: 30000 }, async () => {
+  await withTerrainFixture(async fixture => {
     cpSync(join(root, 'src/v2/core'), join(fixture, 'src/v2/core'), { recursive: true, filter: file => !file.endsWith('.test.ts') })
     writeFileSync(join(fixture, 'src/v2/terrain/index.ts'), `
       import { createBlankWorld } from '@sceneweave/core'
@@ -230,7 +253,7 @@ it('executes the public terrain entry in native Node and surfaces initialization
       }
       throw new Error('terrain initialization failed')
     `)
-    const result = runSharedCheck(fixture)
+    const result = await runSharedCheck(fixture)
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('Error: terrain initialization failed')
   })

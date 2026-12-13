@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useState, type CSSProperties } from 'react'
 import type { WorldViewV2 } from '@sceneweave/core'
-import { previewFor, resetExplored } from './layer3d.js'
 import { walkthroughSchema, type WalkthroughState } from './model.js'
+import { previewFor, resetExplored } from './preview.js'
 
 interface PanelProps {
   view: WorldViewV2
   state: WalkthroughState | undefined
   setState(data: unknown): boolean
+  setLocal3dActive?(active: boolean): void
 }
 
 const row: CSSProperties = { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4, minWidth: 0, maxWidth: '100%' }
@@ -19,11 +20,17 @@ const pressed: CSSProperties = { ...button, color: '#e7fcf5', background: '#244d
 const modes = [['free', '自由'], ['third', '3P 漫游'], ['first', '1P 漫游']] as const
 const hint = 'WASD 移动 · 空格跳跃 · 拖拽转视角'
 
-function Capsule({ view, state, setState }: PanelProps) {
+function Capsule({ view, state, setState, setLocal3dActive }: PanelProps) {
   const [local, setLocal] = useState<Partial<WalkthroughState>>()
   const channel = previewFor(view)
-  useLayoutEffect(() => { channel.setLocal(local) }, [channel, local])
-  useEffect(() => () => channel.setLocal(undefined), [channel])
+  useLayoutEffect(() => {
+    channel.setLocal(local)
+    setLocal3dActive?.(local?.fowEnabled === true || local?.cameraMode === 'first' || local?.cameraMode === 'third')
+  }, [channel, local, setLocal3dActive])
+  useEffect(() => () => {
+    channel.setLocal(undefined)
+    setLocal3dActive?.(false)
+  }, [channel, setLocal3dActive])
   const settings = { ...walkthroughSchema.parse(state ?? {}), ...local }
   function change(patch: Partial<WalkthroughState>) {
     if (view.audience === 'gm' && setState({ ...settings, ...patch })) setLocal(undefined)

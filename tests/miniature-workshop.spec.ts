@@ -1,12 +1,22 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync, zipSync } from 'fflate'
 import { inspectImageBytes, type TokenDesign } from '../src/v2/core/index.js'
+import { openCrawler } from './home-actions'
 
 async function openWorkshop(page: Page) {
   await page.goto('./')
-  await page.getByRole('button', { name: 'Token 棋子绘制' }).click()
-  await expect(page.locator('.tk-view canvas')).toBeVisible()
+  await openCrawler(page)
+  await expect(page.getByRole('button', { name: '导出 PNG' })).toBeEnabled()
+}
+async function returnHome(page: Page) {
+  await page.getByRole('button', { name: '返回首页' }).click()
+  await expect(page.getByRole('tab', { name: 'Token 棋子' })).toHaveAttribute('aria-selected', 'true')
+}
+async function handleCenter(handle: Locator) {
+  await handle.click({ trial: true })
+  const box = (await handle.boundingBox())!
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
 }
 const tree = (page: Page, name: string) => page.locator('.tk-tree').getByRole('button', { name, exact: true })
 async function number(page: Page, name: string, value: string) {
@@ -109,11 +119,11 @@ test('edits a textured base and reuses or hides it without losing the plate sett
   await page.getByLabel('底座样式名称').fill('测试花灰石台')
   await click('保存底座样式')
   await expect(page.getByText('已收藏底座样式')).toBeVisible()
-  await click('返回首页')
+  await returnHome(page)
   await page.reload()
   await page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: '岩甲兽', exact: true }) }).getByRole('button', { name: '继续编辑' }).click()
   expect((await archive(page)).design).toEqual(withBase.design)
-  await click('返回首页')
+  await returnHome(page)
   await page.locator('.sw-home input[type=file]').setInputFiles({ name: '岩甲兽.sceneweave2.zip', mimeType: 'application/zip', buffer: withBase.bytes })
   await expect(page.getByLabel('棋子三维视口')).toBeVisible()
   const reopened = await archive(page)
@@ -176,12 +186,10 @@ test('applies a local player PNG, changes arm width, and reopens the posed block
   await page.getByRole('button', { name: '确认落位' }).click()
   await page.getByRole('button', { name: '摆姿', exact: true }).click()
   await page.getByLabel('当前姿势').selectOption('guide')
-  const arm = page.getByRole('button', { name: '拖动右手臂' })
-  await expect(arm).toBeVisible()
-  const joint = (await arm.boundingBox())!
-  await page.mouse.move(joint.x + joint.width / 2, joint.y + joint.height / 2)
+  const arm = await handleCenter(page.getByRole('button', { name: '拖动右手臂', exact: true }))
+  await page.mouse.move(arm.x, arm.y)
   await page.mouse.down()
-  await page.mouse.move(joint.x + 25, joint.y - 17, { steps: 5 })
+  await page.mouse.move(arm.x + 9, arm.y - 33, { steps: 5 })
   await page.mouse.up()
   await page.getByLabel('新姿势名称').fill('举杖探路')
   await page.getByRole('button', { name: '保存为新姿势' }).click()
@@ -194,12 +202,14 @@ test('applies a local player PNG, changes arm width, and reopens the posed block
   expect(posed.design.parts.filter(part => part.name === '方块法杖').map(part => part.parent)).toEqual(['right-grip'])
   const posedPng = await tokenPng(page)
   expect(inspectImageBytes(new Uint8Array(posedPng), false)).toEqual({ mimeType: 'image/png', width: 1024, height: 1024 })
-  await page.getByRole('button', { name: '返回首页' }).click()
+  await returnHome(page)
   await page.reload()
   await page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: '方块人', exact: true }) }).getByRole('button', { name: '继续编辑' }).click()
   await expect(arms).toHaveValue('slim')
-  expect((await archive(page)).design).toEqual(posed.design)
-  await page.getByRole('button', { name: '返回首页' }).click()
+  const stored = await archive(page)
+  expect(stored.design).toEqual(posed.design)
+  expect(stored.files[entry]).toEqual(changed.files[entry])
+  await returnHome(page)
   await page.locator('.sw-home input[type=file]').setInputFiles({ name: '方块人.sceneweave2.zip', mimeType: 'application/zip', buffer: posed.bytes })
   await expect(arms).toHaveValue('slim')
   const reopened = await archive(page)
@@ -209,11 +219,11 @@ test('applies a local player PNG, changes arm width, and reopens the posed block
   await page.getByRole('button', { name: '恢复示例皮肤' }).click()
   await expect(page.getByRole('button', { name: '恢复示例皮肤' })).toHaveCount(0)
   expect((await archive(page)).design.playerSkin).toMatchObject({ arms: 'slim', sample: true })
-  await page.getByRole('button', { name: '返回首页' }).click()
+  await returnHome(page)
   const invalid = zipSync({ ...posed.files, [entry]: Uint8Array.of(137, 80, 78, 71) })
   await page.locator('.sw-home input[type=file]').setInputFiles({ name: '坏皮肤.sceneweave2.zip', mimeType: 'application/zip', buffer: Buffer.from(invalid) })
   await expect(page.getByRole('alert')).toContainText('位图无效')
-  await expect(page.getByRole('button', { name: 'Token 棋子绘制' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: 'Token 棋子' })).toHaveAttribute('aria-selected', 'true')
 })
 
 test('poses the block burrower’s asymmetric pincers and mirrors a block foot in one step', async ({ page }) => {
@@ -248,26 +258,27 @@ test('previews oriented legs on the posed model and installs the pair in one his
   await openWorkshop(page)
   await page.getByRole('button', { name: '摆姿', exact: true }).click()
   await page.getByLabel('当前姿势').selectOption('alert')
-  const joint = (await page.getByRole('button', { name: '拖动前体节', exact: true }).boundingBox())!
+  const joint = await handleCenter(page.getByRole('button', { name: '拖动前体节', exact: true }))
   await page.getByRole('button', { name: '塑形', exact: true }).click()
   const canvas = page.getByLabel('棋子三维视口')
+  const capture = () => canvas.screenshot({ style: '.tk-modes, .tk-stage-foot, .tk-placement { visibility: hidden !important; }' })
   const before = (await archive(page)).design
   const png = await tokenPng(page)
-  const original = await canvas.screenshot()
+  const original = await capture()
   const kit = page.locator('.tk-kits').getByRole('button', { name: '左步足', exact: true })
   await kit.click()
-  await page.mouse.move(joint.x + joint.width / 2, joint.y + joint.height / 2)
+  await page.mouse.move(joint.x, joint.y)
   await page.getByLabel('成对装步足').check()
   await page.getByRole('button', { name: '向正方向旋转预览' }).click()
   await expect(page.getByLabel('预览旋转角度')).toHaveText('15°')
-  expect(await canvas.screenshot()).not.toEqual(original)
+  await expect.poll(async () => original.equals(await capture())).toBe(false)
   expect((await archive(page)).design).toEqual(before)
   expect(await tokenPng(page)).toEqual(png)
   await page.keyboard.press('Escape')
   await expect(page.getByRole('group', { name: '部件落位预览' })).toHaveCount(0)
-  expect(await canvas.screenshot()).toEqual(original)
+  await expect.poll(async () => original.equals(await capture())).toBe(true)
   await kit.click()
-  await page.mouse.move(joint.x + joint.width / 2, joint.y + joint.height / 2)
+  await page.mouse.move(joint.x, joint.y)
   await page.getByLabel('成对装步足').check()
   await page.getByRole('button', { name: '向正方向旋转预览' }).click()
   await page.getByRole('button', { name: '确认落位' }).click()
@@ -308,14 +319,15 @@ test('edits independent necks, stores a second pose and reopens the editable ogr
     if (req.resourceType() === 'script' && /render-three-|\/assets\/pack-|\/v2\/(?:packs\/miniatures|render\/three)\/|\/three[._-]/.test(req.url())) heavy.push(req.url())
   })
   await page.goto('./')
-  await expect(page.getByRole('button', { name: 'Token 棋子绘制' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: 'Token 棋子' })).toBeVisible()
   expect(heavy).toEqual([])
-  await page.getByRole('button', { name: 'Token 棋子绘制' }).click()
+  await openCrawler(page)
   await expect(page.locator('.tk-view canvas')).toBeVisible()
   await expect(page.getByLabel('棋子名称')).toHaveValue('岩甲兽')
   await page.getByLabel('新建棋子').selectOption('ogre')
   await expect(page.getByLabel('棋子名称')).toHaveValue('双头食人魔')
   const jaw = page.getByRole('button', { name: '拖动下颌宽度' })
+  await expect(jaw).toBeVisible()
   await jaw.focus()
   await jaw.press('Shift+ArrowRight')
   await expect(page.getByRole('spinbutton', { name: '下颌宽度数值' })).toHaveValue('157')
@@ -337,12 +349,12 @@ test('edits independent necks, stores a second pose and reopens the editable ogr
   const id = (name: string) => design.parts.find(p => p.name === name)!.id
   expect(design.poses[1].turns[id('左头')][0]).toBe(38)
   expect(design.poses[1].turns[id('右头')][1]).toBe(67)
-  await page.getByRole('button', { name: '返回首页' }).click()
+  await returnHome(page)
   await page.reload()
   await page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: '双头食人魔' }) }).getByRole('button', { name: '继续编辑' }).click()
   await tree(page, '左颈').click()
   await expect(page.getByRole('spinbutton', { name: '高度数值' })).toHaveValue('135')
-  await page.getByRole('button', { name: '返回首页' }).click()
+  await returnHome(page)
   await page.locator('.sw-home input[type=file]').setInputFiles({ name: '食人魔.sceneweave2.zip', mimeType: 'application/zip', buffer: bytes })
   await expect(page.locator('.tk-view canvas')).toBeVisible()
   expect((await archive(page)).design).toEqual(design)
@@ -366,8 +378,7 @@ test('fits a collected plate on the shaman, pins the feet and drags a wrist in t
   await number(page, '宽度', '84')
   await page.getByRole('button', { name: '摆姿', exact: true }).click()
   await page.getByRole('button', { name: '固定双脚' }).click()
-  const wrist = page.getByRole('button', { name: '拖动右手', exact: true })
-  const box = (await wrist.boundingBox())!, x = box.x + box.width / 2, y = box.y + box.height / 2
+  const { x, y } = await handleCenter(page.getByRole('button', { name: '拖动右手', exact: true }))
   await page.mouse.move(x, y); await page.mouse.down()
   await page.mouse.move(x - 35, y - 80, { steps: 6 }); await page.mouse.up()
   const { design } = await archive(page)
@@ -400,8 +411,7 @@ test('extends the default monster, swaps its horn, poses the chain and reopens i
   await expect(tree(page,'岩锥角')).toHaveCount(0)
   await expect(tree(page,'分叉棘')).toHaveCount(1)
   await page.getByRole('button',{name:'摆姿',exact:true}).click()
-  const head = (await page.getByRole('button',{name:'拖动楔首',exact:true}).boundingBox())!
-  const x = head.x + head.width/2, y = head.y + head.height/2
+  const { x, y } = await handleCenter(page.getByRole('button', { name: '拖动楔首', exact: true }))
   await page.mouse.move(x,y); await page.mouse.down()
   await page.mouse.move(x+35,y-70,{steps:6}); await page.mouse.up()
   await page.getByLabel('新姿势名称').fill('循迹')
@@ -429,7 +439,7 @@ test('extends the default monster, swaps its horn, poses the chain and reopens i
   },(await readFile((await png.path())!)).toString('base64'))
   expect(picture).toMatchObject({width:1024,height:1024,corner:0})
   expect(picture.opaque).toBeGreaterThan(400)
-  await page.getByRole('button',{name:'返回首页'}).click()
+  await returnHome(page)
   await page.locator('.sw-home input[type=file]').setInputFiles({name:'岩甲兽.sceneweave2.zip',mimeType:'application/zip',buffer:bytes})
   await expect(tree(page,'体节 4')).toBeVisible()
   expect((await archive(page)).design).toEqual(design)
@@ -468,12 +478,12 @@ test.describe('tablet input', () => {
     await page.getByLabel('新建棋子').selectOption('blank')
     await expect(page.getByLabel('棋子名称')).toHaveValue('人形胚子')
     await page.getByRole('button', { name: '摆姿', exact: true }).tap()
-    const head = (await page.getByRole('button', { name: '拖动头部' }).boundingBox())!
-    const wrist = (await page.getByRole('button', { name: '拖动右手' }).boundingBox())!
+    const head = await handleCenter(page.getByRole('button', { name: '拖动头部', exact: true }))
+    const wrist = await handleCenter(page.getByRole('button', { name: '拖动右手', exact: true }))
     await page.getByRole('button', { name: '塑形', exact: true }).tap()
     const canvas = page.getByLabel('棋子三维视口'), rect = (await canvas.boundingBox())!
-    const x = (wrist.x + 16) * 0.65 + (head.x + 16) * 0.35
-    const y = (wrist.y + 16) * 0.42 + (head.y + 16) * 0.58
+    const x = wrist.x * 0.65 + head.x * 0.35
+    const y = wrist.y * 0.42 + head.y * 0.58
     const kit = page.locator('.tk-kits').getByRole('button', { name: '食人魔头颈' })
     await kit.tap()
     await page.touchscreen.tap(x, y)
@@ -483,13 +493,13 @@ test.describe('tablet input', () => {
     await kit.dragTo(canvas, { targetPosition: { x: x - rect.x, y: y - rect.y } })
     await expect(tree(page, '脖颈')).toHaveCount(2)
     await page.getByRole('button', { name: '摆姿', exact: true }).tap()
-    const joint = (await page.getByRole('button', { name: '拖动右手' }).boundingBox())!
     const pen = await context.newCDPSession(page)
-    const start = { x: joint.x + joint.width / 2, y: joint.y + joint.height / 2 }
+    const start = await handleCenter(page.getByRole('button', { name: '拖动右手', exact: true }))
     await pen.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...start, pointerType: 'pen', button: 'left', buttons: 1, clickCount: 1 })
     await pen.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: start.x + 10, y: start.y - 64, pointerType: 'pen', buttons: 1 })
     await pen.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: start.x + 10, y: start.y - 64, pointerType: 'pen', button: 'left', buttons: 0 })
     await pen.detach()
+    await expect(tree(page, '右手')).toHaveAttribute('aria-pressed', 'true')
     const { design } = await archive(page)
     const hand = design.parts.find(p => p.name === '右手')!
     expect(design.poses.find(p => p.id === design.activePose)!.targets[hand.id]).toBeDefined()

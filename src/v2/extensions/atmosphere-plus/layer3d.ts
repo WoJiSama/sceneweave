@@ -1,6 +1,7 @@
 import type * as THREE from 'three'
 import { ARCHIVE_LIMITS, type WorldViewV2 } from '@sceneweave/core'
-import { panoramaDataUrlSchema, type AtmospherePlusState, type PropMotion, type Season, type SkyEffect, type WeatherConfig } from './model.js'
+import type { RoofShelter } from '@sceneweave/terrain'
+import { activeFloorSeason, panoramaDataUrlSchema, type AtmospherePlusState, type PropMotion, type Season, type SkyEffect, type WeatherConfig } from './model.js'
 
 interface AtmospherePlus3DContext {
   readonly three: typeof THREE
@@ -8,6 +9,7 @@ interface AtmospherePlus3DContext {
   readonly camera: THREE.Camera
   readonly view: WorldViewV2 | null
   readonly state: AtmospherePlusState | undefined
+  readonly getRoofShelter?: () => RoofShelter | undefined
 }
 
 type ThreeRuntime = typeof THREE
@@ -162,7 +164,7 @@ const weatherStyles = {
 
 type ParticleBounds = { x: number; y: number; z: number; width: number; height: number; depth: number }
 
-function weatherBounds(view: WorldViewV2): ParticleBounds {
+function weatherBounds(view: WorldViewV2, shelter: RoofShelter | undefined): ParticleBounds {
   const { x, y, width, height: depth } = view.boundsMm
   const spanX = Math.max(14, width / 1000 + 4)
   const spanZ = Math.max(14, depth / 1000 + 4)
@@ -173,9 +175,10 @@ function weatherBounds(view: WorldViewV2): ParticleBounds {
     min = Math.min(min, heights[i])
     max = Math.max(max, heights[i])
   }
+  const ground = (view.floor.elevationMm + min) / 1000
   return {
     x: (x + width / 2) / 1000 - spanX / 2, z: (y + depth / 2) / 1000 - spanZ / 2,
-    y: (view.floor.elevationMm + min) / 1000, height: 13 + (max - min) / 1000,
+    y: ground, height: Math.max(13 + (max - min) / 1000, (shelter?.maxHeight ?? -Infinity) + 4 - ground),
     width: spanX, depth: spanZ,
   }
 }
@@ -210,11 +213,12 @@ class ParticleWeather {
   private readonly attribute: THREE.BufferAttribute
   private readonly points: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>
   private bounds?: ParticleBounds
+  private shelter?: RoofShelter
   private config?: WeatherConfig
   private count = 0
 
   constructor(private readonly three: ThreeRuntime, group: THREE.Group) {
-    this.attribute = new three.BufferAttribute(this.positions, 3).setUsage(three.DynamicDrawUsage)
+    this.attribute = new three.BufferAttribute(new Float32Array(maxParticles * 3), 3).setUsage(three.DynamicDrawUsage)
     const geometry = new three.BufferGeometry().setAttribute('position', this.attribute)
     const material = new three.PointsMaterial({ transparent: true, depthWrite: false })
     this.points = new three.Points(geometry, material)
@@ -224,8 +228,9 @@ class ParticleWeather {
     group.add(this.points)
   }
 
-  configure(view: WorldViewV2, config: WeatherConfig): void {
-    const bounds = weatherBounds(view)
+  configure(view: WorldViewV2, config: WeatherConfig, shelter: RoofShelter | undefined): void {
+    this.shelter = config.type === 'rain' || config.type === 'snow' ? shelter : undefined
+    const bounds = weatherBounds(view, this.shelter)
     if (!this.bounds || bounds.x !== this.bounds.x || bounds.y !== this.bounds.y || bounds.z !== this.bounds.z
       || bounds.width !== this.bounds.width || bounds.height !== this.bounds.height || bounds.depth !== this.bounds.depth) {
       this.bounds = bounds
@@ -241,7 +246,6 @@ class ParticleWeather {
         this.positions[i + 1] = bounds.y + random() * bounds.height
         this.positions[i + 2] = bounds.z + random() * bounds.depth
       }
-      this.attribute.needsUpdate = true
     }
     const material = this.points.material
     const style = weatherStyles[config.type]
@@ -253,11 +257,11 @@ class ParticleWeather {
     }
     this.config = config
     this.count = Math.round(maxParticles * config.density / 3)
-    this.points.geometry.setDrawRange(0, this.count)
     this.points.visible = this.count > 0 && config.opacity > 0
     material.color.set(config.color)
     material.opacity = config.opacity
     material.size = style.size * config.size
+    this.writeVisibleParticles()
   }
 
   update(dt: number): void {
@@ -271,7 +275,21 @@ class ParticleWeather {
       positions[i + 1] = wrap(positions[i + 1] + dy, bounds.y, bounds.height)
       positions[i + 2] = wrap(positions[i + 2] + dz, bounds.z, bounds.depth)
     }
-    this.attribute.needsUpdate = true
+    this.writeVisibleParticles()
+  }
+
+  private writeVisibleParticles(): void {
+    const { attribute, positions, shelter } = this
+    const spriteHalfSize = this.points.material.size / 2
+    let written = 0
+    for (let i = 0; i < this.count * 3; i += 3) {
+      const x = positions[i], y = positions[i + 1], z = positions[i + 2]
+      // Allow for the lower half of the rain streak or snow sprite.
+      if (shelter?.contains(x, y - spriteHalfSize, z)) continue
+      attribute.setXYZ(written++, x, y, z)
+    }
+    this.points.geometry.setDrawRange(0, written)
+    if (written) attribute.needsUpdate = true
   }
 
   dispose(): void {
@@ -282,7 +300,7 @@ class ParticleWeather {
   }
 }
 
-const seasonalColors: Record<Season, string> = { spring: '#ffffff', autumn: '#f5b176', winter: '#a9ccf4', blight: '#b1a184' }
+const seasonalColors: Record<Season, string> = { spring: '#ffffff', summer: '#fff4cf', autumn: '#f5b176', winter: '#a9ccf4', blight: '#b1a184' }
 
 type ColorSnapshot = { color: THREE.Color; base: THREE.Color; applied: THREE.Color }
 
@@ -840,7 +858,7 @@ export function mount3d(ctx: AtmospherePlus3DContext) {
     const config = state?.weatherConfig?.enabled ? state.weatherConfig : undefined
     if (config) {
       weather ??= new ParticleWeather(three, group)
-      weather.configure(view, config)
+      weather.configure(view, config, ctx.getRoofShelter?.())
       for (const node of scene.children) {
         if ((node.name === 'weather-rain' || node.name === 'weather-snow') && !weatherMasks.has(node)) {
           weatherMasks.set(node, node.layers.mask)
@@ -852,13 +870,14 @@ export function mount3d(ctx: AtmospherePlus3DContext) {
       weather = undefined
       restoreBaseWeather()
     }
-    atmosphere.configure(state?.season ?? 'spring', config)
+    atmosphere.configure(activeFloorSeason(view) ?? state?.season ?? 'spring', config)
     syncProps(view, state)
   }
 
   if (ctx.view) sync(ctx.view, ctx.state)
 
   return {
+    get preservesStaticMeshes() { return activeProps.length === 0 },
     sync,
     update(dt: number, time: number) {
       if (disposed) return

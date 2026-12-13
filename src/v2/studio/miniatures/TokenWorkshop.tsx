@@ -1,21 +1,22 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowLeft, Bone, Boxes, Brush, Check, ChevronDown, Circle, Download, FlipHorizontal2, Focus, Footprints,
   Hand, Layers3, Maximize, MousePointer2, Plus, Redo2, Rotate3D, Save, Shield, Sparkles, Star, Undo2, X } from 'lucide-react'
 import { attachTokenKit, collectTokenKit, editableTokenPose, editToken, MINIATURE_ID, reconnectTokenPart, removeTokenBranch, removeTokenSegment, tokenColor, tokenPaints, tokenSceneryIds, tokenSubtree } from '@sceneweave/core'
 import type { TokenDesign, TokenKit, TokenPaint, TokenPart, TokenVector, WorldStore } from '@sceneweave/core'
 import { createMiniatureLibrary, exportProjectArchiveV2 } from '@sceneweave/storage'
-import type { StoredMiniatureBase } from '@sceneweave/storage'
+import type { StoredMiniature, StoredMiniatureBase, StoredMiniatureSummary } from '@sceneweave/storage'
 import type { MiniaturePreset } from '@sceneweave/pack-miniatures'
 import type { MiniatureCallbacks, MiniatureGesture, MiniatureMode, MiniatureViewport } from '@sceneweave/render-three'
 import type { StudioSaveStatus } from '../StudioWorkspace.js'
+import type { StudioAtlasProps } from '../studio-types.js'
 import { PlayerSkinPanel } from './PlayerSkinPanel.js'
 import { TokenBaseDimensions, TokenBasePanel } from './TokenBasePanel.js'
 import { EditableName, TokenSlider, VectorControls } from './TokenControls.js'
 import { decodeBaseTexture } from './base-texture.js'
+import { exportWorkshopMiniatureGlb, prepareMapMiniature } from './map-token-library.js'
 import { decodeSkinImage } from './player-skin.js'
 import { placeTokenKit } from './token-placement.js'
 import type { PlacementSite } from './token-placement.js'
-import './miniatures.css'
 
 const regions: Record<TokenPaint, string> = { skin: '皮肤', cloth: '布料', leather: '皮革', metal: '金属', bone: '骨与角', wood: '木材',
   stone: '底座石面', gold: '铜饰', eye: '眼白', ink: '暗部', warpaint: '战纹', shell: '甲壳' }
@@ -39,7 +40,10 @@ type KitEntry = { id: string; kit: TokenKit }
 const noRotation: TokenVector = [0, 0, 0]
 const attachKit = (design: TokenDesign, kit: TokenKit, parent: TokenPart, at?: TokenVector) => attachTokenKit(design, kit, parent.id, at)
 interface Props {
-  store: WorldStore; saveStatus: StudioSaveStatus; onHome(): void; onRetrySave(): void; onNew(preset: MiniaturePreset): Promise<void>
+  store: WorldStore; saveStatus: StudioSaveStatus; busyLabel: string | null
+  onReturnMap?(token?: StudioAtlasProps['returnToken']): Promise<void>
+  onHome(): void; onRetrySave(): void; onNew(preset: MiniaturePreset): Promise<void>
+  onOpenSaved?(miniature: StoredMiniature): Promise<void>
 }
 
 function useTokenImage(url: string | undefined, decode: (url: string) => Promise<HTMLImageElement>) {
@@ -54,7 +58,7 @@ function useTokenImage(url: string | undefined, decode: (url: string) => Promise
   return loaded?.url === url ? loaded : undefined
 }
 
-export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, onNew }: Props) {
+export default function TokenWorkshop({ store, saveStatus, busyLabel, onHome, onRetrySave, onNew, onOpenSaved, onReturnMap }: Props) {
   const doc = useSyncExternalStore(store.subscribe, store.getSnapshot)
   const design = doc.extensions![MINIATURE_ID] as TokenDesign
   const pose = design.poses.find(p => p.id === design.activePose)!
@@ -76,11 +80,13 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
   const [pack, setPack] = useState<Pack>()
   const [favorites, setFavorites] = useState<KitEntry[]>([])
   const [savedBases, setSavedBases] = useState<StoredMiniatureBase[]>([])
+  const [savedMiniatures, setSavedMiniatures] = useState<StoredMiniatureSummary[]>([])
+  const [libraryAction, setLibraryAction] = useState<'saving' | 'opening' | 'exporting' | null>(null)
   const [hover, setHover] = useState('')
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [viewError, setViewError] = useState('')
-  const [view, setView] = useState<MiniatureViewport>()
+  const [viewport, setViewport] = useState<MiniatureViewport>()
   const [poseName, setPoseName] = useState('')
   const host = useRef<HTMLDivElement>(null)
   const library = useRef<ReturnType<typeof createMiniatureLibrary> | null>(null)
@@ -90,6 +96,9 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
   const image = currentSkin?.image
   const baseImage = currentBase?.image
   const awaitingImages = Boolean((skinUrl && !image) || (baseUrl && !baseImage))
+  const view = awaitingImages ? undefined : viewport
+  const viewErrorMessage = viewError || currentSkin?.error || currentBase?.error
+  const viewReady = !!view && !viewErrorMessage
   const scenery = useMemo(() => tokenSceneryIds(design.parts), [design.parts])
   const tokenKits = segmented ? (block ? pack?.blockBurrowerKits : pack?.crawlerKits) : (block ? pack?.blockPlayerKits : pack?.miniatureKits)
   const catalog = [...(tokenKits ?? []), ...(pack?.miniatureBaseDecorations ?? [])]
@@ -146,7 +155,9 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
   function sculpt(id: string, form: number, radius: number) {
     commit(d => { d.parts.find(p => p.id === id)!.forms[form].radii[0] = radius })
   }
-  latest.current = { select: selectPart, hover: setHover, edit: gesture, attach, preview: setSite, sculpt }
+  useLayoutEffect(() => {
+    latest.current = { select: selectPart, hover: setHover, edit: gesture, attach, preview: setSite, sculpt }
+  })
   useEffect(() => {
     let live = true
     let viewport: MiniatureViewport | undefined
@@ -160,25 +171,26 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
         attach: (point, kit) => latest.current.attach(point, kit),
         preview: point => latest.current.preview(point),
       })
-      setView(viewport)
+      setViewport(viewport)
     }).catch(e => { if (live) setViewError('无法开启 3D 视口 · ' + String(e)) })
     const db = createMiniatureLibrary()
     library.current = db
     void db.list().then(items => { if (live) setFavorites(items) }).catch(e => { if (live) report(e) })
     void db.listBases().then(items => { if (live) setSavedBases(items) }).catch(e => { if (live) report(e) })
+    void db.listMiniatures().then(items => { if (live) setSavedMiniatures(items) }).catch(e => { if (live) report(e) })
     return () => { live = false; viewport?.dispose(); db.close(); library.current = null }
   }, [])
-  useEffect(() => {
-    if (!view || awaitingImages) return
+  useLayoutEffect(() => {
+    if (!view) return
     try { view.setDesign(design, image, baseImage); setViewError('') } catch (e) { setViewError('无法显示棋子 · ' + String(e)) }
-  }, [view, design, image, baseImage, awaitingImages])
-  useEffect(() => { view?.setTools(mode, part.id, placementKind) }, [view, mode, part.id, placementKind])
-  useEffect(() => {
-    if (!view || awaitingImages) return
+  }, [view, design, image, baseImage])
+  useLayoutEffect(() => { view?.setTools(mode, part.id, placementKind) }, [view, mode, part.id, placementKind])
+  useLayoutEffect(() => {
+    if (!view) return
     if (placement && 'next' in placement) {
       try { view.setPlacement(placement.next, placement.added) } catch (e) { report(e) }
     } else view.clearPlacement()
-  }, [view, placement, awaitingImages, image, baseImage])
+  }, [view, placement, image, baseImage])
   useEffect(() => {
     function key(event: KeyboardEvent) {
       if (event.key === 'Escape') { chooseKit(null); return }
@@ -204,7 +216,7 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
   async function spine(insert: boolean) {
     try {
       const { changeMiniatureSpine } = await (await import('@sceneweave/render-three')).loadMiniatureRenderer()
-      commit(d => select(changeMiniatureSpine(d, part.id, insert)))
+      if (host.current) commit(d => select(changeMiniatureSpine(d, part.id, insert)))
     } catch (e) { report(e) }
   }
   function togglePin() {
@@ -229,6 +241,57 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
       const { downloadBlob } = await import('../StudioModals.js')
       downloadBlob(blob,doc.name + '-' + pose.name + '.png')
     } catch (e) { report(e) }
+  }
+  async function exportModel(forWorldKit = false) {
+    if (!viewReady || libraryAction) return
+    setLibraryAction('exporting')
+    message('')
+    try {
+      // WorldKit's custom token supplies its own base. Leave the saved design and normal GLB untouched.
+      const [bytes, { downloadBlob, safeProjectName }] = await Promise.all([
+        exportWorkshopMiniatureGlb(forWorldKit ? { ...design, base: 'none' } : design, image, forWorldKit ? undefined : baseImage),
+        import('../StudioModals.js'),
+      ])
+      const name = doc.name + '-' + pose.name
+      const file = forWorldKit ? 'echois-' + safeProjectName(name) : name
+      downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'model/gltf-binary' }), file + '.glb')
+    } catch (e) { report(e) } finally { setLibraryAction(null) }
+  }
+  async function saveMiniature(returnToMap = false) {
+    const db = library.current
+    if (!db || !viewReady || libraryAction) return
+    setLibraryAction('saving')
+    message('')
+    try {
+      const prepared = await prepareMapMiniature(store.getSnapshot(), image, baseImage)
+      const row = await db.addMiniature(prepared)
+      if (library.current !== db) return
+      setSavedMiniatures(items => [...items, row])
+      message('已存入个人棋子库 · ' + row.name)
+      if (returnToMap && onReturnMap) {
+        const { name, appearance, assets } = prepared
+        await onReturnMap({ id: row.id, placement: { name, appearance, assets, footprint: { mode: 'cells', columns: 1, rows: 1 } } })
+      }
+    } catch (e) {
+      if (library.current === db) report(e)
+    } finally {
+      if (library.current === db) setLibraryAction(null)
+    }
+  }
+  async function openSavedMiniature(id: string) {
+    const db = library.current
+    if (!db || !onOpenSaved || libraryAction || !id) return
+    setLibraryAction('opening')
+    try {
+      const row = await db.getMiniature(id)
+      if (library.current !== db) return
+      if (!row) throw new Error('个人库中找不到这枚棋子。')
+      await onOpenSaved(row)
+    } catch (e) {
+      if (library.current === db) report(e)
+    } finally {
+      if (library.current === db) setLibraryAction(null)
+    }
   }
   function tab(value: MiniatureMode) {
     if (value === 'base' && !baseMode) {
@@ -260,22 +323,50 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
   const partRows = treeRows(null, 0).filter(row => !baseMode || scenery.has(row.part.id))
   return <main className="tk-workshop">
     <header className="tk-header">
-      <button className="sw-icon-button" aria-label="返回首页" title="返回首页" onClick={onHome}><ArrowLeft size={18} /></button>
+      <button className="sw-icon-button" aria-label="返回首页" title="返回首页" disabled={!!busyLabel || !!libraryAction} onClick={onHome}><ArrowLeft size={18} /></button>
       <div className="tk-brand"><span>Token 棋子绘制</span><EditableName label="棋子名称" value={doc.name} onCommit={name => store.setName(name)} /></div>
       <div className="tk-project-actions">
-        <label className="tk-new"><Plus size={15} /><select aria-label="新建棋子" value="" onChange={e => {
+        {onReturnMap && <>
+          <button type="button" className="sw-button" disabled={!!libraryAction || !!busyLabel}
+            onClick={() => void onReturnMap().catch(report)}>返回地图</button>
+          <button type="button" className="sw-button sw-button-primary" disabled={!viewReady || !!libraryAction || !!busyLabel}
+            onClick={() => void saveMiniature(true)}>存入并回地图落子</button>
+        </>}
+        <label className="tk-new"><Plus size={15} /><select aria-label="新建棋子" value="" disabled={!!busyLabel || !!libraryAction} onChange={e => {
           if (e.target.value) void onNew(e.target.value as MiniaturePreset).catch(report)
         }}><option value="">新建棋子</option><optgroup label="方块棋子"><option value="blockPlayer">方块人 · MC 皮肤</option>
           <option value="blockBurrower">方块裂钳穴兽</option></optgroup><optgroup label="地穴生物"><option value="crawler">岩甲兽</option><option value="larva">虫形胚子</option>
           <option value="burrower">裂钳穴兽</option><option value="sandworm">盲脊沙虫</option></optgroup>
         <optgroup label="人形骨架"><option value="blank">人形胚子</option><option value="ogre">双头食人魔</option><option value="shaman">独眼萨满</option></optgroup></select></label>
-        <button className="sw-button" disabled={!view || awaitingImages} onClick={exportImage}><Download size={15} />导出 PNG</button>
+        <button className="sw-button" disabled={!viewReady} onClick={exportImage}><Download size={15} />导出 PNG</button>
         <button className="sw-button" onClick={backup}><Save size={15} />备份工程</button>
+        <details className="tk-model-actions">
+          <summary className="sw-button"><Boxes size={15} aria-hidden="true" />棋子库与模型<ChevronDown size={13} aria-hidden="true" /></summary>
+          <div className="tk-model-menu">
+            <button className="sw-button" disabled={!viewReady || !!libraryAction || !!busyLabel} onClick={() => void exportModel()}>
+              <Download size={15} aria-hidden="true" />导出当前姿势 GLB
+            </button>
+            <button className="sw-button" disabled={!viewReady || !!libraryAction || !!busyLabel} onClick={() => void saveMiniature()}>
+              <Boxes size={15} aria-hidden="true" />存入个人棋子库
+            </button>
+            {onOpenSaved && savedMiniatures.length > 0 && <label className="tk-new"><select aria-label="打开个人棋子" value=""
+              disabled={!!libraryAction || !!busyLabel} onChange={event => void openSavedMiniature(event.currentTarget.value)}>
+              <option value="">打开个人棋子</option>
+              {savedMiniatures.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+            </select></label>}
+            <button className="sw-button" disabled={!viewReady || !!libraryAction || !!busyLabel} onClick={() => void exportModel(true)}>
+              <Download size={15} aria-hidden="true" />导出回声岛棋子 GLB
+            </button>
+            <p className="tk-hint">省略底座和底座装饰。回声岛会自动缩放并添加底座。</p>
+          </div>
+        </details>
       </div>
       <div className="tk-history"><button className="sw-icon-button" aria-label="撤销" disabled={!store.canUndo()} onClick={() => store.undo()}><Undo2 size={16} /></button>
         <button className="sw-icon-button" aria-label="重做" disabled={!store.canRedo()} onClick={() => store.redo()}><Redo2 size={16} /></button></div>
       {saveStatus.kind === 'error' ? <button className="sw-button" onClick={onRetrySave}>重试保存</button> :
-        <span className="tk-saved" role="status"><Check size={14} />{saveStatus.kind === 'saved' ? '已保存' : '保存中…'}</span>}
+        <span className="tk-saved" role="status"><Check size={14} />{busyLabel ?? (libraryAction === 'saving' ? '正在存入棋子库…'
+          : libraryAction === 'opening' ? '正在打开棋子…' : libraryAction === 'exporting' ? '正在导出模型…'
+            : saveStatus.kind === 'saved' ? '已保存' : '保存中…')}</span>}
     </header>
     {(error || saveStatus.kind === 'error') && <div className="sw-error-banner" role="alert">{saveStatus.kind === 'error' ? saveStatus.message : error}</div>}
     <div className="tk-desk">
@@ -313,11 +404,11 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
         </section>
       </aside>
       <section className="tk-stage" aria-label="棋子预览">
-        <div className="tk-view" ref={host} />
+        <div className="tk-view" ref={host} inert={!viewReady} />
         <nav className="tk-modes" aria-label="编辑模式">{([['build', '塑形', Boxes], ['pose', '摆姿', Rotate3D], ['paint', '彩绘', Brush], ['base', '底座', Circle]] as const)
           .map(([key, title, Icon]) => <button key={key} aria-pressed={mode === key} onClick={() => tab(key)}><Icon size={16} />{title}</button>)}</nav>
-        {(viewError || currentSkin?.error || currentBase?.error) && <p className="tk-view-error" role="alert">{viewError || currentSkin?.error || currentBase?.error}</p>}
-        {!view && !viewError && <p className="tk-view-error" role="status">正在准备 3D 视口…</p>}
+        {viewErrorMessage && <p className="tk-view-error" role="alert">{viewErrorMessage}</p>}
+        {!view && !viewErrorMessage && <p className="tk-view-error" role="status">正在准备 3D 视口…</p>}
         {targetKit && <div className="tk-placement" role="group" aria-label="部件落位预览">
           <div className="tk-placement-controls">
             {canPair && <label className="tk-pair"><input type="checkbox" checked={paired} onChange={e => setPaired(e.target.checked)} />成对装步足</label>}
@@ -336,7 +427,7 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
         <footer className="tk-stage-foot"><span><MousePointer2 size={14} />{targetKit ? (placementKind === 'base' ? '移动或轻触台面预览 · 点击或确认落位' : '移动或轻触表面预览 · 点击或确认落位')
           : hover || (mode === 'pose' ? (segmented ? '拖头部探身 · 拖体节或尾扇转向'
             : block ? '拖动头部、手臂或腿来摆姿' : '拖腕踝摆姿，拖头部转向') : '拖空白处旋转 · 滚轮或双指缩放')}</span>
-          <button className="sw-icon-button" aria-label="全身取景" title="全身取景" onClick={() => view?.frameModel(baseMode)}><Maximize size={15} /></button></footer>
+          <button className="sw-icon-button" aria-label="全身取景" title="全身取景" disabled={!viewReady} onClick={() => view?.frameModel(baseMode)}><Maximize size={15} /></button></footer>
       </section>
       <aside className="tk-inspector" aria-label="棋子属性">
         {baseMode && <TokenBasePanel store={store} design={design} edit={commit} preview={previewBase} presets={pack?.miniatureBasePresets ?? []}
@@ -372,7 +463,7 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
         {mode === 'pose' && <>
           <h3>关节角度</h3><VectorControls names={['俯仰', '转向', '侧倾']} value={pose.turns[part.id] ?? [0, 0, 0]} min={-180} max={180} unit="°"
             onCommit={value => gesture(part.id, 'turn', value)} />
-          {(axialHead || ['hand', 'foot'].includes(part.role)) && <><button className="sw-button" aria-pressed={!!pose.targets[part.id]} onClick={togglePin}><Focus size={14} />{pose.targets[part.id] ? '解除固定' : '固定当前位置'}</button>
+          {(axialHead || ['hand', 'foot'].includes(part.role)) && <><button className="sw-button" aria-pressed={!!pose.targets[part.id]} disabled={!viewReady} onClick={togglePin}><Focus size={14} />{pose.targets[part.id] ? '解除固定' : '固定当前位置'}</button>
             <details><summary>{axialHead ? '探身目标' : '腕踝目标'} <ChevronDown size={14} /></summary><VectorControls names={['目标左右', '目标高度', '目标前后']}
               value={pose.targets[part.id] ?? view?.position(part.id) ?? [0, 0, 0]} min={-4500} max={4500} unit="mm" onCommit={v => gesture(part.id, 'target', v)} /></details></>}
         </>}
@@ -392,7 +483,7 @@ export default function TokenWorkshop({ store, saveStatus, onHome, onRetrySave, 
             <button className="sw-button" title="保存为新姿势" aria-label="保存为新姿势" onClick={() => commit(d => {
               const working = editableTokenPose(d); working.name = poseName.trim() || working.name; delete working.draft; setPoseName(''); setNotice('姿势已存入姿势库')
             })}><Save size={16} /></button></div>
-          {design.parts.some(p => p.role === 'foot') && <button className="sw-button" onClick={() => commit(d => {
+          {design.parts.some(p => p.role === 'foot') && <button className="sw-button" disabled={!viewReady} onClick={() => commit(d => {
             const working = editableTokenPose(d)
             for (const p of d.parts.filter(p => p.role === 'foot')) { const at = view?.position(p.id); if (at) working.targets[p.id] = at }
           })}><Footprints size={15} />固定双脚</button>}

@@ -4,9 +4,12 @@ import type * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, ExtensionRegistry, filterWorldForAudience, type WorldViewV2 } from '@sceneweave/core'
 import { compileColliders, createTerrainProvider, type TerrainBoundsM, type TerrainProviderV2, type WorldKitColliderV2 } from '@sceneweave/terrain'
-import { computeFogOfWarGrid, mount3d, resetExplored, resolveCharacterMove, walkthroughCore, WalkthroughPanel,
-  walkthroughPlugin, walkthroughSchema, type CharacterMotionState, type WalkthroughState } from './index.js'
-import { previewFor } from './layer3d.js'
+import { walkthroughCore, walkthroughPlugin, walkthroughSchema, type WalkthroughState } from './index.js'
+import { WalkthroughPanel } from './panel.js'
+import { computeFogOfWarGrid, resolveCharacterMove, type CharacterMotionState } from './physics.js'
+import { previewFor, resetExplored } from './preview.js'
+
+const mount3d = await walkthroughPlugin.load3d()
 
 const at = (x = 0, y = 0, z = 0): CharacterMotionState => ({ x, y, z, vy: 0, grounded: true })
 const still = { moveX: 0, moveZ: 0 }, right = { moveX: 1, moveZ: 0 }
@@ -21,7 +24,7 @@ const platform = (minX: number, maxX: number, maxY: number) => box({ id: `step-$
 const config = (fields: Partial<WalkthroughState> = {}) => walkthroughSchema.parse(fields)
 
 describe('walkthrough wire state', () => {
-  it('defaults older documents and admits only the four published viewer settings into a player snapshot', () => {
+  it('defaults older documents and admits only the four published viewer settings into a player snapshot', async () => {
     expect(config()).toEqual({ cameraMode: 'free', headBob: true, fowEnabled: false, fowMode: 'warcraft', visionRadiusM: 14, blockSight: true, previewAsPlayer: true })
     const state = config({ cameraMode: 'first', headBob: false, fowEnabled: true, fowMode: 'shroud', visionRadiusM: 60, blockSight: false, previewAsPlayer: false })
     for (const invalid of [{ visionRadiusM: 3.99 }, { visionRadiusM: 60.01 }, { cameraMode: 'orbit' }, { headBob: 0 }]) {
@@ -34,7 +37,7 @@ describe('walkthrough wire state', () => {
     const player = filterWorldForAudience(doc, 'player', registry)
     expect(player.extensions?.walkthrough).toEqual({ fowEnabled: true, fowMode: 'shroud', visionRadiusM: 60, blockSight: false })
     expect(doc.extensions.walkthrough).toEqual(state)
-    expect(walkthroughPlugin.slots.viewport3d).toBe(WalkthroughPanel)
+    expect((await walkthroughPlugin.loadSlots()).viewport3d).toBe(WalkthroughPanel)
     const html = renderToStaticMarkup(createElement(WalkthroughPanel, { view: player, state, setState: () => false }))
     for (const text of ['自由', '3P 漫游', '1P 漫游', '3D 迷雾', '墙体遮挡', '重置探索', 'WASD 移动 · 空格跳跃 · 拖拽转视角', 'min="4"', 'max="40"']) expect(html).toContain(text)
     const inactive = renderToStaticMarkup(createElement(WalkthroughPanel, { view: player, state: undefined, setState: () => false }))
@@ -208,6 +211,26 @@ function fogIn(scene: THREE.Scene) {
 }
 
 describe('engine-injected walkthrough layer', () => {
+  it('passes grounded movement and its previous location to the grass surface in both walk modes', () => {
+    const { ctx, view, win } = fixture(), stampGrass = vi.fn()
+    const layer = mount3d({ ...ctx, stampGrass, state: config({ cameraMode: 'first' }) })
+    try {
+      layer.update(0.1, 0.1)
+      expect(stampGrass).not.toHaveBeenCalled()
+      win.fire('keydown', { code: 'KeyW' })
+      layer.update(0.1, 0.2)
+      expect(stampGrass).toHaveBeenCalledWith(6, 0, expect.closeTo(14.45), expect.any(Number), 6, 15)
+      layer.sync(view, config({ cameraMode: 'third' }))
+      layer.update(0.1, 0.3)
+      expect(stampGrass).toHaveBeenLastCalledWith(6, 0, expect.closeTo(13.90), expect.any(Number), 6, expect.closeTo(14.45))
+      win.fire('keydown', { code: 'Space' })
+      layer.update(0.1, 0.4)
+      expect(stampGrass).toHaveBeenCalledTimes(2)
+    } finally {
+      layer.dispose()
+    }
+  })
+
   it('leases the camera once across 1P/3P swaps, handles input and active form focus, and restores both enabled states', () => {
     const { ctx, view, scene, camera, controls, canvas, win } = fixture()
     const position = camera.position.clone(), rotation = camera.quaternion.clone(), target = controls.target.clone()

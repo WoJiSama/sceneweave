@@ -1,0 +1,57 @@
+import type { StudioExtensionManifest } from './extension-host.js'
+
+export const defaultExtensions: readonly StudioExtensionManifest[] = [
+  {
+    id: 'worldkit-gameplay',
+    name: 'WorldKit 玩法',
+    description: '传送门、范围触发器、3D 碰撞盒线框与物理参数。',
+    defaultEnabled: true,
+    slots: ['extensions'],
+    has2d: true,
+    has3d: true,
+    load: () => import('@sceneweave/ext-worldkit-gameplay').then(m => m.worldKitGameplayPlugin),
+  },
+  {
+    id: 'atmosphere-plus',
+    name: '天象与动态物件',
+    description: '四季光色、奇幻天空与自定义全景、粒子天气，以及物件动态和 GLB 动画。',
+    defaultEnabled: true,
+    slots: ['atmosphere', 'prop'],
+    has2d: false,
+    has3d: true,
+    activate3d: view => view.extensions?.['atmosphere-plus'] !== undefined
+      || (view.floor.nature?.season !== undefined && view.floor.nature.season !== 'spring'),
+    load: () => import('@sceneweave/ext-atmosphere-plus').then(m => m.atmospherePlusPlugin),
+  },
+  {
+    id: 'surface-materials',
+    name: '地表材质',
+    description: '切换草坡与道路风格，替换 3D 地表、道路、墙体、木地板及屋顶的材质。',
+    defaultEnabled: true,
+    slots: ['atmosphere'],
+    has2d: false,
+    has3d: true,
+    load: () => import('@sceneweave/ext-surface-materials').then(m => m.surfaceMaterialsPlugin),
+  },
+  {
+    id: 'walkthrough',
+    name: '漫游与战争迷雾',
+    description: '切换第一或第三人称试走地形、楼梯和墙体，预览视野遮挡与已探索区域。',
+    defaultEnabled: true,
+    slots: ['viewport3d'],
+    has2d: false,
+    has3d: true,
+    load: () => import('@sceneweave/ext-walkthrough').then(m => m.walkthroughPlugin),
+  },
+  {
+    id: 'director',
+    name: '导演分镜（WorldKit-Director v1）',
+    description: '编排相机航线、分镜与时间轨，在沙盘预览影片并导出 WorldKit 导演剧本。',
+    defaultEnabled: true,
+    slots: ['extensions', 'viewport3d'],
+    has2d: false,
+    has3d: true,
+    activateSlot: (slot, view) => slot !== 'viewport3d' || view.extensions?.director !== undefined,
+    load: () => import('@sceneweave/ext-director').then(m => m.directorPlugin),
+  },
+]

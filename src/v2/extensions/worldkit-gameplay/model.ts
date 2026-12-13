@@ -1,6 +1,8 @@
 import type { Audience, CoreExtensionDescriptor } from '@sceneweave/core'
 import { z } from 'zod'
 
+export const worldKitMarkerColors = { portalCyan: '#62edff', portalViolet: '#af82ff', triggerAmber: '#ffc26c' } as const
+
 export const DEFAULT_WORLDKIT_PHYSICS = Object.freeze({
   enabled: true,
   gravity: 22,

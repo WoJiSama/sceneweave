@@ -42,11 +42,26 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        chunkFileNames({ facadeModuleId, name }) {
+        chunkFileNames({ facadeModuleId, moduleIds, name }) {
           const entry = facadeModuleId?.replaceAll('\\', '/')
           const pack = entry?.match(/\/src\/v2\/packs\/([^/]+)\/index\.ts$/)
           if (pack) return `assets/pack-${pack[1]}-[hash].js`
-          if (entry?.endsWith('/src/v2/render/three/index.ts')) return 'assets/render-three-[hash].js'
+          const dataEntry = entry?.match(/\/src\/v2\/(core|storage)\/index\.ts$/)
+          if (dataEntry) return `assets/${dataEntry[1]}-[hash].js`
+          const modules = moduleIds.map(id => id.replaceAll('\\', '/'))
+          if (name === 'pack' && modules.some(id => id.endsWith('/src/v2/core/pack.ts'))) {
+            return 'assets/core-pack-[hash].js'
+          }
+          const extensionPath = /\/src\/v2\/extensions\/([^/]+)\/(index|panel|layer3d|overlay2d|preview|script)\.tsx?$/
+          // Rollup can put a dynamic entry into a chunk without a facade.
+          const extension = entry?.match(extensionPath) ?? modules.map(id => id.match(extensionPath)).find(Boolean)
+          if (extension) {
+            const [, id, part] = extension
+            return `assets/ext-${id}${part === 'index' ? '' : `-${part}`}-[hash].js`
+          }
+          if (entry?.endsWith('/src/v2/render/three/index.ts') || modules.some(id => id.endsWith('/src/v2/render/three/index.ts'))) {
+            return 'assets/render-three-[hash].js'
+          }
           if (name === 'pack-registry') return 'assets/studio-pack-registry-[hash].js'
           return 'assets/[name]-[hash].js'
         },

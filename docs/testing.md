@@ -10,17 +10,55 @@
 | 双内核无 DOM 边界 | `npm run check:shared` | 独立编译 `src/v2/core` + `src/v2/terrain` 并在屏蔽 DOM 的纯 Node ESM 中运行命令、过滤、高度场、碰撞盒与校验冒烟 |
 | 逻辑包单入口防火墙 | `npm run check:architecture` | AST 校验全部 `@sceneweave/*` 逻辑包单入口边界、零插件互引、零 `model.ts` DOM 依赖与零 Studio 静载 Three.js |
 | 代码规范 | `npm run lint` | ESLint 检查 `src/` 与 `tests/` |
-| 单元测试 | `npm test` | Vitest 运行全仓单测（核心、扩展宿主、混合地形内核、2D 触控/等高线、3D 引擎/主角件/远景、5 套扩展、WorldKit 桥接与回声岛契约、存储/模板、导出、生成器、AI、5 套主题包与防火墙测试） |
+| 单元测试 | `npm test` | Vitest 全仓单测。绘制回归覆盖自由绘制、拓扑改形、2D 手柄与撒点、触控和异形屋顶。 |
 | 本机 MCP 测试 | `npm run test:mcp` | Node test runner 验证 stdio JSON-RPC 2.0 协议、受众隐私过滤与工作区路径隔离 |
 | 类型与生产构建 | `npm run typecheck` / `npm run build` | TypeScript 全量检查与 Vite 生产分包构建（`base: /sceneweave/`） |
-| 开发环境 E2E | `npm run test:e2e` | Playwright 运行 [studio-v1.spec.ts](../tests/studio-v1.spec.ts) |
-| 生产构建 E2E | `npm run test:e2e:production` | 对 `dist/` 启动 `/sceneweave/` 预览并在 Chromium 中运行 Playwright 发现的全部生产 E2E 用例（设 `SCENEWEAVE_CROSS_BROWSER=1` 可启用 Firefox 与 WebKit 项目） |
-| 大场景性能与内存压测 | `npm run bench:perf` | 运行 [tools/perf-benchmark.mjs](../tools/perf-benchmark.mjs)，实测 Chrome 下 500 与 2,000 物件的 2D/3D 帧率、Draw Call、几何体与 JS 堆内存 |
+| 开发环境 E2E | `npm run test:e2e` | Playwright 在开发服并行检查地图和棋子工坊。支持 `SCENEWEAVE_E2E_WORKERS` 覆盖并发数，本机自动启用硬件 ANGLE（可用 `SCENEWEAVE_E2E_GPU=off` 回退软件渲染）。 [起稿和扩图](../tests/map-start.spec.ts) · [地图场景](../tests/studio-v1.spec.ts) · [棋子场景](../tests/miniature-workshop.spec.ts) |
+| 生产构建 E2E | `npm run test:e2e:production` | 使用 `dist/` 的 `/sceneweave/` 预览全并行回归。设置 `SCENEWEAVE_CROSS_BROWSER=1` 可启用 Firefox 与 WebKit。 |
+| 大场景性能 | `npm run bench:perf` 或 `npm run bench:perf -- --sustained` | 先完成生产构建，再比较 500 与 2,000 件物件在各视图和画质下的帧率、绘制调用与内存。长测额外采集 2,000 件流畅模式下连续转动的 1,440 帧。 [基准脚本](../tools/perf-benchmark.mjs) |
+| 2D 局部编辑 | `node tools/viewport-benchmark.mjs` | 本机 Chromium 开发版分别在 2,000 与 50,000 件场景采样三轮。比较首次绘制、平移缩放的 CPU 提交耗时、点击命中与 10 × 8 米出图解码请求数。报告保存在 `work/viewport-benchmark-report.json`，显示帧率另用整图基准测量。 |
 
-CI 工作流（[.github/workflows/deploy.yml](../.github/workflows/deploy.yml)）在每次 PR 和 `main` 推送时执行核心检查。生产构建由 Chromium 运行全量回归，由 Firefox 和 WebKit 冒烟验证首页、2D 绘房与存档。`main` 通过验证后自动发布到 GitHub Pages。
+CI 对生产构建执行 Chromium 全量回归，用 Firefox 和 WebKit 冒烟验证首页、2D 绘房与存档。`main` 通过验证后将 `dist/` 发布到 GitHub Pages。 [CI 工作流](../.github/workflows/deploy.yml)
+
+**3D 帧率复测**用同一设备、浏览器和画质，固定 1280 × 800 窗口、像素比 1，核对实际画布尺寸、显卡、三角形和纹理数。全景拖动预热 10 帧后采样 60 帧，长测另行预热并按相同速度重复转动。每帧检查 WebGL 帧号递增、绘制调用和三角形均非零。每次用总帧数除以总秒数，分别取三轮短测和长测中位数，检查 P95、P99 和超过 10 毫秒的帧数。平均超过 100 FPS 要求平均帧间隔小于 10 毫秒。浏览器回调受刷新率限制，60 Hz 环境无法验证该目标。首次加载和画质切换另行计时。原始数据见 `work/perf-benchmark-report.json`，每次复测前另存上轮结果。
+
+<a id="inn-check"></a>
+## 从河畔旅店到王城的制图验收
+
+**首次使用计时**从首页「新建地图」开始，分别记录下载可用的玩家图、打开同一张图的 3D 场景两个时点。空白与底图两条路线分别由首次使用者完成，提供 [旅店目标图](product-vision.md#inn)，不预先演示操作。记录起稿方式、是否启用练习、是否按图放置、误操作和求助步骤。示范底图已经校准，验证自行校准时需使用普通文件导入。自动化运行耗时不能代替这项测试。
+
+| 操作 | 验收要点 |
+|---|---|
+| [起稿与扩图](../tests/map-start.spec.ts) | 预览底图，比较默认适配、已知宽度、采用或修正方格建议。画 12 × 8 米旅店，越过东墙加马厩，撤销一次恢复内容与范围，重做后框选旅店交付，原图仍有马厩。 |
+| [旅店与玩家图](../tests/map-inn.spec.ts) | 用宽屏空白和窄屏示范底图分别练习，检查撤销、重做、退出、重开和原图存档。检查公开共墙门窗、修改门宽、设库房和暗门、整套摆放家具。给秘密库房加货物前后比较玩家 PNG 字节。框选、取消、恢复全层，核对已存区域名仅主持人可见。 |
+| [底图与比例](../tests/map-scale.spec.ts) | 对无格图两点定距，对带格图框选已知格数。改格距、拖原点、向左上扩图并重开，比较原图坐标。每格 1.5 米、原点在左上时，12 × 8 米可仅在导出时补成 8 × 6 格。 |
+| [吸附与改形](../src/v2/render/canvas2d/canvas2d.test.ts) | 在不同缩放下比较端点、边线、格点和绕过吸附的预览与实际落点。改形、移动成组家具并撤销，核对 [共墙门窗、屋顶和墙基](../src/v2/render/three/room-edit.test.ts)。 |
+| [逐点绘制与画笔](../tests/map-pencil.spec.ts) | 在连续绘制中撤回顶点并完成共墙。用画笔画河道、换材质和逐笔撤销，检查围孔报错后原图未变。 |
+| [街区与林地](../tests/map-scenery.spec.ts) | 用 `npx playwright test tests/map-scenery.spec.ts --workers=1` 检查连排共墙与独栋、预览固定、编号建房、批量撤销、玩家视角和街区重开。修改一户的层数、天台布置与瓦色，核对邻房和门窗不变。导入 650 × 650 米的万棵林地，核对全景绘制次数、三角面数和拉近后的模型切换。 |
+| [批量填充](../tests/map-prop-fill.spec.ts) | 用 `npx playwright test tests/map-prop-fill.spec.ts --workers=1` 复测混合草甸、沿路模型、秘密库房、样本复用、逐件修改、工程重开和窄屏万件预览撤销。核对[样本与权限](../src/v2/studio/fill-settings.test.ts)、[间距与边界](../src/v2/generators/prop-fill.test.ts)及[静态资源共享](../src/v2/render/three/prop-fill-batches.test.ts)。 |
+| [3D 搭建](../tests/map-three.spec.ts)与[棋子](../tests/map-tokens.spec.ts) | 预览、旋转、点放后切到 2D 撤销，转动镜头不应落笔。从二楼去工坊制作，回到原楼层，确认落子前地图不变且仍能撤销原有步骤。放两只岩甲兽，分别改朝向、姿势和占地。更换格距并重开，核对模型与占地变化和工坊原稿。 |
+| [3D 墙体绘制](../src/v2/render/three/three-engine.test.ts) | 比较合并前后的三角面、顶点位置、贴图坐标、材质和绘制次数，切换全高、剖切和分层观察门窗边缘。检查材质替换后回退、导出层级与资源释放。 |
+| [目录与入口](../tests/map-directory.spec.ts) | 将街道和旅店放入王城，入口可往返。改名、移动后重开，分别撤销各图操作。删除双向入口的一端，确认另一端待关联。 |
+| [建筑拼装](../tests/map-assembly.spec.ts) | 将旅店放上街道，到二楼加家具，再旋转、复制和拆出。核对入口冲突提示，比较两种布景更新预览和指定副本更新后的撤销。让新版来源改楼梯，验证 [本地布景保留与可见性](../src/v2/core/assembly.test.ts)。把整条街放进王城，检查嵌套层级。 |
+| [范围归档](../src/v2/storage/map-archive.test.ts) | 将王城包导入空白环境，检查子组、门口落点、二进制去重和单层拆出。北门通向组外时分别检查待关联、追加直接目标、移除关联。 |
+| [交付与导入](../src/v2/studio/uvtt-import.test.ts) | 用 1 米、1.5 米和 5 英尺格距核对底图、原点、墙门、遮挡线与灯光。切换受众、补边和分辨率，比较核对图与下载文件的 PNG 字节。解压玩家包，核对编号和实际图像，检查玩家场景与素材清单无库房、暗门、私密注记、隐藏棋子或私有底图。另验 [模型 ZIP 与图片](../tests/map-import.spec.ts) 的贴图方向、尺寸、备份与复用。 |
+| [局部绘制和出图](../tests/map-viewport.spec.ts) | 在大图上定位西区，再回到全图，核对两区素材解码范围。框选西区导出，检查跨边界旋转物件、透明角、公开图与主持人专属贴图。 |
+
+### 目录读取检查
+
+[多图读取回归](../tests/map-loading.spec.ts) 默认用旅店、街道与森林三张图。刷新后浏览目录，核对没有读取 `projects` 或 `assetData`。打开旅店并往返街道时，每次只读目标图和它引用的共享、专用两份素材，森林专用图片不应被读取。
+
+完成生产构建后，可在 PowerShell 对照单图与百图工程。百图样本含 500 栋建筑、5 万件物件和 300 枚棋子，每图的物件数量相同。测试输出实际去重素材字节数和三次计时，起点为点击打开或跨图按钮，终点为新 2D 画布挂载后的下一帧。Chromium 另记录每次打开后的 JavaScript 堆快照。需在设备上另测交互延迟、峰值内存和大体积素材的影响。
+
+```powershell
+$env:SCENEWEAVE_LARGE_ATLAS = '1'
+npm run test:e2e:production -- tests/map-loading.spec.ts --workers=1
+Remove-Item Env:SCENEWEAVE_LARGE_ATLAS
+```
 
 <a id="external"></a>
 ## 外部软件与美术验收
 
-- **回声岛 WorldKit / UVTT 实机导入**：单测与契约测试已覆盖回声岛沙盒规范、400 KiB 体积限制、本地 `WorldKit-Core 2.9.0` / `WorldKit-Director 1.0.0` 挂载与 UVTT 格式校验，但托管回声岛线上房间与真实 Foundry VTT 内的最终实机导入仍须在目标平台核对。
-- **视觉与实体端验收**：自动化截图、WebGL 冒烟与 Chrome 压测用于回归布局、防崩溃与量化性能基线；最终美术观感由用户签收，实体手机/平板触控体验建议在真机上补充抽验。
+- [WorldKit 桥接测试](../src/v2/bridges/worldkit/worldkit-bridge.test.ts) 检查回声岛沙盒约束和节点体积。将 `SCENEWEAVE_WORLDKIT_CORE_FIXTURE` 与 `SCENEWEAVE_WORLDKIT_DIRECTOR_FIXTURE` 指向对应的本地发布文件。Core 默认严格核对 2.9.0，使用 2.12.0 时显式设置 `SCENEWEAVE_WORLDKIT_CORE_VERSION=2.12.0`。Director 核对 1.0.0。缺少文件时对应契约测试会跳过。版本选择仅作用于测试。
+- 回声岛验收分别使用带底座的岩甲兽和带皮肤的方块人。将回声岛版 GLB 导入「自定义 GLB 棋子」，检查单一底座、贴地、转向和皮肤。对比通用 GLB 作为场景物件的米制比例。离线宿主加载原版 WorldKit 可以核对装配，线上素材库与多人同步另验。
+- 在目标平台验收回声岛与 Foundry VTT 导入，用实体设备检查触控。最终美术由用户签收。 [实机验收项](roadmap.md#remaining)

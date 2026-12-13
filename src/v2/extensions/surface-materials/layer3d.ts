@@ -113,7 +113,7 @@ export function mount3d({ three, scene, state: initialState }: SurfaceMaterials3
     if (appearances.size) scene.traverse(node => {
       const mesh = node as SurfaceMesh
       if (!mesh.isMesh) return
-      const slot = surfaceSlot(mesh.name)
+      const slot = mesh.userData.naturalSurface ? undefined : surfaceSlot(mesh.name)
       const styled = slot !== undefined && appearances.has(slot)
       if (styled) targetMeshes.set(mesh, slot)
       const original = originalMaterial(mesh)
@@ -242,6 +242,7 @@ export function mount3d({ three, scene, state: initialState }: SurfaceMaterials3
 
   applyState(initialState)
   return {
+    get preservesStaticMeshes() { return bindings.size === 0 && originalMutations.size === 0 },
     sync(_view: WorldViewV2, next: SurfaceMaterialsState | undefined) {
       if (!disposed) applyState(next)
     },

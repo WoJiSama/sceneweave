@@ -1,10 +1,35 @@
-import type { Audience, PropCategory, PropGlowV2, PropV2, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
-import type { ProjectSummaryV2 } from '@sceneweave/storage'
+import type { Audience, MapTokenPlacementV2, PropCategory, PropGlowV2, PropV2, TacticalGridV2, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
+import type { MapArchiveScope, MapLinkV2, MapLocationV2, MapSummaryV2, StoredMiniature } from '@sceneweave/storage'
+import type { StudioExtensionHost } from './extension-host.js'
 
 export type StudioViewMode = '2d' | 'split' | '3d'
 export type StudioPanelTab = 'build' | 'terrain' | 'props' | 'atmosphere' | 'layers' | 'privacy' | 'extensions'
 export type StarterShowcaseKey = 'fantasy' | 'wilderness' | 'ruins' | 'cyberpunk-hub'
 export type BlankStarterKey = 'outdoor' | 'indoor' | 'cyberpunk'
+
+export interface BlankMapSize {
+  widthMm?: number
+  heightMm?: number
+  grid?: TacticalGridV2
+}
+
+export interface StudioAtlasProps {
+  maps: readonly MapSummaryV2[]
+  links: readonly MapLinkV2[]
+  arrival: MapLocationV2 | null
+  busy: boolean
+  error: string | null
+  onOpenMap: (mapId: string) => void
+  onPreviewMap?: (mapId: string) => Promise<WorldDocumentV2 | undefined>
+  onSaveAssemblyMap?: (doc: WorldDocumentV2) => Promise<void>
+  loadLinks?: () => Promise<readonly MapLinkV2[]>
+  onOpenWorkshop?: (origin: MapLocationV2, item?: StoredMiniature) => Promise<void>
+  returnToken?: { id: string; placement: MapTokenPlacementV2 }
+  onExportScope?: (scope: MapArchiveScope) => void
+  onFollowLink: (linkId: string) => void
+  onSaveLink: (link: MapLinkV2) => void
+  onDeleteLink: (id: string) => void
+}
 
 export interface PropCatalogItem {
   category: PropCategory
@@ -16,29 +41,16 @@ export interface PropCatalogItem {
   defaultGlow?: PropGlowV2
 }
 
-export interface StudioHomeProps {
-  recentProjects: ProjectSummaryV2[]
-  busyLabel: string | null
-  errorMessage: string | null
-  onCreateBlank: (theme: BlankStarterKey) => void
-  onOpenShowcase: (key: StarterShowcaseKey) => void
-  onOpenStoredProject: (id: string) => void
-  onDuplicateStoredProject: (id: string) => void
-  onDeleteStoredProject: (id: string) => void
-  onImportArchiveFile: (file: File) => void
-  onOpenGenerator: () => void
-  onOpenMiniatures: () => void
-  onOpenBlueprintImport: () => void
-}
-
 export interface StudioExportModalProps {
   open: boolean
   doc: WorldDocumentV2
+  extensionHost: StudioExtensionHost
   activeFloorId: string
   defaultAudience: Audience
   onClose: () => void
   onCapture3DPng: () => Promise<string | null>
   onExportGlb: (view: WorldViewV2) => Promise<Uint8Array | null>
+  onExportFloor?: () => void
 }
 
 export interface StudioBlueprintModalProps {
