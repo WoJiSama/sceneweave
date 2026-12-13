@@ -43,22 +43,12 @@ jobs:
       # base 前缀（/sceneweave/）由 vite.config.ts 统一提供
       - name: Build production bundle
         run: npm run build
-      - name: Install browsers for production E2E verification
-        run: npx playwright install --with-deps chromium firefox webkit
-      - name: Verify unified 2D+3D studio on the Pages build
-        run: npm run test:e2e:production -- --project=chromium --reporter=list
-      - name: Verify homepage and 2D editing in Firefox and WebKit
-        env:
-          SCENEWEAVE_CROSS_BROWSER: '1'
-        run: npm run test:e2e:production -- tests/studio-v1.spec.ts --project=firefox --project=webkit --grep "renders home gallery|draws a room" --reporter=list
-      - name: Save failure traces
-        if: failure()
+      - name: Upload built dist for E2E shards
         uses: actions/upload-artifact@v4
         with:
-          name: production-browser-failures
-          path: work/production-test-results
-          retention-days: 7
-          if-no-files-found: ignore
+          name: sceneweave-dist
+          path: dist
+          retention-days: 1
       - name: Configure Pages
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/configure-pages@v5
@@ -68,8 +58,76 @@ jobs:
         with:
           path: dist
 
-  deploy:
+  e2e-chromium:
     needs: [build]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built dist
+        uses: actions/download-artifact@v4
+        with:
+          name: sceneweave-dist
+          path: dist
+      - name: Install Chromium for production E2E verification
+        run: npx playwright install --with-deps chromium
+      - name: Verify unified 2D+3D studio on the Pages build (shard ${{ matrix.shard }}/6)
+        run: npm run test:e2e:production -- --project=chromium --shard=${{ matrix.shard }}/6 --reporter=list
+      - name: Save failure traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-browser-failures-chromium-${{ matrix.shard }}
+          path: work/production-test-results
+          retention-days: 7
+          if-no-files-found: ignore
+
+  e2e-cross-browser:
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built dist
+        uses: actions/download-artifact@v4
+        with:
+          name: sceneweave-dist
+          path: dist
+      - name: Install Firefox and WebKit for smoke verification
+        run: npx playwright install --with-deps firefox webkit
+      - name: Verify homepage and 2D editing in Firefox and WebKit
+        env:
+          SCENEWEAVE_CROSS_BROWSER: '1'
+        run: npm run test:e2e:production -- tests/studio-v1.spec.ts --project=firefox --project=webkit --grep "renders home gallery|draws a room" --reporter=list
+      - name: Save failure traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-browser-failures-cross-browser
+          path: work/production-test-results
+          retention-days: 7
+          if-no-files-found: ignore
+
+  deploy:
+    needs: [build, e2e-chromium, e2e-cross-browser]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
