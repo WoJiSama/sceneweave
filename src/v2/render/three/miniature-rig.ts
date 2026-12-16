@@ -11,6 +11,17 @@ export function bendPoint(point: Vector3, bend: number) {
   point.x += bend * point.y * Math.min(1.5, Math.abs(point.y) / 180)
   return point
 }
+export function usesAimPoseDrag(part: TokenPart, design: TokenDesign): boolean {
+  return Boolean(design.playerSkin && ['head', 'upperArm', 'thigh'].includes(part.role))
+}
+export function poseHandleLocalOffset(part: TokenPart, design: TokenDesign): Vector3 | null {
+  if (!design.playerSkin) return null
+  const [sx, sy, sz] = part.scale
+  if (part.role === 'upperArm') return new Vector3(0, -542 * sy, 0)
+  if (part.role === 'thigh') return new Vector3(0, -600 * sy, 0)
+  if (part.role === 'head') return new Vector3(0, 224 * sy, 240 * sz)
+  return null
+}
 export class MiniatureRig {
   readonly root = new Bone()
   readonly bones: Bone[] = []
@@ -133,6 +144,40 @@ export class MiniatureRig {
   }
   point(id: string) {
     return this.bones[this.indices.get(id)!].getWorldPosition(new Vector3())
+  }
+  poseHandlePoint(id: string, design: TokenDesign): Vector3 {
+    const index = this.indices.get(id)
+    if (index === undefined) return new Vector3()
+    const bone = this.bones[index]
+    const offset = poseHandleLocalOffset(this.parts[index], design)
+    return offset ? bone.localToWorld(offset.clone()) : bone.getWorldPosition(new Vector3())
+  }
+  aimTurn(id: string, targetWorld: Vector3, design: TokenDesign, currentTurn?: TokenVector): TokenVector | null {
+    const index = this.indices.get(id)
+    if (index === undefined) return null
+    const part = this.parts[index]
+    const bone = this.bones[index]
+    const parentWorldQuat = bone.parent ? bone.parent.getWorldQuaternion(new Quaternion()) : new Quaternion()
+    const restWorldQuat = parentWorldQuat.multiply(this.restRotations[index])
+    const pivot = part.role === 'head' && design.playerSkin
+      ? bone.localToWorld(new Vector3(0, 224 * part.scale[1], 0))
+      : bone.getWorldPosition(new Vector3())
+    const worldDir = targetWorld.clone().sub(pivot)
+    if (worldDir.lengthSq() < 1e-4) return null
+    const localDir = worldDir.normalize().applyQuaternion(restWorldQuat.clone().invert())
+    if (part.role === 'head') {
+      const yaw = MathUtils.clamp(MathUtils.radToDeg(Math.atan2(localDir.x, localDir.z)), -75, 75)
+      const pitch = MathUtils.clamp(MathUtils.radToDeg(-Math.asin(MathUtils.clamp(localDir.y, -1, 1))), -50, 50)
+      const roll = currentTurn?.[2] ?? 0
+      return [Math.round(pitch) || 0, Math.round(yaw) || 0, Math.round(roll) || 0]
+    }
+    const restDir = new Vector3(0, -1, 0)
+    const dot = restDir.dot(localDir)
+    const q = dot < -0.999
+      ? new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), Math.PI)
+      : new Quaternion().setFromUnitVectors(restDir, localDir)
+    const euler = new Euler().setFromQuaternion(q, 'XYZ')
+    return [Math.round(MathUtils.radToDeg(euler.x)) || 0, Math.round(MathUtils.radToDeg(euler.y)) || 0, Math.round(MathUtils.radToDeg(euler.z)) || 0]
   }
   localSocket(id: string, world: Vector3): TokenVector {
     const i = this.indices.get(id)!

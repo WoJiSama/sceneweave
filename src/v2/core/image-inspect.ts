@@ -91,8 +91,77 @@ function failImage(message: string): never {
 }
 
 const pngSignature = [137, 80, 78, 71, 13, 10, 26, 10]
+const pngIendChunk = new Uint8Array([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
 const ascii = (bytes: Uint8Array, offset: number, size: number) =>
   String.fromCharCode(...bytes.subarray(offset, offset + size))
+
+/**
+ * Normalize benign non-standard PNG container framing on user-imported files
+ * (e.g. ancillary chunks before IHDR, trailing chunks/bytes after IEND, non-empty IEND, or omitted IEND)
+ * before strict inspection and browser decoding.
+ */
+export function sanitizePngBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.length < 8 || !pngSignature.every((value, index) => bytes[index] === value)) return bytes.slice()
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const kept: Uint8Array[] = []
+  let cursor = 8
+  let seenIhdr = false
+  let seenIdat = false
+  let seenIend = false
+  let needsRewrite = false
+  let count = 0
+  while (cursor < bytes.length) {
+    if (cursor + 12 > bytes.length) return bytes.slice()
+    const length = view.getUint32(cursor)
+    if (cursor + 12 + length > bytes.length) return bytes.slice()
+    const type = ascii(bytes, cursor + 4, 4)
+    if (!/^[A-Za-z]{4}$/.test(type) || type[2] !== type[2].toUpperCase()) return bytes.slice()
+    if (crc32(bytes.subarray(cursor + 4, cursor + 8 + length)) !== view.getUint32(cursor + 8 + length)) return bytes.slice()
+    const chunkEnd = cursor + 12 + length
+    if (++count > 100_000) return bytes.slice()
+    if (type === 'IEND') {
+      seenIend = true
+      if (length !== 0) {
+        kept.push(pngIendChunk)
+        needsRewrite = true
+      } else {
+        kept.push(bytes.subarray(cursor, chunkEnd))
+      }
+      if (chunkEnd < bytes.length) needsRewrite = true
+      break
+    }
+    if (!seenIhdr) {
+      if (type === 'IHDR') {
+        seenIhdr = true
+        kept.push(bytes.subarray(cursor, chunkEnd))
+      } else if (type[0] === type[0].toLowerCase()) {
+        needsRewrite = true
+      } else {
+        kept.push(bytes.subarray(cursor, chunkEnd))
+      }
+    } else {
+      if (type === 'IDAT') seenIdat = true
+      kept.push(bytes.subarray(cursor, chunkEnd))
+    }
+    cursor = chunkEnd
+  }
+  if (!seenIhdr) return bytes.slice()
+  if (!seenIend) {
+    if (!seenIdat) return bytes.slice()
+    kept.push(pngIendChunk)
+    needsRewrite = true
+  }
+  if (!needsRewrite) return bytes.slice()
+  const total = 8 + kept.reduce((sum, chunk) => sum + chunk.length, 0)
+  const output = new Uint8Array(total)
+  output.set(bytes.subarray(0, 8), 0)
+  let offset = 8
+  for (const chunk of kept) {
+    output.set(chunk, offset)
+    offset += chunk.length
+  }
+  return output
+}
 
 function dimensions(width: number, height: number): void {
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1

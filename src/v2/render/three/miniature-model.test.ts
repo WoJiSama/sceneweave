@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Box3, Mesh, MeshStandardMaterial, SkinnedMesh, Texture, Vector3 } from 'three'
 import { createMiniature, miniatureBaseDecorations, miniatureBasePresets, setPlayerSkinArms } from '@sceneweave/pack-miniatures'
-import { attachTokenKit, editableTokenPose, editToken } from '@sceneweave/core'
+import { attachTokenKit, editableTokenPose, editToken, isCoreTokenBodyPart } from '@sceneweave/core'
 import { changeMiniatureSpine, MiniatureRig, tokenMm } from './miniature-rig.js'
 import { MiniatureModel } from './miniature-model.js'
 
@@ -171,5 +171,35 @@ describe('miniature skeleton and bind surface', () => {
     changeMiniatureSpine(d, added, false)
     expect(d.parts.find(p => p.id === 'chest')!.parent).toBe('waist')
     expect(d.parts.find(p => p.id === added)).toBeUndefined()
+  })
+
+  it('locks core body parts while keeping attached gear editable, and aims block player tip handles naturally', () => {
+    const design = createMiniature('blockPlayer')
+    const byId = (id: string) => design.parts.find(p => p.id === id)!
+    expect(isCoreTokenBodyPart(design, byId('body'))).toBe(true)
+    expect(isCoreTokenBodyPart(design, byId('head'))).toBe(true)
+    expect(isCoreTokenBodyPart(design, byId('right-arm'))).toBe(true)
+    expect(isCoreTokenBodyPart(design, byId('right-grip'))).toBe(true)
+    expect(isCoreTokenBodyPart(design, design.parts.find(p => p.role === 'gear')!)).toBe(false)
+
+    const rig = new MiniatureRig(design.parts)
+    const armPivot = rig.point('right-arm')
+    const armHandle = rig.poseHandlePoint('right-arm', design)
+    const legPivot = rig.point('right-leg')
+    const legHandle = rig.poseHandlePoint('right-leg', design)
+    const headPivot = rig.point('head')
+    const headHandle = rig.poseHandlePoint('head', design)
+    expect(armHandle.y).toBeLessThan(armPivot.y - 400)
+    expect(legHandle.y).toBeLessThan(legPivot.y - 500)
+    expect(headHandle.z).toBeGreaterThan(headPivot.z + 200)
+
+    const forwardArm = rig.aimTurn('right-arm', armPivot.clone().add(new Vector3(0, 0, 500)), design)
+    expect(forwardArm).toEqual([-90, 0, 0])
+    const sideArm = rig.aimTurn('left-arm', rig.point('left-arm').clone().add(new Vector3(500, 0, 0)), design)
+    expect(sideArm).toEqual([0, 0, 90])
+
+    const headBehind = rig.aimTurn('head', headPivot.clone().add(new Vector3(500, 600, -500)), design)
+    expect(Math.abs(headBehind![1])).toBeLessThanOrEqual(75)
+    expect(Math.abs(headBehind![0])).toBeLessThanOrEqual(50)
   })
 })

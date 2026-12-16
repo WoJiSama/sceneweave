@@ -79,59 +79,70 @@ export default function MapTokenPanel({ store, selectedProp, onArm, initialId, o
   const preview = footprint && getTokenFootprintMm({ footprint }, grid)
 
   return <>
-    <section className="sw-panel-section" aria-label="工坊棋子">
-    <h3>工坊棋子</h3>
-    {onWorkshop && <button type="button" className="sw-button" disabled={opening} onClick={() => void workshop()}>去棋子工坊制作</button>}
-    {loading ? <p className="sw-muted" role="status">正在读取个人棋子库…</p> : items.length === 0
-      ? <p className="sw-muted">在棋子工坊中选择「存入个人棋子库」。</p> : <>
-        <label className="sw-field"><span>个人棋子库</span><select value={selectedId} disabled={opening} onChange={event => {
-          setSelectedId(event.currentTarget.value)
-          setSelection(undefined)
-          setError('')
-        }}>
-          <option value="">选择棋子</option>
-          {items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select></label>
-        {selectedId && !row && !error && <p role="status" className="sw-muted">正在读取棋子…</p>}
-        {row && pose && preview && <div className="sw-prop-inspector">
-          {thumb && <img className="sw-prop-thumbnail" src={thumb} alt="新棋子俯视图" />}
-          <p className="sw-muted">模型高 {pose.sizeMm.height / 1000} 米<br />占地 {formatSize(preview.width, preview.depth, grid, 'm')}</p>
-        </div>}
-        {row && row.appearance.poses.length > 1 && <label className="sw-field"><span>落子姿势</span>
-          <select value={poseId} disabled={opening} onChange={event => setPoseId(event.currentTarget.value)}>
-            {row.appearance.poses.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>
-        </label>}
-        <label className="sw-field"><span>新棋子占地</span><select value={placementMode} disabled={opening}
-          onChange={event => setPlacementMode(event.currentTarget.value)}>
-          <option value="cells">1 × 1 格</option>
-          {[2, 3, 4].map(value => <option value={value} key={value}>{value} × {value} 格</option>)}
-          <option value="physical">按实际大小</option>
-        </select></label>
-        <div className="sw-actions">
-          <button type="button" className="sw-button" disabled={!footprint || opening} onClick={() => {
-            if (row && pose && footprint) onArm({ name: row.name, assets: row.assets, appearance: { ...row.appearance, poseId }, footprint })
-          }}>在地图上放置</button>
-          {row && onWorkshop && <button type="button" className="sw-button" disabled={opening} onClick={() => void workshop(row)}>改制副本</button>}
-        </div>
-      </>}
-    {error && <p className="sw-error-banner" role="alert">{error}</p>}
-    </section>
-    {selectedProp && token && occupied && <>
-      {token.appearance && <label className="sw-field"><span>姿势</span><select disabled={locked} value={token.appearance.poseId}
+    {selectedProp && token && occupied && <section className="sw-panel-section" aria-label="本枚棋子">
+      <h3>本枚棋子 · {selectedProp.name}</h3>
+      <div className="sw-token-dimensions">
+        <strong>战术占地 {grid.kind === 'none'
+          ? <span>{formatSize(occupied.width, occupied.depth, grid, 'm')}</span>
+          : <>{formatSize(occupied.width, occupied.depth, grid, 'cell')} · <span>{formatSize(occupied.width, occupied.depth, grid, 'm')}</span></>}</strong>
+        <span>外观范围 {formatSize(selectedProp.sizeMm.width * (selectedProp.scale ?? 1), selectedProp.sizeMm.depth * (selectedProp.scale ?? 1), grid, 'm')}</span>
+      </div>
+      {token.appearance && <label className="sw-field"><span>本枚棋子姿势</span><select disabled={locked} value={token.appearance.poseId}
         onChange={event => store.setMapTokenPose(selectedProp.id, event.currentTarget.value)}>
         {token.appearance.poses.map(pose => <option key={pose.id} value={pose.id}>{pose.name}</option>)}
       </select></label>}
-      <label className="sw-field"><span>棋子占地</span><select disabled={locked} value={token.footprint.mode} onChange={event => {
+      <label className="sw-field"><span>战术占地方式</span><select disabled={locked} value={token.footprint.mode} onChange={event => {
         if (event.currentTarget.value === 'physical') setFootprint(physicalSize(token.appearance, selectedProp.sizeMm))
         else setFootprint({ mode: 'cells', columns: Math.max(1, Math.round(occupied.width / grid.sizeMm)),
           rows: Math.max(1, Math.round(occupied.depth / grid.sizeMm)) })
-      }}><option value="cells">按格数</option><option value="physical">按实际尺寸</option></select></label>
+      }}><option value="cells">按格数</option><option value="physical">用底座或模型尺寸</option></select></label>
       <FootprintDimensions key={selectedProp.id} value={token.footprint} disabled={locked} onCommit={setFootprint} />
-      <p className="sw-muted"><span>{formatSize(occupied.width, occupied.depth, grid, 'm')}</span>
-        {grid.kind !== 'none' && <> · {formatSize(occupied.width, occupied.depth, grid, 'cell')}</>}
-      </p>
-    </>}
+    </section>}
+    <details key={token ? selectedProp?.id : undefined} className="sw-collapsible-section" open={!token}>
+      <summary className="sw-collapsible-summary">下一枚的设置</summary>
+      <section className="sw-collapsible-body" aria-label="工坊棋子">
+        {onWorkshop && <button type="button" className="sw-button" disabled={opening} onClick={() => void workshop()}>去棋子工坊制作</button>}
+        {loading ? <p className="sw-muted" role="status">正在读取个人棋子库…</p> : items.length === 0
+          ? <p className="sw-muted">在棋子工坊中选择「存入个人棋子库」。</p> : <>
+            <label className="sw-field"><span>个人棋子库</span><select value={selectedId} disabled={opening} onChange={event => {
+              setSelectedId(event.currentTarget.value)
+              setSelection(undefined)
+              setError('')
+            }}>
+              <option value="">选择棋子</option>
+              {items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select></label>
+            {selectedId && !row && !error && <p role="status" className="sw-muted">正在读取棋子…</p>}
+            {row && pose && footprint && preview && <div className="sw-prop-inspector">
+              {thumb && <img className="sw-prop-thumbnail" src={thumb} alt="新棋子俯视图" />}
+              <div className="sw-token-dimensions">
+                <strong>战术占地 {formatSize(preview.width, preview.depth, grid, grid.kind === 'none' ? 'm' : 'cell')}</strong>
+                <span>外观范围 {formatSize(pose.sizeMm.width, pose.sizeMm.depth, grid, 'm')}</span>
+                <span>模型总高 {pose.sizeMm.height / 1000} 米</span>
+                {row.appearance.baseFootprintMm && <span>底座尺寸 {row.appearance.baseFootprintMm / 1000} 米</span>}
+              </div>
+            </div>}
+            {row && row.appearance.poses.length > 1 && <label className="sw-field"><span>落子姿势</span>
+              <select value={poseId} disabled={opening} onChange={event => setPoseId(event.currentTarget.value)}>
+                {row.appearance.poses.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select>
+            </label>}
+            <label className="sw-field"><span>下一枚战术占地</span><select value={placementMode} disabled={opening}
+              onChange={event => setPlacementMode(event.currentTarget.value)}>
+              <option value="cells">1 × 1 格</option>
+              {[2, 3, 4].map(value => <option value={value} key={value}>{value} × {value} 格</option>)}
+              <option value="physical">用底座或模型尺寸</option>
+            </select></label>
+            <div className="sw-actions">
+              <button type="button" className="sw-button" disabled={!footprint || opening} onClick={() => {
+                if (row && pose && footprint) onArm({ name: row.name, assets: row.assets, appearance: { ...row.appearance, poseId }, footprint })
+              }}>在地图上放置</button>
+              {row && onWorkshop && <button type="button" className="sw-button" disabled={opening} onClick={() => void workshop(row)}>改制副本</button>}
+            </div>
+          </>}
+        {error && <p className="sw-error-banner" role="alert">{error}</p>}
+      </section>
+    </details>
   </>
 }
 

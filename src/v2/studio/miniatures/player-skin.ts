@@ -1,4 +1,4 @@
-import { inspectImageBytes, TOKEN_SKIN_EDGE } from '@sceneweave/core'
+import { inspectImageBytes, sanitizePngBytes, TOKEN_SKIN_EDGE } from '@sceneweave/core'
 import type { EmbeddedAssetV2, TokenDesign, TokenSkinArms, WorldDocumentV2 } from '@sceneweave/core'
 
 const skinLimitBytes = 256 * 1024
@@ -32,8 +32,8 @@ export async function decodeSkinImage(url: string): Promise<HTMLImageElement> {
 
 export async function readPlayerSkin(blob: Blob, id: string): Promise<EmbeddedAssetV2> {
   if (blob.size > skinLimitBytes) throw new Error('请选择 256 KB 以内的皮肤 PNG。')
-  const bytes = await blob.arrayBuffer()
-  checkSkinBytes(new Uint8Array(bytes))
+  const bytes = sanitizePngBytes(new Uint8Array(await blob.arrayBuffer()))
+  checkSkinBytes(bytes)
   const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' })).catch(() => { throw new Error('无法读取这张皮肤 PNG。') })
   try {
     const canvas = document.createElement('canvas')

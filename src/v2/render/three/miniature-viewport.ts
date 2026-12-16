@@ -2,8 +2,8 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import type { TokenDesign, TokenVector } from '@sceneweave/core'
-import { TOKEN_BASE_THICKNESS_MM } from '@sceneweave/core'
-import { activeTokenPose, tokenMm } from './miniature-rig.js'
+import { isCoreTokenBodyPart, TOKEN_BASE_THICKNESS_MM } from '@sceneweave/core'
+import { activeTokenPose, tokenMm, usesAimPoseDrag } from './miniature-rig.js'
 import { MiniatureModel } from './miniature-model.js'
 import { formMatrix } from './miniature-skin.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -22,7 +22,7 @@ export interface MiniatureCallbacks {
 }
 interface Drag {
   pointer: number; id: string; x: number; y: number; origin: THREE.Vector3; start: THREE.Vector3
-  plane: THREE.Plane; gesture: MiniatureGesture; value?: TokenVector
+  plane: THREE.Plane; gesture: MiniatureGesture; aim?: boolean; value?: TokenVector
 }
 interface FaceDrag {
   pointer: number; id: string; form: number; radius: number; plane: THREE.Plane
@@ -213,10 +213,10 @@ export class MiniatureViewport {
     this.controls.target.copy(center)
     if (showBase || size.y < Math.max(size.x,size.z) * 0.72) {
       const direction = (showBase ? new THREE.Vector3(.68, 1.55, 1.08) : new THREE.Vector3(1.28, .9, .82)).normalize()
-      this.controls.target.copy(this.fitMeshes(this.camera,direction,center,.86,.76))
+      this.controls.target.copy(this.fitMeshes(this.camera,direction,center,.64,.56))
     } else {
       const span = Math.max(size.y, size.x / Math.max(0.35, this.camera.aspect), 400)
-      this.camera.position.copy(center).addScaledVector(new THREE.Vector3(0.25,0.18,1).normalize(),span*2.4)
+      this.camera.position.copy(center).addScaledVector(new THREE.Vector3(0.25,0.18,1).normalize(),span*3.25)
     }
     this.controls.update()
     this.invalidate()
@@ -296,7 +296,7 @@ export class MiniatureViewport {
       this.marker.quaternion.copy(this.camera.quaternion)
       this.renderer.render(this.scene, this.camera)
       for (const [id, handle] of this.handles) {
-        this.projectHandle(handle, this.model!.rig.point(id))
+        this.projectHandle(handle, this.design ? this.model!.rig.poseHandlePoint(id, this.design) : this.model!.rig.point(id))
       }
       for (const [i, handle] of this.faceHandles) {
         this.projectHandle(handle, new THREE.Vector3(1, 0, 0).applyMatrix4(this.faceFrame(i)))
@@ -314,7 +314,10 @@ export class MiniatureViewport {
     if (!rig) return
     this.marker.visible = this.mode !== 'paint' && rig.indices.has(this.selection)
       && (this.mode !== 'base' || !!this.model?.scenery.has(this.selection))
-    if (this.marker.visible) this.marker.position.copy(rig.point(this.selection))
+    if (this.marker.visible) {
+      const target = this.mode === 'pose' && this.design ? rig.poseHandlePoint(this.selection, this.design) : rig.point(this.selection)
+      this.marker.position.copy(target)
+    }
     for (const [id, handle] of this.handles) if (this.mode !== 'pose' || !rig.indices.has(id)) {
       handle.remove(); this.handles.delete(id)
     }
@@ -369,7 +372,9 @@ export class MiniatureViewport {
     this.aim(event)
     if (!this.model) return
     const joint = event.target instanceof HTMLElement ? event.target.closest<HTMLButtonElement>('button[data-joint]')?.dataset.joint : undefined
-    if (joint && this.handles.has(joint)) return { id: joint, point: this.model.rig.point(joint) }
+    if (joint && this.handles.has(joint)) {
+      return { id: joint, point: this.design ? this.model.rig.poseHandlePoint(joint, this.design) : this.model.rig.point(joint) }
+    }
     for (const intersection of this.ray.intersectObject(this.model.object)) {
       const id = this.model.pick(intersection)
       if (id && ((this.mode !== 'base' && this.armed !== 'base') || this.model.scenery.has(id))) return { id, point: intersection.point }
@@ -429,15 +434,17 @@ export class MiniatureViewport {
     if (this.mode === 'pose') {
       while (['detail', 'gear', 'mark'].includes(part.role) && part.parent) part = rig.parts[rig.indices.get(part.parent)!]
     } else if (this.mode === 'paint' || !selected) return
+    else if (this.mode === 'build' && isCoreTokenBodyPart(this.design, part)) return
     const axialHead = this.design.bodyPlan === 'segmented' && part.role === 'head' && rig.parts[rig.indices.get(part.parent ?? '') ?? -1]?.role === 'segment'
     const gesture: MiniatureGesture = this.mode !== 'pose' ? 'move' : (axialHead || ['hand', 'foot'].includes(part.role)) ? 'target' : 'turn'
-    const origin = rig.point(part.id)
+    const aim = gesture === 'turn' && usesAimPoseDrag(part, this.design)
+    const origin = aim ? rig.poseHandlePoint(part.id, this.design) : rig.point(part.id)
     const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(this.camera.getWorldDirection(new THREE.Vector3()), origin)
     const start = this.ray.ray.intersectPlane(plane, new THREE.Vector3())
     if (!start) return
     event.stopImmediatePropagation()
     this.canvas.setPointerCapture(event.pointerId)
-    this.drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, id: part.id, origin, plane, start, gesture }
+    this.drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, id: part.id, origin, plane, start, gesture, aim }
     this.callbacks.select(part.id)
   }
   private move = (event: PointerEvent) => {
@@ -467,17 +474,25 @@ export class MiniatureViewport {
     if (!drag.value && Math.hypot(dx, dy) < 3) return
     event.stopImmediatePropagation()
     const pose = activeTokenPose(this.design)
-    if (drag.gesture === 'turn') {
+    if (drag.gesture === 'turn' && !drag.aim) {
       const turns = pose.turns[drag.id] ?? [0, 0, 0]
-      drag.value = [THREE.MathUtils.clamp(Math.round(turns[0] + dy * 0.48), -180, 180),
-        THREE.MathUtils.clamp(Math.round(turns[1] + dx * 0.48), -180, 180), turns[2]]
+      const role = this.model.rig.parts[this.model.rig.indices.get(drag.id)!]?.role
+      const pitchLimit = role === 'head' ? 50 : 180
+      const yawLimit = role === 'head' ? 75 : 180
+      drag.value = [THREE.MathUtils.clamp(Math.round(turns[0] + dy * 0.48), -pitchLimit, pitchLimit),
+        THREE.MathUtils.clamp(Math.round(turns[1] + dx * 0.48), -yawLimit, yawLimit), turns[2]]
       this.model.pose({ ...pose, turns: { ...pose.turns, [drag.id]: drag.value } })
     } else {
       this.aim(event)
       const point = this.ray.ray.intersectPlane(drag.plane, new THREE.Vector3())
       if (!point) return
       point.sub(drag.start).add(drag.origin).clampScalar(-30000, 30000)
-      if (drag.gesture === 'target') {
+      if (drag.gesture === 'turn' && drag.aim) {
+        const next = this.model.rig.aimTurn(drag.id, point, this.design, pose.turns[drag.id])
+        if (!next) return
+        drag.value = next
+        this.model.pose({ ...pose, turns: { ...pose.turns, [drag.id]: next } })
+      } else if (drag.gesture === 'target') {
         drag.value = tokenMm(point)
         this.model.pose({ ...pose, targets: { ...pose.targets, [drag.id]: drag.value } })
       } else {

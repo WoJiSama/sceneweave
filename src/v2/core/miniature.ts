@@ -144,6 +144,16 @@ export function tokenSceneryIds(parts: readonly TokenPart[]): Set<string> {
   return ids
 }
 
+const coreBodyRoles = new Set<TokenRole>(['body', 'spine', 'neck', 'head', 'upperArm', 'forearm', 'hand', 'thigh', 'shin', 'foot'])
+
+/** Core anatomical skeleton parts that stay attached in sculpt mode instead of being pulled apart. */
+export function isCoreTokenBodyPart(design: TokenDesign, part: TokenPart): boolean {
+  if (coreBodyRoles.has(part.role)) return true
+  if (design.playerSkin && part.role === 'detail' && part.forms.length === 0
+    && (part.id === 'right-grip' || part.id === 'left-grip')) return true
+  return false
+}
+
 export function tokenColor(design: TokenDesign, region: TokenPaint): string {
   return design.palette[region] ?? design.palette.stone
 }

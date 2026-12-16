@@ -1,4 +1,4 @@
-import { ARCHIVE_LIMITS, inspectImageBytes } from '@sceneweave/core'
+import { ARCHIVE_LIMITS, inspectImageBytes, sanitizePngBytes } from '@sceneweave/core'
 import type { EmbeddedAssetV2 } from '@sceneweave/core'
 
 const maxSide = 1024
@@ -7,8 +7,8 @@ const maxEncodedLength = pngPrefix.length + Math.ceil(5 * 1024 * 1024 / 3) * 4
 
 export async function readBaseTexture(file: File): Promise<Omit<EmbeddedAssetV2, 'id'>> {
   if (file.size > ARCHIVE_LIMITS.imageBytes) throw new Error('底座花纹图片需小于 20 MiB。')
-  const bytes = await file.arrayBuffer()
-  const header = inspectImageBytes(new Uint8Array(bytes), false)
+  const bytes = sanitizePngBytes(new Uint8Array(await file.arrayBuffer()))
+  const header = inspectImageBytes(bytes, false)
   const bitmap = await createImageBitmap(new Blob([bytes], { type: header.mimeType })).catch(() => { throw new Error('无法读取底座花纹图片。') })
   try {
     const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height))

@@ -32,8 +32,10 @@ export function TokenBaseDimensions({ design, edit, preview }: BaseControls) {
       {shapes.map(([shape, name]) => <button key={shape} aria-pressed={design.base === shape}
         onClick={() => edit(d => { d.base = shape })}>{name}</button>)}
     </div>
-    <TokenSlider label="占格尺寸" value={design.footprintMm} min={250} max={6000} unit="mm"
+    <TokenSlider label={design.base === 'none' ? '启用底座时的宽度' : design.base === 'round' ? '底座直径' : '底座宽度'}
+      value={design.footprintMm} min={250} max={6000} unit="mm"
       onPreview={value => preview({ footprintMm: Math.round(value) })} onCommit={value => edit(d => { d.footprintMm = Math.round(value) })} />
+    <p className="tk-hint">模型大小由部件和姿势决定。战术占地在地图落子时设置。</p>
   </>
 }
 
@@ -144,7 +146,7 @@ export function TokenBasePanel({ store, design, edit, preview, presets, saved, s
   }
 
   return <section className="tk-base-panel" aria-label="底座编辑">
-    <h2><Circle size={16} />底座与占格</h2>
+    <h2><Circle size={16} />棋子底座</h2>
     <label className="tk-base-field">底座预设<select className="tk-select" value="" disabled={busy}
       onChange={event => choosePreset(event.currentTarget.value)}>
       <option value="">选择预设</option>
