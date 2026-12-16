@@ -126,7 +126,7 @@ const propCategories = Object.fromEntries(PROP_CATALOG.map(item => [item.categor
 const propScales = { '0.8': '0.8×', '1': '1.0×', '1.25': '1.25×' }
 const pathWidths = { '1200': '1.2 m', '1600': '1.6 m', '2400': '2.4 m' }
 const buildTools = { select: '选择/移动', room: '画房间（自动共墙）', wall: '画墙', door: '开门', window: '开窗' }
-const sculptModes: Record<TerrainBrushMode, string> = { raise: '抬升', lower: '凹陷', smooth: '平滑', flatten: '整平' }
+const sculptModes: Record<TerrainBrushMode, string> = { raise: '抬升', lower: '凹陷', smooth: '平滑', flatten: '整平', erode: '侵蚀' }
 const stageModes: Record<StageMode3D, string> = { plinth: '沙盘底座', landscape: '无限远景山丘' }
 const toolHints: Record<Tool2D, string> = {
   select: '点击选择 · 拖动物件移动', room: '拖出房间 · 邻接边自动共墙', wall: '拖动绘制墙段', door: '点击墙面安装门', window: '点击墙面安装窗',

@@ -1893,7 +1893,7 @@ function drawSightlines(ctx: Context, segments: [PointMm, PointMm][], pixel: num
 }
 
 const terrainBrushColors: Record<TerrainBrushMode, string> = {
-  raise: '#dd9735', lower: '#698ebd', smooth: '#77a981', flatten: '#9e7ac4',
+  raise: '#dd9735', lower: '#698ebd', smooth: '#77a981', flatten: '#9e7ac4', erode: '#ff935e',
 }
 
 const naturalBrushColors: Record<NaturalSurfaceStrokeV2['kind'], string> = {

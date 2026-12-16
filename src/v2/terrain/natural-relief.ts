@@ -5,11 +5,18 @@ import { createNaturalGroundPads, createNaturalReliefProtection, type FixedNatur
 import { naturalNoise } from './natural-noise.js'
 import { applyNaturalLock, createNaturalStrokeField } from './natural-strokes.js'
 
-function reliefBounds(view: WorldViewV2) {
-  const { boundsMm, underlay } = view.floor
+export function reliefBounds(view: WorldViewV2) {
+  const { boundsMm, heightfield, underlay } = view.floor
   if (boundsMm.width > 0 && boundsMm.height > 0) return boundsMm
   // Auto-fitted view bounds may include privacy-mask outlines. Base persisted bounds on public geometry.
   let bounds = boundsMm
+  // Legacy maps can have an authored heightfield larger than all remaining objects.
+  if (heightfield) {
+    const { originMm, cols, rows, cellSizeMm } = heightfield
+    bounds = expandedBoundsMm(bounds, [originMm, {
+      x: originMm.x + (cols - 1) * cellSizeMm, y: originMm.y + (rows - 1) * cellSizeMm,
+    }])
+  }
   if (underlay) {
     const { x, y, width, height } = underlay.boundsMm
     bounds = expandedBoundsMm(bounds, [{ x, y }, { x: x + width, y: y + height }])
@@ -22,14 +29,12 @@ function reliefBounds(view: WorldViewV2) {
   return bounds
 }
 
-function reliefGrid(view: WorldViewV2, scaleMm: number): TerrainHeightfieldV2 {
-  const { x, y, width, height } = reliefBounds(view)
-  const old = view.floor.heightfield
+export function reliefGrid({ x, y, width, height }: WorldViewV2['boundsMm'], old?: TerrainHeightfieldV2, scaleMm = 4000): TerrainHeightfieldV2 {
   const left = Math.min(x, old?.originMm.x ?? x), top = Math.min(y, old?.originMm.y ?? y)
   const right = Math.max(x + width, old ? old.originMm.x + (old.cols - 1) * old.cellSizeMm : x)
   const bottom = Math.max(y + height, old ? old.originMm.y + (old.rows - 1) * old.cellSizeMm : y)
   const minimumCellMm = Math.ceil(Math.max(right - left, bottom - top) / 256)
-  if (minimumCellMm > 10000) throw new RangeError('Natural relief cannot cover a map wider or taller than 2560000 mm')
+  if (minimumCellMm > 10000) throw new RangeError('高度场的宽度和深度最多为 2560 米。请缩小地图范围。')
   const cellSizeMm = Math.max(250, minimumCellMm, old?.cellSizeMm ?? Math.min(1000, Math.floor(scaleMm / 4)))
   // Keep the previous grid aligned wherever its vertex budget permits the expanded bounds.
   let originX = left, originY = top
@@ -47,7 +52,7 @@ export function createNaturalRelief(view: WorldViewV2, amplitudeMm: number, scal
   if (view.audience !== 'player') throw new RangeError('Natural relief requires a player-filtered view')
   if (!Number.isSafeInteger(amplitudeMm) || amplitudeMm < 0 || amplitudeMm > 10000 ||
       !Number.isSafeInteger(scaleMm) || scaleMm < 1000 || scaleMm > 1000000000) throw new RangeError('Invalid natural relief amplitude or scale')
-  const grid = reliefGrid(view, scaleMm)
+  const grid = reliefGrid(reliefBounds(view), view.floor.heightfield, scaleMm)
   const { cols, rows, cellSizeMm, originMm } = grid
   const { nature, heightfield } = view.floor
   const previous = heightfield && decodeHeightfieldRle(heightfield)
