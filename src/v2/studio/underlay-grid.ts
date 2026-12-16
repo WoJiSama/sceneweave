@@ -2,6 +2,7 @@ export interface UnderlayGridSuggestion {
   pixelsPerCell: number
   columns: number
   originPx: { x: number; y: number }
+  edgeAlignment: { columns: number | null; rows: number | null }
 }
 
 type Raster = Pick<ImageData, 'width' | 'height' | 'data'>
@@ -16,6 +17,13 @@ const minLines = 4
 const minPitch = 8
 const phaseTolerance = 1.25
 const binsPerPixel = 4
+
+function countEdgeAlignedCells(length: number, offset: number, pitch: number): number | null {
+  const tolerance = Math.min(phaseTolerance, pitch * 0.05)
+  const phase = offset > pitch / 2 ? offset - pitch : offset
+  const cells = Math.round((length - phase) / pitch)
+  return Math.abs(phase) <= tolerance && Math.abs(length - (phase + cells * pitch)) <= tolerance ? cells : null
+}
 
 function findLines(luminance: Uint8Array, length: number, across: number, stride: number, acrossStride: number): Line[] {
   const coverage = new Float32Array(length)
@@ -162,9 +170,14 @@ export function detectSquareGrid({ width, height, data }: Raster): UnderlayGridS
   }
   const columns = width / result.pitch
   const nearest = Math.round(columns)
+  const originPx = { x: phase(result.x), y: phase(result.y) }
   return {
     pixelsPerCell: result.pitch, columns: Math.abs(nearest * result.pitch - width) <= 0.5 ? nearest : columns,
-    originPx: { x: phase(result.x), y: phase(result.y) },
+    originPx,
+    edgeAlignment: {
+      columns: countEdgeAlignedCells(width, originPx.x, result.pitch),
+      rows: countEdgeAlignedCells(height, originPx.y, result.pitch),
+    },
   }
 }
 
@@ -181,7 +194,7 @@ export async function detectGridFromImage(image: HTMLImageElement): Promise<Unde
   if (!suggestion) return null
   const scaleX = image.naturalWidth / canvas.width, scaleY = image.naturalHeight / canvas.height
   return {
-    pixelsPerCell: suggestion.pixelsPerCell * scaleX, columns: suggestion.columns,
+    ...suggestion, pixelsPerCell: suggestion.pixelsPerCell * scaleX,
     originPx: { x: suggestion.originPx.x * scaleX, y: suggestion.originPx.y * scaleY },
   }
 }

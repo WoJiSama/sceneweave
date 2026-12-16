@@ -21,6 +21,22 @@ describe('underlay square-grid suggestions', () => {
     expect(suggestion.columns).toBeCloseTo(280 / 23)
     expect(suggestion.originPx.x).toBeCloseTo(7.5)
     expect(suggestion.originPx.y).toBeCloseTo(13.5)
+    expect(suggestion.edgeAlignment).toEqual({ columns: null, rows: null })
+  })
+
+  it('detects an almost edge-aligned grid even when the fitted phase wraps to the previous cell', () => {
+    const grid = raster(360, 239, (x, y) => x % 30 === 0 || (y + 1) % 30 === 0 ? 40 : 235)
+    expect(detectSquareGrid(grid)).toMatchObject({
+      originPx: { x: 0.5, y: 29.5 },
+      edgeAlignment: { columns: 12, rows: 8 },
+    })
+  })
+
+  it('offers alignment only for axes with a grid line close to both edges', () => {
+    const yOffset = raster(360, 240, (x, y) => x % 30 === 0 || (y - 9) % 30 === 0 ? 40 : 235)
+    expect(detectSquareGrid(yOffset)?.edgeAlignment).toEqual({ columns: 12, rows: null })
+    const xCropped = raster(342, 240, (x, y) => x % 30 === 0 || y % 30 === 0 ? 40 : 235)
+    expect(detectSquareGrid(xCropped)?.edgeAlignment).toEqual({ columns: null, rows: 8 })
   })
 
   it('finds the square grid with a covered row and a covered column', () => {

@@ -30,6 +30,23 @@ describe('starting a map from a reference image', () => {
     })
   })
 
+  it('fills an edge-aligned grid while fitting the original raster and preserving explicit offsets on request', () => {
+    const image = { ...inn, width: 2048, height: 1365 }
+    const aligned = prepareUnderlayMap(image, fallback, grid, 12000, { x: 0, y: 0 }, 8 / 12)
+    expect(aligned).toMatchObject({
+      asset: image.asset,
+      underlay: { boundsMm: { x: 0, y: 0, width: 12000, height: 7998 } },
+      size: { widthMm: 12000, heightMm: 8000, grid },
+    })
+    const measured = prepareUnderlayMap(image, fallback, grid, 12000, { x: 0.1935, y: 0.5534 })
+    expect(measured).toMatchObject({
+      underlay: { boundsMm: { x: 0, y: 0, width: 12000, height: 7998 } },
+      size: { widthMm: 12000, heightMm: 7998, grid: { originMm: { x: 1, y: 3 } } },
+    })
+    const taller = prepareUnderlayMap({ ...image, height: 1366 }, fallback, grid, 12000, { x: 0, y: 0 }, 8 / 12)
+    expect(taller?.underlay.boundsMm).toEqual({ x: 0, y: 0, width: 11994, height: 8000 })
+  })
+
   it('rejects unusable millimetres and dimensions that overflow after scaling', () => {
     const wide = { ...inn, width: 3000, height: 1 }
     const tall = { ...inn, width: 1, height: 3000 }

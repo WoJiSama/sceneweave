@@ -63,7 +63,7 @@ export async function readUnderlay(file: File, bounds: BoundsMm): Promise<{
 
 export function prepareUnderlayMap(
   { asset, width, height }: UnderlayImage, defaultBounds: BoundsMm, grid: TacticalGridV2, knownWidthMm?: number,
-  originPx?: { x: number; y: number },
+  originPx?: { x: number; y: number }, alignedAspectRatio?: number,
 ): UnderlayMapDraft | null {
   if (knownWidthMm === undefined) {
     return {
@@ -72,16 +72,19 @@ export function prepareUnderlayMap(
       size: { widthMm: defaultBounds.width, heightMm: defaultBounds.height, grid },
     }
   }
-  const depthMm = Math.round(knownWidthMm * (height / width))
+  const depthMm = Math.round(knownWidthMm * (alignedAspectRatio ?? height / width))
   if (!Number.isSafeInteger(knownWidthMm) || knownWidthMm <= 0 || !Number.isSafeInteger(depthMm) || depthMm <= 0) return null
+  const boundsMm = { x: 0, y: 0, width: knownWidthMm, height: depthMm }
+  // Fit the original aspect ratio within an edge-aligned map, anchoring the image at the grid corner.
+  const imageBounds = alignedAspectRatio === undefined ? boundsMm : { ...fitUnderlayBounds(boundsMm, width, height), x: 0, y: 0 }
   if (originPx) {
     const { x, y } = originPx
     if (!(x >= 0 && x < width && y >= 0 && y < height)) return null
-    grid = { ...grid, originMm: { x: Math.round(knownWidthMm * x / width), y: Math.round(depthMm * y / height) } }
+    grid = { ...grid, originMm: { x: Math.round(imageBounds.width * x / width), y: Math.round(imageBounds.height * y / height) } }
   }
   return {
     asset,
-    underlay: floorUnderlay(asset.id, { x: 0, y: 0, width: knownWidthMm, height: depthMm }),
+    underlay: floorUnderlay(asset.id, imageBounds),
     size: { widthMm: knownWidthMm, heightMm: depthMm, grid },
   }
 }

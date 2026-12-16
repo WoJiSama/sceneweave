@@ -69,7 +69,7 @@ export function MapPreview({ label, view, fit = view.boundsMm, gridVisible = tru
     const { widthPx, heightPx } = viewport
     if (el.width !== Math.round(widthPx * scale)) el.width = Math.round(widthPx * scale)
     if (el.height !== Math.round(heightPx * scale)) el.height = Math.round(heightPx * scale)
-    ctx.setTransform(scale, 0, 0, scale, 0, 0)
+    ctx.setTransform(el.width / widthPx, 0, 0, el.height / heightPx, 0, 0)
     renderWorldView2D(ctx, view, viewport, { showGrid: gridVisible, overlayDrawers: overlay ? [overlay] : undefined }, textures)
     ctx.lineWidth = 2
     ctx.strokeStyle = '#ffdd87'
