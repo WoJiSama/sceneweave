@@ -78,6 +78,14 @@ function exportBody(html: string) {
 const gm = () => filterWorldForAudience(mapDocument(), 'gm')
 
 describe('WorldKit publisher', () => {
+  it('starts at the closest clock period including the interval across midnight', () => {
+    const view = gm()
+    view.environment.visuals3D = { light: { minute: 245 } }
+    const pack = evaluateModule(compileWorldKitZoneBundle(view).zonePackJs)
+    expect(pack.atmosphere.timeOfDay).toBe('dawn')
+    expect(view.environment.timeOfDay).toBe('night')
+  })
+
   it('executes the standalone ESM factory and the isolated Echois export block within both HTML budgets', () => {
     const compiled = compileWorldKitZoneBundle(gm())
     expect(compiled.lintReport).toEqual({ echoisPackHtmlBytes: new TextEncoder().encode(compiled.echoisPackHtml).length,

@@ -1,5 +1,5 @@
 import { getTacticalGrid, getTokenFootprintMm, resolveFluidSettings } from '@sceneweave/core'
-import { getFluidSurfaceElevationMm } from '@sceneweave/terrain'
+import { getFluidSurfaceElevationMm, mapClock, mapLight } from '@sceneweave/terrain'
 import type {
   Audience, BuildingV2, EmbeddedAssetV2, EnvironmentV2, ExporterPlugin, FloorV2, LightV2, OpeningV2, PathV2,
   PointMm, PropGlowV2, PropV2, RoofSpecV2, RoomV2, TacticalGridV2, TerrainAreaV2, WallV2, WorldViewV2,
@@ -75,10 +75,6 @@ function sceneFluid(view: WorldViewV2, area: TerrainAreaV2) {
   }
 }
 
-function sceneGlow({ color, intensity, radiusMm, flicker }: PropGlowV2): SceneGlow {
-  return { color, intensity, radius: radiusMm / 1000, flicker }
-}
-
 function wallOpening(wall: WallV2, opening: OpeningV2, length: number): SceneOpening {
   const fraction = opening.centerOffsetMm / length
   return {
@@ -105,7 +101,14 @@ export function buildScene3DBundle(view: WorldViewV2): Scene3DBundleV1 {
     return { width: width / 1000, depth: depth / 1000,
       ...(footprint.mode === 'cells' && { columns: footprint.columns, rows: footprint.rows }) }
   }
-  const { timeOfDay, weather, artStyle2D, sunAzimuthDeg, sunElevationDeg } = view.environment
+  const { weather, artStyle2D } = view.environment
+  const { light, period: timeOfDay } = mapClock(view.environment)
+  const { azimuthDeg: sunAzimuthDeg, elevationDeg } = mapLight(view.environment, light)
+  const sunElevationDeg = light.minute < 0 && !light.elevation ? view.environment.sunElevationDeg
+    : elevationDeg
+  function sceneGlow({ color, intensity, radiusMm, flicker }: PropGlowV2): SceneGlow {
+    return { color, intensity: intensity * (light.lamps / 100), radius: radiusMm / 1000, flicker }
+  }
   function sceneRoof(roof: RoofSpecV2): Scene3DBundleV1['buildings'][number]['roof'] {
     const { style, material, overhangMm, pitchDeg, ridgeAxis, hasChimney, chimneyPositionMm } = roof
     return {

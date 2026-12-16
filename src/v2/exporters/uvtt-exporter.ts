@@ -1,4 +1,5 @@
 import { getTacticalGrid, transformPropSightlinesToWorldMm } from '@sceneweave/core'
+import { mapClock } from '@sceneweave/terrain'
 import type { BoundsMm, ExporterPlugin, PointMm, PropGlowV2, TimeOfDay, WorldViewV2 } from '@sceneweave/core'
 
 interface GridPoint {
@@ -108,8 +109,13 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
     for (const [a, b] of transformPropSightlinesToWorldMm(prop)) objectSightlines.push([toGrid(a), toGrid(b)])
   }
 
+  const { from, to, t, light } = mapClock(view.environment)
+  const ambient = [1, 3, 5].map(i => {
+    const channel = (period: TimeOfDay) => parseInt(ambientColors[period].slice(i, i + 2), 16)
+    return Math.round(channel(from) * (1 - t) + channel(to) * t).toString(16).padStart(2, '0')
+  }).join('')
   const lightAt = (positionMm: PointMm, glow: PropGlowV2): UvttLight => ({
-    position: toGrid(positionMm), range: glow.radiusMm / gridSizeMm, intensity: glow.intensity,
+    position: toGrid(positionMm), range: glow.radiusMm / gridSizeMm, intensity: glow.intensity * (light.lamps / 100),
     color: formatColor(glow.color, colorFormat), shadows: true,
   })
   return {
@@ -118,7 +124,7 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
     line_of_sight: lineOfSight,
     objects_line_of_sight: objectSightlines,
     portals,
-    environment: { baked_lighting: true, ambient_light: formatColor(ambientColors[view.environment.timeOfDay], colorFormat) },
+    environment: { baked_lighting: true, ambient_light: formatColor(ambient, colorFormat) },
     lights: [
       ...view.lights.map(light => lightAt(light.positionMm, light)),
       ...view.props.flatMap(prop => prop.glow ? [lightAt(prop.positionMm, prop.glow)] : []),

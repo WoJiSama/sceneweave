@@ -232,6 +232,27 @@ describe('v2 project storage', () => {
 })
 
 describe('v2 audience-filtered exporters', () => {
+  it('publishes the visible time and lamp adjustments without rewriting the original environment', () => {
+    const doc = sampleWorld()
+    const light = { minute: 1320, lamps: 50, azimuth: 13, elevation: -5, enabled: true }
+    doc.environment.visuals3D = { light }
+    const player = () => filterWorldForAudience(doc, 'player')
+    const scene = buildScene3DBundle(player())
+    expect(scene.environment).toMatchObject({ timeOfDay: 'night', sunAzimuthDeg: 148 })
+    expect(scene.environment.sunElevationDeg).toBeCloseTo(37)
+    expect(scene.lights.map(l => l.intensity)).toEqual([0.25])
+    expect(scene.props[0].glow?.intensity).toBe(0.4)
+    expect(buildEchoisBlueprint(player()).blueprint.environment.timeOfDay).toBe('night')
+    expect(buildUvttDocument(player()).environment.ambient_light).toBe('ff46547e')
+    expect(buildUvttDocument(player()).lights.map(l => l.intensity)).toEqual([0.25, 0.4])
+    light.minute = 1200
+    expect(buildUvttDocument(player(), { colorFormat: 'rgba' }).environment.ambient_light).toBe('736f99ff')
+    light.enabled = false
+    expect(buildScene3DBundle(player()).environment).toEqual(sampleWorld().environment)
+    expect(buildUvttDocument(player()).environment.ambient_light).toBe('ffa089b4')
+    expect(doc.environment.timeOfDay).toBe('dusk')
+  })
+
   it('delivers real grid and footprint sizes in metres without alternate poses or library metadata', () => {
     const doc = sampleWorld()
     doc.grid = { kind: 'square', unit: 'ft', sizeMm: 1524, originMm: { x: -762, y: 305 } }
@@ -530,19 +551,36 @@ describe('v2 exporter plugins', () => {
     water.geometry.setAttribute('color', new Float32BufferAttribute(new Float32Array(3 * count).fill(0.4), 3))
     water.geometry.setAttribute('fluidControl', new Float32BufferAttribute(new Float32Array(4 * count), 4))
     water.geometry.setAttribute('fluidFlow', new Float32BufferAttribute(new Float32Array(4 * count), 4))
+    const extension = water.clone()
+    extension.name = 'distant-stream'
+    extension.geometry = water.geometry.clone()
+    extension.geometry.setAttribute('fluidOutdoor', new Float32BufferAttribute(new Float32Array(count), 1))
+    const shoulder = new Mesh(geometry.clone(), material)
+    shoulder.name = 'road-soft-edges'
+    shoulder.geometry.setAttribute('naturalShoulder', new Float32BufferAttribute(new Float32Array(count), 1))
+    shoulder.geometry.setAttribute('naturalRoadEdge', new Float32BufferAttribute(new Float32Array(3 * count), 3))
     const rock = new Mesh(geometry, material)
     rock.name = 'river-stone'
     rock.visible = false
     rock.userData.fluidDecoration = true
-    group.add(water, rock)
+    group.add(water, extension, shoulder, rock)
     const exported = await exportThreeGroupToGlb(group)
     const text = new TextDecoder().decode(exported.subarray(20, 20 + new DataView(exported.buffer).getUint32(12, true)))
     expect(text).toContain('river-stone')
     expect(text).toContain('COLOR_0')
-    expect(text).not.toMatch(/fluidControl|fluidFlow|gm-only-id|fluidDecoration/i)
+    expect(text).not.toMatch(/fluidControl|fluidFlow|fluidOutdoor|gm-only-id|fluidDecoration|naturalRoadEdge|naturalShoulder/i)
     const model = JSON.parse(text)
-    const surface = model.nodes.find((node: { name: string }) => node.name === 'water-surface')
-    expect(model.meshes[surface.mesh].primitives[0].attributes).not.toHaveProperty('TEXCOORD_0')
+    function attributes(name: string) {
+      const node = model.nodes.find((node: { name: string }) => node.name === name)
+      return model.meshes[node.mesh].primitives[0].attributes
+    }
+    for (const name of ['water-surface', 'distant-stream']) {
+      expect(attributes(name)).toHaveProperty('COLOR_0')
+      expect(attributes(name)).not.toHaveProperty('TEXCOORD_0')
+    }
+    expect(attributes('road-soft-edges')).toHaveProperty('TEXCOORD_0')
+    expect(shoulder.geometry.hasAttribute('naturalShoulder')).toBe(true)
+    expect(extension.geometry.hasAttribute('fluidOutdoor')).toBe(true)
     expect(water.geometry.hasAttribute('fluidFlow')).toBe(true)
     expect(water.geometry.hasAttribute('uv')).toBe(true)
     expect(rock.visible).toBe(false)

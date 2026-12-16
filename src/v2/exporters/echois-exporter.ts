@@ -1,5 +1,5 @@
 import type { ExporterPlugin, PointMm, PropCategory, StageMode3D, TimeOfDay, WeatherKind, WorldViewV2 } from '@sceneweave/core'
-import { hasNonZeroHeightfield } from '@sceneweave/terrain'
+import { hasNonZeroHeightfield, mapClock } from '@sceneweave/terrain'
 
 type StructureType = 'building' | 'room'
 
@@ -79,7 +79,7 @@ export function buildEchoisBlueprint(view: WorldViewV2): EchoisBlueprintExport {
   const blueprint: EchoisBlueprintV2 = {
     schemaVersion: 2,
     name: view.name,
-    environment: { timeOfDay: view.environment.timeOfDay, weather: view.environment.weather },
+    environment: { timeOfDay: mapClock(view.environment).period, weather: view.environment.weather },
     customProps: view.props.map(prop => place(prop.category, prop.positionMm, prop.rotationDeg % 360, prop.scale ?? 1)),
     structures,
   }

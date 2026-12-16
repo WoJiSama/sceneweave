@@ -1,7 +1,7 @@
 import {
   assertSafeJsonKeys, measurePathDeckMm, type MaterialCategory, type PointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { compileColliders, createTerrainProvider, hasNonZeroHeightfield, roadEndFootprintsMm, terrainAreaOrder, type TerrainProviderV2 } from '@sceneweave/terrain'
+import { compileColliders, createTerrainProvider, hasNonZeroHeightfield, mapClock, roadEndFootprintsMm, terrainAreaOrder, type TerrainProviderV2 } from '@sceneweave/terrain'
 import { z } from 'zod'
 
 export const WORLDKIT_CORE_REF = { sbid: '1b8603ff3dd057958260634d436a4861', ver: '9' } as const
@@ -614,7 +614,7 @@ export function compileWorldKitZoneBundle(view: WorldViewV2): WorldKitZoneCompil
     .map(p => ({ id: p.id, label: p.label, ...center(p.xMm, p.yMm), radiusM: p.radiusMm / 1000, targetZoneId: p.targetZoneId })) ?? []
   const triggers = gameplay?.triggers.filter(t => view.audience === 'gm' || !t.gmOnly)
     .map(t => ({ id: t.id, label: t.label, ...center(t.xMm, t.yMm), radiusM: t.radiusMm / 1000, message: t.message, once: t.once ?? true })) ?? []
-  const atmosphere = { timeOfDay: view.environment.timeOfDay, weather: view.environment.weather, season: plus?.season ?? 'spring',
+  const atmosphere = { timeOfDay: mapClock(view.environment).period, weather: view.environment.weather, season: plus?.season ?? 'spring',
     skyEffect: plus?.skyEffect ?? 'auto', weatherConfig: plus?.weatherConfig, stageMode: view.environment.stageMode ?? 'plinth' }
   const raisedFloor = hasNonZeroHeightfield(view.floor.heightfield)
   const clipFiles = new Map<string, string>()

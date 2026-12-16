@@ -16,17 +16,27 @@ export async function exportThreeGroupToGlb(root: Object3D): Promise<Uint8Array>
   // Clone the hierarchy with remapped skeletons while sharing its mesh resources.
   const exportRoot = root.visible && !isRenderHelper(root) ? clone(root) : new Scene()
   const helpers: Object3D[] = []
-  const staticWater = new Set<BufferGeometry>()
+  const staticGeometry = new Set<BufferGeometry>()
   exportRoot.traverse(node => {
     if (isRenderHelper(node)) helpers.push(node)
     if (node.userData.fluidDecoration) node.visible = true
-    if (node instanceof Mesh && node.name === 'water-surface' && node.geometry.hasAttribute('fluidControl')) {
-      // The baked colours and PBR material travel with the model. UV flow and wake fields only serve the viewport.
-      node.geometry = node.geometry.clone()
-      staticWater.add(node.geometry)
-      // The live surface's UVs encode longitudinal and lateral flow, not a material texture.
-      if (!node.material.map) node.geometry.deleteAttribute('uv')
-      for (const key of Object.keys(node.geometry.attributes)) if (key.startsWith('fluid')) node.geometry.deleteAttribute(key)
+    if (node instanceof Mesh) {
+      // Playable water and distant extensions use the same flow attributes.
+      // Keep baked colours, terrain UVs and PBR materials on the static mesh.
+      const water = node.geometry.hasAttribute('fluidControl')
+      if (water || node.geometry.hasAttribute('naturalShoulder') || node.geometry.hasAttribute('naturalRoadEdge')) {
+        const geometry = node.geometry.clone()
+        node.geometry = geometry
+        staticGeometry.add(geometry)
+        geometry.deleteAttribute('naturalShoulder')
+        geometry.deleteAttribute('naturalRoadEdge')
+        if (water) {
+          // Untextured water uses UVs only for the flow direction and distance.
+          const materials = Array.isArray(node.material) ? node.material : [node.material]
+          if (!materials.some(material => material.map)) geometry.deleteAttribute('uv')
+          for (const key of Object.keys(geometry.attributes)) if (key.startsWith('fluid')) geometry.deleteAttribute(key)
+        }
+      }
     }
     node.userData = {}
   })
@@ -37,7 +47,7 @@ export async function exportThreeGroupToGlb(root: Object3D): Promise<Uint8Array>
     if (!(result instanceof ArrayBuffer)) throw new Error('GLTFExporter did not return a binary GLB')
     return new Uint8Array(result)
   } finally {
-    for (const geometry of staticWater) geometry.dispose()
+    for (const geometry of staticGeometry) geometry.dispose()
   }
 }
 
