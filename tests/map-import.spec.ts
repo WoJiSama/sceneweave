@@ -2,7 +2,13 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { createBlankMap } from './home-actions'
+import { createBlankMap, openBlueprint } from './home-actions'
+
+async function openImportPanel(page: Page) {
+  await expect(page.getByLabel('编辑战术地图')).toHaveAttribute('data-tool', 'select')
+  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
+  await page.getByText('导入本地物件与个人素材库', { exact: true }).click()
+}
 
 async function importFile(page: Page, label: string, name: string, mimeType: string, buffer: Buffer) {
   const [chooser] = await Promise.all([
@@ -13,12 +19,22 @@ async function importFile(page: Page, label: string, name: string, mimeType: str
 }
 
 async function readBlueprint(page: Page): Promise<WorldDocumentV2> {
-  await page.getByRole('button', { name: '蓝图', exact: true }).click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const doc = JSON.parse(await dialog.getByLabel('格式化工程蓝图').innerText())
   await dialog.getByRole('button', { name: '关闭' }).click()
   return doc
+}
+
+async function downloadProjectFiles(page: Page) {
+  await page.getByRole('button', { name: '导出', exact: true }).click()
+  const exporter = page.getByRole('dialog', { name: '导出场景' })
+  await exporter.getByRole('radio', { name: /主持人视角/ }).check()
+  const [download] = await Promise.all([
+    page.waitForEvent('download'), exporter.getByRole('button', { name: /完整可编辑工程包/ }).click(),
+  ])
+  return unzipSync(await readFile(await download.path()))
 }
 
 test('imports a sized OBJ as a static token, keeps JPEG aspect ratio and reuses both from the library', async ({ page }) => {
@@ -27,16 +43,17 @@ test('imports a sized OBJ as a static token, keeps JPEG aspect ratio and reuses 
   page.on('pageerror', error => errors.push(error.message))
   await page.goto('./')
   await createBlankMap(page)
-  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
+  await openImportPanel(page)
   const triangle = Buffer.from(['o Roof', 'v 0 0 0 1 0 0', 'v 0 1 1 0 1 0', 'v 2 0 0 0 0 1', 'f 1 2 3'].join('\n'))
   const dialog = await importFile(page, '导入 GLB / glTF / OBJ / ZIP', '石像.obj', 'model/obj', triangle)
   await expect(dialog).toContainText('顶点色')
   await dialog.getByLabel('作为').selectOption('token')
   await dialog.getByLabel('模型最长边').fill('2.4')
   await dialog.getByRole('button', { name: '确认导入' }).click()
+  await expect(page.getByRole('combobox', { name: '战术占地方式', exact: true })).toHaveValue('cells')
+  await openImportPanel(page)
   const modelRow = page.locator('.sw-personal-library li').filter({ hasText: '石像' })
   await expect(modelRow).toBeVisible({ timeout: 25000 })
-  await expect(page.getByRole('combobox', { name: '棋子占地', exact: true })).toHaveValue('cells')
   const doc = await readBlueprint(page)
   expect(doc.props).toHaveLength(1)
   const [token] = doc.props
@@ -56,16 +73,16 @@ test('imports a sized OBJ as a static token, keeps JPEG aspect ratio and reuses 
     image.getContext('2d')!.fillRect(0, 0, 24, 10)
     return image.toDataURL('image/jpeg').split(',')[1]
   })
+  await openImportPanel(page)
   await importFile(page, '导入 PNG / WebP / JPG', '路牌.jpg', 'image/jpeg', Buffer.from(jpeg, 'base64'))
   await dialog.getByLabel('图片长边').fill('1.2')
   await dialog.getByRole('button', { name: '确认导入' }).click()
+  await openImportPanel(page)
   await expect(page.locator('.sw-personal-library li').filter({ hasText: '路牌' })).toBeVisible()
   const image = (await readBlueprint(page)).props[1]
   expect(image).toMatchObject({ name: '路牌', volumeKind: 'flat', sizeMm: { width: 1200, depth: 500 } })
   expect(image.token).toBeUndefined()
-  await page.getByRole('button', { name: '导出', exact: true }).click()
-  const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: /完整可编辑工程包/ }).click()])
-  const files = unzipSync(await readFile(await download.path()))
+  const files = await downloadProjectFiles(page)
   const world = JSON.parse(strFromU8(files['world.json']))
   expect(world.props[0].token).toEqual(token.token)
   expect(strFromU8(files[world.assets[world.props[0].modelAssetId].archiveEntry].slice(0, 4))).toBe('glTF')
@@ -83,7 +100,7 @@ test('imports a local glTF ZIP with a WebP texture, preserves size and reuses th
   })
   await page.goto('./')
   await createBlankMap(page)
-  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
+  await openImportPanel(page)
   const encoded = await page.evaluate(() => {
     const canvas = document.createElement('canvas')
     canvas.width = 4
@@ -124,6 +141,7 @@ test('imports a local glTF ZIP with a WebP texture, preserves size and reuses th
   await dialog.getByLabel('模型最长边').fill('4.5')
   await expect(dialog).toContainText('长边约 4.5 格')
   await dialog.getByRole('button', { name: '确认导入' }).click()
+  await openImportPanel(page)
   const item = page.locator('.sw-personal-library li').filter({ hasText: '苔石' })
   await expect(item).toBeVisible({ timeout: 25000 })
   const imported = await readBlueprint(page)
@@ -133,9 +151,7 @@ test('imports a local glTF ZIP with a WebP texture, preserves size and reuses th
   const reused = await readBlueprint(page)
   expect(reused.props.map(prop => prop.sizeMm)).toEqual([imported.props[0].sizeMm, imported.props[0].sizeMm])
 
-  await page.getByRole('button', { name: '导出', exact: true }).click()
-  const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: /完整可编辑工程包/ }).click()])
-  const files = unzipSync(await readFile(await download.path()))
+  const files = await downloadProjectFiles(page)
   const world = JSON.parse(strFromU8(files['world.json']))
   const saved = Buffer.from(files[world.assets[world.props[0].modelAssetId].archiveEntry])
   expect(saved.toString('ascii', 0, 4)).toBe('glTF')
@@ -155,7 +171,7 @@ test('keeps the diffuse texture from an OBJ ZIP with a single MTL', async ({ pag
   test.setTimeout(90_000)
   await page.goto('./')
   await createBlankMap(page)
-  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
+  await openImportPanel(page)
   const png = await page.evaluate(() => {
     const canvas = document.createElement('canvas')
     canvas.width = canvas.height = 2
@@ -174,11 +190,10 @@ test('keeps the diffuse texture from an OBJ ZIP with a single MTL', async ({ pag
   const dialog = await importFile(page, '导入 GLB / glTF / OBJ / ZIP', '石墙.zip', 'application/zip', bytes)
   await expect(dialog).toContainText('单个 MTL')
   await dialog.getByRole('button', { name: '确认导入' }).click()
+  await openImportPanel(page)
   await expect(page.locator('.sw-personal-library li').filter({ hasText: '石墙' })).toBeVisible({ timeout: 25000 })
 
-  await page.getByRole('button', { name: '导出', exact: true }).click()
-  const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: /完整可编辑工程包/ }).click()])
-  const files = unzipSync(await readFile(await download.path()))
+  const files = await downloadProjectFiles(page)
   const world = JSON.parse(strFromU8(files['world.json']))
   const bytesGlb = Buffer.from(files[world.assets[world.props[0].modelAssetId].archiveEntry])
   const jsonLength = bytesGlb.readUInt32LE(12)

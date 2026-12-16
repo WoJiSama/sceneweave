@@ -62,8 +62,8 @@ test('decodes only relevant textures when navigating and exporting a region of a
   await button('定位').click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   const panel = page.getByRole('complementary', { name: '编辑面板' })
-  await panel.getByRole('button', { name: '氛围', exact: true }).click()
-  await button('原画').click()
+  await panel.getByRole('navigation', { name: '编辑类别' }).getByRole('button', { name: '场景', exact: true }).click()
+  await panel.getByRole('group', { name: '画风' }).getByRole('button', { name: '原画', exact: true }).click()
   await expect.poll(readRequests).toEqual(['guide', 'secret', 'west'])
   await button('适应画布').click()
   await expect.poll(readRequests).toEqual(['east', 'guide', 'secret', 'west'])
@@ -79,12 +79,12 @@ test('decodes only relevant textures when navigating and exporting a region of a
   const region = exporter.getByRole('combobox', { name: '已存区域' })
   await region.selectOption({ label: '西城' })
   await exporter.getByRole('checkbox', { name: '透明背景' }).check()
-  const savePng = async () => {
-    const [download] = await Promise.all([page.waitForEvent('download'), exporter.getByRole('button', { name: '2D 地图 PNG' }).click()])
+  const savePng = async (name: string) => {
+    const [download] = await Promise.all([page.waitForEvent('download'), exporter.getByRole('button', { name }).click()])
     return readFile(await download.path())
   }
   await clearRequests()
-  const crop = await savePng()
+  const crop = await savePng('下载主持人图（含秘密） PNG')
   expect(await readRequests()).toEqual(['secret', 'west'])
   const pixels = await page.evaluate(async data => {
     const image = new Image()
@@ -104,7 +104,7 @@ test('decodes only relevant textures when navigating and exporting a region of a
   expect(pixels.cornerAlpha).toBe(0)
   await exporter.getByRole('radio', { name: /玩家视角/ }).check()
   await clearRequests()
-  const full = await savePng()
+  const full = await savePng('下载玩家图 PNG')
   expect(full.readUInt32BE(16)).toBeGreaterThan(crop.readUInt32BE(16) / 2)
   expect(await readRequests()).toEqual(['east', 'west'])
 })

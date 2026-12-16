@@ -3,10 +3,10 @@ import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, unzipSync } from 'fflate'
 import type { TokenDesign } from '../src/v2/core/miniature.js'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { createBlankMap, openCrawler } from './home-actions'
+import { createBlankMap, openBlueprint, openCrawler } from './home-actions'
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
-  await page.getByRole('button', { name: '蓝图', exact: true }).click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const world = JSON.parse(await dialog.getByLabel('格式化工程蓝图').innerText()) as WorldDocumentV2
@@ -25,9 +25,12 @@ function glbJson(bytes: Buffer): {
 }
 
 async function workshopDesign(page: Page): Promise<TokenDesign> {
+  const menu = page.getByText('导出', { exact: true })
+  await menu.click()
   const [download] = await Promise.all([
     page.waitForEvent('download'), page.getByRole('button', { name: '备份工程' }).click(),
   ])
+  await menu.click()
   const archive = unzipSync(await readFile(await download.path()))
   return JSON.parse(strFromU8(archive['world.json'])).extensions['token-workshop']
 }
@@ -38,7 +41,7 @@ test('places two library miniatures with independent poses, footprint rules, and
   await page.goto('./')
   await openCrawler(page)
   const sourceDesign = await workshopDesign(page)
-  await page.getByText('棋子库与模型', { exact: true }).click()
+  await page.getByText('棋子库', { exact: true }).click()
   const save = page.getByRole('button', { name: '存入个人棋子库' })
   await expect(save).toBeEnabled()
   await save.click()
@@ -59,6 +62,9 @@ test('places two library miniatures with independent poses, footprint rules, and
   const armed = page.getByRole('button', { name: '结束落子 · 岩甲兽' })
   await arm.click()
   await expect(armed).toBeVisible()
+  const placement = page.getByLabel('2D 战术编辑').getByRole('status')
+  await expect(placement).toContainText('战术占地 1 × 1 格')
+  await expect(placement).toContainText('外观范围')
 
   const box = await canvas.boundingBox()
   if (!box) throw new Error('Missing map canvas')
@@ -79,13 +85,19 @@ test('places two library miniatures with independent poses, footprint rules, and
   await page.mouse.move(left.x, left.y)
   await expect(canvas).toHaveAttribute('data-token-preview', 'loaded')
   await page.mouse.click(left.x, left.y)
-  await page.getByLabel('新棋子占地').selectOption('physical')
+  const selected = page.getByRole('region', { name: '本枚棋子' })
+  const nextSettings = page.getByText('下一枚的设置', { exact: true })
+  await expect(selected).toContainText('战术占地 1 × 1 格')
+  await expect(page.getByLabel('下一枚战术占地')).toBeHidden()
+  await nextSettings.click()
+  await page.getByLabel('下一枚战术占地').selectOption('physical')
+  await expect(selected).toContainText('战术占地 1 × 1 格')
   await arm.click()
   await expect(arm).toBeEnabled()
   await canvas.focus()
   await page.keyboard.press('r')
   await page.mouse.click(right.x, right.y)
-  const pose = page.getByRole('combobox', { name: '姿势', exact: true })
+  const pose = selected.getByRole('combobox', { name: '本枚棋子姿势', exact: true })
   await pose.selectOption({ label: '昂首警戒' })
   await armed.click()
   const original = await blueprint(page)
@@ -106,6 +118,13 @@ test('places two library miniatures with independent poses, footprint rules, and
   await expect(page.getByText('1.69 × 1.69 米', { exact: true })).toBeVisible()
   await page.mouse.click(left.x, left.y)
   await expect(page.getByText('1.524 × 1.524 米', { exact: true })).toBeVisible()
+  const width = selected.getByRole('spinbutton', { name: '占地宽度（格）' })
+  await width.fill('2')
+  await width.press('Enter')
+  const edited = await blueprint(page)
+  expect(edited.props[0].token?.footprint).toEqual({ mode: 'cells', columns: 2, rows: 1 })
+  expect(edited.props[1]).toEqual(two)
+  await page.getByRole('button', { name: '撤销', exact: true }).click()
 
   await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '联动分屏' }).click()
   await expect(page.getByRole('region', { name: 'Three.js 3D 实时同步' }).locator('canvas')).toBeVisible()
@@ -137,7 +156,7 @@ test('places two library miniatures with independent poses, footprint rules, and
   await openCrawler(page)
   await page.getByRole('combobox', { name: '新建棋子' }).selectOption('blank')
   await expect(page.getByRole('textbox', { name: '棋子名称' })).toHaveValue('人形胚子')
-  await page.getByText('棋子库与模型', { exact: true }).click()
+  await page.getByText('棋子库', { exact: true }).click()
   await page.getByRole('combobox', { name: '打开个人棋子' }).selectOption({ label: '岩甲兽' })
   await expect(page.getByRole('textbox', { name: '棋子名称' })).toHaveValue('岩甲兽')
   expect(await workshopDesign(page)).toEqual(sourceDesign)
@@ -157,7 +176,7 @@ test('returns from the workshop to the original floor and keeps placement separa
   await expect(button('2F')).toHaveAttribute('aria-pressed', 'true')
   expect(await blueprint(page)).toEqual(before)
   await expect(page.getByAltText('新棋子俯视图')).toBeVisible()
-  await page.getByLabel('新棋子占地').selectOption('3')
+  await page.getByLabel('下一枚战术占地').selectOption('3')
   await page.getByLabel('落子姿势').selectOption({ label: '昂首警戒' })
   await button('在地图上放置').click()
   await page.getByLabel('编辑战术地图').click()
@@ -167,6 +186,7 @@ test('returns from the workshop to the original floor and keeps placement separa
   expect(placed.props[0]).toMatchObject({ floorId: before.floors[1].id, token: {
     footprint: { mode: 'cells', columns: 3, rows: 3 }, appearance: { poseId: 'alert' },
   } })
+  await page.getByText('下一枚的设置', { exact: true }).click()
   await button('改制副本').click()
   await expect(page.getByRole('textbox', { name: '棋子名称' })).toHaveValue('岩甲兽')
   await button('返回地图').click()
@@ -183,8 +203,9 @@ test('exports the current pose as a textured, static GLB with a metre-scale anch
   await openCrawler(page)
   await page.getByRole('combobox', { name: '新建棋子' }).selectOption('blockPlayer')
   await expect(page.getByRole('textbox', { name: '棋子名称' })).toHaveValue('方块人')
+  await expect(page.getByRole('button', { name: '全身取景' })).toBeEnabled()
+  await page.getByText('导出', { exact: true }).click()
   await expect(page.getByRole('button', { name: '导出 PNG' })).toBeEnabled()
-  await page.getByText('棋子库与模型', { exact: true }).click()
   const [download] = await Promise.all([
     page.waitForEvent('download'), page.getByRole('button', { name: '导出当前姿势 GLB' }).click(),
   ])
@@ -209,8 +230,9 @@ test('exports the current pose as a textured, static GLB with a metre-scale anch
 test('omits the built-in base from a WorldKit token without changing the original model', async ({ page }) => {
   await page.goto('./')
   await openCrawler(page)
+  await expect(page.getByRole('button', { name: '全身取景' })).toBeEnabled()
+  await page.getByText('导出', { exact: true }).click()
   await expect(page.getByRole('button', { name: '导出 PNG' })).toBeEnabled()
-  await page.getByText('棋子库与模型', { exact: true }).click()
   const meshCount = async (label: string) => {
     const [download] = await Promise.all([
       page.waitForEvent('download'), page.getByRole('button', { name: label, exact: true }).click(),

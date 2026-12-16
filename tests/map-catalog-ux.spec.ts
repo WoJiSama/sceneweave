@@ -1,0 +1,98 @@
+import { expect, test } from '@playwright/test'
+import { createBlankMap } from './home-actions'
+
+test('keeps the catalog in view while placing, switching stamps, and returning to object editing', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 })
+  await page.goto('./')
+  await createBlankMap(page)
+
+  const canvas = page.getByLabel('编辑战术地图')
+  const counts = page.locator('.sw-map-counts')
+  const drawer = page.getByRole('complementary', { name: '编辑面板' })
+  const catalog = drawer.getByRole('region', { name: '物件目录' })
+  const search = catalog.getByRole('searchbox', { name: '搜索物件' })
+  const groups = catalog.getByRole('group', { name: '物件分组' })
+  const interior = groups.getByRole('button', { name: '室内', exact: true })
+  const selected = drawer.getByRole('region', { name: '所选物件' })
+
+  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
+  await interior.click()
+  await search.fill('桌')
+  const searchY = (await search.boundingBox())!.y
+  const groupsY = (await groups.boundingBox())!.y
+  const first = catalog.getByRole('button', { name: '木架长桌', exact: true })
+  const second = catalog.getByRole('button', { name: '值勤桌', exact: true })
+
+  await first.click()
+  const frame = (await canvas.boundingBox())!
+  const place = (x: number) => page.mouse.click(frame.x + frame.width * x, frame.y + frame.height * .49)
+  await place(.40)
+  await expect(counts).toContainText('物件 1')
+  await expect(catalog.getByRole('status')).toHaveText('连续放置 · 木架长桌')
+  await expect(search).toBeInViewport({ ratio: 1 })
+  await expect(groups).toBeInViewport({ ratio: 1 })
+  await expect(second).toBeInViewport({ ratio: 1 })
+  await expect(drawer.getByText('编辑所选物件', { exact: true })).toBeInViewport({ ratio: 1 })
+  await expect(selected).toHaveCount(0)
+
+  await second.click()
+  await expect(second).toHaveAttribute('aria-pressed', 'true')
+  await place(.57)
+  await expect(counts).toContainText('物件 2')
+  await expect(catalog.getByRole('status')).toHaveText('连续放置 · 值勤桌')
+  await expect(search).toHaveValue('桌')
+  await expect(interior).toHaveAttribute('aria-pressed', 'true')
+  expect((await search.boundingBox())!.y).toBe(searchY)
+  expect((await groups.boundingBox())!.y).toBe(groupsY)
+
+  await canvas.press('r')
+  await expect(page.getByRole('button', { name: '旋转印章' })).toHaveText('旋转 45°')
+  await catalog.getByRole('button', { name: '选择/移动' }).click()
+  await expect(canvas).toHaveAttribute('data-tool', 'select')
+  await expect(selected.getByLabel('物件名称')).toHaveValue('值勤桌')
+  await expect(selected.getByLabel('液体接触材质')).toBeHidden()
+  await selected.getByText('高级属性', { exact: true }).click()
+  await expect(selected.getByLabel('液体接触材质')).toBeVisible()
+  await expect(selected.getByText('物件动态与动画', { exact: true })).toBeVisible()
+
+  await canvas.press('o')
+  await expect(search).toHaveValue('桌')
+  await expect(interior).toHaveAttribute('aria-pressed', 'true')
+  await canvas.press('Escape')
+  await expect(canvas).toHaveAttribute('data-tool', 'select')
+  await expect(selected.getByLabel('物件名称')).toHaveValue('值勤桌')
+  await place(.66)
+  await expect(counts).toContainText('物件 2')
+})
+
+test('keeps the scrolled catalog and placement controls usable in the narrow drawer', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('./')
+  await createBlankMap(page)
+
+  const canvas = page.getByLabel('编辑战术地图')
+  const drawer = page.getByRole('complementary', { name: '编辑面板' })
+  const catalog = drawer.getByRole('region', { name: '物件目录' })
+  const results = catalog.getByRole('group', { name: '物件结果' })
+  const search = catalog.getByRole('searchbox', { name: '搜索物件' })
+  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
+  await page.getByRole('button', { name: '面板', exact: true }).click()
+  const nature = catalog.getByRole('button', { name: '自然', exact: true })
+  await nature.click()
+  const log = results.getByRole('button', { name: '林间倒木', exact: true })
+  await log.click()
+  const scrollTop = await results.evaluate(element => element.scrollTop)
+  expect(scrollTop).toBeGreaterThan(0)
+  await expect(search).toBeInViewport({ ratio: 1 })
+
+  const frame = (await canvas.boundingBox())!
+  await page.mouse.click(frame.x + frame.width * .55, frame.y + frame.height * .55)
+  await expect(page.locator('.sw-map-counts')).toContainText('物件 1')
+  await expect(log).toBeInViewport({ ratio: 1 })
+  await expect(search).toBeInViewport({ ratio: 1 })
+  await expect.poll(() => results.evaluate(element => element.scrollTop)).toBe(scrollTop)
+  await expect(catalog.getByRole('status')).toHaveText('连续放置 · 林间倒木')
+  await catalog.getByRole('button', { name: '选择/移动' }).click()
+  await expect(canvas).toHaveAttribute('data-tool', 'select')
+  await expect(drawer.getByLabel('物件名称')).toHaveValue('林间倒木')
+})

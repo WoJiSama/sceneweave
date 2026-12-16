@@ -1,11 +1,12 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
+import { openBlueprint } from './home-actions'
 import { readFile } from 'node:fs/promises'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
 
 const button = (parent: Page | Locator, name: string) => parent.getByRole('button', { name, exact: true })
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
-  await button(page, '蓝图').click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const doc = JSON.parse(await dialog.getByLabel('格式化工程蓝图').innerText())
@@ -54,6 +55,7 @@ test('converts grid, metre and foot starters exactly and keeps changes to the ta
   const doc = await blueprint(page)
   expect(doc.floors[0].boundsMm).toMatchObject({ width: 45720, height: 30480 })
   expect(doc.grid).toMatchObject({ sizeMm: 1524, unit: 'ft' })
+  await page.getByRole('button', { name: '吸附设置' }).click()
   await page.getByLabel('吸附模式').selectOption('grid')
   await page.getByRole('combobox', { name: '网格吸附', exact: true }).selectOption('500')
   await button(page, '战术网格').click()
@@ -69,6 +71,7 @@ test('converts grid, metre and foot starters exactly and keeps changes to the ta
   await dialog.getByLabel('网格预设名称').fill('六角探索')
   await button(dialog, '保存预设').click()
   await button(dialog, '应用网格').click()
+  await button(page, '吸附设置').click()
   await expect(page.getByRole('combobox', { name: '网格吸附', exact: true })).toHaveValue('500')
   expect((await blueprint(page)).grid).toMatchObject({ kind: 'hex', sizeMm: 750, originMm: { x: -125 } })
   await button(page, '撤销').click()
@@ -124,7 +127,7 @@ test('preserves the map when changing origin, extending left and top, padding th
   await exporter.getByLabel('玩家视角', { exact: false }).check()
   await exporter.getByLabel('仅导出时补齐整格').check()
   await expect(exporter).toContainText('12 × 9 米')
-  const padded = await download(page, '2D 地图 PNG')
+  const padded = await download(page, '下载玩家图 PNG')
   expect([padded.readUInt32BE(16), padded.readUInt32BE(20)]).toEqual([2048, 1536])
   await button(exporter, '核对底图与墙线').click()
   const proof = exporter.getByRole('group', { name: 'UVTT 图层核对' })
@@ -149,7 +152,7 @@ test('preserves the map when changing origin, extending left and top, padding th
   await exporter.getByLabel('图片宽度').fill('6')
   await exporter.getByLabel('图片深度').fill('8')
   await exporter.getByLabel('图片深度').blur()
-  const cropped = await download(page, '2D 地图 PNG')
+  const cropped = await download(page, '下载玩家图 PNG')
   expect([cropped.readUInt32BE(16), cropped.readUInt32BE(20)]).toEqual([1536, 2048])
   await button(exporter, '关闭').click()
   await button(page, '战术网格').click()
@@ -292,7 +295,8 @@ test('calibrates a private reference by drag, distance and known cells without m
   await drag(page, page.locator('.sw-canvas2d'), [.42, .35], [.56, .65])
   const original = await blueprint(page)
   expect(original.rooms).toHaveLength(1)
-  await button(page, '地形').click()
+  await button(page, '工具：地形').click()
+  await page.getByText('描图底图参考层', { exact: true }).click()
   await button(page, '校准底图').click()
   const dialog = page.getByRole('dialog', { name: '校准底图' })
   const preview = dialog.getByLabel('底图校准画布')
@@ -325,6 +329,6 @@ test('calibrates a private reference by drag, distance and known cells without m
   await button(page, '重做').click()
   await expect(page.locator('.sw-save-status')).toHaveAttribute('data-saved', 'true')
   await page.reload()
-  await button(page, '继续编辑').click()
+  await page.getByRole('button', { name: /^继续上次/ }).click()
   expect(await blueprint(page)).toEqual(adjusted)
 })

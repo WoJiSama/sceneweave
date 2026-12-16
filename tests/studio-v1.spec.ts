@@ -1,10 +1,19 @@
 import { expect, test } from '@playwright/test'
 import type { Page, Request } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { createBlankMap } from './home-actions'
+import { createBlankMap, openBlueprint } from './home-actions'
 
 const threeScript = /\/(?:three[./_-]|render-three-|v2\/render\/three\/)/
 const themePackScript = /\/(?:assets\/pack-[^/]+-[\w-]{8}\.js$|v2\/packs\/)/
+
+function railTool(page: Page, name: string) {
+  return page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: `工具：${name}`, exact: true })
+}
+
+async function openMoreTools(page: Page) {
+  await page.getByRole('button', { name: '更多工具', exact: true }).click()
+  return page.getByRole('menu', { name: '更多工具' })
+}
 
 function trackExtensionScripts(page: Page) {
   const scripts = new Set<string>()
@@ -116,7 +125,7 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     await expect(page.locator('.sw-map-counts')).toContainText('房间 0')
 
     // Draw a room on the 2D canvas.
-    await page.getByRole('button', { name: '画房间（自动共墙）' }).click()
+    await railTool(page, '房间').click()
     const canvas = page.locator('.sw-canvas2d')
     const box = await canvas.boundingBox()
     expect(box).not.toBeNull()
@@ -162,9 +171,10 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     await page.getByRole('group', { name: '受众' }).getByRole('button', { name: '玩家' }).click()
     await expect(page.locator('.sw-viewport-2d .sw-pane-label')).toHaveText('2D 玩家视图')
     await expect(page.locator('.sw-player-name')).toHaveText('玩家地图')
-    await expect(page.getByRole('button', { name: '蓝图' })).toBeDisabled()
+    await expect((await openMoreTools(page)).getByRole('menuitem', { name: '蓝图 JSON', exact: true })).toBeDisabled()
     const playerCounts = await page.locator('.sw-map-counts').textContent()
     expect(playerCounts).not.toEqual(gmCounts)
+    await expect(page.locator('.sw-three-host canvas')).toBeVisible()
 
     // Open export modal and verify all delivery formats + real downloads.
     await page.getByRole('button', { name: '导出' }).click()
@@ -173,19 +183,41 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     for (const label of ['导出 \\.dd2vtt', '导出 3D PNG', '导出 \\.glb', '导出 \\.scene3d\\.json', '下载 \\.echois\\.json']) {
       await expect(page.getByRole('button', { name: new RegExp(label) })).toBeVisible()
     }
+    await expect(page.getByRole('button', { name: '导出 3D PNG', exact: true })).toBeEnabled()
     await expect(page.getByRole('button', { name: /完整可编辑工程包|单独打包当前楼层/ })).toHaveCount(0)
 
     const [echoisDownload] = await Promise.all([
       page.waitForEvent('download'),
       page.getByRole('button', { name: /下载 \.echois\.json/ }).click(),
     ])
-    expect(echoisDownload.suggestedFilename()).toMatch(/\.echois\.json$/)
+    expect(echoisDownload.suggestedFilename()).toMatch(/^sceneweave-player-[0-9a-f]{12}\.echois\.json$/)
     const echoisPath = await echoisDownload.path()
     expect(echoisPath).not.toBeNull()
     const echoisJson = JSON.parse(await readFile(echoisPath!, 'utf8'))
     expect(echoisJson).toBeTruthy()
+    const [playerCapture] = await Promise.all([
+      page.waitForEvent('download'), page.getByRole('button', { name: '导出 3D PNG', exact: true }).click(),
+    ])
+    expect(playerCapture.suggestedFilename()).toBe(echoisDownload.suggestedFilename().replace('.echois.json', '-3d.png'))
+    const playerPng = await readFile(await playerCapture.path())
+    expect(playerPng.toString('ascii', 1, 4)).toBe('PNG')
 
     await page.getByRole('radio', { name: /主持人视角/ }).check()
+    await expect(page.getByRole('button', { name: '导出 3D PNG（含秘密）' })).toBeDisabled()
+    await page.getByRole('dialog', { name: '导出场景' }).getByRole('button', { name: '关闭' }).click()
+    await page.getByRole('group', { name: '受众' }).getByRole('button', { name: '主持人 GM' }).click()
+    await page.getByRole('button', { name: '导出', exact: true }).click()
+    await expect(page.getByRole('radio', { name: /玩家视角/ })).toBeChecked()
+    await expect(page.getByRole('button', { name: '导出 3D PNG', exact: true })).toBeDisabled()
+    await page.getByRole('radio', { name: /主持人视角/ }).check()
+    await expect(page.getByRole('button', { name: '导出 3D PNG（含秘密）' })).toBeEnabled()
+    const [gmCapture] = await Promise.all([
+      page.waitForEvent('download'), page.getByRole('button', { name: '导出 3D PNG（含秘密）', exact: true }).click(),
+    ])
+    expect(gmCapture.suggestedFilename()).toMatch(/-gm-3d\.png$/)
+    const gmPng = await readFile(await gmCapture.path())
+    expect(gmPng.toString('ascii', 1, 4)).toBe('PNG')
+    expect(gmPng.equals(playerPng)).toBe(false)
     const [zipDownload] = await Promise.all([
       page.waitForEvent('download'),
       page.getByRole('button', { name: /完整可编辑工程包/ }).click(),
@@ -204,7 +236,7 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
 })
 
 async function readWorkspaceBlueprint(page: Page) {
-  await page.getByRole('button', { name: '蓝图', exact: true }).click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const blueprint: import('../src/v2/core/world.js').WorldDocumentV2 = JSON.parse(
@@ -221,7 +253,8 @@ test('generates a masked dungeon, filters the player delivery, and undoes a wild
   const dialog = page.getByRole('dialog')
   await dialog.getByRole('button', { name: '探索地城', exact: true }).click()
   await dialog.getByRole('spinbutton', { name: '种子' }).fill('42')
-  await expect(dialog.getByRole('checkbox', { name: '生成带遮罩的秘密藏室' })).toBeChecked()
+  await expect(dialog.getByRole('checkbox', { name: '生成秘密藏室' })).toBeChecked()
+  await dialog.getByLabel('玩家图中的密室').selectOption('fog')
   await dialog.getByRole('button', { name: '生成并应用到画布' }).click()
   await expect(page.locator('.sw-canvas2d')).toBeVisible()
 
@@ -244,8 +277,9 @@ test('generates a masked dungeon, filters the player delivery, and undoes a wild
   const audience = page.getByRole('group', { name: '受众' })
   await audience.getByRole('button', { name: '玩家' }).click()
   await expect(counts).toHaveText(`房间 ${publicRooms.length} · 物件 ${publicProps.length}`)
-  for (const name of ['蓝图', '生成', 'AI 地图助手']) {
-    await expect(page.getByRole('button', { name, exact: true })).toBeDisabled()
+  const playerTools = await openMoreTools(page)
+  for (const name of ['蓝图 JSON', '生成地图', 'AI 地图助手']) {
+    await expect(playerTools.getByRole('menuitem', { name, exact: true })).toBeDisabled()
   }
   await page.getByRole('button', { name: '导出', exact: true }).click()
   const [download] = await Promise.all([
@@ -267,7 +301,7 @@ test('generates a masked dungeon, filters the player delivery, and undoes a wild
 
   await audience.getByRole('button', { name: '主持人 GM' }).click()
   await expect(counts).toHaveText(gmCounts)
-  await page.getByRole('button', { name: '生成', exact: true }).click()
+  await (await openMoreTools(page)).getByRole('menuitem', { name: '生成地图', exact: true }).click()
   await dialog.getByRole('button', { name: '林溪营地', exact: true }).click()
   await dialog.getByRole('spinbutton', { name: '种子' }).fill('42')
   await dialog.getByRole('button', { name: '生成并应用到画布' }).click()
@@ -303,7 +337,7 @@ test('applies one BYOK room, lantern and light patch, undoes it once, and opens 
   await expect(counts).toHaveText('房间 0 · 物件 0')
   const blank = await readWorkspaceBlueprint(page)
   expect(blank.lights).toHaveLength(0)
-  await page.getByRole('button', { name: 'AI 地图助手' }).click()
+  await (await openMoreTools(page)).getByRole('menuitem', { name: 'AI 地图助手', exact: true }).click()
   const ai = page.getByRole('dialog')
   await ai.getByLabel(/API Key/i).fill('test-key')
   await ai.getByPlaceholder(/^描述想新增的房间/).fill('添加守夜室、一盏提灯和暖光。')
@@ -337,8 +371,7 @@ test('draws stairs and a ramp and toggles stacked 3D floors on a single toolbar 
   const errors = trackErrors(page)
   await page.goto('./')
   await createBlankMap(page)
-  await page.getByRole('button', { name: '地形', exact: true }).click()
-  await page.getByRole('button', { name: '绘制楼梯' }).click()
+  await railTool(page, '楼梯').click()
   const canvas = page.getByLabel('编辑战术地图')
   await canvas.click({ position: { x: 430, y: 320 } })
   await canvas.dblclick({ position: { x: 640, y: 370 } })
@@ -359,7 +392,7 @@ test('draws stairs and a ramp and toggles stacked 3D floors on a single toolbar 
 
   await page.getByRole('button', { name: '新增楼层' }).click()
   await expect(page.getByRole('button', { name: '2F', exact: true })).toHaveAttribute('aria-pressed', 'true')
-  await page.getByRole('button', { name: '绘制坡道' }).click()
+  await railTool(page, '坡道').click()
   const newRamp = page.getByRole('region', { name: '新建坡道' })
   await newRamp.getByLabel('起点高度 (m)').fill('3')
   await newRamp.getByLabel('终点高度 (m)').fill('4.2')
@@ -415,8 +448,11 @@ test('locks and hides a user layer, draws prop sightlines and stamps a room in a
   await page.goto('./')
   const canvas = page.getByLabel('编辑战术地图')
   const counts = page.locator('.sw-map-counts')
-  const tabs = page.getByRole('navigation', { name: '编辑类别' })
-  const library = page.getByRole('region', { name: '房间与布景模板库' })
+  const drawer = page.getByRole('complementary', { name: '编辑面板' })
+  const tabs = drawer.getByRole('navigation', { name: '编辑类别' })
+  const layersTab = tabs.getByRole('button', { name: '图层', exact: true })
+  const roomTemplates = drawer.getByText('编号房型与模板库', { exact: true })
+  const library = drawer.getByRole('region', { name: '房间与布景模板库' })
   const drag = async (fromX: number, fromY: number, toX: number, toY: number) => {
     await canvas.hover({ position: { x: fromX, y: fromY } })
     await page.mouse.down()
@@ -426,25 +462,27 @@ test('locks and hides a user layer, draws prop sightlines and stamps a room in a
   const startProjectWithRoom = async () => {
     await createBlankMap(page)
     await expect(counts).toHaveText('房间 0 · 物件 0')
-    await page.getByRole('button', { name: '画房间（自动共墙）' }).click()
+    await railTool(page, '房间').click()
     await drag(300, 250, 550, 410)
     await expect(counts).toHaveText('房间 1 · 物件 0')
   }
   await startProjectWithRoom()
-  await tabs.getByRole('button', { name: '物件' }).click()
-  await page.getByRole('button', { name: '木架长桌' }).click()
+  await railTool(page, '物件').click()
+  await drawer.getByRole('button', { name: '木架长桌', exact: true }).click()
   await canvas.click({ position: { x: 460, y: 330 } })
-  const sightlines = page.getByRole('region', { name: 'VTT 视线遮挡线' })
-  await sightlines.getByRole('button', { name: '一键默认遮挡线' }).click()
-  await expect(sightlines).toContainText('已设 1 条遮挡线')
-  await sightlines.getByLabel('显示全图物件遮挡线').check()
-  const draw = sightlines.getByRole('button', { name: '手绘遮挡线' })
+  await railTool(page, '选择').click()
+  const sightlines = drawer.getByText('VTT 视线遮挡线', { exact: true })
+  await sightlines.click()
+  await drawer.getByRole('button', { name: '一键默认遮挡线' }).click()
+  await expect(drawer.getByText('已设 1 条遮挡线', { exact: true })).toBeVisible()
+  await drawer.getByLabel('显示全图物件遮挡线').check()
+  const draw = drawer.getByRole('button', { name: '手绘遮挡线' })
   await draw.click()
   await expect(draw).toHaveAttribute('aria-pressed', 'true')
   await drag(450, 325, 470, 338)
-  await expect(sightlines).toContainText('已设 2 条遮挡线')
+  await expect(drawer.getByText('已设 2 条遮挡线', { exact: true })).toBeVisible()
 
-  await tabs.getByRole('button', { name: '图层' }).click()
+  await layersTab.click()
   await page.getByLabel('图层名称').fill('家具层')
   await page.getByRole('button', { name: '新建图层' }).click()
   await page.getByLabel('所属图层', { exact: true }).selectOption({ label: '家具层' })
@@ -453,12 +491,13 @@ test('locks and hides a user layer, draws prop sightlines and stamps a room in a
   await layer.getByRole('button', { name: '锁定' }).click()
   await page.keyboard.press('Delete')
   await expect(counts).toHaveText('房间 1 · 物件 1')
-  await tabs.getByRole('button', { name: '物件' }).click()
+  await tabs.getByRole('button', { name: '属性', exact: true }).click()
   const prop = page.getByRole('region', { name: '所选物件' })
   await expect(prop).toContainText('所属图层已锁定，无法编辑')
   await expect(prop.getByRole('button', { name: '删除' })).toBeDisabled()
+  await sightlines.click()
   await expect(draw).toHaveAttribute('aria-pressed', 'false')
-  await tabs.getByRole('button', { name: '图层' }).click()
+  await layersTab.click()
   await layer.getByRole('button', { name: '解锁' }).click()
   await layer.getByRole('button', { name: '隐藏' }).click()
   await expect(counts).toHaveText('房间 1 · 物件 0')
@@ -471,9 +510,12 @@ test('locks and hides a user layer, draws prop sightlines and stamps a room in a
 
   await canvas.click({ position: { x: 350, y: 300 } })
   await page.getByRole('region', { name: '所选房间' }).getByRole('button', { name: '将此房间存为模板' }).click()
+  await railTool(page, '房间').click()
+  await roomTemplates.click()
   await expect(library.getByText('房间 1', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: '首页' }).click()
   await startProjectWithRoom()
+  await roomTemplates.click()
   await expect(library.getByText('房间 1', { exact: true })).toBeVisible()
   await library.getByLabel('盖章旋转').selectOption({ label: '90°' })
   await library.getByRole('button', { name: '盖章放入' }).click()
@@ -507,10 +549,14 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
   const canvas2D = page.locator('.sw-canvas2d')
 
   const checkExtensionsDrawer = async () => {
-    const tabs = page.getByRole('navigation', { name: '编辑类别' })
-    await expect(tabs.getByRole('button')).toHaveCount(7)
+    const drawer = page.getByRole('complementary', { name: '编辑面板' })
+    const tabs = drawer.getByRole('navigation', { name: '编辑类别' })
+    await expect(tabs.getByRole('button')).toHaveText(['属性', '图层', '场景', '扩展'])
+    for (const name of ['属性', '图层', '场景', '扩展']) {
+      await expect(tabs.getByRole('button', { name, exact: true })).toBeInViewport({ ratio: 1 })
+    }
     await tabs.getByRole('button', { name: '扩展', exact: true }).click()
-    await expect(page.getByRole('complementary', { name: '编辑面板' }).getByRole('switch')).toHaveCount(5)
+    await expect(drawer.getByRole('switch')).toHaveCount(5)
     expect(await tabs.evaluate(nav => {
       const buttons = [...nav.querySelectorAll('button')]
       return nav.scrollWidth === nav.clientWidth && buttons.every(button => button.offsetTop === buttons[0].offsetTop && button.scrollWidth <= button.clientWidth)
@@ -520,7 +566,7 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
   await test.step('Desktop ThemePacks and 3D quality', async () => {
     await createBlankMap(page)
     await expect(canvas2D).toBeVisible()
-    await page.getByRole('button', { name: '画房间（自动共墙）' }).click()
+    await railTool(page, '房间').click()
     const box = await canvas2D.boundingBox()
     if (!box) throw new Error('Expected a visible 2D canvas to draw the room')
     await page.mouse.move(box.x + box.width * 0.35, box.y + box.height * 0.35)
@@ -530,7 +576,9 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
     await expect(page.locator('.sw-map-counts')).toContainText('房间 1')
 
     await checkExtensionsDrawer()
-    await page.getByRole('navigation', { name: '编辑类别' }).getByRole('button', { name: '氛围' }).click()
+    await page.getByRole('navigation', { name: '编辑类别' }).getByRole('button', { name: '场景', exact: true }).click()
+    await expect(page.getByText('氛围与画面', { exact: true })).toBeVisible()
+    await expect(page.getByText('保密与玩家所见', { exact: true })).toBeVisible()
     const theme = page.getByRole('combobox', { name: '地图主题' })
     const themeNames = ['奇幻中世纪', '工业赛博朋克', '克苏鲁调查', '现代都市', '远洋海岛']
     await expect.poll(async () => (await theme.locator('option').allTextContents()).sort()).toEqual(themeNames.sort())
@@ -606,13 +654,14 @@ test('sculpts outdoor terrain in one undo step and renders the landscape stage',
   })
   await page.goto('./')
   await createBlankMap(page, 'outdoor')
-  await page.getByRole('button', { name: '地形', exact: true }).click()
+  const sculptTool = railTool(page, '雕塑')
+  await sculptTool.click()
 
   const sculpt = page.getByRole('region', { name: '地形起伏雕塑' })
   const level = sculpt.getByRole('button', { name: '全部整平' })
   await expect(level).toBeDisabled()
   await sculpt.getByRole('group', { name: '雕塑笔刷' }).getByRole('button', { name: '抬升' }).click()
-  await expect(sculpt.getByRole('button', { name: '地形雕塑', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(sculptTool).toHaveAttribute('aria-pressed', 'true')
 
   const canvas = page.getByLabel('编辑战术地图')
   await expect(canvas).toBeVisible()
@@ -634,6 +683,7 @@ test('sculpts outdoor terrain in one undo step and renders the landscape stage',
   expect((await readWorkspaceBlueprint(page)).floors[0].heightfield).toEqual(sculpted)
 
   const landscape = page.getByRole('group', { name: '3D 舞台边缘' }).getByRole('button', { name: '无限远景山丘' })
+  await page.getByText('3D 舞台边缘', { exact: true }).click()
   await landscape.click()
   await expect(landscape).toHaveAttribute('aria-pressed', 'true')
   await toolbar.getByRole('button', { name: '3D 沙盘' }).click()
@@ -686,7 +736,7 @@ test('wires all five Wave H extensions and keeps Home and 2D free of 3D download
   await expect(canvas).toBeVisible()
   expect([...extensionScripts], 'Blank 2D extension scripts').toEqual([])
   expect([...sceneScripts], 'Blank 2D scene scripts').toEqual([])
-  await page.getByRole('button', { name: '画房间（自动共墙）' }).click()
+  await railTool(page, '房间').click()
   const box = await canvas.boundingBox()
   if (!box) throw new Error('Expected a visible 2D canvas')
   await page.mouse.move(box.x + box.width * 0.35, box.y + box.height * 0.35)
@@ -725,12 +775,14 @@ test('wires all five Wave H extensions and keeps Home and 2D free of 3D download
   await expect(drawer.getByText('物件动态与动画', { exact: true })).toHaveCount(0)
   expect(requestedExtensionPart(extensionScripts, 'atmosphere-plus', 'panel')).toBe(false)
   await canvas.click({ position: { x: box.width * 0.46, y: box.height * 0.46 } })
+  await drawer.getByText('编辑所选物件', { exact: true }).click()
+  await drawer.getByText('高级属性', { exact: true }).click()
   await expect(drawer.getByText('物件动态与动画', { exact: true })).toBeVisible()
   expect(requestedExtensionPart(extensionScripts, 'atmosphere-plus', 'panel')).toBe(true)
   expect([...sceneScripts], 'Scene scripts after selecting a prop in 2D').toEqual([])
 
   expect(requestedExtensionPart(extensionScripts, 'surface-materials', 'panel')).toBe(false)
-  await tabs.getByRole('button', { name: '氛围', exact: true }).click()
+  await tabs.getByRole('button', { name: '场景', exact: true }).click()
   const sky = drawer.getByRole('combobox', { name: '天空效果' })
   await sky.selectOption({ label: '极光' })
   await expect(sky).toHaveValue('aurora')
@@ -771,7 +823,7 @@ test('loads the atmosphere panel on demand and retries a failed panel request', 
   await expect(page.getByLabel('编辑战术地图')).toBeVisible()
   expect([...extensionScripts]).toEqual([])
   try {
-    await drawer.getByRole('button', { name: '氛围', exact: true }).click()
+    await drawer.getByRole('button', { name: '场景', exact: true }).click()
     await expect(drawer.getByText('正在加载扩展面板…', { exact: true }).first()).toBeVisible()
     await expect.poll(() => requestedExtensionPart(extensionScripts, 'atmosphere-plus', 'panel')).toBe(true)
   } finally { failRequest() }
@@ -903,11 +955,16 @@ test('draws polygon rooms, freehand water, reshapes via vertex handles, and scat
   const undo = toolbar.getByRole('button', { name: '撤销', exact: true })
   await expect(canvas).toBeVisible()
   await expect(rail).toBeVisible()
+  await expect(rail.getByRole('button')).toHaveCount(17)
   await expect(options).toBeVisible()
   expect([...extensionScripts], 'Blank 2D extension scripts').toEqual([])
   expect([...sceneScripts], 'Blank 2D scene scripts').toEqual([])
   const blank = await readWorkspaceBlueprint(page)
   const bounds = blank.floors[0].boundsMm
+  const snap = options.getByRole('button', { name: '吸附设置' })
+  await snap.click()
+  await expect(page.getByRole('group', { name: '吸附选项' }).getByLabel('网格吸附')).toHaveValue('250')
+  await snap.click()
   await tool('房间').click()
   await shape.getByRole('button', { name: '多边形', exact: true }).click()
   await page.getByRole('button', { name: '适应画布', exact: true }).click()

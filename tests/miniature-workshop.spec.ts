@@ -7,7 +7,18 @@ import { openCrawler } from './home-actions'
 async function openWorkshop(page: Page) {
   await page.goto('./')
   await openCrawler(page)
-  await expect(page.getByRole('button', { name: '导出 PNG' })).toBeEnabled()
+  await expect(page.getByRole('button', { name: '全身取景' })).toBeEnabled()
+}
+async function workshopDownload(page: Page, name: '导出 PNG' | '备份工程') {
+  const details = page.locator('details.tk-model-actions', { hasText: '导出 PNG' })
+  const summary = details.locator('summary')
+  await summary.click()
+  const [download] = await Promise.all([
+    page.waitForEvent('download'), details.getByRole('button', { name, exact: true }).click(),
+  ])
+  await summary.click()
+  await expect(details.getByRole('button', { name, exact: true })).toBeHidden()
+  return download
 }
 async function returnHome(page: Page) {
   await page.getByRole('button', { name: '返回首页' }).click()
@@ -25,32 +36,28 @@ async function number(page: Page, name: string, value: string) {
   await input.press('Enter')
 }
 async function archive(page: Page) {
-  const downloading = page.waitForEvent('download')
-  await page.getByRole('button', { name: '备份工程' }).click()
-  const download = await downloading, path = (await download.path())!
-  const bytes = await readFile(path)
+  const download = await workshopDownload(page, '备份工程')
+  const bytes = await readFile(await download.path())
   const files = unzipSync(bytes)
   const world = JSON.parse(strFromU8(files['world.json']))
   return { bytes, files, assets: world.assets as Record<string, { archiveEntry?: string }>, design: world.extensions['token-workshop'] as TokenDesign }
 }
 async function tokenPng(page: Page) {
-  const downloading = page.waitForEvent('download')
-  await page.getByRole('button', { name: '导出 PNG' }).click()
-  return readFile((await (await downloading).path())!)
+  const download = await workshopDownload(page, '导出 PNG')
+  return readFile(await download.path())
 }
 
 test('edits a textured base and reuses or hides it without losing the plate settings or decorations', async ({ page }) => {
   test.slow()
   await openWorkshop(page)
-  const baseMode = page.getByRole('navigation', { name: '编辑模式' }).getByRole('button', { name: '底座', exact: true })
   const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
   const presets = page.getByLabel('底座预设')
-  await baseMode.click()
+  await click('展开底座样式')
   await presets.selectOption({ label: '铜环法阵' })
   const original = (await archive(page)).design
   expect(original).toMatchObject({ base: 'hex', baseStyle: { thicknessMm: 168, pattern: 'runes' } })
   expect(original.baseFinish).toEqual({ kind: 'worn', intensity: 32 })
-  await number(page, '占格尺寸', '1840')
+  await number(page, '底座宽度', '1840')
   await number(page, '底座厚度', '265')
   await number(page, '平铺次数', '2')
   await number(page, '花纹朝向', '35')
@@ -81,6 +88,7 @@ test('edits a textured base and reuses or hides it without losing the plate sett
   await click('重做')
   await expect(page.getByLabel('台面花纹')).toHaveValue('image')
 
+  await click('装饰')
   await page.locator('.tk-kits').getByRole('button', { name: '矮墙残段', exact: true }).click()
   await click('向正方向旋转预览')
   await click('确认落位')
@@ -132,7 +140,7 @@ test('edits a textured base and reuses or hides it without losing the plate sett
   expect(reopened.files[entry]).toEqual(pattern.files[entry])
   await page.getByLabel('新建棋子').selectOption('blockPlayer')
   await expect(page.getByLabel('棋子名称')).toHaveValue('方块人')
-  await baseMode.click()
+  await click('展开底座样式')
   await presets.selectOption({ label: '测试花灰石台' })
   await expect(page.getByText('已应用测试花灰石台')).toBeVisible()
   const borrowed = await archive(page)
@@ -260,7 +268,7 @@ test('previews oriented legs on the posed model and installs the pair in one his
   await page.getByRole('button', { name: '摆姿', exact: true }).click()
   await page.getByLabel('当前姿势').selectOption('alert')
   const joint = await handleCenter(page.getByRole('button', { name: '拖动前体节', exact: true }))
-  await page.getByRole('button', { name: '塑形', exact: true }).click()
+  await page.getByRole('button', { name: '编辑', exact: true }).click()
   const canvas = page.getByLabel('棋子三维视口')
   const capture = () => canvas.screenshot({ style: '.tk-modes, .tk-stage-foot, .tk-placement { visibility: hidden !important; }' })
   const before = (await archive(page)).design
@@ -423,9 +431,7 @@ test('extends the default monster, swaps its horn, poses the chain and reopens i
   const pose = design.poses.find(p => p.id === design.activePose)!
   expect(pose.name).toBe('循迹')
   expect(pose.targets[design.parts.find(p => p.role === 'head')!.id]).toBeDefined()
-  const pngDownload = page.waitForEvent('download')
-  await page.getByRole('button',{name:'导出 PNG'}).click()
-  const png = await pngDownload
+  const png = await workshopDownload(page, '导出 PNG')
   expect(png.suggestedFilename()).toBe('岩甲兽-循迹.png')
   const picture = await page.evaluate(async data => {
     const img = new Image()
@@ -451,22 +457,32 @@ test('assembles a second neck, mirrors a horn, paints and adjusts the base on a 
   await openWorkshop(page)
   await page.getByLabel('新建棋子').selectOption('blank')
   await expect(page.getByLabel('棋子名称')).toHaveValue('人形胚子')
+  await page.getByRole('button', { name: '摆姿', exact: true }).click()
+  const head = await handleCenter(page.getByRole('button', { name: '拖动头部', exact: true }))
+  const wrist = await handleCenter(page.getByRole('button', { name: '拖动右手', exact: true }))
+  await page.getByRole('button', { name: '编辑', exact: true }).click()
   await tree(page, '胸椎').click()
   await page.locator('.tk-kits').getByRole('button', { name: '食人魔头颈' }).click()
-  await page.getByRole('button', { name: '接到胸椎' }).click()
-  await page.getByText('连接位置与朝向').click()
-  await number(page, '左右', '-230')
+  await page.mouse.click(wrist.x * .65 + head.x * .35, wrist.y * .42 + head.y * .58)
+  await expect(tree(page, '脖颈')).toHaveCount(2)
   await page.getByRole('button', { name: '五官', exact: true }).click()
   await page.locator('.tk-kits').getByRole('button', { name: '弯角' }).click()
   await tree(page, '头部').last().click()
   await page.getByRole('button', { name: '接到头部' }).click()
+  await page.getByText('连接位置与朝向', { exact: true }).click()
+  await number(page, '左右', '-230')
   await page.getByRole('button', { name: '镜像复制' }).click()
-  await page.getByRole('button', { name: '彩绘', exact: true }).click()
   await page.getByLabel('皮肤颜色').fill('#657c94')
   await page.getByRole('button', { name: '方形', exact: true }).click()
   const { design } = await archive(page)
-  expect(design.parts.filter(p => p.role === 'neck')).toHaveLength(2)
-  expect(design.parts.filter(p => p.name === '弯角')).toHaveLength(2)
+  const necks = design.parts.filter(p => p.role === 'neck')
+  expect(necks).toHaveLength(2)
+  expect(necks[1].parent).toBe(design.parts.find(p => p.name === '胸椎')?.id)
+  expect(necks[1].at[0]).toBeLessThan(0)
+  const horns = design.parts.filter(p => p.name === '弯角')
+  const secondHead = design.parts.find(p => p.role === 'head' && p.parent === necks[1].id)!
+  expect(horns.map(p => p.parent)).toEqual([secondHead.id, secondHead.id])
+  expect(horns.map(p => p.at[0])).toEqual([-230, 230])
   expect(design.palette.skin).toBe('#657c94')
   expect(design.base).toBe('square')
 })
@@ -481,7 +497,7 @@ test.describe('tablet input', () => {
     await page.getByRole('button', { name: '摆姿', exact: true }).tap()
     const head = await handleCenter(page.getByRole('button', { name: '拖动头部', exact: true }))
     const wrist = await handleCenter(page.getByRole('button', { name: '拖动右手', exact: true }))
-    await page.getByRole('button', { name: '塑形', exact: true }).tap()
+    await page.getByRole('button', { name: '编辑', exact: true }).tap()
     const canvas = page.getByLabel('棋子三维视口'), rect = (await canvas.boundingBox())!
     const x = wrist.x * 0.65 + head.x * 0.35
     const y = wrist.y * 0.42 + head.y * 0.58

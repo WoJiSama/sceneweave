@@ -1,8 +1,9 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
+import { openBlueprint } from './home-actions'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
-  await page.getByRole('button', { name: '蓝图', exact: true }).click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const data = JSON.parse(await dialog.getByLabel('格式化工程蓝图').innerText())
@@ -64,7 +65,9 @@ test('edits a room draft without undoing a built door, then shares the wall in o
   await expect(finish).toBeDisabled()
   await expect(finish).toHaveAttribute('title', '已画 2 点')
 
+  await page.getByRole('button', { name: '吸附设置' }).click()
   await page.getByLabel('吸附模式').selectOption('grid')
+  await button('吸附设置').click()
   await expect(finish).toHaveAttribute('title', '已画 2 点')
   await canvas.focus()
   await page.keyboard.press('ControlOrMeta+z')
@@ -76,7 +79,9 @@ test('edits a room draft without undoing a built door, then shares the wall in o
   await button('撤销').click()
   await expect(finish).toBeDisabled()
   await tap(10, 5.5)
+  await button('吸附设置').click()
   await page.getByLabel('吸附模式').selectOption('smart')
+  await button('吸附设置').click()
   await tap(7.02, 5.49)
   await expect(finish).toHaveAttribute('title', '已画 4 点')
   expect(await blueprint(page)).toEqual(before)
@@ -122,6 +127,7 @@ test('paints a stream at the chosen width, reports a hole, and undoes complete s
   await expect(page.getByRole('alert')).toContainText('笔划围成孔洞')
   expect(await blueprint(page)).toEqual(stream)
 
+  await page.getByText('地形转换', { exact: true }).first().click()
   await page.getByRole('combobox', { name: '所选地面材质', exact: true }).selectOption('ground-gravel')
   const gravel = await blueprint(page)
   expect(gravel.terrainAreas.at(-1)).toEqual({ ...channel, kind: 'ground', material: 'ground-gravel' })

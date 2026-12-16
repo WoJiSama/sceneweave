@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
 import { readFile } from 'node:fs/promises'
+import { openBlueprint } from './home-actions'
 
 async function startMap(page: Page) {
   await page.getByRole('button', { name: '新建地图', exact: true }).click()
@@ -10,7 +11,7 @@ async function startMap(page: Page) {
 }
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
-  await page.getByRole('button', { name: '蓝图', exact: true }).click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const data = JSON.parse(await dialog.getByLabel('格式化工程蓝图').innerText())
@@ -29,8 +30,8 @@ test('starts a 12 × 8 m map, adds a stable on the east wall and undoes the enti
   await width.fill('12')
   await dialog.getByLabel('深度（米）').fill('8')
   await dialog.getByRole('button', { name: '创建地图' }).click()
-  const size = page.locator('.sw-map-size')
-  await expect(size).toHaveText('12 × 8 米')
+  const size = page.getByRole('button', { name: '扩大地图', exact: true })
+  await expect(size).toHaveText('扩图 · 12 × 8 米')
   const canvas = page.getByLabel('编辑战术地图')
   await page.getByRole('button', { name: '工具：房间', exact: true }).click()
   await page.getByRole('button', { name: '适应画布' }).click()
@@ -56,9 +57,10 @@ test('starts a 12 × 8 m map, adds a stable on the east wall and undoes the enti
   expect(before.rooms).toHaveLength(1)
   expect(before.floors[0].boundsMm).toEqual({ x: 0, y: 0, width: 12000, height: 8000 })
   await draw(12, 16, true)
+  await expect(canvas).toHaveAttribute('data-tool', 'room')
   expect(await blueprint(page)).toEqual(before)
   await draw(12, 16)
-  await expect(size).toHaveText('16 × 8 米')
+  await expect(size).toHaveText('扩图 · 16 × 8 米')
   const after = await blueprint(page)
   expect(after.rooms).toHaveLength(2)
   expect(after.rooms[0]).toEqual(before.rooms[0])
@@ -73,18 +75,18 @@ test('starts a 12 × 8 m map, adds a stable on the east wall and undoes the enti
   await page.getByRole('button', { name: '撤销', exact: true }).click()
   expect(await blueprint(page)).toEqual(after)
   await page.getByRole('button', { name: '撤销', exact: true }).click()
-  await expect(size).toHaveText('12 × 8 米')
+  await expect(size).toHaveText('扩图 · 12 × 8 米')
   expect(await blueprint(page)).toEqual(before)
   await page.getByRole('button', { name: '重做', exact: true }).click()
-  await expect(size).toHaveText('16 × 8 米')
+  await expect(size).toHaveText('扩图 · 16 × 8 米')
   expect(await blueprint(page)).toEqual(after)
   await expect(page.locator('.sw-save-status')).toHaveAttribute('data-saved', 'true')
   await page.reload()
-  await page.getByRole('button', { name: '继续编辑' }).click()
+  await page.getByRole('button', { name: /^继续上次/ }).click()
   expect(await blueprint(page)).toEqual(after)
   await page.getByRole('button', { name: '导出', exact: true }).click()
   const [download] = await Promise.all([
-    page.waitForEvent('download'), page.getByRole('button', { name: '2D 地图 PNG' }).click(),
+    page.waitForEvent('download'), page.getByRole('button', { name: '下载玩家图 PNG' }).click(),
   ])
   const png = await readFile(await download.path())
   expect(png.readUInt32BE(16)).toBe(2 * png.readUInt32BE(20))
@@ -152,7 +154,7 @@ test('rejects corrupt images and keeps a fitted reference visible only to the GM
   await expect(page.locator('.sw-save-status')).toHaveAttribute('data-saved', 'true')
   await page.reload()
   await expect(page.locator('.sw-project-row')).toHaveCount(1)
-  await page.getByRole('button', { name: '继续编辑' }).click()
+  await page.getByRole('button', { name: /^继续上次/ }).click()
   await expect.poll(visibleBlue).toBe(true)
   expect(await blueprint(page)).toEqual(doc)
 })
@@ -168,12 +170,44 @@ test('opens a fresh editable template copy from the mobile creation dialog', asy
   await expect(page.locator('.sw-canvas2d')).toBeVisible()
   const name = page.getByRole('textbox', { name: '工程名称' })
   await expect(name).toHaveValue('余烬酒馆与旅舍')
+  await expect(page.getByText('示范预览 · 编辑后另存')).toBeVisible()
   await name.fill('河畔旅店')
   await name.blur()
   await page.getByRole('button', { name: '首页', exact: true }).click()
   await expect(page.locator('.sw-project-row')).toContainText('河畔旅店')
+  for (let i = 0; i < 2; i++) {
+    await page.locator('[data-showcase="fantasy"]').click()
+    await expect(name).toHaveValue('余烬酒馆与旅舍')
+    await page.getByRole('button', { name: '首页', exact: true }).click()
+    await expect(page.locator('.sw-project-row')).toHaveCount(1)
+  }
+  await page.getByRole('button', { name: '继续上次 河畔旅店' }).click()
+  await expect(name).toHaveValue('河畔旅店')
+})
+
+test('backs up and packages a showcase preview and returns from Token Workshop without saving a map', async ({ page }) => {
+  await page.goto('./')
   await page.locator('[data-showcase="fantasy"]').click()
-  await expect(name).toHaveValue('余烬酒馆与旅舍')
+  const preview = page.getByText('示范预览 · 编辑后另存')
+  await expect(preview).toBeVisible()
+  const [backup] = await Promise.all([
+    page.waitForEvent('download'), page.getByRole('button', { name: '备份工程' }).click(),
+  ])
+  expect(backup.suggestedFilename()).toMatch(/\.sceneweave2\.zip$/)
+
+  await page.getByRole('button', { name: '地图与入口', exact: true }).click()
+  await page.getByRole('button', { name: '单独打包当前楼层', exact: true }).click()
+  const exportDialog = page.getByRole('dialog', { name: '导出地图包' })
+  await expect(exportDialog.getByLabel('受众')).toHaveValue('player')
+  await expect(exportDialog.getByRole('button', { name: '下载玩家地图包' })).toBeEnabled()
+  await exportDialog.getByRole('button', { name: '关闭' }).click()
+  await expect(preview).toBeVisible()
+
+  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
+  await page.getByRole('button', { name: '去棋子工坊制作', exact: true }).click()
+  await page.getByRole('button', { name: '返回地图', exact: true }).click()
+  await expect(preview).toBeVisible()
+  await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue('余烬酒馆与旅舍')
   await page.getByRole('button', { name: '首页', exact: true }).click()
-  await expect(page.locator('.sw-project-row')).toHaveCount(2)
+  await expect(page.getByText('暂无本地工程。', { exact: false })).toBeVisible()
 })

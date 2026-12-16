@@ -2,17 +2,18 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { addRoomWithSharedWalls, createBlankWorld, FILL_MODEL_SEEDS, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { exportProjectArchiveV2 } from '../src/v2/storage/project-archive.js'
+import { openBlueprint } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const fill = (page: Page) => page.getByRole('dialog', { name: '批量填充' })
 const place = (page: Page) => fill(page).getByRole('button', { name: /^放置 \d+ 件$/ })
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
-  await button(page, '蓝图').click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const data = JSON.parse(await dialog.getByLabel('格式化工程蓝图').innerText())
-  await button(page, '关闭').click()
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click()
   return data
 }
 

@@ -125,7 +125,7 @@ test('keeps an untouched Maps home lightweight and reads miniature summaries onl
   const requests = requestsFrom(page)
   await page.goto('./')
   await expect(mapTab(page)).toHaveAttribute('aria-selected', 'true')
-  await expect(page.getByRole('tabpanel', { name: '地图工坊' }).locator('img')).toHaveCount(4)
+  await expect(page.getByRole('region', { name: '精选示范场景' }).locator('img')).toHaveCount(4)
   await page.waitForTimeout(350)
   expect(requests.filter(path => /\/miniatures\/thumbs\//.test(path)
     || [workspaceChunk, workshopChunk, miniaturePack, heavyAssets, ...lazyData].some(pattern => pattern.test(path)))).toEqual([])
@@ -294,10 +294,48 @@ test('imports a PNG from Token home and routes an imported map to its editor', a
   await expect(page.getByRole('region', { name: '本地工程库' }).getByRole('heading', { name })).toHaveCount(0)
 })
 
+test('starts from either home image picker, offers the inn practice, and resumes on the first mobile screen', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('./')
+  const png = await readFile(new URL('../public/assets/miniatures/wayfarer-skin-classic.png', import.meta.url))
+  const choose = async (entry: string) => {
+    const [picker] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: entry, exact: true }).click()])
+    const accepts = await picker.element().getAttribute('accept')
+    expect(accepts).toContain('image/png')
+    if (entry === '导入地图 / 工程') {
+      expect(accepts).toContain('.uvtt')
+      expect(accepts).toContain('.zip')
+    }
+    await picker.setFiles({ name: '参考图.PNG', mimeType: 'image/png', buffer: png })
+    const dialog = page.getByRole('dialog', { name: '新建地图' })
+    await expect(dialog.getByText('参考图.PNG', { exact: false })).toBeVisible()
+    return dialog
+  }
+  const first = await choose('导入地图 / 工程')
+  await first.getByRole('button', { name: '关闭', exact: true }).click()
+  const second = await choose('从图片开始')
+  await second.getByRole('button', { name: '创建描图地图' }).click()
+  await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue('描图地图')
+  await page.getByRole('button', { name: '首页', exact: true }).click()
+
+  await page.getByRole('button', { name: /跟画旅店/ }).click()
+  const practice = page.getByRole('dialog', { name: '跟画旅店' })
+  await expect(practice.getByRole('img', { name: '河畔旅店一层平面图' })).toBeVisible()
+  await practice.getByRole('button', { name: '从空白练习' }).click()
+  await expect(page.getByRole('region', { name: '河畔旅店制图练习' })).toBeVisible()
+  await page.getByRole('button', { name: '首页', exact: true }).click()
+  const resume = page.getByRole('button', { name: '继续上次 河畔旅店' })
+  await expect(resume).toBeInViewport({ ratio: 1 })
+  await page.reload()
+  await expect(resume).toBeInViewport({ ratio: 1 })
+  await resume.click()
+  await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue('河畔旅店')
+})
+
 test('refreshes finished miniatures and drafts after editing and manages them independently', async ({ page }) => {
   await page.goto('./')
   await openCrawler(page)
-  await page.getByText('棋子库与模型', { exact: true }).click()
+  await page.getByText('棋子库', { exact: true }).click()
   await page.getByRole('button', { name: '存入个人棋子库' }).click()
   await expect(page.getByText('已存入个人棋子库 · 岩甲兽')).toBeVisible({ timeout: 30_000 })
   await page.getByRole('button', { name: '返回首页' }).click()

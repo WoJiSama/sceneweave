@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync } from 'fflate'
 import { createBlankWorld, WorldStore, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { exportMapArchive } from '../src/v2/storage/map-archive.js'
+import { openBlueprint } from './home-actions'
 
 const floorId = 'ground'
 test.use({ actionTimeout: 12_000 })
@@ -31,7 +32,7 @@ function fixture() {
 }
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
-  await page.getByRole('button', { name: '蓝图', exact: true }).click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const doc = JSON.parse(await dialog.getByLabel('格式化工程蓝图').innerText())
@@ -94,7 +95,15 @@ test('places and edits an inn on a street, detaches it for delivery, and compose
   await row.getByRole('button', { name: '进入内部编辑' }).click()
   await expect(button('2F')).toHaveAttribute('aria-pressed', 'true')
   await expect(page.getByRole('button', { name: /退出建筑/ })).toBeVisible()
-  await button('物件').click()
+  await button('工具：道路').click()
+  await page.getByLabel('编辑战术地图').click()
+  await button('玩家').click()
+  await expect(page.getByRole('button', { name: /退出建筑|草稿/ })).toHaveCount(0)
+  await button('主持人 GM').click()
+  await expect(page.getByRole('button', { name: /退出建筑/ })).toBeVisible()
+  await expect(button('完成绘制')).toHaveAttribute('title', '已画 1 点')
+  await button('取消绘制').click()
+  await button('工具：物件').click()
   await button('木架长桌').click()
   await page.locator('.sw-canvas2d').click()
   const edited = await blueprint(page)
@@ -152,7 +161,7 @@ test('places and edits an inn on a street, detaches it for delivery, and compose
   expect(source.props).toEqual([])
   source.rooms[0].name = '新版大厅'
   source.assets['inn-tile'].dataUrl = bitmap
-  await button('蓝图').click()
+  await openBlueprint(page)
   const importer = page.getByRole('dialog', { name: '工程蓝图' })
   await importer.getByRole('tab', { name: '粘贴 JSON 蓝图导入' }).click()
   await importer.getByLabel('Sceneweave JSON 蓝图').fill(JSON.stringify(source))

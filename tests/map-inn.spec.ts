@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { openBlueprint } from './home-actions'
 import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
@@ -6,7 +7,7 @@ import type { WorldDocumentV2 } from '../src/v2/core/world.js'
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
-  await button(page, '蓝图').click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const doc = JSON.parse(await dialog.getByLabel('格式化工程蓝图').innerText())
@@ -53,7 +54,7 @@ async function playerPng(page: Page) {
   const link = dialog.getByRole('link', { name: '下载玩家图 PNG' })
   await expect(link).toHaveAttribute('href', (await image.getAttribute('src'))!)
   const [download] = await Promise.all([page.waitForEvent('download'), link.click()])
-  expect(download.suggestedFilename()).toBe('sceneweave-player-2d.png')
+  expect(download.suggestedFilename()).toMatch(/^sceneweave-player-[0-9a-f]{12}-2d\.png$/)
   const bytes = await readFile(await download.path())
   await button(page, '关闭').click()
   return bytes
@@ -69,7 +70,7 @@ test('opens public and secret shared doors, stamps furniture atomically and down
   await width.press('Enter')
   await expect(width).toHaveValue('1.2')
   await inn.room(7, 4, 11, 7, '秘密库房')
-  await page.getByRole('region', { name: '所选房间' }).getByLabel('可见性').selectOption('gm')
+  await page.getByRole('region', { name: '所选房间' }).getByLabel('本房间可见性').selectOption('gm')
   await button(page, '开暗门通往「账房」').click()
   await expect(page.getByLabel('秘密门窗', { exact: true })).toBeChecked()
   await button(page, '工具：门').click()
@@ -104,6 +105,7 @@ test('opens public and secret shared doors, stamps furniture atomically and down
   const after = await playerPng(page)
   expect(after.equals(before)).toBe(true)
   await button(page, '导出').click()
+  await page.getByRole('radio', { name: /主持人视角/ }).check()
   await button(page, '核对底图与墙线').click()
   const proof = page.getByRole('group', { name: 'UVTT 图层核对' })
   await expect(proof.getByLabel('门窗 4')).toBeChecked()
@@ -148,6 +150,7 @@ test('saves and reopens private region bookmarks, exports a cropped player PNG a
   expect({ ...saved, regions: undefined }).toEqual(before)
   await button(page, '导出').click()
   const exporter = page.getByRole('dialog', { name: '导出场景' })
+  await exporter.getByRole('radio', { name: /主持人视角/ }).check()
   const regions = exporter.getByRole('combobox', { name: '已存区域' })
   await regions.selectOption({ label: '秘密库房前的空地' })
   await expect(exporter.getByLabel('图片宽度')).toHaveValue('6')
@@ -178,13 +181,15 @@ test('locates a public door onto a hidden room and hides it with one undoable ed
   await button(page, '开门通往「大厅」').click()
   await button(page, '工具：选择').click()
   await inn.place(9, 2)
-  await page.getByRole('region', { name: '所选房间' }).getByLabel('可见性').selectOption('gm')
-  await button(page, '保密').click()
+  await page.getByRole('region', { name: '所选房间' }).getByLabel('本房间可见性').selectOption('gm')
+  await button(page, '场景').click()
+  await page.getByText('保密与玩家所见', { exact: true }).click()
   const review = page.getByRole('region', { name: '玩家所见' })
   await expect(review).toContainText('「秘密库房」共墙有公开的门')
   await button(page, '查看').click()
   await expect(page.getByLabel('秘密门窗', { exact: true })).not.toBeChecked()
-  await button(page, '保密').click()
+  await button(page, '场景').click()
+  await page.getByText('保密与玩家所见', { exact: true }).click()
   await review.getByRole('button', { name: '设为秘密' }).click()
   await expect(review).not.toContainText('秘密库房')
   await button(page, '撤销').click()
@@ -292,6 +297,7 @@ for (const route of ['从空白练习', '描示范底图']) {
     expect(await blueprint(page)).toEqual(built)
     if (trace) {
       await click('导出')
+      await page.getByRole('radio', { name: /主持人视角/ }).check()
       const [download] = await Promise.all([
         page.waitForEvent('download'), page.getByRole('button', { name: /完整可编辑工程包/ }).click(),
       ])

@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, unzipSync } from 'fflate'
 import { readFile } from 'node:fs/promises'
-import { createBlankMap } from './home-actions'
+import { createBlankMap, openBlueprint } from './home-actions'
 
 const mapTitle = (page: Page) => page.getByRole('textbox', { name: '工程名称' })
 const mapRow = (page: Page, name: string) => page.locator('.sw-project-row').filter({
@@ -163,9 +163,18 @@ test('exports a selected floor and offers a neutral player package for the same 
   const links = await openLinks(page)
   await links.getByRole('button', { name: '单独打包当前楼层' }).click()
   const exporter = page.getByRole('dialog', { name: '导出地图包' })
+  await expect(exporter.getByLabel('受众')).toHaveValue('player')
+  await exporter.getByRole('button', { name: '关闭' }).click()
+
+  await page.getByRole('button', { name: '导出', exact: true }).click()
+  const sceneExport = page.getByRole('dialog', { name: '导出场景' })
+  await sceneExport.getByRole('radio', { name: /主持人视角/ }).check()
+  await sceneExport.getByRole('button', { name: '单独打包当前楼层', exact: true }).click()
+  await expect(exporter.getByLabel('受众')).toHaveValue('player')
+  await exporter.getByLabel('受众').selectOption('gm')
   await expect(exporter.getByRole('status')).toContainText('1 张地图 · 1 层')
   const [editableDownload] = await Promise.all([
-    page.waitForEvent('download'), exporter.getByRole('button', { name: '下载地图包' }).click(),
+    page.waitForEvent('download'), exporter.getByRole('button', { name: '下载主持人地图包（含秘密）' }).click(),
   ])
   const editableBytes = await readFile(await editableDownload.path())
   const { maps } = JSON.parse(strFromU8(unzipSync(editableBytes)['maps.json']))
@@ -174,8 +183,9 @@ test('exports a selected floor and offers a neutral player package for the same 
   await exporter.getByLabel('受众').selectOption('player')
   await expect(exporter.getByRole('status')).toHaveText('1 张地图 · 1 张 PNG')
   const [playerDownload] = await Promise.all([
-    page.waitForEvent('download'), exporter.getByRole('button', { name: '下载地图包' }).click(),
+    page.waitForEvent('download'), exporter.getByRole('button', { name: '下载玩家地图包' }).click(),
   ])
+  expect(playerDownload.suggestedFilename()).toMatch(/^sceneweave-player-[0-9a-f]{12}\.sceneweave-player\.zip$/)
   const playerFiles = unzipSync(await readFile(await playerDownload.path()))
   expect(Object.keys(playerFiles).sort()).toEqual(['index.json', 'maps/001.png'])
   expect(strFromU8(playerFiles['index.json'])).not.toContain('SECRET_LABEL')
@@ -227,7 +237,7 @@ test('previews UVTT scale and imports a bitmap and editable geometry into the ch
   await expect(importer.getByRole('status')).toContainText('20 × 15 英尺')
   await importer.getByRole('button', { name: '导入可编辑地图' }).click()
   await expect(mapTitle(page)).toHaveValue('渡口仓库')
-  await page.getByRole('button', { name: '蓝图', exact: true }).click()
+  await openBlueprint(page)
   const blueprint = page.getByRole('dialog', { name: '工程蓝图' })
   await blueprint.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const data = JSON.parse(await blueprint.getByLabel('格式化工程蓝图').innerText())
