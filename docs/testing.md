@@ -35,8 +35,12 @@ CI 对生产构建执行 Chromium 全量回归，用 Firefox 和 WebKit 冒烟�
 | [吸附与改形](../src/v2/render/canvas2d/canvas2d.test.ts) | 在不同缩放下比较端点、边线、格点和绕过吸附的预览与实际落点。改形、移动成组家具并撤销，核对 [共墙门窗、屋顶和墙基](../src/v2/render/three/room-edit.test.ts)。 |
 | [逐点绘制与画笔](../tests/map-pencil.spec.ts) | 在连续绘制中撤回顶点并完成共墙。用画笔画河道、换材质和逐笔撤销，检查围孔报错后原图未变。 |
 | [街区与林地](../tests/map-scenery.spec.ts) | 用 `npx playwright test tests/map-scenery.spec.ts --workers=1` 检查连排共墙与独栋、预览固定、编号建房、批量撤销、玩家视角和街区重开。修改一户的层数、天台布置与瓦色，核对邻房和门窗不变。导入 650 × 650 米的万棵林地，核对全景绘制次数、三角面数和拉近后的模型切换。 |
+| [河畔村庄](../tests/map-district.spec.ts) | 用 `npx playwright test tests/map-district.spec.ts --workers=1` 复测画草地、拖边、画河与道路、沿路建房、酒馆开关门、商店往返、删树摆摊、扩至三倍、撤销重做和重开后继续扩建。用 `npx vitest run src/v2/generators/district.test.ts src/v2/studio/district.test.ts` 核对固定种子、位置与间距、入口碰撞、保密、移动、缩回、冻结和地图包导入。 |
+| [自定义街道](../tests/map-street-pattern.spec.ts) | 用 `npx playwright test tests/map-street-pattern.spec.ts --workers=1` 从 30 米手绘街段制作样板，扩到 300 米、精修两户后扩到 330 米，刷新后换图复用。用 `npx vitest run src/v2/studio/street-pattern.test.ts` 核对唯一地标、庭院和灯距、200 个种子、隐私、撤销、素材重名及离线工程。 |
 | [批量填充](../tests/map-prop-fill.spec.ts) | 用 `npx playwright test tests/map-prop-fill.spec.ts --workers=1` 复测混合草甸、沿路模型、秘密库房、样本复用、逐件修改、工程重开和窄屏万件预览撤销。核对[样本与权限](../src/v2/studio/fill-settings.test.ts)、[间距与边界](../src/v2/generators/prop-fill.test.ts)及[静态资源共享](../src/v2/render/three/prop-fill-batches.test.ts)。 |
 | [3D 搭建](../tests/map-three.spec.ts)与[棋子](../tests/map-tokens.spec.ts) | 预览、旋转、点放后切到 2D 撤销，转动镜头不应落笔。从二楼去工坊制作，回到原楼层，确认落子前地图不变且仍能撤销原有步骤。放两只岩甲兽，分别改朝向、姿势和占地。更换格距并重开，核对模型与占地变化和工坊原稿。 |
+| [分屏环境](../tests/map-environment.spec.ts)与[视觉预设](../tests/map-visuals.spec.ts) | 分别在 2D、3D 和分屏中移树、移桥、关门，比较云影、碎光、尾流和门外照度。固定时刻与机位，交换绘雾和调光顺序，擦除、撤销后比对两侧画面。只改主持人内容，再比对玩家画面。比较纯 2D、分屏放大和重开同一工程后下载的玩家 PNG 字节。用同一预设切换不同主题，从万棵林地全景推近再拉远，记录两档画质的绘制次数、帧间隔和松手延迟。 |
+| [静态 3D 交付](../src/v2/exporters/exporters-storage.test.ts) | 切到玩家视角，分别下载 3D PNG 和 GLB。用独立的 GLTFLoader 重开模型，核对内嵌贴图、索引与坐标，检查近水和远处河道保留顶点颜色，水流与路肩的实时属性已移除。用独立灯光查看模型，另用 PNG 核对原场景的相机和光照。 |
 | [3D 墙体绘制](../src/v2/render/three/three-engine.test.ts) | 比较合并前后的三角面、顶点位置、贴图坐标、材质和绘制次数，切换全高、剖切和分层观察门窗边缘。检查材质替换后回退、导出层级与资源释放。 |
 | [目录与入口](../tests/map-directory.spec.ts) | 将街道和旅店放入王城，入口可往返。改名、移动后重开，分别撤销各图操作。删除双向入口的一端，确认另一端待关联。 |
 | [建筑拼装](../tests/map-assembly.spec.ts) | 将旅店放上街道，到二楼加家具，再旋转、复制和拆出。核对入口冲突提示，比较两种布景更新预览和指定副本更新后的撤销。让新版来源改楼梯，验证 [本地布景保留与可见性](../src/v2/core/assembly.test.ts)。把整条街放进王城，检查嵌套层级。 |

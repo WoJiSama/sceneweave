@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="856" height="506" viewBox="0 0 856 506" role="img" aria-labelledby="title description"
+     font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+  <title id="title">河畔旅店 · 混合建筑</title>
+  <desc id="description">主持人结构示意。街道与一、二层相通。通往三层的楼梯连接客房地图。四、五层仅有外观。地下室有一处通往迷宫的暗门。</desc>
+  <defs>
+    <pattern id="tiles" width="18" height="12" patternUnits="userSpaceOnUse">
+      <rect width="18" height="12" fill="#bd6849"/>
+      <path d="M0 0H18M0 6H18M5 0V6M14 6V12" stroke="#8e4935" fill="none"/>
+    </pattern>
+    <pattern id="stone" width="38" height="20" patternUnits="userSpaceOnUse">
+      <rect width="38" height="20" fill="#bdb4a0"/>
+      <path d="M0 0H38M0 10H38M8 0V10M28 10V20" stroke="#988e78" fill="none"/>
+    </pattern>
+    <g id="window" stroke="#615548" stroke-width="2.5">
+      <path d="M-14 15V-5a14 14 0 0 1 28 0V15Z" fill="#bbd1ce"/>
+      <path d="M0-19V14M-14-4H14M-18 15H18" fill="none"/>
+    </g>
+    <g id="facade">
+      <path d="M77 0V51M145 0V51M213 0V51M281 0V51M349 0V51M75 51H351" stroke="#806955" stroke-width="5"/>
+      <use xlink:href="#window" x="111" y="27"/><use xlink:href="#window" x="179" y="27"/>
+      <use xlink:href="#window" x="247" y="27"/><use xlink:href="#window" x="315" y="27"/>
+    </g>
+    <path id="stair" d="M0 0v-8h9v-8h9v-8h9v-8h9v-8h9v-8h9v-8h9v-5h9V0Z"
+          fill="#ad8052" stroke="#694d34" stroke-width="2"/>
+    <g id="link" stroke="#255e99" stroke-width="2.7" stroke-linecap="round" fill="none">
+      <path d="M-4-2l-5 5a5 5 0 0 0 7 7l5-5M4 2l5-5a5 5 0 0 0-7-7l-5 5M-4 4l8-8"/>
+    </g>
+    <g id="door" fill="none" stroke="#17614c" stroke-width="2.3" stroke-linejoin="round">
+      <path d="M-9 10V-10H8V10M-9-10L2-7V12L-9 10Z"/><circle cx="-2" cy="2" r=".6"/>
+    </g>
+  </defs>
+  <rect width="856" height="506" rx="14" fill="#faf7ee"/>
+  <text x="30" y="41" font-size="23" font-weight="bold" fill="#243e35">河畔旅店</text>
+  <rect x="137" y="17" width="89" height="30" rx="7" fill="#e8e1f3"/>
+  <text x="149" y="38" font-size="16" font-weight="bold" fill="#65468d">混合建筑</text>
+  <text x="825" y="38" text-anchor="end" font-size="16" fill="#516961">主持人 · 建筑结构示意</text>
+  <path d="M30 59H826" stroke="#d9d5c8"/>
+
+  <!-- Roof and street-facing elevations -->
+  <path d="M312 104V69H333V108M308 68H337" fill="url(#stone)" stroke="#75533b" stroke-width="4"/>
+  <path d="M57 125L106 78H320L369 125Z" fill="url(#tiles)" stroke="#784330" stroke-width="4"/>
+  <path d="M100 78H326M54 125H372" stroke="#674331" stroke-width="6"/>
+  <rect x="75" y="128" width="276" height="102" fill="#e3ded0"/>
+  <use xlink:href="#facade" y="128"/><use xlink:href="#facade" y="179"/>
+  <rect x="75" y="232" width="276" height="52" fill="#cbdff1"/>
+  <use xlink:href="#facade" y="232"/>
+  <rect x="73" y="128" width="280" height="102" fill="none" stroke="#747a7a" stroke-width="3"/>
+  <rect x="73" y="232" width="280" height="51" fill="none" stroke="#407aaa" stroke-width="3"/>
+
+  <!-- Two continuous floors, shown in section -->
+  <rect x="73" y="285" width="280" height="125" fill="#dcebdc" stroke="#33735b" stroke-width="4"/>
+  <use xlink:href="#window" x="115" y="316"/><use xlink:href="#window" x="201" y="316"/>
+  <path d="M75 347H270M342 347H352M75 408H352" stroke="#715539" stroke-width="6"/>
+  <use xlink:href="#stair" transform="translate(342 406) scale(-1 1)"/>
+  <path d="M82 406V375a17 17 0 0 1 34 0v31Z" fill="#ffefb7" stroke="#74502f" stroke-width="3"/>
+  <path d="M82 406V364L98 370V407Z" fill="#94623d"/>
+  <path d="M158 388H228M166 388V405M220 388V405M137 393H153M233 393H249M145 393V406M241 393V406"
+        stroke="#785235" stroke-width="5"/>
+  <path d="M193 350V363" stroke="#6b563c" stroke-width="2"/>
+  <rect x="187" y="363" width="12" height="14" rx="3" fill="#ffd477" stroke="#8b6439" stroke-width="2"/>
+  <path d="M252 346h10v-9h10v-9h10v-9h10v-9h10v-9h10v-9h10v-8" stroke="#396e9d" stroke-width="3" fill="none"/>
+  <use xlink:href="#link" x="267" y="305"/>
+  <path d="M22 385H67m-11-10 11 10-11 10" fill="none" stroke="#17614c" stroke-width="3"/>
+  <path d="M21 410H383" stroke="#76684e" stroke-width="5"/>
+  <rect x="73" y="412" width="280" height="68" fill="url(#stone)" stroke="#796f5c" stroke-width="3"/>
+  <path d="M189 478V451a24 24 0 0 1 48 0V478Z" stroke="#255e99" stroke-dasharray="5 4" stroke-width="3" fill="#e2eef8"/>
+  <use xlink:href="#link" x="213" y="455"/>
+
+  <!-- Each connection has a distinct symbol and text, independent of color. -->
+  <path d="M355 179H401M355 257H401M355 315H401M355 378H401M355 448H401" stroke="#908d81" stroke-width="1.5"/>
+  <circle cx="420" cy="179" r="20" fill="#e4e6e3"/>
+  <path d="M409 177l11-10 11 10m-19-2v13h16v-13" fill="none" stroke="#535e5b" stroke-width="2.4"/>
+  <g fill="#dce9f7">
+    <circle cx="420" cy="257" r="20"/><circle cx="420" cy="448" r="20"/>
+  </g>
+  <use xlink:href="#link" x="420" y="257"/><use xlink:href="#link" x="420" y="448"/>
+  <g fill="#d7ebdf">
+    <circle cx="420" cy="315" r="20"/><circle cx="420" cy="378" r="20"/>
+  </g>
+  <use xlink:href="#door" x="420" y="315"/><use xlink:href="#door" x="420" y="378"/>
+  <g font-size="18" font-weight="bold">
+    <text x="456" y="173" fill="#535e5b">四、五层 · 仅外观</text>
+    <text x="456" y="251" fill="#255e99">三层 · 关联地图</text>
+    <text x="456" y="309" fill="#17614c">二层 · 原地编辑</text>
+    <text x="456" y="372" fill="#17614c">一层 · 原地编辑</text>
+    <text x="456" y="442" fill="#255e99">地下室暗门 · 关联地图</text>
+  </g>
+  <g font-size="16" fill="#414e49">
+    <text x="456" y="197">可以改立面和屋顶，没有室内空间。</text>
+    <text x="456" y="275">从二楼上行，切换到「旅店客房」地图。</text>
+    <text x="456" y="333">沿楼梯上楼，从窗口看回街道。</text>
+    <text x="456" y="396">从街上推门，直接走进大厅。</text>
+    <text x="456" y="466">揭示暗门后，可进入「地下迷宫」地图。</text>
+  </g>
+</svg>

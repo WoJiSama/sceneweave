@@ -5,6 +5,8 @@
 | 为什么优先制图、棋子与跑团如何衔接 | [产品主线](product-vision.md) |
 | 地图比例、底图、吸附和棋子尺寸如何配合 | [格距与尺度](product-vision.md#scale) · [棋子占地](product-vision.md#token-scale) |
 | 多张地图怎样组合、拆分和按组交付 | [从旅店到王城](product-vision.md#maps) · [只导出王城](product-vision.md#map-export) |
+| 草地、住宅区怎样随边界扩展，如何保留手工布置 | [地图工坊操作](completed.md#地图工坊) · [地区系统的设计目标](product-vision.md#districts) |
+| 怎样区分仅有外观、关联地图和原地编辑的建筑 | [建筑形态与入口](product-vision.md#building-interiors) |
 | 已经实现什么、从哪里用 | [已完成功能](completed.md) |
 | 当前优先与已知缺口 | [剩余事项](roadmap.md) |
 | 四层微内核架构、防火墙边界、隐私与存储 | [当前架构](architecture.md) |
