@@ -1,0 +1,33 @@
+.sw-player-image-dialog .sw-player-image {
+  block-size: clamp(140px, 50dvh, 580px);
+  min-block-size: 0;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.sw-player-image-dialog .sw-player-image img {
+  min-inline-size: 0;
+  min-block-size: 0;
+  max-inline-size: 100%;
+  max-block-size: 100%;
+  object-fit: contain;
+}
+
+.sw-player-image-dialog .sw-player-download {
+  margin-inline-start: auto;
+}
+
+.sw-player-download[aria-disabled="true"] {
+  opacity: .55;
+  cursor: wait;
+}
+
+.sw-player-entrance {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: .82rem;
+}
+
+@media (max-width: 550px) {
+  .sw-player-image-dialog .sw-player-image { block-size: 42dvh; }
+}

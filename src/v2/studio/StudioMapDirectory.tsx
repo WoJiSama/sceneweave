@@ -153,7 +153,7 @@ export function StudioMapDirectory({
       </div>
     </form>}
     {childNodes.length === 0 && childMaps.length === 0 && <p className="sw-empty-state">
-      {current ? '此目录还没有地图。' : '暂无本地工程。新建地图或打开示范场景即可开始。'}
+      {current ? '此目录还没有地图。' : '暂无本地工程。新建地图、导入文件，或编辑示范将其存为副本。'}
     </p>}
     {childNodes.length > 0 && <ul className="sw-project-list sw-map-container-list">
       {childNodes.map(node => {

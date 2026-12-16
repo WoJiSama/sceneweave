@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { filterWorldForAudience, getTacticalGrid, type BoundsMm, type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
-import { renderWorldView2DToCanvas } from '@sceneweave/render-canvas2d'
-import { ExportExtensionStatus, StudioDialog, useDocumentExtensionsReady } from './StudioModals.js'
+import { getPlayerEntrances2D, renderWorldView2DToCanvas } from '@sceneweave/render-canvas2d'
+import { ExportExtensionStatus, newPlayerExportName, StudioDialog, useDocumentExtensionsReady } from './StudioModals.js'
 import { ExportCrop } from './ExportCrop.js'
 import { formatSize } from './MapUnits.js'
 import type { StudioExtensionHost } from './extension-host.js'
+import './player-image.css'
 
 interface PlayerImageProps {
   doc: WorldDocumentV2
@@ -26,20 +27,24 @@ export default function PlayerImageDialog({ doc, extensionHost, floorId, bounds,
 }
 
 function PlayerImagePreview({ filtered, bounds, onClose }: Pick<PlayerImageProps, 'bounds' | 'onClose'> & { filtered: WorldViewV2 }) {
-  const [lines, setLines] = useState(false)
+  const [style, setStyle] = useState<'map' | 'lineArt' | 'tactical'>('map')
   const [showGrid, setGrid] = useState(true)
   const [longEdgePx, setSize] = useState(2048)
+  const [filename] = useState(newPlayerExportName)
+  const [entranceOpeningId, setEntranceOpeningId] = useState('')
+  const entrances = useMemo(() => getPlayerEntrances2D(filtered), [filtered])
   const grid = getTacticalGrid(filtered)
   const [crop, setCrop] = useState(bounds)
   const [draft, setDraft] = useState<BoundsMm | null>(null)
   const frame = crop ?? filtered.boundsMm
   const editing = !!draft
-  const styled = useMemo(() => lines
+  const styled = useMemo(() => style === 'lineArt'
     ? { ...filtered, environment: { ...filtered.environment, artStyle2D: 'lineArt' as const } }
-    : filtered, [filtered, lines])
+    : filtered, [filtered, style])
   const request = useMemo(() => ({
-    view: styled, options: { boundsMm: frame, showGrid: showGrid && grid.kind !== 'none', longEdgePx },
-  }), [styled, frame, showGrid, grid.kind, longEdgePx])
+    view: styled, options: { boundsMm: frame, showGrid: showGrid && grid.kind !== 'none', longEdgePx,
+      tacticalContrast: style === 'tactical', entranceOpeningId },
+  }), [styled, frame, showGrid, grid.kind, longEdgePx, style, entranceOpeningId])
   const [output, setOutput] = useState<{ request: typeof request; url?: string; error?: string } | null>(null)
   // The exact encoded bitmap on screen is the download. Discard stale work after changing any setting.
   useEffect(() => {
@@ -74,15 +79,26 @@ function PlayerImagePreview({ filtered, bounds, onClose }: Pick<PlayerImageProps
       </div>
     </div>
   </StudioDialog>
-  return <StudioDialog title="玩家图预览" onClose={onClose}>
+  return <StudioDialog title="玩家图预览" onClose={onClose} className="sw-player-image-dialog">
     <div className="sw-map-settings">
       <div className="sw-modal-actions">
-        <label className="sw-check"><input type="checkbox" checked={lines} onChange={event => setLines(event.currentTarget.checked)} />简明线稿</label>
+        <label className="sw-check"><input type="checkbox" checked={style === 'lineArt'}
+          onChange={event => setStyle(event.currentTarget.checked ? 'lineArt' : 'map')} />简明线稿</label>
+        <label className="sw-check"><input type="checkbox" checked={style === 'tactical'}
+          onChange={event => setStyle(event.currentTarget.checked ? 'tactical' : 'map')} />战术高对比</label>
         {grid.kind !== 'none' && <label className="sw-check"><input type="checkbox" checked={showGrid}
           onChange={event => setGrid(event.currentTarget.checked)} />显示战术网格</label>}
         <select aria-label="图片长边" value={longEdgePx} onChange={event => setSize(Number(event.currentTarget.value))}>
           {[1024, 2048, 4096].map(size => <option key={size} value={size}>{size} px</option>)}
         </select>
+        {entrances.length > 0 && <label className="sw-player-entrance">标记入口
+          <select value={entranceOpeningId} onChange={event => setEntranceOpeningId(event.currentTarget.value)}>
+            <option value="">不标记</option>
+            {entrances.map(({ id, positionMm }, index) => <option key={id} value={id}>
+              门 {index + 1} · ({Number((positionMm.x / 1000).toFixed(2))}, {Number((positionMm.y / 1000).toFixed(2))}) m
+            </option>)}
+          </select>
+        </label>}
       </div>
       <div className="sw-player-image">
         {result?.url ? <img src={result.url} alt="玩家版地图" /> : result?.error ? <p role="alert">{result.error}</p> : <p role="status">正在生成玩家图…</p>}
@@ -92,7 +108,8 @@ function PlayerImagePreview({ filtered, bounds, onClose }: Pick<PlayerImageProps
         <button type="button" className="sw-button"
           onClick={() => { setOutput(null); setDraft(frame) }}>{crop ? '调整选区' : '框选玩家图'}</button>
         {crop && <button type="button" className="sw-button" onClick={() => setCrop(undefined)}>恢复全层</button>}
-        {result?.url && <a className="sw-button sw-button-primary" href={result.url} download="sceneweave-player-2d.png">下载玩家图 PNG</a>}
+        <a role="link" className="sw-button sw-button-primary sw-player-download" href={result?.url}
+          aria-disabled={!result?.url} download={`${filename}-2d.png`}>下载玩家图 PNG</a>
       </div>
     </div>
   </StudioDialog>

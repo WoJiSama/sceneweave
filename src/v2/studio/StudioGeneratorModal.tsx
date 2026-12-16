@@ -1,13 +1,14 @@
 import { Box, Dice5, ShieldCheck, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { filterWorldForAudience, type WeatherKind, type WorldDocumentV2 } from '@sceneweave/core'
-import { GENERATOR_PRESETS, generateProceduralWorld, type GeneratorArchetype, type GeneratorSize } from '@sceneweave/generators'
+import { GENERATOR_PRESETS, generateProceduralWorld, type GeneratorArchetype, type GeneratorSecretRoomDisplay, type GeneratorSize } from '@sceneweave/generators'
 import { STUDIO_PACK_LABELS } from './pack-registry.js'
 import { MapPreview } from './MapPreview.js'
 import { sceneEffects, weatherLabels } from './scene-effects.js'
 
 const covers = { interior: 'thumbs/fantasy.webp', dungeon: 'thumbs/ruins.webp', wilderness: 'thumbs/wilderness.webp', street: 'street-stage1.png' }
 const sizes = { small: '小', medium: '中', large: '大' } as const
+const initialPreset = GENERATOR_PRESETS[0]
 const randomSeed = () => Math.floor(Math.random() * 999999) + 1
 
 interface GeneratorModalProps {
@@ -18,12 +19,13 @@ interface GeneratorModalProps {
 
 export default function StudioGeneratorModal({ packId: initialPackId, onApply, onClose }: GeneratorModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
-  const [archetype, setArchetype] = useState<GeneratorArchetype>('interior')
+  const [archetype, setArchetype] = useState<GeneratorArchetype>(initialPreset.archetype)
   const [packId, setPackId] = useState(initialPackId)
   const [size, setSize] = useState<GeneratorSize>('medium')
   const [weather, setWeather] = useState<WeatherKind | 'auto'>('auto')
   const [seed, setSeed] = useState(() => String(randomSeed()))
-  const [includeSecretRoom, setSecretRoom] = useState<boolean>(GENERATOR_PRESETS[0].defaultSecretRoom)
+  const [includeSecretRoom, setSecretRoom] = useState<boolean>(initialPreset.defaultSecretRoom)
+  const [secretRoomDisplay, setSecretRoomDisplay] = useState<GeneratorSecretRoomDisplay>('conceal')
   const [error, setError] = useState('')
   useEffect(() => {
     const dialog = dialogRef.current
@@ -39,7 +41,8 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
     if (!validSeed) return null
     let world: WorldDocumentV2
     try {
-      world = generateProceduralWorld({ archetype, packId, size, seed: Number(seed), includeSecretRoom,
+      world = generateProceduralWorld({ archetype, packId, size, seed: Number(seed), includeSecretRoom: indoor && includeSecretRoom,
+        secretRoomDisplay: indoor ? secretRoomDisplay : undefined,
         weather: weather === 'auto' ? undefined : weather })
     } catch {
       return null
@@ -49,7 +52,7 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
     const privateEntities = [...player.rooms, ...player.props, ...player.lights, ...player.notes].filter(entity => entity.visibility === 'gm').length
     const hiddenOpenings = player.walls.flatMap(wall => wall.openings).filter(opening => opening.secret && !opening.revealed).length
     return { world, player, effects: sceneEffects(player), secretRooms, privateCount: privateEntities + hiddenOpenings }
-  }, [archetype, packId, size, seed, validSeed, includeSecretRoom, weather])
+  }, [archetype, packId, size, seed, validSeed, includeSecretRoom, indoor, secretRoomDisplay, weather])
 
   function generate(startIn3D: boolean) {
     if (!preview || preview.privateCount > 0) return
@@ -95,18 +98,27 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
         </div>
         <label className="sw-generator-secret" title={indoor ? undefined : '室内建筑与探索地城支持秘密藏室'}>
           <input type="checkbox" disabled={!indoor} checked={includeSecretRoom} onChange={event => setSecretRoom(event.target.checked)} />
-          生成带遮罩的秘密藏室
+          生成秘密藏室
         </label>
+        {indoor && includeSecretRoom && <label className="sw-generator-secret">
+          玩家图中的密室
+          <select value={secretRoomDisplay} onChange={event => setSecretRoomDisplay(event.currentTarget.value === 'fog' ? 'fog' : 'conceal')}>
+            <option value="conceal">隐藏存在</option>
+            <option value="fog">未知区域（实色迷雾）</option>
+          </select>
+        </label>}
         <div className="sw-generator-result">
           {preview && <MapPreview key={preview.world.id} label="生成地图的玩家预览" view={preview.player} gridVisible={false} />}
           <div className="sw-generator-preview" role="status">{preview ? <>
-            <div><strong>{preview.world.name}</strong> {preview.secretRooms > 0 && <span className="sw-tag">秘密藏室 × {preview.secretRooms}</span>}</div>
+            <div><strong>{preview.world.name}</strong></div>
             {town && archetype === 'street' ? <span>
               {preview.world.rooms.length} 户 · {preview.world.buildings.filter(b => b.roomIds.length > 1).length} 组连排
               {' · '}{preview.world.rooms.filter(r => r.frontage?.roof.style === 'flat').length} 座天台
             </span> : <span>房间 {preview.world.rooms.length} · 墙体 {preview.world.walls.length} · 物件 {preview.world.props.length} · 灯光 {preview.world.lights.length}</span>}
             <span className="sw-showcase-tags">{preview.effects.labels.map(label => <span className="sw-tag" key={label}>{label}</span>)}</span>
-            <small><ShieldCheck size={15} aria-hidden="true" /> 玩家可见 {preview.player.rooms.length} 个房间 · {preview.privateCount === 0 ? '保密实体零泄漏' : `检测到 ${preview.privateCount} 个保密实体`}</small>
+            <small><ShieldCheck size={15} aria-hidden="true" /> 玩家可见 {preview.player.rooms.length} 个房间
+              {preview.privateCount ? ` · 检测到 ${preview.privateCount} 个保密实体`
+                : preview.secretRooms > 0 && ` · 已隐藏 ${preview.secretRooms} 间密室，请核对玩家预览`}</small>
           </> : validSeed ? '当前参数无法生成有效布局，请更换种子或地图大小。' : '请输入有效的整数种子。'}</div>
         </div>
         {error && <p className="sw-error-banner" role="alert">{error}</p>}

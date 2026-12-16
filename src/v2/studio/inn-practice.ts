@@ -2,7 +2,7 @@ import {
   clampOpeningOnWall, pointInPolygonMm, wallLengthMm, type PointMm, type RoomV2, type WallV2, type WorldViewV2,
 } from '@sceneweave/core'
 
-export const innPlan = new URL('../../../docs/reference/riverside-inn.svg', import.meta.url).href
+export { innPlan } from './studio-types.js'
 
 function roomPlan(name: string, hint: string, x: number, y: number, width: number, height: number) {
   return {
@@ -83,7 +83,7 @@ export function innStep(view: WorldViewV2, player: WorldViewV2) {
   const outside = player.walls.filter(w => exterior.has(w.id)).flatMap(w => w.openings)
   if (!outside.some(o => o.kind === 'door')) return step(6, '开正门', '选门工具，点大厅下方外墙的中段。', '使用门工具', { kind: 'tool', tool: 'door' })
   if (!outside.some(o => o.kind === 'window')) return step(7, '加一扇窗', '选窗工具，点大厅左侧的外墙。', '使用窗工具', { kind: 'tool', tool: 'window' })
-  if (!player.props.some(p => !p.token && p.roomId === hall.id)) return step(8, '布置大厅', '选一套桌凳，点击大厅内部放置。按 R 可旋转。', '选用长桌双凳', { kind: 'tool', tool: 'prop' })
+  if (!player.props.some(p => !p.token && p.roomId === hall.id)) return step(8, '布置大厅', '选用长桌双凳，用画布上方的「旋转」调整朝向，再点按大厅内的落点。', '选用长桌双凳', { kind: 'tool', tool: 'prop' })
   if (player.floor.underlay) return step(9, '检查底图', '目前玩家也能看到底图。请核对底图上的标注。', '检查保密设置', { kind: 'privacy' })
   return step(9, '预览玩家图', '确认正门、账房门和桌凳清楚，库房和暗门看不见。可以直接下载 2D 图，也能切到 3D 查看。', '查看玩家图', { kind: 'preview' })
 }

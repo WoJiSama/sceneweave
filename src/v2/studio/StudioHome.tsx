@@ -1,4 +1,4 @@
-import { ChessKnight, ClipboardPaste, Map, Plus, Sparkles, Upload } from 'lucide-react'
+import { ArrowRight, ChessKnight, ClipboardPaste, ImagePlus, Map, Plus, Sparkles, Upload } from 'lucide-react'
 import { useRef } from 'react'
 import type { ChangeEvent, KeyboardEvent } from 'react'
 import { StudioMapDirectory } from './StudioMapDirectory.js'
@@ -6,7 +6,7 @@ import type { StudioMapDirectoryProps } from './StudioMapDirectory.js'
 import { StudioTokenHome, type StudioTokenHomeProps } from './StudioTokenHome.js'
 import { StudioHomeStatus, StudioStarterCards, type HomeActionError } from './studio-home-ui.js'
 import { useHomeIntent, type HomeIntentHandlers } from './studio-loading.js'
-import type { StarterShowcaseKey } from './studio-types.js'
+import { innPlan, type StarterShowcaseKey } from './studio-types.js'
 
 const tabs = ['maps', 'tokens'] as const
 export type HomeTab = typeof tabs[number]
@@ -24,8 +24,10 @@ interface StudioHomeProps {
   prefetchMaps: () => void
   prefetchTokens: () => void
   onOpenNewMap: (containerId: string | null) => void
+  onOpenInnPractice: () => void
   onOpenShowcase: (key: StarterShowcaseKey, startIn3D?: boolean) => void
-  onImportArchiveFile: (file: File, containerId: string | null) => void
+  onImportMapFile: (file: File, containerId: string | null) => void
+  recentMap?: { id: string; name: string }
   onOpenGenerator: () => void
   onOpenBlueprintImport: () => void
 }
@@ -41,7 +43,7 @@ const SHOWCASES: readonly { key: StarterShowcaseKey; title: string; thumb: strin
   },
   {
     key: 'ruins', title: '旧墓库', thumb: 'ruins.webp',
-    tags: ['地下遗迹', '秘密藏室', '零泄漏遮罩'],
+    tags: ['地下遗迹', '秘密藏室', '不透明遮罩'],
   },
   {
     key: 'cyberpunk-hub', title: '冷媒转运枢纽', thumb: 'cyberpunk.webp',
@@ -59,10 +61,12 @@ export function StudioShowcases({ disabled, intent, onOpenShowcase }: {
 }
 
 export function StudioHome(props: StudioHomeProps) {
-  const archiveInput = useRef<HTMLInputElement>(null)
-  const archiveContainer = useRef<string | null>(null)
+  const mapInput = useRef<HTMLInputElement>(null)
+  const imageInput = useRef<HTMLInputElement>(null)
+  const importContainer = useRef<string | null>(null)
   const isBusy = Boolean(props.busyLabel)
   const mapsActive = props.tab === 'maps'
+  const recentMap = props.recentMap
   const mapIntent = useHomeIntent(props.prefetchMaps, mapsActive && !isBusy && !props.modalOpen)
   const tokenIntent = useHomeIntent(props.prefetchTokens, !mapsActive && !isBusy && !props.modalOpen)
 
@@ -77,15 +81,15 @@ export function StudioHome(props: StudioHomeProps) {
     event.currentTarget.querySelector<HTMLButtonElement>(`#sw-home-tab-${next}`)?.focus()
   }
 
-  function importArchive(event: ChangeEvent<HTMLInputElement>) {
+  function importFile(event: ChangeEvent<HTMLInputElement>, target: string | null) {
     const file = event.currentTarget.files?.[0]
     event.currentTarget.value = ''
-    if (file) props.onImportArchiveFile(file, archiveContainer.current)
+    if (file) props.onImportMapFile(file, target)
   }
 
-  function chooseArchive(containerId: string | null) {
-    archiveContainer.current = containerId
-    archiveInput.current?.click()
+  function chooseMapFile(containerId: string | null) {
+    importContainer.current = containerId
+    mapInput.current?.click()
   }
 
   return (
@@ -121,19 +125,40 @@ export function StudioHome(props: StudioHomeProps) {
                 <p>绘制 2D 战术图，在同一场景中搭建 3D 沙盘。</p>
               </div>
               <div className="sw-home-actions">
-                <button type="button" className="sw-button sw-button-primary" disabled={isBusy} aria-haspopup="dialog"
+                <button type="button" className={`sw-button${recentMap ? '' : ' sw-button-primary'}`} disabled={isBusy} aria-haspopup="dialog"
                   onClick={() => props.onOpenNewMap(null)} {...mapIntent}><Plus size={17} aria-hidden="true" /> 新建地图</button>
+                <button type="button" className="sw-button" disabled={isBusy} onClick={() => imageInput.current?.click()}>
+                  <ImagePlus size={17} aria-hidden="true" /> 从图片开始
+                </button>
+                <input ref={imageInput} type="file" accept="image/png,image/jpeg,image/webp" aria-label="选择参考图片"
+                  hidden disabled={isBusy} onChange={event => importFile(event, null)} />
                 <button type="button" className="sw-button" disabled={isBusy} aria-haspopup="dialog"
                   onClick={props.onOpenGenerator} {...mapIntent}><Sparkles size={17} aria-hidden="true" /> 参数生成地图</button>
                 <button type="button" className="sw-button" disabled={isBusy}
-                  title="导入织境工程、Universal VTT 地图或 JSON 蓝图" onClick={() => chooseArchive(null)}>
+                  title="导入参考图片、织境工程、Universal VTT 地图或 JSON 蓝图" onClick={() => chooseMapFile(null)}>
                   <Upload size={17} aria-hidden="true" /> 导入地图 / 工程
                 </button>
-                <input ref={archiveInput} type="file" accept=".zip,.json,.dd2vtt,.uvtt,.df2vtt" hidden disabled={isBusy} onChange={importArchive} />
+                <input ref={mapInput} type="file" accept=".zip,.json,.dd2vtt,.uvtt,.df2vtt,image/png,image/jpeg,image/webp"
+                  aria-label="选择要导入的地图或工程" hidden disabled={isBusy} onChange={event => importFile(event, importContainer.current)} />
                 <button type="button" className="sw-button" disabled={isBusy} aria-haspopup="dialog"
                   onClick={props.onOpenBlueprintImport} {...mapIntent}><ClipboardPaste size={17} aria-hidden="true" /> 粘贴蓝图 JSON</button>
               </div>
             </header>
+
+            <div className="sw-home-start">
+              {recentMap && <button type="button" className="sw-button sw-button-primary sw-home-start-card" disabled={isBusy}
+                onClick={() => props.directory.onOpenMap(recentMap.id)} {...mapIntent}>
+                <Map size={24} aria-hidden="true" />
+                <span><strong>继续上次</strong><small>{recentMap.name || '未命名工程'}</small></span>
+                <ArrowRight size={17} aria-hidden="true" />
+              </button>}
+              <button type="button" className="sw-button sw-home-start-card" disabled={isBusy} aria-haspopup="dialog"
+                onClick={props.onOpenInnPractice} {...mapIntent}>
+                <img src={innPlan} width={72} height={48} alt="" />
+                <span><strong>跟画旅店</strong><small>从房间、门窗画到第一张玩家图</small></span>
+                <ArrowRight size={17} aria-hidden="true" />
+              </button>
+            </div>
 
             <section className="sw-home-section" aria-labelledby="sw-showcase-heading">
               <h2 id="sw-showcase-heading">精选示范场景</h2>
@@ -141,7 +166,7 @@ export function StudioHome(props: StudioHomeProps) {
             </section>
 
             <StudioMapDirectory {...props.directory} busy={isBusy} intent={mapIntent}
-              onCreateMap={props.onOpenNewMap} onImportMap={chooseArchive} />
+              onCreateMap={props.onOpenNewMap} onImportMap={chooseMapFile} />
           </>}
         </div>
         <div role="tabpanel" id="sw-home-panel-tokens" aria-labelledby="sw-home-tab-tokens" hidden={mapsActive}>

@@ -1,11 +1,15 @@
 import type { Audience, MapTokenPlacementV2, PropCategory, PropGlowV2, PropV2, TacticalGridV2, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
 import type { MapArchiveScope, MapLinkV2, MapLocationV2, MapSummaryV2, StoredMiniature } from '@sceneweave/storage'
 import type { StudioExtensionHost } from './extension-host.js'
+import type { UnderlayImage } from './underlay-import.js'
 
 export type StudioViewMode = '2d' | 'split' | '3d'
-export type StudioPanelTab = 'build' | 'terrain' | 'props' | 'atmosphere' | 'layers' | 'privacy' | 'extensions'
+export type StudioPanelTab = 'inspect' | 'layers' | 'scene' | 'extensions'
 export type StarterShowcaseKey = 'fantasy' | 'wilderness' | 'ruins' | 'cyberpunk-hub'
 export type BlankStarterKey = 'outdoor' | 'indoor' | 'cyberpunk'
+export type StudioNewMapEntry = { kind: 'practice' } | { kind: 'image'; reference: { image: UnderlayImage; fileName: string } }
+
+export const innPlan = new URL('../../../docs/reference/riverside-inn.svg', import.meta.url).href
 
 export interface BlankMapSize {
   widthMm?: number
@@ -57,5 +61,5 @@ export interface StudioBlueprintModalProps {
   open: boolean
   doc: WorldDocumentV2
   onClose: () => void
-  onApplyBlueprint: (nextDoc: WorldDocumentV2) => void
+  onApplyBlueprint: (nextDoc: WorldDocumentV2) => boolean | void
 }

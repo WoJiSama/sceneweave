@@ -44,6 +44,8 @@ export function GridDialog({ view, store, onClose }: MapSetupProps) {
   const [presetId, setPresetId] = useState(0)
   const [error, setError] = useState('')
   const bounds = view.boundsMm
+  const currentGridDescription = gridDescription(bounds, initial)
+  const previewGridDescription = gridDescription(bounds, grid)
   function savePresets(items: Preset[]) {
     try {
       localStorage.setItem(presetKey, JSON.stringify(items))
@@ -79,9 +81,10 @@ export function GridDialog({ view, store, onClose }: MapSetupProps) {
           onChange={mm => setGrid({ ...grid, originMm: { ...grid.originMm, [axis]: mm } })} />)}
         <button type="button" className="sw-button" onClick={() => setGrid({ ...grid, originMm: { x: bounds.x, y: bounds.y } })}>对齐左上角</button>
       </div>
-      <p>在预览中点选或拖动原点，滚轮放大。{grid.kind === 'hex' ? '尖顶六边形以格心为原点，格距为横向两格中心距离。' : '调整将同步到所有楼层，建筑位置和大小保持不变。'}</p>
+      <p>在预览中点选或拖动原点，滚轮放大。{grid.kind === 'hex' ? '尖顶六边形以格心为原点，格距为横向两格中心距离。' : '「对齐左上角」以当前地图左上角为原点。网格调整同步到所有楼层。'}</p>
       <output className="sw-measure-readout">
-        {formatSize(bounds.width, bounds.height, grid, 'm')} · {gridDescription(bounds, initial)} → {gridDescription(bounds, grid)}
+        {formatSize(bounds.width, bounds.height, grid, 'm')} · {currentGridDescription}
+        {previewGridDescription !== currentGridDescription && <> → {previewGridDescription}</>}
       </output>
       <details>
         <summary>个人网格预设（{presets.length}）</summary>

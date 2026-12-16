@@ -1,0 +1,119 @@
+.sw-tool-rail.sw-map-tool-rail {
+  flex-direction: column;
+  width: 64px;
+  max-height: calc(100dvh - var(--sw-top) - 104px);
+  gap: 3px;
+  padding: 4px 3px;
+  overflow: hidden auto;
+  scroll-padding: 4px;
+}
+
+.sw-map-tool-group {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sw-map-tool-group + .sw-map-tool-group {
+  padding-top: 2px;
+  border-top: 1px solid var(--sw-line);
+}
+
+.sw-map-tool-heading {
+  padding-inline: 3px;
+  color: var(--sw-muted);
+  font-size: 10px;
+  line-height: 12px;
+  white-space: nowrap;
+}
+
+.sw-map-tool-buttons {
+  display: flex;
+  flex-direction: column;
+}
+
+.sw-map-tool-rail .sw-map-tool-button {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 25px;
+  padding: 0 2px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--sw-text);
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.sw-map-tool-button svg {
+  flex: none;
+  color: var(--sw-muted);
+}
+
+.sw-map-tool-rail .sw-map-tool-button:hover {
+  background: rgb(255 233 197 / 10%);
+}
+
+.sw-map-tool-rail .sw-map-tool-button[aria-pressed="true"] {
+  border-color: var(--sw-gold);
+  background: var(--sw-gold-soft);
+  color: var(--sw-gold);
+}
+
+.sw-map-tool-button[aria-pressed="true"] svg { color: inherit; }
+
+.sw-map-tool-button:focus-visible {
+  outline: 2px solid var(--sw-text);
+  outline-offset: -2px;
+}
+
+@media (min-width: 961px) and (min-height: 800px) {
+  .sw-map-tool-rail .sw-map-tool-button { min-height: clamp(29px, 3.6dvh, 37px); font-size: 13px; }
+  .sw-map-tool-heading { font-size: 11px; line-height: 15px; }
+}
+
+@media (min-width: 961px) and (max-height: 710px) {
+  .sw-tool-rail.sw-map-tool-rail {
+    /* Let the last button scroll above the floating floor controls. */
+    padding-bottom: 20px;
+    scroll-padding-bottom: 20px;
+  }
+}
+
+@media (max-width: 960px) {
+  .sw-tool-rail.sw-map-tool-rail {
+    flex-direction: row;
+    width: max-content;
+    height: 52px;
+    max-height: none;
+    gap: 4px;
+    padding: 2px 4px;
+    overflow: auto hidden;
+  }
+
+  .sw-map-tool-heading { display: none; }
+
+  .sw-map-tool-group { flex-direction: row; }
+
+  .sw-map-tool-group + .sw-map-tool-group {
+    padding-top: 0;
+    padding-inline-start: 4px;
+    border-top: 0;
+    border-inline-start: 1px solid var(--sw-line);
+  }
+
+  .sw-map-tool-buttons {
+    flex-direction: row;
+    gap: 2px;
+  }
+
+  .sw-map-tool-rail .sw-map-tool-button {
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    min-width: 44px;
+  }
+}

@@ -146,7 +146,7 @@ class ProjectDatabase extends Dexie {
       await transaction.table<ProjectRow>('projects').each(row => {
         if (row.doc?.id !== row.id || !Array.isArray(row.doc.floors)
           || !Array.isArray(row.doc.rooms) || !Array.isArray(row.doc.props)) return
-        summaries.push(makeSummary(row.doc, null, row.updatedAt ?? 0))
+        summaries.push(makeMapSummary(row.doc, null, row.updatedAt ?? 0))
       })
       await transaction.table<MapSummaryV2>('mapSummaries').bulkPut(summaries)
     })
@@ -173,7 +173,7 @@ async function openProjectDatabase(): Promise<ProjectDatabase | undefined> {
   }
 }
 
-function makeSummary(doc: WorldDocumentV2, containerId: string | null, updatedAt = Date.now()): MapSummaryV2 {
+export function makeMapSummary(doc: WorldDocumentV2, containerId: string | null, updatedAt = Date.now()): MapSummaryV2 {
   return {
     id: doc.id, name: doc.name, packId: doc.packId, updatedAt,
     containerId: doc.packId === 'miniatures' ? null : containerId,
@@ -294,9 +294,16 @@ function compareSummaries(a: ProjectSummaryV2, b: ProjectSummaryV2) {
   return b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)
 }
 
+export class ProjectSaveConflictError extends Error {
+  constructor() {
+    super('此工程的本机存档已在另一窗口更改。')
+    this.name = 'ProjectSaveConflictError'
+  }
+}
+
 function verifyExpectedProject(current: WorldDocumentV2 | undefined, expected: WorldDocumentV2 | null): void {
   if (!sameJsonValue(current ?? null, expected)) {
-    throw new Error('此地图已在另一窗口更改。请导出当前地图副本以保留修改。')
+    throw new ProjectSaveConflictError()
   }
 }
 
@@ -355,7 +362,7 @@ export function createProjectStorage() {
     if (!db) {
       if (expected !== undefined) verifyExpectedProject(memory.get(world.id)?.doc, expected)
       if (containerId != null && !containers.has(containerId)) throw new Error('找不到目标工程或分组。')
-      const summary = makeSummary(world, containerId === undefined ? summaries.get(world.id)?.containerId ?? null : containerId)
+      const summary = makeMapSummary(world, containerId === undefined ? summaries.get(world.id)?.containerId ?? null : containerId)
       memory.set(world.id, { id: world.id, doc: world })
       summaries.set(world.id, summary)
       return structuredClone(summary)
@@ -365,7 +372,7 @@ export function createProjectStorage() {
       if (containerId != null && !(await db.containers.get(containerId))) throw new Error('找不到目标工程或分组。')
       const [previous, previousSummary] = await Promise.all([db.projects.get(world.id), db.mapSummaries.get(world.id)])
       if (expected !== undefined) verifyExpectedProject(await restoreProject(previous, db, world.id), expected)
-      const summary = makeSummary(world, containerId === undefined ? previousSummary?.containerId ?? null : containerId)
+      const summary = makeMapSummary(world, containerId === undefined ? previousSummary?.containerId ?? null : containerId)
       await persistProject(db, project, previous)
       await db.mapSummaries.put(summary)
       return summary
@@ -551,7 +558,7 @@ export function createProjectStorage() {
     const importedLinks = batch.links.map(parseMapLinkV2)
     const importedMaps = batch.maps.map(({ doc, containerId }) => {
       const world = parseWorldBlueprint(doc)
-      return { world, media: checkProjectMedia(world), summary: makeSummary(world, containerId) }
+      return { world, media: checkProjectMedia(world), summary: makeMapSummary(world, containerId) }
     })
     const importedWorlds = new Map(importedMaps.map(({ world }) => [world.id, world]))
     const db = await getDatabase()

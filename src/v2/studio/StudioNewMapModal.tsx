@@ -1,11 +1,11 @@
 import { Grid2X2, Image, Layers, LockKeyhole, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
-import { createBlankWorld, getTacticalGrid, mapLengthToMm, type TacticalGridV2 } from '@sceneweave/core'
+import { createBlankWorld, getTacticalGrid, mapLengthToMm, measureGridBounds, type TacticalGridV2 } from '@sceneweave/core'
 import { formatLength, formatSize, GridSizeField, UnitField, unitLabels } from './MapUnits.js'
 import { StudioShowcases } from './StudioHome.js'
 import { StudioHomeStatus, type HomeActionError } from './studio-home-ui.js'
-import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey } from './studio-types.js'
+import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioNewMapEntry } from './studio-types.js'
 import type { UnderlayGridSuggestion } from './underlay-grid.js'
 import { prepareUnderlayMap, readUnderlayImage, type UnderlayImage, type UnderlayMapDraft } from './underlay-import.js'
 import { innPlan } from './inn-practice.js'
@@ -34,6 +34,7 @@ async function innReference() {
 }
 
 interface StudioNewMapModalProps {
+  entry?: StudioNewMapEntry
   busyLabel: string | null
   error: HomeActionError | null
   onClose: () => void
@@ -51,33 +52,106 @@ function readSizeMm(value: string, grid: TacticalGridV2, fallback: number) {
   } catch { return null }
 }
 
-function UnderlayGridFields({ suggestion, widthPx, heightPx, grid, disabled, onApply }: {
+interface UnderlayGridChoice {
+  columns: string
+  originPx: UnderlayGridSuggestion['originPx']
+  alignedAspectRatio?: number
+}
+
+function UnderlayGridOption({ label, image, draft, checked, onSelect }: {
+  label: string
+  image: UnderlayImage
+  draft: UnderlayMapDraft | null
+  checked: boolean
+  onSelect: () => void
+}) {
+  const descriptionId = useId()
+  const bounds = draft && { x: 0, y: 0, width: draft.size.widthMm, height: draft.size.heightMm }
+  const measurement = draft && bounds && measureGridBounds(bounds, draft.size.grid)
+  const frame = measurement?.paddedBoundsMm ?? bounds
+  const imageBounds = draft?.underlay.boundsMm
+  const scale = frame && Math.min(118 / frame.width, 60 / frame.height)
+
+  return <label className="sw-new-map-grid-option">
+    <span><input type="radio" name="underlay-grid-origin" checked={checked} onChange={onSelect}
+      aria-label={label} aria-describedby={descriptionId} />{label}</span>
+    {draft && measurement && frame && imageBounds && scale ? <>
+      <span className="sw-new-map-grid-thumbnail" aria-hidden="true">
+        <span style={{ width: frame.width * scale, height: frame.height * scale }}>
+          <img src={image.asset.dataUrl} alt="" style={{
+            left: -frame.x * scale, top: -frame.y * scale,
+            width: imageBounds.width * scale, height: imageBounds.height * scale,
+          }} />
+        </span>
+      </span>
+      <span id={descriptionId} className="sw-muted sw-new-map-grid-count">
+        <span>整格 {measurement.columns} × {measurement.rows} 格</span>
+        <span>补齐后 {formatSize(frame.width, frame.height, draft.size.grid, 'cell')}</span>
+      </span>
+    </> : <span id={descriptionId} className="sw-muted">请输入有效的格数和原点。</span>}
+  </label>
+}
+
+function UnderlayGridFields({ suggestion, image, grid, disabled, onApply }: {
   suggestion: UnderlayGridSuggestion
-  widthPx: number
-  heightPx: number
+  image: UnderlayImage
   grid: TacticalGridV2
   disabled: boolean
-  onApply: (columns: string, originPx: UnderlayGridSuggestion['originPx']) => void
+  onApply: (choice: UnderlayGridChoice) => void
 }) {
   const display = (value: number) => String(Number(value.toFixed(4)))
   const [columns, setColumns] = useState(() => display(suggestion.columns))
   const [originX, setOriginX] = useState(() => display(suggestion.originPx.x))
   const [originY, setOriginY] = useState(() => display(suggestion.originPx.y))
-  const x = Number(originX), y = Number(originY)
-  const knownWidthMm = readSizeMm(columns, { ...grid, unit: 'cell' }, 0)
-  const valid = knownWidthMm && originX !== '' && originY !== '' && x >= 0 && x < widthPx && y >= 0 && y < heightPx
+  const [alignEdges, setAlignEdges] = useState(true)
+  const { columns: edgeColumns, rows: edgeRows } = suggestion.edgeAlignment
+  const alignedColumns = display(edgeColumns ?? suggestion.columns)
+  const measured: UnderlayGridChoice = { columns, originPx: { x: Number(originX), y: Number(originY) } }
+  const aligned: UnderlayGridChoice = {
+    columns: alignedColumns,
+    originPx: {
+      x: edgeColumns === null ? Number(display(suggestion.originPx.x)) : 0,
+      y: edgeRows === null ? Number(display(suggestion.originPx.y)) : 0,
+    },
+    alignedAspectRatio: edgeRows === null ? undefined : edgeRows / Number(alignedColumns),
+  }
+
+  function preview(choice: UnderlayGridChoice) {
+    const cellGrid = { ...grid, unit: 'cell' } as const
+    const widthMm = readSizeMm(choice.columns, cellGrid, 0)
+    return widthMm ? prepareUnderlayMap(image, defaultUnderlayBounds, cellGrid, widthMm, choice.originPx, choice.alignedAspectRatio) : null
+  }
+
+  const measuredDraft = originX !== '' && originY !== '' ? preview(measured) : null
+  const alignedDraft = edgeColumns !== null || edgeRows !== null ? preview(aligned) : null
+  const chosen = alignEdges && alignedDraft ? aligned : measured
+  const chosenDraft = alignEdges && alignedDraft ? alignedDraft : measuredDraft
 
   return <div className="sw-new-map-detected-grid">
     <label className="sw-field"><span>建议横向格数</span>
-      <input type="number" min="0" step="any" disabled={disabled} value={columns} onChange={event => setColumns(event.currentTarget.value)} />
+      <input type="number" min="0" step="any" disabled={disabled} value={columns} onChange={event => {
+        setColumns(event.currentTarget.value)
+        setAlignEdges(false)
+      }} />
     </label>
     <label className="sw-field"><span>原点 X（像素）</span>
-      <input type="number" min="0" max={widthPx} step="any" disabled={disabled} value={originX} onChange={event => setOriginX(event.currentTarget.value)} />
+      <input type="number" min="0" max={image.width} step="any" disabled={disabled} value={originX} onChange={event => {
+        setOriginX(event.currentTarget.value)
+        setAlignEdges(false)
+      }} />
     </label>
     <label className="sw-field"><span>原点 Y（像素）</span>
-      <input type="number" min="0" max={heightPx} step="any" disabled={disabled} value={originY} onChange={event => setOriginY(event.currentTarget.value)} />
+      <input type="number" min="0" max={image.height} step="any" disabled={disabled} value={originY} onChange={event => {
+        setOriginY(event.currentTarget.value)
+        setAlignEdges(false)
+      }} />
     </label>
-    <button type="button" className="sw-button" disabled={disabled || !valid} onClick={() => onApply(columns, { x, y })}>采用建议</button>
+    {alignedDraft && <fieldset className="sw-new-map-grid-options" aria-label="网格原点方案" disabled={disabled}>
+      <UnderlayGridOption label="对齐图片边缘" image={image} draft={alignedDraft} checked={alignEdges} onSelect={() => setAlignEdges(true)} />
+      <UnderlayGridOption label="保留偏移" image={image} draft={measuredDraft} checked={!alignEdges} onSelect={() => setAlignEdges(false)} />
+      <p className="sw-muted">上方可以修改识别值，预览中的留白对应导出补齐范围。</p>
+    </fieldset>}
+    <button type="button" className="sw-button sw-new-map-apply-grid" disabled={disabled || !chosenDraft} onClick={() => onApply(chosen)}>采用建议</button>
   </div>
 }
 
@@ -94,9 +168,10 @@ function UnderlayMapForm({ image, fileName, disabled, onReplace, onCreate }: {
   const [detecting, setDetecting] = useState(false)
   const [suggestion, setSuggestion] = useState<UnderlayGridSuggestion | null | undefined>(undefined)
   const [originPx, setOriginPx] = useState<UnderlayGridSuggestion['originPx'] | null>(null)
+  const [alignedAspectRatio, setAlignedAspectRatio] = useState<number>()
   const knownWidthMm = readSizeMm(width, grid, 0)
   const draft = knownWidthMm === null ? null
-    : prepareUnderlayMap(image, defaultUnderlayBounds, grid, knownWidthMm || undefined, originPx ?? undefined)
+    : prepareUnderlayMap(image, defaultUnderlayBounds, grid, knownWidthMm || undefined, originPx ?? undefined, alignedAspectRatio)
 
   function changeUnit(unit: TacticalGridV2['unit']) {
     if (knownWidthMm) setWidth(formatLength(knownWidthMm, unit, grid.sizeMm, 12))
@@ -140,6 +215,7 @@ function UnderlayMapForm({ image, fileName, disabled, onReplace, onCreate }: {
           value={width} onChange={event => {
             const value = event.currentTarget.value
             setWidth(value)
+            setAlignedAspectRatio(undefined)
             if (value === '') setOriginPx(null)
           }} />
       </label>
@@ -156,11 +232,12 @@ function UnderlayMapForm({ image, fileName, disabled, onReplace, onCreate }: {
             : suggestion && `建议每格约 ${Number(suggestion.pixelsPerCell.toFixed(2))} 像素`}
         </span>
       </div>
-      {suggestion && <UnderlayGridFields suggestion={suggestion} widthPx={image.width} heightPx={image.height}
-        grid={grid} disabled={disabled} onApply={(columns, origin) => {
+      {suggestion && <UnderlayGridFields suggestion={suggestion} image={image}
+        grid={grid} disabled={disabled} onApply={({ columns, originPx, alignedAspectRatio }) => {
           setGrid({ ...grid, unit: 'cell' })
           setWidth(columns)
-          setOriginPx(origin)
+          setOriginPx(originPx)
+          setAlignedAspectRatio(alignedAspectRatio)
         }} />}
     </div>
     <output className="sw-new-map-size" aria-live="polite">
@@ -181,16 +258,16 @@ function UnderlayMapForm({ image, fileName, disabled, onReplace, onCreate }: {
 }
 
 export default function StudioNewMapModal({
-  busyLabel, error, onClose, onCreateBlank, onCreateFromUnderlay, onOpenShowcase, onStartInn,
+  entry, busyLabel, error, onClose, onCreateBlank, onCreateFromUnderlay, onOpenShowcase, onStartInn,
 }: StudioNewMapModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
-  const [mode, setMode] = useState<'blank' | 'underlay' | 'template' | null>(null)
+  const [mode, setMode] = useState<'blank' | 'underlay' | 'template' | null>(entry?.kind === 'image' ? 'underlay' : null)
   const [theme, setTheme] = useState<BlankStarterKey>('indoor')
   const [grid, setGrid] = useState(() => getTacticalGrid({}))
   const [width, setWidth] = useState('')
   const [depth, setDepth] = useState('')
-  const [reference, setReference] = useState<{ image: UnderlayImage; fileName: string } | null>(null)
+  const [reference, setReference] = useState<{ image: UnderlayImage; fileName: string } | null>(entry?.kind === 'image' ? entry.reference : null)
   const [readingImage, setReadingImage] = useState(false)
   const [imageError, setImageError] = useState<string | null>(null)
   const isBusy = Boolean(busyLabel)
@@ -267,13 +344,13 @@ export default function StudioNewMapModal({
       onClick={event => { if (event.target === event.currentTarget) dismiss() }}>
       <div className="sw-modal">
         <header className="sw-modal-header">
-          <h2 id="sw-new-map-title">新建地图</h2>
+          <h2 id="sw-new-map-title">{entry?.kind === 'practice' ? '跟画旅店' : '新建地图'}</h2>
           <button type="button" className="sw-icon-button" aria-label="关闭" onClick={dismiss} disabled={isBusy}>
             <X size={19} aria-hidden="true" />
           </button>
         </header>
         <div className="sw-modal-body">
-          <div className="sw-new-map-modes">
+          {entry?.kind !== 'practice' && <div className="sw-new-map-modes">
             <button type="button" className="sw-button" disabled={disabled} aria-pressed={mode === 'blank'}
               aria-labelledby="sw-new-map-blank" aria-describedby="sw-new-map-blank-hint" onClick={() => setMode('blank')}>
               <Grid2X2 size={23} aria-hidden="true" />
@@ -295,7 +372,7 @@ export default function StudioNewMapModal({
               <strong id="sw-new-map-template">使用模板</strong>
               <span id="sw-new-map-template-hint">复制示范场景来改造</span>
             </button>
-          </div>
+          </div>}
 
           {!mode && <section className="sw-inn-start" aria-label="首次制图练习">
             <img src={innPlan} alt="河畔旅店一层平面图" />

@@ -3,7 +3,7 @@ import { IDBDatabase, IDBFactory, IDBKeyRange } from 'fake-indexeddb'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, WorldStore } from '@sceneweave/core'
 import {
-  createProjectStorage, getIncomingMapLinks, resolveMapLocation,
+  createProjectStorage, getIncomingMapLinks, ProjectSaveConflictError, resolveMapLocation,
   type MapContainerV2, type MapLinkV2,
 } from './project-db.js'
 
@@ -289,7 +289,9 @@ describe('map directory storage', () => {
       second.saveProject({ ...previous, name: '二号窗口' }, undefined, previous),
     ])
     expect(writes.filter(result => result.status === 'fulfilled')).toHaveLength(1)
-    expect(writes.filter(result => result.status === 'rejected')).toHaveLength(1)
+    const rejected = writes.filter(result => result.status === 'rejected')
+    expect(rejected).toHaveLength(1)
+    expect(rejected[0].reason).toBeInstanceOf(ProjectSaveConflictError)
     const saved = await storage.loadProject(doc.id)
     expect((await storage.listDirectory()).maps[0].name).toBe(saved?.name)
   })

@@ -1,9 +1,11 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { filterWorldForAudience, type BoundsMm, type PointMm, type WorldStore, type WorldViewV2 } from '@sceneweave/core'
+import { createBlankWorld, filterWorldForAudience, WorldStore, type BoundsMm, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import type { MapLinkV2 } from '@sceneweave/storage'
 import { clampPoint, MapPreview } from './MapPreview.js'
 import { MapRegions } from './MapRegions.js'
 import { StudioDialog } from './StudioModals.js'
+import { catalogProp } from './furniture.js'
+import { getPropCatalogItem } from './prop-catalog.js'
 import type { StudioAtlasProps } from './studio-types.js'
 
 const center = (b: BoundsMm) => ({ x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) })
@@ -18,7 +20,11 @@ interface DialogProps extends Props {
 
 export default function MapLinkDialog({ atlas, view, doorId, onClose, store, onFocus, onShare, assemblyPanel }: DialogProps) {
   const [panel, setPanel] = useState<'links' | 'regions' | 'buildings'>('links')
-  const [editing, setEditing] = useState<MapLinkV2 | 'new' | null>(doorId ? 'new' : null)
+  const [editing, setEditing] = useState<MapLinkV2 | 'new' | null>(doorId
+    ? atlas.links.find(l => l.source.mapId === view.sourceId && l.source.kind === 'door' && l.source.openingId === doorId) ?? 'new' : null)
+  const [creating, setCreating] = useState(false)
+  const [createdId, setCreatedId] = useState('')
+  const [issue, setIssue] = useState('')
   const maps = atlas.maps.filter(item => item.id !== view.sourceId && item.packId !== 'miniatures')
   const [mapId, setMapId] = useState(maps[0]?.id ?? '')
   const links = atlas.links.filter(link => link.source.mapId === view.sourceId && link.source.floorId === view.floor.id
@@ -69,8 +75,23 @@ export default function MapLinkDialog({ atlas, view, doorId, onClose, store, onF
           </div>
         })}
       </fieldset>
-      {maps.length === 0 ? <p>从首页再创建或导入一张地图后，就能设置往返入口。</p>
-        : editing ? <LinkForm key={editing === 'new' ? 'new' : editing.id} existing={editing === 'new' ? undefined : editing}
+      {doorId && editing === 'new' && atlas.onSaveAssemblyMap && !createdId && <div className="sw-modal-actions">
+        <button type="button" className="sw-button" disabled={creating || atlas.busy} onClick={async () => {
+          setCreating(true)
+          try {
+            const shop = createShopInterior(view.packId)
+            await atlas.onSaveAssemblyMap!(shop)
+            setCreatedId(shop.id)
+            setMapId(shop.id)
+          } catch { setIssue('无法创建独立商店，请检查本地存储。') }
+          finally { setCreating(false) }
+        }}>新建商店地图</button>
+        <span>先保存一张独立地图，再确认入口和返回位置。</span>
+      </div>}
+      {issue && <p className="sw-error-banner" role="alert">{issue}</p>}
+      {maps.length === 0 ? !doorId && <p>从首页再创建或导入一张地图后，就能设置往返入口。</p>
+        : editing ? <LinkForm key={editing === 'new' ? 'new' + createdId : editing.id} existing={editing === 'new' ? undefined : editing}
+          shop={!!createdId && mapId === createdId}
           view={view} atlas={atlas} doorId={doorId} initialMapId={mapId} onClose={() => setEditing(null)} />
         : <button type="button" className="sw-button sw-button-primary" onClick={() => setEditing('new')}>新建跨图入口</button>}
       </>}
@@ -78,9 +99,26 @@ export default function MapLinkDialog({ atlas, view, doorId, onClose, store, onF
   </StudioDialog>
 }
 
-function LinkForm({ view, atlas, existing, doorId, initialMapId, onClose }: Props & { existing?: MapLinkV2; initialMapId: string }) {
+function createShopInterior(packId: string) {
+  const doc = createBlankWorld({ theme: 'indoor', widthMm: 10000, heightMm: 8000, name: '河畔商店' })
+  const store = new WorldStore({ ...doc, packId, id: crypto.randomUUID() })
+  const floorId = doc.floors[0].id
+  const room = store.addRoom({ name: '商店大厅', purpose: 'shop', floorId, polygonMm: [
+    { x: 500, y: 500 }, { x: 9500, y: 500 }, { x: 9500, y: 7500 }, { x: 500, y: 7500 },
+  ] })!
+  const wall = store.getSnapshot().walls.find(w => w.startMm.y === 7500 && w.endMm.y === 7500)!
+  store.addOpening(wall.id, { kind: 'door', centerOffsetMm: 4500, widthMm: 1400, state: 'open' })
+  const contents = [['counter-kitchen', 5000, 2150], ['crate', 1550, 1550], ['barrel', 1600, 2650],
+    ['watch-table', 8050, 1700], ['grain-sack', 7860, 2800]] as const
+  store.addPropsBatch(contents.map(([category, x, y]) => ({
+    ...catalogProp(getPropCatalogItem(category)!), floorId, roomId: room.roomId, positionMm: { x, y },
+  })), { requireAll: true })
+  return store.getSnapshot()
+}
+
+function LinkForm({ view, atlas, existing, doorId, initialMapId, onClose, shop }: Props & { existing?: MapLinkV2; initialMapId: string; shop?: boolean }) {
   const maps = atlas.maps.filter(item => item.id !== view.sourceId && item.packId !== 'miniatures')
-  const [name, setName] = useState(existing?.name ?? '新入口')
+  const [name, setName] = useState(existing?.name ?? (shop ? '河畔商店' : '新入口'))
   const [door, setDoor] = useState(existing ? existing.source.kind === 'door' ? existing.source.openingId : '' : doorId ?? '')
   const [start, setStart] = useState(existing?.source.kind === 'point' ? existing.source.pointMm : center(view.boundsMm))
   const [mapId, setMapId] = useState(existing?.target?.mapId ?? initialMapId)
@@ -107,6 +145,11 @@ function LinkForm({ view, atlas, existing, doorId, initialMapId, onClose }: Prop
   return <form className="sw-map-settings" onSubmit={event => {
     event.preventDefault()
     if (!name.trim() || !target || atlas.busy) return
+    if (door && atlas.links.some(l => l.id !== existing?.id && l.source.mapId === view.sourceId &&
+      l.source.kind === 'door' && l.source.openingId === door)) {
+      setError('这扇门已有关联，请编辑已有入口。')
+      return
+    }
     const source = { mapId: view.sourceId, floorId: view.floor.id }
     atlas.onSaveLink({
       id: existing?.id ?? crypto.randomUUID(), name: name.trim(),
@@ -145,6 +188,7 @@ function LinkForm({ view, atlas, existing, doorId, initialMapId, onClose }: Prop
     <p>点选到达位置 · ({destination.x / 1000}, {destination.y / 1000}) 米</p>
     {target ? <MapPreview label="目标落点预览" view={target} marker={destination} onGesture={(_, p) => setPoint(clampPoint(p, target.boundsMm))} />
       : <p role="status">{error || '正在加载目标地图…'}</p>}
+    {error && target && <p role="alert" className="sw-error-banner">{error}</p>}
     <div className="sw-modal-actions">
       <label className="sw-check"><input type="checkbox" checked={back} onChange={event => setBack(event.currentTarget.checked)} />允许从落点返回</label>
       <label className="sw-check"><input type="checkbox" checked={shared} onChange={event => setShared(event.currentTarget.checked)} />公开入口</label>

@@ -4,7 +4,7 @@ import type { Audience, WorldViewV2 } from '@sceneweave/core'
 import { exportMapArchive, prepareMapArchive } from '@sceneweave/storage'
 import type { MapArchivePolicy, MapArchiveScope, MapDirectoryImportV2 } from '@sceneweave/storage'
 import { exportPlayerPack, preparePlayerPack } from './map-player-pack.js'
-import { downloadBlob, StudioDialog } from './StudioModals.js'
+import { downloadBlob, newPlayerExportName, StudioDialog } from './StudioModals.js'
 
 type ArchiveStorage = Parameters<typeof prepareMapArchive>[0]
 type Preview = { audience: 'gm'; data: MapDirectoryImportV2 } | { audience: 'player'; views: WorldViewV2[] }
@@ -30,7 +30,8 @@ export default function StudioDirectoryExport({ storage, scope, floors, onClose 
   floors: readonly { id: string; name: string }[]
   onClose: () => void
 }) {
-  const [audience, setAudience] = useState<Audience>('gm')
+  const [audience, setAudience] = useState<Audience>('player')
+  const [playerName] = useState(newPlayerExportName)
   const [policy, setPolicy] = useState<MapArchivePolicy>('pending')
   const [floorId, setFloorId] = useState(scope.kind === 'floor' ? scope.floorId : '')
   const [exporting, setExporting] = useState(false)
@@ -68,7 +69,7 @@ export default function StudioDirectoryExport({ storage, scope, floors, onClose 
         downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }), '地图.sceneweave-maps.zip')
       } else {
         const bytes = await exportPlayerPack(preview.views)
-        downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }), '玩家地图.sceneweave-player.zip')
+        downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }), `${playerName}.sceneweave-player.zip`)
       }
     } catch (error) {
       setResult({ request, preview, error: error instanceof Error ? error.message : String(error) })
@@ -92,8 +93,8 @@ export default function StudioDirectoryExport({ storage, scope, floors, onClose 
       <label>
         受众
         <select value={audience} disabled={exporting} onChange={event => setAudience(event.currentTarget.value === 'player' ? 'player' : 'gm')}>
-          <option value="gm">主持人 · 可编辑地图包</option>
           <option value="player">玩家 · 2D 战术图</option>
+          <option value="gm">主持人 · 可编辑地图包（含秘密）</option>
         </select>
       </label>
       {audience === 'gm' && <label>
@@ -119,7 +120,7 @@ export default function StudioDirectoryExport({ storage, scope, floors, onClose 
     <div className="sw-modal-actions">
       <button type="button" className="sw-button sw-button-primary" disabled={empty || exporting} onClick={() => { void download() }}>
         {exporting ? <LoaderCircle size={16} aria-hidden="true" /> : <Download size={16} aria-hidden="true" />}
-        {exporting ? '正在生成…' : '下载地图包'}
+        {exporting ? '正在生成…' : audience === 'player' ? '下载玩家地图包' : '下载主持人地图包（含秘密）'}
       </button>
     </div>
   </StudioDialog>

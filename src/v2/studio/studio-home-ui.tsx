@@ -39,7 +39,7 @@ export function StudioStarterCards<Key extends string>({ cards, kind, disabled, 
       const titleId = `${groupId}-${card.key}`
       const primary = <button key={card.key} type="button" className="sw-showcase-card"
         data-showcase={kind === 'maps' ? card.key : undefined} data-preset={kind === 'tokens' ? card.key : undefined}
-        title={onOpen3D && '在 2D 画布打开独立副本'} aria-label={card.title} disabled={disabled} onClick={() => onOpen(card.key)} {...intent}>
+        title={onOpen3D && '在 2D 画布预览，编辑后存为副本'} aria-label={card.title} disabled={disabled} onClick={() => onOpen(card.key)} {...intent}>
         <img className="sw-showcase-image" src={`${import.meta.env.BASE_URL}assets/${assets}/thumbs/${card.thumb}`} alt=""
           decoding="async" width={640} height={480} />
         <span className="sw-showcase-body">
@@ -56,7 +56,7 @@ export function StudioStarterCards<Key extends string>({ cards, kind, disabled, 
       return <div className="sw-showcase-item" role="group" aria-labelledby={titleId} key={card.key}>
         {primary}
         <button type="button" className="sw-button sw-showcase-3d" data-open-3d={card.key}
-          title="在 3D 沙盘打开独立副本" aria-describedby={titleId} disabled={disabled} onClick={() => onOpen3D(card.key)} {...intent}>
+          title="在 3D 沙盘预览，编辑后存为副本" aria-describedby={titleId} disabled={disabled} onClick={() => onOpen3D(card.key)} {...intent}>
           <Box size={15} aria-hidden="true" />3D 打开
         </button>
       </div>

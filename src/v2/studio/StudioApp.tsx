@@ -8,7 +8,7 @@ import { StudioNewTokenModal } from './StudioTokenHome.js'
 import type { HomeActionError } from './studio-home-ui.js'
 import { cacheStudioImport, lazyStudioView } from './studio-loading.js'
 import type { DirectoryEdit } from './StudioMapDirectory.js'
-import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioAtlasProps, StudioBlueprintModalProps } from './studio-types.js'
+import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioAtlasProps, StudioBlueprintModalProps, StudioNewMapEntry } from './studio-types.js'
 import type { UnderlayMapDraft } from './underlay-import.js'
 import type { UvttMap } from './uvtt-import.js'
 import './studio-home.css'
@@ -63,6 +63,7 @@ async function withMiniatureLibrary<T>(action: (library: ReturnType<typeof creat
 
 const saveDelayMs = 600
 const cachedMapLimit = 2
+const lastMapKey = 'sceneweave.last-opened-map.v2'
 const blankNames: Record<BlankStarterKey, string> = { outdoor: '空白野外', indoor: '空白室内', cyberpunk: '工业场景' }
 const showcaseNames: Record<StarterShowcaseKey, string> = {
   fantasy: '余烬酒馆与旅舍', wilderness: '溪岸巡林补给站', ruins: '旧墓库', 'cyberpunk-hub': '冷媒转运枢纽',
@@ -73,10 +74,17 @@ interface WorkspaceSession {
   saved: WorldDocumentV2 | null
   pending: Promise<void> | null
   containerId: string | null
+  preview: WorldDocumentV2 | null
+  conflict?: string
+}
+
+interface WorkshopOrigin {
+  location: MapLocationV2
+  preview?: WorkspaceSession
 }
 
 interface WorkspaceStart {
-  workshopOrigin?: MapLocationV2
+  workshopOrigin?: WorkshopOrigin
   returnToken?: StudioAtlasProps['returnToken']
   innPractice?: boolean
   startIn3D?: boolean
@@ -84,8 +92,9 @@ interface WorkspaceStart {
 type Screen = { kind: 'home' } | (WorkspaceStart & {
   kind: 'workspace'; session: WorkspaceSession; arrival: MapLocationV2 | null
 })
-type HomeModal = { kind: 'new-map'; containerId: string | null } | { kind: 'new-token' | 'generator' | 'blueprint' }
-  | { kind: 'archive'; scope: MapArchiveScope }
+type HomeModal = { kind: 'new-map'; containerId: string | null; entry?: StudioNewMapEntry }
+  | { kind: 'new-token' | 'generator' | 'blueprint' }
+  | { kind: 'archive'; scope: MapArchiveScope; current?: WorldDocumentV2 }
   | { kind: 'uvtt'; source: UvttMap; name: string; containerId: string | null }
 
 function shortcutScene(location: Pick<Location, 'search' | 'hash'>): StarterShowcaseKey | null {
@@ -118,6 +127,14 @@ function writeHomeTab(tab: HomeTab, clearScene = false) {
 
 function detail(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function readLastMapId() {
+  try { return localStorage.getItem(lastMapKey) } catch { return null }
+}
+
+function hasUnsavedChanges(active: WorkspaceSession) {
+  return active.pending !== null || (active.saved ?? active.preview) !== active.store.getSnapshot()
 }
 
 function assertEmbeddedAssets(doc: WorldDocumentV2) {
@@ -196,6 +213,7 @@ export function StudioApp() {
   const [homeError, setHomeError] = useState<HomeActionError | null>(null)
   const [atlasError, setAtlasError] = useState<string | null>(null)
   const [saveStatus, setSaveStatus] = useState<StudioSaveStatus>({ kind: 'saving' })
+  const [lastMapId, setLastMapId] = useState(readLastMapId)
   const [homeModal, setHomeModal] = useState<HomeModal | null>(null)
   const inOperation = useRef(false)
   const visitedShortcut = useRef<string | null>(null)
@@ -214,37 +232,50 @@ export function StudioApp() {
     setLegacyDirectory(false)
   }, [directoryStorage])
 
-  const flush = useCallback(async (active: WorkspaceSession) => {
+  const trackLastMap = useCallback((id: string) => {
+    setLastMapId(id)
+    try { localStorage.setItem(lastMapKey, id) } catch { /* The directory can still provide the most recent map. */ }
+  }, [])
+
+  const flush = useCallback(async (active: WorkspaceSession, savePreview = false) => {
+    if (active.conflict) return false
     try {
-      while (active.pending || active.saved !== active.store.getSnapshot()) {
+      while (hasUnsavedChanges(active) || (savePreview && active.preview)) {
         if (!active.pending) {
           const snapshot = active.store.getSnapshot()
           setSaveStatus({ kind: 'saving' })
           active.pending = withProjectLock(snapshot.id, async () => {
-            const storage = await getStorage()
-            const summary = await storage.saveProject(snapshot, active.saved === null ? active.containerId : undefined, active.saved)
+            const [storage, { ProjectSaveConflictError }] = await Promise.all([getStorage(), loadStorage()])
+            const firstSave = active.saved === null
+            const summary = await storage.saveProject(snapshot, firstSave ? active.containerId : undefined, active.saved).catch(error => {
+              if (error instanceof ProjectSaveConflictError && snapshot.packId !== 'miniatures') active.conflict = error.message
+              throw error
+            })
             active.containerId = summary.containerId
-            remember(summary)
             active.saved = snapshot
+            active.preview = null
+            remember(summary)
+            if (firstSave && snapshot.packId !== 'miniatures') trackLastMap(snapshot.id)
           }).finally(() => { active.pending = null })
         }
         await active.pending
       }
-      setSaveStatus({ kind: 'saved' })
+      setSaveStatus({ kind: active.preview ? 'preview' : 'saved' })
       return true
     } catch (error) {
       setSaveStatus({ kind: 'error', message: detail(error) })
       return false
     }
-  }, [getStorage, remember])
+  }, [getStorage, remember, trackLastMap])
 
   useEffect(() => {
     if (!session) return
     let timer: number | undefined
     const schedule = () => {
       window.clearTimeout(timer)
-      if (!session.pending && session.saved === session.store.getSnapshot()) {
-        setSaveStatus({ kind: 'saved' })
+      if (session.conflict) return
+      if (!hasUnsavedChanges(session)) {
+        setSaveStatus({ kind: session.preview ? 'preview' : 'saved' })
         return
       }
       setSaveStatus({ kind: 'saving' })
@@ -252,10 +283,10 @@ export function StudioApp() {
     }
     const unsubscribe = session.store.subscribe(schedule)
     const flushOnHide = () => {
-      if (session.pending || session.saved !== session.store.getSnapshot()) void flush(session)
+      if (hasUnsavedChanges(session)) void flush(session)
     }
     const protectUnsaved = (event: BeforeUnloadEvent) => {
-      if (!session.pending && session.saved === session.store.getSnapshot()) return
+      if (!hasUnsavedChanges(session)) return
       event.preventDefault()
       event.returnValue = ''
     }
@@ -297,7 +328,8 @@ export function StudioApp() {
     return () => { cancelled = true }
   }, [homeTab, miniatureRevision, session])
 
-  const makeSession = useCallback(async (doc: WorldDocumentV2, saved: boolean, containerId: string | null) => {
+  const makeSession = useCallback(async (doc: WorldDocumentV2, saved: boolean, containerId: string | null,
+    preview = false): Promise<WorkspaceSession> => {
     const { ExtensionRegistry, MINIATURE_ID, sameJsonValue, tokenDescriptor, WorldStore } = await loadCore()
     const cached = saved ? openedMaps.current.get(doc.id) : undefined
     if (cached && sameJsonValue(cached.saved, doc)) {
@@ -319,29 +351,31 @@ export function StudioApp() {
         baseTextureId && import('./miniatures/base-texture.js').then(({ validateBaseTexture }) => validateBaseTexture(doc.assets[baseTextureId])),
       ])
     }
-    return { store, saved: saved ? store.getSnapshot() : null, pending: null, containerId: registry ? null : containerId }
+    return { store, saved: saved ? store.getSnapshot() : null, pending: null,
+      preview: preview ? store.getSnapshot() : null, containerId: registry ? null : containerId }
   }, [])
 
   const activate = useCallback((next: WorkspaceSession, arrival: MapLocationV2 | null = null,
     options?: WorkspaceStart) => {
     const doc = next.store.getSnapshot()
-    if (doc.packId !== 'miniatures') {
+    if (doc.packId !== 'miniatures' && !next.preview) {
       const cache = openedMaps.current
       cache.delete(doc.id)
       cache.set(doc.id, next)
       const oldest = cache.keys().next().value
       if (oldest !== undefined && cache.size > cachedMapLimit) cache.delete(oldest)
+      if (next.saved) trackLastMap(doc.id)
     }
-    setSaveStatus({ kind: next.saved ? 'saved' : 'saving' })
+    setSaveStatus({ kind: next.preview ? 'preview' : next.saved === doc ? 'saved' : 'saving' })
     setScreen({ kind: 'workspace', session: next, arrival, ...options })
     setAtlasError(null)
     setHomeModal(null)
-  }, [])
+  }, [trackLastMap])
 
   const open = useCallback(async (doc: WorldDocumentV2, options: WorkspaceStart & {
-    saved?: boolean; previous?: WorkspaceSession; containerId?: string | null
+    saved?: boolean; preview?: boolean; previous?: WorkspaceSession; containerId?: string | null
   } = {}) => {
-    const next = await makeSession(doc, options.saved === true, options.containerId ?? null)
+    const next = await makeSession(doc, options.saved === true, options.containerId ?? null, options.preview)
     if (options.previous && !(await flush(options.previous))) return
     setBusyLabel(doc.packId === 'miniatures' ? '正在打开棋子工坊…' : '正在打开工作区…')
     activate(next, null, { workshopOrigin: options.workshopOrigin, innPractice: options.innPractice, startIn3D: options.startIn3D })
@@ -394,7 +428,7 @@ export function StudioApp() {
       if (key !== 'cyberpunk-hub') setBusyLabel('正在下载示范场景…')
       const doc = await loadShowcase(key)
       setBusyLabel('正在打开工作区…')
-      await open(copyProject(doc), { containerId, startIn3D })
+      await open(copyProject(doc), { containerId, startIn3D, preview: true })
     })
   }, [open, runHomeTask])
 
@@ -421,7 +455,7 @@ export function StudioApp() {
   }
 
   async function newMiniature(preset: MiniaturePreset, options: {
-    previous?: WorkspaceSession; workshopOrigin?: MapLocationV2; skin?: File
+    previous?: WorkspaceSession; workshopOrigin?: WorkshopOrigin; skin?: File
   } = {}) {
     const [{ createBlankWorld, MINIATURE_ID }, { createMiniature, miniatureNames }] = await Promise.all([
       loadCore(), loadMiniaturePack(),
@@ -441,7 +475,7 @@ export function StudioApp() {
     await open({ ...doc, packId: 'miniatures', extensions: { [MINIATURE_ID]: design } }, options)
   }
 
-  async function openMiniatureCopy(row: StoredMiniature, previous?: WorkspaceSession, workshopOrigin?: MapLocationV2) {
+  async function openMiniatureCopy(row: StoredMiniature, previous?: WorkspaceSession, workshopOrigin?: WorkshopOrigin) {
     const { createBlankWorld, MINIATURE_ID } = await loadCore()
     const doc = copyProject(createBlankWorld({ name: row.name }))
     await open({ ...doc, packId: 'miniatures', assets: row.sourceAssets, extensions: { [MINIATURE_ID]: row.design } },
@@ -481,6 +515,11 @@ export function StudioApp() {
 
   function openNewMap(target: string | null) {
     openHomeModal({ kind: 'new-map', containerId: target }, '正在打开新建地图…', loadNewMapModal)
+    prefetchMaps()
+  }
+
+  function openInnPractice() {
+    openHomeModal({ kind: 'new-map', containerId: null, entry: { kind: 'practice' } }, '正在打开制图练习…', loadNewMapModal)
     prefetchMaps()
   }
 
@@ -530,7 +569,7 @@ export function StudioApp() {
   function saveMapLink(active: WorkspaceSession, link: MapLinkV2) {
     runWorkspaceTask('正在保存入口…', async () => {
       if (link.source.mapId !== active.store.getSnapshot().id) throw new Error('请返回入口的来源地图编辑。')
-      if (!(await flush(active))) return
+      if (!(await flush(active, true))) return
       const storage = await getStorage()
       await storage.putMapLink(link)
       await refreshDirectory()
@@ -609,10 +648,18 @@ export function StudioApp() {
     })
   }
 
-  function importArchive(file: File, target: string | null, fromTokens = false) {
+  function importFile(file: File, target: string | null, fromTokens = false) {
     const filename = file.name.toLowerCase()
     if (fromTokens && filename.endsWith('.png')) {
       runHomeTask('正在加载棋子工坊…', () => newMiniature('blockPlayer', { skin: file }))
+      return
+    }
+    if (!fromTokens && (/\.(?:png|jpe?g|webp)$/.test(filename) || /^image\/(?:png|jpeg|webp)$/i.test(file.type))) {
+      runHomeTask('正在读取底图…', async () => {
+        const [{ readUnderlayImage }] = await Promise.all([import('./underlay-import.js'), loadNewMapModal()])
+        const image = await readUnderlayImage(file)
+        setHomeModal({ kind: 'new-map', containerId: target, entry: { kind: 'image', reference: { image, fileName: file.name } } })
+      })
       return
     }
     if (!fromTokens && /\.(?:dd2vtt|uvtt|df2vtt)$/.test(filename)) {
@@ -660,17 +707,27 @@ export function StudioApp() {
   }
 
   const archiveScope = homeModal?.kind === 'archive' ? homeModal.scope : null
+  const archiveDoc = homeModal?.kind === 'archive' ? homeModal.current : undefined
+  const archiveStorage = useMemo(() => archiveDoc ? {
+    async listDirectory() {
+      const [index, { makeMapSummary }] = await Promise.all([directoryStorage.listDirectory(), loadStorage()])
+      const summary = makeMapSummary(archiveDoc, null)
+      return { ...index, maps: [summary, ...index.maps.filter(map => map.id !== archiveDoc.id)] }
+    },
+    async loadProject(id: string) { return id === archiveDoc.id ? archiveDoc : directoryStorage.loadProject(id) },
+  } : directoryStorage, [archiveDoc, directoryStorage])
   const archiveMapId = archiveScope?.kind === 'container' ? undefined : archiveScope?.mapId
   const archiveDialog = archiveScope && <Suspense fallback={<p className="sw-busy" role="status">正在打开导出…</p>}>
-    <StudioDirectoryExport storage={directoryStorage} scope={archiveScope} onClose={closeHomeModal}
-      floors={directory.maps.find(map => map.id === archiveMapId)?.floors ?? []} />
+    <StudioDirectoryExport storage={archiveStorage} scope={archiveScope} onClose={closeHomeModal}
+      floors={archiveDoc?.floors ?? directory.maps.find(map => map.id === archiveMapId)?.floors ?? []} />
   </Suspense>
 
   if (session) {
     const origin = screen.kind === 'workspace' ? screen.workshopOrigin : undefined
     const isMiniature = session.store.getSnapshot().packId === 'miniatures'
-    const leave = () => runHomeTask('正在返回首页…', async () => {
-      if (await flush(session)) {
+    const goHome = (discardConflict: boolean) => runHomeTask('正在返回首页…', async () => {
+      if (discardConflict || await flush(session)) {
+        if (discardConflict) openedMaps.current.delete(session.store.getSnapshot().id)
         const tab = isMiniature ? 'tokens' : 'maps'
         writeHomeTab(tab, true)
         setHomeTab(tab)
@@ -680,20 +737,44 @@ export function StudioApp() {
         await refreshDirectory()
       }
     })
+    const leave = () => goHome(false)
     if (isMiniature) return <TokenWorkshop key={session.store.getSnapshot().id}
         loading="正在加载棋子工坊…" onBack={leave} store={session.store} saveStatus={saveStatus} busyLabel={busyLabel}
         onHome={leave} onRetrySave={() => { void flush(session) }}
         onOpenSaved={row => runTask('正在打开棋子副本…', () => openMiniatureCopy(row, session, origin))}
         onReturnMap={origin && (token => runTask('正在返回地图…', async () => {
           if (!(await flush(session))) return
-          const doc = await directoryStorage.loadProject(origin.mapId)
+          const { location: originalLocation } = origin
+          const preview = origin.preview?.preview ? origin.preview : undefined
+          const doc = preview?.store.getSnapshot() ?? await directoryStorage.loadProject(originalLocation.mapId)
           if (!doc || doc.packId === 'miniatures') throw new Error('原地图已移除，棋子工程已保存在本地。')
-          const next = await makeSession(doc, true, directory.maps.find(map => map.id === origin.mapId)?.containerId ?? null)
-          const location = doc.floors.some(floor => floor.id === origin.floorId) ? origin : null
+          const next = preview ?? await makeSession(doc, true, directory.maps.find(map => map.id === doc.id)?.containerId ?? null)
+          const location = doc.floors.some(floor => floor.id === originalLocation.floorId) ? originalLocation : null
           activate(next, location, { returnToken: token })
         }))}
         onNew={preset => runTask('正在新建棋子…', () => newMiniature(preset, { previous: session, workshopOrigin: origin }))} />
     const activeId = session.store.getSnapshot().id
+    function saveConflictCopy(active: WorkspaceSession) {
+      void runTask('正在另存工程…', async () => {
+        try {
+          const [storage, { WorldStore }] = await Promise.all([getStorage(), loadCore()])
+          const original = active.store.getSnapshot()
+          const copy = copyProject({ ...original, name: `${original.name} · 副本` })
+          const copiedStore = new WorldStore(copy, { expandFloorBounds: true })
+          const saved = copiedStore.getSnapshot()
+          const summary = await storage.saveProject(saved, null, null)
+          const latest = active.store.getSnapshot()
+          const store = latest === original ? copiedStore
+            : new WorldStore({ ...latest, id: copy.id, name: `${latest.name} · 副本` }, { expandFloorBounds: true })
+          remember(summary)
+          openedMaps.current.delete(original.id)
+          activate({ store, saved, pending: null, preview: null, containerId: summary.containerId }, null,
+            { innPractice: screen.kind === 'workspace' && screen.innPractice, startIn3D: screen.kind === 'workspace' && screen.startIn3D })
+        } catch (error) {
+          setSaveStatus({ kind: 'error', message: `${active.conflict} 另存失败 · ${detail(error)}` })
+        }
+      })
+    }
     const atlas: StudioAtlasProps = {
       maps: directory.maps.filter(map => map.packId !== 'miniatures'),
       links: directory.links,
@@ -712,8 +793,11 @@ export function StudioApp() {
       }),
       onPreviewMap: directoryStorage.loadProject,
       loadLinks: async () => (await directoryStorage.listDirectory()).links,
-      onOpenWorkshop: (location, item) => runTask('正在打开棋子工坊…', () => item
-        ? openMiniatureCopy(item, session, location) : newMiniature('crawler', { previous: session, workshopOrigin: location })),
+      onOpenWorkshop: (location, item) => {
+        const workshopOrigin = { location, preview: session.preview ? session : undefined }
+        return runTask('正在打开棋子工坊…', () => item
+          ? openMiniatureCopy(item, session, workshopOrigin) : newMiniature('crawler', { previous: session, workshopOrigin }))
+      },
       returnToken: screen.kind === 'workspace' ? screen.returnToken : undefined,
       onSaveAssemblyMap: async doc => {
         // Splitting off a building must never overwrite an existing map, even in another tab.
@@ -722,21 +806,25 @@ export function StudioApp() {
         await refreshDirectory()
       },
       onExportScope: scope => runWorkspaceTask('正在准备导出…', async () => {
-        if (await flush(session)) {
-          await loadDirectoryExport()
-          setHomeModal({ kind: 'archive', scope })
-        }
+        await loadDirectoryExport()
+        setHomeModal({ kind: 'archive', scope, current: session.store.getSnapshot() })
       }),
     }
     return <>
       <StudioWorkspace key={activeId} loading="正在打开工作区…" onBack={leave} store={session.store} saveStatus={saveStatus} atlas={atlas}
         innPractice={screen.kind === 'workspace' && screen.innPractice}
         startIn3D={screen.kind === 'workspace' && screen.startIn3D}
-        onHome={leave} onRetrySave={() => { void flush(session) }} />
+        onHome={leave} onRetrySave={() => { void flush(session) }}
+        saveConflict={Boolean(session.conflict)} onSaveCopy={() => saveConflictCopy(session)}
+        onExitAfterConflict={() => {
+          if (!inOperation.current && window.confirm('放弃本页尚未保存的修改并返回首页？另一窗口保存的工程会保留。')) goHome(true)
+        }} />
       {archiveDialog}
     </>
   }
 
+  const maps = directory.maps.filter(map => map.packId !== 'miniatures')
+  const recentMap = maps.find(map => map.id === lastMapId) ?? maps[0]
   return <>
     <StudioHome tab={homeTab} onChangeTab={changeHomeTab} directory={{
       directory, containerId, onChangeContainer: setContainerId, onEdit: editDirectory,
@@ -747,7 +835,7 @@ export function StudioApp() {
     }} tokens={{
       miniatures,
       onOpenNew: openNewToken, onSelectPreset: selectTokenPreset,
-      onImportFile: file => importArchive(file, null, true),
+      onImportFile: file => importFile(file, null, true),
       onOpenMiniature: openSavedMiniature,
       onRenameMiniature: (id, name) => editSavedMiniature('正在重命名棋子…', library => library.renameMiniature(id, name)),
       onDeleteMiniature: id => editSavedMiniature('正在删除棋子…', library => library.deleteMiniature(id)),
@@ -757,15 +845,15 @@ export function StudioApp() {
       onDeleteDraft: id => deleteProject(id, []),
     }} busyLabel={busyLabel} error={homeError} modalOpen={homeModal !== null} prefetchMaps={prefetchMaps} prefetchTokens={prefetchTokens}
       onReadLegacyDirectory={legacyDirectory ? () => runHomeTask('正在读取旧版工程…', refreshDirectory) : undefined}
-      onOpenNewMap={openNewMap}
+      onOpenNewMap={openNewMap} onOpenInnPractice={openInnPractice} recentMap={recentMap}
       onOpenShowcase={openShowcase}
-      onImportArchiveFile={importArchive}
+      onImportMapFile={importFile}
       onOpenGenerator={() => openHomeModal({ kind: 'generator' }, '正在打开生成器…', loadGeneratorModal)}
       onOpenBlueprintImport={() => openHomeModal({ kind: 'blueprint' }, '正在打开蓝图…', loadHomeBlueprintModal)} />
     {homeModal?.kind === 'new-token' && <StudioNewTokenModal busyLabel={busyLabel} error={homeError}
       onClose={closeHomeModal} onSelect={selectTokenPreset} />}
     {homeModal?.kind === 'new-map' && <Suspense fallback={<p className="sw-busy" role="status">正在打开新建地图…</p>}>
-      <StudioNewMapModal busyLabel={busyLabel} error={homeError} onClose={closeHomeModal}
+      <StudioNewMapModal entry={homeModal.entry} busyLabel={busyLabel} error={homeError} onClose={closeHomeModal}
         onCreateBlank={(theme, size) => createBlankMap(theme, size, homeModal.containerId)}
         onCreateFromUnderlay={draft => createMapFromUnderlay(draft, homeModal.containerId)}
         onStartInn={(size, draft) => {

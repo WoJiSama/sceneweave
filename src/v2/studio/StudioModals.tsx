@@ -27,7 +27,9 @@ function ModalNotice({ notice }: { notice: Notice | null }) {
   return <p className={isError ? 'sw-error-banner' : 'sw-modal-status'} role={isError ? 'alert' : 'status'}>{notice.text}</p>
 }
 
-export function StudioDialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function StudioDialog({ title, onClose, children, className }: {
+  title: string; onClose: () => void; children: ReactNode; className?: string
+}) {
   const ref = useRef<HTMLDialogElement>(null)
   const titleId = useId()
   useEffect(() => {
@@ -39,7 +41,7 @@ export function StudioDialog({ title, onClose, children }: { title: string; onCl
 
   return (
     <dialog
-      ref={ref} className="sw-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby={titleId}
+      ref={ref} className={className ? `sw-modal-backdrop ${className}` : 'sw-modal-backdrop'} role="dialog" aria-modal="true" aria-labelledby={titleId}
       onCancel={event => {
         event.preventDefault()
         onClose()
@@ -64,6 +66,11 @@ export function StudioDialog({ title, onClose, children }: { title: string; onCl
 export function safeProjectName(name: string): string {
   const slug = name.normalize('NFKC').replace(/[^\p{Letter}\p{Number}_-]+/gu, '-').replace(/^-+|-+$/g, '')
   return Array.from(slug).slice(0, 48).join('').replace(/-+$/, '') || 'project'
+}
+
+export function newPlayerExportName(): string {
+  const code = Array.from(crypto.getRandomValues(new Uint8Array(6)), byte => byte.toString(16).padStart(2, '0')).join('')
+  return `sceneweave-player-${code}`
 }
 
 export function downloadBlob(blob: Blob, filename: string): void {
@@ -121,7 +128,8 @@ export function ExportExtensionStatus({ readiness, retry }: ReturnType<typeof us
 }
 
 function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
-  const [audience, setAudience] = useState<Audience>(defaultAudience)
+  const [audience, setAudience] = useState<Audience>('player')
+  const [playerName] = useState(newPlayerExportName)
   const [longEdgePx, setLongEdgePx] = useState(2048)
   const [showGrid, setShowGrid] = useState(true)
   const [transparentBackground, setTransparentBackground] = useState(false)
@@ -158,11 +166,14 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onCl
   const exportDisabled = isBusy || !view
   const canCaptureAudience = audience === defaultAudience
   const gmName = `sceneweave-${safeProjectName(doc.name)}-gm`
-  const name = audience === 'player' ? 'sceneweave-player' : gmName
+  const name = audience === 'player' ? playerName : gmName
+  const privateLabel = audience === 'gm' ? '（含秘密）' : ''
+  const imageLabel = audience === 'player' ? '下载玩家图' : `下载主持人图${privateLabel}`
   const rasterOptions = { longEdgePx, showGrid, transparentBackground }
   const grid = getTacticalGrid(view ?? {})
-  const outputBounds = (bounds: BoundsMm) => pad && grid.kind === 'square' ? measureGridBounds(bounds, grid).paddedBoundsMm : bounds
-  const imageFrame = view && outputBounds(crop ?? view.boundsMm)
+  const contentBounds = view && (crop ?? view.boundsMm)
+  const gridPadding = contentBounds && grid.kind === 'square' ? measureGridBounds(contentBounds, grid) : null
+  const imageFrame = pad && gridPadding ? gridPadding.paddedBoundsMm : contentBounds
   const regions = audience === 'gm' ? doc.regions?.filter(region => region.floorId === activeFloorId) : undefined
   const selectedRegion = regions?.findIndex(region => region.boundsMm === crop)
   const uvtt = useMemo(() => view && prepareUvtt(view, longEdgePx, pad, transparentBackground),
@@ -253,8 +264,9 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onCl
         meshIssue = '3D 模型生成失败。' + messageOf(error)
       }
       const pack = await exportWorldKitPackZip(view, { staticGlbBytes })
-      if (active.current) downloadBlob(bytesToBlob(pack.bytes, 'application/zip'), pack.filename)
-      return [`已开始下载 ${pack.filename}。`, meshIssue, ...pack.warnings].filter(Boolean).join(' ')
+      const filename = audience === 'player' ? `${name}.worldkit-pack.zip` : pack.filename
+      if (active.current) downloadBlob(bytesToBlob(pack.bytes, 'application/zip'), filename)
+      return [`已开始下载 ${filename}。`, meshIssue, ...pack.warnings].filter(Boolean).join(' ')
     })
   }
 
@@ -313,6 +325,8 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onCl
         <label><input type="checkbox" checked={showGrid && grid.kind !== 'none'} disabled={grid.kind === 'none'} onChange={event => setShowGrid(event.currentTarget.checked)} /> 显示战术网格</label>
         <label><input type="checkbox" checked={transparentBackground} onChange={event => setTransparentBackground(event.currentTarget.checked)} /> 透明背景</label>
         {grid.kind === 'square' && <label><input type="checkbox" checked={pad} onChange={event => setPad(event.currentTarget.checked)} /> 仅导出时补齐整格</label>}
+        {pad && gridPadding && <span className="sw-export-metric">实际补边 · 左 {gridPadding.paddingMm.left} mm · 右 {gridPadding.paddingMm.right} mm
+          {' · '}上 {gridPadding.paddingMm.top} mm · 下 {gridPadding.paddingMm.bottom} mm</span>}
         {!!regions?.length && <label>已存区域
           <select value={crop ? selectedRegion : ''}
             onChange={event => setCrop(event.currentTarget.value ? regions[Number(event.currentTarget.value)].boundsMm : null)}>
@@ -333,8 +347,8 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onCl
           <h3><ImageDown size={18} aria-hidden="true" /> 2D 战棋地图</h3>
           <p>按受众与上方分辨率导出正俯视高清地图。</p>
           <div className="sw-export-card-actions">
-            <button type="button" className="sw-button" disabled={exportDisabled || !imageFrame} onClick={() => exportRaster('png')}>2D 地图 PNG</button>
-            <button type="button" className="sw-button" disabled={exportDisabled || !imageFrame} onClick={() => exportRaster('webp')}>2D 地图 WebP</button>
+            <button type="button" className="sw-button" disabled={exportDisabled || !imageFrame} onClick={() => exportRaster('png')}>{imageLabel} PNG</button>
+            <button type="button" className="sw-button" disabled={exportDisabled || !imageFrame} onClick={() => exportRaster('webp')}>{imageLabel} WebP</button>
           </div>
         </article>
         <article className="sw-export-card" data-proof={showProof}>
@@ -345,7 +359,7 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onCl
           {showProof && uvtt && <UvttProof plan={uvtt} />}
           <div className="sw-export-card-actions">
             <button type="button" className="sw-button" disabled={exportDisabled || !uvtt} onClick={exportUvtt}>
-              <Download size={16} aria-hidden="true" /> 导出 .dd2vtt
+              <Download size={16} aria-hidden="true" /> 导出 .dd2vtt{privateLabel}
             </button>
             <button type="button" className="sw-button" aria-expanded={showProof} disabled={exportDisabled || (!uvtt && !showProof)}
               onClick={() => setShowProof(!showProof)}>{showProof ? '收起核对' : '核对底图与墙线'}</button>
@@ -355,21 +369,21 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onCl
           <h3><Camera size={18} aria-hidden="true" /> 3D 当前镜位 PNG</h3>
           <p>{canCaptureAudience ? '从分屏或 3D 视图捕获当前镜位高清画面。' : '请在工作区切换到所选受众，再打开导出面板截图。'}</p>
           <button type="button" className="sw-button" disabled={exportDisabled || !canCaptureAudience} onClick={exportCapture}>
-            <Download size={16} aria-hidden="true" /> 导出 3D PNG
+            <Download size={16} aria-hidden="true" /> 导出 3D PNG{privateLabel}
           </button>
         </article>
         <article className="sw-export-card">
           <h3><Box size={18} aria-hidden="true" /> 标准 3D 模型 (.glb)</h3>
           <p>二进制 glTF 2.0 场景，兼容 Blender 与 3D VTT。</p>
           <button type="button" className="sw-button" disabled={exportDisabled} onClick={exportGlb}>
-            <Download size={16} aria-hidden="true" /> 导出 .glb
+            <Download size={16} aria-hidden="true" /> 导出 .glb{privateLabel}
           </button>
         </article>
         <article className="sw-export-card">
           <h3><FileCode size={18} aria-hidden="true" /> 3D 场景包 (.scene3d.json)</h3>
           <p>平台中立的声明式 3D 场景交换 JSON。</p>
           <button type="button" className="sw-button" disabled={exportDisabled} onClick={exportBundle}>
-            <Download size={16} aria-hidden="true" /> 导出 .scene3d.json
+            <Download size={16} aria-hidden="true" /> 导出 .scene3d.json{privateLabel}
           </button>
         </article>
         <article className="sw-export-card">
@@ -386,25 +400,27 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onCl
           )}
           <div className="sw-export-card-actions">
             <button type="button" className="sw-button" disabled={exportDisabled} onClick={copyEchois}>
-              <Copy size={16} aria-hidden="true" /> 一键复制蓝图
+              <Copy size={16} aria-hidden="true" /> 一键复制蓝图{privateLabel}
             </button>
             <button type="button" className="sw-button" disabled={exportDisabled} onClick={downloadEchois}>
-              <Download size={16} aria-hidden="true" /> 下载 .echois.json
+              <Download size={16} aria-hidden="true" /> 下载 .echois.json{privateLabel}
             </button>
             <button type="button" className="sw-button" disabled={exportDisabled} onClick={exportWorldKit}>
-              <FileArchive size={16} aria-hidden="true" /> WorldKit 发布包 (.worldkit-pack.zip)
+              <FileArchive size={16} aria-hidden="true" /> WorldKit 发布包 (.worldkit-pack.zip){privateLabel}
             </button>
           </div>
         </article>
+        {onExportFloor && <article className="sw-export-card">
+          <h3><FileArchive size={18} aria-hidden="true" /> 当前楼层地图包</h3>
+          <p>选择玩家战术图或含秘密的主持人可编辑地图包。</p>
+          <button type="button" className="sw-button" disabled={isBusy} onClick={onExportFloor}>单独打包当前楼层</button>
+        </article>}
         {audience === 'gm' && <article className="sw-export-card sw-export-archive">
-          {onExportFloor && <button type="button" className="sw-button" disabled={isBusy} onClick={onExportFloor}>
-            单独打包当前楼层
-          </button>}
           <button
             type="button" className="sw-button" disabled={isBusy}
             onClick={() => download('导出工程包', `${gmName}.sceneweave2.zip`, () => bytesToBlob(exportProjectArchiveV2(doc), 'application/zip'))}
           >
-            <FileArchive size={17} aria-hidden="true" /> 完整可编辑工程包 (.sceneweave2.zip)
+            <FileArchive size={17} aria-hidden="true" /> 完整可编辑工程包 (.sceneweave2.zip){privateLabel}
           </button>
           <p className="sw-export-warning">含全部主持人秘密与内嵌素材。</p>
         </article>}
@@ -501,7 +517,10 @@ function BlueprintDialog({ doc, onClose, onApplyBlueprint }: StudioBlueprintModa
     }
     setApplying(true)
     try {
-      await onApplyBlueprint(nextDoc)
+      if (await onApplyBlueprint(nextDoc) === false) {
+        setImportNotice({ kind: 'status', text: '已取消导入，保留当前地图和草稿。' })
+        return
+      }
       setImportNotice({ kind: 'status', text: '蓝图已通过校验并提交到工作区。' })
     } catch (error) {
       setImportNotice({ kind: 'error', text: `导入蓝图失败。${messageOf(error)}` })
@@ -578,7 +597,7 @@ export function StudioShortcutsModal({ onClose }: { onClose: () => void }) {
     <dl className="sw-tool-shortcuts">
       {[
         ['V', '选择'], ['R', '房间'], ['W', '墙体'], ['D', '门'], ['F', '窗'], ['G', '地形'], ['A', '水域'],
-        ['P', '路径'], ['T', '地形雕塑'], ['O', '物件'], ['B', '撒点'], ['L', '光源'], ['M', '遮罩'], ['N', '注记'],
+        ['P', '道路'], ['T', '地形雕塑'], ['O', '物件'], ['B', '撒点'], ['L', '光源'], ['M', '遮罩'], ['N', '注记'],
       ].map(([key, tool]) => <div key={key}><dt><kbd>{key}</kbd></dt><dd>{tool}</dd></div>)}
     </dl>
     <h3 className="sw-shortcuts-heading">绘制与编辑</h3>
@@ -586,7 +605,10 @@ export function StudioShortcutsModal({ onClose }: { onClose: () => void }) {
       <dt>R（物件印章）</dt><dd>旋转印章 45°</dd>
       <dt>Enter / 双击</dt><dd>闭合多边形，完成折线或连续墙</dd>
       <dt>Backspace / Ctrl + Z</dt><dd>逐点绘制时先撤回最后一个点</dd>
-      <dt>Esc</dt><dd>取消当前绘制</dd>
+      <dt>Ctrl + Y / Ctrl + Shift + Z</dt><dd>逐点绘制时恢复刚退回的点</dd>
+      <dt>Esc</dt><dd>取消草稿或当前操作，无草稿时返回选择工具</dd>
+      <dt>道路、桥梁</dt><dd>拖出直线，或逐点转弯。选中已有道路或桥梁后可从末端续画。</dd>
+      <dt>草稿</dt><dd>切换工具后可继续逐点绘制。完成后才会保存、导出，离开地图会丢弃草稿。</dd>
       <dt>Alt</dt><dd>按住绕过普通吸附，门窗仍须附墙</dd>
       <dt>Shift</dt><dd>绘制线段时锁定 45° 倍角（含 90° 正交），拖动物件旋转手柄时按 15° 对齐</dd>
       <dt>Shift + 点击</dt><dd>增减选中项，拖动空白处可框选</dd>
@@ -598,7 +620,8 @@ export function StudioShortcutsModal({ onClose }: { onClose: () => void }) {
     <dl className="sw-shortcuts">
       <dt>1 / 2 / 3</dt><dd>切换平面、分屏、沙盘</dd>
       <dt>空格 + 拖动</dt><dd>平移 2D 画布</dd>
-      <dt>Shift + 拖动</dt><dd>在 3D 沙盘中移动所选物件</dd>
+      <dt>Shift + 拖动</dt><dd>在 3D 沙盘中移动所选物件。使用雕塑时连续拖刷地形。</dd>
+      <dt>Alt + 拖动</dt><dd>雕塑时临时转动 3D 视角，松开后继续使用当前笔刷。</dd>
       <dt>3D 点放</dt><dd>悬停预览落点，按 R 旋转，再点地面、墙或桌面。画房间时依次点击两个对角。</dd>
       <dt>地形 → 描图底图</dt><dd>导入参考图，调整大小和位置</dd>
       <dt>物件 → 个人素材库</dt><dd>保存素材，在其他工程中放置</dd>
