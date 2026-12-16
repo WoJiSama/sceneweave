@@ -2,7 +2,7 @@ import {
   addRoomWithSharedWalls, clampOpeningOnWall, createBlankWorld, parseWorldBlueprint, wallLengthMm,
 } from '@sceneweave/core'
 import type {
-  AddRoomInput, ArtStyle2D, MaterialCategory, PointMm, PropCategory, PropV2, RoofMaterialKind, RoofStyle, RoomV2,
+  AddRoomInput, ArtStyle2D, LightV2, MaterialCategory, PointMm, PropCategory, PropV2, RoofMaterialKind, RoofStyle, RoomV2,
   TimeOfDay, WallV2, WeatherKind, WorldDocumentV2,
 } from '@sceneweave/core'
 import { createSeededRng } from './rng.js'
@@ -10,11 +10,13 @@ import { generateInterior } from './interior-generator.js'
 import { generateDungeon } from './dungeon-generator.js'
 import { generateWilderness } from './wilderness-generator.js'
 import { generateStreet } from './street-generator.js'
+import { wildernessTerrainProfile } from './wilderness-terrain.js'
 
 export { planStreet, type StreetLot, type StreetOptions } from './street-planner.js'
 export { HOUSE_CATALOG_SIZE, buildCatalogHouse, canPlaceCatalogHouse, type HouseCatalogPlacement } from './house-catalog.js'
 export { MAX_WOODLAND_TREES, planWoodland, type WoodlandOptions } from './woodland-planner.js'
 export { MAX_FILL_PROPS, planPropFill, type FillItem, type FillOptions, type FillSource } from './prop-fill.js'
+export { supportsWildernessTerrain, wildernessTerrainProfile, withWildernessTerrain } from './wilderness-terrain.js'
 
 export type GeneratorArchetype = 'interior' | 'dungeon' | 'wilderness' | 'street'
 export type GeneratorSize = 'small' | 'medium' | 'large'
@@ -201,6 +203,7 @@ function rectangle(x: number, y: number, width: number, height: number): PointMm
 /** One private, mutable construction context per call. Only the parsed document reaches the caller. */
 class ScenePlan {
   readonly rng
+  readonly seed
   readonly theme: GeneratorProfile
   readonly size
   readonly secret
@@ -212,6 +215,7 @@ class ScenePlan {
     if (!preset) throw new RangeError('Unknown generator archetype')
     const seed = options.seed ?? 1
     this.rng = createSeededRng(seed)
+    this.seed = seed >>> 0
     this.size = options.size ?? 'medium'
     this.secret = options.includeSecretRoom ?? preset.defaultSecretRoom
     const packId = options.packId ?? 'fantasy-medieval'
@@ -220,13 +224,14 @@ class ScenePlan {
     const theme = this.theme.industrial ? 'cyberpunk' : outdoor ? 'outdoor' : 'indoor'
     this.doc = createBlankWorld({ theme, name: options.name ?? preset.defaultName })
     this.doc.packId = packId
-    this.doc.id = `generated-${packId}-${options.archetype}-${this.size}-${seed >>> 0}`
+    this.doc.id = `generated-${packId}-${options.archetype}-${this.size}-${this.seed}`
     this.floorId = this.doc.floors[0].id
     const env = this.doc.environment
     const defaults = this.theme.environment
     env.timeOfDay = options.timeOfDay ?? (options.archetype === 'dungeon' ? 'night' : defaults?.timeOfDay ?? env.timeOfDay)
     env.sunElevationDeg = { dawn: 12, noon: 50, dusk: 14, night: 5 }[env.timeOfDay]
-    env.weather = options.weather ?? defaults?.weather ?? env.weather
+    const wildernessWeather = options.archetype === 'wilderness' ? wildernessTerrainProfile(packId)?.weather : undefined
+    env.weather = options.weather ?? wildernessWeather ?? defaults?.weather ?? env.weather
     env.artStyle2D = options.artStyle2D ?? env.artStyle2D
   }
 
@@ -288,9 +293,11 @@ class ScenePlan {
 
   illuminate(prop: PropV2, color = this.rng.pick(this.theme.colors)) {
     prop.glow = { color, intensity: 0.75, radiusMm: 1600 }
-    this.doc.lights.push({ id: `light-${this.doc.lights.length + 1}`, floorId: this.floorId, positionMm: prop.positionMm,
+    const light: LightV2 = { id: `light-${this.doc.lights.length + 1}`, floorId: this.floorId, positionMm: prop.positionMm,
       elevationMm: prop.elevationMm + prop.sizeMm.height, radiusMm: 3400, intensity: 4.5, color,
-      visibility: prop.visibility, ...(prop.roomId ? { roomId: prop.roomId } : {}) })
+      visibility: prop.visibility, ...(prop.roomId ? { roomId: prop.roomId } : {}) }
+    this.doc.lights.push(light)
+    return light
   }
 
   vault(x: number, y: number, width: number, depth: number) {

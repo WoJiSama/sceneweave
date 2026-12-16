@@ -1,16 +1,18 @@
-import { Dice5, ShieldCheck, X } from 'lucide-react'
+import { Box, Dice5, ShieldCheck, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { filterWorldForAudience, type WorldDocumentV2 } from '@sceneweave/core'
+import { filterWorldForAudience, type WeatherKind, type WorldDocumentV2 } from '@sceneweave/core'
 import { GENERATOR_PRESETS, generateProceduralWorld, type GeneratorArchetype, type GeneratorSize } from '@sceneweave/generators'
 import { STUDIO_PACK_LABELS } from './pack-registry.js'
+import { MapPreview } from './MapPreview.js'
+import { sceneEffects, weatherLabels } from './scene-effects.js'
 
-const covers = { interior: 'fantasy', dungeon: 'ruins', wilderness: 'wilderness', street: 'street' }
+const covers = { interior: 'thumbs/fantasy.webp', dungeon: 'thumbs/ruins.webp', wilderness: 'thumbs/wilderness.webp', street: 'street-stage1.png' }
 const sizes = { small: '小', medium: '中', large: '大' } as const
 const randomSeed = () => Math.floor(Math.random() * 999999) + 1
 
 interface GeneratorModalProps {
   packId: string
-  onApply: (world: WorldDocumentV2) => void
+  onApply: (world: WorldDocumentV2, startIn3D: boolean) => void
   onClose: () => void
 }
 
@@ -19,6 +21,7 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
   const [archetype, setArchetype] = useState<GeneratorArchetype>('interior')
   const [packId, setPackId] = useState(initialPackId)
   const [size, setSize] = useState<GeneratorSize>('medium')
+  const [weather, setWeather] = useState<WeatherKind | 'auto'>('auto')
   const [seed, setSeed] = useState(() => String(randomSeed()))
   const [includeSecretRoom, setSecretRoom] = useState<boolean>(GENERATOR_PRESETS[0].defaultSecretRoom)
   const [error, setError] = useState('')
@@ -36,7 +39,8 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
     if (!validSeed) return null
     let world: WorldDocumentV2
     try {
-      world = generateProceduralWorld({ archetype, packId, size, seed: Number(seed), includeSecretRoom })
+      world = generateProceduralWorld({ archetype, packId, size, seed: Number(seed), includeSecretRoom,
+        weather: weather === 'auto' ? undefined : weather })
     } catch {
       return null
     }
@@ -44,8 +48,13 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
     const secretRooms = world.rooms.filter(room => room.visibility === 'gm').length
     const privateEntities = [...player.rooms, ...player.props, ...player.lights, ...player.notes].filter(entity => entity.visibility === 'gm').length
     const hiddenOpenings = player.walls.flatMap(wall => wall.openings).filter(opening => opening.secret && !opening.revealed).length
-    return { world, secretRooms, playerRooms: player.rooms.length, privateCount: privateEntities + hiddenOpenings }
-  }, [archetype, packId, size, seed, validSeed, includeSecretRoom])
+    return { world, player, effects: sceneEffects(player), secretRooms, privateCount: privateEntities + hiddenOpenings }
+  }, [archetype, packId, size, seed, validSeed, includeSecretRoom, weather])
+
+  function generate(startIn3D: boolean) {
+    if (!preview || preview.privateCount > 0) return
+    try { onApply(preview.world, startIn3D) } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+  }
 
   return <dialog ref={dialogRef} className="sw-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sw-generator-title"
     onCancel={event => { event.preventDefault(); onClose() }} onClick={event => { if (event.target === event.currentTarget) onClose() }}>
@@ -61,7 +70,7 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
               setArchetype(preset.archetype)
               setSecretRoom(preset.defaultSecretRoom)
             }}>
-            <img alt="" src={`${import.meta.env.BASE_URL}assets/home-scenes/${covers[preset.archetype]}-stage1.png`} />
+            <img alt="" src={`${import.meta.env.BASE_URL}assets/home-scenes/${covers[preset.archetype]}`} />
             <strong>{preset.title}</strong><small>{town && preset.archetype === 'street'
               ? '共墙排屋、栏杆天台与桥头小巷' : preset.subtitle}</small>
           </button>)}
@@ -70,6 +79,10 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
           <label>主题包<select value={packId} onChange={event => setPackId(event.target.value)}>
             {Object.entries(STUDIO_PACK_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             {!Object.hasOwn(STUDIO_PACK_LABELS, initialPackId) && <option value={initialPackId}>{initialPackId}</option>}
+          </select></label>
+          <label>天气<select value={weather} onChange={event => setWeather(event.target.value as WeatherKind | 'auto')}>
+            <option value="auto">跟随场景</option>
+            {Object.entries(weatherLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select></label>
           <div>地图大小<div className="sw-segmented" role="group" aria-label="地图大小">
             {(Object.keys(sizes) as GeneratorSize[]).map(value => <button type="button" key={value}
@@ -84,20 +97,26 @@ export default function StudioGeneratorModal({ packId: initialPackId, onApply, o
           <input type="checkbox" disabled={!indoor} checked={includeSecretRoom} onChange={event => setSecretRoom(event.target.checked)} />
           生成带遮罩的秘密藏室
         </label>
-        <div className="sw-generator-preview" role="status">{preview ? <>
-          <div><strong>{preview.world.name}</strong> {preview.secretRooms > 0 && <span className="sw-tag">秘密藏室 × {preview.secretRooms}</span>}</div>
-          {town && archetype === 'street' ? <span>
-            {preview.world.rooms.length} 户 · {preview.world.buildings.filter(b => b.roomIds.length > 1).length} 组连排
-            {' · '}{preview.world.rooms.filter(r => r.frontage?.roof.style === 'flat').length} 座天台
-          </span> : <span>房间 {preview.world.rooms.length} · 墙体 {preview.world.walls.length} · 物件 {preview.world.props.length} · 灯光 {preview.world.lights.length}</span>}
-          <small><ShieldCheck size={15} aria-hidden="true" /> 玩家可见 {preview.playerRooms} 个房间 · {preview.privateCount === 0 ? '保密实体零泄漏' : `检测到 ${preview.privateCount} 个保密实体`}</small>
-        </> : validSeed ? '当前参数无法生成有效布局，请更换种子或地图大小。' : '请输入有效的整数种子。'}</div>
+        <div className="sw-generator-result">
+          {preview && <MapPreview key={preview.world.id} label="生成地图的玩家预览" view={preview.player} gridVisible={false} />}
+          <div className="sw-generator-preview" role="status">{preview ? <>
+            <div><strong>{preview.world.name}</strong> {preview.secretRooms > 0 && <span className="sw-tag">秘密藏室 × {preview.secretRooms}</span>}</div>
+            {town && archetype === 'street' ? <span>
+              {preview.world.rooms.length} 户 · {preview.world.buildings.filter(b => b.roomIds.length > 1).length} 组连排
+              {' · '}{preview.world.rooms.filter(r => r.frontage?.roof.style === 'flat').length} 座天台
+            </span> : <span>房间 {preview.world.rooms.length} · 墙体 {preview.world.walls.length} · 物件 {preview.world.props.length} · 灯光 {preview.world.lights.length}</span>}
+            <span className="sw-showcase-tags">{preview.effects.labels.map(label => <span className="sw-tag" key={label}>{label}</span>)}</span>
+            <small><ShieldCheck size={15} aria-hidden="true" /> 玩家可见 {preview.player.rooms.length} 个房间 · {preview.privateCount === 0 ? '保密实体零泄漏' : `检测到 ${preview.privateCount} 个保密实体`}</small>
+          </> : validSeed ? '当前参数无法生成有效布局，请更换种子或地图大小。' : '请输入有效的整数种子。'}</div>
+        </div>
         {error && <p className="sw-error-banner" role="alert">{error}</p>}
-        <div className="sw-modal-actions"><button type="button" className="sw-button sw-button-primary" disabled={!preview || preview.privateCount > 0} onClick={() => {
-          if (!preview) return
-          try { onApply(preview.world) } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
-        }}>生成并应用到画布</button></div>
       </div>
+      <footer className="sw-modal-actions sw-generator-actions">
+        <button type="button" className="sw-button sw-button-primary" disabled={!preview || preview.privateCount > 0}
+          onClick={() => generate(false)}>生成并应用到画布</button>
+        <button type="button" className="sw-button" disabled={!preview || preview.privateCount > 0}
+          onClick={() => generate(true)}><Box size={16} aria-hidden="true" />生成并打开 3D 沙盘</button>
+      </footer>
     </div>
   </dialog>
 }

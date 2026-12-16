@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { strFromU8, unzipSync } from 'fflate'
 
 const server = fileURLToPath(new URL('./mcp-server.mjs', import.meta.url))
 const project = '码头.sceneweave2.zip'
@@ -162,4 +163,59 @@ test('generate a dungeon archive and export its public rooms and props', { timeo
   }
   assert.equal(echois.structures.filter(structure => structure.t === 'room').length, scene.rooms.length)
   assert.deepEqual(echois.customProps.map(prop => prop.t), scene.props.map(prop => prop.category))
+})
+
+test('save blank map defaults and generated weather overrides in the project archives', { timeout: 30000 }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'sceneweave-weather-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const outdoor = '草甸.sceneweave2.zip'
+  const indoor = 'indoor.sceneweave2.zip'
+  const industrial = 'industrial.sceneweave2.zip'
+  const stream = 'stream.sceneweave2.zip'
+  const clear = 'clear-stream.sceneweave2.zip'
+  const invalid = 'invalid.sceneweave2.zip'
+  const options = { archetype: 'wilderness', size: 'medium', seed: 42 }
+  const [listed, outdoorCreated, indoorCreated, industrialCreated, generated, overridden, rejected] = await exchange(root, [
+    { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    call(2, 'create_project', { file: outdoor, theme: 'outdoor', widthMm: 18000, heightMm: 13000 }),
+    call(3, 'create_project', { file: indoor }),
+    call(4, 'create_project', { file: industrial, theme: 'cyberpunk' }),
+    call(5, 'generate_scene', { ...options, outputFile: stream }),
+    call(6, 'generate_scene', { ...options, outputFile: clear, weather: 'clear' }),
+    call(7, 'generate_scene', { ...options, outputFile: invalid, weather: 'wind' }),
+  ], false, t)
+  const { inputSchema } = listed.result.tools.find(tool => tool.name === 'sceneweave_generate_scene')
+  assert.deepEqual(inputSchema.properties.weather.enum, ['clear', 'rain', 'snow', 'fog'])
+  assert.ok(!inputSchema.required.includes('weather'))
+  assert.deepEqual(content(outdoorCreated), { file: outdoor })
+  assert.deepEqual(content(indoorCreated), { file: indoor })
+  assert.deepEqual(content(industrialCreated), { file: industrial })
+  assert.equal(content(generated).outputFile, stream)
+  assert.equal(content(overridden).outputFile, clear)
+  assert.equal(rejected.result.isError, true)
+  await assert.rejects(readFile(path.join(root, invalid)), { code: 'ENOENT' })
+
+  const docs = await Promise.all([outdoor, indoor, industrial, stream, clear].map(async name => {
+    const archive = unzipSync(await readFile(path.join(root, name)))
+    return JSON.parse(strFromU8(archive['world.json']))
+  }))
+  const [meadow, room, deck, foggyCamp, clearCamp] = docs
+  assert.deepEqual(meadow.floors[0].boundsMm, { x: 0, y: 0, width: 18000, height: 13000 })
+  assert.deepEqual(meadow.rooms, [])
+  assert.equal(meadow.floors[0].nature.enabled, true)
+  assert.equal(meadow.floors[0].nature.biome, 'meadow')
+  assert.equal(meadow.floors[0].nature.season, 'summer')
+  assert.ok(meadow.floors[0].nature.grass.windStrength > 0)
+  assert.equal(meadow.floors[0].heightfield, undefined)
+  assert.equal(meadow.environment.weather, 'clear')
+  assert.equal(room.terrainAreas[0].material, 'wood-floor')
+  assert.equal(deck.terrainAreas[0].material, 'basalt-floor')
+  assert.equal(room.floors[0].nature, undefined)
+  assert.equal(deck.floors[0].nature, undefined)
+  assert.equal(foggyCamp.environment.weather, 'fog')
+  assert.equal(foggyCamp.environment.stageMode, 'landscape')
+  assert.equal(foggyCamp.floors[0].nature.seed, options.seed)
+  assert.ok(foggyCamp.floors[0].heightfield.rleMm.length > 2)
+  assert.ok(foggyCamp.terrainAreas.find(area => area.kind === 'water').fluid.speedMmPerSec > 0)
+  assert.deepEqual(clearCamp, { ...foggyCamp, environment: { ...foggyCamp.environment, weather: 'clear' } })
 })

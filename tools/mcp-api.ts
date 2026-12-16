@@ -1,5 +1,5 @@
 export { z } from 'zod'
-export { assertSafeJsonKeys, createBlankWorld, filterWorldForAudience, WorldStore } from '@sceneweave/core'
+export { assertSafeJsonKeys, createBlankMapProject, environmentSchema, filterWorldForAudience, WorldStore } from '@sceneweave/core'
 export { generateProceduralWorld, GENERATOR_PRESETS } from '@sceneweave/generators'
 export { aiPlanInputSchema, applyAiPlanToStore, summarizeWorldForAiPrompt } from '@sceneweave/ai'
 export { exportProjectArchiveV2, importProjectArchiveV2 } from '@sceneweave/storage'

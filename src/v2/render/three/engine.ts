@@ -20,7 +20,9 @@ import { frameStreetOverview } from './overview-framing.js'
 import { hasShadowReceiver, SunShadowFocus } from './sun-shadow-focus.js'
 import { buildTerrain } from './terrain.js'
 import type { FluidDebugView, TerrainScene } from './terrain.js'
+import { VolumetricFogPass } from './volumetric-fog.js'
 import { WallRenderBatches } from './wall-render-batches.js'
+import { frameWaterside } from './waterside-framing.js'
 
 export type { ThreeQuality } from './prop-adapter.js'
 export interface RenderMetrics3D {
@@ -31,6 +33,8 @@ export interface RenderMetrics3D {
   geometries: number
   textures: number
   quality: ThreeQuality
+  fluid?: { surfaces: number; elapsed: number }
+  volumetricFog?: boolean
   grass?: { chunks: number; tufts: number; cachedChunks: number }
 }
 
@@ -94,7 +98,7 @@ const artStyleFilters: Record<ArtStyle2D, string> = {
   lineArt: 'grayscale(0.86) contrast(1.26) brightness(1.08)',
 }
 
-type CameraPreset = 'overview' | 'tactical' | 'street'
+type CameraPreset = 'overview' | 'tactical' | 'street' | 'waterside'
 interface EngineOptions {
   quality?: ThreeQuality
   surfaceTextureMode?: SurfaceTextureMode
@@ -144,7 +148,7 @@ interface MountedView {
   datum: number
 }
 
-function atmosphereState(lighting: AtmosphereLightingPreset, weather: WeatherPreset, environment: EnvironmentV2) {
+function atmosphereState(lighting: AtmosphereLightingPreset, weather: WeatherPreset, environment: EnvironmentV2, volumetricFog: boolean) {
   const direction = new THREE.Vector3(...lighting.sunPosition)
   if (direction.lengthSq() === 0) direction.set(0, 1, 0)
   direction.normalize()
@@ -153,7 +157,8 @@ function atmosphereState(lighting: AtmosphereLightingPreset, weather: WeatherPre
     const elevation = THREE.MathUtils.degToRad(Math.min(88, environment.sunElevationDeg))
     direction.set(Math.sin(azimuth) * Math.cos(elevation), Math.sin(elevation), -Math.cos(azimuth) * Math.cos(elevation))
   }
-  const density = Math.max(0.01, weather.fogDensityMultiplier)
+  const fogDensity = Math.max(0.01, weather.fogDensityMultiplier)
+  const density = volumetricFog ? THREE.MathUtils.lerp(1, fogDensity, 0.12) : fogDensity
   const fogNear = lighting.fogNearM / density
   return {
     skyTop: new THREE.Color(lighting.skyTop),
@@ -163,6 +168,7 @@ function atmosphereState(lighting: AtmosphereLightingPreset, weather: WeatherPre
     fogNear,
     fogFar: Math.max(fogNear + 0.1, lighting.fogFarM / density),
     fogClarity: 1 / Math.sqrt(Math.max(1, density)),
+    fogDensity,
     sunColor: new THREE.Color(lighting.sunColor),
     sunIntensity: lighting.sunIntensity * weather.sunMultiplier,
     direction,
@@ -539,6 +545,7 @@ export class SceneweaveThreeEngine {
   private fluidElapsed = 0
   private fluidPreview: FluidPreview3D = { paused: false, channel: 'surface' }
   private readonly refraction = new RefractionPass()
+  private fogVolume?: VolumetricFogPass
   private readonly fluidMeshes = new FluidMeshCache()
   private lastFrame?: number
   private frameId = 0
@@ -881,7 +888,13 @@ export class SceneweaveThreeEngine {
     const { lighting, weather } = mounted.pack.getAtmosphere(environment.timeOfDay, environment.weather, {
       townSurface: mounted.view.terrainAreas.some(area => area.townSurface),
     })
-    this.targetAtmosphere = atmosphereState(lighting, weather, environment)
+    if (environment.weather === 'fog' && VolumetricFogPass.supported(this.renderer)) {
+      this.fogVolume ??= new VolumetricFogPass(this.renderer)
+    } else {
+      this.fogVolume?.dispose()
+      this.fogVolume = undefined
+    }
+    this.targetAtmosphere = atmosphereState(lighting, weather, environment, Boolean(this.fogVolume))
     for (const layer of this.weather) layer.configure(weather, this.quality)
     if (mounted.surfaces.stageMode !== (environment.stageMode ?? 'plinth')) {
       this.replaceSurfaces(mounted, this.layerView ?? { ...mounted.view, environment }, this.surfaceTextureMode)
@@ -896,6 +909,9 @@ export class SceneweaveThreeEngine {
   setCameraPreset(preset: CameraPreset): void {
     this.preset = preset
     const mounted = this.mounted
+    const waterside = preset === 'waterside' && mounted && !this.multiFloorGroup
+      ? frameWaterside(mounted.view, this.camera, mounted.surfaces.terrainProvider) : undefined
+    const overview = preset === 'overview' || (preset === 'waterside' && !waterside)
     const bounds = mounted && this.displayBounds(mounted)
     const center = mounted?.center.clone() ?? new THREE.Vector3()
     if (this.multiFloorGroup && bounds && preset !== 'street') bounds.getCenter(center)
@@ -904,7 +920,7 @@ export class SceneweaveThreeEngine {
     const angle = Math.min(halfFov, Math.atan(Math.tan(halfFov) * this.camera.aspect))
     let direction = new THREE.Vector3(0.86, 0.84, 1)
     let distance = radius / Math.sin(angle) * 1.04
-    if (preset === 'overview' && mounted && bounds && !this.multiFloorGroup && mounted.view.rooms.some(room => room.frontage)) {
+    if (overview && mounted && bounds && !this.multiFloorGroup && mounted.view.rooms.some(room => room.frontage)) {
       const street = frameStreetOverview(bounds, this.camera, mounted.datum)
       center.copy(street.center)
       direction = street.direction
@@ -915,6 +931,11 @@ export class SceneweaveThreeEngine {
       direction = new THREE.Vector3(0.65, 0.21, 1)
       center.y = (mounted?.datum ?? 0) + 1.15
       distance = THREE.MathUtils.clamp(radius * 0.72, 4, 20)
+    }
+    if (waterside) {
+      center.copy(waterside.center)
+      direction = waterside.direction
+      distance = waterside.distance
     }
     if (mounted) this.updateCameraRange(mounted, distance)
     this.controls.target.copy(center)
@@ -1022,14 +1043,18 @@ export class SceneweaveThreeEngine {
 
   getRenderMetrics(): RenderMetrics3D {
     const { render, memory } = this.renderer.info
+    const fog = this.scene.overrideMaterial ? undefined : this.fogVolume
+    const fluidSurfaces = this.mounted?.surfaces.terrain.fluidSurfaces.length ?? 0
     return {
       frame: this.disposed ? 0 : render.frame,
       propCount: this.mounted?.props.size ?? 0,
-      drawCalls: this.disposed ? 0 : render.calls + this.refraction.calls,
-      triangles: this.disposed ? 0 : render.triangles + this.refraction.triangles,
+      drawCalls: this.disposed ? 0 : render.calls + this.refraction.calls + (fog?.sceneCalls ?? 0),
+      triangles: this.disposed ? 0 : render.triangles + this.refraction.triangles + (fog?.sceneTriangles ?? 0),
       geometries: this.disposed ? 0 : memory.geometries,
       textures: this.disposed ? 0 : memory.textures,
       quality: this.quality,
+      ...(fluidSurfaces > 0 && { fluid: { surfaces: fluidSurfaces, elapsed: this.fluidElapsed } }),
+      ...(fog && { volumetricFog: true }),
       ...(this.mounted?.surfaces.terrain.grass && { grass: this.mounted.surfaces.terrain.grass.stats() }),
     }
   }
@@ -1098,6 +1123,8 @@ export class SceneweaveThreeEngine {
     this.activeLights = 0
     this.tracker.disposeAll()
     this.refraction.release()
+    this.fogVolume?.dispose()
+    this.fogVolume = undefined
     this.fluidMeshes.clear()
     this.sun.shadow.dispose()
     this.renderer.dispose()
@@ -1291,7 +1318,7 @@ export class SceneweaveThreeEngine {
       }
       grass.update(camera, this.elapsed)
     }
-    const render = () => {
+    const renderTerrain = () => {
       if (!terrain.hasFluidRefraction) {
         renderer.render(scene, camera)
         return
@@ -1301,6 +1328,12 @@ export class SceneweaveThreeEngine {
       this.refraction.render(renderer, scene, camera, terrain, enabled,
         [this.ring, this.waterOutline, this.placementPreview?.root, this.weather[0].object, this.weather[1].object, grass?.group])
     }
+    const fog = scene.overrideMaterial ? undefined : this.fogVolume
+    const { bounds, datum } = this.mounted
+    const render = fog ? () => fog.render(renderer, camera, {
+      bounds, datum, color: this.fog.color, density: this.targetAtmosphere?.fogDensity ?? 1,
+      elapsed: this.elapsed, quality: this.quality,
+    }, renderTerrain) : renderTerrain
     if (terrain.fluidSurfaces.length) terrain.setFluidSky(this.sky.uniformColors.skyTop.value, this.sky.uniformColors.skyHorizon.value)
     if (!batch || scene.overrideMaterial || renderer.sortObjects === false) {
       const visible = batches.group.visible

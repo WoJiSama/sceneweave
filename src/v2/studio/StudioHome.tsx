@@ -24,7 +24,7 @@ interface StudioHomeProps {
   prefetchMaps: () => void
   prefetchTokens: () => void
   onOpenNewMap: (containerId: string | null) => void
-  onOpenShowcase: (key: StarterShowcaseKey) => void
+  onOpenShowcase: (key: StarterShowcaseKey, startIn3D?: boolean) => void
   onImportArchiveFile: (file: File, containerId: string | null) => void
   onOpenGenerator: () => void
   onOpenBlueprintImport: () => void
@@ -37,7 +37,7 @@ const SHOWCASES: readonly { key: StarterShowcaseKey; title: string; thumb: strin
   },
   {
     key: 'wilderness', title: '溪岸巡林补给站', thumb: 'wilderness.webp',
-    tags: ['野外林溪', '木桥', '带顶木屋'],
+    tags: ['溪流木桥', '风动草甸', '体积雾'],
   },
   {
     key: 'ruins', title: '旧墓库', thumb: 'ruins.webp',
@@ -45,7 +45,7 @@ const SHOWCASES: readonly { key: StarterShowcaseKey; title: string; thumb: strin
   },
   {
     key: 'cyberpunk-hub', title: '冷媒转运枢纽', thumb: 'cyberpunk.webp',
-    tags: ['赛博朋克', '独立主题包', '雨夜霓虹'],
+    tags: ['赛博朋克', '冷却液渠', '雨夜霓虹'],
   },
 ]
 
@@ -54,7 +54,8 @@ export function StudioShowcases({ disabled, intent, onOpenShowcase }: {
   intent?: HomeIntentHandlers
   onOpenShowcase: StudioHomeProps['onOpenShowcase']
 }) {
-  return <StudioStarterCards kind="maps" cards={SHOWCASES} disabled={disabled} intent={intent} onOpen={onOpenShowcase} />
+  return <StudioStarterCards kind="maps" cards={SHOWCASES} disabled={disabled} intent={intent}
+    onOpen={onOpenShowcase} onOpen3D={key => onOpenShowcase(key, true)} />
 }
 
 export function StudioHome(props: StudioHomeProps) {

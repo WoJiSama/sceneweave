@@ -81,6 +81,18 @@
   pointer-events: none;
 }
 .sw-viewport3d-extensions:empty { display: none; }
+.sw-viewport3d-extensions > .sw-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 3px 4px 3px 9px;
+  border: 1px solid var(--sw-line);
+  border-radius: 8px;
+  background: var(--sw-glass);
+  white-space: nowrap;
+}
+.sw-viewport3d-extensions > .sw-field select { width: auto; }
 .sw-pane-label + .sw-viewport3d-extensions { top: calc(var(--sw-top) + 30px); }
 .sw-viewport3d-extensions :is(button, input, label, select, textarea, summary, a[href]) { pointer-events: auto; }
 /* Apply the Studio palette over the walkthrough capsule's standalone styles. */

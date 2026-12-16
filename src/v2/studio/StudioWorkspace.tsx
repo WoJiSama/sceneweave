@@ -12,7 +12,7 @@ import {
 } from '@sceneweave/core'
 import type {
   ArtStyle2D, Audience, BoundsMm, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, PathV2, PointMm, PropV2,
-  FrontageV2, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoofStyle, StageMode3D, TimeOfDay, TownRoofTone, Visibility, WallStyleKind, WeatherKind, WorldDocumentV2, WorldViewV2,
+  FrontageV2, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoofStyle, StageMode3D, TimeOfDay, TownRoofTone, Visibility, WallStyleKind, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
   SceneweaveCanvas2DEditor, snapPointMm, snapToBoardMm, visibleLayerView2D, type Canvas2DEditorOptions, type DrawShapeMode, type Editor2DCallbacks, type EditorDraft2D, type HitResult2D,
@@ -41,11 +41,13 @@ import type { PropCatalogItem, StudioAtlasProps, StudioPanelTab, StudioViewMode 
 import { readDataUrl, readUnderlay } from './underlay-import.js'
 import { formatSize, gridLabel } from './MapUnits.js'
 import { defaultNaturalBrush, NaturalSurfacePanel } from './NaturalSurfacePanel.js'
+import { sceneEffects, weatherLabels } from './scene-effects.js'
 import { DEFAULT_FLUID_BANK_BRUSH, DEFAULT_FLUID_PREVIEW, FluidContactField, FluidCreationControls, FluidInspector, FluidPreviewControls, fluidToolHints,
   makeFluidBankPatch, type FluidPreviewState,
 } from './FluidInspector.js'
 
 const GridDialog = lazy(async () => ({ default: (await import('./MapSetupDialog.js')).GridDialog }))
+const WildernessUpgrade = lazy(() => import('./WildernessUpgrade.js'))
 const ExpandDialog = lazy(async () => ({ default: (await import('./MapSetupDialog.js')).ExpandDialog }))
 const UnderlayDialog = lazy(() => import('./UnderlayDialog.js'))
 const MapLinkDialog = lazy(() => import('./MapLinkDialog.js'))
@@ -96,8 +98,7 @@ function readThreeQuality(): ThreeQuality {
 const surfaceModes: Record<SurfaceTextureMode, string> = { 'blend-2d': '2D 血脉融合', 'pure-3d': '纯 3D PBR' }
 const artStyles: Record<ArtStyle2D, string> = { original: '原画', handDrawn: '手绘', tea: '茶绘', lineArt: '线稿' }
 const times: Record<TimeOfDay, string> = { dawn: '清晨', noon: '正午', dusk: '黄昏', night: '深夜' }
-const weather: Record<WeatherKind, string> = { clear: '晴朗', rain: '细雨', snow: '飘雪', fog: '薄雾' }
-const cameras: Record<CameraPreset, string> = { overview: '全景', tactical: '战棋俯视', street: '街道低角' }
+const cameras = { overview: '全景', tactical: '战棋俯视', street: '街道低角' } as const
 const sunAngles: Record<TimeOfDay, [azimuth: number, elevation: number]> = {
   dawn: [300, 21], noon: [233, 58], dusk: [64, 22], night: [135, -20],
 }
@@ -539,6 +540,7 @@ function pointOnPropPlane(runtime: ThreeRuntime, event: ReactPointerEvent<HTMLDi
 
 interface WorkspaceProps {
   innPractice?: boolean
+  startIn3D?: boolean
   atlas?: StudioAtlasProps
   plugins?: readonly InstalledStudioExtension[]
   store: WorldStore
@@ -547,11 +549,11 @@ interface WorkspaceProps {
   onRetrySave: () => void
 }
 
-export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas, plugins = defaultExtensions, innPractice = false }: WorkspaceProps) {
+export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas, plugins = defaultExtensions, innPractice = false, startIn3D = false }: WorkspaceProps) {
   const { host: extensionHost, enabledPlugins, registryRevision } = useStudioExtensions(plugins)
   const doc = useSyncExternalStore(store.subscribe, store.getSnapshot)
   useLayoutEffect(() => { void extensionHost.ensureDocumentExtensionsReady(doc).catch(() => {}) }, [extensionHost, enabledPlugins, doc])
-  const [viewMode, setViewMode] = useState<StudioViewMode>('2d')
+  const [viewMode, setViewMode] = useState<StudioViewMode>(startIn3D ? '3d' : '2d')
   const [audience, setAudience] = useState<Audience>('gm')
   const [floorId, setFloorId] = useState(atlas?.arrival?.floorId ?? doc.floors[0].id)
   const arrival = useRef(atlas?.arrival)
@@ -559,15 +561,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas,
   const focusBounds = useRef<BoundsMm | null>(null)
   const [focusRevision, requestFocus] = useState(0)
   const [playerFrame, setPlayerFrame] = useState<BoundsMm | undefined>()
-  const [roofMode, setRoofMode] = useState<RoofMode>(() =>
-    doc.buildings.some(item => item.facade) || doc.rooms.some(room => room.frontage) ? 'exterior' : 'cutaway')
+  const [roofChoice, setRoofMode] = useState<RoofMode>()
   const [stackFloors, setStackFloors] = useState(false)
   const [surfaceMode, setSurfaceMode] = useState<SurfaceTextureMode>('blend-2d')
   const [threeQuality, setThreeQuality] = useState<ThreeQuality>(readThreeQuality)
-  const [camera, setCamera] = useState<CameraPreset>('overview')
+  const [cameraChoice, setCamera] = useState<CameraPreset>()
+  const [sceneRevision, reframeScene] = useState(0)
   const [tab, setTab] = useState<StudioPanelTab>(atlas?.returnToken ? 'props' : 'build')
   const [practiceFloor, setPracticeFloor] = useState(innPractice ? floorId : null)
-  const [drawerOpen, setDrawerOpen] = useState(() => innPractice || typeof window === 'undefined' || window.innerWidth >= 900)
+  const [drawerOpen, setDrawerOpen] = useState(() => !startIn3D && (innPractice || typeof window === 'undefined' || window.innerWidth >= 900))
   const [tool, setTool] = useState<Tool2D>(atlas?.returnToken ? 'prop' : innPractice ? 'room' : 'select')
   const [areaShape, setAreaShape] = useState<Exclude<DrawShapeMode, 'brush'>>('rect')
   const [terrainShape, setTerrainShape] = useState<DrawShapeMode>('rect')
@@ -690,6 +692,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas,
   const canvasTool = !isGM || (tool === 'nature-brush' && !editingNature) ? 'select' : tool
   const floorView = useMemo(() => filterWorldForAudience(doc, audience, activeFloor.id), [doc, audience, activeFloor.id, registryRevision])
   const view = useMemo(() => visibleLayerView2D(floorView), [floorView])
+  const effects = useMemo(() => sceneEffects(view), [view])
+  const roofMode = roofChoice ?? (effects.exterior ? 'exterior' : 'cutaway')
+  const canFrameWater = effects.hasWater && !stackFloors
+  const cameraOptions: Partial<Record<CameraPreset, string>> = {
+    ...cameras, ...(effects.hasGrass && { street: '地表近景' }), ...(canFrameWater && { waterside: '水岸近景' }),
+  }
+  const camera = cameraChoice && Object.hasOwn(cameraOptions, cameraChoice) ? cameraChoice
+    : canFrameWater && effects.hasCrossing ? 'waterside' : effects.hasGrass && !stackFloors ? 'street' : 'overview'
   const layers = useMemo(() => (doc.layers ?? []).toSorted((a, b) => a.order - b.order), [doc.layers])
   const visibleSelection = useMemo(() => selectedItems.filter(item => selectedInView(view, item)), [view, selectedItems])
   const movable = visibleSelection.filter(isMovable)
@@ -855,6 +865,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas,
   }
 
   function changeFloor(next: FloorV2['id'], selectTerrainId?: Id) {
+    if (next !== activeFloor.id) setCamera(undefined)
     terrainSelectionAfterFloorChange.current = selectTerrainId
     setCorner(null)
     setFloorId(next)
@@ -931,6 +942,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas,
 
   function changeAudience(next: Audience) {
     if (next === audience) return
+    setCamera(undefined)
     setAudience(next)
     setPointDraft(null)
     setCorner(null)
@@ -1753,8 +1765,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas,
   }, [show3D, runtime, threeQuality, surfaceMode, roofMode])
 
   useLayoutEffect(() => {
-    if (show3D && runtime) runtime.engine.setCameraPreset(camera)
-  }, [show3D, runtime, camera])
+    // Different themes can finish loading after a replacement that reuses the old project and floor IDs.
+    if (!show3D || !runtime || !activeThreePack || applied.current?.runtime !== runtime) return
+    runtime.engine.setCameraPreset(camera)
+    // Lock the opening preset so editing grass or drawing a bridge cannot move the camera mid-stroke.
+    setCamera(current => current ?? camera)
+  }, [show3D, runtime, activeThreePack, camera, activeFloor.id, audience, sceneRevision])
 
   useEffect(() => {
     if (!show3D || !isGM || !runtime || !activeThreePack || !selectedProp || applied.current?.view !== view || thumbnail?.key === thumbKey) return
@@ -1947,17 +1963,24 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas,
     replaceScene({ ...next, assets })
   }
 
-  function replaceScene(next: WorldDocumentV2) {
+  function replaceScene(next: WorldDocumentV2, startIn3D?: boolean) {
     const current = store.getSnapshot()
     const replacement = { ...next, id: current.id }
     if (!store.replaceDocument(replacement) && JSON.stringify(replacement) !== JSON.stringify(current)) {
       throw new Error('工作区未能应用地图。')
     }
-    setSelectedItems([])
-    setContextMenu(null)
+    editor.current?.cancelDraft()
+    changeFloor(next.floors[0].id)
+    chooseTool('select')
+    setTab('build')
     setClipboard([])
     setThumbnail(null)
-    if (next.buildings.some(item => item.facade) || next.rooms.some(room => room.frontage)) setRoofMode('exterior')
+    setStackFloors(false)
+    setRoofMode(undefined)
+    setCamera(undefined)
+    reframeScene(revision => revision + 1)
+    if (startIn3D !== undefined) setViewMode(startIn3D ? '3d' : '2d')
+    if (startIn3D) setDrawerOpen(false)
     requestAnimationFrame(() => editor.current?.fitToView())
     setModal(null)
   }
@@ -2543,6 +2566,37 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas,
     </>
   }
 
+  function changeCamera(next: CameraPreset) {
+    if (next === camera) runtime?.engine.setCameraPreset(next)
+    setCamera(next)
+    if (!show3D) setViewMode('split')
+  }
+
+  function renderEnvironmentSummary() {
+    const water = effects.singleWater
+    return <PanelSection title="场景环境">
+      <p className="sw-muted">{times[view.environment.timeOfDay]} · {effects.labels.join(' · ')}</p>
+      {canFrameWater ? <button type="button" className="sw-button" onClick={() => changeCamera('waterside')}>查看水岸近景</button>
+        : effects.hasGrass && !stackFloors && <button type="button" className="sw-button" onClick={() => changeCamera('street')}>查看地表近景</button>}
+      <div className="sw-actions">
+        {water && <button type="button" className="sw-button" onClick={() => selectHit({ kind: 'terrainArea', id: water.id })}>调整水流</button>}
+        {!effects.hasWater && <button type="button" className="sw-button" onClick={() => {
+          setTab('terrain')
+          chooseTool('water')
+          chooseFluidMode('river')
+          setFluidLiquid('water')
+        }}>绘制溪流</button>}
+        <button type="button" className="sw-button" onClick={() => setTab('atmosphere')}>调整天气</button>
+        <button type="button" className="sw-button" onClick={() => setTab('terrain')}>植被与地表</button>
+      </div>
+      {effects.hasWater && !water && <p className="sw-muted">点选一片水域可调整流速与流向。</p>}
+      {!activeFloor.nature && effects.flow?.visibility === 'public' && effects.flow.fluid?.liquid === 'water' && <Suspense fallback={null}>
+        <WildernessUpgrade doc={doc} floor={activeFloor} seed={effects.flow.fluid?.seed}
+          onApply={create => apply(() => store.getSnapshot() === doc && store.replaceDocument(create()))} />
+      </Suspense>}
+    </PanelSection>
+  }
+
   function renderAtmosphere() {
     return <>
       <PanelSection title="主题包">
@@ -2555,16 +2609,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas,
           value={surfaceMode} onChange={setSurfaceMode} /></div>
         <div className="sw-field"><span>3D 画质档位</span><Segmented label="3D 画质档位" choices={threeQualities}
           value={threeQuality} onChange={changeThreeQuality} /></div>
-        <div className="sw-field"><span>3D 镜头</span><Segmented label="3D 镜头预设" choices={cameras} value={camera}
-          onChange={next => {
-            if (next === camera) runtime?.engine.setCameraPreset(next)
-            setCamera(next)
-            if (!show3D) setViewMode('split')
-          }} /></div>
+        <div className="sw-field"><span>3D 镜头</span><Segmented label="3D 镜头预设" choices={cameraOptions} value={camera}
+          onChange={changeCamera} /></div>
       </PanelSection>
       <PanelSection title="时间与天气">
         <Segmented label="时段" choices={times} value={doc.environment.timeOfDay} onChange={changeTime} />
-        <Segmented label="天气" choices={weather} value={doc.environment.weather} onChange={kind => atmosphere({ weather: kind })} />
+        <Segmented label="天气" choices={weatherLabels} value={doc.environment.weather} onChange={kind => atmosphere({ weather: kind })} />
+        {doc.environment.weather === 'fog' && <p className="sw-muted">3D 沙盘显示随风流动的体积雾，设备不支持时使用远景雾。</p>}
       </PanelSection>
       <PanelSection title="光源">
         <button type="button" className="sw-button" aria-pressed={tool === 'light'} onClick={() => chooseTool('light')}>添加独立光源</button>
@@ -2721,9 +2772,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas,
           onPointerUp={event => { updateThreeDrag(event); stopThreeDrag(event, true) }}
           onPointerCancel={event => stopThreeDrag(event)} onLostPointerCapture={event => stopThreeDrag(event)} />
         {viewMode === 'split' && <span className="sw-pane-label">Three.js 3D 实时同步</span>}
-        {activeThreePack && !threeError && <div className="sw-viewport3d-extensions">
-          <ExtensionSlotRender slot="viewport3d" plugins={enabledPlugins} context={slotContext} host={extensionHost} />
-        </div>}
+        <div className="sw-viewport3d-extensions">
+          {(effects.hasWater || effects.hasGrass) &&
+            <SelectField label="取景" choices={cameraOptions} value={camera} onChange={changeCamera} />}
+          {activeThreePack && !threeError &&
+            <ExtensionSlotRender slot="viewport3d" plugins={enabledPlugins} context={slotContext} host={extensionHost} />}
+        </div>
         {threeError ? <div className="sw-canvas-message" role="alert">
           <strong>3D 视图暂时不可用</strong><p>{threeError}</p>
           <button className="sw-button" type="button" onClick={() => setThreeAttempt(attempt => attempt + 1)}>重试 3D</button>
@@ -2771,6 +2825,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, atlas,
           {practicing && <Suspense fallback={null}>
             <InnGuide doc={doc} view={floorView} onAction={followPractice} onExit={() => setPracticeFloor(null)} />
           </Suspense>}
+          {tab === 'build' && !hit && renderEnvironmentSummary()}
           {renderPanel[tab]()}
         </div>
       </> : <div className="sw-drawer-body sw-player-panel"><strong>玩家预览</strong><p className="sw-muted">当前显示玩家可见的地图。切回主持人视角继续编辑。</p></div>}

@@ -1,4 +1,5 @@
-import { ArrowUpRight, LoaderCircle } from 'lucide-react'
+import { ArrowUpRight, Box, LoaderCircle } from 'lucide-react'
+import { useId } from 'react'
 import type { HomeIntentHandlers } from './studio-loading.js'
 
 export interface HomeActionError {
@@ -23,24 +24,27 @@ interface StarterCard<Key extends string> {
   tags: readonly string[]
 }
 
-export function StudioStarterCards<Key extends string>({ cards, kind, disabled, intent, onOpen }: {
+export function StudioStarterCards<Key extends string>({ cards, kind, disabled, intent, onOpen, onOpen3D }: {
   cards: readonly StarterCard<Key>[]
   kind: 'maps' | 'tokens'
   disabled: boolean
   intent?: HomeIntentHandlers
   onOpen: (key: Key) => void
+  onOpen3D?: (key: Key) => void
 }) {
+  const groupId = useId()
   const assets = kind === 'maps' ? 'home-scenes' : 'miniatures'
   return <div className="sw-home-grid">
-    {cards.map(card => (
-      <button key={card.key} type="button" className="sw-showcase-card"
+    {cards.map(card => {
+      const titleId = `${groupId}-${card.key}`
+      const primary = <button key={card.key} type="button" className="sw-showcase-card"
         data-showcase={kind === 'maps' ? card.key : undefined} data-preset={kind === 'tokens' ? card.key : undefined}
-        aria-label={card.title} disabled={disabled} onClick={() => onOpen(card.key)} {...intent}>
+        title={onOpen3D && '在 2D 画布打开独立副本'} aria-label={card.title} disabled={disabled} onClick={() => onOpen(card.key)} {...intent}>
         <img className="sw-showcase-image" src={`${import.meta.env.BASE_URL}assets/${assets}/thumbs/${card.thumb}`} alt=""
           decoding="async" width={640} height={480} />
         <span className="sw-showcase-body">
           <span className="sw-showcase-title">
-            <strong>{card.title}</strong>
+            <strong id={titleId}>{card.title}</strong>
             <ArrowUpRight size={18} aria-hidden="true" />
           </span>
           <span className="sw-showcase-tags">
@@ -48,7 +52,15 @@ export function StudioStarterCards<Key extends string>({ cards, kind, disabled, 
           </span>
         </span>
       </button>
-    ))}
+      if (!onOpen3D) return primary
+      return <div className="sw-showcase-item" role="group" aria-labelledby={titleId} key={card.key}>
+        {primary}
+        <button type="button" className="sw-button sw-showcase-3d" data-open-3d={card.key}
+          title="在 3D 沙盘打开独立副本" aria-describedby={titleId} disabled={disabled} onClick={() => onOpen3D(card.key)} {...intent}>
+          <Box size={15} aria-hidden="true" />3D 打开
+        </button>
+      </div>
+    })}
   </div>
 }
 

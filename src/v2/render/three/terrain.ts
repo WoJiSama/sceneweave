@@ -1,9 +1,9 @@
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
-import { measurePathDeckMm } from '@sceneweave/core'
+import { measurePathDeckMm, pointInResolvedMask } from '@sceneweave/core'
 import type { MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
-import { createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, usesNaturalSurfaceColor,
-  type TerrainBoundsM, type TerrainProviderV2 } from '@sceneweave/terrain'
+import { createNaturalField, createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, usesNaturalSurfaceColor,
+  type NaturalSample, type TerrainBoundsM, type TerrainProviderV2 } from '@sceneweave/terrain'
 import {
   addBeam, addBox, addMesh, footprintRing, meshGeometry, offsetRing, openRing, pointInRing, ringArea, ringStrip, surfaceGeometry, surfaceMaterial,
   texturedSurfaceMaterial, triangulate,
@@ -330,8 +330,136 @@ function surfaceSwatch(surface: MaterialTriple<THREE.Texture>): THREE.Color {
   return color
 }
 
+interface LandscapeOutlet {
+  axis: 0 | 1
+  edge: number
+  outward: number
+  start: number
+  end: number
+  length: number
+  slope: number
+  level: number
+  surface: THREE.Mesh
+  stations: number[]
+}
+
+function landscapeOutlets(view: WorldViewV2, regions: TerrainRegion[], edges: StageEdges, fluid: ReturnType<typeof createFluidRendering>): LandscapeOutlet[] {
+  const [minX, maxX] = [edges.north[0], edges.north.at(-1)!]
+  const [minZ, maxZ] = [edges.west[0], edges.west.at(-1)!]
+  const sides = [[0, minX, -1], [0, maxX, 1], [1, minZ, -1], [1, maxZ, 1]] as const
+  const masks = view.audience === 'player' ? view.privacyMasks : []
+  const maskRings = masks.map(mask => [footprintRing(mask.outerMm), ...mask.holesMm.map(footprintRing)])
+  const regionsById = new Map(regions.map(region => [region.area.id, region]))
+  const outlets: LandscapeOutlet[] = []
+  for (const surface of fluid.surfaces) {
+    const region = regionsById.get(surface.userData.fluidAreaId)
+    const settings = region?.area.fluid
+    if (!region || settings?.mode !== 'river' || settings.liquid !== 'water') continue
+    const { ring } = region
+    const position = surface.geometry.getAttribute('position')
+    const flow = surface.geometry.getAttribute('fluidFlow')
+    for (const [axis, edge, outward] of sides) {
+      const lateral = 1 - axis
+      const mouth: [number, number][] = []
+      for (let i = 0; i < ring.length; i++) {
+        const a = ring[i], b = ring[(i + 1) % ring.length]
+        if (Math.fround(a[axis]) === edge && Math.fround(b[axis]) === edge) {
+          mouth.push([Math.min(a[lateral], b[lateral]), Math.max(a[lateral], b[lateral])])
+        }
+      }
+      mouth.sort(([a], [b]) => a - b)
+      const runs: [number, number][] = []
+      for (const [start, end] of mouth) {
+        const previous = runs.at(-1)
+        if (previous && start <= previous[1] + 0.00001) previous[1] = Math.max(end, previous[1])
+        else runs.push([start, end])
+      }
+      const point = (across: number, distance = 0): PlanPoint => axis === 0 ? [edge + outward * distance, across] : [across, edge + outward * distance]
+      for (const [start, end] of runs) {
+        if (end - start < 0.4) continue
+        const center = (start + end) * 0.5
+        const alongRim = (i: number) => position.getComponent(i, lateral * 2)
+        const acrossRim = (i: number) => position.getComponent(i, axis * 2)
+        const cover = [point(start), point(end), point(end, -0.02), point(start, -0.02)]
+        if (maskRings.some(mask => clipping.intersection([cover], mask).length)) continue
+        const isCovered = ([x, z]: PlanPoint) => masks.some(mask => pointInResolvedMask(mask, { x: Math.round(x * 1000), y: Math.round(z * 1000) }))
+        // An authored closed bank and any amount of masking keep the corresponding extension out of the scene.
+        if (cover.some(isCovered) || [0.05, 0.5, 0.95].some(t => fluid.elevationAtOpening(...point(THREE.MathUtils.lerp(start, end, t))) === undefined)) continue
+        const stations: number[] = []
+        for (let i = 0; i < position.count; i++) {
+          if (acrossRim(i) === edge && alongRim(i) >= Math.fround(start) && alongRim(i) <= Math.fround(end)) stations.push(i)
+        }
+        stations.sort((a, b) => alongRim(a) - alongRim(b))
+        if (stations.length < 2) continue
+        const middle = stations.reduce((near, i) => Math.abs(alongRim(i) - center) < Math.abs(alongRim(near) - center) ? i : near)
+        const flowNormal = axis === 0 ? flow.getX(middle) : flow.getY(middle)
+        const flowLateral = axis === 0 ? flow.getY(middle) : flow.getX(middle)
+        const slope = Math.abs(flowNormal) > 0.2 ? THREE.MathUtils.clamp(flowLateral / flowNormal * outward, -0.52, 0.52) : 0
+        outlets.push({ axis, edge, outward, start: alongRim(stations[0]), end: alongRim(stations.at(-1)!),
+          length: THREE.MathUtils.clamp((end - start) * 2.65 + 6, 10, 20), slope, level: position.getY(middle), surface, stations })
+      }
+    }
+  }
+  return outlets
+}
+
+function outletCenter(outlet: LandscapeOutlet, distance: number): number {
+  // Follow the existing current at the join and relax the sideways drift away from the map.
+  return (outlet.start + outlet.end) * 0.5 + outlet.slope * distance * (1 - 0.56 * distance / outlet.length)
+}
+
+function outletHalfWidth(outlet: LandscapeOutlet, distance: number): number {
+  return (outlet.end - outlet.start) * 0.5 * (1 - 0.46 * THREE.MathUtils.smoothstep(distance, 2, outlet.length))
+}
+
+function addLandscapeOutlet(parent: THREE.Mesh, outlet: LandscapeOutlet, tracker: ResourceTracker): THREE.Mesh {
+  const { axis, edge, outward, surface, stations, length } = outlet
+  const { position, uv, color, fluidControl, fluidFlow, fluidDecorationFlow } = surface.geometry.attributes
+  const positions: number[] = [], indices: number[] = []
+  const control: number[] = [], flow: number[] = [], decoration: number[] = [], colors: number[] = [], uvs: number[] = []
+  const along = (i: number) => position.getComponent(i, (1 - axis) * 2)
+  const stride = stations.length, center = outletCenter(outlet, 0), steps = Math.ceil(length / 1.5)
+  for (let row = 0; row <= steps; row++) {
+    const distance = length * (row / steps)
+    const radius = outletHalfWidth(outlet, distance), centerAt = outletCenter(outlet, distance)
+    const end = THREE.MathUtils.smoothstep(distance, length * 0.62, length)
+    const away = THREE.MathUtils.smoothstep(distance, 0, 2)
+    for (const i of stations) {
+      const relative = THREE.MathUtils.clamp((along(i) - center) / outletHalfWidth(outlet, 0), -1, 1)
+      const normal = edge + outward * distance, lateral = row === 0 ? along(i) : centerAt + relative * (radius + 0.48 * away)
+      const current = fluidFlow.getComponent(i, axis)
+      positions.push(axis === 0 ? normal : lateral, outlet.level, axis === 0 ? lateral : normal)
+      uvs.push(uv.getX(i) + Math.sign(current * outward) * distance, uv.getY(i))
+      const depth = THREE.MathUtils.lerp(fluidControl.getX(i), 0.38 * (1 - 0.88 * relative ** 2), away) * (1 - end)
+      const bank = THREE.MathUtils.lerp(fluidControl.getZ(i), radius * (1 - Math.abs(relative)), away)
+      control.push(depth, fluidControl.getY(i), bank, fluidControl.getW(i))
+      flow.push(fluidFlow.getX(i), fluidFlow.getY(i), fluidFlow.getZ(i) * (1 - away), fluidFlow.getW(i) * (1 - away))
+      decoration.push(fluidDecorationFlow.getX(i) * (1 - away), fluidDecorationFlow.getY(i) * (1 - away), fluidDecorationFlow.getZ(i) * (1 - away))
+      colors.push(color.getX(i), color.getY(i), color.getZ(i))
+    }
+    if (row) for (let col = 1; col < stride; col++) {
+      const a = (row - 1) * stride + col - 1, b = a + stride
+      indices.push(a, b, a + 1, a + 1, b, b + 1)
+    }
+  }
+  const geometry = tracker.trackGeometry(meshGeometry(positions, uvs, indices, true))
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+  geometry.setAttribute('fluidControl', new THREE.Float32BufferAttribute(control, 4))
+  geometry.setAttribute('fluidFlow', new THREE.Float32BufferAttribute(flow, 4))
+  geometry.setAttribute('fluidDecorationFlow', new THREE.Float32BufferAttribute(decoration, 3))
+  const mesh = addMesh(parent, 'distant-stream', geometry, surface.material)
+  mesh.castShadow = false
+  mesh.renderOrder = surface.renderOrder
+  // Reuse a capture made for playable water without requesting one for the backdrop alone.
+  mesh.userData.refractive = false
+  mesh.onBeforeRender = surface.onBeforeRender
+  mesh.raycast = () => {}
+  return mesh
+}
+
 function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: TerrainRegion[], edges: StageEdges,
-  heightAt: (x: number, z: number) => number, pack: ThreeThemePack, tracker: ResourceTracker, natural?: NaturalGround): void {
+  heightAt: (x: number, z: number) => number, pack: ThreeThemePack, tracker: ResourceTracker,
+  natural: NaturalGround | undefined, fluid: ReturnType<typeof createFluidRendering>): void {
   const { north, east, south, west } = edges
   const minX = north[0], maxX = north.at(-1)!, minZ = west[0], maxZ = west.at(-1)!
   const dominant = regions.toSorted((a, b) => Math.abs(ringArea(b.ring)) - Math.abs(ringArea(a.ring)))[0]?.area
@@ -355,20 +483,33 @@ function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Ter
   const colors: number[] = []
   const tint = new THREE.Color()
   const coastColors = new Map<string, THREE.Color>()
+  const outlets = naturalLand && fluid.surfaces.length ? landscapeOutlets(view, regions, edges, fluid) : []
+  const landscapeField = naturalLand && createNaturalField({ ...view,
+    floor: { ...view.floor, heightfield: undefined, nature: { ...naturalLand.settings, strokes: [] } },
+    rooms: [], walls: [], terrainAreas: [], paths: [], props: [], privacyMasks: [],
+  })
+  const masks = view.audience === 'player' ? view.privacyMasks : []
+  let landscapeSample: NaturalSample | undefined
   const mesh = sampledMesh((x, z) => {
     const edgeX = THREE.MathUtils.clamp(x, minX, maxX), edgeZ = THREE.MathUtils.clamp(z, minZ, maxZ)
     const distance = Math.hypot(x - edgeX, z - edgeZ)
     const blend = THREE.MathUtils.smoothstep(distance, 0, 26)
     const roll = 0.74 * countrysideNoise(x / 16, z / 16) + 0.26 * countrysideNoise(x / 8 + 13, z / 8 - 7)
     const hill = sea ? seaLevel + (roll - 0.5) * 0.09 : datum + 1.5 + 4 * roll
-    if (naturalLand) {
-      const key = `${edgeX},${edgeZ}`
-      let color = coastColors.get(key)
-      if (!color) {
-        color = new THREE.Color(naturalLand.field.sample(Math.round(edgeX * 1000), Math.round(edgeZ * 1000)).color)
-        coastColors.set(key, color)
+    if (naturalLand && landscapeField) {
+      landscapeSample = landscapeField.sample(Math.round(x * 1000), Math.round(z * 1000), landscapeSample)
+      tint.set(landscapeSample.color)
+      const edgePoint = { x: Math.round(edgeX * 1000), y: Math.round(edgeZ * 1000) }
+      if (distance < 4 && !masks.some(mask => pointInResolvedMask(mask, edgePoint))) {
+        const key = `${edgeX},${edgeZ}`
+        let color = coastColors.get(key)
+        if (!color) {
+          color = new THREE.Color(naturalLand.field.sample(edgePoint.x, edgePoint.y).color)
+          coastColors.set(key, color)
+        }
+        tint.lerp(color, 1 - THREE.MathUtils.smoothstep(distance, 0, 4))
       }
-      tint.copy(color).multiplyScalar(0.96 + blend * (0.29 * roll - 0.14))
+      tint.multiplyScalar(0.96 + blend * (0.29 * roll - 0.14))
     } else {
       if (sea) tint.copy(lagoon).multiplyScalar(0.86 + 0.22 * roll)
       else tint.copy(grass).lerp(loam, 0.30 * (1 - roll)).lerp(rock, 0.22 * roll).multiplyScalar(0.94 + 0.14 * roll)
@@ -376,7 +517,25 @@ function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Ter
     }
     tint.lerp(horizon, 0.16 * THREE.MathUtils.smoothstep(distance, 14, 50))
     colors.push(tint.r / Math.max(0.001, reference.r), tint.g / Math.max(0.001, reference.g), tint.b / Math.max(0.001, reference.b))
-    return THREE.MathUtils.lerp(heightAt(edgeX, edgeZ), hill, blend)
+    const edgeHeight = heightAt(edgeX, edgeZ)
+    // Keep the exact shoreline. At sea the next row must already be level so a riverbed cannot cut a trench across the ocean.
+    const foot = sea || naturalLand
+      ? THREE.MathUtils.lerp(edgeHeight, seaLevel, THREE.MathUtils.smoothstep(distance, 0, sea ? 2 : 6)) : edgeHeight
+    let height = THREE.MathUtils.lerp(foot, hill, blend)
+    for (const outlet of outlets) {
+      const along = ((outlet.axis === 0 ? x : z) - outlet.edge) * outlet.outward
+      if (along <= 0 || along >= outlet.length) continue
+      const across = Math.abs((outlet.axis === 0 ? z : x) - outletCenter(outlet, along))
+      const half = outletHalfWidth(outlet, along)
+      const shoulder = 1 - THREE.MathUtils.smoothstep(across, half + 0.35, half + 1.4)
+      if (shoulder <= 0) continue
+      const bank = THREE.MathUtils.smoothstep(across, half * 0.43, half + 0.12)
+      const bankHeight = Math.max(outlet.level + 0.22, height)
+      const bed = THREE.MathUtils.lerp(outlet.level - 0.43, bankHeight, bank)
+      const end = THREE.MathUtils.smoothstep(along, outlet.length * 0.60, outlet.length * 0.94)
+      height = THREE.MathUtils.lerp(height, THREE.MathUtils.lerp(bed, bankHeight, end), shoulder)
+    }
+    return height
   }, surface.repeatMeters)
   function patch(xs: number[], zs: number[]) {
     let previous: number[] = []
@@ -389,8 +548,15 @@ function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Ter
     }
   }
   // Four strips use the exact playable edge stations. Four corner patches close the ring without stretching those strips.
-  const apron = (start: number) => Array.from({ length: 25 }, (_, i) => start + i * 2)
-  const left = apron(minX - 48), right = apron(maxX), back = apron(minZ - 48), front = apron(maxZ)
+  function apron(edge: number, axis: 0 | 1, outward: -1 | 1): number[] {
+    const reach = outlets.reduce((max, outlet) => outlet.axis === axis && outlet.outward === outward ? Math.max(max, outlet.length) : max, 0)
+    const dense = 2 * Math.ceil(reach / 2)
+    const stations: number[] = []
+    // A one-metre skirt near outlets resolves the meeting contour without refining the distant hills.
+    for (let d = 0; d <= 48; d += d < dense ? 1 : 2) stations.push(edge + d * outward)
+    return outward < 0 ? stations.reverse() : stations
+  }
+  const left = apron(minX, 0, -1), right = apron(maxX, 0, 1), back = apron(minZ, 1, -1), front = apron(maxZ, 1, 1)
   patch(north, back)
   patch(south, front)
   patch(left, west)
@@ -406,6 +572,7 @@ function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Ter
   const landscape = addMesh(group, 'distant-landscape', geometry, material)
   landscape.castShadow = false
   if (naturalLand) landscape.userData.naturalSurface = true
+  for (const outlet of outlets) fluid.surfaces.push(addLandscapeOutlet(landscape, outlet, tracker))
 }
 
 function bankInsetAt(ring: PlanRing, width: number, holes: PlanRing[]): PlanRing | undefined {
@@ -1014,7 +1181,7 @@ export function buildTerrain(
   if (includePlinth && sampled && grid) {
     const edges = stageEdges(grid)
     const edgeHeight = (x: number, z: number) => fluid.elevationAtOpening(x, z) ?? grid.landEdgeHeights.get(`${x},${z}`) ?? sampled.getGroundHeightAt(x, z)
-    if (stageMode === 'landscape') addDistantLandscape(group, view, regions, edges, edgeHeight, pack, tracker, natural)
+    if (stageMode === 'landscape') addDistantLandscape(group, view, regions, edges, edgeHeight, pack, tracker, natural, fluid)
     else addPerimeterSkirt(group, edges, edgeHeight, plinthTop, earth, soil.repeatMeters, tracker)
   }
   const decks = bridges.map(({ path, curve }) => bridgeDeck(path, curve, groundHeight))

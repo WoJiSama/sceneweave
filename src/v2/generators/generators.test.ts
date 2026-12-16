@@ -4,6 +4,7 @@ import { polygonAreaMm2 } from '../core/drawing.js'
 import { computeClearanceWarnings, distancePointToSegmentMm, wallLengthMm } from '../core/topology.js'
 import { parseWorldBlueprint } from '../core/validate.js'
 import { measurePathDeckMm, type PointMm, type WorldDocumentV2 } from '../core/world.js'
+import { createFluidField, createNaturalField, createTerrainProvider, decodeHeightfieldRle, measureFluidBridgeDeckMm } from '@sceneweave/terrain'
 import { GENERATOR_PRESETS, generateProceduralWorld } from './index.js'
 import type { GeneratorArchetype, GeneratorPackId, GeneratorSize } from './index.js'
 import { createSeededRng } from './rng.js'
@@ -110,13 +111,13 @@ function verifyPrivacy(doc: WorldDocumentV2) {
 }
 
 function verifyWilderness(doc: WorldDocumentV2, size: GeneratorSize) {
-  const { width, height } = doc.floors[0].boundsMm
+  const { heightfield, nature, boundsMm: { width, height } } = doc.floors[0]
   expect([width, height]).toEqual({ small: [18000, 14000], medium: [24000, 18000], large: [30000, 22000] }[size])
   const ground = doc.terrainAreas.filter(area => area.kind === 'ground')
-  expect(new Set(ground.map(area => area.elevationMm))).toEqual(new Set([0, 300, 600]))
+  expect(new Set(ground.map(area => area.elevationMm))).toEqual(new Set(nature ? [0] : [0, 300, 600]))
   const area = doc.terrainAreas.find(area => area.kind === 'water')!
   const water = area.polygonMm
-  expect(area.fluid).toMatchObject({ liquid: 'water', mode: 'river', bank: 'auto' })
+  expect(area.fluid).toMatchObject({ liquid: 'water', mode: 'river', bank: doc.packId === 'ocean-archipelago' ? 'sand' : 'auto' })
   expect(area.fluid?.centerlineMm?.[0].y).toBe(0)
   expect(area.fluid?.centerlineMm?.at(-1)?.y).toBe(height)
   const bridge = doc.paths.find(path => path.kind === 'bridge')!
@@ -126,12 +127,47 @@ function verifyWilderness(doc: WorldDocumentV2, size: GeneratorSize) {
   expect(pointInPolygonMm({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, water)).toBe(true)
   const roads = doc.paths.filter(path => path.kind === 'road')
   expect(roads.flatMap(r => r.centerlineMm)).toEqual(expect.arrayContaining([a, b]))
+  const naturalProfile = {
+    'fantasy-medieval': { biome: 'meadow', season: 'spring', weather: 'fog' },
+    'cthulhu-investigation': { biome: 'mud', season: 'autumn', weather: 'fog' },
+    'ocean-archipelago': { biome: 'sand', season: 'summer', weather: 'clear' },
+  } as const
+  const expectedNature = naturalProfile[doc.packId as keyof typeof naturalProfile]
+  const view = verifyRiverFlow(doc, 'y')
+  if (expectedNature) {
+    expect(doc.environment).toMatchObject({ stageMode: 'landscape', weather: expectedNature.weather })
+    expect(nature).toMatchObject({ enabled: true, biome: expectedNature.biome, season: expectedNature.season, strokes: [] })
+    expect(nature!.grass.windStrength).toBeGreaterThan(0)
+    expect(nature!.grass.density).toBeGreaterThan(0)
+    const relief = decodeHeightfieldRle(heightfield!)
+    expect(Math.max(...relief) - Math.min(...relief)).toBeGreaterThan(150)
+    expect(view.floor.heightfield).toEqual(heightfield)
+    expect(view.floor.nature).toEqual(nature)
+    const terrain = createTerrainProvider(view)
+    const field = createNaturalField(view)
+    const campLamp = view.lights.find(light => !light.roomId)!
+    const campFixture = view.props.find(prop => prop.positionMm.x === campLamp.positionMm.x && prop.positionMm.y === campLamp.positionMm.y)!
+    expect(campLamp.elevationMm).toBe(campFixture.sizeMm.height +
+      Math.round(1000 * terrain.getGroundHeightAt(campLamp.positionMm.x / 1000, campLamp.positionMm.y / 1000)))
+    for (const road of roads) for (const { x, y } of road.centerlineMm) {
+      expect(terrain.getGroundHeightAt(x / 1000, y / 1000)).toBeCloseTo(0)
+      expect(field.sample(x, y).grass).toBe(0)
+    }
+    for (const room of view.rooms) for (const { x, y } of room.polygonMm) {
+      expect(terrain.getGroundHeightAt(x / 1000, y / 1000)).toBe(room.elevationMm / 1000)
+      expect(field.sample(x, y).grass).toBe(0)
+    }
+  } else {
+    expect(nature).toBeUndefined()
+    expect(heightfield).toBeUndefined()
+    expect(doc.environment.stageMode).toBeUndefined()
+  }
   const tree = doc.props.filter(p => p.category.endsWith('-tree'))
   expect(tree.length).toBeGreaterThan(0)
   const scatter = doc.props.filter(p => p.layer === 'canopy' || ['shrub', 'fern', 'boulder', 'rubble-pile'].includes(p.category))
   expect(scatter.length).toBeGreaterThanOrEqual(10)
   for (const prop of scatter) {
-    const radius = Math.hypot(prop.sizeMm.width, prop.sizeMm.depth) / 2
+    const radius = Math.hypot(prop.sizeMm.width, prop.sizeMm.depth) * (prop.scale ?? 1) / 2
     const p = prop.positionMm
     expect(p.x - radius).toBeGreaterThan(0)
     expect(p.x + radius).toBeLessThan(width)
@@ -150,6 +186,62 @@ function verifyWilderness(doc: WorldDocumentV2, size: GeneratorSize) {
     }
     expect(prop.elevationMm).toBe(ground.findLast(area => pointInPolygonMm(p, area.polygonMm))!.elevationMm)
   }
+}
+
+it.each(sizes)('gives the fantasy cabin a wooded bank in %s maps', size => {
+  for (const seed of [42, 716, 718]) {
+    const options = { archetype: 'wilderness', size, seed } as const
+    const doc = generateProceduralWorld(options)
+    const [cabin] = doc.rooms
+    const bank = doc.terrainAreas.find(area => area.kind === 'water')!.fluid!.centerlineMm!
+    const grove = doc.props.filter(prop => {
+      if (prop.layer !== 'canopy') return false
+      const { x, y } = prop.positionMm
+      // The priority grove is on the same bank as the cabin.
+      const end = bank.findIndex(point => point.y >= y)
+      const from = bank[end - 1], to = bank[end]
+      return x < from.x + (to.x - from.x) * (y - from.y) / (to.y - from.y) &&
+        cabin.polygonMm.some((start, i) =>
+          distancePointToSegmentMm(prop.positionMm, start, cabin.polygonMm[(i + 1) % cabin.polygonMm.length]).distMm <= 6500)
+    })
+    expect(grove.length).toBeGreaterThanOrEqual(2)
+    for (const tree of grove) {
+      expect(doc.props.filter(prop => prop !== tree).every(prop =>
+        Math.hypot(tree.positionMm.x - prop.positionMm.x, tree.positionMm.y - prop.positionMm.y) >
+        (Math.hypot(tree.sizeMm.width, tree.sizeMm.depth) * (tree.scale ?? 1) +
+          Math.hypot(prop.sizeMm.width, prop.sizeMm.depth) * (prop.scale ?? 1)) / 2)).toBe(true)
+    }
+    expect(generateProceduralWorld(options).props).toEqual(doc.props)
+  }
+})
+
+function verifyRiverFlow(doc: WorldDocumentV2, axis: keyof PointMm) {
+  const view = filterWorldForAudience(doc, 'player')
+  const area = view.terrainAreas.find(candidate => candidate.kind === 'water')!
+  const profile = createFluidField(view).profile(area)!
+  const guide = area.fluid!.centerlineMm!
+  expect(profile.hasReliableFlow).toBe(true)
+  for (const { x, y } of guide.slice(1, -1)) {
+    const sample = profile.sample(x, y)
+    expect(sample).toMatchObject({ inside: true, visible: true })
+    expect(sample.flow[axis]).toBeGreaterThan(0.5)
+    expect(sample.speedMmPerSec).toBeGreaterThan(0)
+  }
+  const open = profile.boundaries.filter(segment => segment.kind === 'open')
+  for (const end of [guide[0], guide.at(-1)!]) expect(open.some(segment => segment.startMm[axis] === end[axis])).toBe(true)
+
+  const terrain = createTerrainProvider(view)
+  const bridge = view.paths.find(path => path.kind === 'bridge')!
+  const groundMm = ({ x, y }: PointMm) => 1000 * terrain.getGroundHeightAt(x / 1000, y / 1000)
+  const deck = measureFluidBridgeDeckMm(bridge, groundMm)!
+  for (const station of [0, deck.lengthMm]) {
+    const landing = deck.pointAt(station)
+    expect(landing.elevationMm).toBeCloseTo(groundMm(landing) + 16)
+  }
+  const mid = deck.pointAt(deck.lengthMm / 2)
+  expect(mid.elevationMm).toBeGreaterThan(profile.surfaceElevationMm)
+  expect(terrain.isInsidePlayable(mid.x / 1000, mid.y / 1000)).toBe(true)
+  return view
 }
 
 function verifyStreet(doc: WorldDocumentV2, size: GeneratorSize) {
@@ -227,6 +319,10 @@ function verifyStreet(doc: WorldDocumentV2, size: GeneratorSize) {
   const [a, b] = bridge.centerlineMm
   expect(pointInPolygonMm({ x: a.x, y: (a.y + b.y) / 2 }, river.polygonMm)).toBe(true)
   expect(bridge.centerlineMm.every(p => !pointInPolygonMm(p, river.polygonMm))).toBe(true)
+  verifyRiverFlow(doc, 'x')
+  expect(doc.floors[0].nature).toBeUndefined()
+  expect(doc.floors[0].heightfield).toBeUndefined()
+  expect(doc.environment.stageMode).toBeUndefined()
   const trees = doc.props.filter(p => p.modelSeed !== undefined).length
   expect(trees).toBeGreaterThan(terraced ? 0 : 5)
   if (terraced) expect(trees).toBeLessThanOrEqual(size === 'large' ? 16 : 13)
@@ -290,6 +386,9 @@ for (const packId of packs) {
         } else {
           verifyRooms(doc)
           verifyPrivacy(doc)
+          expect(doc.floors[0].nature).toBeUndefined()
+          expect(doc.floors[0].heightfield).toBeUndefined()
+          expect(doc.environment.stageMode).toBeUndefined()
         }
         if (archetype === 'dungeon') {
           expect(doc.rooms).toHaveLength({ small: 5, medium: 6, large: 8 }[size])
@@ -316,6 +415,19 @@ it.each(GENERATOR_PRESETS.map(p => p.archetype))('replays %s geometry and furnis
   const two = generateProceduralWorld({ archetype, seed: 2 })
   const geometry = (doc: WorldDocumentV2) => [...doc.rooms, ...doc.terrainAreas].map(entity => entity.polygonMm)
   expect(geometry(two)).not.toEqual(geometry(one))
+})
+
+it('uses the exact wilderness generator seed for the saved natural terrain and honors explicit atmosphere settings', () => {
+  const options = { archetype: 'wilderness', seed: 42, weather: 'clear', timeOfDay: 'dawn', artStyle2D: 'lineArt' } as const
+  const clear = generateProceduralWorld(options)
+  expect(clear.environment).toMatchObject({ weather: 'clear', timeOfDay: 'dawn', sunElevationDeg: 12, artStyle2D: 'lineArt', stageMode: 'landscape' })
+  expect(clear.floors[0].nature?.seed).toBe(42)
+  expect(clear.terrainAreas.find(area => area.kind === 'water')?.fluid?.seed).toBe(42)
+  expect(generateProceduralWorld({ ...options, weather: 'rain' }).floors).toEqual(clear.floors)
+  const snow = generateProceduralWorld({ ...options, weather: 'snow' })
+  expect(snow.environment.weather).toBe('snow')
+  expect(snow.floors[0].nature?.season).toBe('winter')
+  expect(generateProceduralWorld({ ...options, seed: 43 }).floors[0].heightfield).not.toEqual(clear.floors[0].heightfield)
 })
 
 it.each(['interior', 'dungeon'] as const)('honors secret-room switches for %s at every size', archetype => {

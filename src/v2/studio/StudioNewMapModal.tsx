@@ -40,7 +40,7 @@ interface StudioNewMapModalProps {
   onCreateBlank: (theme: BlankStarterKey, size: BlankMapSize) => void
   onCreateFromUnderlay: (draft: UnderlayMapDraft) => void
   onStartInn: (size: typeof innSize, draft?: UnderlayMapDraft) => void
-  onOpenShowcase: (key: StarterShowcaseKey) => void
+  onOpenShowcase: (key: StarterShowcaseKey, startIn3D?: boolean) => void
 }
 
 function readSizeMm(value: string, grid: TacticalGridV2, fallback: number) {
@@ -336,7 +336,7 @@ export default function StudioNewMapModal({
                   : '请输入有效的正数，尺寸最小为 0.001 米。'}
               </output>
               <div className="sw-new-map-form-footer">
-                <span className="sw-muted">留空使用默认尺寸。</span>
+                <span className="sw-muted">留空使用默认尺寸。{theme === 'outdoor' && '野外默认启用草甸，可在「地形」中调整。'}</span>
                 <button type="submit" className="sw-button sw-button-primary" disabled={isBusy}>创建地图</button>
               </div>
             </form>

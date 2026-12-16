@@ -918,16 +918,20 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
   const browser = { devicePixelRatio: 3, requestAnimationFrame: (callback: FrameRequestCallback) => { frame = callback; return 1 },
     cancelAnimationFrame: vi.fn(), setTimeout, clearTimeout }
   const ownerDocument = Object.assign(new EventTarget(), { defaultView: browser })
-  const canvas = Object.assign(new EventTarget(), { ownerDocument, style: { touchAction: '' }, clientWidth: 800, clientHeight: 600,
+  const canvas = Object.assign(new EventTarget(), { ownerDocument, style: { touchAction: '' }, clientWidth: 800, clientHeight: 600, width: 800, height: 600,
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }), remove: vi.fn(),
     toDataURL: vi.fn(() => 'data:image/png;base64,'),
     setPointerCapture: vi.fn(), releasePointerCapture: vi.fn() })
   const container = { ownerDocument, clientWidth: 800, clientHeight: 600, appendChild: vi.fn() } as unknown as HTMLElement
   let pixelRatio = 1
+  let renderTarget: THREE.WebGLRenderTarget | null = null
   const renderer = {
     domElement: canvas, shadowMap: {}, renderLists: { dispose: vi.fn() },
     info: { render: { frame: 0, triangles: 0, calls: 0 }, memory: { geometries: 0, textures: 0 } },
     getPixelRatio: () => pixelRatio, setPixelRatio: (ratio: number) => { pixelRatio = ratio }, setSize: vi.fn(),
+    extensions: { has: vi.fn((_extension: string) => false) },
+    getContext: () => ({ getInternalformatParameter: () => Int32Array.of(4) }),
+    getRenderTarget: () => renderTarget, setRenderTarget: vi.fn((target: THREE.WebGLRenderTarget | null) => { renderTarget = target }),
     render: vi.fn((scene: THREE.Scene, camera: THREE.Camera) => { scene.updateMatrixWorld(); camera.updateMatrixWorld() }),
     dispose: vi.fn(), forceContextLoss: vi.fn(),
   }
@@ -1858,15 +1862,95 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
     expect(engine.getStats().tracked).toEqual({ geometries: 0, materials: 0, textures: 0 })
   })
 
+  it('composites ground mist from a single filtered depth capture and releases it on weather changes', () => {
+    const { engine, frame, renderer } = createTestEngine()
+    renderer.extensions.has.mockReturnValue(true)
+    const view = fixtureView({ audience: 'player', floor: { ...fixtureView().floor, elevationMm: 6000 } })
+    const fogWeather = { ...view.environment, weather: 'fog' as const }
+    const pack = mockPack({ getAtmosphere: (time, weather) => ({ lighting: { ...lighting,
+      fogColor: time === 'night' ? '#293d55' : lighting.fogColor }, weather: { fogDensityMultiplier: weather === 'fog' ? 3 : 1,
+      sunMultiplier: 1, particleKind: 'none', particleCount: 0, particleColor: '#ffffff' } }) })
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!
+      expect(renderer.setRenderTarget).not.toHaveBeenCalled()
+      expect(engine.getRenderMetrics()).not.toHaveProperty('volumetricFog')
+
+      engine.setEnvironment(fogWeather)
+      renderer.render.mockClear()
+      renderer.render.mockImplementationOnce((scene, camera) => {
+        scene.updateMatrixWorld()
+        camera.updateMatrixWorld()
+        Object.assign(renderer.info.render, { calls: 15, triangles: 42 })
+      }).mockImplementationOnce(() => { Object.assign(renderer.info.render, { calls: 1, triangles: 1 }) })
+      frame(16)
+      expect(renderer.render).toHaveBeenCalledTimes(2)
+      const [[scene, worldCamera], [composite]] = renderer.render.mock.calls
+      expect(scene).toBe(root.parent)
+      expect(composite).not.toBe(scene)
+      expect(renderer.getRenderTarget()).toBeNull()
+      const target = renderer.setRenderTarget.mock.calls[0][0]!
+      const freeCapture = vi.spyOn(target, 'dispose')
+      const material = (composite.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>).material
+      const uniforms = material.uniforms
+      expect(uniforms.sceneDepth.value).toBe(target.depthTexture)
+      expect(uniforms.eye.value.y).toBeCloseTo(worldCamera.position.y - 6)
+      expect(uniforms.maxSteps.value).toBe(8)
+      expect(engine.getRenderMetrics()).toMatchObject({ volumetricFog: true, drawCalls: 16, triangles: 43 })
+      expect(engine.getExportSceneRoot()).toBe(root)
+
+      const drift = uniforms.drift.value.clone()
+      const dayColor = uniforms.scatter.value.clone()
+      engine.setEnvironment({ ...fogWeather, timeOfDay: 'night' })
+      frame(48)
+      expect(uniforms.drift.value.equals(drift)).toBe(false)
+      expect(uniforms.scatter.value.r).toBeLessThan(dayColor.r)
+      expect(engine.capturePng()).toMatch(/^data:image\/png/)
+      expect(renderer.render.mock.lastCall![0]).toBe(composite)
+      expect(freeCapture).not.toHaveBeenCalled()
+
+      renderer.render.mockImplementationOnce(() => { throw new Error('scene draw failed') })
+      expect(() => frame(52)).toThrow('scene draw failed')
+      expect(renderer.getRenderTarget()).toBeNull()
+
+      engine.setQuality('high')
+      expect(uniforms.maxSteps.value).toBe(13)
+      engine.setEnvironment({ ...view.environment, weather: 'rain' })
+      expect(freeCapture).toHaveBeenCalledOnce()
+      expect(engine.getRenderMetrics()).not.toHaveProperty('volumetricFog')
+      renderer.render.mockClear()
+      frame(64)
+      expect(renderer.render).toHaveBeenCalledTimes(1)
+    } finally { engine.dispose() }
+  })
+
+  it('falls back to the theme distance fog where half-float captures are unavailable', () => {
+    const { engine, frame, renderer } = createTestEngine()
+    const view = fixtureView({ environment: { ...fixtureView().environment, weather: 'fog' } })
+    const pack = mockPack({ getAtmosphere: () => ({ lighting, weather: { fogDensityMultiplier: 3, sunMultiplier: 1,
+      particleKind: 'none', particleCount: 0, particleColor: '#ffffff' } }) })
+    try {
+      engine.loadView(view, pack)
+      engine.setCameraPreset('street')
+      frame(16)
+      const scene = engine.getExportSceneRoot()!.parent as THREE.Scene
+      expect((scene.fog as THREE.Fog).far).toBeCloseTo(lighting.fogFarM / 3)
+      expect(renderer.setRenderTarget).not.toHaveBeenCalled()
+      expect(engine.getRenderMetrics()).not.toHaveProperty('volumetricFog')
+    } finally { engine.dispose() }
+  })
+
   it('reads finite frame and memory counters from renderer.info on each request', () => {
     const { engine, renderer } = createTestEngine({ quality: 'high' })
     try {
       expect(engine.getRenderMetrics()).toEqual({ frame: 0, propCount: 0, drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
       Object.assign(renderer.info.render, { frame: 9, calls: 31, triangles: 2051 })
       Object.assign(renderer.info.memory, { geometries: 11, textures: 7 })
-      const { quality, grass, ...metrics } = engine.getRenderMetrics()
+      const { quality, grass, fluid, volumetricFog, ...metrics } = engine.getRenderMetrics()
       expect(quality).toBe('high')
       expect(grass).toBeUndefined()
+      expect(fluid).toBeUndefined()
+      expect(volumetricFog).toBeUndefined()
       expect(metrics).toEqual({ frame: 9, propCount: 0, drawCalls: 31, triangles: 2051, geometries: 11, textures: 7 })
       expect(Object.values(metrics).every(value => Number.isFinite(value) && value >= 0)).toBe(true)
     } finally {

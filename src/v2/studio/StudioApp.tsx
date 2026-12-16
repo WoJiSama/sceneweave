@@ -75,10 +75,15 @@ interface WorkspaceSession {
   containerId: string | null
 }
 
-type Screen = { kind: 'home' } | {
-  kind: 'workspace'; session: WorkspaceSession; arrival: MapLocationV2 | null
-  workshopOrigin?: MapLocationV2; returnToken?: StudioAtlasProps['returnToken']; innPractice?: boolean
+interface WorkspaceStart {
+  workshopOrigin?: MapLocationV2
+  returnToken?: StudioAtlasProps['returnToken']
+  innPractice?: boolean
+  startIn3D?: boolean
 }
+type Screen = { kind: 'home' } | (WorkspaceStart & {
+  kind: 'workspace'; session: WorkspaceSession; arrival: MapLocationV2 | null
+})
 type HomeModal = { kind: 'new-map'; containerId: string | null } | { kind: 'new-token' | 'generator' | 'blueprint' }
   | { kind: 'archive'; scope: MapArchiveScope }
   | { kind: 'uvtt'; source: UvttMap; name: string; containerId: string | null }
@@ -318,7 +323,7 @@ export function StudioApp() {
   }, [])
 
   const activate = useCallback((next: WorkspaceSession, arrival: MapLocationV2 | null = null,
-    options?: { workshopOrigin?: MapLocationV2; returnToken?: StudioAtlasProps['returnToken']; innPractice?: boolean }) => {
+    options?: WorkspaceStart) => {
     const doc = next.store.getSnapshot()
     if (doc.packId !== 'miniatures') {
       const cache = openedMaps.current
@@ -333,13 +338,13 @@ export function StudioApp() {
     setHomeModal(null)
   }, [])
 
-  const open = useCallback(async (doc: WorldDocumentV2, options: {
-    saved?: boolean; previous?: WorkspaceSession; containerId?: string | null; workshopOrigin?: MapLocationV2; innPractice?: boolean
+  const open = useCallback(async (doc: WorldDocumentV2, options: WorkspaceStart & {
+    saved?: boolean; previous?: WorkspaceSession; containerId?: string | null
   } = {}) => {
     const next = await makeSession(doc, options.saved === true, options.containerId ?? null)
     if (options.previous && !(await flush(options.previous))) return
     setBusyLabel(doc.packId === 'miniatures' ? '正在打开棋子工坊…' : '正在打开工作区…')
-    activate(next, null, { workshopOrigin: options.workshopOrigin, innPractice: options.innPractice })
+    activate(next, null, { workshopOrigin: options.workshopOrigin, innPractice: options.innPractice, startIn3D: options.startIn3D })
   }, [activate, flush, makeSession])
 
   const runTask = useCallback(async (label: string, action: () => void | Promise<void>) => {
@@ -383,20 +388,21 @@ export function StudioApp() {
     })
   }
 
-  const openShowcase = useCallback((key: StarterShowcaseKey, containerId: string | null = null) => {
+  const openShowcase = useCallback((key: StarterShowcaseKey, startIn3D = false, containerId: string | null = null) => {
     runHomeTask('正在加载地图引擎…', async () => {
       await loadCore()
       if (key !== 'cyberpunk-hub') setBusyLabel('正在下载示范场景…')
       const doc = await loadShowcase(key)
       setBusyLabel('正在打开工作区…')
-      await open(copyProject(doc), { containerId })
+      await open(copyProject(doc), { containerId, startIn3D })
     })
   }, [open, runHomeTask])
 
   function createBlankMap(theme: BlankStarterKey, size?: BlankMapSize, containerId: string | null = null) {
     runHomeTask('正在加载地图引擎…', async () => {
-      const { createBlankWorld } = await loadCore()
-      await open(copyProject(createBlankWorld({ ...size, theme, name: blankNames[theme] })), { containerId })
+      const { createBlankMapProject } = await loadCore()
+      const doc = createBlankMapProject({ ...size, theme, name: blankNames[theme] })
+      await open(copyProject(doc), { containerId })
     })
   }
 
@@ -725,6 +731,7 @@ export function StudioApp() {
     return <>
       <StudioWorkspace key={activeId} loading="正在打开工作区…" onBack={leave} store={session.store} saveStatus={saveStatus} atlas={atlas}
         innPractice={screen.kind === 'workspace' && screen.innPractice}
+        startIn3D={screen.kind === 'workspace' && screen.startIn3D}
         onHome={leave} onRetrySave={() => { void flush(session) }} />
       {archiveDialog}
     </>
@@ -769,13 +776,13 @@ export function StudioApp() {
             await open(copyProject(createBlankWorld({ ...size, theme: 'indoor', name: '河畔旅店' })), { containerId, innPractice: true })
           })
         }}
-        onOpenShowcase={key => openShowcase(key, homeModal.containerId)} />
+        onOpenShowcase={(key, startIn3D) => openShowcase(key, startIn3D, homeModal.containerId)} />
     </Suspense>}
     {homeModal?.kind === 'generator' && <Suspense fallback={<p className="sw-busy" role="status">正在打开生成器…</p>}>
       <StudioGeneratorModal packId="fantasy-medieval" onClose={closeHomeModal}
-        onApply={doc => {
+        onApply={(doc, startIn3D) => {
           closeHomeModal()
-          runHomeTask('正在打开生成地图…', () => open(copyProject(doc)))
+          runHomeTask('正在打开生成地图…', () => open(copyProject(doc), { startIn3D }))
         }} />
     </Suspense>}
     {homeModal?.kind === 'blueprint' && <Suspense fallback={<p className="sw-busy" role="status">正在打开蓝图…</p>}>

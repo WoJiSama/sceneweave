@@ -245,7 +245,7 @@ describe('bridge rail compatibility', () => {
       const hiddenBridge = { ...world, paths: world.paths.map(path => path.kind === 'bridge' ? { ...path, visibility: 'gm' as const } : path) }
       const hiddenDoor = { ...hiddenBridge, walls: world.walls.map(wall => ({ ...wall,
         openings: wall.openings.map(opening => ({ ...opening, secret: true, revealed: false })) })) }
-      const publicTerrain = buildTerrain(filterWorldForAudience(hiddenDoor, 'player'), pack, tracker)
+      const publicTerrain = buildTerrain(filterWorldForAudience(hiddenDoor, 'player'), samplePack, tracker)
       publicTerrain.group.updateMatrixWorld(true)
       expect(publicTerrain.bridgeRailPoses.size).toBe(0)
       const publicRoad = meshesNamed(publicTerrain.group, 'road-ribbon')

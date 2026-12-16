@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { coreExtensions, ExtensionRegistry, generateScatterPointsMm } from '@sceneweave/core'
+import { createFluidProfile } from '@sceneweave/terrain'
+import { sceneEffects } from './scene-effects.js'
 import type { CanvasOverlayDrawerV2 } from '@sceneweave/render-canvas2d'
 import type { ThreeLayerContextV2, ThreeLayerFactoryV2 } from '@sceneweave/render-three'
 import { ExtensionSlotRender, ExtensionsTabPanel, StudioExtensionHost, type StudioExtensionManifest,
@@ -334,7 +336,33 @@ describe('Studio native projects and reusable assets', () => {
       expect(doc.props.length).toBeGreaterThan(0)
       expect(Object.values(doc.assets).some(asset => asset.dataUrl?.startsWith('data:'))).toBe(true)
       expect(new WorldStore(doc).getSnapshot().floors.length).toBeGreaterThan(0)
+      const view = filterWorldForAudience(doc, 'player')
+      const effects = sceneEffects(view)
+      if (key === 'wilderness') {
+        const generated = generateProceduralWorld({ archetype: 'wilderness', seed: 1543, size: 'medium' })
+        const camp = filterWorldForAudience(generated, 'player')
+        expect(view.floor.nature).toEqual(camp.floor.nature)
+        expect(effects.labels).toEqual(sceneEffects(camp).labels)
+        expect(effects.labels).toEqual(['体积雾', '流动水面', '风动植被', '地形起伏', '远景'])
+        expect(effects.hasCrossing).toBe(true)
+        expect(effects.flow?.fluid?.centerlineMm).toHaveLength(35)
+        expect(createFluidProfile(view, required(effects.flow))?.hasReliableFlow).toBe(true)
+        expect(effects.flow?.fluid).toMatchObject({ speedMmPerSec: 780, surfaceElevationMm: -310 })
+      } else {
+        expect(effects.hasCrossing || effects.hasGrass).toBe(false)
+      }
     } finally { fetchArchive.mockRestore() }
+  })
+
+  it('uses only visible water and bridge data to choose the initial camera and label the coolant', () => {
+    const doc = createCyberpunkHubStarter()
+    const effects = sceneEffects(filterWorldForAudience(doc, 'player'))
+    expect(effects.labels).toEqual(['细雨', '冷却液流动'])
+    expect(effects.hasCrossing).toBe(true)
+    const hidden = { ...doc, terrainAreas: doc.terrainAreas.map(area => area.kind === 'water'
+      ? { ...area, visibility: 'gm' as const } : area) }
+    expect(sceneEffects(filterWorldForAudience(hidden, 'player'))).toMatchObject({ hasWater: false, hasCrossing: false, labels: ['细雨'] })
+    expect(sceneEffects(filterWorldForAudience(hidden, 'gm')).hasCrossing).toBe(true)
   })
 
   it('places a library backup in a fresh project and keeps private tracing media out of player exports', async () => {

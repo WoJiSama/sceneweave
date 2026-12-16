@@ -1,3 +1,4 @@
+import { createNaturalSurface } from './natural-surface.js'
 import { addRoomWithSharedWalls, clampOpeningOnWall, distancePointToSegmentMm } from './topology.js'
 import { assertSafeJsonKeys, tacticalGridSchema } from './validate.js'
 import type { EnvironmentV2, MaterialCategory, OpeningV2, PointMm, PropV2, TacticalGridV2, WorldDocumentV2 } from './world.js'
@@ -61,6 +62,13 @@ export function createBlankWorld(options: BlankWorldOptions = {}): WorldDocument
     }],
     paths: [], props: [], lights: [], privacyMasks: [], notes: [], assets: {},
   }
+}
+
+/** Blank map projects start with the editing defaults for their chosen theme. */
+export function createBlankMapProject(options: BlankWorldOptions = {}): WorldDocumentV2 {
+  const doc = createBlankWorld(options)
+  if ((options.theme ?? 'outdoor') === 'outdoor') doc.floors[0].nature = createNaturalSurface()
+  return doc
 }
 
 type HubProp = Pick<PropV2, 'id' | 'name' | 'category' | 'positionMm' | 'sizeMm'>

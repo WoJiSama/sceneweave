@@ -81,7 +81,7 @@ const tools = new Map(Object.entries({
       widthMm: z.int().positive().optional(), heightMm: z.int().positive().optional() }),
     async run({ file, ...options }) {
       const target = await workspaceFile(file, archive, true)
-      await save(target, api.exportProjectArchiveV2(api.createBlankWorld(options)), true)
+      await save(target, api.exportProjectArchiveV2(api.createBlankMapProject(options)), true)
       return { file }
     },
   },
@@ -91,6 +91,7 @@ const tools = new Map(Object.entries({
       outputFile: fileArg, archetype: z.enum(api.GENERATOR_PRESETS.map(preset => preset.archetype)),
       packId: z.string().min(1).optional(), size: z.enum(['small', 'medium', 'large']).optional(),
       seed: z.int().optional(), name: z.string().optional(), includeSecretRoom: z.boolean().optional(),
+      weather: api.environmentSchema.shape.weather.optional().describe('Override the default weather for this scene and theme.'),
     }),
     async run({ outputFile, ...options }) {
       const target = await workspaceFile(outputFile, archive, true)
