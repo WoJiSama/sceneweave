@@ -65,6 +65,8 @@ export class SunShadowFocus {
   private readonly candidate = new THREE.Box2()
   private readonly viewClip = new THREE.Matrix4()
   private readonly frustum = new THREE.Frustum()
+  private readonly fogPlane = new THREE.Plane()
+  private readonly clearPlanes = [...this.frustum.planes, this.fogPlane]
   private readonly viewCorners = createCorners()
   private readonly originalCorners = createCorners()
   private readonly originalPlanes = boxPlanes()
@@ -81,16 +83,26 @@ export class SunShadowFocus {
       new THREE.Vector3(left, bottom, -far - depthPadding), new THREE.Vector3(right, top, -near + depthPadding))
   }
 
-  private visibleReceivers(camera: THREE.PerspectiveCamera, light: THREE.OrthographicCamera, sceneBounds?: THREE.Box3) {
+  private visibleReceivers(camera: THREE.PerspectiveCamera, light: THREE.OrthographicCamera, sceneBounds?: THREE.Box3, fogFar?: number) {
     camera.updateWorldMatrix(true, false)
     const clip = this.viewClip.copy(camera.matrixWorldInverse)
     if (sceneBounds) setClipBox(this.sceneCorners, this.scenePlanes, sceneBounds.min, sceneBounds.max)
     else clip.multiply(light.matrixWorld)
+    // Stop the *receiving* frustum where linear fog becomes opaque. Keep the
+    // full light depth, including off-camera trees casting into the foreground.
+    const shorten = fogFar !== undefined && fogFar > camera.near && fogFar < camera.far
+    if (shorten) {
+      const m = clip.elements
+      this.fogPlane.setComponents(m[2], m[6], m[10], m[14] + fogFar)
+    }
     clip.premultiply(camera.projectionMatrix)
     this.frustum.setFromProjectionMatrix(clip, camera.coordinateSystem, camera.reversedDepth)
     clip.invert()
     const zeroToOne = camera.coordinateSystem === THREE.WebGPUCoordinateSystem || camera.reversedDepth
-    setCorners(this.viewCorners, -1, 1, -1, 1, zeroToOne ? 0 : -1, 1)
+    const low = zeroToOne ? 0 : -1
+    const near = camera.reversedDepth ? 1 : low
+    const far = shorten ? this.point.set(0, 0, -fogFar).applyMatrix4(camera.projectionMatrix).z : camera.reversedDepth ? low : 1
+    setCorners(this.viewCorners, -1, 1, -1, 1, near, far)
     for (const point of this.viewCorners) point.applyMatrix4(clip)
 
     this.receivers.makeEmpty()
@@ -99,14 +111,14 @@ export class SunShadowFocus {
     const toLight = sceneBounds ? light.matrixWorldInverse : undefined
     // Each intersection vertex lies on an edge of either the view frustum or the receiver box.
     for (const [a, b] of cubeEdges) {
-      includeClippedEdge(corners[a], corners[b], this.frustum.planes, this.receivers, this.point, toLight)
+      includeClippedEdge(corners[a], corners[b], shorten ? this.clearPlanes : this.frustum.planes, this.receivers, this.point, toLight)
       includeClippedEdge(this.viewCorners[a], this.viewCorners[b], planes, this.receivers, this.point, toLight)
     }
     return this.receivers
   }
 
-  private extent(camera: THREE.PerspectiveCamera, light: THREE.OrthographicCamera, sceneBounds?: THREE.Box3) {
-    const visible = this.visibleReceivers(camera, light, sceneBounds)
+  private extent(camera: THREE.PerspectiveCamera, light: THREE.OrthographicCamera, sceneBounds?: THREE.Box3, fogFar?: number) {
+    const visible = this.visibleReceivers(camera, light, sceneBounds, fogFar)
     if (visible.isEmpty() || !Number.isFinite(area(visible))) return this.overview
     // Leave room for shadow filtering and keep the same frame through small camera motions.
     const span = Math.max(visible.max.x - visible.min.x, visible.max.y - visible.min.y)
@@ -123,9 +135,9 @@ export class SunShadowFocus {
     return this.focus.copy(candidate)
   }
 
-  update(camera: THREE.PerspectiveCamera, light: THREE.OrthographicCamera, enabled: boolean, sceneBounds?: THREE.Box3): boolean {
+  update(camera: THREE.PerspectiveCamera, light: THREE.OrthographicCamera, enabled: boolean, sceneBounds?: THREE.Box3, fogFar?: number): boolean {
     if (this.overview.isEmpty()) return false
-    const extent = enabled ? this.extent(camera, light, sceneBounds) : this.overview
+    const extent = enabled ? this.extent(camera, light, sceneBounds, fogFar) : this.overview
     if (light.left === extent.min.x && light.right === extent.max.x && light.bottom === extent.min.y && light.top === extent.max.y) return false
     light.left = extent.min.x
     light.right = extent.max.x

@@ -1001,6 +1001,89 @@ describe('Three view prop placement', () => {
     }
   })
 
+  it('fits the brush core to the draft terrain and shows a grade line only for an active slope', () => {
+    const { engine } = createTestEngine()
+    const view = sculptedView(() => 0)
+    const brush = { mode: 'slope' as const, radiusMm: 2000, strengthMm: 400, hardness: 0.5 }
+    const preview = { analysis: 'off' as const, brush, pointMm: { x: 3000, y: 3000 } }
+    try {
+      engine.loadView(view, mockPack())
+      engine.setTerrainPreview(preview)
+      const group = engine.getExportSceneRoot()!.parent!.getObjectByName('terrain-preview')!
+      const core = group.getObjectByName('brush-core') as THREE.LineLoop
+      const axis = group.getObjectByName('slope-axis') as THREE.Line
+      expect(core.visible).toBe(true)
+      expect(axis.visible).toBe(false)
+      expect(core.geometry.getAttribute('position').getX(0)).toBeCloseTo(4)
+      const startMm = { x: 1000, y: 3000 }
+      engine.setTerrainPreview({ ...preview, startMm, draft: sculptedView(col => col * 500).floor.heightfield })
+      expect(axis.visible).toBe(true)
+      const path = axis.geometry.getAttribute('position')
+      expect(path.getX(0)).toBeCloseTo(1)
+      expect(path.getX(path.count - 1)).toBeCloseTo(3)
+      expect(path.getY(path.count - 1) - path.getY(0)).toBeCloseTo(1)
+      expect(core.geometry.getAttribute('position').getY(0) - path.getY(path.count - 1)).toBeCloseTo(0.5)
+      for (const hardness of [0, 1]) {
+        engine.setTerrainPreview({ ...preview, brush: { ...brush, hardness } })
+        expect(core.visible).toBe(false)
+        expect(axis.visible).toBe(false)
+      }
+    } finally { engine.dispose() }
+  })
+
+  it('keeps terrain diagnostics on the current ground across rebuilds, out of captures and away from players', () => {
+    const { engine, renderer } = createTestEngine({ quality: 'high', surfaceTextureMode: 'blend-2d' })
+    const pack = mockPack()
+    const view = sculptedView((x, y) => 150 * x - 320 * y)
+    const preview = { analysis: 'slope' as const, pointMm: { x: 3000, y: 3000 },
+      brush: { mode: 'ridge' as const, radiusMm: 1800, strengthMm: 400 } }
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!
+      const scene = root.parent!
+      expect(scene.getObjectByName('terrain-preview')).toBeUndefined()
+      engine.setTerrainPreview(preview)
+      const overlay = scene.getObjectByName('terrain-preview')!
+      const layers = () => meshes(overlay, m => m.material instanceof THREE.ShaderMaterial)
+      const map = () => (layers()[0].material as THREE.ShaderMaterial).uniforms.bands.value as THREE.DataTexture
+      expect(layers()[0].geometry).toBe(meshNamed(root, 'terrain-ground').geometry)
+      expect(root.getObjectByName('terrain-preview')).toBeUndefined()
+      const first = map(), release = vi.spyOn(first, 'dispose')
+      const draft = sculptedView(() => 1250).floor.heightfield
+      engine.setTerrainPreview({ ...preview, draft })
+      expect(map()).toBe(first)
+      const delta = meshes(overlay, m => m.material instanceof THREE.MeshBasicMaterial)[0]
+      expect(delta.visible).toBe(true)
+      expect(delta.geometry.getAttribute('color').getW(0)).toBeGreaterThan(0)
+      // Cancel a stroke, then start a slope without moving. Its draft is the original grid.
+      engine.setTerrainPreview(preview)
+      engine.setTerrainPreview({ ...preview, draft: view.floor.heightfield })
+      expect(delta.visible).toBe(false)
+      engine.setTerrainPreview({ ...preview, draft })
+      expect(delta.visible).toBe(true)
+      renderer.render.mockImplementationOnce(() => { expect(overlay.visible).toBe(false) })
+      expect(engine.capturePng()).toBe('data:image/png;base64,')
+      expect(overlay.visible).toBe(true)
+      engine.setQuality('balanced')
+      expect(release).toHaveBeenCalledTimes(1)
+      expect(delta.visible).toBe(false)
+      expect(layers()[0].geometry).toBe(meshNamed(engine.getExportSceneRoot()!, 'terrain-ground').geometry)
+      engine.setSurfaceTextureMode('pure-3d')
+      const ground = meshNamed(engine.getExportSceneRoot()!, 'terrain-ground')
+      expect(layers()[0].geometry).toBe(ground.geometry)
+      const retained = vi.spyOn(ground.geometry, 'dispose'), releaseBands = vi.spyOn(map(), 'dispose')
+      engine.syncLayerView({ ...view, audience: 'player' })
+      engine.setTerrainPreview(preview)
+      expect(overlay.visible).toBe(false)
+      expect(layers()).toHaveLength(0)
+      expect(retained).not.toHaveBeenCalled()
+      expect(releaseBands).toHaveBeenCalledTimes(1)
+      engine.loadView({ ...view, audience: 'player' }, pack)
+      expect(overlay.visible).toBe(false)
+      expect(retained).toHaveBeenCalledTimes(1)
+    } finally { engine.dispose() }
+  })
+
   it('reuses the placement overlay, excludes it from exports and clears it across audiences', () => {
     const { engine, renderer } = createTestEngine()
     const view = fixtureView({ rooms: [room] })
@@ -1924,6 +2007,150 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
     } finally { engine.dispose() }
   })
 
+  it('shares one depth capture across clear-weather effects, restores previews and keeps exports free of wind transforms', () => {
+    const { engine, frame, renderer } = createTestEngine()
+    renderer.extensions.has.mockReturnValue(true)
+    const view = fixtureView({ props: [{ ...testProp, volumeKind: 'tree', glow: undefined, positionMm: { x: 5200, y: 4800 } }] })
+    const settings = { focus: { blur: 55 }, color: { saturation: 116 }, wind: { motes: 52, sway: 75 },
+      light: { shadow: 65, sun: 180 }, air: { mist: 0, shafts: 65 } }
+    try {
+      engine.loadView(view, mockPack())
+      engine.setCameraPreset('street')
+      const root = engine.getExportSceneRoot()!
+      const scene = root.parent as THREE.Scene
+      const sun = scene.getObjectByProperty('type', 'DirectionalLight') as THREE.DirectionalLight
+      const tree = root.getObjectByName('prop')!
+      const authored = tree.quaternion.clone()
+      engine.setEnvironment({ ...view.environment, visuals3D: settings })
+      renderer.render.mockClear()
+      renderer.render.mockImplementationOnce(() => { expect(tree.quaternion.equals(authored)).toBe(false) })
+      frame(16)
+      expect(renderer.render).toHaveBeenCalledTimes(2)
+      expect(tree.quaternion.equals(authored)).toBe(true)
+      expect(root.getObjectByName('sun-motes')).toBeUndefined()
+      expect(scene.getObjectByName('sun-motes')).toBeDefined()
+      expect(sun.shadow.intensity).toBeCloseTo(0.65)
+      expect(sun.intensity).toBeCloseTo(lighting.sunIntensity * 1.8)
+      const composite = renderer.render.mock.lastCall![0]
+      const material = (composite.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>).material
+      const uniforms = material.uniforms
+      expect(uniforms.lens.value.z).toBeGreaterThan(0)
+      expect(uniforms.grade.value.y).toBeCloseTo(1.16)
+      expect(uniforms.extinction.value).toBe(0)
+      expect(engine.getRenderMetrics()).not.toHaveProperty('volumetricFog')
+      engine.previewVisuals({ ...settings, air: { mist: 45 }, color: { enabled: false, saturation: 116 } })
+      frame(32)
+      expect(renderer.render.mock.lastCall![0]).toBe(composite)
+      expect(uniforms.extinction.value).toBeGreaterThan(0)
+      expect(uniforms.grade.value.y).toBe(1)
+      engine.previewVisuals(null)
+      engine.capturePng()
+      expect(uniforms.grade.value.y).toBeCloseTo(1.16)
+      expect(uniforms.extinction.value).toBe(0)
+      expect(engine.getExportSceneRoot()).toBe(root)
+      expect(tree.quaternion.equals(authored)).toBe(true)
+      engine.setEnvironment(view.environment)
+      expect(sun.shadow.intensity).toBe(1)
+      expect(scene.getObjectByName('sun-motes')).toBeUndefined()
+      expect(sun.intensity).toBeCloseTo(lighting.sunIntensity)
+    } finally { engine.dispose() }
+  })
+
+  it('updates rain on the existing terrain and exposes independent grass and water clocks to the plan', () => {
+    const { engine, frame } = createTestEngine()
+    const view = fixtureView()
+    try {
+      engine.loadView({ ...view, floor: { ...view.floor, nature: createNaturalSurface() } }, mockPack())
+      const ground = meshNamed(engine.getExportSceneRoot()!, 'terrain-ground')
+      const material = ground.material as THREE.MeshStandardMaterial
+      const shader = { uniforms: {} as Record<string, THREE.IUniform>, vertexShader: '', fragmentShader: '#include <map_fragment>' }
+      material.onBeforeCompile(shader as Parameters<typeof material.onBeforeCompile>[0], {} as THREE.WebGLRenderer)
+      const response = shader.uniforms.surfaceResponse.value as THREE.Vector3
+      expect(response.z).toBe(0)
+      engine.setEnvironment({ ...view.environment, weather: 'rain' })
+      expect(response.z).toBeGreaterThan(0)
+      frame(16)
+      const before = engine.getEnvironmentTime()
+      engine.setFluidPreview({ paused: true, channel: 'surface' })
+      frame(48)
+      expect(engine.getEnvironmentTime().water).toBe(before.water)
+      expect(engine.getEnvironmentTime().grass).toBeGreaterThan(before.grass)
+      engine.setEnvironment({ ...view.environment, weather: 'clear' })
+      expect(response.z).toBe(0)
+      expect(meshNamed(engine.getExportSceneRoot()!, 'terrain-ground')).toBe(ground)
+    } finally { engine.dispose() }
+  })
+
+  it('bases material overrides on authored values and reapplies them across surface rebuilds', () => {
+    const { engine } = createTestEngine()
+    const view = fixtureView({ rooms: [room], walls: [frontWall], buildings: [building] })
+    try {
+      engine.loadView(view, mockPack())
+      const root = engine.getExportSceneRoot()!
+      const surface = () => meshes(root, m => m.material instanceof THREE.MeshStandardMaterial && !m.material.transparent)[0]
+        .material as THREE.MeshStandardMaterial
+      const roughness = surface().roughness, color = surface().color.clone()
+      const env = { ...view.environment, visuals3D: { surface: { wet: 50, roughness: 80 } } }
+      engine.setEnvironment(env)
+      expect(surface().roughness).toBeCloseTo(roughness * 0.56)
+      const wet = surface().color.clone()
+      engine.setEnvironment({ ...env, weather: 'rain' })
+      expect(surface().color.equals(wet)).toBe(true)
+      engine.setSurfaceTextureMode('pure-3d')
+      expect(surface().roughness).toBeCloseTo(roughness * 0.56)
+      engine.setEnvironment(view.environment)
+      expect(surface().roughness).toBe(roughness)
+      expect(surface().color.equals(color)).toBe(true)
+    } finally { engine.dispose() }
+  })
+
+  it('puts trees back into the same merged draw after wind is reset', () => {
+    const { engine, frame } = createTestEngine()
+    const props = Array.from({ length: 6 }, (_, i) => ({
+      ...testProp, id: 'tree-' + i, volumeKind: 'tree' as const, glow: undefined, positionMm: { x: 1400 * i, y: 3200 },
+    }))
+    const view = fixtureView({ props })
+    const pack = mockPack({ buildProp: (_three, prop) => {
+      const geometry = new THREE.BoxGeometry(1, 1 + Number(prop.id.at(-1)) / 10, 1)
+      const colors = new Float32Array(geometry.getAttribute('position').count * 3).fill(0.42)
+      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+      return { object: new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ vertexColors: true })) }
+    } })
+    try {
+      engine.loadView(view, pack)
+      engine.setCameraPreset('street')
+      const group = engine.getExportSceneRoot()!.parent!.getObjectByName('static-prop-batches')!
+      const positions = () => Array.from((group.children[0] as THREE.Mesh).geometry.getAttribute('position').array)
+      const before = positions()
+      engine.previewVisuals({ wind: { sway: 100 } })
+      frame(16)
+      frame(32)
+      expect(group.children).toHaveLength(0)
+      engine.previewVisuals(null)
+      frame(48)
+      expect(group.children).toHaveLength(1)
+      expect(positions()).toEqual(before)
+    } finally { engine.dispose() }
+  })
+
+  it('does not sample across player masks or accept GM preview changes on a player view', () => {
+    const { engine, renderer, frame } = createTestEngine()
+    renderer.extensions.has.mockReturnValue(true)
+    const view = fixtureView({ audience: 'player',
+      privacyMasks: [{ id: 'mask', floorId: 'floor', outerMm: rect(1000, 1000, 3000, 3000), holesMm: [] }] })
+    view.environment.visuals3D = { focus: { blur: 100 }, color: { glow: 100, saturation: 43 } }
+    try {
+      engine.loadView(view, mockPack())
+      engine.previewVisuals(undefined)
+      frame(16)
+      const composite = renderer.render.mock.lastCall![0]
+      const { uniforms } = (composite.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>).material
+      expect(uniforms.lens.value.z).toBe(0)
+      expect(uniforms.glow.value).toBe(0)
+      expect(uniforms.grade.value.y).toBeCloseTo(0.43)
+    } finally { engine.dispose() }
+  })
+
   it('falls back to the theme distance fog where half-float captures are unavailable', () => {
     const { engine, frame, renderer } = createTestEngine()
     const view = fixtureView({ environment: { ...fixtureView().environment, weather: 'fog' } })
@@ -1957,6 +2184,25 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
       engine.dispose()
     }
     expect(engine.getRenderMetrics()).toEqual({ frame: 0, propCount: 0, drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
+  })
+
+  it('applies the same wall occlusion to a replacement mesh arriving after the first frame', () => {
+    const { engine, renderer } = createTestEngine()
+    const material = new THREE.MeshStandardMaterial()
+    const lateMesh = new THREE.Mesh(new THREE.BoxGeometry(), material)
+    try {
+      engine.loadView(fixtureView({ props: [testProp], walls: [frontWall] }), mockPack())
+      const prop = engine.getExportSceneRoot()!.getObjectByName('prop')!
+      prop.add(new THREE.Group().add(lateMesh))
+      const program = { fragmentShader: '#include <lights_fragment_begin>', uniforms: {} }
+      material.onBeforeCompile(program as Parameters<typeof material.onBeforeCompile>[0], renderer as unknown as THREE.WebGLRenderer)
+      expect(program.fragmentShader).toContain('texture2D(lampDepth')
+      expect(program.uniforms).toMatchObject({ lampDepth: { value: expect.any(THREE.DataTexture) } })
+    } finally {
+      engine.dispose()
+      material.dispose()
+      lateMesh.geometry.dispose()
+    }
   })
 
   it('reuses a camera-ranked pool for 500 emitting props and standalone lights and releases every resource', () => {
@@ -2411,6 +2657,20 @@ describe('SceneweaveThreeEngine static prop batches', () => {
       engine.setCameraPreset('street')
       frame(32)
       expect([distant, detailed]).toEqual([0, props.length])
+      const camera = renderer.render.mock.calls.at(-1)![1]
+      camera.position.set(325, 850, 925)
+      frame(36)
+      expect([distant, detailed]).toEqual([props.length - 1, 1])
+      const tree = root.getObjectsByProperty('name', 'prop')[1]
+      const original = tree.position.clone()
+      tree.position.x += 1
+      engine.nudgePropTransform(props[1].id, {})
+      frame(40)
+      expect([distant, detailed]).toEqual([0, props.length])
+      tree.position.copy(original)
+      engine.nudgePropTransform(props[1].id, {})
+      frame(44)
+      expect([distant, detailed]).toEqual([props.length - 1, 1])
       engine.setCameraPreset('tactical')
       frame(48)
       expect([distant, detailed]).toEqual([props.length - 1, 1])

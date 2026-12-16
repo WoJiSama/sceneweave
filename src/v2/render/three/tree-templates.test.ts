@@ -3,9 +3,11 @@ import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, filterWorldForAudience, parseWorldBlueprint, type PropV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
+import { grassPhase, treeBend } from '@sceneweave/terrain'
 import { buildPropNode, clearBuiltinHeroModelCache, preloadBuiltinHeroModels } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
+import { TreeWind } from './tree-wind.js'
 
 const pine: PropV2 = {
   id: 'pine', name: 'Pine', category: 'pine-tree', modelSeed: 1, floorId: 'ground',
@@ -39,6 +41,53 @@ afterEach(() => {
 })
 
 describe('seeded tree templates', () => {
+  it('flexes individual crowns along the map wind, pins the decal and restores every transform even after a failed draw', () => {
+    const view = filterWorldForAudience(createBlankWorld(), 'gm')
+    const prop = { ...pine, modelSeed: undefined, rotationDeg: 93, scale: 1.25 }
+    const tree = buildPropNode(prop, view, createFantasyMedievalPack(), tracker(), 'high')
+    const root = new THREE.Group().add(tree)
+    const batches = new StaticPropBatches(root, new Map([[prop.id, tree]]))
+    const motion = new TreeWind()
+    motion.gust = 0.55
+    motion.add(tree, prop.sizeMm.height)
+    const camera = new THREE.PerspectiveCamera()
+    camera.position.set(2, 4, 8)
+    const wind = new THREE.Vector2(1.6, 0)
+    const crowns = meshes(tree).filter(mesh => mesh.userData.windCrown)
+    const shadow = meshes(tree).find(mesh => mesh.userData.groundDecal)!
+    root.updateMatrixWorld()
+    const original = meshes(tree).map(mesh => mesh.matrixWorld.clone())
+    const shadowPose = shadow.matrixWorld.clone()
+    const rotation = tree.quaternion.clone()
+    const positions = crowns.map(part => part.position.clone())
+    const at = tree.position.clone()
+    const phase = grassPhase(prop.positionMm.x, prop.positionMm.y, wind)
+    const tilt = treeBend(phase, 1.2, prop.sizeMm.height * prop.scale, motion.gust) * wind.x
+    try {
+      expect(crowns).toHaveLength(4)
+      const draw = vi.fn(() => {
+        root.updateMatrixWorld()
+        expect(shadow.matrixWorld.equals(shadowPose)).toBe(true)
+        expect(tree.position.equals(at)).toBe(true)
+        const up = new THREE.Vector3(0, 1, 0).applyQuaternion(tree.quaternion)
+        expect(up.x).toBeCloseTo(Math.sin(tilt), 8)
+        expect(up.z).toBeCloseTo(0, 8)
+        const delta = crowns.map((part, i) => part.position.distanceTo(positions[i]))
+        expect(Math.max(...delta) - Math.min(...delta)).toBeGreaterThan(0.00001)
+        throw new Error('interrupted draw')
+      })
+      expect(() => motion.render(batches, camera, wind, 100, 1.2, draw)).toThrow('interrupted draw')
+      expect(shadow.matrixWorldAutoUpdate).toBe(true)
+      expect(tree.quaternion.equals(rotation)).toBe(true)
+      expect(meshes(tree).map(mesh => mesh.matrixWorld)).toEqual(original)
+      expect(crowns.map(part => part.position)).toEqual(positions)
+      motion.render(batches, camera, wind.set(0, 0), 100, 1.8, () => {
+        expect(tree.quaternion.equals(rotation)).toBe(true)
+        expect(crowns.map(part => part.position)).toEqual(positions)
+      })
+    } finally { batches.dispose() }
+  })
+
   it.each(['pine-tree', 'broadleaf-tree'] as const)('shares %s draw resources while keeping independent, movable nodes', category => {
     const view = filterWorldForAudience(createBlankWorld(), 'gm')
     const pack = createFantasyMedievalPack()

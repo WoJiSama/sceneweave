@@ -1,4 +1,6 @@
 import * as THREE from 'three'
+import { plainLampShader } from './lamp-shadows.js'
+import { TreeShadowDepth } from './tree-shadow.js'
 import type { PropV2 } from '@sceneweave/core'
 import type { ThreeThemePack } from './architecture.js'
 import { canInstance } from './instance-transform.js'
@@ -42,8 +44,7 @@ function emitsLight(material: THREE.Material): boolean {
 }
 
 function usesCustomMaterial(material: THREE.Material): boolean {
-  return material instanceof THREE.ShaderMaterial || material.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile
-    || material.customProgramCacheKey !== THREE.Material.prototype.customProgramCacheKey
+  return material instanceof THREE.ShaderMaterial || !plainLampShader(material)
     || material.onBeforeRender !== THREE.Material.prototype.onBeforeRender
 }
 
@@ -62,7 +63,7 @@ function drawFlags(node: PropNode3D): number | undefined {
       receives ||= child.receiveShadow
       const materials = Array.isArray(child.material) ? child.material : [child.material]
       if (Object.getPrototypeOf(child) !== THREE.Mesh.prototype || child.morphTargetInfluences
-        || !child.frustumCulled || child.customDepthMaterial || child.customDistanceMaterial || materials.some(requiresOriginalDraw)
+        || !child.frustumCulled || (child.customDepthMaterial && !(child.customDepthMaterial instanceof TreeShadowDepth)) || child.customDistanceMaterial || materials.some(requiresOriginalDraw)
         || child.onBeforeRender !== onBeforeRender || child.onAfterRender !== onAfterRender
         || child.onBeforeShadow !== onBeforeShadow || child.onAfterShadow !== onAfterShadow) valid = false
     } else if (!(child instanceof THREE.Group || child.type === 'Object3D')) valid = false
@@ -110,7 +111,7 @@ export class OverviewPropBatches {
 
   constructor(
     private readonly root: THREE.Group,
-    private readonly definitions: readonly PropV2[],
+    private definitions: readonly PropV2[],
     private readonly props: ReadonlyMap<string, PropNode3D>,
     private readonly models?: OverviewModels,
     private readonly excluded?: ReadonlySet<THREE.Object3D>,
@@ -120,11 +121,18 @@ export class OverviewPropBatches {
     this.group.visible = false
   }
 
-  /** In-place authoring requires a fresh mount before another overview plan can be used. */
-  invalidate(): void {
-    this.invalid = true
+  /** Refit after a validated translation. A preview can use the old plan again
+   * on cancel because matchesLayout checks the live transforms before drawing. */
+  refit(definitions: readonly PropV2[]): void {
+    this.definitions = definitions
     this.layout = undefined
     this.releasePlan()
+  }
+
+  /** Unknown changes to the original models require a fresh mount. */
+  invalidate(): void {
+    this.invalid = true
+    this.refit(this.definitions)
   }
 
   dispose(): void {
@@ -252,6 +260,9 @@ export class OverviewPropBatches {
           const mesh = resources.trackObject(new THREE.InstancedMesh(template.geometry, template.material, members.length))
           mesh.name = 'overview-prop-instances'
           mesh.castShadow = Boolean(flags & 2)
+          members[0].node.traverse(part => {
+            if (part.customDepthMaterial instanceof TreeShadowDepth) mesh.customDepthMaterial = part.customDepthMaterial
+          })
           mesh.receiveShadow = Boolean(flags & 1)
           mesh.matrixWorldAutoUpdate = false
           mesh.matrixWorld.makeTranslation(origin)

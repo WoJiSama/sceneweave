@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { NATURAL_BIOMES } from '@sceneweave/core'
-import type { NaturalBiomeV2 } from '@sceneweave/core'
-import type { NaturalField, NaturalSample, TerrainBoundsM } from '@sceneweave/terrain'
+import type { NaturalBiomeV2, WorldViewV2 } from '@sceneweave/core'
+import { naturalChanges, type NaturalField, type NaturalSample, type TerrainBoundsM } from '@sceneweave/terrain'
 
 export function terrainRandom(x: number, z: number, seed: number): number {
   let hash = Math.imul(x, 0x1f1f1f1f) ^ Math.imul(z, 0x6c8e9cf5) ^ seed
@@ -136,19 +136,32 @@ function floorTexture(data: Uint8Array<ArrayBuffer>, width: number, height: numb
   return texture
 }
 
+export interface NaturalPixels {
+  view: WorldViewV2
+  colors: Uint8Array<ArrayBuffer>
+  biomes: Uint8Array<ArrayBuffer>
+  controls: Uint8Array<ArrayBuffer>
+}
+
 /** A bounded set of samples from the filtered floor, shared by its ground and path shoulders. */
-export function createNaturalGroundTextures(field: NaturalField, bounds: TerrainBoundsM, seed: number) {
+export function createNaturalGroundTextures(field: NaturalField, bounds: TerrainBoundsM, seed: number, view?: WorldViewV2, previous?: NaturalPixels) {
   const spanX = Math.max(0.001, bounds.maxX - bounds.minX), spanZ = Math.max(0.001, bounds.maxZ - bounds.minZ)
   const spacing = Math.max(0.135, Math.sqrt(spanX * spanZ / 90000))
   const width = THREE.MathUtils.clamp(Math.ceil(spanX / spacing), 2, 1024)
   const height = THREE.MathUtils.clamp(Math.ceil(spanZ / spacing), 2, 1024)
-  const colors = new Uint8Array(width * height * 4)
-  const biomes = new Uint8Array(colors.length), controls = new Uint8Array(colors.length)
+  const changes = previous && view && previous.colors.length === width * height * 4 ? naturalChanges(previous.view, view) : undefined
+  // Copy on write. The old scene may still be displayed if building the new one fails.
+  const source = changes && previous
+  const colors = source?.colors.slice() ?? new Uint8Array(width * height * 4)
+  const biomes = source?.biomes.slice() ?? new Uint8Array(colors.length)
+  const controls = source?.controls.slice() ?? new Uint8Array(colors.length)
   let sampled: NaturalSample | undefined
   for (let z = 0; z < height; z++) for (let x = 0; x < width; x++) {
     const xM = bounds.minX + (x + 0.5) * spanX / width
     const zM = bounds.minZ + (z + 0.5) * spanZ / height
-    sampled = field.sample(Math.round(xM * 1000), Math.round(zM * 1000), sampled)
+    const px = Math.round(xM * 1000), py = Math.round(zM * 1000)
+    if (changes && !changes.some(r => px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height)) continue
+    sampled = field.sample(px, py, sampled)
     const i = (z * width + x) * 4
     const hex = Number.parseInt(sampled.color.slice(1), 16)
     const grain = terrainNoise(xM * 1.3, zM * 1.3, seed + 451)
@@ -164,7 +177,7 @@ export function createNaturalGroundTextures(field: NaturalField, bounds: Terrain
     biomes[i + 3] = byte(sampled.biomes.mud)
     controls[i] = byte(Math.max(sampled.wear, 0.86 * sampled.indoor))
     controls[i + 1] = byte(sampled.wetness)
-    controls[i + 2] = byte(sampled.road)
+    controls[i + 2] = byte(sampled.rainExposure)
     controls[i + 3] = byte(grain)
   }
   const albedo = floorTexture(colors, width, height, 'Natural ground albedo')
@@ -172,5 +185,5 @@ export function createNaturalGroundTextures(field: NaturalField, bounds: Terrain
   const weights = floorTexture(biomes, width, height, 'Natural biome weights')
   const response = floorTexture(controls, width, height, 'Natural surface response')
   for (const texture of [albedo, weights, response]) texture.needsUpdate = true
-  return { albedo, weights, response }
+  return { albedo, weights, response, pixels: view && { view, colors, biomes, controls } }
 }

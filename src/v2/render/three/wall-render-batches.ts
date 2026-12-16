@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { plainLampShader } from './lamp-shadows.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { canInstance } from './instance-transform.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -54,8 +55,7 @@ function opaqueWallMaterial(material: THREE.Material): boolean {
     && material.blending === THREE.NormalBlending && !material.stencilWrite && !material.clippingPlanes
     && !material.displacementMap && (!material.normalMap || material.normalMapType !== THREE.ObjectSpaceNormalMap)
     && Object.keys(material.defines ?? {}).length === 1 && material.defines?.STANDARD === ''
-    && material.onBeforeCompile === THREE.Material.prototype.onBeforeCompile
-    && material.customProgramCacheKey === THREE.Material.prototype.customProgramCacheKey
+    && plainLampShader(material)
     && material.onBeforeRender === THREE.Material.prototype.onBeforeRender
 }
 

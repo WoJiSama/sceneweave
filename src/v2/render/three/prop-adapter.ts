@@ -245,6 +245,7 @@ function buildVolume(
       const stem = addMesh(group, 'tree-trunk', new THREE.CylinderGeometry(radius * 0.58, radius, height * 0.58, quality === 'high' ? 9 : 6), trunk)
       stem.position.y = height * 0.29
       const leaves = addMesh(group, 'tree-crown', new THREE.IcosahedronGeometry(0.5, quality === 'high' ? 2 : 1), crown)
+      leaves.userData.windCrown = true
       leaves.scale.set(width, height * 0.74, depth)
       leaves.position.y = height * 0.63
       break

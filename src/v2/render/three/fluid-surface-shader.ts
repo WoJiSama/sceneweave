@@ -1,7 +1,11 @@
+import { environmentSampler } from './environment-atlas.js'
+
 export const fluidVertexInputs = /* glsl */ `
 attribute vec4 fluidControl;
 attribute vec4 fluidFlow;
 attribute vec3 fluidDecorationFlow;
+attribute float fluidOutdoor;
+varying float vFluidOutdoor;
 varying vec2 vFluidPath;
 varying vec3 vFluidWorld;
 varying vec4 vFluidClip;
@@ -17,9 +21,11 @@ vFluidClip = gl_Position;
 vFluidControl = fluidControl;
 vFluidFlow = fluidFlow;
 vFluidDecoration = fluidDecorationFlow;
+vFluidOutdoor = fluidOutdoor;
 `
 
 export const fluidFragmentInputs = /* glsl */ `
+${environmentSampler}
 varying vec2 vFluidPath;
 varying vec3 vFluidWorld;
 varying vec4 vFluidClip;
@@ -30,9 +36,15 @@ uniform vec4 fluidPhases[6];
 uniform sampler2D fluidNoise;
 uniform sampler2D fluidSceneColor;
 uniform sampler2D fluidSceneDepth;
-uniform mat4 fluidToWorld;
+uniform mat4 fluidToWorld, fluidProject;
+uniform float fluidBreezeTime;
 uniform vec3 fluidShallow, fluidDeep, fluidFoamColor, fluidSkyTop, fluidSkyHorizon;
 uniform vec3 fluidResponse;
+uniform vec3 fluidWind;
+uniform vec4 fluidRegion;
+uniform sampler2D fluidShelter;
+uniform float fluidRainPhase;
+varying float vFluidOutdoor;
 uniform float fluidRefraction, fluidLiquid, fluidDebug, fluidShowDecoration, fluidBandScale;
 
 vec3 fluidWaves(vec2 path, vec2 dx, vec2 dy, int band) {
@@ -53,6 +65,43 @@ vec3 fluidScenePoint(vec2 uv) {
   float depth = texture2D(fluidSceneDepth, uv).r;
   vec4 position = fluidToWorld * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
   return position.xyz / position.w;
+}
+
+// Trace reflections in the same audience-filtered capture as refraction.
+// Screen edges, hidden surfaces, steep views and depth discontinuities fade to sky.
+vec4 shoreImage(vec3 direction) {
+  vec4 ray = fluidProject * vec4(direction, 0.0);
+  float previous = 0.04;
+  for (int i = 0; i < 14; ++i) {
+    float t = 0.125 + float(i) * (0.135 + float(i) * 0.027);
+    vec4 hit = vFluidClip + t * ray;
+    if (hit.w <= 0.001) break;
+    vec2 uv = hit.xy / hit.w * 0.5 + 0.5;
+    float border = min(min(uv.x, uv.y), 1.0 - max(uv.x,uv.y));
+    if (border < 0.001) break;
+    vec3 p = fluidScenePoint(uv);
+    if (p.y > vFluidWorld.y + 0.012 && p.y >= vFluidWorld.y + direction.y * t) {
+      // The camera looks down on the surface. The ray crossed a nearer object.
+      float low = previous, high = t;
+      for (int j = 0; j < 3; ++j) {
+        float mid = (low + high) * 0.5;
+        vec4 clip = vFluidClip + mid * ray;
+        vec2 at = clip.xy / clip.w * 0.5 + 0.5;
+        vec3 scenePoint = fluidScenePoint(at);
+        if (scenePoint.y >= vFluidWorld.y + direction.y * mid) {
+          high = mid;
+          p = scenePoint;
+          uv = at;
+        } else low = mid;
+      }
+      float gap = distance(p, vFluidWorld + direction * high);
+      float trust = (1.0 - smoothstep(0.08, 0.33 + high * 0.12, gap))
+        * smoothstep(0.002, 0.045, border) * (1.0 - smoothstep(3.0, 6.5, high));
+      return vec4(texture2D(fluidSceneColor, uv).rgb, trust);
+    }
+    previous = t;
+  }
+  return vec4(0.0);
 }
 #endif
 `
@@ -84,6 +133,36 @@ fActive *= mix(0.44, 1.0, smoothstep(0.03, 0.48, fBandSpeed));
 if (fluidLiquid > 0.5 && fluidLiquid < 1.5) fActive *= 0.73;
 vec2 fSlope = fWave.xy * fActive * fluidResponse.x;
 vec2 fTilt = fAxis * fSlope.x + vec2(fAxis.y, -fAxis.x) * fSlope.y;
+float fRainRing = 0.0;
+// Small cross-ripples follow the breeze. They do not turn or stop the current.
+if (fluidLiquid < 0.5) {
+  float exposure = 1.0;
+  exposure -= paintedEnvironment(fluidShelter, fluidRegion, vFluidWorld.xz).g;
+  fTilt *= 1.0 + 0.22 * (exposure * (fluidWind.z + 1.0) - 1.0);
+  float pressure = length(fluidWind.xy);
+  vec2 windAxis = fluidWind.xy / max(pressure, 0.001);
+  float travel = dot(vFluidWorld.xz, windAxis);
+  float gust = 0.55 + 0.45 * sin(travel * 1.48 - fluidBreezeTime * 2.10);
+  float ripple = sin(travel * 12.0 - fluidBreezeTime * 6.8 + 2.1 * fWave.z);
+  fTilt += fluidWind.xy * exposure * (ripple * gust * fActive * fluidResponse.x * 0.14);
+  float eddy = sin(fPath.x * 18.0 - fluidBreezeTime * 5.0 + fWave.z);
+  fTilt += vec2(fAxis.y, -fAxis.x) * eddy * fWake * fluidResponse.x * 0.53;
+  if (fluidRainPhase >= 0.0) {
+    // A stationary impact point per cell. The circular crest expands then fades.
+    vec2 cells = vFluidWorld.xz * 1.35;
+    vec3 hash = fract(floor(cells).xyx * vec3(0.1031, 0.1030, 0.0973));
+    hash += dot(hash, hash.yzx + 33.33);
+    vec3 seed = fract((hash.xxy + hash.yzz) * hash.zyx);
+    vec2 radial = fract(cells) - (0.30 + seed.xy * 0.40);
+    float age = fract(fluidRainPhase + seed.z) / 0.55;
+    float radius = length(radial);
+    float band = max(0.018, length(fwidth(cells)) * 0.72);
+    float ring = 1.0 - smoothstep(0.0, band, abs(radius - age * 0.23));
+    fRainRing = ring * smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(0.26, 1.0, age))
+      * smoothstep(0.50, 0.95, vFluidOutdoor) * (1.0 - smoothstep(0.04, 0.14, band)) * fActive;
+    fTilt += radial * (fRainRing * 0.53 / max(radius, 0.001));
+  }
+}
 vec3 fWorldNormal = normalize(vec3(fTilt.x * 0.32, 1.0, fTilt.y * 0.32));
 normal = normalize(mat3(viewMatrix) * fWorldNormal);
 `
@@ -106,6 +185,13 @@ vec3 fBedColor = vec3(0.0);
 float fCaptured = 0.0;
 #ifdef SCENEWEAVE_FLUID_HIGH
   if (fluidRefraction > 0.0 && fDepth > 0.001) {
+    if (fView.y < 0.91 && fReflect.y > 0.0) {
+      vec3 direction = normalize(mix(reflect(-fView, vec3(0,1,0)), fReflect, 0.38));
+      vec4 reflected = shoreImage(direction);
+      float coverage = reflected.a * fluidRefraction * (1.0 - smoothstep(0.62,0.91,fView.y));
+      fSky = mix(fSky, reflected.rgb, coverage);
+      fFresnel = mix(fFresnel, max(fFresnel, 0.38 - fView.y * 0.23), coverage);
+    }
     vec2 pixel = vFluidClip.xy / vFluidClip.w * 0.5 + 0.5;
     vec3 terrain = fluidScenePoint(pixel);
     float bedDepth = vFluidWorld.y - terrain.y;
@@ -135,11 +221,15 @@ float fLace = (1.0 - smoothstep(0.008, 0.049, abs(fWave.z - fWave.x * 0.065 - 0.
   * smoothstep(0.12, 0.39, fWave.y) * fActive * fluidResponse.y;
 float fBankFoam = fShoreFactor * smoothstep(0.023, 0.16, fDepth)
   * (1.0 - smoothstep(0.08, 0.32, fDepth)) * smoothstep(0.02, 0.44, fBandSpeed);
-float fFoam = max(fWake, fBankFoam * 0.43) * smoothstep(-0.22, 0.54, fWave.y + fWave.z + 0.10)
+float fFoam = max(fWake * 1.7, fBankFoam * 0.43) * smoothstep(-0.22, 0.54, fWave.y + fWave.z + 0.10)
   * smoothstep(0.004, 0.045, fDepth) * fluidResponse.z;
 vec3 fGlints = fluidFoamColor * (fLit * (0.047 * max(0.0, fCrest) * fActive * fluidResponse.y
-  + 0.135 * fLace + 0.43 * fFoam) + fSun * 0.96 * fSparkle);
-fVolume *= 1.0 + fWave.z * fActive * 0.19;
+  + 0.135 * fLace + 0.43 * fFoam + 0.46 * fRainRing) + fSun * 0.96 * fSparkle);
+// Preserve the silhouette of a bridge even over a very bright riverbed.
+float fDeckShade = 1.0 - 0.28 * (1.0 - smoothstep(0.015, 0.18, fSun)) * smoothstep(0.25,0.74,fLit);
+fSky *= fDeckShade;
+fBedColor *= fDeckShade;
+fVolume *= (1.0 + fWave.z * fActive * 0.19) * fDeckShade;
 float fAlpha = 1.0 - fVisibility * (1.0 - fFresnel);
 vec3 fTop = mix(fVolume, fSky, fFresnel) + fGlints + totalSpecular * 0.35;
 if (fCaptured > 0.0) {

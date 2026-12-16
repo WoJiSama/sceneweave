@@ -1,5 +1,9 @@
 import * as THREE from 'three'
+import { cloudDensity, cloudOffset, cloudSize, cloudSpanMm } from '@sceneweave/terrain'
+import type { resolveVisuals } from '@sceneweave/core'
 import type { ThreeQuality } from './prop-adapter.js'
+import { visualShader } from './visual-shader.js'
+import { environmentSampler } from './environment-atlas.js'
 
 const noiseSize = 32
 let noiseData: Uint8Array | undefined
@@ -63,6 +67,11 @@ const fragmentShader = /* glsl */`
   uniform vec3 eye;
   uniform vec2 clipRange;
   uniform vec4 mapBounds;
+  uniform sampler2D localMap;
+  uniform vec4 localRegion;
+  uniform vec2 localRelief;
+  uniform vec3 mistMin, mistMax;
+  uniform float localLamps;
   uniform vec2 drift;
   uniform vec3 scatter;
   uniform float extinction;
@@ -71,8 +80,10 @@ const fragmentShader = /* glsl */`
   in vec3 fogRay;
   out vec4 fogColor;
   #define gl_FragColor fogColor
+  ${visualShader}
+  ${environmentSampler}
 
-  float fogOpacity() {
+  float fogOpacity(float z) {
     // The camera ray starts above, inside, or below this floor's low-lying air.
     const float bottom = -1.22;
     const float top = 2.60;
@@ -84,8 +95,7 @@ const fragmentShader = /* glsl */`
     float entry = max(0.0, min(heights.x, heights.y));
 
     // Stop at the closest solid surface. Transparent water keeps its own blending and refraction.
-    float depth = texture(sceneDepth, fogUV).r;
-    float hit = (clipRange.x * clipRange.y) / mix(clipRange.y, clipRange.x, depth) * rayLength;
+    float hit = z * rayLength;
     float travel = min(min(max(heights.x, heights.y), hit) - entry, maxTravel);
     if (travel <= 0.0) return 0.0;
 
@@ -111,10 +121,60 @@ const fragmentShader = /* glsl */`
     return 0.58 * overhead * (1.0 - exp(-extinction * integral * stepLength));
   }
 
+  // Intersect the painted volume with the camera ray, stopping at the first
+  // visible surface. Painted fog can drift in front of a bank or a doorway.
+  float paintedMist(float z) {
+    if (mistMax.y <= mistMin.y) return 0.0;
+    vec3 ray = normalize(fogRay);
+    vec3 inverseRay = mix(vec3(-1.0), vec3(1.0), step(vec3(0.0), ray)) / max(abs(ray), vec3(0.00001));
+    vec3 a = (mistMin - eye) * inverseRay, b = (mistMax - eye) * inverseRay;
+    vec3 lo = min(a, b), hi = max(a, b);
+    float start = max(0.0, max(max(lo.x, lo.z), lo.y));
+    float stop = min(z * length(fogRay), min(min(hi.x, hi.z), hi.y));
+    if (stop <= start) return 0.0;
+    float stride = min(stop - start, 36.0) / float(maxSteps);
+    float sum = 0.0;
+    for (int i = 0; i < maxSteps; ++i) {
+      float distanceFromEye = start + (float(i) + 0.5) * stride;
+      vec3 p = eye + ray * distanceFromEye;
+      vec4 paint = paintedEnvironment(localMap, localRegion, p.xz);
+      if (paint.r <= 0.0) continue;
+      float ground = localRelief.x + paint.a * localRelief.y;
+      float h = p.y - ground;
+      vec3 q = p * vec3(0.094, 0.19, 0.094);
+      // Full turns across the repeating noise field give seamless long play.
+      float wisp = textureLod(densityField, q - vec3(drift.x, 0.0, drift.y) * 3.0, 0.0).r;
+      if (paint.g > 0.0) wisp = mix(wisp, textureLod(densityField, q, 0.0).r, paint.g);
+      float density = smoothstep(0.22, 0.76, wisp);
+      float layer = smoothstep(-0.65, -0.1, h) * (1.0 - smoothstep(0.04, 0.75 + 1.05 * density, h));
+      float valley = clamp(1.0 - ground * 0.16, 0.48, 1.18);
+      sum += paint.r * valley * (0.28 + density) * layer * smoothstep(0.0, 1.4, distanceFromEye);
+    }
+    return 0.68 * (1.0 - exp(-0.84 * sum * stride));
+  }
+
+  vec3 paintLight(vec3 color, float z) {
+    if (localLamps <= 0.0 || z >= clipRange.y * 0.999) return color;
+    vec3 p = eye + fogRay * z;
+    vec4 paint = paintedEnvironment(localMap, localRegion, p.xz);
+    float ground = localRelief.x + paint.a * localRelief.y;
+    float above = max(0.0, p.y - ground);
+    float lamp = paint.b * localLamps * (1.0 - smoothstep(0.2, 3.5, above));
+    return color + (0.12 + color * 0.6) * vec3(1.9, 0.82, 0.22) * lamp;
+  }
+
   void main() {
     vec4 color = texture(sceneColor, fogUV);
-    gl_FragColor = vec4(mix(color.rgb, scatter, fogOpacity()), color.a);
+    float z = viewDepth(fogUV);
+    if (lens.z > 0.0) color.rgb = focusColor(color.rgb, z);
+    if (glow > 0.0) color.rgb += softGlow();
+    color.rgb = paintLight(underCloud(color.rgb, z), z);
+    color.rgb = mix(color.rgb, scatter * 1.55, paintedMist(z));
+    if (extinction > 0.0) color.rgb = mix(color.rgb, scatter, fogOpacity(z));
+    if (sunScatter.r > 0.0) color.rgb += sunlight(z);
+    gl_FragColor = color;
     #include <tonemapping_fragment>
+    gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
     #include <colorspace_fragment>
   }
 `
@@ -124,18 +184,27 @@ const qualityBudgets = {
   high: { pixels: 3_000_000, msaaPixels: 1_500_000, steps: 13 },
 } satisfies Record<ThreeQuality, { pixels: number; msaaPixels: number; steps: number }>
 
-interface FogFrame {
+type Visuals = ReturnType<typeof resolveVisuals>
+interface VisualFrame {
+  atlas?: import('./environment-atlas.js').EnvironmentAtlas
   bounds: THREE.Box3
   datum: number
   color: THREE.Color
   density: number
   elapsed: number
   quality: ThreeQuality
+  settings: Visuals
+  focusDistance: number
+  sun: THREE.DirectionalLight
+  wind?: THREE.Vector2
+  grassAngle?: number
+  allowNeighbourSamples: boolean
 }
 
-/** Composites a ground mist from the same filtered scene render presented to the viewport. */
-export class VolumetricFogPass {
+/** One capture of the filtered scene, regardless of how many effects are active. */
+export class SceneVisualPass {
   private readonly noise = makeNoiseTexture()
+  private clouds?: THREE.DataTexture
   private readonly geometry = new THREE.BufferGeometry().setAttribute('position',
     new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3))
   private readonly uniforms = {
@@ -147,14 +216,31 @@ export class VolumetricFogPass {
     eye: { value: new THREE.Vector3() },
     clipRange: { value: new THREE.Vector2() },
     mapBounds: { value: new THREE.Vector4() },
+    localMap: { value: null as THREE.DataTexture | null },
+    localRegion: { value: new THREE.Vector4() },
+    localRelief: { value: new THREE.Vector2() },
+    mistMin: { value: new THREE.Vector3() },
+    mistMax: { value: new THREE.Vector3() },
+    localLamps: { value: 1 },
     drift: { value: new THREE.Vector2() },
     scatter: { value: new THREE.Color() },
     extinction: { value: 0 },
     maxSteps: { value: 8 },
+    lens: { value: new THREE.Vector3() },
+    aspectScale: { value: new THREE.Vector2() },
+    grade: { value: new THREE.Vector3() },
+    glow: { value: 0 },
+    sunDepth: { value: null as THREE.DepthTexture | null },
+    cloudMap: { value: null as THREE.DataTexture | null },
+    cloudUV: { value: new THREE.Vector4() },
+    skySlope: { value: new THREE.Vector2() },
+    worldToSun: { value: new THREE.Matrix4() },
+    sunScatter: { value: new THREE.Color() },
+    datum: { value: 0 },
   }
   private readonly material = new THREE.ShaderMaterial({
     uniforms: this.uniforms, vertexShader, fragmentShader, glslVersion: THREE.GLSL3,
-    depthTest: false, depthWrite: false, blending: THREE.NoBlending, name: 'volumetric-fog',
+    depthTest: false, depthWrite: false, blending: THREE.NoBlending, name: 'scene-visuals',
   })
   private readonly scene = new THREE.Scene()
   private readonly camera = new THREE.Camera()
@@ -167,6 +253,11 @@ export class VolumetricFogPass {
     return Boolean(renderer.extensions?.has('EXT_color_buffer_float') || renderer.extensions?.has('EXT_color_buffer_half_float'))
   }
 
+  static needed({ air, focus, color }: Visuals): boolean {
+    return air.clouds > 0 || air.mist > 0 || air.shafts > 0 || focus.blur > 0 || color.glow > 0 ||
+      color.warmth !== 0 || color.saturation !== 100 || color.contrast !== 100
+  }
+
   constructor(renderer: THREE.WebGLRenderer) {
     const triangle = new THREE.Mesh(this.geometry, this.material)
     triangle.frustumCulled = false
@@ -176,7 +267,7 @@ export class VolumetricFogPass {
     this.samples = samples ? Math.max(0, ...Array.from(samples).filter(count => count <= 4)) : 0
   }
 
-  render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: FogFrame, drawScene: () => void): void {
+  render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: VisualFrame, drawScene: () => void): void {
     const original = renderer.getRenderTarget()
     const width = Math.max(1, original?.width ?? renderer.domElement.width)
     const height = Math.max(1, original?.height ?? renderer.domElement.height)
@@ -211,10 +302,53 @@ export class VolumetricFogPass {
     this.uniforms.eye.value.y -= frame.datum
     this.uniforms.clipRange.value.set(camera.near, camera.far)
     this.uniforms.mapBounds.value.set(min.x, min.z, max.x, max.z)
-    this.uniforms.drift.value.set((frame.elapsed * 0.0068) % 1, (frame.elapsed * -0.0047) % 1)
+    if (frame.atlas) this.uniforms.localRegion.value.copy(frame.atlas.region)
+    const field = frame.atlas?.field
+    if (field) this.uniforms.localRelief.value.set(field.low / 1000, field.relief / 1000)
+    const box = field?.fog
+    const minFog = this.uniforms.mistMin.value, maxFog = this.uniforms.mistMax.value
+    if (box) {
+      minFog.set(box.left / 1000, box.low / 1000 - 0.65, box.top / 1000)
+      maxFog.set(box.right / 1000, box.high / 1000 + 1.8, box.bottom / 1000)
+    } else {
+      minFog.setScalar(0)
+      maxFog.setScalar(0)
+    }
+    this.uniforms.localMap.value = frame.atlas?.texture ?? null
+    this.uniforms.localLamps.value = field?.light ? frame.settings.light.lamps / 100 : 0
+    const { air, focus, color } = frame.settings
+    const { wind, sun, focusDistance, allowNeighbourSamples } = frame
+    this.uniforms.drift.value.set((frame.elapsed * (wind ? wind.x * 0.51 / 67 : 0.0068)) % 1,
+      (frame.elapsed * (wind ? wind.y * 0.51 / 48 : -0.0047)) % 1)
     this.uniforms.scatter.value.copy(frame.color).multiplyScalar(0.69)
-    this.uniforms.extinction.value = 0.70 * Math.sqrt(THREE.MathUtils.clamp(frame.density / 2.65, 0.38, 1.6))
+    this.uniforms.extinction.value = 0.007 * air.mist * Math.sqrt(THREE.MathUtils.clamp(frame.density / 2.65, 0.38, 1.6))
     this.uniforms.maxSteps.value = budget.steps
+    this.uniforms.aspectScale.value.set(height / width, 1)
+    this.uniforms.lens.value.set(focusDistance * focus.distance / 100, focusDistance * focus.width / 100,
+      allowNeighbourSamples ? focus.blur * 0.000125 : 0)
+    this.uniforms.grade.value.set(color.warmth / 100, color.saturation / 100, color.contrast / 100)
+    this.uniforms.glow.value = allowNeighbourSamples ? color.glow / 100 : 0
+    this.uniforms.datum.value = frame.datum
+    const depth = renderer.shadowMap.enabled && sun.castShadow ? sun.shadow.map?.depthTexture : null
+    this.uniforms.sunDepth.value = depth?.compareFunction != null ? depth : null
+    this.uniforms.worldToSun.value.copy(sun.shadow.matrix)
+    this.uniforms.cloudUV.value.w = 0
+    if (air.clouds && sun.intensity > 0) {
+      if (!this.clouds) {
+        const tex = this.clouds = new THREE.DataTexture(cloudDensity(), cloudSize, cloudSize, THREE.RedFormat)
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping
+        tex.magFilter = tex.minFilter = THREE.LinearFilter
+        tex.needsUpdate = true
+        this.uniforms.cloudMap.value = tex
+      }
+      const offset = cloudOffset(frame.grassAngle, frame.settings, frame.elapsed)
+      const origin = sun.target.position, pos = sun.position
+      this.uniforms.skySlope.value.set(pos.x - origin.x, pos.z - origin.z).multiplyScalar(1 / Math.max(0.01, pos.y - origin.y))
+      this.uniforms.cloudUV.value.set(offset.x / 1000, offset.y / 1000, 1000 / cloudSpanMm,
+        air.clouds / 100 * Math.min(1, sun.intensity / 1.1))
+    }
+    this.uniforms.sunScatter.value.copy(sun.color).multiplyScalar(
+      this.uniforms.sunDepth.value ? air.shafts * 0.00074 * sun.intensity * sun.shadow.intensity : 0)
     renderer.render(this.scene, this.camera)
   }
 
@@ -222,6 +356,7 @@ export class VolumetricFogPass {
     this.geometry.dispose()
     this.material.dispose()
     this.noise.dispose()
+    this.clouds?.dispose()
     this.target?.dispose()
     this.target = undefined
   }

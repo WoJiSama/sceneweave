@@ -85,6 +85,32 @@ describe('directional shadow focus', () => {
     expect(ground.containsPoint(above)).toBe(false)
   })
 
+  it.each([false, true])('keeps visible ground and off-screen casters in focus up to the fog limit (bounded %s)', bounded => {
+    const { camera, light, focus } = fixture()
+    camera.position.set(0, 6, 4)
+    camera.lookAt(0, 5, 0)
+    const bounds = bounded ? new THREE.Box3(new THREE.Vector3(-200, -2, -200), new THREE.Vector3(200, 12, 200)) : undefined
+    focus.update(camera, light, true, bounds)
+    const broad = light.right - light.left
+    expect(focus.update(camera, light, true, bounds, 45)).toBe(true)
+    expect(light.right - light.left).toBeLessThan(broad * 0.6)
+    const focused = frustum(light)
+    const visible = frustum(camera)
+    let checked = 0
+    for (let z = -50; z <= 4; z += 2) for (let x = -25; x <= 25; x += 2) {
+      const point = new THREE.Vector3(x, 0, z)
+      if (!visible.containsPoint(point) || -point.clone().applyMatrix4(camera.matrixWorldInverse).z > 45) continue
+      expect(focused.containsPoint(point)).toBe(true)
+      const caster = point.clone().addScaledVector(light.position.clone().normalize(), 42)
+      expect(focused.containsPoint(caster)).toBe(true)
+      checked++
+    }
+    expect(checked).toBeGreaterThan(50)
+    expect(focus.update(camera, light, true, bounds, 45)).toBe(false)
+    expect(focus.update(camera, light, true, bounds)).toBe(true)
+    expect(light.right - light.left).toBe(broad)
+  })
+
   it('recognizes only visible shadow receivers in a scene layer', () => {
     const layer = new THREE.Group()
     const decoration = new THREE.Group()

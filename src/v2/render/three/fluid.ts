@@ -71,9 +71,8 @@ export function createFluidRendering(
       const { geometry, samples } = meshes.mesh(profile, polygons, quality, budgetFactor)
       if (!geometry.indices.length) continue
       const height = fluidHeightSampler(profile, shoreHeight)
-      const bedY = geometry.points.map(([x, z], i) => height.heightAt(x, z, samples[i]))
       const palette = fluidPalette(profile.settings.liquid, pack)
-      addFluidBed(group, profile, geometry, samples, height, bedY, pack, tracker)
+      const bedY = addFluidBed(group, profile, geometry, samples, height, pack, tracker)
       addFluidCliffs(group, profile, geometry, height, groundHeight, pack, tracker, grid, shoreHeight)
       if (profile.boundaries.some(boundary => boundary.kind === 'open')) openings.push(sampleFluidOpening(profile, height))
       const attachment = addFluidDecorations(group, profile, height, groundHeight, pack, quality, budgetFactor)
@@ -137,9 +136,11 @@ export function createFluidRendering(
       }
       return undefined
     },
-    animate(seconds: number) { state?.animate(seconds) },
+    animate(seconds: number, rain?: boolean) { state?.animate(seconds, rain) },
     setRefraction(target?: THREE.WebGLRenderTarget, weight?: number) { state?.setRefraction(target, weight) },
-    setSky(top: THREE.Color, horizon: THREE.Color) { state?.setSky(top, horizon) },
+    setSky(top: THREE.Color, horizon: THREE.Color, wind?: THREE.Vector2, atlas?: import('./environment-atlas.js').EnvironmentAtlas) {
+      state?.setSky(top, horizon, wind, atlas)
+    },
     setDebug(debug: FluidDebugView) { state?.setDebug(debug) },
     setDetail(fraction: number) {
       for (const setDetail of fineDetails) setDetail(fraction)

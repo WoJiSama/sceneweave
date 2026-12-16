@@ -713,7 +713,7 @@ function pine(s: Sculpt): void {
     }
     geometry.setAttribute('color', new s.three.Float32BufferAttribute(colors, 3))
     geometry.computeVertexNormals()
-    s.mesh(geometry, green, [lean * (tier + 1) / 4, y, -tier * 0.012])
+    s.mesh(geometry, green, [lean * (tier + 1) / 4, y, -tier * 0.012]).userData.windCrown = true
   }
 }
 
@@ -724,7 +724,8 @@ function deciduous(s: Sculpt, willow: boolean, varyColor = false): void {
   const crown: Point = [lean * 0.7, 0.725, -0.021]
   const wood = willow ? '#746149' : '#6d503a'
   s.branch(foot, [-lean * 0.48, 0.23, 0.063], 0.115, 0.082, wood)
-  s.branch([-lean * 0.48, 0.23, 0.063], fork, 0.085, 0.072, wood)
+  // Overlap the angled cuts at both forks so the trunk stays closed in side light.
+  s.branch([-lean * 0.48, 0.23, 0.063], fork, 0.085, 0.072, wood).scale.y = 1.36
   s.branch(fork, crown, 0.078, 0.037, wood)
   roots(s, foot, wood, 0.26)
   const rotation = s.rand() * TAU
@@ -735,7 +736,8 @@ function deciduous(s: Sculpt, willow: boolean, varyColor = false): void {
       greens[i] = '#' + new s.three.Color(greens[i]).offsetHSL(hue, saturation, lightness).getHexString()
     }
   }
-  s.organic([0.57, 0.43, 0.59], [crown[0] - 0.03, 0.791, -0.025], greens[0], greens[2], 1, 0.21)
+  const foliage = (mesh: Three.Mesh) => { mesh.userData.windCrown = true }
+  foliage(s.organic([0.57, 0.43, 0.59], [crown[0] - 0.03, 0.791, -0.025], greens[0], greens[2], 1, 0.21))
   for (let i = 0; i < 7; i++) {
     const angle = rotation + i * TAU / 7
     const spread = 0.231 + s.rand() * 0.07
@@ -744,14 +746,14 @@ function deciduous(s: Sculpt, willow: boolean, varyColor = false): void {
     const y = 0.663 + s.rand() * (willow ? 0.111 : 0.166)
     if (i % 2 === 0) s.branch(fork, [x, y, z], 0.046, 0.022, wood)
     const w = 0.36 + s.rand() * 0.162
-    s.organic([w, 0.28 + s.rand() * 0.14, w * 1.07], [x, y, z], greens[i % 2], greens[(i + 1) % 3], 1, 0.22)
+    foliage(s.organic([w, 0.28 + s.rand() * 0.14, w * 1.07], [x, y, z], greens[i % 2], greens[(i + 1) % 3], 1, 0.22))
     if (willow) {
       const length = 0.29 + s.rand() * 0.19
       const drift = 0.083 + s.rand() * 0.061
       const end: Point = [x + Math.cos(angle) * drift, y - length, z + Math.sin(angle) * drift]
       s.branch([x, y + 0.04, z], end, 0.023, 0.007, greens[0])
-      s.organic([0.18, length * 0.79, 0.171], [x + Math.cos(angle) * 0.076, y - length * 0.39, z + Math.sin(angle) * 0.076], greens[0], greens[1], 1, 0.2)
-      s.organic([0.106, length * 0.62, 0.112], [end[0] - 0.009, end[1] + length * 0.22, end[2]], greens[0], greens[2], 1, 0.2)
+      foliage(s.organic([0.18, length * 0.79, 0.171], [x + Math.cos(angle) * 0.076, y - length * 0.39, z + Math.sin(angle) * 0.076], greens[0], greens[1], 1, 0.2))
+      foliage(s.organic([0.106, length * 0.62, 0.112], [end[0] - 0.009, end[1] + length * 0.22, end[2]], greens[0], greens[2], 1, 0.2))
     }
   }
 }
@@ -1190,7 +1192,8 @@ function mergeOpaqueParts(s: Sculpt): void {
     const geometry = mergeGeometries(geometries)
     for (const source of geometries) source.dispose()
     if (geometry) {
-      s.mesh(geometry, material, [0, 0, 0])
+      const merged = s.mesh(geometry, material, [0, 0, 0])
+      if (parts.every(part => part.userData.windCrown)) merged.userData.windCrown = true
       s.body.remove(...parts)
       for (const part of parts) part.geometry.dispose()
     }

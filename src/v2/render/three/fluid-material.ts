@@ -82,6 +82,8 @@ export function createFluidRenderState() {
   const phaseSets = new Map<number, Map<boolean, { value: THREE.Vector4[] }>>()
   const uniforms = {
     fluidToWorld: { value: new THREE.Matrix4() },
+    fluidProject: { value: new THREE.Matrix4() },
+    fluidBreezeTime: { value: 0 },
     fluidSceneColor: { value: null as THREE.Texture | null },
     fluidSceneDepth: { value: null as THREE.DepthTexture | null },
     fluidRefraction: { value: 0 },
@@ -89,6 +91,10 @@ export function createFluidRenderState() {
     fluidShowDecoration: { value: 1 },
     fluidSkyTop: { value: new THREE.Color('#7393b7') },
     fluidSkyHorizon: { value: new THREE.Color('#d0d6d9') },
+    fluidWind: { value: new THREE.Vector3() },
+    fluidShelter: { value: null as THREE.DataTexture | null },
+    fluidRegion: { value: new THREE.Vector4() },
+    fluidRainPhase: { value: -1 },
   }
   return {
     uniforms,
@@ -98,8 +104,10 @@ export function createFluidRenderState() {
       if (!variants.has(coolant)) variants.set(coolant, { value: Array.from({ length: 6 }, () => new THREE.Vector4()) })
       return variants.get(coolant)!
     },
-    animate(seconds: number) {
+    animate(seconds: number, rain = false) {
       const time = Number.isFinite(seconds) ? Math.max(0, seconds) : 0
+      uniforms.fluidBreezeTime.value = time % (Math.PI * 200)
+      uniforms.fluidRainPhase.value = rain ? (time * 0.93) % 1 : -1
       for (const [scale, variants] of phaseSets) {
         for (const [coolant, { value: phases }] of variants) {
           const sx = coolant ? 0.25 : 0.355, sy = coolant ? 0.29 : 0.81
@@ -120,9 +128,12 @@ export function createFluidRenderState() {
       uniforms.fluidSceneDepth.value = target?.depthTexture ?? null
       uniforms.fluidRefraction.value = target?.depthTexture ? weight : 0
     },
-    setSky(top: THREE.Color, horizon: THREE.Color) {
+    setSky(top: THREE.Color, horizon: THREE.Color, wind?: THREE.Vector2, atlas?: import('./environment-atlas.js').EnvironmentAtlas) {
+      uniforms.fluidShelter.value = atlas?.texture ?? null
+      if (atlas) uniforms.fluidRegion.value.copy(atlas.region)
       uniforms.fluidSkyTop.value.copy(top)
       uniforms.fluidSkyHorizon.value.copy(horizon)
+      uniforms.fluidWind.value.set(wind?.x ?? 0, wind?.y ?? 0, wind ? wind.length() - 1 : 0)
     },
     setDebug(view: FluidDebugView) { uniforms.fluidDebug.value = Math.max(0, debugViews.indexOf(view)) },
     setDecorations(visible: boolean) { uniforms.fluidShowDecoration.value = visible ? 1 : 0 },
@@ -166,7 +177,10 @@ export function setUpFluidSurface(
   }
   if (refractive) {
     mesh.onBeforeRender = (_renderer, _scene, camera) => {
-      if (uniforms.fluidRefraction.value) uniforms.fluidToWorld.value.multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse)
+      if (uniforms.fluidRefraction.value) {
+        uniforms.fluidToWorld.value.multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse)
+        uniforms.fluidProject.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+      }
     }
   }
   return refractive

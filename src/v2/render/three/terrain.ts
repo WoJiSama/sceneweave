@@ -30,9 +30,11 @@ export interface TerrainScene {
   readonly fluidSurfaces: readonly THREE.Mesh[]
   readonly hasFluidRefraction: boolean
   readonly grass?: NaturalGrassRendering
-  animate(elapsedSec: number): void
+  readonly naturalPixels?: NaturalGround['pixels']
+  readonly naturalResponse?: THREE.Vector3
+  animate(elapsedSec: number, rain?: boolean): void
   setFluidRefraction(target?: THREE.WebGLRenderTarget, weight?: number): void
-  setFluidSky(top: THREE.Color, horizon: THREE.Color): void
+  setFluidSky(top: THREE.Color, horizon: THREE.Color, wind?: THREE.Vector2, atlas?: import('./environment-atlas.js').EnvironmentAtlas): void
   setFluidDebug(view: FluidDebugView): void
   setFluidDecorations(visible: boolean): void
   setFluidDetail(fraction: number): void
@@ -457,9 +459,13 @@ function addLandscapeOutlet(parent: THREE.Mesh, outlet: LandscapeOutlet, tracker
   return mesh
 }
 
+// Keep a single CPU copy with the last ground samples. A move in the interior
+// usually leaves every station, coast color and river mouth unchanged.
+const landscapeCache = new WeakMap<NonNullable<NaturalGround['pixels']>, { key: string; geometry: THREE.BufferGeometry }>()
+
 function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: TerrainRegion[], edges: StageEdges,
   heightAt: (x: number, z: number) => number, pack: ThreeThemePack, tracker: ResourceTracker,
-  natural: NaturalGround | undefined, fluid: ReturnType<typeof createFluidRendering>): void {
+  natural: NaturalGround | undefined, fluid: ReturnType<typeof createFluidRendering>, previous?: NaturalGround['pixels']): void {
   const { north, east, south, west } = edges
   const minX = north[0], maxX = north.at(-1)!, minZ = west[0], maxZ = west.at(-1)!
   const dominant = regions.toSorted((a, b) => Math.abs(ringArea(b.ring)) - Math.abs(ringArea(a.ring)))[0]?.area
@@ -489,6 +495,16 @@ function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Ter
     rooms: [], walls: [], terrainAreas: [], paths: [], props: [], privacyMasks: [],
   })
   const masks = view.audience === 'player' ? view.privacyMasks : []
+  const pixels = naturalLand && view.audience === 'gm' && !view.privacyMasks.length && naturalLand.pixels
+  const border = (x: number, z: number) => [heightAt(x, z), natural!.field.sample(Math.round(x * 1000), Math.round(z * 1000)).color]
+  const signature = pixels && JSON.stringify([
+    view.sourceId, view.floor.id, pack.id, datum, seaLevel, horizon.toArray(), surface.repeatMeters,
+    { ...naturalLand.settings, strokes: [] }, edges,
+    north.map(x => border(x, minZ)), south.map(x => border(x, maxZ)),
+    west.map(z => border(minX, z)), east.map(z => border(maxX, z)),
+    outlets.map(o => [o.axis, o.edge, o.outward, o.start, o.end, o.length, o.slope, o.level]),
+  ])
+  const cached = signature && previous && landscapeCache.get(previous)
   let landscapeSample: NaturalSample | undefined
   const mesh = sampledMesh((x, z) => {
     const edgeX = THREE.MathUtils.clamp(x, minX, maxX), edgeZ = THREE.MathUtils.clamp(z, minZ, maxZ)
@@ -557,13 +573,20 @@ function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Ter
     return outward < 0 ? stations.reverse() : stations
   }
   const left = apron(minX, 0, -1), right = apron(maxX, 0, 1), back = apron(minZ, 1, -1), front = apron(maxZ, 1, 1)
-  patch(north, back)
-  patch(south, front)
-  patch(left, west)
-  patch(right, east)
-  for (const xs of [left, right]) for (const zs of [back, front]) patch(xs, zs)
-  const geometry = tracker.trackGeometry(mesh.geometry())
-  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+  let geometry: THREE.BufferGeometry
+  if (pixels && cached && cached.key === signature) {
+    geometry = tracker.trackGeometry(cached.geometry.clone())
+    landscapeCache.set(pixels, cached)
+  } else {
+    patch(north, back)
+    patch(south, front)
+    patch(left, west)
+    patch(right, east)
+    for (const xs of [left, right]) for (const zs of [back, front]) patch(xs, zs)
+    geometry = tracker.trackGeometry(mesh.geometry())
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+    if (pixels && signature) landscapeCache.set(pixels, { key: signature, geometry: geometry.clone() })
+  }
   const material = naturalLand ? tracker.trackMaterial(new THREE.MeshStandardMaterial({ roughness: 0.93 })) : surfaceMaterial(surface, tracker)
   if (!surface.map) material.color.set(0xffffff)
   material.vertexColors = true
@@ -788,7 +811,7 @@ function buildRoad(
   const material = surfaceMaterial(triple, tracker)
   const geometry = (span: number, lift: number, feather = false) => roadGeometry(curve, span, lift, joins, groundAt, spacing,
     triple.repeatMeters, groundFacets, feather)
-  natural?.featherRoad(material, width)
+  natural?.featherRoad(material, width, !town && path.material === 'path-gravel')
   const deck = geometry(width, 0.016, Boolean(natural))
   // Crossing ribbons need the same texture phase and orientation at a shared world point.
   if (town) tileInPlan(deck, triple.repeatMeters)
@@ -898,6 +921,15 @@ function buildBridge(
     }
   }
   for (const [start, end] of [[0, deckStart], [deckEnd, length]]) {
+    // A buried sill and two tapered cheeks close the daylight under each ramp.
+    const lip = start === 0 ? start : end
+    const heel = start === 0 ? end : start
+    const half = widthAt(lip) * 0.49
+    addBeam(bridge, 'bridge-sill', pointAt(lip, -half, 0.115), pointAt(lip, half, 0.115), 0.22, 0.15, oak)
+    for (const side of [-1, 1]) {
+      addBeam(bridge, 'bridge-abutment', pointAt(lip, side * half * 0.90, 0.181),
+        pointAt(heel, side * widthAt(heel) * 0.445, 0.181), 0.33, Math.min(0.15, width * 0.1), oak)
+    }
     addMesh(bridge, 'bridge-end-ramp', ribbonGeometry(curve, start, end, widthAt, (distance, offset) => pointAt(distance, offset).y,
       triple.repeatMeters, 0.10), timber)
   }
@@ -1049,7 +1081,7 @@ function groundSkirtOutsideFluids(geometry: THREE.BufferGeometry, water: readonl
 export function buildTerrain(
   view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
   includePlinth = true, terrainProvider?: TerrainProviderV2, quality: ThreeQuality = 'balanced',
-  fluidMeshes?: FluidMeshCache,
+  fluidMeshes?: FluidMeshCache, previous?: NaturalGround['pixels'],
 ): TerrainScene {
   const group = new THREE.Group()
   group.name = 'terrain'
@@ -1060,7 +1092,7 @@ export function buildTerrain(
   const datum = view.floor.elevationMm / 1000
   const { x, y, width, height } = view.boundsMm
   const bounds = { minX: x / 1000, minZ: y / 1000, maxX: (x + width) / 1000, maxZ: (y + height) / 1000 }
-  const natural = createNaturalGround(view, bounds, tracker)
+  const natural = createNaturalGround(view, bounds, tracker, previous)
   const needGrass = includePlinth && Boolean(natural && natural.settings.grass.density > 0)
   const regions = view.terrainAreas.toSorted((a, b) => a.priority - b.priority).flatMap(area => {
     const ring = footprintRing(area.polygonMm)
@@ -1181,7 +1213,7 @@ export function buildTerrain(
   if (includePlinth && sampled && grid) {
     const edges = stageEdges(grid)
     const edgeHeight = (x: number, z: number) => fluid.elevationAtOpening(x, z) ?? grid.landEdgeHeights.get(`${x},${z}`) ?? sampled.getGroundHeightAt(x, z)
-    if (stageMode === 'landscape') addDistantLandscape(group, view, regions, edges, edgeHeight, pack, tracker, natural, fluid)
+    if (stageMode === 'landscape') addDistantLandscape(group, view, regions, edges, edgeHeight, pack, tracker, natural, fluid, previous)
     else addPerimeterSkirt(group, edges, edgeHeight, plinthTop, earth, soil.repeatMeters, tracker)
   }
   const decks = bridges.map(({ path, curve }) => bridgeDeck(path, curve, groundHeight))
@@ -1210,7 +1242,7 @@ export function buildTerrain(
       [lower - 0.02, upper + natural.settings.grass.heightMm / 1000 * 2.2], grassContact, quality, tracker)
   }
   return {
-    group, grass, bridgeRailPoses: bridgeRails.poses, animate: fluid.animate,
+    group, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, bridgeRailPoses: bridgeRails.poses, animate: fluid.animate,
     fluidSurfaces: fluid.surfaces, hasFluidRefraction: fluid.hasRefraction, setFluidRefraction: fluid.setRefraction,
     setFluidSky: fluid.setSky, setFluidDebug: fluid.setDebug, setFluidDecorations: fluid.setDecorations, setFluidDetail: fluid.setDetail,
   }

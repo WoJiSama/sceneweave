@@ -108,6 +108,34 @@ describe('overview prop batches', () => {
     }
   })
 
+  it('refits moved trees after commit and undo without retaining stale instance transforms', () => {
+    const { root, definitions, nodes, overview, camera, cameraAt, tracker } = fixture()
+    cameraAt(1300)
+    const check = () => {
+      expect(overview.renderIfDistant(camera, 1600, () => {
+        const batch = overview.group.children[0] as THREE.InstancedMesh
+        const pose = new THREE.Matrix4()
+        batch.getMatrixAt(1, pose)
+        const point = new THREE.Vector3().setFromMatrixPosition(pose).applyMatrix4(batch.matrixWorld)
+        expect(point.x - root.position.x).toBeCloseTo(nodes[1].position.x, 5)
+      })).toBe(true)
+    }
+    try {
+      check()
+      const initial = nodes[1].position.x
+      nodes[1].position.x += 4
+      expect(overview.renderIfDistant(camera, 1600, vi.fn())).toBe(false)
+      overview.refit(definitions.map((p, i) => i === 1 ? { ...p, positionMm: { x: nodes[1].position.x * 1000, y: 0 } } : p))
+      check()
+      nodes[1].position.x = initial
+      overview.refit(definitions)
+      check()
+    } finally {
+      overview.dispose()
+      tracker.disposeAll()
+    }
+  })
+
   it('keeps a few unapproved, luminous or custom props and handles a late static model swap', () => {
     const { root, definitions, nodes, excluded, originalGeometry, overview, build, camera, cameraAt, tracker } = fixture(30)
     const original = root.children

@@ -30,6 +30,7 @@ function sampleTessellation(profile: FluidProfile, tessellation: ReturnType<type
 interface CachedMesh {
   areaId: string
   key: string
+  shape: string
   geometry: ReturnType<typeof fluidTessellation>
   samples: FluidSample[]
 }
@@ -64,15 +65,18 @@ export class FluidMeshCache {
   mesh(profile: FluidProfile, polygons: PlanRing[][], quality: ThreeQuality, budget: number) {
     const areaId = profile.area.id
     const slot = quality + '/' + areaId
-    const inputs = this.scope && profile.sampleKey()
-    const key = inputs && budget + '/' + inputs
+    const key = this.scope && profile.sampleKey()
+    // A moved pier can change bank contacts and flow without changing a
+    // single triangle. Only reuse the exact clipped footprint and grid.
+    const shape = key && JSON.stringify([budget, profile.boundsMm, polygons])
     const previous = this.entries.get(slot)
-    if (key && previous?.key === key) return previous
+    const matching = previous && previous.shape === shape ? previous : undefined
+    if (matching && matching.key === key) return matching
     this.forget(slot)
-    const geometry = fluidTessellation(profile, polygons, quality, budget)
+    const geometry = matching?.geometry ?? fluidTessellation(profile, polygons, quality, budget)
     const samples = sampleTessellation(profile, geometry)
-    if (key && this.vertices + samples.length <= 32_000 && this.entries.size < 32 && key.length < 180_000) {
-      this.entries.set(slot, { areaId, key, geometry, samples })
+    if (key && shape && this.vertices + samples.length <= 32_000 && this.entries.size < 32 && key.length + shape.length < 180_000) {
+      this.entries.set(slot, { areaId, key, shape, geometry, samples })
       this.vertices += samples.length
     }
     return { geometry, samples }

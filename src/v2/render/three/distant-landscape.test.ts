@@ -100,6 +100,44 @@ it('keeps the shoreline paint near the join and uses independent meadow colors a
   } finally { tracker.disposeAll() }
 })
 
+it('matches a fresh build after an interior edit, a shoreline edit, a new river mouth and an audience change', () => {
+  const tracker = new ResourceTracker()
+  const { doc, water } = meadow()
+  const pack = createFantasyMedievalPack()
+  type Pixels = ReturnType<typeof buildTerrain>['naturalPixels']
+  function build(previous?: Pixels, audience: 'gm' | 'player' = 'gm') {
+    const terrain = buildTerrain(filterWorldForAudience(doc, audience), pack, tracker, 'blend-2d', true, undefined, 'balanced', undefined, previous)
+    const stage = terrain.group.getObjectByName('distant-landscape') as THREE.Mesh
+    return { pixels: terrain.naturalPixels, geometry: stage.geometry }
+  }
+  function check(previous: Pixels, audience: 'gm' | 'player' = 'gm') {
+    const hit = build(previous, audience)
+    const fresh = build(undefined, audience)
+    for (const key of ['color', 'position', 'normal', 'uv']) {
+      const data = (g: THREE.BufferGeometry) => Buffer.from(g.getAttribute(key).array.buffer)
+      expect(data(hit.geometry).equals(data(fresh.geometry)), key).toBe(true)
+    }
+    return hit
+  }
+  try {
+    const start = build()
+    doc.props.push({ id: 'rock', category: 'boulder', name: 'stone', layer: 'object', floorId: doc.floors[0].id,
+      positionMm: place(3300, 5200), sizeMm: { width: 1950, depth: 1450, height: 900 },
+      elevationMm: 0, rotationDeg: 0, visibility: 'gm' })
+    const interior = check(start.pixels)
+    expect(interior.geometry).not.toBe(start.geometry)
+    doc.props[0].positionMm = place(3000, 100)
+    const coast = check(interior.pixels)
+    const color = (g: THREE.BufferGeometry) => Buffer.from(g.getAttribute('color').array.buffer)
+    expect(color(coast.geometry).equals(color(interior.geometry))).toBe(false)
+    const player = check(coast.pixels, 'player')
+    expect(color(player.geometry).equals(color(interior.geometry))).toBe(true)
+    doc.terrainAreas.push(water)
+    const stream = check(coast.pixels)
+    expect(stream.geometry.getAttribute('position').count).not.toBe(coast.geometry.getAttribute('position').count)
+  } finally { tracker.disposeAll() }
+})
+
 it('meets a tidal channel at the shore without stretching its lowered bed across the ocean', () => {
   const tracker = new ResourceTracker()
   const { doc, water } = meadow()

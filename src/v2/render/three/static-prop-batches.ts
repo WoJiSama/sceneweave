@@ -1,8 +1,10 @@
 import * as THREE from 'three'
+import { plainLampShader } from './lamp-shadows.js'
 import { builtinMaterialColor, type BuiltinMaterialColor } from './builtin-material-color.js'
 import { canInstance } from './instance-transform.js'
 import { buildMergedPropMesh, changedMergeMember, matchesMergedPropMaterial, mergeMember, mergePropMeshKey } from './merged-prop-mesh.js'
 import type { MergedPropMesh, MergeMember } from './merged-prop-mesh.js'
+import { TreeShadowDepth } from './tree-shadow.js'
 import type { PropNode3D } from './prop-adapter.js'
 
 type PropMaterial = THREE.Material | THREE.Material[]
@@ -42,8 +44,7 @@ function isBatchMaterial(material: THREE.Material): boolean {
   return !material.transparent && material.visible && material.depthTest && material.depthWrite && material.colorWrite
     && material.depthFunc === THREE.LessEqualDepth && material.blending === THREE.NormalBlending
     && !material.stencilWrite && !material.clippingPlanes
-    && material.onBeforeCompile === THREE.Material.prototype.onBeforeCompile
-    && material.customProgramCacheKey === THREE.Material.prototype.customProgramCacheKey
+    && plainLampShader(material)
     && material.onBeforeRender === THREE.Material.prototype.onBeforeRender
 }
 
@@ -84,7 +85,7 @@ function isBatchMesh(node: THREE.Object3D): node is PropMesh {
     && !(node.geometry instanceof THREE.InstancedBufferGeometry)
     && Boolean(node.geometry.getAttribute('position')) && !node.morphTargetInfluences
     && !Object.keys(node.geometry.morphAttributes).length
-    && node.layers.mask === 1 && node.frustumCulled && !node.customDepthMaterial && !node.customDistanceMaterial
+    && node.layers.mask === 1 && node.frustumCulled && (!node.customDepthMaterial || node.customDepthMaterial instanceof TreeShadowDepth) && !node.customDistanceMaterial
     && node.onBeforeRender === onBeforeRender && node.onAfterRender === onAfterRender
     && node.onBeforeShadow === onBeforeShadow && node.onAfterShadow === onAfterShadow
 }
@@ -150,6 +151,13 @@ export class StaticPropBatches {
     if (this.plan) this.moved.add(prop)
   }
 
+  /** Permit temporary moving parts to rejoin their original static batches at rest. */
+  allowMerge(prop: PropNode3D): void {
+    prop.traverse(node => {
+      if (node instanceof THREE.Mesh && this.moving.delete(node)) this.invalidate()
+    })
+  }
+
   private clear(): void {
     this.plan = undefined
     this.moved.clear()
@@ -196,7 +204,7 @@ export class StaticPropBatches {
         if (animated && !decal && node.userData.staticPart !== true) return
         if (!decal && !isBatchAppearance(node)) return
         const color = decal ? undefined : batchMaterialColor(node.material, checked)
-        const candidate = { mesh: node, location: `${cell}/${+node.castShadow}/${+node.receiveShadow}`, color }
+        const candidate = { mesh: node, location: `${cell}/${+node.castShadow}/${+node.receiveShadow}/${node.customDepthMaterial?.id ?? 0}`, color }
         if (!canInstance(node.matrixWorld)) {
           considerMerge(candidate)
           return
@@ -218,6 +226,7 @@ export class StaticPropBatches {
       const mesh = new THREE.InstancedMesh(first.geometry, material, sources.length)
       mesh.raycast = () => {}
       mesh.castShadow = first.castShadow
+      mesh.customDepthMaterial = first.customDepthMaterial
       mesh.receiveShadow = first.receiveShadow
       const members = sources.map(({ mesh: source, color }, index) => {
         mesh.setMatrixAt(index, source.matrixWorld)
@@ -323,6 +332,7 @@ export class StaticPropBatches {
     if (!mesh) return
     mesh.raycast = () => {}
     this.group.add(mesh)
+    mesh.customDepthMaterial = sources[0].customDepthMaterial
     this.merged.push({ mesh, members })
   }
 

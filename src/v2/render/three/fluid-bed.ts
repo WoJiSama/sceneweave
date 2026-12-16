@@ -18,7 +18,7 @@ type Bank = FluidContactBankV2 | 'open'
 const { clamp, lerp, smoothstep } = THREE.MathUtils
 
 function bankTransitions(profile: FluidProfile) {
-  const cells = new Map<string, { x: number; z: number; a: FluidBoundarySegment; b: FluidBoundarySegment; width: number }[]>()
+  const joins: { x: number; z: number; a: FluidBoundarySegment; b: FluidBoundarySegment; width: number; ix: number; iz: number }[] = []
   const cellSize = 3.2
   const shore = (segment: FluidBoundarySegment) => segment.visible && segment.kind !== 'open' && segment.kind !== 'seam'
   const segments = profile.boundaries
@@ -28,32 +28,38 @@ function bankTransitions(profile: FluidProfile) {
     if (Math.hypot(a.endMm.x - b.startMm.x, a.endMm.y - b.startMm.y) > 1) continue
     const x = a.endMm.x / 1000, z = a.endMm.y / 1000
     const width = clamp(Math.max(a.bedReachMm, b.bedReachMm) / 1000 * 0.63, 0.29, 1.27)
-    const cell = Math.floor(x / cellSize) + ',' + Math.floor(z / cellSize)
-    if (!cells.has(cell)) cells.set(cell, [])
-    cells.get(cell)!.push({ x, z, a, b, width })
+    joins.push({ x, z, a, b, width, ix: Math.floor(x / cellSize), iz: Math.floor(z / cellSize) })
+  }
+  // Index the few material transitions into their neighbouring cells once.
+  // Row-major order preserves ties when two transitions overlap.
+  const cells = new Map<string, typeof joins>()
+  for (const join of joins.sort((a, b) => a.iz - b.iz || a.ix - b.ix)) {
+    for (let j = join.iz - 1; j <= join.iz + 1; j++) for (let i = join.ix - 1; i <= join.ix + 1; i++) {
+      const key = i + ',' + j
+      if (!cells.has(key)) cells.set(key, [])
+      cells.get(key)!.push(join)
+    }
   }
 
   return (x: number, z: number, sample: FluidSample) => {
     if (!cells.size || !sample.bankPointMm) return undefined
     const ix = Math.floor(x / cellSize), iz = Math.floor(z / cellSize)
     let nearest: { a: FluidBoundarySegment; b: FluidBoundarySegment; weight: number; influence: number } | undefined
-    for (let j = iz - 1; j <= iz + 1; j++) {
-      for (let i = ix - 1; i <= ix + 1; i++) {
-        for (const join of cells.get(i + ',' + j) ?? []) {
-          const dx = x - join.x, dz = z - join.z
-          const bX = sample.bankPointMm.x / 1000 - join.x, bZ = sample.bankPointMm.y / 1000 - join.z
-          if (Math.hypot(bX, bZ) > join.width * 1.25) continue
-          const normalX = (join.a.outward.x + join.b.outward.x) * 0.5
-          const normalZ = (join.a.outward.y + join.b.outward.y) * 0.5
-          const along = dx * -normalZ + dz * normalX
-          const offset = Math.max(0, -dx * normalX - dz * normalZ)
-          const influence = (1 - smoothstep(Math.abs(along), join.width * 0.55, join.width))
-            * smoothstep(offset, 0.018, 0.17)
-            * (1 - smoothstep(offset, join.width * 1.22, join.width * 2.12))
-          if (influence <= (nearest?.influence ?? 0)) continue
-          nearest = { a: join.a, b: join.b, weight: smoothstep(along, -join.width, join.width), influence }
-        }
-      }
+    const candidates = cells.get(ix + ',' + iz)
+    if (!candidates) return
+    for (const join of candidates) {
+      const dx = x - join.x, dz = z - join.z
+      const bX = sample.bankPointMm.x / 1000 - join.x, bZ = sample.bankPointMm.y / 1000 - join.z
+      if (Math.hypot(bX, bZ) > join.width * 1.25) continue
+      const normalX = (join.a.outward.x + join.b.outward.x) * 0.5
+      const normalZ = (join.a.outward.y + join.b.outward.y) * 0.5
+      const along = dx * -normalZ + dz * normalX
+      const offset = Math.max(0, -dx * normalX - dz * normalZ)
+      const influence = (1 - smoothstep(Math.abs(along), join.width * 0.55, join.width))
+        * smoothstep(offset, 0.018, 0.17)
+        * (1 - smoothstep(offset, join.width * 1.22, join.width * 2.12))
+      if (influence <= (nearest?.influence ?? 0)) continue
+      nearest = { a: join.a, b: join.b, weight: smoothstep(along, -join.width, join.width), influence }
     }
     return nearest
   }
@@ -70,10 +76,10 @@ export function fluidHeightSampler(profile: FluidProfile, groundHeight: (x: numb
     if (bankHard || !bankPointMm) return bed
     const distance = sample.distanceToBankMm
     if (distance >= bedReachMm) return bed
-    const ground = groundHeight(bankPointMm.x / 1000, bankPointMm.y / 1000)
     const shoulder = Math.max(bankWidthMm, 1) * (bank === 'sand' ? 0.77 : 0.51)
     const tread = clamp(distance / shoulder, 0, 1)
-    const rise = Math.max(0.009, ground - level) * (1 - tread) ** (bank === 'sand' ? 1.14 : 1.58)
+    const rise = tread === 1 ? 0 : Math.max(0.009, groundHeight(bankPointMm.x / 1000, bankPointMm.y / 1000) - level)
+      * (1 - tread) ** (bank === 'sand' ? 1.14 : 1.58)
     const relief = 0.8 * Math.sin(4.85 * x + 3.53 * z) * Math.sin(4.13 * z - 2.44 * x)
       + 0.38 * Math.sin(11.7 * x + 6.3 * z) * Math.sin(8.8 * z - 3.1 * x)
     const wash = erosion * 0.076 * relief * Math.sin(Math.PI * smoothstep(distance, 0, bedReachMm))
@@ -91,13 +97,16 @@ export function fluidHeightSampler(profile: FluidProfile, groundHeight: (x: numb
       wetWidthMm: segment.wetWidthMm, depthMm }
   }
 
-  function heightAt(x: number, z: number, sample = profile.sample(x * 1000, z * 1000)) {
-    const y = bankHeight(x, z, sample), join = transitionAt(x, z, sample)
+  function bedHeight(x: number, z: number, sample: FluidSample, join: ReturnType<typeof transitionAt>) {
+    const y = bankHeight(x, z, sample)
     if (!join) return y
     const a = bankHeight(x, z, bedSample(sample, join.a)), b = bankHeight(x, z, bedSample(sample, join.b))
     return lerp(y, lerp(a, b, join.weight), join.influence)
   }
-  return { level, heightAt, transitionAt, bedSample }
+  function heightAt(x: number, z: number, sample = profile.sample(x * 1000, z * 1000)) {
+    return bedHeight(x, z, sample, transitionAt(x, z, sample))
+  }
+  return { level, heightAt, transitionAt, bedSample, bedHeight }
 }
 
 export type FluidHeightSampler = ReturnType<typeof fluidHeightSampler>
@@ -201,20 +210,23 @@ type FluidTessellation = ReturnType<typeof fluidTessellation>
 
 export function addFluidBed(
   group: THREE.Group, profile: FluidProfile, tessellation: FluidTessellation, samples: readonly FluidSample[],
-  heights: FluidHeightSampler, bedHeight: readonly number[], pack: ThreeThemePack, tracker: ResourceTracker,
-): void {
+  heights: FluidHeightSampler, pack: ThreeThemePack, tracker: ResourceTracker,
+): number[] {
   const triple = pack.getSurfaceMaterial(THREE, profile.settings.bedMaterial)
   const material = surfaceMaterial(triple, tracker)
   material.vertexColors = true
   material.side = THREE.DoubleSide
   const [repeatX, repeatZ] = triple.repeatMeters ?? [1, 1]
   const positions: number[] = [], uvs: number[] = [], colors: number[] = []
+  const bedY: number[] = []
   for (let i = 0; i < tessellation.points.length; i++) {
-    const [x, z] = tessellation.points[i], y = bedHeight[i]
+    const [x, z] = tessellation.points[i], sample = samples[i]
+    const join = heights.transitionAt(x, z, sample)
+    const y = heights.bedHeight(x, z, sample, join)
+    bedY.push(y)
     positions.push(x, y, z)
     uvs.push(x / repeatX, z / repeatZ)
-    const sample = samples[i]
-    const base = bankTint(profile, sample, x, y, z), join = heights.transitionAt(x, z, sample)
+    const base = bankTint(profile, sample, x, y, z)
     if (join) {
       const a = bankTint(profile, heights.bedSample(sample, join.a), x, y, z)
       const b = bankTint(profile, heights.bedSample(sample, join.b), x, y, z)
@@ -242,6 +254,7 @@ export function addFluidBed(
     bankGeometry.setIndex(bank)
     addMesh(group, 'sloped-riverbank', bankGeometry, material).castShadow = false
   }
+  return bedY
 }
 
 function segmentStations(segment: FluidBoundarySegment, tessellation: FluidTessellation, ground?: FluidGroundGrid): PlanRing {

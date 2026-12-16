@@ -30,6 +30,7 @@ describe('per-view CPU fluid samples', () => {
     doc.props.push({ id: 'rock', category: 'boulder', name: 'Rock', floorId: 'ground', layer: 'object', visibility: 'public',
       positionMm: { x: 2500, y: 2200 }, elevationMm: -680, sizeMm: { width: 840, depth: 900, height: 760 }, rotationDeg: 12 })
     const [changed, same] = render()
+    expect(changed.geometry).toBe(a.geometry)
     expect(changed.samples).not.toBe(a.samples)
     expect(changed.samples.some(p => p.obstacle01 > 0.97)).toBe(true)
     expect(same.samples).toBe(b.samples)
@@ -39,6 +40,35 @@ describe('per-view CPU fluid samples', () => {
     const updated = render()
     expect(updated[0].samples.some(p => p.bank === 'metal')).toBe(true)
     expect(updated[1].samples).toBe(b.samples)
+    // A bank edit inside the old bounds still changes tessellation.
+    left.polygonMm.splice(1, 0, { x: 2500, y: 1650 })
+    const [cut] = render()
+    expect(cut.geometry).not.toBe(updated[0].geometry)
+    expect(cut.samples).not.toBe(updated[0].samples)
+  })
+
+  it('keeps the river grid but moves the pier wakes exactly like a fresh build', () => {
+    const { doc, left, render } = setup()
+    left.polygonMm[1].x = left.polygonMm[2].x = 9500
+    left.fluid = { liquid: 'water', mode: 'river', bank: 'soil',
+      centerlineMm: [{ x: 1000, y: 2200 }, { x: 9500, y: 2200 }] }
+    const deck = (x: number) => [{ x, y: 0 }, { x, y: 4400 }]
+    doc.paths.push({ id: 'bridge', floorId: 'ground', visibility: 'public', kind: 'bridge', material: 'bridge-timber',
+      widthMm: 1100, elevationMm: 1000, centerlineMm: deck(3300) })
+    const [before] = render()
+    doc.paths[0].centerlineMm = deck(6700)
+    const [after] = render()
+    expect(after.geometry).toBe(before.geometry)
+    const oldWake = before.samples.flatMap((s, i) => s.wake01 > 0.1 ? [i] : [])
+    expect(oldWake.length).toBeGreaterThan(0)
+    expect(oldWake.every(i => !after.samples[i].wake01 && !after.samples[i].obstacle01)).toBe(true)
+    expect(after.samples.some(s => s.wake01 > 0.1)).toBe(true)
+    const view = filterWorldForAudience(doc, 'gm')
+    const profile = createFluidField(view).profile(left)!
+    const rebuilt = new FluidMeshCache().mesh(profile, [[left.polygonMm.map(p => [p.x / 1000, p.y / 1000])]], 'balanced', 1)
+    expect(after.samples).toEqual(rebuilt.samples)
+    doc.paths[0].centerlineMm = deck(3300)
+    expect(render()[0].samples).toEqual(before.samples)
   })
 
   it('invalidates on quality, audience and floor content changes and skips joined or masked water', () => {

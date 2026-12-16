@@ -1,8 +1,9 @@
 import * as THREE from 'three'
 import { pointInResolvedMask } from '@sceneweave/core'
 import type { NaturalSurfaceV2, WorldViewV2 } from '@sceneweave/core'
-import type { NaturalField, NaturalSample, TerrainBoundsM } from '@sceneweave/terrain'
+import { grassWave, type NaturalField, type NaturalSample, type TerrainBoundsM } from '@sceneweave/terrain'
 import { GrassFootprints, grassFootprintShader } from './grass-footprints.js'
+import { environmentSampler } from './environment-atlas.js'
 import { terrainNoise, terrainRandom } from './natural-textures.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -14,12 +15,15 @@ const grassQuality = {
 } as const
 
 const grassAttributes = /* glsl */ `
+${environmentSampler}
 attribute vec4 grassAnchor;
 attribute vec4 grassTraits;
 attribute vec3 grassGroundTint;
 uniform float grassTime, grassHeight, grassGust;
-uniform vec2 grassWind;
+uniform vec2 grassWind, grassWave;
 uniform vec2 grassRange;
+uniform vec4 breezeRegion;
+uniform sampler2D shelterMap;
 varying vec3 vGrassColor;
 varying vec3 vGrassGround;
 `
@@ -35,11 +39,12 @@ float height = grassHeight * grassTraits.x * mix(0.54, 1.20, variety);
 vec2 leafOffset = growth * mix(0.017, 0.089, variety) * (0.55 + 0.48 * grassTraits.x);
 vec2 root = grassAnchor.xz + leafOffset;
 float time = grassTime;
-vec2 wavePoint = mod(grassAnchor.xz, 4096.0);
-float phase = dot(wavePoint, vec2(1.32, 0.68)) - time * 2.1;
+vec2 wavePoint = mod(grassAnchor.xz + ${grassWave.periodM / 2}.0, ${grassWave.periodM}.0) - ${grassWave.periodM / 2}.0;
+float phase = dot(wavePoint, grassWave) - time * ${grassWave.speed};
 float broad = 0.46 + 0.54 * sin(phase * 0.44 + sin(phase * 0.18) * 1.1);
 float wave = sin(phase + blade * 0.29) * (0.32 + grassGust * 0.53 * broad);
 vec2 wind = grassWind * (0.25 + wave + broad * 0.36 * grassGust);
+wind *= 1.0 - paintedEnvironment(shelterMap, breezeRegion, grassAnchor.xz).g;
 vec3 pressure = vec3(0.0);
 #ifdef SCENEWEAVE_GRASS_BEND
   pressure = grassPressure(grassAnchor.xz, time);
@@ -101,6 +106,11 @@ export class NaturalGrassRendering {
   private readonly bladeMesh: ReturnType<typeof bladeGeometry>
   private readonly footprints?: GrassFootprints
   private readonly time = { value: 0 }
+  private readonly shelter = { value: null as THREE.DataTexture | null }
+  private readonly region = new THREE.Vector4()
+  private readonly breeze = new THREE.Vector2()
+  private readonly baseWind = new THREE.Vector2()
+  private readonly wave = new THREE.Vector2(1.32, 0.68)
   private readonly chunks = new Map<string, GrassChunk>()
   private readonly emptyChunks = new Set<string>()
   private readonly outsideView = new Set<string>()
@@ -133,9 +143,11 @@ export class NaturalGrassRendering {
     this.material = tracker.trackMaterial(new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, roughness: 0.85 }))
     this.material.name = 'Natural grass blades'
     const angle = THREE.MathUtils.degToRad(grass.windAngleDeg)
+    this.baseWind.set(Math.cos(angle), Math.sin(angle)).multiplyScalar(grass.windStrength)
     const uniforms = {
+      shelterMap: this.shelter, breezeRegion: { value: this.region },
       grassTime: this.time, grassHeight: { value: grass.heightMm / 1000 }, grassGust: { value: grass.gust },
-      grassWind: { value: new THREE.Vector2(Math.cos(angle), Math.sin(angle)).multiplyScalar(grass.windStrength) },
+      grassWind: { value: this.breeze.copy(this.baseWind) }, grassWave: { value: this.wave },
       grassRange: { value: new THREE.Vector2(this.budget.near, this.budget.far) },
       grassRootColor: { value: new THREE.Color(grass.rootColor) }, grassTipColor: { value: new THREE.Color(grass.tipColor) },
       grassSheen: { value: grass.sheen },
@@ -233,8 +245,17 @@ export class NaturalGrassRendering {
     return { mesh, count }
   }
 
-  update(camera: THREE.PerspectiveCamera, elapsedSec: number): void {
+  update(camera: THREE.PerspectiveCamera, elapsedSec: number, wind?: THREE.Vector2, atlas?: import('./environment-atlas.js').EnvironmentAtlas): void {
+    this.shelter.value = atlas?.texture ?? null
+    if (atlas) this.region.copy(atlas.region)
     this.time.value = elapsedSec
+    if (wind) {
+      this.breeze.copy(wind).multiplyScalar(this.settings.grass.windStrength)
+      this.wave.copy(wind).setLength(grassWave.frequency)
+    } else {
+      this.breeze.copy(this.baseWind)
+      this.wave.copy(this.baseWind).setLength(grassWave.frequency)
+    }
     this.footprints?.upload()
     const framingChanged = this.aspect !== camera.aspect || this.fov !== camera.fov ||
       this.cameraPosition.distanceToSquared(camera.position) >= 0.0025 || this.cameraRotation.angleTo(camera.quaternion) >= 0.008

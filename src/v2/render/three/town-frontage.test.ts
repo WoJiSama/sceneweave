@@ -59,6 +59,24 @@ function roofBounds(roof: THREE.Group): THREE.Box3 {
 }
 
 describe('contiguous town frontages', () => {
+  it('keeps the roof and front wall of an exterior-only house in the interior view', () => {
+    const { world, roomIds, mount, dispose } = terraceFixture()
+    try {
+      const [exterior, interior] = roomIds
+      const architecture = mount({ ...world,
+        rooms: world.rooms.map(room => room.id === exterior ? { ...room, purpose: 'district-exterior' } : room),
+        walls: world.walls.map(w => !w.roomIds.includes(exterior) ? w : { ...w,
+          openings: w.openings.map(o => o.kind === 'door' ? { ...o, locked: true } : o) }),
+      })
+      const front = world.walls.find(w => w.roomIds.includes(exterior) && w.openings.some(o => o.kind === 'door'))!
+      const wall = architecture.group.children.find(node => node.userData.wallId === front.id)!
+      architecture.applyRoofMode('cutaway', new THREE.Vector3(3, 8, 0))
+      expect(roofFor(architecture.group, exterior).visible).toBe(true)
+      expect(roofFor(architecture.group, interior).visible).toBe(false)
+      expect(wall.scale.y).toBe(1)
+    } finally { dispose() }
+  })
+
   it('keeps actual ground openings and clips each roof to the shared plan seam', () => {
     const { world, roomIds, mount, dispose } = terraceFixture()
     try {

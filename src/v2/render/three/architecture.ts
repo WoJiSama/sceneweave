@@ -751,11 +751,13 @@ function addWallFoundation(parent: THREE.Group, wall: WallV2, cuts: WallCuts, ou
   const length = Math.hypot(b[0] - a[0], b[1] - a[1])
   const steps = Math.max(1, Math.min(2048, Math.ceil(length / sampleStep)))
   let lowest = base
+  const heights = new Float64Array(steps + 1).fill(base)
   // The wall centerline is already flat. Sample the exposed face and the ground beyond the room's blend band.
   const offsets = wall.roomIds.length ? [0, half, half + 0.5] : [-half, 0, half]
   for (let i = 0; i <= steps; i++) {
     const x = THREE.MathUtils.lerp(a[0], b[0], i / steps), z = THREE.MathUtils.lerp(a[1], b[1], i / steps)
-    for (const offset of offsets) lowest = Math.min(lowest, terrain.getGroundHeightAt(x + outward.x * offset, z + outward.y * offset))
+    for (const offset of offsets) heights[i] = Math.min(heights[i], terrain.getGroundHeightAt(x + outward.x * offset, z + outward.y * offset))
+    lowest = Math.min(lowest, heights[i])
   }
   const dx = (b[0] - a[0]) / length, dz = (b[1] - a[1]) / length
   const corners: PlanRing = [a, b, b, a].map(([x, z], i) => {
@@ -767,7 +769,19 @@ function addWallFoundation(parent: THREE.Group, wall: WallV2, cuts: WallCuts, ou
   if (lowest >= base - 0.001) return
   if (ringArea(corners) < 0) corners.reverse()
   // Keep the footing anchored when cutaway mode shortens the wall above it.
-  const skirt = addMesh(parent, 'wall-foundation-skirt', tracker.trackGeometry(ringStrip(corners, corners, lowest - 0.04, base, repeat)), stone)
+  const rim: PlanRing = []
+  for (let i = 0; i < corners.length; i++) {
+    const from = corners[i], to = corners[(i + 1) % corners.length]
+    const count = i % 2 ? 1 : steps
+    for (let j = 0; j < count; j++) rim.push([THREE.MathUtils.lerp(from[0], to[0], j / count), THREE.MathUtils.lerp(from[1], to[1], j / count)])
+  }
+  // Follow the local low point of each span instead of extending the entire
+  // foundation to the deepest valley. Include both neighbours at a joint.
+  const bottom = (x: number, z: number) => {
+    const i = THREE.MathUtils.clamp(Math.round(((x - a[0]) * dx + (z - a[1]) * dz) / length * steps), 0, steps)
+    return Math.min(heights[Math.max(0, i - 1)], heights[i], heights[Math.min(steps, i + 1)], terrain.getGroundHeightAt(x, z)) - 0.04
+  }
+  const skirt = addMesh(parent, 'wall-foundation-skirt', tracker.trackGeometry(ringStrip(rim, rim, bottom, base, repeat)), stone)
   skirt.userData.wallId = wall.id
 }
 
@@ -1012,6 +1026,7 @@ function buildRoof(
   group.userData.roofGroup = true
   group.userData.buildingId = building.id
   const rooms = onlyRooms ?? view.rooms.filter(room => building.roomIds.includes(room.id) || room.buildingId === building.id)
+  group.userData.exteriorOnly = rooms.every(room => room.purpose === 'district-exterior')
   const rings = rooms.map(room => footprintRing(room.polygonMm)).filter(ring => ring.length >= 3)
   const { roof } = building
   if (roof.style === 'none' || !rings.length) return group
@@ -1130,7 +1145,8 @@ function buildTownRoof(
   const { plan, outline, polygon, frame, profile } = shape
   const group = new THREE.Group()
   group.name = 'roof'
-  group.userData = { roofGroup: true, buildingId: building.id, roomId: plan.room.id, frontage: true }
+  group.userData = { roofGroup: true, buildingId: building.id, roomId: plan.room.id, frontage: true,
+    exteriorOnly: plan.room.purpose === 'district-exterior' }
   addTownStoreys(group, plan, palette, adjoiningRoof)
   const { roof } = plan.frontage
   if (roof.style === 'none') return group
@@ -1279,6 +1295,7 @@ export function buildArchitecture(
   const foundation = masonry && surfaceMaterial(masonry, tracker)
   const sampleStep = Math.min(0.25, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000)
   const facades = prepareWallFacades(view.buildings, pack, tracker)
+  const exteriorIds = new Set(view.rooms.filter(r => r.purpose === 'district-exterior').map(r => r.id))
   const town = planTownRooms(view)
   const townRoofs = new Map([...town].map(([id, plan]) => [id, townRoofShape(plan)]))
   const adjoiningRoof: NeighbourRoofHeight = (id, a, b, normal) => townAdjoiningRoofHeight(townRoofs.get(id), a, b, normal)
@@ -1292,6 +1309,7 @@ export function buildArchitecture(
     const surface = plan && paletteForTown(wall.style, plan.frontage.roofTone, plan.frontage.roof.material)
     const built = buildWall(wall, view, cuts, paletteFor(wall.style), glass, marker, facade || undefined, surface)
     if (!built) return []
+    built.group.userData.exteriorOnly = wall.roomIds.some(id => exteriorIds.has(id))
     group.add(built.group)
     if (terrainProvider && built.normal && foundation) {
       addWallFoundation(group, wall, cuts, built.normal, terrainProvider, sampleStep, foundation, masonry?.repeatMeters, tracker)
@@ -1321,8 +1339,9 @@ export function buildArchitecture(
     group,
     roofShelter: createRoofShelter(decks),
     applyRoofMode(mode, cameraPosition, blend = 1) {
-      for (const roof of roofs) roof.visible = mode === 'exterior'
+      for (const roof of roofs) roof.visible = mode === 'exterior' || roof.userData.exteriorOnly === true
       for (const wall of walls) {
+        if (wall.group.userData.exteriorOnly) continue
         let scale = mode === 'floor' ? 0.65 : 1
         if (mode === 'cutaway' && wall.normal) {
           const dx = cameraPosition.x - wall.center.x

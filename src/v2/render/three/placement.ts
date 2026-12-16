@@ -12,6 +12,8 @@ export interface PropPlacementOptions3D {
   /** Heading on horizontal surfaces and an offset from the outward heading on a wall. */
   rotationDeg?: number
   ignorePropId?: Id
+  /** Steep ground remains editable even where it cannot support a prop. */
+  sculpt?: boolean
 }
 
 export interface PropPlacement3D {
@@ -108,7 +110,7 @@ export function pickPropPlacement3D(raycaster: THREE.Raycaster, root: THREE.Obje
       }
       continue
     }
-    if (groundSurfaces.has(object.name) && normal.y >= 0.35) {
+    if (groundSurfaces.has(object.name) && normal.y >= (options.sculpt ? 0 : 0.35)) {
       if (mode !== 'ground' && mode !== 'auto') return null
       const targetId = object.userData.roomId ?? object.userData.terrainId ?? object.userData.pathId
       return placementAt(view, point, 'ground', terrain, targetId, heading)
