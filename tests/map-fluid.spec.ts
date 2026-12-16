@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
+import { openBlueprint } from './home-actions'
 
 type MetrePoint = readonly [number, number]
 
@@ -12,7 +13,7 @@ function waters(doc: WorldDocumentV2) {
 }
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
-  await button(page, '蓝图').click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const data = JSON.parse(await dialog.getByLabel('格式化工程蓝图').innerText())
@@ -108,6 +109,7 @@ test('a river uses the drawn guide, width handles and same-side bank strokes in 
   await expect(button(page, '2F')).toHaveAttribute('aria-pressed', 'true')
   const moved = await blueprint(page)
   expect(waters(moved)[1]).toMatchObject({ id: copied[1].id, floorId: moved.floors[1].id, fluid: copied[1].fluid! })
+  await page.locator('summary').filter({ hasText: /^地形转换$/ }).click()
   await page.getByRole('combobox', { name: '所选地面材质', exact: true }).selectOption('ground-rock')
   await page.getByRole('combobox', { name: '液体接触材质', exact: true }).selectOption('sand')
   const solid = (await blueprint(page)).terrainAreas.find(area => area.id === copied[1].id)!
@@ -174,13 +176,14 @@ test('a pool keeps its outline when a guide is added and a locked or private poo
   expect(await blueprint(page)).toEqual(beforeSlider)
 
   await page.getByLabel('水域可见性').selectOption('gm')
-  await button(page, '图层').click()
+  const tabs = page.getByRole('navigation', { name: '编辑类别' })
+  await tabs.getByRole('button', { name: '图层', exact: true }).click()
   await page.getByLabel('图层名称').fill('冷媒层')
   await button(page, '新建图层').click()
   await page.getByLabel('所属图层', { exact: true }).selectOption({ label: '冷媒层' })
   const layer = page.getByRole('list', { name: '用户图层' }).getByRole('listitem').filter({ hasText: '冷媒层' })
   await layer.getByRole('button', { name: '锁定', exact: true }).click()
-  await button(page, '地形').click()
+  await tabs.getByRole('button', { name: '属性', exact: true }).click()
   await expect(liquid).toBeDisabled()
   await expect(button(page, '局部岸线')).toBeDisabled()
   await page.getByText('预览与诊断', { exact: true }).click()
@@ -228,7 +231,7 @@ test('river tool taps fall back to a pool and a 3D canal draws from two corners'
   expect(waters(canal)[1].polygonMm).toHaveLength(4)
   const selected = page.getByRole('region', { name: '所选水域' })
   await expect(selected).toBeVisible()
-  await button(page, '选择/移动').click()
+  await page.keyboard.press('Escape')
   await page.mouse.click(box.x + box.width * 0.49, box.y + box.height * 0.36)
   await expect(selected).toHaveCount(0)
   await page.mouse.click(box.x + box.width * 0.46, box.y + box.height * 0.54)

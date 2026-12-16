@@ -1,5 +1,10 @@
 import type { Page } from '@playwright/test'
 
+export async function openBlueprint(page: Page) {
+  await page.getByRole('button', { name: '更多工具', exact: true }).click()
+  await page.getByRole('menuitem', { name: '蓝图 JSON' }).click()
+}
+
 export async function createBlankMap(page: Page, theme: 'indoor' | 'outdoor' | 'cyberpunk' = 'indoor') {
   await page.getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建地图' })

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { openBlueprint } from './home-actions'
 import { createBlankWorld, WorldStore, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { planWoodland } from '../src/v2/generators/woodland-planner.js'
 import { exportProjectArchiveV2 } from '../src/v2/storage/project-archive.js'
@@ -8,7 +9,7 @@ function button(page: Page, name: string) {
 }
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
-  await button(page, '蓝图').click()
+  await openBlueprint(page)
   const dialog = page.getByRole('dialog', { name: '工程蓝图' })
   await dialog.getByRole('tab', { name: /查看.*当前蓝图/ }).click()
   const data = JSON.parse(await dialog.getByLabel('格式化工程蓝图').innerText())
@@ -203,7 +204,7 @@ test('riverside district creates a complete map, persists edits and opens in the
   await button(page, '参数生成地图').click()
   const generator = page.getByRole('dialog', { name: '参数生成地图' })
   await button(page, '河畔街区').click()
-  await expect(generator.getByRole('checkbox', { name: '生成带遮罩的秘密藏室' })).toBeDisabled()
+  await expect(generator.getByRole('checkbox', { name: '生成秘密藏室' })).toBeDisabled()
   await generator.getByRole('spinbutton', { name: '种子' }).fill('718')
   await expect(generator.getByRole('status')).toContainText('组连排')
   await expect(generator.getByRole('status')).toContainText('座天台')
@@ -216,6 +217,8 @@ test('riverside district creates a complete map, persists edits and opens in the
   expect(original.walls.some(w => w.roomIds.length === 2)).toBe(true)
   expect(original.paths.filter(path => path.kind === 'bridge')).toHaveLength(1)
   expect(original.props.filter(prop => prop.modelSeed !== undefined).length).toBeGreaterThanOrEqual(4)
+  await button(page, '工具：房间').click()
+  await page.getByText('本户外观', { exact: true }).first().click()
   await page.getByLabel('墙脚风化', { exact: true }).selectOption('1')
   const weathered = await blueprint(page)
   expect(weathered.buildings[0].facade?.weathering).toBe(1)
