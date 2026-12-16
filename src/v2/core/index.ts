@@ -1,8 +1,11 @@
 export * from './world.js'
+export * from './visuals.js'
 export * from './validate.js'
 export { sameJsonValue } from './safe-json.js'
 export * from './audience.js'
 export * from './commands.js'
+export * from './district.js'
+export { insertBuildingStamp } from './building-stamp.js'
 export { detachAssemblyMap, getAssemblyFloors, getAssemblyFocus, getAssemblySourceAnchor, planAssemblyDuplicate,
   planAssemblyImport, planAssemblyMove, planAssemblyUpdate, retainFloorAssemblies,
   type AssemblyImportV2, type AssemblyPlacementV2, type AssemblyReferenceV2 } from './assembly.js'
@@ -18,6 +21,7 @@ export {
   strokeFluidFootprintMm, strokeFootprintMm, type FluidStrokeFootprintMm, type ScatterPlacementMm, type StrokeFootprintMm,
 } from './drawing.js'
 export * from './fluid.js'
+export { bridgeRailIds } from './bridge-rails.js'
 export * from './natural-surface.js'
 export * from './pack.js'
 export * from './registry.js'

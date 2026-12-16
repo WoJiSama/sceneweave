@@ -435,7 +435,7 @@ export function detachAssemblyMap(doc: WorldDocumentV2, id: Id, mapId: Id, name?
   const standaloneLayers = layers.filter(layer => layer.id !== group.editLayerId).map(layer => layer.assemblyId === id ? { ...layer, assemblyId: undefined } : layer)
   const detachLayer = <T extends { layerId?: Id }>(entity: T): T => entity.layerId === group.editLayerId ? { ...entity, layerId: undefined } : entity
   return {
-    ...doc, ...content, id: mapId, name: assemblyName(name ?? group.name), floors, extensions: undefined, extras: undefined, regions: undefined,
+    ...doc, ...content, id: mapId, name: assemblyName(name ?? group.name), floors, extensions: undefined, extras: undefined, regions: undefined, districts: undefined,
     assemblies: [...groups.values()].filter(item => item.id !== id).map(item => item.parentId === id ? { ...item, parentId: undefined } : item),
     layers: standaloneLayers,
     rooms: content.rooms.map(detachLayer), walls: content.walls.map(detachLayer), terrainAreas: content.terrainAreas.map(detachLayer),

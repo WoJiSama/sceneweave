@@ -4,7 +4,9 @@ import {
 } from './assembly.js'
 import type { AssemblySceneryMode } from './assembly-scenery.js'
 import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
+import { bridgeRailIds } from './bridge-rails.js'
 import { insertBuildingStamp, type BuildingStamp } from './building-stamp.js'
+import { refreshDistricts, trackDistrictEdits, translateDistrict, type DistrictEdit, type DistrictPlanner } from './district.js'
 import { cleanPointsMm, roundPointMm, translatePointMm } from './drawing.js'
 import { isSafeExtensionId, resolveExtensionRegistry, type ExtensionOptions, type ExtensionRegistry } from './extensions.js'
 import { expandedBoundsMm, previewFloorExpansion, type FloorExpansionMm } from './floor-bounds.js'
@@ -13,15 +15,17 @@ import { getMapTokenAssetIds } from './map-token.js'
 import type { NaturalSurfaceV2 } from './natural-surface.js'
 import { cloneSafeJson, freezeSnapshot, sameJsonValue } from './safe-json.js'
 import { getTacticalGrid } from './tactical-grid.js'
+import { patchVisualModule, type VisualModule, type Visuals3D } from './visuals.js'
 import {
   addRoomWithSharedWalls, clampOpeningOnWall, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM, DEFAULT_WALL_STYLE,
   DEFAULT_WALL_THICKNESS_MM, removeRoomFromTopology, removeRoomReference, reshapeRoomWithSharedWalls, resizeWallWithOpenings, worldEntityIds,
 } from './topology.js'
 import type { AddRoomInput } from './topology.js'
 import {
-  assertSafeJsonKeys, environmentSchema, fluidSettingsSchema, mapTokenAppearanceSchema, naturalSurfaceSchema, parseWorldBlueprint, propSchema, roofSchema, tacticalGridSchema,
+  assertSafeJsonKeys, environmentPaintSchema, environmentSchema, fluidSettingsSchema, mapTokenAppearanceSchema, naturalSurfaceSchema, parseWorldBlueprint, propSchema, roofSchema, tacticalGridSchema,
   terrainHeightfieldSchema, tokenFootprintSchema,
 } from './validate.js'
+import { withFloorHeightfield } from './world.js'
 import type {
   AssemblyV2, BoundsMm, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, FloorUnderlayV2, FluidSettingsV2, FrontageV2, Id, LightV2, NoteV2, OpeningV2, PathV2, PointMm, PrivacyMaskV2, PropV2,
   MapTokenAppearanceV2, RoomV2, RoofSpecV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TokenFootprintV2, UserLayerV2,
@@ -204,6 +208,7 @@ type OpeningInput = Pick<OpeningV2, 'kind' | 'centerOffsetMm'>
 type NewEntity<T> = Omit<T, 'id'> & { id?: Id }
 type WorldListener = (doc: WorldDocumentV2) => void
 type WorldStoreOptions = ExtensionOptions & {
+  readonly districtPlanner?: DistrictPlanner
   /** Grow floor bounds atomically with drawing edits in the studio. */
   readonly expandFloorBounds?: boolean
 }
@@ -224,7 +229,8 @@ function standaloneWall(id: Id, floor: FloorV2, startMm: PointMm, endMm: PointMm
 }
 
 function roomExistsOnFloor(doc: WorldDocumentV2, roomId: unknown, floorId: Id): boolean {
-  return roomId === undefined || doc.rooms.some(room => room.id === roomId && room.floorId === floorId)
+  return roomId === undefined || doc.rooms.some(room =>
+    room.id === roomId && room.floorId === floorId && room.purpose !== 'district-exterior')
 }
 
 type MovableEntity = PropV2 | LightV2 | NoteV2
@@ -250,6 +256,7 @@ function translateEntity<T extends MovableEntity>(doc: WorldDocumentV2, entity: 
 }
 
 export class WorldStore {
+  private districtPlanner?: DistrictPlanner
   private readonly history: UndoStack<WorldDocumentV2>
   private readonly listeners = new Set<WorldListener>()
   private readonly reservedIds: Set<Id>
@@ -257,6 +264,7 @@ export class WorldStore {
   private readonly expandFloorBounds: boolean
 
   constructor(doc: WorldDocumentV2, options?: WorldStoreOptions) {
+    this.districtPlanner = options?.districtPlanner
     this.extensionRegistry = resolveExtensionRegistry(options)
     this.expandFloorBounds = options?.expandFloorBounds === true
     const initial = freezeSnapshot(parseWorldBlueprint(doc, this.extensionRegistry))
@@ -277,6 +285,10 @@ export class WorldStore {
   }
 
   private commit(next: WorldDocumentV2): boolean {
+    const exteriors = new Set(next.rooms.filter(r => r.purpose === 'district-exterior').map(r => r.id))
+    if (exteriors.size && (next.props.some(p => p.roomId && exteriors.has(p.roomId)) ||
+      next.lights.some(p => p.roomId && exteriors.has(p.roomId)))) return false
+    next = trackDistrictEdits(this.getSnapshot(), next)
     if (!this.history.push(freezeSnapshot(next))) return false
     for (const id of worldIdsWithLayers(next)) this.reservedIds.add(id)
     return this.notify()
@@ -289,7 +301,9 @@ export class WorldStore {
     try {
       assertSafeJsonKeys(input)
       next = apply(before)
-      if (!next || next.doc === before || (protectLayers && !preservesLockedEntities(before, next.doc))) return null
+      if (!next || next.doc === before) return null
+      next.doc = refreshDistricts(before, next.doc, this.reservedIds, this.districtPlanner)
+      if (protectLayers && !preservesLockedEntities(before, next.doc)) return null
       if (before.extensions !== undefined && next.doc.extensions === before.extensions) {
         // An unrelated edit keeps the previously accepted payloads, including data from a hot-disabled plugin.
         validated = parseWorldBlueprint({ ...next.doc, extensions: undefined }, this.extensionRegistry)
@@ -378,6 +392,71 @@ export class WorldStore {
 
   setName(name: string): boolean {
     return this.change(name, doc => ({ ...doc, name }))
+  }
+
+  bindDistrictPlanner(planner: DistrictPlanner) {
+    const previous = this.districtPlanner
+    this.districtPlanner = planner
+    return () => { if (this.districtPlanner === planner) this.districtPlanner = previous }
+  }
+
+  previewDistrict(edit: DistrictEdit): WorldDocumentV2 {
+    if (!this.districtPlanner) throw new Error('地区规划器尚未就绪。')
+    assertSafeJsonKeys(edit)
+    const before = this.getSnapshot()
+    const next = this.districtPlanner(before, edit, this.reservedIds)
+    if (!preservesLockedEntities(before, next)) throw new Error('地区内有已锁定的图层。')
+    return next
+  }
+
+  updateDistrict(edit: DistrictEdit, expected = this.getSnapshot()): boolean {
+    return this.change(edit, doc => doc === expected ? this.previewDistrict(edit) : null)
+  }
+
+  freezeDistrict(areaId: Id): boolean {
+    return this.change(areaId, doc => {
+      const area = doc.terrainAreas.find(a => a.id === areaId)
+      if (!area || isLayerLocked(doc, area.layerId) || !doc.districts?.some(d => d.areaId === areaId)) return null
+      return { ...doc, districts: doc.districts.filter(d => d.areaId !== areaId) }
+    })
+  }
+
+  /** Keep the original walls, opening IDs and the neighbouring homes. */
+  openDistrictInterior(roomId: Id, tavern = false): boolean {
+    return this.change(roomId, doc => {
+      const index = doc.rooms.findIndex(r => r.id === roomId)
+      const room = doc.rooms[index]
+      if (!room || room.purpose !== 'district-exterior' || isLayerLocked(doc, room.layerId)) return null
+      const doors = doc.walls.filter(w => w.roomIds.length === 1 && w.roomIds[0] === roomId)
+        .flatMap(w => w.openings.filter(o => o.kind === 'door' && !o.secret))
+      const entrance = doors[0]
+      if (!entrance) return null
+      const walls = doc.walls.map(w => w.id !== entrance.wallId ? w : { ...w,
+        openings: w.openings.map(o => o.id !== entrance.id ? o : { ...o, locked: false, state: 'open' as const }) })
+      const rooms = doc.rooms.with(index, { ...room, name: tavern ? '河畔酒馆' : room.name, purpose: tavern ? 'tavern' : 'home' })
+      if (!tavern) return { ...doc, rooms, walls }
+      // District lots face their first edge. Leave an aisle to the door and keep the furniture against the rear wall.
+      const [a, b, , d] = room.polygonMm
+      if (room.polygonMm.length !== 4 || !d || doc.props.some(p => p.floorId === room.floorId &&
+        (p.roomId === roomId || pointInPolygonMm(p.positionMm, room.polygonMm)))) return null
+      const width = Math.hypot(b.x - a.x, b.y - a.y), depth = Math.hypot(d.x - a.x, d.y - a.y)
+      if (width < 3200 || depth < 3800) return null
+      const allocate = createWorldIdAllocator(doc, this.reservedIds)
+      const rotationDeg = Math.round(Math.atan2(b.y - a.y, b.x - a.x) * 180000 / Math.PI) / 1000
+      const props = [...doc.props]
+      const furniture = (category: PropV2['category'], name: string, x: number, y: number, w: number, h: number, height: number) => {
+        const positionMm = roundPointMm({ x: a.x + (b.x - a.x) * x / width + (d.x - a.x) * y / depth,
+          y: a.y + (b.y - a.y) * x / width + (d.y - a.y) * y / depth })
+        if (!pointInPolygonMm(positionMm, room.polygonMm)) throw new Error('家具超出房间。')
+        props.push({ id: allocate('prop'), category, name, roomId, positionMm, floorId: room.floorId, layerId: room.layerId,
+          elevationMm: room.elevationMm, rotationDeg, visibility: room.visibility, layer: 'object', sizeMm: { width: w, depth: h, height } })
+      }
+      furniture('counter-kitchen', '酒馆吧台', width / 2, depth - 650, 1650, 600, 940)
+      furniture('stool', '吧凳', width / 2 - 500, depth - 1390, 380, 380, 460)
+      furniture('stool', '吧凳', width / 2 + 500, depth - 1390, 380, 380, 460)
+      furniture('barrel', '麦酒桶', 540, depth - 1800, 550, 550, 850)
+      return { ...doc, rooms, walls, props }
+    })
   }
 
   setPackId(packId: string): boolean {
@@ -480,7 +559,14 @@ export class WorldStore {
     assertSafeJsonKeys(patch)
     const environment = environmentSchema.parse({ ...doc.environment, ...patch })
     if (environment.stageMode === undefined) delete environment.stageMode
+    if (environment.visuals3D === undefined) delete environment.visuals3D
     return !sameJsonValue(environment, doc.environment) && this.commit({ ...doc, environment })
+  }
+
+  setVisualModule<K extends VisualModule>(key: K, patch: Visuals3D[K] | null): boolean {
+    assertSafeJsonKeys(patch)
+    const current = this.getSnapshot().environment.visuals3D
+    return this.setEnvironment({ visuals3D: patchVisualModule(current, key, patch) })
   }
 
   setGrid(grid: TacticalGridV2): boolean {
@@ -589,19 +675,29 @@ export class WorldStore {
     const doc = this.getSnapshot()
     const index = doc.floors.findIndex(floor => floor.id === floorId)
     if (index < 0 || doc.floors[index].heightfield === heightfield) return false
-    const floor = { ...doc.floors[index] }
-    if (heightfield === undefined) delete floor.heightfield
-    else {
+    const floor = doc.floors[index]
+    if (heightfield !== undefined) {
       try {
         assertSafeJsonKeys(heightfield)
-        const next = terrainHeightfieldSchema.parse(heightfield)
-        if (floor.heightfield && sameJsonValue(floor.heightfield, next)) return false
-        floor.heightfield = next
+        heightfield = terrainHeightfieldSchema.parse(heightfield)
+        if (floor.heightfield && sameJsonValue(floor.heightfield, heightfield)) return false
       } catch {
         return false
       }
     }
-    return this.commit({ ...doc, floors: doc.floors.with(index, floor) })
+    return this.commit({ ...doc, floors: doc.floors.with(index, withFloorHeightfield(floor, heightfield)) })
+  }
+
+  setEnvironmentPaint(floorId: Id, strokes: FloorV2['environmentPaint']): boolean {
+    return this.change(strokes ?? [], doc => {
+      const index = doc.floors.findIndex(floor => floor.id === floorId)
+      const parsed = environmentPaintSchema.safeParse(strokes ?? [])
+      if (index < 0 || !parsed.success || sameJsonValue(doc.floors[index].environmentPaint ?? [], parsed.data)) return null
+      const floor = { ...doc.floors[index] }
+      if (parsed.data.length) floor.environmentPaint = parsed.data
+      else delete floor.environmentPaint
+      return { ...doc, floors: doc.floors.with(index, floor) }
+    })
   }
 
   setFloorNature(floorId: Id, nature: NaturalSurfaceV2 | undefined): boolean {
@@ -727,7 +823,17 @@ export class WorldStore {
   }
 
   deleteRoom(roomId: Id): boolean {
-    return this.change(roomId, doc => removeRoomFromTopology(doc, roomId))
+    return this.change(roomId, doc => {
+      const district = doc.districts?.find(d => d.members.some(m => m.kind === 'room' && m.entityId === roomId))
+      const house = district?.members.find(m => m.entityId === roomId)
+      if (house?.slot.startsWith('street:')) {
+        // Retire only untouched additions. Hand-furnished interiors follow normal room deletion.
+        const yard = district?.members.find(m => m.slot === house.slot.replace(':house:', ':yard:'))
+        if (yard?.entityId && !yard.pinned) doc = { ...doc, terrainAreas: doc.terrainAreas.filter(a => a.id !== yard.entityId) }
+        if (!house.pinned) doc = { ...doc, props: doc.props.filter(p => p.roomId !== roomId) }
+      }
+      return removeRoomFromTopology(doc, roomId)
+    })
   }
 
   addWall(input: WallDimensions & { floorId: Id; startMm: PointMm; endMm: PointMm; layerId?: Id }): Id | null {
@@ -799,13 +905,14 @@ export class WorldStore {
       if (index < 0) return null
       const wall = doc.walls[index]
       const door = input.kind === 'door'
+      const exterior = door && doc.rooms.some(r => wall.roomIds.includes(r.id) && r.purpose === 'district-exterior')
       const placement = clampOpeningOnWall(wall, input.centerOffsetMm, input.widthMm ?? (door ? 900 : 1000))
       if (!placement) return null
       const id = createWorldIdAllocator(doc, this.reservedIds)('opening')
       const opening: OpeningV2 = {
         ...placement, id, wallId, kind: input.kind, sillMm: input.sillMm ?? (door ? 0 : 900),
-        heightMm: input.heightMm ?? (door ? 2000 : 1000), state: input.state ?? 'closed',
-        locked: input.locked ?? false, secret: input.secret ?? false, revealed: false,
+        heightMm: input.heightMm ?? (door ? 2000 : 1000), state: exterior ? 'closed' : input.state ?? 'closed',
+        locked: exterior || (input.locked ?? false), secret: input.secret ?? false, revealed: false,
       }
       return { doc: { ...doc, walls: doc.walls.with(index, { ...wall, openings: [...wall.openings, opening] }) }, result: id }
     })
@@ -821,6 +928,8 @@ export class WorldStore {
       const before = wall.openings[index]
       const fields = pickPatch(patch, ['widthMm', 'sillMm', 'heightMm', 'state', 'locked', 'secret', 'revealed', 'centerOffsetMm'])
       let opening = { ...before, ...fields }
+      if (opening.kind === 'door' && (!opening.locked || opening.state === 'open') &&
+        doc.rooms.some(r => wall.roomIds.includes(r.id) && r.purpose === 'district-exterior')) return null
       if (opening.centerOffsetMm !== before.centerOffsetMm || opening.widthMm !== before.widthMm) {
         const placement = clampOpeningOnWall(wall, opening.centerOffsetMm, opening.widthMm, openingId)
         if (!placement) return null
@@ -938,7 +1047,23 @@ export class WorldStore {
       const move = (point: PointMm) => translatePointMm(point, offset)
       const moved = 'centerlineMm' in shape ? { ...shape, centerlineMm: shape.centerlineMm.map(move) }
         : 'kind' in shape ? translateTerrainArea(shape, offset) : { ...shape, polygonMm: shape.polygonMm.map(move) }
-      const next = { ...doc, [key]: shapes.with(index, moved) }
+      const district = key === 'terrainAreas' && doc.districts?.find(d => d.areaId === id)
+      const shifted = { ...doc, [key]: shapes.with(index, moved) }
+      if ('centerlineMm' in moved && moved.kind === 'bridge') {
+        const ids = bridgeRailIds(doc.paths, doc.props, id)
+        if (ids.size) {
+          const points = [...moved.centerlineMm]
+          if (doc.props.some(p => ids.has(p.id) && isLayerLocked(doc, p.layerId))) return null
+          shifted.props = doc.props.map(p => {
+            if (!ids.has(p.id)) return p
+            const positionMm = move(p.positionMm)
+            points.push(positionMm)
+            return { ...p, positionMm }
+          })
+          return this.encloseFloorPoints(shifted, moved.floorId, points)
+        }
+      }
+      const next = district ? translateDistrict(shifted, district, offset) : shifted
       return key === 'privacyMasks' ? next
         : this.encloseFloorPoints(next, moved.floorId, 'centerlineMm' in moved ? moved.centerlineMm : moved.polygonMm)
     })
@@ -946,6 +1071,30 @@ export class WorldStore {
 
   addTerrainArea(input: NewEntity<TerrainAreaV2>): Id | null {
     return this.addOnFloor('terrainAreas', 'terrain', input, area => area.polygonMm)
+  }
+
+  /** A shoreline can split into multiple water polygons around islands. Undo them together. */
+  addWaterAreas(areas: readonly Omit<TerrainAreaV2, 'id'>[]): boolean {
+    return this.change(areas, doc => {
+      if (!areas.length || areas.some(a => a.kind !== 'water' || !canAssignLayer(doc, a.layerId)
+        || !doc.floors.some(f => f.id === a.floorId))) return null
+      const allocate = createWorldIdAllocator(doc, this.reservedIds)
+      const additions = areas.map(area => ({ ...area, id: allocate('terrain') }))
+      return { ...doc, terrainAreas: [...doc.terrainAreas, ...additions] }
+    })
+  }
+
+  excavateWaterBed(id: Id, surfaceElevationMm: number, depthMm: number, heightfield?: TerrainHeightfieldV2): boolean {
+    return this.change({ id, surfaceElevationMm, depthMm, heightfield }, doc => {
+      const index = doc.terrainAreas.findIndex(area => area.id === id && area.kind === 'water')
+      const area = doc.terrainAreas[index]
+      if (!area || area.visibility !== 'public' || isLayerLocked(doc, area.layerId) || isLayerHidden(doc.layers, area.layerId)) return null
+      const fluid: FluidSettingsV2 = area.fluid ?? { liquid: 'water', mode: 'still', bank: 'auto' }
+      const elevationMm = Math.min(area.elevationMm, surfaceElevationMm - depthMm)
+      const next = { ...area, elevationMm, fluid: { ...fluid, surfaceElevationMm, depthMm } }
+      const floors = heightfield !== undefined ? doc.floors.map(f => f.id === area.floorId ? withFloorHeightfield(f, heightfield) : f) : doc.floors
+      return { ...doc, floors, terrainAreas: doc.terrainAreas.with(index, next) }
+    })
   }
 
   updateTerrainArea(id: Id, patch: Partial<Omit<TerrainAreaV2, 'id' | 'floorId'>>): boolean {
@@ -1010,6 +1159,18 @@ export class WorldStore {
 
   addPath(input: NewEntity<PathV2>): Id | null {
     return this.addOnFloor('paths', 'path', input, path => path.centerlineMm)
+  }
+
+  addGradedRoad(input: NewEntity<PathV2>, heightfield: TerrainHeightfieldV2): Id | null {
+    return this.edit({ input, heightfield }, doc => {
+      if (!heightfield || input.kind !== 'road' || input.visibility !== 'public' || !canAssignLayer(doc, input.layerId)
+        || isLayerHidden(doc.layers, input.layerId) || !doc.floors.some(f => f.id === input.floorId)) return null
+      const id = this.entityId(doc, 'path', input.id)
+      if (!id) return null
+      const floors = doc.floors.map(f => f.id === input.floorId ? withFloorHeightfield(f, heightfield) : f)
+      const next = { ...doc, floors, paths: [...doc.paths, { ...input, id }] }
+      return { doc: this.encloseFloorPoints(next, input.floorId, input.centerlineMm), result: id }
+    })
   }
 
   updatePath(id: Id, patch: Partial<Omit<PathV2, 'id' | 'floorId'>>): boolean {
@@ -1112,7 +1273,7 @@ export class WorldStore {
   addPropsBatch(inputs: readonly NewEntity<PropV2>[], options?: { requireAll?: boolean }): Id[] {
     return this.edit(inputs, doc => {
       const floors = new Map(doc.floors.map(floor => [floor.id, floor]))
-      const rooms = new Map(doc.rooms.map(room => [room.id, room.floorId]))
+      const rooms = new Map(doc.rooms.filter(r => r.purpose !== 'district-exterior').map(room => [room.id, room.floorId]))
       const reserved = new Set(this.reservedIds)
       const accepted: { prop: PropV2; requestedId?: Id }[] = []
       for (const input of inputs) {

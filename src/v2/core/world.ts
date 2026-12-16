@@ -1,4 +1,5 @@
 import type { NaturalSurfaceV2 } from './natural-surface.js'
+import type { Visuals3D } from './visuals.js'
 
 /**
  * Sceneweave v2 L1 Core World Model — Pure, Renderer-Agnostic, Theme-Agnostic.
@@ -136,6 +137,7 @@ export interface EnvironmentV2 {
   sunElevationDeg: number
   /** Omitted in older blueprints, which use the plinth stage. */
   stageMode?: StageMode3D
+  visuals3D?: Visuals3D
 }
 
 export interface FloorUnderlayV2 {
@@ -158,6 +160,20 @@ export interface TerrainHeightfieldV2 {
   rleMm: number[]
 }
 
+export function hasNonZeroHeightfield(hf: TerrainHeightfieldV2 | undefined): boolean {
+  return hf?.rleMm.some((value, i) => i % 2 === 1 && value !== 0) ?? false
+}
+
+export interface EnvironmentStrokeV2 {
+  channel: 'fog' | 'shelter' | 'light'
+  erase: boolean
+  radiusMm: number
+  strength: number
+  softness: number
+  pointsMm: PointMm[]
+  visibility: Visibility
+}
+
 export interface FloorV2 {
   id: Id
   name: string
@@ -166,7 +182,21 @@ export interface FloorV2 {
   boundsMm: BoundsMm
   underlay?: FloorUnderlayV2
   heightfield?: TerrainHeightfieldV2
+  /** Keep the original convention for water without an explicit surface elevation. */
+  implicitWaterLevel?: 'inset' | 'bed'
   nature?: NaturalSurfaceV2
+  environmentPaint?: EnvironmentStrokeV2[]
+}
+
+/** Old flat maps inset water below the floor, while sculpted maps used the bed elevation.
+ * Retain that convention across terrain edits without touching private or locked water entities. */
+export function withFloorHeightfield(floor: FloorV2, heightfield: TerrainHeightfieldV2 | undefined): FloorV2 {
+  const convention = floor.implicitWaterLevel ?? (hasNonZeroHeightfield(floor.heightfield) ? 'bed' : 'inset')
+  const next = { ...floor, heightfield }
+  if (heightfield === undefined) delete next.heightfield
+  if (hasNonZeroHeightfield(heightfield) === (convention === 'bed')) delete next.implicitWaterLevel
+  else next.implicitWaterLevel = convention
+  return next
 }
 
 export interface RoofSpecV2 {
@@ -582,6 +612,67 @@ export interface MapRegionV2 {
   boundsMm: BoundsMm
 }
 
+/** Local X follows the road. Positive Y points to its right. */
+export type StreetPatternPropV2 = Omit<PropV2, 'id' | 'floorId' | 'layerId' | 'visibility' | 'roomId' | 'token' | 'extras'>
+
+export interface StreetPatternHouseV2 {
+  name: string
+  purpose: string
+  rule: 'repeat' | 'unique'
+  vary: boolean
+  yardDepthMm: number
+  positionMm: PointMm
+  /** Outline, chimney and furniture relative to positionMm. */
+  polygonMm: PointMm[]
+  floorMaterial: MaterialCategory
+  floorTextureAssetId?: Id
+  wallStyle: WallStyleKind
+  wallHeightMm: number
+  wallThicknessMm: number
+  roof: RoofSpecV2
+  facade?: BuildingV2['facade']
+  frontage?: Omit<FrontageV2, 'roof' | 'wallStyle'>
+  openings: (Pick<OpeningV2, 'kind' | 'centerOffsetMm' | 'widthMm' | 'sillMm' | 'heightMm' | 'state' | 'locked'> &
+    { edgeIndex: number })[]
+  furniture: StreetPatternPropV2[]
+}
+
+export interface StreetPatternV2 {
+  id: Id
+  name: string
+  lengthMm: number
+  roadWidthMm: number
+  roadMaterial: MaterialCategory
+  lampSpacingMm: number
+  houses: StreetPatternHouseV2[]
+  scenery: { rule: 'repeat' | 'unique' | 'scatter'; prop: StreetPatternPropV2 }[]
+}
+
+/** Authored on an existing ground polygon. Binding keys are local to that ground, never to a building row. */
+export interface DistrictV2 {
+  areaId: Id
+  floorId: Id
+  anchorMm: PointMm
+  kind: 'meadow' | 'forest' | 'village'
+  seed: number
+  density: number
+  roadId?: Id
+  roadAnchorMm?: PointMm
+  pattern?: StreetPatternV2
+  side: 'both' | 'left' | 'right'
+  members: DistrictMemberV2[]
+}
+
+export interface DistrictMemberV2 {
+  slot: string
+  kind: 'prop' | 'room' | 'yard'
+  /** Missing for a deliberately cleared slot. An automatic retreat leaves no binding. */
+  entityId?: Id
+  /** Do not allocate the retired object's ID to a different lot when reopening a smaller map. */
+  clearedId?: Id
+  pinned?: boolean
+}
+
 export interface WorldDocumentV2 {
   format: 'sceneweave-world'
   schemaVersion: 2
@@ -595,6 +686,7 @@ export interface WorldDocumentV2 {
   layers?: UserLayerV2[]
   assemblies?: AssemblyV2[]
   regions?: MapRegionV2[]
+  districts?: DistrictV2[]
   buildings: BuildingV2[]
   rooms: RoomV2[]
   walls: WallV2[]

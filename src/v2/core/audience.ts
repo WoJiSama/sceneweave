@@ -111,6 +111,11 @@ export function filterWorldForAudience(
     const { originMm, rleMm } = floor.heightfield
     visibleFloor.heightfield = { ...floor.heightfield, originMm: { ...originMm }, rleMm: rleMm.slice() }
   }
+  if (floor.environmentPaint) {
+    const paint = floor.environmentPaint.filter(s => !player || s.visibility === 'public')
+    if (paint.length) visibleFloor.environmentPaint = paint.map(s => ({ ...s, pointsMm: s.pointsMm.map(p => ({ ...p })) }))
+    else delete visibleFloor.environmentPaint
+  }
   if (floor.nature) {
     const { grass, strokes } = floor.nature
     visibleFloor.nature = { ...floor.nature, grass: { ...grass },

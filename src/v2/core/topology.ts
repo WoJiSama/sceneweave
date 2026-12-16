@@ -153,6 +153,9 @@ export function worldEntityIds(doc: WorldDocumentV2): Set<Id> {
     }
   }
   for (const region of doc.regions ?? []) ids.add(region.id)
+  for (const district of doc.districts ?? []) {
+    for (const member of district.members) if (member.clearedId) ids.add(member.clearedId)
+  }
   return ids
 }
 
