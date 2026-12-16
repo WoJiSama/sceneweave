@@ -12,7 +12,7 @@ export function generateInterior(scene: ScenePlan) {
   const wingDepth = rng.int(10, 13) * 500
   const hallDepth = rng.int(11, 14) * 500
   const vaultDepth = 3500
-  const north = 1400 + (scene.secret ? vaultDepth : 0)
+  const north = 1400 + (scene.reserveVaultSpace ? vaultDepth : 0)
   const hallY = north + wingDepth
   const span = widths.reduce((sum, width) => sum + width, 0)
   const ground = interior?.ground ?? (theme.industrial ? 'ground-gravel' : 'ground-loam')
@@ -53,11 +53,14 @@ export function generateInterior(scene: ScenePlan) {
     }
     x += width
   }
-  if (scene.secret) scene.vault(west, north - vaultDepth, widths[0], vaultDepth)
+  const vaultLightColor = scene.reserveVaultSpace ? rng.pick(theme.colors) : undefined
+  if (scene.secret) scene.vault(west, north - vaultDepth, widths[0], vaultDepth, vaultLightColor)
   scene.sharedDoors()
   const publicIds = new Set(scene.doc.rooms.filter(room => room.visibility === 'public').map(room => room.id))
   for (const wall of scene.doc.walls) {
     if (wall.roomIds.length !== 1 || !publicIds.has(wall.roomIds[0])) continue
+    if (scene.reserveVaultSpace && wall.startMm.y === north && wall.endMm.y === north
+      && Math.min(wall.startMm.x, wall.endMm.x) === west) continue
     const entrance = wall.roomIds[0] === hall.id && wall.startMm.x === west && wall.endMm.x === west
     scene.opening(wall, entrance ? 'door' : 'window')
   }

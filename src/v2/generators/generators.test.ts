@@ -445,6 +445,31 @@ it.each(['interior', 'dungeon'] as const)('honors secret-room switches for %s at
   }
 })
 
+it.each(['interior', 'dungeon'] as const)('reuses the public board when a %s vault is concealed', archetype => {
+  const options = { archetype, seed: 224459, size: 'medium', secretRoomDisplay: 'conceal' } as const
+  const concealed = generateProceduralWorld({ ...options, includeSecretRoom: true })
+  const omitted = generateProceduralWorld({ ...options, includeSecretRoom: false })
+  const fog = generateProceduralWorld({ ...options, includeSecretRoom: true, secretRoomDisplay: 'fog' })
+  const vault = concealed.rooms.find(room => room.visibility === 'gm')!
+  expect(vault).toBeDefined()
+  expect(concealed.privacyMasks).toEqual([])
+  const player = verifyPlayerView(concealed)
+  expect(player.terrainAreas.some(area => area.kind === 'ground'
+    && vault.polygonMm.every(point => pointInPolygonMm(point, area.polygonMm)))).toBe(true)
+  const publicOnly = verifyPlayerView(omitted)
+  expect(player).toMatchObject({
+    boundsMm: publicOnly.boundsMm, terrainAreas: publicOnly.terrainAreas, rooms: publicOnly.rooms, props: publicOnly.props,
+    lights: publicOnly.lights, notes: publicOnly.notes, buildings: publicOnly.buildings,
+  })
+  for (const wall of player.walls) {
+    expect(publicOnly.walls).toContainEqual(expect.objectContaining({ startMm: wall.startMm, endMm: wall.endMm,
+      openings: wall.openings.map(({ centerOffsetMm, widthMm, kind }) => expect.objectContaining({ centerOffsetMm, widthMm, kind })) }))
+  }
+  expect(player.walls).toHaveLength(publicOnly.walls.length)
+  expect(filterWorldForAudience(fog, 'player').privacyMasks).toHaveLength(1)
+  verifyPrivacy(fog)
+})
+
 it.each(newThemes)('uses the $packId room, vault, roof and lighting profile', profile => {
   const options = { packId: profile.packId, size: 'large', seed: 716, includeSecretRoom: true } as const
   const interior = generateProceduralWorld({ ...options, archetype: 'interior' })

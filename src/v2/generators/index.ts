@@ -13,6 +13,7 @@ import { generateStreet } from './street-generator.js'
 import { wildernessTerrainProfile } from './wilderness-terrain.js'
 
 export { planStreet, type StreetLot, type StreetOptions } from './street-planner.js'
+export { planDistrict, districtBounds, resizeDistrict } from './district.js'
 export { HOUSE_CATALOG_SIZE, buildCatalogHouse, canPlaceCatalogHouse, type HouseCatalogPlacement } from './house-catalog.js'
 export { MAX_WOODLAND_TREES, planWoodland, type WoodlandOptions } from './woodland-planner.js'
 export { MAX_FILL_PROPS, planPropFill, type FillItem, type FillOptions, type FillSource } from './prop-fill.js'
@@ -20,6 +21,7 @@ export { supportsWildernessTerrain, wildernessTerrainProfile, withWildernessTerr
 
 export type GeneratorArchetype = 'interior' | 'dungeon' | 'wilderness' | 'street'
 export type GeneratorSize = 'small' | 'medium' | 'large'
+export type GeneratorSecretRoomDisplay = 'conceal' | 'fog'
 export interface GeneratorOptions {
   archetype: GeneratorArchetype
   packId?: string
@@ -27,6 +29,7 @@ export interface GeneratorOptions {
   seed?: number
   name?: string
   includeSecretRoom?: boolean
+  secretRoomDisplay?: GeneratorSecretRoomDisplay
   timeOfDay?: TimeOfDay
   weather?: WeatherKind
   artStyle2D?: ArtStyle2D
@@ -207,6 +210,8 @@ class ScenePlan {
   readonly theme: GeneratorProfile
   readonly size
   readonly secret
+  readonly reserveVaultSpace
+  readonly secretRoomDisplay
   readonly floorId
   doc: WorldDocumentV2
 
@@ -218,6 +223,9 @@ class ScenePlan {
     this.seed = seed >>> 0
     this.size = options.size ?? 'medium'
     this.secret = options.includeSecretRoom ?? preset.defaultSecretRoom
+    // A preview with an explicit display mode keeps the public layout when the vault is toggled.
+    this.reserveVaultSpace = this.secret || options.secretRoomDisplay !== undefined
+    this.secretRoomDisplay = options.secretRoomDisplay ?? 'fog'
     const packId = options.packId ?? 'fantasy-medieval'
     this.theme = Object.hasOwn(profiles, packId) ? profiles[packId as GeneratorPackId] : profiles['fantasy-medieval']
     const outdoor = options.archetype === 'wilderness' || options.archetype === 'street'
@@ -300,15 +308,17 @@ class ScenePlan {
     return light
   }
 
-  vault(x: number, y: number, width: number, depth: number) {
+  vault(x: number, y: number, width: number, depth: number, lightColor?: string) {
     const vault = this.theme.vault
     const room = this.room(x, y, width, depth, vault.name, 'vault',
       this.doc.buildings[0].wallStyle, vault.floor ?? 'stone-floor', true)
     const cache = this.prop(vault.cacheCategory ?? 'crate', x + 1000, y + 1000, room, vault.cacheName)
-    this.illuminate(this.prop('lantern', x + width - 650, y + 650, room))
+    this.illuminate(this.prop('lantern', x + width - 650, y + 650, room), lightColor)
     this.doc.notes.push({ id: 'vault-clue', floorId: this.floorId, positionMm: cache.positionMm, visibility: 'gm',
       kind: 'clue', title: vault.clueTitle, text: vault.text })
-    this.doc.privacyMasks.push({ id: 'vault-mask', floorId: this.floorId, polygonMm: room.polygonMm, preservePublicRooms: true })
+    if (this.secretRoomDisplay === 'fog') {
+      this.doc.privacyMasks.push({ id: 'vault-mask', floorId: this.floorId, polygonMm: room.polygonMm, preservePublicRooms: true })
+    }
   }
 }
 

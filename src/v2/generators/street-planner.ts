@@ -21,6 +21,8 @@ export interface StreetOptions {
   variants?: Readonly<Record<string, number>>
   /** Reuse preview lots on the same road when changing the street seed. */
   pinned?: readonly StreetLot[]
+  /** Persistent districts keep a constant pitch instead of redistributing lots over the full length. */
+  district?: { originMm: number; minStation: number; maxStation: number }
 }
 
 export interface StreetLot extends BuildingStamp {
@@ -71,7 +73,7 @@ const profiles = new Map<string, StreetProfile>([
 const FRONT_WIDTHS_MM = [3300, 3900, 4500, 5100, 5700]
 const WALL_HEIGHTS_MM = [2600, 3020, 3440, 3860]
 const DEPTHS_MM = [3900, 4500, 5200, 6000]
-const TARGET_SPACING_MM = 7200
+export const TARGET_SPACING_MM = 7200
 const LOT_GAP_MM = 360
 const MAX_STATIONS = 32
 const MAX_SETBACK_MM = 30_000
@@ -165,8 +167,10 @@ export function planStreet(doc: WorldDocumentV2, pathId: string, options: Street
   const profile = profiles.get(doc.packId) ?? fantasy
   if (options.layout === 'terraced') return planTerracedStreet(road, deck, floor.boundsMm, obstacles, profile, doc.packId, options)
 
-  const count = Math.max(1, Math.min(MAX_STATIONS, Math.round(deck.lengthMm / TARGET_SPACING_MM)))
-  const spacing = deck.lengthMm / count
+  const fixed = options.district
+  const count = fixed ? Math.min(256, fixed.maxStation - fixed.minStation + 1)
+    : Math.max(1, Math.min(MAX_STATIONS, Math.round(deck.lengthMm / TARGET_SPACING_MM)))
+  const spacing = fixed ? TARGET_SPACING_MM : deck.lengthMm / count
   const widths = FRONT_WIDTHS_MM.filter(width => width + 2 * HOUSE_MARGIN_MM + LOT_GAP_MM <= spacing)
   if (!widths.length) return []
   const compactWidths = widths.filter(width => width <= 4500)
@@ -204,16 +208,19 @@ export function planStreet(doc: WorldDocumentV2, pathId: string, options: Street
     }
   }
 
-  for (let station = 0; station < count; station++) {
+  for (let index = 0; index < count; index++) {
+    const station = index + (fixed?.minStation ?? 0)
+    const distance = (station + 0.5) * spacing + (fixed?.originMm ?? 0)
+    if (fixed && (distance < 3000 || distance > deck.lengthMm - 3000)) continue
     for (const side of sides) {
-      const site = findSite((station + 0.5) * spacing, side)
+      const site = findSite(distance, side)
       if (!site) continue
       const key = `${pathId}:${side}:${station}`
       const sameSide = prior.get(side) ?? []
       const across = prior.get(side === 'left' ? 'right' : 'left') ?? []
       const choices = SHAPE_GROUPS.filter(group => group !== sameSide.at(-1)?.shapeGroup
         && !across.some(neighbor => station - neighbor.station <= 1 && group === neighbor.shapeGroup))
-      const shapeGroup = createSeededRng(stableHash(key)).pick(choices)
+      const shapeGroup = fixed ? stableHash(key) % SHAPE_GROUPS.length : createSeededRng(stableHash(key)).pick(choices)
       const reserved = { ...site, key, station, shapeGroup }
       prior.set(side, [...sameSide.slice(-1), reserved])
       sites.push(reserved)

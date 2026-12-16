@@ -1,4 +1,5 @@
 export * from './asset-library.js'
+export * from './district-library.js'
 export { verifyEmbeddedGlb } from './archive-io.js'
 export * from './project-archive.js'
 export * from './map-archive.js'

@@ -12,7 +12,7 @@ export function generateDungeon(scene: ScenePlan) {
   const widths = Array.from({ length: bayCount }, () => rng.int(10, 13) * 500)
   const depths = Array.from({ length: publicCount }, () => rng.int(10, 13) * 500)
   const vaultDepth = 3500
-  const galleryY = 1500 + Math.max(...depths) + (scene.secret ? vaultDepth : 0)
+  const galleryY = 1500 + Math.max(...depths) + (scene.reserveVaultSpace ? vaultDepth : 0)
   const galleryDepth = rng.int(5, 7) * 500
   const foyerEnd = west + 3500
   const firstBay = foyerEnd + 1000

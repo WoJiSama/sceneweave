@@ -1,6 +1,7 @@
 import { strToU8, zipSync, type Zippable } from 'fflate'
 import { z } from 'zod'
-import { assertSafeJsonKeys, getMapTokenAssetIds, parseWorldBlueprint, retainFloorAssemblies, sha256Bytes, type WorldDocumentV2 } from '@sceneweave/core'
+import { assertSafeJsonKeys, getMapTokenAssetIds, parseWorldBlueprint, retainFloorAssemblies, sha256Bytes,
+  streetPatternAssets, type WorldDocumentV2 } from '@sceneweave/core'
 import { assertArchiveSize, assetExtensions, dataUrlFromBytes, readBinary, unpackArchive, verifyBinaryBytes } from './archive-io.js'
 import {
   parseMapContainerV2, parseMapLinkV2, resolveMapLocation, type MapContainerV2, type MapDirectoryImportV2,
@@ -59,6 +60,7 @@ function scopedWorld(world: WorldDocumentV2, floorId?: string) {
   const doc = floorId === undefined ? { ...world } : retainFloorAssemblies({
     ...world, floors: world.floors.filter(floor => floor.id === floorId),
     ...(world.regions && { regions: world.regions.filter(onFloor) }),
+    ...(world.districts && { districts: world.districts.filter(onFloor) }),
     buildings: world.buildings.filter(onFloor), rooms: world.rooms.filter(onFloor), walls: world.walls.filter(onFloor),
     terrainAreas: world.terrainAreas.filter(onFloor), paths: world.paths.filter(onFloor), props: world.props.filter(onFloor),
     lights: world.lights.filter(onFloor), privacyMasks: world.privacyMasks.filter(onFloor), notes: world.notes.filter(onFloor),
@@ -83,6 +85,7 @@ function scopedWorld(world: WorldDocumentV2, floorId?: string) {
     if (prop.token) getMapTokenAssetIds(prop.token).forEach(use)
   }
   gather(doc.extensions)
+  for (const district of doc.districts ?? []) if (district.pattern) streetPatternAssets(district.pattern).forEach(use)
   gather(doc.extras)
   doc.assets = Object.fromEntries([...ids].map(id => {
     const asset = Object.hasOwn(world.assets, id) && world.assets[id]
