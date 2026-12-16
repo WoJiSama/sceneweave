@@ -2001,6 +2001,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }, [show3D, runtime, activeThreePack, isGM, fluidPreview])
 
   useLayoutEffect(() => {
+    if (show3D && runtime) runtime.engine.setPaused(Boolean(modal))
     const sync = show3D && runtime && activeThreePack && !threeError ? () => runtime.engine.getEnvironmentTime() : undefined
     editor.current?.setEnvironmentPlayback(animateMap && !modal, isGM && fluidPreview.paused, sync)
   }, [show2D, show3D, runtime, activeThreePack, threeError, animateMap, modal, isGM, fluidPreview.paused, extensionHost])

@@ -601,6 +601,9 @@ export class SceneweaveThreeEngine {
   private motes?: SunMotes
   private readonly fluidMeshes = new FluidMeshCache()
   private lastFrame?: number
+  private yieldFrames = 0
+  private deferUntil = 0
+  private paused = false
   private frameId = 0
   private disposed = false
 
@@ -1625,10 +1628,37 @@ export class SceneweaveThreeEngine {
     if (replacedProps.length) tracker.disposeDetached(replacedProps.splice(0), scene)
   }
 
+  setPaused(paused: boolean): void {
+    if (this.disposed || this.paused === paused) return
+    this.paused = paused
+    if (paused) {
+      this.browser.cancelAnimationFrame(this.frameId)
+      this.frameId = 0
+    } else {
+      this.lastFrame = undefined
+      this.yieldFrames = 0
+      this.deferUntil = 0
+      this.frameId = this.browser.requestAnimationFrame(this.animate)
+    }
+  }
+
   private readonly animate = (now: number): void => {
-    if (this.disposed) return
+    if (this.disposed || this.paused) return
     this.frameId = this.browser.requestAnimationFrame(this.animate)
-    const dt = this.lastFrame === undefined ? 1 / 60 : Math.min(0.1, (now - this.lastFrame) / 1000)
+    if (this.yieldFrames > 0 || now < this.deferUntil) {
+      if (this.yieldFrames > 0) this.yieldFrames--
+      this.lastFrame = now
+      return
+    }
+    const gap = this.lastFrame === undefined ? 0 : now - this.lastFrame
+    if (gap >= 200) {
+      // Yield between very slow GPU frames so input, DOM layout and compositor commits are not starved.
+      this.yieldFrames = 3
+      this.deferUntil = now + Math.min(400, Math.max(120, Math.round(gap * 0.35)))
+      this.lastFrame = now
+      return
+    }
+    const dt = this.lastFrame === undefined ? 1 / 60 : Math.min(0.1, gap / 1000)
     this.lastFrame = now
     this.elapsed += dt
     if (!this.fluidPreview.paused) this.fluidElapsed += dt
