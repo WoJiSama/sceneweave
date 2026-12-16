@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  buildFluidFootprintMm, createBlankWorld, filterWorldForAudience, strokeFluidFootprintMm, type Audience, type FluidSettingsV2,
+  buildFluidFootprintMm, createBlankWorld, filterWorldForAudience, parseWorldBlueprint, strokeFluidFootprintMm, WorldStore, type Audience, type FluidSettingsV2,
   type PathV2, type PropV2, type TerrainAreaV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import {
@@ -44,6 +44,38 @@ function byBoundary(profile: FluidProfile) {
 }
 
 describe('shared fluid geometry', () => {
+  it.each(['sculpt', 'grade', 'excavate', 'clear'])('preserves implicit water levels across %s, save and undo without editing locked water', action => {
+    const pool = { ...area('pool'), layerId: 'locked', elevationMm: -320, fluid: undefined }
+    const pond = { ...area('other', rectangle(2000, 7000, 4000, 9000)), fluid: undefined }
+    const fixed = { ...area('explicit', rectangle(6000, 7000, 9000, 9000)), fluid: {
+      liquid: 'water' as const, mode: 'still' as const, bank: 'auto' as const, surfaceElevationMm: -80,
+    } }
+    const doc = world(pool, pond, fixed)
+    doc.layers = [{ id: 'locked', name: 'Locked', locked: true, visible: true, order: 0 }]
+    const smallHill = { originMm: p(0, 0), cellSizeMm: 1000, cols: 13, rows: 11, rleMm: [1, 450, 142, 0] }
+    if (action === 'clear') doc.floors[0].heightfield = smallHill
+    const store = new WorldStore(doc)
+    const before = store.getSnapshot()
+    const expected = action === 'clear' ? -320 : -160
+    expect(region(before, pool.id).surfaceElevationMm).toBe(expected)
+    if (action === 'grade') {
+      expect(store.addGradedRoad({ floorId: 'ground', visibility: 'public', kind: 'road', widthMm: 1000, elevationMm: 0,
+        centerlineMm: [p(0, 0), p(2000, 0)], material: 'path-gravel' }, smallHill)).toBeTruthy()
+    } else if (action === 'excavate') {
+      expect(store.excavateWaterBed(pond.id, -220, 1000, smallHill)).toBe(true)
+    } else expect(store.setFloorHeightfield('ground', action === 'clear' ? undefined : smallHill)).toBe(true)
+    const after = store.getSnapshot()
+    const saved = parseWorldBlueprint(JSON.stringify(after))
+    expect(saved.terrainAreas[1]).toEqual(before.terrainAreas[1])
+    expect(region(saved, pool.id, 'player').surfaceElevationMm).toBe(expected)
+    expect(getFluidSurfaceElevationMm(filterWorldForAudience(saved, 'gm'), pool)).toBe(expected)
+    expect(region(saved, fixed.id).surfaceElevationMm).toBe(-80)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(after)
+  })
+
   it('uses one safe visual level, with explicit and sculpted levels independent of the collision bed', () => {
     const plain = { ...area('pool'), elevationMm: 0, fluid: undefined }
     const doc = world(plain)

@@ -1,8 +1,8 @@
 import {
-  getTacticalGrid, getTokenFootprintMm, measureFluidCenterlineMm, projectFluidCenterlineSegmentMm, propRotationAxes,
+  bridgeRailIds, getTacticalGrid, getTokenFootprintMm, measureFluidCenterlineMm, projectFluidCenterlineMm, projectFluidCenterlineSegmentMm, propRotationAxes,
   type BoundsMm, type FluidCenterlineSegmentMm, type FluidContactBankV2, type MaterialCategory, type PointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { bridgePlankCornersMm, measureFluidBridgeDeckMm, sliceBridgePlankMm, type FluidBridgeGroundSampler } from './fluid-bridge.js'
+import { bridgePlankCornersMm, measureFluidBridgeDeckMm, sliceBridgePlankMm, type FluidBridgeDeck, type FluidBridgeGroundSampler } from './fluid-bridge.js'
 import { advance, difference, fluidRing, mix, padBounds, pointBounds, segmentBounds, smoothstep01, spatialIndex, unit, type FluidRing } from './fluid-geometry.js'
 import { hasNonZeroHeightfield } from './heightfield.js'
 import { createTerrainProvider } from './provider.js'
@@ -96,22 +96,52 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
   const terrain = sculpted || (!options.bridgeGroundHeightMm && view.environment.stageMode === 'landscape') ? createTerrainProvider(view) : undefined
   const sampleGroundMm: FluidBridgeGroundSampler = options.bridgeGroundHeightMm ?? (terrain
     ? point => terrain.getGroundHeightAt(point.x / 1000, point.y / 1000) * 1000 : options.flatGroundHeightMm)
+  // Attached rails rest on the arched deck. Grounding them on the riverbed
+  // creates a row of fictitious obstacles downstream of the real piers.
+  const decks = new Map<string, FluidBridgeDeck>()
+  const railFeet = new Map<string, { center: PointMm; elevation: number }>()
+  const rails = view.props.filter(prop => prop.category === 'bridge-rail')
+  for (const path of view.paths) {
+    if (path.kind !== 'bridge' || !path.centerlineMm.some((point, i, all) =>
+      i > 0 && nearby(padBounds(segmentBounds(all[i - 1], point), path.widthMm / 2)))) continue
+    const deck = measureFluidBridgeDeckMm(path, sampleGroundMm)
+    if (!deck) continue
+    decks.set(path.id, deck)
+    if (!rails.length) continue
+    const attached = bridgeRailIds(view.paths, rails, path.id)
+    for (const rail of rails) {
+      if (!attached.has(rail.id)) continue
+      const projection = projectFluidCenterlineMm(path.centerlineMm, rail.positionMm)
+      if (!projection) continue
+      const scale = rail.scale ?? 1
+      const halfSpan = rail.sizeMm.width * scale / 2
+      const foot = (d: number) => {
+        const distance = Math.max(0, Math.min(deck.lengthMm, d))
+        const offset = (deck.widthAt(distance) - rail.sizeMm.depth * scale) / 2 - 12
+        return deck.pointAt(distance, Math.sign(projection.offsetMm) * offset, 9)
+      }
+      const a = foot(projection.distanceMm - halfSpan), b = foot(projection.distanceMm + halfSpan)
+      railFeet.set(rail.id, { center: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, elevation: Math.min(a.elevationMm, b.elevationMm) })
+    }
+  }
   for (const prop of view.props) {
     const { width, depth } = prop.token ? getTokenFootprintMm(prop.token, grid) : prop.sizeMm
     const scale = prop.scale ?? 1
     const radiusMm = Math.min(2500, Math.hypot(width, depth) * scale / 2)
-    if (!nearby(pointBounds(prop.positionMm, Math.hypot(width, depth) * scale / 2))) continue
+    const rail = railFeet.get(prop.id)
+    const center = rail?.center ?? prop.positionMm
+    if (!nearby(pointBounds(center, Math.hypot(width, depth) * scale / 2))) continue
     const { cos, sin } = propRotationAxes(prop.rotationDeg)
-    const shape = rectangle(prop.positionMm, { x: cos, y: sin }, width * scale, depth * scale)
+    const shape = rectangle(center, { x: cos, y: sin }, width * scale, depth * scale)
     const ground = sculpted && terrain && !prop.roomId ? terrain.getGroundHeightAt(prop.positionMm.x / 1000, prop.positionMm.y / 1000) * 1000 : datumMm
-    const lowMm = prop.elevationMm + ground - datumMm
+    const lowMm = rail?.elevation ?? (prop.elevationMm + ground - datumMm)
     const highMm = lowMm + prop.sizeMm.height * scale
     const rock = prop.volumeKind === 'rock' || prop.category === 'boulder'
     const bank = prop.fluidContact ?? (rock ? 'rock' : undefined)
     // Keep the solid footprint for spatial checks. Only the fluid response uses the rock silhouette.
     const ellipse = rock ? { cos, sin, halfWidthMm: Math.max(0.5, width * scale / 2), halfDepthMm: Math.max(0.5, depth * scale / 2) } : undefined
     add({ shape, lowMm, highMm, bank, rank: 5, protected: false,
-      obstacle: prop.sizeMm.height > 0 && prop.volumeKind !== 'flat' && !prop.token ? { center: prop.positionMm, radiusMm, ellipse } : undefined })
+      obstacle: prop.sizeMm.height > 0 && prop.volumeKind !== 'flat' && !prop.token ? { center, radiusMm, ellipse } : undefined })
   }
 
   function addPathStrip(span: FluidCenterlineSegmentMm, startMm: number, endMm: number, width: number, highMm: number, bank: FluidContactBankV2) {
@@ -122,12 +152,10 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
   }
 
   function addBridge(path: WorldViewV2['paths'][number], bank: FluidContactBankV2) {
-    if (!path.centerlineMm.some((point, i, all) => i > 0 && nearby(padBounds(segmentBounds(all[i - 1], point), path.widthMm / 2)))) return
-    const measured = measureFluidBridgeDeckMm(path, sampleGroundMm)
-    if (!measured) return
-    const deck = measured
+    const deck = decks.get(path.id)
+    if (!deck) return
     const { lengthMm, approachMm } = deck
-    function addApproach(startMm: number, endMm: number) {
+    const addApproach = (startMm: number, endMm: number) => {
       const a = deck.widthAt(startMm) / 2, b = deck.widthAt(endMm) / 2
       const corners = [deck.pointAt(startMm, a), deck.pointAt(startMm, -a), deck.pointAt(endMm, -b), deck.pointAt(endMm, b)]
       const shape = fluidRing(corners)

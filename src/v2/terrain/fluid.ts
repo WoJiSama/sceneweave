@@ -65,6 +65,8 @@ export interface FluidProfile {
   /** Equality permits reusing point samples for one isolated area within the same filtered floor. */
   sampleKey(): string | undefined
   sample(xMm: number, yMm: number): FluidSample
+  /** Land-side lookup for local brush effects without sampling water flow or depth. */
+  nearestBank(point: PointMm, reachMm: number): FluidBoundarySegment | undefined
   sampleBoundary(segment: FluidBoundarySegment, t: number): FluidSample
   canDecorate(xMm: number, yMm: number, radiusMm?: number): boolean
 }
@@ -87,11 +89,12 @@ const MAX_EXACT_CUTS = 4096
 const MAX_EXACT_CUTS_PER_EDGE = 160
 
 export function getFluidSurfaceElevationMm(view: Pick<WorldViewV2, 'floor'>, area: TerrainAreaV2): number {
-  return surfaceElevationMm(area, view.floor.elevationMm, hasNonZeroHeightfield(view.floor.heightfield))
+  return surfaceElevationMm(area, view.floor, hasNonZeroHeightfield(view.floor.heightfield))
 }
 
-function surfaceElevationMm(area: TerrainAreaV2, datumMm: number, sculpted: boolean) {
-  return area.fluid?.surfaceElevationMm ?? (sculpted ? area.elevationMm : Math.min(area.elevationMm + 160, datumMm - 20))
+function surfaceElevationMm(area: TerrainAreaV2, floor: WorldViewV2['floor'], sculpted: boolean) {
+  const useBed = floor.implicitWaterLevel === undefined ? sculpted : floor.implicitWaterLevel === 'bed'
+  return area.fluid?.surfaceElevationMm ?? (useBed ? area.elevationMm : Math.min(area.elevationMm + 160, floor.elevationMm - 20))
 }
 
 interface FluidRegion {
@@ -159,7 +162,7 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
     return !createUnmaskedAreaTest(candidates)(shape.points)
   }
   const regions: FluidRegion[] = terrainAreas.filter(area => area.kind === 'water' && area.polygonMm.length >= 3)
-    .map(area => ({ area, ring: fluidRing(area.polygonMm), elevationMm: surfaceElevationMm(area, view.floor.elevationMm, sculpted),
+    .map(area => ({ area, ring: fluidRing(area.polygonMm), elevationMm: surfaceElevationMm(area, view.floor, sculpted),
       settings: resolveFluidSettings(area), rank: 0 }))
     .filter(region => region.ring.lengthMm > 0 && !isFullyMasked(region.ring))
     .sort((a, b) => b.area.priority - a.area.priority || b.elevationMm - a.elevationMm)
@@ -404,6 +407,7 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
 
     const profile: FluidProfile = {
       area, boundsMm: ring.bounds, surfaceElevationMm: elevationMm, settings, hasReliableFlow, boundaries: intervals,
+      nearestBank: (point, reachMm) => nearestLocalBank(point, reachMm)?.segment,
       unmatchedBankOverrides: overrideMatches.flatMap((_, index) => matchedOverrides.has(index) ? [] : [index]),
       sampleKey() {
         // Adjacent bodies can borrow a neighbour's nearest shoreline. Re-evaluate their joint field.

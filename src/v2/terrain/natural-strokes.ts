@@ -1,4 +1,4 @@
-import type { NaturalSurfaceStrokeV2, PointMm } from '@sceneweave/core'
+import type { EnvironmentStrokeV2, NaturalSurfaceStrokeV2, PointMm } from '@sceneweave/core'
 import { mix, padBounds, pointBounds, segmentBounds, smoothstep01, spatialIndex } from './fluid-geometry.js'
 
 function strokeBounds(points: readonly PointMm[]) {
@@ -12,10 +12,10 @@ function strokeBounds(points: readonly PointMm[]) {
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
 }
 
-function prepareStroke(stroke: NaturalSurfaceStrokeV2, order: number, paddingMm: number) {
+export function prepareStroke<T extends NaturalSurfaceStrokeV2 | EnvironmentStrokeV2>(stroke: T, order: number, paddingMm: number) {
   const { pointsMm, radiusMm, strength } = stroke
   const outerMm = radiusMm + paddingMm
-  const innerMm = radiusMm * 0.30 + paddingMm
+  const innerMm = radiusMm * ('softness' in stroke ? 1 - Math.max(0.001, stroke.softness) : 0.30) + paddingMm
   const segments = pointsMm.slice(1).map((end, i) => {
     const start = pointsMm[i]
     const dx = end.x - start.x, dy = end.y - start.y
@@ -46,7 +46,7 @@ function prepareStroke(stroke: NaturalSurfaceStrokeV2, order: number, paddingMm:
 export function createNaturalStrokeField(strokes: readonly NaturalSurfaceStrokeV2[], paddingMm = 0) {
   const prepared = strokes.filter(stroke => stroke.strength > 0).map((stroke, order) => prepareStroke(stroke, order, paddingMm))
   const index = spatialIndex(prepared, item => item.bounds)
-  const hits: ReturnType<typeof prepareStroke>[] = []
+  const hits: typeof prepared = []
   return (point: PointMm, visit: (stroke: NaturalSurfaceStrokeV2, weight: number) => void) => {
     hits.length = 0
     index.search(pointBounds(point), item => { hits.push(item) })

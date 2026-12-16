@@ -517,7 +517,7 @@ describe('buildTerrain', () => {
 
   it('settles the chunk budget after surveying a grassless view on a large floor', () => {
     const view = fixtureView(), tracker = new ResourceTracker(), nature = createNaturalSurface('sand')
-    const field = { sample: vi.fn(() => ({ grass: 0, wear: 0, wetness: 0, road: 0, water: 0, indoor: 0, locked: 0,
+    const field = { sample: vi.fn(() => ({ grass: 0, wear: 0, wetness: 0, road: 0, water: 0, indoor: 0, rainExposure: 1, locked: 0,
       biomes: { meadow: 0, sand: 1, snow: 0, mud: 0, rock: 0 }, color: '#a3956c' })) }
     const camera = new THREE.PerspectiveCamera(171, 1, 0.05, 120)
     camera.position.set(58, 4, 59); camera.lookAt(58, 0, 59.01)

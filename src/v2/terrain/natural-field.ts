@@ -15,6 +15,8 @@ export interface NaturalSample {
   road: number
   water: number
   indoor: number
+  /** Outdoor surface still available for weather after manual wetness and protection. */
+  rainExposure: number
   locked: number
   biomes: BiomeWeights
   /** Composed sRGB ground color in #rrggbb. */
@@ -42,6 +44,7 @@ function biomeWeights(): BiomeWeights {
 }
 
 function overlayBiome(weights: BiomeWeights, biome: NaturalBiomeV2, amount: number) {
+  if (!amount) return
   for (const key of NATURAL_BIOMES) weights[key] *= 1 - amount
   weights[biome] += amount
 }
@@ -96,24 +99,28 @@ export function createNaturalField(view: WorldViewV2): NaturalField {
       groundIndoor = mix(groundIndoor, Number(!area.road && !area.biome), amount)
     }
     const road = Math.max(groundRoad, contacts.road(point))
-    const indoor = Math.max(groundIndoor, contacts.indoor(point))
+    const foundation = contacts.indoor(point)
+    const indoor = Math.max(groundIndoor, foundation)
     const shoulder = smoothstep01(road * (1.2 + fine * 0.75))
     overlayBiome(naturalBiomes, biome === 'sand' ? 'sand' : 'mud', shoulder * 0.53)
     overlayBiome(naturalBiomes, 'rock', exposedRock)
     overlayBiome(naturalBiomes, 'mud', prop.mud)
     overlayBiome(naturalBiomes, 'rock', prop.rock)
     overlayBiome(naturalBiomes, shoreBiome, 0.76 * shore)
+    // Soil and contact shade fade out from walls, including freestanding walls.
+    const footing = foundation * (0.55 + 0.45 * fine) * (1 - shore)
+    overlayBiome(naturalBiomes, 'mud', 0.32 * footing)
     if (season === 'winter') {
       const frost = smoothstep01((coarse + heightMm / 8000 - 0.35) / 0.55)
       overlayBiome(naturalBiomes, 'snow', frost * (0.58 * naturalBiomes.meadow + 0.30 * naturalBiomes.rock) * (1 - shore))
     }
 
-    const naturalWear = Math.max(prop.wear, 0.92 * road, shoulder * 0.64, clamp01(surface.wear + (fine - 0.48) * 0.16))
-    const naturalWet = Math.max(wet, water, clamp01(surface.wetness + (coarse - 0.45) * 0.18 - exposedRock * 0.12))
+    const naturalWear = Math.max(prop.wear, 0.92 * road, shoulder * 0.64, footing * 0.50, clamp01(surface.wear + (fine - 0.48) * 0.16))
+    const naturalWet = Math.max(wet, clamp01(surface.wetness + (coarse - 0.45) * 0.18 - exposedRock * 0.12))
     const weights = out?.biomes ?? biomeWeights()
     Object.assign(weights, naturalBiomes)
-    let wear = naturalWear, wetness = naturalWet, ash = prop.ash, locked = 0, grassOverride = 0, grassTarget = 0
-    paint(point, (stroke, weight) => {
+    let wear = naturalWear, wetness = naturalWet, ash = prop.ash, locked = 0, grassOverride = 0, grassTarget = 0, wetPaint = 0
+    if (surface.strokes.length) paint(point, (stroke, weight) => {
       if (stroke.kind === 'lock' || stroke.kind === 'unlock') {
         locked = applyNaturalLock(locked, stroke, weight)
         return
@@ -126,7 +133,10 @@ export function createNaturalField(view: WorldViewV2): NaturalField {
           ash *= 1 - amount
           break
         case 'wear': wear = mix(wear, stroke.value, amount); break
-        case 'wetness': wetness = mix(wetness, stroke.value, amount); break
+        case 'wetness':
+          wetness = mix(wetness, stroke.value, amount)
+          wetPaint = mix(wetPaint, 1, amount)
+          break
         case 'grass':
           grassOverride = mix(grassOverride, 1, amount)
           grassTarget = mix(grassTarget, stroke.value, amount)
@@ -135,6 +145,7 @@ export function createNaturalField(view: WorldViewV2): NaturalField {
           for (const key of NATURAL_BIOMES) weights[key] = mix(weights[key], naturalBiomes[key], amount)
           wear = mix(wear, naturalWear, amount)
           wetness = mix(wetness, naturalWet, amount)
+          wetPaint *= 1 - amount
           ash = mix(ash, prop.ash, amount)
           grassOverride *= 1 - amount
           grassTarget *= 1 - amount
@@ -147,9 +158,11 @@ export function createNaturalField(view: WorldViewV2): NaturalField {
     const growth = clumpedGrowth * (1 - grassOverride) + grassTarget
     const groundCover = (1 - indoor) * (1 - road) * (1 - water) * (1 - prop.block)
     const grass = clamp01(growth * groundCover * (1 - 0.82 * wear) * (1 - 0.25 * wetness) * (1 - exposedRock * 0.45))
-    const color = groundColor(weights, season, clamp01(0.17 + coarse * 0.46 + fine * 0.34), wear, wetness, ash)
-    if (!out) return { grass, wear, wetness, road, water, indoor, locked, biomes: weights, color }
-    return Object.assign(out, { grass, wear, wetness, road, water, indoor, locked, color })
+    const rainExposure = (1 - wetPaint) * (1 - locked) * (1 - indoor) * (1 - prop.block) * (1 - wetness)
+      * (1 - exposedRock * 0.45) * (0.72 + 0.28 * fine)
+    const color = groundColor(weights, season, clamp01(0.17 + coarse * 0.46 + fine * 0.34 - footing * 0.46 - prop.shade * 0.43), wear, wetness, ash)
+    if (!out) return { grass, wear, wetness, road, water, indoor, rainExposure, locked, biomes: weights, color }
+    return Object.assign(out, { grass, wear, wetness, road, water, indoor, rainExposure, locked, color })
   }
 
   return { sample }

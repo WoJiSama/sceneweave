@@ -7,7 +7,8 @@ import {
 } from '@sceneweave/core'
 import {
   createEmptyHeightfield, createNaturalField, createNaturalRelief, createTerrainProvider, decodeHeightfieldRle, encodeHeightfieldRle,
-  sampleHeightfieldMm, usesNaturalSurfaceColor,
+  createFluidProfile, grassBend, grassPhase, grassWave, groundRain, groundWind, isWindTree, measureFluidBridgeDeckMm, paintFluidBankOverride, sampleHeightfieldMm,
+  treeBend, treeRootShade, usesNaturalSurfaceColor, naturalChanges,
 } from './index.js'
 
 function rect(x: number, y: number, width: number, height: number): PointMm[] {
@@ -37,6 +38,102 @@ const prop = (category: PropV2['category'], positionMm: PointMm, patch?: Partial
 })
 
 describe('natural surface sampling', () => {
+  it('moves a gust along the authored map axis and handles the origin and calm weather', () => {
+    const grass = createNaturalSurface().grass
+    const wind = groundWind(grass, { angle: 90 - grass.windAngleDeg, strength: 125, sway: 0, motes: 0 })
+    expect(wind.x).toBeCloseTo(0)
+    expect(wind.y).toBeCloseTo(1.25)
+    const before = grassPhase(4900, -500, wind)
+    const after = grassPhase(4900, 500, wind)
+    expect(after - before).toBeCloseTo(grassWave.frequency)
+    expect(grassBend(before, grass.gust, 0)).toBeCloseTo(grassBend(after, grass.gust, grassWave.frequency / grassWave.speed))
+    expect(grassPhase(4500, -1900, { x: 0, y: 0 })).toBe(0)
+  })
+
+  it('carries the same gust through trees in either direction, with a short extra delay for tall crowns', () => {
+    const transit = grassWave.frequency / grassWave.speed
+    for (const direction of [-1, 1]) {
+      const wind = { x: direction * 1.2, y: 0 }
+      const first = grassPhase(2500, 7000, wind)
+      const second = grassPhase(2500 + direction * 1000, 7000, wind)
+      for (let t = 0; t < 8; t += 0.25) {
+        const bend = treeBend(first, t, 2000, 0.6)
+        expect(treeBend(second, t + transit, 2000, 0.6)).toBeCloseTo(bend, 8)
+        expect(treeBend(first, t + 0.15, 5000, 0.6)).toBeCloseTo(bend, 8)
+        expect(Math.abs(bend)).toBeLessThan(0.06)
+      }
+    }
+    const pine = prop('pine-tree', { x: 500, y: 600 })
+    expect(isWindTree(pine)).toBe(true)
+    expect(isWindTree({ ...pine, category: 'generic', volumeKind: 'tree' })).toBe(true)
+    expect(isWindTree({ ...pine, volumeKind: 'flat' })).toBe(false)
+    expect(isWindTree({ ...pine, token: { footprint: { mode: 'cells', columns: 1, rows: 1 } } })).toBe(false)
+  })
+
+  it('keeps trunk contacts on a coarse floor under a bounded budget without exposing invisible trees', () => {
+    const doc = createBlankWorld({ widthMm: 650000, heightMm: 650000 })
+    const pine = prop('pine-tree', { x: 30500, y: 70500 }, {
+      layer: 'canopy', sizeMm: { width: 3200, depth: 2800, height: 5350 },
+    })
+    doc.layers = [{ id: 'off', name: 'hidden', order: 0, visible: false, locked: false }]
+    doc.props = [pine, { ...pine, id: 'gm', visibility: 'gm', positionMm: { x: 50500, y: 70500 } },
+      { ...pine, id: 'hidden', layerId: 'off', positionMm: { x: 60500, y: 70500 } },
+      { ...pine, id: 'raised', elevationMm: 500, positionMm: { x: 80500, y: 70500 } }]
+    function sample(audience: 'gm' | 'player') {
+      const { values, width, height } = treeRootShade(filterWorldForAudience(doc, audience))!
+      expect(values.length).toBeLessThanOrEqual(2048 ** 2)
+      return (x: number) => values[Math.floor(70500 * height / 650000) * width + Math.floor(x * width / 650000)]
+    }
+    const gm = sample('gm'), player = sample('player')
+    expect(gm(30500)).toBeGreaterThan(200)
+    expect(gm(50500)).toBeGreaterThan(200)
+    expect(player(30500)).toBe(gm(30500))
+    expect(player(50500)).toBe(0)
+    expect(gm(60500)).toBe(0)
+    expect(gm(80500)).toBe(0)
+    pine.positionMm.x += 3000
+    const moved = sample('player')
+    expect(moved(30500)).toBe(0)
+    expect(moved(33500)).toBeGreaterThan(200)
+  })
+
+  it('limits rain to exposed natural ground and restores automatic wetness when local paint is erased', () => {
+    const store = new WorldStore(fieldWorld())
+    store.addRoom({ floorId: 'ground', polygonMm: rect(4000, 4200, 3100, 3200), visibility: 'public' })
+    const doc = parseWorldBlueprint(serializeWorldBlueprint(store.getSnapshot()))
+    const field = () => createNaturalField(filterWorldForAudience(doc, 'player'))
+    const patch = { pointsMm: [{ x: 10000, y: 5500 }], radiusMm: 800, strength: 1 }
+    const exposed = () => field().sample(10000, 5500)
+    const before = exposed()
+    expect(before.rainExposure * groundRain('rain')).toBeGreaterThan(0.2)
+    expect(groundRain('clear')).toBe(0)
+    expect(field().sample(5400, 5500)).toMatchObject({ rainExposure: 0, grass: 0 })
+    expect(field().sample(3830, 5500).wear).toBeGreaterThan(field().sample(3100, 5500).wear)
+    const strokes = doc.floors[0].nature!.strokes
+    strokes.push({ ...patch, kind: 'wetness', value: 0 })
+    expect(exposed()).toMatchObject({ wetness: 0, rainExposure: 0 })
+    strokes.push({ ...patch, kind: 'erase' })
+    expect(exposed()).toEqual(before)
+    strokes.push({ ...patch, kind: 'lock' })
+    expect(exposed().rainExposure).toBe(0)
+  })
+
+  it('carries a brushed rock bank onto the adjacent ground without recolouring the opposite shore', () => {
+    const doc = fieldWorld()
+    const pond = { ...doc.terrainAreas[0], id: 'pond', kind: 'water' as const, material: 'water-stream' as const,
+      elevationMm: -500, priority: 2, polygonMm: rect(5000, 5000, 6000, 4000) }
+    doc.terrainAreas.push(pond)
+    const view = filterWorldForAudience(doc, 'gm')
+    const original = createNaturalField(view)
+    const patch = paintFluidBankOverride(createFluidProfile(view, pond)!, [{ x: 6800, y: 5000 }, { x: 9200, y: 5000 }],
+      { bank: 'rock', wetness: 0, hard: true }, 460)!
+    doc.terrainAreas[1].fluid = { liquid: 'water', mode: 'still', bank: 'auto', bankOverrides: [patch] }
+    const painted = createNaturalField(filterWorldForAudience(doc, 'gm'))
+    expect(painted.sample(8000, 4800).biomes.rock).toBeGreaterThan(0.45)
+    expect(painted.sample(8000, 4500).wetness).toBeLessThan(original.sample(8000, 4500).wetness)
+    expect(painted.sample(8000, 9200)).toEqual(original.sample(8000, 9200))
+  })
+
   it('blends authored biomes, shores and slope with seasonal palettes', () => {
     const doc = fieldWorld()
     const base = doc.terrainAreas[0]
@@ -138,6 +235,73 @@ describe('natural surface sampling', () => {
     }
   })
 
+  it('preserves contact samples across dense forest cells, negative coordinates and oversized props', () => {
+    const doc = fieldWorld()
+    doc.props = [
+      prop('pine-tree', { x: -4000, y: 0 }, { layer: 'canopy', rotationDeg: 48 }),
+      prop('campfire', { x: 3930, y: 4110 }),
+      prop('boulder', { x: 17500, y: 13000 }, { sizeMm: { width: 21000, depth: 12400, height: 800 }, rotationDeg: 28 }),
+    ]
+    const sparse = createNaturalField(filterWorldForAudience(doc, 'gm'))
+    for (let i = 0; i < 540; i++) doc.props.push(prop('pine-tree', { x: 24000 + i % 10, y: 23000 }, { id: 'pine' + i }))
+    const dense = createNaturalField(filterWorldForAudience(doc, 'gm'))
+    for (const [x, y] of [[-4000, 0], [-3999, -2], [3700, 4096], [4100, 3980], [16100, 12000], [12000, 10900], [0, 0]]) {
+      expect(dense.sample(x, y)).toEqual(sparse.sample(x, y))
+    }
+  })
+
+  it('clears both ends of a stone move and does not flatten grass under airborne props', () => {
+    const doc = fieldWorld()
+    doc.props.push(prop('boulder', { x: 5000, y: 5000 }))
+    const first = filterWorldForAudience(doc, 'gm')
+    doc.props = [{ ...doc.props[0], positionMm: { x: 12000, y: 8500 } }]
+    const last = filterWorldForAudience(doc, 'gm')
+    expect(naturalChanges(first, last)).toHaveLength(2)
+    expect(createNaturalField(first).sample(5000, 5000).grass).toBe(0)
+    expect(createNaturalField(last).sample(5000, 5000).grass).toBeGreaterThan(0)
+    expect(createNaturalField(last).sample(12000, 8500).grass).toBe(0)
+    doc.props = [{ ...doc.props[0], elevationMm: 1400 }]
+    expect(createNaturalField(filterWorldForAudience(doc, 'gm')).sample(12000, 8500).grass).toBeGreaterThan(0)
+    expect(naturalChanges(first, filterWorldForAudience(doc, 'player'))).toBeUndefined()
+  })
+
+  it('moves the attached rows of bridge rails with one reversible path translation', () => {
+    const world = wildernessWorld()
+    const store = new WorldStore(world)
+    const bridge = world.paths.find(p => p.kind === 'bridge')!
+    expect(store.movePath(bridge.id, { x: 0, y: -3000 })).toBe(true)
+    const positions = (doc: WorldDocumentV2) => doc.props.filter(p => p.category === 'bridge-rail').map(p => p.positionMm.y)
+    expect(positions(world)).toHaveLength(8)
+    expect(positions(store.getSnapshot())).toEqual(positions(world).map(y => y - 3000))
+    store.undo()
+    expect(positions(store.getSnapshot())).toEqual(positions(world))
+  })
+
+  it('leaves only the new submerged piers disturbing the stream after moving a raised bridge', () => {
+    const store = new WorldStore(wildernessWorld())
+    const bridge = store.getSnapshot().paths.find(p => p.kind === 'bridge')!
+    const piers = measureFluidBridgeDeckMm(bridge, () => undefined)!.piers
+    const response = (doc: WorldDocumentV2, dy: number) => {
+      const view = filterWorldForAudience(doc, 'player')
+      const river = createFluidProfile(view, view.terrainAreas.find(a => a.kind === 'water')!)!
+      return piers.map(({ centerMm: { x, y } }) => {
+        const { obstacle01, flow } = river.sample(x, y + dy)
+        const { wake01 } = river.sample(x + 430 * flow.x, y + dy + 430 * flow.y)
+        return { obstacle01, wake01 }
+      })
+    }
+    const before = response(store.getSnapshot(), 0)
+    expect(before.every(s => s.obstacle01 === 1 && s.wake01 > 0.5)).toBe(true)
+    store.movePath(bridge.id, { x: 0, y: -3000 })
+    const moved = store.getSnapshot()
+    const noRails = { ...moved, props: moved.props.filter(p => p.category !== 'bridge-rail') }
+    expect(response(moved, 0)).toEqual(response(noRails, 0))
+    expect(response(moved, 0).every(s => !s.obstacle01 && !s.wake01)).toBe(true)
+    expect(response(moved, -3000).every(s => s.obstacle01 === 1 && s.wake01 > 0.5)).toBe(true)
+    store.undo()
+    expect(response(store.getSnapshot(), 0)).toEqual(before)
+  })
+
   it('uses floor-relative prop contact, clear campsites, and rounded tree roots', () => {
     const doc = fieldWorld()
     doc.floors[0].elevationMm = 5000
@@ -145,7 +309,7 @@ describe('natural surface sampling', () => {
     doc.floors[0].heightfield = constantHeight(doc, -850)
     doc.props.push(prop('campfire', { x: 4500, y: 5500 }, { elevationMm: 5000 }),
       prop('tent', { x: 7500, y: 5500 }, { elevationMm: 5000, sizeMm: { width: 2400, depth: 2200, height: 1500 } }),
-      prop('pine-tree', { x: 13000, y: 5500 }, { elevationMm: 5000, sizeMm: { width: 4000, depth: 4000, height: 5200 } }),
+      prop('pine-tree', { x: 13000, y: 5500 }, { layer: 'canopy', elevationMm: 5000, sizeMm: { width: 4000, depth: 4000, height: 5200 } }),
       prop('tent', { x: 20500, y: 5500 }, { id: 'aloft', elevationMm: 5800 }))
     const field = createNaturalField(filterWorldForAudience(doc, 'player'))
     expect(field.sample(4500, 5500).grass).toBe(0)
@@ -155,6 +319,10 @@ describe('natural surface sampling', () => {
     expect(field.sample(13000, 5500).wear).toBeGreaterThan(field.sample(14500, 7000).wear)
     expect(field.sample(13000, 5500).grass).toBeGreaterThan(0)
     expect(field.sample(20500, 5500).grass).toBeGreaterThan(0)
+    doc.props[2].visibility = 'gm'
+    const hidden = createNaturalField(filterWorldForAudience(doc, 'player'))
+    expect(hidden.sample(13000, 5500).wear).toBeLessThan(field.sample(13000, 5500).wear)
+    expect(hidden.sample(14500, 5500)).toEqual(field.sample(14500, 5500))
   })
 
   it('exposes a continuous worn ground mixture outside a road footprint', () => {
