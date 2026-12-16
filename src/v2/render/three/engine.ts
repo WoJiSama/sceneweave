@@ -892,6 +892,7 @@ export class SceneweaveThreeEngine {
 
   setMultiFloorContext(siblings: readonly StackedFloorView3D[]): void {
     if (this.disposed) return
+    if (!siblings.length && !this.siblingViews.length && !this.multiFloorGroup) return
     this.siblingViews = [...siblings]
     const wasStacked = Boolean(this.multiFloorGroup)
     this.refreshMultiFloorContext()

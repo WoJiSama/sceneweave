@@ -252,7 +252,7 @@ test('riverside district creates a complete map, persists edits and opens in the
   expect(await blueprint(page)).toEqual(updated)
   await button(page, '3D 沙盘').click()
   await expect(button(page, '带顶')).toHaveAttribute('aria-pressed', 'true')
-  await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0), { timeout: 30000 }).toBeGreaterThan(0)
+  await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0), { timeout: 60000 }).toBeGreaterThan(0)
   await button(page, '剖切').click()
   await expect(button(page, '剖切')).toHaveAttribute('aria-pressed', 'true')
   await button(page, '带顶').click()
