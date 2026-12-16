@@ -1,15 +1,15 @@
 import {
-  clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
+  bridgeRailIds, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
   getTokenFootprintMm, isFluidGuideInsideMm, isLayerLocked, MAX_BRUSH_STROKE_POINTS, MAX_FLUID_BANK_OVERRIDES, MAX_NATURAL_STROKE_POINTS,
   isSimplePolygonMm, measurePathDeckMm, pointInPolygonMm, polygonAreaMm2, polylineLengthMm, propRotationAxes,
   previewRoomBoundaryMm, resizeWallWithOpenings, resolveFluidSettings, sameJsonValue, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
   strokeFluidFootprintMm, strokeFootprintMm, transformFluidSettingsMm, WALL_SNAP_MM,
 } from '@sceneweave/core'
 import type {
-  BatchEntityRef, BoundsMm, FluidSettingsV2, Id, LightV2, NaturalSurfaceStrokeV2, NoteV2, PathV2, PointMm, PrivacyMaskV2, PropV2, ScatterPlacementMm, StrokeFootprintMm,
-  TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, WallV2, WorldViewV2,
+  BatchEntityRef, BoundsMm, EnvironmentStrokeV2, FluidSettingsV2, Id, LightV2, NaturalSurfaceStrokeV2, NoteV2, PathV2, PointMm, PrivacyMaskV2, PropV2, ScatterPlacementMm, StrokeFootprintMm,
+  TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, Visuals3D, WallV2, WorldViewV2,
 } from '@sceneweave/core'
-import { applyTerrainBrush, createEmptyHeightfield, sampleHeightfieldMm, type TerrainBrushMode } from '@sceneweave/terrain'
+import { beginTerrainStroke, inspectTerrain, type TerrainAnalysis, type TerrainSculptConfig, type TerrainStroke, type TerrainStrokePreview } from '@sceneweave/terrain'
 import {
   computeSelectionHandles2D, createTextureCache2D, hitTestHandle2D, maskedForPlayer, pointInPrivacyMask2D,
   propLayerOrder2D, queryLights, queryNotes, queryPaths, queryProps, queryRooms, queryTerrain, queryWalls,
@@ -23,6 +23,7 @@ import { advanceFluidCanvasGesture, beginFluidCanvasGesture, drawFluidEditorOver
   type FluidCanvasDraft, type FluidCanvasGesture, type FluidEditorOptions2D,
 } from './fluid-edit2d.js'
 import { canvasFluidField } from './fluid-paint.js'
+import { EnvironmentMotion2D } from './environment-motion.js'
 
 export { snapPointMm, snapToBoardMm } from './snap2d.js'
 export type { SnapMode2D } from './snap2d.js'
@@ -341,17 +342,13 @@ export interface EditorToolConfig2D {
   propGroup?: readonly (PropStamp2D & { offsetMm: PointMm; rotationDeg: number })[]
   lightRadiusMm?: number
   naturalBrush?: NaturalBrushConfig2D
+  environmentBrush?: Omit<EnvironmentStrokeV2, 'pointsMm'>
 }
 
 export type NaturalBrushConfig2D<Stroke extends NaturalSurfaceStrokeV2 = NaturalSurfaceStrokeV2> =
   Stroke extends NaturalSurfaceStrokeV2 ? Omit<Stroke, 'pointsMm'> : never
 
-export interface TerrainSculptConfig {
-  mode: TerrainBrushMode
-  radiusMm: number
-  strengthMm: number
-  targetElevationMm?: number
-}
+export type { TerrainSculptConfig }
 
 export type EditorDraft2D =
   | { tool: 'room' | 'terrain' | 'water' | 'mask'; polygonMm: PointMm[]; riverStroke?: { centerlineMm: PointMm[]; widthMm: number } }
@@ -366,6 +363,19 @@ export type EditorDraft2D =
 export interface PointDraftState2D {
   pointCount: number
   canFinish: boolean
+  canRedo: boolean
+  extendingPathId?: Id
+}
+
+export interface PointDraftSnapshot2D {
+  sourceId: Id
+  floorId: Id
+  tool: Tool2D
+  /** When extending a path, the first point is the original endpoint. */
+  pointsMm: readonly PointMm[]
+  /** Last entry is the next point to redo. */
+  redoPointsMm: readonly PointMm[]
+  extendingPathId?: Id
 }
 
 export interface Editor2DCallbacks {
@@ -378,9 +388,12 @@ export interface Editor2DCallbacks {
   onMoveWall?: (wallId: Id, deltaMm: PointMm) => void
   onUpdateOpeningGeometry?: (wallId: Id, openingId: Id, patch: { centerOffsetMm?: number; widthMm?: number }) => void
   onUpdateTerrainPolygon?: (id: Id, polygonMm: PointMm[]) => void
+  /** In resizable patches, dragging the midpoint moves the edge. Shift keeps vertex insertion. */
+  resizeTerrainEdge?: (id: Id) => boolean
   onMoveTerrainArea?: (id: Id, deltaMm: PointMm) => void
   onEditFluid?: (id: Id, patch: Partial<FluidSettingsV2>) => void
-  onUpdatePathPoints?: (id: Id, centerlineMm: PointMm[]) => void
+  /** Returning false preserves a path extension draft when the edit is rejected. */
+  onUpdatePathPoints?: (id: Id, centerlineMm: PointMm[]) => unknown
   onMovePath?: (id: Id, deltaMm: PointMm) => void
   onUpdatePrivacyMaskPolygon?: (id: Id, polygonMm: PointMm[]) => void
   onMovePrivacyMask?: (id: Id, deltaMm: PointMm) => void
@@ -394,6 +407,11 @@ export interface Editor2DCallbacks {
   onMoveProp?(id: Id, newPosMm: PointMm): void
   onAddPropSightline?(propId: Id, segmentLocalMm: [PointMm, PointMm]): void
   onCommitHeightfield?: (heightfield: TerrainHeightfieldV2) => void
+  onTerrainPreview?: (preview?: TerrainStrokePreview) => void
+  onTerrainReading?: (reading?: ReturnType<typeof inspectTerrain>) => void
+  /** Return true when a new world is being published so its preview can stay live until then. */
+  onCommitEnvironmentStroke?: (floorId: Id, stroke: EnvironmentStrokeV2) => boolean | void
+  onPreviewEnvironmentStroke?: (stroke?: EnvironmentStrokeV2) => void
   onCommitNaturalStroke?: (floorId: Id, stroke: NaturalSurfaceStrokeV2) => void
 }
 
@@ -415,10 +433,10 @@ type PointSnapConfig2D = {
   defaultStepMm?: number
 }
 type TerrainSculptGesture = {
-  kind: 'sculpt'; pointerId: number; config: TerrainSculptConfig; base: TerrainHeightfieldV2; draft: TerrainHeightfieldV2; lastDabMm: PointMm
+  kind: 'sculpt'; pointerId: number; config: TerrainSculptConfig; stroke: TerrainStroke
 }
 type NaturalBrushGesture = {
-  kind: 'nature'; pointerId: number; floorId: Id; stroke: NaturalSurfaceStrokeV2; pointSpacingMm: number
+  kind: 'nature'; pointerId: number; floorId: Id; stroke: NaturalSurfaceStrokeV2 | EnvironmentStrokeV2; pointSpacingMm: number
 }
 type GeometryChange =
   | { kind: 'vertices'; points: PointMm[]; valid: boolean; boundary?: readonly PointMm[] }
@@ -439,7 +457,7 @@ type Gesture =
   | GeometryGesture | StrokeGesture | FluidCanvasGesture
   | TerrainSculptGesture | NaturalBrushGesture
   | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm }
-  | { kind: 'draw'; pointerId: number; startPx: ScreenPoint; startMm: PointMm }
+  | { kind: 'draw'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; straightPath: boolean }
   | { kind: 'sightline'; pointerId: number; startMm: PointMm; propId: Id; transform: PropPlanTransform }
   | { kind: 'marquee'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; hit: HitResult2D | null; additive: boolean; bounds?: BoundsMm }
   | { kind: 'move'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; anchorMm: PointMm; deltaMm: PointMm;
@@ -645,7 +663,12 @@ function geometryView(view: WorldViewV2, selection: HitResult2D, change: Geometr
     : change.kind === 'vertices' ? change.points : original.map(p => translated(p, change.delta))
   switch (kind) {
     case 'room': return { ...view, rooms: view.rooms.map(r => r.id === id ? { ...r, polygonMm: points(r.polygonMm) } : r) }
-    case 'path': return { ...view, paths: view.paths.map(p => p.id === id ? { ...p, centerlineMm: points(p.centerlineMm) } : p) }
+    case 'path': {
+      const ids = change.kind === 'translation' ? bridgeRailIds(view.paths, view.props, id) : undefined
+      const props = ids?.size && change.kind === 'translation' ? view.props.map(p =>
+        ids.has(p.id) ? { ...p, positionMm: translated(p.positionMm, change.delta) } : p) : view.props
+      return { ...view, props, paths: view.paths.map(p => p.id === id ? { ...p, centerlineMm: points(p.centerlineMm) } : p) }
+    }
     case 'terrainArea': return { ...view, terrainAreas: view.terrainAreas.map(a => {
       if (a.id !== id) return a
       const fluid = a.fluid && change.kind === 'translation' ? transformFluidSettingsMm(a.fluid, point => translated(point, change.delta)) : a.fluid
@@ -660,6 +683,7 @@ function geometryView(view: WorldViewV2, selection: HitResult2D, change: Geometr
 export class SceneweaveCanvas2DEditor {
   private readonly ctx: CanvasRenderingContext2D
   private readonly host: Window | null
+  private readonly motion?: EnvironmentMotion2D
   private readonly observer: ResizeObserver | undefined
   private readonly textures = createTextureCache2D(() => this.invalidate())
   private readonly controller = new AbortController()
@@ -673,9 +697,12 @@ export class SceneweaveCanvas2DEditor {
   private movables: ReturnType<typeof indexMovables> = new Map()
   private viewport: Viewport2D = { centerMm: { x: 0, y: 0 }, zoomPxPerM: defaultPanZoom, widthPx: 1, heightPx: 1 }
   private options: Render2DOptions
+  private traceOverlay = false
   private tool: Tool2D = 'select'
   private toolConfig: EditorToolConfig2D = {}
   private terrainSculptConfig: TerrainSculptConfig = { mode: 'raise', radiusMm: 2000, strengthMm: 500 }
+  private terrainAnalysis: TerrainAnalysis = 'contours'
+  private terrainPreview?: TerrainStrokePreview
   private fluidEditor: FluidEditorOptions2D | null = null
   private sightlineEditPropId: Id | null = null
   private cursor: ScreenPoint | null = null
@@ -691,6 +718,8 @@ export class SceneweaveCanvas2DEditor {
   private floorWalls: readonly WallV2[] = []
   private sourceMasks?: readonly PrivacyMaskV2[]
   private draftPoints: PointMm[] = []
+  private draftRedoPoints: PointMm[] = []
+  private extendingPathId?: Id
   private draftBoundary: readonly PointMm[] | null = null
   private draftClick?: SnapGuide2D
   private pointDraft: PointDraftState2D | null = null
@@ -698,6 +727,7 @@ export class SceneweaveCanvas2DEditor {
   private rotationDeg = 0
   private space = false
   private frame: number | undefined
+  private wheelEnd?: number
   private fitOnResize = false
   private disposed = false
 
@@ -706,6 +736,13 @@ export class SceneweaveCanvas2DEditor {
     if (!ctx) throw new Error('Canvas2D is unavailable')
     this.ctx = ctx
     this.host = canvas.ownerDocument.defaultView
+    if (this.host?.requestAnimationFrame) {
+      this.motion = new EnvironmentMotion2D(this.host)
+      canvas.ownerDocument.addEventListener('visibilitychange', () => {
+        if (canvas.ownerDocument.hidden) this.motion?.cancel()
+        else this.invalidate()
+      }, { signal: this.controller.signal })
+    }
     this.options = callbacks.renderOptions ?? {}
     this.originalTouchAction = canvas.style.touchAction
     this.originalWidth = canvas.style.width
@@ -725,7 +762,7 @@ export class SceneweaveCanvas2DEditor {
     canvas.addEventListener('wheel', this.onWheel, { passive: false, signal })
     canvas.addEventListener('contextmenu', this.onContextMenu, { signal })
     this.host?.addEventListener('keydown', this.onKeyDown, { signal, capture: true })
-    this.host?.addEventListener('keyup', this.onKeyUp, { signal })
+    this.host?.addEventListener('keyup', this.onKeyUp, { signal, capture: true })
     this.host?.addEventListener('blur', this.onBlur, { signal })
     this.host?.addEventListener('resize', this.resize, { signal })
     if (typeof ResizeObserver !== 'undefined') {
@@ -741,7 +778,15 @@ export class SceneweaveCanvas2DEditor {
     const view = visibleLayerView2D(source)
     const fit = !this.view || view.sourceId !== this.view.sourceId || view.floor.id !== this.view.floor.id
     const scopeChanged = this.view && (fit || this.view.audience !== view.audience)
-    if (scopeChanged) this.textures.clear()
+    if (this.motion) {
+      this.motion.cancel(!!scopeChanged)
+      this.motion.preview = null
+    }
+    if (scopeChanged) {
+      this.textures.clear()
+      this.traceOverlay = false
+      this.terrainPreview = undefined
+    }
     const selection = this.selectedItems
     this.floorPropPositions = source.audience === 'gm' ? source.props.map(p => p.positionMm) : []
     this.floorWalls = source.audience === 'gm' ? source.walls : []
@@ -779,8 +824,11 @@ export class SceneweaveCanvas2DEditor {
     const drawingModeChanged = tool === 'wall' ? (this.toolConfig.wallMode ?? 'single') !== (toolConfig.wallMode ?? 'single')
       : (isRectTool(tool) || isPathTool(tool)) && (this.toolConfig.shapeMode ?? defaultShape) !== (toolConfig.shapeMode ?? defaultShape)
     if (tool !== this.tool || drawingModeChanged || !!toolConfig.riverStroke !== !!this.toolConfig.riverStroke
-      || (this.gesture?.kind === 'nature' && toolConfig.naturalBrush !== this.toolConfig.naturalBrush)) this.cancelDraft()
-    if (tool !== this.tool) this.sightlineEditPropId = null
+      || (this.gesture?.kind === 'nature' && (toolConfig.naturalBrush !== this.toolConfig.naturalBrush || toolConfig.environmentBrush !== this.toolConfig.environmentBrush))) this.cancelDraft()
+    if (tool !== this.tool) {
+      this.sightlineEditPropId = null
+      this.terrainPreview = undefined
+    }
     this.tool = tool
     this.toolConfig = toolConfig
     this.rotationDeg = toolConfig.prop?.rotationDeg ?? 0
@@ -788,13 +836,21 @@ export class SceneweaveCanvas2DEditor {
     this.invalidate()
   }
 
-  setTerrainSculptConfig(config: TerrainSculptConfig): void {
+  setTerrainSculptConfig(config: TerrainSculptConfig, analysis: TerrainAnalysis = 'contours'): void {
     const { radiusMm, strengthMm, targetElevationMm } = config
     if (!Number.isFinite(radiusMm) || radiusMm < 0 || !Number.isFinite(strengthMm) || strengthMm < 0
       || (targetElevationMm !== undefined && !Number.isFinite(targetElevationMm))) {
       throw new RangeError('Invalid terrain sculpt config')
     }
+    if (this.gesture?.kind === 'sculpt' && !sameJsonValue(config, this.terrainSculptConfig)) this.cancelDraft()
     this.terrainSculptConfig = { ...config }
+    this.terrainAnalysis = analysis
+    this.invalidate()
+  }
+
+  setTerrainPreview(preview?: TerrainStrokePreview): void {
+    if (preview === this.terrainPreview || this.view?.audience !== 'gm' || this.tool !== 'terrain-sculpt') return
+    this.terrainPreview = preview
     this.invalidate()
   }
 
@@ -889,12 +945,50 @@ export class SceneweaveCanvas2DEditor {
     if (!this.disposed) this.setOptions({ overlayDrawers: [...drawers] })
   }
 
+  setEnvironmentPlayback(enabled: boolean, waterPaused = false, clock?: EnvironmentMotion2D['clock']): void {
+    if (!this.motion || this.disposed) return
+    this.motion.enabled = enabled
+    this.motion.waterPaused = waterPaused
+    this.motion.clock = clock
+    this.motion.cancel()
+    this.invalidate()
+  }
+
+  previewVisuals(settings: Visuals3D | undefined | null): void {
+    if (!this.motion || this.disposed || this.view?.audience !== 'gm') return
+    this.motion.preview = settings
+    this.invalidate()
+  }
+
+  setTraceOverlay(active: boolean): void {
+    const visible = active && this.view?.audience === 'gm'
+    if (this.disposed || this.traceOverlay === visible) return
+    this.traceOverlay = visible
+    this.invalidate()
+  }
+
   getViewport(): Viewport2D {
     return { ...this.viewport, centerMm: { ...this.viewport.centerMm } }
   }
 
+  /** Whether the viewport follows the floor bounds when the canvas changes size. */
+  isViewFitted(): boolean {
+    return this.fitOnResize
+  }
+
+  restoreViewport({ centerMm, zoomPxPerM }: Pick<Viewport2D, 'centerMm' | 'zoomPxPerM'>): boolean {
+    if (this.disposed || !this.view || ![centerMm.x, centerMm.y, zoomPxPerM].every(Number.isFinite)
+      || zoomPxPerM <= 0 || zoomPxPerM > MAX_ZOOM) return false
+    this.fitOnResize = false
+    this.viewport = { ...this.viewport, centerMm: { ...centerMm }, zoomPxPerM }
+    this.refreshHover()
+    this.invalidate()
+    return true
+  }
+
   centerOn(pointMm: PointMm): void {
     if (![pointMm.x, pointMm.y].every(Number.isFinite)) return
+    this.fitOnResize = false
     this.viewport = { ...this.viewport, centerMm: integerPoint(pointMm) }
     this.refreshHover()
     this.invalidate()
@@ -916,8 +1010,7 @@ export class SceneweaveCanvas2DEditor {
       centerMm: { x: x + width / 2, y: y + height / 2 },
       zoomPxPerM: fittedZoom(this.viewport, this.view.boundsMm),
     }
-    const rect = this.canvas.getBoundingClientRect()
-    this.fitOnResize = rect.width === 0 || rect.height === 0
+    this.fitOnResize = true
     this.refreshHover()
     this.invalidate()
   }
@@ -933,7 +1026,9 @@ export class SceneweaveCanvas2DEditor {
     this.options = { ...this.options, overlayDrawers: undefined }
     this.controller.abort()
     this.observer?.disconnect()
+    this.motion?.cancel(true)
     if (this.frame !== undefined) this.host?.cancelAnimationFrame(this.frame)
+    if (this.wheelEnd !== undefined) this.host?.clearTimeout(this.wheelEnd)
     this.cancelDraft()
     this.clearTouches()
     if (this.canvas.style.touchAction === 'none') this.canvas.style.touchAction = this.originalTouchAction
@@ -948,14 +1043,11 @@ export class SceneweaveCanvas2DEditor {
     const width = rect.width || this.viewport.widthPx
     const height = rect.height || this.viewport.heightPx
     const ratio = this.host?.devicePixelRatio || 1
-    const bounds = this.view?.boundsMm
-    const { centerMm, zoomPxPerM } = this.viewport
-    const fitted = bounds && centerMm.x === bounds.x + bounds.width / 2 && centerMm.y === bounds.y + bounds.height / 2
-      && zoomPxPerM === fittedZoom(this.viewport, bounds)
     this.viewport = { ...this.viewport, widthPx: width, heightPx: height }
     const bitmapWidth = Math.max(1, Math.round(width * ratio))
     const bitmapHeight = Math.max(1, Math.round(height * ratio))
-    if (rect.width && rect.height && (this.canvas.width !== bitmapWidth || this.canvas.height !== bitmapHeight)) {
+    const resetBitmap = rect.width > 0 && rect.height > 0 && (this.canvas.width !== bitmapWidth || this.canvas.height !== bitmapHeight)
+    if (resetBitmap) {
       this.canvas.width = bitmapWidth
       this.canvas.height = bitmapHeight
       // Keep an intrinsically sized canvas from growing with each DPR update.
@@ -963,8 +1055,17 @@ export class SceneweaveCanvas2DEditor {
       if (Math.abs(resized.width - width) > 0.5) this.canvas.style.width = this.managedWidth = `${width}px`
       if (Math.abs(resized.height - height) > 0.5) this.canvas.style.height = this.managedHeight = `${height}px`
     }
-    if ((this.fitOnResize || fitted) && rect.width && rect.height) this.fitToView()
-    this.invalidate()
+    if (this.fitOnResize && rect.width && rect.height) this.fitToView()
+    else {
+      this.refreshHover()
+      this.invalidate()
+    }
+    // Resizing the backing store clears it. Repaint before the browser presents
+    // a blank frame, even when the resize observer ran after the animation frame.
+    if (resetBitmap && this.view && this.frame !== undefined) {
+      this.host?.cancelAnimationFrame(this.frame)
+      this.render()
+    }
   }
 
   private invalidate(): void {
@@ -975,13 +1076,30 @@ export class SceneweaveCanvas2DEditor {
 
   private render = (): void => {
     this.frame = undefined
+    this.motion?.cancel()
     if (!this.view || this.disposed) return
     const gesture = this.gesture
     let view = this.view
     if (gesture?.kind === 'geometry' && gesture.change) {
       view = geometryView(view, gesture.selection, gesture.change)
-    } else if (gesture?.kind === 'sculpt') {
-      view = { ...view, floor: { ...view.floor, heightfield: gesture.draft } }
+    }
+    const sculpting = this.tool === 'terrain-sculpt' && view.audience === 'gm'
+    const terrainDraft = sculpting ? this.terrainPreview?.draft ?? (gesture?.kind === 'sculpt' ? gesture.stroke.draft : undefined) : undefined
+    if (sculpting && !this.terrainPreview && this.cursor && !this.pinch) {
+      const point = screenToWorldMm(this.cursor, this.viewport)
+      const { x, y, width, height } = view.floor.boundsMm
+      const inside = point.x >= x && point.x <= x + width && point.y >= y && point.y <= y + height
+      this.callbacks.onTerrainReading?.(inside ? inspectTerrain(terrainDraft ?? view.floor.heightfield, point) : undefined)
+      if (gesture?.kind === 'sculpt') this.callbacks.onTerrainPreview?.({
+        draft: gesture.stroke.draft, pointMm: point, startMm: gesture.stroke.startMm,
+      })
+    }
+    if (this.motion) {
+      this.motion.coarseGround = !!this.pinch || this.wheelEnd !== undefined ||
+        (gesture?.kind === 'geometry' && !!gesture.change && gesture.selection.kind === 'path')
+      this.motion.shelterOverlay = this.toolConfig.environmentBrush?.channel === 'shelter'
+      this.motion.draft = gesture?.kind === 'nature' && 'channel' in gesture.stroke ? gesture.stroke : undefined
+      if (this.motion.draft) this.callbacks.onPreviewEnvironmentStroke?.(this.motion.draft)
     }
     const sourceFluid = this.fluidEditor?.draft && this.fluidArea(view)
     if (sourceFluid) {
@@ -990,12 +1108,15 @@ export class SceneweaveCanvas2DEditor {
     }
     this.ctx.setTransform(this.canvas.width / this.viewport.widthPx, 0, 0, this.canvas.height / this.viewport.heightPx, 0, 0)
     const fluidDraft = gesture?.kind === 'fluid' ? fluidCanvasDraft(gesture) : undefined
+    const preview = this.editorOverlay(view, fluidDraft)
     const options = {
       ...this.options,
+      traceOverlay: this.traceOverlay,
+      terrainAnalysis: sculpting ? this.terrainAnalysis : undefined,
       showSightlines: this.options.showSightlines || !!this.editableSightlineProp(),
       hoveredId: this.cursor ? this.hoveredId : this.options.hoveredId,
       marqueeMm: gesture?.kind === 'marquee' ? gesture.bounds : this.options.marqueeMm,
-      previewOverlay: this.editorOverlay(view, fluidDraft),
+      previewOverlay: terrainDraft ? { ...preview, terrainDraft } : preview,
       showNaturalProtection: this.tool === 'nature-brush'
         && (this.toolConfig.naturalBrush?.kind === 'lock' || this.toolConfig.naturalBrush?.kind === 'unlock'),
     }
@@ -1011,24 +1132,26 @@ export class SceneweaveCanvas2DEditor {
         else if (original.kind === 'light') lights.set(original.entity, { ...original.entity, positionMm })
         else notes.set(original.entity, { ...original.entity, positionMm })
       }
-      renderWorldPositionPreview2D(this.ctx, view, this.viewport, options, this.textures, { props, lights, notes })
-    } else renderWorldView2D(this.ctx, view, this.viewport, options, this.textures)
+      renderWorldPositionPreview2D(this.ctx, view, this.viewport, options, this.textures, { props, lights, notes }, this.motion)
+    } else renderWorldView2D(this.ctx, view, this.viewport, options, this.textures, this.motion, !!gesture || !!terrainDraft || !!this.pinch || this.wheelEnd !== undefined)
     const fluid = this.fluidArea(view)
-    if (view.audience !== 'gm' || this.pinch) return
-    if (fluid && this.fluidEditor) {
+    if (view.audience === 'gm' && !this.pinch && fluid && this.fluidEditor) {
       const config = this.fluidEditor
       const profile = config.mode === 'bank' || config.diagnostic && config.diagnostic !== 'surface' ? canvasFluidField(view).profile(fluid) : undefined
       const cursorMm = this.cursor && !gesture ? screenToWorldMm(this.cursor, this.viewport) : undefined
       drawFluidEditorOverlay2D(this.ctx, this.viewport, fluid, resolveFluidSettings(fluid), config, profile, fluidDraft, cursorMm)
     }
-    if (gesture?.kind === 'stroke' && gesture.brush?.river) {
+    if (view.audience === 'gm' && !this.pinch && gesture?.kind === 'stroke' && gesture.brush?.river) {
       const result = this.brushResult(gesture, gesture.brush)
       if (result.centerlineMm) drawFluidStrokeGuide2D(this.ctx, this.viewport, result.centerlineMm)
     }
+    this.motion?.finish(this.ctx)
   }
 
   private screenPoint(event: MouseEvent): ScreenPoint {
     const rect = this.canvas.getBoundingClientRect()
+    // A panel may have changed size since the last ResizeObserver delivery.
+    if (rect.width && rect.height && (rect.width !== this.viewport.widthPx || rect.height !== this.viewport.heightPx)) this.resize()
     return { x: event.clientX - rect.left, y: event.clientY - rect.top }
   }
 
@@ -1047,6 +1170,7 @@ export class SceneweaveCanvas2DEditor {
     const zoomPxPerM = Math.max(this.minimumZoom, Math.min(MAX_ZOOM, this.viewport.zoomPxPerM * factor))
     if (zoomPxPerM === this.viewport.zoomPxPerM) return
     const world = unproject(anchor, this.viewport)
+    this.fitOnResize = false
     this.viewport = { ...this.viewport, zoomPxPerM }
     const after = unproject(anchor, this.viewport)
     this.viewport.centerMm.x += world.x - after.x
@@ -1115,6 +1239,14 @@ export class SceneweaveCanvas2DEditor {
     if (isPathTool(this.tool)) return this.toolConfig.shapeMode !== 'freehand'
     if (this.tool === 'wall') return this.toolConfig.wallMode === 'chain'
     return isRectTool(this.tool) && this.toolConfig.shapeMode === 'polygon'
+  }
+
+  private get isRoadOrBridgeDraft(): boolean {
+    return (this.tool === 'road' || this.tool === 'bridge') && this.drawsClicks
+  }
+
+  private get canDragStraightPath(): boolean {
+    return !this.draftPoints.length && this.isRoadOrBridgeDraft
   }
 
   private pointDraftGuide(screen: ScreenPoint): SnapGuide2D {
@@ -1244,6 +1376,40 @@ export class SceneweaveCanvas2DEditor {
     if (boundsMm !== original) return { boundsMm, pointMm }
   }
 
+  private previewPathDraft(screen: ScreenPoint | null): PreviewOverlay2D | null {
+    const pointsMm = this.draftPoints
+    const last = pointsMm.at(-1)
+    const anchor = screen ? screenToWorldMm(screen, this.viewport) : last
+    if (!anchor) return null
+    const gesture = this.gesture
+    const canDrag = this.canDragStraightPath && (!gesture || (gesture.kind === 'draw' && gesture.straightPath))
+    const dragStart = canDrag && gesture?.kind === 'draw' && screen && distance(gesture.startPx, screen) > TAP_PX
+      ? gesture.startMm : undefined
+    const from = dragStart ?? last
+    const guide = screen ? this.drawingPoint(screen, from) : undefined
+    const end = guide?.pointMm
+    const pendingSegmentMm: readonly [PointMm, PointMm] | undefined = from && end && !samePoint(from, end) ? [from, end] : undefined
+    let previewPoints: readonly PointMm[] = pointsMm
+    if (pendingSegmentMm) previewPoints = dragStart ? pendingSegmentMm : [...pointsMm, pendingSegmentMm[1]]
+    const expansion = previewPoints.length >= 2 ? this.expansionFor(previewPoints, anchor) : undefined
+    let hint: string | undefined
+    if (screen) {
+      if (dragStart) hint = pendingSegmentMm ? '松开确定终点' : '继续拖动确定终点'
+      else if (pointsMm.length >= 2) hint = pendingSegmentMm ? '可完成 · 点击继续加点' : '可完成 · 双击终点或按 Enter'
+      else if (this.extendingPathId) hint = '点击添加续画节点'
+      else if (last) hint = '点击添加节点'
+      else hint = canDrag ? '点击定起点 · 拖动可画直线' : '点击定起点'
+    }
+    const segment = pendingSegmentMm ?? previewPoints.slice(-2)
+    const measure = segment.length >= 2
+      ? `${lengthLabel(distance(segment[0], segment[1]))} · 累计 ${lengthLabel(polylineLengthMm(previewPoints))}` : undefined
+    const error = this.drawingError
+    const hud = error ?? (measure ? { pointMm: anchor, text: measure, hint } : hint ? { pointMm: anchor, text: hint } : undefined)
+    const path = this.extendingPathId ? this.pathExtensionSource(this.extendingPathId) : undefined
+    return { kind: 'pathDraft', pointsMm, pendingSegmentMm, widthMm: path?.widthMm ?? this.pathWidth(), hud, expansion: error ? undefined : expansion,
+      guide: error ? { pointMm: error.pointMm, invalid: true } : guide }
+  }
+
   private preview(view: WorldViewV2): PreviewOverlay2D | null {
     if (this.view?.audience !== 'gm' || this.gesture?.kind === 'pan' || this.pinch) return null
     const screen = this.cursor
@@ -1308,6 +1474,7 @@ export class SceneweaveCanvas2DEditor {
       return { sketch: { pointsMm: samples, freehand: true, invalid: closed && samples.length >= 3 } }
     }
     if (this.drawsClicks) {
+      if (isPathTool(tool)) return this.previewPathDraft(screen)
       const points = this.draftPoints
       if (!points.length) return screen ? { guide: this.drawingPoint(screen) } : null
       const last = points.at(-1)!
@@ -1328,7 +1495,6 @@ export class SceneweaveCanvas2DEditor {
       const text = invalid ? '轮廓无法闭合' : closed ? boundary ? `${segment} · ${areaLabel(boundary)}` : segment
         : `${segment} · 累计 ${lengthLabel(polylineLengthMm(pointsMm))}`
       const hud = cursorMm ? { pointMm, text } : undefined
-      if (isPathTool(tool)) return { kind: 'polyline', pointsMm, widthMm: this.pathWidth(), hud, expansion, guide }
       return { sketch: { pointsMm: boundary ?? points, cursorMm: boundary ? undefined : end, closed,
         placedPointsMm: points.map((p, index) => {
           const ring = index === 0 ? this.draftBoundary ?? boundary : boundary
@@ -1336,16 +1502,20 @@ export class SceneweaveCanvas2DEditor {
         }),
         invalid }, hud, expansion, guide }
     }
-    if (!screen) return null
-    if (tool === 'terrain-sculpt' && !this.pinch) {
-      const { mode, radiusMm } = this.gesture?.kind === 'sculpt' ? this.gesture.config : this.terrainSculptConfig
-      return { kind: 'terrainBrush', pointMm: screenToWorldMm(screen, this.viewport), mode, radiusMm }
+    if (tool === 'terrain-sculpt') {
+      const pointMm = this.terrainPreview?.pointMm ?? cursorMm
+      if (!pointMm) return null
+      const config = gesture?.kind === 'sculpt' ? gesture.config : this.terrainSculptConfig
+      const startMm = this.terrainPreview?.startMm ?? (gesture?.kind === 'sculpt' ? gesture.stroke.startMm : undefined)
+      return { kind: 'terrainBrush', pointMm, ...config, startMm: config.mode === 'slope' ? startMm : undefined }
     }
+    if (!screen) return null
     if (tool === 'nature-brush') {
-      const brush = gesture?.kind === 'nature' ? gesture.stroke : this.toolConfig.naturalBrush
+      const brush = gesture?.kind === 'nature' ? gesture.stroke : this.toolConfig.environmentBrush ?? this.toolConfig.naturalBrush
       const pointMm = screenToWorldMm(screen, this.viewport)
-      if (!brush || !view.floor.nature || view.floor.nature.enabled === false) return null
-      return { kind: 'naturalBrush', pointMm, radiusMm: brush.radiusMm, mode: brush.kind,
+      if (!brush || (!('channel' in brush) && (!view.floor.nature || view.floor.nature.enabled === false))) return null
+      return { kind: 'naturalBrush', pointMm, radiusMm: brush.radiusMm,
+        mode: 'channel' in brush ? brush.erase ? 'erase' : brush.channel === 'shelter' ? 'grass' : 'wetness' : brush.kind,
         pointsMm: gesture?.kind === 'nature' ? gesture.stroke.pointsMm : [] }
     }
     if (tool === 'door' || tool === 'window') {
@@ -1389,7 +1559,14 @@ export class SceneweaveCanvas2DEditor {
           y: endMm.y + offsetMm.x * sin + offsetMm.y * cos }),
         rotationDeg: ((this.rotationDeg + rotationDeg) % 360 + 360) % 360,
       }))
-      return { kind: 'prop', guide, prop, group: group?.length ? group : undefined }
+      const footprint = prop.token?.footprint
+      const appearanceSize = prop.scale ?? 1
+      const hud = footprint && !group?.length ? { pointMm: endMm,
+        hint: `战术占地 ${footprint.mode === 'cells' ? `${footprint.columns} × ${footprint.rows} 格`
+          : `${lengthLabel(footprint.widthMm)} × ${lengthLabel(footprint.depthMm)}`}`,
+        text: `外观范围 ${lengthLabel(prop.sizeMm.width * appearanceSize)} × ${lengthLabel(prop.sizeMm.depth * appearanceSize)}`,
+      } : undefined
+      return { kind: 'prop', guide, prop, hud, group: group?.length ? group : undefined }
     }
     if (tool === 'light') return { kind: 'light', guide, pointMm: endMm, radiusMm: positiveMm(this.toolConfig.lightRadiusMm, 2700) }
     if (tool === 'note') return { kind: 'note', guide, pointMm: endMm }
@@ -1400,7 +1577,15 @@ export class SceneweaveCanvas2DEditor {
     if (this.view?.audience !== 'gm') return
     const tool = this.tool
     if (this.drawsClicks) {
-      if (this.cursor && distance(gesture.startPx, point) <= TAP_PX) this.draftClick = this.pointDraftGuide(point)
+      if (distance(gesture.startPx, point) <= TAP_PX) {
+        if (this.cursor) this.draftClick = this.pointDraftGuide(point)
+      } else if (isPathTool(tool) && gesture.straightPath && this.canDragStraightPath) {
+        const endMm = this.drawingPoint(point, gesture.startMm).pointMm
+        if (!samePoint(gesture.startMm, endMm)) {
+          this.clearPointDraft()
+          this.createPath(tool, [gesture.startMm, endMm])
+        }
+      }
       return
     }
     if (tool === 'door' || tool === 'window') {
@@ -1437,24 +1622,107 @@ export class SceneweaveCanvas2DEditor {
     return tool === 'room' && this.floorWalls.length ? previewRoomBoundaryMm(polygon, this.floorWalls) : polygon
   }
 
+  private pathExtensionSource(id: Id): PathV2 | undefined {
+    const view = this.view
+    if (view?.audience !== 'gm') return
+    return view.paths.find(path => path.id === id && path.floorId === view.floor.id && path.kind === this.tool)
+  }
+
+  beginPathExtension(id: Id): boolean {
+    const view = this.view
+    if (this.disposed || !view || !this.isRoadOrBridgeDraft || !this.callbacks.onUpdatePathPoints
+      || this.pointDraft || this.gesture || this.pinch || this.draftClick) return false
+    const path = this.pathExtensionSource(id)
+    const endpoint = path?.centerlineMm.at(-1)
+    if (!path || !endpoint || path.centerlineMm.length < 2 || isLayerLocked(view, path.layerId)) return false
+    this.extendingPathId = id
+    this.draftPoints = [{ ...endpoint }]
+    this.drawingError = undefined
+    this.reportPointDraft()
+    this.invalidate()
+    return true
+  }
+
   private reportPointDraft(): void {
     const tool = this.tool
-    const pointCount = this.draftPoints.length
+    const extendingPathId = this.extendingPathId
+    const pointCount = extendingPathId ? this.draftPoints.length - 1 : this.draftPoints.length
+    const canRedo = this.draftRedoPoints.length > 0
     const closed = isRectTool(tool)
     this.draftBoundary = closed && pointCount >= 3 ? this.areaBoundary(tool, this.draftPoints) : null
-    const canFinish = closed ? this.draftBoundary !== null : pointCount >= 2
-    if (pointCount === (this.pointDraft?.pointCount ?? 0) && canFinish === (this.pointDraft?.canFinish ?? false)) return
-    this.pointDraft = pointCount ? { pointCount, canFinish } : null
+    const canFinish = closed ? this.draftBoundary !== null : pointCount >= (extendingPathId ? 1 : 2)
+    if (pointCount === (this.pointDraft?.pointCount ?? 0) && canFinish === (this.pointDraft?.canFinish ?? false)
+      && canRedo === (this.pointDraft?.canRedo ?? false) && extendingPathId === this.pointDraft?.extendingPathId) return
+    this.pointDraft = pointCount || canRedo || extendingPathId
+      ? { pointCount, canFinish, canRedo, ...(extendingPathId ? { extendingPathId } : {}) } : null
     this.callbacks.onPointDraftChange?.(this.pointDraft)
   }
 
+  private clearPointDraft(): void {
+    this.draftPoints = []
+    this.draftRedoPoints = []
+    this.extendingPathId = undefined
+    this.draftClick = undefined
+    this.drawingError = undefined
+    this.reportPointDraft()
+  }
+
+  getDraftSnapshot(): PointDraftSnapshot2D | null {
+    const view = this.view
+    if (this.disposed || view?.audience !== 'gm' || !this.drawsClicks || !this.pointDraft) return null
+    const extendingPathId = this.extendingPathId
+    return { sourceId: view.sourceId, floorId: view.floor.id, tool: this.tool,
+      pointsMm: this.draftPoints.map(point => ({ ...point })), redoPointsMm: this.draftRedoPoints.map(point => ({ ...point })),
+      ...(extendingPathId ? { extendingPathId } : {}) }
+  }
+
+  restoreDraft(snapshot: PointDraftSnapshot2D): boolean {
+    const view = this.view
+    if (this.disposed || view?.audience !== 'gm' || !this.drawsClicks || this.gesture || this.pinch
+      || view.sourceId !== snapshot.sourceId || view.floor.id !== snapshot.floorId || this.tool !== snapshot.tool
+      || !(snapshot.pointsMm.length || snapshot.redoPointsMm.length)
+      || (snapshot.extendingPathId && (!this.isRoadOrBridgeDraft || !snapshot.pointsMm.length || !this.callbacks.onUpdatePathPoints))) return false
+    const isIntegerPoint = ({ x, y }: PointMm) => Number.isSafeInteger(x) && Number.isSafeInteger(y)
+    if (!snapshot.pointsMm.every(isIntegerPoint) || !snapshot.redoPointsMm.every(isIntegerPoint)) return false
+    this.draftPoints = snapshot.pointsMm.map(point => ({ ...point }))
+    this.draftRedoPoints = snapshot.redoPointsMm.map(point => ({ ...point }))
+    this.extendingPathId = snapshot.extendingPathId
+    this.draftClick = undefined
+    this.drawingError = undefined
+    this.reportPointDraft()
+    this.invalidate()
+    return true
+  }
+
+  private pathExtensionError(text: string): false {
+    this.drawingError = { pointMm: this.draftPoints.at(-1)!, text }
+    this.callbacks.onDrawingError?.(text)
+    this.invalidate()
+    return false
+  }
+
+  private finishPathExtension(view: WorldViewV2, id: Id): boolean {
+    const path = this.pathExtensionSource(id)
+    const update = this.callbacks.onUpdatePathPoints
+    const endpoint = path?.centerlineMm.at(-1)
+    if (!path || !endpoint || path.centerlineMm.length < 2 || isLayerLocked(view, path.layerId) || !update) {
+      return this.pathExtensionError('原路径已移除或无法编辑，无法完成续画')
+    }
+    if (!samePoint(endpoint, this.draftPoints[0])) return this.pathExtensionError('原路径末端已移动，无法完成续画')
+    const centerlineMm = [...path.centerlineMm, ...this.draftPoints.slice(1)]
+    if (update(id, centerlineMm) === false) return this.pathExtensionError('未能保存续画，请检查原路径后再试')
+    this.clearPointDraft()
+    this.invalidate()
+    return true
+  }
+
   finishDraft(): boolean {
-    if (!this.drawsClicks || this.view?.audience !== 'gm' || !this.pointDraft?.canFinish) return false
+    const view = this.view
+    if (!this.drawsClicks || view?.audience !== 'gm' || !this.pointDraft?.canFinish) return false
+    if (this.extendingPathId) return this.finishPathExtension(view, this.extendingPathId)
     const tool = this.tool
     const points = this.draftPoints
-    this.draftPoints = []
-    this.draftClick = undefined
-    this.reportPointDraft()
+    this.clearPointDraft()
     if (isRectTool(tool)) this.callbacks.onCreate?.({ tool, polygonMm: points })
     else if (tool === 'wall') {
       const thicknessMm = positiveMm(this.toolConfig.wallThicknessMm, 240)
@@ -1466,8 +1734,20 @@ export class SceneweaveCanvas2DEditor {
   }
 
   undoDraftPoint(): boolean {
-    if (!this.draftPoints.length) return false
-    this.draftPoints.pop()
+    if (this.extendingPathId && this.draftPoints.length === 1) return false
+    const point = this.draftPoints.pop()
+    if (!point) return false
+    this.draftRedoPoints.push(point)
+    this.draftClick = undefined
+    this.reportPointDraft()
+    this.invalidate()
+    return true
+  }
+
+  redoDraftPoint(): boolean {
+    const point = this.draftRedoPoints.pop()
+    if (!point) return false
+    this.draftPoints.push(point)
     this.draftClick = undefined
     this.reportPointDraft()
     this.invalidate()
@@ -1607,6 +1887,21 @@ export class SceneweaveCanvas2DEditor {
       const anchor = !index && kind === 'path' ? original[1] : original[(index + original.length - 1) % original.length]
       const guide = this.pointSnap(raw, { angleFrom: anchor, structure: kind === 'room' ? { kind, ignoreRoomId: id } : undefined })
       const end = guide.pointMm
+      if (kind === 'terrainArea' && insert && !this.shift && this.callbacks.resizeTerrainEdge?.(id)) {
+        const next = index % original.length
+        const edgeEnd = original[next]
+        const dx = edgeEnd.x - anchor.x, dy = edgeEnd.y - anchor.y
+        const length = Math.hypot(dx, dy)
+        if (!length) return
+        const distance = ((end.y - anchor.y) * dx - (end.x - anchor.x) * dy) / length
+        const delta = { x: Math.round(-dy * distance / length), y: Math.round(dx * distance / length) }
+        const points = original.map((p, i) => i === handle.index || i === next ? translated(p, delta) : p)
+        const valid = isSimplePolygonMm(points)
+        g.change = { kind: 'vertices', points, valid }
+        g.guide = { ...guide, invalid: !valid, pointMm: translated(handle.pointMm, delta) }
+        g.hud = valid ? '移动边界 ' + lengthLabel(Math.abs(distance)) : '轮廓无法闭合'
+        return
+      }
       const points = original.toSpliced(index, insert ? 0 : 1, end)
       const distinct = !points.some((p, i) => i > 0 && samePoint(p, points[i - 1]))
       const boundary = kind === 'room' && distinct ? this.areaBoundary(kind, points, id) : undefined
@@ -1710,28 +2005,23 @@ export class SceneweaveCanvas2DEditor {
     } else this.callbacks.onBatchMove?.(items, deltaMm)
   }
 
-  private beginSculpt(view: WorldViewV2, pointerId: number, point: ScreenPoint): TerrainSculptGesture {
+  private beginSculpt(view: WorldViewV2, pointerId: number, point: ScreenPoint): TerrainSculptGesture | null {
     const centerMm = screenToWorldMm(point, this.viewport)
-    const base = view.floor.heightfield ?? createEmptyHeightfield(view.boundsMm, 1000)
-    const brush = this.terrainSculptConfig
-    const config = brush.mode === 'flatten' && brush.targetElevationMm === undefined
-      ? { ...brush, targetElevationMm: sampleHeightfieldMm(base, centerMm.x, centerMm.y) } : brush
-    return { kind: 'sculpt', pointerId, config, base, lastDabMm: centerMm, draft: applyTerrainBrush(base, { ...config, centerMm }) }
-  }
-
-  private sculptPreview(gesture: TerrainSculptGesture, point: ScreenPoint): void {
-    const centerMm = screenToWorldMm(point, this.viewport)
-    if (distance(centerMm, gesture.lastDabMm) < gesture.config.radiusMm * 0.2) return
-    gesture.draft = applyTerrainBrush(gesture.draft, { ...gesture.config, centerMm })
-    gesture.lastDabMm = centerMm
+    const config = this.terrainSculptConfig
+    try {
+      return { kind: 'sculpt', pointerId, config, stroke: beginTerrainStroke(view.floor, centerMm, config) }
+    } catch (error) {
+      this.callbacks.onDrawingError?.(error instanceof Error ? error.message : '无法创建高度场。')
+      return null
+    }
   }
 
   private beginNaturalStroke(view: WorldViewV2, pointerId: number, point: ScreenPoint): NaturalBrushGesture | null {
-    const brush = this.toolConfig.naturalBrush
+    const brush = this.toolConfig.environmentBrush ?? this.toolConfig.naturalBrush
     const nature = view.floor.nature
     const center = screenToWorldMm(point, this.viewport)
     const bounds = view.boundsMm
-    if (!brush || !nature || nature.enabled === false || center.x < bounds.x || center.x > bounds.x + bounds.width
+    if (!brush || (!('channel' in brush) && (!nature || nature.enabled === false)) || center.x < bounds.x || center.x > bounds.x + bounds.width
       || center.y < bounds.y || center.y > bounds.y + bounds.height) return null
     return { kind: 'nature', pointerId, floorId: view.floor.id, stroke: { ...brush, pointsMm: [center] },
       pointSpacingMm: Math.max(20, 1800 / this.viewport.zoomPxPerM) }
@@ -1752,15 +2042,18 @@ export class SceneweaveCanvas2DEditor {
 
   private panPreview(gesture: Extract<Gesture, { kind: 'pan' }>, point: ScreenPoint): void {
     const delta = 1000 / this.viewport.zoomPxPerM
+    if (!samePoint(gesture.startPx, point)) this.fitOnResize = false
     this.viewport.centerMm = {
       x: gesture.centerMm.x - (point.x - gesture.startPx.x) * delta,
       y: gesture.centerMm.y - (point.y - gesture.startPx.y) * delta,
     }
   }
 
-  private endGesture(): void {
+  private endGesture(committing = false): void {
     const gesture = this.gesture
     this.gesture = null
+    if (gesture?.kind === 'sculpt') this.callbacks.onTerrainPreview?.()
+    if (!committing && gesture?.kind === 'nature' && 'channel' in gesture.stroke) this.callbacks.onPreviewEnvironmentStroke?.()
     // Touch capture belongs to the contact, including the transition from a draft to a pinch.
     if (gesture && !this.touches.has(gesture.pointerId) && this.canvas.hasPointerCapture(gesture.pointerId)) {
       this.canvas.releasePointerCapture(gesture.pointerId)
@@ -1768,14 +2061,11 @@ export class SceneweaveCanvas2DEditor {
   }
 
   cancelDraft(): boolean {
-    const active = !!(this.gesture || this.draftClick || this.draftPoints.length)
+    const active = !!(this.gesture || this.draftClick || this.draftPoints.length || this.draftRedoPoints.length)
     this.endGesture()
     this.focusedVertex = undefined
     if (this.pinch) this.pinch = 'await-release'
-    this.draftPoints = []
-    this.draftClick = undefined
-    this.drawingError = undefined
-    this.reportPointDraft()
+    this.clearPointDraft()
     this.invalidate()
     return active
   }
@@ -1856,7 +2146,9 @@ export class SceneweaveCanvas2DEditor {
         const stroke: StrokeGesture = { kind: 'stroke', pointerId, points: [], seed: ++this.strokeNumber, placements: [], brush }
         this.updateStroke(stroke, point)
         this.gesture = stroke
-      } else this.gesture = { kind: 'draw', pointerId, startPx: point, startMm: this.drawingPoint(point).pointMm }
+      } else this.gesture = {
+        kind: 'draw', pointerId, startPx: point, startMm: this.drawingPoint(point).pointMm, straightPath: this.canDragStraightPath,
+      }
     }
     if (this.gesture && event.pointerType !== 'touch') this.canvas.setPointerCapture(pointerId)
     this.refreshHover()
@@ -1873,6 +2165,7 @@ export class SceneweaveCanvas2DEditor {
       if (pinch !== 'await-release' && pinch.ids.includes(event.pointerId)) {
         const [a, b] = pinch.ids
         const frame = pinchFrame(this.touches.get(a)!, this.touches.get(b)!)
+        this.fitOnResize = false
         this.viewport = viewportFromPinch(pinch.viewport, pinch.frame, frame, this.minimumZoom, MAX_ZOOM)
         pinch.frame = frame
         pinch.viewport = this.viewport
@@ -1904,7 +2197,7 @@ export class SceneweaveCanvas2DEditor {
     if (gesture?.kind === 'pan') this.panPreview(gesture, point)
     if (gesture?.kind === 'move') this.movePreview(gesture, point)
     if (gesture?.kind === 'marquee') this.marqueePreview(gesture, point)
-    if (gesture?.kind === 'sculpt') this.sculptPreview(gesture, point)
+    if (gesture?.kind === 'sculpt') gesture.stroke.advance(screenToWorldMm(point, this.viewport))
     this.refreshHover()
     this.invalidate()
   }
@@ -1917,7 +2210,7 @@ export class SceneweaveCanvas2DEditor {
     this.cursor = point.x >= 0 && point.x <= this.viewport.widthPx && point.y >= 0 && point.y <= this.viewport.heightPx ? point : null
     this.shift = event.shiftKey
     this.alt = event.altKey
-    this.endGesture()
+    this.endGesture(true)
     if (gesture.kind === 'geometry') {
       this.geometryPreview(gesture, point)
       if (gesture.clickHit && distance(gesture.startPx, point) < 2) this.selectItems([gesture.clickHit])
@@ -1943,12 +2236,14 @@ export class SceneweaveCanvas2DEditor {
     if (gesture.kind === 'draw') this.commitDrawing(gesture, point)
     if (gesture.kind === 'move') this.finishMove(gesture, point)
     if (gesture.kind === 'sculpt') {
-      this.sculptPreview(gesture, point)
-      if (gesture.draft !== gesture.base) this.callbacks.onCommitHeightfield?.(gesture.draft)
+      const result = gesture.stroke.advance(screenToWorldMm(point, this.viewport), true)
+      if (result !== gesture.stroke.base) this.callbacks.onCommitHeightfield?.(result)
     }
     if (gesture.kind === 'nature') {
       this.advanceNaturalStroke(gesture, point, true)
-      this.callbacks.onCommitNaturalStroke?.(gesture.floorId, gesture.stroke)
+      if ('channel' in gesture.stroke) {
+        if (!this.callbacks.onCommitEnvironmentStroke?.(gesture.floorId, gesture.stroke)) this.callbacks.onPreviewEnvironmentStroke?.()
+      } else this.callbacks.onCommitNaturalStroke?.(gesture.floorId, gesture.stroke)
     }
     if (gesture.kind === 'marquee' && this.view) {
       this.marqueePreview(gesture, point)
@@ -1970,6 +2265,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private onPointerLeave = (): void => {
+    if (this.tool === 'terrain-sculpt') this.callbacks.onTerrainReading?.()
     if (this.gesture) return
     this.cursor = null
     this.refreshHover()
@@ -1985,6 +2281,7 @@ export class SceneweaveCanvas2DEditor {
     if (guide.kind === 'close' || (event.detail === 2 && sameAsLast)) this.finishDraft()
     else if (!sameAsLast) {
       this.draftPoints.push(guide.pointMm)
+      this.draftRedoPoints = []
       this.reportPointDraft()
     }
     this.invalidate()
@@ -1997,10 +2294,22 @@ export class SceneweaveCanvas2DEditor {
     this.cursor = this.screenPoint(event)
     this.alt = event.altKey
     const delta = Math.max(-1500, Math.min(1500, event.deltaY * units))
+    // Coalesce successive wheel events. Only the settled zoom needs the
+    // finest natural tiles and a new set of animated layer buffers.
+    if (this.motion && this.host?.setTimeout) {
+      if (this.wheelEnd !== undefined) this.host.clearTimeout(this.wheelEnd)
+      this.wheelEnd = this.host.setTimeout(() => {
+        this.wheelEnd = undefined
+        this.invalidate()
+      }, 135)
+    }
     this.applyZoom(Math.exp(-0.0018 * delta), this.cursor)
   }
 
   private onKeyDown = (event: KeyboardEvent): void => {
+    // The toolbar can still have focus after a click. Track Space for a subsequent
+    // canvas drag without swallowing native keyboard activation of the focused control.
+    if (event.code === 'Space') this.space = true
     if (this.canvas.ownerDocument.activeElement !== this.canvas) {
       const target = event.target as Element | null
       if (!this.cursor || target?.closest?.('input, textarea, select, button, [contenteditable]')) return
@@ -2014,10 +2323,9 @@ export class SceneweaveCanvas2DEditor {
       this.refreshConstraintPreview()
     } else if (event.code === 'Space') {
       event.preventDefault()
-      this.space = true
     } else if (event.key === 'Escape') {
-      this.cancelDraft()
-      this.invalidate()
+      // Consume only an active drawing or drag. A second Escape can leave the tool.
+      if (this.cancelDraft()) event.preventDefault()
     } else if (event.key === 'Backspace' && this.drawsClicks && this.draftPoints.length) {
       event.preventDefault()
       event.stopImmediatePropagation()
@@ -2063,6 +2371,7 @@ export class SceneweaveCanvas2DEditor {
     this.shift = false
     this.alt = false
     this.space = false
+    this.traceOverlay = false
     this.cursor = null
     this.draftClick = undefined
     this.endGesture()

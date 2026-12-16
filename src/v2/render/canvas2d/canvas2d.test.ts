@@ -1,14 +1,18 @@
 import { describe, expect, it, vi } from 'vitest'
-import { filterWorldForAudience, hexCellCornersMm, isSimplePolygonMm, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
+import { filterWorldForAudience, hexCellCornersMm, isSimplePolygonMm, resolveVisuals, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
   strokeFootprintMm, WorldStore } from '@sceneweave/core'
 import type { OpeningV2, PathV2, PointMm, PropV2, TerrainHeightfieldV2, WallV2, WorldDocumentV2 } from '@sceneweave/core'
-import { applyTerrainBrush, createEmptyHeightfield, encodeHeightfieldRle, sampleHeightfieldMm } from '@sceneweave/terrain'
+import { applyTerrainBrush, createEmptyHeightfield, encodeHeightfieldRle, localEnvironment, sampleHeightfieldMm } from '@sceneweave/terrain'
 import {
-  computePinchViewport, computeSelectionHandles2D, createTextureCache2D, hitTestHandle2D, extractContourSegmentsMm, findClosestWallSnap, hitTestRectWorldView2D, hitTestWorldView2D, renderWorldView2D,
+  computePinchViewport, computeSelectionHandles2D, createTextureCache2D, getPlayerEntrances2D, hitTestHandle2D, extractContourSegmentsMm, findClosestWallSnap, hitTestRectWorldView2D, hitTestWorldView2D, renderWorldView2D,
   renderWorldView2DToCanvas, SceneweaveCanvas2DEditor, screenToWorldMm, snapPointMm, worldMmToScreen,
 } from './index.js'
 import type { Canvas2DEditorOptions, CanvasOverlayDrawContextV2, Editor2DCallbacks, TerrainSculptConfig, TextureCache2D, Tool2D, Viewport2D } from './index.js'
 import { pointBounds, spatialQuery } from './spatial-index2d.js'
+import { daylightPainter } from './daylight.js'
+import { EnvironmentMotion2D } from './environment-motion.js'
+import { renderWorldPositionPreview2D } from './renderer2d.js'
+import { canvasFluidField, paintFluid } from './fluid-paint.js'
 
 const floorId = 'ground'
 const rectangle = (x0: number, y0: number, x1: number, y1: number): PointMm[] =>
@@ -338,7 +342,12 @@ function testEditor(options: Canvas2DEditorOptions, devicePixelRatio?: number, s
     send('pointermove', to, shiftKey)
     send('pointerup', to, shiftKey)
   }
-  return { editor, ctx, doc, host, fills, strokes, labels, send, tap, click, key, drag, touch, wheel, capture }
+  function resize(width: number, height: number) {
+    if (!host) throw new Error('Resize requires a window')
+    Object.assign(rect, { width, height })
+    host.dispatchEvent(new Event('resize'))
+  }
+  return { editor, ctx, doc, host, fills, strokes, labels, send, tap, click, key, drag, touch, wheel, capture, resize, rect }
 }
 
 describe('Canvas2D overview zoom', () => {
@@ -384,6 +393,53 @@ describe('Canvas2D overview zoom', () => {
     expect(editor.getViewport().zoomPxPerM).toBeCloseTo(16)
     editor.zoomBy(0.001)
     expect(editor.getViewport().zoomPxPerM).toBe(8)
+    editor.dispose()
+  })
+
+  it('tracks fit mode and preserves a manual center and zoom through resize and editor recreation', () => {
+    const { editor, resize } = testEditor({}, 1)
+    const initial = editor.getViewport()
+    expect(editor.isViewFitted()).toBe(true)
+    resize(630, 475)
+    const fitted = editor.getViewport()
+    expect(fitted.zoomPxPerM).toBeLessThan(initial.zoomPxPerM)
+    expect(fitted.centerMm).toEqual(initial.centerMm)
+
+    editor.centerOn({ x: 1234, y: 2345 })
+    editor.zoomBy(1.45)
+    const manual = editor.getViewport()
+    expect(editor.isViewFitted()).toBe(false)
+    resize(540, 440)
+    expect(editor.getViewport()).toEqual({ ...manual, widthPx: 540, heightPx: 440 })
+    editor.dispose()
+
+    const remount = testEditor({}, 1, { width: 375, height: 485 })
+    expect(remount.editor.restoreViewport(manual)).toBe(true)
+    expect(remount.editor.isViewFitted()).toBe(false)
+    expect(remount.editor.getViewport()).toEqual({ ...manual, widthPx: 375, heightPx: 485 })
+    remount.resize(345, 450)
+    expect(remount.editor.getViewport()).toEqual({ ...manual, widthPx: 345, heightPx: 450 })
+    remount.editor.fitToView()
+    expect(remount.editor.isViewFitted()).toBe(true)
+    remount.editor.dispose()
+  })
+
+  it('uses the new layout for a touch before a pending resize notification', () => {
+    const current = testEditor({}, 1, { width: 390, height: 150 })
+    const resized = testEditor({}, 1, { width: 390, height: 195 })
+    current.rect.height = 195
+    current.touch('pointerdown', 1, { x: 76, y: 74 })
+    expect(current.editor.getViewport()).toEqual(resized.editor.getViewport())
+    current.editor.dispose()
+    resized.editor.dispose()
+  })
+
+  it('keeps an explicitly restored view even when its center and zoom equal the current fit', () => {
+    const { editor, resize } = testEditor({}, 1)
+    const fitted = editor.getViewport()
+    expect(editor.restoreViewport(fitted)).toBe(true)
+    resize(460, 375)
+    expect(editor.getViewport()).toEqual({ ...fitted, widthPx: 460, heightPx: 375 })
     editor.dispose()
   })
 
@@ -544,6 +600,126 @@ describe('Canvas2D viewport partitioning', () => {
     expect(boundsFor).toHaveBeenCalledTimes(objects.length)
     expect(query(objects, { x: -5400, y: -7950, width: 1, height: 1 })).toEqual([objects[47], objects[381]])
     expect(boundsFor).toHaveBeenCalledTimes(objects.length)
+  })
+
+  it('keeps bank reflections and pier wakes in a still plan only for visible sources', () => {
+    const doc = world()
+    doc.rooms = []
+    doc.walls = []
+    doc.floors[0].boundsMm = { x: 0, y: 0, width: 12000, height: 10000 }
+    doc.terrainAreas = [{ id: 'stream', floorId, kind: 'water', material: 'water-stream', elevationMm: -380,
+      polygonMm: rectangle(1000, 3000, 9500, 6000), priority: 2, visibility: 'public',
+      fluid: { liquid: 'water', mode: 'river', bank: 'auto', centerlineMm: [{ x: 1000, y: 4500 }, { x: 9500, y: 4500 }] } }]
+    doc.paths = [{ id: 'bridge', floorId, kind: 'bridge', widthMm: 1100, elevationMm: 1000, material: 'bridge-timber',
+      centerlineMm: [{ x: 6500, y: 2300 }, { x: 6500, y: 6700 }], visibility: 'public' }]
+    doc.props = [prop('willow', { x: 3000, y: 2650 }, { volumeKind: 'tree', sizeMm: { width: 1900, depth: 1600, height: 3000 } })]
+    const draw = (animated = false) => {
+      const view = filterWorldForAudience(doc, 'player')
+      const { ctx, strokes } = recordingContext()
+      const profile = canvasFluidField(view).profile(view.terrainAreas[0])!
+      paintFluid(ctx, view, profile, 'original', 18, false, view.props, animated)
+      return strokes
+    }
+    const still = draw()
+    expect(still.length).toBeGreaterThan(draw(true).length)
+    expect(still.some(s => s.color === '#153f39')).toBe(true)
+    doc.props[0].visibility = 'gm'
+    doc.paths[0].visibility = 'gm'
+    const hidden = draw()
+    expect(hidden).toEqual(draw(true))
+    expect(hidden.some(s => s.color === '#153f39')).toBe(false)
+    doc.props = []
+    doc.paths = []
+    expect(hidden).toEqual(draw())
+  })
+
+  it('uses the shared clock at the dragged position without scheduling another animation loop', () => {
+    const doc = world()
+    doc.props = [prop('willow', { x: 1200, y: 2400 }, { volumeKind: 'tree' })]
+    doc.environment.visuals3D = { wind: { strength: 110, sway: 85 }, light: { canopy: 72 } }
+    const view = filterWorldForAudience(doc, 'gm')
+    const motion = new EnvironmentMotion2D({ performance: { now: () => 900 } } as Window)
+    const clock = motion.clock = vi.fn(() => ({ grass: 23, water: 7 }))
+    const prepare = vi.spyOn(motion, 'prepare')
+    const old = view.props[0], next = { ...old, positionMm: { x: 2500, y: 2000 } }
+    renderWorldPositionPreview2D(recordingContext().ctx, view, viewport, {}, createTextureCache2D(),
+      { props: new Map([[old, next]]), lights: new Map(), notes: new Map() }, motion)
+    expect(clock).toHaveBeenCalledTimes(1)
+    expect(prepare.mock.calls[0][6]).toBe(true)
+    expect([...prepare.mock.results[0].value.crowns.keys()]).toEqual([next])
+    expect(view.props[0].positionMm).toEqual({ x: 1200, y: 2400 })
+  })
+
+  it('joins a long crown shadow to the fixed trunk, while its branch tips move with the wind', () => {
+    const { ctx } = recordingContext()
+    const view = filterWorldForAudience(world(), 'gm')
+    const tree = prop('elm', { x: 2800, y: 2300 }, { volumeKind: 'tree', sizeMm: { width: 1450, depth: 1200, height: 4400 } })
+    const settings = resolveVisuals({ weather: 'clear', visuals3D: { light: { canopy: 100, elevation: -30 } } })
+    const wind = new Map([[tree, (t: number) => ({ x: 130 * t, y: -20 * t })]])
+    const line = vi.spyOn(ctx, 'lineTo')
+    const cast = daylightPainter(ctx, view, [tree], view.boundsMm, settings, 30, wind)!
+    cast.draw(0)
+    const before = line.mock.calls.slice()
+    line.mockClear()
+    cast.draw(1)
+    expect(line.mock.calls.at(-1)).toEqual(before.at(-1))
+    expect(line.mock.calls[1][0] - before[1][0]).toBeCloseTo(130)
+    expect(line.mock.calls[1][1] - before[1][1]).toBeCloseTo(-20)
+    line.mockClear()
+    daylightPainter(ctx, view, [tree], view.boundsMm, settings, 180)!.drawStill()
+    expect(line).not.toHaveBeenCalled()
+  })
+
+  it('projects exactly the moving crowns and leaves sheltered and distant shadows on the static layer', () => {
+    const { ctx } = recordingContext()
+    const view = filterWorldForAudience(world(), 'gm')
+    const tree = (x: number) => prop(String(x), { x, y: 1000 }, { volumeKind: 'tree',
+      sizeMm: { width: 1000, depth: 1000, height: 2600 } })
+    const props = [tree(500), tree(2000), tree(5000)]
+    const settings = resolveVisuals({ weather: 'clear', visuals3D: { wind: { sway: 90 }, light: { canopy: 60 } } })
+    const host = { performance: { now: () => 0 } } as Window
+    const motion = new EnvironmentMotion2D(host)
+    const local = localEnvironment(view, { channel: 'shelter', radiusMm: 450, softness: 0.5, erase: false,
+      strength: 1, visibility: 'public', pointsMm: [{ x: 2000, y: 1000 }] })
+    const trees = motion.prepare(ctx, view, view.boundsMm, 30, [], undefined, true, props, settings, local)!
+    expect([...trees.crowns.keys()]).toEqual([props[0], props[2]])
+    const light = daylightPainter(ctx, view, props, view.boundsMm, settings, 30, trees.crowns)!
+    const translate = vi.spyOn(ctx, 'translate')
+    light.drawStill()
+    expect(translate).toHaveBeenCalledTimes(1)
+    translate.mockClear()
+    light.draw(0)
+    light.draw(1)
+    expect(translate).toHaveBeenCalledTimes(4)
+    const a = trees.crowns.get(props[0])!(0).x
+    const b = trees.crowns.get(props[0])!(1).x
+    expect(a).not.toBeCloseTo(b)
+    expect(translate.mock.calls[2][0] - translate.mock.calls[0][0]).toBeCloseTo(b - a)
+    expect(motion.prepare(ctx, view, view.boundsMm, 150, [], undefined, true, props, settings)).toBeUndefined()
+    const overview = daylightPainter(ctx, view, props, view.boundsMm, settings, 150)!
+    translate.mockClear()
+    overview.draw(2)
+    expect(translate).not.toHaveBeenCalled()
+    overview.drawStill()
+    expect(translate).toHaveBeenCalledTimes(3)
+  })
+
+  it('shades only existing pixels on a transparent crop while keeping the object itself opaque', () => {
+    const doc = world()
+    doc.props = [prop('crate', { x: 1000, y: 1100 }, { category: 'crate' })]
+    doc.rooms = []
+    doc.walls = []
+    const view = filterWorldForAudience(doc, 'gm')
+    for (const transparentBackground of [true, false]) {
+      const { ctx, fills } = recordingContext()
+      const shadow = { addColorStop: () => {} } as CanvasGradient
+      vi.spyOn(ctx, 'createRadialGradient').mockReturnValue(shadow)
+      renderWorldView2D(ctx, view, viewport, { transparentBackground, showGrid: false })
+      const index = fills.findIndex(f => f.color === shadow)
+      expect(index).toBeGreaterThanOrEqual(0)
+      expect(fills[index].composite).toBe(transparentBackground ? 'source-atop' : 'source-over')
+      expect(fills[index + 1].composite).toBe('source-over')
+    }
   })
 
   it('retains rotated token footprints, nearby labels, lights, shadows and far-reaching sightlines', () => {
@@ -881,6 +1057,20 @@ describe('Canvas2D heightfield contours', () => {
   const frame = { centerMm: { x: 3500, y: 2250 }, widthPx: 900, heightPx: 650, zoomPxPerM: 100 }
   const options = { transparentBackground: true, showGrid: false }
 
+  it.each(['slope', 'elevation', 'off'] as const)('keeps GM analysis mode %s out of player drawings', terrainAnalysis => {
+    const doc = { ...world(), rooms: [], walls: [], props: [] }
+    doc.floors[0].heightfield = hill
+    const view = filterWorldForAudience(doc, 'player')
+    const baseline = recordingContext(), player = recordingContext(), gm = recordingContext()
+    renderWorldView2D(baseline.ctx, view, frame, options)
+    renderWorldView2D(player.ctx, view, frame, { ...options, terrainAnalysis, previewOverlay: { terrainDraft: flat } })
+    expect(player.fills).toEqual(baseline.fills)
+    expect(player.strokes).toEqual(baseline.strokes)
+    renderWorldView2D(gm.ctx, filterWorldForAudience(doc, 'gm'), frame, { ...options, terrainAnalysis })
+    if (terrainAnalysis === 'off') expect(gm.strokes.length).toBeLessThan(baseline.strokes.length)
+    else expect(gm.fills.some(item => item.alpha === 0.68)).toBe(true)
+  })
+
   it('produces no contours for level terrain and keeps zero terrain on the flat rendering path', () => {
     expect(extractContourSegmentsMm(flat)).toEqual([])
     expect(extractContourSegmentsMm({ ...flat, rleMm: [flat.rows * flat.cols, 2000] })).toEqual([])
@@ -973,6 +1163,34 @@ describe('Canvas2D terrain sculpting', () => {
       expect(strokes.at(-1)?.width).toBeCloseTo(1500 / editor.getViewport().zoomPxPerM)
       expect(fills.at(-1)).toMatchObject({ color, alpha: 0.18 })
     }
+    editor.dispose()
+  })
+
+  it('mirrors the 3D brush and the slope axis even on a level draft with analysis off', () => {
+    const onTerrainPreview = vi.fn()
+    const { editor, ctx, doc, strokes, send } = testEditor({ onTerrainPreview })
+    const arc = vi.spyOn(ctx, 'arc')
+    const draft = createEmptyHeightfield(doc.floors[0].boundsMm)
+    editor.setTool(tool)
+    editor.setTerrainSculptConfig({ ...brush, mode: 'slope', hardness: 0.5 }, 'off')
+    const axis = () => strokes.filter(s => s.color === '#68d9bd' && s.path.length === 2).at(-1)?.path
+    editor.setTerrainPreview({ draft, pointMm: end, startMm: start })
+    expect(axis()).toEqual([[0, 0], [2000, 0]])
+    expect(arc).toHaveBeenCalledWith(2000, 0, 800, 0, Math.PI * 2)
+    editor.setTerrainPreview({ draft, pointMm: { x: 1500, y: 500 }, startMm: start })
+    expect(axis()).toEqual([[0, 0], [1500, 500]])
+    expect(onTerrainPreview).not.toHaveBeenCalled()
+    strokes.length = 0
+    editor.setTerrainPreview()
+    expect(strokes.some(s => s.color === '#68d9bd')).toBe(false)
+    send('pointerdown', start)
+    send('pointermove', end)
+    expect(onTerrainPreview).toHaveBeenLastCalledWith(expect.objectContaining({ startMm: start, pointMm: end }))
+    send('pointerup', end)
+    editor.setView(filterWorldForAudience(doc, 'player'))
+    strokes.length = 0
+    editor.setTerrainPreview({ draft, pointMm: end, startMm: start })
+    expect(strokes.some(s => s.color === '#68d9bd')).toBe(false)
     editor.dispose()
   })
 
@@ -1337,6 +1555,49 @@ describe('Canvas2D GM workspace layers and sightlines', () => {
 })
 
 describe('Canvas2D privacy composition', () => {
+  it('raises the reference above room floors for the host only, then restores its saved placement', () => {
+    const doc = world()
+    const asset = { id: 'trace', mimeType: 'image/png' as const, dataUrl: 'data:image/png;base64,AQID' }
+    doc.assets[asset.id] = asset
+    doc.floors[0].underlay = { assetId: asset.id, boundsMm: doc.floors[0].boundsMm, opacity: 0.2, visibility: 'gm' }
+    const image = {} as HTMLImageElement
+    const cache: TextureCache2D = { get: vi.fn(a => a?.id === asset.id ? image : undefined), preload: vi.fn() }
+    const frame = { centerMm: { x: 3500, y: 2200 }, widthPx: 900, heightPx: 650, zoomPxPerM: 100 }
+    const saved = structuredClone(doc.floors[0].underlay)
+    for (const [audience, traceOverlay] of [['gm', true], ['gm', false], ['player', true]] as const) {
+      const { ctx, fills } = recordingContext()
+      const draws: { opacity: number; priorFills: number }[] = []
+      ctx.drawImage = () => { draws.push({ opacity: ctx.globalAlpha, priorFills: fills.length }) }
+      renderWorldView2D(ctx, filterWorldForAudience(doc, audience), frame,
+        { transparentBackground: true, showGrid: false, traceOverlay }, cache)
+      expect(draws).toEqual(audience === 'player' ? [] : traceOverlay
+        ? [{ opacity: 0.65, priorFills: doc.rooms.length }] : [{ opacity: 0.2, priorFills: 0 }])
+    }
+    expect(doc.floors[0].underlay).toEqual(saved)
+  })
+
+  it('uses opaque cover, solid floors and distinct visible door and grid symbols in tactical images', () => {
+    const doc = world()
+    doc.environment.timeOfDay = 'night'
+    doc.walls[0].openings = doc.walls[0].openings.filter(item => item.secret)
+    doc.walls.push({ ...doc.walls[0], id: 'exterior', startMm: { x: 0, y: 0 }, endMm: { x: 4000, y: 0 }, roomIds: ['hall'],
+      openings: [{ ...opening('door', 900), wallId: 'exterior' }, { ...opening('window', 1900), wallId: 'exterior', kind: 'window' }] })
+    doc.privacyMasks = [{ id: 'cover', floorId, polygonMm: rectangle(4300, 300, 6500, 3200), preservePublicRooms: false }]
+    const player = filterWorldForAudience(doc, 'player')
+    expect(getPlayerEntrances2D(player)).toEqual([{ id: 'door', positionMm: { x: 900, y: 0 } }])
+    const frame = { centerMm: { x: 3500, y: 2200 }, widthPx: 900, heightPx: 650, zoomPxPerM: 100 }
+    const { ctx, fills, labels, strokes } = recordingContext()
+    renderWorldView2D(ctx, player, frame, { tacticalContrast: true, entranceOpeningId: 'door' })
+    expect(labels).toEqual(['入口'])
+    expect(fills).toContainEqual({ color: '#14161a', alpha: 1, composite: 'source-over', rule: 'evenodd' })
+    expect(fills.map(fill => fill.color)).toEqual(expect.arrayContaining(['#ffda76', '#a7dce9', '#27363e']))
+    expect(fills.map(fill => fill.color)).not.toContain('rgba(23, 40, 82, 0.34)')
+    expect(strokes.some(stroke => stroke.color === '#526778' && stroke.width > 10 && stroke.alpha > 0.4)).toBe(true)
+    const hidden = recordingContext()
+    renderWorldView2D(hidden.ctx, player, frame, { tacticalContrast: true, entranceOpeningId: 'secret-door', selectedId: 'vault' })
+    expect(hidden.labels).toEqual([])
+  })
+
   it.each(['original', 'lineArt'] as const)('draws the tracing image behind the map at the given opacity in %s', style => {
     const doc = world()
     doc.environment.artStyle2D = style
@@ -1376,8 +1637,8 @@ describe('Canvas2D privacy composition', () => {
       const view = filterWorldForAudience(doc, audience)
       const { ctx, labels } = recordingContext()
       const frame = { centerMm: { x: 3500, y: 2250 }, widthPx: 900, heightPx: 650, zoomPxPerM: 100 }
-      renderWorldView2D(ctx, view, frame, { transparentBackground: true, showGrid: false })
-      expect(labels).toEqual(audience === 'gm' ? ['S'] : [])
+      renderWorldView2D(ctx, view, frame, { transparentBackground: true, showGrid: false, selectedId: 'vault' })
+      expect(labels).toEqual(audience === 'gm' ? ['S', '秘密房间'] : [])
     }
   })
 
@@ -1397,7 +1658,7 @@ describe('Canvas2D privacy composition', () => {
     const frame = { centerMm: { x: 3500, y: 2250 }, widthPx: 900, heightPx: 650, zoomPxPerM: 100 }
     renderWorldView2D(ctx, view, frame, { transparentBackground: true, showGrid: false, showClearanceHints: true,
       clearanceWarnings: [{ positionMm: { x: 5000, y: 1000 }, measuredMm: 250, requiredMm: 950, reason: 'Hidden passage' }] })
-    const tint = fills.findIndex(fill => fill.color === 'rgba(30, 48, 89, 0.45)')
+    const tint = fills.findIndex(fill => fill.color === 'rgba(23, 40, 82, 0.34)' && fill.composite === 'source-atop')
     expect(tint).toBeGreaterThanOrEqual(0)
     const mask = fills.findIndex(fill => fill.color === '#14161a')
     expect(mask).toBeGreaterThan(tint)
@@ -1456,16 +1717,170 @@ describe('Canvas2D drawing gestures', () => {
     touch('pointermove', 2, { x: 500, y: 390 })
     touch('pointerup', 1, { x: 420, y: 320 })
     touch('pointerup', 2, { x: 500, y: 390 })
-    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 2, canFinish: false })
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 2, canFinish: false, canRedo: false })
     click(corners[2])
-    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 3, canFinish: true })
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 3, canFinish: true, canRedo: false })
     expect(editor.undoDraftPoint()).toBe(true)
-    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 2, canFinish: false })
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 2, canFinish: false, canRedo: true })
     click(corners[2])
     click(corners[3])
     expect(editor.finishDraft()).toBe(true)
     expect(onPointDraftChange).toHaveBeenLastCalledWith(null)
     expect(onCreate.mock.calls).toEqual([[{ tool: 'room', polygonMm: corners }]])
+    editor.dispose()
+  })
+
+  it('restores draft points and redo history across GM canvas instances', () => {
+    const original = testEditor({})
+    original.editor.setTool('road', { snapMode: 'free' })
+    const points = corners.slice(0, 3)
+    for (const point of points) original.click(point)
+    expect(original.editor.undoDraftPoint()).toBe(true)
+    const partial = original.editor.getDraftSnapshot()!
+    expect(partial.pointsMm).toEqual(points.slice(0, 2))
+    expect(partial.redoPointsMm).toEqual(points.slice(2))
+    expect(original.editor.undoDraftPoint()).toBe(true)
+    expect(original.editor.undoDraftPoint()).toBe(true)
+    const empty = original.editor.getDraftSnapshot()!
+    expect(empty.pointsMm).toEqual([])
+    expect(empty.redoPointsMm).toEqual([...points].reverse())
+    original.editor.dispose()
+
+    const onCreate = vi.fn(), onPointDraftChange = vi.fn()
+    const { editor, doc } = testEditor({ onCreate, onPointDraftChange })
+    expect(editor.restoreDraft(partial)).toBe(false)
+    editor.setTool('road', { shapeMode: 'freehand' })
+    expect(editor.restoreDraft(partial)).toBe(false)
+    editor.setTool('road', { snapMode: 'free' })
+    editor.setView(filterWorldForAudience(doc, 'player'))
+    expect(editor.restoreDraft(partial)).toBe(false)
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    expect(editor.restoreDraft({ ...partial, sourceId: 'another-map' })).toBe(false)
+    expect(editor.restoreDraft({ ...partial, floorId: 'upstairs' })).toBe(false)
+    expect(editor.restoreDraft({ ...partial, tool: 'bridge' })).toBe(false)
+    expect(editor.restoreDraft(partial)).toBe(true)
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 2, canFinish: true, canRedo: true })
+    expect(editor.getDraftSnapshot()).toEqual(partial)
+    expect(editor.getDraftSnapshot()!.pointsMm[0]).not.toBe(partial.pointsMm[0])
+    expect(editor.restoreDraft(empty)).toBe(true)
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 0, canFinish: false, canRedo: true })
+    expect(onCreate).not.toHaveBeenCalled()
+    expect(editor.undoDraftPoint()).toBe(false)
+    expect(editor.redoDraftPoint()).toBe(true)
+    expect(editor.redoDraftPoint()).toBe(true)
+    expect(editor.redoDraftPoint()).toBe(true)
+    expect(editor.redoDraftPoint()).toBe(false)
+    expect(editor.finishDraft()).toBe(true)
+    expect(onCreate).toHaveBeenCalledExactlyOnceWith({ tool: 'road', centerlineMm: points, widthMm: 1550 })
+    expect(onPointDraftChange).toHaveBeenLastCalledWith(null)
+    expect(editor.getDraftSnapshot()).toBeNull()
+    editor.dispose()
+  })
+
+  it('clears redo history when adding a new point, finishing or canceling the draft', () => {
+    const onPointDraftChange = vi.fn()
+    const { editor, click } = testEditor({ onPointDraftChange })
+    editor.setTool('bridge', { snapMode: 'free' })
+    click(corners[0])
+    click(corners[1])
+    expect(editor.undoDraftPoint()).toBe(true)
+    click(corners[0])
+    expect(editor.redoDraftPoint()).toBe(true)
+    expect(editor.undoDraftPoint()).toBe(true)
+    click(corners[2])
+    expect(editor.redoDraftPoint()).toBe(false)
+    click(corners[3])
+    expect(editor.undoDraftPoint()).toBe(true)
+    expect(editor.finishDraft()).toBe(true)
+    expect(editor.redoDraftPoint()).toBe(false)
+
+    click(corners[0])
+    expect(editor.undoDraftPoint()).toBe(true)
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 0, canFinish: false, canRedo: true })
+    expect(editor.cancelDraft()).toBe(true)
+    expect(onPointDraftChange).toHaveBeenLastCalledWith(null)
+    expect(editor.redoDraftPoint()).toBe(false)
+    expect(editor.cancelDraft()).toBe(false)
+    editor.dispose()
+  })
+
+  it.each(['road', 'bridge'] as const)('drags a straight %s between the previewed snap points from an empty draft', tool => {
+    const onCreate = vi.fn()
+    const { editor, click, send, labels, strokes } = testEditor({ onCreate })
+    const from = { x: 740, y: 640 }, to = { x: 2260, y: 1170 }
+    const start = { x: 500, y: 500 }, end = { x: 2500, y: 1000 }
+    editor.setTool(tool, { snapMode: 'grid', snapMm: 500, pathWidthMm: 700 })
+    send('pointermove', from)
+    expect(labels).toContain('点击定起点 · 拖动可画直线')
+    send('pointerdown', from)
+    send('pointermove', to)
+    expect(labels).toContain('松开确定终点')
+    expect(labels).toContain('2.06 m · 累计 2.06 m')
+    expect(strokes).toContainEqual(expect.objectContaining({ color: '#ffd993', path: [[start.x, start.y], [end.x, end.y]] }))
+    expect(onCreate).not.toHaveBeenCalled()
+    send('pointerup', to)
+    send('click', to)
+    expect(onCreate).toHaveBeenCalledExactlyOnceWith({ tool, centerlineMm: [start, end], widthMm: 700 })
+    expect(editor.getDraftSnapshot()).toBeNull()
+
+    click(start)
+    send('pointerdown', start)
+    send('pointermove', to)
+    send('pointerup', to)
+    send('click', to)
+    expect(onCreate).toHaveBeenCalledTimes(1)
+    expect(editor.getDraftSnapshot()?.pointsMm).toEqual([start])
+    click(to)
+    click(to, false, 2)
+    expect(onCreate).toHaveBeenCalledTimes(2)
+    expect(editor.getDraftSnapshot()).toBeNull()
+    editor.dispose()
+  })
+
+  it('shows solid placed segments, filled vertices and a dashed tentative segment with the next action and lengths', () => {
+    const { editor, click, send, strokes, fills, labels } = testEditor({})
+    const first = { x: 500, y: 500 }, last = { x: 2500, y: 500 }, next = { x: 2500, y: 2000 }
+    editor.setTool('road', { snapMode: 'free' })
+    click(first)
+    expect(labels).toContain('点击添加节点')
+    click(last)
+    expect(labels).toContain('可完成 · 双击终点或按 Enter')
+    strokes.length = fills.length = labels.length = 0
+    send('pointermove', next)
+    expect(strokes).toContainEqual(expect.objectContaining({ color: '#adf1e4', dash: [],
+      path: [[first.x, first.y], [last.x, last.y]] }))
+    expect(strokes).toContainEqual(expect.objectContaining({ color: '#ffd993', dash: expect.any(Array),
+      path: [[last.x, last.y], [next.x, next.y]] }))
+    expect(strokes.find(stroke => stroke.color === '#ffd993')?.dash).toHaveLength(2)
+    expect(fills.filter(fill => fill.color === '#adf1e4')).toHaveLength(2)
+    expect(labels).toContain('可完成 · 点击继续加点')
+    expect(labels).toContain('1.50 m · 累计 3.50 m')
+    expect(editor.getDraftSnapshot()?.pointsMm).toEqual([first, last])
+    editor.dispose()
+  })
+
+  it('keeps the path instructions and measurements inside a compact viewport at its edges', () => {
+    const { editor, ctx, click, labels, send } = testEditor({ autoExpandBounds: true }, 1, { width: 116, height: 180 })
+    const roundRect = vi.spyOn(ctx, 'roundRect')
+    const frame = editor.getViewport()
+    editor.setTool('road', { snapMode: 'free' })
+    click(corners[0])
+    click(corners[1])
+    for (const cursor of [{ x: 1, y: 1 }, { x: frame.widthPx - 1, y: frame.heightPx - 1 }]) {
+      roundRect.mockClear()
+      labels.length = 0
+      send('pointermove', screenToWorldMm(cursor, frame))
+      expect(labels).toContain('可完成 · 点击继续加点')
+      expect(labels.some(text => text.startsWith('扩图至'))).toBe(true)
+      const bounds = roundRect.mock.calls.slice(-3)
+      expect(bounds).toHaveLength(3)
+      for (const [x, y, width, height] of bounds) {
+        expect(x).toBeGreaterThanOrEqual(0)
+        expect(y).toBeGreaterThanOrEqual(0)
+        expect(x + width).toBeLessThanOrEqual(frame.widthPx)
+        expect(y + height).toBeLessThanOrEqual(frame.heightPx)
+      }
+    }
     editor.dispose()
   })
 
@@ -1490,7 +1905,7 @@ describe('Canvas2D drawing gestures', () => {
     const points = [...corners.slice(0, 3), { x: corners[0].x, y: corners[0].y + 600 }]
     for (const point of points) click(point)
     expect(onCreate).not.toHaveBeenCalled()
-    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 4, canFinish: true })
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 4, canFinish: true, canRedo: false })
     expect(editor.finishDraft()).toBe(true)
     expect(onCreate).toHaveBeenCalledWith({ tool: 'room', polygonMm: points })
     editor.dispose()
@@ -1506,7 +1921,7 @@ describe('Canvas2D drawing gestures', () => {
     editor.setTool('room', { shapeMode: 'polygon', snapMode: 'free' })
     for (const point of rectangle(4000, 900, 6500, 4000)) click(point)
     expect(labels).toContain('轮廓无法闭合')
-    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 4, canFinish: false })
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 4, canFinish: false, canRedo: false })
     expect(editor.finishDraft()).toBe(false)
     expect(editor.cancelDraft()).toBe(true)
     expect(onCreate).not.toHaveBeenCalled()
@@ -1979,6 +2394,165 @@ describe('Canvas2D floor expansion', () => {
     })
     expect(fills.some(fill => fill.color === 'rgba(101, 214, 192, 0.24)')).toBe(false)
     expect(labels.some(text => text.startsWith('扩图至'))).toBe(false)
+  })
+})
+
+describe('Canvas2D path extension', () => {
+  const endpoint = { x: 3750, y: 4500 }
+  const first = { x: 5500, y: 4600 }, second = { x: 6450, y: 4050 }
+
+  function originalPath(kind: 'road' | 'bridge' = 'road'): PathV2 {
+    return {
+      id: 'trail', floorId, kind, centerlineMm: [{ x: 1400, y: 4100 }, { x: 2600, y: 4100 }, endpoint],
+      widthMm: 870, elevationMm: 100, material: 'stone-floor', visibility: 'public',
+    }
+  }
+
+  it.each(['road', 'bridge'] as const)('extends a %s at its exact endpoint and commits in one undo step', kind => {
+    let store: WorldStore
+    const onCreate = vi.fn(), onPointDraftChange = vi.fn()
+    const onUpdatePathPoints = vi.fn((id: string, points: PointMm[]) => store.updatePath(id, { centerlineMm: points }))
+    const { editor, doc, click, send, strokes } = testEditor({ onCreate, onPointDraftChange, onUpdatePathPoints })
+    const path = originalPath(kind)
+    store = new WorldStore({ ...doc, paths: [path] })
+    editor.setView(filterWorldForAudience(store.getSnapshot(), 'gm'))
+    editor.setTool(kind, { shapeMode: 'polygon', snapMode: 'free', pathWidthMm: 2400 })
+
+    expect(editor.beginPathExtension(path.id)).toBe(true)
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 0, canFinish: false, canRedo: false, extendingPathId: path.id })
+    expect(editor.getDraftSnapshot()).toMatchObject({ extendingPathId: path.id, pointsMm: [endpoint] })
+    expect(editor.finishDraft()).toBe(false)
+    expect(editor.undoDraftPoint()).toBe(false)
+    click(first)
+    expect(editor.cancelDraft()).toBe(true)
+    expect(store.getSnapshot().paths).toEqual([path])
+    expect(store.canUndo()).toBe(false)
+    expect(onUpdatePathPoints).not.toHaveBeenCalled()
+    expect(onPointDraftChange).toHaveBeenLastCalledWith(null)
+
+    expect(editor.beginPathExtension(path.id)).toBe(true)
+    click(first)
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 1, canFinish: true, canRedo: false, extendingPathId: path.id })
+    expect(editor.undoDraftPoint()).toBe(true)
+    expect(editor.undoDraftPoint()).toBe(false)
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 0, canFinish: false, canRedo: true, extendingPathId: path.id })
+    expect(editor.redoDraftPoint()).toBe(true)
+    strokes.length = 0
+    send('pointermove', second)
+    expect(strokes).toContainEqual(expect.objectContaining({ color: 'rgba(101, 214, 192, 0.28)', width: path.widthMm,
+      path: [[endpoint.x, endpoint.y], [first.x, first.y]] }))
+    expect(strokes).toContainEqual(expect.objectContaining({ color: 'rgba(255, 217, 147, 0.16)', width: path.widthMm,
+      path: [[first.x, first.y], [second.x, second.y]] }))
+    click(second)
+    expect(editor.finishDraft()).toBe(true)
+    const fullLine = [...path.centerlineMm, first, second]
+    expect(onUpdatePathPoints).toHaveBeenCalledExactlyOnceWith(path.id, fullLine)
+    expect(onCreate).not.toHaveBeenCalled()
+    expect(store.getSnapshot().paths).toEqual([{ ...path, centerlineMm: fullLine }])
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot().paths).toEqual([path])
+    expect(store.canUndo()).toBe(false)
+    expect(editor.getDraftSnapshot()).toBeNull()
+    editor.dispose()
+  })
+
+  it('starts only on an editable path matching the current GM tool, with no other draft', () => {
+    const path = originalPath()
+    const { editor, doc, click } = testEditor({ onUpdatePathPoints: vi.fn() })
+    doc.paths = [path]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    expect(editor.beginPathExtension(path.id)).toBe(false)
+    editor.setTool('bridge')
+    expect(editor.beginPathExtension(path.id)).toBe(false)
+    editor.setTool('road', { shapeMode: 'freehand' })
+    expect(editor.beginPathExtension(path.id)).toBe(false)
+    editor.setTool('road', { snapMode: 'free' })
+    expect(editor.beginPathExtension('missing')).toBe(false)
+    editor.setView(filterWorldForAudience(doc, 'player'))
+    expect(editor.beginPathExtension(path.id)).toBe(false)
+    doc.floors.push({ ...doc.floors[0], id: 'upper', index: 1 })
+    editor.setView(filterWorldForAudience(doc, 'gm', 'upper'))
+    expect(editor.beginPathExtension(path.id)).toBe(false)
+    doc.paths[0] = { ...path, layerId: 'paths' }
+    doc.layers = [{ id: 'paths', name: 'Paths', visible: true, locked: true, order: 0 }]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    expect(editor.beginPathExtension(path.id)).toBe(false)
+    doc.paths[0] = path
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    click(first)
+    expect(editor.beginPathExtension(path.id)).toBe(false)
+    expect(editor.undoDraftPoint()).toBe(true)
+    expect(editor.beginPathExtension(path.id)).toBe(false)
+    editor.cancelDraft()
+    expect(editor.beginPathExtension(path.id)).toBe(true)
+    expect(editor.beginPathExtension(path.id)).toBe(false)
+    editor.dispose()
+
+    const readOnly = testEditor({})
+    readOnly.editor.setView(filterWorldForAudience(doc, 'gm'))
+    readOnly.editor.setTool('road')
+    expect(readOnly.editor.beginPathExtension(path.id)).toBe(false)
+    readOnly.editor.dispose()
+  })
+
+  it.each(['moved', 'removed', 'hidden', 'locked'] as const)('keeps the extension draft when the source path was %s', change => {
+    const onUpdatePathPoints = vi.fn(), onDrawingError = vi.fn()
+    const { editor, doc, click, labels } = testEditor({ onUpdatePathPoints, onDrawingError })
+    const path = { ...originalPath(), layerId: 'paths' }
+    doc.paths = [path]
+    doc.layers = [{ id: 'paths', name: 'Paths', visible: true, locked: false, order: 0 }]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setTool('road', { snapMode: 'free' })
+    expect(editor.beginPathExtension(path.id)).toBe(true)
+    click(first)
+    const draft = editor.getDraftSnapshot()
+    if (change === 'moved') doc.paths[0] = { ...path, centerlineMm: [...path.centerlineMm.slice(0, -1), { x: 3800, y: 4550 }] }
+    else if (change === 'removed') doc.paths = []
+    else doc.layers[0] = { ...doc.layers[0], visible: change !== 'hidden', locked: change === 'locked' }
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    expect(editor.finishDraft()).toBe(false)
+    const message = change === 'moved' ? '原路径末端已移动，无法完成续画' : '原路径已移除或无法编辑，无法完成续画'
+    expect(onDrawingError).toHaveBeenCalledExactlyOnceWith(message)
+    expect(labels).toContain(message)
+    expect(onUpdatePathPoints).not.toHaveBeenCalled()
+    expect(editor.getDraftSnapshot()).toEqual(draft)
+    editor.dispose()
+  })
+
+  it('restores the original anchor and redo points after switching tools and preserves the draft after a rejected update', () => {
+    const path = originalPath()
+    const original = testEditor({ onUpdatePathPoints: vi.fn() })
+    original.doc.paths = [path]
+    original.editor.setView(filterWorldForAudience(original.doc, 'gm'))
+    original.editor.setTool('road', { snapMode: 'free' })
+    expect(original.editor.beginPathExtension(path.id)).toBe(true)
+    original.click(first)
+    original.click(second)
+    expect(original.editor.undoDraftPoint()).toBe(true)
+    const draft = original.editor.getDraftSnapshot()!
+    original.editor.setTool('select')
+    expect(original.editor.getDraftSnapshot()).toBeNull()
+    original.editor.dispose()
+
+    const onUpdatePathPoints = vi.fn().mockReturnValueOnce(false)
+    const onPointDraftChange = vi.fn(), onDrawingError = vi.fn()
+    const { editor } = testEditor({ onUpdatePathPoints, onPointDraftChange, onDrawingError })
+    const centerlineMm = [{ x: 1600, y: 4000 }, ...path.centerlineMm.slice(1)]
+    original.doc.paths[0] = { ...path, centerlineMm }
+    editor.setView(filterWorldForAudience(original.doc, 'gm'))
+    editor.setTool('road', { snapMode: 'free' })
+    expect(editor.restoreDraft(draft)).toBe(true)
+    expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 1, canFinish: true, canRedo: true, extendingPathId: path.id })
+    expect(editor.finishDraft()).toBe(false)
+    expect(onUpdatePathPoints).toHaveBeenLastCalledWith(path.id, [...centerlineMm, first])
+    expect(onDrawingError).toHaveBeenCalledExactlyOnceWith('未能保存续画，请检查原路径后再试')
+    expect(editor.getDraftSnapshot()).toEqual(draft)
+    expect(editor.redoDraftPoint()).toBe(true)
+    expect(editor.finishDraft()).toBe(true)
+    expect(onUpdatePathPoints).toHaveBeenLastCalledWith(path.id, [...centerlineMm, first, second])
+    expect(onUpdatePathPoints).toHaveBeenCalledTimes(2)
+    expect(editor.getDraftSnapshot()).toBeNull()
+    editor.dispose()
   })
 })
 

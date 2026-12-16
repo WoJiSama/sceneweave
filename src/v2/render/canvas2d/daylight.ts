@@ -1,0 +1,148 @@
+import type { BoundsMm, PropV2, resolveVisuals, WorldViewV2 } from '@sceneweave/core'
+import { cloudDensity, cloudOffset, cloudSize, cloudSpanMm, isWindTree, mapLight } from '@sceneweave/terrain'
+import type { CrownMotion } from './environment-motion.js'
+
+type Context = CanvasRenderingContext2D
+const skies = new WeakMap<Document, HTMLCanvasElement>()
+const shadeTiles = new WeakMap<Document, HTMLCanvasElement>()
+
+function shade(ctx: Context) {
+  const base = ctx.createRadialGradient(0, 0, 0.12, 0, 0, 0.55)
+  base.addColorStop(0, 'rgba(12,26,39,0.38)')
+  base.addColorStop(0.72, 'rgba(12,26,39,0.27)')
+  base.addColorStop(1, 'rgba(12,26,39,0)')
+  ctx.fillStyle = base
+  ctx.fillRect(-0.56, -0.56, 1.12, 1.12)
+}
+
+function shadeTile(doc: Document) {
+  let tile = shadeTiles.get(doc)
+  if (!tile) {
+    tile = doc.createElement('canvas')
+    tile.width = tile.height = 56
+    const ctx = tile.getContext('2d')!
+    ctx.setTransform(50, 0, 0, 50, 28, 28)
+    shade(ctx)
+    shadeTiles.set(doc, tile)
+  }
+  return tile
+}
+
+function cloudTile(doc: Document) {
+  const previous = skies.get(doc)
+  if (previous) return previous
+  const tile = doc.createElement('canvas')
+  tile.width = tile.height = cloudSize
+  const ctx = tile.getContext('2d')!
+  const pixels = ctx.createImageData(cloudSize, cloudSize)
+  const density = cloudDensity()
+  for (let i = 0; i < density.length; i++) {
+    const k = i * 4
+    pixels.data[k] = 29
+    pixels.data[k + 1] = 45
+    pixels.data[k + 2] = 75
+    pixels.data[k + 3] = density[i]
+  }
+  ctx.putImageData(pixels, 0, 0)
+  skies.set(doc, tile)
+  return tile
+}
+
+/** Outdoor light is cast before room floors, grid, objects, masks and handles. */
+export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly PropV2[], visible: BoundsMm,
+  settings: ReturnType<typeof resolveVisuals>, pixel: number, crowns?: ReadonlyMap<PropV2, CrownMotion>) {
+  const sun = mapLight(view.environment, settings.light)
+  const grass = view.floor.nature?.enabled === false ? undefined : view.floor.nature?.grass
+  const density = settings.light.canopy / 100
+  const trees = density && sun.opacity ? props.filter(isWindTree) : []
+  const cloud = settings.air.clouds && settings.light.sun && ctx.canvas?.ownerDocument
+    ? cloudTile(ctx.canvas.ownerDocument) : undefined
+  if (!cloud && !trees.length) return
+  const shadows = trees.map(prop => {
+    const { x, y } = prop.positionMm
+    const scale = prop.scale ?? 1
+    const height = prop.sizeMm.height * scale
+    const travel = Math.min(3500, sun.length * height * 0.57)
+    const width = prop.sizeMm.width * scale
+    const depth = prop.sizeMm.depth * scale
+    const trunk = travel > Math.max(pixel * 5, Math.min(width, depth) * 0.36) && Math.max(width, depth) > pixel * 22
+      ? Math.min(width, depth, height * 0.55) : 0
+    return { x: x + travel * sun.shadowX, y: y + travel * sun.shadowY, width, depth, trunk, base: prop.positionMm,
+      angle: prop.rotationDeg * Math.PI / 180, phase: (prop.modelSeed ?? 0) + x * 0.0013 + y * 0.0007,
+      offset: crowns?.get(prop) }
+  })
+  // Moving clouds must not rebuild a whole forest of radial gradients every frame.
+  const live = shadows.filter(s => s.offset)
+  const still = shadows.filter(s => !s.offset)
+  const moving = !!(cloud && settings.air.drift) || live.length > 0
+  const draw = (time: number) => {
+    ctx.save()
+    if (cloud) {
+      const shift = cloudOffset(grass?.windAngleDeg, settings, time)
+      const span = cloudSpanMm
+      const ox = shift.x + span * Math.floor((visible.x - shift.x) / span)
+      const oy = shift.y + span * Math.floor((visible.y - shift.y) / span)
+      ctx.globalAlpha = settings.air.clouds * 0.0032 * Math.min(1, settings.light.sun / 100)
+      const pattern = ctx.createPattern(cloud, 'repeat')
+      if (pattern) {
+        ctx.save()
+        ctx.translate(ox, oy)
+        ctx.scale(span / cloudSize, span / cloudSize)
+        ctx.fillStyle = pattern
+        ctx.fillRect(0, 0, (visible.width / span + 1) * cloudSize, (visible.height / span + 1) * cloudSize)
+        ctx.restore()
+      }
+    }
+    ctx.restore()
+    project(live, time)
+  }
+  function project(trees: typeof shadows, time: number) {
+    for (const tree of trees) {
+      const { x, y, width, depth, phase, trunk, base } = tree
+      const shift = tree.offset?.(time)
+      const cx = x + (shift?.x ?? 0), cy = y + (shift?.y ?? 0)
+      ctx.save()
+      ctx.globalAlpha = Math.min(1, sun.opacity * density)
+      if (trunk) {
+        // The trunk stays rooted as wind displaces the crown and the ends of the branches.
+        const dx = cx - base.x, dy = cy - base.y
+        const nx = -sun.shadowY * trunk, ny = sun.shadowX * trunk
+        const fork = 0.40 + Math.sin(phase) * 0.09
+        ctx.fillStyle = 'rgba(12,26,39,0.26)'
+        ctx.beginPath()
+        ctx.moveTo(base.x + nx * 0.055, base.y + ny * 0.055)
+        ctx.lineTo(base.x + dx * fork + nx * 0.04, base.y + dy * fork + ny * 0.04)
+        ctx.lineTo(cx + nx * 0.25, cy + ny * 0.25)
+        ctx.lineTo(base.x + dx * (fork + 0.13), base.y + dy * (fork + 0.13))
+        ctx.lineTo(cx - nx * 0.25, cy - ny * 0.25)
+        ctx.lineTo(base.x + dx * fork - nx * 0.04, base.y + dy * fork - ny * 0.04)
+        ctx.lineTo(base.x - nx * 0.055, base.y - ny * 0.055)
+        ctx.closePath()
+        ctx.fill()
+      }
+      ctx.translate(cx, cy)
+      ctx.rotate(tree.angle)
+      ctx.scale(width, depth)
+      if (Math.max(width, depth) <= pixel * 22 && ctx.canvas?.ownerDocument) {
+        ctx.drawImage(shadeTile(ctx.canvas.ownerDocument), -0.56, -0.56, 1.12, 1.12)
+      } else shade(ctx)
+      if (density < 1 && width > pixel * 18) {
+        ctx.globalAlpha *= (1 - density) * 0.65
+        ctx.fillStyle = '#efefb4'
+        ctx.beginPath()
+        for (let j = 0; j < 23; j++) {
+          const a = j * 2.4 + phase * 0.31
+          const radius = 0.066 + Math.sqrt(j / 24) * 0.33
+          const flutter = shift ? Math.cos(a * 3) / width : 0
+          const px = Math.cos(a) * radius + flutter * (shift?.x ?? 0)
+          const py = Math.sin(a) * radius + flutter * (shift?.y ?? 0)
+          ctx.moveTo(px, py)
+          ctx.ellipse(px, py, 0.021 + 0.015 * Math.sin(a * 5), 0.017, a, 0, 2 * Math.PI)
+        }
+        ctx.fill()
+      }
+      ctx.restore()
+    }
+  }
+  return { moving, draw, drawStill: () => project(still, 0) }
+}

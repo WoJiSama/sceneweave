@@ -1,5 +1,5 @@
-import type { ArtStyle2D, FluidContactBankV2, PointMm, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
-import { createFluidField, type FluidBoundarySegment, type FluidProfile } from '@sceneweave/terrain'
+import type { ArtStyle2D, BoundsMm, FluidContactBankV2, PointMm, PropV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
+import { createFluidField, isWindTree, type LocalEnvironment, measureFluidBridgeDeckMm, type FluidBoundarySegment, type FluidProfile } from '@sceneweave/terrain'
 
 // Caches belong to the filtered view, never to the source id shared by GM and player.
 const fields = new WeakMap<WorldViewV2, ReturnType<typeof createFluidField>>()
@@ -29,6 +29,103 @@ interface FieldStroke {
   direction: PointMm
   length: number
   intensity: number
+  speed: number
+  clearance: number
+}
+
+interface Wake { x: number; y: number; angle: number; width: number; reach: number; speed: number }
+
+function pierWakes(view: WorldViewV2, profile: FluidProfile): Wake[] {
+  const result: Wake[] = []
+  if (!profile.hasReliableFlow || profile.settings.liquid === 'lava' || !profile.settings.speedMmPerSec) return result
+  for (const path of view.paths) {
+    if (path.kind !== 'bridge') continue
+    const deck = measureFluidBridgeDeckMm(path, () => undefined)
+    for (const { centerMm: { x, y }, widthMm } of deck?.piers ?? []) {
+      const source = profile.sample(x, y)
+      if (!source.visible || !source.obstacle01) continue
+      const { flow } = source
+      if (!flow.x && !flow.y) continue
+      let reach = 0
+      for (let t = 180; t <= 1450; t += 120) {
+        const water = profile.sample(x + t * flow.x, y + t * flow.y)
+        if (!water.visible || water.distanceToBankMm < 125 + t * 0.18) break
+        reach = t
+      }
+      if (reach > 350) result.push({ x, y, width: widthMm, angle: Math.atan2(flow.y, flow.x),
+        reach, speed: profile.settings.speedMmPerSec })
+      if (result.length >= 48) return result
+    }
+  }
+  return result
+}
+
+/** Broken strokes on the water side of the nearest visible bank. Use the
+ * filtered plan symbols, never a rendered image of the surrounding map. */
+function bankReflections(ctx: Context, profile: FluidProfile, props: readonly PropV2[], style: ArtStyle2D, pixel: number) {
+  const bounds = profile.boundsMm
+  for (const prop of props) {
+    if (prop.token || prop.roomId) continue
+    const tree = isWindTree(prop)
+    if (!tree && prop.volumeKind !== 'rock' && prop.category !== 'boulder') continue
+    const { x, y } = prop.positionMm
+    const scale = prop.scale ?? 1
+    const radius = Math.min(2400, Math.max(prop.sizeMm.width, prop.sizeMm.depth) * scale * 0.5)
+    const reach = radius + Math.min(tree ? 1800 : 550, prop.sizeMm.height * scale * 0.46)
+    if (radius < 4 * pixel || x < bounds.x - reach || y < bounds.y - reach ||
+      x > bounds.x + bounds.width + reach || y > bounds.y + bounds.height + reach) continue
+    const edge = profile.nearestBank(prop.positionMm, reach)
+    if (!edge || edge.kind !== 'shore') continue
+    const source = profile.sample(x, y)
+    const bank = source.bankPointMm
+    if (!bank || source.inside || source.distanceToBankMm >= reach) continue
+    const depth = Math.min(tree ? 2050 : 820, (reach - source.distanceToBankMm) * 0.88)
+    if (depth < 4 * pixel) continue
+    const rand = randomSequence(Math.imul(x, 31) ^ y)
+    const n = edge.outward
+    const bands = Math.min(22, Math.floor(depth / Math.max(55, pixel * 1.65)))
+    ctx.save()
+    ctx.translate(bank.x, bank.y)
+    ctx.rotate(Math.atan2(n.x, -n.y))
+    ctx.strokeStyle = colourFor(style, tree ? '#153f39' : '#253443')
+    for (let i = 0; i < bands; i++) {
+      const t = (i + 0.5) / bands, d = t * depth
+      if (!profile.sample(bank.x - n.x * d, bank.y - n.y * d).visible) break
+      const width = radius * (0.28 + 0.48 * Math.sin(t * Math.PI)) * (0.68 + 0.32 * rand())
+      const drift = width * (rand() - 0.5) * 0.58
+      ctx.lineWidth = depth / bands * (0.45 + rand() * 0.52)
+      ctx.globalAlpha = (0.20 + 0.14 * rand()) * (1 - t * t)
+      const split = drift + width * (rand() - 0.5)
+      const wave = (rand() - 0.5) * Math.min(depth * 0.12, 175)
+      ctx.beginPath()
+      ctx.moveTo(drift - width, d)
+      ctx.quadraticCurveTo(drift - width * 0.6, d - wave, split - width * rand() * 0.28, d)
+      ctx.moveTo(split + width * rand() * 0.36, d + wave * 0.6)
+      ctx.quadraticCurveTo(drift + width * 0.6, d + wave, drift + width, d)
+      ctx.stroke()
+    }
+    ctx.restore()
+  }
+}
+
+function drawWakes(ctx: Context, wakes: Wake[], seconds: number, pixel: number) {
+  for (const { x, y, angle, width, reach, speed } of wakes) {
+    ctx.save()
+    ctx.translate(x, y)
+    ctx.rotate(angle)
+    for (const side of [-1, 1]) for (let i = 0; i < 3; i++) {
+      const phase = (seconds * speed / reach + i / 3) % 1
+      const t = reach * phase
+      const edge = (width * 0.38 + t * 0.16) * side
+      ctx.globalAlpha = 0.68 * Math.sin(Math.PI * phase)
+      ctx.lineWidth = Math.max(pixel, 26 * (1 - phase))
+      ctx.beginPath()
+      ctx.moveTo(t * 0.55, edge * 0.75)
+      ctx.quadraticCurveTo(t * 0.89, edge * 1.15, t, edge)
+      ctx.stroke()
+    }
+    ctx.restore()
+  }
 }
 
 const strokes = new WeakMap<FluidProfile, FieldStroke[]>()
@@ -59,10 +156,75 @@ function flowStrokes(profile: FluidProfile, area: TerrainAreaV2) {
     const still = mode === 'still' || !sample.speedMmPerSec
     const direction = still ? { x: 1, y: 0.12 * Math.sin(origin.x / 1020) } : sample.flow
     const length = Math.min(sample.distanceToBankMm * 1.3, (still ? 120 : 260) + rand() * 470)
-    marks.push({ origin, direction, length, intensity: 0.24 + 0.76 * rand() })
+    marks.push({ origin, direction, length, intensity: 0.24 + 0.76 * rand(), speed: still ? 0 : sample.speedMmPerSec,
+      clearance: Math.min(1150, sample.distanceToBankMm * 0.88) })
   }
   strokes.set(profile, marks)
   return marks
+}
+
+/** Moving highlights use the same sampled flow, bank clearance and obstacles as the static ink.
+ * Short strokes fade before crossing their local reach, including at reversals and bends. */
+export function waterPainter(view: WorldViewV2, areas: TerrainAreaV2[], visible: BoundsMm, pixel: number, local?: LocalEnvironment) {
+  if (pixel >= 150 || !areas.length) return
+  const field = canvasFluidField(view)
+  const rain = view.environment.weather === 'rain'
+  const groups: { marks: FieldStroke[]; wakes: Wake[]; showers: boolean; color: string; brightness: number }[] = []
+  let budget = 1600
+  for (const area of areas) {
+    const profile = field.profile(area)
+    if (!profile) continue
+    const { ripple, glint, liquid } = profile.settings
+    const showers = rain && liquid === 'water'
+    if (!ripple && !showers && liquid !== 'lava') continue
+    const marks = flowStrokes(profile, area).filter(({ origin: { x, y }, length }) => length >= pixel * 2 &&
+      x >= visible.x - 1200 && y >= visible.y - 1200 && x <= visible.x + visible.width + 1200 && y <= visible.y + visible.height + 1200)
+      .slice(0, budget)
+    const wakes = pixel < 90 ? pierWakes(view, profile) : []
+    if (!marks.length && !wakes.length) continue
+    groups.push({ marks, wakes, showers, color: colourFor(view.environment.artStyle2D, liquids[liquid][2]),
+      brightness: liquid === 'lava' ? 0.76 : Math.min(0.94, ripple * (0.72 + glint)) })
+    budget -= marks.length
+    if (!budget) break
+  }
+  if (!groups.length) return
+  return (ctx: Context, seconds: number, wind: PointMm) => {
+    ctx.save()
+    ctx.lineCap = 'round'
+    ctx.lineWidth = Math.max(16, pixel * 1.05)
+    for (const { marks, wakes, showers, color, brightness } of groups) {
+      ctx.strokeStyle = color
+      drawWakes(ctx, wakes, seconds, pixel)
+      for (const { origin, direction, clearance, intensity, length, speed } of marks) {
+        const phase = intensity * 37
+        const span = Math.min(length * 0.64, clearance * 0.72)
+        const travel = 2 * clearance - span
+        const life = (phase + seconds * (speed ? Math.min(1.55, speed / travel) : 0.36)) % 1
+        const alpha = Math.sin(life * Math.PI)
+        const offset = speed ? (life - 0.5) * travel : Math.sin(seconds * 1.62 + phase) * span * 0.20
+        const x = origin.x + direction.x * offset, y = origin.y + direction.y * offset
+        const distance = (x * wind.x + y * wind.y) / Math.max(0.01, Math.hypot(wind.x, wind.y))
+        const gust = Math.sin(distance * 0.00148 - seconds * 2.1)
+        const cross = Math.sin(phase + seconds * 1.56) * (0.13 + 0.08 * gust) * (1 - (local?.shelter(x, y) ?? 0))
+        const dx = (direction.x + wind.x * cross) * span * 0.46
+        const dy = (direction.y + wind.y * cross) * span * 0.46
+        ctx.globalAlpha = brightness * alpha * (0.51 + intensity * 0.49)
+        ctx.beginPath()
+        ctx.moveTo(x - dx, y - dy)
+        ctx.quadraticCurveTo(x - dy * 0.31, y + dx * 0.31, x + dx, y + dy)
+        ctx.stroke()
+        if (showers && pixel < 85) {
+          const age = (phase + seconds * 0.93) % 1
+          if (age >= 0.55) continue
+          ctx.globalAlpha = 0.48 * (1 - age / 0.55)
+          ctx.beginPath()
+          ctx.arc(origin.x, origin.y, Math.min(clearance, 160) * age / 0.55, 0, Math.PI * 2)
+          ctx.stroke()
+        }
+      }
+    }
+    ctx.restore()
+  }
 }
 
 function drawGlints(ctx: Context, profile: FluidProfile, area: TerrainAreaV2, pixel: number, colour: string, ink: boolean) {
@@ -256,7 +418,8 @@ function colourFor(style: ArtStyle2D, colour: string) {
 }
 
 /** The caller clips to the authored polygon. Only solid contacts generate shoreline strokes. */
-export function paintFluid(ctx: Context, profile: FluidProfile, area: TerrainAreaV2, style: ArtStyle2D, pixel: number, hide: boolean) {
+export function paintFluid(ctx: Context, view: WorldViewV2, profile: FluidProfile, style: ArtStyle2D, pixel: number,
+  hide: boolean, props: readonly PropV2[], animated: boolean) {
   const { liquid, depthMm, opacity, foam, wetness } = profile.settings
   const ink = style === 'lineArt', lava = liquid === 'lava'
   const [deep, shallows, light] = ink ? ['#e7eceb', '#faf9f2', '#544e43'] : liquids[liquid].map(c => colourFor(style, c))
@@ -294,7 +457,14 @@ export function paintFluid(ctx: Context, profile: FluidProfile, area: TerrainAre
       ctx.stroke()
     }
   }
-  drawGlints(ctx, profile, area, pixel, light, ink)
+  if (!ink && !lava && pixel < 90) {
+    bankReflections(ctx, profile, props, style, pixel)
+    if (!animated && profile.settings.ripple) {
+      ctx.strokeStyle = light
+      drawWakes(ctx, pierWakes(view, profile), 0, pixel)
+    }
+  }
+  drawGlints(ctx, profile, profile.area, pixel, light, ink)
   for (const [bank, segments] of groups) {
     const base = lava ? ['#301e28', '#49363b', '#ea7736'] : banks[bank]
     const colours = ink ? ['#685e4f', '#e5e0d3', '#9d968b'] : base.map(c => colourFor(style, c))
