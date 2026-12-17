@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
 import type { BoundsMm, PointMm, WorldViewV2 } from '@sceneweave/core'
-import { createTextureCache2D, renderWorldView2D, screenToWorldMm, worldMmToScreen, type CanvasOverlayDrawerV2, type Viewport2D } from '@sceneweave/render-canvas2d'
+import { createTextureCache2D, EnvironmentMotion2D, renderWorldView2D, screenToWorldMm, worldMmToScreen, type CanvasOverlayDrawerV2, type Viewport2D } from '@sceneweave/render-canvas2d'
 import './map-setup.css'
 
 interface MapPreviewProps {
@@ -33,6 +33,11 @@ export function MapPreview({ label, view, fit = view.boundsMm, gridVisible = tru
   const gesture = useRef<{ id: number; point: PointMm } | null>(null)
   const [revision, repaint] = useState(0)
   const [textures] = useState(() => createTextureCache2D(() => repaint(n => n + 1)))
+  const [motion] = useState(() => {
+    const instance = new EnvironmentMotion2D(window, () => repaint(n => n + 1))
+    instance.enabled = false
+    return instance
+  })
   useLayoutEffect(() => () => textures.clear(), [textures, view.sourceId, view.floor.id, view.audience])
   const [frame, setFrame] = useState({ widthPx: 680, heightPx: 300 })
   const [focus, setFocus] = useState<{ point: PointMm; zoom: number } | null>(null)
@@ -63,14 +68,18 @@ export function MapPreview({ label, view, fit = view.boundsMm, gridVisible = tru
   }, [])
   useLayoutEffect(() => {
     const el = canvas.current!
-    const ctx = el.getContext('2d')
+    // Small, mostly static previews share the GPU queue with the live 3D
+    // viewport. Keep their first vector raster off that queue.
+    const ctx = el.getContext('2d', { willReadFrequently: true })
     if (!ctx) return
     const scale = Math.min(window.devicePixelRatio || 1, 2)
     const { widthPx, heightPx } = viewport
+    const rect = el.getBoundingClientRect()
+    if (rect.width > 24 && rect.height > 24 && (rect.width !== widthPx || rect.height !== heightPx)) return
     if (el.width !== Math.round(widthPx * scale)) el.width = Math.round(widthPx * scale)
     if (el.height !== Math.round(heightPx * scale)) el.height = Math.round(heightPx * scale)
     ctx.setTransform(el.width / widthPx, 0, 0, el.height / heightPx, 0, 0)
-    renderWorldView2D(ctx, view, viewport, { showGrid: gridVisible, overlayDrawers: overlay ? [overlay] : undefined }, textures)
+    renderWorldView2D(ctx, view, viewport, { showGrid: gridVisible, overlayDrawers: overlay ? [overlay] : undefined }, textures, motion, true)
     ctx.lineWidth = 2
     ctx.strokeStyle = '#ffdd87'
     ctx.fillStyle = '#301e0e'
@@ -106,7 +115,8 @@ export function MapPreview({ label, view, fit = view.boundsMm, gridVisible = tru
       ctx.lineTo(x, y + 12)
       ctx.stroke()
     }
-  }, [view, gridVisible, marker, segment, outline, shaded, overlay, viewport, revision, textures])
+    return () => motion.cancel()
+  }, [view, gridVisible, marker, segment, outline, shaded, overlay, viewport, revision, textures, motion])
   return <div className="sw-map-preview">
     <canvas aria-label={label} ref={canvas} data-active={!!onGesture}
       onPointerDown={event => {

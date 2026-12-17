@@ -15,10 +15,10 @@ export interface StreetCapture {
 function localProp(p: Omit<PropV2, 'id' | 'roomId' | 'floorId' | 'layerId'>, positionMm: PointMm,
   angle: number, elevation: number): StreetPatternPropV2 {
   const { name, category, sizeMm, scale, modelSeed, sightlineSegmentsMm, layer, isDecoration, fluidContact, volumeKind,
-    textureAssetId, sideTextureAssetId, modelAssetId, glow, tint } = p
+    textureAssetId, sideTextureAssetId, modelAssetId, glow, tint, packId, nameOrigin } = p
   return { name, category, positionMm, elevationMm: p.elevationMm - elevation, rotationDeg: p.rotationDeg - angle,
     sizeMm, scale, modelSeed, sightlineSegmentsMm, layer, isDecoration, fluidContact, volumeKind,
-    textureAssetId, sideTextureAssetId, modelAssetId, glow, tint }
+    textureAssetId, sideTextureAssetId, modelAssetId, glow, tint, packId, nameOrigin }
 }
 
 export function captureStreet(doc: WorldDocumentV2, roadId: Id, bounds: BoundsMm, id: Id): StreetCapture {
@@ -86,12 +86,13 @@ export function captureStreet(doc: WorldDocumentV2, roadId: Id, bounds: BoundsMm
       kind: o.kind, edgeIndex: o.edgeIndex, centerOffsetMm: Math.round(o.offsetFromEdgeStartMm), widthMm: o.widthMm,
       sillMm: o.sillMm, heightMm: o.heightMm, state: o.state, locked: o.locked,
     }))
+    const building = doc.buildings.find(b => b.id === r.buildingId)
     houses.push({
       positionMm, name: room.name, purpose: room.purpose, rule: landmark ? 'unique' : 'repeat', vary: !landmark,
       yardDepthMm: landmark ? 0 : 2500, floorMaterial: room.floorMaterial, floorTextureAssetId: room.floorTextureAssetId,
       polygonMm: room.polygonMm.map(rotate), wallStyle: room.wallStyle, wallThicknessMm: room.wallThicknessMm,
       wallHeightMm: room.wallHeightMm, roof, frontage: room.frontage,
-      facade: doc.buildings.find(b => b.id === r.buildingId)?.facade,
+      facade: building?.facade, packId: r.packId ?? building?.packId,
       openings: publicOpenings, furniture: furniture.map(p => localProp(p, rotate(p.positionMm), angle, r.elevationMm)),
     })
     source.roomIds.push(r.id)

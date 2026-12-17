@@ -1,7 +1,7 @@
 import { Dice5, Plus, X } from 'lucide-react'
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { PropCategory, PropV2, WorldDocumentV2, WorldStore, WorldViewV2 } from '@sceneweave/core'
-import { MAX_FILL_PROPS, planPropFill, type FillSource } from '@sceneweave/generators'
+import { MAX_FILL_PROPS, planPropFillSteps, type FillSource } from '@sceneweave/generators'
 import { CatalogPreview } from './CatalogPreview.js'
 import { FillPreview } from './FillPreview.js'
 import { FILL_PRESETS } from './fill-palette.js'
@@ -110,18 +110,33 @@ export default function PropFillDialog({ doc, view, store, selection, initialTar
     } else setFailure('')
     setTarget(id)
   }
-  const pending = useDeferredValue(settings)
-  const result = useMemo(() => {
-    const config = fillPlanOptions(pending, target, samples)
-    if (!target || !config.options) return { draft: empty, error: config.error }
-    try {
-      const draft = planPropFill(doc, target, config.options)
-      return { draft, error: draft.length ? '' : '放不下物件，请减小间距、尺寸或改选更大的范围。' }
-    } catch {
-      return { draft: empty, error: '无法生成预览，请检查目标区域和样本。' }
+  const config = useMemo(() => fillPlanOptions(settings, target, samples), [settings, target, samples])
+  const [plan, setPlan] = useState<{ config: typeof config; draft: typeof empty; error: string }>()
+  useEffect(() => {
+    if (!target || !config.options) return
+    const steps = planPropFillSteps(doc, target, config.options)
+    let frame: number
+    function advance() {
+      try {
+        const deadline = performance.now() + 7
+        do {
+          const step = steps.next()
+          if (step.done) {
+            const draft = step.value
+            setPlan({ config, draft, error: draft.length ? '' : '放不下物件，请减小间距、尺寸或改选更大的范围。' })
+            return
+          }
+        } while (performance.now() < deadline)
+        frame = requestAnimationFrame(advance)
+      } catch {
+        setPlan({ config, draft: empty, error: '无法生成预览，请检查目标区域和样本。' })
+      }
     }
-  }, [pending, doc, target, samples])
-  const busy = settings !== pending
+    frame = requestAnimationFrame(advance)
+    return () => cancelAnimationFrame(frame)
+  }, [config, doc, target])
+  const busy = !!target && !!config.options && plan?.config !== config
+  const result = plan?.config === config ? plan : { draft: empty, error: config.error }
   const total = result.draft.length
   const error = failure || result.error
   function place() {

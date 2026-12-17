@@ -1,5 +1,7 @@
-import type { PropCategory } from '@sceneweave/core'
+import { FANTASY_PROP_LABELS, getPackPropLabel, type PropCategory } from '@sceneweave/core'
 import type { PropCatalogItem } from './studio-types.js'
+
+export type PropCatalogGroup = PropCatalogItem['group']
 
 export const PROP_GROUP_LABELS: Record<PropCatalogItem['group'], string> = {
   interior: '家具室内',
@@ -214,17 +216,45 @@ export const PROP_CATALOG: readonly PropCatalogItem[] = [
     defaultSizeMm: { width: 360, depth: 290, height: 270 }, layer: 'object',
     defaultGlow: { color: '#ffd28a', radiusMm: 1500, intensity: 0.55, flicker: 0.09 },
   },
+  {
+    category: 'street-lamp', label: '高脚铁街灯', group: 'lights', keywords: ['街灯', '路灯', '街道', '照明'],
+    defaultSizeMm: { width: 520, depth: 520, height: 2750 }, layer: 'object',
+    defaultGlow: { color: '#ffba73', radiusMm: 4200, intensity: 1, flicker: 0.05 },
+  },
+  {
+    category: 'stone-well', label: '石砌水井', group: 'camp', keywords: ['水井', '井口', '水源', '村庄'],
+    defaultSizeMm: { width: 1350, depth: 1350, height: 2150 }, layer: 'object',
+  },
+  {
+    category: 'handcart', label: '木制手推车', group: 'interior', keywords: ['推车', '货运', '集市', '货物'],
+    defaultSizeMm: { width: 1750, depth: 1050, height: 980 }, layer: 'object',
+  },
+  {
+    category: 'notice-board', label: '木棚告示栏', group: 'camp', keywords: ['告示', '公告', '任务', '街道'],
+    defaultSizeMm: { width: 1350, depth: 360, height: 2050 }, layer: 'object',
+  },
+  {
+    category: 'wooden-fence', label: '粗木栅栏', group: 'camp', keywords: ['围栏', '栅栏', '牧场', '边界'],
+    defaultSizeMm: { width: 2000, depth: 200, height: 1050 }, layer: 'object',
+  },
+  {
+    category: 'hay-bale', label: '捆扎干草垛', group: 'interior', keywords: ['干草', '草垛', '农场', '马厩'],
+    defaultSizeMm: { width: 1100, depth: 820, height: 740 }, layer: 'object',
+  },
 ]
 
-export function filterPropCatalog(query: string, group: PropCatalogItem['group'] | 'all'): PropCatalogItem[] {
+export function filterPropCatalog(query: string, group: PropCatalogGroup | 'all' = 'all', packId?: string): PropCatalogItem[] {
   const terms = query.normalize('NFKC').toLowerCase().split(/[\s_-]+/).filter(Boolean)
-  return PROP_CATALOG.filter(item => {
-    if (group !== 'all' && item.group !== group) return false
-    const searchable = [item.label, item.category, PROP_GROUP_LABELS[item.group], ...item.keywords].join(' ').toLowerCase()
-    return terms.every(term => searchable.includes(term))
+  return PROP_CATALOG.flatMap(item => {
+    const label = packId === undefined ? item.label : getPackPropLabel(packId, item.category)
+    if (group !== 'all' && item.group !== group) return []
+    const searchable = [label, FANTASY_PROP_LABELS[item.category], item.category,
+      PROP_GROUP_LABELS[item.group], ...item.keywords].join(' ').normalize('NFKC').toLowerCase()
+    return terms.every(term => searchable.includes(term)) ? [packId === undefined ? item : { ...item, label }] : []
   })
 }
 
-export function getPropCatalogItem(category: PropCategory): PropCatalogItem | undefined {
-  return PROP_CATALOG.find(item => item.category === category)
+export function getPropCatalogItem(category: PropCategory, packId?: string): PropCatalogItem | undefined {
+  const item = PROP_CATALOG.find(item => item.category === category)
+  return item && packId !== undefined ? { ...item, label: getPackPropLabel(packId, item.category) } : item
 }

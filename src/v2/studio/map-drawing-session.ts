@@ -24,6 +24,11 @@ export class MapDrawingSession {
     if (viewport) editor.restoreViewport(viewport)
   }
 
+  manualView(scope: string, editor?: SceneweaveCanvas2DEditor | null) {
+    if (editor) return editor.isViewFitted() ? undefined : editor.getViewport()
+    return this.viewports.get(scope)
+  }
+
   pause(scope: string, editor: SceneweaveCanvas2DEditor, layerId?: Id) {
     const draft = editor.getDraftSnapshot()
     if (!draft) return

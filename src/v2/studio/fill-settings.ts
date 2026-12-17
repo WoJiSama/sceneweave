@@ -1,4 +1,4 @@
-import { filterWorldForAudience, isLayerLocked, type PointMm, type PropCategory, type PropV2, type Visibility,
+import { filterWorldForAudience, isLayerLocked, resolveEntityPackId, type PointMm, type PropCategory, type PropV2, type Visibility,
   type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
 import { MAX_FILL_PROPS, type FillItem, type FillOptions, type FillSource } from '@sceneweave/generators'
 import { FILL_PRESETS, catalogFillItem, propFillItem } from './fill-palette.js'
@@ -71,9 +71,12 @@ export function fillSamples(doc: WorldDocumentV2, view: WorldViewV2, selected: R
   const seen = new Set<string>()
   for (const prop of available) {
     const visible = exposed.get(prop.id)
-    const item = propFillItem(visible ?? prop)
-    if (!item) continue
-    const key = JSON.stringify([!!visible, prop.modelAssetId, prop.textureAssetId, prop.sideTextureAssetId, prop.category, prop.tint])
+    const fillItem = propFillItem(visible ?? prop)
+    if (!fillItem) continue
+    const item = { ...fillItem, ...(prop.packId === undefined ? {} : { packId: prop.packId }),
+      ...(prop.nameOrigin === undefined ? {} : { nameOrigin: prop.nameOrigin }) }
+    const key = JSON.stringify([!!visible, resolveEntityPackId(prop.packId, view.packId), prop.modelAssetId,
+      prop.textureAssetId, prop.sideTextureAssetId, prop.category, prop.tint])
     if (!selected.has(prop.id) && !remembered.has(prop.id) && seen.has(key)) continue
     samples.set(prop.id, { item, private: !visible, selected: selected.has(prop.id) })
     seen.add(key)

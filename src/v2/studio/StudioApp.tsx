@@ -245,9 +245,9 @@ export function StudioApp() {
           const snapshot = active.store.getSnapshot()
           setSaveStatus({ kind: 'saving' })
           active.pending = withProjectLock(snapshot.id, async () => {
-            const [storage, { ProjectSaveConflictError }] = await Promise.all([getStorage(), loadStorage()])
+            const [storage, { ProjectSaveConflictError, saveEditorSnapshot }] = await Promise.all([getStorage(), loadStorage()])
             const firstSave = active.saved === null
-            const summary = await storage.saveProject(snapshot, firstSave ? active.containerId : undefined, active.saved).catch(error => {
+            const summary = await saveEditorSnapshot(storage, snapshot, firstSave ? active.containerId : undefined, active.saved).catch(error => {
               if (error instanceof ProjectSaveConflictError && snapshot.packId !== 'miniatures') active.conflict = error.message
               throw error
             })

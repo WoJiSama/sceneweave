@@ -32,7 +32,8 @@ export function arrangeFurniture(set: FurnitureSet, center: PointMm, rotationDeg
 }
 
 // A scatter brush may skip individual points. A furniture set must fit as a whole.
-export function furnitureForFloor(set: FurnitureSet, view: WorldViewV2, center: PointMm, rotationDeg: number, layerId?: Id, elevationMm?: number) {
+export function furnitureForFloor(set: FurnitureSet, view: WorldViewV2, center: PointMm, rotationDeg: number, layerId?: Id,
+  elevationMm?: number, packId?: string) {
   const frame = view.boundsMm
   const roomAt = (point: PointMm) => view.rooms.findLast(room => pointInPolygonMm(point, room.polygonMm))
   const anchor = roomAt(center)
@@ -45,7 +46,7 @@ export function furnitureForFloor(set: FurnitureSet, view: WorldViewV2, center: 
       throw new Error('整套家具超出地图范围，请向内移动后再放置。')
     }
     if (roomAt(part.positionMm)?.id !== anchor?.id) throw new Error('这套家具跨过了房间边界，请调整位置或旋转后再放置。')
-    return { ...part, floorId: view.floor.id, layerId, roomId: anchor?.id,
+    return { ...part, ...(packId === undefined ? {} : { packId }), floorId: view.floor.id, layerId, roomId: anchor?.id,
       elevationMm: elevationMm ?? anchor?.elevationMm ?? view.floor.elevationMm, visibility: anchor?.visibility ?? part.visibility }
   })
 }

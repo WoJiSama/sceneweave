@@ -2,11 +2,12 @@ import { readFile } from 'node:fs/promises'
 import { describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { coreExtensions, ExtensionRegistry, generateScatterPointsMm } from '@sceneweave/core'
+import { BUILTIN_THEME_PACK_IDS, coreExtensions, ExtensionRegistry, FANTASY_PROP_LABELS,
+  generateScatterPointsMm, getPackPropLabel } from '@sceneweave/core'
 import { createFluidProfile } from '@sceneweave/terrain'
 import { sceneEffects } from './scene-effects.js'
 import type { CanvasOverlayDrawerV2 } from '@sceneweave/render-canvas2d'
-import type { ThreeLayerContextV2, ThreeLayerFactoryV2 } from '@sceneweave/render-three'
+import type { ThreeLayerContextV2, ThreeLayerFactoryV2, ThreeThemePack } from '@sceneweave/render-three'
 import { ExtensionSlotRender, ExtensionsTabPanel, StudioExtensionHost, type StudioExtensionManifest,
   type StudioExtensionPlugin, type StudioExtensionSlotContext } from './extension-host.js'
 import { preparePlayerPack } from './map-player-pack.js'
@@ -28,6 +29,10 @@ import { createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportA
 import { createTemplateLibraryStorage, exportTemplateLibraryZip, extractGroupTemplate, importTemplateLibraryZip, stampTemplateOntoStore } from '../storage/template-library.js'
 import { loadShowcase } from './StudioApp.js'
 import { getStackedFloorViews } from './StudioWorkspace.js'
+import { isKnownStudioPackId, loadThemePacks, STUDIO_PACK_LABELS, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
+import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
+import { CatalogPreview } from './CatalogPreview.js'
+import { furnitureSets } from './furniture.js'
 
 function rect(left: number, top: number, right: number, bottom: number): PointMm[] {
   return [{ x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom }]
@@ -37,6 +42,122 @@ function required<T>(value: T | null | undefined): T {
   if (value == null) throw new Error('Expected an accepted edit or an existing entity')
   return value
 }
+
+describe('Studio theme packs and prop catalog', () => {
+  it('recognizes exactly the five Studio packs and rejects inherited property names', () => {
+    expect(Object.keys(STUDIO_PACK_LABELS)).toEqual([...BUILTIN_THEME_PACK_IDS])
+    for (const id of BUILTIN_THEME_PACK_IDS) expect(isKnownStudioPackId(id)).toBe(true)
+    for (const id of ['miniatures', 'unknown-pack', '', 'constructor', 'toString', '__proto__']) {
+      expect(isKnownStudioPackId(id)).toBe(false)
+    }
+    expect(WEATHERING_LEVELS).toEqual(['clean', 'lived-in', 'weathered', 'ruined'])
+    expect(WEATHERING_LEVELS.map(level => WEATHERING_LABELS[level])).toEqual(['整洁', '日常', '陈旧', '破败'])
+  })
+
+  it('loads each requested known pack once and reuses existing pack instances', async () => {
+    const { packs, missing } = await loadThemePacks([...BUILTIN_THEME_PACK_IDS, ...BUILTIN_THEME_PACK_IDS])
+    try {
+      expect(missing).toEqual([])
+      expect([...packs.keys()]).toEqual([...BUILTIN_THEME_PACK_IDS])
+      for (const [id, pack] of packs) expect(pack.id).toBe(id)
+      const cached = await loadThemePacks(['modern-urban', 'modern-urban'], packs)
+      expect([...cached.packs.keys()]).toEqual(['modern-urban'])
+      expect(cached.packs.get('modern-urban')).toBe(packs.get('modern-urban'))
+      expect(cached.missing).toEqual([])
+      expect(packs.size).toBe(5)
+    } finally {
+      for (const pack of packs.values()) pack.disposeTextures()
+    }
+  })
+
+  it('preserves unknown saved pack IDs as missing without a fantasy fallback', async () => {
+    const fantasy = createFantasyMedievalPack()
+    const unknown = 'uninstalled-custom-pack'
+    const ids = [unknown, 'miniatures', unknown, 'fantasy-medieval'] as const
+    const existing = new Map<string, ThreeThemePack>([[unknown, fantasy], [fantasy.id, fantasy]])
+    try {
+      const loaded = await loadThemePacks(ids, existing)
+      expect(loaded.missing).toEqual([unknown, 'miniatures'])
+      expect([...loaded.packs.keys()]).toEqual(['fantasy-medieval'])
+      expect(loaded.packs.get('fantasy-medieval')).toBe(fantasy)
+      expect(ids).toEqual([unknown, 'miniatures', unknown, 'fantasy-medieval'])
+      expect(existing.get(unknown)).toBe(fantasy)
+      expect(await loadThemePacks([])).toEqual({ packs: new Map(), missing: [] })
+    } finally {
+      fantasy.disposeTextures()
+    }
+  })
+
+  it.each([
+    ['street-lamp', 520, 520, 2750, 'lights'],
+    ['stone-well', 1350, 1350, 2150, 'camp'],
+    ['handcart', 1750, 1050, 980, 'interior'],
+    ['notice-board', 1350, 360, 2050, 'camp'],
+    ['wooden-fence', 2000, 200, 1050, 'camp'],
+    ['hay-bale', 1100, 820, 740, 'interior'],
+  ] as const)('includes %s with generator dimensions and an existing catalog group', (category, width, depth, height, group) => {
+    const item = required(getPropCatalogItem(category))
+    expect(PROP_CATALOG.filter(entry => entry.category === category)).toHaveLength(1)
+    expect(item).toMatchObject({ group, label: FANTASY_PROP_LABELS[category], layer: 'object',
+      defaultSizeMm: { width, depth, height } })
+    expect(PROP_GROUP_LABELS[item.group]).toBeTruthy()
+    expect(filterPropCatalog(category, group)).toContain(item)
+    if (category === 'street-lamp') {
+      expect(item.defaultGlow).toMatchObject({ color: expect.any(String) })
+      expect(item.defaultGlow!.radiusMm).toBeGreaterThan(0)
+      expect(item.defaultGlow!.intensity).toBeGreaterThan(0)
+    }
+  })
+
+  it.each(BUILTIN_THEME_PACK_IDS)('localizes catalog entries for %s without changing the base catalog', packId => {
+    const items = filterPropCatalog('', 'all', packId)
+    expect(items).toHaveLength(PROP_CATALOG.length)
+    for (const item of items) {
+      expect(item.label).toBe(getPackPropLabel(packId, item.category))
+      expect(getPropCatalogItem(item.category, packId)).toEqual(item)
+      expect(getPropCatalogItem(item.category)!.label).toBe(FANTASY_PROP_LABELS[item.category])
+    }
+  })
+
+  it.each([
+    ['cyberpunk-industrial', '霓虹工业灯柱', '金属操作台'],
+    ['modern-urban', '市政 LED 路灯', '长条会议桌'],
+    ['fantasy-medieval', '高脚铁街灯', '木架长桌'],
+  ])('matches current labels, fantasy names, English categories and keywords for %s', (packId, lamp, table) => {
+    expect(getPropCatalogItem('street-lamp', packId)!.label).toBe(lamp)
+    for (const query of [lamp, '高脚铁街灯', 'STREET_LAMP', 'ｓｔｒｅｅｔ－ｌａｍｐ', '照明', `${lamp} street lamp`]) {
+      expect(filterPropCatalog(query, 'lights', packId)).toEqual([
+        expect.objectContaining({ category: 'street-lamp', label: lamp }),
+      ])
+    }
+    for (const query of [table, '木架长桌', 'TRESTLE TABLE', '酒馆']) {
+      expect(filterPropCatalog(query, 'interior', packId)).toContainEqual(
+        expect.objectContaining({ category: 'trestle-table', label: table }),
+      )
+    }
+    expect(filterPropCatalog(lamp, 'ruins', packId)).toEqual([])
+  })
+
+  it('preserves optional arguments, original references and fantasy labels for unknown packs', () => {
+    expect(filterPropCatalog('')).toEqual(PROP_CATALOG)
+    expect(filterPropCatalog('street-lamp', undefined, 'modern-urban')[0].label).toBe('市政 LED 路灯')
+    expect(getPropCatalogItem('street-lamp')).toBe(PROP_CATALOG.find(item => item.category === 'street-lamp'))
+    expect(getPropCatalogItem('street-lamp', 'unknown-pack')!.label).toBe(FANTASY_PROP_LABELS['street-lamp'])
+    expect(filterPropCatalog('street-lamp', 'all', 'unknown-pack')[0].label).toBe(FANTASY_PROP_LABELS['street-lamp'])
+    expect(filterPropCatalog('not-a-catalog-entry')).toEqual([])
+  })
+
+  it('renders catalog and furniture preview shells with optional pack and weathering props', () => {
+    const item = required(getPropCatalogItem('street-lamp'))
+    for (const entry of [item, furnitureSets[0]]) {
+      const original = renderToStaticMarkup(createElement(CatalogPreview, { item: entry }))
+      expect(original).toContain('sw-catalog-preview')
+      expect(renderToStaticMarkup(createElement(CatalogPreview, {
+        item: entry, packId: 'modern-urban', weatheringLevel: 'ruined',
+      }))).toBe(original)
+    }
+  })
+})
 
 describe('Studio authoring journey', () => {
   it('keeps a generated project editable through an AI turn, archive reload and undo', () => {

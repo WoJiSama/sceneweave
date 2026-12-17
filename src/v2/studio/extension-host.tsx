@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore
 import { coreExtensions, isSafeExtensionId, type CoreExtensionDescriptor, type NaturalSeasonV2, type PropV2, type WorldDocumentV2,
   type WorldStore, type WorldViewV2 } from '@sceneweave/core'
 import type { CanvasOverlayDrawContextV2, CanvasOverlayDrawerV2, SceneweaveCanvas2DEditor } from '@sceneweave/render-canvas2d'
-import type { SceneweaveThreeEngine, ThreeLayerContextV2 } from '@sceneweave/render-three'
+import type { SceneweaveThreeEngine, ThreeLayerContextV2, ThreeLayerHandleV2 } from '@sceneweave/render-three'
 
 export type StudioExtensionSlot = 'atmosphere' | 'prop' | 'extensions' | 'viewport3d'
 
@@ -23,6 +23,7 @@ export interface StudioExtension3DContext<TState = unknown> extends ThreeLayerCo
 
 export interface StudioExtension3DHandle<TState = unknown> {
   readonly preservesStaticMeshes?: boolean
+  readonly incrementalEdits?: ThreeLayerHandleV2['incrementalEdits']
   sync(view: WorldViewV2, state: TState | undefined): void
   update?(dt: number, elapsed: number): void
   dispose(): void
@@ -372,6 +373,7 @@ export class StudioExtensionHost {
             const handle = render.call(plugin, { ...ctx, state: stateForView(plugin, ctx.view) })
             return {
               get preservesStaticMeshes() { return handle.preservesStaticMeshes },
+              get incrementalEdits() { return handle.incrementalEdits },
               sync: view => handle.sync(view, stateForView(plugin, view)),
               update: handle.update?.bind(handle),
               dispose: () => handle.dispose(),
