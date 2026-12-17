@@ -17,6 +17,10 @@ import { terrainAreaOrder } from './provider.js'
 export type FluidBoundaryKind = 'shore' | 'open' | 'seam' | 'interface' | 'covered'
 export type EffectiveFluidBank = FluidContactBankV2 | 'open'
 
+// Both contact compilation and local ground edits must account for wakes,
+// shore overrides and the clearance around decorative stones.
+export const fluidContactMarginMm = 7500
+
 export interface FluidBoundarySegment {
   startMm: PointMm
   endMm: PointMm
@@ -210,7 +214,7 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
     if (!cached) {
       const solids = contacts ??= createFluidContacts({ ...view, terrainAreas, props: view.props.filter(visibleLayer), rooms: view.rooms.filter(visibleLayer),
         paths: view.paths.filter(visibleLayer), walls: view.walls.filter(visibleLayer) }, {
-        nearby: bounds => waterIndex.search(padBounds(bounds, 7500), () => true), isFullyMasked, pierBottomMm, flatGroundHeightMm,
+        nearby: bounds => waterIndex.search(padBounds(bounds, fluidContactMarginMm), () => true), isFullyMasked, pierBottomMm, flatGroundHeightMm,
         bridgeGroundHeightMm: options.bridgeGroundHeightMm,
         liquidLevelsAt(bounds, low, high) {
           const levels = new Set<number>()
@@ -415,7 +419,7 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
         if (masks.length || joined.size || waterIndex.search(bounds, other => other !== region)) return
         const banks = intervals.map(s => [s.startMm, s.endMm, s.kind, s.bank, s.hard, s.bankWidthMm, s.wetWidthMm, s.bedReachMm])
         return JSON.stringify([area.polygonMm, elevationMm, settings.mode, settings.widthMm, settings.centerlineMm,
-          settings.reversed, settings.seed, settings.depthMm, settings.speedMmPerSec, banks, solids.obstacleInputs(bounds)])
+          settings.reversed, settings.seed, settings.depthMm, settings.speedMmPerSec, banks, solids.obstacleInputs(bounds, elevationMm)])
       },
       sample: (x, y) => samplePoint({ x, y }),
       sampleBoundary: (segment, t) => samplePoint(mixPoint(segment.startMm, segment.endMm, clamp01(t)), segment as EffectiveBoundary),

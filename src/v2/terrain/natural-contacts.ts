@@ -5,9 +5,11 @@ import {
 import { fluidRing, mix, overlaps, padBounds, pointBounds, smoothstep01, spatialIndex, type FluidRing, type SpatialIndex } from './fluid-geometry.js'
 import { terrainAreaOrder } from './provider.js'
 import { roadEdgeWidthMm, roadEndFootprintsMm } from './road-ends.js'
-import { createFluidField, type EffectiveFluidBank } from './fluid.js'
+import { createFluidField, fluidContactMarginMm, type EffectiveFluidBank } from './fluid.js'
 import { bankResponses } from './fluid-bank.js'
 import { isWindTree } from './ground-environment.js'
+import { decodeHeightfieldRle } from './heightfield.js'
+import { strokeBounds } from './natural-strokes.js'
 
 const ROAD_EDGE_MM = 750
 const FOUNDATION_EDGE_MM = 550
@@ -138,9 +140,12 @@ function groundContact(view: WorldViewV2) {
 
 const livingGroundCover = new Set<PropV2['category']>(['shrub', 'fern', 'grass-tuft', 'flower-patch'])
 
+function touchesGround(prop: PropV2, datum: number) {
+  return !prop.token && (prop.layer !== 'canopy' || isWindTree(prop)) && !livingGroundCover.has(prop.category) && prop.elevationMm - datum <= 500
+}
+
 function groundPropFootprints(view: WorldViewV2) {
-  return view.props.filter(prop => !prop.token && (prop.layer !== 'canopy' || isWindTree(prop)) && !livingGroundCover.has(prop.category) &&
-    prop.elevationMm - view.floor.elevationMm <= 500).map(prop => {
+  return view.props.filter(prop => touchesGround(prop, view.floor.elevationMm)).map(prop => {
     const scale = prop.scale ?? 1
     const rock = prop.volumeKind === 'rock' || prop.category === 'boulder'
     const tree = isWindTree(prop)
@@ -262,30 +267,129 @@ export function sameGroundFloor(a: WorldViewV2['floor'], b: WorldViewV2['floor']
   return a === b || sameJsonValue({ ...a, environmentPaint: undefined }, { ...b, environmentPaint: undefined })
 }
 
+/** Height and slope both use the four vertices of a cell. Edge samples
+ * extend to the map boundary when the field is smaller than the floor. */
+export function reliefChanges(before: WorldViewV2, after: WorldViewV2): BoundsMm[] | undefined {
+  const a = before.floor.heightfield, b = after.floor.heightfield
+  const grid = a ?? b
+  if (!grid || sameJsonValue(a, b)) return []
+  if (a && b && (a.cols !== b.cols || a.rows !== b.rows || a.cellSizeMm !== b.cellSizeMm ||
+    a.originMm.x !== b.originMm.x || a.originMm.y !== b.originMm.y)) return
+  const old = a && decodeHeightfieldRle(a), next = b && decodeHeightfieldRle(b)
+  const { cols, rows, cellSizeMm: step, originMm } = grid
+  let left = cols, top = rows, right = -1, bottom = -1
+  for (let i = 0; i < cols * rows; i++) {
+    if ((old?.[i] ?? 0) === (next?.[i] ?? 0)) continue
+    const col = i % cols, row = Math.floor(i / cols)
+    left = Math.min(left, col); right = Math.max(right, col)
+    top = Math.min(top, row); bottom = Math.max(bottom, row)
+  }
+  if (right < 0) return []
+  const map = after.boundsMm
+  const x = left === 0 ? Math.min(map.x, originMm.x) : originMm.x + (left - 1) * step
+  const y = top === 0 ? Math.min(map.y, originMm.y) : originMm.y + (top - 1) * step
+  const endX = right === cols - 1 ? Math.max(map.x + map.width, originMm.x + right * step) : originMm.x + (right + 1) * step
+  const endY = bottom === rows - 1 ? Math.max(map.y + map.height, originMm.y + bottom * step) : originMm.y + (bottom + 1) * step
+  return [{ x, y, width: endX - x, height: endY - y }]
+}
+
+function changedProps(before: WorldViewV2, after: WorldViewV2) {
+  if (before.props === after.props) return []
+  const old = new Map(before.props.map(p => [p.id, p]))
+  const changes: PropV2[] = []
+  for (const p of after.props) {
+    const previous = old.get(p.id)
+    old.delete(p.id)
+    if (previous && sameJsonValue(previous, p)) continue
+    if (previous) changes.push(previous)
+    changes.push(p)
+    if (changes.length > 64) return
+  }
+  if (changes.length + old.size > 64) return
+  return changes.concat([...old.values()])
+}
+
+function propBounds(p: PropV2, marginMm: number) {
+  return pointBounds(p.positionMm, Math.hypot(p.sizeMm.width, p.sizeMm.depth) * (p.scale ?? 1) / 2 + marginMm)
+}
+
+/** Only for prop edits on otherwise unchanged terrain. Return undefined if
+ * the edit can reach bridge geometry, water, a tree atlas or the horizon. */
+export function propContactChanges(before: WorldViewV2, after: WorldViewV2): BoundsMm[] | undefined {
+  if (after.audience !== 'gm' || before.audience !== 'gm' || before.privacyMasks.length || after.privacyMasks.length ||
+      !sameJsonValue(before.layers, after.layers) || !sameJsonValue(before.grid, after.grid)) return
+  const props = changedProps(before, after)
+  if (!props || props.some(p => p.category === 'bridge-rail')) return
+  for (const area of after.terrainAreas) {
+    if (area.kind !== 'water') continue
+    const water = strokeBounds(area.polygonMm)
+    // Token occupancy is grid-dependent. Keep the full water calculation.
+    if (props.some(p => p.token || overlaps(water, propBounds(p, fluidContactMarginMm)))) return
+  }
+  const nature = after.floor.nature
+  if (!nature || nature.enabled === false) return []
+  const b = after.boundsMm
+  if (b.width * b.height >= 75_000 ** 2 && props.some(isWindTree)) return
+  const changes = props.filter(p => touchesGround(p, after.floor.elevationMm)).map(p => propBounds(p, 1050))
+  if (after.environment.stageMode === 'landscape' && changes.some(r => r.x <= b.x || r.y <= b.y ||
+    r.x + r.width >= b.x + b.width || r.y + r.height >= b.y + b.height)) return
+  return changes
+}
+
 /** Regions invalidated by local edits, including both ends of a move and
  * changed road connections. Undefined means that the whole surface changed. */
 export function naturalChanges(before: WorldViewV2, after: WorldViewV2): BoundsMm[] | undefined {
   if (before === after) return []
   if (before.sourceId !== after.sourceId || before.audience !== after.audience ||
       before.privacyMasks.length || after.privacyMasks.length ||
-      !sameGroundFloor(before.floor, after.floor) || !sameJsonValue(before.layers, after.layers) ||
-      !sameJsonValue(before.rooms, after.rooms) || !sameJsonValue(before.walls, after.walls) ||
-      !sameJsonValue(before.terrainAreas, after.terrainAreas)) return
-  const changes: BoundsMm[] = []
-  const old = new Map(before.props.map(p => [p.id, p]))
-  function mark(p: PropV2) {
-    const radius = Math.hypot(p.sizeMm.width, p.sizeMm.depth) * (p.scale ?? 1) / 2
-    changes.push(pointBounds(p.positionMm, radius + 1050))
+      !sameJsonValue(before.boundsMm, after.boundsMm) || !sameJsonValue(before.layers, after.layers)) return
+  const { heightfield, implicitWaterLevel, nature, environmentPaint } = after.floor
+  const prior = before.floor.nature
+  if (!sameJsonValue({ ...before.floor, heightfield, implicitWaterLevel, nature, environmentPaint }, after.floor) ||
+      !sameJsonValue(prior && { ...prior, strokes: nature?.strokes }, nature)) return
+  const changes = reliefChanges(before, after)
+  if (!changes) return
+  const markGeometry = <T extends { id: string }>(from: T[], to: T[], bounds: (value: T) => BoundsMm) => {
+    if (from === to) return
+    const old = new Map(from.map(entry => [entry.id, entry]))
+    for (const entry of to) {
+      const previous = old.get(entry.id)
+      old.delete(entry.id)
+      if (sameJsonValue(previous, entry)) continue
+      if (previous) changes.push(bounds(previous))
+      changes.push(bounds(entry))
+    }
+    for (const entry of old.values()) changes.push(bounds(entry))
   }
-  for (const p of after.props) {
-    const previous = old.get(p.id)
-    old.delete(p.id)
-    if (previous && sameJsonValue(previous, p)) continue
-    if (previous) mark(previous)
-    mark(p)
-    if (changes.length > 64) return
+  markGeometry(before.rooms, after.rooms, r => padBounds(strokeBounds(r.polygonMm), FOUNDATION_EDGE_MM))
+  markGeometry(before.walls, after.walls, w =>
+    padBounds(strokeBounds([w.startMm, w.endMm]), FOUNDATION_EDGE_MM + Math.ceil(w.thicknessMm / 2)))
+  if (!sameJsonValue(before.terrainAreas, after.terrainAreas)) {
+    // Equal-priority overlaps and ties between shores depend on document order.
+    const order = new Map(before.terrainAreas.map((area, i) => [area.id, i]))
+    let last = -1
+    for (const area of after.terrainAreas) {
+      const index = order.get(area.id)
+      if (index === undefined) continue
+      if (index < last) return
+      last = index
+    }
+    markGeometry(before.terrainAreas, after.terrainAreas, area =>
+      padBounds(strokeBounds(area.polygonMm), area.kind === 'water' ? 3200 : MATERIAL_EDGE_MM))
   }
-  for (const p of old.values()) mark(p)
+  if (changes.length > 64) return
+  if (prior && nature) {
+    for (let i = 0; i < Math.max(prior.strokes.length, nature.strokes.length); i++) {
+      const a = prior.strokes[i], b = nature.strokes[i]
+      if (sameJsonValue(a, b)) continue
+      if (a) changes.push(padBounds(strokeBounds(a.pointsMm), a.radiusMm))
+      if (b) changes.push(padBounds(strokeBounds(b.pointsMm), b.radiusMm))
+      if (changes.length > 64) return
+    }
+  }
+  const props = changedProps(before, after)
+  if (!props) return
+  for (const p of props) changes.push(propBounds(p, 1050))
   if (!sameJsonValue(before.paths, after.paths)) {
     // Includes mitered corners and nearby roads that used to join a moved bridge.
     const footprint = (view: WorldViewV2) => new Map(pathsAsRings(view).map(ring =>
@@ -295,7 +399,7 @@ export function naturalChanges(before: WorldViewV2, after: WorldViewV2): BoundsM
       if (!current.has(key)) changes.push(padBounds(bounds, ROAD_EDGE_MM + 1))
     }
   }
-  if (changes.length > 64 || (changes.length && after.terrainAreas.some(area =>
+  if (changes.length > 64 || ((changes.length || before.floor.implicitWaterLevel !== implicitWaterLevel) && after.terrainAreas.some(area =>
     area.kind === 'water' && resolveFluidSettings(area).bankOverrides?.length))) return
   return changes
 }

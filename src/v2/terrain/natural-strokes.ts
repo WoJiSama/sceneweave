@@ -1,7 +1,7 @@
 import type { EnvironmentStrokeV2, NaturalSurfaceStrokeV2, PointMm } from '@sceneweave/core'
 import { mix, padBounds, pointBounds, segmentBounds, smoothstep01, spatialIndex } from './fluid-geometry.js'
 
-function strokeBounds(points: readonly PointMm[]) {
+export function strokeBounds(points: readonly PointMm[]) {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
   for (const { x, y } of points) {
     minX = Math.min(x, minX)

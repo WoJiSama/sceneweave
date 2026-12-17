@@ -211,6 +211,12 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
   const obstacleIndex = spatialIndex(solids.filter(solid => solid.obstacle), solid =>
     padBounds(solid.shape.bounds, Math.min(6000, solid.obstacle!.radiusMm * 5 + 400)))
 
+  // Only obstacles crossing this water level affect the horizontal flow.
+  // Moving a dry rock up a hill must not invalidate every sample in the river.
+  function intersectsSurface(solid: SolidContact, levelMm: number) {
+    return solid.lowMm <= levelMm && solid.highMm >= levelMm + (solid.obstacle!.minExposureMm ?? 12)
+  }
+
   function at(point: PointMm, surfaceMm: number): SolidContact | undefined {
     let best: SolidContact | undefined, bestDistance = Infinity
     index.search(pointBounds(point, CONTACT_REACH_MM), contact => {
@@ -240,8 +246,8 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
   function reaction(point: PointMm, levelMm: number, flow: PointMm) {
     let obstacle01 = 0, wake01 = 0, turn = 0
     obstacleIndex.search(pointBounds(point), solid => {
-      const { center, radiusMm, minExposureMm = 12, ellipse } = solid.obstacle!
-      if (solid.lowMm > levelMm || solid.highMm < levelMm + minExposureMm) return
+      if (!intersectsSurface(solid, levelMm)) return
+      const { center, radiusMm, ellipse } = solid.obstacle!
       const offset = difference(point, center)
       const side = offset.y * flow.x - offset.x * flow.y
       const crossMm = ellipse ? rockExtentMm(ellipse, -flow.y, flow.x) : radiusMm
@@ -265,10 +271,10 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
   }
 
   // Match the same spatial query as reaction(). Preserve traversal order for overlapping wakes.
-  function obstacleInputs(bounds: BoundsMm) {
+  function obstacleInputs(bounds: BoundsMm, levelMm: number) {
     const inputs: unknown[] = []
-    obstacleIndex.search(bounds, ({ shape, lowMm, highMm, obstacle }) => {
-      inputs.push([shape.points, lowMm, highMm, obstacle])
+    obstacleIndex.search(bounds, solid => {
+      if (intersectsSurface(solid, levelMm)) inputs.push([solid.shape.points, solid.obstacle])
     })
     return inputs
   }

@@ -1,4 +1,4 @@
-import { measureFluidCenterlineMm, projectFluidCenterlineSegmentMm, type MaterialCategory, type NaturalBiomeV2, type WorldViewV2 } from '@sceneweave/core'
+import { measureFluidCenterlineMm, projectFluidCenterlineSegmentMm, sameJsonValue, type MaterialCategory, type NaturalBiomeV2, type WorldViewV2 } from '@sceneweave/core'
 import { clamp01, fluidRing, mix, padBounds, pointBounds, segmentBounds, spatialIndex } from './fluid-geometry.js'
 import { decodeHeightfieldRle, sampleHeightfieldMm, sampleHeightfieldNormal } from './heightfield.js'
 import { naturalNoise } from './natural-noise.js'
@@ -27,13 +27,29 @@ export function remainingFilm(drying: number, retention: number, incidence: numb
   return Math.pow(1 - t, rate)
 }
 
+/** At full wetness, slope and elevation only affect future drying. */
+export function sameRainField(a: WorldViewV2, b: WorldViewV2, fullyWet = false): boolean {
+  return a === b || (a.audience === b.audience && a.sourceId === b.sourceId && a.floor.id === b.floor.id &&
+    sameJsonValue(a.boundsMm, b.boundsMm) && sameJsonValue(a.floor.nature, b.floor.nature) &&
+    (fullyWet || sameJsonValue(a.floor.heightfield, b.floor.heightfield)) &&
+    sameJsonValue(a.rooms, b.rooms) && sameJsonValue(a.buildings, b.buildings) &&
+    sameJsonValue(a.paths, b.paths) && sameJsonValue(a.terrainAreas, b.terrainAreas))
+}
+
+export function rainField(view: WorldViewV2, maxCells?: number) {
+  const steps = rainFieldSteps(view, maxCells)
+  let step = steps.next()
+  while (!step.done) step = steps.next()
+  return step.value
+}
+
 /** A small world-space field shared by plan and perspective. Build terrain and
  * shelter once. Scrubbing the sun or drying progress only updates the bytes. */
-export function rainField(view: WorldViewV2) {
+export function* rainFieldSteps(view: WorldViewV2, maxCells = 48000) {
   const { floor, boundsMm: b } = view
   const { nature, heightfield: hf } = floor
   const heights = hf && decodeHeightfieldRle(hf)
-  const scale = Math.max(150, Math.sqrt(b.width * b.height / 48000))
+  const scale = Math.max(150, Math.sqrt(b.width * b.height / maxCells))
   const width = Math.max(1, Math.min(512, Math.ceil(b.width / scale)))
   const height = Math.max(1, Math.min(512, Math.ceil(b.height / scale)))
   const roofs = new Map(view.buildings.map(building => [building.id, building.roof]))
@@ -57,6 +73,8 @@ export function rainField(view: WorldViewV2) {
   const cells = new Float32Array(width * height * 6)
   const base = biomeMaterial[natural?.biome ?? 'meadow']
   for (let row = 0; row < height; row++) for (let col = 0; col < width; col++) {
+    const i = row * width + col
+    if (i % 1024 === 0) yield
     const x = Math.round(b.x + (col + 0.5) * b.width / width), y = Math.round(b.y + (row + 0.5) * b.height / height)
     const point = { x, y }, box = pointBounds(point)
     let sheltered = false
@@ -102,15 +120,19 @@ export function rainField(view: WorldViewV2) {
     const n = relief ? sampleHeightfieldNormal(relief, x, y, heights) : { x: 0, y: 1, z: 0 }
     const alt = relief ? sampleHeightfieldMm(relief, x, y, heights) : 0
     const pool = clamp01(0.47 - alt / 1500 + (naturalNoise(x / 1300, y / 1050, 519) - 0.5) * 0.93)
-    const i = row * width + col
-    cells.set([n.x, n.y, n.z, retention * (0.58 + 0.98 * pool) * (0.38 + 0.62 * n.y),
-      dark * (1 - locked) * (1 - paint), gloss * (1 - locked) * (1 - paint)], i * 6)
+    const offset = i * 6
+    cells[offset] = n.x
+    cells[offset + 1] = n.y
+    cells[offset + 2] = n.z
+    cells[offset + 3] = retention * (0.58 + 0.98 * pool) * (0.38 + 0.62 * n.y)
+    cells[offset + 4] = dark * (1 - locked) * (1 - paint)
+    cells[offset + 5] = gloss * (1 - locked) * (1 - paint)
     data[i * 4 + 3] = 255
   }
   function update(drying: number, sun: { x: number; y: number; z: number }) {
     for (let i = 0, k = 0; i < cells.length; i += 6, k += 4) {
       const incidence = cells[i] * sun.x + cells[i + 1] * sun.y + cells[i + 2] * sun.z
-      const film = remainingFilm(drying, cells[i + 3], incidence)
+      const film = drying === 0 ? 1 : remainingFilm(drying, cells[i + 3], incidence)
       data[k] = Math.round(255 * cells[i + 4] * film)
       data[k + 1] = Math.round(255 * cells[i + 5] * film)
       data[k + 2] = Math.round(255 * film)

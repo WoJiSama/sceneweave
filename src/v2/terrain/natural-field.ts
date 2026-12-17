@@ -45,8 +45,19 @@ function biomeWeights(): BiomeWeights {
 
 function overlayBiome(weights: BiomeWeights, biome: NaturalBiomeV2, amount: number) {
   if (!amount) return
-  for (const key of NATURAL_BIOMES) weights[key] *= 1 - amount
+  const base = 1 - amount
+  weights.meadow *= base
+  weights.sand *= base
+  weights.snow *= base
+  weights.mud *= base
+  weights.rock *= base
   weights[biome] += amount
+}
+
+// These five channels are sampled for every plan tile, ground texel and
+// grass candidate. Avoid a second dynamic property lookup per RGB component.
+function component(colors: readonly [number, number], shift: number, shade: number): number {
+  return mix((colors[0] >> shift) & 255, (colors[1] >> shift) & 255, shade)
 }
 
 function groundColor(weights: BiomeWeights, season: NaturalSeasonV2, shade: number, wear: number, wetness: number, ash: number): string {
@@ -55,12 +66,12 @@ function groundColor(weights: BiomeWeights, season: NaturalSeasonV2, shade: numb
   const compacted = wear * (1 - weights.snow * 0.65 - weights.rock * 0.28) * 0.50
   const wetShade = 1 - 0.23 * wetness
   let packed = 0
-  for (const shift of [16, 8, 0]) {
-    let channel = 0
-    for (const biome of NATURAL_BIOMES) {
-      const [dark, light] = biomeColors[biome]
-      channel += weights[biome] * mix((dark >> shift) & 255, (light >> shift) & 255, shade)
-    }
+  for (let shift = 16; shift >= 0; shift -= 8) {
+    let channel = weights.meadow * component(biomeColors.meadow, shift, shade)
+      + weights.sand * component(biomeColors.sand, shift, shade)
+      + weights.snow * component(biomeColors.snow, shift, shade)
+      + weights.mud * component(biomeColors.mud, shift, shade)
+      + weights.rock * component(biomeColors.rock, shift, shade)
     channel = mix(channel, (seasonal.tint >> shift) & 255, tint)
     channel = mix(channel, (0x725d49 >> shift) & 255, compacted)
     channel = mix(channel, (0x736c63 >> shift) & 255, ash * 0.62) * wetShade
@@ -77,7 +88,7 @@ export function createNaturalField(view: WorldViewV2): NaturalField {
   const heights = heightfield && decodeHeightfieldRle(heightfield)
   const contacts = createNaturalContacts(view)
   const paint = createNaturalStrokeField(surface.strokes)
-  const naturalBiomes = biomeWeights()
+  const original = biomeWeights()
 
   function sample(xMm: number, yMm: number, out?: NaturalSample): NaturalSample {
     if (!Number.isFinite(xMm) || !Number.isFinite(yMm)) throw new RangeError('Expected finite natural surface coordinates')
@@ -91,7 +102,11 @@ export function createNaturalField(view: WorldViewV2): NaturalField {
     const prop = contacts.prop(point)
     let groundRoad = 0, groundIndoor = 0
 
-    for (const key of NATURAL_BIOMES) naturalBiomes[key] = Number(key === biome)
+    const weights = out?.biomes ?? biomeWeights()
+    // Only an erase stroke needs the original weights after applying paint.
+    const naturalBiomes = surface.strokes.length ? original : weights
+    naturalBiomes.meadow = naturalBiomes.sand = naturalBiomes.snow = naturalBiomes.mud = naturalBiomes.rock = 0
+    naturalBiomes[biome] = 1
     overlayBiome(naturalBiomes, reliefBiome[biome], 0.43 * smoothstep01((coarse - 0.46) / 0.45))
     for (const { area, amount } of contacts.ground(point)) {
       if (area.biome) overlayBiome(naturalBiomes, area.biome, amount)
@@ -117,8 +132,13 @@ export function createNaturalField(view: WorldViewV2): NaturalField {
 
     const naturalWear = Math.max(prop.wear, 0.92 * road, shoulder * 0.64, footing * 0.50, clamp01(surface.wear + (fine - 0.48) * 0.16))
     const naturalWet = Math.max(wet, clamp01(surface.wetness + (coarse - 0.45) * 0.18 - exposedRock * 0.12))
-    const weights = out?.biomes ?? biomeWeights()
-    Object.assign(weights, naturalBiomes)
+    if (naturalBiomes !== weights) {
+      weights.meadow = naturalBiomes.meadow
+      weights.sand = naturalBiomes.sand
+      weights.snow = naturalBiomes.snow
+      weights.mud = naturalBiomes.mud
+      weights.rock = naturalBiomes.rock
+    }
     let wear = naturalWear, wetness = naturalWet, ash = prop.ash, locked = 0, grassOverride = 0, grassTarget = 0, wetPaint = 0
     if (surface.strokes.length) paint(point, (stroke, weight) => {
       if (stroke.kind === 'lock' || stroke.kind === 'unlock') {
@@ -162,7 +182,16 @@ export function createNaturalField(view: WorldViewV2): NaturalField {
       * (1 - exposedRock * 0.45) * (0.72 + 0.28 * fine)
     const color = groundColor(weights, season, clamp01(0.17 + coarse * 0.46 + fine * 0.34 - footing * 0.46 - prop.shade * 0.43), wear, wetness, ash)
     if (!out) return { grass, wear, wetness, road, water, indoor, rainExposure, locked, biomes: weights, color }
-    return Object.assign(out, { grass, wear, wetness, road, water, indoor, rainExposure, locked, color })
+    out.grass = grass
+    out.wear = wear
+    out.wetness = wetness
+    out.road = road
+    out.water = water
+    out.indoor = indoor
+    out.rainExposure = rainExposure
+    out.locked = locked
+    out.color = color
+    return out
   }
 
   return { sample }

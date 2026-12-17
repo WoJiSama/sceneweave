@@ -8,7 +8,7 @@ import {
 import {
   createEmptyHeightfield, createNaturalField, createNaturalRelief, createTerrainProvider, decodeHeightfieldRle, encodeHeightfieldRle,
   createFluidProfile, grassBend, grassPhase, grassWave, groundRain, groundWind, isWindTree, measureFluidBridgeDeckMm, paintFluidBankOverride, sampleHeightfieldMm,
-  treeBend, treeRootShade, usesNaturalSurfaceColor, naturalChanges,
+  treeBend, treeRootShade, usesNaturalSurfaceColor, naturalChanges, propContactChanges,
 } from './index.js'
 
 function rect(x: number, y: number, width: number, height: number): PointMm[] {
@@ -250,6 +250,23 @@ describe('natural surface sampling', () => {
     }
   })
 
+  it('keeps local stamp repairs off bridges, the horizon and both ends of a shore move', () => {
+    const doc = fieldWorld()
+    doc.terrainAreas.push({ id: 'water', kind: 'water', material: 'water-stream', polygonMm: rect(0, 0, 3000, 3000),
+      elevationMm: 0, floorId: doc.floors[0].id, priority: 1, visibility: 'public' })
+    doc.environment.stageMode = 'landscape'
+    const base = filterWorldForAudience(doc, 'gm')
+    const stamp = (x: number, category: PropV2['category'] = 'boulder') => ({ ...base, props: [prop(category, { x, y: 3000 })] })
+    const land = stamp(18000), bank = stamp(3400)
+    expect(propContactChanges(base, land)).toHaveLength(1)
+    expect(propContactChanges(land, stamp(22000))).toHaveLength(2)
+    expect(propContactChanges(land, bank)).toBeUndefined()
+    expect(propContactChanges(bank, land)).toBeUndefined()
+    expect(propContactChanges(land, stamp(29800))).toBeUndefined()
+    expect(propContactChanges(base, stamp(18000, 'bridge-rail'))).toBeUndefined()
+    expect(propContactChanges(land, { ...base, audience: 'player' })).toBeUndefined()
+  })
+
   it('clears both ends of a stone move and does not flatten grass under airborne props', () => {
     const doc = fieldWorld()
     doc.props.push(prop('boulder', { x: 5000, y: 5000 }))
@@ -263,6 +280,40 @@ describe('natural surface sampling', () => {
     doc.props = [{ ...doc.props[0], elevationMm: 1400 }]
     expect(createNaturalField(filterWorldForAudience(doc, 'gm')).sample(12000, 8500).grass).toBeGreaterThan(0)
     expect(naturalChanges(first, filterWorldForAudience(doc, 'player'))).toBeUndefined()
+  })
+
+  it('invalidates the cells sharing sculpted vertices, including clamped edges and undo to a flat floor', () => {
+    const doc = fieldWorld()
+    const flat = filterWorldForAudience(doc, 'gm')
+    const field = { ...createEmptyHeightfield({ x: 4000, y: 2000, width: 6000, height: 4000 }), rleMm: [17, 0, 1, 450, 17, 0] }
+    doc.floors[0].heightfield = field
+    doc.floors[0].implicitWaterLevel = 'inset'
+    const raised = filterWorldForAudience(doc, 'gm')
+    const cells = [{ x: 6000, y: 3000, width: 2000, height: 2000 }]
+    expect(naturalChanges(flat, raised)).toEqual(cells)
+    expect(naturalChanges(raised, flat)).toEqual(cells)
+    field.rleMm = [1, 750, 16, 0, 1, 450, 17, 0]
+    expect(naturalChanges(raised, filterWorldForAudience(doc, 'gm'))).toEqual([{ x: 0, y: 0, width: 5000, height: 3000 }])
+    field.rleMm = [17, 0, 1, 450, 16, 0, 1, -400]
+    expect(naturalChanges(raised, filterWorldForAudience(doc, 'gm'))).toEqual([{ x: 9000, y: 5000, width: 21000, height: 19000 }])
+    field.cellSizeMm = 500
+    expect(naturalChanges(raised, filterWorldForAudience(doc, 'gm'))).toBeUndefined()
+  })
+
+  it('bounds local surface paint in both directions and drops cached samples across settings, masks and floors', () => {
+    const doc = fieldWorld()
+    const view = () => filterWorldForAudience(doc, 'gm')
+    const start = view()
+    const nature = doc.floors[0].nature!
+    nature.strokes.push({ kind: 'biome', biome: 'mud', pointsMm: [{ x: 2400, y: 3000 }, { x: 5600, y: 7200 }], radiusMm: 600, strength: 1 })
+    const painted = view()
+    expect(naturalChanges(start, painted)).toEqual([{ x: 1800, y: 2400, width: 4400, height: 5400 }])
+    expect(naturalChanges(painted, start)).toEqual(naturalChanges(start, painted))
+    expect(naturalChanges(painted, { ...painted, floor: { ...painted.floor, id: 'other' } })).toBeUndefined()
+    expect(naturalChanges(painted, { ...painted, privacyMasks: [{ id: 'mask', floorId: painted.floor.id,
+      outerMm: rect(0, 0, 3000, 3000), holesMm: [] }] })).toBeUndefined()
+    nature.seed++
+    expect(naturalChanges(painted, view())).toBeUndefined()
   })
 
   it('moves the attached rows of bridge rails with one reversible path translation', () => {

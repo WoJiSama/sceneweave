@@ -1,8 +1,30 @@
 import { describe, expect, it } from 'vitest'
 import { createBlankWorld, createNaturalSurface, filterWorldForAudience } from '@sceneweave/core'
-import { rainField, remainingFilm } from './rain-film.js'
+import { rainField, rainFieldSteps, remainingFilm, sameRainField } from './rain-film.js'
+import { createEmptyHeightfield } from './heightfield.js'
 
 describe('rain and drying', () => {
+  it('matches the full exposure after slicing and keeps elevation changes for drying', () => {
+    const world = createBlankWorld({ widthMm: 22000, heightMm: 22000 })
+    const before = filterWorldForAudience(world, 'gm')
+    const grid = createEmptyHeightfield(before.boundsMm)
+    const after = { ...before, floor: { ...before.floor, heightfield: { ...grid, rleMm: [grid.cols * grid.rows, 1600] } } }
+    expect(sameRainField(before, after, true)).toBe(true)
+    expect(sameRainField(before, after)).toBe(false)
+    expect(sameRainField(before, filterWorldForAudience(world, 'player'), true)).toBe(false)
+    const sun = { x: 0, y: 1, z: 0 }
+    const steps = rainFieldSteps(after)
+    expect(steps.next().done).toBe(false)
+    let result = steps.next()
+    while (!result.done) result = steps.next()
+    const beforeField = rainField(before)
+    const wet = result.value.update(0, sun)
+    expect(Buffer.from(wet).equals(beforeField.update(0, sun))).toBe(true)
+    const dried = Buffer.from(result.value.update(42, sun))
+    expect(dried.equals(beforeField.update(42, sun))).toBe(false)
+    expect(dried.equals(rainField(after).update(42, sun))).toBe(true)
+  })
+
   it('retains rain longer in basins and on shadowed slopes and is independent of playback', () => {
     expect(remainingFilm(0, 0.8, 1)).toBe(1)
     expect(remainingFilm(100, 2, 0)).toBe(0)
