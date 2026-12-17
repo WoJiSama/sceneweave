@@ -333,6 +333,38 @@ describe('atmosphere-plus 3D layer', () => {
     expect(group.matrix.equals(base)).toBe(true)
   })
 
+  it.each(['spin', 'float', 'sway', 'patrol', 'pulse'] as const)('keeps %s in phase around the edited pose', motion => {
+    const scene = new three.Scene()
+    const node = propGroup('lamp')
+    scene.add(node)
+    const current = state({ propMotions: { lamp: motion } })
+    const { layer, view } = layerFixture(undefined, current, scene)
+    const edits = layer.incrementalEdits!
+    expect([...(edits.unbatchedProps ?? [])]).toEqual([node])
+    layer.update(0.1, 1.25)
+    const offset = node.position.clone().sub(new three.Vector3(2, 3, 5))
+    const yaw = node.rotation.y - 0.6
+    const scale = node.scale.x / 1.1
+    edits.beforePoseEdit!()
+    expect(node.position.toArray()).toEqual([2, 3, 5])
+    expect(node.rotation.y).toBe(0.6)
+    node.position.set(6, 7, 8)
+    node.rotation.y = -0.8
+    node.scale.setScalar(2)
+    edits.beforePoseEdit!() // A rail and terrain adjustment can share a sync.
+    layer.sync(view, current)
+    expect(node.position.toArray()).toEqual(new three.Vector3(6, 7, 8).add(offset).toArray().map(x => expect.closeTo(x, 9)))
+    expect(node.rotation.y).toBeCloseTo(-0.8 + yaw)
+    expect(node.scale.x).toBeCloseTo(2 * scale)
+    layer.update(0.1, 1.35)
+    layer.sync(view, state())
+    expect(node.position.toArray()).toEqual([6, 7, 8])
+    expect(node.rotation.y).toBe(-0.8)
+    expect(node.scale.toArray()).toEqual([2, 2, 2])
+    expect([...(edits.unbatchedProps ?? [])]).toEqual([])
+    layer.dispose()
+  })
+
   it('restores retired props and attaches replacements after a scene rebuild', () => {
     const scene = new three.Scene()
     const oldProp = propGroup('lamp')

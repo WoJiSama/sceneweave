@@ -52,6 +52,7 @@ function isSurfaceMaterial(material: THREE.Material): material is SurfaceMateria
 export function mount3d({ three, scene, state: initialState }: SurfaceMaterials3DContext) {
   const snapshots = new WeakMap<SurfaceMaterial, MaterialSnapshot>()
   const originalMutations = new Set<SurfaceMaterial>()
+  const unbatchedProps = new Set<THREE.Object3D>()
   const textures = new Map<SurfaceSlot, TextureRequest>()
   const hexColor = new three.Color()
   let variants = new Map<SurfaceMaterial, Map<SurfaceSlot, SurfaceMaterial>>()
@@ -110,11 +111,21 @@ export function mount3d({ three, scene, state: initialState }: SurfaceMaterials3
     const targetMeshes = new Map<SurfaceMesh, SurfaceSlot>()
     const materialSlots = new Map<SurfaceMaterial, Set<SurfaceSlot>>()
     const unstyledMaterials = new Set<SurfaceMaterial>()
-    if (appearances.size) scene.traverse(node => {
+    unbatchedProps.clear()
+    if (appearances.size || textures.size) scene.traverse(node => {
       const mesh = node as SurfaceMesh
-      if (!mesh.isMesh) return
+      // A wall proxy borrows the original material. Counting it as another
+      // unstyled user would force a clone and invalidate its own batch.
+      if (!mesh.isMesh || mesh.userData.renderProxy) return
       const slot = mesh.userData.naturalSurface ? undefined : surfaceSlot(mesh.name)
       const styled = slot !== undefined && appearances.has(slot)
+      // Preserve any named parts of imported props that opt into a surface
+      // slot. An image may finish loading after this sync.
+      if (styled || (slot && textures.has(slot))) {
+        for (let parent = node.parent; parent; parent = parent.parent) {
+          if (parent.userData.entity?.kind === 'prop') { unbatchedProps.add(parent); break }
+        }
+      }
       if (styled) targetMeshes.set(mesh, slot)
       const original = originalMaterial(mesh)
       for (const material of Array.isArray(original) ? original : [original]) {
@@ -154,6 +165,10 @@ export function mount3d({ three, scene, state: initialState }: SurfaceMaterials3
       const replacements = new Map<SurfaceSlot, SurfaceMaterial>()
       for (const slot of slots) {
         const variant = variants.get(material)?.get(slot) ?? material.clone()
+        // Material.clone omits shader hooks. Keep the source's lighting
+        // program and its uniform bindings across palette overrides.
+        variant.onBeforeCompile = material.onBeforeCompile
+        variant.customProgramCacheKey = material.customProgramCacheKey
         writeMaterial(variant, appearances.get(slot))
         replacements.set(slot, variant)
       }
@@ -243,6 +258,10 @@ export function mount3d({ three, scene, state: initialState }: SurfaceMaterials3
   applyState(initialState)
   return {
     get preservesStaticMeshes() { return bindings.size === 0 && originalMutations.size === 0 },
+    incrementalEdits: {
+      unbatchedProps,
+      get changesSurfaces() { return bindings.size > 0 },
+    },
     sync(_view: WorldViewV2, next: SurfaceMaterialsState | undefined) {
       if (!disposed) applyState(next)
     },

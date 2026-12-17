@@ -3,12 +3,13 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { clone as cloneSkinnedScene } from 'three/addons/utils/SkeletonUtils.js'
 import { z } from 'zod'
-import { getTacticalGrid, getTokenFootprintMm, usesAuthoredTokenTransform } from '@sceneweave/core'
-import type { BuiltProp3D, BuiltPropLight, EmbeddedAssetV2, PropV2, WorldViewV2 } from '@sceneweave/core'
+import { getTacticalGrid, getTokenFootprintMm, resolveWeathering, usesAuthoredTokenTransform, weatheringStrength } from '@sceneweave/core'
+import type { BuiltProp3D, BuiltPropLight, EmbeddedAssetV2, PropV2, WeatheringLevel, WorldViewV2 } from '@sceneweave/core'
 import type { TerrainProviderV2 } from '@sceneweave/terrain'
 import { addBox, addMesh, embeddedAssetUrl, surfaceMaterial } from './architecture.js'
 import type { ThreeThemePack } from './architecture.js'
 import { colorBuiltinMaterial } from './builtin-material-color.js'
+import { makePackResolver } from './pack-context.js'
 import { ResourceTracker } from './resource-tracker.js'
 
 export type ThreeQuality = 'high' | 'balanced'
@@ -30,9 +31,18 @@ export type PropNode3D = THREE.Group & {
 }
 
 type Size = [width: number, height: number, depth: number]
+// Async imports can outlive a single stamp, while their shared view tracker
+// stays alive. A later redo creates its own node, even when the id is reused.
+const retired = new WeakSet<PropNode3D>()
+export function retirePropNode(node: PropNode3D): void {
+  retired.add(node)
+  node.removeFromParent()
+}
+
 // Templates contain only static fallback meshes. Each prop gets its own transforms and shares the view's draw resources.
 const fallbackTemplates = new WeakMap<ResourceTracker, Map<string, THREE.Group>>()
-const assetsByTracker = new WeakMap<ResourceTracker, WeakMap<EmbeddedAssetV2, THREE.Texture>>()
+type LoadedTexture = Pick<EmbeddedAssetV2, 'mimeType' | 'dataUrl'> & { texture: THREE.Texture }
+const assetsByTracker = new WeakMap<ResourceTracker, WeakMap<EmbeddedAssetV2, LoadedTexture>>()
 
 const heroModelDirectory = `${import.meta.env?.BASE_URL ?? '/'}assets/models/`
 const heroModelFilename = /^[a-z0-9][a-z0-9._-]*\.glb$/i
@@ -60,7 +70,7 @@ const readyModels = new Map<string, THREE.Group>()
 const builtinHeroScenes = new Map<string, Promise<THREE.Group | null>>()
 const builtinHeroResources = new WeakMap<ResourceTracker, {
   geometries: WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>
-  materials: WeakMap<THREE.Material, THREE.Material>
+  materials: Map<string, WeakMap<THREE.Material, THREE.Material>>
   textures: WeakMap<THREE.Texture, THREE.Texture>
 }>()
 const fittedGlbTemplates = new WeakMap<ResourceTracker, WeakMap<THREE.Group, Map<string, THREE.Group>>>()
@@ -132,41 +142,56 @@ function allowsBuiltinHeroModel(prop: PropV2): boolean {
 }
 
 /** Warm only the built-ins that can replace a procedural build in this filtered view. */
-export async function preloadBuiltinHeroModels(view: WorldViewV2, pack: ThreeThemePack): Promise<void> {
-  if (!pack.canUseCachedModel) return
-  const categories = new Set<PropV2['category']>()
+export async function preloadBuiltinHeroModels(
+  view: WorldViewV2, pack: ThreeThemePack, packs?: ReadonlyMap<string, ThreeThemePack>,
+): Promise<void> {
+  const resolvePack = makePackResolver(pack, packs)
+  const categories = new Map<string, Set<PropV2['category']>>()
   for (const prop of view.props) {
-    if (allowsBuiltinHeroModel(prop) && pack.canUseCachedModel(prop)) categories.add(prop.category)
+    const effectivePack = resolvePack(prop.packId)
+    if (!allowsBuiltinHeroModel(prop) || !effectivePack.canUseCachedModel?.(prop)) continue
+    const effectivePackId = prop.packId ?? view.packId
+    let packCategories = categories.get(effectivePackId)
+    if (!packCategories) {
+      packCategories = new Set()
+      categories.set(effectivePackId, packCategories)
+    }
+    packCategories.add(prop.category)
   }
   if (!categories.size) return
   const request = getBuiltinHeroManifest()
   const manifest = await request
   if (!manifest || request !== builtinHeroManifest) return
   const urls = new Set<string>()
-  for (const category of categories) {
-    const url = resolveBuiltinHeroModelUrl(category, view.packId, manifest)
-    if (url) urls.add(url)
+  for (const [packId, packCategories] of categories) {
+    for (const category of packCategories) {
+      const url = resolveBuiltinHeroModelUrl(category, packId, manifest)
+      if (url) urls.add(url)
+    }
   }
   await Promise.all([...urls].map(loadBuiltinHeroScene))
 }
 
 function embeddedTexture(asset: EmbeddedAssetV2 | undefined, tracker: ResourceTracker): THREE.Texture | undefined {
   if (!asset || asset.mimeType === 'model/gltf-binary' || typeof document === 'undefined') return undefined
-  const url = embeddedAssetUrl(asset)
-  if (!url) return undefined
   let cache = assetsByTracker.get(tracker)
   if (!cache) {
     cache = new WeakMap()
     assetsByTracker.set(tracker, cache)
   }
   const existing = cache.get(asset)
-  if (existing) return existing
+  // Many props share one image. Only scan the base64 payload when the source changes.
+  if (existing && existing.dataUrl === asset.dataUrl && existing.mimeType === asset.mimeType) return existing.texture
+  const url = embeddedAssetUrl(asset)
+  if (!url) return undefined
   const texture = tracker.trackTexture(new THREE.TextureLoader().load(url))
   texture.colorSpace = THREE.SRGBColorSpace
   texture.anisotropy = 4
-  cache.set(asset, texture)
+  cache.set(asset, { texture, dataUrl: url, mimeType: asset.mimeType })
   const ownedAssets = cache
-  texture.addEventListener('dispose', () => ownedAssets.delete(asset))
+  texture.addEventListener('dispose', () => {
+    if (ownedAssets.get(asset)?.texture === texture) ownedAssets.delete(asset)
+  })
   return texture
 }
 
@@ -322,13 +347,13 @@ function buildCard(
 }
 
 function addFallbackMeshes(group: THREE.Group, prop: PropV2, size: Size, pack: ThreeThemePack, tracker: ResourceTracker,
-  quality: ThreeQuality, texture?: THREE.Texture, sideTexture?: THREE.Texture): void {
+  quality: ThreeQuality, weatheringLevel: WeatheringLevel, texture?: THREE.Texture, sideTexture?: THREE.Texture): void {
   let templates = fallbackTemplates.get(tracker)
   if (!templates) {
     templates = new Map()
     fallbackTemplates.set(tracker, templates)
   }
-  const key = JSON.stringify([pack.id, prop.category, prop.volumeKind, prop.layer, prop.tint, size, prop.sizeMm.height,
+  const key = JSON.stringify([pack.id, weatheringLevel, prop.category, prop.volumeKind, prop.layer, prop.tint, size, prop.sizeMm.height,
     quality, texture?.uuid, sideTexture?.uuid, prop.volumeKind === 'lamp' ? prop.glow?.color : null])
   let template = templates.get(key)
   if (!template) {
@@ -439,6 +464,19 @@ function hasRigidModelNodes(root: THREE.Object3D): boolean {
   return rigid
 }
 
+// Only used after hasRigidModelNodes. Mesh.clone() constructs a disposable
+// default geometry and material before copying the template's shared ones.
+// Avoid those allocations for every trunk, crown and other rigid part.
+function cloneRigidTemplate(source: THREE.Group): THREE.Group
+function cloneRigidTemplate(source: THREE.Object3D): THREE.Object3D
+function cloneRigidTemplate(source: THREE.Object3D): THREE.Object3D {
+  const copy = source instanceof THREE.Mesh
+    ? new THREE.Mesh(source.geometry, source.material).copy(source, false)
+    : source.clone(false)
+  for (const child of source.children) copy.add(cloneRigidTemplate(child))
+  return copy
+}
+
 type EmbeddedModelAsset = {
   url: string
   request?: Promise<GLTF | undefined>
@@ -487,7 +525,8 @@ async function fetchEmbeddedGlb(url: string, tracker: ResourceTracker): Promise<
 }
 
 function fitGlbTemplate(
-  scene: THREE.Group, tracker: ResourceTracker, sizeMm: PropV2['sizeMm'], clone: () => THREE.Object3D, authored = false,
+  scene: THREE.Group, tracker: ResourceTracker, sizeMm: PropV2['sizeMm'], clone: () => THREE.Object3D,
+  cacheKey: string, authored = false,
 ): THREE.Group {
   let scenes = fittedGlbTemplates.get(tracker)
   if (!scenes) {
@@ -500,22 +539,22 @@ function fitGlbTemplate(
     scenes.set(scene, sizes)
   }
   const { width, height, depth } = sizeMm
-  const key = authored ? 'authored' : `${width}/${height}/${depth}`
+  const key = JSON.stringify([cacheKey, authored ? 'authored' : [width, height, depth]])
   const cached = sizes.get(key)
-  if (cached) return cached.clone(true)
+  if (cached) return cloneRigidTemplate(cached)
   const fitted = normalizeLoadedGlbScene(clone(), sizeMm, authored)
   if (sizes.size >= 64) return fitted
   sizes.set(key, fitted)
-  return fitted.clone(true)
+  return cloneRigidTemplate(fitted)
 }
 
 async function mountEmbeddedGlb(
-  group: PropNode3D, asset: EmbeddedModelAsset, prop: PropV2, tracker: ResourceTracker,
+  group: PropNode3D, asset: EmbeddedModelAsset, prop: PropV2, tracker: ResourceTracker, cacheKey: string,
 ): Promise<THREE.Group | undefined> {
   const authored = usesAuthoredTokenTransform(prop.token)
   if (asset.separateInstances) {
     const gltf = await fetchEmbeddedGlb(asset.url, tracker)
-    return gltf && !tracker.isDisposed() ? mountUnsharedGlb(group, gltf, prop, authored) : undefined
+    return gltf && !tracker.isDisposed() && !retired.has(group) ? mountUnsharedGlb(group, gltf, prop, authored) : undefined
   }
   const request = asset.request ??= fetchEmbeddedGlb(asset.url, tracker)
   const gltf = await request
@@ -523,16 +562,16 @@ async function mountEmbeddedGlb(
     if (asset.request === request) asset.request = undefined
     return
   }
-  if (tracker.isDisposed()) return
+  if (tracker.isDisposed() || retired.has(group)) return
   if (asset.separateInstances) {
     // The first consumer claimed the animated scene. Each subsequent actor needs its own copy from the loader.
     const separate = await fetchEmbeddedGlb(asset.url, tracker)
-    return separate && !tracker.isDisposed() ? mountUnsharedGlb(group, separate, prop, authored) : undefined
+    return separate && !tracker.isDisposed() && !retired.has(group) ? mountUnsharedGlb(group, separate, prop, authored) : undefined
   }
   if (asset.scene || (!gltf.animations.length && hasRigidModelNodes(gltf.scene))) {
     asset.scene = gltf.scene
     asset.request = undefined
-    return fitGlbTemplate(gltf.scene, tracker, prop.sizeMm, () => gltf.scene.clone(true), authored)
+    return fitGlbTemplate(gltf.scene, tracker, prop.sizeMm, () => gltf.scene.clone(true), cacheKey, authored)
   }
   asset.separateInstances = true
   asset.request = undefined
@@ -555,24 +594,37 @@ function cloneResource<T extends { clone(): T }>(source: T, copies: WeakMap<T, T
   return copy
 }
 
-function cloneBuiltinHeroScene(scene: THREE.Group, tracker: ResourceTracker): THREE.Object3D {
+function cloneBuiltinHeroScene(scene: THREE.Group, tracker: ResourceTracker, cacheKey: string, weathering: number): THREE.Object3D {
   let resources = builtinHeroResources.get(tracker)
   if (!resources) {
-    resources = { geometries: new WeakMap(), materials: new WeakMap(), textures: new WeakMap() }
+    resources = { geometries: new WeakMap(), materials: new Map(), textures: new WeakMap() }
     builtinHeroResources.set(tracker, resources)
   }
-  const { geometries, materials, textures } = resources
+  const { geometries, textures } = resources
+  let materials = resources.materials.get(cacheKey)
+  if (!materials) {
+    materials = new WeakMap()
+    resources.materials.set(cacheKey, materials)
+  }
+  const materialCopies = materials
   const copyMaterial = (source: THREE.Material) => {
-    const existing = materials.get(source)
+    const existing = materialCopies.get(source)
     if (existing) return existing
     const copy = source.clone()
+    if (weathering > 0 && copy instanceof THREE.MeshStandardMaterial
+      && copy.metalness === 0 && !copy.transparent && copy.opacity === 1
+      && !(copy instanceof THREE.MeshPhysicalMaterial && copy.transmission > 0)
+      && !(copy.emissiveIntensity > 0 && (copy.emissiveMap || copy.emissive.r || copy.emissive.g || copy.emissive.b))) {
+      copy.color.multiplyScalar(Math.max(0.9, 1 - weathering * 0.035))
+      copy.roughness = Math.min(1, copy.roughness + weathering * 0.04)
+    }
     for (const [key, texture] of Object.entries(source)) {
       if (!(texture instanceof THREE.Texture)) continue
       // The view owns the texture copy. Its decoded image still belongs to the cached scene.
       tracker.trackSharedTexture(texture)
       Reflect.set(copy, key, cloneResource(texture, textures))
     }
-    materials.set(source, copy)
+    materialCopies.set(source, copy)
     return copy
   }
   const model = scene.getObjectByProperty('type', 'SkinnedMesh') ? cloneSkinnedScene(scene) : scene.clone(true)
@@ -587,17 +639,22 @@ function cloneBuiltinHeroScene(scene: THREE.Group, tracker: ResourceTracker): TH
   return model
 }
 
-function buildBuiltinHeroModel(scene: THREE.Group, prop: PropV2, tracker: ResourceTracker, palette?: ThreeThemePack): THREE.Group {
-  const clone = () => cloneBuiltinHeroScene(scene, tracker)
-  if (prop.modelSeed === undefined) return normalizeLoadedGlbScene(clone(), prop.sizeMm)
+function buildBuiltinHeroModel(
+  scene: THREE.Group, prop: PropV2, tracker: ResourceTracker, pack: ThreeThemePack,
+  weatheringLevel: WeatheringLevel, weathering: number,
+): THREE.Group {
+  const palette = pack.canUseCachedModel?.(prop) ? pack : undefined
+  const age = palette && weatheringLevel !== 'clean' ? weathering : 0
+  const cacheKey = JSON.stringify([pack.id, weatheringLevel, age])
+  const clone = () => cloneBuiltinHeroScene(scene, tracker, cacheKey, age)
   let rigid = rigidGlbScenes.get(scene)
   if (rigid === undefined) {
     rigid = hasRigidModelNodes(scene)
     rigidGlbScenes.set(scene, rigid)
   }
   if (!rigid) return normalizeLoadedGlbScene(clone(), prop.sizeMm)
-  const model = fitGlbTemplate(scene, tracker, prop.sizeMm, clone)
-  if (palette?.builtinMaterialMultiplier) model.traverse(node => {
+  const model = fitGlbTemplate(scene, tracker, prop.sizeMm, clone, cacheKey)
+  if (prop.modelSeed !== undefined && palette?.builtinMaterialMultiplier) model.traverse(node => {
     if (!(node instanceof THREE.Mesh) || Array.isArray(node.material)) return
     const factors = palette.builtinMaterialMultiplier?.(prop, node.material.name)
     if (factors) node.material = colorBuiltinMaterial(node.material, factors, tracker)
@@ -607,17 +664,19 @@ function buildBuiltinHeroModel(scene: THREE.Group, prop: PropV2, tracker: Resour
 
 function mountBuiltinHeroModel(
   group: PropNode3D, prop: PropV2, packId: string, tracker: ResourceTracker,
-  palette?: ThreeThemePack, onReplaced?: (object: THREE.Object3D) => void,
+  pack: ThreeThemePack, weatheringLevel: WeatheringLevel, weathering: number,
+  onReplaced?: (object: THREE.Object3D) => void,
 ): void {
   const manifestRequest = getBuiltinHeroManifest()
   if (!manifestRequest) return
   void manifestRequest.then(async manifest => {
-    if (!manifest || tracker.isDisposed() || builtinHeroManifest !== manifestRequest) return
+    if (!manifest || tracker.isDisposed() || retired.has(group) || builtinHeroManifest !== manifestRequest) return
     const url = resolveBuiltinHeroModelUrl(prop.category, packId, manifest)
     if (!url) return
     const scene = await loadBuiltinHeroScene(url)
-    if (!scene || tracker.isDisposed() || builtinHeroManifest !== manifestRequest) return
-    const model = tracker.trackObject(buildBuiltinHeroModel(scene, prop, tracker, palette))
+    if (!scene || tracker.isDisposed() || retired.has(group) || builtinHeroManifest !== manifestRequest
+      || pack.canUseCachedModel?.(prop) === false) return
+    const model = tracker.trackObject(buildBuiltinHeroModel(scene, prop, tracker, pack, weatheringLevel, weathering))
     const fallbacks = group.children.filter(child => !(child instanceof THREE.Light))
     group.add(model)
     for (const fallback of fallbacks) {
@@ -641,10 +700,10 @@ const maxStaticTemplates = 192
 
 function buildPackProp(
   prop: PropV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
-  texture?: THREE.Texture, resourceScope?: object,
+  weatheringLevel: WeatheringLevel, weathering: number, texture?: THREE.Texture, resourceScope?: object,
 ): StaticModel | null {
   const build = () => pack.buildProp(THREE, prop, {
-    rand: seededRandom(prop.modelSeed ?? prop.id), embeddedTexture: texture, quality, resourceScope,
+    rand: seededRandom(prop.modelSeed ?? prop.id), embeddedTexture: texture, quality, resourceScope, weatheringLevel, weathering,
   })
   if (prop.modelSeed === undefined || prop.textureAssetId || prop.sideTextureAssetId || prop.modelAssetId
     || prop.token || prop.glow || !pack.canShareSeededModel?.(prop)) return build()
@@ -659,19 +718,24 @@ function buildPackProp(
     packs.set(pack, models)
   }
   const { width, depth, height } = prop.sizeMm
-  const key = JSON.stringify([prop.category, prop.modelSeed, width, depth, height, quality, prop.tint, !!prop.isDecoration])
+  const key = JSON.stringify([pack.id, weatheringLevel, prop.category, prop.modelSeed, width, depth, height, quality, prop.tint, !!prop.isDecoration])
   const cached = models.get(key)
-  if (cached) return { ...cached, object: cached.object.clone() }
+  if (cached) return { ...cached, object: cloneRigidTemplate(cached.object) }
   const result = build()
   // A detached template never inherits selection changes or another instance's local transform.
   if (models.size < maxStaticTemplates && result && !result.lights?.length && !result.animators?.length
     && hasRigidModelNodes(result.object)) {
     // Shared draw resources stay with the mounted view when a built-in asset replaces the fallback.
     const shared = { ...result, ownsDrawResources: undefined }
-    models.set(key, { ...shared, object: result.object.clone(true) })
+    models.set(key, { ...shared, object: cloneRigidTemplate(result.object) })
     return shared
   }
   return result
+}
+
+export function propGroundY(prop: PropV2, floor: WorldViewV2['floor'], terrain?: TerrainProviderV2) {
+  if (!terrain || prop.roomId) return prop.elevationMm / 1000
+  return terrain.getGroundHeightAt(prop.positionMm.x / 1000, prop.positionMm.y / 1000) + (prop.elevationMm - floor.elevationMm) / 1000
 }
 
 export function buildPropNode(
@@ -680,22 +744,27 @@ export function buildPropNode(
   terrainProvider?: TerrainProviderV2,
   onReplaced?: (object: THREE.Object3D) => void,
   resourceScope?: object,
+  packs?: ReadonlyMap<string, ThreeThemePack>,
 ): PropNode3D {
+  const effectivePack = makePackResolver(pack, packs)(prop.packId)
+  const effectivePackId = prop.packId ?? view.packId
+  const weatheringLevel = resolveWeathering(view.environment, view.packId)
+  const weathering = weatheringStrength(weatheringLevel)
+  const cacheKey = JSON.stringify([effectivePack.id, weatheringLevel])
   const embedded = embeddedModelAsset(prop.modelAssetId ? view.assets[prop.modelAssetId] : undefined, tracker)
   const loadTexture = () => prop.textureAssetId ? embeddedTexture(view.assets[prop.textureAssetId], tracker) : undefined
   const texture = embedded ? undefined : loadTexture()
   // A quality change often remounts thousands of already decoded objects. Do not build
   // and upload a second procedural scene only to replace it on the next microtask.
   const builtinCandidate = allowsBuiltinHeroModel(prop) && !tracker.isDisposed()
-  const packAllowsBuiltin = builtinCandidate && pack.canUseCachedModel?.(prop)
-  const builtin = builtinCandidate && (prop.modelSeed === undefined || packAllowsBuiltin !== false)
+  const packAllowsBuiltin = builtinCandidate && effectivePack.canUseCachedModel?.(prop)
+  const builtin = builtinCandidate && packAllowsBuiltin !== false
   const readyUrl = builtin && readyManifest && packAllowsBuiltin
-    ? resolveBuiltinHeroModelUrl(prop.category, view.packId, readyManifest) : null
+    ? resolveBuiltinHeroModelUrl(prop.category, effectivePackId, readyManifest) : null
   const ready = readyUrl && readyModels.get(readyUrl)
-  const palette = packAllowsBuiltin ? pack : undefined
-  const model = ready && buildBuiltinHeroModel(ready, prop, tracker, palette)
+  const model = ready && buildBuiltinHeroModel(ready, prop, tracker, effectivePack, weatheringLevel, weathering)
   const built = !embedded && !model && allowsPackModel(prop)
-    ? buildPackProp(prop, pack, tracker, quality, texture, resourceScope) : null
+    ? buildPackProp(prop, effectivePack, tracker, quality, weatheringLevel, weathering, texture, resourceScope) : null
   const tier: PropEntity3D['tier'] = embedded || model || built ? 'A' : 'C'
   const scale = prop.scale ?? 1
   const width = prop.sizeMm.width / 1000
@@ -711,10 +780,7 @@ export function buildPropNode(
     },
   })
   group.name = 'prop'
-  group.position.set(prop.positionMm.x / 1000, prop.elevationMm / 1000, prop.positionMm.y / 1000)
-  if (terrainProvider && !prop.roomId) {
-    group.position.y = terrainProvider.getGroundHeightAt(group.position.x, group.position.z) + (prop.elevationMm - view.floor.elevationMm) / 1000
-  }
+  group.position.set(prop.positionMm.x / 1000, propGroundY(prop, view.floor, terrainProvider), prop.positionMm.y / 1000)
   group.rotation.y = -THREE.MathUtils.degToRad(prop.rotationDeg)
   group.scale.setScalar(scale)
   if (quality === 'balanced' && (prop.isDecoration || prop.layer === 'ground')) {
@@ -725,7 +791,7 @@ export function buildPropNode(
     const fallback = volumeKind === prop.volumeKind ? prop : { ...prop, volumeKind }
     const fallbackTier = volumeKind && volumeKind !== 'flat' ? 'B' : 'C'
     const sideTexture = fallbackTier === 'B' && prop.sideTextureAssetId ? embeddedTexture(view.assets[prop.sideTextureAssetId], tracker) : undefined
-    addFallbackMeshes(group, fallback, [width, height, depth], pack, tracker, quality, topTexture, sideTexture)
+    addFallbackMeshes(group, fallback, [width, height, depth], effectivePack, tracker, quality, weatheringLevel, topTexture, sideTexture)
     group.userData.entity.tier = fallbackTier
   }
   let emitsLight = false
@@ -733,11 +799,12 @@ export function buildPropNode(
     group.add(model)
   } else if (embedded?.scene) {
     const scene = embedded.scene
-    group.add(fitGlbTemplate(scene, tracker, prop.sizeMm, () => scene.clone(true), usesAuthoredTokenTransform(prop.token)))
+    group.add(fitGlbTemplate(scene, tracker, prop.sizeMm, () => scene.clone(true), cacheKey, usesAuthoredTokenTransform(prop.token)))
   } else if (embedded) {
     const removePlaceholder = addGlbPlaceholder(group, prop.sizeMm, tracker)
-    void mountEmbeddedGlb(group, embedded, prop, tracker).then(model => {
+    void mountEmbeddedGlb(group, embedded, prop, tracker, cacheKey).then(model => {
       if (tracker.isDisposed()) return
+      if (retired.has(group)) return removePlaceholder()
       if (model) {
         removePlaceholder()
         group.add(model)
@@ -757,7 +824,7 @@ export function buildPropNode(
         if (built.receiveShadow !== undefined) node.receiveShadow = built.receiveShadow
       }
     })
-    group.add(tracker.trackObject(built.object, true))
+    group.add(built.object)
     for (const light of built.lights ?? []) {
       addLight(group, light)
       emitsLight ||= light.intensity > 0
@@ -770,9 +837,109 @@ export function buildPropNode(
       distance: Math.max(0.1, prop.glow.radiusMm / 1000), intensity: prop.glow.intensity, flicker: prop.glow.flicker })
   }
   if (builtin && !model) {
-    mountBuiltinHeroModel(group, prop, view.packId, tracker, palette, built?.ownsDrawResources ? onReplaced : undefined)
+    mountBuiltinHeroModel(group, prop, effectivePackId, tracker, effectivePack, weatheringLevel, weathering,
+      built?.ownsDrawResources ? onReplaced : undefined)
   }
-  return tracker.trackObject(group)
+  return tracker.trackObject(group, !!built)
+}
+
+function topDownScene(object: THREE.Object3D) {
+  const bounds = new THREE.Box3().setFromObject(object)
+  if (bounds.isEmpty()) return null
+  const size = bounds.getSize(new THREE.Vector3())
+  const center = bounds.getCenter(new THREE.Vector3())
+  const half = Math.max(0.01, size.x, size.z) * 0.61
+  const camera = new THREE.OrthographicCamera(-half, half, half, -half, 0.01, size.y + 8)
+  camera.up.set(0, 0, -1)
+  camera.position.set(center.x, bounds.max.y + 3, center.z)
+  camera.lookAt(center)
+  const scene = new THREE.Scene()
+  const key = new THREE.DirectionalLight('#ffe7ca', 2.2)
+  key.position.set(center.x - 3, bounds.max.y + 6, center.z - 4)
+  key.target.position.copy(center)
+  scene.add(object, key, key.target, new THREE.HemisphereLight('#fff5e9', '#756f67', 1.9))
+  return { scene, camera }
+}
+
+/** Render the selected model offscreen on the existing WebGL context.
+ * Materials and skeletons belong to the thumbnail. Geometry and maps belong
+ * to the live model and must never be disposed by the preview. */
+export async function previewPropTopDown(renderer: THREE.WebGLRenderer, prop: PropNode3D, cancelled: () => boolean) {
+  const size = 112
+  const target = new THREE.WebGLRenderTarget(size, size, { samples: 4, colorSpace: THREE.SRGBColorSpace })
+  const materials = new Map<THREE.Material, THREE.Material>()
+  const clones = new Set<THREE.Skeleton | THREE.InstancedMesh>()
+  function copyMaterial(source: THREE.Material) {
+    const cached = materials.get(source)
+    if (cached) return cached
+    const copy = source.clone()
+    // Offscreen targets normally skip display tone mapping. Match the ACES
+    // view used for a standalone top-down bake without touching the live camera.
+    if (copy.toneMapped && !(copy instanceof THREE.ShaderMaterial)) {
+      copy.onBeforeCompile = shader => {
+        shader.uniforms.toneMappingExposure = { value: 1 }
+        shader.fragmentShader = '#include <tonemapping_pars_fragment>\n' + shader.fragmentShader.replace(
+          '#include <tonemapping_fragment>', 'gl_FragColor.rgb = ACESFilmicToneMapping(gl_FragColor.rgb);')
+      }
+    }
+    materials.set(source, copy)
+    return copy
+  }
+  try {
+    const copy = cloneSkinnedScene(prop)
+    copy.position.set(0, 0, 0)
+    copy.rotation.set(0, 0, 0)
+    copy.scale.setScalar(1)
+    copy.traverse(node => {
+      if (node instanceof THREE.Mesh || node instanceof THREE.Line || node instanceof THREE.Points || node instanceof THREE.Sprite) {
+        node.material = Array.isArray(node.material) ? node.material.map(copyMaterial) : copyMaterial(node.material)
+      }
+      if (node instanceof THREE.SkinnedMesh) clones.add(node.skeleton)
+      if (node instanceof THREE.InstancedMesh) clones.add(node)
+    })
+    const setup = topDownScene(copy)
+    if (!setup) return null
+    const { scene, camera } = setup
+    if (renderer.extensions.has('KHR_parallel_shader_compile')) {
+      const previous = renderer.getRenderTarget()
+      let ready
+      try {
+        renderer.setRenderTarget(target)
+        ready = renderer.compileAsync(scene, camera)
+      } finally {
+        renderer.setRenderTarget(previous)
+      }
+      await ready
+    }
+    if (cancelled()) return null
+    const previous = renderer.getRenderTarget()
+    const color = renderer.getClearColor(new THREE.Color()), alpha = renderer.getClearAlpha()
+    try {
+      renderer.setRenderTarget(target)
+      renderer.setClearColor(0, 0)
+      renderer.render(scene, camera)
+    } finally {
+      renderer.setClearColor(color, alpha)
+      renderer.setRenderTarget(previous)
+    }
+    const pixels = new Uint8Array(size * size * 4)
+    await renderer.readRenderTargetPixelsAsync(target, 0, 0, size, size, pixels)
+    if (cancelled()) return null
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = size
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+    const image = ctx.createImageData(size, size)
+    for (let y = 0; y < size; y++) {
+      const start = (size - 1 - y) * size * 4
+      image.data.set(pixels.subarray(start, start + size * 4), y * size * 4)
+    }
+    ctx.putImageData(image, 0, 0)
+    return canvas.toDataURL('image/png')
+  } finally {
+    for (const material of materials.values()) material.dispose()
+    for (const clone of clones) clone.dispose()
+    target.dispose()
+  }
 }
 
 export function bakePropTopDownDataUrl(prop: PropV2, pack: ThreeThemePack, sizePx = 128): string | null {
@@ -792,20 +959,9 @@ export function bakePropTopDownDataUrl(prop: PropV2, pack: ThreeThemePack, sizeP
     const built = pack.buildProp(THREE, prop, { rand: seededRandom(prop.modelSeed ?? prop.id), quality: 'high' })
     if (!built) return null
     const object = tracker.trackObject(built.object, true)
-    const bounds = new THREE.Box3().setFromObject(object)
-    if (bounds.isEmpty()) return null
-    const size = bounds.getSize(new THREE.Vector3())
-    const center = bounds.getCenter(new THREE.Vector3())
-    const half = Math.max(0.01, size.x, size.z) * 0.61
-    const camera = new THREE.OrthographicCamera(-half, half, half, -half, 0.01, size.y + 8)
-    camera.up.set(0, 0, -1)
-    camera.position.set(center.x, bounds.max.y + 3, center.z)
-    camera.lookAt(center)
-    const scene = new THREE.Scene()
-    const key = new THREE.DirectionalLight('#ffe7ca', 2.2)
-    key.position.set(center.x - 3, bounds.max.y + 6, center.z - 4)
-    key.target.position.copy(center)
-    scene.add(object, key, key.target, new THREE.HemisphereLight('#fff5e9', '#756f67', 1.9))
+    const setup = topDownScene(object)
+    if (!setup) return null
+    const { scene, camera } = setup
     renderer.render(scene, camera)
     return canvas.toDataURL('image/png')
   } catch {

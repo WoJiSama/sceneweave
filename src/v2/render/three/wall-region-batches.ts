@@ -27,6 +27,21 @@ function worldAnchor({ wall, roofCenter }: RegionWall, target: THREE.Vector3): T
   return roofCenter ? target.copy(roofCenter).applyMatrix4(wall.matrixWorld) : target.setFromMatrixPosition(wall.matrixWorld)
 }
 
+/** Write directly into the final wall or region, preserving the source for picking. */
+export function copyWallVertices(source: THREE.BufferGeometry, matrix: THREE.Matrix4, target: THREE.BufferGeometry, firstVertex: number) {
+  normalMatrix.getNormalMatrix(matrix)
+  const fromPosition = source.getAttribute('position')
+  const fromNormal = source.getAttribute('normal')
+  const toPosition = target.getAttribute('position').array
+  const toNormal = target.getAttribute('normal').array
+  for (let i = 0; i < fromPosition.count; i++) {
+    const offset = (firstVertex + i) * 3
+    vertex.fromBufferAttribute(fromPosition, i).applyMatrix4(matrix).toArray(toPosition, offset)
+    vertex.fromBufferAttribute(fromNormal, i).applyNormalMatrix(normalMatrix).toArray(toNormal, offset)
+  }
+  return firstVertex + fromPosition.count
+}
+
 function transformMember<T extends RegionWall>(
   { batch, matrix, firstVertex, bounds }: RegionMember<T>,
   proxy: WallDrawMesh,
@@ -36,20 +51,9 @@ function transformMember<T extends RegionWall>(
   matrix.copy(batch.wall.matrixWorld)
   const { elements } = matrix
   relativeMatrix.copy(matrix).setPosition(elements[12] - origin[12], elements[13] - origin[13], elements[14] - origin[14])
-  normalMatrix.getNormalMatrix(relativeMatrix)
-
-  const fromPosition = source.getAttribute('position')
-  const fromNormal = source.getAttribute('normal')
-  const toPosition = proxy.geometry.getAttribute('position').array
-  const toNormal = proxy.geometry.getAttribute('normal').array
-  for (let i = 0; i < fromPosition.count; i++) {
-    const offset = (firstVertex + i) * 3
-    vertex.fromBufferAttribute(fromPosition, i).applyMatrix4(relativeMatrix).toArray(toPosition, offset)
-    vertex.fromBufferAttribute(fromNormal, i).applyNormalMatrix(normalMatrix).toArray(toNormal, offset)
-  }
   if (!source.boundingBox) source.computeBoundingBox()
   bounds.copy(source.boundingBox!).applyMatrix4(relativeMatrix)
-  return firstVertex + fromPosition.count
+  return copyWallVertices(source, relativeMatrix, proxy.geometry, firstVertex)
 }
 
 function updateBounds<T extends RegionWall>({ proxy, members }: WallRegion<T>): void {

@@ -267,6 +267,10 @@ export class SceneVisualPass {
     this.samples = samples ? Math.max(0, ...Array.from(samples).filter(count => count <= 4)) : 0
   }
 
+  prepare(renderer: THREE.WebGLRenderer) {
+    if (renderer.extensions.has('KHR_parallel_shader_compile')) return renderer.compileAsync(this.scene, this.camera)
+  }
+
   render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: VisualFrame, drawScene: () => void): void {
     const original = renderer.getRenderTarget()
     const width = Math.max(1, original?.width ?? renderer.domElement.width)

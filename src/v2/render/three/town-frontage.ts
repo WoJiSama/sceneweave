@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import type { FrontageV2, RoomV2, WallV2, WorldViewV2 } from '@sceneweave/core'
+import type { FrontageV2, RoomV2, TownFrontageStyle3D, WallV2, WorldViewV2 } from '@sceneweave/core'
 import type { PlanPoint, PlanRing } from './architecture.js'
 
 type Material = THREE.MeshStandardMaterial
@@ -11,6 +11,9 @@ export type TownPalette = {
   terrace: Surface
   garden?: Material
   trim: Material
+  beam?: Material
+  roofTrim?: Material
+  groundDado?: Surface
   sill: Material
   partition: Material
   door: Material
@@ -192,24 +195,79 @@ function wallFace(frame: FaceFrame, left: number, right: number, bottom: number,
   return geometry
 }
 
-function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, span: Span, bottom: number, height: number, maxCount = 8): void {
+type WindowSpan = Span & { center: number; bottom: number; top: number; width: number; height: number }
+
+function windowSpans(span: Span, bottom: number, height: number, maxCount: number): WindowSpan[] {
   const length = span.right - span.left
-  if (length < 1.65) return
+  if (length < 1.65) return []
   const count = Math.max(1, Math.min(maxCount, Math.floor((length - 0.3) / 1.33)))
   const spacing = length / count
   const width = Math.min(0.96, spacing * 0.57)
   const windowHeight = Math.min(1.02, height * 0.48)
   const center = bottom + height * 0.55
-  for (let i = 0; i < count; i++) {
+  return Array.from({ length: count }, (_, i) => {
     const x = span.left + (i + 0.5) * spacing
+    return { left: x - width / 2 - 0.21, right: x + width / 2 + 0.21, center: x,
+      bottom: center - windowHeight / 2, top: center + windowHeight / 2, width, height: windowHeight }
+  })
+}
+
+function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, span: Span, bottom: number, height: number,
+  maxCount = 8, style?: TownFrontageStyle3D): WindowSpan[] {
+  const windows = windowSpans(span, bottom, height, maxCount)
+  for (const window of windows) {
+    const { center: x, width, height: windowHeight } = window
+    const center = (window.bottom + window.top) / 2
     const box = (name: string, material: Material, w: number, h: number, d: number, lx: number, ly: number, z: number, casts = true) =>
       pieces.box(name, material, [w, h, d], frame.point(x + lx, center + ly, z), frame.angle, casts)
+    if (style?.windowStyle === 'medieval-mullion') {
+      for (const side of [-1, 1]) {
+        box('town-window-frame', palette.trim, 0.09, windowHeight + 0.18, 0.12, side * (width / 2 + 0.045), 0, 0.055)
+        box('town-window-frame', palette.trim, width, 0.09, 0.12, 0, side * (windowHeight / 2 + 0.045), 0.055)
+      }
+      box('town-window-glass', palette.glass, width, windowHeight, 0.025, 0, 0, 0.065, false)
+      box('town-window-mullion', palette.trim, 0.055, windowHeight, 0.07, 0, 0, 0.102)
+      for (const offset of [-windowHeight / 6, windowHeight / 6]) {
+        box('town-window-mullion', palette.trim, width, 0.045, 0.07, 0, offset, 0.102)
+      }
+      box('town-window-sill', palette.sill, width + 0.3, 0.13, 0.23, 0, -windowHeight / 2 - 0.115, 0.09)
+      box('town-window-lintel', palette.beam ?? palette.trim, width + 0.28, 0.17, 0.17, 0, windowHeight / 2 + 0.15, 0.065)
+      continue
+    }
     box('town-window-frame', palette.trim, width + 0.12, windowHeight + 0.1, 0.055, 0, 0, 0.031)
     box('town-window-glass', palette.glass, width, windowHeight, 0.018, 0, 0, 0.067, false)
     box('town-window-frame', palette.trim, 0.035, windowHeight, 0.024, 0, 0, 0.081)
     box('town-window-frame', palette.trim, width, 0.035, 0.024, 0, windowHeight * 0.14, 0.081)
     box('town-window-sill', palette.sill, width + 0.24, 0.085, 0.15, 0, -windowHeight / 2 - 0.055, 0.075)
     box('town-window-sill', palette.sill, width + 0.18, 0.09, 0.096, 0, windowHeight / 2 + 0.07, 0.05)
+  }
+  return windows
+}
+
+function timberBrace(pieces: TownPieces, material: Material, frame: FaceFrame,
+  start: [number, number], end: [number, number], name = 'town-timber-brace'): void {
+  const dx = end[0] - start[0], dy = end[1] - start[1]
+  if (Math.hypot(dx, dy) < 0.2) return
+  const geometry = new THREE.BoxGeometry(Math.hypot(dx, dy), 0.105, 0.12)
+    .rotateZ(Math.atan2(dy, dx)).rotateY(frame.angle)
+    .translate(...frame.point((start[0] + end[0]) / 2, (start[1] + end[1]) / 2, 0.058))
+  pieces.add(name, material, geometry)
+}
+
+function addTimberPanels(pieces: TownPieces, palette: TownPalette, frame: FaceFrame,
+  span: Span, windows: WindowSpan[], bottom: number, height: number): void {
+  const beam = palette.beam ?? palette.trim
+  const gaps = windows.length ? windows.slice(1).map((window, i) => ({ left: windows[i].right, right: window.left })) : [span]
+  for (const gap of gaps) {
+    const width = gap.right - gap.left
+    if (width < 0.3) continue
+    const x = (gap.left + gap.right) / 2
+    pieces.box('town-timber-post', beam, [0.16, height - 0.31, 0.14],
+      frame.point(x, bottom + 0.23 + (height - 0.31) / 2, 0.055), frame.angle)
+    if (width >= 0.72) {
+      timberBrace(pieces, beam, frame, [gap.left + 0.09, bottom + 0.38], [x - 0.1, bottom + 0.98])
+      timberBrace(pieces, beam, frame, [gap.right - 0.09, bottom + 0.38], [x + 0.1, bottom + 0.98])
+    }
   }
 }
 
@@ -222,7 +280,8 @@ function neighborHeight(
   return Math.max(span.height ?? -Infinity, ...span.neighbors.map(id => roofHeight(id, [ax, az], [bx, bz], normal)))
 }
 
-export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: TownPalette, adjoiningRoof: NeighbourRoofHeight): void {
+export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: TownPalette,
+  adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D): void {
   if (plan.frontage.storeys <= 1) return
   const outline = townOutline(plan)
   const pieces = new TownPieces()
@@ -241,7 +300,8 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
         for (let level = 0; level < plan.frontage.storeys - 1; level++) {
           const y = plan.base + level * plan.storeyHeight
           if (y + plan.storeyHeight * 0.27 > roofTop + 0.16) {
-            addWindows(pieces, palette, frame, { left: left + 0.23, right: right - 0.23 }, y, plan.storeyHeight, 2)
+            const windows = addWindows(pieces, palette, frame, { left: left + 0.23, right: right - 0.23 }, y, plan.storeyHeight, 2, style)
+            if (style?.cornerStyle === 'timber-post') addTimberPanels(pieces, palette, frame, { left, right }, windows, y, plan.storeyHeight)
           }
         }
         continue
@@ -251,14 +311,27 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
       const center = (left + right) / 2
       for (let level = 0; level < plan.frontage.storeys - 1; level++) {
         const y = plan.base + level * plan.storeyHeight
-        pieces.box('town-storey-belt', palette.trim, [beltWidth, 0.115, 0.095], frame.point(center, y + 0.03, 0.038), frame.angle)
-        pieces.box('town-storey-belt', palette.sill, [beltWidth, 0.04, 0.113], frame.point(center, y + 0.106, 0.048), frame.angle)
-        addWindows(pieces, palette, frame, { left: left + 0.08, right: right - 0.08 }, y, plan.storeyHeight)
+        if (style?.storeyTrim === 'timber-beam') {
+          const beam = palette.beam ?? palette.trim
+          pieces.box('town-storey-belt', beam, [beltWidth, 0.18, 0.17], frame.point(center, y + 0.16, 0.055), frame.angle)
+          const count = Math.max(1, Math.round(beltWidth / 1.2))
+          for (let index = 0; index < count; index++) {
+            const x = left + apron + (index + 0.5) * beltWidth / count
+            pieces.box('town-timber-corbel', beam, [0.14, 0.1, 0.21], frame.point(x, y + 0.02, 0.065), frame.angle)
+          }
+        } else {
+          pieces.box('town-storey-belt', palette.trim, [beltWidth, 0.115, 0.095], frame.point(center, y + 0.03, 0.038), frame.angle)
+          pieces.box('town-storey-belt', palette.sill, [beltWidth, 0.04, 0.113], frame.point(center, y + 0.106, 0.048), frame.angle)
+        }
+        const windows = addWindows(pieces, palette, frame, { left: left + 0.08, right: right - 0.08 }, y, plan.storeyHeight, 8, style)
+        if (style?.cornerStyle === 'timber-post') addTimberPanels(pieces, palette, frame, { left, right }, windows, y, plan.storeyHeight)
       }
       const columnHeight = plan.top - plan.base
       if (right - left > 1.8) for (const x of [left + 0.125, right - 0.125]) {
-        pieces.box('town-end-pilaster', palette.sill, [0.13, columnHeight - 0.05, 0.058],
-          frame.point(x, plan.base + columnHeight / 2, 0.018), frame.angle)
+        const timber = style?.cornerStyle === 'timber-post'
+        pieces.box('town-end-pilaster', timber ? palette.beam ?? palette.trim : palette.sill,
+          timber ? [0.18, columnHeight - 0.05, 0.16] : [0.13, columnHeight - 0.05, 0.058],
+          frame.point(x, plan.base + columnHeight / 2, timber ? 0.05 : 0.018), frame.angle)
       }
     }
   }
@@ -267,7 +340,7 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
 
 export function addTownGables(
   group: THREE.Group, plan: TownRoomPlan, palette: TownPalette, roofHeight: (x: number, z: number) => number,
-  adjoiningRoof: NeighbourRoofHeight,
+  adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D,
 ): void {
   const outline = townOutline(plan)
   const pieces = new TownPieces()
@@ -286,12 +359,44 @@ export function addTownGables(
     const lowest = Math.max(plan.top + 0.29, ...span.map(segment => neighborHeight(
       segment, frame, center - 0.38, center + 0.38, edge.normal, adjoiningRoof,
     )))
-    if (roofClearance - lowest < 0.78) continue
+    const medieval = style?.windowStyle === 'medieval-mullion'
+    if (style?.cornerStyle === 'timber-post') {
+      const beam = palette.beam ?? palette.trim
+      for (const side of [-1, 1]) {
+        const outer = center + side * (center - 0.55), inner = center + side * 0.49
+        const lower = lowest + 0.03, upper = Math.min(height(inner) - 0.21, lowest + 1.15)
+        if (Math.abs(outer - inner) < 0.45 || height(outer) < lower + 0.15 || upper <= lower + 0.3) continue
+        const safe = [0, 0.25, 0.5, 0.75, 1].every(t => {
+          const x = THREE.MathUtils.lerp(outer, inner, t), y = THREE.MathUtils.lerp(lower, upper, t)
+          return height(x) > y + 0.1
+        })
+        const exposed = span.every(segment => {
+          if (segment.height === undefined) return true
+          const ratio = frame.length / edge.length
+          if (segment.right * ratio < Math.min(outer, inner) || segment.left * ratio > Math.max(outer, inner)) return true
+          return neighborHeight(segment, frame, Math.min(outer, inner), Math.max(outer, inner), edge.normal, adjoiningRoof) + 0.2 < lower
+        })
+        if (safe && exposed) timberBrace(pieces, beam, frame, [outer, lower], [inner, upper], 'town-gable-brace')
+      }
+    }
+    if (roofClearance - lowest < (medieval ? 0.92 : 0.78)) continue
     const y = lowest + 0.34
-    pieces.box('town-attic-frame', palette.trim, [0.56, 0.65, 0.068], frame.point(center, y, 0.032), frame.angle)
+    if (medieval) {
+      for (const side of [-1, 1]) {
+        pieces.box('town-attic-frame', palette.trim, [0.08, 0.65, 0.115], frame.point(center + side * 0.2525, y, 0.048), frame.angle)
+        pieces.box('town-attic-frame', palette.trim, [0.425, 0.08, 0.115], frame.point(center, y + side * 0.285, 0.048), frame.angle)
+      }
+    } else {
+      pieces.box('town-attic-frame', palette.trim, [0.56, 0.65, 0.068], frame.point(center, y, 0.032), frame.angle)
+    }
     pieces.box('town-attic-window', palette.glass, [0.425, 0.49, 0.022], frame.point(center, y, 0.072), frame.angle, false)
-    pieces.box('town-attic-frame', palette.trim, [0.027, 0.49, 0.019], frame.point(center, y, 0.089), frame.angle)
-    pieces.box('town-attic-sill', palette.sill, [0.70, 0.075, 0.106], frame.point(center, y - 0.36, 0.050), frame.angle)
+    pieces.box('town-attic-frame', palette.trim, medieval ? [0.045, 0.49, 0.045] : [0.027, 0.49, 0.019],
+      frame.point(center, y, medieval ? 0.1 : 0.089), frame.angle)
+    if (medieval) {
+      pieces.box('town-attic-mullion', palette.trim, [0.425, 0.043, 0.045], frame.point(center, y, 0.1), frame.angle)
+      pieces.box('town-attic-lintel', palette.beam ?? palette.trim, [0.76, 0.14, 0.16], frame.point(center, y + 0.4, 0.055), frame.angle)
+    }
+    pieces.box('town-attic-sill', palette.sill, medieval ? [0.76, 0.12, 0.19] : [0.70, 0.075, 0.106], frame.point(center, y - 0.36, 0.050), frame.angle)
   }
   pieces.mount(group)
 }
@@ -304,7 +409,8 @@ function terraceVariant({ storeys, wallStyle, roofTone, roof }: FrontageV2): num
   return (hash >>> 0) % 5
 }
 
-function addTerraceAccent(pieces: TownPieces, plan: TownRoomPlan, palette: TownPalette, outline: PlanRing, y: number): void {
+function addTerraceAccent(pieces: TownPieces, plan: TownRoomPlan, palette: TownPalette, outline: PlanRing, y: number,
+  style?: TownFrontageStyle3D): void {
   if (!plan.convex || outline.length !== 4) return
   const i = plan.entranceEdge
   const start = outline[i], end = outline[(i + 1) % outline.length], backCorner = outline[(i + 3) % outline.length]
@@ -323,8 +429,30 @@ function addTerraceAccent(pieces: TownPieces, plan: TownRoomPlan, palette: TownP
     const x = frame.length * (variant % 2 ? 0.68 : 0.32)
     const back = -depth + 0.52 + houseDepth / 2
     pieces.box('town-terrace-access', palette.wall.material, [width, height, houseDepth], frame.point(x, y + height / 2, back), frame.angle)
-    pieces.box('town-terrace-cover', palette.trim, [width + 0.16, 0.145, houseDepth + 0.16],
-      frame.point(x, y + height + 0.045, back), frame.angle)
+    if (style?.stairhouseStyle === 'pitched-timber') {
+      const halfWidth = width / 2 + 0.15, rise = 0.46, roofDepth = houseDepth + 0.3
+      const slope = Math.atan2(rise, halfWidth)
+      for (const side of [-1, 1]) {
+        const geometry = new THREE.BoxGeometry(Math.hypot(halfWidth, rise), 0.07, roofDepth)
+          .rotateZ(-side * slope).rotateY(frame.angle)
+          .translate(...frame.point(x + side * halfWidth / 2, y + height + 0.055 + rise / 2, back))
+        pieces.add('town-terrace-cover', palette.roof.material, geometry)
+        pieces.box('town-terrace-roof-trim', palette.roofTrim ?? palette.beam ?? palette.trim,
+          [0.1, 0.13, roofDepth + 0.04], frame.point(x + side * halfWidth, y + height + 0.025, back), frame.angle)
+      }
+      const beam = palette.beam ?? palette.trim
+      pieces.box('town-terrace-roof-trim', palette.roofTrim ?? beam, [0.12, 0.1, roofDepth + 0.04],
+        frame.point(x, y + height + rise + 0.07, back), frame.angle)
+      for (const side of [-1, 1]) {
+        pieces.box('town-terrace-timber-frame', beam, [0.12, height, 0.14],
+          frame.point(x + side * (width / 2 - 0.03), y + height / 2, back + houseDepth / 2 + 0.015), frame.angle)
+      }
+      pieces.box('town-terrace-timber-frame', beam, [width + 0.12, 0.14, 0.15],
+        frame.point(x, y + height - 0.045, back + houseDepth / 2 + 0.015), frame.angle)
+    } else {
+      pieces.box('town-terrace-cover', palette.trim, [width + 0.16, 0.145, houseDepth + 0.16],
+        frame.point(x, y + height + 0.045, back), frame.angle)
+    }
     pieces.box('town-terrace-door', palette.trim, [0.77, 1.53, 0.042], frame.point(x, y + 0.79, back + houseDepth / 2 + 0.012), frame.angle)
     pieces.box('town-terrace-door', palette.door, [0.64, 1.4, 0.037], frame.point(x, y + 0.753, back + houseDepth / 2 + 0.038), frame.angle)
     pieces.box('town-terrace-step', palette.sill, [0.83, 0.1, 0.2], frame.point(x, y + 0.05, back + houseDepth / 2 + 0.1), frame.angle)
@@ -344,7 +472,8 @@ function addTerraceAccent(pieces: TownPieces, plan: TownRoomPlan, palette: TownP
     const width = Math.min(frame.length * 0.58, 2.05)
     const back = accent === 'garden' || variant % 2 ? -0.52 : -depth + 0.52
     pieces.box('town-terrace-planter', palette.sill, [width + 0.1, 0.29, 0.42], frame.point(frame.length / 2, y + 0.145, back), frame.angle)
-    pieces.box('town-terrace-planter', palette.trim, [width + 0.14, 0.053, 0.47], frame.point(frame.length / 2, y + 0.276, back), frame.angle)
+    pieces.box('town-terrace-planter', style?.stairhouseStyle === 'pitched-timber' ? palette.beam ?? palette.trim : palette.trim,
+      [width + 0.14, 0.053, 0.47], frame.point(frame.length / 2, y + 0.276, back), frame.angle)
     for (let i = 0; i < 5; i++) {
       const height = 0.16 + (i % 3) * 0.045
       const geometry = new THREE.IcosahedronGeometry(1)
@@ -359,7 +488,8 @@ function addTerraceAccent(pieces: TownPieces, plan: TownRoomPlan, palette: TownP
   }
 }
 
-export function addTownTerrace(group: THREE.Group, plan: TownRoomPlan, palette: TownPalette, outline: PlanRing, y: number): void {
+export function addTownTerrace(group: THREE.Group, plan: TownRoomPlan, palette: TownPalette, outline: PlanRing, y: number,
+  style?: TownFrontageStyle3D): void {
   const pieces = new TownPieces()
   for (const [i, edge] of plan.edges.entries()) {
     const frame = faceFrame(outline[i], outline[(i + 1) % outline.length], edge.normal)
@@ -371,6 +501,26 @@ export function addTownTerrace(group: THREE.Group, plan: TownRoomPlan, palette: 
       const length = right - left
       if (length < 0.14) continue
       const center = (right + left) / 2
+      if (style?.terraceRailing === 'stone-parapet') {
+        pieces.box('town-terrace-parapet', palette.groundDado?.material ?? palette.wall.material, [length + 0.08, 0.69, 0.22],
+          frame.point(center, y + 0.345, -0.14), frame.angle)
+        pieces.box('town-terrace-parapet-cap', palette.sill, [length + 0.14, 0.105, 0.28],
+          frame.point(center, y + 0.7425, -0.14), frame.angle)
+        continue
+      }
+      if (style?.terraceRailing === 'timber-post-rail') {
+        const beam = palette.beam ?? palette.trim
+        for (const height of [0.23, 0.86]) {
+          pieces.box('town-terrace-rail', beam, [length + 0.1, 0.12, 0.13], frame.point(center, y + height, -0.14), frame.angle)
+        }
+        const count = Math.max(1, Math.min(32, Math.ceil(length / 0.95)))
+        for (let post = 0; post <= count; post++) {
+          const x = THREE.MathUtils.lerp(left, right, post / count)
+          pieces.box('town-terrace-post', beam, [0.13, 0.98, 0.13], frame.point(x, y + 0.49, -0.14), frame.angle)
+          pieces.box('town-terrace-post-cap', beam, [0.18, 0.075, 0.18], frame.point(x, y + 0.9925, -0.14), frame.angle)
+        }
+        continue
+      }
       for (const height of [0.19, 0.94]) {
         pieces.box('town-terrace-rail', palette.iron, [length + 0.052, height > 0.5 ? 0.052 : 0.033, 0.047],
           frame.point(center, y + height, -0.14), frame.angle)
@@ -385,6 +535,6 @@ export function addTownTerrace(group: THREE.Group, plan: TownRoomPlan, palette: 
       }
     }
   }
-  addTerraceAccent(pieces, plan, palette, outline, y)
+  addTerraceAccent(pieces, plan, palette, outline, y, style)
   pieces.mount(group)
 }

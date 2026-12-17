@@ -1,10 +1,11 @@
 import * as THREE from 'three'
 import { pointInResolvedMask } from '@sceneweave/core'
-import type { NaturalSurfaceV2, WorldViewV2 } from '@sceneweave/core'
-import { grassWave, type NaturalField, type NaturalSample, type TerrainBoundsM } from '@sceneweave/terrain'
+import type { BoundsMm, NaturalSurfaceV2, TerrainHeightfieldV2, WorldViewV2 } from '@sceneweave/core'
+import { decodeHeightfieldRle, grassWave, hasNonZeroHeightfield, naturalChanges, reliefChanges, sampleHeightfieldMm,
+  type NaturalField, type NaturalSample, type TerrainBoundsM } from '@sceneweave/terrain'
 import { GrassFootprints, grassFootprintShader } from './grass-footprints.js'
 import { environmentSampler } from './environment-atlas.js'
-import { terrainNoise, terrainRandom } from './natural-textures.js'
+import { terrainNoise, terrainRandom } from './natural-samples.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
@@ -82,6 +83,15 @@ diffuseColor.rgb *= bladeColor;
 interface GrassChunk {
   mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshStandardMaterial>
   count: number
+  dirty?: boolean
+  originalY?: Float32Array
+}
+
+function touchesChunk(key: string, changes: BoundsMm[], pad: number) {
+  const [cx, cz] = key.split(',').map(Number)
+  const size = chunkSize * 1000, x = cx * size, z = cz * size
+  return changes.some(r => r.x <= x + size + pad && r.x + r.width >= x - pad &&
+    r.y <= z + size + pad && r.y + r.height >= z - pad)
 }
 
 type GroundHeight = (xM: number, zM: number) => number | undefined
@@ -102,7 +112,7 @@ function bladeGeometry(blades: number) {
 export class NaturalGrassRendering {
   readonly group = new THREE.Group()
   private readonly budget: GrassBudget
-  private readonly material: THREE.MeshStandardMaterial
+  readonly material: THREE.MeshStandardMaterial
   private readonly bladeMesh: ReturnType<typeof bladeGeometry>
   private readonly footprints?: GrassFootprints
   private readonly time = { value: 0 }
@@ -124,10 +134,11 @@ export class NaturalGrassRendering {
   private aspect = 0
   private fov = 0
   private pending = false
+  private relief?: { target?: TerrainHeightfieldV2; changes?: BoundsMm[]; delta: (x: number, z: number) => number }
   private visibleChunks = 0
   private visibleTufts = 0
 
-  constructor(view: WorldViewV2, private readonly settings: NaturalSurfaceV2, private readonly field: NaturalField,
+  constructor(private view: WorldViewV2, private readonly settings: NaturalSurfaceV2, private field: NaturalField,
     private readonly bounds: TerrainBoundsM, private readonly elevations: [number, number], private readonly groundAt: GroundHeight,
     quality: ThreeQuality, private readonly tracker: ResourceTracker) {
     this.group.name = 'natural-grass'
@@ -178,6 +189,13 @@ export class NaturalGrassRendering {
   private isProtected(x: number, z: number): boolean {
     return this.protectedAreas.some(({ mask, minX, maxX, minZ, maxZ }) =>
       x >= minX && x <= maxX && z >= minZ && z <= maxZ && pointInResolvedMask(mask, { x, y: z }))
+  }
+
+  /** Match the chunk's position-only geometry for asynchronous compilation. */
+  compileSample() {
+    const geometry = new THREE.InstancedBufferGeometry()
+    geometry.setAttribute('position', new THREE.BufferAttribute(this.bladeMesh.positions, 3))
+    return new THREE.Mesh(geometry, this.material)
   }
 
   private createChunk(cx: number, cz: number): GrassChunk | undefined {
@@ -292,6 +310,15 @@ export class NaturalGrassRendering {
         continue
       }
       let chunk = this.chunks.get(key)
+      // Keep displaying a dirty tile until there is budget to replace it.
+      if (chunk?.dirty) {
+        if (builds > 0) {
+          this.chunks.delete(key)
+          this.group.remove(chunk.mesh)
+          this.tracker.disposeGeometry(chunk.mesh.geometry)
+          chunk = undefined
+        } else this.pending = true
+      }
       if (chunk === undefined) {
         if (builds <= 0) { this.pending = true; continue }
         chunk = this.createChunk(x, z)
@@ -337,8 +364,74 @@ export class NaturalGrassRendering {
     this.footprints.stamp(fromX, fromZ, xM, zM, radius, elapsedSec)
   }
 
+  get refining() { return this.pending }
+
+  /** Follow a live stroke without reseeding the blades. Keep their exact
+   * triangle contact at rest, including the small offset below the soil. */
+  followRelief(target?: TerrainHeightfieldV2): void {
+    const source = this.view.floor.heightfield
+    if (!this.relief && target === source) return
+    if (!this.relief || this.relief.target !== target) {
+      for (const chunk of this.chunks.values()) {
+        if (!chunk.originalY) continue
+        const anchor = chunk.mesh.geometry.getAttribute('grassAnchor')
+        for (let i = 0; i < chunk.count; i++) anchor.setY(i, chunk.originalY[i])
+        anchor.needsUpdate = true
+        chunk.originalY = undefined
+        chunk.mesh.frustumCulled = true
+      }
+      this.relief = undefined
+      if (target === source) return
+      const changes = reliefChanges(this.view, { ...this.view, floor: { ...this.view.floor, heightfield: target } })
+      const before = source && decodeHeightfieldRle(source), after = target && decodeHeightfieldRle(target)
+      this.relief = { target, changes, delta: (x, z) => ((target ? sampleHeightfieldMm(target, x, z, after) : 0)
+        - (source ? sampleHeightfieldMm(source, x, z, before) : 0)) / 1000 }
+    }
+    const { changes, delta } = this.relief
+    for (const [key, chunk] of this.chunks) {
+      if (!chunk.mesh.visible || chunk.originalY || (changes && !touchesChunk(key, changes, 300))) continue
+      const anchor = chunk.mesh.geometry.getAttribute('grassAnchor')
+      const original = chunk.originalY = new Float32Array(chunk.count)
+      for (let i = 0; i < chunk.count; i++) {
+        original[i] = anchor.getY(i)
+        anchor.setY(i, original[i] + delta(Math.round(anchor.getX(i) * 1000), Math.round(anchor.getZ(i) * 1000)))
+      }
+      anchor.needsUpdate = true
+      chunk.mesh.frustumCulled = false
+    }
+  }
+
+  updateContacts(view: WorldViewV2, field: NaturalField, changes: BoundsMm[]) {
+    this.view = view
+    this.field = field
+    // Only the jittered anchor can extend past a tile. The ground and
+    // therefore the neighbouring slope samples have not moved.
+    for (const [key, chunk] of this.chunks) if (touchesChunk(key, changes, 300)) chunk.dirty = true
+    for (const key of this.emptyChunks) if (touchesChunk(key, changes, 300)) this.emptyChunks.delete(key)
+    this.outsideView.clear()
+    this.pending = true
+  }
+
   inherit(previous: NaturalGrassRendering | undefined): void {
     if (previous?.footprints) this.footprints?.inherit(previous.footprints)
+    if (!previous || previous.budget !== this.budget || this.view.audience !== 'gm') return
+    if (previous.relief) previous.followRelief(previous.view.floor.heightfield)
+    const changes = naturalChanges(previous.view, this.view)
+    if (!changes) return
+    const sampled = (view: WorldViewV2) => view.environment.stageMode === 'landscape' || hasNonZeroHeightfield(view.floor.heightfield)
+    if (sampled(this.view) !== sampled(previous.view)) return
+    // Roots can jitter past the chunk edge and read a neighbouring triangle
+    // for the blade slope. Include one full grid interval in either direction.
+    const pad = 300 + Math.max(500, this.view.boundsMm.width / 256, this.view.boundsMm.height / 256)
+    for (const [key, chunk] of previous.chunks) {
+      if (touchesChunk(key, changes, pad)) chunk.dirty = true
+      previous.tracker.transferGeometry(chunk.mesh.geometry, this.tracker)
+      chunk.mesh.material = this.material
+      this.group.add(chunk.mesh)
+      this.chunks.set(key, chunk)
+      previous.chunks.delete(key)
+    }
+    for (const key of previous.emptyChunks) if (!touchesChunk(key, changes, pad)) this.emptyChunks.add(key)
   }
 
   pressureAt(xM: number, zM: number, elapsedSec: number): number {

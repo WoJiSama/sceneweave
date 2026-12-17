@@ -638,11 +638,10 @@ function hasAncestor(node: THREE.Object3D, root: THREE.Object3D): boolean {
 }
 
 class PropAnimation {
-  private readonly x: number
-  private readonly y: number
-  private readonly z: number
-  private readonly rotY: number
+  private readonly position: THREE.Vector3
+  private rotY: number
   private readonly scale: THREE.Vector3
+  private editing = false
   private motion: PropMotion = 'none'
   private clipName?: string
   private mixer?: THREE.AnimationMixer
@@ -650,15 +649,30 @@ class PropAnimation {
   source?: GlbRequest
 
   constructor(private readonly three: ThreeRuntime, readonly node: THREE.Object3D) {
-    this.x = node.position.x
-    this.y = node.position.y
-    this.z = node.position.z
+    this.position = node.position.clone()
     this.rotY = node.rotation.y
     this.scale = node.scale.clone()
     node.addEventListener('childadded', this.refreshClip)
     node.addEventListener('childremoved', this.refreshClip)
     node.addEventListener('added', this.refreshClip)
     node.addEventListener('removed', this.resetPose)
+  }
+
+  /** Temporarily remove the animation offset while the renderer applies a
+   * world edit. A regular layer sync never samples an animated transform. */
+  beginEdit() {
+    if (this.editing) return
+    this.restoreMotion()
+    this.editing = true
+  }
+
+  finishEdit(elapsed: number) {
+    if (!this.editing) return
+    this.editing = false
+    this.position.copy(this.node.position)
+    this.rotY = this.node.rotation.y
+    this.scale.copy(this.node.scale)
+    this.applyMotion(elapsed)
   }
 
   configure(motion: PropMotion, clipName?: string, source?: GlbRequest): void {
@@ -688,14 +702,18 @@ class PropAnimation {
 
   update(dt: number, elapsed: number): void {
     this.mixer?.update(dt)
+    this.applyMotion(elapsed)
+  }
+
+  private applyMotion(elapsed: number) {
     const { node } = this
     switch (this.motion) {
       case 'spin': node.rotation.y = this.rotY + elapsed * 0.68; break
-      case 'float': node.position.y = this.y + (1 - Math.cos(elapsed * 2.2)) * 0.19; break
+      case 'float': node.position.y = this.position.y + (1 - Math.cos(elapsed * 2.2)) * 0.19; break
       case 'sway': node.rotation.y = this.rotY + Math.sin(elapsed * 2.5) * 0.22; break
       case 'patrol':
-        node.position.x = this.x + Math.sin(elapsed * 0.9) * 0.85
-        node.position.z = this.z + (1 - Math.cos(elapsed * 0.9)) * 0.52
+        node.position.x = this.position.x + Math.sin(elapsed * 0.9) * 0.85
+        node.position.z = this.position.z + (1 - Math.cos(elapsed * 0.9)) * 0.52
         break
       case 'pulse': node.scale.copy(this.scale).multiplyScalar(1 + Math.sin(elapsed * 3.2) * 0.11); break
     }
@@ -719,8 +737,8 @@ class PropAnimation {
     const { node } = this
     switch (this.motion) {
       case 'spin': case 'sway': node.rotation.y = this.rotY; break
-      case 'float': node.position.y = this.y; break
-      case 'patrol': node.position.x = this.x; node.position.z = this.z; break
+      case 'float': node.position.y = this.position.y; break
+      case 'patrol': node.position.x = this.position.x; node.position.z = this.position.z; break
       case 'pulse': node.scale.copy(this.scale); break
     }
   }
@@ -803,6 +821,7 @@ export function mount3d(ctx: AtmospherePlus3DContext) {
   }
 
   function syncProps(view: WorldViewV2, state: AtmospherePlusState | undefined) {
+    for (const animation of activeProps) animation.finishEdit(elapsed)
     const seen = new Set<THREE.Object3D>()
     const motions = state?.propMotions
     const clips = state?.propClips
@@ -878,6 +897,10 @@ export function mount3d(ctx: AtmospherePlus3DContext) {
 
   return {
     get preservesStaticMeshes() { return activeProps.length === 0 },
+    incrementalEdits: {
+      get unbatchedProps() { return animations.keys() },
+      beforePoseEdit() { for (const animation of activeProps) animation.beginEdit() },
+    },
     sync,
     update(dt: number, time: number) {
       if (disposed) return

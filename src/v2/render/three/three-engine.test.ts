@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createBlankWorld, createNaturalSurface, ExtensionRegistry, filterWorldForAudience } from '@sceneweave/core'
+import { createBlankMapProject, createBlankWorld, createNaturalSurface, ExtensionRegistry, filterWorldForAudience } from '@sceneweave/core'
 import { createEmptyHeightfield, createTerrainProvider, encodeHeightfieldRle } from '@sceneweave/terrain'
 import type {
   AtmosphereLightingPreset, EmbeddedAssetV2, MaterialTriple, OpeningV2, PathV2, PointMm, PropV2, WallV2, WorldDocumentV2, WorldViewV2,
@@ -11,6 +11,9 @@ import {
 } from '@sceneweave/render-three'
 import type { ThreeLayerContextV2, ThreeThemePack } from '@sceneweave/render-three'
 import { NaturalGrassRendering } from './natural-grass.js'
+import { finishBuild } from './build-steps.js'
+import { warmViewport } from './viewport-warmup.js'
+import { createNaturalDetailTexture, startGroundRaster } from './natural-textures.js'
 
 vi.mock('three', async importOriginal => ({ ...await importOriginal<typeof THREE>(), WebGLRenderer: vi.fn() }))
 
@@ -160,6 +163,31 @@ function projectedArea(mesh: THREE.Mesh): number {
 }
 
 describe('ResourceTracker', () => {
+  it('releases a deleted instance and skeleton without dropping a texture still used in another material', () => {
+    const tracker = new ResourceTracker()
+    const shared = new THREE.Texture(), owned = new THREE.Texture(), pack = new THREE.Texture()
+    tracker.trackSharedTexture(pack)
+    const instance = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial({
+      map: shared, normalMap: owned, emissiveMap: pack,
+    }), 1)
+    const actor = new THREE.SkinnedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial())
+    actor.bind(new THREE.Skeleton([new THREE.Bone()]))
+    const kept = tracker.trackObject(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.ShaderMaterial({
+      uniforms: { shared: { value: [shared] } },
+    })))
+    const stale = tracker.trackObject(new THREE.Group().add(instance, actor))
+    const root = new THREE.Group().add(kept)
+    const dispose = [shared, owned, pack, instance, actor.skeleton].map(asset => vi.spyOn(asset, 'dispose'))
+    tracker.disposeDetached([stale], root)
+    expect(dispose.map(mock => mock.mock.calls.length)).toEqual([0, 1, 0, 1, 1])
+    expect(tracker.getStats().textures).toBe(1)
+    root.remove(kept)
+    tracker.disposeDetached([kept], root)
+    expect(tracker.getStats().textures).toBe(0)
+    tracker.disposeAll()
+    expect(dispose.map(mock => mock.mock.calls.length)).toEqual([1, 1, 0, 1, 1])
+  })
+
   it('releases detached model resources while retaining those still shared by live objects', () => {
     const tracker = new ResourceTracker()
     const sharedGeometry = new THREE.BoxGeometry()
@@ -215,7 +243,83 @@ describe('ResourceTracker', () => {
   })
 })
 
+describe('ground raster preparation', () => {
+  it.each(['ready', 'failed'])('matches a fresh export when the background sampler reports %s', async result => {
+    const view = filterWorldForAudience(createBlankMapProject({ widthMm: 19000, heightMm: 11000 }), 'player')
+    const tracker = new ResourceTracker()
+    const terminate = vi.fn()
+    let respond: () => void
+    const post = vi.fn()
+    const scope = { postMessage: vi.fn(), onmessage: (_event: { data: unknown }) => {} }
+    vi.stubGlobal('self', scope)
+    if (result === 'ready') await import('./natural-ground.worker.js')
+    vi.stubGlobal('Worker', class {
+      onmessage?: (event: { data: unknown }) => void
+      onerror?: (event: { preventDefault: () => void }) => void
+      terminate = terminate
+      postMessage(data: unknown) {
+        post(data)
+        respond = () => {
+          if (result === 'ready') {
+            scope.postMessage.mockImplementationOnce(bytes => this.onmessage!({ data: bytes }))
+            scope.onmessage({ data: structuredClone(data) })
+          } else this.onerror!({ preventDefault() {} })
+        }
+      }
+    })
+    const task = startGroundRaster(view)
+    if (!task) throw new Error('Expected a ground raster job')
+    try {
+      expect(post).toHaveBeenCalledWith(expect.objectContaining({
+        view: expect.objectContaining({ assets: {}, notes: [], lights: [], audience: 'player' }),
+      }))
+      const ground = buildTerrain(view, mockPack(), tracker, 'blend-2d', true, undefined, 'balanced', undefined, task.pixels)
+      const work = task.complete()
+      expect(work.next().value).toBe('frame')
+      // An export while the worker is still busy must see complete detail.
+      const reference = buildTerrain(view, mockPack(), tracker).naturalPixels!
+      const detail = tracker.trackTexture(createNaturalDetailTexture()).image.data
+      if (!detail) throw new Error('Missing detail pixels during the background bake')
+      expect(detail.some(value => value !== 0)).toBe(true)
+      if (task.pixels.detail) expect(task.pixels.detail.some(Boolean)).toBe(false)
+      respond!()
+      finishBuild(work)
+      if (task.pixels.detail) expect(task.pixels.detail.every((v, i) => v === detail[i])).toBe(true)
+      for (const name of ['colors', 'biomes', 'controls'] as const) {
+        expect(ground.naturalPixels![name]).toBe(task.pixels[name])
+        expect(ground.naturalPixels![name].every((v, i) => v === reference[name][i])).toBe(true)
+      }
+    } finally {
+      task.dispose()
+      tracker.disposeAll()
+    }
+    expect(terminate).toHaveBeenCalledOnce()
+  })
+})
+
 describe('buildArchitecture', () => {
+  it('shares repeated trim and wall shapes within one build without coupling door poses or mitres', () => {
+    const row = (id: string, y: number): WallV2 => ({ ...frontWall, id, roomIds: ['left', 'right'],
+      startMm: { x: 1000, y }, endMm: { x: 7000, y },
+      openings: [{ ...doorOpening, id: id + '-door', wallId: id, secret: false, state: id === 'b' ? 'closed' : 'open' }] })
+    const walls = [row('a', 2000), row('b', 4000), row('c', 6000)]
+    walls.push({ ...walls[2], id: 'turn', openings: [], startMm: { x: 1000, y: 6000 }, endMm: { x: 1000, y: 9000 } })
+    const tracker = new ResourceTracker()
+    const { group } = buildArchitecture(fixtureView({ walls }), mockPack(), tracker)
+    const [a, b, c] = group.children
+    for (const name of ['left-jamb', 'iron-ring-handle', 'wood-door', 'wall-solid']) {
+      const first = meshNamed(a, name), second = meshNamed(b, name)
+      expect(first).not.toBe(second)
+      expect(first.geometry).toBe(second.geometry)
+    }
+    expect(a.getObjectByName('door-leaf')!.rotation.y).not.toBe(0)
+    expect(b.getObjectByName('door-leaf')!.rotation.y).toBe(0)
+    expect(meshNamed(a, 'wall-solid').geometry).not.toBe(meshNamed(c, 'wall-solid').geometry)
+    const release = vi.spyOn(meshNamed(a, 'iron-ring-handle').geometry, 'dispose')
+    tracker.disposeAll()
+    expect(release).toHaveBeenCalledOnce()
+  })
+
   it('cuts real wall openings, fits a pitched gable and cuts only camera-facing exterior walls', () => {
     const back: WallV2 = { ...frontWall, id: 'back', startMm: { x: 7000, y: 6000 }, endMm: { x: 1000, y: 6000 }, openings: [] }
     const inside: WallV2 = { ...frontWall, id: 'inside', startMm: { x: 4000, y: 2000 }, endMm: { x: 4000, y: 6000 }, roomIds: ['room', 'second'], openings: [] }
@@ -930,7 +1034,9 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
     info: { render: { frame: 0, triangles: 0, calls: 0 }, memory: { geometries: 0, textures: 0 } },
     getPixelRatio: () => pixelRatio, setPixelRatio: (ratio: number) => { pixelRatio = ratio }, setSize: vi.fn(),
     extensions: { has: vi.fn((_extension: string) => false) },
-    getContext: () => ({ getInternalformatParameter: () => Int32Array.of(4) }),
+    getContext: () => ({ getInternalformatParameter: () => Int32Array.of(4), fenceSync: () => null, flush: vi.fn() }),
+    compile: vi.fn((scene: THREE.Scene) => scene.children.filter(o => !(o instanceof THREE.Light)).length),
+    getViewport: (v: THREE.Vector4) => v.set(0, 0, 800, 600), setViewport: vi.fn(), clear: vi.fn(),
     getRenderTarget: () => renderTarget, setRenderTarget: vi.fn((target: THREE.WebGLRenderTarget | null) => { renderTarget = target }),
     render: vi.fn((scene: THREE.Scene, camera: THREE.Camera) => { scene.updateMatrixWorld(); camera.updateMatrixWorld() }),
     dispose: vi.fn(), forceContextLoss: vi.fn(),
@@ -938,6 +1044,771 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
   vi.mocked(THREE.WebGLRenderer).mockImplementation(function () { return renderer as unknown as THREE.WebGLRenderer })
   return { engine: new SceneweaveThreeEngine(container, options), renderer, canvas, frame: (time: number) => frame(time) }
 }
+
+describe('SceneweaveThreeEngine theme packs and weathering', () => {
+  function themedPack(id: string, color: string) {
+    const surface: MaterialTriple<THREE.Texture> = { color, roughness: 0.8, metalness: 0, repeatMeters: [2, 2] }
+    return mockPack({
+      id,
+      getSurfaceMaterial: vi.fn(() => surface),
+      getRoofMaterial: vi.fn(() => surface),
+      getWallMaterials: vi.fn(() => ({ exterior: surface, interior: surface, cap: surface, trimColor: color })),
+      buildProp: vi.fn(() => {
+        const object = new THREE.Mesh(new THREE.BoxGeometry(0.8, 1.2, 0.65), new THREE.MeshStandardMaterial({ color }))
+        object.name = id + '-prop'
+        return { object, castShadow: true, receiveShadow: true }
+      }),
+    })
+  }
+
+  function propById(root: THREE.Object3D, id: string): THREE.Object3D {
+    let found: THREE.Object3D | undefined
+    root.traverse(node => { if (!found && node.userData?.entity?.kind === 'prop' && node.userData.entity.id === id) found = node })
+    return found!
+  }
+
+  function mixedFixture() {
+    const fantasy = themedPack('fantasy', '#958066')
+    const cyberpunk = themedPack('cyberpunk', '#23ddee')
+    const packs = new Map([[fantasy.id, fantasy], [cyberpunk.id, cyberpunk]])
+    const view = fixtureView({
+      packId: fantasy.id, props: [{ ...testProp, glow: undefined }], rooms: [room], walls: [frontWall], buildings: [building],
+      terrainAreas: [{ id: 'grass', floorId: 'floor', kind: 'ground', polygonMm: rect(8000, 1000, 11000, 4000),
+        elevationMm: 0, priority: 1, material: 'ground-grass', visibility: 'public' }],
+      paths: [{ id: 'road', floorId: 'floor', kind: 'road', centerlineMm: pointsMm([[8000, 6000], [10000, 9000]]),
+        widthMm: 900, elevationMm: 0, material: 'path-gravel', visibility: 'public' }],
+    })
+    return { fantasy, cyberpunk, packs, view }
+  }
+
+  it('resolves fantasy and cyberpunk props, surfaces and neighboring floors across render settings', async () => {
+    const { engine, renderer } = createTestEngine()
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { fantasy, cyberpunk, packs, view } = mixedFixture()
+    const mixed: WorldViewV2 = { ...view,
+      props: [...view.props, { ...view.props[0], id: 'cyber-prop', packId: cyberpunk.id }],
+      rooms: view.rooms.map(entity => ({ ...entity, packId: cyberpunk.id })),
+      walls: view.walls.map(entity => ({ ...entity, packId: cyberpunk.id })),
+      buildings: view.buildings.map(entity => ({ ...entity, packId: cyberpunk.id })),
+      terrainAreas: view.terrainAreas.map(entity => ({ ...entity, packId: cyberpunk.id })),
+      paths: view.paths.map(entity => ({ ...entity, packId: cyberpunk.id })),
+    }
+    const expectMixed = () => {
+      const root = engine.getExportSceneRoot()!
+      expect(propById(root, testProp.id).getObjectByName('fantasy-prop')).toBeDefined()
+      expect(propById(root, 'cyber-prop').getObjectByName('cyberpunk-prop')).toBeDefined()
+      expect((meshNamed(root, 'room-floor').material as THREE.MeshStandardMaterial).color.getHexString()).toBe('23ddee')
+      expect(cyberpunk.getSurfaceMaterial).toHaveBeenCalledWith(expect.anything(), 'ground-grass')
+      expect(cyberpunk.getSurfaceMaterial).toHaveBeenCalledWith(expect.anything(), 'path-gravel')
+      expect(cyberpunk.getWallMaterials).toHaveBeenCalled()
+      expect(cyberpunk.getRoofMaterial).toHaveBeenCalled()
+    }
+    try {
+      engine.loadView(mixed, fantasy, { packs, visualRevision: 2 })
+      expectMixed()
+      engine.setQuality('high')
+      engine.setSurfaceTextureMode('pure-3d')
+      expectMixed()
+      await engine.prepareSettings('balanced', 'blend-2d', new AbortController().signal)
+      expectMixed()
+      const lower = fixtureView({ packId: fantasy.id, floor: { ...view.floor, id: 'lower', index: -1, elevationMm: -3000 },
+        rooms: [{ ...room, floorId: 'lower', packId: cyberpunk.id }],
+        props: [{ ...view.props[0], floorId: 'lower', packId: cyberpunk.id }] })
+      engine.setMultiFloorContext([{ view: lower, relative: 'below' }])
+      const context = renderer.render.mock.lastCall![0].getObjectByName('stacked-floor-below')!
+      expect(context.getObjectByName('cyberpunk-prop')).toBeDefined()
+      expect((meshNamed(context, 'room-floor').material as THREE.MeshStandardMaterial).color.getHexString()).not.toBe('958066')
+    } finally { engine.dispose() }
+  })
+
+  it.each(['loadView', 'setEnvironment'] as const)('rebuilds all weathered visuals through %s and preserves the camera', method => {
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    const { fantasy, packs, view } = mixedFixture()
+    try {
+      engine.loadView(view, fantasy, { packs, visualRevision: 3 })
+      const root = engine.getExportSceneRoot()!
+      const floor = meshNamed(root, 'room-floor')
+      const freed = vi.spyOn(floor.geometry, 'dispose')
+      const camera = renderer.render.mock.lastCall![1]
+      camera.position.set(4.25, 7.5, 13.75)
+      const position = camera.position.clone()
+      const environment = { ...view.environment, weathering: 'ruined' as const }
+      if (method === 'loadView') engine.loadView({ ...view, environment }, fantasy, { packs, visualRevision: 3 })
+      else engine.setEnvironment(environment)
+      const next = engine.getExportSceneRoot()!
+      expect(next).not.toBe(root)
+      expect(meshNamed(next, 'room-floor')).not.toBe(floor)
+      expect(next.getObjectByName('prop')).not.toBe(root.getObjectByName('prop'))
+      expect(freed).toHaveBeenCalledOnce()
+      expect(camera.position.distanceTo(position)).toBeLessThan(0.00001)
+      expect(fantasy.buildProp).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ weatheringLevel: 'ruined' }))
+      engine.loadView({ ...view, environment }, fantasy, { packs: new Map(packs), visualRevision: 3 })
+      expect(engine.getExportSceneRoot()).toBe(next)
+    } finally { engine.dispose() }
+  })
+
+  it('keeps geometry when an equivalent Map is recreated with a different entry order', () => {
+    const { engine } = createTestEngine()
+    const { fantasy, packs, view } = mixedFixture()
+    try {
+      engine.loadView(view, fantasy, { packs, visualRevision: 5 })
+      const root = engine.getExportSceneRoot()
+      const options = { packs: new Map([...packs].reverse()), visualRevision: 5 }
+      engine.loadView(view, fantasy, options)
+      engine.loadView({ ...view, name: 'Renamed' }, fantasy, options)
+      expect(engine.getExportSceneRoot()).toBe(root)
+      expect(fantasy.buildProp).toHaveBeenCalledOnce()
+    } finally { engine.dispose() }
+  })
+
+  it.each(['pack instance', 'visual revision'] as const)('rebuilds an unchanged view after a changed %s', change => {
+    const { engine } = createTestEngine()
+    const { fantasy, packs, view } = mixedFixture()
+    try {
+      engine.loadView(view, fantasy, { packs, visualRevision: 1 })
+      const root = engine.getExportSceneRoot()
+      if (change === 'pack instance') packs.set('cyberpunk', themedPack('cyberpunk', '#ff4488'))
+      engine.loadView(view, fantasy, { packs, visualRevision: change === 'visual revision' ? 2 : 1 })
+      expect(engine.getExportSceneRoot()).not.toBe(root)
+    } finally { engine.dispose() }
+  })
+
+  it.each(['props', 'rooms', 'walls', 'buildings', 'terrainAreas', 'paths'] as const)('rebuilds after one visible %s entity changes its packId', kind => {
+    const { engine } = createTestEngine({ interactive: true })
+    const { fantasy, cyberpunk, packs, view } = mixedFixture()
+    try {
+      engine.loadView(view, fantasy, { packs })
+      const root = engine.getExportSceneRoot()
+      const next = { ...view, [kind]: view[kind].map(entity => ({ ...entity, packId: cyberpunk.id })) }
+      engine.loadView(next, fantasy, { packs })
+      expect(engine.getExportSceneRoot()).not.toBe(root)
+      if (kind === 'props') expect(engine.getExportSceneRoot()!.getObjectByName('cyberpunk-prop')).toBeDefined()
+    } finally { engine.dispose() }
+  })
+
+  it('keeps mixed props on the incremental path for additions, moves and heightfield edits', () => {
+    const { engine, frame } = createTestEngine({ interactive: true })
+    const { fantasy, cyberpunk, packs } = mixedFixture()
+    const view = fixtureView({ packId: fantasy.id, props: [{ ...testProp, glow: undefined }] })
+    try {
+      engine.loadView(view, fantasy, { packs, visualRevision: 4 })
+      const root = engine.getExportSceneRoot()!
+      const original = propById(root, testProp.id)
+      const added = { ...view.props[0], id: 'second', packId: cyberpunk.id }
+      const two = { ...view, props: [...view.props, added] }
+      engine.loadView(two, fantasy, { packs, visualRevision: 4 })
+      const cyber = propById(root, 'second')
+      expect(cyber.getObjectByName('cyberpunk-prop')).toBeDefined()
+      const moved = { ...two, props: [two.props[0], { ...added, positionMm: { x: 5400, y: 3600 } }] }
+      engine.loadView(moved, fantasy, { packs: new Map(packs), visualRevision: 4 })
+      engine.loadView(sculptedView(() => 400, moved), fantasy, { packs, visualRevision: 4 })
+      for (let i = 0; i < 128 && engine.getRenderMetrics().refining; i++) frame(i * 16)
+      expect(engine.getRenderMetrics().refining).toBeUndefined()
+      expect(engine.getExportSceneRoot()).toBe(root)
+      expect(propById(root, testProp.id)).toBe(original)
+      expect(propById(root, 'second')).toBe(cyber)
+      expect(cyber.position.x).toBe(5.4)
+    } finally { engine.dispose() }
+  })
+
+  it('discards an older prepared viewport and releases its meshes while preserving shared pack textures', async () => {
+    const { engine } = createTestEngine()
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const texture = new THREE.Texture()
+    const freedTexture = vi.spyOn(texture, 'dispose')
+    const built: { object: THREE.Mesh; disposed: ReturnType<typeof vi.fn> }[] = []
+    const pack = mockPack({ buildProp: () => {
+      const object = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial({ map: texture }))
+      const disposed = vi.fn()
+      object.geometry.addEventListener('dispose', disposed)
+      built.push({ object, disposed })
+      return { object, castShadow: true, receiveShadow: true }
+    } })
+    const view = fixtureView({ props: [{ ...testProp, glow: undefined }] })
+    try {
+      engine.loadView(view, pack)
+      const pending = engine.prepareViewport({ ...view, environment: { ...view.environment, weathering: 'clean' } }, pack, 'overview',
+        undefined, undefined, { visualRevision: 1 })
+      engine.loadView({ ...view, environment: { ...view.environment, weathering: 'ruined' } }, pack, { visualRevision: 2 })
+      const live = engine.getExportSceneRoot()
+      await pending
+      expect(engine.getExportSceneRoot()).toBe(live)
+      for (const entry of built) expect(entry.disposed).toHaveBeenCalledTimes(live!.getObjectById(entry.object.id) ? 0 : 1)
+      expect(freedTexture).not.toHaveBeenCalled()
+    } finally { engine.dispose() }
+    expect(freedTexture).not.toHaveBeenCalled()
+    texture.dispose()
+  })
+})
+
+describe('interactive viewport edits', () => {
+  it('warms only changed ground in a linear viewport unless the first refraction pass needs the scene', () => {
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    const camera = new THREE.PerspectiveCamera()
+    const scene = new THREE.Scene()
+    const material = new THREE.MeshStandardMaterial()
+    const key = vi.spyOn(material, 'customProgramCacheKey')
+    const existing = new THREE.Mesh(new THREE.BoxGeometry(), material)
+    existing.frustumCulled = false
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshBasicMaterial())
+    ground.frustumCulled = false
+    const pending = new THREE.Group().add(ground)
+    const light = new THREE.AmbientLight()
+    scene.add(light, existing)
+    const gl = renderer as unknown as THREE.WebGLRenderer
+    try {
+      finishBuild(warmViewport(gl, scene, camera, true, { pending }))
+      expect(key).not.toHaveBeenCalled()
+      expect(renderer.compile.mock.results.map(r => r.value)).toEqual([1])
+      finishBuild(warmViewport(gl, scene, camera, true, { pending, refraction: true }))
+      expect(key).toHaveBeenCalledOnce()
+      expect(renderer.compile.mock.results.map(r => r.value)).toEqual([1, 2])
+      expect(scene.children).toEqual([light, existing])
+    } finally { engine.dispose() }
+  })
+
+  function interactiveEngine() {
+    const { engine, renderer, frame } = createTestEngine({ interactive: true })
+    let time = 0
+    function settle() {
+      for (let i = 0; i < 128 && engine.getRenderMetrics().refining; i++) frame(time += 16)
+      expect(engine.getRenderMetrics().refining).toBeUndefined()
+    }
+    return { engine, renderer, settle, tick: () => frame(time += 16) }
+  }
+
+  it('cancels an unfinished fill on undo, applies newer moves, prioritizes selection and exports every part', () => {
+    const { engine, tick, settle } = interactiveEngine()
+    const pack = mockPack()
+    const empty = fixtureView()
+    const props = Array.from({ length: 512 }, (_, i) => ({
+      ...testProp, id: 'seed-' + i, positionMm: { x: (i % 32) * 290, y: 400 * Math.floor(i / 32) },
+      category: 'crate' as const, volumeKind: 'box' as const, glow: undefined,
+    }))
+    const fill = { ...empty, props }
+    try {
+      engine.loadView(empty, pack)
+      const root = engine.getViewportRoot()!
+      engine.loadView(fill, pack)
+      expect(engine.getRenderMetrics().refining).toBe(true)
+      const partial = engine.getRenderMetrics().propCount
+      expect(partial).toBeGreaterThan(0)
+      expect(partial).toBeLessThan(props.length)
+      tick()
+      expect(engine.getRenderMetrics().propCount).toBeGreaterThan(partial)
+      engine.loadView(empty, pack)
+      settle()
+      expect(root.getObjectByName('prop')).toBeUndefined()
+      engine.loadView(fill, pack)
+      const last = { ...props.at(-1)!, positionMm: { x: 7999, y: 5200 } }
+      engine.loadView({ ...fill, props: props.with(-1, last) }, pack)
+      engine.selectEntity(last.id)
+      const find = () => root.children.find(child => child.userData.entity?.id === last.id)
+      expect(find()?.position.x).toBeCloseTo(7.999)
+      expect(engine.getRenderMetrics().refining).toBe(true)
+      expect(engine.getExportSceneRoot()).toBe(root)
+      expect(root.children.filter(child => child.name === 'prop')).toHaveLength(props.length)
+      expect(engine.getRenderMetrics().propCount).toBe(props.length)
+      engine.loadView(empty, pack)
+      engine.loadView(fill, pack)
+      engine.loadView({ ...empty, audience: 'player' }, pack)
+      settle()
+      expect(engine.getViewportRoot()!.getObjectByName('prop')).toBeUndefined()
+    } finally { engine.dispose() }
+  })
+
+  it('keeps the floor and other models through place, transform, lamp edits, undo and delete', () => {
+    const { engine, renderer, tick } = interactiveEngine()
+    const pack = mockPack()
+    const view = fixtureView({ rooms: [room], props: [testProp] })
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!
+      const model = root.getObjectByName('prop')!, floor = meshNamed(root, 'room-floor')
+      const scene = renderer.render.mock.calls.at(-1)![0]
+      const pool = scene.getObjectsByProperty('isPointLight', true)
+      const lamp = { ...testProp, id: 'second', positionMm: { x: 5400, y: 3600 } }
+      const two = { ...view, props: [testProp, lamp] }
+      engine.selectEntity(testProp.id)
+      engine.loadView(two, pack)
+      tick()
+      expect(engine.getStats().activeLights).toBe(2)
+      const added = root.children.find(c => c.userData.entity?.id === 'second')!
+      expect(added.position.x).toBe(5.4)
+      engine.loadView({ ...two, props: [testProp, { ...lamp, rotationDeg: 45, elevationMm: 1950 }] }, pack)
+      tick()
+      expect(added.rotation.y).toBeCloseTo(-Math.PI / 4)
+      expect(added.position.y).toBe(1.95)
+      engine.loadView(two, pack)
+      expect(added.position.y).toBe(0.73)
+      engine.loadView(view, pack)
+      tick()
+      expect(added.parent).toBeNull()
+      expect(engine.getStats().activeLights).toBe(1)
+      expect(scene.getObjectsByProperty('isPointLight', true).every((light, i) => pool[i] === light)).toBe(true)
+      expect(engine.getExportSceneRoot()).toBe(root)
+      expect(root.getObjectByName('prop')).toBe(model)
+      expect(meshNamed(root, 'room-floor')).toBe(floor)
+      expect(renderer.setSize).toHaveBeenCalledTimes(1)
+    } finally { engine.dispose() }
+  })
+
+  it('repaints only prop contacts on dry land and matches a fresh terrain after interrupted moves and undo', () => {
+    const { engine, settle, tick } = interactiveEngine()
+    const pack = mockPack()
+    const base = fixtureView()
+    base.floor.nature = createNaturalSurface()
+    const stamp = (x: number) => ({ ...base, props: [{ ...testProp, positionMm: { x, y: 4500 }, elevationMm: 0 }] })
+    const albedo = (root: THREE.Object3D) => (meshNamed(root, 'terrain-ground').material as THREE.MeshStandardMaterial).map as THREE.DataTexture
+    try {
+      engine.loadView(base, pack)
+      settle()
+      const root = engine.getViewportRoot()!, terrain = root.getObjectByName('terrain')!
+      const map = albedo(root), original = map.image.data!.slice()
+      const grass = root.parent!.getObjectByName('natural-grass')!
+      engine.loadView(stamp(2700), pack)
+      settle()
+      expect(map.image.data).not.toEqual(original)
+      engine.loadView(stamp(5400), pack)
+      tick()
+      const last = stamp(8100)
+      engine.loadView(last, pack)
+      settle()
+      const tracker = new ResourceTracker()
+      try {
+        const fresh = buildTerrain(last, pack, tracker)
+        expect(map.image.data).toEqual(albedo(fresh.group).image.data)
+      } finally { tracker.disposeAll() }
+      engine.loadView(base, pack)
+      settle()
+      expect(root.getObjectByName('terrain')).toBe(terrain)
+      expect(root.parent!.getObjectByName('natural-grass')).toBe(grass)
+      expect(albedo(root)).toBe(map)
+      expect(map.image.data).toEqual(original)
+    } finally { engine.dispose() }
+  })
+
+  it('applies a combined plan edit and a new stage without remounting unrelated models', () => {
+    const { engine, renderer, settle, tick } = interactiveEngine()
+    const pack = mockPack()
+    const view = fixtureView({ props: [testProp] })
+    const next = sculptedView(() => 300, {
+      name: 'Changing scenery',
+      environment: { ...view.environment, stageMode: 'landscape', weather: 'rain' },
+      props: [testProp, { ...testProp, id: 'new' }],
+      assets: { model: glbAsset },
+    })
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!, original = root.getObjectByName('prop')
+      engine.loadView(next, pack)
+      tick()
+      expect(engine.getRenderMetrics().propCount).toBe(2)
+      engine.loadView(view, pack)
+      settle()
+      expect(engine.getRenderMetrics().propCount).toBe(1)
+      expect(root.getObjectByName('diorama-plinth')).toBeDefined()
+      engine.loadView(next, pack)
+      settle()
+      expect(renderer.compile).toHaveBeenCalled()
+      expect(renderer.compile.mock.results.every(batch => batch.value <= 3)).toBe(true)
+      expect(renderer.getRenderTarget()).toBeNull()
+      expect(engine.getExportSceneRoot()).toBe(root)
+      expect(root.getObjectByName('prop')).toBe(original)
+      expect(root.getObjectByName('diorama-plinth')).toBeUndefined()
+      expect(root.getObjectByName('distant-landscape')).toBeDefined()
+    } finally { engine.dispose() }
+  })
+
+  it('mounts a late model only on the live stamp after immediate undo and redo', async () => {
+    const { engine, tick } = interactiveEngine()
+    const pack = mockPack()
+    const view = fixtureView({ assets: { model: glbAsset } })
+    const stamped = { ...view, props: [{ ...testProp, modelAssetId: 'model' }] }
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial())
+    mesh.name = 'late-model'
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(() => glbFixture(new THREE.Group().add(mesh)))
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!
+      engine.loadView(stamped, pack)
+      const first = root.getObjectByName('prop')!
+      engine.loadView(view, pack)
+      tick()
+      engine.loadView(stamped, pack)
+      await vi.waitFor(() => expect(root.getObjectByName('late-model')).toBeDefined())
+      expect(first.parent).toBeNull()
+      expect(first.getObjectByName('late-model')).toBeUndefined()
+      expect(root.getObjectByName('glb-loading-placeholder')).toBeUndefined()
+      expect(load).toHaveBeenCalledOnce()
+    } finally { engine.dispose() }
+  })
+
+  it('expands the floor and undoes it without rebuilding props or replacing the viewport', () => {
+    const { engine, settle } = interactiveEngine()
+    const view = fixtureView({ props: [testProp] })
+    const pack = mockPack()
+    const boundsMm = { ...view.boundsMm, x: -2500, width: view.boundsMm.width + 2500 }
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!
+      const model = root.getObjectByName('prop')!
+      const original = model.position.clone()
+      const deck = () => new THREE.Box3().setFromObject(root.getObjectByName('diorama-plinth')!)
+      const edge = deck().min.x
+      engine.loadView({ ...view, floor: { ...view.floor, boundsMm }, boundsMm }, pack)
+      expect(root.parent!.getObjectByName('pending-footprints')).toBeDefined()
+      settle()
+      expect(deck().min.x).toBeCloseTo(edge - 2.5)
+      expect(root.getObjectByName('prop')).toBe(model)
+      engine.loadView(view, pack)
+      settle()
+      expect(engine.getExportSceneRoot()).toBe(root)
+      expect(root.getObjectByName('prop')).toBe(model)
+      expect(model.position).toEqual(original)
+      expect(deck().min.x).toBeCloseTo(edge)
+    } finally { engine.dispose() }
+  })
+
+  it('cancels staging other floors, flushes a capture and never installs a stale GM floor', () => {
+    const { engine, settle } = interactiveEngine()
+    const pack = mockPack()
+    const view = fixtureView()
+    const lower = { ...view, floor: { ...view.floor, id: 'lower', elevationMm: -3000 },
+      props: [{ ...testProp, floorId: 'lower' }] }
+    const below = [{ view: lower, relative: 'below' as const }]
+    try {
+      engine.loadView(view, pack)
+      const scene = engine.getExportSceneRoot()!.parent!
+      const context = () => scene.getObjectByName('multi-floor-context')
+      engine.setMultiFloorContext(below)
+      expect(context()).toBeUndefined()
+      expect(engine.getRenderMetrics().refining).toBe(true)
+      engine.setMultiFloorContext([])
+      settle()
+      expect(context()).toBeUndefined()
+      engine.setMultiFloorContext(below)
+      engine.capturePng()
+      expect(context()!.getObjectByName('prop')).toBeDefined()
+      engine.setMultiFloorContext([])
+      engine.setMultiFloorContext(below)
+      engine.clearViewport()
+      engine.loadView({ ...view, audience: 'player' }, pack)
+      engine.setPaused(false)
+      settle()
+      expect(context()).toBeUndefined()
+      expect(scene.getObjectByName('prop')).toBeUndefined()
+    } finally { engine.dispose() }
+  })
+
+  it('keeps the camera when the user orbits while another floor is being prepared', () => {
+    const { engine, renderer, settle } = interactiveEngine()
+    const view = fixtureView()
+    const upper = { ...view, floor: { ...view.floor, id: 'upper', elevationMm: 3200 },
+      props: [{ ...testProp, floorId: 'upper' }] }
+    try {
+      engine.loadView(view, mockPack())
+      const camera = renderer.render.mock.lastCall![1]
+      engine.setMultiFloorContext([{ view: upper, relative: 'above' }])
+      const x = camera.position.x
+      camera.position.x = camera.position.z
+      camera.position.z = x
+      const pose = camera.position.clone()
+      settle()
+      expect(engine.getRenderMetrics().stackedFloors).toBe(1)
+      expect(camera.position.distanceTo(pose)).toBeLessThan(0.00001)
+      engine.setMultiFloorContext([])
+      expect(camera.position.distanceTo(pose)).toBeLessThan(0.00001)
+    } finally { engine.dispose() }
+  })
+
+  it('keeps an animated prop out of static batches and resyncs its editable transform', () => {
+    const { engine, renderer, tick } = interactiveEngine()
+    const pack = mockPack({ buildProp: () => ({ object: new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial()) }) })
+    const props = Array.from({ length: 8 }, (_, i) => ({
+      ...testProp, category: 'crate' as const, id: 'crate-' + i, glow: undefined, volumeKind: undefined,
+    }))
+    const view = fixtureView({ props })
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getViewportRoot()!
+      const originals = root.children.filter(o => o.userData.entity?.kind === 'prop')
+      const actor = originals[0]
+      const beforePoseEdit = vi.fn()
+      const unregister = engine.registerLayer(() => ({
+        incrementalEdits: { unbatchedProps: [actor], beforePoseEdit },
+        sync() {}, dispose() {},
+      }))
+      const moved = { ...props[0], positionMm: { x: 750, y: 5000 } }
+      engine.loadView({ ...view, props: [moved, ...props.slice(1)] }, pack)
+      expect(beforePoseEdit).toHaveBeenCalledOnce()
+      expect(actor.position.x).toBe(0.75)
+      expect(engine.getViewportRoot()).toBe(root)
+      expect(engine.getRenderMetrics().unbatchedProps).toBe(1)
+      renderer.render.mockImplementationOnce(() => {
+        expect(root.children).toContain(actor)
+        expect(root.children).not.toContain(originals[1])
+      })
+      tick()
+      unregister()
+      expect(engine.getRenderMetrics().unbatchedProps).toBeUndefined()
+      renderer.render.mockImplementationOnce(() => expect(root.children).not.toContain(actor))
+      tick()
+      expect(actor.parent).toBe(root)
+    } finally { engine.dispose() }
+  })
+
+  it('keeps neighboring floors and the hidden plinth while editing the active terrain and props', () => {
+    const { engine, settle } = interactiveEngine()
+    const pack = mockPack()
+    const view = fixtureView()
+    const lower = { ...view, floor: { ...view.floor, id: 'lower', elevationMm: -3000 } }
+    const siblings = () => [{ view: { ...lower }, relative: 'below' as const }]
+    try {
+      engine.loadView(view, pack)
+      engine.setMultiFloorContext(siblings())
+      const root = engine.getExportSceneRoot()!, scene = root.parent!
+      const neighbors = scene.getObjectByName('multi-floor-context')!
+      const plinth = () => root.getObjectByName('diorama-plinth')!
+      const first = plinth()
+      expect(neighbors).toBeDefined()
+      expect(first.layers.isEnabled(0)).toBe(false)
+      engine.loadView({ ...view, props: [testProp] }, pack)
+      engine.setMultiFloorContext(siblings())
+      engine.loadView(sculptedView(() => 50, { props: [testProp] }), pack)
+      engine.setMultiFloorContext(siblings())
+      settle()
+      expect(engine.getExportSceneRoot()).toBe(root)
+      expect(scene.getObjectByName('multi-floor-context')).toBe(neighbors)
+      expect(plinth()).not.toBe(first)
+      expect(plinth().layers.isEnabled(0)).toBe(false)
+      engine.setMultiFloorContext([])
+      expect(plinth().layers.isEnabled(0)).toBe(true)
+    } finally { engine.dispose() }
+  })
+
+  it('makes relief pickable before refinement and keeps the last stroke when builds are interrupted', () => {
+    const { engine, settle } = interactiveEngine()
+    const pack = mockPack()
+    const prop = { ...testProp, positionMm: { x: 6000, y: 6000 }, elevationMm: 0 }
+    const floor = { ...fixtureView().floor, nature: createNaturalSurface() }
+    const edit = (height: number) => sculptedView((x, z) => x === 6 && z === 6 ? height : 10, { floor, props: [prop] })
+    const a = edit(100), b = edit(600), c = edit(1200)
+    try {
+      engine.loadView(a, pack)
+      const root = engine.getExportSceneRoot()!, model = root.getObjectByName('prop')!
+      const ground = () => meshNamed(root, 'terrain-ground')
+      const first = ground()
+      engine.loadView(b, pack)
+      expect(engine.getRenderMetrics().refining).toBe(true)
+      expect(ground()).toBe(first)
+      const check = (view: WorldViewV2) => {
+        const y = createTerrainProvider(view).getGroundHeightAt(6, 6)
+        expect(model.position.y).toBeCloseTo(y)
+        expect(rayHits([ground()], [6, 5, 6], [0, -1, 0])[0].point.y).toBeCloseTo(y)
+        const geometry = ground().geometry
+        const full = geometry.clone()
+        full.computeVertexNormals()
+        expect(geometry.getAttribute('normal').array).toEqual(full.getAttribute('normal').array)
+        full.dispose()
+      }
+      check(b)
+      engine.loadView(c, pack)
+      engine.loadView(b, pack)
+      settle()
+      check(b)
+      expect(ground()).not.toBe(first)
+      engine.loadView(c, pack)
+      settle()
+      check(c)
+      engine.loadView(a, pack)
+      settle()
+      check(a)
+      expect(root.getObjectByName('prop')).toBe(model)
+      expect(root.getObjectsByProperty('name', 'terrain-ground')).toHaveLength(1)
+    } finally { engine.dispose() }
+  })
+
+  it('draws a raised draft in the next frame without changing the pick or capture geometry', () => {
+    const { engine, renderer, tick } = interactiveEngine()
+    const view = sculptedView(() => 200), draft = sculptedView(() => 700).floor.heightfield
+    try {
+      engine.loadView(view, mockPack())
+      const ground = meshNamed(engine.getExportSceneRoot()!, 'terrain-ground')
+      const committed = ground.geometry
+      const height = () => ground.geometry.getAttribute('position').getY(0)
+      const original = height()
+      engine.setTerrainPreview({ analysis: 'off', brush: { mode: 'raise', radiusMm: 600, strengthMm: 500 },
+        pointMm: { x: 3000, y: 3000 }, draft })
+      renderer.render.mockImplementationOnce(() => {
+        expect(ground.geometry).not.toBe(committed)
+        expect(height()).toBeCloseTo(original + 0.5)
+      })
+      tick()
+      expect(ground.geometry).toBe(committed)
+      expect(height()).toBe(original)
+      renderer.render.mockImplementationOnce(() => { expect(ground.geometry).toBe(committed) })
+      engine.capturePng()
+      engine.setTerrainPreview(null)
+      tick()
+      expect(height()).toBe(original)
+    } finally { engine.dispose() }
+  })
+
+  it('drapes analysis on the draft and refreshes bands as soon as the same mesh is refitted', () => {
+    const { engine, renderer, tick } = interactiveEngine()
+    const pack = mockPack()
+    const a = sculptedView(() => 200)
+    const b = sculptedView((x, z) => x === 6 && z === 6 ? 1400 : 200)
+    const brush = { mode: 'raise' as const, radiusMm: 1200, strengthMm: 500 }
+    try {
+      engine.loadView(a, pack)
+      const root = engine.getExportSceneRoot()!
+      const ground = meshNamed(root, 'terrain-ground')
+      const committed = ground.geometry
+      engine.setTerrainPreview({ analysis: 'slope', brush, draft: b.floor.heightfield })
+      const preview = root.parent!.getObjectByName('terrain-preview')!
+      const layer = meshes(preview, m => m.material instanceof THREE.ShaderMaterial)[0]
+      const bands = () => (layer.material as THREE.ShaderMaterial).uniforms.bands.value as THREE.DataTexture
+      const first = bands()
+      renderer.render.mockImplementationOnce(() => {
+        expect(layer.geometry).toBe(ground.geometry)
+        expect(layer.geometry).not.toBe(committed)
+      })
+      tick()
+      expect(layer.geometry).toBe(committed)
+      engine.setTerrainPreview({ analysis: 'slope', brush })
+      expect(bands()).toBe(first)
+      engine.loadView(b, pack)
+      expect(engine.getRenderMetrics().refining).toBe(true)
+      expect(layer.geometry).toBe(committed)
+      expect(bands()).not.toBe(first)
+      expect(bands().image.data!.some((byte, index) => byte !== first.image.data![index])).toBe(true)
+    } finally { engine.dispose() }
+  })
+
+  it('drapes the blank floor, blades and plinth over the first cut, then restores them on cancel and capture', () => {
+    const { engine, renderer, tick, settle } = interactiveEngine()
+    const view = filterWorldForAudience(createBlankMapProject({ widthMm: 12000, heightMm: 12000 }), 'gm')
+    const draft = sculptedView(() => -400).floor.heightfield
+    try {
+      engine.loadView(view, mockPack())
+      settle()
+      const root = engine.getExportSceneRoot()!
+      const ground = meshNamed(root, 'terrain-ground')
+      const deck = root.getObjectByName('diorama-plinth')!
+      const skirt = meshNamed(root, 'ground-skirt')
+      const grass = meshes(root.parent!, mesh => mesh.visible && mesh.name === 'natural-grass-chunk')[0]
+      const anchor = grass.geometry.getAttribute('grassAnchor')
+      const original = anchor.getY(0)
+      const level = () => ground.geometry.getAttribute('position').getY(0)
+      engine.setTerrainPreview({ analysis: 'off', brush: { mode: 'lower', radiusMm: 1500, strengthMm: 400 },
+        pointMm: { x: 3000, y: 3000 }, draft })
+      const check = () => {
+        expect(level()).toBeCloseTo(-0.4)
+        expect(deck.position.y).toBeCloseTo(-0.4)
+        expect(skirt.geometry.getAttribute('position').getY(0)).toBeCloseTo(-0.404)
+        expect(anchor.getY(0)).toBeCloseTo(original - 0.4)
+      }
+      renderer.render.mockImplementationOnce(check)
+      tick()
+      expect(deck.position.y).toBe(0)
+      expect(level()).toBe(0)
+      renderer.render.mockImplementationOnce(check)
+      tick()
+      renderer.render.mockImplementationOnce(() => { expect(anchor.getY(0)).toBe(original) })
+      engine.capturePng()
+      tick()
+      engine.setTerrainPreview(null)
+      tick()
+      expect(anchor.getY(0)).toBe(original)
+      expect(level()).toBe(0)
+    } finally { engine.dispose() }
+  })
+
+  it('shows the first displacement over a flat plinth until the last consecutive edit settles', () => {
+    const { engine, settle } = interactiveEngine()
+    const pack = mockPack()
+    try {
+      engine.loadView(fixtureView(), pack)
+      const root = engine.getExportSceneRoot()!
+      const pending = () => root.parent!.getObjectByName('pending-footprints')
+      engine.loadView(sculptedView(() => 200), pack)
+      const first = pending()!
+      expect(first.children).toHaveLength(1)
+      engine.loadView(sculptedView(() => 650), pack)
+      expect(first.parent).toBeNull()
+      expect(pending()).toBeDefined()
+      settle()
+      expect(pending()).toBeUndefined()
+      expect(meshNamed(root, 'terrain-ground').geometry.getAttribute('position').getY(0)).toBeCloseTo(0.65)
+    } finally { engine.dispose() }
+  })
+
+  it('abandons a superseded quality request and keeps the live world until a complete replacement is ready', async () => {
+    const { engine, renderer } = interactiveEngine()
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const pack = mockPack()
+    const view = fixtureView({ props: [testProp] })
+    try {
+      engine.loadView(view, pack)
+      const first = engine.getExportSceneRoot()
+      const stop = new AbortController()
+      const task = engine.prepareSettings('high', 'blend-2d', stop.signal)
+      expect(engine.getRenderMetrics().refining).toBe(true)
+      stop.abort()
+      await expect(task).rejects.toMatchObject({ name: 'AbortError' })
+      expect(engine.getExportSceneRoot()).toBe(first)
+      expect(engine.getQuality()).toBe('balanced')
+      const finish = engine.prepareSettings('high', 'blend-2d', new AbortController().signal)
+      expect(engine.getExportSceneRoot()).toBe(first)
+      await finish
+      expect(engine.getExportSceneRoot()).not.toBe(first)
+      expect(engine.getRenderMetrics()).toMatchObject({ propCount: 1, quality: 'high' })
+      expect(engine.getRenderMetrics().refining).toBeUndefined()
+      expect(renderer.getRenderTarget()).toBeNull()
+    } finally { engine.dispose() }
+  })
+
+  it('displays new architecture immediately, removes superseded water previews and flushes a capture', () => {
+    const { engine, renderer, settle } = interactiveEngine()
+    const pack = mockPack()
+    const view = fixtureView()
+    const house = { ...view, rooms: [room], walls: [frontWall], buildings: [building] }
+    const pond = fixtureView({ ...house, terrainAreas: [{ id: 'pond', kind: 'water', floorId: 'floor', visibility: 'public',
+      polygonMm: rect(7000, 8000, 10000, 10000), elevationMm: 0, material: 'water-stream', priority: 2 }] })
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getExportSceneRoot()!, scene = renderer.render.mock.calls.at(-1)![0]
+      engine.loadView(house, pack)
+      const floor = meshNamed(root, 'room-floor')
+      engine.loadView(pond, pack)
+      expect(scene.getObjectByName('pending-footprints')).toBeDefined()
+      expect(root.getObjectByName('pending-footprints')).toBeUndefined()
+      engine.loadView(house, pack)
+      settle()
+      expect(scene.getObjectByName('pending-footprints')).toBeUndefined()
+      expect(root.getObjectByName('water-surface')).toBeUndefined()
+      expect(meshNamed(root, 'room-floor')).toBe(floor)
+      engine.loadView(pond, pack)
+      engine.capturePng()
+      expect(engine.getRenderMetrics().refining).toBeUndefined()
+      expect(root.getObjectByName('water-surface')).toBeDefined()
+      expect(scene.getObjectByName('pending-footprints')).toBeUndefined()
+      engine.loadView(view, pack)
+      expect(root.getObjectByName('room-floor')).toBeUndefined()
+      engine.clearViewport()
+      expect(renderer.clear).toHaveBeenCalled()
+      expect(root.parent).toBeNull()
+      expect(engine.getExportSceneRoot()).toBeNull()
+      expect(engine.getRenderMetrics().propCount).toBe(0)
+      expect(engine.pickPlacement(400, 300)).toBeNull()
+      expect(engine.getRenderMetrics().refining).toBeUndefined()
+      engine.loadView({ ...view, audience: 'player' }, pack)
+      expect(engine.getExportSceneRoot()?.getObjectByName('water-surface')).toBeUndefined()
+    } finally { engine.dispose() }
+  })
+})
 
 describe('Three view prop placement', () => {
   function clientAt(camera: THREE.Camera, at: THREE.Vector3, eye: THREE.Vector3): [number, number] {
@@ -1028,6 +1899,37 @@ describe('Three view prop placement', () => {
         expect(core.visible).toBe(false)
         expect(axis.visible).toBe(false)
       }
+    } finally { engine.dispose() }
+  })
+
+  it('uploads only changed relief and its interpolation border on a large terrain stroke', () => {
+    const { engine } = createTestEngine({ quality: 'high', surfaceTextureMode: 'blend-2d' })
+    const boundsMm = { x: -20000, y: -5000, width: 60000, height: 54000 }
+    const view = sculptedView(() => 300, { boundsMm })
+    const draft = (col: number, row: number) =>
+      sculptedView((x, y) => x === col && y === row ? 1500 : 300, { boundsMm }).floor.heightfield!
+    const show = (x: number, y: number) => engine.setTerrainPreview({ analysis: 'off', draft: draft(x, y),
+      brush: { mode: 'raise', radiusMm: 900, strengthMm: 1200 } })
+    try {
+      engine.loadView(view, mockPack())
+      show(23, 12)
+      const overlay = engine.getExportSceneRoot()!.parent!.getObjectByName('terrain-preview')!
+      const { geometry } = meshes(overlay, m => m.material instanceof THREE.MeshBasicMaterial)[0]
+      expect(geometry.drawRange.count).toBe(24)
+      const position = geometry.getAttribute('position')
+      expect(position.count).toBe(9)
+      expect([position.getX(4), position.getZ(4)]).toEqual([3, 7])
+      expect(position.getY(4)).toBeCloseTo(1.528)
+      expect(geometry.getAttribute('color').getW(4)).toBeGreaterThan(0)
+      expect(geometry.getAttribute('color').getW(0)).toBe(0)
+      show(-1, -1)
+      expect(geometry.drawRange.count).toBe(0)
+      show(1, 1)
+      expect(geometry.drawRange.count).toBe(24)
+      show(0, 0)
+      expect(geometry.drawRange.count).toBe(6)
+      expect([position.getX(0), position.getZ(0)]).toEqual([-20, -5])
+      expect(geometry.getAttribute('color').getW(0)).toBeGreaterThan(0)
     } finally { engine.dispose() }
   })
 
@@ -1442,6 +2344,21 @@ describe('sculpted terrain and landscape stages', () => {
       expect(camera.matrix.equals(pose)).toBe(true)
     } finally { engine.dispose() }
     expect(engine.getStats().tracked).toEqual({ geometries: 0, materials: 0, textures: 0 })
+  })
+
+  it.each(['natural', 'sea', 'countryside'])('builds only the distant palettes used by a %s landscape', source => {
+    const view = fixtureView({ packId: source === 'sea' ? 'ocean-archipelago' : 'fixture',
+      environment: { ...fixtureView().environment, stageMode: 'landscape' }, terrainAreas: [], rooms: [], walls: [], paths: [], props: [] })
+    if (source === 'natural') view.floor.nature = createNaturalSurface()
+    const pack = mockPack()
+    const material = vi.spyOn(pack, 'getSurfaceMaterial')
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(view, pack, tracker)
+      expect(group.getObjectByName('distant-landscape')).toBeDefined()
+      const categories = material.mock.calls.map(([, category]) => category)
+      for (const category of ['ground-rock', 'ground-loam'] as const) expect(categories.includes(category)).toBe(source === 'countryside')
+    } finally { tracker.disposeAll() }
   })
 
   it.each(['ocean pack', 'sandy ground', 'water base'])('uses a low sea apron for a %s and omits the stage on stacked context floors', source => {
@@ -2173,11 +3090,12 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
       expect(engine.getRenderMetrics()).toEqual({ frame: 0, propCount: 0, drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
       Object.assign(renderer.info.render, { frame: 9, calls: 31, triangles: 2051 })
       Object.assign(renderer.info.memory, { geometries: 11, textures: 7 })
-      const { quality, grass, fluid, volumetricFog, ...metrics } = engine.getRenderMetrics()
+      const { quality, grass, fluid, volumetricFog, refining, ...metrics } = engine.getRenderMetrics()
       expect(quality).toBe('high')
       expect(grass).toBeUndefined()
       expect(fluid).toBeUndefined()
       expect(volumetricFog).toBeUndefined()
+      expect(refining).toBeUndefined()
       expect(metrics).toEqual({ frame: 9, propCount: 0, drawCalls: 31, triangles: 2051, geometries: 11, textures: 7 })
       expect(Object.values(metrics).every(value => Number.isFinite(value) && value >= 0)).toBe(true)
     } finally {

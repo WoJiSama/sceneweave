@@ -1,8 +1,10 @@
 import * as THREE from 'three'
 import { createNaturalField, treeRootShade, type TerrainBoundsM } from '@sceneweave/terrain'
 import type { WorldViewV2 } from '@sceneweave/core'
-import { createNaturalDetailTexture, createNaturalGroundTextures, type NaturalPixels, terrainRandom } from './natural-textures.js'
+import { createNaturalDetailTexture, createNaturalGroundTextures } from './natural-textures.js'
+import { terrainRandom, type NaturalPixels } from './natural-samples.js'
 import type { ResourceTracker } from './resource-tracker.js'
+import type { BuildResult } from './build-steps.js'
 
 const naturalVertex = /* glsl */ `
 varying vec2 vNaturalPosition;
@@ -151,13 +153,14 @@ diffuseColor.rgb = mix(verge, diffuseColor.rgb, smoothstep(0.12, 0.91, cover));
 diffuseColor.a *= cover * smoothstep(0.0, 0.16, width);
 `
 
-export type NaturalGround = NonNullable<ReturnType<typeof createNaturalGround>>
+export type NaturalGround = NonNullable<BuildResult<ReturnType<typeof createNaturalGround>>>
 
-export function createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, tracker: ResourceTracker, previous?: NaturalPixels) {
+export function* createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, tracker: ResourceTracker, previous?: NaturalPixels) {
   const nature = view.floor.nature
   if (!nature || nature.enabled === false) return
   const field = createNaturalField(view)
-  const { albedo, weights, response, pixels } = createNaturalGroundTextures(field, bounds, nature.seed, view, previous)
+  const { albedo, weights, response, pixels, patch } = yield* createNaturalGroundTextures(field, bounds, nature.seed, view, previous)
+  yield
   const shade = treeRootShade(view)
   const roots = shade && tracker.trackTexture(new THREE.DataTexture(shade.values, shade.width, shade.height, THREE.RedFormat))
   if (roots) {
@@ -171,7 +174,7 @@ export function createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, t
   const uniforms = {
     naturalOrigin: { value: new THREE.Vector2(bounds.minX, bounds.minZ) },
     naturalOffset: { value: new THREE.Vector2(terrainRandom(3, 19, nature.seed) * 4, terrainRandom(6, 2, nature.seed) * 4) },
-    naturalDetail: { value: tracker.trackTexture(createNaturalDetailTexture()) },
+    naturalDetail: { value: tracker.trackTexture(createNaturalDetailTexture(previous?.detail)) },
     naturalBiomes: { value: tracker.trackTexture(weights) },
     naturalResponse: { value: tracker.trackTexture(response) },
     naturalRoots: { value: roots ?? null },
@@ -243,5 +246,5 @@ export function createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, t
     }
   }
 
-  return { apply, featherRoad, pixels, field, settings: nature, surfaceResponse: uniforms.surfaceResponse.value }
+  return { apply, featherRoad, pixels, patch, field, settings: nature, surfaceResponse: uniforms.surfaceResponse.value }
 }

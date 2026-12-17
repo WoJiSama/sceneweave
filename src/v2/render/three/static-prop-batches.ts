@@ -1,11 +1,13 @@
 import * as THREE from 'three'
 import { plainLampShader } from './lamp-shadows.js'
+import { finishBuild } from './build-steps.js'
 import { builtinMaterialColor, type BuiltinMaterialColor } from './builtin-material-color.js'
 import { canInstance } from './instance-transform.js'
-import { buildMergedPropMesh, changedMergeMember, matchesMergedPropMaterial, mergeMember, mergePropMeshKey } from './merged-prop-mesh.js'
+import { buildMergedPropMesh, changedMergeMember, matchesMergedPropMaterial, mergeMember, mergePropMeshKey, moveMergedProp } from './merged-prop-mesh.js'
 import type { MergedPropMesh, MergeMember } from './merged-prop-mesh.js'
 import { TreeShadowDepth } from './tree-shadow.js'
 import type { PropNode3D } from './prop-adapter.js'
+import type { ResourceTracker } from './resource-tracker.js'
 
 type PropMaterial = THREE.Material | THREE.Material[]
 type PropMesh = THREE.Mesh<THREE.BufferGeometry, PropMaterial>
@@ -18,7 +20,7 @@ type StaticPlan = {
   omitted: Set<THREE.Object3D>
   partial: PropMesh[]
   instances: Map<PropMesh, { mesh: THREE.InstancedMesh; index: number }>
-  baked: Set<PropMesh>
+  baked: Map<PropMesh, { mesh: MergedPropMesh; member: MergeMember; offset: number }>
 }
 
 // Keep batches local enough for frustum and shadow culling when looking at part of a floor.
@@ -121,27 +123,41 @@ function overviewCells(props: Iterable<PropNode3D>): (x: number, z: number) => s
   return (x, z) => `${Math.min(columns - 1, Math.floor((x - minX) / stepX))}/${Math.min(rows - 1, Math.floor((z - minZ) / stepZ))}`
 }
 
-/** A render-only sibling of the authoritative floor hierarchy. */
-export class StaticPropBatches {
-  readonly group = new THREE.Group()
+class PropBlock {
+  readonly props = new Set<PropNode3D>()
   private readonly batches: Batch[] = []
   private readonly merged: MergedBatch[] = []
   private readonly moving = new WeakSet<PropMesh>()
+  private readonly excluded = new WeakSet<PropNode3D>()
   private plan?: StaticPlan
   private readonly moved = new Set<PropNode3D>()
   private dirty = true
 
-  constructor(private readonly root: THREE.Group, private readonly props: ReadonlyMap<string, PropNode3D>) {
-    this.group.name = 'static-prop-batches'
-    // Instance matrices use world space, even if a layer transforms the scene itself.
-    this.group.matrixWorldAutoUpdate = false
-    for (const prop of props.values()) {
-      prop.addEventListener('childadded', this.invalidate)
-      prop.addEventListener('childremoved', this.invalidate)
-    }
+  constructor(private readonly root: THREE.Group, private readonly group: THREE.Group, private readonly interactive: boolean) {}
+
+  add(prop: PropNode3D) {
+    this.props.add(prop)
+    prop.addEventListener('childadded', this.invalidate)
+    prop.addEventListener('childremoved', this.invalidate)
+    this.invalidate()
+  }
+
+  remove(prop: PropNode3D) {
+    this.props.delete(prop)
+    this.moved.delete(prop)
+    prop.removeEventListener('childadded', this.invalidate)
+    prop.removeEventListener('childremoved', this.invalidate)
+    this.invalidate()
   }
 
   private readonly invalidate = () => { this.dirty = true }
+
+  exclude(prop: PropNode3D, excluded: boolean) {
+    if (excluded === this.excluded.has(prop)) return
+    if (excluded) this.excluded.add(prop)
+    else this.excluded.delete(prop)
+    this.invalidate()
+  }
 
   invalidateFast(): void {
     if (this.plan) this.invalidate()
@@ -158,26 +174,32 @@ export class StaticPropBatches {
     })
   }
 
-  private clear(): void {
+  private clear(retiring?: ResourceTracker): void {
     this.plan = undefined
     this.moved.clear()
-    for (const { mesh } of this.batches) mesh.dispose()
+    for (const { mesh } of this.batches) {
+      mesh.removeFromParent()
+      if (retiring) retiring.trackInstance(mesh)
+      else mesh.dispose()
+    }
     this.batches.length = 0
-    for (const { mesh } of this.merged) mesh.geometry.dispose()
+    for (const { mesh, members } of this.merged) {
+      mesh.removeFromParent()
+      if (mesh.material !== members[0].material) mesh.material.dispose()
+      mesh.geometry.dispose()
+    }
     this.merged.length = 0
-    this.group.clear()
   }
 
-  dispose(): void {
-    this.group.removeFromParent()
-    this.clear()
+  dispose(retiring?: ResourceTracker): void {
+    this.clear(retiring)
     for (const prop of this.props.values()) {
       prop.removeEventListener('childadded', this.invalidate)
       prop.removeEventListener('childremoved', this.invalidate)
     }
   }
 
-  private rebuild(stable = false): void {
+  private *buildPlan(stable = false) {
     this.clear()
     this.dirty = false
     const buckets = new Map<string, Candidate[]>()
@@ -185,7 +207,7 @@ export class StaticPropBatches {
     const checked = new Map<THREE.Material, BuiltinMaterialColor | null>()
     const considerMerge = ({ mesh, location }: Candidate) => {
       if (this.moving.has(mesh) || !hasSingleMaterial(mesh)) return
-      const appearance = mergePropMeshKey(mesh)
+      const appearance = mergePropMeshKey(mesh, stable && this.interactive)
       if (appearance === undefined) return
       const key = `${location}/${appearance}`
       const bucket = mergeBuckets.get(key)
@@ -193,9 +215,11 @@ export class StaticPropBatches {
       else mergeBuckets.set(key, [mesh])
     }
     const cellFor = stable ? overviewCells(this.props.values()) : fixedCells(cellSize)
+    let processed = 0
     for (const prop of this.props.values()) {
+      if (++processed % 32 === 0) yield
       const animated = prop.userData.animators.length > 0
-      if (prop.userData.staticBatchingDisabled || (!stable && animated) || !isVisible(prop, this.root)) continue
+      if (this.excluded.has(prop) || prop.userData.staticBatchingDisabled || (!stable && animated) || !isVisible(prop, this.root)) continue
       const { x, z } = prop.position
       const cell = cellFor(x, z)
       prop.traverseVisible(node => {
@@ -217,6 +241,7 @@ export class StaticPropBatches {
       })
     }
     for (const sources of buckets.values()) {
+      if (++processed % 128 === 0) yield
       if (sources.length < 2) {
         considerMerge(sources[0])
         continue
@@ -246,23 +271,31 @@ export class StaticPropBatches {
         const count = sources[i].geometry.getAttribute('position').count
         if (vertexCount + count > mergedVertexLimit) {
           this.addMergedBatch(sources.slice(start, i))
+          yield
           start = i
           vertexCount = 0
         }
         vertexCount += count
       }
       this.addMergedBatch(sources.slice(start))
+      yield
     }
     if (stable) this.plan = this.compilePlan()
   }
 
   private compilePlan(): StaticPlan {
     const instances: StaticPlan['instances'] = new Map()
-    const baked = new Set<PropMesh>()
+    const baked: StaticPlan['baked'] = new Map()
     for (const { mesh, members } of this.batches) {
       members.forEach(({ source }, index) => instances.set(source, { mesh, index }))
     }
-    for (const { members } of this.merged) for (const { source } of members) baked.add(source)
+    for (const { mesh, members } of this.merged) {
+      let offset = 0
+      for (const member of members) {
+        baked.set(member.source, { mesh, member, offset })
+        offset += member.geometry.getAttribute('position').count
+      }
+    }
     const omitted = new Set<THREE.Object3D>()
     const partial: PropMesh[] = []
     for (const prop of this.props.values()) {
@@ -286,10 +319,14 @@ export class StaticPropBatches {
       prop.updateWorldMatrix(true, true)
       prop.traverse(node => {
         if (!(node instanceof THREE.Mesh)) return
-        if (plan.baked.has(node)) {
-          // Bake only once more, leaving this moving piece out of the next merge.
-          this.moving.add(node)
-          this.invalidate()
+        const part = plan.baked.get(node)
+        if (part) {
+          if (this.interactive && node.matrixWorld.determinant() > 0) moveMergedProp(part.mesh, part.member, part.offset)
+          else {
+            this.moving.add(node)
+            this.invalidate()
+          }
+          return
         }
         const slot = plan.instances.get(node)
         if (!slot) return
@@ -305,31 +342,24 @@ export class StaticPropBatches {
     this.moved.clear()
   }
 
-  /** Scope the compact draw list to matrix updates and rendering. No reparenting,
-   * no persistent visibility edits, and no extra objects in the export hierarchy. */
-  renderStable(draw: () => void): void {
+  *prepare() {
     if (!this.dirty && this.plan && this.moved.size) this.applyMoves(this.plan)
     if (this.dirty || !this.plan) {
-      this.root.updateWorldMatrix(true, true)
-      this.rebuild(true)
+      this.root.updateWorldMatrix(true, false)
+      for (const prop of this.props) prop.updateWorldMatrix(false, true)
+      yield* this.buildPlan(true)
     }
-    const { omitted, partial } = this.plan!
-    const children = this.root.children
-    this.root.children = children.filter(child => !omitted.has(child))
-    for (const source of partial) source.layers.disableAll()
-    try {
-      draw()
-    } finally {
-      this.root.children = children
-      for (const source of partial) source.layers.set(0)
-    }
+    return this.plan!
+  }
+
+  stablePlan(): StaticPlan {
+    return this.plan && !this.dirty && !this.moved.size ? this.plan : finishBuild(this.prepare())
   }
 
   private addMergedBatch(sources: SingleMaterialMesh[]): void {
     if (sources.length < 4) return
     const members = sources.map(mergeMember)
     const mesh = buildMergedPropMesh(members)
-    if (!mesh) return
     mesh.raycast = () => {}
     this.group.add(mesh)
     mesh.customDepthMaterial = sources[0].customDepthMaterial
@@ -338,7 +368,7 @@ export class StaticPropBatches {
 
   /** The caller updates world matrices once before preparing the batches. */
   render(draw: () => void): void {
-    if (this.dirty || this.plan) this.rebuild()
+    if (this.dirty || this.plan) finishBuild(this.buildPlan())
     const checked = new Map<THREE.Material, BuiltinMaterialColor | null>()
     for (const { mesh, members } of this.batches) {
       if (!isBatchAppearance(mesh)) {
@@ -377,7 +407,7 @@ export class StaticPropBatches {
           || !matchesMergedPropMaterial(source.material, mesh.material)) this.invalidate()
       }
     }
-    if (this.dirty) this.rebuild()
+    if (this.dirty) finishBuild(this.buildPlan())
     // Keep picking and individual exports on the original meshes and suppress them only during rendering.
     const active = [...this.batches, ...this.merged]
     for (const { members } of active) for (const { source } of members) source.layers.disableAll()
@@ -386,5 +416,105 @@ export class StaticPropBatches {
     } finally {
       for (const { members } of active) for (const { source } of members) source.layers.set(0)
     }
+  }
+}
+
+/** Render-only proxies. A frequently edited tail keeps a new stamp from
+ * invalidating the precomputed matrices and buffers of a whole city. */
+export class StaticPropBatches {
+  readonly group = new THREE.Group()
+  private readonly blocks = new Set<PropBlock>()
+  private readonly owner = new Map<THREE.Object3D, PropBlock>()
+  private tail?: PropBlock
+
+  constructor(private readonly root: THREE.Group, props: ReadonlyMap<string, PropNode3D>, private readonly interactive = false) {
+    this.group.name = 'static-prop-batches'
+    this.group.matrixWorldAutoUpdate = false
+    if (interactive && props.size > 256) {
+      // Scatter tools append trees in random order. Group neighbours before
+      // limiting rebuild size or each block repeats nearly every spatial cell.
+      const cellFor = overviewCells(props.values())
+      const cells = new Map<string, PropNode3D[]>()
+      for (const prop of props.values()) {
+        const key = cellFor(prop.position.x, prop.position.z)
+        const cell = cells.get(key)
+        if (cell) cell.push(prop)
+        else cells.set(key, [prop])
+      }
+      for (const cell of cells.values()) {
+        this.tail = undefined
+        for (const prop of cell) this.add(prop, 256)
+      }
+    } else for (const prop of props.values()) this.add(prop, 256)
+    if (interactive) this.tail = undefined
+  }
+
+  add(prop: PropNode3D, limit = 64) {
+    if (!this.tail || (this.interactive && this.tail.props.size >= limit)) {
+      this.tail = new PropBlock(this.root, this.group, this.interactive)
+      this.blocks.add(this.tail)
+    }
+    this.tail.add(prop)
+    this.owner.set(prop, this.tail)
+  }
+
+  remove(prop: PropNode3D) {
+    const block = this.owner.get(prop)
+    if (!block) return
+    block.remove(prop)
+    this.owner.delete(prop)
+    if (!block.props.size) {
+      block.dispose()
+      this.blocks.delete(block)
+      if (this.tail === block) this.tail = undefined
+    }
+  }
+
+  invalidateFast() { for (const block of this.blocks) block.invalidateFast() }
+  exclude(prop: PropNode3D, excluded: boolean) { this.owner.get(prop)?.exclude(prop, excluded) }
+  move(prop: PropNode3D) { this.owner.get(prop)?.move(prop) }
+  allowMerge(prop: PropNode3D) { this.owner.get(prop)?.allowMerge(prop) }
+
+  *prepare() {
+    for (const block of this.blocks) {
+      yield* block.prepare()
+      yield
+    }
+  }
+
+  /** Scope the compact draw list to rendering. Picking and export always
+   * see the original hierarchy and layer masks. */
+  renderStable(draw: () => void) {
+    const plans = new Map<PropBlock, StaticPlan>()
+    for (const block of this.blocks) plans.set(block, block.stablePlan())
+    const children = this.root.children
+    this.root.children = children.filter(child => {
+      const owner = this.owner.get(child)
+      return !owner || !plans.get(owner)!.omitted.has(child)
+    })
+    for (const { partial } of plans.values()) for (const source of partial) source.layers.disableAll()
+    try {
+      draw()
+    } finally {
+      this.root.children = children
+      for (const { partial } of plans.values()) for (const source of partial) source.layers.set(0)
+    }
+  }
+
+  render(draw: () => void) {
+    let render = draw
+    for (const block of this.blocks) {
+      const next = render
+      render = () => block.render(next)
+    }
+    render()
+  }
+
+  dispose(retiring?: ResourceTracker) {
+    this.group.removeFromParent()
+    for (const block of this.blocks) block.dispose(retiring)
+    this.blocks.clear()
+    this.owner.clear()
+    this.tail = undefined
   }
 }

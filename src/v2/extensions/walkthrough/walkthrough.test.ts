@@ -211,6 +211,30 @@ function fogIn(scene: THREE.Scene) {
 }
 
 describe('engine-injected walkthrough layer', () => {
+  it('uses a single standard lighting variant and drops the old floor binding on a remount', () => {
+    const { ctx, view, scene } = fixture('player')
+    let lighting = { attach: vi.fn() }
+    const state = config({ cameraMode: 'third' })
+    const layer = mount3d({ ...ctx, getLighting: () => lighting, state })
+    try {
+      const actor = scene.getObjectByName('walkthrough-avatar')!
+      expect(lighting.attach).toHaveBeenCalledWith(actor)
+      const parts = actor.children as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>[]
+      expect(parts.every(p => p.material.isMeshStandardMaterial && !p.material.flatShading)).toBe(true)
+      expect(parts.some(p => !p.geometry.index && p.geometry.hasAttribute('normal'))).toBe(true)
+      const dispose = vi.fn()
+      parts[0].material.addEventListener('dispose', dispose)
+      layer.sync(view, config({ cameraMode: 'first' }))
+      layer.sync(view, state)
+      expect(lighting.attach).toHaveBeenCalledTimes(1)
+      lighting = { attach: vi.fn() }
+      layer.sync(view, state)
+      expect(dispose).toHaveBeenCalledTimes(1)
+      expect(actor.parent).toBeNull()
+      expect(lighting.attach).toHaveBeenCalledWith(scene.getObjectByName('walkthrough-avatar'))
+    } finally { layer.dispose() }
+  })
+
   it('passes grounded movement and its previous location to the grass surface in both walk modes', () => {
     const { ctx, view, win } = fixture(), stampGrass = vi.fn()
     const layer = mount3d({ ...ctx, stampGrass, state: config({ cameraMode: 'first' }) })

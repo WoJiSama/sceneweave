@@ -8,6 +8,8 @@ import type { ThreeThemePack } from './architecture.js'
 import { buildPropNode } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
+import { TransparentFloorBatches } from './transparent-floor-batches.js'
+import { finishBuild } from './build-steps.js'
 
 const assetUrl = 'data:model/gltf-binary;base64,Z2xURg=='
 const trackers: ResourceTracker[] = []
@@ -39,7 +41,7 @@ function fixture(buildProp: ThreeThemePack['buildProp'] = () => null): ThreeThem
   }
 }
 
-function mount(doc: WorldDocumentV2, pack = fixture(), player = false) {
+function mount(doc: WorldDocumentV2, pack = fixture(), player = false, interactive = false) {
   const view = filterWorldForAudience(doc, player ? 'player' : 'gm')
   const tracker = new ResourceTracker()
   trackers.push(tracker)
@@ -48,7 +50,7 @@ function mount(doc: WorldDocumentV2, pack = fixture(), player = false) {
   const scope = {}
   const nodes = view.props.map(source => buildPropNode(source, view, pack, tracker, 'balanced', undefined, undefined, undefined, scope))
   root.add(...nodes)
-  const batches = new StaticPropBatches(root, new Map(nodes.map(node => [node.userData.entity.id, node])))
+  const batches = new StaticPropBatches(root, new Map(nodes.map(node => [node.userData.entity.id, node])), interactive)
   mounted.push(batches)
   scene.add(batches.group)
   scene.updateMatrixWorld()
@@ -62,6 +64,105 @@ function meshes(root: THREE.Object3D): THREE.Mesh[] {
 }
 
 describe('bulk placement draw resources', () => {
+  it('retains both painted vertices and material tint on a dimmed floor', () => {
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 5 }, (_, i) => prop(i))
+    const pack = fixture(() => {
+      const geometry = new THREE.BoxGeometry()
+      const colors = new Float32Array(geometry.getAttribute('position').count * 3).fill(0.75)
+      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+      const material = new THREE.MeshStandardMaterial({ color: new THREE.Color(0.8, 0.4, 0.2), vertexColors: true })
+      return { object: new THREE.Mesh(geometry, material) }
+    })
+    const { batches, root } = mount(doc, pack, false, true)
+    batches.renderStable(() => expect(root.children).toHaveLength(0))
+    const merged = batches.group.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+    const colors = merged.geometry.getAttribute('color')
+    expect(merged.material.color.getHex()).toBe(0xffffff)
+    expect(colors.getX(0)).toBeCloseTo(0.6)
+    expect(colors.getY(0)).toBeCloseTo(0.3)
+    expect(colors.getZ(0)).toBeCloseTo(0.15)
+    expect(meshes(root)[0].geometry.getAttribute('color').getX(0)).toBe(0.75)
+  })
+
+  it('depth sorts upper floor instances, restores originals and retires a late replacement', () => {
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 12 }, (_, i) => prop(i))
+    const glass = new THREE.MeshStandardMaterial({ transparent: true, opacity: 0.28, depthWrite: false })
+    const { nodes, root } = mount(doc, fixture(() => ({ object: new THREE.Mesh(new THREE.BoxGeometry(), glass) })))
+    root.position.y = 4.2
+    const source = meshes(nodes[0])[0]
+    const ghosts = new TransparentFloorBatches()
+    try {
+      finishBuild(ghosts.prepare(new Map(nodes.map(node => [node.userData.entity.id, node]))))
+      const proxy = ghosts.group.children[0] as THREE.BatchedMesh
+      expect(proxy).toBeInstanceOf(THREE.BatchedMesh)
+      expect(proxy.sortObjects).toBe(true)
+      const pose = new THREE.Matrix4()
+      proxy.getMatrixAt(0, pose)
+      expect(pose.elements[13]).toBeCloseTo(source.matrixWorld.elements[13])
+      expect(() => ghosts.render(() => {
+        expect(source.layers.mask).toBe(0)
+        expect(ghosts.group.visible).toBe(true)
+        throw new Error('interrupted')
+      })).toThrow('interrupted')
+      expect(source.layers.mask).toBe(1)
+      expect(ghosts.group.visible).toBe(false)
+      nodes[0].clear()
+      expect(proxy.getVisibleAt(0)).toBe(false)
+      expect(proxy.getVisibleAt(1)).toBe(true)
+    } finally { ghosts.dispose() }
+  })
+
+  it('bakes plain colours and updates just the moved vertices without replacing a neighbouring model', () => {
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 6 }, (_, i) => prop(i, { floorId: doc.floors[0].id }))
+    const pack = fixture((_three, source) => {
+      const i = Number(source.id.at(-1))
+      const material = new THREE.MeshStandardMaterial({ color: new THREE.Color(i / 8, 0.4, 0.15) })
+      return { object: new THREE.Mesh(new THREE.BoxGeometry(1 + i / 16), material) }
+    })
+    const { root, batches, nodes } = mount(doc, pack, false, true)
+    batches.renderStable(() => expect(root.children).toHaveLength(0))
+    const originals = meshes(root)
+    expect(originals).toHaveLength(6)
+    expect(batches.group.children).toHaveLength(1)
+    const merged = batches.group.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+    const { position, color, normal } = merged.geometry.attributes
+    const start = position.array.slice()
+    expect(merged.material.vertexColors).toBe(true)
+    expect(merged.material.color.getHex()).toBe(0xffffff)
+    expect(merged.geometry.index!.count).toBe(6 * 36)
+    expect(merged.geometry.index!.getX(36)).toBe(24)
+    for (const [i, part] of originals.entries()) {
+      expect(part.geometry.hasAttribute('color')).toBe(false)
+      expect(color.getX(i * 24)).toBeCloseTo(i / 8)
+    }
+    const old = nodes[1].position.clone()
+    const rotation = nodes[1].quaternion.clone()
+    nodes[1].position.y += 0.7
+    nodes[1].rotateY(0.23)
+    batches.move(nodes[1])
+    batches.renderStable(() => expect(root.children).toHaveLength(0))
+    expect(batches.group.children[0]).toBe(merged)
+    expect(position.array.slice(0, 72)).toEqual(start.slice(0, 72))
+    expect(position.array.slice(144)).toEqual(start.slice(144))
+    expect(position.getY(24)).toBeCloseTo(start[73] + 0.7)
+    const expected = new THREE.Vector3().fromBufferAttribute(originals[1].geometry.attributes.normal, 0)
+      .applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(originals[1].matrixWorld))
+    expect(new THREE.Vector3().fromBufferAttribute(normal, 24).distanceTo(expected)).toBeLessThan(0.00001)
+    nodes[1].position.copy(old)
+    nodes[1].quaternion.copy(rotation)
+    batches.move(nodes[1])
+    batches.renderStable(() => {})
+    expect(position.array).toEqual(start)
+    const released = vi.spyOn(merged.material, 'dispose')
+    const retained = vi.spyOn(originals[0].material as THREE.Material, 'dispose')
+    batches.dispose()
+    expect(released).toHaveBeenCalledOnce()
+    expect(retained).not.toHaveBeenCalled()
+  })
+
   it('loads a repeated rigid GLB once per filtered mount and shares it over independent fitted nodes', async () => {
     vi.stubGlobal('ProgressEvent', Event)
     const doc = createBlankWorld()

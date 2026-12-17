@@ -1,9 +1,9 @@
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { measurePathDeckMm, pointInResolvedMask } from '@sceneweave/core'
-import type { MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
-import { createNaturalField, createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, usesNaturalSurfaceColor,
-  type NaturalSample, type TerrainBoundsM, type TerrainProviderV2 } from '@sceneweave/terrain'
+import type { BoundsMm, MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
+import { createNaturalField, createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, propContactChanges, usesNaturalSurfaceColor,
+  type NaturalSample, type TerrainBoundsM, type TerrainProviderV2, type rainField } from '@sceneweave/terrain'
 import {
   addBeam, addBox, addMesh, footprintRing, meshGeometry, offsetRing, openRing, pointInRing, ringArea, ringStrip, surfaceGeometry, surfaceMaterial,
   texturedSurfaceMaterial, triangulate,
@@ -21,17 +21,23 @@ import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { matchRoadLandings, roadEdgeWidth, roadEndStations, roadLandings, type RoadJoin, type RoadJoins } from './road-landings.js'
 import { gridInterval, gridStrips, sampledGroundContact } from './terrain-grid.js'
+import { finishBuild, type BuildSteps } from './build-steps.js'
+import { type PackResolver } from './pack-context.js'
+import { updateSurfaceNormals } from './surface-normals.js'
 
 export type { FluidDebugView } from './fluid-material.js'
 
 export interface TerrainScene {
   group: THREE.Group
+  readonly sampled: boolean
+  readonly plinth?: { base: THREE.Group; skirt: THREE.Mesh; top: number }
   bridgeRailPoses: ReadonlyMap<string, BridgeRailPose>
   readonly fluidSurfaces: readonly THREE.Mesh[]
   readonly hasFluidRefraction: boolean
   readonly grass?: NaturalGrassRendering
   readonly naturalPixels?: NaturalGround['pixels']
   readonly naturalResponse?: THREE.Vector3
+  patchPropContacts(before: WorldViewV2, next: WorldViewV2): BuildSteps<boolean>
   animate(elapsedSec: number, rain?: boolean): void
   setFluidRefraction(target?: THREE.WebGLRenderTarget, weight?: number): void
   setFluidSky(top: THREE.Color, horizon: THREE.Color, wind?: THREE.Vector2, atlas?: import('./environment-atlas.js').EnvironmentAtlas): void
@@ -48,7 +54,7 @@ interface TerrainRegion {
 
 type GroundHeight = (x: number, z: number) => number | undefined
 
-function addPlinth(group: THREE.Group, view: WorldViewV2, top: number, pack: ThreeThemePack, tracker: ResourceTracker, outdoorSurface: boolean): void {
+function addPlinth(group: THREE.Group, view: WorldViewV2, top: number, pack: ThreeThemePack, tracker: ResourceTracker, outdoorSurface: boolean) {
   const margin = outdoorSurface || view.terrainAreas.length || view.paths.length || hasNonZeroHeightfield(view.floor.heightfield) ? 0 : 0.6
   const { x, y, width, height } = view.boundsMm
   const centerX = (x + width / 2) / 1000
@@ -56,9 +62,8 @@ function addPlinth(group: THREE.Group, view: WorldViewV2, top: number, pack: Thr
   const spanX = Math.max(0.1, width / 1000) + margin * 2
   const spanZ = Math.max(0.1, height / 1000) + margin * 2
   const wood = pack.getSurfaceMaterial(THREE, 'wood-floor')
-  const loam = pack.getSurfaceMaterial(THREE, 'ground-loam')
   const outdoor = margin === 0
-  const material = surfaceMaterial(outdoor ? loam : wood, tracker)
+  const material = surfaceMaterial(outdoor ? pack.getSurfaceMaterial(THREE, 'ground-loam') : wood, tracker)
   material.color.multiplyScalar(outdoor ? 0.57 : 0.44)
   const walnut = surfaceMaterial(wood, tracker)
   walnut.color.multiply(new THREE.Color('#755643'))
@@ -78,6 +83,7 @@ function addPlinth(group: THREE.Group, view: WorldViewV2, top: number, pack: Thr
   addBox(plinth, 'plinth-body', [spanX - 0.016, 0.48, spanZ - 0.016], [centerX, deck - 0.31, centerZ], material)
   addBox(plinth, 'plinth-upper-edge', [spanX, 0.07, spanZ], [centerX, deck - 0.035, centerZ], lip)
   addBox(plinth, 'plinth-walnut-trim', [spanX, 0.10, spanZ], [centerX, deck - 0.60, centerZ], walnut)
+  return plinth
 }
 
 // Retain every authored sample line, including a small or offset heightfield inside a much larger floor.
@@ -122,16 +128,17 @@ function recordStageEdge(grid: TerrainGrid, x: number, z: number, landHeight?: n
 
 function sampledMesh(heightAt: (x: number, z: number) => number, repeat: [number, number] = [1, 1]) {
   const positions: number[] = [], uvs: number[] = [], indices: number[] = []
-  const vertices = new Map<string, number>()
+  const columns = new Map<number, Map<number, number>>()
   function vertex(x: number, z: number): number {
     // Weld and sample the actual Float32 coordinates that Three will draw.
     x = Math.fround(x)
     z = Math.fround(z)
-    const key = `${x},${z}`
-    const existing = vertices.get(key)
+    let column = columns.get(x)
+    if (!column) columns.set(x, column = new Map())
+    const existing = column.get(z)
     if (existing !== undefined) return existing
     const index = positions.length / 3
-    vertices.set(key, index)
+    column.set(z, index)
     positions.push(x, heightAt(x, z), z)
     uvs.push(x / repeat[0], z / repeat[1])
     return index
@@ -198,29 +205,116 @@ function groundMaterial(pack: ThreeThemePack, surface?: TerrainAreaV2 | PathV2) 
   return { triple: town ?? pack.getSurfaceMaterial(THREE, material), town: town !== undefined }
 }
 
-function buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: TerrainRegion[], water: TerrainRegion[],
+// Horizontal cuts depend on the grid and footprints, not the heights. Keep one
+// CPU template per viewport, independent of its disposable GPU buffers.
+interface GroundPlan {
+  key: string
+  outline: clipping.MultiPolygon
+  boundary: PlanRing
+  pieces: { areaId?: string; geometry: THREE.BufferGeometry }[]
+}
+export interface TerrainMeshCache {
+  readonly fluid: FluidMeshCache
+  readonly editable?: boolean
+  ground?: GroundPlan
+  rain?: { view: WorldViewV2; field: ReturnType<typeof rainField> }
+}
+
+// A small blank map can be sculpted from its very first frame. Restrict
+// pre-tessellation to a single, full, flat rectangle. Complex plateaux keep
+// their authored bevels and occlusion until the user actually changes relief.
+function plainFloor(view: WorldViewV2) {
+  const { x, y, width, height } = view.boundsMm
+  const [area] = view.terrainAreas
+  if (view.audience !== 'gm' || view.rooms.length || view.paths.length || view.terrainAreas.length !== 1 ||
+    area.kind !== 'ground' || area.townSurface || area.priority || area.elevationMm !== view.floor.elevationMm ||
+    area.polygonMm.length !== 4 || width * height > 4096e6) return false
+  return area.polygonMm.every((p, i, ring) => (p.x === x || p.x === x + width) && (p.y === y || p.y === y + height)
+    && (p.x === ring[(i + 1) % 4].x || p.y === ring[(i + 1) % 4].y))
+}
+
+/** Present the new relief on the current clipped mesh immediately. The next
+ * terrain build also refits the roads, skirts, river bed and ground cover. */
+export function refitGround(terrain: TerrainScene, view: WorldViewV2, provider?: TerrainProviderV2, changes?: BoundsMm[]): void {
+  if (changes?.length === 0) return
+  const bounds = changes?.[0]
+  const minX = bounds ? Math.fround(bounds.x / 1000) : -Infinity
+  const minZ = bounds ? Math.fround(bounds.y / 1000) : -Infinity
+  const maxX = bounds ? Math.fround((bounds.x + bounds.width) / 1000) : Infinity
+  const maxZ = bounds ? Math.fround((bounds.y + bounds.height) / 1000) : Infinity
+  const land = view.terrainAreas.some(area => area.kind === 'water')
+    ? createTerrainProvider({ ...view, paths: [], terrainAreas: view.terrainAreas.filter(area => area.kind === 'ground') })
+    : provider ?? createTerrainProvider(view)
+  if (terrain.plinth) {
+    // Keep cuts visible below the former deck and close the outside edge.
+    // The skirt is a ringStrip with alternating foot and surface vertices.
+    const { base, top, skirt } = terrain.plinth
+    const low = view.floor.heightfield?.rleMm.reduce((min, y, i) => i % 2 ? Math.min(min, y) : min, 0) ?? 0
+    base.position.y = Math.min(0, (view.floor.elevationMm + low) / 1000 - top)
+    const p = skirt.geometry.getAttribute('position')
+    for (let i = 0; i < p.count; i += 2) {
+      p.setY(i, top + base.position.y - 0.004)
+      const x = p.getX(i + 1), z = p.getZ(i + 1)
+      if (x >= minX && x <= maxX && z >= minZ && z <= maxZ) p.setY(i + 1, land.getGroundHeightAt(x, z))
+    }
+    p.needsUpdate = true
+    skirt.geometry.computeBoundingSphere()
+  }
+  for (const mesh of terrain.group.children) {
+    if (!(mesh instanceof THREE.Mesh) || mesh.name !== 'terrain-ground') continue
+    const geometry: THREE.BufferGeometry = mesh.geometry
+    const p = geometry.getAttribute('position')
+    let changed: Uint8Array | undefined
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), z = p.getZ(i)
+      if (x < minX || x > maxX || z < minZ || z > maxZ) continue
+      const y = Math.fround(land.getGroundHeightAt(x, z))
+      if (y === p.getY(i)) continue
+      p.setY(i, y)
+      changed ??= new Uint8Array(p.count)
+      changed[i] = 1
+    }
+    if (!changed) continue
+    p.needsUpdate = true
+    updateSurfaceNormals(geometry, changed)
+    geometry.computeBoundingBox()
+    geometry.computeBoundingSphere()
+  }
+}
+
+function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: TerrainRegion[], water: TerrainRegion[],
   terrain: TerrainProviderV2, grid: TerrainGrid, pack: ThreeThemePack, tracker: ResourceTracker, mode: SurfaceTextureMode,
   roadJoins: ReadonlyMap<PathV2, RoadJoins>, natural: NaturalGround | undefined, needGrassContact: boolean,
-  landHeight: TerrainProviderV2['getGroundHeightAt']) {
+  landHeight: TerrainProviderV2['getGroundHeightAt'], cache?: TerrainMeshCache, resolvePack?: PackResolver) {
+  const pickPack = resolvePack ?? (() => pack)
   const { minX, maxX, minZ, maxZ } = terrain.getBounds()
   if (minX >= maxX || minZ >= maxZ) return
   const bounds: PlanRing = [[minX, minZ], [maxX, minZ], [maxX, maxZ], [minX, maxZ]]
   const footprint = view.rooms.map(room => [footprintRing(room.polygonMm)]).filter(([ring]) => ring.length >= 3)
   const datum = view.floor.elevationMm / 1000
   const geometries: THREE.BufferGeometry[] = []
+  // Natural ground derives UVs from the full map bounds. Asking the pack
+  // for a repeat distance here would generate an unused set of textures.
+  const repeatFor = (area?: TerrainAreaV2) => natural && (!area || usesNaturalSurfaceColor(area))
+    ? undefined : groundMaterial(pickPack(area?.packId), area).triple.repeatMeters
+  const key = cache && !view.privacyMasks.length ? JSON.stringify([view.sourceId, view.audience, view.floor.id, grid.x, grid.z,
+    footprint, ground.map(({ area, ring }) => [area.id, pickPack(area.packId).id, ring, area.priority, area.elevationMm, repeatFor(area)]),
+    water.map(({ ring }) => ring), pack.id, repeatFor()]) : undefined
+  const cached = cache?.ground
+  const templates: GroundPlan['pieces'] = []
   const heightAt = (x: number, z: number) => {
     const y = landHeight(x, z)
     recordStageEdge(grid, x, z, water.length ? y : undefined)
     return y
   }
-  function addSurface(polygons: clipping.MultiPolygon, area?: TerrainAreaV2) {
+  function* addSurface(polygons: clipping.MultiPolygon, area?: TerrainAreaV2) {
     if (!polygons.length) return
-    const { triple } = groundMaterial(pack, area)
-    const surface = sampledMesh(heightAt, triple.repeatMeters)
+    const surface = sampledMesh(heightAt, repeatFor(area))
     // Constrain triangles to room outlines so even a small, rotated floor stays flat right up to its walls.
     const pieces: clipping.MultiPolygon = []
     let outside = polygons
     for (const room of footprint) {
+      yield
       const inside = clipping.intersection(outside, room)
       if (inside.length) {
         pieces.push(...inside)
@@ -228,12 +322,18 @@ function buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terra
       }
       if (!outside.length) break
     }
+    let sliceStart = 0
     for (const piece of [...pieces, ...outside]) {
+      yield
       const { points, indices } = triangulate(piece.map(openRing))
       if (water.length) for (const point of points) grid.boundaryPoints.push(point)
       for (let i = 0; i < indices.length; i += 3) {
         const triangle = [points[indices[i]], points[indices[i + 1]], points[indices[i + 2]]]
         for (const row of gridStrips(triangle, 1, grid.z)) {
+          if (surface.indices.length - sliceStart > 8192) {
+            sliceStart = surface.indices.length
+            yield
+          }
           for (const cell of gridStrips(row, 0, grid.x)) {
             // Earcut triangles wind counterclockwise in plan, clockwise when viewed from above in Three.
             const corners = cell.map(([x, z]): PlanPoint => [Math.fround(x), Math.fround(z)])
@@ -246,19 +346,28 @@ function buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terra
       }
     }
     if (!surface.indices.length) return
-    const geometry = tracker.trackGeometry(surface.geometry())
+    yield
+    const geometry = surface.geometry()
+    if (key) templates.push({ areaId: area?.id, geometry: geometry.clone() })
+    yield
+    addGround(geometry, area)
+  }
+  function addGround(geometry: THREE.BufferGeometry, area?: TerrainAreaV2) {
+    tracker.trackGeometry(geometry)
     geometries.push(geometry)
     const naturalMaterial = natural && (!area || usesNaturalSurfaceColor(area)) ? natural.apply(geometry) : undefined
-    const material = naturalMaterial ?? texturedSurfaceMaterial(triple, tracker, view, area?.textureAssetId, mode, [3, 3], 0.5)
+    const material = naturalMaterial ?? texturedSurfaceMaterial(groundMaterial(pickPack(area?.packId), area).triple, tracker, view, area?.textureAssetId, mode, [3, 3], 0.5)
     if (!naturalMaterial) {
       const position = geometry.getAttribute('position'), normal = geometry.getAttribute('normal')
-      const colors: number[] = []
+      const colors = new Float32Array(position.count * 3)
       for (let i = 0; i < position.count; i++) {
         const ridge = THREE.MathUtils.smoothstep(position.getY(i) - datum, -2, 4)
         const slope = THREE.MathUtils.clamp(1 - normal.getY(i), 0, 1)
-        colors.push(0.95 + ridge * 0.09 - slope * 0.06, 0.94 + ridge * 0.11 - slope * 0.19, 0.93 + ridge * 0.08 - slope * 0.20)
+        colors[3 * i] = 0.95 + ridge * 0.09 - slope * 0.06
+        colors[3 * i + 1] = 0.94 + ridge * 0.11 - slope * 0.19
+        colors[3 * i + 2] = 0.93 + ridge * 0.08 - slope * 0.20
       }
-      geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
       material.vertexColors = true
     }
     const mesh = addMesh(group, 'terrain-ground', geometry, material)
@@ -266,19 +375,40 @@ function buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terra
     if (naturalMaterial) mesh.userData.naturalSurface = true
     if (area) mesh.userData.terrainId = area.id
   }
-  // Paint only the winning area at a point. Equal-height paint never needs a Z offset.
-  let remaining: clipping.MultiPolygon = [[bounds]]
-  if (water.length) remaining = clipping.difference(remaining, ...water.map(({ ring }) => [ring]))
-  const outline = remaining
-  for (const { area, ring } of ground.toSorted((a, b) => b.area.priority - a.area.priority || b.area.elevationMm - a.area.elevationMm)) {
-    if (!remaining.length) break
-    const visible = clipping.intersection(remaining, [ring])
-    if (visible.length) {
-      addSurface(visible, area)
-      remaining = clipping.difference(remaining, [ring])
+  let outline: clipping.MultiPolygon
+  if (cached && cached.key === key) {
+    outline = cached.outline
+    grid.boundaryPoints = cached.boundary.slice()
+    const byId = new Map(ground.map(({ area }) => [area.id, area]))
+    for (const piece of cached.pieces) {
+      const geometry = piece.geometry.clone()
+      const p = geometry.getAttribute('position')
+      for (let i = 0; i < p.count; i++) {
+        if (i % 4096 === 0) yield
+        p.setY(i, heightAt(p.getX(i), p.getZ(i)))
+      }
+      yield
+      updateSurfaceNormals(geometry)
+      yield
+      addGround(geometry, piece.areaId === undefined ? undefined : byId.get(piece.areaId))
     }
+  } else {
+    // Paint only the winning area at a point. Equal-height paint never needs a Z offset.
+    let remaining: clipping.MultiPolygon = [[bounds]]
+    if (water.length) remaining = clipping.difference(remaining, ...water.map(({ ring }) => [ring]))
+    outline = remaining
+    for (const { area, ring } of ground.toSorted((a, b) => b.area.priority - a.area.priority || b.area.elevationMm - a.area.elevationMm)) {
+      if (!remaining.length) break
+      const visible = clipping.intersection(remaining, [ring])
+      if (visible.length) {
+        yield* addSurface(visible, area)
+        remaining = clipping.difference(remaining, [ring])
+      }
+    }
+    yield* addSurface(remaining)
+    if (cache && key) cache.ground = { key, outline, boundary: grid.boundaryPoints.slice(), pieces: templates }
   }
-  addSurface(remaining)
+  yield
   return {
     road: roadGroundFacets(view, grid, geometries, terrain, outline, roadJoins),
     grass: needGrassContact ? sampledGroundContact(grid.x, grid.z, geometries) : undefined,
@@ -293,14 +423,14 @@ function stageEdges(grid: TerrainGrid) {
 type StageEdges = ReturnType<typeof stageEdges>
 
 function addPerimeterSkirt(group: THREE.Group, edges: StageEdges, heightAt: (x: number, z: number) => number, top: number,
-  material: THREE.Material, repeat: [number, number] | undefined, tracker: ResourceTracker): void {
+  material: THREE.Material, repeat: [number, number] | undefined, tracker: ResourceTracker) {
   const { north, east, south, west } = edges
   const perimeter: PlanRing = [
     ...north.slice(0, -1).map((x): PlanPoint => [x, east[0]]), ...east.slice(0, -1).map((z): PlanPoint => [north.at(-1)!, z]),
     ...south.toReversed().slice(0, -1).map((x): PlanPoint => [x, east.at(-1)!]), ...west.toReversed().slice(0, -1).map((z): PlanPoint => [north[0], z]),
   ]
   const strip = ringStrip(perimeter, perimeter, top - 0.004, heightAt, repeat)
-  addMesh(group, 'ground-skirt', tracker.trackGeometry(strip), material)
+  return addMesh(group, 'ground-skirt', tracker.trackGeometry(strip), material)
 }
 
 function countrysideNoise(x: number, z: number): number {
@@ -315,18 +445,26 @@ function countrysideNoise(x: number, z: number): number {
     THREE.MathUtils.lerp(hash(ix, iz + 1), hash(ix + 1, iz + 1), u), v)
 }
 
+const surfaceColors = new WeakMap<THREE.CanvasTexture, { version: number; color: THREE.Color }>()
+
 function surfaceSwatch(surface: MaterialTriple<THREE.Texture>): THREE.Color {
   const color = new THREE.Color(surface.color)
   // Textured packs use white PBR multipliers. Downsample their albedo to recover the actual palette.
   if (!(surface.map instanceof THREE.CanvasTexture) || typeof document === 'undefined') return color
+  // Even a one-pixel readback can drain the GPU queue. Reuse the sample
+  // across edits until the source texture, not its tint, changes.
+  const cached = surfaceColors.get(surface.map)
+  if (cached?.version === surface.map.version) return color.multiply(cached.color)
   const canvas = document.createElement('canvas')
   canvas.width = canvas.height = 1
-  const ctx = canvas.getContext('2d')
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (ctx) {
     try {
       ctx.drawImage(surface.map.image, 0, 0, 1, 1)
       const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data
-      color.multiply(new THREE.Color().setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace))
+      const sample = new THREE.Color().setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace)
+      surfaceColors.set(surface.map, { version: surface.map.version, color: sample })
+      color.multiply(sample)
     } catch { /* A pack can supply an image that cannot be read back. Its material tint still applies. */ }
   }
   return color
@@ -463,15 +601,16 @@ function addLandscapeOutlet(parent: THREE.Mesh, outlet: LandscapeOutlet, tracker
 // usually leaves every station, coast color and river mouth unchanged.
 const landscapeCache = new WeakMap<NonNullable<NaturalGround['pixels']>, { key: string; geometry: THREE.BufferGeometry }>()
 
-function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: TerrainRegion[], edges: StageEdges,
+function* addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: TerrainRegion[], edges: StageEdges,
   heightAt: (x: number, z: number) => number, pack: ThreeThemePack, tracker: ResourceTracker,
-  natural: NaturalGround | undefined, fluid: ReturnType<typeof createFluidRendering>, previous?: NaturalGround['pixels']): void {
+  natural: NaturalGround | undefined, fluid: ReturnType<typeof createFluidRendering>, previous?: NaturalGround['pixels']) {
   const { north, east, south, west } = edges
   const minX = north[0], maxX = north.at(-1)!, minZ = west[0], maxZ = west.at(-1)!
   const dominant = regions.toSorted((a, b) => Math.abs(ringArea(b.ring)) - Math.abs(ringArea(a.ring)))[0]?.area
   const baseMaterial = dominant?.material ?? 'ground-grass'
   const base = pack.getSurfaceMaterial(THREE, baseMaterial)
   const baseColor = surfaceSwatch(base)
+  yield
   const { h, s, l } = baseColor.getHSL({ h: 0, s: 0, l: 0 }, THREE.SRGBColorSpace)
   const sand = h > 0.065 && h < 0.15 && s > 0.15 && l > 0.61
   const sea = pack.id === 'ocean-archipelago' || view.packId === 'ocean-archipelago' || dominant?.kind === 'water' || baseMaterial === 'water-stream' || sand
@@ -479,9 +618,14 @@ function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Ter
   const surface = sea ? pack.getSurfaceMaterial(THREE, 'water-stream') : base
   const albedo = sea ? surfaceSwatch(surface) : baseColor
   const reference = surface.map && !naturalLand ? albedo : new THREE.Color(0xffffff)
-  const grass = surfaceSwatch(pack.getSurfaceMaterial(THREE, 'ground-grass'))
-  const rock = surfaceSwatch(pack.getSurfaceMaterial(THREE, 'ground-rock'))
-  const loam = surfaceSwatch(pack.getSurfaceMaterial(THREE, 'ground-loam'))
+  // Only the generic countryside blends these three tiles. Natural terrain
+  // samples its own field and the ocean has a single continuous palette.
+  const countryside = !sea && !naturalLand ? {
+    grass: surfaceSwatch(pack.getSurfaceMaterial(THREE, 'ground-grass')),
+    rock: surfaceSwatch(pack.getSurfaceMaterial(THREE, 'ground-rock')),
+    loam: surfaceSwatch(pack.getSurfaceMaterial(THREE, 'ground-loam')),
+  } : undefined
+  yield
   const lagoon = albedo.clone().lerp(new THREE.Color('#36b9b3'), 0.55)
   const horizon = new THREE.Color(pack.getAtmosphere(view.environment.timeOfDay, view.environment.weather).lighting.fogColor)
   const datum = view.floor.elevationMm / 1000
@@ -527,8 +671,9 @@ function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Ter
       }
       tint.multiplyScalar(0.96 + blend * (0.29 * roll - 0.14))
     } else {
-      if (sea) tint.copy(lagoon).multiplyScalar(0.86 + 0.22 * roll)
-      else tint.copy(grass).lerp(loam, 0.30 * (1 - roll)).lerp(rock, 0.22 * roll).multiplyScalar(0.94 + 0.14 * roll)
+      if (countryside) {
+        tint.copy(countryside.grass).lerp(countryside.loam, 0.30 * (1 - roll)).lerp(countryside.rock, 0.22 * roll).multiplyScalar(0.94 + 0.14 * roll)
+      } else tint.copy(lagoon).multiplyScalar(0.86 + 0.22 * roll)
       tint.lerp(albedo, 1 - blend)
     }
     tint.lerp(horizon, 0.16 * THREE.MathUtils.smoothstep(distance, 14, 50))
@@ -579,9 +724,13 @@ function addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Ter
     landscapeCache.set(pixels, cached)
   } else {
     patch(north, back)
+    yield
     patch(south, front)
+    yield
     patch(left, west)
+    yield
     patch(right, east)
+    yield
     for (const xs of [left, right]) for (const zs of [back, front]) patch(xs, zs)
     geometry = tracker.trackGeometry(mesh.geometry())
     geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
@@ -860,9 +1009,10 @@ function bridgeDeck(path: PathV2, curve: PathCurve, groundHeight: GroundHeight):
 
 function buildBridge(
   group: THREE.Group, deck: BridgeDeck, pierBottom: number, pack: ThreeThemePack, tracker: ResourceTracker,
-  occupied?: BridgeRailingCoverage,
+  groundHeight: GroundHeight, occupied?: BridgeRailingCoverage,
 ): void {
   const { path, curve, length, width, widthAt, pointAt } = deck
+  const bridgeStyle = pack.getBridgeStyle?.()
   const bridge = new THREE.Group()
   bridge.name = 'timber-bridge'
   bridge.userData.pathId = path.id
@@ -874,9 +1024,18 @@ function buildBridge(
   const timber = surfaceMaterial(triple, tracker)
   const oak = tracker.trackMaterial(timber.clone())
   oak.color.multiplyScalar(0.46)
-  const plankColors = [timber, tracker.trackMaterial(timber.clone()), tracker.trackMaterial(timber.clone())]
-  plankColors[1].color.multiplyScalar(0.89)
-  plankColors[2].color.multiplyScalar(0.79)
+  const spread = bridgeStyle?.plankToneSpread
+  const plankTones = spread === undefined ? [1, 0.89, 0.79]
+    : Array.from({ length: 4 }, (_, i) => THREE.MathUtils.lerp(1 - spread * 0.5, 1 + spread * 0.25, i / 3))
+  const plankColors = plankTones.map(tone => {
+    const material = tracker.trackMaterial(timber.clone())
+    material.color.multiplyScalar(tone)
+    return material
+  })
+  const stone = bridgeStyle?.stoneAbutments ? surfaceMaterial({
+    ...pack.getSurfaceMaterial(THREE, 'stone-floor'), roughness: 0.94,
+    ...(bridgeStyle.abutmentColor && { color: bridgeStyle.abutmentColor, map: undefined }),
+  }, tracker) : undefined
   const count = THREE.MathUtils.clamp(Math.round((deckEnd - deckStart) / 0.25), 2, 384)
   const spacing = (deckEnd - deckStart) / count
   for (let i = 0; i < count; i++) {
@@ -889,7 +1048,8 @@ function buildBridge(
     across.crossVectors(up, along).normalize()
     const plankDepth = 0.085
     const position = pointAt(distance).addScaledVector(up, -plankDepth / 2)
-    const plank = addBox(bridge, 'bridge-deck-plank', [width, plankDepth, spacing * 0.91], position.toArray(), plankColors[i % 3])
+    const toneIndex = spread === undefined ? i % 3 : Math.floor(((i * 2654435761) >>> 0) / 4294967296 * 4)
+    const plank = addBox(bridge, 'bridge-deck-plank', [width, plankDepth, spacing * 0.91], position.toArray(), plankColors[toneIndex])
     plank.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(across, up, along))
   }
   for (const side of [-1, 1] as const) {
@@ -902,13 +1062,19 @@ function buildBridge(
     }
     if (path.railing) {
       const bar = pathRailingBarWidth(width)
+      const heavy = bridgeStyle?.railingStyle === 'heavy-timber'
       for (const [start, end] of nativeRailingSpans(length, bar, occupied?.[side])) {
-        const count = THREE.MathUtils.clamp(Math.ceil((end - start) / 1.25), 1, 96)
-        addPathRailing(bridge, Array.from({ length: count + 1 }, (_, i) => {
-          const distance = THREE.MathUtils.lerp(start, end, i / count)
-          const foot = pointAt(distance, side * Math.min(widthAt(distance) * 0.435, widthAt(distance) / 2 - bar / 2), 0.009)
+        // Keep the wider caps inside the unoccupied span, including next to authored rails.
+        const padding = heavy ? bar * (1.65 * 1.35 - 1) / 2 : 0
+        if (end - start <= padding * 2) continue
+        const count = THREE.MathUtils.clamp(Math.ceil((end - start - padding * 2) / 1.25), 1, 96)
+        const stations = Array.from({ length: count + 1 }, (_, i) => {
+          const distance = THREE.MathUtils.lerp(start + padding, end - padding, i / count)
+          const foot = pointAt(distance, side * Math.min(widthAt(distance) * 0.435, widthAt(distance) / 2 - bar * (heavy ? 1.65 * 1.35 : 1) / 2), 0.009)
           return { foot, top: foot.y + 0.72 }
-        }), oak, width)
+        })
+        if (heavy) addHeavyTimberRailing(bridge, stations, oak, bar)
+        else addPathRailing(bridge, stations, oak, width)
       }
     }
     for (const fraction of [0.29, 0.71]) {
@@ -929,6 +1095,38 @@ function buildBridge(
     for (const side of [-1, 1]) {
       addBeam(bridge, 'bridge-abutment', pointAt(lip, side * half * 0.90, 0.181),
         pointAt(heel, side * widthAt(heel) * 0.445, 0.181), 0.33, Math.min(0.15, width * 0.1), oak)
+      if (stone) {
+        const breadth = THREE.MathUtils.clamp(width * 0.19, 0.22, 0.5)
+        const outside = (distance: number) => pointAt(distance, side * (widthAt(distance) / 2 + breadth / 2 + 0.045))
+        const a = outside(lip), b = outside(heel)
+        const center = a.clone().lerp(b, 0.5)
+        const along = b.clone().sub(a).setY(0)
+        const run = along.length()
+        along.normalize()
+        const across = new THREE.Vector3(-along.z, 0, along.x)
+        const grounds: number[] = []
+        for (const x of [-0.5, 0, 0.5]) for (const z of [-0.5, 0, 0.5]) {
+          const sample = center.clone().addScaledVector(along, x * run).addScaledVector(across, z * breadth)
+          grounds.push(groundHeight(sample.x, sample.z) ?? pierBottom)
+        }
+        const groundY = Math.min(...grounds)
+        const bottom = Math.min(groundY, pierBottom) - 0.08
+        const top = Math.max(a.y, b.y, ...grounds) + 0.06
+        const height = top - bottom
+        const abutment = addBox(bridge, 'bridge-stone-abutment', [run - Math.min(0.012, run * 0.1), height, breadth - 0.012],
+          [center.x, (top + bottom) / 2, center.z], stone)
+        abutment.rotation.y = -Math.atan2(along.z, along.x)
+        const courses = THREE.MathUtils.clamp(Math.ceil(height / 0.28), 2, 8)
+        const courseHeight = height / courses
+        for (let course = 0; course < courses; course++) {
+          const joints = course % 2 ? [0, 0.25, 0.75, 1] : [0, 0.5, 1]
+          for (let block = 1; block < joints.length; block++) {
+            addBox(abutment, 'bridge-stone-block', [run * (joints[block] - joints[block - 1]) - Math.min(0.008, run * 0.05), courseHeight - 0.006, breadth],
+              [run * ((joints[block] + joints[block - 1]) / 2 - 0.5), -height / 2 + (course + 0.5) * courseHeight - 0.003, 0], stone)
+          }
+        }
+        addBox(abutment, 'bridge-stone-cap', [run + 0.06, 0.12, breadth + 0.06], [0, height / 2 + 0.045, 0], stone)
+      }
     }
     addMesh(bridge, 'bridge-end-ramp', ribbonGeometry(curve, start, end, widthAt, (distance, offset) => pointAt(distance, offset).y,
       triple.repeatMeters, 0.10), timber)
@@ -947,6 +1145,24 @@ function addPathRailing(group: THREE.Group, stations: { foot: THREE.Vector3; top
     addBox(group, 'path-rail-post', [bar, top - foot.y, bar], [foot.x, (top + foot.y) / 2, foot.z], material)
     if (previous) addBeam(group, 'path-handrail', previous, tip, bar * 0.8, bar * 1.12, material)
     previous = tip
+  }
+}
+
+function addHeavyTimberRailing(
+  group: THREE.Group, stations: { foot: THREE.Vector3; top: number }[], material: THREE.Material, bar: number,
+): void {
+  const postWidth = bar * 1.65
+  let previous: { tip: THREE.Vector3; middle: THREE.Vector3 } | undefined
+  for (const { foot, top } of stations) {
+    const tip = new THREE.Vector3(foot.x, top, foot.z)
+    const middle = new THREE.Vector3(foot.x, foot.y + (top - foot.y) * 0.48, foot.z)
+    addBox(group, 'path-rail-post', [postWidth, top - foot.y, postWidth], [foot.x, (top + foot.y) / 2, foot.z], material)
+    addBox(group, 'bridge-rail-post-cap', [postWidth * 1.35, bar * 0.65, postWidth * 1.35], [foot.x, top, foot.z], material)
+    if (previous) {
+      addBeam(group, 'path-handrail', previous.tip, tip, bar * 1.1, postWidth * 1.35, material)
+      addBeam(group, 'bridge-rail-midrail', previous.middle, middle, bar * 1.1, bar * 1.2, material)
+    }
+    previous = { tip, middle }
   }
 }
 
@@ -1078,21 +1294,27 @@ function groundSkirtOutsideFluids(geometry: THREE.BufferGeometry, water: readonl
   return geometry
 }
 
-export function buildTerrain(
+export function buildTerrain(...args: Parameters<typeof buildTerrainSteps>): TerrainScene {
+  return finishBuild(buildTerrainSteps(...args))
+}
+
+export function* buildTerrainSteps(
   view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
   includePlinth = true, terrainProvider?: TerrainProviderV2, quality: ThreeQuality = 'balanced',
-  fluidMeshes?: FluidMeshCache, previous?: NaturalGround['pixels'],
-): TerrainScene {
+  meshes?: TerrainMeshCache, previous?: NaturalGround['pixels'], resolvePack?: PackResolver,
+): BuildSteps<TerrainScene> {
+  const pickPack = resolvePack ?? (() => pack)
   const group = new THREE.Group()
   group.name = 'terrain'
   const stageMode = view.environment.stageMode ?? 'plinth'
   const sculpted = hasNonZeroHeightfield(view.floor.heightfield)
-  const sampled = sculpted || (includePlinth && stageMode === 'landscape')
+  const sampled = sculpted || (includePlinth && (stageMode === 'landscape' || meshes?.editable && plainFloor(view)))
     ? terrainProvider ?? createTerrainProvider(view) : undefined
   const datum = view.floor.elevationMm / 1000
   const { x, y, width, height } = view.boundsMm
   const bounds = { minX: x / 1000, minZ: y / 1000, maxX: (x + width) / 1000, maxZ: (y + height) / 1000 }
-  const natural = createNaturalGround(view, bounds, tracker, previous)
+  const natural = yield* createNaturalGround(view, bounds, tracker, previous)
+  yield
   const needGrass = includePlinth && Boolean(natural && natural.settings.grass.density > 0)
   const regions = view.terrainAreas.toSorted((a, b) => a.priority - b.priority).flatMap(area => {
     const ring = footprintRing(area.polygonMm)
@@ -1116,18 +1338,25 @@ export function buildTerrain(
       !water.some(({ ring }) => pointInRing(x, z, ring))) return datum
     return height
   })
-  const fluid = createFluidRendering(view, water, pack, tracker, quality, groundHeight, fluidMeshes)
+  const fluid = createFluidRendering(view, water, pack, tracker, quality, groundHeight, meshes?.fluid)
   const pierBottom = Math.min(datum - 0.8, fluid.lowestBed)
   const lowestSampleMm = view.floor.heightfield?.rleMm.reduce((low, value, i) => i % 2 ? Math.min(low, value) : low, 0) ?? 0
   const plinthTop = Math.min(datum + lowestSampleMm / 1000, ...ground.map(region => region.y), fluid.lowestBed,
     ...view.rooms.map(room => room.elevationMm / 1000), ...view.walls.map(wall => wall.elevationMm / 1000),
     ...view.paths.map(path => path.kind === 'bridge' ? pierBottom : Math.min(path.elevationMm,
       path.fromElevationMm ?? path.elevationMm, path.toElevationMm ?? path.elevationMm) / 1000))
-  if (includePlinth && stageMode === 'plinth') addPlinth(group, view, plinthTop, pack, tracker, Boolean(natural))
+  const base = includePlinth && stageMode === 'plinth' ? addPlinth(group, view, plinthTop, pack, tracker, Boolean(natural)) : undefined
   const holes = water.map(({ ring }) => [ring])
-  const soil = pack.getSurfaceMaterial(THREE, 'ground-loam')
-  const earth = surfaceMaterial(soil, tracker)
-  earth.side = THREE.DoubleSide
+  // Continuous landscapes have no exposed vertical edge. Avoid painting a
+  // set of procedural soil textures unless a skirt will actually use it.
+  function createSkirtMaterial() {
+    const soil = pack.getSurfaceMaterial(THREE, 'ground-loam')
+    const earth = surfaceMaterial(soil, tracker)
+    earth.side = THREE.DoubleSide
+    return { earth, repeat: soil.repeatMeters }
+  }
+  let skirtMaterial: ReturnType<typeof createSkirtMaterial> | undefined
+  yield
   const curves = new Map<PathV2, PathCurve>()
   const bridges: { path: PathV2; curve: PathCurve }[] = []
   const roads: { path: PathV2; curve: PathCurve }[] = []
@@ -1146,17 +1375,17 @@ export function buildTerrain(
   let roadSurface: RoadGround | undefined
   let grassContact: GroundHeight = groundHeight
   if (sampled && grid) {
-    const contact = buildSampledGround(group, view, ground, water, sampled, grid, pack, tracker, surfaceTextureMode, joins, natural, needGrass,
-      landHeight ?? sampled.getGroundHeightAt)
+    const contact = yield* buildSampledGround(group, view, ground, water, sampled, grid, pack, tracker, surfaceTextureMode, joins, natural, needGrass,
+      landHeight ?? sampled.getGroundHeightAt, meshes, pickPack)
     roadSurface = contact?.road
     grassContact = contact?.grass ?? groundHeight
   } else {
     const drawOrder = ground.sort((a, b) => a.y - b.y)
-    const townPaint = pack.getTownGroundMaterial && drawOrder.some(({ area }) => area.townSurface)
+    const townPaint = drawOrder.some(({ area }) => area.townSurface && pickPack(area.packId).getTownGroundMaterial)
     for (const [index, { area, ring, y }] of drawOrder.entries()) {
-      const { triple } = groundMaterial(pack, area)
       const naturalArea = natural && usesNaturalSurfaceColor(area) ? natural : undefined
-      const fallback = naturalArea ? undefined : texturedSurfaceMaterial(triple, tracker, view, area.textureAssetId, surfaceTextureMode, [3, 3], 0.5)
+      const triple = naturalArea ? undefined : groundMaterial(pickPack(area.packId), area).triple
+      const fallback = triple && texturedSurfaceMaterial(triple, tracker, view, area.textureAssetId, surfaceTextureMode, [3, 3], 0.5)
       // Flat paint at the same authored height has a single visible owner. Keep the original
       // rings for raised edges and contact sampling so roads still meet the actual ground.
       const covers = townPaint ? drawOrder.flatMap(({ area: higher, ring: cover }, order) => {
@@ -1172,16 +1401,16 @@ export function buildTerrain(
         const deck = [plateau, ...cutouts]
         const visible = covers.length ? clipping.difference(deck, ...covers).map(piece => piece.map(openRing)) : [deck]
         for (const piece of visible) {
-          const geometry = surfaceGeometry(piece, y, triple.repeatMeters)
+          const geometry = surfaceGeometry(piece, y, triple?.repeatMeters)
           const mesh = addMesh(group, 'terrain-ground', geometry, naturalArea?.apply(geometry) ?? fallback!)
           mesh.userData.terrainId = area.id
           mesh.castShadow = false
           if (naturalArea) mesh.userData.naturalSurface = true
         }
         if (plateau !== outer) {
-          const strip = ringStrip(outer, plateau, support, y, triple.repeatMeters, ringArea(outer) < 0)
+          const strip = ringStrip(outer, plateau, support, y, triple?.repeatMeters, ringArea(outer) < 0)
           // Continue the plateau's plan-space texture across the bevel without a seam.
-          tileInPlan(strip, triple.repeatMeters)
+          if (triple) tileInPlan(strip, triple.repeatMeters)
           const bevel = addMesh(group, 'sloped-ground-skirt', strip, naturalArea?.apply(strip) ?? fallback!)
           bevel.userData.terrainId = area.id
           if (naturalArea) bevel.userData.naturalSurface = true
@@ -1189,7 +1418,8 @@ export function buildTerrain(
         if (y > plinthTop) {
           if (plateau === outer || feet.some(foot => foot > plinthTop)) {
             // A through-cut also creates new outer rings. Their facing belongs to the fluid bank.
-            const skirt = groundSkirtOutsideFluids(ringStrip(outer, outer, plinthTop, plateau === outer ? y : support, soil.repeatMeters), water)
+            const { earth, repeat } = skirtMaterial ??= createSkirtMaterial()
+            const skirt = groundSkirtOutsideFluids(ringStrip(outer, outer, plinthTop, plateau === outer ? y : support, repeat), water)
             if (skirt.index!.count) addMesh(group, 'ground-skirt', skirt, earth)
             else skirt.dispose()
           }
@@ -1209,27 +1439,36 @@ export function buildTerrain(
       }
     }
   }
-  fluid.mount(group, (x, z) => groundHeight(x, z) ?? datum, grid && { ...grid, recordStageEdge: (x, z) => recordStageEdge(grid, x, z) }, landHeight)
+  yield
+  yield* fluid.mount(group, (x, z) => groundHeight(x, z) ?? datum, grid && { ...grid, recordStageEdge: (x, z) => recordStageEdge(grid, x, z) }, landHeight)
+  yield
+  let plinth: TerrainScene['plinth']
   if (includePlinth && sampled && grid) {
     const edges = stageEdges(grid)
     const edgeHeight = (x: number, z: number) => fluid.elevationAtOpening(x, z) ?? grid.landEdgeHeights.get(`${x},${z}`) ?? sampled.getGroundHeightAt(x, z)
-    if (stageMode === 'landscape') addDistantLandscape(group, view, regions, edges, edgeHeight, pack, tracker, natural, fluid, previous)
-    else addPerimeterSkirt(group, edges, edgeHeight, plinthTop, earth, soil.repeatMeters, tracker)
+    if (stageMode === 'landscape') yield* addDistantLandscape(group, view, regions, edges, edgeHeight, pack, tracker, natural, fluid, previous)
+    else if (base) {
+      const { earth, repeat } = skirtMaterial ??= createSkirtMaterial()
+      const skirt = addPerimeterSkirt(group, edges, edgeHeight, plinthTop, earth, repeat, tracker)
+      if (!water.length) plinth = { base, skirt, top: plinthTop }
+    }
   }
   const decks = bridges.map(({ path, curve }) => bridgeDeck(path, curve, groundHeight))
   const decksByPath = new Map(decks.map(deck => [deck.path, deck]))
   const bridgeRails = resolveBridgeRailings(decks, view.props)
   for (const path of view.paths) {
+    yield
     if (path.widthMm <= 0) continue
+    const effectivePack = pickPack(path.packId)
     if (path.kind === 'stairs' || path.kind === 'ramp') {
-      buildInclinedPath(group, path, datum, pack, tracker)
+      buildInclinedPath(group, path, datum, effectivePack, tracker)
       continue
     }
     const curve = curves.get(path)
     if (!curve) continue
     const deck = decksByPath.get(path)
-    if (deck) buildBridge(group, deck, pierBottom, pack, tracker, bridgeRails.occupied.get(deck))
-    else buildRoad(group, path, curve, groundHeight, joins.get(path) ?? [undefined, undefined], pack, tracker, roadSurface,
+    if (deck) buildBridge(group, deck, pierBottom, effectivePack, tracker, groundHeight, bridgeRails.occupied.get(deck))
+    else buildRoad(group, path, curve, groundHeight, joins.get(path) ?? [undefined, undefined], effectivePack, tracker, roadSurface,
       Math.min(0.23, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000), natural)
   }
   tracker.trackObject(group)
@@ -1242,7 +1481,18 @@ export function buildTerrain(
       [lower - 0.02, upper + natural.settings.grass.heightMm / 1000 * 2.2], grassContact, quality, tracker)
   }
   return {
-    group, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, bridgeRailPoses: bridgeRails.poses, animate: fluid.animate,
+    group, sampled: !!grid, plinth, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, bridgeRailPoses: bridgeRails.poses, animate: fluid.animate,
+    *patchPropContacts(before, next) {
+      const changes = propContactChanges(before, next)
+      if (!changes) return false
+      if (natural && changes.length) {
+        const field = createNaturalField(next)
+        yield
+        yield* natural.patch(next, field, changes)
+        grass?.updateContacts(next, field, changes)
+      }
+      return true
+    },
     fluidSurfaces: fluid.surfaces, hasFluidRefraction: fluid.hasRefraction, setFluidRefraction: fluid.setRefraction,
     setFluidSky: fluid.setSky, setFluidDebug: fluid.setDebug, setFluidDecorations: fluid.setDecorations, setFluidDetail: fluid.setDetail,
   }

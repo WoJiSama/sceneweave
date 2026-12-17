@@ -20,6 +20,12 @@ export class TreeWind {
 
   add(node: PropNode3D, heightMm: number) { this.trees.push({ node, heightMm }) }
 
+  remove(node: PropNode3D) {
+    this.poses.delete(node)
+    const index = this.trees.findIndex(tree => tree.node === node)
+    if (index >= 0) this.trees.splice(index, 1)
+  }
+
   private readonly collect = (part: THREE.Object3D) => {
     if (!part.matrixWorldAutoUpdate) return
     if (part.userData.groundDecal) {

@@ -4,6 +4,7 @@ import { TreeShadowDepth } from './tree-shadow.js'
 import type { PropV2 } from '@sceneweave/core'
 import type { ThreeThemePack } from './architecture.js'
 import { canInstance } from './instance-transform.js'
+import type { PackResolver } from './pack-context.js'
 import type { PropNode3D } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 
@@ -11,6 +12,8 @@ type OverviewModels = ThreeThemePack['overviewModels']
 type Source = {
   node: PropNode3D
   key: string
+  bucketKey: string
+  models: NonNullable<OverviewModels>
   width: number
   height: number
   depth: number
@@ -115,6 +118,7 @@ export class OverviewPropBatches {
     private readonly props: ReadonlyMap<string, PropNode3D>,
     private readonly models?: OverviewModels,
     private readonly excluded?: ReadonlySet<THREE.Object3D>,
+    private readonly resolvePack?: PackResolver,
   ) {
     this.group.name = 'overview-prop-batches'
     this.group.matrixWorldAutoUpdate = false
@@ -142,9 +146,9 @@ export class OverviewPropBatches {
 
   /** Run the interactive draw with simplified props when every source is small enough on screen. */
   renderIfDistant(camera: THREE.PerspectiveCamera, viewportHeight: number, draw: () => void): boolean {
-    if (this.invalid || !this.models || !(viewportHeight > 0) || !Number.isFinite(viewportHeight)
+    if (this.invalid || (!this.models && !this.resolvePack) || !(viewportHeight > 0) || !Number.isFinite(viewportHeight)
       || !this.group.parent || !this.root.visible || this.root.renderOrder !== 0) return false
-    if (this.layout === undefined) this.layout = this.collectLayout(this.models)
+    if (this.layout === undefined) this.layout = this.collectLayout()
     if (!this.layout) return false
     camera.updateWorldMatrix(true, false)
     const limit = this.distant ? exitPixels : enterPixels
@@ -153,7 +157,7 @@ export class OverviewPropBatches {
 
     this.root.updateWorldMatrix(true, false)
     if (!this.layout.rootMatrix.equals(this.root.matrixWorld) || !this.matchesLayout(this.layout)) return false
-    if (this.plan === undefined) this.plan = this.buildPlan(this.layout, this.models)
+    if (this.plan === undefined) this.plan = this.buildPlan(this.layout)
     if (!this.plan) return false
     const { omitted } = this.plan
     const children = this.root.children
@@ -179,7 +183,7 @@ export class OverviewPropBatches {
     return count > 0 && props - count <= Math.min(32, Math.floor(props * 0.1))
   }
 
-  private collectLayout(models: NonNullable<OverviewModels>): Layout | null {
+  private collectLayout(): Layout | null {
     if (!this.definitions.length || this.definitions.length !== this.props.size) return null
     this.root.updateWorldMatrix(true, false)
     const rootMatrix = this.root.matrixWorld.clone()
@@ -193,6 +197,9 @@ export class OverviewPropBatches {
         || prop.token || prop.tint || prop.glow) continue
       const node = this.props.get(prop.id)
       if (!node || this.excluded?.has(node) || !isSourceRoot(node, this.root)) continue
+      const effectivePack = this.resolvePack?.(prop.packId)
+      const models = effectivePack ? effectivePack.overviewModels : this.models
+      if (!models) continue
       const key = models.key(prop)
       if (key === undefined) continue
       const width = prop.sizeMm.width / 1000, height = prop.sizeMm.height / 1000, depth = prop.sizeMm.depth / 1000
@@ -207,7 +214,8 @@ export class OverviewPropBatches {
       node.position.toArray(poses, offset)
       node.quaternion.toArray(poses, offset + 3)
       node.scale.toArray(poses, offset + 7)
-      sources.push({ node, key, width, height, depth })
+      const bucketKey = effectivePack ? `${effectivePack.id}::${key}` : key
+      sources.push({ node, key, bucketKey, models, width, height, depth })
     }
     return this.hasEnoughSources(sources.length) ? { sources, poses, bounds, maxDiameter, rootMatrix } : null
   }
@@ -231,15 +239,15 @@ export class OverviewPropBatches {
     return true
   }
 
-  private buildPlan({ sources, bounds }: Layout, models: NonNullable<OverviewModels>): Plan | null {
+  private buildPlan({ sources, bounds }: Layout): Plan | null {
     const buckets = new Map<string, Map<number, Source[]>>()
     const omitted = new Set<THREE.Object3D>()
     for (const source of sources) {
       const flags = readDrawState(source)
       if (flags === undefined) continue
       omitted.add(source.node)
-      let styles = buckets.get(source.key)
-      if (!styles) { styles = new Map(); buckets.set(source.key, styles) }
+      let styles = buckets.get(source.bucketKey)
+      if (!styles) { styles = new Map(); buckets.set(source.bucketKey, styles) }
       const members = styles.get(flags)
       if (members) members.push(source)
       else styles.set(flags, [source])
@@ -251,8 +259,10 @@ export class OverviewPropBatches {
     const size = new THREE.Vector3(), position = new THREE.Vector3(), matrix = new THREE.Matrix4()
     let complete = false
     try {
-      for (const [key, styles] of buckets) {
-        const template = models.build(THREE, key)
+      for (const styles of buckets.values()) {
+        const first = styles.values().next().value?.[0]
+        if (!first) return null
+        const template = first.models.build(THREE, first.key)
         if (!template) return null
         resources.trackObject(template)
         if (!isOverviewTemplate(template)) return null

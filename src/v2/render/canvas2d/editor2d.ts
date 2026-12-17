@@ -11,7 +11,7 @@ import type {
 } from '@sceneweave/core'
 import { beginTerrainStroke, inspectTerrain, type TerrainAnalysis, type TerrainSculptConfig, type TerrainStroke, type TerrainStrokePreview } from '@sceneweave/terrain'
 import {
-  computeSelectionHandles2D, createTextureCache2D, hitTestHandle2D, maskedForPlayer, pointInPrivacyMask2D,
+  type CameraRaster2D, computeSelectionHandles2D, createTextureCache2D, drawCameraMotion2D, hitTestHandle2D, maskedForPlayer, pointInPrivacyMask2D,
   propLayerOrder2D, queryLights, queryNotes, queryPaths, queryProps, queryRooms, queryTerrain, queryWalls,
   renderWorldPositionPreview2D, renderWorldView2D, visibleLayerView2D,
 } from './renderer2d.js'
@@ -23,7 +23,7 @@ import { advanceFluidCanvasGesture, beginFluidCanvasGesture, drawFluidEditorOver
   type FluidCanvasDraft, type FluidCanvasGesture, type FluidEditorOptions2D,
 } from './fluid-edit2d.js'
 import { canvasFluidField } from './fluid-paint.js'
-import { EnvironmentMotion2D } from './environment-motion.js'
+import { EnvironmentMotion2D, type PlanLayerCache2D } from './environment-motion.js'
 
 export { snapPointMm, snapToBoardMm } from './snap2d.js'
 export type { SnapMode2D } from './snap2d.js'
@@ -418,6 +418,8 @@ export interface Editor2DCallbacks {
 export interface Canvas2DEditorOptions extends Editor2DCallbacks {
   view?: WorldViewV2
   renderOptions?: Render2DOptions
+  /** The workspace owns this cache for one map, floor and audience. */
+  planLayers?: PlanLayerCache2D
   /** The host's drawing commands expand the floor bounds to include the committed geometry. */
   autoExpandBounds?: boolean
 }
@@ -483,6 +485,13 @@ function indexMovables(view: WorldViewV2) {
     }
   }
   return index
+}
+
+// Painting and navigating a whole forest need no per-item edit records.
+// Bind to this snapshot since setView validates a live drag before swapping views.
+function movableLookup(view: WorldViewV2) {
+  let index: ReturnType<typeof indexMovables> | undefined
+  return { get: (id: Id) => (index ??= indexMovables(view)).get(id) }
 }
 
 const defaultStamp: PropStamp2D = { category: 'crate', sizeMm: { width: 750, depth: 650, height: 620 } }
@@ -684,6 +693,7 @@ export class SceneweaveCanvas2DEditor {
   private readonly ctx: CanvasRenderingContext2D
   private readonly host: Window | null
   private readonly motion?: EnvironmentMotion2D
+  private cameraRaster?: CameraRaster2D
   private readonly observer: ResizeObserver | undefined
   private readonly textures = createTextureCache2D(() => this.invalidate())
   private readonly controller = new AbortController()
@@ -694,7 +704,7 @@ export class SceneweaveCanvas2DEditor {
   private managedWidth?: string
   private managedHeight?: string
   private view?: WorldViewV2
-  private movables: ReturnType<typeof indexMovables> = new Map()
+  private movables: ReturnType<typeof movableLookup> = new Map()
   private viewport: Viewport2D = { centerMm: { x: 0, y: 0 }, zoomPxPerM: defaultPanZoom, widthPx: 1, heightPx: 1 }
   private options: Render2DOptions
   private traceOverlay = false
@@ -714,7 +724,8 @@ export class SceneweaveCanvas2DEditor {
   private alt = false
   private strokeNumber = 0
   private focusedVertex?: { selection: HitResult2D; index: number }
-  private floorPropPositions: PointMm[] = []
+  private floorProps: readonly PropV2[] = []
+  private floorPropPositions?: PointMm[]
   private floorWalls: readonly WallV2[] = []
   private sourceMasks?: readonly PrivacyMaskV2[]
   private draftPoints: PointMm[] = []
@@ -737,7 +748,7 @@ export class SceneweaveCanvas2DEditor {
     this.ctx = ctx
     this.host = canvas.ownerDocument.defaultView
     if (this.host?.requestAnimationFrame) {
-      this.motion = new EnvironmentMotion2D(this.host)
+      this.motion = new EnvironmentMotion2D(this.host, () => this.invalidate(), callbacks.planLayers)
       canvas.ownerDocument.addEventListener('visibilitychange', () => {
         if (canvas.ownerDocument.hidden) this.motion?.cancel()
         else this.invalidate()
@@ -773,6 +784,10 @@ export class SceneweaveCanvas2DEditor {
     if (callbacks.view) this.setView(callbacks.view)
   }
 
+  hasActiveGesture(): boolean {
+    return this.gesture !== null || this.pinch !== null
+  }
+
   /** GM callers can supply source rings for masks whose public-room cutouts split the visible outline. */
   setView(source: WorldViewV2, sourceMasks?: readonly PrivacyMaskV2[]): void {
     const view = visibleLayerView2D(source)
@@ -788,11 +803,12 @@ export class SceneweaveCanvas2DEditor {
       this.terrainPreview = undefined
     }
     const selection = this.selectedItems
-    this.floorPropPositions = source.audience === 'gm' ? source.props.map(p => p.positionMm) : []
+    this.floorProps = source.audience === 'gm' ? source.props : []
+    this.floorPropPositions = undefined
     this.floorWalls = source.audience === 'gm' ? source.walls : []
     this.sourceMasks = view.audience === 'gm' ? sourceMasks?.filter(mask => mask.floorId === view.floor.id) : undefined
     this.focusedVertex = undefined
-    this.movables = indexMovables(view)
+    this.movables = movableLookup(view)
     const gesture = this.gesture
     if (!scopeChanged && gesture?.kind === 'stroke' && this.tool === 'prop-scatter') this.refreshScatter(gesture)
     const target = this.editableSightlineProp(view)
@@ -947,6 +963,7 @@ export class SceneweaveCanvas2DEditor {
 
   setEnvironmentPlayback(enabled: boolean, waterPaused = false, clock?: EnvironmentMotion2D['clock']): void {
     if (!this.motion || this.disposed) return
+    if (this.motion.enabled === enabled && this.motion.waterPaused === waterPaused && this.motion.clock === clock) return
     this.motion.enabled = enabled
     this.motion.waterPaused = waterPaused
     this.motion.clock = clock
@@ -1022,11 +1039,13 @@ export class SceneweaveCanvas2DEditor {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.cameraRaster = undefined
+    if (this.motion) this.canvas.removeAttribute('data-refining')
     this.textures.clear()
     this.options = { ...this.options, overlayDrawers: undefined }
     this.controller.abort()
     this.observer?.disconnect()
-    this.motion?.cancel(true)
+    this.motion?.cancel(!this.callbacks.planLayers)
     if (this.frame !== undefined) this.host?.cancelAnimationFrame(this.frame)
     if (this.wheelEnd !== undefined) this.host?.clearTimeout(this.wheelEnd)
     this.cancelDraft()
@@ -1043,10 +1062,13 @@ export class SceneweaveCanvas2DEditor {
     const width = rect.width || this.viewport.widthPx
     const height = rect.height || this.viewport.heightPx
     const ratio = this.host?.devicePixelRatio || 1
-    this.viewport = { ...this.viewport, widthPx: width, heightPx: height }
     const bitmapWidth = Math.max(1, Math.round(width * ratio))
     const bitmapHeight = Math.max(1, Math.round(height * ratio))
     const resetBitmap = rect.width > 0 && rect.height > 0 && (this.canvas.width !== bitmapWidth || this.canvas.height !== bitmapHeight)
+    // The initial ResizeObserver notification often repeats the synchronous
+    // measurement. Avoid fitting and painting a large plan twice in a row.
+    if (!resetBitmap && width === this.viewport.widthPx && height === this.viewport.heightPx) return
+    this.viewport = { ...this.viewport, widthPx: width, heightPx: height }
     if (resetBitmap) {
       this.canvas.width = bitmapWidth
       this.canvas.height = bitmapHeight
@@ -1069,6 +1091,11 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private invalidate(): void {
+    this.cameraRaster = undefined
+    this.requestRender()
+  }
+
+  private requestRender(): void {
     if (this.disposed || this.frame !== undefined) return
     if (this.host?.requestAnimationFrame) this.frame = this.host.requestAnimationFrame(this.render)
     else this.render()
@@ -1120,7 +1147,12 @@ export class SceneweaveCanvas2DEditor {
       showNaturalProtection: this.tool === 'nature-brush'
         && (this.toolConfig.naturalBrush?.kind === 'lock' || this.toolConfig.naturalBrush?.kind === 'unlock'),
     }
-    if (gesture?.kind === 'move' && gesture.moved) {
+    const navigating = gesture?.kind === 'pan' || !!this.pinch || (!gesture && this.wheelEnd !== undefined)
+    if (navigating && this.motion && !options.previewOverlay && !options.overlayDrawers?.length && !options.transparentBackground
+      && !this.fluidEditor && (view.props.length >= 256 || view.walls.length >= 128 || view.floor.nature)
+      && (view.audience === 'gm' || !view.privacyMasks.length)) {
+      this.cameraRaster = drawCameraMotion2D(this.ctx, view, this.viewport, options, this.textures, this.motion, this.cameraRaster)
+    } else if (gesture?.kind === 'move' && gesture.moved) {
       const props = new Map<PropV2, PropV2>()
       const lights = new Map<LightV2, LightV2>()
       const notes = new Map<NoteV2, NoteV2>()
@@ -1146,6 +1178,7 @@ export class SceneweaveCanvas2DEditor {
       if (result.centerlineMm) drawFluidStrokeGuide2D(this.ctx, this.viewport, result.centerlineMm)
     }
     this.motion?.finish(this.ctx)
+    if (this.motion) this.canvas.toggleAttribute('data-refining', this.motion.refining)
   }
 
   private screenPoint(event: MouseEvent): ScreenPoint {
@@ -1176,7 +1209,7 @@ export class SceneweaveCanvas2DEditor {
     this.viewport.centerMm.x += world.x - after.x
     this.viewport.centerMm.y += world.y - after.y
     this.refreshHover()
-    this.invalidate()
+    this.requestRender()
   }
 
   private get snapMode(): SnapMode2D {
@@ -1290,7 +1323,7 @@ export class SceneweaveCanvas2DEditor {
   private refreshScatter(g: StrokeGesture): void {
     const scatter = this.toolConfig.scatter
     if (scatter) g.placements = generateScatterPointsMm(g.points, { ...scatter, seed: g.seed,
-      minClearanceMm: Math.max(1, scatter.spacingMm * 0.75), existingPointsMm: this.floorPropPositions })
+      minClearanceMm: Math.max(1, scatter.spacingMm * 0.75), existingPointsMm: this.floorPropPositions ??= this.floorProps.map(p => p.positionMm) })
   }
 
   private commitStroke(g: StrokeGesture): void {
@@ -2169,7 +2202,7 @@ export class SceneweaveCanvas2DEditor {
         this.viewport = viewportFromPinch(pinch.viewport, pinch.frame, frame, this.minimumZoom, MAX_ZOOM)
         pinch.frame = frame
         pinch.viewport = this.viewport
-        this.invalidate()
+        this.requestRender()
       }
       return
     }
@@ -2199,7 +2232,8 @@ export class SceneweaveCanvas2DEditor {
     if (gesture?.kind === 'marquee') this.marqueePreview(gesture, point)
     if (gesture?.kind === 'sculpt') gesture.stroke.advance(screenToWorldMm(point, this.viewport))
     this.refreshHover()
-    this.invalidate()
+    if (gesture?.kind === 'pan') this.requestRender()
+    else this.invalidate()
   }
 
   private onPointerUp = (event: PointerEvent): void => {

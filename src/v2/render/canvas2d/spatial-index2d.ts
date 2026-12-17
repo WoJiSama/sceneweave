@@ -36,22 +36,29 @@ function cellsFor(bounds: BoundsMm, paddingMm = 0) {
 /** Snapshot arrays share an index across frames. Queries return items in original paint order. */
 export function spatialQuery<T>(boundsFor: (item: T, variant: number) => BoundsMm | undefined) {
   type Entry = { order: number; bounds: BoundsMm; item: T }
-  type Index = { length: number; variant: number; entries: Entry[]; cells: Map<string, Entry[]>; spanning: Entry[] }
+  type Grid = { cells: Map<string, Entry[]>; spanning: Entry[] }
+  type Index = { length: number; variant: number; entries: Entry[]; grid?: Grid }
   const indices = new WeakMap<readonly T[], Index>()
 
   function build(items: readonly T[], variant: number): Index {
-    const cells = new Map<string, Entry[]>()
-    const spanning: Entry[] = []
     const entries: Entry[] = []
     items.forEach((item, order) => {
       const bounds = boundsFor(item, variant)
-      if (!bounds) return
-      const entry = { order, bounds, item }
-      entries.push(entry)
-      const area = cellsFor(bounds)
+      if (bounds) entries.push({ order, bounds, item })
+    })
+    const index = { length: items.length, variant, entries }
+    indices.set(items, index)
+    return index
+  }
+
+  function partition(entries: Entry[]): Grid {
+    const cells = new Map<string, Entry[]>()
+    const spanning: Entry[] = []
+    for (const entry of entries) {
+      const area = cellsFor(entry.bounds)
       if (!(area.count <= MAX_CELLS_PER_ITEM)) {
         spanning.push(entry)
-        return
+        continue
       }
       for (let y = area.top; y <= area.bottom; y++) for (let x = area.left; x <= area.right; x++) {
         const key = `${x},${y}`
@@ -59,10 +66,8 @@ export function spatialQuery<T>(boundsFor: (item: T, variant: number) => BoundsM
         if (cell) cell.push(entry)
         else cells.set(key, [entry])
       }
-    })
-    const index = { length: items.length, variant, entries, cells, spanning }
-    indices.set(items, index)
-    return index
+    }
+    return { cells, spanning }
   }
 
   return (items: readonly T[], bounds: BoundsMm, paddingMm = 0, variant = 0): T[] => {
@@ -74,10 +79,15 @@ export function spatialQuery<T>(boundsFor: (item: T, variant: number) => BoundsM
     const index = cached?.length === items.length && cached.variant === variant ? cached : build(items, variant)
     const area = cellsFor(bounds, paddingMm)
     const intersects = (entry: Entry) => overlapBounds(entry.bounds, bounds, paddingMm)
-    if (!(area.count <= index.cells.size)) return index.entries.filter(intersects).map(entry => entry.item)
-    const matches = new Set(index.spanning.filter(intersects))
+    // Wide overviews usually touch nearly every cell. Keep those in paint
+    // order and only allocate the grid for a local query (zoom or picking).
+    const scan = () => index.entries.filter(intersects).map(entry => entry.item)
+    if (!(area.count <= index.entries.length / 2)) return scan()
+    const { cells, spanning } = index.grid ??= partition(index.entries)
+    if (area.count > cells.size) return scan()
+    const matches = new Set(spanning.filter(intersects))
     for (let y = area.top; y <= area.bottom; y++) for (let x = area.left; x <= area.right; x++) {
-      const cell = index.cells.get(`${x},${y}`)
+      const cell = cells.get(`${x},${y}`)
       if (cell) for (const entry of cell) if (intersects(entry)) matches.add(entry)
     }
     return Array.from(matches).sort((a, b) => a.order - b.order).map(entry => entry.item)

@@ -9,9 +9,10 @@ import {
 } from './index.js'
 import type { Canvas2DEditorOptions, CanvasOverlayDrawContextV2, Editor2DCallbacks, TerrainSculptConfig, TextureCache2D, Tool2D, Viewport2D } from './index.js'
 import { pointBounds, spatialQuery } from './spatial-index2d.js'
-import { daylightPainter } from './daylight.js'
+import { canopyShadeLayer, daylightPainter } from './daylight.js'
+import { spriteBatch } from './sprite-batch.js'
 import { EnvironmentMotion2D } from './environment-motion.js'
-import { renderWorldPositionPreview2D } from './renderer2d.js'
+import { drawCameraMotion2D, renderWorldPositionPreview2D } from './renderer2d.js'
 import { canvasFluidField, paintFluid } from './fluid-paint.js'
 
 const floorId = 'ground'
@@ -290,6 +291,349 @@ function recordingContext() {
   return { ctx: context as unknown as CanvasRenderingContext2D, strokes, fills, labels }
 }
 
+describe('Canvas2D town roofs and symbols', () => {
+  const packs = ['fantasy-medieval', 'modern-urban', 'cyberpunk-industrial', 'cthulhu-investigation', 'ocean-archipelago']
+  const categories = ['street-lamp', 'stone-well', 'handcart', 'notice-board', 'wooden-fence', 'hay-bale'] as const
+  const frame = { centerMm: { x: 2000, y: 2000 }, zoomPxPerM: 80, widthPx: 640, heightPx: 480 }
+  const roofTones = [
+    ['clay', '#9d533c'], ['ochre', '#a87444'], ['slate', '#596471'],
+    ['sage', '#6d7550'], ['teal', '#516863'], ['plum', '#74504c'],
+  ] as const
+
+  function townWorld(packId = packs[0]) {
+    const doc = world()
+    doc.packId = packId
+    doc.rooms = []
+    doc.walls = []
+    doc.props = []
+    return doc
+  }
+
+  function addRoof(doc: WorldDocumentV2, roofTone: NonNullable<WorldDocumentV2['rooms'][number]['frontage']>['roofTone'] = 'clay') {
+    doc.rooms = [{ ...world().rooms[0], purpose: 'district-exterior', frontage: {
+      storeys: 1, roofTone, wallStyle: 'tavern-masonry',
+      roof: { style: 'gable', material: 'terracotta', overhangMm: 200, pitchDeg: 35, ridgeAxis: 'auto' },
+    } }]
+  }
+
+  it.each(categories)('draws %s in every theme and art style without covering the full footprint', category => {
+    for (const packId of packs) for (const style of ['original', 'handDrawn', 'lineArt'] as const) {
+      const doc = townWorld(packId)
+      doc.environment.artStyle2D = style
+      doc.props = [prop(category, frame.centerMm, { category, rotationDeg: 0, glow: null })]
+      const { ctx, fills, strokes } = recordingContext()
+      const rectangles = vi.spyOn(ctx, 'roundRect')
+      expect(() => renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'), frame,
+        { transparentBackground: true, showGrid: true })).not.toThrow()
+      expect(fills.length).toBeGreaterThan(0)
+      expect(strokes.length).toBeGreaterThan(1)
+      expect(rectangles.mock.calls.every(([x, y, width, height]) =>
+        Number(x) >= -50 && Number(y) >= -50 && Number(width) < 100 && Number(height) < 100)).toBe(true)
+    }
+  })
+
+  it.each(roofTones)('matches the fantasy %s roof color and preserves monochrome line art', (tone, color) => {
+    const doc = townWorld()
+    addRoof(doc, tone)
+    for (const style of ['original', 'handDrawn', 'lineArt'] as const) {
+      doc.environment.artStyle2D = style
+      const { ctx, fills } = recordingContext()
+      renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'), frame, { transparentBackground: true, showGrid: false })
+      if (style === 'lineArt') expect(fills.some(fill => fill.color === color)).toBe(false)
+      else expect(fills[0]).toMatchObject({ color, alpha: 1 })
+    }
+  })
+
+  it('distinguishes all theme roofs and honors room overrides before the document theme', () => {
+    const colors = packs.map(packId => {
+      const doc = townWorld(packId)
+      addRoof(doc)
+      const paint = () => {
+        const { ctx, fills } = recordingContext()
+        renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'), frame, { transparentBackground: true, showGrid: false })
+        return fills[0].color
+      }
+      const inherited = paint()
+      doc.rooms[0].packId = 'fantasy-medieval'
+      expect(paint()).toBe('#9d533c')
+      doc.rooms[0].packId = 'unregistered-theme'
+      expect(paint()).toBe('#9d533c')
+      return inherited
+    })
+    expect(new Set(colors).size).toBe(packs.length)
+  })
+
+  it.each(categories)('distinguishes theme colors and geometry for %s and honors prop overrides', category => {
+    const signatures = packs.map(packId => {
+      const doc = townWorld(packId)
+      doc.props = [prop(category, frame.centerMm, { category, rotationDeg: 0, glow: null })]
+      const paint = () => {
+        const { ctx, fills, strokes } = recordingContext()
+        const ellipses = vi.spyOn(ctx, 'ellipse'), rectangles = vi.spyOn(ctx, 'roundRect')
+        renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'), frame, { transparentBackground: true, showGrid: false })
+        return JSON.stringify([fills, strokes, ellipses.mock.calls, rectangles.mock.calls])
+      }
+      const inherited = paint()
+      doc.props[0].packId = 'fantasy-medieval'
+      const fantasy = paint()
+      doc.packId = 'modern-urban'
+      expect(paint()).toBe(fantasy)
+      return inherited
+    })
+    expect(new Set(signatures).size).toBe(packs.length)
+  })
+
+  it.each(categories)('keeps cached %s symbols separate by effective theme', category => {
+    const { ctx } = recordingContext()
+    const ownerDocument = { createElement: () => {
+      const { ctx: brush } = recordingContext()
+      const canvas = { width: 0, height: 0, getContext: () => brush }
+      Object.assign(brush, { canvas, drawImage: vi.fn() })
+      return canvas
+    } }
+    const drawImage = vi.fn()
+    Object.assign(ctx, { canvas: { width: 640, height: 480, ownerDocument }, drawImage })
+    const motion = new EnvironmentMotion2D({} as Window)
+    const doc = townWorld()
+    doc.props = [prop(category, frame.centerMm, { category, glow: null,
+      sizeMm: { width: 120, depth: 120, height: 500 } })]
+    const paint = () => {
+      drawImage.mockClear()
+      renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'), frame,
+        { transparentBackground: true, showGrid: false }, undefined, motion, true)
+      expect(drawImage).toHaveBeenCalledOnce()
+      return drawImage.mock.calls[0][0]
+    }
+    const fantasy = paint()
+    doc.packId = 'modern-urban'
+    expect(paint()).not.toBe(fantasy)
+    doc.props[0].packId = 'fantasy-medieval'
+    expect(paint()).toBe(fantasy)
+    doc.packId = 'cyberpunk-industrial'
+    expect(paint()).toBe(fantasy)
+    delete doc.props[0].packId
+    expect(paint()).not.toBe(fantasy)
+  })
+
+  it('gives street lamps a default warm glow and preserves explicit glow overrides', () => {
+    const doc = townWorld()
+    doc.environment.timeOfDay = 'night'
+    doc.props = [prop('lamp', frame.centerMm, { category: 'street-lamp' })]
+    for (const glow of [undefined, null, { color: '#50eeff', radiusMm: 1400, intensity: 0.4 }]) {
+      doc.props[0].glow = glow
+      const { ctx } = recordingContext()
+      const addColorStop = vi.fn()
+      const gradient = vi.spyOn(ctx, 'createRadialGradient').mockImplementation(() => ({ addColorStop }) as CanvasGradient)
+      renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'), frame, { transparentBackground: true, showGrid: false })
+      if (glow === null) expect(gradient).not.toHaveBeenCalledWith(2000, 2000, 0, 2000, 2000, 3600)
+      else {
+        expect(gradient).toHaveBeenCalledWith(2000, 2000, 0, 2000, 2000, glow?.radiusMm ?? 3600)
+        expect(addColorStop).toHaveBeenCalledWith(0, glow?.color ?? '#ffba73')
+      }
+    }
+  })
+
+  it.each(packs)('keeps player masks opaque above town roofs, symbols and lamp light in %s', packId => {
+    const doc = townWorld(packId)
+    addRoof(doc)
+    doc.environment.timeOfDay = 'night'
+    doc.props = categories.map((category, index) => prop(category, { x: 900 + index * 230, y: 2200 }, { category }))
+    doc.props.push(prop('secret-board', { x: 3100, y: 2300 }, { category: 'notice-board', visibility: 'gm' }))
+    doc.privacyMasks = [{ id: 'cover', floorId, polygonMm: rectangle(2500, 1800, 3700, 3200), preservePublicRooms: false }]
+    const view = filterWorldForAudience(doc, 'player')
+    expect(view.props.some(item => item.id === 'secret-board')).toBe(false)
+    for (const tacticalContrast of [false, true]) {
+      const { ctx, fills } = recordingContext()
+      renderWorldView2D(ctx, view, frame, { transparentBackground: true, tacticalContrast })
+      expect(fills.at(-1)).toEqual({ color: '#14161a', alpha: 1, composite: 'source-over', rule: 'evenodd' })
+    }
+  })
+})
+
+it('places repeated canopy sprites relative to the original scaled and rotated map', () => {
+  const tile = {} as HTMLCanvasElement
+  const setTransform = vi.fn(), drawImage = vi.fn()
+  const paint = spriteBatch({ getTransform: () => ({ a: 2, b: 3, c: -4, d: 5, e: 6, f: -7 }),
+    setTransform, drawImage } as unknown as CanvasRenderingContext2D)
+  paint(tile, 2, 5, 3, 4, Math.PI / 2)
+  paint(tile, 0, 1, 4, 3, 0)
+  const first = setTransform.mock.calls[0]
+  ;[-12, 15, -8, -12, -10, 24].forEach((v, i) => expect(first[i]).toBeCloseTo(v))
+  expect(setTransform.mock.calls[1]).toEqual([8, 12, -12, 15, 2, -2])
+  expect(drawImage).toHaveBeenCalledTimes(2)
+  expect(drawImage).toHaveBeenCalledWith(tile, -0.56, -0.56, 1.12, 1.12)
+})
+
+it('projects small canopy shadows at pixel centres, combining overlaps and clipping the edge', () => {
+  const image = { data: new Uint8ClampedArray(9 * 7 * 4) }
+  const putImageData = vi.fn()
+  const matrix = { a: 2, b: 0, c: 0, d: 1, e: 1.5, f: -0.5 }
+  const ctx = { canvas: { width: 9, height: 7 }, createImageData: () => image, putImageData,
+    getTransform: () => matrix } as unknown as CanvasRenderingContext2D
+  const layer = canopyShadeLayer(ctx, 0.5)!
+  const tree = { x: 1, y: 3, angle: Math.PI / 2, width: 10, depth: 2 }
+  const alpha = (x: number, y: number) => image.data[(y * 9 + x) * 4 + 3]
+  layer.stamp(tree)
+  expect(alpha(3, 2)).toBe(Math.round(255 * 0.38 * 0.5))
+  expect(alpha(3, 6)).toBeGreaterThan(0)
+  expect(alpha(6, 2)).toBe(0)
+  layer.stamp(tree)
+  expect(Math.abs(alpha(3, 2) - 255 * (1 - (1 - 0.38 * 0.5) ** 2))).toBeLessThan(1)
+  layer.stamp({ ...tree, x: -1 })
+  expect(alpha(0, 2)).toBeGreaterThan(0)
+  expect(alpha(8, 1)).toBe(0)
+  layer.finish()
+  expect(putImageData).toHaveBeenCalledWith(image, 0, 0)
+  matrix.b = 1
+  expect(canopyShadeLayer(ctx, 0.5)).toBeUndefined()
+})
+
+it('reuses static stamps and lamps independently, invalidating on edits, zoom, resize and scope changes', () => {
+  const { ctx } = recordingContext()
+  const { ctx: buffer } = recordingContext()
+  const ownerDocument = { createElement: () => ({ width: 0, height: 0, getContext: () => buffer }) }
+  Object.assign(ctx, { canvas: { width: 400, height: 320, ownerDocument }, drawImage: vi.fn(), resetTransform: vi.fn() })
+  const motion = new EnvironmentMotion2D({} as Window)
+  const paint = vi.fn(), light = vi.fn()
+  const frame = (x: number, door = 'open') => {
+    motion.cancel()
+    motion.cache.props.draw(ctx, [[{ positionMm: { x, y: 1200 } }]], paint)
+    motion.cache.lights.draw(ctx, [[{ openings: [{ state: door }] }]], light)
+  }
+  frame(500)
+  frame(500)
+  expect(paint).toHaveBeenCalledOnce()
+  expect(light).toHaveBeenCalledOnce()
+  frame(600)
+  expect(paint).toHaveBeenCalledTimes(2)
+  expect(light).toHaveBeenCalledOnce()
+  frame(600, 'closed')
+  expect(paint).toHaveBeenCalledTimes(2)
+  expect(light).toHaveBeenCalledTimes(2)
+  ctx.scale(1.2, 1.2)
+  frame(600, 'closed')
+  ctx.canvas.width = 540
+  frame(600, 'closed')
+  motion.cancel(true)
+  frame(600, 'closed')
+  expect(paint).toHaveBeenCalledTimes(5)
+  expect(light).toHaveBeenCalledTimes(5)
+})
+
+it('reuses the wall drawing until a door, lighting or audience changes and never replays a GM marker for players', () => {
+  const { ctx } = recordingContext()
+  const labels: string[] = []
+  const clear = vi.fn(() => { labels.length = 0 })
+  const ownerDocument = { createElement: () => {
+    const { ctx: target } = recordingContext()
+    const canvas = { width: 0, height: 0, getContext: () => target }
+    Object.assign(target, { canvas, clearRect: clear, fillText: (label: string) => labels.push(label) })
+    return canvas
+  } }
+  Object.assign(ctx, { canvas: { width: 600, height: 400, ownerDocument }, drawImage: vi.fn(), resetTransform: vi.fn() })
+  const motion = new EnvironmentMotion2D({} as Window)
+  const frame = { widthPx: 600, heightPx: 400, zoomPxPerM: 55, centerMm: { x: 3400, y: 2200 } }
+  const doc = world()
+  doc.props = []
+  doc.environment.artStyle2D = 'lineArt'
+  const repeated = Array.from({ length: 64 }, (_, i) => ({ ...doc.walls[0], id: 'wall-' + i, openings: [] }))
+  doc.walls.push(...repeated)
+  const draw = (audience: 'gm' | 'player') => renderWorldView2D(ctx, filterWorldForAudience(doc, audience), frame, {}, undefined, motion)
+  draw('gm')
+  expect(labels).toContain('S')
+  draw('gm')
+  expect(clear).toHaveBeenCalledOnce()
+  doc.walls[0] = { ...doc.walls[0], openings: [{ ...doc.walls[0].openings[0], state: 'open' }, doc.walls[0].openings[1]] }
+  draw('gm')
+  doc.environment.timeOfDay = 'night'
+  draw('gm')
+  expect(clear).toHaveBeenCalledTimes(3)
+  draw('player')
+  expect(clear).toHaveBeenCalledTimes(4)
+  expect(labels).not.toContain('S')
+})
+
+it('moves the full canopy and shadow bitmaps with the plan but discards them on a scope change', () => {
+  const { ctx } = recordingContext()
+  const draw = vi.fn()
+  const ownerDocument = { createElement: () => {
+    const { ctx: target } = recordingContext()
+    return Object.assign(target, { canvas: { width: 0, height: 0, getContext: () => target } }).canvas
+  } }
+  Object.assign(ctx, { canvas: { width: 400, height: 320, ownerDocument }, drawImage: draw, resetTransform: vi.fn() })
+  const motion = new EnvironmentMotion2D({} as Window)
+  const bounds = { x: -200, y: 400, width: 3000, height: 2000 }
+  const symbols = vi.fn(), shade = vi.fn()
+  const frame = (x: number, sun = 1) => {
+    ctx.setTransform(0.1, 0, 0, 0.1, x, 10)
+    motion.cache.props.draw(ctx, ['map'], symbols, bounds)
+    motion.cache.shadows.draw(ctx, ['map', sun], shade, bounds)
+  }
+  frame(60)
+  frame(90)
+  expect(symbols).toHaveBeenCalledOnce()
+  expect(shade).toHaveBeenCalledOnce()
+  expect(draw.mock.calls.map(([, x, y]) => [x, y])).toEqual([[39, 49], [39, 49], [69, 49], [69, 49]])
+  frame(90, 2)
+  expect(symbols).toHaveBeenCalledOnce()
+  expect(shade).toHaveBeenCalledTimes(2)
+  motion.cancel(true)
+  frame(90, 2)
+  expect(symbols).toHaveBeenCalledTimes(2)
+  expect(shade).toHaveBeenCalledTimes(3)
+})
+
+it.each([60, 120, 144])('keeps the plan animation at 60 fps on a %i Hz screen and pauses cleanly', hz => {
+  const { ctx } = recordingContext()
+  const ownerDocument = { createElement: () => {
+    const canvas = { width: 0, height: 0, getContext: () => ({ canvas, drawImage: vi.fn() }) }
+    return canvas
+  } }
+  Object.assign(ctx, { canvas: { width: 400, height: 320, ownerDocument }, drawImage: vi.fn(), resetTransform: vi.fn() })
+  let frame: FrameRequestCallback | undefined
+  const host = { document: { hidden: false },
+    requestAnimationFrame: (callback: FrameRequestCallback) => { frame = callback; return 1 },
+    cancelAnimationFrame: () => { frame = undefined },
+  }
+  const motion = new EnvironmentMotion2D(host as unknown as Window)
+  const draw = vi.fn()
+  motion.daylight(ctx, { x: 0, y: 0, width: 4000, height: 3200 }, false, { moving: true, draw })
+  motion.finish(ctx)
+  for (let i = 1; i <= hz; i++) frame!(i * 1000 / hz)
+  expect(draw).toHaveBeenCalledTimes(61)
+  frame!(5000)
+  expect(draw).toHaveBeenCalledTimes(62)
+  expect(draw.mock.lastCall![0]).toBeCloseTo(1.1)
+  motion.cancel()
+  expect(frame).toBeUndefined()
+})
+
+it('reuses the board during a short camera gesture and redraws newly exposed areas', () => {
+  const { ctx } = recordingContext()
+  const { ctx: buffer } = recordingContext()
+  const draw = vi.fn(), clear = vi.fn()
+  const canvas = { width: 0, height: 0, getContext: () => buffer }
+  const ownerDocument = { createElement: () => canvas }
+  Object.assign(ctx, { canvas: { width: 400, height: 320, ownerDocument }, drawImage: draw })
+  Object.assign(buffer, { canvas, clearRect: clear })
+  const view = filterWorldForAudience(world(), 'gm')
+  view.environment.artStyle2D = 'lineArt'
+  const motion = new EnvironmentMotion2D({} as Window)
+  const textures = createTextureCache2D()
+  const frame = { widthPx: 400, heightPx: 320, zoomPxPerM: 115, centerMm: { x: 2400, y: 1600 } }
+  const board = drawCameraMotion2D(ctx, view, frame, {}, textures, motion)
+  expect(clear).toHaveBeenCalledTimes(1)
+  const pan = { ...frame, centerMm: { x: 2600, y: 1800 } }
+  expect(drawCameraMotion2D(ctx, view, pan, {}, textures, motion, board)).toBe(board)
+  expect(drawCameraMotion2D(ctx, view, { ...pan, zoomPxPerM: 120 }, {}, textures, motion, board)).toBe(board)
+  expect(clear).toHaveBeenCalledTimes(1)
+  expect(draw).toHaveBeenCalledTimes(3)
+  expect(draw.mock.calls[0][1] - draw.mock.calls[1][1]).toBeCloseTo(23)
+  const far = { ...pan, centerMm: { x: 5800, y: 2600 } }
+  expect(drawCameraMotion2D(ctx, view, far, {}, textures, motion, board)).not.toBe(board)
+  expect(clear).toHaveBeenCalledTimes(2)
+})
+
 function testEditor(options: Canvas2DEditorOptions, devicePixelRatio?: number, size = { width: 900, height: 650 }) {
   const { ctx, fills, strokes, labels } = recordingContext()
   const host = devicePixelRatio === undefined ? null : Object.assign(new EventTarget(), { devicePixelRatio })
@@ -393,6 +737,17 @@ describe('Canvas2D overview zoom', () => {
     expect(editor.getViewport().zoomPxPerM).toBeCloseTo(16)
     editor.zoomBy(0.001)
     expect(editor.getViewport().zoomPxPerM).toBe(8)
+    editor.dispose()
+  })
+
+  it('ignores a repeated resize but repaints on a pixel ratio change', () => {
+    const { editor, resize, host, ctx } = testEditor({}, 1)
+    const draw = vi.spyOn(ctx, 'setTransform')
+    resize(900, 650)
+    expect(draw).not.toHaveBeenCalled()
+    host!.devicePixelRatio = 2
+    resize(900, 650)
+    expect(draw).toHaveBeenCalledWith(2, 0, 0, 2, 0, 0)
     editor.dispose()
   })
 
@@ -596,6 +951,8 @@ describe('Canvas2D viewport partitioning', () => {
     objects[381] = { position: { x: 0, y: 0 }, radius: 100000 }
     objects[3901] = { position: { x: -5990, y: -7800 }, radius: 30 }
     const queryBounds = { x: -6000, y: -8000, width: 650, height: 300 }
+    expect(query(objects, { x: -200000, y: -200000, width: 46000000, height: 800000 })).toEqual(objects)
+    expect(boundsFor).toHaveBeenCalledTimes(objects.length)
     expect(query(objects, queryBounds)).toEqual([objects[47], objects[381], objects[3901]])
     expect(boundsFor).toHaveBeenCalledTimes(objects.length)
     expect(query(objects, { x: -5400, y: -7950, width: 1, height: 1 })).toEqual([objects[47], objects[381]])

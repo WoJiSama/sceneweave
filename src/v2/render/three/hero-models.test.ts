@@ -4,6 +4,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PropV2, WorldViewV2 } from '@sceneweave/core'
+import { weatheringStrength } from '@sceneweave/core'
 import type { ThreeThemePack } from './architecture.js'
 import { buildPropNode, clearBuiltinHeroModelCache, preloadBuiltinHeroModels, resolveBuiltinHeroModelUrl } from './prop-adapter.js'
 import type { HeroModelManifest } from './prop-adapter.js'
@@ -195,23 +196,32 @@ describe('lazy built-in model loading', () => {
     expect(fetch).not.toHaveBeenCalled()
   })
 
-  it('keeps a seeded recipe and its animation when the pack rules out a cached model', async () => {
+  it('keeps seeded and unseeded recipes and their animations when the effective pack rejects cached models', async () => {
     const loaded = await parseModel(await modelBytes('crate.glb'))
     stubBrowser(vi.fn().mockResolvedValue(Response.json(manifest)))
     const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockResolvedValue(loaded)
     const animate = vi.fn()
-    const pack = {
+    const blocked = {
       ...fixturePack(() => ({ object: new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial()), animators: [animate] })),
+      id: 'blocked-pack',
       canUseCachedModel: () => false,
     }
+    const pack = { ...fixturePack(), canUseCachedModel: () => true }
+    const packs = new Map([[blocked.id, blocked]])
     const assets = view()
     const tracker = newTracker()
-    const seeded = buildPropNode({ ...testProp, modelSeed: 0 }, assets, pack, tracker, 'balanced')
-    const legacy = buildPropNode(testProp, assets, pack, tracker, 'balanced')
-    await vi.waitFor(() => expect(legacy.getObjectByName('hero-crate')).toBeDefined())
+    const build = (modelSeed?: number) => buildPropNode({ ...testProp, packId: blocked.id, modelSeed },
+      assets, pack, tracker, 'balanced', undefined, undefined, undefined, undefined, packs)
+    const cold = [build(0), build()]
+    const allowed = buildPropNode(testProp, assets, pack, tracker, 'balanced')
+    await vi.waitFor(() => expect(allowed.getObjectByName('hero-crate')).toBeDefined())
+    const warm = [build(0), build()]
+    await new Promise<void>(resolve => setImmediate(resolve))
     expect(load).toHaveBeenCalledOnce()
-    expect(seeded.getObjectByName('hero-crate')).toBeUndefined()
-    expect(seeded.userData.animators).toEqual([animate])
+    for (const node of [...cold, ...warm]) {
+      expect(node.getObjectByName('hero-crate')).toBeUndefined()
+      expect(node.userData.animators).toEqual([animate])
+    }
   })
 
   it('shares a single load, preserves mounted lights and gives each view independent resource ownership', async () => {
@@ -326,6 +336,163 @@ describe('lazy built-in model loading', () => {
     expect(recipe).toHaveBeenCalledTimes(3)
   })
 
+  it('preloads each effective pack and category and selects its GLB for cold and ready instances', async () => {
+    const main = { ...fixturePack(), id: 'main-pack', canUseCachedModel: () => true }
+    const foreign = { ...fixturePack(), id: 'foreign-pack', canUseCachedModel: () => true }
+    const packs = new Map([[foreign.id, foreign]])
+    const mixedManifest = {
+      ...manifest,
+      models: [main, foreign].map(pack => ({
+        ...manifest.models.find(model => model.category === 'crate')!,
+        id: `${pack.id}-crate`, file: `${pack.id}.glb`, packIds: [pack.id],
+      })),
+    }
+    const [mainModel, foreignModel] = await Promise.all([
+      parseModel(await modelBytes('crate.glb')), parseModel(await modelBytes('barrel.glb')),
+    ])
+    stubBrowser(vi.fn().mockResolvedValue(Response.json(mixedManifest)))
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(async url =>
+      url === assetBase + 'foreign-pack.glb' ? foreignModel : mainModel)
+    const sceneView = view(main.id)
+    const foreignProp = { ...testProp, id: 'foreign', packId: foreign.id, modelSeed: 0 }
+    sceneView.props = [testProp, foreignProp, { ...foreignProp, id: 'duplicate' }]
+    const tracker = newTracker()
+    const build = (prop: PropV2) => buildPropNode(prop, sceneView, main, tracker, 'balanced',
+      undefined, undefined, undefined, undefined, packs)
+    const cold = build(foreignProp)
+    await preloadBuiltinHeroModels(sceneView, main, packs)
+    await vi.waitFor(() => expect(cold.getObjectByName('hero-barrel')).toBeDefined())
+    expect(build(testProp).getObjectByName('hero-crate')).toBeDefined()
+    expect(build(foreignProp).getObjectByName('hero-barrel')).toBeDefined()
+    expect(load.mock.calls.map(([url]) => url).sort()).toEqual([
+      assetBase + 'foreign-pack.glb', assetBase + 'main-pack.glb',
+    ])
+  })
+
+  it('preloads an eligible foreign pack even when the primary pack rejects cached models', async () => {
+    const loaded = await parseModel(await modelBytes('crate.glb'))
+    const foreign = { ...fixturePack(), id: 'eligible-pack', canUseCachedModel: () => true }
+    const source = manifest.models.find(model => model.category === 'crate')!
+    stubBrowser(vi.fn().mockResolvedValue(Response.json({
+      ...manifest, models: [{ ...source, packIds: [foreign.id] }],
+    })))
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockResolvedValue(loaded)
+    const sceneView = view('primary-pack')
+    sceneView.props = [testProp, { ...testProp, id: 'foreign', packId: foreign.id }]
+    await preloadBuiltinHeroModels(sceneView, { ...fixturePack(), canUseCachedModel: () => false },
+      new Map([[foreign.id, foreign]]))
+    expect(load).toHaveBeenCalledExactlyOnceWith(assetBase + 'crate.glb')
+  })
+
+  it('passes weathering to the effective recipe and isolates seeded and fallback templates by pack and level', () => {
+    vi.stubGlobal('document', undefined)
+    const recipe = vi.fn<ThreeThemePack['buildProp']>((_three, _prop, context) => {
+      const object = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial())
+      object.name = context.weatheringLevel!
+      return { object }
+    })
+    const main: ThreeThemePack = { ...fixturePack(recipe), id: 'main-pack', canUseCachedModel: () => false, canShareSeededModel: () => true }
+    const foreignRecipe = vi.fn<ThreeThemePack['buildProp']>(recipe.getMockImplementation()!)
+    const foreign: ThreeThemePack = { ...main, id: 'foreign-pack', buildProp: foreignRecipe }
+    const packs = new Map([[foreign.id, foreign]])
+    const tracker = newTracker()
+    const scope = {}
+    const sceneView = view(main.id)
+    const build = (packId: string, level: 'clean' | 'ruined') => {
+      sceneView.environment.weathering = level
+      return buildPropNode({ ...testProp, packId, modelSeed: 19 }, sceneView, main, tracker, 'balanced',
+        undefined, undefined, undefined, scope, packs)
+    }
+    const clean = build(main.id, 'clean'), aged = build(main.id, 'ruined'), other = build(foreign.id, 'clean')
+    const repeat = build(main.id, 'clean')
+    expect(clean.getObjectByName('clean')).toBeDefined()
+    expect(aged.getObjectByName('ruined')).toBeDefined()
+    expect(other.getObjectByName('clean')).toBeDefined()
+    expect(firstMesh(clean).geometry).toBe(firstMesh(repeat).geometry)
+    expect(firstMesh(clean).geometry).not.toBe(firstMesh(aged).geometry)
+    expect(firstMesh(clean).geometry).not.toBe(firstMesh(other).geometry)
+    expect(recipe).toHaveBeenCalledTimes(2)
+    expect(foreignRecipe).toHaveBeenCalledOnce()
+    expect(recipe.mock.calls.map(([, , context]) => context)).toEqual([
+      expect.objectContaining({ weatheringLevel: 'clean', weathering: weatheringStrength('clean'), resourceScope: scope }),
+      expect.objectContaining({ weatheringLevel: 'ruined', weathering: weatheringStrength('ruined'), resourceScope: scope }),
+    ])
+    main.buildProp = () => null
+    foreign.buildProp = () => null
+    main.canShareSeededModel = () => false
+    foreign.canShareSeededModel = () => false
+    const fallbackClean = build(main.id, 'clean').getObjectByName('box-volume') as THREE.Mesh
+    const fallbackAged = build(main.id, 'ruined').getObjectByName('box-volume') as THREE.Mesh
+    const fallbackOther = build(foreign.id, 'clean').getObjectByName('box-volume') as THREE.Mesh
+    expect(fallbackClean).toBeDefined()
+    expect(fallbackAged.material).not.toBe(fallbackClean.material)
+    expect(fallbackOther.material).not.toBe(fallbackClean.material)
+    expect((build(main.id, 'clean').getObjectByName('box-volume') as THREE.Mesh).material).toBe(fallbackClean.material)
+  })
+
+  it('isolates hero materials by pack and weathering while preserving clean and protected surfaces', async () => {
+    const loaded = await parseModel(await modelBytes('crate.glb'))
+    const source = firstMesh(loaded.scene).material as THREE.MeshStandardMaterial
+    source.color.setRGB(0.8, 0.6, 0.4)
+    source.roughness = 0.5
+    const protectedMaterials = [
+      new THREE.MeshStandardMaterial({ color: '#8090a0', metalness: 1, roughness: 0.2 }),
+      new THREE.MeshStandardMaterial({ color: '#8090a0', emissive: '#ff8800', emissiveIntensity: 2 }),
+      new THREE.MeshStandardMaterial({ color: '#8090a0', transparent: true, opacity: 0.4 }),
+      new THREE.MeshPhysicalMaterial({ color: '#8090a0', transmission: 1 }),
+    ]
+    const protectedSnapshots = protectedMaterials.map(material => material.toJSON())
+    const protectedMesh = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), protectedMaterials)
+    protectedMesh.name = 'protected-surfaces'
+    loaded.scene.add(protectedMesh)
+    const before = source.toJSON()
+    stubBrowser(vi.fn().mockResolvedValue(Response.json({
+      ...manifest, models: manifest.models.map(model => ({ ...model, packIds: undefined })),
+    })))
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockResolvedValue(loaded)
+    const main = { ...fixturePack(), id: 'main-pack', canUseCachedModel: () => true }
+    const foreign = { ...main, id: 'foreign-pack' }
+    const packs = new Map([[foreign.id, foreign]])
+    const tracker = newTracker()
+    const sceneView = view(main.id)
+    const build = (packId: string, level: NonNullable<WorldViewV2['environment']['weathering']>, resources = tracker) => {
+      sceneView.environment.weathering = level
+      return buildPropNode({ ...testProp, packId, modelSeed: 19 }, sceneView, main, resources, 'balanced',
+        undefined, undefined, undefined, undefined, packs)
+    }
+    // The universal crate is deliberately shared by both packs in the global GLB cache.
+    const cold = build(main.id, 'ruined')
+    await vi.waitFor(() => expect(cold.getObjectByName('hero-crate')).toBeDefined())
+    const heroMesh = (node: THREE.Object3D) => firstMesh(node.getObjectByName('hero-crate')!)
+    const material = (node: THREE.Object3D) => heroMesh(node).material as THREE.MeshStandardMaterial
+    const states = (['clean', 'lived-in', 'weathered', 'ruined'] as const).map(level => build(main.id, level))
+    const [clean, livedIn, weathered, ruined] = states.map(material)
+    expect(clean.color.equals(source.color)).toBe(true)
+    expect(clean.roughness).toBe(source.roughness)
+    expect(new Set([clean, livedIn, weathered, ruined]).size).toBe(4)
+    expect(clean.color.r).toBeGreaterThan(livedIn.color.r)
+    expect(livedIn.color.r).toBeGreaterThan(weathered.color.r)
+    expect(weathered.color.r).toBeGreaterThan(ruined.color.r)
+    expect(clean.roughness).toBeLessThan(livedIn.roughness)
+    expect(livedIn.roughness).toBeLessThan(weathered.roughness)
+    expect(weathered.roughness).toBeLessThan(ruined.roughness)
+    expect(material(cold)).toBe(ruined)
+    expect(material(build(main.id, 'clean'))).toBe(clean)
+    expect(material(build(foreign.id, 'ruined'))).not.toBe(ruined)
+    expect(material(build(main.id, 'clean', newTracker())).color.equals(source.color)).toBe(true)
+    expect(states.every(node => heroMesh(node).geometry === heroMesh(cold).geometry)).toBe(true)
+    for (const node of [cold, ...states]) {
+      const copies = (node.getObjectByName('protected-surfaces') as THREE.Mesh).material as THREE.Material[]
+      copies.forEach((copy, i) => {
+        expect(copy).not.toBe(protectedMaterials[i])
+        expect({ ...copy.toJSON(), uuid: protectedSnapshots[i].uuid }).toEqual(protectedSnapshots[i])
+      })
+    }
+    expect(source.toJSON()).toEqual(before)
+    expect(protectedMaterials.map(material => material.toJSON())).toEqual(protectedSnapshots)
+    expect(load).toHaveBeenCalledOnce()
+  })
+
   it('shares a textured built-in batch across seeded color variations and an unseeded original', async () => {
     const loaded = await parseModel(await modelBytes('crate.glb'))
     const source = firstMesh(loaded.scene).material as THREE.MeshStandardMaterial
@@ -343,6 +510,7 @@ describe('lazy built-in model loading', () => {
     }
     const tracker = newTracker()
     const sceneView = view()
+    sceneView.environment.weathering = 'clean'
     const cold = buildPropNode({ ...testProp, modelSeed: 0 }, sceneView, pack, tracker, 'balanced')
     expect(cold.getObjectByName('hero-crate')).toBeUndefined()
     await vi.waitFor(() => expect(cold.getObjectByName('hero-crate')).toBeDefined())
@@ -419,6 +587,7 @@ describe('lazy built-in model loading', () => {
     stubBrowser(vi.fn().mockResolvedValue(Response.json(manifest)))
     vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockResolvedValue(loaded)
     const sceneView = view()
+    sceneView.environment.weathering = 'clean'
     const seeded = { ...testProp, modelSeed: 19 }
     sceneView.props = [seeded]
     const pack = {

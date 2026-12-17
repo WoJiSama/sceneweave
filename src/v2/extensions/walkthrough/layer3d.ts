@@ -10,6 +10,8 @@ import { previewFor } from './preview.js'
 
 export { previewFor, resetExplored } from './preview.js'
 
+interface FloorLighting { attach(root: THREE.Object3D): void }
+
 export interface Walkthrough3DContext {
   readonly three: typeof THREE
   readonly scene: THREE.Scene
@@ -18,6 +20,7 @@ export interface Walkthrough3DContext {
   readonly renderer: Pick<THREE.WebGLRenderer, 'domElement'>
   readonly view: WorldViewV2 | null
   readonly state: WalkthroughState | undefined
+  readonly getLighting?: () => FloorLighting | undefined
   readonly stampGrass?: (xM: number, yM: number, zM: number, radiusM?: number, fromX?: number, fromZ?: number) => void
 }
 
@@ -121,11 +124,15 @@ function listenToInput(canvas: HTMLCanvasElement, look: (dx: number, dy: number)
   }
 }
 
-function createAvatar(t: typeof THREE) {
+function createAvatar(t: typeof THREE, lighting?: FloorLighting) {
   const group = new t.Group()
   group.name = 'walkthrough-avatar'
-  const ball = new t.SphereGeometry(1, 12, 8), box = new t.BoxGeometry(1, 1, 1), cloak = new t.ConeGeometry(1, 1, 9)
-  const cloth = new t.MeshStandardMaterial({ color: 0x347e79, roughness: 0.85, flatShading: true })
+  const ball = new t.SphereGeometry(1, 12, 8), box = new t.BoxGeometry(1, 1, 1)
+  // Bake the cloth facets into the normals. All parts then use the same
+  // ordinary lit shader as the floor's props, even on the first 3P frame.
+  const hood = ball.toNonIndexed(), cloak = new t.ConeGeometry(1, 1, 9).toNonIndexed()
+  hood.computeVertexNormals(); cloak.computeVertexNormals()
+  const cloth = new t.MeshStandardMaterial({ color: 0x347e79, roughness: 0.85 })
   const leather = new t.MeshStandardMaterial({ color: 0x543827, roughness: 0.92 })
   const brass = new t.MeshStandardMaterial({ color: 0xd6ac5a, metalness: 0.38, roughness: 0.48 })
   const skin = new t.MeshStandardMaterial({ color: 0xd6a67e, roughness: 0.88 })
@@ -136,18 +143,19 @@ function createAvatar(t: typeof THREE) {
   }
   for (const sign of [-1, 1]) {
     part(box, leather, sign * 0.115, 0.24, -0.035, 0.16, 0.48, 0.23)
-    part(ball, cloth, sign * 0.22, 0.88, 0, 0.08, 0.25, 0.09)
+    part(hood, cloth, sign * 0.22, 0.88, 0, 0.08, 0.25, 0.09)
   }
   part(cloak, cloth, 0, 0.81, 0, 0.32, 0.89, 0.27)
   part(box, leather, 0, 0.81, 0, 0.43, 0.075, 0.35)
   part(box, brass, 0, 0.81, -0.185, 0.075, 0.065, 0.025)
-  part(ball, cloth, 0, 1.44, 0.025, 0.225, 0.26, 0.215)
+  part(hood, cloth, 0, 1.44, 0.025, 0.225, 0.26, 0.215)
   part(ball, skin, 0, 1.42, -0.103, 0.159, 0.167, 0.134)
   part(box, leather, 0, 0.99, 0.175, 0.30, 0.38, 0.17)
   part(box, brass, 0, 1.02, 0.266, 0.055, 0.085, 0.018)
-  return { group, dispose() {
+  lighting?.attach(group)
+  return { group, lighting, dispose() {
     group.removeFromParent(); group.clear()
-    for (const resource of [ball, box, cloak, cloth, leather, brass, skin]) resource.dispose()
+    for (const resource of [ball, hood, box, cloak, cloth, leather, brass, skin]) resource.dispose()
   } }
 }
 
@@ -334,6 +342,8 @@ export function mount3d(ctx: Walkthrough3DContext) {
   function configure(reset: boolean) {
     if (!view || disposed) return
     settings = { ...base, ...previewFor(view).local }
+    const lighting = ctx.getLighting?.()
+    if (avatar && avatar.lighting !== lighting) { avatar.dispose(); avatar = undefined }
     if (reset) { explored = undefined; lastSight = undefined }
     if (!world && (settings.cameraMode !== 'free' || settings.fowEnabled)) {
       world = collisionWorld(view)
@@ -348,7 +358,7 @@ export function mount3d(ctx: Walkthrough3DContext) {
       enterWalk()
       const third = settings.cameraMode === 'third', fov = third ? 54 : 62
       if (camera.fov !== fov) { camera.fov = fov; camera.updateProjectionMatrix() }
-      if (third && !avatar) { avatar = createAvatar(t); scene.add(avatar.group) }
+      if (third && !avatar) { avatar = createAvatar(t, lighting); scene.add(avatar.group) }
       if (avatar) avatar.group.visible = third
       pose(0)
     }

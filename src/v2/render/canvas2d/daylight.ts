@@ -1,10 +1,45 @@
 import type { BoundsMm, PropV2, resolveVisuals, WorldViewV2 } from '@sceneweave/core'
 import { cloudDensity, cloudOffset, cloudSize, cloudSpanMm, isWindTree, mapLight } from '@sceneweave/terrain'
-import type { CrownMotion } from './environment-motion.js'
+import type { CrownMotion, PlanLayerCache2D } from './environment-motion.js'
+import { spriteBatch } from './sprite-batch.js'
 
 type Context = CanvasRenderingContext2D
 const skies = new WeakMap<Document, HTMLCanvasElement>()
 const shadeTiles = new WeakMap<Document, HTMLCanvasElement>()
+
+// A distant canopy can cover just a handful of pixels. Project the same
+// radial stops into a transparent layer once, avoiding two canvas commands
+// and a texture resample for every tree. Only an isolated layer may be filled
+// this way since putImageData ignores the current clip and transform.
+export function canopyShadeLayer(ctx: Context, opacity: number) {
+  const { a, b, c, d, e, f } = ctx.getTransform()
+  if (b || c || a <= 0 || d <= 0) return
+  const { width, height } = ctx.canvas
+  const image = ctx.createImageData(width, height)
+  const pixels = image.data
+  const stamp = (tree: { x: number; y: number; width: number; depth: number; angle: number }) => {
+    const cx = a * tree.x + e - 0.5, cy = d * tree.y + f - 0.5
+    const radius = Math.max(tree.width, tree.depth) * 0.55
+    const firstX = Math.max(0, Math.ceil(cx - radius * a)), lastX = Math.min(width - 1, Math.floor(cx + radius * a))
+    const firstY = Math.max(0, Math.ceil(cy - radius * d)), lastY = Math.min(height - 1, Math.floor(cy + radius * d))
+    const cos = Math.cos(tree.angle), sin = Math.sin(tree.angle)
+    const ux = cos / (a * tree.width), uy = sin / (d * tree.width)
+    const vx = -sin / (a * tree.depth), vy = cos / (d * tree.depth)
+    for (let y = firstY; y <= lastY; y++) for (let x = firstX; x <= lastX; x++) {
+      const u = ux * (x - cx) + uy * (y - cy), v = vx * (x - cx) + vy * (y - cy)
+      const distance = Math.sqrt(u * u + v * v)
+      if (distance >= 0.55) continue
+      const t = Math.max(0, (distance - 0.12) / 0.43)
+      const alpha = t <= 0.72 ? 0.38 - 0.11 * t / 0.72 : 0.27 * (1 - t) / 0.28
+      const i = (y * width + x) * 4
+      pixels[i] = 12
+      pixels[i + 1] = 26
+      pixels[i + 2] = 39
+      pixels[i + 3] += (255 - pixels[i + 3]) * opacity * alpha
+    }
+  }
+  return { stamp, finish: () => ctx.putImageData(image, 0, 0) }
+}
 
 function shade(ctx: Context) {
   const base = ctx.createRadialGradient(0, 0, 0.12, 0, 0, 0.55)
@@ -33,7 +68,7 @@ function cloudTile(doc: Document) {
   if (previous) return previous
   const tile = doc.createElement('canvas')
   tile.width = tile.height = cloudSize
-  const ctx = tile.getContext('2d')!
+  const ctx = tile.getContext('2d', { willReadFrequently: true })!
   const pixels = ctx.createImageData(cloudSize, cloudSize)
   const density = cloudDensity()
   for (let i = 0; i < density.length; i++) {
@@ -58,7 +93,9 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
   const cloud = settings.air.clouds && settings.light.sun && ctx.canvas?.ownerDocument
     ? cloudTile(ctx.canvas.ownerDocument) : undefined
   if (!cloud && !trees.length) return
-  const shadows = trees.map(prop => {
+  const overview = !crowns?.size && trees.length >= 256 && trees.every(p =>
+    Math.max(p.sizeMm.width, p.sizeMm.depth) * (p.scale ?? 1) <= pixel * 18)
+  function shadow(prop: PropV2) {
     const { x, y } = prop.positionMm
     const scale = prop.scale ?? 1
     const height = prop.sizeMm.height * scale
@@ -70,7 +107,8 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
     return { x: x + travel * sun.shadowX, y: y + travel * sun.shadowY, width, depth, trunk, base: prop.positionMm,
       angle: prop.rotationDeg * Math.PI / 180, phase: (prop.modelSeed ?? 0) + x * 0.0013 + y * 0.0007,
       offset: crowns?.get(prop) }
-  })
+  }
+  const shadows = overview ? [] : trees.map(shadow)
   // Moving clouds must not rebuild a whole forest of radial gradients every frame.
   const live = shadows.filter(s => s.offset)
   const still = shadows.filter(s => !s.offset)
@@ -144,5 +182,27 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
       ctx.restore()
     }
   }
-  return { moving, draw, drawStill: () => project(still, 0) }
+  return { moving, draw, drawStill: (cache?: PlanLayerCache2D['shadows']) => {
+    if (!overview) return project(still, 0)
+    if (!cache || !ctx.canvas.ownerDocument) return project(trees.map(shadow), 0)
+    cache.draw(ctx, [view.audience, trees, sun, density], target => {
+      const opacity = Math.min(1, sun.opacity * density)
+      const layer = target !== ctx && trees.length >= 2048 && pixel * Math.max(target.getTransform().a, target.getTransform().d) <= 2
+        ? canopyShadeLayer(target, opacity) : undefined
+      if (layer) {
+        for (const tree of trees) layer.stamp(shadow(tree))
+        layer.finish()
+        return
+      }
+      const tile = shadeTile(ctx.canvas.ownerDocument)
+      target.save()
+      target.globalAlpha = opacity
+      const paint = spriteBatch(target)
+      for (const prop of trees) {
+        const s = shadow(prop)
+        paint(tile, s.x, s.y, s.width, s.depth, s.angle)
+      }
+      target.restore()
+    }, view.boundsMm)
+  } }
 }

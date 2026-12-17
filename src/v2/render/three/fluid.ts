@@ -59,7 +59,7 @@ export function createFluidRendering(
   const openings: ReturnType<typeof sampleFluidOpening>[] = []
   let hasRefraction = false
 
-  function mount(parent: THREE.Group, groundHeight: (x: number, z: number) => number, grid?: FluidGroundGrid, shoreHeight = groundHeight) {
+  function* mount(parent: THREE.Group, groundHeight: (x: number, z: number) => number, grid?: FluidGroundGrid, shoreHeight = groundHeight) {
     if (!state || !field) return
     const budgetFactor = Math.max(0.09, Math.min(1, 6 / bodies.length))
     for (const { area, polygons } of bodies) {
@@ -70,12 +70,16 @@ export function createFluidRendering(
       group.userData.terrainId = profile.area.id
       const { geometry, samples } = meshes.mesh(profile, polygons, quality, budgetFactor)
       if (!geometry.indices.length) continue
+      yield
       const height = fluidHeightSampler(profile, shoreHeight)
       const palette = fluidPalette(profile.settings.liquid, pack)
       const bedY = addFluidBed(group, profile, geometry, samples, height, pack, tracker)
+      yield
       addFluidCliffs(group, profile, geometry, height, groundHeight, pack, tracker, grid, shoreHeight)
       if (profile.boundaries.some(boundary => boundary.kind === 'open')) openings.push(sampleFluidOpening(profile, height))
-      const attachment = addFluidDecorations(group, profile, height, groundHeight, pack, quality, budgetFactor)
+      yield
+      const attachment = yield* addFluidDecorations(group, profile, height, groundHeight, pack, quality, budgetFactor)
+      yield
       if (attachment.group.children.length) decorations.push(attachment.group)
       const positions: number[] = [], uvs: number[] = [], colors: number[] = []
       const control: number[] = [], flow: number[] = [], decorationFlow: number[] = []
@@ -115,6 +119,7 @@ export function createFluidRendering(
       mesh.userData.fluidAreaId = profile.area.id
       mesh.castShadow = false
       mesh.renderOrder = 1
+      yield
       const refractive = setUpFluidSurface(mesh, profile, palette, quality, tracker, state)
       mesh.userData.refractive = refractive
       if (refractive && attachment.group.children.length) fineDetails.push(attachment.setDetail)

@@ -24,6 +24,26 @@ function setup() {
 }
 
 describe('per-view CPU fluid samples', () => {
+  it('keeps dry props out of the flow key and refreshes wakes as they enter or leave water', () => {
+    const { render, doc, left } = setup()
+    left.fluid = { liquid: 'water', mode: 'still', bank: 'soil', surfaceElevationMm: 0 }
+    const rock = { id: 'stone', category: 'boulder', name: 'Stone', floorId: 'ground', layer: 'object', visibility: 'public',
+      positionMm: { x: 2400, y: 2100 }, sizeMm: { width: 800, depth: 800, height: 700 }, elevationMm: 100, rotationDeg: 0 } as const
+    const at = (elevationMm: number) => {
+      doc.props = [{ ...rock, elevationMm }]
+      return render()[0].samples
+    }
+    const dry = at(100)
+    expect(at(500)).toBe(dry)
+    const wet = at(-100)
+    expect(wet).not.toBe(dry)
+    expect(wet.some(s => s.obstacle01 === 1)).toBe(true)
+    expect(at(-200)).toBe(wet)
+    expect(at(-700)).toEqual(dry)
+    expect(at(-100)).toEqual(wet)
+    expect(at(100)).toEqual(dry)
+  })
+
   it('resamples only the affected pond as a rock moves through water, including its wake range', () => {
     const { render, doc, left } = setup()
     const [a, b] = render()

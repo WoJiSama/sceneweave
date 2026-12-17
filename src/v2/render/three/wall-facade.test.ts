@@ -4,6 +4,7 @@ import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
 import { describe, expect, it, vi } from 'vitest'
 import { buildArchitecture } from './architecture.js'
 import { ResourceTracker } from './resource-tracker.js'
+import { addWallFacadeDetails, prepareWallFacades, type WallFacade } from './wall-facade.js'
 import { WallRenderBatches } from './wall-render-batches.js'
 
 function rectangle(x: number, z: number): PointMm[] {
@@ -118,7 +119,7 @@ describe('street building facade geometry', () => {
           expect(x).toBeGreaterThan(0.36)
           expect(x).toBeLessThan(length - 0.36)
           expect(position.getY(i)).toBeLessThan(0.35)
-          for (const opening of wall.openings) {
+          for (const opening of wall.openings.filter(opening => opening.sillMm < 280)) {
             expect(Math.abs(x - opening.centerOffsetMm / 1000)).toBeGreaterThan(opening.widthMm / 2000 + 0.07)
           }
         }
@@ -145,5 +146,60 @@ describe('street building facade geometry', () => {
       tracker.disposeAll()
       pack.disposeTextures()
     }
+  })
+
+  it('keeps high-window base stains on the projecting plinth and keeps seeded patterns stable when moved or rotated', () => {
+    const { doc, first } = streetFixture('tavern-masonry')
+    const wall = doc.walls.find(item => item.buildingId === first && item.openings.length === 2)!
+    const material = new THREE.MeshStandardMaterial()
+    const facade: WallFacade = { seed: 44, weathering: 1, baseWeathering: { patchesPerMeter: 3, stain: material, moss: material } }
+    const openings = [{ left: 2, right: 4, sill: 0.9, head: 2 }]
+    const make = (source = wall, options: { seed?: number; multiplier?: number; facade?: WallFacade } = {}) => {
+      const group = new THREE.Group()
+      addWallFacadeDetails(group, { wall: source, length: 6, height: 3, thickness: 0.2, outward: 1,
+        openings, corners: [], plinth: { height: 0.185, protrusion: 0.063 },
+        seed: options.seed ?? 123, weatheringMultiplier: options.multiplier }, options.facade ?? facade)
+      return group
+    }
+    try {
+      const original = make()
+      const translated = make({ ...wall, startMm: { x: 50_000, y: 25_000 }, endMm: { x: 50_000, y: 31_000 } })
+      const stains = facadeMeshes(original, 'stain')
+      expect(stains).toHaveLength(1)
+      expect(stains[0].geometry.getAttribute('position').array).toEqual(facadeMeshes(translated, 'stain')[0].geometry.getAttribute('position').array)
+      expect(stains[0].geometry.getAttribute('position').array).not.toEqual(facadeMeshes(make(wall, { seed: 124 }), 'stain')[0].geometry.getAttribute('position').array)
+      const position = stains[0].geometry.getAttribute('position')
+      expect(Array.from({ length: position.count }, (_, i) => position.getX(i)).some(x => x > 2 && x < 4)).toBe(true)
+      for (let i = 0; i < position.count; i++) {
+        const y = position.getY(i), z = position.getZ(i)
+        expect(y).toBeLessThanOrEqual(0.280001)
+        expect(z).toBeCloseTo(0.1 + (y <= 0.185001 && z > 0.15 ? 0.063 : 0) + 0.0022, 5)
+      }
+      const runoff = original.getObjectByName('wall-facade-runoff') as THREE.Mesh | undefined
+      if (runoff) {
+        const points = runoff.geometry.getAttribute('position')
+        for (let i = 0; i < points.count; i++) {
+          expect(points.getY(i)).toBeLessThan(0.9 - 0.08)
+          expect(points.getZ(i)).toBeCloseTo(0.1022, 5)
+        }
+      }
+      expect(facadeMeshes(make(wall, { facade: { ...facade, weathering: 0 } }), 'stain')).toHaveLength(0)
+      expect(facadeMeshes(make(wall, { multiplier: 0 }), 'stain')).toHaveLength(0)
+    } finally { material.dispose() }
+  })
+
+  it('resolves facade finishes from each wall style in a mixed building', () => {
+    const { doc, first } = streetFixture('plaster-timber')
+    const building = doc.buildings.find(item => item.id === first)!
+    const source = doc.walls.find(item => item.buildingId === first)!
+    const walls = [source, { ...source, id: `${source.id}-stone`, style: 'tavern-masonry' as const }]
+    const tracker = new ResourceTracker()
+    const pack = createFantasyMedievalPack()
+    try {
+      const facades = prepareWallFacades([building], pack, tracker, walls)
+      expect(facades.get(walls[0].id)?.corner?.kind).toBe(pack.getFacadeStyle!('plaster-timber')!.corner!.kind)
+      expect(facades.get(walls[1].id)?.corner?.kind).toBe(pack.getFacadeStyle!('tavern-masonry')!.corner!.kind)
+      expect(facades.get(walls[0].id)?.corner?.kind).not.toBe(facades.get(walls[1].id)?.corner?.kind)
+    } finally { tracker.disposeAll(); pack.disposeTextures() }
   })
 })

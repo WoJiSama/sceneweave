@@ -137,18 +137,167 @@ function railsFor(bridge: PathV2, side: -1 | 1, centers: number[]): PropV2[] {
     sizeMm: { width: 1596, height: 1050, depth: 220 }, positionMm: { x, y: bridge.centerlineMm[0].y + side * 1065 } }))
 }
 
+describe('pack bridge styling', () => {
+  const bridge = path('styled-bridge', points([[2500, 6000], [9500, 6000]]), { kind: 'bridge', widthMm: 1650, railing: true })
+
+  it('resolves explicit bridge packs and builds lower abutments with an untextured warm stone color', () => {
+    const tracker = new ResourceTracker()
+    try {
+      const darkStone = tracker.trackTexture(new THREE.DataTexture(new Uint8Array([24, 22, 20, 255]), 1, 1))
+      const bump = tracker.trackTexture(new THREE.Texture())
+      const mainStyle = vi.fn(() => ({ stoneAbutments: false }))
+      const targetStyle = vi.fn(() => ({ stoneAbutments: true, abutmentColor: '#a69e90', plankToneSpread: 0, railingStyle: 'heavy-timber' as const }))
+      const targetSurface = vi.fn((_three: typeof THREE, kind: string) => kind === 'stone-floor'
+        ? { ...surface, color: '#25231f', map: darkStone, bumpMap: bump }
+        : { ...surface, color: '#b69771' })
+      const mainPack = { ...pack, getBridgeStyle: mainStyle }
+      const targetPack = { ...pack, id: 'target-fixture', getSurfaceMaterial: targetSurface, getBridgeStyle: targetStyle }
+      const explicit = { ...bridge, id: 'target-bridge', packId: targetPack.id,
+        centerlineMm: points([[2500, 3000], [9500, 3000]]) }
+      const resolvePack = vi.fn((packId?: string) => packId === targetPack.id ? targetPack : mainPack)
+      const { group } = buildTerrain(fixtureView([bridge, explicit]), mainPack, tracker, 'pure-3d', true,
+        undefined, 'balanced', undefined, undefined, resolvePack)
+      expect(resolvePack).toHaveBeenCalledWith(targetPack.id)
+      expect(mainStyle).toHaveBeenCalledTimes(1)
+      expect(targetStyle).toHaveBeenCalledTimes(1)
+      expect(targetSurface).toHaveBeenCalledWith(THREE, 'stone-floor')
+      const mainBridge = group.children.find(node => node.userData.pathId === bridge.id)!
+      const targetBridge = group.children.find(node => node.userData.pathId === explicit.id)!
+      expect(meshesNamed(mainBridge, 'bridge-stone-abutment', 'bridge-rail-post-cap')).toHaveLength(0)
+      const abutments = meshesNamed(targetBridge, 'bridge-stone-abutment')
+      expect(abutments).toHaveLength(4)
+      expect(meshesNamed(targetBridge, 'bridge-rail-post-cap').length).toBeGreaterThan(4)
+      const length = 7, approachLength = 0.9, bottom = -0.88
+      const rampTop = 0.016 + Math.sin(Math.PI * approachLength / length) * (length * 0.072)
+      for (const abutment of abutments) {
+        const height = (abutment.geometry as THREE.BoxGeometry).parameters.height
+        expect(height).toBeCloseTo(rampTop + 0.06 - bottom, 8)
+        expect(abutment.position.y - height / 2).toBeCloseTo(bottom, 8)
+        const material = abutment.material as THREE.MeshStandardMaterial
+        expect(material.color.getHexString()).toBe('a69e90')
+        expect(material.map).toBeNull()
+        expect(material.bumpMap).toBe(bump)
+        expect(material.roughness).toBe(0.94)
+      }
+      for (const plank of meshesNamed(targetBridge, 'bridge-deck-plank')) {
+        expect((plank.material as THREE.MeshStandardMaterial).color.getHexString()).toBe('b69771')
+      }
+    } finally { tracker.disposeAll() }
+  })
+
+  it.each([undefined, 0, 0.48])('uses deterministic plank tones with spread %s', plankToneSpread => {
+    const tracker = new ResourceTracker()
+    try {
+      const styledPack = { ...pack, getBridgeStyle: () => ({ plankToneSpread }) }
+      const { group } = buildTerrain(fixtureView([bridge]), styledPack, tracker)
+      const planks = meshesNamed(group, 'bridge-deck-plank')
+      const base = new THREE.Color(surface.color)
+      const tones = plankToneSpread === undefined ? [1, 0.89, 0.79]
+        : Array.from({ length: 4 }, (_, i) => THREE.MathUtils.lerp(1 - plankToneSpread * 0.5, 1 + plankToneSpread * 0.25, i / 3))
+      for (const [i, plank] of planks.entries()) {
+        const index = plankToneSpread === undefined ? i % 3 : Math.floor(((i * 2654435761) >>> 0) / 4294967296 * 4)
+        expect((plank.material as THREE.MeshStandardMaterial).color.toArray()).toEqual(base.clone().multiplyScalar(tones[index]).toArray())
+      }
+      expect(new Set(planks.map(plank => plank.material)).size).toBe(tones.length)
+      expect(meshesNamed(group, 'bridge-stone-abutment', 'bridge-rail-post-cap', 'bridge-rail-midrail')).toHaveLength(0)
+    } finally { tracker.disposeAll() }
+  })
+
+  it.each(['heavy-timber', 'standard', 'metal'] as const)('builds the requested %s railing without changing the deck', railingStyle => {
+    const tracker = new ResourceTracker()
+    try {
+      const view = slope(fixtureView([bridge]))
+      const original = buildTerrain(view, pack, tracker).group
+      const styledPack = { ...pack, getBridgeStyle: () => ({ railingStyle }) }
+      const { group } = buildTerrain(view, styledPack, tracker)
+      const posts = meshesNamed(group, 'path-rail-post')
+      const handrails = meshesNamed(group, 'path-handrail')
+      expect(posts.length).toBeGreaterThan(4)
+      const heavy = railingStyle === 'heavy-timber'
+      for (const post of posts) {
+        expect((post.geometry as THREE.BoxGeometry).parameters.width).toBeCloseTo(0.07 * (heavy ? 1.65 : 1), 8)
+      }
+      expect(meshesNamed(group, 'bridge-rail-post-cap')).toHaveLength(heavy ? posts.length : 0)
+      expect(meshesNamed(group, 'bridge-rail-midrail')).toHaveLength(heavy ? handrails.length : 0)
+      for (const name of ['bridge-deck-plank', 'bridge-end-ramp']) {
+        expect(meshesNamed(group, name).map(mesh => mesh.position.toArray())).toEqual(meshesNamed(original, name).map(mesh => mesh.position.toArray()))
+      }
+      const unrailed = buildTerrain({ ...view, paths: [{ ...bridge, railing: false }] }, styledPack, tracker)
+      expect(meshesNamed(unrailed.group, 'path-rail-post', 'path-handrail', 'bridge-rail-post-cap', 'bridge-rail-midrail')).toHaveLength(0)
+    } finally { tracker.disposeAll() }
+  })
+
+  it.each([650, 1650, 4200].flatMap(widthMm => [false, true].flatMap(curved => [false, true].map(heightfield => ({ widthMm, curved, heightfield })))))(
+    'grounds four stone abutments and keeps the approach unchanged (%j)', ({ widthMm, curved, heightfield }) => {
+      const bridge = path('stone-bridge', points(curved ? [[3000, 6000], [6000, 6000], [9000, 7000]] : [[3000, 6000], [9000, 6000]]),
+        { kind: 'bridge', widthMm, railing: true })
+      const entrance = path('entrance', points([[1500, 6000], [3000, 6000]]))
+      const end = bridge.centerlineMm.at(-1)!
+      const exit = path('exit', [end, { x: 10_500, y: end.y + (curved ? 500 : 0) }])
+      const tracker = new ResourceTracker()
+      try {
+        const blank = fixtureView([entrance, bridge, exit])
+        const view = heightfield ? slope(blank) : blank
+        const original = buildTerrain(view, pack, tracker).group
+        const styledPack = { ...pack, getBridgeStyle: () => ({ stoneAbutments: true, abutmentColor: '#656258' }) }
+        const { group } = buildTerrain(view, styledPack, tracker)
+        group.updateMatrixWorld(true)
+        const abutments = meshesNamed(group, 'bridge-stone-abutment')
+        expect(abutments).toHaveLength(4)
+        expect(meshesNamed(group, 'bridge-stone-cap')).toHaveLength(4)
+        expect(meshesNamed(group, 'bridge-stone-block').length).toBeGreaterThan(8)
+        for (const abutment of abutments) {
+          const groundY = heightfield ? heightAt(meshesNamed(group, 'terrain-ground'), abutment.position.x, abutment.position.z)! : 0
+          expect(Number.isFinite(groundY)).toBe(true)
+          const bounds = new THREE.Box3().setFromObject(abutment)
+          expect(bounds.min.y).toBeLessThanOrEqual(Math.min(groundY, -0.8) - 0.079)
+          expect(bounds.max.y).toBeGreaterThan(groundY)
+          expect([...bounds.min.toArray(), ...bounds.max.toArray()].every(Number.isFinite)).toBe(true)
+          const material = abutment.material as THREE.MeshStandardMaterial
+          expect(material.roughness).toBe(0.94)
+          expect(material.color.getHexString()).toBe('656258')
+        }
+        for (const name of ['road-ribbon', 'bridge-end-ramp', 'bridge-deck-plank']) {
+          const before = meshesNamed(original, name), after = meshesNamed(group, name)
+          expect(after.map(mesh => mesh.geometry.getAttribute('position').array)).toEqual(before.map(mesh => mesh.geometry.getAttribute('position').array))
+          expect(after.map(mesh => mesh.position.toArray())).toEqual(before.map(mesh => mesh.position.toArray()))
+        }
+        expect(meshesNamed(original, 'bridge-stone-abutment')).toHaveLength(0)
+      } finally { tracker.disposeAll() }
+    },
+  )
+
+  it('extends the abutments beneath low terrain and uses the pack stone material by default', () => {
+    const blank = fixtureView([bridge])
+    const field = createEmptyHeightfield(blank.boundsMm)
+    field.rleMm = encodeHeightfieldRle(Array.from({ length: field.cols * field.rows }, (_, i) => -1600 - 20 * (i % field.cols)))
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain({ ...blank, floor: { ...blank.floor, heightfield: field } },
+        { ...pack, getBridgeStyle: () => ({ stoneAbutments: true }) }, tracker)
+      group.updateMatrixWorld(true)
+      for (const abutment of meshesNamed(group, 'bridge-stone-abutment')) {
+        const groundY = heightAt(meshesNamed(group, 'terrain-ground'), abutment.position.x, abutment.position.z)!
+        expect(groundY).toBeLessThan(-0.8)
+        expect(new THREE.Box3().setFromObject(abutment).min.y).toBeLessThanOrEqual(groundY - 0.079)
+        expect((abutment.material as THREE.MeshStandardMaterial).color.getHexString()).toBe(surface.color.slice(1))
+      }
+    } finally { tracker.disposeAll() }
+  })
+})
+
 describe('bridge rail compatibility', () => {
   const bridge = path('bridge', points([[2000, 6000], [9500, 6000]]), { kind: 'bridge', widthMm: 1650, railing: true })
   const centers = [3120, 4720, 6320, 7920]
 
-  it('preserves authored independent rails and removes automatic rail overlap only for the matched span', () => {
+  it.each(['standard', 'heavy-timber'] as const)('preserves authored independent rails and removes automatic %s rail overlap only for the matched span', railingStyle => {
     const row = railsFor(bridge, 1, centers)
     const isolated = railsFor(bridge, -1, [6320])[0]
     const raised = { ...railsFor(bridge, -1, [4720])[0], elevationMm: 130 }
     const tracker = new ResourceTracker()
     try {
       const view = slope(fixtureView([bridge], [...row, isolated, raised]))
-      const { group, bridgeRailPoses } = buildTerrain(view, pack, tracker)
+      const { group, bridgeRailPoses } = buildTerrain(view, { ...pack, getBridgeStyle: () => ({ railingStyle }) }, tracker)
       group.updateMatrixWorld(true)
       expect([...bridgeRailPoses.keys()]).toEqual(row.map(prop => prop.id))
       expect(row[0].positionMm.y).toBe(7065)

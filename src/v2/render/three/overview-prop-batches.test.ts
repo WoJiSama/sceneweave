@@ -3,10 +3,12 @@ import type { PropV2 } from '@sceneweave/core'
 import { describe, expect, it, vi } from 'vitest'
 import type { ThreeThemePack } from './architecture.js'
 import { OverviewPropBatches } from './overview-prop-batches.js'
+import { makePackResolver } from './pack-context.js'
+import type { PackResolver } from './pack-context.js'
 import type { PropNode3D } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 
-function fixture(count = 3) {
+function fixture(count = 3, resolvePack?: PackResolver, omitModels = false) {
   const scene = new THREE.Scene()
   const root = new THREE.Group()
   root.position.set(960_000, 2, -960_000)
@@ -50,7 +52,7 @@ function fixture(count = 3) {
   })
   const models: Models = { key: definition => definition.category, build }
   const excluded = new Set<THREE.Object3D>()
-  const overview = new OverviewPropBatches(root, definitions, props, models, excluded)
+  const overview = new OverviewPropBatches(root, definitions, props, omitModels ? undefined : models, excluded, resolvePack)
   scene.add(overview.group)
   const camera = new THREE.PerspectiveCamera(50, 1.6, 0.1, 3000)
   const cameraAt = (distance: number) => {
@@ -61,6 +63,52 @@ function fixture(count = 3) {
 }
 
 describe('overview prop batches', () => {
+  it.each([false, true])('isolates matching overview keys by effective pack with omitted primary models %s', omitModels => {
+    type Models = NonNullable<ThreeThemePack['overviewModels']>
+    const makeModels = (color: string): Models => ({
+      key: () => 'shared-key',
+      build: vi.fn<Models['build']>((_three, key) => {
+        expect(key).toBe('shared-key')
+        const geometry = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0)
+        geometry.setAttribute('color', new THREE.Float32BufferAttribute(
+          new Float32Array(geometry.getAttribute('position').count * 3).fill(1), 3))
+        return new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color, vertexColors: true }))
+      }),
+    })
+    const mainModels = makeModels('#337744'), foreignModels = makeModels('#775533')
+    const main = { id: 'main-pack', overviewModels: mainModels } as ThreeThemePack
+    const foreign = { id: 'foreign-pack', overviewModels: foreignModels } as ThreeThemePack
+    const resolvePack = makePackResolver(main, new Map([[foreign.id, foreign]]))
+    const { root, terrain, definitions, nodes, overview, build, camera, cameraAt, tracker } = fixture(3, resolvePack, omitModels)
+    definitions[1].packId = foreign.id
+    definitions[2].packId = 'missing-pack'
+    const original = root.children
+    try {
+      cameraAt(1500)
+      expect(overview.renderIfDistant(camera, 1600, () => {
+        expect(root.children).toEqual([terrain])
+        const batches = overview.group.children as THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>[]
+        expect(batches.map(batch => batch.count)).toEqual([2, 1])
+        expect(batches.map(batch => batch.material.color.getHexString())).toEqual(['337744', '775533'])
+        expect(batches[0].geometry).not.toBe(batches[1].geometry)
+        const pose = new THREE.Matrix4()
+        batches[1].getMatrixAt(0, pose)
+        const location = new THREE.Vector3().setFromMatrixPosition(pose).applyMatrix4(batches[1].matrixWorld)
+        expect(location.distanceTo(nodes[1].getWorldPosition(new THREE.Vector3()))).toBeLessThan(0.000001)
+      })).toBe(true)
+      expect(root.children).toBe(original)
+      expect(mainModels.build).toHaveBeenCalledExactlyOnceWith(THREE, 'shared-key')
+      expect(foreignModels.build).toHaveBeenCalledExactlyOnceWith(THREE, 'shared-key')
+      expect(build).not.toHaveBeenCalled()
+      expect(overview.renderIfDistant(camera, 1600, vi.fn())).toBe(true)
+      expect(mainModels.build).toHaveBeenCalledTimes(1)
+      expect(foreignModels.build).toHaveBeenCalledTimes(1)
+    } finally {
+      overview.dispose()
+      tracker.disposeAll()
+    }
+  })
+
   it('builds a compact draw list on demand with fitted transforms and projected hysteresis', () => {
     const { root, terrain, definitions, nodes, build, overview, camera, cameraAt, tracker } = fixture()
     const original = root.children

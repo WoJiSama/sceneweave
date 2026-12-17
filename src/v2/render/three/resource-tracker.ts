@@ -3,6 +3,16 @@ import type { Object3D } from 'three'
 
 type Drawable = Object3D & { geometry?: BufferGeometry; material?: Material | Material[] }
 
+function eachTexture(material: Material, visit: (texture: Texture) => void) {
+  for (const value of Object.values(material)) if (value instanceof Texture) visit(value)
+  if (material instanceof ShaderMaterial) {
+    for (const { value } of Object.values(material.uniforms)) {
+      if (value instanceof Texture) visit(value)
+      else if (Array.isArray(value)) for (const entry of value) if (entry instanceof Texture) visit(entry)
+    }
+  }
+}
+
 export class ResourceTracker {
   private readonly geometries = new Set<BufferGeometry>()
   private readonly materials = new Set<Material>()
@@ -11,21 +21,35 @@ export class ResourceTracker {
   private readonly instances = new Set<InstancedMesh>()
   private readonly skeletons = new Set<SkinnedMesh['skeleton']>()
   private disposed = false
+  private cleanup?: Generator<void>
 
   trackObject<T extends Object3D>(object: T, packTextures = false): T {
+    // Thousands of wall parts can reference the same few finishes. Read a
+    // material's texture slots only once per traversal, including on re-track.
+    const seen = new Set<Material>()
+    const track = (material: Material) => {
+      if (seen.has(material)) return
+      seen.add(material)
+      this.trackMaterial(material, packTextures)
+    }
     object.traverse(node => {
       const drawable = node as Drawable
       if (drawable.geometry) this.trackGeometry(drawable.geometry)
       if (drawable.material) {
-        const materials = Array.isArray(drawable.material) ? drawable.material : [drawable.material]
-        for (const material of materials) this.trackMaterial(material, packTextures)
+        if (Array.isArray(drawable.material)) drawable.material.forEach(track)
+        else track(drawable.material)
       }
-      if (node.customDepthMaterial) this.trackMaterial(node.customDepthMaterial, packTextures)
-      if (node.customDistanceMaterial) this.trackMaterial(node.customDistanceMaterial, packTextures)
-      if (node instanceof InstancedMesh) this.instances.add(node)
+      if (node.customDepthMaterial) track(node.customDepthMaterial)
+      if (node.customDistanceMaterial) track(node.customDistanceMaterial)
+      if (node instanceof InstancedMesh) this.trackInstance(node)
       if (node instanceof SkinnedMesh && node.skeleton) this.skeletons.add(node.skeleton)
     })
     return object
+  }
+
+  /** A render proxy borrows its material and geometry from its source. */
+  trackInstance(mesh: InstancedMesh): void {
+    this.instances.add(mesh)
   }
 
   trackGeometry<T extends BufferGeometry>(geometry: T): T {
@@ -33,20 +57,16 @@ export class ResourceTracker {
     return geometry
   }
 
+  transferGeometry(geometry: BufferGeometry, next: ResourceTracker): void {
+    if (this.geometries.delete(geometry)) next.trackGeometry(geometry)
+  }
+
   trackMaterial<T extends Material>(material: T, packTextures = false): T {
     this.materials.add(material)
-    const trackValue = (value: unknown) => {
-      if (!(value instanceof Texture)) return
+    eachTexture(material, value => {
       if (packTextures) this.trackSharedTexture(value)
       else if (!this.sharedTextures.has(value)) this.textures.add(value)
-    }
-    for (const value of Object.values(material)) trackValue(value)
-    if (material instanceof ShaderMaterial) {
-      for (const { value } of Object.values(material.uniforms)) {
-        if (Array.isArray(value)) value.forEach(trackValue)
-        else trackValue(value)
-      }
-    }
+    })
     return material
   }
 
@@ -82,6 +102,8 @@ export class ResourceTracker {
     if (!detached.length || this.disposed) return
     const geometries = new Set<BufferGeometry>()
     const materials = new Set<Material>()
+    const instances = new Set<InstancedMesh>()
+    const skeletons = new Set<SkinnedMesh['skeleton']>()
     const collect = (node: Drawable, detached: boolean) => {
       const update = <T>(set: Set<T>, value: T) => { if (detached) set.add(value); else set.delete(value) }
       if (node.geometry) update(geometries, node.geometry)
@@ -90,26 +112,58 @@ export class ResourceTracker {
       }
       if (node.customDepthMaterial) update(materials, node.customDepthMaterial)
       if (node.customDistanceMaterial) update(materials, node.customDistanceMaterial)
+      if (node instanceof InstancedMesh) update(instances, node)
+      if (node instanceof SkinnedMesh && node.skeleton) update(skeletons, node.skeleton)
     }
     for (const object of detached) object.traverse(node => collect(node, true))
     root.traverse(node => collect(node, false))
+    for (const instance of instances) if (this.instances.delete(instance)) instance.dispose()
+    for (const skeleton of skeletons) if (this.skeletons.delete(skeleton)) skeleton.dispose()
     for (const geometry of geometries) this.disposeGeometry(geometry)
-    for (const material of materials) this.disposeMaterial(material)
+    const textures = new Set<Texture>()
+    for (const material of materials) {
+      if (this.materials.has(material)) eachTexture(material, t => { if (this.textures.has(t)) textures.add(t) })
+      this.disposeMaterial(material)
+    }
+    // Two distinct materials may reference the same imported map. Release GPU
+    // allocations only after the last user goes away. Cached models can still
+    // reuse the decoded image on undo, so do not close its bitmap here.
+    if (textures.size) for (const material of this.materials) {
+      eachTexture(material, t => textures.delete(t))
+      if (!textures.size) break
+    }
+    for (const texture of textures) this.disposeTexture(texture)
   }
 
   disposeAll(): void {
-    if (this.disposed) return
+    const cleanup = this.beginDisposal()
+    while (!cleanup.next().done) { /* synchronous export or engine shutdown */ }
+  }
+
+  /** Reject late model completions immediately, even when releasing the
+   * GPU allocations over several frames. Reentrant callers share one job. */
+  beginDisposal(): Generator<void> {
     this.disposed = true
-    for (const instance of this.instances) instance.dispose()
-    for (const skeleton of this.skeletons) skeleton.dispose()
-    for (const geometry of this.geometries) geometry.dispose()
-    for (const material of this.materials) material.dispose()
+    return this.cleanup ??= this.release()
+  }
+
+  private *release(): Generator<void> {
+    let count = 0
+    // Three scans remaining geometry bindings when it releases an instance.
+    // Remove owned geometry first and yield more often for that scan.
+    for (const group of [this.geometries, this.instances, this.skeletons, this.materials]) {
+      for (const value of group) {
+        value.dispose()
+        if (++count % (group === this.instances ? 8 : 64) === 0) yield
+      }
+    }
     const sharedImages = new Set([...this.sharedTextures].map(texture => texture.image))
     const bitmaps = new Set<ImageBitmap>()
     for (const texture of this.textures) {
       const image: unknown = texture.image
       if (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap && !sharedImages.has(image)) bitmaps.add(image)
       texture.dispose()
+      if (++count % 64 === 0) yield
     }
     for (const bitmap of bitmaps) bitmap.close()
     this.instances.clear()

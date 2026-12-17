@@ -3,10 +3,15 @@ import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type {
-  BuildingV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RoofMaterialKind, RoofMode, RoomV2, ThemePack3D, TownRoofTone, WallV2, WorldViewV2,
+  BuildingV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RoofMaterialKind, RoofMode, RoomV2, ThemePack3D,
+  TownFrontageStyle3D, TownMaterialsContext, TownRoofTone, WallV2, WorldViewV2,
 } from '@sceneweave/core'
+import { resolveWeathering, weatheringStrength } from '@sceneweave/core'
 import { createRoofShelter, createTerrainProvider, hasNonZeroHeightfield, type RoofDeck, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
 import type { SurfaceTextureMode } from './engine.js'
+import { finishBuild, type BuildSteps } from './build-steps.js'
+import { type PackResolver } from './pack-context.js'
+import { updateSurfaceNormals } from './surface-normals.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import {
   addTownGables, addTownStoreys, addTownTerrace, planTownRooms, townOutline,
@@ -159,7 +164,8 @@ export function meshGeometry(positions: number[], uvs: number[], indices: number
   }
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
   geometry.setIndex(drawable ?? indices)
-  geometry.computeVertexNormals()
+  if (position.count > 4096) updateSurfaceNormals(geometry)
+  else geometry.computeVertexNormals()
   return geometry
 }
 
@@ -216,8 +222,9 @@ export function embeddedAssetUrl(asset: EmbeddedAssetV2 | undefined): string | u
   if (!url.startsWith(prefix)) return undefined
   const payload = url.slice(prefix.length)
   const remainder = payload.length % 4
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(payload) || /\s/.test(payload)) return undefined
-  if (remainder === 1 || (remainder !== 0 && payload.endsWith('='))) return undefined
+  const padding = payload.endsWith('==') ? 2 : payload.endsWith('=') ? 1 : 0
+  if (payload.length <= padding || remainder === 1 || (remainder !== 0 && padding)) return undefined
+  if (/[^A-Za-z0-9+/]/.test(payload.slice(0, payload.length - padding))) return undefined
   return url
 }
 
@@ -344,12 +351,37 @@ export function addBeam(
 }
 
 type WallPalette = {
+  shapes: ReturnType<typeof wallShapes>
   exterior: THREE.MeshStandardMaterial
   interior: THREE.MeshStandardMaterial
+  panel: THREE.MeshStandardMaterial
   cap: THREE.MeshStandardMaterial
   trim: THREE.MeshStandardMaterial
   iron: THREE.MeshStandardMaterial
   repeat: [Tiling, Tiling, Tiling]
+}
+
+// One geometry pool per wall finish and architecture build. Door pivots,
+// wall cuts, picking IDs and visibility still belong to individual meshes.
+function wallShapes() {
+  const boxes = new Map<string, THREE.BoxGeometry>()
+  const rings = new Map<number, THREE.TorusGeometry>()
+  return {
+    solids: new Map<string, THREE.BufferGeometry>(),
+    trimBox(parent: THREE.Object3D, name: string, size: [number, number, number], position: [number, number, number], material: THREE.Material) {
+      const key = size.join('/')
+      let geometry = boxes.get(key)
+      if (!geometry) boxes.set(key, geometry = new THREE.BoxGeometry(...size))
+      const mesh = addMesh(parent, name, geometry, material)
+      mesh.position.set(...position)
+      return mesh
+    },
+    handle(trim: number) {
+      let geometry = rings.get(trim)
+      if (!geometry) rings.set(trim, geometry = new THREE.TorusGeometry(trim * 0.52, trim * 0.12, 6, 14))
+      return geometry
+    },
+  }
 }
 
 type RoofPalette = {
@@ -357,11 +389,16 @@ type RoofPalette = {
   flue(): THREE.MeshStandardMaterial
 }
 
-function buildWallPalette(pack: ThreeThemePack, style: WallV2['style'], tracker: ResourceTracker): WallPalette {
+function buildWallPalette(pack: ThreeThemePack, style: WallV2['style'], tracker: ResourceTracker, separatePanels: boolean): WallPalette {
   const { exterior, interior, cap, trimColor } = pack.getWallMaterials(THREE, style)
+  const inside = surfaceMaterial(interior, tracker)
   return {
+    shapes: wallShapes(),
     exterior: surfaceMaterial(exterior, tracker),
-    interior: surfaceMaterial(interior, tracker),
+    interior: inside,
+    // Only reserve a second material when a layer may customise wall faces.
+    // Otherwise doors and gables can share the existing interior draw.
+    panel: separatePanels ? surfaceMaterial(interior, tracker) : inside,
     cap: surfaceMaterial(cap, tracker),
     trim: tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: trimColor, roughness: 0.78 })),
     iron: tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: '#34302a', metalness: 0.72, roughness: 0.44 })),
@@ -389,13 +426,16 @@ function buildRoofPalette(pack: ThreeThemePack, tracker: ResourceTracker): RoofP
   }
 }
 
-function townPalettes(pack: ThreeThemePack, tracker: ResourceTracker) {
+function townPalettes(
+  pack: ThreeThemePack, tracker: ResourceTracker, weatheringLevel: TownMaterialsContext['weatheringLevel'],
+  frontageStyle?: TownFrontageStyle3D,
+) {
   const palettes = new Map<string, TownPalette>()
   const materials = new Map<string, THREE.MeshStandardMaterial>()
   const getMaterial = (triple: MaterialTriple<THREE.Texture>) => {
     const key = JSON.stringify([
       triple.map?.id, triple.bumpMap?.id, triple.roughnessMap?.id, triple.color, triple.roughness,
-      triple.metalness, triple.bumpScale, triple.transparent, triple.opacity, triple.emissive, triple.emissiveIntensity,
+      triple.metalness, triple.bumpScale, triple.transparent, triple.opacity, triple.emissive, triple.emissiveIntensity, triple.repeatMeters,
     ])
     const current = materials.get(key)
     if (current) return current
@@ -405,13 +445,13 @@ function townPalettes(pack: ThreeThemePack, tracker: ResourceTracker) {
   }
   const surface = (triple: MaterialTriple<THREE.Texture>) => ({ material: getMaterial(triple), repeat: triple.repeatMeters })
   const solid = (color: string, roughness: number, metalness = 0) => getMaterial({ color, roughness, metalness })
-  return (style: WallV2['style'], tone: TownRoofTone, material: RoofMaterialKind): TownPalette => {
-    const key = `${style}/${tone}/${pack.getTownMaterials ? '' : material}`
+  return (style: WallV2['style'], tone: TownRoofTone, material: RoofMaterialKind, variant = 0): TownPalette => {
+    const key = `${pack.id}/${style}/${tone}/${material}/${weatheringLevel}/${variant}`
     const current = palettes.get(key)
     if (current) return current
-    const styled = pack.getTownMaterials?.(THREE, style, tone)
+    const styled = pack.getTownMaterials?.(THREE, style, tone, { roofMaterial: material, weatheringLevel, variant })
     const fallback = !styled && pack.getWallMaterials(THREE, style)
-    const wall = styled?.wall ?? { color: fallback ? fallback.exterior.color : '#d7c9b7', roughness: 0.86, metalness: 0 }
+    const wall = styled?.wall ?? (fallback ? fallback.exterior : { color: '#d7c9b7', roughness: 0.86, metalness: 0 })
     const trim = styled?.trimColor ?? (fallback ? fallback.trimColor : '#4a392f')
     const sill = styled?.sillColor ?? '#c6b9a5'
     const palette = {
@@ -423,6 +463,9 @@ function townPalettes(pack: ThreeThemePack, tracker: ResourceTracker) {
         return lawn && getMaterial(lawn)
       },
       trim: solid(trim, 0.84),
+      beam: solid(styled?.beamColor ?? trim, 0.94),
+      roofTrim: solid(frontageStyle?.roofTrimColor ?? styled?.beamColor ?? trim, 0.9),
+      groundDado: styled?.groundDado && surface(styled.groundDado),
       sill: solid(sill, 0.84),
       partition: solid('#e8e0d3', 0.94),
       door: solid(styled?.doorColor ?? trim, 0.72),
@@ -456,6 +499,7 @@ function addOpening(
   wall: THREE.Group, opening: OpeningV2, openingBounds: { left: number; right: number; sill: number; head: number },
   thickness: number, palette: WallPalette, glass: THREE.Material, outward: number,
   marker?: THREE.Material, town?: TownPalette, wallLength?: number,
+  frontageStyle?: TownFrontageStyle3D,
 ): void {
   const { left, right, sill, head } = openingBounds
   const width = right - left
@@ -466,30 +510,36 @@ function addOpening(
   openingGroup.userData.openingId = opening.id
   wall.add(openingGroup)
 
-  const trim = Math.min(0.073, width * 0.14, height * 0.14)
-  const frameDepth = thickness + 0.038
+  const medieval = town && opening.kind === 'window' && frontageStyle?.windowStyle === 'medieval-mullion'
+  const trim = Math.min(medieval ? 0.105 : 0.073, width * 0.14, height * 0.14)
+  const frameDepth = thickness + (medieval ? 0.065 : 0.038)
   const frame = town?.trim ?? palette.trim
-  addBox(openingGroup, 'left-jamb', [trim, height, frameDepth], [left + trim / 2, sill + height / 2, 0], frame)
-  addBox(openingGroup, 'right-jamb', [trim, height, frameDepth], [right - trim / 2, sill + height / 2, 0], frame)
-  addBox(openingGroup, 'header-trim', [width, trim, frameDepth], [center, head - trim / 2, 0], frame)
+  const { trimBox } = palette.shapes
+  trimBox(openingGroup, 'left-jamb', [trim, height, frameDepth], [left + trim / 2, sill + height / 2, 0], frame)
+  trimBox(openingGroup, 'right-jamb', [trim, height, frameDepth], [right - trim / 2, sill + height / 2, 0], frame)
+  trimBox(openingGroup, 'header-trim', [width, trim, frameDepth], [center, head - trim / 2, 0], frame)
   const clearWidth = width - 2 * trim
   const clearHeight = height - trim
   const margin = Math.max(0, Math.min(0.09, left, (wallLength ?? right) - right))
   if (town && outward) {
-    const lintel = Math.min(0.11, trim * 1.6)
-    addBox(openingGroup, 'town-opening-lintel', [width + 2 * margin, lintel, 0.087],
-      [center, head + lintel / 2, outward * (thickness / 2 + 0.036)], town.sill)
+    const lintel = Math.min(medieval ? 0.175 : 0.11, trim * 1.7)
+    trimBox(openingGroup, 'town-opening-lintel', [width + 2 * margin, lintel, medieval ? 0.14 : 0.087],
+      [center, head + lintel / 2, outward * (thickness / 2 + (medieval ? 0.055 : 0.036))],
+      medieval ? town.beam ?? town.trim : town.sill)
   }
 
   if (opening.kind === 'window') {
-    addBox(openingGroup, 'window-sill-ledge', [width + (town ? 2 * margin : trim), trim, thickness + 0.105],
+    trimBox(openingGroup, 'window-sill-ledge', [width + (town ? 2 * margin : trim), trim, thickness + (medieval ? 0.16 : 0.105)],
       [center, sill + trim / 2, 0], town?.sill ?? palette.trim)
-    const pane = addBox(openingGroup, 'window-pane', [clearWidth, clearHeight - trim, 0.024],
+    const pane = trimBox(openingGroup, 'window-pane', [clearWidth, clearHeight - trim, 0.024],
       [center, sill + height / 2, 0], town?.glass ?? glass)
     pane.castShadow = false
-    const mullion = Math.min(0.028, trim / 2)
-    addBox(openingGroup, 'window-mullion', [mullion, clearHeight - trim, 0.045], [center, sill + height / 2, 0], frame)
-    addBox(openingGroup, 'window-mullion', [clearWidth, mullion, 0.045], [center, sill + height / 2, 0], frame)
+    const mullion = Math.min(medieval ? 0.048 : 0.028, trim / 2)
+    for (const u of medieval && width >= 1.15 ? [1 / 3, 2 / 3] : [0.5]) {
+      trimBox(openingGroup, 'window-mullion', [mullion, clearHeight - trim, medieval ? 0.075 : 0.045],
+        [left + trim + u * clearWidth, sill + height / 2, 0], frame)
+    }
+    trimBox(openingGroup, 'window-mullion', [clearWidth, mullion, medieval ? 0.075 : 0.045], [center, sill + height / 2, 0], frame)
     return
   }
 
@@ -500,21 +550,21 @@ function addOpening(
   if (leaf.userData.open) leaf.rotation.y = THREE.MathUtils.degToRad(72 * (outward || 1))
   openingGroup.add(leaf)
   const doorDepth = Math.min(0.085, thickness * 0.62)
-  addBox(leaf, 'wood-door', [clearWidth - trim * 0.12, clearHeight - trim * 0.24, doorDepth],
+  trimBox(leaf, 'wood-door', [clearWidth - trim * 0.12, clearHeight - trim * 0.24, doorDepth],
     [clearWidth / 2, clearHeight / 2, 0], town?.door ?? palette.trim)
-  const panel = town?.door ?? palette.interior
-  addBox(leaf, 'inset-door-panel', [clearWidth * 0.77, clearHeight * 0.82, doorDepth + 0.009],
+  const panel = town?.door ?? palette.panel
+  trimBox(leaf, 'inset-door-panel', [clearWidth * 0.77, clearHeight * 0.82, doorDepth + 0.009],
     [clearWidth / 2, clearHeight / 2, 0], panel)
   const hardwareFace = outward || 1
   const edge = hardwareFace * (doorDepth / 2 + 0.011)
   const iron = town?.iron ?? palette.iron
   for (const y of [clearHeight * 0.24, clearHeight * 0.77]) {
-    addBox(leaf, 'iron-strap-hinge', [clearWidth * (town ? 0.26 : 0.48), trim * 0.66, 0.019], [clearWidth * 0.25, y, edge], iron)
+    trimBox(leaf, 'iron-strap-hinge', [clearWidth * (town ? 0.26 : 0.48), trim * 0.66, 0.019], [clearWidth * 0.25, y, edge], iron)
   }
-  const handle = addMesh(leaf, 'iron-ring-handle', new THREE.TorusGeometry(trim * 0.52, trim * 0.12, 6, 14), iron)
+  const handle = addMesh(leaf, 'iron-ring-handle', palette.shapes.handle(trim), iron)
   handle.position.set(clearWidth * 0.82, clearHeight * 0.47, edge + hardwareFace * 0.015)
   if (marker && opening.secret) {
-    const bar = addBox(openingGroup, 'gm-secret-door-marker', [width * 0.76, 0.018, frameDepth + 0.016],
+    const bar = trimBox(openingGroup, 'gm-secret-door-marker', [width * 0.76, 0.018, frameDepth + 0.016],
       [center, head + 0.012, 0], marker)
     bar.userData.secretDoorMarker = true
     bar.castShadow = false
@@ -558,7 +608,7 @@ function wallJointCuts(walls: WallV2[], audience: WorldViewV2['audience'], facad
     const scale = Math.min(1, 2 / Math.hypot(shear, 1), clearance / (half * Math.abs(shear)))
     const buildingId = a.wall.buildingId
     const wrap = scale === 1 && clearance >= facadeCornerClearance * 1000
-      && buildingId !== undefined && buildingId === b.wall.buildingId && facades.get(buildingId)?.corner
+      && buildingId !== undefined && buildingId === b.wall.buildingId && facades.get(a.wall.id)?.corner && facades.get(b.wall.id)?.corner
       && a.wall.heightMm === b.wall.heightMm && a.wall.roomIds.length === 1 && b.wall.roomIds.length === 1
     for (const [node, sign] of [[a, 1], [b, -1]] as const) {
       const cut = cuts.get(node.wall) ?? { ...squareCuts }
@@ -572,6 +622,60 @@ function wallJointCuts(walls: WallV2[], audience: WorldViewV2['audience'], facad
 }
 
 type WallOpeningBounds = { opening: OpeningV2; left: number; right: number; sill: number; head: number }
+
+function wallFreeSpans(length: number, openings: readonly { left: number; right: number }[], gap: number) {
+  const spans: { left: number; right: number }[] = []
+  let left = 0
+  for (const opening of openings.toSorted((a, b) => a.left - b.left)) {
+    const right = Math.max(0, opening.left - gap)
+    if (right > left) spans.push({ left, right })
+    left = Math.max(left, opening.right + gap)
+  }
+  if (left < length) spans.push({ left, right: length })
+  return spans
+}
+
+function addTownGroundDetails(
+  group: THREE.Group, length: number, height: number, thickness: number, outward: number,
+  openings: WallOpeningBounds[], palette: TownPalette, style?: TownFrontageStyle3D,
+): void {
+  const detail = (name: string, size: [number, number, number], position: [number, number, number], material: THREE.Material) => {
+    const mesh = addBox(group, name, size, position, material)
+    mesh.userData.ignorePlacement = true
+    return mesh
+  }
+  if (palette.groundDado) {
+    const dadoBottom = 0.185
+    const dadoHeight = Math.max(0, Math.min(height - 0.08, (style?.groundDadoHeightMm ?? 920) / 1000))
+    const spans = wallFreeSpans(length, openings.filter(opening => opening.sill < dadoHeight + 0.05), 0.11)
+    for (const { left, right } of spans) {
+      if (right - left < 0.12 || dadoHeight <= dadoBottom) continue
+      // The dado takes over at the plinth top and leaves the plaster's weathering plane exposed.
+      const dado = detail('wall-town-ground-dado', [right - left, dadoHeight - dadoBottom, 0.02],
+        [(left + right) / 2, (dadoBottom + dadoHeight) / 2, outward * (thickness / 2 - 0.009)], palette.groundDado.material)
+      const position = dado.geometry.getAttribute('position'), uv = dado.geometry.getAttribute('uv')
+      const [u, v] = palette.groundDado.repeat ?? [1, 1]
+      for (let i = 0; i < position.count; i++) uv.setXY(i, (position.getX(i) + (left + right) / 2) / u, (position.getY(i) + (dadoBottom + dadoHeight) / 2) / v)
+      detail('wall-town-dado-cap', [right - left, 0.05, 0.065],
+        [(left + right) / 2, dadoHeight + 0.025, outward * (thickness / 2 + 0.019)], palette.sill)
+    }
+  }
+  if (style?.cornerStyle !== 'timber-post') return
+  const beam = palette.beam ?? palette.trim
+  const postWidth = 0.145
+  const bottom = Math.min(0.2, height * 0.1), top = height - 0.16
+  const z = outward * (thickness / 2 + 0.035)
+  if (top > bottom) for (const { left, right } of wallFreeSpans(length, openings, 0.13)) {
+    const atEnd = left === 0 || right === length
+    if (right - left < (atEnd ? 0.3 : 0.85)) continue
+    const x = left === 0 ? 0.13 : right === length ? length - 0.13 : (left + right) / 2
+    detail('wall-town-timber-post', [postWidth, top - bottom, 0.11], [x, (bottom + top) / 2, z], beam)
+  }
+  for (const { left, right } of wallFreeSpans(length, openings.filter(opening => opening.head > height - 0.18), 0.11)) {
+    if (right - left < 0.12) continue
+    detail('wall-town-timber-plate', [right - left, Math.min(0.16, height), 0.12], [(left + right) / 2, height - 0.08, z], beam)
+  }
+}
 
 function townWallGeometry(
   length: number, height: number, thickness: number, cuts: WallCuts, openings: WallOpeningBounds[], repeat: Tiling,
@@ -635,7 +739,7 @@ function townWallGeometry(
 
 function buildWall(
   wall: WallV2, view: WorldViewV2, cuts: WallCuts, palette: WallPalette, glass: THREE.Material, marker?: THREE.Material,
-  facade?: WallFacade, town?: TownPalette,
+  facade?: WallFacade, town?: TownPalette, frontageStyle?: TownFrontageStyle3D, frontageSeed?: number, weatheringMultiplier = 1,
 ): { group: THREE.Group; center: THREE.Vector2; height: number; normal?: THREE.Vector2 } | undefined {
   const [dx, dz] = [(wall.endMm.x - wall.startMm.x) / 1000, (wall.endMm.y - wall.startMm.y) / 1000]
   const length = Math.hypot(dx, dz)
@@ -658,7 +762,18 @@ function buildWall(
     if (end - start <= 0.000001 || top - bottom <= 0.000001) return
     const x = (start + end) / 2
     const y = (bottom + top) / 2
+    // Include local UV origin, face orientation and both applicable mitres.
+    const key = [start, end, bottom, top, thickness, outward, start === 0 ? cuts.start : squareCuts.start,
+      end === length ? cuts.end : squareCuts.end].join('/')
+    const cached = palette.shapes.solids.get(key)
+    if (cached) {
+      const mesh = addMesh(group, name, cached, materials)
+      mesh.position.set(x, y, 0)
+      mesh.userData.wallPart = name
+      return
+    }
     const mesh = addBox(group, name, [end - start, top - bottom, thickness], [x, y, 0], materials)
+    palette.shapes.solids.set(key, mesh.geometry)
     mesh.userData.wallPart = name
     const position = mesh.geometry.getAttribute('position')
     const uv = mesh.geometry.getAttribute('uv')
@@ -719,7 +834,7 @@ function buildWall(
       addSolid(openingsInStrip.length ? 'wall-lintel' : 'wall-solid', left, right, bottom, height)
     }
   }
-  for (const cut of openings) addOpening(group, cut.opening, cut, thickness, palette, glass, outward, marker, town, length)
+  for (const cut of openings) addOpening(group, cut.opening, cut, thickness, palette, glass, outward, marker, town, length, frontageStyle)
   if (town && outward) {
     const stops = [0, length, ...openings.filter(opening => opening.sill < 0.21).flatMap(({ left, right }) => [left - 0.02, right + 0.02])]
       .map(stop => clamp(stop, 0, length)).sort((a, b) => a - b)
@@ -731,8 +846,14 @@ function buildWall(
         [(start + end) / 2, 0.0925, outward * (thickness / 2 + 0.028)], town.sill)
       plinth.userData.ignorePlacement = true
     }
-  } else if (facade && outward && wall.roomIds.length === 1) {
-    addWallFacadeDetails(group, { wall, length, height, thickness, outward, openings, corners: cuts.corners ?? [] }, facade)
+    addTownGroundDetails(group, length, height, thickness, outward, openings, town, frontageStyle)
+  }
+  if (facade && outward && wall.roomIds.length === 1) {
+    addWallFacadeDetails(group, {
+      wall, length, height, thickness, outward, openings, corners: cuts.corners ?? [],
+      plinth: town ? { height: 0.185, protrusion: 0.063 } : undefined,
+      seed: frontageSeed, weatheringMultiplier,
+    }, facade)
   }
   group.traverse(node => {
     if (node instanceof THREE.Mesh) {
@@ -1073,7 +1194,7 @@ function buildRoof(
       for (const outline of original) {
         const ring = splitRoofEdges(openRing(outline), profile.slopes)
         addMesh(group, roof.style === 'gable' ? 'timber-plaster-gable' : 'hip-roof-wall-cap',
-          ringStrip(ring, ring, base, underside, palette.repeat[1]), palette.interior)
+          ringStrip(ring, ring, base, underside, palette.repeat[1]), palette.panel)
         if (roof.style === 'gable') {
           for (let i = 0; i < ring.length; i++) {
             const [a, b] = [ring[i], ring[(i + 1) % ring.length]]
@@ -1140,14 +1261,14 @@ function townAdjoiningRoofHeight(
 
 function buildTownRoof(
   building: BuildingV2, shape: TownRoofShape, palette: TownPalette, materials: RoofPalette, decks: RoofDeck[],
-  adjoiningRoof: NeighbourRoofHeight,
+  adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D,
 ): THREE.Group {
   const { plan, outline, polygon, frame, profile } = shape
   const group = new THREE.Group()
   group.name = 'roof'
   group.userData = { roofGroup: true, buildingId: building.id, roomId: plan.room.id, frontage: true,
     exteriorOnly: plan.room.purpose === 'district-exterior' }
-  addTownStoreys(group, plan, palette, adjoiningRoof)
+  addTownStoreys(group, plan, palette, adjoiningRoof, style)
   const { roof } = plan.frontage
   if (roof.style === 'none') return group
   const registerDeck = (geometry: THREE.BufferGeometry) => {
@@ -1160,7 +1281,7 @@ function buildTownRoof(
     registerDeck(deck)
     addMesh(group, 'roof-underside', surfaceGeometry(polygon, plan.top, palette.terrace.repeat, false), palette.sill)
     addMesh(group, 'roof-terrace-edge', ringStrip(polygon[0], polygon[0], plan.top, top), palette.trim)
-    addTownTerrace(group, plan, palette, outline, top)
+    addTownTerrace(group, plan, palette, outline, top, style)
     const canopy = group.getObjectByName('town-terrace-cover')
     if (canopy instanceof THREE.Mesh) registerDeck(canopy.geometry)
     return group
@@ -1187,25 +1308,43 @@ function buildTownRoof(
     }
   }
   const eave = splitRoofEdges(polygon[0], profile.slopes)
+  const roofTrim = style?.roofTrimColor ? palette.roofTrim ?? palette.trim : palette.trim
   if (frame && roof.style === 'gable') {
     const fascia = ringStrip(eave, eave, underside, (x, z) => profile.height(x, z) + 0.023)
     const trim = gableEdgeTrim(eave, profile)
-    addMesh(group, 'roof-eave-fascia', mergeGeometries([fascia, trim]), palette.trim)
+    addMesh(group, 'roof-eave-fascia', mergeGeometries([fascia, trim]), roofTrim)
     fascia.dispose()
     trim.dispose()
-  } else addMesh(group, 'roof-eave-fascia', ringStrip(eave, eave, underside, profile.height), palette.trim)
+  } else addMesh(group, 'roof-eave-fascia', ringStrip(eave, eave, underside, profile.height), roofTrim)
+  if (style?.roofTrimColor) {
+    for (const [i, [ax, az]] of eave.entries()) {
+      const [bx, bz] = eave[(i + 1) % eave.length]
+      const [[u, v], [s, t]] = [profile.toUV(ax, az), profile.toUV(bx, bz)]
+      const du = s - u, dv = t - v, run = Math.hypot(du, dv)
+      if (run < 0.001) continue
+      // Inset every edge into its own roof, including the shared-wall seam.
+      const inward: PlanPoint = [-(bz - az) / run, (bx - ax) / run]
+      const inset = 0.043
+      const trim = addBeam(group, 'town-roof-edge-trim',
+        new THREE.Vector3(ax + inward[0] * inset, profile.height(ax, az) + 0.027, az + inward[1] * inset),
+        new THREE.Vector3(bx + inward[0] * inset, profile.height(bx, bz) + 0.027, bz + inward[1] * inset),
+        0.055, 0.065, roofTrim)
+      trim.userData.ignorePlacement = true
+    }
+  }
   const support = townOutline(plan)
   const body = splitRoofEdges(ringArea(support) > 0 ? support : support.toReversed(), profile.slopes)
   addMesh(group, 'town-roof-wall-cap', ringStrip(body, body, plan.top, underside, palette.wall.repeat), palette.wall.material)
   if (roof.style === 'hip') {
+    if (style?.roofTrimColor) addRidge(group, polygon, profile, roofTrim)
     const [x, z] = profile.fromUV(profile.start, profile.ridge)
     if (inPolygon(x, z, polygon)) {
       const finial = new THREE.ConeGeometry(0.083, 0.44, 6).translate(x, profile.peak + 0.19, z)
       addMesh(group, 'roof-tower-finial', finial, palette.iron)
     }
   } else {
-    addRidge(group, polygon, profile, palette.trim)
-    addTownGables(group, plan, palette, underside, adjoiningRoof)
+    addRidge(group, polygon, profile, roofTrim)
+    addTownGables(group, plan, palette, underside, adjoiningRoof, style)
   }
   if (roof.hasChimney) addChimney(group, [[plan.ring]], { ...building, roof }, profile.height, materials)
   return group
@@ -1268,19 +1407,39 @@ function addFloor(
   floor.castShadow = false
 }
 
-export function buildArchitecture(
+export function buildArchitecture(...args: Parameters<typeof buildArchitectureSteps>): ArchitectureScene {
+  return finishBuild(buildArchitectureSteps(...args))
+}
+
+export function* buildArchitectureSteps(
   view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
   terrainProvider = hasNonZeroHeightfield(view.floor.heightfield) ? createTerrainProvider(view) : undefined,
-): ArchitectureScene {
+  resolvePack?: PackResolver,
+): BuildSteps<ArchitectureScene> {
+  const pickPack = resolvePack ?? (() => pack)
   const group = new THREE.Group()
   group.name = 'architecture'
-  const palettes = new Map<WallV2['style'], WallPalette>()
-  const paletteFor = (style: WallV2['style']) => {
+  const wallPalettes = new WeakMap<ThreeThemePack, Map<WallV2['style'], WallPalette>>()
+  const roofPalettes = new WeakMap<ThreeThemePack, RoofPalette>()
+  const frontageStyles = new WeakMap<ThreeThemePack, TownFrontageStyle3D | undefined>()
+  const separatePanels = Object.keys(view.extensions ?? {}).length > 0
+  const paletteFor = (effectivePack: ThreeThemePack, style: WallV2['style']) => {
+    let palettes = wallPalettes.get(effectivePack)
+    if (!palettes) wallPalettes.set(effectivePack, palettes = new Map())
     const existing = palettes.get(style)
     if (existing) return existing
-    const created = buildWallPalette(pack, style, tracker)
+    const created = buildWallPalette(effectivePack, style, tracker, separatePanels)
     palettes.set(style, created)
     return created
+  }
+  const roofPaletteFor = (effectivePack: ThreeThemePack) => {
+    let palette = roofPalettes.get(effectivePack)
+    if (!palette) roofPalettes.set(effectivePack, palette = buildRoofPalette(effectivePack, tracker))
+    return palette
+  }
+  const frontageStyleFor = (effectivePack: ThreeThemePack) => {
+    if (!frontageStyles.has(effectivePack)) frontageStyles.set(effectivePack, effectivePack.getTownFrontageStyle?.())
+    return frontageStyles.get(effectivePack)
   }
   const { lighting } = pack.getAtmosphere(view.environment.timeOfDay, view.environment.weather)
   const glass = tracker.trackMaterial(new THREE.MeshStandardMaterial({
@@ -1290,47 +1449,106 @@ export function buildArchitecture(
   }))
   const marker = view.audience === 'gm' && view.walls.some(wall => wall.openings.some(opening => opening.kind === 'door' && opening.secret))
     ? tracker.trackMaterial(new THREE.MeshBasicMaterial({ color: '#ecb655', transparent: true, opacity: 0.88 })) : undefined
-  for (const room of view.rooms) addFloor(group, room, view, pack, tracker, surfaceTextureMode)
-  const masonry = terrainProvider && view.walls.some(wall => wall.roomIds.length <= 1) ? pack.getSurfaceMaterial(THREE, 'stone-floor') : undefined
-  const foundation = masonry && surfaceMaterial(masonry, tracker)
+  for (const room of view.rooms) {
+    addFloor(group, room, view, pickPack(room.packId), tracker, surfaceTextureMode)
+    yield
+  }
+  const foundations = new WeakMap<ThreeThemePack, { material: THREE.MeshStandardMaterial; repeat?: Tiling }>()
+  const foundationFor = (effectivePack: ThreeThemePack) => {
+    let foundation = foundations.get(effectivePack)
+    if (!foundation) {
+      const masonry = effectivePack.getSurfaceMaterial(THREE, 'stone-floor')
+      foundation = { material: surfaceMaterial(masonry, tracker), repeat: masonry.repeatMeters }
+      foundations.set(effectivePack, foundation)
+    }
+    return foundation
+  }
   const sampleStep = Math.min(0.25, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000)
-  const facades = prepareWallFacades(view.buildings, pack, tracker)
   const exteriorIds = new Set(view.rooms.filter(r => r.purpose === 'district-exterior').map(r => r.id))
   const town = planTownRooms(view)
+  const weatheringLevel = resolveWeathering(view.environment, view.packId)
+  const facadeBuildings = view.buildings.map(building => {
+    if (building.facade) return building
+    const plan = [...town.values()].find(plan => building.roomIds.includes(plan.room.id) || plan.room.buildingId === building.id)
+    return plan ? { ...building, facade: { seed: plan.frontage.facadeSeed ?? 0, weathering: 0.55 } } : building
+  })
+  const facadePacks = new Map<ThreeThemePack, { buildings: BuildingV2[]; walls: WallV2[] }>()
+  const facadeGroupFor = (effectivePack: ThreeThemePack) => {
+    let entries = facadePacks.get(effectivePack)
+    if (!entries) facadePacks.set(effectivePack, entries = { buildings: [], walls: [] })
+    return entries
+  }
+  for (const building of facadeBuildings) facadeGroupFor(pickPack(building.packId)).buildings.push(building)
+  // An omitted wall pack follows the document, including shared walls between different room packs.
+  for (const wall of view.walls) facadeGroupFor(pickPack(wall.packId)).walls.push(wall)
+  const facades = new Map<string, WallFacade>()
+  for (const [effectivePack, entries] of facadePacks) {
+    const buildingIds = new Set(entries.buildings.map(building => building.id))
+    const ownerIds = new Set(entries.walls.map(wall => wall.buildingId))
+    const owners = facadeBuildings.filter(building => buildingIds.has(building.id) || ownerIds.has(building.id))
+    for (const [id, facade] of prepareWallFacades(owners, effectivePack, tracker, entries.walls)) {
+      if (buildingIds.has(id) || entries.walls.some(wall => wall.id === id)) facades.set(id, facade)
+    }
+  }
   const townRoofs = new Map([...town].map(([id, plan]) => [id, townRoofShape(plan)]))
   const adjoiningRoof: NeighbourRoofHeight = (id, a, b, normal) => townAdjoiningRoofHeight(townRoofs.get(id), a, b, normal)
-  const paletteForTown = townPalettes(pack, tracker)
-  const townPalette = ({ frontage }: TownRoomPlan) => paletteForTown(frontage.wallStyle, frontage.roofTone, frontage.roof.material)
+  const townPaletteSets = new WeakMap<ThreeThemePack, ReturnType<typeof townPalettes>>()
+  const paletteForTown = (effectivePack: ThreeThemePack) => {
+    let palettes = townPaletteSets.get(effectivePack)
+    if (!palettes) {
+      palettes = townPalettes(effectivePack, tracker, weatheringLevel, frontageStyleFor(effectivePack))
+      townPaletteSets.set(effectivePack, palettes)
+    }
+    return palettes
+  }
+  const frontageVariant = ({ facadeSeed = 0 }: TownRoomPlan['frontage']) => ((facadeSeed % 4) + 4) % 4
+  const townPalette = ({ room, frontage }: TownRoomPlan) => paletteForTown(pickPack(room.packId))(
+    frontage.wallStyle, frontage.roofTone, frontage.roof.material, frontageVariant(frontage))
   const joints = wallJointCuts(view.walls, view.audience, facades)
-  const walls = view.walls.flatMap(wall => {
+  const walls: NonNullable<ReturnType<typeof buildWall>>[] = []
+  for (const wall of view.walls) {
+    yield
+    const effectivePack = pickPack(wall.packId)
     const cuts = joints.get(wall) ?? squareCuts
-    const facade = wall.buildingId && facades.get(wall.buildingId)
+    const facade = facades.get(wall.id)
     const plan = wall.roomIds.map(id => town.get(id)).find(candidate => candidate !== undefined)
-    const surface = plan && paletteForTown(wall.style, plan.frontage.roofTone, plan.frontage.roof.material)
-    const built = buildWall(wall, view, cuts, paletteFor(wall.style), glass, marker, facade || undefined, surface)
-    if (!built) return []
+    const surface = plan && paletteForTown(effectivePack)(wall.style, plan.frontage.roofTone, plan.frontage.roof.material, frontageVariant(plan.frontage))
+    const built = buildWall(wall, view, cuts, paletteFor(effectivePack, wall.style), glass, marker, facade, surface,
+      frontageStyleFor(effectivePack), plan?.frontage.facadeSeed, weatheringStrength(weatheringLevel))
+    if (!built) continue
     built.group.userData.exteriorOnly = wall.roomIds.some(id => exteriorIds.has(id))
     group.add(built.group)
-    if (terrainProvider && built.normal && foundation) {
-      addWallFoundation(group, wall, cuts, built.normal, terrainProvider, sampleStep, foundation, masonry?.repeatMeters, tracker)
+    if (terrainProvider && built.normal) {
+      const foundation = foundationFor(effectivePack)
+      addWallFoundation(group, wall, cuts, built.normal, terrainProvider, sampleStep, foundation.material, foundation.repeat, tracker)
     }
-    return [built]
-  })
+    walls.push(built)
+  }
+  yield
   const decks: RoofDeck[] = []
-  const roofPalette = buildRoofPalette(pack, tracker)
-  const roofs = view.buildings.flatMap(building => {
-    if (!town.size) return [buildRoof(building, view, roofPalette, paletteFor(building.wallStyle), decks)]
-    const rooms = view.rooms.filter(room => building.roomIds.includes(room.id) || room.buildingId === building.id)
+  const roofs: THREE.Group[] = []
+  for (const building of view.buildings) {
+    yield
+    const effectivePack = pickPack(building.packId)
+    const roofPalette = roofPaletteFor(effectivePack)
+    const rooms = town.size ? view.rooms.filter(room => building.roomIds.includes(room.id) || room.buildingId === building.id) : []
     const frontages = rooms.flatMap(room => { const plan = town.get(room.id); return plan ? [plan] : [] })
-    if (!frontages.length) return [buildRoof(building, view, roofPalette, paletteFor(building.wallStyle), decks)]
+    if (!frontages.length) {
+      roofs.push(buildRoof(building, view, roofPalette, paletteFor(effectivePack, building.wallStyle), decks))
+      continue
+    }
     const traditional = rooms.filter(room => !town.has(room.id))
-    const result = frontages.map(plan => buildTownRoof(building, townRoofs.get(plan.room.id)!, townPalette(plan), roofPalette, decks, adjoiningRoof))
+    for (const plan of frontages) {
+      const roomPack = pickPack(plan.room.packId)
+      roofs.push(buildTownRoof(building, townRoofs.get(plan.room.id)!, townPalette(plan), roofPaletteFor(roomPack), decks, adjoiningRoof, frontageStyleFor(roomPack)))
+      yield
+    }
     if (traditional.length) {
       const excluded = frontages.map(plan => [townOutline(plan, plan.frontage.roof.overhangMm / 1000)])
-      result.push(buildRoof(building, view, roofPalette, paletteFor(building.wallStyle), decks, traditional, excluded))
+      roofs.push(buildRoof(building, view, roofPalette, paletteFor(effectivePack, building.wallStyle), decks, traditional, excluded))
     }
-    return result
-  })
+  }
+  yield
   for (const roof of roofs) group.add(roof)
   addPrivacyMasks(group, view, tracker)
   tracker.trackObject(group)

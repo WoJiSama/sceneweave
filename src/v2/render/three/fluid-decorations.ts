@@ -114,7 +114,7 @@ function decorationFlow(stones: readonly ExposedStone[]) {
   }
 }
 
-export function addFluidDecorations(
+export function* addFluidDecorations(
   parent: THREE.Group, profile: FluidProfile, height: FluidHeightSampler, groundHeight: (x: number, z: number) => number,
   pack: ThreeThemePack, quality: ThreeQuality, budgetFactor: number,
 ) {
@@ -174,7 +174,8 @@ export function addFluidDecorations(
     }
   }
 
-  for (const segment of spots) {
+  for (const [index, segment] of spots.entries()) {
+    if (index % 24 === 0) yield
     const random = randomFrom(seed ^ Math.imul(Math.round(segment.startMm.x), 277803737) ^ Math.imul(Math.round(segment.startMm.y), 1597334677))
     const intensity = segment.lengthMm / 1000 * segment.decorationDensity * decorationScale
     const width = Math.max(0.12, Math.min(1.24, segment.bankWidthMm / 1000))
@@ -211,6 +212,7 @@ export function addFluidDecorations(
     const { x, y, width, height: span } = profile.boundsMm
     const count = Math.min(stoneLimit - pebbles.length - stones.length, Math.ceil(weightedLength * (high ? 19 : 5)))
     for (let i = 0; i < count; i++) {
+      if (i % 512 === 0) yield
       const px = (x + random() * width) / 1000, pz = (y + random() * span) / 1000
       const sample = profile.sample(px * 1000, pz * 1000)
       if (!sample.inside || sample.distanceToBankMm <= 180) continue

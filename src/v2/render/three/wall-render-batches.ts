@@ -1,9 +1,8 @@
 import * as THREE from 'three'
 import { plainLampShader } from './lamp-shadows.js'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { canInstance } from './instance-transform.js'
 import type { ResourceTracker } from './resource-tracker.js'
-import { buildWallRegions, updateWallRegion, wallVertexLimit, type WallDrawMesh, type WallRegion } from './wall-region-batches.js'
+import { buildWallRegions, copyWallVertices, updateWallRegion, wallVertexLimit, type WallDrawMesh, type WallRegion } from './wall-region-batches.js'
 
 type WallMesh = THREE.Mesh<THREE.BufferGeometry, THREE.Material | THREE.Material[]>
 type Section = Pick<THREE.GeometryGroup, 'start' | 'count' | 'materialIndex'>
@@ -72,7 +71,7 @@ function wallPart(node: THREE.Object3D): Part | undefined {
   if (!ordinaryWallMesh(source)) return
   const geometry = source.geometry
   const index = geometry.index, count = index?.count
-  if (!count || count % 3 || geometry.drawRange.start !== 0 || geometry.drawRange.count !== Infinity
+  if (!count || index?.itemSize !== 1 || index.normalized || count % 3 || geometry.drawRange.start !== 0 || geometry.drawRange.count !== Infinity
     || Object.keys(geometry.attributes).length !== attributes.length || Object.keys(geometry.morphAttributes).length) return
   const channels: Part['attributes'] = []
   for (const name of attributes) {
@@ -112,17 +111,14 @@ function matchesPart({ source, geometry, materials, materialArray, sections, ind
 }
 
 function makeBatch({ wall, parts }: WallParts, allowSameDrawCount = false): Batch | undefined {
-  const ranges = new Map<THREE.Material, Section[]>()
+  const ranges = new Map<THREE.Material, number>()
   let offset = 0, draws = 0, vertices = 0
   for (const { index, attributes, materials, sections } of parts) {
     vertices += attributes[0].attribute.count
     if (vertices > wallVertexLimit) return
-    for (const { start, count, materialIndex } of sections) {
+    for (const { count, materialIndex } of sections) {
       const material = materials[materialIndex ?? 0]
-      const range = { start: offset + start, count }
-      const matches = ranges.get(material)
-      if (matches) matches.push(range)
-      else ranges.set(material, [range])
+      ranges.set(material, count + (ranges.get(material) ?? 0))
       draws++
     }
     offset += index.count
@@ -141,21 +137,30 @@ function makeBatch({ wall, parts }: WallParts, allowSameDrawCount = false): Batc
     if (node !== wall || !(local.determinant() > 0)) return
     matrices.push(local)
   }
-  const copies = parts.map(({ geometry }, index) => new THREE.BufferGeometry().copy(geometry).applyMatrix4(matrices[index]))
-  let geometry: THREE.BufferGeometry | null
-  try { geometry = mergeGeometries(copies) } finally { for (const copy of copies) copy.dispose() }
-  if (!geometry?.index) { geometry?.dispose(); return }
-
-  const originalIndex = geometry.index.array
-  const reordered = originalIndex.slice()
+  // The accepted vertex layout and index limit are known. Write each part
+  // once, directly into its final material range, without temporary clones.
+  const reordered = new Uint16Array(offset)
+  const uv = new Float32Array(vertices * 2)
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertices * 3), 3))
+  geometry.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(vertices * 3), 3))
+  geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2))
   let first = 0, slot = 0
-  for (const sections of ranges.values()) {
-    const start = first
-    for (const section of sections) {
-      reordered.set(originalIndex.subarray(section.start, section.start + section.count), first)
-      first += section.count
+  for (const [material, count] of ranges) {
+    geometry.addGroup(first, count, slot++)
+    ranges.set(material, first)
+    first += count
+  }
+  let firstVertex = 0
+  for (const [i, part] of parts.entries()) {
+    uv.set(part.geometry.getAttribute('uv').array, firstVertex * 2)
+    for (const { start, count, materialIndex = 0 } of part.sections) {
+      const material = part.materials[materialIndex]
+      const at = ranges.get(material)!
+      for (let j = 0; j < count; j++) reordered[at + j] = part.index.array[start + j] + firstVertex
+      ranges.set(material, at + count)
     }
-    geometry.addGroup(start, first - start, slot++)
+    firstVertex = copyWallVertices(part.geometry, matrices[i], geometry, firstVertex)
   }
   geometry.setIndex(new THREE.BufferAttribute(reordered, 1))
   const proxy = new THREE.Mesh(geometry, [...ranges.keys()])
@@ -165,6 +170,7 @@ function makeBatch({ wall, parts }: WallParts, allowSameDrawCount = false): Batc
 
 function configureProxy(proxy: THREE.Mesh, source: THREE.Mesh, name: string): void {
   proxy.name = name
+  proxy.userData.renderProxy = true
   proxy.raycast = () => {}
   proxy.visible = false
   proxy.matrixWorldAutoUpdate = false
@@ -186,9 +192,13 @@ function shapeBuffers(geometry: THREE.BufferGeometry) {
 
 function wallShapeKey({ geometry, material, castShadow, receiveShadow }: Batch['proxy']): string {
   let hash = 2_166_136_261
+  // This just selects candidates. Compare every component in sameShape
+  // before instancing instead of hashing every byte of every wall twice.
   for (const array of shapeBuffers(geometry)) {
     const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength)
-    for (const byte of bytes) hash = Math.imul(hash ^ byte, 16_777_619)
+    const step = Math.max(1, Math.floor(bytes.length / 64))
+    for (let i = 0; i < bytes.length; i += step) hash = Math.imul(hash ^ bytes[i], 16_777_619)
+    hash = Math.imul(hash ^ array.length, 16_777_619)
   }
   const groups = geometry.groups.map(({ start, count, materialIndex }) => `${start},${count},${materialIndex}`)
   return `${+castShadow}/${+receiveShadow}/${material.map(m => m.id).join(',')}/${groups.join('/')}/${hash}`
@@ -198,7 +208,9 @@ function sameShape(a: THREE.BufferGeometry, b: THREE.BufferGeometry): boolean {
   const aBuffers = shapeBuffers(a), bBuffers = shapeBuffers(b)
   return aBuffers.every((array, i) => {
     const other = bBuffers[i]
-    return array.constructor === other.constructor && array.length === other.length && array.every((value, j) => value === other[j])
+    if (array.constructor !== other.constructor || array.length !== other.length) return false
+    for (let j = 0; j < array.length; j++) if (array[j] !== other[j]) return false
+    return true
   })
 }
 
@@ -287,9 +299,9 @@ export class WallRenderBatches {
     this.hasFastCandidates = wallCount >= minimumWallCount || roofCount >= 2
   }
 
-  dispose(): void {
+  dispose(retiring?: ResourceTracker): void {
     this.group.removeFromParent()
-    this.releaseFast()
+    this.releaseFast(retiring)
     for (const { proxy } of this.batches) this.tracker.disposeGeometry(proxy.geometry)
     this.group.clear()
     this.batches.length = 0
@@ -302,11 +314,12 @@ export class WallRenderBatches {
     this.fastDirty = true
   }
 
-  private releaseFast(): void {
+  private releaseFast(retiring?: ResourceTracker): void {
     if (!this.fast) return
     for (const { proxy } of this.fast.instances) {
       proxy.removeFromParent()
-      proxy.dispose()
+      if (retiring) retiring.trackInstance(proxy)
+      else proxy.dispose()
     }
     for (const { proxy } of this.fast.regions) proxy.removeFromParent()
     for (const geometry of this.fast.geometries) this.tracker.disposeGeometry(geometry)

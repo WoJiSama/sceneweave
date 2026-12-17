@@ -1,10 +1,11 @@
 import * as THREE from 'three'
-import { createBlankWorld, filterWorldForAudience, WorldStore, type BuildingStamp, type RoofSpecV2 } from '@sceneweave/core'
+import { createBlankWorld, filterWorldForAudience, WorldStore, type BuildingStamp, type RoofSpecV2, type TownFrontageStyle3D } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
 import { describe, expect, it } from 'vitest'
 import { buildArchitecture } from './architecture.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { WallRenderBatches } from './wall-render-batches.js'
+import { addTownGables, addTownStoreys, addTownTerrace, planTownRooms, townOutline, type TownPalette } from './town-frontage.js'
 
 function terraceFixture() {
   const world = createBlankWorld({ theme: 'indoor', widthMm: 20_000, heightMm: 14_000 })
@@ -58,6 +59,117 @@ function roofBounds(roof: THREE.Group): THREE.Box3 {
   return bounds
 }
 
+function frontagePalette(): TownPalette {
+  const material = (color: number) => new THREE.MeshStandardMaterial({ color })
+  return {
+    wall: { material: material(0xffffff) }, roof: { material: material(0x884422) }, terrace: { material: material(0x999999) },
+    trim: material(0x473321), beam: material(0x302014), roofTrim: material(0x382015),
+    groundDado: { material: material(0x777777) }, sill: material(0x888888), partition: material(0x666666),
+    door: material(0x694327), glass: material(0x99aabb), iron: material(0x222222), foliage: material(0x338844),
+  }
+}
+
+function boundsOfEachBox(object: THREE.Mesh<THREE.BufferGeometry>): THREE.Box3[] {
+  const position = object.geometry.getAttribute('position')
+  expect(position.count % 24).toBe(0)
+  return Array.from({ length: position.count / 24 }, (_, box) => {
+    const bounds = new THREE.Box3()
+    for (let vertex = box * 24; vertex < (box + 1) * 24; vertex++) {
+      bounds.expandByPoint(new THREE.Vector3().fromBufferAttribute(position, vertex))
+    }
+    return bounds
+  })
+}
+
+describe('town frontage style', () => {
+  const style = {
+    windowStyle: 'medieval-mullion', storeyTrim: 'timber-beam', cornerStyle: 'timber-post',
+    terraceRailing: 'timber-post-rail', stairhouseStyle: 'pitched-timber',
+  } as TownFrontageStyle3D
+
+  it('keeps the modern default and places medieval posts, diagonal braces and beams away from windows', () => {
+    const fixture = terraceFixture()
+    try {
+      const plan = planTownRooms(filterWorldForAudience(fixture.world, 'gm')).get(fixture.roomIds[0])!
+      const palette = frontagePalette(), modern = new THREE.Group(), medieval = new THREE.Group()
+      addTownStoreys(modern, plan, palette, () => 0)
+      addTownStoreys(medieval, plan, palette, () => 0, style)
+      expect(modern.getObjectByName('town-window-mullion')).toBeUndefined()
+      expect(modern.getObjectByName('town-timber-post')).toBeUndefined()
+      expect(mesh(modern, 'town-storey-belt').material).toBe(palette.trim)
+      expect(mesh(medieval, 'town-storey-belt').material).toBe(palette.beam)
+      expect(medieval.getObjectByName('town-window-mullion')).toBeDefined()
+      expect(medieval.getObjectByName('town-window-lintel')).toBeDefined()
+      expect(medieval.getObjectByName('town-timber-corbel')).toBeDefined()
+      expect(medieval.getObjectByName('town-timber-post')).toBeDefined()
+
+      const panes = boundsOfEachBox(mesh(medieval, 'town-window-glass'))
+      for (const name of ['town-timber-post', 'town-timber-brace', 'town-end-pilaster', 'town-storey-belt']) {
+        const part = medieval.getObjectByName(name)
+        if (!(part instanceof THREE.Mesh)) continue
+        for (const timber of boundsOfEachBox(part)) for (const pane of panes) {
+          const overlap = timber.clone().intersect(pane)
+          expect(overlap.isEmpty() || overlap.getSize(new THREE.Vector3()).length() < 0.00001).toBe(true)
+        }
+      }
+    } finally { fixture.dispose() }
+  })
+
+  it('uses wood rails, a pitched access roof and the stone parapet only when requested', () => {
+    const fixture = terraceFixture()
+    try {
+      const plan = planTownRooms(filterWorldForAudience(fixture.world, 'gm')).get(fixture.roomIds[1])!
+      plan.frontage = { ...plan.frontage, terrace: 'stairs' }
+      const palette = frontagePalette(), outline = townOutline(plan), modern = new THREE.Group(), timber = new THREE.Group()
+      addTownTerrace(modern, plan, palette, outline, plan.top)
+      addTownTerrace(timber, plan, palette, outline, plan.top, style)
+      expect(mesh(modern, 'town-terrace-rail').material).toBe(palette.iron)
+      expect(mesh(modern, 'town-terrace-cover').material).toBe(palette.trim)
+      expect(mesh(timber, 'town-terrace-rail').material).toBe(palette.beam)
+      expect(mesh(timber, 'town-terrace-cover').material).toBe(palette.roof.material)
+      expect(timber.getObjectByName('town-terrace-post-cap')).toBeDefined()
+      expect(timber.getObjectByName('town-terrace-timber-frame')).toBeDefined()
+      expect(mesh(timber, 'town-terrace-rail').geometry.getAttribute('position').count)
+        .toBeLessThan(mesh(modern, 'town-terrace-rail').geometry.getAttribute('position').count)
+      const stone = new THREE.Group()
+      addTownTerrace(stone, plan, palette, outline, plan.top, { ...style, terraceRailing: 'stone-parapet' })
+      expect(mesh(stone, 'town-terrace-parapet').material).toBe(palette.groundDado?.material)
+      expect(mesh(stone, 'town-terrace-parapet-cap').material).toBe(palette.sill)
+      expect(stone.getObjectByName('town-terrace-rail')).toBeUndefined()
+      plan.frontage = { ...plan.frontage, terrace: 'planters' }
+      const planters = new THREE.Group()
+      addTownTerrace(planters, plan, palette, outline, plan.top, style)
+      expect(mesh(planters, 'town-terrace-planter').material).toBe(palette.sill)
+      expect(planters.children.some(child => child.name === 'town-terrace-planter' && (child as THREE.Mesh).material === palette.beam)).toBe(true)
+    } finally { fixture.dispose() }
+  })
+
+  it('keeps gable bracing outside the attic opening and below the roof', () => {
+    const fixture = terraceFixture()
+    try {
+      const plan = planTownRooms(filterWorldForAudience(fixture.world, 'gm')).get(fixture.roomIds[0])!
+      const group = new THREE.Group(), palette = frontagePalette(), outline = townOutline(plan)
+      const middle = (outline[0][0] + outline[1][0]) / 2
+      const roofHeight = (x: number) => plan.top + Math.max(0, 2.7 - Math.abs(x - middle) * 1.2)
+      addTownGables(group, plan, palette, roofHeight, () => 0, style)
+      const attic = mesh(group, 'town-attic-window')
+      expect(group.getObjectByName('town-attic-mullion')).toBeDefined()
+      const brace = mesh(group, 'town-gable-brace')
+      const windows = boundsOfEachBox(attic)
+      for (const bounds of boundsOfEachBox(brace)) for (const window of windows) {
+        const overlap = bounds.clone().intersect(window)
+        expect(overlap.isEmpty() || overlap.getSize(new THREE.Vector3()).length() < 0.00001).toBe(true)
+      }
+      const points = brace.geometry.getAttribute('position')
+      for (let i = 0; i < points.count; i++) expect(points.getY(i)).toBeLessThan(roofHeight(points.getX(i)) + 0.001)
+      const modern = new THREE.Group()
+      addTownGables(modern, plan, palette, roofHeight, () => 0)
+      expect(modern.getObjectByName('town-gable-brace')).toBeUndefined()
+      expect(modern.getObjectByName('town-attic-mullion')).toBeUndefined()
+    } finally { fixture.dispose() }
+  })
+})
+
 describe('contiguous town frontages', () => {
   it('keeps the roof and front wall of an exterior-only house in the interior view', () => {
     const { world, roomIds, mount, dispose } = terraceFixture()
@@ -95,7 +207,8 @@ describe('contiguous town frontages', () => {
       expect(tower.min.x).toBeCloseTo(9, 5)
       expect(tower.max.y - tower.min.y).toBeGreaterThan(3.6)
       expect(tower.max.y).toBeGreaterThan(terrace.max.y + 6)
-      expect(mesh(first, 'pitched-roof-deck').material).toBe(mesh(last, 'pitched-roof-deck').material)
+      expect(mesh(first, 'pitched-roof-deck').material).toBeInstanceOf(THREE.MeshStandardMaterial)
+      expect(mesh(last, 'pitched-roof-deck').material).toBeInstanceOf(THREE.MeshStandardMaterial)
       expect(mesh(last, 'stone-chimney').position.x).toBeCloseTo(10.2)
       expect(mesh(last, 'stone-chimney').position.z).toBeCloseTo(2.6)
       expect(middle.getObjectByName('town-terrace-rail')).toBeDefined()

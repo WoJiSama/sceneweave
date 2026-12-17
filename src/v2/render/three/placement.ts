@@ -72,7 +72,10 @@ export function pickPropPlacement3D(raycaster: THREE.Raycaster, root: THREE.Obje
   const width = (sizeMm?.width ?? sizeMm?.depth ?? 0) * scale
   if (![depth, width, scale, rotationDeg].every(Number.isFinite) || scale <= 0 || depth < 0 || width < 0) return null
   const heading = (rotationDeg % 360 + 360) % 360
-  for (const hit of raycaster.intersectObject(root)) {
+  const hits = mode === 'ground' || mode === 'wall'
+    ? raycaster.intersectObjects(root.children.filter(child => child.userData.entity?.kind !== 'prop'))
+    : raycaster.intersectObject(root)
+  for (const hit of hits) {
     const { object, point } = hit
     if (!(object instanceof THREE.Mesh)) continue
     const material = Array.isArray(object.material) ? object.material[hit.face?.materialIndex ?? 0] : object.material
