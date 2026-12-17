@@ -34,6 +34,9 @@ function applyOperation(draft: WorldStore, floor: FloorV2, op: AiOperationV2, tu
   switch (op.type) {
     case 'setName': return draft.setName(op.name)
     case 'setPackId': return draft.setPackId(op.packId)
+    case 'switchPack': return draft.switchPack(op.packId, {
+      syncProps: op.syncProps, syncBuildings: op.syncBuildings, syncSurfaces: op.syncSurfaces,
+    })
     case 'setEnvironment': return draft.setEnvironment(op.patch)
     case 'addRoom': {
       const room = draft.addRoom({ ...op, floorId })
@@ -44,6 +47,8 @@ function applyOperation(draft: WorldStore, floor: FloorV2, op: AiOperationV2, tu
       }
       return room
     }
+    case 'updateRoom': return doc.rooms.some(room => room.id === op.roomId && onFloor(room))
+      && draft.updateRoom(op.roomId, op.packId === undefined ? {} : { packId: op.packId })
     case 'deleteRoom': return doc.rooms.some(room => room.id === op.roomId && onFloor(room)) && draft.deleteRoom(op.roomId)
     case 'addWall': {
       const wall = draft.addWall({ ...op, floorId })
@@ -58,11 +63,19 @@ function applyOperation(draft: WorldStore, floor: FloorV2, op: AiOperationV2, tu
       // WorldStore.addOpening uses clampOpeningOnWall to fit the width and center to a free span.
       return draft.addOpening(wall.id, op)
     }
+    case 'updateWall': return doc.walls.some(wall => wall.id === op.wallId && onFloor(wall))
+      && draft.updateWall(op.wallId, op.packId === undefined ? {} : { packId: op.packId })
     case 'addTerrainArea': return draft.addTerrainArea({ ...op, floorId, elevationMm: op.elevationMm ?? floor.elevationMm,
       priority: op.priority ?? 1, visibility: op.visibility ?? 'public' })
     case 'addPath': return draft.addPath({ ...op, floorId, elevationMm: op.elevationMm ?? floor.elevationMm, visibility: op.visibility ?? 'public' })
+    case 'updateTerrainArea': return doc.terrainAreas.some(area => area.id === op.terrainAreaId && onFloor(area))
+      && draft.updateTerrainArea(op.terrainAreaId, op.packId === undefined ? {} : { packId: op.packId })
+    case 'updatePath': return doc.paths.some(path => path.id === op.pathId && onFloor(path))
+      && draft.updatePath(op.pathId, op.packId === undefined ? {} : { packId: op.packId })
     case 'addProp': return draft.addProp({ ...op, floorId, elevationMm: op.elevationMm ?? floor.elevationMm, rotationDeg: op.rotationDeg ?? 0,
       sizeMm: op.sizeMm ?? { width: 1000, depth: 1000, height: 1000 }, layer: op.layer ?? 'object', visibility: op.visibility ?? 'public' })
+    case 'updateProp': return doc.props.some(prop => prop.id === op.propId && onFloor(prop))
+      && draft.updateProp(op.propId, op.packId === undefined ? {} : { packId: op.packId })
     case 'moveProp': {
       const prop = doc.props.find(prop => prop.id === op.propId && onFloor(prop))
       if (!prop) return false

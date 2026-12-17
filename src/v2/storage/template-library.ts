@@ -14,7 +14,7 @@ import type {
 } from '@sceneweave/core'
 
 type LocalEntity<T> = Omit<T, 'id' | 'floorId' | 'roomId' | 'layerId'>
-type TemplateRoom = Pick<RoomV2, 'name' | 'purpose' | 'polygonMm' | 'floorMaterial' | 'floorTextureAssetId' | 'visibility'> & {
+type TemplateRoom = Pick<RoomV2, 'name' | 'purpose' | 'polygonMm' | 'floorMaterial' | 'floorTextureAssetId' | 'visibility' | 'packId'> & {
   wallStyle: WallV2['style']
   wallThicknessMm: number
   wallHeightMm: number
@@ -89,7 +89,7 @@ const templateRoomSchema = z.strictObject({
     'wood-floor', 'stone-floor', 'basalt-floor', 'dirt-floor', 'ground-grass', 'ground-moss',
     'ground-loam', 'ground-gravel', 'ground-rock', 'water-stream', 'path-gravel', 'path-cobble', 'bridge-timber',
   ]),
-  floorTextureAssetId: idSchema.optional(), visibility,
+  floorTextureAssetId: idSchema.optional(), visibility, packId: propSchema.shape.packId,
   wallStyle: z.enum(['tavern-masonry', 'timber-cabin', 'ruins-stone', 'plaster-timber']),
   wallThicknessMm: mm.positive(), wallHeightMm: mm.positive(),
   roof: roofSchema.extend({ chimneyPositionMm: pointSchema.optional() }).strict().optional(),
@@ -361,8 +361,10 @@ export function extractRoomTemplate(doc: WorldDocumentV2, roomId: Id, name?: str
     ...content, kind: 'room', name: nameSchema.parse(name ?? source.name), tags: [], footprintMm: { width, height }, openings,
     room: {
       name: source.name, purpose, polygonMm: polygonMm.map(point => relativePoint(point, center)), floorMaterial, visibility,
+      ...(source.packId !== undefined && { packId: source.packId }),
       wallStyle: source.frontage?.wallStyle ?? wall?.style ?? building?.wallStyle ?? DEFAULT_WALL_STYLE,
       ...(source.frontage && { frontage: { storeys: source.frontage.storeys, roofTone: source.frontage.roofTone,
+        ...(source.frontage.facadeSeed !== undefined && { facadeSeed: source.frontage.facadeSeed }),
         ...(source.frontage.terrace && { terrace: source.frontage.terrace }) } }),
       wallThicknessMm: wall?.thicknessMm ?? DEFAULT_WALL_THICKNESS_MM, wallHeightMm: wall?.heightMm ?? DEFAULT_WALL_HEIGHT_MM,
       ...(floorTextureAssetId !== undefined && { floorTextureAssetId }), ...(roof && { roof }),

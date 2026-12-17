@@ -8,6 +8,7 @@ import { PackRegistry } from '../core/registry.js'
 import { parseWorldBlueprint } from '../core/validate.js'
 import type { OpeningV2, PointMm, PropV2, WorldDocumentV2 } from '../core/world.js'
 import { exportProjectArchiveV2, importProjectArchiveV2 } from '../storage/project-archive.js'
+import { exportMapArchive, importMapArchive, prepareMapArchive } from '../storage/map-archive.js'
 import { createProjectStorage } from '../storage/project-db.js'
 import {
   buildEchoisBlueprint, buildScene3DBundle, buildUvttDocument, createEchoisBlueprintExporter,
@@ -80,6 +81,47 @@ function sampleWorld(): WorldDocumentV2 {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('v2 project archive', () => {
+  it.each(['map', 'floor', 'container'] as const)('preserves pack and generation metadata through a %s archive', async kind => {
+    vi.stubGlobal('indexedDB', undefined)
+    const storage = createProjectStorage()
+    const doc = sampleWorld()
+    doc.environment.weathering = 'ruined'
+    doc.assets['vault-texture'] = { ...doc.assets.fresco, id: 'vault-texture' }
+    for (const entities of [doc.buildings, doc.rooms, doc.walls, doc.terrainAreas, doc.paths, doc.props]) {
+      for (const entity of entities) entity.packId = 'modern-urban'
+    }
+    doc.props[0].nameOrigin = 'catalog'
+    doc.props[1].nameOrigin = 'custom'
+    doc.rooms[0].frontage = { storeys: 2, roofTone: 'clay', wallStyle: 'ruins-stone',
+      roof: doc.buildings[0].roof, facadeSeed: 0 }
+    doc.floors.push({ ...doc.floors[0], id: 'upper', name: 'Upper', index: 2, elevationMm: 4200 })
+    doc.terrainAreas.push({ ...doc.terrainAreas[0], id: 'meadow', kind: 'ground', material: 'ground-grass' },
+      { ...doc.terrainAreas[0], id: 'upper-meadow', floorId: 'upper', kind: 'ground', material: 'ground-grass' })
+    doc.districts = [floorId, 'upper'].map((id, index) => ({ floorId: id, areaId: index ? 'upper-meadow' : 'meadow',
+      anchorMm: { x: 4000, y: 3000 }, kind: 'meadow', seed: 7, density: 10, side: 'both', members: [],
+      generationPacks: { buildings: 'fantasy-medieval', props: 'modern-urban', surfaces: 'cyberpunk-industrial' } }))
+    await storage.saveProject(doc)
+    const directory = await storage.listDirectory()
+    const source = { loadProject: (id: string) => storage.loadProject(id), listDirectory: async () => ({ ...directory,
+      containers: [{ id: 'project', name: 'Project', kind: 'project' as const, parentId: null }],
+      maps: directory.maps.map(map => ({ ...map, containerId: 'project' })),
+    }) }
+    const scope = kind === 'container' ? { kind, containerId: 'project' }
+      : kind === 'floor' ? { kind, mapId: doc.id, floorId } : { kind, mapId: doc.id }
+    const imported = importMapArchive(exportMapArchive(await prepareMapArchive(source, scope)))
+    const reopened = imported.maps[0].doc
+    expect(reopened.id).not.toBe(doc.id)
+    expect(reopened.environment.weathering).toBe('ruined')
+    for (const entities of [reopened.buildings, reopened.rooms, reopened.walls, reopened.terrainAreas, reopened.paths, reopened.props]) {
+      expect(entities.length).toBeGreaterThan(0)
+      expect(entities.every(entity => entity.packId === 'modern-urban')).toBe(true)
+    }
+    expect(reopened.props.map(prop => prop.nameOrigin)).toEqual(['catalog', 'custom'])
+    expect(reopened.rooms[0].frontage?.facadeSeed).toBe(0)
+    expect(reopened.districts).toEqual(kind === 'floor' ? [doc.districts[0]] : doc.districts)
+    expect(reopened.floors).toHaveLength(kind === 'floor' ? 1 : 2)
+  })
+
   it('persists editable water in the archive and IndexedDB but only publishes visual metre units to Scene3D', async () => {
     const doc = sampleWorld()
     const water = doc.terrainAreas[0]
@@ -248,9 +290,53 @@ describe('v2 audience-filtered exporters', () => {
     light.minute = 1200
     expect(buildUvttDocument(player(), { colorFormat: 'rgba' }).environment.ambient_light).toBe('736f99ff')
     light.enabled = false
-    expect(buildScene3DBundle(player()).environment).toEqual(sampleWorld().environment)
+    expect(buildScene3DBundle(player()).environment).toEqual({ ...sampleWorld().environment, effectiveWeathering: 'weathered' })
     expect(buildUvttDocument(player()).environment.ambient_light).toBe('ffa089b4')
     expect(doc.environment.timeOfDay).toBe('dusk')
+  })
+
+  it.each(['clean', 'lived-in', 'weathered', 'ruined'] as const)('exports %s wear and per-entity packs without hidden metadata', async weathering => {
+    const doc = sampleWorld()
+    doc.environment.weathering = weathering
+    for (const entities of [doc.buildings, doc.rooms, doc.walls, doc.terrainAreas, doc.paths, doc.props]) {
+      for (const entity of entities) entity.packId = 'modern-urban'
+    }
+    doc.rooms[0].frontage = { storeys: 2, roofTone: 'clay', wallStyle: 'ruins-stone',
+      roof: doc.buildings[0].roof, facadeSeed: 0 }
+    doc.rooms[1].packId = 'hidden-room-pack'
+    doc.props[1].packId = 'hidden-prop-pack'
+    doc.buildings.push({ ...doc.buildings[0], id: 'hidden-building', roomIds: [], visibility: 'gm', packId: 'hidden-building-pack' })
+    doc.paths[0].railing = false
+    doc.paths.push({ ...doc.paths[0], id: 'hidden-path', packId: 'hidden-path-pack', visibility: 'gm' })
+    doc.terrainAreas.push({ ...doc.terrainAreas[0], id: 'hidden-ground', packId: 'hidden-ground-pack', visibility: 'gm' })
+    const view = filterWorldForAudience(doc, 'player')
+    const bundle = buildScene3DBundle(view)
+    expect(bundle.environment).toMatchObject({ weathering, effectiveWeathering: weathering })
+    for (const entities of [bundle.buildings, bundle.rooms, bundle.walls, bundle.terrainAreas, bundle.paths, bundle.props]) {
+      expect(entities.length).toBeGreaterThan(0)
+      expect(entities.every(entity => entity.packId === 'modern-urban')).toBe(true)
+    }
+    expect(bundle.rooms).toMatchObject([{ frontage: { facadeSeed: 0, roof: { overhang: 0.25, ridgeAxis: 'z' } } }])
+    expect(bundle.paths).toMatchObject([{ railing: false }])
+    const json = String((await createScene3DJsonExporter().exportView(view)).data)
+    expect(JSON.parse(json)).toMatchObject({ environment: { weathering, effectiveWeathering: weathering },
+      rooms: [{ frontage: { facadeSeed: 0 } }], paths: [{ railing: false }] })
+    expect(json).not.toMatch(/hidden-|secret-vault|secret-door|vault-altar|vault-light|vault-texture|vault-note|editor-/)
+    doc.paths[0].railing = true
+    expect(buildScene3DBundle(filterWorldForAudience(doc, 'player')).paths[0].railing).toBe(true)
+  })
+
+  it.each([['fantasy-medieval', 'weathered'], ['modern-urban', 'lived-in']])('resolves legacy %s wear without adding optional overrides', (packId, effectiveWeathering) => {
+    const doc = sampleWorld()
+    doc.packId = packId
+    const bundle = buildScene3DBundle(filterWorldForAudience(doc, 'player'))
+    expect(bundle.environment.effectiveWeathering).toBe(effectiveWeathering)
+    expect(bundle.environment).not.toHaveProperty('weathering')
+    for (const entities of [bundle.buildings, bundle.rooms, bundle.walls, bundle.terrainAreas, bundle.paths, bundle.props]) {
+      for (const entity of entities) expect(entity).not.toHaveProperty('packId')
+    }
+    expect(bundle.paths[0]).not.toHaveProperty('railing')
+    expect(bundle.rooms[0]).not.toHaveProperty('frontage')
   })
 
   it('delivers real grid and footprint sizes in metres without alternate poses or library metadata', () => {

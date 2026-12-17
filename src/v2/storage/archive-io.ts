@@ -1,5 +1,5 @@
 import { Unzip, UnzipInflate, unzipSync, type UnzipFileInfo } from 'fflate'
-import { ARCHIVE_LIMITS, assertSafeJsonKeys, inspectImageBytes, type EmbeddedAssetV2 } from '@sceneweave/core'
+import { ARCHIVE_LIMITS, assertSafeJsonKeys, inspectImageBytes, sha256Bytes, type EmbeddedAssetV2 } from '@sceneweave/core'
 
 type PersonalAssetBinaryV2 = Omit<EmbeddedAssetV2, 'id'> & { dataUrl: string }
 const maxBinaryBytes = ARCHIVE_LIMITS.imageBytes
@@ -173,6 +173,14 @@ export function readBinary(asset: PersonalAssetBinaryV2, archivedBytes = 0): Uin
   }
   verifyBinaryBytes(asset, bytes)
   return bytes
+}
+
+export async function assetDataId(dataUrl: string): Promise<string> {
+  const bytes = new TextEncoder().encode(dataUrl)
+  const subtle = globalThis.crypto?.subtle
+  return subtle
+    ? Array.from(new Uint8Array(await subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('')
+    : sha256Bytes(bytes)
 }
 
 export function dataUrlFromBytes(mimeType: PersonalAssetBinaryV2['mimeType'], bytes: Uint8Array): string {

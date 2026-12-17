@@ -2,7 +2,7 @@
 import { filterWorldForAudience } from '../core/audience.js'
 import { WorldStore } from '../core/commands.js'
 import { createBlankWorld } from '../core/starter-scenes.js'
-import { aiPlanSchema, applyAiPlanToStore, parseAiPlanFromText, summarizeWorldForAiPrompt, requestAiMapPlan,
+import { aiPlanSchema, applyAiPlanToStore, buildAiSystemPrompt, parseAiPlanFromText, summarizeWorldForAiPrompt, requestAiMapPlan,
   AI_PROVIDER_PRESETS, type AiOperationV2, type AiPlanV2, type AiProviderKind } from './index.js'
 
 const { test, expect, vi } = import.meta.vitest!
@@ -35,6 +35,134 @@ test('rejects unknown fields, invalid enums, large batches, invalid worlds and u
     expect(() => parseAiPlanFromText(unsafe)).toThrow(/Unsafe JSON key/)
     const world = { ...createBlankWorld(), extras: { [key]: {} } }
     expect(() => parseAiPlanFromText(JSON.stringify({ mode: 'replace', summary: '', world }))).toThrow(/Unsafe JSON key/)
+  }
+})
+
+test('validates strict switchPack options and keeps setPackId limited to its original fields', () => {
+  for (const options of [{}, { syncProps: true }, { syncProps: false, syncBuildings: true, syncSurfaces: false }]) {
+    const plan = patch({ type: 'switchPack', packId: 'modern-urban', ...options })
+    expect(aiPlanSchema.parse(plan)).toEqual(plan)
+  }
+  for (const operation of [
+    { type: 'switchPack', packId: '' }, { type: 'switchPack', packId: null },
+    { type: 'switchPack', packId: 'modern-urban', syncProps: 'true' },
+    { type: 'switchPack', packId: 'modern-urban', syncBuildings: null },
+    { type: 'switchPack', packId: 'modern-urban', syncSurfaces: 1 },
+    { type: 'switchPack', packId: 'modern-urban', extra: true },
+    ...['syncProps', 'syncBuildings', 'syncSurfaces'].map(key => ({ type: 'setPackId', packId: 'modern-urban', [key]: true })),
+  ]) expect(aiPlanSchema.safeParse({ ...patch(), operations: [operation] }).success).toBe(false)
+  const legacy = patch({ type: 'setPackId', packId: 'modern-urban' })
+  expect(aiPlanSchema.parse(legacy)).toEqual(legacy)
+})
+
+test.each([
+  {}, { syncProps: false, syncBuildings: false, syncSurfaces: false },
+  { syncProps: true, syncBuildings: false, syncSurfaces: false },
+  { syncProps: false, syncBuildings: true, syncSurfaces: false },
+  { syncProps: false, syncBuildings: false, syncSurfaces: true },
+])('executes switchPack across floors with options %j in one undoable turn', options => {
+  const store = newStore()
+  const upper = store.addFloor({ name: 'Upper' })!
+  expect(applyAiPlanToStore(store, patch(
+    { type: 'addRoom', name: 'House', polygonMm, packId: 'cyberpunk-industrial' },
+    { type: 'addProp', name: 'Custom crate', category: 'crate', positionMm },
+    { type: 'addProp', name: 'Custom lamp', category: 'street-lamp', positionMm, packId: 'cyberpunk-industrial' },
+    { type: 'addPath', kind: 'road', centerlineMm: [origin, positionMm], widthMm: 900, material: 'path-gravel' },
+  ), upper).ok).toBe(true)
+  const before = store.getSnapshot()
+  const listener = vi.fn()
+  store.subscribe(listener)
+  expect(applyAiPlanToStore(store, patch({ type: 'switchPack', packId: 'modern-urban', ...options })))
+    .toMatchObject({ ok: true, appliedCount: 1, errors: [] })
+  const after = store.getSnapshot()
+  expect(after.packId).toBe('modern-urban')
+  const syncProps = options.syncProps ?? true
+  const syncBuildings = options.syncBuildings ?? true
+  const syncSurfaces = options.syncSurfaces ?? true
+  for (const entities of [after.buildings, after.rooms, after.walls]) {
+    expect(entities.length).toBeGreaterThan(0)
+    entities.forEach(entity => expect(entity.packId).toBe(syncBuildings ? undefined
+      : [...before.buildings, ...before.rooms, ...before.walls].find(old => old.id === entity.id)?.packId ?? before.packId))
+  }
+  after.props.forEach((prop, index) => expect(prop.packId).toBe(syncProps ? undefined : before.props[index].packId ?? before.packId))
+  for (const entities of [after.terrainAreas, after.paths]) {
+    expect(entities.length).toBeGreaterThan(0)
+    entities.forEach(entity => expect(entity.packId).toBe(syncSurfaces ? undefined : before.packId))
+  }
+  expect(after.props.map(prop => prop.name)).toEqual(['Custom crate', 'Custom lamp'])
+  expect(listener).toHaveBeenCalledTimes(1)
+  expect(store.undo()).toBe(true)
+  expect(store.getSnapshot()).toBe(before)
+  expect(store.redo()).toBe(true)
+  expect(store.getSnapshot()).toBe(after)
+})
+
+test('setPackId only changes the document pack and failed switchPack rolls back the whole turn', () => {
+  const store = newStore()
+  expect(applyAiPlanToStore(store, patch(
+    { type: 'addRoom', name: 'House', polygonMm, packId: 'cyberpunk-industrial' },
+    { type: 'addProp', name: 'Crate', category: 'crate', positionMm, packId: 'fantasy-medieval' },
+  )).ok).toBe(true)
+  const before = store.getSnapshot()
+  expect(applyAiPlanToStore(store, patch({ type: 'setPackId', packId: 'modern-urban' })).ok).toBe(true)
+  const after = store.getSnapshot()
+  expect(after).toEqual({ ...before, packId: 'modern-urban' })
+  const report = applyAiPlanToStore(store, patch({ type: 'setName', name: 'Uncommitted' }, { type: 'switchPack', packId: ' ' }))
+  expect(report).toMatchObject({ ok: false, appliedCount: 0 })
+  expect(report.errors[0]).toContain('switchPack')
+  expect(store.getSnapshot()).toBe(after)
+})
+
+test('passes entity pack overrides through all add and update operations and removes keys on null', () => {
+  const store = newStore()
+  expect(applyAiPlanToStore(store, patch(
+    { type: 'addRoom', name: 'House', polygonMm, packId: 'modern-urban' },
+    { type: 'addWall', startMm: { x: 5000, y: 0 }, endMm: { x: 5000, y: 5000 }, packId: 'modern-urban' },
+    { type: 'addProp', name: 'Cart', category: 'handcart', positionMm, packId: 'modern-urban' },
+    { type: 'addTerrainArea', kind: 'ground', polygonMm, material: 'ground-grass', packId: 'modern-urban' },
+    { type: 'addPath', kind: 'road', centerlineMm: [origin, positionMm], widthMm: 900, material: 'path-gravel', packId: 'modern-urban' },
+  ))).toMatchObject({ ok: true, appliedCount: 5 })
+  const doc = store.getSnapshot()
+  const room = doc.rooms[0], wall = doc.walls.find(wall => wall.startMm.x === 5000)!, prop = doc.props[0]
+  const area = doc.terrainAreas.find(area => area.packId === 'modern-urban')!, path = doc.paths[0]
+  const operations = [
+    { type: 'updateRoom', roomId: room.id }, { type: 'updateWall', wallId: wall.id },
+    { type: 'updateProp', propId: prop.id }, { type: 'updateTerrainArea', terrainAreaId: area.id },
+    { type: 'updatePath', pathId: path.id },
+  ] as const
+  for (const entity of [room, wall, prop, area, path]) expect(entity.packId).toBe('modern-urban')
+  for (const packId of ['cyberpunk-industrial', null]) {
+    const plan = patch(...operations.map(operation => ({ ...operation, packId })))
+    expect(aiPlanSchema.parse(plan)).toEqual(plan)
+    expect(applyAiPlanToStore(store, plan)).toMatchObject({ ok: true, appliedCount: 5 })
+    const after = store.getSnapshot()
+    const ids = new Set([room.id, wall.id, prop.id, area.id, path.id])
+    for (const entity of [...after.rooms, ...after.walls, ...after.props, ...after.terrainAreas, ...after.paths].filter(entity => ids.has(entity.id))) {
+      if (packId === null) expect(entity).not.toHaveProperty('packId')
+      else expect(entity.packId).toBe(packId)
+    }
+  }
+  const upper = store.addFloor({ name: 'Upper' })!
+  for (const operation of operations) {
+    const before = store.getSnapshot()
+    expect(applyAiPlanToStore(store, patch({ ...operation, packId: 'modern-urban' }), upper).ok).toBe(false)
+    expect(store.getSnapshot()).toBe(before)
+    for (const packId of ['', 7, false]) {
+      expect(aiPlanSchema.safeParse({ ...patch(), operations: [{ ...operation, packId }] }).success).toBe(false)
+    }
+  }
+})
+
+test.each(['street-lamp', 'stone-well', 'handcart', 'notice-board', 'wooden-fence', 'hay-bale'] as const)('accepts the %s category and advertises pack migration and wear', category => {
+  const store = newStore()
+  expect(applyAiPlanToStore(store, patch({ type: 'addProp', name: category, category, positionMm })).ok).toBe(true)
+  const prompt = buildAiSystemPrompt()
+  for (const text of [category, 'switchPack', 'syncProps', 'syncBuildings', 'syncSurfaces', 'weathering', 'clean|lived-in|weathered|ruined']) {
+    expect(prompt).toContain(text)
+  }
+  for (const weathering of ['clean', 'lived-in', 'weathered', 'ruined'] as const) {
+    expect(applyAiPlanToStore(store, patch({ type: 'setEnvironment', patch: { weathering } })).ok).toBe(true)
+    expect(store.getSnapshot().environment.weathering).toBe(weathering)
   }
 })
 

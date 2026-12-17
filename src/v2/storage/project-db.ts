@@ -1,9 +1,9 @@
 import { Dexie } from 'dexie'
 import type { Table } from 'dexie'
 import { z } from 'zod'
-import { filterWorldForAudience, parseWorldBlueprint, pointInPolygonMm, pointInResolvedMask, sameJsonValue, sha256Bytes, wallLengthMm } from '@sceneweave/core'
+import { filterWorldForAudience, parseWorldBlueprint, pointInPolygonMm, pointInResolvedMask, sameJsonValue, wallLengthMm } from '@sceneweave/core'
 import type { Audience, BoundsMm, EmbeddedAssetV2, PointMm, WorldDocumentV2 } from '@sceneweave/core'
-import { readBinary } from './archive-io.js'
+import { assetDataId, readBinary } from './archive-io.js'
 import { getIncomingMapLinks, linkedSurvivingMap } from './home-index.js'
 
 export { getIncomingMapLinks } from './home-index.js'
@@ -188,46 +188,78 @@ function newProjectId(): string {
 }
 
 type CheckedMedia = Map<string, { asset: EmbeddedAssetV2; dataId?: string }>
+type MediaSource = EmbeddedAssetV2 & { dataUrl: string }
 
-function checkProjectMedia(doc: WorldDocumentV2, prior?: CheckedMedia): CheckedMedia {
+function collectProjectMedia(doc: WorldDocumentV2, validate: (asset: MediaSource) => void, prior?: CheckedMedia): CheckedMedia {
   const checked: CheckedMedia = new Map()
   for (const [id, asset] of Object.entries(doc.assets)) {
     if (asset.id !== id) throw new Error('工程素材标识不匹配。')
     if (asset.dataUrl === undefined) continue
     if (asset.dataUrl.startsWith('blob:')) throw new Error('工程引用了临时素材地址。请导入内嵌素材的完整工程。')
+    const source = { ...asset, dataUrl: asset.dataUrl }
     const previous = prior?.get(id)
     if (previous && previous.asset.dataUrl === asset.dataUrl && previous.asset.mimeType === asset.mimeType
       && previous.asset.pixelWidth === asset.pixelWidth && previous.asset.pixelHeight === asset.pixelHeight) {
-      checked.set(id, previous)
+      checked.set(id, { asset: source, dataId: previous.dataId })
       continue
     }
-    readBinary({ ...asset, dataUrl: asset.dataUrl })
-    checked.set(id, { asset })
+    validate(source)
+    checked.set(id, { asset: source })
   }
   return checked
 }
 
+async function snapshotMedia(doc: WorldDocumentV2, prior?: CheckedMedia): Promise<CheckedMedia> {
+  const pending: MediaSource[] = []
+  const media = collectProjectMedia(doc, asset => pending.push(asset), prior)
+  const length = pending.reduce((n, asset) => n + asset.dataUrl.length, 0)
+  // First autosave of an imported map can include several MiB of images.
+  // Decode and verify before opening the transaction, even if workers are unavailable.
+  if (length >= 256 * 1024 && typeof Worker !== 'undefined') {
+    let worker: Worker | undefined
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    type Result = { ids: string[] } | { error: string }
+    let result: Result | undefined
+    try {
+      worker = new Worker(new URL('./project-media.worker.ts', import.meta.url), { type: 'module' })
+      const task = worker
+      result = await new Promise<Result | undefined>(resolve => {
+        timeout = setTimeout(() => resolve(undefined), 30_000)
+        task.onmessage = (event: MessageEvent<Result>) => resolve(event.data)
+        task.onerror = event => { event.preventDefault(); resolve(undefined) }
+        task.onmessageerror = () => resolve(undefined)
+        task.postMessage(pending)
+      })
+    } catch {
+      // A browser or embedding policy may prevent worker creation.
+    } finally {
+      clearTimeout(timeout)
+      worker?.terminate()
+    }
+    if (result && 'error' in result) throw new Error(result.error)
+    if (result && result.ids.length === pending.length) {
+      pending.forEach((asset, i) => { media.get(asset.id)!.dataId = result.ids[i] })
+      return media
+    }
+  }
+  for (const asset of pending) readBinary(asset)
+  return media
+}
+
 /** Text blueprints can carry the same embedded bytes as ZIP imports. */
 export function validateProjectMedia(doc: WorldDocumentV2): void {
-  checkProjectMedia(doc)
+  collectProjectMedia(doc, readBinary)
 }
 
 async function prepareProject(doc: WorldDocumentV2, media: CheckedMedia) {
   const row: ProjectRow = { id: doc.id, doc }
   const data = new Map<string, AssetDataRow>()
-  const subtle = globalThis.crypto?.subtle
-  const encoder = new TextEncoder()
   const assets = { ...doc.assets }
   const assetRefs: NonNullable<ProjectRow['assetRefs']> = []
   for (const [assetId, item] of media) {
     const { asset } = item
     if (!asset.dataUrl) continue
-    if (!item.dataId) {
-      const bytes = encoder.encode(asset.dataUrl)
-      item.dataId = subtle
-        ? Array.from(new Uint8Array(await subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('')
-        : sha256Bytes(bytes)
-    }
+    item.dataId ??= await assetDataId(asset.dataUrl)
     const dataId = item.dataId
     data.set(dataId, { id: dataId, dataUrl: asset.dataUrl })
     const { dataUrl: _, ...metadata } = asset
@@ -347,7 +379,7 @@ export function createProjectStorage() {
     const doc = db
       ? await db.transaction('r', [db.projects, db.assetData], async () => restoreProject(await db.projects.get(id), db, id))
       : await restoreProject(memory.get(id), undefined, id)
-    if (doc) validateProjectMedia(doc)
+    if (doc) checkedMedia.set(doc, await snapshotMedia(doc))
     return doc
   }
 
@@ -356,7 +388,7 @@ export function createProjectStorage() {
   ): Promise<MapSummaryV2> {
     const world = parseWorldBlueprint(doc)
     if (world.packId === 'miniatures') containerId = null
-    const media = checkProjectMedia(world, expected ? checkedMedia.get(expected) : undefined)
+    const media = await snapshotMedia(world, expected ? checkedMedia.get(expected) : undefined)
     checkedMedia.set(doc, media)
     const db = await getDatabase()
     if (!db) {
@@ -558,7 +590,7 @@ export function createProjectStorage() {
     const importedLinks = batch.links.map(parseMapLinkV2)
     const importedMaps = batch.maps.map(({ doc, containerId }) => {
       const world = parseWorldBlueprint(doc)
-      return { world, media: checkProjectMedia(world), summary: makeMapSummary(world, containerId) }
+      return { world, media: collectProjectMedia(world, readBinary), summary: makeMapSummary(world, containerId) }
     })
     const importedWorlds = new Map(importedMaps.map(({ world }) => [world.id, world]))
     const db = await getDatabase()
@@ -610,6 +642,7 @@ export function createProjectStorage() {
   }
 
   return {
+    usesIndexedDB: async () => !!await getDatabase(),
     listProjects, listDirectory, loadProject, saveProject, deleteProject, duplicateProject, renameProject, moveProject,
     createContainer, renameContainer, moveContainer, deleteContainer, putMapLink, loadMapLink, deleteMapLink, importDirectory,
   }

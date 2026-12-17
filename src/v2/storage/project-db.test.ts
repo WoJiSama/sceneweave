@@ -2,6 +2,8 @@ import { Dexie } from 'dexie'
 import { IDBDatabase, IDBFactory, IDBKeyRange } from 'fake-indexeddb'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, WorldStore } from '@sceneweave/core'
+import { dataUrlFromBytes } from './archive-io.js'
+import { saveEditorSnapshot, type SnapshotReply } from './project-autosave.js'
 import {
   createProjectStorage, getIncomingMapLinks, ProjectSaveConflictError, resolveMapLocation,
   type MapContainerV2, type MapLinkV2,
@@ -23,6 +25,34 @@ afterEach(() => {
 })
 
 describe('map directory storage', () => {
+  it('saves large snapshots locally when workers are unavailable and never retries a dispatched conflict', async () => {
+    useDatabase()
+    const storage = createProjectStorage()
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 4096 }, (_, i) => ({
+      id: 'cargo-' + i, floorId: doc.floors[0].id, positionMm: { x: i, y: 800 }, name: 'Cargo', category: 'crate',
+      elevationMm: 0, rotationDeg: 0, sizeMm: { width: 400, depth: 400, height: 600 }, layer: 'object', visibility: 'public',
+    }))
+    const first = new WorldStore(doc).getSnapshot()
+    const save = vi.spyOn(storage, 'saveProject')
+    const terminate = vi.fn()
+    let ready = false
+    vi.stubGlobal('Worker', class {
+      terminate = terminate
+      onmessage?: (event: { data: SnapshotReply }) => void
+      constructor() { queueMicrotask(() => this.onmessage?.({ data: { status: ready ? 'ready' : 'unavailable' } })) }
+      postMessage() { queueMicrotask(() => this.onmessage?.({ data: { status: 'conflict' } })) }
+    })
+    await saveEditorSnapshot(storage, first, null, null)
+    expect(save).toHaveBeenCalledOnce()
+    ready = true
+    const edited = Object.freeze({ ...first, name: '修改' })
+    await expect(saveEditorSnapshot(storage, edited, undefined, first)).rejects.toBeInstanceOf(ProjectSaveConflictError)
+    expect(terminate).toHaveBeenCalledTimes(2)
+    expect(save).toHaveBeenCalledOnce()
+    expect((await storage.loadProject(first.id))?.name).toBe(first.name)
+  })
+
   it('keeps miniature drafts at root and detaches older drafts when deleting an empty map folder', async () => {
     const indexedDB = useDatabase()
     const storage = createProjectStorage()
@@ -223,6 +253,61 @@ describe('map directory storage', () => {
     damaged.assets.a = { id: 'a', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AQID' }
     await expect(storage.saveProject(damaged, undefined, next)).rejects.toThrow()
     expect(await storage.loadProject(next.id)).toEqual(next)
+  })
+
+  it('checks and hashes large snapshots once in the worker and rejects a damaged replacement before writing', async () => {
+    useDatabase()
+    const storage = createProjectStorage()
+    const doc = createBlankWorld({ theme: 'indoor' })
+    const bytes = new Uint8Array(200 * 1024).fill(32)
+    const header = new DataView(bytes.buffer)
+    ;[0x46546c67, 2, bytes.length, bytes.length - 20, 0x4e4f534a].forEach((v, i) => header.setUint32(i * 4, v, true))
+    bytes.set(new TextEncoder().encode('{"asset":{"version":"2.0"}}'), 20)
+    const mimeType = 'model/gltf-binary'
+    doc.assets.model = { id: 'model', mimeType, dataUrl: dataUrlFromBytes(mimeType, bytes) }
+    const terminate = vi.fn()
+    const scope = { postMessage: vi.fn(), onmessage: async (_event: { data: unknown }) => {} }
+    vi.stubGlobal('self', scope)
+    await import('./project-media.worker.js')
+    vi.stubGlobal('Worker', class {
+      terminate = terminate
+      onmessage?: (event: { data: unknown }) => void
+      postMessage(data: unknown) {
+        scope.postMessage.mockImplementationOnce(result => this.onmessage?.({ data: result }))
+        void scope.onmessage({ data })
+      }
+    })
+    const digest = vi.spyOn(crypto.subtle, 'digest')
+    await storage.saveProject(doc)
+    expect(digest).toHaveBeenCalledTimes(1)
+    expect(terminate).toHaveBeenCalledTimes(1)
+    const loaded = (await storage.loadProject(doc.id))!
+    expect(loaded).toEqual(doc)
+    const edited = { ...loaded, name: '山顶' }
+    await storage.saveProject(edited, undefined, loaded)
+    expect(terminate).toHaveBeenCalledTimes(2)
+    expect(digest).toHaveBeenCalledTimes(2)
+    const damaged = structuredClone(edited)
+    bytes[0] = 0
+    damaged.assets.model.dataUrl = dataUrlFromBytes(mimeType, bytes)
+    await expect(storage.saveProject(damaged, undefined, edited)).rejects.toThrow('GLB')
+    expect(terminate).toHaveBeenCalledTimes(3)
+    expect(await storage.loadProject(doc.id)).toEqual(edited)
+  })
+
+  it('still validates a large embedded asset if the host blocks module workers', async () => {
+    useDatabase()
+    const storage = createProjectStorage()
+    const blocked = vi.fn()
+    vi.stubGlobal('Worker', class {
+      constructor() { blocked(); throw new DOMException('Worker blocked', 'SecurityError') }
+    })
+    const doc = createBlankWorld({ theme: 'indoor' })
+    const mimeType = 'model/gltf-binary'
+    doc.assets.model = { id: 'model', mimeType, dataUrl: dataUrlFromBytes(mimeType, new Uint8Array(200 * 1024)) }
+    await expect(storage.saveProject(doc)).rejects.toThrow('GLB')
+    expect(blocked).toHaveBeenCalledOnce()
+    expect(await storage.loadProject(doc.id)).toBeUndefined()
   })
 
   it.each(['IndexedDB', 'memory'])('rejects a corrupt media batch without creating any maps in %s', async mode => {
