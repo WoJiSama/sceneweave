@@ -2,11 +2,13 @@ import {
   addQuarterTurns, assemblyContentBoundsMm, assemblyPointTransform, assertAssemblyFits, boundsCenterMm, boundsCornersMm,
   boundsOfPointsMm, hasNonFlatHeightfield, isMapGround, type AssemblyContent, type QuarterTurns,
 } from './assembly-geometry.js'
-import { assemblySceneryKeepIssue, createSceneryBaseline, reconcileAssemblyScenery, remapSceneryBaseline, type AssemblySceneryMode } from './assembly-scenery.js'
+import { assemblySceneryKeepIssue, collectUnmodifiedSceneryBindings, createSceneryBaseline, rebaseSceneryBindings, reconcileAssemblyScenery, remapSceneryBaseline, type AssemblySceneryMode } from './assembly-scenery.js'
 import { filterWorldForAudience, pointInPolygonMm, pointInResolvedMask } from './audience.js'
 import { expandedBoundsMm } from './floor-bounds.js'
 import { transformFluidSettingsMm } from './fluid.js'
 import { getMapTokenAssetIds, getTokenFootprintMm } from './map-token.js'
+import { getPackPropLabel, isPackDefaultPropName } from './pack-labels.js'
+import { sameJsonValue } from './safe-json.js'
 import { getTacticalGrid } from './tactical-grid.js'
 import { createWorldIdAllocator, wallLengthMm, worldEntityIds } from './topology.js'
 import type { AssemblyV2, Audience, BoundsMm, EmbeddedAssetV2, FloorV2, Id, PointMm, PropV2, UserLayerV2, Visibility, WorldDocumentV2 } from './world.js'
@@ -21,6 +23,10 @@ export interface AssemblyImportV2 extends AssemblyPlacementV2 {
   sourceFloorId: Id
   sourceUpdatedAt?: number
   includeBaseGround?: boolean
+}
+
+export interface AssemblyUpdateOptions {
+  preserveTheme?: boolean
 }
 
 export type AssemblyReferenceV2 = { floorId: Id; visibility?: Visibility } & ({ openingId: Id } | { pointMm: PointMm })
@@ -385,9 +391,9 @@ function copyPlacement(
 }
 
 /** Preview and commit use the same geometry, elevation, asset and collision checks. */
-function requireCompatibleMap(target: WorldDocumentV2, source: WorldDocumentV2) {
+function requireCompatibleMap(target: WorldDocumentV2, source: WorldDocumentV2, updating = false) {
   if (target.id === source.id) throw new Error('请选择本地库中的另一张地图。可在本图复制已放置的建筑。')
-  if (source.packId !== target.packId || source.packId === 'miniatures') throw new Error('两张地图需要使用同一个地图主题，才能保留地面和材质。')
+  if ((!updating && source.packId !== target.packId) || source.packId === 'miniatures' || target.packId === 'miniatures') throw new Error('两张地图需要使用同一个地图主题，才能保留地面和材质。')
   if (source.floors.some(hasNonFlatHeightfield)) throw new Error('来源地图有起伏地表。请先把建筑拆成平整的独立地图。')
 }
 
@@ -518,10 +524,64 @@ function assertNoScriptReferences(doc: WorldDocumentV2, ids: ReadonlySet<Id>, me
   }
 }
 
+/** Match source scenery by its persisted binding and structural members by name or geometry. */
+function updateAssemblyTheme(
+  before: WorldDocumentV2, group: AssemblyV2, previous: AssemblyContent, after: WorldDocumentV2, incoming: AssemblyContent,
+  sourcePackId: string, preserveTheme: boolean,
+): WorldDocumentV2 {
+  const bindings = collectUnmodifiedSceneryBindings(after)
+  const previousProps = new Map(previous.props.map(prop => [prop.id, prop]))
+  const propsBySource = new Map(group.scenery?.props.map(binding => [binding.sourceId, binding.localId === undefined ? undefined : previousProps.get(binding.localId)]))
+  const fresh = after.assemblies?.find(item => item.id === group.id)
+  const propsByLocal = new Map(fresh?.scenery?.props.map(binding => [binding.localId, propsBySource.get(binding.sourceId)]))
+  const roomIds = new Map<Id, Id>()
+  const geometry = (entity: object) => {
+    if ('polygonMm' in entity) return entity.polygonMm
+    if ('centerlineMm' in entity) return entity.centerlineMm
+    if ('startMm' in entity && 'endMm' in entity) return [entity.startMm, entity.endMm]
+  }
+  const migrate = <T extends { id: Id; packId?: string }>(entities: T[], originals: T[], kind: keyof AssemblyContent): T[] => {
+    const remaining = new Set(originals)
+    return entities.map(entity => {
+      let original: T | undefined
+      if (preserveTheme) {
+        if (kind === 'props' && group.scenery) original = propsByLocal.get(entity.id) as T | undefined
+        else {
+          original = [...remaining].find(item => 'name' in entity && 'name' in item && entity.name === item.name)
+            ?? [...remaining].find(item => geometry(entity) !== undefined && sameJsonValue(geometry(entity), geometry(item)))
+          if (!original && kind === 'walls' && 'roomIds' in entity) original = [...remaining].find(item => 'roomIds' in item
+            && sameJsonValue((entity.roomIds as Id[]).map(id => roomIds.get(id)).toSorted(), (item.roomIds as Id[]).toSorted()))
+          original ??= [...remaining].find(item => !('kind' in entity) || ('kind' in item && entity.kind === item.kind))
+        }
+      }
+      if (original) remaining.delete(original)
+      if (kind === 'rooms' && original) roomIds.set(entity.id, original.id)
+      const packId = preserveTheme ? original?.packId : entity.packId ?? (sourcePackId !== before.packId ? sourcePackId : undefined)
+      const next = { ...entity }
+      if (packId === undefined) delete next.packId
+      else next.packId = packId
+      if ('category' in next) {
+        const prop = next as T & PropV2
+        if (!prop.token && !prop.modelAssetId && !prop.textureAssetId && !prop.sideTextureAssetId
+          && (prop.nameOrigin === 'catalog' || (prop.nameOrigin === undefined
+            && isPackDefaultPropName(prop.name, prop.category, entity.packId ?? sourcePackId)))) {
+          prop.name = getPackPropLabel(packId ?? before.packId, prop.category)
+        }
+      }
+      return next
+    })
+  }
+  const rooms = migrate(incoming.rooms, previous.rooms, 'rooms')
+  const content = { ...incoming, rooms, buildings: migrate(incoming.buildings, previous.buildings, 'buildings'),
+    walls: migrate(incoming.walls, previous.walls, 'walls'), props: migrate(incoming.props, previous.props, 'props'),
+    paths: migrate(incoming.paths, previous.paths, 'paths'), terrainAreas: migrate(incoming.terrainAreas, previous.terrainAreas, 'terrainAreas') }
+  return rebaseSceneryBindings(replaceContent(after, incoming, content), bindings)
+}
+
 /** Check known references before replacing geometry whose regenerated IDs cannot be reused. */
 export function planAssemblyUpdate(
   doc: WorldDocumentV2, id: Id, source: WorldDocumentV2, updatedAt: number, references: readonly AssemblyReferenceV2[],
-  mode: AssemblySceneryMode = 'source', reservedIds?: ReadonlySet<Id>,
+  mode: AssemblySceneryMode = 'source', reservedIds?: ReadonlySet<Id>, options: AssemblyUpdateOptions = {},
 ) {
   const root = findAssembly(doc, id)
   const origin = root.source
@@ -532,7 +592,7 @@ export function planAssemblyUpdate(
   if (!originAnchor || !source.floors.some(floor => floor.id === origin.floorId)) {
     throw new Error('找不到初始对齐楼层或锚点。新版可另存为副本。')
   }
-  requireCompatibleMap(doc, source)
+  requireCompatibleMap(doc, source, true)
   if (mode === 'keep-local') {
     const issue = assemblySceneryKeepIssue(doc, root, source)
     if (issue) throw new Error(issue)
@@ -554,6 +614,10 @@ export function planAssemblyUpdate(
   const result = copyPlacement(withoutGroup, sourceSpatialContent(source, !!origin.includeBaseGround), root, origin.floorId,
     originAnchor, { parentId: root.parentId, source: { ...origin, updatedAt }, replace: root }, reserved)
   const freshContent = assemblyMembers(result.doc, result.assembly).content
+  if (source.packId !== doc.packId) {
+    result.doc = updateAssemblyTheme(doc, root, content, result.doc, freshContent, source.packId, options.preserveTheme ?? true)
+  }
+  result.assembly = findAssembly(result.doc, root.id)
   const overlay = reconcileAssemblyScenery(doc, root, content, result.doc, result.assembly.scenery!, freshContent.rooms, result.alignedFloors, mode)
   result.assembly.scenery = overlay.scenery
   for (const entity of overlay.retainedIds) replacedIds.delete(entity)

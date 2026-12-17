@@ -117,6 +117,44 @@ export function remapSceneryBaseline(
   return { version: 1, props: remap(scenery.props, ids.props), notes: remap(scenery.notes, ids.notes) }
 }
 
+type UnmodifiedSceneryBindings = ReadonlyMap<Id, ReadonlySet<Id>>
+
+/** Capture untouched bindings before a global appearance migration. Deletions remain untouched. */
+export function collectUnmodifiedSceneryBindings(doc: WorldDocumentV2): UnmodifiedSceneryBindings {
+  const result = new Map<Id, Set<Id>>()
+  const entities = new Map<Id, SceneryEntity>([...doc.props, ...doc.notes].map(entity => [entity.id, entity]))
+  const media = new Map<string, string>()
+  for (const group of doc.assemblies ?? []) {
+    if (!group.scenery) continue
+    const fingerprint = fingerprintScenery(doc, group, media)
+    const ids = new Set<Id>()
+    for (const binding of [...group.scenery.props, ...group.scenery.notes]) {
+      const entity = binding.localId === undefined ? undefined : entities.get(binding.localId)
+      if (entity && binding.layerId === entity.layerId && binding.footprintMode === footprintMode(entity)
+        && binding.fingerprint === fingerprint(entity)) ids.add(entity.id)
+    }
+    if (ids.size) result.set(group.id, ids)
+  }
+  return result
+}
+
+/** Recompute only baselines proven unmodified before migration, retaining genuine overrides. */
+export function rebaseSceneryBindings(doc: WorldDocumentV2, bindings: UnmodifiedSceneryBindings): WorldDocumentV2 {
+  if (!bindings.size) return doc
+  const entities = new Map<Id, SceneryEntity>([...doc.props, ...doc.notes].map(entity => [entity.id, entity]))
+  const media = new Map<string, string>()
+  return { ...doc, assemblies: doc.assemblies?.map(group => {
+    const ids = bindings.get(group.id)
+    if (!ids || !group.scenery) return group
+    const fingerprint = fingerprintScenery(doc, group, media)
+    const rebase = (items: AssemblySceneryBindingV2[]) => items.map(binding => {
+      const entity = binding.localId === undefined || !ids.has(binding.localId) ? undefined : entities.get(binding.localId)
+      return entity ? { ...binding, fingerprint: fingerprint(entity) } : binding
+    })
+    return { ...group, scenery: { ...group.scenery, props: rebase(group.scenery.props), notes: rebase(group.scenery.notes) } }
+  }) }
+}
+
 function sceneryName(entity?: SceneryEntity): string {
   const name = entity && ('name' in entity ? entity.name : entity.title || entity.text)
   return name?.trim().slice(0, 100) || '未命名'

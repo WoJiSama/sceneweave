@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
+import { collectViewPackIds, filterWorldForAudience, pointInPolygonMm } from './audience.js'
 import { WorldStore } from './commands.js'
 import type { ExporterPlugin, ThemePack3D } from './pack.js'
 import { PackRegistry } from './registry.js'
@@ -172,6 +172,25 @@ describe('audience filtering', () => {
     const covered = filterWorldForAudience(doc, 'player')
     expect(maskContains(covered.privacyMasks, { x: 5000, y: 700 })).toBe(true)
     expect(covered.notes.map(note => note.text)).not.toContain('Secret stash')
+  })
+
+  it('does not expose pack IDs carried only by a hidden room, its occupant or its shared wall', () => {
+    const doc = world()
+    doc.packId = 'fantasy-medieval'
+    const hiddenRoom = doc.rooms.find(room => room.id === 'vault')!
+    hiddenRoom.packId = 'cyberpunk-industrial'
+    doc.walls.find(item => item.id === 'shared')!.packId = 'cyberpunk-industrial'
+    doc.props.push(prop('cyber-vault-prop', 5000, { roomId: hiddenRoom.id, packId: 'cyberpunk-industrial' }))
+
+    const playerView = filterWorldForAudience(doc, 'player')
+    const playerSharedWall = playerView.walls.find(item => item.id === 'shared')!
+    expect(playerView.rooms.map(room => room.id)).not.toContain(hiddenRoom.id)
+    expect(playerView.props.map(item => item.id)).not.toContain('cyber-vault-prop')
+    expect(playerSharedWall.roomIds).toEqual(['lobby'])
+    expect(playerSharedWall.packId).toBeUndefined()
+    expect(collectViewPackIds([playerView])).toContain('fantasy-medieval')
+    expect(collectViewPackIds([playerView])).not.toContain('cyberpunk-industrial')
+    expect(collectViewPackIds([filterWorldForAudience(doc, 'gm')])).toContain('cyberpunk-industrial')
   })
 
   it('isolates an explicit floor and uses geometry when its stored bounds are empty', () => {

@@ -1,6 +1,10 @@
 export * from './world.js'
 export * from './visuals.js'
-export * from './validate.js'
+export {
+  assertSafeJsonKeys, districtGenerationPacksSchema, environmentPaintSchema, environmentSchema, fluidSettingsSchema, frontageSchema, mapTokenAppearanceSchema, nameOriginSchema,
+  naturalSurfaceSchema, parseWorldBlueprint, propSchema, roofSchema, serializeWorldBlueprint, streetPatternSchema, tacticalGridSchema,
+  terrainHeightfieldSchema, tokenFootprintSchema, userLayerSchema,
+} from './validate.js'
 export { sameJsonValue } from './safe-json.js'
 export * from './audience.js'
 export * from './commands.js'
@@ -24,6 +28,7 @@ export * from './fluid.js'
 export { bridgeRailIds } from './bridge-rails.js'
 export * from './natural-surface.js'
 export * from './pack.js'
+export * from './pack-labels.js'
 export * from './registry.js'
 export * from './extensions.js'
 export * from './starter-scenes.js'

@@ -9,6 +9,7 @@ export interface AddRoomInput {
   floorId: Id
   polygonMm: PointMm[]
   layerId?: Id
+  packId?: string
   name?: string
   purpose?: string
   elevationMm?: number
@@ -37,6 +38,33 @@ const EPSILON_MM = 1e-6
 export const DEFAULT_WALL_THICKNESS_MM = 220
 export const DEFAULT_WALL_HEIGHT_MM = 2700
 export const DEFAULT_WALL_STYLE: WallStyleKind = 'tavern-masonry'
+
+/** Copy a wall finish together with its dimensions, ownership layer and explicit theme. */
+export function inheritWallAppearance(wall: WallV2, source: Pick<WallV2, 'style' | 'heightMm' | 'thicknessMm' | 'elevationMm' | 'blocksSight' | 'blocksMovement' | 'layerId' | 'packId'>): WallV2 {
+  const next = { ...wall, style: source.style, heightMm: source.heightMm, thicknessMm: source.thicknessMm,
+    elevationMm: source.elevationMm, blocksSight: source.blocksSight, blocksMovement: source.blocksMovement }
+  for (const key of ['layerId', 'packId'] as const) {
+    if (source[key] === undefined) delete next[key]
+    else next[key] = source[key]
+  }
+  return next
+}
+
+function roomExteriorAppearance(wall: WallV2, room: RoomV2): WallV2 {
+  return inheritWallAppearance(wall, { ...wall, packId: room.packId, layerId: room.layerId,
+    style: room.frontage?.wallStyle ?? wall.style })
+}
+
+function buildingRoomAppearance(building: BuildingV2, rooms: readonly RoomV2[]): BuildingV2 {
+  if (!rooms.length) return building
+  const packId = rooms.every(room => room.packId === rooms[0].packId) ? rooms[0].packId : undefined
+  const next = { ...building }
+  if (packId === undefined) delete next.packId
+  else next.packId = packId
+  const frontage = rooms.length === 1 ? rooms[0].frontage : undefined
+  if (frontage) Object.assign(next, { wallStyle: frontage.wallStyle, roof: frontage.roof })
+  return next
+}
 
 type WallSegment = Pick<WallV2, 'startMm' | 'endMm'>
 
@@ -270,14 +298,19 @@ function sharedWallSpans(wall: WallV2, spans: Span[], roomId: Id, allocate: (kin
   }
   if (frame.length - cursor > EPSILON_MM) segments.push({ from: cursor, to: frame.length, shared: false })
   const roomIds = [...wall.roomIds, roomId]
-  if (segments.length === 1) return [{ ...wall, roomIds }]
+  const finish = (piece: WallV2) => {
+    const next = inheritWallAppearance(piece, wall)
+    if (next.roomIds.length >= 2) delete next.packId
+    return next
+  }
+  if (segments.length === 1) return [finish({ ...wall, roomIds })]
 
   const pieces = segments.flatMap(segment => {
     const startMm = roundPointMm(pointAt(frame, segment.from))
     const endMm = roundPointMm(pointAt(frame, segment.to))
     if (samePoint(startMm, endMm)) return []
     const id = samePoint(startMm, wall.startMm) ? wall.id : allocate('wall')
-    const piece: WallV2 = { ...wall, id, startMm, endMm, roomIds: segment.shared ? roomIds : wall.roomIds, openings: [] }
+    const piece = finish({ ...wall, id, startMm, endMm, roomIds: segment.shared ? roomIds : wall.roomIds, openings: [] })
     return [{ ...segment, piece }]
   })
   for (const opening of wall.openings) {
@@ -351,7 +384,7 @@ function groupBuilding(
     id, floorId: room.floorId, name: `Building ${doc.buildings.length + 1}`,
     roomIds: members, visibility, wallStyle: style, roof: roofForWallStyle(style),
   }
-  return { building, mergedIds }
+  return { building: buildingRoomAppearance(building, [...floorRooms.filter(other => roomIds.has(other.id)), room]), mergedIds }
 }
 
 export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput, reservedIds?: ReadonlySet<Id>): {
@@ -363,6 +396,7 @@ export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput
   const room: RoomV2 = {
     id: allocate('room'), floorId: floor.id, name: input.name ?? 'Room', purpose: input.purpose ?? '',
     ...(input.layerId !== undefined && { layerId: input.layerId }),
+    ...(input.packId !== undefined && { packId: input.packId }),
     polygonMm: roomRing(input.polygonMm, 0), elevationMm: input.elevationMm ?? floor.elevationMm,
     floorMaterial: input.floorMaterial ?? 'wood-floor', visibility: input.visibility ?? 'public',
     floorTextureAssetId: input.floorTextureAssetId,
@@ -392,7 +426,7 @@ function inheritExteriorWall(wall: WallV2, sources: readonly RoomWallSource[]): 
       || (samePoint(frame.startMm, wall.endMm) && samePoint(frame.endMm, wall.startMm))
     if (exact && source.wall.roomIds.length === 1) {
       // Keep the original direction, wall ID, and even fractional offsets on diagonal walls.
-      return { ...source.wall, startMm: frame.startMm, endMm: frame.endMm, buildingId: wall.buildingId }
+      return inheritWallAppearance({ ...source.wall, startMm: frame.startMm, endMm: frame.endMm, buildingId: wall.buildingId }, source.wall)
     }
     if (!collinear(frame, wall)) continue
     const a = along(frame, wall.startMm), b = along(frame, wall.endMm)
@@ -402,10 +436,7 @@ function inheritExteriorWall(wall: WallV2, sources: readonly RoomWallSource[]): 
       original = source.wall
     }
   }
-  return original ? {
-    ...wall, layerId: original.layerId, style: original.style, thicknessMm: original.thicknessMm,
-    heightMm: original.heightMm, elevationMm: original.elevationMm, blocksSight: original.blocksSight, blocksMovement: original.blocksMovement,
-  } : wall
+  return original ? inheritWallAppearance(wall, original) : wall
 }
 
 function resolveRoomBoundary(ring: readonly PointMm[], floorWalls: readonly WallV2[], minAreaMm2: number) {
@@ -496,6 +527,7 @@ function insertRoomWithSharedWalls(
   const newWalls = exterior.map(segment => inheritExteriorWall({
     ...segment, id: allocate('wall'), floorId, buildingId, roomIds: [roomId], openings: [],
     ...(room.layerId !== undefined && { layerId: room.layerId }),
+    ...(room.packId !== undefined && { packId: room.packId }),
     thicknessMm: defaults.wallThicknessMm ?? DEFAULT_WALL_THICKNESS_MM,
     heightMm: defaults.wallHeightMm ?? DEFAULT_WALL_HEIGHT_MM, elevationMm: room.elevationMm,
     style: defaults.wallStyle ?? building.wallStyle, blocksSight: true, blocksMovement: true,
@@ -523,7 +555,8 @@ function detachRoomWalls(walls: readonly WallV2[], roomId: Id, floorId?: Id, roo
     const roomIds = wall.roomIds.filter(id => id !== roomId)
     if (!roomIds.length) return []
     const owner = roomIds.length === 1 ? rooms?.find(room => room.id === roomIds[0]) : undefined
-    return [{ ...wall, roomIds, style: owner?.frontage?.wallStyle ?? wall.style }]
+    const next = { ...wall, roomIds }
+    return [owner ? roomExteriorAppearance(next, owner) : next]
   })
 }
 
@@ -588,7 +621,8 @@ export function reshapeRoomWithSharedWalls(
     const detached = {
       ...doc, rooms: doc.rooms.filter(other => other !== room), walls: detachRoomWalls(doc.walls, roomId, room.floorId, doc.rooms),
       buildings: doc.buildings.map(other => other.roomIds.includes(roomId)
-        ? { ...other, roomIds: other.roomIds.filter(id => id !== roomId) } : other),
+        ? buildingRoomAppearance({ ...other, roomIds: other.roomIds.filter(id => id !== roomId) },
+          doc.rooms.filter(member => member.id !== roomId && other.roomIds.includes(member.id))) : other),
     }
     const exclusive = originals.filter(({ wall }) => wall.roomIds.length === 1)
     const reference = (exclusive.find(({ wall }) => wall.style === building?.wallStyle) ?? exclusive[0] ?? originals[0])?.wall
@@ -601,8 +635,8 @@ export function reshapeRoomWithSharedWalls(
       changedRoom.frontage = { ...room.frontage, roof: { ...room.frontage.roof, chimneyPositionMm: translatePointMm(chimney, offset) } }
     }
     const { doc: next, buildingId } = insertRoomWithSharedWalls(detached, changedRoom, createWorldIdAllocator(doc, reservedIds),
-      defaults, { building, walls: originals.map(source => source.wall.roomIds.length === 2 && room.frontage
-        ? { ...source, wall: { ...source.wall, style: room.frontage.wallStyle } } : source) })
+      defaults, { building, walls: originals.map(source => source.wall.roomIds.length >= 2
+        ? { ...source, wall: roomExteriorAppearance(source.wall, room) } : source) })
     const standalone = next.buildings.find(item => item.id === buildingId && item.roomIds.length === 1)
     if (standalone && changedRoom.frontage) {
       standalone.roof = changedRoom.frontage.roof
@@ -654,10 +688,7 @@ export function removeRoomFromTopology(doc: WorldDocumentV2, roomId: Id): WorldD
   const buildings = doc.buildings.flatMap(building => {
     if (!building.roomIds.includes(roomId) && building.id !== removed.buildingId) return [building]
     const roomIds = building.roomIds.filter(id => id !== roomId)
-      if (roomIds.length) {
-        const remaining = roomIds.length === 1 ? doc.rooms.find(room => room.id === roomIds[0])?.frontage : undefined
-        return [{ ...building, roomIds, ...(remaining && { roof: remaining.roof, wallStyle: remaining.wallStyle }) }]
-      }
+    if (roomIds.length) return [buildingRoomAppearance({ ...building, roomIds }, doc.rooms.filter(room => roomIds.includes(room.id)))]
     emptyBuildings.add(building.id)
     return []
   })

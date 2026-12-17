@@ -409,4 +409,21 @@ describe('map assemblies', () => {
     expect(published.props[0].id).not.toBe(prop.id)
     expect(planAssemblyUpdate(published, group.id, source.getSnapshot(), 43, [], 'keep-local').sceneryChanges).toEqual([])
   })
+
+  it('retains the placed building theme during a default source update after the map theme changes', () => {
+    const source = new WorldStore(inn().doc)
+    const store = new WorldStore(street())
+    const group = store.placeAssembly(source.getSnapshot(), placement)
+    expect(store.switchPack('modern-urban', { syncBuildings: false, syncProps: false, syncSurfaces: false })).toBe(true)
+
+    const frozen = store.getSnapshot()
+    const targetRoom = frozen.rooms.find(room => room.layerId === group.editLayerId)!
+    expect(frozen.packId).toBe('modern-urban')
+    expect(targetRoom.packId).toBe('fantasy-medieval')
+    source.updateRoom(source.getSnapshot().rooms[0].id, { name: 'Updated Assembly Room' })
+
+    const planned = planAssemblyUpdate(frozen, group.id, source.getSnapshot(), 41, [])
+    expect(planned.doc.rooms.find(room => room.layerId === group.editLayerId)?.packId).toBe(targetRoom.packId)
+    expect(planned.doc.packId).toBe('modern-urban')
+  })
 })

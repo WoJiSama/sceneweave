@@ -4,6 +4,7 @@ import type {
   RoofMaterialKind,
   TimeOfDay,
   TownRoofTone,
+  WeatheringLevel,
   WallStyleKind,
   WeatherKind,
   WorldViewV2,
@@ -95,6 +96,8 @@ export interface PropBuildContext<TTexture = unknown> {
   embeddedTexture?: TTexture
   /** Quality tier for LOD / shadow detail. */
   quality: 'high' | 'balanced'
+  weathering?: number
+  weatheringLevel?: WeatheringLevel
 }
 
 /** Palette for procedural banks. Theme packs own these colours even when they have no painted shoreline assets. */
@@ -125,11 +128,37 @@ export interface TownMaterials3D<TTexture = unknown> {
   wall: MaterialTriple<TTexture>
   roof: MaterialTriple<TTexture>
   terrace: MaterialTriple<TTexture>
+  /** Masonry wall dado material used on the ground storey. */
+  groundDado?: MaterialTriple<TTexture>
   trimColor: string
   sillColor: string
   doorColor: string
   glassColor: string
   ironColor: string
+  beamColor?: string
+}
+
+export interface TownMaterialsContext {
+  roofMaterial?: RoofMaterialKind
+  weatheringLevel?: WeatheringLevel
+  variant?: number
+}
+
+export interface TownFrontageStyle3D {
+  windowStyle?: 'medieval-mullion' | 'tall-sash' | 'modern-panel'
+  storeyTrim?: 'timber-beam' | 'stone-belt' | 'metal-band'
+  cornerStyle?: 'timber-post' | 'stone-quoin' | 'flat-pilaster'
+  terraceRailing?: 'timber-post-rail' | 'stone-parapet' | 'iron-bar'
+  stairhouseStyle?: 'pitched-timber' | 'flat-box'
+  groundDadoHeightMm?: number
+  roofTrimColor?: string
+}
+
+export interface BridgeStyle3D {
+  railingStyle?: 'heavy-timber' | 'standard' | 'metal'
+  stoneAbutments?: boolean
+  abutmentColor?: string
+  plankToneSpread?: number
 }
 
 export interface ThemePack3D<TThree = unknown, TObject = unknown, TTexture = unknown> {
@@ -151,7 +180,9 @@ export interface ThemePack3D<TThree = unknown, TObject = unknown, TTexture = unk
     trimColor: string
   }
   getFacadeStyle?(style: WallStyleKind): FacadeStyle3D | undefined
-  getTownMaterials?(three: TThree, style: WallStyleKind, tone: TownRoofTone): TownMaterials3D<TTexture>
+  getTownFrontageStyle?(): TownFrontageStyle3D
+  getBridgeStyle?(): BridgeStyle3D
+  getTownMaterials?(three: TThree, style: WallStyleKind, tone: TownRoofTone, context?: TownMaterialsContext): TownMaterials3D<TTexture>
   /** Opt in only for static meshes determined by the seed, category, size, quality, tint and decoration flag.
    * Shared resources live inside one mounted view. Each prop still has a separate scene node. */
   canShareSeededModel?(prop: PropV2): boolean

@@ -28,8 +28,11 @@ const propCategory = z.enum([
   'grass-tuft', 'flower-patch', 'boulder', 'fallen-log', 'tent', 'campfire', 'bedroll', 'trail-sign',
   'rucksack', 'map-roll', 'bridge-rail', 'sarcophagus', 'grave-slab', 'broken-statue', 'stone-altar',
   'brazier', 'candle-cluster', 'burial-urn', 'ceremony-basin', 'column-base', 'fallen-column', 'stone-bench',
-  'rubble-pile', 'iron-cage', 'chain-ring', 'generic',
+  'rubble-pile', 'iron-cage', 'chain-ring', 'street-lamp', 'stone-well', 'handcart', 'notice-board',
+  'wooden-fence', 'hay-bale', 'generic',
 ])
+export const nameOriginSchema = z.enum(['catalog', 'generated', 'custom'])
+export const districtGenerationPacksSchema = z.strictObject({ buildings: id.optional(), props: id.optional(), surfaces: id.optional() })
 const onFloor = { id, floorId: id }
 const layerable = { ...onFloor, layerId: id.optional() }
 export const userLayerSchema = z.object({ id, name: z.string().min(1).max(80), order: mm, visible: z.boolean(), locked: z.boolean(), assemblyId: id.optional() })
@@ -64,9 +67,12 @@ export const tacticalGridSchema = z.object({
   kind: z.enum(['square', 'none', 'hex']), sizeMm: mm.positive(), originMm: pointMm, unit: z.enum(['m', 'ft', 'cell']),
 })
 
+const weatheringSchema = z.enum(['clean', 'lived-in', 'weathered', 'ruined'])
+
 export const environmentSchema = z.object({
   timeOfDay: z.enum(['dawn', 'noon', 'dusk', 'night']),
   weather: z.enum(['clear', 'rain', 'snow', 'fog']),
+  weathering: weatheringSchema.optional(),
   artStyle2D: z.enum(['original', 'handDrawn', 'tea', 'lineArt']),
   sunAzimuthDeg: z.number(),
   sunElevationDeg: z.number(),
@@ -139,17 +145,18 @@ export const roofSchema = z.object({
 })
 
 const buildingSchema = z.object({
-  ...onFloor, name: z.string(), roomIds: z.array(id), wallStyle, roof: roofSchema, visibility,
+  ...onFloor, packId: id.optional(), name: z.string(), roomIds: z.array(id), wallStyle, roof: roofSchema, visibility,
   facade: z.strictObject({ seed: z.number().int().min(0).max(0xffffffff), weathering: z.number().min(0).max(1) }).optional(),
 })
 export const frontageSchema = z.strictObject({
   storeys: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
   roofTone: z.enum(['clay', 'ochre', 'slate', 'teal', 'sage', 'plum']),
   terrace: z.enum(['open', 'garden', 'stairs', 'planters']).optional(),
+  facadeSeed: z.number().int().min(0).max(0xffffffff).optional(),
   wallStyle, roof: roofSchema,
 })
 const roomSchema = z.object({
-  ...layerable, buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
+  ...layerable, packId: id.optional(), buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
   elevationMm: mm, floorMaterial: material, floorTextureAssetId: id.optional(), visibility,
   frontage: frontageSchema.optional(),
 })
@@ -159,7 +166,7 @@ const openingSchema = z.object({
   state: z.enum(['open', 'closed']), locked: z.boolean(), secret: z.boolean(), revealed: z.boolean(),
 })
 const wallSchema = z.object({
-  ...layerable, buildingId: id.optional(), startMm: pointMm, endMm: pointMm,
+  ...layerable, packId: id.optional(), buildingId: id.optional(), startMm: pointMm, endMm: pointMm,
   thicknessMm: mm.positive(), heightMm: mm.positive(), elevationMm: mm, style: wallStyle,
   roomIds: z.array(id), blocksSight: z.boolean(), blocksMovement: z.boolean(), openings: z.array(openingSchema),
 }).superRefine((wall, ctx) => {
@@ -222,7 +229,7 @@ export const fluidSettingsSchema = z.strictObject({
 
 const terrainSchema = z.object({
   townSurface: z.boolean().optional(),
-  ...layerable, kind: z.enum(['ground', 'water']), polygonMm: ringMm, elevationMm: mm,
+  ...layerable, packId: id.optional(), kind: z.enum(['ground', 'water']), polygonMm: ringMm, elevationMm: mm,
   priority: mm, material, textureAssetId: id.optional(), visibility, fluid: fluidSettingsSchema.optional(), fluidContact: fluidContactBank.optional(),
 }).superRefine((area, ctx) => {
   if (area.kind === 'ground') {
@@ -241,7 +248,7 @@ const terrainSchema = z.object({
 })
 const pathSchema = z.object({
   townSurface: z.boolean().optional(),
-  ...layerable, kind: z.enum(['road', 'bridge', 'stairs', 'ramp']), centerlineMm: z.array(pointMm).min(2),
+  ...layerable, packId: id.optional(), kind: z.enum(['road', 'bridge', 'stairs', 'ramp']), centerlineMm: z.array(pointMm).min(2),
   widthMm: mm.positive(), elevationMm: mm, fromElevationMm: mm.optional(), toElevationMm: mm.optional(),
   stepCount: mm.min(2).max(64).optional(), railing: z.boolean().optional(), material, visibility,
 })
@@ -265,7 +272,7 @@ const mapTokenSchema = z.object({
 })
 
 export const propSchema = z.object({
-  ...layerable, name: z.string(), category: propCategory, positionMm: pointMm, elevationMm: mm, rotationDeg: z.number(),
+  ...layerable, packId: id.optional(), name: z.string(), nameOrigin: nameOriginSchema.optional(), category: propCategory, positionMm: pointMm, elevationMm: mm, rotationDeg: z.number(),
   sizeMm: propSizeMm, scale: z.number().positive().optional(),
   modelSeed: z.number().int().min(0).max(0xffffffff).optional(),
   sightlineSegmentsMm: z.array(z.tuple([pointMm, pointMm]).refine(([a, b]) => a.x !== b.x || a.y !== b.y,
@@ -292,7 +299,7 @@ const localProp = propSchema.omit({
   id: true, floorId: true, layerId: true, visibility: true, roomId: true, token: true, extras: true,
 }).strict()
 const streetHouse = z.strictObject({
-  name: z.string().max(180), purpose: z.string().max(180), rule: z.enum(['repeat', 'unique']),
+  name: z.string().max(180), packId: id.optional(), purpose: z.string().max(180), rule: z.enum(['repeat', 'unique']),
   vary: z.boolean(), yardDepthMm: mm.min(0).max(20000), positionMm: pointMm,
   polygonMm: ringMm.max(128).refine(points => points.length <= 128 && isSimpleRingMm(points, 0)), floorMaterial: material, floorTextureAssetId: id.optional(),
   wallStyle, wallHeightMm: mm.positive(), wallThicknessMm: mm.positive(), roof: roofSchema,
@@ -316,14 +323,14 @@ export const streetPatternSchema = z.strictObject({
 const districtSchema = z.strictObject({
   areaId: id, floorId: id, anchorMm: pointMm, kind: z.enum(['meadow', 'forest', 'village']),
   seed: mm, density: mm.min(0).max(100), roadId: id.optional(), roadAnchorMm: pointMm.optional(), side: z.enum(['left', 'right', 'both']),
-  pattern: streetPatternSchema.optional(),
+  pattern: streetPatternSchema.optional(), generationPacks: districtGenerationPacksSchema.optional(),
   members: z.array(z.strictObject({
     kind: z.enum(['prop', 'room', 'yard']), slot: z.string().min(1).max(160), entityId: id.optional(),
     clearedId: id.optional(), pinned: z.boolean().optional(),
   })).max(50_000),
 })
 
-const worldSchema = z.object({
+const worldFields = z.object({
   format: z.literal('sceneweave-world'), schemaVersion: z.literal(2), id, name: z.string(), packId: id,
   grid: tacticalGridSchema.optional(),
   layers: z.array(userLayerSchema).max(4096).refine(layers => layers.filter(layer => !layer.assemblyId).length <= 64).optional(),
@@ -335,7 +342,9 @@ const worldSchema = z.object({
   paths: z.array(pathSchema), props: z.array(propSchema), lights: z.array(lightSchema),
   privacyMasks: z.array(maskSchema), notes: z.array(noteSchema), assets: z.record(id, assetSchema), extras,
   extensions: z.record(z.string(), z.unknown()).optional(),
-}).superRefine((doc, ctx) => {
+})
+
+function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
   const exteriors = new Set(doc.rooms.filter(r => r.purpose === 'district-exterior').map(r => r.id))
   if (exteriors.size && (doc.props.some(p => p.roomId && exteriors.has(p.roomId)) ||
     doc.lights.some(p => p.roomId && exteriors.has(p.roomId)) ||
@@ -439,7 +448,37 @@ const worldSchema = z.object({
       ctx.addIssue({ code: 'custom', path: ['props', index, 'token', 'appearance'], message: 'Expected embedded assets for every token pose' })
     }
   }
-})
+}
+
+const worldSchema = worldFields.superRefine(checkWorldRelations)
+
+/** Internal command path only. WorldStore owns the frozen, already parsed
+ * previous snapshot. Reuse its rows by reference, never by id or value.
+ * Reassemble the full array BEFORE the world's cross-entity checks run. */
+export function parseWorldEdit(before: WorldDocumentV2, next: WorldDocumentV2): WorldDocumentV2 {
+  const original = next.props === before.props ? undefined : new Set(before.props)
+  const indices: number[] = []
+  const props = next.props
+  const changed = original ? props.filter((prop, i) => {
+    if (original.has(prop)) return false
+    indices.push(i)
+    return true
+  }) : []
+  const input = { ...next, extensions: undefined, props: changed }
+  assertSafeJsonKeys(input)
+  const schema = worldFields.extend({
+    props: z.array(propSchema).transform(rows => {
+      if (!original) return before.props
+      const result = props.slice()
+      for (let i = 0; i < rows.length; i++) result[indices[i]] = rows[i]
+      return result
+    }),
+  }).superRefine(checkWorldRelations)
+  const parsed = schema.parse(input)
+  if (before.extensions !== undefined) parsed.extensions = before.extensions
+  else delete parsed.extensions
+  return parsed
+}
 
 export function parseWorldBlueprint(input: unknown, options?: ExtensionOptions): WorldDocumentV2 {
   const value: unknown = typeof input === 'string' ? JSON.parse(input) : input

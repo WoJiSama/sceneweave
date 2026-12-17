@@ -68,6 +68,7 @@ export function insertBuildingStamp(
   }
   if (stamp.frontage) placed.frontage = { ...stamp.frontage, roof, wallStyle: room.wallStyle ?? building.wallStyle }
   if (!joined.length) {
+    if (placed.packId !== undefined) building.packId = placed.packId
     building.roof = roof
     if (stamp.facade) building.facade = stamp.facade
     building.name = room.name ?? building.name

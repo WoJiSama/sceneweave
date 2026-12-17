@@ -4,7 +4,7 @@ import { translatePointMm } from './drawing.js'
 import { sameJsonValue } from './safe-json.js'
 import type { DistrictV2, Id, PathV2, PointMm, RoofSpecV2, StreetPatternV2, TerrainAreaV2, WallV2, WorldDocumentV2 } from './world.js'
 
-export type DistrictEdit = Pick<DistrictV2, 'areaId' | 'kind' | 'side' | 'density' | 'seed' | 'roadId' | 'pattern'> & {
+export type DistrictEdit = Pick<DistrictV2, 'areaId' | 'kind' | 'side' | 'density' | 'seed' | 'roadId' | 'pattern' | 'generationPacks'> & {
   patternAssets?: WorldDocumentV2['assets']
   /** Only used to adopt the original hand-built street during the first application. */
   sourceStreet?: { roadId: Id; anchorMm: PointMm; roomIds: Id[]; propIds: Id[]; keepIds?: Id[] }
@@ -17,6 +17,11 @@ export type DistrictEdit = Pick<DistrictV2, 'areaId' | 'kind' | 'side' | 'densit
 
 /** Studio supplies the generator. Core owns validation, identity reservation and history. */
 export type DistrictPlanner = (doc: WorldDocumentV2, edit: DistrictEdit, reserved: ReadonlySet<Id>) => WorldDocumentV2
+
+/** Each generation category follows the map unless explicitly frozen by a migration. */
+export function resolveDistrictGenerationPack(district: Pick<DistrictV2, 'generationPacks'>, kind: keyof NonNullable<DistrictV2['generationPacks']>, docPackId: string): string {
+  return district.generationPacks?.[kind] ?? docPackId
+}
 
 export function streetPatternAssets(pattern: StreetPatternV2): Set<Id> {
   const ids = new Set<Id>()

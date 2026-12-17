@@ -2,10 +2,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
 import { buildDefaultPropSightlinesMm, isLayerHidden, isLayerLocked, transformPropSightlinesToWorldMm, WorldStore } from './commands.js'
 import type { BatchEntityRef } from './commands.js'
+import { resolveDistrictGenerationPack } from './district.js'
+import { getPackPropLabel } from './pack-labels.js'
 import { createBlankWorld, createCyberpunkHubStarter } from './starter-scenes.js'
 import { addRoomWithSharedWalls, clampOpeningOnWall, computeClearanceWarnings, distancePointToSegmentMm, wallLengthMm } from './topology.js'
 import { parseWorldBlueprint } from './validate.js'
-import type { EmbeddedAssetV2, LightV2, PointMm, PropV2, TerrainHeightfieldV2, WorldDocumentV2 } from './world.js'
+import type { DistrictV2, EmbeddedAssetV2, LightV2, PointMm, PropV2, TerrainHeightfieldV2, WorldDocumentV2 } from './world.js'
 
 const ground = 'ground'
 const rect = (x0: number, y0: number, x1: number, y1: number): PointMm[] =>
@@ -53,6 +55,218 @@ function expectOpeningAt(doc: WorldDocumentV2, id: string, positionMm: PointMm) 
 }
 
 const image: EmbeddedAssetV2 = { id: 'cargo-image', mimeType: 'image/png', pixelWidth: 2, pixelHeight: 2 }
+
+describe('atomic theme migration', () => {
+  const originalPack = 'fantasy-medieval'
+  const nextPack = 'cyberpunk-industrial'
+  const explicitPack = 'cthulhu-investigation'
+
+  function mixedWorld(): WorldDocumentV2 {
+    const store = new WorldStore(createBlankWorld({ theme: 'indoor', widthMm: 30000, heightMm: 20000 }))
+    const upper = required(store.addFloor({ name: 'Upper', elevationMm: 3000 }))
+    for (const floorId of [ground, upper]) for (const [index, packId] of [undefined, explicitPack].entries()) {
+      const x = 1000 + index * 6000
+      required(store.addRoom({ floorId, packId, name: `Unit ${index}`, purpose: 'district-exterior', polygonMm: rect(x, 1000, x + 4000, 5000) }))
+      required(store.addProp(prop(floorId, { x: x + 1500, y: 8500 }, { packId, category: 'pine-tree',
+        name: getPackPropLabel(packId ?? originalPack, 'pine-tree'), nameOrigin: 'catalog' })))
+      required(store.addTerrainArea({ floorId, packId, kind: 'ground', polygonMm: rect(x, 7000, x + 4000, 11000),
+        elevationMm: 0, priority: 1, material: 'ground-grass', visibility: 'public' }))
+      required(store.addPath({ floorId, packId, kind: 'road', centerlineMm: [{ x, y: 12000 }, { x: x + 4000, y: 12000 }],
+        elevationMm: 0, widthMm: 1000, material: 'path-gravel', visibility: 'public' }))
+    }
+    const doc = store.getSnapshot()
+    const districts: DistrictV2[] = doc.floors.map((floor, index) => {
+      const areas = doc.terrainAreas.filter(item => item.floorId === floor.id)
+      const [yard, area] = areas
+      const road = doc.paths.find(item => item.floorId === floor.id)!
+      const room = doc.rooms.find(item => item.floorId === floor.id)!
+      const item = doc.props.find(item => item.floorId === floor.id)!
+      return { areaId: area.id, floorId: floor.id, anchorMm: { x: 1000, y: 7000 }, kind: 'village', seed: 23, density: 50,
+        roadId: road.id, roadAnchorMm: { x: 1000, y: 12000 }, side: 'left',
+        ...(index && { generationPacks: { buildings: explicitPack, props: explicitPack, surfaces: explicitPack } }),
+        members: [{ kind: 'room', slot: 'home:left:0', entityId: room.id },
+          { kind: 'prop', slot: 'tree:0:0', entityId: item.id },
+          { kind: 'yard', slot: 'street:theme-fixture:yard:0:0', entityId: yard.id, pinned: true },
+          { kind: 'prop', slot: 'tree:0:1', clearedId: `deleted-${index}` }] }
+    })
+    const room = doc.rooms[0], building = doc.buildings[0]
+    districts[0].pattern = { id: 'theme-fixture', name: 'Theme fixture', lengthMm: 10000, roadWidthMm: 1000,
+      roadMaterial: 'path-gravel', lampSpacingMm: 0, scenery: [], houses: [{ name: 'Unit', purpose: 'house', rule: 'repeat',
+        vary: false, yardDepthMm: 0, positionMm: { x: 4000, y: 0 }, polygonMm: rect(-2000, -2000, 2000, 2000),
+        floorMaterial: room.floorMaterial, wallStyle: building.wallStyle, roof: building.roof,
+        wallHeightMm: 2700, wallThicknessMm: 220, openings: [], furniture: [] }] }
+    return { ...doc, districts }
+  }
+
+  const combinations = Array.from({ length: 8 }, (_, bits) => ({ syncProps: !!(bits & 1), syncBuildings: !!(bits & 2), syncSurfaces: !!(bits & 4) }))
+  it.each(combinations)('applies the full option combination $syncProps/$syncBuildings/$syncSurfaces on every floor', options => {
+    const store = new WorldStore(mixedWorld())
+    const before = store.getSnapshot()
+    expect(store.switchPack(nextPack, options)).toBe(true)
+    const after = store.getSnapshot()
+    expect(after.packId).toBe(nextPack)
+    for (const [key, sync] of [['props', options.syncProps], ['buildings', options.syncBuildings], ['rooms', options.syncBuildings],
+      ['walls', options.syncBuildings], ['terrainAreas', options.syncSurfaces], ['paths', options.syncSurfaces]] as const) {
+      expect(new Set(after[key].map(entity => entity.floorId)).size).toBe(2)
+      for (const entity of after[key]) {
+        const previous = before[key].find(item => item.id === entity.id)!
+        expect(entity.packId).toBe(sync ? undefined : previous.packId ?? originalPack)
+        if (sync) expect(Object.hasOwn(entity, 'packId')).toBe(false)
+      }
+    }
+    for (const item of after.props) expect(item.name).toBe(options.syncProps ? getPackPropLabel(nextPack, item.category)
+      : before.props.find(previous => previous.id === item.id)!.name)
+    for (const [index, district] of after.districts!.entries()) {
+      expect(district.members).toEqual(before.districts![index].members)
+      expect(district.pattern).toEqual(before.districts![index].pattern)
+      expect(district.roadAnchorMm).toEqual(before.districts![index].roadAnchorMm)
+      for (const [kind, sync] of [['props', options.syncProps], ['buildings', options.syncBuildings], ['surfaces', options.syncSurfaces]] as const) {
+        expect(district.generationPacks?.[kind]).toBe(sync ? undefined : index ? explicitPack : originalPack)
+        expect(resolveDistrictGenerationPack(district, kind, after.packId)).toBe(sync ? nextPack : index ? explicitPack : originalPack)
+      }
+      if (options.syncProps && options.syncBuildings && options.syncSurfaces) expect(Object.hasOwn(district, 'generationPacks')).toBe(false)
+    }
+    roundTrip(store, before)
+    expect(store.undo()).toBe(true)
+    expect(store.undo()).toBe(false)
+  })
+
+  it('supports consecutive changes with independently frozen categories and atomic undo/redo', () => {
+    const store = new WorldStore(mixedWorld())
+    const first = store.getSnapshot()
+    expect(store.switchPack(nextPack, { syncProps: false, syncBuildings: false, syncSurfaces: true })).toBe(true)
+    const second = store.getSnapshot()
+    expect(store.switchPack('modern-urban', { syncProps: true, syncBuildings: false, syncSurfaces: false })).toBe(true)
+    const third = store.getSnapshot()
+    expect(third.props.every(item => item.packId === undefined && item.name === getPackPropLabel('modern-urban', item.category))).toBe(true)
+    expect(third.rooms.map(item => item.packId)).toEqual(second.rooms.map(item => item.packId))
+    expect(third.paths.every(item => item.packId === nextPack)).toBe(true)
+    expect(third.districts![0].generationPacks).toEqual({ buildings: originalPack, surfaces: nextPack })
+    expect(third.districts![1].generationPacks).toEqual({ buildings: explicitPack, surfaces: nextPack })
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(second)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(first)
+    expect(store.redo()).toBe(true)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(third)
+  })
+
+  it('translates catalog and legacy defaults using each previous effective theme while protecting authored names', () => {
+    const doc = createBlankWorld({ theme: 'indoor' })
+    const name = getPackPropLabel(originalPack, 'crate')
+    const patches: Partial<PropV2>[] = [
+      { name, nameOrigin: 'catalog' }, { name, nameOrigin: 'generated' }, { name, nameOrigin: 'custom' },
+      { name }, { name: 'Keeper cargo' }, { packId: nextPack, name: getPackPropLabel(nextPack, 'crate') },
+      { packId: nextPack, name: getPackPropLabel('modern-urban', 'crate') },
+    ]
+    doc.props = patches.map((patch, index) => ({ ...prop(ground, { x: 1000 + index * 500, y: 2000 }, patch), id: `named-${index}` }))
+    const store = new WorldStore(doc)
+    expect(store.switchPack(explicitPack)).toBe(true)
+    const names = store.getSnapshot().props.map(item => item.name)
+    const translated = getPackPropLabel(explicitPack, 'crate')
+    expect(names).toEqual([translated, name, name, translated, 'Keeper cargo', translated, patches[6].name])
+    expect(store.getSnapshot().props.map(item => item.nameOrigin)).toEqual(patches.map(item => item.nameOrigin))
+  })
+
+  it.each([true, false])('protects tokens and each custom asset binding with syncProps=%s', syncProps => {
+    const doc = createBlankWorld({ theme: 'indoor' })
+    doc.assets = { image: { id: 'image', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AQID' },
+      model: { id: 'model', mimeType: 'model/gltf-binary', dataUrl: 'data:model/gltf-binary;base64,AQID' } }
+    const patches: Partial<PropV2>[] = [{ token: { footprint: { mode: 'cells', columns: 1, rows: 1 } } },
+      { modelAssetId: 'model', packId: explicitPack }, { textureAssetId: 'image' }, { sideTextureAssetId: 'image', packId: explicitPack }]
+    doc.props = patches.map((patch, index) => ({ ...prop(ground, { x: 1000 + index * 1000, y: 2000 },
+      { name: getPackPropLabel(originalPack, 'crate'), nameOrigin: 'catalog', ...patch }), id: `protected-${index}` }))
+    const store = new WorldStore(doc), before = store.getSnapshot()
+    expect(store.switchPack(nextPack, { syncProps })).toBe(true)
+    expect(store.getSnapshot().props).toEqual(before.props)
+    expect(store.getSnapshot().assets).toEqual(before.assets)
+  })
+
+  it.each(['props', 'rooms', 'walls', 'terrainAreas', 'paths'] as const)('rejects the complete migration when %s on a locked layer would change', key => {
+    const doc = mixedWorld()
+    doc.layers = [{ id: 'locked-theme', name: 'Locked', visible: true, locked: true, order: 0 }]
+    ;(doc as unknown as Record<string, unknown>)[key] = doc[key].map((item, index) => index ? item : { ...item, layerId: 'locked-theme', packId: explicitPack })
+    const store = new WorldStore(doc), before = store.getSnapshot()
+    expect(store.switchPack(nextPack)).toBe(false)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.undo()).toBe(false)
+  })
+
+  it('allows unchanged locked entities and keeps no-op and invalid requests out of history', () => {
+    const doc = createBlankWorld({ theme: 'indoor' })
+    doc.layers = [{ id: 'locked-theme', name: 'Locked', visible: true, locked: true, order: 0 }]
+    doc.props = [{ ...prop(ground, { x: 2000, y: 2000 }, { name: 'Private cargo', nameOrigin: 'custom', layerId: 'locked-theme' }), id: 'cargo' }]
+    const store = new WorldStore(doc), before = store.getSnapshot()
+    expect(store.switchPack('')).toBe(false)
+    expect(store.switchPack('  ')).toBe(false)
+    expect(store.switchPack(originalPack)).toBe(false)
+    expect(store.undo()).toBe(false)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.switchPack(nextPack)).toBe(true)
+    const after = store.getSnapshot()
+    expect(store.switchPack(nextPack)).toBe(false)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.undo()).toBe(false)
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot()).toBe(after)
+  })
+
+  it('retains the original setPackId behavior without rewriting any entity binding or name', () => {
+    const store = new WorldStore(mixedWorld()), before = store.getSnapshot()
+    expect(store.setPackId(nextPack)).toBe(true)
+    for (const key of ['props', 'buildings', 'rooms', 'walls', 'terrainAreas', 'paths', 'districts'] as const) {
+      expect(store.getSnapshot()[key]).toEqual(before[key])
+    }
+    roundTrip(store, before)
+  })
+
+  it('pins manual theme edits and removes nullable overrides from every editable entity kind', () => {
+    const store = new WorldStore(mixedWorld())
+    const doc = store.getSnapshot(), room = doc.rooms[0], item = doc.props[0], wall = doc.walls.find(item => item.roomIds.includes(room.id))!
+    const edits = [() => store.updateProp(item.id, { packId: nextPack }), () => store.updateRoom(room.id, { packId: nextPack }),
+      () => store.updateWall(wall.id, { packId: nextPack }), () => store.updateTerrainArea(doc.terrainAreas[0].id, { packId: nextPack })]
+    for (const edit of edits) {
+      expect(edit()).toBe(true)
+      const members = store.getSnapshot().districts![0].members
+      expect(members.find(member => member.entityId === (edit === edits[0] ? item.id : edit === edits[3] ? doc.terrainAreas[0].id : room.id))?.pinned).toBe(true)
+      expect(store.undo()).toBe(true)
+      expect(store.getSnapshot()).toBe(doc)
+    }
+    expect(store.updateProp(item.id, { packId: nextPack })).toBe(true)
+    expect(store.updateProp(item.id, { packId: null, name: 'Hand named' })).toBe(true)
+    expect(store.getSnapshot().props[0].nameOrigin).toBe('custom')
+    expect(Object.hasOwn(store.getSnapshot().props[0], 'packId')).toBe(false)
+    expect(store.updateProp(item.id, { name: 'Generator name', nameOrigin: 'generated' })).toBe(true)
+    expect(store.getSnapshot().props[0].nameOrigin).toBe('generated')
+    for (const [update, id, key] of [[store.updateRoom.bind(store), room.id, 'rooms'], [store.updateWall.bind(store), wall.id, 'walls'],
+      [store.updateTerrainArea.bind(store), doc.terrainAreas[0].id, 'terrainAreas'], [store.updatePath.bind(store), doc.paths[0].id, 'paths']] as const) {
+      expect(update(id, { packId: nextPack })).toBe(true)
+      expect(update(id, { packId: null })).toBe(true)
+      expect(Object.hasOwn(store.getSnapshot()[key].find(entity => entity.id === id)!, 'packId')).toBe(false)
+    }
+  })
+
+  it('cascades a building theme atomically to its units and exclusive walls while leaving party walls neutral', () => {
+    const store = new WorldStore(createBlankWorld({ theme: 'indoor' }))
+    const first = required(store.addRoom({ floorId: ground, polygonMm: rect(1000, 1000, 5000, 5000), packId: explicitPack }))
+    const second = required(store.addRoom({ floorId: ground, polygonMm: rect(5000, 1000, 9000, 5000), packId: nextPack }))
+    const before = store.getSnapshot(), shared = required(before.walls.find(wall => wall.roomIds.length === 2))
+    expect(store.setBuildingPackId(first.buildingId, 'modern-urban')).toBe(true)
+    expect(store.getSnapshot().buildings[0].packId).toBe('modern-urban')
+    expect(store.getSnapshot().rooms.every(room => room.packId === 'modern-urban')).toBe(true)
+    expect(store.getSnapshot().walls.filter(wall => wall.roomIds.length === 1).every(wall => wall.packId === 'modern-urban')).toBe(true)
+    expect(store.getSnapshot().walls.find(wall => wall.id === shared.id)).toEqual(shared)
+    roundTrip(store, before)
+    expect(store.setBuildingPackId(first.buildingId, explicitPack, 'unit', second.roomId)).toBe(true)
+    expect(store.getSnapshot().rooms.find(room => room.id === first.roomId)?.packId).toBe('modern-urban')
+    expect(store.getSnapshot().rooms.find(room => room.id === second.roomId)?.packId).toBe(explicitPack)
+    expect(store.setBuildingPackId(first.buildingId, null)).toBe(true)
+    expect(store.getSnapshot().rooms.every(room => !Object.hasOwn(room, 'packId'))).toBe(true)
+    expect(Object.hasOwn(store.getSnapshot().buildings[0], 'packId')).toBe(false)
+  })
+})
 
 describe('integer-millimetre geometry and wall topology', () => {
   it('projects onto the segment including diagonals, endpoints and a zero-length segment', () => {
@@ -326,6 +540,27 @@ describe('opening placement and player privacy', () => {
 })
 
 describe('atomic world editing', () => {
+  it('shares only validated immutable props and checks new rows and document relations on each edit', () => {
+    const store = new WorldStore(createBlankWorld())
+    const a = required(store.addProp(prop(ground, { x: 1200, y: 1300 })))
+    const before = store.getSnapshot()
+    const input = prop(ground, { x: 2200, y: 2300 })
+    required(store.addProp(input))
+    const after = store.getSnapshot()
+    expect(after.props[0]).toBe(before.props[0])
+    expect(Object.isFrozen(after.props[0].positionMm)).toBe(true)
+    input.positionMm.x += 1000
+    expect(after.props[1].positionMm.x).toBe(2200)
+    roundTrip(store, before)
+    expect(store.addProp({ ...input, id: a })).toBeNull()
+    expect(store.addProp({ ...input, sizeMm: { ...input.sizeMm, width: -1 } })).toBeNull()
+    expect(store.addProp({ ...input, positionMm: { x: 0.5, y: 1 } })).toBeNull()
+    expect(store.addProp({ ...input, extras: JSON.parse('{"constructor":1}') })).toBeNull()
+    expect(store.getSnapshot()).toBe(after)
+    expect(store.replaceDocument({ ...after, props: [{ ...after.props[0], scale: -1 }] })).toBe(false)
+    expect(store.getSnapshot()).toBe(after)
+  })
+
   it('round-trips multi-floor terrain, bridge, wall, prop, light, note, mask, and asset edits through history', () => {
     const store = new WorldStore(createBlankWorld())
     const snapshots = [store.getSnapshot()]

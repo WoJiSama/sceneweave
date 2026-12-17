@@ -91,8 +91,17 @@ export type PropCategory =
   | 'rubble-pile'
   | 'iron-cage'
   | 'chain-ring'
+  // Street / Town
+  | 'street-lamp'
+  | 'stone-well'
+  | 'handcart'
+  | 'notice-board'
+  | 'wooden-fence'
+  | 'hay-bale'
   // Fallback
   | 'generic'
+
+export type PropNameOrigin = 'catalog' | 'generated' | 'custom'
 
 export type PropVolumeKind =
   | 'flat'
@@ -129,15 +138,30 @@ export interface TacticalGridV2 {
   unit: MapLengthUnit
 }
 
+export type WeatheringLevel = 'clean' | 'lived-in' | 'weathered' | 'ruined'
+
 export interface EnvironmentV2 {
   timeOfDay: TimeOfDay
   weather: WeatherKind
+  weathering?: WeatheringLevel
   artStyle2D: ArtStyle2D
   sunAzimuthDeg: number
   sunElevationDeg: number
   /** Omitted in older blueprints, which use the plinth stage. */
   stageMode?: StageMode3D
   visuals3D?: Visuals3D
+}
+
+export function defaultWeatheringForPack(packId: string): WeatheringLevel {
+  return packId === 'modern-urban' ? 'lived-in' : 'weathered'
+}
+
+export function resolveWeathering(env: Pick<EnvironmentV2, 'weathering'>, packId: string): WeatheringLevel {
+  return env.weathering ?? defaultWeatheringForPack(packId)
+}
+
+export function weatheringStrength(level: WeatheringLevel): number {
+  return { clean: 0.25, 'lived-in': 0.6, weathered: 1, ruined: 1.55 }[level]
 }
 
 export interface FloorUnderlayV2 {
@@ -216,6 +240,8 @@ export interface FrontageV2 {
   storeys: 1 | 2 | 3 | 4
   roofTone: TownRoofTone
   terrace?: 'open' | 'garden' | 'stairs' | 'planters'
+  /** Persistent per-unit facade and weathering seed (uint32). */
+  facadeSeed?: number
   wallStyle: WallStyleKind
   roof: RoofSpecV2
 }
@@ -223,6 +249,8 @@ export interface FrontageV2 {
 export interface BuildingV2 {
   id: Id
   floorId: Id
+  /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
+  packId?: string
   name: string
   roomIds: Id[]
   wallStyle: WallStyleKind
@@ -277,6 +305,8 @@ export interface AssemblySceneryV2 {
 export interface RoomV2 {
   id: Id
   floorId: Id
+  /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
+  packId?: string
   layerId?: Id
   buildingId?: Id
   name: string
@@ -308,6 +338,8 @@ export interface OpeningV2 {
 export interface WallV2 {
   id: Id
   floorId: Id
+  /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
+  packId?: string
   layerId?: Id
   buildingId?: Id
   startMm: PointMm
@@ -389,6 +421,8 @@ export interface FluidSettingsV2 {
 export interface TerrainAreaV2 {
   id: Id
   floorId: Id
+  /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
+  packId?: string
   layerId?: Id
   kind: 'ground' | 'water'
   /** Use the pack's quieter urban surface when available. */
@@ -408,6 +442,8 @@ export interface TerrainAreaV2 {
 export interface PathV2 {
   id: Id
   floorId: Id
+  /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
+  packId?: string
   layerId?: Id
   kind: 'road' | 'bridge' | 'stairs' | 'ramp'
   townSurface?: boolean
@@ -530,8 +566,11 @@ export interface MapTokenV2 {
 export interface PropV2 {
   id: Id
   floorId: Id
+  /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
+  packId?: string
   layerId?: Id
   name: string
+  nameOrigin?: PropNameOrigin
   category: PropCategory
   /** Center position in world mm. */
   positionMm: PointMm
@@ -617,6 +656,8 @@ export type StreetPatternPropV2 = Omit<PropV2, 'id' | 'floorId' | 'layerId' | 'v
 
 export interface StreetPatternHouseV2 {
   name: string
+  /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
+  packId?: string
   purpose: string
   rule: 'repeat' | 'unique'
   vary: boolean
@@ -648,6 +689,12 @@ export interface StreetPatternV2 {
   scenery: { rule: 'repeat' | 'unique' | 'scatter'; prop: StreetPatternPropV2 }[]
 }
 
+export interface DistrictGenerationPacksV2 {
+  buildings?: string
+  props?: string
+  surfaces?: string
+}
+
 /** Authored on an existing ground polygon. Binding keys are local to that ground, never to a building row. */
 export interface DistrictV2 {
   areaId: Id
@@ -659,6 +706,7 @@ export interface DistrictV2 {
   roadId?: Id
   roadAnchorMm?: PointMm
   pattern?: StreetPatternV2
+  generationPacks?: DistrictGenerationPacksV2
   side: 'both' | 'left' | 'right'
   members: DistrictMemberV2[]
 }

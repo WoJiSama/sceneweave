@@ -154,10 +154,17 @@ export function filterWorldForAudience(
     if (!player) return [building]
     const roomIds = building.roomIds.filter(id => publicRoomIds.has(id))
     if (!roomIds.length) return []
-    const firstVisible = roomIds.length !== building.roomIds.length
-      ? publicRooms.find(room => room.id === roomIds[0])?.frontage : undefined
-    return [{ ...building, roomIds, wallStyle: firstVisible?.wallStyle ?? building.wallStyle,
-      roof: visibleRoof(firstVisible?.roof ?? building.roof) }]
+    const reduced = roomIds.length !== building.roomIds.length
+    const visibleRooms = publicRooms.filter(room => roomIds.includes(room.id))
+    const firstVisible = reduced ? visibleRooms[0]?.frontage : undefined
+    const visible = { ...building, roomIds, wallStyle: firstVisible?.wallStyle ?? building.wallStyle,
+      roof: visibleRoof(firstVisible?.roof ?? building.roof) }
+    if (reduced) {
+      const packId = visibleRooms.every(room => room.packId === visibleRooms[0]?.packId) ? visibleRooms[0]?.packId : undefined
+      if (packId === undefined) delete visible.packId
+      else visible.packId = packId
+    }
+    return [visible]
   })
   const buildingIds = new Set(buildings.map(building => building.id))
   function visibleBuildingRef<T extends { buildingId?: Id }>(entity: T): T {
@@ -177,8 +184,13 @@ export function filterWorldForAudience(
     if (wall.roomIds.length && !roomIds.length) return []
     const openings = wall.openings.filter(opening => !opening.secret || opening.revealed)
     const exposed = roomIds.length === 1 && wall.roomIds.length > 1
-      ? publicRooms.find(room => room.id === roomIds[0])?.frontage : undefined
-    return [visibleBuildingRef({ ...wall, roomIds, openings, style: exposed?.wallStyle ?? wall.style })]
+      ? publicRooms.find(room => room.id === roomIds[0]) : undefined
+    const visible = { ...wall, roomIds, openings, style: exposed?.frontage?.wallStyle ?? wall.style }
+    if (exposed) {
+      if (exposed.packId === undefined) delete visible.packId
+      else visible.packId = exposed.packId
+    }
+    return [visibleBuildingRef(visible)]
   })
 
   const paths = doc.paths.filter(visibleOnFloor)
@@ -298,4 +310,16 @@ export function filterWorldForAudience(
     notes: audienceEntities(notes),
     assets,
   }
+}
+
+/** Call only with audience-filtered views, including each visible stacked floor. */
+export function collectViewPackIds(views: readonly WorldViewV2[]): string[] {
+  const ids = new Set<string>()
+  for (const view of views) {
+    ids.add(view.packId)
+    for (const entities of [view.buildings, view.rooms, view.walls, view.terrainAreas, view.paths, view.props]) {
+      for (const entity of entities) if (entity.packId) ids.add(entity.packId)
+    }
+  }
+  return [...ids]
 }

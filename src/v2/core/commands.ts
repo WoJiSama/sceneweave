@@ -1,8 +1,8 @@
 import {
   planAssemblyDuplicate, planAssemblyImport, planAssemblyMove, planAssemblyRemove, planAssemblyUpdate,
-  type AssemblyImportV2, type AssemblyPlacementV2, type AssemblyReferenceV2,
+  type AssemblyImportV2, type AssemblyPlacementV2, type AssemblyReferenceV2, type AssemblyUpdateOptions,
 } from './assembly.js'
-import type { AssemblySceneryMode } from './assembly-scenery.js'
+import { collectUnmodifiedSceneryBindings, rebaseSceneryBindings, type AssemblySceneryMode } from './assembly-scenery.js'
 import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
 import { bridgeRailIds } from './bridge-rails.js'
 import { insertBuildingStamp, type BuildingStamp } from './building-stamp.js'
@@ -13,6 +13,7 @@ import { expandedBoundsMm, previewFloorExpansion, type FloorExpansionMm } from '
 import { buildFluidFootprintMm, transformFluidSettingsMm } from './fluid.js'
 import { getMapTokenAssetIds } from './map-token.js'
 import type { NaturalSurfaceV2 } from './natural-surface.js'
+import { getPackPropLabel, isPackDefaultPropName } from './pack-labels.js'
 import { cloneSafeJson, freezeSnapshot, sameJsonValue } from './safe-json.js'
 import { getTacticalGrid } from './tactical-grid.js'
 import { patchVisualModule, type VisualModule, type Visuals3D } from './visuals.js'
@@ -23,7 +24,7 @@ import {
 import type { AddRoomInput } from './topology.js'
 import {
   assertSafeJsonKeys, environmentPaintSchema, environmentSchema, fluidSettingsSchema, mapTokenAppearanceSchema, naturalSurfaceSchema, parseWorldBlueprint, propSchema, roofSchema, tacticalGridSchema,
-  terrainHeightfieldSchema, tokenFootprintSchema,
+  parseWorldEdit, terrainHeightfieldSchema, tokenFootprintSchema,
 } from './validate.js'
 import { withFloorHeightfield } from './world.js'
 import type {
@@ -35,6 +36,12 @@ import type {
 export type { AddRoomInput } from './topology.js'
 export type { BuildingStamp } from './building-stamp.js'
 export type BatchEntityRef = { kind: 'prop' | 'light' | 'note'; id: Id }
+
+export interface SwitchPackOptions {
+  syncProps?: boolean
+  syncBuildings?: boolean
+  syncSurfaces?: boolean
+}
 
 export interface MapTokenPlacementV2 {
   name: string
@@ -193,15 +200,16 @@ function preservesLockedEntities(before: WorldDocumentV2, after: WorldDocumentV2
   return true
 }
 
-function pickPatch<T extends object>(patch: T, keys: readonly (keyof T)[]): Partial<T> {
-  const picked: Partial<T> = {}
+function pickPatch<T extends object, K extends keyof T>(patch: T, keys: readonly K[]): Partial<Pick<T, K>> {
+  const picked: Partial<Pick<T, K>> = {}
   for (const key of keys) if (Object.hasOwn(patch, key)) picked[key] = patch[key]
   return picked
 }
 
-type PropPatch = Partial<Omit<PropV2, 'id' | 'floorId' | 'token'>>
-type RoomPatch = Partial<Pick<RoomV2, 'name' | 'purpose' | 'floorMaterial' | 'visibility' | 'elevationMm'>>
-type WallPatch = Partial<Pick<WallV2, 'thicknessMm' | 'heightMm' | 'style' | 'blocksSight' | 'blocksMovement'>>
+type PackPatch = { packId?: string | null }
+type PropPatch = Partial<Omit<PropV2, 'id' | 'floorId' | 'token' | 'packId'>> & PackPatch
+type RoomPatch = Partial<Pick<RoomV2, 'name' | 'purpose' | 'floorMaterial' | 'visibility' | 'elevationMm'>> & PackPatch
+type WallPatch = Partial<Pick<WallV2, 'thicknessMm' | 'heightMm' | 'style' | 'blocksSight' | 'blocksMovement'>> & PackPatch
 type OpeningPatch = Partial<Pick<OpeningV2, 'widthMm' | 'sillMm' | 'heightMm' | 'state' | 'locked' | 'secret' | 'revealed' | 'centerOffsetMm'>>
 type OpeningInput = Pick<OpeningV2, 'kind' | 'centerOffsetMm'>
   & Partial<Pick<OpeningV2, 'widthMm' | 'sillMm' | 'heightMm' | 'secret' | 'state' | 'locked'>>
@@ -218,13 +226,21 @@ type EditableEntity<K extends EditableCollection> = WorldDocumentV2[K][number]
 type DeletableCollection = EditableCollection | 'walls' | 'props' | 'privacyMasks'
 type EditResult<T> = { doc: WorldDocumentV2; result: T }
 
-type WallDimensions = { thicknessMm?: number; heightMm?: number; style?: WallStyleKind }
+type WallDimensions = { thicknessMm?: number; heightMm?: number; style?: WallStyleKind; packId?: string }
+
+function withEntityPackId<T>(entity: T, packId: string | null | undefined): T {
+  const next = { ...entity } as T & { packId?: string }
+  if (packId == null) delete next.packId
+  else next.packId = packId
+  return next
+}
 
 function standaloneWall(id: Id, floor: FloorV2, startMm: PointMm, endMm: PointMm, input: WallDimensions): WallV2 {
   return {
     id, floorId: floor.id, startMm, endMm, elevationMm: floor.elevationMm,
     thicknessMm: input.thicknessMm ?? DEFAULT_WALL_THICKNESS_MM, heightMm: input.heightMm ?? DEFAULT_WALL_HEIGHT_MM,
     style: input.style ?? DEFAULT_WALL_STYLE, roomIds: [], openings: [], blocksSight: true, blocksMovement: true,
+    ...(input.packId !== undefined && { packId: input.packId }),
   }
 }
 
@@ -284,17 +300,17 @@ export class WorldStore {
     return true
   }
 
-  private commit(next: WorldDocumentV2): boolean {
+  private commit(next: WorldDocumentV2, skipDistrictPinning = false): boolean {
     const exteriors = new Set(next.rooms.filter(r => r.purpose === 'district-exterior').map(r => r.id))
     if (exteriors.size && (next.props.some(p => p.roomId && exteriors.has(p.roomId)) ||
       next.lights.some(p => p.roomId && exteriors.has(p.roomId)))) return false
-    next = trackDistrictEdits(this.getSnapshot(), next)
+    if (!skipDistrictPinning) next = trackDistrictEdits(this.getSnapshot(), next)
     if (!this.history.push(freezeSnapshot(next))) return false
     for (const id of worldIdsWithLayers(next)) this.reservedIds.add(id)
     return this.notify()
   }
 
-  private edit<T>(input: unknown, apply: (doc: WorldDocumentV2) => EditResult<T> | null, protectLayers = true): T | null {
+  private edit<T>(input: unknown, apply: (doc: WorldDocumentV2) => EditResult<T> | null, protectLayers = true, skipDistrictPinning = false): T | null {
     const before = this.getSnapshot()
     let next: EditResult<T> | null
     let validated: WorldDocumentV2
@@ -302,26 +318,25 @@ export class WorldStore {
       assertSafeJsonKeys(input)
       next = apply(before)
       if (!next || next.doc === before) return null
-      next.doc = refreshDistricts(before, next.doc, this.reservedIds, this.districtPlanner)
+      if (!skipDistrictPinning) next.doc = refreshDistricts(before, next.doc, this.reservedIds, this.districtPlanner)
       if (protectLayers && !preservesLockedEntities(before, next.doc)) return null
-      if (before.extensions !== undefined && next.doc.extensions === before.extensions) {
+      if (next.doc.extensions === before.extensions) {
         // An unrelated edit keeps the previously accepted payloads, including data from a hot-disabled plugin.
-        validated = parseWorldBlueprint({ ...next.doc, extensions: undefined }, this.extensionRegistry)
-        validated.extensions = before.extensions
+        validated = parseWorldEdit(before, next.doc)
       } else {
         validated = parseWorldBlueprint(next.doc, this.extensionRegistry)
       }
     } catch {
       return null
     }
-    return !sameJsonValue(before, validated) && this.commit(validated) ? next.result : null
+    return !sameJsonValue(before, validated) && this.commit(validated, skipDistrictPinning) ? next.result : null
   }
 
-  private change(input: unknown, apply: (doc: WorldDocumentV2) => WorldDocumentV2 | null, protectLayers = true): boolean {
+  private change(input: unknown, apply: (doc: WorldDocumentV2) => WorldDocumentV2 | null, protectLayers = true, skipDistrictPinning = false): boolean {
     return this.edit(input, doc => {
       const next = apply(doc)
       return next && { doc: next, result: true }
-    }, protectLayers) === true
+    }, protectLayers, skipDistrictPinning) === true
   }
 
   private entityId(doc: WorldDocumentV2, kind: string, requested?: Id): Id | null {
@@ -463,6 +478,44 @@ export class WorldStore {
     return this.change(packId, doc => ({ ...doc, packId }))
   }
 
+  /** Migrate all floors together without converting automatic district content into local edits. */
+  switchPack(packId: string, options: SwitchPackOptions = {}): boolean {
+    return this.change({ packId, options }, doc => {
+      if (typeof packId !== 'string' || !packId.trim()) return null
+      if (Object.values(options).some(value => value !== undefined && typeof value !== 'boolean')) return null
+      const prevPackId = doc.packId
+      const syncProps = options.syncProps ?? true
+      const syncBuildings = options.syncBuildings ?? true
+      const syncSurfaces = options.syncSurfaces ?? true
+      const bindings = collectUnmodifiedSceneryBindings(doc)
+      const migrate = <T extends { packId?: string }>(entity: T, sync: boolean): T =>
+        sync ? withEntityPackId(entity, null) : entity.packId === undefined ? withEntityPackId(entity, prevPackId) : entity
+      const buildings = doc.buildings.map(building => migrate(building, syncBuildings))
+      if (buildings.some((building, i) => !sameJsonValue(building, doc.buildings[i]) && isBuildingLocked(doc, doc.buildings[i]))) return null
+      const props = doc.props.map(prop => {
+        if (prop.token || prop.modelAssetId || prop.textureAssetId || prop.sideTextureAssetId) return prop
+        const next = migrate(prop, syncProps)
+        const translate = prop.nameOrigin === 'catalog' || (prop.nameOrigin === undefined
+          && isPackDefaultPropName(prop.name, prop.category, prop.packId ?? prevPackId))
+        return syncProps && translate ? { ...next, name: getPackPropLabel(packId, prop.category) } : next
+      })
+      const districts = doc.districts?.map(district => {
+        const generationPacks = { ...district.generationPacks }
+        for (const [kind, sync] of [['buildings', syncBuildings], ['props', syncProps], ['surfaces', syncSurfaces]] as const) {
+          if (sync) delete generationPacks[kind]
+          else generationPacks[kind] ??= prevPackId
+        }
+        const next: typeof district = { ...district, generationPacks }
+        if (!Object.keys(generationPacks).length) delete next.generationPacks
+        return next
+      })
+      const next = { ...doc, packId, props, buildings, rooms: doc.rooms.map(room => migrate(room, syncBuildings)),
+        walls: doc.walls.map(wall => migrate(wall, syncBuildings)), terrainAreas: doc.terrainAreas.map(area => migrate(area, syncSurfaces)),
+        paths: doc.paths.map(path => migrate(path, syncSurfaces)), ...(districts && { districts }) }
+      return rebaseSceneryBindings(next, bindings)
+    }, true, true)
+  }
+
   replaceDocument(doc: WorldDocumentV2): boolean {
     const before = this.getSnapshot()
     if (doc === before) return false
@@ -502,10 +555,11 @@ export class WorldStore {
     return assembly
   }
 
-  updateAssemblyFromSource(id: Id, source: WorldDocumentV2, updatedAt: number, references: readonly AssemblyReferenceV2[], mode: AssemblySceneryMode = 'source'): AssemblyV2 {
+  updateAssemblyFromSource(id: Id, source: WorldDocumentV2, updatedAt: number, references: readonly AssemblyReferenceV2[], mode: AssemblySceneryMode = 'source', options: AssemblyUpdateOptions = {}): AssemblyV2 {
     assertSafeJsonKeys(source)
     assertSafeJsonKeys(references)
-    const { doc, assembly } = planAssemblyUpdate(this.getSnapshot(), id, source, updatedAt, references, mode, this.reservedIds)
+    assertSafeJsonKeys(options)
+    const { doc, assembly } = planAssemblyUpdate(this.getSnapshot(), id, source, updatedAt, references, mode, this.reservedIds, options)
     if (!this.change(references, () => doc)) throw new Error('无法更新建筑。请检查楼层、图层或素材后重试。')
     return assembly
   }
@@ -557,7 +611,9 @@ export class WorldStore {
   setEnvironment(patch: Partial<EnvironmentV2>): boolean {
     const doc = this.getSnapshot()
     assertSafeJsonKeys(patch)
-    const environment = environmentSchema.parse({ ...doc.environment, ...patch })
+    const next = { ...doc.environment, ...patch }
+    if ('weathering' in patch && patch.weathering === undefined) delete next.weathering
+    const environment = environmentSchema.parse(next)
     if (environment.stageMode === undefined) delete environment.stageMode
     if (environment.visuals3D === undefined) delete environment.visuals3D
     return !sameJsonValue(environment, doc.environment) && this.commit({ ...doc, environment })
@@ -797,7 +853,21 @@ export class WorldStore {
       const index = doc.rooms.findIndex(room => room.id === roomId)
       if (index < 0) return null
       const fields = pickPatch(patch, ['name', 'purpose', 'floorMaterial', 'visibility', 'elevationMm'])
-      return { ...doc, rooms: doc.rooms.with(index, { ...doc.rooms[index], ...fields }) }
+      const room = { ...doc.rooms[index], ...fields }
+      return { ...doc, rooms: doc.rooms.with(index, Object.hasOwn(patch, 'packId') ? withEntityPackId(room, patch.packId) : room) }
+    })
+  }
+
+  setBuildingPackId(buildingId: Id, packId: string | null, scope: 'building' | 'unit' = 'building', roomId?: Id): boolean {
+    return this.change({ buildingId, packId, scope, roomId }, doc => {
+      const building = doc.buildings.find(item => item.id === buildingId)
+      if (!building || isBuildingLocked(doc, building) || (scope !== 'building' && scope !== 'unit')) return null
+      if (scope === 'unit' && (!roomId || !building.roomIds.includes(roomId))) return null
+      const members = new Set(scope === 'unit' ? [roomId!] : building.roomIds)
+      return { ...doc,
+        buildings: doc.buildings.map(item => item === building && (scope === 'building' || building.roomIds.length === 1) ? withEntityPackId(item, packId) : item),
+        rooms: doc.rooms.map(room => members.has(room.id) ? withEntityPackId(room, packId) : room),
+        walls: doc.walls.map(wall => wall.roomIds.length === 1 && members.has(wall.roomIds[0]) ? withEntityPackId(wall, packId) : wall) }
     })
   }
 
@@ -877,9 +947,10 @@ export class WorldStore {
   }
 
   updateWall(wallId: Id, patch: WallPatch): boolean {
-    return this.changeWall(wallId, patch, wall => ({
-      ...wall, ...pickPatch(patch, ['thicknessMm', 'heightMm', 'style', 'blocksSight', 'blocksMovement']),
-    }))
+    return this.changeWall(wallId, patch, wall => {
+      const next = { ...wall, ...pickPatch(patch, ['thicknessMm', 'heightMm', 'style', 'blocksSight', 'blocksMovement']) }
+      return Object.hasOwn(patch, 'packId') ? withEntityPackId(next, patch.packId) : next
+    })
   }
 
   updateWallGeometry(wallId: Id, patch: { startMm?: PointMm; endMm?: PointMm }): boolean {
@@ -972,10 +1043,10 @@ export class WorldStore {
       if (!room || !building || isBuildingLocked(doc, building)) return null
       const frontage = { ...room.frontage, ...patch }
       if (!frontage.roof || !frontage.roofTone || !frontage.wallStyle || !frontage.storeys) return null
-      const { roof, wallStyle, storeys, roofTone, terrace } = frontage
+      const { roof, wallStyle, storeys, roofTone, terrace, facadeSeed } = frontage
       return {
         ...doc, rooms: doc.rooms.with(index, { ...room, frontage: { roof, wallStyle, storeys, roofTone,
-          ...(terrace !== undefined && { terrace }) } }),
+          ...(terrace !== undefined && { terrace }), ...(facadeSeed !== undefined && { facadeSeed }) } }),
         buildings: building.roomIds.length === 1 ? doc.buildings.with(owner, { ...building, roof, wallStyle }) : doc.buildings,
         walls: patch.wallStyle === undefined ? doc.walls : doc.walls.map(wall =>
           wall.roomIds.length === 1 && wall.roomIds[0] === roomId ? { ...wall, style: wallStyle } : wall),
@@ -1097,8 +1168,10 @@ export class WorldStore {
     })
   }
 
-  updateTerrainArea(id: Id, patch: Partial<Omit<TerrainAreaV2, 'id' | 'floorId'>>): boolean {
-    return this.updateOnFloor('terrainAreas', id, patch, area => area.polygonMm, (before, proposed) => {
+  updateTerrainArea(id: Id, patch: Partial<Omit<TerrainAreaV2, 'id' | 'floorId' | 'packId'>> & PackPatch): boolean {
+    const { packId, ...fields } = patch
+    const normalized = Object.hasOwn(patch, 'packId') ? { ...fields, packId: packId ?? undefined } : fields
+    return this.updateOnFloor('terrainAreas', id, normalized, area => area.polygonMm, (before, proposed) => {
       const original = before.fluid
       let { fluid, polygonMm } = proposed
       const editedPolygon = !sameJsonValue(polygonMm, before.polygonMm)
@@ -1114,7 +1187,8 @@ export class WorldStore {
       } else if (editedPolygon && fluid?.footprint === 'stroke') {
         fluid = { ...fluid, footprint: undefined, widthPoints: undefined }
       }
-      return { ...proposed, fluid, polygonMm }
+      const next = { ...proposed, fluid, polygonMm }
+      return patch.packId === null ? withEntityPackId(next, null) : next
     })
   }
 
@@ -1173,8 +1247,11 @@ export class WorldStore {
     })
   }
 
-  updatePath(id: Id, patch: Partial<Omit<PathV2, 'id' | 'floorId'>>): boolean {
-    return this.updateOnFloor('paths', id, patch, path => path.centerlineMm)
+  updatePath(id: Id, patch: Partial<Omit<PathV2, 'id' | 'floorId' | 'packId'>> & PackPatch): boolean {
+    const { packId, ...fields } = patch
+    const normalized = Object.hasOwn(patch, 'packId') ? { ...fields, packId: packId ?? undefined } : fields
+    return this.updateOnFloor('paths', id, normalized, path => path.centerlineMm,
+      (_before, proposed) => patch.packId === null ? withEntityPackId(proposed, null) : proposed)
   }
 
   movePath(id: Id, deltaMm: PointMm): boolean {
@@ -1305,7 +1382,9 @@ export class WorldStore {
     if (isLayerLocked(doc, before.layerId)) return false
     assertSafeJsonKeys(patch)
     if (!canAssignLayer(doc, patch.layerId)) return false
-    const prop = propSchema.parse({ ...before, ...patch, id: before.id, floorId: before.floorId, token: before.token })
+    const proposed = { ...before, ...patch, id: before.id, floorId: before.floorId, token: before.token }
+    if (patch.name !== undefined && patch.name !== before.name && patch.nameOrigin === undefined) proposed.nameOrigin = 'custom'
+    const prop = propSchema.parse(patch.packId === null ? withEntityPackId(proposed, null) : proposed)
     if (!before.token) delete prop.token
     if (before.token?.appearance && (before.modelAssetId !== prop.modelAssetId || before.textureAssetId !== prop.textureAssetId)) return false
     return !sameJsonValue(prop, before) && this.commit({ ...doc, props: doc.props.with(index, prop) })
