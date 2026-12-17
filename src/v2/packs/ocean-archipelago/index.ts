@@ -4,7 +4,7 @@ import { getOceanArchipelagoAtmosphere } from './atmosphere.js'
 import { buildOceanArchipelagoProp } from './props.js'
 import { createOceanArchipelagoTextures } from './textures.js'
 
-const litProps: ReadonlySet<PropCategory> = new Set(['stove-masonry', 'forge', 'trail-sign', 'lantern', 'campfire', 'brazier', 'candle-cluster'])
+const litProps: ReadonlySet<PropCategory> = new Set(['stove-masonry', 'forge', 'trail-sign', 'lantern', 'street-lamp', 'campfire', 'brazier', 'candle-cluster'])
 
 const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
   'tavern-masonry': {
@@ -41,6 +41,11 @@ export function createOceanArchipelagoPack(): ThemePack3D<typeof THREE, THREE.Ob
     getRoofMaterial: textures.getRoofMaterial,
     getWallMaterials: textures.getWallMaterials,
     getFacadeStyle: style => facadeStyles[style],
+    getTownFrontageStyle: () => ({
+      windowStyle: 'medieval-mullion', storeyTrim: 'timber-beam', cornerStyle: 'timber-post',
+      terraceRailing: 'timber-post-rail', stairhouseStyle: 'pitched-timber',
+    }),
+    getBridgeStyle: () => ({ railingStyle: 'heavy-timber', stoneAbutments: false }),
     canShareSeededModel: prop => !litProps.has(prop.category),
     buildProp: buildOceanArchipelagoProp,
     disposeTextures: textures.disposeAll,

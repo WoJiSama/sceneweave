@@ -103,12 +103,24 @@ const landmarks = {
   brazier: 'patinated-ritual-bowl', 'candle-cluster': 'brass-candelabra-foot', 'burial-urn': 'burial-urn',
   'ceremony-basin': 'ceremony-basin-bronze-bowl', 'column-base': 'column-fluting', 'fallen-column': 'broken-column-core',
   'stone-bench': 'carved-garden-bench-seat', 'rubble-pile': 'scattered-ashlar', 'iron-cage': 'wrought-cage-picket',
-  'chain-ring': 'forged-mooring-ring', generic: 'catalogued-specimen',
+  'chain-ring': 'forged-mooring-ring', 'street-lamp': 'street-lamp-fluted-column',
+  'stone-well': 'old-well-mossy-stone-course', handcart: 'mail-cart-leather-suitcase',
+  'notice-board': 'town-notice-glass-case-frame', 'wooden-fence': 'garden-fence-brick-pier', 'hay-bale': 'straw-bale-coarse-straw',
+  generic: 'catalogued-specimen',
 } satisfies Record<PropCategory, string>
 
 afterEach(() => vi.unstubAllGlobals())
 
 describe('cthulhu-investigation materials', () => {
+  it('uses period town frontage and bridge details', () => {
+    const pack = createCthulhuInvestigationPack()
+    expect(pack.getTownFrontageStyle?.()).toMatchObject({
+      windowStyle: 'tall-sash', storeyTrim: 'stone-belt', cornerStyle: 'stone-quoin',
+      terraceRailing: 'stone-parapet', stairhouseStyle: 'flat-box',
+    })
+    expect(pack.getBridgeStyle?.()).toMatchObject({ railingStyle: 'standard', stoneAbutments: true, abutmentColor: '#6f6c61' })
+  })
+
   it('contrasts weathered stone quoins with half-timbered facade posts', () => {
     const pack = createCthulhuInvestigationPack()
     const styles = walls.map(style => pack.getFacadeStyle!(style)!)
@@ -268,6 +280,7 @@ describe('cthulhu-investigation props', () => {
     ['trestle-table', 'banker-lamp-bulb', '#ffc079'], ['watch-table', 'banker-lamp-bulb', '#ffc079'],
     ['stove-masonry', 'glowing-ember', '#ffc079'], ['lantern', 'gaslamp-flame', '#ffc079'],
     ['candle-cluster', 'candelabra-flame', '#ffc079'], ['brazier', 'green-ritual-flame', '#b0f0ba'],
+    ['street-lamp', 'street-lamp-flame', '#ffc079'],
   ] as const)('lights the %s from its local emitter', (category, name, color) => {
     const prop = fixture(category)
     const built = pack.buildProp(THREE, prop, context)!
@@ -287,6 +300,12 @@ describe('cthulhu-investigation props', () => {
       expect(mesh.material.emissiveIntensity).toBeGreaterThan(0)
       expect(mesh.material.emissiveIntensity).not.toBeCloseTo(original, 4)
     }
+  })
+
+  it('extinguishes the 1920s street lamp when glow is null', () => {
+    const dark = pack.buildProp(THREE, fixture('street-lamp', { glow: null }), context)!
+    expect(dark.lights).toHaveLength(0)
+    expect(dark.object.getObjectByName('street-lamp-flame')).toBeUndefined()
   })
 
   it('preserves explicit glow settings and the exact dimensions of a flat chart', () => {

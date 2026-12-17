@@ -240,17 +240,25 @@ function stones(channels: Channels, rand: Random, style: StoneStyle, top = 0, he
 }
 
 function periodicNoise(size: number, rand: Random): (u: number, v: number) => number {
-  const grid = Array.from({ length: size * size }, rand)
-  const wrap = (value: number) => ((value % size) + size) % size
-  const sample = (x: number, y: number) => grid[wrap(y) * size + wrap(x)]
+  // Both callers sample a single tile in [0, 1). Duplicate the seam once
+  // instead of wrapping eight indices for each noise sample.
+  const stride = size + 1
+  const grid = new Float64Array(stride * stride)
+  for (let y = 0; y < size; y++) {
+    const row = y * stride
+    for (let x = 0; x < size; x++) grid[row + x] = rand()
+    grid[row + size] = grid[row]
+  }
+  grid.copyWithin(size * stride, 0, stride)
   const smooth = (value: number) => value * value * (3 - 2 * value)
   return (u, v) => {
     const x = Math.floor(u * size)
     const y = Math.floor(v * size)
     const tx = smooth(u * size - x)
     const ty = smooth(v * size - y)
-    const a = sample(x, y) * (1 - tx) + sample(x + 1, y) * tx
-    const b = sample(x, y + 1) * (1 - tx) + sample(x + 1, y + 1) * tx
+    const top = y * stride + x, bottom = top + stride
+    const a = grid[top] * (1 - tx) + grid[top + 1] * tx
+    const b = grid[bottom] * (1 - tx) + grid[bottom + 1] * tx
     return a * (1 - ty) + b * ty
   }
 }
@@ -260,6 +268,7 @@ function mottle(channels: Channels, rand: Random, colors: [string, string, strin
   const middle = periodicNoise(11, rand)
   const fine = periodicNoise(29, rand)
   const images = channels.map(ctx => ctx.createImageData(TILE, TILE))
+  const [albedo, bump, finish] = images.map(i => i.data)
   const palette = colors.map(rgb)
   for (let y = 0; y < TILE; y++) {
     for (let x = 0; x < TILE; x++) {
@@ -273,12 +282,13 @@ function mottle(channels: Channels, rand: Random, colors: [string, string, strin
       const pixel = (y * TILE + x) * 4
       const height = 147 + (tone - 1) * relief + grain * 0.95
       const rough = roughness + (micro - 0.5) * 20 + grain * 0.55
-      for (let channel = 0; channel < 3; channel++) {
-        images[0].data[pixel + channel] = palette[lower][channel] * (1 - blend) + palette[lower + 1][channel] * blend + grain
-        images[1].data[pixel + channel] = height
-        images[2].data[pixel + channel] = rough
-      }
-      for (const image of images) image.data[pixel + 3] = 255
+      const a = palette[lower], b = palette[lower + 1]
+      albedo[pixel] = a[0] * (1 - blend) + b[0] * blend + grain
+      albedo[pixel + 1] = a[1] * (1 - blend) + b[1] * blend + grain
+      albedo[pixel + 2] = a[2] * (1 - blend) + b[2] * blend + grain
+      bump[pixel] = bump[pixel + 1] = bump[pixel + 2] = height
+      finish[pixel] = finish[pixel + 1] = finish[pixel + 2] = rough
+      albedo[pixel + 3] = bump[pixel + 3] = finish[pixel + 3] = 255
     }
   }
   channels.forEach((ctx, index) => ctx.putImageData(images[index], 0, 0))

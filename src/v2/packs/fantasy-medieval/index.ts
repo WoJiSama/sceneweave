@@ -3,6 +3,7 @@ import type { FacadeStyle3D, ThemePack3D, WallStyleKind } from '@sceneweave/core
 import { getFantasyAtmosphere } from './atmosphere.js'
 import { fantasyTreeOverviewModels } from './overview-trees.js'
 import { builtinMaterialMultiplier } from './seeded-palette.js'
+import { createFantasyPropTextures } from './prop-textures.js'
 import { buildFantasyProp, canShareFantasyProp } from './props.js'
 import { createFantasyTextures } from './textures.js'
 import { createTownTextures } from './town-textures.js'
@@ -33,6 +34,7 @@ const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
 export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Object3D, Three.Texture> {
   const textures = createFantasyTextures()
   const townTextures = createTownTextures()
+  const propTextures = createFantasyPropTextures()
   return {
     id: 'fantasy-medieval',
     name: 'Fantasy Medieval',
@@ -47,14 +49,23 @@ export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Obj
     getRoofMaterial: textures.getRoofMaterial,
     getWallMaterials: textures.getWallMaterials,
     getFacadeStyle: style => facadeStyles[style],
+    getTownFrontageStyle: () => ({
+      windowStyle: 'medieval-mullion', storeyTrim: 'timber-beam', cornerStyle: 'timber-post',
+      terraceRailing: 'timber-post-rail', stairhouseStyle: 'pitched-timber',
+      groundDadoHeightMm: 920, roofTrimColor: '#3d291c',
+    }),
+    getBridgeStyle: () => ({
+      railingStyle: 'heavy-timber', stoneAbutments: true, abutmentColor: '#a59a86', plankToneSpread: 0.24,
+    }),
     getTownMaterials: townTextures.get,
     getTownGroundMaterial: townTextures.getGround,
     overviewModels: fantasyTreeOverviewModels,
     canShareSeededModel: canShareFantasyProp,
     builtinMaterialMultiplier,
     canUseCachedModel: prop => staticModels.has(prop.category),
-    buildProp: buildFantasyProp,
+    buildProp: (three, prop, context) => buildFantasyProp(three, prop, context, propTextures),
     disposeTextures() {
+      propTextures.disposeAll()
       townTextures.disposeAll()
       textures.disposeAll()
     },

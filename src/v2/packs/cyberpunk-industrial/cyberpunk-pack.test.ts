@@ -80,6 +80,8 @@ const propLandmarks = {
   'trail-sign': 'holo-direction-arrow',
   tableware: 'mess-tray', rucksack: 'cargo-duffel', 'map-roll': 'rugged-tablet-case', 'grave-slab': 'stasis-view-panel',
   'broken-statue': 'scattered-debris', 'burial-urn': 'drum-lid', 'ceremony-basin': 'exposed-coolant', 'chain-ring': 'lashing-bail',
+  'street-lamp': 'street-lamp-neon-lens', 'stone-well': 'cooling-well-steel-grate', handcart: 'cargo-cart-tied-container',
+  'notice-board': 'notice-terminal-screen', 'wooden-fence': 'industrial-fence-mesh-bar', 'hay-bale': 'compressed-salvage-block',
 } satisfies Record<Exclude<PropCategory, 'generic'>, string>
 
 const propCategories = Object.keys(propLandmarks) as (keyof typeof propLandmarks)[]
@@ -234,10 +236,19 @@ describe('cyberpunk-industrial props', () => {
     expect(pack.buildProp(THREE, prop, context)).toBeNull()
   })
 
+  it('uses cyberpunk frontage and bridge details', () => {
+    expect(pack.getTownFrontageStyle?.()).toMatchObject({
+      windowStyle: 'modern-panel', storeyTrim: 'metal-band', cornerStyle: 'flat-pilaster',
+      terraceRailing: 'iron-bar', stairhouseStyle: 'flat-box',
+    })
+    expect(pack.getBridgeStyle?.()).toMatchObject({ railingStyle: 'metal', stoneAbutments: false })
+  })
+
   it.each([
     ['trestle-table', '#43ddf1'], ['barrel', '#43ddf1'], ['open-cask', '#43ddf1'], ['lantern', '#ffb35d'],
     ['brazier', '#43ddf1'], ['campfire', '#43ddf1'], ['candle-cluster', '#ffb35d'], ['stove-masonry', '#43ddf1'],
     ['forge', '#ffb35d'], ['market-stall', '#43ddf1'], ['sarcophagus', '#43ddf1'], ['trail-sign', '#43ddf1'],
+    ['notice-board', '#43ddf1'], ['street-lamp', '#43ddf1'],
   ] as const)('provides %s with a local %s point light', (category, color) => {
     const prop = fixture(category)
     const built = pack.buildProp(THREE, prop, context)!
@@ -249,6 +260,19 @@ describe('cyberpunk-industrial props', () => {
     expect(light.y).toBeLessThanOrEqual(prop.sizeMm.height / 1000)
     expect(Math.abs(light.x)).toBeLessThanOrEqual(prop.sizeMm.width / 2000)
     expect(Math.abs(light.z)).toBeLessThanOrEqual(prop.sizeMm.depth / 2000)
+  })
+
+  it('uses cyan and amber street-lamp lights and extinguishes a null glow', () => {
+    for (const color of ['#43ddf1', '#ffb35d']) {
+      const glow = { color, radiusMm: 2600, intensity: 2.7, flicker: 0.1 }
+      const built = pack.buildProp(THREE, fixture('street-lamp', { glow }), context)!
+      expect(built.object.getObjectByName('street-lamp-neon-lens')).toBeInstanceOf(THREE.Mesh)
+      expect(built.lights).toMatchObject([{ color, intensity: 2.7, distance: 2.6, flicker: 0.1 }])
+    }
+    const dark = pack.buildProp(THREE, fixture('street-lamp', { glow: null }), context)!
+    expect(dark.lights).toHaveLength(0)
+    const lens = dark.object.getObjectByName('street-lamp-neon-lens') as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+    expect(lens.material.emissive.getHex()).toBe(0)
   })
 
   it.each(['lantern', 'brazier', 'campfire', 'candle-cluster'] as const)('pulses the %s emitter', category => {

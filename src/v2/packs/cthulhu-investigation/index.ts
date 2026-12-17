@@ -5,7 +5,7 @@ import { buildCthulhuProp } from './props.js'
 import { createCthulhuTextures } from './textures.js'
 
 const litProps: ReadonlySet<PropCategory> = new Set([
-  'trestle-table', 'watch-table', 'stove-masonry', 'forge', 'lantern', 'campfire', 'brazier', 'candle-cluster',
+  'trestle-table', 'watch-table', 'stove-masonry', 'forge', 'lantern', 'campfire', 'brazier', 'candle-cluster', 'street-lamp',
 ])
 
 const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
@@ -43,6 +43,11 @@ export function createCthulhuInvestigationPack(): ThemePack3D<typeof THREE, THRE
     getRoofMaterial: textures.getRoofMaterial,
     getWallMaterials: textures.getWallMaterials,
     getFacadeStyle: style => facadeStyles[style],
+    getTownFrontageStyle: () => ({
+      windowStyle: 'tall-sash', storeyTrim: 'stone-belt', cornerStyle: 'stone-quoin',
+      terraceRailing: 'stone-parapet', stairhouseStyle: 'flat-box',
+    }),
+    getBridgeStyle: () => ({ railingStyle: 'standard', stoneAbutments: true, abutmentColor: '#6f6c61' }),
     canShareSeededModel: prop => !litProps.has(prop.category),
     buildProp: buildCthulhuProp,
     disposeTextures: textures.disposeAll,

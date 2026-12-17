@@ -1,31 +1,44 @@
-import type * as Three from 'three'
-import type { MaterialCategory, MaterialTriple, TownMaterials3D, TownRoofTone, WallStyleKind } from '@sceneweave/core'
+﻿import type * as Three from 'three'
+import type { MaterialCategory, MaterialTriple, TownMaterials3D, TownMaterialsContext, TownRoofTone, WallStyleKind } from '@sceneweave/core'
 
 const wallColors: Record<WallStyleKind, string> = {
-  'plaster-timber': '#efe5d1',
-  'tavern-masonry': '#d9b77f',
-  'ruins-stone': '#e0e4e2',
-  'timber-cabin': '#bd906d',
+  'plaster-timber': '#d6c3a5',
+  'tavern-masonry': '#cdb896',
+  'timber-cabin': '#8c694b',
+  'ruins-stone': '#8e8777',
 }
 
 const roofColors: Record<TownRoofTone, string> = {
-  clay: '#b4664e',
-  ochre: '#ce8959',
-  slate: '#71829a',
-  teal: '#589795',
-  sage: '#758d68',
-  plum: '#a38daf',
+  clay: '#9d533c', ochre: '#a87444', slate: '#596471',
+  sage: '#6d7550', teal: '#516863', plum: '#74504c',
 }
 
-const groundStyles = new Map<MaterialCategory, { color: string; repeatMeters: [number, number]; paved?: boolean }>([
-  ['path-cobble', { color: '#aaa8a0', repeatMeters: [2.85, 1.56], paved: true }],
-  ['stone-floor', { color: '#b7b1a6', repeatMeters: [2.4, 1.6], paved: true }],
-  ['ground-grass', { color: '#859563', repeatMeters: [6.4, 6.4] }],
-  ['ground-gravel', { color: '#b1a794', repeatMeters: [3.2, 3.2] }],
-])
+type RoofMaterial = NonNullable<TownMaterialsContext['roofMaterial']>
+type Weathering = NonNullable<TownMaterialsContext['weatheringLevel']>
+type Triple = MaterialTriple<Three.Texture>
+type Sample = (u: number, v: number) => readonly [red: number, green: number, blue: number, height: number, roughness: number]
 
+const defaultRoof: Record<TownRoofTone, RoofMaterial> = {
+  clay: 'terracotta', plum: 'terracotta', ochre: 'wood-shingle', sage: 'wood-shingle', slate: 'slate', teal: 'slate',
+}
+
+const wallSettings: Record<WallStyleKind, { name: string; bumpScale: number; repeatMeters: [number, number] }> = {
+  'plaster-timber': { name: 'plaster', bumpScale: 0.015, repeatMeters: [2.4, 2.4] },
+  'tavern-masonry': { name: 'tavern-plaster', bumpScale: 0.015, repeatMeters: [2.4, 2.4] },
+  'timber-cabin': { name: 'timber', bumpScale: 0.021, repeatMeters: [2.6, 2.4] },
+  'ruins-stone': { name: 'ruins-stone', bumpScale: 0.024, repeatMeters: [2.6, 2.3] },
+}
+
+const weathering: Record<Weathering, { brightness: number; saturation: number; roughness: number; bump: number }> = {
+  clean: { brightness: 1.06, saturation: 1.06, roughness: 0.88, bump: 0.78 },
+  'lived-in': { brightness: 1.03, saturation: 1.03, roughness: 0.92, bump: 0.9 },
+  weathered: { brightness: 1, saturation: 1, roughness: 0.96, bump: 1 },
+  ruined: { brightness: 0.89, saturation: 0.88, roughness: 0.99, bump: 1.18 },
+}
+
+// Multipliers vary neighboring buildings without creating more texture images.
+const variants = [[1, 1, 1], [0.94, 0.96, 1.02], [1.02, 0.96, 0.91], [0.91, 0.93, 0.92]] as const
 const tilePixels = 256
-type Sample = (u: number, v: number) => readonly [color: number, relief?: number]
 
 function noise(x: number, y: number, seed: number): number {
   let bits = Math.imul(x, 0x1f123bb5) ^ Math.imul(y, 0x5f356495) ^ seed
@@ -43,6 +56,11 @@ function smooth(value: number): number {
   return t * t * (3 - 2 * t)
 }
 
+function mix(a: number, b: number, amount: number): number {
+  return a + (b - a) * amount
+}
+
+/** A periodic value-noise field keeps the generated images tileable. */
 function field(u: number, v: number, cells: number, seed: number): number {
   const x = u * cells, y = v * cells
   const i = Math.floor(x), j = Math.floor(y)
@@ -54,19 +72,15 @@ function field(u: number, v: number, cells: number, seed: number): number {
   return lower * (1 - t) + upper * t - 0.5
 }
 
-function plaster(u: number, v: number): readonly [number] {
-  return [249 + field(u, v, 5, 145) * 7 + field(u, v, 23, 285) * 4 + field(u, v, 91, 392) * 3]
+function grit(u: number, v: number, seed: number): number {
+  return noise(Math.floor(u * tilePixels), Math.floor(v * tilePixels), seed) - 0.5
 }
 
-function ground(u: number, v: number): readonly [number] {
-  return [247 + field(u, v, 7, 418) * 10 + field(u, v, 29, 724) * 4 + field(u, v, 71, 168) * 3]
-}
-
-/** Stagger courses irregularly, with restrained differences in neighboring tile widths. */
+/** Courses meet at the tile boundary and vary in width from stone to stone. */
 function courses(columns: number, phases: readonly number[], seed: number) {
   const rows = phases.length
   const joints = phases.map((phase, row) => Array.from({ length: columns }, (_, column) =>
-    phase + (noise(column, row, seed) - 0.5) * 0.23))
+    phase + (noise(column, row, seed) - 0.5) * 0.3))
   return (u: number, v: number) => {
     const course = v * rows
     const row = Math.floor(course)
@@ -83,36 +97,126 @@ function courses(columns: number, phases: readonly number[], seed: number) {
   }
 }
 
-const roofCourses = courses(11, [0.14, 0.63, 0.28, 0.81, 0.41, 0.92, 0.52, 0.03], 421)
-
-/** Overlapping matte clay tiles. V runs from the eave toward the ridge. */
-function roof(u: number, v: number): readonly [number, number] {
-  const { across, along, variation } = roofCourses(u, v)
-  const curve = Math.sin(Math.PI * across) ** 0.85
-  const edgeWear = field(u, v, 37, 112)
-  const joint = (1 - smooth((Math.min(across, 1 - across) + edgeWear * 0.02) / 0.14)) * (0.28 + 0.72 * Math.sin(Math.PI * along))
-  const lap = 1 - smooth(along / 0.17)
-  const lip = Math.sin(Math.PI * smooth(along / 0.23)) * (1 - lap)
-  const grain = field(u, v, 49, 903)
-  const firing = field(u, v, 7, 329) * 8 + field(u, v, 19, 628) * 4
-  return [
-    245 + variation * 9 + curve * 3 + lip * 4 + firing + grain * 3 - joint * 10 - lap * 19,
-    133 + curve * 31 + lip * 8 + grain * 5 - joint * 13 - lap * 34,
-  ]
+function plaster(seed: number): Sample {
+  return (u, v) => {
+    const broad = field(u, v, 4, seed) * 20 + field(u, v, 11, seed + 1) * 14
+    const fine = field(u, v, 29, seed + 2) * 8 + field(u, v, 71, seed + 3) * 5 + grit(u, v, seed + 4) * 5
+    const repair = smooth((field(u, v, 6, seed + 5) - 0.16) / 0.18) * 10
+    const stain = smooth((field(u, v, 8, seed + 6) - 0.16) / 0.2) * 13
+    const value = broad + fine + repair - stain
+    return [241 + value, 236 + value * 0.94, 225 + value * 0.8,
+      132 + fine * 1.2 + broad * 0.25 + repair * 0.35, 240 + fine * 0.5 + stain * 0.3]
+  }
 }
 
-const pavingCourses = courses(5, [0.27, 0.77, 0.38, 0.9], 671)
+interface StoneOptions {
+  seed: number
+  columns: number
+  phases: number[]
+  grout: readonly [number, number, number]
+  rounded?: boolean
+}
 
-function paving(u: number, v: number): readonly [number, number] {
-  const { across, along, variation } = pavingCourses(u, v)
-  const vertical = Math.min(across, 1 - across)
-  const horizontal = Math.min(along, 1 - along)
-  const bevel = smooth((Math.min(vertical, horizontal) + field(u, v, 31, 144) * 0.018) / 0.055)
-  const variationInStone = field(u, v, 11, 871) * 5 + field(u, v, 61, 123) * 3
-  return [
-    226 + bevel * (20 + variation * 10 + variationInStone),
-    122 + bevel * (43 + variationInStone * 2),
-  ]
+function stone({ seed, columns, phases, grout, rounded = false }: StoneOptions): Sample {
+  const blocks = courses(columns, phases, seed)
+  return (u, v) => {
+    const { across, along, variation } = blocks(u, v)
+    const x = Math.min(across, 1 - across), y = Math.min(along, 1 - along)
+    const corner = 0.18 - Math.hypot(Math.max(0, 0.18 - x), Math.max(0, 0.18 - y))
+    const edge = (rounded ? Math.min(x, y, corner) : Math.min(x, y))
+      + field(u, v, 21, seed + 1) * 0.028 + field(u, v, 47, seed + 2) * 0.012
+    const face = smooth((edge - 0.018) / 0.055)
+    const grain = field(u, v, 13, seed + 3) * 14 + field(u, v, 53, seed + 4) * 10 + grit(u, v, seed + 5) * 7
+    const moss = smooth((field(u, v, 17, seed + 6) - 0.2) / 0.17) * (1 - smooth((edge + 0.025) / 0.14)) * 0.6
+    const crack = variation > 0.13 && Math.abs(across - 0.48 + 0.05 * Math.sin(along * 15)) < 0.009
+      && along > 0.15 && along < 0.72 ? 1 : 0
+    const shade = variation * 38 + grain - crack * 30
+    const r = mix(grout[0], 222 + shade + variation * 8, face)
+    const g = mix(grout[1], 216 + shade, face)
+    const b = mix(grout[2], 204 + shade - variation * 9, face)
+    return [mix(r, 128, moss), mix(g, 144, moss), mix(b, 98, moss),
+      58 + face * (115 + grain * 1.6 + variation * 22 - crack * 28), 231 + face * 12 + grain * 0.5]
+  }
+}
+
+const cabinBoards = courses(3, [0.05, 0.59, 0.18, 0.72, 0.32, 0.84, 0.43, 0.94, 0.52], 731)
+function timber(u: number, v: number): ReturnType<Sample> {
+  const { across, along, variation } = cabinBoards(u, v)
+  const edge = Math.min(along, 1 - along)
+  const seam = 1 - smooth(edge / 0.08)
+  const end = 1 - smooth(Math.min(across, 1 - across) / 0.025)
+  const warp = field(u, v, 9, 820)
+  const fibers = Math.sin(along * 52 + warp * 5 + Math.sin(across * 10) * 0.8) * 5
+    + Math.sin(across * 76 + warp * 4) * 2
+  const knotX = (across - (0.48 + variation * 0.4)) * 4
+  const knotY = (along - 0.5) * 2.4
+  const knotRadius = Math.hypot(knotX, knotY)
+  const knot = (1 - smooth(knotRadius / 0.3)) * (5 + 8 * Math.cos(knotRadius * 28))
+  const grain = field(u, v, 31, 821) * 10 + grit(u, v, 822) * 5 + fibers - knot
+  const shade = (variation * 32 - end * 25) * (1 - seam) + grain - seam * 55
+    + Math.sin(Math.PI * smooth(edge / 0.16)) * 8
+  return [226 + shade, 211 + shade * 0.94, 192 + shade * 0.85,
+    145 + grain * 1.3 - seam * 62 - end * 27 * (1 - seam) + Math.sin(Math.PI * along) * 12, 238 + grain * 0.4]
+}
+
+const roofCourses = courses(10, [0.08, 0.58, 0.21, 0.72, 0.33, 0.84, 0.45, 0.96], 421)
+function roofing(kind: 'terracotta' | 'slate' | 'wood-shingle'): Sample {
+  return (u, v) => {
+    const { across, along, variation } = roofCourses(u, v)
+    const edge = Math.min(along, 1 - along)
+    const lap = 1 - smooth(edge / 0.1)
+    const split = 1 - smooth((Math.min(across, 1 - across) + field(u, v, 43, 922) * 0.01) / 0.045)
+    const grain = field(u, v, 19, 929) * 10 + field(u, v, 61, 930) * 8 + grit(u, v, 931) * 5
+    const moss = smooth((field(u, v, 15, 932) - 0.2) / 0.2) * (0.2 + lap * 0.45)
+    const curve = Math.sin(Math.PI * across)
+    const fiber = kind === 'wood-shingle' ? Math.sin(across * 65 + field(u, v, 13, 933) * 5) * 6 : 0
+    const fleck = kind === 'slate' ? field(u, v, 67, 934) * 12 : 0
+    const ridge = kind === 'terracotta' ? curve * 17 : 4
+    const shade = variation * 35 + grain + fiber + fleck + ridge - lap * 46 - split * 39
+    const base = kind === 'terracotta' ? [227, 214, 201] : kind === 'slate' ? [216, 220, 222] : [225, 216, 198]
+    return [mix(base[0] + shade, 142, moss), mix(base[1] + shade, 157, moss), mix(base[2] + shade, 108, moss),
+      150 + ridge * 2 + grain + fiber - lap * 62 - split * 43, 235 + grain * 0.5 + lap * 8]
+  }
+}
+
+function thatch(u: number, v: number): ReturnType<Sample> {
+  const layer = wrap(v * 9 + Math.sin(u * Math.PI * 4) * 0.08, 1)
+  const lap = 1 - smooth(Math.min(layer, 1 - layer) / 0.12)
+  const stems = Math.sin(u * Math.PI * 166 + v * Math.PI * 18 + Math.sin(v * Math.PI * 8) * 1.5) * 10
+    + Math.sin(u * Math.PI * 234 - v * Math.PI * 12) * 5
+  const grain = field(u, v, 9, 552) * 17 + field(u, v, 39, 553) * 9 + grit(u, v, 554) * 7
+  const shade = stems + grain - lap * 42
+  return [222 + shade, 211 + shade, 181 + shade * 0.8, 141 + stems * 1.6 + grain - lap * 54, 242 + grain * 0.5]
+}
+
+function grass(u: number, v: number): ReturnType<Sample> {
+  const broad = field(u, v, 5, 304) * 44 + field(u, v, 13, 305) * 32
+  const fine = field(u, v, 47, 306) * 18 + grit(u, v, 307) * 12
+  const dry = smooth((field(u, v, 8, 308) - 0.05) / 0.28)
+  const blades = Math.sin(u * Math.PI * 130 + Math.sin(v * Math.PI * 12) * 2) * 3
+    + Math.sin(u * Math.PI * 82 + v * Math.PI * 30) * 3
+  const shade = broad + fine + blades
+  return [194 + shade + dry * 22, 213 + shade * 0.8 + dry * 5, 174 + shade * 0.7 - dry * 12,
+    130 + fine * 1.6 + blades * 2 + broad * 0.25, 238 + fine * 0.5 + dry * 6]
+}
+
+function gravel(u: number, v: number): ReturnType<Sample> {
+  const earth = field(u, v, 5, 605) * 40 + field(u, v, 17, 606) * 28 + field(u, v, 53, 607) * 15
+  const speck = grit(u, v, 608)
+  const pebble = smooth((field(u, v, 83, 609) - 0.13) / 0.2) * 26
+  const shade = earth + speck * 18 + pebble
+  return [213 + shade, 196 + shade * 0.92, 169 + shade * 0.8,
+    125 + speck * 18 + pebble * 1.1 + earth * 0.45, 239 + speck * 8 + pebble * 0.3]
+}
+
+const samples: Record<string, Sample> = {
+  plaster: plaster(145), 'tavern-plaster': plaster(246), timber,
+  'ruins-stone': stone({ seed: 330, columns: 5, phases: [0.1, 0.59, 0.25, 0.78, 0.39, 0.92], grout: [106, 102, 95] }),
+  dado: stone({ seed: 470, columns: 5, phases: [0.15, 0.64, 0.31, 0.84], grout: [113, 103, 92] }),
+  terracotta: roofing('terracotta'), slate: roofing('slate'), 'wood-shingle': roofing('wood-shingle'), thatch,
+  paving: stone({ seed: 671, columns: 6, phases: [0.12, 0.62, 0.26, 0.77, 0.39, 0.9], grout: [107, 99, 86], rounded: true }),
+  'stone-floor': stone({ seed: 772, columns: 5, phases: [0.11, 0.61, 0.27, 0.79, 0.4], grout: [108, 104, 96] }),
+  grass, gravel,
 }
 
 function texture(three: typeof Three, bytes: Uint8ClampedArray, name: string, colorSpace: Three.ColorSpace) {
@@ -128,77 +232,134 @@ function texture(three: typeof Three, bytes: Uint8ClampedArray, name: string, co
   return map
 }
 
-function gray(bytes: Uint8ClampedArray, offset: number, value: number) {
-  bytes[offset] = bytes[offset + 1] = bytes[offset + 2] = value
-  bytes[offset + 3] = 255
-}
-
-function maps(three: typeof Three, name: string, sample: Sample, bump: boolean) {
+function maps(three: typeof Three, name: string, sample: Sample) {
   const pixels = tilePixels * tilePixels * 4
   const color = new Uint8ClampedArray(pixels)
-  const relief = bump ? new Uint8ClampedArray(pixels) : undefined
+  const height = new Uint8ClampedArray(pixels)
+  const roughness = new Uint8ClampedArray(pixels)
   for (let row = 0; row < tilePixels; row++) for (let col = 0; col < tilePixels; col++) {
     const offset = (row * tilePixels + col) * 4
-    const [tone, height] = sample((col + 0.5) / tilePixels, (row + 0.5) / tilePixels)
-    gray(color, offset, tone)
-    if (relief) gray(relief, offset, height ?? 128)
+    const [red, green, blue, relief, matte] = sample((col + 0.5) / tilePixels, (row + 0.5) / tilePixels)
+    color[offset] = red
+    color[offset + 1] = green
+    color[offset + 2] = blue
+    color[offset + 3] = 255
+    height[offset] = height[offset + 1] = height[offset + 2] = relief
+    height[offset + 3] = 255
+    roughness[offset] = roughness[offset + 1] = roughness[offset + 2] = matte
+    roughness[offset + 3] = 255
   }
   return {
     map: texture(three, color, name + '/color', three.SRGBColorSpace),
-    ...(relief && { bumpMap: texture(three, relief, name + '/height', three.NoColorSpace) }),
+    bumpMap: texture(three, height, name + '/height', three.NoColorSpace),
+    roughnessMap: texture(three, roughness, name + '/roughness', three.NoColorSpace),
   }
 }
 
-type Triple = MaterialTriple<Three.Texture>
+function adjustedColor(color: string, level: Weathering, variant: number, cap = false): string {
+  const base = [1, 3, 5].map(index => Number.parseInt(color.slice(index, index + 2), 16))
+  const { brightness, saturation } = weathering[level]
+  const luminance = base[0] * 0.2126 + base[1] * 0.7152 + base[2] * 0.0722
+  const channels = base.map((channel, index) => {
+    // Leave headroom below the plaster ceiling for visible age-related changes.
+    const adjusted = (luminance + (channel - luminance) * saturation) * brightness * (cap ? 0.94 : 1) * variants[variant][index]
+    return Math.max(0, Math.min(cap ? channel : 255, Math.round(adjusted))).toString(16).padStart(2, '0')
+  })
+  return `#${channels.join('')}`
+}
 
 function createMaterials(three: typeof Three) {
-  const plasterMaps = maps(three, 'plaster', plaster, false)
-  const roofMaps = maps(three, 'tile', roof, true)
-  const pavingMaps = maps(three, 'paving', paving, true)
-  const walls = new Map<WallStyleKind, Triple>()
-  const roofs = new Map<TownRoofTone, Triple>()
+  const images = new Map<string, ReturnType<typeof maps>>()
   const combinations = new Map<string, TownMaterials3D<Three.Texture>>()
-  const groundMaterials = new Map<MaterialCategory, Triple>()
-  let groundMaps: ReturnType<typeof maps> | undefined
-  const terrace: Triple = { ...pavingMaps, color: '#b9b3a7', roughness: 0.97, metalness: 0, bumpScale: 0.004, repeatMeters: [2.4, 1.6] }
-
+  const walls = new Map<string, Triple>()
+  const roofs = new Map<string, Triple>()
+  const dados = new Map<string, Triple>()
+  const groundMaterials = new Map<string, Triple>()
+  const getMaps = (name: string) => {
+    let result = images.get(name)
+    if (!result) {
+      result = maps(three, name, samples[name])
+      images.set(name, result)
+    }
+    return result
+  }
+  const terrace = () => {
+    let result = groundMaterials.get('terrace')
+    if (!result) {
+      result = { ...getMaps('stone-floor'), color: '#9c9282', roughness: 0.98, metalness: 0,
+        bumpScale: 0.016, repeatMeters: [2.3, 1.9] }
+      groundMaterials.set('terrace', result)
+    }
+    return result
+  }
   return {
-    get(style: WallStyleKind, tone: TownRoofTone) {
-      const key = style + '/' + tone
+    get(style: WallStyleKind, tone: TownRoofTone, context?: TownMaterialsContext) {
+      const variant = ((context?.variant ?? 0) % 4 + 4) % 4
+      const level = context?.weatheringLevel ?? 'weathered'
+      const roofMaterial = context?.roofMaterial ?? defaultRoof[tone]
+      const key = `${style}/${tone}/${roofMaterial}/${level}/${variant}`
       const cached = combinations.get(key)
       if (cached) return cached
-      let wall = walls.get(style)
+      const profile = weathering[level]
+      const wallKey = `${style}/${level}/${variant}`
+      let wall = walls.get(wallKey)
       if (!wall) {
-        wall = { ...plasterMaps, color: wallColors[style], roughness: 0.96, metalness: 0, repeatMeters: [2.4, 2.4] }
-        walls.set(style, wall)
+        const settings = wallSettings[style]
+        wall = { ...getMaps(settings.name), color: adjustedColor(wallColors[style], level, variant, style === 'plaster-timber'),
+          roughness: profile.roughness, metalness: 0, bumpScale: settings.bumpScale * profile.bump, repeatMeters: settings.repeatMeters }
+        walls.set(wallKey, wall)
       }
-      let roof = roofs.get(tone)
+      const roofKey = `${tone}/${roofMaterial}/${level}/${variant}`
+      let roof = roofs.get(roofKey)
       if (!roof) {
-        roof = { ...roofMaps, color: roofColors[tone], roughness: 0.93, metalness: 0, bumpScale: 0.004, repeatMeters: [2.16, 1.44] }
-        roofs.set(tone, roof)
+        const name = roofMaterial === 'stone' ? 'slate' : roofMaterial
+        const bumpScale = roofMaterial === 'terracotta' ? 0.024 : roofMaterial === 'wood-shingle' ? 0.02
+          : roofMaterial === 'stone' ? 0.022 : 0.019
+        roof = { ...getMaps(name), color: adjustedColor(roofColors[tone], level, variant), roughness: profile.roughness,
+          metalness: 0, bumpScale: bumpScale * profile.bump, repeatMeters: [2.16, 1.44] }
+        roofs.set(roofKey, roof)
       }
-      const materials = { wall, roof, terrace, trimColor: '#63594e', sillColor: '#b1a99a',
-        doorColor: '#7e5d46', glassColor: '#68787e', ironColor: '#484842' }
-      combinations.set(key, materials)
-      return materials
+      let groundDado: Triple | undefined
+      if (style === 'tavern-masonry') {
+        const dadoKey = `${level}/${variant}`
+        groundDado = dados.get(dadoKey)
+        if (!groundDado) {
+          groundDado = { ...getMaps('dado'), color: adjustedColor('#998d78', level, variant), roughness: profile.roughness,
+            metalness: 0, bumpScale: 0.022 * profile.bump, repeatMeters: [2.4, 1.2] }
+          dados.set(dadoKey, groundDado)
+        }
+      }
+      const result: TownMaterials3D<Three.Texture> = {
+        wall, roof, terrace: terrace(), ...(groundDado && { groundDado }),
+        trimColor: '#4c3423', beamColor: '#3f2a1c', sillColor: '#8f8472',
+        doorColor: '#66462f', glassColor: '#4d5d63', ironColor: '#3a3632',
+      }
+      combinations.set(key, result)
+      return result
     },
-    getGround(category: MaterialCategory, { color, repeatMeters, paved }: NonNullable<ReturnType<typeof groundStyles.get>>) {
-      const cached = groundMaterials.get(category)
-      if (cached) return cached
-      const textures = paved ? pavingMaps : (groundMaps ??= maps(three, 'ground', ground, false))
-      const material: Triple = {
-        ...textures, color, repeatMeters, roughness: 0.98, metalness: 0,
-        ...(paved && { bumpScale: 0.004 }),
+    getGround(category: MaterialCategory) {
+      const kind = category === 'path-gravel' ? 'stone-floor' : category
+      const settings = kind === 'path-cobble' ? { name: 'paving', color: '#9e9483', bumpScale: 0.019, repeatMeters: [2, 1.8] as [number, number] }
+        : kind === 'stone-floor' ? { name: 'stone-floor', color: '#9a9285', bumpScale: 0.017, repeatMeters: [2.3, 1.9] as [number, number] }
+          : kind === 'ground-grass' ? { name: 'grass', color: '#778357', bumpScale: 0.015, repeatMeters: [3.2, 3.2] as [number, number] }
+            : kind === 'ground-gravel' ? { name: 'gravel', color: '#a19278', bumpScale: 0.016, repeatMeters: [2.2, 2.2] as [number, number] }
+              : undefined
+      if (!settings) return undefined
+      let result = groundMaterials.get(kind)
+      if (!result) {
+        result = { ...getMaps(settings.name), color: settings.color, roughness: 0.98, metalness: 0,
+          bumpScale: settings.bumpScale, repeatMeters: settings.repeatMeters }
+        groundMaterials.set(kind, result)
       }
-      groundMaterials.set(category, material)
-      return material
+      return result
     },
     dispose() {
-      for (const { map, bumpMap } of [plasterMaps, roofMaps, pavingMaps]) {
+      for (const { map, bumpMap, roughnessMap } of images.values()) {
         map.dispose()
-        bumpMap?.dispose()
+        bumpMap.dispose()
+        roughnessMap.dispose()
       }
-      groundMaps?.map.dispose()
+      images.clear()
     },
   }
 }
@@ -214,13 +375,11 @@ export function createTownTextures() {
     return runtime
   }
   return {
-    get(three: typeof Three, style: WallStyleKind, tone: TownRoofTone) {
-      return getRuntime(three).get(style, tone)
+    get(three: typeof Three, style: WallStyleKind, tone: TownRoofTone, context?: TownMaterialsContext) {
+      return getRuntime(three).get(style, tone, context)
     },
     getGround(three: typeof Three, category: MaterialCategory) {
-      const kind = category === 'path-gravel' ? 'stone-floor' : category
-      const style = groundStyles.get(kind)
-      return style && getRuntime(three).getGround(kind, style)
+      return getRuntime(three).getGround(category)
     },
     disposeAll() {
       for (const runtime of runtimes.values()) runtime.dispose()

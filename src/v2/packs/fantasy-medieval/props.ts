@@ -3,6 +3,7 @@ import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.j
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { BuiltProp3D, BuiltPropLight, PropBuildContext, PropCategory, PropV2 } from '@sceneweave/core'
 import { seededVariant } from './seeded-palette.js'
+import { getDefaultFantasyPropTextures, type FantasyPropTextures, type PropSurfaceKind } from './prop-textures.js'
 
 type Point = [number, number, number]
 type Profile = [number, number][]
@@ -24,12 +25,91 @@ const linen = '#ded0ad'
 const potClay = '#a75f47'
 const copper = '#aa6d47'
 
+const propSurfaces = new Map<string, PropSurfaceKind>([
+  ...oak.map(color => [color, 'wood'] as const),
+  [oakDark, 'wood'], [endGrain, 'wood'], [bark, 'wood'],
+  [limestone, 'stone'], [limestoneLight, 'stone'], [limestoneShade, 'stone'], [moss, 'stone'],
+  [linen, 'cloth'], [potClay, 'ceramic'], [wax, 'ceramic'],
+])
+const weatheringIndices = { clean: 0, 'lived-in': 1, weathered: 2, ruined: 3 } as const
+const bumpStrengths = [0.75, 0.9, 1, 1.2] as const
+const surfaceWeathering = {
+  wood: { brightness: [1.015, 0.99, 0.965, 0.915], saturation: [0, 0.015, 0.035, 0.07], roughness: [0.86, 0.89, 0.92, 0.96] },
+  stone: { brightness: [1.01, 0.995, 0.975, 0.94], saturation: [0, 0.01, 0.025, 0.05], roughness: [0.88, 0.9, 0.93, 0.96] },
+  iron: { brightness: [1.025, 0.99, 0.955, 0.9], saturation: [0, 0, 0, 0], roughness: [0.48, 0.52, 0.57, 0.64] },
+  cloth: { brightness: [1.01, 0.995, 0.97, 0.935], saturation: [0, 0, 0, 0], roughness: [0.86, 0.89, 0.93, 0.96] },
+  ceramic: { brightness: [1.01, 1, 0.99, 0.97], saturation: [0, 0, 0, 0], roughness: [0.4, 0.43, 0.47, 0.54] },
+} as const
+const surfaceTileMeters = { wood: 0.85, stone: 1, iron: 0.65, cloth: 0.75, ceramic: 1 } as const
+
+/** Project in metres after fitting. Source primitive templates are always copied by Sculpt. */
+function projectSurfaceUvs(three: typeof Three, geometry: Three.BufferGeometry, transform: Three.Matrix4, tileMeters: number): void {
+  const positions = geometry.getAttribute('position')
+  const normals = geometry.getAttribute('normal')
+  const uv = new Float32Array(positions.count * 2)
+  const point = new three.Vector3(), normal = new three.Vector3()
+  const normalMatrix = new three.Matrix3().getNormalMatrix(transform)
+  for (let i = 0; i < positions.count; i++) {
+    point.fromBufferAttribute(positions, i).applyMatrix4(transform)
+    normal.fromBufferAttribute(normals, i).applyMatrix3(normalMatrix).normalize()
+    const x = Math.abs(normal.x), y = Math.abs(normal.y), z = Math.abs(normal.z)
+    const u = x >= y && x >= z ? point.z : point.x
+    const v = y > x && y >= z ? point.z : point.y
+    uv[i * 2] = u / tileMeters
+    uv[i * 2 + 1] = v / tileMeters
+  }
+  geometry.setAttribute('uv', new three.BufferAttribute(uv, 2))
+}
+
+function geometryLayout(geometry: Three.BufferGeometry): string {
+  return Object.keys(geometry.attributes).sort().map(name => {
+    const attribute = geometry.getAttribute(name)
+    return `${name}:${attribute.itemSize}:${attribute.array.constructor.name}:${attribute.normalized}`
+  }).join('/')
+}
+
 interface LocalLight extends BuiltPropLight {
   offsetInMetres: boolean
 }
 
 function organicMaterial(three: typeof Three): Three.MeshStandardMaterial {
   return new three.MeshStandardMaterial({ vertexColors: true, roughness: 0.93 })
+}
+
+// Keep only the unmodified CPU templates. Each sculpt edits its own vertex
+// buffers when it bakes rotations, colour gradients and seed-dependent warps.
+const primitiveTemplates = new WeakMap<object, Map<string, Three.BufferGeometry>>()
+
+// Icosahedra have separate corners for the faces on either side of an edge.
+// Warp each distinct point once, preserving the original face order, normals
+// and UV seams. No live mesh or GPU buffer is shared between views.
+interface OrganicTemplate {
+  positions: Float32Array
+  uv: Float32Array
+  first: Uint16Array
+}
+const organicTemplates = new WeakMap<typeof Three, Map<number, OrganicTemplate>>()
+
+function organicTemplate(three: typeof Three, detail: number) {
+  let templates = organicTemplates.get(three)
+  if (!templates) organicTemplates.set(three, templates = new Map())
+  const cached = templates.get(detail)
+  if (cached) return cached
+  const shape = new three.IcosahedronGeometry(0.5, detail)
+  const positions = shape.getAttribute('position').array as Float32Array
+  const uv = shape.getAttribute('uv').array as Float32Array
+  const first = new Uint16Array(positions.length / 3)
+  const offsets = new Map<string, number>()
+  const bits = new Uint32Array(positions.buffer, positions.byteOffset, positions.length)
+  for (let i = 0; i < positions.length; i += 3) {
+    const key = `${bits[i]}/${bits[i + 1]}/${bits[i + 2]}`
+    const previous = offsets.get(key)
+    if (previous === undefined) offsets.set(key, i)
+    first[i / 3] = previous ?? i
+  }
+  const template = { positions, uv, first }
+  templates.set(detail, template)
+  return template
 }
 
 /** Prop recipes use proportions. The finished assembly is fitted to the physical dimensions once. */
@@ -41,18 +121,49 @@ class Sculpt {
   readonly animators: Animator[] = []
   private readonly materials = new Map<string, Three.MeshStandardMaterial>()
   private sharedOrganicMaterial?: Three.MeshStandardMaterial
+  private readonly primitives?: Map<string, Three.BufferGeometry>
+  readonly weatheringLevel: NonNullable<PropBuildContext<Three.Texture>['weatheringLevel']>
 
-  constructor(readonly three: typeof Three, context: PropBuildContext<Three.Texture>, private readonly shareOrganic = false) {
+  constructor(readonly three: typeof Three, context: PropBuildContext<Three.Texture>,
+    private readonly propTextures: FantasyPropTextures, private readonly category: PropCategory, private readonly shareOrganic = false) {
     this.body = new three.Group()
     this.segments = context.quality === 'high' ? 16 : 12
     this.rand = context.rand
+    this.weatheringLevel = context.weatheringLevel ?? 'weathered'
+    if (context.resourceScope) {
+      this.primitives = primitiveTemplates.get(context.resourceScope) ?? new Map()
+      primitiveTemplates.set(context.resourceScope, this.primitives)
+    }
   }
 
-  material(color: string, metal = 0): Three.MeshStandardMaterial {
-    const key = `${color}:${metal}`
+  primitive(key: string, create: () => Three.BufferGeometry): Three.BufferGeometry {
+    if (!this.primitives) return create()
+    let template = this.primitives.get(key)
+    if (!template) {
+      template = create()
+      if (this.primitives.size >= 192) return template
+      this.primitives.set(key, template)
+    }
+    return new this.three.BufferGeometry().copy(template)
+  }
+
+  material(color: string, metal = 0, surface?: PropSurfaceKind): Three.MeshStandardMaterial {
+    surface ??= metal > 0.05 ? 'iron' : propSurfaces.get(color)
+    const key = `${color}:${metal}:${surface ?? 'plain'}:${this.weatheringLevel}`
     let material = this.materials.get(key)
     if (!material) {
-      material = new this.three.MeshStandardMaterial({ color, roughness: metal ? 0.55 : 0.86, metalness: metal })
+      const textures = surface && this.propTextures.get(this.three, surface)
+      material = new this.three.MeshStandardMaterial({ color, roughness: metal ? 0.55 : 0.86, metalness: metal, ...textures })
+      if (surface) {
+        const age = weatheringIndices[this.weatheringLevel]
+        const curve = surfaceWeathering[surface]
+        material.color.offsetHSL(0, -curve.saturation[age], 0).multiplyScalar(curve.brightness[age])
+        material.roughness = curve.roughness[age]
+        if (textures) material.bumpScale = textures.bumpScale * bumpStrengths[age]
+        material.userData.propSurface = surface
+      }
+      material.userData.propBaseColor = color
+      material.userData.propMaterialKey = key
       this.materials.set(key, material)
     }
     return material
@@ -70,7 +181,7 @@ class Sculpt {
 
   box(size: Point, at: Point, surface: string | Three.Material, bevel = Math.min(...size) * 0.18): Three.Mesh {
     const geometry = bevel > 0.003
-      ? new RoundedBoxGeometry(...size, 1, bevel)
+      ? this.primitive(`box/${size}/${bevel}`, () => new RoundedBoxGeometry(...size, 1, bevel))
       : new this.three.BoxGeometry(...size)
     return this.mesh(geometry, surface, at)
   }
@@ -122,14 +233,14 @@ class Sculpt {
     return this.mesh(geometry, surface, at)
   }
 
-  slab(size: Point, at: Point, color: string, corner: number = 0.06): Three.Mesh {
+  slab(size: Point, at: Point, color: string, corner: number = 0.06, surface?: PropSurfaceKind): Three.Mesh {
     const [w, h, d] = size
     const x = w / 2
     const z = d / 2
     const cuts = Array.from({ length: 4 }, () => Math.min(w, d) * corner * (0.65 + this.rand() * 0.65))
     const mesh = this.profile([[-x, -z + cuts[0]], [-x + cuts[0], -z], [x - cuts[1], -z], [x, -z + cuts[1]],
       [x, z - cuts[2]], [x - cuts[2], z], [-x + cuts[3], z], [-x, z - cuts[3]]],
-    h, at, color, Math.min(h * 0.19, 0.018))
+    h, at, surface ? this.material(color, 0, surface) : color, Math.min(h * 0.19, 0.018))
     mesh.rotation.x = -Math.PI / 2
     return mesh
   }
@@ -139,6 +250,14 @@ class Sculpt {
     geometry.setAttribute('position', new this.three.Float32BufferAttribute(points.flat(), 3))
     geometry.setIndex(faces)
     geometry.computeVertexNormals()
+    projectSurfaceUvs(this.three, geometry, new this.three.Matrix4(), surfaceTileMeters.cloth)
+    // The altar runner uses a separately constructed double-sided cloth material.
+    if (this.category === 'stone-altar' && material instanceof this.three.MeshStandardMaterial
+      && !material.transparent && !material.vertexColors && material.emissive.getHex() === 0) {
+      const side = material.side
+      material = this.material(`#${material.color.getHexString()}`, material.metalness, 'cloth')
+      material.side = side
+    }
     return this.mesh(geometry, material, [0, 0, 0])
   }
 
@@ -148,32 +267,43 @@ class Sculpt {
   }
 
   organic(size: Point, at: Point, color: string, topColor: string, detail = 0, warp = 0.16, softness = detail > 0 ? 0.53 : 0): Three.Mesh {
-    const geometry = new this.three.IcosahedronGeometry(0.5, detail)
-    const positions = geometry.getAttribute('position')
-    const colors = []
+    const template = organicTemplate(this.three, detail)
+    const geometry = new this.three.BufferGeometry()
+    const vertices = new Float32Array(template.positions.length)
+    const colors = new Float32Array(vertices.length)
     const phase = this.rand() * TAU
     const base = new this.three.Color(color)
     const top = new this.three.Color(topColor)
     const tint = base.clone()
-    for (let i = 0; i < positions.count; i++) {
-      const x = positions.getX(i)
-      const y = positions.getY(i)
-      const z = positions.getZ(i)
+    for (let i = 0; i < vertices.length; i += 3) {
+      const first = template.first[i / 3]
+      if (first !== i) {
+        for (let k = 0; k < 3; k++) {
+          vertices[i + k] = vertices[first + k]
+          colors[i + k] = colors[first + k]
+        }
+        continue
+      }
+      const x = template.positions[i], y = template.positions[i + 1], z = template.positions[i + 2]
       const pattern = Math.sin(x * 17 + z * 13 + y * 9 + phase)
       const variation = 1 + pattern * warp + Math.cos(z * 15 - x * 7 + phase) * warp * 0.33
-      positions.setXYZ(i, x * variation, y * variation, z * variation)
+      vertices[i] = x * variation
+      vertices[i + 1] = y * variation
+      vertices[i + 2] = z * variation
       const amount = this.three.MathUtils.clamp(y * 1.12 + 0.51 + pattern * 0.14, 0, 1)
       tint.copy(base).lerp(top, amount).multiplyScalar(0.92 + 0.15 * (pattern + 1) / 2)
-      colors.push(tint.r, tint.g, tint.b)
+      tint.toArray(colors, i)
     }
-    geometry.setAttribute('color', new this.three.Float32BufferAttribute(colors, 3))
+    geometry.setAttribute('position', new this.three.BufferAttribute(vertices, 3))
+    geometry.setAttribute('uv', new this.three.BufferAttribute(template.uv.slice(), 2))
+    geometry.setAttribute('color', new this.three.BufferAttribute(colors, 3))
     geometry.computeVertexNormals()
     if (softness > 0) {
       const normals = geometry.getAttribute('normal')
       const radial = new this.three.Vector3()
       const normal = new this.three.Vector3()
       for (let i = 0; i < normals.count; i++) {
-        radial.fromBufferAttribute(positions, i).normalize()
+        radial.fromArray(vertices, i * 3).normalize()
         normal.fromBufferAttribute(normals, i).lerp(radial, softness).normalize()
         normals.setXYZ(i, normal.x, normal.y, normal.z)
       }
@@ -193,7 +323,10 @@ class Sculpt {
 
 // Views own their GPU resources independently. Sharing them across trackers would let one
 // view's disposal invalidate another, so the cache dies with the mount that requested it.
-const viewMeshes = new WeakMap<object, Map<string, Three.Mesh>>()
+const brazierFrames = new WeakMap<object, Map<string, Map<string, Three.Mesh[]>>>()
+const viewMeshes = new WeakMap<object, Map<string, Map<string, Three.Mesh>>>()
+const propTextureIds = new WeakMap<FantasyPropTextures, number>()
+let nextPropTextureId = 0
 const viewTreeTemplates = new WeakMap<object, Map<string, Three.Group>>()
 
 function contactShadow(s: Sculpt, width: number, depth: number, strength: number, cache?: Map<string, Three.Mesh>): Three.Mesh {
@@ -268,14 +401,17 @@ function water(s: Sculpt, radius: number, at: Point, color = '#62988e'): void {
 }
 
 function flame(s: Sculpt, at: Point, width: number, height: number, lean: number): void {
-  const geometry = new s.three.LatheGeometry([[0, 0], [width * 0.64, height * 0.13], [width, height * 0.37],
-    [width * 0.63, height * 0.67], [width * 0.28, height * 0.85], [0, height]].map(([x, y]) => new s.three.Vector2(x, y)), 9)
-  const positions = geometry.getAttribute('position')
-  for (let i = 0; i < positions.count; i++) {
-    const t = positions.getY(i) / height
-    positions.setXYZ(i, positions.getX(i) + lean * t * t, positions.getY(i), positions.getZ(i) * (0.8 + t * 0.25))
-  }
-  geometry.computeVertexNormals()
+  const geometry = s.primitive(`flame/${width}/${height}/${lean}`, () => {
+    const geometry = new s.three.LatheGeometry([[0, 0], [width * 0.64, height * 0.13], [width, height * 0.37],
+      [width * 0.63, height * 0.67], [width * 0.28, height * 0.85], [0, height]].map(([x, y]) => new s.three.Vector2(x, y)), 9)
+    const positions = geometry.getAttribute('position')
+    for (let i = 0; i < positions.count; i++) {
+      const t = positions.getY(i) / height
+      positions.setXYZ(i, positions.getX(i) + lean * t * t, positions.getY(i), positions.getZ(i) * (0.8 + t * 0.25))
+    }
+    geometry.computeVertexNormals()
+    return geometry
+  })
   const outer = new s.three.MeshStandardMaterial({ color: '#fba13f', emissive: '#ff6d25', emissiveIntensity: 1.22,
     transparent: true, opacity: 0.84, depthWrite: false, roughness: 0.58 })
   const inner = new s.three.MeshStandardMaterial({ color: '#fff3a3', emissive: '#ffb843', emissiveIntensity: 1.85,
@@ -303,7 +439,8 @@ function embers(s: Sculpt, center: Point, width: number, depth: number, count: n
     const angle = i * 2.399963 + s.rand() * 0.39
     const radius = Math.sqrt((i + 0.2) / count)
     const size = 0.043 + s.rand() * 0.048
-    const coal = s.mesh(new s.three.DodecahedronGeometry(size, 0), i % 4 === 0 ? gold : red,
+    const shape = s.primitive('ember', () => new s.three.DodecahedronGeometry(1, 0))
+    const coal = s.mesh(shape.scale(size, size, size), i % 4 === 0 ? gold : red,
       [x + Math.cos(angle) * radius * width, y + s.rand() * 0.032, z + Math.sin(angle) * radius * depth])
     coal.scale.y = 0.53
     coal.rotation.y = angle
@@ -570,6 +707,132 @@ function lantern(s: Sculpt, { glow }: PropV2): void {
   s.light([0, 0.455, 0], glow?.color ?? '#ffae56', glow?.intensity ?? 0.68, glow ? glow.radiusMm / 1000 : 4.1, glow?.flicker ?? 0.09)
 }
 
+function streetLamp(s: Sculpt, { glow }: PropV2): void {
+  const metal = s.material(iron, 0.55, 'iron')
+  const wood = s.material(oakDark, 0, 'wood')
+  s.slab([0.46, 0.18, 0.46], [0, 0.09, 0], limestoneShade, 0.12, 'stone')
+  s.slab([0.36, 0.20, 0.36], [0, 0.27, 0], limestone, 0.12, 'stone')
+  s.box([0.18, 2.18, 0.18], [0, 1.43, 0], wood)
+  for (const y of [0.45, 1.22, 2.42]) s.box([0.215, 0.075, 0.215], [0, y, 0], metal)
+  s.cord([[0, 2.51, 0], [0.07, 2.66, 0], [0.29, 2.72, 0], [0.49, 2.66, 0], [0.53, 2.55, 0]], 0.033, metal)
+  s.beam([0.06, 2.17, 0], [0.40, 2.62, 0], 0.035, 0.035, metal)
+  s.branch([0.53, 2.56, 0], [0.53, 2.43, 0], 0.02, 0.02, metal)
+  const x = 0.53, bottom = 1.98, top = 2.43, radius = 0.165
+  const lit = glow !== null
+  const color = glow?.color ?? '#ffba73'
+  const glass = new s.three.MeshStandardMaterial({ color: lit ? '#d99852' : '#343c3b',
+    emissive: lit ? color : '#000000', emissiveIntensity: lit ? 0.48 : 0,
+    transparent: true, opacity: 0.72, roughness: 0.35, depthWrite: false })
+  s.mesh(new s.three.CylinderGeometry(radius * 0.91, radius * 0.91, top - bottom, 6), glass, [x, (bottom + top) / 2, 0], false)
+  for (let i = 0; i < 6; i++) {
+    const a = TAU * i / 6, b = TAU * (i + 1) / 6
+    const px = x + Math.cos(a) * radius, pz = Math.sin(a) * radius
+    s.branch([px, bottom, pz], [px, top, pz], 0.012, 0.012, metal)
+    for (const y of [bottom, top]) s.beam([px, y, pz], [x + Math.cos(b) * radius, y, Math.sin(b) * radius], 0.025, 0.025, metal)
+  }
+  s.mesh(new s.three.CylinderGeometry(0.055, 0.19, 0.105, 6), metal, [x, 2.49, 0])
+  s.mesh(new s.three.CylinderGeometry(0.17, 0.11, 0.07, 6), metal, [x, 1.95, 0])
+  const wick = new s.three.MeshStandardMaterial({ color: lit ? '#ffdc9b' : '#51493d',
+    emissive: lit ? color : '#000000', emissiveIntensity: lit ? 1 : 0 })
+  s.cylinder(0.026, 0.035, 0.14, [x, 2.16, 0], wick)
+  if (lit) s.light([x, 2.20, 0], color, glow?.intensity ?? 0.95, glow ? glow.radiusMm / 1000 : 6.5, glow?.flicker ?? 0.07)
+}
+
+function stoneWell(s: Sculpt): void {
+  const stoneColors = [limestoneShade, limestone, limestoneLight, '#9b927e']
+  for (let row = 0; row < 4; row++) for (let i = 0; i < 14; i++) {
+    const angle = TAU * (i + (row % 2) * 0.5) / 14
+    const mesh = s.box([0.215, 0.18, 0.14], [Math.cos(angle) * 0.51, 0.10 + row * 0.18, Math.sin(angle) * 0.51],
+      s.material(stoneColors[(i + row) % stoneColors.length], 0, 'stone'), 0.018)
+    mesh.rotation.y = -angle - Math.PI / 2
+  }
+  s.torus(0.50, 0.082, [0, 0.81, 0], s.material(limestoneLight, 0, 'stone'))
+  for (const angle of [0.4, 2.5, 4.6]) {
+    s.cord([[Math.cos(angle) * 0.48, 0.875, Math.sin(angle) * 0.48],
+      [Math.cos(angle + 0.22) * 0.50, 0.88, Math.sin(angle + 0.22) * 0.50]], 0.015, s.material(moss, 0, 'stone'))
+  }
+  water(s, 0.415, [0, 0.46, 0], '#344c4a')
+  for (const x of [-0.47, 0.47]) {
+    s.box([0.12, 1.49, 0.13], [x, 1.27, 0], s.material(oakDark, 0, 'wood'))
+    s.beam([x, 1.62, -0.48], [x, 2.11, 0], 0.075, 0.075, s.material(oak[1], 0, 'wood'))
+    s.beam([x, 2.11, 0], [x, 1.62, 0.48], 0.075, 0.075, s.material(oak[1], 0, 'wood'))
+  }
+  for (const side of [-1, 1]) for (let i = 0; i < 5; i++) {
+    const shingle = s.box([0.25, 0.055, 0.66], [-0.50 + i * 0.25, 1.86, side * 0.24], s.material(oak[(i + 1) % oak.length], 0, 'wood'))
+    shingle.rotation.x = side * 0.79
+  }
+  const axle = s.cylinder(0.055, 0.055, 1.12, [0, 1.24, 0], s.material(oak[2], 0, 'wood'))
+  axle.rotation.z = Math.PI / 2
+  s.beam([0.56, 1.24, 0], [0.56, 1.47, 0], 0.04, 0.04, s.material(iron, 0.5, 'iron'))
+  s.branch([0.56, 1.47, 0], [0.69, 1.47, 0], 0.04, 0.04, s.material(oak[1], 0, 'wood'))
+  s.cord([[0, 1.25, 0], [0, 1.0, 0.02], [0, 0.66, 0.02]], 0.015, s.material('#806445', 0, 'cloth'))
+  s.cylinder(0.115, 0.085, 0.18, [0, 0.58, 0.02], s.material(oak[2], 0, 'wood'))
+  s.torus(0.108, 0.01, [0, 0.63, 0.02], s.material(iron, 0.45, 'iron'))
+}
+
+function handcart(s: Sculpt): void {
+  const wood = s.material(oak[1], 0, 'wood'), darkWood = s.material(oakDark, 0, 'wood')
+  const metal = s.material(iron, 0.5, 'iron')
+  for (const z of [-0.46, 0.46]) {
+    s.torus(0.32, 0.047, [0, 0.35, z], wood, false)
+    s.torus(0.355, 0.015, [0, 0.35, z], metal, false)
+    for (let i = 0; i < 8; i++) {
+      const angle = TAU * i / 8
+      s.beam([0, 0.35, z], [Math.cos(angle) * 0.31, 0.35 + Math.sin(angle) * 0.31, z], 0.04, 0.04, wood)
+    }
+    s.cylinder(0.075, 0.075, 0.13, [0, 0.35, z], darkWood).rotation.x = Math.PI / 2
+  }
+  for (let i = 0; i < 4; i++) s.box([1.02, 0.065, 0.19], [0, 0.51, -0.285 + i * 0.19], s.material(oak[i % oak.length], 0, 'wood'))
+  for (const z of [-0.39, 0.39]) {
+    for (const y of [0.63, 0.79]) s.box([1.07, 0.14, 0.055], [0, y, z], wood)
+    s.beam([0.35, 0.43, z], [1.08, 0.30, z], 0.075, 0.075, darkWood)
+  }
+  for (const x of [-0.52, 0.52]) for (const y of [0.63, 0.79]) s.box([0.055, 0.14, 0.80], [x, y, 0], wood)
+  for (const z of [-0.29, 0.29]) s.beam([0.45, 0.48, z], [0.50, 0.04, z], 0.075, 0.075, darkWood)
+  const sack = s.box([0.39, 0.25, 0.35], [-0.18, 0.68, -0.13], s.material('#b49a70', 0, 'cloth'), 0.10)
+  sack.rotation.z = 0.15
+  s.box([0.32, 0.30, 0.31], [0.22, 0.69, 0.12], s.material(oak[3], 0, 'wood'), 0.018)
+  s.beam([0.07, 0.57, 0.29], [0.36, 0.81, 0.29], 0.035, 0.025, darkWood)
+}
+
+function noticeBoard(s: Sculpt): void {
+  const wood = s.material(oak[1], 0, 'wood'), darkWood = s.material(oakDark, 0, 'wood')
+  for (const x of [-0.55, 0.55]) s.box([0.12, 1.94, 0.14], [x, 0.97, 0], darkWood)
+  for (let i = 0; i < 4; i++) s.box([0.95, 0.23, 0.08], [0, 0.79 + i * 0.23, 0], s.material(oak[i % oak.length], 0, 'wood'))
+  for (const side of [-1, 1]) for (let i = 0; i < 5; i++) {
+    const tile = s.box([0.26, 0.045, 0.35], [-0.52 + i * 0.26, 1.90, side * 0.12], wood)
+    tile.rotation.x = side * 0.53
+  }
+  const papers = [[-0.29, 1.36, 0.24, 0.31, -0.10], [0.02, 1.40, 0.23, 0.26, 0.06],
+    [0.30, 1.31, 0.24, 0.34, -0.05], [-0.02, 1.02, 0.30, 0.24, 0.09]]
+  for (const [x, y, width, height, angle] of papers) {
+    s.box([width, height, 0.012], [x, y, 0.055], s.material('#dcc89c', 0, 'cloth'), 0.003).rotation.z = angle
+    s.cylinder(0.012, 0.012, 0.01, [x, y + height * 0.36, 0.065], s.material(iron, 0.4, 'iron')).rotation.x = Math.PI / 2
+    s.box([width * 0.48, 0.012, 0.004], [x, y + 0.03, 0.064], darkWood, 0).rotation.z = angle
+  }
+}
+
+function woodenFence(s: Sculpt): void {
+  const wood = s.material(oak[1], 0, 'wood')
+  for (const [x, height] of [[-0.48, 0.96], [-0.16, 1.01], [0.17, 0.92], [0.48, 0.99]]) {
+    const post = s.box([0.10, height, 0.13], [x, height / 2, 0], s.material(oak[Math.round((x + 0.5) * 3) % oak.length], 0, 'wood'))
+    post.rotation.z = x * 0.035
+  }
+  for (const y of [0.30, 0.72]) s.box([1.08, 0.10, 0.10], [0, y, 0.065], wood)
+  s.beam([-0.45, 0.24, 0.13], [0.45, 0.79, 0.13], 0.07, 0.055, s.material(oakDark, 0, 'wood'))
+}
+
+function hayBale(s: Sculpt): void {
+  const bales = [[-0.35, 0.18, 0, '#b8934a'], [0.35, 0.18, 0.02, '#a07c39'], [0, 0.52, -0.04, '#c7a359']] as const
+  const rope = s.material('#674727', 0, 'cloth')
+  for (const [x, y, z, color] of bales) {
+    s.box([0.64, 0.34, 0.55], [x, y, z], s.material(color, 0, 'cloth'), 0.065)
+    for (const offset of [-0.18, 0.18]) s.cord([[x + offset, y - 0.17, z - 0.27], [x + offset, y + 0.17, z - 0.27],
+      [x + offset, y + 0.17, z + 0.27], [x + offset, y - 0.17, z + 0.27], [x + offset, y - 0.17, z - 0.27]], 0.014, rope)
+    for (const dz of [-0.16, 0, 0.16]) s.beam([x - 0.26, y + 0.172, z + dz], [x + 0.25, y + 0.172, z + dz + 0.03], 0.006, 0.006, '#d2b46d')
+  }
+}
+
 function tableware(s: Sculpt): void {
   vessel(s, [[0, 0], [0.248, 0], [0.3, 0.07], [0.355, 0.16], [0.345, 0.225], [0.31, 0.219], [0.25, 0.108], [0, 0.091]],
     [-0.09, 0.02, -0.09], endGrain)
@@ -593,7 +856,7 @@ function marketStall(s: Sculpt, prop: PropV2): void {
   const { canopy, produce } = marketPalettes[prop.modelSeed === undefined ? 0 : seededVariant(prop.modelSeed)]
   for (const side of [-1, 1]) {
     for (const z of [-0.39, 0.39]) {
-      s.beam([side * 0.41, 0, z], [side * 0.408, 0.86 - z * 0.105, z], 0.059, 0.065, oak[0])
+      s.beam([side * 0.41, 0, z], [side * 0.408, 0.86 - z * 0.105, z], 0.059, 0.065, s.material(oak[0], 0, 'wood'))
       s.box([0.078, 0.08, 0.089], [side * 0.409, 0.066, z], oak[2])
     }
     s.beam([side * 0.409, 0.531, -0.38], [side * 0.407, 0.801, -0.14], 0.048, 0.049, oak[0])
@@ -602,7 +865,11 @@ function marketStall(s: Sculpt, prop: PropV2): void {
   s.box([0.88, 0.309, 0.041], [0, 0.282, 0.345], oak[2])
   s.box([0.9, 0.054, 0.11], [0, 0.185, 0.336], oak[0])
   for (const z of [-0.409, 0.427]) s.beam([-0.475, 0.852 - z * 0.105, z], [0.475, 0.852 - z * 0.105, z], 0.046, 0.041, oak[1])
-  const cloth = canopy.map(color => new s.three.MeshStandardMaterial({ color, side: s.three.DoubleSide, roughness: 1 }))
+  const cloth = canopy.map(color => {
+    const material = s.material(color, 0, 'cloth')
+    material.side = s.three.DoubleSide
+    return material
+  })
   for (let i = 0; i < 8; i++) {
     const left = -0.53 + i * 0.1325
     const right = left + 0.1325
@@ -633,8 +900,8 @@ function anvil(s: Sculpt): void {
     s.branch([Math.cos(angle) * 0.286, 0.047, Math.sin(angle) * 0.286],
       [Math.cos(angle + 0.12) * 0.266, 0.411, Math.sin(angle + 0.12) * 0.266], 0.016, 0.009, oakDark)
   }
-  s.box([0.533, 0.105, 0.53], [0, 0.497, 0], s.material(iron, 0.55))
-  const metal = s.material(iron, 0.57)
+  s.box([0.533, 0.105, 0.53], [0, 0.497, 0], s.material(iron, 0.55, 'iron'))
+  const metal = s.material(iron, 0.57, 'iron')
   s.profile([[-0.26, 0.526], [-0.12, 0.61], [-0.11, 0.743], [-0.24, 0.8], [-0.25, 0.935],
     [0.25, 0.935], [0.25, 0.8], [0.124, 0.735], [0.138, 0.601], [0.265, 0.526]], 0.32, [0, 0, 0], metal, 0.022)
   s.profile([[-0.237, 0.827], [-0.425, 0.874], [-0.535, 0.944], [-0.19, 0.951]], 0.215, [0, 0, 0], metal, 0.013)
@@ -798,28 +1065,59 @@ function shrub(s: Sculpt): void {
 }
 
 class Foliage {
-  private readonly points: number[] = []
-  private readonly colors: number[] = []
-  private readonly facets: number[] = []
+  private readonly points: Float32Array
+  private readonly colors: Float32Array
+  private readonly facets: Uint16Array
+  private readonly gradients = new Map<string, Float32Array>()
+  private point = 0
+  private face = 0
 
-  constructor(private readonly s: Sculpt) {}
+  constructor(private readonly s: Sculpt, ...strips: [count: number, rows: number][]) {
+    const rows = strips.reduce((total, [count, length]) => total + count * length, 0)
+    const quads = strips.reduce((total, [count, length]) => total + count * (length - 1), 0)
+    this.points = new Float32Array(rows * 6)
+    this.colors = new Float32Array(rows * 6)
+    this.facets = new Uint16Array(quads * 6)
+  }
 
-  blade(points: Point[], widths: number[], angle: number, shadow: string, light: string): void {
-    const start = this.points.length / 3
-    const dx = Math.cos(angle)
-    const dz = Math.sin(angle)
+  // The two sides of every blade in one palette share a colour ramp.
+  private gradient(shadow: string, light: string, rows: number) {
+    const key = shadow + light + rows
+    const cached = this.gradients.get(key)
+    if (cached) return cached
+    const colors = new Float32Array(rows * 6)
     const darker = new this.s.three.Color(shadow)
     const lighter = new this.s.three.Color(light)
     const shade = darker.clone()
+    for (let i = 0; i < rows; i++) {
+      shade.copy(darker).lerp(lighter, i / (rows - 1)).toArray(colors, i * 6)
+      shade.multiplyScalar(0.83).toArray(colors, i * 6 + 3)
+    }
+    this.gradients.set(key, colors)
+    return colors
+  }
+
+  blade(points: Point[], widths: number[], angle: number, shadow: string, light: string): void {
+    this.colors.set(this.gradient(shadow, light, points.length), this.point)
+    const dx = Math.cos(angle)
+    const dz = Math.sin(angle)
     for (let i = 0; i < points.length; i++) {
       const [x, y, z] = points[i]
       const w = widths[i]
-      this.points.push(x - dx * w, y, z - dz * w, x + dx * w, y, z + dz * w)
-      shade.copy(darker).lerp(lighter, i / (points.length - 1))
-      this.colors.push(shade.r, shade.g, shade.b, shade.r * 0.83, shade.g * 0.83, shade.b * 0.83)
+      this.points[this.point++] = x - dx * w
+      this.points[this.point++] = y
+      this.points[this.point++] = z - dz * w
+      this.points[this.point++] = x + dx * w
+      this.points[this.point++] = y
+      this.points[this.point++] = z + dz * w
       if (i > 0) {
-        const a = start + i * 2 - 2
-        this.facets.push(a, a + 1, a + 2, a + 1, a + 3, a + 2)
+        const a = this.point / 3 - 4
+        this.facets[this.face++] = a
+        this.facets[this.face++] = a + 1
+        this.facets[this.face++] = a + 2
+        this.facets[this.face++] = a + 1
+        this.facets[this.face++] = a + 3
+        this.facets[this.face++] = a + 2
       }
     }
   }
@@ -827,18 +1125,19 @@ class Foliage {
   add(): void {
     const three = this.s.three
     const geometry = new three.BufferGeometry()
-    geometry.setAttribute('position', new three.Float32BufferAttribute(this.points, 3))
-    geometry.setAttribute('color', new three.Float32BufferAttribute(this.colors, 3))
-    geometry.setIndex(this.facets)
+    geometry.setAttribute('position', new three.BufferAttribute(this.points, 3))
+    geometry.setAttribute('color', new three.BufferAttribute(this.colors, 3))
+    geometry.setIndex(new three.BufferAttribute(this.facets, 1))
     geometry.computeVertexNormals()
     this.s.mesh(geometry, new three.MeshStandardMaterial({ vertexColors: true, side: three.DoubleSide, roughness: 0.98 }), [0, 0, 0])
   }
 }
 
 function fern(s: Sculpt): void {
-  const leaves = new Foliage(s)
-  for (let i = 0; i < 8; i++) {
-    const angle = i * TAU / 8 + s.rand() * 0.37
+  const fronds = 8, pairs = 7
+  const leaves = new Foliage(s, [fronds, 7], [fronds * pairs * 2, 3])
+  for (let i = 0; i < fronds; i++) {
+    const angle = i * TAU / fronds + s.rand() * 0.37
     const height = 0.66 + s.rand() * 0.27
     const spread = 0.368 + s.rand() * 0.159
     const dx = Math.cos(angle)
@@ -846,7 +1145,7 @@ function fern(s: Sculpt): void {
     const at = (t: number): Point => [dx * spread * t, Math.sin(t * 2.22) * height, dz * spread * t]
     leaves.blade(Array.from({ length: 7 }, (_, n) => at(n / 6)), [0.011, 0.013, 0.011, 0.009, 0.007, 0.004, 0],
       angle + Math.PI / 2, '#5f6942', '#b2af6d')
-    for (let n = 0; n < 7; n++) {
+    for (let n = 0; n < pairs; n++) {
       const t = (n + 1.3) / 9
       const [x, y, z] = at(t)
       const length = (0.11 + Math.sin(t * Math.PI) * 0.127) * (1 - 0.5 * t)
@@ -863,9 +1162,10 @@ function fern(s: Sculpt): void {
 }
 
 function grass(s: Sculpt, flowers: boolean): void {
-  const leaves = new Foliage(s)
   const greens = ['#648248', '#879554', '#809667', '#9e9d65']
   const count = s.segments * 2
+  const stems = flowers ? 9 : 0
+  const leaves = new Foliage(s, [count, 4], [stems, 3])
   for (let i = 0; i < count; i++) {
     const angle = i * 2.399963
     const r = Math.sqrt(i / count) * 0.361
@@ -882,9 +1182,9 @@ function grass(s: Sculpt, flowers: boolean): void {
   }
   if (flowers) {
     const petals = ['#f3e6cd', '#e4be63', '#b79bb5', '#e9dbc2']
-    for (let i = 0; i < 9; i++) {
+    for (let i = 0; i < stems; i++) {
       const a = i * 2.399963
-      const r = Math.sqrt(i / 9) * 0.374
+      const r = Math.sqrt(i / stems) * 0.374
       const x = Math.cos(a) * r
       const z = Math.sin(a) * r
       const h = 0.43 + s.rand() * 0.56
@@ -892,7 +1192,7 @@ function grass(s: Sculpt, flowers: boolean): void {
       leaves.blade([[x, 0, z], [x + bend * 0.26, h * 0.53, z], [x + bend, h, z]], [0.009, 0.009, 0.005], a, '#526842', '#8c985c')
       for (let petal = 0; petal < 4; petal++) {
         const theta = petal * TAU / 4 + a
-        const mesh = s.mesh(new s.three.IcosahedronGeometry(0.023, 0), petals[i % petals.length],
+        const mesh = s.mesh(s.primitive('petal', () => new s.three.IcosahedronGeometry(0.023, 0)), petals[i % petals.length],
           [x + bend + 0.028 * Math.cos(theta), h, z + 0.027 * Math.sin(theta)])
         mesh.scale.y = 0.35
       }
@@ -939,8 +1239,13 @@ function fallenLog(s: Sculpt): void {
 }
 
 function tent(s: Sculpt): void {
-  const canvas = ['#bca77e', '#c8b48d', '#ad976f'].map(color => new s.three.MeshStandardMaterial({ color, side: s.three.DoubleSide, roughness: 0.98 }))
-  const dark = new s.three.MeshStandardMaterial({ color: '#514333', side: s.three.DoubleSide, roughness: 1 })
+  const canvas = ['#bca77e', '#c8b48d', '#ad976f'].map(color => {
+    const material = s.material(color, 0, 'cloth')
+    material.side = s.three.DoubleSide
+    return material
+  })
+  const dark = s.material('#514333', 0, 'cloth')
+  dark.side = s.three.DoubleSide
   for (const side of [-1, 1]) {
     s.cloth([[0, 0.948, -0.371], [0, 0.999, 0.012], [0, 0.951, 0.404], [side * 0.271, 0.414, -0.392],
       [side * 0.258, 0.428, 0.004], [side * 0.273, 0.396, 0.423], [side * 0.512, 0.029, -0.425],
@@ -957,8 +1262,8 @@ function tent(s: Sculpt): void {
   }
   s.cloth([[-0.498, 0.025, -0.4], [0.5, 0.027, -0.396], [0, 0.945, -0.371]], [0, 1, 2], dark)
   s.cloth([[-0.471, 0.014, -0.371], [0.469, 0.014, -0.371], [0.44, 0.014, 0.392], [-0.439, 0.014, 0.392]], [0, 1, 2, 0, 2, 3], dark)
-  s.branch([0, 0.956, -0.431], [0, 0.953, 0.488], 0.03, 0.033, oak[1])
-  for (const z of [-0.386, 0.406]) s.branch([0, 0.018, z], [0, 0.934, z], 0.027, 0.023, oakDark)
+  s.branch([0, 0.956, -0.431], [0, 0.953, 0.488], 0.03, 0.033, s.material(oak[1], 0, 'wood'))
+  for (const z of [-0.386, 0.406]) s.branch([0, 0.018, z], [0, 0.934, z], 0.027, 0.023, s.material(oakDark, 0, 'wood'))
 }
 
 function campfire(s: Sculpt): void {
@@ -1155,6 +1460,10 @@ function brazier(s: Sculpt): void {
   [0, 0.517, 0], '#514942', 0.54)
   s.torus(0.45, 0.022, [0, 0.798, 0], s.material('#847565', 0.51))
   s.cylinder(0.381, 0.349, 0.037, [0, 0.717, 0], '#3e2d27')
+  brazierFire(s)
+}
+
+function brazierFire(s: Sculpt): void {
   embers(s, [0, 0.738, 0], 0.333, 0.333, 24)
   flame(s, [-0.088, 0.787, 0.125], 0.051, 0.198, -0.035)
   flame(s, [0.11, 0.777, -0.053], 0.048, 0.163, 0.031)
@@ -1166,7 +1475,7 @@ function mergeOpaqueParts(s: Sculpt): void {
   for (const part of s.body.children) {
     if (!(part instanceof s.three.Mesh) || Array.isArray(part.material) || part.material.transparent
       || !part.castShadow || !part.receiveShadow) continue
-    const layout = Object.keys(part.geometry.attributes).sort().join('/')
+    const layout = geometryLayout(part.geometry)
     let layouts = batches.get(part.material)
     if (!layouts) {
       layouts = new Map()
@@ -1200,22 +1509,23 @@ function mergeOpaqueParts(s: Sculpt): void {
   }
 }
 
-function shareBrazierParts(s: Sculpt, cache: Map<string, Three.Mesh>): void {
-  // The five metal and stone parts are independent of the random ember and flame phases.
-  let partIndex = 0
+// Only the rigid frame is identical. Embers, flames, light offsets and
+// animation closures belong to each instance, including on a cache hit.
+function rememberBrazierFrame(s: Sculpt, scope: object, frameKey: string): void {
+  const frame = new Map<string, Three.Mesh[]>()
   for (const mesh of s.body.children) {
     if (!(mesh instanceof s.three.Mesh) || !(mesh.material instanceof s.three.MeshStandardMaterial)
       || mesh.material.transparent || mesh.material.emissive.getHex() !== 0) continue
-    const key = `brazier/${s.segments}/${partIndex++}`
-    const part = cache.get(key)
-    if (part) {
-      mesh.geometry.dispose()
-      mesh.material.dispose()
-      mesh.geometry = part.geometry
-      mesh.material = part.material
-    } else cache.set(key, mesh)
     mesh.userData.staticPart = true
+    const key = `${mesh.material.userData.propMaterialKey ?? mesh.material.uuid}/${mesh.material.userData.propSurface ?? 'plain'}`
+      + `/${mesh.material.map?.uuid ?? 'none'}/${geometryLayout(mesh.geometry)}`
+    const parts = frame.get(key) ?? []
+    parts.push(mesh.clone())
+    frame.set(key, parts)
   }
+  const frames = brazierFrames.get(scope) ?? new Map<string, Map<string, Three.Mesh[]>>()
+  frames.set(frameKey, frame)
+  brazierFrames.set(scope, frames)
 }
 
 function candles(s: Sculpt): void {
@@ -1254,8 +1564,8 @@ function burialUrn(s: Sculpt): void {
 }
 
 function ceremonyBasin(s: Sculpt): void {
-  s.slab([0.738, 0.15, 0.728], [0, 0.09, 0], limestoneShade, 0.12)
-  s.slab([0.636, 0.13, 0.647], [0, 0.216, 0], limestone, 0.1)
+  s.slab([0.738, 0.15, 0.728], [0, 0.09, 0], limestoneShade, 0.12, 'stone')
+  s.slab([0.636, 0.13, 0.647], [0, 0.216, 0], limestone, 0.1, 'stone')
   vessel(s, [[0, 0], [0.253, 0], [0.256, 0.071], [0.199, 0.144], [0.182, 0.268], [0.224, 0.36], [0, 0.372]],
     [0, 0.251, 0], '#978d7a')
   vessel(s, [[0, 0], [0.232, 0], [0.351, 0.096], [0.438, 0.209], [0.477, 0.319], [0.478, 0.366], [0.422, 0.381],
@@ -1304,12 +1614,12 @@ function fallenColumn(s: Sculpt): void {
 
 function stoneBench(s: Sculpt): void {
   for (const x of [-0.331, 0.331]) {
-    s.slab([0.256, 0.156, 0.814], [x, 0.085, 0.011], limestoneShade, 0.109)
-    s.slab([0.184, 0.573, 0.636], [x, 0.437, 0.019], limestone, 0.135)
-    s.slab([0.243, 0.142, 0.752], [x, 0.724, 0.007], '#b0a58c', 0.115)
+    s.slab([0.256, 0.156, 0.814], [x, 0.085, 0.011], limestoneShade, 0.109, 'stone')
+    s.slab([0.184, 0.573, 0.636], [x, 0.437, 0.019], limestone, 0.135, 'stone')
+    s.slab([0.243, 0.142, 0.752], [x, 0.724, 0.007], '#b0a58c', 0.115, 'stone')
   }
-  s.slab([1, 0.154, 0.97], [0, 0.84, 0], '#8c8170', 0.089)
-  s.slab([0.976, 0.13, 0.938], [-0.006, 0.935, -0.001], limestoneLight, 0.119)
+  s.slab([1, 0.154, 0.97], [0, 0.84, 0], '#8c8170', 0.089, 'stone')
+  s.slab([0.976, 0.13, 0.938], [-0.006, 0.935, -0.001], limestoneLight, 0.119, 'stone')
   s.cord([[0.407, 1.003, 0.252], [0.32, 1.004, 0.187], [0.267, 1.002, 0.208], [0.169, 1.002, 0.119]], 0.005, '#9a8f7c')
 }
 
@@ -1360,7 +1670,7 @@ function chainRing(s: Sculpt): void {
   }
 }
 
-const animatedOrLit: ReadonlySet<PropCategory> = new Set(['stove-masonry', 'forge', 'lantern', 'campfire', 'brazier', 'candle-cluster'])
+const animatedOrLit: ReadonlySet<PropCategory> = new Set(['stove-masonry', 'forge', 'lantern', 'street-lamp', 'campfire', 'brazier', 'candle-cluster'])
 
 export function canShareFantasyProp(prop: PropV2): boolean {
   return prop.category !== 'generic' && !animatedOrLit.has(prop.category)
@@ -1380,6 +1690,12 @@ const recipes: Record<Exclude<PropCategory, 'generic'>, (sculpt: Sculpt, prop: P
   'grain-sack': grainSack,
   cauldron,
   lantern,
+  'street-lamp': streetLamp,
+  'stone-well': stoneWell,
+  handcart,
+  'notice-board': noticeBoard,
+  'wooden-fence': woodenFence,
+  'hay-bale': hayBale,
   tableware,
   'market-stall': marketStall,
   anvil,
@@ -1436,23 +1752,38 @@ export function buildFantasyProp(
   three: typeof Three,
   prop: PropV2,
   context: PropBuildContext<Three.Texture>,
+  propTextures: FantasyPropTextures = getDefaultFantasyPropTextures(),
 ): BuiltProp3D<Three.Object3D> | null {
   if (prop.category === 'generic') return null
   const scope = context.resourceScope
+  const weatheringLevel = context.weatheringLevel ?? 'weathered'
+  let textureId = propTextureIds.get(propTextures)
+  if (textureId === undefined) propTextureIds.set(propTextures, textureId = ++nextPropTextureId)
+  const resourceKey = `${weatheringLevel}/${textureId}`
   const seeded = prop.modelSeed !== undefined && canShareFantasyProp(prop)
   // These recipes have always used the saved tree seed directly for their sculpted canopy.
   const treeSeed = prop.category === 'pine-tree' || prop.category === 'broadleaf-tree' ? prop.modelSeed : undefined
   const { width: widthMm, height: heightMm, depth: depthMm } = prop.sizeMm
   const treeKey = treeSeed !== undefined && scope
-    ? `${prop.category}/${treeSeed}/${widthMm}/${heightMm}/${depthMm}/${context.quality}/${prop.isDecoration === true}`
+    ? `${prop.category}/${treeSeed}/${widthMm}/${heightMm}/${depthMm}/${context.quality}/${prop.isDecoration === true}/${resourceKey}`
     : undefined
   const cachedTree = treeKey && scope && viewTreeTemplates.get(scope)?.get(treeKey)
   if (cachedTree) return cloneTreeTemplate(cachedTree)
 
-  const sculpt = new Sculpt(three, treeSeed === undefined ? context : { ...context, rand: modelRandom(treeSeed) }, seeded)
-  const cache = scope ? viewMeshes.get(scope) ?? new Map<string, Three.Mesh>() : undefined
-  if (scope && cache) viewMeshes.set(scope, cache)
-  recipes[prop.category](sculpt, prop)
+  const sculpt = new Sculpt(three, treeSeed === undefined ? context : { ...context, rand: modelRandom(treeSeed) },
+    propTextures, prop.category, seeded)
+  const caches = scope ? viewMeshes.get(scope) ?? new Map<string, Map<string, Three.Mesh>>() : undefined
+  const cache = caches ? caches.get(resourceKey) ?? new Map<string, Three.Mesh>() : undefined
+  if (scope && caches && cache) {
+    caches.set(resourceKey, cache)
+    viewMeshes.set(scope, caches)
+  }
+  const frameKey = `${sculpt.segments}/${resourceKey}/${widthMm}/${heightMm}/${depthMm}`
+  const frame = prop.category === 'brazier' && scope && brazierFrames.get(scope)?.get(frameKey)
+  if (frame) {
+    for (const parts of frame.values()) for (const part of parts) sculpt.body.add(part.clone())
+    brazierFire(sculpt)
+  } else recipes[prop.category](sculpt, prop)
 
   const width = widthMm / 1000
   const height = heightMm / 1000
@@ -1473,9 +1804,20 @@ export function buildFantasyProp(
   const scale = new three.Vector3(width / size.x, height / size.y, depth / size.z)
   sculpt.body.scale.copy(scale)
   sculpt.body.position.set(-center.x * scale.x, -bounds.min.y * scale.y, -center.z * scale.z)
+  sculpt.body.updateMatrix()
+  for (const part of sculpt.body.children) {
+    if (!(part instanceof three.Mesh) || !(part.material instanceof three.MeshStandardMaterial)
+      || part.material.transparent || part.material.vertexColors || part.material.emissive.getHex() !== 0
+      || !part.material.map || (frame && part.userData.staticPart)) continue
+    const surface = part.material.userData.propSurface as PropSurfaceKind | undefined
+    if (!surface) continue
+    part.updateMatrix()
+    transform.multiplyMatrices(sculpt.body.matrix, part.matrix)
+    projectSurfaceUvs(three, part.geometry, transform, surfaceTileMeters[surface])
+  }
   const batchBrazier = prop.category === 'brazier' && (cache || context.quality === 'balanced')
   if (batchBrazier || seeded) mergeOpaqueParts(sculpt)
-  if (batchBrazier && cache) shareBrazierParts(sculpt, cache)
+  if (batchBrazier && scope && !frame) rememberBrazierFrame(sculpt, scope, frameKey)
 
   const object = new three.Group()
   object.name = `fantasy-medieval/${prop.category}`

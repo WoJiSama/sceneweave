@@ -13,8 +13,8 @@ const daylight: Record<TimeOfDay, AtmosphereLightingPreset> = {
     skyTop: '#4986bf', skyHorizon: '#b7d5de', skyBottom: '#97a997',
     fogColor: '#bcced1', fogNearM: 28, fogFarM: 125,
     sunColor: '#fff1d7', sunIntensity: 2.05, sunPosition: [-21, 42, 16],
-    hemiSkyColor: '#c4dfff', hemiGroundColor: '#66583c', hemiIntensity: 1.2,
-    ambientColor: '#f5e8d6', ambientIntensity: 0.2, exposure: 0.93,
+    hemiSkyColor: '#c4dfff', hemiGroundColor: '#7c6c50', hemiIntensity: 1.2,
+    ambientColor: '#f5e8d6', ambientIntensity: 0.27, exposure: 0.93,
     windowEmissiveColor: '#ffe2a4', windowEmissiveIntensity: 0.26, pointLightMultiplier: 0.55,
   },
   dusk: {
@@ -72,13 +72,11 @@ function mixColor(first: string, second: string, amount: number): string {
   return `#${channels.join('')}`
 }
 
-export function getFantasyAtmosphere(timeOfDay: TimeOfDay, weather: WeatherKind, context?: { townSurface: boolean }): {
+export function getFantasyAtmosphere(timeOfDay: TimeOfDay, weather: WeatherKind, _context?: { townSurface: boolean }): {
   lighting: AtmosphereLightingPreset
   weather: WeatherPreset
 } {
-  const base = context?.townSurface && timeOfDay === 'noon' && weather === 'clear'
-    ? { ...daylight.noon, fogNearM: 53, fogFarM: 165, exposure: 1.06, skyHorizon: '#e0e6e4', skyBottom: '#bbc6b4' }
-    : daylight[timeOfDay]
+  const base = daylight[timeOfDay]
   const { cloudColor, nightCloudColor, cloudCover, fill, ...effects } = weatherStyles[weather]
   const clouds = timeOfDay === 'night' ? nightCloudColor : cloudColor
   return {

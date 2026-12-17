@@ -873,6 +873,74 @@ const builders: Record<PropCategory, (model: PropModel) => void> = {
   'rubble-pile': model => stoneFragments(model, true),
   'iron-cage': wroughtCage,
   'chain-ring': chainRing,
+  'street-lamp': model => {
+    const lit = model.prop.glow !== null
+    model.cylinder('street-lamp-cast-iron-foot', [0.42, 0.1, 0.42], [0, 0.05, 0], 'iron')
+    model.lathe('street-lamp-fluted-column', [[0, 0], [0.09, 0], [0.105, 0.08], [0.067, 0.18], [0.053, 0.7], [0.094, 0.78], [0, 0.78]], [0, 0.08, 0], 'iron')
+    for (const x of [-0.027, 0.027]) model.branch('street-lamp-scroll-arm', [x, 0.82, 0], [x * 2.1, 0.95, 0], 0.018, 'brass')
+    model.box('street-lamp-lantern-base', [0.35, 0.055, 0.31], [0, 0.95, 0], 'iron')
+    for (const x of [-0.082, 0.082]) model.box('street-lamp-glass-pane', [0.018, 0.2, 0.14], [x, 0.83, 0], 'lampGlass')
+    for (const z of [-0.065, 0.065]) model.box('street-lamp-glass-pane', [0.15, 0.2, 0.018], [0, 0.83, z], 'lampGlass')
+    model.box('street-lamp-hipped-cap', [0.39, 0.07, 0.35], [0, 0.965, 0], 'iron')
+    model.lathe('street-lamp-finial', [[0, 0], [0.06, 0], [0.035, 0.07], [0, 0.15]], [0, 1, 0], 'iron')
+    if (lit) {
+      model.orb('street-lamp-flame', [0.075, 0.14, 0.075], [0, 0.83, 0], 'amberGlow')
+      model.glow([0, 0.84, 0], 'amberGlow', 3.2, 4.8, 0.045)
+    }
+  },
+  'stone-well': model => {
+    model.cylinder('old-well-mossy-stone-course', [0.96, 0.38, 0.96], [0, 0.19, 0], 'granite')
+    model.cylinder('old-well-inner-shadow', [0.59, 0.32, 0.59], [0, 0.27, 0], 'basalt')
+    model.lathe('old-well-lipped-stone-rim', [[0.29, 0.33], [0.495, 0.33], [0.495, 0.45], [0.29, 0.45], [0.29, 0.33]], [0, 0, 0], 'moss')
+    model.cylinder('old-well-water', [0.54, 0.018, 0.54], [0, 0.365, 0], 'relic')
+    for (const x of [-0.39, 0.39]) model.branch('old-well-forged-arch-post', [x, 0.35, 0], [x, 0.97, 0], 0.035, 'iron')
+    model.branch('old-well-forged-arch', [-0.4, 0.96, 0], [0, 1.04, 0], 0.032, 'iron')
+    model.branch('old-well-forged-arch', [0, 1.04, 0], [0.4, 0.96, 0], 0.032, 'iron')
+    model.ring('old-well-rope-pulley', 0.09, 0.018, [0, 0.91, 0], 'brass')
+    for (const y of [0.74, 0.68, 0.62, 0.56]) model.branch('old-well-rusty-chain-link', [-0.012, y, 0.015], [0.012, y - 0.035, 0.015], 0.008, 'copper')
+    model.branch('old-well-hanging-rope', [0, 0.84, 0.02], [0, 0.51, 0.02], 0.013, 'cord')
+  },
+  handcart: model => {
+    model.box('mail-cart-oak-bed', [0.89, 0.075, 0.78], [0, 0.37, 0], 'weatheredOak')
+    for (const x of [-0.39, 0.39]) {
+      model.box('mail-cart-iron-side-rail', [0.045, 0.13, 0.75], [x, 0.46, 0], 'iron')
+      model.roll('mail-cart-iron-spoked-wheel', [0.09, 0.38, 0.38], [x * 1.08, 0.2, 0], 'iron')
+      model.ring('mail-cart-wheel-tire', 0.174, 0.025, [x * 1.08, 0.2, 0], 'soot', true)
+    }
+    for (const x of [-0.31, 0.31]) model.branch('mail-cart-oak-handle', [x, 0.39, -0.34], [x, 0.76, -0.49], 0.025, 'woodEdge')
+    model.box('mail-cart-leather-suitcase', [0.58, 0.36, 0.45], [0, 0.59, 0.02], 'leather')
+    model.box('mail-cart-brass-case-clasp', [0.085, 0.12, 0.035], [0, 0.59, 0.255], 'brass')
+    model.box('mail-cart-parcel-wrapping', [0.34, 0.19, 0.32], [0.12, 0.87, 0.02], 'cloth')
+    model.branch('mail-cart-parcel-twine', [0.12, 0.78, 0.19], [0.12, 0.96, -0.14], 0.012, 'cord')
+  },
+  'notice-board': model => {
+    for (const x of [-0.39, 0.39]) model.box('town-notice-oak-post', [0.08, 0.96, 0.1], [x, 0.48, 0], 'weatheredOak')
+    model.box('town-notice-glass-case-frame', [0.88, 0.58, 0.14], [0, 0.68, 0.015], 'mahogany')
+    model.box('town-notice-glass-door', [0.75, 0.45, 0.018], [0, 0.69, 0.093], 'glass')
+    model.box('town-notice-yellowed-clipping', [0.32, 0.26, 0.018], [-0.19, 0.7, 0.11], 'paper')
+    model.box('town-notice-faded-handbill', [0.25, 0.32, 0.018], [0.2, 0.67, 0.11], 'paper')
+    model.box('town-notice-clipping-ink', [0.22, 0.028, 0.012], [-0.19, 0.76, 0.126], 'ink')
+    for (const y of [0.68, 0.63]) model.box('town-notice-faded-print', [0.19, 0.014, 0.012], [-0.19, y, 0.126], 'burgundy')
+    model.box('town-notice-shelf', [1.02, 0.07, 0.19], [0, 0.34, 0.025], 'mahogany')
+  },
+  'wooden-fence': model => {
+    for (const x of [-0.47, 0.47]) {
+      model.box('garden-fence-brick-pier', [0.19, 0.94, 0.2], [x, 0.47, 0], 'granite')
+      model.box('garden-fence-pier-cap', [0.24, 0.07, 0.25], [x, 0.95, 0], 'marbleVein')
+    }
+    for (const y of [0.25, 0.82]) model.branch('garden-fence-iron-rail', [-0.38, y, 0], [0.38, y, 0], 0.027, 'iron')
+    for (const x of [-0.34, -0.17, 0, 0.17, 0.34]) {
+      model.branch('garden-fence-cast-iron-picket', [x, 0.26, 0], [x, 0.82, 0], 0.018, 'iron')
+      model.lathe('garden-fence-spear-finial', [[0, 0], [0.04, 0], [0.027, 0.07], [0, 0.15]], [x, 0.82, 0], 'iron')
+    }
+  },
+  'hay-bale': model => {
+    model.shape('straw-bale-coarse-straw', [[-0.45, 0.08], [-0.4, 0.48], [-0.31, 0.58], [0.31, 0.58], [0.43, 0.47], [0.45, 0.08]], 0.68, [0, 0, 0], 'ochre')
+    for (const x of [-0.28, 0, 0.28]) model.branch('straw-bale-hemp-twine', [x, 0.1, -0.34], [x, 0.54, -0.34], 0.014, 'cord')
+    model.box('hay-bale-old-burlap-sack', [0.43, 0.39, 0.35], [0.15, 0.28, 0.08], 'cloth')
+    model.branch('burlap-sack-tied-mouth', [0.03, 0.51, 0.08], [0.27, 0.51, 0.08], 0.018, 'cord')
+    for (const x of [-0.2, 0.2]) model.branch('straw-bale-loose-stem', [x, 0.42, 0.34], [x * 1.1, 0.59, 0.34], 0.009, 'ochre')
+  },
   generic: catalogPlinth,
 }
 

@@ -29,6 +29,7 @@ const finishes = {
   screen: { color: '#435d6b', roughness: 0.28, emissive: '#345868', emissiveIntensity: 0.38 },
   display: { color: '#b9d5d8', roughness: 0.33, emissive: '#628992', emissiveIntensity: 0.35 },
   led: { color: '#f4e9d7', roughness: 0.34, emissive: warmWhite, emissiveIntensity: 1.65 },
+  'lamp-glass': { color: '#dce5e4', roughness: 0.28, transparent: true, opacity: 0.82, depthWrite: false },
   amber: { color: '#e8a45d', roughness: 0.41, emissive: sodiumAmber, emissiveIntensity: 1.14 },
   ember: { color: '#c66e43', roughness: 0.63, emissive: '#ff912e', emissiveIntensity: 1.06 },
   soil: { color: '#514637', roughness: 0.98 },
@@ -37,6 +38,7 @@ const finishes = {
   leafTip: { color: '#749056', roughness: 0.85 },
   bloom: { color: '#cf8c89', roughness: 0.78 },
   water: { color: '#60a0b2', roughness: 0.16, transparent: true, opacity: 0.72, depthWrite: false },
+  straw: { color: '#c8ad68', roughness: 0.96 },
 } satisfies Record<string, THREE.MeshStandardMaterialParameters>
 
 type Finish = keyof typeof finishes
@@ -751,6 +753,72 @@ function utilityCabinet(model: PropModel): void {
   }
 }
 
+function modernStreetLamp(model: PropModel): void {
+  model.cylinder('streetlamp-bolt-flange', [0.31, 0.07, 0.31], [0, 0.035, 0], 'steel')
+  model.cylinder('streetlamp-modern-round-pole', [0.095, 0.82, 0.095], [0, 0.44, 0], 'charcoal', { top: 0.72 })
+  model.beam('streetlamp-arc-arm', [-0.012, 0.82, 0], [0.29, 0.91, 0], 0.042, 'charcoal')
+  model.box('streetlamp-modern-head', [0.34, 0.068, 0.18], [0.31, 0.91, 0], 'charcoal')
+  const lit = model.prop.glow !== null
+  model.box('streetlamp-led-diffuser', [0.27, 0.018, 0.13], [0.31, 0.866, 0], lit ? 'led' : 'lamp-glass')
+  if (lit) {
+    const reach = Math.max(2.8, model.prop.sizeMm.height * 0.00135)
+    model.light([0.31, 0.855, 0], warmWhite, 8, reach)
+  }
+}
+
+function stoneWell(model: PropModel): void {
+  model.cylinder('stone-well-round-foundation', [0.92, 0.12, 0.92], [0, 0.06, 0], 'concrete')
+  model.ring('stone-well-carved-coping', [0.88, 0.25, 0.88], [0, 0.23, 0], 'concrete')
+  model.cylinder('stone-well-pale-blue-water-pool', [0.67, 0.022, 0.67], [0, 0.16, 0], 'water')
+  model.cylinder('stone-well-metal-outlet-column', [0.074, 0.43, 0.074], [0, 0.38, 0], 'steel', { top: 0.76 })
+  model.beam('stone-well-drinking-spout', [0, 0.54, 0], [0.16, 0.54, 0], 0.035, 'steel')
+}
+
+function modernHandcart(model: PropModel): void {
+  model.box('handcart-steel-platform', [0.83, 0.075, 0.67], [0, 0.31, 0], 'steel')
+  model.box('handcart-platform-grip', [0.76, 0.018, 0.58], [0, 0.357, 0], 'charcoal')
+  for (const x of [-0.34, 0.34]) {
+    for (const z of [-0.29, 0.29]) {
+      model.cylinder('handcart-rubber-wheel', [0.31, 0.31, 0.075], [x, 0.16, z], 'charcoal', { axis: 'z' })
+      model.cylinder('handcart-wheel-hub', [0.105, 0.105, 0.082], [x, 0.16, z * 1.04], 'steel', { axis: 'z' })
+    }
+  }
+  for (const x of [-0.34, 0.34]) model.beam('handcart-push-handle', [x, 0.34, -0.29], [x, 0.84, -0.40], 0.035, 'charcoal')
+  model.box('handcart-plastic-crate', [0.56, 0.30, 0.44], [0, 0.54, 0.015], 'blue')
+  model.box('handcart-crate-rim', [0.59, 0.035, 0.47], [0, 0.705, 0.015], 'steel')
+}
+
+function modernNoticeBoard(model: PropModel): void {
+  for (const x of [-0.39, 0.39]) {
+    model.box('notice-board-aluminum-post', [0.055, 0.86, 0.055], [x, 0.43, 0], 'steel')
+    model.cylinder('notice-board-post-foot', [0.14, 0.055, 0.14], [x, 0.0275, 0], 'charcoal')
+  }
+  model.box('notice-board-aluminum-frame', [0.82, 0.52, 0.09], [0, 0.57, 0.015], 'charcoal')
+  model.box('notice-board-community-panel', [0.74, 0.44, 0.018], [0, 0.57, 0.067], 'label')
+  model.box('notice-board-color-poster', [0.28, 0.29, 0.012], [-0.21, 0.58, 0.083], 'paint')
+  model.box('notice-board-events-poster', [0.29, 0.30, 0.012], [0.20, 0.58, 0.084], 'blue')
+  model.box('notice-board-poster-stripe', [0.21, 0.025, 0.014], [-0.21, 0.64, 0.092], 'safety')
+  model.box('notice-board-roof-canopy', [0.98, 0.075, 0.26], [0, 0.89, -0.025], 'steel')
+  model.box('notice-board-canopy-valance', [0.94, 0.055, 0.035], [0, 0.83, 0.09], 'charcoal')
+}
+
+function modernMetalFence(model: PropModel): void {
+  for (const x of [-0.43, 0, 0.43]) {
+    model.cylinder('metal-barrier-post-foot', [0.16, 0.045, 0.16], [x, 0.0225, 0], 'charcoal')
+    model.cylinder('metal-barrier-post', [0.075, 0.82, 0.075], [x, 0.43, 0], 'paint', { top: 0.82 })
+    model.cylinder('metal-barrier-post-cap', [0.10, 0.045, 0.10], [x, 0.85, 0], 'steel')
+  }
+  for (const y of [0.27, 0.59, 0.80]) model.beam('metal-barrier-horizontal-rail', [-0.45, y, 0], [0.45, y, 0], 0.042, 'paint')
+}
+
+function hayBaleLogisticsStack(model: PropModel): void {
+  model.box('hay-bale-straw-roll', [0.77, 0.42, 0.58], [0, 0.21, 0], 'straw')
+  model.box('hay-bale-twine-band-left', [0.035, 0.44, 0.60], [-0.20, 0.22, 0], 'oak')
+  model.box('hay-bale-twine-band-right', [0.035, 0.44, 0.60], [0.20, 0.22, 0], 'oak')
+  model.box('hay-bale-stacked-carton', [0.48, 0.34, 0.44], [0.12, 0.59, 0.025], 'cardboard')
+  model.box('hay-bale-carton-tape', [0.07, 0.35, 0.45], [0.12, 0.59, 0.025], 'tape')
+}
+
 const builders: Record<PropCategory, (model: PropModel) => void> = {
   'trestle-table': model => desk(model, true),
   'watch-table': model => desk(model, false),
@@ -765,6 +833,12 @@ const builders: Record<PropCategory, (model: PropModel) => void> = {
   'grain-sack': parcels,
   cauldron: sink,
   lantern: streetLamp,
+  'street-lamp': modernStreetLamp,
+  'stone-well': stoneWell,
+  handcart: modernHandcart,
+  'notice-board': modernNoticeBoard,
+  'wooden-fence': modernMetalFence,
+  'hay-bale': hayBaleLogisticsStack,
   tableware: servingTray,
   'market-stall': busShelter,
   anvil: workbench,

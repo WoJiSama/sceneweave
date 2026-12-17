@@ -615,6 +615,73 @@ const builders: Record<Exclude<PropCategory, 'generic'>, (model: PropModel) => v
     for (const x of [-0.26, 0.26]) model.box('lashing-ring-strap', [0.13, 0.39, 0.62], [x, 0.51, 0], 'steel')
     model.box('lashing-bail', [0.67, 0.22, 0.2], [0, 0.83, 0], 'edge')
   },
+  'street-lamp': model => {
+    const glow = model.prop.glow
+    const lit = glow !== null
+    const color = glow?.color.toLowerCase()
+    const amberLit = color !== undefined && Number.parseInt(color.slice(1, 3), 16) > Number.parseInt(color.slice(5, 7), 16)
+    const lens: Finish = lit ? (amberLit ? 'amber' : 'cyan') : 'dark'
+    model.cylinder('street-lamp-foot', [0.48, 0.09, 0.48], [0, 0.045, 0], 'dark')
+    model.cylinder('street-lamp-riveted-column', [0.17, 0.73, 0.17], [0, 0.455, 0], 'steel', 0.68, 1)
+    for (const y of [0.14, 0.31, 0.57, 0.76]) model.cylinder('street-lamp-column-collar', [0.21, 0.035, 0.21], [0, y, 0], 'edge')
+    model.beam('street-lamp-industrial-arm', [0, 0.72, 0], [0.36, 0.88, 0], 0.065, 'edge')
+    model.box('street-lamp-head-housing', [0.38, 0.19, 0.32], [0.45, 0.88, 0], 'dark')
+    model.box('street-lamp-neon-lens', [0.27, 0.1, 0.022], [0.45, 0.88, 0.173], lens)
+    model.box('street-lamp-amber-warning', [0.045, 0.12, 0.024], [0.61, 0.88, 0.173], lit ? (amberLit ? 'cyan' : 'amber') : 'dark')
+    for (const x of [-0.057, 0.057]) model.box('street-lamp-lens-rivet', [0.022, 0.022, 0.03], [0.45 + x, 0.88, 0.19], 'yellow')
+    if (lit) model.light([0.45, 0.87, 0.16], glow?.color ?? cyan, 2.6)
+  },
+  'stone-well': model => {
+    model.cylinder('cooling-well-concrete-casing', [0.9, 0.32, 0.9], [0, 0.16, 0], 'concrete')
+    model.collar('cooling-well-steel-rim', [0.96, 0.13, 0.96], [0, 0.34, 0], 'edge', 0.57)
+    model.cylinder('cooling-well-dark-water', [0.52, 0.025, 0.52], [0, 0.35, 0], 'dark')
+    for (const x of [-0.27, -0.09, 0.09, 0.27]) model.box('cooling-well-steel-grate', [0.035, 0.035, 0.67], [x, 0.42, 0], 'steel')
+    for (const z of [-0.27, -0.09, 0.09, 0.27]) model.box('cooling-well-grate-crossbar', [0.67, 0.035, 0.035], [0, 0.44, z], 'edge')
+    model.beam('cooling-well-return-pipe', [0.39, 0.24, 0.08], [0.39, 0.77, 0.08], 0.065, 'oxide')
+    model.beam('cooling-well-pipe-elbow', [0.39, 0.77, 0.08], [0.17, 0.77, 0.08], 0.065, 'edge')
+    model.box('cooling-well-pressure-gauge', [0.19, 0.19, 0.055], [0.27, 0.64, 0.13], 'steel')
+    model.cylinder('cooling-well-gauge-dial', [0.13, 0.025, 0.13], [0.27, 0.65, 0.17], 'yellow')
+  },
+  handcart: model => {
+    model.box('cargo-cart-bed', [0.92, 0.1, 0.82], [0, 0.35, 0], 'steel')
+    for (const x of [-0.39, 0.39]) {
+      model.box('cargo-cart-side-rail', [0.055, 0.12, 0.77], [x, 0.45, 0], 'edge')
+      model.pipeCap('cargo-cart-wheel', [0.13, 0.36, 0.36], [x * 1.04, 0.2, 0], 'dark')
+      model.pipeCap('cargo-cart-wheel-hub', [0.145, 0.15, 0.15], [x * 1.06, 0.2, 0], 'yellow')
+    }
+    model.beam('cargo-cart-push-handle-left', [-0.34, 0.4, -0.36], [-0.34, 0.78, -0.49], 0.045, 'edge')
+    model.beam('cargo-cart-push-handle-right', [0.34, 0.4, -0.36], [0.34, 0.78, -0.49], 0.045, 'edge')
+    model.box('cargo-cart-tied-container', [0.58, 0.42, 0.48], [0, 0.61, 0.05], 'oxide')
+    for (const x of [-0.18, 0.18]) model.box('cargo-cart-container-strap', [0.055, 0.45, 0.51], [x, 0.62, 0.05], 'yellow')
+  },
+  'notice-board': model => {
+    model.box('notice-terminal-pedestal', [0.62, 0.13, 0.42], [0, 0.065, 0], 'dark')
+    model.box('notice-terminal-post', [0.16, 0.66, 0.16], [0, 0.4, -0.04], 'steel')
+    model.box('notice-terminal-frame', [0.81, 0.45, 0.1], [0, 0.75, 0], 'edge')
+    model.box('notice-terminal-screen', [0.68, 0.33, 0.025], [0, 0.75, 0.063], 'holo')
+    model.box('notice-terminal-header', [0.54, 0.035, 0.015], [0, 0.86, 0.083], 'cyan')
+    for (let row = 0; row < 3; row++) model.box('notice-terminal-data-line', [0.45 - row * 0.055, 0.018, 0.014], [-0.045, 0.79 - row * 0.065, 0.083], row === 2 ? 'amber' : 'cyan')
+    model.box('notice-terminal-status', [0.07, 0.035, 0.016], [0.28, 0.63, 0.083], 'amber')
+    model.light([0, 0.76, 0.14], cyan, 1.5)
+  },
+  'wooden-fence': model => {
+    for (const x of [-0.46, 0.46]) {
+      model.box('industrial-fence-upright', [0.09, 0.91, 0.09], [x, 0.455, 0], 'dark')
+      model.box('industrial-fence-cap', [0.16, 0.08, 0.16], [x, 0.93, 0], 'edge')
+    }
+    for (const y of [0.25, 0.56, 0.87]) model.box('industrial-fence-rail', [0.96, 0.055, 0.07], [0, y, 0], 'steel')
+    for (const x of [-0.32, -0.16, 0, 0.16, 0.32]) model.box('industrial-fence-mesh-bar', [0.025, 0.55, 0.025], [x, 0.56, 0], 'edge')
+    for (const x of [-0.3, 0, 0.3]) model.box('industrial-fence-warning-stripe', [0.13, 0.07, 0.018], [x, 0.87, 0.045], 'yellow')
+  },
+  'hay-bale': model => {
+    model.box('compressed-salvage-block', [0.88, 0.61, 0.72], [0, 0.36, 0], 'oxide')
+    model.box('salvage-block-waterproof-wrap', [0.91, 0.18, 0.75], [0, 0.67, 0], 'fabric')
+    for (const x of [-0.29, 0, 0.29]) {
+      model.box('salvage-block-compression-band', [0.055, 0.84, 0.78], [x, 0.43, 0], 'yellow')
+      model.box('salvage-block-band-buckle', [0.09, 0.1, 0.035], [x, 0.43, 0.406], 'edge')
+    }
+    model.facet('salvage-block-pressed-metal', [0.3, 0.2, 0.09], [0.13, 0.4, 0.37], 'steel', 0.4)
+  },
 }
 
 export function buildCyberpunkProp(

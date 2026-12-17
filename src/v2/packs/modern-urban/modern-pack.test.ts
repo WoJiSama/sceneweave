@@ -42,6 +42,9 @@ const landmarks = {
   'trestle-table': 'conference-glass-top', 'watch-table': 'monitor-screen', 'wooden-bench': 'bench-oak-slat',
   stool: 'chair-gas-lift', 'counter-kitchen': 'reception-quartz-counter', 'stove-masonry': 'fridge-freezer-drawer',
   bed: 'bed-folded-throw', barrel: 'recycling-label', 'open-cask': 'litter-bin-rim', crate: 'container-lock-rod',
+  'street-lamp': 'streetlamp-arc-arm', 'stone-well': 'stone-well-pale-blue-water-pool',
+  handcart: 'handcart-plastic-crate', 'notice-board': 'notice-board-color-poster',
+  'wooden-fence': 'metal-barrier-horizontal-rail', 'hay-bale': 'hay-bale-straw-roll',
   'grain-sack': 'parcel-sealing-tape', cauldron: 'sink-basin', lantern: 'streetlamp-led-diffuser', tableware: 'paper-coffee-cup',
   'market-stall': 'shelter-glass-back', anvil: 'bench-vise-jaw', forge: 'condenser-fan-guard', 'tool-rack': 'tool-pegboard',
   'pine-tree': 'trimmed-conifer-crown', 'broadleaf-tree': 'street-tree-crown', 'willow-tree': 'weeping-willow-frond',
@@ -112,6 +115,15 @@ it('exports the Modern Urban identity and wired factory', () => {
     description: 'Contemporary city blocks with asphalt streets, tiled offices, concrete apartments, streetlights, and urban furnishings.',
     buildProp: buildModernUrbanProp,
   })
+})
+
+it('provides modern town frontage and bridge styles', () => {
+  const pack = createModernUrbanPack()
+  expect(pack.getTownFrontageStyle?.()).toEqual({
+    windowStyle: 'modern-panel', storeyTrim: 'metal-band', cornerStyle: 'flat-pilaster',
+    terraceRailing: 'iron-bar', stairhouseStyle: 'flat-box',
+  })
+  expect(pack.getBridgeStyle?.()).toEqual({ railingStyle: 'metal', stoneAbutments: false })
 })
 
 describe('modern-urban atmosphere', () => {
@@ -334,6 +346,16 @@ describe('modern-urban prop models', () => {
     const base = mesh.material.emissiveIntensity
     fire.animators![0](0, 1 / 60)
     expect(mesh.material.emissiveIntensity).toBeCloseTo(base * 1.13)
+  })
+
+  it('makes the modern street lamp emissive and lit unless glow is null', () => {
+    const dark = buildModernUrbanProp(THREE, fixture('street-lamp', { glow: null }), context)
+    expect(dark.lights).toHaveLength(0)
+    const glow = { color: '#f5f3df', radiusMm: 4200, intensity: 6, flicker: 0 }
+    const lit = buildModernUrbanProp(THREE, fixture('street-lamp', { glow }), context)
+    expect(lit.lights).toMatchObject([{ color: glow.color, distance: 4.2, intensity: 6, flicker: 0 }])
+    const diffuser = lit.object.getObjectByName('streetlamp-led-diffuser') as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+    expect(diffuser.material.emissiveIntensity).toBeGreaterThan(0)
   })
 
   it.each(['map-roll', 'grave-slab', 'generic', 'iron-cage'] as const)('handles flat %s geometry at zero height', category => {

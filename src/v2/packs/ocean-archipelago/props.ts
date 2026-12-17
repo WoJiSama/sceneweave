@@ -37,6 +37,7 @@ const finishes = {
   palm: { color: '#427c3b', roughness: 0.83, doubleSided: true },
   leaf: { color: '#679843', roughness: 0.81, doubleSided: true },
   frondTip: { color: '#91b24f', roughness: 0.84, doubleSided: true },
+  straw: { color: '#c3a45f', roughness: 0.97 },
   pink: { color: '#ed7d8f', roughness: 0.76 },
   pollen: { color: '#edbf55', roughness: 0.77 },
 } satisfies Record<string, FinishOptions>
@@ -960,6 +961,78 @@ function mooringFloat(model: PropModel): void {
   model.hoop('float-rope-eye', 0.064, 0.02, [0.061, 0.469, -0.054], 'rope')
 }
 
+function islandStreetLamp(model: PropModel): void {
+  model.round('harbor-lamp-bleached-thick-wood-post', 0.105, 0.82, [0, 0.43, 0], 'driftwood', 0.12)
+  for (const y of [0.31, 0.38, 0.45, 0.52]) model.hoop('harbor-lamp-post-hemp-wrap', 0.108, 0.013, [0, y, 0], 'rope')
+  model.rod('harbor-lamp-curved-crossarm', [0, 0.79, 0], [0.24, 0.84, 0], 0.027, 'driftwood')
+  model.rod('harbor-lamp-hanging-rope', [0.24, 0.83, 0], [0.24, 0.74, 0], 0.012, 'rope')
+  model.round('harbor-lamp-brass-hood', 0.15, 0.06, [0.24, 0.75, 0], 'brass', 0.12)
+  model.round('harbor-lamp-copper-lantern-glass', 0.105, 0.19, [0.24, 0.64, 0], 'glass', 0.08)
+  model.round('harbor-lamp-brass-lantern-base', 0.11, 0.045, [0.24, 0.535, 0], 'brass', 0.09)
+  model.round('harbor-lamp-warm-bulb', 0.043, 0.09, [0.24, 0.64, 0], 'wax', 0.036)
+  if (model.prop.glow) model.light([0.24, 0.64, 0], 3.8)
+}
+
+function coralFreshwaterWell(model: PropModel): void {
+  model.round('coral-well-stone-foundation', 0.46, 0.13, [0, 0.065, 0], 'sandstone')
+  model.round('coral-well-raised-course', 0.39, 0.24, [0, 0.23, 0], 'coral', 0.37)
+  model.round('coral-well-freshwater', 0.30, 0.025, [0, 0.16, 0], 'basinWater')
+  for (const x of [-0.29, 0.29]) model.rod('coral-well-thatch-shelter-post', [x, 0.34, 0], [x * 0.78, 0.76, 0], 0.036, 'teak')
+  model.profile('coral-well-palm-thatch-pitched-roof', [[-0.46, 0], [0, 0.21], [0.46, 0], [0.37, -0.055], [-0.37, -0.055]], 0.40, [0, 0.73, 0], 'straw')
+  model.rod('coral-well-rope-bucket-line', [0.20, 0.80, 0], [0.20, 0.47, 0], 0.013, 'rope')
+  model.round('coral-well-hemp-rope-bucket', 0.085, 0.12, [0.20, 0.42, 0], 'teak', 0.065)
+  model.hoop('coral-well-bucket-rim', 0.084, 0.014, [0.20, 0.48, 0], 'rope')
+}
+
+function dockFishHandcart(model: PropModel): void {
+  for (const z of [-0.25, 0.25]) model.round('fish-cart-wide-plank-wheel', 0.16, 0.075, [0, 0.17, z], 'endgrain', 0.16, 'z')
+  model.box('fish-cart-wide-deck-planks', [0.86, 0.09, 0.57], [0, 0.38, 0], 'teak')
+  for (const z of [-0.27, 0.27]) model.box('fish-cart-raised-edge-board', [0.86, 0.16, 0.035], [0, 0.49, z], 'driftwood')
+  for (const x of [-0.40, 0.40]) model.rod('fish-cart-iron-axle-support', [x, 0.24, -0.29], [x, 0.24, 0.29], 0.022, 'iron')
+  model.rod('fish-cart-push-shaft-left', [-0.36, 0.43, -0.24], [-0.42, 0.83, -0.40], 0.032, 'teak')
+  model.rod('fish-cart-push-shaft-right', [0.36, 0.43, -0.24], [0.42, 0.83, -0.40], 0.032, 'teak')
+  model.box('fish-cart-catch-crate', [0.45, 0.26, 0.35], [-0.16, 0.57, 0.06], 'driftwood')
+  model.box('fish-cart-fish-net-bundle', [0.30, 0.16, 0.25], [0.18, 0.53, 0.07], 'canvasBlue')
+  model.hoop('fish-cart-netted-rope-loop', 0.14, 0.018, [0.18, 0.63, 0.07], 'rope')
+}
+
+function harborNoticeBoard(model: PropModel): void {
+  for (const x of [-0.39, 0.39]) {
+    model.box('harbor-notice-bleached-frame-post', [0.065, 0.79, 0.065], [x, 0.395, 0], 'driftwood')
+    model.round('harbor-notice-post-foot', 0.07, 0.06, [x, 0.03, 0], 'endgrain')
+  }
+  model.box('harbor-notice-paper-board', [0.78, 0.48, 0.055], [0, 0.55, 0.015], 'teak')
+  model.box('harbor-notice-tide-chart', [0.31, 0.38, 0.014], [-0.20, 0.56, 0.052], 'paper')
+  model.box('harbor-notice-bounty-poster', [0.30, 0.37, 0.014], [0.20, 0.56, 0.053], 'wax')
+  model.box('harbor-notice-tide-mark', [0.23, 0.035, 0.017], [-0.20, 0.68, 0.063], 'blue')
+  model.box('harbor-notice-red-bounty-seal', [0.12, 0.12, 0.018], [0.20, 0.55, 0.065], 'red')
+  model.profile('harbor-notice-sailcloth-awning', [[-0.49, 0], [0.49, 0], [0.35, -0.11], [-0.35, -0.11]], 0.31, [0, 0.91, -0.02], 'sail')
+  model.hoop('harbor-notice-awning-rope-knot', 0.045, 0.014, [0.43, 0.83, 0.07], 'rope')
+}
+
+function harborRopeFence(model: PropModel): void {
+  for (const x of [-0.44, 0, 0.44]) {
+    model.round('coast-fence-heavy-wood-post', 0.07, 0.82, [x, 0.41, 0], 'driftwood', 0.05)
+    model.round('coast-fence-dark-endgrain-cap', 0.085, 0.055, [x, 0.83, 0], 'endgrain')
+    for (const y of [0.34, 0.65]) model.hoop('coast-fence-hemp-post-wrap', 0.073, 0.014, [x, y, 0], 'rope')
+  }
+  model.tube('coast-fence-sagging-upper-hemp-rope', [[-0.44, 0.66, 0], [-0.25, 0.59, 0], [0, 0.57, 0], [0.25, 0.59, 0], [0.44, 0.66, 0]], 0.025, 'rope')
+  model.tube('coast-fence-sagging-lower-hemp-rope', [[-0.44, 0.35, 0], [-0.25, 0.29, 0], [0, 0.27, 0], [0.25, 0.29, 0], [0.44, 0.35, 0]], 0.024, 'rope')
+}
+
+function palmGrassAndHawser(model: PropModel): void {
+  model.box('hay-bale-dried-palm-grass-bundle', [0.49, 0.38, 0.52], [-0.19, 0.19, 0], 'straw')
+  model.box('hay-bale-straw-tie-left', [0.035, 0.40, 0.54], [-0.35, 0.20, 0], 'rope')
+  model.box('hay-bale-straw-tie-right', [0.035, 0.40, 0.54], [-0.03, 0.20, 0], 'rope')
+  const circle = (cx: number, cy: number, cz: number, radius: number): Vec3[] => Array.from({ length: 17 }, (_, index) => {
+    const angle = turn * index / 16
+    return [cx + Math.cos(angle) * radius, cy, cz + Math.sin(angle) * radius]
+  })
+  model.tube('hay-bale-coiled-ship-hawser-lower', circle(0.19, 0.085, 0.12, 0.19), 0.036, 'rope')
+  model.tube('hay-bale-coiled-ship-hawser-upper', circle(0.19, 0.16, 0.12, 0.14), 0.032, 'rope')
+  model.box('hay-bale-palm-frond-strand', [0.27, 0.08, 0.035], [-0.20, 0.42, 0.03], 'frondTip', [0, 0, -0.22])
+}
+
 const builders: Record<PropCategory, (model: PropModel) => void> = {
   'trestle-table': model => navigationTable(model, false),
   'watch-table': model => navigationTable(model, true),
@@ -974,6 +1047,12 @@ const builders: Record<PropCategory, (model: PropModel) => void> = {
   'grain-sack': model => canvasCargo(model, false),
   cauldron: galleyPot,
   lantern: gimbalLantern,
+  'street-lamp': islandStreetLamp,
+  'stone-well': coralFreshwaterWell,
+  handcart: dockFishHandcart,
+  'notice-board': harborNoticeBoard,
+  'wooden-fence': harborRopeFence,
+  'hay-bale': palmGrassAndHawser,
   tableware: enamelTableware,
   'market-stall': model => sailShelter(model, true),
   anvil: shipwrightAnvil,

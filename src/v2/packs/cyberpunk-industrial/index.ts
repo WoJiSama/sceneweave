@@ -7,6 +7,7 @@ import { createCyberpunkTextures } from './textures.js'
 const litProps: ReadonlySet<PropCategory> = new Set([
   'trestle-table', 'watch-table', 'counter-kitchen', 'stone-altar', 'barrel', 'open-cask', 'cauldron', 'burial-urn', 'ceremony-basin',
   'lantern', 'brazier', 'campfire', 'candle-cluster', 'sarcophagus', 'grave-slab', 'stove-masonry', 'forge', 'market-stall', 'trail-sign',
+  'street-lamp', 'notice-board',
 ])
 
 const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
@@ -44,6 +45,11 @@ export function createCyberpunkIndustrialPack(): ThemePack3D<typeof THREE, THREE
     getRoofMaterial: textures.getRoofMaterial,
     getWallMaterials: textures.getWallMaterials,
     getFacadeStyle: style => facadeStyles[style],
+    getTownFrontageStyle: () => ({
+      windowStyle: 'modern-panel', storeyTrim: 'metal-band', cornerStyle: 'flat-pilaster',
+      terraceRailing: 'iron-bar', stairhouseStyle: 'flat-box',
+    }),
+    getBridgeStyle: () => ({ railingStyle: 'metal', stoneAbutments: false }),
     canShareSeededModel: prop => prop.category !== 'generic' && !litProps.has(prop.category),
     buildProp: buildCyberpunkProp,
     disposeTextures: textures.disposeAll,

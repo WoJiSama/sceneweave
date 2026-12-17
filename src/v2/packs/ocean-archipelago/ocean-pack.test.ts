@@ -205,7 +205,11 @@ const propLandmarks = {
   'trestle-table': 'navigation-chart', 'watch-table': 'watch-spyglass', 'wooden-bench': 'dock-seat-plank',
   stool: 'capstan-stool-seat', 'counter-kitchen': 'galley-enamel-bowl', 'stove-masonry': 'galley-stove-flue', bed: 'captains-bunk-headboard',
   barrel: 'rum-barrel-bung', 'open-cask': 'cask-water', crate: 'cargo-lashing', 'grain-sack': 'canvas-salt-sack', cauldron: 'galley-pot-bowl',
-  lantern: 'lantern-gimbal', tableware: 'enamel-ship-plate', 'market-stall': 'stall-tropical-produce',
+  lantern: 'lantern-gimbal', 'street-lamp': 'harbor-lamp-bleached-thick-wood-post',
+  'stone-well': 'coral-well-freshwater', handcart: 'fish-cart-wide-deck-planks',
+  'notice-board': 'harbor-notice-tide-chart', 'wooden-fence': 'coast-fence-sagging-upper-hemp-rope',
+  'hay-bale': 'hay-bale-dried-palm-grass-bundle',
+  tableware: 'enamel-ship-plate', 'market-stall': 'stall-tropical-produce',
   anvil: 'shipwright-anvil-horn', forge: 'forge-leather-bellows', 'tool-rack': 'caulking-mallet-head',
   'pine-tree': 'palm-frond', 'broadleaf-tree': 'coconut', 'willow-tree': 'pandanus-straps', 'dead-tree': 'bleached-driftwood',
   shrub: 'split-monstera-leaf', fern: 'fern-frond', 'grass-tuft': 'dune-grass-blade', 'flower-patch': 'hibiscus-petal',
@@ -239,11 +243,19 @@ function expectBounds(object: THREE.Object3D, { width, height, depth }: PropV2['
 }
 
 describe('ocean-archipelago props', () => {
+  it('provides island town frontage and bridge styles', () => {
+    expect(pack.getTownFrontageStyle?.()).toEqual({
+      windowStyle: 'medieval-mullion', storeyTrim: 'timber-beam', cornerStyle: 'timber-post',
+      terraceRailing: 'timber-post-rail', stairhouseStyle: 'pitched-timber',
+    })
+    expect(pack.getBridgeStyle?.()).toEqual({ railingStyle: 'heavy-timber', stoneAbutments: false })
+  })
+
   it.each(propSchema.shape.category.options)('builds and grounds %s at both quality tiers', category => {
     const prop = fixture(category)
     for (const quality of ['high', 'balanced'] as const) {
       const built = pack.buildProp(THREE, prop, { ...context, quality })!
-      expect(pack.canShareSeededModel?.(prop), category).toBe(!built.lights?.length && !built.animators?.length)
+      expect(pack.canShareSeededModel?.(prop), category).toBe(category !== 'street-lamp' && !built.lights?.length && !built.animators?.length)
       expect(built.object).toBeInstanceOf(THREE.Object3D)
       expectBounds(built.object, prop.sizeMm)
       const landmark = built.object.getObjectByName(propLandmarks[category]) as THREE.Mesh
@@ -312,6 +324,14 @@ describe('ocean-archipelago props', () => {
     const glow = { color: '#8dd7ff', radiusMm: 1960, intensity: 1.75, flicker: 0.16 }
     const lit = pack.buildProp(THREE, fixture('lantern', { glow }), context)!
     expect(lit.lights).toMatchObject([{ color: glow.color, distance: 1.96, intensity: glow.intensity, flicker: glow.flicker }])
+  })
+
+  it('adds a harbor street-lamp point light only when glow is enabled', () => {
+    const dark = pack.buildProp(THREE, fixture('street-lamp'), context)!
+    expect(dark.lights).toHaveLength(0)
+    const glow = { color: '#ffeac1', radiusMm: 2450, intensity: 2.4, flicker: 0.11 }
+    const lit = pack.buildProp(THREE, fixture('street-lamp', { glow }), context)!
+    expect(lit.lights).toMatchObject([{ color: glow.color, distance: 2.45, intensity: 2.4, flicker: 0.11 }])
   })
 
   it('accepts an embedded chart image on the navigation table', () => {

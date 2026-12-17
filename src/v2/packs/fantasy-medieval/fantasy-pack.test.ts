@@ -3,8 +3,13 @@
 import * as THREE from 'three'
 import { propSchema, type PropBuildContext, type PropV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from './index.js'
+import { buildFantasyProp } from './props.js'
+import {
+  createFantasyPropTextures, disposeDefaultFantasyPropTextures, getDefaultFantasyPropTextures,
+  type FantasyPropTextures, type PropSurfaceKind,
+} from './prop-textures.js'
 
-const { describe, expect, it } = import.meta.vitest!
+const { describe, expect, it, vi } = import.meta.vitest!
 
 type PropMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
 
@@ -22,7 +27,7 @@ it('varies market awnings within a stable three-color palette and preserves the 
     const palette = new Set<string>()
     built.object.traverse(node => {
       if (!(node instanceof THREE.Mesh)) return
-      if (node.material.color) palette.add(node.material.color.getHexString())
+      if (node.material.color) palette.add(node.material.userData.propBaseColor?.slice(1) ?? node.material.color.getHexString())
       node.geometry.dispose()
       node.material.dispose()
     })
@@ -83,7 +88,7 @@ describe('seeded fantasy props', () => {
           for (const material of materials) material.dispose()
         }
       })
-      expect(pack.canShareSeededModel?.(prop), category).toBe(rigid && !built?.lights?.length && !built?.animators?.length)
+      expect(pack.canShareSeededModel?.(prop), category).toBe(category !== 'street-lamp' && rigid && !built?.lights?.length && !built?.animators?.length)
     }
   })
 
@@ -123,7 +128,7 @@ describe('fantasy-medieval brazier', () => {
         else embers.push(mesh)
       })
       const shadow = result.object.children.find(node => node.userData.groundDecal) as THREE.Mesh
-      return { fixed, embers, shadow }
+      return { fixed, embers, shadow, result }
     }
     const scope = {}
     const a = build(scope, 0.19), b = build(scope, 0.91), other = build({}, 0.19)
@@ -135,6 +140,15 @@ describe('fantasy-medieval brazier', () => {
     }
     expect(a.embers).toHaveLength(2)
     expect(a.embers[0].material).not.toBe(b.embers[0].material)
+    const fresh = build({}, 0.91)
+    expect(b.result.lights?.[0].y).toBeCloseTo(fresh.result.lights![0].y, 6)
+    for (const [i, mesh] of b.embers.entries()) {
+      expect(mesh.geometry.getAttribute('position').array).toEqual(fresh.embers[i].geometry.getAttribute('position').array)
+    }
+    const before = a.embers[0].material.emissiveIntensity
+    for (const animate of b.result.animators!) animate(1.4, 1 / 60)
+    expect(a.embers[0].material.emissiveIntensity).toBe(before)
+    expect(b.embers[0].material.emissiveIntensity).not.toBe(before)
     expect(a.shadow).not.toBe(b.shadow)
     expect(a.shadow.geometry).toBe(b.shadow.geometry)
     expect(a.shadow.geometry).not.toBe(other.shadow.geometry)
@@ -152,7 +166,7 @@ describe('fantasy-medieval brazier', () => {
     expect(balanced.opaque.every(mesh => mesh.castShadow && mesh.receiveShadow)).toBe(true)
 
     for (const color of ['3e3b38', '8b3526', 'd06a32']) {
-      const usesColor = (mesh: PropMesh) => mesh.material.color.getHexString() === color
+      const usesColor = (mesh: PropMesh) => (mesh.material.userData.propBaseColor?.slice(1) ?? mesh.material.color.getHexString()) === color
       const originalParts = high.opaque.filter(usesColor)
       const mergedParts = balanced.opaque.filter(usesColor)
       expect(mergedParts).toHaveLength(1)
@@ -198,6 +212,346 @@ describe('fantasy-medieval brazier', () => {
       const original = high.opaque.find(part => part.material.emissive.equals(mesh.material.emissive))!
       expect(mesh.material.emissiveIntensity).toBe(original.material.emissiveIntensity)
       expect(mesh.material.emissiveIntensity).not.toBe(initialEmbers[i])
+    }
+  })
+})
+
+const texturedSurfaces = ['wood', 'stone', 'iron', 'cloth'] as const
+const texturedProps = ['tent', 'market-stall', 'trestle-table', 'barrel', 'stone-altar', 'brazier'] as const
+
+function propMeshes(object: THREE.Object3D): PropMesh[] {
+  const meshes: PropMesh[] = []
+  object.traverse(node => {
+    if (node instanceof THREE.Mesh && node.material instanceof THREE.MeshStandardMaterial) meshes.push(node)
+  })
+  return meshes
+}
+
+function disposePropObjects(...objects: THREE.Object3D[]): void {
+  const geometries = new Set<THREE.BufferGeometry>()
+  const materials = new Set<THREE.Material>()
+  for (const object of objects) object.traverse(node => {
+    if (!(node instanceof THREE.Mesh)) return
+    geometries.add(node.geometry)
+    for (const material of Array.isArray(node.material) ? node.material : [node.material]) materials.add(material)
+  })
+  for (const geometry of geometries) geometry.dispose()
+  for (const material of materials) material.dispose()
+}
+
+describe('medieval street furniture', () => {
+  const furniture = [
+    ['street-lamp', { width: 520, depth: 520, height: 2750 }, ['stone', 'wood', 'iron']],
+    ['stone-well', { width: 1350, depth: 1350, height: 2150 }, ['stone', 'wood', 'iron']],
+    ['handcart', { width: 1750, depth: 1050, height: 980 }, ['wood', 'iron', 'cloth']],
+    ['notice-board', { width: 1350, depth: 360, height: 2050 }, ['wood', 'iron', 'cloth']],
+    ['wooden-fence', { width: 2000, depth: 200, height: 1050 }, ['wood']],
+    ['hay-bale', { width: 1100, depth: 820, height: 740 }, ['cloth']],
+  ] as const
+  it.each(furniture)('builds %s with finite grounded geometry and textured surfaces in both quality tiers', (category, sizeMm, surfaces) => {
+    for (const quality of ['balanced', 'high'] as const) {
+      const prop: PropV2 = { ...brazier, category, sizeMm, modelSeed: 19 }
+      const built = pack.buildProp(THREE, prop, { quality, rand: () => 0.23 })!
+      const meshes = propMeshes(built.object)
+      expect(meshes.length).toBeGreaterThan(0)
+      for (const surface of surfaces) expect(meshes.some(mesh => mesh.material.userData.propSurface === surface && mesh.material.map)).toBe(true)
+      for (const mesh of meshes) {
+        expect(Array.from(mesh.geometry.getAttribute('position').array).every(Number.isFinite)).toBe(true)
+        const uv = mesh.geometry.getAttribute('uv')
+        if (uv) expect(Array.from(uv.array).every(Number.isFinite)).toBe(true)
+      }
+      const bounds = new THREE.Box3().setFromObject(built.object, true)
+      expect([...bounds.min.toArray(), ...bounds.max.toArray()].every(Number.isFinite)).toBe(true)
+      expect(bounds.min.y).toBeCloseTo(0, 6)
+      const size = bounds.getSize(new THREE.Vector3())
+      expect(size.x).toBeCloseTo(sizeMm.width / 1000, 6)
+      expect(size.y).toBeCloseTo(sizeMm.height / 1000, 6)
+      expect(size.z).toBeCloseTo(sizeMm.depth / 1000, 6)
+      expect(pack.canShareSeededModel?.(prop)).toBe(category !== 'street-lamp')
+      disposePropObjects(built.object)
+    }
+  })
+
+  it.each(['balanced', 'high'] as const)('places the street lamp light in its glass and honors null glow at %s quality', quality => {
+    const prop: PropV2 = { ...brazier, category: 'street-lamp', sizeMm: { width: 520, depth: 520, height: 2750 } }
+    const glow = { color: '#ffba73', radiusMm: 3600, intensity: 1, flicker: 0.07 }
+    const lit = pack.buildProp(THREE, { ...prop, glow }, { quality, rand: () => 0.23 })!
+    const defaults = pack.buildProp(THREE, prop, { quality, rand: () => 0.23 })!
+    const dark = pack.buildProp(THREE, { ...prop, glow: null }, { quality, rand: () => 0.23 })!
+    expect(lit.lights).toHaveLength(1)
+    expect(lit.lights![0]).toMatchObject({ color: glow.color, intensity: 1, distance: 3.6, flicker: 0.07 })
+    expect(defaults.lights![0]).toMatchObject({ color: '#ffba73', intensity: 0.95, distance: 6.5, flicker: 0.07 })
+    expect(dark.lights).toBeUndefined()
+    expect(propMeshes(dark.object).every(mesh => mesh.material.emissive.getHex() === 0)).toBe(true)
+    const glass = propMeshes(lit.object).find(mesh => mesh.material.transparent && mesh.material.emissive.getHex() !== 0)!
+    expect(glass).toBeDefined()
+    lit.object.updateMatrixWorld(true)
+    const glassBounds = new THREE.Box3().setFromObject(glass, true)
+    const light = lit.lights![0]
+    expect(glassBounds.containsPoint(new THREE.Vector3(light.x, light.y, light.z))).toBe(true)
+    disposePropObjects(lit.object, defaults.object, dark.object)
+  })
+})
+
+describe('shared fantasy prop microtextures', () => {
+  it('creates four deterministic RGBA masters with all three channels and mipmaps in Node', () => {
+    const textures = createFantasyPropTextures(), reference = createFantasyPropTextures()
+    const allocations = new Set<THREE.DataTexture>()
+    try {
+      for (const kind of texturedSurfaces) {
+        const surface = textures.get(THREE, kind)!
+        const same = reference.get(THREE, kind)!
+        expect(surface).toBe(textures.get(THREE, kind))
+        expect(surface.bumpScale).toBe({ wood: 0.014, stone: 0.018, iron: 0.011, cloth: 0.012 }[kind])
+        for (const channel of ['map', 'bumpMap', 'roughnessMap'] as const) {
+          const texture = surface[channel]
+          allocations.add(texture)
+          expect(texture).toBeInstanceOf(THREE.DataTexture)
+          expect(texture.image.width).toBe(256)
+          expect(texture.image.height).toBe(256)
+          expect(texture.image.data).toBeInstanceOf(Uint8Array)
+          expect(texture.image.data).toHaveLength(256 * 256 * 4)
+          expect(texture.format).toBe(THREE.RGBAFormat)
+          expect(texture.type).toBe(THREE.UnsignedByteType)
+          expect(texture.colorSpace).toBe(channel === 'map' ? THREE.SRGBColorSpace : THREE.NoColorSpace)
+          expect(texture.wrapS).toBe(THREE.RepeatWrapping)
+          expect(texture.wrapT).toBe(THREE.RepeatWrapping)
+          expect(texture.minFilter).toBe(THREE.LinearMipmapLinearFilter)
+          expect(texture.generateMipmaps).toBe(true)
+          expect(texture.anisotropy).toBe(4)
+          const pixels = texture.image.data as Uint8Array
+          const samePixels = same[channel].image.data as Uint8Array
+          expect(pixels.every((value, i) => value === samePixels[i])).toBe(true)
+          const values = new Set<number>()
+          let sum = 0, opaque = true
+          for (let i = 0; i < pixels.length; i += 4) {
+            sum += (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3
+            values.add(pixels[i])
+            opaque &&= pixels[i + 3] === 255
+          }
+          expect(opaque).toBe(true)
+          expect(values.size).toBeGreaterThan(12)
+          if (channel === 'map') {
+            const mean = sum / (256 * 256)
+            expect(mean).toBeGreaterThanOrEqual(215)
+            expect(mean).toBeLessThanOrEqual(232)
+            expect(Math.max(...values) - Math.min(...values)).toBeGreaterThan(24)
+          }
+        }
+      }
+      expect(allocations.size).toBe(12)
+      expect(textures.get(THREE, 'ceramic')).toBeUndefined()
+    } finally {
+      textures.disposeAll()
+      reference.disposeAll()
+    }
+  })
+
+  it('isolates Three namespaces and texture owners and disposes each allocated texture exactly once', () => {
+    const textures = createFantasyPropTextures()
+    const otherThree = { ...THREE }
+    const dispose = new Map<THREE.DataTexture, ReturnType<typeof vi.fn>>()
+    for (const three of [THREE, otherThree]) for (const kind of texturedSurfaces) {
+      const surface = textures.get(three, kind)!
+      for (const texture of [surface.map, surface.bumpMap, surface.roughnessMap]) {
+        const listener = vi.fn()
+        texture.addEventListener('dispose', listener)
+        dispose.set(texture, listener)
+      }
+    }
+    expect(textures.get(THREE, 'wood')).not.toBe(textures.get(otherThree, 'wood'))
+    expect(dispose.size).toBe(24)
+    textures.disposeAll()
+    textures.disposeAll()
+    for (const listener of dispose.values()) expect(listener).toHaveBeenCalledTimes(1)
+    const fresh = textures.get(THREE, 'wood')!
+    expect(dispose.has(fresh.map)).toBe(false)
+    textures.disposeAll()
+    for (const listener of dispose.values()) expect(listener).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the default owner lazy and recreates it after idempotent disposal', () => {
+    const textures = getDefaultFantasyPropTextures()
+    expect(getDefaultFantasyPropTextures()).toBe(textures)
+    const listener = vi.fn()
+    textures.get(THREE, 'cloth')!.map.addEventListener('dispose', listener)
+    disposeDefaultFantasyPropTextures()
+    disposeDefaultFantasyPropTextures()
+    expect(listener).toHaveBeenCalledTimes(1)
+    expect(getDefaultFantasyPropTextures()).not.toBe(textures)
+    disposeDefaultFantasyPropTextures()
+  })
+})
+
+describe('fantasy prop surfaces and physical UVs', () => {
+  it.each(texturedProps)('keeps %s textured opaque parts finite and grounded across weathering and quality tiers', category => {
+    const textures = createFantasyPropTextures()
+    const objects: THREE.Object3D[] = []
+    const scope = {}
+    try {
+      const expectedSurface = category === 'tent' || category === 'market-stall' ? 'cloth'
+        : category === 'stone-altar' ? 'stone' : category === 'brazier' ? 'iron' : 'wood'
+      const states = new Map<string, PropMesh[]>()
+      for (const quality of ['balanced', 'high'] as const) {
+        for (const weatheringLevel of ['clean', 'lived-in', 'weathered', 'ruined'] as const) {
+          const built = buildFantasyProp(THREE, { ...brazier, category, modelSeed: 19 },
+            { quality, weatheringLevel, rand: () => 0.23, resourceScope: scope }, textures)!
+          objects.push(built.object)
+          const meshes = propMeshes(built.object)
+          const textured = meshes.filter(mesh => !mesh.material.transparent && mesh.material.map)
+          expect(textured.length).toBeGreaterThan(0)
+          expect(textured.some(mesh => mesh.material.userData.propSurface === expectedSurface)).toBe(true)
+          if (category === 'stone-altar') expect(textured.some(mesh => mesh.material.userData.propSurface === 'cloth')).toBe(true)
+          for (const mesh of meshes) {
+            expect(Array.from(mesh.geometry.getAttribute('position').array).every(Number.isFinite)).toBe(true)
+            expect(mesh.material.color.toArray().every(Number.isFinite)).toBe(true)
+          }
+          for (const mesh of textured) {
+            const uv = mesh.geometry.getAttribute('uv')
+            expect(uv).toBeDefined()
+            expect(uv.itemSize).toBe(2)
+            expect(uv.count).toBe(mesh.geometry.getAttribute('position').count)
+            expect(Array.from(uv.array).every(Number.isFinite)).toBe(true)
+            expect(new Set(uv.array).size).toBeGreaterThan(2)
+            const surface = textures.get(THREE, mesh.material.userData.propSurface as PropSurfaceKind)!
+            expect(mesh.material.map).toBe(surface.map)
+            expect(mesh.material.bumpMap).toBe(surface.bumpMap)
+            expect(mesh.material.roughnessMap).toBe(surface.roughnessMap)
+            expect(mesh.material.bumpScale).toBeCloseTo(surface.bumpScale
+              * { clean: 0.75, 'lived-in': 0.9, weathered: 1, ruined: 1.2 }[weatheringLevel], 8)
+            if (mesh.material.userData.propSurface === 'cloth') expect(mesh.material.side).toBe(THREE.DoubleSide)
+          }
+          const bounds = new THREE.Box3().setFromObject(built.object, true)
+          expect([...bounds.min.toArray(), ...bounds.max.toArray()].every(Number.isFinite)).toBe(true)
+          expect(bounds.min.y).toBeCloseTo(0, 6)
+          const size = bounds.getSize(new THREE.Vector3())
+          expect(size.x).toBeCloseTo(brazier.sizeMm.width / 1000, 6)
+          expect(size.y).toBeCloseTo(brazier.sizeMm.height / 1000, 6)
+          expect(size.z).toBeCloseTo(brazier.sizeMm.depth / 1000, 6)
+          states.set(`${quality}/${weatheringLevel}`, textured)
+        }
+        const clean = states.get(`${quality}/clean`)![0].material
+        const ruined = states.get(`${quality}/ruined`)![0].material
+        expect(clean.color.equals(ruined.color)).toBe(false)
+        expect(ruined.roughness).toBeGreaterThan(clean.roughness)
+        expect(ruined.bumpScale).toBeGreaterThan(clean.bumpScale)
+        expect(clean.map).toBe(ruined.map)
+      }
+    } finally {
+      disposePropObjects(...objects)
+      textures.disposeAll()
+    }
+  })
+
+  it('projects texture coordinates in physical metres after nonuniform fitting without editing primitive templates', () => {
+    const textures = createFantasyPropTextures(), scope = {}
+    const objects: THREE.Object3D[] = []
+    try {
+      for (const quality of ['balanced', 'high'] as const) for (const category of texturedProps) {
+        const prop = { ...brazier, category, modelSeed: 19 }
+        const build = (width: number) => {
+          const object = buildFantasyProp(THREE, { ...prop, sizeMm: { ...prop.sizeMm, width } },
+            { quality, rand: () => 0.23, resourceScope: scope }, textures)!.object
+          objects.push(object)
+          return object
+        }
+        const original = build(850)
+        const snapshots = propMeshes(original).filter(mesh => mesh.material.map).map(mesh => mesh.geometry.getAttribute('uv').array.slice())
+        const stretched = build(2350)
+        original.updateMatrixWorld(true)
+        stretched.updateMatrixWorld(true)
+        const tileMeters = { wood: 0.85, stone: 1, iron: 0.65, cloth: 0.75, ceramic: 1 }
+        for (const object of [original, stretched]) for (const mesh of propMeshes(object)) {
+          if (!mesh.material.map) continue
+          const uv = mesh.geometry.getAttribute('uv')
+          const positions = mesh.geometry.getAttribute('position'), normals = mesh.geometry.getAttribute('normal')
+          const normalMatrix = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld)
+          const meters = tileMeters[mesh.material.userData.propSurface as PropSurfaceKind]
+          for (let i = 0; i < positions.count; i += Math.max(1, Math.floor(positions.count / 17))) {
+            const point = new THREE.Vector3().fromBufferAttribute(positions, i).applyMatrix4(mesh.matrixWorld)
+            const normal = new THREE.Vector3().fromBufferAttribute(normals, i).applyMatrix3(normalMatrix).normalize()
+            const x = Math.abs(normal.x), y = Math.abs(normal.y), z = Math.abs(normal.z)
+            expect(uv.getX(i)).toBeCloseTo((x >= y && x >= z ? point.z : point.x) / meters, 5)
+            expect(uv.getY(i)).toBeCloseTo((y > x && y >= z ? point.z : point.y) / meters, 5)
+          }
+        }
+        const repeat = build(850)
+        expect(propMeshes(original).filter(mesh => mesh.material.map).map(mesh => mesh.geometry.getAttribute('uv').array)).toEqual(snapshots)
+        expect(propMeshes(repeat).filter(mesh => mesh.material.map).map(mesh => mesh.geometry.getAttribute('uv').array)).toEqual(snapshots)
+      }
+    } finally {
+      disposePropObjects(...objects)
+      textures.disposeAll()
+    }
+  })
+
+  it('preserves plain details, emissive parts and vegetation vertex colors across weathering', () => {
+    const textures = createFantasyPropTextures(), objects: THREE.Object3D[] = []
+    try {
+      for (const category of ['brazier', 'lantern', 'broadleaf-tree', 'market-stall'] as const) {
+        const meshes = (weatheringLevel: 'clean' | 'ruined') => {
+          const object = buildFantasyProp(THREE, { ...brazier, category, modelSeed: 19 },
+            { quality: 'high', rand: () => 0.23, weatheringLevel }, textures)!.object
+          objects.push(object)
+          return propMeshes(object)
+        }
+        const original = meshes('clean'), aged = meshes('ruined')
+        expect(aged).toHaveLength(original.length)
+        for (const [i, mesh] of original.entries()) {
+          if (mesh.material.userData.propSurface) continue
+          expect(aged[i].material.map).toBeNull()
+          expect(aged[i].material.color).toEqual(mesh.material.color)
+          expect(aged[i].material.emissive).toEqual(mesh.material.emissive)
+          expect(aged[i].material.roughness).toBe(mesh.material.roughness)
+          expect(aged[i].geometry.getAttribute('color')?.array).toEqual(mesh.geometry.getAttribute('color')?.array)
+        }
+      }
+    } finally {
+      disposePropObjects(...objects)
+      textures.disposeAll()
+    }
+  })
+
+  it('isolates cached trees and brazier parts by weathering and texture ownership while keeping saved tree seeds stable', () => {
+    const textures = createFantasyPropTextures(), otherTextures = createFantasyPropTextures()
+    const objects: THREE.Object3D[] = [], scope = {}
+    try {
+      for (const category of ['pine-tree', 'broadleaf-tree', 'brazier'] as const) {
+        const build = (weatheringLevel: 'clean' | 'ruined', owner: FantasyPropTextures, random: number) => {
+          const object = buildFantasyProp(THREE, { ...brazier, category, modelSeed: 19 },
+            { quality: 'high', rand: () => random, weatheringLevel, resourceScope: scope }, owner)!.object
+          objects.push(object)
+          return propMeshes(object)
+        }
+        const clean = build('clean', textures, 0.23), repeated = build('clean', textures, 0.23)
+        const ruined = build('ruined', textures, 0.23), other = build('clean', otherTextures, 0.23)
+        const textured = (meshes: PropMesh[]) => meshes.find(mesh => mesh.material.map)
+        const representative = (meshes: PropMesh[]) => textured(meshes) ?? meshes[0]
+        expect(representative(clean).geometry).toBe(representative(repeated).geometry)
+        if (category === 'brazier') {
+          expect(textured(clean)).toBeDefined()
+          expect(textured(clean)!.material).toBe(textured(repeated)!.material)
+          expect(textured(clean)!.material).not.toBe(textured(ruined)!.material)
+          expect(textured(clean)!.material.color.equals(textured(ruined)!.material.color)).toBe(false)
+          expect(textured(clean)!.material.map).not.toBe(textured(other)!.material.map)
+        } else {
+          expect(representative(clean).geometry).not.toBe(representative(ruined).geometry)
+          expect(representative(clean).geometry).not.toBe(representative(other).geometry)
+        }
+        if (category !== 'brazier') {
+          const differentRandom = build('ruined', textures, 0.91)
+          for (const [i, mesh] of ruined.entries()) {
+            expect(differentRandom[i].geometry.getAttribute('position').array).toEqual(mesh.geometry.getAttribute('position').array)
+          }
+          for (const [i, mesh] of clean.entries()) {
+            expect(ruined[i].geometry.getAttribute('position').array).toEqual(mesh.geometry.getAttribute('position').array)
+          }
+        }
+      }
+    } finally {
+      disposePropObjects(...objects)
+      textures.disposeAll()
+      otherTextures.disposeAll()
     }
   })
 })
