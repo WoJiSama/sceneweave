@@ -33,6 +33,11 @@ const coolRoofColors: readonly RoofTone[] = ['slate', 'slate', 'slate', 'sage', 
 const fantasyWalls: readonly WallStyleKind[] = ['plaster-timber', 'plaster-timber', 'tavern-masonry', 'ruins-stone', 'timber-cabin']
 const terraces: readonly Terrace[] = ['open', 'garden', 'stairs', 'planters']
 
+function fantasyRoofTone(random: ReturnType<typeof createSeededRng>): RoofTone {
+  const roll = random.int(0, 99)
+  return roll < 30 ? 'clay' : roll < 60 ? 'ochre' : roll < 84 ? 'slate' : roll < 98 ? 'sage' : roll === 98 ? 'teal' : 'plum'
+}
+
 interface Row {
   spanMm: number
   polygons: PointMm[][]
@@ -88,7 +93,7 @@ function reusablePin(
 
 function rowLots(
   row: Row, road: PathV2, side: StreetSide, rank: number, profile: StreetProfile, packId: string, options: StreetOptions,
-  pins: ReadonlyMap<string, StreetLot>,
+  pins: ReadonlyMap<string, StreetLot>, initialLots: Map<string, StreetLot>,
 ): StreetLot[] {
   const offset = stableHash(`${road.id}:${side}`) ^ options.seed
   const quay = !!options.quayside
@@ -118,7 +123,7 @@ function rowLots(
     const heights: readonly Storeys[] = quay ? [1, 2, 1, 1] : flat ? [2, 1, 2, 1] : [2, 2, 1, 3]
     const storeys = tower ? (tallTower ? 4 : detail.chance(0.73) ? 3 : 2) : heights[rhythm]
     const colorFamily = ((offset >>> 0) + rank + i) % 5 < 2 ? warmRoofColors : coolRoofColors
-    const roofTone = detail.pick(groupRoofColors ?? colorFamily)
+    const roofTone = fantasy ? fantasyRoofTone(detail) : detail.pick(groupRoofColors ?? colorFamily)
     const material = fantasy ? roofTone === 'clay' || roofTone === 'ochre' ? 'terracotta' : roofTone === 'sage' ? 'wood-shingle' : 'slate'
       : detail.pick(profile.materials)
     const [a, b] = polygonMm
@@ -133,7 +138,7 @@ function rowLots(
     } as const satisfies StreetLot['roof']
     return {
       key,
-      frontage: { storeys, roofTone },
+      frontage: { storeys, roofTone, facadeSeed: (seed ^ 0x5f356495) >>> 0 },
       facade: { seed: (seed ^ 0x391df311) >>> 0, weathering: detail.int(19, 78) / 100 },
       room: {
         floorId: road.floorId, ...(road.layerId !== undefined && { layerId: road.layerId }), visibility: road.visibility,
@@ -149,7 +154,9 @@ function rowLots(
     const key = `${road.id}:${side}:row:${rank + i}`
     const pin = pins.get(key)
     if (pin && reusablePin(pin, polygonMm, road, i > 0, i < row.polygons.length - 1)) return { pin, initial: pin }
-    return { initial: drawLot(polygonMm, i, key, 0) }
+    const initial = drawLot(polygonMm, i, key, 0)
+    initialLots.set(key, initial)
+    return { initial }
   })
   const lots: StreetLot[] = []
   // Two claddings in the industrial pack share the same visible metal color.
@@ -175,10 +182,10 @@ function rowLots(
     const frontage = { ...lot.frontage }
     let wallStyle = lot.room.wallStyle
 
-    // Reserve a contrasting wall for bays with the same roof form. The reservation uses
-    // the original choices so rerolling heights and roof tones cannot alter neighboring lots.
-    if (previous?.roof.style === lot.roof.style || next?.initial.roof.style === lot.roof.style) {
-      const colors = fixedNeighbors.filter(other => other.roof.style === lot.roof.style).map(other => wallColor(other.room.wallStyle))
+    // Fantasy terraces may become gables after quota selection, so their walls also
+    // need contrast. Original choices keep local rerolls independent of their neighbors.
+    if (fantasy || previous?.roof.style === lot.roof.style || next?.initial.roof.style === lot.roof.style) {
+      const colors = fixedNeighbors.filter(other => fantasy || other.roof.style === lot.roof.style).map(other => wallColor(other.room.wallStyle))
       const allowed = wallStyles.filter(style => !colors.includes(wallColor(style)))
       if (allowed.length) {
         wallStyle = allowed.find(style => style === initial.room.wallStyle) ?? random.pick(allowed)
@@ -206,6 +213,7 @@ export function planTerracedStreet(
 ): StreetLot[] {
   const rows: Row[] = [], lots: StreetLot[] = []
   const pins = new Map(options.pinned?.map(lot => [lot.key, lot]))
+  const initialLots = new Map<string, StreetLot>()
   const sides: readonly StreetSide[] = options.side === 'both' ? ['left', 'right'] : [options.side]
   const edgeMm = road.widthMm / 2 + roadEdgeWidthMm
   const minFrontMm = edgeMm + options.setbackMm + groupMarginMm + 55
@@ -246,7 +254,7 @@ export function planTerracedStreet(
       }
       if (found) {
         rows.push(found)
-        lots.push(...rowLots(found, road, side, count, profile, packId, options, pins))
+        lots.push(...rowLots(found, road, side, count, profile, packId, options, pins, initialLots))
         count += found.polygons.length
         cursorMm += found.spanMm + layout.pick([1680, 1880, 2240, 2680])
       } else {
@@ -254,5 +262,32 @@ export function planTerracedStreet(
       }
     }
   }
-  return lots
+  if (packId !== 'fantasy-medieval' || profile.roofs[0] === 'flat') return lots
+
+  const eligible = [...initialLots.values()]
+  const maxFlat = Math.floor(eligible.length * 0.10)
+  // Rank the original choices so a local reroll cannot move another home's terrace.
+  const candidates = eligible.filter(lot => lot.roof.style === 'flat').sort((a, b) =>
+    Number(b.frontage!.storeys <= 2) - Number(a.frontage!.storeys <= 2)
+    || ((stableHash(a.key) ^ options.seed) >>> 0) - ((stableHash(b.key) ^ options.seed) >>> 0)
+    || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+  const selected = new Set<string>(), selectedWalls = new Set<string>()
+  const partyWalls = (lot: StreetLot) => [1, 3].map(index => {
+    const points = lot.room.polygonMm
+    return [points[index], points[(index + 1) % 4]].map(point => `${point.x},${point.y}`).sort().join('/')
+  })
+  for (const lot of candidates) {
+    if (selected.size >= maxFlat) break
+    const walls = partyWalls(lot)
+    if (walls.some(wall => selectedWalls.has(wall))) continue
+    selected.add(lot.key)
+    walls.forEach(wall => selectedWalls.add(wall))
+  }
+  return lots.map<StreetLot>(lot => {
+    if (!initialLots.has(lot.key) || lot.roof.style !== 'flat' || selected.has(lot.key)) return lot
+    const frontage = { ...lot.frontage! }
+    delete frontage.terrace
+    const pitchDeg = createSeededRng(stableHash(lot.key) ^ options.seed ^ 0x4b13c59d).int(...profile.pitchDeg)
+    return { ...lot, frontage, roof: { ...lot.roof, style: 'gable', pitchDeg } }
+  })
 }

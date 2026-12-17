@@ -1,5 +1,5 @@
 import {
-  distancePointToSegmentMm, FILL_MODEL_SEEDS, isSimplePolygonMm, pointInPolygonMm, WorldStore,
+  computeClearanceWarnings, distancePointToSegmentMm, FILL_MODEL_SEEDS, filterWorldForAudience, isSimplePolygonMm, pointInPolygonMm, WorldStore,
   type PathV2, type PointMm, type PropV2, type TerrainAreaV2,
 } from '@sceneweave/core'
 import type { ScenePlan } from './index.js'
@@ -82,6 +82,57 @@ function bridgeGreenScenery(floorId: string, court: PointMm[], paths: PathV2[]):
   return props
 }
 
+function addRiversideScenery(district: WorldStore, floorId: string, width: number, height: number,
+  waterY: number, court?: PointMm[]): void {
+  const snapshot = district.getSnapshot()
+  const river = snapshot.terrainAreas.find(area => area.id === 'riverside')!
+  const selected: Omit<PropV2, 'id'>[] = []
+  const types = [
+    { category: 'stone-well', name: '河畔石井', sizeMm: { width: 1350, depth: 1350, height: 2150 }, target: 0.34 },
+    { category: 'notice-board', name: '河畔告示栏', sizeMm: { width: 1350, depth: 360, height: 2050 }, target: 0.74 },
+    { category: 'handcart', name: '河畔手推车', sizeMm: { width: 1750, depth: 1050, height: 980 }, target: 0.20 },
+  ] as const
+  for (const [index, { category, name, sizeMm, target }] of types.entries()) {
+    const radius = sceneryRadius({ sizeMm })
+    const candidates: PointMm[] = []
+    if (court && index === 0) {
+      const xs = court.map(point => point.x), ys = court.map(point => point.y)
+      for (let x = Math.min(...xs) + 500; x < Math.max(...xs); x += 350) {
+        for (let y = Math.min(...ys) + 500; y < Math.max(...ys); y += 350) candidates.push({ x, y })
+      }
+      const center = { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 }
+      candidates.sort((a, b) => Math.hypot(a.x - center.x, a.y - center.y) - Math.hypot(b.x - center.x, b.y - center.y))
+    } else {
+      for (const bankY of [waterY - 5200, waterY + 5200]) for (let dx = -5400; dx <= 5400; dx += 900) {
+        for (let dy = -1800; dy <= 1800; dy += 600) candidates.push({ x: Math.round(width * target + dx), y: bankY + dy })
+      }
+      candidates.sort((a, b) => Math.abs(a.x - width * target) + Math.abs(a.y - (waterY - 5200))
+        - Math.abs(b.x - width * target) - Math.abs(b.y - (waterY - 5200)))
+    }
+    for (const positionMm of candidates) {
+      if (positionMm.x < radius + 400 || positionMm.x > width - radius - 400
+        || positionMm.y < radius + 400 || positionMm.y > height - radius - 400) continue
+      if (court && index === 0 && (!pointInPolygonMm(positionMm, court) || distanceToGreenEdge(positionMm, court) <= radius + 140)) continue
+      if (pointInPolygonMm(positionMm, river.polygonMm) || distanceToGreenEdge(positionMm, river.polygonMm) <= radius + 350) continue
+      if (snapshot.paths.some(path => nearestOnStreet(positionMm, path).distMm <= radius + path.widthMm / 2 + 350)) continue
+      if ([...snapshot.props, ...selected].some(other => Math.hypot(other.positionMm.x - positionMm.x, other.positionMm.y - positionMm.y)
+        <= radius + sceneryRadius(other) + 200)) continue
+      if (snapshot.rooms.some(room => pointInPolygonMm(positionMm, room.polygonMm))) continue
+      if (snapshot.walls.some(wall => distancePointToSegmentMm(positionMm, wall.startMm, wall.endMm).distMm <= radius + 1100)) continue
+      const prop: Omit<PropV2, 'id'> = { floorId, category, name, nameOrigin: 'generated', positionMm, sizeMm,
+        elevationMm: 0, rotationDeg: index * 27, visibility: 'public', layer: 'object', modelSeed: 19 }
+      const trial = { ...snapshot, props: [...snapshot.props, ...selected.map((item, i) => ({ ...item, id: `candidate-${i}` })),
+        { ...prop, id: `candidate-${selected.length}` }] }
+      if (computeClearanceWarnings(filterWorldForAudience(trial, 'gm', floorId)).length) continue
+      selected.push(prop)
+      break
+    }
+  }
+  if (selected.length && district.addPropsBatch(selected, { requireAll: true }).length !== selected.length) {
+    throw new Error('河畔街景无法落地。')
+  }
+}
+
 function generateTerracedDistrict(scene: ScenePlan) {
   const { rng, doc, floorId } = scene
   const size = {
@@ -111,7 +162,7 @@ function generateTerracedDistrict(scene: ScenePlan) {
   const head = { x: mid, y: waterY - bank - 950 }, tail = { x: mid, y: waterY + bank + 950 }
   doc.paths.push(
     { ...road, id: 'bridge-lane', centerlineMm: [{ x: mid - 550, y: 1200 }, { x: mid, y: lastStreet - 2900 }, head] },
-    { ...road, id: 'river-bridge', kind: 'bridge', material: 'bridge-timber', centerlineMm: [head, tail], elevationMm: 200, widthMm: 2900 },
+    { ...road, id: 'river-bridge', kind: 'bridge', material: 'bridge-timber', centerlineMm: [head, tail], elevationMm: 200, widthMm: 2900, railing: true },
     { ...road, id: 'southern-road', centerlineMm: [tail, { x: mid + 300, y: height - 700 }] },
   )
   const marketX = Math.round(width * 0.285)
@@ -158,8 +209,9 @@ function generateTerracedDistrict(scene: ScenePlan) {
     polygonMm: court,
   })
   for (const [i, point] of [head, tail].entries()) {
-    const lamp = scene.prop('lantern', mid + (i ? 1850 : -1850), point.y, undefined, '桥头路灯')
-    scene.illuminate(lamp)
+    const lamp = scene.prop('street-lamp', mid + (i ? 1850 : -1850), point.y, undefined, '桥头街灯')
+    lamp.nameOrigin = 'generated'
+    lamp.glow = { color: '#ffba73', radiusMm: 3600, intensity: 1.0, flicker: 0.07 }
   }
   const store = new WorldStore(doc)
   const approaches: PathV2[] = [], sidewalks: TerrainAreaV2[] = []
@@ -198,6 +250,7 @@ function generateTerracedDistrict(scene: ScenePlan) {
       && distanceToGreenEdge(tree.positionMm, court) > sceneryRadius(tree) + 300), ...bridgeGreenScenery(floorId, court, snapshot.paths)]
     : trees
   if (district.addPropsBatch(greenery, { requireAll: true }).length !== greenery.length) throw new Error('街区景物无法落地。')
+  addRiversideScenery(district, floorId, width, height, waterY, court)
   const result = district.getSnapshot()
   scene.doc = {
     ...result,

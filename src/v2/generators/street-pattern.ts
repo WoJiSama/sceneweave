@@ -163,7 +163,7 @@ function frontDoor(polygon: PointMm[], y: number) {
 
 function placeHome(
   doc: WorldDocumentV2, area: TerrainAreaV2, house: StreetPatternHouseV2, frame: RoadFrame, slot: string,
-  seed: number, reserved: ReadonlySet<Id>, allocate: Allocate,
+  seed: number, reserved: ReadonlySet<Id>, allocate: Allocate, packId: string,
 ) {
   const polygonMm = house.polygonMm.map(p => world(frame, p))
   const rng = createSeededRng(stableHash(slot) ^ seed)
@@ -182,8 +182,10 @@ function placeHome(
   const { wallHeightMm, wallStyle, wallThicknessMm, name, purpose, floorMaterial, floorTextureAssetId } = house
   const openings = house.openings.length ? house.openings : frontDoor(house.polygonMm, house.positionMm.y)
   const { floorId, elevationMm, layerId, visibility } = area
+  const entityPackId = house.packId ?? (packId === doc.packId ? undefined : packId)
   const placed = insertBuildingStamp(doc, { room: { name, purpose, polygonMm, floorId, layerId, visibility, elevationMm,
-    wallHeightMm, wallStyle, wallThicknessMm, floorMaterial, floorTextureAssetId }, roof, facade, frontage, openings }, reserved, new Set())
+    wallHeightMm, wallStyle, wallThicknessMm, floorMaterial, floorTextureAssetId,
+    ...(entityPackId ? { packId: entityPackId } : {}) }, roof, facade, frontage, openings }, reserved, new Set())
   if (!placed) return
   const { roomId } = placed
   for (const wall of placed.doc.walls) if (wall.roomIds.includes(roomId)) {
@@ -204,7 +206,7 @@ function placeHome(
 
 export function growPattern(
   doc: WorldDocumentV2, district: DistrictV2, road: PathV2, area: TerrainAreaV2, fits: Accept, origin: number,
-  reserved: ReadonlySet<Id>, allocate: Allocate,
+  reserved: ReadonlySet<Id>, allocate: Allocate, buildingsPackId: string, propsPackId: string, surfacesPackId: string,
 ) {
   const pattern = district.pattern!
   const deck = measurePathDeckMm(road)
@@ -250,7 +252,7 @@ export function growPattern(
     if (!used.has(slot)) {
       const clearance = Math.max(120, house.roof.overhangMm + 80)
       if (!fits(shape, clearance) || obstacles.blocks(shape, clearance)) continue
-      const placed = placeHome(doc, area, house, frame, slot, district.seed, reserved, allocate)
+      const placed = placeHome(doc, area, house, frame, slot, district.seed, reserved, allocate, buildingsPackId)
       if (!placed) continue
       doc = placed.doc
       obstacles.add(shape, clearance)
@@ -276,7 +278,8 @@ export function growPattern(
     if (!fits(shape) || yardBlockers.blocks(shape, 60)) continue
     const id = allocate('terrain')
     doc = { ...doc, terrainAreas: [...doc.terrainAreas, { id, kind: 'ground', polygonMm, floorId, layerId,
-      elevationMm, priority: area.priority + 1, material: 'ground-gravel', visibility }] }
+      elevationMm, priority: area.priority + 1, material: 'ground-gravel', visibility,
+      ...(surfacesPackId === doc.packId ? {} : { packId: surfacesPackId }) }] }
     register(slot, 'yard', id)
     yardBlockers.add(shape)
   }
@@ -284,7 +287,8 @@ export function growPattern(
   const blockers = collectFillBlockers(doc, floorId, 4000)
   if (!blockers) throw new Error('地区内容过多。')
   const add = (slot: string, frame: RoadFrame, item: StreetPatternPropV2) => {
-    const prop = { ...item, positionMm: roundPoint(frame.origin), rotationDeg: item.rotationDeg + angle(frame),
+    const prop = { ...item, ...(item.packId === undefined && propsPackId !== doc.packId ? { packId: propsPackId } : {}),
+      positionMm: roundPoint(frame.origin), rotationDeg: item.rotationDeg + angle(frame),
       elevationMm: elevationMm + item.elevationMm, layerId, floorId, visibility }
     const shape = propShape(prop)
     if (!fits(shape) || blockers.blocks(shape, 100)) return false

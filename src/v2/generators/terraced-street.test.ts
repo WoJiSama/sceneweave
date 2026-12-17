@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createBlankWorld, distancePointToSegmentMm, filterWorldForAudience, parseWorldBlueprint, WorldStore, type PathV2, type PointMm } from '@sceneweave/core'
-import { generateProceduralWorld } from './index.js'
+import { createSeededRng } from './rng.js'
+import { stableHash } from './street-layout.js'
 import { streetFootprint, streetFootprintsOverlap } from './street-obstacles.js'
 import { planStreet, type StreetLot, type StreetOptions } from './street-planner.js'
 
@@ -121,13 +122,20 @@ describe('terraced street frontages', () => {
   it('replays fixed row geometry and allows one house to reroll or stay pinned', () => {
     const { doc, path } = fixture(line)
     const original = planStreet(doc, path.id, options)
+    for (const lot of original) {
+      expect(lot.frontage?.facadeSeed).toBe((stableHash(lot.key) ^ options.seed ^ 0x5f356495) >>> 0)
+    }
+    expect(planStreet(doc, path.id, options)).toEqual(original)
+    expect(planStreet(doc, path.id, { ...options, seed: 100, pinned: original })).toEqual(original)
     const target = original[4]
     const variants = planStreet(doc, path.id, { ...options, variants: { [target.key]: 1 } })
     expect(variants[4]).not.toEqual(target)
     expect(variants[4].room.polygonMm).toEqual(target.room.polygonMm)
+    expect(variants[4].frontage?.facadeSeed).toBe((stableHash(target.key) ^ options.seed ^ 0x9e3779b1 ^ 0x5f356495) >>> 0)
     expect(variants.filter((_, index) => index !== 4)).toEqual(original.filter((_, index) => index !== 4))
-    const next = planStreet(doc, path.id, { ...options, seed: 100, pinned: [target] })
-    expect(next[4]).toEqual(target)
+    const pinned = { ...target, frontage: { ...target.frontage!, facadeSeed: 0xfedcba98 } }
+    const next = planStreet(doc, path.id, { ...options, seed: 100, pinned: [pinned] })
+    expect(next[4]).toEqual(pinned)
     expect(next[0]).not.toEqual(original[0])
     expect(next.map(lot => lot.room.polygonMm)).toEqual(original.map(lot => lot.room.polygonMm))
     expectDistinctNeighbors(original, doc.packId)
@@ -135,7 +143,7 @@ describe('terraced street frontages', () => {
     expectDistinctNeighbors(next, doc.packId)
 
     const older = original.find(lot => lot.frontage?.terrace)!
-    const { terrace: _, ...oldFrontage } = older.frontage!
+    const { terrace: _, facadeSeed: _seed, ...oldFrontage } = older.frontage!
     const savedBeforeTerraces = { ...older, frontage: oldFrontage }
     expect(planStreet(doc, path.id, { ...options, pinned: [savedBeforeTerraces] })).toContainEqual(savedBeforeTerraces)
   })
@@ -146,18 +154,33 @@ describe('terraced street frontages', () => {
     const terraces = new Set<string>()
     let towerCount = 0
     let tallTowers = 0
+    let total = 0, flatCount = 0, warmCount = 0, rareCount = 0
     for (let seed = 0; seed < 200; seed++) {
       const lots = planStreet(doc, path.id, { ...options, seed })
+      expect(planStreet(doc, path.id, { ...options, seed })).toEqual(lots)
       expectDistinctNeighbors(lots, doc.packId)
       const heights = new Set(lots.map(lot => lot.frontage?.storeys))
       expect([...heights]).toEqual(expect.arrayContaining([1, 2, 3]))
       const fraction = lots.filter(lot => lot.roof.style === 'flat').length / lots.length
-      expect(fraction).toBeGreaterThanOrEqual(0.24)
-      expect(fraction).toBeLessThanOrEqual(0.34)
+      expect(fraction).toBeLessThanOrEqual(0.10)
+      const flats = lots.filter(lot => lot.roof.style === 'flat')
+      expect(flats.length).toBeLessThanOrEqual(Math.floor(lots.length * 0.10))
+      expect(flats.every(lot => lot.frontage!.storeys <= 2)).toBe(true)
+      for (const neighbors of sides(lots).values()) {
+        if (neighbors.length === 2) expect(neighbors.every(({ lot }) => lot.roof.style === 'flat')).toBe(false)
+      }
+      total += lots.length
+      flatCount += flats.length
+      warmCount += lots.filter(lot => ['clay', 'ochre'].includes(lot.frontage!.roofTone)).length
+      rareCount += lots.filter(lot => ['teal', 'plum'].includes(lot.frontage!.roofTone)).length
       for (const { roof, frontage } of lots) {
         if (roof.style === 'flat') expect(frontage?.terrace).toBeDefined()
         else expect(frontage?.terrace).toBeUndefined()
         if (frontage?.terrace) terraces.add(frontage.terrace)
+        if (roof.style === 'gable') {
+          expect(roof.pitchDeg).toBeGreaterThanOrEqual(29)
+          expect(roof.pitchDeg).toBeLessThanOrEqual(43)
+        }
       }
       for (const lot of lots.filter(lot => lot.roof.style === 'hip')) {
         towerCount++
@@ -175,11 +198,34 @@ describe('terraced street frontages', () => {
     expect(tallTowers).toBeLessThan(towerCount / 3)
     expect(appearances.size).toBe(200)
     expect(terraces).toEqual(new Set(['open', 'garden', 'stairs', 'planters']))
+    expect(flatCount).toBeGreaterThan(0)
+    expect(warmCount / total).toBeGreaterThan(0.56)
+    expect(warmCount / total).toBeLessThan(0.64)
+    expect(rareCount / total).toBeLessThan(0.03)
+  })
+
+  it.each([12_000, 15_000, 27_000, 77_000])('keeps the flat quota through rerolls on a %i mm road', width => {
+    const { doc, path } = fixture([line[0], { x: width, y: 0 }])
+    for (let seed = 0; seed < 20; seed++) {
+      const base = planStreet(doc, path.id, { ...options, seed })
+      expect(base.filter(lot => lot.roof.style === 'flat').length).toBeLessThanOrEqual(Math.floor(base.length * 0.10))
+      for (const target of base) {
+        const rerolled = planStreet(doc, path.id, { ...options, seed, variants: { [target.key]: 3 } })
+        expect(rerolled.map(lot => lot.roof.style === 'flat')).toEqual(base.map(lot => lot.roof.style === 'flat'))
+        expect(rerolled.filter(lot => lot.key !== target.key)).toEqual(base.filter(lot => lot.key !== target.key))
+      }
+    }
   })
 
   it.each(['modern-urban', 'cyberpunk-industrial', 'cthulhu-investigation', 'ocean-archipelago'])(
     'keeps adjacent %s names and facades distinct with repeated rerolls', packId => {
       const { doc, path } = fixture(line, packId)
+      const colors = {
+        'cthulhu-investigation': ['slate', 'slate', 'sage', 'ochre', 'plum'],
+        'modern-urban': ['slate', 'slate', 'sage', 'ochre'],
+        'cyberpunk-industrial': ['slate', 'teal', 'slate', 'teal', 'ochre', 'plum'],
+        'ocean-archipelago': ['teal', 'teal', 'clay', 'ochre', 'sage', 'slate'],
+      }[packId]!
       for (let seed = 0; seed < 16; seed++) {
         const base = planStreet(doc, path.id, { ...options, seed })
         const variants = Object.fromEntries(base.map(({ key }, i) => [key, (seed + i) % 6]))
@@ -187,19 +233,37 @@ describe('terraced street frontages', () => {
         expectDistinctNeighbors(base, packId)
         expectDistinctNeighbors(lots, packId)
         expect(lots.every(lot => lot.frontage?.terrace === undefined)).toBe(true)
+        for (const lot of base) {
+          const [, side, , ordinal] = lot.key.split(':')
+          const index = (((stableHash(`${path.id}:${side}`) ^ seed) >>> 0) + Number(ordinal)) % 7
+          const flat = packId === 'modern-urban' || packId === 'cyberpunk-industrial' || index === 1 || index === 4
+          expect(lot.roof.style).toBe(flat ? 'flat' : 'gable')
+          expect(lot.frontage?.facadeSeed).toBe((stableHash(lot.key) ^ seed ^ 0x5f356495) >>> 0)
+          expect(lot.frontage?.roofTone).toBe(createSeededRng(stableHash(lot.key) ^ seed).pick(colors))
+        }
       }
     },
   )
 
-  it('gives the adjoining east quay terraces a garden and stairs in the large riverside preset', () => {
-    const doc = generateProceduralWorld({ archetype: 'street', size: 'large', seed: 718 })
-    const quay = doc.paths.find(path => path.id === 'quay-front-east')!
-    const [a, b] = quay.centerlineMm
-    const adjoining = doc.walls.find(wall => wall.roomIds.length === 2
-      && [wall.startMm, wall.endMm].some(point => distancePointToSegmentMm(point, a, b).distMm < quay.widthMm / 2 + 2000)
-      && wall.roomIds.every(id => doc.rooms.find(room => room.id === id)?.frontage?.roof.style === 'flat'))
-    expect(adjoining).toBeDefined()
-    expect(adjoining?.roomIds.map(id => doc.rooms.find(room => room.id === id)?.frontage?.terrace).sort()).toEqual(['garden', 'stairs'])
+  it('preserves adjoining pinned garden and stair terraces while limiting newly generated quay flats', () => {
+    const { doc, path } = fixture(line)
+    const quayOptions = { ...options, quayside: true }
+    const original = planStreet(doc, path.id, quayOptions)
+    const adjoining = [...sides(original).values()].find(neighbors => neighbors.length === 2)!
+    const pinned: StreetLot[] = adjoining.map(({ lot }, i) => ({ ...lot,
+      roof: { ...lot.roof, style: 'flat', pitchDeg: 0 },
+      frontage: { ...lot.frontage!, terrace: i === 0 ? 'garden' : 'stairs' },
+    }))
+    const lots = planStreet(doc, path.id, { ...quayOptions, seed: 718, pinned })
+    expect(lots).toEqual(expect.arrayContaining(pinned))
+    const generated = lots.filter(lot => !pinned.some(pin => pin.key === lot.key))
+    expect(generated.filter(lot => lot.roof.style === 'flat').length).toBeLessThanOrEqual(Math.floor(generated.length * 0.10))
+    const store = new WorldStore(doc)
+    expect(store.addBuildingsBatch(lots)).toHaveLength(lots.length)
+    const result = parseWorldBlueprint(store.getSnapshot())
+    expect(result.rooms.filter(room => room.frontage?.terrace === 'garden' || room.frontage?.terrace === 'stairs')
+      .map(room => room.frontage?.terrace)).toEqual(expect.arrayContaining(['garden', 'stairs']))
+    expect(result.rooms.map(room => room.frontage?.facadeSeed)).toEqual(lots.map(lot => lot.frontage?.facadeSeed))
   })
 
   it('offers modern rows on request with the pack palette and retains detached placement by default', () => {

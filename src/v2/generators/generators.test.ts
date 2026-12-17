@@ -259,8 +259,8 @@ function verifyStreet(doc: WorldDocumentV2, size: GeneratorSize) {
     expect(frontages.map(frontage => frontage.storeys)).toEqual(expect.arrayContaining([1, 2, 3]))
     expect(new Set(frontages.map(frontage => frontage.roofTone)).size).toBeGreaterThanOrEqual(4)
     const flat = frontages.filter(frontage => frontage.roof.style === 'flat').length / frontages.length
-    expect(flat).toBeGreaterThanOrEqual(0.20)
-    expect(flat).toBeLessThanOrEqual(0.38)
+    expect(flat).toBeLessThanOrEqual(0.10)
+    expect(frontages.every(frontage => Number.isSafeInteger(frontage.facadeSeed))).toBe(true)
     expect(frontages.some(frontage => frontage.roof.style === 'hip' && frontage.roof.pitchDeg >= 58)).toBe(true)
     const paving = doc.terrainAreas.find(area => area.id === 'district-paving')!
     const occupancy = doc.rooms.reduce((area, room) => area + polygonAreaMm2(room.polygonMm), 0) / polygonAreaMm2(paving.polygonMm)
@@ -303,6 +303,7 @@ function verifyStreet(doc: WorldDocumentV2, size: GeneratorSize) {
   expect(reachedDoors.size).toBe(doc.rooms.length)
   const bridge = doc.paths.find(p => p.kind === 'bridge')!
   if (terraced) {
+    expect(bridge).toMatchObject({ id: 'river-bridge', railing: true })
     const walkable = new Map([...roadNetwork, bridge].map(path => {
       const { corners } = measurePathDeckMm(path)!
       return [path.id, corners.slice(1).map((next, i) => streetFootprint([corners[i].left, next.left, next.right, corners[i].right]))] as const
@@ -323,7 +324,7 @@ function verifyStreet(doc: WorldDocumentV2, size: GeneratorSize) {
   expect(doc.floors[0].nature).toBeUndefined()
   expect(doc.floors[0].heightfield).toBeUndefined()
   expect(doc.environment.stageMode).toBeUndefined()
-  const trees = doc.props.filter(p => p.modelSeed !== undefined).length
+  const trees = doc.props.filter(p => p.category.endsWith('-tree')).length
   expect(trees).toBeGreaterThan(terraced ? 0 : 5)
   if (terraced) expect(trees).toBeLessThanOrEqual(size === 'large' ? 16 : 13)
   expect(computeClearanceWarnings(filterWorldForAudience(doc, 'gm'))).toEqual([])
@@ -350,7 +351,8 @@ it.each([0, 42, 716, 718])('plants a small grove and seat clear of entrances at 
   const doc = generateProceduralWorld({ archetype: 'street', packId: 'fantasy-medieval', size: 'large', seed })
   const court = doc.terrainAreas.find(area => area.id === 'bridge-green')!.polygonMm
   const props = doc.props.filter(prop => pointInPolygonMm(prop.positionMm, court))
-  expect(props.map(prop => prop.category).sort()).toEqual(['broadleaf-tree', 'broadleaf-tree', 'pine-tree', 'stone-bench'])
+  expect(props.map(prop => prop.category)).toEqual(expect.arrayContaining(['broadleaf-tree', 'broadleaf-tree', 'pine-tree', 'stone-bench']))
+  expect(props.filter(prop => prop.category === 'broadleaf-tree')).toHaveLength(2)
   expect(new Set(props.filter(prop => prop.layer === 'canopy').map(prop => prop.sizeMm.height)).size).toBe(3)
   for (const prop of props) {
     const radius = Math.hypot(prop.sizeMm.width, prop.sizeMm.depth) / 2
@@ -360,7 +362,35 @@ it.each([0, 42, 716, 718])('plants a small grove and seat clear of entrances at 
     for (const path of doc.paths) for (const [i, end] of path.centerlineMm.slice(1).entries()) {
       expect(distancePointToSegmentMm(prop.positionMm, path.centerlineMm[i], end).distMm).toBeGreaterThan(radius + path.widthMm / 2 + 300)
     }
+    for (const other of props.filter(other => other !== prop)) {
+      expect(Math.hypot(prop.positionMm.x - other.positionMm.x, prop.positionMm.y - other.positionMm.y))
+        .toBeGreaterThan(radius + Math.hypot(other.sizeMm.width, other.sizeMm.depth) / 2)
+    }
   }
+})
+
+it.each(sizes)('places generated riverside furniture with clear roads, water, buildings and other props on a %s map', size => {
+  const doc = generateProceduralWorld({ archetype: 'street', packId: 'fantasy-medieval', size, seed: 716 })
+  const river = doc.terrainAreas.find(area => area.id === 'riverside')!.polygonMm
+  const furniture = doc.props.filter(prop => ['stone-well', 'notice-board', 'handcart', 'hay-bale'].includes(prop.category))
+  expect(furniture.length).toBeGreaterThan(0)
+  for (const prop of furniture) {
+    expect(prop.nameOrigin).toBe('generated')
+    const radius = Math.hypot(prop.sizeMm.width, prop.sizeMm.depth) / 2
+    expect(pointInPolygonMm(prop.positionMm, river)).toBe(false)
+    for (const [i, start] of river.entries()) {
+      expect(distancePointToSegmentMm(prop.positionMm, start, river[(i + 1) % river.length]).distMm).toBeGreaterThan(radius)
+    }
+    for (const path of doc.paths) for (const [i, end] of path.centerlineMm.slice(1).entries()) {
+      expect(distancePointToSegmentMm(prop.positionMm, path.centerlineMm[i], end).distMm).toBeGreaterThan(radius + path.widthMm / 2 + 300)
+    }
+    for (const wall of doc.walls) expect(distancePointToSegmentMm(prop.positionMm, wall.startMm, wall.endMm).distMm).toBeGreaterThan(radius + 1000)
+    for (const other of doc.props.filter(other => other !== prop)) {
+      const otherRadius = Math.hypot(other.sizeMm.width, other.sizeMm.depth) * (other.scale ?? 1) / 2
+      expect(Math.hypot(prop.positionMm.x - other.positionMm.x, prop.positionMm.y - other.positionMm.y)).toBeGreaterThan(radius + otherRadius)
+    }
+  }
+  expect(computeClearanceWarnings(filterWorldForAudience(doc, 'gm'))).toEqual([])
 })
 
 for (const packId of packs) {
@@ -374,8 +404,18 @@ for (const packId of packs) {
         expect(generateProceduralWorld(options)).toEqual(doc)
         expect(doc.name).toBe(preset.defaultName)
         expect(doc.packId).toBe(packId)
-        for (const key of ['rooms', 'walls', 'props', 'lights'] as const) {
+        for (const key of ['rooms', 'walls', 'props'] as const) {
           expect(doc[key], key).not.toHaveLength(0)
+        }
+        expect(doc.lights.length + doc.props.filter(prop => prop.glow).length).toBeGreaterThan(0)
+        if (packId === 'fantasy-medieval' && archetype === 'street') {
+          const lamps = doc.props.filter(prop => prop.category === 'street-lamp')
+          expect(lamps).toHaveLength(2)
+          for (const lamp of lamps) {
+            expect(lamp).toMatchObject({ name: '桥头街灯', nameOrigin: 'generated', sizeMm: { height: 2750 },
+              glow: { color: '#ffba73', radiusMm: 3600, intensity: 1, flicker: 0.07 } })
+            expect(doc.lights.some(light => light.positionMm.x === lamp.positionMm.x && light.positionMm.y === lamp.positionMm.y)).toBe(false)
+          }
         }
         if (packId === 'cyberpunk-industrial') expect(doc.environment).toMatchObject({ timeOfDay: 'night', weather: 'rain' })
         if (archetype === 'street') {

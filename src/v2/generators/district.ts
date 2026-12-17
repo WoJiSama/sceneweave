@@ -1,6 +1,6 @@
 import {
   createWorldIdAllocator, expandedBoundsMm, FILL_MODEL_SEEDS, insertBuildingStamp, isLayerLocked, isSimplePolygonMm,
-  measurePathDeckMm, pointInPolygonMm, removeRoomFromTopology, sameJsonValue, worldEntityIds,
+  measurePathDeckMm, pointInPolygonMm, removeRoomFromTopology, resolveDistrictGenerationPack, sameJsonValue, worldEntityIds,
   type BoundsMm, type DistrictEdit, type DistrictMemberV2, type DistrictV2, type Id, type PathV2, type PointMm,
   type PropV2, type TerrainAreaV2, type WorldDocumentV2,
 } from '@sceneweave/core'
@@ -52,12 +52,13 @@ function extendStreet(road: PathV2, old: BoundsMm, bounds: BoundsMm, area: Terra
   return { ...road, centerlineMm: [end(points[0], points[1]), ...points.slice(1, -1), end(points.at(-1)!, points.at(-2)!)] }
 }
 
-function makeRoad(area: TerrainAreaV2, id: Id, bounds: BoundsMm): PathV2 {
+function makeRoad(area: TerrainAreaV2, id: Id, bounds: BoundsMm, packId?: string): PathV2 {
   const { x, y, width, height } = bounds
   const center = roundPoint({ x: x + width / 2, y: y + height / 2 })
   const centerlineMm = width >= height ? [{ x, y: center.y }, { x: x + width, y: center.y }]
     : [{ x: center.x, y }, { x: center.x, y: y + height }]
   return { id, centerlineMm, floorId: area.floorId, layerId: area.layerId, kind: 'road', widthMm: 2600,
+    ...(packId ? { packId } : {}),
     material: 'path-cobble', elevationMm: area.elevationMm, visibility: area.visibility }
 }
 
@@ -83,6 +84,7 @@ function unchangedFrontage(previous: PathV2 | undefined, road: PathV2 | undefine
 
 function growStreet(
   doc: WorldDocumentV2, district: DistrictV2, road: PathV2, area: TerrainAreaV2, fits: ReturnType<typeof boundary>, reserved: ReadonlySet<Id>,
+  packId: string,
 ) {
   const deck = measurePathDeckMm(road)
   if (!deck) throw new Error('请选择有足够长度的道路。')
@@ -90,7 +92,8 @@ function growStreet(
   const minStation = Math.floor(-originMm / TARGET_SPACING_MM)
   const maxStation = Math.floor((deck.lengthMm - originMm) / TARGET_SPACING_MM)
   if (maxStation - minStation >= 256) throw new Error('这条街超过 256 个地块，请分段规划。')
-  const lots = planStreet(doc, road.id, {
+  const planningDoc = packId === doc.packId ? doc : { ...doc, packId }
+  const lots = planStreet(planningDoc, road.id, {
     layout: 'detached', seed: district.seed, side: district.side, setbackMm: 900,
     district: { originMm, minStation, maxStation },
   })
@@ -98,7 +101,8 @@ function growStreet(
   for (const lot of lots) {
     const slot = 'home' + lot.key.slice(road.id.length)
     if (used.has(slot) || !fits(streetFootprint(lot.room.polygonMm), lot.roof.overhangMm + 150)) continue
-    const room = { ...lot.room, layerId: area.layerId, visibility: area.visibility, elevationMm: area.elevationMm, purpose: 'district-exterior' }
+    const room = { ...lot.room, layerId: area.layerId, visibility: area.visibility, elevationMm: area.elevationMm, purpose: 'district-exterior',
+      ...(packId === doc.packId ? {} : { packId }) }
     const placed = insertBuildingStamp(doc, { ...lot, room }, reserved, new Set())
     if (!placed) continue
     doc = placed.doc
@@ -117,7 +121,7 @@ const plants = {
 
 function growPlants(
   doc: WorldDocumentV2, district: DistrictV2, area: TerrainAreaV2, bounds: BoundsMm, fits: ReturnType<typeof boundary>,
-  previous: Map<string, PropV2>, allocate: (kind: string) => string,
+  previous: Map<string, PropV2>, allocate: (kind: string) => string, packId: string,
 ) {
   const { anchorMm: origin, seed, density, kind } = district
   if (!density) return doc
@@ -152,6 +156,7 @@ function growPlants(
         name, category, sizeMm: { width, depth, height }, positionMm, scale, rotationDeg, modelSeed: rng.pick(FILL_MODEL_SEEDS),
         floorId: area.floorId, layerId: area.layerId, visibility: area.visibility,
         elevationMm: storey.heightfield ? storey.elevationMm : area.elevationMm,
+        ...(packId === doc.packId ? {} : { packId }),
         ...(canopy ? { layer: 'canopy', volumeKind: 'tree' } : { layer: 'ground', isDecoration: true }),
       }
       candidates.push({ slot, shape, data, rank: rng.next() })
@@ -195,7 +200,11 @@ export function planDistrict(
   const district: DistrictV2 = {
     floorId, areaId: area.id, anchorMm: prior?.anchorMm ?? { x: bounds.x, y: bounds.y },
     seed: edit.seed, density: edit.density, kind: edit.kind, side: edit.side, members: [],
+    ...(prior?.generationPacks ? { generationPacks: prior.generationPacks } : {}),
   }
+  const buildingsPackId = resolveDistrictGenerationPack(district, 'buildings', doc.packId)
+  const propsPackId = resolveDistrictGenerationPack(district, 'props', doc.packId)
+  const surfacesPackId = resolveDistrictGenerationPack(district, 'surfaces', doc.packId)
   let road: PathV2 | undefined
   if (edit.kind === 'village') {
     if (edit.pattern) {
@@ -207,7 +216,7 @@ export function planDistrict(
     if (edit.roadId && (!path || path.kind !== 'road' || path.floorId !== floorId || isLayerLocked(doc, path.layerId)
       || (area.visibility === 'public' && path.visibility === 'gm'))) throw new Error('请选择同层可用的道路。')
     road = path ? edit.extendRoad ? extendStreet(path, districtBounds(source.polygonMm), bounds, area, doc) : path
-      : makeRoad(area, allocate('path'), bounds)
+      : makeRoad(area, allocate('path'), bounds, surfacesPackId === doc.packId ? undefined : surfacesPackId)
     if (!path && district.pattern) {
       road.widthMm = district.pattern.roadWidthMm
       road.material = district.pattern.roadMaterial
@@ -264,10 +273,11 @@ export function planDistrict(
   if (road) {
     const occupied = new Set([...reserved, ...worldEntityIds(before)])
     doc = district.pattern
-      ? growPattern(doc, district, road, area, fits, stationOrigin(road, district.roadAnchorMm), occupied, allocate)
-      : growStreet(doc, district, road, area, fits, occupied)
+      ? growPattern(doc, district, road, area, fits, stationOrigin(road, district.roadAnchorMm), occupied, allocate,
+        buildingsPackId, propsPackId, surfacesPackId)
+      : growStreet(doc, district, road, area, fits, occupied, buildingsPackId)
   }
-  doc = growPlants(doc, district, area, bounds, fits, previous, allocate)
+  doc = growPlants(doc, district, area, bounds, fits, previous, allocate, propsPackId)
   // Keep the draw order of pre-existing props, including hand-placed additions and edited trees.
   const priorOrder = new Map(before.props.map((p, i) => [p.id, i]))
   doc.props = doc.props.toSorted((a, b) => (priorOrder.get(a.id) ?? priorOrder.size) - (priorOrder.get(b.id) ?? priorOrder.size))

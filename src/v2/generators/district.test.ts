@@ -211,4 +211,32 @@ describe('persistent districts', () => {
     expect(store.getSnapshot().districts).toEqual(locked.districts)
     expect(store.moveTerrainArea(area.id, { x: 1000, y: 50 })).toBe(false)
   })
+
+  it('keeps a frozen village theme on expansion without pinning members after a retained pack switch', () => {
+    const store = new WorldStore(blank(), { districtPlanner: planDistrict })
+    const initial = store.getSnapshot()
+    expect(store.updateDistrict(edit(initial))).toBe(true)
+    const before = store.getSnapshot()
+    expect(before.packId).toBe('fantasy-medieval')
+    expect(before.rooms.length).toBeGreaterThan(0)
+    expect(before.districts![0].members.some(m => m.pinned)).toBe(false)
+
+    expect(store.switchPack('modern-urban', { syncBuildings: false, syncProps: false, syncSurfaces: false })).toBe(true)
+    const switched = store.getSnapshot()
+    expect(switched.packId).toBe('modern-urban')
+    expect(switched.districts![0].members.some(m => m.pinned)).toBe(false)
+    expect(switched.districts![0].generationPacks).toEqual({
+      buildings: 'fantasy-medieval', props: 'fantasy-medieval', surfaces: 'fantasy-medieval',
+    })
+
+    const existingRooms = new Set(switched.rooms.map(r => r.id))
+    const expanded = grow(store, 72000)
+    const addedRooms = expanded.rooms.filter(r => !existingRooms.has(r.id))
+    expect(addedRooms.length).toBeGreaterThan(0)
+    expect(addedRooms.every(r => r.packId === 'fantasy-medieval')).toBe(true)
+    expect(addedRooms.every(r => expanded.buildings.find(b => b.id === r.buildingId)?.packId === 'fantasy-medieval')).toBe(true)
+    expect(addedRooms.every(r => expanded.walls.filter(w => w.roomIds.includes(r.id) && w.roomIds.length === 1)
+      .every(w => w.packId === 'fantasy-medieval'))).toBe(true)
+    expect(parseWorldBlueprint(expanded)).toEqual(expanded)
+  })
 })

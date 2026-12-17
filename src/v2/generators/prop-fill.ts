@@ -13,7 +13,7 @@ export type FillSource = { kind: 'ground' | 'room' | 'road'; id: string }
 
 export type FillItem = Pick<PropV2, 'category' | 'sizeMm' | 'name' | 'layer'> & Partial<Pick<PropV2,
   'volumeKind' | 'modelSeed' | 'textureAssetId' | 'sideTextureAssetId' | 'modelAssetId' | 'isDecoration' | 'tint' |
-  'glow' | 'sightlineSegmentsMm' | 'scale' | 'rotationDeg' | 'fluidContact'
+  'glow' | 'sightlineSegmentsMm' | 'scale' | 'rotationDeg' | 'fluidContact' | 'packId' | 'nameOrigin'
 >> & { weight?: number }
 
 export interface FillOptions {
@@ -53,17 +53,17 @@ function prepareItems(items: readonly FillItem[], maximumScale: number): Prepare
   for (const item of items) {
     const {
       category, sizeMm, name, layer, volumeKind, modelSeed, textureAssetId, sideTextureAssetId, modelAssetId,
-      isDecoration, tint, glow, sightlineSegmentsMm, scale = 1, rotationDeg = 0, fluidContact, weight = 1,
+      isDecoration, tint, glow, sightlineSegmentsMm, scale = 1, rotationDeg = 0, fluidContact, packId, nameOrigin, weight = 1,
     } = item
     if (!Number.isFinite(weight) || weight <= 0 || !Number.isFinite(Math.hypot(sizeMm.width, sizeMm.depth) * scale * maximumScale)) continue
     const parsed = propSchema.safeParse({
       id: 'prototype', floorId: 'floor', visibility: 'public', positionMm: { x: 0, y: 0 }, elevationMm: 0,
       category, sizeMm, name, layer, volumeKind, modelSeed, textureAssetId, sideTextureAssetId, modelAssetId,
-      isDecoration, tint, glow, sightlineSegmentsMm, scale, rotationDeg, fluidContact,
+      isDecoration, tint, glow, sightlineSegmentsMm, scale, rotationDeg, fluidContact, packId, nameOrigin,
     })
     if (!parsed.success) continue
     const { id: _id, floorId: _floor, visibility: _visibility, positionMm: _position, elevationMm: _elevation, ...prototype } = parsed.data
-    const style = JSON.stringify([category, modelSeed, modelAssetId, textureAssetId, sideTextureAssetId, tint, volumeKind])
+    const style = JSON.stringify([category, packId, modelSeed, modelAssetId, textureAssetId, sideTextureAssetId, tint, volumeKind])
     prepared.push({ prototype, style, weight })
   }
   return prepared
@@ -106,6 +106,15 @@ function insideShape(
 
 /** Plan editable props against the selected geometry. The requested count is a ceiling. */
 export function planPropFill(doc: WorldDocumentV2, source: FillSource, options: FillOptions): Omit<PropV2, 'id'>[] {
+  const plan = planPropFillSteps(doc, source, options)
+  let step = plan.next()
+  while (!step.done) step = plan.next()
+  return step.value
+}
+
+/** The editor can suspend and abandon a preview without changing the seeded
+ * sequence used by the synchronous planning API. */
+export function* planPropFillSteps(doc: WorldDocumentV2, source: FillSource, options: FillOptions): Generator<void, Omit<PropV2, 'id'>[]> {
   const { seed, count, spacingMm, minScale, maxScale, pattern, rotation, side, setbackMm = 500 } = options
   if (![seed, count, spacingMm, minScale, maxScale, setbackMm].every(Number.isFinite)
     || count < 1 || spacingMm < 0 || minScale <= 0 || maxScale < minScale || setbackMm < 0
@@ -174,6 +183,7 @@ export function planPropFill(doc: WorldDocumentV2, source: FillSource, options: 
   let misses = 0
 
   for (let i = 0; i < budget && result.length < limit && misses < 4096; i++) {
+    if (i % 64 === 0) yield
     const site = nextSite()
     if (!site) break
     misses++

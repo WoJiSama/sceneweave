@@ -16,7 +16,7 @@ export { planStreet, type StreetLot, type StreetOptions } from './street-planner
 export { planDistrict, districtBounds, resizeDistrict } from './district.js'
 export { HOUSE_CATALOG_SIZE, buildCatalogHouse, canPlaceCatalogHouse, type HouseCatalogPlacement } from './house-catalog.js'
 export { MAX_WOODLAND_TREES, planWoodland, type WoodlandOptions } from './woodland-planner.js'
-export { MAX_FILL_PROPS, planPropFill, type FillItem, type FillOptions, type FillSource } from './prop-fill.js'
+export { MAX_FILL_PROPS, planPropFill, planPropFillSteps, type FillItem, type FillOptions, type FillSource } from './prop-fill.js'
 export { supportsWildernessTerrain, wildernessTerrainProfile, withWildernessTerrain } from './wilderness-terrain.js'
 
 export type GeneratorArchetype = 'interior' | 'dungeon' | 'wilderness' | 'street'
@@ -196,6 +196,8 @@ const dimensions = {
   'dead-tree': [1200, 1200, 3200], 'broadleaf-tree': [2100, 2000, 3800], shrub: [950, 800, 850], fern: [650, 550, 500], boulder: [1100, 900, 850],
   tent: [2200, 1900, 1600], campfire: [850, 850, 450], 'fallen-log': [1700, 500, 450], rucksack: [450, 400, 600],
   'bridge-rail': [2200, 180, 950],
+  'street-lamp': [520, 520, 2750], 'stone-well': [1350, 1350, 2150], 'handcart': [1750, 1050, 980],
+  'notice-board': [1350, 360, 2050], 'wooden-fence': [2000, 200, 1050], 'hay-bale': [1100, 820, 740],
 } as const satisfies Partial<Record<PropCategory, Dimensions>>
 export type GeneratedProp = keyof typeof dimensions
 
