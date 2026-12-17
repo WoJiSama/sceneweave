@@ -221,6 +221,25 @@ test('tracks a flat 3D slope on the plan with analysis off and clears it without
   expect(await heightfield(page)).toBeUndefined()
 })
 
+test('a remounted plan cancels an active brush before Escape exits the tool', async ({ page }) => {
+  const plan = await openSculpt(page)
+  await page.keyboard.press('3')
+  await expect(plan).toHaveCount(0)
+  await page.keyboard.press('1')
+  await expect(plan).toHaveAttribute('data-tool', 'terrain-sculpt')
+  const box = (await plan.boundingBox())!
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width / 2 + 32, box.y + box.height / 2, { steps: 4 })
+  await expect(readout(page)).toHaveText(/标高 (?!0\.00 m)\d+\.\d\d m/)
+  await page.keyboard.press('Escape')
+  await page.mouse.up()
+  await expect(plan).toHaveAttribute('data-tool', 'terrain-sculpt')
+  await expect(button(page, '撤销')).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await expect(plan).toHaveAttribute('data-tool', 'select')
+})
+
 test('keeps 3D camera motion separate from drags and shares a single edit with 2D', async ({ page }) => {
   test.slow()
   const errors = renderErrors(page)

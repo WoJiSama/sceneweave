@@ -261,20 +261,65 @@ test('riverside district creates a complete map, persists edits and opens in the
   expect(errors).toEqual([])
 })
 
+async function openWoodland(page: Page, count: number) {
+  const map = createBlankWorld({ theme: 'outdoor', widthMm: 650000, heightMm: 650000 })
+  const forest = planWoodland(map, map.terrainAreas[0].id, { count, seed: 73, species: 'mixed' })
+  const store = new WorldStore(map)
+  expect(store.addPropsBatch(forest, { requireAll: true })).toHaveLength(count)
+  await page.goto('./')
+  await page.locator('input[type=file][accept*=".zip"]').setInputFiles({
+    name: 'woodland.sceneweave2.zip', mimeType: 'application/zip', buffer: Buffer.from(exportProjectArchiveV2(store.getSnapshot())),
+  })
+  await expect(page.locator('.sw-map-counts')).toContainText('物件 ' + count)
+}
+
+test('large saves still detect a conflicting tab when one browser blocks the autosave worker', async ({ page, context }) => {
+  test.slow()
+  await page.addInitScript(() => {
+    window.Worker = class extends Worker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        if (String(url).includes('project-autosave.worker')) {
+          document.documentElement.dataset.workerBlocked = 'true'
+          throw new DOMException('Blocked by browser', 'SecurityError')
+        }
+        super(url, options)
+      }
+    }
+  })
+  const saved = page.getByText('已存此浏览器', { exact: true })
+  const title = (tab: Page) => tab.getByRole('textbox', { name: '工程名称', exact: true })
+  await openWoodland(page, 4096)
+  await expect(saved).toBeVisible()
+  const stale = await context.newPage()
+  await stale.goto('./')
+  await button(stale, '继续编辑').click()
+  await expect(stale.locator('.sw-map-counts')).toContainText('物件 4096')
+  await title(page).fill('林地原稿')
+  await title(page).press('Enter')
+  await expect(page.locator('html')).toHaveAttribute('data-worker-blocked', 'true')
+  await expect(saved).toBeVisible()
+
+  const writer = stale.waitForEvent('worker', worker => worker.url().includes('project-autosave.worker'))
+  await title(stale).fill('另一页林地')
+  await title(stale).press('Enter')
+  await writer
+  const conflict = stale.getByRole('alert').filter({ hasText: '保存冲突' })
+  await expect(conflict).toBeVisible()
+  await conflict.getByRole('button', { name: '另存为副本', exact: true }).click()
+  await expect(title(stale)).toHaveValue('另一页林地 · 副本')
+  await expect(stale.getByText('已存此浏览器', { exact: true })).toBeVisible()
+  await page.reload()
+  for (const name of ['林地原稿', '另一页林地 · 副本']) {
+    await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
+  }
+})
+
 test('a 10,000-tree project opens with a simplified overview and restores full trees on approach', async ({ page }) => {
   test.slow()
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await page.setViewportSize({ width: 1080, height: 720 })
-  const map = createBlankWorld({ theme: 'outdoor', widthMm: 650000, heightMm: 650000 })
-  const forest = planWoodland(map, map.terrainAreas[0].id, { count: 10000, seed: 73, species: 'mixed' })
-  const store = new WorldStore(map)
-  expect(store.addPropsBatch(forest, { requireAll: true })).toHaveLength(10000)
-  await page.goto('./')
-  await page.locator('input[type=file][accept*=".zip"]').setInputFiles({
-    name: 'woodland.sceneweave2.zip', mimeType: 'application/zip', buffer: Buffer.from(exportProjectArchiveV2(store.getSnapshot())),
-  })
-  await expect(page.locator('.sw-map-counts')).toContainText('物件 10000')
+  await openWoodland(page, 10000)
   await button(page, '3D 沙盘').click()
   const metrics = () => page.evaluate(() => window.__sceneweave3dMetrics?.())
   await expect.poll(async () => {
@@ -293,7 +338,18 @@ test('a 10,000-tree project opens with a simplified overview and restores full t
   const near = (await metrics())!
   expect(near.propCount).toBe(far.propCount)
   expect(near.geometries).toBeLessThan(150)
+  const writer = page.waitForEvent('worker', worker => worker.url().includes('project-autosave.worker'))
+  await page.getByLabel('3D 工具').selectOption('terrain-sculpt')
+  const box = (await page.locator('.sw-three-host canvas').boundingBox())!
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+  await expect(button(page, '撤销')).toBeEnabled()
+  await writer
+  await expect(page.locator('.sw-save-status')).toHaveAttribute('data-saved', 'true')
   await button(page, '2D 平面').click()
   await expect(page.locator('.sw-map-counts')).toContainText('物件 10000')
+  await page.reload()
+  await page.locator('.sw-project-row').first().getByRole('button', { name: '继续编辑' }).click()
+  await expect(page.locator('.sw-map-counts')).toContainText('物件 10000')
+  expect((await blueprint(page)).floors[0].heightfield).toBeDefined()
   expect(errors).toEqual([])
 })

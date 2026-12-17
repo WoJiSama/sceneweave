@@ -15,10 +15,15 @@
 | 类型与生产构建 | `npm run typecheck` / `npm run build` | TypeScript 全量检查与 Vite 生产分包构建（`base: /sceneweave/`） |
 | 开发环境 E2E | `npm run test:e2e` | Playwright 在开发服并行检查地图和棋子工坊。支持 `SCENEWEAVE_E2E_WORKERS` 覆盖并发数，本机自动启用硬件 ANGLE（可用 `SCENEWEAVE_E2E_GPU=off` 回退软件渲染）。 [起稿和扩图](../tests/map-start.spec.ts) · [地图场景](../tests/studio-v1.spec.ts) · [棋子场景](../tests/miniature-workshop.spec.ts) |
 | 生产构建 E2E | `npm run test:e2e:production` | 使用 `dist/` 的 `/sceneweave/` 预览全并行回归。设置 `SCENEWEAVE_CROSS_BROWSER=1` 可启用 Firefox 与 WebKit。 |
+| 编辑响应与卡顿 | `npm run build` 后单独运行 `npm run bench:edit` | 在 1440 × 900、像素比 1 的生产页面执行三轮真实键鼠操作，结果写入 `work/edit-latency.json`。任何动作的最长停顿超过 100 毫秒即失败。复测前另存上轮结果。 [基准脚本](../tools/edit-latency.mjs) |
 | 大场景性能 | `npm run bench:perf` 或 `npm run bench:perf -- --sustained` | 先完成生产构建，再比较 500 与 2,000 件物件在各视图和画质下的帧率、绘制调用与内存。长测额外采集 2,000 件流畅模式下连续转动的 1,440 帧。 [基准脚本](../tools/perf-benchmark.mjs) |
 | 2D 局部编辑 | `node tools/viewport-benchmark.mjs` | 本机 Chromium 开发版分别在 2,000 与 50,000 件场景采样三轮。比较首次绘制、平移缩放的 CPU 提交耗时、点击命中与 10 × 8 米出图解码请求数。报告保存在 `work/viewport-benchmark-report.json`，显示帧率另用整图基准测量。 |
 
 CI 对生产构建执行 Chromium 全量回归，用 Firefox 和 WebKit 冒烟验证首页、2D 绘房与存档。`main` 通过验证后将 `dist/` 发布到 GitHub Pages。 [CI 工作流](../.github/workflows/deploy.yml)
+
+**编辑延迟复测**时关闭其他图形负载。脚本覆盖空白室内外、溪岸、旅舍、其他主题、500 和 2,000 件物件、万棵林地、九片相交水域、批量填充、扩图、叠层以及动画和材质扩展。可用 `SCENEWEAVE_SCENES=river,bank` 选场景，`SCENEWEAVE_ROUNDS=1` 选轮数，`SCENEWEAVE_BROWSER_CHANNEL=chrome` 选本机 Chrome。Windows 默认用 Playwright Chromium 的 Vulkan 后端。
+
+每次操作记录所有按键、连点和拖动采样到下一帧的时间，另测 3D 帧号更新、最长帧间隔和主线程长任务。每次至少观察 350 毫秒，等细化结束后再观察八帧。首次切入、切换受众和更换楼层时仍可编辑平面，完整 3D 首帧等待单列，期间的页面停顿仍计入 100 毫秒上限。后台细化总时长单列。浏览器帧回调只能估计提交时间，屏幕实际显示和跨设备表现需另测。
 
 **3D 帧率复测**用同一设备、浏览器和画质，固定 1280 × 800 窗口、像素比 1，核对实际画布尺寸、显卡、三角形和纹理数。全景拖动预热 10 帧后采样 60 帧，长测另行预热并按相同速度重复转动。每帧检查 WebGL 帧号递增、绘制调用和三角形均非零。每次用总帧数除以总秒数，分别取三轮短测和长测中位数，检查 P95、P99 和超过 10 毫秒的帧数。平均超过 100 FPS 要求平均帧间隔小于 10 毫秒。浏览器回调受刷新率限制，60 Hz 环境无法验证该目标。首次加载和画质切换另行计时。原始数据见 `work/perf-benchmark-report.json`，每次复测前另存上轮结果。
 

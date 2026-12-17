@@ -203,6 +203,8 @@ test.describe('drawing a map on a laptop', () => {
   })
 
   test('layer management, grid display and snap spacing stay independent of camera zoom', async ({ page }) => {
+    // Compare camera framing without the outdoor grass moving between captures.
+    await page.emulateMedia({ reducedMotion: 'reduce' })
     const canvas = await openOutdoor(page)
     await button(page, '图层').click()
     await page.getByLabel('图层名称').fill('建筑')
@@ -221,6 +223,8 @@ test.describe('drawing a map on a laptop', () => {
     await button(page, '放大').click()
     const bitmap = () => canvas.evaluate(async (element: HTMLCanvasElement) => {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      // The first post-zoom paint can still be the low resolution tile set.
+      while (element.hasAttribute('data-refining')) await new Promise(requestAnimationFrame)
       return element.toDataURL()
     })
     const zoomed = await bitmap()

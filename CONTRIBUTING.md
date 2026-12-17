@@ -23,6 +23,7 @@ npm test                   # Vitest 单元测试（全仓 src/v2/**/*.test.ts �
 npm run test:mcp           # 本机 stdio MCP Server 端到端协议与路径隔离测试
 npm run typecheck          # 架构防火墙 + TypeScript 类型检查
 npm run build              # 完整生产构建（输出到 dist/，base 为 /sceneweave/）
+npm run bench:edit         # 生产构建后的键鼠编辑、视图切换与 100 毫秒停顿检查
 npm run bench:perf         # Chrome 500/2000 物件 2D+3D 真实帧率、Draw Call 与内存基准
 ```
 

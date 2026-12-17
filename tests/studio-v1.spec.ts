@@ -583,6 +583,7 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
     const themeNames = ['奇幻中世纪', '工业赛博朋克', '克苏鲁调查', '现代都市', '远洋海岛']
     await expect.poll(async () => (await theme.locator('option').allTextContents()).sort()).toEqual(themeNames.sort())
     await theme.selectOption({ label: '克苏鲁调查' })
+    await page.getByRole('button', { name: '确认切换' }).click()
     expect(packRequests(), 'Theme packs requested by Home or 2D').toEqual([])
     expect(requestedThree(), 'Three.js requested by Home or 2D').toBe(false)
     await expectNoWorldKitBridge()
@@ -608,7 +609,7 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
       ['fantasy-medieval', '奇幻中世纪'], ['cyberpunk-industrial', '工业赛博朋克']]) {
       await theme.selectOption({ label })
       await expect.poll(packRequests).toContain(id)
-      await expect(page.getByText('正在准备 3D 沙盘…')).toHaveCount(0)
+      await expect(page.getByText('正在切换到 3D')).toHaveCount(0)
       await expect(theme.locator('option:checked')).toHaveText(label)
       await expect(canvas3D).toBeVisible()
       await expect(page.getByRole('alert')).toHaveCount(0)
