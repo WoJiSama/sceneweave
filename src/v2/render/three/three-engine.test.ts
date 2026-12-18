@@ -13,6 +13,10 @@ import type { ThreeLayerContextV2, ThreeThemePack } from '@sceneweave/render-thr
 import { NaturalGrassRendering } from './natural-grass.js'
 import { finishBuild } from './build-steps.js'
 import { warmViewport } from './viewport-warmup.js'
+import { prepareArchitectureDetail } from './architecture-details.js'
+import { clonePackAssetScene, setInstalledAssetPacksForTesting } from './prop-adapter.js'
+import { prepareSculptGrid } from './terrain.js'
+import { FluidMeshCache } from './fluid-mesh-cache.js'
 import { createNaturalDetailTexture, startGroundRaster } from './natural-textures.js'
 
 vi.mock('three', async importOriginal => ({ ...await importOriginal<typeof THREE>(), WebGLRenderer: vi.fn() }))
@@ -212,6 +216,23 @@ describe('ResourceTracker', () => {
     expect(retiredMaterial).toHaveBeenCalledOnce()
     expect(keptGeometry).toHaveBeenCalledOnce()
     expect(keptMaterial).toHaveBeenCalledOnce()
+  })
+
+  it('caps the spare terrain by its own index, vertex, instance and map buffers', () => {
+    const tracker = new ResourceTracker()
+    const geo = new THREE.BufferGeometry()
+    geo.setIndex([0, 1, 2])
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(9), 3))
+    const map = new THREE.DataTexture(new Uint8Array(4), 1, 1)
+    const mesh = tracker.trackObject(new THREE.InstancedMesh(geo, new THREE.MeshStandardMaterial({ map }), 1))
+    mesh.setColorAt(0, new THREE.Color())
+    const budget = 6 + 36 + 4 + 64 + 12
+    expect(tracker.fitsBufferBudget(budget)).toBe(true)
+    expect(tracker.fitsBufferBudget(budget - 1)).toBe(false)
+    tracker.trackTexture(new THREE.Texture())
+    expect(tracker.fitsBufferBudget(1024)).toBe(false)
+    tracker.disposeAll()
+    expect(tracker.fitsBufferBudget(1024)).toBe(false)
   })
 
   it('disposes unique scene resources and preserves pack textures on repeated teardown', () => {
@@ -1035,6 +1056,7 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
     getPixelRatio: () => pixelRatio, setPixelRatio: (ratio: number) => { pixelRatio = ratio }, setSize: vi.fn(),
     extensions: { has: vi.fn((_extension: string) => false) },
     getContext: () => ({ getInternalformatParameter: () => Int32Array.of(4), fenceSync: () => null, flush: vi.fn() }),
+    initTexture: vi.fn(),
     compile: vi.fn((scene: THREE.Scene) => scene.children.filter(o => !(o instanceof THREE.Light)).length),
     getViewport: (v: THREE.Vector4) => v.set(0, 0, 800, 600), setViewport: vi.fn(), clear: vi.fn(),
     getRenderTarget: () => renderTarget, setRenderTarget: vi.fn((target: THREE.WebGLRenderTarget | null) => { renderTarget = target }),
@@ -1242,6 +1264,62 @@ describe('SceneweaveThreeEngine theme packs and weathering', () => {
 })
 
 describe('interactive viewport edits', () => {
+  it('prepares both first and repeated detailed stamps on an empty GM floor only', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    for (const audience of ['gm', 'player'] as const) {
+      const { engine, renderer } = createTestEngine({ interactive: true })
+      try {
+        await engine.prepareViewport(fixtureView({ audience, props: [], walls: [] }), mockPack(), 'overview')
+        const samples = renderer.compile.mock.calls.flatMap(([group]) => group.children)
+        const detailed = samples.filter(node =>
+          node instanceof THREE.Mesh && node.material instanceof THREE.MeshStandardMaterial &&
+          node.material.vertexColors && node.geometry.attributes.color?.itemSize === 4 &&
+          node.material.map && node.material.metalnessMap && node.material.normalMap && node.material.roughnessMap)
+        expect(detailed.map(node => node instanceof THREE.InstancedMesh)).toEqual(audience === 'gm' ? [false, true] : [])
+        const fallback = samples.some(node => node instanceof THREE.Mesh && node.material instanceof THREE.MeshStandardMaterial &&
+          node.material.vertexColors && node.material.map && node.material.bumpMap && node.material.roughnessMap)
+        expect(fallback).toBe(audience === 'gm')
+      } finally { engine.dispose() }
+    }
+  })
+
+  it('warms both bump and normal mapped wall instances before adding another room', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    try {
+      await engine.prepareViewport(fixtureView({ walls: [frontWall], rooms: [room], buildings: [building] }), mockPack(), 'overview')
+      const finishes = renderer.compile.mock.calls.flatMap(([group]) => group.children).flatMap(node =>
+        node instanceof THREE.InstancedMesh && node.material instanceof THREE.MeshStandardMaterial &&
+        !node.material.vertexColors && node.material.map && node.material.roughnessMap
+          ? [[!!node.material.bumpMap, !!node.material.normalMap]] : [])
+      expect(finishes).toEqual(expect.arrayContaining([[true, false], [false, true]]))
+    } finally { engine.dispose() }
+  })
+
+  it('stages distinct ready maps even when their scene meshes share geometry and a shader variant', () => {
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    const camera = new THREE.PerspectiveCamera(), scene = new THREE.Scene()
+    const geo = new THREE.BoxGeometry()
+    const maps = [new THREE.DataTexture(), new THREE.DataTexture()]
+    for (const texture of maps) texture.needsUpdate = true
+    const tracker = new ResourceTracker()
+    for (const map of [...maps, maps[0], new THREE.Texture()]) {
+      const sample = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map, bumpMap: maps[0] }))
+      sample.frustumCulled = false
+      scene.add(tracker.trackObject(sample))
+    }
+    const { initTexture } = renderer
+    const gl = renderer as unknown as THREE.WebGLRenderer
+    try {
+      const warm = warmViewport(gl, scene, camera, false)
+      expect(warm.next().done).toBe(false)
+      expect(initTexture).toHaveBeenCalledExactlyOnceWith(maps[0])
+      expect(renderer.render).not.toHaveBeenCalled()
+      finishBuild(warm)
+      expect(initTexture.mock.calls.map(([texture]) => texture)).toEqual(maps)
+    } finally { tracker.disposeAll(); engine.dispose() }
+  })
+
   it('warms only changed ground in a linear viewport unless the first refraction pass needs the scene', () => {
     const { engine, renderer } = createTestEngine({ interactive: true })
     const camera = new THREE.PerspectiveCamera()
@@ -1587,6 +1665,380 @@ describe('interactive viewport edits', () => {
     } finally { engine.dispose() }
   })
 
+  it('keeps one colour shader across the first shoreline stroke and undo without tinting flat paint', () => {
+    const { engine, settle } = interactiveEngine(), pack = mockPack()
+    const flat = fixtureView({ terrainAreas: [
+      { id: 'meadow', floorId: 'floor', kind: 'ground', material: 'ground-grass', elevationMm: 0,
+        priority: 0, visibility: 'public', polygonMm: rect(0, 0, 12000, 12000) },
+      { id: 'pool', floorId: 'floor', kind: 'water', material: 'water-stream', elevationMm: -80,
+        priority: 1, visibility: 'public', polygonMm: rect(1000, 1000, 4000, 4000) },
+    ] })
+    const raised = sculptedView((x, z) => x === 6 && z === 6 ? 800 : 0, flat)
+    try {
+      for (const view of [flat, raised, flat]) {
+        engine.loadView(view, pack)
+        settle()
+        const ground = meshNamed(engine.getViewportRoot()!, 'terrain-ground')
+        const color = ground.geometry.getAttribute('color')
+        expect(ground.material.vertexColors).toBe(true)
+        expect(color.itemSize).toBe(3)
+        expect(color.count).toBe(ground.geometry.getAttribute('position').count)
+        if (view === flat) {
+          expect(color.normalized).toBe(true)
+          expect(color.array.every(c => c === 255)).toBe(true)
+        } else expect(color.getX(0)).not.toBe(1)
+      }
+      engine.loadView({ ...flat, audience: 'player' }, pack)
+      expect(meshNamed(engine.getViewportRoot()!, 'terrain-ground').geometry.hasAttribute('color')).toBe(false)
+    } finally { engine.dispose() }
+  })
+
+  it.each(['edit', 'change water', 'player', 'pause', 'expiry', 'close'])('swaps one exact shoreline undo and redo, releasing the spare on %s', action => {
+    const { engine, settle, tick } = interactiveEngine(), pack = mockPack()
+    const flat = fixtureView({ terrainAreas: [
+      { id: 'land', floorId: 'floor', kind: 'ground', material: 'ground-grass', elevationMm: 0,
+        priority: 0, visibility: 'public', polygonMm: rect(0, 0, 12000, 12000) },
+      { id: 'pool', floorId: 'floor', kind: 'water', material: 'water-stream', elevationMm: 0,
+        priority: 1, visibility: 'public', polygonMm: rect(1000, 1000, 4000, 4000) },
+    ], props: [{ ...testProp, positionMm: { x: 6000, y: 6000 }, elevationMm: 0 }] })
+    const raised = sculptedView((x, z) => x === 6 && z === 6 ? 800 : 0, { ...flat, floor: { ...flat.floor, implicitWaterLevel: 'inset' } })
+    try {
+      engine.loadView(flat, pack)
+      const root = engine.getViewportRoot()!, prop = root.getObjectByName('prop')!
+      const water = () => meshNamed(root, 'water-surface')
+      const pond = water(), released = vi.spyOn(pond.geometry, 'dispose')
+      engine.loadView(raised, pack)
+      settle()
+      const sculpted = water(), disposed = vi.spyOn(sculpted.geometry, 'dispose')
+      expect(sculpted).not.toBe(pond)
+      expect(prop.position.y).toBeCloseTo(0.8)
+      expect(pond.parent!.parent!.parent).toBeNull()
+      for (let i = 0; i < 2; i++) {
+        engine.loadView(structuredClone(flat), pack)
+        expect(engine.getRenderMetrics().refining).toBeUndefined()
+        expect(water()).toBe(pond)
+        expect(prop.position.y).toBe(0)
+        engine.loadView(structuredClone(raised), pack)
+        expect(engine.getRenderMetrics().refining).toBeUndefined()
+        expect(water()).toBe(sculpted)
+        expect(prop.position.y).toBeCloseTo(0.8)
+        expect(released).not.toHaveBeenCalled()
+      }
+      if (action === 'edit') engine.loadView({ ...raised, props: [] }, pack)
+      if (action === 'change water') engine.loadView({ ...flat, floor: { ...flat.floor, implicitWaterLevel: 'bed' } }, pack)
+      if (action === 'player') engine.loadView({ ...flat, audience: 'player' }, pack)
+      if (action === 'pause') engine.setPaused(true)
+      if (action === 'expiry') {
+        const clock = vi.spyOn(performance, 'now').mockReturnValue(-15_000)
+        try {
+          engine.loadView(flat, pack)
+          engine.loadView(raised, pack)
+        } finally { clock.mockRestore() }
+        tick()
+      }
+      if (action === 'close') engine.dispose()
+      expect(released).toHaveBeenCalledOnce()
+      if (action === 'change water' || action === 'player') {
+        settle()
+        expect(meshNamed(engine.getViewportRoot()!, 'water-surface')).not.toBe(pond)
+      }
+      engine.dispose()
+      expect(disposed).toHaveBeenCalledOnce()
+      expect(released).toHaveBeenCalledOnce()
+    } finally { engine.dispose() }
+  })
+
+  it('finishes an interior stroke in place and matches fresh ground, including the tinted one-ring and water', () => {
+    const { engine, settle } = interactiveEngine(), pack = mockPack()
+    const tracker = new ResourceTracker()
+    const pond: WorldViewV2['terrainAreas'][number] = { id: 'pond', kind: 'water', floorId: 'floor', material: 'water-stream',
+      visibility: 'public', priority: 1, elevationMm: -80, polygonMm: rect(1000, 1000, 4000, 4000) }
+    const prop = { ...testProp, positionMm: { x: 16000, y: 9000 }, elevationMm: 0 }
+    const edit = (height: number, x = 16, z = 9) => sculptedView((a, b) => a === x && b === z ? height : 80, {
+      boundsMm: { x: 0, y: 0, width: 20000, height: 14000 }, terrainAreas: [pond], props: [prop],
+    })
+    const before = edit(110), after = edit(980)
+    try {
+      engine.loadView(before, pack)
+      const root = engine.getViewportRoot()!, ground = meshNamed(root, 'terrain-ground'), water = meshNamed(root, 'water-surface')
+      const fresh = buildTerrain(after, pack, tracker)
+      engine.loadView(after, pack)
+      expect(engine.getRenderMetrics().refining).toBeUndefined()
+      expect(meshNamed(root, 'terrain-ground')).toBe(ground)
+      expect(meshNamed(root, 'water-surface')).toBe(water)
+      expect(root.getObjectByName('prop')!.position.y).toBeCloseTo(0.98)
+      for (const mesh of [ground, water]) {
+        const reference = meshNamed(fresh.group, mesh.name).geometry
+        for (const key of ['position', 'normal', 'uv', 'color']) {
+          expect(mesh.geometry.getAttribute(key).array).toEqual(reference.getAttribute(key).array)
+        }
+      }
+      engine.loadView(before, pack)
+      expect(meshNamed(root, 'terrain-ground')).toBe(ground)
+      expect(rayHits([ground], [16, 5, 9], [0, -1, 0])[0].point.y).toBeCloseTo(0.11)
+      // A stroke on the bank needs a fresh bed, including after undo.
+      engine.loadView(edit(900, 4, 3), pack)
+      expect(engine.getRenderMetrics().refining).toBe(true)
+      settle()
+      expect(meshNamed(root, 'water-surface')).not.toBe(water)
+      engine.loadView(before, pack)
+      settle()
+      expect(meshNamed(root, 'water-surface').geometry.getAttribute('fluidControl').array)
+        .toEqual(water.geometry.getAttribute('fluidControl').array)
+    } finally { tracker.disposeAll(); engine.dispose() }
+  })
+
+  it('uses the latest dry edit for the rain and drying atlas, exactly like a full rebuild', () => {
+    const { engine } = interactiveEngine(), reference = interactiveEngine(), pack = mockPack()
+    const before = sculptedView(() => 120)
+    const after = sculptedView((x, z) => x === 6 && z === 6 ? 2000 : 120)
+    const pixels = (e: SceneweaveThreeEngine) => {
+      const ground = meshNamed(e.getViewportRoot()!, 'terrain-ground')
+      const shader = { ...THREE.ShaderLib.standard, uniforms: { ...THREE.ShaderLib.standard.uniforms } } as Parameters<THREE.Material['onBeforeCompile']>[0]
+      ;(ground.material as THREE.Material).onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+      return (shader.uniforms.rainAtlas.value as THREE.DataTexture).image.data!.slice()
+    }
+    try {
+      engine.loadView(before, pack)
+      engine.loadView(after, pack)
+      expect(engine.getRenderMetrics().refining).toBeUndefined()
+      reference.engine.loadView(after, pack)
+      for (const weather of ['rain', 'clear'] as const) {
+        const env = { ...after.environment, weather, visuals3D: { surface: { drying: 45 } } }
+        engine.setEnvironment(env)
+        reference.engine.setEnvironment(env)
+        expect(pixels(engine)).toEqual(pixels(reference.engine))
+      }
+    } finally { engine.dispose(); reference.engine.dispose() }
+  })
+
+  it('reuses only matching brush cuts, preserving room interiors, water and changed footprints', () => {
+    const pack = mockPack()
+    const tracker = new ResourceTracker(), cache = { editable: true, fluid: new FluidMeshCache(), ground: undefined }
+    const rooms = [room, { ...room, id: 'next', polygonMm: rect(7200, 2100, 9400, 5000) },
+      { ...room, id: 'partial', polygonMm: rect(8400, 3300, 10000, 6300) }]
+    const pond: WorldViewV2['terrainAreas'][number] = { id: 'pond', kind: 'water', floorId: 'floor', material: 'water-stream',
+      visibility: 'public', priority: 1, elevationMm: -80, polygonMm: rect(5000, 8400, 9500, 9400) }
+    const flat = fixtureView({ rooms, terrainAreas: [pond] })
+    const raised = sculptedView((x, y) => x * 20 + y * 10, flat)
+    try {
+      finishBuild(prepareSculptGrid(flat, cache, () => pack))
+      const plan = cache.ground
+      expect(plan).toBeDefined()
+      for (const view of [raised, { ...raised, rooms: [room] }]) {
+        const warm = buildTerrain(view, pack, tracker, 'blend-2d', true, undefined, 'balanced', cache)
+        expect(cache.ground === plan).toBe(view === raised)
+        const fresh = buildTerrain(view, pack, tracker)
+        const mesh = meshNamed(warm.group, 'terrain-ground'), expected = meshNamed(fresh.group, 'terrain-ground')
+        expect(mesh.geometry.index!.array).toEqual(expected.geometry.index!.array)
+        for (const key of ['position', 'normal', 'uv', 'color']) {
+          expect(mesh.geometry.getAttribute(key).array).toEqual(expected.geometry.getAttribute(key).array)
+        }
+      }
+    } finally { tracker.disposeAll() }
+  })
+
+  it('shares detail programs within a view, keeping the prototype and other light pools independent', async () => {
+    const { engine, renderer } = interactiveEngine()
+    const source = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial({ map: new THREE.Texture() }))
+    const prototype = new THREE.Group().add(source)
+    const tracker = new ResourceTracker(), other = new ResourceTracker()
+    const clone = (owner: ResourceTracker) => owner.trackObject(clonePackAssetScene(prototype, owner))
+    const material = (node: THREE.Group) => (node.children[0] as THREE.Mesh<THREE.BoxGeometry, THREE.MeshStandardMaterial>).material
+    const first = clone(tracker), second = clone(tracker), separate = clone(other)
+    const compile = vi.fn(async () => {})
+    Object.assign(renderer, { compileAsync: compile })
+    try {
+      const pack = mockPack()
+      engine.loadView(fixtureView(), pack)
+      engine.loadView(fixtureView({ rooms: [room], buildings: [building], walls: [frontWall] }), pack)
+      const wall = engine.getViewportRoot()!.getObjectByName('wall')!
+      await Promise.all([prepareArchitectureDetail(wall, first), prepareArchitectureDetail(wall, second)])
+      expect(compile).toHaveBeenCalledTimes(1)
+      expect(renderer.getRenderTarget()).toBeNull()
+      expect(material(first).customProgramCacheKey()).toContain('-lamp-pool')
+      expect(material(second)).toBe(material(first))
+      expect(source.material.customProgramCacheKey()).not.toContain('-lamp')
+      expect(material(separate).customProgramCacheKey()).not.toContain('-lamp')
+      expect(material(first).map).not.toBe(source.material.map)
+      const dispose = vi.spyOn(material(first), 'dispose')
+      const shared = vi.spyOn(source.material, 'dispose')
+      tracker.disposeAll()
+      expect(dispose).toHaveBeenCalledTimes(1)
+      expect(shared).not.toHaveBeenCalled()
+    } finally { engine.dispose(); tracker.disposeAll(); other.disposeAll(); source.material.map?.dispose(); source.material.dispose(); source.geometry.dispose() }
+  })
+
+  it.each(['cancel', 'place', 'player', 'dispose'])('releases a staged house exactly once on %s', async action => {
+    const { engine, renderer, tick } = interactiveEngine()
+    const pack = mockPack({ getTownFrontageStyle: () => ({ windowStyle: 'medieval-mullion' }) })
+    const frontage = { storeys: 1, roofTone: 'clay', facadeSeed: 3 } as const
+    const stamp = { room: { ...room, wallStyle: frontWall.style }, roof: building.roof, frontage,
+      openings: [{ ...windowOpening, edgeIndex: 0 }] }
+    const map = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1)
+    map.needsUpdate = true
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial({ map }))
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(() => glbFixture(new THREE.Group().add(mesh)))
+    const compile = vi.fn(async (group: THREE.Group) => group)
+    const initTexture = vi.fn()
+    Object.assign(renderer, { compileAsync: compile, initTexture })
+    const shared = vi.spyOn(map, 'dispose')
+    const enabled = THREE.Cache.enabled
+    const empty = fixtureView()
+    try {
+      engine.loadView(empty, pack)
+      engine.setPaused(true)
+      vi.stubGlobal('document', {})
+      const fetch = vi.fn(async () => Response.json({
+        format: 'sceneweave-pack-assets', schemaVersion: 1, packId: 'fixture', version: '1',
+        license: 'MIT', attribution: 'Fixture', models: [], architecture: { 'window-wide': ['pane.glb'] },
+      }))
+      vi.stubGlobal('fetch', fetch)
+      setInstalledAssetPacksForTesting([])
+      const offline = engine.prepareBuildingMaterials([stamp])
+      tick()
+      offline?.()
+      expect(fetch).not.toHaveBeenCalled()
+      setInstalledAssetPacksForTesting(['fixture'])
+      const stale = engine.prepareBuildingMaterials([stamp])
+      tick()
+      const stop = engine.prepareBuildingMaterials([stamp, stamp])
+      stale?.()
+      tick()
+      await vi.waitFor(() => expect(compile).toHaveBeenCalledOnce())
+      tick()
+      const staged = compile.mock.calls[0][0].children[0] as typeof mesh
+      expect(staged.material.map).not.toBe(map)
+      expect(initTexture).toHaveBeenCalledExactlyOnceWith(staged.material.map)
+      expect(engine.getViewportRoot()!.getObjectByName('arch-window-wide')).toBeUndefined()
+      const disposed = [staged.material, staged.geometry, staged.material.map!].map(value => vi.spyOn(value, 'dispose'))
+      if (action === 'place') {
+        const house = { ...room, frontage: { ...frontage, roof: stamp.roof, wallStyle: frontWall.style } }
+        engine.loadView(fixtureView({ rooms: [house], buildings: [building], walls: [frontWall] }), pack)
+        stop?.()
+        await vi.waitFor(() => expect(engine.getViewportRoot()!.getObjectByName('arch-window-wide')).toBeDefined())
+        const pane = engine.getViewportRoot()!.getObjectByName('arch-window-wide')!.children[0] as typeof mesh
+        expect(pane.material).toBe(staged.material)
+        expect(pane.geometry).toBe(staged.geometry)
+        for (const spy of disposed) expect(spy).not.toHaveBeenCalled()
+        engine.loadView(empty, pack)
+        engine.setPaused(false)
+        tick()
+        expect(engine.getViewportRoot()!.getObjectByName('arch-window-wide')).toBeUndefined()
+      } else if (action === 'player') {
+        engine.loadView(fixtureView({ audience: 'player' }), pack)
+        expect(engine.prepareBuildingMaterials([stamp])).toBeUndefined()
+      } else if (action === 'dispose') engine.dispose()
+      else stop?.()
+      expect(load).toHaveBeenCalledOnce()
+      for (const spy of disposed) expect(spy).toHaveBeenCalledOnce()
+      stop?.()
+      engine.dispose()
+      for (const spy of disposed) expect(spy).toHaveBeenCalledOnce()
+      expect(shared).not.toHaveBeenCalled()
+    } finally {
+      engine.dispose()
+      clearBuiltinHeroModelCache()
+      THREE.Cache.enabled = enabled
+      mesh.geometry.dispose()
+      map.dispose()
+      mesh.material.dispose()
+    }
+  })
+
+  it('warms seeded fill materials once, without mounting drafts or touching shared GLB resources', async () => {
+    const { engine, renderer } = interactiveEngine()
+    const pack = mockPack({ canUseCachedModel: () => true })
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial({ map: new THREE.Texture() }))
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(() => glbFixture(new THREE.Group().add(mesh)))
+    const compile = vi.fn(async (group: THREE.Group) => group)
+    Object.assign(renderer, { compileAsync: compile })
+    const fetch = vi.fn(async () => Response.json({
+      format: 'sceneweave-hero-models', schemaVersion: 1, license: 'MIT', attribution: 'Fixture',
+      models: [{ id: 'fixture', category: testProp.category, license: 'MIT', file: 'fixture.glb', defaultSizeMm: testProp.sizeMm }],
+    }))
+    const draft = { ...testProp, modelSeed: 3 }
+    const shared = vi.spyOn(mesh.material.map!, 'dispose')
+    try {
+      engine.loadView(fixtureView(), pack)
+      vi.stubGlobal('document', {})
+      vi.stubGlobal('fetch', fetch)
+      expect(engine.preparePropFill([testProp])).toBeUndefined()
+      engine.preparePropFill([{ ...draft, modelAssetId: 'custom' }])
+      expect(fetch).not.toHaveBeenCalled()
+      engine.preparePropFill([draft])?.()
+      await vi.waitFor(() => expect(load).toHaveBeenCalledOnce())
+      expect(compile).not.toHaveBeenCalled()
+      engine.preparePropFill([draft, draft])
+      engine.preparePropFill([draft])
+      await vi.waitFor(() => expect(compile).toHaveBeenCalledOnce())
+      const [single, batch] = compile.mock.calls[0][0].children as THREE.Mesh<THREE.BufferGeometry, THREE.Material>[]
+      expect(batch).toBeInstanceOf(THREE.InstancedMesh)
+      expect(batch.material).not.toBe(single.material)
+      expect(single.material.customProgramCacheKey()).toContain('-lamp-pool')
+      expect(mesh.material.customProgramCacheKey()).not.toContain('-lamp')
+      expect(engine.getRenderMetrics().propCount).toBe(0)
+      const released = vi.spyOn(batch.material, 'dispose')
+      engine.loadView(fixtureView({ audience: 'player' }), pack)
+      expect(engine.preparePropFill([draft])).toBeUndefined()
+      engine.dispose()
+      expect(released).toHaveBeenCalledOnce()
+      expect(shared).not.toHaveBeenCalled()
+    } finally {
+      engine.dispose()
+      clearBuiltinHeroModelCache()
+      mesh.geometry.dispose()
+      mesh.material.map!.dispose()
+      mesh.material.dispose()
+    }
+  })
+
+  it('lifts only a live placement and keeps the final wall pose in captures and on undo', () => {
+    const { engine, tick, renderer } = interactiveEngine(), pack = mockPack()
+    const house = fixtureView({ rooms: [room], buildings: [building], walls: [frontWall] })
+    try {
+      engine.loadView(house, pack)
+      const wall = engine.getViewportRoot()!.getObjectByName('wall')!
+      engine.setPlacementMotion(() => new Map([[frontWall.id, { baseMm: frontWall.elevationMm, heightScale: 0.5 }]]))
+      renderer.render.mockImplementationOnce(() => expect(wall.scale.y).toBe(0.5))
+      tick()
+      expect(wall.scale.y).toBe(1)
+      renderer.render.mockImplementationOnce(() => expect(wall.scale.y).toBe(1))
+      engine.capturePng()
+      engine.setPlacementMotion()
+      engine.loadView(fixtureView(), pack)
+      tick()
+      expect(engine.getViewportRoot()!.getObjectByName('wall')).toBeUndefined()
+    } finally { engine.dispose() }
+  })
+
+  it('keeps distant walls, rebuilds exposed foundations, and cancels an interrupted cut on undo', () => {
+    const { engine, settle, tick } = interactiveEngine(), pack = mockPack()
+    const house = { rooms: [{ ...room, elevationMm: 0 }], buildings: [building], walls: [{ ...frontWall, elevationMm: 0 }] }
+    const flat = fixtureView(house)
+    const hill = sculptedView((x, z) => x === 9 && z === 9 ? 650 : 0, house)
+    const cut = sculptedView((x, z) => x === 4 && z === 1 ? -700 : 0, house)
+    try {
+      engine.loadView(flat, pack)
+      const root = engine.getViewportRoot()!, wall = root.getObjectByName('wall')!
+      engine.loadView(hill, pack)
+      settle()
+      expect(root.getObjectByName('wall')).toBe(wall)
+      engine.loadView(cut, pack)
+      tick()
+      engine.loadView(hill, pack)
+      settle()
+      expect(root.getObjectByName('wall-foundation-skirt')).toBeUndefined()
+      engine.loadView(cut, pack)
+      settle()
+      const skirt = meshNamed(root, 'wall-foundation-skirt')
+      expect(skirt.userData.wallId).toBe(frontWall.id)
+      engine.loadView(flat, pack)
+      settle()
+      expect(root.getObjectByName('wall-foundation-skirt')).toBeUndefined()
+    } finally { engine.dispose() }
+  })
+
   it('makes relief pickable before refinement and keeps the last stroke when builds are interrupted', () => {
     const { engine, settle } = interactiveEngine()
     const pack = mockPack()
@@ -1655,11 +2107,12 @@ describe('interactive viewport edits', () => {
     } finally { engine.dispose() }
   })
 
-  it('drapes analysis on the draft and refreshes bands as soon as the same mesh is refitted', () => {
+  it.each([false, true])('refreshes slope bands on the refitted mesh with deferred ground cover %s', deferred => {
     const { engine, renderer, tick } = interactiveEngine()
     const pack = mockPack()
-    const a = sculptedView(() => 200)
-    const b = sculptedView((x, z) => x === 6 && z === 6 ? 1400 : 200)
+    const floor = { ...fixtureView().floor, nature: deferred ? createNaturalSurface() : undefined }
+    const a = sculptedView(() => 200, { floor })
+    const b = sculptedView((x, z) => x === 6 && z === 6 ? 1400 : 200, { floor })
     const brush = { mode: 'raise' as const, radiusMm: 1200, strengthMm: 500 }
     try {
       engine.loadView(a, pack)
@@ -1680,7 +2133,7 @@ describe('interactive viewport edits', () => {
       engine.setTerrainPreview({ analysis: 'slope', brush })
       expect(bands()).toBe(first)
       engine.loadView(b, pack)
-      expect(engine.getRenderMetrics().refining).toBe(true)
+      expect(engine.getRenderMetrics().refining).toBe(deferred ? true : undefined)
       expect(layer.geometry).toBe(committed)
       expect(bands()).not.toBe(first)
       expect(bands().image.data!.some((byte, index) => byte !== first.image.data![index])).toBe(true)
@@ -3368,6 +3821,27 @@ describe('SceneweaveThreeEngine wall render batches', () => {
 })
 
 describe('large 3D maps', () => {
+  it('keeps all 257 authored stations without splitting rounded millimetre cells again', () => {
+    const boundsMm = { x: -412375, y: -213275, width: 650000, height: 650000 }
+    const hf = createEmptyHeightfield(boundsMm, 2540)
+    const heightfield = { ...hf, rleMm: [hf.rows * hf.cols, 300] }
+    const view = fixtureView({ boundsMm, floor: { ...fixtureView().floor, boundsMm, heightfield } })
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(view, mockPack(), tracker)
+      const g = meshNamed(group, 'terrain-ground').geometry
+      const positions = g.getAttribute('position')
+      expect(positions.count).toBe(257 * 257)
+      expect(g.index!.array).toBeInstanceOf(Uint32Array)
+      expect(g.index!.count).toBe(6 * 256 * 256)
+      for (let i = 0; i <= 256; i++) {
+        const delta = Math.min(i * 2540, boundsMm.width)
+        expect(positions.getX(i)).toBe(Math.fround((boundsMm.x + delta) / 1000))
+        expect(positions.getZ(i * 257)).toBe(Math.fround((boundsMm.y + delta) / 1000))
+      }
+    } finally { tracker.disposeAll() }
+  })
+
   const boundsMm = { x: 0, y: 0, width: 190_000, height: 84_000 }
   const props = Array.from({ length: 144 }, (_, i) => ({
     ...testProp, id: 'box-' + i, positionMm: { x: (1 + i % 12) * 1000, y: (1 + Math.floor(i / 12)) * 1000 },

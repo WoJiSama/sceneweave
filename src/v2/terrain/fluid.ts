@@ -66,8 +66,8 @@ export interface FluidProfile {
   hasReliableFlow: boolean
   boundaries: FluidBoundarySegment[]
   unmatchedBankOverrides: number[]
-  /** Equality permits reusing point samples for one isolated area within the same filtered floor. */
-  sampleKey(): string | undefined
+  /** All parts must match before reusing samples within a filtered floor. */
+  sampleKey(): readonly string[] | undefined
   sample(xMm: number, yMm: number): FluidSample
   /** Land-side lookup for local brush effects without sampling water flow or depth. */
   nearestBank(point: PointMm, reachMm: number): FluidBoundarySegment | undefined
@@ -181,6 +181,20 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
   const heightfield = view.floor.heightfield
   const decoded = sculpted && heightfield ? decodeHeightfieldRle(heightfield) : undefined
   const profileCache = new Map<FluidRegion, ReturnType<typeof buildProfile>>()
+  // A seam can borrow a physical bank from its neighbour. Cache only the
+  // numerical inputs of that search, never the neighbouring field or view.
+  const bankKeys = new Map<FluidRegion, string>()
+  let waterOrder: string | undefined
+  function bankKey(region: FluidRegion): string {
+    let key = bankKeys.get(region)
+    if (key === undefined) {
+      const { intervals } = getProfile(region)
+      key = JSON.stringify(intervals.map(s => [s.startMm.x, s.startMm.y, s.endMm.x, s.endMm.y, s.lengthMm, s.kind,
+        s.flow.x, s.flow.y, s.visible, s.bank, s.hard, s.bankWidthMm, s.wetWidthMm, s.bedReachMm, s.edgeDepth]))
+      bankKeys.set(region, key)
+    }
+    return key
+  }
   let contacts: ReturnType<typeof createFluidContacts> | undefined
   const visibleLayer = (entity: { layerId?: string }) => !isLayerHidden(view.layers, entity.layerId)
 
@@ -414,12 +428,21 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
       nearestBank: (point, reachMm) => nearestLocalBank(point, reachMm)?.segment,
       unmatchedBankOverrides: overrideMatches.flatMap((_, index) => matchedOverrides.has(index) ? [] : [index]),
       sampleKey() {
-        // Adjacent bodies can borrow a neighbour's nearest shoreline. Re-evaluate their joint field.
+        if (masks.length) return
         const bounds = padBounds(ring.bounds, 1)
-        if (masks.length || joined.size || waterIndex.search(bounds, other => other !== region)) return
-        const banks = intervals.map(s => [s.startMm, s.endMm, s.kind, s.bank, s.hard, s.bankWidthMm, s.wetWidthMm, s.bedReachMm])
-        return JSON.stringify([area.polygonMm, elevationMm, settings.mode, settings.widthMm, settings.centerlineMm,
-          settings.reversed, settings.seed, settings.depthMm, settings.speedMmPerSec, banks, solids.obstacleInputs(bounds, elevationMm)])
+        const adjacent = joined.size || waterIndex.search(bounds, other => other !== region)
+        if (adjacent && regions.length > 32) return
+        // The winning polygon and the order in which equidistant banks are
+        // visited depend on the whole ordered water index. Only direct
+        // neighbours contribute their banks. There is no recursive key walk.
+        if (adjacent) waterOrder ??= JSON.stringify(regions.map(r => [r.area.id, r.area.polygonMm]))
+        // Keep the shared strings intact. Serializing a long bank again
+        // for every tributary can cost more than sampling the water.
+        const neighbours = [...joined]
+        const inputs = JSON.stringify([area.polygonMm, elevationMm, settings.mode, settings.widthMm, settings.centerlineMm,
+          settings.reversed, settings.seed, settings.depthMm, settings.speedMmPerSec,
+          adjacent && [region.rank, neighbours.map(r => r.rank)], solids.obstacleInputs(bounds, elevationMm)])
+        return [inputs, bankKey(region), adjacent ? waterOrder! : '', ...neighbours.map(bankKey)]
       },
       sample: (x, y) => samplePoint({ x, y }),
       sampleBoundary: (segment, t) => samplePoint(mixPoint(segment.startMm, segment.endMm, clamp01(t)), segment as EffectiveBoundary),
@@ -434,7 +457,7 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
       },
     }
     bankEditingContexts.set(profile, editing)
-    return { profile, nearestLocalBank }
+    return { profile, nearestLocalBank, intervals }
   }
 
   return { areas: regions.map(region => region.area), profile(area) {

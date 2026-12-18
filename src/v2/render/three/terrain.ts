@@ -2,7 +2,7 @@ import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { measurePathDeckMm, pointInResolvedMask } from '@sceneweave/core'
 import type { BoundsMm, MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
-import { createNaturalField, createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, propContactChanges, usesNaturalSurfaceColor,
+import { createNaturalField, createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, propContactChanges, terrainGrid as sculptGrid, usesNaturalSurfaceColor,
   type NaturalSample, type TerrainBoundsM, type TerrainProviderV2, type rainField } from '@sceneweave/terrain'
 import {
   addBeam, addBox, addMesh, footprintRing, meshGeometry, offsetRing, openRing, pointInRing, ringArea, ringStrip, surfaceGeometry, surfaceMaterial,
@@ -20,7 +20,7 @@ import { acrossPath, atDistance, bridgeWidthAt, roundedCenterline, type PathCurv
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { matchRoadLandings, roadEdgeWidth, roadEndStations, roadLandings, type RoadJoin, type RoadJoins } from './road-landings.js'
-import { gridInterval, gridStrips, sampledGroundContact } from './terrain-grid.js'
+import { gridCutter, gridInterval, rectangularGround, sampledGroundContact } from './terrain-grid.js'
 import { finishBuild, type BuildSteps } from './build-steps.js'
 import { type PackResolver } from './pack-context.js'
 import { updateSurfaceNormals } from './surface-normals.js'
@@ -54,7 +54,7 @@ interface TerrainRegion {
 
 type GroundHeight = (x: number, z: number) => number | undefined
 
-function addPlinth(group: THREE.Group, view: WorldViewV2, top: number, pack: ThreeThemePack, tracker: ResourceTracker, outdoorSurface: boolean) {
+function* addPlinth(group: THREE.Group, view: WorldViewV2, top: number, pack: ThreeThemePack, tracker: ResourceTracker, outdoorSurface: boolean) {
   const margin = outdoorSurface || view.terrainAreas.length || view.paths.length || hasNonZeroHeightfield(view.floor.heightfield) ? 0 : 0.6
   const { x, y, width, height } = view.boundsMm
   const centerX = (x + width / 2) / 1000
@@ -63,6 +63,8 @@ function addPlinth(group: THREE.Group, view: WorldViewV2, top: number, pack: Thr
   const spanZ = Math.max(0.1, height / 1000) + margin * 2
   const wood = pack.getSurfaceMaterial(THREE, 'wood-floor')
   const outdoor = margin === 0
+  // The first request for either finish can paint three procedural maps.
+  if (outdoor) yield
   const material = surfaceMaterial(outdoor ? pack.getSurfaceMaterial(THREE, 'ground-loam') : wood, tracker)
   material.color.multiplyScalar(outdoor ? 0.57 : 0.44)
   const walnut = surfaceMaterial(wood, tracker)
@@ -94,11 +96,13 @@ function gridAxis(min: number, max: number, origin: number, cell: number, count:
     if (min < coordinate && coordinate < max) anchors.push(coordinate)
   }
   anchors.push(max)
-  const spacing = Math.max(0.5, (max - min) / 256)
+  // The sculpt grid rounds its cell size up to whole millimetres. Use the
+  // same precision here or e.g. 2540 mm vs 2539.0625 mm splits every cell.
+  const spacing = Math.max(0.5, Math.ceil((max - min) * 1000 / 256) / 1000)
   const stations = [min]
   for (let i = 1; i < anchors.length; i++) {
     const start = anchors[i - 1], end = anchors[i]
-    const steps = Math.ceil((end - start) / spacing)
+    const steps = Math.max(1, Math.ceil((end - start) / spacing - 1e-9))
     for (let j = 1; j < steps; j++) stations.push(THREE.MathUtils.lerp(start, end, j / steps))
     if (end > start) stations.push(end)
   }
@@ -126,19 +130,33 @@ function recordStageEdge(grid: TerrainGrid, x: number, z: number, landHeight?: n
   if (landHeight !== undefined && (north || south || west || east)) grid.landEdgeHeights.set(`${x},${z}`, landHeight)
 }
 
-function sampledMesh(heightAt: (x: number, z: number) => number, repeat: [number, number] = [1, 1]) {
+function sampledMesh(heightAt: (x: number, z: number) => number, repeat: [number, number] = [1, 1], grid?: TerrainGrid) {
   const positions: number[] = [], uvs: number[] = [], indices: number[] = []
   const columns = new Map<number, Map<number, number>>()
+  // Most vertices in a large cut floor are ordinary grid intersections.
+  // Only off-grid cuts need a sparse map with a separate entry per point.
+  const lookup = (axis: number[]) => new Map(axis.map((x, i) => [Math.fround(x), i]))
+  const dense = grid && grid.x.length * grid.z.length <= 512 * 512 ? {
+    x: lookup(grid.x), z: lookup(grid.z), width: grid.x.length,
+    vertices: new Int32Array(grid.x.length * grid.z.length).fill(-1),
+  } : undefined
   function vertex(x: number, z: number): number {
     // Weld and sample the actual Float32 coordinates that Three will draw.
     x = Math.fround(x)
     z = Math.fround(z)
-    let column = columns.get(x)
-    if (!column) columns.set(x, column = new Map())
-    const existing = column.get(z)
-    if (existing !== undefined) return existing
     const index = positions.length / 3
-    column.set(z, index)
+    const i = dense?.x.get(x), j = dense?.z.get(z)
+    if (dense && i !== undefined && j !== undefined) {
+      const slot = j * dense.width + i
+      if (dense.vertices[slot] >= 0) return dense.vertices[slot]
+      dense.vertices[slot] = index
+    } else {
+      let column = columns.get(x)
+      if (!column) columns.set(x, column = new Map())
+      const existing = column.get(z)
+      if (existing !== undefined) return existing
+      column.set(z, index)
+    }
     positions.push(x, heightAt(x, z), z)
     uvs.push(x / repeat[0], z / repeat[1])
     return index
@@ -233,8 +251,24 @@ function plainFloor(view: WorldViewV2) {
     && (p.x === ring[(i + 1) % 4].x || p.y === ring[(i + 1) % 4].y))
 }
 
-/** Present the new relief on the current clipped mesh immediately. The next
- * terrain build also refits the roads, skirts, river bed and ground cover. */
+function tintGround(geometry: THREE.BufferGeometry, datum: number, changed?: Uint8Array) {
+  const position = geometry.getAttribute('position'), normal = geometry.getAttribute('normal')
+  let color = geometry.getAttribute('color')
+  if (!color) {
+    color = new THREE.BufferAttribute(new Float32Array(position.count * 3), 3)
+    geometry.setAttribute('color', color)
+  }
+  for (let i = 0; i < position.count; i++) {
+    if (changed && !changed[i]) continue
+    const ridge = THREE.MathUtils.smoothstep(position.getY(i) - datum, -2, 4)
+    const slope = THREE.MathUtils.clamp(1 - normal.getY(i), 0, 1)
+    color.setXYZ(i, 0.95 + ridge * 0.09 - slope * 0.06, 0.94 + ridge * 0.11 - slope * 0.19, 0.93 + ridge * 0.08 - slope * 0.20)
+  }
+  color.needsUpdate = true
+}
+
+/** Present the new relief on the current clipped mesh immediately. Roads,
+ * river beds and ground cover may require a subsequent terrain build. */
 export function refitGround(terrain: TerrainScene, view: WorldViewV2, provider?: TerrainProviderV2, changes?: BoundsMm[]): void {
   if (changes?.length === 0) return
   const bounds = changes?.[0]
@@ -277,31 +311,55 @@ export function refitGround(terrain: TerrainScene, view: WorldViewV2, provider?:
     if (!changed) continue
     p.needsUpdate = true
     updateSurfaceNormals(geometry, changed)
+    // updateSurfaceNormals marks the complete one-ring of the edited vertices.
+    if (!mesh.userData.naturalSurface) tintGround(geometry, view.floor.elevationMm / 1000, changed)
     geometry.computeBoundingBox()
     geometry.computeBoundingSphere()
   }
 }
 
-function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: TerrainRegion[], water: TerrainRegion[],
-  terrain: TerrainProviderV2, grid: TerrainGrid, pack: ThreeThemePack, tracker: ResourceTracker, mode: SurfaceTextureMode,
-  roadJoins: ReadonlyMap<PathV2, RoadJoins>, natural: NaturalGround | undefined, needGrassContact: boolean,
-  landHeight: TerrainProviderV2['getGroundHeightAt'], cache?: TerrainMeshCache, resolvePack?: PackResolver) {
-  const pickPack = resolvePack ?? (() => pack)
-  const { minX, maxX, minZ, maxZ } = terrain.getBounds()
+function terrainRegions(view: WorldViewV2) {
+  const regions = view.terrainAreas.toSorted((a, b) => a.priority - b.priority).flatMap(area => {
+    const ring = footprintRing(area.polygonMm)
+    if (ringArea(ring) < 0) ring.reverse()
+    return ring.length >= 3 ? [{ area, ring, y: area.elevationMm / 1000 + area.priority * 0.002 }] : []
+  })
+  return { regions, ground: regions.filter(region => region.area.kind === 'ground'), water: regions.filter(region => region.area.kind === 'water') }
+}
+
+/** Only cut the horizontal mesh while the brush is active. No view objects,
+ * lights or GPU resources are created. The actual stroke supplies elevations. */
+export function* prepareSculptGrid(view: WorldViewV2, cache: TerrainMeshCache, pickPack: PackResolver) {
+  if (view.audience !== 'gm' || view.privacyMasks.length) return
+  const heightfield = sculptGrid({ boundsMm: view.boundsMm, heightfield: view.floor.heightfield })
+  const { ground, water } = terrainRegions(view)
+  const { x, y, width, height } = view.boundsMm
+  const bounds = { minX: x / 1000, minZ: y / 1000, maxX: (x + width) / 1000, maxZ: (y + height) / 1000 }
+  const grid = terrainGrid({ ...view, floor: { ...view.floor, heightfield } }, bounds)
+  yield* cutGround(view, ground, water, grid, pickPack, cache)
+}
+
+function* cutGround(view: WorldViewV2, ground: TerrainRegion[], water: TerrainRegion[], grid: TerrainGrid,
+  pickPack: PackResolver, cache?: TerrainMeshCache, draw?: {
+    landHeight: TerrainProviderV2['getGroundHeightAt']
+    addGround(geometry: THREE.BufferGeometry, area?: TerrainAreaV2): void
+  }) {
+  const minX = grid.x[0], maxX = grid.x.at(-1)!, minZ = grid.z[0], maxZ = grid.z.at(-1)!
   if (minX >= maxX || minZ >= maxZ) return
   const bounds: PlanRing = [[minX, minZ], [maxX, minZ], [maxX, maxZ], [minX, maxZ]]
   const footprint = view.rooms.map(room => [footprintRing(room.polygonMm)]).filter(([ring]) => ring.length >= 3)
-  const datum = view.floor.elevationMm / 1000
-  const geometries: THREE.BufferGeometry[] = []
+  const roomBounds = footprint.map(([ring]) => ringBounds(ring))
+  const natural = view.floor.nature && view.floor.nature.enabled !== false
   // Natural ground derives UVs from the full map bounds. Asking the pack
   // for a repeat distance here would generate an unused set of textures.
   const repeatFor = (area?: TerrainAreaV2) => natural && (!area || usesNaturalSurfaceColor(area))
     ? undefined : groundMaterial(pickPack(area?.packId), area).triple.repeatMeters
   const key = cache && !view.privacyMasks.length ? JSON.stringify([view.sourceId, view.audience, view.floor.id, grid.x, grid.z,
     footprint, ground.map(({ area, ring }) => [area.id, pickPack(area.packId).id, ring, area.priority, area.elevationMm, repeatFor(area)]),
-    water.map(({ ring }) => ring), pack.id, repeatFor()]) : undefined
+    water.map(({ ring }) => ring), pickPack().id, repeatFor()]) : undefined
   const cached = cache?.ground
   const templates: GroundPlan['pieces'] = []
+  const landHeight = draw?.landHeight ?? (() => 0)
   const heightAt = (x: number, z: number) => {
     const y = landHeight(x, z)
     recordStageEdge(grid, x, z, water.length ? y : undefined)
@@ -309,19 +367,46 @@ function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terr
   }
   function* addSurface(polygons: clipping.MultiPolygon, area?: TerrainAreaV2) {
     if (!polygons.length) return
-    const surface = sampledMesh(heightAt, repeatFor(area))
+    const [outer] = polygons[0]
+    if (!footprint.length && !water.length && polygons.length === 1 && polygons[0].length === 1 &&
+      openRing(outer).length === 4 && bounds.every(([x, z]) => outer.some(p => p[0] === x && p[1] === z)) &&
+      grid.x.every((x, i) => !i || Math.fround(x) > Math.fround(grid.x[i - 1])) &&
+      grid.z.every((z, i) => !i || Math.fround(z) > Math.fround(grid.z[i - 1]))) {
+      const geometry = yield* rectangularGround(grid.x, grid.z, landHeight, repeatFor(area))
+      if (key) templates.push({ areaId: area?.id, geometry: draw ? geometry.clone() : geometry })
+      yield
+      draw?.addGround(geometry, area)
+      return
+    }
+    const extent = polygons.map(([ring]) => ringBounds(ring))
+    const broad = extent.some(box => (box.maxX - box.minX) * (box.maxZ - box.minZ) > (maxX - minX) * (maxZ - minZ) / 4)
+    const surface = sampledMesh(heightAt, repeatFor(area), broad ? grid : undefined)
+    const cut = gridCutter(grid.x, grid.z)
     // Constrain triangles to room outlines so even a small, rotated floor stays flat right up to its walls.
     const pieces: clipping.MultiPolygon = []
     let outside = polygons
-    for (const room of footprint) {
+    const cuts: clipping.MultiPolygon = []
+    const boxes: TerrainBoundsM[] = []
+    const subtract = () => {
+      if (cuts.length) outside = clipping.difference(outside, ...cuts)
+      cuts.length = boxes.length = 0
+    }
+    for (const [index, room] of footprint.entries()) {
+      const bounds = roomBounds[index]
+      if (!extent.some(box => overlap(box, bounds))) continue
       yield
+      // Subtract disjoint rooms in one operation. Overlapping footprints
+      // still consume the available surface in the original document order.
+      if (boxes.length >= 64 || boxes.some(box => overlap(box, bounds))) subtract()
+      if (!outside.length) break
       const inside = clipping.intersection(outside, room)
       if (inside.length) {
         pieces.push(...inside)
-        outside = clipping.difference(outside, room)
+        cuts.push(room)
+        boxes.push(bounds)
       }
-      if (!outside.length) break
     }
+    subtract()
     let sliceStart = 0
     for (const piece of [...pieces, ...outside]) {
       yield
@@ -329,17 +414,27 @@ function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terr
       if (water.length) for (const point of points) grid.boundaryPoints.push(point)
       for (let i = 0; i < indices.length; i += 3) {
         const triangle = [points[indices[i]], points[indices[i + 1]], points[indices[i + 2]]]
-        for (const row of gridStrips(triangle, 1, grid.z)) {
+        for (const row of cut.rows(triangle)) {
           if (surface.indices.length - sliceStart > 8192) {
             sliceStart = surface.indices.length
             yield
           }
-          for (const cell of gridStrips(row, 0, grid.x)) {
+          for (const cell of cut.cells(row)) {
             // Earcut triangles wind counterclockwise in plan, clockwise when viewed from above in Three.
-            const corners = cell.map(([x, z]): PlanPoint => [Math.fround(x), Math.fround(z)])
-            for (let j = 2; j < corners.length; j++) {
-              const a = corners[0], b = corners[j - 1], c = corners[j]
-              if (turn(a, b, c) > 0) surface.indices.push(surface.vertex(...a), surface.vertex(...c), surface.vertex(...b))
+            if (cell.length < 3) continue
+            const ax = Math.fround(cell[0][0]), az = Math.fround(cell[0][1])
+            let bx = Math.fround(cell[1][0]), bz = Math.fround(cell[1][1])
+            let first: number | undefined, last: number | undefined
+            for (let j = 2; j < cell.length; j++) {
+              const cx = Math.fround(cell[j][0]), cz = Math.fround(cell[j][1])
+              if ((bx - ax) * (cz - az) > (bz - az) * (cx - ax)) {
+                first ??= surface.vertex(ax, az)
+                const current = surface.vertex(cx, cz)
+                surface.indices.push(first, current, last ?? surface.vertex(bx, bz))
+                last = current
+              } else last = undefined
+              bx = cx
+              bz = cz
             }
           }
         }
@@ -348,35 +443,13 @@ function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terr
     if (!surface.indices.length) return
     yield
     const geometry = surface.geometry()
-    if (key) templates.push({ areaId: area?.id, geometry: geometry.clone() })
+    if (key) templates.push({ areaId: area?.id, geometry: draw ? geometry.clone() : geometry })
     yield
-    addGround(geometry, area)
-  }
-  function addGround(geometry: THREE.BufferGeometry, area?: TerrainAreaV2) {
-    tracker.trackGeometry(geometry)
-    geometries.push(geometry)
-    const naturalMaterial = natural && (!area || usesNaturalSurfaceColor(area)) ? natural.apply(geometry) : undefined
-    const material = naturalMaterial ?? texturedSurfaceMaterial(groundMaterial(pickPack(area?.packId), area).triple, tracker, view, area?.textureAssetId, mode, [3, 3], 0.5)
-    if (!naturalMaterial) {
-      const position = geometry.getAttribute('position'), normal = geometry.getAttribute('normal')
-      const colors = new Float32Array(position.count * 3)
-      for (let i = 0; i < position.count; i++) {
-        const ridge = THREE.MathUtils.smoothstep(position.getY(i) - datum, -2, 4)
-        const slope = THREE.MathUtils.clamp(1 - normal.getY(i), 0, 1)
-        colors[3 * i] = 0.95 + ridge * 0.09 - slope * 0.06
-        colors[3 * i + 1] = 0.94 + ridge * 0.11 - slope * 0.19
-        colors[3 * i + 2] = 0.93 + ridge * 0.08 - slope * 0.20
-      }
-      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
-      material.vertexColors = true
-    }
-    const mesh = addMesh(group, 'terrain-ground', geometry, material)
-    mesh.castShadow = false
-    if (naturalMaterial) mesh.userData.naturalSurface = true
-    if (area) mesh.userData.terrainId = area.id
+    draw?.addGround(geometry, area)
   }
   let outline: clipping.MultiPolygon
   if (cached && cached.key === key) {
+    if (!draw) return
     outline = cached.outline
     grid.boundaryPoints = cached.boundary.slice()
     const byId = new Map(ground.map(({ area }) => [area.id, area]))
@@ -390,7 +463,7 @@ function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terr
       yield
       updateSurfaceNormals(geometry)
       yield
-      addGround(geometry, piece.areaId === undefined ? undefined : byId.get(piece.areaId))
+      draw.addGround(geometry, piece.areaId === undefined ? undefined : byId.get(piece.areaId))
     }
   } else {
     // Paint only the winning area at a point. Equal-height paint never needs a Z offset.
@@ -408,6 +481,30 @@ function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terr
     yield* addSurface(remaining)
     if (cache && key) cache.ground = { key, outline, boundary: grid.boundaryPoints.slice(), pieces: templates }
   }
+  return outline
+}
+
+function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: TerrainRegion[], water: TerrainRegion[],
+  terrain: TerrainProviderV2, grid: TerrainGrid, tracker: ResourceTracker, mode: SurfaceTextureMode,
+  roadJoins: ReadonlyMap<PathV2, RoadJoins>, natural: NaturalGround | undefined, needGrassContact: boolean,
+  landHeight: TerrainProviderV2['getGroundHeightAt'], cache: TerrainMeshCache | undefined, pickPack: PackResolver) {
+  const geometries: THREE.BufferGeometry[] = []
+  function addGround(geometry: THREE.BufferGeometry, area?: TerrainAreaV2) {
+    tracker.trackGeometry(geometry)
+    geometries.push(geometry)
+    const naturalMaterial = natural && (!area || usesNaturalSurfaceColor(area)) ? natural.apply(geometry) : undefined
+    const material = naturalMaterial ?? texturedSurfaceMaterial(groundMaterial(pickPack(area?.packId), area).triple, tracker, view, area?.textureAssetId, mode, [3, 3], 0.5)
+    if (!naturalMaterial) {
+      tintGround(geometry, view.floor.elevationMm / 1000)
+      material.vertexColors = true
+    }
+    const mesh = addMesh(group, 'terrain-ground', geometry, material)
+    mesh.castShadow = false
+    if (naturalMaterial) mesh.userData.naturalSurface = true
+    if (area) mesh.userData.terrainId = area.id
+  }
+  const outline = yield* cutGround(view, ground, water, grid, pickPack, cache, { landHeight, addGround })
+  if (!outline) return
   yield
   return {
     road: roadGroundFacets(view, grid, geometries, terrain, outline, roadJoins),
@@ -1032,9 +1129,12 @@ function buildBridge(
     material.color.multiplyScalar(tone)
     return material
   })
-  const stone = bridgeStyle?.stoneAbutments ? surfaceMaterial({
-    ...pack.getSurfaceMaterial(THREE, 'stone-floor'), roughness: 0.94,
-    ...(bridgeStyle.abutmentColor && { color: bridgeStyle.abutmentColor, map: undefined }),
+  const stoneSurface = bridgeStyle?.stoneAbutments ? pack.getSurfaceMaterial(THREE, 'stone-floor') : undefined
+  const stone = bridgeStyle?.stoneAbutments && stoneSurface ? surfaceMaterial({
+    ...stoneSurface, roughness: 0.94,
+    ...(bridgeStyle.abutmentColor && (stoneSurface.normalMap
+      ? { color: '#ece5d8' }
+      : { color: bridgeStyle.abutmentColor, map: undefined })),
   }, tracker) : undefined
   const count = THREE.MathUtils.clamp(Math.round((deckEnd - deckStart) / 0.25), 2, 384)
   const spacing = (deckEnd - deckStart) / count
@@ -1245,6 +1345,29 @@ interface GroundPatch {
   plateau: PlanRing
   top: number
   feet: number[]
+  bounds: TerrainBoundsM
+}
+
+function overlap(a: TerrainBoundsM, b: TerrainBoundsM) {
+  return a.minX < b.maxX && b.minX < a.maxX && a.minZ < b.maxZ && b.minZ < a.maxZ
+}
+
+function ringBounds(...rings: PlanRing[]): TerrainBoundsM {
+  let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity
+  for (const ring of rings) for (const [x, z] of ring) {
+    minX = Math.min(minX, x)
+    minZ = Math.min(minZ, z)
+    maxX = Math.max(maxX, x)
+    maxZ = Math.max(maxZ, z)
+  }
+  return { minX, minZ, maxX, maxZ }
+}
+
+function patchBounds(outer: PlanRing, plateau: PlanRing) {
+  const { minX, minZ, maxX, maxZ } = outer === plateau ? ringBounds(outer) : ringBounds(outer, plateau)
+  // Cover the barycentric tolerance used at the sloped edge.
+  const pad = Math.max(1, maxX - minX, maxZ - minZ) * 3e-8
+  return { minX: minX - pad, minZ: minZ - pad, maxX: maxX + pad, maxZ: maxZ + pad }
 }
 
 function triangleHeight(x: number, z: number, a: PlanPoint, b: PlanPoint, c: PlanPoint, ay: number, by: number, cy: number): number | undefined {
@@ -1316,13 +1439,7 @@ export function* buildTerrainSteps(
   const natural = yield* createNaturalGround(view, bounds, tracker, previous)
   yield
   const needGrass = includePlinth && Boolean(natural && natural.settings.grass.density > 0)
-  const regions = view.terrainAreas.toSorted((a, b) => a.priority - b.priority).flatMap(area => {
-    const ring = footprintRing(area.polygonMm)
-    if (ringArea(ring) < 0) ring.reverse()
-    return ring.length >= 3 ? [{ area, ring, y: area.elevationMm / 1000 + area.priority * 0.002 }] : []
-  })
-  const ground = regions.filter(region => region.area.kind === 'ground')
-  const water = regions.filter(region => region.area.kind === 'water')
+  const { regions, ground, water } = terrainRegions(view)
   // The clipped land owns its shoreline vertices. Float32 rounding must never assign
   // some of those vertices the water polygon's elevation.
   const landHeight = sampled && water.length ? createTerrainProvider({ ...view, paths: [], terrainAreas: ground.map(region => region.area) }).getGroundHeightAt
@@ -1331,6 +1448,8 @@ export function* buildTerrainSteps(
   const groundHeight: GroundHeight = sampled?.getGroundHeightAt ?? ((x, z) => {
     let height: number | undefined
     for (const patch of patches) {
+      const { minX, minZ, maxX, maxZ } = patch.bounds
+      if (x < minX || x > maxX || z < minZ || z > maxZ) continue
       const y = patchHeight(patch, x, z)
       if (y !== undefined) height = Math.max(height ?? -Infinity, y)
     }
@@ -1339,13 +1458,14 @@ export function* buildTerrainSteps(
     return height
   })
   const fluid = createFluidRendering(view, water, pack, tracker, quality, groundHeight, meshes?.fluid)
+  yield
   const pierBottom = Math.min(datum - 0.8, fluid.lowestBed)
   const lowestSampleMm = view.floor.heightfield?.rleMm.reduce((low, value, i) => i % 2 ? Math.min(low, value) : low, 0) ?? 0
   const plinthTop = Math.min(datum + lowestSampleMm / 1000, ...ground.map(region => region.y), fluid.lowestBed,
     ...view.rooms.map(room => room.elevationMm / 1000), ...view.walls.map(wall => wall.elevationMm / 1000),
     ...view.paths.map(path => path.kind === 'bridge' ? pierBottom : Math.min(path.elevationMm,
       path.fromElevationMm ?? path.elevationMm, path.toElevationMm ?? path.elevationMm) / 1000))
-  const base = includePlinth && stageMode === 'plinth' ? addPlinth(group, view, plinthTop, pack, tracker, Boolean(natural)) : undefined
+  const base = includePlinth && stageMode === 'plinth' ? yield* addPlinth(group, view, plinthTop, pack, tracker, Boolean(natural)) : undefined
   const holes = water.map(({ ring }) => [ring])
   // Continuous landscapes have no exposed vertical edge. Avoid painting a
   // set of procedural soil textures unless a skirt will actually use it.
@@ -1375,7 +1495,7 @@ export function* buildTerrainSteps(
   let roadSurface: RoadGround | undefined
   let grassContact: GroundHeight = groundHeight
   if (sampled && grid) {
-    const contact = yield* buildSampledGround(group, view, ground, water, sampled, grid, pack, tracker, surfaceTextureMode, joins, natural, needGrass,
+    const contact = yield* buildSampledGround(group, view, ground, water, sampled, grid, tracker, surfaceTextureMode, joins, natural, needGrass,
       landHeight ?? sampled.getGroundHeightAt, meshes, pickPack)
     roadSurface = contact?.road
     grassContact = contact?.grass ?? groundHeight
@@ -1383,9 +1503,21 @@ export function* buildTerrainSteps(
     const drawOrder = ground.sort((a, b) => a.y - b.y)
     const townPaint = drawOrder.some(({ area }) => area.townSurface && pickPack(area.packId).getTownGroundMaterial)
     for (const [index, { area, ring, y }] of drawOrder.entries()) {
+      yield
       const naturalArea = natural && usesNaturalSurfaceColor(area) ? natural : undefined
       const triple = naturalArea ? undefined : groundMaterial(pickPack(area.packId), area).triple
       const fallback = triple && texturedSurfaceMaterial(triple, tracker, view, area.textureAssetId, surfaceTextureMode, [3, 3], 0.5)
+      const finish = (geometry: THREE.BufferGeometry) => {
+        if (naturalArea) return naturalArea.apply(geometry)
+        // Keep the same shader as the tinted relief through the first
+        // sculpt and its undo. White leaves the authored flat colour intact.
+        if (meshes?.editable && view.audience === 'gm') {
+          const white = new Uint8Array(geometry.getAttribute('position').count * 3).fill(255)
+          geometry.setAttribute('color', new THREE.BufferAttribute(white, 3, true))
+          fallback!.vertexColors = true
+        }
+        return fallback!
+      }
       // Flat paint at the same authored height has a single visible owner. Keep the original
       // rings for raised edges and contact sampling so roads still meet the actual ground.
       const covers = townPaint ? drawOrder.flatMap(({ area: higher, ring: cover }, order) => {
@@ -1402,7 +1534,7 @@ export function* buildTerrainSteps(
         const visible = covers.length ? clipping.difference(deck, ...covers).map(piece => piece.map(openRing)) : [deck]
         for (const piece of visible) {
           const geometry = surfaceGeometry(piece, y, triple?.repeatMeters)
-          const mesh = addMesh(group, 'terrain-ground', geometry, naturalArea?.apply(geometry) ?? fallback!)
+          const mesh = addMesh(group, 'terrain-ground', geometry, finish(geometry))
           mesh.userData.terrainId = area.id
           mesh.castShadow = false
           if (naturalArea) mesh.userData.naturalSurface = true
@@ -1411,7 +1543,7 @@ export function* buildTerrainSteps(
           const strip = ringStrip(outer, plateau, support, y, triple?.repeatMeters, ringArea(outer) < 0)
           // Continue the plateau's plan-space texture across the bevel without a seam.
           if (triple) tileInPlan(strip, triple.repeatMeters)
-          const bevel = addMesh(group, 'sloped-ground-skirt', strip, naturalArea?.apply(strip) ?? fallback!)
+          const bevel = addMesh(group, 'sloped-ground-skirt', strip, finish(strip))
           bevel.userData.terrainId = area.id
           if (naturalArea) bevel.userData.naturalSurface = true
         }
@@ -1424,7 +1556,7 @@ export function* buildTerrainSteps(
             else skirt.dispose()
           }
         }
-        patches.push({ outer, plateau, feet, top: y })
+        patches.push({ outer, plateau, feet, top: y, bounds: patchBounds(outer, plateau) })
       }
     }
     if (natural && bounds.minX < bounds.maxX && bounds.minZ < bounds.maxZ) {

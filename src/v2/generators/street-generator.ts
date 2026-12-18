@@ -87,12 +87,38 @@ function addRiversideScenery(district: WorldStore, floorId: string, width: numbe
   const snapshot = district.getSnapshot()
   const river = snapshot.terrainAreas.find(area => area.id === 'riverside')!
   const selected: Omit<PropV2, 'id'>[] = []
-  const types = [
+  const types: readonly {
+    category: PropV2['category']
+    name: string
+    sizeMm: PropV2['sizeMm']
+    target: number
+    layer?: PropV2['layer']
+    isDecoration?: boolean
+    seed?: number
+  }[] = [
     { category: 'stone-well', name: '河畔石井', sizeMm: { width: 1350, depth: 1350, height: 2150 }, target: 0.34 },
     { category: 'notice-board', name: '河畔告示栏', sizeMm: { width: 1350, depth: 360, height: 2050 }, target: 0.74 },
-    { category: 'handcart', name: '河畔手推车', sizeMm: { width: 1750, depth: 1050, height: 980 }, target: 0.20 },
-  ] as const
-  for (const [index, { category, name, sizeMm, target }] of types.entries()) {
+    { category: 'handcart', name: '河畔手推车', sizeMm: { width: 1750, depth: 1050, height: 980 }, target: 0.20, seed: 3 },
+    { category: 'market-stall', name: '河畔摊位', sizeMm: { width: 2200, depth: 1300, height: 2550 }, target: 0.62, seed: 11 },
+    { category: 'barrel', name: '河岸木桶', sizeMm: { width: 650, depth: 650, height: 900 }, target: 0.42, seed: 5 },
+    { category: 'crate', name: '河岸货箱', sizeMm: { width: 820, depth: 640, height: 620 }, target: 0.44, seed: 13 },
+    { category: 'crate', name: '河岸果蔬箱', sizeMm: { width: 820, depth: 640, height: 620 }, target: 0.58, seed: 29 },
+    { category: 'barrel', name: '桥畔木桶', sizeMm: { width: 650, depth: 650, height: 900 }, target: 0.60, seed: 7 },
+    { category: 'boulder', name: '河岸青石', sizeMm: { width: 1150, depth: 980, height: 780 }, target: 0.46, layer: 'ground', isDecoration: true, seed: 2 },
+    { category: 'shrub', name: '桥畔花灌木', sizeMm: { width: 1300, depth: 1300, height: 1000 }, target: 0.56, layer: 'ground', isDecoration: true, seed: 3 },
+    { category: 'wooden-fence', name: '河岸木栅栏', sizeMm: { width: 2000, depth: 220, height: 1020 }, target: 0.28, seed: 2 },
+    { category: 'wooden-fence', name: '河岸木栅栏', sizeMm: { width: 2000, depth: 220, height: 1020 }, target: 0.70, seed: 4 },
+    { category: 'shrub', name: '河岸灌木', sizeMm: { width: 1350, depth: 1350, height: 1050 }, target: 0.31, layer: 'ground', isDecoration: true, seed: 1 },
+    { category: 'shrub', name: '河岸花灌木', sizeMm: { width: 1450, depth: 1450, height: 1100 }, target: 0.48, layer: 'ground', isDecoration: true, seed: 2 },
+    { category: 'shrub', name: '河岸灌木', sizeMm: { width: 1250, depth: 1250, height: 950 }, target: 0.66, layer: 'ground', isDecoration: true, seed: 5 },
+    { category: 'shrub', name: '河岸花灌木', sizeMm: { width: 1400, depth: 1400, height: 1080 }, target: 0.78, layer: 'ground', isDecoration: true, seed: 8 },
+    { category: 'flower-patch', name: '野花丛', sizeMm: { width: 1100, depth: 1100, height: 420 }, target: 0.38, layer: 'ground', isDecoration: true, seed: 3 },
+    { category: 'flower-patch', name: '野花丛', sizeMm: { width: 1100, depth: 1100, height: 420 }, target: 0.54, layer: 'ground', isDecoration: true, seed: 9 },
+    { category: 'grass-tuft', name: '草丛', sizeMm: { width: 1100, depth: 1100, height: 520 }, target: 0.36, layer: 'ground', isDecoration: true, seed: 4 },
+    { category: 'grass-tuft', name: '草丛', sizeMm: { width: 1200, depth: 1200, height: 560 }, target: 0.52, layer: 'ground', isDecoration: true, seed: 12 },
+    { category: 'grass-tuft', name: '草丛', sizeMm: { width: 1050, depth: 1050, height: 480 }, target: 0.68, layer: 'ground', isDecoration: true, seed: 17 },
+  ]
+  for (const [index, { category, name, sizeMm, target, layer = 'object', isDecoration, seed }] of types.entries()) {
     const radius = sceneryRadius({ sizeMm })
     const candidates: PointMm[] = []
     if (court && index === 0) {
@@ -113,14 +139,17 @@ function addRiversideScenery(district: WorldStore, floorId: string, width: numbe
       if (positionMm.x < radius + 400 || positionMm.x > width - radius - 400
         || positionMm.y < radius + 400 || positionMm.y > height - radius - 400) continue
       if (court && index === 0 && (!pointInPolygonMm(positionMm, court) || distanceToGreenEdge(positionMm, court) <= radius + 140)) continue
+      if (court && index > 0 && pointInPolygonMm(positionMm, court) && distanceToGreenEdge(positionMm, court) <= radius + 140) continue
       if (pointInPolygonMm(positionMm, river.polygonMm) || distanceToGreenEdge(positionMm, river.polygonMm) <= radius + 350) continue
       if (snapshot.paths.some(path => nearestOnStreet(positionMm, path).distMm <= radius + path.widthMm / 2 + 350)) continue
       if ([...snapshot.props, ...selected].some(other => Math.hypot(other.positionMm.x - positionMm.x, other.positionMm.y - positionMm.y)
         <= radius + sceneryRadius(other) + 200)) continue
       if (snapshot.rooms.some(room => pointInPolygonMm(positionMm, room.polygonMm))) continue
       if (snapshot.walls.some(wall => distancePointToSegmentMm(positionMm, wall.startMm, wall.endMm).distMm <= radius + 1100)) continue
+      const aligned = category === 'wooden-fence' || category === 'wooden-bench' || category === 'market-stall' || category === 'notice-board'
       const prop: Omit<PropV2, 'id'> = { floorId, category, name, nameOrigin: 'generated', positionMm, sizeMm,
-        elevationMm: 0, rotationDeg: index * 27, visibility: 'public', layer: 'object', modelSeed: 19 }
+        elevationMm: 0, rotationDeg: aligned ? (positionMm.y < waterY ? 0 : 180) : (index * 37) % 360,
+        visibility: 'public', layer, ...(isDecoration && { isDecoration: true }), modelSeed: seed ?? 19 }
       const trial = { ...snapshot, props: [...snapshot.props, ...selected.map((item, i) => ({ ...item, id: `candidate-${i}` })),
         { ...prop, id: `candidate-${selected.length}` }] }
       if (computeClearanceWarnings(filterWorldForAudience(trial, 'gm', floorId)).length) continue

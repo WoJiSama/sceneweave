@@ -141,6 +141,15 @@ export function paintRainFilm(ctx: CanvasRenderingContext2D, view: WorldViewV2, 
     cache.key = key
   }
   const { x, y, width, height } = view.boundsMm
+  // Avoid compiling a bicubic upscaler just for the one-frame coarse film.
+  // The finished sheet and synchronous exports use the caller's quality.
+  if (cache.pending) {
+    ctx.save()
+    ctx.imageSmoothingQuality = 'low'
+    ctx.drawImage(sheet, x, y, width, height)
+    ctx.restore()
+    return
+  }
   ctx.drawImage(sheet, x, y, width, height)
 }
 

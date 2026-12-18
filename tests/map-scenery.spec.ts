@@ -153,6 +153,40 @@ test('planting a painted patch respects preview, cancel, controls, undo and redo
   expect(await blueprint(page)).toEqual(planted)
 })
 
+for (const mode of ['play', 'reduce', 'pause'] as const) {
+  test(`a numbered house respects ${mode} motion without changing the undo record`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: mode === 'reduce' ? 'reduce' : 'no-preference' })
+    await blank(page)
+    if (mode === 'pause') await button(page, '2D 环境动态').click()
+    const before = await blueprint(page)
+    await button(page, '工具：房间').click()
+    await button(page, '编号建房').click()
+    await page.getByLabel('房型编号').fill('200000000')
+    const scales = await page.evaluateHandle(() => {
+      const sizes: number[] = []
+      const apply = CanvasRenderingContext2D.prototype.transform
+      CanvasRenderingContext2D.prototype.transform = function (a, b, c, d, x, y) {
+        if (this.canvas.classList.contains('sw-canvas2d') && a === d && !b && !c && a !== 1) sizes.push(a)
+        apply.call(this, a, b, c, d, x, y)
+      }
+      return sizes
+    })
+    await button(page, '放置这栋').click()
+    await expect(page.locator('.sw-map-counts')).toContainText('房间 1')
+    if (mode === 'play') await expect.poll(() => scales.evaluate(values => values.some(v => v < 1))).toBe(true)
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    const after = await blueprint(page)
+    expect(after.buildings).toHaveLength(1)
+    if (mode !== 'play') expect(await scales.jsonValue()).toEqual([])
+    await scales.evaluate(values => { values.length = 0 })
+    await button(page, '撤销').click()
+    expect(await blueprint(page)).toEqual(before)
+    await button(page, '重做').click()
+    expect(await blueprint(page)).toEqual(after)
+    expect(await scales.jsonValue()).toEqual([])
+  })
+}
+
 test('a numbered house can be rotated, placed, moved off an occupied site and kept private', async ({ page }) => {
   await blank(page)
   await button(page, '工具：房间').click()

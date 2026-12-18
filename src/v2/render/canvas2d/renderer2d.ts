@@ -2033,7 +2033,13 @@ function drawOpening(ctx: Context, opening: OpeningV2, thickness: number, angle:
   ctx.restore()
 }
 
-function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: number, tactical: boolean): void {
+function scalePlacement(ctx: Context, placement: EnvironmentMotion2D['placement'], id: string) {
+  const part = placement?.get(id)
+  if (part) ctx.transform(part.scale, 0, 0, part.scale, part.xMm * (1 - part.scale), part.yMm * (1 - part.scale))
+}
+
+function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: number, tactical: boolean,
+  placement?: EnvironmentMotion2D['placement']): void {
   const style = view.environment.artStyle2D
   const c = palettes[style]
   if (style !== 'lineArt') {
@@ -2042,6 +2048,7 @@ function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: nu
     ctx.translate(pixel * 2, pixel * 3)
     for (const { wall, angle, bands } of spans) {
       ctx.save()
+      scalePlacement(ctx, placement, wall.id)
       ctx.translate(wall.startMm.x, wall.startMm.y)
       ctx.rotate(angle)
       for (const [lo, hi] of bands) ctx.fillRect(lo, -wall.thicknessMm / 2, hi - lo, wall.thicknessMm)
@@ -2056,6 +2063,7 @@ function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: nu
     const paint = tactical ? '#27363e' : hatch ? (pattern(ctx, hatch, TILE_PX) ?? c.stone)
       : materialPaint(ctx, wood ? 'wood-floor' : wall.style === 'ruins-stone' ? 'basalt-floor' : 'stone-floor', style)
     ctx.save()
+    scalePlacement(ctx, placement, wall.id)
     ctx.translate(wall.startMm.x, wall.startMm.y)
     ctx.rotate(angle)
     for (const [lo, hi] of bands) {
@@ -2152,6 +2160,9 @@ function drawLight(ctx: Context, center: PointMm, glow: PropGlowV2, strength: nu
   }
   ctx.globalAlpha = Math.min(0.42, (1 - Math.exp(-glow.intensity * 0.45)) * strength * 0.65)
   if (editor && ctx.canvas?.ownerDocument) {
+    // The smooth falloff needs only bilinear sampling. High quality filtering
+    // can compile a new shader for the first clipped, enlarged screen blend.
+    ctx.imageSmoothingQuality = 'low'
     ctx.drawImage(lightImage(ctx.canvas.ownerDocument, glow.color), center.x - radius, center.y - radius, radius * 2, radius * 2)
   } else {
     ctx.fillStyle = lightGradient(ctx, center.x, center.y, radius, glow.color)
@@ -2789,7 +2800,8 @@ function nearBounds(point: PointMm, bounds: BoundsMm, margin: number): boolean {
 }
 
 function drawHighlights(ctx: Context, view: WorldViewV2, visible: BoundsMm, selectedIds: ReadonlySet<Id>,
-  hoveredId: Id | null | undefined, props: readonly PropV2[], pixel: number, replacements?: PositionedReplacements): void {
+  hoveredId: Id | null | undefined, props: readonly PropV2[], pixel: number, replacements?: PositionedReplacements,
+  placement?: EnvironmentMotion2D['placement']): void {
   const ids = new Set(selectedIds)
   if (hoveredId) ids.add(hoveredId)
   if (!ids.size) return
@@ -2821,6 +2833,7 @@ function drawHighlights(ctx: Context, view: WorldViewV2, visible: BoundsMm, sele
     const mask = masks.find(mask => mask.id === id)
     if (!polygon && !path && !wall && !mask) continue
     ctx.save()
+    scalePlacement(ctx, placement, id)
     ctx.strokeStyle = selectedIds.has(id) ? SELECTION : '#f6e9cf'
     ctx.lineWidth = (selectedIds.has(id) ? 1.8 : 1.15) * pixel
     ctx.setLineDash([5 * pixel, 3 * pixel])
@@ -3197,6 +3210,10 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       ctx.fillStyle = '#142232'
       ctx.beginPath()
       for (const wall of queryWalls(view.walls, visible, reach)) {
+        if (motion?.placement) {
+          ctx.save()
+          scalePlacement(ctx, motion.placement, wall.id)
+        }
         const { startMm: a, endMm: b } = wall
         const travel = Math.min(reach, wall.heightMm * 0.38 * sun.length)
         const dx = sun.shadowX * travel, dy = sun.shadowY * travel
@@ -3206,6 +3223,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
         ctx.lineTo(q.x + dx, q.y + dy)
         ctx.lineTo(p.x + dx, p.y + dy)
         ctx.closePath()
+        if (motion?.placement) ctx.restore()
       }
       ctx.fill()
       ctx.restore()
@@ -3213,6 +3231,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
 
     for (const room of rooms) {
       ctx.save()
+      scalePlacement(ctx, motion?.placement, room.id)
       ctx.beginPath()
       trace(ctx, room.polygonMm, true)
       if (room.purpose === 'district-exterior') {
@@ -3249,7 +3268,13 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       const tokenFootprint = prop.token && getTokenFootprintMm(prop.token, grid)
       const source = texture(prop.textureAssetId, !!prop.token)
       const image = source && trees?.crowns.has(prop) && 'naturalWidth' in source ? crownImage(ctx, source, prop, pixel) : source
+      const placing = motion?.placement?.has(prop.id)
+      if (placing) {
+        target.save()
+        scalePlacement(target, motion?.placement, prop.id)
+      }
       drawProp(target, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion)
+      if (placing) target.restore()
     }
     if (trees) trees.paint(paint)
     else if (motion && !transparent && props.length >= 256 &&
@@ -3258,8 +3283,20 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       // canopy does not change a single tree or the order they are drawn in.
       const canopy = props.findIndex(p => p.layer === 'canopy')
       const separate = canopy >= 0 && canopy < 256 && props.length - canopy >= 256
-      if (separate) for (let i = 0; i < canopy; i++) paint(props[i])
-      const cached = separate && canopy ? props.slice(canopy) : props
+      let start = separate ? canopy : 0, end = props.length
+      // Keep one contiguous static run in the bitmap. Moving a symbol to
+      // the front would incorrectly draw it over the surrounding canopy.
+      const placement = motion.placement
+      if (placement) {
+        const first = props.findIndex((p, i) => i >= start && placement.has(p.id))
+        if (first >= 0) {
+          const last = props.findLastIndex(p => placement.has(p.id))
+          if (first - start >= end - last - 1) end = first
+          else start = last + 1
+        }
+      }
+      for (let i = 0; i < start; i++) paint(props[i])
+      const cached = start || end !== props.length ? props.slice(start, end) : props
       const highlights = cached.filter(p => selectedIds.has(p.id) || p.id === options.hoveredId)
         .map(p => [p.id, selectedIds.has(p.id), p.id === options.selectedId || p.id === options.selectedItem?.id])
       motion.cache.props.draw(ctx, [view.audience, view.packId, cached, style, pixel, sun, view.floor.elevationMm, highlights,
@@ -3287,15 +3324,19 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
         }
         if (stamp) target.restore()
       }, bounds)
+      for (let i = end; i < props.length; i++) paint(props[i])
     } else for (const prop of props) paint(prop)
     const walls = queryWalls(view.walls, visible, 27 * pixel)
-    const paintWalls = (target: Context) => drawWalls(target, walls.map(wallSpan).filter(span => span !== null), paintView, pixel, tactical)
-    if (motion && !transparent && walls.length >= 64) {
+    const paintWalls = (target: Context) => drawWalls(target, walls.map(wallSpan).filter(span => span !== null), paintView, pixel, tactical, motion?.placement)
+    // Even one wall pattern can move the whole animated canvas to software
+    // rendering. Isolate it before capturing the grass and water layers.
+    if (motion && !transparent && walls.length && (walls.length >= 64 || useNature || terrain.some(area => area.kind === 'water'))
+      && !(motion.placement && walls.some(wall => motion.placement?.has(wall.id)))) {
       const { minute, lamps } = settings.light
       motion.cache.walls.draw(ctx, [view.audience, walls, style, pixel, tactical, view.environment.timeOfDay, minute, lamps], paintWalls)
     } else paintWalls(ctx)
     if (!tactical) drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements)
-    drawHighlights(ctx, view, visible, selectedIds, options.hoveredId, props, pixel, replacements)
+    drawHighlights(ctx, view, visible, selectedIds, options.hoveredId, props, pixel, replacements, motion?.placement)
     if (drawers && cssToBitmap) {
       const frame = { ...viewport, centerMm: { ...centerMm } }
       let overlayView = replacements ? { ...view,
@@ -3362,7 +3403,17 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
         ctx.globalAlpha = 1
         ctx.globalCompositeOperation = 'source-over'
         ctx.setLineDash([])
-        if (preview?.handles?.length) drawHandles(ctx, preview.handles)
+        if (preview?.handles?.length) {
+          const id = options.selectedItem?.id ?? options.selectedId ?? options.selectedItems?.[0]?.id
+          const part = id && motion?.placement?.get(id)
+          if (part) {
+            const pivot = worldMmToScreen({ x: part.xMm, y: part.yMm }, viewport)
+            ctx.save()
+            ctx.transform(part.scale, 0, 0, part.scale, pivot.x * (1 - part.scale), pivot.y * (1 - part.scale))
+            drawHandles(ctx, preview.handles)
+            ctx.restore()
+          } else drawHandles(ctx, preview.handles)
+        }
         if (guide) drawSnapGuide(ctx, guide, viewport)
         const anchor = expansion?.pointMm ?? preview?.hud?.pointMm ?? guide?.pointMm
         if (anchor) {

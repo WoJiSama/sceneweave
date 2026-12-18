@@ -5,6 +5,7 @@
 !.env.example
 local-data/
 work/
+public/assets/packs/
 /docs/evidence/
 node_modules/
 dist/

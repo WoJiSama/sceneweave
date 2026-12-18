@@ -1,0 +1,215 @@
+import * as THREE from 'three'
+import type { BuildingStamp } from '@sceneweave/core'
+import type { PackResolver } from './pack-context.js'
+import { clonePackAssetScene, getPackAssetManifest, isPackAssetInstalled, loadPackAssetScene } from './prop-adapter.js'
+import { prepareArchitectureDetail } from './architecture-details.js'
+import type { ResourceTracker } from './resource-tracker.js'
+
+export { isPackAssetInstalled }
+
+export type ArchAssetSlot =
+  | 'chimney'
+  | 'dormer'
+  | 'gable-supports'
+  | 'corbel'
+  | 'door-frame'
+  | 'door-leaf'
+  | 'window-wide'
+  | 'window-thin'
+  | 'shutters-wide'
+  | 'shutters-thin'
+  | 'vine'
+  | 'balcony'
+
+export interface ArchAssetBounds {
+  min: THREE.Vector3
+  max: THREE.Vector3
+  size: THREE.Vector3
+  center: THREE.Vector3
+}
+
+const boundsCache = new WeakMap<THREE.Group, ArchAssetBounds>()
+
+function archBounds(scene: THREE.Group): ArchAssetBounds {
+  let bounds = boundsCache.get(scene)
+  if (!bounds) {
+    const box = new THREE.Box3().setFromObject(scene)
+    bounds = {
+      min: box.min.clone(),
+      max: box.max.clone(),
+      size: box.getSize(new THREE.Vector3()),
+      center: box.getCenter(new THREE.Vector3()),
+    }
+    boundsCache.set(scene, bounds)
+  }
+  return bounds
+}
+
+function hashIndex(seed: number, count: number): number {
+  if (count <= 1) return 0
+  let h = (seed ^ 0x45d9f3b) | 0
+  h = Math.imul(h ^ (h >>> 16), 0x45d9f3b)
+  h = Math.imul(h ^ (h >>> 16), 0x45d9f3b)
+  return ((h ^ (h >>> 16)) >>> 0) % count
+}
+
+/** Fetch the same door/window variants as the placement, while the GM is
+ * inspecting the preview. Roof accents also depend on the eventual room
+ * ID. Limit speculative variants and leave the rest to the normal loader. */
+export async function preloadBuildingDetails(houses: readonly BuildingStamp[], resolve: PackResolver,
+  ready: (model: THREE.Group) => void, live: () => boolean) {
+  const limit = 16
+  const urls = new Set<string>()
+  for (const { room, frontage, roof, openings } of houses.slice(0, 12)) {
+    if (!live() || urls.size >= limit) break
+    if (!frontage) continue
+    const pack = resolve(room.packId)
+    if (!isPackAssetInstalled(pack.id)) continue
+    const style = pack.getTownFrontageStyle?.()
+    if (style?.windowStyle !== 'medieval-mullion') continue
+    const files = (await getPackAssetManifest(pack.id))?.architecture
+    if (!files || !live()) continue
+    const queue = (slot: ArchAssetSlot, index: number) => {
+      const file = files[slot]?.[index]
+      if (file && urls.size < limit) urls.add(`assets/packs/${pack.id}/${file}`)
+    }
+    const seed = frontage.facadeSeed ?? 0
+    for (const opening of openings) {
+      const center = opening.centerOffsetMm / 1000
+      if (opening.kind === 'door') {
+        const variant = seed + Math.round(center * 13)
+        queue('door-frame', hashIndex(variant, files['door-frame']?.length ?? 0))
+        queue('door-leaf', hashIndex(variant + 3, files['door-leaf']?.length ?? 0))
+      } else if (opening.widthMm <= 1250) {
+        const wide = opening.widthMm >= 850
+        const slot = wide ? 'window-wide' : 'window-thin'
+        const index = hashIndex(seed + Math.round(center * 10), files[slot]?.length ?? 0)
+        queue(slot, index)
+        const shutters = wide ? 'shutters-wide' : 'shutters-thin'
+        if (files[slot]?.length) queue(shutters, index % (files[shutters]?.length || 1))
+      }
+    }
+    if (roof.style === 'gable') {
+      queue('dormer', 0)
+      queue('gable-supports', 0)
+    }
+    if (roof.style !== 'none') {
+      queue('chimney', 0)
+      queue('chimney', 1)
+    }
+    if (frontage.storeys > 1) queue('corbel', 0)
+    if (style.cornerStyle === 'timber-post') queue('vine', 0)
+  }
+  if (!live()) return
+  await Promise.all([...urls].map(async url => {
+    const model = await loadPackAssetScene(url)
+    if (model && live()) ready(model)
+  }))
+}
+
+function prepareClone(proto: THREE.Group, name: string, parent: THREE.Object3D, tracker: ResourceTracker): THREE.Group {
+  // The pack's cached prototype must never inherit this viewport's light atlas.
+  const clone = tracker.trackObject(clonePackAssetScene(proto, tracker))
+  clone.name = name
+  clone.userData.ignorePlacement = true
+  const wallId = parent.userData.wallId
+  const normal = parent.userData.exteriorWallNormal
+  clone.traverse(node => {
+    node.userData.ignorePlacement = true
+    if (node instanceof THREE.Mesh) {
+      node.castShadow = true
+      node.receiveShadow = true
+      if (wallId !== undefined) node.userData.wallId = wallId
+      if (normal !== undefined) node.userData.exteriorWallNormal = normal
+    }
+  })
+  return clone
+}
+
+/**
+ * Asynchronously mount a pack-provided architectural detail `.glb` into `parent`.
+ * No-ops cleanly when the pack has no installed overlay manifest (e.g. offline, Node/Vitest, or other themes).
+ */
+export function mountArchAsset(
+  parent: THREE.Object3D,
+  packId: string,
+  slot: ArchAssetSlot,
+  seed: number,
+  tracker: ResourceTracker,
+  place: (instance: THREE.Group, bounds: ArchAssetBounds) => void,
+): void {
+  if (!isPackAssetInstalled(packId) || tracker.isDisposed()) return
+  const manifestPromise = getPackAssetManifest(packId)
+  if (!manifestPromise) return
+  void manifestPromise.then(async manifest => {
+    if (!manifest?.architecture || tracker.isDisposed()) return
+    const variants = manifest.architecture[slot]
+    if (!variants?.length) return
+    const rel = variants[hashIndex(seed, variants.length)]
+    const proto = await loadPackAssetScene(`assets/packs/${packId}/${rel}`)
+    if (!proto || tracker.isDisposed()) return
+    const bounds = archBounds(proto)
+    if (bounds.size.x <= 1e-4 || bounds.size.y <= 1e-4 || bounds.size.z <= 1e-4) return
+    const instance = prepareClone(proto, `arch-${slot}`, parent, tracker)
+    try {
+      const ready = prepareArchitectureDetail(parent, instance)
+      if (ready) await ready
+    } catch { return } // Keep the procedural detail on a failed GPU preparation.
+    if (tracker.isDisposed()) return
+    place(instance, bounds)
+    parent.add(instance)
+  })
+}
+
+/**
+ * Mount a matched primary + secondary pair (e.g. arched window + arched open shutters)
+ * using the exact same variant index and shared primary bounding box.
+ */
+export function mountPairedArchAssets(
+  parent: THREE.Object3D,
+  packId: string,
+  primarySlot: ArchAssetSlot,
+  secondarySlot: ArchAssetSlot,
+  seed: number,
+  tracker: ResourceTracker,
+  place: (primary: THREE.Group, secondary: THREE.Group | null, primaryBounds: ArchAssetBounds) => void,
+): void {
+  if (!isPackAssetInstalled(packId) || tracker.isDisposed()) return
+  const manifestPromise = getPackAssetManifest(packId)
+  if (!manifestPromise) return
+  void manifestPromise.then(async manifest => {
+    if (!manifest?.architecture || tracker.isDisposed()) return
+    const primaryList = manifest.architecture[primarySlot]
+    if (!primaryList?.length) return
+    const secondaryList = manifest.architecture[secondarySlot]
+    const index = hashIndex(seed, primaryList.length)
+    const primaryUrl = `assets/packs/${packId}/${primaryList[index]}`
+    const secondaryUrl = secondaryList?.length
+      ? `assets/packs/${packId}/${secondaryList[index % secondaryList.length]}`
+      : null
+    const [primaryProto, secondaryProto] = await Promise.all([
+      loadPackAssetScene(primaryUrl),
+      secondaryUrl ? loadPackAssetScene(secondaryUrl) : Promise.resolve(null),
+    ])
+    if (!primaryProto || tracker.isDisposed()) return
+    const bounds = archBounds(primaryProto)
+    if (bounds.size.x <= 1e-4 || bounds.size.y <= 1e-4 || bounds.size.z <= 1e-4) return
+    const primary = prepareClone(primaryProto, `arch-${primarySlot}`, parent, tracker)
+    const secondary = secondaryProto ? prepareClone(secondaryProto, `arch-${secondarySlot}`, parent, tracker) : null
+    try {
+      const a = prepareArchitectureDetail(parent, primary)
+      const b = secondary && prepareArchitectureDetail(parent, secondary)
+      if (a || b) await Promise.all([a, b])
+    } catch { return }
+    if (tracker.isDisposed()) return
+    place(primary, secondary, bounds)
+    parent.add(primary)
+    if (secondary) parent.add(secondary)
+  })
+}
+
+export function hideNamedChildren(parent: THREE.Object3D, names: ReadonlySet<string>): void {
+  for (const child of parent.children) {
+    if (names.has(child.name)) child.visible = false
+  }
+}

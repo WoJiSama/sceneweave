@@ -41,7 +41,14 @@ export function outdoorFilm(view: WorldViewV2, terrain: THREE.Group, tracker: Re
     }
   })
   let key = ''
-  return (drying: number, sun: { x: number; y: number; z: number }) => {
+  return (drying: number, sun: { x: number; y: number; z: number }, current = view) => {
+    // A dry in-place sculpt keeps these materials. Recompute exposure from
+    // the latest slopes when rain or drying is next enabled.
+    if (view.floor.heightfield !== current.floor.heightfield) {
+      view = current
+      field = undefined
+      key = ''
+    }
     amount.value = drying >= 100 ? 0 : 1
     const next = drying === 0 ? 'wet' : [drying, sun.x, sun.y, sun.z].join('/')
     if (!amount.value || key === next) return

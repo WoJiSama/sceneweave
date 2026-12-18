@@ -1,12 +1,15 @@
 import * as THREE from 'three'
 import type { FluidBoundarySegment, FluidProfile, FluidSample } from '@sceneweave/terrain'
-import type { ThreeThemePack } from './architecture.js'
+import type { PlanRing, ThreeThemePack } from './architecture.js'
 import type { FluidHeightSampler } from './fluid-bed.js'
 import type { ThreeQuality } from './prop-adapter.js'
 
 interface ExposedStone { x: number; z: number; radius: number }
 interface DecorationTransform { matrix: THREE.Matrix4; color: THREE.Color }
 type DecorationFlow = readonly [blocked: number, wake: number, acrossShift: number]
+export interface DecorationFlowCache {
+  previous?: { stones: readonly ExposedStone[]; values: Float32Array }
+}
 
 const { lerp, smoothstep } = THREE.MathUtils
 const stoneColors = ['#ae9672', '#9e967f', '#888477', '#827669', '#6e7065', '#c7ae84', '#908273', '#736658']
@@ -77,24 +80,37 @@ function addInstances(group: THREE.Group, name: string, instances: DecorationTra
   return mesh
 }
 
-function decorationFlow(stones: readonly ExposedStone[]) {
+function decorationFlow(stones: readonly ExposedStone[], points: PlanRing, samples: readonly FluidSample[], cache?: DecorationFlowCache) {
+  // Ground edits can lift a stone out of the water even with identical flow
+  // samples. Compare the actual exposed stones after all contact checks.
+  const previous = cache?.previous
+  if (previous && previous.stones.length === stones.length && stones.every(({ x, z, radius }, i) => {
+    const old = previous.stones[i]
+    return x === old.x && z === old.z && radius === old.radius
+  })) return previous.values
   const cellSize = 1.3
-  const cells = new Map<string, ExposedStone[]>()
+  const cells = new Map<number, Map<number, ExposedStone[]>>()
   const cellIndex = (value: number) => Math.floor(value / cellSize)
-  const index = (x: number, z: number) => x + ',' + z
   for (const stone of stones) {
-    const key = index(cellIndex(stone.x), cellIndex(stone.z))
-    if (!cells.has(key)) cells.set(key, [])
-    cells.get(key)!.push(stone)
+    const x = cellIndex(stone.x), z = cellIndex(stone.z)
+    let row = cells.get(z)
+    if (!row) cells.set(z, row = new Map())
+    let cell = row.get(x)
+    if (!cell) row.set(x, cell = [])
+    cell.push(stone)
   }
-  return (x: number, z: number, sample: FluidSample): DecorationFlow => {
+  function flowAt(x: number, z: number, sample: FluidSample): DecorationFlow {
     const tx = sample.flow.x, tz = sample.flow.y
     if (sample.speedMmPerSec < 25 || !stones.length) return [0, 0, 0]
     const ix = cellIndex(x), iz = cellIndex(z)
     let block = 0, wake = 0, shift = 0
     for (let j = iz - 1; j <= iz + 1; j++) {
+      const row = cells.get(j)
+      if (!row) continue
       for (let i = ix - 1; i <= ix + 1; i++) {
-        for (const rock of cells.get(index(i, j)) ?? []) {
+        const cell = row.get(i)
+        if (!cell) continue
+        for (const rock of cell) {
           const dx = x - rock.x, dz = z - rock.z
           const f = dx * tx + dz * tz, q = dx * -tz + dz * tx
           if (f < -0.68 || f > 1.28 || Math.abs(q) > 0.65) continue
@@ -112,11 +128,17 @@ function decorationFlow(stones: readonly ExposedStone[]) {
     }
     return [block, wake, THREE.MathUtils.clamp(shift, -0.45, 0.45)]
   }
+  const values = new Float32Array(points.length * 3)
+  if (stones.length) for (let i = 0; i < points.length; i++) {
+    values.set(flowAt(points[i][0], points[i][1], samples[i]), 3 * i)
+  }
+  if (cache && stones.length <= points.length) cache.previous = { stones, values }
+  return values
 }
 
 export function* addFluidDecorations(
   parent: THREE.Group, profile: FluidProfile, height: FluidHeightSampler, groundHeight: (x: number, z: number) => number,
-  pack: ThreeThemePack, quality: ThreeQuality, budgetFactor: number,
+  pack: ThreeThemePack, quality: ThreeQuality, budgetFactor: number, sampleAt = profile.sample,
 ) {
   const group = new THREE.Group()
   group.name = 'fluid-bank-decorations'
@@ -141,8 +163,7 @@ export function* addFluidDecorations(
       (lerp(segment.startMm.y, segment.endMm.y, t) - segment.outward.y * inset * 1000) / 1000]
   }
 
-  function spotAt(x: number, z: number, radius: number, exteriorLimit: number) {
-    const sample = profile.sample(x * 1000, z * 1000)
+  function spotAt(x: number, z: number, radius: number, exteriorLimit: number, sample = sampleAt(x * 1000, z * 1000)) {
     if ((!sample.inside && sample.distanceToBankMm > exteriorLimit * 1000) || (sample.inside && !sample.visible)
       || !profile.canDecorate(x * 1000, z * 1000, radius * 1000)) return
     const y = sample.inside ? height.heightAt(x, z, sample) : groundHeight(x, z)
@@ -150,8 +171,8 @@ export function* addFluidDecorations(
     return { sample, y }
   }
 
-  function stoneAt(x: number, z: number, radius: number, random: () => number, nearShore: boolean) {
-    const spot = spotAt(x, z, radius, 0.22)
+  function stoneAt(x: number, z: number, radius: number, random: () => number, nearShore: boolean, sample?: FluidSample) {
+    const spot = spotAt(x, z, radius, 0.22, sample)
     if (!spot || spot.sample.bankHard && !spot.sample.inside) return
     const large = radius > 0.082
     const cell = Math.round(x * (large ? 5 : 33)) + ',' + Math.round(z * (large ? 5 : 33)) + ',' + Number(large)
@@ -214,9 +235,9 @@ export function* addFluidDecorations(
     for (let i = 0; i < count; i++) {
       if (i % 512 === 0) yield
       const px = (x + random() * width) / 1000, pz = (y + random() * span) / 1000
-      const sample = profile.sample(px * 1000, pz * 1000)
+      const sample = sampleAt(px * 1000, pz * 1000)
       if (!sample.inside || sample.distanceToBankMm <= 180) continue
-      stoneAt(px, pz, 0.019 + random() ** 3 * 0.105, random, false)
+      stoneAt(px, pz, 0.019 + random() ** 3 * 0.105, random, false, sample)
     }
   }
   // Keep the largest pebbles first so changing the visible count never moves any stones.
@@ -231,5 +252,6 @@ export function* addFluidDecorations(
     if (gravel) gravel.count = Math.round(count * lerp(0.1, 1, fraction))
     if (reeds) reeds.geometry.setDrawRange(0, fraction === 1 ? Infinity : 9 * Math.round(lerp(12, blades, fraction)))
   }
-  return { group, sample: decorationFlow(blocks), setDetail }
+  return { group, flow: (points: PlanRing, samples: readonly FluidSample[], cache?: DecorationFlowCache) =>
+    decorationFlow(blocks, points, samples, cache), setDetail }
 }

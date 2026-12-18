@@ -1,6 +1,7 @@
 import { Dice5, Plus, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { PropCategory, PropV2, WorldDocumentV2, WorldStore, WorldViewV2 } from '@sceneweave/core'
+import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import { MAX_FILL_PROPS, planPropFillSteps, type FillSource } from '@sceneweave/generators'
 import { CatalogPreview } from './CatalogPreview.js'
 import { FillPreview } from './FillPreview.js'
@@ -11,6 +12,7 @@ import { getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-cata
 import './prop-fill.css'
 
 interface Props {
+  engine?: SceneweaveThreeEngine
   doc: WorldDocumentV2
   view: WorldViewV2
   store: WorldStore
@@ -75,7 +77,7 @@ function MixEditor({ entries, samples, onChange }: {
   </div>
 }
 
-export default function PropFillDialog({ doc, view, store, selection, initialTargetId, stamps, previous, onClose, onPlaced }: Props) {
+export default function PropFillDialog({ doc, view, store, selection, initialTargetId, stamps, previous, onClose, onPlaced, engine }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const el = dialog.current!
@@ -137,6 +139,7 @@ export default function PropFillDialog({ doc, view, store, selection, initialTar
   }, [config, doc, target])
   const busy = !!target && !!config.options && plan?.config !== config
   const result = plan?.config === config ? plan : { draft: empty, error: config.error }
+  useEffect(() => engine?.preparePropFill(result.draft), [engine, result.draft])
   const total = result.draft.length
   const error = failure || result.error
   function place() {

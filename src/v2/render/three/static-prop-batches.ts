@@ -3,6 +3,7 @@ import { plainLampShader } from './lamp-shadows.js'
 import { finishBuild } from './build-steps.js'
 import { builtinMaterialColor, type BuiltinMaterialColor } from './builtin-material-color.js'
 import { canInstance } from './instance-transform.js'
+import { buildEmissiveBatch, collectEmissivePart } from './emissive-batches.js'
 import { buildMergedPropMesh, changedMergeMember, matchesMergedPropMaterial, mergeMember, mergePropMeshKey, moveMergedProp } from './merged-prop-mesh.js'
 import type { MergedPropMesh, MergeMember } from './merged-prop-mesh.js'
 import { TreeShadowDepth } from './tree-shadow.js'
@@ -19,6 +20,7 @@ type Candidate = { mesh: PropMesh; location: string; color?: BuiltinMaterialColo
 type StaticPlan = {
   omitted: Set<THREE.Object3D>
   partial: PropMesh[]
+  pulses: ReturnType<typeof buildEmissiveBatch>[]
   instances: Map<PropMesh, { mesh: THREE.InstancedMesh; index: number }>
   baked: Map<PropMesh, { mesh: MergedPropMesh; member: MergeMember; offset: number }>
 }
@@ -127,6 +129,7 @@ class PropBlock {
   readonly props = new Set<PropNode3D>()
   private readonly batches: Batch[] = []
   private readonly merged: MergedBatch[] = []
+  private readonly pulses: StaticPlan['pulses'] = []
   private readonly moving = new WeakSet<PropMesh>()
   private readonly excluded = new WeakSet<PropNode3D>()
   private plan?: StaticPlan
@@ -177,6 +180,11 @@ class PropBlock {
   private clear(retiring?: ResourceTracker): void {
     this.plan = undefined
     this.moved.clear()
+    for (const batch of this.pulses) {
+      batch.proxy.removeFromParent()
+      batch.dispose()
+    }
+    this.pulses.length = 0
     for (const { mesh } of this.batches) {
       mesh.removeFromParent()
       if (retiring) retiring.trackInstance(mesh)
@@ -203,6 +211,7 @@ class PropBlock {
     this.clear()
     this.dirty = false
     const buckets = new Map<string, Candidate[]>()
+    const pulses = new Map<string, THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>[]>()
     const mergeBuckets = new Map<string, SingleMaterialMesh[]>()
     const checked = new Map<THREE.Material, BuiltinMaterialColor | null>()
     const considerMerge = ({ mesh, location }: Candidate) => {
@@ -223,7 +232,12 @@ class PropBlock {
       const { x, z } = prop.position
       const cell = cellFor(x, z)
       prop.traverseVisible(node => {
-        if (!isBatchMesh(node) || !isVisible(node, this.root)) return
+        if (!isBatchMesh(node)) return
+        if (stable && this.interactive && animated && hasSingleMaterial(node) && node.material.userData.pulsing === true) {
+          if (node.parent && isVisible(node.parent, this.root)) collectEmissivePart(pulses, node)
+          return
+        }
+        if (!isVisible(node, this.root)) return
         const decal = stable && isGroundDecal(node)
         if (animated && !decal && node.userData.staticPart !== true) return
         if (!decal && !isBatchAppearance(node)) return
@@ -239,6 +253,13 @@ class PropBlock {
         if (bucket) bucket.push(candidate)
         else buckets.set(key, [candidate])
       })
+    }
+    for (const parts of pulses.values()) {
+      if (parts.length < 8) continue
+      const batch = buildEmissiveBatch(parts)
+      this.pulses.push(batch)
+      this.group.add(batch.proxy)
+      yield
     }
     for (const sources of buckets.values()) {
       if (++processed % 128 === 0) yield
@@ -310,7 +331,8 @@ class PropBlock {
         partial.length = start
       }
     }
-    return { omitted, partial, instances, baked }
+    for (const batch of this.pulses) partial.push(...batch.parts)
+    return { omitted, partial, instances, baked, pulses: this.pulses }
   }
 
   private applyMoves(plan: StaticPlan): void {
@@ -354,6 +376,17 @@ class PropBlock {
 
   stablePlan(): StaticPlan {
     return this.plan && !this.dirty && !this.moved.size ? this.plan : finishBuild(this.prepare())
+  }
+
+  visitUnbatched(visit: (node: THREE.Object3D) => void) {
+    const plan = this.plan
+    if (!plan) return
+    for (const prop of this.props) {
+      if (plan.omitted.has(prop)) continue
+      prop.traverseVisible(node => {
+        if (node instanceof THREE.Mesh && !plan.instances.has(node) && !plan.baked.has(node)) visit(node)
+      })
+    }
   }
 
   private addMergedBatch(sources: SingleMaterialMesh[]): void {
@@ -426,6 +459,9 @@ export class StaticPropBatches {
   private readonly blocks = new Set<PropBlock>()
   private readonly owner = new Map<THREE.Object3D, PropBlock>()
   private tail?: PropBlock
+  private readonly plans = new Map<PropBlock, StaticPlan>()
+  private snapshot?: THREE.Object3D[]
+  private drawList: THREE.Object3D[] = []
 
   constructor(private readonly root: THREE.Group, props: ReadonlyMap<string, PropNode3D>, private readonly interactive = false) {
     this.group.name = 'static-prop-batches'
@@ -443,6 +479,11 @@ export class StaticPropBatches {
       }
       for (const cell of cells.values()) {
         this.tail = undefined
+        // Keep repeated models in the same block when a dense cell needs splitting.
+        if (cell.length > 256) cell.sort((a, b) => {
+          const left = a.userData.entity.category, right = b.userData.entity.category
+          return left < right ? -1 : left > right ? 1 : 0
+        })
         for (const prop of cell) this.add(prop, 256)
       }
     } else for (const prop of props.values()) this.add(prop, 256)
@@ -464,6 +505,8 @@ export class StaticPropBatches {
     block.remove(prop)
     this.owner.delete(prop)
     if (!block.props.size) {
+      this.plans.delete(block)
+      this.snapshot = undefined
       block.dispose()
       this.blocks.delete(block)
       if (this.tail === block) this.tail = undefined
@@ -475,6 +518,13 @@ export class StaticPropBatches {
   move(prop: PropNode3D) { this.owner.get(prop)?.move(prop) }
   allowMerge(prop: PropNode3D) { this.owner.get(prop)?.allowMerge(prop) }
 
+  /** The overview hides both the instanced draws and the remaining individual
+   * meshes. Sparse cells can require a different shader from their neighbours. */
+  visitDetail(visit: (node: THREE.Object3D) => void) {
+    this.group.traverse(visit)
+    for (const block of this.blocks) block.visitUnbatched(visit)
+  }
+
   *prepare() {
     for (const block of this.blocks) {
       yield* block.prepare()
@@ -482,16 +532,33 @@ export class StaticPropBatches {
     }
   }
 
+  updateEmissiveParts() {
+    for (const { pulses } of this.plans.values()) for (const batch of pulses) batch.update()
+  }
+
   /** Scope the compact draw list to rendering. Picking and export always
    * see the original hierarchy and layer masks. */
   renderStable(draw: () => void) {
-    const plans = new Map<PropBlock, StaticPlan>()
-    for (const block of this.blocks) plans.set(block, block.stablePlan())
+    const { plans } = this
+    for (const block of this.blocks) {
+      const plan = block.stablePlan()
+      if (plans.get(block) !== plan) {
+        plans.set(block, plan)
+        this.snapshot = undefined
+      }
+    }
     const children = this.root.children
-    this.root.children = children.filter(child => {
-      const owner = this.owner.get(child)
-      return !owner || !plans.get(owner)!.omitted.has(child)
-    })
+    // External layers may also replace or reorder non-prop children. A
+    // linear reference comparison is cheaper than three lookups per tree.
+    const previous = this.snapshot
+    if (!previous || previous.length !== children.length || children.some((node, i) => node !== previous[i])) {
+      this.snapshot = children.slice()
+      this.drawList = children.filter(child => {
+        const owner = this.owner.get(child)
+        return !owner || !plans.get(owner)!.omitted.has(child)
+      })
+    }
+    this.root.children = this.drawList
     for (const { partial } of plans.values()) for (const source of partial) source.layers.disableAll()
     try {
       draw()
@@ -514,6 +581,9 @@ export class StaticPropBatches {
     this.group.removeFromParent()
     for (const block of this.blocks) block.dispose(retiring)
     this.blocks.clear()
+    this.plans.clear()
+    this.snapshot = undefined
+    this.drawList = []
     this.owner.clear()
     this.tail = undefined
   }

@@ -94,6 +94,7 @@ export class PlanLayerCache2D {
  * re-run hit tests, overlay callbacks, tile sampling or edits. */
 export class EnvironmentMotion2D {
   enabled = true
+  placement?: ReadonlyMap<string, { xMm: number; yMm: number; scale: number }>
   coarseGround = false
   waterPaused = false
   draft?: EnvironmentStrokeV2

@@ -6,9 +6,11 @@ import {
 } from '@sceneweave/core'
 import { MAX_WOODLAND_TREES, planStreet, planWoodland, type StreetLot, type StreetOptions, type WoodlandOptions } from '@sceneweave/generators'
 import { MapPreview } from './MapPreview.js'
+import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import { drawStreetPreview, drawWoodlandPreview, sceneryFrame, terraceNames } from './scenery-preview.js'
 
 interface Props {
+  engine?: SceneweaveThreeEngine
   source: PathV2 | TerrainAreaV2
   doc: WorldDocumentV2
   view: WorldViewV2
@@ -21,7 +23,7 @@ const roofNames = { gable: '双坡顶', hip: '四坡顶', flat: '平顶', none: 
 const sides = { both: '两侧', left: '左侧', right: '右侧' } as const
 const species = { mixed: '混合林', 'broadleaf-tree': '阔叶林', 'pine-tree': '松林' } as const
 
-export default function SceneryDialog({ source, doc, view, store, onClose, onPlaced }: Props) {
+export default function SceneryDialog({ engine, source, doc, view, store, onClose, onPlaced }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const street = source.kind === 'road'
   const [seed, setSeed] = useState('19')
@@ -67,6 +69,9 @@ export default function SceneryDialog({ source, doc, view, store, onClose, onPla
     return null
   }, [valid, source, doc, view, seed, side, layout, setbackMm, variants, pinned, released, count, trees])
   const lots = draft?.lots ?? []
+  useEffect(() => {
+    if (draft?.lots.length) return engine?.prepareBuildingMaterials(draft.lots)
+  }, [engine, draft])
   const current = lots.find(item => item.key === selection) ?? lots[0]
   const locked = !!current && pinned.some(item => item.key === current.key)
   const expands = !!draft && draft.boundsMm !== view.boundsMm

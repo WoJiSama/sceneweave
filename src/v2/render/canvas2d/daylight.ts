@@ -55,7 +55,9 @@ function shadeTile(doc: Document) {
   if (!tile) {
     tile = doc.createElement('canvas')
     tile.width = tile.height = 56
-    const ctx = tile.getContext('2d')!
+    // This small, one-off gradient is only ever a source bitmap. Avoid a
+    // separate GPU raster pass when first zooming in from a dense overview.
+    const ctx = tile.getContext('2d', { willReadFrequently: true })!
     ctx.setTransform(50, 0, 0, 50, 28, 28)
     shade(ctx)
     shadeTiles.set(doc, tile)

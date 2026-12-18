@@ -44,28 +44,74 @@ const fallbackTemplates = new WeakMap<ResourceTracker, Map<string, THREE.Group>>
 type LoadedTexture = Pick<EmbeddedAssetV2, 'mimeType' | 'dataUrl'> & { texture: THREE.Texture }
 const assetsByTracker = new WeakMap<ResourceTracker, WeakMap<EmbeddedAssetV2, LoadedTexture>>()
 
-const heroModelDirectory = `${import.meta.env?.BASE_URL ?? '/'}assets/models/`
+declare const __SCENEWEAVE_ASSET_PACKS__: readonly string[] | undefined
+
+const assetBaseUrl = import.meta.env?.BASE_URL ?? '/'
+const heroModelDirectory = `${assetBaseUrl}assets/models/`
+const packAssetsDirectory = `${assetBaseUrl}assets/packs/`
 const heroModelFilename = /^[a-z0-9][a-z0-9._-]*\.glb$/i
+const packModelPath = /^(?!.*\.\.)(?:[a-z0-9][a-z0-9._-]*\/)*[a-z0-9][a-z0-9._-]*\.glb$/i
+const packTexturePath = /^(?!.*\.\.)(?:[a-z0-9][a-z0-9._-]*\/)*[a-z0-9][a-z0-9._-]*\.(?:webp|png|jpe?g)$/i
+const packIdPattern = /^[a-z0-9][a-z0-9-]*$/
 const millimeters = z.number().int().positive()
+const heroModelEntrySchema = z.object({
+  id: z.string().min(1),
+  category: z.string().min(1),
+  file: z.string().regex(heroModelFilename),
+  variants: z.array(z.string().regex(heroModelFilename)).min(1).optional(),
+  packIds: z.array(z.string().min(1)).optional(),
+  license: z.string().min(1),
+  defaultSizeMm: z.object({ width: millimeters, depth: millimeters, height: millimeters }),
+})
 const heroModelManifestSchema = z.object({
   format: z.literal('sceneweave-hero-models'),
   schemaVersion: z.literal(1),
   license: z.string().min(1),
   attribution: z.string().min(1),
+  models: z.array(heroModelEntrySchema),
+})
+const packTextureEntrySchema = z.object({
+  color: z.string().regex(packTexturePath),
+  normal: z.string().regex(packTexturePath).optional(),
+  roughness: z.string().regex(packTexturePath).optional(),
+  bump: z.string().regex(packTexturePath).optional(),
+  repeatMeters: z.tuple([z.number().positive(), z.number().positive()]).optional(),
+})
+const packAssetManifestSchema = z.object({
+  format: z.literal('sceneweave-pack-assets'),
+  schemaVersion: z.literal(1),
+  packId: z.string().regex(packIdPattern),
+  version: z.string().min(1),
+  license: z.string().min(1),
+  attribution: z.string().min(1),
   models: z.array(z.object({
     id: z.string().min(1),
     category: z.string().min(1),
-    file: z.string().regex(heroModelFilename),
-    packIds: z.array(z.string().min(1)).optional(),
+    file: z.string().regex(packModelPath),
+    variants: z.array(z.string().regex(packModelPath)).min(1).optional(),
     license: z.string().min(1),
-    defaultSizeMm: z.object({ width: millimeters, depth: millimeters, height: millimeters }),
+    defaultSizeMm: z.object({ width: millimeters, depth: millimeters, height: millimeters }).optional(),
   })),
+  architecture: z.record(z.string().min(1), z.array(z.string().regex(packModelPath)).min(1)).optional(),
+  textures: z.record(z.string().min(1), packTextureEntrySchema).optional(),
 })
 export type HeroModelManifest = z.infer<typeof heroModelManifestSchema>
+export type PackAssetManifest = z.infer<typeof packAssetManifestSchema>
+
+function readDefaultInstalledAssetPacks(): Set<string> {
+  const raw = typeof __SCENEWEAVE_ASSET_PACKS__ === 'undefined' ? [] : __SCENEWEAVE_ASSET_PACKS__
+  return new Set(raw.filter(id => packIdPattern.test(id)))
+}
+
+let installedAssetPacks = readDefaultInstalledAssetPacks()
+let meshoptDecoderPromise: Promise<unknown> | undefined
+const sharedPackManager = new THREE.LoadingManager()
 
 // A null manifest disables further browser requests until the cache is cleared.
 let builtinHeroManifest: Promise<HeroModelManifest | null> | null | undefined
 let readyManifest: HeroModelManifest | undefined
+const packManifestRequests = new Map<string, Promise<PackAssetManifest | null>>()
+const readyPackManifests = new Map<string, PackAssetManifest>()
 const readyModels = new Map<string, THREE.Group>()
 const builtinHeroScenes = new Map<string, Promise<THREE.Group | null>>()
 const builtinHeroResources = new WeakMap<ResourceTracker, {
@@ -77,17 +123,52 @@ const fittedGlbTemplates = new WeakMap<ResourceTracker, WeakMap<THREE.Group, Map
 const rigidGlbScenes = new WeakMap<THREE.Group, boolean>()
 const { onBeforeRender, onAfterRender, onBeforeShadow, onAfterShadow } = THREE.Object3D.prototype
 
-export function resolveBuiltinHeroModelUrl(category: PropV2['category'], packId: string, manifest: HeroModelManifest): string | null {
-  const matches = manifest.models.filter(model => model.category === category && heroModelFilename.test(model.file))
+function pickVariant(file: string, variants: readonly string[] | undefined, pattern: RegExp, seed?: string | number): string | null {
+  const candidates = variants?.length ? variants.filter(item => pattern.test(item)) : (pattern.test(file) ? [file] : [])
+  if (!candidates.length) return null
+  if (candidates.length === 1 || seed === undefined) return candidates[0]
+  const index = Math.floor(seededRandom(seed)() * candidates.length) % candidates.length
+  return candidates[index]
+}
+
+export function resolveBuiltinHeroModelUrl(
+  category: PropV2['category'], packId: string, manifest: HeroModelManifest, seed?: string | number,
+): string | null {
+  const matches = manifest.models.filter(model => model.category === category && (heroModelFilename.test(model.file)
+    || Boolean(model.variants?.some(item => heroModelFilename.test(item)))))
   const match = matches.find(model => model.packIds?.includes(packId)) ?? matches.find(model => model.packIds === undefined)
-  return match ? heroModelDirectory + match.file : null
+  if (!match) return null
+  const chosen = pickVariant(match.file, match.variants, heroModelFilename, seed)
+  return chosen ? heroModelDirectory + chosen : null
+}
+
+function resolvePackOverlayModelUrl(
+  category: PropV2['category'], packId: string, manifest: PackAssetManifest, seed?: string | number,
+): string | null {
+  const match = manifest.models.find(model => model.category === category)
+  if (!match) return null
+  const chosen = pickVariant(match.file, match.variants, packModelPath, seed)
+  return chosen ? `${packAssetsDirectory}${packId}/${chosen}` : null
+}
+
+export function getInstalledAssetPacks(): ReadonlySet<string> {
+  return installedAssetPacks
+}
+
+export function setInstalledAssetPacksForTesting(packIds: readonly string[]): void {
+  installedAssetPacks = new Set(packIds.filter(id => packIdPattern.test(id)))
+  packManifestRequests.clear()
+  readyPackManifests.clear()
 }
 
 export function clearBuiltinHeroModelCache(): void {
   builtinHeroManifest = undefined
   readyManifest = undefined
+  packManifestRequests.clear()
+  readyPackManifests.clear()
   readyModels.clear()
   builtinHeroScenes.clear()
+  installedAssetPacks = readDefaultInstalledAssetPacks()
 }
 
 async function fetchBuiltinHeroManifest(): Promise<HeroModelManifest | null> {
@@ -101,6 +182,43 @@ async function fetchBuiltinHeroManifest(): Promise<HeroModelManifest | null> {
     // Offline or unavailable assets leave the procedural geometry in place.
   }
   return null
+}
+
+async function fetchPackAssetManifest(packId: string): Promise<PackAssetManifest | null> {
+  if (!packIdPattern.test(packId)) return null
+  try {
+    const response = await fetch(`${packAssetsDirectory}${packId}/manifest.json`)
+    if (response.ok) {
+      const result = packAssetManifestSchema.safeParse(await response.json())
+      if (result.success && result.data.packId === packId) return result.data
+    }
+  } catch {
+    // Offline or missing external pack falls back to built-in MIT models and procedural geometry.
+  }
+  return null
+}
+
+export function isPackAssetInstalled(packId: string): boolean {
+  return installedAssetPacks.has(packId) && typeof document !== 'undefined' && typeof fetch === 'function'
+}
+
+export function loadPackAssetScene(url: string): Promise<THREE.Group | null> {
+  // Use the same URL, decoder and request cache for architectural details
+  // and props, including when the application is hosted under a base path.
+  return loadBuiltinHeroScene(url.startsWith('assets/packs/') ? assetBaseUrl + url : url)
+}
+
+export function getPackAssetManifest(packId: string): Promise<PackAssetManifest | null> | undefined {
+  if (!installedAssetPacks.has(packId) || typeof document === 'undefined' || typeof fetch !== 'function') return undefined
+  let request = packManifestRequests.get(packId)
+  if (!request) {
+    request = Promise.resolve().then(() => fetchPackAssetManifest(packId)).then(manifest => {
+      if (packManifestRequests.get(packId) === request && manifest) readyPackManifests.set(packId, manifest)
+      return manifest
+    })
+    packManifestRequests.set(packId, request)
+  }
+  return request
 }
 
 function getBuiltinHeroManifest(): Promise<HeroModelManifest | null> | undefined {
@@ -118,10 +236,31 @@ function getBuiltinHeroManifest(): Promise<HeroModelManifest | null> | undefined
   return builtinHeroManifest
 }
 
+async function getMeshoptDecoder(): Promise<unknown> {
+  if (!meshoptDecoderPromise) {
+    meshoptDecoderPromise = import('three/addons/libs/meshopt_decoder.module.js')
+      .then(async mod => {
+        if (mod.MeshoptDecoder?.ready) await mod.MeshoptDecoder.ready
+        return mod.MeshoptDecoder
+      })
+      .catch(() => null)
+  }
+  return meshoptDecoderPromise
+}
+
 function loadBuiltinHeroScene(url: string): Promise<THREE.Group | null> {
   let request = builtinHeroScenes.get(url)
   if (!request) {
-    request = Promise.resolve().then(() => new GLTFLoader().loadAsync(url)).then(({ scene, animations }) => {
+    const isPackOverlay = url.startsWith(packAssetsDirectory)
+    request = Promise.resolve().then(async () => {
+      if (isPackOverlay) THREE.Cache.enabled = true
+      const loader = isPackOverlay ? new GLTFLoader(sharedPackManager) : new GLTFLoader()
+      if (isPackOverlay) {
+        const decoder = await getMeshoptDecoder()
+        if (decoder) loader.setMeshoptDecoder(decoder as Parameters<GLTFLoader['setMeshoptDecoder']>[0])
+      }
+      return loader.loadAsync(url)
+    }).then(({ scene, animations }) => {
       const bounds = new THREE.Box3().setFromObject(scene)
       if (bounds.isEmpty() || ![...bounds.min.toArray(), ...bounds.max.toArray()].every(Number.isFinite)) return null
       if (animations?.length) rigidGlbScenes.set(scene, false)
@@ -144,32 +283,50 @@ function allowsBuiltinHeroModel(prop: PropV2): boolean {
 /** Warm only the built-ins that can replace a procedural build in this filtered view. */
 export async function preloadBuiltinHeroModels(
   view: WorldViewV2, pack: ThreeThemePack, packs?: ReadonlyMap<string, ThreeThemePack>,
+  prepare?: (prototype: THREE.Group) => void,
 ): Promise<void> {
   const resolvePack = makePackResolver(pack, packs)
-  const categories = new Map<string, Set<PropV2['category']>>()
+  const items = new Map<string, Map<PropV2['category'], Set<string | number>>>()
   for (const prop of view.props) {
     const effectivePack = resolvePack(prop.packId)
     if (!allowsBuiltinHeroModel(prop) || !effectivePack.canUseCachedModel?.(prop)) continue
     const effectivePackId = prop.packId ?? view.packId
-    let packCategories = categories.get(effectivePackId)
-    if (!packCategories) {
-      packCategories = new Set()
-      categories.set(effectivePackId, packCategories)
+    let byCategory = items.get(effectivePackId)
+    if (!byCategory) {
+      byCategory = new Map()
+      items.set(effectivePackId, byCategory)
     }
-    packCategories.add(prop.category)
+    let seeds = byCategory.get(prop.category)
+    if (!seeds) {
+      seeds = new Set()
+      byCategory.set(prop.category, seeds)
+    }
+    seeds.add(prop.modelSeed ?? prop.id)
   }
-  if (!categories.size) return
+  if (!items.size) return
+  const packManifests = new Map<string, PackAssetManifest | null>()
+  const packRequests = [...items.keys()].map(async packId => {
+    const req = getPackAssetManifest(packId)
+    packManifests.set(packId, req ? await req : null)
+  })
   const request = getBuiltinHeroManifest()
-  const manifest = await request
-  if (!manifest || request !== builtinHeroManifest) return
+  const [manifest] = await Promise.all([request ?? Promise.resolve(null), ...packRequests])
+  if (request && request !== builtinHeroManifest) return
   const urls = new Set<string>()
-  for (const [packId, packCategories] of categories) {
-    for (const category of packCategories) {
-      const url = resolveBuiltinHeroModelUrl(category, packId, manifest)
-      if (url) urls.add(url)
+  for (const [packId, byCategory] of items) {
+    const overlay = packManifests.get(packId)
+    for (const [category, seeds] of byCategory) {
+      for (const seed of seeds) {
+        const url = (overlay && resolvePackOverlayModelUrl(category, packId, overlay, seed))
+          ?? (manifest && resolveBuiltinHeroModelUrl(category, packId, manifest, seed))
+        if (url) urls.add(url)
+      }
     }
   }
-  await Promise.all([...urls].map(loadBuiltinHeroScene))
+  await Promise.all([...urls].map(async url => {
+    const model = await loadBuiltinHeroScene(url)
+    if (model) prepare?.(model)
+  }))
 }
 
 function embeddedTexture(asset: EmbeddedAssetV2 | undefined, tracker: ResourceTracker): THREE.Texture | undefined {
@@ -594,7 +751,7 @@ function cloneResource<T extends { clone(): T }>(source: T, copies: WeakMap<T, T
   return copy
 }
 
-function cloneBuiltinHeroScene(scene: THREE.Group, tracker: ResourceTracker, cacheKey: string, weathering: number): THREE.Object3D {
+export function clonePackAssetScene(scene: THREE.Group, tracker: ResourceTracker, cacheKey = 'architecture', weathering = 0): THREE.Group {
   let resources = builtinHeroResources.get(tracker)
   if (!resources) {
     resources = { geometries: new WeakMap(), materials: new Map(), textures: new WeakMap() }
@@ -636,7 +793,7 @@ function cloneBuiltinHeroScene(scene: THREE.Group, tracker: ResourceTracker, cac
       node.material = Array.isArray(node.material) ? node.material.map(copyMaterial) : copyMaterial(node.material)
     }
   })
-  return model
+  return model as THREE.Group
 }
 
 function buildBuiltinHeroModel(
@@ -646,7 +803,7 @@ function buildBuiltinHeroModel(
   const palette = pack.canUseCachedModel?.(prop) ? pack : undefined
   const age = palette && weatheringLevel !== 'clean' ? weathering : 0
   const cacheKey = JSON.stringify([pack.id, weatheringLevel, age])
-  const clone = () => cloneBuiltinHeroScene(scene, tracker, cacheKey, age)
+  const clone = () => clonePackAssetScene(scene, tracker, cacheKey, age)
   let rigid = rigidGlbScenes.get(scene)
   if (rigid === undefined) {
     rigid = hasRigidModelNodes(scene)
@@ -667,14 +824,21 @@ function mountBuiltinHeroModel(
   pack: ThreeThemePack, weatheringLevel: WeatheringLevel, weathering: number,
   onReplaced?: (object: THREE.Object3D) => void,
 ): void {
+  const packRequest = getPackAssetManifest(packId)
   const manifestRequest = getBuiltinHeroManifest()
-  if (!manifestRequest) return
-  void manifestRequest.then(async manifest => {
-    if (!manifest || tracker.isDisposed() || retired.has(group) || builtinHeroManifest !== manifestRequest) return
-    const url = resolveBuiltinHeroModelUrl(prop.category, packId, manifest)
+  if (!packRequest && !manifestRequest) return
+  const seed = prop.modelSeed ?? prop.id
+  void Promise.all([packRequest ?? Promise.resolve(null), manifestRequest ?? Promise.resolve(null)]).then(async ([overlay, manifest]) => {
+    if (tracker.isDisposed() || retired.has(group)) return
+    if (manifestRequest && builtinHeroManifest !== manifestRequest) return
+    if (packRequest && packManifestRequests.get(packId) !== packRequest) return
+    const url = (overlay && resolvePackOverlayModelUrl(prop.category, packId, overlay, seed))
+      ?? (manifest && resolveBuiltinHeroModelUrl(prop.category, packId, manifest, seed))
     if (!url) return
     const scene = await loadBuiltinHeroScene(url)
-    if (!scene || tracker.isDisposed() || retired.has(group) || builtinHeroManifest !== manifestRequest
+    if (!scene || tracker.isDisposed() || retired.has(group)
+      || (manifestRequest && builtinHeroManifest !== manifestRequest)
+      || (packRequest && packManifestRequests.get(packId) !== packRequest)
       || pack.canUseCachedModel?.(prop) === false) return
     const model = tracker.trackObject(buildBuiltinHeroModel(scene, prop, tracker, pack, weatheringLevel, weathering))
     const fallbacks = group.children.filter(child => !(child instanceof THREE.Light))
@@ -759,8 +923,13 @@ export function buildPropNode(
   const builtinCandidate = allowsBuiltinHeroModel(prop) && !tracker.isDisposed()
   const packAllowsBuiltin = builtinCandidate && effectivePack.canUseCachedModel?.(prop)
   const builtin = builtinCandidate && packAllowsBuiltin !== false
-  const readyUrl = builtin && readyManifest && packAllowsBuiltin
-    ? resolveBuiltinHeroModelUrl(prop.category, effectivePackId, readyManifest) : null
+  const seed = prop.modelSeed ?? prop.id
+  const readyOverlay = builtin && packAllowsBuiltin ? readyPackManifests.get(effectivePackId) : undefined
+  const readyUrl = builtin && packAllowsBuiltin
+    ? ((readyOverlay && resolvePackOverlayModelUrl(prop.category, effectivePackId, readyOverlay, seed))
+      ?? (readyManifest && resolveBuiltinHeroModelUrl(prop.category, effectivePackId, readyManifest, seed))
+      ?? null)
+    : null
   const ready = readyUrl && readyModels.get(readyUrl)
   const model = ready && buildBuiltinHeroModel(ready, prop, tracker, effectivePack, weatheringLevel, weathering)
   const built = !embedded && !model && allowsPackModel(prop)

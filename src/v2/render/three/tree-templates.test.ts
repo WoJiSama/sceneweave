@@ -8,6 +8,38 @@ import { buildPropNode, clearBuiltinHeroModelCache, preloadBuiltinHeroModels } f
 import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
 import { TreeWind } from './tree-wind.js'
+import { TreeShadowDepth } from './tree-shadow.js'
+
+it('keeps trunk, cutout and distant canopy depth variants separate but shares the live wind and density', () => {
+  const owner = tracker(), depth = owner.trackMaterial(new TreeShadowDepth())
+  const map = new THREE.Texture()
+  const geometry = new THREE.PlaneGeometry()
+  const trunk = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ map }))
+  const leaves = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ map, side: THREE.DoubleSide, alphaTest: 0.47 }))
+  const spare = leaves.clone()
+  const tree = owner.trackObject(new THREE.Group().add(trunk, leaves, spare))
+  for (const mesh of [trunk, leaves, spare]) mesh.castShadow = true
+  depth.attach(tree)
+  const foliage = leaves.customDepthMaterial as TreeShadowDepth
+  expect(foliage).not.toBe(trunk.customDepthMaterial)
+  expect(foliage).toBe(spare.customDepthMaterial)
+  expect(foliage.overview).toBe(depth)
+  const [colour, shadows] = depth.compileSamples(tree)
+  expect(colour.children).toHaveLength(4)
+  expect(shadows.children).toHaveLength(4)
+  expect(shadows.children.filter(node => node instanceof THREE.InstancedMesh)).toHaveLength(2)
+  expect(foliage.alphaTest).toBe(0.47)
+  expect(foliage.side).toBe(THREE.DoubleSide)
+  expect(depth.map).toBeNull()
+  const shader = { ...THREE.ShaderLib.depth, uniforms: { ...THREE.ShaderLib.depth.uniforms } } as Parameters<THREE.Material['onBeforeCompile']>[0]
+  foliage.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+  depth.update(63, new THREE.Vector3(1, 2, 3), new THREE.Vector2(1, 2), 40, 1.2)
+  expect(shader.uniforms.leafCoverage.value).toBe(0.63)
+  expect(shader.uniforms.leafDrift.value.length()).toBeGreaterThan(0)
+  const release = vi.spyOn(foliage, 'dispose')
+  owner.disposeAll()
+  expect(release).toHaveBeenCalledTimes(1)
+})
 
 const pine: PropV2 = {
   id: 'pine', name: 'Pine', category: 'pine-tree', modelSeed: 1, floorId: 'ground',

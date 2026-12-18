@@ -11,7 +11,7 @@ export { createFluidField, createFluidProfile, getFluidSurfaceElevationMm, type 
   type FluidBoundaryKind, type FluidBoundarySegment, type FluidField, type FluidFieldOptions, type FluidProfile, type FluidSample } from './fluid.js'
 export { fluidBankOverrideSegments, paintFluidBankOverride } from './fluid-bank.js'
 export { measureFluidBridgeDeckMm, type FluidBridgeGroundSampler, type FluidBridgePier } from './fluid-bridge.js'
-export { naturalChanges, propContactChanges, reliefChanges, sameGroundFloor, treeRootShade, usesNaturalSurfaceColor } from './natural-contacts.js'
+export { naturalChanges, propContactChanges, reliefChanges, reliefTouchesWater, sameGroundFloor, treeRootShade, usesNaturalSurfaceColor } from './natural-contacts.js'
 export { createNaturalField, type NaturalField, type NaturalSample } from './natural-field.js'
 export { localEnvironment, paintTileCells, type LocalEnvironment } from './local-environment.js'
 export { lightReach } from './light-reach.js'

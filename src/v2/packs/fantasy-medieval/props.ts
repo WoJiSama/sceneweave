@@ -42,7 +42,7 @@ const surfaceWeathering = {
 } as const
 const surfaceTileMeters = { wood: 0.85, stone: 1, iron: 0.65, cloth: 0.75, ceramic: 1 } as const
 
-/** Project in metres after fitting. Source primitive templates are always copied by Sculpt. */
+/** Project in metres after fitting. Only mutable copies of primitives are textured here. */
 function projectSurfaceUvs(three: typeof Three, geometry: Three.BufferGeometry, transform: Three.Matrix4, tileMeters: number): void {
   const positions = geometry.getAttribute('position')
   const normals = geometry.getAttribute('normal')
@@ -79,6 +79,7 @@ function organicMaterial(three: typeof Three): Three.MeshStandardMaterial {
 // Keep only the unmodified CPU templates. Each sculpt edits its own vertex
 // buffers when it bakes rotations, colour gradients and seed-dependent warps.
 const primitiveTemplates = new WeakMap<object, Map<string, Three.BufferGeometry>>()
+const lanternGlass = new WeakMap<Three.BufferGeometry, Three.MeshStandardMaterial>()
 
 // Icosahedra have separate corners for the faces on either side of an edge.
 // Warp each distinct point once, preserving the original face order, normals
@@ -136,7 +137,8 @@ class Sculpt {
     }
   }
 
-  primitive(key: string, create: () => Three.BufferGeometry): Three.BufferGeometry {
+  /** Only pieces with no baked rotation, UV projection or vertex edits can use the template directly. */
+  sharedPrimitive(key: string, create: () => Three.BufferGeometry): Three.BufferGeometry {
     if (!this.primitives) return create()
     let template = this.primitives.get(key)
     if (!template) {
@@ -144,7 +146,12 @@ class Sculpt {
       if (this.primitives.size >= 192) return template
       this.primitives.set(key, template)
     }
-    return new this.three.BufferGeometry().copy(template)
+    return template
+  }
+
+  primitive(key: string, create: () => Three.BufferGeometry): Three.BufferGeometry {
+    const shape = this.sharedPrimitive(key, create)
+    return this.primitives?.get(key) === shape ? new this.three.BufferGeometry().copy(shape) : shape
   }
 
   material(color: string, metal = 0, surface?: PropSurfaceKind): Three.MeshStandardMaterial {
@@ -323,7 +330,7 @@ class Sculpt {
 
 // Views own their GPU resources independently. Sharing them across trackers would let one
 // view's disposal invalidate another, so the cache dies with the mount that requested it.
-const brazierFrames = new WeakMap<object, Map<string, Map<string, Three.Mesh[]>>>()
+const fixtureFrames = new WeakMap<object, Map<string, Three.Mesh[]>>()
 const viewMeshes = new WeakMap<object, Map<string, Map<string, Three.Mesh>>>()
 const propTextureIds = new WeakMap<FantasyPropTextures, number>()
 let nextPropTextureId = 0
@@ -401,7 +408,7 @@ function water(s: Sculpt, radius: number, at: Point, color = '#62988e'): void {
 }
 
 function flame(s: Sculpt, at: Point, width: number, height: number, lean: number): void {
-  const geometry = s.primitive(`flame/${width}/${height}/${lean}`, () => {
+  const geometry = s.sharedPrimitive(`flame/${width}/${height}/${lean}`, () => {
     const geometry = new s.three.LatheGeometry([[0, 0], [width * 0.64, height * 0.13], [width, height * 0.37],
       [width * 0.63, height * 0.67], [width * 0.28, height * 0.85], [0, height]].map(([x, y]) => new s.three.Vector2(x, y)), 9)
     const positions = geometry.getAttribute('position')
@@ -416,8 +423,10 @@ function flame(s: Sculpt, at: Point, width: number, height: number, lean: number
     transparent: true, opacity: 0.84, depthWrite: false, roughness: 0.58 })
   const inner = new s.three.MeshStandardMaterial({ color: '#fff3a3', emissive: '#ffb843', emissiveIntensity: 1.85,
     transparent: true, opacity: 0.93, depthWrite: false, roughness: 0.58 })
+  // Only shape transforms, opacity and emission change in this animation.
+  outer.userData.pulsing = inner.userData.pulsing = true
   const envelope = s.mesh(geometry, outer, at, false)
-  const core = s.mesh(geometry.clone(), inner, [at[0] - lean * 0.12, at[1], at[2]], false)
+  const core = s.mesh(geometry, inner, [at[0] - lean * 0.12, at[1], at[2]], false)
   core.scale.set(0.49, 0.65, 0.49)
   envelope.renderOrder = 2
   core.renderOrder = 1
@@ -435,6 +444,7 @@ function embers(s: Sculpt, center: Point, width: number, depth: number, count: n
   const [x, y, z] = center
   const red = new s.three.MeshStandardMaterial({ color: '#8b3526', emissive: '#ef4919', emissiveIntensity: 0.7, roughness: 0.85 })
   const gold = new s.three.MeshStandardMaterial({ color: '#d06a32', emissive: '#ff692e', emissiveIntensity: 1.27, roughness: 0.82 })
+  red.userData.pulsing = gold.userData.pulsing = true
   for (let i = 0; i < count; i++) {
     const angle = i * 2.399963 + s.rand() * 0.39
     const radius = Math.sqrt((i + 0.2) / count)
@@ -682,15 +692,10 @@ function cauldron(s: Sculpt): void {
   }
 }
 
-function lantern(s: Sculpt, { glow }: PropV2): void {
+function lantern(s: Sculpt, prop: PropV2): void {
   const frame = s.material(iron, 0.55)
   s.slab([0.96, 0.093, 0.96], [0, 0.055, 0], iron, 0.13)
   s.box([0.78, 0.085, 0.78], [0, 0.132, 0], frame)
-  const glass = new s.three.MeshStandardMaterial({ color: '#edaa51', emissive: '#ff9b36', emissiveIntensity: 0.4,
-    transparent: true, opacity: 0.64, roughness: 0.33, depthWrite: false })
-  const panes = new RoundedBoxGeometry(0.647, 0.493, 0.647, 1, 0.029)
-  s.mesh(panes, glass, [0, 0.408, 0], false)
-  flame(s, [0, 0.168, 0], 0.095, 0.289, 0.049)
   for (const x of [-0.339, 0.339]) {
     for (const z of [-0.339, 0.339]) {
       s.box([0.064, 0.555, 0.064], [x, 0.406, z], frame)
@@ -704,6 +709,19 @@ function lantern(s: Sculpt, { glow }: PropV2): void {
   crown.scale.set(0.84, 1, 0.84)
   s.box([0.348, 0.051, 0.344], [0, 0.841, 0], s.material(ironEdge, 0.45))
   s.torus(0.117, 0.022, [0, 0.955, 0], frame, false)
+  lanternLight(s, prop)
+}
+
+function lanternLight(s: Sculpt, { glow }: PropV2): void {
+  const panes = s.sharedPrimitive('lantern-glass', () => new RoundedBoxGeometry(0.647, 0.493, 0.647, 1, 0.029))
+  let glass = lanternGlass.get(panes)
+  if (!glass) {
+    glass = new s.three.MeshStandardMaterial({ color: '#edaa51', emissive: '#ff9b36', emissiveIntensity: 0.4,
+      transparent: true, opacity: 0.64, roughness: 0.33, depthWrite: false })
+    lanternGlass.set(panes, glass)
+  }
+  s.mesh(panes, glass, [0, 0.408, 0], false)
+  flame(s, [0, 0.168, 0], 0.095, 0.289, 0.049)
   s.light([0, 0.455, 0], glow?.color ?? '#ffae56', glow?.intensity ?? 0.68, glow ? glow.radiusMm / 1000 : 4.1, glow?.flicker ?? 0.09)
 }
 
@@ -1511,21 +1529,17 @@ function mergeOpaqueParts(s: Sculpt): void {
 
 // Only the rigid frame is identical. Embers, flames, light offsets and
 // animation closures belong to each instance, including on a cache hit.
-function rememberBrazierFrame(s: Sculpt, scope: object, frameKey: string): void {
-  const frame = new Map<string, Three.Mesh[]>()
+function rememberFixtureFrame(s: Sculpt, scope: object, frameKey: string): void {
+  const frame: Three.Mesh[] = []
   for (const mesh of s.body.children) {
     if (!(mesh instanceof s.three.Mesh) || !(mesh.material instanceof s.three.MeshStandardMaterial)
       || mesh.material.transparent || mesh.material.emissive.getHex() !== 0) continue
     mesh.userData.staticPart = true
-    const key = `${mesh.material.userData.propMaterialKey ?? mesh.material.uuid}/${mesh.material.userData.propSurface ?? 'plain'}`
-      + `/${mesh.material.map?.uuid ?? 'none'}/${geometryLayout(mesh.geometry)}`
-    const parts = frame.get(key) ?? []
-    parts.push(mesh.clone())
-    frame.set(key, parts)
+    frame.push(mesh.clone())
   }
-  const frames = brazierFrames.get(scope) ?? new Map<string, Map<string, Three.Mesh[]>>()
-  frames.set(frameKey, frame)
-  brazierFrames.set(scope, frames)
+  const frames = fixtureFrames.get(scope) ?? new Map<string, Three.Mesh[]>()
+  if (frames.size < 192) frames.set(frameKey, frame)
+  fixtureFrames.set(scope, frames)
 }
 
 function candles(s: Sculpt): void {
@@ -1778,11 +1792,13 @@ export function buildFantasyProp(
     caches.set(resourceKey, cache)
     viewMeshes.set(scope, caches)
   }
-  const frameKey = `${sculpt.segments}/${resourceKey}/${widthMm}/${heightMm}/${depthMm}`
-  const frame = prop.category === 'brazier' && scope && brazierFrames.get(scope)?.get(frameKey)
+  const fixture = prop.category === 'brazier' || prop.category === 'lantern'
+  const frameKey = `${prop.category}/${sculpt.segments}/${resourceKey}/${widthMm}/${heightMm}/${depthMm}`
+  const frame = fixture && scope && fixtureFrames.get(scope)?.get(frameKey)
   if (frame) {
-    for (const parts of frame.values()) for (const part of parts) sculpt.body.add(part.clone())
-    brazierFire(sculpt)
+    for (const part of frame) sculpt.body.add(part.clone())
+    if (prop.category === 'lantern') lanternLight(sculpt, prop)
+    else brazierFire(sculpt)
   } else recipes[prop.category](sculpt, prop)
 
   const width = widthMm / 1000
@@ -1815,9 +1831,9 @@ export function buildFantasyProp(
     transform.multiplyMatrices(sculpt.body.matrix, part.matrix)
     projectSurfaceUvs(three, part.geometry, transform, surfaceTileMeters[surface])
   }
-  const batchBrazier = prop.category === 'brazier' && (cache || context.quality === 'balanced')
-  if (batchBrazier || seeded) mergeOpaqueParts(sculpt)
-  if (batchBrazier && scope && !frame) rememberBrazierFrame(sculpt, scope, frameKey)
+  const batchFixture = fixture && (cache || context.quality === 'balanced')
+  if (batchFixture || seeded) mergeOpaqueParts(sculpt)
+  if (fixture && scope && !frame) rememberFixtureFrame(sculpt, scope, frameKey)
 
   const object = new three.Group()
   object.name = `fantasy-medieval/${prop.category}`

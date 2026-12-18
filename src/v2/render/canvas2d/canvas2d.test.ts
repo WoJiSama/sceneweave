@@ -520,7 +520,7 @@ it('reuses static stamps and lamps independently, invalidating on edits, zoom, r
   expect(light).toHaveBeenCalledTimes(5)
 })
 
-it('reuses the wall drawing until a door, lighting or audience changes and never replays a GM marker for players', () => {
+it.each(['building', 'waterside'])('reuses %s walls until a door, lighting or audience changes and never replays a GM marker for players', scene => {
   const { ctx } = recordingContext()
   const labels: string[] = []
   const clear = vi.fn(() => { labels.length = 0 })
@@ -536,8 +536,10 @@ it('reuses the wall drawing until a door, lighting or audience changes and never
   const doc = world()
   doc.props = []
   doc.environment.artStyle2D = 'lineArt'
-  const repeated = Array.from({ length: 64 }, (_, i) => ({ ...doc.walls[0], id: 'wall-' + i, openings: [] }))
-  doc.walls.push(...repeated)
+  if (scene === 'waterside') {
+    doc.terrainAreas.push({ id: 'pond', kind: 'water', material: 'water-stream', visibility: 'public',
+      floorId, elevationMm: 0, priority: 1, polygonMm: rectangle(5000, 4200, 6000, 5200) })
+  } else doc.walls.push(...Array.from({ length: 64 }, (_, i) => ({ ...doc.walls[0], id: 'wall-' + i, openings: [] })))
   const draw = (audience: 'gm' | 'player') => renderWorldView2D(ctx, filterWorldForAudience(doc, audience), frame, {}, undefined, motion)
   draw('gm')
   expect(labels).toContain('S')

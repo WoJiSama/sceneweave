@@ -56,7 +56,7 @@ describe('fantasy town surfaces', () => {
   it('uses the same noon lighting for town surfaces and other scenes', () => {
     const { getAtmosphere } = createFantasyMedievalPack()
     const base = getAtmosphere('noon', 'clear')
-    expect(base.lighting).toMatchObject({ exposure: 0.93, fogNearM: 28, fogFarM: 125 })
+    expect(base.lighting).toMatchObject({ exposure: 1.02, fogNearM: 38, fogFarM: 145 })
     expect(getAtmosphere('noon', 'clear', { townSurface: true })).toEqual(base)
     expect(getAtmosphere('noon', 'clear', { townSurface: false })).toEqual(base)
     expect(getAtmosphere('noon', 'rain', { townSurface: true })).toEqual(getAtmosphere('noon', 'rain'))
@@ -67,7 +67,8 @@ describe('fantasy town surfaces', () => {
     const pack = createFantasyMedievalPack()
     expect(pack.getTownFrontageStyle!()).toEqual({ windowStyle: 'medieval-mullion', storeyTrim: 'timber-beam',
       cornerStyle: 'timber-post', terraceRailing: 'timber-post-rail', stairhouseStyle: 'pitched-timber',
-      groundDadoHeightMm: 920, roofTrimColor: '#3d291c' })
+      groundDadoHeightMm: 860, roofTrimColor: '#3d291c',
+      minRoofPitchDeg: 44, extraRoofOverhangMm: 140, upperJettyMm: 115 })
     expect(pack.getBridgeStyle!()).toEqual({ railingStyle: 'heavy-timber', stoneAbutments: true,
       abutmentColor: '#a59a86', plankToneSpread: 0.24 })
   })

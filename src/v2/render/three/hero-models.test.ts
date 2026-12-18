@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PropV2, WorldViewV2 } from '@sceneweave/core'
 import { weatheringStrength } from '@sceneweave/core'
 import type { ThreeThemePack } from './architecture.js'
-import { buildPropNode, clearBuiltinHeroModelCache, preloadBuiltinHeroModels, resolveBuiltinHeroModelUrl } from './prop-adapter.js'
+import { buildPropNode, clearBuiltinHeroModelCache, preloadBuiltinHeroModels, resolveBuiltinHeroModelUrl, setInstalledAssetPacksForTesting } from './prop-adapter.js'
 import type { HeroModelManifest } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
@@ -616,5 +616,69 @@ describe('lazy built-in model loading', () => {
     expect(light.parent).toBe(node)
     expect(light.intensity).toBe(glow.intensity)
     expect(light.userData.flicker).toBe(glow.flicker)
+  })
+
+  it('prefers an installed per-pack overlay manifest with deterministic seeded variants and falls back cleanly', async () => {
+    setInstalledAssetPacksForTesting(['fantasy-medieval'])
+    const packBase = `${import.meta.env.BASE_URL}assets/packs/fantasy-medieval/`
+    const overlay = {
+      format: 'sceneweave-pack-assets',
+      schemaVersion: 1,
+      packId: 'fantasy-medieval',
+      version: 'v1',
+      license: 'CC0-1.0',
+      attribution: 'Quaternius (CC0)',
+      models: [{
+        id: 'q-pine',
+        category: 'pine-tree',
+        file: 'models/pine-01.glb',
+        variants: ['models/pine-01.glb', 'models/pine-02.glb', 'models/pine-03.glb'],
+        license: 'CC0-1.0',
+      }],
+    }
+    const fetch = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === packBase + 'manifest.json') return Response.json(overlay)
+      if (url === assetBase + 'manifest.json') return Response.json(manifest)
+      return new Response(null, { status: 404 })
+    })
+    stubBrowser(fetch)
+    const cached = await parseModel(await modelBytes('pine-tree.glb'))
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockResolvedValue(cached)
+    const pack = { ...fixturePack(), canUseCachedModel: () => true }
+    const pineA: PropV2 = { ...testProp, id: 'p1', category: 'pine-tree', modelSeed: 1 }
+    const pineB: PropV2 = { ...testProp, id: 'p2', category: 'pine-tree', modelSeed: 2 }
+    const pineC: PropV2 = { ...testProp, id: 'p3', category: 'pine-tree', modelSeed: 3 }
+    const pineD: PropV2 = { ...testProp, id: 'p4', category: 'pine-tree', modelSeed: 7 }
+    const crate: PropV2 = { ...testProp, id: 'c1', category: 'crate' }
+    await preloadBuiltinHeroModels({ ...view(), props: [pineA, pineB, pineC, pineD, crate] }, pack)
+    const loadedUrls = load.mock.calls.map(([url]) => url)
+    expect(loadedUrls.some(url => url.startsWith(packBase + 'models/pine-'))).toBe(true)
+    expect(new Set(loadedUrls.filter(url => url.startsWith(packBase))).size).toBeGreaterThan(1)
+    expect(loadedUrls).toContain(assetBase + 'crate.glb')
+    expect(loadedUrls).not.toContain(assetBase + 'pine-tree.glb')
+  })
+
+  it('rejects path traversal entries in per-pack overlay manifests', async () => {
+    setInstalledAssetPacksForTesting(['fantasy-medieval'])
+    const packBase = `${import.meta.env.BASE_URL}assets/packs/fantasy-medieval/`
+    const badOverlay = {
+      format: 'sceneweave-pack-assets',
+      schemaVersion: 1,
+      packId: 'fantasy-medieval',
+      version: 'v1',
+      license: 'CC0-1.0',
+      attribution: 'Bad',
+      models: [{ id: 'bad', category: 'crate', file: '../secret.glb', license: 'CC0-1.0' }],
+    }
+    stubBrowser(vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      return url === packBase + 'manifest.json' ? Response.json(badOverlay) : Response.json(manifest)
+    }))
+    const cached = await parseModel(await modelBytes('crate.glb'))
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockResolvedValue(cached)
+    const node = buildPropNode(testProp, view(), fixturePack(), newTracker(), 'balanced')
+    await vi.waitFor(() => expect(node.userData.entity.tier).toBe('A'))
+    expect(load).toHaveBeenCalledExactlyOnceWith(assetBase + 'crate.glb')
   })
 })

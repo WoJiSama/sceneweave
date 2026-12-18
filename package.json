@@ -10,6 +10,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "node tools/check-architecture.mjs && tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1",
+    "assets:sync": "node tools/sync-assets.mjs",
     "bench:perf": "node tools/perf-benchmark.mjs",
     "bench:edit": "node tools/edit-latency.mjs",
     "typecheck": "node tools/check-architecture.mjs && tsc -b",

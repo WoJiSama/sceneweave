@@ -64,6 +64,51 @@ function meshes(root: THREE.Object3D): THREE.Mesh[] {
 }
 
 describe('bulk placement draw resources', () => {
+  it('keeps interleaved models together across dense block splits without reordering the picking scene', () => {
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 512 }, (_, i) => prop(i, {
+      category: i % 2 ? 'barrel' : 'crate', scale: 1, positionMm: { x: i % 32 * 1000, y: Math.floor(i / 32) * 1000 },
+    }))
+    const box = new THREE.BoxGeometry(), cylinder = new THREE.CylinderGeometry()
+    const material = new THREE.MeshStandardMaterial()
+    const pack = fixture((_three, source) => ({
+      object: new THREE.Mesh(source.category === 'barrel' ? cylinder : box, material),
+    }))
+    const { batches, nodes, root } = mount(doc, pack, false, true)
+    batches.renderStable(() => expect(root.children).toHaveLength(0))
+    const copies = meshes(batches.group).filter(part => part instanceof THREE.InstancedMesh)
+    expect(copies.map(part => part.count)).toEqual([256, 256])
+    expect(new Set(copies.map(part => part.geometry))).toEqual(new Set([box, cylinder]))
+    expect(root.children.every((child, i) => child === nodes[i])).toBe(true)
+  })
+
+  it('visits the hidden detail proxies and sparse source meshes once, keeping the original scene intact', () => {
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 4 }, (_, i) => prop(i))
+    const geometry = new THREE.BoxGeometry(), material = new THREE.MeshStandardMaterial()
+    const pack = fixture(() => ({ object: new THREE.Mesh(geometry, material) }))
+    const { batches, nodes, root } = mount(doc, pack, false, true)
+    nodes[3].userData.staticBatchingDisabled = true
+    finishBuild(batches.prepare())
+    batches.group.visible = false
+    const detail: THREE.Mesh[] = []
+    batches.visitDetail(node => { if (node instanceof THREE.Mesh) detail.push(node) })
+    expect(detail.some(m => m instanceof THREE.InstancedMesh && m.geometry === geometry)).toBe(true)
+    expect(detail).toContain(meshes(nodes[3]).find(m => m.geometry === geometry))
+    expect(detail).not.toContain(meshes(nodes[0]).find(m => m.geometry === geometry))
+    expect(new Set(detail).size).toBe(detail.length)
+    const original = root.children
+    const plugin = new THREE.Group()
+    batches.renderStable(() => expect(root.children).not.toBe(original))
+    root.add(plugin)
+    expect(() => batches.renderStable(() => {
+      expect(root.children).toContain(plugin)
+      throw Error('cancelled draw')
+    })).toThrow('cancelled draw')
+    expect(root.children).toBe(original)
+    expect(root.children).toEqual([...nodes, plugin])
+  })
+
   it('retains both painted vertices and material tint on a dimmed floor', () => {
     const doc = createBlankWorld()
     doc.props = Array.from({ length: 5 }, (_, i) => prop(i))
@@ -83,6 +128,31 @@ describe('bulk placement draw resources', () => {
     expect(colors.getY(0)).toBeCloseTo(0.3)
     expect(colors.getZ(0)).toBeCloseTo(0.15)
     expect(meshes(root)[0].geometry.getAttribute('color').getX(0)).toBe(0.75)
+  })
+
+  it('batches UV0 surfaces only with identical maps and bump strength, preserving projected coordinates', () => {
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 8 }, (_, i) => prop(i))
+    const map = new THREE.Texture(), bumpMap = new THREE.Texture(), roughnessMap = new THREE.Texture()
+    const pack = fixture((_three, source) => {
+      const i = Number(source.id.at(-1))
+      const surface = new THREE.MeshStandardMaterial({ map, bumpMap, roughnessMap, bumpScale: 0.014, color: new THREE.Color(1, i / 8, 0.1) })
+      const geometry = new THREE.BoxGeometry()
+      geometry.getAttribute('uv').setXY(0, 1.5, i)
+      if (i === 4) surface.bumpScale *= 2
+      if (i === 5) surface.map = map.clone()
+      if (i === 6) surface.roughnessMap = null
+      if (i === 7) geometry.deleteAttribute('uv')
+      return { object: new THREE.Mesh(geometry, surface) }
+    })
+    const { batches, nodes, root } = mount(doc, pack, false, true)
+    batches.renderStable(() => expect(root.children).toEqual(nodes.slice(4)))
+    const [part] = meshes(batches.group)
+    expect(part.material).toMatchObject({ map, bumpMap, roughnessMap, bumpScale: 0.014, vertexColors: true })
+    for (let i = 0; i < 4; i++) {
+      expect(part.geometry.getAttribute('uv').getY(i * 24)).toBe(i)
+      expect(part.geometry.getAttribute('color').getY(i * 24)).toBe(i / 8)
+    }
   })
 
   it('depth sorts upper floor instances, restores originals and retires a late replacement', () => {
@@ -111,6 +181,80 @@ describe('bulk placement draw resources', () => {
       nodes[0].clear()
       expect(proxy.getVisibleAt(0)).toBe(false)
       expect(proxy.getVisibleAt(1)).toBe(true)
+    } finally { ghosts.dispose() }
+  })
+
+  it('preserves normalized upper-floor colours and separates moving parts from their rigid frames', () => {
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 16 }, (_, i) => prop(i))
+    const glass = new THREE.MeshStandardMaterial({ transparent: true, vertexColors: true, opacity: 0.28, depthWrite: false })
+    const shapes = [new THREE.BoxGeometry(), new THREE.BoxGeometry()]
+    shapes[0].setAttribute('color', new THREE.Uint16BufferAttribute(new Uint16Array(96).fill(44321), 4, true))
+    shapes[1].setAttribute('color', new THREE.Uint8BufferAttribute(new Uint8Array(96).fill(179), 4, true))
+    let index = 0
+    const { nodes } = mount(doc, fixture(() => {
+      const frame = new THREE.Mesh(shapes[index++ % 2], glass)
+      const fire = frame.clone()
+      frame.userData.staticPart = true
+      return { object: new THREE.Group().add(frame, fire), animators: [() => {}] }
+    }))
+    const ghosts = new TransparentFloorBatches()
+    try {
+      finishBuild(ghosts.prepare(new Map(nodes.map(node => [node.userData.entity.id, node]))))
+      const proxies = meshes(ghosts.group)
+      expect(proxies).toHaveLength(2)
+      for (const [index, proxy] of proxies.entries()) {
+        const color = proxy.geometry.getAttribute('color')
+        expect(color.normalized).toBe(true)
+        expect(color.array).toEqual(shapes[index].getAttribute('color').array)
+      }
+      ghosts.render(() => expect(meshes(nodes[0]).map(mesh => mesh.layers.mask)).toEqual([0, 1]))
+    } finally { ghosts.dispose() }
+  })
+
+  it('draws all upper wall faces, excludes masks and follows late door-frame visibility', () => {
+    const architecture = new THREE.Group()
+    const wall = new THREE.Group()
+    wall.userData.wallId = 'w'
+    architecture.add(wall)
+    const face = new THREE.MeshStandardMaterial({ transparent: true, opacity: 0.28, depthWrite: false })
+    const cap = face.clone()
+    const shape = new THREE.BoxGeometry()
+    shape.clearGroups()
+    shape.addGroup(0, 24, 0)
+    shape.addGroup(24, 12, 1)
+    const parts = Array.from({ length: 8 }, () => {
+      const part = new THREE.Mesh(shape, [cap, face])
+      part.userData = { wallId: 'w', wallPart: 'wall-solid' }
+      const frame = new THREE.Mesh(shape, face)
+      frame.userData.wallId = 'w'
+      const parent = new THREE.Group().add(frame)
+      wall.add(part, parent)
+      return { part, parent, frame }
+    })
+    const mask = parts[0].part.clone(), mixed = parts[0].part.clone()
+    mask.userData.privacyMask = true
+    mixed.material = [cap, new THREE.MeshStandardMaterial()]
+    wall.add(mask, mixed)
+    const ghosts = new TransparentFloorBatches()
+    try {
+      finishBuild(ghosts.prepare(new Map(), architecture))
+      const proxies = ghosts.group.children as THREE.BatchedMesh[]
+      expect(proxies.map(p => p.geometry.index?.count)).toEqual([24, 12, 36])
+      expect(proxies.map(p => p.material)).toEqual([cap, face, face])
+      expect(proxies.every(p => p.instanceCount === 8 && p.sortObjects && p.perObjectFrustumCulled)).toBe(true)
+      expect(shape.index?.count).toBe(36)
+      expect(shape.groups).toHaveLength(2)
+      parts[0].parent.visible = false
+      ghosts.render(() => {
+        expect(proxies[2].getVisibleAt(0)).toBe(false)
+        expect(proxies[2].getVisibleAt(1)).toBe(true)
+        expect(parts[1].part.layers.mask).toBe(0)
+        expect(mask.layers.mask).toBe(1)
+        expect(mixed.layers.mask).toBe(1)
+      })
+      expect(parts[1].part.layers.mask).toBe(1)
+      expect(parts[0].frame.layers.mask).toBe(1)
     } finally { ghosts.dispose() }
   })
 
@@ -299,6 +443,61 @@ describe('bulk placement draw resources', () => {
         expect(live.every(node => Boolean(node.getObjectByProperty('isPointLight', true)))).toBe(true)
       })
       expect(root.children).toEqual(nodes)
+    } finally { pack.disposeTextures() }
+  })
+
+  it('keeps individual poses, opacity and emission in animated batches, leaving glass and picking intact', () => {
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 16 }, (_, i) => prop(i, { category: i % 2 ? 'lantern' : 'brazier' }))
+    const pack = createFantasyMedievalPack()
+    try {
+      const { batches, scene, nodes } = mount(doc, pack, false, true)
+      const parts = nodes.flatMap(meshes).filter((m): m is THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial> =>
+        m.material instanceof THREE.MeshStandardMaterial && m.material.userData.pulsing === true)
+      const glass = meshes(nodes[1]).find(m => m.material instanceof THREE.MeshStandardMaterial && m.material.transparent && m.renderOrder === 0)!
+      expect(parts.length).toBeGreaterThan(32)
+      expect(glass).toBeDefined()
+      const render = (t: number) => {
+        for (const node of nodes) for (const animate of node.userData.animators) animate(t, 1 / 60)
+        batches.renderStable(() => {
+          scene.updateMatrixWorld()
+          batches.updateEmissiveParts()
+          expect(parts.every(part => !part.layers.mask)).toBe(true)
+          expect(glass.layers.mask).toBe(1)
+        })
+        expect(parts.every(part => part.layers.mask === 1)).toBe(true)
+      }
+      render(0)
+      const proxies = meshes(batches.group).filter(m => m instanceof THREE.BatchedMesh)
+      expect(proxies.map(p => p.renderOrder).sort()).toEqual([0, 0, 1, 2])
+      const core = proxies.find(p => p.renderOrder === 1)!
+      expect(core.sortObjects && core.perObjectFrustumCulled).toBe(true)
+      const sources = parts.filter(part => part.renderOrder === 1)
+      const old = core.getColorAt(0, new THREE.Color())
+      const moved = nodes[0]
+      moved.position.x += 1.5
+      batches.move(moved)
+      render(0.75)
+      expect(core.getColorAt(0, new THREE.Color()).r).not.toBeCloseTo(old.r, 4)
+      for (const proxy of proxies) {
+        const { material } = proxy
+        if (!(material instanceof THREE.MeshStandardMaterial)) throw new Error('Missing animated material')
+        const members = parts.filter(p => p.renderOrder === proxy.renderOrder && p.material.color.equals(material.color))
+        expect(proxy.instanceCount).toBe(members.length)
+        for (const [i, source] of members.entries()) {
+          const data = proxy.getColorAt(i, new THREE.Color())
+          expect(data.r).toBeCloseTo(source.material.emissiveIntensity, 5)
+          expect(data.g).toBeCloseTo(source.material.opacity, 5)
+          const pose = proxy.getMatrixAt(i, new THREE.Matrix4())
+          expect(pose.elements).toEqual(Array.from(Float32Array.from(source.matrixWorld.elements)))
+        }
+      }
+      const release = vi.spyOn(core, 'dispose')
+      const shared = vi.spyOn(sources[0].geometry, 'dispose')
+      batches.exclude(moved, true)
+      batches.renderStable(() => expect(sources[0].layers.mask).toBe(1))
+      expect(release).toHaveBeenCalledOnce()
+      expect(shared).not.toHaveBeenCalled()
     } finally { pack.disposeTextures() }
   })
 

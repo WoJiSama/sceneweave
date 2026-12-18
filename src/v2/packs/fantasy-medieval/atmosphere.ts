@@ -10,12 +10,12 @@ const daylight: Record<TimeOfDay, AtmosphereLightingPreset> = {
     windowEmissiveColor: '#ffbd70', windowEmissiveIntensity: 0.68, pointLightMultiplier: 0.78,
   },
   noon: {
-    skyTop: '#4986bf', skyHorizon: '#b7d5de', skyBottom: '#97a997',
-    fogColor: '#bcced1', fogNearM: 28, fogFarM: 125,
-    sunColor: '#fff1d7', sunIntensity: 2.05, sunPosition: [-21, 42, 16],
-    hemiSkyColor: '#c4dfff', hemiGroundColor: '#7c6c50', hemiIntensity: 1.2,
-    ambientColor: '#f5e8d6', ambientIntensity: 0.27, exposure: 0.93,
-    windowEmissiveColor: '#ffe2a4', windowEmissiveIntensity: 0.26, pointLightMultiplier: 0.55,
+    skyTop: '#4e8bc9', skyHorizon: '#e5dfc8', skyBottom: '#a6a088',
+    fogColor: '#d9d3bc', fogNearM: 38, fogFarM: 145,
+    sunColor: '#ffe4b5', sunIntensity: 2.35, sunPosition: [-32, 29, 22],
+    hemiSkyColor: '#bad6f7', hemiGroundColor: '#856d4f', hemiIntensity: 1.15,
+    ambientColor: '#f7e4c8', ambientIntensity: 0.24, exposure: 1.02,
+    windowEmissiveColor: '#ffcb77', windowEmissiveIntensity: 0.42, pointLightMultiplier: 0.72,
   },
   dusk: {
     skyTop: '#555984', skyHorizon: '#eab08b', skyBottom: '#936c72',

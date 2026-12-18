@@ -5,12 +5,18 @@ import { fantasyTreeOverviewModels } from './overview-trees.js'
 import { builtinMaterialMultiplier } from './seeded-palette.js'
 import { createFantasyPropTextures } from './prop-textures.js'
 import { buildFantasyProp, canShareFantasyProp } from './props.js'
+import { createQuaterniusSurfaces } from './quaternius-surfaces.js'
 import { createFantasyTextures } from './textures.js'
 import { createTownTextures } from './town-textures.js'
 
 // Leave luminous recipes in charge of their light positions and flicker even on a cache hit.
-const staticModels = new Set(['trestle-table', 'wooden-bench', 'stool', 'bed', 'counter-kitchen', 'barrel',
-  'crate', 'pine-tree', 'broadleaf-tree', 'tent', 'sarcophagus', 'stone-altar'])
+const staticModels = new Set([
+  'trestle-table', 'watch-table', 'wooden-bench', 'stool', 'bed', 'counter-kitchen', 'barrel', 'open-cask',
+  'crate', 'grain-sack', 'cauldron', 'market-stall', 'anvil', 'tool-rack', 'map-roll', 'rucksack',
+  'burial-urn', 'rubble-pile', 'iron-cage', 'chain-ring', 'handcart', 'wooden-fence',
+  'pine-tree', 'broadleaf-tree', 'willow-tree', 'dead-tree', 'shrub', 'fern', 'grass-tuft', 'flower-patch',
+  'boulder', 'fallen-log', 'tent', 'sarcophagus', 'stone-altar',
+])
 
 const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
   'tavern-masonry': {
@@ -32,8 +38,9 @@ const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
 }
 
 export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Object3D, Three.Texture> {
-  const textures = createFantasyTextures()
-  const townTextures = createTownTextures()
+  const quaternius = createQuaterniusSurfaces()
+  const textures = createFantasyTextures(quaternius)
+  const townTextures = createTownTextures(quaternius)
   const propTextures = createFantasyPropTextures()
   return {
     id: 'fantasy-medieval',
@@ -52,7 +59,8 @@ export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Obj
     getTownFrontageStyle: () => ({
       windowStyle: 'medieval-mullion', storeyTrim: 'timber-beam', cornerStyle: 'timber-post',
       terraceRailing: 'timber-post-rail', stairhouseStyle: 'pitched-timber',
-      groundDadoHeightMm: 920, roofTrimColor: '#3d291c',
+      groundDadoHeightMm: 860, roofTrimColor: '#3d291c',
+      minRoofPitchDeg: 44, extraRoofOverhangMm: 140, upperJettyMm: 115,
     }),
     getBridgeStyle: () => ({
       railingStyle: 'heavy-timber', stoneAbutments: true, abutmentColor: '#a59a86', plankToneSpread: 0.24,
@@ -65,6 +73,7 @@ export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Obj
     canUseCachedModel: prop => staticModels.has(prop.category),
     buildProp: (three, prop, context) => buildFantasyProp(three, prop, context, propTextures),
     disposeTextures() {
+      quaternius.disposeAll()
       propTextures.disposeAll()
       townTextures.disposeAll()
       textures.disposeAll()

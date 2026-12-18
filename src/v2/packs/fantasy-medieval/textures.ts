@@ -1,5 +1,6 @@
 import type * as Three from 'three'
 import type { MaterialCategory, MaterialTriple, RoofMaterialKind, WallStyleKind } from '@sceneweave/core'
+import type { QuaterniusSurfaceKey, QuaterniusSurfaceStore } from './quaternius-surfaces.js'
 
 const TILE = 256
 const TAU = Math.PI * 2
@@ -239,7 +240,7 @@ function stones(channels: Channels, rand: Random, style: StoneStyle, top = 0, he
   }
 }
 
-function periodicNoise(size: number, rand: Random): (u: number, v: number) => number {
+function noiseGrid(size: number, rand: Random) {
   // Both callers sample a single tile in [0, 1). Duplicate the seam once
   // instead of wrapping eight indices for each noise sample.
   const stride = size + 1
@@ -250,7 +251,13 @@ function periodicNoise(size: number, rand: Random): (u: number, v: number) => nu
     grid[row + size] = grid[row]
   }
   grid.copyWithin(size * stride, 0, stride)
-  const smooth = (value: number) => value * value * (3 - 2 * value)
+  return grid
+}
+
+const smooth = (value: number) => value * value * (3 - 2 * value)
+
+function periodicNoise(size: number, rand: Random): (u: number, v: number) => number {
+  const stride = size + 1, grid = noiseGrid(size, rand)
   return (u, v) => {
     const x = Math.floor(u * size)
     const y = Math.floor(v * size)
@@ -263,20 +270,40 @@ function periodicNoise(size: number, rand: Random): (u: number, v: number) => nu
   }
 }
 
+// Painting a full tile uses the same horizontal samples on every scanline.
+// Keep doubles until the channel write so the seeded pixels round identically.
+function noiseRows(size: number, rand: Random) {
+  const grid = noiseGrid(size, rand)
+  const rows = new Float64Array((size + 1) * TILE)
+  for (let x = 0; x < TILE; x++) {
+    const u = x * size / TILE, col = Math.floor(u), t = smooth(u - col)
+    for (let y = 0; y <= size; y++) {
+      const i = y * (size + 1) + col
+      rows[y * TILE + x] = grid[i] * (1 - t) + grid[i + 1] * t
+    }
+  }
+  const line = new Float64Array(TILE)
+  return (y: number) => {
+    const v = y * size / TILE, row = Math.floor(v), t = smooth(v - row)
+    const start = row * TILE
+    for (let x = 0; x < TILE; x++) line[x] = rows[start + x] * (1 - t) + rows[start + TILE + x] * t
+    return line
+  }
+}
+
 function mottle(channels: Channels, rand: Random, colors: [string, string, string], relief: number, roughness: number): void {
-  const coarse = periodicNoise(4, rand)
-  const middle = periodicNoise(11, rand)
-  const fine = periodicNoise(29, rand)
+  const coarse = noiseRows(4, rand)
+  const middle = noiseRows(11, rand)
+  const fine = noiseRows(29, rand)
   const images = channels.map(ctx => ctx.createImageData(TILE, TILE))
   const [albedo, bump, finish] = images.map(i => i.data)
   const palette = colors.map(rgb)
   for (let y = 0; y < TILE; y++) {
+    const low = coarse(y), mid = middle(y), high = fine(y)
     for (let x = 0; x < TILE; x++) {
-      const u = x / TILE
-      const v = y / TILE
       const grain = (rand() - 0.5) * 13
-      const micro = fine(u, v)
-      const tone = Math.min(1, Math.max(0, 0.56 * coarse(u, v) + 0.29 * middle(u, v) + 0.15 * micro)) * 2
+      const micro = high[x]
+      const tone = Math.min(1, Math.max(0, 0.56 * low[x] + 0.29 * mid[x] + 0.15 * micro)) * 2
       const lower = Math.min(1, Math.floor(tone))
       const blend = tone - lower
       const pixel = (y * TILE + x) * 4
@@ -590,7 +617,33 @@ function canvasChannel(): Canvas | null {
   return canvas.getContext('2d', { alpha: false })
 }
 
-export function createFantasyTextures() {
+const QUATERNIUS_SURFACE: Partial<Record<MaterialCategory, { key: QuaterniusSurfaceKey; color?: string; repeatMeters?: [number, number] }>> = {
+  'wood-floor': { key: 'wood-light', color: '#f2e8da' },
+  'stone-floor': { key: 'uneven-stone', color: '#ede7dc' },
+  'path-cobble': { key: 'cobble', color: '#f2ece2' },
+  'bridge-timber': { key: 'wood-light', color: '#e6d3ba', repeatMeters: [2.4, 2.0] },
+  'ground-grass': { key: 'grass', color: '#ffffff' },
+  'ground-moss': { key: 'grass', color: '#dbe4cf' },
+  'ground-gravel': { key: 'gravel', color: '#f5efe6' },
+  'path-gravel': { key: 'gravel', color: '#f5efe6' },
+  'dirt-floor': { key: 'gravel', color: '#e6d8c4' },
+}
+
+const QUATERNIUS_ROOF: Partial<Record<RoofMaterialKind, { key: QuaterniusSurfaceKey; color: string }>> = {
+  terracotta: { key: 'round-tiles', color: '#ffffff' },
+  slate: { key: 'round-tiles-neutral', color: '#7f95ab' },
+  stone: { key: 'round-tiles-neutral', color: '#9e978c' },
+  'wood-shingle': { key: 'wood-dark', color: '#e2ceb6' },
+}
+
+const QUATERNIUS_WALL: Record<WallStyleKind, QuaterniusSurfaceKey> = {
+  'plaster-timber': 'plaster',
+  'tavern-masonry': 'brick',
+  'ruins-stone': 'uneven-stone',
+  'timber-cabin': 'wood-dark',
+}
+
+export function createFantasyTextures(quaternius?: QuaterniusSurfaceStore) {
   const cache = new Map<MaterialSpec, MaterialTriple<Three.Texture>>()
 
   function get(three: typeof Three, key: string, spec: MaterialSpec): MaterialTriple<Three.Texture> {
@@ -625,10 +678,25 @@ export function createFantasyTextures() {
   }
 
   return {
-    getSurfaceMaterial: (three: typeof Three, category: MaterialCategory) => get(three, category, surfaces[category]),
-    getRoofMaterial: (three: typeof Three, material: RoofMaterialKind) => get(three, `roof-${material}`, roofs[material]),
+    getSurfaceMaterial: (three: typeof Three, category: MaterialCategory) => {
+      const q = quaternius?.isActive() ? QUATERNIUS_SURFACE[category] : undefined
+      return q ? quaternius!.get(three, q.key, { color: q.color, repeatMeters: q.repeatMeters }) : get(three, category, surfaces[category])
+    },
+    getRoofMaterial: (three: typeof Three, material: RoofMaterialKind) => {
+      const q = quaternius?.isActive() ? QUATERNIUS_ROOF[material] : undefined
+      return q ? quaternius!.get(three, q.key, { color: q.color }) : get(three, `roof-${material}`, roofs[material])
+    },
     getWallMaterials: (three: typeof Three, style: WallStyleKind) => {
       const wall = wallStyles[style]
+      if (quaternius?.isActive()) {
+        const key = QUATERNIUS_WALL[style]
+        return {
+          exterior: quaternius.get(three, key, { color: '#f5efe6' }),
+          interior: quaternius.get(three, 'plaster', { color: '#f5ede0' }),
+          cap: quaternius.get(three, wall.cap === timberCap ? 'wood-dark' : 'brick', { color: '#e8dfd2' }),
+          trimColor: '#5c3d28',
+        }
+      }
       return {
         exterior: get(three, `${style}-exterior`, wall.exterior),
         interior: get(three, `${style}-interior`, wall.interior),

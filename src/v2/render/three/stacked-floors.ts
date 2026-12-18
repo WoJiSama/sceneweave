@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import type { WorldViewV2 } from '@sceneweave/core'
 import { createTerrainProvider, hasNonZeroHeightfield } from '@sceneweave/terrain'
 import { buildArchitectureSteps, type ThreeThemePack } from './architecture.js'
+import { isArchitectureDetail, onArchitectureDetail } from './architecture-details.js'
 import { applyBridgeRailPose } from './bridge-railings.js'
 import type { BuildSteps } from './build-steps.js'
 import type { StackedFloorView3D, SurfaceTextureMode } from './engine.js'
@@ -60,6 +61,7 @@ function* mountStackedFloor({ view, relative }: StackedFloorView3D, active: Worl
   }
   function styleObject(node: THREE.Object3D, prop: boolean): void {
     if (!prop && node.userData.privacyMask) return
+    if (!prop && isArchitectureDetail(node)) prop = true
     if (node instanceof THREE.Light) node.layers.disableAll()
     if (node instanceof THREE.Mesh || node instanceof THREE.Line || node instanceof THREE.Points || node instanceof THREE.Sprite) {
       if (ghost) node.castShadow = false
@@ -76,6 +78,10 @@ function* mountStackedFloor({ view, relative }: StackedFloorView3D, active: Worl
   yield
   styleObject(content, false)
   lamps?.attach(content)
+  onArchitectureDetail(architecture.group, child => {
+    styleObject(child, true)
+    lamps?.attach(child)
+  })
   const props = new Map<string, PropNode3D>()
   for (const prop of view.props) {
     yield
@@ -127,11 +133,11 @@ export class StackedFloors {
         this.group.add(batches.group, walls.group)
         yield
         yield* batches.prepare()
-      } else if (lamps && sibling.relative === 'above' && props.size >= 256) {
+      } else if (lamps && sibling.relative === 'above' && (props.size >= 256 || sibling.view.walls.length >= 32)) {
         const batches = new TransparentFloorBatches()
         this.batches.push(batches)
         this.group.add(batches.group)
-        yield* batches.prepare(props)
+        yield* batches.prepare(props, architecture.group)
       }
     }
   }

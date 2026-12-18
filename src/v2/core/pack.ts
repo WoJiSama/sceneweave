@@ -53,6 +53,8 @@ export interface WeatherPreset {
 export interface MaterialTriple<TTexture = unknown> {
   map?: TTexture
   bumpMap?: TTexture
+  normalMap?: TTexture
+  normalScale?: [number, number]
   roughnessMap?: TTexture
   color: string
   roughness: number
@@ -126,6 +128,8 @@ export interface FacadeStyle3D {
 
 export interface TownMaterials3D<TTexture = unknown> {
   wall: MaterialTriple<TTexture>
+  /** Optional distinct upper-storey wall finish (e.g. half-timbered plaster above a stone ground floor). */
+  upperWall?: MaterialTriple<TTexture>
   roof: MaterialTriple<TTexture>
   terrace: MaterialTriple<TTexture>
   /** Masonry wall dado material used on the ground storey. */
@@ -152,6 +156,12 @@ export interface TownFrontageStyle3D {
   stairhouseStyle?: 'pitched-timber' | 'flat-box'
   groundDadoHeightMm?: number
   roofTrimColor?: string
+  /** Minimum roof pitch in degrees for gable/hip town roofs (e.g. 44° steep medieval gables). */
+  minRoofPitchDeg?: number
+  /** Extra roof eave overhang in mm on free edges. */
+  extraRoofOverhangMm?: number
+  /** Upper-storey jetty overhang in mm on free edges (never crosses party walls). */
+  upperJettyMm?: number
 }
 
 export interface BridgeStyle3D {

@@ -1,0 +1,127 @@
+import type * as Three from 'three'
+import type { MaterialTriple } from '@sceneweave/core'
+
+declare const __SCENEWEAVE_ASSET_PACKS__: readonly string[] | undefined
+
+export type QuaterniusSurfaceKey =
+  | 'plaster' | 'brick' | 'red-brick' | 'uneven-stone' | 'cobble'
+  | 'round-tiles' | 'round-tiles-neutral' | 'wood-light' | 'wood-dark'
+  | 'grass' | 'gravel'
+
+interface SurfaceDef {
+  color: string
+  normal: string
+  roughness: string
+  repeatMeters: [number, number]
+  normalScale: [number, number]
+}
+
+const SURFACES: Record<QuaterniusSurfaceKey, SurfaceDef> = {
+  plaster: {
+    color: 'plaster-color.webp', normal: 'plaster-normal.webp', roughness: 'plaster-roughness.webp',
+    repeatMeters: [3.2, 3.0], normalScale: [0.55, 0.55],
+  },
+  brick: {
+    color: 'brick-color.webp', normal: 'brick-normal.webp', roughness: 'brick-roughness.webp',
+    repeatMeters: [2.4, 2.2], normalScale: [0.85, 0.85],
+  },
+  'red-brick': {
+    color: 'red-brick-color.webp', normal: 'brick-normal.webp', roughness: 'brick-roughness.webp',
+    repeatMeters: [2.4, 2.2], normalScale: [0.85, 0.85],
+  },
+  'uneven-stone': {
+    color: 'uneven-stone-color.webp', normal: 'uneven-stone-normal.webp', roughness: 'uneven-stone-roughness.webp',
+    repeatMeters: [2.6, 2.4], normalScale: [0.95, 0.95],
+  },
+  cobble: {
+    color: 'cobble-color.webp', normal: 'uneven-stone-normal.webp', roughness: 'uneven-stone-roughness.webp',
+    repeatMeters: [2.4, 2.4], normalScale: [0.9, 0.9],
+  },
+  'round-tiles': {
+    color: 'round-tiles-color.webp', normal: 'round-tiles-normal.webp', roughness: 'round-tiles-roughness.webp',
+    repeatMeters: [2.3, 1.9], normalScale: [1.0, 1.0],
+  },
+  'round-tiles-neutral': {
+    color: 'round-tiles-neutral-color.webp', normal: 'round-tiles-normal.webp', roughness: 'round-tiles-roughness.webp',
+    repeatMeters: [2.3, 1.9], normalScale: [1.0, 1.0],
+  },
+  'wood-light': {
+    color: 'wood-light-color.webp', normal: 'wood-light-normal.webp', roughness: 'wood-light-roughness.webp',
+    repeatMeters: [2.6, 2.2], normalScale: [0.7, 0.7],
+  },
+  'wood-dark': {
+    color: 'wood-dark-color.webp', normal: 'wood-dark-normal.webp', roughness: 'wood-dark-roughness.webp',
+    repeatMeters: [2.6, 2.2], normalScale: [0.75, 0.75],
+  },
+  grass: {
+    color: 'grass-color.webp', normal: 'plaster-normal.webp', roughness: 'plaster-roughness.webp',
+    repeatMeters: [6.0, 6.0], normalScale: [0.22, 0.22],
+  },
+  gravel: {
+    color: 'gravel-color.webp', normal: 'plaster-normal.webp', roughness: 'plaster-roughness.webp',
+    repeatMeters: [4.2, 4.2], normalScale: [0.35, 0.35],
+  },
+}
+
+export function isQuaterniusFantasyInstalled(): boolean {
+  if (typeof document === 'undefined' || typeof __SCENEWEAVE_ASSET_PACKS__ === 'undefined') return false
+  return __SCENEWEAVE_ASSET_PACKS__.includes('fantasy-medieval')
+}
+
+export type QuaterniusSurfaceStore = ReturnType<typeof createQuaterniusSurfaces>
+
+export function createQuaterniusSurfaces() {
+  const byThree = new Map<typeof Three, Map<string, Three.Texture>>()
+  const loaders = new Map<typeof Three, Three.TextureLoader>()
+  const base = `${import.meta.env?.BASE_URL ?? '/'}assets/packs/fantasy-medieval/textures/surfaces/`
+
+  function load(three: typeof Three, file: string, colorSpace: Three.ColorSpace): Three.Texture {
+    let textures = byThree.get(three)
+    if (!textures) {
+      textures = new Map()
+      byThree.set(three, textures)
+    }
+    const existing = textures.get(file)
+    if (existing) return existing
+    let loader = loaders.get(three)
+    if (!loader) {
+      loader = new three.TextureLoader()
+      loaders.set(three, loader)
+    }
+    const tex = loader.load(base + file)
+    tex.name = `fantasy-medieval/quaternius/${file}`
+    tex.colorSpace = colorSpace
+    tex.wrapS = tex.wrapT = three.RepeatWrapping
+    tex.anisotropy = 4
+    textures.set(file, tex)
+    return tex
+  }
+
+  return {
+    isActive: isQuaterniusFantasyInstalled,
+    get(
+      three: typeof Three,
+      key: QuaterniusSurfaceKey,
+      overrides: Partial<Pick<MaterialTriple<Three.Texture>, 'color' | 'roughness' | 'metalness' | 'repeatMeters' | 'normalScale'>> = {},
+    ): MaterialTriple<Three.Texture> {
+      const def = SURFACES[key]
+      return {
+        map: load(three, def.color, three.SRGBColorSpace),
+        normalMap: load(three, def.normal, three.NoColorSpace),
+        roughnessMap: load(three, def.roughness, three.NoColorSpace),
+        normalScale: overrides.normalScale ?? def.normalScale,
+        color: overrides.color ?? '#ffffff',
+        roughness: overrides.roughness ?? 0.94,
+        metalness: overrides.metalness ?? 0,
+        repeatMeters: overrides.repeatMeters ?? def.repeatMeters,
+      }
+    },
+    disposeAll() {
+      for (const textures of byThree.values()) {
+        for (const tex of textures.values()) tex.dispose()
+      }
+      byThree.clear()
+      loaders.clear()
+    },
+  }
+}

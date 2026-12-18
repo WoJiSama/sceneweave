@@ -28,8 +28,8 @@ export function surfaceVisuals(terrain: TerrainScene | undefined, architecture: 
   }
 
   let last: Settings | undefined
-  return (settings: Settings, rain: number, sun: { x: number; y: number; z: number }) => {
-    film?.(rain > 0 ? 0 : settings.drying, sun)
+  return (settings: Settings, rain: number, sun: { x: number; y: number; z: number }, current = view) => {
+    film?.(rain > 0 ? 0 : settings.drying, sun, current)
     const { roughness, relief, wet } = settings
     const polish = roughness / 100 * (1 - wet * 0.006)
     terrain?.naturalResponse?.set(polish, relief / 100, rain)

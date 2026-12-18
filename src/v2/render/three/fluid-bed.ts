@@ -5,7 +5,7 @@ import { addMesh, meshGeometry, ringArea, surfaceMaterial, triangulate } from '.
 import type { PlanPoint, PlanRing, ThreeThemePack } from './architecture.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
-import { gridStrips } from './terrain-grid.js'
+import { gridCutter, gridInterval } from './terrain-grid.js'
 
 export interface FluidGroundGrid {
   x: number[]
@@ -65,12 +65,12 @@ function bankTransitions(profile: FluidProfile) {
   }
 }
 
-export function fluidHeightSampler(profile: FluidProfile, groundHeight: (x: number, z: number) => number) {
+export function fluidHeightSampler(profile: FluidProfile, groundHeight: (x: number, z: number) => number, sampleShore = profile.sample) {
   const level = profile.surfaceElevationMm / 1000
   const { erosion } = profile.settings
   const transitionAt = bankTransitions(profile)
   const edgeDepths = new WeakMap<FluidBoundarySegment, number>()
-  function bankHeight(x: number, z: number, sample: FluidSample) {
+  function bankHeight(x: number, z: number, sample: FluidSample, support: typeof groundHeight) {
     const { bankWidthMm, bedReachMm, bankPointMm, bankHard, bank, depthMm } = sample
     const bed = level - depthMm / 1000
     if (bankHard || !bankPointMm) return bed
@@ -78,7 +78,7 @@ export function fluidHeightSampler(profile: FluidProfile, groundHeight: (x: numb
     if (distance >= bedReachMm) return bed
     const shoulder = Math.max(bankWidthMm, 1) * (bank === 'sand' ? 0.77 : 0.51)
     const tread = clamp(distance / shoulder, 0, 1)
-    const rise = tread === 1 ? 0 : Math.max(0.009, groundHeight(bankPointMm.x / 1000, bankPointMm.y / 1000) - level)
+    const rise = tread === 1 ? 0 : Math.max(0.009, support(bankPointMm.x / 1000, bankPointMm.y / 1000) - level)
       * (1 - tread) ** (bank === 'sand' ? 1.14 : 1.58)
     const relief = 0.8 * Math.sin(4.85 * x + 3.53 * z) * Math.sin(4.13 * z - 2.44 * x)
       + 0.38 * Math.sin(11.7 * x + 6.3 * z) * Math.sin(8.8 * z - 3.1 * x)
@@ -97,16 +97,16 @@ export function fluidHeightSampler(profile: FluidProfile, groundHeight: (x: numb
       wetWidthMm: segment.wetWidthMm, depthMm }
   }
 
-  function bedHeight(x: number, z: number, sample: FluidSample, join: ReturnType<typeof transitionAt>) {
-    const y = bankHeight(x, z, sample)
+  function bedHeight(x: number, z: number, sample: FluidSample, join: ReturnType<typeof transitionAt>, support = groundHeight) {
+    const y = bankHeight(x, z, sample, support)
     if (!join) return y
-    const a = bankHeight(x, z, bedSample(sample, join.a)), b = bankHeight(x, z, bedSample(sample, join.b))
+    const a = bankHeight(x, z, bedSample(sample, join.a), support), b = bankHeight(x, z, bedSample(sample, join.b), support)
     return lerp(y, lerp(a, b, join.weight), join.influence)
   }
-  function heightAt(x: number, z: number, sample = profile.sample(x * 1000, z * 1000)) {
+  function heightAt(x: number, z: number, sample = sampleShore(x * 1000, z * 1000)) {
     return bedHeight(x, z, sample, transitionAt(x, z, sample))
   }
-  return { level, heightAt, transitionAt, bedSample, bedHeight }
+  return { level, heightAt, transitionAt, bedSample, bedHeight, groundHeight }
 }
 
 export type FluidHeightSampler = ReturnType<typeof fluidHeightSampler>
@@ -177,28 +177,35 @@ export function fluidTessellation(profile: FluidProfile, polygons: PlanRing[][],
     return Array.from({ length: count + 1 }, (_, i) => (origin + span * i / count) / 1000)
   }
   const axes = { x: stations(x, width), z: stations(y, height), spacing }
+  const cut = gridCutter(axes.x, axes.z)
   const points: PlanRing = [], indices: number[] = []
-  const vertexMap = new Map<string, number>()
+  const columns = new Map<number, Map<number, number>>()
   function vertex([px, pz]: PlanPoint) {
     px = Math.fround(px)
     pz = Math.fround(pz)
-    const key = px + ',' + pz
-    const stored = vertexMap.get(key)
+    let column = columns.get(px)
+    if (!column) columns.set(px, column = new Map())
+    const stored = column.get(pz)
     if (stored !== undefined) return stored
     const index = points.length
     points.push([px, pz])
-    vertexMap.set(key, index)
+    column.set(pz, index)
     return index
   }
   for (const polygon of polygons) {
     const face = triangulate(polygon)
     for (let i = 0; i < face.indices.length; i += 3) {
       const triangle = face.indices.slice(i, i + 3).map(index => face.points[index])
-      for (const row of gridStrips(triangle, 1, axes.z)) {
-        for (const cell of gridStrips(row, 0, axes.x)) {
+      for (const row of cut.rows(triangle)) {
+        for (const cell of cut.cells(row)) {
           if (cell.length < 3) continue
-          const corners = cell.map(vertex)
-          for (let k = 2; k < corners.length; k++) indices.push(corners[0], corners[k - 1], corners[k])
+          const first = vertex(cell[0])
+          let last = vertex(cell[1])
+          for (let k = 2; k < cell.length; k++) {
+            const current = vertex(cell[k])
+            indices.push(first, last, current)
+            last = current
+          }
         }
       }
     }
@@ -208,42 +215,63 @@ export function fluidTessellation(profile: FluidProfile, polygons: PlanRing[][],
 
 type FluidTessellation = ReturnType<typeof fluidTessellation>
 
+/** Only valid for the exact tessellation and sample field that own this cache. */
+export interface FluidBedCache {
+  vertices?: { erosion: number; liquid: string; ground: Float64Array; height: number[]; color: Float32Array }
+}
+
 export function addFluidBed(
   group: THREE.Group, profile: FluidProfile, tessellation: FluidTessellation, samples: readonly FluidSample[],
-  heights: FluidHeightSampler, pack: ThreeThemePack, tracker: ResourceTracker,
+  heights: FluidHeightSampler, pack: ThreeThemePack, tracker: ResourceTracker, cache?: FluidBedCache,
 ): number[] {
   const triple = pack.getSurfaceMaterial(THREE, profile.settings.bedMaterial)
   const material = surfaceMaterial(triple, tracker)
   material.vertexColors = true
   material.side = THREE.DoubleSide
   const [repeatX, repeatZ] = triple.repeatMeters ?? [1, 1]
-  const positions: number[] = [], uvs: number[] = [], colors: number[] = []
-  const bedY: number[] = []
-  for (let i = 0; i < tessellation.points.length; i++) {
+  const positions: number[] = [], uvs: number[] = []
+  const { liquid, erosion } = profile.settings
+  const previous = cache?.vertices
+  const reuse = previous && previous.liquid === liquid && previous.erosion === erosion
+  // A build can yield while assembling the water above this bed.
+  const bedY: number[] = reuse ? previous.height.slice() : []
+  const colors = reuse ? previous.color : new Float32Array(3 * samples.length)
+  // Both sides of a join read the same projected bank point. Deep vertices
+  // never read ground height. Remember the exact input, including that case.
+  const ground = reuse ? previous.ground : cache && new Float64Array(samples.length).fill(NaN)
+  let i = 0
+  const support = ground && ((x: number, z: number) => ground[i] = heights.groundHeight(x, z))
+  for (; i < tessellation.points.length; i++) {
     const [x, z] = tessellation.points[i], sample = samples[i]
-    const join = heights.transitionAt(x, z, sample)
-    const y = heights.bedHeight(x, z, sample, join)
-    bedY.push(y)
-    positions.push(x, y, z)
     uvs.push(x / repeatX, z / repeatZ)
+    if (reuse) {
+      const point = sample.bankPointMm
+      if (Number.isNaN(previous.ground[i]) || (point && heights.groundHeight(point.x / 1000, point.y / 1000) === previous.ground[i])) {
+        positions.push(x, bedY[i], z)
+        continue
+      }
+    }
+    const join = heights.transitionAt(x, z, sample)
+    const y = heights.bedHeight(x, z, sample, join, support)
+    bedY[i] = y
+    positions.push(x, y, z)
     const base = bankTint(profile, sample, x, y, z)
     if (join) {
       const a = bankTint(profile, heights.bedSample(sample, join.a), x, y, z)
       const b = bankTint(profile, heights.bedSample(sample, join.b), x, y, z)
-      base.forEach((value, i) => colors.push(lerp(value, lerp(a[i], b[i], join.weight), join.influence)))
-    } else colors.push(...base)
+      for (let c = 0; c < 3; c++) base[c] = lerp(base[c], lerp(a[c], b[c], join.weight), join.influence)
+    }
+    colors.set(base, 3 * i)
   }
+  if (cache && ground) cache.vertices = { erosion, liquid, ground, height: bedY, color: colors }
   const geometry = meshGeometry(positions, uvs, tessellation.indices, true)
   const indices = geometry.index!
   const bank: number[] = [], bed: number[] = []
+  const shore = samples.map(sample => Number(!sample.bankHard && sample.distanceToBankMm < sample.bankWidthMm * 1.1))
   for (let i = 0; i < indices.count; i += 3) {
-    const triangle = [indices.getX(i), indices.getX(i + 1), indices.getX(i + 2)]
-    const isShore = triangle.filter(vertex => {
-      const sample = samples[vertex]
-      return !sample.bankHard && sample.distanceToBankMm < sample.bankWidthMm * 1.1
-    }).length >= 2
-    const bucket = isShore ? bank : bed
-    bucket.push(...triangle)
+    const a = indices.getX(i), b = indices.getX(i + 1), c = indices.getX(i + 2)
+    const bucket = shore[a] + shore[b] + shore[c] >= 2 ? bank : bed
+    bucket.push(a, b, c)
   }
   geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
   geometry.setIndex(bed.length ? bed : bank)
@@ -257,17 +285,44 @@ export function addFluidBed(
   return bedY
 }
 
+// A floor can have thousands of room and area corners. Share a sorted
+// index across all its banks and only project points near this short edge.
+const boundaryColumns = new WeakMap<PlanRing, PlanRing>()
 function segmentStations(segment: FluidBoundarySegment, tessellation: FluidTessellation, ground?: FluidGroundGrid): PlanRing {
   const { startMm: a, endMm: b } = segment
   const x = a.x / 1000, z = a.y / 1000, dx = (b.x - a.x) / 1000, dz = (b.y - a.y) / 1000
   const cuts = new Set([0, 1])
   const insert = (t: number) => { if (t > 0 && t < 1) cuts.add(t) }
-  if (dx) for (const line of [...tessellation.x, ...(ground?.x ?? [])]) insert((line - x) / dx)
-  if (dz) for (const line of [...tessellation.z, ...(ground?.z ?? [])]) insert((line - z) / dz)
+  function cutAxis(lines: number[], start: number, delta: number) {
+    const low = Math.min(start, start + delta), high = Math.max(start, start + delta)
+    for (let i = gridInterval(lines, low); i < lines.length && lines[i] <= high; i++) insert((lines[i] - start) / delta)
+  }
+  if (dx) {
+    cutAxis(tessellation.x, x, dx)
+    if (ground) cutAxis(ground.x, x, dx)
+  }
+  if (dz) {
+    cutAxis(tessellation.z, z, dz)
+    if (ground) cutAxis(ground.z, z, dz)
+  }
   const lengthSq = dx * dx + dz * dz
-  if (ground && lengthSq) {
-    for (const [px, pz] of ground.boundaryPoints) {
-      if (Math.abs((px - x) * dz - (pz - z) * dx) <= 1e-8 * Math.sqrt(lengthSq)) {
+  if (ground?.boundaryPoints.length && lengthSq) {
+    let points = boundaryColumns.get(ground.boundaryPoints)
+    if (!points) {
+      points = ground.boundaryPoints.toSorted((a, b) => a[0] - b[0])
+      boundaryColumns.set(ground.boundaryPoints, points)
+    }
+    const low = Math.min(x, x + dx) - 1e-8, high = Math.max(x, x + dx) + 1e-8
+    let start = 0, end = points.length
+    while (start < end) {
+      const i = (start + end) >>> 1
+      if (points[i][0] < low) start = i + 1
+      else end = i
+    }
+    const tolerance = 1e-8 * Math.sqrt(lengthSq)
+    for (let i = start; i < points.length && points[i][0] <= high; i++) {
+      const [px, pz] = points[i]
+      if (Math.abs((px - x) * dz - (pz - z) * dx) <= tolerance) {
         insert(((px - x) * dx + (pz - z) * dz) / lengthSq)
       }
     }

@@ -9,10 +9,15 @@ export class TreeShadowDepth extends THREE.MeshDepthMaterial {
   private readonly coverage = { value: 1 }
   private readonly slope = { value: new THREE.Vector2() }
   private readonly flutter = { value: new THREE.Vector2() }
-  constructor() {
+  private readonly variants = new Map<string, TreeShadowDepth>()
+
+  constructor(source?: TreeShadowDepth) {
     super({ depthPacking: THREE.RGBADepthPacking })
+    const state = source ?? this
+    this.overview = state
     this.onBeforeCompile = shader => {
-      Object.assign(shader.uniforms, { canopyRegion: this.mapRegion, canopyShelter: this.shelter, leafCoverage: this.coverage, leafSlope: this.slope, leafDrift: this.flutter })
+      Object.assign(shader.uniforms, { canopyRegion: state.mapRegion, canopyShelter: state.shelter,
+        leafCoverage: state.coverage, leafSlope: state.slope, leafDrift: state.flutter })
       shader.vertexShader = 'varying vec3 canopyWorld;\n' + shader.vertexShader.replace('#include <project_vertex>', `
         #include <project_vertex>
         vec4 canopyPoint = vec4(transformed, 1.0);
@@ -53,6 +58,53 @@ export class TreeShadowDepth extends THREE.MeshDepthMaterial {
     }
   }
 
+  // Three copies alphaTest from the colour pass to the depth material for
+  // every draw. Alternating opaque trunks and cutout leaves on the same
+  // material would invalidate its program hundreds of times per frame.
+  private depthFor(material: THREE.MeshStandardMaterial | THREE.Material[]) {
+    if (Array.isArray(material) || (!material.map && !material.alphaMap && !material.alphaTest && !material.alphaToCoverage)) return this
+    const key = [material.map?.id, material.alphaMap?.id, material.alphaTest, material.alphaToCoverage,
+      material.shadowSide ?? material.side].join('/')
+    let depth = this.variants.get(key)
+    if (!depth) {
+      if (this.variants.size >= 64) return this
+      depth = new TreeShadowDepth(this)
+      this.variants.set(key, depth)
+    }
+    return depth
+  }
+
+  /** An untextured overview proxy must not change a cutout program. */
+  readonly overview: TreeShadowDepth
+
+  /** Queue both sparse and instanced tree programs before the first shadow
+   * draw. WebGLRenderer.compile only looks at the colour material, so supply
+   * the depth material with the same PCF settings as the shadow pass. */
+  compileSamples(tree: THREE.Object3D) {
+    const color = new THREE.Group(), shadow = new THREE.Group()
+    const seen = new Set<TreeShadowDepth>()
+    tree.traverse(node => {
+      const depth = node.customDepthMaterial
+      if (!(node instanceof THREE.Mesh) || !(depth instanceof TreeShadowDepth) || seen.has(depth) || seen.size >= 2 ||
+          !(node.material instanceof THREE.MeshStandardMaterial) || !node.material.map) return
+      seen.add(depth)
+      const m = node.material
+      depth.map = m.map
+      depth.alphaMap = m.alphaMap
+      depth.alphaTest = m.alphaToCoverage ? 0.5 : m.alphaTest
+      depth.side = m.shadowSide ?? (m.side === THREE.DoubleSide ? m.side : m.side === THREE.FrontSide ? THREE.BackSide : THREE.FrontSide)
+      color.add(new THREE.Mesh(node.geometry, m), new THREE.InstancedMesh(node.geometry, m, 1))
+      shadow.add(new THREE.Mesh(node.geometry, depth), new THREE.InstancedMesh(node.geometry, depth, 1))
+    })
+    return [color, shadow]
+  }
+
+  override dispose() {
+    for (const depth of this.variants.values()) depth.dispose()
+    this.variants.clear()
+    super.dispose()
+  }
+
   update(density: number, sun: THREE.Vector3, wind: THREE.Vector2, sway: number, seconds: number,
     atlas?: import('./environment-atlas.js').EnvironmentAtlas) {
     this.shelter.value = atlas?.texture ?? null
@@ -67,7 +119,7 @@ export class TreeShadowDepth extends THREE.MeshDepthMaterial {
     node.traverse(part => { if (part.userData.windCrown === true) separate = true })
     node.traverse(part => {
       if (part instanceof THREE.Mesh && part.castShadow && !part.customDepthMaterial && !part.userData.groundDecal
-        && (!separate || part.userData.windCrown)) part.customDepthMaterial = this
+        && (!separate || part.userData.windCrown)) part.customDepthMaterial = this.depthFor(part.material)
     })
   }
 }

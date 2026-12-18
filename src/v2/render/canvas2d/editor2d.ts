@@ -693,6 +693,7 @@ export class SceneweaveCanvas2DEditor {
   private readonly ctx: CanvasRenderingContext2D
   private readonly host: Window | null
   private readonly motion?: EnvironmentMotion2D
+  private placementMotion?: (now: number) => EnvironmentMotion2D['placement']
   private cameraRaster?: CameraRaster2D
   private readonly observer: ResizeObserver | undefined
   private readonly textures = createTextureCache2D(() => this.invalidate())
@@ -798,6 +799,7 @@ export class SceneweaveCanvas2DEditor {
       this.motion.preview = null
     }
     if (scopeChanged) {
+      this.placementMotion = undefined
       this.textures.clear()
       this.traceOverlay = false
       this.terrainPreview = undefined
@@ -961,6 +963,12 @@ export class SceneweaveCanvas2DEditor {
     if (!this.disposed) this.setOptions({ overlayDrawers: [...drawers] })
   }
 
+  setPlacementMotion(sample?: (now: number) => EnvironmentMotion2D['placement']): void {
+    if (!this.motion || this.disposed || this.placementMotion === sample) return
+    this.placementMotion = sample
+    this.invalidate()
+  }
+
   setEnvironmentPlayback(enabled: boolean, waterPaused = false, clock?: EnvironmentMotion2D['clock']): void {
     if (!this.motion || this.disposed) return
     if (this.motion.enabled === enabled && this.motion.waterPaused === waterPaused && this.motion.clock === clock) return
@@ -1122,6 +1130,11 @@ export class SceneweaveCanvas2DEditor {
       })
     }
     if (this.motion) {
+      if (!this.motion.enabled || view.audience !== 'gm' || gesture || this.pinch || this.wheelEnd !== undefined) {
+        this.placementMotion = undefined
+      }
+      this.motion.placement = this.placementMotion?.(this.host!.performance.now())
+      if (!this.motion.placement) this.placementMotion = undefined
       this.motion.coarseGround = !!this.pinch || this.wheelEnd !== undefined ||
         (gesture?.kind === 'geometry' && !!gesture.change && gesture.selection.kind === 'path')
       this.motion.shelterOverlay = this.toolConfig.environmentBrush?.channel === 'shelter'
@@ -1165,7 +1178,8 @@ export class SceneweaveCanvas2DEditor {
         else notes.set(original.entity, { ...original.entity, positionMm })
       }
       renderWorldPositionPreview2D(this.ctx, view, this.viewport, options, this.textures, { props, lights, notes }, this.motion)
-    } else renderWorldView2D(this.ctx, view, this.viewport, options, this.textures, this.motion, !!gesture || !!terrainDraft || !!this.pinch || this.wheelEnd !== undefined)
+    } else renderWorldView2D(this.ctx, view, this.viewport, options, this.textures, this.motion,
+      !!gesture || !!terrainDraft || !!this.pinch || this.wheelEnd !== undefined || !!this.motion?.placement)
     const fluid = this.fluidArea(view)
     if (view.audience === 'gm' && !this.pinch && fluid && this.fluidEditor) {
       const config = this.fluidEditor
@@ -1177,7 +1191,8 @@ export class SceneweaveCanvas2DEditor {
       const result = this.brushResult(gesture, gesture.brush)
       if (result.centerlineMm) drawFluidStrokeGuide2D(this.ctx, this.viewport, result.centerlineMm)
     }
-    this.motion?.finish(this.ctx)
+    if (this.motion?.placement) this.requestRender()
+    else this.motion?.finish(this.ctx)
     if (this.motion) this.canvas.toggleAttribute('data-refining', this.motion.refining)
   }
 

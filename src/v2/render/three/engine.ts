@@ -2,17 +2,19 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { EnvironmentAtlas } from './environment-atlas.js'
 import { pointInResolvedMask, resolveVisuals, resolveWeathering, sameJsonValue } from '@sceneweave/core'
-import type { ArtStyle2D, AtmosphereLightingPreset, BoundsMm, BuiltPropLight, EnvironmentV2, PointMm, RoofMode, WeatheringLevel, WeatherPreset, WorldViewV2 } from '@sceneweave/core'
+import type { ArtStyle2D, AtmosphereLightingPreset, BoundsMm, BuildingStamp, BuiltPropLight, EnvironmentV2, MaterialTriple, PointMm, RoofMode, WeatheringLevel, WeatherPreset, WorldViewV2 } from '@sceneweave/core'
 import { createTerrainProvider, getFluidSurfaceElevationMm, groundRain, groundWind, hasNonZeroHeightfield, isWindTree, mapLight, daylightTime,
-  rainFieldSteps, reliefChanges, sameRainField, windowLights, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
+  rainFieldSteps, reliefChanges, reliefTouchesWater, sameRainField, windowLights, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
 import { buildArchitectureSteps } from './architecture.js'
+import { onArchitectureDetail, prepareDetailPrograms } from './architecture-details.js'
+import { preloadBuildingDetails } from './arch-assets.js'
 import type { ArchitectureScene, ThreeThemePack } from './architecture.js'
 import { applyBridgeRailPose } from './bridge-railings.js'
 import { createPlacementPreview, type PlacementPreview3D } from './placement-preview.js'
-import { createTerrainPreview, previewFootprints, terrainDeltaMaterial, type TerrainPreview3D } from './terrain-preview.js'
+import { createTerrainPreview, previewFootprints, terrainPreviewSamples, type TerrainPreview3D } from './terrain-preview.js'
 import { pickPropPlacement3D } from './placement.js'
 import type { PropPlacement3D, PropPlacementOptions3D } from './placement.js'
-import { buildPropNode, preloadBuiltinHeroModels, previewPropTopDown, propGroundY, retirePropNode } from './prop-adapter.js'
+import { buildPropNode, clonePackAssetScene, preloadBuiltinHeroModels, previewPropTopDown, propGroundY, retirePropNode } from './prop-adapter.js'
 import type { PropEntity3D, PropNode3D, ThreeQuality } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { RefractionPass } from './refraction.js'
@@ -22,7 +24,7 @@ import { OverviewPropBatches } from './overview-prop-batches.js'
 import { frameStreetOverview } from './overview-framing.js'
 import { hasShadowReceiver, SunShadowFocus } from './sun-shadow-focus.js'
 import { StackedFloors } from './stacked-floors.js'
-import { buildTerrainSteps, refitGround } from './terrain.js'
+import { buildTerrainSteps, prepareSculptGrid, refitGround } from './terrain.js'
 import { cancelBuild, finishBuild, prepareBuild, yieldToBrowser, type BuildSteps } from './build-steps.js'
 import type { FluidDebugView, TerrainMeshCache, TerrainScene } from './terrain.js'
 import { SceneVisualPass } from './volumetric-fog.js'
@@ -32,6 +34,7 @@ import { TreeShadowDepth } from './tree-shadow.js'
 import { TreeWind } from './tree-wind.js'
 import { surfaceVisuals } from './surface-visuals.js'
 import { warmViewport } from './viewport-warmup.js'
+import { drawPlacementMotion, type PlacementMotion3D } from './placement-motion.js'
 import { startGroundRaster } from './natural-textures.js'
 import { WallRenderBatches } from './wall-render-batches.js'
 import { frameWaterside } from './waterside-framing.js'
@@ -189,6 +192,9 @@ interface MountedView {
   lights: LightSource[]
   lampShadows?: LampShadows
   editorSamples?: THREE.Group
+  fillMaterials?: WeakSet<THREE.Material>
+  buildingPreview?: ResourceTracker
+  sculptGrid?: BuildSteps<void> | 'ready'
   bounds: THREE.Box3
   staticBounds?: StaticBounds
   propShadowBounds?: THREE.Box3
@@ -199,10 +205,59 @@ interface MountedView {
 function visibleEntityPacksChanged(previous: WorldViewV2, next: WorldViewV2): boolean {
   for (const kind of ['props', 'rooms', 'walls', 'buildings', 'terrainAreas', 'paths'] as const) {
     if (previous[kind] === next[kind]) continue
+    if (previous[kind].length === next[kind].length && next[kind].every((entity, i) => entity === previous[kind][i])) continue
     const packs = new Map(previous[kind].map(entity => [entity.id, entity.packId]))
     if (next[kind].some(entity => packs.has(entity.id) && packs.get(entity.id) !== entity.packId)) return true
   }
   return false
+}
+
+/** A foundation samples the outside face, a 500 mm blend band and the
+ * mitered corners (at most one thickness away). Paths never change the
+ * ground sampler. Keep the complete architecture when a brush misses it. */
+function foundationsChanged(before: WorldViewV2, after: WorldViewV2, changes: BoundsMm[] | undefined): boolean {
+  if (!changes) return true
+  const a = before.floor.heightfield, b = after.floor.heightfield
+  const wasRaised = hasNonZeroHeightfield(a), raised = hasNonZeroHeightfield(b)
+  if (raised && wasRaised && !changes.some(bounds => touchesWall(after, bounds))) return false
+  if (!raised && !wasRaised) return false
+  // On the first or last dab foundations can become necessary anywhere.
+  // A surface entirely above the wall bases never needs a skirt.
+  let maxBase = -Infinity
+  for (const wall of after.walls) maxBase = Math.max(maxBase, wall.elevationMm)
+  if (after.floor.elevationMm < maxBase || after.rooms.some(r => r.elevationMm < maxBase) ||
+    [a, b].some(field => field?.rleMm.some((value, i) => i % 2 && value + after.floor.elevationMm < maxBase))) return true
+  return after.terrainAreas.some(area => {
+    if (area.elevationMm >= maxBase) return false
+    let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity
+    for (const p of area.polygonMm) {
+      x = Math.min(x, p.x)
+      y = Math.min(y, p.y)
+      right = Math.max(right, p.x)
+      bottom = Math.max(bottom, p.y)
+    }
+    return touchesWall(after, { x, y, width: right - x, height: bottom - y })
+  })
+}
+
+/** The mesh, perimeter and water stay valid for an interior dab on an
+ * existing grid. Keep full builds for changes in topology or contacts. */
+function interiorRelief(before: WorldViewV2, after: WorldViewV2, change: BoundsMm) {
+  if (!before.floor.heightfield || !after.floor.heightfield || after.paths.length || after.environment.stageMode === 'landscape' || after.privacyMasks.length ||
+      after.floor.nature?.enabled || after.floor.implicitWaterLevel !== before.floor.implicitWaterLevel ||
+      !sameJsonValue(before.layers, after.layers)) return false
+  const { x, y, width, height } = after.boundsMm
+  if (change.x <= x || change.y <= y || change.x + change.width >= x + width || change.y + change.height >= y + height) return false
+  const low = (values: readonly number[]) => values.reduce((min, h, i) => i % 2 ? Math.min(min, h) : min, 0)
+  return low(before.floor.heightfield.rleMm) === low(after.floor.heightfield.rleMm) && !reliefTouchesWater(after, change)
+}
+
+function touchesWall(view: WorldViewV2, bounds: BoundsMm) {
+  return view.walls.some(({ startMm: a, endMm: b, thicknessMm }) => {
+    const margin = Math.max(thicknessMm, thicknessMm / 2 + 500) + 1
+    return Math.max(a.x, b.x) + margin >= bounds.x && Math.min(a.x, b.x) - margin <= bounds.x + bounds.width &&
+      Math.max(a.y, b.y) + margin >= bounds.y && Math.min(a.y, b.y) - margin <= bounds.y + bounds.height
+  })
 }
 
 function sameVisualState(mounted: MountedView, view: WorldViewV2, pack: ThreeThemePack, options?: ThemePackLoadOptions): boolean {
@@ -324,14 +379,26 @@ function editorSamples(tracker: ResourceTracker, view: WorldViewV2, shadows: Lam
     new THREE.InstancedMesh(plane, new THREE.MeshStandardMaterial(), 1),
     new THREE.Mesh(plane, new THREE.MeshStandardMaterial({ transparent: true })),
     new THREE.Mesh(decal, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false })),
-    new THREE.Mesh(decal, terrainDeltaMaterial()),
+    ...terrainPreviewSamples(plane),
     new THREE.Mesh(plane, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, depthWrite: false, toneMapped: false })),
   )
+  // Even the first stamp on a blank floor can replace its procedural shell
+  // with a double-sided GLB during a gesture. Repeating that stamp then
+  // switches the same material to an instanced draw.
+  const map = new THREE.DataTexture(Uint8Array.of(255, 255, 255, 255), 1, 1)
+  map.needsUpdate = true
+  const detailed = new THREE.MeshStandardMaterial({
+    map, normalMap: map, roughnessMap: map, metalnessMap: map, vertexColors: true, side: THREE.DoubleSide,
+  })
+  samples.add(new THREE.Mesh(decal, detailed), new THREE.InstancedMesh(decal, detailed.clone(), 1))
+  // A first furniture stamp can introduce a merged, vertex-coloured surface
+  // before its GLB replaces the procedural parts, even on an empty floor.
+  samples.add(new THREE.Mesh(colored, new THREE.MeshStandardMaterial({ map, bumpMap: map, roughnessMap: map, vertexColors: true })))
+  // Adding a room may cross the instancing threshold for either wall finish.
   if (view.walls.length) {
-    // Adding a room may cross the threshold for instancing a wall finish.
-    const map = new THREE.DataTexture(Uint8Array.of(255, 255, 255, 255), 1, 1)
-    map.needsUpdate = true
-    samples.add(new THREE.InstancedMesh(plane, new THREE.MeshStandardMaterial({ map, bumpMap: map, roughnessMap: map }), 1))
+    for (const relief of [{ bumpMap: map }, { normalMap: map }]) {
+      samples.add(new THREE.InstancedMesh(plane, new THREE.MeshStandardMaterial({ map, roughnessMap: map, ...relief }), 1))
+    }
   }
   shadows.attach(samples)
   return tracker.trackObject(samples)
@@ -443,8 +510,7 @@ class WeatherLayer {
 }
 
 function* mountArchitecture(view: WorldViewV2, pack: ThreeThemePack, mode: SurfaceTextureMode, terrainProvider?: TerrainProviderV2,
-  resolvePack?: PackResolver): BuildSteps<MountedArchitecture> {
-  const structureTracker = new ResourceTracker()
+  resolvePack?: PackResolver, structureTracker = new ResourceTracker()): BuildSteps<MountedArchitecture> {
   let complete = false
   try {
     const architecture = yield* buildArchitectureSteps(view, pack, structureTracker, mode, terrainProvider, resolvePack)
@@ -587,7 +653,9 @@ function attachTree(prop: WorldViewV2['props'][number], node: PropNode3D, trees:
   if (isWindTree(prop)) {
     trees.add(node, prop.sizeMm.height)
     treeShadow.attach(node)
-    node.addEventListener('childadded', () => treeShadow.attach(node))
+    // A loaded model is attached before its fallback is removed. Only the
+    // new model's own leaf markers determine which parts cast canopy shade.
+    node.addEventListener('childadded', ({ child }) => treeShadow.attach(child))
   }
 }
 
@@ -598,7 +666,7 @@ function attachLampShadows(node: PropNode3D, shadows: LampShadows) {
 
 function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuality, mode: SurfaceTextureMode, meshes: TerrainMeshCache,
   previous?: TerrainScene['naturalPixels'], interactive = false, queuePrograms?: (samples: THREE.Group) => void,
-  options?: ThemePackLoadOptions): BuildSteps<MountedView> {
+  options?: ThemePackLoadOptions, modelsPending?: () => boolean): BuildSteps<MountedView> {
   options = options && { ...options, packs: options.packs && new Map(options.packs) }
   const resolvePack = makePackResolver(pack, options?.packs)
   const packsSignature = collectLoadedPacksKey(pack, options?.packs)
@@ -612,8 +680,14 @@ function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuali
     let lampShadows = interactive ? new LampShadows(view, tracker, qualityBudgets[quality].pointLights) : undefined
     const samples = lampShadows ? editorSamples(tracker, view, lampShadows) : undefined
     if (samples && queuePrograms) {
-      queuePrograms(samples)
-      yield
+      // Queue a few shaders at a time. In particular, the very first call
+      // also allocates the visual pass and probes driver capabilities.
+      for (let i = 0; i < samples.children.length; i += 4) {
+        const slice = new THREE.Group()
+        slice.children = samples.children.slice(i, i + 4)
+        queuePrograms(slice)
+        yield 'frame'
+      }
     }
     surfaces = yield* mountSurfaces(view, pack, mode, quality, meshes, previous, undefined, options?.packs)
     if (queuePrograms) {
@@ -628,6 +702,7 @@ function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuali
         programs.add(terrain.grass.compileSample())
       }
       const queued = new Set<string>()
+      const surfaceTracker = surfaces.tracker
       terrain.group.traverseVisible(node => {
         if (!(node instanceof THREE.Mesh) || !(node.material instanceof THREE.MeshStandardMaterial)) return
         const material = node.material
@@ -635,6 +710,14 @@ function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuali
         if (queued.has(key)) return
         queued.add(key)
         programs.children.push(new THREE.Mesh(node.geometry, material))
+        if (view.audience === 'gm' && !terrain.sampled && view.props.length >= largeViewPropCount && node.name === 'plinth-body') {
+          // The first stroke introduces a double-sided soil skirt.
+          const sample = surfaceTracker.trackMaterial(material.clone(), true)
+          sample.onBeforeCompile = material.onBeforeCompile
+          sample.customProgramCacheKey = material.customProgramCacheKey
+          sample.side = THREE.DoubleSide
+          programs.children.push(new THREE.Mesh(node.geometry, sample))
+        }
       })
       if (programs.children.length) {
         queuePrograms(programs)
@@ -651,8 +734,17 @@ function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuali
     const propShadowBounds = new THREE.Box3()
     const propCorner = new THREE.Vector3()
     let knowsPropBounds = Math.max(view.boundsMm.width, view.boundsMm.height) >= largeShadowMapSpanMm
+    let treeCount = 0
+    let queueTree = view.props.length >= largeViewPropCount
     const replacedProps: THREE.Object3D[] = []
     const onReplaced = (object: THREE.Object3D) => { replacedProps.push(object) }
+    // A single decoded model can replace thousands of procedural trees at
+    // once. Give an in-flight local asset a few frames before creating all
+    // those fallbacks. A stalled download must still allow the first draw.
+    if (modelsPending && view.props.length >= 1000) {
+      const deadline = performance.now() + 180
+      while (modelsPending() && performance.now() < deadline) if (yield 'frame') break
+    }
     for (const prop of view.props) {
       yield
       const node = createProp(prop, view, pack, tracker, quality, surfaces, lights, onReplaced, resourceScope, options?.packs)
@@ -668,6 +760,15 @@ function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuali
       props.set(prop.id, node)
       attachTree(prop, node, trees, treeShadow)
       group.add(node)
+      if (queueTree && queuePrograms && isWindTree(prop) && treeCount++ % 64 === 0) {
+        for (const batch of treeShadow.compileSamples(node)) {
+          if (!batch.children.length) break
+          lampShadows?.attach(batch)
+          queuePrograms(batch)
+          queueTree = false
+          yield 'frame'
+        }
+      }
       if (staticBounds && !node.userData.animators.length) propBox(staticBounds, node)
     }
     collectFloorLights(view, group, lights)
@@ -676,6 +777,7 @@ function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuali
       lampShadows.attach(surfaces.terrain.group)
       if (surfaces.terrain.grass) lampShadows.attachMaterial(surfaces.terrain.grass.material)
       lampShadows.attach(surfaces.architecture.group)
+      onArchitectureDetail(surfaces.architecture.group, child => lampShadows.attach(child))
       for (const node of props.values()) {
         attachLampShadows(node, lampShadows)
         yield
@@ -761,6 +863,7 @@ export class SceneweaveThreeEngine {
   private readonly raycaster = new THREE.Raycaster()
   private readonly pointer = new THREE.Vector2()
   private placementPreview?: ReturnType<typeof createPlacementPreview>
+  private placementMotion?: PlacementMotion3D
   private terrainPreview?: ReturnType<typeof createTerrainPreview>
   private selectionEnabled = true
   private press?: { id: number; x: number; y: number }
@@ -768,11 +871,13 @@ export class SceneweaveThreeEngine {
   private refinement?: {
     steps: BuildSteps<MountedSurfaces>
     propsOnly?: boolean
+    keepFlat?: boolean
     updateFoundations: boolean
     presentFirst: boolean
     source: WorldViewV2
     preview?: ReturnType<typeof previewFootprints>
   }
+  private previousSculpt?: { view: WorldViewV2; surfaces: MountedSurfaces; expires: number }
   private retiredStructure?: ResourceTracker
   private retiredResources: ResourceTracker[] = []
   private readonly cleanup: Generator<void>[] = []
@@ -899,13 +1004,17 @@ export class SceneweaveThreeEngine {
     }
     // Network fetches overlap terrain generation. Missing models already have
     // a procedural fallback and replace it when their own request completes.
-    void this.prepareViewModels(view, pack, options).catch(() => {})
+    let modelsPending = true
+    const done = () => { modelsPending = false }
+    void this.prepareViewModels(view, pack, options).then(done, done)
     const raster = startGroundRaster(view)
     let next: MountedView | undefined
     try {
+      if (!this.viewportFrame && this.interactive) await yieldToBrowser()
       const queue = !this.mounted && this.interactive
         ? (samples: THREE.Group) => this.queueEditorPrograms(samples) : undefined
-      next = await prepareBuild(mountView(view, pack, this.quality, this.surfaceTextureMode, this.terrainMeshes, raster?.pixels, this.interactive, queue, options), signal)
+      next = await prepareBuild(mountView(view, pack, this.quality, this.surfaceTextureMode, this.terrainMeshes, raster?.pixels,
+        this.interactive, queue, options, () => modelsPending), signal)
       if (raster) await prepareBuild(raster.complete(), signal)
     } catch (error) {
       if (next) disposeView(next)
@@ -926,7 +1035,7 @@ export class SceneweaveThreeEngine {
     if (this.disposed || signal.aborted || generation !== this.viewGeneration || this.mounted !== next) return
     let warm: BuildSteps<void> | undefined
     this.renderFrame(true, 0, () => {
-      warm = warmViewport(this.renderer, this.scene, this.camera, !!this.visualPass, { tools: next.editorSamples, detail: next.batches.group })
+      warm = warmViewport(this.renderer, this.scene, this.camera, !!this.visualPass, { tools: next.editorSamples, detail: next.batches })
     })
     await yieldToBrowser()
     signal.throwIfAborted()
@@ -948,11 +1057,16 @@ export class SceneweaveThreeEngine {
     }
     const previous = renderer.getRenderTarget()
     const target = this.supportsVisualPass() ? new THREE.WebGLRenderTarget(1, 1) : null
+    const fog = this.scene.fog
     try {
+      // Three renders shadow maps without the colour scene's fog.
+      const first = samples.children[0]
+      if (first instanceof THREE.Mesh && first.material instanceof THREE.MeshDepthMaterial) this.scene.fog = null
       if (target) renderer.setRenderTarget(target)
       renderer.compile(samples, this.camera, this.scene)
       renderer.getContext().flush()
     } finally {
+      this.scene.fog = fog
       if (target) renderer.setRenderTarget(previous)
       target?.dispose()
     }
@@ -963,6 +1077,7 @@ export class SceneweaveThreeEngine {
     this.viewGeneration++
     const interactive = this.interactive
     const sameVisuals = this.mounted && sameVisualState(this.mounted, view, pack, options)
+    if (this.previousSculpt && (!sameVisuals || !sameJsonValue(this.previousSculpt.view, view))) this.releaseSculpt()
     // A paused viewport can receive several edits at once. Apply lighting
     // independently so it doesn't turn a local edit into a full remount.
     if (interactive && sameVisuals && this.layerView && samePlacementScope(this.layerView, view) &&
@@ -1035,6 +1150,7 @@ export class SceneweaveThreeEngine {
     const natureChanged = !sameJsonValue(old.floor.nature, nature)
     const pathsChanged = !sameJsonValue(old.paths, view.paths)
     const groundChanged = relief || natureChanged || old.floor.implicitWaterLevel !== implicitWaterLevel || pathsChanged
+    if (buildingChanged || areasChanged || natureChanged || resized || privacyMasks.length) m.sculptGrid = undefined
     if (!groundChanged && !lightsChanged && !moved.size && !removed.size) {
       m.view = this.layerView = view
       if (paintChanged) this.configurePaint(m, view.environment)
@@ -1061,36 +1177,62 @@ export class SceneweaveThreeEngine {
     if (interactive && (groundChanged || contact)) {
       const source = this.refinement?.source ?? old
       const propsOnly = !groundChanged && (!this.refinement || this.refinement.propsOnly === true)
-      const needsTerrain = !!m.surfaces.terrainProvider || hasNonZeroHeightfield(heightfield)
+      const changes = relief && !buildingChanged && !areasChanged ? reliefChanges(old, view) : undefined
+      const raised = hasNonZeroHeightfield(heightfield)
+      const needsTerrain = !!m.surfaces.terrainProvider || raised
       const updateFoundations = !buildingChanged && walls.length > 0 &&
-        (needsTerrain && (relief || pathsChanged) || !!this.refinement?.updateFoundations)
+        (!!this.refinement?.updateFoundations || needsTerrain && relief && foundationsChanged(old, view, changes))
+      // Only the first stroke leaves the outgoing flat mesh intact. Later
+      // strokes refit the live mesh, so it cannot represent their undo state.
+      const firstStroke = !m.surfaces.terrain.sampled && !m.surfaces.terrainProvider && raised
+      const isolated = (firstStroke || !!this.previousSculpt) && !this.refinement && changes?.length === 1 && !updateFoundations &&
+        !this.layers.size && !this.siblingViews.length && !privacyMasks.length && !paths.length &&
+        !nature && !Object.keys(assets).length && !m.pendingProps.size && !this.rain &&
+        this.visuals.surface.drying >= 100 && m.surfaces.stageMode === 'plinth' &&
+        // The floor stores its water-level convention explicitly on sculpt.
+        // A swap still requires the entire target view to match in loadView.
+        sameJsonValue({ ...old, floor: { ...old.floor, heightfield, implicitWaterLevel } }, view)
+      const keepFlat = isolated && firstStroke
+      // Starting or stopping the provider can also apply distant foundations
+      // and raised areas. Only level floors have unchanged support elsewhere.
+      if (changes && (!!m.surfaces.terrainProvider === raised ||
+        (rooms.every(r => r.elevationMm === floor.elevationMm) && terrainAreas.every(a => a.elevationMm === floor.elevationMm)))) {
+        changedGround = changes[0] ?? false
+      }
+      if (isolated && this.previousSculpt?.surfaces.architecture === m.surfaces.architecture) {
+        const { surfaces } = this.previousSculpt
+        this.previousSculpt = undefined
+        this.clearPlacementPreview()
+        this.installSurfaces(m, view, surfaces, () => finish(false), old)
+        return true
+      }
+      const refitOnly = !this.refinement && changes?.length === 1 && !updateFoundations && !natureChanged && !pathsChanged &&
+        !contact && !gridChanged && !this.rain && this.visuals.surface.drying >= 100 && !m.surfaces.terrain.naturalPixels &&
+        m.surfaces.terrain.sampled && m.surfaces.terrainProvider && raised &&
+        this.layersPreserveSurfaces() && interiorRelief(old, view, changes[0])
       this.cancelRefinement()
       if (relief || pathsChanged) {
-        const previousProvider = m.surfaces.terrainProvider
-        m.surfaces.terrainProvider = hasNonZeroHeightfield(heightfield) ? createTerrainProvider(view) : undefined
-        const changes = relief && !buildingChanged && !areasChanged ? reliefChanges(old, view) : undefined
-        // On the first/last sculpt the ground provider also starts/stops
-        // applying foundations and raised regions, even far from the brush.
-        if (changes && (!!previousProvider === !!m.surfaces.terrainProvider ||
-          (!rooms.length && terrainAreas.every(a => a.elevationMm === floor.elevationMm)))) {
-          changedGround = changes[0] ?? false
-        }
+        m.surfaces.terrainProvider = raised ? createTerrainProvider(view) : undefined
         if (m.surfaces.terrain.sampled && relief && !resized) {
           refitGround(m.surfaces.terrain, view, m.surfaces.terrainProvider, changes)
         }
         this.terrainPreview?.rebind(view, m.surfaces.terrain.group)
       }
       if (buildingChanged) {
-        const next = finishBuild(mountArchitecture(view, m.pack, this.surfaceTextureMode, m.surfaces.terrainProvider, makePackResolver(m.pack, m.packs)))
+        const prepared = m.buildingPreview
+        m.buildingPreview = undefined
+        const next = finishBuild(mountArchitecture(view, m.pack, this.surfaceTextureMode, m.surfaces.terrainProvider,
+          makePackResolver(m.pack, m.packs), prepared))
         this.swapArchitecture(m, next)
         Object.assign(m.surfaces, next)
       }
       this.clearPlacementPreview()
       finish(false)
+      if (refitOnly) return true
       const preview = propsOnly ? undefined : previewFootprints(source, view, m.surfaces.terrainProvider,
         !m.surfaces.terrain.sampled && !sameJsonValue(source.floor.heightfield, heightfield))
       if (preview) this.scene.add(preview.root)
-      this.refinement = { source, preview, propsOnly, updateFoundations, presentFirst: true,
+      this.refinement = { source, preview, propsOnly, keepFlat, updateFoundations, presentFirst: true,
         steps: this.prepareSurfaces(m, view, updateFoundations, propsOnly ? source : undefined) }
     } else if (groundChanged || contact) {
       this.replaceSurfaces(m, view, this.surfaceTextureMode, () => finish(true))
@@ -1116,6 +1258,7 @@ export class SceneweaveThreeEngine {
       shadows.attach(surfaces.terrain.group)
       if (surfaces.terrain.grass) shadows.attachMaterial(surfaces.terrain.grass.material)
       shadows.attach(surfaces.architecture.group)
+      onArchitectureDetail(surfaces.architecture.group, child => shadows.attach(child))
       for (const node of props.values()) attachLampShadows(node, shadows)
       for (const node of created) attachLampShadows(node, shadows)
     }
@@ -1224,6 +1367,7 @@ export class SceneweaveThreeEngine {
 
   registerLayer(factory: ThreeLayerFactoryV2): () => void {
     if (this.disposed) throw new Error('The Three.js engine has been disposed')
+    this.releaseSculpt()
     const handle = factory({
       three: THREE, scene: this.scene, camera: this.camera, renderer: this.renderer, controls: this.controls, view: this.layerView,
       getRoofShelter: () => this.mounted?.surfaces.architecture.roofShelter,
@@ -1298,7 +1442,10 @@ export class SceneweaveThreeEngine {
   /** Publish a filtered view after a lightweight host edit, preserving the mounted geometry. */
   syncLayerView(view: WorldViewV2): void {
     if (this.disposed) return
-    if (this.layerView !== view) this.viewGeneration++
+    if (this.layerView !== view) {
+      this.viewGeneration++
+      this.releaseSculpt()
+    }
     if (!samePlacementScope(this.layerView, view)) {
       this.clearPlacementPreview()
       this.terrainPreview?.clear()
@@ -1398,7 +1545,7 @@ export class SceneweaveThreeEngine {
         let warm: BuildSteps<void> | undefined
         this.drawBatches(next, scene, () => {
           warm = warmViewport(this.renderer, scene, this.camera, !!this.visualPass,
-            { background: true, tools: next.editorSamples, detail: next.batches.group })
+            { background: true, tools: next.editorSamples, detail: next.batches })
         })
         await yieldToBrowser()
         if (warm) await prepareBuild(warm, signal, 7)
@@ -1458,6 +1605,8 @@ export class SceneweaveThreeEngine {
   }
 
   private detachView(previous: MountedView) {
+    this.releaseSculpt()
+    previous.buildingPreview?.disposeAll()
     previous.group.removeFromParent()
     previous.surfaces.terrain.grass?.group.removeFromParent()
     previous.batches.dispose(previous.tracker)
@@ -1515,6 +1664,7 @@ export class SceneweaveThreeEngine {
       this.applyAtmosphere(previous ? 0 : 1)
       this.fitSunShadow()
       this.configureLightPool(next)
+      this.watchArchitecture(next, next.surfaces)
       this.rankLights(next)
       this.updateSelectionRing()
       this.syncLayers()
@@ -1528,6 +1678,7 @@ export class SceneweaveThreeEngine {
   setMultiFloorContext(siblings: readonly StackedFloorView3D[]): void {
     if (this.disposed) return
     if (sameJsonValue(siblings, this.siblingViews) && (!siblings.length || this.multiFloorGroup || this.pendingFloors)) return
+    this.releaseSculpt()
     this.siblingViews = [...siblings]
     const wasStacked = Boolean(this.multiFloorGroup)
     this.refreshMultiFloorContext()
@@ -1635,6 +1786,13 @@ export class SceneweaveThreeEngine {
   private *prepareSurfaces(m: MountedView, view: WorldViewV2, updateFoundations: boolean, propsBefore?: WorldViewV2): BuildSteps<MountedSurfaces> {
     const previous = m.surfaces
     if (propsBefore && (yield* previous.terrain.patchPropContacts(propsBefore, view))) return previous
+    if (m.sculptGrid && m.sculptGrid !== 'ready' && hasNonZeroHeightfield(view.floor.heightfield)) {
+      // Finish any in-flight cuts with the ordinary refinement budget. The
+      // geometry key still has to match before the result can be used.
+      const steps = m.sculptGrid
+      m.sculptGrid = undefined
+      yield* steps
+    }
     const next = yield* mountSurfaces(view, m.pack, this.surfaceTextureMode, this.quality, this.terrainMeshes,
       previous.terrain.naturalPixels, updateFoundations ? undefined : previous, m.packs)
     let complete = false
@@ -1671,6 +1829,12 @@ export class SceneweaveThreeEngine {
     this.refinement = undefined
   }
 
+  private releaseSculpt() {
+    // The architecture and its tracker are shared with the mounted floor.
+    this.previousSculpt?.surfaces.tracker.disposeAll()
+    this.previousSculpt = undefined
+  }
+
   /** One replaceable job. Interactive updates are already pickable while the
    * more expensive contact surfaces are prepared off the live scene. */
   private refineTerrain(flush = false): void {
@@ -1680,6 +1844,7 @@ export class SceneweaveThreeEngine {
     let result = steps.next(flush)
     while (!result.done && (flush || (result.value !== 'frame' && performance.now() - start < 9))) result = steps.next(flush)
     if (!result.done) return
+    const flat = this.refinement?.keepFlat ? this.refinement.source : undefined
     this.refinement?.preview?.dispose()
     this.refinement = undefined
     if (result.value === m.surfaces) return this.renderFrame()
@@ -1689,6 +1854,25 @@ export class SceneweaveThreeEngine {
       const detached = new Set<string>()
       for (const id of oldRails.keys()) if (!m.surfaces.terrain.bridgeRailPoses.has(id)) detached.add(id)
       this.finishGroundEdit(m, current, detached, false, false, true)
+    }, flat)
+  }
+
+  private detailPrograms() {
+    const stage = new THREE.Scene()
+    stage.fog = this.scene.fog
+    stage.children = [this.sun, this.ambient, this.hemisphere, ...this.pointPool]
+    return prepareDetailPrograms(this.renderer, this.camera, stage, !!this.visualPass)
+  }
+
+  private watchArchitecture(mounted: MountedView, structure: MountedArchitecture) {
+    const lamps = mounted.lampShadows
+    if (!lamps) return
+    let prepare: ReturnType<typeof prepareDetailPrograms> | undefined
+    onArchitectureDetail(structure.architecture.group, child => {
+      lamps.attach(child)
+      if (!this.interactive || this.disposed || this.mounted !== mounted || !this.renderer.compileAsync) return
+      prepare ??= this.detailPrograms()
+      return prepare(child)
     })
   }
 
@@ -1699,6 +1883,7 @@ export class SceneweaveThreeEngine {
     next.architecture.applyRoofMode(this.roofMode, this.camera.position)
     next.architecture.setWindowLighting(this.windowColor, this.windowIntensity)
     mounted.lampShadows?.attach(next.architecture.group)
+    this.watchArchitecture(mounted, next)
     replaceGroup(mounted.group, previous.architecture.group, next.architecture.group)
     previous.wallBatches.dispose()
     this.scene.add(next.wallBatches.group)
@@ -1706,7 +1891,8 @@ export class SceneweaveThreeEngine {
     this.retiredStructure = previous.structureTracker
   }
 
-  private installSurfaces(mounted: MountedView, view: WorldViewV2, next: MountedSurfaces, finishEdit?: () => void): void {
+  private installSurfaces(mounted: MountedView, view: WorldViewV2, next: MountedSurfaces, finishEdit?: () => void, retain?: WorldViewV2): void {
+    this.releaseSculpt()
     next.applySurface(this.visuals.surface, this.rain, this.targetAtmosphere?.direction ?? this.sunDirection)
     this.swapArchitecture(mounted, next)
     next.terrain.setFluidDebug(this.fluidPreview.channel)
@@ -1751,7 +1937,13 @@ export class SceneweaveThreeEngine {
         mounted.center.y = (mounted.bounds.min.y + mounted.bounds.max.y) / 2
       }
     } finally {
-      previous.tracker.disposeAll()
+      // One short-lived slot, never a stack of prior documents. A matching
+      // undo/redo swaps before refitting, so either direction is reversible.
+      if (retain && !this.paused && !this.layers.size && !this.siblingViews.length &&
+          previous.architecture === next.architecture && previous.tracker.fitsBufferBudget(16 * 1024 * 1024)) {
+        if (!previous.terrain.sampled) previous.terrainProvider = undefined
+        this.previousSculpt = { view: retain, surfaces: previous, expires: performance.now() + 10_000 }
+      } else previous.tracker.disposeAll()
     }
   }
 
@@ -1788,6 +1980,7 @@ export class SceneweaveThreeEngine {
   }
 
   setEnvironment(environment: EnvironmentV2): void {
+    if (this.previousSculpt && !sameJsonValue(this.previousSculpt.view.environment, environment)) this.releaseSculpt()
     this.setArtStyle2D(environment.artStyle2D)
     const previous = this.layerView
     if (previous?.environment !== environment) this.viewGeneration++
@@ -1862,7 +2055,7 @@ export class SceneweaveThreeEngine {
     this.sun.shadow.intensity = settings.light.shadow / 100
     this.rain = groundRain(environment.weather)
     const sun = mapLight(environment, settings.light)
-    mounted.surfaces.applySurface(settings.surface, this.rain, sun)
+    mounted.surfaces.applySurface(settings.surface, this.rain, sun, mounted.view)
     mounted.surfaces.applyArchitecture(settings.surface, this.rain, sun)
     this.multiFloorGroup?.surfaces.forEach(apply => apply(settings.surface, this.rain, sun))
     const grass = mounted.view.floor.nature?.enabled === false ? undefined : mounted.view.floor.nature?.grass
@@ -2019,15 +2212,143 @@ export class SceneweaveThreeEngine {
     this.placementPreview.update(preview)
   }
 
+  setPlacementMotion(sample?: PlacementMotion3D): void {
+    this.placementMotion = this.interactive && this.mounted?.view.audience === 'gm' ? sample : undefined
+  }
+
+  /** Queue both model variants while the fill preview is open. Never mount
+   * a draft or modify the pack's cached prototype. */
+  preparePropFill(draft: readonly Omit<WorldViewV2['props'][number], 'id'>[]) {
+    const m = this.mounted
+    if (!draft.length || !m || !this.interactive || m.view.audience !== 'gm' || !this.renderer.compileAsync) return
+    const props = draft.filter(prop => prop.modelSeed !== undefined).map(prop => ({ ...prop, id: '' }))
+    if (!props.length) return
+    const seen = m.fillMaterials ??= new WeakSet<THREE.Material>()
+    let cancelled = false
+    let prepare: ReturnType<typeof prepareDetailPrograms> | undefined
+    const warm = (prototype: THREE.Group) => {
+      if (cancelled || this.disposed || this.mounted !== m) return
+      const samples = new THREE.Group()
+      prototype.traverse(node => {
+        if (!(node instanceof THREE.Mesh) || node instanceof THREE.SkinnedMesh) return
+        for (const source of Array.isArray(node.material) ? node.material : [node.material]) {
+          if (seen.has(source)) continue
+          seen.add(source)
+          samples.add(new THREE.Mesh(node.geometry, m.tracker.trackMaterial(source.clone(), true)))
+          if (!source.transparent) samples.add(new THREE.InstancedMesh(node.geometry, m.tracker.trackMaterial(source.clone(), true), 1))
+        }
+      })
+      if (!samples.children.length) return
+      m.lampShadows?.attach(samples)
+      prepare ??= this.detailPrograms()
+      void prepare(samples).catch(() => {})
+    }
+    void preloadBuiltinHeroModels({ ...m.view, props }, m.pack, m.packs, warm).catch(() => {})
+    return () => { cancelled = true }
+  }
+
+  /** Stage maps on the next architecture's tracker. A placement takes
+   * ownership of the prepared resources, cancellation releases them. */
+  prepareBuildingMaterials(houses: readonly BuildingStamp[]) {
+    const mounted = this.mounted
+    if (!houses.length || !mounted || !this.interactive || mounted.view.audience !== 'gm') return
+    const resolve = makePackResolver(mounted.pack, mounted.packs)
+    mounted.buildingPreview?.disposeAll()
+    const owner = mounted.buildingPreview = new ResourceTracker()
+    const live = () => !this.disposed && this.mounted === mounted && mounted.buildingPreview === owner
+    const seen = new Set<string>()
+    const pending = new Set<THREE.Texture>()
+    let prepare: ReturnType<typeof prepareDetailPrograms> | undefined
+    const warm = (prototype: THREE.Group) => {
+      const model = owner.trackObject(clonePackAssetScene(prototype, owner))
+      mounted.lampShadows?.attach(model)
+      model.traverse(node => {
+        if (!(node instanceof THREE.Mesh)) return
+        for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
+          for (const value of Object.values(material)) if (value instanceof THREE.Texture) pending.add(value)
+        }
+      })
+      prepare ??= this.detailPrograms()
+      void prepare(model).catch(() => {})
+    }
+    const collect = (triple?: MaterialTriple<THREE.Texture>) => {
+      if (!triple) return
+      for (const texture of [triple.map, triple.normalMap, triple.bumpMap, triple.roughnessMap]) {
+        if (texture) pending.add(texture)
+      }
+    }
+    const collectNext = () => {
+      while (i < houses.length) {
+        const { room, roof, frontage } = houses[i++]
+        const pack = resolve(room.packId)
+        const style = room.wallStyle
+        const variant = (((frontage?.facadeSeed ?? 0) % 4) + 4) % 4
+        const key = [pack.id, style, room.floorMaterial, roof.material, frontage?.roofTone, variant].join('/')
+        if (seen.has(key)) continue
+        seen.add(key)
+        if (frontage && style && pack.getTownMaterials) {
+          const town = pack.getTownMaterials(THREE, style, frontage.roofTone, {
+            roofMaterial: roof.material, weatheringLevel: mounted.weatheringLevel, variant,
+          })
+          collect(town.roof)
+          collect(town.wall)
+          collect(town.upperWall)
+          collect(town.groundDado)
+        } else if (roof.style !== 'none') collect(pack.getRoofMaterial(THREE, roof.material))
+        if (style) {
+          const wall = pack.getWallMaterials(THREE, style)
+          collect(wall.exterior)
+          collect(wall.interior)
+          collect(wall.cap)
+        }
+        if (room.floorMaterial) collect(pack.getSurfaceMaterial(THREE, room.floorMaterial))
+        break
+      }
+    }
+    const until = performance.now() + 1800
+    let frame = 0, i = 0, loading = true
+    const next = () => {
+      if (!live()) return
+      const deadline = performance.now() + 4
+      if (!i) void preloadBuildingDetails(houses, resolve, warm, live).catch(() => {}).finally(() => { loading = false })
+      // A preview can include a finish that will never be used. Defer any
+      // failure to the normal build where the editor can report it.
+      try { collectNext() } catch { /* skip this finish */ }
+      // Upload ready maps across frames. A failed or slow request must not
+      // leave a permanent frame callback or hold up the placement command.
+      for (const texture of pending) {
+        if (performance.now() >= deadline) break
+        if (!texture.image || !texture.version) continue
+        pending.delete(texture)
+        try { this.renderer.initTexture(texture) } catch { /* retry on first draw */ }
+      }
+      if (i < houses.length || ((pending.size || loading) && performance.now() < until)) frame = this.browser.requestAnimationFrame(next)
+    }
+    frame = this.browser.requestAnimationFrame(next)
+    return () => {
+      this.browser.cancelAnimationFrame(frame)
+      if (mounted.buildingPreview === owner) {
+        mounted.buildingPreview = undefined
+        owner.disposeAll()
+      }
+    }
+  }
+
   setTerrainPreview(preview: TerrainPreview3D | null): void {
     const view = this.layerView
     if (!preview || this.disposed || view?.audience !== 'gm' || !this.mounted || !samePlacementScope(view, this.mounted.view)) {
+      if (this.mounted) this.mounted.sculptGrid = undefined
       this.terrainPreview?.clear()
       return
     }
     if (!this.terrainPreview) {
       this.terrainPreview = createTerrainPreview()
       this.scene.add(this.terrainPreview.root)
+    }
+    const m = this.mounted
+    if (this.interactive && !m.surfaces.terrain.sampled && !m.sculptGrid && !this.refinement && !view.privacyMasks.length &&
+      (view.rooms.length || view.terrainAreas.length > 1)) {
+      m.sculptGrid = prepareSculptGrid(view, this.terrainMeshes, makePackResolver(m.pack, m.packs))
     }
     this.terrainPreview.update(view, this.mounted.surfaces.terrain.group, preview)
   }
@@ -2136,6 +2457,7 @@ export class SceneweaveThreeEngine {
     const persistent = this.tracker.getStats()
     const props = this.mounted?.tracker.getStats()
     const surfaces = this.mounted?.surfaces.tracker.getStats()
+    const spare = this.previousSculpt?.surfaces.tracker.getStats()
     const structure = this.mounted?.surfaces.structureTracker.getStats()
     const siblings = this.multiFloorGroup?.tracker.getStats()
     const propTiers = { A: 0, B: 0, C: 0 }
@@ -2144,9 +2466,9 @@ export class SceneweaveThreeEngine {
       triangles,
       calls: drawCalls,
       tracked: {
-        geometries: persistent.geometries + (props?.geometries ?? 0) + (surfaces?.geometries ?? 0) + (structure?.geometries ?? 0) + (siblings?.geometries ?? 0),
-        materials: persistent.materials + (props?.materials ?? 0) + (surfaces?.materials ?? 0) + (structure?.materials ?? 0) + (siblings?.materials ?? 0),
-        textures: persistent.textures + (props?.textures ?? 0) + (surfaces?.textures ?? 0) + (structure?.textures ?? 0) + (siblings?.textures ?? 0),
+        geometries: persistent.geometries + (props?.geometries ?? 0) + (surfaces?.geometries ?? 0) + (structure?.geometries ?? 0) + (siblings?.geometries ?? 0) + (spare?.geometries ?? 0),
+        materials: persistent.materials + (props?.materials ?? 0) + (surfaces?.materials ?? 0) + (structure?.materials ?? 0) + (siblings?.materials ?? 0) + (spare?.materials ?? 0),
+        textures: persistent.textures + (props?.textures ?? 0) + (surfaces?.textures ?? 0) + (structure?.textures ?? 0) + (siblings?.textures ?? 0) + (spare?.textures ?? 0),
       },
       propTiers,
       activeLights: this.activeLights,
@@ -2193,6 +2515,8 @@ export class SceneweaveThreeEngine {
     this.siblingViews = []
     this.resizeLightPool(0)
     this.mounted?.batches.dispose()
+    this.mounted?.buildingPreview?.disposeAll()
+    this.releaseSculpt()
     this.mounted?.overview?.dispose()
     this.releaseRetiredResources()
     this.cleanUp(true)
@@ -2465,8 +2789,11 @@ export class SceneweaveThreeEngine {
     const draw = () => this.drawBatches(mounted, scene, render, batch)
     const context = batch && this.layersPreserveStaticMeshes() && this.multiFloorGroup
     const paint = context ? () => context.render(draw) : draw
-    if (batch && this.terrainPreview && !prepare) this.terrainPreview.drawRelief(view, terrain, paint)
+    const frame = batch && !prepare && view.audience === 'gm' && this.placementMotion?.(performance.now())
+    if (frame) drawPlacementMotion(frame, surfaces.architecture.group, mounted.props, mounted.batches, paint)
+    else if (batch && this.terrainPreview && !prepare) this.terrainPreview.drawRelief(view, terrain, paint)
     else paint()
+    if (batch && !prepare && !frame) this.placementMotion = undefined
     if (!prepare) {
       this.viewportFrame++
       if (this.retiredResources.length) {
@@ -2493,6 +2820,7 @@ export class SceneweaveThreeEngine {
     const stable = autoUpdate && batchProps && this.layersAllowEdits()
     const draw = () => {
       if (autoUpdate) scene.updateMatrixWorld()
+      if (stable) batches.updateEmissiveParts()
       scene.matrixWorldAutoUpdate = false
       try {
         surfaces.wallBatches.render(stable ? render : () => batches.render(render), true, reusable,
@@ -2532,6 +2860,8 @@ export class SceneweaveThreeEngine {
     this.press = undefined
     this.layerView = null
     this.selectedId = null
+    this.placementMotion = undefined
+    this.terrainMeshes.fluid.clear()
     this.terrainMeshes.rain = undefined
     this.terrainMeshes.ground = undefined
     this.ring.visible = this.waterOutline.visible = false
@@ -2546,6 +2876,7 @@ export class SceneweaveThreeEngine {
     if (this.disposed || this.paused === paused) return
     this.paused = paused
     if (paused) {
+      this.releaseSculpt()
       this.browser.cancelAnimationFrame(this.frameId)
       this.frameId = 0
     } else {
@@ -2557,6 +2888,7 @@ export class SceneweaveThreeEngine {
   private readonly animate = (now: number): void => {
     if (this.disposed || this.paused) return
     this.frameId = this.browser.requestAnimationFrame(this.animate)
+    if (this.previousSculpt && now >= this.previousSculpt.expires) this.releaseSculpt()
     // Clamp simulation time on resume. A delayed browser callback must not
     // impose an additional pause on the next user input.
     const gap = this.lastFrame === undefined ? 0 : now - this.lastFrame
@@ -2578,6 +2910,22 @@ export class SceneweaveThreeEngine {
     if (this.cleanup.length) this.cleanUp()
     if (this.mounted?.pendingProps.size) this.addPendingProps(this.mounted)
     const refining = this.refinement
+    const cuts = this.mounted?.sculptGrid
+    if (this.mounted && cuts && cuts !== 'ready' && !refining && !this.pendingFloors && !this.mounted.pendingProps.size) {
+      const deadline = performance.now() + 4
+      try {
+        do {
+          if (cuts.next().done) {
+            this.mounted.sculptGrid = 'ready'
+            break
+          }
+        } while (performance.now() < deadline)
+      } catch {
+        // Speculative work must never break the viewport. A real edit
+        // retries through the normal build path and reports any failure.
+        this.mounted.sculptGrid = 'ready'
+      }
+    }
     if (this.pendingFloors && !refining && !this.mounted?.pendingProps.size) {
       try { this.advanceFloors() } catch (error) {
         this.pendingFloors = undefined

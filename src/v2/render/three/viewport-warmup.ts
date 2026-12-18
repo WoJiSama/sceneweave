@@ -1,12 +1,13 @@
 import * as THREE from 'three'
 import type { BuildSteps } from './build-steps.js'
+import type { StaticPropBatches } from './static-prop-batches.js'
 
 interface WarmupOptions {
   pending?: THREE.Group
   refraction?: boolean
   background?: boolean
   tools?: THREE.Group
-  detail?: THREE.Group
+  detail?: StaticPropBatches
 }
 
 /**
@@ -22,6 +23,8 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
   const variants = new Set<string>()
   const uploads: THREE.Object3D[] = []
   const buffers = new Set<THREE.BufferGeometry>()
+  const textures = new Set<THREE.Texture>()
+  const visited = new Set<THREE.Material>()
   const frustum = new THREE.Frustum().setFromProjectionMatrix(
     new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse))
   // Snapshot while the actual viewport's batching and LOD choices are active.
@@ -36,13 +39,21 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       const materials: THREE.Material[] = Array.isArray(node.material) ? node.material : [node.material]
       const keys = materials.map(material => {
         const m = material as THREE.MeshStandardMaterial
+        // Geometry and shader variants can match while their maps differ.
+        // Stage those uploads separately, even for shared GLB geometry.
+        if (!pending && !visited.has(m)) {
+          visited.add(m)
+          for (const map of [m.map, m.normalMap, m.bumpMap, m.roughnessMap, m.metalnessMap, m.emissiveMap, m.alphaMap, m.aoMap]) {
+            if (map?.image && map.version && !map.isRenderTargetTexture) textures.add(map)
+          }
+        }
         return [material.type, material.customProgramCacheKey(), m.vertexColors, m.side, m.transparent,
           m.alphaTest, !!m.map, !!m.normalMap, !!m.bumpMap, !!m.roughnessMap, !!m.metalnessMap, !!m.emissiveMap,
-          m.flatShading, m.fog, m.toneMapped].join(':')
+          m.flatShading, m.fog, m.toneMapped, m.forceSinglePass].join(':')
       })
       const key = [node instanceof THREE.InstancedMesh, node instanceof THREE.InstancedMesh && !!node.instanceColor,
         node instanceof THREE.BatchedMesh, node instanceof THREE.SkinnedMesh, node.castShadow, node.customDepthMaterial?.customProgramCacheKey(),
-        ...Object.keys(node.geometry.attributes), ...keys].join('|')
+        node.geometry.attributes.color?.itemSize, ...Object.keys(node.geometry.attributes), ...keys].join('|')
       if (variants.has(key)) {
         if (!pending && !buffers.has(node.geometry)) uploads.push(node)
       } else {
@@ -63,7 +74,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
   })
   // A distant overview hides the detailed batches. Include their material
   // variants so zooming in never waits for the first tree/shadow shader.
-  if (detail && !detail.visible) detail.traverse(node => collect(node, true))
+  if (detail && !detail.group.visible) detail.visitDetail(node => collect(node, true))
   tools?.traverse(node => collect(node, true))
   const warmCount = objects.length
   objects.push(...uploads)
@@ -112,6 +123,10 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         while (compiling) if (yield 'frame') break
         if (failure) throw failure
       }
+      for (const map of textures) {
+        renderer.initTexture(map)
+        yield
+      }
       let start = 0
       while (start < objects.length) {
         const end = Math.min(objects.length, start + (start < warmCount ? 1 : 64))
@@ -122,6 +137,10 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         // callback returns. Restore only the selected proxy for this draw.
         const batch = objects.slice(start, end)
         const hidden = batch.filter(node => !node.visible)
+        // The representative can be outside the overview camera or its
+        // shadow frustum. Force only that sample through the hidden draw.
+        const culled = start < warmCount ? batch.filter(node => node.frustumCulled) : []
+        for (const node of culled) node.frustumCulled = false
         for (const node of hidden) node.visible = true
         scene.matrixWorldAutoUpdate = false
         scene.children = [...lights, ...batch]
@@ -141,6 +160,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
           renderer.autoClear = autoClear
           renderer.shadowMap.autoUpdate = updateShadows
           for (const node of hidden) node.visible = false
+          for (const node of culled) node.frustumCulled = true
           scene.children = children
           scene.matrixWorldAutoUpdate = matrixWorldAutoUpdate
         }

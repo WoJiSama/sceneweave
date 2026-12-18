@@ -38,6 +38,34 @@ function inBounds(p: PointMm, b: PlanBounds, margin = 0): boolean {
   return p.x >= b.minX - margin && p.x <= b.maxX + margin && p.y >= b.minY - margin && p.y <= b.maxY + margin
 }
 
+/** Preserve document order for overlapping rooms and paint priorities. Clamp
+ * off-map queries to the edge bins, then apply the exact polygon tests. */
+function spatialCandidates<T extends { bounds: PlanBounds }>(entries: T[], margin = 0) {
+  if (entries.length < 8) return () => entries
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+  for (const { bounds: b } of entries) {
+    left = Math.min(left, b.minX)
+    top = Math.min(top, b.minY)
+    right = Math.max(right, b.maxX)
+    bottom = Math.max(bottom, b.maxY)
+  }
+  const side = Math.min(32, Math.ceil(Math.sqrt(entries.length * 2)))
+  const sx = side / Math.max(1, right - left), sy = side / Math.max(1, bottom - top)
+  const col = (x: number) => Math.min(side - 1, Math.max(0, Math.floor((x - left) * sx)))
+  const row = (y: number) => Math.min(side - 1, Math.max(0, Math.floor((y - top) * sy)))
+  const cells = Array.from({ length: side * side }, (): T[] => [])
+  let slots = 0
+  for (const entry of entries) {
+    const b = entry.bounds
+    const x0 = col(b.minX - margin), x1 = col(b.maxX + margin)
+    const y0 = row(b.minY - margin), y1 = row(b.maxY + margin)
+    slots += (x1 - x0 + 1) * (y1 - y0 + 1)
+    if (slots > entries.length * 16) return () => entries
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) cells[y * side + x].push(entry)
+  }
+  return (p: PointMm) => cells[row(p.y) * side + col(p.x)] ?? entries
+}
+
 function edgeDistance(point: PointMm, ring: PointMm[]): number {
   let nearest = Infinity
   for (let i = 0; i < ring.length; i++) {
@@ -122,16 +150,21 @@ export function createTerrainProvider(view: WorldViewV2, options: { centered?: b
   const blendMm = (options.foundationBlendM ?? 0.5) * 1000
   if (!Number.isFinite(blendMm) || blendMm < 0) throw new RangeError('Invalid foundation blend distance')
   const areas = view.terrainAreas.toSorted(terrainAreaOrder).map(area => ({ area, bounds: planBounds(area.polygonMm) }))
+  // A floor painted entirely at its datum still has different surface types,
+  // but none of its paint can change a ground-height query.
+  const raisedOrWater = areas.some(({ area }) => area.kind === 'water' || area.elevationMm !== datum)
   const rooms = view.rooms.map(room => ({ room, bounds: planBounds(room.polygonMm) }))
-  const areaAt = (p: PointMm) => areas.find(({ area, bounds }) => covers(p, area.polygonMm, bounds))?.area
-  const roomAt = (p: PointMm) => rooms.find(({ room, bounds }) => covers(p, room.polygonMm, bounds))?.room
+  const nearbyAreas = spatialCandidates(areas)
+  const nearbyRooms = spatialCandidates(rooms, blendMm)
+  const areaAt = (p: PointMm) => nearbyAreas(p).find(({ area, bounds }) => covers(p, area.polygonMm, bounds))?.area
+  const roomAt = (p: PointMm) => nearbyRooms(p).find(({ room, bounds }) => covers(p, room.polygonMm, bounds))?.room
   const pathRank = { stairs: 3, ramp: 3, bridge: 2, road: 1 }
   const paths = view.paths.toSorted((a, b) => pathRank[b.kind] - pathRank[a.kind]).map(path => ({ kind: path.kind, spans: terrainPathSpans(path) }))
   let roadEnds: { ring: PointMm[]; bounds: PlanBounds }[] | undefined
 
   function groundMm(p: PointMm): number {
     let foundationWeight = 0, weightedElevation = 0
-    for (const { room, bounds } of rooms) {
+    for (const { room, bounds } of nearbyRooms(p)) {
       if (!inBounds(p, bounds, blendMm)) continue
       if (pointInPolygonMm(p, room.polygonMm)) return room.elevationMm
       const distance = edgeDistance(p, room.polygonMm)
@@ -144,7 +177,7 @@ export function createTerrainProvider(view: WorldViewV2, options: { centered?: b
         weightedElevation += weight * room.elevationMm
       }
     }
-    const area = areaAt(p)
+    const area = raisedOrWater ? areaAt(p) : undefined
     // Datum-level ground is the paint layer on the sculptable floor, including the full-size starter polygon.
     const base = area && (area.kind === 'water' || area.elevationMm !== datum) ? area.elevationMm :
       datum + (heightfield ? sampleHeightfieldMm(heightfield, p.x, p.y, decoded) : 0)

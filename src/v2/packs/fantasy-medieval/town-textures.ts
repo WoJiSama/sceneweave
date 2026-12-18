@@ -1,5 +1,6 @@
 ﻿import type * as Three from 'three'
 import type { MaterialCategory, MaterialTriple, TownMaterials3D, TownMaterialsContext, TownRoofTone, WallStyleKind } from '@sceneweave/core'
+import type { QuaterniusSurfaceKey, QuaterniusSurfaceStore } from './quaternius-surfaces.js'
 
 const wallColors: Record<WallStyleKind, string> = {
   'plaster-timber': '#d6c3a5',
@@ -268,7 +269,24 @@ function adjustedColor(color: string, level: Weathering, variant: number, cap = 
   return `#${channels.join('')}`
 }
 
-function createMaterials(three: typeof Three) {
+const quaterniusWall: Record<WallStyleKind, { key: QuaterniusSurfaceKey; color: string }> = {
+  'plaster-timber': { key: 'plaster', color: '#f7f0e4' },
+  'tavern-masonry': { key: 'plaster', color: '#f1e7d5' },
+  'timber-cabin': { key: 'wood-dark', color: '#f0e6dc' },
+  'ruins-stone': { key: 'uneven-stone', color: '#ede7dc' },
+}
+
+const quaterniusRoof: Record<TownRoofTone, { key: QuaterniusSurfaceKey; color: string }> = {
+  clay: { key: 'round-tiles', color: '#ffffff' },
+  ochre: { key: 'round-tiles-neutral', color: '#d89f64' },
+  slate: { key: 'round-tiles-neutral', color: '#7f95ab' },
+  sage: { key: 'round-tiles-neutral', color: '#8fa872' },
+  teal: { key: 'round-tiles-neutral', color: '#709a92' },
+  plum: { key: 'round-tiles-neutral', color: '#aa7772' },
+}
+
+function createMaterials(three: typeof Three, quaternius?: QuaterniusSurfaceStore) {
+  const useQuaternius = Boolean(quaternius?.isActive())
   const images = new Map<string, ReturnType<typeof maps>>()
   const combinations = new Map<string, TownMaterials3D<Three.Texture>>()
   const walls = new Map<string, Triple>()
@@ -286,8 +304,10 @@ function createMaterials(three: typeof Three) {
   const terrace = () => {
     let result = groundMaterials.get('terrace')
     if (!result) {
-      result = { ...getMaps('stone-floor'), color: '#9c9282', roughness: 0.98, metalness: 0,
-        bumpScale: 0.016, repeatMeters: [2.3, 1.9] }
+      result = useQuaternius && quaternius
+        ? quaternius.get(three, 'brick', { color: '#eae3d6', roughness: 0.96, repeatMeters: [2.4, 2.0] })
+        : { ...getMaps('stone-floor'), color: '#9c9282', roughness: 0.98, metalness: 0,
+          bumpScale: 0.016, repeatMeters: [2.3, 1.9] }
       groundMaterials.set('terrace', result)
     }
     return result
@@ -301,39 +321,84 @@ function createMaterials(three: typeof Three) {
       const cached = combinations.get(key)
       if (cached) return cached
       const profile = weathering[level]
+      const quaterniusPlasterTints = ['#f7efe0', '#ecd7b4', '#e8ccb0', '#e3dfd5'] as const
       const wallKey = `${style}/${level}/${variant}`
       let wall = walls.get(wallKey)
+      let upperWall: Triple | undefined
       if (!wall) {
-        const settings = wallSettings[style]
-        wall = { ...getMaps(settings.name), color: adjustedColor(wallColors[style], level, variant, style === 'plaster-timber'),
-          roughness: profile.roughness, metalness: 0, bumpScale: settings.bumpScale * profile.bump, repeatMeters: settings.repeatMeters }
+        if (useQuaternius && quaternius) {
+          const q = quaterniusWall[style]
+          const tint = style === 'plaster-timber' ? quaterniusPlasterTints[variant] : q.color
+          wall = quaternius.get(three, q.key, {
+            color: adjustedColor(tint, level, variant, style !== 'plaster-timber'),
+            roughness: profile.roughness,
+          })
+        } else {
+          const settings = wallSettings[style]
+          wall = { ...getMaps(settings.name), color: adjustedColor(wallColors[style], level, variant, style === 'plaster-timber'),
+            roughness: profile.roughness, metalness: 0, bumpScale: settings.bumpScale * profile.bump, repeatMeters: settings.repeatMeters }
+        }
         walls.set(wallKey, wall)
+      }
+      // Classic medieval two-tone houses: rough stone ground floor + warm half-timbered plaster upper storeys.
+      if (useQuaternius && quaternius && (style === 'tavern-masonry' || (style === 'timber-cabin' && variant % 2 === 0))) {
+        const upperKey = `upper-plaster/${level}/${variant}`
+        upperWall = walls.get(upperKey)
+        if (!upperWall) {
+          upperWall = quaternius.get(three, 'plaster', {
+            color: adjustedColor(quaterniusPlasterTints[(variant + 1) % 4], level, variant),
+            roughness: profile.roughness,
+          })
+          walls.set(upperKey, upperWall)
+        }
       }
       const roofKey = `${tone}/${roofMaterial}/${level}/${variant}`
       let roof = roofs.get(roofKey)
       if (!roof) {
-        const name = roofMaterial === 'stone' ? 'slate' : roofMaterial
-        const bumpScale = roofMaterial === 'terracotta' ? 0.024 : roofMaterial === 'wood-shingle' ? 0.02
-          : roofMaterial === 'stone' ? 0.022 : 0.019
-        roof = { ...getMaps(name), color: adjustedColor(roofColors[tone], level, variant), roughness: profile.roughness,
-          metalness: 0, bumpScale: bumpScale * profile.bump, repeatMeters: [2.16, 1.44] }
+        if (useQuaternius && quaternius && roofMaterial !== 'thatch') {
+          const q = quaterniusRoof[tone]
+          const key: QuaterniusSurfaceKey = roofMaterial === 'wood-shingle' && tone === 'ochre' ? 'wood-dark' : q.key
+          const baseColor = key === 'wood-dark' ? '#e8d4bc' : q.color
+          roof = quaternius.get(three, key, {
+            color: adjustedColor(baseColor, level, variant),
+            roughness: profile.roughness,
+          })
+        } else {
+          const name = roofMaterial === 'stone' ? 'slate' : roofMaterial
+          const bumpScale = roofMaterial === 'terracotta' ? 0.024 : roofMaterial === 'wood-shingle' ? 0.02
+            : roofMaterial === 'stone' ? 0.022 : 0.019
+          roof = { ...getMaps(name), color: adjustedColor(roofColors[tone], level, variant), roughness: profile.roughness,
+            metalness: 0, bumpScale: bumpScale * profile.bump, repeatMeters: [2.16, 1.44] }
+        }
         roofs.set(roofKey, roof)
       }
       let groundDado: Triple | undefined
-      if (style === 'tavern-masonry') {
-        const dadoKey = `${level}/${variant}`
+      if (style === 'tavern-masonry' || (useQuaternius && style === 'plaster-timber')) {
+        const dadoKey = `${style}/${level}/${variant}`
         groundDado = dados.get(dadoKey)
         if (!groundDado) {
-          groundDado = { ...getMaps('dado'), color: adjustedColor('#998d78', level, variant), roughness: profile.roughness,
-            metalness: 0, bumpScale: 0.022 * profile.bump, repeatMeters: [2.4, 1.2] }
+          groundDado = useQuaternius && quaternius
+            ? quaternius.get(three, style === 'plaster-timber' ? 'uneven-stone' : 'brick', {
+              color: adjustedColor('#efe8dc', level, variant),
+              roughness: profile.roughness,
+              repeatMeters: [2.3, 1.35],
+            })
+            : { ...getMaps('dado'), color: adjustedColor('#998d78', level, variant), roughness: profile.roughness,
+              metalness: 0, bumpScale: 0.022 * profile.bump, repeatMeters: [2.4, 1.2] }
           dados.set(dadoKey, groundDado)
         }
       }
-      const result: TownMaterials3D<Three.Texture> = {
-        wall, roof, terrace: terrace(), ...(groundDado && { groundDado }),
-        trimColor: '#4c3423', beamColor: '#3f2a1c', sillColor: '#8f8472',
-        doorColor: '#66462f', glassColor: '#4d5d63', ironColor: '#3a3632',
-      }
+      const result: TownMaterials3D<Three.Texture> = useQuaternius
+        ? {
+          wall, ...(upperWall && { upperWall }), roof, terrace: terrace(), ...(groundDado && { groundDado }),
+          trimColor: '#6d4a32', beamColor: '#5c3c27', sillColor: '#b5a690',
+          doorColor: '#845938', glassColor: '#5c727a', ironColor: '#45403c',
+        }
+        : {
+          wall, roof, terrace: terrace(), ...(groundDado && { groundDado }),
+          trimColor: '#4c3423', beamColor: '#3f2a1c', sillColor: '#8f8472',
+          doorColor: '#66462f', glassColor: '#4d5d63', ironColor: '#3a3632',
+        }
       combinations.set(key, result)
       return result
     },
@@ -347,8 +412,18 @@ function createMaterials(three: typeof Three) {
       if (!settings) return undefined
       let result = groundMaterials.get(kind)
       if (!result) {
-        result = { ...getMaps(settings.name), color: settings.color, roughness: 0.98, metalness: 0,
-          bumpScale: settings.bumpScale, repeatMeters: settings.repeatMeters }
+        if (useQuaternius && quaternius) {
+          const qKey: QuaterniusSurfaceKey = kind === 'path-cobble' ? 'cobble'
+            : kind === 'stone-floor' ? 'uneven-stone'
+              : kind === 'ground-grass' ? 'grass' : 'gravel'
+          result = quaternius.get(three, qKey, {
+            color: qKey === 'grass' ? '#ffffff' : '#f2ece2',
+            roughness: 0.96,
+          })
+        } else {
+          result = { ...getMaps(settings.name), color: settings.color, roughness: 0.98, metalness: 0,
+            bumpScale: settings.bumpScale, repeatMeters: settings.repeatMeters }
+        }
         groundMaterials.set(kind, result)
       }
       return result
@@ -364,12 +439,12 @@ function createMaterials(three: typeof Three) {
   }
 }
 
-export function createTownTextures() {
+export function createTownTextures(quaternius?: QuaterniusSurfaceStore) {
   const runtimes = new Map<typeof Three, ReturnType<typeof createMaterials>>()
   function getRuntime(three: typeof Three) {
     let runtime = runtimes.get(three)
     if (!runtime) {
-      runtime = createMaterials(three)
+      runtime = createMaterials(three, quaternius)
       runtimes.set(three, runtime)
     }
     return runtime

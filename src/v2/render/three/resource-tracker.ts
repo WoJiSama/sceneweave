@@ -85,6 +85,26 @@ export class ResourceTracker {
     return this.disposed
   }
 
+  /** Upper bound for retaining packed terrain buffers. Shared pack maps
+   * already belong to the theme. Decline unknown or external images. */
+  fitsBufferBudget(bytes: number): boolean {
+    if (this.disposed) return false
+    for (const texture of this.textures) {
+      const image = texture.image
+      if (!image || typeof image !== 'object' || !('data' in image) || !ArrayBuffer.isView(image.data)) return false
+      bytes -= image.data.byteLength
+    }
+    for (const geometry of this.geometries) {
+      bytes -= geometry.index?.array.byteLength ?? 0
+      for (const attribute of Object.values(geometry.attributes)) bytes -= attribute.array.byteLength
+      if (bytes < 0) return false
+    }
+    for (const instance of this.instances) {
+      bytes -= instance.instanceMatrix.array.byteLength + (instance.instanceColor?.array.byteLength ?? 0)
+    }
+    return bytes >= 0
+  }
+
   disposeGeometry(geometry: BufferGeometry): void {
     if (this.geometries.delete(geometry)) geometry.dispose()
   }

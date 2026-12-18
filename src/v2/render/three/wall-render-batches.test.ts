@@ -4,6 +4,7 @@ import { createBlankWorld, filterWorldForAudience, type OpeningV2, type WallV2 }
 import { buildArchitecture, type ThreeThemePack } from './architecture.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { WallRenderBatches } from './wall-render-batches.js'
+import { copyWallVertices } from './wall-region-batches.js'
 
 const trackers: ResourceTracker[] = []
 const mounted: WallRenderBatches[] = []
@@ -11,6 +12,23 @@ const mounted: WallRenderBatches[] = []
 afterEach(() => {
   for (const batches of mounted.splice(0)) batches.dispose()
   for (const tracker of trackers.splice(0)) tracker.disposeAll()
+})
+
+it('matches Three position and normal transforms within a packed wall range, including zero normals', () => {
+  const source = new THREE.BufferGeometry(), target = new THREE.BufferGeometry()
+  source.setAttribute('position', new THREE.Float32BufferAttribute([2, -3, 1, 0, 0, 0, -1, 4, 0.3], 3))
+  source.setAttribute('normal', new THREE.Float32BufferAttribute([1, -2, 3, 0, 0, 0, -0.6, 0.8, 0], 3))
+  const matrix = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(0.42, 0.6, -1.2))
+    .scale(new THREE.Vector3(2.1, 0.35, 1)).setPosition(4, 7, -0.16)
+  const reference = source.clone().applyMatrix4(matrix)
+  for (const name of ['position', 'normal']) target.setAttribute(name, new THREE.BufferAttribute(new Float32Array(15).fill(-10), 3))
+  expect(copyWallVertices(source, matrix, target, 1)).toBe(4)
+  for (const name of ['position', 'normal']) {
+    expect([...target.getAttribute(name).array]).toEqual([-10, -10, -10, ...reference.getAttribute(name).array, -10, -10, -10])
+  }
+  source.dispose()
+  reference.dispose()
+  target.dispose()
 })
 
 function fixture(count: number, openings = true) {

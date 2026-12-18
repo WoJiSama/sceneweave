@@ -5,10 +5,12 @@ import {
   type WorldDocumentV2, type WorldStore, type WorldViewV2,
 } from '@sceneweave/core'
 import { buildCatalogHouse, canPlaceCatalogHouse, HOUSE_CATALOG_SIZE, type HouseCatalogPlacement } from '@sceneweave/generators'
+import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import { MapPreview } from './MapPreview.js'
 import { drawStreetPreview } from './scenery-preview.js'
 
 interface Props {
+  engine?: SceneweaveThreeEngine
   store: WorldStore
   doc: WorldDocumentV2
   view: WorldViewV2
@@ -24,7 +26,7 @@ const directions = ['北', '东', '南', '西']
 const roofNames = { gable: '双坡顶', hip: '四坡顶', flat: '平顶', none: '无顶' }
 const last = HOUSE_CATALOG_SIZE.toLocaleString('en-US')
 
-export default function CatalogHouseDialog({ store, doc, view, initialCenter, layerId, defaultVisibility, snap, onClose, onPlaced }: Props) {
+export default function CatalogHouseDialog({ engine, store, doc, view, initialCenter, layerId, defaultVisibility, snap, onClose, onPlaced }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [number, setNumber] = useState('1')
   const [originMm, setOrigin] = useState(() => snap(initialCenter))
@@ -54,6 +56,9 @@ export default function CatalogHouseDialog({ store, doc, view, initialCenter, la
       return null
     }
   }, [index, floorId, originMm, rotation, layerId, visibility, doc, view.boundsMm])
+  useEffect(() => {
+    if (plan) return engine?.prepareBuildingMaterials([plan.house])
+  }, [engine, plan])
   const expands = !!plan && plan.boundsMm !== view.boundsMm
   const error = isLayerLocked(doc, layerId) ? '当前图层已锁定。'
     : !plan ? '请输入 1 到 ' + last + ' 之间的整数，并在图内选择房屋中心。'

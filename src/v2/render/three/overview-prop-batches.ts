@@ -271,7 +271,7 @@ export class OverviewPropBatches {
           mesh.name = 'overview-prop-instances'
           mesh.castShadow = Boolean(flags & 2)
           members[0].node.traverse(part => {
-            if (part.customDepthMaterial instanceof TreeShadowDepth) mesh.customDepthMaterial = part.customDepthMaterial
+            if (part.customDepthMaterial instanceof TreeShadowDepth) mesh.customDepthMaterial = part.customDepthMaterial.overview
           })
           mesh.receiveShadow = Boolean(flags & 1)
           mesh.matrixWorldAutoUpdate = false

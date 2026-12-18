@@ -2,11 +2,19 @@ import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { FrontageV2, RoomV2, TownFrontageStyle3D, WallV2, WorldViewV2 } from '@sceneweave/core'
 import type { PlanPoint, PlanRing } from './architecture.js'
+import { isPackAssetInstalled, mountArchAsset, mountPairedArchAssets } from './arch-assets.js'
+import type { ResourceTracker } from './resource-tracker.js'
+
+export interface TownArchContext {
+  packId: string
+  tracker: ResourceTracker
+}
 
 type Material = THREE.MeshStandardMaterial
 type Surface = { material: Material; repeat?: [number, number] }
 export type TownPalette = {
   wall: Surface
+  upperWall?: Surface
   roof: Surface
   terrace: Surface
   garden?: Material
@@ -212,8 +220,14 @@ function windowSpans(span: Span, bottom: number, height: number, maxCount: numbe
   })
 }
 
+function outwardFaceAngle(frame: FaceFrame, normal: PlanPoint): number {
+  return Math.sin(frame.angle) * normal[0] + Math.cos(frame.angle) * normal[1] >= 0
+    ? frame.angle
+    : frame.angle + Math.PI
+}
+
 function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, span: Span, bottom: number, height: number,
-  maxCount = 8, style?: TownFrontageStyle3D): WindowSpan[] {
+  maxCount = 8, style?: TownFrontageStyle3D, skipProceduralFrame = false): WindowSpan[] {
   const windows = windowSpans(span, bottom, height, maxCount)
   for (const window of windows) {
     const { center: x, width, height: windowHeight } = window
@@ -221,6 +235,10 @@ function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, 
     const box = (name: string, material: Material, w: number, h: number, d: number, lx: number, ly: number, z: number, casts = true) =>
       pieces.box(name, material, [w, h, d], frame.point(x + lx, center + ly, z), frame.angle, casts)
     if (style?.windowStyle === 'medieval-mullion') {
+      if (skipProceduralFrame) {
+        box('town-window-glass', palette.glass, width * 0.86, windowHeight * 0.86, 0.02, 0, 0, 0.025, false)
+        continue
+      }
       for (const side of [-1, 1]) {
         box('town-window-frame', palette.trim, 0.09, windowHeight + 0.18, 0.12, side * (width / 2 + 0.045), 0, 0.055)
         box('town-window-frame', palette.trim, width, 0.09, 0.12, 0, side * (windowHeight / 2 + 0.045), 0.055)
@@ -232,6 +250,13 @@ function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, 
       }
       box('town-window-sill', palette.sill, width + 0.3, 0.13, 0.23, 0, -windowHeight / 2 - 0.115, 0.09)
       box('town-window-lintel', palette.beam ?? palette.trim, width + 0.28, 0.17, 0.17, 0, windowHeight / 2 + 0.15, 0.065)
+      if (width <= 1.25) {
+        const shutterW = Math.min(0.24, width * 0.3)
+        for (const side of [-1, 1]) {
+          box('town-window-shutter', palette.door, shutterW, windowHeight + 0.06, 0.045,
+            side * (width / 2 + 0.095 + shutterW / 2), 0, 0.036)
+        }
+      }
       continue
     }
     box('town-window-frame', palette.trim, width + 0.12, windowHeight + 0.1, 0.055, 0, 0, 0.031)
@@ -257,16 +282,37 @@ function timberBrace(pieces: TownPieces, material: Material, frame: FaceFrame,
 function addTimberPanels(pieces: TownPieces, palette: TownPalette, frame: FaceFrame,
   span: Span, windows: WindowSpan[], bottom: number, height: number): void {
   const beam = palette.beam ?? palette.trim
-  const gaps = windows.length ? windows.slice(1).map((window, i) => ({ left: windows[i].right, right: window.left })) : [span]
-  for (const gap of gaps) {
+  const gaps = windows.length
+    ? [
+      { left: span.left + 0.16, right: windows[0].left },
+      ...windows.slice(1).map((window, i) => ({ left: windows[i].right, right: window.left })),
+      { left: windows[windows.length - 1].right, right: span.right - 0.16 },
+    ]
+    : [span]
+  // Horizontal sill rail across the wall beneath windows
+  const railWidth = span.right - span.left - 0.24
+  if (railWidth > 0.6) {
+    pieces.box('town-timber-rail', beam, [railWidth, 0.11, 0.12],
+      frame.point((span.left + span.right) / 2, bottom + height * 0.25, 0.048), frame.angle)
+  }
+  for (const [index, gap] of gaps.entries()) {
     const width = gap.right - gap.left
-    if (width < 0.3) continue
+    const isOuter = windows.length > 0 && (index === 0 || index === gaps.length - 1)
+    if (width < 0.22) continue
     const x = (gap.left + gap.right) / 2
-    pieces.box('town-timber-post', beam, [0.16, height - 0.31, 0.14],
-      frame.point(x, bottom + 0.23 + (height - 0.31) / 2, 0.055), frame.angle)
-    if (width >= 0.72) {
-      timberBrace(pieces, beam, frame, [gap.left + 0.09, bottom + 0.38], [x - 0.1, bottom + 0.98])
-      timberBrace(pieces, beam, frame, [gap.right - 0.09, bottom + 0.38], [x + 0.1, bottom + 0.98])
+    if (!isOuter || width >= 0.42) {
+      pieces.box('town-timber-post', beam, [0.145, height - 0.28, 0.13],
+        frame.point(x, bottom + 0.22 + (height - 0.28) / 2, 0.052), frame.angle)
+    }
+    if (width >= 0.56) {
+      timberBrace(pieces, beam, frame, [gap.left + 0.07, bottom + 0.34], [x - 0.06, bottom + height * 0.52])
+      timberBrace(pieces, beam, frame, [gap.right - 0.07, bottom + 0.34], [x + 0.06, bottom + height * 0.52])
+      timberBrace(pieces, beam, frame, [gap.left + 0.07, bottom + height - 0.62], [x - 0.06, bottom + height - 0.16])
+      timberBrace(pieces, beam, frame, [gap.right - 0.07, bottom + height - 0.62], [x + 0.06, bottom + height - 0.16])
+    } else if (isOuter && width >= 0.32) {
+      // Corner knee-brace from outer post up toward the wall plate
+      if (index === 0) timberBrace(pieces, beam, frame, [gap.left + 0.02, bottom + height - 0.66], [gap.right - 0.03, bottom + height - 0.16])
+      else timberBrace(pieces, beam, frame, [gap.right - 0.02, bottom + height - 0.66], [gap.left + 0.03, bottom + height - 0.16])
     }
   }
 }
@@ -281,10 +327,39 @@ function neighborHeight(
 }
 
 export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: TownPalette,
-  adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D): void {
+  adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D, arch?: TownArchContext): void {
   if (plan.frontage.storeys <= 1) return
-  const outline = townOutline(plan)
+  const jetty = style?.upperJettyMm ? style.upperJettyMm / 1000 : 0
+  const outline = townOutline(plan, jetty)
+  const upperSurface = palette.upperWall ?? palette.wall
+  const useArchGlb = Boolean(arch && style?.windowStyle === 'medieval-mullion' && isPackAssetInstalled(arch.packId))
+  const baseSeed = plan.frontage.facadeSeed ?? 0
   const pieces = new TownPieces()
+  const mountUpperWindows = (windows: WindowSpan[], frame: FaceFrame, normal: PlanPoint, level: number, edgeIndex: number) => {
+    if (!useArchGlb || !arch) return
+    const angle = outwardFaceAngle(frame, normal)
+    for (const [winIdx, win] of windows.entries()) {
+      const wide = win.width >= 0.82
+      const seed = baseSeed + level * 7 + edgeIndex * 3 + winIdx * 13
+      const centerY = (win.bottom + win.top) / 2
+      const pos = frame.point(win.center, centerY, 0.03)
+      mountPairedArchAssets(group, arch.packId, wide ? 'window-wide' : 'window-thin',
+        wide ? 'shutters-wide' : 'shutters-thin', seed, arch.tracker, (primary, secondary, bounds) => {
+          const sx = (win.width * 1.18) / bounds.size.x
+          const sy = (win.height * 1.12) / bounds.size.y
+          const sz = Math.min(sx, sy) * 0.72
+          const offsetY = -bounds.center.y * sy
+          primary.scale.set(sx, sy, sz)
+          primary.rotation.y = angle
+          primary.position.set(pos[0], pos[1] + offsetY, pos[2])
+          if (secondary) {
+            secondary.scale.set(sx, sy, sz)
+            secondary.rotation.y = angle
+            secondary.position.set(pos[0], pos[1] + offsetY, pos[2])
+          }
+        })
+    }
+  }
   for (const [edgeIndex, edge] of plan.edges.entries()) {
     const frame = faceFrame(outline[edgeIndex], outline[(edgeIndex + 1) % outline.length], edge.normal)
     if (frame.length <= 0.01) continue
@@ -293,14 +368,15 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
       const left = segment.left * ratio, right = segment.right * ratio
       const bottom = Math.max(plan.base - 0.006, segment.height ?? -Infinity)
       if (bottom >= plan.top) continue
-      pieces.add('town-upper-wall', palette.wall.material,
-        wallFace(frame, left, right, bottom, plan.top + 0.005, palette.wall.repeat ?? [1, 1], edge.normal))
+      pieces.add('town-upper-wall', upperSurface.material,
+        wallFace(frame, left, right, bottom, plan.top + 0.005, upperSurface.repeat ?? [1, 1], edge.normal))
       if (segment.height !== undefined) {
         const roofTop = neighborHeight(segment, frame, left, right, edge.normal, adjoiningRoof)
         for (let level = 0; level < plan.frontage.storeys - 1; level++) {
           const y = plan.base + level * plan.storeyHeight
           if (y + plan.storeyHeight * 0.27 > roofTop + 0.16) {
-            const windows = addWindows(pieces, palette, frame, { left: left + 0.23, right: right - 0.23 }, y, plan.storeyHeight, 2, style)
+            const windows = addWindows(pieces, palette, frame, { left: left + 0.23, right: right - 0.23 }, y, plan.storeyHeight, 2, style, useArchGlb)
+            mountUpperWindows(windows, frame, edge.normal, level, edgeIndex)
             if (style?.cornerStyle === 'timber-post') addTimberPanels(pieces, palette, frame, { left, right }, windows, y, plan.storeyHeight)
           }
         }
@@ -309,6 +385,25 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
       const apron = Math.min(0.025, (right - left) / 8)
       const beltWidth = right - left - 2 * apron
       const center = (left + right) / 2
+      if (jetty > 0.01 && style?.storeyTrim === 'timber-beam') {
+        const beam = palette.beam ?? palette.trim
+        pieces.box('town-jetty-soffit', beam, [beltWidth + 0.04, 0.14, jetty + 0.1],
+          frame.point(center, plan.base + 0.02, -jetty / 2), frame.angle)
+        if (useArchGlb && arch && beltWidth >= 1.4) {
+          const outAngle = outwardFaceAngle(frame, edge.normal)
+          const corbelCount = Math.max(2, Math.min(5, Math.round(beltWidth / 1.9)))
+          for (let ci = 0; ci < corbelCount; ci++) {
+            const cx = left + apron + (ci + 0.5) * beltWidth / corbelCount
+            const pos = frame.point(cx, plan.base, -jetty * 0.85)
+            mountArchAsset(group, arch.packId, 'corbel', baseSeed + ci, arch.tracker, (inst, bounds) => {
+              const sx = 0.62, sy = 0.25, sz = 0.14
+              inst.scale.set(sx, sy, sz)
+              inst.rotation.y = outAngle
+              inst.position.set(pos[0], pos[1] - bounds.max.y * sy + 0.04, pos[2])
+            })
+          }
+        }
+      }
       for (let level = 0; level < plan.frontage.storeys - 1; level++) {
         const y = plan.base + level * plan.storeyHeight
         if (style?.storeyTrim === 'timber-beam') {
@@ -323,7 +418,8 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
           pieces.box('town-storey-belt', palette.trim, [beltWidth, 0.115, 0.095], frame.point(center, y + 0.03, 0.038), frame.angle)
           pieces.box('town-storey-belt', palette.sill, [beltWidth, 0.04, 0.113], frame.point(center, y + 0.106, 0.048), frame.angle)
         }
-        const windows = addWindows(pieces, palette, frame, { left: left + 0.08, right: right - 0.08 }, y, plan.storeyHeight, 8, style)
+        const windows = addWindows(pieces, palette, frame, { left: left + 0.08, right: right - 0.08 }, y, plan.storeyHeight, 8, style, useArchGlb)
+        mountUpperWindows(windows, frame, edge.normal, level, edgeIndex)
         if (style?.cornerStyle === 'timber-post') addTimberPanels(pieces, palette, frame, { left, right }, windows, y, plan.storeyHeight)
       }
       const columnHeight = plan.top - plan.base
@@ -340,9 +436,11 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
 
 export function addTownGables(
   group: THREE.Group, plan: TownRoomPlan, palette: TownPalette, roofHeight: (x: number, z: number) => number,
-  adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D,
+  adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D, arch?: TownArchContext,
 ): void {
-  const outline = townOutline(plan)
+  const jetty = plan.frontage.storeys > 1 && style?.upperJettyMm ? style.upperJettyMm / 1000 : 0
+  const outline = townOutline(plan, jetty)
+  const useArchGlb = Boolean(arch && style?.windowStyle === 'medieval-mullion' && isPackAssetInstalled(arch.packId))
   const pieces = new TownPieces()
   for (const [i, edge] of plan.edges.entries()) {
     const frame = faceFrame(outline[i], outline[(i + 1) % outline.length], edge.normal)
@@ -360,6 +458,16 @@ export function addTownGables(
       segment, frame, center - 0.38, center + 0.38, edge.normal, adjoiningRoof,
     )))
     const medieval = style?.windowStyle === 'medieval-mullion'
+    if (useArchGlb && arch && frame.length >= 2.6 && span.every(segment => segment.height === undefined)) {
+      const outAngle = outwardFaceAngle(frame, edge.normal)
+      const pos = frame.point(center, plan.top + 0.12, 0.04)
+      mountArchAsset(group, arch.packId, 'gable-supports', (plan.frontage.facadeSeed ?? 0) + i, arch.tracker, (inst, bounds) => {
+        const sx = Math.min(1, (frame.length * 0.9) / bounds.size.x)
+        inst.scale.set(sx, 0.95, 0.62)
+        inst.rotation.y = outAngle
+        inst.position.set(pos[0], pos[1], pos[2])
+      })
+    }
     if (style?.cornerStyle === 'timber-post') {
       const beam = palette.beam ?? palette.trim
       for (const side of [-1, 1]) {
@@ -395,6 +503,13 @@ export function addTownGables(
     if (medieval) {
       pieces.box('town-attic-mullion', palette.trim, [0.425, 0.043, 0.045], frame.point(center, y, 0.1), frame.angle)
       pieces.box('town-attic-lintel', palette.beam ?? palette.trim, [0.76, 0.14, 0.16], frame.point(center, y + 0.4, 0.055), frame.angle)
+      // Vertical king-post above the attic lintel up toward the ridge peak
+      const kingBottom = y + 0.46
+      const kingTop = peak - 0.14
+      if (kingTop - kingBottom > 0.22) {
+        pieces.box('town-gable-kingpost', palette.beam ?? palette.trim, [0.14, kingTop - kingBottom, 0.13],
+          frame.point(center, (kingBottom + kingTop) / 2, 0.052), frame.angle)
+      }
     }
     pieces.box('town-attic-sill', palette.sill, medieval ? [0.76, 0.12, 0.19] : [0.70, 0.075, 0.106], frame.point(center, y - 0.36, 0.050), frame.angle)
   }
@@ -489,7 +604,8 @@ function addTerraceAccent(pieces: TownPieces, plan: TownRoomPlan, palette: TownP
 }
 
 export function addTownTerrace(group: THREE.Group, plan: TownRoomPlan, palette: TownPalette, outline: PlanRing, y: number,
-  style?: TownFrontageStyle3D): void {
+  style?: TownFrontageStyle3D, arch?: TownArchContext): void {
+  const useArchBalcony = Boolean(arch && style?.terraceRailing === 'timber-post-rail' && isPackAssetInstalled(arch.packId))
   const pieces = new TownPieces()
   for (const [i, edge] of plan.edges.entries()) {
     const frame = faceFrame(outline[i], outline[(i + 1) % outline.length], edge.normal)
@@ -509,6 +625,24 @@ export function addTownTerrace(group: THREE.Group, plan: TownRoomPlan, palette: 
         continue
       }
       if (style?.terraceRailing === 'timber-post-rail') {
+        if (useArchBalcony && arch && length >= 1.2) {
+          const outAngle = outwardFaceAngle(frame, edge.normal)
+          const segments = Math.max(1, Math.round(length / 2.0))
+          const segLen = length / segments
+          for (let si = 0; si < segments; si++) {
+            const sxPos = left + (si + 0.5) * segLen
+            const pos = frame.point(sxPos, y, -0.14)
+            mountArchAsset(group, arch.packId, 'balcony', (plan.frontage.facadeSeed ?? 0) + i * 5 + si, arch.tracker, (inst, bounds) => {
+              const scaleX = segLen / bounds.size.x
+              inst.scale.set(scaleX, 0.88, 0.85)
+              inst.rotation.y = outAngle
+              // Offset local Z center (~1.0 in Balcony_*_Straight) back onto the terrace rail line.
+              const cz = bounds.center.z * 0.85
+              inst.position.set(pos[0] - Math.sin(outAngle) * cz, pos[1] - bounds.min.y * 0.88, pos[2] - Math.cos(outAngle) * cz)
+            })
+          }
+          continue
+        }
         const beam = palette.beam ?? palette.trim
         for (const height of [0.23, 0.86]) {
           pieces.box('town-terrace-rail', beam, [length + 0.1, 0.12, 0.13], frame.point(center, y + height, -0.14), frame.angle)

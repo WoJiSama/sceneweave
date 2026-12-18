@@ -3,21 +3,26 @@ import { plainLampShader } from './lamp-shadows.js'
 
 export type MergedPropMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
 
-// Restrict merging to ordinary untextured meshes. Material defaults
-// outside the key must stay equivalent, including sidedness and shadow behavior.
+// Material defaults outside the key must stay equivalent, including
+// sidedness and shadow behavior. The editor can also copy UV0 and bake tint.
 const defaults = new THREE.MeshStandardMaterial({ vertexColors: true })
 const varyingFields = ['roughness', 'metalness', 'flatShading', 'side', 'fog', 'toneMapped'] as const
 const keyFields = new Set<string>([...varyingFields, 'uuid', 'name', 'version', 'userData', 'defines'])
 const fixedFields = Object.keys(defaults).filter(key => !keyFields.has(key)) as (keyof THREE.MeshStandardMaterial)[]
 
-function isMergeMaterial(material: THREE.Material, bakeTint = false): material is THREE.MeshStandardMaterial {
+function isMergeMaterial(material: THREE.Material, stable = false): material is THREE.MeshStandardMaterial {
   if (Object.getPrototypeOf(material) !== THREE.MeshStandardMaterial.prototype || !(material instanceof THREE.MeshStandardMaterial)
     || material.alphaHash || material.wireframe || material.alphaTest !== 0 || material.opacity !== 1
     || !plainLampShader(material)
     || material.onBeforeRender !== THREE.Material.prototype.onBeforeRender) return false
   if (Object.keys(material.defines ?? {}).length !== 1 || material.defines?.STANDARD !== '') return false
   for (const field of fixedFields) {
-    if (bakeTint && (field === 'color' || field === 'vertexColors')) continue
+    if (stable && (field === 'color' || field === 'vertexColors' || field === 'bumpScale')) continue
+    if (stable && (field === 'map' || field === 'roughnessMap' || field === 'bumpMap')) {
+      const texture = material[field]
+      if (texture && (texture.channel !== 0 || texture.mapping !== THREE.UVMapping)) return false
+      continue
+    }
     const expected = defaults[field]
     const actual = material[field]
     if (expected instanceof THREE.Color) {
@@ -55,8 +60,11 @@ export function mergePropMeshKey(mesh: THREE.Mesh<THREE.BufferGeometry, THREE.Ma
   const bakeTint = stable && (!material.vertexColors || (material instanceof THREE.MeshStandardMaterial &&
     (material.color.r !== 1 || material.color.g !== 1 || material.color.b !== 1)))
   if (!compatibleGeometry(geometry, material.vertexColors, stable) || !(mesh.matrixWorld.determinant() > 0)) return
-  if (isMergeMaterial(material, bakeTint)) return [material.customProgramCacheKey(), +!!geometry.index,
-    +geometry.hasAttribute('uv'), +bakeTint, ...varyingFields.map(field => material[field])].join('/')
+  if (!isMergeMaterial(material, stable)) return
+  const { map, bumpMap, roughnessMap, bumpScale } = material
+  if ((map || bumpMap || roughnessMap) && !geometry.hasAttribute('uv')) return
+  return [material.customProgramCacheKey(), +!!geometry.index, +geometry.hasAttribute('uv'), +bakeTint,
+    map?.id, bumpMap?.id, roughnessMap?.id, bumpScale, ...varyingFields.map(field => material[field])].join('/')
 }
 
 export function matchesMergedPropMaterial(source: THREE.Material, representative: THREE.MeshStandardMaterial): boolean {

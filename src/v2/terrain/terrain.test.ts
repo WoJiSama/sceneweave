@@ -139,6 +139,32 @@ describe('millimetre heightfields', () => {
 })
 
 describe('hybrid WorldKit terrain provider', () => {
+  it('preserves overlap order, edge blending and off-map queries after indexing sparse rooms and paint', () => {
+    const doc = world({ x: -3400, y: 2300, width: 20000, height: 15000 })
+    doc.rooms.push(room('a', rect(-3500, 3300, -1900, 4700), 700), room('b', rect(-2000, 4300, -1200, 6300), 1600),
+      room('c', rect(-1100, 3500, -400, 4100), -600))
+    doc.terrainAreas.push(area('ledge', 'ground', rect(-3900, 2200, 1400, 4600), 210),
+      area('top', 'ground', rect(-3500, 3200, 100, 4800), 870), area('pool', 'water', rect(-1400, 3600, -300, 4800), -490))
+    const view = filterWorldForAudience(doc, 'gm')
+    const direct = createTerrainProvider(view, { foundationBlendM: 0.85 })
+    const far = Array.from({ length: 15 }, (_, i) => {
+      const x = 3500 + i % 5 * 2650, y = 2500 + Math.floor(i / 5) * 4600
+      return rect(x, y, x + 900, y + 1100)
+    })
+    const indexed = createTerrainProvider({ ...view,
+      rooms: [...view.rooms, ...far.map((ring, i) => room('extra-' + i, ring, 2000))],
+      terrainAreas: [...view.terrainAreas, ...far.map((ring, i) => area('hill-' + i, 'ground', ring, -500))],
+    }, { foundationBlendM: 0.85 })
+    for (const x of [-5, -3.6, -3.5, -2.4, -2, -1.93, -1.85, -1.2, -1.15, -0.4, 0, 1.8]) {
+      for (const z of [1.8, 2.2, 2.45, 3.3, 3.7, 4.32, 4.6, 4.7, 5.1, 6.55]) {
+        expect(indexed.getHeightAt(x, z)).toBe(direct.getHeightAt(x, z))
+        expect(indexed.getNormalAt(x, z)).toEqual(direct.getNormalAt(x, z))
+        expect(indexed.getSurfaceType(x, z)).toBe(direct.getSurfaceType(x, z))
+        expect(indexed.isInsidePlayable(x, z)).toBe(direct.isInsidePlayable(x, z))
+      }
+    }
+  })
+
   it('retains the floor datum under a material-only ground polygon and translates every centred query by the floor centre', () => {
     const doc = world({ x: -4000, y: 6000, width: 8000, height: 6000 }, 2000)
     doc.floors[0].heightfield = grid(2, 2, [0, 1000, 2000, 3000], p(-2000, 8000))

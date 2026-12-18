@@ -313,6 +313,25 @@ function propBounds(p: PropV2, marginMm: number) {
   return pointBounds(p.positionMm, Math.hypot(p.sizeMm.width, p.sizeMm.depth) * (p.scale ?? 1) / 2 + marginMm)
 }
 
+/** A grounded prop can touch the water even when its centre (where ground
+ * height is sampled) is outside the shore. Bridges require a separate refit. */
+export function reliefTouchesWater(view: WorldViewV2, change: BoundsMm): boolean {
+  const waters = view.terrainAreas.filter(a => a.kind === 'water')
+  if (!waters.length) return false
+  if (view.paths.some(p => p.kind === 'bridge')) return true
+  const bounds = waters.map(a => strokeBounds(a.polygonMm))
+  // Bank classification probes 500 mm offshore. The larger allowance also
+  // covers clusters of stones. Only a moved obstacle needs the full wake.
+  const shore = padBounds(change, 3200)
+  if (bounds.some(water => overlaps(water, shore))) return true
+  return view.props.some(p => {
+    const { x, y } = p.positionMm
+    if (p.roomId || x < change.x || y < change.y || x > change.x + change.width || y > change.y + change.height) return false
+    const footprint = propBounds(p, fluidContactMarginMm)
+    return !!p.token || bounds.some(water => overlaps(water, footprint))
+  })
+}
+
 /** Only for prop edits on otherwise unchanged terrain. Return undefined if
  * the edit can reach bridge geometry, water, a tree atlas or the horizon. */
 export function propContactChanges(before: WorldViewV2, after: WorldViewV2): BoundsMm[] | undefined {

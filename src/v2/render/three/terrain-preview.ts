@@ -149,7 +149,7 @@ function createAnalysisLayer() {
     uniforms.grid.value.set(hf.originMm.x / 1000, hf.originMm.y / 1000,
       1000 / ((hf.cols - 1) * hf.cellSizeMm), 1000 / ((hf.rows - 1) * hf.cellSizeMm))
   }
-  return { root, layers, update, clear, dispose() { clear(); material.dispose() } }
+  return { root, layers, material, update, clear, dispose() { clear(); material.dispose() } }
 }
 
 function brushLine(name: string, color: string, opacity: number, closed = true) {
@@ -164,7 +164,16 @@ function brushLine(name: string, color: string, opacity: number, closed = true) 
   return { line, vertices, dispose() { geometry.dispose(); material.dispose() } }
 }
 
-export function terrainDeltaMaterial() {
+// Shader keys include the presence of normals and the colour item size.
+// Match the actual unlit overlay buffers, not the lit ground beneath them.
+export function terrainPreviewSamples(ground: THREE.BufferGeometry) {
+  const geometry = new THREE.PlaneGeometry().deleteAttribute('normal').deleteAttribute('uv')
+  geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(16), 4))
+  return [new THREE.Mesh(geometry, terrainDeltaMaterial()), new THREE.Mesh(ground, createAnalysisLayer().material),
+    brushLine('brush-sample', '#ffffff', 1).line]
+}
+
+function terrainDeltaMaterial() {
   // The grid is a single surface without overlapping front and back layers.
   return new THREE.MeshBasicMaterial({ transparent: true, vertexColors: true, side: THREE.DoubleSide, forceSinglePass: true,
     depthTest: false, depthWrite: false, toneMapped: false, fog: false })
