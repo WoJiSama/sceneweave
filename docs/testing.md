@@ -19,7 +19,7 @@
 | 大场景性能 | `npm run bench:perf` 或 `npm run bench:perf -- --sustained` | 先完成生产构建，再比较 500 与 2,000 件物件在各视图和画质下的帧率、绘制调用与内存。长测额外采集 2,000 件流畅模式下连续转动的 1,440 帧。 [基准脚本](../tools/perf-benchmark.mjs) |
 | 2D 局部编辑 | `node tools/viewport-benchmark.mjs` | 本机 Chromium 开发版分别在 2,000 与 50,000 件场景采样三轮。比较首次绘制、平移缩放的 CPU 提交耗时、点击命中与 10 × 8 米出图解码请求数。报告保存在 `work/viewport-benchmark-report.json`，显示帧率另用整图基准测量。 |
 
-CI 对生产构建执行 Chromium 全量回归，用 Firefox 和 WebKit 冒烟验证首页、2D 绘房与存档。`main` 通过验证后将 `dist/` 发布到 GitHub Pages。 [CI 工作流](../.github/workflows/deploy.yml)
+CI 对生产构建执行 Chromium 全量回归。Chromium 在 CI 使用软件 WebGL 时以 0.5 像素比绘制，仍按原 CSS 视口尺寸检查布局和交互。Firefox 和 WebKit 冒烟验证首页、2D 绘房与存档。`main` 通过验证后将 `dist/` 发布到 GitHub Pages。 [CI 工作流](../.github/workflows/deploy.yml)
 
 **编辑延迟复测**时关闭其他图形负载。脚本覆盖空白室内外、溪岸、旅舍、其他主题、500 和 2,000 件物件、万棵林地、九片相交水域、批量填充、扩图、叠层以及动画和材质扩展。可用 `SCENEWEAVE_SCENES=river,bank` 选场景，`SCENEWEAVE_ROUNDS=1` 选轮数，`SCENEWEAVE_BROWSER_CHANNEL=chrome` 选本机 Chrome。Windows 默认用 Playwright Chromium 的 Vulkan 后端。
 

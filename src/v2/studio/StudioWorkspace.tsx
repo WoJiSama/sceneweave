@@ -1493,7 +1493,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       let texture: EmbeddedAssetV2 | undefined
       if (kind === 'model') {
         prop.modelAssetId = asset.id
-        if (show3D) {
+        if (show3D || asToken) {
           try { texture = await bakeImportedModel(prop, { ...currentView, assets: { ...currentView.assets, [asset.id]: asset } }) }
           catch (error) { bakeError = detail(error) }
         }
@@ -4094,6 +4094,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         })()
         : modal === 'blueprint' ? <StudioBlueprintModal open doc={doc} onClose={() => setModal(null)} onApplyBlueprint={applyBlueprint} />
         : <StudioExportModal open doc={doc} extensionHost={extensionHost} activeFloorId={activeFloor.id} defaultAudience={audience}
+        capture3DReady={show3D && !!activeThreePack && !threeError}
         onExportFloor={isGM && atlas?.onExportScope ? () => {
           setModal(null)
           atlas.onExportScope!({ kind: 'floor', mapId: doc.id, floorId: activeFloor.id })

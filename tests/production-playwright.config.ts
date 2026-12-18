@@ -1,10 +1,15 @@
 import { defineConfig } from '@playwright/test'
 import { fileURLToPath } from 'node:url'
-import development, { defaultWorkers } from '../playwright.config'
+import development, { defaultWorkers, hardwareGpu } from '../playwright.config'
 
 const externalUrl = process.env.SCENEWEAVE_TEST_BASE_URL
 const baseURL = externalUrl ?? 'http://127.0.0.1:4173/sceneweave/'
 const crossBrowser = process.env.SCENEWEAVE_CROSS_BROWSER === '1'
+// Keep the CSS viewport and real WebGL passes while reducing pixel work on CI's software GPU.
+const projects = development.projects?.map(project =>
+  project.name === 'chromium' && process.env.CI && !hardwareGpu
+    ? { ...project, use: { ...project.use, deviceScaleFactor: 0.5 } }
+    : project)
 
 export default defineConfig({
   ...development,
@@ -14,11 +19,11 @@ export default defineConfig({
   use: { ...development.use, baseURL },
   projects: crossBrowser
     ? [
-        ...(development.projects ?? []),
+        ...(projects ?? []),
         { name: 'firefox', use: { browserName: 'firefox' } },
         { name: 'webkit', use: { browserName: 'webkit' } },
       ]
-    : development.projects,
+    : projects,
   webServer: externalUrl
     ? undefined
     : {

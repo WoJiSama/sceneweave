@@ -127,7 +127,8 @@ export function ExportExtensionStatus({ readiness, retry }: ReturnType<typeof us
   </div>
 }
 
-function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
+function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capture3DReady,
+  onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
   const [audience, setAudience] = useState<Audience>('player')
   const [playerName] = useState(newPlayerExportName)
   const [longEdgePx, setLongEdgePx] = useState(2048)
@@ -165,6 +166,7 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onCl
   const isBusy = pending !== null
   const exportDisabled = isBusy || !view
   const canCaptureAudience = audience === defaultAudience
+  const canCapture = canCaptureAudience && capture3DReady
   const gmName = `sceneweave-${safeProjectName(doc.name)}-gm`
   const name = audience === 'player' ? playerName : gmName
   const privateLabel = audience === 'gm' ? '（含秘密）' : ''
@@ -232,7 +234,7 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onCl
   }
 
   function exportCapture() {
-    if (!view || !canCaptureAudience) return
+    if (!view || !canCapture) return
     download('截图', `${name}-3d.png`, async () => {
       const dataUrl = await onCapture3DPng()
       if (dataUrl === null) return null
@@ -367,8 +369,9 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, onCl
         </article>
         <article className="sw-export-card">
           <h3><Camera size={18} aria-hidden="true" /> 3D 当前镜位 PNG</h3>
-          <p>{canCaptureAudience ? '从分屏或 3D 视图捕获当前镜位高清画面。' : '请在工作区切换到所选受众，再打开导出面板截图。'}</p>
-          <button type="button" className="sw-button" disabled={exportDisabled || !canCaptureAudience} onClick={exportCapture}>
+          <p>{!canCaptureAudience ? '请在工作区切换到所选受众，再打开导出面板截图。'
+            : capture3DReady ? '从分屏或 3D 视图捕获当前镜位高清画面。' : '分屏或 3D 视图就绪后可截图。'}</p>
+          <button type="button" className="sw-button" disabled={exportDisabled || !canCapture} onClick={exportCapture}>
             <Download size={16} aria-hidden="true" /> 导出 3D PNG{privateLabel}
           </button>
         </article>

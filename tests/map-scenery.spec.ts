@@ -285,8 +285,8 @@ test('riverside district creates a complete map, persists edits and opens in the
   await page.locator('.sw-project-row').first().getByRole('button', { name: '继续编辑' }).click()
   expect(await blueprint(page)).toEqual(updated)
   await button(page, '3D 沙盘').click()
-  await expect(button(page, '带顶')).toHaveAttribute('aria-pressed', 'true')
   await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0), { timeout: 60000 }).toBeGreaterThan(0)
+  await expect(button(page, '带顶')).toHaveAttribute('aria-pressed', 'true')
   await button(page, '剖切').click()
   await expect(button(page, '剖切')).toHaveAttribute('aria-pressed', 'true')
   await button(page, '带顶').click()
@@ -359,7 +359,7 @@ test('a 10,000-tree project opens with a simplified overview and restores full t
   await expect.poll(async () => {
     const sample = await metrics()
     return (sample?.frame ?? 0) > 3 && sample?.propCount === 10000
-  }, { timeout: 30000 }).toBe(true)
+  }, { timeout: 90_000 }).toBe(true)
   const far = (await metrics())!
   expect(far.propCount).toBe(10000)
   expect(far.drawCalls).toBeGreaterThan(0)

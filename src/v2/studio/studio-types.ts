@@ -51,6 +51,7 @@ export interface StudioExportModalProps {
   extensionHost: StudioExtensionHost
   activeFloorId: string
   defaultAudience: Audience
+  capture3DReady: boolean
   onClose: () => void
   onCapture3DPng: () => Promise<string | null>
   onExportGlb: (view: WorldViewV2) => Promise<Uint8Array | null>
