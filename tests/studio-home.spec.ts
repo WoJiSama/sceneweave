@@ -210,6 +210,60 @@ test('cancels quick hover and focus prefetch, then warms only editor modules on 
   expect(requests.filter(path => heavyAssets.test(path) || editorStyles.test(path))).toEqual([])
 })
 
+test('reports actual showcase bytes on a scrolled home and in the template dialog', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 670 })
+  await page.goto('./')
+  // Hold the second half of a real ZIP so the assertions don't depend on network speed.
+  await page.evaluate(() => {
+    const fetchFile = window.fetch
+    window.fetch = async (...args) => {
+      const response = await fetchFile(...args)
+      if (!/\/(terraced|ruins)\.sceneweave2\.zip$/.test(response.url)) return response
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      const split = Math.ceil(bytes.length / 2)
+      const headers = new Headers()
+      if (response.url.endsWith('/terraced.sceneweave2.zip')) headers.set('Content-Length', String(bytes.length))
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes.subarray(0, split))
+          window.addEventListener('finish-showcase', () => {
+            controller.enqueue(bytes.subarray(split))
+            controller.close()
+          }, { once: true })
+        },
+      }), { headers })
+    }
+  })
+  const finish = () => page.evaluate(() => window.dispatchEvent(new Event('finish-showcase')))
+  const progress = page.getByRole('progressbar')
+  const group = page.getByRole('group', { name: '河畔街区', exact: true })
+  await group.getByRole('button', { name: '下载工程' }).click()
+  await expect(progress).toHaveAccessibleName('河畔街区下载进度')
+  await expect(progress).toHaveAttribute('aria-valuenow', '50')
+  await expect(progress).toBeInViewport({ ratio: 1 })
+  await expect(page.locator('.sw-download')).toContainText(/\d+\.\d+ KB\s*\/\s*\d+\.\d+ KB\s*50%/)
+  const [download] = await Promise.all([page.waitForEvent('download'), finish()])
+  expect(download.suggestedFilename()).toBe('河畔街区.sceneweave2.zip')
+  await expect(progress).toHaveCount(0)
+  // Reopening the downloaded example must not start a second (blocked) stream.
+  await group.getByRole('button', { name: '河畔街区', exact: true }).click()
+  await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue('河畔街区')
+  await page.getByRole('button', { name: '首页', exact: true }).click()
+
+  await page.getByRole('button', { name: '新建地图', exact: true }).click()
+  const modal = page.getByRole('dialog', { name: '新建地图' })
+  await modal.getByRole('button', { name: '使用模板' }).click()
+  await modal.getByRole('button', { name: '旧墓库', exact: true }).click()
+  await expect(progress).toHaveAccessibleName('旧墓库下载进度')
+  await expect(modal.locator('.sw-download')).toContainText(/已下载 \d+\.\d+ KB/)
+  await expect(progress).toBeInViewport({ ratio: 1 })
+  await expect(progress).not.toHaveAttribute('aria-valuenow')
+  await expect(modal.locator('.sw-download')).not.toContainText('%')
+  await finish()
+  await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue('旧墓库')
+  await expect(progress).toHaveCount(0)
+})
+
 test('retries a failed showcase download and preserves query and hash shortcuts', async ({ page }) => {
   let failDownload: (() => void) | undefined
   const firstDownload = new Promise<void>(resolve => { failDownload = resolve })
@@ -228,6 +282,7 @@ test('retries a failed showcase download and preserves query and hash shortcuts'
   }
   const alert = page.getByRole('alert')
   await expect(alert).toContainText('样板下载失败（503）')
+  await expect(page.getByRole('progressbar')).toHaveCount(0)
   await alert.getByRole('button', { name: '重试', exact: true }).click()
   await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue('旧墓库')
   expect(downloads).toBe(2)

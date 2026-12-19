@@ -14,6 +14,7 @@
 ## 许可约定
 
 - 原创代码、内置程序化生成 `.glb` 主角模型与文档均采用根目录 [MIT License](../LICENSE)。
-- 首页样板包与封面图（`public/assets/home-scenes/`）随仓库提供用于演示与回归；若后续引入第三方 `.glb`、图片或规则书内容，须分别核对各自许可证与署名要求，不将仓库 MIT 延伸到外部素材。
+- 首页样板包与封面图（`public/assets/home-scenes/`）随仓库提供用于演示与回归。若后续引入第三方 `.glb`、图片或规则书内容，须分别核对各自许可证与署名要求，不将仓库 MIT 延伸到外部素材。
+  - [原始工程](../public/assets/home-scenes/projects/)保留 PNG 素材。酒馆、溪岸和旧墓库的首页预览及下载使用[轻量工程](../public/assets/home-scenes/web/projects/)，以原分辨率 WebP 压缩纹理，保留透明度和所有素材。更新原始工程后，用安装了 WebP 支持的 Pillow 运行 `python -B tools/build-showcase-web.py` 重新生成这三份工程。
 - 方块人的行旅者示例皮肤为 Sceneweave 原创像素图，包含经典臂与纤细臂两张 64×64 RGBA PNG，和程序化方块裂钳穴兽一起采用仓库 MIT 许可。玩家导入的皮肤依其来源许可使用。[经典臂皮肤](../public/assets/miniatures/wayfarer-skin-classic.png) · [纤细臂皮肤](../public/assets/miniatures/wayfarer-skin-slim.png)
 - 美术与视觉效果的最终签收由用户基于实际渲染截图完成，自动化测试通过不代替美术签收。

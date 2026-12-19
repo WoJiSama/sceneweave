@@ -7,9 +7,10 @@ import { StudioHome, type HomeGallery, type HomeTab } from './StudioHome.js'
 import { StudioNewTokenModal } from './StudioTokenHome.js'
 import type { HomeActionError } from './studio-home-ui.js'
 import { cacheStudioImport, lazyStudioView } from './studio-loading.js'
+import { downloadBlob } from './download-blob.js'
 import type { DirectoryEdit } from './StudioMapDirectory.js'
 import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioAtlasProps, StudioBlueprintModalProps, StudioNewMapEntry } from './studio-types.js'
-import { showcases, showcaseUrl } from './studio-showcases.js'
+import { readShowcaseBytes, showcases, showcaseUrl, type ShowcaseProgress } from './studio-showcases.js'
 import type { UnderlayMapDraft } from './underlay-import.js'
 import type { UvttMap } from './uvtt-import.js'
 import './studio-home.css'
@@ -148,16 +149,28 @@ function copyProject(doc: WorldDocumentV2): WorldDocumentV2 {
   return { ...doc, id }
 }
 
-export async function loadShowcase(key: StarterShowcaseKey): Promise<WorldDocumentV2> {
+type ShowcaseCache = Map<StarterShowcaseKey, Uint8Array<ArrayBuffer>>
+
+export async function loadShowcase(key: StarterShowcaseKey, report?: (progress: ShowcaseProgress) => void,
+  cache?: ShowcaseCache): Promise<WorldDocumentV2> {
   const name = showcases.find(scene => scene.key === key)!.title
   if (key === 'cyberpunk-hub') {
     const { createCyberpunkHubStarter } = await loadCore()
     return { ...createCyberpunkHubStarter(), name }
   }
-  const response = await fetch(showcaseUrl(key))
+  const cached = cache?.get(key)
+  if (cached) return (await loadStorage()).importProjectArchiveV2(cached)
+  report?.({ name, received: 0 })
+  const [response, { ARCHIVE_LIMITS }, { importProjectArchiveV2 }] = await Promise.all([
+    fetch(showcaseUrl(key)), loadCore(), loadStorage(),
+  ])
   if (!response.ok) throw new Error(`样板下载失败（${response.status}）`)
-  const [bytes, { importProjectArchiveV2 }] = await Promise.all([response.arrayBuffer(), loadStorage()])
-  const doc = importProjectArchiveV2(new Uint8Array(bytes))
+  const bytes = await readShowcaseBytes(response, ARCHIVE_LIMITS.compressedBytes, name, report)
+  // Let the progress UI commit before synchronous archive validation and decoding.
+  if (report) await new Promise(resolve => setTimeout(resolve, 0))
+  const doc = importProjectArchiveV2(bytes)
+  // Retain only validated, ready-to-download ZIPs. Each preview gets a fresh document.
+  if (doc.name === name && bytes.length <= 1024 * 1024) cache?.set(key, bytes)
   return { ...doc, name }
 }
 
@@ -215,6 +228,8 @@ export function StudioApp() {
   const [miniatureRevision, setMiniatureRevision] = useState(0)
   const [containerId, setContainerId] = useState<string | null>(null)
   const [busyLabel, setBusyLabel] = useState<string | null>(null)
+  const [download, setDownload] = useState<ShowcaseProgress | null>(null)
+  const showcaseCache = useRef<ShowcaseCache>(new Map())
   const [homeError, setHomeError] = useState<HomeActionError | null>(null)
   const [atlasError, setAtlasError] = useState<string | null>(null)
   const [writeStatus, setSaveStatus] = useState<StudioSaveStatus>({ kind: 'saving' })
@@ -405,6 +420,7 @@ export function StudioApp() {
       await action()
     } finally {
       setBusyLabel(null)
+      setDownload(null)
       inOperation.current = false
     }
   }, [])
@@ -438,15 +454,24 @@ export function StudioApp() {
     })
   }
 
+  const prepareShowcase = useCallback((key: StarterShowcaseKey, action: (doc: WorldDocumentV2) => Promise<void>) => {
+    const label = key === 'cyberpunk-hub' ? '正在生成示范场景…'
+      : showcaseCache.current.has(key) ? '正在读取示范场景…' : '正在下载示范场景…'
+    runHomeTask(label, async () => {
+      const doc = await loadShowcase(key, progress => {
+        setDownload(progress)
+        if (progress.complete) setBusyLabel('正在读取示范场景…')
+      }, showcaseCache.current)
+      await action(doc)
+    })
+  }, [runHomeTask])
+
   const openShowcase = useCallback((key: StarterShowcaseKey, startIn3D = false, containerId: string | null = null) => {
-    runHomeTask('正在加载地图引擎…', async () => {
-      await loadCore()
-      if (key !== 'cyberpunk-hub') setBusyLabel('正在下载示范场景…')
-      const doc = await loadShowcase(key)
+    prepareShowcase(key, async doc => {
       setBusyLabel('正在打开工作区…')
       await open(copyProject(doc), { containerId, startIn3D, preview: true })
     })
-  }, [open, runHomeTask])
+  }, [open, prepareShowcase])
 
   function createBlankMap(theme: BlankStarterKey, size?: BlankMapSize, containerId: string | null = null) {
     runHomeTask('正在加载地图引擎…', async () => {
@@ -860,16 +885,14 @@ export function StudioApp() {
       onDuplicateDraft: id => duplicateProject(id, '草稿'),
       onRenameDraft: (id, name) => editDirectory({ kind: 'rename-map', id, name }),
       onDeleteDraft: id => deleteProject(id, []),
-    }} busyLabel={busyLabel} error={homeError} modalOpen={homeModal !== null} prefetchMaps={prefetchMaps} prefetchTokens={prefetchTokens}
+    }} busyLabel={busyLabel} download={download} error={homeError} modalOpen={homeModal !== null} prefetchMaps={prefetchMaps} prefetchTokens={prefetchTokens}
       onReadLegacyDirectory={legacyDirectory ? () => runHomeTask('正在读取旧版工程…', refreshDirectory) : undefined}
       onOpenNewMap={openNewMap} onOpenInnPractice={openInnPractice} recentMap={recentMap}
       onOpenShowcase={openShowcase}
-      onDownloadShowcase={key => runHomeTask('正在下载示范场景…', async () => {
-        const [doc, { exportProjectArchiveV2 }, { downloadBlob }] = await Promise.all([
-          loadShowcase(key), loadStorage(), import('./StudioModals.js'),
-        ])
-        const bytes = exportProjectArchiveV2(doc)
-        downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }), `${doc.name}.sceneweave2.zip`)
+      onDownloadShowcase={key => prepareShowcase(key, async doc => {
+        setBusyLabel('正在打包工程…')
+        const bytes = showcaseCache.current.get(key) ?? new Uint8Array((await loadStorage()).exportProjectArchiveV2(doc))
+        downloadBlob(new Blob([bytes], { type: 'application/zip' }), `${doc.name}.sceneweave2.zip`)
       })}
       onImportMapFile={importFile}
       onOpenGenerator={() => openHomeModal({ kind: 'generator' }, '正在打开生成器…', loadGeneratorModal)}
@@ -877,7 +900,7 @@ export function StudioApp() {
     {homeModal?.kind === 'new-token' && <StudioNewTokenModal busyLabel={busyLabel} error={homeError}
       onClose={closeHomeModal} onSelect={selectTokenPreset} />}
     {homeModal?.kind === 'new-map' && <Suspense fallback={<p className="sw-busy" role="status">正在打开新建地图…</p>}>
-      <StudioNewMapModal entry={homeModal.entry} busyLabel={busyLabel} error={homeError} onClose={closeHomeModal}
+      <StudioNewMapModal entry={homeModal.entry} busyLabel={busyLabel} download={download} error={homeError} onClose={closeHomeModal}
         onCreateBlank={(theme, size) => createBlankMap(theme, size, homeModal.containerId)}
         onCreateFromUnderlay={draft => createMapFromUnderlay(draft, homeModal.containerId)}
         onStartInn={(size, draft) => {

@@ -4,7 +4,7 @@ import type { ChangeEvent, FormEvent } from 'react'
 import { createBlankWorld, getTacticalGrid, mapLengthToMm, measureGridBounds, type TacticalGridV2 } from '@sceneweave/core'
 import { formatLength, formatSize, GridSizeField, UnitField, unitLabels } from './MapUnits.js'
 import { StudioShowcases } from './StudioHome.js'
-import type { ShowcaseGroup } from './studio-showcases.js'
+import type { ShowcaseGroup, ShowcaseProgress } from './studio-showcases.js'
 import { StudioHomeStatus, type HomeActionError } from './studio-home-ui.js'
 import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioNewMapEntry } from './studio-types.js'
 import type { UnderlayGridSuggestion } from './underlay-grid.js'
@@ -37,6 +37,7 @@ async function innReference() {
 interface StudioNewMapModalProps {
   entry?: StudioNewMapEntry
   busyLabel: string | null
+  download: ShowcaseProgress | null
   error: HomeActionError | null
   onClose: () => void
   onCreateBlank: (theme: BlankStarterKey, size: BlankMapSize) => void
@@ -259,7 +260,7 @@ function UnderlayMapForm({ image, fileName, disabled, onReplace, onCreate }: {
 }
 
 export default function StudioNewMapModal({
-  entry, busyLabel, error, onClose, onCreateBlank, onCreateFromUnderlay, onOpenShowcase, onStartInn,
+  entry, busyLabel, download, error, onClose, onCreateBlank, onCreateFromUnderlay, onOpenShowcase, onStartInn,
 }: StudioNewMapModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -425,7 +426,7 @@ export default function StudioNewMapModal({
           {mode === 'template' && <StudioShowcases disabled={isBusy} onOpenShowcase={onOpenShowcase}
             category={category} onChangeCategory={setCategory} />}
           {visibleImageError && <p className="sw-error-banner" role="alert">{visibleImageError}</p>}
-          <StudioHomeStatus error={error} busyLabel={status} />
+          <StudioHomeStatus error={error} busyLabel={status} download={download} />
         </div>
       </div>
     </dialog>

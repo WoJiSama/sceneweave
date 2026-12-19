@@ -7,7 +7,7 @@ import { StudioTokenHome, type StudioTokenHomeProps } from './StudioTokenHome.js
 import { StudioHomeStatus, StudioStarterCards, type HomeActionError } from './studio-home-ui.js'
 import { useHomeIntent, type HomeIntentHandlers } from './studio-loading.js'
 import { innPlan, type StarterShowcaseKey } from './studio-types.js'
-import { showcaseGroups, showcases, type ShowcaseGroup } from './studio-showcases.js'
+import { showcaseGroups, showcases, type ShowcaseGroup, type ShowcaseProgress } from './studio-showcases.js'
 
 const tabs = ['maps', 'tokens'] as const
 export type HomeTab = typeof tabs[number]
@@ -27,6 +27,7 @@ interface StudioHomeProps {
   directory: Omit<StudioMapDirectoryProps, 'busy' | 'onCreateMap' | 'onImportMap' | 'intent'>
   tokens: Omit<StudioTokenHomeProps, 'drafts' | 'busy' | 'intent'>
   busyLabel: string | null
+  download: ShowcaseProgress | null
   error: HomeActionError | null
   modalOpen: boolean
   onReadLegacyDirectory?: () => void
@@ -156,7 +157,7 @@ export function StudioHome(props: StudioHomeProps) {
       </header>
       <div className="sw-home-content">
         {props.temporaryStorage && <p className="sw-error-banner" role="alert">浏览器未启用本地存储，刷新或关闭页面会丢失临时工程。请先备份。</p>}
-        {!props.modalOpen && <StudioHomeStatus error={props.error} busyLabel={props.busyLabel} />}
+        {!props.modalOpen && <StudioHomeStatus error={props.error} busyLabel={props.busyLabel} download={props.download} />}
         {props.onReadLegacyDirectory && <div className="sw-home-notice">
           <span>发现旧版工程，可以读取并更新本地目录。</span>
           <button type="button" className="sw-button" disabled={isBusy} onClick={props.onReadLegacyDirectory}>读取旧版工程</button>

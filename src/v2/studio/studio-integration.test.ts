@@ -28,6 +28,7 @@ import { exportProjectArchiveV2, importProjectArchiveV2 } from '../storage/proje
 import { createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportAssetLibraryZip, importAssetLibraryZip } from '../storage/asset-library.js'
 import { createTemplateLibraryStorage, exportTemplateLibraryZip, extractGroupTemplate, importTemplateLibraryZip, stampTemplateOntoStore } from '../storage/template-library.js'
 import { loadShowcase } from './StudioApp.js'
+import { readShowcaseBytes, type ShowcaseProgress } from './studio-showcases.js'
 import { getStackedFloorViews } from './StudioWorkspace.js'
 import { isKnownStudioPackId, loadThemePacks, STUDIO_PACK_LABELS, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
 import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
@@ -444,14 +445,53 @@ describe('Studio native projects and reusable assets', () => {
     expect(target.getSnapshot()).toBe(before)
   })
 
+  it('does not use the compressed HTTP size as the total for a decoded response', async () => {
+    const bytes = Uint8Array.of(10, 20, 30, 40)
+    const response = new Response(bytes, { headers: { 'Content-Encoding': 'gzip', 'Content-Length': '2' } })
+    const updates: ShowcaseProgress[] = []
+    expect(await readShowcaseBytes(response, 4, '示范', progress => updates.push(progress))).toEqual(bytes)
+    expect(updates[0].total).toBeUndefined()
+    expect(updates.at(-1)).toEqual({ name: '示范', received: 4, total: 4, complete: true })
+  })
+
+  it('rejects incomplete or oversized downloads before importing or caching them', async () => {
+    const bytes = Uint8Array.of(10, 20, 30)
+    const partial = new Response(bytes, { headers: { 'Content-Length': '4' } })
+    await expect(readShowcaseBytes(partial, 4, '示范')).rejects.toThrow('下载不完整')
+    await expect(readShowcaseBytes(new Response(bytes), 2, '示范')).rejects.toThrow('大小超出')
+    const cache = new Map()
+    const fetchArchive = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(bytes))
+    try {
+      await expect(loadShowcase('ruins', undefined, cache)).rejects.toThrow()
+      expect(cache.size).toBe(0)
+    } finally { fetchArchive.mockRestore() }
+  })
+
   it.each(['fantasy', 'wilderness', 'ruins'] as const)('opens the native %s showcase', async key => {
+    const path = `projects/${key}.sceneweave2.zip`
+    const root = new URL('../../../public/assets/home-scenes/', import.meta.url)
+    const original = await readFile(new URL(path, root))
+    const compact = await readFile(new URL('web/' + path, root))
+    expect(compact.length).toBeLessThan(original.length / 5)
     const fetchArchive = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
-      expect(url).toBe(`${import.meta.env.BASE_URL}assets/home-scenes/projects/${key}.sceneweave2.zip`)
-      const file = new URL(`../../../public/assets/home-scenes/projects/${key}.sceneweave2.zip`, import.meta.url)
-      return new Response(new Uint8Array(await readFile(file)))
+      expect(url).toBe(`${import.meta.env.BASE_URL}assets/home-scenes/web/${path}`)
+      return new Response(new Uint8Array(compact))
     })
     try {
-      const doc = await loadShowcase(key)
+      const cache = new Map()
+      const doc = await loadShowcase(key, undefined, cache)
+      const source = importProjectArchiveV2(original)
+      expect({ ...doc, assets: {} }).toEqual({ ...source, assets: {} })
+      expect(Object.keys(doc.assets)).toEqual(Object.keys(source.assets))
+      for (const [id, asset] of Object.entries(doc.assets)) {
+        const { pixelWidth, pixelHeight } = source.assets[id]
+        expect(asset).toMatchObject({ id, pixelWidth, pixelHeight })
+        expect(asset.dataUrl).toBeTruthy()
+      }
+      expect(importProjectArchiveV2(exportProjectArchiveV2(doc))).toEqual(doc)
+      const reopened = await loadShowcase(key, undefined, cache)
+      expect(reopened).toEqual(doc)
+      expect(reopened.rooms).not.toBe(doc.rooms)
       expect(fetchArchive).toHaveBeenCalledTimes(1)
       expect(doc.schemaVersion).toBe(2)
       expect(doc.props.length).toBeGreaterThan(0)

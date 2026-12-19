@@ -1,19 +1,50 @@
 import { ArrowUpRight, Box, Download, LoaderCircle } from 'lucide-react'
 import { useId } from 'react'
 import type { HomeIntentHandlers } from './studio-loading.js'
+import type { ShowcaseProgress } from './studio-showcases.js'
 
 export interface HomeActionError {
   message: string
   retry: () => void
 }
 
-export function StudioHomeStatus({ error, busyLabel }: { error: HomeActionError | null; busyLabel?: string | null }) {
+function fileSize(bytes: number) {
+  if (bytes < 1000) return `${bytes} B`
+  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(1)} KB`
+  return `${(bytes / 1_000_000).toFixed(2)} MB`
+}
+
+function ShowcaseDownload({ label, progress }: { label: string; progress: ShowcaseProgress }) {
+  const { name, received, total } = progress
+  const percent = total ? Math.floor(received * 100 / total) : undefined
+  const size = total ? `${fileSize(received)} / ${fileSize(total)}` : `已下载 ${fileSize(received)}`
+  return <div className="sw-busy sw-download">
+    <div className="sw-download-label">
+      <Download size={16} aria-hidden="true" />
+      <span role="status">{label}</span>
+      <span>{name}</span>
+    </div>
+    <div className="sw-download-size">
+      {size}
+      {percent !== undefined && <strong>{percent}%</strong>}
+    </div>
+    <div className="sw-download-track" role="progressbar" aria-label={`${name}下载进度`}
+      aria-valuenow={percent} aria-valuetext={percent === undefined ? size : `${percent}%，${size}`}>
+      <div style={{ width: percent === undefined ? undefined : `${percent}%` }} />
+    </div>
+  </div>
+}
+
+export function StudioHomeStatus({ error, busyLabel, download }: {
+  error: HomeActionError | null; busyLabel?: string | null; download?: ShowcaseProgress | null
+}) {
   return <>
     {error && <div className="sw-error-banner" role="alert">
       <span>{error.message}</span>
       <button type="button" className="sw-button" onClick={error.retry} disabled={Boolean(busyLabel)}>重试</button>
     </div>}
-    {busyLabel && <p className="sw-busy" role="status"><LoaderCircle size={16} aria-hidden="true" /> {busyLabel}</p>}
+    {busyLabel && (download ? <ShowcaseDownload label={busyLabel} progress={download} />
+      : <p className="sw-busy" role="status"><LoaderCircle size={16} aria-hidden="true" /> {busyLabel}</p>)}
   </>
 }
 

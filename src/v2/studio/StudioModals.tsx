@@ -10,6 +10,9 @@ import type { StudioBlueprintModalProps, StudioExportModalProps } from './studio
 import { ExportCrop } from './ExportCrop.js'
 import { formatSize, gridLabel } from './MapUnits.js'
 import type { StudioExtensionHost } from './extension-host.js'
+import { downloadBlob } from './download-blob.js'
+
+export { downloadBlob }
 
 const PNG_DATA_PREFIX = 'data:image/png;base64,'
 const ECHOIS_BUDGET = 1950
@@ -71,20 +74,6 @@ export function safeProjectName(name: string): string {
 export function newPlayerExportName(): string {
   const code = Array.from(crypto.getRandomValues(new Uint8Array(6)), byte => byte.toString(16).padStart(2, '0')).join('')
   return `sceneweave-player-${code}`
-}
-
-export function downloadBlob(blob: Blob, filename: string): void {
-  const link = document.createElement('a')
-  const url = URL.createObjectURL(blob)
-  link.href = url
-  link.download = filename
-  document.body.append(link)
-  try {
-    link.click()
-  } finally {
-    link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }
 }
 
 function bytesToBlob(bytes: Uint8Array, type: string): Blob {

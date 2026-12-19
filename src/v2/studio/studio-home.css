@@ -335,6 +335,25 @@ input[type="radio"], input[type="checkbox"] { margin: 0; accent-color: var(--sw-
 .sw-error-banner { flex-wrap: wrap; color: var(--sw-danger); border-color: #915a4d; background: #37241f; }
 .sw-error-banner > span { min-width: 0; }
 .sw-busy svg { flex: none; animation: sw-spin 1.4s linear infinite; color: var(--sw-gold); }
+.sw-download, .sw-home-content > .sw-error-banner:has(button), .sw-new-map .sw-error-banner:has(button) {
+  position: sticky;
+  top: 8px;
+  z-index: 3;
+  box-shadow: 0 4px 14px #0003;
+}
+.sw-new-map :is(.sw-download, .sw-error-banner:has(button)) { top: auto; bottom: 0; }
+.sw-download { flex-wrap: wrap; background: var(--sw-panel); }
+.sw-download svg { animation: none; }
+.sw-download-label, .sw-download-size { display: flex; align-items: center; gap: 8px; }
+.sw-download-label { min-width: 0; }
+.sw-download-label [role="status"] { flex: none; }
+.sw-download-label span:last-child { color: var(--sw-muted); text-wrap: balance; }
+.sw-download-size { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sw-download-size strong { min-width: 4ch; text-align: right; color: var(--sw-gold); }
+.sw-download-track { flex: 0 0 100%; height: 5px; overflow: hidden; border-radius: 5px; background: var(--sw-line); }
+.sw-download-track > div { height: 100%; border-radius: inherit; background: var(--sw-gold); }
+.sw-download-track:not([aria-valuenow]) > div { width: 33.333%; animation: sw-transfer 1.6s ease-in-out infinite alternate; }
+@keyframes sw-transfer { to { transform: translateX(200%); } }
 body > #root > .sw-busy { position: fixed; inset: auto 14px 14px auto; box-shadow: var(--sw-shadow); background: var(--sw-panel); }
 @keyframes sw-spin { to { transform: rotate(1turn); } }
 
@@ -519,6 +538,7 @@ body > #root > .sw-busy { position: fixed; inset: auto 14px 14px auto; box-shado
   .sw-showcase-body { padding: 8px; }
 }
 @media (max-width: 345px) {
+  .sw-download-label { gap: 4px; font-size: .75rem; }
   .sw-home-grid { grid-template-columns: minmax(0, 1fr); }
   .sw-home { --sw-home-gutter: 10px; }
   .sw-create-map { padding-inline: 11px; }
@@ -529,5 +549,6 @@ body > #root > .sw-busy { position: fixed; inset: auto 14px 14px auto; box-shado
 }
 @media (prefers-reduced-motion: reduce) {
   .sw-busy svg { animation: none; }
+  .sw-download-track:not([aria-valuenow]) > div { width: 100%; animation: none; opacity: .35; }
   .sw-button, .sw-icon-button, .sw-showcase-card { transition: none; }
 }
