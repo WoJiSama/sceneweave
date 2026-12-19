@@ -249,10 +249,11 @@ function DistrictEditor({ area, doc, view, store, links, roadId, onClose, onAppl
     <div className="sw-modal-actions">
       {district && <button type="button" className="sw-button" onClick={() => {
         if (store.freezeDistrict(area.id)) onClose()
+        else setFailure(store.getLastError() ?? '冻结地区失败，请检查图层锁定状态。')
       }}>冻结地区</button>}
       <button type="button" className="sw-button" onClick={onClose}>取消</button>
       <button type="button" className="sw-button sw-button-primary" disabled={!pending?.changed} onClick={() => {
-        if (!pending || !store.updateDistrict(pending.edit, doc)) setFailure('地图已变化或无法放置，请重新预览。')
+        if (!pending || !store.updateDistrict(pending.edit, doc)) setFailure(store.getLastError() ?? '地图已变化或无法放置，请重新预览。')
         else onApply(area, kind === 'village')
       }}>{district ? '应用地区调整' : '创建地区'}</button>
     </div>

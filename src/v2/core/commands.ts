@@ -1,3 +1,4 @@
+import { ZodError } from 'zod'
 import {
   planAssemblyDuplicate, planAssemblyImport, planAssemblyMove, planAssemblyRemove, planAssemblyUpdate,
   type AssemblyImportV2, type AssemblyPlacementV2, type AssemblyReferenceV2, type AssemblyUpdateOptions,
@@ -28,8 +29,8 @@ import {
 } from './validate.js'
 import { withFloorHeightfield } from './world.js'
 import type {
-  AssemblyV2, BoundsMm, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, FloorUnderlayV2, FluidSettingsV2, FrontageV2, Id, LightV2, NoteV2, OpeningV2, PathV2, PointMm, PrivacyMaskV2, PropV2,
-  MapTokenAppearanceV2, RoomV2, RoofSpecV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TokenFootprintV2, UserLayerV2,
+  AssemblyV2, BoundsMm, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, FloorUnderlayV2, FluidSettingsV2, FrontageV2, Id, LightV2, NoteV2, OpeningAssetRefV2, OpeningStyleKind, OpeningV2, PathV2, PointMm, PrivacyMaskV2, PropV2,
+  MapTokenAppearanceV2, RoomV2, RoofSpecV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TokenFootprintV2, UserLayerV2,
   Visibility, WallStyleKind, WallV2, WorldDocumentV2,
 } from './world.js'
 
@@ -207,13 +208,100 @@ function pickPatch<T extends object, K extends keyof T>(patch: T, keys: readonly
   return picked
 }
 
+const CJK_RE = /[\u4e00-\u9fff]/
+
+function formatStoreError(error: unknown): string {
+  if (error instanceof ZodError) {
+    const issue = error.issues[0]
+    if (!issue) return '数据格式校验失败，请检查输入参数'
+    const msg = issue.message
+    if (CJK_RE.test(msg)) return msg
+    if (msg.includes('Opening must fit on its wall')) return '门窗超出墙体范围，请调整位置或宽度'
+    if (msg.includes('Wall must have distinct endpoints')) return '墙体起点和终点不能重合'
+    if (msg.includes('Expected an embedded')) return '引用的素材不存在或类型不匹配'
+    if (msg.includes('Expected unique')) return '存在重复的标识'
+    if (msg.includes('integer')) return '坐标或尺寸必须为整数'
+    if (msg.includes('too_small') || issue.code === 'too_small') return '数值过小，不符合要求'
+    if (msg.includes('too_big') || issue.code === 'too_big') return '数值过大，不符合要求'
+    const path = issue.path.length ? `（${issue.path.join('.')}）` : ''
+    return `参数校验失败${path}：${msg}`
+  }
+  if (error instanceof Error) {
+    const msg = error.message
+    if (CJK_RE.test(msg)) return msg
+    if (msg.includes('Shared wall already belongs to two rooms')) return '边界与已有两间房的共墙重合，请错开位置'
+    if (msg.includes('A shared-wall split would cut through an opening')) return '边界穿过现有门窗，请避开门窗位置'
+    if (msg.includes('An opening would not fit on its split wall')) return '拆分后的墙段放不下原有门窗，请调整边界'
+    if (msg.includes('Room requires a simple polygon with sufficient area')) return '房间需要简单多边形且面积足够大'
+    if (msg.includes('Unknown floor')) return '指定的楼层不存在'
+    if (msg.includes('Unsafe JSON key')) return '包含不安全的字段名'
+    return msg || '操作失败，请检查参数后重试'
+  }
+  return '操作失败，请检查参数后重试'
+}
+
+function deleteNullFields<T extends object>(obj: T, keys: readonly (keyof T)[]): T {
+  const next = { ...obj }
+  for (const key of keys) {
+    if (Object.hasOwn(next, key) && next[key] === null) delete next[key]
+  }
+  return next
+}
+
+function mergeAssets(
+  existing: Record<Id, EmbeddedAssetV2>,
+  incoming?: readonly EmbeddedAssetV2[],
+): { assets: Record<Id, EmbeddedAssetV2> } | { error: string } {
+  if (!incoming?.length) return { assets: existing }
+  const assets = { ...existing }
+  for (const asset of incoming) {
+    const clean: EmbeddedAssetV2 = {
+      id: asset.id,
+      mimeType: asset.mimeType,
+      ...(asset.dataUrl !== undefined && { dataUrl: asset.dataUrl }),
+      ...(asset.pixelWidth !== undefined && { pixelWidth: asset.pixelWidth }),
+      ...(asset.pixelHeight !== undefined && { pixelHeight: asset.pixelHeight }),
+    }
+    if (Object.hasOwn(assets, clean.id) && !sameJsonValue(assets[clean.id], clean)) {
+      return { error: `素材「${clean.id}」已存在且内容不一致` }
+    }
+    assets[clean.id] = clean
+  }
+  return { assets }
+}
+
 type PackPatch = { packId?: string | null }
-type PropPatch = Partial<Omit<PropV2, 'id' | 'floorId' | 'token' | 'packId'>> & PackPatch
-type RoomPatch = Partial<Pick<RoomV2, 'name' | 'purpose' | 'floorMaterial' | 'visibility' | 'elevationMm'>> & PackPatch
-type WallPatch = Partial<Pick<WallV2, 'thicknessMm' | 'heightMm' | 'style' | 'blocksSight' | 'blocksMovement'>> & PackPatch
-type OpeningPatch = Partial<Pick<OpeningV2, 'widthMm' | 'sillMm' | 'heightMm' | 'state' | 'locked' | 'secret' | 'revealed' | 'centerOffsetMm'>>
+type PropPatch = Partial<Omit<PropV2, 'id' | 'floorId' | 'token' | 'packId' | 'textureAssetId' | 'sideTextureAssetId' | 'modelAssetId'>>
+  & { textureAssetId?: Id | null; sideTextureAssetId?: Id | null; modelAssetId?: Id | null }
+  & PackPatch
+type RoomPatch = Partial<Pick<RoomV2, 'name' | 'purpose' | 'floorMaterial' | 'visibility' | 'elevationMm'>>
+  & { floorTextureAssetId?: Id | null; surfaceAssetRef?: SurfaceAssetRefV2 | null }
+  & PackPatch
+type WallPatch = Partial<Pick<WallV2, 'thicknessMm' | 'heightMm' | 'style' | 'blocksSight' | 'blocksMovement' | 'elevationMm' | 'startMm' | 'endMm'>>
+  & { surfaceAssetRef?: SurfaceAssetRefV2 | null }
+  & PackPatch
+type OpeningNullablePatch = {
+  name?: string | null
+  style?: OpeningStyleKind | null
+  packId?: string | null
+  assetRef?: OpeningAssetRefV2 | null
+  hingeSide?: 'left' | 'right' | null
+  swingDirection?: 'inward' | 'outward' | null
+  blocksSight?: boolean | null
+  blocksMovement?: boolean | null
+  gmNote?: string | null
+}
+type OpeningPatch = Partial<Pick<OpeningV2, 'kind' | 'widthMm' | 'sillMm' | 'heightMm' | 'state' | 'locked' | 'secret' | 'revealed' | 'centerOffsetMm'>>
+  & OpeningNullablePatch
 type OpeningInput = Pick<OpeningV2, 'kind' | 'centerOffsetMm'>
-  & Partial<Pick<OpeningV2, 'widthMm' | 'sillMm' | 'heightMm' | 'secret' | 'state' | 'locked'>>
+  & Partial<Pick<OpeningV2, 'widthMm' | 'sillMm' | 'heightMm' | 'secret' | 'state' | 'locked'
+    | 'name' | 'style' | 'packId' | 'assetRef' | 'hingeSide' | 'swingDirection' | 'blocksSight' | 'blocksMovement' | 'gmNote'>>
+type TerrainAreaPatch = Partial<Omit<TerrainAreaV2, 'id' | 'floorId' | 'packId' | 'textureAssetId'>>
+  & { textureAssetId?: Id | null; surfaceAssetRef?: SurfaceAssetRefV2 | null }
+  & PackPatch
+type PathPatch = Partial<Omit<PathV2, 'id' | 'floorId' | 'packId'>>
+  & { surfaceAssetRef?: SurfaceAssetRefV2 | null }
+  & PackPatch
 type NewEntity<T> = Omit<T, 'id'> & { id?: Id }
 type WorldListener = (doc: WorldDocumentV2) => void
 type WorldStoreOptions = ExtensionOptions & {
@@ -280,6 +368,7 @@ export class WorldStore {
   private readonly reservedIds: Set<Id>
   private readonly extensionRegistry: ExtensionRegistry
   private readonly expandFloorBounds: boolean
+  private lastError: string | null = null
 
   constructor(doc: WorldDocumentV2, options?: WorldStoreOptions) {
     this.districtPlanner = options?.districtPlanner
@@ -288,6 +377,24 @@ export class WorldStore {
     const initial = freezeSnapshot(parseWorldBlueprint(doc, this.extensionRegistry))
     this.history = new UndoStack(initial)
     this.reservedIds = worldIdsWithLayers(initial)
+  }
+
+  getLastError(): string | null {
+    return this.lastError
+  }
+
+  clearLastError(): void {
+    this.lastError = null
+  }
+
+  private fail(message: string): null {
+    this.lastError = message
+    return null
+  }
+
+  private failFalse(message: string): false {
+    this.lastError = message
+    return false
   }
 
   getSnapshot = (): WorldDocumentV2 => this.history.getSnapshot()
@@ -305,7 +412,7 @@ export class WorldStore {
   private commit(next: WorldDocumentV2, skipDistrictPinning = false): boolean {
     const exteriors = new Set(next.rooms.filter(r => r.purpose === 'district-exterior').map(r => r.id))
     if (exteriors.size && (next.props.some(p => p.roomId && exteriors.has(p.roomId)) ||
-      next.lights.some(p => p.roomId && exteriors.has(p.roomId)))) return false
+      next.lights.some(p => p.roomId && exteriors.has(p.roomId)))) return this.failFalse('仅外观建筑不能包含室内道具或灯光')
     if (!skipDistrictPinning) next = trackDistrictEdits(this.getSnapshot(), next)
     // Check the complete result, including indirect edits such as a shared wall
     // changing when a room moves. Fast-path commands also enter through here.
@@ -316,7 +423,7 @@ export class WorldStore {
           ((key !== 'rooms' && key !== 'walls') || sameJsonValue(before.buildings, next.buildings)) &&
           (key !== 'terrainAreas' || sameJsonValue(before.districts, next.districts))) continue
         blocked?.(key)
-        return false
+        return this.failFalse('当前对象类型处于锁定编辑状态')
       }
     }
     if (!this.history.push(freezeSnapshot(next))) return false
@@ -325,6 +432,7 @@ export class WorldStore {
   }
 
   private edit<T>(input: unknown, apply: (doc: WorldDocumentV2) => EditResult<T> | null, protectLayers = true, skipDistrictPinning = false): T | null {
+    this.lastError = null
     const before = this.getSnapshot()
     let next: EditResult<T> | null
     let validated: WorldDocumentV2
@@ -333,15 +441,15 @@ export class WorldStore {
       next = apply(before)
       if (!next || next.doc === before) return null
       if (!skipDistrictPinning) next.doc = refreshDistricts(before, next.doc, this.reservedIds, this.districtPlanner)
-      if (protectLayers && !preservesLockedEntities(before, next.doc)) return null
+      if (protectLayers && !preservesLockedEntities(before, next.doc)) return this.fail('操作会影响已锁定图层上的对象')
       if (next.doc.extensions === before.extensions) {
         // An unrelated edit keeps the previously accepted payloads, including data from a hot-disabled plugin.
         validated = parseWorldEdit(before, next.doc)
       } else {
         validated = parseWorldBlueprint(next.doc, this.extensionRegistry)
       }
-    } catch {
-      return null
+    } catch (error) {
+      return this.fail(formatStoreError(error))
     }
     return !sameJsonValue(before, validated) && this.commit(validated, skipDistrictPinning) ? next.result : null
   }
@@ -715,7 +823,14 @@ export class WorldStore {
   renameFloor(floorId: Id, name: string): boolean {
     return this.change(name, doc => {
       const index = doc.floors.findIndex(floor => floor.id === floorId)
-      return index < 0 ? null : { ...doc, floors: doc.floors.with(index, { ...doc.floors[index], name }) }
+      return index < 0 ? this.fail('找不到指定的楼层') : { ...doc, floors: doc.floors.with(index, { ...doc.floors[index], name }) }
+    })
+  }
+
+  updateFloorElevation(floorId: Id, elevationMm: number): boolean {
+    return this.change(elevationMm, doc => {
+      const index = doc.floors.findIndex(floor => floor.id === floorId)
+      return index < 0 ? this.fail('找不到指定的楼层') : { ...doc, floors: doc.floors.with(index, { ...doc.floors[index], elevationMm }) }
     })
   }
 
@@ -828,7 +943,8 @@ export class WorldStore {
   deleteFloor(floorId: Id): boolean {
     return this.change(floorId, doc => {
       const floors = doc.floors.filter(floor => floor.id !== floorId)
-      if (!floors.length || floors.length === doc.floors.length) return null
+      if (!floors.length) return this.fail('至少需要保留一个楼层')
+      if (floors.length === doc.floors.length) return this.fail('找不到指定的楼层')
       const keep = (entity: { floorId: Id }) => entity.floorId !== floorId
       const removedRooms = new Map(doc.rooms.filter(room => !keep(room)).map(room => [room.id, room]))
       const detachRoom = <T extends PropV2 | LightV2>(entity: T): T => {
@@ -846,7 +962,7 @@ export class WorldStore {
 
   addRoom(input: AddRoomInput): { roomId: Id; buildingId: Id } | null {
     return this.edit(input, doc => {
-      if (!canAssignLayer(doc, input.layerId)) return null
+      if (!canAssignLayer(doc, input.layerId)) return this.fail('目标图层不存在或已锁定')
       const next = addRoomWithSharedWalls(doc, input, this.reservedIds)
       return { doc: this.encloseRoomPoints(next.doc, next.roomId), result: { roomId: next.roomId, buildingId: next.buildingId } }
     })
@@ -869,13 +985,17 @@ export class WorldStore {
     }) ?? []
   }
 
-  updateRoom(roomId: Id, patch: RoomPatch): boolean {
-    return this.change(patch, doc => {
+  updateRoom(roomId: Id, patch: RoomPatch, assets?: readonly EmbeddedAssetV2[]): boolean {
+    return this.change({ patch, assets }, doc => {
       const index = doc.rooms.findIndex(room => room.id === roomId)
-      if (index < 0) return null
-      const fields = pickPatch(patch, ['name', 'purpose', 'floorMaterial', 'visibility', 'elevationMm'])
-      const room = { ...doc.rooms[index], ...fields }
-      return { ...doc, rooms: doc.rooms.with(index, Object.hasOwn(patch, 'packId') ? withEntityPackId(room, patch.packId) : room) }
+      if (index < 0) return this.fail('找不到指定的房间')
+      if (isLayerLocked(doc, doc.rooms[index].layerId)) return this.fail('目标图层已锁定，无法修改')
+      const merged = mergeAssets(doc.assets, assets)
+      if ('error' in merged) return this.fail(merged.error)
+      const fields = pickPatch(patch, ['name', 'purpose', 'floorMaterial', 'visibility', 'elevationMm', 'floorTextureAssetId', 'surfaceAssetRef'])
+      let room = deleteNullFields({ ...doc.rooms[index], ...fields } as RoomV2, ['floorTextureAssetId', 'surfaceAssetRef'])
+      if (Object.hasOwn(patch, 'packId')) room = withEntityPackId(room, patch.packId)
+      return { ...doc, rooms: doc.rooms.with(index, room), assets: merged.assets }
     })
   }
 
@@ -954,30 +1074,49 @@ export class WorldStore {
     }) ?? []
   }
 
-  private changeWall(wallId: Id, input: unknown, apply: (wall: WallV2) => WallV2 | null): boolean {
+  private changeWall(wallId: Id, input: unknown, apply: (wall: WallV2, doc: WorldDocumentV2) => { wall: WallV2; assets?: Record<Id, EmbeddedAssetV2> } | WallV2 | null): boolean {
     return this.change(input, doc => {
       const index = doc.walls.findIndex(wall => wall.id === wallId)
-      if (index < 0 || isLayerLocked(doc, doc.walls[index].layerId)) return null
+      if (index < 0) return this.fail('找不到指定的墙体')
+      if (isLayerLocked(doc, doc.walls[index].layerId)) return this.fail('目标图层已锁定，无法修改')
       const previous = doc.walls[index]
-      const wall = apply(previous)
-      if (!wall) return null
-      const next = { ...doc, walls: doc.walls.with(index, wall) }
+      const applied = apply(previous, doc)
+      if (!applied) return null
+      const wall = 'wall' in applied ? applied.wall : applied
+      const assets = 'wall' in applied && applied.assets ? applied.assets : doc.assets
+      const next = { ...doc, walls: doc.walls.with(index, wall), assets }
       return !sameJsonValue(wall.startMm, previous.startMm) || !sameJsonValue(wall.endMm, previous.endMm)
         ? this.encloseFloorPoints(next, wall.floorId, [wall.startMm, wall.endMm]) : next
     })
   }
 
-  updateWall(wallId: Id, patch: WallPatch): boolean {
-    return this.changeWall(wallId, patch, wall => {
-      const next = { ...wall, ...pickPatch(patch, ['thicknessMm', 'heightMm', 'style', 'blocksSight', 'blocksMovement']) }
-      return Object.hasOwn(patch, 'packId') ? withEntityPackId(next, patch.packId) : next
+  updateWall(wallId: Id, patch: WallPatch, assets?: readonly EmbeddedAssetV2[]): boolean {
+    return this.changeWall(wallId, { patch, assets }, (wall, doc) => {
+      const merged = mergeAssets(doc.assets, assets)
+      if ('error' in merged) return this.fail(merged.error)
+      const fields = pickPatch(patch, ['thicknessMm', 'heightMm', 'style', 'blocksSight', 'blocksMovement', 'elevationMm', 'surfaceAssetRef'])
+      let next = deleteNullFields({ ...wall, ...fields } as WallV2, ['surfaceAssetRef'])
+      if (Object.hasOwn(patch, 'packId')) next = withEntityPackId(next, patch.packId)
+      if (patch.startMm !== undefined || patch.endMm !== undefined) {
+        const resized = resizeWallWithOpenings(
+          next,
+          patch.startMm === undefined ? next.startMm : roundPointMm(patch.startMm),
+          patch.endMm === undefined ? next.endMm : roundPointMm(patch.endMm),
+        )
+        if (!resized) return this.fail('墙体长度至少 200 毫米，且须容纳现有门窗')
+        next = resized
+      }
+      return { wall: next, assets: merged.assets }
     })
   }
 
   updateWallGeometry(wallId: Id, patch: { startMm?: PointMm; endMm?: PointMm }): boolean {
-    return this.changeWall(wallId, patch, wall => resizeWallWithOpenings(wall,
-      patch.startMm === undefined ? wall.startMm : roundPointMm(patch.startMm),
-      patch.endMm === undefined ? wall.endMm : roundPointMm(patch.endMm)))
+    return this.changeWall(wallId, patch, wall => {
+      const resized = resizeWallWithOpenings(wall,
+        patch.startMm === undefined ? wall.startMm : roundPointMm(patch.startMm),
+        patch.endMm === undefined ? wall.endMm : roundPointMm(patch.endMm))
+      return resized ?? this.fail('墙体长度至少 200 毫米，且须容纳现有门窗')
+    })
   }
 
   moveWall(wallId: Id, deltaMm: PointMm): boolean {
@@ -991,63 +1130,84 @@ export class WorldStore {
     return this.deleteEntity('walls', wallId)
   }
 
-  addOpening(wallId: Id, input: OpeningInput): Id | null {
-    return this.edit(input, doc => {
+  addOpening(wallId: Id, input: OpeningInput, assets?: readonly EmbeddedAssetV2[]): Id | null {
+    return this.edit({ input, assets }, doc => {
       const index = doc.walls.findIndex(wall => wall.id === wallId)
-      if (index < 0) return null
+      if (index < 0) return this.fail('找不到指定的墙体')
       const wall = doc.walls[index]
+      if (isLayerLocked(doc, wall.layerId)) return this.fail('目标图层已锁定，无法修改')
+      const merged = mergeAssets(doc.assets, assets)
+      if ('error' in merged) return this.fail(merged.error)
       const door = input.kind === 'door'
       const exterior = door && doc.rooms.some(r => wall.roomIds.includes(r.id) && r.purpose === 'district-exterior')
       const placement = clampOpeningOnWall(wall, input.centerOffsetMm, input.widthMm ?? (door ? 900 : 1000))
-      if (!placement) return null
-      const id = createWorldIdAllocator(doc, this.reservedIds)('opening')
+      if (!placement) return this.fail('墙体剩余空间不足，无法放置门窗')
+      const id = createWorldIdAllocator({ ...doc, assets: merged.assets }, this.reservedIds)('opening')
+      const extras = pickPatch(input, ['name', 'style', 'packId', 'assetRef', 'hingeSide', 'swingDirection', 'blocksSight', 'blocksMovement', 'gmNote'])
       const opening: OpeningV2 = {
         ...placement, id, wallId, kind: input.kind, sillMm: input.sillMm ?? (door ? 0 : 900),
         heightMm: input.heightMm ?? (door ? 2000 : 1000), state: exterior ? 'closed' : input.state ?? 'closed',
         locked: exterior || (input.locked ?? false), secret: input.secret ?? false, revealed: false,
+        ...extras,
       }
-      return { doc: { ...doc, walls: doc.walls.with(index, { ...wall, openings: [...wall.openings, opening] }) }, result: id }
+      if (opening.assetRef === null) delete opening.assetRef
+      return { doc: { ...doc, walls: doc.walls.with(index, { ...wall, openings: [...wall.openings, opening] }), assets: merged.assets }, result: id }
     })
   }
 
-  updateOpening(wallId: Id, openingId: Id, patch: OpeningPatch): boolean {
-    return this.change(patch, doc => {
+  updateOpening(wallId: Id, openingId: Id, patch: OpeningPatch, assets?: readonly EmbeddedAssetV2[]): boolean {
+    return this.change({ patch, assets }, doc => {
       const wallIndex = doc.walls.findIndex(wall => wall.id === wallId)
-      if (wallIndex < 0) return null
+      if (wallIndex < 0) return this.fail('找不到指定的墙体')
       const wall = doc.walls[wallIndex]
+      if (isLayerLocked(doc, wall.layerId)) return this.fail('目标图层已锁定，无法修改')
       const index = wall.openings.findIndex(opening => opening.id === openingId)
-      if (index < 0) return null
+      if (index < 0) return this.fail('找不到指定的门窗')
+      const merged = mergeAssets(doc.assets, assets)
+      if ('error' in merged) return this.fail(merged.error)
       const before = wall.openings[index]
-      const fields = pickPatch(patch, ['widthMm', 'sillMm', 'heightMm', 'state', 'locked', 'secret', 'revealed', 'centerOffsetMm'])
-      let opening = { ...before, ...fields }
+      const fields = pickPatch(patch, [
+        'kind', 'widthMm', 'sillMm', 'heightMm', 'state', 'locked', 'secret', 'revealed', 'centerOffsetMm',
+        'name', 'style', 'packId', 'assetRef', 'hingeSide', 'swingDirection', 'blocksSight', 'blocksMovement', 'gmNote',
+      ])
+      let opening = deleteNullFields(
+        { ...before, ...fields } as OpeningV2,
+        ['name', 'style', 'packId', 'assetRef', 'hingeSide', 'swingDirection', 'blocksSight', 'blocksMovement', 'gmNote'],
+      )
       if (opening.kind === 'door' && (!opening.locked || opening.state === 'open') &&
-        doc.rooms.some(r => wall.roomIds.includes(r.id) && r.purpose === 'district-exterior')) return null
+        doc.rooms.some(r => wall.roomIds.includes(r.id) && r.purpose === 'district-exterior')) {
+        return this.fail('仅外观建筑的门必须保持关闭且锁定')
+      }
       if (opening.centerOffsetMm !== before.centerOffsetMm || opening.widthMm !== before.widthMm) {
         const placement = clampOpeningOnWall(wall, opening.centerOffsetMm, opening.widthMm, openingId)
-        if (!placement) return null
+        if (!placement) return this.fail('墙体剩余空间不足，无法调整门窗')
         opening = { ...opening, ...placement }
       }
-      return { ...doc, walls: doc.walls.with(wallIndex, { ...wall, openings: wall.openings.with(index, opening) }) }
+      return { ...doc, walls: doc.walls.with(wallIndex, { ...wall, openings: wall.openings.with(index, opening) }), assets: merged.assets }
     })
   }
 
   deleteOpening(wallId: Id, openingId: Id): boolean {
     return this.change(openingId, doc => {
       const index = doc.walls.findIndex(wall => wall.id === wallId)
-      if (index < 0) return null
+      if (index < 0) return this.fail('找不到指定的墙体')
       const wall = doc.walls[index]
+      if (isLayerLocked(doc, wall.layerId)) return this.fail('目标图层已锁定，无法修改')
       const openings = wall.openings.filter(opening => opening.id !== openingId)
-      return openings.length === wall.openings.length ? null : { ...doc, walls: doc.walls.with(index, { ...wall, openings }) }
+      return openings.length === wall.openings.length ? this.fail('找不到指定的门窗') : { ...doc, walls: doc.walls.with(index, { ...wall, openings }) }
     })
   }
 
   toggleOpeningState(wallId: Id, openingId: Id): boolean {
+    this.lastError = null
     const doc = this.getSnapshot()
     const wallIndex = doc.walls.findIndex(wall => wall.id === wallId)
-    if (wallIndex < 0) return false
+    if (wallIndex < 0) return this.failFalse('找不到指定的墙体')
     const wall = doc.walls[wallIndex]
     const index = wall.openings.findIndex(opening => opening.id === openingId)
-    if (index < 0 || wall.openings[index].locked || isLayerLocked(doc, wall.layerId)) return false
+    if (index < 0) return this.failFalse('找不到指定的门窗')
+    if (isLayerLocked(doc, wall.layerId)) return this.failFalse('目标图层已锁定，无法修改')
+    if (wall.openings[index].locked) return this.failFalse('门窗已锁定，无法切换开关状态')
     const opening = wall.openings[index]
     const state = opening.state === 'open' ? 'closed' : 'open'
     const openings = wall.openings.with(index, { ...opening, state })
@@ -1075,20 +1235,40 @@ export class WorldStore {
     })
   }
 
-  updateBuildingRoof(buildingId: Id, patch: Partial<RoofSpecV2>): boolean {
+  updateBuildingRoof(buildingId: Id, patch: Partial<RoofSpecV2>, assets?: readonly EmbeddedAssetV2[]): boolean {
+    this.lastError = null
     const doc = this.getSnapshot()
     const index = doc.buildings.findIndex(building => building.id === buildingId)
-    if (index < 0 || isBuildingLocked(doc, doc.buildings[index])) return false
+    if (index < 0) return this.failFalse('找不到指定的建筑')
+    if (isBuildingLocked(doc, doc.buildings[index])) return this.failFalse('建筑所属图层已锁定，无法修改')
     const before = doc.buildings[index]
     assertSafeJsonKeys(patch)
-    const roof = roofSchema.parse({ ...before.roof, ...patch })
+    const merged = mergeAssets(doc.assets, assets)
+    if ('error' in merged) return this.failFalse(merged.error)
+    const roof = deleteNullFields(roofSchema.parse({ ...before.roof, ...patch }) as RoofSpecV2, ['surfaceAssetRef'])
     // A hand-drawn extension uses the building roof. Its controls must leave adjacent units intact.
     const owned = doc.rooms.filter(room => room.buildingId === buildingId)
     if (owned.length && owned.every(room => room.frontage)) {
-      return this.change(patch, doc => ({
-        ...doc, buildings: doc.buildings.with(index, { ...before, roof }),
-        rooms: doc.rooms.map(room => room.buildingId === buildingId && room.frontage
-          ? { ...room, frontage: { ...room.frontage, roof: { ...room.frontage.roof, ...patch } } } : room),
+      return this.change({ patch, assets }, current => ({
+        ...current,
+        assets: merged.assets,
+        buildings: current.buildings.with(index, { ...before, roof }),
+        rooms: current.rooms.map(room => room.buildingId === buildingId && room.frontage
+          ? {
+              ...room,
+              frontage: {
+                ...room.frontage,
+                roof: deleteNullFields({ ...room.frontage.roof, ...patch } as RoofSpecV2, ['surfaceAssetRef']),
+              },
+            }
+          : room),
+      }))
+    }
+    if (assets?.length || patch.surfaceAssetRef !== undefined) {
+      return this.change({ patch, assets }, current => ({
+        ...current,
+        assets: merged.assets,
+        buildings: current.buildings.with(index, { ...before, roof }),
       }))
     }
     return !sameJsonValue(roof, before.roof) && this.commit({ ...doc, buildings: doc.buildings.with(index, { ...before, roof }) })
@@ -1189,10 +1369,23 @@ export class WorldStore {
     })
   }
 
-  updateTerrainArea(id: Id, patch: Partial<Omit<TerrainAreaV2, 'id' | 'floorId' | 'packId'>> & PackPatch): boolean {
-    const { packId, ...fields } = patch
-    const normalized = Object.hasOwn(patch, 'packId') ? { ...fields, packId: packId ?? undefined } : fields
-    return this.updateOnFloor('terrainAreas', id, normalized, area => area.polygonMm, (before, proposed) => {
+  updateTerrainArea(id: Id, patch: TerrainAreaPatch, assets?: readonly EmbeddedAssetV2[]): boolean {
+    const { packId, textureAssetId, surfaceAssetRef, ...fields } = patch
+    const normalized: Partial<Omit<TerrainAreaV2, 'id' | 'floorId'>> = {
+      ...fields,
+      ...(Object.hasOwn(patch, 'packId') && { packId: packId ?? undefined }),
+      ...(Object.hasOwn(patch, 'textureAssetId') && { textureAssetId: textureAssetId ?? undefined }),
+      ...(Object.hasOwn(patch, 'surfaceAssetRef') && { surfaceAssetRef: surfaceAssetRef ?? undefined }),
+    }
+    return this.change({ patch, assets }, doc => {
+      const index = doc.terrainAreas.findIndex(area => area.id === id)
+      if (index < 0) return this.fail('找不到指定的地形区域')
+      const before = doc.terrainAreas[index]
+      if (isLayerLocked(doc, before.layerId)) return this.fail('目标图层已锁定，无法修改')
+      if (!canAssignLayer(doc, normalized.layerId)) return this.fail('目标图层不存在或已锁定')
+      const merged = mergeAssets(doc.assets, assets)
+      if ('error' in merged) return this.fail(merged.error)
+      const proposed = { ...before, ...normalized, id: before.id, floorId: before.floorId }
       const original = before.fluid
       let { fluid, polygonMm } = proposed
       const editedPolygon = !sameJsonValue(polygonMm, before.polygonMm)
@@ -1202,14 +1395,20 @@ export class WorldStore {
         if (fluid.footprint === 'stroke' && !editedPolygon && (original?.footprint !== 'stroke' || centerlineChanged
           || fluid.widthMm !== original.widthMm || !sameJsonValue(fluid.widthPoints, original.widthPoints))) {
           const footprint = buildFluidFootprintMm(fluid)
-          if ('reason' in footprint) return null
+          if ('reason' in footprint) return this.fail('水域笔刷轮廓无效')
           polygonMm = footprint.polygonMm
         }
       } else if (editedPolygon && fluid?.footprint === 'stroke') {
         fluid = { ...fluid, footprint: undefined, widthPoints: undefined }
       }
-      const next = { ...proposed, fluid, polygonMm }
-      return patch.packId === null ? withEntityPackId(next, null) : next
+      let next = deleteNullFields({ ...proposed, fluid, polygonMm } as TerrainAreaV2, ['textureAssetId', 'surfaceAssetRef'])
+      if (Object.hasOwn(patch, 'textureAssetId') && patch.textureAssetId === null) delete next.textureAssetId
+      if (Object.hasOwn(patch, 'surfaceAssetRef') && patch.surfaceAssetRef === null) delete next.surfaceAssetRef
+      if (patch.packId === null) next = withEntityPackId(next, null)
+      const changed = { ...doc, terrainAreas: doc.terrainAreas.with(index, next), assets: merged.assets }
+      if (!this.expandFloorBounds) return changed
+      return !sameJsonValue(before.polygonMm, next.polygonMm)
+        ? this.encloseFloorPoints(changed, next.floorId, next.polygonMm) : changed
     })
   }
 
@@ -1268,11 +1467,48 @@ export class WorldStore {
     })
   }
 
-  updatePath(id: Id, patch: Partial<Omit<PathV2, 'id' | 'floorId' | 'packId'>> & PackPatch): boolean {
-    const { packId, ...fields } = patch
-    const normalized = Object.hasOwn(patch, 'packId') ? { ...fields, packId: packId ?? undefined } : fields
-    return this.updateOnFloor('paths', id, normalized, path => path.centerlineMm,
-      (_before, proposed) => patch.packId === null ? withEntityPackId(proposed, null) : proposed)
+  updatePath(id: Id, patch: PathPatch, assets?: readonly EmbeddedAssetV2[]): boolean {
+    const { packId, surfaceAssetRef, ...fields } = patch
+    const normalized: Partial<Omit<PathV2, 'id' | 'floorId'>> = {
+      ...fields,
+      ...(Object.hasOwn(patch, 'packId') && { packId: packId ?? undefined }),
+      ...(Object.hasOwn(patch, 'surfaceAssetRef') && { surfaceAssetRef: surfaceAssetRef ?? undefined }),
+    }
+    return this.change({ patch, assets }, doc => {
+      const index = doc.paths.findIndex(path => path.id === id)
+      if (index < 0) return this.fail('找不到指定的路径')
+      const before = doc.paths[index]
+      if (isLayerLocked(doc, before.layerId)) return this.fail('目标图层已锁定，无法修改')
+      if (!canAssignLayer(doc, normalized.layerId)) return this.fail('目标图层不存在或已锁定')
+      const merged = mergeAssets(doc.assets, assets)
+      if ('error' in merged) return this.fail(merged.error)
+      let next = deleteNullFields({ ...before, ...normalized, id: before.id, floorId: before.floorId } as PathV2, ['surfaceAssetRef'])
+      if (Object.hasOwn(patch, 'surfaceAssetRef') && patch.surfaceAssetRef === null) delete next.surfaceAssetRef
+      if (patch.packId === null) next = withEntityPackId(next, null)
+      const changed = { ...doc, paths: doc.paths.with(index, next), assets: merged.assets }
+      if (!this.expandFloorBounds) return changed
+      return !sameJsonValue(before.centerlineMm, next.centerlineMm)
+        ? this.encloseFloorPoints(changed, next.floorId, next.centerlineMm) : changed
+    })
+  }
+
+  reversePathDirection(id: Id): boolean {
+    return this.change(id, doc => {
+      const index = doc.paths.findIndex(path => path.id === id)
+      if (index < 0) return this.fail('找不到指定的路径')
+      const path = doc.paths[index]
+      if (isLayerLocked(doc, path.layerId)) return this.fail('目标图层已锁定，无法修改')
+      const centerlineMm = path.centerlineMm.slice().reverse()
+      const next: PathV2 = { ...path, centerlineMm }
+      if (path.fromElevationMm !== undefined || path.toElevationMm !== undefined
+        || path.kind === 'stairs' || path.kind === 'ramp') {
+        const from = path.fromElevationMm ?? path.elevationMm
+        const to = path.toElevationMm ?? path.elevationMm + 1200
+        next.fromElevationMm = to
+        next.toElevationMm = from
+      }
+      return { ...doc, paths: doc.paths.with(index, next) }
+    })
   }
 
   movePath(id: Id, deltaMm: PointMm): boolean {
@@ -1395,20 +1631,42 @@ export class WorldStore {
     }) ?? []
   }
 
-  updateProp(propId: Id, patch: PropPatch): boolean {
+  updateProp(propId: Id, patch: PropPatch, assets?: readonly EmbeddedAssetV2[]): boolean {
+    this.lastError = null
     const doc = this.getSnapshot()
     const index = doc.props.findIndex(prop => prop.id === propId)
-    if (index < 0) return false
+    if (index < 0) return this.failFalse('找不到指定的道具')
     const before = doc.props[index]
-    if (isLayerLocked(doc, before.layerId)) return false
-    assertSafeJsonKeys(patch)
-    if (!canAssignLayer(doc, patch.layerId)) return false
+    if (isLayerLocked(doc, before.layerId)) return this.failFalse('目标图层已锁定，无法修改')
+    try {
+      assertSafeJsonKeys(patch)
+      if (assets?.length) assertSafeJsonKeys(assets)
+    } catch (error) {
+      this.lastError = formatStoreError(error)
+      throw error
+    }
+    if (!canAssignLayer(doc, patch.layerId)) return this.failFalse('目标图层不存在或已锁定')
+    const merged = mergeAssets(doc.assets, assets)
+    if ('error' in merged) return this.failFalse(merged.error)
     const proposed = { ...before, ...patch, id: before.id, floorId: before.floorId, token: before.token }
     if (patch.name !== undefined && patch.name !== before.name && patch.nameOrigin === undefined) proposed.nameOrigin = 'custom'
-    const prop = propSchema.parse(patch.packId === null ? withEntityPackId(proposed, null) : proposed)
+    let prop: PropV2
+    try {
+      prop = propSchema.parse(patch.packId === null ? withEntityPackId(proposed, null) : proposed)
+    } catch (error) {
+      this.lastError = formatStoreError(error)
+      throw error
+    }
+    prop = deleteNullFields(prop, [
+      'packAssetId', 'modelVariant', 'tint', 'glow', 'textureAssetId', 'sideTextureAssetId', 'modelAssetId',
+    ])
     if (!before.token) delete prop.token
-    if (before.token?.appearance && (before.modelAssetId !== prop.modelAssetId || before.textureAssetId !== prop.textureAssetId)) return false
-    return !sameJsonValue(prop, before) && this.commit({ ...doc, props: doc.props.with(index, prop) })
+    if (before.token?.appearance && (before.modelAssetId !== prop.modelAssetId || before.textureAssetId !== prop.textureAssetId)) {
+      return this.failFalse('棋子外观模型与贴图不可单独替换')
+    }
+    const assetsChanged = merged.assets !== doc.assets
+    if (!assetsChanged && sameJsonValue(prop, before)) return false
+    return this.commit({ ...doc, props: doc.props.with(index, prop), assets: merged.assets })
   }
 
   setPropSightlines(propId: Id, segmentsMm: [PointMm, PointMm][] | null): boolean {
@@ -1450,11 +1708,31 @@ export class WorldStore {
 
   addPrivacyMask(input: { floorId: Id; polygonMm: PointMm[]; preservePublicRooms?: boolean; layerId?: Id }): Id | null {
     return this.edit(input, doc => {
-      if (!doc.floors.some(floor => floor.id === input.floorId) || !canAssignLayer(doc, input.layerId)) return null
+      if (!doc.floors.some(floor => floor.id === input.floorId) || !canAssignLayer(doc, input.layerId)) return this.fail('楼层或图层无效')
       const id = createWorldIdAllocator(doc, this.reservedIds)('mask')
       const mask = { id, floorId: input.floorId, polygonMm: input.polygonMm, preservePublicRooms: input.preservePublicRooms ?? true,
         ...(input.layerId !== undefined && { layerId: input.layerId }) }
       return { doc: { ...doc, privacyMasks: [...doc.privacyMasks, mask] }, result: id }
+    })
+  }
+
+  updatePrivacyMask(id: Id, patch: Partial<Pick<PrivacyMaskV2, 'preservePublicRooms'>> & { layerId?: Id | null }): boolean {
+    return this.change(patch, doc => {
+      const index = doc.privacyMasks.findIndex(mask => mask.id === id)
+      if (index < 0) return this.fail('找不到指定的隐私遮罩')
+      const before = doc.privacyMasks[index]
+      if (isLayerLocked(doc, before.layerId)) return this.fail('目标图层已锁定，无法修改')
+      let next: PrivacyMaskV2 = before
+      if (Object.hasOwn(patch, 'preservePublicRooms') && patch.preservePublicRooms !== undefined) {
+        next = { ...next, preservePublicRooms: patch.preservePublicRooms }
+      }
+      if (Object.hasOwn(patch, 'layerId')) {
+        if (patch.layerId !== null && patch.layerId !== undefined && !canAssignLayer(doc, patch.layerId)) {
+          return this.fail('目标图层不存在或已锁定')
+        }
+        next = withEntityLayer(next, patch.layerId ?? null)
+      }
+      return { ...doc, privacyMasks: doc.privacyMasks.with(index, next) }
     })
   }
 
@@ -1547,6 +1825,15 @@ export class WorldStore {
 
   upsertAsset(asset: EmbeddedAssetV2): boolean {
     return this.change(asset, doc => ({ ...doc, assets: { ...doc.assets, [asset.id]: asset } }))
+  }
+
+  upsertAssets(assets: readonly EmbeddedAssetV2[]): boolean {
+    return this.change(assets, doc => {
+      if (!assets.length) return null
+      const merged = mergeAssets(doc.assets, assets)
+      if ('error' in merged) return this.fail(merged.error)
+      return { ...doc, assets: merged.assets }
+    })
   }
 
   canUndo(): boolean {

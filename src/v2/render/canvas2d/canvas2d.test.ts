@@ -2307,7 +2307,7 @@ describe('Canvas2D drawing gestures', () => {
     editor.setView(filterWorldForAudience(doc, 'gm'))
     editor.setTool('room', { shapeMode: 'polygon', snapMode: 'free' })
     for (const point of rectangle(4000, 900, 6500, 4000)) click(point)
-    expect(labels).toContain('轮廓无法闭合')
+    expect(labels).toContain('边界穿过现有门窗，请避开门窗位置')
     expect(onPointDraftChange).toHaveBeenLastCalledWith({ pointCount: 4, canFinish: false, canRedo: false })
     expect(editor.finishDraft()).toBe(false)
     expect(editor.cancelDraft()).toBe(true)

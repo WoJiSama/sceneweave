@@ -223,9 +223,24 @@ export function withFloorHeightfield(floor: FloorV2, heightfield: TerrainHeightf
   return next
 }
 
+export type SurfaceAssetRefV2 =
+  | { source: 'pack'; packId: string; surfaceKey: string; tileSizeMm?: number }
+  | { source: 'embedded'; assetId: Id; tileSizeMm?: number }
+
+export const OPENING_STYLE_KINDS = [
+  'single', 'double', 'archway', 'gate', 'iron-bars', 'sliding', 'glass',
+  'mullion', 'arched', 'shuttered', 'barred', 'modern',
+] as const
+export type OpeningStyleKind = (typeof OPENING_STYLE_KINDS)[number]
+
+export type OpeningAssetRefV2 =
+  | { source: 'pack'; packId: string; frameFile?: string; leafFile?: string; windowFile?: string; shutterFile?: string }
+  | { source: 'embedded'; modelAssetId?: Id; textureAssetId?: Id }
+
 export interface RoofSpecV2 {
   style: RoofStyle
   material: RoofMaterialKind
+  surfaceAssetRef?: SurfaceAssetRefV2 | null
   overhangMm: number
   pitchDeg: number
   ridgeAxis: 'auto' | 'x' | 'y'
@@ -316,6 +331,7 @@ export interface RoomV2 {
   elevationMm: number
   floorMaterial: MaterialCategory
   floorTextureAssetId?: Id
+  surfaceAssetRef?: SurfaceAssetRefV2 | null
   frontage?: FrontageV2
   visibility: Visibility
 }
@@ -333,6 +349,33 @@ export interface OpeningV2 {
   locked: boolean
   secret: boolean
   revealed: boolean
+  name?: string
+  style?: OpeningStyleKind
+  packId?: string
+  assetRef?: OpeningAssetRefV2 | null
+  hingeSide?: 'left' | 'right'
+  swingDirection?: 'inward' | 'outward'
+  blocksSight?: boolean
+  blocksMovement?: boolean
+  gmNote?: string
+}
+
+export function effectiveOpeningBlocksSight(opening: OpeningV2): boolean {
+  if (opening.blocksSight !== undefined) return opening.blocksSight
+  if (opening.secret && !opening.revealed) return true
+  if (opening.kind === 'window') {
+    return opening.style === 'shuttered' && opening.state === 'closed'
+  }
+  if (opening.style === 'archway' || opening.style === 'iron-bars' || opening.style === 'glass') return false
+  return opening.state !== 'open' || opening.locked
+}
+
+export function effectiveOpeningBlocksMovement(opening: OpeningV2): boolean {
+  if (opening.blocksMovement !== undefined) return opening.blocksMovement
+  if (opening.secret && !opening.revealed) return true
+  if (opening.kind === 'window') return true
+  if (opening.style === 'archway') return false
+  return opening.state !== 'open' || opening.locked
 }
 
 export interface WallV2 {
@@ -348,6 +391,7 @@ export interface WallV2 {
   heightMm: number
   elevationMm: number
   style: WallStyleKind
+  surfaceAssetRef?: SurfaceAssetRefV2 | null
   /** Adjacent room IDs (0, 1 = exterior wall, 2 = interior shared wall). */
   roomIds: Id[]
   blocksSight: boolean
@@ -432,6 +476,7 @@ export interface TerrainAreaV2 {
   priority: number
   material: MaterialCategory
   textureAssetId?: Id
+  surfaceAssetRef?: SurfaceAssetRefV2 | null
   visibility: Visibility
   /** Water appearance and editable flow geometry. The physical bed remains elevationMm. */
   fluid?: FluidSettingsV2
@@ -458,6 +503,7 @@ export interface PathV2 {
   /** Optional side railings on stairs, ramps and bridges. */
   railing?: boolean
   material: MaterialCategory
+  surfaceAssetRef?: SurfaceAssetRefV2 | null
   visibility: Visibility
 }
 
@@ -582,6 +628,10 @@ export interface PropV2 {
   scale?: number
   /** Public procedural model variation, independent of this instance's ID and transform. */
   modelSeed?: number
+  /** Explicit pack model or architecture asset ID (e.g. `fantasy-medieval:models/props-crate-apple.glb`). */
+  packAssetId?: string | null
+  /** Explicit non-negative variant index for the chosen pack model. */
+  modelVariant?: number | null
   /** Sight blockers in integer millimetres relative to the prop centre, before scale and rotation. */
   sightlineSegmentsMm?: [PointMm, PointMm][]
   layer: 'ground' | 'object' | 'canopy'

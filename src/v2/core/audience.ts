@@ -182,7 +182,14 @@ export function filterWorldForAudience(
     if (!player) return [wall]
     const roomIds = wall.roomIds.filter(id => publicRoomIds.has(id))
     if (wall.roomIds.length && !roomIds.length) return []
-    const openings = wall.openings.filter(opening => !opening.secret || opening.revealed)
+    const openings = wall.openings
+      .filter(opening => !opening.secret || opening.revealed)
+      .map(opening => {
+        if (opening.gmNote === undefined) return opening
+        const filtered = { ...opening }
+        delete filtered.gmNote
+        return filtered
+      })
     const exposed = roomIds.length === 1 && wall.roomIds.length > 1
       ? publicRooms.find(room => room.id === roomIds[0]) : undefined
     const visible = { ...wall, roomIds, openings, style: exposed?.frontage?.wallStyle ?? wall.style }
@@ -242,8 +249,29 @@ export function filterWorldForAudience(
 
   const referencedAssets = new Set<Id | undefined>()
   if (player) {
-    for (const room of rooms) referencedAssets.add(room.floorTextureAssetId)
-    for (const area of terrainAreas) referencedAssets.add(area.textureAssetId)
+    const addSurfaceRef = (ref: { source: 'pack' } | { source: 'embedded'; assetId: Id } | null | undefined) => {
+      if (ref?.source === 'embedded') referencedAssets.add(ref.assetId)
+    }
+    for (const building of buildings) addSurfaceRef(building.roof.surfaceAssetRef)
+    for (const room of rooms) {
+      referencedAssets.add(room.floorTextureAssetId)
+      addSurfaceRef(room.surfaceAssetRef)
+      addSurfaceRef(room.frontage?.roof.surfaceAssetRef)
+    }
+    for (const wall of walls) {
+      addSurfaceRef(wall.surfaceAssetRef)
+      for (const opening of wall.openings) {
+        if (opening.assetRef?.source === 'embedded') {
+          referencedAssets.add(opening.assetRef.modelAssetId)
+          referencedAssets.add(opening.assetRef.textureAssetId)
+        }
+      }
+    }
+    for (const area of terrainAreas) {
+      referencedAssets.add(area.textureAssetId)
+      addSurfaceRef(area.surfaceAssetRef)
+    }
+    for (const path of paths) addSurfaceRef(path.surfaceAssetRef)
     for (const prop of props) {
       referencedAssets.add(prop.textureAssetId)
       referencedAssets.add(prop.sideTextureAssetId)

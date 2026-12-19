@@ -1,5 +1,5 @@
 import {
-  FILL_MODEL_SEEDS, isLayerLocked, pointInPolygonMm, propRotationAxes, propSchema, transformPropSightlinesToWorldMm,
+  isLayerLocked, pointInPolygonMm, propRotationAxes, propSchema, transformPropSightlinesToWorldMm,
   type FloorV2, type PathV2, type PointMm, type PropV2, type RoomV2, type TerrainAreaV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import { hasNonZeroHeightfield, terrainAreaOrder } from '@sceneweave/terrain'
@@ -11,9 +11,13 @@ import { streetFootprint, streetFootprintsOverlap } from './street-obstacles.js'
 
 export type FillSource = { kind: 'ground' | 'room' | 'road'; id: string }
 
+/** Expanded deterministic seed pool so scatter/fill accesses all 1..5+ model variants evenly. */
+export const FILL_VARIANT_SEEDS = [1, 5, 7, 11, 13, 17, 19, 23, 29, 31, 35, 39] as const
+
 export type FillItem = Pick<PropV2, 'category' | 'sizeMm' | 'name' | 'layer'> & Partial<Pick<PropV2,
   'volumeKind' | 'modelSeed' | 'textureAssetId' | 'sideTextureAssetId' | 'modelAssetId' | 'isDecoration' | 'tint' |
-  'glow' | 'sightlineSegmentsMm' | 'scale' | 'rotationDeg' | 'fluidContact' | 'packId' | 'nameOrigin'
+  'glow' | 'sightlineSegmentsMm' | 'scale' | 'rotationDeg' | 'fluidContact' | 'packId' | 'nameOrigin' |
+  'packAssetId' | 'modelVariant'
 >> & { weight?: number }
 
 export interface FillOptions {
@@ -53,17 +57,19 @@ function prepareItems(items: readonly FillItem[], maximumScale: number): Prepare
   for (const item of items) {
     const {
       category, sizeMm, name, layer, volumeKind, modelSeed, textureAssetId, sideTextureAssetId, modelAssetId,
-      isDecoration, tint, glow, sightlineSegmentsMm, scale = 1, rotationDeg = 0, fluidContact, packId, nameOrigin, weight = 1,
+      isDecoration, tint, glow, sightlineSegmentsMm, scale = 1, rotationDeg = 0, fluidContact, packId, nameOrigin,
+      packAssetId, modelVariant, weight = 1,
     } = item
     if (!Number.isFinite(weight) || weight <= 0 || !Number.isFinite(Math.hypot(sizeMm.width, sizeMm.depth) * scale * maximumScale)) continue
     const parsed = propSchema.safeParse({
       id: 'prototype', floorId: 'floor', visibility: 'public', positionMm: { x: 0, y: 0 }, elevationMm: 0,
       category, sizeMm, name, layer, volumeKind, modelSeed, textureAssetId, sideTextureAssetId, modelAssetId,
       isDecoration, tint, glow, sightlineSegmentsMm, scale, rotationDeg, fluidContact, packId, nameOrigin,
+      packAssetId, modelVariant,
     })
     if (!parsed.success) continue
     const { id: _id, floorId: _floor, visibility: _visibility, positionMm: _position, elevationMm: _elevation, ...prototype } = parsed.data
-    const style = JSON.stringify([category, packId, modelSeed, modelAssetId, textureAssetId, sideTextureAssetId, tint, volumeKind])
+    const style = JSON.stringify([category, packId, packAssetId, modelVariant, modelSeed, modelAssetId, textureAssetId, sideTextureAssetId, tint, volumeKind])
     prepared.push({ prototype, style, weight })
   }
   return prepared
@@ -247,9 +253,10 @@ export function* planPropFillSteps(doc: WorldDocumentV2, source: FillSource, opt
     if (!accepted) continue
     placedByItem.set(picked, (placedByItem.get(picked) ?? 0) + 1)
     const { prop, footprint } = accepted
-    if (prop.modelSeed === undefined && !prop.modelAssetId && !prop.textureAssetId && !prop.sideTextureAssetId) {
+    if (prop.modelSeed === undefined && prop.modelVariant == null && !prop.packAssetId
+      && !prop.modelAssetId && !prop.textureAssetId && !prop.sideTextureAssetId) {
       const previous = result.at(-1)
-      const choices = FILL_MODEL_SEEDS.filter(seed => previous?.category !== prop.category || previous.modelSeed !== seed)
+      const choices = FILL_VARIANT_SEEDS.filter(seed => previous?.category !== prop.category || previous.modelSeed !== seed)
       const local = choices.filter(seed => !generated.blocks(footprint, repeatGap, `${accepted.style}:${seed}`))
       prop.modelSeed = modelChoices.pick(local.length ? local : choices)
     }

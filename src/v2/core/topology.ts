@@ -1,5 +1,5 @@
 import { pointInPolygonMm } from './audience.js'
-import { cleanPointsMm, isSimpleRingMm, MIN_POLYGON_AREA_MM2, roundPointMm, translatePointMm } from './drawing.js'
+import { cleanPointsMm, isSimpleRingMm, MIN_POLYGON_AREA_MM2, polygonAreaMm2, roundPointMm, translatePointMm } from './drawing.js'
 import type {
   BuildingV2, Id, MaterialCategory, PointMm, PropV2, RoofSpecV2, RoomV2, Visibility, WallStyleKind,
   WallV2, WorldDocumentV2, WorldViewV2,
@@ -479,23 +479,108 @@ function resolveRoomBoundary(ring: readonly PointMm[], floorWalls: readonly Wall
   return { polygonMm: roomRing(boundary, minAreaMm2), claims, exterior }
 }
 
-/** Resolve the draft ring against the current floor's walls before editing the topology. */
-export function previewRoomBoundaryMm(
-  points: readonly PointMm[], floorWalls: readonly WallV2[], editingRoomId?: Id,
-): readonly PointMm[] | null {
+function bigTurn(a: PointMm, b: PointMm, c: PointMm): bigint {
+  return (BigInt(b.x) - BigInt(a.x)) * (BigInt(c.y) - BigInt(a.y))
+    - (BigInt(b.y) - BigInt(a.y)) * (BigInt(c.x) - BigInt(a.x))
+}
+
+function hasSelfIntersectionOrFold(ring: readonly PointMm[]): boolean {
+  for (let i = 0; i < ring.length; i++) {
+    const prev = ring[(i + ring.length - 1) % ring.length]
+    const a = ring[i]
+    const b = ring[(i + 1) % ring.length]
+    if (samePoint(a, b)) return true
+    if (bigTurn(prev, a, b) === 0n && (a.x < Math.min(prev.x, b.x) || a.x > Math.max(prev.x, b.x)
+      || a.y < Math.min(prev.y, b.y) || a.y > Math.max(prev.y, b.y))) return true
+    for (let j = i + 2; j < ring.length; j++) {
+      if (i === 0 && j === ring.length - 1) continue
+      const c = ring[j]
+      const d = ring[(j + 1) % ring.length]
+      if (Math.max(a.x, b.x) < Math.min(c.x, d.x) || Math.max(c.x, d.x) < Math.min(a.x, b.x)
+        || Math.max(a.y, b.y) < Math.min(c.y, d.y) || Math.max(c.y, d.y) < Math.min(a.y, b.y)) continue
+      if (bigTurn(a, b, c) * bigTurn(a, b, d) <= 0n && bigTurn(c, d, a) * bigTurn(c, d, b) <= 0n) return true
+    }
+  }
+  return false
+}
+
+function diagnoseRingReason(points: readonly PointMm[], minAreaMm2: number): string {
   try {
-    const minAreaMm2 = editingRoomId === undefined ? 0 : MIN_POLYGON_AREA_MM2
-    const ring = roomRing(points, minAreaMm2)
-    const walls = editingRoomId === undefined ? floorWalls : detachRoomWalls(floorWalls, editingRoomId)
-    const { polygonMm, claims } = resolveRoomBoundary(ring, walls, minAreaMm2)
+    const ring = cleanPointsMm(points, true)
+    if (ring.length < 3) return '面积过小或轮廓坍缩，请画大一些'
+    if (hasSelfIntersectionOrFold(ring)) return '轮廓存在自交或重叠边，请调整顶点'
+    const area = polygonAreaMm2(ring)
+    if (area === 0 || area < minAreaMm2) return '面积过小或轮廓坍缩，请画大一些'
+  } catch {
+    return '面积过小或轮廓坍缩，请画大一些'
+  }
+  return '轮廓存在自交或重叠边，请调整顶点'
+}
+
+export type RoomBoundaryDiagnosis =
+  | { boundary: PointMm[] }
+  | { boundary: null; reason: string }
+
+/** Resolve the draft ring against the current floor's walls and explain failures in Chinese. */
+export function diagnoseRoomBoundaryFailureMm(
+  points: readonly PointMm[],
+  floorWalls: readonly WallV2[],
+  options?: Id | { editingRoomId?: Id; minAreaMm2?: number },
+): RoomBoundaryDiagnosis {
+  const editingRoomId = typeof options === 'string' ? options : options?.editingRoomId
+  const minAreaMm2 = typeof options === 'object' && options?.minAreaMm2 !== undefined
+    ? options.minAreaMm2
+    : MIN_POLYGON_AREA_MM2
+  let ring: PointMm[]
+  try {
+    ring = roomRing(points, minAreaMm2)
+  } catch {
+    return { boundary: null, reason: diagnoseRingReason(points, minAreaMm2) }
+  }
+  const walls = editingRoomId === undefined ? floorWalls : detachRoomWalls(floorWalls, editingRoomId)
+  let polygonMm: PointMm[]
+  let claims: Map<Id, Span[]>
+  try {
+    ({ polygonMm, claims } = resolveRoomBoundary(ring, walls, minAreaMm2))
+  } catch {
+    // Check whether wall snapping collapsed the polygon area or introduced self-intersection.
+    try {
+      const relaxed = resolveRoomBoundary(ring, walls, 0)
+      if (relaxed.polygonMm.length < 3 || polygonAreaMm2(relaxed.polygonMm) < minAreaMm2) {
+        return { boundary: null, reason: '面积过小或轮廓坍缩，请画大一些' }
+      }
+      return { boundary: null, reason: '轮廓存在自交或重叠边，请调整顶点' }
+    } catch {
+      return { boundary: null, reason: '面积过小或轮廓坍缩，请画大一些' }
+    }
+  }
+  try {
     for (const wall of walls) {
       const spans = claims.get(wall.id)
       if (spans) sharedWallSpans(wall, spans, editingRoomId ?? '', () => wall.id)
     }
-    return polygonMm
-  } catch {
-    return null
+  } catch (error) {
+    const message = error instanceof Error ? error.message : ''
+    if (message.includes('already belongs to two rooms')) {
+      return { boundary: null, reason: '边界与已有两间房的共墙重合，请错开位置' }
+    }
+    if (message.includes('opening')) {
+      return { boundary: null, reason: '边界穿过现有门窗，请避开门窗位置' }
+    }
+    return { boundary: null, reason: '轮廓存在自交或重叠边，请调整顶点' }
   }
+  return { boundary: polygonMm }
+}
+
+/** Resolve the draft ring against the current floor's walls before editing the topology. */
+export function previewRoomBoundaryMm(
+  points: readonly PointMm[], floorWalls: readonly WallV2[], editingRoomId?: Id,
+): readonly PointMm[] | null {
+  const result = diagnoseRoomBoundaryFailureMm(points, floorWalls, {
+    editingRoomId,
+    minAreaMm2: editingRoomId === undefined ? 0 : MIN_POLYGON_AREA_MM2,
+  })
+  return result.boundary
 }
 
 function insertRoomWithSharedWalls(

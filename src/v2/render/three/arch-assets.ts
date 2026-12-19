@@ -1,5 +1,6 @@
 import * as THREE from 'three'
-import type { BuildingStamp } from '@sceneweave/core'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { packModelPath, type BuildingStamp, type EmbeddedAssetV2 } from '@sceneweave/core'
 import type { PackResolver } from './pack-context.js'
 import { clonePackAssetScene, getPackAssetManifest, isPackAssetInstalled, loadPackAssetScene } from './prop-adapter.js'
 import { prepareArchitectureDetail } from './architecture-details.js'
@@ -134,8 +135,10 @@ function prepareClone(proto: THREE.Group, name: string, parent: THREE.Object3D, 
   clone.userData.ignorePlacement = true
   const wallId = parent.userData.wallId
   const normal = parent.userData.exteriorWallNormal
+  const pickTarget = parent.userData.pickTarget
   clone.traverse(node => {
     node.userData.ignorePlacement = true
+    if (pickTarget !== undefined) node.userData.pickTarget = pickTarget
     if (node instanceof THREE.Mesh) {
       node.castShadow = true
       node.receiveShadow = true
@@ -232,4 +235,109 @@ export function hideNamedChildren(parent: THREE.Object3D, names: ReadonlySet<str
   for (const child of parent.children) {
     if (names.has(child.name)) child.visible = false
   }
+}
+
+/**
+ * Mount a specific pack architectural GLB file (e.g. door frame/leaf, window, shutter)
+ * directly on any wall or opening without requiring `room.frontage`.
+ */
+export function mountExplicitArchFile(
+  parent: THREE.Object3D,
+  packId: string,
+  relativeFile: string,
+  name: string,
+  tracker: ResourceTracker,
+  place: (instance: THREE.Group, bounds: ArchAssetBounds) => void,
+): void {
+  if (!isPackAssetInstalled(packId) || !packModelPath.test(relativeFile) || tracker.isDisposed()) return
+  trackDetail(parent, loadPackAssetScene(`assets/packs/${packId}/${relativeFile}`).then(async proto => {
+    if (!proto || tracker.isDisposed()) return
+    const bounds = archBounds(proto)
+    if (bounds.size.x <= 1e-4 || bounds.size.y <= 1e-4 || bounds.size.z <= 1e-4) return
+    const instance = prepareClone(proto, name, parent, tracker)
+    try {
+      const ready = prepareArchitectureDetail(parent, instance)
+      if (ready) await ready
+    } catch { return }
+    if (tracker.isDisposed()) return
+    place(instance, bounds)
+    parent.add(instance)
+  }))
+}
+
+let openingMeshoptPromise: Promise<unknown> | undefined
+async function getOpeningMeshoptDecoder(): Promise<unknown> {
+  if (!openingMeshoptPromise) {
+    openingMeshoptPromise = import('three/addons/libs/meshopt_decoder.module.js')
+      .then(async mod => {
+        if (mod.MeshoptDecoder?.ready) await mod.MeshoptDecoder.ready
+        return mod.MeshoptDecoder
+      })
+      .catch(() => null)
+  }
+  return openingMeshoptPromise
+}
+
+function validEmbeddedGlbUrl(asset: EmbeddedAssetV2 | undefined): string | undefined {
+  if (!asset || asset.mimeType !== 'model/gltf-binary' || typeof asset.dataUrl !== 'string') return undefined
+  const url = asset.dataUrl
+  if (url.startsWith('blob:')) return /^blob:(?:null\/|[a-z][a-z0-9+.-]*:)\S+$/i.test(url) && URL.canParse(url) ? url : undefined
+  const prefix = `data:${asset.mimeType};base64,`
+  if (!url.startsWith(prefix)) return undefined
+  const payload = url.slice(prefix.length)
+  if (!payload.length) return undefined
+  return url
+}
+
+/**
+ * Load and mount a user-imported embedded GLB on a door leaf or window opening.
+ */
+export function mountEmbeddedOpeningGlb(
+  parent: THREE.Object3D,
+  asset: EmbeddedAssetV2 | undefined,
+  name: string,
+  tracker: ResourceTracker,
+  place: (instance: THREE.Group, bounds: ArchAssetBounds) => void,
+): void {
+  const url = validEmbeddedGlbUrl(asset)
+  if (!url || tracker.isDisposed()) return
+  const task = (async () => {
+    const manager = new THREE.LoadingManager().setURLModifier(resourceUrl => {
+      if (resourceUrl.startsWith('data:') || resourceUrl.startsWith('blob:')) return resourceUrl
+      throw new Error('Opening GLB dependencies must be embedded')
+    })
+    const loader = new GLTFLoader(manager)
+    const decoder = await getOpeningMeshoptDecoder()
+    if (decoder) loader.setMeshoptDecoder(decoder as Parameters<GLTFLoader['setMeshoptDecoder']>[0])
+    const gltf = await loader.loadAsync(url)
+    if (tracker.isDisposed()) return
+    const bounds = archBounds(gltf.scene)
+    if (bounds.size.x <= 1e-4 || bounds.size.y <= 1e-4 || bounds.size.z <= 1e-4) return
+    const instance = tracker.trackObject(gltf.scene)
+    instance.name = name
+    instance.userData.ignorePlacement = true
+    const wallId = parent.userData.wallId
+    const normal = parent.userData.exteriorWallNormal
+    const pickTarget = parent.userData.pickTarget
+    instance.traverse(node => {
+      node.userData.ignorePlacement = true
+      if (pickTarget !== undefined) node.userData.pickTarget = pickTarget
+      if (node instanceof THREE.Mesh) {
+        node.castShadow = true
+        node.receiveShadow = true
+        if (wallId !== undefined) node.userData.wallId = wallId
+        if (normal !== undefined) node.userData.exteriorWallNormal = normal
+      }
+    })
+    try {
+      const ready = prepareArchitectureDetail(parent, instance)
+      if (ready) await ready
+    } catch { return }
+    if (tracker.isDisposed()) return
+    place(instance, bounds)
+    parent.add(instance)
+  })().catch(() => {
+    // Keep procedural opening geometry if embedded GLB fails to decode.
+  })
+  trackDetail(parent, task)
 }

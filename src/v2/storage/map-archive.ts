@@ -1,7 +1,7 @@
 import { strToU8, zipSync, type Zippable } from 'fflate'
 import { z } from 'zod'
 import { assertSafeJsonKeys, getMapTokenAssetIds, parseWorldBlueprint, retainFloorAssemblies, sha256Bytes,
-  streetPatternAssets, type WorldDocumentV2 } from '@sceneweave/core'
+  streetPatternAssets, type OpeningAssetRefV2, type SurfaceAssetRefV2, type WorldDocumentV2 } from '@sceneweave/core'
 import { assertArchiveSize, assetExtensions, dataUrlFromBytes, readBinary, unpackArchive, verifyBinaryBytes } from './archive-io.js'
 import {
   parseMapContainerV2, parseMapLinkV2, resolveMapLocation, type MapContainerV2, type MapDirectoryImportV2,
@@ -69,14 +69,36 @@ function scopedWorld(world: WorldDocumentV2, floorId?: string) {
   if (!doc.floors.length) throw new Error('所选楼层已被移除。')
   const ids = new Set<string>()
   const use = (id: string | undefined) => { if (id) ids.add(id) }
+  const useSurfaceRef = (ref: SurfaceAssetRefV2 | null | undefined) => {
+    if (ref?.source === 'embedded') use(ref.assetId)
+  }
+  const useOpeningRef = (ref: OpeningAssetRefV2 | null | undefined) => {
+    if (ref?.source === 'embedded') {
+      use(ref.modelAssetId)
+      use(ref.textureAssetId)
+    }
+  }
   // Extension metadata and pose variants may also refer to embedded images or meshes.
   const gather = (value: unknown) => {
     if (typeof value === 'string' && Object.hasOwn(world.assets, value)) use(value)
     else if (value && typeof value === 'object') for (const child of Object.values(value)) gather(child)
   }
   for (const floor of doc.floors) use(floor.underlay?.assetId)
-  for (const room of doc.rooms) use(room.floorTextureAssetId)
-  for (const area of doc.terrainAreas) use(area.textureAssetId)
+  for (const building of doc.buildings) useSurfaceRef(building.roof.surfaceAssetRef)
+  for (const room of doc.rooms) {
+    use(room.floorTextureAssetId)
+    useSurfaceRef(room.surfaceAssetRef)
+    useSurfaceRef(room.frontage?.roof.surfaceAssetRef)
+  }
+  for (const wall of doc.walls) {
+    useSurfaceRef(wall.surfaceAssetRef)
+    for (const opening of wall.openings) useOpeningRef(opening.assetRef)
+  }
+  for (const area of doc.terrainAreas) {
+    use(area.textureAssetId)
+    useSurfaceRef(area.surfaceAssetRef)
+  }
+  for (const path of doc.paths) useSurfaceRef(path.surfaceAssetRef)
   for (const prop of doc.props) {
     use(prop.textureAssetId)
     use(prop.sideTextureAssetId)

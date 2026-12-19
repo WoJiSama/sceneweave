@@ -1,6 +1,6 @@
 import { ArrowRight, ArrowUpRight, Box, ChessKnight, ClipboardPaste, FolderOpen, ImagePlus, Map, Plus, Sparkles, Upload } from 'lucide-react'
 import { useEffect, useRef } from 'react'
-import type { ChangeEvent, KeyboardEvent } from 'react'
+import type { ChangeEvent, KeyboardEvent, ReactNode } from 'react'
 import { StudioMapDirectory } from './StudioMapDirectory.js'
 import type { StudioMapDirectoryProps } from './StudioMapDirectory.js'
 import { StudioTokenHome, type StudioTokenHomeProps } from './StudioTokenHome.js'
@@ -9,9 +9,9 @@ import { useHomeIntent, type HomeIntentHandlers } from './studio-loading.js'
 import { innPlan, type StarterShowcaseKey } from './studio-types.js'
 import { showcaseGroups, showcases, type ShowcaseGroup, type ShowcaseProgress } from './studio-showcases.js'
 
-const tabs = ['maps', 'tokens'] as const
+const tabs = ['maps', 'tokens', 'assets'] as const
 export type HomeTab = typeof tabs[number]
-const tabLabels: Record<HomeTab, string> = { maps: '地图工坊', tokens: 'Token 棋子' }
+const tabLabels: Record<HomeTab, string> = { maps: '地图工坊', tokens: 'Token 棋子', assets: '素材库' }
 
 export interface HomeGallery {
   category: ShowcaseGroup
@@ -41,6 +41,7 @@ interface StudioHomeProps {
   recentMap?: { id: string; name: string }
   onOpenGenerator: () => void
   onOpenBlueprintImport: () => void
+  assetsSlot?: ReactNode
 }
 
 export function StudioShowcases({ disabled, category, onChangeCategory, intent, onOpenShowcase, onDownloadShowcase, heading }: {
@@ -91,9 +92,11 @@ export function StudioHome(props: StudioHomeProps) {
   const importContainer = useRef<string | null>(null)
   const isBusy = Boolean(props.busyLabel)
   const mapsActive = props.tab === 'maps'
+  const tokensActive = props.tab === 'tokens'
+  const assetsActive = props.tab === 'assets'
   const recentMap = props.recentMap
   const mapIntent = useHomeIntent(props.prefetchMaps, mapsActive && !isBusy && !props.modalOpen)
-  const tokenIntent = useHomeIntent(props.prefetchTokens, !mapsActive && !isBusy && !props.modalOpen)
+  const tokenIntent = useHomeIntent(props.prefetchTokens, tokensActive && !isBusy && !props.modalOpen)
 
   const returnFocus = useRef<HTMLButtonElement | null>(null)
   useEffect(() => {
@@ -105,9 +108,12 @@ export function StudioHome(props: StudioHomeProps) {
   }, [props.modalOpen, isBusy])
 
   function navigateTabs(event: KeyboardEvent<HTMLDivElement>) {
+    const index = tabs.indexOf(props.tab)
     let next: HomeTab
-    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') next = mapsActive ? 'tokens' : 'maps'
-    else if (event.key === 'Home' || event.key === 'End') next = event.key === 'Home' ? 'maps' : 'tokens'
+    if (event.key === 'ArrowLeft') next = tabs[(index - 1 + tabs.length) % tabs.length]
+    else if (event.key === 'ArrowRight') next = tabs[(index + 1) % tabs.length]
+    else if (event.key === 'Home') next = tabs[0]
+    else if (event.key === 'End') next = tabs[tabs.length - 1]
     else return
 
     event.preventDefault()
@@ -139,7 +145,7 @@ export function StudioHome(props: StudioHomeProps) {
           </span>
           <div className="sw-home-tabs" role="tablist" aria-label="工坊分类" onKeyDown={navigateTabs}>
             {tabs.map(tab => {
-              const Icon = tab === 'maps' ? Map : ChessKnight
+              const Icon = tab === 'maps' ? Map : tab === 'tokens' ? ChessKnight : Box
               return <button key={tab} type="button" role="tab" id={`sw-home-tab-${tab}`} aria-controls={`sw-home-panel-${tab}`}
                 aria-selected={props.tab === tab} tabIndex={props.tab === tab ? 0 : -1} onClick={() => props.onChangeTab(tab)}>
                 <Icon size={17} aria-hidden="true" />{tabLabels[tab]}
@@ -147,11 +153,12 @@ export function StudioHome(props: StudioHomeProps) {
             })}
           </div>
           <button className="sw-home-jump" type="button" onClick={() => {
-            const heading = document.getElementById(mapsActive ? 'sw-projects-heading' : 'sw-token-library')
+            const targetId = mapsActive ? 'sw-projects-heading' : tokensActive ? 'sw-token-library' : 'sw-asset-library-home'
+            const heading = document.getElementById(targetId)
             heading?.focus({ preventScroll: true })
             heading?.scrollIntoView({ block: 'start' })
-          }} aria-label={mapsActive ? '前往本地工程库' : '前往个人棋子库'}>
-            <FolderOpen size={17} aria-hidden="true" /><span>{mapsActive ? '本地工程库' : '个人棋子库'}</span>
+          }} aria-label={mapsActive ? '前往本地工程库' : tokensActive ? '前往个人棋子库' : '前往本地素材库'}>
+            <FolderOpen size={17} aria-hidden="true" /><span>{mapsActive ? '本地工程库' : tokensActive ? '个人棋子库' : '本地素材库'}</span>
           </button>
         </div>
       </header>
@@ -219,10 +226,13 @@ export function StudioHome(props: StudioHomeProps) {
               onCreateMap={props.onOpenNewMap} onImportMap={chooseMapFile} />
           </>}
         </div>
-        <div role="tabpanel" id="sw-home-panel-tokens" aria-labelledby="sw-home-tab-tokens" hidden={mapsActive}>
-          {!mapsActive && <StudioTokenHome {...props.tokens} busy={isBusy} intent={tokenIntent}
+        <div role="tabpanel" id="sw-home-panel-tokens" aria-labelledby="sw-home-tab-tokens" hidden={!tokensActive}>
+          {tokensActive && <StudioTokenHome {...props.tokens} busy={isBusy} intent={tokenIntent}
             drafts={props.directory.directory.maps.filter(map => map.packId === 'miniatures')} />}
         </div>
+        <section id="sw-home-panel-assets" role="tabpanel" aria-labelledby="sw-home-tab-assets" hidden={!assetsActive}>
+          {assetsActive && props.assetsSlot}
+        </section>
       </div>
     </main>
   )

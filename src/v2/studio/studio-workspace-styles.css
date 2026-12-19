@@ -2,3 +2,40 @@
 @import './scenery.css';
 @import './natural-surface.css';
 @import './fluid-inspector.css';
+@import './feedback.css';
+@import './inspector/inspector.css';
+@import './asset-library-ui.css';
+
+.sw-props-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-bottom: -2px;
+}
+
+.sw-props-mode-bar .sw-segmented {
+  flex: 1;
+  min-width: 0;
+}
+
+.sw-props-mode-bar .sw-segmented button,
+.sw-props-mode-bar > .sw-button {
+  min-height: 26px;
+  padding: 2px 7px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.sw-floor-menu-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.sw-floor-menu-slot {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 38;
+}

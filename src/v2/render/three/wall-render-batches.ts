@@ -231,6 +231,10 @@ function instanceWalls(batches: Batch[], scratch: THREE.Matrix4): InstanceBatch 
   const members = batches.map(({ wall }) => ({ wall, matrix: wall.matrixWorld.clone() }))
   const proxy = new THREE.InstancedMesh(first.geometry, first.material, members.length)
   configureProxy(proxy, first, 'render-wall-instances')
+  proxy.userData.pickInstances = members.map(({ wall }) => ({
+    kind: 'wall' as const,
+    id: typeof wall.userData.wallId === 'string' ? wall.userData.wallId : '',
+  }))
   proxy.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
   // Keep instance translations relative to a nearby origin, so large world offsets retain precision.
   const origin = new THREE.Vector3().setFromMatrixPosition(members[0].matrix)

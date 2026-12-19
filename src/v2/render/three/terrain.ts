@@ -5,8 +5,8 @@ import type { BoundsMm, MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, Wo
 import { createNaturalField, createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, propContactChanges, terrainGrid as sculptGrid, usesNaturalSurfaceColor,
   type NaturalSample, type TerrainBoundsM, type TerrainProviderV2, type rainField } from '@sceneweave/terrain'
 import {
-  addBeam, addBox, addMesh, footprintRing, meshGeometry, offsetRing, openRing, pointInRing, ringArea, ringStrip, surfaceGeometry, surfaceMaterial,
-  texturedSurfaceMaterial, triangulate,
+  addBeam, addBox, addMesh, footprintRing, meshGeometry, offsetRing, openRing, pointInRing, resolveSurfaceAssetMaterial,
+  ringArea, ringStrip, surfaceGeometry, surfaceMaterial, triangulate,
 } from './architecture.js'
 import type { PlanPoint, PlanRing, ThreeThemePack } from './architecture.js'
 import { nativeRailingSpans, resolveBridgeRailings, type BridgeDeck, type BridgeRailingCoverage, type BridgeRailPose } from './bridge-railings.js'
@@ -493,7 +493,9 @@ function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terr
     tracker.trackGeometry(geometry)
     geometries.push(geometry)
     const naturalMaterial = natural && (!area || usesNaturalSurfaceColor(area)) ? natural.apply(geometry) : undefined
-    const material = naturalMaterial ?? texturedSurfaceMaterial(groundMaterial(pickPack(area?.packId), area).triple, tracker, view, area?.textureAssetId, mode, [3, 3], 0.5)
+    const material = naturalMaterial ?? resolveSurfaceAssetMaterial(
+      groundMaterial(pickPack(area?.packId), area).triple, area?.surfaceAssetRef, view, tracker, mode, area?.textureAssetId, [3, 3], 0.5,
+    )
     if (!naturalMaterial) {
       tintGround(geometry, view.floor.elevationMm / 1000)
       material.vertexColors = true
@@ -501,7 +503,10 @@ function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terr
     const mesh = addMesh(group, 'terrain-ground', geometry, material)
     mesh.castShadow = false
     if (naturalMaterial) mesh.userData.naturalSurface = true
-    if (area) mesh.userData.terrainId = area.id
+    if (area) {
+      mesh.userData.terrainId = area.id
+      mesh.userData.pickTarget = { kind: 'terrainArea' as const, id: area.id }
+    }
   }
   const outline = yield* cutGround(view, ground, water, grid, pickPack, cache, { landHeight, addGround })
   if (!outline) return
@@ -1048,13 +1053,16 @@ function tileInPlan(geometry: THREE.BufferGeometry, [tileX, tileZ]: [number, num
 
 function buildRoad(
   group: THREE.Group, path: PathV2, curve: PathCurve, groundHeight: GroundHeight, joins: RoadJoins,
-  pack: ThreeThemePack, tracker: ResourceTracker, groundFacets?: RoadGround, spacing = 0.23, natural?: NaturalGround,
+  pack: ThreeThemePack, tracker: ResourceTracker, view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode,
+  groundFacets?: RoadGround, spacing = 0.23, natural?: NaturalGround,
 ): void {
   const width = path.widthMm / 1000
   const datum = path.elevationMm / 1000
   const groundAt = (x: number, z: number) => Math.max(datum, groundHeight(x, z) ?? datum)
   const { triple, town } = groundMaterial(pack, path)
-  const material = surfaceMaterial(triple, tracker)
+  const material = path.surfaceAssetRef
+    ? resolveSurfaceAssetMaterial(triple, path.surfaceAssetRef, view, tracker, surfaceTextureMode)
+    : surfaceMaterial(triple, tracker)
   const geometry = (span: number, lift: number, feather = false) => roadGeometry(curve, span, lift, joins, groundAt, spacing,
     triple.repeatMeters, groundFacets, feather)
   natural?.featherRoad(material, width, !town && path.material === 'path-gravel')
@@ -1063,6 +1071,7 @@ function buildRoad(
   if (town) tileInPlan(deck, triple.repeatMeters)
   const road = addMesh(group, 'road-ribbon', deck, material)
   road.userData.pathId = path.id
+  road.userData.pickTarget = { kind: 'path' as const, id: path.id }
   road.castShadow = false
   const edgeWidth = width + roadEdgeWidth * 2
   const edgeGeometry = geometry(edgeWidth, 0.008)
@@ -1072,6 +1081,7 @@ function buildRoad(
   if (!natural) edge.color.multiplyScalar(0.75)
   const frame = addMesh(group, 'road-soft-edges', edgeGeometry, edge)
   frame.userData.pathId = path.id
+  frame.userData.pickTarget = { kind: 'path' as const, id: path.id }
   if (natural) frame.userData.naturalSurface = true
   frame.castShadow = false
 }
@@ -1106,19 +1116,22 @@ function bridgeDeck(path: PathV2, curve: PathCurve, groundHeight: GroundHeight):
 
 function buildBridge(
   group: THREE.Group, deck: BridgeDeck, pierBottom: number, pack: ThreeThemePack, tracker: ResourceTracker,
-  groundHeight: GroundHeight, occupied?: BridgeRailingCoverage,
+  groundHeight: GroundHeight, view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode, occupied?: BridgeRailingCoverage,
 ): void {
   const { path, curve, length, width, widthAt, pointAt } = deck
   const bridgeStyle = pack.getBridgeStyle?.()
   const bridge = new THREE.Group()
   bridge.name = 'timber-bridge'
   bridge.userData.pathId = path.id
+  bridge.userData.pickTarget = { kind: 'path' as const, id: path.id }
   group.add(bridge)
   const approachLength = Math.min(0.9, length * 0.20)
   const deckStart = approachLength
   const deckEnd = length - approachLength
   const triple = pack.getSurfaceMaterial(THREE, path.material)
-  const timber = surfaceMaterial(triple, tracker)
+  const timber = path.surfaceAssetRef
+    ? resolveSurfaceAssetMaterial(triple, path.surfaceAssetRef, view, tracker, surfaceTextureMode)
+    : surfaceMaterial(triple, tracker)
   const oak = tracker.trackMaterial(timber.clone())
   oak.color.multiplyScalar(0.46)
   const spread = bridgeStyle?.plankToneSpread
@@ -1303,7 +1316,10 @@ function solidDeckGeometry(sections: PathSectionMm[], height: (section: PathSect
   return meshGeometry(positions, uvs, indices)
 }
 
-function buildInclinedPath(group: THREE.Group, path: PathV2, datum: number, pack: ThreeThemePack, tracker: ResourceTracker): void {
+function buildInclinedPath(
+  group: THREE.Group, path: PathV2, datum: number, pack: ThreeThemePack, tracker: ResourceTracker,
+  view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode,
+): void {
   const deck = measurePathDeckMm(path)
   if (!deck) return
   const from = deck.fromElevationMm / 1000
@@ -1315,10 +1331,13 @@ function buildInclinedPath(group: THREE.Group, path: PathV2, datum: number, pack
   // The first and last tread surfaces meet their authored landings in either direction.
   const treadTop = (i: number) => THREE.MathUtils.lerp(from, to, i / (count - 1))
   const triple = pack.getSurfaceMaterial(THREE, path.material)
-  const material = surfaceMaterial(triple, tracker)
+  const material = path.surfaceAssetRef
+    ? resolveSurfaceAssetMaterial(triple, path.surfaceAssetRef, view, tracker, surfaceTextureMode)
+    : surfaceMaterial(triple, tracker)
   const solid = new THREE.Group()
   solid.name = path.kind
   solid.userData.pathId = path.id
+  solid.userData.pickTarget = { kind: 'path' as const, id: path.id }
   group.add(solid)
   for (const [i, span] of deck.split(count).entries()) {
     const height = stairs ? () => treadTop(i) : grade
@@ -1506,7 +1525,9 @@ export function* buildTerrainSteps(
       yield
       const naturalArea = natural && usesNaturalSurfaceColor(area) ? natural : undefined
       const triple = naturalArea ? undefined : groundMaterial(pickPack(area.packId), area).triple
-      const fallback = triple && texturedSurfaceMaterial(triple, tracker, view, area.textureAssetId, surfaceTextureMode, [3, 3], 0.5)
+      const fallback = triple && resolveSurfaceAssetMaterial(
+        triple, area.surfaceAssetRef, view, tracker, surfaceTextureMode, area.textureAssetId, [3, 3], 0.5,
+      )
       const finish = (geometry: THREE.BufferGeometry) => {
         if (naturalArea) return naturalArea.apply(geometry)
         // Keep the same shader as the tinted relief through the first
@@ -1536,6 +1557,7 @@ export function* buildTerrainSteps(
           const geometry = surfaceGeometry(piece, y, triple?.repeatMeters)
           const mesh = addMesh(group, 'terrain-ground', geometry, finish(geometry))
           mesh.userData.terrainId = area.id
+          mesh.userData.pickTarget = { kind: 'terrainArea' as const, id: area.id }
           mesh.castShadow = false
           if (naturalArea) mesh.userData.naturalSurface = true
         }
@@ -1545,6 +1567,7 @@ export function* buildTerrainSteps(
           if (triple) tileInPlan(strip, triple.repeatMeters)
           const bevel = addMesh(group, 'sloped-ground-skirt', strip, finish(strip))
           bevel.userData.terrainId = area.id
+          bevel.userData.pickTarget = { kind: 'terrainArea' as const, id: area.id }
           if (naturalArea) bevel.userData.naturalSurface = true
         }
         if (y > plinthTop) {
@@ -1573,6 +1596,11 @@ export function* buildTerrainSteps(
   }
   yield
   yield* fluid.mount(group, (x, z) => groundHeight(x, z) ?? datum, grid && { ...grid, recordStageEdge: (x, z) => recordStageEdge(grid, x, z) }, landHeight)
+  for (const surface of fluid.surfaces) {
+    if (typeof surface.userData.fluidAreaId === 'string') {
+      surface.userData.pickTarget = { kind: 'terrainArea' as const, id: surface.userData.fluidAreaId }
+    }
+  }
   yield
   let plinth: TerrainScene['plinth']
   if (includePlinth && sampled && grid) {
@@ -1593,14 +1621,14 @@ export function* buildTerrainSteps(
     if (path.widthMm <= 0) continue
     const effectivePack = pickPack(path.packId)
     if (path.kind === 'stairs' || path.kind === 'ramp') {
-      buildInclinedPath(group, path, datum, effectivePack, tracker)
+      buildInclinedPath(group, path, datum, effectivePack, tracker, view, surfaceTextureMode)
       continue
     }
     const curve = curves.get(path)
     if (!curve) continue
     const deck = decksByPath.get(path)
-    if (deck) buildBridge(group, deck, pierBottom, effectivePack, tracker, groundHeight, bridgeRails.occupied.get(deck))
-    else buildRoad(group, path, curve, groundHeight, joins.get(path) ?? [undefined, undefined], effectivePack, tracker, roadSurface,
+    if (deck) buildBridge(group, deck, pierBottom, effectivePack, tracker, groundHeight, view, surfaceTextureMode, bridgeRails.occupied.get(deck))
+    else buildRoad(group, path, curve, groundHeight, joins.get(path) ?? [undefined, undefined], effectivePack, tracker, view, surfaceTextureMode, roadSurface,
       Math.min(0.23, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000), natural)
   }
   tracker.trackObject(group)

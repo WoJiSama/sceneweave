@@ -1,5 +1,5 @@
 import polygonClipping, { type MultiPolygon, type Polygon } from 'polygon-clipping'
-import { propRotationAxes, wallLengthMm, type PathV2, type PointMm, type WallV2, type WorldViewV2 } from '@sceneweave/core'
+import { effectiveOpeningBlocksMovement, propRotationAxes, wallLengthMm, type PathV2, type PointMm, type WallV2, type WorldViewV2 } from '@sceneweave/core'
 import { createTerrainProvider, terrainAreaOrder, terrainOriginMm, terrainPathSpans, type PlanBounds, type TerrainProviderV2 } from './provider.js'
 
 export interface WorldKitColliderV2 {
@@ -36,13 +36,13 @@ function wallBoxes(wall: WallV2, emit: EmitBox): void {
   const solidWall = (from: number, to: number) => segment(from, to, 'wall:' + wall.id + ':' + wallPart++, 'wall', base, base + wall.heightMm)
   let cursor = 0
   for (const opening of wall.openings.toSorted((a, b) => a.centerOffsetMm - b.centerOffsetMm)) {
-    if (opening.kind !== 'door') continue
-    const closed = opening.state === 'closed' || opening.locked
-    if (opening.secret && !closed) continue
+    const blocks = effectiveOpeningBlocksMovement(opening)
+    if (opening.kind === 'window' && blocks) continue
+    if (opening.secret && !opening.revealed) continue
     const from = Math.max(0, opening.centerOffsetMm - opening.widthMm / 2)
     const to = Math.min(length, opening.centerOffsetMm + opening.widthMm / 2)
     solidWall(cursor, from)
-    if (closed) segment(from, to, 'door:' + opening.id, 'door', base + opening.sillMm, base + opening.sillMm + opening.heightMm)
+    if (blocks) segment(from, to, 'door:' + opening.id, 'door', base + opening.sillMm, base + opening.sillMm + opening.heightMm)
     cursor = Math.max(cursor, to)
   }
   solidWall(cursor, length)

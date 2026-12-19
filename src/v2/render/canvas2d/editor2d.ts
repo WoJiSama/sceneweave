@@ -1,8 +1,8 @@
 import {
-  bridgeRailIds, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
+  bridgeRailIds, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, diagnoseRoomBoundaryFailureMm, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
   getTokenFootprintMm, isFluidGuideInsideMm, isLayerLocked, MAX_BRUSH_STROKE_POINTS, MAX_FLUID_BANK_OVERRIDES, MAX_NATURAL_STROKE_POINTS,
   isSimplePolygonMm, measurePathDeckMm, pointInPolygonMm, polygonAreaMm2, polylineLengthMm, propRotationAxes,
-  previewRoomBoundaryMm, resizeWallWithOpenings, resolveFluidSettings, sameJsonValue, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
+  resizeWallWithOpenings, resolveFluidSettings, sameJsonValue, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
   strokeFluidFootprintMm, strokeFootprintMm, transformFluidSettingsMm, WALL_SNAP_MM,
 } from '@sceneweave/core'
 import type {
@@ -453,7 +453,7 @@ type GeometryChange =
 
 type GeometryGesture = {
   kind: 'geometry'; pointerId: number; selection: HitResult2D; handle?: SelectionHandle2D
-  startMm: PointMm; startPx: ScreenPoint; clickHit?: HitResult2D; change?: GeometryChange; hud?: string; guide?: SnapGuide2D
+  startMm: PointMm; startPx: ScreenPoint; clickHit?: HitResult2D; change?: GeometryChange; hud?: string; guide?: SnapGuide2D; invalidReason?: string
 }
 type BrushStroke = { widthMm: number; river: boolean; result?: StrokeFootprintMm & { centerlineMm?: PointMm[] } }
 type StrokeGesture = {
@@ -462,7 +462,7 @@ type StrokeGesture = {
 type Gesture =
   | GeometryGesture | StrokeGesture | FluidCanvasGesture
   | TerrainSculptGesture | NaturalBrushGesture
-  | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm; moved?: boolean; click?: HitResult2D[]; place?: boolean; context?: boolean }
+  | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm; moved?: boolean; click?: HitResult2D[]; place?: boolean; context?: boolean; lockedWarning?: boolean }
   | { kind: 'draw'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; straightPath: boolean }
   | { kind: 'sightline'; pointerId: number; startMm: PointMm; propId: Id; transform: PropPlanTransform }
   | { kind: 'marquee'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; hit: HitResult2D | null; additive: boolean; bounds?: BoundsMm }
@@ -503,6 +503,8 @@ const defaultPanZoom = 50
 const DEFAULT_MIN_ZOOM = 8
 const MAX_ZOOM = 260
 const TAP_PX = 5
+const MIN_POLYGON_AREA_MM2 = 10_000
+const OPENING_MARGIN_MM = 50
 
 const brushIssues = {
   hole: '笔划围成孔洞，可分段绘制',
@@ -1316,7 +1318,85 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private get canDragStraightPath(): boolean {
-    return !this.draftPoints.length && this.isRoadOrBridgeDraft
+    return !this.draftPoints.length && isPathTool(this.tool) && this.drawsClicks
+  }
+
+  private formatStepLabel(): string {
+    const step = this.editingStep()
+    if (step <= 0) return '自由'
+    if (step >= 1000 && step % 1000 === 0) return `${step / 1000} m`
+    if (step >= 100) return `${(step / 1000).toFixed(step % 100 === 0 ? 1 : 2)} m`
+    return `${step} mm`
+  }
+
+  private diagnoseAreaFailure(tool: RectTool, points: readonly PointMm[], roomId?: Id): string {
+    if (tool === 'room') {
+      const diagnosis = diagnoseRoomBoundaryFailureMm(points, this.floorWalls, {
+        editingRoomId: roomId,
+        minAreaMm2: MIN_POLYGON_AREA_MM2,
+      })
+      if (!diagnosis.boundary) return diagnosis.reason
+    }
+    if (points.length < 3) return '绘制轮廓过短（至少需要 3 个顶点），请拖出更大范围后重试。'
+    if (polygonAreaMm2(points) < MIN_POLYGON_AREA_MM2) return '绘制范围过小（面积小于 0.01 m²），请拖大一些后重试。'
+    if (!isSimplePolygonMm(points)) return '轮廓存在自交或重叠边，请重新绘制不交叉的闭合区域。'
+    return '轮廓无法闭合，请调整顶点位置后重试。'
+  }
+
+  private diagnoseDraftFinishFailure(): string {
+    const tool = this.tool
+    const closed = isRectTool(tool)
+    const minPoints = closed ? 3 : this.extendingPathId ? 1 : 2
+    const count = this.extendingPathId ? this.draftPoints.length - 1 : this.draftPoints.length
+    if (count < minPoints) return `还需至少 ${minPoints - count} 个顶点才能完成`
+    if (closed) {
+      if (tool === 'room' && !this.draftBoundary) return this.diagnoseAreaFailure('room', this.draftPoints)
+      if (polygonAreaMm2(this.draftPoints) < MIN_POLYGON_AREA_MM2 || !isSimplePolygonMm(this.draftPoints)) {
+        return '轮廓自交或面积小于 0.01 m²'
+      }
+    }
+    return '当前轮廓无法完成，请检查顶点后重试。'
+  }
+
+  private diagnoseWallResizeFailure(startMm: PointMm, endMm: PointMm): { hud: string; toast: string } {
+    if (distance(startMm, endMm) < 200) {
+      return { hud: '墙长不能小于 0.2 米', toast: '墙长不能小于 0.2 米。' }
+    }
+    return { hud: '墙体过短，放不下已有门窗', toast: '墙体过短，无法容纳已有门窗，请保留足够长度或先移除门窗。' }
+  }
+
+  private isHitLocked(view: WorldViewV2, hit: HitResult2D): boolean {
+    if (this.callbacks.isSelectionLocked?.(hit)) return true
+    switch (hit.kind) {
+      case 'prop':
+      case 'light':
+      case 'note':
+        return !!this.movables.get(hit.id)?.locked
+      case 'wall': {
+        const wall = view.walls.find(item => item.id === hit.id)
+        return !!wall && isLayerLocked(view, wall.layerId)
+      }
+      case 'opening': {
+        const wall = view.walls.find(item => item.id === hit.wallId)
+        return !!wall && isLayerLocked(view, wall.layerId)
+      }
+      case 'room': {
+        const room = view.rooms.find(item => item.id === hit.id)
+        return !!room && isLayerLocked(view, room.layerId)
+      }
+      case 'path': {
+        const path = view.paths.find(item => item.id === hit.id)
+        return !!path && isLayerLocked(view, path.layerId)
+      }
+      case 'terrainArea': {
+        const area = view.terrainAreas.find(item => item.id === hit.id)
+        return !!area && isLayerLocked(view, area.layerId)
+      }
+      case 'privacyMask': {
+        const mask = this.sourceMasks?.find(item => item.id === maskSourceId(hit.id))
+        return !!mask && isLayerLocked(view, mask.layerId)
+      }
+    }
   }
 
   private pointDraftGuide(screen: ScreenPoint): SnapGuide2D {
@@ -1380,17 +1460,22 @@ export class SceneweaveCanvas2DEditor {
     else if (isRectTool(this.tool)) {
       const polygonMm = smoothStrokePoints(g.points, true)
       if (this.areaBoundary(this.tool, polygonMm)) this.callbacks.onCreate?.({ tool: this.tool, polygonMm })
-    } else if (isPathTool(this.tool)) this.createPath(this.tool, smoothStrokePoints(g.points, false))
+      else this.callbacks.onDrawingError?.(this.diagnoseAreaFailure(this.tool, polygonMm))
+    } else if (isPathTool(this.tool)) {
+      const smoothed = smoothStrokePoints(g.points, false)
+      if (smoothed.length < 2) this.callbacks.onDrawingError?.('绘制路径过短，请拖出更长线段后再松手。')
+      else this.createPath(this.tool, smoothed)
+    }
   }
 
-  private openingAt(screen: ScreenPoint, kind: 'door' | 'window'): OpeningPreview2D | null {
+  private openingPreviewAt(screen: ScreenPoint, kind: 'door' | 'window'): { preview: OpeningPreview2D; error?: string } | null {
     if (!this.view) return null
     const widthMm = positiveMm(this.toolConfig.openingWidthMm, kind === 'door' ? 900 : 1000)
     const point = unproject(screen, this.viewport)
     const max = Math.min(900, 13000 / this.viewport.zoomPxPerM)
     const midpointTolerance = this.snapMode === 'smart' && this.snapToEdges ? snapToleranceMm(this.viewport.zoomPxPerM) : 0
     let best: { separation: number; preview: OpeningPreview2D } | undefined
-    let blocked: { separation: number; preview: OpeningPreview2D } | undefined
+    let blocked: { separation: number; preview: OpeningPreview2D; error: string } | undefined
     for (const wall of queryWalls(this.view.walls, pointBounds(point), max)) {
       const projection = projectToSegment(point, wall.startMm, wall.endMm)
       if (!projection) continue
@@ -1405,10 +1490,23 @@ export class SceneweaveCanvas2DEditor {
       const atMidpoint = !!midpoint && Math.abs(midpoint.centerOffsetMm - offset) < 1 && distance(point, midpoint.pointMm) <= midpointTolerance
       const fit = locked ? null : atMidpoint ? midpoint : fitOpening(wall, snap, widthMm)
       if (!fit) {
-        if (!blocked || separation < blocked.separation) blocked = { separation, preview: {
-          guide: { pointMm: snap.pointMm, fromMm: point, segments, invalid: true },
-          hud: { pointMm: snap.pointMm, text: locked ? '墙体已锁定' : '此处放不下门窗' },
-        } }
+        if (!blocked || separation < blocked.separation) {
+          const tooShort = !locked && projection.length < widthMm + 2 * OPENING_MARGIN_MM
+          const hudText = locked ? '墙体已锁定' : tooShort ? '墙体过短，放不下门窗' : '此处与已有门窗重叠'
+          const error = locked
+            ? '所在墙体或图层已锁定，解锁后才能添加门窗。'
+            : tooShort
+              ? '该段墙体过短，无法放下当前宽度的门窗（两端各需留 5 cm 墙垛）。'
+              : '此处与已有门窗重叠，请挪到墙体空余位置。'
+          blocked = {
+            separation,
+            error,
+            preview: {
+              guide: { pointMm: snap.pointMm, fromMm: point, segments, invalid: true },
+              hud: { pointMm: snap.pointMm, text: hudText },
+            },
+          }
+        }
         continue
       }
       const landingDistance = distance(point, fit.pointMm)
@@ -1418,7 +1516,13 @@ export class SceneweaveCanvas2DEditor {
         hud: { pointMm: fit.pointMm, text: `宽 ${lengthLabel(widthMm)} · 距近端 ${lengthLabel(Math.min(fit.centerOffsetMm, projection.length - fit.centerOffsetMm))}` },
       } }
     }
-    return best?.preview ?? blocked?.preview ?? null
+    if (best) return { preview: best.preview }
+    if (blocked) return { preview: blocked.preview, error: blocked.error }
+    return null
+  }
+
+  private openingAt(screen: ScreenPoint, kind: 'door' | 'window'): OpeningPreview2D | null {
+    return this.openingPreviewAt(screen, kind)?.preview ?? null
   }
 
   private pathWidth(): number {
@@ -1435,8 +1539,14 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private areaBoundary(tool: RectTool, points: readonly PointMm[], roomId?: Id): readonly PointMm[] | null {
+    if (tool === 'room') {
+      return diagnoseRoomBoundaryFailureMm(points, this.floorWalls, {
+        editingRoomId: roomId,
+        minAreaMm2: MIN_POLYGON_AREA_MM2,
+      }).boundary
+    }
     if (!isSimplePolygonMm(points)) return null
-    return tool === 'room' && this.floorWalls.length ? previewRoomBoundaryMm(points, this.floorWalls, roomId) : points
+    return points
   }
 
   private expansionFor(points: readonly PointMm[], pointMm: PointMm): PreviewOverlay2D['expansion'] {
@@ -1541,7 +1651,18 @@ export class SceneweaveCanvas2DEditor {
         return closed ? { kind: 'polygon', pointsMm: boundary, hud, expansion, freehand: true }
           : { kind: 'polyline', pointsMm: boundary, widthMm: this.pathWidth(), hud, expansion, freehand: true }
       }
-      return { sketch: { pointsMm: samples, freehand: true, invalid: closed && samples.length >= 3 } }
+      const invalid = closed && samples.length >= 3
+      const hudText = invalid
+        ? tool === 'room'
+          ? this.diagnoseAreaFailure('room', smoothed)
+          : polygonAreaMm2(smoothed) < MIN_POLYGON_AREA_MM2 ? '面积小于 0.01 m²，请拖大一些'
+            : !isSimplePolygonMm(smoothed) ? '轮廓存在自交，请避免交叉'
+              : '与现有墙体或门窗冲突'
+        : !closed && samples.length >= 2 ? '绘制路径过短，请继续拖动' : undefined
+      return {
+        sketch: { pointsMm: samples, freehand: true, invalid },
+        hud: hudText ? { pointMm: cursorMm, text: hudText } : undefined,
+      }
     }
     if (this.drawsClicks) {
       if (isPathTool(tool)) return this.previewPathDraft(screen)
@@ -1562,8 +1683,12 @@ export class SceneweaveCanvas2DEditor {
       const from = samePoint(target?.pointMm ?? last, last) ? points.at(-2) ?? last : last
       const measureFrom = tool === 'room' && boundary ? boundaryGuide({ pointMm: from }, boundary).pointMm : from
       const segment = lengthLabel(distance(measureFrom, pointMm))
-      const text = invalid ? '轮廓无法闭合' : closed ? boundary ? `${segment} · ${areaLabel(boundary)}` : segment
-        : `${segment} · 累计 ${lengthLabel(polylineLengthMm(pointsMm))}`
+      const text = invalid
+        ? tool === 'room' && pointsMm.length >= 3 && !boundary
+          ? this.diagnoseAreaFailure('room', pointsMm)
+          : '轮廓无法闭合'
+        : closed ? boundary ? `${segment} · ${areaLabel(boundary)}` : segment
+          : `${segment} · 累计 ${lengthLabel(polylineLengthMm(pointsMm))}`
       const hud = cursorMm ? { pointMm, text } : undefined
       return { sketch: { pointsMm: boundary ?? points, cursorMm: boundary ? undefined : end, closed,
         placedPointsMm: points.map((p, index) => {
@@ -1599,9 +1724,18 @@ export class SceneweaveCanvas2DEditor {
       if (isRectTool(tool)) {
         const polygon = rectangle(startMm, endMm)
         const validSize = startMm.x !== endMm.x && startMm.y !== endMm.y
+        const dragged = distance(gesture.startPx, screen) > TAP_PX
+        if (!validSize && dragged) {
+          return {
+            sketch: { pointsMm: polygon, closed: true, invalid: true },
+            guide: { ...guide, invalid: true },
+            hud: { pointMm: endMm, text: `宽或高被吸附为 0（当前步长 ${this.formatStepLabel()}）` },
+          }
+        }
         const boundary = validSize ? this.resolveRectangle(tool, polygon) : null
         if (validSize && !boundary) return { sketch: { pointsMm: polygon, closed: true, invalid: true },
-          guide: { ...guide, invalid: true }, hud: { pointMm: endMm, text: '轮廓无法闭合' } }
+          guide: { ...guide, invalid: true },
+          hud: { pointMm: endMm, text: tool === 'room' ? this.diagnoseAreaFailure('room', polygon) : '轮廓无法闭合' } }
         if (boundary && (boundary.length !== polygon.length || boundary.some((point, i) => !samePoint(point, polygon[i])))) {
           const resolvedGuide = boundaryGuide(guide, boundary)
           const xs = boundary.map(point => point.x), ys = boundary.map(point => point.y)
@@ -1654,33 +1788,64 @@ export class SceneweaveCanvas2DEditor {
         if (!samePoint(gesture.startMm, endMm)) {
           this.clearPointDraft()
           this.createPath(tool, [gesture.startMm, endMm])
+        } else {
+          this.callbacks.onDrawingError?.('线段过短，起终点被吸附到同一位置。请拖长一些或按住 Alt 自由绘制。')
         }
+      } else {
+        this.callbacks.onDrawingError?.('点击时鼠标移动过大未落点，请原地轻点放置。')
       }
       return
     }
     if (tool === 'door' || tool === 'window') {
-      if (distance(gesture.startPx, point) > TAP_PX) return
-      const snap = this.openingAt(point, tool)
-      if (snap?.kind === 'wallSnap') {
-        this.callbacks.onCreate?.({ tool, wallId: snap.wallId, centerOffsetMm: snap.centerOffsetMm, widthMm: snap.widthMm })
+      if (distance(gesture.startPx, point) > TAP_PX) {
+        this.callbacks.onDrawingError?.('点击时鼠标移动过大，请原地轻点墙体放置门窗。')
+        return
+      }
+      const result = this.openingPreviewAt(point, tool)
+      if (!result) {
+        this.callbacks.onDrawingError?.('请点击在墙体上放置门窗。')
+        return
+      }
+      if (result.preview.kind === 'wallSnap') {
+        this.callbacks.onCreate?.({ tool, wallId: result.preview.wallId, centerOffsetMm: result.preview.centerOffsetMm, widthMm: result.preview.widthMm })
+      } else if (result.error) {
+        this.callbacks.onDrawingError?.(result.error)
       }
       return
     }
     const endMm = this.drawingPoint(point, gesture.startMm).pointMm
     if (isRectTool(tool)) {
-      const polygonMm = rectangle(gesture.startMm, endMm)
-      if (gesture.startMm.x !== endMm.x && gesture.startMm.y !== endMm.y && this.resolveRectangle(tool, polygonMm)) {
-        this.callbacks.onCreate?.({ tool, polygonMm })
+      const dragPx = distance(gesture.startPx, point)
+      if (dragPx <= TAP_PX) {
+        this.callbacks.onDrawingError?.('请按住拖动拉出矩形范围')
+        return
       }
+      if (gesture.startMm.x === endMm.x || gesture.startMm.y === endMm.y) {
+        this.callbacks.onDrawingError?.(`矩形太小，宽或高被当前吸附步长（${this.formatStepLabel()}）归零。请拖大一些，或按住 Alt 临时关闭吸附自由绘制。`)
+        return
+      }
+      const polygonMm = rectangle(gesture.startMm, endMm)
+      if (!this.resolveRectangle(tool, polygonMm)) {
+        this.callbacks.onDrawingError?.(this.diagnoseAreaFailure(tool, polygonMm))
+        return
+      }
+      this.callbacks.onCreate?.({ tool, polygonMm })
       return
     }
     if (tool === 'wall') {
       if (!samePoint(gesture.startMm, endMm)) this.callbacks.onCreate?.({
         tool, startMm: gesture.startMm, endMm, thicknessMm: positiveMm(this.toolConfig.wallThicknessMm, 240),
       })
+      else if (distance(gesture.startPx, point) <= TAP_PX) this.callbacks.onDrawingError?.('请按住拖动绘制墙体线段。')
+      else this.callbacks.onDrawingError?.('线段过短，起终点被吸附到同一位置。请拖长一些或按住 Alt 自由绘制。')
       return
     }
-    if (distance(gesture.startPx, point) > TAP_PX) return
+    if (distance(gesture.startPx, point) > TAP_PX) {
+      if (tool === 'light' || tool === 'note') {
+        this.callbacks.onDrawingError?.('点击时鼠标移动过大未落点，请原地轻点放置。')
+      }
+      return
+    }
     if (tool === 'prop') {
       this.callbacks.onCreate?.({ ...(this.toolConfig.prop ?? defaultStamp), tool, positionMm: endMm, rotationDeg: this.rotationDeg })
     } else if (tool === 'light') {
@@ -1689,7 +1854,9 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private resolveRectangle(tool: RectTool, polygon: PointMm[]): readonly PointMm[] | null {
-    return tool === 'room' && this.floorWalls.length ? previewRoomBoundaryMm(polygon, this.floorWalls) : polygon
+    return tool === 'room'
+      ? diagnoseRoomBoundaryFailureMm(polygon, this.floorWalls, { minAreaMm2: MIN_POLYGON_AREA_MM2 }).boundary
+      : polygon
   }
 
   private pathExtensionSource(id: Id): PathV2 | undefined {
@@ -1788,7 +1955,11 @@ export class SceneweaveCanvas2DEditor {
 
   finishDraft(): boolean {
     const view = this.view
-    if (!this.drawsClicks || view?.audience !== 'gm' || !this.pointDraft?.canFinish) return false
+    if (!this.drawsClicks || view?.audience !== 'gm') return false
+    if (!this.pointDraft?.canFinish) {
+      if (this.draftPoints.length) this.callbacks.onDrawingError?.(this.diagnoseDraftFinishFailure())
+      return false
+    }
     if (this.extendingPathId) return this.finishPathExtension(view, this.extendingPathId)
     const tool = this.tool
     const points = this.draftPoints
@@ -1895,9 +2066,25 @@ export class SceneweaveCanvas2DEditor {
 
   private removeVertex(selection: HitResult2D, index: number): void {
     const points = this.view && entityPoints(this.view, selection, this.sourceMasks)
-    if (!points || points.length <= (selection.kind === 'path' ? 2 : 3) || !points[index]) return
+    if (!points || !points[index]) return
+    const minPoints = selection.kind === 'path' ? 2 : 3
+    if (points.length <= minPoints) {
+      this.callbacks.onDrawingError?.(selection.kind === 'path'
+        ? '路径至少需要保留 2 个顶点，无法继续删除。'
+        : '多边形至少需要保留 3 个顶点，无法继续删除。')
+      return
+    }
     const next = points.filter((_, i) => i !== index)
-    if (selection.kind !== 'path' && !isSimplePolygonMm(next)) return
+    if (selection.kind !== 'path') {
+      if (polygonAreaMm2(next) < MIN_POLYGON_AREA_MM2) {
+        this.callbacks.onDrawingError?.('删除该顶点后面积小于 0.01 m²，无法删除。')
+        return
+      }
+      if (!isSimplePolygonMm(next)) {
+        this.callbacks.onDrawingError?.('删除该顶点会导致轮廓自交，无法删除。')
+        return
+      }
+    }
     const guide = selection.kind === 'terrainArea' ? this.view?.terrainAreas.find(area => area.id === selection.id)?.fluid?.centerlineMm : undefined
     if (guide?.length && !isFluidGuideInsideMm(guide, next)) return this.callbacks.onDrawingError?.('调整后须保留水域内的引导线')
     this.focusedVertex = undefined
@@ -1910,6 +2097,7 @@ export class SceneweaveCanvas2DEditor {
       g.change = undefined
       g.hud = undefined
       g.guide = undefined
+      g.invalidReason = undefined
       return
     }
     const { selection, handle, startMm } = g
@@ -1918,6 +2106,7 @@ export class SceneweaveCanvas2DEditor {
     g.change = undefined
     g.hud = undefined
     g.guide = undefined
+    g.invalidReason = undefined
     if (selection.kind === 'opening') {
       const wall = view.walls.find(w => w.id === selection.wallId)
       const tolerance = this.snapMode === 'smart' && this.snapToEdges ? snapToleranceMm(this.viewport.zoomPxPerM) : 0
@@ -1931,8 +2120,10 @@ export class SceneweaveCanvas2DEditor {
         const boundary = this.areaBoundary(kind, points, id)
         if (boundary) g.change = { kind: 'translation', delta, boundary }
         else {
+          const reason = this.diagnoseAreaFailure(kind, points, id)
           g.change = { kind: 'vertices', points, valid: false }
-          g.hud = '轮廓无法闭合'
+          g.hud = reason
+          g.invalidReason = reason
         }
       } else g.change = { kind: 'translation', delta }
     } else if (kind === 'prop') {
@@ -1946,7 +2137,15 @@ export class SceneweaveCanvas2DEditor {
       const anchor = start ? wall.endMm : wall.startMm
       const guide = this.pointSnap(raw, { structure: { kind: 'wall', ignoreWallId: id }, angleFrom: anchor })
       const end = guide.pointMm
-      if (!resizeWallWithOpenings(wall, start ? end : anchor, start ? anchor : end)) return
+      const nextStart = start ? end : anchor
+      const nextEnd = start ? anchor : end
+      if (!resizeWallWithOpenings(wall, nextStart, nextEnd)) {
+        const diag = this.diagnoseWallResizeFailure(nextStart, nextEnd)
+        g.hud = diag.hud
+        g.guide = { ...guide, invalid: true }
+        g.invalidReason = diag.toast
+        return
+      }
       g.change = { kind: 'endpoint', patch: start ? { startMm: end } : { endMm: end } }
       g.hud = lengthLabel(distance(anchor, end))
       g.guide = guide
@@ -1971,6 +2170,7 @@ export class SceneweaveCanvas2DEditor {
         g.change = { kind: 'vertices', points, valid }
         g.guide = { ...guide, invalid: !valid, pointMm: translated(handle.pointMm, delta) }
         g.hud = valid ? '移动边界 ' + lengthLabel(Math.abs(distance)) : '轮廓无法闭合'
+        if (!valid) g.invalidReason = this.diagnoseAreaFailure('terrain', points)
         return
       }
       const points = original.toSpliced(index, insert ? 0 : 1, end)
@@ -1981,16 +2181,40 @@ export class SceneweaveCanvas2DEditor {
       const valid = distinct && containsGuide && (kind === 'path' || (!samePoint(points[0], points.at(-1)!) && (kind === 'room' ? !!boundary : isSimplePolygonMm(points))))
       g.change = { kind: 'vertices', points, valid, boundary: boundary ?? undefined }
       g.guide = valid ? boundary ? boundaryGuide(guide, boundary) : guide : { ...guide, invalid: true }
-      g.hud = valid ? lengthLabel(distance(anchor, g.guide.pointMm)) : containsGuide ? '轮廓无法闭合' : '调整后须保留水域内的引导线'
+      if (!valid) {
+        g.invalidReason = !containsGuide
+          ? '调整后须保留水域内的引导线'
+          : !distinct
+            ? '与相邻顶点重合，无法应用修改。'
+            : kind === 'room'
+              ? this.diagnoseAreaFailure('room', points, id)
+              : kind === 'terrainArea'
+                ? this.diagnoseAreaFailure('terrain', points)
+                : kind === 'privacyMask'
+                  ? this.diagnoseAreaFailure('mask', points)
+                  : '当前轮廓无效，无法应用修改。'
+      }
+      g.hud = valid
+        ? lengthLabel(distance(anchor, g.guide.pointMm))
+        : containsGuide && kind === 'room' && g.invalidReason
+          ? g.invalidReason
+          : containsGuide ? '轮廓无法闭合' : '调整后须保留水域内的引导线'
     }
   }
 
   private commitGeometry(g: GeometryGesture): void {
     const { selection, change } = g
-    if (!change || this.view?.audience !== 'gm') return
+    if (this.view?.audience !== 'gm') return
+    if (!change) {
+      if (g.invalidReason) this.callbacks.onDrawingError?.(g.invalidReason)
+      return
+    }
     const { id, kind } = selection
     switch (change.kind) {
-      case 'vertices': if (change.valid) this.editVertices(selection, change.points); break
+      case 'vertices':
+        if (change.valid) this.editVertices(selection, change.points)
+        else this.callbacks.onDrawingError?.(g.invalidReason ?? '当前轮廓无效，已恢复原形状。')
+        break
       case 'opening': if (selection.kind === 'opening') this.callbacks.onUpdateOpeningGeometry?.(selection.wallId, id, change.patch); break
       case 'endpoint': this.callbacks.onUpdateWallGeometry?.(id, change.patch); break
       case 'transform': this.callbacks.onTransformProp?.(id, change.patch); break
@@ -2048,7 +2272,8 @@ export class SceneweaveCanvas2DEditor {
       const click = shiftKey && isMovable(hit)
         ? member ? selected.filter(item => item.kind !== hit.kind || item.id !== hit.id) : [...selected, hit]
         : hit ? [hit] : shiftKey ? [...this.selectedItems] : []
-      return { kind: 'pan', pointerId, startPx: point, centerMm: { ...this.viewport.centerMm }, click }
+      const lockedWarning = !shiftKey && view?.audience === 'gm' && !!hit && this.isHitLocked(view, hit)
+      return { kind: 'pan', pointerId, startPx: point, centerMm: { ...this.viewport.centerMm }, click, lockedWarning }
     }
     const clickSelection = selected.length > 1 ? [hit] : undefined
     this.callbacks.onSelect?.(hit)
@@ -2078,6 +2303,12 @@ export class SceneweaveCanvas2DEditor {
 
   private beginSculpt(view: WorldViewV2, pointerId: number, point: ScreenPoint): TerrainSculptGesture | null {
     const centerMm = screenToWorldMm(point, this.viewport)
+    const bounds = view.floor.boundsMm
+    if (centerMm.x < bounds.x || centerMm.x > bounds.x + bounds.width
+      || centerMm.y < bounds.y || centerMm.y > bounds.y + bounds.height) {
+      this.callbacks.onDrawingError?.('请从地图范围内的地面起笔雕塑地形。')
+      return null
+    }
     const config = this.terrainSculptConfig
     try {
       return { kind: 'sculpt', pointerId, config, stroke: beginTerrainStroke(view.floor, centerMm, config) }
@@ -2092,8 +2323,12 @@ export class SceneweaveCanvas2DEditor {
     const nature = view.floor.nature
     const center = screenToWorldMm(point, this.viewport)
     const bounds = view.boundsMm
-    if (!brush || (!('channel' in brush) && (!nature || nature.enabled === false)) || center.x < bounds.x || center.x > bounds.x + bounds.width
-      || center.y < bounds.y || center.y > bounds.y + bounds.height) return null
+    if (!brush || (!('channel' in brush) && (!nature || nature.enabled === false))) return null
+    if (center.x < bounds.x || center.x > bounds.x + bounds.width
+      || center.y < bounds.y || center.y > bounds.y + bounds.height) {
+      this.callbacks.onDrawingError?.('请从地图范围内的地面起笔绘制。')
+      return null
+    }
     return { kind: 'nature', pointerId, floorId: view.floor.id, stroke: { ...brush, pointsMm: [center] },
       pointSpacingMm: Math.max(20, 1800 / this.viewport.zoomPxPerM) }
   }
@@ -2114,6 +2349,10 @@ export class SceneweaveCanvas2DEditor {
   private panPreview(gesture: Extract<Gesture, { kind: 'pan' }>, point: ScreenPoint): void {
     if (!gesture.moved && distance(gesture.startPx, point) <= TAP_PX) return
     gesture.moved = true
+    if (gesture.lockedWarning) {
+      gesture.lockedWarning = false
+      this.callbacks.onDrawingError?.('所选对象所在图层或类别已锁定，无法移动或改形。')
+    }
     const delta = 1000 / this.viewport.zoomPxPerM
     this.fitOnResize = false
     this.viewport.centerMm = {
@@ -2210,7 +2449,7 @@ export class SceneweaveCanvas2DEditor {
         const mode = this.fluidEditor.mode
         const profile = mode === 'bank' ? canvasFluidField(this.view).profile(area) : undefined
         this.gesture = beginFluidCanvasGesture(area, resolveFluidSettings(area), this.fluidEditor, screenToWorldMm(point, this.viewport),
-          pointerId, this.viewport.zoomPxPerM, profile)
+          pointerId, this.viewport.zoomPxPerM, profile, message => this.callbacks.onDrawingError?.(message))
       }
     } else if (this.tool === 'select') this.gesture = this.beginSelection(point, event)
     else if (this.view.audience === 'gm') {
@@ -2300,7 +2539,7 @@ export class SceneweaveCanvas2DEditor {
     }
     if (gesture.kind === 'fluid' && this.view?.audience === 'gm' && this.fluidArea() === gesture.area && !isLayerLocked(this.view, gesture.area.layerId)) {
       advanceFluidCanvasGesture(gesture, screenToWorldMm(point, this.viewport), true)
-      const { patch, invalid } = fluidCanvasDraft(gesture)
+      const { patch, invalid } = fluidCanvasDraft(gesture, true)
       if (invalid) this.callbacks.onDrawingError?.(invalid)
       else if (patch?.bankOverrides && patch.bankOverrides.length > MAX_FLUID_BANK_OVERRIDES) this.callbacks.onDrawingError?.('水域局部覆盖已满，可先恢复全部岸线')
       else if (patch) this.callbacks.onEditFluid?.(gesture.area.id, patch)
@@ -2326,6 +2565,9 @@ export class SceneweaveCanvas2DEditor {
     if (gesture.kind === 'sculpt') {
       const result = gesture.stroke.advance(screenToWorldMm(point, this.viewport), true)
       if (result !== gesture.stroke.base) this.callbacks.onCommitHeightfield?.(result)
+      else if (gesture.config.mode === 'slope' || gesture.config.mode === 'cliff') {
+        this.callbacks.onDrawingError?.('斜坡与悬崖笔刷需要按住拖出起止方向。')
+      }
     }
     if (gesture.kind === 'nature') {
       this.advanceNaturalStroke(gesture, point, true)
@@ -2363,11 +2605,19 @@ export class SceneweaveCanvas2DEditor {
   private onClick = (event: MouseEvent): void => {
     const guide = this.draftClick
     this.draftClick = undefined
-    if (!guide || guide.invalid || !this.drawsClicks || this.view?.audience !== 'gm') return
+    if (!guide || !this.drawsClicks || this.view?.audience !== 'gm') return
     const last = this.draftPoints.at(-1)
     const sameAsLast = !!last && samePoint(last, guide.pointMm)
-    if (guide.kind === 'close' || (event.detail === 2 && sameAsLast)) this.finishDraft()
-    else if (!sameAsLast) {
+    if (guide.kind === 'close') {
+      if (guide.invalid) this.callbacks.onDrawingError?.(this.diagnoseDraftFinishFailure())
+      else this.finishDraft()
+    } else if (guide.invalid) {
+      this.callbacks.onDrawingError?.('与上一点位置重合，请移动光标到新位置或按住 Alt 关闭吸附。')
+    } else if (event.detail === 2 && sameAsLast) {
+      this.finishDraft()
+    } else if (sameAsLast) {
+      this.callbacks.onDrawingError?.('与上一点位置重合，请移动光标到新位置或按住 Alt 关闭吸附。')
+    } else {
       this.draftPoints.push(guide.pointMm)
       this.draftRedoPoints = []
       this.reportPointDraft()

@@ -94,6 +94,98 @@ export interface ThreeLayerHandleV2 {
 
 export type ThreeLayerFactoryV2 = (context: ThreeLayerContextV2) => ThreeLayerHandleV2
 
+export type PickKind3D = 'opening' | 'prop' | 'light' | 'path' | 'wall' | 'room' | 'terrainArea'
+export interface PickResult3D {
+  kind: PickKind3D
+  id: string
+  wallId?: string
+}
+
+const PICK_PRIORITY: Record<PickKind3D, number> = {
+  opening: 0,
+  prop: 1,
+  light: 2,
+  path: 3,
+  wall: 4,
+  room: 5,
+  terrainArea: 6,
+}
+
+function isValidPickTarget(value: unknown): value is PickResult3D {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as Record<string, unknown>
+  return typeof candidate.kind === 'string' && candidate.kind in PICK_PRIORITY && typeof candidate.id === 'string' && candidate.id.length > 0
+}
+
+/**
+ * Resolve raycast intersections into a single `PickResult3D` using strict priority:
+ * `opening > prop > light > path > wall > room > terrainArea` (tie-breaking by nearest ray distance).
+ * Supports both individual meshes (`userData.pickTarget`) and batched `InstancedMesh` (`userData.pickInstances`).
+ */
+export function resolvePickHits3D(
+  hits: readonly THREE.Intersection[],
+  options: { audience: 'gm' | 'player'; root?: THREE.Object3D },
+): PickResult3D | null {
+  const candidates: { target: PickResult3D; distance: number; priority: number }[] = []
+  for (const hit of hits) {
+    const { object, distance, instanceId } = hit
+    if (object.name === 'shallow-water-rim') continue
+    let visible = true
+    let isLightProxy = false
+    let isArchwayHitbox = false
+    let target: PickResult3D | undefined
+
+    if (object instanceof THREE.InstancedMesh && instanceId !== undefined) {
+      const list = object.userData.pickInstances
+      if (Array.isArray(list) && isValidPickTarget(list[instanceId])) {
+        target = list[instanceId]
+      }
+    }
+
+    for (let node: THREE.Object3D | null = object; node; node = node.parent) {
+      if (!node.visible || node.name === 'gm-privacy-overlay') {
+        visible = false
+        break
+      }
+      if (node.userData.lightProxy) isLightProxy = true
+      if (node.userData.archwayHitbox) isArchwayHitbox = true
+      if (!target && isValidPickTarget(node.userData.pickTarget)) {
+        target = node.userData.pickTarget
+      }
+      const isOpeningGlb = isValidPickTarget(node.userData.pickTarget) && node.userData.pickTarget.kind === 'opening'
+      if (node.userData.ignorePlacement && !isLightProxy && !isArchwayHitbox && !isOpeningGlb) {
+        visible = false
+        break
+      }
+      if (!target && options.root && node.parent === options.root && node.userData.entity?.kind === 'prop') {
+        target = { kind: 'prop', id: String(node.userData.entity.id) }
+      } else if (!target && !options.root && node.userData.entity?.kind === 'prop') {
+        target = { kind: 'prop', id: String(node.userData.entity.id) }
+      }
+    }
+    if (!visible) continue
+    if (options.audience === 'player' && isLightProxy) continue
+
+    if (!target && object.userData.fluidAreaId && options.audience === 'gm') {
+      target = { kind: 'terrainArea', id: String(object.userData.fluidAreaId) }
+    }
+    if (!target) continue
+    if (target.kind === 'light' && options.audience !== 'gm') continue
+    if (target.kind === 'terrainArea' && object.name === 'water-surface' && options.audience !== 'gm') continue
+    if (object.name === 'window-pane' && target.kind !== 'opening') continue
+
+    candidates.push({
+      target,
+      distance: Number.isFinite(distance) ? distance : Infinity,
+      priority: PICK_PRIORITY[target.kind],
+    })
+  }
+  if (!candidates.length) return null
+  candidates.sort((a, b) => a.priority - b.priority || a.distance - b.distance)
+  const winner = candidates[0].target
+  return winner.wallId !== undefined ? { kind: winner.kind, id: winner.id, wallId: winner.wallId } : { kind: winner.kind, id: winner.id }
+}
+
 export type SelectedEntity3D = PropEntity3D | { kind: 'terrainArea'; id: string }
 /** Each sibling is a floor view already filtered for the active audience. */
 export interface StackedFloorView3D {
@@ -135,6 +227,7 @@ interface EngineOptions {
   quality?: ThreeQuality
   surfaceTextureMode?: SurfaceTextureMode
   onSelect?: (hit: SelectedEntity3D | null) => void
+  onPick?: (hit: PickResult3D | null) => void
 }
 
 type Atmosphere = ReturnType<typeof atmosphereState>
@@ -618,7 +711,47 @@ function lightCollector(lights: LightSource[]) {
   return { collect, addLight }
 }
 
-function collectFloorLights(view: WorldViewV2, group: THREE.Group, lights: LightSource[]) {
+function syncLightProxies(view: WorldViewV2, group: THREE.Group, tracker: ResourceTracker) {
+  const existing = group.userData.lightProxyGroup as THREE.Group | undefined
+  if (existing) {
+    existing.removeFromParent()
+    existing.traverse(node => {
+      if (node instanceof THREE.Mesh) {
+        tracker.disposeGeometry(node.geometry)
+        if (!Array.isArray(node.material)) tracker.disposeMaterial(node.material)
+      }
+    })
+    delete group.userData.lightProxyGroup
+  }
+  // Light proxy bulbs are strictly GM-only and never rendered in player view.
+  if (view.audience !== 'gm' || !view.lights.length) return
+  const proxyGroup = new THREE.Group()
+  proxyGroup.name = 'gm-light-proxies'
+  proxyGroup.userData.lightProxy = true
+  proxyGroup.userData.ignorePlacement = true
+  const geometry = tracker.trackGeometry(new THREE.SphereGeometry(0.14, 10, 8))
+  for (const light of view.lights) {
+    const material = tracker.trackMaterial(new THREE.MeshBasicMaterial({
+      color: light.color,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    }))
+    const bulb = new THREE.Mesh(geometry, material)
+    bulb.name = 'gm-light-proxy'
+    bulb.position.set(light.positionMm.x / 1000, light.elevationMm / 1000, light.positionMm.y / 1000)
+    bulb.castShadow = false
+    bulb.receiveShadow = false
+    bulb.userData.lightProxy = true
+    bulb.userData.ignorePlacement = true
+    bulb.userData.pickTarget = { kind: 'light' as const, id: light.id }
+    proxyGroup.add(bulb)
+  }
+  group.add(proxyGroup)
+  group.userData.lightProxyGroup = proxyGroup
+}
+
+function collectFloorLights(view: WorldViewV2, group: THREE.Group, lights: LightSource[], tracker?: ResourceTracker) {
   const { collect, addLight } = lightCollector(lights)
   for (const light of view.lights) {
     addLight(group, { x: light.positionMm.x / 1000, y: light.elevationMm / 1000, z: light.positionMm.y / 1000,
@@ -630,6 +763,7 @@ function collectFloorLights(view: WorldViewV2, group: THREE.Group, lights: Light
       { color: new THREE.Color('#ffbd68'), intensity: 1.65, distance: lamp.radiusMm / 1000, decay: 2 })
     lights[lights.length - 1].window = true
   }
+  if (tracker) syncLightProxies(view, group, tracker)
 }
 
 function createProp(prop: WorldViewV2['props'][number], view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker,
@@ -771,7 +905,7 @@ function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuali
       }
       if (staticBounds && !node.userData.animators.length) propBox(staticBounds, node)
     }
-    collectFloorLights(view, group, lights)
+    collectFloorLights(view, group, lights, tracker)
     if (!interactive && view.walls.length && lights.length) lampShadows = new LampShadows(view, tracker)
     if (lampShadows) {
       lampShadows.attach(surfaces.terrain.group)
@@ -839,6 +973,7 @@ export class SceneweaveThreeEngine {
   private readonly observer?: ResizeObserver
   private quality: ThreeQuality
   private readonly onSelect?: (hit: SelectedEntity3D | null) => void
+  private readonly onPick?: (hit: PickResult3D | null) => void
   private readonly sky = buildSky(this.tracker)
   private readonly fog = new THREE.Fog('#d0d6d9', 35, 110)
   private readonly sun = new THREE.DirectionalLight('#fff1d7', 2)
@@ -927,6 +1062,7 @@ export class SceneweaveThreeEngine {
     this.quality = options.quality ?? 'balanced'
     this.surfaceTextureMode = options.surfaceTextureMode ?? 'blend-2d'
     this.onSelect = options.onSelect
+    this.onPick = options.onPick
     this.browser = container.ownerDocument.defaultView ?? window
     this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, powerPreference: 'high-performance' })
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
@@ -1252,7 +1388,7 @@ export class SceneweaveThreeEngine {
     const lights = m.lights.filter(light => light.parent === group ? !lightsChanged : !removed.has(light.parent.userData.entity?.id))
     const created = added.map(prop => createProp(prop, view, pack, tracker, this.quality, surfaces, lights,
       object => m.replacedProps.push(object), m.resourceScope, m.packs))
-    if (lightsChanged) collectFloorLights(view, group, lights)
+    if (lightsChanged) collectFloorLights(view, group, lights, tracker)
     m.lights = lights
     if (m.lampShadows) {
       if (lightsChanged) m.lampShadows.setWalls(view)
@@ -3010,25 +3146,29 @@ export class SceneweaveThreeEngine {
     const press = this.press
     this.press = undefined
     if (!press || press.id !== event.pointerId || Math.hypot(event.clientX - press.x, event.clientY - press.y) > 5) return
-    this.selectEntity(this.pickEntityAt(event.clientX, event.clientY))
+    const hit = this.pickObjectAt(event.clientX, event.clientY)
+    this.onPick?.(hit)
+    if (!hit) {
+      this.selectEntity(null)
+      return
+    }
+    const isWater = hit.kind === 'terrainArea' && this.mounted?.view.audience === 'gm'
+      && this.mounted.view.terrainAreas.some(area => area.kind === 'water' && area.id === hit.id)
+    if (hit.kind === 'prop' || isWater) {
+      this.selectEntity(hit.id)
+      return
+    }
+    this.selectEntity(null)
+  }
+
+  pickObjectAt(clientX: number, clientY: number): PickResult3D | null {
+    const mounted = this.updatePointerRay(clientX, clientY)
+    if (!mounted) return null
+    const hits = this.raycaster.intersectObject(mounted.group)
+    return resolvePickHits3D(hits, { audience: mounted.view.audience, root: mounted.group })
   }
 
   pickEntityAt(clientX: number, clientY: number): string | null {
-    const mounted = this.updatePointerRay(clientX, clientY)
-    if (!mounted) return null
-    let selected: string | null = null
-    for (const { object } of this.raycaster.intersectObject(mounted.group)) {
-      let hit: PropEntity3D | undefined
-      const waterId = mounted.view.audience === 'gm' ? object.userData.fluidAreaId : undefined
-      let visible = object.name !== 'window-pane' && (object.name !== 'water-surface' || Boolean(waterId)) && object.name !== 'shallow-water-rim'
-      for (let node: THREE.Object3D | null = object; node && visible; node = node.parent) {
-        visible = node.visible && !node.userData.ignorePlacement && node.name !== 'gm-privacy-overlay'
-        if (node.parent === mounted.group) hit = node.userData.entity as PropEntity3D | undefined
-      }
-      if (!visible) continue
-      selected = hit?.id ?? waterId ?? null
-      break
-    }
-    return selected
+    return this.pickObjectAt(clientX, clientY)?.id ?? null
   }
 }

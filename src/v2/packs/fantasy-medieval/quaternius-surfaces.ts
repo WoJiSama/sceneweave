@@ -8,6 +8,15 @@ export type QuaterniusSurfaceKey =
   | 'round-tiles' | 'round-tiles-neutral' | 'wood-light' | 'wood-dark'
   | 'grass' | 'gravel'
 
+export interface QuaterniusSurfaceConfig {
+  readonly key: QuaterniusSurfaceKey
+  readonly color: string
+  readonly normal: string
+  readonly roughness: string
+  readonly repeatMeters: readonly [number, number]
+  readonly normalScale: readonly [number, number]
+}
+
 interface SurfaceDef {
   color: string
   normal: string
@@ -63,6 +72,46 @@ const SURFACES: Record<QuaterniusSurfaceKey, SurfaceDef> = {
   },
 }
 
+export const QUATERNIUS_SURFACE_KEYS = [
+  'plaster',
+  'brick',
+  'red-brick',
+  'uneven-stone',
+  'cobble',
+  'round-tiles',
+  'round-tiles-neutral',
+  'wood-light',
+  'wood-dark',
+  'grass',
+  'gravel',
+] as const satisfies readonly QuaterniusSurfaceKey[]
+
+const SURFACE_KEY_SET: ReadonlySet<string> = new Set(QUATERNIUS_SURFACE_KEYS)
+
+export const QUATERNIUS_SURFACES: Readonly<Record<QuaterniusSurfaceKey, QuaterniusSurfaceConfig>> = Object.freeze(
+  Object.fromEntries(
+    QUATERNIUS_SURFACE_KEYS.map(key => {
+      const def = SURFACES[key]
+      return [key, Object.freeze({
+        key,
+        color: def.color,
+        normal: def.normal,
+        roughness: def.roughness,
+        repeatMeters: Object.freeze([def.repeatMeters[0], def.repeatMeters[1]] as const),
+        normalScale: Object.freeze([def.normalScale[0], def.normalScale[1]] as const),
+      })]
+    }),
+  ) as Record<QuaterniusSurfaceKey, QuaterniusSurfaceConfig>,
+)
+
+export function isQuaterniusSurfaceKey(key: string): key is QuaterniusSurfaceKey {
+  return SURFACE_KEY_SET.has(key)
+}
+
+export function getQuaterniusSurfaceConfig(key: QuaterniusSurfaceKey): QuaterniusSurfaceConfig {
+  return QUATERNIUS_SURFACES[key]
+}
+
 export function isQuaterniusFantasyInstalled(): boolean {
   if (typeof document === 'undefined' || typeof __SCENEWEAVE_ASSET_PACKS__ === 'undefined') return false
   return __SCENEWEAVE_ASSET_PACKS__.includes('fantasy-medieval')
@@ -99,6 +148,8 @@ export function createQuaterniusSurfaces() {
 
   return {
     isActive: isQuaterniusFantasyInstalled,
+    listKeys: () => QUATERNIUS_SURFACE_KEYS,
+    getConfig: getQuaterniusSurfaceConfig,
     get(
       three: typeof Three,
       key: QuaterniusSurfaceKey,

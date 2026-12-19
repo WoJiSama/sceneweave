@@ -4,8 +4,10 @@ import { strToU8, Unzip, UnzipInflate, unzipSync, zipSync } from 'fflate'
 import type { UnzipFileInfo, Zippable } from 'fflate'
 import { z } from 'zod'
 import { dataUrlFromBytes, readBinary, verifyBinaryBytes } from './archive-io.js'
-import { assertSafeJsonKeys, propSchema, tokenFootprintSchema, type TokenFootprintV2 } from '@sceneweave/core'
-import type { EmbeddedAssetV2, Id, PointMm, PropCategory, PropV2, PropVolumeKind } from '@sceneweave/core'
+import { assertSafeJsonKeys, assetUsageRoleSchema, propSchema, tokenFootprintSchema, type TokenFootprintV2 } from '@sceneweave/core'
+import type {
+  AssetUsageRole, EmbeddedAssetV2, Id, OpeningAssetRefV2, PointMm, PropCategory, PropV2, PropVolumeKind, SurfaceAssetRefV2,
+} from '@sceneweave/core'
 
 export interface PersonalAssetBinaryV2 {
   mimeType: EmbeddedAssetV2['mimeType']
@@ -23,13 +25,39 @@ export interface PersonalAssetItemV2 {
   volumeKind?: PropVolumeKind
   sizeMm: PropV2['sizeMm']
   tags: string[]
+  /** Optional usage roles declaring where this asset can be used (prop, token, door, window, architecture, surface). */
+  roles?: AssetUsageRole[]
+  /** Optional tile size in mm when used as a `'surface'` material (default 2000). */
+  tileSizeMm?: number
   tokenFootprint?: TokenFootprintV2
   /** Embedded GLB model, when present. */
   modelAsset?: PersonalAssetBinaryV2
   /** Imported image or baked top-down thumbnail of the model. */
   textureAsset?: PersonalAssetBinaryV2
+  /** Optional 3/4 card preview image separate from 2D top-down `textureAsset`. */
+  previewAsset?: PersonalAssetBinaryV2
   createdAt: number
   updatedAt: number
+}
+
+export interface PersonalAssetUpdatePatch {
+  name?: string
+  roles?: AssetUsageRole[]
+  tags?: string[]
+  sizeMm?: PropV2['sizeMm']
+  tileSizeMm?: number
+  category?: PropCategory
+  layer?: PropV2['layer']
+  volumeKind?: PropVolumeKind
+  tokenFootprint?: TokenFootprintV2 | null
+}
+
+/** Return effective usage roles for a personal asset, defaulting legacy records by footprint. */
+export function effectivePersonalAssetRoles(
+  item: Pick<PersonalAssetItemV2, 'roles' | 'tokenFootprint'>,
+): AssetUsageRole[] {
+  if (item.roles && item.roles.length > 0) return [...new Set(item.roles)]
+  return item.tokenFootprint ? ['token'] : ['prop']
 }
 
 type SaveAssetInput = Omit<PersonalAssetItemV2, 'id' | 'createdAt' | 'updatedAt'> & { id?: string; createdAt?: number }
@@ -58,6 +86,8 @@ const timestamp = z.number().int().nonnegative()
 const itemFields = {
   id: propSchema.shape.id, name: nameSchema, category: propSchema.shape.category, layer: propSchema.shape.layer,
   volumeKind: propSchema.shape.volumeKind, sizeMm: propSchema.shape.sizeMm.strict(), tags: z.array(z.string()),
+  roles: z.array(assetUsageRoleSchema).optional(),
+  tileSizeMm: z.number().int().positive().optional(),
   createdAt: timestamp, updatedAt: timestamp,
   tokenFootprint: tokenFootprintSchema.optional(),
 }
@@ -69,6 +99,7 @@ const itemSchema = z.strictObject({
   ...itemFields,
   modelAsset: modelSchema.extend(embedded).optional(),
   textureAsset: textureSchema.extend(embedded).optional(),
+  previewAsset: textureSchema.extend(embedded).optional(),
 }).refine(hasMedia, mediaRequired)
 const itemsSchema = z.array(itemSchema)
 const manifestSchema = z.strictObject({
@@ -77,6 +108,7 @@ const manifestSchema = z.strictObject({
     ...itemFields,
     modelAsset: modelSchema.extend(archived).optional(),
     textureAsset: textureSchema.extend(archived).optional(),
+    previewAsset: textureSchema.extend(archived).optional(),
   }).refine(hasMedia, mediaRequired)),
 })
 
@@ -87,6 +119,7 @@ function assertArchiveSize(size: number): void {
 function verifyItemMedia(item: PersonalAssetItemV2): PersonalAssetItemV2 {
   if (item.modelAsset) readBinary(item.modelAsset)
   if (item.textureAsset) readBinary(item.textureAsset)
+  if (item.previewAsset) readBinary(item.previewAsset)
   return item
 }
 
@@ -177,6 +210,27 @@ export function createAssetLibraryStorage() {
     return editAsset(id, item => item && { ...item, name: newName, updatedAt: Date.now() })
   }
 
+  async function updateAsset(id: string, patch: PersonalAssetUpdatePatch): Promise<PersonalAssetItemV2 | undefined> {
+    assertSafeJsonKeys(patch)
+    return editAsset(id, item => {
+      if (!item) return undefined
+      const next: PersonalAssetItemV2 = { ...item, updatedAt: Date.now() }
+      if (patch.name !== undefined) next.name = patch.name
+      if (patch.roles !== undefined) next.roles = [...patch.roles]
+      if (patch.tags !== undefined) next.tags = [...patch.tags]
+      if (patch.sizeMm !== undefined) next.sizeMm = { ...patch.sizeMm }
+      if (patch.tileSizeMm !== undefined) next.tileSizeMm = patch.tileSizeMm
+      if (patch.category !== undefined) next.category = patch.category
+      if (patch.layer !== undefined) next.layer = patch.layer
+      if (patch.volumeKind !== undefined) next.volumeKind = patch.volumeKind
+      if (patch.tokenFootprint !== undefined) {
+        if (patch.tokenFootprint === null) delete next.tokenFootprint
+        else next.tokenFootprint = structuredClone(patch.tokenFootprint)
+      }
+      return verifyItemMedia(itemSchema.parse(next))
+    })
+  }
+
   async function deleteAsset(id: string): Promise<void> {
     const db = await getDatabase()
     if (db) await db.assets.delete(id)
@@ -195,7 +249,7 @@ export function createAssetLibraryStorage() {
     return rows
   }
 
-  return { listAssets, getAsset, saveAsset, renameAsset, deleteAsset, importMany }
+  return { listAssets, getAsset, saveAsset, renameAsset, updateAsset, deleteAsset, importMany }
 }
 
 export function exportAssetLibraryZip(items: readonly PersonalAssetItemV2[]): Uint8Array {
@@ -210,13 +264,14 @@ export function exportAssetLibraryZip(items: readonly PersonalAssetItemV2[]): Ui
     entries[archiveEntry] = [bytes, { level: 0 }]
     return { ...metadata, archiveEntry }
   }
-  const records = itemsSchema.parse(items).map(({ modelAsset, textureAsset, ...item }, index) => {
+  const records = itemsSchema.parse(items).map(({ modelAsset, textureAsset, previewAsset, ...item }, index) => {
     const safeId = item.id.replace(/[^a-z0-9_-]/gi, '_').slice(0, 80)
     const stem = `assets/${index}-${safeId}`
     return {
       ...item,
       modelAsset: modelAsset && archiveBinary(modelAsset, stem),
       textureAsset: textureAsset && archiveBinary(textureAsset, stem),
+      previewAsset: previewAsset && archiveBinary(previewAsset, `${stem}-preview`),
     }
   })
   const manifest = strToU8(JSON.stringify({ format: 'sceneweave-asset-library', schemaVersion: 2, items: records }))
@@ -289,10 +344,11 @@ export function importAssetLibraryZip(bytes: Uint8Array): PersonalAssetItemV2[] 
     files.delete(archiveEntry)
     return { ...metadata, dataUrl: dataUrlFromBytes(metadata.mimeType, media) }
   }
-  const items = manifest.items.map(({ modelAsset, textureAsset, ...metadata }) => {
+  const items = manifest.items.map(({ modelAsset, textureAsset, previewAsset, ...metadata }) => {
     const item: PersonalAssetItemV2 = metadata
     if (modelAsset) item.modelAsset = restoreBinary(modelAsset)
     if (textureAsset) item.textureAsset = restoreBinary(textureAsset)
+    if (previewAsset) item.previewAsset = restoreBinary(previewAsset)
     return item
   })
   if (files.size) throw new Error('Asset library archive contains unreferenced entries')
@@ -321,4 +377,37 @@ export function createPropAndAssetsFromPersonalItem(
     assets.push({ id: prop.textureAssetId, ...textureAsset })
   }
   return { prop, assets }
+}
+
+/** Build embedded world assets and typed opening/surface references from a personal library item. */
+export function createEmbeddedAssetsFromPersonalItem(
+  item: PersonalAssetItemV2, assetIdPrefix = 'personal',
+): {
+  modelAsset?: EmbeddedAssetV2
+  textureAsset?: EmbeddedAssetV2
+  openingAssetRef: OpeningAssetRefV2
+  surfaceAssetRef?: SurfaceAssetRefV2
+  assets: EmbeddedAssetV2[]
+} {
+  const { id, modelAsset: rawModel, textureAsset: rawTexture, tileSizeMm } = parseItem(item)
+  const assets: EmbeddedAssetV2[] = []
+  let modelAsset: EmbeddedAssetV2 | undefined
+  let textureAsset: EmbeddedAssetV2 | undefined
+  if (rawModel) {
+    modelAsset = { id: `${assetIdPrefix}-${id}-model`, ...rawModel }
+    assets.push(modelAsset)
+  }
+  if (rawTexture) {
+    textureAsset = { id: `${assetIdPrefix}-${id}-texture`, ...rawTexture }
+    assets.push(textureAsset)
+  }
+  const openingAssetRef: OpeningAssetRefV2 = {
+    source: 'embedded',
+    ...(modelAsset && { modelAssetId: modelAsset.id }),
+    ...(textureAsset && { textureAssetId: textureAsset.id }),
+  }
+  const surfaceAssetRef: SurfaceAssetRefV2 | undefined = textureAsset
+    ? { source: 'embedded', assetId: textureAsset.id, tileSizeMm: tileSizeMm ?? 2000 }
+    : undefined
+  return { modelAsset, textureAsset, openingAssetRef, surfaceAssetRef, assets }
 }

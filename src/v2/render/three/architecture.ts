@@ -3,8 +3,8 @@ import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type {
-  BuildingV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RoofMaterialKind, RoofMode, RoomV2, ThemePack3D,
-  TownFrontageStyle3D, TownMaterialsContext, TownRoofTone, WallV2, WorldViewV2,
+  BuildingV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RoofMaterialKind, RoofMode, RoomV2, SurfaceAssetRefV2,
+  ThemePack3D, TownFrontageStyle3D, TownMaterialsContext, TownRoofTone, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { resolveWeathering, weatheringStrength } from '@sceneweave/core'
 import { createRoofShelter, createTerrainProvider, hasNonZeroHeightfield, type RoofDeck, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
@@ -17,7 +17,10 @@ import {
   addTownGables, addTownStoreys, addTownTerrace, planTownRooms, townOutline,
   type NeighbourRoofHeight, type TownArchContext, type TownPalette, type TownRoomPlan,
 } from './town-frontage.js'
-import { hideNamedChildren, isPackAssetInstalled, mountArchAsset, mountPairedArchAssets } from './arch-assets.js'
+import {
+  hideNamedChildren, isPackAssetInstalled, mountArchAsset, mountEmbeddedOpeningGlb, mountExplicitArchFile, mountPairedArchAssets,
+} from './arch-assets.js'
+import { getPackAssetManifest } from './prop-adapter.js'
 import { addWallFacadeDetails, facadeCornerClearance, prepareWallFacades, type FacadeCorner, type WallEnd, type WallFacade } from './wall-facade.js'
 
 export type ThreeThemePack = ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture>
@@ -322,6 +325,149 @@ export function texturedSurfaceMaterial(
   return material
 }
 
+const packAssetBaseUrl = `${import.meta.env?.BASE_URL ?? '/'}assets/packs/`
+const packTextureRequests = new Map<string, Promise<THREE.Texture | null>>()
+const readyPackTextures = new Map<string, THREE.Texture>()
+
+export function clearPackSurfaceTextureCache(): void {
+  packTextureRequests.clear()
+  readyPackTextures.clear()
+}
+
+function loadPackTextureCached(url: string, colorSpace: THREE.ColorSpace): Promise<THREE.Texture | null> {
+  if (typeof document === 'undefined') return Promise.resolve(null)
+  let request = packTextureRequests.get(url)
+  if (!request) {
+    request = new Promise<THREE.Texture | null>(resolve => {
+      try {
+        new THREE.TextureLoader().load(
+          url,
+          loaded => {
+            loaded.colorSpace = colorSpace
+            loaded.wrapS = loaded.wrapT = THREE.RepeatWrapping
+            loaded.anisotropy = 4
+            if (packTextureRequests.get(url) === request) readyPackTextures.set(url, loaded)
+            resolve(loaded)
+          },
+          undefined,
+          () => resolve(null),
+        )
+      } catch {
+        resolve(null)
+      }
+    })
+    packTextureRequests.set(url, request)
+  }
+  return request
+}
+
+function clonePackTextureForMaterial(
+  base: THREE.Texture, repeat: Tiling, tracker: ResourceTracker,
+): THREE.Texture {
+  const copy = tracker.trackTexture(base.clone())
+  copy.wrapS = copy.wrapT = THREE.RepeatWrapping
+  copy.colorSpace = base.colorSpace
+  copy.anisotropy = base.anisotropy
+  copy.repeat.set(repeat[0], repeat[1])
+  copy.needsUpdate = true
+  return copy
+}
+
+/**
+ * Resolve a procedural material upgraded by an explicit `SurfaceAssetRefV2` (pack PBR or embedded image),
+ * or legacy `floorTextureAssetId` / `textureAssetId` when present. Falls back cleanly to procedural material
+ * when offline or when a pack is not installed (zero 404s).
+ */
+export function resolveSurfaceAssetMaterial(
+  triple: MaterialTriple<THREE.Texture>,
+  ref: SurfaceAssetRefV2 | null | undefined,
+  view: WorldViewV2,
+  tracker: ResourceTracker,
+  mode: SurfaceTextureMode,
+  legacyAssetId?: string,
+  embeddedTileMeters: Tiling = triple.repeatMeters ?? [2, 2],
+  embeddedBumpFactor = 0.55,
+  onUpdated?: () => void,
+): THREE.MeshStandardMaterial {
+  if (!ref) {
+    return texturedSurfaceMaterial(triple, tracker, view, legacyAssetId, mode, embeddedTileMeters, embeddedBumpFactor)
+  }
+  const [uBase, vBase] = triple.repeatMeters ?? [1, 1]
+  if (ref.source === 'embedded') {
+    const material = surfaceMaterial(triple, tracker)
+    const tileM = ref.tileSizeMm && ref.tileSizeMm > 0 ? ref.tileSizeMm / 1000 : undefined
+    const tileU = tileM ?? (embeddedTileMeters[0] || 2)
+    const tileV = tileM ?? (embeddedTileMeters[1] || 2)
+    const bumpScale = material.bumpScale
+    const map = loadEmbeddedSurfaceTexture(view, ref.assetId, tracker, [uBase / tileU, vBase / tileV], () => {
+      material.map = triple.map ?? null
+      material.color.set(triple.color)
+      material.bumpScale = bumpScale
+      material.userData.surfaceSource = 'pure-3d'
+      material.needsUpdate = true
+      onUpdated?.()
+    })
+    if (map) {
+      material.map = map
+      material.color.set('#ffffff')
+      material.bumpScale *= embeddedBumpFactor
+      material.userData.surfaceSource = 'embedded-surface'
+      material.userData.surfaceAssetRef = ref
+    }
+    return material
+  }
+  const material = surfaceMaterial(triple, tracker)
+  material.userData.surfaceSource = 'pure-3d'
+  if (!isPackAssetInstalled(ref.packId) || tracker.isDisposed()) return material
+  const manifestPromise = getPackAssetManifest(ref.packId)
+  if (!manifestPromise) return material
+  const applyEntry = (
+    colorTex: THREE.Texture, normalTex: THREE.Texture | null, roughTex: THREE.Texture | null, repeat: Tiling,
+  ) => {
+    material.map = clonePackTextureForMaterial(colorTex, repeat, tracker)
+    if (normalTex) {
+      material.normalMap = clonePackTextureForMaterial(normalTex, repeat, tracker)
+      material.bumpMap = null
+    }
+    if (roughTex) {
+      material.roughnessMap = clonePackTextureForMaterial(roughTex, repeat, tracker)
+    }
+    material.color.set('#ffffff')
+    material.userData.surfaceSource = 'pack-pbr'
+    material.userData.surfaceAssetRef = ref
+    material.needsUpdate = true
+    onUpdated?.()
+  }
+  void manifestPromise.then(async manifest => {
+    if (!manifest?.textures || tracker.isDisposed()) return
+    const entry = manifest.textures[ref.surfaceKey]
+    if (!entry) return
+    const tileM = ref.tileSizeMm && ref.tileSizeMm > 0 ? ref.tileSizeMm / 1000 : undefined
+    const targetU = tileM ?? entry.repeatMeters?.[0] ?? 2
+    const targetV = tileM ?? entry.repeatMeters?.[1] ?? 2
+    const repeat: Tiling = [uBase / targetU, vBase / targetV]
+    const colorUrl = `${packAssetBaseUrl}${ref.packId}/${entry.color}`
+    const normalUrl = entry.normal ? `${packAssetBaseUrl}${ref.packId}/${entry.normal}` : undefined
+    const roughUrl = entry.roughness ? `${packAssetBaseUrl}${ref.packId}/${entry.roughness}` : undefined
+    const readyColor = readyPackTextures.get(colorUrl)
+    if (readyColor && (!normalUrl || readyPackTextures.has(normalUrl)) && (!roughUrl || readyPackTextures.has(roughUrl))) {
+      applyEntry(readyColor, normalUrl ? readyPackTextures.get(normalUrl) ?? null : null,
+        roughUrl ? readyPackTextures.get(roughUrl) ?? null : null, repeat)
+      return
+    }
+    const [colorTex, normalTex, roughTex] = await Promise.all([
+      loadPackTextureCached(colorUrl, THREE.SRGBColorSpace),
+      normalUrl ? loadPackTextureCached(normalUrl, THREE.NoColorSpace) : Promise.resolve(null),
+      roughUrl ? loadPackTextureCached(roughUrl, THREE.NoColorSpace) : Promise.resolve(null),
+    ])
+    if (!colorTex || tracker.isDisposed()) return
+    applyEntry(colorTex, normalTex, roughTex, repeat)
+  }).catch(() => {
+    // Offline or missing pack texture falls back cleanly to procedural material.
+  })
+  return material
+}
+
 export function addMesh<T extends THREE.Material | THREE.Material[]>(
   parent: THREE.Object3D, name: string, geometry: THREE.BufferGeometry, material: T,
 ): THREE.Mesh<THREE.BufferGeometry, T> {
@@ -361,6 +507,7 @@ type WallPalette = {
   cap: THREE.MeshStandardMaterial
   trim: THREE.MeshStandardMaterial
   iron: THREE.MeshStandardMaterial
+  exteriorTriple: MaterialTriple<THREE.Texture>
   repeat: [Tiling, Tiling, Tiling]
 }
 
@@ -388,7 +535,7 @@ function wallShapes() {
 }
 
 type RoofPalette = {
-  tile(kind: RoofMaterialKind): { material: THREE.MeshStandardMaterial; repeat?: Tiling }
+  tile(kind: RoofMaterialKind): { material: THREE.MeshStandardMaterial; triple: MaterialTriple<THREE.Texture>; repeat?: Tiling }
   flue(): THREE.MeshStandardMaterial
 }
 
@@ -405,6 +552,7 @@ function buildWallPalette(pack: ThreeThemePack, style: WallV2['style'], tracker:
     cap: surfaceMaterial(cap, tracker),
     trim: tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: trimColor, roughness: 0.78 })),
     iron: tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: '#34302a', metalness: 0.72, roughness: 0.44 })),
+    exteriorTriple: exterior,
     repeat: [exterior.repeatMeters ?? [1, 1], interior.repeatMeters ?? [1, 1], cap.repeatMeters ?? [1, 1]],
   }
 }
@@ -417,7 +565,7 @@ function buildRoofPalette(pack: ThreeThemePack, tracker: ResourceTracker): RoofP
       const current = tiles.get(kind)
       if (current) return current
       const triple = pack.getRoofMaterial(THREE, kind)
-      const tile = { material: surfaceMaterial(triple, tracker), repeat: triple.repeatMeters }
+      const tile = { material: surfaceMaterial(triple, tracker), triple, repeat: triple.repeatMeters }
       tiles.set(kind, tile)
       return tile
     },
@@ -501,15 +649,72 @@ function exteriorSign(wall: WallV2, view: WorldViewV2, dx: number, dz: number): 
 
 const hiddenProceduralWindowParts = new Set([
   'left-jamb', 'right-jamb', 'header-trim', 'town-opening-lintel', 'window-sill-ledge', 'window-mullion', 'town-window-shutter',
+  'window-bar', 'window-arch-trim', 'window-casement-left', 'window-casement-right', 'window-shutter-left', 'window-shutter-right',
 ])
-const hiddenProceduralDoorFrameParts = new Set(['left-jamb', 'right-jamb', 'header-trim', 'town-opening-lintel'])
-const hiddenProceduralDoorLeafParts = new Set(['wood-door', 'inset-door-panel', 'iron-strap-hinge', 'iron-ring-handle'])
+const hiddenProceduralDoorFrameParts = new Set(['left-jamb', 'right-jamb', 'header-trim', 'town-opening-lintel', 'archway-header'])
+const hiddenProceduralDoorLeafParts = new Set([
+  'wood-door', 'inset-door-panel', 'iron-strap-hinge', 'iron-ring-handle',
+  'gate-bar', 'gate-crossbar', 'glass-door-pane', 'glass-door-stile', 'glass-door-rail',
+])
+
+function doorSwingAngleRad(opening: OpeningV2, outward: number, hingeSide: 'left' | 'right'): number {
+  const outFace = outward || 1
+  const swingDirection = opening.swingDirection ?? 'outward'
+  const swingFace = swingDirection === 'inward' ? -outFace : outFace
+  // Right-handed Y-up: +X rotates to +Z with negative angle; -X rotates to +Z with positive angle.
+  const hingeSign = hingeSide === 'right' ? 1 : -1
+  return THREE.MathUtils.degToRad(72 * swingFace * hingeSign)
+}
+
+function addEmbeddedImageSlab(
+  parent: THREE.Object3D, name: string, width: number, height: number, depth: number,
+  x: number, y: number, view: WorldViewV2, assetId: string, tracker: ResourceTracker,
+): THREE.Mesh | undefined {
+  const map = loadEmbeddedSurfaceTexture(view, assetId, tracker, [1, 1])
+  if (!map) return undefined
+  map.flipY = true
+  map.needsUpdate = true
+  const material = tracker.trackMaterial(new THREE.MeshStandardMaterial({
+    map,
+    color: '#ffffff',
+    roughness: 0.72,
+    metalness: 0.05,
+    alphaTest: 0.1,
+    transparent: true,
+    side: THREE.DoubleSide,
+  }))
+  const slab = addBox(parent, name, [width, height, depth], [x, y, 0], material)
+  slab.castShadow = true
+  slab.receiveShadow = true
+  return slab
+}
+
+function addArchedTrim(
+  parent: THREE.Object3D, name: string, center: number, springY: number, radius: number,
+  depth: number, thickness: number, material: THREE.Material, tracker: ResourceTracker,
+): void {
+  const segments = 8
+  const group = new THREE.Group()
+  group.name = name
+  for (let i = 0; i < segments; i++) {
+    const a0 = (i / segments) * Math.PI
+    const a1 = ((i + 1) / segments) * Math.PI
+    const x0 = center - Math.cos(a0) * radius
+    const y0 = springY + Math.sin(a0) * radius
+    const x1 = center - Math.cos(a1) * radius
+    const y1 = springY + Math.sin(a1) * radius
+    const beam = addBeam(group, name, new THREE.Vector3(x0, y0, 0), new THREE.Vector3(x1, y1, 0), thickness, depth, material)
+    tracker.trackGeometry(beam.geometry)
+  }
+  parent.add(group)
+}
 
 function addOpening(
   wall: THREE.Group, opening: OpeningV2, openingBounds: { left: number; right: number; sill: number; head: number },
   thickness: number, palette: WallPalette, glass: THREE.Material, outward: number,
   marker?: THREE.Material, town?: TownPalette, wallLength?: number,
   frontageStyle?: TownFrontageStyle3D, arch?: TownArchContext, archSeed = 0,
+  view?: WorldViewV2, wallId?: string,
 ): void {
   const { left, right, sill, head } = openingBounds
   const width = right - left
@@ -518,19 +723,27 @@ function addOpening(
   const openingGroup = new THREE.Group()
   openingGroup.name = opening.kind === 'window' ? 'window-frame' : 'door-frame'
   openingGroup.userData.openingId = opening.id
+  if (wallId) openingGroup.userData.pickTarget = { kind: 'opening' as const, id: opening.id, wallId }
   wall.add(openingGroup)
 
+  const style = opening.style
   const medieval = town && opening.kind === 'window' && frontageStyle?.windowStyle === 'medieval-mullion'
-  const trim = Math.min(medieval ? 0.105 : 0.073, width * 0.14, height * 0.14)
-  const frameDepth = thickness + (medieval ? 0.065 : 0.038)
-  const frame = town?.trim ?? palette.trim
+  const modern = style === 'modern'
+  const trim = Math.min(modern ? 0.042 : medieval ? 0.105 : 0.073, width * 0.14, height * 0.14)
+  const frameDepth = thickness + (medieval ? 0.065 : modern ? 0.025 : 0.038)
+  const frame = modern ? palette.iron : town?.trim ?? palette.trim
+  const iron = town?.iron ?? palette.iron
   const { trimBox } = palette.shapes
   trimBox(openingGroup, 'left-jamb', [trim, height, frameDepth], [left + trim / 2, sill + height / 2, 0], frame)
   trimBox(openingGroup, 'right-jamb', [trim, height, frameDepth], [right - trim / 2, sill + height / 2, 0], frame)
   trimBox(openingGroup, 'header-trim', [width, trim, frameDepth], [center, head - trim / 2, 0], frame)
-  const clearWidth = width - 2 * trim
-  const clearHeight = height - trim
+  const clearWidth = Math.max(0.05, width - 2 * trim)
+  const clearHeight = Math.max(0.05, height - trim)
   const margin = Math.max(0, Math.min(0.09, left, (wallLength ?? right) - right))
+  const tracker = arch?.tracker
+  const outFace = outward || 1
+  const outRot = outward < 0 ? Math.PI : 0
+  const assetRef = opening.assetRef ?? undefined
   if (town && outward) {
     const lintel = Math.min(medieval ? 0.175 : 0.11, trim * 1.7)
     trimBox(openingGroup, 'town-opening-lintel', [width + 2 * margin, lintel, medieval ? 0.14 : 0.087],
@@ -540,17 +753,89 @@ function addOpening(
 
   if (opening.kind === 'window') {
     trimBox(openingGroup, 'window-sill-ledge', [width + (town ? 2 * margin : trim), trim, thickness + (medieval ? 0.16 : 0.105)],
-      [center, sill + trim / 2, 0], town?.sill ?? palette.trim)
-    const pane = trimBox(openingGroup, 'window-pane', [clearWidth, clearHeight - trim, 0.024],
-      [center, sill + height / 2, 0], town?.glass ?? glass)
-    pane.castShadow = false
-    const mullion = Math.min(medieval ? 0.048 : 0.028, trim / 2)
-    for (const u of medieval && width >= 1.15 ? [1 / 3, 2 / 3] : [0.5]) {
-      trimBox(openingGroup, 'window-mullion', [mullion, clearHeight - trim, medieval ? 0.075 : 0.045],
-        [left + trim + u * clearWidth, sill + height / 2, 0], frame)
+      [center, sill + trim / 2, 0], modern ? frame : town?.sill ?? palette.trim)
+    const paneH = Math.max(0.04, clearHeight - trim)
+    const isOpen = opening.state === 'open'
+    const paneMat = town?.glass ?? glass
+
+    if (style === 'arched' && tracker) {
+      addArchedTrim(openingGroup, 'window-arch-trim', center, head - Math.min(clearWidth * 0.45, clearHeight * 0.35),
+        Math.max(0.08, clearWidth * 0.48), frameDepth + 0.02, trim * 0.85, frame, tracker)
     }
-    trimBox(openingGroup, 'window-mullion', [clearWidth, mullion, medieval ? 0.075 : 0.045], [center, sill + height / 2, 0], frame)
-    if (medieval && outward && width <= 1.25) {
+
+    if (style === 'barred') {
+      const pane = trimBox(openingGroup, 'window-pane', [clearWidth, paneH, 0.022], [center, sill + height / 2, 0], paneMat)
+      pane.castShadow = false
+      const barCount = Math.max(2, Math.floor(clearWidth / 0.16))
+      for (let i = 1; i <= barCount; i++) {
+        const bx = left + trim + (i / (barCount + 1)) * clearWidth
+        trimBox(openingGroup, 'window-bar', [0.022, paneH, 0.022], [bx, sill + height / 2, 0], iron)
+      }
+      trimBox(openingGroup, 'window-bar', [clearWidth, 0.022, 0.026], [center, sill + height / 2, 0], iron)
+    } else if (style === 'modern') {
+      const pane = trimBox(openingGroup, 'window-pane', [clearWidth, paneH, 0.02], [center, sill + height / 2, 0], paneMat)
+      pane.castShadow = false
+      if (isOpen) {
+        const casement = new THREE.Group()
+        casement.name = 'window-casement-left'
+        casement.userData.open = true
+        casement.position.set(left + trim, sill + trim, 0)
+        casement.rotation.y = doorSwingAngleRad({ ...opening, swingDirection: opening.swingDirection ?? 'outward' }, outward, 'left') * 0.55
+        trimBox(casement, 'window-pane', [clearWidth, paneH, 0.02], [clearWidth / 2, paneH / 2, 0], paneMat)
+        trimBox(casement, 'window-mullion', [clearWidth, 0.024, 0.032], [clearWidth / 2, paneH - 0.012, 0], frame)
+        openingGroup.add(casement)
+        pane.visible = false
+      }
+    } else if (isOpen && style !== 'shuttered') {
+      // Standard mullion/arched window visibly opens two casement leaves when state === 'open'.
+      const halfW = clearWidth / 2
+      const swingDir = opening.swingDirection ?? 'outward'
+      for (const side of ['left', 'right'] as const) {
+        const isLeft = side === 'left'
+        const casement = new THREE.Group()
+        casement.name = isLeft ? 'window-casement-left' : 'window-casement-right'
+        casement.userData.open = true
+        casement.position.set(isLeft ? left + trim : right - trim, sill + trim, 0)
+        casement.rotation.y = doorSwingAngleRad({ ...opening, swingDirection: swingDir }, outward, side) * 0.72
+        const cx = isLeft ? halfW / 2 : -halfW / 2
+        const leafPane = trimBox(casement, 'window-pane', [halfW - 0.02, paneH - 0.02, 0.022], [cx, paneH / 2, 0], paneMat)
+        leafPane.castShadow = false
+        trimBox(casement, 'window-mullion', [halfW, 0.026, 0.038], [cx, paneH / 2, 0], frame)
+        trimBox(casement, 'window-mullion', [0.026, paneH, 0.038], [cx, paneH / 2, 0], frame)
+        openingGroup.add(casement)
+      }
+    } else {
+      const pane = trimBox(openingGroup, 'window-pane', [clearWidth, paneH, 0.024], [center, sill + height / 2, 0], paneMat)
+      pane.castShadow = false
+      const mullion = Math.min(medieval ? 0.048 : 0.028, trim / 2)
+      for (const u of medieval && width >= 1.15 ? [1 / 3, 2 / 3] : [0.5]) {
+        trimBox(openingGroup, 'window-mullion', [mullion, paneH, medieval ? 0.075 : 0.045],
+          [left + trim + u * clearWidth, sill + height / 2, 0], frame)
+      }
+      trimBox(openingGroup, 'window-mullion', [clearWidth, mullion, medieval ? 0.075 : 0.045], [center, sill + height / 2, 0], frame)
+    }
+
+    if (style === 'shuttered') {
+      // Hinged shutters on left & right jambs: closed flush over glass (0°), open folded against wall (~155°).
+      const shutterW = width / 2
+      const shutterZ = outFace * (thickness / 2 + 0.032)
+      const shutterMat = town?.door ?? palette.trim
+      for (const side of ['left', 'right'] as const) {
+        const isLeft = side === 'left'
+        const pivot = new THREE.Group()
+        pivot.name = isLeft ? 'window-shutter-left' : 'window-shutter-right'
+        pivot.userData.open = isOpen
+        pivot.position.set(isLeft ? left : right, sill, shutterZ)
+        if (isOpen) {
+          // Swing outward away from glass, flattening back against exterior wall.
+          const openSign = (isLeft ? -1 : 1) * outFace
+          pivot.rotation.y = THREE.MathUtils.degToRad(155 * openSign)
+        }
+        trimBox(pivot, 'window-shutter-panel', [shutterW - 0.012, height, 0.042],
+          [isLeft ? shutterW / 2 : -shutterW / 2, height / 2, 0], shutterMat)
+        openingGroup.add(pivot)
+      }
+    } else if (medieval && outward && width <= 1.25) {
       const shutterW = Math.min(0.24, width * 0.28)
       const leftClear = left - 0.04
       const rightClear = (wallLength ?? right) - right - 0.04
@@ -559,32 +844,75 @@ function addOpening(
         trimBox(openingGroup, 'town-window-shutter', [shutterW, height + 0.06, 0.048],
           [center + side * (width / 2 + 0.045 + shutterW / 2), sill + height / 2, outward * (thickness / 2 + 0.036)], town.door)
       }
-      if (arch && isPackAssetInstalled(arch.packId)) {
-        const wide = width >= 0.85
-        const canFitShutters = leftClear >= 0.2 && rightClear >= 0.2
-        const outRot = outward < 0 ? Math.PI : 0
-        mountPairedArchAssets(openingGroup, arch.packId, wide ? 'window-wide' : 'window-thin',
-          wide ? 'shutters-wide' : 'shutters-thin', archSeed + Math.round(center * 10), arch.tracker, (primary, secondary, bounds) => {
-            const sx = (width * 1.16) / bounds.size.x
-            const sy = (height * 1.12) / bounds.size.y
-            const sz = Math.min(sx, sy) * 0.72
-            const offsetY = -bounds.center.y * sy
-            const zPos = outward * (thickness / 2 + 0.025)
-            primary.scale.set(sx, sy, sz)
-            primary.rotation.y = outRot
-            primary.position.set(center, sill + height / 2 + offsetY, zPos)
-            if (secondary) {
-              if (canFitShutters) {
-                secondary.scale.set(sx, sy, sz)
-                secondary.rotation.y = outRot
-                secondary.position.set(center, sill + height / 2 + offsetY, zPos)
-              } else {
-                secondary.visible = false
-              }
-            }
-            hideNamedChildren(openingGroup, hiddenProceduralWindowParts)
-          })
+    }
+
+    // Embedded custom image/GLB window support
+    if (assetRef?.source === 'embedded' && view && tracker) {
+      if (assetRef.textureAssetId) {
+        const texSlab = addEmbeddedImageSlab(openingGroup, 'embedded-window-texture', clearWidth, paneH, 0.028,
+          center, sill + height / 2, view, assetRef.textureAssetId, tracker)
+        if (texSlab) texSlab.castShadow = false
       }
+      if (assetRef.modelAssetId && view.assets[assetRef.modelAssetId]) {
+        mountEmbeddedOpeningGlb(openingGroup, view.assets[assetRef.modelAssetId], 'embedded-window-model', tracker, (inst, bounds) => {
+          const sx = width / bounds.size.x
+          const sy = height / bounds.size.y
+          const sz = Math.max(0.25, (thickness + 0.06) / bounds.size.z)
+          inst.scale.set(sx, sy, sz)
+          inst.rotation.y = outRot
+          inst.position.set(center - bounds.center.x * sx, sill - bounds.min.y * sy, 0)
+          hideNamedChildren(openingGroup, hiddenProceduralWindowParts)
+        })
+      }
+    } else if (assetRef?.source === 'pack' && tracker && isPackAssetInstalled(assetRef.packId)) {
+      // Explicit pack window/shutter GLBs work on ANY ordinary room/wall (no room.frontage required!).
+      if (assetRef.windowFile) {
+        mountExplicitArchFile(openingGroup, assetRef.packId, assetRef.windowFile, 'arch-window', tracker, (primary, bounds) => {
+          const sx = (width * 1.12) / bounds.size.x
+          const sy = (height * 1.08) / bounds.size.y
+          const sz = Math.min(sx, sy) * 0.72
+          primary.scale.set(sx, sy, sz)
+          primary.rotation.y = outRot
+          primary.position.set(center, sill + height / 2 - bounds.center.y * sy, outFace * (thickness / 2 + 0.025))
+          hideNamedChildren(openingGroup, hiddenProceduralWindowParts)
+        })
+      }
+      if (assetRef.shutterFile) {
+        mountExplicitArchFile(openingGroup, assetRef.packId, assetRef.shutterFile, 'arch-shutter', tracker, (secondary, bounds) => {
+          const sx = (width * 1.12) / bounds.size.x
+          const sy = (height * 1.08) / bounds.size.y
+          const sz = Math.min(sx, sy) * 0.72
+          secondary.scale.set(sx, sy, sz)
+          secondary.rotation.y = outRot
+          secondary.position.set(center, sill + height / 2 - bounds.center.y * sy, outFace * (thickness / 2 + 0.032))
+        })
+      }
+    } else if (medieval && outward && width <= 1.25 && arch && isPackAssetInstalled(arch.packId) && style !== 'shuttered') {
+      const leftClear = left - 0.04
+      const rightClear = (wallLength ?? right) - right - 0.04
+      const wide = width >= 0.85
+      const canFitShutters = leftClear >= 0.2 && rightClear >= 0.2
+      mountPairedArchAssets(openingGroup, arch.packId, wide ? 'window-wide' : 'window-thin',
+        wide ? 'shutters-wide' : 'shutters-thin', archSeed + Math.round(center * 10), arch.tracker, (primary, secondary, bounds) => {
+          const sx = (width * 1.16) / bounds.size.x
+          const sy = (height * 1.12) / bounds.size.y
+          const sz = Math.min(sx, sy) * 0.72
+          const offsetY = -bounds.center.y * sy
+          const zPos = outward * (thickness / 2 + 0.025)
+          primary.scale.set(sx, sy, sz)
+          primary.rotation.y = outRot
+          primary.position.set(center, sill + height / 2 + offsetY, zPos)
+          if (secondary) {
+            if (canFitShutters) {
+              secondary.scale.set(sx, sy, sz)
+              secondary.rotation.y = outRot
+              secondary.position.set(center, sill + height / 2 + offsetY, zPos)
+            } else {
+              secondary.visible = false
+            }
+          }
+          hideNamedChildren(openingGroup, hiddenProceduralWindowParts)
+        })
     }
     return
   }
@@ -594,47 +922,208 @@ function addOpening(
       [center, 0.045, outward * 0.08], town.sill)
   }
 
-  const leaf = new THREE.Group()
-  leaf.name = 'door-leaf'
-  leaf.userData.open = opening.state === 'open'
-  leaf.position.set(left + trim, sill, 0)
-  if (leaf.userData.open) leaf.rotation.y = THREE.MathUtils.degToRad(72 * (outward || 1))
-  openingGroup.add(leaf)
   const doorDepth = Math.min(0.085, thickness * 0.62)
-  trimBox(leaf, 'wood-door', [clearWidth - trim * 0.12, clearHeight - trim * 0.24, doorDepth],
-    [clearWidth / 2, clearHeight / 2, 0], town?.door ?? palette.trim)
-  const panel = town?.door ?? palette.panel
-  trimBox(leaf, 'inset-door-panel', [clearWidth * 0.77, clearHeight * 0.82, doorDepth + 0.009],
-    [clearWidth / 2, clearHeight / 2, 0], panel)
-  const hardwareFace = outward || 1
-  const edge = hardwareFace * (doorDepth / 2 + 0.011)
-  const iron = town?.iron ?? palette.iron
-  for (const y of [clearHeight * 0.24, clearHeight * 0.77]) {
-    trimBox(leaf, 'iron-strap-hinge', [clearWidth * (town ? 0.26 : 0.48), trim * 0.66, 0.019], [clearWidth * 0.25, y, edge], iron)
+  const hingeSide = opening.hingeSide ?? 'left'
+  const isOpen = opening.state === 'open'
+
+  // Archway: open framed passage with curved header + invisible clickable hitbox plane
+  if (style === 'archway') {
+    if (tracker) {
+      addArchedTrim(openingGroup, 'archway-header', center, head - Math.min(clearWidth * 0.45, clearHeight * 0.28),
+        Math.max(0.1, clearWidth * 0.49), frameDepth + 0.02, trim * 1.05, frame, tracker)
+    }
+    const hitboxMaterial = tracker
+      ? tracker.trackMaterial(new THREE.MeshBasicMaterial({ opacity: 0, transparent: true, depthWrite: false, side: THREE.DoubleSide }))
+      : new THREE.MeshBasicMaterial({ opacity: 0, transparent: true, depthWrite: false, side: THREE.DoubleSide })
+    const hitbox = addMesh(openingGroup, 'archway-hitbox', new THREE.PlaneGeometry(width, height), hitboxMaterial)
+    hitbox.position.set(center, sill + height / 2, 0)
+    hitbox.castShadow = false
+    hitbox.receiveShadow = false
+    hitbox.userData.ignorePlacement = true
+    hitbox.userData.archwayHitbox = true
+    if (wallId) hitbox.userData.pickTarget = { kind: 'opening' as const, id: opening.id, wallId }
+    if (assetRef?.source === 'pack' && assetRef.frameFile && tracker && isPackAssetInstalled(assetRef.packId)) {
+      mountExplicitArchFile(openingGroup, assetRef.packId, assetRef.frameFile, 'arch-door-frame', tracker, (frameInst, bounds) => {
+        const sx = (width * 1.14) / bounds.size.x
+        const sy = (height * 1.07) / bounds.size.y
+        const sz = Math.max(0.55, (thickness + 0.14) / bounds.size.z)
+        frameInst.scale.set(sx, sy, sz)
+        frameInst.rotation.y = outRot
+        frameInst.position.set(center, sill - bounds.min.y * sy, outFace * 0.015)
+        hideNamedChildren(openingGroup, hiddenProceduralDoorFrameParts)
+      })
+    }
+    if (marker && opening.secret) {
+      const bar = trimBox(openingGroup, 'gm-secret-door-marker', [width * 0.76, 0.018, frameDepth + 0.016],
+        [center, head + 0.012, 0], marker)
+      bar.userData.secretDoorMarker = true
+      bar.castShadow = false
+    }
+    return
   }
-  const handle = addMesh(leaf, 'iron-ring-handle', palette.shapes.handle(trim), iron)
-  handle.position.set(clearWidth * 0.82, clearHeight * 0.47, edge + hardwareFace * 0.015)
-  if (town && outward && frontageStyle?.windowStyle === 'medieval-mullion' && arch && isPackAssetInstalled(arch.packId)) {
-    const outRot = outward < 0 ? Math.PI : 0
-    const doorSeed = archSeed + Math.round(center * 13)
-    mountArchAsset(openingGroup, arch.packId, 'door-frame', doorSeed, arch.tracker, (frameInst, bounds) => {
-      const sx = (width * 1.14) / bounds.size.x
-      const sy = (height * 1.07) / bounds.size.y
-      const sz = Math.max(0.55, (thickness + 0.14) / bounds.size.z)
-      frameInst.scale.set(sx, sy, sz)
-      frameInst.rotation.y = outRot
-      frameInst.position.set(center, sill - bounds.min.y * sy, outward * 0.015)
-      hideNamedChildren(openingGroup, hiddenProceduralDoorFrameParts)
-    })
-    mountArchAsset(leaf, arch.packId, 'door-leaf', doorSeed + 3, arch.tracker, (leafInst, bounds) => {
-      const sx = clearWidth / bounds.size.x
-      const sy = clearHeight / bounds.size.y
-      const sz = Math.min(1, Math.max(0.55, thickness / 0.2))
-      leafInst.scale.set(sx, sy, sz)
-      leafInst.position.set(-bounds.min.x * sx, -bounds.min.y * sy, 0)
-      hideNamedChildren(leaf, hiddenProceduralDoorLeafParts)
-    })
+
+  // Helper to populate a single procedural door leaf relative to its hinge pivot at X=0
+  const populateLeaf = (leaf: THREE.Group, leafW: number, leafSide: 'left' | 'right') => {
+    const dir = leafSide === 'right' ? -1 : 1
+    const midX = dir * (leafW / 2)
+    const hardwareFace = outFace
+    const edge = hardwareFace * (doorDepth / 2 + 0.011)
+    if (style === 'gate' || style === 'iron-bars') {
+      const barCount = Math.max(2, Math.floor(leafW / 0.14))
+      for (let i = 0; i <= barCount; i++) {
+        const bx = dir * (i / barCount) * Math.max(0.04, leafW - 0.03)
+        trimBox(leaf, 'gate-bar', [0.028, clearHeight - 0.02, 0.032], [bx, clearHeight / 2, 0], iron)
+      }
+      for (const frac of [0.16, 0.5, 0.86]) {
+        trimBox(leaf, 'gate-crossbar', [leafW, 0.04, 0.042], [midX, clearHeight * frac, 0], iron)
+      }
+    } else if (style === 'glass') {
+      const stile = Math.min(0.055, leafW * 0.14)
+      trimBox(leaf, 'glass-door-stile', [stile, clearHeight, doorDepth * 0.75], [dir * (stile / 2), clearHeight / 2, 0], iron)
+      trimBox(leaf, 'glass-door-stile', [stile, clearHeight, doorDepth * 0.75], [dir * (leafW - stile / 2), clearHeight / 2, 0], iron)
+      trimBox(leaf, 'glass-door-rail', [leafW, stile, doorDepth * 0.75], [midX, stile / 2, 0], iron)
+      trimBox(leaf, 'glass-door-rail', [leafW, stile, doorDepth * 0.75], [midX, clearHeight - stile / 2, 0], iron)
+      const gPane = trimBox(leaf, 'glass-door-pane', [Math.max(0.04, leafW - 2 * stile), Math.max(0.04, clearHeight - 2 * stile), 0.022],
+        [midX, clearHeight / 2, 0], town?.glass ?? glass)
+      gPane.castShadow = false
+      const handle = addMesh(leaf, 'iron-ring-handle', palette.shapes.handle(trim), iron)
+      handle.position.set(dir * (leafW * 0.82), clearHeight * 0.47, edge + hardwareFace * 0.015)
+    } else {
+      trimBox(leaf, 'wood-door', [Math.max(0.04, leafW - trim * 0.12), Math.max(0.04, clearHeight - trim * 0.24), doorDepth],
+        [midX, clearHeight / 2, 0], town?.door ?? palette.trim)
+      const panel = town?.door ?? palette.panel
+      trimBox(leaf, 'inset-door-panel', [leafW * 0.77, clearHeight * 0.82, doorDepth + 0.009],
+        [midX, clearHeight / 2, 0], panel)
+      for (const y of [clearHeight * 0.24, clearHeight * 0.77]) {
+        trimBox(leaf, 'iron-strap-hinge', [leafW * (town ? 0.26 : 0.48), trim * 0.66, 0.019], [dir * (leafW * 0.25), y, edge], iron)
+      }
+      const handle = addMesh(leaf, 'iron-ring-handle', palette.shapes.handle(trim), iron)
+      handle.position.set(dir * (leafW * 0.82), clearHeight * 0.47, edge + hardwareFace * 0.015)
+    }
   }
+
+  if (style === 'sliding') {
+    // Track bar across lintel + sliding leaf that translates sideways when open.
+    const trackLen = width + clearWidth * 0.9
+    trimBox(openingGroup, 'sliding-track', [trackLen, 0.055, 0.07],
+      [center + (hingeSide === 'right' ? -clearWidth * 0.35 : clearWidth * 0.35), head + 0.02, outFace * (thickness / 2 + 0.045)], iron)
+    const leaf = new THREE.Group()
+    leaf.name = 'door-leaf'
+    leaf.userData.open = isOpen
+    const slideDir = hingeSide === 'right' ? -1 : 1
+    leaf.position.set(left + trim + (isOpen ? slideDir * clearWidth * 0.85 : 0), sill, outFace * (thickness / 2 + 0.032))
+    openingGroup.add(leaf)
+    populateLeaf(leaf, clearWidth, 'left')
+    if (assetRef?.source === 'embedded' && view && tracker) {
+      if (assetRef.textureAssetId) {
+        addEmbeddedImageSlab(leaf, 'embedded-door-texture', clearWidth, clearHeight, doorDepth + 0.01, clearWidth / 2, clearHeight / 2, view, assetRef.textureAssetId, tracker)
+      }
+      if (assetRef.modelAssetId && view.assets[assetRef.modelAssetId]) {
+        mountEmbeddedOpeningGlb(leaf, view.assets[assetRef.modelAssetId], 'embedded-door-model', tracker, (inst, bounds) => {
+          const sx = clearWidth / bounds.size.x
+          const sy = clearHeight / bounds.size.y
+          const sz = Math.min(1.5, Math.max(0.35, doorDepth / bounds.size.z))
+          inst.scale.set(sx, sy, sz)
+          inst.position.set(-bounds.min.x * sx, -bounds.min.y * sy, 0)
+          hideNamedChildren(leaf, hiddenProceduralDoorLeafParts)
+        })
+      }
+    }
+  } else if (style === 'double') {
+    const halfW = clearWidth / 2
+    const leftLeaf = new THREE.Group()
+    leftLeaf.name = 'door-leaf'
+    leftLeaf.userData.open = isOpen
+    leftLeaf.position.set(left + trim, sill, 0)
+    if (isOpen) leftLeaf.rotation.y = doorSwingAngleRad(opening, outward, 'left')
+    populateLeaf(leftLeaf, halfW, 'left')
+    openingGroup.add(leftLeaf)
+
+    const rightLeaf = new THREE.Group()
+    rightLeaf.name = 'door-leaf-right'
+    rightLeaf.userData.open = isOpen
+    rightLeaf.position.set(right - trim, sill, 0)
+    if (isOpen) rightLeaf.rotation.y = doorSwingAngleRad(opening, outward, 'right')
+    populateLeaf(rightLeaf, halfW, 'right')
+    openingGroup.add(rightLeaf)
+
+    if (assetRef?.source === 'embedded' && view && tracker && assetRef.textureAssetId) {
+      addEmbeddedImageSlab(leftLeaf, 'embedded-door-texture', halfW, clearHeight, doorDepth + 0.01, halfW / 2, clearHeight / 2, view, assetRef.textureAssetId, tracker)
+      addEmbeddedImageSlab(rightLeaf, 'embedded-door-texture', halfW, clearHeight, doorDepth + 0.01, -halfW / 2, clearHeight / 2, view, assetRef.textureAssetId, tracker)
+    }
+  } else {
+    const leaf = new THREE.Group()
+    leaf.name = 'door-leaf'
+    leaf.userData.open = isOpen
+    leaf.userData.hingeSide = hingeSide
+    leaf.userData.swingDirection = opening.swingDirection ?? 'outward'
+    leaf.position.set(hingeSide === 'right' ? right - trim : left + trim, sill, 0)
+    if (isOpen) leaf.rotation.y = doorSwingAngleRad(opening, outward, hingeSide)
+    openingGroup.add(leaf)
+    populateLeaf(leaf, clearWidth, hingeSide)
+
+    const dir = hingeSide === 'right' ? -1 : 1
+    if (assetRef?.source === 'embedded' && view && tracker) {
+      if (assetRef.textureAssetId) {
+        addEmbeddedImageSlab(leaf, 'embedded-door-texture', clearWidth, clearHeight, doorDepth + 0.012, dir * (clearWidth / 2), clearHeight / 2, view, assetRef.textureAssetId, tracker)
+      }
+      if (assetRef.modelAssetId && view.assets[assetRef.modelAssetId]) {
+        mountEmbeddedOpeningGlb(leaf, view.assets[assetRef.modelAssetId], 'embedded-door-model', tracker, (inst, bounds) => {
+          const sx = clearWidth / bounds.size.x
+          const sy = clearHeight / bounds.size.y
+          const sz = Math.min(1.5, Math.max(0.35, thickness / bounds.size.z))
+          inst.scale.set(sx, sy, sz)
+          const pivotX = hingeSide === 'right' ? -bounds.max.x * sx : -bounds.min.x * sx
+          inst.position.set(pivotX, -bounds.min.y * sy, 0)
+          hideNamedChildren(leaf, hiddenProceduralDoorLeafParts)
+        })
+      }
+    } else if (assetRef?.source === 'pack' && tracker && isPackAssetInstalled(assetRef.packId)) {
+      if (assetRef.frameFile) {
+        mountExplicitArchFile(openingGroup, assetRef.packId, assetRef.frameFile, 'arch-door-frame', tracker, (frameInst, bounds) => {
+          const sx = (width * 1.14) / bounds.size.x
+          const sy = (height * 1.07) / bounds.size.y
+          const sz = Math.max(0.55, (thickness + 0.14) / bounds.size.z)
+          frameInst.scale.set(sx, sy, sz)
+          frameInst.rotation.y = outRot
+          frameInst.position.set(center, sill - bounds.min.y * sy, outFace * 0.015)
+          hideNamedChildren(openingGroup, hiddenProceduralDoorFrameParts)
+        })
+      }
+      if (assetRef.leafFile) {
+        mountExplicitArchFile(leaf, assetRef.packId, assetRef.leafFile, 'arch-door-leaf', tracker, (leafInst, bounds) => {
+          const sx = clearWidth / bounds.size.x
+          const sy = clearHeight / bounds.size.y
+          const sz = Math.min(1, Math.max(0.55, thickness / 0.2))
+          leafInst.scale.set(sx, sy, sz)
+          const pivotX = hingeSide === 'right' ? -bounds.max.x * sx : -bounds.min.x * sx
+          leafInst.position.set(pivotX, -bounds.min.y * sy, 0)
+          hideNamedChildren(leaf, hiddenProceduralDoorLeafParts)
+        })
+      }
+    } else if (town && outward && frontageStyle?.windowStyle === 'medieval-mullion' && arch && isPackAssetInstalled(arch.packId)) {
+      const doorSeed = archSeed + Math.round(center * 13)
+      mountArchAsset(openingGroup, arch.packId, 'door-frame', doorSeed, arch.tracker, (frameInst, bounds) => {
+        const sx = (width * 1.14) / bounds.size.x
+        const sy = (height * 1.07) / bounds.size.y
+        const sz = Math.max(0.55, (thickness + 0.14) / bounds.size.z)
+        frameInst.scale.set(sx, sy, sz)
+        frameInst.rotation.y = outRot
+        frameInst.position.set(center, sill - bounds.min.y * sy, outward * 0.015)
+        hideNamedChildren(openingGroup, hiddenProceduralDoorFrameParts)
+      })
+      mountArchAsset(leaf, arch.packId, 'door-leaf', doorSeed + 3, arch.tracker, (leafInst, bounds) => {
+        const sx = clearWidth / bounds.size.x
+        const sy = clearHeight / bounds.size.y
+        const sz = Math.min(1, Math.max(0.55, thickness / 0.2))
+        leafInst.scale.set(sx, sy, sz)
+        const pivotX = hingeSide === 'right' ? -bounds.max.x * sx : -bounds.min.x * sx
+        leafInst.position.set(pivotX, -bounds.min.y * sy, 0)
+        hideNamedChildren(leaf, hiddenProceduralDoorLeafParts)
+      })
+    }
+  }
+
   if (marker && opening.secret) {
     const bar = trimBox(openingGroup, 'gm-secret-door-marker', [width * 0.76, 0.018, frameDepth + 0.016],
       [center, head + 0.012, 0], marker)
@@ -829,7 +1318,7 @@ function townWallGeometry(
 function buildWall(
   wall: WallV2, view: WorldViewV2, cuts: WallCuts, palette: WallPalette, glass: THREE.Material, marker?: THREE.Material,
   facade?: WallFacade, town?: TownPalette, frontageStyle?: TownFrontageStyle3D, frontageSeed?: number, weatheringMultiplier = 1,
-  arch?: TownArchContext,
+  arch?: TownArchContext, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
 ): { group: THREE.Group; center: THREE.Vector2; height: number; normal?: THREE.Vector2 } | undefined {
   const [dx, dz] = [(wall.endMm.x - wall.startMm.x) / 1000, (wall.endMm.y - wall.startMm.y) / 1000]
   const length = Math.hypot(dx, dz)
@@ -846,8 +1335,13 @@ function buildWall(
   const normal = outward ? new THREE.Vector2(-dz * outward / length, dx * outward / length) : undefined
   if (normal) group.userData.exteriorWallNormal = normal.toArray()
 
-  const materials = [palette.cap, palette.cap, palette.cap, palette.cap,
-    outward === 1 ? palette.exterior : palette.interior, outward === -1 ? palette.exterior : palette.interior]
+  const customWallMaterial = wall.surfaceAssetRef && arch
+    ? resolveSurfaceAssetMaterial(palette.exteriorTriple, wall.surfaceAssetRef, view, arch.tracker, surfaceTextureMode)
+    : undefined
+  const materials = customWallMaterial
+    ? [customWallMaterial, customWallMaterial, palette.cap, palette.cap, customWallMaterial, customWallMaterial]
+    : [palette.cap, palette.cap, palette.cap, palette.cap,
+      outward === 1 ? palette.exterior : palette.interior, outward === -1 ? palette.exterior : palette.interior]
   const addSolid = (name: string, start: number, end: number, bottom: number, top: number) => {
     if (end - start <= 0.000001 || top - bottom <= 0.000001) return
     const x = (start + end) / 2
@@ -907,7 +1401,9 @@ function buildWall(
   if (town) {
     const geometry = townWallGeometry(length, height, thickness, cuts, openings, town.wall.repeat ?? [1, 1])
     if (geometry.index?.count) {
-      const wall = addMesh(group, 'wall-solid', geometry, outward ? [town.wall.material, town.sill] : [town.partition, town.partition])
+      const faceMat = customWallMaterial ?? (outward ? town.wall.material : town.partition)
+      const capMat = customWallMaterial ?? (outward ? town.sill : town.partition)
+      const wall = addMesh(group, 'wall-solid', geometry, [faceMat, capMat])
       wall.userData.wallPart = 'wall-solid'
     } else geometry.dispose()
   } else {
@@ -924,7 +1420,9 @@ function buildWall(
       addSolid(openingsInStrip.length ? 'wall-lintel' : 'wall-solid', left, right, bottom, height)
     }
   }
-  for (const cut of openings) addOpening(group, cut.opening, cut, thickness, palette, glass, outward, marker, town, length, frontageStyle, arch, frontageSeed ?? 0)
+  for (const cut of openings) {
+    addOpening(group, cut.opening, cut, thickness, palette, glass, outward, marker, town, length, frontageStyle, arch, frontageSeed ?? 0, view, wall.id)
+  }
   if (town && outward) {
     const stops = [0, length, ...openings.filter(opening => opening.sill < 0.21).flatMap(({ left, right }) => [left - 0.02, right + 0.02])]
       .map(stop => clamp(stop, 0, length)).sort((a, b) => a - b)
@@ -967,6 +1465,15 @@ function buildWall(
     if (node instanceof THREE.Mesh) {
       node.userData.wallId = wall.id
       if (normal) node.userData.exteriorWallNormal = normal.toArray()
+      if (!node.userData.pickTarget) {
+        let openingId: string | undefined
+        for (let ancestor: THREE.Object3D | null = node; ancestor && ancestor !== group; ancestor = ancestor.parent) {
+          if (typeof ancestor.userData.openingId === 'string') { openingId = ancestor.userData.openingId; break }
+        }
+        node.userData.pickTarget = openingId
+          ? { kind: 'opening' as const, id: openingId, wallId: wall.id }
+          : { kind: 'wall' as const, id: wall.id }
+      }
     }
   })
   return { group, height, normal, center: new THREE.Vector2(group.position.x + dx / 2, group.position.z + dz / 2) }
@@ -1249,6 +1756,7 @@ function addParapet(group: THREE.Group, ring: PlanRing, y: number, stone: THREE.
 function buildRoof(
   building: BuildingV2, view: WorldViewV2, materials: RoofPalette, palette: WallPalette,
   decks: RoofDeck[], onlyRooms?: RoomV2[], excluded?: PlanPolygon[],
+  tracker?: ResourceTracker, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
 ): THREE.Group {
   const group = new THREE.Group()
   group.name = 'roof'
@@ -1268,7 +1776,11 @@ function buildRoof(
   const walls = view.walls.filter(wall => (!onlyRooms && wall.buildingId === building.id) || wall.roomIds.some(id => roomIds.has(id)))
   const base = walls.length ? Math.max(...walls.map(wall => (wall.elevationMm + wall.heightMm) / 1000))
     : Math.max(...rooms.map(room => room.elevationMm / 1000)) + 2.65
-  const { material, repeat } = materials.tile(roof.material)
+  const tileInfo = materials.tile(roof.material)
+  const material = roof.surfaceAssetRef && tracker
+    ? resolveSurfaceAssetMaterial(tileInfo.triple, roof.surfaceAssetRef, view, tracker, surfaceTextureMode)
+    : tileInfo.material
+  const repeat = tileInfo.repeat
   function addDeck(name: string, rings: PlanPolygon, height: Height): void {
     const geometry = surfaceGeometry(rings, height, repeat)
     addMesh(group, name, geometry, material)
@@ -1376,6 +1888,7 @@ function townAdjoiningRoofHeight(
 function buildTownRoof(
   building: BuildingV2, shape: TownRoofShape, palette: TownPalette, materials: RoofPalette, decks: RoofDeck[],
   adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D, arch?: TownArchContext,
+  view?: WorldViewV2, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
 ): THREE.Group {
   const { plan, outline, polygon, frame, profile } = shape
   const group = new THREE.Group()
@@ -1404,6 +1917,9 @@ function buildTownRoof(
   const clipFace = roofFaceClipper(polygon, frame)
   const underside = (x: number, z: number) => profile.height(x, z) - (style?.minRoofPitchDeg ? 0.185 : 0.145)
   const repeat = palette.roof.repeat ?? [1, 1]
+  const roofDeckMaterial = roof.surfaceAssetRef && arch && view
+    ? resolveSurfaceAssetMaterial(materials.tile(roof.material).triple, roof.surfaceAssetRef, view, arch.tracker, surfaceTextureMode)
+    : palette.roof.material
   for (const [i, face] of profile.faces.entries()) {
     const slope = profile.slopes[i]
     const alongU = i < 2
@@ -1416,7 +1932,7 @@ function buildTownRoof(
         const x = position.getX(vertex), z = position.getZ(vertex), [u, v] = profile.toUV(x, z)
         uv.setXY(vertex, (alongU ? u : v) / repeat[0], slope(x, z) * riseDistance / repeat[1])
       }
-      addMesh(group, 'pitched-roof-deck', deck, palette.roof.material)
+      addMesh(group, 'pitched-roof-deck', deck, roofDeckMaterial)
       registerDeck(deck)
       addMesh(group, 'roof-underside', surfaceGeometry(rings, underside, repeat, false), palette.trim)
     }
@@ -1556,9 +2072,11 @@ function addFloor(
   const polygon = footprintRing(room.polygonMm)
   if (polygon.length < 3) return
   const triple = pack.getSurfaceMaterial(THREE, room.floorMaterial)
-  const material = texturedSurfaceMaterial(triple, tracker, view, room.floorTextureAssetId, surfaceTextureMode, triple.repeatMeters ?? [2.4, 2.4], 0.55)
+  const material = resolveSurfaceAssetMaterial(triple, room.surfaceAssetRef, view, tracker, surfaceTextureMode,
+    room.floorTextureAssetId, triple.repeatMeters ?? [2.4, 2.4], 0.55)
   const floor = addMesh(group, 'room-floor', surfaceGeometry([polygon], room.elevationMm / 1000 + 0.008, triple.repeatMeters), material)
   floor.userData.roomId = room.id
+  floor.userData.pickTarget = { kind: 'room' as const, id: room.id }
   floor.castShadow = false
 }
 
@@ -1670,7 +2188,7 @@ export function* buildArchitectureSteps(
     const surface = plan && paletteForTown(effectivePack)(wall.style, plan.frontage.roofTone, plan.frontage.roof.material, frontageVariant(plan.frontage))
     const built = buildWall(wall, view, cuts, paletteFor(effectivePack, wall.style), glass, marker, facade, surface,
       frontageStyleFor(effectivePack), plan?.frontage.facadeSeed, weatheringStrength(weatheringLevel),
-      { packId: effectivePack.id, tracker })
+      { packId: effectivePack.id, tracker }, surfaceTextureMode)
     if (!built) continue
     built.group.userData.exteriorOnly = wall.roomIds.some(id => exteriorIds.has(id))
     group.add(built.group)
@@ -1690,19 +2208,19 @@ export function* buildArchitectureSteps(
     const rooms = town.size ? view.rooms.filter(room => building.roomIds.includes(room.id) || room.buildingId === building.id) : []
     const frontages = rooms.flatMap(room => { const plan = town.get(room.id); return plan ? [plan] : [] })
     if (!frontages.length) {
-      roofs.push(buildRoof(building, view, roofPalette, paletteFor(effectivePack, building.wallStyle), decks))
+      roofs.push(buildRoof(building, view, roofPalette, paletteFor(effectivePack, building.wallStyle), decks, undefined, undefined, tracker, surfaceTextureMode))
       continue
     }
     const traditional = rooms.filter(room => !town.has(room.id))
     for (const plan of frontages) {
       const roomPack = pickPack(plan.room.packId)
       roofs.push(buildTownRoof(building, townRoofs.get(plan.room.id)!, townPalette(plan), roofPaletteFor(roomPack), decks, adjoiningRoof,
-        frontageStyleFor(roomPack), { packId: roomPack.id, tracker }))
+        frontageStyleFor(roomPack), { packId: roomPack.id, tracker }, view, surfaceTextureMode))
       yield
     }
     if (traditional.length) {
       const excluded = frontages.map(plan => [townOutline(plan, plan.frontage.roof.overhangMm / 1000)])
-      roofs.push(buildRoof(building, view, roofPalette, paletteFor(effectivePack, building.wallStyle), decks, traditional, excluded))
+      roofs.push(buildRoof(building, view, roofPalette, paletteFor(effectivePack, building.wallStyle), decks, traditional, excluded, tracker, surfaceTextureMode))
     }
   }
   yield

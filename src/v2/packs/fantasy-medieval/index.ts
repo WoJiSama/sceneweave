@@ -9,14 +9,20 @@ import { createQuaterniusSurfaces } from './quaternius-surfaces.js'
 import { createFantasyTextures } from './textures.js'
 import { createTownTextures } from './town-textures.js'
 
-// Leave luminous recipes in charge of their light positions and flicker even on a cache hit.
+// Leave flame/ember recipes (campfire, lantern, brazier, stove-masonry, forge, street-lamp) in charge of
+// their procedural light positions and flicker. `candle-cluster` is enabled so synced candlestick GLBs load;
+// luminous glow/light overlays remain handled by prop-adapter.
 const staticModels = new Set([
   'trestle-table', 'watch-table', 'wooden-bench', 'stool', 'bed', 'counter-kitchen', 'barrel', 'open-cask',
-  'crate', 'grain-sack', 'cauldron', 'market-stall', 'anvil', 'tool-rack', 'map-roll', 'rucksack',
+  'crate', 'grain-sack', 'cauldron', 'market-stall', 'anvil', 'tool-rack', 'candle-cluster', 'map-roll', 'rucksack',
   'burial-urn', 'rubble-pile', 'iron-cage', 'chain-ring', 'handcart', 'wooden-fence',
   'pine-tree', 'broadleaf-tree', 'willow-tree', 'dead-tree', 'shrub', 'fern', 'grass-tuft', 'flower-patch',
   'boulder', 'fallen-log', 'tent', 'sarcophagus', 'stone-altar',
 ])
+
+export function allowsExternalPackModel(category: string): boolean {
+  return staticModels.has(category)
+}
 
 const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
   'tavern-masonry': {
@@ -70,7 +76,7 @@ export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Obj
     overviewModels: fantasyTreeOverviewModels,
     canShareSeededModel: canShareFantasyProp,
     builtinMaterialMultiplier,
-    canUseCachedModel: prop => staticModels.has(prop.category),
+    canUseCachedModel: prop => allowsExternalPackModel(prop.category),
     buildProp: (three, prop, context) => buildFantasyProp(three, prop, context, propTextures),
     disposeTextures() {
       quaternius.disposeAll()

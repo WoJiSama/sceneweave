@@ -61,7 +61,10 @@ export function useTerrainGestures({ host, engine, floor, brush, analysis, drag,
       // Touch events reach the canvas so a second finger can take over for pinch/pan.
       if (!touch) event.stopPropagation()
       const point = pick(event)
-      if (!point) return touch ? preview() : report('请从地图内的地面起笔。')
+      if (!point) {
+        preview()
+        return report('请从地图内的地面起笔。')
+      }
       try {
         const stroke = beginTerrainStroke(floor, point, brush)
         if (!touch) element.setPointerCapture(event.pointerId)
@@ -91,7 +94,10 @@ export function useTerrainGestures({ host, engine, floor, brush, analysis, drag,
       const point = event.type === 'pointerup' ? pick(event) : undefined
       const draft = point ? stroke.advance(point, true) : stroke.draft
       cancel()
-      if (event.type === 'pointerup' && draft !== stroke.base) commit(draft)
+      if (event.type === 'pointerup') {
+        if (draft !== stroke.base) commit(draft)
+        else if (brush.mode === 'slope' || brush.mode === 'cliff') report('斜坡与悬崖笔刷需要按住拖出方向。')
+      }
     }
     const leave = () => { if (!active) { cancelHover(); preview() } }
     const keyDown = (event: KeyboardEvent) => {

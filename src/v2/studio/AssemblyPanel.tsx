@@ -231,6 +231,8 @@ export function AssemblyPanel({ store, doc, floorId, maps, links = emptyLinks, l
       if (store.removeAssembly(group.id, references)) {
         setConfirmation(null)
         setStatus(`已移除「${group.name}」。可用撤销恢复。`)
+      } else {
+        setError(store.getLastError() ?? '移除建筑组失败，请检查图层锁定状态。')
       }
     } catch (reason) {
       setError(messageOf(reason))

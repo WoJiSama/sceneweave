@@ -2,8 +2,8 @@ export * from './world.js'
 export * from './visuals.js'
 export {
   assertSafeJsonKeys, districtGenerationPacksSchema, environmentPaintSchema, environmentSchema, fluidSettingsSchema, frontageSchema, mapTokenAppearanceSchema, nameOriginSchema,
-  naturalSurfaceSchema, parseWorldBlueprint, propSchema, roofSchema, serializeWorldBlueprint, streetPatternSchema, tacticalGridSchema,
-  terrainHeightfieldSchema, tokenFootprintSchema, userLayerSchema,
+  naturalSurfaceSchema, openingAssetRefSchema, openingSchema, openingStyleKindSchema, packIdSchema, parseWorldBlueprint, propSchema, roofSchema, serializeWorldBlueprint, streetPatternSchema,
+  surfaceAssetRefSchema, tacticalGridSchema, terrainHeightfieldSchema, tokenFootprintSchema, userLayerSchema,
 } from './validate.js'
 export { sameJsonValue } from './safe-json.js'
 export * from './audience.js'

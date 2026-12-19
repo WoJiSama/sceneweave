@@ -16,7 +16,7 @@ export { planStreet, type StreetLot, type StreetOptions } from './street-planner
 export { planDistrict, districtBounds, resizeDistrict } from './district.js'
 export { HOUSE_CATALOG_SIZE, buildCatalogHouse, canPlaceCatalogHouse, type HouseCatalogPlacement } from './house-catalog.js'
 export { MAX_WOODLAND_TREES, planWoodland, type WoodlandOptions } from './woodland-planner.js'
-export { MAX_FILL_PROPS, planPropFill, planPropFillSteps, type FillItem, type FillOptions, type FillSource } from './prop-fill.js'
+export { FILL_VARIANT_SEEDS, MAX_FILL_PROPS, planPropFill, planPropFillSteps, type FillItem, type FillOptions, type FillSource } from './prop-fill.js'
 export { supportsWildernessTerrain, wildernessTerrainProfile, withWildernessTerrain } from './wilderness-terrain.js'
 
 export type GeneratorArchetype = 'interior' | 'dungeon' | 'wilderness' | 'street'

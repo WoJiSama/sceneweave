@@ -28,6 +28,19 @@ export interface PropPlacement3D {
   rotationDeg?: number
 }
 
+export interface PropPlacementResolution3D {
+  placement: PropPlacement3D | null
+  reason?: string
+}
+
+export const PLACEMENT_REJECT_REASONS = {
+  outOfBounds: '落点超出地图边界，请在地图范围内放置。',
+  roofOrWater: '无法直接放到屋顶或水面上，请切到剖切视图或选择地面。',
+  steepGround: '此处坡度过陡，无法平稳放置物件。',
+  tiltedPropTop: '目标物件顶面不平，无法叠放。',
+  modeMismatch: '当前放置模式与所指表面不匹配，可切换贴地/贴墙/桌面模式。',
+} as const
+
 const groundSurfaces = new Set([
   'room-floor', 'terrain-ground', 'sloped-ground-skirt', 'road-ribbon', 'road-soft-edges', 'bridge-deck-plank',
   'bridge-end-ramp', 'stair-tread', 'ramp-wedge', 'plinth-upper-edge',
@@ -47,10 +60,12 @@ function surfaceNormal(hit: THREE.Intersection): THREE.Vector3 | undefined {
 }
 
 function placementAt(view: WorldViewV2, point: THREE.Vector3, kind: PropPlacement3D['kind'],
-  terrain: Pick<TerrainProviderV2, 'getGroundHeightAt'> | undefined, targetId?: Id, rotationDeg?: number): PropPlacement3D | null {
+  terrain: Pick<TerrainProviderV2, 'getGroundHeightAt'> | undefined, targetId?: Id, rotationDeg?: number): PropPlacementResolution3D {
   const positionMm = { x: Math.round(point.x * 1000) + 0, y: Math.round(point.z * 1000) + 0 }
   const { x, y, width, height } = view.boundsMm
-  if (positionMm.x < x || positionMm.y < y || positionMm.x > x + width || positionMm.y > y + height) return null
+  if (positionMm.x < x || positionMm.y < y || positionMm.x > x + width || positionMm.y > y + height) {
+    return { placement: null, reason: PLACEMENT_REJECT_REASONS.outOfBounds }
+  }
   const surfaceElevationMm = point.y * 1000
   const selectedRoom = kind === 'ground' ? view.rooms.find(room => room.id === targetId) : undefined
   const room = selectedRoom ?? view.rooms.reduce<WorldViewV2['rooms'][number] | undefined>((highest, candidate) =>
@@ -61,20 +76,23 @@ function placementAt(view: WorldViewV2, point: THREE.Vector3, kind: PropPlacemen
   const elevationMm = terrain && !room
     ? view.floor.elevationMm + Math.round(surfaceElevationMm - terrain.getGroundHeightAt(positionMm.x / 1000, positionMm.y / 1000) * 1000)
     : worldElevationMm
-  return { kind, positionMm, elevationMm, worldElevationMm, roomId: room?.id, targetId, rotationDeg }
+  return { placement: { kind, positionMm, elevationMm, worldElevationMm, roomId: room?.id, targetId, rotationDeg } }
 }
 
-export function pickPropPlacement3D(raycaster: THREE.Raycaster, root: THREE.Object3D, view: WorldViewV2,
-  terrain: Pick<TerrainProviderV2, 'getGroundHeightAt'> | undefined, options: PropPlacementOptions3D = {}): PropPlacement3D | null {
-  if (view.audience !== 'gm') return null
+export function resolveSurfacePlacementWithReason(raycaster: THREE.Raycaster, root: THREE.Object3D, view: WorldViewV2,
+  terrain: Pick<TerrainProviderV2, 'getGroundHeightAt'> | undefined, options: PropPlacementOptions3D = {}): PropPlacementResolution3D {
+  if (view.audience !== 'gm') return { placement: null, reason: '仅主持人视角可放置物件。' }
   const { mode = 'auto', sizeMm, scale = 1, rotationDeg = 0, ignorePropId } = options
   const depth = (sizeMm?.depth ?? 0) * scale
   const width = (sizeMm?.width ?? sizeMm?.depth ?? 0) * scale
-  if (![depth, width, scale, rotationDeg].every(Number.isFinite) || scale <= 0 || depth < 0 || width < 0) return null
+  if (![depth, width, scale, rotationDeg].every(Number.isFinite) || scale <= 0 || depth < 0 || width < 0) {
+    return { placement: null, reason: '放置尺寸或旋转参数无效。' }
+  }
   const heading = (rotationDeg % 360 + 360) % 360
   const hits = mode === 'ground' || mode === 'wall'
     ? raycaster.intersectObjects(root.children.filter(child => child.userData.entity?.kind !== 'prop'))
     : raycaster.intersectObject(root)
+  let firstRejectReason: string | undefined
   for (const hit of hits) {
     const { object, point } = hit
     if (!(object instanceof THREE.Mesh)) continue
@@ -91,19 +109,22 @@ export function pickPropPlacement3D(raycaster: THREE.Raycaster, root: THREE.Obje
       if (node.parent === root && node.userData.entity?.kind === 'prop') propId = node.userData.entity.id
     }
     if (concealed || object.name === 'window-pane' || (propId !== undefined && propId === ignorePropId)) continue
-    if (roof || object.name === 'water-surface') return null
+    if (roof || object.name === 'water-surface') return { placement: null, reason: PLACEMENT_REJECT_REASONS.roofOrWater }
     const normal = surfaceNormal(hit)
     if (!normal || normal.dot(raycaster.ray.direction) >= 0) continue
 
     if (propId !== undefined) {
       if (mode === 'surface' || mode === 'auto') {
-        return normal.y >= 0.72 ? placementAt(view, point, 'surface', terrain, propId, heading) : null
+        return normal.y >= 0.72
+          ? placementAt(view, point, 'surface', terrain, propId, heading)
+          : { placement: null, reason: PLACEMENT_REJECT_REASONS.tiltedPropTop }
       }
+      firstRejectReason ??= PLACEMENT_REJECT_REASONS.modeMismatch
       continue
     }
     if (object.userData.wallPart) {
       if (mode === 'wall' || mode === 'auto') {
-        if (Math.abs(normal.y) > 0.05) return null
+        if (Math.abs(normal.y) > 0.05) return { placement: null, reason: PLACEMENT_REJECT_REASONS.modeMismatch }
         const outward = new THREE.Vector3(normal.x, 0, normal.z).normalize()
         const wallHeading = THREE.MathUtils.radToDeg(Math.atan2(-outward.x, outward.z))
         const { cos, sin } = propRotationAxes(heading)
@@ -111,13 +132,23 @@ export function pickPropPlacement3D(raycaster: THREE.Raycaster, root: THREE.Obje
         const facing = (wallHeading + heading + 360) % 360
         return placementAt(view, point.clone().addScaledVector(outward, halfDepthM), 'wall', terrain, object.userData.wallId, facing)
       }
+      firstRejectReason ??= PLACEMENT_REJECT_REASONS.modeMismatch
       continue
     }
-    if (groundSurfaces.has(object.name) && normal.y >= (options.sculpt ? 0 : 0.35)) {
-      if (mode !== 'ground' && mode !== 'auto') return null
+    if (groundSurfaces.has(object.name)) {
+      if (normal.y < (options.sculpt ? 0 : 0.35)) {
+        firstRejectReason ??= PLACEMENT_REJECT_REASONS.steepGround
+        continue
+      }
+      if (mode !== 'ground' && mode !== 'auto') return { placement: null, reason: PLACEMENT_REJECT_REASONS.modeMismatch }
       const targetId = object.userData.roomId ?? object.userData.terrainId ?? object.userData.pathId
       return placementAt(view, point, 'ground', terrain, targetId, heading)
     }
   }
-  return null
+  return { placement: null, reason: firstRejectReason ?? PLACEMENT_REJECT_REASONS.outOfBounds }
+}
+
+export function pickPropPlacement3D(raycaster: THREE.Raycaster, root: THREE.Object3D, view: WorldViewV2,
+  terrain: Pick<TerrainProviderV2, 'getGroundHeightAt'> | undefined, options: PropPlacementOptions3D = {}): PropPlacement3D | null {
+  return resolveSurfacePlacementWithReason(raycaster, root, view, terrain, options).placement
 }

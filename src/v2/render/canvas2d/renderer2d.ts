@@ -2,7 +2,7 @@ import { bridgeRailIds, getTacticalGrid, getTokenFootprintMm, hexCellCenterMm, h
   pointInResolvedMask, propRotationAxes, resolveEntityPackId, resolveVisuals, transformPropSightlinesToWorldMm, withFloorHeightfield } from '@sceneweave/core'
 import type {
   ArtStyle2D, BoundsMm, EmbeddedAssetV2, Id, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
-  PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TownRoofTone, WallV2, WorldViewV2,
+  PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TownRoofTone, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { localEnvironment, daylightTime, lightReach, windowLights, decodeHeightfieldRle, hasNonZeroHeightfield, isWindTree, mapLight, projectRoadEndsMm, roadLandingsMm, sampleHeightfieldNormal, terrainAreaOrder,
   usesNaturalSurfaceColor, inspectTerrain, terrainBandRaster, terrainColor, terrainRange, type TerrainAnalysis, type TerrainSculptConfig } from '@sceneweave/terrain'
@@ -223,17 +223,76 @@ type PositionedReplacements = {
 
 export interface TextureCache2D {
   get(asset: EmbeddedAssetV2 | undefined): HTMLImageElement | undefined
+  getUrl?(url: string | undefined): HTMLImageElement | undefined
   preload(assets: Iterable<EmbeddedAssetV2 | undefined>): Promise<void>
+}
+
+function resolvePackSurfaceUrl(ref: Extract<SurfaceAssetRefV2, { source: 'pack' }>): string | undefined {
+  if (!/^[a-z0-9._-]+$/i.test(ref.packId) || ref.packId.includes('..')) return undefined
+  if (!/^[a-z0-9._-]+$/i.test(ref.surfaceKey) || ref.surfaceKey.includes('..')) return undefined
+  const rawBase = (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/'
+  const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`
+  return `${base}assets/packs/${ref.packId}/textures/surfaces/${ref.surfaceKey}-color.webp`
 }
 
 export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D & { clear(): void } {
   type Entry = { url: string; image?: HTMLImageElement; ready: Promise<void>; cancel: () => void; asset: WeakRef<EmbeddedAssetV2> }
+  type UrlEntry = { image?: HTMLImageElement; failed?: boolean; cancel: () => void }
   let dormant = new WeakMap<EmbeddedAssetV2, { url: string; image?: WeakRef<HTMLImageElement> }>()
   let images = new WeakMap<EmbeddedAssetV2, Entry>()
+  const urlEntries = new Map<string, UrlEntry>()
   const retained = new Set<Entry>()
   const loading = new Set<Entry>()
   // Keep recently used editor images strongly reachable. Export uses a short-lived cache for the whole output.
   const retentionLimit = 192
+
+  function loadUrl(url: string | undefined): HTMLImageElement | undefined {
+    if (!url || typeof Image === 'undefined') return undefined
+    const cached = urlEntries.get(url)
+    if (cached) return cached.failed ? undefined : cached.image
+    const image = new Image()
+    let active = true
+    const entry: UrlEntry = {
+      cancel() {
+        if (!active) return
+        active = false
+        image.onload = null
+        image.onerror = null
+        image.removeAttribute?.('src')
+      },
+    }
+    const fail = () => {
+      if (!active) return
+      active = false
+      entry.failed = true
+      image.onload = null
+      image.onerror = null
+    }
+    image.onerror = fail
+    image.onload = async () => {
+      if (!active) return
+      try {
+        await image.decode?.()
+      } catch {
+        fail()
+        return
+      }
+      if (!active) return
+      if (!image.naturalWidth || !image.naturalHeight) return fail()
+      active = false
+      entry.image = image
+      image.onload = null
+      image.onerror = null
+      onImageLoaded?.()
+    }
+    urlEntries.set(url, entry)
+    try {
+      image.src = url
+    } catch {
+      fail()
+    }
+    return undefined
+  }
 
   function load(asset: EmbeddedAssetV2 | undefined): Pick<Entry, 'image' | 'ready'> | undefined {
     const url = asset?.dataUrl
@@ -317,11 +376,14 @@ export function createTextureCache2D(onImageLoaded?: () => void): TextureCache2D
 
   return {
     get: asset => load(asset)?.image,
+    getUrl: loadUrl,
     async preload(assets) {
       await Promise.all(Array.from(assets, asset => load(asset)?.ready))
     },
     clear() {
       for (const entry of loading) entry.cancel()
+      for (const entry of urlEntries.values()) entry.cancel()
+      urlEntries.clear()
       images = new WeakMap()
       retained.clear()
       dormant = new WeakMap()
@@ -502,24 +564,37 @@ function surfaceTones(material: MaterialCategory, style: ArtStyle2D): readonly s
   }
 }
 
+type SurfaceArtwork2D = { image: Artwork; tileSizeMm: number }
+
 const TILE_PX = 128
 const TILE_MM = 2000
 const tiles = new Map<string, HTMLCanvasElement>()
-const patterns = new WeakMap<Context, WeakMap<Artwork, CanvasPattern>>()
+const patterns = new WeakMap<Context, WeakMap<Artwork, Map<number, CanvasPattern>>>()
 
-function pattern(ctx: Context, source: Artwork, sourceSize: number): CanvasPattern | null {
+function artworkSize(source: Artwork): number {
+  return Math.max(1, 'naturalWidth' in source
+    ? Math.max(source.naturalWidth, source.naturalHeight)
+    : Math.max(source.width, source.height))
+}
+
+function pattern(ctx: Context, source: Artwork, sourceSize: number, tileSizeMm = TILE_MM): CanvasPattern | null {
   let cache = patterns.get(ctx)
   if (!cache) {
     cache = new WeakMap()
     patterns.set(ctx, cache)
   }
-  const existing = cache.get(source)
+  let bySize = cache.get(source)
+  if (!bySize) {
+    bySize = new Map()
+    cache.set(source, bySize)
+  }
+  const existing = bySize.get(tileSizeMm)
   if (existing) return existing
   const tiled = ctx.createPattern(source, 'repeat')
   if (tiled) {
-    const scale = TILE_MM / sourceSize
-    tiled.setTransform({ a: scale, d: scale })
-    cache.set(source, tiled)
+    const scale = tileSizeMm / Math.max(1, sourceSize)
+    tiled.setTransform?.({ a: scale, d: scale })
+    bySize.set(tileSizeMm, tiled)
   }
   return tiled
 }
@@ -670,9 +745,16 @@ function materialPaint(ctx: Context, material: MaterialCategory, style: ArtStyle
   return (tile && pattern(ctx, tile, TILE_PX)) || surfaceTones(material, style)[0]
 }
 
-function fillSurface(ctx: Context, material: MaterialCategory, style: ArtStyle2D, image?: Artwork): void {
-  const texture = image && pattern(ctx, image, 'naturalWidth' in image
-    ? Math.max(image.naturalWidth, image.naturalHeight) : Math.max(image.width, image.height))
+function surfacePaint(ctx: Context, material: MaterialCategory, style: ArtStyle2D, surface?: SurfaceArtwork2D): string | CanvasPattern {
+  if (surface && style !== 'lineArt') {
+    const tiled = pattern(ctx, surface.image, artworkSize(surface.image), surface.tileSizeMm)
+    if (tiled) return tiled
+  }
+  return materialPaint(ctx, material, style)
+}
+
+function fillSurface(ctx: Context, material: MaterialCategory, style: ArtStyle2D, image?: Artwork, tileSizeMm = TILE_MM): void {
+  const texture = image && pattern(ctx, image, artworkSize(image), tileSizeMm)
   ctx.fillStyle = materialPaint(ctx, material, style)
   if (texture && style === 'original') ctx.fillStyle = texture
   ctx.fill()
@@ -686,7 +768,7 @@ function fillSurface(ctx: Context, material: MaterialCategory, style: ArtStyle2D
 }
 
 function drawTerrain(ctx: Context, view: WorldViewV2, area: TerrainAreaV2, style: ArtStyle2D, pixel: number,
-  hideDecorations: boolean, image: Artwork | undefined, tactical: boolean, props: readonly PropV2[], animated: boolean): void {
+  hideDecorations: boolean, surface: SurfaceArtwork2D | undefined, tactical: boolean, props: readonly PropV2[], animated: boolean): void {
   const palette = palettes[style]
   const ink = style === 'lineArt'
   ctx.save()
@@ -707,7 +789,7 @@ function drawTerrain(ctx: Context, view: WorldViewV2, area: TerrainAreaV2, style
   if (tactical && area.kind === 'ground') {
     ctx.fillStyle = surfaceTones(area.material, 'lineArt')[0]
     ctx.fill()
-  } else fillSurface(ctx, fluid?.settings.bedMaterial ?? area.material, style, image)
+  } else fillSurface(ctx, fluid?.settings.bedMaterial ?? area.material, style, surface?.image, surface?.tileSizeMm)
   if (fluid) {
     ctx.clip()
     paintFluid(ctx, view, fluid, style, pixel, hideDecorations, props, animated)
@@ -889,7 +971,8 @@ function drawHeightfield(ctx: Context, hf: TerrainHeightfieldV2 | undefined, sty
 
 // Reuse the filtered landing projection so the verge reaches the same bridge or
 // public threshold in either view. Fill road centres last to hide junction seams.
-function drawNaturalRoads(ctx: Context, view: WorldViewV2, roads: PathV2[], style: ArtStyle2D) {
+function drawNaturalRoads(ctx: Context, view: WorldViewV2, roads: PathV2[], style: ArtStyle2D,
+  surfaceFor?: (ref: SurfaceAssetRefV2 | null | undefined, legacyAssetId?: Id) => SurfaceArtwork2D | undefined) {
   if (!roads.length) return
   const landings = roadLandingsMm(view)
   const strips = roads.map(path => {
@@ -902,7 +985,7 @@ function drawNaturalRoads(ctx: Context, view: WorldViewV2, roads: PathV2[], styl
       joins.push([{ x: a.x - u.x * r, y: a.y - u.y * r }, { x: b.x - v.x * s, y: b.y - v.y * s },
         { x: b.x + v.x * s, y: b.y + v.y * s }, { x: a.x + u.x * r, y: a.y + u.y * r }])
     }
-    return { path, joins, paint: materialPaint(ctx, path.material, style), fade: Math.min(280, path.widthMm * 0.23) }
+    return { path, joins, paint: surfacePaint(ctx, path.material, style, surfaceFor?.(path.surfaceAssetRef)), fade: Math.min(280, path.widthMm * 0.23) }
   })
   ctx.save()
   ctx.lineJoin = ctx.lineCap = 'round'
@@ -926,7 +1009,7 @@ function drawNaturalRoads(ctx: Context, view: WorldViewV2, roads: PathV2[], styl
   ctx.restore()
 }
 
-function drawRoad(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number): void {
+function drawRoad(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number, surface?: SurfaceArtwork2D): void {
   const palette = palettes[style]
   ctx.save()
   ctx.lineCap = 'round'
@@ -941,14 +1024,14 @@ function drawRoad(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number):
   ctx.lineWidth = path.widthMm + 1.5 * pixel
   ctx.stroke()
   ctx.globalAlpha = 1
-  ctx.strokeStyle = materialPaint(ctx, path.material, style)
+  ctx.strokeStyle = surfacePaint(ctx, path.material, style, surface)
   ctx.lineWidth = path.widthMm
   ctx.stroke()
   ctx.restore()
 }
 
 function drawBridge(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number, visible: BoundsMm, sun: ReturnType<typeof mapLight>,
-  paths: readonly PathV2[], rails: readonly PropV2[]): void {
+  paths: readonly PathV2[], rails: readonly PropV2[], surface?: SurfaceArtwork2D): void {
   const palette = palettes[style]
   const timber = path.material === 'bridge-timber'
   const width = path.widthMm
@@ -1001,7 +1084,9 @@ function drawBridge(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number
   ctx.strokeStyle = timber ? palette.lightWood : surfaceTones(path.material, style)[2]
   ctx.lineWidth = width - border
   ctx.stroke()
-  ctx.strokeStyle = timber ? palette.wood : materialPaint(ctx, path.material, style)
+  ctx.strokeStyle = surface && style !== 'lineArt'
+    ? surfacePaint(ctx, path.material, style, surface)
+    : timber ? palette.wood : materialPaint(ctx, path.material, style)
   ctx.lineWidth = deck
   ctx.stroke()
 
@@ -1071,14 +1156,14 @@ function drawDeckRails(ctx: Context, corners: PathSectionMm[], palette: Palette,
   }
 }
 
-function drawInclinedPath(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number): void {
+function drawInclinedPath(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number, surface?: SurfaceArtwork2D): void {
   const deck = measurePathDeckMm(path)
   if (!deck) return
   const { corners, fromElevationMm, toElevationMm } = deck
   const palette = palettes[style]
   ctx.save()
   deckOutline(ctx, corners)
-  fillSurface(ctx, path.material, style)
+  fillSurface(ctx, path.material, style, surface?.image, surface?.tileSizeMm)
   ctx.strokeStyle = palette.ink
   ctx.globalAlpha = 0.76
   ctx.lineWidth = Math.min(path.widthMm * 0.07, 1.3 * pixel)
@@ -1952,83 +2037,317 @@ function wallSpan(wall: WallV2): WallSpan | null {
   return { wall, angle: Math.atan2(dy, dx), bands, openings }
 }
 
-function drawOpening(ctx: Context, opening: OpeningV2, thickness: number, angle: number, view: WorldViewV2, pixel: number, tactical: boolean): void {
+function drawLockBadge(ctx: Context, pixel: number): void {
+  const s = 5.2 * pixel
+  ctx.save()
+  ctx.fillStyle = '#3b2814'
+  ctx.strokeStyle = '#ffd166'
+  ctx.lineWidth = 1.4 * pixel
+  circle(ctx, 0, 0, s * 1.45)
+  ctx.fill()
+  ctx.stroke()
+  // Shackle
+  ctx.strokeStyle = '#ffd166'
+  ctx.lineWidth = 1.25 * pixel
+  ctx.beginPath()
+  ctx.arc(0, -s * 0.12, s * 0.48, Math.PI, 0)
+  ctx.stroke()
+  // Body
+  ctx.fillStyle = '#ffd166'
+  ctx.fillRect(-s * 0.65, -s * 0.12, s * 1.3, s * 0.92)
+  ctx.fillStyle = '#3b2814'
+  circle(ctx, 0, s * 0.34, s * 0.16)
+  ctx.fill()
+  ctx.restore()
+}
+
+function drawSwingArc(ctx: Context, pivotX: number, radius: number, dirX: 1 | -1, dirY: 1 | -1, angleRad: number,
+  strokeStyle: string, lineWidth: number, alpha: number, dashed: boolean, pixel: number): void {
+  const base = dirX === 1 ? 0 : Math.PI
+  const end = base + dirX * dirY * angleRad
+  ctx.save()
+  ctx.strokeStyle = strokeStyle
+  ctx.lineWidth = lineWidth
+  ctx.globalAlpha *= alpha
+  if (dashed) ctx.setLineDash([3 * pixel, 2.5 * pixel])
+  ctx.beginPath()
+  ctx.arc(pivotX, 0, radius, Math.min(base, end), Math.max(base, end))
+  ctx.stroke()
+  ctx.restore()
+}
+
+function drawOpeningLeaf(ctx: Context, pivotX: number, length: number, leafThickness: number, dirX: 1 | -1, dirY: 1 | -1,
+  swingRad: number, fillStyle: string, strokeStyle: string, lineWidth: number, pixel: number,
+  embeddedImg?: Artwork, translucent?: boolean, knobColor?: string): void {
+  const x0 = dirX === 1 ? 0 : -length
+  ctx.save()
+  ctx.translate(pivotX, 0)
+  ctx.rotate(dirX * dirY * swingRad)
+  if (embeddedImg) {
+    ctx.drawImage(embeddedImg, x0, -leafThickness / 2, length, leafThickness)
+  } else {
+    ctx.save()
+    if (translucent) ctx.globalAlpha *= 0.62
+    ctx.fillStyle = fillStyle
+    ctx.fillRect(x0, -leafThickness / 2, length, leafThickness)
+    ctx.restore()
+  }
+  ctx.strokeStyle = strokeStyle
+  ctx.lineWidth = lineWidth
+  ctx.strokeRect(x0, -leafThickness / 2, length, leafThickness)
+  if (translucent && !embeddedImg) {
+    ctx.save()
+    ctx.strokeStyle = '#eaf8fb'
+    ctx.lineWidth = Math.max(0.7 * pixel, leafThickness * 0.14)
+    ctx.globalAlpha *= 0.72
+    line(ctx, x0 + length * 0.14, -leafThickness * 0.16, x0 + length * 0.86, -leafThickness * 0.16)
+    ctx.restore()
+  } else if (!embeddedImg && !swingRad && length > 5 * leafThickness && leafThickness > 3 * pixel) {
+    for (const f of [0.17, 0.83]) {
+      const px = dirX === 1 ? length * f : -length * f
+      line(ctx, px, -leafThickness / 2, px, leafThickness / 2)
+    }
+  }
+  if (knobColor) {
+    ctx.fillStyle = knobColor
+    const knobOffset = length - Math.min(length / 4, 60)
+    circle(ctx, dirX === 1 ? knobOffset : -knobOffset, 0, Math.min(leafThickness / 4, 1.45 * pixel))
+    ctx.fill()
+  }
+  ctx.restore()
+}
+
+function drawOpeningBars(ctx: Context, xStart: number, span: number, barRadius: number, strokeStyle: string, fillStyle: string, lineWidth: number): void {
+  ctx.strokeStyle = strokeStyle
+  ctx.lineWidth = lineWidth
+  line(ctx, xStart, 0, xStart + span, 0)
+  const count = Math.max(2, Math.round(span / Math.max(120, barRadius * 4.2)))
+  ctx.fillStyle = fillStyle
+  for (let i = 1; i < count; i++) {
+    const bx = xStart + (span * i) / count
+    circle(ctx, bx, 0, barRadius)
+    ctx.fill()
+  }
+}
+
+function drawOpening(ctx: Context, opening: OpeningV2, thickness: number, angle: number, view: WorldViewV2, pixel: number, tactical: boolean,
+  lookupTexture?: (id: Id | undefined) => Artwork | undefined): void {
   const c = palettes[view.environment.artStyle2D]
+  const lineArt = view.environment.artStyle2D === 'lineArt'
   const width = opening.widthMm
   const lo = opening.centerOffsetMm - width / 2
   const hi = lo + width
   const jamb = Math.min(width / 6, Math.max(30, 1.65 * pixel))
+  const gap = Math.max(0, width - jamb * 2)
+  const dirY: 1 | -1 = opening.swingDirection === 'inward' ? -1 : 1
+  const dirX: 1 | -1 = opening.hingeSide === 'right' ? -1 : 1
+  const isOpen = opening.state === 'open'
+  const embeddedImg = !lineArt && opening.assetRef?.source === 'embedded' ? lookupTexture?.(opening.assetRef.textureAssetId) : undefined
+  const arcColor = tactical ? '#6f460f' : c.softInk
+  const arcWidth = tactical ? Math.max(1.2 * pixel, thickness * 0.13) : 0.9 * pixel
+  const arcAlpha = tactical ? 0.95 : 0.72
+  const strokeMain = tactical ? '#17252e' : c.ink
+
   ctx.save()
   ctx.lineWidth = tactical ? Math.max(pixel, thickness * 0.095) : pixel
-  ctx.strokeStyle = tactical ? '#17252e' : c.ink
+  ctx.strokeStyle = strokeMain
   ctx.fillStyle = tactical ? '#f8f9f3' : opening.kind === 'window' ? c.stone : c.wood
   for (const x of [lo, hi - jamb]) {
     ctx.fillRect(x, -thickness / 2, jamb, thickness)
     ctx.strokeRect(x, -thickness / 2, jamb, thickness)
   }
+
   if (opening.kind === 'window') {
-    const gap = width - jamb * 2
+    const winStyle = opening.style ?? 'mullion'
     const sill = thickness * 0.7
     ctx.fillStyle = tactical ? '#a7dce9' : c.paper
     ctx.fillRect(lo + jamb, -sill / 2, gap, sill)
+    if (embeddedImg) ctx.drawImage(embeddedImg, lo + jamb, -sill / 2, gap, sill)
     ctx.strokeRect(lo + jamb, -sill / 2, gap, sill)
+
     const { minute, lamps } = resolveVisuals(view.environment).light
     const { from, to, t } = daylightTime(view.environment, minute)
     const warmth = { dawn: 0.28, noon: 0, dusk: 0.82, night: 1 }
     const warm = Math.min(1, (warmth[from] * (1 - t) + warmth[to] * t) * lamps / 100)
-    ctx.strokeStyle = tactical ? '#255c76' : c.glass
-    ctx.lineWidth = tactical ? Math.max(pixel, sill * 0.09) : Math.min(sill * 0.2, 1.8 * pixel)
-    for (const y of [-sill / 4, sill / 4]) line(ctx, lo + jamb, y, hi - jamb, y)
-    if (warm && !tactical && view.environment.artStyle2D !== 'lineArt') {
-      ctx.save()
-      ctx.globalAlpha *= warm
-      ctx.strokeStyle = '#ffbf64'
-      for (const y of [-sill / 4, sill / 4]) line(ctx, lo + jamb, y, hi - jamb, y)
-      ctx.restore()
+    const drawGlassLines = (ys: readonly number[], lw: number) => {
+      ctx.strokeStyle = tactical ? '#255c76' : c.glass
+      ctx.lineWidth = lw
+      for (const y of ys) line(ctx, lo + jamb, y, hi - jamb, y)
+      if (warm && !tactical && !lineArt) {
+        ctx.save()
+        ctx.globalAlpha *= warm
+        ctx.strokeStyle = '#ffbf64'
+        for (const y of ys) line(ctx, lo + jamb, y, hi - jamb, y)
+        ctx.restore()
+      }
     }
-    ctx.strokeStyle = c.softInk
-    ctx.lineWidth = 0.85 * pixel
-    line(ctx, opening.centerOffsetMm, -sill / 2, opening.centerOffsetMm, sill / 2)
+
+    if (winStyle === 'modern') {
+      drawGlassLines([-sill * 0.22, sill * 0.22], tactical ? Math.max(pixel, sill * 0.1) : Math.min(sill * 0.22, 1.9 * pixel))
+    } else if (winStyle === 'barred') {
+      drawGlassLines([-sill / 4, sill / 4], tactical ? Math.max(pixel, sill * 0.08) : Math.min(sill * 0.18, 1.5 * pixel))
+      drawOpeningBars(ctx, lo + jamb, gap, Math.min(sill * 0.2, Math.max(14, 1.2 * pixel)), strokeMain, tactical ? '#26343d' : c.metal, Math.max(pixel, sill * 0.1))
+    } else if (winStyle === 'arched') {
+      drawGlassLines([-sill / 4, sill / 4], tactical ? Math.max(pixel, sill * 0.09) : Math.min(sill * 0.2, 1.8 * pixel))
+      ctx.strokeStyle = c.softInk
+      ctx.lineWidth = 0.9 * pixel
+      line(ctx, opening.centerOffsetMm, -sill / 2, opening.centerOffsetMm, sill / 2)
+      ctx.beginPath()
+      ctx.moveTo(lo + jamb, dirY * (sill / 2))
+      ctx.quadraticCurveTo(opening.centerOffsetMm, dirY * (thickness * 0.85), hi - jamb, dirY * (sill / 2))
+      ctx.stroke()
+    } else if (winStyle === 'shuttered') {
+      drawGlassLines([-sill / 4, sill / 4], tactical ? Math.max(pixel, sill * 0.09) : Math.min(sill * 0.2, 1.8 * pixel))
+      ctx.strokeStyle = c.softInk
+      ctx.lineWidth = 0.85 * pixel
+      line(ctx, opening.centerOffsetMm, -sill / 2, opening.centerOffsetMm, sill / 2)
+      const shutterLen = gap / 2
+      const shutterThick = Math.max(24, Math.min(thickness * 0.36, Math.max(24, 2.8 * pixel)))
+      const shutterFill = tactical ? '#c29258' : c.wood
+      if (isOpen) {
+        // Shutters swung open outward flanking both jambs
+        const outY = dirY * (thickness / 2)
+        for (const [px, sx] of [[lo + jamb, -1], [hi - jamb, 1]] as const) {
+          ctx.save()
+          ctx.translate(px, outY)
+          ctx.rotate(sx * dirY * (-32 * DEG))
+          ctx.fillStyle = shutterFill
+          ctx.strokeStyle = strokeMain
+          ctx.lineWidth = Math.max(pixel, shutterThick * 0.16)
+          ctx.fillRect(sx === 1 ? 0 : -shutterLen, -shutterThick / 2, shutterLen, shutterThick)
+          ctx.strokeRect(sx === 1 ? 0 : -shutterLen, -shutterThick / 2, shutterLen, shutterThick)
+          ctx.restore()
+        }
+      } else {
+        // Shutters folded closed over the window glass
+        ctx.fillStyle = shutterFill
+        ctx.strokeStyle = strokeMain
+        ctx.lineWidth = Math.max(pixel, shutterThick * 0.16)
+        ctx.fillRect(lo + jamb, -sill * 0.42, gap, sill * 0.84)
+        ctx.strokeRect(lo + jamb, -sill * 0.42, gap, sill * 0.84)
+        line(ctx, opening.centerOffsetMm, -sill * 0.42, opening.centerOffsetMm, sill * 0.42)
+        ctx.strokeStyle = c.softInk
+        ctx.lineWidth = 0.7 * pixel
+        const slats = Math.max(2, Math.floor(gap / Math.max(110, 8 * pixel)))
+        for (let i = 1; i < slats; i++) {
+          const sx = lo + jamb + (gap * i) / slats
+          line(ctx, sx, -sill * 0.38, sx, sill * 0.38)
+        }
+      }
+    } else {
+      // 'mullion' default
+      drawGlassLines([-sill / 4, sill / 4], tactical ? Math.max(pixel, sill * 0.09) : Math.min(sill * 0.2, 1.8 * pixel))
+      ctx.strokeStyle = c.softInk
+      ctx.lineWidth = 0.85 * pixel
+      line(ctx, opening.centerOffsetMm, -sill / 2, opening.centerOffsetMm, sill / 2)
+    }
+
+    // Standard casement open feedback for non-shuttered windows
+    if (isOpen && winStyle !== 'shuttered') {
+      const casementLen = gap / 2
+      const openAngle = 55 * DEG
+      const casementThick = Math.max(18, Math.min(thickness * 0.22, 2.2 * pixel))
+      drawSwingArc(ctx, lo + jamb, casementLen, 1, dirY, openAngle, arcColor, 0.8 * pixel, 0.55, true, pixel)
+      drawSwingArc(ctx, hi - jamb, casementLen, -1, dirY, openAngle, arcColor, 0.8 * pixel, 0.55, true, pixel)
+      drawOpeningLeaf(ctx, lo + jamb, casementLen, casementThick, 1, dirY, openAngle, tactical ? '#d4f0f7' : c.glass, strokeMain, Math.max(0.9 * pixel, casementThick * 0.2), pixel, undefined, true)
+      drawOpeningLeaf(ctx, hi - jamb, casementLen, casementThick, -1, dirY, openAngle, tactical ? '#d4f0f7' : c.glass, strokeMain, Math.max(0.9 * pixel, casementThick * 0.2), pixel, undefined, true)
+    }
   } else {
-    const swing = opening.state === 'open' ? 72 * DEG : 0
+    const doorStyle = opening.style ?? 'single'
+    const swing = isOpen ? 72 * DEG : 0
     const length = width - jamb
-    // A closed door on the outer edge has only half its symbol inside the image.
     const leafThickness = tactical ? thickness * 0.78
       : Math.min(thickness * 0.68, Math.max(swing ? 32 : thickness / 2, 3.2 * pixel))
-    if (swing) {
-      ctx.strokeStyle = tactical ? '#6f460f' : c.softInk
-      ctx.lineWidth = tactical ? Math.max(1.2 * pixel, thickness * 0.13) : 0.9 * pixel
-      ctx.globalAlpha = tactical ? 1 : 0.72
+    const leafStroke = tactical ? '#422409' : c.ink
+    const leafFill = tactical ? '#ffda76' : c.lightWood
+    const leafLine = Math.max(1.1 * pixel, leafThickness * 0.13)
+    const pivotX = dirX === 1 ? lo + jamb / 2 : hi - jamb / 2
+
+    if (doorStyle === 'archway') {
+      // Overhead dashed archway across threshold, no door leaf
+      ctx.save()
+      ctx.strokeStyle = c.softInk
+      ctx.lineWidth = Math.max(pixel, thickness * 0.08)
+      ctx.setLineDash([3 * pixel, 2.5 * pixel])
+      line(ctx, lo + jamb, -thickness * 0.26, hi - jamb, -thickness * 0.26)
+      line(ctx, lo + jamb, thickness * 0.26, hi - jamb, thickness * 0.26)
       ctx.beginPath()
-      ctx.arc(lo + jamb / 2, 0, length, 0, swing)
+      ctx.moveTo(lo + jamb, 0)
+      ctx.quadraticCurveTo(opening.centerOffsetMm, dirY * (thickness * 0.42), hi - jamb, 0)
       ctx.stroke()
-      ctx.globalAlpha = 1
+      ctx.restore()
+    } else if (doorStyle === 'double') {
+      const halfLen = Math.max(20, (width - jamb) / 2)
+      const leftPivot = lo + jamb / 2
+      const rightPivot = hi - jamb / 2
+      drawSwingArc(ctx, leftPivot, halfLen, 1, dirY, 72 * DEG, arcColor, arcWidth, isOpen ? arcAlpha : 0.36, !isOpen, pixel)
+      drawSwingArc(ctx, rightPivot, halfLen, -1, dirY, 72 * DEG, arcColor, arcWidth, isOpen ? arcAlpha : 0.36, !isOpen, pixel)
+      drawOpeningLeaf(ctx, leftPivot, halfLen, leafThickness, 1, dirY, swing, leafFill, leafStroke, leafLine, pixel, embeddedImg, false, c.ink)
+      drawOpeningLeaf(ctx, rightPivot, halfLen, leafThickness, -1, dirY, swing, leafFill, leafStroke, leafLine, pixel, embeddedImg, false, c.ink)
+    } else if (doorStyle === 'sliding') {
+      const railY = dirY * (thickness * 0.22)
+      ctx.save()
+      ctx.strokeStyle = tactical ? '#26343d' : c.metal
+      ctx.lineWidth = Math.max(pixel, thickness * 0.08)
+      line(ctx, lo - gap * 0.15, railY, hi + gap * 0.15, railY)
+      const slideShift = isOpen ? dirX * gap * 0.68 : 0
+      const panelX = lo + jamb + slideShift
+      const panelH = Math.max(24, Math.min(thickness * 0.46, 3 * pixel))
+      if (embeddedImg) ctx.drawImage(embeddedImg, panelX, railY - panelH / 2, gap, panelH)
+      else {
+        ctx.fillStyle = leafFill
+        ctx.fillRect(panelX, railY - panelH / 2, gap, panelH)
+      }
+      ctx.strokeStyle = leafStroke
+      ctx.lineWidth = Math.max(pixel, panelH * 0.16)
+      ctx.strokeRect(panelX, railY - panelH / 2, gap, panelH)
+      ctx.restore()
+    } else if (doorStyle === 'gate' || doorStyle === 'iron-bars') {
+      const canSwing = doorStyle === 'gate' && isOpen
+      const barRadius = Math.min(thickness * 0.18, Math.max(16, 1.5 * pixel))
+      const railColor = tactical ? '#26343d' : c.metal
+      const railWidth = Math.max(1.4 * pixel, thickness * 0.16)
+      if (canSwing) {
+        drawSwingArc(ctx, pivotX, length, dirX, dirY, swing, arcColor, arcWidth, arcAlpha, false, pixel)
+        ctx.save()
+        ctx.translate(pivotX, 0)
+        ctx.rotate(dirX * dirY * swing)
+        drawOpeningBars(ctx, dirX === 1 ? 0 : -length, length, barRadius, strokeMain, railColor, railWidth)
+        ctx.restore()
+      } else {
+        if (doorStyle === 'gate') {
+          drawSwingArc(ctx, pivotX, length, dirX, dirY, 72 * DEG, arcColor, arcWidth, 0.32, true, pixel)
+        }
+        drawOpeningBars(ctx, lo + jamb, gap, barRadius, strokeMain, railColor, railWidth)
+      }
+    } else if (doorStyle === 'glass') {
+      drawSwingArc(ctx, pivotX, length, dirX, dirY, 72 * DEG, arcColor, arcWidth, isOpen ? arcAlpha : 0.36, !isOpen, pixel)
+      drawOpeningLeaf(ctx, pivotX, length, leafThickness, dirX, dirY, swing, tactical ? '#a7dce9' : c.glass, tactical ? '#255c76' : c.ink, leafLine, pixel, embeddedImg, true)
+    } else {
+      // 'single' default
+      drawSwingArc(ctx, pivotX, length, dirX, dirY, 72 * DEG, arcColor, arcWidth, isOpen ? arcAlpha : 0.36, !isOpen, pixel)
+      drawOpeningLeaf(ctx, pivotX, length, leafThickness, dirX, dirY, swing, leafFill, leafStroke, leafLine, pixel, embeddedImg, false, c.ink)
     }
-    ctx.save()
-    ctx.translate(lo + jamb / 2, 0)
-    ctx.rotate(swing)
-    ctx.fillStyle = tactical ? '#ffda76' : c.lightWood
-    ctx.strokeStyle = tactical ? '#422409' : c.ink
-    ctx.lineWidth = Math.max(1.1 * pixel, leafThickness * 0.13)
-    ctx.fillRect(0, -leafThickness / 2, length, leafThickness)
-    ctx.strokeRect(0, -leafThickness / 2, length, leafThickness)
-    if (!swing && length > 5 * leafThickness && leafThickness > 3 * pixel) {
-      for (const x of [length * 0.17, length * 0.83]) line(ctx, x, -leafThickness / 2, x, leafThickness / 2)
-    }
-    ctx.fillStyle = c.ink
-    circle(ctx, length - Math.min(length / 4, 60), 0, Math.min(leafThickness / 4, 1.45 * pixel))
-    ctx.fill()
-    ctx.restore()
   }
+
   if (opening.secret && view.audience === 'gm') {
     ctx.strokeStyle = '#eeb460'
     ctx.lineWidth = 1.9 * pixel
     ctx.setLineDash([4 * pixel, 3 * pixel])
     ctx.strokeRect(lo, -thickness / 2 - 2 * pixel, width, thickness + 4 * pixel)
     ctx.setLineDash([])
-    ctx.translate(opening.centerOffsetMm, -thickness / 2 - 12 * pixel)
+    ctx.save()
+    ctx.translate(opening.centerOffsetMm + (opening.locked ? -9 * pixel : 0), -thickness / 2 - 12 * pixel)
     ctx.rotate(-angle)
     tag(ctx, { x: 0, y: 0 }, 'S', pixel, '#eeb460', '#432b1c')
+    ctx.restore()
+  }
+  if (opening.locked && view.audience === 'gm') {
+    ctx.save()
+    ctx.translate(opening.centerOffsetMm + (opening.secret ? 10 * pixel : 0), -thickness / 2 - 12 * pixel)
+    ctx.rotate(-angle)
+    drawLockBadge(ctx, pixel)
+    ctx.restore()
   }
   ctx.restore()
 }
@@ -2039,7 +2358,7 @@ function scalePlacement(ctx: Context, placement: EnvironmentMotion2D['placement'
 }
 
 function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: number, tactical: boolean,
-  placement?: EnvironmentMotion2D['placement']): void {
+  placement?: EnvironmentMotion2D['placement'], lookupTexture?: (id: Id | undefined) => Artwork | undefined): void {
   const style = view.environment.artStyle2D
   const c = palettes[style]
   if (style !== 'lineArt') {
@@ -2087,7 +2406,7 @@ function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: nu
         ctx.globalAlpha = 1
       }
     }
-    for (const opening of openings) drawOpening(ctx, opening, wall.thicknessMm, angle, view, pixel, tactical)
+    for (const opening of openings) drawOpening(ctx, opening, wall.thicknessMm, angle, view, pixel, tactical, lookupTexture)
     ctx.restore()
   }
 }
@@ -3096,6 +3415,26 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     const image = textureCache.get(view.assets[id])
     return image && exportTexture ? exportTexture(image) : image
   }
+  const surfaceArtwork = (ref: SurfaceAssetRefV2 | null | undefined, legacyAssetId?: Id): SurfaceArtwork2D | undefined => {
+    if (style === 'lineArt') return undefined
+    if (ref) {
+      const tileSizeMm = ref.tileSizeMm ?? TILE_MM
+      if (ref.source === 'embedded') {
+        const image = texture(ref.assetId)
+        if (image) return { image, tileSizeMm }
+      } else if (ref.source === 'pack') {
+        const url = resolvePackSurfaceUrl(ref)
+        const raw = url ? textureCache.getUrl?.(url) : undefined
+        const image = raw && exportTexture ? exportTexture(raw) : raw
+        if (image) return { image, tileSizeMm }
+      }
+    }
+    if (legacyAssetId !== undefined) {
+      const image = texture(legacyAssetId)
+      if (image) return { image, tileSizeMm: TILE_MM }
+    }
+    return undefined
+  }
   const selectedIds = new Set(options.selectedItems?.map(item => item.id))
   if (options.selectedId) selectedIds.add(options.selectedId)
   if (options.selectedItem) selectedIds.add(options.selectedItem.id)
@@ -3165,7 +3504,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     const environmentVisible = !tactical && style !== 'lineArt' && !traceOverlay && !options.showNaturalProtection && !transparent
     const paintArea = (area: TerrainAreaV2) => {
       if (!useNature || !usesNaturalSurfaceColor(area)) {
-        drawTerrain(ctx, view, area, style, pixel, hideDecorations, texture(area.textureAssetId), tactical, props, !!motion && environmentVisible)
+        drawTerrain(ctx, view, area, style, pixel, hideDecorations, surfaceArtwork(area.surfaceAssetRef, area.textureAssetId), tactical, props, !!motion && environmentVisible)
       }
     }
     // The starter ground is opaque. Keep the reference above it but below painted features.
@@ -3191,10 +3530,10 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       view.audience === 'gm' ? options.terrainAnalysis : undefined)
     const paths = queryPaths(view.paths, visible, 8 * pixel).sort((a, b) => a.elevationMm - b.elevationMm)
     const roads = paths.filter(path => path.kind === 'road')
-    if (useNature && style !== 'lineArt') drawNaturalRoads(ctx, view, roads, style)
-    else for (const road of roads) drawRoad(ctx, road, style, pixel)
+    if (useNature && style !== 'lineArt') drawNaturalRoads(ctx, view, roads, style, surfaceArtwork)
+    else for (const road of roads) drawRoad(ctx, road, style, pixel, surfaceArtwork(road.surfaceAssetRef))
     const rails = paths.some(path => path.kind === 'bridge') ? props.filter(p => p.category === 'bridge-rail') : []
-    for (const path of paths) if (path.kind === 'bridge') drawBridge(ctx, path, style, pixel, visible, sun, view.paths, rails)
+    for (const path of paths) if (path.kind === 'bridge') drawBridge(ctx, path, style, pixel, visible, sun, view.paths, rails, surfaceArtwork(path.surfaceAssetRef))
     if (environmentVisible) {
       paintRainFilm(ctx, view, settings.surface.drying, sun, motion?.deferGround, cameraOwner)
       const daylight = daylightPainter(ctx, view, props, visible, settings, pixel, trees?.crowns)
@@ -3243,14 +3582,15 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
         ctx.strokeStyle = 'rgba(32, 24, 19, 0.24)'
         ctx.lineWidth = 7 * pixel
         ctx.stroke()
-        fillSurface(ctx, room.floorMaterial, style, texture(room.floorTextureAssetId))
+        const roomSurface = surfaceArtwork(room.surfaceAssetRef, room.floorTextureAssetId)
+        fillSurface(ctx, room.floorMaterial, style, roomSurface?.image, roomSurface?.tileSizeMm)
       }
       ctx.strokeStyle = palette.softInk
       ctx.lineWidth = 1.2 * pixel
       ctx.stroke()
       ctx.restore()
     }
-    for (const path of paths) if (path.kind === 'stairs' || path.kind === 'ramp') drawInclinedPath(ctx, path, style, pixel)
+    for (const path of paths) if (path.kind === 'stairs' || path.kind === 'ramp') drawInclinedPath(ctx, path, style, pixel, surfaceArtwork(path.surfaceAssetRef))
     if (local) paintEnvironment(ctx, local, view.audience === 'gm' && !!motion?.shelterOverlay, settings.light.lamps)
     if (traceOverlay && underlay && underlayImage) {
       const { x, y, width, height } = underlay.boundsMm
@@ -3327,7 +3667,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       for (let i = end; i < props.length; i++) paint(props[i])
     } else for (const prop of props) paint(prop)
     const walls = queryWalls(view.walls, visible, 27 * pixel)
-    const paintWalls = (target: Context) => drawWalls(target, walls.map(wallSpan).filter(span => span !== null), paintView, pixel, tactical, motion?.placement)
+    const paintWalls = (target: Context) => drawWalls(target, walls.map(wallSpan).filter(span => span !== null), paintView, pixel, tactical, motion?.placement, texture)
     // Even one wall pattern can move the whole animated canvas to software
     // rendering. Isolate it before capturing the grass and water layers.
     if (motion && !transparent && walls.length && (walls.length >= 64 || useNature || terrain.some(area => area.kind === 'water'))
@@ -3477,8 +3817,22 @@ export async function renderWorldView2DToCanvas(view: WorldViewV2, options: Rast
     if (surfaces.underlay) ids.add(surfaces.underlay.assetId)
     const lineArt = options.tacticalContrast || exportView.environment.artStyle2D === 'lineArt'
     if (!lineArt) {
-      for (const room of surfaces.rooms) ids.add(room.floorTextureAssetId)
-      for (const area of surfaces.terrain) ids.add(area.textureAssetId)
+      for (const room of surfaces.rooms) {
+        ids.add(room.floorTextureAssetId)
+        if (room.surfaceAssetRef?.source === 'embedded') ids.add(room.surfaceAssetRef.assetId)
+      }
+      for (const area of surfaces.terrain) {
+        ids.add(area.textureAssetId)
+        if (area.surfaceAssetRef?.source === 'embedded') ids.add(area.surfaceAssetRef.assetId)
+      }
+      for (const path of exportView.paths) {
+        if (path.surfaceAssetRef?.source === 'embedded') ids.add(path.surfaceAssetRef.assetId)
+      }
+      for (const wall of exportView.walls) {
+        for (const opening of wall.openings) {
+          if (opening.assetRef?.source === 'embedded') ids.add(opening.assetRef.textureAssetId)
+        }
+      }
     }
     for (const prop of surfaces.props) if (prop.token || !lineArt) ids.add(prop.textureAssetId)
   }

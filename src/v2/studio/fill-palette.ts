@@ -77,12 +77,25 @@ export const FILL_PRESETS: readonly FillPreset[] = [
   },
 ]
 
-export function catalogFillItem(category: PropCategory, weight?: number): FillItem {
+export function catalogFillItem(
+  category: PropCategory,
+  weight?: number,
+  variant?: { packAssetId?: string; modelVariant?: number; name?: string; sizeMm?: PropV2['sizeMm'] },
+): FillItem {
   const item = getPropCatalogItem(category)
   if (!item) throw new RangeError(`Unknown catalog category: ${category}`)
   const { name, sizeMm, layer, rotationDeg, glow } = catalogProp(item)
-  return { category, name, sizeMm: { ...sizeMm }, layer, rotationDeg,
-    ...(glow && { glow: { ...glow } }), ...(weight !== undefined && { weight }) }
+  return {
+    category,
+    name: variant?.name ?? name,
+    sizeMm: { ...(variant?.sizeMm ?? sizeMm) },
+    layer,
+    rotationDeg,
+    ...(glow && { glow: { ...glow } }),
+    ...(weight !== undefined && { weight }),
+    ...(variant?.packAssetId !== undefined && { packAssetId: variant.packAssetId }),
+    ...(variant?.modelVariant !== undefined && { modelVariant: variant.modelVariant }),
+  }
 }
 
 /** The source supplies appearance and local geometry. The fill target supplies placement. */
@@ -90,13 +103,15 @@ export function propFillItem(prop: PropV2, weight?: number): FillItem | undefine
   if (prop.token) return undefined
   const {
     category, name, sizeMm, layer, rotationDeg, scale, modelSeed, volumeKind, modelAssetId, textureAssetId, sideTextureAssetId,
-    tint, glow, isDecoration, fluidContact, sightlineSegmentsMm,
+    tint, glow, isDecoration, fluidContact, sightlineSegmentsMm, packAssetId, modelVariant,
   } = prop
   return {
     category, name, sizeMm: { ...sizeMm }, layer, rotationDeg,
     ...(weight !== undefined && { weight }),
     ...(scale !== undefined && { scale }),
     ...(modelSeed !== undefined && { modelSeed }),
+    ...(packAssetId !== undefined && { packAssetId }),
+    ...(modelVariant !== undefined && { modelVariant }),
     ...(volumeKind !== undefined && { volumeKind }),
     ...(modelAssetId !== undefined && { modelAssetId }),
     ...(textureAssetId !== undefined && { textureAssetId }),

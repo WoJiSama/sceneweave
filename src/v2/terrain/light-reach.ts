@@ -1,4 +1,4 @@
-import type { PointMm, WorldViewV2 } from '@sceneweave/core'
+import { effectiveOpeningBlocksSight, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import { padBounds, pointBounds, segmentBounds, spatialIndex } from './fluid-geometry.js'
 
 const tau = Math.PI * 2
@@ -10,7 +10,7 @@ export function lightReach(view: Pick<WorldViewV2, 'walls'>) {
     const { startMm: a, endMm: b } = w
     const dx = b.x - a.x, dy = b.y - a.y, length = Math.hypot(dx, dy)
     if (!length) return []
-    const openings = w.openings.filter(o => (o.kind === 'window' || o.state === 'open') && (!o.secret || o.revealed))
+    const openings = w.openings.filter(o => !effectiveOpeningBlocksSight(o))
       .toSorted((x, y) => x.centerOffsetMm - y.centerOffsetMm)
     const point = (d: number) => ({ x: a.x + dx * d / length, y: a.y + dy * d / length })
     let start = 0

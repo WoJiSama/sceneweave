@@ -27,6 +27,7 @@ const loadNewMapModal = cacheStudioImport(() => import('./StudioNewMapModal.js')
 const loadGeneratorModal = cacheStudioImport(() => import('./StudioGeneratorModal.js'))
 const loadDirectoryExport = cacheStudioImport(() => import('./StudioDirectoryExport.js'))
 const loadUvttImport = cacheStudioImport(() => import('./StudioUvttImport.js'))
+const loadAssetLibraryHome = cacheStudioImport(() => import('./StudioAssetLibraryHomeHost.js'))
 const loadHomeBlueprintModal = cacheStudioImport(async () => {
   const [{ createBlankWorld }, { StudioBlueprintModal }] = await Promise.all([loadCore(), import('./StudioModals.js')])
   function HomeBlueprintDialog(props: Omit<StudioBlueprintModalProps, 'doc'>) {
@@ -48,6 +49,7 @@ const StudioGeneratorModal = lazy(loadGeneratorModal)
 const StudioHomeBlueprintModal = lazy(loadHomeBlueprintModal)
 const StudioDirectoryExport = lazy(loadDirectoryExport)
 const StudioUvttImport = lazy(loadUvttImport)
+const StudioAssetLibraryHomeHost = lazy(loadAssetLibraryHome)
 
 function prefetchMaps() {
   void Promise.all([loadCore(), loadStorage(), loadWorkspace()]).catch(() => {})
@@ -105,18 +107,21 @@ function shortcutScene(location: Pick<Location, 'search' | 'hash'>): StarterShow
 }
 
 const isTokenHash = (hash: string) => hash === '#tokens' || hash === '#tab=tokens'
+const isAssetHash = (hash: string) => hash === '#assets' || hash === '#tab=assets'
 
 function readHomeTab(): HomeTab {
   const { search, hash } = window.location
   const tab = new URLSearchParams(search).get('tab')
-  return tab === 'tokens' || (tab === null && isTokenHash(hash)) ? 'tokens' : 'maps'
+  if (tab === 'tokens' || (tab === null && isTokenHash(hash))) return 'tokens'
+  if (tab === 'assets' || (tab === null && isAssetHash(hash))) return 'assets'
+  return 'maps'
 }
 
 function writeHomeTab(tab: HomeTab, clearScene = false) {
   const url = new URL(window.location.href)
-  if (tab === 'tokens') url.searchParams.set('tab', 'tokens')
+  if (tab === 'tokens' || tab === 'assets') url.searchParams.set('tab', tab)
   else url.searchParams.delete('tab')
-  if (isTokenHash(url.hash)) url.hash = ''
+  if (isTokenHash(url.hash) || isAssetHash(url.hash)) url.hash = ''
   if (clearScene) {
     url.searchParams.delete('scene')
     if (shortcutScene({ search: '', hash: url.hash })) url.hash = ''
@@ -896,7 +901,12 @@ export function StudioApp() {
       })}
       onImportMapFile={importFile}
       onOpenGenerator={() => openHomeModal({ kind: 'generator' }, '正在打开生成器…', loadGeneratorModal)}
-      onOpenBlueprintImport={() => openHomeModal({ kind: 'blueprint' }, '正在打开蓝图…', loadHomeBlueprintModal)} />
+      onOpenBlueprintImport={() => openHomeModal({ kind: 'blueprint' }, '正在打开蓝图…', loadHomeBlueprintModal)}
+      assetsSlot={homeTab === 'assets' ? (
+        <Suspense fallback={<p className="sw-muted" role="status">正在加载素材库…</p>}>
+          <StudioAssetLibraryHomeHost />
+        </Suspense>
+      ) : null} />
     {homeModal?.kind === 'new-token' && <StudioNewTokenModal busyLabel={busyLabel} error={homeError}
       onClose={closeHomeModal} onSelect={selectTokenPreset} />}
     {homeModal?.kind === 'new-map' && <Suspense fallback={<p className="sw-busy" role="status">正在打开新建地图…</p>}>

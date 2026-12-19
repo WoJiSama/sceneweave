@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
-  addRoomWithSharedWalls, createBlankWorld, distancePointToSegmentMm, FILL_MODEL_SEEDS, filterWorldForAudience, pointInPolygonMm,
+  addRoomWithSharedWalls, createBlankWorld, distancePointToSegmentMm, filterWorldForAudience, pointInPolygonMm,
   transformPropSightlinesToWorldMm, WorldStore, type PathV2, type PointMm, type PropV2,
 } from '@sceneweave/core'
-import { MAX_FILL_PROPS, planPropFill, type FillItem, type FillOptions } from './prop-fill.js'
+import { FILL_VARIANT_SEEDS, MAX_FILL_PROPS, planPropFill, type FillItem, type FillOptions } from './prop-fill.js'
 import { propFootprint } from './prop-fill-clearance.js'
 import { streetFootprint, streetFootprintsOverlap } from './street-obstacles.js'
 
@@ -110,7 +110,7 @@ describe('editable prop fill planning', () => {
     const options = { ...base, pattern: 'grid' as const, items: [crate], count: 90 }
     const lots = planPropFill(doc, source, options)
     expect(lots).toHaveLength(options.count)
-    expect(new Set(lots.map(lot => lot.modelSeed))).toEqual(new Set(FILL_MODEL_SEEDS))
+    expect(new Set(lots.map(lot => lot.modelSeed))).toEqual(new Set(FILL_VARIANT_SEEDS))
     expect(lots.every((lot, i) => lot.modelSeed !== lots[i + 1]?.modelSeed)).toBe(true)
     const individual = planPropFill(doc, source, { ...options, items: [{ ...crate, modelSeed: 0 }] })
     expect(individual).toHaveLength(options.count)

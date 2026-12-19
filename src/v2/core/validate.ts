@@ -4,9 +4,10 @@ import { cleanPointsMm, isSimplePolylineMm, isSimpleRingMm, MAX_BRUSH_WIDTH_MM, 
 import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js'
 import { isFluidGuideInsideMm, MAX_FLUID_BANK_OVERRIDES, MAX_FLUID_CENTERLINE_POINTS, MAX_FLUID_POLYGON_POINTS, MAX_FLUID_WIDTH_POINTS } from './fluid.js'
 import { MAX_NATURAL_STROKE_POINTS, MAX_NATURAL_STROKES, NATURAL_BIOMES, NATURAL_SEASONS } from './natural-surface.js'
+import { packIdPattern, packModelPath } from './pack-assets.js'
 import { assertSafeJsonKeys } from './safe-json.js'
 import { visualsSchema } from './visuals.js'
-import type { WorldDocumentV2 } from './world.js'
+import { OPENING_STYLE_KINDS, type SurfaceAssetRefV2, type WorldDocumentV2 } from './world.js'
 
 export { assertSafeJsonKeys } from './safe-json.js'
 
@@ -134,9 +135,35 @@ const floorSchema = z.object({
   nature: naturalSurfaceSchema.optional(), environmentPaint: environmentPaintSchema.optional(),
 })
 
+export const packIdSchema = z.string().regex(packIdPattern)
+
+export const surfaceAssetRefSchema = z.discriminatedUnion('source', [
+  z.strictObject({ source: z.literal('pack'), packId: packIdSchema, surfaceKey: z.string().min(1), tileSizeMm: mm.positive().optional() }),
+  z.strictObject({ source: z.literal('embedded'), assetId: id, tileSizeMm: mm.positive().optional() }),
+])
+
+export const openingStyleKindSchema = z.enum(OPENING_STYLE_KINDS)
+
+export const openingAssetRefSchema = z.discriminatedUnion('source', [
+  z.strictObject({
+    source: z.literal('pack'),
+    packId: packIdSchema,
+    frameFile: z.string().regex(packModelPath).optional(),
+    leafFile: z.string().regex(packModelPath).optional(),
+    windowFile: z.string().regex(packModelPath).optional(),
+    shutterFile: z.string().regex(packModelPath).optional(),
+  }),
+  z.strictObject({
+    source: z.literal('embedded'),
+    modelAssetId: id.optional(),
+    textureAssetId: id.optional(),
+  }),
+])
+
 export const roofSchema = z.object({
   style: z.enum(['gable', 'hip', 'flat', 'none']),
   material: z.enum(['terracotta', 'slate', 'wood-shingle', 'thatch', 'stone']),
+  surfaceAssetRef: surfaceAssetRefSchema.nullish(),
   overhangMm: mm.nonnegative(),
   pitchDeg: z.number().min(0).max(90),
   ridgeAxis: z.enum(['auto', 'x', 'y']),
@@ -157,17 +184,28 @@ export const frontageSchema = z.strictObject({
 })
 const roomSchema = z.object({
   ...layerable, packId: id.optional(), buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
-  elevationMm: mm, floorMaterial: material, floorTextureAssetId: id.optional(), visibility,
+  elevationMm: mm, floorMaterial: material, floorTextureAssetId: id.optional(),
+  surfaceAssetRef: surfaceAssetRefSchema.nullish(), visibility,
   frontage: frontageSchema.optional(),
 })
-const openingSchema = z.object({
+export const openingSchema = z.object({
   id, wallId: id, kind: z.enum(['door', 'window']), centerOffsetMm: z.number().nonnegative(),
   widthMm: mm.positive(), sillMm: mm.nonnegative(), heightMm: mm.positive(),
   state: z.enum(['open', 'closed']), locked: z.boolean(), secret: z.boolean(), revealed: z.boolean(),
+  name: z.string().optional(),
+  style: openingStyleKindSchema.optional(),
+  packId: packIdSchema.optional(),
+  assetRef: openingAssetRefSchema.nullish(),
+  hingeSide: z.enum(['left', 'right']).optional(),
+  swingDirection: z.enum(['inward', 'outward']).optional(),
+  blocksSight: z.boolean().optional(),
+  blocksMovement: z.boolean().optional(),
+  gmNote: z.string().optional(),
 })
 const wallSchema = z.object({
   ...layerable, packId: id.optional(), buildingId: id.optional(), startMm: pointMm, endMm: pointMm,
   thicknessMm: mm.positive(), heightMm: mm.positive(), elevationMm: mm, style: wallStyle,
+  surfaceAssetRef: surfaceAssetRefSchema.nullish(),
   roomIds: z.array(id), blocksSight: z.boolean(), blocksMovement: z.boolean(), openings: z.array(openingSchema),
 }).superRefine((wall, ctx) => {
   const length = Math.hypot(wall.endMm.x - wall.startMm.x, wall.endMm.y - wall.startMm.y)
@@ -230,7 +268,8 @@ export const fluidSettingsSchema = z.strictObject({
 const terrainSchema = z.object({
   townSurface: z.boolean().optional(),
   ...layerable, packId: id.optional(), kind: z.enum(['ground', 'water']), polygonMm: ringMm, elevationMm: mm,
-  priority: mm, material, textureAssetId: id.optional(), visibility, fluid: fluidSettingsSchema.optional(), fluidContact: fluidContactBank.optional(),
+  priority: mm, material, textureAssetId: id.optional(), surfaceAssetRef: surfaceAssetRefSchema.nullish(),
+  visibility, fluid: fluidSettingsSchema.optional(), fluidContact: fluidContactBank.optional(),
 }).superRefine((area, ctx) => {
   if (area.kind === 'ground') {
     if (area.fluid) ctx.addIssue({ code: 'custom', path: ['fluid'], message: 'Fluid settings require a liquid area' })
@@ -250,7 +289,8 @@ const pathSchema = z.object({
   townSurface: z.boolean().optional(),
   ...layerable, packId: id.optional(), kind: z.enum(['road', 'bridge', 'stairs', 'ramp']), centerlineMm: z.array(pointMm).min(2),
   widthMm: mm.positive(), elevationMm: mm, fromElevationMm: mm.optional(), toElevationMm: mm.optional(),
-  stepCount: mm.min(2).max(64).optional(), railing: z.boolean().optional(), material, visibility,
+  stepCount: mm.min(2).max(64).optional(), railing: z.boolean().optional(), material,
+  surfaceAssetRef: surfaceAssetRefSchema.nullish(), visibility,
 })
 const glow = z.object({
   color: z.string(), radiusMm: mm.nonnegative(), intensity: z.number().nonnegative(), flicker: z.number().nonnegative().optional(),
@@ -275,6 +315,8 @@ export const propSchema = z.object({
   ...layerable, packId: id.optional(), name: z.string(), nameOrigin: nameOriginSchema.optional(), category: propCategory, positionMm: pointMm, elevationMm: mm, rotationDeg: z.number(),
   sizeMm: propSizeMm, scale: z.number().positive().optional(),
   modelSeed: z.number().int().min(0).max(0xffffffff).optional(),
+  packAssetId: z.string().min(1).nullish(),
+  modelVariant: mm.nonnegative().nullish(),
   sightlineSegmentsMm: z.array(z.tuple([pointMm, pointMm]).refine(([a, b]) => a.x !== b.x || a.y !== b.y,
     { message: 'Sightline endpoints must be distinct' })).max(32).optional(),
   layer: z.enum(['ground', 'object', 'canopy']), visibility, roomId: id.optional(), isDecoration: z.boolean().optional(), fluidContact: fluidContactBank.optional(),
@@ -448,6 +490,38 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
       ctx.addIssue({ code: 'custom', path: ['props', index, 'token', 'appearance'], message: 'Expected embedded assets for every token pose' })
     }
   }
+  const isImageAsset = (assetId: string) => {
+    const asset = Object.hasOwn(doc.assets, assetId) ? doc.assets[assetId] : undefined
+    return asset !== undefined && (asset.mimeType === 'image/png' || asset.mimeType === 'image/jpeg' || asset.mimeType === 'image/webp')
+  }
+  const isModelAsset = (assetId: string) => {
+    const asset = Object.hasOwn(doc.assets, assetId) ? doc.assets[assetId] : undefined
+    return asset?.mimeType === 'model/gltf-binary'
+  }
+  const checkSurfaceAssetRef = (ref: SurfaceAssetRefV2 | null | undefined, path: (string | number)[]) => {
+    if (ref?.source === 'embedded' && !isImageAsset(ref.assetId)) {
+      ctx.addIssue({ code: 'custom', path, message: 'Expected an embedded image asset for surfaceAssetRef' })
+    }
+  }
+  doc.buildings.forEach((building, i) => checkSurfaceAssetRef(building.roof.surfaceAssetRef, ['buildings', i, 'roof', 'surfaceAssetRef']))
+  doc.rooms.forEach((room, i) => {
+    checkSurfaceAssetRef(room.surfaceAssetRef, ['rooms', i, 'surfaceAssetRef'])
+    checkSurfaceAssetRef(room.frontage?.roof.surfaceAssetRef, ['rooms', i, 'frontage', 'roof', 'surfaceAssetRef'])
+  })
+  doc.walls.forEach((wall, i) => {
+    checkSurfaceAssetRef(wall.surfaceAssetRef, ['walls', i, 'surfaceAssetRef'])
+    wall.openings.forEach((opening, j) => {
+      if (opening.assetRef?.source !== 'embedded') return
+      if (opening.assetRef.modelAssetId !== undefined && !isModelAsset(opening.assetRef.modelAssetId)) {
+        ctx.addIssue({ code: 'custom', path: ['walls', i, 'openings', j, 'assetRef', 'modelAssetId'], message: 'Expected an embedded GLB model asset for opening' })
+      }
+      if (opening.assetRef.textureAssetId !== undefined && !isImageAsset(opening.assetRef.textureAssetId)) {
+        ctx.addIssue({ code: 'custom', path: ['walls', i, 'openings', j, 'assetRef', 'textureAssetId'], message: 'Expected an embedded image asset for opening' })
+      }
+    })
+  })
+  doc.terrainAreas.forEach((area, i) => checkSurfaceAssetRef(area.surfaceAssetRef, ['terrainAreas', i, 'surfaceAssetRef']))
+  doc.paths.forEach((path, i) => checkSurfaceAssetRef(path.surfaceAssetRef, ['paths', i, 'surfaceAssetRef']))
 }
 
 const worldSchema = worldFields.superRefine(checkWorldRelations)

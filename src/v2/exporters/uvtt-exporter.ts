@@ -1,4 +1,4 @@
-import { getTacticalGrid, transformPropSightlinesToWorldMm } from '@sceneweave/core'
+import { effectiveOpeningBlocksSight, getTacticalGrid, transformPropSightlinesToWorldMm } from '@sceneweave/core'
 import { mapClock } from '@sceneweave/terrain'
 import type { BoundsMm, ExporterPlugin, PointMm, PropGlowV2, TimeOfDay, WorldViewV2 } from '@sceneweave/core'
 
@@ -90,7 +90,7 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
     for (const { opening, from, to } of openings) {
       portals.push({
         position: atOffset(opening.centerOffsetMm), bounds: [atOffset(from), atOffset(to)], rotation,
-        closed: opening.state !== 'open', freestanding: false,
+        closed: effectiveOpeningBlocksSight(opening), freestanding: false,
       })
     }
     if (!wall.blocksSight) continue

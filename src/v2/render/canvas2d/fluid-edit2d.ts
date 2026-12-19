@@ -84,7 +84,7 @@ function closestHandle<T extends { pointMm: PointMm }>(handles: T[], atMm: Point
 }
 
 export function beginFluidCanvasGesture(area: TerrainAreaV2, settings: FluidSettingsV2, options: FluidEditorOptions2D, pointMm: PointMm,
-  pointerId: number, zoomPxPerM: number, profile?: FluidProfile): FluidCanvasGesture | null {
+  pointerId: number, zoomPxPerM: number, profile?: FluidProfile, onError?: (message: string) => void): FluidCanvasGesture | null {
   const base = { kind: 'fluid' as const, area, settings, pointerId }
   const line = settings.centerlineMm ?? []
   const toleranceMm = 11_000 / zoomPxPerM
@@ -92,23 +92,42 @@ export function beginFluidCanvasGesture(area: TerrainAreaV2, settings: FluidSett
     case 'draw-guide': {
       const inside = pointInPolygonMm(pointMm, area.polygonMm)
       const onBoundary = !inside && projectFluidCenterlineMm([...area.polygonMm, area.polygonMm[0]], pointMm)?.separationMm === 0
-      return inside || onBoundary ? { ...base, mode: options.mode, pointsMm: [pointMm] } : null
+      if (inside || onBoundary) return { ...base, mode: options.mode, pointsMm: [pointMm] }
+      onError?.('请在水域内部起笔绘制水流引导线。')
+      return null
     }
     case 'edit-guide': {
       const handle = closestHandle(guideHandles(line, zoomPxPerM), pointMm, toleranceMm)
-      return handle ? { ...base, mode: options.mode, handle, startMm: pointMm, pointMm } : null
+      if (handle) return { ...base, mode: options.mode, handle, startMm: pointMm, pointMm }
+      const nearMidpoint = line.length >= MAX_FLUID_CENTERLINE_POINTS && line.slice(1).some((b, index) => {
+        const a = line[index]
+        const midpoint = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+        return distance(pointMm, midpoint) <= toleranceMm
+      })
+      onError?.(nearMidpoint ? `引导线节点已达上限（${MAX_FLUID_CENTERLINE_POINTS} 个）。` : '请点击引导线控制点或中心线进行调整。')
+      return null
     }
     case 'width': {
-      if (settings.footprint !== 'stroke') return null
+      if (settings.footprint !== 'stroke') {
+        onError?.('只有笔刷生成的水域支持沿线调整宽度。')
+        return null
+      }
       const handle = closestHandle(widthHandles(settings), pointMm, toleranceMm)
       const projection = handle ? undefined : projectFluidCenterlineMm(line, pointMm)
-      if (!handle && (!projection || distance(projection.pointMm, pointMm) > toleranceMm)) return null
+      if (!handle && (!projection || distance(projection.pointMm, pointMm) > toleranceMm)) {
+        onError?.('请点击引导线控制点或中心线进行调整。')
+        return null
+      }
       const distanceMm = handle?.distanceMm ?? Math.round(projection!.distanceMm)
       return { ...base, mode: options.mode, handle, startMm: pointMm, pointMm, distanceMm }
     }
     case 'bank': {
       const { bankPatch: patch, bankRadiusMm: radiusMm = 300 } = options
-      if (!profile || !patch || !paintFluidBankOverride(profile, [pointMm], patch, radiusMm)) return null
+      if (!profile || !patch) return null
+      if (!paintFluidBankOverride(profile, [pointMm], patch, radiusMm)) {
+        onError?.('请贴近水岸边缘起笔刷岸。')
+        return null
+      }
       return { ...base, mode: options.mode, pointsMm: [pointMm], profile, patch, radiusMm }
     }
     default: return null
@@ -141,7 +160,7 @@ function applyFootprint(draft: FluidCanvasDraft, settings: FluidSettingsV2): Flu
   return { guideMm: draft.guideMm, invalid: result.reason === 'hole' ? '新轮廓形成孔洞，请缩窄或调整引导线' : '新轮廓无法生成，请调整线形或宽度' }
 }
 
-export function fluidCanvasDraft(gesture: FluidCanvasGesture): FluidCanvasDraft {
+export function fluidCanvasDraft(gesture: FluidCanvasGesture, final = false): FluidCanvasDraft {
   const { settings, area } = gesture
   if (gesture.mode === 'bank') {
     if (gesture.pointsMm.length > MAX_BRUSH_STROKE_POINTS) return { invalid: '岸线笔划过长，请分段绘制' }
@@ -172,9 +191,14 @@ export function fluidCanvasDraft(gesture: FluidCanvasGesture): FluidCanvasDraft 
     const { handle, pointMm, startMm } = gesture
     const targetMm = { x: handle.pointMm.x + pointMm.x - startMm.x, y: handle.pointMm.y + pointMm.y - startMm.y }
     if (!handle.insert && samePoint(targetMm, handle.pointMm)) return {}
+    if (handle.insert && previous.length >= MAX_FLUID_CENTERLINE_POINTS) {
+      return { guideMm: previous, invalid: `引导线节点已达上限（${MAX_FLUID_CENTERLINE_POINTS} 个）。` }
+    }
     guideMm = previous.toSpliced(handle.index, handle.insert ? 0 : 1, targetMm)
   } else {
-    if (gesture.pointsMm.length < 2 || polylineLengthMm(gesture.pointsMm) < 100) return {}
+    if (gesture.pointsMm.length < 2 || polylineLengthMm(gesture.pointsMm) < 100) {
+      return final ? { guideMm: gesture.pointsMm, invalid: '水流引导线过短（至少 0.1 米），请拖长一点。' } : {}
+    }
     if (gesture.pointsMm.length > MAX_BRUSH_STROKE_POINTS) return { guideMm: gesture.pointsMm, invalid: '引导线笔划过长，请重新绘制' }
     const options = { maxPoints: MAX_FLUID_CENTERLINE_POINTS, smoothIterations: 0 }
     guideMm = simplifyAndSmoothPolylineMm(gesture.pointsMm, { ...options, toleranceMm: 80 })

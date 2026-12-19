@@ -6,13 +6,13 @@ import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayou
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { BufferGeometry, Camera, Material, Object3D, Texture } from 'three'
 import {
-  ARCHIVE_LIMITS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, FILL_MODEL_SEEDS, filterWorldForAudience, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
+  ARCHIVE_LIMITS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, filterWorldForAudience, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
   clampOpeningOnWall, createNaturalSurface, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, MAX_NATURAL_STROKES, PackRegistry, pointInPolygonMm,
   resolveAssemblyLayerId, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef,
 } from '@sceneweave/core'
 import type {
-  ArtStyle2D, Audience, BoundsMm, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, PathV2, PointMm, PropV2,
-  FrontageV2, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoofStyle, StageMode3D, TimeOfDay, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
+  ArtStyle2D, AssetUsageRole, Audience, BoundsMm, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
+  FrontageV2, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoofStyle, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
   PlanLayerCache2D, SceneweaveCanvas2DEditor, snapPointMm, snapToBoardMm, visibleLayerView2D, type Canvas2DEditorOptions, type DrawShapeMode, type Editor2DCallbacks, type EditorDraft2D, type HitResult2D,
@@ -23,12 +23,12 @@ import { beginTerrainStroke, createNaturalRelief, floodLowlands, getFluidSurface
 import { defaultSculpt, Grading, RoadGrading, SculptPanel, SeaLevel, type TerrainOperation } from './TerrainTools.js'
 import { useTerrainGestures, type TerrainReading } from './terrain-gestures.js'
 import type {
-  PropPlacementMode3D, RenderMetrics3D, SceneweaveThreeEngine, StackedFloorView3D, SurfaceTextureMode, ThreeQuality, ThreeThemePack,
+  PickResult3D, PropPlacementMode3D, RenderMetrics3D, resolveSurfacePlacementWithReason, SceneweaveThreeEngine, StackedFloorView3D, SurfaceTextureMode, ThreeQuality, ThreeThemePack,
 } from '@sceneweave/render-three'
 import {
-  createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportAssetLibraryZip, exportProjectArchiveV2, importAssetLibraryZip,
+  createAssetLibraryStorage, createEmbeddedAssetsFromPersonalItem, createPropAndAssetsFromPersonalItem, effectivePersonalAssetRoles, exportAssetLibraryZip, exportProjectArchiveV2, importAssetLibraryZip,
   createTemplateLibraryStorage, exportTemplateLibraryZip, extractGroupTemplate, extractRoomTemplate, importTemplateLibraryZip, stampTemplateOntoStore,
-  type PersonalAssetItemV2, type QuarterTurns, type TemplateItemV2,
+  type PersonalAssetBinaryV2, type PersonalAssetItemV2, type QuarterTurns, type TemplateItemV2,
 } from '@sceneweave/storage'
 import { ExtensionSlotRender, ExtensionsTabPanel, useStudioExtensions, type InstalledStudioExtension, type StudioExtensionHost } from './extension-host.js'
 import { defaultExtensions } from './extension-catalog.js'
@@ -36,7 +36,7 @@ import { isKnownStudioPackId, loadThreeThemePack, loadThemePacks, STUDIO_PACK_LA
 import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
 import { MapDrawingSession } from './map-drawing-session.js'
 import { DrawingOptions } from './DrawingOptions.js'
-import { districtBounds, planDistrict } from '@sceneweave/generators'
+import { districtBounds, FILL_VARIANT_SEEDS, planDistrict } from '@sceneweave/generators'
 import { placementMotion } from './placement-motion.js'
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import { CatalogPreview } from './CatalogPreview.js'
@@ -44,7 +44,20 @@ import { useCatalogList } from './catalog-preferences.js'
 import { HouseCatalogBrowser } from './HouseCatalogBrowser.js'
 import type { FillSettings } from './fill-settings.js'
 import { terraceNames, townTones } from './scenery-preview.js'
-import { OpeningMeasurements, RoomConnections, wallBordersSecret } from './RoomTools.js'
+import { RoomConnections, wallBordersSecret } from './RoomTools.js'
+import { loadUnifiedAssetCatalog, type UnifiedAssetCatalog } from './asset-catalog.js'
+import type { UnifiedAssetEntry } from './asset-catalog-types.js'
+import { AssetImportDialog, type AssetImportPayload } from './AssetImportDialog.js'
+import { AssetLibraryPanel } from './AssetLibraryPanel.js'
+import { clearToasts, notifyToast } from './feedback.js'
+import { FeedbackOverlay } from './FeedbackOverlay.js'
+import { PRESET_ASSET_TAGS, ROLE_LABELS } from './pack-asset-metadata.js'
+import { bakePersonalModelThumbnails, requestLazyModelThumb } from './thumb-baker.js'
+import {
+  FloorMenu, LightInspector, LightToolPresets, MultiInspector, NoteInspector, OpeningInspector, OpeningToolPresets,
+  PathInspector, PrivacyMaskInspector, PropInspector, RoomInspector, TerrainInspector, WallInspector, WaterExtraFields,
+  type LightToolPreset, type MultiSelectionSummaryItem, type OpeningToolPreset,
+} from './inspector/index.js'
 import { practiceRoomName, publicSecretBoundaries, type PracticeAction } from './inn-practice.js'
 import { catalogProp, furnitureForFloor, furnitureSets, type FreshProp, type FurnitureSet } from './furniture.js'
 import type { PropCatalogItem, StudioAtlasProps, StudioPanelTab, StudioViewMode } from './studio-types.js'
@@ -54,7 +67,7 @@ import { defaultNaturalBrush, NaturalSurfacePanel } from './NaturalSurfacePanel.
 import { sceneEffects, weatherLabels } from './scene-effects.js'
 import { EnvironmentBrushPanel, initialEnvironmentBrush } from './EnvironmentBrush.js'
 import { formatMapTime, VisualsPanel } from './VisualsPanel.js'
-import { DEFAULT_FLUID_BANK_BRUSH, DEFAULT_FLUID_PREVIEW, FluidContactField, FluidCreationControls, FluidInspector, FluidPreviewControls, fluidToolHints,
+import { DEFAULT_FLUID_BANK_BRUSH, DEFAULT_FLUID_PREVIEW, FluidCreationControls, FluidInspector, FluidPreviewControls, fluidToolHints,
   makeFluidBankPatch, type FluidPreviewState,
 } from './FluidInspector.js'
 import './prop-catalog.css'
@@ -84,6 +97,170 @@ const StudioShortcutsModal = lazy(async () => ({ default: (await import('./Studi
 
 const library = createAssetLibraryStorage()
 const templateStorage = createTemplateLibraryStorage()
+
+const ASSET_FAVORITES_KEY = 'sceneweave.asset-favorites.v2'
+const IMAGE_EXTENSIONS = new Set(['png', 'webp', 'jpg', 'jpeg'])
+const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'zip'])
+const ALL_ASSET_ROLES: readonly AssetUsageRole[] = ['prop', 'token', 'door', 'window', 'architecture', 'surface']
+const DEFAULT_IMPORT_SIZE_MM = 1200
+
+type ImportApplyTarget =
+  | { kind: 'opening'; wallId: Id; openingId: Id }
+  | { kind: 'opening-preset'; openingKind: 'door' | 'window' }
+  | { kind: 'wall-surface'; wallId: Id }
+  | { kind: 'room-floor-surface'; roomId: Id }
+  | { kind: 'room-roof-surface'; roomId: Id; buildingId?: Id }
+  | { kind: 'terrain-surface'; areaId: Id }
+  | { kind: 'path-surface'; pathId: Id }
+  | { kind: 'prop'; propId: Id }
+
+function readAssetFavorites(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(ASSET_FAVORITES_KEY)
+    if (!raw) return new Set()
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(parsed.filter((item): item is string => typeof item === 'string'))
+  } catch {
+    return new Set()
+  }
+}
+
+function writeAssetFavorites(ids: ReadonlySet<string>): void {
+  try {
+    window.localStorage.setItem(ASSET_FAVORITES_KEY, JSON.stringify([...ids]))
+  } catch {
+    // Ignore storage quota or private-browsing failures.
+  }
+}
+
+function sanitizeImportSizeMm(size: PropV2['sizeMm']): PropV2['sizeMm'] {
+  return {
+    width: Math.max(50, Math.round(size.width)),
+    depth: Math.max(50, Math.round(size.depth)),
+    height: Math.max(20, Math.round(size.height)),
+  }
+}
+
+function aspectPreservedModelSizeMm(requested: PropV2['sizeMm'], measured: { width: number; depth: number; height: number }): PropV2['sizeMm'] {
+  const untouched = requested.width === DEFAULT_IMPORT_SIZE_MM
+    && requested.depth === DEFAULT_IMPORT_SIZE_MM
+    && requested.height === DEFAULT_IMPORT_SIZE_MM
+  if (!untouched) return sanitizeImportSizeMm(requested)
+  const longest = Math.max(measured.width, measured.depth, measured.height)
+  if (!Number.isFinite(longest) || longest <= 0) return sanitizeImportSizeMm(requested)
+  const scale = DEFAULT_IMPORT_SIZE_MM / longest
+  return {
+    width: Math.max(50, Math.round(measured.width * scale)),
+    depth: Math.max(50, Math.round(measured.depth * scale)),
+    height: Math.max(20, Math.round(measured.height * scale)),
+  }
+}
+
+function aspectPreservedImageSizeMm(requested: PropV2['sizeMm'], pixelWidth: number, pixelHeight: number): PropV2['sizeMm'] {
+  const untouched = requested.width === DEFAULT_IMPORT_SIZE_MM && requested.depth === DEFAULT_IMPORT_SIZE_MM
+  if (!untouched) return sanitizeImportSizeMm(requested)
+  const scale = DEFAULT_IMPORT_SIZE_MM / Math.max(pixelWidth, pixelHeight)
+  return {
+    width: Math.max(50, Math.round(pixelWidth * scale)),
+    depth: Math.max(50, Math.round(pixelHeight * scale)),
+    height: Math.max(20, Math.round(requested.height)),
+  }
+}
+
+function defaultOpeningPreset(kind: 'door' | 'window'): OpeningToolPreset {
+  return kind === 'door'
+    ? { kind: 'door', style: 'single', assetEntryId: null, assetRef: null, widthMm: 900, heightMm: 2100, sillMm: 0, hingeSide: 'left', swingDirection: 'outward', locked: false, secret: false }
+    : { kind: 'window', style: 'mullion', assetEntryId: null, assetRef: null, widthMm: 1000, heightMm: 1200, sillMm: 900, hingeSide: 'left', swingDirection: 'outward', locked: false, secret: false }
+}
+
+function defaultLightPreset(): LightToolPreset {
+  return { color: '#ffd08e', radiusMm: 4500, intensity: 2, elevationMm: 1800, flicker: 0, visibility: 'public' }
+}
+
+function normalizeNullables<T extends Record<string, unknown>>(patch: T, nullableKeys: readonly (keyof T)[]): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...patch }
+  for (const key of nullableKeys) {
+    if (Object.hasOwn(patch, key) && patch[key] === undefined) {
+      out[key as string] = null
+    }
+  }
+  return out
+}
+
+function PersonalAssetEditBody({ item, onSave, onDelete, onCancel }: {
+  item: PersonalAssetItemV2
+  onSave: (patch: { name: string; roles: AssetUsageRole[]; tags: string[] }) => Promise<void>
+  onDelete?: () => void
+  onCancel: () => void
+}) {
+  const [name, setName] = useState(item.name)
+  const [roles, setRoles] = useState<AssetUsageRole[]>(() => effectivePersonalAssetRoles(item))
+  const [tags, setTags] = useState<string[]>(() => [...item.tags])
+  const [customTag, setCustomTag] = useState('')
+  const [busy, setBusy] = useState(false)
+  const isImageOnly = !item.modelAsset
+
+  function toggleRole(role: AssetUsageRole) {
+    setRoles(prev => (prev.includes(role) ? prev.filter(r => r !== role) : [...prev, role]))
+  }
+
+  function addCustomTags(raw: string) {
+    const pieces = raw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+    if (!pieces.length) return
+    setTags(prev => [...new Set([...prev, ...pieces])])
+    setCustomTag('')
+  }
+
+  return <form className="sw-import-dialog-form" onSubmit={event => {
+    event.preventDefault()
+    if (!roles.length) {
+      notifyToast('请至少勾选一个素材用途。', { tone: 'warning' })
+      return
+    }
+    setBusy(true)
+    const finalTags = customTag.trim() ? [...new Set([...tags, ...customTag.split(/[,，]/).map(s => s.trim()).filter(Boolean)])] : tags
+    void onSave({ name: name.trim() || item.name, roles, tags: finalTags }).finally(() => setBusy(false))
+  }}>
+    <label className="sw-field"><span>素材名称</span>
+      <input type="text" maxLength={100} value={name} disabled={busy} onChange={e => setName(e.currentTarget.value)} />
+    </label>
+    <div className="sw-length-field">
+      <span>素材用途（可多选）</span>
+      <div className="sw-import-roles-grid">
+        {ALL_ASSET_ROLES.map(role => {
+          const disabledSurface = role === 'surface' && !isImageOnly
+          const checked = roles.includes(role)
+          return <label key={role} className="sw-import-role-option" data-checked={checked ? 'true' : 'false'}
+            style={disabledSurface ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}>
+            <input type="checkbox" checked={checked} disabled={busy || disabledSurface} onChange={() => toggleRole(role)} />
+            <div><strong>{ROLE_LABELS[role].label}</strong><small>{disabledSurface ? '仅图片贴图支持作为表面材质' : ROLE_LABELS[role].description}</small></div>
+          </label>
+        })}
+      </div>
+    </div>
+    <div className="sw-length-field">
+      <span>分类标签</span>
+      <div className="sw-lib-tag-bar">
+        {PRESET_ASSET_TAGS.map(tag => <button key={tag} type="button" className="sw-lib-tag-chip"
+          aria-pressed={tags.includes(tag)} disabled={busy} onClick={() => setTags(prev => prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag])}>
+          {tag}
+        </button>)}
+      </div>
+      <div className="sw-import-tag-input-row">
+        <input type="text" value={customTag} disabled={busy} placeholder="自定义标签（回车或逗号添加）"
+          onChange={e => { const v = e.currentTarget.value; if (v.includes(',') || v.includes('，')) addCustomTags(v); else setCustomTag(v) }}
+          onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addCustomTags(customTag) } }} />
+        <button type="button" className="sw-button" disabled={busy || !customTag.trim()} onClick={() => addCustomTags(customTag)}>添加</button>
+      </div>
+    </div>
+    <div className="sw-modal-actions">
+      <button type="submit" className="sw-button sw-button-primary" disabled={busy}>{busy ? '保存中…' : '保存更改'}</button>
+      {onDelete && <button type="button" className="sw-button sw-button-danger" disabled={busy} onClick={onDelete}>删除素材</button>}
+      <button type="button" className="sw-button" disabled={busy} onClick={onCancel}>取消</button>
+    </div>
+  </form>
+}
 
 type ContextTarget = Parameters<NonNullable<Editor2DCallbacks['onContextMenu']>>[0]
 function isMovable(hit: HitResult2D): hit is BatchEntityRef {
@@ -137,8 +314,6 @@ const roofMaterials: Record<RoofMaterialKind, string> = {
 const roomVisibility: Record<Visibility, string> = { public: '公开', gm: '秘密房间' }
 const noteVisibility: Record<Visibility, string> = { gm: '主持人私密', public: '公开标签' }
 const propGroups: Record<PropGroup, string> = { all: '全部', interior: '室内', nature: '自然', camp: '营地', ruins: '遗迹', lights: '灯光' }
-const propCategories = Object.fromEntries(PROP_CATALOG.map(item => [item.category, item.label]))
-const propScales = { '0.8': '0.8×', '1': '1.0×', '1.25': '1.25×' }
 const pathWidths = { '1200': '1.2 m', '1600': '1.6 m', '2400': '2.4 m' }
 const stageModes: Record<StageMode3D, string> = { plinth: '沙盘底座', landscape: '无限远景山丘' }
 const toolHints: Record<Tool2D, string> = {
@@ -310,7 +485,7 @@ function selectedInView(view: WorldViewV2, hit: HitResult2D | null): HitResult2D
 }
 
 async function readPropFile(file: File, kind: 'model' | 'image'): Promise<{
-  asset: EmbeddedAssetV2; sizeMm: PropV2['sizeMm']; volumeKind: PropV2['volumeKind'];
+  asset: EmbeddedAssetV2; sizeMm: PropV2['sizeMm']; volumeKind: PropV2['volumeKind']; rawBytes?: Uint8Array;
 }> {
   const convert = kind === 'model' && /\.(?:gltf|obj|zip)$/i.test(file.name)
   const limit = convert ? 32 * 1024 * 1024 : ARCHIVE_LIMITS.imageBytes
@@ -321,7 +496,7 @@ async function readPropFile(file: File, kind: 'model' | 'image'): Promise<{
     const mimeType = 'model/gltf-binary'
     const sizeMm = await (await import('./import-model.js')).measureStaticModel(bytes)
     const dataUrl = await readDataUrl(new Blob([bytes], { type: mimeType }))
-    return { asset: { id: crypto.randomUUID(), mimeType, dataUrl }, sizeMm, volumeKind: 'box' }
+    return { asset: { id: crypto.randomUUID(), mimeType, dataUrl }, sizeMm, volumeKind: 'box', rawBytes: new Uint8Array(bytes) }
   }
   const { mimeType, width, height } = inspectStaticImageBytes(new Uint8Array(bytes), false)
   const blob = new Blob([bytes], { type: mimeType })
@@ -373,6 +548,7 @@ interface ThreeRuntime {
   engine: SceneweaveThreeEngine
   registry: PackRegistry<typeof import('three'), Object3D, Texture>
   three: typeof import('three')
+  resolveSurfacePlacementWithReason: typeof resolveSurfacePlacementWithReason
   camera?: Camera
   framing?: string
   lastPlan?: string
@@ -380,7 +556,7 @@ interface ThreeRuntime {
 
 async function startThree(host: HTMLDivElement, options: ConstructorParameters<typeof SceneweaveThreeEngine>[1],
   packId?: string, signal?: AbortSignal): Promise<ThreeRuntime> {
-  const [{ SceneweaveThreeEngine: Engine }, three, pack] = await Promise.all([
+  const [{ SceneweaveThreeEngine: Engine, resolveSurfacePlacementWithReason: resolvePlacement }, three, pack] = await Promise.all([
     import('@sceneweave/render-three'), import('three'), packId && loadThreeThemePack(packId),
   ])
   const registry: ThreeRuntime['registry'] = new PackRegistry()
@@ -396,7 +572,7 @@ async function startThree(host: HTMLDivElement, options: ConstructorParameters<t
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       signal?.throwIfAborted()
     }
-    return { engine: new Engine(host, options), registry, three }
+    return { engine: new Engine(host, options), registry, three, resolveSurfacePlacementWithReason: resolvePlacement }
   } catch (error) {
     registry.disposeAll()
     throw error
@@ -834,9 +1010,23 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [propGroup, setPropGroup] = useState<PropGroup>('all')
   const [propSearch, setPropSearch] = useState('')
   const [catalogPackOverride, setCatalogPackOverride] = useState('')
+  const [propsViewMode, setPropsViewMode] = useState<'catalog' | 'unified'>('catalog')
   const [stamp, setStamp] = useState<PropCatalogItem>(PROP_CATALOG[0])
+  const [armedAsset, setArmedAsset] = useState<UnifiedAssetEntry | null>(null)
   const [furniture, setFurniture] = useState<FurnitureSet | null>(null)
   const [tokenStamp, setTokenStamp] = useState<MapTokenPlacementV2 | null>(atlas?.returnToken?.placement ?? null)
+  const [catalogData, setCatalogData] = useState<UnifiedAssetCatalog>({ entries: [], packSummaries: [] })
+  const catalogRevision = useRef(0)
+  const [catalogActivated, setCatalogActivated] = useState(false)
+  const [assetFavorites, setAssetFavorites] = useState<ReadonlySet<string>>(() => readAssetFavorites())
+  const [doorPreset, setDoorPreset] = useState<OpeningToolPreset>(() => defaultOpeningPreset('door'))
+  const [windowPreset, setWindowPreset] = useState<OpeningToolPreset>(() => defaultOpeningPreset('window'))
+  const [lightPreset, setLightPreset] = useState<LightToolPreset>(() => defaultLightPreset())
+  const [unifiedImport, setUnifiedImport] = useState<{ open: boolean; defaultRoles?: AssetUsageRole[]; target?: ImportApplyTarget }>({ open: false })
+  const [editingPersonalAsset, setEditingPersonalAsset] = useState<PersonalAssetItemV2 | null>(null)
+  const [floorMenuOpen, setFloorMenuOpen] = useState(false)
+  const floorMenuRef = useRef<HTMLDivElement>(null)
+  const collectionLockNotified = useRef(false)
   const [placementMode, setPlacementMode] = useState<PropPlacementMode3D>('auto')
   const [stampAngle, setStampAngle] = useState(0)
   const hover3D = useRef<Pick<PointerEvent, 'clientX' | 'clientY' | 'altKey'> | null>(null)
@@ -894,7 +1084,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     small.addEventListener('change', adapt)
     return () => small.removeEventListener('change', adapt)
   }, [leftOpen, drawerOpen])
-  const nav = useMapNavigation(viewMode, editor, runtime?.engine, !!modal || !!contextMenu || moreMenuOpen || snapMenuOpen,
+  const nav = useMapNavigation(viewMode, editor, runtime?.engine, !!modal || unifiedImport.open || !!editingPersonalAsset || !!contextMenu || moreMenuOpen || snapMenuOpen || floorMenuOpen,
     isGM, index => chooseCategory(categories[index].id))
   const rotateKey = keyLabel(nav.bindings.rotate)
   const moveKeys = [nav.bindings.w, nav.bindings.a, nav.bindings.s, nav.bindings.d].map(keyLabel)
@@ -984,9 +1174,27 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
   // User layers keep their existing mixed-batch rules. A category lock applies to the entire attempted operation.
   const selectedLocked = visibleSelection.some(isGroupLocked) || isLayerLocked(doc, layerOwner?.layerId)
+  const selectedLockReason = hit && groupLocked(hitGroup[hit.kind])
+    ? `「${groups[hitGroup[hit.kind]]}」分类已锁定，仅可查看`
+    : '所属图层已锁定，无法编辑'
   useLayoutEffect(() => store.bindCollectionLocks([...lockedGroups, ...hidden], key => {
-    setEditError(`「${groups[key]}」分类已${hidden.includes(key) ? '隐藏' : '锁定'}，请先在「图层」中${hidden.includes(key) ? '显示' : '解锁'}后再编辑。`)
+    collectionLockNotified.current = true
+    notifyToast(`「${groups[key]}」分类已${hidden.includes(key) ? '隐藏' : '锁定'}，请先在「图层」中${hidden.includes(key) ? '显示' : '解锁'}后再编辑。`, { tone: 'warning' })
   }), [store, lockedGroups, hidden])
+  const shouldLoadUnifiedCatalog = catalogActivated
+    || category === 'items'
+    || tool === 'prop' || tool === 'prop-scatter' || tool === 'door' || tool === 'window'
+    || tool === 'wall' || tool === 'room' || tool === 'terrain' || isPathTool(tool)
+    || visibleSelection.length > 0
+    || unifiedImport.open
+  useEffect(() => {
+    if (!shouldLoadUnifiedCatalog) return
+    if (!catalogActivated) setCatalogActivated(true)
+    const rev = ++catalogRevision.current
+    void loadUnifiedAssetCatalog(libraryItems, doc.packId).then(next => {
+      if (rev === catalogRevision.current) setCatalogData(next)
+    }).catch(() => {})
+  }, [shouldLoadUnifiedCatalog, catalogActivated, libraryItems, doc.packId])
   const editingFluid = isGM && show2D && drawerOpen && !modal && tab === 'inspect' && tool === 'select' && !selectedLocked
     && selectedFluid && fluidEdit?.areaId === selectedFluid.id ? fluidEdit.mode : undefined
   useLayoutEffect(() => {
@@ -1023,12 +1231,20 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function apply<T>(action: () => T): T | null {
     setEditError(null)
+    collectionLockNotified.current = false
     try {
       const result = action()
-      if (result === false || result === null) setEditError(current => current ?? '无法应用此操作。请检查选中的对象或绘制位置。')
+      if (result === false || result === null) {
+        if (!collectionLockNotified.current) {
+          const reason = store.getLastError()
+          notifyToast(reason ?? '无法应用此操作，请检查所选对象或绘制位置。', { tone: 'warning' })
+        }
+        return result
+      }
+      clearToasts()
       return result
     } catch (error) {
-      setEditError(detail(error))
+      notifyToast(detail(error), { tone: 'warning' })
       return null
     }
   }
@@ -1087,13 +1303,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function generateNaturalRelief(amplitudeMm: number, scaleMm: number) {
     if (!isGM || modal || !activeNature) return
-    apply(() => {
-      const current = store.getSnapshot()
-      const naturalView = filterWorldForAudience(current, 'player', activeFloor.id)
-      const heightfield = createNaturalRelief(naturalView, amplitudeMm, scaleMm)
-      if (sameJsonValue(heightfield, current.floors.find(floor => floor.id === activeFloor.id)?.heightfield)) return
-      return store.setFloorHeightfield(activeFloor.id, heightfield)
-    })
+    const current = store.getSnapshot()
+    const naturalView = filterWorldForAudience(current, 'player', activeFloor.id)
+    const heightfield = createNaturalRelief(naturalView, amplitudeMm, scaleMm)
+    if (sameJsonValue(heightfield, current.floors.find(floor => floor.id === activeFloor.id)?.heightfield)) {
+      notifyToast('当前地形起伏已与所选参数一致，无需更新。', { tone: 'info' })
+      return
+    }
+    apply(() => store.setFloorHeightfield(activeFloor.id, heightfield))
   }
 
   function applyTerrainOperation(operation: TerrainOperation) {
@@ -1143,14 +1360,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   useEffect(() => {
-    if (!moreMenuOpen && !snapMenuOpen) return
+    if (!moreMenuOpen && !snapMenuOpen && !floorMenuOpen) return
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null
       if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(target)) setMoreMenuOpen(false)
       if (snapMenuOpen && snapMenuRef.current && !snapMenuRef.current.contains(target)) setSnapMenuOpen(false)
+      if (floorMenuOpen && floorMenuRef.current && !floorMenuRef.current.contains(target)) setFloorMenuOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { setMoreMenuOpen(false); setSnapMenuOpen(false) }
+      if (event.key === 'Escape') { setMoreMenuOpen(false); setSnapMenuOpen(false); setFloorMenuOpen(false) }
     }
     window.addEventListener('pointerdown', onPointerDown)
     window.addEventListener('keydown', onKeyDown)
@@ -1158,7 +1376,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       window.removeEventListener('pointerdown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [moreMenuOpen, snapMenuOpen])
+  }, [moreMenuOpen, snapMenuOpen, floorMenuOpen])
 
   function inspectHit(next: HitResult2D | null) {
     if (!isGM) return
@@ -1172,7 +1390,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (!id) return
     selectHit({ kind, id })
     if (kind === 'prop' && tool === 'prop' && !tokenStamp && !furniture) {
-      setRecent(items => [stamp.category, ...items.filter(item => item !== stamp.category)].slice(0, 24))
+      if (!armedAsset) setRecent(items => [stamp.category, ...items.filter(item => item !== stamp.category)].slice(0, 24))
       if (!continuous) {
         chooseTool('select')
         if (window.innerWidth <= 960 && !practicing) { setDrawerOpen(true); setLeftOpen(false) }
@@ -1183,10 +1401,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   function chooseTool(next: Tool2D) {
     setPaintingLocal(false)
     setSnapMenuOpen(false)
+    setFloorMenuOpen(false)
     setCorner(null)
     if (next !== 'prop') {
       setTokenStamp(null)
       setFurniture(null)
+      setArmedAsset(null)
       setStampAngle(0)
     }
     setSightlineEditPropId(null)
@@ -1299,6 +1519,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function armFurnitureSet(set: FurnitureSet) {
     setTokenStamp(null)
+    setArmedAsset(null)
     setFurniture(set)
     setStamp(getPropCatalogItem(set.parts[0].category)!)
     setSelectedItems([])
@@ -1352,6 +1573,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setCorner(null)
     setTokenStamp(null)
     setFurniture(null)
+    setArmedAsset(null)
+    setFloorMenuOpen(false)
     setSelectedItems([])
     setFluidEdit(undefined)
     setFluidDraft(undefined)
@@ -1361,15 +1584,100 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setEditError(null)
   }
 
+  function buildEmbeddedFromPersonal(item: PersonalAssetItemV2) {
+    const currentAssets = store.getSnapshot().assets
+    let embedded = createEmbeddedAssetsFromPersonalItem(item)
+    if (embedded.assets.some(asset => {
+      const existing = currentAssets[asset.id]
+      return existing && (existing.dataUrl !== asset.dataUrl || existing.mimeType !== asset.mimeType
+        || existing.pixelWidth !== asset.pixelWidth || existing.pixelHeight !== asset.pixelHeight)
+    })) {
+      embedded = createEmbeddedAssetsFromPersonalItem(item, crypto.randomUUID())
+    }
+    return embedded
+  }
+
+  function findPersonalForOpeningRef(ref: OpeningAssetRefV2 | null | undefined): PersonalAssetItemV2 | undefined {
+    if (ref?.source !== 'embedded') return undefined
+    const targetId = ref.modelAssetId ?? ref.textureAssetId
+    if (!targetId) return undefined
+    return libraryItems.find(item =>
+      item.id === targetId
+      || `personal-${item.id}-model` === targetId
+      || `personal-${item.id}-texture` === targetId,
+    )
+  }
+
   function placeProp(positionMm: PointMm, input: FreshProp, asset?: EmbeddedAssetV2) {
     const room = roomAt(authorizedView, positionMm)
     if (room?.purpose === 'district-exterior') {
-      setEditError(linkedRooms.has(room.id) ? '请进入关联地图布置室内。' : '请先选中房屋，开放原地室内后再布置。')
+      notifyToast(linkedRooms.has(room.id) ? '请进入关联地图布置室内。' : '请先选中房屋，开放原地室内后再布置。', { tone: 'warning' })
       return
     }
     selectNew('prop', apply(() => store.addProp({ ...input, positionMm, floorId: activeFloor.id,
       layerId: resolveAssemblyLayerId(doc, room, activeLayerId), roomId: room?.id,
       elevationMm: (room?.elevationMm ?? activeFloor.elevationMm) + input.elevationMm }, asset)))
+  }
+
+  function placeArmedAsset(entry: UnifiedAssetEntry, positionMm: PointMm, rotationDeg: number, elevationOverrideMm?: number) {
+    const room = roomAt(authorizedView, positionMm)
+    if (room?.purpose === 'district-exterior') {
+      notifyToast(linkedRooms.has(room.id) ? '请进入关联地图布置室内。' : '请先选中房屋，开放原地室内后再布置。', { tone: 'warning' })
+      return
+    }
+    const baseElevation = elevationOverrideMm ?? room?.elevationMm ?? activeFloor.elevationMm
+    if (entry.source === 'personal' && entry.personalItemId) {
+      const personalItem = libraryItems.find(item => item.id === entry.personalItemId)
+      if (!personalItem) {
+        notifyToast('找不到对应的个人素材，请刷新素材库。', { tone: 'warning' })
+        return
+      }
+      const id = apply(() => {
+        const currentAssets = store.getSnapshot().assets
+        let placement = createPropAndAssetsFromPersonalItem(personalItem, activeFloor.id, positionMm)
+        if (placement.assets.some(asset => {
+          const existing = currentAssets[asset.id]
+          return existing && (existing.dataUrl !== asset.dataUrl || existing.mimeType !== asset.mimeType
+            || existing.pixelWidth !== asset.pixelWidth || existing.pixelHeight !== asset.pixelHeight)
+        })) placement = createPropAndAssetsFromPersonalItem(personalItem, activeFloor.id, positionMm, crypto.randomUUID())
+        return commitAssetEdit(draft => {
+          for (const asset of placement.assets) if (!currentAssets[asset.id] && !draft.upsertAsset(asset)) return null
+          return draft.addProp({
+            ...placement.prop,
+            id: crypto.randomUUID(),
+            layerId: resolveAssemblyLayerId(doc, room, activeLayerId),
+            roomId: room?.id,
+            elevationMm: baseElevation,
+            rotationDeg,
+            visibility: room?.visibility ?? 'public',
+          })
+        })
+      })
+      selectNew('prop', id)
+      return
+    }
+    const catalogItem = entry.propCategory ? getPropCatalogItem(entry.propCategory, entry.packId ?? catalogPackId) : undefined
+    const sizeMm = entry.sizeMm ?? catalogItem?.defaultSizeMm ?? { width: 1000, depth: 1000, height: 1000 }
+    const id = apply(() => store.addProp({
+      floorId: activeFloor.id,
+      layerId: resolveAssemblyLayerId(doc, room, activeLayerId),
+      roomId: room?.id,
+      positionMm,
+      rotationDeg,
+      elevationMm: baseElevation,
+      name: entry.name,
+      nameOrigin: 'catalog',
+      category: entry.propCategory ?? 'generic',
+      sizeMm,
+      layer: entry.layer ?? catalogItem?.layer ?? 'object',
+      volumeKind: entry.volumeKind,
+      visibility: room?.visibility ?? 'public',
+      ...(entry.packId ? { packId: entry.packId } : {}),
+      ...(entry.packAssetId ? { packAssetId: entry.packAssetId } : {}),
+      ...(entry.modelVariant !== undefined ? { modelVariant: entry.modelVariant } : {}),
+      ...(catalogItem?.defaultGlow ? { glow: catalogItem.defaultGlow } : {}),
+    }))
+    selectNew('prop', id)
   }
 
   function placeFurniture(set: FurnitureSet, center: PointMm, rotationDeg: number, elevationMm?: number) {
@@ -1399,6 +1707,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   function placeAtCenter(input: FreshProp) {
     const center = placementCenter()
     if (tokenStamp) placeToken(center, stampAngle)
+    else if (armedAsset) placeArmedAsset(armedAsset, center, stampAngle)
     else if (furniture) placeFurniture(furniture, center, stampAngle)
     else placeProp(center, { ...input, rotationDeg: stampAngle })
   }
@@ -1409,6 +1718,366 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     selectNew('prop', apply(() => store.placeMapToken({ ...tokenStamp, floorId: activeFloor.id,
       layerId: resolveAssemblyLayerId(doc, room, activeLayerId), positionMm, rotationDeg,
       elevationMm: elevationMm ?? room?.elevationMm ?? activeFloor.elevationMm })))
+  }
+
+  function toggleAssetFavorite(entryId: string) {
+    setAssetFavorites(prev => {
+      const next = new Set(prev)
+      if (next.has(entryId)) next.delete(entryId)
+      else next.add(entryId)
+      writeAssetFavorites(next)
+      return next
+    })
+  }
+
+  function armUnifiedPlaceEntry(entry: UnifiedAssetEntry) {
+    if (entry.source === 'cc0-pack' && entry.tokenId && entry.packId) {
+      const packId = entry.packId
+      const tokenId = entry.tokenId
+      void (async () => {
+        try {
+          const { listInstalledPackTokens, preparePackToken } = await import('./miniatures/pack-tokens.js')
+          const tokens = await listInstalledPackTokens([packId])
+          const match = tokens.find(t => t.id === tokenId)
+          if (!match) {
+            notifyToast('找不到对应的 CC0 棋子素材包文件。', { tone: 'warning' })
+            return
+          }
+          const footprint: TokenFootprintV2 = entry.tokenFootprint ?? { mode: 'cells', columns: 1, rows: 1 }
+          const placement = await preparePackToken(match, footprint)
+          setFurniture(null)
+          setArmedAsset(null)
+          setTokenStamp(placement)
+          chooseTool('prop')
+          notifyToast(`已切换为「${entry.name}」，点击地图放置`, { tone: 'info' })
+        } catch (error) {
+          notifyToast(`加载棋子素材失败：${detail(error)}`, { tone: 'error' })
+        }
+      })()
+      return
+    }
+    setFurniture(null)
+    setTokenStamp(null)
+    setArmedAsset(entry)
+    if (entry.propCategory) {
+      const cat = getPropCatalogItem(entry.propCategory, entry.packId ?? catalogPackId)
+      if (cat) setStamp(cat)
+    }
+    chooseTool('prop')
+  }
+
+  function armPersonalLibraryItem(item: PersonalAssetItemV2) {
+    const existing = catalogData.entries.find(e => e.personalItemId === item.id)
+    if (existing) {
+      armUnifiedPlaceEntry(existing)
+      return
+    }
+    armUnifiedPlaceEntry({
+      id: `personal:${item.id}`,
+      name: item.name,
+      source: 'personal',
+      sourceLabel: '个人素材',
+      roles: effectivePersonalAssetRoles(item),
+      tags: [...item.tags],
+      propCategory: item.category,
+      sizeMm: { ...item.sizeMm },
+      layer: item.layer,
+      volumeKind: item.volumeKind,
+      thumbnailUrl: item.previewAsset?.dataUrl ?? item.textureAsset?.dataUrl,
+      personalItemId: item.id,
+    })
+  }
+
+  function selectOpeningFromLibrary(entry: UnifiedAssetEntry) {
+    const kind: 'door' | 'window' = entry.openingKind ?? (entry.roles.includes('window') && !entry.roles.includes('door') ? 'window' : 'door')
+    const base = kind === 'door' ? doorPreset : windowPreset
+    const next: OpeningToolPreset = {
+      ...base,
+      kind,
+      style: entry.openingStyle ?? base.style,
+      assetEntryId: entry.id,
+      assetRef: entry.openingAssetRef ?? null,
+      widthMm: entry.sizeMm?.width ?? base.widthMm,
+      heightMm: entry.sizeMm?.height ?? base.heightMm,
+    }
+    if (kind === 'door') setDoorPreset(next)
+    else setWindowPreset(next)
+    chooseTool(kind)
+    notifyToast(`已切换为「${entry.name}」，点击墙体放置`, { tone: 'info' })
+  }
+
+  function applySurfaceAsset(
+    entry: UnifiedAssetEntry,
+    ref: SurfaceAssetRefV2,
+    commit: (surfaceAssetRef: SurfaceAssetRefV2, assets?: readonly EmbeddedAssetV2[]) => boolean,
+  ): boolean {
+    if (entry.source === 'personal' && entry.personalItemId) {
+      const item = libraryItems.find(i => i.id === entry.personalItemId)
+      if (!item) {
+        notifyToast('找不到对应的个人材质贴图。', { tone: 'warning' })
+        return false
+      }
+      const embedded = buildEmbeddedFromPersonal(item)
+      if (!embedded.surfaceAssetRef) {
+        notifyToast('该个人素材缺少贴图文件，无法用作表面材质。', { tone: 'warning' })
+        return false
+      }
+      const nextRef: SurfaceAssetRefV2 = { ...embedded.surfaceAssetRef, tileSizeMm: ref.tileSizeMm ?? embedded.surfaceAssetRef.tileSizeMm }
+      return apply(() => commit(nextRef, embedded.assets)) === true
+    }
+    return apply(() => commit(ref, undefined)) === true
+  }
+
+  function applyOpeningAsset(wallId: Id, openingId: Id, entry: UnifiedAssetEntry, patch: Partial<OpeningV2>): boolean {
+    if (entry.source === 'personal' && entry.personalItemId) {
+      const item = libraryItems.find(i => i.id === entry.personalItemId)
+      if (!item) {
+        notifyToast('找不到对应的个人门窗素材。', { tone: 'warning' })
+        return false
+      }
+      const embedded = buildEmbeddedFromPersonal(item)
+      return apply(() => store.updateOpening(wallId, openingId, {
+        ...patch,
+        assetRef: embedded.openingAssetRef,
+        packId: null,
+      }, embedded.assets)) === true
+    }
+    const normalized = normalizeNullables(patch as Record<string, unknown>, ['packId', 'assetRef', 'style', 'name', 'gmNote'])
+    return apply(() => store.updateOpening(wallId, openingId, normalized as Parameters<WorldStore['updateOpening']>[2])) === true
+  }
+
+  function applyPropAsset(prop: PropV2, entry: UnifiedAssetEntry): boolean {
+    if (entry.source === 'personal' && entry.personalItemId) {
+      const item = libraryItems.find(i => i.id === entry.personalItemId)
+      if (!item) {
+        notifyToast('找不到对应的个人素材。', { tone: 'warning' })
+        return false
+      }
+      const embedded = buildEmbeddedFromPersonal(item)
+      return apply(() => store.updateProp(prop.id, {
+        category: item.category,
+        modelAssetId: embedded.modelAsset?.id ?? null,
+        textureAssetId: embedded.textureAsset?.id ?? null,
+        packAssetId: null,
+        modelVariant: null,
+        sizeMm: item.sizeMm,
+        layer: item.layer,
+        volumeKind: item.volumeKind,
+      }, embedded.assets)) === true
+    }
+    return apply(() => store.updateProp(prop.id, {
+      ...(entry.propCategory ? { category: entry.propCategory } : {}),
+      packAssetId: entry.packAssetId ?? null,
+      modelVariant: entry.modelVariant ?? null,
+      modelAssetId: null,
+      textureAssetId: null,
+      ...(entry.sizeMm ? { sizeMm: entry.sizeMm } : {}),
+      ...(entry.layer ? { layer: entry.layer } : {}),
+      ...(entry.volumeKind ? { volumeKind: entry.volumeKind } : {}),
+      packId: entry.packId ?? null,
+    })) === true
+  }
+
+  function selectSurfaceFromLibrary(entry: UnifiedAssetEntry) {
+    const ref: SurfaceAssetRefV2 | undefined = entry.surfaceAssetRef
+      ?? (entry.personalItemId ? { source: 'embedded', assetId: `personal-${entry.personalItemId}-texture`, tileSizeMm: entry.tileSizeMm ?? 2400 } : undefined)
+    if (!selectedLocked && selectedRoom && ref) {
+      if (applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updateRoom(selectedRoom.id, { surfaceAssetRef }, assets))) {
+        notifyToast(`已将材质「${entry.name}」应用到房间「${selectedRoom.name}」`, { tone: 'info' })
+      }
+      return
+    }
+    if (!selectedLocked && selectedWall && !selectedOpening && ref) {
+      if (applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updateWall(selectedWall.id, { surfaceAssetRef }, assets))) {
+        notifyToast(`已将材质「${entry.name}」应用到所选墙体`, { tone: 'info' })
+      }
+      return
+    }
+    if (!selectedLocked && selectedArea && selectedArea.kind === 'ground' && ref) {
+      if (applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updateTerrainArea(selectedArea.id, { surfaceAssetRef }, assets))) {
+        notifyToast(`已将材质「${entry.name}」应用到所选地面`, { tone: 'info' })
+      }
+      return
+    }
+    if (!selectedLocked && selectedPath && ref) {
+      if (applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updatePath(selectedPath.id, { surfaceAssetRef }, assets))) {
+        notifyToast(`已将材质「${entry.name}」应用到所选${pathNames[selectedPath.kind]}`, { tone: 'info' })
+      }
+      return
+    }
+    if (!selectedLocked && entry.fallbackMaterial) {
+      if (selectedRoom) {
+        if (apply(() => store.updateRoom(selectedRoom.id, { floorMaterial: entry.fallbackMaterial, surfaceAssetRef: null }))) {
+          notifyToast(`已将「${entry.name}」应用到房间「${selectedRoom.name}」`, { tone: 'info' })
+        }
+        return
+      }
+      if (selectedArea && selectedArea.kind === 'ground') {
+        if (apply(() => store.updateTerrainArea(selectedArea.id, { material: entry.fallbackMaterial, surfaceAssetRef: null }))) {
+          notifyToast(`已将「${entry.name}」应用到所选地面`, { tone: 'info' })
+        }
+        return
+      }
+      if (selectedPath) {
+        if (apply(() => store.updatePath(selectedPath.id, { material: entry.fallbackMaterial, surfaceAssetRef: null }))) {
+          notifyToast(`已将「${entry.name}」应用到所选${pathNames[selectedPath.kind]}`, { tone: 'info' })
+        }
+        return
+      }
+    }
+    notifyToast(`已选中材质「${entry.name}」，可在选中房间/墙体/地形/道路的属性中应用`, { tone: 'info' })
+  }
+
+  function openUnifiedImport(defaultRole?: AssetUsageRole, target?: ImportApplyTarget) {
+    setUnifiedImport({ open: true, defaultRoles: defaultRole ? [defaultRole] : undefined, target })
+  }
+
+  async function handleConfirmUnifiedImport(payload: AssetImportPayload) {
+    const ext = payload.file.name.split('.').at(-1)?.toLowerCase() ?? ''
+    const isImage = IMAGE_EXTENSIONS.has(ext)
+    const isModel = MODEL_EXTENSIONS.has(ext)
+    if (!isImage && !isModel) {
+      throw new Error('不支持的文件格式，请选择 .glb / .gltf / .obj / .zip / .png / .webp / .jpg。')
+    }
+    let sizeMm: PropV2['sizeMm']
+    let modelAsset: PersonalAssetBinaryV2 | undefined
+    let textureAsset: PersonalAssetBinaryV2 | undefined
+    let previewAsset: PersonalAssetBinaryV2 | undefined
+
+    if (isModel) {
+      const needsConvert = ext === 'gltf' || ext === 'obj' || ext === 'zip'
+      const maxBytes = needsConvert ? 32 * 1024 * 1024 : ARCHIVE_LIMITS.imageBytes
+      if (!payload.file.size || payload.file.size > maxBytes) {
+        throw new Error(`请选择 ${maxBytes / 1024 / 1024} MiB 以内的非空模型文件。`)
+      }
+      const { convertStaticModel, measureStaticModel } = await import('./import-model.js')
+      const buffer = needsConvert ? await convertStaticModel(payload.file) : await payload.file.arrayBuffer()
+      const measured = await measureStaticModel(buffer)
+      sizeMm = aspectPreservedModelSizeMm(payload.sizeMm, measured)
+      const glbBytes = new Uint8Array(buffer)
+      const mimeType = 'model/gltf-binary' as const
+      const dataUrl = await readDataUrl(new Blob([glbBytes], { type: mimeType }))
+      modelAsset = { mimeType, dataUrl }
+      const baked = await bakePersonalModelThumbnails(glbBytes)
+      textureAsset = baked.topDown
+      previewAsset = baked.cardPreview
+    } else {
+      if (!payload.file.size || payload.file.size > ARCHIVE_LIMITS.imageBytes) {
+        throw new Error(`请选择 ${ARCHIVE_LIMITS.imageBytes / 1024 / 1024} MiB 以内的非空图片文件。`)
+      }
+      const buffer = await payload.file.arrayBuffer()
+      const rawBytes = new Uint8Array(buffer)
+      const { mimeType, width: pixelWidth, height: pixelHeight } = inspectStaticImageBytes(rawBytes, false)
+      const blob = new Blob([rawBytes], { type: mimeType })
+      if (typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(blob)
+        try {
+          if (bitmap.width !== pixelWidth || bitmap.height !== pixelHeight) throw new Error('图片解码后的尺寸与文件不一致。')
+        } finally {
+          bitmap.close()
+        }
+      }
+      const dataUrl = await readDataUrl(blob)
+      textureAsset = { mimeType, dataUrl, pixelWidth, pixelHeight }
+      sizeMm = aspectPreservedImageSizeMm(payload.sizeMm, pixelWidth, pixelHeight)
+    }
+
+    const tokenFootprint: TokenFootprintV2 | undefined = payload.tokenFootprint
+      ? payload.tokenFootprint.mode === 'physical'
+        ? { mode: 'physical', widthMm: sizeMm.width, depthMm: sizeMm.depth }
+        : payload.tokenFootprint
+      : undefined
+
+    const saved = await library.saveAsset({
+      name: payload.name,
+      roles: payload.roles,
+      tags: payload.tags,
+      sizeMm,
+      ...(payload.tileSizeMm !== undefined ? { tileSizeMm: payload.tileSizeMm } : {}),
+      ...(tokenFootprint ? { tokenFootprint } : {}),
+      category: 'generic',
+      layer: 'object',
+      volumeKind: isImage ? 'flat' : 'box',
+      ...(modelAsset ? { modelAsset } : {}),
+      ...(textureAsset ? { textureAsset } : {}),
+      ...(previewAsset ? { previewAsset } : {}),
+    })
+    await refreshLibrary()
+    const target = unifiedImport.target
+    setUnifiedImport({ open: false })
+
+    if (target) {
+      const embedded = buildEmbeddedFromPersonal(saved)
+      switch (target.kind) {
+        case 'opening':
+          apply(() => store.updateOpening(target.wallId, target.openingId, { assetRef: embedded.openingAssetRef, packId: null }, embedded.assets))
+          break
+        case 'opening-preset': {
+          const nextPreset: OpeningToolPreset = {
+            ...(target.openingKind === 'door' ? doorPreset : windowPreset),
+            assetEntryId: `personal:${saved.id}`,
+            assetRef: embedded.openingAssetRef,
+          }
+          if (target.openingKind === 'door') setDoorPreset(nextPreset)
+          else setWindowPreset(nextPreset)
+          break
+        }
+        case 'wall-surface':
+          if (embedded.surfaceAssetRef) apply(() => store.updateWall(target.wallId, { surfaceAssetRef: embedded.surfaceAssetRef }, embedded.assets))
+          break
+        case 'room-floor-surface':
+          if (embedded.surfaceAssetRef) apply(() => store.updateRoom(target.roomId, { surfaceAssetRef: embedded.surfaceAssetRef }, embedded.assets))
+          break
+        case 'room-roof-surface':
+          if (embedded.surfaceAssetRef) {
+            const targetRoom = store.getSnapshot().rooms.find(r => r.id === target.roomId)
+            if (targetRoom?.frontage) {
+              apply(() => commitAssetEdit(draft => {
+                if (!draft.upsertAssets(embedded.assets)) return null
+                return draft.updateRoomFrontage(target.roomId, { roof: { ...targetRoom.frontage!.roof, surfaceAssetRef: embedded.surfaceAssetRef } })
+              }))
+            } else if (target.buildingId) {
+              apply(() => store.updateBuildingRoof(target.buildingId!, { surfaceAssetRef: embedded.surfaceAssetRef }, embedded.assets))
+            }
+          }
+          break
+        case 'terrain-surface':
+          if (embedded.surfaceAssetRef) apply(() => store.updateTerrainArea(target.areaId, { surfaceAssetRef: embedded.surfaceAssetRef }, embedded.assets))
+          break
+        case 'path-surface':
+          if (embedded.surfaceAssetRef) apply(() => store.updatePath(target.pathId, { surfaceAssetRef: embedded.surfaceAssetRef }, embedded.assets))
+          break
+        case 'prop':
+          apply(() => store.updateProp(target.propId, {
+            category: saved.category,
+            modelAssetId: embedded.modelAsset?.id ?? null,
+            textureAssetId: embedded.textureAsset?.id ?? null,
+            packAssetId: null,
+            modelVariant: null,
+            sizeMm: saved.sizeMm,
+            layer: saved.layer,
+            volumeKind: saved.volumeKind,
+          }, embedded.assets))
+          break
+      }
+      notifyToast(`已导入并应用「${saved.name}」`, { tone: 'info' })
+      return
+    }
+
+    if (payload.placeImmediately && !payload.roles.includes('surface')) {
+      if ((payload.roles.includes('door') || payload.roles.includes('window')) && !payload.roles.includes('prop') && !payload.roles.includes('token') && !payload.roles.includes('architecture')) {
+        const embedded = buildEmbeddedFromPersonal(saved)
+        const kind: 'door' | 'window' = payload.roles.includes('door') ? 'door' : 'window'
+        const base = kind === 'door' ? doorPreset : windowPreset
+        const nextPreset: OpeningToolPreset = { ...base, kind, assetEntryId: `personal:${saved.id}`, assetRef: embedded.openingAssetRef }
+        if (kind === 'door') setDoorPreset(nextPreset)
+        else setWindowPreset(nextPreset)
+        chooseTool(kind)
+      } else {
+        armPersonalLibraryItem(saved)
+      }
+    }
+    notifyToast(`已导入「${saved.name}」到个人素材库`, { tone: 'info' })
   }
 
   function createDraft(draft: EditorDraft2D) {
@@ -1433,9 +2102,32 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         break
       case 'door': case 'window': {
         const wall = floorView.walls.find(candidate => candidate.id === draft.wallId)
-        if (!wall || isLayerLocked(doc, wall.layerId)) return
-        const id = apply(() => store.addOpening(draft.wallId, { kind: draft.tool, centerOffsetMm: draft.centerOffsetMm, widthMm: draft.widthMm,
-          secret: wallBordersSecret(wall, floorView.rooms) }))
+        if (!wall || isLayerLocked(doc, wall.layerId)) {
+          notifyToast('目标墙体所属图层已锁定，无法安装门窗。', { tone: 'warning' })
+          return
+        }
+        const usePreset = tool === draft.tool
+        const preset = draft.tool === 'door' ? doorPreset : windowPreset
+        const personalOpeningItem = usePreset ? findPersonalForOpeningRef(preset.assetRef) : undefined
+        const embeddedOpening = personalOpeningItem ? buildEmbeddedFromPersonal(personalOpeningItem) : undefined
+        const openingAssetRef = usePreset ? (embeddedOpening?.openingAssetRef ?? preset.assetRef ?? undefined) : undefined
+        const openingPackId = openingAssetRef?.source === 'pack' ? openingAssetRef.packId : undefined
+        const id = apply(() => store.addOpening(draft.wallId, {
+          kind: draft.tool,
+          centerOffsetMm: draft.centerOffsetMm,
+          widthMm: usePreset ? preset.widthMm : draft.widthMm,
+          ...(usePreset ? {
+            heightMm: preset.heightMm,
+            sillMm: preset.sillMm,
+            style: preset.style,
+            hingeSide: preset.hingeSide,
+            swingDirection: preset.swingDirection,
+            locked: preset.locked,
+          } : {}),
+          ...(openingAssetRef ? { assetRef: openingAssetRef } : {}),
+          ...(openingPackId ? { packId: openingPackId } : {}),
+          secret: (usePreset && preset.secret) || wallBordersSecret(wall, floorView.rooms),
+        }, embeddedOpening?.assets))
         if (id) selectHit({ kind: 'opening', id, wallId: draft.wallId })
         break
       }
@@ -1476,13 +2168,24 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       }
       case 'prop':
         if (tokenStamp) placeToken(draft.positionMm, draft.rotationDeg)
+        else if (armedAsset) placeArmedAsset(armedAsset, draft.positionMm, draft.rotationDeg)
         else if (furniture) placeFurniture(furniture, draft.positionMm, draft.rotationDeg)
         else placeProp(draft.positionMm, { ...buildCatalogProp(stamp), rotationDeg: draft.rotationDeg })
         break
       case 'light': {
         const room = roomAt(authorizedView, draft.positionMm)
-        selectNew('light', apply(() => store.addLight({ floorId, layerId: resolveAssemblyLayerId(doc, room, activeLayerId), visibility, roomId: room?.id, color: '#ffd08e',
-          positionMm: draft.positionMm, elevationMm: (room?.elevationMm ?? elevationMm) + 1800, radiusMm: draft.radiusMm, intensity: 2 })))
+        selectNew('light', apply(() => store.addLight({
+          floorId,
+          layerId: resolveAssemblyLayerId(doc, room, activeLayerId),
+          visibility: lightPreset.visibility,
+          roomId: room?.id,
+          color: lightPreset.color,
+          positionMm: draft.positionMm,
+          elevationMm: (room?.elevationMm ?? elevationMm) + lightPreset.elevationMm,
+          radiusMm: lightPreset.radiusMm,
+          intensity: lightPreset.intensity,
+          ...(lightPreset.flicker > 0 ? { flicker: lightPreset.flicker } : {}),
+        })))
         break
       }
       case 'mask': {
@@ -1518,12 +2221,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     return () => { libraryRevision.current++ }
   }, [])
 
-  async function savePersonalProp(prop: PropV2) {
+  async function savePersonalProp(prop: PropV2, previewAsset?: PersonalAssetBinaryV2) {
     const assets = store.getSnapshot().assets
     const modelAsset = libraryBinary(assets[prop.modelAssetId ?? ''])
     const textureAsset = libraryBinary(assets[prop.textureAssetId ?? ''])
     const { name, category, layer, sizeMm, volumeKind } = prop
-    await library.saveAsset({ name, category, layer, sizeMm, volumeKind, modelAsset, textureAsset, tags: [],
+    await library.saveAsset({ name, category, layer, sizeMm, volumeKind, modelAsset, textureAsset,
+      ...(previewAsset ? { previewAsset } : {}),
+      roles: prop.token ? ['token'] : ['prop'], tags: [],
       ...(prop.token && { tokenFootprint: prop.token.footprint }) })
     await refreshLibrary()
   }
@@ -1613,7 +2318,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setImporting(true)
     setEditError(null)
     try {
-      const { asset, sizeMm: originalSize, volumeKind } = await readPropFile(file, kind)
+      const { asset, sizeMm: originalSize, volumeKind, rawBytes } = await readPropFile(file, kind)
       const factor = longestSideMm / Math.max(originalSize.width, originalSize.depth, kind === 'model' ? originalSize.height : 0)
       const sizeMm = {
         width: Math.max(1, Math.round(originalSize.width * factor)),
@@ -1633,9 +2338,19 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       }
       let bakeError: string | undefined
       let texture: EmbeddedAssetV2 | undefined
+      let cardPreview: PersonalAssetBinaryV2 | undefined
       if (kind === 'model') {
         prop.modelAssetId = asset.id
-        if (show3D || asToken) {
+        if (rawBytes) {
+          try {
+            const baked = await bakePersonalModelThumbnails(rawBytes)
+            if (baked.topDown) texture = { id: crypto.randomUUID(), ...baked.topDown }
+            cardPreview = baked.cardPreview
+          } catch (error) {
+            bakeError = detail(error)
+          }
+        }
+        if (!texture && (show3D || asToken)) {
           try { texture = await bakeImportedModel(prop, { ...currentView, assets: { ...currentView.assets, [asset.id]: asset } }) }
           catch (error) { bakeError = detail(error) }
         }
@@ -1648,8 +2363,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       }) : apply(() => store.addProp(prop, asset))
       if (!id) return
       selectNew('prop', id)
-      if (saveToLibrary) await libraryAction(() => savePersonalProp(prop))
-      if (bakeError) setEditError(`模型已导入，俯视图未生成 · ${bakeError}`)
+      if (saveToLibrary) await libraryAction(() => savePersonalProp(prop, cardPreview))
+      if (bakeError && !texture) notifyToast(`模型已导入，俯视图未生成 · ${bakeError}`, { tone: 'warning' })
       chooseTool('select')
     } catch (error) {
       if (currentScope.current) setEditError(`无法导入物件 · ${detail(error)}`)
@@ -1747,7 +2462,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   function pickInScene(event: Pick<PointerEvent, 'clientX' | 'clientY'>, current: ThreeRuntime) {
     return current.engine.pickPlacement(event.clientX, event.clientY, {
       sculpt: tool === 'terrain-sculpt',
-      mode: tool === 'prop' && !furniture ? placementMode : 'ground', sizeMm: pose?.sizeMm ?? stamp.defaultSizeMm, rotationDeg: stampAngle,
+      mode: tool === 'prop' && !furniture ? placementMode : 'ground',
+      sizeMm: armedAsset?.sizeMm ?? pose?.sizeMm ?? stamp.defaultSizeMm,
+      rotationDeg: stampAngle,
     })
   }
 
@@ -1762,7 +2479,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (!target || !event || !drawing3D || modal) return current.engine.setPlacementPreview(null)
     if (tool === 'prop') {
       current.engine.setPlacementPreview({
-        kind: 'prop', placement: target, sizeMm: pose?.sizeMm ?? stamp.defaultSizeMm, parts: furniture?.parts,
+        kind: 'prop', placement: target, sizeMm: armedAsset?.sizeMm ?? pose?.sizeMm ?? stamp.defaultSizeMm, parts: furniture?.parts,
         footprintMm: tokenStamp ? getTokenFootprintMm(tokenStamp, grid) : undefined,
       })
     } else if (tool === 'room' || tool === 'terrain' || tool === 'water') {
@@ -1810,26 +2527,50 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       window.removeEventListener('blur', clear)
       runtime.engine.setPlacementPreview(null)
     }
-  }, [runtime, drawing3D, modal, view, tool, corner, stampAngle, stamp, tokenStamp, furniture, placementMode, step, snapMode, camera])
+  }, [runtime, drawing3D, modal, view, tool, corner, stampAngle, stamp, armedAsset, tokenStamp, furniture, placementMode, step, snapMode, camera])
 
   function placeInScene(event: ReactPointerEvent<HTMLDivElement>, current: ThreeRuntime) {
     const target = pickInScene(event, current)
     if (!target) {
-      setEditError('这里没有可用的放置面。可转动视角，或切换到剖切查看室内。')
+      let reason = '这里没有可用的放置面。可转动视角，或切换到剖切查看室内。'
+      const root = current.engine.getViewportRoot()
+      const host = threeHost.current
+      if (root && current.camera && host) {
+        const rect = host.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) {
+          const pointer = new current.three.Vector2(
+            (event.clientX - rect.left) / rect.width * 2 - 1,
+            1 - (event.clientY - rect.top) / rect.height * 2,
+          )
+          const raycaster = new current.three.Raycaster()
+          raycaster.setFromCamera(pointer, current.camera)
+          const resolution = current.resolveSurfacePlacementWithReason(raycaster, root, view, undefined, {
+            sculpt: tool === 'terrain-sculpt',
+            mode: tool === 'prop' && !furniture ? placementMode : 'ground',
+            sizeMm: armedAsset?.sizeMm ?? pose?.sizeMm ?? stamp.defaultSizeMm,
+            rotationDeg: stampAngle,
+          })
+          if (resolution.reason) reason = resolution.reason
+        }
+      }
+      notifyToast(reason, { tone: 'warning' })
       return
     }
     const { positionMm, elevationMm, roomId, rotationDeg = 0 } = target
     if (tool === 'prop') {
       const room = floorView.rooms.find(item => item.id === roomId) ?? roomAt(authorizedView, positionMm)
       if (tokenStamp) placeToken(positionMm, rotationDeg, elevationMm)
+      else if (armedAsset) placeArmedAsset(armedAsset, positionMm, rotationDeg, elevationMm)
       else if (furniture) placeFurniture(furniture, positionMm, rotationDeg, elevationMm)
       else selectNew('prop', apply(() => store.addProp({ ...buildCatalogProp(stamp), positionMm, rotationDeg, roomId: room?.id,
         floorId: activeFloor.id, layerId: resolveAssemblyLayerId(doc, room, activeLayerId), elevationMm, visibility: room?.visibility ?? 'public' })))
     } else if (tool === 'terrain-sculpt') {
-      apply(() => {
-        const stroke = beginTerrainStroke(sculptFloor, positionMm, sculpt)
-        if (stroke.draft !== stroke.base) return store.setFloorHeightfield(activeFloor.id, stroke.draft)
-      })
+      const stroke = beginTerrainStroke(sculptFloor, positionMm, sculpt)
+      if (stroke.draft === stroke.base) {
+        notifyToast('本次笔刷未引起地形高度变化（斜坡/悬崖需按住拖出方向）。', { tone: 'info' })
+      } else {
+        apply(() => store.setFloorHeightfield(activeFloor.id, stroke.draft))
+      }
     } else if (tool === 'room' || tool === 'terrain' || tool === 'water') {
       const point = sceneCorner(positionMm, event.altKey)
       if (!corner) {
@@ -1837,7 +2578,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         setEditError(null)
         return
       }
-      if (point.x === corner.x || point.y === corner.y) return setEditError('请点击矩形的另一对角。')
+      if (point.x === corner.x || point.y === corner.y) {
+        notifyToast('请点击矩形的另一对角。', { tone: 'warning' })
+        return
+      }
       createDraft({ tool, polygonMm: [corner, { x: point.x, y: corner.y }, point, { x: corner.x, y: point.y }] })
       setCorner(null)
     }
@@ -1887,7 +2631,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       },
       onSelectionChange: setSelectedItems,
       onPointDraftChange: setPointDraft,
-      onDrawingError: setEditError,
+      onDrawingError: message => notifyToast(message, { tone: 'warning' }),
       onCreate: createDraft, onMoveProp: moveProp,
       onCreateWallChain: ({ pointsMm, thicknessMm }) => editGeometry(() => {
         const ids = store.addWallChain({ floorId: activeFloor.id, pointsMm, thicknessMm, style: wallStyle, layerId: activeLayerId })
@@ -1920,20 +2664,26 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       }),
       onMovePrivacyMask: (id, deltaMm) => editGeometry(() => store.movePrivacyMask(id, deltaMm)),
       onTransformProp: (id, patch) => editGeometry(() => store.updateProp(id, patch)),
-      onScatterProps: placements => editGeometry(() => {
-        if (!placements.length) return
-        let lastSeed: number | undefined
-        const items = placements.map(({ variantIndex, positionMm, rotationDeg, scale }) => {
-          const room = roomAt(authorizedView, positionMm)
-          const choices = FILL_MODEL_SEEDS.filter(seed => seed !== lastSeed)
-          const hash = Math.imul(positionMm.x, 0x1f123bb5) ^ Math.imul(positionMm.y, 0x5f356495)
-          const modelSeed = choices[(hash >>> 0) % choices.length]
-          lastSeed = modelSeed
-          return { ...scatterStamps[variantIndex], floorId: activeFloor.id, layerId: resolveAssemblyLayerId(doc, room, activeLayerId), roomId: room?.id,
-            elevationMm: room?.elevationMm ?? activeFloor.elevationMm, positionMm, rotationDeg, scale, modelSeed }
+      onScatterProps: placements => {
+        if (!isGM || modal) return
+        if (!placements.length) {
+          notifyToast('当前笔刷范围内没有满足净距的空位可放置物件。', { tone: 'warning' })
+          return
+        }
+        apply(() => {
+          let lastSeed: number | undefined
+          const items = placements.map(({ variantIndex, positionMm, rotationDeg, scale }) => {
+            const room = roomAt(authorizedView, positionMm)
+            const choices = FILL_VARIANT_SEEDS.filter(seed => seed !== lastSeed)
+            const hash = Math.imul(positionMm.x, 0x1f123bb5) ^ Math.imul(positionMm.y, 0x5f356495)
+            const modelSeed = choices[(hash >>> 0) % choices.length]
+            lastSeed = modelSeed
+            return { ...scatterStamps[variantIndex], floorId: activeFloor.id, layerId: resolveAssemblyLayerId(doc, room, activeLayerId), roomId: room?.id,
+              elevationMm: room?.elevationMm ?? activeFloor.elevationMm, positionMm, rotationDeg, scale, modelSeed }
+          })
+          return store.addPropsBatch(items).length > 0
         })
-        return store.addPropsBatch(items).length > 0
-      }),
+      },
       onCommitHeightfield(heightfield) {
         if (isGM && !modal) apply(() => store.setFloorHeightfield(activeFloor.id, heightfield))
       },
@@ -1949,14 +2699,17 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       onCommitEnvironmentStroke(floorId, stroke) {
         if (!editingLocal || floorId !== activeFloor.id) return
         const paint = activeFloor.environmentPaint ?? []
-        if (paint.length >= MAX_NATURAL_STROKES) return setEditError('当前楼层的环境笔画已满。')
+        if (paint.length >= MAX_NATURAL_STROKES) {
+          notifyToast('当前楼层的环境笔画已满。', { tone: 'warning' })
+          return
+        }
         return apply(() => store.setEnvironmentPaint(floorId, [...paint, stroke])) === true
       },
       onCommitNaturalStroke(floorId, stroke) {
         if (!editingNature || floorId !== activeFloor.id) return
         editNaturalSurface(nature => {
           if (nature.strokes.length < MAX_NATURAL_STROKES) return { ...nature, strokes: [...nature.strokes, stroke] }
-          setEditError('地表笔画已满。可撤销或清空局部笔画后继续绘制。')
+          notifyToast('地表笔画已满。可撤销或清空局部笔画后继续绘制。', { tone: 'warning' })
           return nature
         })
       },
@@ -2030,14 +2783,24 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   useLayoutEffect(() => {
     // The editor applies layer visibility itself. Keep all authorized walls available for shared-wall alignment.
-    // Only lend the GM canvas the current pose image until the first stamp commits its assets.
-    const preview = audience === 'gm' && tool === 'prop' && pose && !Object.hasOwn(floorView.assets, pose.textureAssetId)
-      ? tokenStamp?.assets.find(asset => asset.id === pose.textureAssetId) : undefined
+    // Only lend the GM canvas the current pose/personal image until the first stamp commits its assets.
+    let preview: EmbeddedAssetV2 | undefined
+    if (audience === 'gm' && tool === 'prop') {
+      if (pose && !Object.hasOwn(floorView.assets, pose.textureAssetId)) {
+        preview = tokenStamp?.assets.find(asset => asset.id === pose.textureAssetId)
+      } else if (armedAsset?.source === 'personal' && armedAsset.personalItemId) {
+        const personal = libraryItems.find(item => item.id === armedAsset.personalItemId)
+        const previewId = `personal-preview-${armedAsset.personalItemId}`
+        if (personal?.textureAsset && !Object.hasOwn(floorView.assets, previewId)) {
+          preview = { id: previewId, ...personal.textureAsset }
+        }
+      }
+    }
     const editorView = preview ? { ...floorView, assets: { ...floorView.assets, [preview.id]: preview } } : floorView
     const scoped = audience === 'gm' && tool === 'terrain-sculpt' && sculptFloor !== activeFloor
       ? { ...editorView, floor: { ...editorView.floor, boundsMm: sculptFloor.boundsMm } } : editorView
     editor.current?.setView(scoped, audience === 'gm' ? doc.privacyMasks : undefined)
-  }, [show2D, floorView, audience, doc.privacyMasks, extensionHost, tool, pose, tokenStamp, sculptFloor, activeFloor, lockedGroups])
+  }, [show2D, floorView, audience, doc.privacyMasks, extensionHost, tool, pose, tokenStamp, armedAsset, libraryItems, sculptFloor, activeFloor, lockedGroups])
 
   useLayoutEffect(() => {
     if (!show2D || !editor.current) return
@@ -2078,12 +2841,29 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   useLayoutEffect(() => {
     stopDrag()
-    const prop = pose && tokenStamp ? { category: 'generic' as const, name: tokenStamp.name, sizeMm: pose.sizeMm,
-      textureAssetId: pose.textureAssetId, token: { footprint: tokenStamp.footprint } } : buildCatalogProp(stamp)
+    let prop: NonNullable<Parameters<SceneweaveCanvas2DEditor['setTool']>[1]>['prop']
+    if (pose && tokenStamp) {
+      prop = { category: 'generic' as const, name: tokenStamp.name, sizeMm: pose.sizeMm,
+        textureAssetId: pose.textureAssetId, token: { footprint: tokenStamp.footprint } }
+    } else if (armedAsset) {
+      const personal = armedAsset.source === 'personal' && armedAsset.personalItemId
+        ? libraryItems.find(item => item.id === armedAsset.personalItemId)
+        : undefined
+      prop = {
+        category: armedAsset.propCategory ?? personal?.category ?? 'generic',
+        name: armedAsset.name,
+        sizeMm: armedAsset.sizeMm ?? personal?.sizeMm ?? stamp.defaultSizeMm,
+        ...(personal?.textureAsset ? { textureAssetId: `personal-preview-${personal.id}` } : {}),
+        ...(personal?.volumeKind ? { volumeKind: personal.volumeKind } : armedAsset.volumeKind ? { volumeKind: armedAsset.volumeKind } : {}),
+        ...(personal?.tokenFootprint ? { token: { footprint: personal.tokenFootprint } } : {}),
+      }
+    } else {
+      prop = buildCatalogProp(stamp)
+    }
     editor.current?.setTool(canvasTool, { externalStampRotation: true, pathWidthMm, brushWidthMm, riverStroke: isGM && riverStroke, prop: { ...prop, rotationDeg: stampAngle }, propGroup: furniture?.parts, shapeMode, wallMode, snapMm,
       snapMode, followGrid: step === 'cell', snapToEndpoints, snapToEdges, scatter, naturalBrush: editingNature ? naturalBrush : undefined,
       environmentBrush: editingLocal ? localBrush : undefined })
-  }, [show2D, isGM, canvasTool, stamp, stampAngle, furniture, tokenStamp, pose, pathWidthMm, brushWidthMm, riverStroke, shapeMode, wallMode, step, snapMm, snapMode, snapToEndpoints, snapToEdges, scatter, editingNature, naturalBrush, editingLocal, localBrush, extensionHost, catalogPackId, doc.packId])
+  }, [show2D, isGM, canvasTool, stamp, armedAsset, libraryItems, stampAngle, furniture, tokenStamp, pose, pathWidthMm, brushWidthMm, riverStroke, shapeMode, wallMode, step, snapMm, snapMode, snapToEndpoints, snapToEdges, scatter, editingNature, naturalBrush, editingLocal, localBrush, extensionHost, catalogPackId, doc.packId])
 
   useLayoutEffect(() => {
     if (isGM && show2D && editor.current) {
@@ -2150,8 +2930,18 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   const startViewport = useEffectEvent((host: HTMLDivElement, signal: AbortSignal) => startThree(host, {
     interactive: true, quality: threeQuality, surfaceTextureMode: surfaceMode,
-    onError: error => setThreeError(detail(error)), onSelect: entity => {
-      if (applied.current && !syncingSelection.current) onThreeSelection.current(entity ? { id: entity.id, kind: entity.kind } : null)
+    onError: error => setThreeError(detail(error)),
+    onPick: (picked: PickResult3D | null) => {
+      if (!applied.current || syncingSelection.current) return
+      if (!picked) {
+        onThreeSelection.current(null)
+        return
+      }
+      if (picked.kind === 'opening') {
+        if (picked.wallId) onThreeSelection.current({ kind: 'opening', id: picked.id, wallId: picked.wallId })
+        return
+      }
+      onThreeSelection.current({ kind: picked.kind, id: picked.id })
     },
   }, threePackId, signal))
   // A passing cursor should not download Three or allocate a WebGL context.
@@ -2368,7 +3158,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   useTerrainGestures({
     host: threeHost, editor, floor: sculptFloor, brush: sculpt, analysis, drag: dragTerrain,
     engine: drawing3D && tool === 'terrain-sculpt' && !modal && !threeError && activeThreePack ? runtime?.engine : undefined,
-    onRead: readTerrain, onError: setEditError, onCommit: heightfield => apply(() => store.setFloorHeightfield(activeFloor.id, heightfield)),
+    onRead: readTerrain, onError: message => notifyToast(message, { tone: 'warning' }), onCommit: heightfield => apply(() => store.setFloorHeightfield(activeFloor.id, heightfield)),
   })
 
   useLayoutEffect(() => {
@@ -2451,7 +3241,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }, [previewSelectedProp, runtime, activeThreePack, threeQuality, selectedProp, view, thumbnail?.key, thumbKey])
 
   function duplicate(refs: BatchEntityRef[], offsetMm?: PointMm) {
-    if (!refs.length || refs.some(isGroupLocked)) return
+    if (!refs.length) return
+    if (refs.some(isGroupLocked) || refs.some(ref => isLayerLocked(doc, movableEntity(ref)?.layerId))) {
+      notifyToast('所选对象所在图层或类别已锁定，请先解锁后再操作。', { tone: 'warning' })
+      return
+    }
     const items = apply(() => store.batchDuplicateEntities(activeFloor.id, refs, offsetMm))
     if (items?.length) {
       setSelectedItems(items)
@@ -2465,15 +3259,21 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function rotateSelection(reverse = false) {
-    if (selectedLocked) return
+    if (selectedLocked) {
+      notifyToast('所选对象所在图层或类别已锁定，请先解锁后再操作。', { tone: 'warning' })
+      return
+    }
     const props = movable.filter(item => item.kind === 'prop')
     if (props.length) apply(() => store.batchRotateProps(props.map(prop => prop.id), reverse ? -90 : 90))
   }
 
   function deleteSelection() {
-    if (selectedLocked) return
+    if (selectedLocked) {
+      notifyToast('所选对象所在图层或类别已锁定，请先解锁后再操作。', { tone: 'warning' })
+      return
+    }
     if ((hit?.kind === 'room' && linkedRooms.has(hit.id)) || (hit?.kind === 'opening' && doorLinks.has(hit.id))) {
-      setEditError('请先在「地图与入口」移除关联，再删除房屋或入口。')
+      notifyToast('请先在「地图与入口」移除关联，再删除房屋或入口。', { tone: 'warning' })
       return
     }
     const deleted = apply(() => {
@@ -2610,10 +3410,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       if (!event.repeat) setModal(modal ? null : 'shortcuts')
       return
     }
-    if (modal || (key !== 'escape' && (contextMenu || moreMenuOpen || snapMenuOpen))) return
+    if (modal || unifiedImport.open || editingPersonalAsset || (key !== 'escape' && (contextMenu || moreMenuOpen || snapMenuOpen || floorMenuOpen))) return
     if (key === 'escape') {
-      if (contextMenu || moreMenuOpen || snapMenuOpen) {
+      if (contextMenu || moreMenuOpen || snapMenuOpen || floorMenuOpen) {
         setContextMenu(null)
+        setFloorMenuOpen(false)
         return
       }
       if (pointDraft) editor.current?.cancelDraft()
@@ -2664,7 +3465,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       } else undoEdit()
     } else if (modifier && key === 'd') {
       event.preventDefault()
-      if (!event.repeat) duplicate(movable)
+      if (!event.repeat) {
+        if (movable.length) duplicate(movable)
+        else if (visibleSelection.length) notifyToast('当前所选对象类型不支持快捷复制。', { tone: 'info' })
+      }
     } else if (modifier && key === 'c' && movable.length) {
       event.preventDefault()
       setClipboard(movable)
@@ -2898,117 +3702,6 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </PanelSection>
   }
 
-  function renderSelectedRoomSection() {
-    if (!selectedRoom) return null
-    const doors = view.walls.filter(w => w.roomIds.length === 1 && w.roomIds[0] === selectedRoom.id)
-      .flatMap(w => w.openings.filter(o => o.kind === 'door'))
-    const streetDoor = doors.find(o => doorLinks.has(o.id)) ?? doors.find(o => !o.secret)
-    const linked = streetDoor && doorLinks.get(streetDoor.id)
-    const facade = selectedRoom.purpose === 'district-exterior'
-    const local = (tavern: boolean) => {
-      if (apply(() => store.openDistrictInterior(selectedRoom.id, tavern))) setRoofMode('cutaway')
-    }
-    return <PanelSection title="所选房间" locked={selectedLocked} actions={
-      <button type="button" className="sw-button" onClick={() => void changeTemplates(() =>
-        templateStorage.saveTemplate(extractRoomTemplate(doc, selectedRoom.id)))}>将此房间存为模板</button>}>
-      <NameInput label="房间名称" value={selectedRoom.name} onRename={name => apply(() => store.updateRoom(selectedRoom.id, { name }))} />
-      <SelectField label="本户主题" choices={choicesForPack(selectedRoom.packId)} value={selectedRoom.packId ?? ''}
-        onChange={packId => apply(() => store.updateRoom(selectedRoom.id, { packId: packId || null }))} />
-      {streetDoor && (facade || linked || selectedRoom.purpose === 'tavern' || selectedRoom.purpose === 'home') &&
-        <fieldset className="sw-district-interior">
-          <legend>{linked ? '关联地图' : facade ? '仅外观' : '原地室内'}</legend>
-          {linked ? <button type="button" className="sw-button sw-button-primary" disabled={!linked.target || atlas?.busy}
-            onClick={() => { if (canLeaveEditor()) atlas?.onFollowLink(linked.id) }}>
-            {linked.target ? '进入 ' + linked.name : '入口待关联'}</button>
-            : facade ? <>
-              <button type="button" className="sw-button sw-button-primary" onClick={() => local(true)}>改为可进入的酒馆</button>
-              <button type="button" className="sw-button" onClick={() => local(false)}>开放原地室内</button>
-              {atlas && <button type="button" className="sw-button" onClick={() => {
-                selectHit({ kind: 'opening', wallId: streetDoor.wallId, id: streetDoor.id })
-                setModal('links')
-              }}>关联独立室内</button>}
-            </> : <button type="button" className="sw-button" onClick={() =>
-              apply(() => store.toggleOpeningState(streetDoor.wallId, streetDoor.id))}>
-              {streetDoor.state === 'open' ? '关闭正门' : '打开正门'}</button>}
-        </fieldset>}
-      <SelectField label="本房间可见性" choices={roomVisibility} value={selectedRoom.visibility}
-        onChange={visibility => apply(() => store.updateRoom(selectedRoom.id, { visibility }))} />
-      <RoomConnections room={selectedRoom} walls={view.walls} rooms={view.rooms} isLocked={wall => groupLocked('walls') || isLayerLocked(doc, wall.layerId)}
-        onSelect={(wall, entry) => { chooseTool('select'); selectHit({ kind: 'opening', id: entry.id, wallId: wall.id }) }}
-        onDoor={wall => {
-          createDraft({ tool: 'door', wallId: wall.id, centerOffsetMm: Math.round(wallLengthMm(wall) / 2), widthMm: 900 })
-          chooseTool('select')
-        }} />
-      {!facade && !linked && <button type="button" className="sw-button" onClick={() => {
-        setTab('inspect')
-        setPropGroup('interior')
-        setPropSearch('')
-        setSelectedItems([])
-        setTokenStamp(null)
-        setFurniture(null)
-        setStamp(PROP_CATALOG[0])
-        chooseTool('prop')
-      }}>布置家具</button>}
-      {!facade && <SelectField label="地板材质" choices={floorMaterials} value={selectedRoom.floorMaterial}
-        onChange={floorMaterial => store.updateRoom(selectedRoom.id, { floorMaterial })} />}
-      {renderLayerField()}
-      <DeleteButton disabled={linkedRooms.has(selectedRoom.id)} onClick={() => apply(() => store.deleteRoom(selectedRoom.id))} />
-    </PanelSection>
-  }
-
-  function renderSelectedOpeningSection() {
-    if (!selectedWall || !selectedOpening) return null
-    const link = doorLinks.get(selectedOpening.id)
-    return <PanelSection title={selectedOpening.kind === 'door' ? '所选门' : '所选窗'} locked={selectedLocked}>
-      <OpeningMeasurements opening={selectedOpening} wall={selectedWall} grid={grid} onError={setEditError}
-        onUpdate={placement => apply(() => store.updateOpening(selectedWall.id, selectedOpening.id, placement))} />
-      {renderLayerField()}
-      {link?.target && <button className="sw-button sw-button-primary" type="button" disabled={atlas?.busy}
-        onClick={() => { if (canLeaveEditor()) atlas?.onFollowLink(link.id) }}>进入 {link.name}</button>}
-      {atlas && selectedOpening.kind === 'door' && <button className="sw-button" type="button" onClick={() => setModal('links')}>
-        {link ? '编辑地图关联' : '关联另一张地图'}</button>}
-      <label className="sw-check"><input type="checkbox" checked={selectedOpening.secret} onChange={event => {
-        const secret = event.currentTarget.checked
-        store.updateOpening(selectedWall.id, selectedOpening.id, { secret, revealed: false })
-      }} /> 秘密门窗</label>
-      {selectedOpening.secret && <label className="sw-check"><input type="checkbox" checked={selectedOpening.revealed}
-        onChange={event => store.updateOpening(selectedWall.id, selectedOpening.id, { revealed: event.currentTarget.checked })} /> 对玩家揭示</label>}
-      <div className="sw-actions">
-        <button type="button" className="sw-button" disabled={selectedOpening.locked} title={selectedOpening.locked ? '门窗已上锁' : undefined}
-          onClick={() => apply(() => store.toggleOpeningState(selectedWall.id, selectedOpening.id))}>
-          {selectedOpening.kind === 'door' ? (selectedOpening.state === 'closed' ? '开门' : '关门') : (selectedOpening.state === 'closed' ? '开窗' : '关窗')}
-        </button>
-        <DeleteButton disabled={!!link} onClick={() => apply(() => store.deleteOpening(selectedWall.id, selectedOpening.id))} />
-      </div>
-    </PanelSection>
-  }
-
-  function renderSelectedWallSection() {
-    if (!selectedWall || selectedOpening) return null
-    const unit = view.rooms.find(room => selectedWall.roomIds.includes(room.id))
-    const frontage = unit?.frontage
-    const town = view.packId === 'fantasy-medieval'
-    return <PanelSection title="所选墙体" locked={selectedLocked}>
-      {renderLayerField()}
-      {frontage && selectedWall.roomIds.length > 1 ? <p className="sw-muted">共墙两侧的外观可在「本户外观」中分别调整。</p>
-        : <SelectField label={frontage ? '首层墙面' : '墙体风格'} choices={frontage && town ? townWalls : wallStyles}
-          value={selectedWall.style} onChange={style => store.updateWall(selectedWall.id, { style })} />}
-      {selectedWall.roomIds.length >= 2 ? <p className="sw-muted">共墙结构，两侧共享（v1 保持中性）</p>
-        : <SelectField label="墙体主题" choices={choicesForPack(selectedWall.packId)} value={selectedWall.packId ?? ''}
-          onChange={packId => apply(() => store.updateWall(selectedWall.id, { packId: packId || null }))} />}
-      <p className="sw-muted">墙长 {Number((wallLengthMm(selectedWall) / 1000).toFixed(3))} 米 · 厚 {selectedWall.thicknessMm / 1000} 米 · 高 {selectedWall.heightMm / 1000} 米</p>
-      <div className="sw-actions">{(['door', 'window'] as const).map(kind => {
-        const widthMm = kind === 'door' ? 900 : 1000
-        const centerOffsetMm = Math.round(wallLengthMm(selectedWall) / 2)
-        const fit = clampOpeningOnWall(selectedWall, centerOffsetMm, widthMm)
-        return <button key={kind} className="sw-button" type="button" disabled={!fit || fit.widthMm !== widthMm}
-          onClick={() => createDraft({ tool: kind, wallId: selectedWall.id, centerOffsetMm, widthMm })}>
-          {kind === 'door' ? '在墙上加门' : '在墙上加窗'}</button>
-      })}</div>
-      <DeleteButton onClick={() => apply(() => store.deleteWall(selectedWall.id))} />
-    </PanelSection>
-  }
-
   function renderBuildingAppearanceSection() {
     if (!building) return null
     const unit = selectedRoom ?? view.rooms.find(room => selectedWall ? selectedWall.roomIds.includes(room.id)
@@ -3031,14 +3724,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         <FrontageFields frontage={frontage} town={town} changeUnit={changeUnit} />
       </> : <>
         <SelectField label="屋顶形态" choices={roofStyles} value={building.roof.style}
-          onChange={style => store.updateBuildingRoof(building.id, { style })} />
+          onChange={style => apply(() => store.updateBuildingRoof(building.id, { style }))} />
         <SelectField label="屋顶材质" choices={roofMaterials} value={building.roof.material}
-          onChange={material => store.updateBuildingRoof(building.id, { material })} />
+          onChange={material => apply(() => store.updateBuildingRoof(building.id, { material }))} />
         <label className="sw-check"><input type="checkbox" checked={building.roof.hasChimney ?? false}
-          onChange={event => store.updateBuildingRoof(building.id, { hasChimney: event.currentTarget.checked })} /> 烟囱</label>
+          onChange={event => apply(() => store.updateBuildingRoof(building.id, { hasChimney: event.currentTarget.checked }))} /> 烟囱</label>
         {building.facade && <SelectField label={view.rooms.some(room => room.buildingId === building.id && room.frontage)
           ? '扩建部分墙体' : '整栋墙体'} choices={wallStyles} value={building.wallStyle}
-          onChange={style => store.updateBuildingWallStyle(building.id, style)} />}
+          onChange={style => apply(() => store.updateBuildingWallStyle(building.id, style))} />}
         {unit && unit.buildingId === building.id && building.roomIds.length === 1 && town &&
           <button type="button" className="sw-button" onClick={() => changeUnit({ storeys: 1, wallStyle: building.wallStyle, roof: building.roof,
             roofTone: building.roof.material === 'terracotta' ? 'clay' : building.roof.material === 'wood-shingle' ? 'ochre' : 'slate' })}>
@@ -3091,7 +3784,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         ...image, originMm: { x, y }, spanWidthMm: width, spanDepthMm: height,
         cellSizeMm, minElevationMm: -1000, maxElevationMm: 4000,
       })
-      store.setFloorHeightfield(floor.id, heightfield)
+      if (!store.setFloorHeightfield(floor.id, heightfield)) {
+        notifyToast(store.getLastError() ?? '高度图未引起地形变化或无法应用，请检查当前楼层与图片。', { tone: 'warning' })
+      }
     } catch (error) {
       if (currentScope.current?.gm && currentScope.current.floor === floorId) {
         setEditError(`无法导入高度图 · ${detail(error)}`)
@@ -3101,51 +3796,6 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
   }
 
-  function renderSelectedPathSection() {
-    if (!selectedPath) return null
-    return <PanelSection key={selectedPath.id} title={`所选${pathNames[selectedPath.kind]}`} locked={selectedLocked}>
-      <SelectField label="路径主题" choices={choicesForPack(selectedPath.packId)} value={selectedPath.packId ?? ''}
-        onChange={packId => apply(() => store.updatePath(selectedPath.id, { packId: packId || null }))} />
-      {(selectedPath.kind === 'road' || selectedPath.kind === 'bridge') && <>
-        <SelectField label="所选路径材质" choices={selectedPath.kind === 'road' ? roadMaterials : pathMaterials} value={selectedPath.material}
-          onChange={material => apply(() => store.updatePath(selectedPath.id, { material }))} />
-        <label className="sw-field"><span>路径宽度（米）</span>
-          <input key={selectedPath.widthMm} type="number" min="0.001" step="0.001" defaultValue={selectedPath.widthMm / 1000}
-            onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} onBlur={event => {
-              const input = event.currentTarget
-              const widthMm = Math.round(input.valueAsNumber * 1000)
-              input.value = String(selectedPath.widthMm / 1000)
-              if (Number.isSafeInteger(widthMm) && widthMm > 0 && widthMm !== selectedPath.widthMm) {
-                apply(() => store.updatePath(selectedPath.id, { widthMm }))
-              }
-            }} />
-        </label>
-      </>}
-      {renderLayerField()}
-      {(selectedPath.kind === 'stairs' || selectedPath.kind === 'ramp') && <InclinedPathFields stairs={selectedPath.kind === 'stairs'} path={selectedPath}
-        onChange={patch => apply(() => store.updatePath(selectedPath.id, patch))} />}
-      <div className="sw-actions">
-        {tool !== 'select' && <button type="button" className="sw-button sw-button-primary" onClick={() => {
-          chooseRailTool('select')
-          if (window.matchMedia('(max-width: 960px)').matches) setDrawerOpen(false)
-        }}>编辑节点</button>}
-        {show2D && (selectedPath.kind === 'road' || selectedPath.kind === 'bridge') &&
-          <button type="button" className="sw-button" onClick={() => {
-            if (tool === selectedPath.kind && pathShape === 'polygon') {
-              if (!editor.current?.beginPathExtension(selectedPath.id)) setEditError('无法继续绘制，请检查所选路径。')
-            } else {
-              extendPath.current = selectedPath.id
-              setPathShape('polygon')
-              chooseRailTool(selectedPath.kind)
-            }
-            focusDrawing()
-          }}>从末端续画</button>}
-        <DeleteButton onClick={() => apply(() => store.deletePath(selectedPath.id))} />
-      </div>
-      {tool === 'select' && <p className="sw-muted">拖动圆点调整转角，拖动菱形加点。拖动路面可整体移动。</p>}
-    </PanelSection>
-  }
-
   function renderSelectedWaterSection() {
     if (!selectedFluid) return null
     return <PanelSection key={selectedFluid.id} title="所选水域" locked={selectedLocked}
@@ -3153,6 +3803,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       <FluidInspector area={selectedFluid} view={view} editMode={editingFluid} brush={fluidBankBrush} onBrush={setFluidBankBrush}
         onMode={chooseFluidEdit} onPatch={patch => editFluid(selectedFluid.id, patch)}
         onDraft={patch => setFluidDraft(patch ? { areaId: selectedFluid.id, patch } : undefined)} />
+      <WaterExtraFields area={selectedFluid} grid={grid} disabled={selectedLocked}
+        onUpdate={patch => apply(() => store.updateTerrainArea(selectedFluid.id, patch))} />
       <SelectField label="水域可见性" value={selectedFluid.visibility} choices={noteVisibility}
         onChange={visibility => apply(() => store.updateTerrainArea(selectedFluid.id, { visibility }))} />
       {renderLayerField()}
@@ -3171,31 +3823,6 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           </select>
         </label>}
       </div>
-    </PanelSection>
-  }
-
-  function renderSelectedAreaSection() {
-    if (!selectedArea) return null
-    const district = doc.districts?.find(d => d.areaId === selectedArea.id)
-    return <PanelSection title={selectedFluid ? '地形转换' : '所选地形'} locked={selectedLocked}>
-      {district && <>
-        <button type="button" className="sw-button" onClick={() => setModal('district')}>
-          编辑地区 · {{ village: '住宅区', forest: '森林', meadow: '草地' }[district.kind]}
-        </button>
-        <p className="sw-muted">拖动边线中点扩缩地区。按住 Shift 拖动中点可增加顶点。</p>
-      </>}
-      <SelectField label="所选地面材质" choices={{ ...terrainMaterials, ...floorMaterials, 'water-stream': '水域' }} value={selectedArea.material}
-        onChange={material => apply(() => store.updateTerrainArea(selectedArea.id, {
-          kind: material === 'water-stream' ? 'water' : 'ground', material, textureAssetId: undefined,
-          ...(selectedFluid ? { fluid: undefined } : material === 'water-stream' ? { fluidContact: undefined } : {}),
-        }))} />
-      <SelectField label="地形主题" choices={choicesForPack(selectedArea.packId)} value={selectedArea.packId ?? ''}
-        onChange={packId => apply(() => store.updateTerrainArea(selectedArea.id, { packId: packId || null }))} />
-      {!selectedFluid && <>
-        <FluidContactField value={selectedArea.fluidContact} onChange={fluidContact => apply(() => store.updateTerrainArea(selectedArea.id, { fluidContact }))} />
-        {renderLayerField()}
-      </>}
-      <DeleteButton onClick={() => apply(() => store.deleteTerrainArea(selectedArea.id))} />
     </PanelSection>
   }
 
@@ -3226,7 +3853,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   function renderStageEdgeSection() {
     return <CollapsibleSection title="3D 舞台边缘">
       <Segmented label="3D 舞台边缘" choices={stageModes} value={doc.environment.stageMode ?? 'plinth'}
-        onChange={stageMode => store.setEnvironment({ stageMode })} />
+        onChange={stageMode => apply(() => store.setEnvironment({ stageMode }))} />
     </CollapsibleSection>
   }
 
@@ -3261,63 +3888,6 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </CollapsibleSection>
   }
 
-  function renderPropInspector(prop: PropV2) {
-    const url = thumbnail?.key === thumbKey ? thumbnail.url : undefined
-    return <PanelSection title="所选物件" locked={selectedLocked} actions={saveGroupButton}>
-      <div className="sw-prop-inspector">
-        {show3D && url && <img className="sw-prop-thumbnail" src={url} alt="物件俯视预览" />}
-        <NameInput label="物件名称" value={prop.name} onRename={name => apply(() => store.updateProp(prop.id, { name }))} />
-      </div>
-      {prop.token || prop.modelAssetId ? <p className="sw-muted">自定义素材/棋子保持原外观</p>
-        : <SelectField label="物件主题" choices={choicesForPack(prop.packId)} value={prop.packId ?? ''}
-          onChange={packId => apply(() => store.updateProp(prop.id, { packId: packId || null }))} />}
-      {renderLayerField()}
-      <div className="sw-position-fields">{(['x', 'y'] as const).map(axis => <label key={axis}>
-        {axis.toUpperCase()} · 米
-        <input key={prop.id + prop.positionMm[axis]} type="number" step="0.001" defaultValue={prop.positionMm[axis] / 1000}
-          onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
-          onBlur={event => {
-            const value = Math.round(event.currentTarget.valueAsNumber * 1000)
-            if (Number.isSafeInteger(value) && value !== prop.positionMm[axis]) moveProp(prop.id, { ...prop.positionMm, [axis]: value })
-            event.currentTarget.value = String(prop.positionMm[axis] / 1000)
-          }} />
-      </label>)}</div>
-      <div className="sw-adjustment">
-        <span>旋转 <b>{prop.rotationDeg.toLocaleString()}°</b></span>
-        <div className="sw-actions">
-          <button className="sw-button" type="button" onClick={() => store.updateProp(prop.id, { rotationDeg: ((prop.rotationDeg - 15) % 360 + 360) % 360 })}>−15°</button>
-          <button className="sw-button" type="button" onClick={() => store.updateProp(prop.id, { rotationDeg: ((prop.rotationDeg + 15) % 360 + 360) % 360 })}>+15°</button>
-        </div>
-      </div>
-      <div className="sw-adjustment">
-        <span>高度 <b>{prop.elevationMm / 1000} 米</b></span>
-        <div className="sw-actions">
-          <button className="sw-button" type="button" onClick={() => store.updateProp(prop.id, { elevationMm: prop.elevationMm - 100 })}>−0.1 米</button>
-          <button className="sw-button" type="button" onClick={() => store.updateProp(prop.id, { elevationMm: prop.elevationMm + 100 })}>+0.1 米</button>
-        </div>
-      </div>
-      <p className="sw-muted">占地 {formatSize(prop.sizeMm.width * (prop.scale ?? 1), prop.sizeMm.depth * (prop.scale ?? 1), grid)}</p>
-      <label className="sw-check"><input type="checkbox" checked={prop.visibility === 'gm'} disabled={selectedLocked}
-        onChange={() => toggleVisibility({ kind: 'prop', id: prop.id })} />仅主持人可见</label>
-      <SelectField label="缩放" choices={prop.scale && !Object.hasOwn(propScales, prop.scale)
-        ? { ...propScales, [prop.scale]: prop.scale.toLocaleString(undefined, { maximumSignificantDigits: 4 }) + '×' } : propScales} value={String(prop.scale ?? 1)}
-        onChange={scale => store.updateProp(prop.id, { scale: Number(scale) })} />
-      <div className="sw-actions">
-        <button className="sw-button" type="button" onClick={() => selectNew('prop', apply(() => store.duplicateProp(prop.id)))}>复制</button>
-        {(libraryBinary(doc.assets[prop.textureAssetId ?? '']) || libraryBinary(doc.assets[prop.modelAssetId ?? ''])) &&
-          <button className="sw-button" type="button" onClick={() => void libraryAction(() => savePersonalProp(prop))}>存入个人素材库</button>}
-        <DeleteButton onClick={() => apply(() => store.deleteProp(prop.id))} />
-      </div>
-      <CollapsibleSection title="高级属性">
-        <SelectField label="类别" choices={propCategories} value={prop.category}
-          onChange={category => apply(() => store.updateProp(prop.id, { category }))} />
-        <FluidContactField value={prop.fluidContact}
-          onChange={fluidContact => apply(() => store.updateProp(prop.id, { fluidContact }))} />
-        <ExtensionSlotRender slot="prop" plugins={enabledPlugins} context={slotContext} host={extensionHost} />
-      </CollapsibleSection>
-    </PanelSection>
-  }
-
   function renderMapTokenControls() {
     return <Suspense key="map-tokens" fallback={<p className="sw-muted">正在打开棋子库…</p>}>
       <MapTokenPanel store={store} selectedProp={selectedProp} initialId={tokenLibraryId}
@@ -3329,6 +3899,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         })} onArm={(placement, libraryId) => {
           setTokenLibraryId(libraryId)
           setFurniture(null)
+          setArmedAsset(null)
           setTokenStamp(placement)
           chooseTool('prop')
         }} />
@@ -3336,120 +3907,169 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function renderProps() {
-    const stampName = tokenStamp?.name ?? furniture?.label ?? stamp.label
+    const stampName = tokenStamp?.name ?? armedAsset?.name ?? furniture?.label ?? stamp.label
     const placementName = tool === 'prop-scatter' && scatterPreset !== 'current' ? scatterPresets[scatterPreset] : stampName
     return <>
-      <section className="sw-panel-section sw-prop-catalog" aria-label="物件目录">
-        <header className="sw-prop-catalog-heading">
-          <h3>物件目录</h3>
-          <button type="button" className="sw-button" title="停止放置并切换到选择/移动（Esc）" aria-keyshortcuts="Escape"
-            aria-label={tokenStamp ? `结束落子 · ${tokenStamp.name}` : undefined} onClick={() => {
-              chooseTool('select')
-              canvas.current?.focus({ preventScroll: true })
-            }}><MousePointer2 size={14} aria-hidden="true" />{tokenStamp ? '结束落子' : '选择/移动'}</button>
-        </header>
-        <SelectField label="素材主题" choices={packChoices} value={catalogPackOverride} onChange={setCatalogPackOverride} />
-        <input type="search" aria-label="搜索物件" placeholder="搜索物件" value={propSearch} onChange={event => setPropSearch(event.currentTarget.value)} />
-        <Segmented label="物件分组" choices={propGroups} value={propGroup} onChange={setPropGroup} />
-        <div className="sw-prop-placement">
-          <p role="status" title={furniture ? `每次放置 ${furniture.parts.length} 件，整套可一步撤销` : placementName}>
-            {tool === 'prop-scatter' ? '撒点笔刷' : continuous || tokenStamp ? '连续放置' : '单次放置'} · <strong>{placementName}</strong>
-            {furniture && `（${furniture.parts.length} 件/次）`}
-          </p>
-          {tool === 'prop' && !show2D && <button type="button" className="sw-button" aria-label="旋转印章" title={`旋转 45°（${rotateKey}，按住 Shift 反向）`}
-            onClick={event => rotateStamp(event.shiftKey)}>旋转印章 · {stampAngle}°</button>}
+      <div className="sw-props-mode-bar" role="group" aria-label="物品库视图">
+        <div className="sw-segmented">
+          <button type="button" aria-pressed={propsViewMode === 'catalog'} onClick={() => setPropsViewMode('catalog')}>物件目录</button>
+          <button type="button" aria-pressed={propsViewMode === 'unified'}
+            title={catalogData.entries.length > 0 ? `共 ${catalogData.entries.length} 项素材（CC0 / 内置 / 个人）` : '全量素材库'}
+            onClick={() => setPropsViewMode('unified')}>全量素材库</button>
         </div>
-        <div className="sw-actions">
-          <Segmented label="收藏与最近" choices={{ all: '全部', stars: '收藏', recent: '最近' }} value={libraryFilter} onChange={setLibraryFilter} />
-          <button type="button" className="sw-button" aria-pressed={stars.includes(stamp.category)}
-            onClick={() => setStars(items => items.includes(stamp.category) ? items.filter(key => key !== stamp.category) : [...items, stamp.category])}>
-            {stars.includes(stamp.category) ? '★' : '☆'} {stamp.label}</button>
-        </div>
-        <div className="sw-prop-results" role="group" aria-label="物件结果"
-          ref={restoreList} onScroll={event => { listScroll.current = event.currentTarget.scrollTop }}>
-          {libraryFilter === 'all' && tool !== 'prop-scatter' && (propGroup === 'all' || propGroup === 'interior') && !propSearch.trim() &&
-            <div className="sw-furniture-sets" role="group" aria-label="成套家具">
-              {furnitureSets.map(set => <button className="sw-catalog-item" key={set.label} type="button" aria-pressed={furniture === set}
-                title={set.parts.map(part => part.name).join(' · ')} onClick={() => armFurnitureSet(set)}>
-                <CatalogPreview item={set} packId={catalogPackId} weatheringLevel={effectiveWeathering} /><span>{set.label}</span></button>)}
-            </div>}
-          <div className="sw-catalog">
-            {catalog.map(item => <button type="button" className="sw-catalog-item" key={item.category}
-              aria-pressed={!tokenStamp && !furniture && (tool === 'prop' || (tool === 'prop-scatter' && scatterPreset === 'current')) && stamp.category === item.category}
-              title={`${PROP_GROUP_LABELS[item.group]} · ${formatSize(item.defaultSizeMm.width, item.defaultSizeMm.depth, grid)}`}
-              onClick={() => {
-                setFurniture(null)
-                setTokenStamp(null)
-                setStamp(item)
-                if (tool === 'prop-scatter') setScatterPreset('current')
-                else chooseTool('prop')
-              }}>
-              <CatalogPreview item={item} packId={catalogPackId} weatheringLevel={effectiveWeathering} /> <span>{item.label}</span>
-            </button>)}
-          </div>
-          {!catalog.length && <p className="sw-muted">没有匹配的物件</p>}
-        </div>
-        {show3D && !furniture && <SelectField label="3D 放置面" choices={placementModes} value={placementMode} onChange={setPlacementMode} />}
-        {viewMode === '3d' && <button type="button" className="sw-button sw-button-primary" onClick={() => placeAtCenter(buildCatalogProp(stamp))}>
-          <Plus size={15} aria-hidden="true" /> 放到中心 · {stampName}
-        </button>}
-      </section>
-      {!selectedProp?.token && renderMapTokenControls()}
-      <CollapsibleSection title="导入本地物件与个人素材库">
-        <PanelSection title="导入本地物件">
-          <label className="sw-check"><input type="checkbox" checked={saveToLibrary}
-            onChange={event => setSaveToLibrary(event.currentTarget.checked)} />同时保存到个人素材库</label>
-          <div className="sw-actions">
-            <button type="button" className="sw-button" disabled={importing} onClick={() => modelInput.current?.click()}>
-              <Upload size={14} aria-hidden="true" /> 导入 GLB / glTF / OBJ / ZIP
+        <button type="button" className="sw-button" onClick={() => openUnifiedImport('prop')}>
+          <Plus size={13} aria-hidden="true" /> 导入
+        </button>
+      </div>
+      {propsViewMode === 'unified' ? <>
+        <section className="sw-panel-section" aria-label="统一素材库操作">
+          <header className="sw-prop-catalog-heading">
+            <h3>{armedAsset ? `放置 · ${armedAsset.name}` : '统一素材库'}</h3>
+            <button type="button" className="sw-button" title="停止放置并切换到选择/移动（Esc）" aria-keyshortcuts="Escape"
+              onClick={() => { chooseTool('select'); canvas.current?.focus({ preventScroll: true }) }}>
+              <MousePointer2 size={14} aria-hidden="true" />选择/移动
             </button>
-            <button type="button" className="sw-button" disabled={importing} onClick={() => imageInput.current?.click()}>
-              <Upload size={14} aria-hidden="true" /> 导入 PNG / WebP / JPG
-            </button>
+          </header>
+          {show3D && !furniture && <SelectField label="3D 放置面" choices={placementModes} value={placementMode} onChange={setPlacementMode} />}
+          {viewMode === '3d' && <button type="button" className="sw-button sw-button-primary" onClick={() => placeAtCenter(buildCatalogProp(stamp))}>
+            <Plus size={15} aria-hidden="true" /> 放到中心 · {stampName}
+          </button>}
+        </section>
+        <AssetLibraryPanel
+          entries={catalogData.entries}
+          activeEntryId={armedAsset?.id ?? null}
+          favoriteIds={assetFavorites}
+          onSelectPlaceEntry={armUnifiedPlaceEntry}
+          onSelectOpeningEntry={selectOpeningFromLibrary}
+          onSelectSurfaceEntry={selectSurfaceFromLibrary}
+          onOpenImport={role => openUnifiedImport(role)}
+          onToggleFavorite={toggleAssetFavorite}
+          onEditPersonalEntry={entry => {
+            const item = libraryItems.find(candidate => candidate.id === entry.personalItemId)
+            if (item) setEditingPersonalAsset(item)
+          }}
+          onRequestThumb={requestLazyModelThumb}
+        />
+      </> : <>
+        <section className="sw-panel-section sw-prop-catalog" aria-label="物件目录">
+          <header className="sw-prop-catalog-heading">
+            <h3>物件目录</h3>
+            <button type="button" className="sw-button" title="停止放置并切换到选择/移动（Esc）" aria-keyshortcuts="Escape"
+              aria-label={tokenStamp ? `结束落子 · ${tokenStamp.name}` : undefined} onClick={() => {
+                chooseTool('select')
+                canvas.current?.focus({ preventScroll: true })
+              }}><MousePointer2 size={14} aria-hidden="true" />{tokenStamp ? '结束落子' : '选择/移动'}</button>
+          </header>
+          <SelectField label="素材主题" choices={packChoices} value={catalogPackOverride} onChange={setCatalogPackOverride} />
+          <input type="search" aria-label="搜索物件" placeholder="搜索物件" value={propSearch} onChange={event => setPropSearch(event.currentTarget.value)} />
+          <Segmented label="物件分组" choices={propGroups} value={propGroup} onChange={setPropGroup} />
+          <div className="sw-prop-placement">
+            <p role="status" title={furniture ? `每次放置 ${furniture.parts.length} 件，整套可一步撤销` : placementName}>
+              {tool === 'prop-scatter' ? '撒点笔刷' : continuous || tokenStamp ? '连续放置' : '单次放置'} · <strong>{placementName}</strong>
+              {furniture && `（${furniture.parts.length} 件/次）`}
+            </p>
+            {tool === 'prop' && !show2D && <button type="button" className="sw-button" aria-label="旋转印章" title={`旋转 45°（${rotateKey}，按住 Shift 反向）`}
+              onClick={event => rotateStamp(event.shiftKey)}>旋转印章 · {stampAngle}°</button>}
           </div>
-          <p className="sw-muted">将 glTF 与 .bin 或 OBJ 与 .mtl 连同贴图，按原目录一起打成 ZIP 即可导入。</p>
-          <input ref={modelInput} type="file" accept=".glb,.gltf,.obj,.zip,application/zip,model/gltf-binary,model/gltf+json" hidden onChange={event => {
-            const file = event.currentTarget.files?.[0]
-            event.currentTarget.value = ''
-            if (file) { setIncoming({ file, kind: 'model' }); setModal('asset') }
-          }} />
-          <input ref={imageInput} type="file" accept="image/png,image/webp,image/jpeg" hidden onChange={event => {
-            const file = event.currentTarget.files?.[0]
-            event.currentTarget.value = ''
-            if (file) { setIncoming({ file, kind: 'image' }); setModal('asset') }
-          }} />
-          {importing && <p className="sw-muted" role="status">正在读取素材…</p>}
-        </PanelSection>
-        <PanelSection title="个人素材库">
           <div className="sw-actions">
-            <button className="sw-button" type="button" disabled={!libraryItems.length} onClick={() => void libraryAction(async () => {
-              const { downloadBlob } = await import('./StudioModals.js')
-              const bytes = exportAssetLibraryZip(await library.listAssets())
-              downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }), '个人素材库.sceneweave-assets.zip')
-            })}>导出库 (.zip)</button>
-            <button className="sw-button" type="button" onClick={() => libraryInput.current?.click()}>导入库 (.zip)</button>
-            <input ref={libraryInput} type="file" accept=".zip" hidden onChange={event => {
+            <Segmented label="收藏与最近" choices={{ all: '全部', stars: '收藏', recent: '最近' }} value={libraryFilter} onChange={setLibraryFilter} />
+            <button type="button" className="sw-button" aria-pressed={stars.includes(stamp.category)}
+              onClick={() => setStars(items => items.includes(stamp.category) ? items.filter(key => key !== stamp.category) : [...items, stamp.category])}>
+              {stars.includes(stamp.category) ? '★' : '☆'} {stamp.label}</button>
+          </div>
+          <div className="sw-prop-results" role="group" aria-label="物件结果"
+            ref={restoreList} onScroll={event => { listScroll.current = event.currentTarget.scrollTop }}>
+            {libraryFilter === 'all' && tool !== 'prop-scatter' && (propGroup === 'all' || propGroup === 'interior') && !propSearch.trim() &&
+              <div className="sw-furniture-sets" role="group" aria-label="成套家具">
+                {furnitureSets.map(set => <button className="sw-catalog-item" key={set.label} type="button" aria-pressed={furniture === set}
+                  title={set.parts.map(part => part.name).join(' · ')} onClick={() => armFurnitureSet(set)}>
+                  <CatalogPreview item={set} packId={catalogPackId} weatheringLevel={effectiveWeathering} /><span>{set.label}</span></button>)}
+              </div>}
+            <div className="sw-catalog">
+              {catalog.map(item => <button type="button" className="sw-catalog-item" key={item.category}
+                aria-pressed={!tokenStamp && !armedAsset && !furniture && (tool === 'prop' || (tool === 'prop-scatter' && scatterPreset === 'current')) && stamp.category === item.category}
+                title={`${PROP_GROUP_LABELS[item.group]} · ${formatSize(item.defaultSizeMm.width, item.defaultSizeMm.depth, grid)}`}
+                onClick={() => {
+                  setFurniture(null)
+                  setTokenStamp(null)
+                  setArmedAsset(null)
+                  setStamp(item)
+                  if (tool === 'prop-scatter') setScatterPreset('current')
+                  else chooseTool('prop')
+                }}>
+                <CatalogPreview item={item} packId={catalogPackId} weatheringLevel={effectiveWeathering} /> <span>{item.label}</span>
+              </button>)}
+            </div>
+            {!catalog.length && <p className="sw-muted">没有匹配的物件</p>}
+          </div>
+          {show3D && !furniture && <SelectField label="3D 放置面" choices={placementModes} value={placementMode} onChange={setPlacementMode} />}
+          {viewMode === '3d' && <button type="button" className="sw-button sw-button-primary" onClick={() => placeAtCenter(buildCatalogProp(stamp))}>
+            <Plus size={15} aria-hidden="true" /> 放到中心 · {stampName}
+          </button>}
+        </section>
+        {!selectedProp?.token && renderMapTokenControls()}
+        <CollapsibleSection title="导入本地物件与个人素材库">
+          <PanelSection title="导入本地物件">
+            <label className="sw-check"><input type="checkbox" checked={saveToLibrary}
+              onChange={event => setSaveToLibrary(event.currentTarget.checked)} />同时保存到个人素材库</label>
+            <div className="sw-actions">
+              <button type="button" className="sw-button" disabled={importing} onClick={() => modelInput.current?.click()}>
+                <Upload size={14} aria-hidden="true" /> 导入 GLB / glTF / OBJ / ZIP
+              </button>
+              <button type="button" className="sw-button" disabled={importing} onClick={() => imageInput.current?.click()}>
+                <Upload size={14} aria-hidden="true" /> 导入 PNG / WebP / JPG
+              </button>
+              <button type="button" className="sw-button" disabled={importing} onClick={() => openUnifiedImport('prop')}>
+                <Plus size={14} aria-hidden="true" /> 导入并打标（多用途）
+              </button>
+            </div>
+            <p className="sw-muted">将 glTF 与 .bin 或 OBJ 与 .mtl 连同贴图，按原目录一起打成 ZIP 即可导入。</p>
+            <input ref={modelInput} type="file" accept=".glb,.gltf,.obj,.zip,application/zip,model/gltf-binary,model/gltf+json" hidden onChange={event => {
               const file = event.currentTarget.files?.[0]
               event.currentTarget.value = ''
-              if (file) void libraryAction(async () => {
-                if (file.size > 128 * 1024 * 1024) throw new Error('素材库不能超过 128 MiB。')
-                const bytes = new Uint8Array(await file.arrayBuffer())
-                let items: PersonalAssetItemV2[]
-                try { items = importAssetLibraryZip(bytes) }
-                catch { throw new Error('无法读取素材库，请选择完整的素材库 ZIP 文件。') }
-                await library.importMany(items)
-                await refreshLibrary()
-              })
+              if (file) { setIncoming({ file, kind: 'model' }); setModal('asset') }
             }} />
-          </div>
-          {libraryItems.length ? <ul className="sw-personal-library">{libraryItems.map(item => <li key={item.id}>
-            {item.textureAsset ? <img loading="lazy" src={item.textureAsset.dataUrl} alt="" /> : <Box size={24} aria-hidden="true" />}
-            <span><strong>{item.name}</strong><small>{item.modelAsset ? '3D GLB' : '2D'}</small></span>
-            <button className="sw-button" type="button" onClick={() => placeLibraryItem(item)}>放置</button>
-            <DeleteButton onClick={() => void libraryAction(async () => { await library.deleteAsset(item.id); await refreshLibrary() })} />
-          </li>)}</ul> : <p className="sw-muted">暂无个人素材</p>}
-        </PanelSection>
-      </CollapsibleSection>
+            <input ref={imageInput} type="file" accept="image/png,image/webp,image/jpeg" hidden onChange={event => {
+              const file = event.currentTarget.files?.[0]
+              event.currentTarget.value = ''
+              if (file) { setIncoming({ file, kind: 'image' }); setModal('asset') }
+            }} />
+            {importing && <p className="sw-muted" role="status">正在读取素材…</p>}
+          </PanelSection>
+          <PanelSection title="个人素材库">
+            <div className="sw-actions">
+              <button className="sw-button" type="button" disabled={!libraryItems.length} onClick={() => void libraryAction(async () => {
+                const { downloadBlob } = await import('./StudioModals.js')
+                const bytes = exportAssetLibraryZip(await library.listAssets())
+                downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }), '个人素材库.sceneweave-assets.zip')
+              })}>导出库 (.zip)</button>
+              <button className="sw-button" type="button" onClick={() => libraryInput.current?.click()}>导入库 (.zip)</button>
+              <input ref={libraryInput} type="file" accept=".zip" hidden onChange={event => {
+                const file = event.currentTarget.files?.[0]
+                event.currentTarget.value = ''
+                if (file) void libraryAction(async () => {
+                  if (file.size > 128 * 1024 * 1024) throw new Error('素材库不能超过 128 MiB。')
+                  const bytes = new Uint8Array(await file.arrayBuffer())
+                  let items: PersonalAssetItemV2[]
+                  try { items = importAssetLibraryZip(bytes) }
+                  catch { throw new Error('无法读取素材库，请选择完整的素材库 ZIP 文件。') }
+                  await library.importMany(items)
+                  await refreshLibrary()
+                })
+              }} />
+            </div>
+            {libraryItems.length ? <ul className="sw-personal-library">{libraryItems.map(item => <li key={item.id}>
+              {(item.previewAsset ?? item.textureAsset)
+                ? <img loading="lazy" src={(item.previewAsset ?? item.textureAsset)!.dataUrl} alt="" />
+                : <Box size={24} aria-hidden="true" />}
+              <span><strong>{item.name}</strong><small>{item.modelAsset ? '3D GLB' : '2D'}</small></span>
+              <button className="sw-button" type="button" onClick={() => placeLibraryItem(item)}>放置</button>
+              <button className="sw-button" type="button" onClick={() => armPersonalLibraryItem(item)}>点选落位</button>
+              <DeleteButton onClick={() => void libraryAction(async () => { await library.deleteAsset(item.id); await refreshLibrary() })} />
+            </li>)}</ul> : <p className="sw-muted">暂无个人素材</p>}
+          </PanelSection>
+        </CollapsibleSection>
+      </>}
     </>
   }
 
@@ -3548,12 +4168,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         {none && <p className="sw-muted">暂无秘密房间、暗门、遮罩或注记</p>}
         {secretRooms.map(room => <div className="sw-privacy-row" key={room.id}>
           <span>秘密房间 · {room.name}</span>
-          <button type="button" className="sw-button" disabled={groupLocked('rooms') || isLayerLocked(doc, room.layerId)} onClick={() => store.updateRoom(room.id, { visibility: 'public' })}>公开</button>
+          <button type="button" className="sw-button" disabled={groupLocked('rooms') || isLayerLocked(doc, room.layerId)} onClick={() => apply(() => store.updateRoom(room.id, { visibility: 'public' }))}>公开</button>
           <DeleteButton disabled={linkedRooms.has(room.id) || groupLocked('rooms') || isLayerLocked(doc, room.layerId)} onClick={() => apply(() => store.deleteRoom(room.id))} />
         </div>)}
         {secretOpenings.map(({ wall, opening }) => <div className="sw-privacy-row" key={opening.id}>
           <span>{opening.kind === 'door' ? '暗门' : '秘密窗'} · {opening.revealed ? '已揭示' : '隐藏'}</span>
-          <button type="button" className="sw-button" disabled={groupLocked('walls') || isLayerLocked(doc, wall.layerId)} onClick={() => store.updateOpening(wall.id, opening.id, { revealed: !opening.revealed })}>
+          <button type="button" className="sw-button" disabled={groupLocked('walls') || isLayerLocked(doc, wall.layerId)} onClick={() => apply(() => store.updateOpening(wall.id, opening.id, { revealed: !opening.revealed }))}>
             {opening.revealed ? '隐藏' : '揭示'}
           </button>
           <DeleteButton disabled={doorLinks.has(opening.id) || groupLocked('walls') || isLayerLocked(doc, wall.layerId)} onClick={() => apply(() => store.deleteOpening(wall.id, opening.id))} />
@@ -3564,7 +4184,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         </div>)}
         {floorView.notes.map(note => <div className="sw-privacy-row" key={note.id}>
           <span title={note.text}>{note.title || note.text}</span>
-          <button type="button" className="sw-button" disabled={groupLocked('notes') || isLayerLocked(doc, note.layerId)} onClick={() => store.updateNote(note.id, { visibility: note.visibility === 'gm' ? 'public' : 'gm' })}>
+          <button type="button" className="sw-button" disabled={groupLocked('notes') || isLayerLocked(doc, note.layerId)} onClick={() => apply(() => store.updateNote(note.id, { visibility: note.visibility === 'gm' ? 'public' : 'gm' }))}>
             {note.visibility === 'gm' ? '公开' : '设为私密'}
           </button>
           <DeleteButton disabled={groupLocked('notes') || isLayerLocked(doc, note.layerId)} onClick={() => apply(() => store.deleteNote(note.id))} />
@@ -3646,14 +4266,30 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (tool === 'door') {
       return <>
         <PanelSection title="安装门">
-          <p className="sw-muted">点击画布上的任意墙面即可安装门；选中已安装门后可调整宽度、开关状态或设为暗门。</p>
+          <p className="sw-muted">点击画布上的任意墙面即可安装门；选中已安装门后可调整样式、尺寸、合页朝向、上锁或暗门。</p>
+          <OpeningToolPresets
+            preset={doorPreset}
+            grid={grid}
+            catalogEntries={catalogData.entries}
+            onChange={setDoorPreset}
+            onOpenImport={role => openUnifiedImport(role, { kind: 'opening-preset', openingKind: 'door' })}
+            onRequestThumb={requestLazyModelThumb}
+          />
         </PanelSection>
       </>
     }
     if (tool === 'window') {
       return <>
         <PanelSection title="安装窗">
-          <p className="sw-muted">点击画布上的任意墙面即可安装窗；选中已安装窗后可调整宽度、开关状态或设为秘密窗。</p>
+          <p className="sw-muted">点击画布上的任意墙面即可安装窗；选中已安装窗后可调整样式、窗台高度、开关状态或秘密窗。</p>
+          <OpeningToolPresets
+            preset={windowPreset}
+            grid={grid}
+            catalogEntries={catalogData.entries}
+            onChange={setWindowPreset}
+            onOpenImport={role => openUnifiedImport(role, { kind: 'opening-preset', openingKind: 'window' })}
+            onRequestThumb={requestLazyModelThumb}
+          />
         </PanelSection>
       </>
     }
@@ -3713,7 +4349,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (tool === 'light') {
       return <>
         <PanelSection title="独立光源">
-          <p className="sw-muted">点击画布任意位置放置光源；选中光源后可调整所属图层、存为布景模板或删除。</p>
+          <p className="sw-muted">点击画布任意位置放置光源；选中光源后可调整颜色、半径、强度、闪烁与可见性。</p>
+          <LightToolPresets preset={lightPreset} grid={grid} onChange={setLightPreset} />
         </PanelSection>
       </>
     }
@@ -3739,7 +4376,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         {floorView.notes.length > 0 && <PanelSection title="当前楼层注记">
           {floorView.notes.map(note => <div className="sw-privacy-row" key={note.id}>
             <span title={note.text}>{note.title || note.text}</span>
-            <button type="button" className="sw-button" disabled={groupLocked('notes') || isLayerLocked(doc, note.layerId)} onClick={() => store.updateNote(note.id, { visibility: note.visibility === 'gm' ? 'public' : 'gm' })}>
+            <button type="button" className="sw-button" disabled={groupLocked('notes') || isLayerLocked(doc, note.layerId)} onClick={() => apply(() => store.updateNote(note.id, { visibility: note.visibility === 'gm' ? 'public' : 'gm' }))}>
               {note.visibility === 'gm' ? '公开' : '设为私密'}
             </button>
             <DeleteButton disabled={groupLocked('notes') || isLayerLocked(doc, note.layerId)} onClick={() => apply(() => store.deleteNote(note.id))} />
@@ -3751,28 +4388,339 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function renderInspect() {
-    if (movable.length > 1) return <PanelSection title={`已选 ${movable.length} 项`} locked={selectedLocked}>
-      {selectedLocked && <span className="sw-lock-badge">选择中包含锁定对象，仅可查看</span>}
-      <div className="sw-actions">
-        <button className="sw-button" type="button" disabled={selectedLocked || !movable.some(item => item.kind === 'prop')} onClick={() => rotateSelection()}>旋转 90°</button>
-        <button className="sw-button" type="button" onClick={() => duplicate(movable)}>复制</button>
-        {saveGroupButton}
-        <DeleteButton onClick={deleteSelection} />
-      </div>
-    </PanelSection>
-    if (selectedOpening) return renderSelectedOpeningSection()
-    if (selectedWall) return renderSelectedWallSection()
-    if (selectedRoom) return <>{renderSelectedRoomSection()}{renderBuildingAppearanceSection()}</>
+    if (movable.length > 1) {
+      const summaryItems: MultiSelectionSummaryItem[] = movable.map(ref => {
+        const entity = movableEntity(ref)
+        const kindLabel = ref.kind === 'prop' ? '物件' : ref.kind === 'light' ? '光源' : '注记'
+        const name = ref.kind === 'prop'
+          ? (entity as PropV2 | undefined)?.name ?? ref.id
+          : ref.kind === 'note'
+            ? ((entity as NoteV2 | undefined)?.title || (entity as NoteV2 | undefined)?.text || '注记')
+            : '光源'
+        return { id: ref.id, kindLabel, name }
+      })
+      const batchUpdateMovable = (edit: (draft: WorldStore) => boolean) => {
+        if (selectedLocked) {
+          notifyToast(selectedLockReason ?? '选择中包含锁定对象，仅可查看', { tone: 'warning' })
+          return
+        }
+        apply(() => {
+          const snapshot = store.getSnapshot()
+          const draft = new WorldStore(snapshot)
+          if (!edit(draft)) return false
+          const next = draft.getSnapshot()
+          if (next === snapshot) return false
+          return store.replaceDocument(next)
+        })
+      }
+      return <MultiInspector
+        items={summaryItems}
+        layers={doc.layers ?? []}
+        grid={grid}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        supportsPack={movable.some(item => item.kind === 'prop')}
+        supportsElevation={movable.some(item => item.kind === 'prop' || item.kind === 'light')}
+        supportsVisibility
+        onSetLayer={layerId => batchUpdateMovable(draft => movable.reduce((ok, ref) => draft.setEntityLayer(ref, layerId ?? null) || ok, false))}
+        onSetVisibility={visibility => batchUpdateMovable(draft => movable.reduce((ok, ref) => (
+          ref.kind === 'prop' ? draft.updateProp(ref.id, { visibility })
+            : ref.kind === 'light' ? draft.updateLight(ref.id, { visibility })
+              : draft.updateNote(ref.id, { visibility })
+        ) || ok, false))}
+        onSetPack={packId => batchUpdateMovable(draft => movable.reduce((ok, ref) => (
+          ref.kind === 'prop' ? draft.updateProp(ref.id, { packId: packId ?? null }) : false
+        ) || ok, false))}
+        onAdjustElevation={deltaMm => batchUpdateMovable(draft => movable.reduce((ok, ref) => {
+          const cur = draft.getSnapshot()
+          if (ref.kind === 'prop') {
+            const target = cur.props.find(item => item.id === ref.id)
+            return target ? draft.updateProp(ref.id, { elevationMm: target.elevationMm + deltaMm }) || ok : ok
+          }
+          if (ref.kind === 'light') {
+            const target = cur.lights.find(item => item.id === ref.id)
+            return target ? draft.updateLight(ref.id, { elevationMm: Math.max(0, target.elevationMm + deltaMm) }) || ok : ok
+          }
+          return ok
+        }, false))}
+        onRotate90={() => rotateSelection()}
+        onDuplicate={() => duplicate(movable)}
+        onSaveTemplate={saveGroupTemplate}
+        onDelete={deleteSelection}
+      />
+    }
+    if (selectedOpening && selectedWall) {
+      const link = doorLinks.get(selectedOpening.id)
+      const extRoom = selectedWall.roomIds.map(rid => view.rooms.find(r => r.id === rid)).find(r => r?.purpose === 'district-exterior')
+      const hasSecretBoundaryWarning = publicSecretBoundaries(authorizedView).some(entry => entry.opening.id === selectedOpening.id)
+      return <OpeningInspector
+        opening={selectedOpening}
+        wall={selectedWall}
+        grid={grid}
+        layers={doc.layers ?? []}
+        catalogEntries={catalogData.entries}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        isDistrictExterior={Boolean(extRoom)}
+        hasSecretBoundaryWarning={hasSecretBoundaryWarning}
+        deleteDisabled={!!link}
+        linkSlot={link?.target ? <button className="sw-button sw-button-primary" type="button" disabled={atlas?.busy}
+          onClick={() => { if (canLeaveEditor()) atlas?.onFollowLink(link.id) }}>进入 {link.name}</button> : undefined}
+        linkButtonLabel={link ? '编辑地图关联' : '关联另一张地图'}
+        onUpdate={patch => {
+          const normalized = normalizeNullables(patch as Record<string, unknown>, [
+            'name', 'style', 'packId', 'assetRef', 'hingeSide', 'swingDirection', 'blocksSight', 'blocksMovement', 'gmNote',
+          ])
+          apply(() => store.updateOpening(selectedWall.id, selectedOpening.id, normalized as Parameters<WorldStore['updateOpening']>[2]))
+        }}
+        onSelectAsset={(entry, patch) => { applyOpeningAsset(selectedWall.id, selectedOpening.id, entry, patch) }}
+        onUpdateWallLayer={layerId => { apply(() => store.setEntityLayer({ kind: 'wall', id: selectedWall.id }, layerId ?? null)) }}
+        onOpenInterior={extRoom ? () => { if (apply(() => store.openDistrictInterior(extRoom.id, false))) setRoofMode('cutaway') } : undefined}
+        onLinkMap={atlas && selectedOpening.kind === 'door' ? () => setModal('links') : undefined}
+        onOpenImport={role => openUnifiedImport(role, { kind: 'opening', wallId: selectedWall.id, openingId: selectedOpening.id })}
+        onRequestThumb={requestLazyModelThumb}
+        onDelete={() => { apply(() => store.deleteOpening(selectedWall.id, selectedOpening.id)) }}
+      />
+    }
+    if (selectedWall) {
+      const hasSecretBoundaryWarning = selectedWall.roomIds.some(rid => authorizedView.rooms.find(r => r.id === rid)?.visibility === 'gm')
+        && selectedWall.roomIds.some(rid => authorizedView.rooms.find(r => r.id === rid)?.visibility === 'public')
+      const addWallOpening = (kind: 'door' | 'window') => {
+        const widthMm = kind === 'door' ? 900 : 1000
+        const centerOffsetMm = Math.round(wallLengthMm(selectedWall) / 2)
+        const fit = clampOpeningOnWall(selectedWall, centerOffsetMm, widthMm)
+        if (!fit || fit.widthMm !== widthMm) {
+          notifyToast('当前墙体长度不足，无法居中放置门窗。', { tone: 'warning' })
+          return
+        }
+        createDraft({ tool: kind, wallId: selectedWall.id, centerOffsetMm, widthMm })
+      }
+      return <WallInspector
+        wall={selectedWall}
+        grid={grid}
+        layers={doc.layers ?? []}
+        catalogEntries={catalogData.entries}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        hasSecretBoundaryWarning={hasSecretBoundaryWarning}
+        buildingAppearanceSlot={renderBuildingAppearanceSection()}
+        onUpdate={patch => {
+          if ('layerId' in patch) {
+            apply(() => store.setEntityLayer({ kind: 'wall', id: selectedWall.id }, patch.layerId ?? null))
+            const rest = { ...patch }
+            delete rest.layerId
+            if (!Object.keys(rest).length) return
+            const normalized = normalizeNullables(rest as Record<string, unknown>, ['packId', 'surfaceAssetRef'])
+            apply(() => store.updateWall(selectedWall.id, normalized as Parameters<WorldStore['updateWall']>[1]))
+            return
+          }
+          const normalized = normalizeNullables(patch as Record<string, unknown>, ['packId', 'surfaceAssetRef'])
+          apply(() => store.updateWall(selectedWall.id, normalized as Parameters<WorldStore['updateWall']>[1]))
+        }}
+        onSelectSurfaceAsset={(entry, ref) => {
+          applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updateWall(selectedWall.id, { surfaceAssetRef }, assets))
+        }}
+        onAddDoor={() => addWallOpening('door')}
+        onAddWindow={() => addWallOpening('window')}
+        onOpenImport={role => openUnifiedImport(role, { kind: 'wall-surface', wallId: selectedWall.id })}
+        onRequestThumb={requestLazyModelThumb}
+        onDelete={() => { apply(() => store.deleteWall(selectedWall.id)) }}
+      />
+    }
+    if (selectedRoom) {
+      const doors = view.walls.filter(w => w.roomIds.length === 1 && w.roomIds[0] === selectedRoom.id)
+        .flatMap(w => w.openings.filter(o => o.kind === 'door'))
+      const streetDoor = doors.find(o => doorLinks.has(o.id)) ?? doors.find(o => !o.secret)
+      const linked = streetDoor && doorLinks.get(streetDoor.id)
+      const facade = selectedRoom.purpose === 'district-exterior'
+      const local = (tavern: boolean) => {
+        if (apply(() => store.openDistrictInterior(selectedRoom.id, tavern))) setRoofMode('cutaway')
+      }
+      const rowUnits = building ? view.rooms.filter(room => room.buildingId === building.id) : undefined
+      const buildingLocked = building ? (groupLocked('rooms') || groupLocked('walls') || isBuildingLocked(doc, building)) : false
+      const districtSlot = streetDoor && (facade || linked || selectedRoom.purpose === 'tavern' || selectedRoom.purpose === 'home')
+        ? <fieldset className="sw-district-interior">
+          <legend>{linked ? '关联地图' : facade ? '仅外观' : '原地室内'}</legend>
+          {linked ? <button type="button" className="sw-button sw-button-primary" disabled={!linked.target || atlas?.busy}
+            onClick={() => { if (canLeaveEditor()) atlas?.onFollowLink(linked.id) }}>
+            {linked.target ? '进入 ' + linked.name : '入口待关联'}</button>
+            : facade ? <>
+              <button type="button" className="sw-button sw-button-primary" onClick={() => local(true)}>改为可进入的酒馆</button>
+              <button type="button" className="sw-button" onClick={() => local(false)}>开放原地室内</button>
+              {atlas && <button type="button" className="sw-button" onClick={() => {
+                selectHit({ kind: 'opening', wallId: streetDoor.wallId, id: streetDoor.id })
+                setModal('links')
+              }}>关联独立室内</button>}
+            </> : <button type="button" className="sw-button" onClick={() =>
+              apply(() => store.toggleOpeningState(streetDoor.wallId, streetDoor.id))}>
+              {streetDoor.state === 'open' ? '关闭正门' : '打开正门'}</button>}
+        </fieldset> : undefined
+      return <RoomInspector
+        room={selectedRoom}
+        building={building}
+        isTownFrontage={view.packId === 'fantasy-medieval'}
+        rowUnits={rowUnits}
+        grid={grid}
+        layers={doc.layers ?? []}
+        catalogEntries={catalogData.entries}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        buildingLocked={buildingLocked}
+        deleteDisabled={linkedRooms.has(selectedRoom.id)}
+        connectionsSlot={<RoomConnections room={selectedRoom} walls={view.walls} rooms={view.rooms}
+          isLocked={wall => groupLocked('walls') || isLayerLocked(doc, wall.layerId)}
+          onSelect={(wall, entry) => { chooseTool('select'); selectHit({ kind: 'opening', id: entry.id, wallId: wall.id }) }}
+          onDoor={wall => {
+            createDraft({ tool: 'door', wallId: wall.id, centerOffsetMm: Math.round(wallLengthMm(wall) / 2), widthMm: 900 })
+            chooseTool('select')
+          }} />}
+        districtSlot={districtSlot}
+        onUpdateRoom={patch => {
+          if ('layerId' in patch) {
+            apply(() => store.setEntityLayer({ kind: 'room', id: selectedRoom.id }, patch.layerId ?? null))
+            const rest = { ...patch }
+            delete rest.layerId
+            if (!Object.keys(rest).length) return
+          }
+          if (patch.frontage) {
+            if (apply(() => store.updateRoomFrontage(selectedRoom.id, patch.frontage!))) setRoofMode('exterior')
+            return
+          }
+          const rest = { ...patch }
+          delete rest.layerId
+          delete rest.frontage
+          if (!Object.keys(rest).length) return
+          const normalized = normalizeNullables(rest as Record<string, unknown>, ['packId', 'surfaceAssetRef', 'floorTextureAssetId'])
+          apply(() => store.updateRoom(selectedRoom.id, normalized as Parameters<WorldStore['updateRoom']>[1]))
+        }}
+        onSelectFloorSurface={(entry, ref) => {
+          applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updateRoom(selectedRoom.id, { surfaceAssetRef }, assets))
+        }}
+        onUpdateBuilding={building ? patch => {
+          if (patch.roof) {
+            if (apply(() => store.updateBuildingRoof(building.id, patch.roof!))) setRoofMode('exterior')
+          }
+          if (patch.wallStyle) {
+            apply(() => store.updateBuildingWallStyle(building.id, patch.wallStyle!))
+          }
+          if ('packId' in patch) {
+            apply(() => store.setBuildingPackId(building.id, patch.packId ?? null))
+          }
+          if (patch.facade) {
+            if (building.facade) {
+              apply(() => store.updateBuildingFacade(building.id, patch.facade!))
+            } else {
+              apply(() => {
+                const cur = store.getSnapshot()
+                const idx = cur.buildings.findIndex(item => item.id === building.id)
+                if (idx < 0 || isBuildingLocked(cur, cur.buildings[idx])) return false
+                return store.replaceDocument({
+                  ...cur,
+                  buildings: cur.buildings.with(idx, { ...cur.buildings[idx], facade: patch.facade }),
+                })
+              })
+            }
+          }
+          if (patch.name !== undefined || patch.visibility !== undefined) {
+            apply(() => {
+              const cur = store.getSnapshot()
+              const idx = cur.buildings.findIndex(item => item.id === building.id)
+              if (idx < 0 || isBuildingLocked(cur, cur.buildings[idx])) return false
+              return store.replaceDocument({
+                ...cur,
+                buildings: cur.buildings.with(idx, {
+                  ...cur.buildings[idx],
+                  ...(patch.name !== undefined ? { name: patch.name } : {}),
+                  ...(patch.visibility !== undefined ? { visibility: patch.visibility } : {}),
+                }),
+              })
+            })
+          }
+        } : undefined}
+        onSelectRoofSurface={(entry, ref) => {
+          applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => {
+            if (selectedRoom.frontage) {
+              return commitAssetEdit(draft => {
+                if (assets?.length && !draft.upsertAssets(assets)) return null
+                return draft.updateRoomFrontage(selectedRoom.id, { roof: { ...selectedRoom.frontage!.roof, surfaceAssetRef } })
+              }) ?? false
+            }
+            if (!building) return false
+            return store.updateBuildingRoof(building.id, { surfaceAssetRef }, assets)
+          })
+        }}
+        onSelectRowUnit={roomId => selectHit({ kind: 'room', id: roomId })}
+        onFurnish={!facade && !linked ? () => {
+          setTab('inspect')
+          setPropGroup('interior')
+          setPropSearch('')
+          setSelectedItems([])
+          setTokenStamp(null)
+          setArmedAsset(null)
+          setFurniture(null)
+          setStamp(PROP_CATALOG[0])
+          chooseTool('prop')
+        } : undefined}
+        onSaveTemplate={() => void changeTemplates(() => templateStorage.saveTemplate(extractRoomTemplate(doc, selectedRoom.id)))}
+        onOpenImport={role => openUnifiedImport(role, { kind: 'room-floor-surface', roomId: selectedRoom.id })}
+        onRequestThumb={requestLazyModelThumb}
+        onDelete={() => { apply(() => store.deleteRoom(selectedRoom.id)) }}
+      />
+    }
     if (selectedProp) {
       const segmentCount = selectedProp.sightlineSegmentsMm?.length ?? 0
+      const canSavePersonal = Boolean(libraryBinary(doc.assets[selectedProp.textureAssetId ?? '']) || libraryBinary(doc.assets[selectedProp.modelAssetId ?? '']))
+      const previewThumb = (show3D && thumbnail?.key === thumbKey ? thumbnail.url : undefined) ?? doc.assets[selectedProp.textureAssetId ?? '']?.dataUrl
       return <>
-        {selectedProp.token && renderMapTokenControls()}
-        {renderPropInspector(selectedProp)}
+        <PropInspector
+          prop={selectedProp}
+          grid={grid}
+          layers={doc.layers ?? []}
+          catalogEntries={catalogData.entries}
+          previewThumb={previewThumb}
+          locked={selectedLocked}
+          lockedReason={selectedLockReason}
+          tokenPanelSlot={selectedProp.token ? renderMapTokenControls() : undefined}
+          extensionSlot={<ExtensionSlotRender slot="prop" plugins={enabledPlugins} context={slotContext} host={extensionHost} />}
+          onUpdate={patch => {
+            if ('layerId' in patch) {
+              apply(() => store.setEntityLayer({ kind: 'prop', id: selectedProp.id }, patch.layerId ?? null))
+              const rest = { ...patch }
+              delete rest.layerId
+              if (!Object.keys(rest).length) return
+            }
+            if (patch.positionMm) {
+              moveProp(selectedProp.id, patch.positionMm)
+              const rest = { ...patch }
+              delete rest.positionMm
+              delete rest.layerId
+              if (!Object.keys(rest).length) return
+            }
+            const rest = { ...patch }
+            delete rest.layerId
+            delete rest.positionMm
+            if (!Object.keys(rest).length) return
+            const normalized = normalizeNullables(rest as Record<string, unknown>, [
+              'packId', 'packAssetId', 'modelVariant', 'tint', 'glow', 'textureAssetId', 'sideTextureAssetId', 'modelAssetId',
+            ])
+            apply(() => store.updateProp(selectedProp.id, normalized as Parameters<WorldStore['updateProp']>[1]))
+          }}
+          onSelectAsset={entry => { applyPropAsset(selectedProp, entry) }}
+          onEditTokenInWorkshop={atlas?.onOpenWorkshop && selectedProp.token ? () => {
+            if (!canLeaveEditor()) return
+            void atlas.onOpenWorkshop!({ mapId: doc.id, floorId: activeFloor.id, pointMm: selectedProp.positionMm })
+          } : undefined}
+          onDuplicate={() => selectNew('prop', apply(() => store.duplicateProp(selectedProp.id)))}
+          onSaveToLibrary={canSavePersonal ? () => void libraryAction(() => savePersonalProp(selectedProp)) : undefined}
+          onOpenImport={role => openUnifiedImport(role, { kind: 'prop', propId: selectedProp.id })}
+          onRequestThumb={requestLazyModelThumb}
+          onDelete={() => { apply(() => store.deleteProp(selectedProp.id)) }}
+        />
         <CollapsibleSection title="VTT 视线遮挡线">
           <p className="sw-muted">{segmentCount ? `已设 ${segmentCount} 条遮挡线` : '未设置遮挡线'}</p>
           <div className="sw-actions">
             <button type="button" className="sw-button" disabled={selectedLocked}
-              onClick={() => store.setPropSightlines(selectedProp.id, buildDefaultPropSightlinesMm(selectedProp))}>一键默认遮挡线</button>
+              onClick={() => apply(() => store.setPropSightlines(selectedProp.id, buildDefaultPropSightlinesMm(selectedProp)))}>一键默认遮挡线</button>
             <button type="button" className="sw-button" disabled={selectedLocked} aria-pressed={editingSightlines} onClick={() => {
               if (!show2D) setViewMode('split')
               chooseTool('select')
@@ -3789,37 +4737,175 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (selectedFluid) {
       return <>
         {renderSelectedWaterSection()}
-        <CollapsibleSection title="地形转换">{renderSelectedAreaSection()}</CollapsibleSection>
+        <CollapsibleSection title="地形转换">
+          <fieldset className="sw-locked-fields" disabled={selectedLocked}>
+            <SelectField label="所选地面材质" choices={{ ...terrainMaterials, ...floorMaterials, 'water-stream': '水域' }} value={selectedFluid.material}
+              onChange={material => apply(() => store.updateTerrainArea(selectedFluid.id, {
+                kind: material === 'water-stream' ? 'water' : 'ground', material, textureAssetId: null, fluid: undefined,
+              }))} />
+            <SelectField label="地形主题" choices={choicesForPack(selectedFluid.packId)} value={selectedFluid.packId ?? ''}
+              onChange={packId => apply(() => store.updateTerrainArea(selectedFluid.id, { packId: packId || null }))} />
+            <DeleteButton onClick={() => apply(() => store.deleteTerrainArea(selectedFluid.id))} />
+          </fieldset>
+        </CollapsibleSection>
       </>
     }
-    if (selectedArea) return renderSelectedAreaSection()
-    if (selectedPath) return renderSelectedPathSection()
+    if (selectedArea) {
+      const district = doc.districts?.find(d => d.areaId === selectedArea.id)
+      const districtSlot = district ? <>
+        <button type="button" className="sw-button" onClick={() => setModal('district')}>
+          编辑地区 · {{ village: '住宅区', forest: '森林', meadow: '草地' }[district.kind]}
+        </button>
+        <p className="sw-muted">拖动边线中点扩缩地区。按住 Shift 拖动中点可增加顶点。</p>
+      </> : undefined
+      return <TerrainInspector
+        area={selectedArea}
+        grid={grid}
+        layers={doc.layers ?? []}
+        floors={doc.floors}
+        catalogEntries={catalogData.entries}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        districtSlot={districtSlot}
+        onUpdate={patch => {
+          if ('layerId' in patch) {
+            apply(() => store.setEntityLayer({ kind: 'terrainArea', id: selectedArea.id }, patch.layerId ?? null))
+            const rest = { ...patch }
+            delete rest.layerId
+            if (!Object.keys(rest).length) return
+          }
+          const rest = { ...patch }
+          delete rest.layerId
+          const normalized = normalizeNullables(rest as Record<string, unknown>, ['packId', 'surfaceAssetRef', 'textureAssetId'])
+          apply(() => store.updateTerrainArea(selectedArea.id, normalized as Parameters<WorldStore['updateTerrainArea']>[1]))
+        }}
+        onSelectSurfaceAsset={(entry, ref) => {
+          applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updateTerrainArea(selectedArea.id, { surfaceAssetRef }, assets))
+        }}
+        onDuplicate={() => selectNew('terrainArea', apply(() => store.duplicateTerrainArea(selectedArea.id)))}
+        onMoveToFloor={destination => {
+          if (apply(() => store.moveTerrainAreaToFloor(selectedArea.id, destination))) changeFloor(destination, selectedArea.id)
+        }}
+        onOpenImport={role => openUnifiedImport(role, { kind: 'terrain-surface', areaId: selectedArea.id })}
+        onRequestThumb={requestLazyModelThumb}
+        onDelete={() => { apply(() => store.deleteTerrainArea(selectedArea.id)) }}
+      />
+    }
+    if (selectedPath) {
+      return <PathInspector
+        path={selectedPath}
+        grid={grid}
+        layers={doc.layers ?? []}
+        catalogEntries={catalogData.entries}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        onUpdate={patch => {
+          if ('layerId' in patch) {
+            apply(() => store.setEntityLayer({ kind: 'path', id: selectedPath.id }, patch.layerId ?? null))
+            const rest = { ...patch }
+            delete rest.layerId
+            if (!Object.keys(rest).length) return
+          }
+          const rest = { ...patch }
+          delete rest.layerId
+          const normalized = normalizeNullables(rest as Record<string, unknown>, ['packId', 'surfaceAssetRef'])
+          apply(() => store.updatePath(selectedPath.id, normalized as Parameters<WorldStore['updatePath']>[1]))
+        }}
+        onSelectSurfaceAsset={(entry, ref) => {
+          applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updatePath(selectedPath.id, { surfaceAssetRef }, assets))
+        }}
+        onReverseDirection={() => { apply(() => store.reversePathDirection(selectedPath.id)) }}
+        onEditNodes={tool !== 'select' ? () => {
+          chooseRailTool('select')
+          if (window.matchMedia('(max-width: 960px)').matches) setDrawerOpen(false)
+        } : undefined}
+        onContinueFromEnd={show2D && (selectedPath.kind === 'road' || selectedPath.kind === 'bridge') ? () => {
+          if (tool === selectedPath.kind && pathShape === 'polygon') {
+            if (!editor.current?.beginPathExtension(selectedPath.id)) notifyToast('无法继续绘制，请检查所选路径。', { tone: 'warning' })
+          } else {
+            extendPath.current = selectedPath.id
+            setPathShape('polygon')
+            chooseRailTool(selectedPath.kind)
+          }
+          focusDrawing()
+        } : undefined}
+        onOpenImport={role => openUnifiedImport(role, { kind: 'path-surface', pathId: selectedPath.id })}
+        onRequestThumb={requestLazyModelThumb}
+        onDelete={() => { apply(() => store.deletePath(selectedPath.id)) }}
+      />
+    }
     if (selectedLight) {
-      return <PanelSection title="所选光源" locked={selectedLocked}>
-        {renderLayerField()}
-        <div className="sw-actions">
-          {saveGroupButton}<DeleteButton disabled={selectedLocked} onClick={() => apply(() => store.deleteLight(selectedLight.id))} />
-        </div>
-      </PanelSection>
+      const ownerRoom = selectedLight.roomId ? view.rooms.find(r => r.id === selectedLight.roomId) : undefined
+      return <LightInspector
+        light={selectedLight}
+        grid={grid}
+        layers={doc.layers ?? []}
+        roomName={ownerRoom?.name}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        onUpdate={patch => {
+          if ('layerId' in patch) {
+            apply(() => store.setEntityLayer({ kind: 'light', id: selectedLight.id }, patch.layerId ?? null))
+            const rest = { ...patch }
+            delete rest.layerId
+            if (!Object.keys(rest).length) return
+            apply(() => store.updateLight(selectedLight.id, rest))
+            return
+          }
+          apply(() => store.updateLight(selectedLight.id, patch))
+        }}
+        onSaveTemplate={saveGroupTemplate}
+        onDelete={() => { apply(() => store.deleteLight(selectedLight.id)) }}
+      />
     }
     if (selectedNote) {
-      return <PanelSection title="所选注记" locked={selectedLocked}>
-        {renderLayerField()}
-        <div className="sw-actions">
-          {saveGroupButton}
-          <button type="button" className="sw-button" disabled={selectedLocked} onClick={() => store.updateNote(selectedNote.id, { visibility: selectedNote.visibility === 'gm' ? 'public' : 'gm' })}>
-            {selectedNote.visibility === 'gm' ? '公开' : '设为私密'}
-          </button>
-          <DeleteButton disabled={selectedLocked} onClick={() => apply(() => store.deleteNote(selectedNote.id))} />
-        </div>
-      </PanelSection>
+      return <NoteInspector
+        note={selectedNote}
+        grid={grid}
+        layers={doc.layers ?? []}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        onUpdate={patch => {
+          if ('layerId' in patch) {
+            apply(() => store.setEntityLayer({ kind: 'note', id: selectedNote.id }, patch.layerId ?? null))
+            const rest = { ...patch }
+            delete rest.layerId
+            if (!Object.keys(rest).length) return
+            apply(() => store.updateNote(selectedNote.id, rest))
+            return
+          }
+          apply(() => store.updateNote(selectedNote.id, patch))
+        }}
+        onSaveTemplate={saveGroupTemplate}
+        onDelete={() => { apply(() => store.deleteNote(selectedNote.id)) }}
+      />
     }
     if (hit?.kind === 'privacyMask') {
-      return <PanelSection title="所选玩家遮罩" locked={selectedLocked}>
-        {selectedLocked && <span className="sw-lock-badge">{groupLocked('privacyMasks') ? '「玩家遮罩」分类已锁定，仅可查看' : '所属图层已锁定，无法编辑'}</span>}
-        <p className="sw-muted">此区域在玩家视角和玩家导出中会被不透明遮罩隐藏。</p>
-        <DeleteButton onClick={() => apply(() => store.deletePrivacyMask(hit.id))} />
-      </PanelSection>
+      const cleanId = hit.id.replace(/:\d+$/, '')
+      const mask = doc.privacyMasks.find(item => item.id === cleanId)
+      if (!mask) {
+        return <PanelSection title="所选玩家遮罩" locked={selectedLocked}>
+          {selectedLocked && <span className="sw-lock-badge">{selectedLockReason ?? '所属图层已锁定，无法编辑'}</span>}
+          <p className="sw-muted">此区域在玩家视角和玩家导出中会被不透明遮罩隐藏。</p>
+          <DeleteButton onClick={() => { if (apply(() => store.deletePrivacyMask(cleanId))) setSelectedItems([]) }} />
+        </PanelSection>
+      }
+      return <PrivacyMaskInspector
+        mask={mask}
+        layers={doc.layers ?? []}
+        grid={grid}
+        locked={selectedLocked}
+        lockedReason={selectedLockReason}
+        onUpdate={patch => {
+          apply(() => store.updatePrivacyMask(cleanId, {
+            ...(patch.preservePublicRooms !== undefined ? { preservePublicRooms: patch.preservePublicRooms } : {}),
+            ...('layerId' in patch ? { layerId: patch.layerId ?? null } : {}),
+          }))
+        }}
+        onDelete={id => {
+          if (apply(() => store.deletePrivacyMask(id))) setSelectedItems([])
+        }}
+      />
     }
     return <p className="sw-muted">点击地图上的对象查看属性。</p>
   }
@@ -4143,8 +5229,33 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             }}>视图 · {mapViews[mapView]}</button>
             <button type="button" aria-pressed={leftOpen && tab === 'layers'} onClick={() => openPanel('layers')}>图层</button>
           </>}
-          {[...doc.floors].sort((a, b) => a.index - b.index).map(floor => <button key={floor.id} type="button"
-            aria-pressed={activeFloor.id === floor.id} title={isGM ? floor.name : floorLabel(floor.index)} onClick={() => changeFloor(floor.id)}>{floorLabel(floor.index)}</button>)}
+          <div className="sw-floor-menu-anchor" ref={floorMenuRef}>
+            {[...doc.floors].sort((a, b) => a.index - b.index).map(floor => <button key={floor.id} type="button"
+              aria-pressed={activeFloor.id === floor.id} title={isGM ? `${floor.name}（右键调整楼层设置）` : floorLabel(floor.index)}
+              onClick={() => changeFloor(floor.id)}
+              onContextMenu={isGM ? event => {
+                event.preventDefault()
+                if (activeFloor.id !== floor.id) changeFloor(floor.id)
+                setFloorMenuOpen(true)
+              } : undefined}>{floorLabel(floor.index)}</button>)}
+            {isGM && <button type="button" aria-label="当前楼层设置" aria-expanded={floorMenuOpen}
+              title={`重命名、调整标高或删除「${activeFloor.name}」`}
+              onClick={() => setFloorMenuOpen(open => !open)}>⋯</button>}
+            {isGM && floorMenuOpen && <div className="sw-floor-menu-slot">
+              <FloorMenu
+                floor={activeFloor}
+                floorCount={doc.floors.length}
+                grid={grid}
+                onRename={name => { apply(() => store.renameFloor(activeFloor.id, name)) }}
+                onUpdateElevation={elevationMm => { apply(() => store.updateFloorElevation(activeFloor.id, elevationMm)) }}
+                onDelete={() => {
+                  const remaining = doc.floors.filter(f => f.id !== activeFloor.id).sort((a, b) => a.index - b.index)
+                  if (apply(() => store.deleteFloor(activeFloor.id)) && remaining[0]) changeFloor(remaining[0].id)
+                }}
+                onClose={() => setFloorMenuOpen(false)}
+              />
+            </div>}
+          </div>
           {isGM && <button type="button" onClick={addFloor}><Plus size={14} aria-hidden="true" /> 新增楼层</button>}
           {isGM && atlas && <button type="button" onClick={() => setModal('links')}>地图与入口</button>}
           {editingLayer && <button type="button" className="sw-exit-assembly" onClick={() => { setAssemblyFocus(null); editor.current?.fitToView() }}
@@ -4184,7 +5295,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       {show2D && isGM && <p className="sw-tool-hint">
         <span className="sw-hint-keys">{editingSightlines ? '拖动绘制遮挡线 · Esc 结束'
           : editingFluid ? `${fluidToolHints[editingFluid]} · Esc 结束`
-          : tool === 'prop' ? `${continuous || tokenStamp ? '连续' : '单次'}放置「${tokenStamp?.name ?? furniture?.label ?? stamp.label}」· ${rotateKey} 旋转 · Shift 反向 · Esc 退出`
+          : tool === 'prop' ? `${continuous || tokenStamp ? '连续' : '单次'}放置「${tokenStamp?.name ?? armedAsset?.name ?? furniture?.label ?? stamp.label}」· ${rotateKey} 旋转 · Shift 反向 · Esc 退出`
           : editingLocal ? '拖动绘制局部环境 · Esc 取消当前笔画' : tool === 'nature-brush' && !editingNature ? toolHints.select : activeHint} · 空格拖动平移</span>
         <span className="sw-hint-touch">{pointDraft ? '点按添加节点 · 点「完成绘制」结束'
           : editingSightlines ? '拖动绘制遮挡线' : editingFluid ? fluidToolHints[editingFluid]
@@ -4200,12 +5311,17 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             : '3D 点按地面 · Shift 拖刷 · 拖动平移 · 右拖环绕'} · Esc 取消</span>
           <span className="sw-hint-touch">{dragTerrain ? '单指拖刷 · 双指取消笔画并缩放' : '点按雕塑 · 单指平移 · 双指缩放'}</span>
         </> : <>
-          {tool === 'prop' ? `3D 点放 · ${tokenStamp?.name ?? furniture?.label ?? stamp.label} · ${placementModes[furniture ? 'ground' : placementMode]}`
+          {tool === 'prop' ? `3D 点放 · ${tokenStamp?.name ?? armedAsset?.name ?? furniture?.label ?? stamp.label} · ${placementModes[furniture ? 'ground' : placementMode]}`
             : corner ? `已选 (${corner.x / 1000}, ${corner.y / 1000}) 米，请点选对角` : '在地面上依次点选矩形的两个对角'}
           {' · 拖动平移 · 右拖环绕 · Esc 取消'}
         </>}
       </p> : show3D && !preparing && isGM && selectedProp && <p className="sw-tool-hint">3D 左拖所选物件移动 · 右拖环绕</p>}
     </div>
+
+    <FeedbackOverlay
+      alert={saveStatus.kind === 'error' ? null : (editError ?? packNotice)}
+      onDismissAlert={() => { setEditError(null); setPackNotice(null) }}
+    />
 
     {isGM && saveStatus.kind === 'temporary' && !temporaryNoticeDismissed && !packNotice && !editError &&
       <div className="sw-workspace-alert sw-modal-status" role="alert">
@@ -4214,13 +5330,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         <button className="sw-button" type="button" onClick={() => setTemporaryNoticeDismissed(true)}>知道了</button>
       </div>}
 
-    {isGM && packNotice && !editError && saveStatus.kind !== 'error' && <div className="sw-workspace-alert sw-modal-status" role="status">
-      <span>{packNotice}</span>
-      <button className="sw-button" type="button" onClick={() => setPackNotice(null)}>关闭</button>
-    </div>}
-
-    {isGM && (editError || saveStatus.kind === 'error') && <div className="sw-workspace-alert sw-error-banner" role="alert">
-      {saveStatus.kind === 'error' && <span>{saveConflict ? '保存冲突' : '保存失败'} · {saveStatus.message}</span>}
+    {isGM && saveStatus.kind === 'error' && <div className="sw-workspace-alert sw-error-banner" role="alert">
+      <span>{saveConflict ? '保存冲突' : '保存失败'} · {saveStatus.message}</span>
       {editError && <span>{editError}</span>}
       {saveConflict && <div className="sw-actions" role="group" aria-label="保存冲突处理">
         {onSaveCopy && <button type="button" className="sw-button sw-button-primary" disabled={atlas?.busy}
@@ -4228,8 +5339,40 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         <button type="button" className="sw-button" disabled={atlas?.busy} onClick={downloadBackup}>下载当前工程</button>
         {onExitAfterConflict && <button type="button" className="sw-button" disabled={atlas?.busy} onClick={returnHome}>返回首页</button>}
       </div>}
-      {editError && saveStatus.kind !== 'error' && <button className="sw-button" type="button" onClick={() => setEditError(null)}>关闭</button>}
     </div>}
+
+    <AssetImportDialog
+      open={unifiedImport.open}
+      defaultRoles={unifiedImport.defaultRoles}
+      allowPlaceOption={!unifiedImport.target}
+      onConfirmImport={handleConfirmUnifiedImport}
+      onClose={() => setUnifiedImport({ open: false })}
+    />
+
+    {editingPersonalAsset && <PackSwitchDialog title={`编辑个人素材 · ${editingPersonalAsset.name}`} onClose={() => setEditingPersonalAsset(null)}>
+      <PersonalAssetEditBody
+        item={editingPersonalAsset}
+        onSave={patch => {
+          const targetId = editingPersonalAsset.id
+          setEditingPersonalAsset(null)
+          return libraryAction(async () => {
+            await library.updateAsset(targetId, patch)
+            await refreshLibrary()
+            notifyToast('已更新个人素材用途与标签', { tone: 'info' })
+          })
+        }}
+        onDelete={() => {
+          const targetId = editingPersonalAsset.id
+          setEditingPersonalAsset(null)
+          void libraryAction(async () => {
+            await library.deleteAsset(targetId)
+            await refreshLibrary()
+            notifyToast('已从个人素材库移除', { tone: 'info' })
+          })
+        }}
+        onCancel={() => setEditingPersonalAsset(null)}
+      />
+    </PackSwitchDialog>}
 
     {modal && <Suspense fallback={<div className="sw-canvas-message sw-modal-loading" role="status">正在打开…</div>}>
       {modal === 'grid' ? <GridDialog view={floorView} store={store} onClose={() => setModal(null)} />

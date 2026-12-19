@@ -53,6 +53,39 @@ const assetBaseUrl = import.meta.env?.BASE_URL ?? '/'
 const heroModelDirectory = `${assetBaseUrl}assets/models/`
 const packAssetsDirectory = `${assetBaseUrl}assets/packs/`
 const heroModelFilename = /^[a-z0-9][a-z0-9._-]*\.glb$/i
+const archAssetSlotPattern = /^[a-z0-9][a-z0-9-]*$/i
+const builtinHeroRefPattern = /^builtin:([a-z0-9][a-z0-9._-]*)$/i
+const packArchRefPattern = /^([a-z0-9][a-z0-9-]*):arch\/([a-z0-9][a-z0-9-]*):(\d+)$/i
+const packModelRefPattern = /^([a-z0-9][a-z0-9-]*):(.+)$/
+
+export type ParsedPackAssetId =
+  | { source: 'builtin'; heroId: string }
+  | { source: 'arch'; packId: string; slot: string; index: number }
+  | { source: 'pack-model'; packId: string; file: string }
+
+export function parsePackAssetId(packAssetId: string | null | undefined): ParsedPackAssetId | null {
+  if (!packAssetId || typeof packAssetId !== 'string') return null
+  const trimmed = packAssetId.trim()
+  const builtinMatch = builtinHeroRefPattern.exec(trimmed)
+  if (builtinMatch) return { source: 'builtin', heroId: builtinMatch[1] }
+  const archMatch = packArchRefPattern.exec(trimmed)
+  if (archMatch) {
+    const [, packId, slot, rawIndex] = archMatch
+    const index = Number.parseInt(rawIndex, 10)
+    if (packIdPattern.test(packId) && archAssetSlotPattern.test(slot) && Number.isSafeInteger(index) && index >= 0) {
+      return { source: 'arch', packId, slot, index }
+    }
+    return null
+  }
+  const modelMatch = packModelRefPattern.exec(trimmed)
+  if (modelMatch) {
+    const [, packId, file] = modelMatch
+    if (packIdPattern.test(packId) && packModelPath.test(file)) {
+      return { source: 'pack-model', packId, file }
+    }
+  }
+  return null
+}
 const millimeters = z.number().int().positive()
 const heroModelEntrySchema = z.object({
   id: z.string().min(1),
@@ -98,32 +131,72 @@ const fittedGlbTemplates = new WeakMap<ResourceTracker, WeakMap<THREE.Group, Map
 const rigidGlbScenes = new WeakMap<THREE.Group, boolean>()
 const { onBeforeRender, onAfterRender, onBeforeShadow, onAfterShadow } = THREE.Object3D.prototype
 
-function pickVariant(file: string, variants: readonly string[] | undefined, pattern: RegExp, seed?: string | number): string | null {
+function pickVariant(
+  file: string, variants: readonly string[] | undefined, pattern: RegExp, seed?: string | number, modelVariant?: number | null,
+): string | null {
   const candidates = variants?.length ? variants.filter(item => pattern.test(item)) : (pattern.test(file) ? [file] : [])
   if (!candidates.length) return null
+  if (modelVariant !== undefined && modelVariant !== null && Number.isInteger(modelVariant) && modelVariant >= 0) {
+    return candidates[modelVariant % candidates.length]
+  }
   if (candidates.length === 1 || seed === undefined) return candidates[0]
   const index = Math.floor(seededRandom(seed)() * candidates.length) % candidates.length
   return candidates[index]
 }
 
 export function resolveBuiltinHeroModelUrl(
-  category: PropV2['category'], packId: string, manifest: HeroModelManifest, seed?: string | number,
+  category: PropV2['category'], packId: string, manifest: HeroModelManifest, seed?: string | number, modelVariant?: number | null,
 ): string | null {
   const matches = manifest.models.filter(model => model.category === category && (heroModelFilename.test(model.file)
     || Boolean(model.variants?.some(item => heroModelFilename.test(item)))))
   const match = matches.find(model => model.packIds?.includes(packId)) ?? matches.find(model => model.packIds === undefined)
   if (!match) return null
-  const chosen = pickVariant(match.file, match.variants, heroModelFilename, seed)
+  const chosen = pickVariant(match.file, match.variants, heroModelFilename, seed, modelVariant)
   return chosen ? heroModelDirectory + chosen : null
 }
 
-function resolvePackOverlayModelUrl(
-  category: PropV2['category'], packId: string, manifest: PackAssetManifest, seed?: string | number,
+export function resolvePackOverlayModelUrl(
+  category: PropV2['category'], packId: string, manifest: PackAssetManifest, seed?: string | number, modelVariant?: number | null,
 ): string | null {
   const match = manifest.models.find(model => model.category === category)
   if (!match) return null
-  const chosen = pickVariant(match.file, match.variants, packModelPath, seed)
+  const chosen = pickVariant(match.file, match.variants, packModelPath, seed, modelVariant)
   return chosen ? `${packAssetsDirectory}${packId}/${chosen}` : null
+}
+
+export function resolveExplicitModelUrl(
+  prop: Pick<PropV2, 'id' | 'packAssetId' | 'modelVariant' | 'modelSeed'>,
+  packManifests: ReadonlyMap<string, PackAssetManifest | null | undefined>,
+  builtinManifest?: HeroModelManifest | null,
+): string | null {
+  const parsed = parsePackAssetId(prop.packAssetId)
+  if (!parsed) return null
+  const seed = prop.modelSeed ?? prop.id
+  if (parsed.source === 'builtin') {
+    if (!builtinManifest) return null
+    const heroId = parsed.heroId
+    const match = builtinManifest.models.find(model =>
+      model.id === heroId || model.id === `hero-${heroId}` || model.category === heroId)
+    if (!match) return null
+    const chosen = pickVariant(match.file, match.variants, heroModelFilename, seed, prop.modelVariant)
+    return chosen ? heroModelDirectory + chosen : null
+  }
+  if (parsed.source === 'arch') {
+    const manifest = packManifests.get(parsed.packId)
+    const variants = manifest?.architecture?.[parsed.slot]
+    if (!variants?.length) return null
+    const chosen = variants[parsed.index % variants.length]
+    return packModelPath.test(chosen) ? `${packAssetsDirectory}${parsed.packId}/${chosen}` : null
+  }
+  const manifest = packManifests.get(parsed.packId)
+  if (manifest && prop.modelVariant !== undefined && prop.modelVariant !== null && Number.isInteger(prop.modelVariant) && prop.modelVariant >= 0) {
+    const match = manifest.models.find(model => model.file === parsed.file || model.variants?.includes(parsed.file))
+    if (match) {
+      const chosen = pickVariant(match.file, match.variants, packModelPath, seed, prop.modelVariant)
+      if (chosen) return `${packAssetsDirectory}${parsed.packId}/${chosen}`
+    }
+  }
+  return `${packAssetsDirectory}${parsed.packId}/${parsed.file}`
 }
 
 export function getInstalledAssetPacks(): ReadonlySet<string> {
@@ -252,7 +325,7 @@ function allowsPackModel(prop: PropV2): boolean {
 }
 
 function allowsBuiltinHeroModel(prop: PropV2): boolean {
-  return allowsPackModel(prop) && !prop.modelAssetId && !prop.textureAssetId && !prop.sideTextureAssetId && !prop.tint
+  return allowsPackModel(prop) && !prop.modelAssetId && !prop.textureAssetId && !prop.sideTextureAssetId
 }
 
 /** Warm only the built-ins that can replace a procedural build in this filtered view. */
@@ -261,39 +334,60 @@ export async function preloadBuiltinHeroModels(
   prepare?: (prototype: THREE.Group) => void,
 ): Promise<void> {
   const resolvePack = makePackResolver(pack, packs)
-  const items = new Map<string, Map<PropV2['category'], Set<string | number>>>()
+  const items = new Map<string, Map<PropV2['category'], Set<string>>>()
+  const explicitProps: PropV2[] = []
+  const neededPackManifests = new Set<string>()
+  let needBuiltinManifest = false
   for (const prop of view.props) {
+    if (!allowsBuiltinHeroModel(prop)) continue
+    const explicit = parsePackAssetId(prop.packAssetId)
+    if (explicit) {
+      explicitProps.push(prop)
+      if (explicit.source === 'builtin') needBuiltinManifest = true
+      else neededPackManifests.add(explicit.packId)
+      continue
+    }
     const effectivePack = resolvePack(prop.packId)
-    if (!allowsBuiltinHeroModel(prop) || !effectivePack.canUseCachedModel?.(prop)) continue
+    if (!effectivePack.canUseCachedModel?.(prop)) continue
     const effectivePackId = prop.packId ?? view.packId
+    neededPackManifests.add(effectivePackId)
+    needBuiltinManifest = true
     let byCategory = items.get(effectivePackId)
     if (!byCategory) {
       byCategory = new Map()
       items.set(effectivePackId, byCategory)
     }
-    let seeds = byCategory.get(prop.category)
-    if (!seeds) {
-      seeds = new Set()
-      byCategory.set(prop.category, seeds)
+    let keys = byCategory.get(prop.category)
+    if (!keys) {
+      keys = new Set()
+      byCategory.set(prop.category, keys)
     }
-    seeds.add(prop.modelSeed ?? prop.id)
+    keys.add(JSON.stringify([prop.modelSeed ?? prop.id, prop.modelVariant ?? null]))
   }
-  if (!items.size) return
+  if (!items.size && !explicitProps.length) return
   const packManifests = new Map<string, PackAssetManifest | null>()
-  const packRequests = [...items.keys()].map(async packId => {
+  const packRequests = [...neededPackManifests].map(async packId => {
     const req = getPackAssetManifest(packId)
     packManifests.set(packId, req ? await req : null)
   })
-  const request = getBuiltinHeroManifest()
+  const request = needBuiltinManifest ? getBuiltinHeroManifest() : undefined
   const [manifest] = await Promise.all([request ?? Promise.resolve(null), ...packRequests])
   if (request && request !== builtinHeroManifest) return
   const urls = new Set<string>()
+  for (const prop of explicitProps) {
+    const parsed = parsePackAssetId(prop.packAssetId)
+    if (!parsed) continue
+    if (parsed.source !== 'builtin' && !isPackAssetInstalled(parsed.packId)) continue
+    const url = resolveExplicitModelUrl(prop, packManifests, manifest)
+    if (url) urls.add(url)
+  }
   for (const [packId, byCategory] of items) {
     const overlay = packManifests.get(packId)
-    for (const [category, seeds] of byCategory) {
-      for (const seed of seeds) {
-        const url = (overlay && resolvePackOverlayModelUrl(category, packId, overlay, seed))
-          ?? (manifest && resolveBuiltinHeroModelUrl(category, packId, manifest, seed))
+    for (const [category, keys] of byCategory) {
+      for (const key of keys) {
+        const [seed, modelVariant] = JSON.parse(key) as [string | number, number | null]
+        const url = (overlay && resolvePackOverlayModelUrl(category, packId, overlay, seed, modelVariant))
+          ?? (manifest && resolveBuiltinHeroModelUrl(category, packId, manifest, seed, modelVariant))
         if (url) urls.add(url)
       }
     }
@@ -771,6 +865,47 @@ export function clonePackAssetScene(scene: THREE.Group, tracker: ResourceTracker
   return model as THREE.Group
 }
 
+export function applyTintToModel(model: THREE.Object3D, tint: string, tracker: ResourceTracker): void {
+  const tintColor = new THREE.Color(tint)
+  const cloned = new WeakMap<THREE.Material, THREE.Material>()
+  const tintMaterial = (source: THREE.Material): THREE.Material => {
+    const existing = cloned.get(source)
+    if (existing) return existing
+    const copy = tracker.trackMaterial(source.clone())
+    if ('color' in copy && copy.color instanceof THREE.Color) {
+      copy.color.multiply(tintColor)
+    }
+    copy.userData.tinted = true
+    cloned.set(source, copy)
+    return copy
+  }
+  model.traverse(node => {
+    if (!(node instanceof THREE.Mesh)) return
+    node.material = Array.isArray(node.material) ? node.material.map(tintMaterial) : tintMaterial(node.material)
+  })
+}
+
+function attachCandleGlowCue(model: THREE.Object3D, prop: PropV2, tracker: ResourceTracker): void {
+  if (prop.category !== 'candle-cluster') return
+  const bounds = new THREE.Box3().setFromObject(model)
+  const topY = !bounds.isEmpty() && Number.isFinite(bounds.max.y) ? bounds.max.y : Math.max(0.18, prop.sizeMm.height / 1000)
+  const color = prop.glow?.color ?? '#ffba66'
+  const glowMaterial = tracker.trackMaterial(new THREE.MeshBasicMaterial({
+    color,
+    transparent: true,
+    opacity: 0.72,
+    depthWrite: false,
+  }))
+  const glowGeometry = tracker.trackGeometry(new THREE.SphereGeometry(Math.max(0.025, Math.min(0.075, topY * 0.14)), 8, 6))
+  const cue = new THREE.Mesh(glowGeometry, glowMaterial)
+  cue.name = 'candle-glow-cue'
+  cue.position.set(0, topY + 0.015, 0)
+  cue.castShadow = false
+  cue.receiveShadow = false
+  cue.userData.ignorePlacement = true
+  model.add(cue)
+}
+
 function buildBuiltinHeroModel(
   scene: THREE.Group, prop: PropV2, tracker: ResourceTracker, pack: ThreeThemePack,
   weatheringLevel: WeatheringLevel, weathering: number,
@@ -784,47 +919,74 @@ function buildBuiltinHeroModel(
     rigid = hasRigidModelNodes(scene)
     rigidGlbScenes.set(scene, rigid)
   }
-  if (!rigid) return normalizeLoadedGlbScene(clone(), prop.sizeMm)
+  if (!rigid) {
+    const animated = normalizeLoadedGlbScene(clone(), prop.sizeMm)
+    if (prop.tint) applyTintToModel(animated, prop.tint, tracker)
+    if (prop.category === 'candle-cluster') attachCandleGlowCue(animated, prop, tracker)
+    return animated
+  }
   const model = fitGlbTemplate(scene, tracker, prop.sizeMm, clone, cacheKey)
   if (prop.modelSeed !== undefined && palette?.builtinMaterialMultiplier) model.traverse(node => {
     if (!(node instanceof THREE.Mesh) || Array.isArray(node.material)) return
     const factors = palette.builtinMaterialMultiplier?.(prop, node.material.name)
     if (factors) node.material = colorBuiltinMaterial(node.material, factors, tracker)
   })
+  if (prop.tint) applyTintToModel(model, prop.tint, tracker)
+  if (prop.category === 'candle-cluster') attachCandleGlowCue(model, prop, tracker)
   return model
 }
 
 function mountBuiltinHeroModel(
   group: PropNode3D, prop: PropV2, packId: string, tracker: ResourceTracker,
   pack: ThreeThemePack, weatheringLevel: WeatheringLevel, weathering: number,
+  addLight: (group: THREE.Object3D, light: BuiltPropLight) => void,
   onReplaced?: (object: THREE.Object3D) => void,
 ): void {
-  const packRequest = getPackAssetManifest(packId)
-  const manifestRequest = getBuiltinHeroManifest()
-  if (!packRequest && !manifestRequest) return
+  const explicit = parsePackAssetId(prop.packAssetId)
+  const targetPackId = explicit && explicit.source !== 'builtin' ? explicit.packId : packId
+  const packRequest = explicit?.source === 'builtin' ? undefined : getPackAssetManifest(targetPackId)
+  const manifestRequest = explicit && explicit.source !== 'builtin' ? undefined : getBuiltinHeroManifest()
+  const directPackModelUrl = explicit?.source === 'pack-model' && isPackAssetInstalled(explicit.packId)
+    ? `${packAssetsDirectory}${explicit.packId}/${explicit.file}` : undefined
+  if (!packRequest && !manifestRequest && !directPackModelUrl) return
   const seed = prop.modelSeed ?? prop.id
   void Promise.all([packRequest ?? Promise.resolve(null), manifestRequest ?? Promise.resolve(null)]).then(async ([overlay, manifest]) => {
     if (tracker.isDisposed() || retired.has(group)) return
     if (manifestRequest && builtinHeroManifest !== manifestRequest) return
-    if (packRequest && packManifestRequests.get(packId) !== packRequest) return
-    const url = (overlay && resolvePackOverlayModelUrl(prop.category, packId, overlay, seed))
-      ?? (manifest && resolveBuiltinHeroModelUrl(prop.category, packId, manifest, seed))
+    if (packRequest && packManifestRequests.get(targetPackId) !== packRequest) return
+    let url: string | null = null
+    if (explicit) {
+      if (explicit.source !== 'builtin' && !isPackAssetInstalled(explicit.packId)) return
+      const map = new Map<string, PackAssetManifest | null>([[targetPackId, overlay]])
+      url = resolveExplicitModelUrl(prop, map, manifest)
+    } else {
+      url = (overlay && resolvePackOverlayModelUrl(prop.category, packId, overlay, seed, prop.modelVariant))
+        ?? (manifest && resolveBuiltinHeroModelUrl(prop.category, packId, manifest, seed, prop.modelVariant))
+    }
     if (!url) return
     const scene = await loadBuiltinHeroScene(url)
     if (!scene || tracker.isDisposed() || retired.has(group)
       || (manifestRequest && builtinHeroManifest !== manifestRequest)
-      || (packRequest && packManifestRequests.get(packId) !== packRequest)
-      || pack.canUseCachedModel?.(prop) === false) return
+      || (packRequest && packManifestRequests.get(targetPackId) !== packRequest)
+      || (!explicit && pack.canUseCachedModel?.(prop) === false)) return
     const model = tracker.trackObject(buildBuiltinHeroModel(scene, prop, tracker, pack, weatheringLevel, weathering))
     const fallbacks = group.children.filter(child => !(child instanceof THREE.Light))
+    let hasLight = group.children.some(child => child instanceof THREE.Light)
     group.add(model)
     for (const fallback of fallbacks) {
       const lights: THREE.Light[] = []
       fallback.traverse(node => { if (node instanceof THREE.Light) lights.push(node) })
       // The mounted light pool holds references to the original point lights.
-      for (const light of lights) group.attach(light)
+      for (const light of lights) {
+        group.attach(light)
+        hasLight = true
+      }
       fallback.removeFromParent()
       onReplaced?.(fallback)
+    }
+    if (prop.category === 'candle-cluster' && !hasLight && !prop.glow) {
+      const height = Math.max(0.15, prop.sizeMm.height / 1000)
+      addLight(group, { x: 0, y: height * 0.92, z: 0, color: '#ffba66', distance: 3.2, intensity: 1.05, flicker: 0.42 })
     }
     group.userData.animators = []
     group.userData.entity.tier = 'A'
@@ -895,15 +1057,17 @@ export function buildPropNode(
   const texture = embedded ? undefined : loadTexture()
   // A quality change often remounts thousands of already decoded objects. Do not build
   // and upload a second procedural scene only to replace it on the next microtask.
+  const explicit = parsePackAssetId(prop.packAssetId)
   const builtinCandidate = allowsBuiltinHeroModel(prop) && !tracker.isDisposed()
-  const packAllowsBuiltin = builtinCandidate && effectivePack.canUseCachedModel?.(prop)
+  const packAllowsBuiltin = builtinCandidate && (Boolean(explicit) || effectivePack.canUseCachedModel?.(prop))
   const builtin = builtinCandidate && packAllowsBuiltin !== false
   const seed = prop.modelSeed ?? prop.id
-  const readyOverlay = builtin && packAllowsBuiltin ? readyPackManifests.get(effectivePackId) : undefined
   const readyUrl = builtin && packAllowsBuiltin
-    ? ((readyOverlay && resolvePackOverlayModelUrl(prop.category, effectivePackId, readyOverlay, seed))
-      ?? (readyManifest && resolveBuiltinHeroModelUrl(prop.category, effectivePackId, readyManifest, seed))
-      ?? null)
+    ? (explicit
+      ? resolveExplicitModelUrl(prop, readyPackManifests, readyManifest)
+      : ((readyPackManifests.get(effectivePackId) && resolvePackOverlayModelUrl(prop.category, effectivePackId, readyPackManifests.get(effectivePackId)!, seed, prop.modelVariant))
+        ?? (readyManifest && resolveBuiltinHeroModelUrl(prop.category, effectivePackId, readyManifest, seed, prop.modelVariant))
+        ?? null))
     : null
   const ready = readyUrl && readyModels.get(readyUrl)
   const model = ready && buildBuiltinHeroModel(ready, prop, tracker, effectivePack, weatheringLevel, weathering)
@@ -979,9 +1143,13 @@ export function buildPropNode(
   if (prop.glow && !emitsLight) {
     addLight(group, { x: 0, y: Math.max(0.1 / scale, height * 0.75), z: 0, color: prop.glow.color,
       distance: Math.max(0.1, prop.glow.radiusMm / 1000), intensity: prop.glow.intensity, flicker: prop.glow.flicker })
+    emitsLight = true
+  } else if (prop.category === 'candle-cluster' && model && !emitsLight) {
+    addLight(group, { x: 0, y: Math.max(0.1 / scale, height * 0.92), z: 0, color: '#ffba66',
+      distance: 3.2, intensity: 1.05, flicker: 0.42 })
   }
   if (builtin && !model) {
-    mountBuiltinHeroModel(group, prop, effectivePackId, tracker, effectivePack, weatheringLevel, weathering,
+    mountBuiltinHeroModel(group, prop, effectivePackId, tracker, effectivePack, weatheringLevel, weathering, addLight,
       built?.ownsDrawResources ? onReplaced : undefined)
   }
   return tracker.trackObject(group, !!built)
