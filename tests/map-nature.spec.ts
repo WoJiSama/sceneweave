@@ -1,12 +1,12 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 
 type MetrePoint = readonly [number, number]
 const width = 12
 const height = 8
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
-const tabs = (page: Page) => page.getByRole('navigation', { name: '编辑类别' })
+const tabs = (page: Page) => page.locator('.sw-workspace')
 const terrainPanel = (page: Page) => page.getByRole('region', { name: '自然地表', exact: true })
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
@@ -78,7 +78,7 @@ async function playerImagePixel(page: Page, point: MetrePoint) {
 test('edits the current floor, keeps a single brush edit, and shares seasons with Atmosphere', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 810 })
   await openMap(page)
-  await button(page, '工具：地形').click()
+  await chooseMapTool(page, '地形')
   const panel = terrainPanel(page)
   const toggle = panel.getByLabel('启用本层自然地表')
   await button(page, '适应画布').click()
@@ -110,7 +110,7 @@ test('edits the current floor, keeps a single brush edit, and shares seasons wit
   await panel.getByLabel('草尖颜色').fill('#d9a852')
   await tabs(page).getByRole('button', { name: '场景', exact: true }).click()
   await page.getByRole('combobox', { name: '季节', exact: true }).selectOption('summer')
-  await tabs(page).getByRole('button', { name: '属性', exact: true }).click()
+  await tabs(page).getByRole('button', { name: '返回工具', exact: true }).click()
   await expect(panel.getByLabel('地表季节')).toHaveValue('summer')
   const summer = (await blueprint(page)).floors[0].nature!
   expect(summer.grass).toMatchObject({ heightMm: 800, tipColor: '#d9a852' })
@@ -157,7 +157,7 @@ test('previews slider and precision input locally, commits once, and reuses grou
     return { tiles: performance.getEntriesByName('terrain-tile-painted').length, frames: performance.getEntriesByName('terrain-frame').length }
   })
   await openMap(page)
-  await button(page, '工具：地形').click()
+  await chooseMapTool(page, '地形')
   await button(page, '适应画布').click()
   const panel = terrainPanel(page)
   await panel.getByLabel('启用本层自然地表').check()
@@ -228,7 +228,7 @@ test('previews slider and precision input locally, commits once, and reuses grou
   expect(afterPan.tiles).toBe(beforePan.tiles)
 
   // The live relief overlay must not invalidate all grass and soil tiles on each move.
-  await button(page, '工具：雕塑').click()
+  await chooseMapTool(page, '雕塑')
   await button(page, '山脊').click()
   const beforeBrush = await counts()
   await page.mouse.move(canvas.x + canvas.width * 0.4, canvas.y + canvas.height / 2)
@@ -244,7 +244,7 @@ test('previews slider and precision input locally, commits once, and reuses grou
 
 test('keeps the player mask opaque in the natural raster and undoes generated height and a sculpt separately', async ({ page }) => {
   await openMap(page)
-  await button(page, '工具：地形').click()
+  await chooseMapTool(page, '地形')
   const panel = terrainPanel(page)
   const location = [6.3, 4.4] as const
   await button(page, '适应画布').click()
@@ -255,12 +255,12 @@ test('keeps the player mask opaque in the natural raster and undoes generated he
   await drag(page, [location])
   expect(await playerImagePixel(page, location)).not.toEqual(before)
 
-  await button(page, '工具：遮罩').click()
+  await chooseMapTool(page, '遮罩')
   await drag(page, [[4, 2], [8, 6]])
   const masked = await playerImagePixel(page, location)
   expect(masked).not.toEqual(before)
   expect(masked[3]).toBe(255)
-  await button(page, '工具：地形').click()
+  await chooseMapTool(page, '地形')
   await panel.getByRole('button', { name: '地表画笔' }).click()
   await panel.getByLabel('画笔用途').selectOption('erase')
   await drag(page, [location])
@@ -277,7 +277,7 @@ test('keeps the player mask opaque in the natural raster and undoes generated he
   await panel.getByRole('button', { name: '生成起伏' }).click()
   const generated = (await blueprint(page)).floors[0].heightfield
   expect(generated?.rleMm.length).toBeGreaterThan(2)
-  await button(page, '工具：雕塑').click()
+  await chooseMapTool(page, '雕塑')
   await drag(page, [[9.1, 4.4], [10.3, 4.4]])
   expect((await blueprint(page)).floors[0].heightfield).not.toEqual(generated)
   await button(page, '撤销').click()
@@ -294,8 +294,7 @@ test('keeps the player mask opaque in the natural raster and undoes generated he
 test('can adjust vegetation and arm the nature brush from the narrow panel', async ({ page, browserName }) => {
   await page.setViewportSize({ width: 390, height: 820 })
   await openMap(page)
-  await button(page, '面板').click()
-  await button(page, '工具：地形').click()
+  await chooseMapTool(page, '地形')
   const panel = terrainPanel(page)
   await panel.getByLabel('启用本层自然地表').check()
   const parameters = panel.getByText('植被、风与地表状态', { exact: true })
@@ -327,7 +326,7 @@ test('can adjust vegetation and arm the nature brush from the narrow panel', asy
   await panel.getByRole('button', { name: '地表画笔' }).click()
   await expect(panel.getByLabel('画笔用途')).toBeVisible()
   expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true)
-  await button(page, '面板').click()
+  await button(page, '收起工具设置').click()
   await expect(panel).toHaveCount(0)
   await expect(page.getByLabel('编辑战术地图')).toHaveAttribute('data-tool', 'nature-brush')
   await button(page, '适应画布').click()

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
@@ -29,7 +29,7 @@ async function newInn(page: Page) {
     box.x + box.width / 2 + (x - 6) * scale, box.y + box.height / 2 + (y - 4) * scale, { steps: 6 })
   return {
     async room(x: number, y: number, endX: number, endY: number, name: string) {
-      await button(page, '工具：房间').click()
+      await chooseMapTool(page, '房间')
       await move(x, y)
       await page.mouse.down()
       await move(endX, endY)
@@ -73,11 +73,11 @@ test('opens public and secret shared doors, stamps furniture atomically and down
   await page.getByRole('region', { name: '所选房间' }).getByLabel('本房间可见性').selectOption('gm')
   await button(page, '开暗门通往「账房」').click()
   await expect(page.getByLabel('秘密门窗', { exact: true })).toBeChecked()
-  await button(page, '工具：门').click()
+  await chooseMapTool(page, '门')
   await inn.place(4, 7)
-  await button(page, '工具：窗').click()
+  await chooseMapTool(page, '窗')
   await inn.place(1, 3)
-  await button(page, '工具：选择').click()
+  await chooseMapTool(page, '选择')
   await inn.place(3.5, 4)
   await button(page, '布置家具').click()
   await button(page, '长桌双凳').click()
@@ -98,6 +98,7 @@ test('opens public and secret shared doors, stamps furniture atomically and down
   expect(await blueprint(page)).toEqual(furnished)
   await button(page, '玩家图').click()
   const before = await playerPng(page)
+  await chooseMapTool(page, '物件')
   await button(page, '库房货堆').click()
   await inn.place(9, 5.5)
   await expect(page.locator('.sw-map-counts')).toContainText('物件 6')
@@ -179,7 +180,7 @@ test('locates a public door onto a hidden room and hides it with one undoable ed
   await inn.room(1, 1, 7, 7, '大厅')
   await inn.room(7, 1, 11, 4, '秘密库房')
   await button(page, '开门通往「大厅」').click()
-  await button(page, '工具：选择').click()
+  await chooseMapTool(page, '选择')
   await inn.place(9, 2)
   await page.getByRole('region', { name: '所选房间' }).getByLabel('本房间可见性').selectOption('gm')
   await button(page, '场景').click()

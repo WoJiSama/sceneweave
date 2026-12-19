@@ -3,7 +3,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, unzipSync } from 'fflate'
 import type { TokenDesign } from '../src/v2/core/miniature.js'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { createBlankMap, openBlueprint, openCrawler } from './home-actions'
+import { chooseMapTool, createBlankMap, openBlueprint, openCrawler } from './home-actions'
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
   await openBlueprint(page)
@@ -55,7 +55,7 @@ test('places two library miniatures with independent poses, footprint rules, and
   await starter.getByRole('button', { name: '创建地图' }).click()
   const canvas = page.getByLabel('编辑战术地图')
   await expect(canvas).toBeVisible()
-  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
+  await chooseMapTool(page, '物件')
   const picker = page.getByRole('combobox', { name: '个人棋子库', exact: true })
   await picker.selectOption({ label: '岩甲兽' })
   const arm = page.getByRole('button', { name: '在地图上放置', exact: true })
@@ -169,7 +169,7 @@ test('returns from the workshop to the original floor and keeps placement separa
   await createBlankMap(page)
   await button('新增楼层').click()
   const before = await blueprint(page)
-  await button('工具：物件').click()
+  await chooseMapTool(page, '物件')
   await button('去棋子工坊制作').click()
   await button('存入并回地图落子').click({ timeout: 30_000 })
   await expect(button('结束落子 · 岩甲兽')).toBeVisible({ timeout: 30_000 })

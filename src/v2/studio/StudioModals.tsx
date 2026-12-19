@@ -594,14 +594,37 @@ function BlueprintDialog({ doc, onClose, onApplyBlueprint }: StudioBlueprintModa
   )
 }
 
-export function StudioShortcutsModal({ onClose }: { onClose: () => void }) {
+import { defaults, movement, usableKey, type Bindings, type MoveKey } from './use-map-navigation.js'
+
+export function StudioShortcutsModal({ onClose, bindings, onBindings }: {
+  onClose: () => void
+  bindings: Bindings
+  onBindings: (value: Bindings) => void
+}) {
+  function update(value: Bindings) {
+    onBindings(value)
+    try { localStorage.setItem('sceneweave.navigation', JSON.stringify(value)) } catch { /* session only */ }
+  }
   return <StudioDialog title="快捷键与操作指南" onClose={onClose}>
-    <h3 className="sw-shortcuts-heading">2D 绘图工具</h3>
+    <h3 className="sw-shortcuts-heading">2D / 3D 镜头移动</h3>
     <dl className="sw-tool-shortcuts">
-      {[
-        ['V', '选择'], ['R', '房间'], ['W', '墙体'], ['D', '门'], ['F', '窗'], ['G', '地形'], ['A', '水域'],
-        ['P', '道路'], ['T', '地形雕塑'], ['O', '物件'], ['B', '撒点'], ['L', '光源'], ['M', '遮罩'], ['N', '注记'],
-      ].map(([key, tool]) => <div key={key}><dt><kbd>{key}</kbd></dt><dd>{tool}</dd></div>)}
+      {(Object.keys(movement) as MoveKey[]).map(key => <div key={key}><dt>
+        <select aria-label={movement[key]} value={bindings[key]} onChange={event => {
+          const next = event.currentTarget.value
+          const old = (Object.keys(movement) as MoveKey[]).find(k => bindings[k] === next)
+          update({ ...bindings, ...(old && { [old]: bindings[key] }), [key]: next })
+        }}>{[...'abcdefghijklmnopqrstuvwxyz'].filter(letter => usableKey.test(letter)).map(letter =>
+          <option key={letter} value={letter}>{letter.toUpperCase()}</option>)}</select>
+      </dt><dd>{movement[key]}</dd></div>)}
+    </dl>
+    <button type="button" className="sw-button" onClick={() => update(defaults)}>恢复默认</button>
+    <p className="sw-muted">Shift 加速，升降仅用于 3D。分屏跟随最后操作的一侧。左拖平移，右拖环绕沙盘，先选中物件再拖动可移动它。</p>
+    <dl className="sw-shortcuts">
+      <dt>1 – 8 / 长按 Tab</dt><dd>选择、室内建筑、室外环境、区域规划、批量生成、建筑库、物品库、主持人</dd>
+      <dt>F / 双击 · Home</dt><dd>聚焦所选对象 · 查看全图</dd>
+      <dt>反斜杠</dt><dd>收起或展开侧栏</dd>
+      <dt>V / G / P / T</dt><dd>选择、地形、道路、地形雕塑</dd>
+      <dt>O / B / L / M / N</dt><dd>物件、撒点、光源、遮罩、注记</dd>
     </dl>
     <h3 className="sw-shortcuts-heading">绘制与编辑</h3>
     <dl className="sw-shortcuts">
@@ -614,14 +637,14 @@ export function StudioShortcutsModal({ onClose }: { onClose: () => void }) {
       <dt>草稿</dt><dd>切换工具后可继续逐点绘制。完成后才会保存、导出，离开地图会丢弃草稿。</dd>
       <dt>Alt</dt><dd>按住绕过普通吸附，门窗仍须附墙</dd>
       <dt>Shift</dt><dd>绘制线段时锁定 45° 倍角（含 90° 正交），拖动物件旋转手柄时按 15° 对齐</dd>
-      <dt>Shift + 点击</dt><dd>增减选中项，拖动空白处可框选</dd>
+      <dt>Shift + 点击</dt><dd>增减选中项，Ctrl 拖动框选</dd>
       <dt>Delete</dt><dd>删除选中的顶点或实体</dd>
       <dt>Ctrl + Z / Y</dt><dd>撤销 / 重做</dd>
       <dt>Ctrl + C / V / D</dt><dd>复制 / 粘贴 / 创建副本</dd>
     </dl>
     <h3 className="sw-shortcuts-heading">视图与素材</h3>
     <dl className="sw-shortcuts">
-      <dt>1 / 2 / 3</dt><dd>切换平面、分屏、沙盘</dd>
+      <dt>Shift + 1 / 2 / 3</dt><dd>切换平面、分屏、沙盘</dd>
       <dt>空格 + 拖动</dt><dd>平移 2D 画布</dd>
       <dt>Shift + 拖动</dt><dd>在 3D 沙盘中移动所选物件。使用雕塑时连续拖刷地形。</dd>
       <dt>Alt + 拖动</dt><dd>雕塑时临时转动 3D 视角，松开后继续使用当前笔刷。</dd>

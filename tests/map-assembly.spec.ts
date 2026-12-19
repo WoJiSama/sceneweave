@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync } from 'fflate'
 import { createBlankWorld, WorldStore, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { exportMapArchive } from '../src/v2/storage/map-archive.js'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 
 const floorId = 'ground'
 test.use({ actionTimeout: 12_000 })
@@ -95,7 +95,7 @@ test('places and edits an inn on a street, detaches it for delivery, and compose
   await row.getByRole('button', { name: '进入内部编辑' }).click()
   await expect(button('2F')).toHaveAttribute('aria-pressed', 'true')
   await expect(page.getByRole('button', { name: /退出建筑/ })).toBeVisible()
-  await button('工具：道路').click()
+  await chooseMapTool(page, '道路')
   await page.getByLabel('编辑战术地图').click()
   await button('玩家').click()
   await expect(page.getByRole('button', { name: /退出建筑|草稿/ })).toHaveCount(0)
@@ -103,7 +103,8 @@ test('places and edits an inn on a street, detaches it for delivery, and compose
   await expect(page.getByRole('button', { name: /退出建筑/ })).toBeVisible()
   await expect(button('完成绘制')).toHaveAttribute('title', '已画 1 点')
   await button('取消绘制').click()
-  await button('工具：物件').click()
+  await chooseMapTool(page, '物件')
+  await page.getByLabel('连续放置').check()
   await button('木架长桌').click()
   await page.locator('.sw-canvas2d').click()
   const edited = await blueprint(page)

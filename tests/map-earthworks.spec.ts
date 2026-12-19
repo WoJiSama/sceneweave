@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { addRoomWithSharedWalls, createBlankWorld, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { sampleHeightfieldMm } from '../src/v2/terrain/index.js'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const lakes = (doc: WorldDocumentV2) => doc.terrainAreas.filter(a => a.kind === 'water')
@@ -103,7 +103,7 @@ test('fills separate basins on a legacy floor, edits one water bed and undoes th
     } })
   }
   expect(filled.floors).toEqual(dug.floors)
-  await button(page, '工具：选择').click()
+  await chooseMapTool(page, '选择')
   await stroke(3, 4)
   await metres(page, '视觉深度', 1.2)
   const edited = await blueprint(page)
@@ -144,7 +144,7 @@ test('grades only the chosen public pad and room, leaving private and locked tar
     { ...ground, id: 'locked', priority: 3, polygonMm: rectangle(4000, 5000), layerId: 'protected' },
   )
   const { canvas, stroke } = await legacyMap(page, doc)
-  await button(page, '工具：选择').click()
+  await chooseMapTool(page, '选择')
   await stroke(10, 4)
   await canvas.press('t')
   await page.getByText('工程整地', { exact: true }).click()

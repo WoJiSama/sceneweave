@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync } from 'fflate'
-import { createBlankMap } from './home-actions'
+import { chooseMapTool, createBlankMap } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const saved = (page: Page) => page.getByText('已存此浏览器', { exact: true })
@@ -15,7 +15,7 @@ async function rename(page: Page, name: string) {
 test('keeps the next room default separate and applies it to the selected room explicitly', async ({ page }) => {
   await page.goto('./')
   await createBlankMap(page)
-  await button(page, '工具：房间').click()
+  await chooseMapTool(page, '房间')
   const canvas = page.getByLabel('编辑战术地图')
   const box = (await canvas.boundingBox())!
   await page.mouse.move(box.x + box.width * .3, box.y + box.height * .32)
@@ -136,8 +136,8 @@ test.describe('touch map editing', () => {
     await button(page, '描示范底图').tap()
     const canvas = page.getByLabel('编辑战术地图')
     const guide = page.getByRole('region', { name: '河畔旅店制图练习' })
-    const drawer = page.getByRole('complementary', { name: '编辑面板' })
-    const panel = button(page, '面板')
+    const drawer = page.getByRole('complementary', { name: '工具设置' })
+    const panel = button(page, '属性')
     const peek = button(page, '按住叠看底图')
     await button(page, '适应画布').tap()
     const frame = (await canvas.boundingBox())!
@@ -160,11 +160,11 @@ test.describe('touch map editing', () => {
     await button(page, '使用窗工具').tap()
     await panel.tap()
     await sameFrame()
-    await panel.tap()
+    await button(page, '室内建筑').tap()
     await sameFrame()
     await tap(0, 2)
     await expect(guide).toContainText('8 / 9')
-    await expect(guide).toContainText('画布上方的「旋转」')
+    await expect(guide).toContainText('工具设置中的「旋转」')
     await button(page, '选用长桌双凳').tap()
     await sameFrame()
 
@@ -191,6 +191,7 @@ test.describe('touch map editing', () => {
     await expect(peek).toHaveAttribute('aria-pressed', 'false')
     await page.keyboard.up('u')
 
+    await peek.scrollIntoViewIfNeeded()
     const target = (await peek.boundingBox())!
     const touch = await context.newCDPSession(page)
     for (const type of ['touchEnd', 'touchCancel'] as const) {
@@ -225,7 +226,7 @@ test.describe('portrait touch controls', () => {
       await button(page, '描示范底图').tap()
       const canvas = page.getByLabel('编辑战术地图')
       const guide = page.getByRole('region', { name: '河畔旅店制图练习' })
-      const panel = button(page, '面板')
+      const panel = button(page, '属性')
       const floorControls = page.locator('.sw-footer-controls')
       await button(page, '适应画布').tap()
       const frame = (await canvas.boundingBox())!
@@ -240,7 +241,7 @@ test.describe('portrait touch controls', () => {
       await expect(guide).toContainText('6 / 9')
       await panel.tap()
       expect(await canvas.boundingBox()).toEqual(frame)
-      await panel.tap()
+      await button(page, '室内建筑').tap()
       expect(await canvas.boundingBox()).toEqual(frame)
       expect(y).toBeLessThan((await floorControls.boundingBox())!.y)
       expect(await canvas.evaluate((element, point) => document.elementFromPoint(point.x, point.y) === element, { x, y })).toBe(true)
@@ -257,7 +258,7 @@ test.describe('portrait touch controls', () => {
     const title = toolbar.getByRole('textbox', { name: '工程名称' })
     const status = toolbar.getByRole('status')
     const send = toolbar.getByRole('button', { name: '发给玩家' })
-    const panel = toolbar.getByRole('button', { name: '面板' })
+    const panel = toolbar.getByRole('button', { name: '属性' })
     await expect(status).toHaveAttribute('data-saved', 'true')
 
     for (const viewport of [{ width: 320, height: 568 }, { width: 360, height: 640 }, { width: 390, height: 844 }]) {

@@ -1,3 +1,4 @@
+import { chooseMapTool } from './home-actions'
 import { expect, test, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -251,7 +252,7 @@ test('the player cover stays opaque above the moving plan and two static player 
   await button(page, '场景').click()
   await button(page, '风场').click()
   await slider(page, '树木摆幅').fill('90')
-  await button(page, '工具：遮罩').click()
+  await chooseMapTool(page, '遮罩')
   const box = (await page.getByLabel('编辑战术地图').boundingBox())!
   const zoom = Math.min((box.width - 56) / 44, (box.height - 56) / 34)
   const move = (x: number, y: number) => page.mouse.move(box.x + box.width / 2 + (x - 22) * zoom,

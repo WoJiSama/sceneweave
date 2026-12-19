@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 
 type MetrePoint = readonly [number, number]
 
@@ -49,7 +49,7 @@ async function openBlankMap(page: Page) {
 test('a river uses the drawn guide, width handles and same-side bank strokes in single undo steps', async ({ page }) => {
   const { canvas, stroke } = await openBlankMap(page)
   await canvas.focus()
-  await page.keyboard.press('a')
+  await chooseMapTool(page, '水域')
   await page.getByLabel('水域形态').selectOption('river')
   await page.getByLabel('河流画笔宽度').fill('1250')
   await stroke([[2, 3], [6, 3], [9, 3]])
@@ -130,7 +130,7 @@ test('a pool keeps its outline when a guide is added and a locked or private poo
   await button(page, '玩家').click()
   const blankPlayer = await playerPixels()
   await button(page, '主持人 GM').click()
-  await button(page, '工具：水域').click()
+  await chooseMapTool(page, '水域')
   await page.getByLabel('新建液体').selectOption('coolant')
   await stroke([[2, 2], [8, 6]])
   const pool = await blueprint(page)
@@ -176,14 +176,14 @@ test('a pool keeps its outline when a guide is added and a locked or private poo
   expect(await blueprint(page)).toEqual(beforeSlider)
 
   await page.getByLabel('水域可见性').selectOption('gm')
-  const tabs = page.getByRole('navigation', { name: '编辑类别' })
+  const tabs = page.locator('.sw-workspace')
   await tabs.getByRole('button', { name: '图层', exact: true }).click()
   await page.getByLabel('图层名称').fill('冷媒层')
   await button(page, '新建图层').click()
   await page.getByLabel('所属图层', { exact: true }).selectOption({ label: '冷媒层' })
   const layer = page.getByRole('list', { name: '用户图层' }).getByRole('listitem').filter({ hasText: '冷媒层' })
   await layer.getByRole('button', { name: '锁定', exact: true }).click()
-  await tabs.getByRole('button', { name: '属性', exact: true }).click()
+  await tabs.getByRole('button', { name: '返回工具', exact: true }).click()
   await expect(liquid).toBeDisabled()
   await expect(button(page, '局部岸线')).toBeDisabled()
   await page.getByText('预览与诊断', { exact: true }).click()
@@ -205,7 +205,7 @@ test('a pool keeps its outline when a guide is added and a locked or private poo
 test('river tool taps fall back to a pool and a 3D canal draws from two corners', async ({ page }) => {
   test.slow()
   const { stroke } = await openBlankMap(page)
-  await button(page, '工具：水域').click()
+  await chooseMapTool(page, '水域')
   await page.getByLabel('新建液体').selectOption('lava')
   await page.getByLabel('水域形态').selectOption('river')
   await stroke([[4, 4]])
@@ -240,13 +240,13 @@ test('river tool taps fall back to a pool and a 3D canal draws from two corners'
 
 test('a water area reports a fully enclosed region at a different liquid or level', async ({ page }) => {
   const { stroke } = await openBlankMap(page)
-  await button(page, '工具：水域').click()
+  await chooseMapTool(page, '水域')
   await stroke([[1, 1], [10, 7]])
   await page.getByLabel('新建液体').selectOption('coolant')
   await stroke([[3, 3], [7, 5]])
   const partition = page.getByText(/不同液体或水位相接时按优先级分区/)
   await expect(partition).toBeVisible()
-  await button(page, '工具：选择').click()
+  await chooseMapTool(page, '选择')
   await stroke([[2, 2]])
   const liquid = page.getByRole('combobox', { name: '液体', exact: true })
   await expect(liquid).toHaveValue('water')

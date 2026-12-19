@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
   await openBlueprint(page)
@@ -21,6 +21,7 @@ test('grow a meadow into a village, edit the inn, visit the shop and keep the ma
   const district = page.getByRole('dialog', { name: '地区', exact: true })
   const links = page.getByRole('dialog', { name: '地图与入口' })
   const inspect = async (id: string) => {
+    await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
     await button('地区').click()
     await district.getByLabel('地区内的房屋和树木').selectOption(id)
     await button('定位编辑').click()
@@ -46,8 +47,9 @@ test('grow a meadow into a village, edit the inn, visit the shop and keep the ma
     await page.mouse.up()
   }
   await button('适应画布').click()
-  await button('工具：地形').click()
+  await chooseMapTool(page, '地形')
   await stroke([6, 4], [48, 38])
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
   await button('地区').click()
   await expect(button('草地')).toHaveAttribute('aria-pressed', 'true')
   await button('创建地区').click()
@@ -62,14 +64,15 @@ test('grow a meadow into a village, edit the inn, visit the shop and keep the ma
   expect(stretched.props).toEqual(expect.arrayContaining(grass.props))
   await button('撤销').click()
   expect(await blueprint(page)).toEqual(grass)
-  await button('工具：水域').click()
+  await chooseMapTool(page, '水域')
   await page.getByLabel('水域形态').selectOption('river')
   await page.getByLabel('河流画笔宽度').fill('4200')
   await stroke([1, 40], [13, 42], [28, 41], [41, 42], [53, 40])
-  await button('工具：道路').click()
+  await chooseMapTool(page, '道路')
   await stroke([6, 21])
   await stroke([48, 21])
   await button('完成绘制').click()
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
   await button('地区').click()
   await button('住宅区').click()
   await button('应用地区调整').click()
@@ -103,14 +106,15 @@ test('grow a meadow into a village, edit the inn, visit the shop and keep the ma
     await inspect(tree.id)
     await page.getByRole('region', { name: '所选物件' }).getByRole('button', { name: '删除' }).click()
   }
-  await button('工具：物件').click()
+  await chooseMapTool(page, '物件')
+  await page.getByLabel('连续放置').check()
   await page.getByRole('searchbox', { name: '搜索物件' }).fill('集市')
   await button('布篷市集摊位').click()
   const stage = (await canvas.boundingBox())!
   for (const side of [-1, 1]) {
     await canvas.click({ position: { x: stage.width / 2 + side * stage.height * .13, y: stage.height / 2 } })
   }
-  await button('工具：选择').click()
+  await chooseMapTool(page, '选择')
   const edited = await blueprint(page)
   const market = edited.props.filter(p => p.category === 'market-stall')
   expect(market).toHaveLength(2)
@@ -130,6 +134,7 @@ test('grow a meadow into a village, edit the inn, visit the shop and keep the ma
     for (const t of trees.slice(0, 2)) expect(doc.props.some(p => p.positionMm.x === t.positionMm.x &&
       p.positionMm.y === t.positionMm.y && p.layer === 'canopy')).toBe(false)
   }
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
   await button('地区').click()
   const width = district.getByLabel('宽度（米）')
   const original = Number(await width.inputValue())
@@ -153,6 +158,7 @@ test('grow a meadow into a village, edit the inn, visit the shop and keep the ma
   await page.locator('.sw-project-row').filter({ has: page.getByRole('heading', { name: '河畔村庄' }) })
     .getByRole('button', { name: '继续编辑' }).click()
   expect(await blueprint(page)).toEqual(expanded)
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
   await button('地区').click()
   await width.fill(String(original * 4))
   await button('应用地区调整').click()

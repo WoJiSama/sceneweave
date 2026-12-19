@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
 import { readFile } from 'node:fs/promises'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 
 async function startMap(page: Page) {
   await page.getByRole('button', { name: '新建地图', exact: true }).click()
@@ -33,12 +33,12 @@ test('starts a 12 × 8 m map, adds a stable on the east wall and undoes the enti
   const size = page.getByRole('button', { name: '扩大地图', exact: true })
   await expect(size).toHaveText('扩图 · 12 × 8 米')
   const canvas = page.getByLabel('编辑战术地图')
-  await page.getByRole('button', { name: '工具：房间', exact: true }).click()
+  await chooseMapTool(page, '房间')
   await page.getByRole('button', { name: '适应画布' }).click()
   for (let i = 0; i < 4; i++) await page.getByRole('button', { name: '缩小', exact: true }).click()
   const box = await canvas.boundingBox()
   if (!box) throw new Error('Missing drawing canvas')
-  const inspector = await page.getByRole('complementary', { name: '编辑面板' }).boundingBox()
+  const inspector = await page.getByRole('complementary', { name: '对象属性' }).boundingBox()
   expect(box.x + box.width).toBeLessThanOrEqual(inspector!.x)
   // Keep the same projection throughout. The editor must not recenter on commit or undo.
   const scale = Math.min((box.width - 56) / 12, (box.height - 56) / 8) / 1.2 ** 4
@@ -67,7 +67,7 @@ test('starts a 12 × 8 m map, adds a stable on the east wall and undoes the enti
   expect(after.rooms[1].polygonMm).toContainEqual({ x: 16000, y: 6000 })
   expect(after.walls.filter(w => w.roomIds.length === 2)).toHaveLength(1)
   // The new wall must be accessible without zooming again or collapsing the inspector.
-  await page.getByRole('button', { name: '工具：门', exact: true }).click()
+  await chooseMapTool(page, '门')
   await move(14, 6)
   await page.mouse.down()
   await page.mouse.up()
@@ -203,7 +203,7 @@ test('backs up and packages a showcase preview and returns from Token Workshop w
   await exportDialog.getByRole('button', { name: '关闭' }).click()
   await expect(preview).toBeVisible()
 
-  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
+  await chooseMapTool(page, '物件')
   await page.getByRole('button', { name: '去棋子工坊制作', exact: true }).click()
   await page.getByRole('button', { name: '返回地图', exact: true }).click()
   await expect(preview).toBeVisible()

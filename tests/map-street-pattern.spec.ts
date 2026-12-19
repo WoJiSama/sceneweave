@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
   await openBlueprint(page)
@@ -45,27 +45,29 @@ test('draw a 30 m street, grow a town, edit the cottages and reuse the stored pa
   }
   await page.goto('./')
   await createMap(30)
-  await button('工具：道路').click()
+  await chooseMapTool(page, '道路')
   await stroke([0, 13])
   await stroke([30, 13])
   await button('完成绘制').click()
   for (const [x, y, w, name] of [[2, 5, 5, '木匠小屋'], [11, 5, 6, '琥珀酒馆'], [21, 5, 6, '白石教堂'], [6, 16, 6, '花匠小屋']] as const) {
-    await button('工具：房间').click()
+    await chooseMapTool(page, '房间')
     await stroke([x, y], [x + w, y + 5])
     await rename(name)
-    await button('工具：门').click()
+    await chooseMapTool(page, '门')
     await stroke([x + w / 2, y < 13 ? y + 5 : y])
   }
-  await button('工具：物件').click()
+  await chooseMapTool(page, '物件')
+  await page.getByLabel('连续放置').check()
   for (const [name, x] of [['阔叶乔木', 18], ['布篷市集摊位', 25]] as const) {
     await page.getByRole('searchbox', { name: '搜索物件' }).fill(name)
     await button(name).click()
     await stroke([x, 19])
   }
-  await button('工具：选择').click()
+  await chooseMapTool(page, '选择')
   const original = await blueprint(page)
   expect(original.rooms).toHaveLength(4)
   expect(original.walls.flatMap(w => w.openings)).toHaveLength(4)
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
   await button('地区').click()
   await button('住宅区').click()
   await button('制作地区样板').click()
@@ -92,6 +94,7 @@ test('draw a 30 m street, grow a town, edit the cottages and reuse the stored pa
   expect(base.rooms).toEqual(original.rooms)
   expect(base.walls).toEqual(original.walls)
   expect(base.districts![0].pattern?.name).toBe('琥珀街')
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
   await button('地区').click()
   await page.setViewportSize({ width: 1100, height: 700 })
   await dialog.getByLabel('宽度（米）').fill('300')
@@ -111,11 +114,13 @@ test('draw a 30 m street, grow a town, edit the cottages and reuse the stored pa
   expect(town.props.filter(p => p.category === 'broadleaf-tree').length).toBeGreaterThan(7)
   expect(town.props.filter(p => p.volumeKind === 'lamp')).toHaveLength(25)
   for (const [i, name] of [[6, '铜匠之家'], [10, '染坊']] as const) {
+    await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
     await button('地区').click()
     await dialog.getByLabel('地区内的房屋和树木').selectOption(town.rooms[i].id)
     await button('定位编辑').click()
     await rename(name)
   }
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
   await button('地区').click()
   await dialog.getByLabel('宽度（米）').fill('330')
   await button('应用地区调整').click()
@@ -128,7 +133,8 @@ test('draw a 30 m street, grow a town, edit the cottages and reuse the stored pa
   await button('首页').click()
   await page.reload()
   await createMap(90)
-  await button('工具：选择').click()
+  await chooseMapTool(page, '选择')
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
   await button('地区').click()
   await button('住宅区').click()
   const patterns = dialog.getByLabel('地区样板', { exact: true })
@@ -141,6 +147,7 @@ test('draw a 30 m street, grow a town, edit the cottages and reuse the stored pa
   expect(copy.rooms.length).toBeGreaterThanOrEqual(10)
   expect(copy.rooms.filter(r => r.name === '琥珀酒馆')).toHaveLength(1)
   expect(copy.props.some(p => p.category === 'market-stall')).toBe(false)
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '区域规划' }).click()
   await button('地区').click()
   await button('移出样板库').click()
   await expect(button('存入样板库')).toBeVisible()

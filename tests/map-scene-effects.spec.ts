@@ -63,7 +63,7 @@ test('the home 3D shortcut opens live water, grass and fog, with full-map and pl
   await camera(page).selectOption('overview')
   await expect.poll(async () => (await metrics(page))?.grass?.tufts).toBe(0)
   await camera(page).selectOption('waterside')
-  await button(page, '面板').click()
+  await button(page, '场景').click()
   await button(page, '调整水流').click()
   await expect(page.getByRole('spinbutton', { name: '最大流速（米/秒）' })).toHaveValue('0.78')
   await button(page, '玩家').click()
@@ -109,6 +109,7 @@ test('the ordinary 2D opening leaves a saved legacy river alone until one undoab
   await page.locator('[data-showcase="wilderness"]').click()
   await expect(page.getByLabel('编辑战术地图')).toBeVisible()
   await expect(page.locator('.sw-three-host canvas')).toHaveCount(0)
+  await button(page, '场景').click()
   const summary = page.getByRole('region', { name: '场景环境' })
   await expect(summary).toContainText('晴朗 · 流动水面')
   await button(page, '应用林溪环境').click()
@@ -129,6 +130,7 @@ test('the ordinary 2D opening leaves a saved legacy river alone until one undoab
 test('a hand-drawn outdoor map starts with editable grass and no invented river', async ({ page }) => {
   await page.goto('./')
   await createBlankMap(page, 'outdoor')
+  await button(page, '场景').click()
   await button(page, '查看地表近景').click()
   await expect(camera(page)).toHaveValue('street')
   await expect.poll(async () => (await metrics(page))?.grass?.tufts ?? 0).toBeGreaterThan(0)
@@ -140,6 +142,7 @@ test('a hand-drawn outdoor map starts with editable grass and no invented river'
 test('a dry template exposes the river brush without changing the interior on open', async ({ page }) => {
   await page.goto('./')
   await page.locator('[data-showcase="fantasy"]').click()
+  await button(page, '场景').click()
   await expect(button(page, '查看水岸近景')).toHaveCount(0)
   await button(page, '绘制溪流').click()
   await expect(page.getByLabel('水域形态')).toHaveValue('river')

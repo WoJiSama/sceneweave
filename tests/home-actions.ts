@@ -17,3 +17,14 @@ export async function openCrawler(page: Page) {
   await page.getByRole('tab', { name: 'Token 棋子' }).click()
   await page.getByRole('button', { name: '岩甲兽', exact: true }).click()
 }
+
+export async function chooseMapTool(page: Page, name: string) {
+  const category = ['房间', '墙体', '门', '窗', '楼梯', '坡道'].includes(name) ? '室内建筑'
+    : ['光源', '注记', '遮罩'].includes(name) ? '主持人'
+      : ['物件', '撒点'].includes(name) ? '物品库'
+        : name === '选择' ? '选择' : '室外环境'
+  const button = page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: category, exact: true })
+  await button.click()
+  if (name === '物件' || name === '选择') return
+  await page.getByRole('button', { name: name === '撒点' ? '撒点笔刷' : '工具：' + name, exact: true }).click()
+}

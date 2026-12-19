@@ -9,7 +9,7 @@ interface Props {
   selectedProp?: PropV2 | null
   initialId?: string
   onWorkshop?: (item?: StoredMiniature) => Promise<void>
-  onArm(placement: MapTokenPlacementV2): void
+  onArm(placement: MapTokenPlacementV2, libraryId?: string): void
 }
 
 function physicalSize(appearance: MapTokenAppearanceV2 | undefined, sizeMm: PropV2['sizeMm']): TokenFootprintV2 {
@@ -135,7 +135,7 @@ export default function MapTokenPanel({ store, selectedProp, onArm, initialId, o
             </select></label>
             <div className="sw-actions">
               <button type="button" className="sw-button" disabled={!footprint || opening} onClick={() => {
-                if (row && pose && footprint) onArm({ name: row.name, assets: row.assets, appearance: { ...row.appearance, poseId }, footprint })
+                if (row && pose && footprint) onArm({ name: row.name, assets: row.assets, appearance: { ...row.appearance, poseId }, footprint }, row.id)
               }}>在地图上放置</button>
               {row && onWorkshop && <button type="button" className="sw-button" disabled={opening} onClick={() => void workshop(row)}>改制副本</button>}
             </div>

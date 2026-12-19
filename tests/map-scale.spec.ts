@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 import { readFile } from 'node:fs/promises'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
 
@@ -92,12 +92,12 @@ test('keeps map controls reachable with the editor drawer open on a portrait pho
   await page.setViewportSize({ width: 390, height: 844 })
   const form = await start(page)
   await button(form, '创建地图').click()
-  await button(page, '面板').click()
-  const drawer = page.getByRole('complementary', { name: '编辑面板' })
+  await button(page, '属性').click()
+  const drawer = page.getByRole('complementary', { name: '对象属性' })
   await expect(drawer).toBeVisible()
   const controls = page.locator('.sw-telemetry')
   const bar = (await controls.boundingBox())!
-  expect(bar.y + bar.height).toBeLessThan((await drawer.boundingBox())!.y)
+  expect(bar.y).toBeGreaterThan((await drawer.boundingBox())!.y + (await drawer.boundingBox())!.height)
   await button(page, '战术网格').click()
   const settings = page.getByRole('dialog', { name: '战术网格' })
   await settings.getByLabel('网格类型').selectOption('hex')
@@ -112,7 +112,7 @@ test('preserves the map when changing origin, extending left and top, padding th
   await form.getByLabel('宽度（米）').fill('12')
   await form.getByLabel('深度（米）').fill('8')
   await button(form, '创建地图').click()
-  await button(page, '工具：房间').click()
+  await chooseMapTool(page, '房间')
   await button(page, '适应画布').click()
   await drag(page, page.locator('.sw-canvas2d'), [.38, .3], [.65, .72])
   const original = await blueprint(page)
@@ -290,12 +290,12 @@ test('calibrates a private reference by drag, distance and known cells without m
   })
   await page.getByLabel('选择底图').setInputFiles({ name: 'grid.png', mimeType: 'image/png', buffer: Buffer.from(image, 'base64') })
   await button(page, '创建描图地图').click()
-  await button(page, '工具：房间').click()
+  await chooseMapTool(page, '房间')
   await button(page, '适应画布').click()
   await drag(page, page.locator('.sw-canvas2d'), [.42, .35], [.56, .65])
   const original = await blueprint(page)
   expect(original.rooms).toHaveLength(1)
-  await button(page, '工具：地形').click()
+  await chooseMapTool(page, '地形')
   await page.getByText('描图底图参考层', { exact: true }).click()
   await button(page, '校准底图').click()
   const dialog = page.getByRole('dialog', { name: '校准底图' })

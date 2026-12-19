@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
@@ -43,13 +43,13 @@ async function mapPointer(page: Page, canvas: Locator) {
 
 test('edits a room draft without undoing a built door, then shares the wall in one edit', async ({ page }) => {
   const { button, canvas } = await openBlankMap(page)
-  await button('工具：房间').click()
+  await chooseMapTool(page, '房间')
   const { move, tap } = await mapPointer(page, canvas)
   await move(2, 1.5)
   await page.mouse.down()
   await move(7, 5.5)
   await page.mouse.up()
-  await button('工具：门').click()
+  await chooseMapTool(page, '门')
   await tap(7.02, 3.48)
   const before = await blueprint(page)
   expect(before.rooms).toHaveLength(1)
@@ -57,7 +57,7 @@ test('edits a room draft without undoing a built door, then shares the wall in o
   expect(host).toMatchObject({ startMm: { x: 7000, y: 1500 }, endMm: { x: 7000, y: 5500 },
     openings: [{ kind: 'door', centerOffsetMm: 2000, widthMm: 900 }] })
 
-  await button('工具：房间').click()
+  await chooseMapTool(page, '房间')
   await button('多边形').click()
   await tap(7.02, 1.51)
   await tap(9, 1.5)
@@ -102,7 +102,7 @@ test('edits a room draft without undoing a built door, then shares the wall in o
 
 test('paints a stream at the chosen width, reports a hole, and undoes complete strokes', async ({ page }) => {
   const { button, canvas } = await openBlankMap(page)
-  await button('工具：水域').click()
+  await chooseMapTool(page, '水域')
   await button('画笔').click()
   const diameter = page.getByLabel('画笔直径')
   await diameter.fill('1250')
@@ -134,7 +134,7 @@ test('paints a stream at the chosen width, reports a hole, and undoes complete s
   await button('撤销').click()
   expect(await blueprint(page)).toEqual(stream)
 
-  await button('工具：地形').click()
+  await chooseMapTool(page, '地形')
   await page.getByRole('combobox', { name: '地面材质', exact: true }).selectOption('ground-gravel')
   await diameter.fill('750')
   await tap(5, 6)

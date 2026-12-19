@@ -458,7 +458,7 @@ type StrokeGesture = {
 type Gesture =
   | GeometryGesture | StrokeGesture | FluidCanvasGesture
   | TerrainSculptGesture | NaturalBrushGesture
-  | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm }
+  | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm; moved?: boolean; click?: HitResult2D[]; place?: boolean; context?: boolean }
   | { kind: 'draw'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; straightPath: boolean }
   | { kind: 'sightline'; pointerId: number; startMm: PointMm; propId: Id; transform: PropPlanTransform }
   | { kind: 'marquee'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; hit: HitResult2D | null; additive: boolean; bounds?: BoundsMm }
@@ -959,6 +959,13 @@ export class SceneweaveCanvas2DEditor {
     this.invalidate()
   }
 
+  private guides?: CanvasOverlayDrawerV2
+
+  setEditorGuides(guides?: CanvasOverlayDrawerV2): void {
+    this.guides = guides
+    this.invalidate()
+  }
+
   setOverlayDrawers(drawers: readonly CanvasOverlayDrawerV2[]): void {
     if (!this.disposed) this.setOptions({ overlayDrawers: [...drawers] })
   }
@@ -1025,6 +1032,15 @@ export class SceneweaveCanvas2DEditor {
     // An overview leaves room to extend a large map from any edge.
     // Keep the current zoom available if the floor shrinks or the canvas grows.
     return Math.min(DEFAULT_MIN_ZOOM, overview, this.viewport.zoomPxPerM)
+  }
+
+  panByPixels(x: number, y: number): void {
+    if (this.disposed || !this.view || this.gesture || this.pinch) return
+    const { centerMm, zoomPxPerM } = this.viewport
+    this.fitOnResize = false
+    this.viewport.centerMm = { x: centerMm.x + x * 1000 / zoomPxPerM, y: centerMm.y + y * 1000 / zoomPxPerM }
+    this.refreshHover()
+    this.requestRender()
   }
 
   fitToView(): void {
@@ -1151,8 +1167,9 @@ export class SceneweaveCanvas2DEditor {
     const preview = this.editorOverlay(view, fluidDraft)
     const options = {
       ...this.options,
+      overlayDrawers: this.guides ? [...(this.options.overlayDrawers ?? []), this.guides] : this.options.overlayDrawers,
       traceOverlay: this.traceOverlay,
-      terrainAnalysis: sculpting ? this.terrainAnalysis : undefined,
+      terrainAnalysis: sculpting ? this.terrainAnalysis : this.options.terrainAnalysis,
       showSightlines: this.options.showSightlines || !!this.editableSightlineProp(),
       hoveredId: this.cursor ? this.hoveredId : this.options.hoveredId,
       marqueeMm: gesture?.kind === 'marquee' ? gesture.bounds : this.options.marqueeMm,
@@ -1810,7 +1827,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private movePreview(gesture: Extract<Gesture, { kind: 'move' }>, point: ScreenPoint): void {
-    if (!gesture.moved && distance(gesture.startPx, point) <= 3) return
+    if (!gesture.moved && distance(gesture.startPx, point) <= TAP_PX) return
     const raw = unproject(point, this.viewport)
     const anchor = this.movables.get(gesture.anchorId)
     const prop = anchor?.kind === 'prop' ? anchor.entity : undefined
@@ -1977,6 +1994,8 @@ export class SceneweaveCanvas2DEditor {
     }
   }
 
+  private suppressContext = false
+
   private beginSelection(point: ScreenPoint, event: PointerEvent): Gesture | null {
     const hit = this.pick(point)
     const { pointerId, shiftKey } = event
@@ -1986,6 +2005,9 @@ export class SceneweaveCanvas2DEditor {
     const strokeArea = view?.audience === 'gm' && selection?.kind === 'terrainArea' && view.terrainAreas.some(area =>
       area.id === selection.id && area.fluid?.footprint === 'stroke' && !isLayerLocked(view, area.layerId))
     this.focusedVertex = undefined
+    if (event.ctrlKey || event.metaKey) {
+      return { kind: 'marquee', pointerId, startPx: point, startMm: screenToWorldMm(point, this.viewport), hit, additive: shiftKey }
+    }
     if (selection && (handles.length || strokeArea)) {
       const { kind, id } = selection
       const startMm = screenToWorldMm(point, this.viewport)
@@ -2007,28 +2029,22 @@ export class SceneweaveCanvas2DEditor {
       }
       const canMove = kind === 'opening' ? this.callbacks.onUpdateOpeningGeometry : this.translationCallback(kind)
       if (!shiftKey && canMove && hit) {
-        // Overlapping area fills can be dragged by selection. A tap still selects the topmost hit.
-        const fills = hit.kind === 'room' || hit.kind === 'terrainArea' || hit.kind === 'privacyMask'
-        const polygon = fills && this.view && kind !== 'path' ? entityPoints(this.view, selection, this.sourceMasks) : undefined
-        if ((hit.kind === kind && hit.id === id) || (polygon && pointInPolygonMm(startMm, polygon))) {
+        if (hit.kind === kind && hit.id === id) {
           return { kind: 'geometry', pointerId, startMm, startPx: point, selection, clickHit: hit }
         }
       }
     }
-    if (!isMovable(hit)) return { kind: 'marquee', pointerId, startPx: point, startMm: screenToWorldMm(point, this.viewport), hit, additive: shiftKey }
-
     const selected = this.selectedItems.filter(isMovable)
-    const member = selected.some(item => item.kind === hit.kind && item.id === hit.id)
-    let clickSelection: HitResult2D[] | undefined
-    if (member && shiftKey) clickSelection = selected.filter(item => item.kind !== hit.kind || item.id !== hit.id)
-    else if (member && selected.length > 1) clickSelection = [hit]
-    else this.selectItems(shiftKey ? [...selected, hit] : [hit])
-
-    const anchor = this.movables.get(hit.id)
-    if (!anchor || anchor.locked || this.view?.audience !== 'gm') {
-      if (clickSelection) this.selectItems(clickSelection)
-      return null
+    const member = hit && selected.some(item => item.kind === hit.kind && item.id === hit.id)
+    const anchor = hit && this.movables.get(hit.id)
+    if (!isMovable(hit) || !member || shiftKey || !anchor || anchor.locked || view?.audience !== 'gm') {
+      const click = shiftKey && isMovable(hit)
+        ? member ? selected.filter(item => item.kind !== hit.kind || item.id !== hit.id) : [...selected, hit]
+        : hit ? [hit] : shiftKey ? [...this.selectedItems] : []
+      return { kind: 'pan', pointerId, startPx: point, centerMm: { ...this.viewport.centerMm }, click }
     }
+    const clickSelection = selected.length > 1 ? [hit] : undefined
+    this.callbacks.onSelect?.(hit)
     const anchorMm = anchor.positionMm
     const items = this.selectedItems.filter(isMovable).filter(item => {
       const movable = this.movables.get(item.id)
@@ -2089,8 +2105,10 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private panPreview(gesture: Extract<Gesture, { kind: 'pan' }>, point: ScreenPoint): void {
+    if (!gesture.moved && distance(gesture.startPx, point) <= TAP_PX) return
+    gesture.moved = true
     const delta = 1000 / this.viewport.zoomPxPerM
-    if (!samePoint(gesture.startPx, point)) this.fitOnResize = false
+    this.fitOnResize = false
     this.viewport.centerMm = {
       x: gesture.centerMm.x - (point.x - gesture.startPx.x) * delta,
       y: gesture.centerMm.y - (point.y - gesture.startPx.y) * delta,
@@ -2168,7 +2186,11 @@ export class SceneweaveCanvas2DEditor {
     this.shift = event.shiftKey
     this.alt = event.altKey
     const pointerId = event.pointerId
-    if (pan) this.gesture = { kind: 'pan', pointerId, startPx: point, centerMm: { ...this.viewport.centerMm } }
+    this.suppressContext = false
+    if (pan || this.tool === 'prop') this.gesture = {
+      kind: 'pan', pointerId, startPx: point, centerMm: { ...this.viewport.centerMm },
+      context: event.button === 2, place: !pan && this.view.audience === 'gm',
+    }
     else if (this.sightlineEditPropId !== null && this.view.audience === 'gm') {
       const prop = this.editableSightlineProp()
       if (prop) this.gesture = {
@@ -2276,7 +2298,17 @@ export class SceneweaveCanvas2DEditor {
       else if (patch?.bankOverrides && patch.bankOverrides.length > MAX_FLUID_BANK_OVERRIDES) this.callbacks.onDrawingError?.('水域局部覆盖已满，可先恢复全部岸线')
       else if (patch) this.callbacks.onEditFluid?.(gesture.area.id, patch)
     }
-    if (gesture.kind === 'pan') this.panPreview(gesture, point)
+    if (gesture.kind === 'pan') {
+      this.panPreview(gesture, point)
+      if (gesture.context) {
+        this.suppressContext = true
+        if (!gesture.moved) this.openContext(event)
+      } else if (!gesture.moved && gesture.click) this.selectItems(gesture.click)
+      else if (!gesture.moved && gesture.place && this.tool === 'prop') {
+        this.commitDrawing({ kind: 'draw', pointerId: gesture.pointerId, startPx: point,
+          startMm: this.drawingPoint(point).pointMm, straightPath: false }, point)
+      }
+    }
     if (gesture.kind === 'sightline' && this.editableSightlineProp()?.id === gesture.propId) {
       const a = integerPoint(propLocalPoint(gesture.transform, gesture.startMm))
       const b = integerPoint(propLocalPoint(gesture.transform, screenToWorldMm(point, this.viewport)))
@@ -2356,6 +2388,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private onKeyDown = (event: KeyboardEvent): void => {
+    if (event.defaultPrevented || event.isComposing || (event.target as Element | null)?.closest?.('input, textarea, select, [contenteditable], [role="dialog"], dialog')) return
     // The toolbar can still have focus after a click. Track Space for a subsequent
     // canvas drag without swallowing native keyboard activation of the focused control.
     if (event.code === 'Space') this.space = true
@@ -2431,7 +2464,19 @@ export class SceneweaveCanvas2DEditor {
 
   private onContextMenu = (event: MouseEvent): void => {
     event.preventDefault()
+    if (this.gesture?.kind === 'pan' || this.suppressContext) {
+      this.suppressContext = false
+      return
+    }
+    this.openContext(event)
+  }
+
+  private openContext(event: MouseEvent): void {
     if (!this.view || this.pinch || this.fluidEditor?.mode) return
+    if (this.drawsClicks && this.draftPoints.length) {
+      this.undoDraftPoint()
+      return
+    }
     const point = this.screenPoint(event)
     const handle = hitTestHandle2D(this.selectionHandles(), point)
     if (handle?.kind === 'vertex' && this.vertexCallback(this.selectedItems[0].kind)) {

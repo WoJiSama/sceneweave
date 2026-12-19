@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
 import { decodeHeightfieldRle, sampleHeightfieldMm } from '../src/v2/terrain/index.js'
-import { createBlankMap, openBlueprint } from './home-actions'
+import { chooseMapTool, createBlankMap, openBlueprint } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const readout = (page: Page) => page.getByLabel('地形读数')
@@ -36,8 +36,8 @@ async function metres(page: Page, label: string, value: number) {
 async function openSculpt(page: Page) {
   await page.goto('./')
   await createBlankMap(page)
-  await button(page, '工具：地形').click()
-  await button(page, '塑造地形').click()
+  await chooseMapTool(page, '地形')
+  await chooseMapTool(page, '雕塑')
   const plan = page.getByLabel('编辑战术地图', { exact: true })
   await expect(plan).toHaveAttribute('data-tool', 'terrain-sculpt')
   return plan
@@ -223,9 +223,9 @@ test('tracks a flat 3D slope on the plan with analysis off and clears it without
 
 test('a remounted plan cancels an active brush before Escape exits the tool', async ({ page }) => {
   const plan = await openSculpt(page)
-  await page.keyboard.press('3')
+  await page.keyboard.press('Shift+3')
   await expect(plan).toHaveCount(0)
-  await page.keyboard.press('1')
+  await page.keyboard.press('Shift+1')
   await expect(plan).toHaveAttribute('data-tool', 'terrain-sculpt')
   const box = (await plan.boundingBox())!
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
@@ -297,14 +297,14 @@ test.describe('touch sculpting', () => {
     const errors = renderErrors(page)
     await page.goto('./')
     await createBlankMap(page)
-    await button(page, '工具：雕塑').tap()
+    await chooseMapTool(page, '雕塑')
     await button(page, '山脊').tap()
     const panel = page.getByRole('region', { name: '地形起伏雕塑' })
     expect(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true)
     await button(page, '3D 沙盘').tap()
     await expect(drag3D(page)).toHaveAccessibleName('3D 连续拖刷')
     await drag3D(page).check()
-    await button(page, '面板').tap()
+    await button(page, '收起工具设置').tap()
     await expect(page.getByText('单指拖刷 · 双指取消笔画并缩放')).toBeVisible()
     await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0)).toBeGreaterThan(0)
     const scene = page.locator('.sw-three-host canvas')

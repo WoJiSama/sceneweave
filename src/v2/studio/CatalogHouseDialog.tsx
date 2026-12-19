@@ -15,6 +15,10 @@ interface Props {
   doc: WorldDocumentV2
   view: WorldViewV2
   initialCenter: PointMm
+  number: string
+  setNumber: (value: string) => void
+  favorites: string[]
+  onFavorites: (values: string[]) => void
   layerId?: string
   defaultVisibility: Visibility
   snap: (point: PointMm) => PointMm
@@ -26,9 +30,9 @@ const directions = ['北', '东', '南', '西']
 const roofNames = { gable: '双坡顶', hip: '四坡顶', flat: '平顶', none: '无顶' }
 const last = HOUSE_CATALOG_SIZE.toLocaleString('en-US')
 
-export default function CatalogHouseDialog({ engine, store, doc, view, initialCenter, layerId, defaultVisibility, snap, onClose, onPlaced }: Props) {
+export default function CatalogHouseDialog({ engine, store, doc, view, initialCenter, number, setNumber, favorites, onFavorites, layerId, defaultVisibility, snap, onClose, onPlaced }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
-  const [number, setNumber] = useState('1')
+  const favorite = favorites.includes(number)
   const [originMm, setOrigin] = useState(() => snap(initialCenter))
   const [rotation, rotate] = useState<NonNullable<HouseCatalogPlacement['quarterTurns']>>(0)
   const [visibility, setVisibility] = useState(defaultVisibility)
@@ -87,6 +91,9 @@ export default function CatalogHouseDialog({ engine, store, doc, view, initialCe
             <button className="sw-icon-button" type="button" aria-label="随机房型" title="随机房型"
               onClick={() => { setNumber(String(1 + Math.floor(Math.random() * HOUSE_CATALOG_SIZE))); setFailure('') }}><Dice5 size={18} /></button>
           </div></div>
+          <button type="button" className="sw-button" aria-pressed={favorite} disabled={!plan}
+            onClick={() => onFavorites(favorite ? favorites.filter(value => value !== number) : [...favorites, number])}>
+            {favorite ? '取消收藏房型' : '收藏房型'}</button>
           <label>可见性<select value={visibility} onChange={event => { setVisibility(event.target.value as Visibility); setFailure('') }}>
             <option value="public">公开</option><option value="gm">仅主持人</option>
           </select></label>

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint } from './home-actions'
 import { createBlankWorld, WorldStore, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { planWoodland } from '../src/v2/generators/woodland-planner.js'
 import { exportProjectArchiveV2 } from '../src/v2/storage/project-archive.js'
@@ -36,7 +36,7 @@ test('a drawn road previews and places native editable houses in one undo step',
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   const point = await blank(page)
-  await button(page, '工具：道路').click()
+  await chooseMapTool(page, '道路')
   for (const x of [.17, .83]) {
     await point(x, .54)
     await page.mouse.down()
@@ -45,6 +45,7 @@ test('a drawn road previews and places native editable houses in one undo step',
   await button(page, '完成绘制').click()
   const road = await blueprint(page)
   expect(road.paths).toHaveLength(1)
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '批量生成' }).click()
   await button(page, '沿路建房').click()
   const dialog = page.getByRole('dialog', { name: '沿路建房' })
   await button(page, '独栋住宅').click()
@@ -85,7 +86,7 @@ test('a drawn road previews and places native editable houses in one undo step',
 
 test('a drawn fantasy street defaults to editable rows with shared walls and pinned units', async ({ page }) => {
   const point = await blank(page)
-  await button(page, '工具：道路').click()
+  await chooseMapTool(page, '道路')
   for (const x of [.15, .85]) {
     await point(x, .52)
     await page.mouse.down()
@@ -93,6 +94,7 @@ test('a drawn fantasy street defaults to editable rows with shared walls and pin
   }
   await button(page, '完成绘制').click()
   const road = await blueprint(page)
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '批量生成' }).click()
   await button(page, '沿路建房').click()
   await expect(button(page, '连排街坊')).toHaveAttribute('aria-pressed', 'true')
   const dialog = page.getByRole('dialog', { name: '沿路建房' })
@@ -123,11 +125,12 @@ test('a drawn fantasy street defaults to editable rows with shared walls and pin
 
 test('planting a painted patch respects preview, cancel, controls, undo and redo', async ({ page }) => {
   const point = await blank(page)
-  await button(page, '工具：地形').click()
+  await chooseMapTool(page, '地形')
   await point(.2, .28)
   await page.mouse.down()
   await point(.8, .75)
   await page.mouse.up()
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '批量生成' }).click()
   await button(page, '区域植林').click()
   await page.getByLabel('目标棵数').fill('10001')
   const plant = page.getByRole('button', { name: /^种下 \d+ 棵树$/ })
@@ -136,6 +139,7 @@ test('planting a painted patch respects preview, cancel, controls, undo and redo
   const painted = await blueprint(page)
   expect(painted.props).toHaveLength(0)
   expect(painted.terrainAreas).toHaveLength(2)
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '批量生成' }).click()
   await button(page, '区域植林').click()
   await page.getByLabel('目标棵数').fill('6')
   await page.getByLabel('林地类型').selectOption('pine-tree')
@@ -159,7 +163,8 @@ for (const mode of ['play', 'reduce', 'pause'] as const) {
     await blank(page)
     if (mode === 'pause') await button(page, '2D 环境动态').click()
     const before = await blueprint(page)
-    await button(page, '工具：房间').click()
+    await chooseMapTool(page, '房间')
+    await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '建筑库' }).click()
     await button(page, '编号建房').click()
     await page.getByLabel('房型编号').fill('200000000')
     const scales = await page.evaluateHandle(() => {
@@ -189,7 +194,8 @@ for (const mode of ['play', 'reduce', 'pause'] as const) {
 
 test('a numbered house can be rotated, placed, moved off an occupied site and kept private', async ({ page }) => {
   await blank(page)
-  await button(page, '工具：房间').click()
+  await chooseMapTool(page, '房间')
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '建筑库' }).click()
   await button(page, '编号建房').click()
   const dialog = page.getByRole('dialog', { name: '编号建房' })
   const number = dialog.getByLabel('房型编号')
@@ -208,7 +214,8 @@ test('a numbered house can be rotated, placed, moved off an occupied site and ke
   const doorway = first.walls.find(w => w.openings.some(o => o.kind === 'door'))!
   expect(doorway.startMm.x).toBe(doorway.endMm.x)
   expect(doorway.startMm.x).toBe(Math.max(...first.rooms[0].polygonMm.map(p => p.x)))
-  await button(page, '工具：房间').click()
+  await chooseMapTool(page, '房间')
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '建筑库' }).click()
   await button(page, '编号建房').click()
   await expect(button(page, '放置这栋')).toBeDisabled()
   await number.fill('200000000')
@@ -251,7 +258,8 @@ test('riverside district creates a complete map, persists edits and opens in the
   expect(original.walls.some(w => w.roomIds.length === 2)).toBe(true)
   expect(original.paths.filter(path => path.kind === 'bridge')).toHaveLength(1)
   expect(original.props.filter(prop => prop.modelSeed !== undefined).length).toBeGreaterThanOrEqual(4)
-  await button(page, '工具：房间').click()
+  await button(page, '建筑库').click()
+  await page.getByRole('region', { name: '地图中的建筑' }).getByRole('button').first().click()
   await page.getByText('本户外观', { exact: true }).first().click()
   await page.getByLabel('墙脚风化', { exact: true }).selectOption('1')
   const weathered = await blueprint(page)

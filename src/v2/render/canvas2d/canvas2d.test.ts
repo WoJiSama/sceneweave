@@ -653,10 +653,10 @@ function testEditor(options: Canvas2DEditorOptions, devicePixelRatio?: number, s
   const editor = new SceneweaveCanvas2DEditor(canvas as unknown as HTMLCanvasElement, {
     ...options, view: filterWorldForAudience(doc, 'gm'), renderOptions: { showGrid: false, transparentBackground: true },
   })
-  function send(type: string, worldMm: PointMm, shiftKey = false, detail = 1, altKey = false) {
+  function send(type: string, worldMm: PointMm, shiftKey = false, detail = 1, altKey = false, ctrlKey = false) {
     const px = worldMmToScreen(worldMm, editor.getViewport())
     const event = Object.assign(new Event(type, { cancelable: true }), {
-      clientX: rect.left + px.x, clientY: rect.top + px.y, button: type === 'contextmenu' ? 2 : 0, pointerId: 1, shiftKey, altKey, detail,
+      clientX: rect.left + px.x, clientY: rect.top + px.y, button: type === 'contextmenu' ? 2 : 0, pointerId: 1, shiftKey, altKey, ctrlKey, detail,
     })
     canvas.dispatchEvent(event)
     return event
@@ -1129,6 +1129,7 @@ describe('Canvas2D viewport partitioning', () => {
     editor.zoomBy(1000)
     editor.centerOn({ x: 6500, y: 1500 })
     editor.setTool('select', { snapMode: 'free' })
+    editor.setSelected({ kind: 'prop', id: crate.id })
     send('pointerdown', crate.positionMm)
     const translate = vi.spyOn(ctx, 'translate')
     const positionMm = { x: 7900, y: 1600 }
@@ -1687,6 +1688,29 @@ describe('Canvas2D selection gestures', () => {
     editor.dispose()
   })
 
+  it('pans from an unselected prop without changing the selection or placing a stamp', () => {
+    const onSelect = vi.fn(), onMoveProp = vi.fn(), onCreate = vi.fn()
+    const { editor, doc, send, tap } = testEditor({ onSelect, onMoveProp, onCreate })
+    const start = doc.props[0].positionMm
+    const end = { x: start.x + 800, y: start.y + 600 }
+    editor.setSelected(lamp)
+    for (const tool of ['select', 'prop'] as const) {
+      editor.setTool(tool)
+      const before = editor.getViewport().centerMm
+      send('pointerdown', start)
+      send('pointermove', end)
+      send('pointerup', start)
+      expect(editor.getViewport().centerMm).not.toEqual(before)
+      expect(onSelect).not.toHaveBeenCalled()
+      expect(onMoveProp).not.toHaveBeenCalled()
+      expect(onCreate).not.toHaveBeenCalled()
+    }
+    editor.setTool('select')
+    tap(start)
+    expect(onSelect).toHaveBeenCalledWith(table)
+    editor.dispose()
+  })
+
   it('toggles individual hits and unions a reverse marquee dragged from room background', () => {
     const onSelectionChange = vi.fn()
     const { editor, ctx, doc, send, tap } = testEditor({ onSelectionChange })
@@ -1698,13 +1722,13 @@ describe('Canvas2D selection gestures', () => {
     expect(onSelectionChange).toHaveBeenLastCalledWith([table])
     const start = { x: 3350, y: 3250 }, end = { x: 2450, y: 1850 }
     const stroke = vi.spyOn(ctx, 'strokeRect')
-    send('pointerdown', start, true)
+    send('pointerdown', start, true, 1, false, true)
     send('pointermove', end, true)
     expect(stroke).toHaveBeenCalledWith(end.x, end.y, 900, 1400)
     expect(onSelectionChange).toHaveBeenCalledTimes(2)
     send('pointerup', end, true)
     expect(onSelectionChange).toHaveBeenLastCalledWith([table, lamp, memo])
-    send('pointerdown', start)
+    send('pointerdown', start, false, 1, false, true)
     send('pointerup', end)
     expect(onSelectionChange).toHaveBeenLastCalledWith([lamp, memo])
     tap(start)
@@ -1827,6 +1851,9 @@ describe('Canvas2D GM workspace layers and sightlines', () => {
     editor.setView(filterWorldForAudience(doc, 'gm'))
     send('pointerdown', doc.props[0].positionMm)
     send('pointerup', { x: 1400, y: 1100 })
+    expect(onSelect).not.toHaveBeenCalled()
+    send('pointerdown', doc.props[0].positionMm)
+    send('pointerup', doc.props[0].positionMm)
     expect(onSelect).toHaveBeenCalledWith(table)
     expect(onMoveProp).not.toHaveBeenCalled()
     expect(onBatchMove).not.toHaveBeenCalled()
@@ -1906,6 +1933,7 @@ describe('Canvas2D GM workspace layers and sightlines', () => {
     editor.setView(filterWorldForAudience(doc, 'gm'))
     editor.setSightlineEditPropId(table.id)
     editor.setSightlineEditPropId(null)
+    editor.setSelected(table)
     send('pointerdown', doc.props[0].positionMm)
     send('pointerup', { x: 1250, y: 1200 })
     expect(onMoveProp).toHaveBeenCalledWith(table.id, { x: 1250, y: 1200 })

@@ -10,7 +10,7 @@ async function openVisuals(page: Page) {
   await page.goto('./')
   await page.locator('[data-open-3d="wilderness"]').click()
   await expect.poll(async () => (await metrics(page))?.grass?.tufts ?? 0).toBeGreaterThan(0)
-  await button(page, '视觉效果').click()
+  await button(page, '场景').click()
   await expect(page.getByRole('region', { name: '3D 视觉效果' })).toBeVisible()
 }
 
@@ -81,7 +81,7 @@ test('a drag previews once, commits once, and independent adjustments survive we
     focus: { blur: Number(value) }, air: { mist: 33, shafts: 54 },
   } })
   await button(page, '玩家').click()
-  await expect(button(page, '视觉效果')).toHaveCount(0)
+  await expect(button(page, '场景')).toHaveCount(0)
   expect(await sample(page)).toBeLessThan(1)
   expect(errors).toEqual([])
 })
@@ -227,7 +227,7 @@ test('a named preset and disabled module values survive reload, and a preset can
   await page.reload()
   await page.locator('.sw-project-row').first().getByRole('button', { name: '继续编辑' }).click()
   await button(page, '3D 沙盘').click()
-  await button(page, '视觉效果').click()
+  await button(page, '场景').click()
   await expect(presets.locator('option:checked')).toHaveText('溪岸微光')
   await presets.selectOption({ label: '原始画面' })
   await button(page, '撤销').click()

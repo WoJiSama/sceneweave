@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { createBlankMap } from './home-actions'
+import { chooseMapTool, createBlankMap } from './home-actions'
 
 test('keeps the catalog in view while placing, switching stamps, and returning to object editing', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 })
@@ -8,14 +8,15 @@ test('keeps the catalog in view while placing, switching stamps, and returning t
 
   const canvas = page.getByLabel('编辑战术地图')
   const counts = page.locator('.sw-map-counts')
-  const drawer = page.getByRole('complementary', { name: '编辑面板' })
+  const drawer = page.getByRole('complementary', { name: '工具设置' })
   const catalog = drawer.getByRole('region', { name: '物件目录' })
   const search = catalog.getByRole('searchbox', { name: '搜索物件' })
   const groups = catalog.getByRole('group', { name: '物件分组' })
   const interior = groups.getByRole('button', { name: '室内', exact: true })
-  const selected = drawer.getByRole('region', { name: '所选物件' })
+  const selected = page.getByRole('region', { name: '所选物件' })
 
-  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
+  await chooseMapTool(page, '物件')
+  await page.getByLabel('连续放置').check()
   await interior.click()
   await search.fill('桌')
   const searchY = (await search.boundingBox())!.y
@@ -32,8 +33,7 @@ test('keeps the catalog in view while placing, switching stamps, and returning t
   await expect(search).toBeInViewport({ ratio: 1 })
   await expect(groups).toBeInViewport({ ratio: 1 })
   await expect(second).toBeInViewport({ ratio: 1 })
-  await expect(drawer.getByText('编辑所选物件', { exact: true })).toBeInViewport({ ratio: 1 })
-  await expect(selected).toHaveCount(0)
+  await expect(selected).toBeVisible()
 
   await second.click()
   await expect(second).toHaveAttribute('aria-pressed', 'true')
@@ -71,12 +71,12 @@ test('keeps the scrolled catalog and placement controls usable in the narrow dra
   await createBlankMap(page)
 
   const canvas = page.getByLabel('编辑战术地图')
-  const drawer = page.getByRole('complementary', { name: '编辑面板' })
+  const drawer = page.getByRole('complementary', { name: '工具设置' })
   const catalog = drawer.getByRole('region', { name: '物件目录' })
   const results = catalog.getByRole('group', { name: '物件结果' })
   const search = catalog.getByRole('searchbox', { name: '搜索物件' })
-  await page.getByRole('button', { name: '工具：物件', exact: true }).click()
-  await page.getByRole('button', { name: '面板', exact: true }).click()
+  await chooseMapTool(page, '物件')
+  await page.getByLabel('连续放置').check()
   const nature = catalog.getByRole('button', { name: '自然', exact: true })
   await nature.click()
   const log = results.getByRole('button', { name: '林间倒木', exact: true })
@@ -94,5 +94,6 @@ test('keeps the scrolled catalog and placement controls usable in the narrow dra
   await expect(catalog.getByRole('status')).toHaveText('连续放置 · 林间倒木')
   await catalog.getByRole('button', { name: '选择/移动' }).click()
   await expect(canvas).toHaveAttribute('data-tool', 'select')
-  await expect(drawer.getByLabel('物件名称')).toHaveValue('林间倒木')
+  await page.getByRole('button', { name: '属性', exact: true }).click()
+  await expect(page.getByLabel('物件名称')).toHaveValue('林间倒木')
 })

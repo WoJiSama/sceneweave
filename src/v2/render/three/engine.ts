@@ -940,7 +940,11 @@ export class SceneweaveThreeEngine {
     container.appendChild(canvas)
 
     this.controls = new OrbitControls(this.camera, canvas)
-    if (THREE.TOUCH) this.controls.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN }
+    if (THREE.TOUCH) this.controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_PAN }
+    if (THREE.MOUSE) {
+      this.controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE }
+      this.controls.screenSpacePanning = false
+    }
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.085
     this.controls.maxPolarAngle = Math.PI * 0.47
@@ -2094,6 +2098,30 @@ export class SceneweaveThreeEngine {
     return { grass: this.elapsed, water: this.fluidElapsed }
   }
 
+  get navigationEnabled(): boolean { return this.controls.enabled }
+
+  getPlanCenter(): PointMm {
+    const { x, z } = this.controls.target
+    return { x: x * 1000, y: z * 1000 }
+  }
+
+  centerOn(point: PointMm): void {
+    const offset = new THREE.Vector3(point.x / 1000 - this.controls.target.x, 0, point.y / 1000 - this.controls.target.z)
+    this.camera.position.add(offset)
+    this.controls.target.add(offset)
+    this.controls.update()
+  }
+
+  moveCamera(right: number, forward: number, up: number): void {
+    const angle = this.controls.getAzimuthalAngle()
+    const sin = Math.sin(angle), cos = Math.cos(angle)
+    const scale = Math.max(1, this.camera.position.distanceTo(this.controls.target)) * 0.7
+    const offset = new THREE.Vector3(right * cos - forward * sin, up, -right * sin - forward * cos).multiplyScalar(scale)
+    this.camera.position.add(offset)
+    this.controls.target.add(offset)
+    this.controls.update()
+  }
+
   setCameraPreset(preset: CameraPreset, focus?: PlanFocus): void {
     this.preset = preset
     const mounted = this.mounted
@@ -2982,8 +3010,12 @@ export class SceneweaveThreeEngine {
     const press = this.press
     this.press = undefined
     if (!press || press.id !== event.pointerId || Math.hypot(event.clientX - press.x, event.clientY - press.y) > 5) return
-    const mounted = this.updatePointerRay(event.clientX, event.clientY)
-    if (!mounted) return
+    this.selectEntity(this.pickEntityAt(event.clientX, event.clientY))
+  }
+
+  pickEntityAt(clientX: number, clientY: number): string | null {
+    const mounted = this.updatePointerRay(clientX, clientY)
+    if (!mounted) return null
     let selected: string | null = null
     for (const { object } of this.raycaster.intersectObject(mounted.group)) {
       let hit: PropEntity3D | undefined
@@ -2997,6 +3029,6 @@ export class SceneweaveThreeEngine {
       selected = hit?.id ?? waterId ?? null
       break
     }
-    this.selectEntity(selected)
+    return selected
   }
 }
