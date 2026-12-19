@@ -61,6 +61,8 @@ test('a stale tab can download its current work and preserve both project copies
   await second.goto(baseURL!)
   const original = second.getByRole('listitem').filter({ has: second.getByRole('heading', { name: '保存冲突演练', exact: true }) })
   await original.getByRole('button', { name: '继续编辑', exact: true }).click()
+  // The second tab must read the original revision before the first tab saves again.
+  await expect(title(second)).toHaveValue('保存冲突演练')
   await rename(page, '原稿的编辑')
   await expect(saved(page)).toBeVisible()
   await rename(second, '旧页的编辑')
@@ -110,6 +112,7 @@ test('a stale tab can cancel discarding and then return to the latest saved proj
   const second = await context.newPage()
   await second.goto(baseURL!)
   await button(second, '继续编辑').click()
+  await expect(title(second)).toHaveValue('双页工程')
   await rename(page, '另一页已保存的编辑')
   await expect(saved(page)).toBeVisible()
   await rename(second, '准备放弃的编辑')

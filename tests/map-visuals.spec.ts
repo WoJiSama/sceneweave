@@ -30,6 +30,8 @@ async function sample(page: Page) {
 }
 
 test('a drag previews once, commits once, and independent adjustments survive weather, history and the project archive', async ({ page }) => {
+  // Software WebGL renders multiple passes for every drag, lighting change and comparison.
+  test.slow()
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()) })

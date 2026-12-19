@@ -2199,13 +2199,14 @@ describe('interactive viewport edits', () => {
   })
 
   it('abandons a superseded quality request and keeps the live world until a complete replacement is ready', async () => {
-    const { engine, renderer } = interactiveEngine()
+    const { engine, renderer, settle } = interactiveEngine()
     vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
     const pack = mockPack()
     const view = fixtureView({ props: [testProp] })
     try {
       engine.loadView(view, pack)
-      const first = engine.getExportSceneRoot()
+      const first = engine.getExportSceneRoot()!
+      const release = vi.spyOn(meshNamed(first, 'lamp-base').geometry, 'dispose')
       const stop = new AbortController()
       const task = engine.prepareSettings('high', 'blend-2d', stop.signal)
       expect(engine.getRenderMetrics().refining).toBe(true)
@@ -2213,13 +2214,17 @@ describe('interactive viewport edits', () => {
       await expect(task).rejects.toMatchObject({ name: 'AbortError' })
       expect(engine.getExportSceneRoot()).toBe(first)
       expect(engine.getQuality()).toBe('balanced')
+      expect(release).not.toHaveBeenCalled()
       const finish = engine.prepareSettings('high', 'blend-2d', new AbortController().signal)
       expect(engine.getExportSceneRoot()).toBe(first)
       await finish
       expect(engine.getExportSceneRoot()).not.toBe(first)
       expect(engine.getRenderMetrics()).toMatchObject({ propCount: 1, quality: 'high' })
-      expect(engine.getRenderMetrics().refining).toBeUndefined()
       expect(renderer.getRenderTarget()).toBeNull()
+      // GPU cleanup may span frames after the replacement is visible. The bounded
+      // helper also asserts that refining clears, even on a busy test worker.
+      settle()
+      expect(release).toHaveBeenCalledOnce()
     } finally { engine.dispose() }
   })
 

@@ -83,7 +83,7 @@ test('fills separate basins on a legacy floor, edits one water bed and undoes th
   expect(height(dug, 3, 4)).toBeLessThan(-100)
   expect(height(dug, 6, 4)).toBe(0)
   expect(height(dug, 9, 4)).toBeLessThan(-100)
-  await button(page, '水域河流').click()
+  await chooseMapTool(page, '水域')
   await page.getByText('海平面与低地注水', { exact: true }).click()
   await metres(page, '海平面', -0.1)
   await metres(page, '水深', 0.8)

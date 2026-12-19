@@ -66,21 +66,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: home-and-2d
-            args: tests/studio-home.spec.ts tests/map-directory.spec.ts tests/map-loading.spec.ts tests/map-start.spec.ts tests/map-scale.spec.ts tests/map-viewport.spec.ts tests/map-pencil.spec.ts tests/map-prop-fill.spec.ts
-          - name: map-workflows
-            args: tests/map-assembly.spec.ts tests/map-fluid.spec.ts tests/map-import.spec.ts tests/map-inn.spec.ts tests/map-nature.spec.ts
-          - name: map-scenery
-            args: tests/map-scenery.spec.ts
-          - name: map-3d-tokens
-            args: tests/map-three.spec.ts tests/map-tokens.spec.ts
-          - name: miniatures-1
-            args: tests/miniature-workshop.spec.ts --shard=1/2
-          - name: miniatures-2
-            args: tests/miniature-workshop.spec.ts --shard=2/2
-          - name: studio-v1
-            args: tests/studio-v1.spec.ts
+        # Shard the discovered project so new spec files are covered automatically.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -98,13 +85,13 @@ jobs:
           path: dist
       - name: Install Chromium for production E2E verification
         run: npx playwright install --with-deps chromium
-      - name: Verify unified 2D+3D studio on the Pages build (${{ matrix.name }})
-        run: npm run test:e2e:production -- --project=chromium ${{ matrix.args }} --reporter=list
+      - name: Verify the Pages build (Chromium ${{ matrix.shard }}/${{ strategy.job-total }})
+        run: npm run test:e2e:production -- --project=chromium --shard=${{ matrix.shard }}/${{ strategy.job-total }} --reporter=list
       - name: Save failure traces
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: production-browser-failures-${{ matrix.name }}
+          name: production-browser-failures-chromium-${{ matrix.shard }}
           path: work/production-test-results
           retention-days: 7
           if-no-files-found: ignore
@@ -132,7 +119,7 @@ jobs:
       - name: Verify homepage and 2D editing in Firefox and WebKit
         env:
           SCENEWEAVE_CROSS_BROWSER: '1'
-        run: npm run test:e2e:production -- tests/studio-v1.spec.ts --project=firefox --project=webkit --grep "renders home gallery|draws a room" --reporter=list
+        run: npm run test:e2e:production -- tests/studio-v1.spec.ts tests/studio-samples.spec.ts --project=firefox --project=webkit --grep "renders home gallery|draws a room|keeps a narrow home|opens the four" --reporter=list
       - name: Save failure traces
         if: failure()
         uses: actions/upload-artifact@v7
