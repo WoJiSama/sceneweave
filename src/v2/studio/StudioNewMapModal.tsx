@@ -4,6 +4,7 @@ import type { ChangeEvent, FormEvent } from 'react'
 import { createBlankWorld, getTacticalGrid, mapLengthToMm, measureGridBounds, type TacticalGridV2 } from '@sceneweave/core'
 import { formatLength, formatSize, GridSizeField, UnitField, unitLabels } from './MapUnits.js'
 import { StudioShowcases } from './StudioHome.js'
+import type { ShowcaseGroup } from './studio-showcases.js'
 import { StudioHomeStatus, type HomeActionError } from './studio-home-ui.js'
 import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioNewMapEntry } from './studio-types.js'
 import type { UnderlayGridSuggestion } from './underlay-grid.js'
@@ -263,6 +264,7 @@ export default function StudioNewMapModal({
   const dialogRef = useRef<HTMLDialogElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const [mode, setMode] = useState<'blank' | 'underlay' | 'template' | null>(entry?.kind === 'image' ? 'underlay' : null)
+  const [category, setCategory] = useState<ShowcaseGroup>('精选')
   const [theme, setTheme] = useState<BlankStarterKey>('indoor')
   const [grid, setGrid] = useState(() => getTacticalGrid({}))
   const [width, setWidth] = useState('')
@@ -420,7 +422,8 @@ export default function StudioNewMapModal({
           )}
           {mode === 'underlay' && reference && <UnderlayMapForm key={reference.image.asset.id} {...reference} disabled={disabled}
             onReplace={() => fileInput.current?.click()} onCreate={draft => { setImageError(null); onCreateFromUnderlay(draft) }} />}
-          {mode === 'template' && <StudioShowcases disabled={isBusy} onOpenShowcase={onOpenShowcase} />}
+          {mode === 'template' && <StudioShowcases disabled={isBusy} onOpenShowcase={onOpenShowcase}
+            category={category} onChangeCategory={setCategory} />}
           {visibleImageError && <p className="sw-error-banner" role="alert">{visibleImageError}</p>}
           <StudioHomeStatus error={error} busyLabel={status} />
         </div>

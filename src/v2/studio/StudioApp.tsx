@@ -3,7 +3,7 @@ import type { ExtensionRegistry, WorldDocumentV2, WorldStore } from '@sceneweave
 import type { MiniaturePreset } from '@sceneweave/pack-miniatures'
 import type { createMiniatureLibrary, createProjectStorage, MapArchiveScope, MapDirectoryImportV2, MapLinkV2, MapLocationV2, StoredMiniature } from '@sceneweave/storage'
 import { readHomeMapDirectory, readHomeMiniatures, type HomeMiniatureSummary, type MapDirectoryV2, type MapSummaryV2 } from '@sceneweave/storage/home-index'
-import { StudioHome, type HomeTab } from './StudioHome.js'
+import { StudioHome, type HomeGallery, type HomeTab } from './StudioHome.js'
 import { StudioNewTokenModal } from './StudioTokenHome.js'
 import type { HomeActionError } from './studio-home-ui.js'
 import { cacheStudioImport, lazyStudioView } from './studio-loading.js'
@@ -208,6 +208,7 @@ export function StudioApp() {
   }), [getStorage])
   const [screen, setScreen] = useState<Screen>({ kind: 'home' })
   const [homeTab, setHomeTab] = useState(readHomeTab)
+  const [gallery, setGallery] = useState<HomeGallery>({ category: '精选', cover3D: true })
   const [directory, setDirectory] = useState<MapDirectoryV2>({ maps: [], containers: [], links: [] })
   const [legacyDirectory, setLegacyDirectory] = useState(false)
   const [miniatures, setMiniatures] = useState<HomeMiniatureSummary[] | null>(null)
@@ -841,7 +842,8 @@ export function StudioApp() {
   const maps = directory.maps.filter(map => map.packId !== 'miniatures')
   const recentMap = maps.find(map => map.id === lastMapId) ?? maps[0]
   return <>
-    <StudioHome tab={homeTab} temporaryStorage={temporaryStorage} onChangeTab={changeHomeTab} directory={{
+    <StudioHome tab={homeTab} gallery={gallery} onChangeGallery={setGallery}
+      temporaryStorage={temporaryStorage} onChangeTab={changeHomeTab} directory={{
       directory, containerId, onChangeContainer: setContainerId, onEdit: editDirectory,
       onOpenMap: id => runHomeTask('正在读取本地地图…', () => openStoredMap(id)),
       onDuplicateMap: id => duplicateProject(id, '地图'),

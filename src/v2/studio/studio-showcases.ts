@@ -1,4 +1,5 @@
 export const showcaseGroups = ['精选', '街区建筑', '地形水域'] as const
+export type ShowcaseGroup = typeof showcaseGroups[number]
 
 export const showcases = [
   { key: 'fantasy', group: '精选', title: '余烬酒馆与旅舍', thumb: 'fantasy.webp', tags: ['奇幻室内', '暖光', '可剖切屋顶'] },
@@ -15,7 +16,7 @@ export const showcases = [
   { key: 'lava', group: '地形水域', title: '黑岩弯 · 熔岩', thumb: 'lava.webp', tags: ['熔岩河', '岩岸', '流动效果'] },
 ] as const satisfies readonly {
   key: string
-  group: typeof showcaseGroups[number]
+  group: ShowcaseGroup
   title: string
   thumb: string
   tags: readonly string[]

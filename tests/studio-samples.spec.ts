@@ -16,8 +16,8 @@ for (const [category, names] of Object.entries(groups)) {
       if (/\/render\/three\/|\/render-three-|\/three\.module|\.glb$/.test(req.url())) heavy.push(req.url())
     })
     await page.goto('./')
+    await button(page, category).click()
     for (const name of names) {
-      await button(page, category).click()
       await expect(page.locator('.sw-showcase-title strong')).toHaveText(names)
       await page.locator('.sw-showcase-image').evaluateAll(images => Promise.all(images.map(async image => {
         const thumb = image as HTMLImageElement
@@ -29,6 +29,7 @@ for (const [category, names] of Object.entries(groups)) {
       await expect(page.getByText('示范预览 · 编辑后另存')).toBeVisible()
       await expect(page.getByLabel('编辑战术地图')).toBeVisible()
       await button(page, '首页').click()
+      await expect(button(page, category)).toHaveAttribute('aria-pressed', 'true')
       await expect(page.locator('.sw-project-library .sw-empty-state')).toBeVisible()
     }
     expect(heavy).toEqual([])
@@ -75,11 +76,13 @@ test('switches cover stills without loading a renderer and opens the selected vi
   await button(page, '2D').click()
   await page.locator('.sw-scene-landscape').evaluate((image: HTMLImageElement) => image.decode())
   expect(requests.filter(path => /\/render-three-|\/three\.module|\/v2\/render\/|\.glb$|\.sceneweave2\.zip$/.test(path))).toEqual([])
-  await button(page, '进入封面地图').click()
+  await button(page, '进入封面地图').locator('img').click()
   await expect(title(page)).toHaveValue('溪岸巡林补给站')
   await expect(page.getByLabel('编辑战术地图')).toBeVisible()
   await button(page, '首页').click()
-  await button(page, '进入封面沙盘').click()
+  await expect(button(page, '2D')).toHaveAttribute('aria-pressed', 'true')
+  await button(page, '3D').click()
+  await button(page, '进入封面沙盘').press('Enter')
   await expect(page.locator('.sw-three-host canvas')).toBeVisible({ timeout: 30_000 })
   await expect(title(page)).toHaveValue('溪岸巡林补给站')
 })
@@ -111,6 +114,7 @@ test('keeps a narrow home usable, returns focus and finds a nested map from the 
   await title(page).fill('西门渡口')
   await title(page).press('Enter')
   await button(page, '首页').click()
+  await expect(button(page, '街区建筑')).toHaveAttribute('aria-pressed', 'true')
   await button(page, '目录').click()
   const search = page.getByRole('searchbox', { name: '搜索所有工程和地图' })
   await search.fill('不存在')

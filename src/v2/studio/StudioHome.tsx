@@ -1,5 +1,5 @@
 import { ArrowRight, ArrowUpRight, Box, ChessKnight, ClipboardPaste, FolderOpen, ImagePlus, Map, Plus, Sparkles, Upload } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import type { ChangeEvent, KeyboardEvent } from 'react'
 import { StudioMapDirectory } from './StudioMapDirectory.js'
 import type { StudioMapDirectoryProps } from './StudioMapDirectory.js'
@@ -7,16 +7,23 @@ import { StudioTokenHome, type StudioTokenHomeProps } from './StudioTokenHome.js
 import { StudioHomeStatus, StudioStarterCards, type HomeActionError } from './studio-home-ui.js'
 import { useHomeIntent, type HomeIntentHandlers } from './studio-loading.js'
 import { innPlan, type StarterShowcaseKey } from './studio-types.js'
-import { showcaseGroups, showcases } from './studio-showcases.js'
+import { showcaseGroups, showcases, type ShowcaseGroup } from './studio-showcases.js'
 
 const tabs = ['maps', 'tokens'] as const
 export type HomeTab = typeof tabs[number]
 const tabLabels: Record<HomeTab, string> = { maps: '地图工坊', tokens: 'Token 棋子' }
 
+export interface HomeGallery {
+  category: ShowcaseGroup
+  cover3D: boolean
+}
+
 interface StudioHomeProps {
   temporaryStorage?: boolean
   tab: HomeTab
   onChangeTab: (tab: HomeTab) => void
+  gallery: HomeGallery
+  onChangeGallery: (gallery: HomeGallery) => void
   directory: Omit<StudioMapDirectoryProps, 'busy' | 'onCreateMap' | 'onImportMap' | 'intent'>
   tokens: Omit<StudioTokenHomeProps, 'drafts' | 'busy' | 'intent'>
   busyLabel: string | null
@@ -35,20 +42,21 @@ interface StudioHomeProps {
   onOpenBlueprintImport: () => void
 }
 
-export function StudioShowcases({ disabled, intent, onOpenShowcase, onDownloadShowcase, heading }: {
+export function StudioShowcases({ disabled, category, onChangeCategory, intent, onOpenShowcase, onDownloadShowcase, heading }: {
   disabled: boolean
+  category: ShowcaseGroup
+  onChangeCategory: (category: ShowcaseGroup) => void
   intent?: HomeIntentHandlers
   onOpenShowcase: StudioHomeProps['onOpenShowcase']
   onDownloadShowcase?: StudioHomeProps['onDownloadShowcase']
   heading?: boolean
 }) {
-  const [category, setCategory] = useState<typeof showcaseGroups[number]>('精选')
   return <>
     <header className="sw-gallery-heading">
       {heading && <h2 id="sw-showcase-heading">精选示范场景</h2>}
       <div className="sw-home-switch" role="group" aria-label="示范场景分类">
         {showcaseGroups.map(group => <button key={group} type="button" aria-pressed={group === category}
-          onClick={() => setCategory(group)} disabled={disabled}>{group}</button>)}
+          onClick={() => onChangeCategory(group)} disabled={disabled}>{group}</button>)}
       </div>
       <span>点击预览，编辑后另存副本</span>
     </header>
@@ -57,18 +65,21 @@ export function StudioShowcases({ disabled, intent, onOpenShowcase, onDownloadSh
   </>
 }
 
-function ScenePreview({ disabled, onOpenShowcase }: Pick<StudioHomeProps, 'onOpenShowcase'> & { disabled: boolean }) {
-  const [volume, setVolume] = useState(true)
+function ScenePreview({ disabled, onOpenShowcase, cover3D, onChangeView }: Pick<StudioHomeProps, 'onOpenShowcase'> & {
+  disabled: boolean
+  cover3D: boolean
+  onChangeView: (cover3D: boolean) => void
+}) {
   return <div className="sw-scene-preview" aria-label="溪岸巡林补给站" role="group">
-    <img className="sw-scene-landscape" src={`${import.meta.env.BASE_URL}assets/home-scenes/${volume ? 'canopy' : 'plan'}.webp`}
-      alt={volume ? '树林、木屋与溪流的立体沙盘' : '同一座木屋与溪流的俯视地图'} width={1200} height={675} fetchPriority="high" />
     <div className="sw-home-switch" role="group" aria-label="切换封面视图">
-      <button type="button" aria-pressed={!volume} onClick={() => setVolume(false)}><Map size={14} aria-hidden="true" />2D</button>
-      <button type="button" aria-pressed={volume} onClick={() => setVolume(true)}><Box size={14} aria-hidden="true" />3D</button>
+      <button type="button" aria-pressed={!cover3D} disabled={disabled} onClick={() => onChangeView(false)}><Map size={14} aria-hidden="true" />2D</button>
+      <button type="button" aria-pressed={cover3D} disabled={disabled} onClick={() => onChangeView(true)}><Box size={14} aria-hidden="true" />3D</button>
     </div>
-    <button className="sw-scene-open" type="button" disabled={disabled} onClick={() => onOpenShowcase('wilderness', volume)}
-      aria-label={volume ? '进入封面沙盘' : '进入封面地图'}>
-      溪岸巡林补给站 <ArrowUpRight size={15} aria-hidden="true" />
+    <button className="sw-scene-open" type="button" disabled={disabled} onClick={() => onOpenShowcase('wilderness', cover3D)}
+      aria-label={cover3D ? '进入封面沙盘' : '进入封面地图'}>
+      <img className="sw-scene-landscape" src={`${import.meta.env.BASE_URL}assets/home-scenes/${cover3D ? 'canopy' : 'plan'}.webp`}
+        alt={cover3D ? '树林、木屋与溪流的立体沙盘' : '同一座木屋与溪流的俯视地图'} width={1200} height={675} fetchPriority="high" />
+      <span>溪岸巡林补给站 <ArrowUpRight size={15} aria-hidden="true" /></span>
     </button>
   </div>
 }
@@ -178,7 +189,8 @@ export function StudioHome(props: StudioHomeProps) {
                     onClick={props.onOpenBlueprintImport} {...mapIntent}><ClipboardPaste size={16} aria-hidden="true" /> 粘贴蓝图 JSON</button>
                 </div>
               </div>
-              <ScenePreview disabled={isBusy} onOpenShowcase={props.onOpenShowcase} />
+              <ScenePreview disabled={isBusy} onOpenShowcase={props.onOpenShowcase} cover3D={props.gallery.cover3D}
+                onChangeView={cover3D => props.onChangeGallery({ ...props.gallery, cover3D })} />
             </header>
 
             <div className="sw-home-start">
@@ -198,6 +210,7 @@ export function StudioHome(props: StudioHomeProps) {
 
             <section className="sw-home-section" aria-labelledby="sw-showcase-heading">
               <StudioShowcases heading disabled={isBusy} intent={mapIntent} onOpenShowcase={props.onOpenShowcase}
+                category={props.gallery.category} onChangeCategory={category => props.onChangeGallery({ ...props.gallery, category })}
                 onDownloadShowcase={props.onDownloadShowcase} />
             </section>
 
