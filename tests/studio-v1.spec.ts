@@ -554,14 +554,18 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
   await page.goto('./')
   const canvas2D = page.locator('.sw-canvas2d')
 
-  const checkExtensionsDrawer = async () => {
+  const checkExtensionsDrawer = async (viaMenu = false) => {
     const drawer = page.getByRole('complementary', { name: '工具设置' })
     const tabs = page.locator('.sw-workspace')
     await expect(page.getByRole('navigation', { name: '绘图工具' }).getByRole('button')).toHaveCount(8)
-    for (const name of ['属性', '图层', '场景', '扩展']) {
+    for (const name of ['属性', '图层', '更多工具']) {
       await expect(tabs.getByRole('button', { name, exact: true })).toBeInViewport({ ratio: 1 })
     }
-    await tabs.getByRole('button', { name: '扩展', exact: true }).click()
+    const tools = viaMenu ? await openMoreTools(page) : tabs
+    const panel = (name: string) => tools.getByRole(viaMenu ? 'menuitem' : 'button', { name, exact: true })
+    await expect(panel('场景')).toBeInViewport({ ratio: 1 })
+    await expect(panel('扩展')).toBeInViewport({ ratio: 1 })
+    await panel('扩展').click()
     await expect(drawer.getByRole('switch')).toHaveCount(5)
     expect(await drawer.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true)
   }
@@ -640,7 +644,8 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
       await panel.click()
       await expect(panel).toHaveAttribute('aria-expanded', 'true')
       await expect(drawer).toBeVisible()
-      await checkExtensionsDrawer()
+      await checkExtensionsDrawer(viewport.width === 390)
+      await expect(drawer).toBeHidden()
       const box = await page.getByRole('complementary', { name: '工具设置' }).boundingBox()
       if (!box) throw new Error('Expected a visible editor drawer')
       expect(box.y).toBeGreaterThan(viewport.height * 0.35)
