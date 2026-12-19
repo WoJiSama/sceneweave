@@ -3,7 +3,10 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { clone as cloneSkinnedScene } from 'three/addons/utils/SkeletonUtils.js'
 import { z } from 'zod'
-import { getTacticalGrid, getTokenFootprintMm, resolveWeathering, usesAuthoredTokenTransform, weatheringStrength } from '@sceneweave/core'
+import {
+  getTacticalGrid, getTokenFootprintMm, packAssetManifestSchema, packIdPattern, packModelPath, resolveWeathering,
+  usesAuthoredTokenTransform, weatheringStrength, type PackAssetManifest,
+} from '@sceneweave/core'
 import type { BuiltProp3D, BuiltPropLight, EmbeddedAssetV2, PropV2, WeatheringLevel, WorldViewV2 } from '@sceneweave/core'
 import type { TerrainProviderV2 } from '@sceneweave/terrain'
 import { addBox, addMesh, embeddedAssetUrl, surfaceMaterial } from './architecture.js'
@@ -50,9 +53,6 @@ const assetBaseUrl = import.meta.env?.BASE_URL ?? '/'
 const heroModelDirectory = `${assetBaseUrl}assets/models/`
 const packAssetsDirectory = `${assetBaseUrl}assets/packs/`
 const heroModelFilename = /^[a-z0-9][a-z0-9._-]*\.glb$/i
-const packModelPath = /^(?!.*\.\.)(?:[a-z0-9][a-z0-9._-]*\/)*[a-z0-9][a-z0-9._-]*\.glb$/i
-const packTexturePath = /^(?!.*\.\.)(?:[a-z0-9][a-z0-9._-]*\/)*[a-z0-9][a-z0-9._-]*\.(?:webp|png|jpe?g)$/i
-const packIdPattern = /^[a-z0-9][a-z0-9-]*$/
 const millimeters = z.number().int().positive()
 const heroModelEntrySchema = z.object({
   id: z.string().min(1),
@@ -70,33 +70,8 @@ const heroModelManifestSchema = z.object({
   attribution: z.string().min(1),
   models: z.array(heroModelEntrySchema),
 })
-const packTextureEntrySchema = z.object({
-  color: z.string().regex(packTexturePath),
-  normal: z.string().regex(packTexturePath).optional(),
-  roughness: z.string().regex(packTexturePath).optional(),
-  bump: z.string().regex(packTexturePath).optional(),
-  repeatMeters: z.tuple([z.number().positive(), z.number().positive()]).optional(),
-})
-const packAssetManifestSchema = z.object({
-  format: z.literal('sceneweave-pack-assets'),
-  schemaVersion: z.literal(1),
-  packId: z.string().regex(packIdPattern),
-  version: z.string().min(1),
-  license: z.string().min(1),
-  attribution: z.string().min(1),
-  models: z.array(z.object({
-    id: z.string().min(1),
-    category: z.string().min(1),
-    file: z.string().regex(packModelPath),
-    variants: z.array(z.string().regex(packModelPath)).min(1).optional(),
-    license: z.string().min(1),
-    defaultSizeMm: z.object({ width: millimeters, depth: millimeters, height: millimeters }).optional(),
-  })),
-  architecture: z.record(z.string().min(1), z.array(z.string().regex(packModelPath)).min(1)).optional(),
-  textures: z.record(z.string().min(1), packTextureEntrySchema).optional(),
-})
 export type HeroModelManifest = z.infer<typeof heroModelManifestSchema>
-export type PackAssetManifest = z.infer<typeof packAssetManifestSchema>
+export type { PackAssetManifest } from '@sceneweave/core'
 
 function readDefaultInstalledAssetPacks(): Set<string> {
   const raw = typeof __SCENEWEAVE_ASSET_PACKS__ === 'undefined' ? [] : __SCENEWEAVE_ASSET_PACKS__

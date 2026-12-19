@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { getTacticalGrid, getTokenFootprintMm, isLayerLocked, mapLengthFromMm, mapLengthToMm } from '@sceneweave/core'
-import type { MapTokenAppearanceV2, MapTokenPlacementV2, PropV2, TokenFootprintV2, WorldStore } from '@sceneweave/core'
+import type { MapTokenPlacementV2, PropV2, TokenFootprintV2, WorldStore } from '@sceneweave/core'
 import { createMiniatureLibrary, type StoredMiniature, type StoredMiniatureSummary } from '@sceneweave/storage'
 import { formatSize } from '../MapUnits.js'
+import { listInstalledPackTokens, preparePackToken, type InstalledPackToken } from './pack-tokens.js'
 
 interface Props {
   store: WorldStore
@@ -12,8 +13,7 @@ interface Props {
   onArm(placement: MapTokenPlacementV2, libraryId?: string): void
 }
 
-function physicalSize(appearance: MapTokenAppearanceV2 | undefined, sizeMm: PropV2['sizeMm']): TokenFootprintV2 {
-  const base = appearance?.baseFootprintMm
+function physicalSize(base: number | undefined, sizeMm: PropV2['sizeMm']): TokenFootprintV2 {
   return { mode: 'physical', widthMm: base ?? sizeMm.width, depthMm: base ?? sizeMm.depth }
 }
 
@@ -26,6 +26,10 @@ export default function MapTokenPanel({ store, selectedProp, onArm, initialId, o
   const [loading, setLoading] = useState(true)
   const [opening, setOpening] = useState(false)
   const [error, setError] = useState('')
+  const [packTokens, setPackTokens] = useState<InstalledPackToken[]>([])
+  const [selectedPackTokenId, setSelectedPackTokenId] = useState('')
+  const [armingPackToken, setArmingPackToken] = useState(false)
+  const pendingPlacement = useRef<AbortController | null>(null)
   const library = useRef<ReturnType<typeof createMiniatureLibrary> | null>(null)
 
   useEffect(() => {
@@ -35,7 +39,19 @@ export default function MapTokenPanel({ store, selectedProp, onArm, initialId, o
     void db.listMiniatures().then(rows => { if (active) setItems(rows) })
       .catch(failure => { if (active) setError('无法读取个人棋子库 · ' + String(failure)) })
       .finally(() => { if (active) setLoading(false) })
-    return () => { active = false; library.current = null; db.close() }
+    const controller = new AbortController()
+    void listInstalledPackTokens(undefined, controller.signal).then(tokens => {
+      if (!active || !tokens.length) return
+      setPackTokens(tokens)
+      setSelectedPackTokenId(current => current || tokens[0].key)
+    })
+    return () => {
+      active = false
+      controller.abort()
+      pendingPlacement.current?.abort()
+      library.current = null
+      db.close()
+    }
   }, [])
 
   useEffect(() => {
@@ -65,7 +81,31 @@ export default function MapTokenPanel({ store, selectedProp, onArm, initialId, o
     }
   }
 
+  function nextFootprint(base: number | undefined, sizeMm: PropV2['sizeMm']): TokenFootprintV2 {
+    if (placementMode === 'physical') return physicalSize(base, sizeMm)
+    const side = placementMode === 'cells' ? 1 : Number(placementMode)
+    return { mode: 'cells', columns: side, rows: side }
+  }
+
+  async function armPackToken(token: InstalledPackToken) {
+    if (pendingPlacement.current || opening) return
+    const controller = new AbortController()
+    pendingPlacement.current = controller
+    setArmingPackToken(true)
+    setError('')
+    try {
+      const placement = await preparePackToken(token, nextFootprint(token.baseFootprintMm, token.sizeMm), controller.signal)
+      if (!controller.signal.aborted) onArm(placement)
+    } catch (failure) {
+      if (!controller.signal.aborted) setError('无法准备奇幻棋子 · ' + String(failure))
+    } finally {
+      pendingPlacement.current = null
+      if (!controller.signal.aborted) setArmingPackToken(false)
+    }
+  }
+
   const token = selectedProp?.token
+  const selectedPackToken = packTokens.find(item => item.key === selectedPackTokenId)
   const grid = getTacticalGrid(store.getSnapshot())
   const locked = Boolean(selectedProp && isLayerLocked(store.getSnapshot(), selectedProp.layerId))
   const occupied = token && getTokenFootprintMm(token, grid)
@@ -73,9 +113,7 @@ export default function MapTokenPanel({ store, selectedProp, onArm, initialId, o
   const row = selection?.id === selectedId ? selection : undefined
   const pose = row?.appearance.poses.find(item => item.id === poseId)
   const thumb = row?.assets.find(asset => asset.id === pose?.textureAssetId)?.dataUrl
-  const side = placementMode === 'cells' ? 1 : Number(placementMode)
-  const footprint = pose && row && (placementMode === 'physical' ? physicalSize(row.appearance, pose.sizeMm)
-    : { mode: 'cells', columns: side, rows: side } as const)
+  const footprint = pose && row && nextFootprint(row.appearance.baseFootprintMm, pose.sizeMm)
   const preview = footprint && getTokenFootprintMm({ footprint }, grid)
 
   return <>
@@ -92,7 +130,7 @@ export default function MapTokenPanel({ store, selectedProp, onArm, initialId, o
         {token.appearance.poses.map(pose => <option key={pose.id} value={pose.id}>{pose.name}</option>)}
       </select></label>}
       <label className="sw-field"><span>战术占地方式</span><select disabled={locked} value={token.footprint.mode} onChange={event => {
-        if (event.currentTarget.value === 'physical') setFootprint(physicalSize(token.appearance, selectedProp.sizeMm))
+        if (event.currentTarget.value === 'physical') setFootprint(physicalSize(token.appearance?.baseFootprintMm, selectedProp.sizeMm))
         else setFootprint({ mode: 'cells', columns: Math.max(1, Math.round(occupied.width / grid.sizeMm)),
           rows: Math.max(1, Math.round(occupied.depth / grid.sizeMm)) })
       }}><option value="cells">按格数</option><option value="physical">用底座或模型尺寸</option></select></label>
@@ -101,10 +139,39 @@ export default function MapTokenPanel({ store, selectedProp, onArm, initialId, o
     <details key={token ? selectedProp?.id : undefined} className="sw-collapsible-section" open={!token}>
       <summary className="sw-collapsible-summary">下一枚的设置</summary>
       <section className="sw-collapsible-body" aria-label="工坊棋子">
-        {onWorkshop && <button type="button" className="sw-button" disabled={opening} onClick={() => void workshop()}>去棋子工坊制作</button>}
+        {onWorkshop && <button type="button" className="sw-button" disabled={opening || armingPackToken} onClick={() => void workshop()}>去棋子工坊制作</button>}
+        {packTokens.length > 0 && <div className="sw-panel-subsection">
+          <label className="sw-field"><span>内置奇幻棋子（CC0）</span>
+            <select value={selectedPackTokenId} disabled={opening || armingPackToken}
+              onChange={event => { setSelectedPackTokenId(event.currentTarget.value); setError('') }}>
+              {packTokens.map(item => <option key={item.key} value={item.key}>{item.name}</option>)}
+            </select>
+          </label>
+          {selectedPackToken && <div className="sw-prop-inspector">
+            <img className="sw-prop-thumbnail" src={selectedPackToken.thumbnailUrl} alt={selectedPackToken.name + '俯视图'} />
+            <div className="sw-token-dimensions">
+              <span>模型总高 {(selectedPackToken.sizeMm.height / 1000).toFixed(2)} 米</span>
+              {selectedPackToken.baseFootprintMm && <span>底座直径 {selectedPackToken.baseFootprintMm / 1000} 米</span>}
+            </div>
+          </div>}
+          <div className="sw-actions">
+            <button type="button" className="sw-button sw-button-primary" disabled={!selectedPackToken || opening || armingPackToken}
+              onClick={() => selectedPackToken && void armPackToken(selectedPackToken)}>
+              {armingPackToken ? '正在准备棋子…' : '放置 CC0 棋子'}
+            </button>
+          </div>
+        </div>}
+        {(packTokens.length > 0 || items.length > 0) && <label className="sw-field"><span>下一枚战术占地</span>
+          <select value={placementMode} disabled={opening || armingPackToken}
+            onChange={event => setPlacementMode(event.currentTarget.value)}>
+            <option value="cells">1 × 1 格</option>
+            {[2, 3, 4].map(value => <option value={value} key={value}>{value} × {value} 格</option>)}
+            <option value="physical">用底座或模型尺寸</option>
+          </select>
+        </label>}
         {loading ? <p className="sw-muted" role="status">正在读取个人棋子库…</p> : items.length === 0
           ? <p className="sw-muted">在棋子工坊中选择「存入个人棋子库」。</p> : <>
-            <label className="sw-field"><span>个人棋子库</span><select value={selectedId} disabled={opening} onChange={event => {
+            <label className="sw-field"><span>个人棋子库</span><select value={selectedId} disabled={opening || armingPackToken} onChange={event => {
               setSelectedId(event.currentTarget.value)
               setSelection(undefined)
               setError('')
@@ -123,21 +190,15 @@ export default function MapTokenPanel({ store, selectedProp, onArm, initialId, o
               </div>
             </div>}
             {row && row.appearance.poses.length > 1 && <label className="sw-field"><span>落子姿势</span>
-              <select value={poseId} disabled={opening} onChange={event => setPoseId(event.currentTarget.value)}>
+              <select value={poseId} disabled={opening || armingPackToken} onChange={event => setPoseId(event.currentTarget.value)}>
                 {row.appearance.poses.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
               </select>
             </label>}
-            <label className="sw-field"><span>下一枚战术占地</span><select value={placementMode} disabled={opening}
-              onChange={event => setPlacementMode(event.currentTarget.value)}>
-              <option value="cells">1 × 1 格</option>
-              {[2, 3, 4].map(value => <option value={value} key={value}>{value} × {value} 格</option>)}
-              <option value="physical">用底座或模型尺寸</option>
-            </select></label>
             <div className="sw-actions">
-              <button type="button" className="sw-button" disabled={!footprint || opening} onClick={() => {
+              <button type="button" className="sw-button" disabled={!footprint || opening || armingPackToken} onClick={() => {
                 if (row && pose && footprint) onArm({ name: row.name, assets: row.assets, appearance: { ...row.appearance, poseId }, footprint }, row.id)
               }}>在地图上放置</button>
-              {row && onWorkshop && <button type="button" className="sw-button" disabled={opening} onClick={() => void workshop(row)}>改制副本</button>}
+              {row && onWorkshop && <button type="button" className="sw-button" disabled={opening || armingPackToken} onClick={() => void workshop(row)}>改制副本</button>}
             </div>
           </>}
         {error && <p className="sw-error-banner" role="alert">{error}</p>}

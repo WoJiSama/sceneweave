@@ -4,18 +4,19 @@
   "packs": {
     "fantasy-medieval": {
       "version": "v1",
-      "status": "pending",
+      "status": "locked",
       "license": "CC0-1.0",
       "sources": [
         "Quaternius - Fantasy Props MegaKit (CC0)",
         "Quaternius - Medieval Village MegaKit (CC0)",
-        "Quaternius - Stylized Nature MegaKit (CC0)"
+        "Quaternius - Stylized Nature MegaKit (CC0)",
+        "Quaternius - Modular Character Outfits - Fantasy (CC0)"
       ],
       "tag": "assets-fantasy-medieval-v1",
       "file": "fantasy-medieval-assets-v1.zip",
       "url": "https://github.com/WoJiSama/sceneweave/releases/download/assets-fantasy-medieval-v1/fantasy-medieval-assets-v1.zip",
-      "sha256": "",
-      "bytes": 0
+      "sha256": "f6fb44321ac5ff3f8364797c2c6e6ca5df149ed868ca14a1fae333b428aded0f",
+      "bytes": 12393106
     }
   }
 }

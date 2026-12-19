@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 """
-Builds the curated, compressed Quaternius CC0 fantasy-medieval asset pack into
-public/assets/packs/fantasy-medieval/ and archives it to
-work/fantasy-medieval-assets-v1.zip (with SHA-256 output for assets.lock.json).
-
-Requires the 3 free CC0 Standard zips extracted under:
-  work/quaternius/src/{props,village,nature}/gltf/
-and Python Pillow with WebP support.
+Build a deterministic ZIP in work/pack-release/ without touching installed assets.
+Requires the four free CC0 Standard packs extracted in work/quaternius/src/
+(props, village, nature and outfits), NumPy and Pillow with WebP support.
 """
 from __future__ import annotations
 
@@ -15,15 +11,16 @@ import json
 import math
 import pathlib
 import re
+import runpy
 import shutil
+import tempfile
 import struct
 import zipfile
 from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageOps
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "work" / "quaternius" / "src"
-OUT = ROOT / "public" / "assets" / "packs" / "fantasy-medieval"
-ZIP_OUT = ROOT / "work" / "fantasy-medieval-assets-v1.zip"
+ZIP_OUT = ROOT / "work" / "pack-release" / "fantasy-medieval-assets-v1.zip"
 
 PACK_ID = "fantasy-medieval"
 VERSION = "v1"
@@ -172,8 +169,8 @@ def wrap_rotate_y(gltf: dict, deg: int) -> None:
     scenes[scene_idx]["nodes"] = [wrapper_idx]
 
 
-def build_models() -> tuple[list[dict], dict[str, list[str]], dict[tuple[str, str], str]]:
-    models_dir = OUT / "models"
+def build_models(out: pathlib.Path) -> tuple[list[dict], dict[str, list[str]], dict[tuple[str, str], str]]:
+    models_dir = out / "models"
     textures_needed: dict[tuple[str, str], str] = {}
     used_slugs: dict[str, tuple[str, str]] = {}
     built_files: dict[tuple[str, str, int], str] = {}
@@ -212,6 +209,13 @@ def build_models() -> tuple[list[dict], dict[str, list[str]], dict[tuple[str, st
             img["uri"] = f"../textures/{textures_needed[tkey]}"
             img["mimeType"] = "image/webp"
 
+        # A WebP image without a fallback requires EXT_texture_webp in glTF 2.0.
+        if gltf.get("textures"):
+            for texture in gltf["textures"]:
+                texture.setdefault("extensions", {})["EXT_texture_webp"] = {"source": texture.pop("source")}
+            for key in ("extensionsUsed", "extensionsRequired"):
+                gltf[key] = sorted(set(gltf.get(key, [])) | {"EXT_texture_webp"})
+
         # Clean up alphaMode on solid bark materials
         for mat in gltf.get("materials", []):
             mname = (mat.get("name") or "").lower()
@@ -224,9 +228,6 @@ def build_models() -> tuple[list[dict], dict[str, list[str]], dict[tuple[str, st
 
         wrap_rotate_y(gltf, rot_y)
         gltf.setdefault("asset", {})["copyright"] = "Quaternius (CC0 1.0 Universal)"
-        exts = set(gltf.get("extensionsUsed", []))
-        if exts:
-            gltf["extensionsUsed"] = sorted(exts)
 
         out_name = f"{pack}-{slugify(stem)}.glb"
         pack_glb(gltf, bin_bytes, models_dir / out_name)
@@ -252,8 +253,8 @@ def build_models() -> tuple[list[dict], dict[str, list[str]], dict[tuple[str, st
     return manifest_models, manifest_arch, textures_needed
 
 
-def build_shared_textures(textures_needed: dict[tuple[str, str], str]) -> None:
-    tex_dir = OUT / "textures"
+def build_shared_textures(out: pathlib.Path, textures_needed: dict[tuple[str, str], str]) -> None:
+    tex_dir = out / "textures"
     for (pack, uri), out_name in sorted(textures_needed.items(), key=lambda kv: kv[1]):
         src_path = SRC / pack / "gltf" / uri
         im = Image.open(src_path)
@@ -329,26 +330,26 @@ def tint_painterly(base: Image.Image, dark: tuple[int, int, int], light: tuple[i
     return ImageOps.colorize(gray, black=dark, white=light)
 
 
-def build_surface_textures() -> dict[str, dict]:
+def build_surface_textures(out: pathlib.Path) -> dict[str, dict]:
     vdir = SRC / "village" / "gltf"
-    sdir = OUT / "textures" / "surfaces"
+    sdir = out / "textures" / "surfaces"
     sdir.mkdir(parents=True, exist_ok=True)
     surfaces: dict[str, dict] = {}
 
     def add_set(key: str, color: Image.Image, normal: Image.Image | None, rough: Image.Image | None,
                 repeat: list[float], color_max: int = 1024, normal_file: str | None = None, rough_file: str | None = None) -> None:
         c_rel = f"textures/surfaces/{key}-color.webp"
-        save_webp(color, OUT / c_rel, color_max, 84)
+        save_webp(color, out / c_rel, color_max, 84)
         entry: dict = {"color": c_rel, "repeatMeters": repeat}
         if normal is not None:
             n_rel = f"textures/surfaces/{key}-normal.webp"
-            save_webp(normal, OUT / n_rel, 512, 88)
+            save_webp(normal, out / n_rel, 512, 88)
             entry["normal"] = n_rel
         elif normal_file:
             entry["normal"] = normal_file
         if rough is not None:
             r_rel = f"textures/surfaces/{key}-roughness.webp"
-            save_webp(rough, OUT / r_rel, 512, 84)
+            save_webp(rough, out / r_rel, 512, 84)
             entry["roughness"] = r_rel
         elif rough_file:
             entry["roughness"] = rough_file
@@ -408,34 +409,38 @@ def build_surface_textures() -> dict[str, dict]:
     return surfaces
 
 
-def copy_licenses() -> None:
-    ldir = OUT / "licenses"
+def copy_licenses(out: pathlib.Path) -> None:
+    ldir = out / "licenses"
     ldir.mkdir(parents=True, exist_ok=True)
-    for pack, label in [("props", "fantasy-props"), ("village", "medieval-village"), ("nature", "stylized-nature")]:
+    for pack, label in [("props", "fantasy-props"), ("village", "medieval-village"),
+                        ("nature", "stylized-nature"), ("outfits", "modular-outfits")]:
         src = SRC / pack / "License_Standard.txt"
-        if src.exists():
-            shutil.copy2(src, ldir / f"quaternius-{label}-cc0.txt")
+        if "CC0 1.0 Universal" not in src.read_text("utf-8"):
+            raise ValueError(f"Missing CC0 Standard license: {src}")
+        shutil.copyfile(src, ldir / f"quaternius-{label}-cc0.txt")
 
 
-def archive_pack() -> tuple[str, int]:
-    ZIP_OUT.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(ZIP_OUT, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for path in sorted(OUT.rglob("*")):
-            if path.is_file() and path.name != ".sync-stamp.json":
-                zf.write(path, path.relative_to(OUT).as_posix())
-    data = ZIP_OUT.read_bytes()
+def archive_pack(out: pathlib.Path) -> tuple[str, int]:
+    staged = out.parent / ZIP_OUT.name
+    with zipfile.ZipFile(staged, "w") as zf:
+        for path in sorted(out.rglob("*"), key=lambda p: p.as_posix()):
+            if path.is_file():
+                member = zipfile.ZipInfo(path.relative_to(out).as_posix())
+                member.create_system = 3
+                member.external_attr = 0o100644 << 16
+                zf.writestr(member, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    data = staged.read_bytes()
+    staged.replace(ZIP_OUT)
     return hashlib.sha256(data).hexdigest(), len(data)
 
 
-def main() -> None:
-    if OUT.exists():
-        shutil.rmtree(OUT)
-    OUT.mkdir(parents=True, exist_ok=True)
-
-    manifest_models, manifest_arch, textures_needed = build_models()
-    build_shared_textures(textures_needed)
-    surfaces = build_surface_textures()
-    copy_licenses()
+def build_pack(out: pathlib.Path) -> None:
+    copy_licenses(out)
+    tokens = runpy.run_path(str(ROOT / "tools" / "build-quaternius-tokens.py"))
+    manifest_tokens = tokens["build_tokens"](out)
+    manifest_models, manifest_arch, textures_needed = build_models(out)
+    build_shared_textures(out, textures_needed)
+    surfaces = build_surface_textures(out)
 
     manifest = {
         "format": "sceneweave-pack-assets",
@@ -443,18 +448,19 @@ def main() -> None:
         "packId": PACK_ID,
         "version": VERSION,
         "license": "CC0-1.0",
-        "attribution": "Quaternius — Fantasy Props MegaKit, Medieval Village MegaKit & Stylized Nature MegaKit (CC0 1.0 Universal, https://quaternius.com)",
+        "attribution": "Quaternius — Fantasy Props MegaKit, Medieval Village MegaKit, Stylized Nature MegaKit & Modular Character Outfits - Fantasy (CC0 1.0 Universal, https://quaternius.com)",
         "models": manifest_models,
         "architecture": manifest_arch,
+        "tokens": manifest_tokens,
         "textures": surfaces,
     }
-    (OUT / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", "utf-8")
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", "utf-8", newline="\n")
 
-    sha, size = archive_pack()
-    total_glb = sum(p.stat().st_size for p in (OUT / "models").glob("*.glb"))
-    total_tex = sum(p.stat().st_size for p in (OUT / "textures").rglob("*.webp"))
-    glb_count = len(list((OUT / "models").glob("*.glb")))
-    tex_count = len(list((OUT / "textures").rglob("*.webp")))
+    sha, size = archive_pack(out)
+    total_glb = sum(p.stat().st_size for p in (out / "models").glob("*.glb"))
+    total_tex = sum(p.stat().st_size for p in (out / "textures").rglob("*.webp"))
+    glb_count = len(list((out / "models").glob("*.glb")))
+    tex_count = len(list((out / "textures").rglob("*.webp")))
     print(f"Built {glb_count} GLBs across {len(manifest_models)} categories ({total_glb/1024/1024:.2f} MB)")
     print(f"Built {tex_count} WebP textures incl. {len(surfaces)} surface sets ({total_tex/1024/1024:.2f} MB)")
     print(f"Archive: {ZIP_OUT} ({size/1024/1024:.2f} MB, {size} bytes)")
@@ -462,4 +468,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    ZIP_OUT.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ZIP_OUT.parent) as stage:
+        build_pack(pathlib.Path(stage) / PACK_ID)

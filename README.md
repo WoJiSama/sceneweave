@@ -20,14 +20,17 @@
 
 ## 本地运行
 
-推荐使用 [.nvmrc](.nvmrc) 指定的 Node.js 24：
+推荐使用 [.nvmrc](.nvmrc) 指定的 Node.js 24。
 
 ```sh
 git clone https://github.com/WoJiSama/sceneweave.git
 cd sceneweave
 npm ci
+npm run assets:sync
 npm run dev
 ```
+
+`npm run assets:sync` 会下载并校验[可选的奇幻素材包](docs/assets.md)。离线时可跳过此步，继续使用内置模型。
 
 默认访问 `http://127.0.0.1:5173`。运行 `npm run build` 在 `dist/` 下生成静态站点（生产构建使用 `/sceneweave/` 前缀以适配 GitHub Pages）。
 

@@ -8,6 +8,7 @@
 
 ```sh
 npm ci
+npm run assets:sync
 npm run dev
 ```
 
@@ -39,7 +40,7 @@ npx playwright install chromium
 
 ```sh
 npm run test:e2e
-npm run build && npm run test:e2e:production
+npm run assets:sync -- --ci && npm run build && npm run test:e2e:production
 ```
 
 ### 本机 stdio MCP Server
