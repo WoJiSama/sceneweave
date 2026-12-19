@@ -9,7 +9,12 @@ const crossBrowser = process.env.SCENEWEAVE_CROSS_BROWSER === '1'
 // the same CPU during shader compilation and readback. Keep real render passes.
 const projects = development.projects?.map(project =>
   project.name === 'chromium' && process.env.CI && !hardwareGpu
-    ? { ...project, workers: process.env.SCENEWEAVE_E2E_WORKERS ? undefined : 1, use: { ...project.use, deviceScaleFactor: 0.5 } }
+    ? {
+        ...project,
+        metadata: { ...project.metadata, softwareWebGL: true },
+        workers: process.env.SCENEWEAVE_E2E_WORKERS ? undefined : 1,
+        use: { ...project.use, deviceScaleFactor: 0.5 },
+      }
     : project)
 
 export default defineConfig({

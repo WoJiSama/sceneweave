@@ -1,4 +1,12 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
+
+// On software WebGL several rendered frames can take 15–20 seconds per click.
+// Budget the whole sequence separately while keeping individual actions bounded.
+export function allowLongThreeSequence(page: Page, softwareMinutes: number) {
+  if (!test.info().project.metadata.softwareWebGL) return test.slow()
+  test.setTimeout(softwareMinutes * 60_000)
+  page.setDefaultTimeout(60_000)
+}
 
 // During WebGL warm-up the host already exists, but its canvas is hidden and
 // the plan remains interactive. Wait for presentation before sampling a scene.

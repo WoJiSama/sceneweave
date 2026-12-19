@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { createBlankMap, expectThreeReady } from './home-actions'
+import { allowLongThreeSequence, createBlankMap, expectThreeReady } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const camera = (page: Page) => page.getByRole('combobox', { name: '取景', exact: true })
@@ -10,9 +10,11 @@ const metrics = (page: Page) => page.evaluate(() => window.__sceneweave3dMetrics
 
 async function expectRiverside(page: Page, mist = true) {
   await expectThreeReady(page)
-  await expect(camera(page)).toHaveValue('waterside')
-  await expect(button(page, '带顶')).toHaveAttribute('aria-pressed', 'true')
-  await expect.poll(async () => (await metrics(page))?.grass?.tufts ?? 0).toBeGreaterThan(0)
+  await Promise.all([
+    expect(camera(page)).toHaveValue('waterside'),
+    expect(button(page, '带顶')).toHaveAttribute('aria-pressed', 'true'),
+    expect.poll(async () => (await metrics(page))?.grass?.tufts ?? 0).toBeGreaterThan(0),
+  ])
   const initial = await metrics(page)
   expect(initial?.fluid?.surfaces ?? 0).toBeGreaterThan(0)
   expect(Boolean(initial?.volumetricFog)).toBe(mist)
@@ -40,7 +42,7 @@ async function openWorkspaceGenerator(page: Page) {
 
 test('the home 3D shortcut opens live water, grass and fog, with full-map and player views', async ({ page }) => {
   // Capture animated frames and recompile the scene after changing audience.
-  test.slow()
+  allowLongThreeSequence(page, 6)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()) })
@@ -76,6 +78,8 @@ test('the home 3D shortcut opens live water, grass and fog, with full-map and pl
 })
 
 test('generated camp preview, saved copy and workspace replacement use the selected weather', async ({ page }) => {
+  // Four 3D openings include a reload, a replacement and its undo.
+  allowLongThreeSequence(page, 6)
   await page.goto('./')
   await button(page, '参数生成地图').click()
   await openCamp(page)
@@ -99,6 +103,8 @@ test('generated camp preview, saved copy and workspace replacement use the selec
 })
 
 test('the ordinary 2D opening leaves a saved legacy river alone until one undoable upgrade', async ({ page }) => {
+  // Exercise both weather transitions and resample the animated river.
+  test.slow()
   const files = unzipSync(await readFile('public/assets/home-scenes/projects/wilderness.sceneweave2.zip'))
   const doc = JSON.parse(strFromU8(files['world.json'])) as WorldDocumentV2
   delete doc.floors[0].nature

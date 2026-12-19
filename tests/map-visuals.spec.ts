@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync } from 'fflate'
-import { expectThreeReady } from './home-actions'
+import { allowLongThreeSequence, expectThreeReady } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const slider = (page: Page, name: string) => page.getByRole('slider', { name, exact: true })
@@ -33,7 +33,7 @@ async function sample(page: Page) {
 
 test('a drag previews once, commits once, and independent adjustments survive weather, history and the project archive', async ({ page }) => {
   // Software WebGL renders multiple passes for every drag, lighting change and comparison.
-  test.slow()
+  allowLongThreeSequence(page, 12)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()) })
@@ -86,6 +86,7 @@ test('a drag previews once, commits once, and independent adjustments survive we
   } })
   await button(page, '玩家').click()
   await expect(button(page, '场景')).toHaveCount(0)
+  await expectThreeReady(page)
   expect(await sample(page)).toBeLessThan(1)
   expect(errors).toEqual([])
 })
@@ -218,6 +219,7 @@ test('reuses a saved light and wind preset across themes from the plan without l
 })
 
 test('a named preset and disabled module values survive reload, and a preset can be undone in one step', async ({ page }) => {
+  allowLongThreeSequence(page, 9)
   await openVisuals(page)
   const presets = page.getByLabel('视觉预设')
   await presets.selectOption({ label: '林间暖光' })
@@ -234,19 +236,18 @@ test('a named preset and disabled module values survive reload, and a preset can
   await page.reload()
   await page.locator('.sw-project-row').first().getByRole('button', { name: '继续编辑' }).click()
   await button(page, '3D 沙盘').click()
+  await expectThreeReady(page)
   await button(page, '场景').click()
   await expect(presets.locator('option:checked')).toHaveText('溪岸微光')
   await presets.selectOption({ label: '原始画面' })
   await button(page, '撤销').click()
   await button(page, '风场').click()
   const toggle = page.getByRole('switch', { name: '风场调整' })
-  await expect(toggle).not.toBeChecked()
-  await expect(slider(page, '树木摆幅')).toHaveValue('73')
+  const sway = slider(page, '树木摆幅')
+  await Promise.all([expect(toggle).not.toBeChecked(), expect(sway).toHaveValue('73')])
   await toggle.click()
-  await expect(toggle).toBeChecked()
-  await expect(slider(page, '树木摆幅')).toHaveValue('73')
+  await Promise.all([expect(toggle).toBeChecked(), expect(sway).toHaveValue('73')])
   await presets.selectOption({ label: '清冷薄暮' })
   await presets.selectOption({ label: '溪岸微光' })
-  await expect(toggle).not.toBeChecked()
-  await expect(slider(page, '树木摆幅')).toHaveValue('73')
+  await Promise.all([expect(toggle).not.toBeChecked(), expect(sway).toHaveValue('73')])
 })
