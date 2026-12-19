@@ -39,14 +39,18 @@ for (const [category, names] of Object.entries(groups)) {
 }
 
 test('opens the featured riverside town with its roofs on and all 86 rooms in the preview', async ({ page }) => {
+  // Software WebGL draws the full town, then its close-up, before the return click.
+  test.slow()
   await page.goto('./')
   await page.locator('[data-open-3d="terraced"]').click()
   await expect(title(page)).toHaveValue('河畔街区')
   await expectThreeReady(page)
   const camera = page.getByRole('combobox', { name: '取景', exact: true })
-  await expect(camera).toHaveValue('overview')
-  await expect(button(page, '带顶')).toHaveAttribute('aria-pressed', 'true')
-  await expect(page.locator('.sw-map-counts')).toContainText('房间 86')
+  await Promise.all([
+    expect(camera).toHaveValue('overview'),
+    expect(button(page, '带顶')).toHaveAttribute('aria-pressed', 'true'),
+    expect(page.locator('.sw-map-counts')).toContainText('房间 86'),
+  ])
   await camera.selectOption('waterside')
   await expect(camera).toHaveValue('waterside')
   await button(page, '首页').click()
