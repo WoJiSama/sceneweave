@@ -15,7 +15,8 @@ export function sceneEffects(view: WorldViewV2) {
       && isFluidGuideInsideMm(settings.centerlineMm, area.polygonMm)
   })
   const hasCrossing = !!flow && view.paths.some(path => path.kind === 'bridge')
-  const exterior = view.buildings.some(item => item.facade) || view.rooms.some(room => room.frontage)
+  const hasStreetFrontage = view.buildings.some(item => item.facade) || view.rooms.some(room => room.frontage)
+  const exterior = hasStreetFrontage
     || (hasCrossing && (!!nature || view.rooms.some(room => room.purpose === 'shelter' || room.purpose === 'street-building')))
   const hasGrass = !!nature && nature.grass.density > 0
   const hasTrees = view.props.some(isWindTree)
@@ -28,5 +29,5 @@ export function sceneEffects(view: WorldViewV2) {
   if (hasNonZeroHeightfield(view.floor.heightfield)) labels.push('地形起伏')
   if (stageMode === 'landscape') labels.push('远景')
   return { hasWater: water.length > 0, singleWater: water.length === 1 ? water[0] : undefined,
-    hasCrossing, hasGrass, hasTrees, hasClouds: air.clouds > 0, exterior, flow, labels }
+    hasCrossing, hasGrass, hasTrees, hasClouds: air.clouds > 0, hasStreetFrontage, exterior, flow, labels }
 }

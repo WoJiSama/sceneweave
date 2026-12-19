@@ -1,11 +1,13 @@
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, unzipSync } from 'fflate'
+import { expectThreeReady } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const title = (page: Page) => page.getByRole('textbox', { name: '工程名称' })
 const groups = {
-  街区建筑: ['河畔旅店', '琥珀街', '河畔街区', '琥珀镇'],
+  精选: ['余烬酒馆与旅舍', '溪岸巡林补给站', '旧墓库', '河畔街区'],
+  街区建筑: ['河畔旅店', '琥珀街', '琥珀镇', '冷媒转运枢纽'],
   地形水域: ['松崖渡口', '晴岚河 · 一河五岸', '山脊与谷地', '黑岩弯 · 熔岩'],
 }
 
@@ -36,10 +38,25 @@ for (const [category, names] of Object.entries(groups)) {
   })
 }
 
+test('opens the featured riverside town with its roofs on and all 86 rooms in the preview', async ({ page }) => {
+  await page.goto('./')
+  await page.locator('[data-open-3d="terraced"]').click()
+  await expect(title(page)).toHaveValue('河畔街区')
+  await expectThreeReady(page)
+  const camera = page.getByRole('combobox', { name: '取景', exact: true })
+  await expect(camera).toHaveValue('overview')
+  await expect(button(page, '带顶')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('.sw-map-counts')).toContainText('房间 86')
+  await camera.selectOption('waterside')
+  await expect(camera).toHaveValue('waterside')
+  await button(page, '首页').click()
+  await expect(page.locator('.sw-project-library .sw-empty-state')).toBeVisible()
+})
+
 test('downloads a full editable example and a generated scene, keeping private edits separate from the original', async ({ page }) => {
   await page.goto('./')
+  await button(page, '街区建筑').click()
   for (const name of ['冷媒转运枢纽', '河畔旅店']) {
-    if (name === '河畔旅店') await button(page, '街区建筑').click()
     const scene = page.getByRole('group', { name, exact: true })
     const [download] = await Promise.all([
       page.waitForEvent('download'), scene.getByRole('button', { name: '下载工程' }).click(),
@@ -83,7 +100,7 @@ test('switches cover stills without loading a renderer and opens the selected vi
   await expect(button(page, '2D')).toHaveAttribute('aria-pressed', 'true')
   await button(page, '3D').click()
   await button(page, '进入封面沙盘').press('Enter')
-  await expect(page.locator('.sw-three-host canvas')).toBeVisible({ timeout: 30_000 })
+  await expectThreeReady(page)
   await expect(title(page)).toHaveValue('溪岸巡林补给站')
 })
 

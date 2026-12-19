@@ -6,9 +6,9 @@
 
 ## 首页精选样板
 
-| 余烬酒馆与旅舍 | 溪岸巡林补给站 | 旧墓库 | 冷媒转运枢纽 |
+| 余烬酒馆与旅舍 | 溪岸巡林补给站 | 旧墓库 | 河畔街区 |
 | :---: | :---: | :---: | :---: |
-| ![余烬酒馆与旅舍](public/assets/home-scenes/fantasy-stage1.png) | ![溪岸巡林补给站](public/assets/home-scenes/wilderness-stage1.png) | ![旧墓库](public/assets/home-scenes/ruins-stage1.png) | ![冷媒转运枢纽](public/assets/home-scenes/cyberpunk-stage1.png) |
+| ![余烬酒馆与旅舍](public/assets/home-scenes/thumbs/fantasy.webp) | ![溪岸巡林补给站](public/assets/home-scenes/thumbs/wilderness.webp) | ![旧墓库](public/assets/home-scenes/thumbs/ruins.webp) | ![河畔街区](public/assets/home-scenes/thumbs/terraced.webp) |
 
 ## 核心工作流
 

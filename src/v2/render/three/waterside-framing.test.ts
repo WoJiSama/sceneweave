@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import * as THREE from 'three'
 import { expect, it } from 'vitest'
 import {
-  createBlankWorld, createCyberpunkHubStarter, filterWorldForAudience, measureFluidCenterlineMm, pointInResolvedMask,
+  createBlankWorld, createCyberpunkHubStarter, filterWorldForAudience, measureFluidCenterlineMm, pointInPolygonMm, pointInResolvedMask,
   type TerrainAreaV2, type WorldViewV2,
 } from '@sceneweave/core'
 import { generateProceduralWorld } from '@sceneweave/generators'
@@ -92,6 +92,24 @@ it('frames the actual woodland showcase and coolant hub in landscape and portrai
     expect(someNearBankInFrame(wilderness, woodlandCamera)).toBe(true)
     expect(someRoomInFrame(wilderness, woodlandCamera)).toBe(true)
     expect(someRoomInFrame(hub, checkWaterAndBridge(hub, aspect))).toBe(true)
+  }
+})
+
+it('keeps a clear view of the riverside town bridge between the terraced houses', () => {
+  const archive = new URL('terraced.sceneweave2.zip', showcase)
+  const town = importProjectArchiveV2(readFileSync(archive))
+  for (const audience of ['gm', 'player'] as const) {
+    const view = filterWorldForAudience(town, audience)
+    const bridge = view.paths.find(path => path.kind === 'bridge')!
+    const [start, end] = bridge.centerlineMm
+    const middle = new THREE.Vector2(start.x + end.x, start.y + end.y).multiplyScalar(0.5)
+    for (const aspect of [0.47, 0.65, 1, 1.3, 1.55, 2.25]) {
+      const camera = checkWaterAndBridge(view, aspect)
+      const eye = new THREE.Vector2(camera.position.x, camera.position.z).multiplyScalar(1000)
+      const samples = Array.from({ length: 65 }, (_, i) => eye.clone().lerp(middle, i / 64))
+      const blocked = view.rooms.filter(room => samples.some(p => pointInPolygonMm(p, room.polygonMm)))
+      expect(blocked.map(room => room.id), `${audience} aspect ${aspect}`).toEqual([])
+    }
   }
 })
 

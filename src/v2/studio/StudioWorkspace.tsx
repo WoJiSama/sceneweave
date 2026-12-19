@@ -952,7 +952,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     ...cameras, ...(effects.hasGrass && { street: '地表近景' }), ...(canFrameWater && { waterside: '水岸近景' }),
   }
   const camera = cameraChoice && Object.hasOwn(cameraOptions, cameraChoice) ? cameraChoice
-    : canFrameWater && effects.hasCrossing ? 'waterside' : effects.hasGrass && !stackFloors ? 'street' : 'overview'
+    : stackFloors || effects.hasStreetFrontage ? 'overview'
+      : effects.hasCrossing ? 'waterside' : effects.hasGrass ? 'street' : 'overview'
   const layers = useMemo(() => (doc.layers ?? []).toSorted((a, b) => a.order - b.order), [doc.layers])
   const visibleSelection = useMemo(() => selectedItems.filter(item => selectedInView(view, item)), [view, selectedItems])
   const movable = visibleSelection.filter(isMovable)

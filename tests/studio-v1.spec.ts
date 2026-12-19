@@ -56,9 +56,9 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
 
     const cards = page.locator('.sw-showcase-card')
     await expect(cards).toHaveCount(4)
-    for (const title of ['余烬酒馆与旅舍', '溪岸巡林补给站', '旧墓库', '冷媒转运枢纽']) {
-      await expect(page.getByRole('button', { name: new RegExp(title) })).toBeVisible()
-    }
+    await expect(cards.locator('.sw-showcase-title strong')).toHaveText(['余烬酒馆与旅舍', '溪岸巡林补给站', '旧墓库', '河畔街区'])
+    for (const card of await cards.all()) await expect(card).toBeVisible()
+    await expect(cards.last()).toHaveAttribute('data-showcase', 'terraced')
 
     await expect.poll(async () => page.evaluate(() => {
       const imgs = Array.from(document.querySelectorAll<HTMLImageElement>('.sw-showcase-image'))
@@ -107,6 +107,7 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
 
     // Return home and verify independent cyberpunk ThemePack showcase loads cleanly.
     await page.getByRole('button', { name: '首页' }).click()
+    await page.getByRole('button', { name: '街区建筑', exact: true }).click()
     await page.locator('[data-showcase="cyberpunk-hub"]').click()
     await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue('冷媒转运枢纽')
     await expect(page.locator('.sw-canvas2d')).toBeVisible()

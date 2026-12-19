@@ -190,6 +190,7 @@ async function run(page, scenario, round, report) {
     await button('适应画布').click()
   } else if (Object.hasOwn(showcases, map)) {
     const title = showcases[map]
+    if (map === 'hub') await button('街区建筑').click()
     await page.locator('.sw-showcase-item').filter({ hasText: title }).locator('button').first().click()
   } else {
     await button('新建地图').click()
@@ -200,8 +201,8 @@ async function run(page, scenario, round, report) {
   }
   await button('2D 平面').click()
   await plan.waitFor()
-  await button('工具：地形').click()
-  await button('塑造地形').click()
+  await button('室外环境').click()
+  await button('工具：雕塑').click()
   await page.waitForLoadState('networkidle')
   await page.evaluate(observe)
   const measure = async (name, action, check) => {

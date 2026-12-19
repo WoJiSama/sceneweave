@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import {
-  measureFluidCenterlineMm, pointInPolygonMm, pointInResolvedMask, projectFluidCenterlineMm,
+  measureFluidCenterlineMm, pointInPolygonMm, pointInResolvedMask, projectFluidCenterlineMm, projectFluidCenterlineSegmentMm,
   type FluidCenterlineSegmentMm, type PathV2, type PointMm, type RoomV2, type TerrainAreaV2, type WorldViewV2,
 } from '@sceneweave/core'
 import { createTerrainProvider, getFluidSurfaceElevationMm, measureFluidBridgeDeckMm, type TerrainProviderV2 } from '@sceneweave/terrain'
@@ -179,6 +179,8 @@ export function frameWaterside(view: WorldViewV2, camera: THREE.PerspectiveCamer
     const bounds = new THREE.Box2().setFromPoints(room.polygonMm.map(metres))
     return bounds.distanceToPoint(focus.point) <= roomRadius ? [{ room, bounds }] : []
   })
+  const streetEdges = rooms.flatMap(({ room }) => room.frontage && room.polygonMm.length >= 3
+    ? measureFluidCenterlineMm([...room.polygonMm, room.polygonMm[0]]) : [])
   const { downstream, surface, liquid, land } = sampleBanks(view, focus, range, playable, rooms.map(({ room }) => room), terrain, exposed)
   const bridgePoints = bridge && crossing ? [-1, 0, 1].flatMap(side => {
     const station = THREE.MathUtils.clamp(bridge.lengthMm * crossing.fraction + side * Math.min(bridge.lengthMm * 0.44, range * 420), 0, bridge.lengthMm)
@@ -208,6 +210,14 @@ export function frameWaterside(view: WorldViewV2, camera: THREE.PerspectiveCamer
     const beyond = playable.distanceToPoint(eyePlan)
     const eyeMm = mm(eyePlan)
     if (!exposed(eyeMm) || rooms.some(({ room }) => pointInPolygonMm(eyeMm, room.polygonMm))) continue
+    // An alley can fit the camera with a whole row of houses between it and
+    // the bridge. Leave clearance for the projecting upper floors as well.
+    if (streetEdges.length) {
+      const [sight] = measureFluidCenterlineMm([eyeMm, mm(focus.point)])
+      // The first and last cuts are always the endpoints of the sight line.
+      if (crossingCuts(sight, streetEdges).length > 2 ||
+        streetEdges.some(edge => projectFluidCenterlineSegmentMm(edge, eyeMm).separationMm < 500)) continue
+    }
     const ground = Math.max(surface, groundHeight(eyePlan.x, eyePlan.y))
     for (const lift of [0.26, 0.34]) for (const pan of [0, -0.21, 0.21, -0.32, 0.32]) {
       const pivot = focus.point.clone().addScaledVector(focus.across, range * pan)

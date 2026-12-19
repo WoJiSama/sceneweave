@@ -186,6 +186,7 @@ test('reuses a saved light and wind preset across themes from the plan without l
   page.on('request', request => { if (/\/render\/three\/|\/render-three-|\/three\.module/.test(request.url())) three.push(request.url()) })
   const open = async (name: string) => {
     await page.goto('./')
+    if (name === '冷媒转运枢纽') await button(page, '街区建筑').click()
     await page.locator('.sw-showcase-item').filter({ hasText: name }).locator('button').first().click()
     await expect(page.getByLabel('编辑战术地图', { exact: true })).toBeVisible()
     await button(page, '场景').click()
