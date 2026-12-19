@@ -29,6 +29,26 @@ export interface ArchAssetBounds {
 }
 
 const boundsCache = new WeakMap<THREE.Group, ArchAssetBounds>()
+const pendingDetails = new WeakMap<THREE.Object3D, Set<Promise<void>>>()
+
+function trackDetail(parent: THREE.Object3D, task: Promise<void>) {
+  let pending = pendingDetails.get(parent)
+  if (!pending) pendingDetails.set(parent, pending = new Set())
+  pending.add(task)
+  const settled = () => { pending.delete(task) }
+  void task.then(settled, settled)
+}
+
+/** Static exports need the actual replacements, including paired shutters.
+ * Only wait for jobs belonging to this particular filtered scene. */
+export async function waitForArchitectureDetails(root: THREE.Object3D) {
+  const jobs: Promise<void>[] = []
+  root.traverse(node => {
+    const pending = pendingDetails.get(node)
+    if (pending) jobs.push(...pending)
+  })
+  await Promise.all(jobs)
+}
 
 function archBounds(scene: THREE.Group): ArchAssetBounds {
   let bounds = boundsCache.get(scene)
@@ -141,7 +161,7 @@ export function mountArchAsset(
   if (!isPackAssetInstalled(packId) || tracker.isDisposed()) return
   const manifestPromise = getPackAssetManifest(packId)
   if (!manifestPromise) return
-  void manifestPromise.then(async manifest => {
+  trackDetail(parent, manifestPromise.then(async manifest => {
     if (!manifest?.architecture || tracker.isDisposed()) return
     const variants = manifest.architecture[slot]
     if (!variants?.length) return
@@ -158,7 +178,7 @@ export function mountArchAsset(
     if (tracker.isDisposed()) return
     place(instance, bounds)
     parent.add(instance)
-  })
+  }))
 }
 
 /**
@@ -177,7 +197,7 @@ export function mountPairedArchAssets(
   if (!isPackAssetInstalled(packId) || tracker.isDisposed()) return
   const manifestPromise = getPackAssetManifest(packId)
   if (!manifestPromise) return
-  void manifestPromise.then(async manifest => {
+  trackDetail(parent, manifestPromise.then(async manifest => {
     if (!manifest?.architecture || tracker.isDisposed()) return
     const primaryList = manifest.architecture[primarySlot]
     if (!primaryList?.length) return
@@ -205,7 +225,7 @@ export function mountPairedArchAssets(
     place(primary, secondary, bounds)
     parent.add(primary)
     if (secondary) parent.add(secondary)
-  })
+  }))
 }
 
 export function hideNamedChildren(parent: THREE.Object3D, names: ReadonlySet<string>): void {

@@ -13,6 +13,7 @@ export type HomeTab = typeof tabs[number]
 const tabLabels: Record<HomeTab, string> = { maps: '地图工坊', tokens: 'Token 棋子' }
 
 interface StudioHomeProps {
+  temporaryStorage?: boolean
   tab: HomeTab
   onChangeTab: (tab: HomeTab) => void
   directory: Omit<StudioMapDirectoryProps, 'busy' | 'onCreateMap' | 'onImportMap' | 'intent'>
@@ -112,6 +113,7 @@ export function StudioHome(props: StudioHomeProps) {
         </div>
       </header>
       <div className="sw-home-content">
+        {props.temporaryStorage && <p className="sw-error-banner" role="alert">浏览器未启用本地存储，刷新或关闭页面会丢失临时工程。请先备份。</p>}
         {!props.modalOpen && <StudioHomeStatus error={props.error} busyLabel={props.busyLabel} />}
         {props.onReadLegacyDirectory && <div className="sw-home-notice">
           <span>发现旧版工程，可以读取并更新本地目录。</span>

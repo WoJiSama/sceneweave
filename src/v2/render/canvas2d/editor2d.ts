@@ -338,6 +338,8 @@ export interface EditorToolConfig2D {
   wallThicknessMm?: number
   openingWidthMm?: number
   pathWidthMm?: number
+  /** Let a host with configurable shortcuts control the prop angle. */
+  externalStampRotation?: boolean
   prop?: PropStamp2D
   propGroup?: readonly (PropStamp2D & { offsetMm: PointMm; rotationDeg: number })[]
   lightRadiusMm?: number
@@ -379,6 +381,8 @@ export interface PointDraftSnapshot2D {
 }
 
 export interface Editor2DCallbacks {
+  /** The host may lock a visible category without changing the document layers. */
+  isSelectionLocked?(item: HitResult2D): boolean
   onCreateWallChain?: (input: { pointsMm: PointMm[]; thicknessMm: number }) => void
   onPointDraftChange?: (state: PointDraftState2D | null) => void
   onDrawingError?: (message: string) => void
@@ -823,7 +827,8 @@ export class SceneweaveCanvas2DEditor {
     if (scopeChanged) this.fluidEditor = null
     if (scopeChanged || gesture?.kind === 'geometry' || sightlineChanged || heightfieldChanged || fluidChanged || natureChanged || (gesture?.kind === 'move' && gesture.items.some(item => {
       const current = this.movables.get(item.id)
-      return current?.kind !== item.kind || current.locked || !samePoint(current.positionMm, gesture.origins.get(item.id)!)
+      return current?.kind !== item.kind || current.locked || this.callbacks.isSelectionLocked?.(item)
+        || !samePoint(current.positionMm, gesture.origins.get(item.id)!)
     }))) this.cancelDraft()
     this.view = view
     this.reportPointDraft()
@@ -1850,6 +1855,7 @@ export class SceneweaveCanvas2DEditor {
     const items = this.selectedItems
     if (this.tool !== 'select' || this.fluidEditor?.mode || this.sightlineEditPropId !== null || view?.audience !== 'gm' || items.length !== 1) return []
     const selection = items[0]
+    if (this.callbacks.isSelectionLocked?.(selection)) return []
     if (selection.kind === 'terrainArea' && view.terrainAreas.some(area => area.id === selection.id && area.fluid?.footprint === 'stroke')) return []
     if (selection.kind === 'privacyMask' && this.sourceMasks) {
       const points = entityPoints(view, selection, this.sourceMasks)
@@ -2002,7 +2008,7 @@ export class SceneweaveCanvas2DEditor {
     const handles = this.selectionHandles()
     const selection = this.selectedItems[0]
     const view = this.view
-    const strokeArea = view?.audience === 'gm' && selection?.kind === 'terrainArea' && view.terrainAreas.some(area =>
+    const strokeArea = view?.audience === 'gm' && selection?.kind === 'terrainArea' && !this.callbacks.isSelectionLocked?.(selection) && view.terrainAreas.some(area =>
       area.id === selection.id && area.fluid?.footprint === 'stroke' && !isLayerLocked(view, area.layerId))
     this.focusedVertex = undefined
     if (event.ctrlKey || event.metaKey) {
@@ -2037,7 +2043,8 @@ export class SceneweaveCanvas2DEditor {
     const selected = this.selectedItems.filter(isMovable)
     const member = hit && selected.some(item => item.kind === hit.kind && item.id === hit.id)
     const anchor = hit && this.movables.get(hit.id)
-    if (!isMovable(hit) || !member || shiftKey || !anchor || anchor.locked || view?.audience !== 'gm') {
+    if (!isMovable(hit) || !member || shiftKey || !anchor || anchor.locked || view?.audience !== 'gm'
+      || selected.some(item => this.callbacks.isSelectionLocked?.(item))) {
       const click = shiftKey && isMovable(hit)
         ? member ? selected.filter(item => item.kind !== hit.kind || item.id !== hit.id) : [...selected, hit]
         : hit ? [hit] : shiftKey ? [...this.selectedItems] : []
@@ -2424,7 +2431,7 @@ export class SceneweaveCanvas2DEditor {
     } else if (event.key === 'Enter' && this.drawsClicks) {
       event.preventDefault()
       this.finishDraft()
-    } else if (event.key.toLowerCase() === 'r' && this.tool === 'prop' && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    } else if (!this.toolConfig.externalStampRotation && event.key.toLowerCase() === 'r' && this.tool === 'prop' && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault()
       this.rotationDeg = (this.rotationDeg + 45) % 360
       this.invalidate()

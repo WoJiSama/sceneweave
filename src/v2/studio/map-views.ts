@@ -1,5 +1,5 @@
-import type { PointMm, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
-import type { CanvasOverlayDrawerV2 } from '@sceneweave/render-canvas2d'
+import type { LayerCollection, PointMm, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
+import type { CanvasOverlayDrawerV2, HitResult2D } from '@sceneweave/render-canvas2d'
 
 export const mapViews = { standard: '标准', building: '建筑', plan: '区域规划', relief: '地形', lighting: '灯光', access: '通行' }
 export const aids = { buildings: '建筑轮廓', zones: '分区边界', names: '分区名称', roads: '路网', lights: '光照范围', objects: '物件占地' }
@@ -9,8 +9,15 @@ export const presets: Record<MapView, Aid[]> = {
   standard: [], building: ['buildings'], plan: ['zones', 'names', 'roads'], relief: [], lighting: ['lights'], access: ['roads', 'objects'],
 }
 
-export const groups = { rooms: '房间', walls: '墙与门窗', terrainAreas: '地表与水域', paths: '道路与楼梯', props: '物品', lights: '光源', notes: '注记' }
+export const groups = {
+  rooms: '房间', walls: '墙与门窗', terrainAreas: '地表与水域', paths: '道路与楼梯',
+  props: '物品', lights: '光源', notes: '注记', privacyMasks: '玩家遮罩',
+} satisfies Record<LayerCollection, string>
 export type LayerGroup = keyof typeof groups
+export const hitGroup = {
+  room: 'rooms', wall: 'walls', opening: 'walls', terrainArea: 'terrainAreas', path: 'paths',
+  prop: 'props', light: 'lights', note: 'notes', privacyMask: 'privacyMasks',
+} as const satisfies Record<HitResult2D['kind'], LayerGroup>
 
 export function filterGroups(view: WorldViewV2, hidden: LayerGroup[]): WorldViewV2 {
   if (!hidden.length || view.audience !== 'gm') return view

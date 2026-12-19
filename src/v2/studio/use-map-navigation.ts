@@ -5,14 +5,38 @@ import type { StudioViewMode } from './studio-types.js'
 
 export const movement = { w: '前进', s: '后退', a: '左移', d: '右移', q: '下降', e: '上升' }
 export type MoveKey = keyof typeof movement
-export type Bindings = Record<MoveKey, string>
-export const defaults: Bindings = { w: 'w', s: 's', a: 'a', d: 'd', q: 'q', e: 'e' }
-export const usableKey = /^[wasdqehijkxzyc]$/
+const moveKeys = Object.keys(movement) as MoveKey[]
+export const commands = { ...movement, focus: '聚焦所选', fit: '查看全图', rotate: '旋转', panels: '切换侧栏' }
+export type Command = keyof typeof commands
+export type Bindings = Record<Command, string>
+export const commandKeys = Object.keys(commands) as Command[]
+export const defaults: Bindings = {
+  w: 'w', s: 's', a: 'a', d: 'd', q: 'q', e: 'e', focus: 'f', fit: 'home', rotate: 'r', panels: '\\',
+}
+// The remaining letters belong to the tool rail and the underlay shortcut.
+export const usableKeys = [...'acdefhijkqrswxyz', 'home', '\\']
+export const keyLabel = (key: string) => key === 'home' ? 'Home' : key.toUpperCase()
+export const bindingKey = (event: KeyboardEvent) =>
+  event.code === 'Backslash' ? '\\' : event.key.toLowerCase()
+
+export function rebind(bindings: Bindings, command: Command, key: string) {
+  if (!usableKeys.includes(key) || bindings[command] === key) return bindings
+  const other = commandKeys.find(k => bindings[k] === key)
+  return { ...bindings, ...(other && { [other]: bindings[command] }), [command]: key }
+}
+
 export function loadBindings(): Bindings {
   try {
-    const keys = JSON.parse(localStorage.getItem('sceneweave.navigation') ?? 'null')
-    const values = Object.keys(defaults).map(k => keys?.[k])
-    if (values.every(v => typeof v === 'string' && usableKey.test(v)) && new Set(values).size === values.length) return keys
+    const saved = JSON.parse(localStorage.getItem('sceneweave.navigation') ?? 'null')
+    // Earlier versions stored just the six movement keys.
+    const keys = { ...defaults }
+    for (const command of commandKeys) {
+      const value = saved?.[command]
+      if (value === undefined) continue
+      if (!usableKeys.includes(value)) return defaults
+      keys[command] = value
+    }
+    if (new Set(Object.values(keys)).size === commandKeys.length) return keys
   } catch { /* Private browsing can disable local storage. */ }
   return defaults
 }
@@ -77,7 +101,7 @@ export function useMapNavigation(mode: StudioViewMode, editor: RefObject<Scenewe
       }
       if (wheel && event.key === 'Escape') { clear(); event.preventDefault(); return }
       fast = event.shiftKey
-      const key = (Object.keys(defaults) as MoveKey[]).find(k => bindings[k] === event.key.toLowerCase())
+      const key = moveKeys.find(k => bindings[k] === bindingKey(event))
       if (!key) return
       event.preventDefault()
       if (event.repeat || keys.has(key)) return
@@ -96,7 +120,7 @@ export function useMapNavigation(mode: StudioViewMode, editor: RefObject<Scenewe
         clear()
       }
       fast = event.shiftKey
-      for (const key of keys) if (bindings[key] === event.key.toLowerCase()) keys.delete(key)
+      for (const key of keys) if (bindings[key] === bindingKey(event)) keys.delete(key)
     }
     function move(event: PointerEvent) {
       if (!wheel) return

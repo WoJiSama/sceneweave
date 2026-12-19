@@ -189,10 +189,15 @@ async function withProjectLock<T>(id: string, action: () => Promise<T>): Promise
 }
 
 export function StudioApp() {
+  const [temporaryStorage, setTemporaryStorage] = useState(false)
   const storageRef = useRef<Promise<ReturnType<typeof createProjectStorage>> | undefined>(undefined)
   const getStorage = useCallback(() => {
     return storageRef.current ??= loadStorage()
-      .then(({ createProjectStorage }) => createProjectStorage())
+      .then(async ({ createProjectStorage }) => {
+        const storage = createProjectStorage()
+        setTemporaryStorage(!await storage.usesIndexedDB())
+        return storage
+      })
       .catch(error => {
         storageRef.current = undefined
         throw error
@@ -212,7 +217,10 @@ export function StudioApp() {
   const [busyLabel, setBusyLabel] = useState<string | null>(null)
   const [homeError, setHomeError] = useState<HomeActionError | null>(null)
   const [atlasError, setAtlasError] = useState<string | null>(null)
-  const [saveStatus, setSaveStatus] = useState<StudioSaveStatus>({ kind: 'saving' })
+  const [writeStatus, setSaveStatus] = useState<StudioSaveStatus>({ kind: 'saving' })
+  // A completed in-memory write is usable for navigation, but cannot survive a reload.
+  const saveStatus: StudioSaveStatus = temporaryStorage && writeStatus.kind === 'saved'
+    ? { kind: 'temporary' } : writeStatus
   const [lastMapId, setLastMapId] = useState(readLastMapId)
   const [homeModal, setHomeModal] = useState<HomeModal | null>(null)
   const inOperation = useRef(false)
@@ -234,7 +242,9 @@ export function StudioApp() {
 
   const trackLastMap = useCallback((id: string) => {
     setLastMapId(id)
-    try { localStorage.setItem(lastMapKey, id) } catch { /* The directory can still provide the most recent map. */ }
+    void storageRef.current?.then(async storage => {
+      if (await storage.usesIndexedDB()) localStorage.setItem(lastMapKey, id)
+    }).catch(() => { /* The directory can still provide the most recent map. */ })
   }, [])
 
   const flush = useCallback(async (active: WorkspaceSession, savePreview = false) => {
@@ -285,21 +295,27 @@ export function StudioApp() {
     const flushOnHide = () => {
       if (hasUnsavedChanges(session)) void flush(session)
     }
-    const protectUnsaved = (event: BeforeUnloadEvent) => {
-      if (!hasUnsavedChanges(session)) return
-      event.preventDefault()
-      event.returnValue = ''
-    }
     window.addEventListener('pagehide', flushOnHide)
-    window.addEventListener('beforeunload', protectUnsaved)
     schedule()
     return () => {
       unsubscribe()
       window.clearTimeout(timer)
       window.removeEventListener('pagehide', flushOnHide)
-      window.removeEventListener('beforeunload', protectUnsaved)
     }
   }, [flush, session])
+
+  // Going home or switching maps keeps temporary projects in the same storage instance.
+  const hasTemporaryWork = temporaryStorage && (directory.maps.length > 0 || directory.containers.length > 0)
+  useEffect(() => {
+    if (!session && !hasTemporaryWork) return
+    const protectUnsaved = (event: BeforeUnloadEvent) => {
+      if (!hasTemporaryWork && (!session || !hasUnsavedChanges(session))) return
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', protectUnsaved)
+    return () => window.removeEventListener('beforeunload', protectUnsaved)
+  }, [session, hasTemporaryWork])
 
   const readDirectoryIndex = useCallback(async (signal: AbortSignal) => {
     try {
@@ -826,7 +842,7 @@ export function StudioApp() {
   const maps = directory.maps.filter(map => map.packId !== 'miniatures')
   const recentMap = maps.find(map => map.id === lastMapId) ?? maps[0]
   return <>
-    <StudioHome tab={homeTab} onChangeTab={changeHomeTab} directory={{
+    <StudioHome tab={homeTab} temporaryStorage={temporaryStorage} onChangeTab={changeHomeTab} directory={{
       directory, containerId, onChangeContainer: setContainerId, onEdit: editDirectory,
       onOpenMap: id => runHomeTask('正在读取本地地图…', () => openStoredMap(id)),
       onDuplicateMap: id => duplicateProject(id, '地图'),

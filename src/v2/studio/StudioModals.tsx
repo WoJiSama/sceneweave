@@ -594,41 +594,52 @@ function BlueprintDialog({ doc, onClose, onApplyBlueprint }: StudioBlueprintModa
   )
 }
 
-import { defaults, movement, usableKey, type Bindings, type MoveKey } from './use-map-navigation.js'
+import { commands, commandKeys, defaults, keyLabel, rebind, usableKeys, type Bindings } from './use-map-navigation.js'
 
 export function StudioShortcutsModal({ onClose, bindings, onBindings }: {
   onClose: () => void
   bindings: Bindings
   onBindings: (value: Bindings) => void
 }) {
-  function update(value: Bindings) {
+  const [message, setMessage] = useState('')
+  function update(value: Bindings, notice: string) {
     onBindings(value)
-    try { localStorage.setItem('sceneweave.navigation', JSON.stringify(value)) } catch { /* session only */ }
+    try {
+      localStorage.setItem('sceneweave.navigation', JSON.stringify(value))
+      setMessage(notice)
+    } catch { setMessage(notice + '。浏览器不允许保存，仅本次有效。') }
   }
   return <StudioDialog title="快捷键与操作指南" onClose={onClose}>
-    <h3 className="sw-shortcuts-heading">2D / 3D 镜头移动</h3>
+    <h3 className="sw-shortcuts-heading">2D / 3D 快捷键设置</h3>
+    <p className="sw-muted">选择已使用的按键会交换两个操作的快捷键。工具键已预留。</p>
     <dl className="sw-tool-shortcuts">
-      {(Object.keys(movement) as MoveKey[]).map(key => <div key={key}><dt>
-        <select aria-label={movement[key]} value={bindings[key]} onChange={event => {
+      {commandKeys.map(key => <div key={key}><dt>
+        <select aria-label={commands[key]} value={bindings[key]} onChange={event => {
           const next = event.currentTarget.value
-          const old = (Object.keys(movement) as MoveKey[]).find(k => bindings[k] === next)
-          update({ ...bindings, ...(old && { [old]: bindings[key] }), [key]: next })
-        }}>{[...'abcdefghijklmnopqrstuvwxyz'].filter(letter => usableKey.test(letter)).map(letter =>
-          <option key={letter} value={letter}>{letter.toUpperCase()}</option>)}</select>
-      </dt><dd>{movement[key]}</dd></div>)}
+          const old = commandKeys.find(k => bindings[k] === next)
+          update(rebind(bindings, key, next), old
+            ? `已交换「${commands[key]}」与「${commands[old]}」的快捷键`
+            : `已将「${commands[key]}」设为 ${keyLabel(next)}`)
+        }}>{usableKeys.map(letter => {
+          const other = commandKeys.find(k => k !== key && bindings[k] === letter)
+          return <option key={letter} value={letter}>{keyLabel(letter)}{other && ' · ' + commands[other]}</option>
+        })}</select>
+      </dt><dd>{commands[key]}</dd></div>)}
     </dl>
-    <button type="button" className="sw-button" onClick={() => update(defaults)}>恢复默认</button>
+    <button type="button" className="sw-button" onClick={() => update(defaults, '已恢复默认快捷键')}>恢复默认</button>
+    <span className="sw-muted" role="status"> {message}</span>
     <p className="sw-muted">Shift 加速，升降仅用于 3D。分屏跟随最后操作的一侧。左拖平移，右拖环绕沙盘，先选中物件再拖动可移动它。</p>
     <dl className="sw-shortcuts">
       <dt>1 – 8 / 长按 Tab</dt><dd>选择、室内建筑、室外环境、区域规划、批量生成、建筑库、物品库、主持人</dd>
-      <dt>F / 双击 · Home</dt><dd>聚焦所选对象 · 查看全图</dd>
-      <dt>反斜杠</dt><dd>收起或展开侧栏</dd>
+      <dt>{keyLabel(bindings.focus)} / 双击 · {keyLabel(bindings.fit)}</dt><dd>聚焦所选对象 · 查看全图</dd>
+      <dt>{keyLabel(bindings.panels)}</dt><dd>收起或展开侧栏</dd>
       <dt>V / G / P / T</dt><dd>选择、地形、道路、地形雕塑</dd>
       <dt>O / B / L / M / N</dt><dd>物件、撒点、光源、遮罩、注记</dd>
     </dl>
     <h3 className="sw-shortcuts-heading">绘制与编辑</h3>
     <dl className="sw-shortcuts">
-      <dt>R（物件印章）</dt><dd>旋转印章 45°</dd>
+      <dt>{keyLabel(bindings.rotate)} / Shift + {keyLabel(bindings.rotate)}</dt><dd>正向 / 反向旋转印章 45°、所选物件或房型 90°</dd>
+      <dt>Ctrl + S</dt><dd>下载完整工程备份（仅主持人）</dd>
       <dt>Enter / 双击</dt><dd>闭合多边形，完成折线或连续墙</dd>
       <dt>Backspace / Ctrl + Z</dt><dd>逐点绘制时先撤回最后一个点</dd>
       <dt>Ctrl + Y / Ctrl + Shift + Z</dt><dd>逐点绘制时恢复刚退回的点</dd>
@@ -648,7 +659,7 @@ export function StudioShortcutsModal({ onClose, bindings, onBindings }: {
       <dt>空格 + 拖动</dt><dd>平移 2D 画布</dd>
       <dt>Shift + 拖动</dt><dd>在 3D 沙盘中移动所选物件。使用雕塑时连续拖刷地形。</dd>
       <dt>Alt + 拖动</dt><dd>雕塑时临时转动 3D 视角，松开后继续使用当前笔刷。</dd>
-      <dt>3D 点放</dt><dd>悬停预览落点，按 R 旋转，再点地面、墙或桌面。画房间时依次点击两个对角。</dd>
+      <dt>3D 点放</dt><dd>悬停预览落点，按 {keyLabel(bindings.rotate)} 旋转，再点地面、墙或桌面。画房间时依次点击两个对角。</dd>
       <dt>地形 → 描图底图</dt><dd>导入参考图，调整大小和位置</dd>
       <dt>物件 → 个人素材库</dt><dd>保存素材，在其他工程中放置</dd>
     </dl>

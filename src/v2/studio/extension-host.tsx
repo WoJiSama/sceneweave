@@ -24,6 +24,7 @@ export interface StudioExtension3DContext<TState = unknown> extends ThreeLayerCo
 export interface StudioExtension3DHandle<TState = unknown> {
   readonly preservesStaticMeshes?: boolean
   readonly incrementalEdits?: ThreeLayerHandleV2['incrementalEdits']
+  whenReady?(): Promise<void>
   sync(view: WorldViewV2, state: TState | undefined): void
   update?(dt: number, elapsed: number): void
   dispose(): void
@@ -48,6 +49,8 @@ type Draw2D<TState> = (ctx: {
 
 export interface StudioExtensionPlugin<TState = unknown> extends ExtensionMetadata {
   readonly core?: CoreExtensionDescriptor<TState>
+  /** Only layers that modify the exported meshes can opt in. */
+  readonly includeInStaticExport?: boolean
   readonly slots?: ExtensionSlots<TState>
   draw2d?: Draw2D<TState>
   mount3d?(ctx: StudioExtension3DContext<TState>): StudioExtension3DHandle<TState>
@@ -346,6 +349,31 @@ export class StudioExtensionHost {
     sync()
     const unsubscribe = this.subscribe(sync)
     return () => { unsubscribe(); editor.setOverlayDrawers([]) }
+  }
+
+  /** Attach to a disposable export engine without subscribing to editor
+   * updates or applying the GM's active previews to a player snapshot. */
+  async attachStaticThree(engine: Pick<SceneweaveThreeEngine, 'registerLayer'>, view: WorldViewV2) {
+    for (const extension of this.snapshot.enabledPlugins) {
+      if (view.extensions?.[extension.id] === undefined || (isManifest(extension) && !extension.has3d)) continue
+      const plugin = isManifest(extension) ? await this.loadEntry(extension, true) : extension
+      if (!plugin.includeInStaticExport) continue
+      const render = plugin.mount3d ?? await plugin.load3d?.()
+      if (!render) throw new Error(`无法加载「${plugin.name}」的 3D 材质。`)
+      const state = stateForView(plugin, view)
+      let ready: Promise<void> | undefined
+      engine.registerLayer(ctx => {
+        const layer = render.call(plugin, { ...ctx, view, state })
+        return {
+          sync() {
+            layer.sync(view, state)
+            ready = layer.whenReady?.()
+          },
+          dispose: () => layer.dispose(),
+        }
+      })
+      await ready
+    }
   }
 
   attachThree(engine: Pick<SceneweaveThreeEngine, 'registerLayer'>, getView = () => this.view): () => void {

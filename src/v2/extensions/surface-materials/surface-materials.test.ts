@@ -183,6 +183,28 @@ describe('surface materials plugin', () => {
 })
 
 describe('surface materials 3D layer', () => {
+  it('waits for all embedded textures and reports failed decoding to static exporters', async () => {
+    const material = new TestMaterial()
+    const { context, loads } = layerFixture([mesh('wall-solid', material)])
+    const layer = mount3d({ ...context, state: surfaceMaterialsSchema.parse({
+      slots: { wall: { textureDataUrl: firstUrl } },
+    }) })
+    try {
+      const done = vi.fn()
+      const ready = layer.whenReady().then(done)
+      await Promise.resolve()
+      expect(done).not.toHaveBeenCalled()
+      loads[0].resolve()
+      await ready
+      expect(material.map).toBe(loads[0].texture)
+      layer.sync(gmView, surfaceMaterialsSchema.parse({ slots: { wall: { textureDataUrl: secondUrl } } }))
+      const failed = layer.whenReady()
+      loads[1].reject()
+      await expect(failed).rejects.toThrow('材质贴图加载失败')
+      expect(material.map).toBeNull()
+    } finally { layer.dispose() }
+  })
+
   it('preserves natural ground while keeping the road and ordinary terrain overrides', () => {
     const natural = new TestMaterial(), plain = new TestMaterial(), road = new TestMaterial()
     const { context } = layerFixture([mesh('terrain-ground', natural, true), mesh('terrain-ground', plain), mesh('road-ribbon', road)])

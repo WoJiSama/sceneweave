@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mountArchAsset, mountPairedArchAssets } from './arch-assets.js'
+import { mountArchAsset, mountPairedArchAssets, waitForArchitectureDetails } from './arch-assets.js'
 import { isArchitectureDetail, onArchitectureDetail, prepareDetailPrograms } from './architecture-details.js'
 import { clearBuiltinHeroModelCache, setInstalledAssetPacksForTesting } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -52,14 +52,19 @@ describe('architectural detail warmup', () => {
     const prepare = vi.fn(prepareDetailPrograms(renderer as unknown as THREE.WebGLRenderer, new THREE.Camera(), new THREE.Scene(), true))
     onArchitectureDetail(root, prepare)
     for (let i = 0; i < 2; i++) mountArchAsset(parent, 'fixture', 'window-wide', i, tracker, place)
+    const exported = vi.fn()
+    const ready = waitForArchitectureDetails(root).then(exported)
+    await waitForArchitectureDetails(new THREE.Group())
     await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(2))
     expect(load.mock.calls.map(([url]) => url)).toEqual([import.meta.env.BASE_URL + 'assets/packs/fixture/pane.glb'])
     expect(renderer.compileAsync).toHaveBeenCalledTimes(1)
     expect(renderer.setRenderTarget).toHaveBeenLastCalledWith(target)
     expect(place).not.toHaveBeenCalled()
     expect(placeholder.visible).toBe(true)
+    expect(exported).not.toHaveBeenCalled()
     linking.done()
-    await vi.waitFor(() => expect(place).toHaveBeenCalledTimes(2))
+    await ready
+    expect(place).toHaveBeenCalledTimes(2)
     expect(placeholder.visible).toBe(false)
     const [, first, second] = parent.children
     expect(isArchitectureDetail(first)).toBe(true)
@@ -82,10 +87,11 @@ describe('architectural detail warmup', () => {
     })
     onArchitectureDetail(root, prepare)
     mountPairedArchAssets(parent, 'fixture', 'window-wide', 'shutters-wide', 2, tracker, place)
+    const ready = waitForArchitectureDetails(root)
     await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(2))
     if (scenario === 'undo') tracker.disposeAll()
     linking.done()
-    await Promise.allSettled(prepare.mock.results.map(r => r.value))
+    await ready
     expect(parent.children).toEqual([placeholder])
     expect(placeholder.visible).toBe(true)
     expect(place).not.toHaveBeenCalled()

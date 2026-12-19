@@ -56,6 +56,51 @@ function expectOpeningAt(doc: WorldDocumentV2, id: string, positionMm: PointMm) 
 
 const image: EmbeddedAssetV2 = { id: 'cargo-image', mimeType: 'image/png', pixelWidth: 2, pixelHeight: 2 }
 
+describe('temporary collection locks', () => {
+  it('protects openings, shared wall changes and the parent command without writing layers or undo steps', () => {
+    const store = new WorldStore(createBlankWorld())
+    const { roomId } = required(store.addRoom({ floorId: ground, polygonMm: rect(0, 0, 4000, 4000) }))
+    const wall = verticalWalls(store.getSnapshot(), 4000)[0]
+    const door = required(store.addOpening(wall.id, { kind: 'door', centerOffsetMm: 2000 }))
+    const before = store.getSnapshot()
+    const blocked = vi.fn()
+    const release = store.bindCollectionLocks(['walls'], blocked)
+    expect(store.updateOpening(wall.id, door, { secret: true })).toBe(false)
+    expect(store.addRoom({ floorId: ground, polygonMm: rect(4000, 0, 7000, 4000) })).toBeNull()
+    expect(store.deleteRoom(roomId)).toBe(false)
+    expect(blocked).toHaveBeenCalledWith('walls')
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.updateRoom(roomId, { name: 'Renamed room' })).toBe(true)
+    roundTrip(store, before)
+    release()
+    expect(store.updateOpening(wall.id, door, { secret: true })).toBe(true)
+  })
+
+  it('guards direct, mixed and replacement commands and preserves an independent user layer lock', () => {
+    const store = new WorldStore(createBlankWorld())
+    const position = { x: 1000, y: 2000 }
+    const layer = required(store.addLayer('Protected'))
+    const fixed = required(store.addProp(prop(ground, position, { layerId: layer })))
+    const box = required(store.addProp(prop(ground, position)))
+    const lamp = required(store.addLight(light(ground, position)))
+    expect(store.updateLayer(layer, { locked: true })).toBe(true)
+    const before = store.getSnapshot()
+    const release = store.bindCollectionLocks(['props'])
+    const second = store.bindCollectionLocks(['props', 'notes'])
+    expect(store.addProp(prop(ground, position))).toBeNull()
+    expect(store.updateProp(box, { name: 'Changed' })).toBe(false)
+    expect(store.batchMoveEntities(ground, [{ kind: 'light', id: lamp }, { kind: 'prop', id: box }], { x: 200, y: 0 })).toBe(false)
+    expect(store.replaceDocument({ ...before, props: before.props.filter(p => p.id !== box) })).toBe(false)
+    release()
+    expect(store.batchRotateProps([box], 90)).toBe(false)
+    expect(store.getSnapshot()).toBe(before)
+    second()
+    expect(store.updateProp(fixed, { name: 'Changed' })).toBe(false)
+    expect(store.updateProp(box, { name: 'Changed' })).toBe(true)
+    roundTrip(store, before)
+  })
+})
+
 describe('atomic theme migration', () => {
   const originalPack = 'fantasy-medieval'
   const nextPack = 'cyberpunk-industrial'

@@ -370,6 +370,8 @@ export default function TokenWorkshop({ store, saveStatus, busyLabel, onHome, on
       <div className="tk-history"><button className="sw-icon-button" aria-label="撤销" disabled={!store.canUndo()} onClick={() => store.undo()}><Undo2 size={16} /></button>
         <button className="sw-icon-button" aria-label="重做" disabled={!store.canRedo()} onClick={() => store.redo()}><Redo2 size={16} /></button></div>
       {saveStatus.kind === 'error' ? <button className="sw-button" onClick={onRetrySave}>重试保存</button> :
+        saveStatus.kind === 'temporary' ? <button type="button" className="sw-button" onClick={backup}
+          title="刷新或关闭页面后会丢失，点击下载棋子工程。">仅本页暂存 · 备份</button> :
         <span className="tk-saved" role="status"><Check size={14} />{busyLabel ?? (libraryAction === 'saving' ? '正在存入棋子库…'
           : libraryAction === 'opening' ? '正在打开棋子…' : libraryAction === 'exporting' ? '正在导出模型…'
             : saveStatus.kind === 'saved' ? '已保存' : '保存中…')}</span>}

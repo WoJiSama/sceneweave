@@ -8,6 +8,8 @@ import { buildCatalogHouse, canPlaceCatalogHouse, HOUSE_CATALOG_SIZE, type House
 import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import { MapPreview } from './MapPreview.js'
 import { drawStreetPreview } from './scenery-preview.js'
+import { bindingKey, keyLabel } from './use-map-navigation.js'
+import { houseId } from './catalog-preferences.js'
 
 interface Props {
   engine?: SceneweaveThreeEngine
@@ -16,6 +18,7 @@ interface Props {
   view: WorldViewV2
   initialCenter: PointMm
   number: string
+  rotateKey: string
   setNumber: (value: string) => void
   favorites: string[]
   onFavorites: (values: string[]) => void
@@ -30,14 +33,19 @@ const directions = ['北', '东', '南', '西']
 const roofNames = { gable: '双坡顶', hip: '四坡顶', flat: '平顶', none: '无顶' }
 const last = HOUSE_CATALOG_SIZE.toLocaleString('en-US')
 
-export default function CatalogHouseDialog({ engine, store, doc, view, initialCenter, number, setNumber, favorites, onFavorites, layerId, defaultVisibility, snap, onClose, onPlaced }: Props) {
+export default function CatalogHouseDialog({ engine, store, doc, view, initialCenter, number, rotateKey, setNumber, favorites, onFavorites, layerId, defaultVisibility, snap, onClose, onPlaced }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
-  const favorite = favorites.includes(number)
+  const id = houseId(number)
+  const favorite = !!id && favorites.includes(id)
   const [originMm, setOrigin] = useState(() => snap(initialCenter))
   const [rotation, rotate] = useState<NonNullable<HouseCatalogPlacement['quarterTurns']>>(0)
+  function turn(reverse: boolean) {
+    rotate(((rotation + (reverse ? 3 : 1)) % 4) as typeof rotation)
+    setFailure('')
+  }
   const [visibility, setVisibility] = useState(defaultVisibility)
   const [failure, setFailure] = useState('')
-  const index = Number(number) - 1
+  const index = Number(id) - 1
   const floorId = view.floor.id
 
   useEffect(() => {
@@ -77,6 +85,13 @@ export default function CatalogHouseDialog({ engine, store, doc, view, initialCe
   }
 
   return <dialog ref={dialog} className="sw-modal-backdrop sw-scenery" aria-labelledby="sw-catalog-title"
+    onKeyDown={event => {
+      if (event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing || event.defaultPrevented ||
+        (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]')) ||
+        bindingKey(event.nativeEvent) !== rotateKey) return
+      event.preventDefault()
+      if (!event.repeat) turn(event.shiftKey)
+    }}
     onCancel={event => { event.preventDefault(); onClose() }}>
     <div className="sw-modal">
       <header className="sw-modal-header">
@@ -92,13 +107,13 @@ export default function CatalogHouseDialog({ engine, store, doc, view, initialCe
               onClick={() => { setNumber(String(1 + Math.floor(Math.random() * HOUSE_CATALOG_SIZE))); setFailure('') }}><Dice5 size={18} /></button>
           </div></div>
           <button type="button" className="sw-button" aria-pressed={favorite} disabled={!plan}
-            onClick={() => onFavorites(favorite ? favorites.filter(value => value !== number) : [...favorites, number])}>
+            onClick={() => { if (id) onFavorites(favorite ? favorites.filter(value => value !== id) : [id, ...favorites]) }}>
             {favorite ? '取消收藏房型' : '收藏房型'}</button>
           <label>可见性<select value={visibility} onChange={event => { setVisibility(event.target.value as Visibility); setFailure('') }}>
             <option value="public">公开</option><option value="gm">仅主持人</option>
           </select></label>
           <div>入口朝{directions[rotation]}
-            <button className="sw-button" type="button" onClick={() => { rotate(((rotation + 1) % 4) as typeof rotation); setFailure('') }}>
+            <button className="sw-button" type="button" title={`${keyLabel(rotateKey)} 旋转，按住 Shift 反向`} onClick={event => turn(event.shiftKey)}>
               <RotateCw size={15} aria-hidden="true" />旋转 90°</button>
           </div>
         </div>

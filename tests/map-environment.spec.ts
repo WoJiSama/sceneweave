@@ -79,6 +79,9 @@ test('the plan animates visible grass and current independently beneath rooms wi
   expect(gust.grass).toBeGreaterThan(50)
   await button(page, '玩家').click()
   await expect.poll(async () => (await movement(page, true)).grass).toBeGreaterThan(50)
+  // Switching audience reflows the toolbar under the stationary cursor.
+  // A synthetic pointer entry there must not warm a hidden WebGL viewport.
+  await expect(page.locator('.sw-viewport-3d')).toHaveCount(0)
   expect(three).toEqual([])
 })
 

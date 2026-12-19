@@ -717,6 +717,46 @@ describe('Studio extension host', () => {
     }
   })
 
+  it('mounts only enabled static layers using the export audience, independent of active editor previews', async () => {
+    const registry = new ExtensionRegistry()
+    const host = new StudioExtensionHost(registry)
+    const id = 'studio.appearance'
+    const sync = vi.fn(), dispose = vi.fn()
+    const mount3d = vi.fn(() => ({ sync, dispose, whenReady: async () => {} }))
+    const load3d = vi.fn(async () => mount3d)
+    const metadata = { id, name: 'Appearance', description: 'Wall finish' }
+    const preview = vi.fn()
+    const plugin = {
+      ...metadata, includeInStaticExport: true, load3d,
+      core: { id, version: 1, filterForAudience: () => ({ color: 'blue' }) },
+    }
+    host.setPlugins([
+      { ...metadata, slots: [], has2d: false, has3d: true, load: async () => plugin },
+      { ...metadata, id: 'studio.preview', mount3d: preview },
+    ])
+    const doc = { ...createBlankWorld(), extensions: { [id]: { color: 'blue', note: 'private' }, 'studio.preview': {} } }
+    await host.ensureDocumentExtensionsReady(doc)
+    const gm = filterWorldForAudience(doc, 'gm', registry)
+    host.setView(gm)
+    const player = filterWorldForAudience(doc, 'player', registry)
+    const registerLayer = vi.fn((factory: ThreeLayerFactoryV2) => {
+      const handle = factory({ view: player } as ThreeLayerContextV2)
+      handle.sync(player)
+      return () => handle.dispose()
+    })
+    try {
+      await host.attachStaticThree({ registerLayer }, player)
+      expect(sync).toHaveBeenCalledWith(player, { color: 'blue' })
+      expect(mount3d).toHaveBeenCalledWith(expect.objectContaining({ state: { color: 'blue' }, view: player }))
+      registerLayer.mock.results[0].value()
+      expect(dispose).toHaveBeenCalledTimes(1)
+      host.setEnabled(id, false)
+      await host.attachStaticThree({ registerLayer }, gm)
+      expect(load3d).toHaveBeenCalledTimes(1)
+      expect(preview).not.toHaveBeenCalled()
+    } finally { host.dispose() }
+  })
+
   it('shows lazy panel failures and retries the requested slot', async () => {
     const view = filterWorldForAudience(createBlankWorld(), 'gm')
     const store = new WorldStore(createBlankWorld())

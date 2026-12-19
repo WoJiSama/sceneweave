@@ -1,5 +1,5 @@
 import {
-  Bot, Box, Check, ChevronDown, ChevronUp, CircleHelp, Download, FileCode2, Home, Image, LockKeyhole, Magnet, Minus,
+  Bot, Box, Check, ChevronDown, ChevronUp, CircleHelp, Download, FileCode2, Home, Image, LockKeyhole, LockKeyholeOpen, Magnet, Minus,
   MoreHorizontal, MousePointer2, PanelRight, Plus, Redo2, RotateCw, Send, Sparkles, SprayCan, Undo2, Upload,
 } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
@@ -30,7 +30,7 @@ import {
   createTemplateLibraryStorage, exportTemplateLibraryZip, extractGroupTemplate, extractRoomTemplate, importTemplateLibraryZip, stampTemplateOntoStore,
   type PersonalAssetItemV2, type QuarterTurns, type TemplateItemV2,
 } from '@sceneweave/storage'
-import { ExtensionSlotRender, ExtensionsTabPanel, useStudioExtensions, type InstalledStudioExtension } from './extension-host.js'
+import { ExtensionSlotRender, ExtensionsTabPanel, useStudioExtensions, type InstalledStudioExtension, type StudioExtensionHost } from './extension-host.js'
 import { defaultExtensions } from './extension-catalog.js'
 import { isKnownStudioPackId, loadThreeThemePack, loadThemePacks, STUDIO_PACK_LABELS, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
 import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
@@ -40,6 +40,8 @@ import { districtBounds, planDistrict } from '@sceneweave/generators'
 import { placementMotion } from './placement-motion.js'
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import { CatalogPreview } from './CatalogPreview.js'
+import { useCatalogList } from './catalog-preferences.js'
+import { HouseCatalogBrowser } from './HouseCatalogBrowser.js'
 import type { FillSettings } from './fill-settings.js'
 import { terraceNames, townTones } from './scenery-preview.js'
 import { OpeningMeasurements, RoomConnections, wallBordersSecret } from './RoomTools.js'
@@ -56,8 +58,8 @@ import { DEFAULT_FLUID_BANK_BRUSH, DEFAULT_FLUID_PREVIEW, FluidContactField, Flu
   makeFluidBankPatch, type FluidPreviewState,
 } from './FluidInspector.js'
 import './prop-catalog.css'
-import { inControl, useMapNavigation } from './use-map-navigation.js'
-import { aids, filterGroups, groups, makeGuides, mapViews, presets, type Aid, type LayerGroup, type MapView } from './map-views.js'
+import { bindingKey, inControl, keyLabel, useMapNavigation } from './use-map-navigation.js'
+import { aids, filterGroups, groups, hitGroup, makeGuides, mapViews, presets, type Aid, type LayerGroup, type MapView } from './map-views.js'
 
 const GridDialog = lazy(async () => ({ default: (await import('./MapSetupDialog.js')).GridDialog }))
 const WildernessUpgrade = lazy(() => import('./WildernessUpgrade.js'))
@@ -88,7 +90,7 @@ function isMovable(hit: HitResult2D): hit is BatchEntityRef {
   return hit.kind === 'prop' || hit.kind === 'light' || hit.kind === 'note'
 }
 
-export type StudioSaveStatus = { kind: 'saved' | 'saving' | 'preview' } | { kind: 'error'; message: string }
+export type StudioSaveStatus = { kind: 'saved' | 'temporary' | 'saving' | 'preview' } | { kind: 'error'; message: string }
 
 type CameraPreset = Parameters<SceneweaveThreeEngine['setCameraPreset']>[0]
 type PropGroup = PropCatalogItem['group'] | 'all'
@@ -144,7 +146,7 @@ const toolHints: Record<Tool2D, string> = {
   terrain: '拖出地面区域', water: '拖出水域', road: '逐点绘制 · 双击或 Enter 完成', bridge: '逐点绘制 · 双击或 Enter 完成',
   stairs: '逐点绘制楼梯 · 双击或 Enter 完成', ramp: '逐点绘制坡道 · 双击或 Enter 完成', 'terrain-sculpt': '拖动雕塑地形',
   'nature-brush': '拖动绘制地表 · 松开应用笔画 · Esc 取消当前笔画',
-  'prop-scatter': '拖动笔刷批量撒点 · 单步撤销', prop: '点击放置 · R 旋转印章', light: '点击放置光源', mask: '拖出玩家遮罩', note: '点击放置注记',
+  'prop-scatter': '拖动笔刷批量撒点 · 单步撤销', prop: '点击放置 · 可旋转印章', light: '点击放置光源', mask: '拖出玩家遮罩', note: '点击放置注记',
 }
 
 const scatterPresets = { forest: '林地树丛', meadow: '草地花灌', rocks: '乱石废墟', camp: '营地杂物', current: '当前物件' }
@@ -171,7 +173,9 @@ function Segmented<T extends string>({ label, choices, compact, value, onChange,
   return <div className="sw-segmented" role="group" aria-label={label}>
     {entries(choices).map(([key, text]) => <button key={key} type="button" aria-pressed={key === value}
       aria-busy={status && key === value ? true : undefined}
-      onPointerEnter={onIntent && (event => { if (event.pointerType === 'mouse' && !event.buttons) onIntent(key) })}
+      // Switching audience can slide a button under a stationary pointer.
+      // Only an actual mouse movement or keyboard focus indicates intent.
+      onPointerMove={onIntent && (event => { if (event.pointerType === 'mouse' && !event.buttons) onIntent(key) })}
       onPointerLeave={onIntent && (() => onIntent(null))}
       onFocus={onIntent && (event => { if (event.currentTarget.matches(':focus-visible')) onIntent(key) })}
       onBlur={onIntent && (() => onIntent(null))}
@@ -274,10 +278,10 @@ function floorLabel(index: number): string {
   return index < 0 ? `B${-index}` : `${index + 1}F`
 }
 
-export function getStackedFloorViews(doc: WorldDocumentV2, audience: Audience, activeFloor: FloorV2, stackFloors: boolean): StackedFloorView3D[] {
+export function getStackedFloorViews(doc: WorldDocumentV2, audience: Audience, activeFloor: FloorV2, stackFloors: boolean, hidden: LayerGroup[] = []): StackedFloorView3D[] {
   if (!stackFloors || doc.floors.length <= 1) return []
   return doc.floors.filter(floor => floor.id !== activeFloor.id).sort((a, b) => a.index - b.index).map(floor => ({
-    view: visibleLayerView2D(filterWorldForAudience(doc, audience, floor.id)),
+    view: visibleLayerView2D(filterGroups(filterWorldForAudience(doc, audience, floor.id), hidden)),
     relative: floor.index < activeFloor.index ? 'below' : 'above',
   }))
 }
@@ -426,8 +430,20 @@ async function waitForSceneAssets(root: Object3D, cancelled: () => boolean = () 
   return false
 }
 
-async function exportGlb(view: WorldViewV2, surfaceMode: SurfaceTextureMode, quality: ThreeQuality): Promise<Uint8Array> {
-  const { exportThreeGroupToGlb } = await import('@sceneweave/exporters/glb')
+async function waitForExportAssets(task: Promise<void>) {
+  let timer: number | undefined
+  try {
+    await Promise.race([task, new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => reject(new Error('等待 3D 素材加载超时，请检查连接后重试。')), 15000)
+    })])
+  } finally { window.clearTimeout(timer) }
+}
+
+async function exportGlb(view: WorldViewV2, surfaceMode: SurfaceTextureMode, quality: ThreeQuality,
+  extensionHost: StudioExtensionHost): Promise<Uint8Array> {
+  const [{ exportThreeGroupToGlb }, { preloadBuiltinHeroModels, waitForArchitectureDetails }] = await Promise.all([
+    import('@sceneweave/exporters/glb'), import('@sceneweave/render-three'),
+  ])
   const runtime = await startThree(document.createElement('div'), { surfaceTextureMode: surfaceMode, quality })
   try {
     const pack = await loadThreeThemePack(view.packId)
@@ -435,11 +451,16 @@ async function exportGlb(view: WorldViewV2, surfaceMode: SurfaceTextureMode, qua
     const requiredIds = collectViewPackIds([view]).filter(id => id !== view.packId)
     const { packs } = await loadThemePacks(requiredIds)
     for (const extraPack of packs.values()) runtime.registry.registerPack(extraPack)
+    // The interactive viewport can replace procedural models on a later
+    // frame. A one-shot export must resolve the same catalog before building.
+    await waitForExportAssets(preloadBuiltinHeroModels(view, pack, packs))
     runtime.engine.setRoofMode('exterior')
     runtime.engine.loadView(view, pack, { packs })
     const root = runtime.engine.getExportSceneRoot()
     if (!root) throw new Error('当前楼层没有可导出的 3D 场景。')
+    await waitForExportAssets(waitForArchitectureDetails(root))
     await waitForSceneAssets(root)
+    await waitForExportAssets(extensionHost.attachStaticThree(runtime.engine, view))
     return await exportThreeGroupToGlb(root)
   } finally {
     disposeThree(runtime)
@@ -665,6 +686,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const fromPlan = useRef<string | null>(null)
   const fromSandTable = useRef<{ scope: string; runtime: ThreeRuntime; centerMm: PointMm; zoomPxPerM: number } | null>(null)
   const [audience, setAudience] = useState<Audience>('gm')
+  const [temporaryNoticeDismissed, setTemporaryNoticeDismissed] = useState(false)
   const [floorId, setFloorId] = useState(atlas?.arrival?.floorId ?? doc.floors[0].id)
   const arrival = useRef(atlas?.arrival)
   const [assemblyFocus, setAssemblyFocus] = useState<ReturnType<typeof getAssemblyFocus> | null>(null)
@@ -689,8 +711,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [continuous, setContinuous] = useState(false)
   const [houseContinuous, setHouseContinuous] = useState(false)
   const [houseNumber, setHouseNumber] = useState('1')
-  const [recentHouses, setRecentHouses] = useState<string[]>([])
-  const [starHouses, setStarHouses] = useState<string[]>([])
+  const [recentHouses, setRecentHouses] = useCatalogList('recentHouses')
+  const [starHouses, setStarHouses] = useCatalogList('favoriteHouses')
   const listScroll = useRef(0)
   const restoreList = useCallback((element: HTMLDivElement | null) => {
     if (element) element.scrollTop = listScroll.current
@@ -699,10 +721,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [guides, setGuides] = useState<Aid[]>([])
   const [relief, setRelief] = useState<TerrainAnalysis>('off')
   const [hidden, setHidden] = useState<LayerGroup[]>([])
+  const [lockedGroups, setLockedGroups] = useState<LayerGroup[]>([])
   const [viewsOpen, setViewsOpen] = useState(false)
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'recent' | 'stars'>('all')
-  const [recent, setRecent] = useState<string[]>([])
-  const [stars, setStars] = useState<string[]>([])
+  const [recent, setRecent] = useCatalogList('recentProps')
+  const [stars, setStars] = useCatalogList('favoriteProps')
   const [tool, setTool] = useState<Tool2D>(atlas?.returnToken ? 'prop' : innPractice ? 'room' : 'select')
   const [areaShape, setAreaShape] = useState<Exclude<DrawShapeMode, 'brush'>>('rect')
   const [terrainShape, setTerrainShape] = useState<DrawShapeMode>('rect')
@@ -862,6 +885,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }, [leftOpen, drawerOpen])
   const nav = useMapNavigation(viewMode, editor, runtime?.engine, !!modal || !!contextMenu || moreMenuOpen || snapMenuOpen,
     isGM, index => chooseCategory(categories[index].id))
+  const rotateKey = keyLabel(nav.bindings.rotate)
+  const moveKeys = [nav.bindings.w, nav.bindings.a, nav.bindings.s, nav.bindings.d].map(keyLabel)
   const threePackId = Object.hasOwn(STUDIO_PACK_LABELS, doc.packId) ? doc.packId : 'fantasy-medieval'
   const activeFloor = doc.floors.find(floor => floor.id === floorId) ?? doc.floors[0]
   const runtimeScope = JSON.stringify([doc.id, activeFloor.id, audience, threePackId, sceneRevision])
@@ -896,8 +921,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const packChoices = { '': `跟随地图主题（${packLabel(doc.packId)}）`, ...STUDIO_PACK_LABELS }
   const choicesForPack = (packId?: string) => packId && !isKnownStudioPackId(packId)
     ? { ...packChoices, [packId]: packId } : packChoices
-  const stackedViews = useMemo(() => show3D ? getStackedFloorViews(doc, audience, activeFloor, stackFloors) : [],
-    [show3D, doc, audience, activeFloor, stackFloors])
+  const stackedViews = useMemo(() => show3D ? getStackedFloorViews(doc, audience, activeFloor, stackFloors, hidden) : [],
+    [show3D, doc, audience, activeFloor, stackFloors, hidden])
   const neededPackIdsKey = JSON.stringify(show3D
     ? collectViewPackIds([view, ...stackedViews.map(s => s.view)]).filter(id => id !== threePackId).sort() : [])
   const neededPackIds = useMemo(() => JSON.parse(neededPackIdsKey) as string[], [neededPackIdsKey])
@@ -938,7 +963,18 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const editingLayer = isGM && assemblyFocus ? layers.find(layer => layer.id === assemblyFocus.layerId && layer.assemblyId === assemblyFocus.assemblyId) : undefined
   const activeLayerId = editingLayer?.id
   const practicing = isGM && practiceFloor === activeFloor.id && !editingLayer
-  const selectedLocked = isLayerLocked(doc, layerOwner?.layerId)
+  const groupLocked = (key: LayerGroup) => hidden.includes(key) || lockedGroups.includes(key)
+  function isGroupLocked(item: HitResult2D) {
+    if (groupLocked(hitGroup[item.kind])) return true
+    if (item.kind !== 'privacyMask') return false
+    const sourceId = item.id.replace(/:\d+$/, '')
+    return isLayerLocked(doc, doc.privacyMasks.find(mask => mask.id === sourceId)?.layerId)
+  }
+  // User layers keep their existing mixed-batch rules. A category lock applies to the entire attempted operation.
+  const selectedLocked = visibleSelection.some(isGroupLocked) || isLayerLocked(doc, layerOwner?.layerId)
+  useLayoutEffect(() => store.bindCollectionLocks([...lockedGroups, ...hidden], key => {
+    setEditError(`「${groups[key]}」分类已${hidden.includes(key) ? '隐藏' : '锁定'}，请先在「图层」中${hidden.includes(key) ? '显示' : '解锁'}后再编辑。`)
+  }), [store, lockedGroups, hidden])
   const editingFluid = isGM && show2D && drawerOpen && !modal && tab === 'inspect' && tool === 'select' && !selectedLocked
     && selectedFluid && fluidEdit?.areaId === selectedFluid.id ? fluidEdit.mode : undefined
   useLayoutEffect(() => {
@@ -977,7 +1013,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setEditError(null)
     try {
       const result = action()
-      if (result === false || result === null) setEditError('无法应用此操作。请检查选中的对象或绘制位置。')
+      if (result === false || result === null) setEditError(current => current ?? '无法应用此操作。请检查选中的对象或绘制位置。')
       return result
     } catch (error) {
       setEditError(detail(error))
@@ -1826,10 +1862,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
     // The mounted editor keeps this object. Refresh its handlers without interrupting a pointer gesture.
     Object.assign(editorCallbacks.current, {
+      isSelectionLocked: isGroupLocked,
       onSelect(next) {
         const preview = drag.current
         const prop = preview && next?.kind === 'prop' && view.props.find(item => item.id === next.id)
-        if (preview && prop && !isLayerLocked(doc, prop.layerId)) {
+        if (preview && prop && !groupLocked('props') && !isLayerLocked(doc, prop.layerId)) {
           preview.node = propNode(preview.root, prop.id)
           preview.id = prop.id
           preview.origin = prop.positionMm
@@ -1932,26 +1969,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   const drawingShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (!isGM || !show2D || contextMenu || snapMenuOpen || moreMenuOpen || inControl(event) || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return
-    const target = event.target
-    if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select'))) return
+    if (event.shiftKey || modal) return
     const upper = event.key.toUpperCase()
     const entry = railTools.find(item => item.key === upper)
-    const rotatesStamp = upper === 'R' && tool === 'prop'
-    if (!entry && !rotatesStamp) return
-    if (event.shiftKey || event.isComposing || modal) {
-      // The canvas owns stamp rotation. Keep modified R and modal input out of its capture listener.
-      if (rotatesStamp && (target === canvas.current || target === document.body)) event.stopImmediatePropagation()
-      return
-    }
-    if (rotatesStamp) {
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      if (!event.repeat) setStampAngle(value => (value + 45) % 360)
-      canvas.current?.focus({ preventScroll: true })
-      return
-    }
+    if (!entry) return
     event.preventDefault()
-    if (entry && !event.repeat) chooseRailTool(entry.tool)
+    if (!event.repeat) chooseRailTool(entry.tool)
     setContextMenu(null)
   })
 
@@ -2002,7 +2025,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     const scoped = audience === 'gm' && tool === 'terrain-sculpt' && sculptFloor !== activeFloor
       ? { ...editorView, floor: { ...editorView.floor, boundsMm: sculptFloor.boundsMm } } : editorView
     editor.current?.setView(scoped, audience === 'gm' ? doc.privacyMasks : undefined)
-  }, [show2D, floorView, audience, doc.privacyMasks, extensionHost, tool, pose, tokenStamp, sculptFloor, activeFloor])
+  }, [show2D, floorView, audience, doc.privacyMasks, extensionHost, tool, pose, tokenStamp, sculptFloor, activeFloor, lockedGroups])
 
   useLayoutEffect(() => {
     if (!show2D || !editor.current) return
@@ -2045,7 +2068,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     stopDrag()
     const prop = pose && tokenStamp ? { category: 'generic' as const, name: tokenStamp.name, sizeMm: pose.sizeMm,
       textureAssetId: pose.textureAssetId, token: { footprint: tokenStamp.footprint } } : buildCatalogProp(stamp)
-    editor.current?.setTool(canvasTool, { pathWidthMm, brushWidthMm, riverStroke: isGM && riverStroke, prop: { ...prop, rotationDeg: stampAngle }, propGroup: furniture?.parts, shapeMode, wallMode, snapMm,
+    editor.current?.setTool(canvasTool, { externalStampRotation: true, pathWidthMm, brushWidthMm, riverStroke: isGM && riverStroke, prop: { ...prop, rotationDeg: stampAngle }, propGroup: furniture?.parts, shapeMode, wallMode, snapMm,
       snapMode, followGrid: step === 'cell', snapToEndpoints, snapToEdges, scatter, naturalBrush: editingNature ? naturalBrush : undefined,
       environmentBrush: editingLocal ? localBrush : undefined })
   }, [show2D, isGM, canvasTool, stamp, stampAngle, furniture, tokenStamp, pose, pathWidthMm, brushWidthMm, riverStroke, shapeMode, wallMode, step, snapMm, snapMode, snapToEndpoints, snapToEdges, scatter, editingNature, naturalBrush, editingLocal, localBrush, extensionHost, catalogPackId, doc.packId])
@@ -2416,7 +2439,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }, [previewSelectedProp, runtime, activeThreePack, threeQuality, selectedProp, view, thumbnail?.key, thumbKey])
 
   function duplicate(refs: BatchEntityRef[], offsetMm?: PointMm) {
-    if (!refs.length) return
+    if (!refs.length || refs.some(isGroupLocked)) return
     const items = apply(() => store.batchDuplicateEntities(activeFloor.id, refs, offsetMm))
     if (items?.length) {
       setSelectedItems(items)
@@ -2425,9 +2448,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
   }
 
-  function rotateSelection() {
+  function rotateStamp(reverse: boolean) {
+    setStampAngle(value => (value + (reverse ? 315 : 45)) % 360)
+  }
+
+  function rotateSelection(reverse = false) {
+    if (selectedLocked) return
     const props = movable.filter(item => item.kind === 'prop')
-    if (props.length) apply(() => store.batchRotateProps(props.map(prop => prop.id), 90))
+    if (props.length) apply(() => store.batchRotateProps(props.map(prop => prop.id), reverse ? -90 : 90))
   }
 
   function deleteSelection() {
@@ -2562,7 +2590,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const workspaceShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || event.isComposing || event.altKey) return
     if (inControl(event) && modal !== 'shortcuts' && (!contextMenu || event.key !== 'Escape')) return
-    const key = event.key.toLowerCase()
+    const key = bindingKey(event)
     const modifier = event.ctrlKey || event.metaKey
     if (!modifier && (key === '?' || (event.shiftKey && event.code === 'Slash')) && (!modal || modal === 'shortcuts')) {
       event.preventDefault()
@@ -2591,16 +2619,21 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       setContextMenu(null)
       return
     }
-    if (!modifier && !event.repeat && key !== 'r' && key !== 'delete' && key !== 'backspace') {
+    if (modifier && !event.shiftKey && key === 's') {
+      event.preventDefault()
+      if (isGM && !event.repeat) downloadBackup()
+      return
+    }
+    if (!modifier && !event.repeat && key !== nav.bindings.rotate && key !== 'delete' && key !== 'backspace') {
       const digit = Number(event.code?.match(/^Digit([1-8])$/)?.[1] ?? key)
       if (digit >= 1 && digit <= 8 && event.shiftKey && digit <= 3) {
         switchView(digit === 1 ? '2d' : digit === 2 ? 'split' : '3d')
       } else if (isGM && !event.shiftKey && digit >= 1 && digit <= 8) chooseCategory(categories[digit - 1].id)
-      else if (key === 'home') {
+      else if (key === nav.bindings.fit) {
         editor.current?.fitToView()
         if (show3D) runtime?.engine.setCameraPreset('overview')
-      } else if (key === 'f') focusSelection()
-      else if (isGM && event.code === 'Backslash') {
+      } else if (key === nav.bindings.focus) focusSelection()
+      else if (isGM && key === nav.bindings.panels) {
         const open = !leftOpen && !drawerOpen
         setLeftOpen(open)
         setDrawerOpen(open && !!visibleSelection.length && window.innerWidth > 960)
@@ -2629,12 +2662,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     } else if (!pointDraft && !modifier && (key === 'delete' || key === 'backspace') && visibleSelection.length) {
       event.preventDefault()
       deleteSelection()
-    } else if (!modifier && !event.shiftKey && key === 'r' && (tool === 'prop' || movable.some(item => item.kind === 'prop'))) {
+    } else if (!modifier && key === nav.bindings.rotate && (tool === 'prop' || movable.some(item => item.kind === 'prop'))) {
       event.preventDefault()
       event.stopImmediatePropagation()
       if (!event.repeat) {
-        if (tool === 'prop') setStampAngle(value => (value + 45) % 360)
-        else rotateSelection()
+        if (tool === 'prop') rotateStamp(event.shiftKey)
+        else rotateSelection(event.shiftKey)
       }
     } else return
     setContextMenu(null)
@@ -2748,7 +2781,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           {layers.map(layer => <option key={layer.id} value={layer.id} disabled={layer.locked}>{layer.name}</option>)}
         </select>
       </div>
-      {selectedLocked && <span className="sw-lock-badge">所属图层已锁定，无法编辑</span>}
+      {selectedLocked && <span className="sw-lock-badge">{groupLocked(hitGroup[hit.kind])
+        ? `「${groups[hitGroup[hit.kind]]}」分类已锁定，仅可查看` : '所属图层已锁定，无法编辑'}</span>}
     </>
   }
 
@@ -2777,15 +2811,27 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function renderLayers() {
     const counts = new Map<Id, number>()
-    for (const collection of [floorView.rooms, floorView.walls, floorView.terrainAreas, floorView.paths, floorView.props, floorView.lights, floorView.notes]) {
+    for (const collection of [authorizedView.rooms, authorizedView.walls, authorizedView.terrainAreas, authorizedView.paths, authorizedView.props, authorizedView.lights, authorizedView.notes]) {
       for (const { layerId } of collection) if (layerId !== undefined) counts.set(layerId, (counts.get(layerId) ?? 0) + 1)
     }
     return <PanelSection title="图层管理">
-      <p className="sw-muted">图层显隐仅用于主持人编辑分组，不会替代「仅 GM 可见」或玩家保密遮罩。</p>
-      <div className="sw-auto-layers">{entries(groups).map(([key, label]) => <label key={key} className="sw-check">
-        <input type="checkbox" checked={!hidden.includes(key)} onChange={() => setHidden(items =>
-          items.includes(key) ? items.filter(v => v !== key) : [...items, key])} />{label} · {authorizedView[key].length}
-      </label>)}</div>
+      <p className="sw-muted">取消勾选可隐藏整类对象。锁定后仍能选择并查看属性。分类设置只在本次编辑生效，不影响玩家所见。</p>
+      <div className="sw-auto-layers">{entries(groups).map(([key, label]) => {
+        const locked = lockedGroups.includes(key)
+        const action = (locked ? '解锁' : '锁定') + label + '分类'
+        const Icon = locked ? LockKeyhole : LockKeyholeOpen
+        return <div key={key}>
+          <label className="sw-check"><input type="checkbox" checked={!hidden.includes(key)} onChange={() => {
+            setEditError(null)
+            setHidden(items => items.includes(key) ? items.filter(v => v !== key) : [...items, key])
+          }} />{label} <small>{authorizedView[key].length}</small></label>
+          <button type="button" className="sw-icon-button" aria-label={action} title={action} aria-pressed={locked}
+            onClick={() => {
+              setEditError(null)
+              setLockedGroups(items => items.includes(key) ? items.filter(v => v !== key) : [...items, key])
+            }}><Icon size={15} aria-hidden="true" /></button>
+        </div>
+      })}</div>
       <h3>自定义图层</h3>
       <form className="sw-layer-create" onSubmit={event => {
         event.preventDefault()
@@ -2875,7 +2921,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         </fieldset>}
       <SelectField label="本房间可见性" choices={roomVisibility} value={selectedRoom.visibility}
         onChange={visibility => apply(() => store.updateRoom(selectedRoom.id, { visibility }))} />
-      <RoomConnections room={selectedRoom} walls={view.walls} rooms={view.rooms} isLocked={wall => isLayerLocked(doc, wall.layerId)}
+      <RoomConnections room={selectedRoom} walls={view.walls} rooms={view.rooms} isLocked={wall => groupLocked('walls') || isLayerLocked(doc, wall.layerId)}
         onSelect={(wall, entry) => { chooseTool('select'); selectHit({ kind: 'opening', id: entry.id, wallId: wall.id }) }}
         onDoor={wall => {
           createDraft({ tool: 'door', wallId: wall.id, centerOffsetMm: Math.round(wallLengthMm(wall) / 2), widthMm: 900 })
@@ -2960,7 +3006,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     const changeUnit = (patch: Partial<FrontageV2>) => {
       if (unit && apply(() => store.updateRoomFrontage(unit.id, patch))) setRoofMode('exterior')
     }
-    const locked = isBuildingLocked(doc, building)
+    const locked = groupLocked('rooms') || groupLocked('walls') || isBuildingLocked(doc, building)
     const content = <>
       <SelectField label="整栋主题" choices={choicesForPack(building.packId)} value={building.packId ?? ''}
         onChange={packId => apply(() => store.setBuildingPackId(building.id, packId || null))} />
@@ -3298,8 +3344,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             {tool === 'prop-scatter' ? '撒点笔刷' : continuous || tokenStamp ? '连续放置' : '单次放置'} · <strong>{placementName}</strong>
             {furniture && `（${furniture.parts.length} 件/次）`}
           </p>
-          {tool === 'prop' && !show2D && <button type="button" className="sw-button" aria-label="旋转印章" title="旋转 45°（R）"
-            onClick={() => setStampAngle(value => (value + 45) % 360)}>旋转印章 · {stampAngle}°</button>}
+          {tool === 'prop' && !show2D && <button type="button" className="sw-button" aria-label="旋转印章" title={`旋转 45°（${rotateKey}，按住 Shift 反向）`}
+            onClick={event => rotateStamp(event.shiftKey)}>旋转印章 · {stampAngle}°</button>}
         </div>
         <div className="sw-actions">
           <Segmented label="收藏与最近" choices={{ all: '全部', stars: '收藏', recent: '最近' }} value={libraryFilter} onChange={setLibraryFilter} />
@@ -3482,7 +3528,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             chooseTool('select')
             selectHit({ kind: 'opening', id: opening.id, wallId: wall.id })
           }}>查看</button>
-          <button type="button" className="sw-button" disabled={isLayerLocked(doc, wall.layerId)}
+          <button type="button" className="sw-button" disabled={groupLocked('walls') || isLayerLocked(doc, wall.layerId)}
             onClick={() => apply(() => store.updateOpening(wall.id, opening.id, { secret: true, revealed: false }))}>设为秘密</button>
         </div>)}
       </PanelSection>
@@ -3490,26 +3536,26 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         {none && <p className="sw-muted">暂无秘密房间、暗门、遮罩或注记</p>}
         {secretRooms.map(room => <div className="sw-privacy-row" key={room.id}>
           <span>秘密房间 · {room.name}</span>
-          <button type="button" className="sw-button" disabled={isLayerLocked(doc, room.layerId)} onClick={() => store.updateRoom(room.id, { visibility: 'public' })}>公开</button>
-          <DeleteButton disabled={linkedRooms.has(room.id) || isLayerLocked(doc, room.layerId)} onClick={() => apply(() => store.deleteRoom(room.id))} />
+          <button type="button" className="sw-button" disabled={groupLocked('rooms') || isLayerLocked(doc, room.layerId)} onClick={() => store.updateRoom(room.id, { visibility: 'public' })}>公开</button>
+          <DeleteButton disabled={linkedRooms.has(room.id) || groupLocked('rooms') || isLayerLocked(doc, room.layerId)} onClick={() => apply(() => store.deleteRoom(room.id))} />
         </div>)}
         {secretOpenings.map(({ wall, opening }) => <div className="sw-privacy-row" key={opening.id}>
           <span>{opening.kind === 'door' ? '暗门' : '秘密窗'} · {opening.revealed ? '已揭示' : '隐藏'}</span>
-          <button type="button" className="sw-button" disabled={isLayerLocked(doc, wall.layerId)} onClick={() => store.updateOpening(wall.id, opening.id, { revealed: !opening.revealed })}>
+          <button type="button" className="sw-button" disabled={groupLocked('walls') || isLayerLocked(doc, wall.layerId)} onClick={() => store.updateOpening(wall.id, opening.id, { revealed: !opening.revealed })}>
             {opening.revealed ? '隐藏' : '揭示'}
           </button>
-          <DeleteButton disabled={doorLinks.has(opening.id) || isLayerLocked(doc, wall.layerId)} onClick={() => apply(() => store.deleteOpening(wall.id, opening.id))} />
+          <DeleteButton disabled={doorLinks.has(opening.id) || groupLocked('walls') || isLayerLocked(doc, wall.layerId)} onClick={() => apply(() => store.deleteOpening(wall.id, opening.id))} />
         </div>)}
         {masks.map((mask, index) => <div className="sw-privacy-row" key={mask.id}>
           <span>遮罩区 {index + 1}</span>
-          <DeleteButton onClick={() => apply(() => store.deletePrivacyMask(mask.id))} />
+          <DeleteButton disabled={groupLocked('privacyMasks') || isLayerLocked(doc, mask.layerId)} onClick={() => apply(() => store.deletePrivacyMask(mask.id))} />
         </div>)}
         {floorView.notes.map(note => <div className="sw-privacy-row" key={note.id}>
           <span title={note.text}>{note.title || note.text}</span>
-          <button type="button" className="sw-button" disabled={isLayerLocked(doc, note.layerId)} onClick={() => store.updateNote(note.id, { visibility: note.visibility === 'gm' ? 'public' : 'gm' })}>
+          <button type="button" className="sw-button" disabled={groupLocked('notes') || isLayerLocked(doc, note.layerId)} onClick={() => store.updateNote(note.id, { visibility: note.visibility === 'gm' ? 'public' : 'gm' })}>
             {note.visibility === 'gm' ? '公开' : '设为私密'}
           </button>
-          <DeleteButton disabled={isLayerLocked(doc, note.layerId)} onClick={() => apply(() => store.deleteNote(note.id))} />
+          <DeleteButton disabled={groupLocked('notes') || isLayerLocked(doc, note.layerId)} onClick={() => apply(() => store.deleteNote(note.id))} />
         </div>)}
       </PanelSection>
     </>
@@ -3527,18 +3573,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function renderToolDetails() {
+    const housesLocked = !!editingLayer?.locked || groupLocked('rooms') || groupLocked('walls')
     if (category === 'houses') return <>
       <PanelSection title="整栋建筑">
-        <label className="sw-check"><input type="checkbox" checked={houseContinuous} onChange={e => setHouseContinuous(e.currentTarget.checked)} />连续建房</label>
-        <button type="button" className="sw-button" onClick={openCatalog} disabled={!!editingLayer?.locked}>编号建房</button>
-        {([['收藏房型', starHouses], ['最近建造', recentHouses]] as const).map(([label, numbers]) =>
-          numbers.length > 0 && <div key={label} className="sw-actions">
-            <span className="sw-muted">{label}</span>
-            {numbers.map(value => <button type="button" key={value} className="sw-button" onClick={() => {
-              setHouseNumber(value)
-              openCatalog()
-            }}>#{value}</button>)}
-          </div>)}
+        <div className="sw-actions">
+          <button type="button" className="sw-button" onClick={openCatalog} disabled={housesLocked}>编号建房</button>
+          <label className="sw-check"><input type="checkbox" checked={houseContinuous} onChange={e => setHouseContinuous(e.currentTarget.checked)} />连续建房</label>
+        </div>
+        {housesLocked && <p className="sw-muted">建房需要显示并解锁「房间」「墙与门窗」和当前图层。</p>}
+        <HouseCatalogBrowser favorites={starHouses} recent={recentHouses} onFavorites={setStarHouses} disabled={housesLocked}
+          onChoose={value => { setHouseNumber(value); openCatalog() }} />
         {atlas && <button type="button" className="sw-button" onClick={() => setModal('links')}>地图与建筑拼装</button>}
       </PanelSection>
       {view.buildings.length > 0 && <PanelSection title="地图中的建筑">
@@ -3564,9 +3608,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </PanelSection>
     if (tool === 'select') return <>
       <PanelSection title="选择与移动">
-        <p className="sw-muted">WASD 移动镜头 · Shift 加速</p>
+        <p className="sw-muted">{moveKeys.join(moveKeys.includes('Home') ? ' ' : '')} 移动镜头 · Shift 加速</p>
         <p className="sw-muted">单击查看属性，拖动空白处或未选对象平移地图。选中后再拖动可移动对象。</p>
-        <p className="sw-muted">Shift 点击多选 · Ctrl 拖动框选 · F 聚焦 · Home 全图</p>
+        <p className="sw-muted">Shift 点击多选 · Ctrl 拖动框选 · {keyLabel(nav.bindings.focus)} 聚焦 · {keyLabel(nav.bindings.fit)} 全图</p>
         <button type="button" className="sw-button" onClick={() => setModal('shortcuts')}>快捷键与操作指南</button>
       </PanelSection>
       <PanelSection title={activeFloor.name}>
@@ -3683,10 +3727,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         {floorView.notes.length > 0 && <PanelSection title="当前楼层注记">
           {floorView.notes.map(note => <div className="sw-privacy-row" key={note.id}>
             <span title={note.text}>{note.title || note.text}</span>
-            <button type="button" className="sw-button" disabled={isLayerLocked(doc, note.layerId)} onClick={() => store.updateNote(note.id, { visibility: note.visibility === 'gm' ? 'public' : 'gm' })}>
+            <button type="button" className="sw-button" disabled={groupLocked('notes') || isLayerLocked(doc, note.layerId)} onClick={() => store.updateNote(note.id, { visibility: note.visibility === 'gm' ? 'public' : 'gm' })}>
               {note.visibility === 'gm' ? '公开' : '设为私密'}
             </button>
-            <DeleteButton disabled={isLayerLocked(doc, note.layerId)} onClick={() => apply(() => store.deleteNote(note.id))} />
+            <DeleteButton disabled={groupLocked('notes') || isLayerLocked(doc, note.layerId)} onClick={() => apply(() => store.deleteNote(note.id))} />
           </div>)}
         </PanelSection>}
       </>
@@ -3695,9 +3739,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function renderInspect() {
-    if (movable.length > 1) return <PanelSection title={`已选 ${movable.length} 项`}>
+    if (movable.length > 1) return <PanelSection title={`已选 ${movable.length} 项`} locked={selectedLocked}>
+      {selectedLocked && <span className="sw-lock-badge">选择中包含锁定对象，仅可查看</span>}
       <div className="sw-actions">
-        <button className="sw-button" type="button" disabled={!movable.some(item => item.kind === 'prop')} onClick={rotateSelection}>旋转 90°</button>
+        <button className="sw-button" type="button" disabled={selectedLocked || !movable.some(item => item.kind === 'prop')} onClick={() => rotateSelection()}>旋转 90°</button>
         <button className="sw-button" type="button" onClick={() => duplicate(movable)}>复制</button>
         {saveGroupButton}
         <DeleteButton onClick={deleteSelection} />
@@ -3758,7 +3803,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       </PanelSection>
     }
     if (hit?.kind === 'privacyMask') {
-      return <PanelSection title="所选玩家遮罩">
+      return <PanelSection title="所选玩家遮罩" locked={selectedLocked}>
+        {selectedLocked && <span className="sw-lock-badge">{groupLocked('privacyMasks') ? '「玩家遮罩」分类已锁定，仅可查看' : '所属图层已锁定，无法编辑'}</span>}
         <p className="sw-muted">此区域在玩家视角和玩家导出中会被不透明遮罩隐藏。</p>
         <DeleteButton onClick={() => apply(() => store.deletePrivacyMask(hit.id))} />
       </PanelSection>
@@ -3767,7 +3813,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function renderScene() {
-    const visuals = <VisualsPanel environment={doc.environment} store={store} masked={!!view.privacyMasks.length} editor={editor}
+    const visuals = <VisualsPanel environment={doc.environment} store={store} masked={!!authorizedView.privacyMasks.length} editor={editor}
       hasPaint={!!view.floor.environmentPaint?.length}
       engine={show3D && activeThreePack && !threeError ? runtime?.engine : undefined} />
     const showVisualsFirst = show3D || effects.hasGrass || effects.hasWater || effects.hasTrees
@@ -3846,8 +3892,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             {show2D && (tool !== 'select' || category === 'select') && (
           <div className="sw-subbar-row" ref={snapMenuRef}>
             <DrawingOptions resetKey={`${tool}:${pointDraft?.pointCount ?? '-'}`} actions={(tool === 'prop' || traceUnderlay) && <>
-              {tool === 'prop' && <button type="button" className="sw-button sw-rotate-stamp" aria-label="旋转印章" title="旋转 45°（R）"
-                onClick={() => setStampAngle(value => (value + 45) % 360)}>
+              {tool === 'prop' && <button type="button" className="sw-button sw-rotate-stamp" aria-label="旋转印章" title={`旋转 45°（${rotateKey}，按住 Shift 反向）`}
+                onClick={event => rotateStamp(event.shiftKey)}>
                 <RotateCw size={15} aria-hidden="true" />旋转 <b>{stampAngle}°</b>
               </button>}
               {traceUnderlay && <TracePeek key={`${viewScope}:${traceUnderlay.assetId}`} editor={editor} />}
@@ -3984,8 +4030,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           {saveStatus.kind === 'error' ? saveConflict ? <span className="sw-save-status sw-save-error">保存冲突</span>
             : isGM ? <button type="button" className="sw-save-status sw-save-error" onClick={onRetrySave}>重试保存</button>
               : <span className="sw-save-status sw-save-error">保存失败</span>
-            : <span className="sw-save-status" role="status" data-saved={saveStatus.kind === 'saved'}>
-              {saveStatus.kind === 'saved' ? '已存此浏览器' : saveStatus.kind === 'preview' ? '示范预览 · 编辑后另存' : '保存中…'}
+            : <span className="sw-save-status" role="status" data-saved={saveStatus.kind === 'saved'}
+                title={saveStatus.kind === 'temporary' ? '刷新或关闭页面后会丢失，请先备份工程。' : undefined}>
+              {saveStatus.kind === 'saved' ? '已存此浏览器' : saveStatus.kind === 'temporary' ? '仅本页暂存'
+                : saveStatus.kind === 'preview' ? '示范预览 · 编辑后另存' : '保存中…'}
             </span>}
           {isGM && !saveConflict && <button type="button" className="sw-button sw-backup-button" title="备份工程（含秘密）"
             aria-label="备份工程" onClick={downloadBackup}><Download size={13} aria-hidden="true" /><span>备份</span></button>}
@@ -4043,7 +4091,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     {isGM && drawerOpen && <aside ref={drawer} className="sw-drawer" id={controlsId} aria-label="对象属性">
       <header className="sw-pane-head">
         <strong>对象属性</strong>
-        {visibleSelection.length > 0 && <button type="button" className="sw-button" onClick={focusSelection}>聚焦 F</button>}
+        {visibleSelection.length > 0 && <button type="button" className="sw-button" onClick={focusSelection}>聚焦 {keyLabel(nav.bindings.focus)}</button>}
         <button type="button" className="sw-icon-button" aria-label="收起属性" onClick={() => setDrawerOpen(false)}>›</button>
       </header>
       <div className="sw-drawer-body" data-tab="inspect">{renderInspect()}</div>
@@ -4058,7 +4106,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
         buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus()
       }} onClick={event => { if ((event.target as Element).closest('button')) setContextMenu(null) }}>
-      {movable.some(item => item.kind === 'prop') && <button type="button" role="menuitem" disabled={selectedLocked} onClick={rotateSelection}>旋转 90°</button>}
+      {movable.some(item => item.kind === 'prop') && <button type="button" role="menuitem" disabled={selectedLocked} onClick={() => rotateSelection()}>旋转 90°</button>}
       {!!movable.length && <>
         <button type="button" role="menuitem" onClick={() => setClipboard(movable)}>复制 <kbd>Ctrl+C</kbd></button>
         <button type="button" role="menuitem" disabled={selectedLocked} onClick={() => duplicate(movable)}>创建副本 <kbd>Ctrl+D</kbd></button>
@@ -4124,7 +4172,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       {show2D && isGM && <p className="sw-tool-hint">
         <span className="sw-hint-keys">{editingSightlines ? '拖动绘制遮挡线 · Esc 结束'
           : editingFluid ? `${fluidToolHints[editingFluid]} · Esc 结束`
-          : tool === 'prop' ? `${continuous || tokenStamp ? '连续' : '单次'}放置「${tokenStamp?.name ?? furniture?.label ?? stamp.label}」· R 旋转 · Esc 退出`
+          : tool === 'prop' ? `${continuous || tokenStamp ? '连续' : '单次'}放置「${tokenStamp?.name ?? furniture?.label ?? stamp.label}」· ${rotateKey} 旋转 · Shift 反向 · Esc 退出`
           : editingLocal ? '拖动绘制局部环境 · Esc 取消当前笔画' : tool === 'nature-brush' && !editingNature ? toolHints.select : activeHint} · 空格拖动平移</span>
         <span className="sw-hint-touch">{pointDraft ? '点按添加节点 · 点「完成绘制」结束'
           : editingSightlines ? '拖动绘制遮挡线' : editingFluid ? fluidToolHints[editingFluid]
@@ -4146,6 +4194,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         </>}
       </p> : show3D && !preparing && isGM && selectedProp && <p className="sw-tool-hint">3D 左拖所选物件移动 · 右拖环绕</p>}
     </div>
+
+    {isGM && saveStatus.kind === 'temporary' && !temporaryNoticeDismissed && !packNotice && !editError &&
+      <div className="sw-workspace-alert sw-modal-status" role="alert">
+        <span>浏览器无法保存到本机。刷新或关闭页面前，请备份工程（含秘密）。</span>
+        <button className="sw-button sw-button-primary" type="button" onClick={downloadBackup}>下载当前工程</button>
+        <button className="sw-button" type="button" onClick={() => setTemporaryNoticeDismissed(true)}>知道了</button>
+      </div>}
 
     {isGM && packNotice && !editError && saveStatus.kind !== 'error' && <div className="sw-workspace-alert sw-modal-status" role="status">
       <span>{packNotice}</span>
@@ -4186,12 +4241,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           </Suspense>}
           onClose={() => setModal(null)} />
         : modal === 'shortcuts' ? <StudioShortcutsModal bindings={nav.bindings} onBindings={nav.setBindings} onClose={() => setModal(null)} />
-        : modal === 'catalog' ? isGM && <CatalogHouseDialog view={view} store={store} doc={doc} initialCenter={catalogCenter}
+        : modal === 'catalog' ? isGM && <CatalogHouseDialog view={view} store={store} doc={doc} initialCenter={catalogCenter} rotateKey={nav.bindings.rotate}
           engine={show3D && activeThreePack ? runtime?.engine : undefined}
           number={houseNumber} setNumber={setHouseNumber} favorites={starHouses} onFavorites={setStarHouses}
           layerId={activeLayerId} defaultVisibility={defaultVisibility} onClose={() => setModal(null)}
           onPlaced={(houses, expanded, roomId) => {
-            setRecentHouses(items => [houseNumber, ...items.filter(value => value !== houseNumber)].slice(0, 8))
+            const placed = String(Number(houseNumber))
+            setRecentHouses(items => [placed, ...items.filter(value => value !== placed)].slice(0, 8))
             if (houseContinuous) {
               markPlacement()
               setRoofMode('exterior')
@@ -4274,7 +4330,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           setModal(null)
           atlas.onExportScope!({ kind: 'floor', mapId: doc.id, floorId: activeFloor.id })
         } : undefined}
-        onClose={() => setModal(null)} onCapture3DPng={capturePng} onExportGlb={exportView => exportGlb(exportView, surfaceMode, threeQuality)} />}
+        onClose={() => setModal(null)} onCapture3DPng={capturePng} onExportGlb={exportView => exportGlb(exportView, surfaceMode, threeQuality, extensionHost)} />}
     </Suspense>}
   </main>
 }

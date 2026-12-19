@@ -93,6 +93,12 @@
 }
 .sw-position-fields label { color: var(--sw-muted); font-size: 12px; }
 .sw-position-fields input { display: block; width: 100%; margin-top: 4px; }
+.sw-tool-shortcuts select { width: 5rem; }
+.sw-auto-layers { grid-template-columns: 1fr; gap: 0; }
+.sw-auto-layers > div { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--sw-line); }
+.sw-auto-layers label.sw-check { flex: 1; min-height: 34px; margin: 0; cursor: pointer; }
+.sw-auto-layers small { margin-left: auto; color: var(--sw-muted); font-variant-numeric: tabular-nums; }
+.sw-auto-layers .sw-icon-button[aria-pressed="true"] { background: var(--sw-gold-soft); color: var(--sw-gold); }
 .sw-left-panel .sw-drawing-options, .sw-left-panel .sw-options-content {
   display: flex;
   flex-direction: column;
@@ -189,6 +195,23 @@
   position: sticky; top: -2px; z-index: 2; background: #101c1a;
 }
 .sw-left-panel .sw-draft-actions { scroll-margin: 12px; }
+.sw-house-browser { display: grid; gap: 8px; margin-block: 4px 10px; }
+.sw-house-browser input[type="search"] { width: 100%; min-width: 0; }
+.sw-house-browser .sw-segmented { display: flex; }
+.sw-house-browser .sw-segmented button { flex: 1; }
+.sw-house-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 7px; }
+.sw-house-card { position: relative; min-width: 0; }
+.sw-house-card button:first-child {
+  display: flex; width: 100%; height: 100%; flex-direction: column; align-items: center; gap: 2px;
+  padding: 5px 4px 7px; color: var(--sw-text); background: #1c322f; border-radius: 8px;
+  border: 1px solid var(--sw-line); font: inherit; font-size: 12px; cursor: pointer;
+}
+.sw-house-card button:first-child:enabled:is(:hover, :focus-visible) { border-color: var(--sw-gold); background: #28433d; }
+.sw-house-card button:first-child:disabled { opacity: .64; cursor: default; }
+.sw-house-card button.sw-icon-button { position: absolute; right: 2px; top: 2px; width: 30px; height: 30px; background: #132622d9; }
+.sw-house-card button.sw-icon-button[aria-pressed="true"] { color: var(--sw-gold); }
+.sw-house-card span, .sw-house-card small { font-size: 11px; color: var(--sw-muted); font-variant-numeric: tabular-nums; }
+.sw-house-thumb { display: block; width: 100%; height: 82px; margin-top: 7px; }
 @media (max-width: 960px) {
   .sw-workspace[data-gm][data-view="3d"][data-left="false"] .sw-tool-hint {
     display: block; position: static; margin-bottom: 4px;

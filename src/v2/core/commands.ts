@@ -54,6 +54,7 @@ const layerCollections = {
   room: 'rooms', wall: 'walls', terrainArea: 'terrainAreas', path: 'paths', prop: 'props', light: 'lights', note: 'notes',
 } as const
 export type LayerEntityRef = { kind: keyof typeof layerCollections; id: Id }
+export type LayerCollection = typeof layerCollections[LayerEntityRef['kind']] | 'privacyMasks'
 
 export function isLayerLocked(doc: Pick<WorldDocumentV2, 'layers'>, layerId?: Id): boolean {
   return layerId !== undefined && !!doc.layers?.some(layer => layer.id === layerId && layer.locked)
@@ -273,6 +274,7 @@ function translateEntity<T extends MovableEntity>(doc: WorldDocumentV2, entity: 
 
 export class WorldStore {
   private districtPlanner?: DistrictPlanner
+  private readonly collectionLocks = new Set<{ keys: ReadonlySet<LayerCollection>; blocked?: (key: LayerCollection) => void }>()
   private readonly history: UndoStack<WorldDocumentV2>
   private readonly listeners = new Set<WorldListener>()
   private readonly reservedIds: Set<Id>
@@ -305,6 +307,18 @@ export class WorldStore {
     if (exteriors.size && (next.props.some(p => p.roomId && exteriors.has(p.roomId)) ||
       next.lights.some(p => p.roomId && exteriors.has(p.roomId)))) return false
     if (!skipDistrictPinning) next = trackDistrictEdits(this.getSnapshot(), next)
+    // Check the complete result, including indirect edits such as a shared wall
+    // changing when a room moves. Fast-path commands also enter through here.
+    const before = this.getSnapshot()
+    for (const { keys, blocked } of this.collectionLocks) {
+      for (const key of keys) {
+        if (sameJsonValue(before[key], next[key]) &&
+          ((key !== 'rooms' && key !== 'walls') || sameJsonValue(before.buildings, next.buildings)) &&
+          (key !== 'terrainAreas' || sameJsonValue(before.districts, next.districts))) continue
+        blocked?.(key)
+        return false
+      }
+    }
     if (!this.history.push(freezeSnapshot(next))) return false
     for (const id of worldIdsWithLayers(next)) this.reservedIds.add(id)
     return this.notify()
@@ -407,6 +421,13 @@ export class WorldStore {
 
   setName(name: string): boolean {
     return this.change(name, doc => ({ ...doc, name }))
+  }
+
+  /** Temporary editing constraint. It does not change the document, its layers, or undo history. */
+  bindCollectionLocks(keys: readonly LayerCollection[], blocked?: (key: LayerCollection) => void) {
+    const lock = { keys: new Set(keys), blocked }
+    if (keys.length) this.collectionLocks.add(lock)
+    return () => { this.collectionLocks.delete(lock) }
   }
 
   bindDistrictPlanner(planner: DistrictPlanner) {

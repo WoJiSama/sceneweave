@@ -28,6 +28,7 @@ interface Appearance {
 interface TextureRequest {
   url: string
   status: 'loading' | 'ready' | 'failed'
+  ready: Promise<void>
   texture?: THREE.Texture
 }
 
@@ -209,14 +210,18 @@ export function mount3d({ three, scene, state: initialState }: SurfaceMaterials3
   }
 
   function loadTexture(slot: SurfaceSlot, url: string) {
-    const request: TextureRequest = { url, status: 'loading' }
+    let finish!: () => void
+    const ready = new Promise<void>(resolve => { finish = resolve })
+    const request: TextureRequest = { url, status: 'loading', ready }
     textures.set(slot, request)
     try {
       const texture = (loader ??= new three.TextureLoader()).load(url, () => {
+        finish()
         if (textures.get(slot) !== request || request.status !== 'loading') return
         request.status = 'ready'
         if (request.texture) refreshMaterials()
       }, undefined, () => {
+        finish()
         if (textures.get(slot) !== request || request.status !== 'loading') return
         request.status = 'failed'
         request.texture?.dispose()
@@ -231,6 +236,7 @@ export function mount3d({ three, scene, state: initialState }: SurfaceMaterials3
       }
     } catch {
       request.status = 'failed'
+      finish()
     }
   }
 
@@ -257,6 +263,11 @@ export function mount3d({ three, scene, state: initialState }: SurfaceMaterials3
 
   applyState(initialState)
   return {
+    async whenReady() {
+      const requests = [...textures.values()]
+      await Promise.all(requests.map(request => request.ready))
+      if (requests.some(request => request.status !== 'ready')) throw new Error('地表材质贴图加载失败。')
+    },
     get preservesStaticMeshes() { return bindings.size === 0 && originalMutations.size === 0 },
     incrementalEdits: {
       unbatchedProps,
