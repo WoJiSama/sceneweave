@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync } from 'fflate'
+import { expectThreeReady } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const slider = (page: Page, name: string) => page.getByRole('slider', { name, exact: true })
@@ -9,6 +10,7 @@ const metrics = (page: Page) => page.evaluate(() => window.__sceneweave3dMetrics
 async function openVisuals(page: Page) {
   await page.goto('./')
   await page.locator('[data-open-3d="wilderness"]').click()
+  await expectThreeReady(page)
   await expect.poll(async () => (await metrics(page))?.grass?.tufts ?? 0).toBeGreaterThan(0)
   await button(page, '场景').click()
   await expect(page.getByRole('region', { name: '3D 视觉效果' })).toBeVisible()
@@ -89,6 +91,8 @@ test('a drag previews once, commits once, and independent adjustments survive we
 })
 
 test('the clock and independent local brushes work on indoor floors, including erasure and undo', async ({ page }) => {
+  // Each stroke updates lighting and volumetric effects on the linked 3D view.
+  test.slow()
   const errors: string[] = []
   page.on('pageerror', e => errors.push(e.message))
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()) })

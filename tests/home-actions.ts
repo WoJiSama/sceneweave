@@ -1,4 +1,10 @@
-import type { Page } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+
+// During WebGL warm-up the host already exists, but its canvas is hidden and
+// the plan remains interactive. Wait for presentation before sampling a scene.
+export async function expectThreeReady(page: Page) {
+  await expect(page.locator('.sw-viewport-3d[data-preparing="false"] .sw-three-host canvas')).toBeVisible({ timeout: 45_000 })
+}
 
 export async function openBlueprint(page: Page) {
   await page.getByRole('button', { name: '更多工具', exact: true }).click()

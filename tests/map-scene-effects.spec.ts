@@ -2,13 +2,14 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { createBlankMap } from './home-actions'
+import { createBlankMap, expectThreeReady } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const camera = (page: Page) => page.getByRole('combobox', { name: '取景', exact: true })
 const metrics = (page: Page) => page.evaluate(() => window.__sceneweave3dMetrics?.())
 
 async function expectRiverside(page: Page, mist = true) {
+  await expectThreeReady(page)
   await expect(camera(page)).toHaveValue('waterside')
   await expect(button(page, '带顶')).toHaveAttribute('aria-pressed', 'true')
   await expect.poll(async () => (await metrics(page))?.grass?.tufts ?? 0).toBeGreaterThan(0)
@@ -38,6 +39,8 @@ async function openWorkspaceGenerator(page: Page) {
 }
 
 test('the home 3D shortcut opens live water, grass and fog, with full-map and player views', async ({ page }) => {
+  // Capture animated frames and recompile the scene after changing audience.
+  test.slow()
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()) })

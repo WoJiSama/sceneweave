@@ -5,10 +5,11 @@ import development, { defaultWorkers, hardwareGpu } from '../playwright.config'
 const externalUrl = process.env.SCENEWEAVE_TEST_BASE_URL
 const baseURL = externalUrl ?? 'http://127.0.0.1:4173/sceneweave/'
 const crossBrowser = process.env.SCENEWEAVE_CROSS_BROWSER === '1'
-// Keep the CSS viewport and real WebGL passes while reducing pixel work on CI's software GPU.
+// Each shard has its own runner. Concurrent software WebGL contexts compete for
+// the same CPU during shader compilation and readback. Keep real render passes.
 const projects = development.projects?.map(project =>
   project.name === 'chromium' && process.env.CI && !hardwareGpu
-    ? { ...project, use: { ...project.use, deviceScaleFactor: 0.5 } }
+    ? { ...project, workers: process.env.SCENEWEAVE_E2E_WORKERS ? undefined : 1, use: { ...project.use, deviceScaleFactor: 0.5 } }
     : project)
 
 export default defineConfig({

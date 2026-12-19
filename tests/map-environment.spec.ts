@@ -1,4 +1,4 @@
-import { chooseMapTool } from './home-actions'
+import { chooseMapTool, expectThreeReady } from './home-actions'
 import { expect, test, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -205,6 +205,7 @@ test('reduced motion and ink stay still, and a shared water edit reaches the spl
   await button(page, '动态').click()
   await slider(page, '水流速度').fill('0')
   await button(page, '联动分屏').click()
+  await expectThreeReady(page)
   const waterTime = () => page.evaluate(() => window.__sceneweave3dMetrics?.()?.fluid?.elapsed)
   await expect.poll(waterTime).toBe(0)
   await button(page, '撤销').click()
@@ -236,6 +237,7 @@ for (const [project, detail] of [['wilderness', 'tree crowns'], ['fantasy', 'til
     await button(page, '备份工程').click()
     const file = await readFile(await (await backup).path())
     await button(page, '联动分屏').click()
+    await expectThreeReady(page)
     await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.()?.propCount ?? 0)).toBeGreaterThan(0)
     await button(page, '适应画布').click()
     for (let step = 0; step < 5; step++) await button(page, '放大').click()
