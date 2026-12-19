@@ -292,6 +292,32 @@ test('keeps 3D camera motion separate from drags and shares a single edit with 2
 test.describe('touch sculpting', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
 
+  async function touchSurface(canvas: Locator) {
+    const box = (await canvas.boundingBox())!
+    const page = canvas.page()
+    const touch = await page.context().newCDPSession(page)
+    const send = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', ...ratios: number[]) =>
+      touch.send('Input.dispatchTouchEvent', { type, touchPoints: ratios.map((ratio, id) =>
+        ({ id, x: box.x + box.width * ratio, y: box.y + box.height / 2 })) })
+    return { send, detach: () => touch.detach() }
+  }
+
+  test('the first tap after a quick 2D brush stroke can undo the stroke', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'Uses Chromium touch input')
+    const plan = await openSculpt(page)
+    await button(page, '山脊').tap()
+    await button(page, '收起工具设置').tap()
+    const { send, detach } = await touchSurface(plan)
+    await send('touchStart', .4)
+    await send('touchMove', .6)
+    await send('touchEnd')
+    await expect(button(page, '撤销')).toBeEnabled()
+    await button(page, '撤销').tap()
+    await expect(button(page, '撤销')).toBeDisabled()
+    await expect(button(page, '重做')).toBeEnabled()
+    await detach()
+  })
+
   test('cancels a single touch for camera pinch and can resume the brush on a phone', async ({ page, browserName }) => {
     test.skip(browserName !== 'chromium', 'Uses Chromium multi-touch input')
     const errors = renderErrors(page)
@@ -308,11 +334,7 @@ test.describe('touch sculpting', () => {
     await expect(page.getByText('单指拖刷 · 双指取消笔画并缩放')).toBeVisible()
     await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0)).toBeGreaterThan(0)
     const scene = page.locator('.sw-three-host canvas')
-    const box = (await scene.boundingBox())!
-    const touch = await page.context().newCDPSession(page)
-    const send = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', ...ratios: number[]) =>
-      touch.send('Input.dispatchTouchEvent', { type, touchPoints: ratios.map((ratio, id) =>
-        ({ id, x: box.x + box.width * ratio, y: box.y + box.height / 2 })) })
+    const { send, detach } = await touchSurface(scene)
     const changed = await watchCanvas(scene)
     await send('touchStart', .4)
     await send('touchMove', .55)
@@ -331,7 +353,7 @@ test.describe('touch sculpting', () => {
     await send('touchMove', .6)
     await send('touchEnd')
     await expect(button(page, '撤销')).toBeEnabled()
-    await button(page, '撤销').click()
+    await button(page, '撤销').tap()
     await expect(button(page, '撤销')).toBeDisabled()
     await button(page, '室外环境').tap()
     await button(page, '结束绘制').tap()
@@ -343,7 +365,7 @@ test.describe('touch sculpting', () => {
     await send('touchEnd')
     await expect.poll(orbit).toBeGreaterThan(500)
     await expect(button(page, '撤销')).toBeDisabled()
-    await touch.detach()
+    await detach()
     expect(errors).toEqual([])
   })
 })

@@ -668,6 +668,17 @@ interface WorkspaceProps {
   onExitAfterConflict?: () => void
 }
 
+function bindCanvasTouches(viewport: HTMLDivElement | null) {
+  if (!viewport) return
+  // After a fast drag Chromium can consume the next toolbar tap to stop a fling,
+  // even with touch-action: none. Pointer events still handle painting and pinch.
+  function preventFling(event: TouchEvent) {
+    if (event.cancelable && event.target instanceof HTMLCanvasElement) event.preventDefault()
+  }
+  viewport.addEventListener('touchmove', preventFling, { passive: false })
+  return () => viewport.removeEventListener('touchmove', preventFling)
+}
+
 export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveConflict, onSaveCopy, onExitAfterConflict,
   atlas, plugins = defaultExtensions, innPractice = false, startIn3D = false }: WorkspaceProps) {
   const { host: extensionHost, enabledPlugins, registryRevision } = useStudioExtensions(plugins)
@@ -3980,7 +3991,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         </div>
       </aside>}
     </>}
-    <div className="sw-viewport" aria-label="场景画布">
+    <div ref={bindCanvasTouches} className="sw-viewport" aria-label="场景画布">
       {(show2D || fading === '2d') && <section className="sw-viewport-pane sw-viewport-2d" aria-label={isGM ? '2D 战术编辑' : '2D 玩家视图'}
         data-leaving={fading === '2d' || undefined} inert={!show2D} aria-hidden={!show2D}>
         <canvas onDoubleClick={() => { if (tool === 'select') focusSelection() }}
