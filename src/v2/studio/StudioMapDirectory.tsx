@@ -1,4 +1,4 @@
-import { ChevronRight, Folder, FolderOpen, Map, Plus, Upload } from 'lucide-react'
+import { ChevronRight, Folder, FolderOpen, Map, Plus, Search, Upload } from 'lucide-react'
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { getIncomingMapLinks, type MapContainerV2, type MapDirectoryV2, type MapLinkV2, type MapSummaryV2 } from '@sceneweave/storage/home-index'
@@ -70,16 +70,25 @@ export function StudioMapDirectory({
   directory, containerId, busy, onChangeContainer, onCreateMap, onImportMap, onEdit,
   onOpenMap, onDuplicateMap, onDeleteMap, onExportScope, intent,
 }: StudioMapDirectoryProps) {
+  const [search, setSearch] = useState('')
+  const query = search.trim().toLocaleLowerCase()
   const [form, setForm] = useState<DirectoryForm | null>(null)
   const [pendingDelete, setPendingDelete] = useState<{ kind: 'container' | 'map'; id: string } | null>(null)
   const nodes = new globalThis.Map(directory.containers.map(node => [node.id, node]))
   const current = containerId === null ? undefined : nodes.get(containerId)
   const currentId = current?.id ?? null
   const path = current ? containerPath(current.id, nodes) : []
-  const childNodes = directory.containers.filter(node => node.parentId === currentId)
+  const childNodes = directory.containers.filter(node => query
+    ? node.name.toLocaleLowerCase().includes(query)
+    : node.parentId === currentId)
     .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
   const maps = directory.maps.filter(map => map.packId !== 'miniatures')
-  const childMaps = maps.filter(map => map.containerId === currentId)
+  const childMaps = maps.filter(map => query
+    ? (map.name || '未命名工程').toLocaleLowerCase().includes(query)
+    : map.containerId === currentId)
+  function pathLabel(parentId: string | null) {
+    return parentId ? containerPath(parentId, nodes).map(node => node.name).join(' / ') : '根目录'
+  }
   const occupied = new Set([
     ...directory.containers.map(node => node.parentId),
     ...maps.map(map => map.containerId),
@@ -94,6 +103,7 @@ export function StudioMapDirectory({
   }
 
   function changeContainer(id: string | null) {
+    setSearch('')
     setForm(null)
     setPendingDelete(null)
     onChangeContainer(id)
@@ -111,9 +121,18 @@ export function StudioMapDirectory({
 
   return <section className="sw-home-section sw-project-library" aria-labelledby="sw-projects-heading">
     <header className="sw-section-heading">
-      <h2 id="sw-projects-heading">本地工程库</h2>
+      <h2 id="sw-projects-heading" tabIndex={-1}>本地工程库</h2>
       <div className="sw-actions">
-        {current && <>
+        {(maps.length > 0 || nodes.size > 0 || search) && <label className="sw-directory-search">
+          <Search size={15} aria-hidden="true" />
+          <input type="search" value={search} aria-label="搜索所有工程和地图" placeholder="搜索所有工程和地图"
+            disabled={busy} onChange={event => {
+              setSearch(event.target.value)
+              setPendingDelete(null)
+              setForm(null)
+            }} />
+        </label>}
+        {!query && current && <>
           <button type="button" className="sw-button" disabled={busy} onClick={() => onCreateMap(current.id)} {...intent}>
             <Map size={15} aria-hidden="true" /> 在此新建地图
           </button>
@@ -121,15 +140,19 @@ export function StudioMapDirectory({
             <Upload size={15} aria-hidden="true" /> 导入到此
           </button>
         </>}
-        <button type="button" className="sw-button" disabled={busy} onClick={() => setForm({
+        {!query && <button type="button" className="sw-button" disabled={busy} onClick={() => setForm({
           name: '', title: current ? '新建分组' : '新建工程',
           submit: name => onEdit({ kind: 'create-container', containerKind: current ? 'group' : 'project', name, parentId: currentId }),
         })}>
           <Plus size={15} aria-hidden="true" /> {current ? '新建分组' : '新建工程'}
-        </button>
+        </button>}
       </div>
     </header>
-    {current && <nav className="sw-map-path" aria-label="工程目录">
+    {query && <div className="sw-map-path">
+      <span role="status">找到 {childNodes.length} 个目录、{childMaps.length} 张地图</span>
+      <button type="button" onClick={() => setSearch('')}>清除搜索</button>
+    </div>}
+    {!query && current && <nav className="sw-map-path" aria-label="工程目录">
       <button type="button" disabled={busy} onClick={() => changeContainer(null)}>目录</button>
       {path.map(node => <span key={node.id}>
         <ChevronRight size={13} aria-hidden="true" />
@@ -153,7 +176,7 @@ export function StudioMapDirectory({
       </div>
     </form>}
     {childNodes.length === 0 && childMaps.length === 0 && <p className="sw-empty-state">
-      {current ? '此目录还没有地图。' : '暂无本地工程。新建地图、导入文件，或编辑示范将其存为副本。'}
+      {query ? '没有匹配项。试试更短的名称。' : current ? '此目录还没有地图。' : '暂无本地工程。新建地图、导入文件，或编辑示范将其存为副本。'}
     </p>}
     {childNodes.length > 0 && <ul className="sw-project-list sw-map-container-list">
       {childNodes.map(node => {
@@ -163,7 +186,7 @@ export function StudioMapDirectory({
         return <li className="sw-directory-row" key={node.id}>
           <button type="button" className="sw-directory-open" disabled={busy} onClick={() => changeContainer(node.id)}>
             {node.kind === 'project' ? <FolderOpen size={19} aria-hidden="true" /> : <Folder size={19} aria-hidden="true" />}
-            <span>{node.name}</span>
+            <span>{node.name}{query && <small>{pathLabel(node.parentId)}</small>}</span>
             <ChevronRight size={15} aria-hidden="true" />
           </button>
           <div className="sw-actions">
@@ -198,7 +221,7 @@ export function StudioMapDirectory({
         const confirming = pendingDelete?.kind === 'map' && pendingDelete.id === map.id
         const incoming = confirming ? getIncomingMapLinks(directory.links, map.id, mapsById) : []
         return <li key={map.id} className={confirming ? 'sw-project-row sw-directory-confirming' : 'sw-project-row'}>
-          {mapInfo(map)}
+          <div className="sw-directory-entry">{mapInfo(map)}{query && <small>{pathLabel(map.containerId)}</small>}</div>
           <div className="sw-project-actions">
             <button type="button" className="sw-button" disabled={busy} onClick={() => onOpenMap(map.id)} {...intent}>继续编辑</button>
             <button type="button" className="sw-button" disabled={busy} onClick={() => onDuplicateMap(map.id)}>复制</button>
@@ -207,7 +230,7 @@ export function StudioMapDirectory({
               submit: name => onEdit({ kind: 'rename-map', id: map.id, name }),
             })}>重命名</button>
             {(directory.containers.length > 0 || current) && <button type="button" className="sw-button" disabled={busy} onClick={() => setForm({
-              title: `移动 ${map.name}`, destination: currentId ?? '',
+              title: `移动 ${map.name}`, destination: map.containerId ?? '',
               options: [{ id: '', label: '独立地图' }, ...moveOptions()],
               submit: containerId => onEdit({ kind: 'move-map', id: map.id, containerId: containerId || null }),
             })}>移动</button>}

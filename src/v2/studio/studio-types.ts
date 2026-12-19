@@ -5,7 +5,7 @@ import type { UnderlayImage } from './underlay-import.js'
 
 export type StudioViewMode = '2d' | 'split' | '3d'
 export type StudioPanelTab = 'inspect' | 'layers' | 'scene' | 'extensions'
-export type StarterShowcaseKey = 'fantasy' | 'wilderness' | 'ruins' | 'cyberpunk-hub'
+export type { StarterShowcaseKey } from './studio-showcases.js'
 export type BlankStarterKey = 'outdoor' | 'indoor' | 'cyberpunk'
 export type StudioNewMapEntry = { kind: 'practice' } | { kind: 'image'; reference: { image: UnderlayImage; fileName: string } }
 

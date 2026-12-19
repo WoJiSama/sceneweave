@@ -51,7 +51,7 @@
 | 回声岛线上房间实机导入 | 核对目标房间实际使用的 WorldKit 与 Director 发布版本。将导出的 `.worldkit-pack.zip`（`echois-*-static.glb` 上传素材库 + `echois-pack.html` 发布为依赖包 + `starter-room.html` 装配）与 `director-script.json` 在真实回声岛线上房间中实机运行验证多人同步、3D 战争迷雾与导演过场。 |
 | 外部 VTT 实机导入 | 在真实 Foundry VTT（Universal Battlemap Importer）中实机导入 `.dd2vtt`，核对 ARGB 灯色、墙门比例、公开物件 `objects_line_of_sight` 与玩家视角。 |
 | 真实云端/本地大模型联调 | 用真实 OpenAI / Gemini / DeepSeek / Ollama 端点实测长指令与参考图出图质量。 |
-| 视觉美术签收 | 开发期间由 Codex 自查 3D 地图视觉效果，无需逐次等待用户验收。整体接近完成时，由用户统一验收 3D 地图的静态画面与动态表现，以及 4 套首页示范场景、16 件内置 MIT `.glb` 主角模型、5 套主题包、高度场地形与无限远景山丘、流体与岸线、5 套扩展在 2D/3D 下的最终观感。 |
+| 视觉美术签收 | 开发期间由 Codex 自查 3D 地图视觉效果，无需逐次等待用户验收。整体接近完成时，由用户统一验收 3D 地图的静态画面与动态表现，以及 12 套首页示范场景、16 件内置 MIT `.glb` 主角模型、5 套主题包、高度场地形与无限远景山丘、流体与岸线、5 套扩展在 2D/3D 下的最终观感。 |
 | 真实移动端设备手势核验 | 在实体手机和平板的 iOS Safari 或 Android Chrome 中检查双指缩放、底部抽屉和 3D 视口操作。 |
 
 <a id="perf-next"></a>

@@ -73,3 +73,35 @@
 .sw-directory-deletion { flex-basis: 100%; font-size: .82rem; color: var(--sw-danger); }
 .sw-directory-deletion p { margin: 0; }
 .sw-directory-deletion ul { padding-inline-start: 22px; margin-block: 4px 0; }
+
+.sw-directory-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  max-width: 100%;
+  padding-inline: 9px;
+  color: var(--sw-muted);
+  background: #0c1615;
+  border: 1px solid var(--sw-line);
+  border-radius: 7px;
+}
+.sw-directory-search input {
+  background: transparent;
+  border: none;
+  padding: 0;
+  min-width: 0;
+  width: 175px;
+  color: var(--sw-text);
+  font-size: .84rem;
+}
+.sw-directory-search input::placeholder { color: var(--sw-muted); }
+.sw-directory-entry { min-width: 0; }
+.sw-directory-entry small, .sw-directory-open small {
+  display: block;
+  margin-top: 4px;
+  font-size: .76rem;
+  font-weight: 400;
+  color: var(--sw-muted);
+  overflow-wrap: anywhere;
+}

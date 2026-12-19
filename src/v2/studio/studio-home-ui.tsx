@@ -1,4 +1,4 @@
-import { ArrowUpRight, Box, LoaderCircle } from 'lucide-react'
+import { ArrowUpRight, Box, Download, LoaderCircle } from 'lucide-react'
 import { useId } from 'react'
 import type { HomeIntentHandlers } from './studio-loading.js'
 
@@ -24,12 +24,13 @@ interface StarterCard<Key extends string> {
   tags: readonly string[]
 }
 
-export function StudioStarterCards<Key extends string>({ cards, kind, disabled, intent, onOpen, onOpen3D }: {
+export function StudioStarterCards<Key extends string>({ cards, kind, disabled, intent, onOpen, onOpen3D, onDownload }: {
   cards: readonly StarterCard<Key>[]
   kind: 'maps' | 'tokens'
   disabled: boolean
   intent?: HomeIntentHandlers
   onOpen: (key: Key) => void
+  onDownload?: (key: Key) => void
   onOpen3D?: (key: Key) => void
 }) {
   const groupId = useId()
@@ -55,6 +56,10 @@ export function StudioStarterCards<Key extends string>({ cards, kind, disabled, 
       if (!onOpen3D) return primary
       return <div className="sw-showcase-item" role="group" aria-labelledby={titleId} key={card.key}>
         {primary}
+        {onDownload && <button type="button" className="sw-icon-button sw-showcase-download" disabled={disabled}
+          onClick={() => onDownload(card.key)} aria-label="下载工程" title="下载可编辑的工程包" aria-describedby={titleId}>
+          <Download size={15} aria-hidden="true" />
+        </button>}
         <button type="button" className="sw-button sw-showcase-3d" data-open-3d={card.key}
           title="在 3D 沙盘预览，编辑后存为副本" aria-describedby={titleId} disabled={disabled} onClick={() => onOpen3D(card.key)} {...intent}>
           <Box size={15} aria-hidden="true" />3D 打开

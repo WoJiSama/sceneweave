@@ -111,7 +111,7 @@ function TokenLibraryRow({ row, busy, intent, onOpen, onRename, onDelete, onDupl
 export function StudioTokenHome(props: StudioTokenHomeProps) {
   const fileInput = useRef<HTMLInputElement>(null)
   return <>
-    <header className="sw-home-hero">
+    <header className="sw-home-hero sw-token-hero">
       <div>
         <h1>Token 棋子</h1>
         <p>制作可摆姿的 3D 棋子，收藏后放到你的地图上。</p>
@@ -135,7 +135,7 @@ export function StudioTokenHome(props: StudioTokenHomeProps) {
     </section>
     <section className="sw-home-section" aria-labelledby="sw-token-library">
       <header className="sw-section-heading">
-        <h2 id="sw-token-library">个人棋子库</h2>
+        <h2 id="sw-token-library" tabIndex={-1}>个人棋子库</h2>
         <p>可落子成品</p>
       </header>
       {props.miniatures === null ? <p className="sw-muted" role="status">正在读取个人棋子库…</p>

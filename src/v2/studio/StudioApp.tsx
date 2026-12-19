@@ -9,6 +9,7 @@ import type { HomeActionError } from './studio-home-ui.js'
 import { cacheStudioImport, lazyStudioView } from './studio-loading.js'
 import type { DirectoryEdit } from './StudioMapDirectory.js'
 import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioAtlasProps, StudioBlueprintModalProps, StudioNewMapEntry } from './studio-types.js'
+import { showcases, showcaseUrl } from './studio-showcases.js'
 import type { UnderlayMapDraft } from './underlay-import.js'
 import type { UvttMap } from './uvtt-import.js'
 import './studio-home.css'
@@ -65,9 +66,6 @@ const saveDelayMs = 600
 const cachedMapLimit = 2
 const lastMapKey = 'sceneweave.last-opened-map.v2'
 const blankNames: Record<BlankStarterKey, string> = { outdoor: '空白野外', indoor: '空白室内', cyberpunk: '工业场景' }
-const showcaseNames: Record<StarterShowcaseKey, string> = {
-  fantasy: '余烬酒馆与旅舍', wilderness: '溪岸巡林补给站', ruins: '旧墓库', 'cyberpunk-hub': '冷媒转运枢纽',
-}
 
 interface WorkspaceSession {
   store: WorldStore
@@ -102,7 +100,7 @@ function shortcutScene(location: Pick<Location, 'search' | 'hash'>): StarterShow
   const key = new URLSearchParams(location.search).get('scene')
     ?? new URLSearchParams(hash.slice(hash.indexOf('?') + 1)).get('scene')
     ?? hash
-  return Object.hasOwn(showcaseNames, key) ? key as StarterShowcaseKey : null
+  return showcases.find(scene => scene.key === key)?.key ?? null
 }
 
 const isTokenHash = (hash: string) => hash === '#tokens' || hash === '#tab=tokens'
@@ -151,15 +149,16 @@ function copyProject(doc: WorldDocumentV2): WorldDocumentV2 {
 }
 
 export async function loadShowcase(key: StarterShowcaseKey): Promise<WorldDocumentV2> {
+  const name = showcases.find(scene => scene.key === key)!.title
   if (key === 'cyberpunk-hub') {
     const { createCyberpunkHubStarter } = await loadCore()
-    return { ...createCyberpunkHubStarter(), name: showcaseNames[key] }
+    return { ...createCyberpunkHubStarter(), name }
   }
-  const response = await fetch(`${import.meta.env.BASE_URL}assets/home-scenes/projects/${key}.sceneweave2.zip`)
+  const response = await fetch(showcaseUrl(key))
   if (!response.ok) throw new Error(`样板下载失败（${response.status}）`)
   const [bytes, { importProjectArchiveV2 }] = await Promise.all([response.arrayBuffer(), loadStorage()])
   const doc = importProjectArchiveV2(new Uint8Array(bytes))
-  return { ...doc, name: showcaseNames[key] }
+  return { ...doc, name }
 }
 
 async function readArchiveBytes(file: File): Promise<Uint8Array> {
@@ -863,6 +862,13 @@ export function StudioApp() {
       onReadLegacyDirectory={legacyDirectory ? () => runHomeTask('正在读取旧版工程…', refreshDirectory) : undefined}
       onOpenNewMap={openNewMap} onOpenInnPractice={openInnPractice} recentMap={recentMap}
       onOpenShowcase={openShowcase}
+      onDownloadShowcase={key => runHomeTask('正在下载示范场景…', async () => {
+        const [doc, { exportProjectArchiveV2 }, { downloadBlob }] = await Promise.all([
+          loadShowcase(key), loadStorage(), import('./StudioModals.js'),
+        ])
+        const bytes = exportProjectArchiveV2(doc)
+        downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }), `${doc.name}.sceneweave2.zip`)
+      })}
       onImportMapFile={importFile}
       onOpenGenerator={() => openHomeModal({ kind: 'generator' }, '正在打开生成器…', loadGeneratorModal)}
       onOpenBlueprintImport={() => openHomeModal({ kind: 'blueprint' }, '正在打开蓝图…', loadHomeBlueprintModal)} />
