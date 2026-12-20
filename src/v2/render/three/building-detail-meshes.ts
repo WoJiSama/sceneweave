@@ -1,0 +1,552 @@
+import {
+  BoxGeometry, Color, CylinderGeometry, ExtrudeGeometry, IcosahedronGeometry, Mesh, MeshStandardMaterial,
+  Quaternion, Shape, Vector3, type BufferGeometry, type Group,
+} from 'three'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import type { ResourceTracker } from './resource-tracker.js'
+
+type Point = [number, number, number]
+type ProfilePoint = [number, number]
+
+export interface BuildingDetailMaterials {
+  wall?: MeshStandardMaterial
+  trim?: MeshStandardMaterial
+  timber?: MeshStandardMaterial
+  stone?: MeshStandardMaterial
+  iron?: MeshStandardMaterial
+  glass?: MeshStandardMaterial
+  roof?: MeshStandardMaterial
+  foliage?: MeshStandardMaterial
+  fabric?: MeshStandardMaterial
+}
+
+type DetailFinishes = Required<BuildingDetailMaterials> & {
+  tint(material: MeshStandardMaterial, color?: string): MeshStandardMaterial
+  shade(material: MeshStandardMaterial, factor: number): MeshStandardMaterial
+}
+
+const cachedMaterials = new WeakMap<ResourceTracker, Map<string, MeshStandardMaterial>>()
+
+export function buildDetailFinishes(tracker: ResourceTracker, supplied: BuildingDetailMaterials = {}, faceTint?: string): DetailFinishes {
+  let cache = cachedMaterials.get(tracker)
+  if (!cache) cachedMaterials.set(tracker, cache = new Map())
+  const create = (color: string, roughness: number, metalness = 0) => {
+    const key = [color, roughness, metalness].join('/')
+    let material = cache.get(key)
+    if (!material) {
+      material = tracker.trackMaterial(new MeshStandardMaterial({ color, roughness, metalness }))
+      cache.set(key, material)
+    }
+    return material
+  }
+  const variant = (material: MeshStandardMaterial, key: string, update: (variant: MeshStandardMaterial) => void) => {
+    const id = material.id + '/' + key
+    let result = cache.get(id)
+    if (!result) {
+      result = material.clone()
+      update(result)
+      tracker.trackMaterial(result)
+      cache.set(id, result)
+    }
+    return result
+  }
+  const tint = (material: MeshStandardMaterial, color?: string) =>
+    color ? variant(material, color, next => { next.color.set(color) }) : material
+  const shade = (material: MeshStandardMaterial, factor: number) =>
+    variant(material, String(factor), next => { next.color.multiplyScalar(factor) })
+  const baseGlass = supplied.glass ?? create('#56696b', .25, .18)
+  const glass = baseGlass.transparent ? variant(baseGlass, 'opaque-recess', next => {
+    next.color.lerp(new Color('#30393d'), .65)
+    next.transparent = false
+    next.depthWrite = true
+    next.opacity = 1
+  }) : baseGlass
+  return {
+    wall: supplied.wall ?? create('#b5aa95', .94),
+    trim: tint(supplied.trim ?? create('#6a5645', .84), faceTint),
+    timber: tint(supplied.timber ?? supplied.trim ?? create('#654b37', .89), faceTint),
+    stone: supplied.stone ?? create('#8e8981', .93),
+    iron: supplied.iron ?? create('#343a3a', .52, .62),
+    glass,
+    roof: supplied.roof ?? create('#6c5349', .91),
+    foliage: supplied.foliage ?? create('#557449', .92),
+    fabric: tint(supplied.fabric ?? create('#a85340', .93), faceTint),
+    tint,
+    shade,
+  }
+}
+
+interface Batch {
+  name: string
+  material: MeshStandardMaterial
+  detail: boolean
+  geometries: BufferGeometry[]
+}
+
+/** One mesh per part and material. Small repeat geometry stays available to wall-detail LOD. */
+export class BuildingPieces {
+  private readonly batches = new Map<string, Batch>()
+
+  constructor(private readonly tracker: ResourceTracker) {}
+
+  add(name: string, material: MeshStandardMaterial, geometry: BufferGeometry, detail = false) {
+    const key = name + '/' + material.id + '/' + detail
+    let batch = this.batches.get(key)
+    if (!batch) this.batches.set(key, batch = { name, material, detail, geometries: [] })
+    if (!geometry.index) geometry.setIndex(Array.from({ length: geometry.getAttribute('position').count }, (_, i) => i))
+    geometry.clearGroups()
+    batch.geometries.push(geometry)
+  }
+
+  box(name: string, material: MeshStandardMaterial, size: Point, position: Point, detail = false, tilt = 0) {
+    if (size.some(d => d <= 0)) return
+    this.add(name, material, new BoxGeometry(...size).rotateX(tilt).translate(...position), detail)
+  }
+
+  beam(name: string, material: MeshStandardMaterial, from: Point, to: Point, breadth: number, depth = breadth, detail = false) {
+    const a = new Vector3(...from), b = new Vector3(...to)
+    const delta = b.clone().sub(a)
+    const length = delta.length()
+    if (length <= .001) return
+    const rotation = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), delta.divideScalar(length))
+    const center = a.lerp(b, .5)
+    const geometry = new BoxGeometry(breadth, length, depth).applyQuaternion(rotation).translate(center.x, center.y, center.z)
+    this.add(name, material, geometry, detail)
+  }
+
+  prism(name: string, material: MeshStandardMaterial, ring: ProfilePoint[], z: number, depth: number) {
+    const shape = new Shape()
+    shape.moveTo(...ring[0])
+    for (const point of ring.slice(1)) shape.lineTo(...point)
+    shape.closePath()
+    const geometry = new ExtrudeGeometry(shape, { bevelEnabled: false, depth, steps: 1 }).translate(0, 0, z)
+    this.add(name, material, geometry)
+  }
+
+  mount(group: Group, mirrorX = false): boolean {
+    for (const { geometries, name, material, detail } of this.batches.values()) {
+      const geometry = geometries.length === 1 ? geometries[0] : mergeGeometries(geometries)
+      if (geometries.length > 1) geometries.forEach(source => source.dispose())
+      if (!geometry) continue
+      if (mirrorX) {
+        geometry.scale(-1, 1, 1)
+        const index = geometry.index!
+        for (let i = 0; i < index.count; i += 3) {
+          const b = index.getX(i + 1)
+          index.setX(i + 1, index.getX(i + 2))
+          index.setX(i + 2, b)
+        }
+      }
+      const mesh = new Mesh(this.tracker.trackGeometry(geometry), material)
+      mesh.name = name
+      mesh.castShadow = !detail
+      mesh.receiveShadow = true
+      mesh.userData.wallDetailLod = detail
+      group.add(mesh)
+    }
+    this.batches.clear()
+    return group.children.length > 0
+  }
+}
+
+export function addWindow(pieces: BuildingPieces, f: DetailFinishes, x: number, y: number, z: number,
+  width: number, height: number, display = false) {
+  const rail = display ? .058 : .049
+  const glassZ = z + .026
+  const frameZ = z + .048
+  const dark = f.shade(f.trim, .48)
+  pieces.box('facade-window-recess', dark, [width + .05, height + .05, .04], [x, y + height / 2, z + .013])
+  pieces.box('facade-window-glass', f.glass, [width - .035, height - .035, .024], [x, y + height / 2, glassZ])
+  for (const side of [-1, 1]) {
+    pieces.box('facade-window-frame', f.trim, [rail, height + rail, .075], [x + side * width / 2, y + height / 2, frameZ])
+  }
+  for (const dy of [0, height]) {
+    pieces.box('facade-window-frame', f.trim, [width + rail, rail, .075], [x, y + dy, frameZ])
+  }
+  for (const dx of display ? [-width / 6, width / 6] : [0]) {
+    pieces.box('facade-window-mullion', f.trim, [rail * .68, height, .058], [x + dx, y + height / 2, frameZ])
+  }
+  pieces.box('facade-window-mullion', f.trim, [width, rail * .68, .058], [x, y + height * .58, frameZ])
+  pieces.box('facade-window-sill', f.stone, [width + .16, .065, .175], [x, y - .036, z + .079])
+  if (display) pieces.box('facade-shop-shelf', f.timber, [width + .12, .046, .26], [x, y + .075, z + .123])
+}
+
+export function addShutters(pieces: BuildingPieces, f: DetailFinishes, x: number, y: number, z: number,
+  width: number, height: number, space: number) {
+  const leaf = Math.min(width * .36, (space - width) / 2 - .055, .30)
+  if (leaf < .09) return
+  const stiles = .035
+  const count = Math.max(4, Math.floor((height - .21) / .075))
+  for (const side of [-1, 1]) {
+    const sx = x + side * (width / 2 + leaf / 2 + .054)
+    const sy = y + height / 2
+    const sz = z + .069
+    pieces.box('facade-shutter-backing', f.shade(f.timber, .56), [leaf, height + .023, .039], [sx, sy, sz - .021])
+    for (const dx of [-1, 1]) {
+      pieces.box('facade-shutter-stile', f.timber, [stiles, height + .062, .068], [sx + dx * (leaf - stiles) / 2, sy, sz])
+    }
+    for (const dy of [-1, 0, 1]) {
+      pieces.box('facade-shutter-rail', f.timber, [leaf, .054, .07], [sx, sy + dy * height / 2, sz])
+    }
+    for (let j = 0; j < count; j++) {
+      const slatY = y + .077 + (height - .154) * (j + .5) / count
+      if (Math.abs(slatY - sy) < .046) continue
+      pieces.box('facade-shutter-louver', f.shade(f.timber, j % 2 ? .84 : .93), [leaf - stiles, .047, .044],
+        [sx, slatY, sz + .016], true, -.52)
+    }
+    for (const dy of [-.34, .34]) {
+      pieces.box('facade-shutter-strap', f.iron, [leaf * .45, .025, .025], [sx - side * leaf * .25, sy + height * dy, sz + .043], true)
+    }
+  }
+}
+
+export function addBayWindow(p: BuildingPieces, f: DetailFinishes, x: number, y: number, z: number, w: number, h: number) {
+  const depth = Math.min(.28, w * .39)
+  const front = w * .72
+  addWindow(p, f, x, y, z + depth, front, h)
+  const wing = (w - front) / 2
+  const run = Math.hypot(wing, depth)
+  for (const side of [-1, 1]) {
+    const cx = x + side * (front / 2 + wing / 2), cz = z + depth / 2
+    const angle = side * Math.atan2(depth, wing)
+    p.add('facade-bay-window-glass', f.glass,
+      new BoxGeometry(run, h, .045).rotateY(angle).translate(cx, y + h / 2, cz))
+    for (const dy of [0, h]) {
+      p.add('facade-bay-window-frame', f.trim, new BoxGeometry(run, .06, .055).rotateY(angle).translate(cx, y + dy, cz))
+    }
+    p.box('facade-bay-window-frame', f.trim, [.055, h, .061], [x + side * w / 2, y + h / 2, z + .019])
+    p.beam('facade-bay-window-console', f.stone, [x + side * front * .41, y - .23, z + .011],
+      [x + side * front * .41, y - .045, z + depth], .075)
+  }
+  p.box('facade-bay-window-hood', f.roof, [w + .13, .087, depth + .15], [x, y + h + .047, z + depth / 2], false, .13)
+}
+
+function archRing(x: number, y: number, r: number, spring: number) {
+  const points: ProfilePoint[] = [[x - r, y], [x + r, y]]
+  for (let i = 0; i <= 12; i++) {
+    const angle = i * Math.PI / 12
+    points.push([x + Math.cos(angle) * r, spring + Math.sin(angle) * r])
+  }
+  return points
+}
+
+export function addArchedWindow(p: BuildingPieces, f: DetailFinishes, x: number, y: number, z: number,
+  width: number, height: number, surroundsOnly = false) {
+  const radius = Math.min(width * .5, height * .44)
+  const spring = y + height - radius
+  const ring = .106
+  if (!surroundsOnly) {
+    p.prism('facade-stone-arch-recess', f.shade(f.stone, .53), archRing(x, y, radius + .018, spring), z + .009, .034)
+    p.prism('facade-stone-arch-glass', f.glass, archRing(x, y + .022, radius - .016, spring), z + .044, .013)
+    p.box('facade-stone-arch-mullion', f.iron, [.037, height - .047, .038], [x, y + height / 2 - .014, z + .062])
+    p.box('facade-stone-arch-mullion', f.iron, [radius * 2, .039, .037], [x, spring - .07, z + .062])
+  }
+  const courses = Math.max(2, Math.ceil((spring - y) / .20))
+  const courseHeight = (spring - y) / courses
+  for (const side of [-1, 1]) for (let i = 0; i < courses; i++) {
+    const width = ring * (1 + (i % 2) * .21)
+    p.box('facade-stone-arch-jamb', f.shade(f.stone, i % 2 ? .89 : 1),
+      [width, courseHeight - .008, .155], [x + side * (radius + width / 2), y + (i + .5) * courseHeight, z + .055])
+  }
+  for (let i = 0; i < 9; i++) {
+    const from = i * Math.PI / 9 + .014, to = (i + 1) * Math.PI / 9 - .014
+    const outer = radius + ring + (i === 4 ? .052 : 0)
+    const point = (r: number, a: number): ProfilePoint => [x + Math.cos(a) * r, spring + Math.sin(a) * r]
+    p.prism('facade-stone-arch-voussoir', f.shade(f.stone, i === 4 ? 1.16 : i % 2 ? .85 : 1),
+      [point(radius, from), point(outer, from), point(outer, to), point(radius, to)], z - .014, i === 4 ? .19 : .162)
+  }
+  p.box('facade-stone-arch-sill', f.stone, [radius * 2 + .34, .09, .21], [x, y - .053, z + .08])
+}
+
+export function addTimberBay(p: BuildingPieces, f: DetailFinishes, from: number, to: number, y: number,
+  height: number, z: number, openings: readonly (readonly [number, number])[]) {
+  if (to - from < .35) return
+  const clearances = openings.toSorted((a, b) => a[0] - b[0])
+  const free: [number, number][] = []
+  let left = from + .06
+  for (const gap of clearances) {
+    if (gap[1] <= left || gap[0] >= to - .06) continue
+    if (gap[0] > left) free.push([left, gap[0]])
+    left = gap[1]
+  }
+  if (left < to - .06) free.push([left, to - .06])
+  p.box('facade-timber-top-plate', f.timber, [to - from - .055, .10, .16],
+    [(from + to) / 2, y + height - .10, z + .046])
+  for (const [a, b] of free) {
+    if (b - a < .12) continue
+    const count = Math.max(1, Math.ceil((b - a) / 1.5))
+    const width = (b - a) / count
+    for (let i = 0; i < count; i++) {
+      const low = y + .18, top = y + height - .16
+      const x = a + i * width
+      const right = Math.max(x + .045, x + width - .045)
+      p.box('facade-timber-post', f.timber, [.095, top - low, .121], [x + .045, (top + low) / 2, z + .035])
+      if (i === count - 1 && width > .34) {
+        p.box('facade-timber-post', f.timber, [.095, top - low, .121], [right, (top + low) / 2, z + .035])
+      }
+      if (width < .49) continue
+      p.beam('facade-timber-brace', f.timber, [x + .087, low, z + .055], [right - .025, top, z + .055], .081, .118)
+      p.box('facade-timber-noggin', f.shade(f.timber, .91), [width - .035, .08, .10], [x + width / 2, low, z + .049])
+      for (const [u, v] of [[x + .045, low + .10], [right, top - .09]]) {
+        p.box('facade-timber-peg', f.shade(f.timber, .53), [.026, .025, .015], [u, v, z + .105], true)
+      }
+    }
+  }
+}
+
+export function addAwning(p: BuildingPieces, f: DetailFinishes, w: number, fabric: MeshStandardMaterial, style?: string) {
+  const depth = Math.min(1.05, w * .43 + .32)
+  const fall = .26
+  const angle = Math.atan2(fall, depth)
+  const cover = Math.hypot(depth, fall)
+  const stripes = style === 'plain' ? 1 : Math.max(3, 2 * Math.round(w / .44) + 1)
+  const band = w / stripes
+  const pale = f.tint(fabric, '#dcc7a4')
+  p.box('facade-awning-wall-rail', f.timber, [w + .085, .075, .089], [0, 0, .049])
+  for (let i = 0; i < stripes; i++) {
+    const x = -w / 2 + band * (i + .5)
+    const cloth = i % 2 ? pale : fabric
+    p.box('facade-awning-canvas', cloth, [band, .025, cover], [x, -fall * .5, depth * .5 + .043], false, angle)
+    p.prism('facade-awning-valance', cloth, [[x - band / 2, -fall], [x - band / 2, -fall - .114],
+      [x - band * .32, -fall - .167], [x + band * .32, -fall - .167],
+      [x + band / 2, -fall - .114], [x + band / 2, -fall]], depth + .039, .019)
+  }
+  p.box('facade-awning-nose-rail', f.iron, [w + .05, .032, .037], [0, -fall - .018, depth + .023])
+  for (const side of [-1, 1]) {
+    const x = side * (w / 2 - .063)
+    p.beam('facade-awning-bracket', f.iron, [x, -.59, .03], [x, -fall - .06, depth * .89], .038)
+    p.box('facade-awning-bracket', f.iron, [.055, .16, .033], [x, -.54, .026])
+  }
+}
+
+export function addBalcony(p: BuildingPieces, f: DetailFinishes, w: number, timber: MeshStandardMaterial, style?: string) {
+  const depth = Math.min(.94, w * .38 + .30)
+  const cap = style === 'stone' ? f.stone : timber
+  const height = .81
+  const edge = w / 2 - .043
+  p.box('facade-balcony-deck', cap, [w, .14, depth], [0, -.065, depth / 2])
+  p.box('facade-balcony-fascia', cap, [w + .065, .11, .11], [0, -.081, depth - .025])
+  p.box('facade-balcony-handrail', cap, [w + .04, .072, .081], [0, height, depth - .024])
+  for (const side of [-1, 1]) {
+    const x = side * edge
+    p.box('facade-balcony-handrail', cap, [.073, .067, depth], [x, height, depth / 2])
+    p.box('facade-balcony-post', cap, [.117, height + .061, .115], [x, height / 2, depth - .028])
+    p.box('facade-balcony-post', cap, [.114, height + .035, .113], [x, height / 2, .06])
+    p.box('facade-balcony-post-cap', f.stone, [.139, .054, .139], [x, height + .055, depth - .028])
+    p.beam('facade-balcony-console', cap, [x, -.72, .042], [x, -.126, depth - .07], .095, .117)
+    p.box('facade-balcony-post', f.iron, [.036, height, .032], [x, height / 2, depth * .5], true)
+  }
+  const count = Math.max(1, Math.round(w / .145) - 2)
+  for (let i = 0; i < count; i++) {
+    const x = -edge + 2 * edge * (i + 1) / (count + 1)
+    p.box('facade-balcony-baluster', f.iron, [.029, height, .038], [x, height * .5, depth - .021], true)
+    if (i % 2 === 0) {
+      p.add('facade-balcony-baluster', f.iron,
+        new BoxGeometry(.048, .048, .047).rotateZ(Math.PI / 4).translate(x, height * .56, depth - .021), true)
+    }
+  }
+}
+
+const flowerPalettes: Record<string, readonly string[]> = {
+  warm: ['#de9f52', '#ab5144', '#d48665'],
+  wild: ['#d197b6', '#e3cb8e', '#8575ae'],
+  ivory: ['#e4dbb5', '#d0c695', '#f0e5cf'],
+  herbs: ['#9fac6f', '#c2b387', '#868d65'],
+}
+
+function leaf(p: BuildingPieces, name: string, material: MeshStandardMaterial, x: number, y: number, z: number,
+  size: number, tilt: number, vertical = true) {
+  const geometry = new IcosahedronGeometry(1, 0).scale(size * .62, size, size * .20).rotateZ(tilt)
+  if (!vertical) geometry.rotateX(1.08)
+  p.add(name, material, geometry.translate(x, y, z), true)
+}
+
+export function addFlowerbox(p: BuildingPieces, f: DetailFinishes, w: number, style?: string, color?: string) {
+  const depth = .29
+  const planter = f.shade(f.timber, .77)
+  const soil = f.tint(f.stone, '#4b3b2f')
+  const palette = flowerPalettes[style ?? 'wild'] ?? flowerPalettes.wild
+  p.box('facade-flowerbox-bottom', planter, [w, .045, depth], [0, -.024, .167])
+  p.box('facade-flowerbox-soil', soil, [w - .08, .077, depth - .075], [0, .053, .166])
+  for (let i = 0; i < 3; i++) {
+    p.box('facade-flowerbox-plank', f.shade(planter, .86 + i * .12), [w + i * .02, .05, .054],
+      [0, .025 + i * .054, depth + .011 + .006 * i], false, .12)
+  }
+  p.box('facade-flowerbox-plank', planter, [w, .154, .054], [0, .066, .03])
+  for (const side of [-1, 1]) {
+    p.box('facade-flowerbox-end', planter, [.042, .175, depth + .027], [side * (w / 2 - .015), .059, .164])
+    p.beam('facade-flowerbox-support', f.iron, [side * w * .31, -.165, .017], [side * w * .31, -.047, .24], .039)
+    p.box('facade-flowerbox-strap', f.iron, [.025, .17, .026], [side * w * .33, .059, depth + .046], true)
+  }
+  const count = Math.max(3, Math.min(9, Math.ceil(w / .112)))
+  for (let i = 0; i < count; i++) {
+    const x = (i / (count - 1) - .5) * (w - .085)
+    const y = .19 + (i * 7 % 5) * .032
+    const z = .17 + (i * 3 % 5) * .024
+    const top: Point = [x + (i % 2 ? -.03 : .026), y, z]
+    const stem = f.shade(f.foliage, .72 + (i % 3) * .16)
+    p.beam('facade-flowerbox-stems', stem, [x, .087, .198], top, .013, .013, true)
+    leaf(p, 'facade-flowerbox-leaves', stem, x - .022, y - .065, z + .014, .049, -.72, false)
+    leaf(p, 'facade-flowerbox-leaves', stem, x + .026, y - .086, z + .024, .039, .64, false)
+    const petal = f.tint(f.foliage, color ?? palette[i % palette.length])
+    if (style === 'herbs' && !color) {
+      leaf(p, 'facade-flowerbox-blossoms', petal, ...top, .05, i % 2 ? -.32 : .41)
+      continue
+    }
+    for (let j = 0; j < 5; j++) {
+      const a = Math.PI * 2 * j / 5
+      leaf(p, 'facade-flowerbox-blossoms', petal, top[0] + Math.cos(a) * .027,
+        y + .008 + Math.sin(a) * .019, z + .025 + Math.sin(a) * .02, .027, a, false)
+    }
+    p.add('facade-flowerbox-centres', f.tint(f.foliage, '#d7ad5d'),
+      new IcosahedronGeometry(.020, 0).translate(top[0], y + .024, z + .039), true)
+  }
+}
+
+export function addIvy(p: BuildingPieces, f: DetailFinishes, height: number, w: number, lush: boolean,
+  side: number, color?: string, openings: { x: number; width: number; low: number; high: number }[] = []) {
+  const count = Math.max(3, Math.ceil(height / .162))
+  const strands = lush ? 4 : 2
+  const touchesOpening = (x: number, y: number) =>
+    openings.some(opening => y > opening.low - .09 && y < opening.high + .09 && Math.abs(x - opening.x) < opening.width / 2 + .09)
+  const foliage = f.tint(f.foliage, color)
+  const stem = f.shade(foliage, .47)
+  const tones = [.72, .87, 1.05, 1.2].map(value => f.shade(foliage, value))
+  for (let branch = 0; branch < strands; branch++) {
+    let last: Point | undefined
+    for (let i = 0; i <= count; i++) {
+      const t = i / count
+      const y = height * t * (1 - branch * .125)
+      const drift = side * w * .19 * t
+      const spread = (branch - (strands - 1) / 2) / strands * w * t
+      const x = drift + spread + Math.sin(i * 1.28 + branch * 1.92) * w * .135 * Math.sqrt(t)
+      const z = .045 + .022 * Math.sin(i * 3.5 + branch)
+      if (touchesOpening(x, y)) {
+        last = undefined
+        continue
+      }
+      const at: Point = [x, y, z]
+      if (last) p.beam('facade-ivy-stem', stem, last, at, .017, .017, true)
+      last = at
+      for (let k = 0; k < (lush ? 3 : 2); k++) {
+        const dx = Math.cos(i * 1.8 + k * 2.2 + branch) * w * .125
+        const dy = Math.sin(i * 1.35 + k * 1.15 + branch) * .079
+        if (touchesOpening(x + dx, y + dy)) continue
+        const size = (lush ? .085 : .065) * (.87 + (i * 7 + k * 3) % 7 * .08)
+        leaf(p, 'facade-ivy-leaf', tones[(i + k + branch) % tones.length], x + dx, y + dy, z + .048 + k * .021,
+          size, i * 1.71 - k * 2.29)
+      }
+    }
+  }
+}
+
+export function addLantern(p: BuildingPieces, f: DetailFinishes, metal: MeshStandardMaterial, style?: string) {
+  const glow = f.shade(f.glass, 1.1)
+  const warm = f.tint(glow, style === 'cool' ? '#a1c6d1' : '#efad64')
+  const square = style === 'industrial' ? 8 : 4
+  const rotation = square === 4 ? Math.PI / 4 : 0
+  const radius = square === 4 ? .151 : .122
+  const loc = .24
+  p.box('facade-lantern-backplate', metal, [.106, .27, .04], [0, .07, .019])
+  p.beam('facade-lantern-bracket', metal, [0, .175, .041], [0, .175, loc], .03)
+  p.beam('facade-lantern-bracket', metal, [0, .037, .035], [0, .148, loc * .76], .027)
+  p.box('facade-lantern-bracket', metal, [.035, .058, .038], [0, .151, loc])
+  p.add('facade-lantern-glass', warm,
+    new CylinderGeometry(radius * .92, radius * .68, .198, square).rotateY(rotation).translate(0, -.046, loc))
+  p.add('facade-lantern-hood', metal,
+    new CylinderGeometry(.032, radius * 1.18, .109, square).rotateY(rotation).translate(0, .107, loc))
+  p.add('facade-lantern-base', metal,
+    new CylinderGeometry(radius * .83, radius * .43, .065, square).rotateY(rotation).translate(0, -.169, loc))
+  for (let i = 0; i < square; i++) {
+    const a = i * 2 * Math.PI / square + rotation
+    const sx = Math.sin(a) * radius, sz = Math.cos(a) * radius
+    p.beam('facade-lantern-cage', metal, [sx * .67, -.144, loc + sz * .67], [sx, .059, loc + sz], .021, .021, true)
+  }
+}
+
+export function addChimney(p: BuildingPieces, f: DetailFinishes, bottom: number, roof: number,
+  style?: string, color?: string) {
+  if (style === 'industrial') {
+    const metal = f.tint(f.iron, color)
+    const height = roof + 1.03 - bottom
+    p.add('roof-chimney-metal-stack', metal, new CylinderGeometry(.16, .19, height, 10).translate(0, bottom + height / 2, 0))
+    p.add('roof-chimney-metal-collar', f.shade(metal, .65), new CylinderGeometry(.211, .222, .095, 10).translate(0, roof + .05, 0))
+    p.add('roof-chimney-metal-collar', f.shade(metal, .8), new CylinderGeometry(.192, .197, .075, 10).translate(0, roof + .86, 0))
+    p.add('roof-chimney-rain-cap', metal, new CylinderGeometry(.063, .247, .107, 10).translate(0, roof + 1.17, 0))
+    for (let i = 0; i < 4; i++) {
+      const a = i * Math.PI / 2
+      p.box('roof-chimney-cap-stay', metal, [.027, .127, .027],
+        [Math.cos(a) * .121, roof + 1.074, Math.sin(a) * .121], true)
+    }
+    return
+  }
+  const body = f.tint(f.stone, color ?? (style === 'brick' ? '#a05642' : undefined))
+  const mortar = f.shade(body, .68)
+  const cap = f.shade(body, 1.13)
+  const shaftWidth = style === 'brick' ? .49 : .56
+  const shaftDepth = style === 'brick' ? .43 : .51
+  const top = roof + .90
+  const shaftTop = top - .065
+  const collarY = roof + .035
+  const baseHeight = collarY - bottom
+  p.box('roof-chimney-foot', f.shade(body, .82), [shaftWidth + .07, baseHeight, shaftDepth + .07], [0, bottom + baseHeight / 2, 0])
+  p.box('roof-chimney-shaft', mortar, [shaftWidth - .016, shaftTop - collarY, shaftDepth - .016],
+    [0, (shaftTop + collarY) / 2, 0])
+  const courses = style === 'brick' ? 9 : 6
+  const course = (shaftTop - collarY) / courses
+  const tones = [.81, .95, 1, 1.09].map(tone => f.shade(body, tone))
+  for (let i = 0; i < courses; i++) {
+    for (const axis of [0, 1]) {
+      const width = axis ? shaftDepth - .046 : shaftWidth
+      const split = width * (i % 2 ? .35 : .65)
+      for (const sign of [-1, 1]) {
+        const depth = (axis ? shaftWidth : shaftDepth) * .5
+        for (let j = 0; j < 2; j++) {
+          const size = j === 0 ? split : width - split
+          const local = (j === 0 ? split / 2 : (width + split) / 2) - width / 2
+          const y = collarY + (i + .5) * course
+          const stone = tones[(i * 3 + j + axis + (sign === 1 ? 1 : 0)) % tones.length]
+          p.box('roof-chimney-course', stone, axis ? [.025, course - .009, size - .01] : [size - .01, course - .009, .025],
+            axis ? [sign * depth, y, local] : [local, y, sign * depth])
+        }
+      }
+    }
+  }
+  p.box('roof-chimney-neck', cap, [shaftWidth + .085, .073, shaftDepth + .085], [0, top - .069, 0])
+  p.box('roof-chimney-flue', f.tint(f.iron, '#252223'), [shaftWidth - .115, .035, shaftDepth - .115], [0, top - .039, 0])
+  for (const side of [-1, 1]) {
+    p.box('roof-chimney-coping', cap, [shaftWidth + .14, .06, .105], [0, top, (shaftDepth / 2 + .017) * side])
+    p.box('roof-chimney-coping', cap, [.111, .06, shaftDepth - .072], [(shaftWidth / 2 + .017) * side, top, 0])
+  }
+}
+
+export function addDormer(p: BuildingPieces, f: DetailFinishes, bottom: number, frontRoof: number, rearRoof: number, color?: string) {
+  const front = .33, back = -.51, half = .415
+  const shoulder = Math.max(frontRoof + .65, rearRoof + .21)
+  const peak = shoulder + .37
+  const wall = f.tint(f.wall, color)
+  const roof = f.tint(f.roof, color)
+  p.prism('roof-dormer-house', wall, [[-half, bottom], [half, bottom], [half, shoulder], [0, peak], [-half, shoulder]],
+    back, front - back)
+  const yf = Math.max(frontRoof + .17, shoulder - .65)
+  addWindow(p, f, 0, yf, front, .51, .45)
+  const overhang = .082
+  const edge = half + overhang
+  const eave = shoulder - (peak - shoulder) * overhang / half
+  const deckDepth = front - back + .17
+  for (const sign of [-1, 1]) {
+    const size = Math.hypot(edge, peak - eave)
+    const tilt = -sign * Math.atan2(peak - eave, edge)
+    const panel = new BoxGeometry(size, .065, deckDepth).rotateZ(tilt)
+      .translate(edge * sign / 2, (peak + eave) / 2, (front + back) / 2)
+    p.add('roof-dormer-deck', roof, panel)
+    p.beam('roof-dormer-bargeboard', f.trim, [0, peak - .021, front + .082], [edge * sign, eave - .026, front + .082], .056)
+    p.box('roof-dormer-eave', f.trim, [.067, .069, deckDepth], [edge * sign, eave - .015, (front + back) / 2])
+    for (let i = 1; i < 4; i++) {
+      const t = i / 4
+      p.box('roof-dormer-roof-course', f.shade(roof, i % 2 ? .88 : 1.06), [.032, .026, deckDepth],
+        [edge * t * sign, peak + .038 - (peak - eave) * t, (front + back) / 2], true)
+    }
+  }
+  p.box('roof-dormer-ridge', f.trim, [.081, .044, deckDepth + .036], [0, peak + .035, (front + back) / 2])
+}

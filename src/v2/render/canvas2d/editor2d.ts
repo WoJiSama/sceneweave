@@ -1,5 +1,6 @@
 import {
-  bridgeRailIds, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, diagnoseRoomBoundaryFailureMm, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
+  bridgeRailIds, buildCirclePolygonMm, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, diagnoseRoomBoundaryFailureMm, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
+  MAX_ROUND_TOWER_RADIUS_MM, MIN_ROUND_TOWER_RADIUS_MM,
   getTokenFootprintMm, isFluidGuideInsideMm, isLayerLocked, MAX_BRUSH_STROKE_POINTS, MAX_FLUID_BANK_OVERRIDES, MAX_NATURAL_STROKE_POINTS,
   isSimplePolygonMm, measurePathDeckMm, pointInPolygonMm, polygonAreaMm2, polylineLengthMm, propRotationAxes,
   resizeWallWithOpenings, resolveFluidSettings, sameJsonValue, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
@@ -7,7 +8,7 @@ import {
 } from '@sceneweave/core'
 import type {
   BatchEntityRef, BoundsMm, EnvironmentStrokeV2, FluidSettingsV2, Id, LightV2, NaturalSurfaceStrokeV2, NoteV2, PathV2, PointMm, PrivacyMaskV2, PropV2, ScatterPlacementMm, StrokeFootprintMm,
-  TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, Visuals3D, WallV2, WorldViewV2,
+  TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformStampV2, Visuals3D, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { beginTerrainStroke, inspectTerrain, type TerrainAnalysis, type TerrainSculptConfig, type TerrainStroke, type TerrainStrokePreview } from '@sceneweave/terrain'
 import {
@@ -19,6 +20,7 @@ import type { CanvasOverlayDrawerV2, PreviewOverlay2D, Render2DOptions, Selectio
 import { distance, integerPoint, projectToSegment, propSnap2D, samePoint, snapPointMm, snapToBoardMm, snapToleranceMm, structureSnap2D } from './snap2d.js'
 import type { PropSnap2D, SnapGuide2D, SnapMode2D, StructureSnap2D } from './snap2d.js'
 import { pointBounds } from './spatial-index2d.js'
+import { previewBuildingPlan2D } from './building-appearance.js'
 import { advanceFluidCanvasGesture, beginFluidCanvasGesture, drawFluidEditorOverlay2D, drawFluidStrokeGuide2D, fluidCanvasDraft,
   type FluidCanvasDraft, type FluidCanvasGesture, type FluidEditorOptions2D,
 } from './fluid-edit2d.js'
@@ -30,7 +32,7 @@ export type { SnapMode2D } from './snap2d.js'
 
 export type EditorTool2D = 'select' | 'room' | 'wall' | 'door' | 'window' | 'terrain' | 'water' | PathV2['kind'] | 'prop' | 'light' | 'mask' | 'note'
 export type Tool2D = EditorTool2D | 'terrain-sculpt' | 'prop-scatter' | 'nature-brush'
-export type DrawShapeMode = 'rect' | 'polygon' | 'freehand' | 'brush'
+export type DrawShapeMode = 'rect' | 'polygon' | 'freehand' | 'brush' | 'circle'
 export type WallDrawMode = 'single' | 'chain'
 export type SnapStepMm = number
 
@@ -93,13 +95,13 @@ function sameHeightfield(a: TerrainHeightfieldV2 | undefined, b: TerrainHeightfi
     && a.rleMm.length === b.rleMm.length && a.rleMm.every((value, i) => value === b.rleMm[i]))
 }
 
-type PropPlanTransform = Pick<PropV2, 'positionMm' | 'rotationDeg' | 'scale'>
+type PropPlanTransform = Pick<PropV2, 'positionMm' | 'rotationDeg' | 'scale' | 'mirrored'>
 
 function propLocalPoint(prop: PropPlanTransform, point: PointMm): PointMm {
   const { cos, sin } = propRotationAxes(prop.rotationDeg)
   const x = point.x - prop.positionMm.x, y = point.y - prop.positionMm.y
   const scale = prop.scale ?? 1
-  return { x: (x * cos + y * sin) / scale, y: (y * cos - x * sin) / scale }
+  return { x: (x * cos + y * sin) / scale, y: (y * cos - x * sin) / scale * (prop.mirrored ? -1 : 1) }
 }
 
 function propContains(prop: PropV2, point: PointMm, tolerance: number, grid: TacticalGridV2): boolean {
@@ -274,6 +276,11 @@ export function hitTestRectWorldView2D(source: WorldViewV2, rectMm: BoundsMm): H
   const hasUnmaskedArea = view.audience === 'player' && view.privacyMasks.length ? createUnmaskedAreaTest(view.privacyMasks) : undefined
   const grid = getTacticalGrid(view)
   const hits: HitResult2D[] = []
+  // Only a fully enclosed room joins a plan group. A marquee drawn inside
+  // a furnished room keeps selecting furniture without grabbing the room.
+  if (view.audience === 'gm') for (const room of view.rooms) {
+    if (room.polygonMm.every(contains)) hits.push({ kind: 'room', id: room.id })
+  }
   for (const prop of queryProps(view.props, box, 0, grid.sizeMm)) {
     if (maskedForPlayer(view, prop.positionMm)) continue
     const hit = contains(prop.positionMm) || exposedFootprint(view, clippedFootprint(prop, box), hasUnmaskedArea)
@@ -353,7 +360,7 @@ export type NaturalBrushConfig2D<Stroke extends NaturalSurfaceStrokeV2 = Natural
 export type { TerrainSculptConfig }
 
 export type EditorDraft2D =
-  | { tool: 'room' | 'terrain' | 'water' | 'mask'; polygonMm: PointMm[]; riverStroke?: { centerlineMm: PointMm[]; widthMm: number } }
+  | { tool: 'room' | 'terrain' | 'water' | 'mask'; polygonMm: PointMm[]; riverStroke?: { centerlineMm: PointMm[]; widthMm: number }; tower?: { centerMm: PointMm; radiusMm: number } }
   | { tool: 'wall'; startMm: PointMm; endMm: PointMm; thicknessMm: number }
   | { tool: 'door' | 'window'; wallId: Id; centerOffsetMm: number; widthMm: number }
   | { tool: 'road' | 'bridge'; centerlineMm: PointMm[]; widthMm: number }
@@ -410,7 +417,7 @@ export interface Editor2DCallbacks {
   onCreate?(draft: EditorDraft2D): void
   onMoveProp?(id: Id, newPosMm: PointMm): void
   onAddPropSightline?(propId: Id, segmentLocalMm: [PointMm, PointMm]): void
-  onCommitHeightfield?: (heightfield: TerrainHeightfieldV2) => void
+  onCommitHeightfield?: (heightfield: TerrainHeightfieldV2, landform?: TerrainLandformStampV2) => void
   onTerrainPreview?: (preview?: TerrainStrokePreview) => void
   onTerrainReading?: (reading?: ReturnType<typeof inspectTerrain>) => void
   /** Return true when a new world is being published so its preview can stay live until then. */
@@ -473,6 +480,18 @@ function isMovable(hit: HitResult2D | null): hit is BatchEntityRef {
   return hit?.kind === 'prop' || hit?.kind === 'light' || hit?.kind === 'note'
 }
 
+function supportsPlanGroup(hit: HitResult2D) {
+  return hit.kind === 'room' || isMovable(hit)
+}
+
+export function togglePlanSelection(items: readonly HitResult2D[], hit: HitResult2D | null): HitResult2D[] {
+  if (!hit) return [...items]
+  if (!supportsPlanGroup(hit)) return [hit]
+  const group = items.filter(supportsPlanGroup)
+  const index = group.findIndex(item => item.kind === hit.kind && item.id === hit.id)
+  return index < 0 ? [...group, hit] : group.toSpliced(index, 1)
+}
+
 function uniqueHits(items: readonly HitResult2D[]): HitResult2D[] {
   return [...new Map(items.map(item => [`${item.kind}:${item.id}`, item])).values()]
 }
@@ -532,6 +551,12 @@ function isTerrainPaintTool(tool: Tool2D): tool is 'terrain' | 'water' {
 
 function positiveMm(value: number | undefined, fallback: number): number {
   return value !== undefined && Number.isFinite(value) && value >= 1 ? Math.round(value) : fallback
+}
+
+/** Shared by the plan's drag and the sandbox's two-point construction. */
+export function roundTowerDraft(centerMm: PointMm, rim: PointMm) {
+  const radiusMm = Math.min(MAX_ROUND_TOWER_RADIUS_MM, Math.max(MIN_ROUND_TOWER_RADIUS_MM, Math.round(distance(centerMm, rim))))
+  return { tool: 'room' as const, tower: { centerMm, radiusMm }, polygonMm: buildCirclePolygonMm(centerMm, radiusMm) }
 }
 
 function rectangle(a: PointMm, b: PointMm): PointMm[] {
@@ -677,7 +702,14 @@ function geometryView(view: WorldViewV2, selection: HitResult2D, change: Geometr
   const points = (original: PointMm[]) => change.boundary ? [...change.boundary]
     : change.kind === 'vertices' ? change.points : original.map(p => translated(p, change.delta))
   switch (kind) {
-    case 'room': return { ...view, rooms: view.rooms.map(r => r.id === id ? { ...r, polygonMm: points(r.polygonMm) } : r) }
+    case 'room': {
+      const room = view.rooms.find(item => item.id === id)
+      if (!room) return view
+      const polygonMm = points(room.polygonMm)
+      return room.tower || room.purpose === 'district-exterior' || view.buildings.some(item => item.profile && item.roomIds.includes(id))
+        ? previewBuildingPlan2D(view, room, polygonMm, change.kind === 'translation' ? change.delta : undefined)
+        : { ...view, rooms: view.rooms.map(item => item.id === id ? { ...item, polygonMm } : item) }
+    }
     case 'path': {
       const ids = change.kind === 'translation' ? bridgeRailIds(view.paths, view.props, id) : undefined
       const props = ids?.size && change.kind === 'translation' ? view.props.map(p =>
@@ -822,6 +854,7 @@ export class SceneweaveCanvas2DEditor {
     const target = this.editableSightlineProp(view)
     if (scopeChanged) this.sightlineEditPropId = null
     const sightlineChanged = gesture?.kind === 'sightline' && (!target || target.rotationDeg !== gesture.transform.rotationDeg
+      || !!target.mirrored !== !!gesture.transform.mirrored
       || (target.scale ?? 1) !== (gesture.transform.scale ?? 1) || !samePoint(target.positionMm, gesture.transform.positionMm))
     const heightfieldChanged = gesture?.kind === 'sculpt' && !sameHeightfield(this.view?.floor.heightfield, view.floor.heightfield)
     const fluidChanged = gesture?.kind === 'fluid' && (this.fluidArea(view) !== gesture.area || isLayerLocked(view, gesture.area.layerId))
@@ -1010,6 +1043,13 @@ export class SceneweaveCanvas2DEditor {
     return { ...this.viewport, centerMm: { ...this.viewport.centerMm } }
   }
 
+  private readonly viewportObservers = new Set<() => void>()
+
+  observeViewport(listener: () => void): () => void {
+    this.viewportObservers.add(listener)
+    return () => { this.viewportObservers.delete(listener) }
+  }
+
   /** Whether the viewport follows the floor bounds when the canvas changes size. */
   isViewFitted(): boolean {
     return this.fitOnResize
@@ -1136,6 +1176,7 @@ export class SceneweaveCanvas2DEditor {
     this.frame = undefined
     this.motion?.cancel()
     if (!this.view || this.disposed) return
+    for (const listener of this.viewportObservers) listener()
     const gesture = this.gesture
     let view = this.view
     if (gesture?.kind === 'geometry' && gesture.change) {
@@ -1721,6 +1762,12 @@ export class SceneweaveCanvas2DEditor {
     const endMm = guide.pointMm
     if (gesture?.kind === 'draw') {
       const { startMm } = gesture
+      if (tool === 'room' && this.toolConfig.shapeMode === 'circle') {
+        const draft = roundTowerDraft(startMm, endMm)
+        return { kind: 'polygon', pointsMm: draft.polygonMm, guide,
+          expansion: this.expansionFor(draft.polygonMm, endMm),
+          hud: { pointMm: endMm, text: `圆塔 · 半径 ${lengthLabel(draft.tower.radiusMm)}` } }
+      }
       if (isRectTool(tool)) {
         const polygon = rectangle(startMm, endMm)
         const validSize = startMm.x !== endMm.x && startMm.y !== endMm.y
@@ -1816,6 +1863,11 @@ export class SceneweaveCanvas2DEditor {
     const endMm = this.drawingPoint(point, gesture.startMm).pointMm
     if (isRectTool(tool)) {
       const dragPx = distance(gesture.startPx, point)
+      if (tool === 'room' && this.toolConfig.shapeMode === 'circle') {
+        if (dragPx <= TAP_PX || samePoint(gesture.startMm, endMm)) this.callbacks.onDrawingError?.('请从塔心拖到塔身边缘')
+        else this.callbacks.onCreate?.(roundTowerDraft(gesture.startMm, endMm))
+        return
+      }
       if (dragPx <= TAP_PX) {
         this.callbacks.onDrawingError?.('请按住拖动拉出矩形范围')
         return
@@ -2268,9 +2320,10 @@ export class SceneweaveCanvas2DEditor {
     const member = hit && selected.some(item => item.kind === hit.kind && item.id === hit.id)
     const anchor = hit && this.movables.get(hit.id)
     if (!isMovable(hit) || !member || shiftKey || !anchor || anchor.locked || view?.audience !== 'gm'
+      || selected.length !== this.selectedItems.length
       || selected.some(item => this.callbacks.isSelectionLocked?.(item))) {
-      const click = shiftKey && isMovable(hit)
-        ? member ? selected.filter(item => item.kind !== hit.kind || item.id !== hit.id) : [...selected, hit]
+      const click = shiftKey && (view?.audience === 'gm' || isMovable(hit))
+        ? togglePlanSelection(this.selectedItems, hit)
         : hit ? [hit] : shiftKey ? [...this.selectedItems] : []
       const lockedWarning = !shiftKey && view?.audience === 'gm' && !!hit && this.isHitLocked(view, hit)
       return { kind: 'pan', pointerId, startPx: point, centerMm: { ...this.viewport.centerMm }, click, lockedWarning }
@@ -2441,7 +2494,7 @@ export class SceneweaveCanvas2DEditor {
       const prop = this.editableSightlineProp()
       if (prop) this.gesture = {
         kind: 'sightline', pointerId, startMm: screenToWorldMm(point, this.viewport), propId: prop.id,
-        transform: { positionMm: { ...prop.positionMm }, rotationDeg: prop.rotationDeg, scale: prop.scale },
+        transform: { positionMm: { ...prop.positionMm }, rotationDeg: prop.rotationDeg, scale: prop.scale, mirrored: prop.mirrored },
       }
     } else if (this.tool === 'select' && this.fluidEditor?.mode && this.view.audience === 'gm') {
       const area = this.fluidArea()
@@ -2564,7 +2617,11 @@ export class SceneweaveCanvas2DEditor {
     if (gesture.kind === 'move') this.finishMove(gesture, point)
     if (gesture.kind === 'sculpt') {
       const result = gesture.stroke.advance(screenToWorldMm(point, this.viewport), true)
-      if (result !== gesture.stroke.base) this.callbacks.onCommitHeightfield?.(result)
+      if (result !== gesture.stroke.base) {
+        const mark = gesture.stroke.landform
+        if (mark) this.callbacks.onCommitHeightfield?.(result, mark)
+        else this.callbacks.onCommitHeightfield?.(result)
+      }
       else if (gesture.config.mode === 'slope' || gesture.config.mode === 'cliff') {
         this.callbacks.onDrawingError?.('斜坡与悬崖笔刷需要按住拖出起止方向。')
       }
@@ -2579,7 +2636,7 @@ export class SceneweaveCanvas2DEditor {
       this.marqueePreview(gesture, point)
       if (gesture.bounds) {
         const hits = hitTestRectWorldView2D(this.view, gesture.bounds)
-        this.selectItems(gesture.additive || event.shiftKey ? [...this.selectedItems.filter(isMovable), ...hits] : hits)
+        this.selectItems(gesture.additive || event.shiftKey ? [...this.selectedItems.filter(supportsPlanGroup), ...hits] : hits)
       } else if (!gesture.additive && !event.shiftKey) this.selectItems(gesture.hit ? [gesture.hit] : [])
     }
     this.refreshHover()

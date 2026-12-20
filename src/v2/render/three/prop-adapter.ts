@@ -1090,7 +1090,7 @@ export function buildPropNode(
   group.name = 'prop'
   group.position.set(prop.positionMm.x / 1000, propGroundY(prop, view.floor, terrainProvider), prop.positionMm.y / 1000)
   group.rotation.y = -THREE.MathUtils.degToRad(prop.rotationDeg)
-  group.scale.setScalar(scale)
+  group.scale.set(scale, scale, prop.mirrored ? -scale : scale)
   if (quality === 'balanced' && (prop.isDecoration || prop.layer === 'ground')) {
     group.addEventListener('childadded', ({ child }) => child.traverse(node => { node.castShadow = false }))
   }

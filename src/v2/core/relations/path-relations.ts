@@ -1241,7 +1241,7 @@ export function solveRoadJunctionsMm(
 export function solvePathAndWallRelations(
   view: WorldViewV2,
   config: ResolvedRelationsConfigV2,
-  options?: { wallSourceIds?: ReadonlyMap<Id, Id> },
+  options?: { wallSourceIds?: ReadonlyMap<Id, Id>; reservedDoorWalls?: ReadonlySet<Id> },
 ): PathRelationsResult {
   if (
     !config.enabled ||
@@ -1359,6 +1359,7 @@ export function solvePathAndWallRelations(
       if (wall.roomIds.length > 0 || wall.autoArchway === false) continue
 
       const ownerWallId = options?.wallSourceIds?.get(wall.id) ?? wall.id
+      if (options?.reservedDoorWalls?.has(ownerWallId)) continue
       const fenceThreshold = wall.autoArchIntent?.lowFenceHeightMm ?? DEFAULT_LOW_FENCE_HEIGHT_MM
       if (wall.heightMm < fenceThreshold) {
         fenceWallIds.push(wall.id)

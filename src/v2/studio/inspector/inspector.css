@@ -6,6 +6,23 @@
   gap: 8px;
 }
 
+.sw-building-controls {
+  border-block: 1px solid var(--sw-line);
+  padding-block: 10px;
+}
+.sw-building-controls .sw-field select { min-width: 0; width: 100%; }
+.sw-building-controls .sw-field input[type="color"] { width: 100%; height: 30px; padding: 2px; }
+.sw-building-flips,
+.sw-building-add {
+  display: grid;
+  align-items: end;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+.sw-building-flips { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
+.sw-building-flips .sw-button { padding-inline: 4px; }
+.sw-building-storeys { display: flex; flex-wrap: wrap; gap: 5px; }
+
 .sw-inspector-grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

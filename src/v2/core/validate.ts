@@ -1,4 +1,21 @@
 import { z } from 'zod'
+import { pointInPolygonMm } from './audience.js'
+import {
+  BUILDING_ATTACHMENT_KINDS,
+  buildCirclePolygonMm,
+  FACADE_STYLES,
+  MAX_BUILDING_ATTACHMENT_OVERRIDES,
+  MAX_BUILDING_FACE_OVERRIDES,
+  MAX_ROUND_TOWER_RADIUS_MM,
+  MAX_ROUND_TOWER_SEGMENTS,
+  MAX_STOREY_HEIGHT_MM,
+  MAX_WINDOW_SPACING_MM,
+  MIN_ROUND_TOWER_RADIUS_MM,
+  MIN_ROUND_TOWER_SEGMENTS,
+  MIN_STOREY_HEIGHT_MM,
+  MIN_WINDOW_SPACING_MM,
+  ROOF_STYLES,
+} from './building-attributes.js'
 import { streetPatternAssets } from './district.js'
 import { cleanPointsMm, isSimplePolylineMm, isSimpleRingMm, MAX_BRUSH_WIDTH_MM, MIN_BRUSH_WIDTH_MM, polylineLengthMm } from './drawing.js'
 import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js'
@@ -6,8 +23,11 @@ import { isFluidGuideInsideMm, MAX_FLUID_BANK_OVERRIDES, MAX_FLUID_CENTERLINE_PO
 import { MAX_NATURAL_STROKE_POINTS, MAX_NATURAL_STROKES, NATURAL_BIOMES, NATURAL_SEASONS } from './natural-surface.js'
 import { packIdPattern, packModelPath } from './pack-assets.js'
 import { assertSafeJsonKeys } from './safe-json.js'
+import { distancePointToSegmentMm, WALL_SNAP_MM } from './topology.js'
 import { visualsSchema } from './visuals.js'
-import { OPENING_STYLE_KINDS, type OpeningAssetRefV2, type SurfaceAssetRefV2, type WorldDocumentV2 } from './world.js'
+import { MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, OPENING_STYLE_KINDS,
+  type Id, type OpeningAssetRefV2, type SurfaceAssetRefV2, type WorldDocumentV2,
+} from './world.js'
 
 export { assertSafeJsonKeys } from './safe-json.js'
 
@@ -85,21 +105,43 @@ const underlaySchema = z.object({
   assetId: id, boundsMm: z.object({ x: mm, y: mm, width: mm.positive(), height: mm.positive() }),
   opacity: z.number().min(0).max(1), locked: z.boolean().optional(), visibility: visibility.optional(),
 })
-export const terrainHeightfieldSchema = z.strictObject({
+const heightfieldGridSchema = z.strictObject({
   originMm: pointMm, cellSizeMm: mm.min(250).max(10000), cols: mm.min(2).max(257), rows: mm.min(2).max(257),
   rleMm: z.array(mm).min(2).max(2 * 257 * 257),
-}).refine(({ rleMm, cols, rows }) => {
+})
+
+function validTerrainRuns({ rleMm, cols, rows }: z.infer<typeof heightfieldGridSchema>, limit: number) {
   const size = cols * rows
   if (rleMm.length % 2 || rleMm.length > 2 * size) return false
   let total = 0
   for (let i = 0; i < rleMm.length; i += 2) {
     const count = rleMm[i], elevation = rleMm[i + 1]
-    if (count <= 0 || elevation < -50000 || elevation > 50000) return false
+    if (count <= 0 || Math.abs(elevation) > limit) return false
     total += count
     if (total > size) return false
   }
   return total === size
-}, { path: ['rleMm'], message: 'Expected positive runs with elevations in [-50000, 50000] covering every grid vertex' })
+}
+
+export const terrainHeightfieldSchema = heightfieldGridSchema.refine(grid => validTerrainRuns(grid, 50_000),
+  { path: ['rleMm'], message: 'Expected positive runs with elevations in [-50000, 50000] covering every grid vertex' })
+
+const terrainLandformShape = {
+  id, centerMm: pointMm, radiusMm: mm.min(25).max(100_000), hardness: z.number().min(0).max(1),
+  falloff: z.enum(['smooth', 'linear', 'sharp']),
+  contribution: heightfieldGridSchema.refine(grid => validTerrainRuns(grid, 100_000), { path: ['rleMm'], message: 'Invalid terrain changes' }),
+}
+
+export const terrainLandformSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ ...terrainLandformShape, kind: z.literal('hill'), heightMm: mm.min(0).max(100_000) }),
+  z.strictObject({ ...terrainLandformShape, kind: z.literal('plateau'), targetElevationMm: mm.min(-50_000).max(50_000),
+    softCore: z.boolean().optional() }),
+])
+
+const terrainLandformsSchema = z.array(terrainLandformSchema).max(MAX_TERRAIN_LANDFORMS).refine(list => {
+  const ids = new Set(list.map(item => item.id))
+  return ids.size === list.length && list.reduce((n, item) => n + item.contribution.rleMm.length, 0) <= MAX_TERRAIN_LANDFORM_RUNS
+}, 'Duplicate terrain landform or too many stored terrain changes')
 
 const naturalFraction = z.number().min(0).max(1)
 const naturalColor = z.string().regex(/^#[\da-f]{6}$/i)
@@ -131,7 +173,8 @@ export const environmentPaintSchema = z.array(z.strictObject({
 
 const floorSchema = z.object({
   id, name: z.string(), index: mm, elevationMm: mm, boundsMm, underlay: underlaySchema.optional(),
-  heightfield: terrainHeightfieldSchema.optional(), implicitWaterLevel: z.enum(['inset', 'bed']).optional(),
+  heightfield: terrainHeightfieldSchema.optional(), terrainLandforms: terrainLandformsSchema.optional(),
+  implicitWaterLevel: z.enum(['inset', 'bed']).optional(),
   nature: naturalSurfaceSchema.optional(), environmentPaint: environmentPaintSchema.optional(),
 })
 
@@ -160,8 +203,98 @@ export const openingAssetRefSchema = z.discriminatedUnion('source', [
   }),
 ])
 
+export const facadeStyleKindSchema = z.enum(FACADE_STYLES)
+export const buildingAttachmentKindSchema = z.enum(BUILDING_ATTACHMENT_KINDS)
+export const buildingStoreysSchema = z.union([
+  z.literal(1),
+  z.literal(2),
+  z.literal(3),
+  z.literal(4),
+  z.literal(5),
+  z.literal(6),
+])
+
+export const roundTowerSpecSchema = z.strictObject({
+  centerMm: pointMm,
+  radiusMm: mm.min(MIN_ROUND_TOWER_RADIUS_MM).max(MAX_ROUND_TOWER_RADIUS_MM),
+  segments: mm.min(MIN_ROUND_TOWER_SEGMENTS).max(MAX_ROUND_TOWER_SEGMENTS).optional(),
+  phaseDeg: z.number().min(0).lt(360).optional(),
+})
+
+const storeySectionSchema = z.strictObject({
+  sourceRoomId: id.optional(),
+  storeyNumber: buildingStoreysSchema,
+  storeys: buildingStoreysSchema,
+  heightMm: mm.min(MIN_STOREY_HEIGHT_MM).max(MAX_STOREY_HEIGHT_MM),
+  hasRoof: z.boolean(),
+}).refine(section => section.storeyNumber + section.storeys <= 7, 'Storey section exceeds the sixth storey')
+
+export const buildingAttachmentsSchema = z.strictObject({
+  chimney: z.boolean().optional(),
+  chimneyStyle: z.enum(['stone', 'brick', 'industrial']).optional(),
+  dormers: z.enum(['none', 'auto', 'dense']).optional(),
+  flowerboxes: z.boolean().optional(),
+  flowerTone: z.enum(['warm', 'wild', 'ivory', 'herbs']).optional(),
+  ivy: z.enum(['none', 'light', 'lush']).optional(),
+  doorLantern: z.boolean().optional(),
+  awning: z.boolean().optional(),
+  balcony: z.boolean().optional(),
+  towerPennant: z.boolean().optional(),
+  pennantColor: z.string().min(1).max(32).optional(),
+})
+
+export const buildingFaceOverrideSchema = z.strictObject({
+  facadeStyle: facadeStyleKindSchema.optional(),
+  wallStyle: wallStyle.optional(),
+  windowSpacingMm: mm.min(MIN_WINDOW_SPACING_MM).max(MAX_WINDOW_SPACING_MM).optional(),
+  flowerboxes: z.boolean().optional(),
+  ivy: z.enum(['none', 'light', 'lush']).optional(),
+  awning: z.boolean().optional(),
+  balcony: z.boolean().optional(),
+  tint: z.string().min(1).max(32).optional(),
+})
+
+export const buildingAttachmentOverrideSchema = z.strictObject({
+  id,
+  kind: buildingAttachmentKindSchema,
+  edgeIndex: mm.nonnegative().max(1024).optional(),
+  alongRatio: z.number().min(0).max(1).optional(),
+  positionMm: pointMm.optional(),
+  offsetMm: mm.min(-10000).max(10000).optional(),
+  deleted: z.boolean().optional(),
+  pinned: z.boolean().optional(),
+  color: z.string().min(1).max(32).optional(),
+  style: z.string().min(1).max(64).optional(),
+})
+
+const safeNumericEdgeKey = z.string().regex(/^(0|[1-9]\d{0,3})$/)
+const buildingRoomOverrideFields = {
+  saltboxSide: z.union([z.literal(-1), z.literal(1)]).optional(),
+  mirroredX: z.boolean().optional(),
+  mirroredY: z.boolean().optional(),
+  faceOverrides: z.record(safeNumericEdgeKey, buildingFaceOverrideSchema)
+    .refine(record => Object.keys(record).length <= MAX_BUILDING_FACE_OVERRIDES, {
+      message: `Expected at most ${MAX_BUILDING_FACE_OVERRIDES} face overrides`,
+    })
+    .optional(),
+  attachmentOverrides: z.array(buildingAttachmentOverrideSchema)
+    .max(MAX_BUILDING_ATTACHMENT_OVERRIDES)
+    .refine(items => new Set(items.map(item => item.id)).size === items.length, 'Expected unique attachment override IDs')
+    .optional(),
+}
+
+export const buildingProfileSchema = z.strictObject({
+  storeys: buildingStoreysSchema.optional(),
+  storeyHeightMm: mm.min(MIN_STOREY_HEIGHT_MM).max(MAX_STOREY_HEIGHT_MM).optional(),
+  facadeStyle: facadeStyleKindSchema.optional(),
+  windowSpacingMm: mm.min(MIN_WINDOW_SPACING_MM).max(MAX_WINDOW_SPACING_MM).optional(),
+  attachments: buildingAttachmentsSchema.optional(),
+  ...buildingRoomOverrideFields,
+  roomOverrides: z.record(id, z.strictObject(buildingRoomOverrideFields)).optional(),
+})
+
 export const roofSchema = z.object({
-  style: z.enum(['gable', 'hip', 'flat', 'none']),
+  style: z.enum(ROOF_STYLES),
   material: z.enum(['terracotta', 'slate', 'wood-shingle', 'thatch', 'stone']),
   surfaceAssetRef: surfaceAssetRefSchema.nullish(),
   overhangMm: mm.nonnegative(),
@@ -174,9 +307,10 @@ export const roofSchema = z.object({
 const buildingSchema = z.object({
   ...onFloor, packId: id.optional(), name: z.string(), roomIds: z.array(id), wallStyle, roof: roofSchema, visibility,
   facade: z.strictObject({ seed: z.number().int().min(0).max(0xffffffff), weathering: z.number().min(0).max(1) }).optional(),
+  profile: buildingProfileSchema.optional(),
 })
 export const frontageSchema = z.strictObject({
-  storeys: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+  storeys: buildingStoreysSchema,
   roofTone: z.enum(['clay', 'ochre', 'slate', 'teal', 'sage', 'plum']),
   terrace: z.enum(['open', 'garden', 'stairs', 'planters']).optional(),
   facadeSeed: z.number().int().min(0).max(0xffffffff).optional(),
@@ -236,6 +370,9 @@ const pinnedRelationKeysSchema = z.array(z.string().min(1).max(160)).max(128)
 
 const roomSchema = z.object({
   ...layerable, packId: id.optional(), buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
+  footprintKind: z.enum(['polygon', 'circle']).optional(),
+  tower: roundTowerSpecSchema.optional(),
+  storeySection: storeySectionSchema.optional(),
   elevationMm: mm, floorMaterial: material, floorTextureAssetId: id.optional(),
   surfaceAssetRef: surfaceAssetRefSchema.nullish(), visibility,
   frontage: frontageSchema.optional(),
@@ -243,6 +380,23 @@ const roomSchema = z.object({
   autoDoor: z.boolean().optional(),
   autoDoorIntent: autoDoorIntentSchema.optional(),
   pinnedAutoDoor: z.boolean().optional(),
+}).superRefine((room, ctx) => {
+  const ring = room.polygonMm
+  if (room.footprintKind !== 'circle' && !room.tower) return
+  if (room.footprintKind === 'circle' && room.tower) {
+    const tower = room.tower
+    const first = ring[0]
+    const phaseDeg = tower.phaseDeg ?? (first ? Math.atan2(first.y - tower.centerMm.y, first.x - tower.centerMm.x) * 180 / Math.PI : 0)
+    try {
+      const projection = buildCirclePolygonMm(tower.centerMm, tower.radiusMm, tower.segments, phaseDeg)
+      const matched = (points: typeof ring, outline: typeof ring) => points.every(point => outline.some((a, i) =>
+        distancePointToSegmentMm(point, a, outline[(i + 1) % outline.length]).distMm <= WALL_SNAP_MM + 2))
+      if (matched(ring, projection) && matched(projection, ring)) return
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error
+    }
+  }
+  ctx.addIssue({ code: 'custom', path: ['tower'], message: '圆塔参数与房间轮廓不一致' })
 })
 export const openingSchema = z.object({
   id, wallId: id, kind: z.enum(['door', 'window']), centerOffsetMm: z.number().nonnegative(),
@@ -349,6 +503,7 @@ const pathSchema = z.object({
   townSurface: z.boolean().optional(),
   ...layerable, packId: id.optional(), kind: z.enum(['road', 'bridge', 'stairs', 'ramp']), centerlineMm: z.array(pointMm).min(2),
   widthMm: mm.positive(), elevationMm: mm, fromElevationMm: mm.optional(), toElevationMm: mm.optional(),
+  stairConnection: z.strictObject({ fromRoomId: id, toRoomId: id }).optional(),
   stepCount: mm.min(2).max(64).optional(), railing: z.boolean().optional(), material,
   surfaceAssetRef: surfaceAssetRefSchema.nullish(), visibility,
   autoBridge: z.boolean().optional(),
@@ -356,7 +511,8 @@ const pathSchema = z.object({
   autoStairs: z.boolean().optional(),
   autoStairIntent: autoStairIntentSchema.optional(),
   pinnedRelationKeys: pinnedRelationKeysSchema.optional(),
-})
+}).refine(path => !path.stairConnection || (path.kind === 'stairs' && path.stairConnection.fromRoomId !== path.stairConnection.toRoomId
+  && (path.toElevationMm ?? 0) > (path.fromElevationMm ?? path.elevationMm)), 'Expected an ascending stair with distinct rooms')
 const glow = z.object({
   color: z.string(), radiusMm: mm.nonnegative(), intensity: z.number().nonnegative(), flicker: z.number().nonnegative().optional(),
 })
@@ -379,6 +535,7 @@ const mapTokenSchema = z.object({
 export const propSchema = z.object({
   ...layerable, packId: id.optional(), name: z.string(), nameOrigin: nameOriginSchema.optional(), category: propCategory, positionMm: pointMm, elevationMm: mm, rotationDeg: z.number(),
   sizeMm: propSizeMm, scale: z.number().positive().optional(),
+  mirrored: z.boolean().optional(),
   modelSeed: z.number().int().min(0).max(0xffffffff).optional(),
   packAssetId: z.string().min(1).nullish(),
   modelVariant: mm.nonnegative().nullish(),
@@ -453,6 +610,44 @@ const worldFields = z.object({
 })
 
 function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
+  if (doc.buildings.some(building => building.profile?.roomOverrides) || doc.rooms.some(room => room.storeySection)
+    || doc.paths.some(path => path.stairConnection)) {
+    const rooms = new Map(doc.rooms.map(room => [room.id, room]))
+    const floorIds = new Set(doc.floors.map(floor => floor.id))
+    const converted = new Set<Id>()
+    const linked = new Set<Id>()
+    for (const [i, building] of doc.buildings.entries()) {
+      if (!building.profile?.roomOverrides) continue
+      const members = new Set(building.roomIds)
+      if (Object.keys(building.profile.roomOverrides).some(id => !members.has(id) || rooms.get(id)?.floorId !== building.floorId)) {
+        ctx.addIssue({ code: 'custom', path: ['buildings', i, 'profile', 'roomOverrides'], message: '逐面覆写必须属于该建筑中的房间' })
+      }
+    }
+    for (const [i, room] of doc.rooms.entries()) {
+      const section = room.storeySection
+      if (!section?.sourceRoomId) continue
+      const source = rooms.get(section.sourceRoomId)
+      const key = JSON.stringify([section.sourceRoomId, section.storeyNumber])
+      if (section.storeyNumber === 1 || !source?.storeySection || source.storeySection.storeyNumber !== 1 || source.floorId === room.floorId
+        || !floorIds.has(room.floorId) || room.elevationMm !== source.elevationMm + (section.storeyNumber - 1) * section.heightMm
+        || section.heightMm !== source.storeySection.heightMm || converted.has(key)) {
+        ctx.addIssue({ code: 'custom', path: ['rooms', i, 'storeySection'], message: '室内楼层与原建筑楼层或标高不一致' })
+      }
+      converted.add(key)
+    }
+    for (const [i, path] of doc.paths.entries()) {
+      if (!path.stairConnection) continue
+      const from = rooms.get(path.stairConnection.fromRoomId), to = rooms.get(path.stairConnection.toRoomId)
+      const key = JSON.stringify(path.stairConnection)
+      if (!from || !to || path.centerlineMm.length < 2 || from.floorId === to.floorId || !floorIds.has(to.floorId) || from.floorId !== path.floorId
+        || from.elevationMm !== path.fromElevationMm || to.elevationMm !== path.toElevationMm
+        || !pointInPolygonMm(path.centerlineMm[0], from.polygonMm) || !pointInPolygonMm(path.centerlineMm.at(-1)!, to.polygonMm)
+        || linked.has(key)) {
+        ctx.addIssue({ code: 'custom', path: ['paths', i, 'stairConnection'], message: '楼梯起终点须位于关联楼层的房间内' })
+      }
+      linked.add(key)
+    }
+  }
   const exteriors = new Set(doc.rooms.filter(r => r.purpose === 'district-exterior').map(r => r.id))
   if (exteriors.size && (doc.props.some(p => p.roomId && exteriors.has(p.roomId)) ||
     doc.lights.some(p => p.roomId && exteriors.has(p.roomId)) ||

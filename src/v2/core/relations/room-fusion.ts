@@ -33,13 +33,17 @@ const WALL_CLIP_INSET_MM = 30
 const MIN_CLIPPED_WALL_LENGTH_MM = 200
 const MIN_FUSION_WALL_STUB_MM = 10
 const MIN_AUTO_DOOR_WALL_LENGTH_MM = 1200
+const MIN_AUTO_DOOR_CIRCLE_WALL_LENGTH_MM = 500
 const AUTO_DOOR_APPROACH_MARGIN_MM = 1200
 const AUTO_DOOR_PROBE_OFFSET_MM = 350
 const AUTO_DOOR_MIN_FITTED_WIDTH_MM = 600
+const AUTO_DOOR_CIRCLE_MIN_FITTED_WIDTH_MM = 400
 const AUTO_DOOR_MIN_V_MM = -100
 const PARTY_DOOR_TOUCH_TOL_MM = 40
 const PARTY_DOOR_MIN_SHARED_MM = 800
+const PARTY_DOOR_CIRCLE_MIN_SHARED_MM = 500
 const PARTY_DOOR_MIN_WIDTH_MM = 600
+const PARTY_DOOR_CIRCLE_MIN_WIDTH_MM = 400
 const FOUNDATION_CHUNK_MAX_MM = 600
 const FOUNDATION_MIN_DROP_MM = 40
 const BOUNDARY_TOL_MM = 1
@@ -413,17 +417,17 @@ function roomsOverlapAreaMm2(
   }
 }
 
-function segmentOverlapWithRingMm(
+function flushOverlap(
   a: PointMm,
   b: PointMm,
   ring: readonly PointMm[],
   tolMm: number,
-): number {
+): Interval | undefined {
   const len = wallLengthMm({ startMm: a, endMm: b })
-  if (len <= PARAM_EPS) return 0
+  if (len <= PARAM_EPS) return
   const ux = (b.x - a.x) / len
   const uy = (b.y - a.y) / len
-  let maxOverlap = 0
+  let best: Interval | undefined
   for (let i = 0; i < ring.length; i++) {
     const c = ring[i]
     const d = ring[(i + 1) % ring.length]
@@ -437,25 +441,48 @@ function segmentOverlapWithRingMm(
     const td = (d.x - a.x) * ux + (d.y - a.y) * uy
     const lo = Math.max(0, Math.min(tc, td))
     const hi = Math.min(len, Math.max(tc, td))
-    if (hi - lo <= maxOverlap) continue
+    if (hi - lo <= (best ? best.to - best.from : 0)) continue
     const pLo = pointAlongSegment(a, b, len, lo)
     const pHi = pointAlongSegment(a, b, len, hi)
     const dLo = distancePointToSegmentMm(pLo, c, d).distMm
     const dHi = distancePointToSegmentMm(pHi, c, d).distMm
     if (dLo <= tolMm && dHi <= tolMm) {
-      maxOverlap = hi - lo
+      best = { from: lo, to: hi }
     }
   }
-  return maxOverlap
+  return best
 }
 
 function ringsTouchAlongEdge(ringA: readonly PointMm[], ringB: readonly PointMm[], tolMm = PARTY_DOOR_TOUCH_TOL_MM): boolean {
   for (let i = 0; i < ringA.length; i++) {
     const a = ringA[i]
     const b = ringA[(i + 1) % ringA.length]
-    if (segmentOverlapWithRingMm(a, b, ringB, tolMm) >= 1) return true
+    const span = flushOverlap(a, b, ringB, tolMm)
+    if (span && span.to - span.from >= 1) return true
   }
   return false
+}
+
+/** Keep a single partition across an overlap. The second perimeter otherwise blocks the new doorway. */
+function trimOppositePerimeter(
+  walls: WallV2[], oppositeId: Id, dividerRing: PointMm[], wallSourceIds: Map<Id, Id>,
+): WallV2[] {
+  const mp = [toClipPolygon(dividerRing)]
+  return walls.flatMap(wall => {
+    if (wall.roomIds.length !== 1 || wall.roomIds[0] !== oppositeId) return [wall]
+    const spans = classifyWallIntervals(wall, mp)
+    if (!spans.some(s => s.location === 'inside')) return [wall]
+    const length = wallLengthMm(wall)
+    const originalId = wallSourceIds.get(wall.id) ?? wall.id
+    return mergeIntervals(spans.filter(s => s.location !== 'inside')).flatMap(({ from, to }, i) => {
+      if (to - from < MIN_FUSION_WALL_STUB_MM) return []
+      const start = roundPointMm(pointAlongSegment(wall.startMm, wall.endMm, length, from))
+      const end = roundPointMm(pointAlongSegment(wall.startMm, wall.endMm, length, to))
+      const id = `derived:divider:${wall.id}:${i}`
+      wallSourceIds.set(id, originalId)
+      return [buildDerivedWallSegment(wall, id, start, end, from, to)]
+    })
+  })
 }
 
 function buildUnionFind(ids: readonly Id[]) {
@@ -494,6 +521,7 @@ function buildUnionFind(ids: readonly Id[]) {
 export function fuseOverlappingRooms(
   rooms: readonly RoomV2[],
   walls: readonly WallV2[],
+  reservedDoorWalls?: ReadonlySet<Id>,
 ): RoomFusionStepResult {
   const records: DerivedRelationRecordV2[] = []
   const wallSourceIds = new Map<Id, Id>()
@@ -648,7 +676,7 @@ export function fuseOverlappingRooms(
   }
 
   // Handle 'party-door' pairs: keep primary divider wall and insert connecting door/archway.
-  for (const { a, b } of partyDoorPairs) {
+  for (const { a, b, overlapArea } of partyDoorPairs) {
     const pair = sortedPair(a.room.id, b.room.id)
     const fusionKey = `fusion:${pair.join('+')}`
     const doorKey = `fusion-door:${pair.join('+')}`
@@ -657,49 +685,65 @@ export function fuseOverlappingRooms(
 
     // First look for explicit shared walls (`roomIds` contains both rooms).
     const sharedCandidates = nextWalls
-      .map((wall, idx) => ({ wall, idx, len: wallLengthMm(wall) }))
+      .map((wall, idx) => ({ wall, idx, from: 0, len: wallLengthMm(wall) }))
       .filter(({ wall }) => wall.roomIds.length === 2 && wall.roomIds.includes(a.room.id) && wall.roomIds.includes(b.room.id))
+
+    const involvesCircle = a.room.footprintKind === 'circle' || b.room.footprintKind === 'circle'
+    const minSharedMm = involvesCircle ? PARTY_DOOR_CIRCLE_MIN_SHARED_MM : PARTY_DOOR_MIN_SHARED_MM
+    const minDoorWidthMm = involvesCircle ? PARTY_DOOR_CIRCLE_MIN_WIDTH_MM : PARTY_DOOR_MIN_WIDTH_MM
 
     let candidates = sharedCandidates
     if (!candidates.length) {
-      // Fallback for flush or overlapping rooms without topological shared roomIds.
-      candidates = nextWalls
-        .map((wall, idx) => {
-          if (wall.roomIds.length !== 1) return null
-          const ownerId = wall.roomIds[0]
-          if (ownerId !== a.room.id && ownerId !== b.room.id) return null
-          const targetRing = ownerId === a.room.id ? b.ring : a.ring
-          const overlap = segmentOverlapWithRingMm(wall.startMm, wall.endMm, targetRing, PARTY_DOOR_TOUCH_TOL_MM)
-          if (overlap < PARTY_DOOR_MIN_SHARED_MM) return null
-          return { wall, idx, len: overlap }
-        })
-        .filter((item): item is NonNullable<typeof item> => item !== null)
+      // Each visible chord of a tower and each disjoint interval of a concave room is a separate candidate.
+      const overlap = overlapArea > MIN_FUSION_OVERLAP_AREA_MM2
+      const mpA = [toClipPolygon(a.ring)], mpB = [toClipPolygon(b.ring)]
+      candidates = nextWalls.flatMap((wall, idx) => {
+        const owner = wall.roomIds[0]
+        if (wall.roomIds.length !== 1 || (owner !== a.room.id && owner !== b.room.id)) return []
+        const spans: Interval[] = []
+        if (overlap) {
+          spans.push(...classifyWallIntervals(wall, owner === a.room.id ? mpB : mpA).filter(s => s.location === 'inside'))
+        } else {
+          const flush = flushOverlap(wall.startMm, wall.endMm, owner === a.room.id ? b.ring : a.ring, PARTY_DOOR_TOUCH_TOL_MM)
+          if (flush) spans.push(flush)
+        }
+        return spans.filter(span => span.to - span.from >= minSharedMm)
+          .map(({ from, to }) => ({ wall, idx, from, len: to - from }))
+      })
     }
 
     if (!candidates.length) continue
-    // Skip if any divider wall already has a door.
-    if (candidates.some(({ wall }) => wall.openings.some(o => o.kind === 'door'))) continue
-
-    const sortedCandidates = candidates
-      .filter(({ wall }) =>
-        !wall.pinnedRelationKeys?.includes(fusionKey) &&
-        !wall.pinnedRelationKeys?.includes(doorKey),
-      )
-      .sort((x, y) => y.len - x.len || compareIds(x.wall.id, y.wall.id))
-
-    if (!sortedCandidates.length) continue
-    const chosen = sortedCandidates[0]
-    const wall = chosen.wall
-    const length = wallLengthMm(wall)
+    const trim = (divider: WallV2) => {
+      if (divider.roomIds.length !== 1 || overlapArea <= MIN_FUSION_OVERLAP_AREA_MM2) return
+      const ownA = divider.roomIds[0] === a.room.id
+      nextWalls = trimOppositePerimeter(nextWalls, ownA ? b.room.id : a.room.id, ownA ? a.ring : b.ring, wallSourceIds)
+    }
+    candidates.sort((x, y) => y.len - x.len || compareIds(x.wall.id, y.wall.id) || x.from - y.from)
+    const fixed = candidates.find(({ wall, from, len }) =>
+      reservedDoorWalls?.has(wallSourceIds.get(wall.id) ?? wall.id) ||
+      wall.pinnedRelationKeys?.some(key => key === doorKey || key === fusionKey) ||
+      wall.openings.some(o => o.kind === 'door' && o.centerOffsetMm >= from && o.centerOffsetMm <= from + len))
+    if (fixed) {
+      trim(fixed.wall)
+      continue
+    }
     const intent = intentOwnerRoom.autoDoorIntent ?? otherRoom.autoDoorIntent
     const style = intent?.style ?? 'archway'
     const desiredWidth = intent?.widthMm ?? 1000
     const sillMm = intent?.sillMm ?? 0
+    const chosen = candidates.map(({ wall, idx, from, len }) => {
+      if (wall.heightMm - sillMm < 100) return
+      const width = Math.min(desiredWidth, Math.floor(len - 100))
+      if (width < Math.min(minDoorWidthMm, desiredWidth)) return
+      const fit = clampOpeningOnWall(wall, from + len / 2, width)
+      if (!fit || fit.centerOffsetMm - fit.widthMm / 2 < from || fit.centerOffsetMm + fit.widthMm / 2 > from + len) return
+      return { wall, idx, fit }
+    }).find(item => item !== undefined)
+    if (!chosen) continue
+    const { wall, fit } = chosen
     const maxHeight = Math.max(100, wall.heightMm - sillMm)
     const desiredHeight = intent?.heightMm ?? Math.min(2100, Math.max(100, wall.heightMm - 200))
     const heightMm = Math.min(desiredHeight, maxHeight)
-    const fit = clampOpeningOnWall(wall, length / 2, desiredWidth)
-    if (!fit || fit.widthMm < Math.min(PARTY_DOOR_MIN_WIDTH_MM, desiredWidth)) continue
 
     const opening: OpeningV2 = {
       id: `derived:${doorKey}`,
@@ -720,6 +764,7 @@ export function fuseOverlappingRooms(
       ...(intent?.swingDirection !== undefined && { swingDirection: intent.swingDirection }),
     }
     nextWalls[chosen.idx] = { ...wall, openings: [...wall.openings, opening] }
+    trim(wall)
     records.push({
       key: doorKey,
       kind: 'room-room-fusion',
@@ -910,6 +955,7 @@ export function solveRoomRoadAutoDoors(
   rooms: readonly RoomV2[],
   walls: readonly WallV2[],
   paths: readonly PathV2[],
+  occupied?: (wallId: Id) => boolean,
 ): AutoDoorStepResult {
   const roads = paths.filter(path => path.kind === 'road' && path.centerlineMm.length >= 2)
   if (!roads.length || !rooms.length || !walls.length) {
@@ -944,6 +990,7 @@ export function solveRoomRoadAutoDoors(
     // Preserve hand-authored rooms that already have an explicit exterior door unless autoDoor is explicitly true.
     if (room.autoDoor === undefined) {
       const hasAuthoredExteriorDoor = exteriorIndices.some(idx =>
+        occupied?.(nextWalls[idx].id) ||
         nextWalls[idx].openings.some(o => o.kind === 'door' && !o.id.startsWith('derived:')),
       )
       if (hasAuthoredExteriorDoor) continue
@@ -954,6 +1001,9 @@ export function solveRoomRoadAutoDoors(
     const style = intent?.style ?? 'single'
     const desiredWidthMm = intent?.widthMm ?? 1000
     const sillMm = intent?.sillMm ?? 0
+    const isCircleRoom = room.footprintKind === 'circle'
+    const minWallLengthMm = isCircleRoom ? MIN_AUTO_DOOR_CIRCLE_WALL_LENGTH_MM : MIN_AUTO_DOOR_WALL_LENGTH_MM
+    const minFittedWidthMm = isCircleRoom ? AUTO_DOOR_CIRCLE_MIN_FITTED_WIDTH_MM : AUTO_DOOR_MIN_FITTED_WIDTH_MM
 
     interface CandidateDoor {
       score: number
@@ -970,7 +1020,7 @@ export function solveRoomRoadAutoDoors(
       const wall = nextWalls[wallIdx]
       if (wall.pinnedRelationKeys?.includes(relationKey)) continue
       const length = wallLengthMm(wall)
-      if (length < MIN_AUTO_DOOR_WALL_LENGTH_MM) continue
+      if (length < minWallLengthMm) continue
       const ux = (wall.endMm.x - wall.startMm.x) / length
       const uy = (wall.endMm.y - wall.startMm.y) / length
       const { nx, ny } = wallOutwardNormal(wall, ring)
@@ -987,7 +1037,7 @@ export function solveRoomRoadAutoDoors(
       const tryCandidate = (roadId: Id, rawU: number, rawV: number, isEndpointApproach: boolean) => {
         if (rawV < AUTO_DOOR_MIN_V_MM) return
         const fit = clampOpeningOnWall(wall, clampNum(rawU, 0, length), desiredWidthMm)
-        if (!fit || fit.widthMm < Math.min(AUTO_DOOR_MIN_FITTED_WIDTH_MM, desiredWidthMm)) return
+        if (!fit || fit.widthMm < Math.min(minFittedWidthMm, desiredWidthMm)) return
         if (isCandidateDoorBlocked(wall.startMm, ux, uy, nx, ny, fit.centerOffsetMm, fit.widthMm, room.id, preparedRooms)) {
           return
         }
@@ -1074,6 +1124,9 @@ export function solveRoomRoadAutoDoors(
     if (!best) continue
     const chosen: CandidateDoor = best
     const wall = nextWalls[chosen.wallIdx]
+    // A suppressed door must not cause a new visible entrance, even on a
+    // different face. Score visible geometry first and discard the proposal.
+    if (occupied?.(wall.id)) continue
     const opening: OpeningV2 = {
       id: `derived:${relationKey}`,
       wallId: wall.id,
@@ -1184,6 +1237,7 @@ export function computeSlopeFoundations(
 export function solveRoomAndWallFusion(
   view: WorldViewV2,
   config: ResolvedRelationsConfigV2,
+  reservedDoorWalls?: ReadonlySet<Id>,
 ): RoomFusionResult {
   const wallSourceIds = new Map<Id, Id>()
   if (!config.enabled) {
@@ -1202,7 +1256,7 @@ export function solveRoomAndWallFusion(
   let foundations: DerivedFoundationV2[] = []
 
   if (config.autoRoomFusion) {
-    const fusion = fuseOverlappingRooms(rooms, walls)
+    const fusion = fuseOverlappingRooms(rooms, walls, reservedDoorWalls)
     rooms = fusion.rooms
     walls = fusion.walls
     records.push(...fusion.records)
@@ -1221,7 +1275,8 @@ export function solveRoomAndWallFusion(
   }
 
   if (config.autoRoadDoor) {
-    const doors = solveRoomRoadAutoDoors(rooms, walls, view.paths)
+    const doors = solveRoomRoadAutoDoors(rooms, walls, view.paths, reservedDoorWalls
+      ? id => reservedDoorWalls.has(wallSourceIds.get(id) ?? id) : undefined)
     walls = doors.walls
     records.push(...doors.records)
   }

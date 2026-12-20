@@ -107,6 +107,7 @@ export function propFillItem(prop: PropV2, weight?: number): FillItem | undefine
   } = prop
   return {
     category, name, sizeMm: { ...sizeMm }, layer, rotationDeg,
+    ...(prop.mirrored !== undefined && { mirrored: prop.mirrored }),
     ...(weight !== undefined && { weight }),
     ...(scale !== undefined && { scale }),
     ...(modelSeed !== undefined && { modelSeed }),

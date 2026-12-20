@@ -1,5 +1,7 @@
 import polygonClipping from 'polygon-clipping'
 import type { MultiPolygon, Polygon, Ring } from 'polygon-clipping'
+import { readBuildingRoomOverrides, type BuildingRoomOverridesV2 } from './building-attributes.js'
+import { layoutBuildingDetails } from './building-layout.js'
 import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js'
 import { publicTokenFootprint, usesAuthoredTokenTransform } from './map-token.js'
 import { resolveWorldRelations } from './relations/index.js'
@@ -54,9 +56,52 @@ function allPointsStrictlyMasked(points: readonly PointMm[], masks: readonly Res
   return points.length > 0 && points.every(pt => masks.some(mask => pointStrictlyInResolvedMask(mask, pt)))
 }
 
+/** Split at every edge, including concave notches and holes, then classify each open interval. */
+function maskedSpan(a: PointMm, b: PointMm, rings: PointMm[][], masked: (p: PointMm) => boolean, entire: boolean) {
+  const dx = b.x - a.x, dy = b.y - a.y
+  const cuts = [0, 1]
+  for (const ring of rings) for (let i = 0; i < ring.length; i++) {
+    const c = ring[i], d = ring[(i + 1) % ring.length]
+    const ex = d.x - c.x, ey = d.y - c.y
+    const determinant = dx * ey - dy * ex
+    if (!determinant) continue
+    const cx = c.x - a.x, cy = c.y - a.y
+    const t = (cx * ey - cy * ex) / determinant
+    const u = (cx * dy - cy * dx) / determinant
+    if (t > 0 && t < 1 && u >= 0 && u <= 1) cuts.push(t)
+  }
+  cuts.sort((u, v) => u - v)
+  for (let i = 1; i < cuts.length; i++) {
+    if (cuts[i] - cuts[i - 1] < 1e-10) continue
+    const t = (cuts[i] + cuts[i - 1]) / 2
+    if (masked({ x: a.x + dx * t, y: a.y + dy * t }) !== entire) return !entire
+  }
+  return entire
+}
+
 function prunePlayerMaskedRelations(view: WorldViewV2): WorldViewV2 {
   const derived = view.derivedRelations
-  if (!derived || !view.privacyMasks.length) return view
+  if (!view.privacyMasks.length) return view
+  // Keep authored doors in the relation solver so their removal cannot trigger a replacement.
+  // Strip both authored and derived apertures before layouts, assets and sightlines use the walls.
+  const strippedIds = new Set<Id>()
+  const rings = view.privacyMasks.flatMap(mask => [mask.outerMm, ...mask.holesMm])
+  const masked = (point: PointMm) => view.privacyMasks.some(mask => pointStrictlyInResolvedMask(mask, point))
+  const walls = view.walls.map(wall => {
+    if (!wall.openings.length) return wall
+    const dx = wall.endMm.x - wall.startMm.x, dy = wall.endMm.y - wall.startMm.y
+    const length = Math.hypot(dx, dy)
+    const at = (d: number) => ({ x: wall.startMm.x + dx * d / length, y: wall.startMm.y + dy * d / length })
+    const openings = wall.openings.filter(opening => {
+      const half = opening.widthMm / 2
+      const a = at(opening.centerOffsetMm - half), b = at(opening.centerOffsetMm + half)
+      if (!maskedSpan(a, b, rings, masked, true)) return true
+      strippedIds.add(opening.id)
+      return false
+    })
+    return openings.length === wall.openings.length ? wall : { ...wall, openings }
+  })
+  if (!derived) return strippedIds.size ? { ...view, walls } : view
 
   const derivedPathRecordIds = new Set(
     derived.records
@@ -67,7 +112,6 @@ function prunePlayerMaskedRelations(view: WorldViewV2): WorldViewV2 {
       .map(record => record.entityId),
   )
 
-  const strippedIds = new Set<Id>()
   const paths = view.paths.filter(path => {
     const isDerived = derivedPathRecordIds.has(path.id) || path.id.startsWith('derived:')
     if (isDerived && allPointsStrictlyMasked(path.centerlineMm, view.privacyMasks)) {
@@ -137,6 +181,7 @@ function prunePlayerMaskedRelations(view: WorldViewV2): WorldViewV2 {
 
   return {
     ...view,
+    walls,
     paths,
     derivedRelations: {
       records,
@@ -216,6 +261,7 @@ export function filterWorldForAudience(
     const { originMm, rleMm } = floor.heightfield
     visibleFloor.heightfield = { ...floor.heightfield, originMm: { ...originMm }, rleMm: rleMm.slice() }
   }
+  if (player) delete visibleFloor.terrainLandforms
   if (floor.environmentPaint) {
     const paint = floor.environmentPaint.filter(s => !player || s.visibility === 'public')
     if (paint.length) visibleFloor.environmentPaint = paint.map(s => ({ ...s, pointsMm: s.pointsMm.map(p => ({ ...p })) }))
@@ -241,6 +287,28 @@ export function filterWorldForAudience(
   const privateRoomIds = new Set(privateRooms.map(room => room.id))
   const hiddenRooms = privateRooms.filter(onFloor)
   const inHiddenRoom = (position: PointMm) => hiddenRooms.some(room => pointInPolygonMm(position, room.polygonMm))
+  const privatePoint = (floorId: Id, point: PointMm) => privateRooms.some(room => room.floorId === floorId && pointInPolygonMm(point, room.polygonMm))
+    || doc.privacyMasks.some(mask => mask.floorId === floorId && pointInPolygonMm(point, mask.polygonMm)
+      && (!mask.preservePublicRooms || !doc.rooms.some(room => room.floorId === floorId && room.visibility === 'public'
+        && pointInPolygonMm(point, room.polygonMm))))
+  const hiddenStorey = (room: WorldDocumentV2['rooms'][number]) => {
+    if (room.visibility !== 'public') return true
+    const blockers = [...privateRooms.filter(other => other.floorId === room.floorId).map(other => polygon(other.polygonMm)),
+      ...doc.privacyMasks.filter(mask => mask.floorId === room.floorId && !mask.preservePublicRooms).map(mask => polygon(mask.polygonMm))]
+    return blockers.length > 0 && polygonClipping.difference(polygon(room.polygonMm), ...blockers).length === 0
+  }
+  const privateOpeningIds = new Set<Id>()
+  // The solver only needs to know that a source wall already has an entrance.
+  // No hidden opening, position or reservation is attached to the public view.
+  const reservedDoorWalls = new Set<Id>()
+  if (player) for (const wall of doc.walls.filter(onFloor)) for (const item of wall.openings) {
+    if (item.secret && item.kind === 'door') reservedDoorWalls.add(wall.id)
+    const length = Math.hypot(wall.endMm.x - wall.startMm.x, wall.endMm.y - wall.startMm.y)
+    const t = item.centerOffsetMm / length
+    const position = { x: wall.startMm.x + (wall.endMm.x - wall.startMm.x) * t, y: wall.startMm.y + (wall.endMm.y - wall.startMm.y) * t }
+    if ((item.secret && !item.revealed) || (wall.roomIds.length && wall.roomIds.every(id => privateRoomIds.has(id)))
+      || privatePoint(wall.floorId, position)) privateOpeningIds.add(item.id)
+  }
   const visibleOccupant = (entity: { floorId: Id; visibility: string; roomId?: Id; positionMm: PointMm }) =>
     visibleOnFloor(entity) && (!player || ((entity.roomId === undefined || !privateRoomIds.has(entity.roomId))
       && !inHiddenRoom(entity.positionMm)))
@@ -248,7 +316,7 @@ export function filterWorldForAudience(
   function visibleRoof(original: RoofSpecV2): RoofSpecV2 {
     const roof = { ...original }
     const chimney = roof.chimneyPositionMm
-    if (chimney && (inHiddenRoom(chimney) || doc.props.some(prop => onFloor(prop)
+    if (chimney && (privatePoint(visibleFloor.id, chimney) || doc.props.some(prop => onFloor(prop)
       && prop.positionMm.x === chimney.x && prop.positionMm.y === chimney.y && !visibleOccupant(prop)))) {
       delete roof.chimneyPositionMm
       roof.hasChimney = false
@@ -264,6 +332,42 @@ export function filterWorldForAudience(
     const firstVisible = reduced ? visibleRooms[0]?.frontage : undefined
     const visible = { ...building, roomIds, wallStyle: firstVisible?.wallStyle ?? building.wallStyle,
       roof: visibleRoof(firstVisible?.roof ?? building.roof) }
+    if (building.profile) {
+      const profile = { ...building.profile }
+      delete profile.faceOverrides
+      delete profile.attachmentOverrides
+      delete profile.roomOverrides
+      const roomOverrides: Record<Id, BuildingRoomOverridesV2> = {}
+      for (const [index, id] of roomIds.entries()) {
+        const overrides = readBuildingRoomOverrides(building, id)
+        if (!overrides) continue
+        const room = publicRooms.find(item => item.id === id)!
+        const attachments = overrides.attachmentOverrides?.flatMap((item, i) => {
+          const openingSlot = /^auto:(?:door-lantern:(?:\d+):|flowerbox:(?:\d+):window-)(.+)$/.exec(item.id)
+          if (openingSlot && privateOpeningIds.has(openingSlot[1])) return []
+          const automatic = item.id.startsWith('auto:')
+          const edge = item.edgeIndex
+          const a = edge === undefined ? undefined : room.polygonMm[edge]
+          const b = edge === undefined ? undefined : room.polygonMm[(edge + 1) % room.polygonMm.length]
+          const ratio = item.alongRatio ?? 0.5
+          const position = item.positionMm ?? (a && b ? { x: a.x + (b.x - a.x) * ratio, y: a.y + (b.y - a.y) * ratio } : undefined)
+          if (position && privatePoint(room.floorId, position)) return automatic && !openingSlot
+            ? [{ id: item.id, kind: item.kind, deleted: true }] : []
+          return [automatic ? item : { ...item, id: `attachment:${i}` }]
+        })
+        const projected = { ...overrides, ...(attachments && { attachmentOverrides: attachments }) }
+        if (index === 0) {
+          if (projected.faceOverrides) profile.faceOverrides = projected.faceOverrides
+          if (projected.attachmentOverrides) profile.attachmentOverrides = projected.attachmentOverrides
+          delete projected.faceOverrides
+          delete projected.attachmentOverrides
+          if (Object.keys(projected).length) roomOverrides[id] = projected
+        }
+        else roomOverrides[id] = projected
+      }
+      if (Object.keys(roomOverrides).length) profile.roomOverrides = roomOverrides
+      visible.profile = profile
+    }
     if (reduced) {
       const packId = visibleRooms.every(room => room.packId === visibleRooms[0]?.packId) ? visibleRooms[0]?.packId : undefined
       if (packId === undefined) delete visible.packId
@@ -280,8 +384,13 @@ export function filterWorldForAudience(
   }
   const rooms = (player ? publicRooms : floorRooms).map(room => {
     const visible = visibleBuildingRef(room)
-    return player && visible.frontage?.roof.chimneyPositionMm
-      ? { ...visible, frontage: { ...visible.frontage, roof: visibleRoof(visible.frontage.roof) } } : visible
+    if (!player) return visible
+    const section = visible.storeySection
+    const above = section && !section.hasRoof ? doc.rooms.find(item => item.storeySection?.sourceRoomId === (section.sourceRoomId ?? room.id)
+      && item.storeySection?.storeyNumber === section.storeyNumber + section.storeys) : undefined
+    const covered = above && hiddenStorey(above)
+    return { ...visible, ...(section && { storeySection: { ...section, sourceRoomId: undefined, hasRoof: section.hasRoof || Boolean(covered) } }),
+      ...(visible.frontage?.roof.chimneyPositionMm && { frontage: { ...visible.frontage, roof: visibleRoof(visible.frontage.roof) } }) }
   })
   const walls = doc.walls.filter(onFloor).flatMap(wall => {
     if (!player) return [wall]
@@ -305,7 +414,19 @@ export function filterWorldForAudience(
     return [visibleBuildingRef(visible)]
   })
 
-  const paths = doc.paths.filter(visibleOnFloor)
+  const paths = doc.paths.filter(path => {
+    if (!visibleOnFloor(path)) return false
+    const link = path.stairConnection
+    if (!player || !link) return true
+    const from = doc.rooms.find(room => room.id === link.fromRoomId), to = doc.rooms.find(room => room.id === link.toRoomId)
+    if (from?.visibility !== 'public' || to?.visibility !== 'public') return false
+    const levels = new Set([from.floorId, to.floorId])
+    const rings = [...doc.privacyMasks, ...doc.rooms].filter(entity => levels.has(entity.floorId)).map(entity => entity.polygonMm)
+    const blocked = (point: PointMm) => privatePoint(from.floorId, point) || privatePoint(to.floorId, point)
+    return path.centerlineMm.every((point, i) => !blocked(point)
+      && (!i || !maskedSpan(path.centerlineMm[i - 1], point, rings, blocked, false)))
+  })
+    .map(path => player && path.stairConnection ? { ...path, stairConnection: undefined } : path)
 
   const masks = doc.privacyMasks.filter(onFloor)
   const publicRoomPolygons = publicRooms.map(room => polygon(room.polygonMm))
@@ -315,8 +436,13 @@ export function filterWorldForAudience(
     if (masks.length || visibleFloor.underlay) subjects.push(...hiddenRooms.map(room => polygon(room.polygonMm)))
     const [first, ...rest] = subjects
     let shapes = first ? polygonClipping.union(first, ...rest) : []
-    if (shapes.length && publicRoomPolygons.length && masks.some(mask => mask.preservePublicRooms)) {
-      shapes = polygonClipping.difference(shapes, ...publicRoomPolygons)
+    const preserve = masks.filter(mask => mask.preservePublicRooms).map(mask => polygon(mask.polygonMm))
+    if (shapes.length && publicRoomPolygons.length && preserve.length) {
+      // A room-preserving mask only opens the public parts of its own extent.
+      // Overlapping masks still honour a locally preserved public threshold.
+      const clear = polygonClipping.intersection(polygonClipping.union(preserve[0], ...preserve.slice(1)),
+        polygonClipping.union(publicRoomPolygons[0], ...publicRoomPolygons.slice(1)))
+      if (clear.length) shapes = polygonClipping.difference(shapes, clear)
     }
     // Resolved geometry has view-local IDs, so neither hidden room IDs nor source mask IDs carry through.
     privacyMasks = resolvedMasks(shapes, floor.id, 'mask')
@@ -409,14 +535,33 @@ export function filterWorldForAudience(
   }
 
   // Run spatial relations strictly AFTER audience filtering so hidden GM entities never affect player views.
-  let view = doc.relations?.enabled ? resolveWorldRelations(preView) : preView
-  if (player && view.privacyMasks.length && view.derivedRelations) {
+  let view = doc.relations?.enabled ? resolveWorldRelations(preView, reservedDoorWalls.size ? reservedDoorWalls : undefined) : preView
+  if (player && view.privacyMasks.length) {
     view = prunePlayerMaskedRelations(view)
   }
 
   // Collect embedded assets AFTER relations & privacy-mask pruning so visible derived assets are included
   // while assets referenced solely by hidden GM entities or masked derived geometry never leak.
   if (player) {
+    const buildings = view.buildings.map(building => {
+      if (!building.profile) return building
+      const profile = { ...building.profile }
+      const roomOverrides = { ...profile.roomOverrides }
+      for (const [index, id] of building.roomIds.entries()) {
+        const room = view.rooms.find(item => item.id === id)
+        const overrides = index === 0 ? profile : roomOverrides[id]
+        if (!room || !overrides?.attachmentOverrides?.some(item => item.id.startsWith('auto:'))) continue
+        const unaltered = { ...building, profile: { ...building.profile, attachmentOverrides: undefined,
+          roomOverrides: { ...roomOverrides, [id]: { ...roomOverrides[id], attachmentOverrides: [] } } } }
+        const slots = new Set(layoutBuildingDetails(view, room, unaltered).attachments.map(item => item.id))
+        const attachmentOverrides = overrides.attachmentOverrides.filter(item => !item.id.startsWith('auto:') || slots.has(item.id))
+        if (index === 0) profile.attachmentOverrides = attachmentOverrides
+        else roomOverrides[id] = { ...overrides, attachmentOverrides }
+      }
+      if (profile.roomOverrides) profile.roomOverrides = roomOverrides
+      return { ...building, profile }
+    })
+    view = { ...view, buildings }
     const referencedAssets = new Set<Id | undefined>()
     const addSurfaceRef = (ref: { source: 'pack' } | { source: 'embedded'; assetId: Id } | null | undefined) => {
       if (ref?.source === 'embedded') referencedAssets.add(ref.assetId)
@@ -452,8 +597,14 @@ export function filterWorldForAudience(
     if (visibleFloor.underlay) referencedAssets.add(visibleFloor.underlay.assetId)
     else if (floor.underlay) referencedAssets.delete(floor.underlay.assetId)
 
+    function withoutPinnedKeys<T extends { pinnedRelationKeys?: string[] }>(entity: T): T {
+      if (entity.pinnedRelationKeys === undefined) return entity
+      const cleaned = { ...entity }
+      delete cleaned.pinnedRelationKeys
+      return cleaned
+    }
     view = {
-      ...view,
+      ...view, walls: view.walls.map(withoutPinnedKeys), paths: view.paths.map(withoutPinnedKeys),
       assets: Object.fromEntries(Object.entries(doc.assets).filter(([id]) => referencedAssets.has(id))),
     }
   }

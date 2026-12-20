@@ -1,0 +1,82 @@
+.sw-direct-handles {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  user-select: none;
+  touch-action: none;
+  overflow: hidden;
+}
+.sw-handle-guides, .sw-handle-delta { position: absolute; inset: 0; pointer-events: none; }
+.sw-handle-guides {
+  fill: none;
+  stroke: #8ee7c7;
+  stroke-width: 1.6;
+  filter: drop-shadow(0 1px 1px #14262b);
+}
+.sw-handle-guides [data-guide="radius"] { stroke: #9cdef6; stroke-dasharray: 8 4; }
+.sw-handle-guides .sw-handle-grab {
+  pointer-events: stroke;
+  stroke: transparent;
+  stroke-width: 11;
+  stroke-dasharray: none;
+  cursor: grab;
+}
+.sw-handle-guides g:hover { stroke: #fff1cb; stroke-width: 2.5; }
+.sw-direct-handle {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: #15252eeb;
+  color: #9cdef6;
+  box-shadow: 0 1px 4px #0008;
+  font: 650 12px/1 system-ui, sans-serif;
+  cursor: grab;
+  touch-action: none;
+  pointer-events: auto;
+}
+.sw-direct-handle[data-kind="height"], .sw-direct-handle[data-kind="pitch"] { color: #ffdc89; }
+.sw-direct-handle[data-kind="rotate"], .sw-direct-handle[data-kind="scale"] { color: #8ee7c7; }
+.sw-direct-handle[data-kind^="flip"], .sw-direct-handle[data-kind="face"] {
+  border-radius: 7px;
+  cursor: pointer;
+  color: #ffe6c2;
+}
+.sw-direct-handle[data-kind="point"], .sw-direct-handle[data-kind="insert"], .sw-direct-handle[data-kind="attachment"] {
+  width: 18px;
+  height: 18px;
+  color: #ffe9a3;
+}
+.sw-direct-handle[data-kind="insert"] { cursor: crosshair; }
+.sw-direct-handle:hover, .sw-direct-handle:focus-visible, .sw-direct-handle[aria-pressed="true"] {
+  background: #fff1cb;
+  border-color: #322513;
+  color: #392308;
+  z-index: 1;
+}
+.sw-direct-handle:active { cursor: grabbing; }
+.sw-handle-value {
+  position: absolute;
+  background: #102027f5;
+  color: #ffeca9;
+  border: 1px solid #e6c084;
+  padding: 5px 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  width: max-content;
+  max-width: min(260px, 85%);
+  border-radius: 8px;
+  transform: translateX(-50%);
+  box-shadow: 0 2px 8px #0005;
+}
+.sw-handle-value[data-invalid] { color: #ffc1b6; border-color: #f78d7c; }
+@media (pointer: coarse) {
+  .sw-direct-handle { min-width: 28px; min-height: 28px; }
+}

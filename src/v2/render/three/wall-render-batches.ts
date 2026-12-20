@@ -261,9 +261,10 @@ export class WallRenderBatches {
   constructor(architecture: THREE.Group, private readonly tracker: ResourceTracker) {
     this.group.name = 'wall-render-batches'
     let wallCount = 0, roofCount = 0
-    for (const wall of architecture.children) {
+    const members = architecture.children.flatMap(child => child.name === 'building-facades' ? child.children : [child])
+    for (const wall of members) {
       const roof = wall.userData.roofGroup === true
-      if (!(wall instanceof THREE.Group) || (!roof && wall.name !== 'wall')) continue
+      if (!(wall instanceof THREE.Group) || (!roof && wall.name !== 'wall' && wall.userData.buildingFacade !== true)) continue
       const partsByDrawState = new Map<number, Part[]>()
       wall.updateWorldMatrix(false, true)
       const collect = (node: THREE.Object3D) => {

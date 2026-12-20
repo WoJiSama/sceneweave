@@ -1,7 +1,8 @@
-import type { BoundsMm, PointMm, TerrainHeightfieldV2 } from '@sceneweave/core'
+import type { BoundsMm, PointMm, TerrainHeightfieldV2, TerrainLandformStampV2 } from '@sceneweave/core'
 import { brushWeight, decodeHeightfieldRle, encodeHeightfieldRle, heightfieldDraft, paintTerrainDab, sampleHeightfieldMm, validateBrushProfile,
   type BrushProfile, type TerrainBrushMode } from './heightfield.js'
 import { reliefGrid } from './natural-relief.js'
+import { terrainContribution } from './landform-delta.js'
 
 export type Landform = 'ridge' | 'canyon' | 'cliff' | 'plateau' | 'basin' | 'riverbed'
 export interface TerrainSculptConfig extends BrushProfile {
@@ -9,6 +10,8 @@ export interface TerrainSculptConfig extends BrushProfile {
   radiusMm: number
   strengthMm: number
   targetElevationMm?: number
+  /** Keep an implicit plateau brush's soft centre when replaying its saved absolute elevation. */
+  softPlateau?: boolean
 }
 
 export type TerrainAnalysis = 'contours' | 'elevation' | 'slope' | 'off'
@@ -141,7 +144,7 @@ export function beginTerrainStroke(surface: SculptSurface, startMm: PointMm, con
   const exact = mode === 'flatten' && targetElevationMm !== undefined
   // Fit the interpolation cell inside the chosen footprint even at its corners.
   const coreMm = Math.min(cell, radiusMm / (exact && shape === 'square' ? 1 : exact && shape === 'diamond' ? 2 : Math.SQRT2))
-  const levelCore = exact || mode === 'slope' || (mode === 'plateau' && targetElevationMm !== undefined)
+  const levelCore = exact || mode === 'slope' || (mode === 'plateau' && targetElevationMm !== undefined && !config.softPlateau)
   const weights = isLandform(mode) || exact ? new Float64Array(source.length) : undefined
   const spacing = Math.ceil(Math.max(cell / 4, radiusMm * 0.2))
   let carry = 0
@@ -266,7 +269,24 @@ export function beginTerrainStroke(surface: SculptSurface, startMm: PointMm, con
     else dab(startMm)
     snapshot()
   }
-  return { base: grid, startMm, advance, get draft() { return draft } }
+  const firstDab = draft
+  let landform: TerrainLandformStampV2 | undefined
+  return {
+    base: grid, startMm, advance, get draft() { return draft },
+    /** Click-only round hill/plateau dabs have a centre and radius that can be edited. */
+    get landform() {
+      if (firstDab === grid || draft !== firstDab || radiusMm < 25 || radiusMm > 100_000
+        || shape === 'square' || shape === 'diamond' || (mode !== 'raise' && mode !== 'plateau')) return
+      if (landform) return landform
+      const geometry = { centerMm: startMm, radiusMm, hardness: config.hardness ?? 0, falloff: config.falloff ?? 'smooth',
+        contribution: terrainContribution(grid, firstDab) }
+      if (mode === 'raise') landform = { ...geometry, kind: 'hill', heightMm: Math.min(100_000, strengthMm) }
+      else landform = { ...geometry, kind: 'plateau',
+        targetElevationMm: terrainElevation(targetElevationMm ?? (startHeight ?? 0) + strengthMm),
+        ...(targetElevationMm === undefined || config.softPlateau ? { softCore: true } : {}) }
+      return landform
+    },
+  }
 }
 
 export type TerrainStroke = ReturnType<typeof beginTerrainStroke>

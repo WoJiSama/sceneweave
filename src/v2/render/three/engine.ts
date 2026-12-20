@@ -6,6 +6,7 @@ import type { ArtStyle2D, AtmosphereLightingPreset, BoundsMm, BuildingStamp, Bui
 import { createTerrainProvider, getFluidSurfaceElevationMm, groundRain, groundWind, hasNonZeroHeightfield, isWindTree, mapLight, daylightTime,
   rainFieldSteps, reliefChanges, reliefTouchesWater, sameRainField, windowLights, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
 import { buildArchitectureSteps } from './architecture.js'
+import { visibleBuildingAnchors } from './building-anchors.js'
 import { onArchitectureDetail, prepareDetailPrograms } from './architecture-details.js'
 import { preloadBuildingDetails } from './arch-assets.js'
 import type { ArchitectureScene, ThreeThemePack } from './architecture.js'
@@ -99,6 +100,10 @@ export interface PickResult3D {
   kind: PickKind3D
   id: string
   wallId?: string
+  attachmentId?: string
+  edgeIndex?: number
+  grabPositionMm?: PointMm
+  elevationMm?: number
 }
 
 const PICK_PRIORITY: Record<PickKind3D, number> = {
@@ -111,10 +116,21 @@ const PICK_PRIORITY: Record<PickKind3D, number> = {
   terrainArea: 6,
 }
 
-function isValidPickTarget(value: unknown): value is PickResult3D {
-  if (!value || typeof value !== 'object') return false
+function readPickTarget(value: unknown, gm: boolean): PickResult3D | undefined {
+  if (!value || typeof value !== 'object') return
   const candidate = value as Record<string, unknown>
-  return typeof candidate.kind === 'string' && candidate.kind in PICK_PRIORITY && typeof candidate.id === 'string' && candidate.id.length > 0
+  if (typeof candidate.id !== 'string' || !candidate.id.length) return
+  if (candidate.kind === 'buildingFace' || candidate.kind === 'buildingAttachment') {
+    if (!gm || typeof candidate.roomId !== 'string' || !Number.isInteger(candidate.edgeIndex)) return
+    return {
+      kind: 'room', id: candidate.roomId, edgeIndex: candidate.edgeIndex as number,
+      ...(candidate.kind === 'buildingAttachment' && {
+        attachmentId: candidate.id, grabPositionMm: candidate.grabPositionMm as PointMm | undefined,
+        elevationMm: candidate.elevationMm as number | undefined,
+      }),
+    }
+  }
+  if (typeof candidate.kind === 'string' && Object.hasOwn(PICK_PRIORITY, candidate.kind)) return value as PickResult3D
 }
 
 /**
@@ -137,9 +153,7 @@ export function resolvePickHits3D(
 
     if (object instanceof THREE.InstancedMesh && instanceId !== undefined) {
       const list = object.userData.pickInstances
-      if (Array.isArray(list) && isValidPickTarget(list[instanceId])) {
-        target = list[instanceId]
-      }
+      if (Array.isArray(list)) target = readPickTarget(list[instanceId], options.audience === 'gm')
     }
 
     for (let node: THREE.Object3D | null = object; node; node = node.parent) {
@@ -149,11 +163,9 @@ export function resolvePickHits3D(
       }
       if (node.userData.lightProxy) isLightProxy = true
       if (node.userData.archwayHitbox) isArchwayHitbox = true
-      if (!target && isValidPickTarget(node.userData.pickTarget)) {
-        target = node.userData.pickTarget
-      }
-      const isOpeningGlb = isValidPickTarget(node.userData.pickTarget) && node.userData.pickTarget.kind === 'opening'
-      if (node.userData.ignorePlacement && !isLightProxy && !isArchwayHitbox && !isOpeningGlb) {
+      target ??= readPickTarget(node.userData.pickTarget, options.audience === 'gm')
+      const isOpeningGlb = target?.kind === 'opening'
+      if (node.userData.ignorePlacement && !isLightProxy && !isArchwayHitbox && !isOpeningGlb && target?.edgeIndex == null) {
         visible = false
         break
       }
@@ -177,12 +189,16 @@ export function resolvePickHits3D(
     candidates.push({
       target,
       distance: Number.isFinite(distance) ? distance : Infinity,
-      priority: PICK_PRIORITY[target.kind],
+      priority: options.audience === 'gm' && target.edgeIndex != null ? (target.attachmentId ? -2 : -1) : PICK_PRIORITY[target.kind],
     })
   }
   if (!candidates.length) return null
-  candidates.sort((a, b) => a.priority - b.priority || a.distance - b.distance)
-  const winner = candidates[0].target
+  // The old priority order can see through walls. Detail editing must hit the visible surface.
+  const nearest = candidates.reduce((d, hit) => Math.min(d, hit.distance), Infinity)
+  const eligible = candidates.filter(hit => hit.priority >= 0 || hit.distance <= nearest + .015)
+  eligible.sort((a, b) => a.priority - b.priority || a.distance - b.distance)
+  const winner = eligible[0].target
+  if (options.audience === 'gm' && winner.kind === 'room' && winner.edgeIndex != null) return { ...winner }
   return winner.wallId !== undefined ? { kind: winner.kind, id: winner.id, wallId: winner.wallId } : { kind: winner.kind, id: winner.id }
 }
 
@@ -227,7 +243,7 @@ interface EngineOptions {
   quality?: ThreeQuality
   surfaceTextureMode?: SurfaceTextureMode
   onSelect?: (hit: SelectedEntity3D | null) => void
-  onPick?: (hit: PickResult3D | null) => void
+  onPick?: (hit: PickResult3D | null, additive?: boolean) => void
 }
 
 type Atmosphere = ReturnType<typeof atmosphereState>
@@ -973,7 +989,7 @@ export class SceneweaveThreeEngine {
   private readonly observer?: ResizeObserver
   private quality: ThreeQuality
   private readonly onSelect?: (hit: SelectedEntity3D | null) => void
-  private readonly onPick?: (hit: PickResult3D | null) => void
+  private readonly onPick?: (hit: PickResult3D | null, additive?: boolean) => void
   private readonly sky = buildSky(this.tracker)
   private readonly fog = new THREE.Fog('#d0d6d9', 35, 110)
   private readonly sun = new THREE.DirectionalLight('#fff1d7', 2)
@@ -1018,6 +1034,8 @@ export class SceneweaveThreeEngine {
   private readonly cleanup: Generator<void>[] = []
   private preparingSettings?: AbortSignal
   private viewGeneration = 0
+  private viewportRevision = 0
+  private readonly viewportListeners = new Set<() => void>()
   /** Can be newer than the geometry after a lightweight host edit. */
   private layerView: WorldViewV2 | null = null
   private readonly layers = new Map<() => void, ThreeLayerHandleV2>()
@@ -1598,6 +1616,8 @@ export class SceneweaveThreeEngine {
     const view = this.layerView
     if (view) this.visitLayers(layer => { if (this.layerView === view) layer.sync(view) })
     this.syncUnbatchedProps()
+    this.viewportRevision++
+    for (const listener of this.viewportListeners) listener()
   }
 
   private visitLayers(visit: (layer: ThreeLayerHandleV2) => void): void {
@@ -2580,6 +2600,24 @@ export class SceneweaveThreeEngine {
     return previewPropTopDown(this.renderer, node, () => this.disposed || this.mounted?.props.get(id) !== node || cancelled())
   }
 
+  /** Project editor-only controls without attaching helpers to the export scene. */
+  getViewportCamera(): THREE.PerspectiveCamera { return this.camera }
+  getViewportCanvas(): HTMLCanvasElement { return this.renderer.domElement }
+  getViewportRevision(): number { return this.viewportRevision }
+  getBuildingAnchors(roomId: string) {
+    if (this.disposed || !this.mounted || this.mounted.view.audience !== 'gm') return
+    return visibleBuildingAnchors(this.mounted.group, this.camera, roomId)
+  }
+
+  observeViewport(listener: () => void): () => void {
+    this.controls.addEventListener('change', listener)
+    this.viewportListeners.add(listener)
+    return () => {
+      this.controls.removeEventListener('change', listener)
+      this.viewportListeners.delete(listener)
+    }
+  }
+
   getViewportRoot(): THREE.Object3D | null {
     return this.disposed ? null : (this.mounted?.group ?? null)
   }
@@ -2671,6 +2709,7 @@ export class SceneweaveThreeEngine {
     for (const unregister of this.layers.keys()) unregister()
     this.layerView = null
     this.controls.removeEventListener('change', this.clearPlacementPreview)
+    this.viewportListeners.clear()
     this.controls.dispose()
     if (this.pendingFloors) cancelBuild(this.pendingFloors)
     this.pendingFloors = undefined
@@ -2897,6 +2936,7 @@ export class SceneweaveThreeEngine {
     const { surfaces, view } = this.mounted
     // Natural floors share a breeze by default. Keep legacy animation on floors without grass.
     const { strength, angle, sway, motes } = this.visuals.wind
+    surfaces.architecture.updateWind(this.elapsed, this.wind, sway)
     this.mounted.treeShadow.update(this.visuals.light.canopy, this.sunDirection, this.wind, sway, this.elapsed, this.environmentAtlas)
     const breeze = surfaces.terrain.grass || strength !== 100 || angle || sway || motes ? this.wind : undefined
     for (const layer of this.weather) layer.update(this.elapsed, weatherBlend, this.mounted.bounds, surfaces.architecture.roofShelter, breeze)
@@ -3147,7 +3187,8 @@ export class SceneweaveThreeEngine {
     this.press = undefined
     if (!press || press.id !== event.pointerId || Math.hypot(event.clientX - press.x, event.clientY - press.y) > 5) return
     const hit = this.pickObjectAt(event.clientX, event.clientY)
-    this.onPick?.(hit)
+    if (event.shiftKey) this.onPick?.(hit, true)
+    else this.onPick?.(hit)
     if (!hit) {
       this.selectEntity(null)
       return

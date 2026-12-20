@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { filterWorldForAudience, hexCellCornersMm, isSimplePolygonMm, resolveVisuals, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
+import { filterWorldForAudience, hexCellCornersMm, isSimplePolygonMm, layoutBuildingDetails, resolveVisuals, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
   strokeFootprintMm, WorldStore } from '@sceneweave/core'
 import type { OpeningV2, PathV2, PointMm, PropV2, TerrainHeightfieldV2, WallV2, WorldDocumentV2 } from '@sceneweave/core'
 import { applyTerrainBrush, createEmptyHeightfield, encodeHeightfieldRle, localEnvironment, sampleHeightfieldMm } from '@sceneweave/terrain'
@@ -14,6 +14,7 @@ import { spriteBatch } from './sprite-batch.js'
 import { EnvironmentMotion2D } from './environment-motion.js'
 import { drawCameraMotion2D, renderWorldPositionPreview2D } from './renderer2d.js'
 import { canvasFluidField, paintFluid } from './fluid-paint.js'
+import { getBuildingDetails2D, previewBuildingPlan2D } from './building-appearance.js'
 
 const floorId = 'ground'
 const rectangle = (x0: number, y0: number, x1: number, y1: number): PointMm[] =>
@@ -1938,6 +1939,113 @@ describe('Canvas2D GM workspace layers and sightlines', () => {
     send('pointerup', { x: 1250, y: 1200 })
     expect(onMoveProp).toHaveBeenCalledWith(table.id, { x: 1250, y: 1200 })
     editor.dispose()
+  })
+
+  it('uses mirrored local coordinates and cancels a drag when its mirror changes', () => {
+    const onAddPropSightline = vi.fn()
+    const { editor, doc, send, strokes } = testEditor({ onAddPropSightline })
+    const start = { x: 900, y: 800 }, end = { x: 1050, y: 1300 }
+    const item = doc.props[0]
+    item.rotationDeg = 90
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setSightlineEditPropId(table.id)
+    send('pointerdown', start)
+    item.mirrored = true
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    send('pointerup', end)
+    expect(onAddPropSightline).not.toHaveBeenCalled()
+
+    send('pointerdown', start)
+    send('pointerup', end)
+    const local = [{ x: -100, y: -50 }, { x: 150, y: 25 }]
+    expect(onAddPropSightline).toHaveBeenCalledExactlyOnceWith(table.id, local)
+    item.sightlineSegmentsMm = [[local[0], local[1]]]
+    editor.setView(filterWorldForAudience(doc, 'gm'))
+    editor.setSelected(table)
+    expect(strokes).toContainEqual(expect.objectContaining({ path: [[900, 800], [1050, 1300]] }))
+    editor.dispose()
+  })
+})
+
+describe('Canvas2D building details', () => {
+  const frame = { centerMm: { x: 4300, y: 4000 }, zoomPxPerM: 100, widthPx: 860, heightPx: 800 }
+  const options = { showGrid: false, transparentBackground: true }
+  function decoratedTower() {
+    const initial = world()
+    const store = new WorldStore({ ...initial, buildings: [], rooms: [], walls: [], props: [], lights: [], notes: [], paths: [], privacyMasks: [] })
+    const tower = store.addRoundTower({ floorId, centerMm: { x: 4100, y: 3900 }, radiusMm: 2480 })!
+    store.updateRoom(tower.roomId, { purpose: 'district-exterior' })
+    store.updateBuildingProfile(tower.buildingId, { attachments: { towerPennant: true, pennantColor: '#ac8426' } })
+    store.setBuildingFaceOverride(tower.buildingId, 0, { tint: '#2b5e88', facadeStyle: 'half-timber' }, tower.roomId)
+    store.upsertBuildingAttachmentOverride(tower.buildingId, { id: 'ivy-test', kind: 'ivy', edgeIndex: 5, alongRatio: .5, color: '#928f15' }, tower.roomId)
+    return { store, tower }
+  }
+
+  it('draws round roof courses, per-face overrides and the shared attachment layout after both transforms', () => {
+    const { store, tower } = decoratedTower()
+    expect(store.rotateRooms([tower.roomId], 31)).toBe(true)
+    expect(store.flipRooms([tower.roomId], 'x')).toBe(true)
+    const view = filterWorldForAudience(store.getSnapshot(), 'gm', floorId)
+    const plan = layoutBuildingDetails(view, view.rooms[0], view.buildings[0])
+    expect(plan.faces.find(face => face.override?.tint === '#2b5e88')?.edgeIndex).toBe(14)
+    const roofFlag = plan.attachments.find(item => item.kind === 'pennant')!
+    const { ctx, fills, strokes } = recordingContext()
+    const arc = vi.spyOn(ctx, 'arc')
+    renderWorldView2D(ctx, view, frame, options)
+    expect(fills.map(fill => fill.color)).toEqual(expect.arrayContaining(['#ac8426', '#928f15']))
+    expect(strokes.some(stroke => stroke.color === '#2b5e88')).toBe(true)
+    expect(arc).toHaveBeenCalledWith(roofFlag.positionMm.x, roofFlag.positionMm.y, 66, 0, 2 * Math.PI)
+    expect(arc.mock.calls.filter(([x, y]) => x === 4100 && y === 3900).length).toBeGreaterThan(12)
+
+    const tactical = recordingContext()
+    renderWorldView2D(tactical.ctx, view, frame, { ...options, showBuildingRoofs: true, tacticalContrast: true })
+    expect(tactical.fills.some(fill => ['#ac8426', '#928f15'].includes(String(fill.color)))).toBe(false)
+    expect(tactical.strokes.some(stroke => stroke.color === '#2b5e88')).toBe(false)
+  })
+
+  it('translates the circular roof, wall spans and pinned pieces in a plan draft', () => {
+    const { store, tower } = decoratedTower()
+    store.upsertBuildingAttachmentOverride(tower.buildingId, { id: 'auto:pennant', kind: 'pennant', positionMm: { x: 3980, y: 4050 } })
+    const view = filterWorldForAudience(store.getSnapshot(), 'gm', floorId)
+    const room = view.rooms[0]
+    const delta = { x: 1250, y: -750 }
+    const move = ({ x, y }: PointMm) => ({ x: x + delta.x, y: y + delta.y })
+    const preview = previewBuildingPlan2D(view, room, room.polygonMm.map(move), delta)
+    const plan = getBuildingDetails2D(preview, preview.rooms[0])!
+    expect(preview.rooms[0].tower?.centerMm).toEqual(move(room.tower!.centerMm))
+    expect(plan.faces[0].spans[0].wallId).toBe(view.walls[0].id)
+    expect(plan.attachments.find(item => item.id === 'auto:pennant')?.positionMm).toEqual(move({ x: 3980, y: 4050 }))
+    expect(view.rooms[0].tower?.centerMm).toEqual({ x: 4100, y: 3900 })
+  })
+
+  it('keeps hidden and removed detailing out of player rasters and matches the plan render', async () => {
+    const { store, tower } = decoratedTower()
+    const privateRoom = store.addRoom({ floorId, polygonMm: rectangle(600, 600, 2600, 2800), visibility: 'gm' })!
+    store.updateRoom(privateRoom.roomId, { purpose: 'district-exterior' })
+    store.setBuildingFaceOverride(privateRoom.buildingId, 0, { tint: '#998322' })
+    const view = filterWorldForAudience(store.getSnapshot(), 'player', floorId)
+    const output = recordingContext()
+    let firstCanvas = true
+    vi.stubGlobal('document', { createElement: () => {
+      const ctx = firstCanvas ? output.ctx : null
+      firstCanvas = false
+      return { getContext: () => ctx }
+    } })
+    try {
+      await renderWorldView2DToCanvas(view, { ...options, boundsMm: { x: 0, y: 0, width: 8600, height: 8000 }, pixelPerMeter: 100 })
+      const preview = recordingContext()
+      renderWorldView2D(preview.ctx, view, frame, options)
+      expect(output.fills).toEqual(preview.fills)
+      expect(output.strokes).toEqual(preview.strokes)
+      expect(output.strokes.some(stroke => stroke.color === '#998322')).toBe(false)
+      expect(output.fills.some(fill => fill.color === '#928f15')).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    expect(store.deleteBuildingAttachmentOverride(tower.buildingId, 'ivy-test')).toBe(true)
+    const removed = recordingContext()
+    renderWorldView2D(removed.ctx, filterWorldForAudience(store.getSnapshot(), 'player'), frame, options)
+    expect(removed.fills.some(fill => fill.color === '#928f15')).toBe(false)
   })
 })
 

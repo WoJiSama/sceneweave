@@ -65,7 +65,7 @@ describe('terraced building placement', () => {
     const pierced = unit(5000)
     pierced.openings[0].edgeIndex = 3
     const invalid = unit(5000)
-    invalid.frontage!.storeys = 5 as 4
+    invalid.frontage!.storeys = 7 as 4
     for (const other of [house(5000), unit(5000, 1020), unit(5000, 1001), hidden, tall, pierced, invalid]) {
       expect(store.addBuildingsBatch([unit(0), other])).toEqual([])
       expect(store.getSnapshot()).toBe(before)

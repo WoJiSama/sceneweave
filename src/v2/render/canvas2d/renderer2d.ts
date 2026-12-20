@@ -1,5 +1,5 @@
 import { bridgeRailIds, getTacticalGrid, getTokenFootprintMm, hexCellCenterMm, hexCellCornersMm, isLayerHidden, isLayerLocked, measurePathDeckMm, projectFluidCenterlineMm,
-  pointInResolvedMask, propRotationAxes, resolveEntityPackId, resolveVisuals, transformPropSightlinesToWorldMm, withFloorHeightfield } from '@sceneweave/core'
+  pointInPolygonMm, pointInResolvedMask, propRotationAxes, resolveEntityPackId, resolveVisuals, transformPropSightlinesToWorldMm, withFloorHeightfield } from '@sceneweave/core'
 import type {
   ArtStyle2D, BoundsMm, DerivedJunctionV2, EmbeddedAssetV2, Id, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
   PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TownRoofTone, WallV2, WorldViewV2,
@@ -7,6 +7,7 @@ import type {
 import { localEnvironment, daylightTime, lightReach, windowLights, decodeHeightfieldRle, hasNonZeroHeightfield, isWindTree, mapLight, projectRoadEndsMm, roadLandingsMm, sampleHeightfieldNormal, terrainAreaOrder,
   usesNaturalSurfaceColor, inspectTerrain, terrainBandRaster, terrainColor, terrainRange, type TerrainAnalysis, type TerrainSculptConfig } from '@sceneweave/terrain'
 import { paintEnvironment } from './environment-paint.js'
+import { drawBuildingAttachments2D, drawBuildingFacade2D, drawBuildingRoofPattern2D, getBuildingDetails2D } from './building-appearance.js'
 import { daylightPainter } from './daylight.js'
 import { spriteBatch } from './sprite-batch.js'
 import { grassPainter, type GrassTuft } from './grass-paint.js'
@@ -42,7 +43,7 @@ export interface CanvasOverlayDrawContextV2 {
 
 export type CanvasOverlayDrawerV2 = (context: CanvasOverlayDrawContextV2) => void
 
-export type PropAppearance2D = Pick<PropV2, 'category' | 'packId' | 'rotationDeg' | 'sizeMm' | 'positionMm' | 'scale' | 'textureAssetId' | 'tint' | 'token'>
+export type PropAppearance2D = Pick<PropV2, 'category' | 'packId' | 'rotationDeg' | 'mirrored' | 'sizeMm' | 'positionMm' | 'scale' | 'textureAssetId' | 'tint' | 'token'>
 
 export interface SelectionHandle2D {
   kind: 'vertex' | 'midpoint' | 'start' | 'end' | 'opening-edge' | 'rotation' | 'scale'
@@ -106,7 +107,7 @@ export function computeSelectionHandles2D(view: WorldViewV2, selection: { kind: 
   switch (kind) {
     case 'room': {
       const room = view.rooms.find(room => room.id === id)
-      if (room && editable(room)) points = room.polygonMm
+      if (room && !room.tower && editable(room)) points = room.polygonMm
       break
     }
     case 'terrainArea': {
@@ -192,6 +193,8 @@ export interface Render2DOptions {
   /** Temporarily redraw the reference above floors in the host's 2D editor. */
   traceOverlay?: boolean
   tacticalContrast?: boolean
+  /** Opt in to roof views of editable buildings. Scenery units already show their roofs. */
+  showBuildingRoofs?: boolean
   entranceOpeningId?: Id
   showNaturalProtection?: boolean
   terrainAnalysis?: TerrainAnalysis
@@ -478,12 +481,18 @@ function townTheme2D(packId: string): TownTheme2D {
 }
 
 /** Exterior-only units keep a roof in plan view. An opened unit shows its actual floor and furnishings. */
-function drawExteriorRoof(ctx: Context, room: WorldViewV2['rooms'][number], palette: Palette, pixel: number, docPackId: string) {
+function drawExteriorRoof(ctx: Context, room: WorldViewV2['rooms'][number], palette: Palette, pixel: number, docPackId: string,
+  layout?: ReturnType<typeof getBuildingDetails2D>) {
   const { polygonMm: ring, frontage } = room
-  const tone = frontage?.roofTone
+  const tone = frontage?.roofTone ?? (layout?.roof.material === 'terracotta' ? 'clay'
+    : layout?.roof.material === 'wood-shingle' || layout?.roof.material === 'thatch' ? 'ochre' : 'slate')
   ctx.fillStyle = palette === palettes.lineArt ? palette.metal
-    : townTheme2D(resolveEntityPackId(room.packId, docPackId)).roof[tone ?? 'slate']
+    : townTheme2D(resolveEntityPackId(room.packId, docPackId)).roof[tone]
   ctx.fill()
+  if (layout) {
+    drawBuildingRoofPattern2D(ctx, room, layout, palette, pixel)
+    return
+  }
   if (ring.length !== 4 || frontage?.roof.style === 'flat') return
   ctx.save()
   ctx.clip()
@@ -2038,6 +2047,7 @@ function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DO
     ctx.translate(dx, dy)
   }
   ctx.rotate(prop.rotationDeg * DEG)
+  if (prop.mirrored) ctx.scale(1, -1)
   if (small) {
     const sprite = smallSymbol(ctx.canvas.ownerDocument, prop, style, Math.max(width, depth) * 1.12 / pixel, view.packId)
     ctx.imageSmoothingQuality = 'low'
@@ -2046,6 +2056,8 @@ function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DO
   if (dx || dy) {
     ctx.restore()
     ctx.rotate(prop.rotationDeg * DEG)
+  } else if (prop.mirrored) {
+    ctx.scale(1, -1)
   }
   if (tokenFootprint) drawTokenFootprint(ctx, tokenFootprint, pixel, selected)
   const hasTransformFrame = view.audience === 'gm' && selected && opts.previewOverlay?.handles?.some(handle => handle.kind === 'scale')
@@ -2962,6 +2974,7 @@ function drawScatter(ctx: Context, scatter: NonNullable<PreviewOverlay2D['scatte
       ctx.save()
       ctx.translate(prop.positionMm.x, prop.positionMm.y)
       ctx.rotate(prop.rotationDeg * DEG)
+      if (prop.mirrored) ctx.scale(1, -1)
       ctx.globalAlpha *= 0.45
       paintProp(ctx, prop, style, width, depth, texture(prop.textureAssetId), docPackId)
       ctx.restore()
@@ -3113,6 +3126,7 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
         ctx.translate(prop.positionMm.x, prop.positionMm.y)
         ctx.rotate(prop.rotationDeg * DEG)
         ctx.save()
+        if (prop.mirrored) ctx.scale(1, -1)
         ctx.globalAlpha = 0.62
         ctx.setLineDash([])
         paintProp(ctx, prop, style, width, depth, texture(prop.textureAssetId, !!prop.token), docPackId)
@@ -3672,13 +3686,36 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       ctx.restore()
     }
 
+    const buildingDetails = !tactical
+      ? rooms.flatMap(room => {
+        if (pixel > 85 && !options.showBuildingRoofs && room.purpose !== 'district-exterior') return []
+        const layout = getBuildingDetails2D(view, room, options.showBuildingRoofs)
+        return layout ? [{ room, layout }] : []
+      }) : []
+    const detailsByRoomId = new Map(buildingDetails.map(item => [item.room.id, item.layout]))
+    const hasExterior = (room: WorldViewV2['rooms'][number]) => {
+      const layout = detailsByRoomId.get(room.id)
+      return (room.purpose === 'district-exterior' || (!tactical && options.showBuildingRoofs && layout))
+        && room.storeySection?.hasRoof !== false && (layout?.roof.style ?? room.frontage?.roof.style) !== 'none'
+    }
+    const exteriorRooms = options.showBuildingRoofs && !tactical ? rooms.filter(hasExterior) : []
+    const underRoof = (point: PointMm) => exteriorRooms.some(room => pointInPolygonMm(point, room.polygonMm))
     for (const room of rooms) {
       ctx.save()
       scalePlacement(ctx, motion?.placement, room.id)
       ctx.beginPath()
       trace(ctx, room.polygonMm, true)
-      if (room.purpose === 'district-exterior') {
-        drawExteriorRoof(ctx, room, palette, pixel, view.packId)
+      if (hasExterior(room)) {
+        const layout = detailsByRoomId.get(room.id)
+        drawExteriorRoof(ctx, room, palette, pixel, view.packId, layout)
+        if (layout) {
+          ctx.save()
+          ctx.clip()
+          drawBuildingAttachments2D(ctx, layout, palette, pixel, style === 'lineArt', true)
+          ctx.restore()
+          ctx.beginPath()
+          trace(ctx, room.polygonMm, true)
+        }
       } else if (tactical) {
         ctx.fillStyle = surfaceTones(room.floorMaterial, 'lineArt')[0]
         ctx.fill()
@@ -3694,7 +3731,9 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       ctx.stroke()
       ctx.restore()
     }
-    for (const path of paths) if (path.kind === 'stairs' || path.kind === 'ramp') drawInclinedPath(ctx, path, style, pixel, surfaceArtwork(path.surfaceAssetRef))
+    for (const path of paths) if ((path.kind === 'stairs' || path.kind === 'ramp') && !path.centerlineMm.every(underRoof)) {
+      drawInclinedPath(ctx, path, style, pixel, surfaceArtwork(path.surfaceAssetRef))
+    }
     if (local) paintEnvironment(ctx, local, view.audience === 'gm' && !!motion?.shelterOverlay, settings.light.lamps)
     if (traceOverlay && underlay && underlayImage) {
       const { x, y, width, height } = underlay.boundsMm
@@ -3709,6 +3748,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     }
 
     const paint = (prop: PropV2, dx?: number, dy?: number, target = ctx) => {
+      if (underRoof(prop.positionMm)) return
       const tokenFootprint = prop.token && getTokenFootprintMm(prop.token, grid)
       const source = texture(prop.textureAssetId, !!prop.token)
       const image = source && trees?.crowns.has(prop) && 'naturalWidth' in source ? crownImage(ctx, source, prop, pixel) : source
@@ -3721,7 +3761,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       if (placing) target.restore()
     }
     if (trees) trees.paint(paint)
-    else if (motion && !transparent && props.length >= 256 &&
+    else if (motion && !transparent && !exteriorRooms.length && props.length >= 256 &&
       !options.bakedPropThumbnails?.size && !props.some(p => p.textureAssetId || p.token)) {
       // Props are ordered by layer. Placing a table underneath a large
       // canopy does not change a single tree or the order they are drawn in.
@@ -3752,7 +3792,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
         for (const prop of cached) {
           const { width, depth } = propFootprint(prop)
           const span = Math.max(width, depth)
-          if (style !== 'lineArt' && target.canvas.ownerDocument && span <= pixel * 22 && !prop.tint && isWindTree(prop) &&
+          if (style !== 'lineArt' && target.canvas.ownerDocument && span <= pixel * 22 && !prop.tint && !prop.mirrored && isWindTree(prop) &&
             !selectedIds.has(prop.id) && prop.id !== options.hoveredId) {
             if (!stamp) {
               target.save()
@@ -3779,6 +3819,14 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       const { minute, lamps } = settings.light
       motion.cache.walls.draw(ctx, [view.audience, walls, style, pixel, tactical, view.environment.timeOfDay, minute, lamps, view.derivedRelations?.fenceWallIds], paintWalls)
     } else paintWalls(ctx)
+    for (const { room, layout } of buildingDetails) {
+      if (pixel > 85) break
+      ctx.save()
+      scalePlacement(ctx, motion?.placement, room.id)
+      drawBuildingFacade2D(ctx, view, layout, palette, pixel, style === 'lineArt', Boolean(hasExterior(room)), !!room.tower)
+      drawBuildingAttachments2D(ctx, layout, palette, pixel, style === 'lineArt', false)
+      ctx.restore()
+    }
     if (!tactical) drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements)
     drawHighlights(ctx, view, visible, selectedIds, options.hoveredId, props, pixel, replacements, motion?.placement)
     if (drawers && cssToBitmap) {
@@ -3882,7 +3930,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
   }
 }
 
-export interface Raster2DOptions extends Pick<Render2DOptions, 'grid' | 'showGrid' | 'transparentBackground' | 'tacticalContrast' | 'entranceOpeningId'> {
+export interface Raster2DOptions extends Pick<Render2DOptions, 'grid' | 'showGrid' | 'transparentBackground' | 'tacticalContrast' | 'entranceOpeningId' | 'showBuildingRoofs'> {
   boundsMm?: BoundsMm
   longEdgePx?: number
   pixelPerMeter?: number
@@ -3943,8 +3991,8 @@ export async function renderWorldView2DToCanvas(view: WorldViewV2, options: Rast
   await textures.preload(Array.from(ids, id => id === undefined ? undefined : view.assets[id]))
   // Use the full integer bitmap when one axis ends between pixels at the requested scale.
   ctx.scale(bitmapWidth / widthPx, bitmapHeight / heightPx)
-  const { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId } = options
-  drawWorldView(ctx, exportView, viewport, { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId }, textures, surfaces)
+  const { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs } = options
+  drawWorldView(ctx, exportView, viewport, { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs }, textures, surfaces)
   textures.clear()
   return canvas
 }

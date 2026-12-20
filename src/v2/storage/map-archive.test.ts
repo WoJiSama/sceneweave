@@ -1,6 +1,6 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { describe, expect, it, vi } from 'vitest'
-import { createBlankWorld, getAssemblyFloors, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
+import { createBlankWorld, getAssemblyFloors, resolveBuildingProfile, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
 import { createProjectStorage, resolveMapLocation, type MapLinkV2 } from './project-db.js'
 import { exportMapArchive, importMapArchive, prepareMapArchive } from './map-archive.js'
 
@@ -41,6 +41,128 @@ async function atlas() {
 }
 
 describe('scoped map delivery', () => {
+  it('opens a sliced upper floor as independent editable buildings and retains linked storeys in a complete package', async () => {
+    const storage = createProjectStorage()
+    const source = new WorldStore(world('独立楼层归档'))
+    const rect = (x: number) => [{ x, y: 2000 }, { x: x + 7000, y: 2000 }, { x: x + 7000, y: 7600 }, { x, y: 7600 }]
+    const tower = source.addRoundTower({ floorId: 'ground', centerMm: { x: 5000, y: 5000 }, radiusMm: 2650 })!
+    const house = source.addRoom({ floorId: 'ground', polygonMm: rect(12_000), elevationMm: 400 })!
+    expect(source.updateBuildingProfile(tower.buildingId, {
+      storeys: 3, storeyHeightMm: 3200, facadeStyle: 'arched-stone', attachments: { towerPennant: true },
+    })).toBe(true)
+    expect(source.updateBuildingRoof(tower.buildingId, { style: 'spire', material: 'slate', pitchDeg: 61 })).toBe(true)
+    expect(source.setBuildingFaceOverride(tower.buildingId, 0, { tint: '#684c3a' }, tower.roomId)).toBe(true)
+    expect(source.upsertBuildingAttachmentOverride(tower.buildingId, {
+      id: 'auto:pennant', kind: 'pennant', positionMm: { x: 5020, y: 5000 }, pinned: true,
+    }, tower.roomId)).toBe(true)
+    const roof = { style: 'saltbox' as const, material: 'wood-shingle' as const, overhangMm: 320, pitchDeg: 36, ridgeAxis: 'x' as const }
+    expect(source.updateRoomFrontage(house.roomId, { storeys: 4, roofTone: 'sage', wallStyle: 'timber-cabin', roof })).toBe(true)
+    expect(source.updateBuildingProfile(house.buildingId, { storeys: 4, storeyHeightMm: 2800, saltboxSide: -1 })).toBe(true)
+    const upperTower = source.promoteStoreyToInteriorFloor(tower.roomId, 2)!
+    const upperHouse = source.promoteStoreyToInteriorFloor(house.roomId, 2)!
+    expect(upperHouse.floorId).toBe(upperTower.floorId)
+    const original = source.getSnapshot()
+    await storage.saveProject(original)
+    const read = async (floorId?: string) => {
+      const scope = floorId ? { kind: 'floor' as const, mapId: original.id, floorId } : { kind: 'map' as const, mapId: original.id }
+      return importMapArchive(exportMapArchive(await prepareMapArchive(storage, scope))).maps[0].doc
+    }
+
+    const doc = await read(upperTower.floorId)
+    const edit = new WorldStore(doc)
+    const upperTowerRoom = doc.rooms.find(room => room.id === upperTower.roomId)!
+    const upperHouseRoom = doc.rooms.find(room => room.id === upperHouse.roomId)!
+    const originalTower = original.rooms.find(room => room.id === tower.roomId)!
+    expect(upperTowerRoom).toMatchObject({ elevationMm: 3200, footprintKind: 'circle', tower: originalTower.tower })
+    expect(upperHouseRoom).toMatchObject({ elevationMm: 3200, frontage: { storeys: 3, roof, roofTone: 'sage' } })
+    expect(doc.rooms.every(room => !room.storeySection)).toBe(true)
+    expect(doc.paths).toEqual([])
+    const readProfile = (roomId: string) => {
+      const snapshot = edit.getSnapshot()
+      const room = snapshot.rooms.find(room => room.id === roomId)!
+      return resolveBuildingProfile(snapshot.buildings.find(building => building.id === room.buildingId), room)
+    }
+    expect(readProfile(upperTower.roomId)).toMatchObject({
+      storeys: 2, storeyHeightMm: 3200, facadeStyle: 'arched-stone',
+      faceOverrides: { 0: { tint: '#684c3a' } },
+      attachmentOverrides: [{ id: 'auto:pennant', positionMm: { x: 5020, y: 5000 } }],
+    })
+    expect(doc.buildings.find(building => building.id === upperTowerRoom.buildingId)!.roof).toMatchObject({
+      style: 'spire', material: 'slate', pitchDeg: 61,
+    })
+    expect(readProfile(upperHouse.roomId)).toMatchObject({ storeys: 3, storeyHeightMm: 2800, saltboxSide: -1 })
+    expect(edit.setBuildingStoreys(upperTowerRoom.buildingId!, 1)).toBe(true)
+    expect(readProfile(upperTower.roomId).storeys).toBe(1)
+    expect(readProfile(upperHouse.roomId).storeys).toBe(3)
+    expect(edit.undo()).toBe(true)
+    expect(readProfile(upperTower.roomId).storeys).toBe(2)
+    expect(edit.redo()).toBe(true)
+    expect(readProfile(upperTower.roomId).storeys).toBe(1)
+    expect(edit.updateBuildingProfile(upperTowerRoom.buildingId!, { storeys: 3, storeyHeightMm: 3500 })).toBe(true)
+    const converted = edit.promoteStoreyToInteriorFloor(upperTower.roomId, 2)!
+    expect(edit.getSnapshot().rooms.find(room => room.id === converted.roomId)).toMatchObject({
+      elevationMm: 6700, storeySection: { sourceRoomId: upperTower.roomId, storeyNumber: 2, storeys: 2 },
+    })
+    expect(edit.undo()).toBe(true)
+    expect(readProfile(upperTower.roomId)).toMatchObject({ storeys: 3, storeyHeightMm: 3500 })
+    expect(edit.redo()).toBe(true)
+    const stored = createProjectStorage()
+    const batch = importMapArchive(exportMapArchive({ containers: [], links: [], maps: [{ doc: edit.getSnapshot(), containerId: null }] }))
+    await stored.importDirectory(batch)
+    const saved = (await stored.loadProject(batch.maps[0].doc.id))!
+    expect(saved.paths.some(path => path.stairConnection?.toRoomId === converted.roomId)).toBe(true)
+    expect(() => new WorldStore(saved)).not.toThrow()
+
+    const ground = await read('ground')
+    expect(ground.rooms.every(room => !room.storeySection)).toBe(true)
+    expect(ground.paths).toEqual([])
+    expect(ground.rooms.map(room => resolveBuildingProfile(ground.buildings.find(building => building.id === room.buildingId), room).storeys))
+      .toEqual([1, 1])
+    expect(new WorldStore(ground).setBuildingStoreys(tower.buildingId, 2)).toBe(true)
+
+    const complete = await read()
+    expect(complete.rooms.map(room => room.storeySection)).toEqual(original.rooms.map(room => room.storeySection))
+    expect(complete.paths).toEqual(original.paths)
+    expect(new WorldStore(complete).setBuildingStoreys(tower.buildingId, 1)).toBe(false)
+  })
+
+  it('preserves other rooms in a shared building and opens legacy detached-floor packages', async () => {
+    const storage = createProjectStorage()
+    const source = new WorldStore(world('共墙分层归档'))
+    const rect = (x: number) => [{ x, y: 3000 }, { x: x + 6000, y: 3000 }, { x: x + 6000, y: 9000 }, { x, y: 9000 }]
+    const left = source.addRoom({ floorId: 'ground', polygonMm: rect(3000) })!
+    const right = source.addRoom({ floorId: 'ground', polygonMm: rect(9000) })!
+    expect(right.buildingId).toBe(left.buildingId)
+    expect(source.updateBuildingProfile(left.buildingId, { storeys: 3, storeyHeightMm: 3300 })).toBe(true)
+    expect(source.setBuildingFaceOverride(left.buildingId, 0, { tint: '#681234' }, left.roomId)).toBe(true)
+    expect(source.setBuildingFaceOverride(right.buildingId, 0, { tint: '#123468' }, right.roomId)).toBe(true)
+    const upper = source.promoteStoreyToInteriorFloor(left.roomId, 2)!
+    const original = source.getSnapshot()
+    await storage.saveProject(original)
+    const ground = importMapArchive(exportMapArchive(await prepareMapArchive(storage, {
+      kind: 'floor', mapId: original.id, floorId: 'ground',
+    }))).maps[0].doc
+    const profile = (room: typeof ground.rooms[number]) =>
+      resolveBuildingProfile(ground.buildings.find(building => building.id === room.buildingId), room)
+    expect(ground.buildings).toHaveLength(2)
+    expect(profile(ground.rooms.find(room => room.id === left.roomId)!)).toMatchObject({ storeys: 1, faceOverrides: { 0: { tint: '#681234' } } })
+    expect(profile(ground.rooms.find(room => room.id === right.roomId)!)).toMatchObject({ storeys: 3, faceOverrides: { 0: { tint: '#123468' } } })
+    const shared = ground.walls.find(wall => wall.roomIds.length === 2)!
+    expect(shared.roomIds).toEqual(expect.arrayContaining([left.roomId, right.roomId]))
+    expect(() => new WorldStore(ground)).not.toThrow()
+
+    const files = unzipSync(exportMapArchive(await prepareMapArchive(storage, {
+      kind: 'floor', mapId: original.id, floorId: upper.floorId,
+    })))
+    const manifest = JSON.parse(strFromU8(files['maps.json']))
+    manifest.maps[0].doc.rooms[0].storeySection = { storeyNumber: 2, storeys: 2, heightMm: 3300, hasRoof: true }
+    const oldDoc = importMapArchive(zipSync({ ...files, 'maps.json': strToU8(JSON.stringify(manifest)) })).maps[0].doc
+    const edit = new WorldStore(oldDoc)
+    expect(oldDoc.rooms[0].storeySection).toBeUndefined()
+    expect(edit.setBuildingStoreys(oldDoc.buildings[0].id, 1)).toBe(true)
+    expect(resolveBuildingProfile(edit.getSnapshot().buildings[0], edit.getSnapshot().rooms[0]).storeys).toBe(1)
+  })
+
   it('retains the scoped part of a building and remaps source provenance inside multi-map packages', async () => {
     const storage = createProjectStorage()
     const source = new WorldStore(world('地图包旅店'))

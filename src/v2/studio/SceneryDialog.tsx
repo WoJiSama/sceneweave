@@ -8,6 +8,7 @@ import { MAX_WOODLAND_TREES, planStreet, planWoodland, type StreetLot, type Stre
 import { MapPreview } from './MapPreview.js'
 import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import { drawStreetPreview, drawWoodlandPreview, sceneryFrame, terraceNames } from './scenery-preview.js'
+import { roofNames } from './roof-options.js'
 
 interface Props {
   engine?: SceneweaveThreeEngine
@@ -19,7 +20,6 @@ interface Props {
   onPlaced: (houses: boolean, expanded: boolean) => void
 }
 
-const roofNames = { gable: '双坡顶', hip: '四坡顶', flat: '平顶', none: '无顶' }
 const sides = { both: '两侧', left: '左侧', right: '右侧' } as const
 const species = { mixed: '混合林', 'broadleaf-tree': '阔叶林', 'pine-tree': '松林' } as const
 

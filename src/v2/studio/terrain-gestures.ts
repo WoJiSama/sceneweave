@@ -1,5 +1,5 @@
 import { useEffectEvent, useLayoutEffect, type RefObject } from 'react'
-import type { FloorV2, PointMm, TerrainHeightfieldV2 } from '@sceneweave/core'
+import type { FloorV2, PointMm, TerrainHeightfieldV2, TerrainLandformStampV2 } from '@sceneweave/core'
 import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import type { SceneweaveCanvas2DEditor } from '@sceneweave/render-canvas2d'
 import { beginTerrainStroke, inspectTerrain, type TerrainAnalysis, type TerrainSculptConfig, type TerrainStroke } from '@sceneweave/terrain'
@@ -14,7 +14,7 @@ interface GestureOptions {
   brush: TerrainSculptConfig
   analysis: TerrainAnalysis
   drag: boolean
-  onCommit: (heightfield: TerrainHeightfieldV2) => void
+  onCommit: (heightfield: TerrainHeightfieldV2, landform?: TerrainLandformStampV2) => void
   onError: (message: string) => void
   onRead: (reading?: TerrainReading) => void
 }
@@ -95,7 +95,7 @@ export function useTerrainGestures({ host, engine, floor, brush, analysis, drag,
       const draft = point ? stroke.advance(point, true) : stroke.draft
       cancel()
       if (event.type === 'pointerup') {
-        if (draft !== stroke.base) commit(draft)
+        if (draft !== stroke.base) commit(draft, stroke.landform)
         else if (brush.mode === 'slope' || brush.mode === 'cliff') report('斜坡与悬崖笔刷需要按住拖出方向。')
       }
     }

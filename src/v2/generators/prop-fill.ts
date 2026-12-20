@@ -16,7 +16,7 @@ export const FILL_VARIANT_SEEDS = [1, 5, 7, 11, 13, 17, 19, 23, 29, 31, 35, 39] 
 
 export type FillItem = Pick<PropV2, 'category' | 'sizeMm' | 'name' | 'layer'> & Partial<Pick<PropV2,
   'volumeKind' | 'modelSeed' | 'textureAssetId' | 'sideTextureAssetId' | 'modelAssetId' | 'isDecoration' | 'tint' |
-  'glow' | 'sightlineSegmentsMm' | 'scale' | 'rotationDeg' | 'fluidContact' | 'packId' | 'nameOrigin' |
+  'glow' | 'sightlineSegmentsMm' | 'scale' | 'rotationDeg' | 'mirrored' | 'fluidContact' | 'packId' | 'nameOrigin' |
   'packAssetId' | 'modelVariant'
 >> & { weight?: number }
 
@@ -58,14 +58,14 @@ function prepareItems(items: readonly FillItem[], maximumScale: number): Prepare
     const {
       category, sizeMm, name, layer, volumeKind, modelSeed, textureAssetId, sideTextureAssetId, modelAssetId,
       isDecoration, tint, glow, sightlineSegmentsMm, scale = 1, rotationDeg = 0, fluidContact, packId, nameOrigin,
-      packAssetId, modelVariant, weight = 1,
+      packAssetId, modelVariant, mirrored, weight = 1,
     } = item
     if (!Number.isFinite(weight) || weight <= 0 || !Number.isFinite(Math.hypot(sizeMm.width, sizeMm.depth) * scale * maximumScale)) continue
     const parsed = propSchema.safeParse({
       id: 'prototype', floorId: 'floor', visibility: 'public', positionMm: { x: 0, y: 0 }, elevationMm: 0,
       category, sizeMm, name, layer, volumeKind, modelSeed, textureAssetId, sideTextureAssetId, modelAssetId,
       isDecoration, tint, glow, sightlineSegmentsMm, scale, rotationDeg, fluidContact, packId, nameOrigin,
-      packAssetId, modelVariant,
+      packAssetId, modelVariant, ...(mirrored !== undefined && { mirrored }),
     })
     if (!parsed.success) continue
     const { id: _id, floorId: _floor, visibility: _visibility, positionMm: _position, elevationMm: _elevation, ...prototype } = parsed.data

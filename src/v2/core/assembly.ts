@@ -4,6 +4,7 @@ import {
 } from './assembly-geometry.js'
 import { assemblySceneryKeepIssue, collectUnmodifiedSceneryBindings, createSceneryBaseline, rebaseSceneryBindings, reconcileAssemblyScenery, remapSceneryBaseline, type AssemblySceneryMode } from './assembly-scenery.js'
 import { filterWorldForAudience, pointInPolygonMm, pointInResolvedMask } from './audience.js'
+import { mapBuildingOverridePositions, type BuildingRoomOverridesV2 } from './building-attributes.js'
 import { expandedBoundsMm } from './floor-bounds.js'
 import { transformFluidSettingsMm } from './fluid.js'
 import { getMapTokenAssetIds, getTokenFootprintMm } from './map-token.js'
@@ -228,10 +229,13 @@ function transformContent(content: AssemblyContent, point: (value: PointMm) => P
     return roof
   }
   return {
-    buildings: content.buildings.map(building => ({ ...building, roof: rotateRoof(building.roof) })),
+    buildings: content.buildings.map(building => ({ ...building, roof: rotateRoof(building.roof),
+      ...(building.profile && { profile: mapBuildingOverridePositions(building.profile, point) }) })),
     rooms: content.rooms.map(room => {
       const moved = height(polygon(room))
       if (room.frontage) moved.frontage = { ...room.frontage, roof: rotateRoof(room.frontage.roof) }
+      if (room.tower) moved.tower = { ...room.tower, centerMm: point(room.tower.centerMm),
+        ...(turns && { phaseDeg: ((room.tower.phaseDeg ?? 0) + turns * 90) % 360 }) }
       return moved
     }),
     walls: content.walls.map(wall => height({ ...wall, startMm: point(wall.startMm), endMm: point(wall.endMm) })),
@@ -334,6 +338,7 @@ function copyPlacement(
 
   const roomsById = new Map(source.rooms.map(room => [room.id, allocate('room')]))
   const buildingsById = new Map(source.buildings.map(building => [building.id, allocate('building')]))
+  const openingsById = new Map(source.walls.flatMap(wall => wall.openings.map(opening => [opening.id, allocate('opening')])))
   const unique = (ids: ReadonlyMap<Id, Id>, id?: Id): Id | undefined => {
     if (id === undefined) return undefined
     const mapped = ids.get(id)
@@ -362,19 +367,38 @@ function copyPlacement(
     return { ...prop, ...layerOnFloor(prop), id: sceneryIds.props.get(prop.id)!, roomId: unique(roomsById, prop.roomId), textureAssetId: asset(prop.textureAssetId),
       sideTextureAssetId: asset(prop.sideTextureAssetId), modelAssetId: asset(prop.modelAssetId), token, extras: undefined }
   }
+  function copyOverrides<T extends BuildingRoomOverridesV2>(value: T): T {
+    if (!value.attachmentOverrides) return value
+    const attachmentOverrides = value.attachmentOverrides.map(item => {
+      const slot = /^(auto:(?:door-lantern:\d+:|flowerbox:\d+:window-))(.+)$/.exec(item.id)
+      const openingId = slot && openingsById.get(slot[2])
+      return slot && openingId ? { ...item, id: slot[1] + openingId } : item
+    })
+    return { ...value, attachmentOverrides }
+  }
   const mapped: AssemblyContent = {
     buildings: source.buildings.map(building => ({ ...building, id: buildingsById.get(building.id)!, floorId: unique(floorsById, building.floorId)!,
-      roomIds: building.roomIds.map(id => unique(roomsById, id)!) })),
+      roomIds: building.roomIds.map(id => unique(roomsById, id)!),
+      ...(building.profile && { profile: { ...copyOverrides(building.profile),
+        ...(building.profile.roomOverrides && { roomOverrides: Object.fromEntries(Object.entries(building.profile.roomOverrides).flatMap(([id, overrides]) => {
+          const mappedRoom = roomsById.get(id)
+          return mappedRoom ? [[mappedRoom, copyOverrides(overrides)]] : []
+        })) }) } }) })),
     rooms: source.rooms.map(room => ({ ...room, ...layerOnFloor(room), id: roomsById.get(room.id)!,
-      buildingId: unique(buildingsById, room.buildingId), floorTextureAssetId: asset(room.floorTextureAssetId) })),
+      buildingId: unique(buildingsById, room.buildingId), floorTextureAssetId: asset(room.floorTextureAssetId),
+      ...(room.storeySection && { storeySection: { ...room.storeySection, sourceRoomId: unique(roomsById, room.storeySection.sourceRoomId) } }) })),
     walls: source.walls.map(wall => {
       const entity = identity(wall, 'wall')
       if (wall.layerId === undefined && wall.roomIds.length) entity.layerId = undefined
       return { ...wall, ...entity, buildingId: unique(buildingsById, wall.buildingId), roomIds: wall.roomIds.map(id => unique(roomsById, id)!),
-        openings: wall.openings.map(opening => ({ ...opening, id: allocate('opening'), wallId: entity.id })) }
+        openings: wall.openings.map(opening => ({ ...opening, id: openingsById.get(opening.id)!, wallId: entity.id })) }
     }),
     terrainAreas: source.terrainAreas.map(area => ({ ...area, ...identity(area, 'terrain'), textureAssetId: asset(area.textureAssetId) })),
-    paths: source.paths.map(path => ({ ...path, ...identity(path, 'path') })),
+    paths: source.paths.map(path => {
+      const fromRoomId = path.stairConnection && roomsById.get(path.stairConnection.fromRoomId)
+      const toRoomId = path.stairConnection && roomsById.get(path.stairConnection.toRoomId)
+      return { ...path, ...identity(path, 'path'), stairConnection: fromRoomId && toRoomId ? { fromRoomId, toRoomId } : undefined }
+    }),
     props: source.props.map(copyProp),
     lights: source.lights.map(light => ({ ...light, ...identity(light, 'light'), roomId: unique(roomsById, light.roomId) })),
     privacyMasks: source.privacyMasks.map(mask => ({ ...mask, ...identity(mask, 'mask') })),

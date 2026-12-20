@@ -22,6 +22,7 @@ import type {
 import type { UnifiedAssetEntry } from '../asset-catalog-types.js'
 import { STUDIO_PACK_LABELS } from '../pack-registry.js'
 import { terraceNames, townTones } from '../scenery-preview.js'
+import { defaultPitchDeg, roofStyles as ROOF_STYLE_LABELS, townRoofStyles as TOWN_ROOF_STYLE_LABELS } from '../roof-options.js'
 import { AssetPickerField } from './AssetPickerField.js'
 import { LengthField, NumberField } from './LengthField.js'
 
@@ -44,19 +45,6 @@ const TOWN_WALL_LABELS: Readonly<Record<WallStyleKind, string>> = {
   'tavern-masonry': '石砌墙裙',
   'ruins-stone': '风化石砌',
   'timber-cabin': '原木叠墙',
-}
-
-const ROOF_STYLE_LABELS: Readonly<Record<RoofStyle, string>> = {
-  gable: '双坡',
-  hip: '四坡',
-  flat: '平顶',
-  none: '无顶',
-}
-
-const TOWN_ROOF_STYLE_LABELS: Readonly<Record<RoofStyle, string>> = {
-  ...ROOF_STYLE_LABELS,
-  flat: '栏杆天台',
-  hip: '四坡尖顶',
 }
 
 const ROOF_MATERIAL_LABELS: Readonly<Record<RoofMaterialKind, string>> = {
@@ -103,6 +91,7 @@ function resolveSurfaceSelectionId(
 export interface RoomInspectorProps {
   room: RoomV2
   building?: BuildingV2
+  buildingControls?: ReactNode
   isTownFrontage?: boolean
   rowUnits?: readonly RoomV2[]
   grid: TacticalGridV2
@@ -135,6 +124,7 @@ export interface RoomInspectorProps {
 export function RoomInspector({
   room,
   building,
+  buildingControls,
   isTownFrontage = false,
   rowUnits,
   grid,
@@ -225,6 +215,9 @@ export function RoomInspector({
           </select>
         </label>
 
+        {buildingControls && <fieldset className="sw-locked-fields" disabled={locked || buildingLocked}>
+          {buildingControls}
+        </fieldset>}
         {connectionsSlot}
 
         {onFurnish && (
@@ -360,11 +353,8 @@ export function RoomInspector({
         </div>
 
         {(building || room.frontage) && activeRoof && (
-          <details className="sw-collapsible-section">
-            <summary className="sw-collapsible-summary">
-              <span>{room.frontage ? '本户外观' : '建筑 / 屋顶 / 立面外观'}</span>
-              <ChevronDown size={14} aria-hidden="true" />
-            </summary>
+          <section className="sw-panel-section">
+            <h3>{room.frontage ? '本户外观' : '屋顶与墙面'}</h3>
             <div className="sw-collapsible-body" style={{ paddingTop: 8 }}>
               <fieldset className="sw-locked-fields" disabled={locked || buildingLocked}>
                 {building && onUpdateBuilding && (
@@ -423,15 +413,15 @@ export function RoomInspector({
 
                 {room.frontage && (
                   <>
-                    <label className="sw-field">
+                    {!buildingControls && <label className="sw-field">
                       <span>外观层数</span>
                       <select
                         value={room.frontage.storeys}
                         onChange={event => updateFrontage({ storeys: Number(event.currentTarget.value) as FrontageV2['storeys'] })}
                       >
-                        {[1, 2, 3, 4].map(n => <option key={n} value={n}>{n} 层</option>)}
+                        {[1, 2, 3, 4, 5, 6].map(n => <option key={n} value={n}>{n} 层</option>)}
                       </select>
-                    </label>
+                    </label>}
                     <label className="sw-field">
                       <span>本户墙面</span>
                       <select
@@ -468,7 +458,7 @@ export function RoomInspector({
                       const style = event.currentTarget.value as RoofStyle
                       updateRoof({
                         style,
-                        pitchDeg: style === 'hip' ? 60 : style === 'gable' ? 35 : 0,
+                        pitchDeg: defaultPitchDeg(style),
                       })
                     }}
                   >
@@ -478,7 +468,7 @@ export function RoomInspector({
                   </select>
                 </label>
 
-                {room.frontage && isTownFrontage && activeRoof.style === 'flat' && (
+                {room.frontage && isTownFrontage && (activeRoof.style === 'flat' || activeRoof.style === 'terrace') && (
                   <label className="sw-field">
                     <span>天台布置</span>
                     <select
@@ -493,7 +483,7 @@ export function RoomInspector({
                   </label>
                 )}
 
-                {(activeRoof.style === 'gable' || activeRoof.style === 'hip') && (
+                {defaultPitchDeg(activeRoof.style) > 0 && (
                   <>
                     {room.frontage && isTownFrontage ? (
                       <div className="sw-length-field">
@@ -599,14 +589,14 @@ export function RoomInspector({
                       </div>
                     </div>
 
-                    <label className="sw-check">
+                    {!buildingControls && <label className="sw-check">
                       <input
                         type="checkbox"
                         checked={activeRoof.hasChimney ?? false}
                         onChange={event => updateRoof({ hasChimney: event.currentTarget.checked })}
                       />
                       <span>烟囱</span>
-                    </label>
+                    </label>}
                   </>
                 )}
 
@@ -665,7 +655,7 @@ export function RoomInspector({
                 </div>
               </fieldset>
             </div>
-          </details>
+          </section>
         )}
 
         <details className="sw-collapsible-section">

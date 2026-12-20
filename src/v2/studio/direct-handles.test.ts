@@ -1,0 +1,92 @@
+import { describe, expect, it } from 'vitest'
+import { createBlankWorld, filterWorldForAudience, layoutBuildingDetails, WorldStore } from '@sceneweave/core'
+import { hitTestRectWorldView2D, togglePlanSelection, type HitResult2D } from '@sceneweave/render-canvas2d'
+import { applyBuildingEdit, newAttachment } from './building-edit.js'
+import { buildDirectHandles, type DragInput } from './direct-handles.js'
+import type { HandleProjection } from './handle-projection.js'
+
+const projection: HandleProjection = {
+  project: p => ({ x: p.x / 10, y: p.y / 10 }),
+  unproject: p => ({ x: p.x * 10, y: p.y * 10 }),
+  verticalDelta: (_, __, a, b) => 10 * (a.y - b.y), width: 1200, height: 900,
+}
+const initial: DragInput = {
+  from: { x: 5000, y: 3000 }, to: { x: 6000, y: 3000 }, dyMm: 0, shiftKey: false, ctrlKey: false, altKey: false,
+}
+
+function setup() {
+  const store = new WorldStore(createBlankWorld())
+  const floorId = store.getSnapshot().floors[0].id
+  const layerId = store.addLayer('东翼')!
+  function add(x: number, layerId?: string): HitResult2D {
+    const room = store.addRoom({ floorId, layerId, polygonMm: [
+      { x, y: 1000 }, { x: x + 4000, y: 1000 }, { x: x + 4000, y: 5000 }, { x, y: 5000 },
+    ] })!
+    return { kind: 'room', id: room.roomId }
+  }
+  const left = add(1000), right = add(5000, layerId)
+  const getView = (player = false) => filterWorldForAudience(store.getSnapshot(), player ? 'player' : 'gm')
+  const handles = (selection = [left], player = false) => buildDirectHandles({
+    doc: store.getSnapshot(), view: getView(player), selection, buildingLocked: false,
+  }, projection, true)
+  return { store, handles, getView, left, right, layerId }
+}
+
+describe('shared plan and sandbox controls', () => {
+  it('includes only enclosed rooms in a host marquee and edits the group as a unit', () => {
+    const { store, left, right, getView, handles, layerId } = setup()
+    const enclosed = { x: 1000, y: 1000, width: 8000, height: 4000 }
+    expect(hitTestRectWorldView2D(getView(), enclosed)).toEqual([left, right])
+    expect(hitTestRectWorldView2D(getView(), { ...enclosed, width: 7999 })).toEqual([left])
+    expect(hitTestRectWorldView2D(getView(true), enclosed)).toEqual([])
+    expect(togglePlanSelection([left, right], left)).toEqual([right])
+    const group = togglePlanSelection([left], right)
+    expect(handles(group, true)).toEqual([])
+    const scale = handles(group).find(h => h.kind === 'scale')!
+    const before = store.getSnapshot()
+    expect(scale.change!({ ...initial, from: { x: 7000, y: 3000 } }).action!(store)).toBe(true)
+    expect(store.getSnapshot().rooms[1].polygonMm[1].x).toBe(7000)
+    expect(store.undo() && store.getSnapshot()).toBe(before)
+    expect(store.updateLayer(layerId, { locked: true })).toBe(true)
+    expect(handles(group)).toEqual([])
+    // These rooms share a wall, so locking one also protects their building.
+    expect(handles([left])).toEqual([])
+    expect(store.updateLayer(layerId, { locked: false })).toBe(true)
+    expect(handles([left]).length).toBeGreaterThan(0)
+  })
+
+  it('reports the dimensions and rejects a collapsed edge without changing the selection or history', () => {
+    const { store, handles } = setup()
+    const edge = handles().find(handle => handle.key === 'edge-3')!
+    const before = store.getSnapshot()
+    const shrink = edge.change!(initial)
+    expect(shrink.text).toContain('3 × 4.0 米')
+    expect(store.previewCommand(shrink.action!)).toHaveProperty('doc')
+    const collapse = edge.change!({ ...initial, to: { x: 10000, y: 3000 } })
+    expect(store.previewCommand(collapse.action!)).toHaveProperty('error')
+    expect(store.getSnapshot()).toBe(before)
+  })
+
+  it('retains the ID, colour and room of an added piece across a mirror, removal and undo', () => {
+    const { store, getView } = setup()
+    const view = getView(), room = view.rooms[0], building = view.buildings[0]
+    const layout = layoutBuildingDetails(view, room, building)
+    const item = newAttachment(view, room, building, layout, 'flowerbox', 0)!
+    expect(item?.id).toBe('added-1')
+    expect(applyBuildingEdit(store, room, building, { kind: 'attachment', item: { ...item, color: '#86209c' } })).toBe(true)
+    const piece = (index = 0) => {
+      const current = getView()
+      const member = current.rooms[index]
+      const owner = current.buildings.find(b => b.id === member.buildingId)!
+      return layoutBuildingDetails(current, member, owner).attachments.find(a => a.id === item.id)
+    }
+    expect(store.flipRooms([room.id], 'x')).toBe(true)
+    expect(piece()).toMatchObject({ color: '#86209c', pinned: true })
+    expect(piece(1)).toBeUndefined()
+    const snapshot = store.getSnapshot()
+    expect(store.deleteBuildingAttachmentOverride(building.id, item.id, room.id)).toBe(true)
+    expect(piece()).toBeUndefined()
+    expect(store.undo() && store.getSnapshot()).toBe(snapshot)
+    expect(piece()?.color).toBe('#86209c')
+  })
+})

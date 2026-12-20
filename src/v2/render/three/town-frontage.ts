@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import type { FrontageV2, RoomV2, TownFrontageStyle3D, WallV2, WorldViewV2 } from '@sceneweave/core'
+import { resolveBuildingProfile, type FrontageV2, type RoomV2, type TownFrontageStyle3D, type WallV2, type WorldViewV2 } from '@sceneweave/core'
 import type { PlanPoint, PlanRing } from './architecture.js'
 import { isPackAssetInstalled, mountArchAsset, mountPairedArchAssets } from './arch-assets.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -54,7 +54,10 @@ export type TownRoomPlan = {
 
 export function planTownRooms(view: WorldViewV2): Map<string, TownRoomPlan> {
   const plans = new Map<string, TownRoomPlan>()
-  if (!view.rooms.some(room => room.frontage)) return plans
+  const owners = new Map<string, WorldViewV2['buildings'][number]>()
+  for (const building of view.buildings) for (const id of building.roomIds) owners.set(id, building)
+  const buildingsById = new Map(view.buildings.map(building => [building.id, building]))
+  const buildingFor = (room: RoomV2) => owners.get(room.id) ?? (room.buildingId ? buildingsById.get(room.buildingId) : undefined)
   const wallsByRoom = new Map<string, WallV2[]>()
   for (const wall of view.walls) for (const id of wall.roomIds) {
     const members = wallsByRoom.get(id)
@@ -62,15 +65,24 @@ export function planTownRooms(view: WorldViewV2): Map<string, TownRoomPlan> {
     else wallsByRoom.set(id, [wall])
   }
   const heights = new Map(view.rooms.map(room => {
+    const building = buildingFor(room)
+    const resolved = resolveBuildingProfile(building, room)
     const walls = wallsByRoom.get(room.id)
     const y = room.elevationMm / 1000
     const base = walls?.length ? Math.max(...walls.map(wall => (wall.elevationMm + wall.heightMm) / 1000)) : y + 2.9
-    const storeyHeight = THREE.MathUtils.clamp((base - y) * 0.83, 2.05, 2.68)
-    const top = base + ((room.frontage?.storeys ?? 1) - 1) * storeyHeight
-    return [room.id, { base, top, storeyHeight }]
+    const storeyHeight = building?.profile?.storeyHeightMm || room.storeySection || !room.frontage
+      ? resolved.storeyHeightMm / 1000 : THREE.MathUtils.clamp((base - y) * 0.83, 2.05, 2.68)
+    const top = base + (resolved.storeys - 1) * storeyHeight
+    return [room.id, { base, top, storeyHeight, storeys: resolved.storeys }]
   }))
   for (const room of view.rooms) {
-    if (!room.frontage) continue
+    if (room.tower && room.footprintKind === 'circle') continue
+    const building = buildingFor(room), height = heights.get(room.id)!
+    const frontage = room.frontage ? { ...room.frontage, storeys: height.storeys }
+      : building && height.storeys > 1
+        ? { storeys: height.storeys, wallStyle: building.wallStyle, roofTone: 'clay' as const, roof: building.roof, facadeSeed: building.facade?.seed }
+        : undefined
+    if (!frontage) continue
     const ring = room.polygonMm.map(({ x, y }): PlanPoint => [x / 1000, y / 1000])
     if (ring.length > 2 && ring[0].every((value, i) => value === ring.at(-1)![i])) ring.pop()
     if (ring.length < 3) continue
@@ -111,7 +123,8 @@ export function planTownRooms(view: WorldViewV2): Map<string, TownRoomPlan> {
       edges.push({ start, end, normal, length, halfWall: halfWall || 0.1, partyWalls })
     }
     if (edges.length === ring.length) plans.set(room.id, {
-      room, frontage: room.frontage, ring, ...heights.get(room.id)!, convex, edges, entranceEdge: entranceEdge ?? 0,
+      room, frontage, ring, base: height.base, top: height.top, storeyHeight: height.storeyHeight,
+      convex, edges, entranceEdge: entranceEdge ?? 0,
     })
   }
   return plans
@@ -227,8 +240,10 @@ function outwardFaceAngle(frame: FaceFrame, normal: PlanPoint): number {
 }
 
 function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, span: Span, bottom: number, height: number,
-  maxCount = 8, style?: TownFrontageStyle3D, skipProceduralFrame = false): WindowSpan[] {
-  const windows = windowSpans(span, bottom, height, maxCount)
+  maxCount = 8, style?: TownFrontageStyle3D, skipProceduralFrame = false,
+  visible?: (x: number, y: number, z: number) => boolean): WindowSpan[] {
+  const windows = windowSpans(span, bottom, height, maxCount).filter(win =>
+    !visible || visible(...frame.point(win.center, win.bottom, 0.065)))
   for (const window of windows) {
     const { center: x, width, height: windowHeight } = window
     const center = (window.bottom + window.top) / 2
@@ -327,11 +342,12 @@ function neighborHeight(
 }
 
 export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: TownPalette,
-  adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D, arch?: TownArchContext): void {
+  adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D, arch?: TownArchContext,
+  visible?: (x: number, y: number, z: number) => boolean, customFacade?: (edgeIndex: number) => boolean,
+  upperWallFinish?: (edgeIndex: number) => Surface | undefined): void {
   if (plan.frontage.storeys <= 1) return
   const jetty = style?.upperJettyMm ? style.upperJettyMm / 1000 : 0
   const outline = townOutline(plan, jetty)
-  const upperSurface = palette.upperWall ?? palette.wall
   const useArchGlb = Boolean(arch && style?.windowStyle === 'medieval-mullion' && isPackAssetInstalled(arch.packId))
   const baseSeed = plan.frontage.facadeSeed ?? 0
   const pieces = new TownPieces()
@@ -364,6 +380,8 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
     const frame = faceFrame(outline[edgeIndex], outline[(edgeIndex + 1) % outline.length], edge.normal)
     if (frame.length <= 0.01) continue
     const ratio = frame.length / edge.length
+    const hasCustomFacade = customFacade?.(edgeIndex) === true
+    const upperSurface = upperWallFinish?.(edgeIndex) ?? palette.upperWall ?? palette.wall
     for (const segment of spanSegments(edge)) {
       const left = segment.left * ratio, right = segment.right * ratio
       const bottom = Math.max(plan.base - 0.006, segment.height ?? -Infinity)
@@ -375,7 +393,8 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
         for (let level = 0; level < plan.frontage.storeys - 1; level++) {
           const y = plan.base + level * plan.storeyHeight
           if (y + plan.storeyHeight * 0.27 > roofTop + 0.16) {
-            const windows = addWindows(pieces, palette, frame, { left: left + 0.23, right: right - 0.23 }, y, plan.storeyHeight, 2, style, useArchGlb)
+            if (hasCustomFacade) continue
+            const windows = addWindows(pieces, palette, frame, { left: left + 0.23, right: right - 0.23 }, y, plan.storeyHeight, 2, style, useArchGlb, visible)
             mountUpperWindows(windows, frame, edge.normal, level, edgeIndex)
             if (style?.cornerStyle === 'timber-post') addTimberPanels(pieces, palette, frame, { left, right }, windows, y, plan.storeyHeight)
           }
@@ -418,7 +437,8 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
           pieces.box('town-storey-belt', palette.trim, [beltWidth, 0.115, 0.095], frame.point(center, y + 0.03, 0.038), frame.angle)
           pieces.box('town-storey-belt', palette.sill, [beltWidth, 0.04, 0.113], frame.point(center, y + 0.106, 0.048), frame.angle)
         }
-        const windows = addWindows(pieces, palette, frame, { left: left + 0.08, right: right - 0.08 }, y, plan.storeyHeight, 8, style, useArchGlb)
+        if (hasCustomFacade) continue
+        const windows = addWindows(pieces, palette, frame, { left: left + 0.08, right: right - 0.08 }, y, plan.storeyHeight, 8, style, useArchGlb, visible)
         mountUpperWindows(windows, frame, edge.normal, level, edgeIndex)
         if (style?.cornerStyle === 'timber-post') addTimberPanels(pieces, palette, frame, { left, right }, windows, y, plan.storeyHeight)
       }
@@ -437,6 +457,7 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
 export function addTownGables(
   group: THREE.Group, plan: TownRoomPlan, palette: TownPalette, roofHeight: (x: number, z: number) => number,
   adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D, arch?: TownArchContext,
+  visible?: (x: number, y: number, z: number) => boolean, customFacade?: (edgeIndex: number) => boolean,
 ): void {
   const jetty = plan.frontage.storeys > 1 && style?.upperJettyMm ? style.upperJettyMm / 1000 : 0
   const outline = townOutline(plan, jetty)
@@ -457,6 +478,7 @@ export function addTownGables(
     const lowest = Math.max(plan.top + 0.29, ...span.map(segment => neighborHeight(
       segment, frame, center - 0.38, center + 0.38, edge.normal, adjoiningRoof,
     )))
+    if (customFacade?.(i) || (visible && !visible(...frame.point(center, lowest + 0.34, 0.09)))) continue
     const medieval = style?.windowStyle === 'medieval-mullion'
     if (useArchGlb && arch && frame.length >= 2.6 && span.every(segment => segment.height === undefined)) {
       const outAngle = outwardFaceAngle(frame, edge.normal)

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { buildCirclePolygonMm } from '../building-attributes.js'
 import type {
   PathV2,
   PointMm,
@@ -308,6 +309,29 @@ describe('fuseOverlappingRooms', () => {
     const pinnedShared: WallV2 = { ...shared, pinnedRelationKeys: ['fusion-door:a+b'] }
     const skippedPinned = fuseOverlappingRooms([roomA, roomB], [pinnedShared])
     expect(skippedPinned.walls[0].openings).toHaveLength(0)
+  })
+
+  it('opens only the intersecting part of an offset tower and removes the second barrier', () => {
+    const tower = { centerMm: { x: 0, y: 0 }, radiusMm: 2200, segments: 16 }
+    const a = makeRoom('tower', buildCirclePolygonMm(tower.centerMm, tower.radiusMm), { footprintKind: 'circle', tower })
+    const b = makeRoom('house', rect(800, -1000, 6000, 1000), { fusionMode: 'party-door' })
+    const walls = [...makeRoomWalls(a), ...makeRoomWalls(b)]
+    const result = fuseOverlappingRooms([a, b], walls)
+    const divider = result.walls.find(w => w.openings.length)!
+    expect(divider.id).toBe('house-w3')
+    expect(divider.openings[0]).toMatchObject({ centerOffsetMm: 1000, widthMm: 1000 })
+    expect(result.walls.some(wall => wall.id === 'tower-w0')).toBe(false)
+    expect(result.wallSourceIds.size).toBeGreaterThan(0)
+    expect(fuseOverlappingRooms([b, a], walls).walls).toEqual(result.walls)
+    expect(walls.every(w => !w.openings.length)).toBe(true)
+  })
+
+  it('keeps a connecting opening inside the actual overlap on a long offset wall', () => {
+    const a = makeRoom('a', rect(0, 0, 12000, 4000), { fusionMode: 'party-door' })
+    const b = makeRoom('b', rect(8500, 3300, 10500, 6500))
+    const wall = makeRoomWalls(a)[2]
+    const result = fuseOverlappingRooms([a, b], [wall])
+    expect(result.walls[0].openings[0]).toMatchObject({ centerOffsetMm: 2500, widthMm: 1000 })
   })
 
   it('never alters walls when either room is exterior-only, yet still records the relation', () => {

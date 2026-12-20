@@ -17,7 +17,7 @@ function localProp(p: Omit<PropV2, 'id' | 'roomId' | 'floorId' | 'layerId'>, pos
   const { name, category, sizeMm, scale, modelSeed, sightlineSegmentsMm, layer, isDecoration, fluidContact, volumeKind,
     textureAssetId, sideTextureAssetId, modelAssetId, glow, tint, packId, nameOrigin } = p
   return { name, category, positionMm, elevationMm: p.elevationMm - elevation, rotationDeg: p.rotationDeg - angle,
-    sizeMm, scale, modelSeed, sightlineSegmentsMm, layer, isDecoration, fluidContact, volumeKind,
+    sizeMm, scale, ...(p.mirrored !== undefined && { mirrored: p.mirrored }), modelSeed, sightlineSegmentsMm, layer, isDecoration, fluidContact, volumeKind,
     textureAssetId, sideTextureAssetId, modelAssetId, glow, tint, packId, nameOrigin }
 }
 

@@ -1,5 +1,6 @@
 import { boundsOfPointsMm, ringsOverlap, wallsConflict } from './assembly-geometry.js'
 import { pointInPolygonMm } from './audience.js'
+import { mapBuildingOverridePositions } from './building-attributes.js'
 import { translatePointMm } from './drawing.js'
 import { sameJsonValue } from './safe-json.js'
 import type { DistrictV2, Id, PathV2, PointMm, RoofSpecV2, StreetPatternV2, TerrainAreaV2, WallV2, WorldDocumentV2 } from './world.js'
@@ -132,7 +133,8 @@ export function translateDistrict(doc: WorldDocumentV2, district: DistrictV2, of
       doc.privacyMasks.some(mask => onFloor(mask) && ringsOverlap(mask.polygonMm, polygonMm))) {
       throw new Error('落点已有房间或隐私遮罩。')
     }
-    return { ...room, polygonMm, ...(room.frontage && { frontage: { ...room.frontage, roof: roof(room.frontage.roof) } }) }
+    return { ...room, polygonMm, ...(room.frontage && { frontage: { ...room.frontage, roof: roof(room.frontage.roof) } }),
+      ...(room.tower && { tower: { ...room.tower, centerMm: move(room.tower.centerMm) } }) }
   })
   const walls = doc.walls.map(w => {
     if (!w.roomIds.some(id => members.has(id))) return w
@@ -147,7 +149,8 @@ export function translateDistrict(doc: WorldDocumentV2, district: DistrictV2, of
   return {
     ...doc, rooms, walls, props: doc.props.map(moveObject), lights: doc.lights.map(moveObject),
     terrainAreas: doc.terrainAreas.map(a => members.has(a.id) ? { ...a, polygonMm: a.polygonMm.map(move) } : a),
-    buildings: doc.buildings.map(b => b.roomIds.some(id => members.has(id)) ? { ...b, roof: roof(b.roof) } : b),
+    buildings: doc.buildings.map(b => b.roomIds.some(id => members.has(id)) ? { ...b, roof: roof(b.roof),
+      ...(b.profile && { profile: mapBuildingOverridePositions(b.profile, move) }) } : b),
     paths: doc.paths.map(p => p.id === district.roadId ? { ...p, centerlineMm: p.centerlineMm.map(move) } : p),
     districts: doc.districts!.map(d => d !== district ? d : { ...d, anchorMm: move(d.anchorMm),
       roadAnchorMm: d.roadAnchorMm && move(d.roadAnchorMm) }),

@@ -7,6 +7,32 @@ import { collectUnmodifiedSceneryBindings, rebaseSceneryBindings, type AssemblyS
 import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
 import { bridgeRailIds } from './bridge-rails.js'
 import { insertBuildingStamp, type BuildingStamp } from './building-stamp.js'
+import type {
+  BuildingAttachmentOverrideV2,
+  BuildingFaceOverrideV2,
+  BuildingProfileV2,
+  BuildingStoreys,
+} from './building-attributes.js'
+import {
+  applyAddRoundTower,
+  applyDeleteBuildingAttachmentOverride,
+  applyFlipRooms,
+  applyPromoteStoreyToInteriorFloor,
+  applyResizeRoundTower,
+  applyRotateRooms,
+  applySetBuildingFaceOverride,
+  applySetBuildingStoreys,
+  applyStretchRoomEdge,
+  applyTransformPlanSelection,
+  applyTranslateLinkedRooms,
+  applyUpdateBuildingProfile,
+  applyUpsertBuildingAttachmentOverride,
+  type AddRoundTowerInput,
+  type PlanSelection,
+  type PlanSelectionTransform,
+  type ResizeRoundTowerPatch,
+  type StretchRoomEdgeOptions,
+} from './building-transforms.js'
 import { refreshDistricts, trackDistrictEdits, translateDistrict, type DistrictEdit, type DistrictPlanner } from './district.js'
 import { cleanPointsMm, roundPointMm, translatePointMm } from './drawing.js'
 import { isSafeExtensionId, resolveExtensionRegistry, type ExtensionOptions, type ExtensionRegistry } from './extensions.js'
@@ -27,18 +53,20 @@ import { cloneSafeJson, freezeSnapshot, sameJsonValue } from './safe-json.js'
 import { getTacticalGrid } from './tactical-grid.js'
 import { patchVisualModule, type VisualModule, type Visuals3D } from './visuals.js'
 import {
-  addRoomWithSharedWalls, clampOpeningOnWall, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM, DEFAULT_WALL_STYLE,
+  addRoomWithSharedWalls, attachRoomBuilding, clampOpeningOnWall, createWorldIdAllocator, DEFAULT_WALL_HEIGHT_MM, DEFAULT_WALL_STYLE,
   DEFAULT_WALL_THICKNESS_MM, removeRoomFromTopology, removeRoomReference, reshapeRoomWithSharedWalls, resizeWallWithOpenings, worldEntityIds,
 } from './topology.js'
 import type { AddRoomInput } from './topology.js'
 import {
   assertSafeJsonKeys, environmentPaintSchema, environmentSchema, fluidSettingsSchema, mapTokenAppearanceSchema, naturalSurfaceSchema, parseWorldBlueprint, propSchema, roofSchema, tacticalGridSchema,
-  parseWorldEdit, terrainHeightfieldSchema, tokenFootprintSchema,
+  parseWorldEdit, terrainHeightfieldSchema, terrainLandformSchema, tokenFootprintSchema,
 } from './validate.js'
-import { withFloorHeightfield } from './world.js'
+import { insertWallJoint, moveWallJoint, removeWallJoint, type WallJointEnd } from './wall-joints.js'
+import { MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, withFloorHeightfield } from './world.js'
 import type {
   AssemblyV2, BoundsMm, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, FloorUnderlayV2, FluidSettingsV2, FrontageV2, Id, LightV2, NoteV2, OpeningAssetRefV2, OpeningStyleKind, OpeningV2, PathV2, PointMm, PrivacyMaskV2, PropV2,
-  MapTokenAppearanceV2, RoomV2, RoofSpecV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TokenFootprintV2, UserLayerV2,
+  MapTokenAppearanceV2, RoomV2, RoofSpecV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformEditV2,
+  TokenFootprintV2, UserLayerV2,
   Visibility, WallStyleKind, WallV2, WorldDocumentV2, WorldViewV2,
 } from './world.js'
 
@@ -120,10 +148,11 @@ export function transformPropSightlinesToWorldMm(prop: PropV2): [PointMm, PointM
   if (!prop.sightlineSegmentsMm?.length) return []
   const { cos, sin } = propRotationAxes(prop.rotationDeg)
   const scale = prop.scale ?? 1
-  const transform = ({ x, y }: PointMm): PointMm => ({
-    x: Math.round(prop.positionMm.x + (x * cos - y * sin) * scale) + 0,
-    y: Math.round(prop.positionMm.y + (x * sin + y * cos) * scale) + 0,
-  })
+  const transform = ({ x, y }: PointMm): PointMm => {
+    const depth = prop.mirrored ? -y : y
+    return { x: Math.round(prop.positionMm.x + (x * cos - depth * sin) * scale) + 0,
+      y: Math.round(prop.positionMm.y + (x * sin + depth * cos) * scale) + 0 }
+  }
   const segments: [PointMm, PointMm][] = []
   for (const [a, b] of prop.sightlineSegmentsMm) {
     const start = transform(a), end = transform(b)
@@ -176,6 +205,7 @@ export class UndoStack<T> {
 function worldIdsWithLayers(doc: WorldDocumentV2): Set<Id> {
   const ids = worldEntityIds(doc)
   for (const layer of doc.layers ?? []) ids.add(layer.id)
+  for (const floor of doc.floors) for (const landform of floor.terrainLandforms ?? []) ids.add(landform.id)
   return ids
 }
 
@@ -312,7 +342,10 @@ type PathPatch = Partial<Omit<PathV2, 'id' | 'floorId' | 'packId'>>
   & PackPatch
 type NewEntity<T> = Omit<T, 'id'> & { id?: Id }
 type WorldListener = (doc: WorldDocumentV2) => void
+// Only a store can supply a validated, frozen snapshot to its own preview.
+const previewSource = Symbol('previewSource')
 type WorldStoreOptions = ExtensionOptions & {
+  readonly [previewSource]?: WorldStore
   readonly districtPlanner?: DistrictPlanner
   /** Grow floor bounds atomically with drawing edits in the studio. */
   readonly expandFloorBounds?: boolean
@@ -354,17 +387,18 @@ function batchIds(items: readonly BatchEntityRef[]) {
   return ids
 }
 
-function translateEntity<T extends MovableEntity>(doc: WorldDocumentV2, entity: T, offset: PointMm, rooms: RoomV2[]): T | null {
+function translateEntity<T extends MovableEntity>(doc: WorldDocumentV2, entity: T, offset: PointMm, rooms: RoomV2[], previousRooms = rooms): T | null {
   const positionMm = { x: entity.positionMm.x + offset.x, y: entity.positionMm.y + offset.y }
   if ('text' in entity) return { ...entity, positionMm }
   const room = rooms.findLast(candidate => pointInPolygonMm(positionMm, candidate.polygonMm))
-  const previousRoom = rooms.find(candidate => candidate.id === entity.roomId)
-    ?? rooms.findLast(candidate => pointInPolygonMm(entity.positionMm, candidate.polygonMm))
+  const previousRoom = previousRooms.find(candidate => candidate.id === entity.roomId)
+    ?? previousRooms.findLast(candidate => pointInPolygonMm(entity.positionMm, candidate.polygonMm))
   const layerId = resolveAssemblyLayerId(doc, room, entity.layerId)
   if (layerId !== entity.layerId && !canAssignLayer(doc, layerId)) return null
   const moved = withEntityLayer({ ...entity, positionMm, roomId: room?.id }, layerId ?? null)
   if (!room) delete moved.roomId
-  if (previousRoom?.visibility === 'gm' && room?.visibility !== 'gm') moved.visibility = 'gm'
+  if (room?.visibility !== 'gm' && (previousRoom?.visibility === 'gm' || previousRooms.some(candidate =>
+    candidate.visibility === 'gm' && pointInPolygonMm(entity.positionMm, candidate.polygonMm)))) moved.visibility = 'gm'
   return moved
 }
 
@@ -382,9 +416,11 @@ export class WorldStore {
     this.districtPlanner = options?.districtPlanner
     this.extensionRegistry = resolveExtensionRegistry(options)
     this.expandFloorBounds = options?.expandFloorBounds === true
-    const initial = freezeSnapshot(parseWorldBlueprint(doc, this.extensionRegistry))
+    const source = options?.[previewSource]
+    const initial = source && source.getSnapshot() === doc
+      ? doc : freezeSnapshot(parseWorldBlueprint(doc, this.extensionRegistry))
     this.history = new UndoStack(initial)
-    this.reservedIds = worldIdsWithLayers(initial)
+    this.reservedIds = source ? new Set(source.reservedIds) : worldIdsWithLayers(initial)
   }
 
   getLastError(): string | null {
@@ -406,6 +442,16 @@ export class WorldStore {
   }
 
   getSnapshot = (): WorldDocumentV2 => this.history.getSnapshot()
+
+  /** Isolate gesture previews from persistence, notifications and the user's undo history. */
+  previewCommand(command: (draft: WorldStore) => boolean): { doc: WorldDocumentV2 } | { error: string } {
+    const draft = new WorldStore(this.getSnapshot(), {
+      [previewSource]: this,
+      districtPlanner: this.districtPlanner, expandFloorBounds: this.expandFloorBounds, extensions: this.extensionRegistry,
+    })
+    for (const { keys } of this.collectionLocks) draft.bindCollectionLocks([...keys])
+    return command(draft) ? { doc: draft.getSnapshot() } : { error: draft.getLastError() ?? '当前位置无法放置' }
+  }
 
   subscribe = (listener: WorldListener): (() => void) => {
     this.listeners.add(listener)
@@ -487,6 +533,16 @@ export class WorldStore {
     if (!this.expandFloorBounds) return doc
     const room = doc.rooms.find(candidate => candidate.id === roomId)
     return room ? this.encloseFloorPoints(doc, room.floorId, room.polygonMm) : doc
+  }
+
+  private encloseChangedRooms(before: WorldDocumentV2, next: WorldDocumentV2): WorldDocumentV2 {
+    if (!this.expandFloorBounds) return next
+    const priorPolygons = new Map(before.rooms.map(room => [room.id, room.polygonMm]))
+    let expanded = next
+    for (const room of next.rooms) if (room.polygonMm !== priorPolygons.get(room.id)) {
+      expanded = this.encloseFloorPoints(expanded, room.floorId, room.polygonMm)
+    }
+    return expanded
   }
 
   private addOnFloor<K extends EditableCollection>(
@@ -871,21 +927,56 @@ export class WorldStore {
     })
   }
 
-  setFloorHeightfield(floorId: Id, heightfield: TerrainHeightfieldV2 | undefined): boolean {
+  setFloorHeightfield(floorId: Id, heightfield: TerrainHeightfieldV2 | undefined, options?: { replaceLandforms?: boolean }): boolean {
     const doc = this.getSnapshot()
     const index = doc.floors.findIndex(floor => floor.id === floorId)
-    if (index < 0 || doc.floors[index].heightfield === heightfield) return false
+    if (index < 0) return false
     const floor = doc.floors[index]
+    const clearLandforms = Boolean(floor.terrainLandforms?.length && (options?.replaceLandforms || heightfield === undefined))
+    if (floor.heightfield === heightfield && !clearLandforms) return false
     if (heightfield !== undefined) {
       try {
         assertSafeJsonKeys(heightfield)
         heightfield = terrainHeightfieldSchema.parse(heightfield)
-        if (floor.heightfield && sameJsonValue(floor.heightfield, heightfield)) return false
+        if (floor.heightfield && sameJsonValue(floor.heightfield, heightfield) && !clearLandforms) return false
       } catch {
         return false
       }
     }
-    return this.commit({ ...doc, floors: doc.floors.with(index, withFloorHeightfield(floor, heightfield)) })
+    const updated = withFloorHeightfield(floor, heightfield)
+    if (clearLandforms) delete updated.terrainLandforms
+    return this.commit({ ...doc, floors: doc.floors.with(index, updated) })
+  }
+
+  commitTerrainLandform(floorId: Id, edit: TerrainLandformEditV2): Id | null {
+    const doc = this.getSnapshot()
+    const index = doc.floors.findIndex(floor => floor.id === floorId)
+    if (index < 0) return null
+    const floor = doc.floors[index]
+    const previous = floor.terrainLandforms ?? []
+    const at = edit.id === undefined ? -1 : previous.findIndex(item => item.id === edit.id)
+    if (edit.id !== undefined && (at < 0 || !edit.baseHeightfield || !sameJsonValue(edit.baseHeightfield, floor.heightfield))) return null
+    const id = edit.id ?? this.entityId(doc, 'landform')
+    if (!id) return null
+    try {
+      assertSafeJsonKeys(edit.landform)
+      assertSafeJsonKeys(edit.heightfield)
+      const heightfield = terrainHeightfieldSchema.parse(edit.heightfield)
+      const landform = terrainLandformSchema.parse({ ...edit.landform, id })
+      const all = at < 0 ? [...previous, landform] : previous.with(at, landform)
+      let size = all.reduce((count, item) => count + item.contribution.rleMm.length, 0)
+      // The oldest large stamps become ordinary sculpted ground when the editable history is full.
+      for (let offset = 0; all.length > MAX_TERRAIN_LANDFORMS || size > MAX_TERRAIN_LANDFORM_RUNS;) {
+        if (all[offset].id === id) offset++
+        const [baked] = all.splice(offset, 1)
+        size -= baked.contribution.rleMm.length
+      }
+      if (sameJsonValue(heightfield, floor.heightfield) && sameJsonValue(all, previous)) return null
+      const next = { ...withFloorHeightfield(floor, heightfield), terrainLandforms: all }
+      return this.commit({ ...doc, floors: doc.floors.with(index, next) }) ? id : null
+    } catch {
+      return null
+    }
   }
 
   setEnvironmentPaint(floorId: Id, strokes: FloorV2['environmentPaint']): boolean {
@@ -954,6 +1045,7 @@ export class WorldStore {
       if (!floors.length) return this.fail('至少需要保留一个楼层')
       if (floors.length === doc.floors.length) return this.fail('找不到指定的楼层')
       const keep = (entity: { floorId: Id }) => entity.floorId !== floorId
+      for (const room of doc.rooms) if (!keep(room) && room.storeySection) doc = removeRoomFromTopology(doc, room.id)
       const removedRooms = new Map(doc.rooms.filter(room => !keep(room)).map(room => [room.id, room]))
       const detachRoom = <T extends PropV2 | LightV2>(entity: T): T => {
         const room = entity.roomId === undefined ? undefined : removedRooms.get(entity.roomId)
@@ -1035,6 +1127,10 @@ export class WorldStore {
       if (!room || isLayerLocked(doc, room.layerId)) return null
       const offset = roundPointMm(deltaMm)
       if (!offset.x && !offset.y) return null
+      if (room.tower || room.storeySection) {
+        const moved = applyTranslateLinkedRooms(doc, roomId, offset, this.reservedIds)
+        return moved && this.encloseChangedRooms(doc, moved)
+      }
       const polygonMm = room.polygonMm.map(point => translatePointMm(point, offset))
       const next = reshapeRoomWithSharedWalls(doc, roomId, polygonMm, this.reservedIds, offset)
       return next && next !== doc ? this.encloseRoomPoints(next, roomId) : next
@@ -1080,6 +1176,35 @@ export class WorldStore {
       })
       return { doc: this.encloseFloorPoints({ ...doc, walls: [...doc.walls, ...walls] }, floor.id, points), result: walls.map(wall => wall.id) }
     }) ?? []
+  }
+
+  private changeWallJoint(
+    wallId: Id, input: unknown,
+    apply: (doc: WorldDocumentV2, wall: WallV2) => ReturnType<typeof insertWallJoint>,
+  ): boolean {
+    return this.change(input, doc => {
+      const wall = doc.walls.find(candidate => candidate.id === wallId)
+      if (!wall) return this.fail('找不到指定的墙体')
+      if (isLayerLocked(doc, wall.layerId)) return this.fail('目标图层已锁定，无法修改')
+      const result = apply(doc, wall)
+      if ('error' in result) return this.fail(result.error)
+      const next = { ...doc, walls: result.walls }
+      return result.changedPoints ? this.encloseFloorPoints(next, wall.floorId, result.changedPoints) : next
+    })
+  }
+
+  insertWallJoint(wallId: Id, pointMm: PointMm): boolean {
+    return this.changeWallJoint(wallId, { wallId, pointMm }, (doc, wall) =>
+      insertWallJoint(doc.walls, wall, pointMm, createWorldIdAllocator(doc, this.reservedIds)))
+  }
+
+  moveWallJoint(wallId: Id, end: WallJointEnd, pointMm: PointMm): boolean {
+    return this.changeWallJoint(wallId, { wallId, end, pointMm }, (doc, wall) =>
+      moveWallJoint(doc.walls, wall, end, pointMm))
+  }
+
+  removeWallJoint(wallId: Id, end: WallJointEnd): boolean {
+    return this.changeWallJoint(wallId, { wallId, end }, (doc, wall) => removeWallJoint(doc.walls, wall, end))
   }
 
   private changeWall(wallId: Id, input: unknown, apply: (wall: WallV2, doc: WorldDocumentV2) => { wall: WallV2; assets?: Record<Id, EmbeddedAssetV2> } | WallV2 | null): boolean {
@@ -1223,63 +1348,63 @@ export class WorldStore {
   }
 
   /** Only change this unit and its exterior walls. The party walls belong to both neighbours. */
-  updateRoomFrontage(roomId: Id, patch: Partial<FrontageV2>): boolean {
-    return this.change(patch, doc => {
+  updateRoomFrontage(roomId: Id, patch: Partial<FrontageV2>, attachment?: BuildingAttachmentOverrideV2): boolean {
+    return this.change({ patch, attachment }, doc => {
       const index = doc.rooms.findIndex(room => room.id === roomId)
       const room = doc.rooms[index]
       const owner = doc.buildings.findIndex(b => b.id === room?.buildingId && b.roomIds.includes(roomId))
       const building = doc.buildings[owner]
-      if (!room || !building || isBuildingLocked(doc, building)) return null
+      if (!room || !building || isLayerLocked(doc, room.layerId)
+        || (building.roomIds.length === 1 && isBuildingLocked(doc, building))) return null
       const frontage = { ...room.frontage, ...patch }
       if (!frontage.roof || !frontage.roofTone || !frontage.wallStyle || !frontage.storeys) return null
       const { roof, wallStyle, storeys, roofTone, terrace, facadeSeed } = frontage
-      return {
-        ...doc, rooms: doc.rooms.with(index, { ...room, frontage: { roof, wallStyle, storeys, roofTone,
-          ...(terrace !== undefined && { terrace }), ...(facadeSeed !== undefined && { facadeSeed }) } }),
+      const section = room.storeySection
+      if (patch.storeys !== undefined && section?.sourceRoomId) return this.fail('请在原建筑上调整总层数')
+      const converted = patch.storeys === undefined ? [] : doc.rooms.filter(item => item.storeySection?.sourceRoomId === roomId)
+      if (converted.some(item => item.storeySection!.storeyNumber > storeys)) return this.fail('总层数不能低于已转为室内的楼层')
+      const nextRooms = doc.rooms.with(index, { ...room, frontage: { roof, wallStyle, storeys, roofTone,
+        ...(terrace !== undefined && { terrace }), ...(facadeSeed !== undefined && { facadeSeed }) } })
+      const top = converted.find(item => item.storeySection?.hasRoof) ?? (section?.hasRoof ? room : undefined)
+      if (patch.storeys !== undefined && top?.storeySection) {
+        const topIndex = top.id === room.id ? index : nextRooms.findIndex(item => item.id === top.id)
+        nextRooms[topIndex] = { ...nextRooms[topIndex], storeySection: {
+          ...top.storeySection, storeys: (storeys - top.storeySection.storeyNumber + 1) as BuildingStoreys,
+        } }
+      }
+      const next = {
+        ...doc, rooms: nextRooms,
         buildings: building.roomIds.length === 1 ? doc.buildings.with(owner, { ...building, roof, wallStyle }) : doc.buildings,
         walls: patch.wallStyle === undefined ? doc.walls : doc.walls.map(wall =>
           wall.roomIds.length === 1 && wall.roomIds[0] === roomId ? { ...wall, style: wallStyle } : wall),
       }
+      const chimneyToggle = room.frontage && patch.roof?.hasChimney !== undefined
+        && patch.roof.hasChimney !== room.frontage.roof.hasChimney
+      const override = attachment ?? (chimneyToggle
+        ? { id: 'auto:chimney', kind: 'chimney' as const, ...(roof.hasChimney && { deleted: false }) } : undefined)
+      return override ? applyUpsertBuildingAttachmentOverride(next, building.id, override, roomId) : next
     })
   }
 
   updateBuildingRoof(buildingId: Id, patch: Partial<RoofSpecV2>, assets?: readonly EmbeddedAssetV2[]): boolean {
-    this.lastError = null
-    const doc = this.getSnapshot()
-    const index = doc.buildings.findIndex(building => building.id === buildingId)
-    if (index < 0) return this.failFalse('找不到指定的建筑')
-    if (isBuildingLocked(doc, doc.buildings[index])) return this.failFalse('建筑所属图层已锁定，无法修改')
-    const before = doc.buildings[index]
-    assertSafeJsonKeys(patch)
-    const merged = mergeAssets(doc.assets, assets)
-    if ('error' in merged) return this.failFalse(merged.error)
-    const roof = deleteNullFields(roofSchema.parse({ ...before.roof, ...patch }) as RoofSpecV2, ['surfaceAssetRef'])
-    // A hand-drawn extension uses the building roof. Its controls must leave adjacent units intact.
-    const owned = doc.rooms.filter(room => room.buildingId === buildingId)
-    if (owned.length && owned.every(room => room.frontage)) {
-      return this.change({ patch, assets }, current => ({
-        ...current,
-        assets: merged.assets,
-        buildings: current.buildings.with(index, { ...before, roof }),
-        rooms: current.rooms.map(room => room.buildingId === buildingId && room.frontage
-          ? {
-              ...room,
-              frontage: {
-                ...room.frontage,
-                roof: deleteNullFields({ ...room.frontage.roof, ...patch } as RoofSpecV2, ['surfaceAssetRef']),
-              },
-            }
-          : room),
-      }))
-    }
-    if (assets?.length || patch.surfaceAssetRef !== undefined) {
-      return this.change({ patch, assets }, current => ({
-        ...current,
-        assets: merged.assets,
-        buildings: current.buildings.with(index, { ...before, roof }),
-      }))
-    }
-    return !sameJsonValue(roof, before.roof) && this.commit({ ...doc, buildings: doc.buildings.with(index, { ...before, roof }) })
+    return this.change({ patch, assets }, doc => {
+      const index = doc.buildings.findIndex(building => building.id === buildingId)
+      const before = doc.buildings[index]
+      if (!before) return this.fail('找不到指定的建筑')
+      if (isBuildingLocked(doc, before)) return this.fail('建筑所属图层已锁定，无法修改')
+      const merged = mergeAssets(doc.assets, assets)
+      if ('error' in merged) return this.fail(merged.error)
+      const roof = deleteNullFields(roofSchema.parse({ ...before.roof, ...patch }) as RoofSpecV2, ['surfaceAssetRef'])
+      const profile = before.profile?.attachments?.chimney !== undefined && patch.hasChimney !== undefined
+        ? { ...before.profile, attachments: { ...before.profile.attachments, chimney: patch.hasChimney } }
+        : before.profile
+      // A hand-drawn extension uses the building roof. Its controls leave adjacent units intact.
+      const owned = doc.rooms.filter(room => room.buildingId === buildingId)
+      const rooms = owned.length && owned.every(room => room.frontage) ? doc.rooms.map(room => room.buildingId === buildingId && room.frontage
+        ? { ...room, frontage: { ...room.frontage, roof: deleteNullFields({ ...room.frontage.roof, ...patch } as RoofSpecV2, ['surfaceAssetRef']) } }
+        : room) : doc.rooms
+      return { ...doc, assets: merged.assets, rooms, buildings: doc.buildings.with(index, { ...before, roof, ...(profile && { profile }) }) }
+    })
   }
 
   updateBuildingFacade(buildingId: Id, patch: Partial<NonNullable<BuildingV2['facade']>>): boolean {
@@ -1311,6 +1436,202 @@ export class WorldStore {
           return wall.floorId === building.floorId && (wall.buildingId === buildingId || wall.roomIds.some(id => roomIds.has(id)))
             ? { ...wall, style: wallStyle } : wall
         }),
+      }
+    })
+  }
+
+  addRoundTower(input: AddRoundTowerInput): { roomId: Id; buildingId: Id } | null {
+    return this.edit(input, doc => {
+      if (!canAssignLayer(doc, input.layerId)) return this.fail('目标图层不存在或已锁定')
+      const next = applyAddRoundTower(doc, input, this.reservedIds)
+      if (!next) return this.fail('圆塔参数无效，请检查圆心、半径与分段数')
+      return {
+        doc: this.encloseRoomPoints(next.doc, next.roomId),
+        result: { roomId: next.roomId, buildingId: next.buildingId },
+      }
+    })
+  }
+
+  resizeRoundTower(roomId: Id, patch: ResizeRoundTowerPatch): boolean {
+    return this.change({ roomId, patch }, doc => {
+      const room = doc.rooms.find(r => r.id === roomId)
+      if (!room || isLayerLocked(doc, room.layerId)) return this.fail('圆塔不存在或所在图层已锁定')
+      const next = applyResizeRoundTower(doc, roomId, patch, this.reservedIds)
+      if (!next) return this.fail('无法调整圆塔尺寸或位置')
+      return this.encloseChangedRooms(doc, next)
+    })
+  }
+
+  flipRooms(roomIds: readonly Id[], axis: 'x' | 'y'): boolean {
+    return this.change({ roomIds, axis }, doc => {
+      const targetSet = new Set(roomIds)
+      if (doc.rooms.some(r => targetSet.has(r.id) && isLayerLocked(doc, r.layerId))) {
+        return this.fail('目标房间所在图层已锁定，无法翻转')
+      }
+      const next = applyFlipRooms(doc, roomIds, axis, this.reservedIds)
+      if (!next) return this.fail('无法翻转所选房间')
+      return this.encloseChangedRooms(doc, next)
+    })
+  }
+
+  rotateRooms(roomIds: readonly Id[], deltaDeg: number, pivotMm?: PointMm): boolean {
+    return this.change({ roomIds, deltaDeg, pivotMm }, doc => {
+      const targetSet = new Set(roomIds)
+      if (doc.rooms.some(r => targetSet.has(r.id) && isLayerLocked(doc, r.layerId))) {
+        return this.fail('目标房间所在图层已锁定，无法旋转')
+      }
+      const next = applyRotateRooms(doc, roomIds, deltaDeg, pivotMm, this.reservedIds)
+      if (!next) return this.fail('无法旋转所选房间')
+      return this.encloseChangedRooms(doc, next)
+    })
+  }
+
+  scaleRooms(roomIds: readonly Id[], factor: number, pivotMm?: PointMm): boolean {
+    const floorId = this.getSnapshot().rooms.find(room => room.id === roomIds[0])?.floorId
+    return floorId !== undefined && this.transformPlanSelection(floorId, { roomIds }, { kind: 'scale', factor, pivotMm })
+  }
+
+  transformPlanSelection(floorId: Id, selection: PlanSelection, transform: PlanSelectionTransform): boolean {
+    return this.change({ floorId, selection, transform }, doc => {
+      const propIds = new Set(selection.propIds), lightIds = new Set(selection.lightIds), noteIds = new Set(selection.noteIds)
+      const roomIds = new Set(selection.roomIds)
+      const locked = (items: readonly { id: Id; layerId?: Id }[], ids: ReadonlySet<Id>) =>
+        items.some(item => ids.has(item.id) && isLayerLocked(doc, item.layerId))
+      if (locked(doc.rooms, roomIds) || locked(doc.props, propIds) || locked(doc.lights, lightIds) || locked(doc.notes, noteIds)) {
+        return this.fail('所选对象所在图层已锁定')
+      }
+      const transformed = applyTransformPlanSelection(doc, floorId, selection, transform, this.reservedIds)
+      if (!transformed) return this.fail('选区变换与建筑、门窗或楼梯冲突')
+      if (transformed === doc) return doc
+      const previousRooms = doc.rooms.filter(room => room.floorId === floorId)
+      const rooms = transformed.rooms.filter(room => room.floorId === floorId)
+      const previousPolygons = new Map(previousRooms.map(room => [room.id, room.polygonMm]))
+      const movingRooms = new Map(rooms.filter(room => room.polygonMm !== previousPolygons.get(room.id)).map(room => [room.id, room]))
+      let blocked = false
+      const attach = <T extends PropV2 | LightV2>(entities: T[], original: readonly T[], ids: ReadonlySet<Id>) => {
+        if (!ids.size) return entities
+        const map = new Map(original.filter(entity => ids.has(entity.id)).map(entity => [entity.id, entity]))
+        return entities.map(item => {
+          const prior = map.get(item.id)
+          if (!prior) return item
+          const owner = prior.roomId && movingRooms.get(prior.roomId)
+          if (owner && pointInPolygonMm(item.positionMm, owner.polygonMm)) return item
+          const offset = { x: item.positionMm.x - prior.positionMm.x, y: item.positionMm.y - prior.positionMm.y }
+          if (!offset.x && !offset.y) return item
+          const moved = translateEntity(transformed, prior, offset, rooms, previousRooms)
+          if (!moved) { blocked = true; return item }
+          return withEntityLayer({ ...item, roomId: moved.roomId, visibility: moved.visibility === 'gm' ? 'gm' : item.visibility }, moved.layerId ?? null)
+        })
+      }
+      const props = attach(transformed.props, doc.props, propIds)
+      const lights = attach(transformed.lights, doc.lights, lightIds)
+      if (blocked) return this.fail('选区变换会移入已锁定的建筑图层')
+      const expanded = this.encloseChangedRooms(doc, { ...transformed, props, lights })
+      return this.encloseFloorPoints(expanded, floorId, [
+        ...props.filter(prop => propIds.has(prop.id)).map(prop => prop.positionMm),
+        ...lights.filter(light => lightIds.has(light.id)).map(light => light.positionMm),
+        ...transformed.notes.filter(note => noteIds.has(note.id)).map(note => note.positionMm),
+      ])
+    })
+  }
+
+  ensureRoomBuilding(roomId: Id): Id | null {
+    const doc = this.getSnapshot()
+    const room = doc.rooms.find(item => item.id === roomId)
+    const known = room && doc.buildings.find(item => item.floorId === room.floorId && item.id === room.buildingId && item.roomIds.includes(roomId))
+    if (known) return known.id
+    return this.edit(roomId, current => {
+      if (!room || isLayerLocked(current, room.layerId)) return this.fail('房间不存在或所在图层已锁定')
+      const attached = attachRoomBuilding(current, room, this.reservedIds)
+      return { doc: attached.doc, result: attached.buildingId }
+    })
+  }
+
+  updateRoomBuildingProfile(roomId: Id, patch: Partial<BuildingProfileV2>): Id | null {
+    return this.edit({ roomId, patch }, doc => {
+      const room = doc.rooms.find(item => item.id === roomId)
+      if (!room || isLayerLocked(doc, room.layerId)) return this.fail('房间不存在或所在图层已锁定')
+      const attached = attachRoomBuilding(doc, room, this.reservedIds)
+      const building = attached.doc.buildings.find(item => item.id === attached.buildingId)!
+      if (isBuildingLocked(attached.doc, building)) return this.fail('建筑所属图层已锁定')
+      const next = applyUpdateBuildingProfile(attached.doc, building.id, patch)
+      return next && { doc: next, result: building.id }
+    })
+  }
+
+  stretchRoomEdge(
+    roomId: Id,
+    edgeIndex: number,
+    deltaNormalMm: number,
+    options?: StretchRoomEdgeOptions,
+  ): { movedPropIds: Id[] } | null {
+    return this.edit({ roomId, edgeIndex, deltaNormalMm, options }, doc => {
+      const room = doc.rooms.find(r => r.id === roomId)
+      if (!room) return this.fail('找不到指定的房间')
+      if (isLayerLocked(doc, room.layerId)) return this.fail('目标图层已锁定，无法修改')
+      const res = applyStretchRoomEdge(doc, roomId, edgeIndex, deltaNormalMm, options, this.reservedIds)
+      if ('error' in res) return this.fail(res.error)
+      return { doc: this.encloseRoomPoints(res.doc, roomId), result: { movedPropIds: res.movedPropIds } }
+    })
+  }
+
+  updateBuildingProfile(buildingId: Id, patch: Partial<BuildingProfileV2>): boolean {
+    return this.change({ buildingId, patch }, doc => {
+      const building = doc.buildings.find(b => b.id === buildingId)
+      if (!building || isBuildingLocked(doc, building)) return this.fail('建筑不存在或所属图层已锁定')
+      return applyUpdateBuildingProfile(doc, buildingId, patch)
+    })
+  }
+
+  setBuildingFaceOverride(buildingId: Id, edgeIndex: number, patch: BuildingFaceOverrideV2 | null, roomId?: Id): boolean {
+    return this.change({ buildingId, edgeIndex, patch, roomId }, doc => {
+      const building = doc.buildings.find(b => b.id === buildingId)
+      if (!building || isLayerLocked(doc, doc.rooms.find(room => room.id === (roomId ?? building.roomIds[0]))?.layerId)) return this.fail('建筑不存在或所属图层已锁定')
+      return applySetBuildingFaceOverride(doc, buildingId, edgeIndex, patch, roomId)
+    })
+  }
+
+  upsertBuildingAttachmentOverride(buildingId: Id, override: BuildingAttachmentOverrideV2, roomId?: Id): boolean {
+    return this.change({ buildingId, override, roomId }, doc => {
+      const building = doc.buildings.find(b => b.id === buildingId)
+      if (!building || isLayerLocked(doc, doc.rooms.find(room => room.id === (roomId ?? building.roomIds[0]))?.layerId)) return this.fail('建筑不存在或所属图层已锁定')
+      return applyUpsertBuildingAttachmentOverride(doc, buildingId, override, roomId)
+    })
+  }
+
+  deleteBuildingAttachmentOverride(buildingId: Id, overrideId: Id, roomId?: Id): boolean {
+    return this.change({ buildingId, overrideId, roomId }, doc => {
+      const building = doc.buildings.find(b => b.id === buildingId)
+      if (!building || isLayerLocked(doc, doc.rooms.find(room => room.id === (roomId ?? building.roomIds[0]))?.layerId)) return this.fail('建筑不存在或所属图层已锁定')
+      return applyDeleteBuildingAttachmentOverride(doc, buildingId, overrideId, roomId)
+    })
+  }
+
+  setBuildingStoreys(buildingId: Id, storeys: BuildingStoreys): boolean {
+    return this.change({ buildingId, storeys }, doc => {
+      const building = doc.buildings.find(b => b.id === buildingId)
+      if (!building || isBuildingLocked(doc, building)) return this.fail('建筑不存在或所属图层已锁定')
+      return applySetBuildingStoreys(doc, buildingId, storeys)
+    })
+  }
+
+  promoteStoreyToInteriorFloor(
+    roomId: Id,
+    storeyNumber: number,
+  ): { floorId: Id; roomId: Id; stairPathId?: Id } | null {
+    return this.edit({ roomId, storeyNumber }, doc => {
+      const room = doc.rooms.find(r => r.id === roomId)
+      if (!room || isLayerLocked(doc, room.layerId)) return this.fail('房间不存在或所在图层已锁定')
+      const attached = attachRoomBuilding(doc, room, this.reservedIds)
+      const res = applyPromoteStoreyToInteriorFloor(attached.doc, roomId, storeyNumber, this.reservedIds)
+      if (!res) return this.fail('无法将该楼层升级为可编辑室内楼层')
+      return {
+        doc: res.doc,
+        result: {
+          floorId: res.floorId,
+          roomId: res.roomId,
+          ...(res.stairPathId !== undefined && { stairPathId: res.stairPathId }),
+        },
       }
     })
   }

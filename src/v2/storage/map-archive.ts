@@ -1,7 +1,8 @@
 import { strToU8, zipSync, type Zippable } from 'fflate'
 import { z } from 'zod'
-import { assertSafeJsonKeys, getMapTokenAssetIds, parseWorldBlueprint, retainFloorAssemblies, sha256Bytes,
-  streetPatternAssets, type OpeningAssetRefV2, type SurfaceAssetRefV2, type WorldDocumentV2 } from '@sceneweave/core'
+import { assertSafeJsonKeys, createWorldIdAllocator, DEFAULT_WALL_STYLE, getMapTokenAssetIds, parseWorldBlueprint,
+  readBuildingRoomOverrides, retainFloorAssemblies, sha256Bytes, streetPatternAssets,
+  type BuildingV2, type OpeningAssetRefV2, type RoomV2, type SurfaceAssetRefV2, type WorldDocumentV2 } from '@sceneweave/core'
 import { assertArchiveSize, assetExtensions, dataUrlFromBytes, readBinary, unpackArchive, verifyBinaryBytes } from './archive-io.js'
 import {
   parseMapContainerV2, parseMapLinkV2, resolveMapLocation, type MapContainerV2, type MapDirectoryImportV2,
@@ -54,18 +55,108 @@ export function selectMapScope(directory: MapDirectoryV2, scope: MapArchiveScope
   return { maps, containers }
 }
 
+/** A single exported floor has no source or successor for its building storey sections. */
+function detachStoreySections(doc: WorldDocumentV2, original = doc): WorldDocumentV2 {
+  if (!doc.rooms.some(room => room.storeySection)) return doc
+  const allocate = createWorldIdAllocator(original)
+  const rooms = new Map(doc.rooms.map(room => [room.id, room]))
+  const known = new Set(doc.buildings.map(building => building.id))
+  const members = new Map<string, RoomV2[]>()
+  for (const room of doc.rooms) {
+    if (!room.buildingId || !known.has(room.buildingId)) continue
+    const group = members.get(room.buildingId) ?? []
+    group.push(room)
+    members.set(room.buildingId, group)
+  }
+
+  const independent = new Map<string, BuildingV2>()
+  const detach = (room: RoomV2, id: string, source?: BuildingV2): BuildingV2 => {
+    const section = room.storeySection!
+    const profile = { ...source?.profile, storeys: section.storeys, storeyHeightMm: section.heightMm }
+    delete profile.faceOverrides
+    delete profile.attachmentOverrides
+    delete profile.roomOverrides
+    const overrides = readBuildingRoomOverrides(source, room.id)
+    const building: BuildingV2 = {
+      id, floorId: room.floorId, name: source?.name ?? room.name, roomIds: [room.id],
+      wallStyle: room.frontage?.wallStyle ?? source?.wallStyle ?? DEFAULT_WALL_STYLE,
+      roof: room.frontage?.roof ?? source?.roof
+        ?? { style: 'none', material: 'stone', overhangMm: 0, pitchDeg: 0, ridgeAxis: 'auto' },
+      visibility: room.visibility, packId: source?.packId ?? room.packId, facade: source?.facade,
+      profile: { ...profile, ...overrides },
+    }
+    independent.set(room.id, building)
+    return building
+  }
+
+  const buildings = doc.buildings.flatMap(building => {
+    const ids = new Set(building.roomIds)
+    const candidates = [...building.roomIds.flatMap(id => rooms.get(id) ?? []),
+      ...(members.get(building.id) ?? []).filter(room => !ids.has(room.id))]
+      .filter(room => !room.buildingId || !known.has(room.buildingId) || room.buildingId === building.id)
+    const detached = candidates.filter(room => room.storeySection)
+    if (!detached.length) return [building]
+    const remaining = candidates.filter(room => !room.storeySection).map(room => room.id)
+    const buildings: BuildingV2[] = []
+    if (remaining.length) {
+      const profile = building.profile && { ...building.profile }
+      if (profile) {
+        // Legacy unscoped overrides belong to the first member of the original building.
+        if (remaining[0] !== building.roomIds[0]) {
+          delete profile.faceOverrides
+          delete profile.attachmentOverrides
+        }
+        const overrides = remaining.flatMap(id => {
+          const override = profile.roomOverrides?.[id]
+          return override ? [[id, override] as const] : []
+        })
+        if (overrides.length) profile.roomOverrides = Object.fromEntries(overrides)
+        else delete profile.roomOverrides
+      }
+      buildings.push({ ...building, roomIds: remaining, profile })
+    }
+    for (const room of detached) {
+      if (!independent.has(room.id)) buildings.push(detach(room, buildings.length ? allocate('building') : building.id, building))
+    }
+    return buildings
+  })
+  for (const room of doc.rooms) {
+    if (room.storeySection && !independent.has(room.id)) buildings.push(detach(room, allocate('building')))
+  }
+
+  const owners = new Map(buildings.flatMap(building => building.roomIds.map(id => [id, building.id] as const)))
+  const buildingIds = new Set(buildings.map(building => building.id))
+  return {
+    ...doc, buildings,
+    rooms: doc.rooms.map(room => {
+      const building = independent.get(room.id)
+      if (!building) return room
+      const { storeySection, ...detached } = room
+      return { ...detached, buildingId: building.id,
+        ...(room.frontage && { frontage: { ...room.frontage, storeys: storeySection!.storeys } }) }
+    }),
+    walls: doc.walls.map(wall => {
+      if (!wall.roomIds.some(id => independent.has(id))) return wall
+      const ownersOfWall = wall.roomIds.flatMap(id => owners.get(id) ?? [])
+      const buildingId = wall.buildingId && ownersOfWall.includes(wall.buildingId) ? wall.buildingId
+        : ownersOfWall[0] ?? (wall.buildingId && buildingIds.has(wall.buildingId) ? wall.buildingId : undefined)
+      return buildingId === wall.buildingId ? wall : { ...wall, buildingId }
+    }),
+  }
+}
+
 function scopedWorld(world: WorldDocumentV2, floorId?: string) {
   const onFloor = (entity: { floorId: string }) => entity.floorId === floorId
   // Plugin data is map-wide. Do not attach other floors' scripts or references to a detached floor.
-  const doc = floorId === undefined ? { ...world } : retainFloorAssemblies({
+  const doc = floorId === undefined ? { ...world } : detachStoreySections(retainFloorAssemblies({
     ...world, floors: world.floors.filter(floor => floor.id === floorId),
     ...(world.regions && { regions: world.regions.filter(onFloor) }),
     ...(world.districts && { districts: world.districts.filter(onFloor) }),
     buildings: world.buildings.filter(onFloor), rooms: world.rooms.filter(onFloor), walls: world.walls.filter(onFloor),
-    terrainAreas: world.terrainAreas.filter(onFloor), paths: world.paths.filter(onFloor), props: world.props.filter(onFloor),
+    terrainAreas: world.terrainAreas.filter(onFloor), paths: world.paths.filter(path => onFloor(path) && !path.stairConnection), props: world.props.filter(onFloor),
     lights: world.lights.filter(onFloor), privacyMasks: world.privacyMasks.filter(onFloor), notes: world.notes.filter(onFloor),
     extensions: undefined, extras: undefined,
-  }, floorId)
+  }, floorId), world)
   if (!doc.floors.length) throw new Error('所选楼层已被移除。')
   const ids = new Set<string>()
   const use = (id: string | undefined) => { if (id) ids.add(id) }
@@ -167,7 +258,8 @@ export function exportMapArchive(data: MapDirectoryImportV2): Uint8Array {
   const byData = new Map<string, string>()
   let size = 0
   const maps = data.maps.map(({ doc: original, containerId }) => {
-    const doc = scopedWorld(parseWorldBlueprint(original))
+    const parsed = parseWorldBlueprint(original)
+    const doc = scopedWorld(parsed.floors.length === 1 ? detachStoreySections(parsed) : parsed)
     const media = Object.fromEntries(Object.entries(doc.assets).map(([id, asset]) => {
       const dataUrl = asset.dataUrl!
       let entry = byData.get(dataUrl)
@@ -232,7 +324,8 @@ export function importMapArchive(bytes: Uint8Array): MapDirectoryImportV2 {
     }
     const scoped = scopedWorld(doc)
     if (Object.keys(scoped.assets).length !== Object.keys(media).length) throw new Error('地图包中含未引用素材。')
-    return { doc: scoped, containerId }
+    const detached = scoped.floors.length === 1 ? detachStoreySections(scoped) : scoped
+    return { doc: detached === scoped ? scoped : scopedWorld(detached), containerId }
   })
   if (entries.size !== decoded.size) throw new Error('地图包中含未引用文件。')
   const mapId = assignIds(maps.map(item => item.doc))

@@ -1,5 +1,6 @@
 export * from './pack-context.js'
 export * from './engine.js'
+export { projectRayToAxis, projectRayToHorizontalPlane } from './gizmos3d.js'
 export * from './prop-adapter.js'
 export * from './architecture.js'
 export { waitForArchitectureDetails } from './arch-assets.js'

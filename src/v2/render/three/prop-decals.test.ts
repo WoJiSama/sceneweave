@@ -81,6 +81,16 @@ describe('flat prop representations', () => {
     expect(decal.getWorldPosition(new THREE.Vector3()).y).toBeCloseTo(3.012, 5)
   })
 
+  it('reflects the local depth axis of a player-visible prop without changing its occupied size', () => {
+    stubTextureLoader()
+    const view = fixture({ ...coldFire, mirrored: true, rotationDeg: 90, scale: 1.5 })
+    const node = buildPropNode(view.props[0], view, pack, tracker, 'high')
+    expect(node.scale.toArray()).toEqual([1.5, 1.5, -1.5])
+    expect(node.userData.footprintM).toEqual([1.17 * 1.5, 1.17 * 1.5])
+    expect(node.localToWorld(new THREE.Vector3(0, 0, 1)).toArray()).toEqual([19.3, 0, 23.9])
+    expect(node.matrixWorld.determinant()).toBeLessThan(0)
+  })
+
   it.each([
     { name: 'an explicit flat prop', height: 250, volumeKind: 'flat' },
     { name: 'a zero-height ground prop', height: 0, volumeKind: undefined },

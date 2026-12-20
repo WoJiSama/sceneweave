@@ -1,3 +1,10 @@
+import type {
+  BuildingProfileV2,
+  BuildingStoreySectionV2,
+  BuildingStoreys,
+  RoofStyle,
+  RoundTowerSpecV2,
+} from './building-attributes.js'
 import type { NaturalSurfaceV2 } from './natural-surface.js'
 import type {
   AutoArchIntentV2,
@@ -10,6 +17,41 @@ import type {
 } from './relations/types.js'
 import type { Visuals3D } from './visuals.js'
 
+export {
+  BUILDING_ATTACHMENT_KINDS,
+  buildCirclePolygonMm,
+  DEFAULT_ROUND_TOWER_SEGMENTS,
+  DEFAULT_STOREY_HEIGHT_MM,
+  DEFAULT_WINDOW_SPACING_MM,
+  FACADE_STYLES,
+  MAX_BUILDING_ATTACHMENT_OVERRIDES,
+  MAX_BUILDING_FACE_OVERRIDES,
+  MAX_ROUND_TOWER_RADIUS_MM,
+  MAX_ROUND_TOWER_SEGMENTS,
+  MAX_STOREY_HEIGHT_MM,
+  MAX_WINDOW_SPACING_MM,
+  MIN_ROUND_TOWER_RADIUS_MM,
+  MIN_ROUND_TOWER_SEGMENTS,
+  MIN_STOREY_HEIGHT_MM,
+  MIN_WINDOW_SPACING_MM,
+  readBuildingRoomOverrides,
+  resolveBuildingProfile,
+  ROOF_STYLES,
+} from './building-attributes.js'
+export type {
+  BuildingAttachmentKind,
+  BuildingAttachmentOverrideV2,
+  BuildingAttachmentsV2,
+  BuildingFaceOverrideV2,
+  BuildingProfileV2,
+  BuildingRoomOverridesV2,
+  BuildingStoreySectionV2,
+  BuildingStoreys,
+  FacadeStyleKind,
+  ResolvedBuildingProfile,
+  RoofStyle,
+  RoundTowerSpecV2,
+} from './building-attributes.js'
 export type {
   AutoArchIntentV2,
   AutoBridgeIntentV2,
@@ -43,7 +85,6 @@ export type WeatherKind = 'clear' | 'rain' | 'snow' | 'fog'
 export type ArtStyle2D = 'original' | 'handDrawn' | 'tea' | 'lineArt'
 export type StageMode3D = 'plinth' | 'landscape'
 export type RoofMode = 'exterior' | 'cutaway' | 'floor'
-export type RoofStyle = 'gable' | 'hip' | 'flat' | 'none'
 export type RoofMaterialKind = 'terracotta' | 'slate' | 'wood-shingle' | 'thatch' | 'stone'
 export type WallStyleKind = 'tavern-masonry' | 'timber-cabin' | 'ruins-stone' | 'plaster-timber'
 
@@ -208,6 +249,33 @@ export interface TerrainHeightfieldV2 {
   rleMm: number[]
 }
 
+export const MAX_TERRAIN_LANDFORMS = 128
+export const MAX_TERRAIN_LANDFORM_RUNS = 262_144
+
+interface TerrainLandformGeometryV2 {
+  centerMm: PointMm
+  radiusMm: number
+  hardness: number
+  falloff: 'smooth' | 'linear' | 'sharp'
+  /** Cropped signed changes originally applied to the baked floor. */
+  contribution: TerrainHeightfieldV2
+}
+
+export type TerrainLandformStampV2 = TerrainLandformGeometryV2 & (
+  | { kind: 'hill'; heightMm: number }
+  | { kind: 'plateau'; targetElevationMm: number; softCore?: boolean }
+)
+
+export type TerrainLandformV2 = TerrainLandformStampV2 & { id: Id }
+
+export interface TerrainLandformEditV2 {
+  id?: Id
+  /** Original baked heightfield while dragging. Used to reject stale edits. */
+  baseHeightfield?: TerrainHeightfieldV2
+  heightfield: TerrainHeightfieldV2
+  landform: TerrainLandformStampV2
+}
+
 export function hasNonZeroHeightfield(hf: TerrainHeightfieldV2 | undefined): boolean {
   return hf?.rleMm.some((value, i) => i % 2 === 1 && value !== 0) ?? false
 }
@@ -230,6 +298,7 @@ export interface FloorV2 {
   boundsMm: BoundsMm
   underlay?: FloorUnderlayV2
   heightfield?: TerrainHeightfieldV2
+  terrainLandforms?: TerrainLandformV2[]
   /** Keep the original convention for water without an explicit surface elevation. */
   implicitWaterLevel?: 'inset' | 'bed'
   nature?: NaturalSurfaceV2
@@ -241,7 +310,10 @@ export interface FloorV2 {
 export function withFloorHeightfield(floor: FloorV2, heightfield: TerrainHeightfieldV2 | undefined): FloorV2 {
   const convention = floor.implicitWaterLevel ?? (hasNonZeroHeightfield(floor.heightfield) ? 'bed' : 'inset')
   const next = { ...floor, heightfield }
-  if (heightfield === undefined) delete next.heightfield
+  if (heightfield === undefined) {
+    delete next.heightfield
+    delete next.terrainLandforms
+  }
   if (hasNonZeroHeightfield(heightfield) === (convention === 'bed')) delete next.implicitWaterLevel
   else next.implicitWaterLevel = convention
   return next
@@ -276,7 +348,7 @@ export type TownRoofTone = 'clay' | 'ochre' | 'slate' | 'teal' | 'sage' | 'plum'
 
 /** A separate exterior for one unit of a shared building. Storeys include the playable ground floor. */
 export interface FrontageV2 {
-  storeys: 1 | 2 | 3 | 4
+  storeys: BuildingStoreys
   roofTone: TownRoofTone
   terrace?: 'open' | 'garden' | 'stairs' | 'planters'
   /** Persistent per-unit facade and weathering seed (uint32). */
@@ -296,6 +368,8 @@ export interface BuildingV2 {
   roof: RoofSpecV2
   /** Optional, deterministic exterior detailing. Authored walls and openings stay authoritative. */
   facade?: { seed: number; weathering: number }
+  /** Optional first-class building attributes (storeys, facade style, attachments, overrides). */
+  profile?: BuildingProfileV2
   visibility: Visibility
 }
 
@@ -352,6 +426,12 @@ export interface RoomV2 {
   purpose: string
   /** Ordered closed polygon vertices in integer millimetres. */
   polygonMm: PointMm[]
+  /** Optional footprint shape descriptor; omitted defaults to `'polygon'`. */
+  footprintKind?: 'polygon' | 'circle'
+  /** Parametric round-tower metadata when `footprintKind === 'circle'`. */
+  tower?: RoundTowerSpecV2
+  /** Editable and exterior-only floors in this contiguous vertical section. */
+  storeySection?: BuildingStoreySectionV2
   elevationMm: number
   floorMaterial: MaterialCategory
   floorTextureAssetId?: Id
@@ -530,6 +610,8 @@ export interface PathV2 {
   /** Stairs and ramps default to elevationMm at the start and elevationMm + 1200 at the end. */
   fromElevationMm?: number
   toElevationMm?: number
+  /** Rooms at the two endpoints of an automatically placed interior stair. */
+  stairConnection?: { fromRoomId: Id; toRoomId: Id }
   /** Explicit tread count. A solid flight otherwise uses one riser per roughly 180 mm of rise. */
   stepCount?: number
   /** Optional side railings on stairs, ramps and bridges. */
@@ -660,6 +742,8 @@ export interface PropV2 {
   /** Base elevation off floor datum in mm (includes table/crate contact height). */
   elevationMm: number
   rotationDeg: number
+  /** Reverse the instance's local depth axis. */
+  mirrored?: boolean
   /** Physical footprint size in mm (width = local X, depth = local Y in 2D plan). */
   sizeMm: { width: number; depth: number; height: number }
   scale?: number

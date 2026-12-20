@@ -8,6 +8,7 @@ import { buildCatalogHouse, canPlaceCatalogHouse, HOUSE_CATALOG_SIZE, type House
 import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import { MapPreview } from './MapPreview.js'
 import { drawStreetPreview } from './scenery-preview.js'
+import { roofNames } from './roof-options.js'
 import { bindingKey, keyLabel } from './use-map-navigation.js'
 import { houseId } from './catalog-preferences.js'
 
@@ -30,7 +31,6 @@ interface Props {
 }
 
 const directions = ['北', '东', '南', '西']
-const roofNames = { gable: '双坡顶', hip: '四坡顶', flat: '平顶', none: '无顶' }
 const last = HOUSE_CATALOG_SIZE.toLocaleString('en-US')
 
 export default function CatalogHouseDialog({ engine, store, doc, view, initialCenter, number, rotateKey, setNumber, favorites, onFavorites, layerId, defaultVisibility, snap, onClose, onPlaced }: Props) {

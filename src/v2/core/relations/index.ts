@@ -45,12 +45,12 @@ function buildRecordsByEntityId(
  * Pass 2 resolves road bridges/jetties, road-wall archways/low fences, DP slope stairs, and road junctions,
  * propagating `wallSourceIds` so derived archways/fences attribute `intentOwner` back to the authored source wall.
  */
-export function resolveWorldRelations(view: WorldViewV2): WorldViewV2 {
+export function resolveWorldRelations(view: WorldViewV2, reservedDoorWalls?: ReadonlySet<Id>): WorldViewV2 {
   const config = resolveRelationsConfig(view.relations)
   if (!config.enabled) return view
 
   // Pass 1: Rooms, shared walls, freestanding wall clipping, road auto-doors, slope foundations
-  const roomResult = solveRoomAndWallFusion(view, config)
+  const roomResult = solveRoomAndWallFusion(view, config, reservedDoorWalls)
 
   // Intermediate view feeding Pass 2
   const intermediateView: WorldViewV2 = {
@@ -62,6 +62,7 @@ export function resolveWorldRelations(view: WorldViewV2): WorldViewV2 {
   // Pass 2: Paths, bridges/jetties, wall archways/low fences, slope stairs, road junctions
   const pathResult = solvePathAndWallRelations(intermediateView, config, {
     wallSourceIds: roomResult.wallSourceIds,
+    reservedDoorWalls,
   })
 
   const records = [...roomResult.records, ...pathResult.records]
