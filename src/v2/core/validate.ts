@@ -7,7 +7,7 @@ import { MAX_NATURAL_STROKE_POINTS, MAX_NATURAL_STROKES, NATURAL_BIOMES, NATURAL
 import { packIdPattern, packModelPath } from './pack-assets.js'
 import { assertSafeJsonKeys } from './safe-json.js'
 import { visualsSchema } from './visuals.js'
-import { OPENING_STYLE_KINDS, type SurfaceAssetRefV2, type WorldDocumentV2 } from './world.js'
+import { OPENING_STYLE_KINDS, type OpeningAssetRefV2, type SurfaceAssetRefV2, type WorldDocumentV2 } from './world.js'
 
 export { assertSafeJsonKeys } from './safe-json.js'
 
@@ -182,11 +182,67 @@ export const frontageSchema = z.strictObject({
   facadeSeed: z.number().int().min(0).max(0xffffffff).optional(),
   wallStyle, roof: roofSchema,
 })
+export const roomFusionModeSchema = z.enum(['open-merge', 'party-door', 'exterior-only'])
+
+export const worldRelationsConfigSchema = z.strictObject({
+  enabled: z.boolean(),
+  autoBridge: z.boolean().optional(),
+  autoArchway: z.boolean().optional(),
+  autoRoadDoor: z.boolean().optional(),
+  autoSlopeStairs: z.boolean().optional(),
+  autoRoomFusion: z.boolean().optional(),
+  autoWallClip: z.boolean().optional(),
+  autoRoadMerge: z.boolean().optional(),
+  autoSlopeFoundation: z.boolean().optional(),
+})
+
+export const autoDoorIntentSchema = z.strictObject({
+  style: openingStyleKindSchema.optional(),
+  packId: packIdSchema.optional(),
+  assetRef: openingAssetRefSchema.nullish(),
+  widthMm: mm.positive().max(20000).optional(),
+  heightMm: mm.positive().max(20000).optional(),
+  sillMm: mm.nonnegative().max(5000).optional(),
+  hingeSide: z.enum(['left', 'right']).optional(),
+  swingDirection: z.enum(['inward', 'outward']).optional(),
+})
+
+export const autoArchIntentSchema = z.strictObject({
+  style: openingStyleKindSchema.optional(),
+  packId: packIdSchema.optional(),
+  assetRef: openingAssetRefSchema.nullish(),
+  widthMm: mm.positive().max(20000).optional(),
+  heightMm: mm.positive().max(20000).optional(),
+  lowFenceHeightMm: mm.min(200).max(3000).optional(),
+})
+
+export const autoBridgeIntentSchema = z.strictObject({
+  material: material.optional(),
+  surfaceAssetRef: surfaceAssetRefSchema.nullish(),
+  packId: packIdSchema.optional(),
+  railing: z.boolean().optional(),
+  widthDeltaMm: mm.min(-500).max(2000).optional(),
+})
+
+export const autoStairIntentSchema = z.strictObject({
+  material: material.optional(),
+  surfaceAssetRef: surfaceAssetRefSchema.nullish(),
+  packId: packIdSchema.optional(),
+  railing: z.boolean().optional(),
+  slopeThreshold: z.number().min(0.05).max(2.0).optional(),
+})
+
+const pinnedRelationKeysSchema = z.array(z.string().min(1).max(160)).max(128)
+
 const roomSchema = z.object({
   ...layerable, packId: id.optional(), buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
   elevationMm: mm, floorMaterial: material, floorTextureAssetId: id.optional(),
   surfaceAssetRef: surfaceAssetRefSchema.nullish(), visibility,
   frontage: frontageSchema.optional(),
+  fusionMode: roomFusionModeSchema.optional(),
+  autoDoor: z.boolean().optional(),
+  autoDoorIntent: autoDoorIntentSchema.optional(),
+  pinnedAutoDoor: z.boolean().optional(),
 })
 export const openingSchema = z.object({
   id, wallId: id, kind: z.enum(['door', 'window']), centerOffsetMm: z.number().nonnegative(),
@@ -207,6 +263,10 @@ const wallSchema = z.object({
   thicknessMm: mm.positive(), heightMm: mm.positive(), elevationMm: mm, style: wallStyle,
   surfaceAssetRef: surfaceAssetRefSchema.nullish(),
   roomIds: z.array(id), blocksSight: z.boolean(), blocksMovement: z.boolean(), openings: z.array(openingSchema),
+  autoArchway: z.boolean().optional(),
+  autoArchIntent: autoArchIntentSchema.optional(),
+  autoWallClip: z.boolean().optional(),
+  pinnedRelationKeys: pinnedRelationKeysSchema.optional(),
 }).superRefine((wall, ctx) => {
   const length = Math.hypot(wall.endMm.x - wall.startMm.x, wall.endMm.y - wall.startMm.y)
   if (length === 0) ctx.addIssue({ code: 'custom', path: ['endMm'], message: 'Wall must have distinct endpoints' })
@@ -291,6 +351,11 @@ const pathSchema = z.object({
   widthMm: mm.positive(), elevationMm: mm, fromElevationMm: mm.optional(), toElevationMm: mm.optional(),
   stepCount: mm.min(2).max(64).optional(), railing: z.boolean().optional(), material,
   surfaceAssetRef: surfaceAssetRefSchema.nullish(), visibility,
+  autoBridge: z.boolean().optional(),
+  autoBridgeIntent: autoBridgeIntentSchema.optional(),
+  autoStairs: z.boolean().optional(),
+  autoStairIntent: autoStairIntentSchema.optional(),
+  pinnedRelationKeys: pinnedRelationKeysSchema.optional(),
 })
 const glow = z.object({
   color: z.string(), radiusMm: mm.nonnegative(), intensity: z.number().nonnegative(), flicker: z.number().nonnegative().optional(),
@@ -379,6 +444,7 @@ const worldFields = z.object({
   assemblies: z.array(assemblySchema).max(4096).optional(),
   regions: z.array(mapRegionSchema).max(4096).optional(),
   districts: z.array(districtSchema).max(4096).optional(),
+  relations: worldRelationsConfigSchema.optional(),
   environment: environmentSchema, floors: z.array(floorSchema).min(1), buildings: z.array(buildingSchema),
   rooms: z.array(roomSchema), walls: z.array(wallSchema), terrainAreas: z.array(terrainSchema),
   paths: z.array(pathSchema), props: z.array(propSchema), lights: z.array(lightSchema),
@@ -503,25 +569,34 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
       ctx.addIssue({ code: 'custom', path, message: 'Expected an embedded image asset for surfaceAssetRef' })
     }
   }
+  const checkOpeningAssetRef = (ref: OpeningAssetRefV2 | null | undefined, path: (string | number)[], label: string) => {
+    if (ref?.source !== 'embedded') return
+    if (ref.modelAssetId !== undefined && !isModelAsset(ref.modelAssetId)) {
+      ctx.addIssue({ code: 'custom', path: [...path, 'modelAssetId'], message: `Expected an embedded GLB model asset for ${label}` })
+    }
+    if (ref.textureAssetId !== undefined && !isImageAsset(ref.textureAssetId)) {
+      ctx.addIssue({ code: 'custom', path: [...path, 'textureAssetId'], message: `Expected an embedded image asset for ${label}` })
+    }
+  }
   doc.buildings.forEach((building, i) => checkSurfaceAssetRef(building.roof.surfaceAssetRef, ['buildings', i, 'roof', 'surfaceAssetRef']))
   doc.rooms.forEach((room, i) => {
     checkSurfaceAssetRef(room.surfaceAssetRef, ['rooms', i, 'surfaceAssetRef'])
     checkSurfaceAssetRef(room.frontage?.roof.surfaceAssetRef, ['rooms', i, 'frontage', 'roof', 'surfaceAssetRef'])
+    checkOpeningAssetRef(room.autoDoorIntent?.assetRef, ['rooms', i, 'autoDoorIntent', 'assetRef'], 'autoDoorIntent')
   })
   doc.walls.forEach((wall, i) => {
     checkSurfaceAssetRef(wall.surfaceAssetRef, ['walls', i, 'surfaceAssetRef'])
+    checkOpeningAssetRef(wall.autoArchIntent?.assetRef, ['walls', i, 'autoArchIntent', 'assetRef'], 'autoArchIntent')
     wall.openings.forEach((opening, j) => {
-      if (opening.assetRef?.source !== 'embedded') return
-      if (opening.assetRef.modelAssetId !== undefined && !isModelAsset(opening.assetRef.modelAssetId)) {
-        ctx.addIssue({ code: 'custom', path: ['walls', i, 'openings', j, 'assetRef', 'modelAssetId'], message: 'Expected an embedded GLB model asset for opening' })
-      }
-      if (opening.assetRef.textureAssetId !== undefined && !isImageAsset(opening.assetRef.textureAssetId)) {
-        ctx.addIssue({ code: 'custom', path: ['walls', i, 'openings', j, 'assetRef', 'textureAssetId'], message: 'Expected an embedded image asset for opening' })
-      }
+      checkOpeningAssetRef(opening.assetRef, ['walls', i, 'openings', j, 'assetRef'], 'opening')
     })
   })
   doc.terrainAreas.forEach((area, i) => checkSurfaceAssetRef(area.surfaceAssetRef, ['terrainAreas', i, 'surfaceAssetRef']))
-  doc.paths.forEach((path, i) => checkSurfaceAssetRef(path.surfaceAssetRef, ['paths', i, 'surfaceAssetRef']))
+  doc.paths.forEach((path, i) => {
+    checkSurfaceAssetRef(path.surfaceAssetRef, ['paths', i, 'surfaceAssetRef'])
+    checkSurfaceAssetRef(path.autoBridgeIntent?.surfaceAssetRef, ['paths', i, 'autoBridgeIntent', 'surfaceAssetRef'])
+    checkSurfaceAssetRef(path.autoStairIntent?.surfaceAssetRef, ['paths', i, 'autoStairIntent', 'surfaceAssetRef'])
+  })
 }
 
 const worldSchema = worldFields.superRefine(checkWorldRelations)

@@ -1,7 +1,7 @@
 import { bridgeRailIds, getTacticalGrid, getTokenFootprintMm, hexCellCenterMm, hexCellCornersMm, isLayerHidden, isLayerLocked, measurePathDeckMm, projectFluidCenterlineMm,
   pointInResolvedMask, propRotationAxes, resolveEntityPackId, resolveVisuals, transformPropSightlinesToWorldMm, withFloorHeightfield } from '@sceneweave/core'
 import type {
-  ArtStyle2D, BoundsMm, EmbeddedAssetV2, Id, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
+  ArtStyle2D, BoundsMm, DerivedJunctionV2, EmbeddedAssetV2, Id, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
   PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TownRoofTone, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { localEnvironment, daylightTime, lightReach, windowLights, decodeHeightfieldRle, hasNonZeroHeightfield, isWindTree, mapLight, projectRoadEndsMm, roadLandingsMm, sampleHeightfieldNormal, terrainAreaOrder,
@@ -1030,19 +1030,47 @@ function drawRoad(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number, 
   ctx.restore()
 }
 
+function pointInPlanPolygon(point: PointMm, polygon: readonly PointMm[]): boolean {
+  let inside = false
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const a = polygon[i], b = polygon[j]
+    if ((a.y > point.y) !== (b.y > point.y) && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x) {
+      inside = !inside
+    }
+  }
+  return inside
+}
+
+function drawRoadJunctions(ctx: Context, junctions: readonly DerivedJunctionV2[], style: ArtStyle2D, visible: BoundsMm,
+  surfaceFor?: (ref: SurfaceAssetRefV2 | null | undefined, legacyAssetId?: Id) => SurfaceArtwork2D | undefined): void {
+  ctx.save()
+  for (const junction of junctions) {
+    if (junction.polygonMm.length < 3) continue
+    const bounds = boundsOfPlanPoints(junction.polygonMm)
+    if (!bounds || !overlapBounds(bounds, visible)) continue
+    ctx.beginPath()
+    trace(ctx, junction.polygonMm, true)
+    ctx.fillStyle = surfacePaint(ctx, junction.material, style, surfaceFor?.(junction.surfaceAssetRef))
+    ctx.fill()
+  }
+  ctx.restore()
+}
+
 function drawBridge(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number, visible: BoundsMm, sun: ReturnType<typeof mapLight>,
-  paths: readonly PathV2[], rails: readonly PropV2[], surface?: SurfaceArtwork2D): void {
+  paths: readonly PathV2[], rails: readonly PropV2[], surface?: SurfaceArtwork2D, isJetty = false,
+  waterAreas?: readonly TerrainAreaV2[]): void {
   const palette = palettes[style]
   const timber = path.material === 'bridge-timber'
+  const showPlanks = timber || isJetty
   const width = path.widthMm
   const border = Math.min(width * 0.15, Math.max(65, 1.8 * pixel))
   const deck = width - 2 * border
   ctx.save()
   ctx.lineJoin = 'round'
   ctx.save()
-  const travel = Math.min(920, 630 * sun.length)
+  const travel = Math.min(isJetty ? 420 : 920, (isJetty ? 280 : 630) * sun.length)
   ctx.translate(sun.shadowX * travel, sun.shadowY * travel)
-  ctx.globalAlpha = Math.min(1, sun.opacity)
+  ctx.globalAlpha = Math.min(1, sun.opacity) * (isJetty ? 0.68 : 1)
   const a = path.centerlineMm[0], b = path.centerlineMm.at(-1)!
   const ramp = Math.min(0.24, 1050 / Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)))
   const shade = ctx.createLinearGradient(a.x, a.y, b.x, b.y)
@@ -1093,7 +1121,7 @@ function drawBridge(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number
   const plankWidth = Math.max(180, 3.2 * pixel)
   const padding = width / 2
   ctx.lineWidth = Math.min(plankWidth * 0.07, pixel)
-  for (let i = 1; timber && i < path.centerlineMm.length; i++) {
+  for (let i = 1; showPlanks && i < path.centerlineMm.length; i++) {
     const a = path.centerlineMm[i - 1]
     const b = path.centerlineMm[i]
     const length = Math.hypot(b.x - a.x, b.y - a.y)
@@ -1132,6 +1160,35 @@ function drawBridge(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number
   if (path.railing) {
     const deck = measurePathDeckMm(path)
     if (deck) drawDeckRails(ctx, deck.corners, palette, pixel, width)
+  }
+  if (isJetty) {
+    const sections = measurePathDeckMm(path)?.corners
+    if (sections && sections.length >= 2) {
+      const first = sections[0], last = sections[sections.length - 1]
+      const inWater = (pt: PointMm) => Boolean(waterAreas?.some(area => pointInPlanPolygon(pt, area.polygonMm)))
+      const firstWet = inWater(first.center), lastWet = inWater(last.center)
+      const tipEnds = firstWet && lastWet ? [first, last]
+        : firstWet ? [first]
+          : [last]
+      const bollardR = Math.min(width * 0.095, Math.max(58, 2.5 * pixel))
+      for (const end of tipEnds) {
+        for (const side of ['left', 'right'] as const) {
+          const bx = end.center.x + (end[side].x - end.center.x) * 0.8
+          const by = end.center.y + (end[side].y - end.center.y) * 0.8
+          circle(ctx, bx, by, bollardR)
+          ctx.fillStyle = style === 'lineArt' ? palette.paper : palette.wood
+          ctx.fill()
+          ctx.strokeStyle = palette.ink
+          ctx.lineWidth = Math.max(pixel * 0.9, bollardR * 0.24)
+          ctx.stroke()
+          if (style !== 'lineArt') {
+            circle(ctx, bx, by, bollardR * 0.42)
+            ctx.fillStyle = palette.lightWood
+            ctx.fill()
+          }
+        }
+      }
+    }
   }
   ctx.restore()
 }
@@ -2361,11 +2418,13 @@ function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: nu
   placement?: EnvironmentMotion2D['placement'], lookupTexture?: (id: Id | undefined) => Artwork | undefined): void {
   const style = view.environment.artStyle2D
   const c = palettes[style]
+  const fenceWallIds = view.derivedRelations?.fenceWallIds?.length ? new Set(view.derivedRelations.fenceWallIds) : undefined
   if (style !== 'lineArt') {
     ctx.save()
     ctx.fillStyle = 'rgba(28, 24, 22, 0.26)'
     ctx.translate(pixel * 2, pixel * 3)
     for (const { wall, angle, bands } of spans) {
+      if (fenceWallIds?.has(wall.id)) continue
       ctx.save()
       scalePlacement(ctx, placement, wall.id)
       ctx.translate(wall.startMm.x, wall.startMm.y)
@@ -2377,6 +2436,41 @@ function drawWalls(ctx: Context, spans: WallSpan[], view: WorldViewV2, pixel: nu
   }
   const hatch = style === 'lineArt' && !tactical ? materialTile('wall-hatch', style) : undefined
   for (const { wall, angle, bands, openings } of spans) {
+    if (fenceWallIds?.has(wall.id)) {
+      const railWidth = Math.max(24, Math.min(wall.thicknessMm * 0.32, 60))
+      const railColor = tactical ? '#5b6a6f' : style === 'lineArt' ? c.ink : c.wood
+      const postColor = tactical ? '#27363e' : style === 'lineArt' ? c.paper : c.lightWood
+      const postHalf = Math.max(pixel * 2.2, Math.min(wall.thicknessMm * 0.42, 75))
+      ctx.save()
+      scalePlacement(ctx, placement, wall.id)
+      ctx.translate(wall.startMm.x, wall.startMm.y)
+      ctx.rotate(angle)
+      for (const [lo, hi] of bands) {
+        const spanLen = hi - lo
+        if (spanLen <= 0) continue
+        ctx.lineCap = 'round'
+        if (style !== 'lineArt') {
+          ctx.strokeStyle = c.softInk
+          ctx.lineWidth = railWidth + pixel * 0.9
+          line(ctx, lo, 0, hi, 0)
+        }
+        ctx.strokeStyle = railColor
+        ctx.lineWidth = style === 'lineArt' ? Math.max(1.2 * pixel, railWidth * 0.72) : railWidth
+        line(ctx, lo, 0, hi, 0)
+        const postCount = Math.max(1, Math.round(spanLen / 1200))
+        ctx.fillStyle = postColor
+        ctx.strokeStyle = c.ink
+        ctx.lineWidth = Math.max(0.8 * pixel, pixel * 0.9)
+        for (let i = 0; i <= postCount; i++) {
+          const px = lo + (spanLen * i) / postCount
+          ctx.fillRect(px - postHalf, -postHalf, postHalf * 2, postHalf * 2)
+          ctx.strokeRect(px - postHalf, -postHalf, postHalf * 2, postHalf * 2)
+        }
+      }
+      for (const opening of openings) drawOpening(ctx, opening, wall.thicknessMm, angle, view, pixel, tactical, lookupTexture)
+      ctx.restore()
+      continue
+    }
     const half = wall.thicknessMm / 2
     const wood = wall.style === 'timber-cabin' || wall.style === 'plaster-timber'
     const paint = tactical ? '#27363e' : hatch ? (pattern(ctx, hatch, TILE_PX) ?? c.stone)
@@ -3532,8 +3626,18 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     const roads = paths.filter(path => path.kind === 'road')
     if (useNature && style !== 'lineArt') drawNaturalRoads(ctx, view, roads, style, surfaceArtwork)
     else for (const road of roads) drawRoad(ctx, road, style, pixel, surfaceArtwork(road.surfaceAssetRef))
+    if (view.derivedRelations?.junctions?.length) {
+      drawRoadJunctions(ctx, view.derivedRelations.junctions, style, visible, surfaceArtwork)
+    }
     const rails = paths.some(path => path.kind === 'bridge') ? props.filter(p => p.category === 'bridge-rail') : []
-    for (const path of paths) if (path.kind === 'bridge') drawBridge(ctx, path, style, pixel, visible, sun, view.paths, rails, surfaceArtwork(path.surfaceAssetRef))
+    const waterAreas = view.derivedRelations && paths.some(path => view.derivedRelations?.byEntityId[path.id]?.kind === 'path-water-jetty')
+      ? terrain.filter(area => area.kind === 'water') : undefined
+    for (const path of paths) {
+      if (path.kind === 'bridge') {
+        const isJetty = view.derivedRelations?.byEntityId[path.id]?.kind === 'path-water-jetty'
+        drawBridge(ctx, path, style, pixel, visible, sun, view.paths, rails, surfaceArtwork(path.surfaceAssetRef), isJetty, waterAreas)
+      }
+    }
     if (environmentVisible) {
       paintRainFilm(ctx, view, settings.surface.drying, sun, motion?.deferGround, cameraOwner)
       const daylight = daylightPainter(ctx, view, props, visible, settings, pixel, trees?.crowns)
@@ -3673,7 +3777,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     if (motion && !transparent && walls.length && (walls.length >= 64 || useNature || terrain.some(area => area.kind === 'water'))
       && !(motion.placement && walls.some(wall => motion.placement?.has(wall.id)))) {
       const { minute, lamps } = settings.light
-      motion.cache.walls.draw(ctx, [view.audience, walls, style, pixel, tactical, view.environment.timeOfDay, minute, lamps], paintWalls)
+      motion.cache.walls.draw(ctx, [view.audience, walls, style, pixel, tactical, view.environment.timeOfDay, minute, lamps, view.derivedRelations?.fenceWallIds], paintWalls)
     } else paintWalls(ctx)
     if (!tactical) drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements)
     drawHighlights(ctx, view, visible, selectedIds, options.hoveredId, props, pixel, replacements, motion?.placement)

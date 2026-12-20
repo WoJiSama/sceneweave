@@ -11,8 +11,8 @@ import {
   resolveAssemblyLayerId, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef,
 } from '@sceneweave/core'
 import type {
-  ArtStyle2D, AssetUsageRole, Audience, BoundsMm, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
-  FrontageV2, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoofStyle, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
+  ArtStyle2D, AssetUsageRole, Audience, BoundsMm, BuildingV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
+  FrontageV2, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoofStyle, RoomFusionModeV2, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
   PlanLayerCache2D, SceneweaveCanvas2DEditor, snapPointMm, snapToBoardMm, visibleLayerView2D, type Canvas2DEditorOptions, type DrawShapeMode, type Editor2DCallbacks, type EditorDraft2D, type HitResult2D,
@@ -58,6 +58,8 @@ import {
   PathInspector, PrivacyMaskInspector, PropInspector, RoomInspector, TerrainInspector, WallInspector, WaterExtraFields,
   type LightToolPreset, type MultiSelectionSummaryItem, type OpeningToolPreset,
 } from './inspector/index.js'
+import { classifyOpeningRelationEdit, isDerivedOpeningRecord } from './inspector/OpeningInspector.js'
+import { classifyPathRelationEdit, isDerivedPathRecord } from './inspector/PathInspector.js'
 import { practiceRoomName, publicSecretBoundaries, type PracticeAction } from './inn-practice.js'
 import { catalogProp, furnitureForFloor, furnitureSets, type FreshProp, type FurnitureSet } from './furniture.js'
 import type { PropCatalogItem, StudioAtlasProps, StudioPanelTab, StudioViewMode } from './studio-types.js'
@@ -1115,6 +1117,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const authorizedView = useMemo(() => filterWorldForAudience(doc, audience, activeFloor.id), [doc, audience, activeFloor.id, registryRevision])
   const floorView = useMemo(() => filterGroups(authorizedView, hidden), [authorizedView, hidden])
   const view = useMemo(() => visibleLayerView2D(floorView), [floorView])
+  const relationsEnabled = Boolean(doc.relations?.enabled)
+  const derivedByEntityId = authorizedView.derivedRelations?.byEntityId
   const effectiveWeathering = resolveWeathering(view.environment, view.packId)
   const catalogPackId = catalogPackOverride || doc.packId
   const packLabel = (packId: string) => isKnownStudioPackId(packId)
@@ -1828,7 +1832,117 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     return apply(() => commit(ref, undefined)) === true
   }
 
+  function findDerivedOpeningRecord(openingId: Id): DerivedRelationRecordV2 | undefined {
+    const record = derivedByEntityId?.[openingId]
+    return record && isDerivedOpeningRecord(record) ? record : undefined
+  }
+
+  function findDerivedPathRecord(pathId: Id): DerivedRelationRecordV2 | undefined {
+    const record = derivedByEntityId?.[pathId]
+    return record && isDerivedPathRecord(record) ? record : undefined
+  }
+
+  function resolveAuthoredWallId(viewWallId: Id): Id | undefined {
+    if (doc.walls.some(w => w.id === viewWallId)) return viewWallId
+    const record = derivedByEntityId?.[viewWallId]
+    if (record?.intentOwner.kind === 'wall' && doc.walls.some(w => w.id === record.intentOwner.id)) {
+      return record.intentOwner.id
+    }
+    for (const prefix of ['derived:fusion-wall:', 'derived:wall-clip:'] as const) {
+      if (!viewWallId.startsWith(prefix)) continue
+      const rest = viewWallId.slice(prefix.length)
+      const sep = rest.lastIndexOf(':')
+      if (sep <= 0) continue
+      const origId = rest.slice(0, sep)
+      if (doc.walls.some(w => w.id === origId)) return origId
+    }
+    return undefined
+  }
+
+  function pinAndSelectOpening(record: DerivedRelationRecordV2, patch?: Partial<OpeningV2>): boolean {
+    const newId = apply(() => store.pinDerivedRelation(record, authorizedView, patch))
+    if (!newId) return false
+    const realWall = store.getSnapshot().walls.find(w => w.openings.some(o => o.id === newId))
+    if (realWall) selectHit({ kind: 'opening', wallId: realWall.id, id: newId })
+    notifyToast('已固定为独立门窗', { tone: 'info' })
+    return true
+  }
+
+  function pinAndSelectPath(record: DerivedRelationRecordV2, patch?: Partial<PathV2>): boolean {
+    const newId = apply(() => store.pinDerivedRelation(record, authorizedView, patch))
+    if (!newId) return false
+    selectHit({ kind: 'path', id: newId })
+    notifyToast('已固定为独立路径', { tone: 'info' })
+    return true
+  }
+
+  function updateOpeningWithRelationRouting(wallId: Id, openingId: Id, patch: Partial<OpeningV2>): boolean {
+    const record = findDerivedOpeningRecord(openingId)
+    if (!record) {
+      const normalized = normalizeNullables(patch as Record<string, unknown>, [
+        'name', 'style', 'packId', 'assetRef', 'hingeSide', 'swingDirection', 'blocksSight', 'blocksMovement', 'gmNote',
+      ])
+      return apply(() => store.updateOpening(wallId, openingId, normalized as Parameters<WorldStore['updateOpening']>[2])) === true
+    }
+    const decision = classifyOpeningRelationEdit(record, patch)
+    if (decision.kind === 'intent') {
+      const ok = apply(() => store.updateDerivedStyleIntent(
+        record.intentOwner,
+        decision.slot,
+        decision.patch as Parameters<WorldStore['updateDerivedStyleIntent']>[2],
+      )) === true
+      if (ok) notifyToast('已记住默认样式（仍保持自动联动）', { tone: 'info' })
+      return ok
+    }
+    return pinAndSelectOpening(record, decision.patch)
+  }
+
+  function updatePathWithRelationRouting(pathId: Id, patch: Partial<PathV2>): boolean {
+    const record = findDerivedPathRecord(pathId)
+    if (!record) {
+      const normalized = normalizeNullables(patch as Record<string, unknown>, ['packId', 'surfaceAssetRef'])
+      return apply(() => store.updatePath(pathId, normalized as Parameters<WorldStore['updatePath']>[1])) === true
+    }
+    const sourceRoadWidthMm = record.intentOwner.kind === 'path'
+      ? doc.paths.find(p => p.id === record.intentOwner.id)?.widthMm
+      : undefined
+    const decision = classifyPathRelationEdit(record, patch, sourceRoadWidthMm)
+    if (decision.kind === 'intent') {
+      const ok = apply(() => store.updateDerivedStyleIntent(
+        record.intentOwner,
+        decision.slot,
+        decision.patch as Parameters<WorldStore['updateDerivedStyleIntent']>[2],
+      )) === true
+      if (ok) notifyToast('已记住默认样式（仍保持自动联动）', { tone: 'info' })
+      return ok
+    }
+    return pinAndSelectPath(record, decision.patch)
+  }
+
   function applyOpeningAsset(wallId: Id, openingId: Id, entry: UnifiedAssetEntry, patch: Partial<OpeningV2>): boolean {
+    const derivedRecord = findDerivedOpeningRecord(openingId)
+    if (derivedRecord) {
+      const slot = derivedRecord.kind === 'path-wall-archway' ? 'arch' : 'door'
+      if (entry.source === 'personal' && entry.personalItemId) {
+        const item = libraryItems.find(i => i.id === entry.personalItemId)
+        if (!item) {
+          notifyToast('找不到对应的个人门窗素材。', { tone: 'warning' })
+          return false
+        }
+        const embedded = buildEmbeddedFromPersonal(item)
+        const ok = apply(() => commitAssetEdit(draft => {
+          if (embedded.assets.length && !draft.upsertAssets(embedded.assets)) return null
+          return draft.updateDerivedStyleIntent(derivedRecord.intentOwner, slot, {
+            ...(patch.style !== undefined ? { style: patch.style } : {}),
+            assetRef: embedded.openingAssetRef,
+            packId: undefined,
+          })
+        })) === true
+        if (ok) notifyToast('已记住默认样式（仍保持自动联动）', { tone: 'info' })
+        return ok
+      }
+      return updateOpeningWithRelationRouting(wallId, openingId, patch)
+    }
     if (entry.source === 'personal' && entry.personalItemId) {
       const item = libraryItems.find(i => i.id === entry.personalItemId)
       if (!item) {
@@ -1900,6 +2014,21 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       return
     }
     if (!selectedLocked && selectedPath && ref) {
+      const derivedPath = findDerivedPathRecord(selectedPath.id)
+      if (derivedPath) {
+        const slot = derivedPath.kind === 'path-slope-stairs' ? 'stairs' : 'bridge'
+        const ok = applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => {
+          if (assets?.length) {
+            return commitAssetEdit(draft => {
+              if (!draft.upsertAssets(assets)) return null
+              return draft.updateDerivedStyleIntent(derivedPath.intentOwner, slot, { surfaceAssetRef })
+            })
+          }
+          return store.updateDerivedStyleIntent(derivedPath.intentOwner, slot, { surfaceAssetRef })
+        })
+        if (ok) notifyToast(`已将材质「${entry.name}」设为默认样式（仍保持自动联动）`, { tone: 'info' })
+        return
+      }
       if (applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updatePath(selectedPath.id, { surfaceAssetRef }, assets))) {
         notifyToast(`已将材质「${entry.name}」应用到所选${pathNames[selectedPath.kind]}`, { tone: 'info' })
       }
@@ -1919,8 +2048,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         return
       }
       if (selectedPath) {
-        if (apply(() => store.updatePath(selectedPath.id, { material: entry.fallbackMaterial, surfaceAssetRef: null }))) {
-          notifyToast(`已将「${entry.name}」应用到所选${pathNames[selectedPath.kind]}`, { tone: 'info' })
+        if (updatePathWithRelationRouting(selectedPath.id, { material: entry.fallbackMaterial, surfaceAssetRef: null })) {
+          if (!findDerivedPathRecord(selectedPath.id)) {
+            notifyToast(`已将「${entry.name}」应用到所选${pathNames[selectedPath.kind]}`, { tone: 'info' })
+          }
         }
         return
       }
@@ -2642,7 +2773,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       onMoveRoom: (id, deltaMm) => editGeometry(() => store.moveRoom(id, deltaMm)),
       onUpdateWallGeometry: (id, patch) => editGeometry(() => store.updateWallGeometry(id, patch)),
       onMoveWall: (id, deltaMm) => editGeometry(() => store.moveWall(id, deltaMm)),
-      onUpdateOpeningGeometry: (wallId, id, patch) => editGeometry(() => store.updateOpening(wallId, id, patch)),
+      onUpdateOpeningGeometry: (wallId, id, patch) => {
+        if (!isGM || modal) return
+        const derived = findDerivedOpeningRecord(id)
+        if (derived) {
+          pinAndSelectOpening(derived, patch)
+          return
+        }
+        editGeometry(() => store.updateOpening(wallId, id, patch))
+      },
       onUpdateTerrainPolygon: (id, polygonMm) => editGeometry(() => store.updateTerrainArea(id, { polygonMm })),
       resizeTerrainEdge: id => isGM && !!doc.districts?.some(d => d.areaId === id),
       onMoveTerrainArea: (id, deltaMm) => editGeometry(() => store.moveTerrainArea(id, deltaMm)),
@@ -2650,11 +2789,29 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         if (editingFluid && fluidEdit?.areaId === id) editFluid(id, patch)
       },
       onUpdatePathPoints: (id, centerlineMm) => {
-        if (!isGM || modal || !apply(() => store.updatePath(id, { centerlineMm }))) return false
+        if (!isGM || modal) return false
+        const derived = findDerivedPathRecord(id)
+        if (derived) return pinAndSelectPath(derived, { centerlineMm })
+        if (!apply(() => store.updatePath(id, { centerlineMm }))) return false
         if (isPathTool(tool)) selectNew('path', id)
         return true
       },
-      onMovePath: (id, deltaMm) => editGeometry(() => store.movePath(id, deltaMm)),
+      onMovePath: (id, deltaMm) => {
+        if (!isGM || modal) return
+        const derived = findDerivedPathRecord(id)
+        if (derived) {
+          const viewPath = view.paths.find(p => p.id === id)
+          if (viewPath) {
+            const centerlineMm = viewPath.centerlineMm.map(pt => ({
+              x: Math.round(pt.x + deltaMm.x),
+              y: Math.round(pt.y + deltaMm.y),
+            }))
+            pinAndSelectPath(derived, { centerlineMm })
+          }
+          return
+        }
+        editGeometry(() => store.movePath(id, deltaMm))
+      },
       onUpdatePrivacyMaskPolygon: (id, polygonMm) => editGeometry(() => {
         const current = store.getSnapshot()
         const index = current.privacyMasks.findIndex(mask => mask.id === id && mask.floorId === activeFloor.id)
@@ -4097,6 +4254,24 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         <button type="button" className="sw-button" onClick={() => chooseTool('terrain')}>植被与地表</button>
       </div>
       {effects.hasWater && !water && <p className="sw-muted">点选一片水域可调整流速与流向。</p>}
+      {isGM && (
+        <div className="sw-inspector-stack">
+          <label className="sw-check">
+            <input
+              type="checkbox"
+              checked={relationsEnabled}
+              onChange={event => {
+                const enabled = event.currentTarget.checked
+                apply(() => store.setWorldRelations({ enabled }))
+              }}
+            />
+            <span>智能空间联动与万物融合</span>
+          </label>
+          {relationsEnabled && (
+            <p className="sw-muted">拖路过河自动建桥、穿墙自动拱门、矮墙变木篱、房近路自动迁门、重叠房间实时融合（改样式自动记忆）。</p>
+          )}
+        </div>
+      )}
       {!activeFloor.nature && effects.flow?.visibility === 'public' && effects.flow.fluid?.liquid === 'water' && <Suspense fallback={null}>
         <WildernessUpgrade doc={doc} floor={activeFloor} seed={effects.flow.fluid?.seed}
           onApply={create => apply(() => store.getSnapshot() === doc && store.replaceDocument(create()))} />
@@ -4450,9 +4625,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       />
     }
     if (selectedOpening && selectedWall) {
-      const link = doorLinks.get(selectedOpening.id)
+      const derivedOpeningRecord = findDerivedOpeningRecord(selectedOpening.id)
+      const link = derivedOpeningRecord ? undefined : doorLinks.get(selectedOpening.id)
       const extRoom = selectedWall.roomIds.map(rid => view.rooms.find(r => r.id === rid)).find(r => r?.purpose === 'district-exterior')
       const hasSecretBoundaryWarning = publicSecretBoundaries(authorizedView).some(entry => entry.opening.id === selectedOpening.id)
+      const ownerWallForLayer = resolveAuthoredWallId(selectedWall.id)
       return <OpeningInspector
         opening={selectedOpening}
         wall={selectedWall}
@@ -4463,26 +4640,29 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         lockedReason={selectedLockReason}
         isDistrictExterior={Boolean(extRoom)}
         hasSecretBoundaryWarning={hasSecretBoundaryWarning}
-        deleteDisabled={!!link}
+        deleteDisabled={!!link || Boolean(derivedOpeningRecord)}
+        derivedRecord={derivedOpeningRecord}
+        onPinDerived={derivedOpeningRecord ? () => { pinAndSelectOpening(derivedOpeningRecord) } : undefined}
         linkSlot={link?.target ? <button className="sw-button sw-button-primary" type="button" disabled={atlas?.busy}
           onClick={() => { if (canLeaveEditor()) atlas?.onFollowLink(link.id) }}>进入 {link.name}</button> : undefined}
         linkButtonLabel={link ? '编辑地图关联' : '关联另一张地图'}
         onUpdate={patch => {
-          const normalized = normalizeNullables(patch as Record<string, unknown>, [
-            'name', 'style', 'packId', 'assetRef', 'hingeSide', 'swingDirection', 'blocksSight', 'blocksMovement', 'gmNote',
-          ])
-          apply(() => store.updateOpening(selectedWall.id, selectedOpening.id, normalized as Parameters<WorldStore['updateOpening']>[2]))
+          updateOpeningWithRelationRouting(selectedWall.id, selectedOpening.id, patch)
         }}
         onSelectAsset={(entry, patch) => { applyOpeningAsset(selectedWall.id, selectedOpening.id, entry, patch) }}
-        onUpdateWallLayer={layerId => { apply(() => store.setEntityLayer({ kind: 'wall', id: selectedWall.id }, layerId ?? null)) }}
+        onUpdateWallLayer={ownerWallForLayer ? layerId => { apply(() => store.setEntityLayer({ kind: 'wall', id: ownerWallForLayer }, layerId ?? null)) } : undefined}
         onOpenInterior={extRoom ? () => { if (apply(() => store.openDistrictInterior(extRoom.id, false))) setRoofMode('cutaway') } : undefined}
-        onLinkMap={atlas && selectedOpening.kind === 'door' ? () => setModal('links') : undefined}
-        onOpenImport={role => openUnifiedImport(role, { kind: 'opening', wallId: selectedWall.id, openingId: selectedOpening.id })}
+        onLinkMap={atlas && !derivedOpeningRecord && selectedOpening.kind === 'door' ? () => setModal('links') : undefined}
+        onOpenImport={!derivedOpeningRecord ? role => openUnifiedImport(role, { kind: 'opening', wallId: selectedWall.id, openingId: selectedOpening.id }) : undefined}
         onRequestThumb={requestLazyModelThumb}
         onDelete={() => { apply(() => store.deleteOpening(selectedWall.id, selectedOpening.id)) }}
       />
     }
     if (selectedWall) {
+      const resolvedWallId = resolveAuthoredWallId(selectedWall.id)
+      const targetWallId = resolvedWallId ?? selectedWall.id
+      const isDerivedWallSegment = resolvedWallId !== selectedWall.id
+      const isLowFence = Boolean(authorizedView.derivedRelations?.fenceWallIds.includes(selectedWall.id))
       const hasSecretBoundaryWarning = selectedWall.roomIds.some(rid => authorizedView.rooms.find(r => r.id === rid)?.visibility === 'gm')
         && selectedWall.roomIds.some(rid => authorizedView.rooms.find(r => r.id === rid)?.visibility === 'public')
       const addWallOpening = (kind: 'door' | 'window') => {
@@ -4503,28 +4683,46 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         locked={selectedLocked}
         lockedReason={selectedLockReason}
         hasSecretBoundaryWarning={hasSecretBoundaryWarning}
+        relationsEnabled={relationsEnabled}
+        isLowFence={isLowFence}
         buildingAppearanceSlot={renderBuildingAppearanceSection()}
         onUpdate={patch => {
           if ('layerId' in patch) {
-            apply(() => store.setEntityLayer({ kind: 'wall', id: selectedWall.id }, patch.layerId ?? null))
+            apply(() => store.setEntityLayer({ kind: 'wall', id: targetWallId }, patch.layerId ?? null))
             const rest = { ...patch }
             delete rest.layerId
             if (!Object.keys(rest).length) return
             const normalized = normalizeNullables(rest as Record<string, unknown>, ['packId', 'surfaceAssetRef'])
-            apply(() => store.updateWall(selectedWall.id, normalized as Parameters<WorldStore['updateWall']>[1]))
+            apply(() => store.updateWall(targetWallId, normalized as Parameters<WorldStore['updateWall']>[1]))
             return
           }
           const normalized = normalizeNullables(patch as Record<string, unknown>, ['packId', 'surfaceAssetRef'])
-          apply(() => store.updateWall(selectedWall.id, normalized as Parameters<WorldStore['updateWall']>[1]))
+          apply(() => store.updateWall(targetWallId, normalized as Parameters<WorldStore['updateWall']>[1]))
+        }}
+        onUpdateAutoRelations={patch => {
+          apply(() => store.setEntityAutoRelations({ kind: 'wall', id: targetWallId }, patch))
+        }}
+        onRestorePinnedRelations={() => {
+          const targetWall = doc.walls.find(w => w.id === targetWallId)
+          const keys = targetWall?.pinnedRelationKeys
+          if (!keys?.length) return
+          const ok = apply(() => commitAssetEdit(draft => {
+            let changed = false
+            for (const key of keys) {
+              if (draft.unpinDerivedRelation({ kind: 'wall', id: targetWallId }, key)) changed = true
+            }
+            return changed ? true : null
+          })) === true
+          if (ok) notifyToast('已恢复自动联动（保留已选样式）', { tone: 'info' })
         }}
         onSelectSurfaceAsset={(entry, ref) => {
-          applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updateWall(selectedWall.id, { surfaceAssetRef }, assets))
+          applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updateWall(targetWallId, { surfaceAssetRef }, assets))
         }}
-        onAddDoor={() => addWallOpening('door')}
-        onAddWindow={() => addWallOpening('window')}
-        onOpenImport={role => openUnifiedImport(role, { kind: 'wall-surface', wallId: selectedWall.id })}
+        onAddDoor={isDerivedWallSegment ? undefined : () => addWallOpening('door')}
+        onAddWindow={isDerivedWallSegment ? undefined : () => addWallOpening('window')}
+        onOpenImport={role => openUnifiedImport(role, { kind: 'wall-surface', wallId: targetWallId })}
         onRequestThumb={requestLazyModelThumb}
-        onDelete={() => { apply(() => store.deleteWall(selectedWall.id)) }}
+        onDelete={() => { apply(() => store.deleteWall(targetWallId)) }}
       />
     }
     if (selectedRoom) {
@@ -4538,6 +4736,28 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       }
       const rowUnits = building ? view.rooms.filter(room => room.buildingId === building.id) : undefined
       const buildingLocked = building ? (groupLocked('rooms') || groupLocked('walls') || isBuildingLocked(doc, building)) : false
+      const docRoomIds = new Set(doc.rooms.map(r => r.id))
+      const fusionRecords = (authorizedView.derivedRelations?.records ?? []).filter(r => r.kind === 'room-room-fusion')
+      const clusterSet = new Set<Id>()
+      if (fusionRecords.some(r => r.sourceIds.includes(selectedRoom.id))) {
+        clusterSet.add(selectedRoom.id)
+        let grew = true
+        while (grew) {
+          grew = false
+          for (const rec of fusionRecords) {
+            if (!rec.sourceIds.some(id => clusterSet.has(id))) continue
+            for (const id of rec.sourceIds) {
+              if (docRoomIds.has(id) && !clusterSet.has(id)) {
+                clusterSet.add(id)
+                grew = true
+              }
+            }
+          }
+        }
+      }
+      const fusionClusterRoomIds = clusterSet.size >= 2
+        ? [selectedRoom.id, ...[...clusterSet].filter(id => id !== selectedRoom.id)]
+        : undefined
       const districtSlot = streetDoor && (facade || linked || selectedRoom.purpose === 'tavern' || selectedRoom.purpose === 'home')
         ? <fieldset className="sw-district-interior">
           <legend>{linked ? '关联地图' : facade ? '仅外观' : '原地室内'}</legend>
@@ -4552,7 +4772,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
                 setModal('links')
               }}>关联独立室内</button>}
             </> : <button type="button" className="sw-button" onClick={() =>
-              apply(() => store.toggleOpeningState(streetDoor.wallId, streetDoor.id))}>
+              updateOpeningWithRelationRouting(streetDoor.wallId, streetDoor.id, { state: streetDoor.state === 'open' ? 'closed' : 'open' })}>
               {streetDoor.state === 'open' ? '关闭正门' : '打开正门'}</button>}
         </fieldset> : undefined
       return <RoomInspector
@@ -4567,6 +4787,21 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         lockedReason={selectedLockReason}
         buildingLocked={buildingLocked}
         deleteDisabled={linkedRooms.has(selectedRoom.id)}
+        relationsEnabled={relationsEnabled}
+        fusionClusterRoomIds={fusionClusterRoomIds}
+        onSetFusionMode={mode => { apply(() => store.setRoomFusionMode(selectedRoom.id, mode)) }}
+        onToggleAutoDoor={enabled => { apply(() => store.setEntityAutoRelations({ kind: 'room', id: selectedRoom.id }, { autoDoor: enabled })) }}
+        onUnpinAutoDoor={() => {
+          const ok = apply(() => store.unpinDerivedRelation({ kind: 'room', id: selectedRoom.id }, `room-door:${selectedRoom.id}`)) === true
+          if (ok) notifyToast('已恢复自动朝路开门（保留已选门样式）', { tone: 'info' })
+        }}
+        onBakeFusion={roomIds => {
+          const bakedId = apply(() => store.bakeRoomFusion(roomIds))
+          if (bakedId) {
+            selectHit({ kind: 'room', id: bakedId })
+            notifyToast('已固化合并为单个房间', { tone: 'info' })
+          }
+        }}
         connectionsSlot={<RoomConnections room={selectedRoom} walls={view.walls} rooms={view.rooms}
           isLocked={wall => groupLocked('walls') || isLayerLocked(doc, wall.layerId)}
           onSelect={(wall, entry) => { chooseTool('select'); selectHit({ kind: 'opening', id: entry.id, wallId: wall.id }) }}
@@ -4792,6 +5027,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       />
     }
     if (selectedPath) {
+      const derivedPathRecord = findDerivedPathRecord(selectedPath.id)
       return <PathInspector
         path={selectedPath}
         grid={grid}
@@ -4799,7 +5035,30 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         catalogEntries={catalogData.entries}
         locked={selectedLocked}
         lockedReason={selectedLockReason}
+        derivedRecord={derivedPathRecord}
+        relationsEnabled={relationsEnabled}
+        onPinDerived={derivedPathRecord ? () => { pinAndSelectPath(derivedPathRecord) } : undefined}
+        onUpdateAutoRelations={patch => {
+          apply(() => store.setEntityAutoRelations({ kind: 'path', id: selectedPath.id }, patch))
+        }}
+        onRestorePinnedRelations={() => {
+          const targetPath = doc.paths.find(p => p.id === selectedPath.id)
+          const keys = targetPath?.pinnedRelationKeys
+          if (!keys?.length) return
+          const ok = apply(() => commitAssetEdit(draft => {
+            let changed = false
+            for (const key of keys) {
+              if (draft.unpinDerivedRelation({ kind: 'path', id: selectedPath.id }, key)) changed = true
+            }
+            return changed ? true : null
+          })) === true
+          if (ok) notifyToast('已恢复自动联动（保留已选样式）', { tone: 'info' })
+        }}
         onUpdate={patch => {
+          if (derivedPathRecord) {
+            updatePathWithRelationRouting(selectedPath.id, patch)
+            return
+          }
           if ('layerId' in patch) {
             apply(() => store.setEntityLayer({ kind: 'path', id: selectedPath.id }, patch.layerId ?? null))
             const rest = { ...patch }
@@ -4812,9 +5071,33 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           apply(() => store.updatePath(selectedPath.id, normalized as Parameters<WorldStore['updatePath']>[1]))
         }}
         onSelectSurfaceAsset={(entry, ref) => {
+          if (derivedPathRecord) {
+            const slot = derivedPathRecord.kind === 'path-slope-stairs' ? 'stairs' : 'bridge'
+            const ok = applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => {
+              if (assets?.length) {
+                return commitAssetEdit(draft => {
+                  if (!draft.upsertAssets(assets)) return null
+                  return draft.updateDerivedStyleIntent(derivedPathRecord.intentOwner, slot, { surfaceAssetRef })
+                })
+              }
+              return store.updateDerivedStyleIntent(derivedPathRecord.intentOwner, slot, { surfaceAssetRef })
+            })
+            if (ok) notifyToast('已记住默认样式（仍保持自动联动）', { tone: 'info' })
+            return
+          }
           applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updatePath(selectedPath.id, { surfaceAssetRef }, assets))
         }}
-        onReverseDirection={() => { apply(() => store.reversePathDirection(selectedPath.id)) }}
+        onReverseDirection={() => {
+          if (derivedPathRecord) {
+            pinAndSelectPath(derivedPathRecord, {
+              fromElevationMm: selectedPath.toElevationMm ?? (selectedPath.elevationMm + 1200),
+              toElevationMm: selectedPath.fromElevationMm ?? selectedPath.elevationMm,
+              centerlineMm: [...selectedPath.centerlineMm].reverse(),
+            })
+            return
+          }
+          apply(() => store.reversePathDirection(selectedPath.id))
+        }}
         onEditNodes={tool !== 'select' ? () => {
           chooseRailTool('select')
           if (window.matchMedia('(max-width: 960px)').matches) setDrawerOpen(false)
@@ -4829,7 +5112,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           }
           focusDrawing()
         } : undefined}
-        onOpenImport={role => openUnifiedImport(role, { kind: 'path-surface', pathId: selectedPath.id })}
+        onOpenImport={!derivedPathRecord ? role => openUnifiedImport(role, { kind: 'path-surface', pathId: selectedPath.id }) : undefined}
         onRequestThumb={requestLazyModelThumb}
         onDelete={() => { apply(() => store.deletePath(selectedPath.id)) }}
       />

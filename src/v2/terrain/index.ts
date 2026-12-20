@@ -25,3 +25,12 @@ export { beginTerrainStroke, isLandform, terrainGrid, type TerrainAnalysis, type
 export { gradeRoad, gradeTerrain, type GradeSettings } from './earthworks.js'
 export { floodLowlands } from './sea-level.js'
 export { inspectTerrain, slopeBreaks, terrainBandRaster, terrainColor, terrainPalettes, terrainRange } from './analysis.js'
+export {
+  samplePathCrossSectionSupportMm, solveDpStairFlightMm, solvePathSlopeStairsMm,
+  type SlopeStairFlightMm, type SlopeStairOptions, type SlopeStairStepMm,
+} from './slope-stairs.js'
+export {
+  computeSlopedFoundationsMm, gradeWorldTerrainReactiveMm,
+  type ReactiveFoundationPlanMm, type ReactiveFoundationSegmentMm, type ReactiveGradingOptions,
+  type ReactiveGradingResult, type RoomPlinthClusterMm,
+} from './reactive-grading.js'

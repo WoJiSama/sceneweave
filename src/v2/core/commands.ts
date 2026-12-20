@@ -15,6 +15,14 @@ import { buildFluidFootprintMm, transformFluidSettingsMm } from './fluid.js'
 import { getMapTokenAssetIds } from './map-token.js'
 import type { NaturalSurfaceV2 } from './natural-surface.js'
 import { getPackPropLabel, isPackDefaultPropName } from './pack-labels.js'
+import {
+  applyBakeRoomFusion, applyPinDerivedRelation, applySetEntityAutoRelations, applySetRoomFusionMode,
+  applySetWorldRelations, applyUnpinDerivedRelation, applyUpdateDerivedStyleIntent,
+  type DerivedStyleIntentPatch, type DerivedStyleSlot, type EntityAutoRelationsPatch,
+  type PathAutoRelationsPatch, type RelationEntityRef, type RoomAutoRelationsPatch,
+  type UnpinEntityRef, type WallAutoRelationsPatch,
+} from './relations/commands.js'
+import type { DerivedRelationRecordV2, RoomFusionModeV2, WorldRelationsConfigV2 } from './relations/types.js'
 import { cloneSafeJson, freezeSnapshot, sameJsonValue } from './safe-json.js'
 import { getTacticalGrid } from './tactical-grid.js'
 import { patchVisualModule, type VisualModule, type Visuals3D } from './visuals.js'
@@ -31,7 +39,7 @@ import { withFloorHeightfield } from './world.js'
 import type {
   AssemblyV2, BoundsMm, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, FloorUnderlayV2, FluidSettingsV2, FrontageV2, Id, LightV2, NoteV2, OpeningAssetRefV2, OpeningStyleKind, OpeningV2, PathV2, PointMm, PrivacyMaskV2, PropV2,
   MapTokenAppearanceV2, RoomV2, RoofSpecV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TokenFootprintV2, UserLayerV2,
-  Visibility, WallStyleKind, WallV2, WorldDocumentV2,
+  Visibility, WallStyleKind, WallV2, WorldDocumentV2, WorldViewV2,
 } from './world.js'
 
 export type { AddRoomInput } from './topology.js'
@@ -1833,6 +1841,56 @@ export class WorldStore {
       const merged = mergeAssets(doc.assets, assets)
       if ('error' in merged) return this.fail(merged.error)
       return { ...doc, assets: merged.assets }
+    })
+  }
+
+  setWorldRelations(patch: Partial<WorldRelationsConfigV2> | null): boolean {
+    return this.change(patch, doc => applySetWorldRelations(doc, patch))
+  }
+
+  setRoomFusionMode(roomId: Id, mode: RoomFusionModeV2 | null): boolean {
+    return this.change({ roomId, mode }, doc => applySetRoomFusionMode(doc, roomId, mode))
+  }
+
+  setEntityAutoRelations(ref: { kind: 'room'; id: Id }, patch: RoomAutoRelationsPatch): boolean
+  setEntityAutoRelations(ref: { kind: 'wall'; id: Id }, patch: WallAutoRelationsPatch): boolean
+  setEntityAutoRelations(ref: { kind: 'path'; id: Id }, patch: PathAutoRelationsPatch): boolean
+  setEntityAutoRelations(ref: RelationEntityRef, patch: EntityAutoRelationsPatch): boolean {
+    return this.change({ ref, patch }, doc => applySetEntityAutoRelations(doc, ref, patch))
+  }
+
+  updateDerivedStyleIntent(
+    owner: RelationEntityRef,
+    slot: DerivedStyleSlot,
+    patch: DerivedStyleIntentPatch | null,
+  ): boolean {
+    return this.change({ owner, slot, patch }, doc => applyUpdateDerivedStyleIntent(doc, owner, slot, patch))
+  }
+
+  pinDerivedRelation(
+    record: DerivedRelationRecordV2,
+    view: WorldViewV2,
+    overridePatch?: Partial<OpeningV2> | Partial<PathV2>,
+  ): Id | null {
+    return this.edit({ record, overridePatch }, doc => {
+      const applied = applyPinDerivedRelation(doc, record, view, overridePatch, this.reservedIds)
+      return applied && { doc: applied.doc, result: applied.entityId }
+    })
+  }
+
+  unpinDerivedRelation(
+    owner: RelationEntityRef,
+    relationKey: string,
+    removeEntity?: UnpinEntityRef,
+  ): boolean {
+    return this.change({ owner, relationKey, removeEntity }, doc =>
+      applyUnpinDerivedRelation(doc, owner, relationKey, removeEntity))
+  }
+
+  bakeRoomFusion(roomIds: readonly Id[]): Id | null {
+    return this.edit(roomIds, doc => {
+      const applied = applyBakeRoomFusion(doc, roomIds, this.reservedIds)
+      return applied && { doc: applied.doc, result: applied.roomId }
     })
   }
 

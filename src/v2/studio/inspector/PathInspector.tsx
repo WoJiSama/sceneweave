@@ -2,6 +2,7 @@ import { ArrowLeftRight, ChevronDown, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useMemo } from 'react'
 import type {
   AssetUsageRole,
+  DerivedRelationRecordV2,
   MaterialCategory,
   PathV2,
   SurfaceAssetRefV2,
@@ -30,6 +31,58 @@ const PATH_MATERIAL_LABELS: Readonly<Partial<Record<MaterialCategory, string>>> 
   'dirt-floor': '夯土地面',
 }
 
+const PATH_STYLE_INTENT_KEYS = new Set([
+  'material',
+  'surfaceAssetRef',
+  'packId',
+  'railing',
+  'widthMm',
+])
+
+const MIN_BRIDGE_WIDTH_DELTA_MM = -500
+const MAX_BRIDGE_WIDTH_DELTA_MM = 2000
+
+export type PathRelationEditDecision =
+  | { kind: 'intent'; slot: 'bridge' | 'stairs'; patch: Record<string, unknown> }
+  | { kind: 'pin'; patch: Partial<PathV2> }
+
+export function isDerivedPathRecord(record?: DerivedRelationRecordV2): boolean {
+  if (!record) return false
+  return record.kind === 'path-water-bridge'
+    || record.kind === 'path-water-jetty'
+    || record.kind === 'path-slope-stairs'
+}
+
+export function classifyPathRelationEdit(
+  record: DerivedRelationRecordV2,
+  patch: Partial<PathV2>,
+  sourceRoadWidthMm?: number,
+): PathRelationEditDecision {
+  const slot: 'bridge' | 'stairs' = record.kind === 'path-slope-stairs' ? 'stairs' : 'bridge'
+  const keys = Object.keys(patch)
+  if (!keys.length) return { kind: 'pin', patch }
+
+  for (const key of keys) {
+    if (!PATH_STYLE_INTENT_KEYS.has(key)) return { kind: 'pin', patch }
+    if (key === 'widthMm') {
+      if (slot !== 'bridge' || sourceRoadWidthMm === undefined || typeof patch.widthMm !== 'number') {
+        return { kind: 'pin', patch }
+      }
+      const delta = Math.round(patch.widthMm - sourceRoadWidthMm)
+      if (delta < MIN_BRIDGE_WIDTH_DELTA_MM || delta > MAX_BRIDGE_WIDTH_DELTA_MM) {
+        return { kind: 'pin', patch }
+      }
+    }
+  }
+
+  const intentPatch: Record<string, unknown> = { ...patch }
+  if ('widthMm' in intentPatch && typeof intentPatch.widthMm === 'number' && sourceRoadWidthMm !== undefined) {
+    intentPatch.widthDeltaMm = Math.round(intentPatch.widthMm - sourceRoadWidthMm)
+    delete intentPatch.widthMm
+  }
+  return { kind: 'intent', slot, patch: intentPatch }
+}
+
 function resolveSurfaceSelectionId(
   ref: SurfaceAssetRefV2 | null | undefined,
   entries: readonly UnifiedAssetEntry[],
@@ -55,6 +108,11 @@ export interface PathInspectorProps {
   catalogEntries: readonly UnifiedAssetEntry[]
   locked?: boolean
   lockedReason?: string
+  derivedRecord?: DerivedRelationRecordV2
+  relationsEnabled?: boolean
+  onPinDerived?: () => void
+  onUpdateAutoRelations?: (patch: { autoBridge?: boolean | null; autoStairs?: boolean | null }) => void
+  onRestorePinnedRelations?: () => void
   onUpdate: (patch: Partial<PathV2>) => void
   onSelectSurfaceAsset?: (entry: UnifiedAssetEntry, ref: SurfaceAssetRefV2) => void
   onReverseDirection?: () => void
@@ -72,6 +130,11 @@ export function PathInspector({
   catalogEntries,
   locked,
   lockedReason,
+  derivedRecord,
+  relationsEnabled,
+  onPinDerived,
+  onUpdateAutoRelations,
+  onRestorePinnedRelations,
   onUpdate,
   onSelectSurfaceAsset,
   onReverseDirection,
@@ -92,6 +155,16 @@ export function PathInspector({
     <section className="sw-panel-section" aria-label={`所选${label}`}>
       <h3>所选{label}</h3>
       {locked && <span className="sw-lock-badge">{lockedReason ?? '所属图层已锁定，无法编辑'}</span>}
+      {derivedRecord && (
+        <div className="sw-inspector-hint-box">
+          <p>自动联动生成（拱桥/栈桥/石阶）：换材质和栏杆会记住样式偏好并继续自动跟随；拖动或点下方按钮固定为独立路径。</p>
+          {onPinDerived && (
+            <button type="button" className="sw-button" disabled={locked} onClick={onPinDerived} style={{ justifySelf: 'start' }}>
+              固定为独立路径
+            </button>
+          )}
+        </div>
+      )}
       <fieldset className="sw-locked-fields" disabled={locked}>
         <label className="sw-field">
           <span>所选路径材质</span>
@@ -246,18 +319,50 @@ export function PathInspector({
           </div>
         )}
 
+        {!derivedRecord && path.kind === 'road' && relationsEnabled && (
+          <div className="sw-inspector-stack">
+            <label className="sw-check">
+              <input
+                type="checkbox"
+                checked={path.autoBridge !== false}
+                onChange={event => onUpdateAutoRelations?.({ autoBridge: event.currentTarget.checked })}
+              />
+              <span>过水自动建桥/栈桥</span>
+            </label>
+            <label className="sw-check">
+              <input
+                type="checkbox"
+                checked={path.autoStairs !== false}
+                onChange={event => onUpdateAutoRelations?.({ autoStairs: event.currentTarget.checked })}
+              />
+              <span>爬坡自动生成石阶</span>
+            </label>
+            {Boolean(path.pinnedRelationKeys?.length) && onRestorePinnedRelations && (
+              <button type="button" className="sw-button" onClick={onRestorePinnedRelations} style={{ justifySelf: 'start' }}>
+                恢复自动联动
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="sw-inspector-actions">
-          {onEditNodes && (
+          {!derivedRecord && onEditNodes && (
             <button type="button" className="sw-button" onClick={onEditNodes}>
               <Pencil size={13} aria-hidden="true" /> 编辑节点
             </button>
           )}
-          {onContinueFromEnd && (
+          {!derivedRecord && onContinueFromEnd && (
             <button type="button" className="sw-button" onClick={onContinueFromEnd}>
               <Plus size={13} aria-hidden="true" /> 从末端续画
             </button>
           )}
-          <button type="button" className="sw-button sw-button-danger" onClick={onDelete}>
+          <button
+            type="button"
+            className="sw-button sw-button-danger"
+            disabled={Boolean(derivedRecord)}
+            title={derivedRecord ? '自动联动生成的路径请先固定为独立路径后再删除' : undefined}
+            onClick={onDelete}
+          >
             <Trash2 size={14} aria-hidden="true" /> 删除{label}
           </button>
         </div>

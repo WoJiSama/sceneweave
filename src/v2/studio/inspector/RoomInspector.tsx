@@ -5,10 +5,12 @@ import type {
   AssetUsageRole,
   BuildingV2,
   FrontageV2,
+  Id,
   MaterialCategory,
   RoofMaterialKind,
   RoofSpecV2,
   RoofStyle,
+  RoomFusionModeV2,
   RoomV2,
   SurfaceAssetRefV2,
   TacticalGridV2,
@@ -110,9 +112,15 @@ export interface RoomInspectorProps {
   lockedReason?: string
   buildingLocked?: boolean
   deleteDisabled?: boolean
+  relationsEnabled?: boolean
+  fusionClusterRoomIds?: readonly Id[]
   connectionsSlot?: ReactNode
   districtSlot?: ReactNode
   onUpdateRoom: (patch: Partial<RoomV2>) => void
+  onSetFusionMode?: (mode: RoomFusionModeV2) => void
+  onToggleAutoDoor?: (enabled: boolean) => void
+  onUnpinAutoDoor?: () => void
+  onBakeFusion?: (roomIds: readonly Id[]) => void
   onSelectFloorSurface?: (entry: UnifiedAssetEntry, ref: SurfaceAssetRefV2) => void
   onUpdateBuilding?: (patch: Partial<BuildingV2>) => void
   onSelectRoofSurface?: (entry: UnifiedAssetEntry, ref: SurfaceAssetRefV2) => void
@@ -136,9 +144,15 @@ export function RoomInspector({
   lockedReason,
   buildingLocked,
   deleteDisabled,
+  relationsEnabled,
+  fusionClusterRoomIds,
   connectionsSlot,
   districtSlot,
   onUpdateRoom,
+  onSetFusionMode,
+  onToggleAutoDoor,
+  onUnpinAutoDoor,
+  onBakeFusion,
   onSelectFloorSurface,
   onUpdateBuilding,
   onSelectRoofSurface,
@@ -281,6 +295,44 @@ export function RoomInspector({
         </label>
 
         {districtSlot}
+
+        {relationsEnabled && (
+          <div className="sw-inspector-hint-box">
+            <strong>空间融合与联动</strong>
+            <div className="sw-inspector-stack">
+              <label className="sw-field">
+                <span>融合模式</span>
+                <select
+                  aria-label="融合模式"
+                  value={room.fusionMode ?? 'open-merge'}
+                  onChange={event => onSetFusionMode?.(event.currentTarget.value as RoomFusionModeV2)}
+                >
+                  <option value="open-merge">自动打通空间</option>
+                  <option value="party-door">保留隔墙自动开门</option>
+                  <option value="exterior-only">仅外观融合</option>
+                </select>
+              </label>
+              <label className="sw-check">
+                <input
+                  type="checkbox"
+                  checked={room.autoDoor !== false}
+                  onChange={event => onToggleAutoDoor?.(event.currentTarget.checked)}
+                />
+                <span>贴近道路自动开门</span>
+              </label>
+              {room.pinnedAutoDoor && onUnpinAutoDoor && (
+                <button type="button" className="sw-button" onClick={onUnpinAutoDoor} style={{ justifySelf: 'start' }}>
+                  恢复自动朝路开门（保留已选门样式）
+                </button>
+              )}
+              {fusionClusterRoomIds && fusionClusterRoomIds.length >= 2 && onBakeFusion && (
+                <button type="button" className="sw-button" onClick={() => onBakeFusion(fusionClusterRoomIds)} style={{ justifySelf: 'start' }}>
+                  固化合并为单个房间
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         <label className="sw-field">
           <span>所属图层</span>

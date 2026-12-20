@@ -2,10 +2,12 @@ import polygonClipping from 'polygon-clipping'
 import type { MultiPolygon, Polygon, Ring } from 'polygon-clipping'
 import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js'
 import { publicTokenFootprint, usesAuthoredTokenTransform } from './map-token.js'
+import { resolveWorldRelations } from './relations/index.js'
 import { getTacticalGrid } from './tactical-grid.js'
 import type {
   Audience,
   BoundsMm,
+  DerivedRelationRecordV2,
   Id,
   PointMm,
   PrivacyMaskV2,
@@ -41,6 +43,109 @@ function onRingBoundary(point: PointMm, ring: PointMm[]) {
 export function pointInResolvedMask(mask: ResolvedMaskPolygonV2, point: PointMm): boolean {
   return (pointInPolygonMm(point, mask.outerMm) || onRingBoundary(point, mask.outerMm))
     && !mask.holesMm.some(hole => pointInPolygonMm(point, hole))
+}
+
+function pointStrictlyInResolvedMask(mask: ResolvedMaskPolygonV2, point: PointMm): boolean {
+  return pointInPolygonMm(point, mask.outerMm)
+    && !mask.holesMm.some(hole => pointInPolygonMm(point, hole) || onRingBoundary(point, hole))
+}
+
+function allPointsStrictlyMasked(points: readonly PointMm[], masks: readonly ResolvedMaskPolygonV2[]): boolean {
+  return points.length > 0 && points.every(pt => masks.some(mask => pointStrictlyInResolvedMask(mask, pt)))
+}
+
+function prunePlayerMaskedRelations(view: WorldViewV2): WorldViewV2 {
+  const derived = view.derivedRelations
+  if (!derived || !view.privacyMasks.length) return view
+
+  const derivedPathRecordIds = new Set(
+    derived.records
+      .filter(record =>
+        record.kind === 'path-water-bridge'
+        || record.kind === 'path-water-jetty'
+        || record.kind === 'path-slope-stairs')
+      .map(record => record.entityId),
+  )
+
+  const strippedIds = new Set<Id>()
+  const paths = view.paths.filter(path => {
+    const isDerived = derivedPathRecordIds.has(path.id) || path.id.startsWith('derived:')
+    if (isDerived && allPointsStrictlyMasked(path.centerlineMm, view.privacyMasks)) {
+      strippedIds.add(path.id)
+      return false
+    }
+    return true
+  })
+
+  const junctions = derived.junctions.filter(junction => {
+    if (allPointsStrictlyMasked(junction.polygonMm, view.privacyMasks)) {
+      strippedIds.add(junction.id)
+      return false
+    }
+    return true
+  })
+
+  const visibleRoomIds = new Set(view.rooms.map(room => room.id))
+  const visibleWallIds = new Set(view.walls.map(wall => wall.id))
+  const visiblePathIds = new Set(paths.map(path => path.id))
+  const visibleJunctionIds = new Set(junctions.map(junction => junction.id))
+
+  const foundations = derived.foundations.filter(foundation => {
+    if (!visibleRoomIds.has(foundation.roomId)) {
+      strippedIds.add(foundation.id)
+      return false
+    }
+    return true
+  })
+  const visibleFoundationIds = new Set(foundations.map(foundation => foundation.id))
+  const fenceWallIds = derived.fenceWallIds.filter(id => visibleWallIds.has(id))
+
+  const records = derived.records.filter(record => {
+    if (strippedIds.has(record.entityId)) return false
+    if (record.wallId !== undefined && record.mode !== 'suppressed' && !visibleWallIds.has(record.wallId)) return false
+    if (record.kind === 'slope-foundation' && !visibleFoundationIds.has(record.entityId)) return false
+    if (record.kind === 'path-path-junction' && !visibleJunctionIds.has(record.entityId)) return false
+    if ((record.kind === 'path-water-bridge' || record.kind === 'path-water-jetty' || record.kind === 'path-slope-stairs')
+      && !visiblePathIds.has(record.entityId)) return false
+    if (record.kind === 'room-room-fusion' && record.wallId === undefined && !visibleRoomIds.has(record.entityId)) return false
+    return true
+  })
+
+  const byEntityId: Record<Id, DerivedRelationRecordV2> = {}
+  const specificity = (record: DerivedRelationRecordV2): number => {
+    if (record.kind === 'room-room-fusion' && record.wallId !== undefined) return 4
+    switch (record.kind) {
+      case 'path-water-bridge':
+      case 'path-water-jetty':
+      case 'path-slope-stairs':
+      case 'room-road-door':
+      case 'path-wall-archway': return 4
+      case 'slope-foundation':
+      case 'path-path-junction': return 3
+      case 'wall-low-fence': return 2
+      default: return 1
+    }
+  }
+  for (const record of records) {
+    const id = record.entityId
+    if (id === '__proto__' || id === 'constructor' || id === 'prototype') continue
+    const existing = Object.hasOwn(byEntityId, id) ? byEntityId[id] : undefined
+    if (!existing || specificity(record) > specificity(existing)) {
+      byEntityId[id] = record
+    }
+  }
+
+  return {
+    ...view,
+    paths,
+    derivedRelations: {
+      records,
+      byEntityId,
+      fenceWallIds,
+      junctions,
+      foundations,
+    },
+  }
 }
 
 function toRing(points: PointMm[]): Ring {
@@ -247,43 +352,6 @@ export function filterWorldForAudience(
     return filtered
   })
 
-  const referencedAssets = new Set<Id | undefined>()
-  if (player) {
-    const addSurfaceRef = (ref: { source: 'pack' } | { source: 'embedded'; assetId: Id } | null | undefined) => {
-      if (ref?.source === 'embedded') referencedAssets.add(ref.assetId)
-    }
-    for (const building of buildings) addSurfaceRef(building.roof.surfaceAssetRef)
-    for (const room of rooms) {
-      referencedAssets.add(room.floorTextureAssetId)
-      addSurfaceRef(room.surfaceAssetRef)
-      addSurfaceRef(room.frontage?.roof.surfaceAssetRef)
-    }
-    for (const wall of walls) {
-      addSurfaceRef(wall.surfaceAssetRef)
-      for (const opening of wall.openings) {
-        if (opening.assetRef?.source === 'embedded') {
-          referencedAssets.add(opening.assetRef.modelAssetId)
-          referencedAssets.add(opening.assetRef.textureAssetId)
-        }
-      }
-    }
-    for (const area of terrainAreas) {
-      referencedAssets.add(area.textureAssetId)
-      addSurfaceRef(area.surfaceAssetRef)
-    }
-    for (const path of paths) addSurfaceRef(path.surfaceAssetRef)
-    for (const prop of props) {
-      referencedAssets.add(prop.textureAssetId)
-      referencedAssets.add(prop.sideTextureAssetId)
-      referencedAssets.add(prop.modelAssetId)
-    }
-    if (visibleFloor.underlay) referencedAssets.add(visibleFloor.underlay.assetId)
-    else if (floor.underlay) referencedAssets.delete(floor.underlay.assetId)
-  }
-  const assets = player
-    ? Object.fromEntries(Object.entries(doc.assets).filter(([id]) => referencedAssets.has(id)))
-    : doc.assets
-
   function* visiblePoints() {
     if (visibleFloor.heightfield) {
       const { originMm, cols, rows, cellSizeMm } = visibleFloor.heightfield
@@ -316,9 +384,10 @@ export function filterWorldForAudience(
   }
 
   const extensions = registry.filterDocumentExtensions(doc, audience, floor.id)
-  return {
+  const preView: WorldViewV2 = {
     ...(extensions !== undefined && { extensions }),
     ...(!player && doc.layers ? { layers: doc.layers } : {}),
+    ...(doc.relations && { relations: { ...doc.relations } }),
     sourceId: doc.id,
     name: doc.name,
     packId: doc.packId,
@@ -336,8 +405,60 @@ export function filterWorldForAudience(
     lights: audienceEntities(lights),
     privacyMasks,
     notes: audienceEntities(notes),
-    assets,
+    assets: doc.assets,
   }
+
+  // Run spatial relations strictly AFTER audience filtering so hidden GM entities never affect player views.
+  let view = doc.relations?.enabled ? resolveWorldRelations(preView) : preView
+  if (player && view.privacyMasks.length && view.derivedRelations) {
+    view = prunePlayerMaskedRelations(view)
+  }
+
+  // Collect embedded assets AFTER relations & privacy-mask pruning so visible derived assets are included
+  // while assets referenced solely by hidden GM entities or masked derived geometry never leak.
+  if (player) {
+    const referencedAssets = new Set<Id | undefined>()
+    const addSurfaceRef = (ref: { source: 'pack' } | { source: 'embedded'; assetId: Id } | null | undefined) => {
+      if (ref?.source === 'embedded') referencedAssets.add(ref.assetId)
+    }
+    for (const building of view.buildings) addSurfaceRef(building.roof.surfaceAssetRef)
+    for (const room of view.rooms) {
+      referencedAssets.add(room.floorTextureAssetId)
+      addSurfaceRef(room.surfaceAssetRef)
+      addSurfaceRef(room.frontage?.roof.surfaceAssetRef)
+    }
+    for (const wall of view.walls) {
+      addSurfaceRef(wall.surfaceAssetRef)
+      for (const opening of wall.openings) {
+        if (opening.assetRef?.source === 'embedded') {
+          referencedAssets.add(opening.assetRef.modelAssetId)
+          referencedAssets.add(opening.assetRef.textureAssetId)
+        }
+      }
+    }
+    for (const area of view.terrainAreas) {
+      referencedAssets.add(area.textureAssetId)
+      addSurfaceRef(area.surfaceAssetRef)
+    }
+    for (const path of view.paths) addSurfaceRef(path.surfaceAssetRef)
+    if (view.derivedRelations) {
+      for (const junction of view.derivedRelations.junctions) addSurfaceRef(junction.surfaceAssetRef)
+    }
+    for (const prop of view.props) {
+      referencedAssets.add(prop.textureAssetId)
+      referencedAssets.add(prop.sideTextureAssetId)
+      referencedAssets.add(prop.modelAssetId)
+    }
+    if (visibleFloor.underlay) referencedAssets.add(visibleFloor.underlay.assetId)
+    else if (floor.underlay) referencedAssets.delete(floor.underlay.assetId)
+
+    view = {
+      ...view,
+      assets: Object.fromEntries(Object.entries(doc.assets).filter(([id]) => referencedAssets.has(id))),
+    }
+  }
+
+  return view
 }
 
 /** Call only with audience-filtered views, including each visible stacked floor. */
@@ -347,6 +468,13 @@ export function collectViewPackIds(views: readonly WorldViewV2[]): string[] {
     ids.add(view.packId)
     for (const entities of [view.buildings, view.rooms, view.walls, view.terrainAreas, view.paths, view.props]) {
       for (const entity of entities) if (entity.packId) ids.add(entity.packId)
+    }
+    for (const wall of view.walls) {
+      for (const opening of wall.openings) if (opening.packId) ids.add(opening.packId)
+    }
+    if (view.derivedRelations) {
+      for (const junction of view.derivedRelations.junctions) if (junction.packId) ids.add(junction.packId)
+      for (const foundation of view.derivedRelations.foundations) if (foundation.packId) ids.add(foundation.packId)
     }
   }
   return [...ids]

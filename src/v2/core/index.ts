@@ -1,9 +1,11 @@
 export * from './world.js'
 export * from './visuals.js'
 export {
-  assertSafeJsonKeys, districtGenerationPacksSchema, environmentPaintSchema, environmentSchema, fluidSettingsSchema, frontageSchema, mapTokenAppearanceSchema, nameOriginSchema,
-  naturalSurfaceSchema, openingAssetRefSchema, openingSchema, openingStyleKindSchema, packIdSchema, parseWorldBlueprint, propSchema, roofSchema, serializeWorldBlueprint, streetPatternSchema,
-  surfaceAssetRefSchema, tacticalGridSchema, terrainHeightfieldSchema, tokenFootprintSchema, userLayerSchema,
+  assertSafeJsonKeys, autoArchIntentSchema, autoBridgeIntentSchema, autoDoorIntentSchema, autoStairIntentSchema,
+  districtGenerationPacksSchema, environmentPaintSchema, environmentSchema, fluidSettingsSchema, frontageSchema, mapTokenAppearanceSchema, nameOriginSchema,
+  naturalSurfaceSchema, openingAssetRefSchema, openingSchema, openingStyleKindSchema, packIdSchema, parseWorldBlueprint, propSchema, roofSchema, roomFusionModeSchema,
+  serializeWorldBlueprint, streetPatternSchema, surfaceAssetRefSchema, tacticalGridSchema, terrainHeightfieldSchema, tokenFootprintSchema, userLayerSchema,
+  worldRelationsConfigSchema,
 } from './validate.js'
 export { sameJsonValue } from './safe-json.js'
 export * from './audience.js'
@@ -35,3 +37,4 @@ export * from './extensions.js'
 export * from './starter-scenes.js'
 export * from './image-inspect.js'
 export * from './miniature.js'
+export * from './relations/index.js'

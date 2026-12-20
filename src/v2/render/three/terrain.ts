@@ -1,7 +1,7 @@
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { measurePathDeckMm, pointInResolvedMask } from '@sceneweave/core'
-import type { BoundsMm, MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
+import type { BoundsMm, DerivedJunctionV2, MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
 import { createNaturalField, createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, propContactChanges, terrainGrid as sculptGrid, usesNaturalSurfaceColor,
   type NaturalSample, type TerrainBoundsM, type TerrainProviderV2, type rainField } from '@sceneweave/terrain'
 import {
@@ -1086,7 +1086,7 @@ function buildRoad(
   frame.castShadow = false
 }
 
-function bridgeDeck(path: PathV2, curve: PathCurve, groundHeight: GroundHeight): BridgeDeck {
+function bridgeDeck(path: PathV2, curve: PathCurve, groundHeight: GroundHeight, isJetty = false): BridgeDeck {
   const width = path.widthMm / 1000
   const length = curve.getLength()
   const pathY = path.elevationMm / 1000
@@ -1101,9 +1101,11 @@ function bridgeDeck(path: PathV2, curve: PathCurve, groundHeight: GroundHeight):
   }
   const start = landing(0), end = landing(length)
   const fromY = start.y, toY = end.y
-  const rise = Math.max(Math.min(length * 0.072, 0.64), 0.17, pathY - Math.min(fromY, toY) + 0.12)
+  const jettyY = isJetty ? Math.max(fromY, toY, pathY + 0.016) : 0
+  const rise = isJetty ? 0 : Math.max(Math.min(length * 0.072, 0.64), 0.17, pathY - Math.min(fromY, toY) + 0.12)
   const pointAt = (distance: number, offset = 0, drop = 0) => {
     const point = atDistance(curve, distance).addScaledVector(acrossPath(curve, distance), offset)
+    if (isJetty) return new THREE.Vector3(point.x, jettyY - drop, point.y)
     const fromEnd = Math.min(distance, length - distance)
     const land = distance < length / 2 ? start : end
     // Let each ramp lip meet the bank across its width, then blend into the level cross section of the planks.
@@ -1117,6 +1119,7 @@ function bridgeDeck(path: PathV2, curve: PathCurve, groundHeight: GroundHeight):
 function buildBridge(
   group: THREE.Group, deck: BridgeDeck, pierBottom: number, pack: ThreeThemePack, tracker: ResourceTracker,
   groundHeight: GroundHeight, view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode, occupied?: BridgeRailingCoverage,
+  isJetty = false, waterRings?: readonly PlanRing[],
 ): void {
   const { path, curve, length, width, widthAt, pointAt } = deck
   const bridgeStyle = pack.getBridgeStyle?.()
@@ -1124,6 +1127,7 @@ function buildBridge(
   bridge.name = 'timber-bridge'
   bridge.userData.pathId = path.id
   bridge.userData.pickTarget = { kind: 'path' as const, id: path.id }
+  if (isJetty) bridge.userData.isJetty = true
   group.add(bridge)
   const approachLength = Math.min(0.9, length * 0.20)
   const deckStart = approachLength
@@ -1244,6 +1248,46 @@ function buildBridge(
     addMesh(bridge, 'bridge-end-ramp', ribbonGeometry(curve, start, end, widthAt, (distance, offset) => pointAt(distance, offset).y,
       triple.repeatMeters, 0.10), timber)
   }
+  if (isJetty) {
+    const startPt = pointAt(0), endPt = pointAt(length)
+    const inWater = (pt: THREE.Vector3) => Boolean(waterRings?.some(ring => pointInRing(pt.x, pt.z, ring)))
+    const startWet = inWater(startPt), endWet = inWater(endPt)
+    const tipDistances = startWet && endWet ? [0, length] : startWet ? [0] : [length]
+    const bollardGeo = new THREE.CylinderGeometry(0.085, 0.095, 0.52, 8)
+    const capGeo = new THREE.CylinderGeometry(0.11, 0.11, 0.07, 8)
+    for (const tipDistance of tipDistances) {
+      for (const side of [-1, 1] as const) {
+        const tip = pointAt(tipDistance, side * width * 0.40)
+        const bollard = addMesh(bridge, 'jetty-bollard', bollardGeo, oak)
+        bollard.position.set(tip.x, tip.y + 0.22, tip.z)
+        bollard.userData.pathId = path.id
+        bollard.userData.pickTarget = { kind: 'path' as const, id: path.id }
+        const cap = addMesh(bridge, 'jetty-bollard-cap', capGeo, oak)
+        cap.position.set(tip.x, tip.y + 0.48, tip.z)
+        cap.userData.pathId = path.id
+        cap.userData.pickTarget = { kind: 'path' as const, id: path.id }
+      }
+    }
+  }
+}
+
+function buildRoadJunction(
+  group: THREE.Group, junction: DerivedJunctionV2, groundHeight: GroundHeight, pack: ThreeThemePack,
+  tracker: ResourceTracker, view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode,
+): void {
+  const ring = footprintRing(junction.polygonMm)
+  if (ring.length < 3) return
+  const triple = pack.getSurfaceMaterial(THREE, junction.material)
+  const material = junction.surfaceAssetRef
+    ? resolveSurfaceAssetMaterial(triple, junction.surfaceAssetRef, view, tracker, surfaceTextureMode)
+    : surfaceMaterial(triple, tracker)
+  const baseElevation = junction.elevationMm / 1000
+  const yAt = (x: number, z: number) => Math.max(baseElevation, groundHeight(x, z) ?? baseElevation) + 0.008
+  const geometry = tracker.trackGeometry(surfaceGeometry([ring], yAt, triple.repeatMeters))
+  const mesh = addMesh(group, `road-junction-${junction.id}`, geometry, material)
+  mesh.castShadow = false
+  mesh.receiveShadow = true
+  mesh.userData.junctionId = junction.id
 }
 
 function pathRailingBarWidth(width: number): number {
@@ -1613,7 +1657,10 @@ export function* buildTerrainSteps(
       if (!water.length) plinth = { base, skirt, top: plinthTop }
     }
   }
-  const decks = bridges.map(({ path, curve }) => bridgeDeck(path, curve, groundHeight))
+  const isJettyPath = (path: PathV2) => view.derivedRelations?.byEntityId[path.id]?.kind === 'path-water-jetty'
+  const waterRings = view.derivedRelations && bridges.some(({ path }) => isJettyPath(path))
+    ? water.map(region => region.ring) : undefined
+  const decks = bridges.map(({ path, curve }) => bridgeDeck(path, curve, groundHeight, isJettyPath(path)))
   const decksByPath = new Map(decks.map(deck => [deck.path, deck]))
   const bridgeRails = resolveBridgeRailings(decks, view.props)
   for (const path of view.paths) {
@@ -1627,9 +1674,16 @@ export function* buildTerrainSteps(
     const curve = curves.get(path)
     if (!curve) continue
     const deck = decksByPath.get(path)
-    if (deck) buildBridge(group, deck, pierBottom, effectivePack, tracker, groundHeight, view, surfaceTextureMode, bridgeRails.occupied.get(deck))
+    if (deck) buildBridge(group, deck, pierBottom, effectivePack, tracker, groundHeight, view, surfaceTextureMode, bridgeRails.occupied.get(deck),
+      isJettyPath(path), waterRings)
     else buildRoad(group, path, curve, groundHeight, joins.get(path) ?? [undefined, undefined], effectivePack, tracker, view, surfaceTextureMode, roadSurface,
       Math.min(0.23, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000), natural)
+  }
+  if (view.derivedRelations?.junctions?.length) {
+    for (const junction of view.derivedRelations.junctions) {
+      yield
+      buildRoadJunction(group, junction, groundHeight, pickPack(junction.packId), tracker, view, surfaceTextureMode)
+    }
   }
   tracker.trackObject(group)
   let grass: NaturalGrassRendering | undefined

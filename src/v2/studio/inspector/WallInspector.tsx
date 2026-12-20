@@ -48,8 +48,12 @@ export interface WallInspectorProps {
   locked?: boolean
   lockedReason?: string
   hasSecretBoundaryWarning?: boolean
+  relationsEnabled?: boolean
+  isLowFence?: boolean
   buildingAppearanceSlot?: ReactNode
   onUpdate: (patch: Partial<WallV2>) => void
+  onUpdateAutoRelations?: (patch: { autoArchway?: boolean | null; autoWallClip?: boolean | null }) => void
+  onRestorePinnedRelations?: () => void
   onSelectSurfaceAsset?: (entry: UnifiedAssetEntry, ref: SurfaceAssetRefV2) => void
   onAddDoor?: () => void
   onAddWindow?: () => void
@@ -66,8 +70,12 @@ export function WallInspector({
   locked,
   lockedReason,
   hasSecretBoundaryWarning,
+  relationsEnabled,
+  isLowFence,
   buildingAppearanceSlot,
   onUpdate,
+  onUpdateAutoRelations,
+  onRestorePinnedRelations,
   onSelectSurfaceAsset,
   onAddDoor,
   onAddWindow,
@@ -85,6 +93,11 @@ export function WallInspector({
     <section className="sw-panel-section" aria-label="所选墙体">
       <h3>所选墙体</h3>
       {locked && <span className="sw-lock-badge">{lockedReason ?? '所属图层已锁定，无法编辑'}</span>}
+      {isLowFence && (
+        <div className="sw-inspector-hint-box">
+          <p>当前墙高低于矮墙阈值，自动呈现为木篱笆。</p>
+        </div>
+      )}
       {hasSecretBoundaryWarning && (
         <div className="sw-inspector-hint-box">
           <p>此墙相邻秘密房间，添加或修改门窗时请注意勾选「秘密门窗」。</p>
@@ -171,6 +184,32 @@ export function WallInspector({
             ))}
           </select>
         </label>
+
+        {relationsEnabled && wall.roomIds.length === 0 && (
+          <div className="sw-inspector-stack">
+            <label className="sw-check">
+              <input
+                type="checkbox"
+                checked={wall.autoArchway !== false}
+                onChange={event => onUpdateAutoRelations?.({ autoArchway: event.currentTarget.checked })}
+              />
+              <span>道路穿墙自动拱门</span>
+            </label>
+            <label className="sw-check">
+              <input
+                type="checkbox"
+                checked={wall.autoWallClip !== false}
+                onChange={event => onUpdateAutoRelations?.({ autoWallClip: event.currentTarget.checked })}
+              />
+              <span>遇房间自动收口</span>
+            </label>
+            {Boolean(wall.pinnedRelationKeys?.length) && onRestorePinnedRelations && (
+              <button type="button" className="sw-button" onClick={onRestorePinnedRelations} style={{ justifySelf: 'start' }}>
+                恢复自动联动
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="sw-inspector-row">
           {onAddDoor && (

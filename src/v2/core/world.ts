@@ -1,5 +1,29 @@
 import type { NaturalSurfaceV2 } from './natural-surface.js'
+import type {
+  AutoArchIntentV2,
+  AutoBridgeIntentV2,
+  AutoDoorIntentV2,
+  AutoStairIntentV2,
+  DerivedRelationsViewV2,
+  RoomFusionModeV2,
+  WorldRelationsConfigV2,
+} from './relations/types.js'
 import type { Visuals3D } from './visuals.js'
+
+export type {
+  AutoArchIntentV2,
+  AutoBridgeIntentV2,
+  AutoDoorIntentV2,
+  AutoStairIntentV2,
+  DerivedFoundationSegmentV2,
+  DerivedFoundationV2,
+  DerivedJunctionV2,
+  DerivedRelationKindV2,
+  DerivedRelationRecordV2,
+  DerivedRelationsViewV2,
+  RoomFusionModeV2,
+  WorldRelationsConfigV2,
+} from './relations/types.js'
 
 /**
  * Sceneweave v2 L1 Core World Model — Pure, Renderer-Agnostic, Theme-Agnostic.
@@ -333,6 +357,10 @@ export interface RoomV2 {
   floorTextureAssetId?: Id
   surfaceAssetRef?: SurfaceAssetRefV2 | null
   frontage?: FrontageV2
+  fusionMode?: RoomFusionModeV2
+  autoDoor?: boolean
+  autoDoorIntent?: AutoDoorIntentV2
+  pinnedAutoDoor?: boolean
   visibility: Visibility
 }
 
@@ -397,6 +425,10 @@ export interface WallV2 {
   blocksSight: boolean
   blocksMovement: boolean
   openings: OpeningV2[]
+  autoArchway?: boolean
+  autoArchIntent?: AutoArchIntentV2
+  autoWallClip?: boolean
+  pinnedRelationKeys?: string[]
 }
 
 export type FluidLiquidV2 = 'water' | 'coolant' | 'lava'
@@ -504,6 +536,11 @@ export interface PathV2 {
   railing?: boolean
   material: MaterialCategory
   surfaceAssetRef?: SurfaceAssetRefV2 | null
+  autoBridge?: boolean
+  autoBridgeIntent?: AutoBridgeIntentV2
+  autoStairs?: boolean
+  autoStairIntent?: AutoStairIntentV2
+  pinnedRelationKeys?: string[]
   visibility: Visibility
 }
 
@@ -785,6 +822,7 @@ export interface WorldDocumentV2 {
   assemblies?: AssemblyV2[]
   regions?: MapRegionV2[]
   districts?: DistrictV2[]
+  relations?: WorldRelationsConfigV2
   buildings: BuildingV2[]
   rooms: RoomV2[]
   walls: WallV2[]
@@ -836,4 +874,6 @@ export interface WorldViewV2 {
   assets: Record<Id, EmbeddedAssetV2>
   /** Player views contain only projections explicitly published by registered filters. */
   extensions?: Record<string, unknown>
+  relations?: WorldRelationsConfigV2
+  derivedRelations?: DerivedRelationsViewV2
 }

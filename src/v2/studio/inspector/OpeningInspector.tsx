@@ -7,6 +7,7 @@ import {
   effectiveOpeningBlocksSight,
   wallLengthMm,
   type AssetUsageRole,
+  type DerivedRelationRecordV2,
   type OpeningStyleKind,
   type OpeningV2,
   type TacticalGridV2,
@@ -22,6 +23,49 @@ import { LengthField, UNIT_LABELS } from './LengthField.js'
 
 const DOOR_STYLE_SET = new Set<OpeningStyleKind>(['single', 'double', 'archway', 'gate', 'iron-bars', 'sliding', 'glass'])
 const WINDOW_STYLE_SET = new Set<OpeningStyleKind>(['mullion', 'arched', 'shuttered', 'barred', 'modern'])
+
+const DOOR_STYLE_INTENT_KEYS = new Set([
+  'style',
+  'packId',
+  'assetRef',
+  'widthMm',
+  'heightMm',
+  'sillMm',
+  'hingeSide',
+  'swingDirection',
+])
+
+const ARCH_STYLE_INTENT_KEYS = new Set([
+  'style',
+  'packId',
+  'assetRef',
+  'widthMm',
+  'heightMm',
+])
+
+export type OpeningRelationEditDecision =
+  | { kind: 'intent'; slot: 'door' | 'arch'; patch: Record<string, unknown> }
+  | { kind: 'pin'; patch: Partial<OpeningV2> }
+
+export function isDerivedOpeningRecord(record?: DerivedRelationRecordV2): boolean {
+  if (!record) return false
+  if (record.kind === 'room-road-door' || record.kind === 'path-wall-archway') return true
+  return record.kind === 'room-room-fusion' && record.wallId !== undefined
+}
+
+export function classifyOpeningRelationEdit(
+  record: DerivedRelationRecordV2,
+  patch: Partial<OpeningV2>,
+): OpeningRelationEditDecision {
+  const slot: 'door' | 'arch' = record.kind === 'path-wall-archway' ? 'arch' : 'door'
+  const allowedKeys = slot === 'arch' ? ARCH_STYLE_INTENT_KEYS : DOOR_STYLE_INTENT_KEYS
+  const keys = Object.keys(patch)
+  const isStyleOnly = keys.length > 0 && keys.every(key => allowedKeys.has(key))
+  if (isStyleOnly) {
+    return { kind: 'intent', slot, patch: { ...patch } }
+  }
+  return { kind: 'pin', patch }
+}
 
 function fallbackBuiltinOpeningEntries(kind: 'door' | 'window'): UnifiedAssetEntry[] {
   return BUILTIN_OPENING_PRESETS.filter(preset => preset.kind === kind).map(preset => ({
@@ -118,6 +162,8 @@ export interface OpeningInspectorProps {
   isDistrictExterior?: boolean
   hasSecretBoundaryWarning?: boolean
   deleteDisabled?: boolean
+  derivedRecord?: DerivedRelationRecordV2
+  onPinDerived?: () => void
   linkSlot?: ReactNode
   linkButtonLabel?: string
   onUpdate: (patch: Partial<OpeningV2>) => void
@@ -141,6 +187,8 @@ export function OpeningInspector({
   isDistrictExterior,
   hasSecretBoundaryWarning,
   deleteDisabled,
+  derivedRecord,
+  onPinDerived,
   linkSlot,
   linkButtonLabel,
   onUpdate,
@@ -200,6 +248,16 @@ export function OpeningInspector({
     <section className="sw-panel-section" aria-label={isDoor ? '所选门' : '所选窗'}>
       <h3>{isDoor ? '所选门' : '所选窗'}</h3>
       {locked && <span className="sw-lock-badge">{lockedReason ?? '所属图层已锁定，无法编辑'}</span>}
+      {derivedRecord && (
+        <div className="sw-inspector-hint-box">
+          <p>自动联动生成：修改样式会记住偏好并继续自动跟随；拖动位置、上锁、设暗门或点击下方按钮将固定为独立门窗。</p>
+          {onPinDerived && (
+            <button type="button" className="sw-button" disabled={locked} onClick={onPinDerived} style={{ justifySelf: 'start' }}>
+              固定为独立门窗
+            </button>
+          )}
+        </div>
+      )}
       {hasSecretBoundaryWarning && (
         <div className="sw-inspector-hint-box">
           <p>此门窗位于秘密房间边界墙上，若希望玩家看不到，请勾选「秘密门窗」。</p>
@@ -388,7 +446,13 @@ export function OpeningInspector({
               <Link2 size={14} aria-hidden="true" /> {linkButtonLabel ?? '关联另一张地图'}
             </button>
           )}
-          <button type="button" className="sw-button sw-button-danger" disabled={deleteDisabled} onClick={onDelete}>
+          <button
+            type="button"
+            className="sw-button sw-button-danger"
+            disabled={deleteDisabled || Boolean(derivedRecord)}
+            title={derivedRecord ? '自动联动生成的门窗请先固定为独立门窗后再删除' : undefined}
+            onClick={onDelete}
+          >
             <Trash2 size={14} aria-hidden="true" /> 删除{isDoor ? '门' : '窗'}
           </button>
         </div>

@@ -3,7 +3,7 @@ import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type {
-  BuildingV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RoofMaterialKind, RoofMode, RoomV2, SurfaceAssetRefV2,
+  BuildingV2, DerivedFoundationV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RoofMaterialKind, RoofMode, RoomV2, SurfaceAssetRefV2,
   ThemePack3D, TownFrontageStyle3D, TownMaterialsContext, TownRoofTone, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { resolveWeathering, weatheringStrength } from '@sceneweave/core'
@@ -1479,6 +1479,134 @@ function buildWall(
   return { group, height, normal, center: new THREE.Vector2(group.position.x + dx / 2, group.position.z + dz / 2) }
 }
 
+function buildLowFence(
+  wall: WallV2, palette: WallPalette, terrainProvider: TerrainProviderV2 | undefined, tracker: ResourceTracker,
+): { group: THREE.Group; center: THREE.Vector2; height: number; normal?: THREE.Vector2 } | undefined {
+  const [dx, dz] = [(wall.endMm.x - wall.startMm.x) / 1000, (wall.endMm.y - wall.startMm.y) / 1000]
+  const length = Math.hypot(dx, dz)
+  const height = wall.heightMm / 1000
+  const thickness = wall.thicknessMm / 1000
+  if (!(length > 0.001 && height > 0 && thickness > 0)) return undefined
+
+  const group = new THREE.Group()
+  group.name = `low-fence-${wall.id}`
+  group.userData.wallId = wall.id
+  group.userData.isLowFence = true
+  group.userData.pickTarget = { kind: 'wall' as const, id: wall.id }
+  const startX = wall.startMm.x / 1000
+  const startY = wall.elevationMm / 1000
+  const startZ = wall.startMm.y / 1000
+  group.position.set(startX, startY, startZ)
+  group.rotation.y = -Math.atan2(dz, dx)
+
+  const railMaterial = palette.trim
+  const postMaterial = tracker.trackMaterial(palette.trim.clone())
+  postMaterial.color.multiplyScalar(0.84)
+
+  const postCount = Math.max(1, Math.round(length / 1.2))
+  const postWidth = THREE.MathUtils.clamp(thickness * 0.65, 0.08, 0.16)
+  const capWidth = postWidth * 1.28
+  const capHeight = Math.min(0.055, Math.max(0.02, height * 0.08))
+  const railHeight = THREE.MathUtils.clamp(height * 0.09, 0.045, 0.11)
+  const railDepth = THREE.MathUtils.clamp(postWidth * 0.55, 0.035, 0.085)
+
+  const groundOffsetAt = (localX: number): number => {
+    if (!terrainProvider) return 0
+    const t = localX / length
+    return terrainProvider.getGroundHeightAt(startX + dx * t, startZ + dz * t) - startY
+  }
+
+  const stations: { lx: number; footY: number }[] = []
+  for (let i = 0; i <= postCount; i++) {
+    const lx = (length * i) / postCount
+    const footY = groundOffsetAt(lx)
+    stations.push({ lx, footY })
+    const post = addBox(group, 'fence-post', [postWidth, height, postWidth], [lx, footY + height / 2, 0], postMaterial)
+    post.userData.wallId = wall.id
+    post.userData.pickTarget = { kind: 'wall' as const, id: wall.id }
+    const cap = addBox(group, 'fence-post-cap', [capWidth, capHeight, capWidth], [lx, footY + height + capHeight / 2, 0], railMaterial)
+    cap.userData.wallId = wall.id
+    cap.userData.pickTarget = { kind: 'wall' as const, id: wall.id }
+  }
+
+  for (let i = 1; i < stations.length; i++) {
+    const a = stations[i - 1], b = stations[i]
+    for (const frac of [0.35, 0.78] as const) {
+      const rail = addBeam(
+        group, 'fence-rail',
+        new THREE.Vector3(a.lx, a.footY + height * frac, 0),
+        new THREE.Vector3(b.lx, b.footY + height * frac, 0),
+        railHeight, railDepth, railMaterial,
+      )
+      rail.userData.wallId = wall.id
+      rail.userData.pickTarget = { kind: 'wall' as const, id: wall.id }
+    }
+  }
+
+  return { group, height, center: new THREE.Vector2(startX + dx / 2, startZ + dz / 2) }
+}
+
+function buildDerivedFoundation(
+  foundation: DerivedFoundationV2, room: RoomV2 | undefined, material: THREE.Material,
+): THREE.Group | undefined {
+  const fGroup = new THREE.Group()
+  fGroup.name = `derived-foundation-${foundation.roomId}`
+  fGroup.userData.foundationId = foundation.id
+  fGroup.userData.roomId = foundation.roomId
+  fGroup.userData.pickTarget = { kind: 'room' as const, id: foundation.roomId }
+
+  let centerX = 0, centerZ = 0, hasCenter = false
+  if (room && room.polygonMm.length >= 3) {
+    for (const pt of room.polygonMm) { centerX += pt.x / 1000; centerZ += pt.y / 1000 }
+    centerX /= room.polygonMm.length
+    centerZ /= room.polygonMm.length
+    hasCenter = true
+  }
+
+  const baseDepth = 0.24
+  const targetCourseHeight = 0.32
+  for (const seg of foundation.segments) {
+    const ax = seg.startMm.x / 1000, az = seg.startMm.y / 1000
+    const bx = seg.endMm.x / 1000, bz = seg.endMm.y / 1000
+    const topY = seg.topElevationMm / 1000
+    const bottomY = seg.bottomElevationMm / 1000
+    const dx = bx - ax, dz = bz - az
+    const len = Math.hypot(dx, dz)
+    const height = topY - bottomY
+    if (!(len > 0.001 && height > 0.001)) continue
+
+    let nx = -dz / len, nz = dx / len
+    const midX = (ax + bx) / 2, midZ = (az + bz) / 2
+    if (hasCenter && (centerX - midX) * nx + (centerZ - midZ) * nz < 0) {
+      nx = -nx
+      nz = -nz
+    }
+    const offsetX = midX + nx * 0.01
+    const offsetZ = midZ + nz * 0.01
+    const angle = -Math.atan2(dz, dx)
+
+    const courses = THREE.MathUtils.clamp(Math.ceil(height / targetCourseHeight), 1, 16)
+    const actualCourseH = height / courses
+    for (let c = 0; c < courses; c++) {
+      const stepExtra = Math.min(0.15, (courses - 1 - c) * 0.025)
+      const cy = bottomY + (c + 0.5) * actualCourseH
+      const course = addBox(
+        fGroup, 'foundation-course',
+        [len, Math.max(0.01, actualCourseH - 0.004), baseDepth + stepExtra],
+        [offsetX, cy, offsetZ],
+        material,
+      )
+      course.rotation.y = angle
+      course.castShadow = true
+      course.receiveShadow = true
+      course.userData.roomId = foundation.roomId
+      course.userData.pickTarget = { kind: 'room' as const, id: foundation.roomId }
+    }
+  }
+
+  return fGroup.children.length > 0 ? fGroup : undefined
+}
+
 function addWallFoundation(parent: THREE.Group, wall: WallV2, cuts: WallCuts, outward: THREE.Vector2, terrain: TerrainProviderV2,
   sampleStep: number, stone: THREE.Material, repeat: Tiling | undefined, tracker: ResourceTracker): void {
   const a = planPoint(wall.startMm), b = planPoint(wall.endMm)
@@ -2178,10 +2306,19 @@ export function* buildArchitectureSteps(
   const townPalette = ({ room, frontage }: TownRoomPlan) => paletteForTown(pickPack(room.packId))(
     frontage.wallStyle, frontage.roofTone, frontage.roof.material, frontageVariant(frontage))
   const joints = wallJointCuts(view.walls, view.audience, facades)
+  const fenceWallIds = view.derivedRelations?.fenceWallIds?.length ? new Set(view.derivedRelations.fenceWallIds) : undefined
   const walls: NonNullable<ReturnType<typeof buildWall>>[] = []
   for (const wall of view.walls) {
     yield
     const effectivePack = pickPack(wall.packId)
+    if (fenceWallIds?.has(wall.id) && wall.openings.length === 0) {
+      const fence = buildLowFence(wall, paletteFor(effectivePack, wall.style), terrainProvider, tracker)
+      if (!fence) continue
+      fence.group.userData.exteriorOnly = wall.roomIds.some(id => exteriorIds.has(id))
+      group.add(fence.group)
+      walls.push(fence)
+      continue
+    }
     const cuts = joints.get(wall) ?? squareCuts
     const facade = facades.get(wall.id)
     const plan = wall.roomIds.map(id => town.get(id)).find(candidate => candidate !== undefined)
@@ -2197,6 +2334,16 @@ export function* buildArchitectureSteps(
       addWallFoundation(group, wall, cuts, built.normal, terrainProvider, sampleStep, foundation.material, foundation.repeat, tracker)
     }
     walls.push(built)
+  }
+  if (view.derivedRelations?.foundations?.length) {
+    const roomsById = new Map(view.rooms.map(room => [room.id, room]))
+    for (const foundation of view.derivedRelations.foundations) {
+      yield
+      const effectivePack = pickPack(foundation.packId)
+      const wallPalette = paletteFor(effectivePack, foundation.style)
+      const builtFoundation = buildDerivedFoundation(foundation, roomsById.get(foundation.roomId), wallPalette.exterior)
+      if (builtFoundation) group.add(builtFoundation)
+    }
   }
   yield
   const decks: RoofDeck[] = []
@@ -2234,7 +2381,7 @@ export function* buildArchitectureSteps(
     applyRoofMode(mode, cameraPosition, blend = 1) {
       for (const roof of roofs) roof.visible = mode === 'exterior' || roof.userData.exteriorOnly === true
       for (const wall of walls) {
-        if (wall.group.userData.exteriorOnly) continue
+        if (wall.group.userData.exteriorOnly || wall.group.userData.isLowFence) continue
         let scale = mode === 'floor' ? 0.65 : 1
         if (mode === 'cutaway' && wall.normal) {
           const dx = cameraPosition.x - wall.center.x
