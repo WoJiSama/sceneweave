@@ -1,5 +1,4 @@
 import {
-  getPackPropLabel,
   packAssetManifestSchema,
   packIdPattern,
   type AssetUsageRole,
@@ -19,6 +18,9 @@ import type {
   UnifiedAssetEntry,
   UnifiedAssetFilter,
 } from './asset-catalog-types.js'
+import { assetPlaceLabel, matchesAssetRole, propCatalogPlaces, propCatalogTags, propFacetEntry, surfaceCatalogPlaces, taggedAssetPlaces } from './asset-catalog-facets.js'
+import { describeHouse, FEATURED_HOUSE_IDS, houseCatalogEntry } from './asset-catalog-houses.js'
+import { furnitureSets, type FurnitureSet } from './furniture.js'
 import {
   BUILTIN_HERO_MODEL_META,
   BUILTIN_OPENING_PRESETS,
@@ -27,7 +29,7 @@ import {
   FANTASY_PACK_SURFACE_META,
   type SurfaceTargetKey,
 } from './pack-asset-metadata.js'
-import { PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
+import { getPropCatalogItem, PROP_CATALOG, PROP_MODULE_PRESETS } from './prop-catalog.js'
 
 declare const __SCENEWEAVE_ASSET_PACKS__: readonly string[] | undefined
 
@@ -208,6 +210,22 @@ export interface UnifiedAssetCatalog {
   packSummaries: InstalledPackSummary[]
 }
 
+export function furnitureCatalogEntry(set: FurnitureSet, index: number): UnifiedAssetEntry {
+  return {
+    id: `procedural:set:${index}`,
+    name: set.label,
+    source: 'procedural',
+    sourceLabel: '程序化',
+    roles: [],
+    places: ['indoor'],
+    furnitureSetIndex: index,
+    tags: uniqueStrings(['家具', '组合', ...set.parts.flatMap(part => {
+      const item = getPropCatalogItem(part.category)
+      return item ? [part.name, ...propCatalogTags(item)] : [part.name]
+    })]),
+  }
+}
+
 /**
  * Merge external CC0 packs, built-in MIT hero GLBs, built-in procedural presets,
  * and personal library items into a single searchable catalog.
@@ -244,6 +262,7 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
         const tags = uniqueStrings([
           ...(model.tags ?? []),
           ...(fileMeta?.tags ?? catMeta?.tags ?? []),
+          ...(catalogItem ? propCatalogTags(catalogItem) : []),
         ])
         const sizeMm = model.defaultSizeMm ?? fileMeta?.sizeMm ?? catalogItem?.defaultSizeMm
 
@@ -254,6 +273,7 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
           sourceLabel: 'CC0 3D',
           roles,
           tags,
+          places: catalogItem ? propCatalogPlaces(catalogItem) : taggedAssetPlaces(tags),
           packId,
           packVersion: version,
           propCategory: model.category as PropCategory,
@@ -262,9 +282,9 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
           packAssetId: `${packId}:${variantFile}`,
           sizeMm: sizeMm ? { ...sizeMm } : undefined,
           layer: catalogItem?.layer,
-          thumbnailUrl: model.thumbnail ? `${packRoot}${model.thumbnail}` : undefined,
+          thumbnailUrl: model.thumbnail && files.length === 1 ? `${packRoot}${model.thumbnail}` : undefined,
           bakeModelUrl: `${packRoot}${variantFile}`,
-          thumbCacheKey: makeThumbCacheKey(`pack:${packId}`, version, variantFile, 'card'),
+          thumbCacheKey: makeThumbCacheKey(`pack:${packId}`, version, variantFile, 'top'),
           license: model.license,
         })
       })
@@ -296,6 +316,7 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
           sourceLabel: 'CC0 3D',
           roles,
           tags,
+          places: archInfo.openingKind ? ['indoor', 'outdoor'] : ['outdoor'],
           packId,
           packVersion: version,
           archSlot: slot,
@@ -318,6 +339,7 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
       const repeatMeters = tex.repeatMeters ?? meta?.repeatMeters ?? [2.4, 2.4]
       const tileSizeMm = Math.max(100, Math.round(repeatMeters[0] * 1000))
       const tags = uniqueStrings([...(tex.tags ?? []), ...(meta?.tags ?? [])])
+      const surfaceTargets = meta?.targets ?? ['floor', 'wall', 'terrain', 'path', 'roof'] as const
 
       entries.push({
         id: `cc0:${packId}:surface:${surfaceKey}`,
@@ -326,11 +348,12 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
         sourceLabel: 'CC0 材质',
         roles: ['surface'],
         tags,
+        places: surfaceCatalogPlaces(surfaceTargets),
         packId,
         packVersion: version,
         surfaceAssetRef: { source: 'pack', packId, surfaceKey, tileSizeMm },
         fallbackMaterial: SURFACE_FALLBACK_MATERIAL[surfaceKey] ?? 'stone-floor',
-        surfaceTargets: meta?.targets ?? ['floor', 'wall', 'terrain', 'path', 'roof'],
+        surfaceTargets,
         tileSizeMm,
         thumbnailUrl: `${packRoot}${tex.color}`,
         license,
@@ -347,6 +370,7 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
         sourceLabel: 'CC0 3D',
         roles: ['token'],
         tags,
+        places: ['indoor', 'outdoor'],
         packId,
         packVersion: version,
         modelFile: token.file,
@@ -385,32 +409,27 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
       source: 'builtin-glb',
       sourceLabel: '内置 3D',
       roles: uniqueRoles(meta?.roles ?? ['prop']),
-      tags: uniqueStrings(meta?.tags ?? []),
+      tags: uniqueStrings([...(meta?.tags ?? []), ...(catalogItem ? propCatalogTags(catalogItem) : [])]),
+      places: catalogItem ? propCatalogPlaces(catalogItem) : taggedAssetPlaces(meta?.tags ?? []),
       propCategory: model.category as PropCategory,
       modelFile: model.file,
+      packAssetId: `builtin:${model.id}`,
       sizeMm: sizeMm ? { ...sizeMm } : undefined,
       layer: catalogItem?.layer,
       bakeModelUrl: `${base}assets/models/${model.file}`,
-      thumbCacheKey: makeThumbCacheKey('builtin-glb', 'v1', model.file, 'card'),
+      thumbCacheKey: makeThumbCacheKey('builtin-glb', 'v1', model.file, 'top'),
       license: model.license,
     })
   }
 
   // 3. Built-in procedural catalog (props + openings + surfaces)
-  for (const item of PROP_CATALOG) {
-    const label = activePackId ? getPackPropLabel(activePackId, item.category) : item.label
-    entries.push({
-      id: `procedural:prop:${item.category}`,
-      name: label,
-      source: 'procedural',
-      sourceLabel: '程序化',
-      roles: ['prop'],
-      tags: uniqueStrings([PROP_GROUP_LABELS[item.group], ...item.keywords]),
-      propCategory: item.category,
-      sizeMm: { ...item.defaultSizeMm },
-      layer: item.layer,
-    })
+  for (const item of [...PROP_CATALOG, ...PROP_MODULE_PRESETS]) {
+    entries.push(propFacetEntry(item, activePackId))
   }
+
+  for (const id of FEATURED_HOUSE_IDS) entries.push(houseCatalogEntry(describeHouse(id)))
+
+  entries.push(...furnitureSets.map(furnitureCatalogEntry))
 
   for (const preset of BUILTIN_OPENING_PRESETS) {
     entries.push({
@@ -420,6 +439,7 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
       sourceLabel: '程序化',
       roles: uniqueRoles(preset.roles),
       tags: uniqueStrings(preset.tags),
+      places: ['indoor', 'outdoor'],
       openingKind: preset.kind,
       openingStyle: preset.id as OpeningStyleKind,
       sizeMm: { width: preset.defaultWidthMm, depth: 200, height: preset.defaultHeightMm },
@@ -434,6 +454,7 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
       sourceLabel: '程序化',
       roles: ['surface'],
       tags: uniqueStrings(surface.tags),
+      places: surfaceCatalogPlaces(surface.targets),
       fallbackMaterial: surface.material,
       surfaceTargets: surface.targets,
       tileSizeMm: 2000,
@@ -457,13 +478,18 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
       sourceLabel: '个人素材',
       roles,
       tags: uniqueStrings(item.tags),
+      places: taggedAssetPlaces(item.tags),
       propCategory: item.category,
       sizeMm: { ...item.sizeMm },
       tileSizeMm,
       layer: item.layer,
       volumeKind: item.volumeKind,
       tokenFootprint: item.tokenFootprint ? structuredClone(item.tokenFootprint) : undefined,
-      thumbnailUrl: item.previewAsset?.dataUrl ?? item.textureAsset?.dataUrl,
+      thumbnailUrl: isDoor || isWindow
+        ? item.previewAsset?.dataUrl ?? item.textureAsset?.dataUrl
+        : item.textureAsset?.dataUrl ?? item.previewAsset?.dataUrl,
+      bakeModelUrl: item.modelAsset?.dataUrl,
+      thumbCacheKey: item.modelAsset ? makeThumbCacheKey(`personal:${item.id}`, String(item.updatedAt), 'model', isDoor || isWindow ? 'card' : 'top') : undefined,
       personalItemId: item.id,
       openingKind: isDoor ? 'door' : isWindow ? 'window' : undefined,
       openingAssetRef: (isDoor || isWindow) && (modelAssetId || textureAssetId)
@@ -483,36 +509,53 @@ export function buildUnifiedCatalog(params: BuildUnifiedCatalogParams): UnifiedA
   return { entries, packSummaries }
 }
 
-/** Filter unified catalog entries by role, source, pack, opening kind, surface target, favorites, tags, and search query. */
+function normalizeSearch(value: string): string {
+  return value.normalize('NFKC').trim().toLowerCase()
+}
+
 export function filterUnifiedAssets(
   entries: readonly UnifiedAssetEntry[],
   filter: UnifiedAssetFilter,
 ): UnifiedAssetEntry[] {
-  const requiredTags = (filter.tags ?? []).map(t => t.trim()).filter(Boolean)
-  const terms = (filter.query ?? '').normalize('NFKC').toLowerCase().split(/\s+/).filter(Boolean)
+  const requiredTags = (filter.tags ?? []).map(normalizeSearch).filter(Boolean)
+  const query = normalizeSearch(filter.query ?? '')
+  const houseNumber = /^#(\d+)$/.exec(query)?.[1]
+  const terms = houseNumber ? [] : query.split(/\s+/).filter(Boolean)
+  const recentOrder = filter.recentIds && new Map(filter.recentIds.map((id, index) => [id, index]))
 
-  return entries.filter(entry => {
-    if (filter.role && filter.role !== 'all' && !entry.roles.includes(filter.role)) return false
-    if (filter.source && filter.source !== 'all' && entry.source !== filter.source) return false
+  const results = entries.filter(entry => {
+    if (houseNumber && entry.buildingId !== String(Number(houseNumber))) return false
+    if (!matchesAssetRole(entry, filter.role)) return false
+    if (filter.source === 'builtin' && entry.source !== 'builtin-glb' && entry.source !== 'procedural') return false
+    if (filter.source && filter.source !== 'all' && filter.source !== 'builtin' && entry.source !== filter.source) return false
+    if (filter.place && filter.place !== 'all' && !entry.places?.includes(filter.place)) return false
     if (filter.packId && filter.packId !== 'all' && entry.packId !== filter.packId) return false
     if (filter.openingKind && entry.openingKind !== filter.openingKind) return false
     if (filter.surfaceTarget && !entry.surfaceTargets?.includes(filter.surfaceTarget)) return false
     if (filter.favoritesOnly && !filter.favoriteIds?.has(entry.id)) return false
-    if (requiredTags.length > 0 && !requiredTags.every(tag => entry.tags.includes(tag))) return false
+    if (recentOrder && !recentOrder.has(entry.id)) return false
+    if (requiredTags.length > 0 && !requiredTags.every(tag => entry.tags.some(value => normalizeSearch(value) === tag))) return false
     if (terms.length > 0) {
       const searchable = [
         entry.name,
+        entry.propCategory && !entry.moduleKind ? getPropCatalogItem(entry.propCategory)?.label ?? '' : '',
         ...entry.tags,
         entry.propCategory ?? '',
         entry.sourceLabel,
         entry.id,
+        entry.packId ?? '',
         entry.packAssetId ?? '',
         entry.archSlot ?? '',
-      ].join(' ').normalize('NFKC').toLowerCase()
-      if (!terms.every(term => searchable.includes(term))) return false
+        entry.moduleKind ?? '',
+        ...(entry.places ?? []).map(assetPlaceLabel),
+      ].join(' ')
+      const normalized = normalizeSearch(searchable)
+      if (!terms.every(term => normalized.includes(term))) return false
     }
     return true
   })
+  if (recentOrder) results.sort((a, b) => recentOrder.get(a.id)! - recentOrder.get(b.id)!)
+  return results
 }
 
 /** Async convenience loader that reads installed pack manifests and hero manifest, then builds the unified catalog. */

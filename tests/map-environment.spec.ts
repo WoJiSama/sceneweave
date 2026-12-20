@@ -1,4 +1,4 @@
-import { chooseMapTool, expectThreeReady } from './home-actions'
+import { chooseMapTool, expectThreeReady, openStudioPanel } from './home-actions'
 import { expect, test, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
@@ -52,7 +52,7 @@ test('the plan animates visible grass and current independently beneath rooms wi
   expect(await movement(page)).toEqual({ grass: 0, water: 0, room: 0 })
   await expect(button(page, '撤销')).toBeDisabled()
   await button(page, '2D 环境动态').click()
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await button(page, '风场').click()
   await slider(page, '风力').fill('0')
   const calm = await movement(page)
@@ -100,7 +100,7 @@ test('tree crowns alone respond to sway, pause, bypass and undo while tokens and
   const forest = zipSync({ ...files, 'world.json': strToU8(JSON.stringify(doc)) }, { level: 0 })
   await page.route('**/wilderness.sceneweave2.zip', route => route.fulfill({ body: Buffer.from(forest) }))
   await openRiverside(page)
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await button(page, '风场').click()
   const sway = slider(page, '树木摆幅')
   await expect(sway).toHaveValue('0')
@@ -169,7 +169,7 @@ test('a shelter stroke stops a single tree on both canvases, including undo, red
   })
   const moving = () => expect.poll(async () => Math.min(...await movementBoth())).toBeGreaterThan(30)
   await moving()
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await button(page, '挡风').click()
   await slider(page, '环境笔刷半径').fill('3500')
   await slider(page, '环境笔刷强度').fill('100')
@@ -196,7 +196,7 @@ test('reduced motion and ink stay still, and a shared water edit reaches the spl
   expect(await movement(page)).toEqual({ grass: 0, water: 0, room: 0 })
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await expect(button(page, '2D 环境动态')).toHaveAttribute('aria-pressed', 'true')
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await button(page, '线稿').click()
   await expect(button(page, '2D 环境动态')).toHaveCount(0)
   expect(await movement(page)).toEqual({ grass: 0, water: 0, room: 0 })
@@ -219,11 +219,11 @@ test('reduced motion and ink stay still, and a shared water edit reaches the spl
 for (const [project, detail] of [['wilderness', 'tree crowns'], ['fantasy', 'tiled floors']]) {
   test(`player PNGs with ${detail} stay identical across a split zoom and reopening the project`, async ({ page, context }) => {
     const downloadHash = async (p: Page) => {
-      await button(p, '玩家图').click()
-      const dialog = p.getByRole('dialog', { name: '玩家图预览' })
+      await button(p, '导出').click()
+      const dialog = p.getByRole('dialog', { name: '导出' })
       await expect(dialog.getByAltText('玩家版地图')).toBeVisible()
       const saved = p.waitForEvent('download')
-      await dialog.getByRole('link', { name: '下载玩家图 PNG' }).click()
+      await dialog.getByRole('link', { name: '保存 PNG' }).click()
       const bytes = await readFile(await (await saved).path())
       await dialog.getByRole('button', { name: '关闭', exact: true }).click()
       return createHash('sha256').update(bytes).digest('hex')
@@ -254,7 +254,7 @@ for (const [project, detail] of [['wilderness', 'tree crowns'], ['fantasy', 'til
 
 test('the player cover stays opaque above the moving plan and two static player images match', async ({ page }) => {
   await openRiverside(page)
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await button(page, '风场').click()
   await slider(page, '树木摆幅').fill('90')
   await chooseMapTool(page, '遮罩')
@@ -268,8 +268,8 @@ test('the player cover stays opaque above the moving plan and two static player 
   await page.mouse.up()
   await expect(button(page, '撤销')).toBeEnabled()
   const imageHash = async () => {
-    await button(page, '玩家图').click()
-    const dialog = page.getByRole('dialog', { name: '玩家图预览' })
+    await button(page, '导出').click()
+    const dialog = page.getByRole('dialog', { name: '导出' })
     const preview = dialog.getByAltText('玩家版地图')
     await expect(preview).toBeVisible()
     const digest = await preview.evaluate(async (image: HTMLImageElement) => {

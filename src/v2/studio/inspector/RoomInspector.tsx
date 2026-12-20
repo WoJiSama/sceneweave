@@ -20,7 +20,7 @@ import type {
   WallStyleKind,
 } from '@sceneweave/core'
 import type { UnifiedAssetEntry } from '../asset-catalog-types.js'
-import { STUDIO_PACK_LABELS } from '../pack-registry.js'
+import { creationThemeChoices } from '../pack-registry.js'
 import { terraceNames, townTones } from '../scenery-preview.js'
 import { defaultPitchDeg, roofStyles as ROOF_STYLE_LABELS, townRoofStyles as TOWN_ROOF_STYLE_LABELS } from '../roof-options.js'
 import { AssetPickerField } from './AssetPickerField.js'
@@ -285,7 +285,7 @@ export function RoomInspector({
             onChange={event => onUpdateRoom({ packId: event.currentTarget.value || undefined })}
           >
             <option value="">跟随地图主题</option>
-            {Object.entries(STUDIO_PACK_LABELS).map(([id, text]) => (
+            {Object.entries(creationThemeChoices(room.packId)).map(([id, text]) => (
               <option key={id} value={id}>{text}</option>
             ))}
           </select>
@@ -401,7 +401,7 @@ export function RoomInspector({
                           onChange={event => onUpdateBuilding({ packId: event.currentTarget.value || undefined })}
                         >
                           <option value="">跟随地图主题</option>
-                          {Object.entries(STUDIO_PACK_LABELS).map(([id, text]) => (
+                          {Object.entries(creationThemeChoices(building.packId)).map(([id, text]) => (
                             <option key={id} value={id}>{text}</option>
                           ))}
                         </select>

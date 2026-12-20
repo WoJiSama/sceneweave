@@ -314,7 +314,7 @@ type PackPatch = { packId?: string | null }
 type PropPatch = Partial<Omit<PropV2, 'id' | 'floorId' | 'token' | 'packId' | 'textureAssetId' | 'sideTextureAssetId' | 'modelAssetId'>>
   & { textureAssetId?: Id | null; sideTextureAssetId?: Id | null; modelAssetId?: Id | null }
   & PackPatch
-type RoomPatch = Partial<Pick<RoomV2, 'name' | 'purpose' | 'floorMaterial' | 'visibility' | 'elevationMm'>>
+type RoomPatch = Partial<Pick<RoomV2, 'name' | 'purpose' | 'floorMaterial' | 'visibility' | 'elevationMm' | 'mapLabel' | 'address'>>
   & { floorTextureAssetId?: Id | null; surfaceAssetRef?: SurfaceAssetRefV2 | null }
   & PackPatch
 type WallPatch = Partial<Pick<WallV2, 'thicknessMm' | 'heightMm' | 'style' | 'blocksSight' | 'blocksMovement' | 'elevationMm' | 'startMm' | 'endMm'>>
@@ -499,6 +499,15 @@ export class WorldStore {
       next = apply(before)
       if (!next || next.doc === before) return null
       if (!skipDistrictPinning) next.doc = refreshDistricts(before, next.doc, this.reservedIds, this.districtPlanner)
+      if (next.doc.paths !== before.paths && next.doc.rooms.some(room => room.address)) {
+        const streets = new Set(next.doc.paths.filter(path => path.kind === 'road').map(path => path.id))
+        const removed = new Set(before.paths.filter(path => path.kind === 'road' && !streets.has(path.id)).map(path => path.id))
+        if (removed.size) next.doc = { ...next.doc, rooms: next.doc.rooms.map(room => {
+          if (!room.address || !removed.has(room.address.streetId)) return room
+          const { address: _address, ...rest } = room
+          return rest
+        }) }
+      }
       if (protectLayers && !preservesLockedEntities(before, next.doc)) return this.fail('操作会影响已锁定图层上的对象')
       if (next.doc.extensions === before.extensions) {
         // An unrelated edit keeps the previously accepted payloads, including data from a hot-disabled plugin.
@@ -1118,10 +1127,25 @@ export class WorldStore {
       if (isLayerLocked(doc, doc.rooms[index].layerId)) return this.fail('目标图层已锁定，无法修改')
       const merged = mergeAssets(doc.assets, assets)
       if ('error' in merged) return this.fail(merged.error)
-      const fields = pickPatch(patch, ['name', 'purpose', 'floorMaterial', 'visibility', 'elevationMm', 'floorTextureAssetId', 'surfaceAssetRef'])
+      const fields = pickPatch(patch, ['name', 'purpose', 'floorMaterial', 'visibility', 'elevationMm', 'floorTextureAssetId', 'surfaceAssetRef', 'mapLabel', 'address'])
       let room = deleteNullFields({ ...doc.rooms[index], ...fields } as RoomV2, ['floorTextureAssetId', 'surfaceAssetRef'])
       if (Object.hasOwn(patch, 'packId')) room = withEntityPackId(room, patch.packId)
       return { ...doc, rooms: doc.rooms.with(index, room), assets: merged.assets }
+    })
+  }
+
+  /** Apply the reviewed list in a single history entry. Never renumber unrelated households. */
+  assignStreetNumbers(changes: readonly { roomId: Id; address: NonNullable<RoomV2['address']> }[]): boolean {
+    return this.change(changes, doc => {
+      const byRoom = new Map(changes.map(change => [change.roomId, change.address]))
+      if (!changes.length || byRoom.size !== changes.length) return null
+      const rooms = doc.rooms.map(room => {
+        const address = byRoom.get(room.id)
+        if (!address || room.visibility !== 'public') return room
+        byRoom.delete(room.id)
+        return { ...room, address }
+      })
+      return byRoom.size ? null : { ...doc, rooms }
     })
   }
 

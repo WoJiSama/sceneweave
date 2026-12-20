@@ -13,6 +13,12 @@ import {
   type HeroModelsManifest,
 } from './asset-catalog.js'
 import { catalogFillItem, propFillItem } from './fill-palette.js'
+import { describeHouse, FEATURED_HOUSE_IDS } from './asset-catalog-houses.js'
+import {
+  houseAssetCatalogId, houseKeysFromAssetCatalogIds, propAssetCatalogId, propCatalogKey, propKeysFromAssetCatalogIds,
+} from './catalog-preferences.js'
+import { furnitureSets } from './furniture.js'
+import { PROP_CATALOG, PROP_MODULE_PRESETS } from './prop-catalog.js'
 import { bakePersonalModelThumbnails, requestLazyModelThumb } from './thumb-baker.js'
 
 const fantasyManifest = packAssetManifestSchema.parse(
@@ -129,7 +135,10 @@ describe('buildUnifiedCatalog', () => {
     expect(cc0Surfaces).toHaveLength(11)
     expect(cc0Tokens).toHaveLength(12)
     expect(builtinGlb).toHaveLength(16)
-    expect(procProps).toHaveLength(56)
+    expect(procProps).toHaveLength(PROP_CATALOG.length + PROP_MODULE_PRESETS.length)
+    expect(procProps.filter(entry => entry.moduleKind)).toHaveLength(10)
+    expect(catalog.entries.filter(entry => entry.furnitureSetIndex !== undefined)).toHaveLength(furnitureSets.length)
+    expect(catalog.entries.filter(entry => entry.buildingId)).toHaveLength(FEATURED_HOUSE_IDS.length)
     expect(procOpenings).toHaveLength(12)
     expect(procSurfaces).toHaveLength(13)
     expect(personal).toHaveLength(2)
@@ -194,6 +203,29 @@ describe('buildUnifiedCatalog', () => {
       tileSizeMm: 1800,
     })
   })
+
+  it('resolves each model variant to its own overhead image, and keeps front views for openings', () => {
+    const crates = catalog.entries.filter(entry => entry.source === 'cc0-pack' && entry.propCategory === 'crate')
+    expect(new Set(crates.map(entry => entry.thumbCacheKey)).size).toBe(crates.length)
+    expect(crates.every(entry => entry.thumbCacheKey?.endsWith('|top') && entry.bakeModelUrl?.endsWith(entry.modelFile!))).toBe(true)
+    expect(catalog.entries.find(entry => entry.archSlot === 'door-frame')?.thumbCacheKey).toMatch(/\|card$/)
+    const table = catalog.entries.find(entry => entry.id === 'builtin-glb:hero-trestle-table')
+    expect(table).toMatchObject({ packAssetId: 'builtin:hero-trestle-table', bakeModelUrl: '/app/assets/models/trestle-table.glb' })
+    expect(table?.thumbCacheKey).toMatch(/\|top$/)
+    const personal = buildUnifiedCatalog({
+      packManifests: [], personalItems: [{ ...personalItems[0], roles: ['prop'], tags: ['通用'] }],
+    }).entries.find(entry => entry.source === 'personal')
+    expect(personal).toMatchObject({ thumbnailUrl: pngDataUrl, places: ['indoor', 'outdoor'] })
+  })
+
+  it('round-trips legacy stamps, modules and house identifiers without confusing them with other favorites', () => {
+    const items = [...PROP_CATALOG, ...PROP_MODULE_PRESETS]
+    const keys = items.map(propCatalogKey)
+    const ids = catalog.entries.map(entry => entry.id)
+    expect(propKeysFromAssetCatalogIds(ids)).toEqual(keys)
+    expect(houseKeysFromAssetCatalogIds(ids)).toEqual(FEATURED_HOUSE_IDS)
+    expect(ids).toEqual(expect.arrayContaining([...keys.map(propAssetCatalogId), ...FEATURED_HOUSE_IDS.map(houseAssetCatalogId)]))
+  })
 })
 
 describe('filterUnifiedAssets', () => {
@@ -201,6 +233,36 @@ describe('filterUnifiedAssets', () => {
     packManifests: [fantasyManifest],
     heroModels: heroManifest.models,
     personalItems,
+  })
+
+  it('combines place, source, category, all tags and search for tables and trees', () => {
+    const tables = filterUnifiedAssets(entries, {
+      place: 'indoor', source: 'builtin', role: 'prop', tags: ['家具', '桌子'], query: '酒馆 ＴＲＥＳＴＬＥ',
+    })
+    expect(tables.map(entry => entry.source).sort()).toEqual(['builtin-glb', 'procedural'])
+    expect(tables.every(entry => entry.propCategory === 'trestle-table')).toBe(true)
+    expect(filterUnifiedAssets(entries, { role: 'prop', place: 'indoor', tags: ['树木'] })).toHaveLength(0)
+    const trees = filterUnifiedAssets(entries, { role: 'prop', place: 'outdoor', tags: ['树木'], query: '松' })
+    expect(trees.length).toBeGreaterThan(1)
+    expect(trees.every(entry => entry.propCategory === 'pine-tree')).toBe(true)
+    for (const place of ['indoor', 'outdoor'] as const) {
+      expect(filterUnifiedAssets(entries, { role: 'prop', place }).some(entry => entry.propCategory === 'wooden-bench')).toBe(true)
+      expect(filterUnifiedAssets(entries, { source: 'personal', place })).toEqual([])
+    }
+    expect(filterUnifiedAssets(entries, { source: 'personal' })).toHaveLength(2)
+  })
+
+  it('keeps complete set and building identities with exact house numbers and most-recent-first results', () => {
+    const [set] = filterUnifiedAssets(entries, { role: 'set', place: 'indoor', tags: ['家具', '桌子'], query: '长桌双凳' })
+    expect(set.furnitureSetIndex).toBe(0)
+    const buildings = filterUnifiedAssets(entries, { role: 'building', place: 'outdoor', query: '＃００１' })
+    expect(buildings).toHaveLength(1)
+    expect(buildings[0]).toMatchObject({ buildingId: '1', tags: describeHouse('1').tags })
+    expect(filterUnifiedAssets(entries, { role: 'building', place: 'indoor' })).toHaveLength(0)
+    const recentIds = [set.id, buildings[0].id, 'missing', 'procedural:prop:stool']
+    const favoriteIds = new Set([buildings[0].id, set.id])
+    expect(filterUnifiedAssets(entries, { recentIds, favoritesOnly: true, favoriteIds })).toEqual([set, buildings[0]])
+    expect(filterUnifiedAssets(entries, { recentIds: [] })).toEqual([])
   })
 
   it('filters by role, source, packId, openingKind, surfaceTarget, tags, favorites, and query', () => {

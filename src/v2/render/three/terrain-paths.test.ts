@@ -119,14 +119,45 @@ describe('3D road ends', () => {
       group.updateMatrixWorld(true)
       const ray = new THREE.Raycaster(new THREE.Vector3(5.21, 4, 6.12), new THREE.Vector3(0, -1, 0))
       const hits = ray.intersectObjects(roads)
-      expect(new Set(hits.map(hit => hit.object.userData.pathId))).toEqual(new Set(['north', 'west']))
+      if (heightfield) expect(new Set(hits.map(hit => hit.object.userData.pathId))).toEqual(new Set(['north', 'west']))
+      else expect(hits.map(hit => hit.object.userData.pathId)).toEqual(['north'])
       for (const hit of hits) {
         expect(hit.uv?.x).toBeCloseTo(5.21 / town.repeatMeters[0], 5)
         expect(hit.uv?.y).toBeCloseTo(6.12 / town.repeatMeters[1], 5)
       }
+      ray.ray.origin.x = 6.17
+      const adjacent = ray.intersectObjects(roads)
+      expect(adjacent.map(hit => hit.object.userData.pathId)).toEqual(['west'])
+      expect(adjacent[0].uv?.x).toBeCloseTo(6.17 / town.repeatMeters[0], 5)
+      expect(adjacent[0].uv?.y).toBeCloseTo(6.12 / town.repeatMeters[1], 5)
       ray.ray.origin.z = 9.12
       const viewWithLegacy = ray.intersectObjects(roads)
       expect(viewWithLegacy.find(hit => hit.object.userData.pathId === 'legacy')?.uv?.y).toBeLessThan(1)
+    } finally { tracker.disposeAll() }
+  })
+
+  it('cuts one continuous street out of flat ground while retaining door and footway picks', () => {
+    const paved = { material: 'path-cobble', townSurface: true } as const
+    const street = path('street', points([[1200, 5000], [10800, 5000]]), { ...paved, widthMm: 2600 })
+    const entry = path('door', points([[5000, 2500], [5000, 3700]]), { ...paved, widthMm: 920 })
+    const view = fixtureView([entry, street])
+    const ground = { floorId: 'floor', elevationMm: 0, kind: 'ground', visibility: 'public', townSurface: true } as const
+    view.terrainAreas = [
+      { ...ground, id: 'grass', priority: 0, material: 'ground-grass', polygonMm: points([[0, 0], [12000, 0], [12000, 12000], [0, 12000]]) },
+      { ...ground, id: 'walk', priority: 2, material: 'path-cobble', polygonMm: points([[1800, 2200], [9800, 2200], [9800, 5000], [1800, 5000]]) },
+    ]
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(view, { ...pack, getTownGroundMaterial: () => surface }, tracker)
+      const decks = meshesNamed(group, 'road-ribbon', 'road-soft-edges', 'terrain-ground')
+      group.updateMatrixWorld(true)
+      for (const [x, z, owner] of [[5.1, 3.1, 'door'], [5.1, 3.75, 'street'], [6.2, 3.1, 'walk'], [6.2, 7.1, 'grass']] as const) {
+        const ray = new THREE.Raycaster(new THREE.Vector3(x, 4, z), new THREE.Vector3(0, -1, 0))
+        const hits = ray.intersectObjects(decks)
+        expect(hits.map(hit => hit.object.userData.pickTarget.id)).toEqual([owner])
+        expect(hits[0].uv?.x).toBeCloseTo(x / 2, 5)
+        expect(hits[0].uv?.y).toBeCloseTo(z / 3, 5)
+      }
     } finally { tracker.disposeAll() }
   })
 })
@@ -139,6 +170,35 @@ function railsFor(bridge: PathV2, side: -1 | 1, centers: number[]): PropV2[] {
 
 describe('pack bridge styling', () => {
   const bridge = path('styled-bridge', points([[2500, 6000], [9500, 6000]]), { kind: 'bridge', widthMm: 1650, railing: true })
+
+  it('anchors metal arch uprights on the posts of a curved solid bridge and respects authored railings', () => {
+    const tracker = new ResourceTracker()
+    try {
+      const style = { railingStyle: 'metal', railingColor: '#a94f44', archRiseMm: 1250, deckStyle: 'solid' } as const
+      const styledPack = { ...pack, getBridgeStyle: () => style }
+      const curved = { ...bridge, material: 'stone-floor' as const, centerlineMm: points([[2500, 6000], [5500, 5400], [9500, 6000]]) }
+      const { group } = buildTerrain(slope(fixtureView([curved])), styledPack, tracker)
+      expect(meshesNamed(group, 'bridge-solid-deck')).toHaveLength(1)
+      expect(meshesNamed(group, 'bridge-deck-plank')).toHaveLength(0)
+      const arches = meshesNamed(group, 'bridge-railing-arch')
+      expect(arches.length).toBeGreaterThan(0)
+      expect((arches[0].material as THREE.MeshStandardMaterial).color.getHexString()).toBe('a94f44')
+      const posts = meshesNamed(group, 'path-rail-post')
+      const uprights = meshesNamed(group, 'bridge-arch-upright')
+      expect(uprights.length).toBeGreaterThan(0)
+      for (const bar of uprights) {
+        const base = bar.position.clone()
+        base.y -= (bar.geometry as THREE.BoxGeometry).parameters.width / 2
+        expect(posts.some(post => {
+          const tip = post.position.clone()
+          tip.y += (post.geometry as THREE.BoxGeometry).parameters.height / 2
+          return tip.distanceTo(base) < 1e-6
+        })).toBe(true)
+      }
+      const off = buildTerrain(fixtureView([{ ...curved, railing: false }]), styledPack, tracker)
+      expect(meshesNamed(off.group, 'bridge-railing-arch', 'bridge-arch-upright')).toHaveLength(0)
+    } finally { tracker.disposeAll() }
+  })
 
   it('resolves explicit bridge packs and builds lower abutments with an untextured warm stone color', () => {
     const tracker = new ResourceTracker()

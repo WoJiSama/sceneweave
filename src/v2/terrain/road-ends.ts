@@ -3,6 +3,7 @@ import { pointInPolygonMm, type PathV2, type PointMm, type WorldViewV2 } from '@
 interface PlanDirection { x: number; y: number }
 
 interface RoadLanding {
+  bridge?: boolean
   centerMm: PointMm
   inward: PlanDirection
   halfWidthMm: number
@@ -79,7 +80,7 @@ export function roadLandingsMm(view: WorldViewV2, bridges: readonly PathV2[] = v
     // The bridge's entrance is 77% of the deck width at the foot of each ramp.
     const halfWidthMm = bridge.widthMm * 0.77 / 2
     for (const { centerMm, outward } of ends) {
-      landings.push({ centerMm, inward: { x: -outward.x, y: -outward.y }, halfWidthMm, elevationMm: bridge.elevationMm, overlapMm: 12 })
+      landings.push({ bridge: true, centerMm, inward: { x: -outward.x, y: -outward.y }, halfWidthMm, elevationMm: bridge.elevationMm, overlapMm: 12 })
     }
   }
   return landings

@@ -2,6 +2,7 @@ import {
   DEFAULT_MAX_THUMB_ENTRIES,
   getThumbCache,
   type PersonalAssetBinaryV2,
+  type ThumbView,
 } from '@sceneweave/storage'
 import type { UnifiedAssetEntry } from './asset-catalog-types.js'
 
@@ -36,9 +37,9 @@ function canUseWebGL(): boolean {
 }
 
 async function getBakerResources(): Promise<BakerResources | null> {
-  if (!canUseWebGL()) return null
   if (!bakerPromise) {
     bakerPromise = (async () => {
+      if (!canUseWebGL()) return null
       try {
         const [THREE, { GLTFLoader }, meshoptMod] = await Promise.all([
           import('three'),
@@ -215,7 +216,7 @@ function enqueueBake<T>(fn: () => Promise<T>): Promise<T> {
   })
 }
 
-async function bakeFromUrl(url: string, cacheKey: string): Promise<string | undefined> {
+async function bakeFromUrl(url: string, cacheKey: string, view: ThumbView): Promise<string | undefined> {
   const resources = await getBakerResources()
   if (!resources) return undefined
   const loader = createLoader(resources)
@@ -223,7 +224,8 @@ async function bakeFromUrl(url: string, cacheKey: string): Promise<string | unde
   try {
     const gltf = await loader.loadAsync(url)
     root = gltf.scene
-    const dataUrl = renderCardPreview(resources, root, THUMB_SIZE)
+    const render = view === 'top' ? renderTopDownPreview : renderCardPreview
+    const dataUrl = render(resources, root, THUMB_SIZE)
     if (!dataUrl) return undefined
     const cache = getThumbCache()
     await cache.putThumb({ key: cacheKey, dataUrl, width: THUMB_SIZE, height: THUMB_SIZE })
@@ -237,7 +239,7 @@ async function bakeFromUrl(url: string, cacheKey: string): Promise<string | unde
 }
 
 /**
- * Lazily fetch/bake a 160x160 transparent 3/4 preview thumbnail for a catalog entry.
+ * Lazily fetch/bake a 160x160 transparent model preview for a catalog entry.
  * Uses IndexedDB caching, in-flight deduplication, and a concurrency-1 background queue.
  */
 export function requestLazyModelThumb(
@@ -253,7 +255,8 @@ export function requestLazyModelThumb(
     try {
       const cached = await getThumbCache().getThumb(thumbCacheKey)
       if (cached) return cached.dataUrl
-      return await enqueueBake(() => bakeFromUrl(bakeModelUrl, thumbCacheKey))
+      const view: ThumbView = thumbCacheKey.endsWith('|top') ? 'top' : 'card'
+      return await enqueueBake(() => bakeFromUrl(bakeModelUrl, thumbCacheKey, view))
     } catch {
       return undefined
     } finally {

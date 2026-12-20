@@ -464,6 +464,7 @@ function copyPlacement(
           return mappedRoom ? [[mappedRoom, copyOverrides(overrides)]] : []
         })) }) } }) })),
     rooms: source.rooms.map(room => ({ ...room, ...layerOnFloor(room), id: roomsById.get(room.id)!,
+      ...(room.address && { address: { ...room.address, streetId: unique(pathsById, room.address.streetId)! } }),
       ...(room.bakedWaterGroup && { bakedWaterGroup: relationId(room.bakedWaterGroup) }),
       buildingId: unique(buildingsById, room.buildingId), floorTextureAssetId: asset(room.floorTextureAssetId),
       ...(room.storeySection && { storeySection: { ...room.storeySection, sourceRoomId: unique(roomsById, room.storeySection.sourceRoomId) } }) })),
@@ -571,11 +572,13 @@ export function detachAssemblyMap(doc: WorldDocumentV2, id: Id, mapId: Id, name?
   })
   const standaloneLayers = layers.filter(layer => layer.id !== group.editLayerId).map(layer => layer.assemblyId === id ? { ...layer, assemblyId: undefined } : layer)
   const detachLayer = <T extends { layerId?: Id }>(entity: T): T => entity.layerId === group.editLayerId ? { ...entity, layerId: undefined } : entity
+  const streetIds = new Set(content.paths.map(path => path.id))
   return {
     ...doc, ...content, id: mapId, name: assemblyName(name ?? group.name), floors, extensions: undefined, extras: undefined, regions: undefined, districts: undefined,
     assemblies: [...groups.values()].filter(item => item.id !== id).map(item => item.parentId === id ? { ...item, parentId: undefined } : item),
     layers: standaloneLayers,
-    rooms: content.rooms.map(detachLayer), walls: content.walls.map(detachLayer), terrainAreas: content.terrainAreas.map(detachLayer),
+    rooms: content.rooms.map(room => detachLayer(room.address && !streetIds.has(room.address.streetId)
+      ? { ...room, address: undefined } : room)), walls: content.walls.map(detachLayer), terrainAreas: content.terrainAreas.map(detachLayer),
     paths: content.paths.map(detachLayer), props: content.props.map(prop => ({ ...detachLayer(prop), extras: undefined })),
     lights: content.lights.map(detachLayer), privacyMasks: content.privacyMasks.map(detachLayer), notes: content.notes.map(detachLayer),
     assets: Object.fromEntries([...usedAssets(content)].map(assetId => [assetId, getAsset(doc, assetId)])),

@@ -14,6 +14,7 @@ import {
   type PersonalAssetItemV2,
 } from '@sceneweave/storage'
 import { loadUnifiedAssetCatalog, type UnifiedAssetCatalog } from './asset-catalog.js'
+import { toggleAssetCatalogFavorite, useAssetCatalogFavorites, useRecentAssetCatalogIds } from './catalog-preferences.js'
 import { AssetImportDialog, type AssetImportPayload } from './AssetImportDialog.js'
 import { downloadBlob } from './download-blob.js'
 import { notifyToast } from './feedback.js'
@@ -24,8 +25,8 @@ import {
 } from './StudioAssetLibraryHome.js'
 import { bakePersonalModelThumbnails, requestLazyModelThumb } from './thumb-baker.js'
 import { readDataUrl } from './underlay-import.js'
+import { CREATION_THEME_LABELS, DEFAULT_CREATION_THEME, type CreationThemeId } from './pack-registry.js'
 
-const FAVORITES_STORAGE_KEY = 'sceneweave.asset-favorites.v2'
 const MAX_LIBRARY_ZIP_BYTES = 128 * 1024 * 1024
 const MAX_CONVERT_MODEL_BYTES = 32 * 1024 * 1024
 const DEFAULT_DIALOG_SIZE_MM = 1200
@@ -35,26 +36,6 @@ const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'zip'])
 
 function detail(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
-}
-
-function readFavoriteIds(): Set<string> {
-  try {
-    const raw = localStorage.getItem(FAVORITES_STORAGE_KEY)
-    if (!raw) return new Set()
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return new Set()
-    return new Set(parsed.filter((item): item is string => typeof item === 'string'))
-  } catch {
-    return new Set()
-  }
-}
-
-function writeFavoriteIds(ids: ReadonlySet<string>): void {
-  try {
-    localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify([...ids]))
-  } catch {
-    // Ignore storage quota or private-browsing failures for favorites.
-  }
 }
 
 function sanitizeSizeMm(size: PropV2['sizeMm']): PropV2['sizeMm'] {
@@ -104,9 +85,11 @@ function aspectPreservedImageSizeMm(
 
 export function StudioAssetLibraryHomeHost() {
   const library = useMemo(() => createAssetLibraryStorage(), [])
+  const [packId, setPackId] = useState<CreationThemeId>(DEFAULT_CREATION_THEME)
   const [catalog, setCatalog] = useState<UnifiedAssetCatalog>({ entries: [], packSummaries: [] })
   const [busy, setBusy] = useState(false)
-  const [favoriteIds, setFavoriteIds] = useState<ReadonlySet<string>>(() => readFavoriteIds())
+  const favoriteIds = useAssetCatalogFavorites()
+  const recentIds = useRecentAssetCatalogIds()
   const [importDialog, setImportDialog] = useState<{ open: boolean; defaultRoles?: AssetUsageRole[] }>({ open: false })
 
   const revisionRef = useRef(0)
@@ -120,11 +103,11 @@ export function StudioAssetLibraryHomeHost() {
   const refreshCatalog = useCallback(async () => {
     const revision = ++revisionRef.current
     const personalItems = await library.listAssets()
-    const next = await loadUnifiedAssetCatalog(personalItems)
+    const next = await loadUnifiedAssetCatalog(personalItems, packId)
     if (mountedRef.current && revision === revisionRef.current) {
       setCatalog(next)
     }
-  }, [library])
+  }, [library, packId])
 
   useEffect(() => {
     void refreshCatalog().catch(error => {
@@ -133,16 +116,6 @@ export function StudioAssetLibraryHomeHost() {
       }
     })
   }, [refreshCatalog])
-
-  const handleToggleFavorite = useCallback((entryId: string) => {
-    setFavoriteIds(prev => {
-      const next = new Set(prev)
-      if (next.has(entryId)) next.delete(entryId)
-      else next.add(entryId)
-      writeFavoriteIds(next)
-      return next
-    })
-  }, [])
 
   const handleOpenImport = useCallback((defaultRole?: AssetUsageRole) => {
     setImportDialog({
@@ -313,15 +286,23 @@ export function StudioAssetLibraryHomeHost() {
 
   return (
     <div id="sw-asset-library-home" tabIndex={-1}>
+      <label className="sw-lib-select">
+        <span>素材主题</span>
+        <select value={packId} disabled={busy} onChange={event => setPackId(event.currentTarget.value as CreationThemeId)}>
+          {Object.entries(CREATION_THEME_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+        </select>
+      </label>
       <StudioAssetLibraryHome
         entries={catalog.entries}
+        packId={packId}
         packSummaries={catalog.packSummaries}
         favoriteIds={favoriteIds}
+        recentIds={recentIds}
         busy={busy}
         onOpenImport={() => handleOpenImport()}
         onExportLibraryZip={() => { void handleExportLibraryZip() }}
         onImportLibraryZip={file => { void handleImportLibraryZip(file) }}
-        onToggleFavorite={handleToggleFavorite}
+        onToggleFavorite={toggleAssetCatalogFavorite}
         onUpdatePersonalItem={handleUpdatePersonalItem}
         onDeletePersonalItem={handleDeletePersonalItem}
         onRequestThumb={requestLazyModelThumb}

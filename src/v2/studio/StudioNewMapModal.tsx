@@ -7,6 +7,7 @@ import { StudioShowcases } from './StudioHome.js'
 import type { ShowcaseGroup, ShowcaseProgress } from './studio-showcases.js'
 import { StudioHomeStatus, type HomeActionError } from './studio-home-ui.js'
 import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioNewMapEntry } from './studio-types.js'
+import { CREATION_THEME_LABELS, DEFAULT_CREATION_THEME, type CreationThemeId } from './pack-registry.js'
 import type { UnderlayGridSuggestion } from './underlay-grid.js'
 import { prepareUnderlayMap, readUnderlayImage, type UnderlayImage, type UnderlayMapDraft } from './underlay-import.js'
 import { innPlan } from './inn-practice.js'
@@ -40,7 +41,7 @@ interface StudioNewMapModalProps {
   download: ShowcaseProgress | null
   error: HomeActionError | null
   onClose: () => void
-  onCreateBlank: (theme: BlankStarterKey, size: BlankMapSize) => void
+  onCreateBlank: (theme: BlankStarterKey, size: BlankMapSize, packId: CreationThemeId) => void
   onCreateFromUnderlay: (draft: UnderlayMapDraft) => void
   onStartInn: (size: typeof innSize, draft?: UnderlayMapDraft) => void
   onOpenShowcase: (key: StarterShowcaseKey, startIn3D?: boolean) => void
@@ -267,6 +268,7 @@ export default function StudioNewMapModal({
   const [mode, setMode] = useState<'blank' | 'underlay' | 'template' | null>(entry?.kind === 'image' ? 'underlay' : null)
   const [category, setCategory] = useState<ShowcaseGroup>('精选')
   const [theme, setTheme] = useState<BlankStarterKey>('indoor')
+  const [packId, setPackId] = useState<CreationThemeId>(DEFAULT_CREATION_THEME)
   const [grid, setGrid] = useState(() => getTacticalGrid({}))
   const [width, setWidth] = useState('')
   const [depth, setDepth] = useState('')
@@ -320,7 +322,7 @@ export default function StudioNewMapModal({
 
   function submitBlank(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (widthMm && heightMm) onCreateBlank(theme, { widthMm, heightMm, grid })
+    if (widthMm && heightMm) onCreateBlank(theme, { widthMm, heightMm, grid }, packId)
   }
 
   async function startTrace() {
@@ -395,7 +397,12 @@ export default function StudioNewMapModal({
                 <select value={theme} disabled={isBusy} onChange={event => setTheme(event.currentTarget.value as BlankStarterKey)}>
                   <option value="indoor">室内建筑</option>
                   <option value="outdoor">野外地形</option>
-                  <option value="cyberpunk">赛博码头</option>
+                </select>
+              </label>
+              <label className="sw-field">
+                <span>地图主题</span>
+                <select value={packId} disabled={isBusy} onChange={event => setPackId(event.currentTarget.value as CreationThemeId)}>
+                  {Object.entries(CREATION_THEME_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
                 </select>
               </label>
               <UnitField label="输入单位" value={grid.unit} disabled={isBusy} onChange={changeUnit} />

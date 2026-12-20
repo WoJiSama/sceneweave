@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync } from 'fflate'
-import { allowLongThreeSequence, expectThreeReady } from './home-actions'
+import { allowLongThreeSequence, expectThreeReady, openStudioPanel } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const slider = (page: Page, name: string) => page.getByRole('slider', { name, exact: true })
@@ -12,7 +12,7 @@ async function openVisuals(page: Page) {
   await page.locator('[data-open-3d="wilderness"]').click()
   await expectThreeReady(page)
   await expect.poll(async () => (await metrics(page))?.grass?.tufts ?? 0).toBeGreaterThan(0)
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await expect(page.getByRole('region', { name: '3D 视觉效果' })).toBeVisible()
 }
 
@@ -85,7 +85,8 @@ test('a drag previews once, commits once, and independent adjustments survive we
     focus: { blur: Number(value) }, air: { mist: 33, shafts: 54 },
   } })
   await button(page, '玩家').click()
-  await expect(button(page, '场景')).toHaveCount(0)
+  await button(page, '更多工具').click()
+  await expect(page.getByRole('menu', { name: '更多工具' }).getByRole('menuitem', { name: '场景', exact: true })).toHaveCount(0)
   await expectThreeReady(page)
   expect(await sample(page)).toBeLessThan(1)
   expect(errors).toEqual([])
@@ -101,7 +102,7 @@ test('the clock and independent local brushes work on indoor floors, including e
   await page.locator('.sw-showcase-item').filter({ hasText: '余烬酒馆与旅舍' }).locator('button').first().click()
   await button(page, '联动分屏').click()
   await expect.poll(async () => (await metrics(page))?.propCount ?? 0).toBeGreaterThan(0)
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await button(page, '光照').click()
   const clock = slider(page, '地图时间')
   const times = page.getByRole('group', { name: '时段', exact: true })
@@ -152,7 +153,7 @@ test('local fog cancels cleanly, honours bypass and stays out of the player view
   await page.locator('.sw-showcase-item').filter({ hasText: '余烬酒馆与旅舍' }).locator('button').first().click()
   await button(page, '联动分屏').click()
   await expect.poll(async () => (await metrics(page))?.propCount ?? 0).toBeGreaterThan(0)
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await button(page, '局部雾').click()
   const plan = page.getByLabel('编辑战术地图', { exact: true })
   const box = (await plan.boundingBox())!
@@ -187,10 +188,10 @@ test('reuses a saved light and wind preset across themes from the plan without l
   page.on('request', request => { if (/\/render\/three\/|\/render-three-|\/three\.module/.test(request.url())) three.push(request.url()) })
   const open = async (name: string) => {
     await page.goto('./')
-    if (name === '冷媒转运枢纽') await button(page, '街区建筑').click()
+    if (name === '河湾街 · 现代') await button(page, '主题对照').click()
     await page.locator('.sw-showcase-item').filter({ hasText: name }).locator('button').first().click()
     await expect(page.getByLabel('编辑战术地图', { exact: true })).toBeVisible()
-    await button(page, '场景').click()
+    await openStudioPanel(page, '场景')
   }
   await open('余烬酒馆与旅舍')
   await button(page, '光照').click()
@@ -203,7 +204,7 @@ test('reuses a saved light and wind preset across themes from the plan without l
   await button(page, '保存在本机').click()
   const menu = page.getByLabel('视觉预设')
   await expect(menu.locator('option:checked')).toHaveText('日落前的微光')
-  for (const scene of ['旧墓库', '冷媒转运枢纽']) {
+  for (const scene of ['旧墓库', '河湾街 · 现代']) {
     await open(scene)
     await menu.selectOption({ label: '日落前的微光' })
     await button(page, '撤销').click()
@@ -237,7 +238,7 @@ test('a named preset and disabled module values survive reload, and a preset can
   await page.locator('.sw-project-row').first().getByRole('button', { name: '继续编辑' }).click()
   await button(page, '3D 沙盘').click()
   await expectThreeReady(page)
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await expect(presets.locator('option:checked')).toHaveText('溪岸微光')
   await presets.selectOption({ label: '原始画面' })
   await button(page, '撤销').click()

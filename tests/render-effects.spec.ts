@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import { createBlankWorld, WorldStore } from '../src/v2/core/index.js'
-import { allowLongThreeSequence, expectThreeReady } from './home-actions'
+import { allowLongThreeSequence, expectThreeReady, openStudioPanel } from './home-actions'
 
 const metrics = (page: Page) => page.evaluate(() => window.__sceneweave3dMetrics?.())
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
@@ -45,7 +45,7 @@ async function openWaterfront(page: Page, masked: boolean) {
   await chooser.setFiles({ name: 'waterfront.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(doc)) })
   await expect(page.getByLabel('编辑战术地图', { exact: true })).toBeVisible()
   expect(requested).toEqual([])
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await button(page, '3D 沙盘').click()
   await expectThreeReady(page)
   expect(requested.length).toBeGreaterThan(0)
@@ -82,7 +82,10 @@ test('a lit waterfront reuses stationary geometry, restores quality after orbit 
   await expect.poll(async () => (await metrics(page))?.effects?.tileInstances ?? 0, { timeout: 30_000 }).toBeGreaterThan(0)
   await shot(page, 'high')
   expect(errors).toEqual([])
-  await expect.poll(async () => (await metrics(page))?.effects?.staticReuseCount ?? 0, { timeout: 30_000 }).toBeGreaterThan(1)
+  // Reuses accumulate across camera presets. Only count frames after the street's tiles appear.
+  const street = (await metrics(page))!
+  await expect.poll(async () => (await metrics(page))?.effects?.staticReuseCount ?? 0, { timeout: 30_000 })
+    .toBeGreaterThan(street.effects!.staticReuseCount + 1)
   const first = (await metrics(page))!
   expect(first.effects!.activeLocalLights).toBeGreaterThan(0)
   expect(first.effects!.targetBytes).toBeGreaterThan(0)

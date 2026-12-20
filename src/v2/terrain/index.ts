@@ -6,6 +6,7 @@ export { createTerrainProvider, terrainAreaOrder, type TerrainBoundsM, type Terr
 export { compileColliders, type WorldKitColliderV2 } from './colliders.js'
 export { createRoofShelter, type RoofDeck, type RoofShelter } from './roof-shelter.js'
 export { projectRoadEndsMm, roadEdgeWidthMm, roadEndFootprintsMm, roadEndSectionsMm, roadLandingsMm, type RoadJoinMm } from './road-ends.js'
+export { townPavingMm } from './town-paving.js'
 export { resolveFluidSettings } from '@sceneweave/core'
 export { createFluidField, createFluidProfile, getFluidSurfaceElevationMm, type EffectiveFluidBank,
   type FluidBoundaryKind, type FluidBoundarySegment, type FluidField, type FluidFieldOptions, type FluidProfile, type FluidSample } from './fluid.js'

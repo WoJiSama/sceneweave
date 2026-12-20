@@ -17,7 +17,7 @@ import {
 import type { UnifiedAssetEntry } from '../asset-catalog-types.js'
 import { notifyToast } from '../feedback.js'
 import { BUILTIN_OPENING_PRESETS } from '../pack-asset-metadata.js'
-import { STUDIO_PACK_LABELS } from '../pack-registry.js'
+import { creationThemeChoices } from '../pack-registry.js'
 import { AssetPickerField } from './AssetPickerField.js'
 import { LengthField, UNIT_LABELS } from './LengthField.js'
 
@@ -492,7 +492,7 @@ export function OpeningInspector({
                 onChange={event => onUpdate({ packId: event.currentTarget.value || undefined })}
               >
                 <option value="">跟随墙体或地图</option>
-                {Object.entries(STUDIO_PACK_LABELS).map(([id, text]) => (
+                {Object.entries(creationThemeChoices(opening.packId)).map(([id, text]) => (
                   <option key={id} value={id}>{text}</option>
                 ))}
               </select>

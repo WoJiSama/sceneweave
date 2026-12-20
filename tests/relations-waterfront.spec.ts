@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { createBlankWorld, filterWorldForAudience, type PointMm, type RoomV2, type TerrainAreaV2, type WallV2, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { exportProjectArchiveV2 } from '../src/v2/storage/project-archive.js'
-import { chooseMapTool, openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint, openStudioPanel } from './home-actions'
 
 const mapSize = { widthMm: 20_000, heightMm: 16_000 }
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
@@ -43,7 +43,7 @@ async function selectAt(page: Page, point: PointMm, panel: Locator) {
 
 async function setRelations(page: Page, enabled: boolean) {
   const toggle = page.getByRole('checkbox', { name: '智能空间联动与万物融合', exact: true })
-  if (!(await toggle.isVisible())) await button(page, '场景').click()
+  if (!(await toggle.isVisible())) await openStudioPanel(page, '场景')
   await toggle.setChecked(enabled)
   await expect(toggle).toBeChecked({ checked: enabled })
   if (await button(page, '属性').getAttribute('aria-expanded') !== 'true') await button(page, '属性').click()

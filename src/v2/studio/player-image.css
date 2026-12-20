@@ -1,10 +1,44 @@
-.sw-player-image-dialog .sw-player-image {
-  block-size: clamp(140px, 50dvh, 580px);
-  min-block-size: 0;
-  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+.sw-export-dialog {
+  width: min(1060px, calc(100% - 24px));
 }
 
-.sw-player-image-dialog .sw-player-image img {
+.sw-export-tabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.sw-export-tabs [aria-pressed="true"] {
+  color: var(--sw-gold);
+  border-color: var(--sw-line-strong);
+  background: var(--sw-gold-soft);
+}
+
+.sw-export-private {
+  margin: 0 0 10px;
+  padding: 7px 10px;
+  color: var(--sw-danger);
+  background: #472820;
+  border: 1px solid #895d4c;
+  border-radius: 6px;
+  font-size: .85rem;
+}
+
+.sw-export-image-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(230px, 268px);
+  align-items: start;
+  gap: 14px;
+}
+
+.sw-export-preview-column .sw-player-image {
+  block-size: clamp(140px, 49dvh, 580px);
+  min-block-size: 0;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  box-shadow: inset 0 0 0 1px var(--sw-line);
+}
+
+.sw-export-preview-column .sw-player-image img {
   min-inline-size: 0;
   min-block-size: 0;
   max-inline-size: 100%;
@@ -12,22 +46,44 @@
   object-fit: contain;
 }
 
-.sw-player-image-dialog .sw-player-download {
-  margin-inline-start: auto;
+.sw-export-preview-column .sw-export-metric {
+  margin-block: 7px 10px;
 }
 
-.sw-player-download[aria-disabled="true"] {
-  opacity: .55;
-  cursor: wait;
-}
-
-.sw-player-entrance {
-  display: inline-flex;
+.sw-export-image-actions {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: .82rem;
 }
 
-@media (max-width: 550px) {
-  .sw-player-image-dialog .sw-player-image { block-size: 42dvh; }
+.sw-export-image-actions .sw-player-download { text-decoration: none; }
+.sw-player-download[aria-disabled="true"] { opacity: .55; cursor: wait; }
+
+.sw-export-image-settings .sw-field { margin-block: 3px 8px; }
+.sw-export-image-settings fieldset > .sw-button { margin-bottom: 5px; }
+
+.sw-export-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.sw-export-checks label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: .8rem;
+}
+
+.sw-export-other {
+  display: grid;
+  gap: 8px;
+}
+
+.sw-export-other > .sw-field { max-width: 320px; }
+
+@media (max-width: 650px) {
+  .sw-export-image-layout { grid-template-columns: minmax(0, 1fr); }
+  .sw-export-preview-column .sw-player-image { block-size: 40dvh; }
 }

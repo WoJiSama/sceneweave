@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { createBlankWorld, type PropV2 } from '../src/v2/core/index.js'
 import { exportMapArchive } from '../src/v2/storage/map-archive.js'
+import { openStudioPanel } from './home-actions'
 
 test('decodes only relevant textures when navigating and exporting a region of a large map', async ({ page }) => {
   await page.goto('./')
@@ -62,7 +63,7 @@ test('decodes only relevant textures when navigating and exporting a region of a
   await button('定位').click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   const panel = page.getByRole('complementary', { name: '工具设置' })
-  await page.getByRole('button', { name: '场景', exact: true }).click()
+  await openStudioPanel(page, '场景')
   await panel.getByRole('group', { name: '画风' }).getByRole('button', { name: '原画', exact: true }).click()
   await expect.poll(readRequests).toEqual(['guide', 'secret', 'west'])
   await button('适应画布').click()
@@ -70,7 +71,7 @@ test('decodes only relevant textures when navigating and exporting a region of a
 
   const openExport = async () => {
     await button('导出').click()
-    const dialog = page.getByRole('dialog', { name: '导出场景' })
+    const dialog = page.getByRole('dialog', { name: '导出' })
     await expect(dialog).toBeVisible()
     return dialog
   }
@@ -80,11 +81,11 @@ test('decodes only relevant textures when navigating and exporting a region of a
   await region.selectOption({ label: '西城' })
   await exporter.getByRole('checkbox', { name: '透明背景' }).check()
   const savePng = async (name: string) => {
-    const [download] = await Promise.all([page.waitForEvent('download'), exporter.getByRole('button', { name }).click()])
+    const [download] = await Promise.all([page.waitForEvent('download'), exporter.getByRole('link', { name, exact: true }).click()])
     return readFile(await download.path())
   }
   await clearRequests()
-  const crop = await savePng('下载主持人图（含秘密） PNG')
+  const crop = await savePng('保存 PNG（含秘密）')
   expect(await readRequests()).toEqual(['secret', 'west'])
   const pixels = await page.evaluate(async data => {
     const image = new Image()
@@ -104,7 +105,7 @@ test('decodes only relevant textures when navigating and exporting a region of a
   expect(pixels.cornerAlpha).toBe(0)
   await exporter.getByRole('radio', { name: /玩家视角/ }).check()
   await clearRequests()
-  const full = await savePng('下载玩家图 PNG')
+  const full = await savePng('保存 PNG')
   expect(full.readUInt32BE(16)).toBeGreaterThan(crop.readUInt32BE(16) / 2)
   expect(await readRequests()).toEqual(['east', 'west'])
 })

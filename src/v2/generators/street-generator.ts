@@ -1,8 +1,10 @@
 import {
   computeClearanceWarnings, distancePointToSegmentMm, FILL_MODEL_SEEDS, filterWorldForAudience, isSimplePolygonMm, pointInPolygonMm, WorldStore,
-  type PathV2, type PointMm, type PropV2, type TerrainAreaV2,
+  type PathV2, type PointMm, type PropV2, type TerrainAreaV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import type { ScenePlan } from './index.js'
+import { furnishStreetInteriors } from './street-interiors.js'
+import { nameRiverside } from './street-labels.js'
 import { planStreet, type StreetLot, type StreetOptions } from './street-planner.js'
 import { planWoodland } from './woodland-planner.js'
 
@@ -11,7 +13,7 @@ function nearestOnStreet(point: PointMm, street: PathV2) {
     distancePointToSegmentMm(point, street.centerlineMm[i], end)).reduce((a, b) => a.distMm < b.distMm ? a : b)
 }
 
-function entrancePath(lot: StreetLot, street: PathV2): PathV2 {
+function entrancePath(lot: StreetLot, street: PathV2, material: PathV2['material'] = 'path-gravel'): PathV2 {
   const [a, b] = lot.room.polygonMm
   const door = lot.openings.find(o => o.kind === 'door')!
   const t = door.centerOffsetMm / Math.hypot(b.x - a.x, b.y - a.y)
@@ -22,11 +24,11 @@ function entrancePath(lot: StreetLot, street: PathV2): PathV2 {
     y: Math.round(entry.y + (projectedMm.y - entry.y) * offset / distMm),
   })
   // Stop just outside the actual threshold. The terrain renderer finishes the join to the door.
-  return { ...street, id: 'porch-' + lot.key, material: 'path-gravel', widthMm: door.widthMm,
+  return { ...street, id: 'porch-' + lot.key, material, widthMm: door.widthMm,
     centerlineMm: [towardRoad((lot.room.wallThicknessMm ?? 200) / 2 + 80), towardRoad(distMm - street.widthMm / 2)] }
 }
 
-function pavements(lots: StreetLot[], street: PathV2): TerrainAreaV2[] {
+function pavements(lots: StreetLot[], street: PathV2, material: PathV2['material']): TerrainAreaV2[] {
   if (!lots.length) return []
   const paving: TerrainAreaV2[] = []
   let start = lots[0].room.polygonMm[0]
@@ -34,9 +36,14 @@ function pavements(lots: StreetLot[], street: PathV2): TerrainAreaV2[] {
     const end = lots[i].room.polygonMm[1]
     const next = lots[i + 1]?.room.polygonMm[0]
     if (next?.x === end.x && next.y === end.y) continue
-    const polygonMm = [start, end, nearestOnStreet(end, street).projectedMm, nearestOnStreet(start, street).projectedMm]
+    const atEnd = nearestOnStreet(end, street).projectedMm
+    const atNext = next && nearestOnStreet(next, street).projectedMm
+    // Continue the walk between adjacent rows on the same side. The opposite
+    // side starts a fresh strip, even on the narrow market lane.
+    const sameSide = next && atNext && (end.x - atEnd.x) * (next.x - atNext.x) + (end.y - atEnd.y) * (next.y - atNext.y) > 0
+    const polygonMm = [start, end, ...(sameSide ? [next, atNext] : [atEnd]), nearestOnStreet(start, street).projectedMm]
     if (isSimplePolygonMm(polygonMm)) paving.push({
-      id: 'pavement-' + lots[i].key, floorId: street.floorId, kind: 'ground', material: 'stone-floor',
+      id: 'pavement-' + lots[i].key, floorId: street.floorId, kind: 'ground', material,
       elevationMm: 0, priority: 2, visibility: street.visibility, polygonMm,
     })
     if (next) start = next
@@ -162,8 +169,23 @@ function addRiversideScenery(district: WorldStore, floorId: string, width: numbe
   }
 }
 
+function withoutStreetDetail(world: WorldDocumentV2): WorldDocumentV2 {
+  return {
+    ...world,
+    buildings: world.buildings.map(({ facade: _facade, ...building }) => ({
+      ...building, roof: { style: 'none', material: building.roof.material, overhangMm: 0, pitchDeg: 0, ridgeAxis: 'auto' },
+    })),
+    rooms: world.rooms.map(({ frontage: _frontage, ...room }) => room),
+    walls: world.walls.map(wall => ({ ...wall, openings: [] })),
+    props: [],
+    lights: [],
+  }
+}
+
 function generateTerracedDistrict(scene: ScenePlan) {
   const { rng, doc, floorId } = scene
+  const modern = doc.packId === 'modern-urban'
+  const storybook = doc.packId === 'fairytale-riverside'
   const size = {
     small: { width: 36_000, height: 43_000, streets: [10_200, 25_800], trees: 6 },
     medium: { width: 54_800, height: 46_400, streets: [10_600, 27_800], trees: 9 },
@@ -179,7 +201,7 @@ function generateTerracedDistrict(scene: ScenePlan) {
   const lastStreet = size.streets[size.streets.length - 1]
   const southPavingMm = lastStreet + (scene.size === 'large' ? 10_600 : 5900)
   doc.terrainAreas.push(
-    { id: 'district-paving', floorId, kind: 'ground', material: 'ground-gravel', elevationMm: 0, priority: 1, visibility: 'public',
+    { id: 'district-paving', floorId, kind: 'ground', material: modern ? 'ground-gravel' : 'ground-grass', elevationMm: 0, priority: 1, visibility: 'public',
       polygonMm: [{ x: 900, y: 1900 }, { x: width - 1800, y: 1300 }, { x: width - 600, y: southPavingMm },
         { x: mid + 3300, y: southPavingMm + 450 }, { x: mid - 5500, y: southPavingMm + 350 }, { x: 1000, y: southPavingMm - 1000 }] },
     { id: 'riverside', floorId, kind: 'water', material: 'water-stream', elevationMm: -370, priority: 4, visibility: 'public',
@@ -187,11 +209,12 @@ function generateTerracedDistrict(scene: ScenePlan) {
       polygonMm: [...stream.map(point => ({ x: point.x, y: point.y - bank })),
         ...stream.toReversed().map(point => ({ x: point.x, y: point.y + bank }))] },
   )
-  const road = { floorId, kind: 'road', material: 'path-cobble', widthMm: 2600, elevationMm: 0, visibility: 'public' } as const
+  const road = { floorId, kind: 'road', material: modern ? 'path-gravel' : 'path-cobble', widthMm: 2600, elevationMm: 0, visibility: 'public' } as const
   const head = { x: mid, y: waterY - bank - 950 }, tail = { x: mid, y: waterY + bank + 950 }
   doc.paths.push(
     { ...road, id: 'bridge-lane', centerlineMm: [{ x: mid - 550, y: 1200 }, { x: mid, y: lastStreet - 2900 }, head] },
-    { ...road, id: 'river-bridge', kind: 'bridge', material: 'bridge-timber', centerlineMm: [head, tail], elevationMm: 200, widthMm: 2900, railing: true },
+    { ...road, id: 'river-bridge', kind: 'bridge', material: modern ? 'stone-floor' : 'bridge-timber',
+      centerlineMm: [head, tail], elevationMm: 200, widthMm: 2900, railing: true },
     { ...road, id: 'southern-road', centerlineMm: [tail, { x: mid + 300, y: height - 700 }] },
   )
   const marketX = Math.round(width * 0.285)
@@ -256,31 +279,38 @@ function generateTerracedDistrict(scene: ScenePlan) {
     const lots = planStreet(planningDoc, street.id, { seed: rng.int(0, 0xffffffff), layout: 'terraced', side, setbackMm, quayside: quay })
     if (!lots.length) continue
     if (store.addBuildingsBatch(lots).length !== lots.length) throw new Error('连排街区建筑布局无法落地。')
-    approaches.push(...lots.map(lot => entrancePath(lot, street)))
-    sidewalks.push(...pavements(lots, street))
+    // Door access stays editable, but belongs to the same paving as the rest of the frontage.
+    const paving = modern ? 'path-cobble' : street.material
+    approaches.push(...lots.map(lot => entrancePath(lot, street, paving)))
+    sidewalks.push(...pavements(lots, street, paving))
   }
   const built = store.getSnapshot()
   if (!built.rooms.length) throw new Error('连排街区没有可用地块。')
-  const district = new WorldStore({ ...built, terrainAreas: [...built.terrainAreas, ...sidewalks], paths: [...built.paths, ...approaches] })
-  const snapshot = district.getSnapshot()
-  const trees = planWoodland(snapshot, doc.terrainAreas[0].id, { seed: rng.int(0, 0xffffffff), count: size.trees - 2, species: 'mixed' })
-  // Keep a trace of riverside greenery even where the dense district leaves little room for large woodland models.
-  for (const x of [Math.round(width * 0.29), Math.round(width * 0.77)]) {
-    const y = height - 2140
-    if (trees.some(tree =>
-      Math.hypot(tree.positionMm.x - x, tree.positionMm.y - y) < 1100 + Math.hypot(tree.sizeMm.width, tree.sizeMm.depth) * (tree.scale ?? 1) / 2)) continue
-    trees.push({
-      floorId, category: 'broadleaf-tree', name: '河堤阔叶树', positionMm: { x, y }, sizeMm: { width: 1450, depth: 1330, height: 2600 },
-      elevationMm: 0, rotationDeg: rng.int(0, 359), layer: 'canopy', visibility: 'public', volumeKind: 'tree', modelSeed: rng.pick(FILL_MODEL_SEEDS),
-    })
+  let result = { ...built, terrainAreas: [...built.terrainAreas, ...sidewalks], paths: [...built.paths, ...approaches] }
+  if (scene.depth !== 'basic') {
+    const district = new WorldStore(result)
+    const snapshot = district.getSnapshot()
+    const trees = planWoodland(snapshot, doc.terrainAreas[0].id, { seed: rng.int(0, 0xffffffff), count: size.trees - 2, species: 'mixed' })
+    // Keep riverside greenery even where the dense district leaves little room for large trees.
+    for (const x of [Math.round(width * 0.29), Math.round(width * 0.77)]) {
+      const y = height - 2140
+      if (trees.some(tree =>
+        Math.hypot(tree.positionMm.x - x, tree.positionMm.y - y) < 1100 + sceneryRadius(tree))) continue
+      const willow = storybook && x > mid
+      trees.push({
+        floorId, category: willow ? 'willow-tree' : 'broadleaf-tree', name: willow ? '河堤金叶柳' : '河堤阔叶树',
+        positionMm: { x, y }, sizeMm: { width: 1450, depth: 1330, height: 2600 },
+        elevationMm: 0, rotationDeg: rng.int(0, 359), layer: 'canopy', visibility: 'public', volumeKind: 'tree', modelSeed: rng.pick(FILL_MODEL_SEEDS),
+      })
+    }
+    const greenery = court
+      ? [...trees.filter(tree => !pointInPolygonMm(tree.positionMm, court)
+        && distanceToGreenEdge(tree.positionMm, court) > sceneryRadius(tree) + 300), ...bridgeGreenScenery(floorId, court, snapshot.paths)]
+      : trees
+    if (district.addPropsBatch(greenery, { requireAll: true }).length !== greenery.length) throw new Error('街区景物无法落地。')
+    addRiversideScenery(district, floorId, width, height, waterY, court)
+    result = district.getSnapshot()
   }
-  const greenery = court
-    ? [...trees.filter(tree => !pointInPolygonMm(tree.positionMm, court)
-      && distanceToGreenEdge(tree.positionMm, court) > sceneryRadius(tree) + 300), ...bridgeGreenScenery(floorId, court, snapshot.paths)]
-    : trees
-  if (district.addPropsBatch(greenery, { requireAll: true }).length !== greenery.length) throw new Error('街区景物无法落地。')
-  addRiversideScenery(district, floorId, width, height, waterY, court)
-  const result = district.getSnapshot()
   scene.doc = {
     ...result,
     ...(result.environment.timeOfDay === 'noon' && {
@@ -291,12 +321,7 @@ function generateTerracedDistrict(scene: ScenePlan) {
   }
 }
 
-/** The same two planners as the brush tools, with a reserved crossroads and a dry approach to the bridge. */
-export function generateStreet(scene: ScenePlan) {
-  if (scene.doc.packId === 'fantasy-medieval') {
-    generateTerracedDistrict(scene)
-    return
-  }
+function generateDetachedDistrict(scene: ScenePlan) {
   const { rng, theme, doc, floorId } = scene
   const [width, height, trees] = { small: [36000, 38000, 16], medium: [54000, 41000, 38], large: [74000, 62000, 76] }[scene.size]
   const industrial = theme.industrial
@@ -319,7 +344,8 @@ export function generateStreet(scene: ScenePlan) {
   const tail = { x: mid, y: waterY + bank + 900 }
   doc.paths.push(
     { ...road, id: 'bridge-lane', centerlineMm: [{ x: mid, y: 1500 }, head] },
-    { ...road, id: 'river-bridge', kind: 'bridge', material: 'bridge-timber', centerlineMm: [head, tail], elevationMm: 200, widthMm: 2900 },
+    { ...road, id: 'river-bridge', kind: 'bridge', material: doc.packId === 'modern-urban' ? 'stone-floor' : 'bridge-timber',
+      centerlineMm: [head, tail], elevationMm: 200, widthMm: 2900 },
     { ...road, id: 'southern-road', centerlineMm: [tail, { x: mid, y: height - 1500 }] },
   )
   const streets = scene.size === 'large' ? [13600, 35300] : [14200]
@@ -346,9 +372,23 @@ export function generateStreet(scene: ScenePlan) {
     approaches.push(...lots.map(lot => entrancePath(lot, road)))
   }
   const built = store.getSnapshot()
-  const district = new WorldStore({ ...built, paths: [...built.paths, ...approaches] })
+  const layout = { ...built, paths: [...built.paths, ...approaches] }
+  if (scene.depth === 'basic') {
+    scene.doc = layout
+    return
+  }
+  const district = new WorldStore(layout)
   const forest = planWoodland(district.getSnapshot(), doc.terrainAreas[0].id,
     { seed: rng.int(0, 0xffffffff), count: trees, species: 'mixed' })
   if (district.addPropsBatch(forest, { requireAll: true }).length !== forest.length) throw new Error('街区树木无法落地。')
   scene.doc = district.getSnapshot()
+}
+
+/** Keep the same reservations (including bridge lamps) and layout random draws at every depth. */
+export function generateStreet(scene: ScenePlan) {
+  if (scene.streetLayout === 'terraced') generateTerracedDistrict(scene)
+  else generateDetachedDistrict(scene)
+  if (scene.depth === 'basic') scene.doc = withoutStreetDetail(scene.doc)
+  scene.doc = nameRiverside(scene.doc, scene.depth === 'basic')
+  if (scene.depth === 'detailed') scene.doc = furnishStreetInteriors(scene.doc, scene.seed, scene.theme.colors)
 }

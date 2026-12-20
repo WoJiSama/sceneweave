@@ -1,116 +1,288 @@
-import { useEffect, useMemo, useState } from 'react'
-import { filterWorldForAudience, getTacticalGrid, type BoundsMm, type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
+import { Copy, Download } from 'lucide-react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { collectMapLabels, getTacticalGrid, measureGridBounds, type Audience, type BoundsMm, type MapLabelMode, type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
 import { getPlayerEntrances2D, renderWorldView2DToCanvas } from '@sceneweave/render-canvas2d'
-import { ExportExtensionStatus, newPlayerExportName, StudioDialog, useDocumentExtensionsReady } from './StudioModals.js'
+import { downloadBlob } from './download-blob.js'
 import { ExportCrop } from './ExportCrop.js'
 import { formatSize } from './MapUnits.js'
-import type { StudioExtensionHost } from './extension-host.js'
+import { composeMapImage, encodeMapImage } from './map-image-layout.js'
 import './player-image.css'
 
-interface PlayerImageProps {
-  doc: WorldDocumentV2
-  extensionHost: StudioExtensionHost
-  floorId: string
-  bounds?: BoundsMm
-  onClose: () => void
+type ImageScope = 'floor' | 'viewport' | 'crop' | 'region'
+const legendOrder = new Intl.Collator('zh-CN', { numeric: true })
+
+interface ImageOptions {
+  longEdgePx: number
+  transparentBackground: boolean
+  pad: boolean
 }
 
-export default function PlayerImageDialog({ doc, extensionHost, floorId, bounds, onClose }: PlayerImageProps) {
-  const extensions = useDocumentExtensionsReady(extensionHost, doc)
-  const { readiness, registryRevision } = extensions
-  const filtered = useMemo(() => readiness === 'ready' ? filterWorldForAudience(doc, 'player', floorId) : null,
-    [doc, floorId, readiness, registryRevision])
-  if (!filtered) return <StudioDialog title="玩家图预览" onClose={onClose}>
-    <ExportExtensionStatus {...extensions} />
-  </StudioDialog>
-  return <PlayerImagePreview filtered={filtered} bounds={bounds} onClose={onClose} />
+export function RasterExportSettings({ options, onChange, canPad }: {
+  options: ImageOptions; onChange: (options: ImageOptions) => void; canPad: boolean
+}) {
+  return <>
+    <label className="sw-field"><span>长边分辨率</span>
+      <select value={options.longEdgePx} onChange={event => onChange({ ...options, longEdgePx: Number(event.currentTarget.value) })}>
+        {[1024, 2048, 4096].map(size => <option key={size} value={size}>{size} px</option>)}
+      </select>
+    </label>
+    <div className="sw-export-checks">
+      <label><input type="checkbox" checked={options.transparentBackground}
+        onChange={event => onChange({ ...options, transparentBackground: event.currentTarget.checked })} />透明背景</label>
+      {canPad && <label><input type="checkbox" checked={options.pad}
+        onChange={event => onChange({ ...options, pad: event.currentTarget.checked })} />仅导出时补齐整格</label>}
+    </div>
+  </>
 }
 
-function PlayerImagePreview({ filtered, bounds, onClose }: Pick<PlayerImageProps, 'bounds' | 'onClose'> & { filtered: WorldViewV2 }) {
+interface ImagePanelProps {
+  active: boolean
+  audience: Audience
+  view: WorldViewV2 | null
+  initialBounds?: BoundsMm
+  viewportBounds?: BoundsMm
+  regions?: WorldDocumentV2['regions']
+  filename: string
+  options: ImageOptions
+  onOptionsChange: (options: ImageOptions) => void
+}
+
+export default function PlayerImagePanel({ active, audience, view, initialBounds, viewportBounds, regions, filename, options, onOptionsChange }: ImagePanelProps) {
   const [style, setStyle] = useState<'map' | 'lineArt' | 'tactical'>('map')
-  const [showGrid, setGrid] = useState(true)
-  const [longEdgePx, setSize] = useState(2048)
-  const [filename] = useState(newPlayerExportName)
-  const [entranceOpeningId, setEntranceOpeningId] = useState('')
-  const entrances = useMemo(() => getPlayerEntrances2D(filtered), [filtered])
-  const grid = getTacticalGrid(filtered)
-  const [crop, setCrop] = useState(bounds)
+  const [showGrid, setShowGrid] = useState(true)
+  const [showRoofs, setShowRoofs] = useState<boolean>()
+  const [labelMode, setLabelMode] = useState<MapLabelMode>('auto')
+  const [scope, setScope] = useState<ImageScope>(initialBounds ? 'crop' : 'floor')
+  const [crop, setCrop] = useState(initialBounds)
+  const [regionId, setRegionId] = useState('')
   const [draft, setDraft] = useState<BoundsMm | null>(null)
-  const frame = crop ?? filtered.boundsMm
-  const editing = !!draft
-  const styled = useMemo(() => style === 'lineArt'
-    ? { ...filtered, environment: { ...filtered.environment, artStyle2D: 'lineArt' as const } }
-    : filtered, [filtered, style])
-  const request = useMemo(() => ({
-    view: styled, options: { boundsMm: frame, showGrid: showGrid && grid.kind !== 'none', longEdgePx,
-      tacticalContrast: style === 'tactical', entranceOpeningId },
-  }), [styled, frame, showGrid, grid.kind, longEdgePx, style, entranceOpeningId])
-  const [output, setOutput] = useState<{ request: typeof request; url?: string; error?: string } | null>(null)
-  // The exact encoded bitmap on screen is the download. Discard stale work after changing any setting.
-  useEffect(() => {
-    if (editing) return
+  const [entranceOpeningId, setEntranceOpeningId] = useState('')
+  const [decoratedFrame, setDecoratedFrame] = useState(false)
+  const [title, setTitle] = useState('')
+  const [legend, setLegend] = useState(false)
+  const [north, setNorth] = useState(false)
+  const [scale, setScale] = useState(false)
+  const [settingsAudience, setSettingsAudience] = useState(audience)
+  // Reset audience-specific input before committing a new preview request.
+  if (settingsAudience !== audience) {
+    setSettingsAudience(audience)
+    setScope('floor')
+    setCrop(undefined)
+    setDraft(null)
+    setRegionId('')
+    setEntranceOpeningId('')
+    setTitle('')
+  }
+  const entranceList = useMemo(() => view ? getPlayerEntrances2D(view) : [], [view])
+  const grid = useMemo(() => getTacticalGrid(view ?? {}), [view])
+  const secret = audience === 'gm' ? '（含秘密）' : ''
+  const showBuildingRoofs = style !== 'tactical' && (showRoofs ?? !!view?.rooms.some(room => room.address))
+  const currentRegion = scope === 'region' && regions?.find(region => region.id === regionId)
+  const activeScope = scope === 'region' && !currentRegion ? 'floor' : scope
+  const bounds = (activeScope === 'crop' ? crop : activeScope === 'viewport' ? viewportBounds
+    : currentRegion ? currentRegion.boundsMm : undefined) ?? view?.boundsMm
+  const padding = useMemo(() => options.pad && grid.kind === 'square' && bounds
+    ? measureGridBounds(bounds, grid) : null, [bounds, grid, options.pad])
+  const frame = padding ? padding.paddedBoundsMm : bounds
+  const request = useMemo(() => active && !draft && view && frame && bounds ? {
+    source: bounds === view.boundsMm && style !== 'lineArt' ? view : {
+      ...view,
+      // The map is clipped to the selection before padding. Surrounding content stays outside the raster.
+      boundsMm: bounds,
+      environment: style === 'lineArt' ? { ...view.environment, artStyle2D: 'lineArt' as const } : view.environment,
+    },
+    raster: {
+      boundsMm: frame,
+      longEdgePx: options.longEdgePx,
+      transparentBackground: options.transparentBackground,
+      showGrid: showGrid && grid.kind !== 'none',
+      tacticalContrast: style === 'tactical',
+      labelMode,
+      entranceOpeningId: labelMode !== 'none' && entranceList.some(entry => entry.id === entranceOpeningId) ? entranceOpeningId : undefined,
+      showBuildingRoofs,
+    },
+    layout: {
+      frame: decoratedFrame, title: title.trim(), north, scale,
+      legend: legend && labelMode !== 'none' ? Array.from(new Set(collectMapLabels(view, bounds)
+        .filter(entry => labelMode === 'full' || entry.name)
+        .sort((a, b) => Number(b.landmark) - Number(a.landmark) || Number(!!b.name) - Number(!!a.name)
+          || legendOrder.compare(a.name || a.address, b.name || b.address))
+        .map(entry => [entry.name, entry.address].filter(Boolean).join(' · ')))) : [],
+    },
+  } : null, [active, draft, view, frame, bounds, style, options.longEdgePx, options.transparentBackground, showGrid,
+    grid.kind, labelMode, entranceList, entranceOpeningId, showBuildingRoofs, decoratedFrame, title, legend, north, scale])
+  const [output, setOutput] = useState<{ request: typeof request; image?: {
+    url: string; blob: Blob; canvas: HTMLCanvasElement
+  }; error?: string } | null>(null)
+  const [action, setAction] = useState<{ request: typeof request; status?: string; error?: string } | null>(null)
+  const canAct = useRef<typeof request>(null)
+
+  useLayoutEffect(() => {
+    if (!request) return
     let live = true
     let url: string | undefined
-    void renderWorldView2DToCanvas(request.view, request.options).then(canvas => {
-      if (!live) return
-      canvas.toBlob(blob => {
+    canAct.current = request
+    const timer = window.setTimeout(async () => {
+      try {
+        const map = await renderWorldView2DToCanvas(request.source, request.raster)
         if (!live) return
-        if (!blob) return setOutput({ request, error: '无法生成 PNG，请降低分辨率。' })
+        const canvas = composeMapImage(map, request.raster.boundsMm, request.layout)
+        const blob = await encodeMapImage(canvas, 'png')
+        if (!live) return
         url = URL.createObjectURL(blob)
-        setOutput({ request, url })
-      }, 'image/png')
-    }).catch(() => {
-      if (live) setOutput({ request, error: '无法生成玩家图，请检查素材或降低分辨率。' })
-    })
+        setOutput({ request, image: { url, blob, canvas } })
+      } catch {
+        if (live) setOutput({ request, error: '无法生成图片，请检查素材或降低分辨率。' })
+      }
+    }, 80)
     return () => {
       live = false
+      canAct.current = null
+      window.clearTimeout(timer)
       if (url) URL.revokeObjectURL(url)
     }
-  }, [request, editing])
+  }, [request])
+
   const result = output?.request === request ? output : null
-  if (draft) return <StudioDialog title="玩家图预览" onClose={onClose}>
-    <div className="sw-map-settings">
-      <ExportCrop view={styled} bounds={draft} regionEditor onChange={box => setDraft(box ?? filtered.boundsMm)} />
-      <div className="sw-modal-actions">
-        <p>{formatSize(draft.width, draft.height, grid)}</p>
-        <button type="button" className="sw-button" onClick={() => setDraft(null)}>取消框选</button>
-        <button type="button" className="sw-button sw-button-primary"
-          onClick={() => { setCrop(draft); setDraft(null) }}>预览选区</button>
+  const rendered = result?.image
+  const notice = action?.request === request ? action : null
+
+  async function copyImage() {
+    if (!rendered || canAct.current !== request) return
+    setAction(null)
+    try {
+      if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') throw new Error()
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': rendered.blob })])
+      if (canAct.current === request) setAction({ request, status: `已复制图片${secret}。` })
+    } catch {
+      if (canAct.current === request) setAction({ request, error: '当前浏览器无法复制图片，请保存 PNG。' })
+    }
+  }
+
+  async function saveWebP() {
+    if (!rendered || canAct.current !== request) return
+    setAction(null)
+    try {
+      const blob = await encodeMapImage(rendered.canvas, 'webp')
+      if (canAct.current !== request) return
+      downloadBlob(blob, `${filename}-2d.webp`)
+      setAction({ request, status: `已开始保存 WebP${secret}。` })
+    } catch {
+      if (canAct.current === request) setAction({ request, error: '浏览器无法保存 WebP，请保存 PNG。' })
+    }
+  }
+
+  if (!active || !view || !bounds) return null
+  return <div className="sw-export-image-layout">
+    <div className="sw-export-preview-column">
+      {draft ? <>
+        <ExportCrop view={view} bounds={draft} regionEditor onChange={box => setDraft(box ?? view.boundsMm)} />
+        <div className="sw-modal-actions">
+          <button type="button" className="sw-button" onClick={() => setDraft(null)}>取消框选</button>
+          <button type="button" className="sw-button sw-button-primary" onClick={() => {
+            setScope('crop')
+            setCrop(draft)
+            setDraft(null)
+          }}>预览选区{secret}</button>
+        </div>
+      </> : <>
+        <div className="sw-player-image">
+          {rendered ? <img src={rendered.url} alt={secret ? `主持人版地图${secret}` : '玩家版地图'} />
+            : !frame ? <p role="alert">输出超出有效尺寸，请取消补边。</p>
+              : result?.error ? <p role="alert">{result.error}</p> : <p role="status">正在生成图片{secret}…</p>}
+        </div>
+        {frame && <p className="sw-export-metric">图片范围 {formatSize(frame.width, frame.height, grid, 'm')}
+          {grid.kind === 'square' && ` · ${formatSize(frame.width, frame.height, grid, 'cell')} · 约 ${Number((options.longEdgePx * grid.sizeMm / Math.max(frame.width, frame.height)).toFixed(2))} px / 格`}
+        </p>}
+      </>}
+      <div className="sw-export-image-actions">
+        <button type="button" className="sw-button sw-button-primary" disabled={!rendered} onClick={() => void copyImage()}>
+          <Copy size={16} aria-hidden="true" />复制图片{secret}
+        </button>
+        <a role="link" className="sw-button sw-player-download" href={rendered?.url} aria-disabled={!rendered}
+          download={`${filename}-2d.png`}>保存 PNG{secret}</a>
+        <button type="button" className="sw-button" disabled={!rendered} onClick={() => void saveWebP()}>保存 WebP{secret}</button>
       </div>
+      {notice?.error && <p className="sw-error-banner" role="alert">{notice.error}</p>}
+      {notice?.status && <p className="sw-modal-status" role="status">{notice.status}</p>}
     </div>
-  </StudioDialog>
-  return <StudioDialog title="玩家图预览" onClose={onClose} className="sw-player-image-dialog">
-    <div className="sw-map-settings">
-      <div className="sw-modal-actions">
-        <label className="sw-check"><input type="checkbox" checked={style === 'lineArt'}
-          onChange={event => setStyle(event.currentTarget.checked ? 'lineArt' : 'map')} />简明线稿</label>
-        <label className="sw-check"><input type="checkbox" checked={style === 'tactical'}
-          onChange={event => setStyle(event.currentTarget.checked ? 'tactical' : 'map')} />战术高对比</label>
-        {grid.kind !== 'none' && <label className="sw-check"><input type="checkbox" checked={showGrid}
-          onChange={event => setGrid(event.currentTarget.checked)} />显示战术网格</label>}
-        <select aria-label="图片长边" value={longEdgePx} onChange={event => setSize(Number(event.currentTarget.value))}>
-          {[1024, 2048, 4096].map(size => <option key={size} value={size}>{size} px</option>)}
-        </select>
-        {entrances.length > 0 && <label className="sw-player-entrance">标记入口
-          <select value={entranceOpeningId} onChange={event => setEntranceOpeningId(event.currentTarget.value)}>
+
+    <div className="sw-export-image-settings">
+      <fieldset disabled={!!draft}>
+        <legend>范围</legend>
+        <label className="sw-field"><span>图片范围</span>
+          <select value={activeScope} onChange={event => {
+            const next = event.currentTarget.value as ImageScope
+            if (next === 'crop') setDraft(crop ?? bounds)
+            else {
+              setScope(next)
+              if (next === 'region' && !regionId) setRegionId(regions?.[0]?.id ?? '')
+            }
+          }}>
+            <option value="floor">当前楼层</option>
+            {viewportBounds && <option value="viewport">当前平面画面</option>}
+            <option value="crop">框选区域</option>
+            {!!regions?.length && <option value="region">已存区域</option>}
+          </select>
+        </label>
+        <button type="button" className="sw-button" onClick={() => setDraft(bounds)}>
+          {activeScope === 'crop' ? '调整选区' : '框选局部图片'}
+        </button>
+        {!!regions?.length && <label className="sw-field"><span>已存区域</span>
+          <select value={currentRegion ? currentRegion.id : ''} onChange={event => {
+            setRegionId(event.currentTarget.value)
+            setScope(event.currentTarget.value ? 'region' : 'floor')
+          }}>
+            <option value="">选择区域</option>
+            {regions.map(region => <option key={region.id} value={region.id}>{region.name}</option>)}
+          </select>
+        </label>}
+      </fieldset>
+      <fieldset disabled={!!draft}>
+        <legend>画面</legend>
+        <RasterExportSettings options={options} onChange={onOptionsChange} canPad={grid.kind === 'square'} />
+        <label className="sw-field"><span>标注</span>
+          <select value={labelMode} onChange={event => setLabelMode(event.currentTarget.value as MapLabelMode)}>
+            <option value="auto">自动</option>
+            <option value="full">完整门牌</option>
+            <option value="none">无字</option>
+          </select>
+        </label>
+        <div className="sw-export-checks">
+          {grid.kind !== 'none' && <label><input type="checkbox" checked={showGrid}
+            onChange={event => setShowGrid(event.currentTarget.checked)} />显示战术网格</label>}
+          <label><input type="checkbox" checked={showBuildingRoofs} disabled={style === 'tactical'}
+            onChange={event => setShowRoofs(event.currentTarget.checked)} />显示屋顶</label>
+          <label><input type="checkbox" checked={style === 'lineArt'}
+            onChange={event => setStyle(event.currentTarget.checked ? 'lineArt' : 'map')} />简明线稿</label>
+          <label><input type="checkbox" checked={style === 'tactical'}
+            onChange={event => setStyle(event.currentTarget.checked ? 'tactical' : 'map')} />战术高对比</label>
+        </div>
+        {entranceList.length > 0 && <label className="sw-field"><span>标记入口</span>
+          <select disabled={labelMode === 'none'} value={entranceList.some(entry => entry.id === entranceOpeningId) ? entranceOpeningId : ''}
+            onChange={event => setEntranceOpeningId(event.currentTarget.value)}>
             <option value="">不标记</option>
-            {entrances.map(({ id, positionMm }, index) => <option key={id} value={id}>
+            {entranceList.map(({ id, positionMm }, index) => <option key={id} value={id}>
               门 {index + 1} · ({Number((positionMm.x / 1000).toFixed(2))}, {Number((positionMm.y / 1000).toFixed(2))}) m
             </option>)}
           </select>
         </label>}
-      </div>
-      <div className="sw-player-image">
-        {result?.url ? <img src={result.url} alt="玩家版地图" /> : result?.error ? <p role="alert">{result.error}</p> : <p role="status">正在生成玩家图…</p>}
-      </div>
-      <div className="sw-modal-actions">
-        <p>{crop ? '选定区域' : '当前楼层'} · {formatSize(frame.width, frame.height, grid)}</p>
-        <button type="button" className="sw-button"
-          onClick={() => { setOutput(null); setDraft(frame) }}>{crop ? '调整选区' : '框选玩家图'}</button>
-        {crop && <button type="button" className="sw-button" onClick={() => setCrop(undefined)}>恢复全层</button>}
-        <a role="link" className="sw-button sw-button-primary sw-player-download" href={result?.url}
-          aria-disabled={!result?.url} download={`${filename}-2d.png`}>下载玩家图 PNG</a>
-      </div>
+        {padding && <span className="sw-export-metric">实际补边 · 左 {padding.paddingMm.left} mm · 右 {padding.paddingMm.right} mm
+          {' · '}上 {padding.paddingMm.top} mm · 下 {padding.paddingMm.bottom} mm</span>}
+      </fieldset>
+      <fieldset disabled={!!draft}>
+        <legend>排版</legend>
+        <label className="sw-field"><span>公开标题</span>
+          <input type="text" value={title} maxLength={80} placeholder="留空则省略标题" onChange={event => setTitle(event.currentTarget.value)} />
+        </label>
+        <div className="sw-export-checks">
+          <label><input type="checkbox" checked={decoratedFrame} onChange={event => setDecoratedFrame(event.currentTarget.checked)} />图框</label>
+          <label><input type="checkbox" checked={legend && labelMode !== 'none'} disabled={labelMode === 'none'}
+            onChange={event => setLegend(event.currentTarget.checked)} />图例</label>
+          <label><input type="checkbox" checked={north} onChange={event => setNorth(event.currentTarget.checked)} />指北针</label>
+          <label><input type="checkbox" checked={scale} onChange={event => setScale(event.currentTarget.checked)} />比例尺</label>
+        </div>
+      </fieldset>
     </div>
-  </StudioDialog>
+  </div>
 }

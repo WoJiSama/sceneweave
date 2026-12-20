@@ -1,10 +1,12 @@
 import type * as THREE from 'three'
-import type { FacadeStyle3D, PropCategory, ThemePack3D, WallStyleKind } from '@sceneweave/core'
+import { themePlanAppearance, type FacadeStyle3D, type PropCategory, type ThemePack3D, type WallStyleKind } from '@sceneweave/core'
 import { getModernUrbanAtmosphere } from './atmosphere.js'
 import { buildModernUrbanProp } from './props.js'
 import { createModernUrbanTextures } from './textures.js'
 
 const litProps: ReadonlySet<PropCategory> = new Set(['lantern', 'street-lamp', 'campfire', 'brazier', 'candle-cluster'])
+const plan = themePlanAppearance('modern-urban')
+const cladding = ['#c3c7c8', '#9fadb8', '#ded6c8', '#b7babc'] as const
 
 const facadeStyles: Record<WallStyleKind, FacadeStyle3D> = {
   'tavern-masonry': {
@@ -57,6 +59,11 @@ export function createModernUrbanPack(): ThemePack3D<typeof THREE, THREE.Object3
       foliage: ['#689548', '#7e9851', '#929754'],
     },
     getSurfaceMaterial: textures.getSurfaceMaterial,
+    getTownGroundMaterial: (three, category) => {
+      if (category === 'path-gravel' || category === 'path-cobble') return textures.getStreetMaterial(three, category)
+      const color = plan.surfaces?.[category]?.[0]
+      return color ? { color, roughness: .88, metalness: 0 } : undefined
+    },
     getRoofMaterial: textures.getRoofMaterial,
     getWallMaterials: textures.getWallMaterials,
     getFacadeStyle: style => facadeStyles[style],
@@ -64,7 +71,16 @@ export function createModernUrbanPack(): ThemePack3D<typeof THREE, THREE.Object3
       windowStyle: 'modern-panel', storeyTrim: 'metal-band', cornerStyle: 'flat-pilaster',
       terraceRailing: 'glass-panel', stairhouseStyle: 'flat-box',
     }),
-    getBridgeStyle: () => ({ railingStyle: 'metal', stoneAbutments: false }),
+    getTownMaterials: (three, style, tone, context) => ({
+      wall: textures.getWallMaterials(three, style).exterior,
+      upperWall: { color: cladding[(context?.variant ?? 0) % cladding.length], roughness: .7, metalness: .08 },
+      roof: { color: plan.roof[tone], roughness: .8, metalness: .11 },
+      terrace: { color: '#b7bfc1', roughness: .84, metalness: 0 },
+      trimColor: '#4f6475', sillColor: '#b9bfc3', doorColor: '#57778a', glassColor: '#91bbcf', ironColor: '#495e70',
+    }),
+    getBridgeStyle: () => ({
+      railingStyle: 'metal', railingColor: plan.bridgeRails, archRiseMm: 1250, deckStyle: 'solid', stoneAbutments: false,
+    }),
     // The utility enclosure has a separate line mesh for its chain-link fence.
     canShareSeededModel: prop => prop.category !== 'iron-cage' && !litProps.has(prop.category),
     buildProp: buildModernUrbanProp,

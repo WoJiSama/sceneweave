@@ -78,8 +78,10 @@ interface Gltf {
 }
 
 async function exportGlb(page: Page, audience: 'gm' | 'player'): Promise<Gltf> {
-  const dialog = page.getByRole('dialog', { name: '导出场景' })
+  const dialog = page.getByRole('dialog', { name: '导出' })
   await dialog.getByRole('radio', { name: audience === 'gm' ? /主持人视角/ : /玩家视角/ }).check()
+  await dialog.getByRole('button', { name: '其他格式' }).click()
+  await dialog.getByRole('combobox', { name: '格式', exact: true }).selectOption('glb')
   const failure = dialog.getByRole('alert').filter({ hasText: '导出 GLB失败' })
   const [download] = await Promise.all([
     Promise.race([

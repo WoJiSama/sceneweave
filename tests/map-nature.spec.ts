@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { chooseMapTool, openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint, openStudioPanel } from './home-actions'
 
 type MetrePoint = readonly [number, number]
 const width = 12
@@ -59,8 +59,8 @@ async function editorPixel(page: Page, location: MetrePoint) {
 }
 
 async function playerImagePixel(page: Page, point: MetrePoint) {
-  await button(page, '玩家图').click()
-  const dialog = page.getByRole('dialog', { name: '玩家图预览' })
+  await button(page, '导出').click()
+  const dialog = page.getByRole('dialog', { name: '导出' })
   const image = dialog.getByAltText('玩家版地图')
   await expect(image).toBeVisible()
   const pixel = await image.evaluate(async (element: HTMLImageElement, unitPoint) => {
@@ -70,7 +70,7 @@ async function playerImagePixel(page: Page, point: MetrePoint) {
     ctx.drawImage(element, Math.floor(element.naturalWidth * unitPoint[0]), Math.floor(element.naturalHeight * unitPoint[1]), 1, 1, 0, 0, 1, 1)
     return Array.from(ctx.getImageData(0, 0, 1, 1).data)
   }, [point[0] / width, point[1] / height])
-  await expect(dialog.getByRole('link', { name: '下载玩家图 PNG' })).toHaveAttribute('href', await image.getAttribute('src') ?? '')
+  await expect(dialog.getByRole('link', { name: '保存 PNG' })).toHaveAttribute('href', await image.getAttribute('src') ?? '')
   await dialog.getByRole('button', { name: '关闭', exact: true }).click()
   return pixel
 }
@@ -108,7 +108,7 @@ test('edits the current floor, keeps a single brush edit, and shares seasons wit
   await panel.getByText('植被、风与地表状态', { exact: true }).click()
   await editNumber(panel, '草高（米） 精确值', 0.8)
   await panel.getByLabel('草尖颜色').fill('#d9a852')
-  await tabs(page).getByRole('button', { name: '场景', exact: true }).click()
+  await openStudioPanel(page, '场景')
   await page.getByRole('combobox', { name: '季节', exact: true }).selectOption('summer')
   await tabs(page).getByRole('button', { name: '返回工具', exact: true }).click()
   await expect(panel.getByLabel('地表季节')).toHaveValue('summer')

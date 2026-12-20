@@ -28,11 +28,8 @@ async function readBlueprint(page: Page): Promise<WorldDocumentV2> {
 }
 
 async function downloadProjectFiles(page: Page) {
-  await page.getByRole('button', { name: '导出', exact: true }).click()
-  const exporter = page.getByRole('dialog', { name: '导出场景' })
-  await exporter.getByRole('radio', { name: /主持人视角/ }).check()
   const [download] = await Promise.all([
-    page.waitForEvent('download'), exporter.getByRole('button', { name: /完整可编辑工程包/ }).click(),
+    page.waitForEvent('download'), page.getByRole('button', { name: '备份工程' }).click(),
   ])
   return unzipSync(await readFile(await download.path()))
 }

@@ -1,14 +1,14 @@
-import { Box, Camera, Copy, Download, FileArchive, FileCode, ImageDown, LoaderCircle, Map, X } from 'lucide-react'
+import { Box, Camera, Copy, Download, FileArchive, FileCode, LoaderCircle, Map, X } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
-import { filterWorldForAudience, getTacticalGrid, measureGridBounds, parseWorldBlueprint, serializeWorldBlueprint, type Audience, type BoundsMm, type WorldDocumentV2 } from '@sceneweave/core'
+import { filterWorldForAudience, getTacticalGrid, parseWorldBlueprint, serializeWorldBlueprint, type Audience, type WorldDocumentV2 } from '@sceneweave/core'
 import { buildEchoisBlueprint, buildScene3DBundle } from '@sceneweave/exporters'
 import { prepareUvtt, UvttProof } from './UvttProof.js'
-import { renderWorldView2DToCanvas } from '@sceneweave/render-canvas2d'
-import { exportProjectArchiveV2, validateProjectMedia } from '@sceneweave/storage'
+import PlayerImagePanel, { RasterExportSettings } from './PlayerImageDialog.js'
+import { validateProjectMedia } from '@sceneweave/storage'
 import type { StudioBlueprintModalProps, StudioExportModalProps } from './studio-types.js'
-import { ExportCrop } from './ExportCrop.js'
-import { formatSize, gridLabel } from './MapUnits.js'
+import { gridLabel } from './MapUnits.js'
+import { CREATION_THEME_LABELS } from './pack-registry.js'
 import type { StudioExtensionHost } from './extension-host.js'
 import { downloadBlob } from './download-blob.js'
 
@@ -116,15 +116,13 @@ export function ExportExtensionStatus({ readiness, retry }: ReturnType<typeof us
   </div>
 }
 
-function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capture3DReady,
+function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capture3DReady, initialBounds, viewportBounds,
   onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
   const [audience, setAudience] = useState<Audience>('player')
   const [playerName] = useState(newPlayerExportName)
-  const [longEdgePx, setLongEdgePx] = useState(2048)
-  const [showGrid, setShowGrid] = useState(true)
-  const [transparentBackground, setTransparentBackground] = useState(false)
-  const [crop, setCrop] = useState<BoundsMm | null>(null)
-  const [pad, setPad] = useState(false)
+  const [tab, setTab] = useState<'image' | 'other'>('image')
+  const [format, setFormat] = useState('uvtt')
+  const [imageOptions, setImageOptions] = useState({ longEdgePx: 2048, transparentBackground: false, pad: false })
   const [showProof, setShowProof] = useState(false)
   const [pending, setPending] = useState<string | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -150,7 +148,7 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
       return { view: null, issue: `无法准备当前楼层的导出视图。${messageOf(error)}` }
     }
   }, [doc, audience, activeFloorId, readiness, registryRevision])
-  const echois = useMemo(() => view ? buildEchoisBlueprint(view) : null, [view])
+  const echois = useMemo(() => view && tab === 'other' && format === 'echois' ? buildEchoisBlueprint(view) : null, [view, tab, format])
   const visibleOpenings = view?.walls.reduce((total, wall) => total + wall.openings.length, 0) ?? 0
   const isBusy = pending !== null
   const exportDisabled = isBusy || !view
@@ -159,20 +157,14 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
   const gmName = `sceneweave-${safeProjectName(doc.name)}-gm`
   const name = audience === 'player' ? playerName : gmName
   const privateLabel = audience === 'gm' ? '（含秘密）' : ''
-  const imageLabel = audience === 'player' ? '下载玩家图' : `下载主持人图${privateLabel}`
-  const rasterOptions = { longEdgePx, showGrid, transparentBackground }
   const grid = getTacticalGrid(view ?? {})
-  const contentBounds = view && (crop ?? view.boundsMm)
-  const gridPadding = contentBounds && grid.kind === 'square' ? measureGridBounds(contentBounds, grid) : null
-  const imageFrame = pad && gridPadding ? gridPadding.paddedBoundsMm : contentBounds
   const regions = audience === 'gm' ? doc.regions?.filter(region => region.floorId === activeFloorId) : undefined
-  const selectedRegion = regions?.findIndex(region => region.boundsMm === crop)
-  const uvtt = useMemo(() => view && prepareUvtt(view, longEdgePx, pad, transparentBackground),
-    [view, longEdgePx, pad, transparentBackground])
+  const { longEdgePx, pad, transparentBackground } = imageOptions
+  const uvtt = useMemo(() => view && tab === 'other' && format === 'uvtt' && prepareUvtt(view, longEdgePx, pad, transparentBackground),
+    [view, tab, format, longEdgePx, pad, transparentBackground])
 
   function selectAudience(next: Audience) {
     setAudience(next)
-    setCrop(null)
     setNotice(null)
   }
 
@@ -196,21 +188,6 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
       if (!blob) return '当前没有可截图的 3D 镜位。请在工作区切换到分屏或 3D 视图后重试。'
       if (active.current) downloadBlob(blob, filename)
       return `已开始下载 ${filename}`
-    })
-  }
-
-  function exportRaster(format: 'png' | 'webp') {
-    if (!view || !imageFrame) return
-    const mimeType = `image/${format}`
-    download(`导出 ${format === 'png' ? 'PNG' : 'WebP'}`, `${name}-2d.${format}`, async () => {
-      // Clip content to the selection before adding margins. A padded image must not expose its neighbours.
-      const clipped = crop ? { ...view, boundsMm: crop } : view
-      const canvas = await renderWorldView2DToCanvas(clipped, { ...rasterOptions, boundsMm: imageFrame })
-      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, mimeType, 0.94))
-      if (blob?.type !== mimeType) {
-        throw new Error(format === 'webp' ? '浏览器未能编码 WebP，可改用 PNG。' : '浏览器未能编码 PNG。')
-      }
-      return blob
     })
   }
 
@@ -282,18 +259,25 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
   }
 
   return (
-    <StudioDialog title="导出场景" onClose={() => {
+    <StudioDialog title="导出" className="sw-export-dialog" onClose={() => {
       active.current = false
       onClose()
     }}>
+      <div className="sw-export-tabs" role="group" aria-label="导出类别">
+        <button type="button" className="sw-button" aria-pressed={tab === 'image'} disabled={isBusy}
+          onClick={() => setTab('image')}>图片</button>
+        <button type="button" className="sw-button" aria-pressed={tab === 'other'} disabled={isBusy}
+          onClick={() => setTab('other')}>其他格式</button>
+      </div>
       <fieldset className="sw-export-audience" disabled={isBusy}>
-        <legend>导出受众</legend>
+        <legend>给谁看</legend>
         <div className="sw-segmented">
           <label><input type="radio" name={audienceGroupName} checked={audience === 'player'} onChange={() => selectAudience('player')} /> 玩家视角 · 防剧透</label>
           <label><input type="radio" name={audienceGroupName} checked={audience === 'gm'} onChange={() => selectAudience('gm')} /> 主持人视角 · 含秘密</label>
         </div>
       </fieldset>
-      {view && (
+      {audience === 'gm' && <p className="sw-export-private" role="status">主持人版含秘密，请确认分享对象。</p>}
+      {view && tab === 'other' && (
         <p className="sw-export-readout" role="status">
           可见房间 {view.rooms.length} · 可见门窗 {visibleOpenings} · {gridLabel(grid)}
         </p>
@@ -303,51 +287,33 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
       {pending && <p className="sw-busy" role="status"><LoaderCircle size={16} aria-hidden="true" /> 正在{pending}…</p>}
       <ModalNotice notice={notice} />
 
-      <fieldset className="sw-export-settings" disabled={exportDisabled}>
-        <legend>2D 战棋导出设置</legend>
-        <label>
-          长边分辨率
-          <select value={longEdgePx} onChange={event => setLongEdgePx(Number(event.currentTarget.value))}>
-            <option value={1024}>1024 px</option>
-            <option value={2048}>2048 px</option>
-            <option value={4096}>4096 px</option>
+      <PlayerImagePanel active={tab === 'image'} audience={audience} view={view} initialBounds={initialBounds} viewportBounds={viewportBounds}
+        regions={regions} filename={name} options={imageOptions} onOptionsChange={setImageOptions} />
+
+      {tab === 'other' && <section className="sw-export-other" aria-label="其他导出格式">
+        <label className="sw-field"><span>格式</span>
+          <select value={format} disabled={isBusy} onChange={event => {
+            setFormat(event.currentTarget.value)
+            setNotice(null)
+          }}>
+            <option value="uvtt">Universal VTT (.dd2vtt)</option>
+            <option value="capture">3D 当前镜位 PNG</option>
+            <option value="glb">标准 3D 模型 (.glb)</option>
+            <option value="bundle">3D 场景包 (.scene3d.json)</option>
+            <option value="echois">回声岛与 WorldKit</option>
+            {onExportFloor && <option value="floor">当前楼层地图包</option>}
           </select>
         </label>
-        <label><input type="checkbox" checked={showGrid && grid.kind !== 'none'} disabled={grid.kind === 'none'} onChange={event => setShowGrid(event.currentTarget.checked)} /> 显示战术网格</label>
-        <label><input type="checkbox" checked={transparentBackground} onChange={event => setTransparentBackground(event.currentTarget.checked)} /> 透明背景</label>
-        {grid.kind === 'square' && <label><input type="checkbox" checked={pad} onChange={event => setPad(event.currentTarget.checked)} /> 仅导出时补齐整格</label>}
-        {pad && gridPadding && <span className="sw-export-metric">实际补边 · 左 {gridPadding.paddingMm.left} mm · 右 {gridPadding.paddingMm.right} mm
-          {' · '}上 {gridPadding.paddingMm.top} mm · 下 {gridPadding.paddingMm.bottom} mm</span>}
-        {!!regions?.length && <label>已存区域
-          <select value={crop ? selectedRegion : ''}
-            onChange={event => setCrop(event.currentTarget.value ? regions[Number(event.currentTarget.value)].boundsMm : null)}>
-            <option value="">整层</option>
-            {crop && selectedRegion === -1 && <option value="-1" disabled>自定义范围</option>}
-            {regions.map((region, index) => <option key={region.id} value={index}>{region.name}</option>)}
-          </select>
-        </label>}
-        {view && <ExportCrop view={view} bounds={crop} onChange={setCrop} />}
-        {imageFrame ? <span className="sw-export-metric">图片范围 {formatSize(imageFrame.width, imageFrame.height, grid, 'm')}
-          {grid.kind === 'square' && ` · ${formatSize(imageFrame.width, imageFrame.height, grid, 'cell')}`}
-          {' · '}约 {Number((longEdgePx * grid.sizeMm / Math.max(imageFrame.width, imageFrame.height)).toFixed(2))} px / 格</span>
-          : view && <span role="alert">输出超出有效尺寸，请取消补边。</span>}
-      </fieldset>
-
-      <section className="sw-export-grid" aria-label="导出格式">
-        <article className="sw-export-card">
-          <h3><ImageDown size={18} aria-hidden="true" /> 2D 战棋地图</h3>
-          <p>按受众与上方分辨率导出正俯视高清地图。</p>
-          <div className="sw-export-card-actions">
-            <button type="button" className="sw-button" disabled={exportDisabled || !imageFrame} onClick={() => exportRaster('png')}>{imageLabel} PNG</button>
-            <button type="button" className="sw-button" disabled={exportDisabled || !imageFrame} onClick={() => exportRaster('webp')}>{imageLabel} WebP</button>
-          </div>
-        </article>
-        <article className="sw-export-card" data-proof={showProof}>
+        {format === 'uvtt' && <article className="sw-export-card" data-proof={showProof}>
           <h3><Map size={18} aria-hidden="true" /> Universal VTT (.dd2vtt)</h3>
           <p>整层无格底图、墙体视线、门窗和光源。每格 {grid.sizeMm / 1000} 米{uvtt && ` · ${uvtt.pixelsPerGrid} px`}。
             {grid.kind !== 'square' && 'UVTT 以等距方格表达坐标，目标平台需另设网格类型。'}</p>
           {!uvtt && view && <p className="sw-export-warning">无法按当前范围输出整像素格距，请提高分辨率或取消补边。</p>}
-          {showProof && uvtt && <UvttProof plan={uvtt} />}
+          <fieldset className="sw-export-settings" disabled={exportDisabled}>
+            <legend>UVTT 设置</legend>
+            <RasterExportSettings options={imageOptions} onChange={setImageOptions} canPad={grid.kind === 'square'} />
+          </fieldset>
+          {showProof && uvtt && <UvttProof key={audience} plan={uvtt} />}
           <div className="sw-export-card-actions">
             <button type="button" className="sw-button" disabled={exportDisabled || !uvtt} onClick={exportUvtt}>
               <Download size={16} aria-hidden="true" /> 导出 .dd2vtt{privateLabel}
@@ -355,30 +321,30 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
             <button type="button" className="sw-button" aria-expanded={showProof} disabled={exportDisabled || (!uvtt && !showProof)}
               onClick={() => setShowProof(!showProof)}>{showProof ? '收起核对' : '核对底图与墙线'}</button>
           </div>
-        </article>
-        <article className="sw-export-card">
+        </article>}
+        {format === 'capture' && <article className="sw-export-card">
           <h3><Camera size={18} aria-hidden="true" /> 3D 当前镜位 PNG</h3>
           <p>{!canCaptureAudience ? '请在工作区切换到所选受众，再打开导出面板截图。'
             : capture3DReady ? '从分屏或 3D 视图捕获当前镜位高清画面。' : '分屏或 3D 视图就绪后可截图。'}</p>
           <button type="button" className="sw-button" disabled={exportDisabled || !canCapture} onClick={exportCapture}>
             <Download size={16} aria-hidden="true" /> 导出 3D PNG{privateLabel}
           </button>
-        </article>
-        <article className="sw-export-card">
+        </article>}
+        {format === 'glb' && <article className="sw-export-card">
           <h3><Box size={18} aria-hidden="true" /> 标准 3D 模型 (.glb)</h3>
           <p>二进制 glTF 2.0 场景，兼容 Blender 与 3D VTT。</p>
           <button type="button" className="sw-button" disabled={exportDisabled} onClick={exportGlb}>
             <Download size={16} aria-hidden="true" /> 导出 .glb{privateLabel}
           </button>
-        </article>
-        <article className="sw-export-card">
+        </article>}
+        {format === 'bundle' && <article className="sw-export-card">
           <h3><FileCode size={18} aria-hidden="true" /> 3D 场景包 (.scene3d.json)</h3>
           <p>平台中立的声明式 3D 场景交换 JSON。</p>
           <button type="button" className="sw-button" disabled={exportDisabled} onClick={exportBundle}>
             <Download size={16} aria-hidden="true" /> 导出 .scene3d.json{privateLabel}
           </button>
-        </article>
-        <article className="sw-export-card">
+        </article>}
+        {format === 'echois' && <article className="sw-export-card">
           <h3>回声岛 3D 蓝图 (.echois.json)</h3>
           {echois && (
             <>
@@ -401,29 +367,21 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
               <FileArchive size={16} aria-hidden="true" /> WorldKit 发布包 (.worldkit-pack.zip){privateLabel}
             </button>
           </div>
-        </article>
-        {onExportFloor && <article className="sw-export-card">
+        </article>}
+        {format === 'floor' && onExportFloor && <article className="sw-export-card">
           <h3><FileArchive size={18} aria-hidden="true" /> 当前楼层地图包</h3>
           <p>选择玩家战术图或含秘密的主持人可编辑地图包。</p>
           <button type="button" className="sw-button" disabled={isBusy} onClick={onExportFloor}>单独打包当前楼层</button>
         </article>}
-        {audience === 'gm' && <article className="sw-export-card sw-export-archive">
-          <button
-            type="button" className="sw-button" disabled={isBusy}
-            onClick={() => download('导出工程包', `${gmName}.sceneweave2.zip`, () => bytesToBlob(exportProjectArchiveV2(doc), 'application/zip'))}
-          >
-            <FileArchive size={17} aria-hidden="true" /> 完整可编辑工程包 (.sceneweave2.zip){privateLabel}
-          </button>
-          <p className="sw-export-warning">含全部主持人秘密与内嵌素材。</p>
-        </article>}
-      </section>
+      </section>}
     </StudioDialog>
   )
 }
 
 const AI_BLUEPRINT_PROMPT = `为 Sceneweave 生成一张可编辑的 2D 战棋与 3D 沙盘地图。根据下方场景需求设计动线、地形、高差、道具和光源。只输出一个符合 WorldDocumentV2 的 JSON 对象。
 
-- 根对象包含 format "sceneweave-world"、schemaVersion 2、id、name、packId、environment、floors，以及 buildings、rooms、walls、terrainAreas、paths、props、lights、privacyMasks、notes 数组与 assets 对象。未使用的数组填 []，无素材时用 assets {} 并省略素材引用。packId 可用 fantasy-medieval 或 cyberpunk-industrial。
+- 根对象包含 format "sceneweave-world"、schemaVersion 2、id、name、packId、environment、floors，以及 buildings、rooms、walls、terrainAreas、paths、props、lights、privacyMasks、notes 数组与 assets 对象。未使用的数组填 []，无素材时用 assets {} 并省略素材引用。packId 可用 ${Object.keys(CREATION_THEME_LABELS).join('、')}。
+- 只给需要公开的房屋、道路、桥和地形填写 mapLabel {name,landmark?}。房屋门牌用 address {streetId,number}，引用同层道路的 id，门牌号用字符串。主持人线索不能写入公开标注。
 - 1m = 1000mm。平面点用 {x,y} 整数毫米，高程用 elevationMm，角度用度。范围与尺寸用正整数毫米。为实体分配唯一字符串 id，floorId 引用现有楼层。floors 至少一层，每层含 id、name、index、elevationMm、boundsMm {x,y,width,height}。
 - environment 含 timeOfDay (dawn/noon/dusk/night)、weather (clear/rain/snow/fog)、artStyle2D (original/handDrawn/tea/lineArt)、sunAzimuthDeg、sunElevationDeg。带 visibility 的实体用 public 或 gm。
 - 房间含 id、floorId、name、purpose、polygonMm（至少三个有序顶点）、elevationMm、floorMaterial、visibility，可填 buildingId。示例材质有 wood-floor、stone-floor、basalt-floor、ground-grass、ground-loam、water-stream、path-gravel、bridge-timber。

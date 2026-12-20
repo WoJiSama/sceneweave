@@ -4,6 +4,7 @@ import { readBuildingRoomOverrides, type BuildingRoomOverridesV2 } from './build
 import { layoutBuildingDetails } from './building-layout.js'
 import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js'
 import { publicTokenFootprint, usesAuthoredTokenTransform } from './map-token.js'
+import { mapLabelAnchor } from './map-labels.js'
 import { buildRecordsByEntityId, resolveWorldRelations } from './relations/index.js'
 import { getTacticalGrid } from './tactical-grid.js'
 import type {
@@ -514,6 +515,26 @@ export function filterWorldForAudience(
     privacyMasks,
     notes: audienceEntities(notes),
     assets: doc.assets,
+  }
+
+  // Never publish a masked sign through a street reference, a detached offset or a search result.
+  if (player) {
+    const hidden = (point: PointMm) => inHiddenRoom(point) || privacyMasks.some(mask => pointInResolvedMask(mask, point))
+    const covered = (place: Parameters<typeof mapLabelAnchor>[0]) =>
+      hidden(mapLabelAnchor(place, false)) || (!!place.mapLabel?.offsetMm && hidden(mapLabelAnchor(place)))
+    for (const place of [...preView.paths, ...preView.terrainAreas]) {
+      if (place.mapLabel && covered(place)) delete place.mapLabel
+    }
+    const streets = new Set(preView.paths.filter(path => path.kind === 'road' && path.mapLabel).map(path => path.id))
+    const hiddenBuildingRooms = new Set(doc.buildings.filter(building => onFloor(building) && building.visibility !== 'public')
+      .flatMap(building => building.roomIds))
+    for (const room of preView.rooms) {
+      if (!room.mapLabel && !room.address) continue
+      if (hiddenBuildingRooms.has(room.id) || covered(room)) {
+        delete room.mapLabel
+        delete room.address
+      } else if (room.address && !streets.has(room.address.streetId)) delete room.address
+    }
   }
 
   // Run spatial relations strictly AFTER audience filtering so hidden GM entities never affect player views.

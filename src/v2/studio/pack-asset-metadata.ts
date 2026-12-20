@@ -72,6 +72,8 @@ export interface BuiltinOpeningPresetMeta {
 
 /** Curated Chinese tag chips for asset browsing, filtering, and import tagging. */
 export const PRESET_ASSET_TAGS = [
+  '室内',
+  '室外',
   '奇幻',
   '酒馆',
   '民居',

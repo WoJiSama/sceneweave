@@ -30,7 +30,7 @@ import { createTemplateLibraryStorage, exportTemplateLibraryZip, extractGroupTem
 import { loadShowcase } from './StudioApp.js'
 import { readShowcaseBytes, type ShowcaseProgress } from './studio-showcases.js'
 import { getStackedFloorViews } from './StudioWorkspace.js'
-import { isKnownStudioPackId, loadThemePacks, STUDIO_PACK_LABELS, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
+import { CREATION_THEME_LABELS, isCreationThemeId, isKnownStudioPackId, loadThemePacks, STUDIO_PACK_LABELS, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
 import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
 import { CatalogPreview } from './CatalogPreview.js'
 import { furnitureSets } from './furniture.js'
@@ -45,7 +45,7 @@ function required<T>(value: T | null | undefined): T {
 }
 
 describe('Studio theme packs and prop catalog', () => {
-  it('recognizes exactly the five Studio packs and rejects inherited property names', () => {
+  it('recognizes exactly the six Studio packs and rejects inherited property names', () => {
     expect(Object.keys(STUDIO_PACK_LABELS)).toEqual([...BUILTIN_THEME_PACK_IDS])
     for (const id of BUILTIN_THEME_PACK_IDS) expect(isKnownStudioPackId(id)).toBe(true)
     for (const id of ['miniatures', 'unknown-pack', '', 'constructor', 'toString', '__proto__']) {
@@ -55,17 +55,27 @@ describe('Studio theme packs and prop catalog', () => {
     expect(WEATHERING_LEVELS.map(level => WEATHERING_LABELS[level])).toEqual(['整洁', '日常', '陈旧', '破败'])
   })
 
+  it('offers three creation themes and keeps old packs available for reading', () => {
+    expect(Object.keys(CREATION_THEME_LABELS)).toEqual(['fantasy-medieval', 'fairytale-riverside', 'modern-urban'])
+    expect(isCreationThemeId('fairytale-riverside')).toBe(true)
+    for (const id of ['cyberpunk-industrial', 'cthulhu-investigation', 'ocean-archipelago']) {
+      expect(isCreationThemeId(id)).toBe(false)
+      expect(isKnownStudioPackId(id)).toBe(true)
+    }
+  })
+
   it('loads each requested known pack once and reuses existing pack instances', async () => {
     const { packs, missing } = await loadThemePacks([...BUILTIN_THEME_PACK_IDS, ...BUILTIN_THEME_PACK_IDS])
     try {
       expect(missing).toEqual([])
+      expect(packs.get('fairytale-riverside')?.name).toBe('童话')
       expect([...packs.keys()]).toEqual([...BUILTIN_THEME_PACK_IDS])
       for (const [id, pack] of packs) expect(pack.id).toBe(id)
       const cached = await loadThemePacks(['modern-urban', 'modern-urban'], packs)
       expect([...cached.packs.keys()]).toEqual(['modern-urban'])
       expect(cached.packs.get('modern-urban')).toBe(packs.get('modern-urban'))
       expect(cached.missing).toEqual([])
-      expect(packs.size).toBe(5)
+      expect(packs.size).toBe(6)
     } finally {
       for (const pack of packs.values()) pack.disposeTextures()
     }
@@ -465,6 +475,34 @@ describe('Studio native projects and reusable assets', () => {
       await expect(loadShowcase('ruins', undefined, cache)).rejects.toThrow()
       expect(cache.size).toBe(0)
     } finally { fetchArchive.mockRestore() }
+  })
+
+  it('compares the same river and streets with a public bridge and furnished shop in each creation theme', async () => {
+    const themes = [
+      ['riverside-medieval', 'fantasy-medieval', '白鹭桥', '余烬酒馆'],
+      ['riverside-fairytale', 'fairytale-riverside', '风铃桥', '松果面包房'],
+      ['riverside-modern', 'modern-urban', '红湾桥', '转角书店'],
+    ] as const
+    const layouts = []
+    for (const [key, packId, crossing, shop] of themes) {
+      const doc = await loadShowcase(key)
+      const view = filterWorldForAudience(doc, 'player')
+      expect(doc.packId).toBe(packId)
+      const bridge = required(view.paths.find(path => path.kind === 'bridge'))
+      expect(bridge).toMatchObject({ mapLabel: { name: crossing }, railing: true })
+      if (packId === 'modern-urban') expect(bridge.material).toBe('stone-floor')
+      const room = required(view.rooms.find(item => item.mapLabel?.name === shop))
+      expect(room.address).toBeDefined()
+      const furnishings = view.props.filter(prop => prop.roomId === room.id).map(prop => prop.category)
+      expect(furnishings).toContain('counter-kitchen')
+      expect(furnishings).not.toContain('bed')
+      layouts.push({
+        water: view.terrainAreas.find(area => area.kind === 'water')?.polygonMm,
+        streets: view.paths.filter(path => path.mapLabel).map(path => [path.id, path.centerlineMm]),
+      })
+    }
+    expect(layouts[1]).toEqual(layouts[0])
+    expect(layouts[2]).toEqual(layouts[0])
   })
 
   it.each(['fantasy', 'wilderness', 'ruins'] as const)('opens the native %s showcase', async key => {

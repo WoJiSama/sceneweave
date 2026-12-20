@@ -14,7 +14,7 @@ export function prepareUvtt(view: WorldViewV2, longEdgePx: number, pad: boolean,
   if (pixelsPerGrid < 1) return null
   async function generate() {
     const canvas = await renderWorldView2DToCanvas(view, {
-      boundsMm, transparentBackground, showGrid: false, pixelPerMeter: pixelsPerGrid * 1000 / grid.sizeMm,
+      boundsMm, transparentBackground, showGrid: false, labelMode: 'none', pixelPerMeter: pixelsPerGrid * 1000 / grid.sizeMm,
     })
     const url = canvas.toDataURL('image/png')
     const prefix = 'data:image/png;base64,'

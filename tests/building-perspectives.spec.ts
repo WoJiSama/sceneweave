@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { isSimplePolygonMm, type PointMm, type WorldDocumentV2 } from '../src/v2/core/index.js'
-import { allowLongThreeSequence, chooseMapTool, createBlankMap, expectThreeReady, openBlueprint } from './home-actions'
+import { allowLongThreeSequence, chooseMapTool, createBlankMap, expectThreeReady, openBlueprint, openStudioPanel } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const handle = (page: Page, id: string, perspective = '2d') =>
@@ -88,7 +88,7 @@ test('a concave plan can rotate at a low angle and stretch a single edge from ov
   await expect(handle(page, 'rotate')).toBeVisible()
   await button(page, '联动分屏').click()
   await expectThreeReady(page)
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   const camera = page.getByRole('group', { name: '3D 镜头预设' })
   await camera.getByRole('button', { name: '街道低角' }).click()
   await expect(camera.getByRole('button', { name: '街道低角' })).toHaveAttribute('aria-pressed', 'true')

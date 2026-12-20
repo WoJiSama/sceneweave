@@ -6,6 +6,12 @@ import { createBlankMap } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 
+async function openMorePanel(page: Page, name: string) {
+  await button(page, '更多工具').click()
+  const menu = page.getByRole('menu', { name: '更多工具' })
+  await menu.getByRole('menuitem', { name, exact: true }).click()
+}
+
 async function backup(page: Page, modifier = 'Control') {
   const pending = page.waitForEvent('download')
   await page.getByLabel('编辑战术地图').press(modifier + '+s')
@@ -48,9 +54,9 @@ test('keeps tools on the left and shows only selection properties on the right',
   const left = (await options.boundingBox())!
   expect(left.x + left.width).toBeLessThanOrEqual(frame.x)
   expect((await inspector.boundingBox())!.x).toBeGreaterThanOrEqual(frame.x + frame.width)
-  await button(page, '场景').click()
+  await openMorePanel(page, '场景')
   await expect(options.getByText('场景环境')).toBeVisible()
-  await button(page, '扩展').click()
+  await openMorePanel(page, '扩展')
   await expect(options.locator('[data-tab=extensions]')).toBeVisible()
   await button(page, '图层').click()
   await expect(options.getByLabel('图层名称')).toBeVisible()

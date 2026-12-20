@@ -7,18 +7,21 @@ const button = (page: Page, name: string) => page.getByRole('button', { name, ex
 const title = (page: Page) => page.getByRole('textbox', { name: '工程名称' })
 const groups = {
   精选: ['余烬酒馆与旅舍', '溪岸巡林补给站', '旧墓库', '河畔街区'],
-  街区建筑: ['河畔旅店', '琥珀街', '琥珀镇', '冷媒转运枢纽'],
+  主题对照: ['河湾街 · 中世纪', '河湾街 · 童话', '河湾街 · 现代'],
+  街区建筑: ['河畔旅店', '琥珀街', '琥珀镇'],
   地形水域: ['松崖渡口', '晴岚河 · 一河五岸', '山脊与谷地', '黑岩弯 · 熔岩'],
 }
 
 for (const [category, names] of Object.entries(groups)) {
-  test(`opens the four ${category} examples in 2D without installing unedited copies`, async ({ page }) => {
+  test(`opens the ${category} examples in 2D without installing unedited copies`, async ({ page }) => {
     const heavy: string[] = []
     page.on('request', req => {
       if (/\/render\/three\/|\/render-three-|\/three\.module|\.glb$/.test(req.url())) heavy.push(req.url())
     })
     await page.goto('./')
     await button(page, category).click()
+    const covers = await page.locator('.sw-showcase-image').evaluateAll(images => images.map(image => image.getAttribute('src')))
+    expect(new Set(covers).size).toBe(names.length)
     for (const name of names) {
       await expect(page.locator('.sw-showcase-title strong')).toHaveText(names)
       await page.locator('.sw-showcase-image').evaluateAll(images => Promise.all(images.map(async image => {
@@ -59,8 +62,8 @@ test('opens the featured riverside town with its roofs on and all 86 rooms in th
 
 test('downloads a full editable example and a generated scene, keeping private edits separate from the original', async ({ page }) => {
   await page.goto('./')
-  await button(page, '街区建筑').click()
-  for (const name of ['冷媒转运枢纽', '河畔旅店']) {
+  for (const [category, name] of [['主题对照', '河湾街 · 现代'], ['街区建筑', '河畔旅店']]) {
+    await button(page, category).click()
     const scene = page.getByRole('group', { name, exact: true })
     const [download] = await Promise.all([
       page.waitForEvent('download'), scene.getByRole('button', { name: '下载工程' }).click(),

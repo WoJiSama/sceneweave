@@ -1,33 +1,15 @@
 import { Star } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { buildCatalogHouse } from '@sceneweave/generators'
+import { AssetPlaceTagFilters } from './AssetLibraryFilters.js'
+import { filterUnifiedAssets } from './asset-catalog.js'
+import { describeHouse, FEATURED_HOUSE_IDS, houseCatalogEntry, type House } from './asset-catalog-houses.js'
+import type { UnifiedAssetFilter } from './asset-catalog-types.js'
 import { houseId } from './catalog-preferences.js'
 
-// Real catalog numbers covering the wall, roof and window combinations.
-const featured = ['1', '6', '17', '12', '55', '7', '81', '161', '135', '2', '28', '16',
-  '15', '108', '22', '8', '162', '14', '5', '82', '21', '34', '52', '113']
 const filters = { featured: '精选', favorites: '收藏', recent: '最近' }
 
-function describeHouse(id: string) {
-  const stamp = buildCatalogHouse(Number(id) - 1, { floorId: 'preview', originMm: { x: 0, y: 0 } })
-  const { room, roof, openings } = stamp
-  const [a, b, c] = room.polygonMm
-  const width = (b.x - a.x) / 1000, depth = (c.y - b.y) / 1000
-  const [wall, tags, face, side] = room.wallStyle === 'timber-cabin' ? ['木屋', '原木 木墙 小屋', '#c98953', '#87553c']
-    : room.wallStyle === 'plaster-timber' ? ['梁屋', '白墙 木梁 灰泥', '#eed7a6', '#ae8a67']
-      : ['石屋', '砖石 石墙 酒馆', '#d4c3ad', '#8e8178']
-  const [tile, sun, shade] = roof.material === 'terracotta' ? ['红瓦', '#c86540', '#8e3c30']
-    : roof.material === 'slate' ? ['板岩', '#6893a6', '#435269'] : ['木瓦', '#c49250', '#895931']
-  const form = roof.style === 'hip' ? '四坡顶' : roof.ridgeAxis === 'y' ? '双坡顶 · 山墙朝街' : '双坡顶 · 屋脊沿街'
-  const label = tile + wall
-  const detail = `${width} × ${depth} 米 · ${form} · ${openings.length - 1} 扇窗${roof.hasChimney ? ' · 烟囱' : ''}`
-  return { id, label, detail, tags: [label, tags, detail].join(' '), width, depth, face, side, sun, shade, stamp }
-}
-
-type House = ReturnType<typeof describeHouse>
-
 /** A lightweight axonometric view of the actual stamp, without starting WebGL. */
-function HouseThumbnail({ house }: { house: House }) {
+export function HouseThumbnail({ house }: { house: House }) {
   const { width: w, depth: d, stamp: { room, roof, openings } } = house
   const h = (room.wallHeightMm ?? 2700) / 1000, e = roof.overhangMm / 1000
   const hip = roof.style === 'hip'
@@ -35,8 +17,9 @@ function HouseThumbnail({ house }: { house: House }) {
   const span = (along ? d : w) / 2 + e
   const peak = h + span * Math.tan(roof.pitchDeg * Math.PI / 180)
   const inset = hip ? span : 0
+  const scale = Math.min(1, 102 / (10 * (w + 2 * e) + 6 * (d + 2 * e)), 51 / (2.4 * (w / 2 + e) + 4 * (d / 2 + e) + 8 * peak))
   const p = (x: number, y: number, z: number) =>
-    `${60 + 10 * (x - w / 2) + 6 * (y - d / 2)},${68 + 2.4 * (x - w / 2) - 4 * (y - d / 2) - 8 * z}`
+    `${60 + scale * (10 * (x - w / 2) + 6 * (y - d / 2))},${73 + scale * (2.4 * (x - w / 2) - 4 * (y - d / 2) - 8 * z)}`
   const ridge = (t: number) => along ? p(-e + inset + t * (w + 2 * e - 2 * inset), d / 2, peak)
     : p(w / 2, -e + inset + t * (d + 2 * e - 2 * inset), peak)
   const a = p(-e, -e, h), b = p(w + e, -e, h), c = p(w + e, d + e, h)
@@ -84,26 +67,36 @@ export function HouseCatalogBrowser({ favorites, recent, onFavorites, onChoose, 
 }) {
   const [filter, setFilter] = useState<keyof typeof filters>('featured')
   const [search, setSearch] = useState('')
+  const [place, setPlace] = useState<UnifiedAssetFilter['place']>('all')
+  const [tags, setTags] = useState<string[]>([])
   const [limit, setLimit] = useState(8)
-  const ids = { featured, favorites, recent }[filter]
-  const results = useMemo(() => {
-    const query = search.trim().replace(/^#/, '')
+  const ids = { featured: FEATURED_HOUSE_IDS, favorites, recent }[filter]
+  const houses = useMemo(() => {
+    const query = search.normalize('NFKC').trim().replace(/^#/, '')
     const id = houseId(query)
     if (id && filter === 'featured') return [describeHouse(id)]
-    const words = query.split(/\s+/)
     return ids.filter(value => !id || value === id).map(describeHouse)
-      .filter(item => id || words.every(word => item.tags.includes(word)))
   }, [ids, filter, search])
+  const entries = useMemo(() => houses.map(houseCatalogEntry), [houses])
+  const query = houseId(search.normalize('NFKC').trim().replace(/^#/, '')) ? '' : search
+  const visibleIds = new Set(filterUnifiedAssets(entries, { place, tags, query }).map(entry => entry.buildingId))
+  const results = houses.filter(house => visibleIds.has(house.id))
 
   return <div className="sw-house-browser">
     <input type="search" aria-label="搜索建筑样式" placeholder="搜索木屋、红瓦、烟囱或编号" value={search}
       onChange={event => { setSearch(event.target.value); setLimit(8) }} />
+    <AssetPlaceTagFilters entries={entries} place={place} tags={tags}
+      onPlace={next => { setPlace(next); setLimit(8) }} onTags={next => { setTags(next); setLimit(8) }} />
+    {Boolean(search || tags.length || place !== 'all' || filter !== 'featured') &&
+      <button type="button" className="sw-button" onClick={() => {
+        setSearch(''); setPlace('all'); setTags([]); setFilter('featured'); setLimit(8)
+      }}>清空筛选</button>}
     <div className="sw-segmented" role="group" aria-label="建筑样式">
       {(Object.keys(filters) as (keyof typeof filters)[]).map(key =>
         <button key={key} type="button" aria-pressed={key === filter}
-          onClick={() => { setFilter(key); setLimit(8); setSearch('') }}>{filters[key]}</button>)}
+          onClick={() => { setFilter(key); setLimit(8) }}>{filters[key]}</button>)}
     </div>
-    {!results.length && <p className="sw-muted" role="status">{search.trim() ? '没有匹配的房型。试试其他材质，或在精选中输入完整编号。'
+    {!results.length && <p className="sw-muted" role="status">{search.trim() || tags.length || place !== 'all' ? '没有匹配的房型。'
       : filter === 'favorites' ? '点击房型右上角的星标收藏。' : '建造过的房型会显示在这里。'}</p>}
     <div className="sw-house-grid">{results.slice(0, limit).map(house => {
       const saved = favorites.includes(house.id)

@@ -40,10 +40,10 @@ test('keeps the next room default separate and applies it to the selected room e
   await expect(current).toHaveValue('gm')
 
   const toolbar = page.getByLabel('编辑器工具栏', { exact: true })
-  await toolbar.getByRole('button', { name: '发给玩家' }).click()
-  const preview = page.getByRole('dialog', { name: '玩家图预览' })
+  await toolbar.getByRole('button', { name: '导出' }).click()
+  const preview = page.getByRole('dialog', { name: '导出' })
   await expect(preview.getByAltText('玩家版地图')).toBeVisible()
-  await expect(preview.getByRole('link', { name: '下载玩家图 PNG' })).toHaveAttribute('download', /^sceneweave-player-[0-9a-f]{12}-2d\.png$/)
+  await expect(preview.getByRole('link', { name: '保存 PNG' })).toHaveAttribute('download', /^sceneweave-player-[0-9a-f]{12}-2d\.png$/)
   await preview.getByRole('button', { name: '关闭' }).click()
   await button(page, '玩家').click()
   await expect(secret).toHaveCount(0)
@@ -260,7 +260,7 @@ test.describe('portrait touch controls', () => {
     const toolbar = page.getByLabel('编辑器工具栏', { exact: true })
     const title = toolbar.getByRole('textbox', { name: '工程名称' })
     const status = toolbar.getByRole('status')
-    const send = toolbar.getByRole('button', { name: '发给玩家' })
+    const send = toolbar.getByRole('button', { name: '导出' })
     const panel = toolbar.getByRole('button', { name: '属性' })
     await expect(status).toHaveAttribute('data-saved', 'true')
 
@@ -269,6 +269,11 @@ test.describe('portrait touch controls', () => {
       await expect(title).toBeInViewport({ ratio: 1 })
       await expect(send).toBeInViewport({ ratio: 1 })
       await expect(panel).toBeInViewport({ ratio: 1 })
+      const more = toolbar.getByRole('button', { name: '更多工具' })
+      await expect(more).toBeInViewport({ ratio: 1 })
+      await more.tap({ trial: true })
+      await panel.tap({ trial: true })
+      await expect(toolbar.getByRole('button', { name: '画布', exact: true })).toBeInViewport({ ratio: 1 })
       expect((await toolbar.boundingBox())!.height).toBeLessThan(90)
       const titleBox = (await title.boundingBox())!
       const sendBox = await send.boundingBox()
@@ -281,7 +286,7 @@ test.describe('portrait touch controls', () => {
         const status = header.querySelector('[data-saved]')!
         const observer = new MutationObserver(() => {
           if (status.getAttribute('data-saved') !== 'false') return
-          const controls = header.querySelectorAll('.sw-project-name, .sw-send-player, [aria-controls]')
+          const controls = header.querySelectorAll('.sw-project-name, .sw-open-export, [aria-controls]')
           const boxes = Array.from(controls, element => {
             const { x, y, width, height } = element.getBoundingClientRect()
             return { x, y, width, height }

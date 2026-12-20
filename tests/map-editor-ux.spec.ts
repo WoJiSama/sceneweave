@@ -22,8 +22,8 @@ async function paths(page: Page) {
 }
 
 async function playerImage(page: Page) {
-  await button(page, '玩家图').click()
-  const dialog = page.getByRole('dialog', { name: '玩家图预览' })
+  await button(page, '导出').click()
+  const dialog = page.getByRole('dialog', { name: '导出' })
   const image = dialog.getByAltText('玩家版地图')
   await expect(image).toBeVisible()
   const hash = await image.evaluate(async (img: HTMLImageElement) => {
@@ -36,6 +36,46 @@ async function playerImage(page: Page) {
 
 test.describe('drawing a map on a laptop', () => {
   test.use({ viewport: { width: 1280, height: 720 } })
+
+  test('keeps a road draft and history across layout changes and remembers the canvas layout locally', async ({ page }) => {
+    const canvas = await openOutdoor(page)
+    const options = page.getByRole('complementary', { name: '工具设置' })
+    const quick = page.getByRole('complementary', { name: '画布快捷属性' })
+    const rail = page.getByRole('navigation', { name: '绘图工具' })
+    await chooseMapTool(page, '道路')
+    await canvas.click({ position: { x: 170, y: 260 } })
+    await expect(button(page, '完成绘制')).toBeDisabled()
+    await button(page, '画布').click()
+    await expect(canvas).toHaveAttribute('data-tool', 'road')
+    await expect(options).toContainText('还需 1 点')
+    expect((await options.boundingBox())!.y + (await options.boundingBox())!.height).toBeLessThan((await rail.boundingBox())!.y)
+    await button(page, '收起工具设置').click()
+    await expect(quick).toBeVisible()
+    await canvas.click({ position: { x: 720, y: 275 } })
+    await expect(quick.getByRole('button', { name: '完成', exact: true })).toBeEnabled()
+    await button(page, '绘制选项').click()
+    await expect(button(page, '完成绘制')).toBeEnabled()
+    await button(page, '专业').click()
+    await button(page, '完成绘制').click()
+    const built = await paths(page)
+    expect(built).toHaveLength(1)
+    expect(built[0].centerlineMm).toHaveLength(2)
+    await button(page, '画布').click()
+    await button(page, '撤销').click()
+    expect(await paths(page)).toEqual([])
+    await button(page, '重做').click()
+    expect(await paths(page)).toEqual(built)
+    await expect(page.locator('.sw-save-status')).toHaveAttribute('data-saved', 'true')
+    await page.reload()
+    await page.locator('.sw-project-row').first().getByRole('button', { name: '继续编辑' }).click()
+    await expect(button(page, '画布')).toHaveAttribute('aria-pressed', 'true')
+    await chooseMapTool(page, '门')
+    await expect(canvas).toHaveAttribute('data-tool', 'door')
+    await button(page, '图层').click()
+    await expect(options.getByLabel('图层名称')).toBeVisible()
+    await button(page, '物品库').click()
+    await expect(options.getByLabel('搜索物件')).toBeVisible()
+  })
 
   test('point undo and redo stay inside the draft even when it reaches zero points', async ({ page }) => {
     const canvas = await openOutdoor(page)
@@ -241,6 +281,46 @@ test.describe('drawing a map on a laptop', () => {
 
 test.describe('touch editing', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })
+
+  test('canvas tools, selection and map properties leave room to edit on a phone', async ({ page }) => {
+    await page.goto('./')
+    await button(page, '河畔街区').tap()
+    const canvas = page.getByLabel('编辑战术地图')
+    const rail = page.getByRole('navigation', { name: '绘图工具' })
+    const options = page.getByRole('complementary', { name: '工具设置' })
+    await button(page, '画布').tap()
+    await button(page, '室内建筑').tap()
+    await expect(options.getByRole('button', { name: '工具：门', exact: true })).toBeInViewport({ ratio: 1 })
+    await button(page, '标注 · 自动').tap()
+    await page.getByLabel('搜索地点').fill('河湾街-13')
+    await page.getByRole('button', { name: /余烬酒馆.*河湾街-13/ }).tap()
+    await expect(canvas).toHaveAttribute('data-tool', 'select')
+    await expect(options).toBeHidden()
+    await expect(page.getByRole('complementary', { name: '画布快捷属性' })).toContainText('余烬酒馆')
+    await button(page, '编辑属性').tap()
+    await expect(page.getByLabel('公开招牌')).toHaveValue('余烬酒馆')
+    const drawer = (await page.getByRole('complementary', { name: '对象属性' }).boundingBox())!
+    const plan = (await canvas.boundingBox())!
+    expect(plan.y + plan.height).toBeLessThanOrEqual(drawer.y)
+    expect(drawer.y + drawer.height).toBeLessThan((await rail.boundingBox())!.y)
+    // Search centers the two-line sign (37 px tall) under the roof controls.
+    for (const name of [/拖动增减层数/, /拖动调整屋顶坡度/]) {
+      const control = page.getByRole('button', { name })
+      await expect(control).toBeInViewport({ ratio: 1 })
+      const box = (await control.boundingBox())!
+      expect(box.y + box.height).toBeLessThan(plan.y + plan.height / 2 - 19)
+    }
+    await button(page, '更多工具').tap()
+    await page.getByRole('menuitem', { name: '地图属性与天气' }).tap()
+    await expect(page.getByLabel('地图主题')).toBeVisible()
+    await page.setViewportSize({ width: 844, height: 390 })
+    await expect(button(page, '画布')).toBeInViewport({ ratio: 1 })
+    expect((await page.getByLabel('工程名称').boundingBox())!.width).toBeGreaterThanOrEqual(84)
+    const landscape = (await canvas.boundingBox())!
+    expect(landscape.x + landscape.width).toBeLessThanOrEqual((await page.getByRole('complementary', { name: '地图属性' }).boundingBox())!.x)
+    await button(page, '返回选区').tap()
+    await expect(page.getByLabel('公开招牌')).toHaveValue('余烬酒馆')
+  })
 
   test('a phone can reach overflow options, draw with the drawer open and rotate without hiding the draft', async ({ page }) => {
     const canvas = await openOutdoor(page)

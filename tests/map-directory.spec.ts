@@ -167,7 +167,9 @@ test('exports a selected floor and offers a neutral player package for the same 
   await exporter.getByRole('button', { name: '关闭' }).click()
 
   await page.getByRole('button', { name: '导出', exact: true }).click()
-  const sceneExport = page.getByRole('dialog', { name: '导出场景' })
+  const sceneExport = page.getByRole('dialog', { name: '导出' })
+  await sceneExport.getByRole('button', { name: '其他格式' }).click()
+  await sceneExport.getByRole('combobox', { name: '格式', exact: true }).selectOption('floor')
   await sceneExport.getByRole('radio', { name: /主持人视角/ }).check()
   await sceneExport.getByRole('button', { name: '单独打包当前楼层', exact: true }).click()
   await expect(exporter.getByLabel('受众')).toHaveValue('player')

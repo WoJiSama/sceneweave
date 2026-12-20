@@ -19,7 +19,13 @@ export async function openBlueprint(page: Page) {
   await page.getByRole('menuitem', { name: '蓝图 JSON' }).click()
 }
 
-export async function createBlankMap(page: Page, theme: 'indoor' | 'outdoor' | 'cyberpunk' = 'indoor') {
+export async function openStudioPanel(page: Page, name: '场景' | '扩展') {
+  await page.getByRole('button', { name: '更多工具', exact: true }).click()
+  const menu = page.getByRole('menu', { name: '更多工具' })
+  await menu.getByRole('menuitem', { name, exact: true }).click()
+}
+
+export async function createBlankMap(page: Page, theme: 'indoor' | 'outdoor' = 'indoor') {
   await page.getByRole('button', { name: '新建地图', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建地图' })
   await dialog.getByRole('button', { name: '空白地图' }).click()

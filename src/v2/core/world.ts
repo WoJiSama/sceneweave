@@ -416,9 +416,26 @@ export interface AssemblySceneryV2 {
   notes: AssemblySceneryBindingV2[]
 }
 
+/** Explicitly published text. Entity names and room purposes remain editing metadata. */
+export interface MapLabelV2 {
+  name: string
+  landmark?: boolean
+  /** Relative to the entity's geometric anchor, in world millimetres. */
+  offsetMm?: PointMm
+}
+
+export interface StreetAddressV2 {
+  streetId: Id
+  number: string
+}
+
+export type MapLabelMode = 'auto' | 'full' | 'none'
+
 export interface RoomV2 {
   id: Id
   floorId: Id
+  mapLabel?: MapLabelV2
+  address?: StreetAddressV2
   /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
   packId?: string
   layerId?: Id
@@ -590,6 +607,7 @@ export interface FluidSettingsV2 {
 export interface TerrainAreaV2 {
   id: Id
   floorId: Id
+  mapLabel?: MapLabelV2
   /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
   packId?: string
   layerId?: Id
@@ -614,6 +632,7 @@ export interface TerrainAreaV2 {
 export interface PathV2 {
   id: Id
   floorId: Id
+  mapLabel?: MapLabelV2
   /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
   packId?: string
   layerId?: Id

@@ -7,6 +7,8 @@ import { createTerrainProvider, getFluidSurfaceElevationMm, groundRain, groundWi
   rainFieldSteps, reliefChanges, reliefTouchesWater, sameRainField, windowLights, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
 import { buildArchitectureSteps } from './architecture.js'
 import { visibleBuildingAnchors } from './building-anchors.js'
+import { MapLabelLayer3D } from './map-labels.js'
+import type { MapLabelMode } from '@sceneweave/core'
 import { effectPermissions, InteractiveQuality, type EffectFrame, type RenderEffectMetrics } from './effect-frame.js'
 import { onArchitectureDetail, prepareDetailPrograms } from './architecture-details.js'
 import { preloadBuildingDetails } from './arch-assets.js'
@@ -1088,6 +1090,7 @@ export class SceneweaveThreeEngine {
   private targetAtmosphere?: Atmosphere
   private selectedId: string | null = null
   private roofMode: RoofMode = 'exterior'
+  private mapLabels?: MapLabelLayer3D
   private surfaceTextureMode: SurfaceTextureMode
   private preset: CameraPreset = 'overview'
   private windowIntensity = 0
@@ -2248,6 +2251,11 @@ export class SceneweaveThreeEngine {
     }
   }
 
+  setMapLabelCanvas(canvas: HTMLCanvasElement | null, mode: MapLabelMode): void {
+    this.mapLabels?.clear()
+    this.mapLabels = canvas && mode !== 'none' ? new MapLabelLayer3D(canvas, mode) : undefined
+  }
+
   setRoofMode(mode: RoofMode): void {
     const changed = this.roofMode !== mode
     this.roofMode = mode
@@ -2906,6 +2914,8 @@ export class SceneweaveThreeEngine {
     this.controls.removeEventListener('end', this.endOrbit)
     canvas.removeEventListener('webglcontextrestored', this.onContextRestored)
     this.viewportListeners.clear()
+    this.mapLabels?.clear()
+    this.mapLabels = undefined
     this.controls.dispose()
     if (this.pendingFloors) cancelBuild(this.pendingFloors)
     this.pendingFloors = undefined
@@ -3318,6 +3328,11 @@ export class SceneweaveThreeEngine {
     else paint()
     if (batch && !prepare && !frame) this.placementMotion = undefined
     if (!prepare) {
+      if (this.mapLabels) {
+        if (this.multiFloorGroup || !this.controls.enabled) this.mapLabels.clear()
+        else this.mapLabels.draw(view, camera, this.viewportWidth, this.viewportHeight, this.roofMode,
+          surfaces.architecture.roofShelter, surfaces.terrainProvider)
+      }
       this.effectMetrics.aoSamples = pass?.aoSamples ?? 0
       this.effectMetrics.staticCaptureCount = pass?.cache.captures ?? 0
       this.effectMetrics.staticReuseCount = pass?.cache.reuses ?? 0
@@ -3385,6 +3400,7 @@ export class SceneweaveThreeEngine {
   /** A previous floor or audience must not remain in the preserved canvas. */
   clearViewport(): void {
     if (this.disposed) return
+    this.mapLabels?.clear()
     this.viewGeneration++
     this.preparingViewport?.abort()
     this.detailsPending = false

@@ -5,6 +5,7 @@ import type {
   OpeningAssetRefV2,
   OpeningStyleKind,
   PropCategory,
+  PropModuleKindV2,
   PropV2,
   PropVolumeKind,
   SurfaceAssetRefV2,
@@ -12,6 +13,8 @@ import type {
 } from '@sceneweave/core'
 
 export type UnifiedAssetSource = 'cc0-pack' | 'builtin-glb' | 'procedural' | 'personal'
+export type AssetPlace = 'indoor' | 'outdoor'
+export type AssetCatalogCategory = AssetUsageRole | 'opening' | 'building' | 'set'
 
 export interface UnifiedAssetEntry {
   /** Globally unique stable ID across all sources, e.g. `cc0:fantasy-medieval:models/props-crate-apple.glb`, `personal:<id>`, `builtin:door:double`. */
@@ -22,6 +25,10 @@ export interface UnifiedAssetEntry {
   sourceLabel: string
   roles: AssetUsageRole[]
   tags: string[]
+  places?: readonly AssetPlace[]
+  buildingId?: string
+  furnitureSetIndex?: number
+  moduleKind?: PropModuleKindV2
   /** Theme pack ID when scoped to a pack (e.g. 'fantasy-medieval'). */
   packId?: string
   /** Version string for cache keys (e.g. 'v1'). */
@@ -71,8 +78,9 @@ export interface UnifiedAssetEntry {
 }
 
 export interface UnifiedAssetFilter {
-  role?: AssetUsageRole | 'all'
-  source?: UnifiedAssetSource | 'all'
+  role?: AssetCatalogCategory | 'all'
+  source?: UnifiedAssetSource | 'builtin' | 'all'
+  place?: AssetPlace | 'all'
   query?: string
   tags?: readonly string[]
   packId?: string | 'all'
@@ -80,6 +88,7 @@ export interface UnifiedAssetFilter {
   surfaceTarget?: 'floor' | 'wall' | 'terrain' | 'path' | 'roof'
   favoritesOnly?: boolean
   favoriteIds?: ReadonlySet<string>
+  recentIds?: readonly string[]
 }
 
 export interface InstalledPackSummary {

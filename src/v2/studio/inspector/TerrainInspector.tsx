@@ -12,7 +12,7 @@ import type {
   UserLayerV2,
 } from '@sceneweave/core'
 import type { UnifiedAssetEntry } from '../asset-catalog-types.js'
-import { STUDIO_PACK_LABELS } from '../pack-registry.js'
+import { creationThemeChoices } from '../pack-registry.js'
 import { AssetPickerField } from './AssetPickerField.js'
 import { LengthField, NumberField } from './LengthField.js'
 
@@ -182,7 +182,7 @@ export function TerrainInspector({
             onChange={event => onUpdate({ packId: event.currentTarget.value || undefined })}
           >
             <option value="">跟随地图主题</option>
-            {Object.entries(STUDIO_PACK_LABELS).map(([id, text]) => (
+            {Object.entries(creationThemeChoices(area.packId)).map(([id, text]) => (
               <option key={id} value={id}>{text}</option>
             ))}
           </select>

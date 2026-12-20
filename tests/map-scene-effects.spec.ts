@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { allowLongThreeSequence, createBlankMap, expectThreeReady } from './home-actions'
+import { allowLongThreeSequence, createBlankMap, expectThreeReady, openStudioPanel } from './home-actions'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const camera = (page: Page) => page.getByRole('combobox', { name: '取景', exact: true })
@@ -68,7 +68,7 @@ test('the home 3D shortcut opens live water, grass and fog, with full-map and pl
   await camera(page).selectOption('overview')
   await expect.poll(async () => (await metrics(page))?.grass?.tufts).toBe(0)
   await camera(page).selectOption('waterside')
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await button(page, '调整水流').click()
   await expect(page.getByRole('spinbutton', { name: '最大流速（米/秒）' })).toHaveValue('0.78')
   await button(page, '玩家').click()
@@ -118,7 +118,7 @@ test('the ordinary 2D opening leaves a saved legacy river alone until one undoab
   await page.locator('[data-showcase="wilderness"]').click()
   await expect(page.getByLabel('编辑战术地图')).toBeVisible()
   await expect(page.locator('.sw-three-host canvas')).toHaveCount(0)
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   const summary = page.getByRole('region', { name: '场景环境' })
   await expect(summary).toContainText('晴朗 · 流动水面')
   await button(page, '应用林溪环境').click()
@@ -139,7 +139,7 @@ test('the ordinary 2D opening leaves a saved legacy river alone until one undoab
 test('a hand-drawn outdoor map starts with editable grass and no invented river', async ({ page }) => {
   await page.goto('./')
   await createBlankMap(page, 'outdoor')
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await button(page, '查看地表近景').click()
   await expect(camera(page)).toHaveValue('street')
   await expect.poll(async () => (await metrics(page))?.grass?.tufts ?? 0).toBeGreaterThan(0)
@@ -151,7 +151,7 @@ test('a hand-drawn outdoor map starts with editable grass and no invented river'
 test('a dry template exposes the river brush without changing the interior on open', async ({ page }) => {
   await page.goto('./')
   await page.locator('[data-showcase="fantasy"]').click()
-  await button(page, '场景').click()
+  await openStudioPanel(page, '场景')
   await expect(button(page, '查看水岸近景')).toHaveCount(0)
   await button(page, '绘制溪流').click()
   await expect(page.getByLabel('水域形态')).toHaveValue('river')
@@ -171,7 +171,7 @@ test('3D generation reframes the new floor after its theme has loaded', async ({
   await openWorkspaceGenerator(page)
   await openCamp(page)
   const dialog = page.getByRole('dialog', { name: '参数生成地图' })
-  await dialog.getByRole('combobox', { name: '主题包' }).selectOption('cthulhu-investigation')
+  await dialog.getByRole('combobox', { name: '主题包' }).selectOption('fairytale-riverside')
   await button(page, '生成并打开 3D 沙盘').click()
   await expectRiverside(page)
 })

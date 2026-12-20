@@ -1,7 +1,7 @@
 import { BookmarkPlus, ChevronDown, Copy, RotateCw, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import type { TacticalGridV2, UserLayerV2, Visibility } from '@sceneweave/core'
-import { STUDIO_PACK_LABELS } from '../pack-registry.js'
+import { CREATION_THEME_LABELS } from '../pack-registry.js'
 import { LengthField } from './LengthField.js'
 
 export interface MultiSelectionSummaryItem {
@@ -92,7 +92,7 @@ export function MultiInspector({
             }}>
               <option value="__keep__">保持原样</option>
               <option value="__default__">跟随地图主题</option>
-              {Object.entries(STUDIO_PACK_LABELS).map(([id, text]) => (
+              {Object.entries(CREATION_THEME_LABELS).map(([id, text]) => (
                 <option key={id} value={id}>{text}</option>
               ))}
             </select>

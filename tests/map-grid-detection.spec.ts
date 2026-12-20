@@ -63,13 +63,13 @@ for (const option of ['对齐图片边缘', '保留偏移'] as const) {
     await blueprint.getByRole('button', { name: '关闭', exact: true }).click()
 
     await page.getByRole('button', { name: '导出', exact: true }).click()
-    const exporter = page.getByRole('dialog', { name: '导出场景' })
+    const exporter = page.getByRole('dialog', { name: '导出' })
     await exporter.getByRole('radio', { name: /主持人视角/ }).check()
     await exporter.getByLabel('仅导出时补齐整格').check()
     await expect(exporter).toContainText(preserve ? '13 × 9 格' : '12 × 8 格')
     if (!preserve) await expect(exporter).toContainText('实际补边 · 左 0 mm · 右 0 mm · 上 0 mm · 下 0 mm')
     const [download] = await Promise.all([
-      page.waitForEvent('download'), exporter.getByRole('button', { name: '下载主持人图（含秘密） PNG', exact: true }).click(),
+      page.waitForEvent('download'), exporter.getByRole('link', { name: '保存 PNG（含秘密）', exact: true }).click(),
     ])
     const png = await readFile(await download.path())
     expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([2048, preserve ? 1418 : 1365])

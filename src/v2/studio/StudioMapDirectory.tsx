@@ -3,6 +3,7 @@ import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { getIncomingMapLinks, type MapContainerV2, type MapDirectoryV2, type MapLinkV2, type MapSummaryV2 } from '@sceneweave/storage/home-index'
 import { HomeUpdatedTime } from './studio-home-ui.js'
+import { studioPackLabel } from './pack-registry.js'
 import type { HomeIntentHandlers } from './studio-loading.js'
 import './studio-map-directory.css'
 
@@ -40,16 +41,11 @@ type DirectoryForm = { title: string; name: string; submit: (value: string) => v
   submit: (value: string) => void
 }
 
-const packLabels = new globalThis.Map([
-  ['fantasy-medieval', '奇幻中世纪'],
-  ['cyberpunk-industrial', '工业赛博朋克'],
-])
-
 function mapInfo(map: MapSummaryV2) {
   return <div className="sw-project-info">
     <h3>{map.name || '未命名工程'}</h3>
     <div className="sw-project-meta">
-      <span className="sw-tag sw-pack-badge" data-pack={map.packId}>{packLabels.get(map.packId) ?? map.packId}</span>
+      <span className="sw-tag sw-pack-badge" data-pack={map.packId}>{studioPackLabel(map.packId)}</span>
       <span>{map.floors.length} 层 · {map.roomCount} 间房间 · {map.propCount} 个摆件</span>
       <HomeUpdatedTime updatedAt={map.updatedAt} />
     </div>

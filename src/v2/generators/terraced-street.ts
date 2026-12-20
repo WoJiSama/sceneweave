@@ -23,6 +23,7 @@ const maxOverhangMm = 210
 const groupMarginMm = maxOverhangMm + FLAT_ROOF_COPING_MM + 18
 
 const roofColors = new Map<string, readonly RoofTone[]>([
+  ['fairytale-riverside', ['slate', 'clay', 'slate', 'plum', 'clay', 'teal', 'ochre']],
   ['cthulhu-investigation', ['slate', 'slate', 'sage', 'ochre', 'plum']],
   ['modern-urban', ['slate', 'slate', 'sage', 'ochre']],
   ['cyberpunk-industrial', ['slate', 'teal', 'slate', 'teal', 'ochre', 'plum']],
@@ -107,7 +108,8 @@ function rowLots(
     return terraceAt(i) || Math.min(widthMm, depthMm) < Math.max(widthMm, depthMm) * 0.86 ? [] : [i]
   })
   const fantasy = packId === 'fantasy-medieval'
-  const towerBay = fantasy && !quay && row.polygons.length > 1 && towerBays.length && groupAppearance.chance(0.56)
+  const storybook = packId === 'fairytale-riverside'
+  const towerBay = (fantasy || storybook) && !quay && row.polygons.length > 1 && towerBays.length && groupAppearance.chance(storybook ? .82 : .56)
     ? groupAppearance.pick(towerBays) : -1
   const tallTower = towerBay >= 0 && groupAppearance.chance(0.19)
   const groupRoofColors = roofColors.get(packId)
@@ -120,16 +122,17 @@ function rowLots(
     const detail = createSeededRng(seed)
     const flat = terraceAt(i), tower = towerBay === i
     const rhythm = ((heightRhythm + i + reroll % 4) % 4 + 4) % 4
-    const heights: readonly Storeys[] = quay ? [1, 2, 1, 1] : flat ? [2, 1, 2, 1] : [2, 2, 1, 3]
+    const heights: readonly Storeys[] = quay ? [1, 2, 1, 1] : flat && packId === 'modern-urban' ? [2, 3, 4, 2]
+      : flat ? [2, 1, 2, 1] : [2, 2, 1, 3]
     const storeys = tower ? (tallTower ? 4 : detail.chance(0.73) ? 3 : 2) : heights[rhythm]
     const colorFamily = ((offset >>> 0) + rank + i) % 5 < 2 ? warmRoofColors : coolRoofColors
-    const roofTone = fantasy ? fantasyRoofTone(detail) : detail.pick(groupRoofColors ?? colorFamily)
+    const roofTone = tower && storybook ? 'slate' : fantasy ? fantasyRoofTone(detail) : detail.pick(groupRoofColors ?? colorFamily)
     const material = fantasy ? roofTone === 'clay' || roofTone === 'ochre' ? 'terracotta' : roofTone === 'sage' ? 'wood-shingle' : 'slate'
       : detail.pick(profile.materials)
     const [a, b] = polygonMm
     const dx = b.x - a.x, dy = b.y - a.y
     const axis = Math.abs(dx) > Math.abs(dy) || (Math.abs(dx) === Math.abs(dy) && dx * dy > 0) ? 'x' : 'y'
-    const wallStyle = detail.pick(wallStyles)
+    const wallStyle = tower && storybook ? 'ruins-stone' : detail.pick(wallStyles)
     const roof = {
       style: flat ? 'flat' : tower ? 'hip' : 'gable',
       material, overhangMm: detail.pick([110, 150, 180, maxOverhangMm]),

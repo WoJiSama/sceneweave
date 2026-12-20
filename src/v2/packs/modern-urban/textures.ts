@@ -418,6 +418,16 @@ function createContext(): CanvasRenderingContext2D | null {
 
 export function createModernUrbanTextures() {
   const cache = new Map<Recipe, TextureChannels>()
+  const footway = concrete(7781, '#a2a6a5', [2, 2], [8, 8], true)
+  // The existing road textures carry markings along the length of a single
+  // segment. A tiled junction needs aggregate without a repeating crossing.
+  const street: Recipe = {
+    seed: 7764, material: { color: '#666d75', roughness: .88, metalness: 0, bumpScale: .012, repeatMeters: [2, 2] },
+    paint(tile, rand) {
+      tile.fill(['#666d75', 128, 236])
+      flecks(tile, rand, 2200, [['#454d57a0', 110, 243], ['#8388919a', 142, 225]], undefined, [2, 1.6])
+    },
+  }
 
   function getMaterial(three: typeof THREE, recipe: Recipe): MaterialTriple<THREE.Texture> {
     const material: MaterialTriple<THREE.Texture> = { ...recipe.material, repeatMeters: [...recipe.material.repeatMeters] }
@@ -447,6 +457,8 @@ export function createModernUrbanTextures() {
 
   return {
     getSurfaceMaterial: (three: typeof THREE, category: MaterialCategory) => getMaterial(three, surfaces[category]),
+    getStreetMaterial: (three: typeof THREE, category: 'path-gravel' | 'path-cobble') =>
+      getMaterial(three, category === 'path-gravel' ? street : footway),
     getRoofMaterial: (three: typeof THREE, material: RoofMaterialKind) => getMaterial(three, roofs[material]),
     getWallMaterials(three: typeof THREE, style: WallStyleKind) {
       const { exterior, interior, trimColor } = walls[style]

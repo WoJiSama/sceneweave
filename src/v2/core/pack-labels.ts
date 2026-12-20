@@ -1,7 +1,7 @@
 import type { PropCategory } from './world.js'
 
 export const BUILTIN_THEME_PACK_IDS = [
-  'fantasy-medieval', 'cyberpunk-industrial', 'cthulhu-investigation', 'modern-urban', 'ocean-archipelago',
+  'fantasy-medieval', 'fairytale-riverside', 'modern-urban', 'cyberpunk-industrial', 'cthulhu-investigation', 'ocean-archipelago',
 ] as const
 
 export type BuiltinThemePackId = (typeof BUILTIN_THEME_PACK_IDS)[number]
@@ -66,6 +66,11 @@ export const FANTASY_PROP_LABELS: Record<PropCategory, string> = {
 }
 
 export const PACK_PROP_LABEL_OVERRIDES: Record<Exclude<BuiltinThemePackId, 'fantasy-medieval'>, Partial<Record<PropCategory, string>>> = {
+  'fairytale-riverside': {
+    'trestle-table': '花边木架桌', 'wooden-bench': '拱脚长椅', 'pine-tree': '蓝杉', 'broadleaf-tree': '绯果树',
+    'willow-tree': '金叶柳', shrub: '繁花灌木', 'flower-patch': '三色花圃', 'street-lamp': '花盏街灯',
+    'market-stall': '珊瑚色条纹摊棚', 'stone-well': '溪石水井', 'notice-board': '彩绘告示栏',
+  },
   'cyberpunk-industrial': {
     'street-lamp': '霓虹工业灯柱',
     'stone-well': '冷却蓄水井',

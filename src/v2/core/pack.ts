@@ -185,6 +185,9 @@ export interface RelationStyle3D {
 
 export interface BridgeStyle3D {
   railingStyle?: 'heavy-timber' | 'standard' | 'metal'
+  railingColor?: string
+  archRiseMm?: number
+  deckStyle?: 'boards' | 'solid'
   stoneAbutments?: boolean
   abutmentColor?: string
   plankToneSpread?: number

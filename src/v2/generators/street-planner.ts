@@ -48,6 +48,11 @@ const fantasy: StreetProfile = {
 
 const profiles = new Map<string, StreetProfile>([
   ['fantasy-medieval', fantasy],
+  ['fairytale-riverside', {
+    walls: ['plaster-timber', 'timber-cabin', 'ruins-stone', 'tavern-masonry'], floor: 'wood-floor',
+    roofs: ['street-gable', 'end-gable', 'hip'], materials: ['terracotta', 'slate', 'wood-shingle'],
+    names: ['彩果铺', '溪边面包房', '风铃小屋', '织花工坊', '守桥人居所'], pitchDeg: [44, 57],
+  }],
   ['cthulhu-investigation', {
     walls: ['tavern-masonry', 'plaster-timber'], floor: 'wood-floor',
     roofs: ['street-gable', 'end-gable', 'hip'], materials: ['slate', 'stone'],

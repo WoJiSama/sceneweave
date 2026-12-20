@@ -2,7 +2,7 @@ import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { effectiveFluidBridgeProfile, measureFluidBridgeDeckMm, measurePathDeckMm, pointInResolvedMask, pointInWaterPolygon } from '@sceneweave/core'
 import type { BoundsMm, DerivedJunctionV2, MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
-import { createNaturalField, createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, propContactChanges, terrainGrid as sculptGrid, usesNaturalSurfaceColor,
+import { createNaturalField, createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, propContactChanges, terrainGrid as sculptGrid, townPavingMm, usesNaturalSurfaceColor,
   type NaturalSample, type TerrainBoundsM, type TerrainProviderV2, type rainField } from '@sceneweave/terrain'
 import {
   addBeam, addBox, addMesh, footprintRing, meshGeometry, offsetRing, openRing, pointInRing, resolveSurfaceAssetMaterial,
@@ -1074,6 +1074,39 @@ function tileInPlan(geometry: THREE.BufferGeometry, [tileX, tileZ]: [number, num
   for (let i = 0; i < position.count; i++) uv.setXY(i, position.getX(i) / tileX, position.getZ(i) / tileZ)
 }
 
+function pavingRing(ring: clipping.Ring): PlanRing {
+  return openRing(ring.map(([x, y]): PlanPoint => [x / 1000, y / 1000]))
+}
+
+function buildTownPaving(group: THREE.Group, paving: NonNullable<ReturnType<typeof townPavingMm>>,
+  footprint: clipping.MultiPolygon, datum: number, pickPack: PackResolver, tracker: ResourceTracker) {
+  const top = datum + .016
+  const materials = new Map<string, THREE.MeshStandardMaterial>()
+  for (const [source, polygons] of paving.pieces) {
+    if (!polygons.length) continue
+    const pack = pickPack(source.packId)
+    const key = JSON.stringify([pack.id, source.material])
+    const { triple } = groundMaterial(pack, source)
+    const material = materials.get(key) ?? surfaceMaterial(triple, tracker)
+    materials.set(key, material)
+    for (const polygon of polygons) {
+      const geometry = surfaceGeometry(polygon.map(pavingRing), top, triple.repeatMeters)
+      const road = source.kind === 'road'
+      const mesh = addMesh(group, road ? 'road-ribbon' : 'terrain-ground', geometry, material)
+      mesh.userData[road ? 'pathId' : 'terrainId'] = source.id
+      mesh.userData.pickTarget = { kind: road ? 'path' : 'terrainArea', id: source.id }
+      mesh.castShadow = false
+    }
+  }
+  // Close only the outside of the cut. Interior boundaries between selectable
+  // pieces have neither side walls nor a second deck below them.
+  const edge = tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: 0x776c60, roughness: .96 }))
+  for (const polygon of footprint) for (const ring of polygon) {
+    const mesh = addMesh(group, 'paving-edge', ringStrip(ring, ring, datum, top), edge)
+    mesh.castShadow = false
+  }
+}
+
 function buildRoad(
   group: THREE.Group, path: PathV2, curve: PathCurve, groundHeight: GroundHeight, joins: RoadJoins,
   pack: ThreeThemePack, tracker: ResourceTracker, view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode,
@@ -1188,6 +1221,9 @@ function buildBridge(
   }
   const oak = tracker.trackMaterial(timber.clone())
   oak.color.multiplyScalar(0.46)
+  const railMaterial = bridgeStyle?.railingColor ? tracker.trackMaterial(new THREE.MeshStandardMaterial({
+    color: bridgeStyle.railingColor, roughness: .57, metalness: bridgeStyle.railingStyle === 'metal' ? .46 : 0,
+  })) : oak
   const spread = bridgeStyle?.plankToneSpread
   const plankTones = spread === undefined ? [1, 0.89, 0.79]
     : Array.from({ length: 4 }, (_, i) => THREE.MathUtils.lerp(1 - spread * 0.5, 1 + spread * 0.25, i / 3))
@@ -1205,7 +1241,10 @@ function buildBridge(
   }, tracker) : undefined
   const count = THREE.MathUtils.clamp(Math.round((deckEnd - deckStart) / 0.25), 2, 384)
   const spacing = (deckEnd - deckStart) / count
-  for (let i = 0; i < count; i++) {
+  if (bridgeStyle?.deckStyle === 'solid' && path.material !== 'bridge-timber') {
+    addMesh(bridge, 'bridge-solid-deck', ribbonGeometry(curve, deckStart, deckEnd, widthAt,
+      (distance, offset) => pointAt(distance, offset).y, triple.repeatMeters, .17), timber)
+  } else for (let i = 0; i < count; i++) {
     const distance = deckStart + (i + 0.5) * spacing
     // The curve tangent includes the arch so adjacent planks follow its slope.
     const along = pointAt(distance + spacing / 2).sub(pointAt(distance - spacing / 2)).normalize()
@@ -1240,8 +1279,12 @@ function buildBridge(
           const foot = pointAt(distance, side * Math.min(widthAt(distance) * 0.435, widthAt(distance) / 2 - bar * (heavy ? 1.65 * 1.35 : 1) / 2), 0.009)
           return { foot, top: foot.y + 0.72 }
         })
-        if (heavy) addHeavyTimberRailing(bridge, stations, oak, bar)
-        else addPathRailing(bridge, stations, oak, width)
+        if (heavy) addHeavyTimberRailing(bridge, stations, railMaterial, bar)
+        else addPathRailing(bridge, stations, railMaterial, width)
+        const rise = Math.min((bridgeStyle?.archRiseMm ?? 0) / 1000, (end - start) / 4)
+        if (rise > 0 && !isJetty && path.material !== 'bridge-timber') {
+          addRailingArch(bridge, stations, railMaterial, bar, rise)
+        }
       }
     }
     for (const fraction of [0.29, 0.71]) {
@@ -1338,6 +1381,27 @@ function buildRoadJunction(
 
 function pathRailingBarWidth(width: number): number {
   return Math.min(0.070, width * 0.06)
+}
+
+function addRailingArch(group: THREE.Group, stations: { foot: THREE.Vector3; top: number }[], material: THREE.Material,
+  bar: number, rise: number): void {
+  // Use the actual rail spans so every upright meets a post, even on a curved or tapered bridge.
+  const tips = stations.map(({ foot, top }) => new THREE.Vector3(foot.x, top, foot.z))
+  const spans = tips.length - 1
+  const steps = Math.max(1, Math.ceil(16 / spans))
+  let previous = tips[0]
+  for (let i = 0; i < spans; i++) {
+    for (let j = 1; j <= steps; j++) {
+      const t = (i + j / steps) / spans
+      const point = tips[i].clone().lerp(tips[i + 1], j / steps)
+      point.y += 4 * rise * t * (1 - t)
+      addBeam(group, 'bridge-railing-arch', previous, point, bar * .92, bar, material)
+      if (j === steps && i + 1 < spans) {
+        addBeam(group, 'bridge-arch-upright', tips[i + 1], point, bar * .52, bar * .52, material)
+      }
+      previous = point
+    }
+  }
 }
 
 function addPathRailing(group: THREE.Group, stations: { foot: THREE.Vector3; top: number }[], material: THREE.Material, width: number): void {
@@ -1608,6 +1672,8 @@ export function* buildTerrainSteps(
   const joins = new Map(roads.map(({ path, curve }) => [path, matchRoadLandings(path, curve, landings)]))
 
   const grid = sampled && terrainGrid(view, sampled.getBounds())
+  const paving = !sampled && !natural ? townPavingMm(view) : undefined
+  const pavedGround = paving?.footprint.map(polygon => polygon.map(pavingRing)) ?? []
   let roadSurface: RoadGround | undefined
   let grassContact: GroundHeight = groundHeight
   if (sampled && grid) {
@@ -1616,7 +1682,7 @@ export function* buildTerrainSteps(
     roadSurface = contact?.road
     grassContact = contact?.grass ?? groundHeight
   } else {
-    const drawOrder = ground.sort((a, b) => a.y - b.y)
+    const drawOrder = ground.filter(({ area }) => !paving?.pieces.has(area)).sort((a, b) => a.y - b.y)
     const townPaint = drawOrder.some(({ area }) => area.townSurface && pickPack(area.packId).getTownGroundMaterial)
     for (const [index, { area, ring, y }] of drawOrder.entries()) {
       yield
@@ -1642,6 +1708,7 @@ export function* buildTerrainSteps(
         const onTop = higher.priority > area.priority || (higher.priority === area.priority && order < index)
         return onTop && higher.elevationMm === area.elevationMm && (area.townSurface || higher.townSurface) ? [[cover]] : []
       }) : []
+      covers.push(...pavedGround)
       for (const polygon of holes.length ? clipping.difference([ring], ...holes) : [[ring]]) {
         const [outer, ...cutouts] = polygon.map(openRing)
         const support = (x: number, z: number) => Math.min(y, groundHeight(x, z) ?? datum)
@@ -1725,9 +1792,10 @@ export function* buildTerrainSteps(
     usesSharedBridge(path) ? bridgeGround : groundHeight, isJettyPath(path), usesSharedBridge(path)))
   const decksByPath = new Map(decks.map(deck => [deck.path, deck]))
   const bridgeRails = resolveBridgeRailings(decks, view.props)
+  if (paving) buildTownPaving(group, paving, pavedGround, datum, pickPack, tracker)
   for (const path of view.paths) {
     yield
-    if (path.widthMm <= 0) continue
+    if (path.widthMm <= 0 || paving?.pieces.has(path)) continue
     const effectivePack = pickPack(path.packId)
     if (path.kind === 'stairs' || path.kind === 'ramp') {
       buildInclinedPath(group, path, datum, effectivePack, tracker, view, surfaceTextureMode)
@@ -1743,6 +1811,7 @@ export function* buildTerrainSteps(
   }
   if (view.derivedRelations?.junctions?.length) {
     for (const junction of view.derivedRelations.junctions) {
+      if (paving?.coveredJunctions.has(junction.id)) continue
       yield
       buildRoadJunction(group, junction, groundHeight, pickPack(junction.packId), tracker, view, surfaceTextureMode)
     }

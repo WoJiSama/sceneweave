@@ -10,7 +10,8 @@ import { cacheStudioImport, lazyStudioView } from './studio-loading.js'
 import { downloadBlob } from './download-blob.js'
 import type { DirectoryEdit } from './StudioMapDirectory.js'
 import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioAtlasProps, StudioBlueprintModalProps, StudioNewMapEntry } from './studio-types.js'
-import { readShowcaseBytes, showcases, showcaseUrl, type ShowcaseProgress } from './studio-showcases.js'
+import { DEFAULT_CREATION_THEME, type CreationThemeId } from './pack-registry.js'
+import { readShowcaseBytes, riversideShowcaseThemes, showcases, showcaseUrl, type ShowcaseProgress } from './studio-showcases.js'
 import type { UnderlayMapDraft } from './underlay-import.js'
 import type { UvttMap } from './uvtt-import.js'
 import './studio-home.css'
@@ -68,7 +69,7 @@ async function withMiniatureLibrary<T>(action: (library: ReturnType<typeof creat
 const saveDelayMs = 600
 const cachedMapLimit = 2
 const lastMapKey = 'sceneweave.last-opened-map.v2'
-const blankNames: Record<BlankStarterKey, string> = { outdoor: '空白野外', indoor: '空白室内', cyberpunk: '工业场景' }
+const blankNames: Record<BlankStarterKey, string> = { outdoor: '空白野外', indoor: '空白室内' }
 
 interface WorkspaceSession {
   store: WorldStore
@@ -162,6 +163,12 @@ export async function loadShowcase(key: StarterShowcaseKey, report?: (progress: 
   if (key === 'cyberpunk-hub') {
     const { createCyberpunkHubStarter } = await loadCore()
     return { ...createCyberpunkHubStarter(), name }
+  }
+  const riversideTheme = riversideShowcaseThemes[key]
+  if (riversideTheme) {
+    const { generateProceduralWorld } = await import('@sceneweave/generators')
+    return generateProceduralWorld({ name, archetype: 'street', packId: riversideTheme, size: 'medium', seed: 852,
+      streetLayout: 'terraced', depth: 'detailed', timeOfDay: 'noon', weather: 'clear' })
   }
   const cached = cache?.get(key)
   if (cached) return (await loadStorage()).importProjectArchiveV2(cached)
@@ -460,7 +467,7 @@ export function StudioApp() {
   }
 
   const prepareShowcase = useCallback((key: StarterShowcaseKey, action: (doc: WorldDocumentV2) => Promise<void>) => {
-    const label = key === 'cyberpunk-hub' ? '正在生成示范场景…'
+    const label = key === 'cyberpunk-hub' || riversideShowcaseThemes[key] ? '正在生成示范场景…'
       : showcaseCache.current.has(key) ? '正在读取示范场景…' : '正在下载示范场景…'
     runHomeTask(label, async () => {
       const doc = await loadShowcase(key, progress => {
@@ -478,10 +485,10 @@ export function StudioApp() {
     })
   }, [open, prepareShowcase])
 
-  function createBlankMap(theme: BlankStarterKey, size?: BlankMapSize, containerId: string | null = null) {
+  function createBlankMap(theme: BlankStarterKey, size: BlankMapSize, packId: CreationThemeId, containerId: string | null) {
     runHomeTask('正在加载地图引擎…', async () => {
       const { createBlankMapProject } = await loadCore()
-      const doc = createBlankMapProject({ ...size, theme, name: blankNames[theme] })
+      const doc = createBlankMapProject({ ...size, theme, packId, name: blankNames[theme] })
       await open(copyProject(doc), { containerId })
     })
   }
@@ -911,7 +918,7 @@ export function StudioApp() {
       onClose={closeHomeModal} onSelect={selectTokenPreset} />}
     {homeModal?.kind === 'new-map' && <Suspense fallback={<p className="sw-busy" role="status">正在打开新建地图…</p>}>
       <StudioNewMapModal entry={homeModal.entry} busyLabel={busyLabel} download={download} error={homeError} onClose={closeHomeModal}
-        onCreateBlank={(theme, size) => createBlankMap(theme, size, homeModal.containerId)}
+        onCreateBlank={(theme, size, packId) => createBlankMap(theme, size, packId, homeModal.containerId)}
         onCreateFromUnderlay={draft => createMapFromUnderlay(draft, homeModal.containerId)}
         onStartInn={(size, draft) => {
           const containerId = homeModal.containerId
@@ -924,7 +931,7 @@ export function StudioApp() {
         onOpenShowcase={(key, startIn3D) => openShowcase(key, startIn3D, homeModal.containerId)} />
     </Suspense>}
     {homeModal?.kind === 'generator' && <Suspense fallback={<p className="sw-busy" role="status">正在打开生成器…</p>}>
-      <StudioGeneratorModal packId="fantasy-medieval" onClose={closeHomeModal}
+      <StudioGeneratorModal packId={DEFAULT_CREATION_THEME} onClose={closeHomeModal}
         onApply={(doc, startIn3D) => {
           closeHomeModal()
           runHomeTask('正在打开生成地图…', () => open(copyProject(doc), { startIn3D }))

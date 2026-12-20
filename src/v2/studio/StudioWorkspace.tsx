@@ -1,6 +1,6 @@
 import {
   Bot, Box, Check, ChevronDown, ChevronUp, CircleHelp, Download, FileCode2, Home, Image, LockKeyhole, LockKeyholeOpen, Magnet, Minus,
-  MoreHorizontal, MousePointer2, PanelRight, Plus, Redo2, RotateCw, Send, Sparkles, SprayCan, Undo2, Upload,
+  MoreHorizontal, MousePointer2, PanelRight, Plus, Redo2, RotateCw, Settings2, Sparkles, SprayCan, Undo2, Upload,
 } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
@@ -34,15 +34,22 @@ import {
 } from '@sceneweave/storage'
 import { ExtensionSlotRender, ExtensionsTabPanel, useStudioExtensions, type InstalledStudioExtension, type StudioExtensionHost } from './extension-host.js'
 import { defaultExtensions } from './extension-catalog.js'
-import { isKnownStudioPackId, loadThreeThemePack, loadThemePacks, STUDIO_PACK_LABELS, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
-import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS, PROP_MODULE_PRESETS } from './prop-catalog.js'
+import { CREATION_THEME_LABELS, DEFAULT_CREATION_THEME, creationThemeChoices, isCreationThemeId, isKnownStudioPackId, loadThreeThemePack, loadThemePacks,
+  studioPackLabel as packLabel, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
+import { getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS, PROP_MODULE_PRESETS } from './prop-catalog.js'
 import { MapDrawingSession } from './map-drawing-session.js'
+import { MapLabelEditor, MapLabelMenu } from './MapLabels.js'
+import type { MapLabelMode } from '@sceneweave/core'
 import { DrawingOptions } from './DrawingOptions.js'
 import { districtBounds, FILL_VARIANT_SEEDS, planDistrict } from '@sceneweave/generators'
 import { placementMotion } from './placement-motion.js'
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import { CatalogPreview } from './CatalogPreview.js'
-import { propCatalogKey, useCatalogList } from './catalog-preferences.js'
+import {
+  houseAssetCatalogId, houseKeysFromAssetCatalogIds, propAssetCatalogId, propCatalogKey,
+  recordAssetCatalogUse, setHouseAssetCatalogFavorites, toggleAssetCatalogFavorite, useAssetCatalogFavorites,
+  useRecentAssetCatalogIds,
+} from './catalog-preferences.js'
 import { HouseCatalogBrowser } from './HouseCatalogBrowser.js'
 import type { FillSettings } from './fill-settings.js'
 import { terraceNames, townTones } from './scenery-preview.js'
@@ -51,9 +58,11 @@ import { BuildingControls } from './inspector/BuildingControls.js'
 import type { BuildingFocus } from './building-edit.js'
 import { DirectHandles } from './DirectHandles.js'
 import { RoomConnections, wallBordersSecret } from './RoomTools.js'
-import { loadUnifiedAssetCatalog, type UnifiedAssetCatalog } from './asset-catalog.js'
-import type { UnifiedAssetEntry } from './asset-catalog-types.js'
+import { filterUnifiedAssets, furnitureCatalogEntry, loadUnifiedAssetCatalog, type UnifiedAssetCatalog } from './asset-catalog.js'
+import { propFacetEntry, propItemForEntry } from './asset-catalog-facets.js'
+import type { UnifiedAssetEntry, UnifiedAssetFilter } from './asset-catalog-types.js'
 import { AssetImportDialog, type AssetImportPayload } from './AssetImportDialog.js'
+import { AssetPlaceTagFilters } from './AssetLibraryFilters.js'
 import { AssetLibraryPanel } from './AssetLibraryPanel.js'
 import { clearToasts, notifyToast } from './feedback.js'
 import { FeedbackOverlay } from './FeedbackOverlay.js'
@@ -88,7 +97,6 @@ const ExpandDialog = lazy(async () => ({ default: (await import('./MapSetupDialo
 const UnderlayDialog = lazy(() => import('./UnderlayDialog.js'))
 const MapLinkDialog = lazy(() => import('./MapLinkDialog.js'))
 const AssemblyPanel = lazy(async () => ({ default: (await import('./AssemblyPanel.js')).AssemblyPanel }))
-const PlayerImageDialog = lazy(() => import('./PlayerImageDialog.js'))
 const InnGuide = lazy(() => import('./InnGuide.js'))
 const MapTokenPanel = lazy(() => import('./miniatures/MapTokenPanel.js'))
 const ImportPropDialog = lazy(() => import('./ImportPropDialog.js'))
@@ -106,7 +114,6 @@ const StudioShortcutsModal = lazy(async () => ({ default: (await import('./Studi
 const library = createAssetLibraryStorage()
 const templateStorage = createTemplateLibraryStorage()
 
-const ASSET_FAVORITES_KEY = 'sceneweave.asset-favorites.v2'
 const IMAGE_EXTENSIONS = new Set(['png', 'webp', 'jpg', 'jpeg'])
 const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'zip'])
 const ALL_ASSET_ROLES: readonly AssetUsageRole[] = ['prop', 'token', 'door', 'window', 'architecture', 'surface']
@@ -121,26 +128,6 @@ type ImportApplyTarget =
   | { kind: 'terrain-surface'; areaId: Id }
   | { kind: 'path-surface'; pathId: Id }
   | { kind: 'prop'; propId: Id }
-
-function readAssetFavorites(): Set<string> {
-  try {
-    const raw = window.localStorage.getItem(ASSET_FAVORITES_KEY)
-    if (!raw) return new Set()
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return new Set()
-    return new Set(parsed.filter((item): item is string => typeof item === 'string'))
-  } catch {
-    return new Set()
-  }
-}
-
-function writeAssetFavorites(ids: ReadonlySet<string>): void {
-  try {
-    window.localStorage.setItem(ASSET_FAVORITES_KEY, JSON.stringify([...ids]))
-  } catch {
-    // Ignore storage quota or private-browsing failures.
-  }
-}
 
 function sanitizeImportSizeMm(size: PropV2['sizeMm']): PropV2['sizeMm'] {
   return {
@@ -285,7 +272,20 @@ const threeTools = { select: '选择/移动', room: '房间', terrain: '地形',
 const templateRotations = [0, 1, 2, 3] as const
 const roofModes: Record<RoofMode, string> = { exterior: '带顶', cutaway: '剖切', floor: '分层' }
 const audiences: Record<Audience, string> = { gm: '主持人 GM', player: '玩家' }
-const tabs: Record<StudioPanelTab, string> = { inspect: '属性', layers: '图层', scene: '场景', extensions: '扩展' }
+const tabs: Record<StudioPanelTab, string> = {
+  inspect: '属性', layers: '图层', scene: '场景', extensions: '扩展',
+}
+const workspaceLayouts = { professional: '专业', canvas: '画布' } as const
+type WorkspaceLayout = keyof typeof workspaceLayouts
+const workspaceLayoutKey = 'sceneweave.v2.workspace-layout'
+
+function readWorkspaceLayout(): WorkspaceLayout {
+  try {
+    return window.localStorage.getItem(workspaceLayoutKey) === 'canvas' ? 'canvas' : 'professional'
+  } catch {
+    return 'professional'
+  }
+}
 const threeQualities: Record<ThreeQuality, string> = { high: '高画质', balanced: '流畅模式' }
 const threeQualityKey = 'sceneweave-v2-three-quality'
 
@@ -881,7 +881,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [assemblyFocus, setAssemblyFocus] = useState<ReturnType<typeof getAssemblyFocus> | null>(null)
   const focusBounds = useRef<BoundsMm | null>(null)
   const [focusRevision, requestFocus] = useState(0)
-  const [playerFrame, setPlayerFrame] = useState<BoundsMm | undefined>()
+  const [exportScope, setExportScope] = useState<{ initialBounds?: BoundsMm; viewportBounds?: BoundsMm }>({})
   const [roofChoice, setRoofMode] = useState<RoofMode>()
   const [stackFloors, setStackFloors] = useState(false)
   const [surfaceMode, setSurfaceMode] = useState<SurfaceTextureMode>('blend-2d')
@@ -889,19 +889,23 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [cameraChoice, setCamera] = useState<CameraPreset>()
   const [sceneRevision, reframeScene] = useState(0)
   const [tab, setTab] = useState<StudioPanelTab>('inspect')
+  const [layout, setLayout] = useState(readWorkspaceLayout)
+  const [drawerPage, setDrawerPage] = useState<'selection' | 'map'>('selection')
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const [snapMenuOpen, setSnapMenuOpen] = useState(false)
   const moreMenuRef = useRef<HTMLDivElement>(null)
   const snapMenuRef = useRef<HTMLDivElement>(null)
   const [practiceFloor, setPracticeFloor] = useState(innPractice ? floorId : null)
-  const [drawerOpen, setDrawerOpen] = useState(() => !startIn3D && window.innerWidth > 960)
-  const [leftOpen, setLeftOpen] = useState(() => !!innPractice || !!atlas?.returnToken || window.innerWidth > 960)
+  const [drawerOpen, setDrawerOpen] = useState(() => layout === 'professional' && !startIn3D && window.innerWidth > 960)
+  const [leftOpen, setLeftOpen] = useState(() => !!innPractice || !!atlas?.returnToken || (layout === 'professional' && window.innerWidth > 960))
   const [tokenLibraryId, setTokenLibraryId] = useState(atlas?.returnToken?.id)
   const [continuous, setContinuous] = useState(false)
   const [houseContinuous, setHouseContinuous] = useState(false)
   const [houseNumber, setHouseNumber] = useState('1')
-  const [recentHouses, setRecentHouses] = useCatalogList('recentHouses')
-  const [starHouses, setStarHouses] = useCatalogList('favoriteHouses')
+  const assetFavorites = useAssetCatalogFavorites()
+  const assetRecentIds = useRecentAssetCatalogIds()
+  const starHouses = useMemo(() => houseKeysFromAssetCatalogIds(assetFavorites), [assetFavorites])
+  const recentHouses = useMemo(() => houseKeysFromAssetCatalogIds(assetRecentIds).slice(0, 8), [assetRecentIds])
   const listScroll = useRef(0)
   const restoreList = useCallback((element: HTMLDivElement | null) => {
     if (element) element.scrollTop = listScroll.current
@@ -913,8 +917,6 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [lockedGroups, setLockedGroups] = useState<LayerGroup[]>([])
   const [viewsOpen, setViewsOpen] = useState(false)
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'recent' | 'stars'>('all')
-  const [recent, setRecent] = useCatalogList('recentProps')
-  const [stars, setStars] = useCatalogList('favoriteProps')
   const [tool, setTool] = useState<Tool2D>(atlas?.returnToken ? 'prop' : innPractice ? 'room' : 'select')
   const [areaShape, setAreaShape] = useState<Exclude<DrawShapeMode, 'brush'>>('rect')
   const [terrainShape, setTerrainShape] = useState<Exclude<DrawShapeMode, 'circle'>>('rect')
@@ -973,6 +975,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const underlayInput = useRef<HTMLInputElement>(null)
   const heightmapInput = useRef<HTMLInputElement>(null)
   const [showGrid, setShowGrid] = useState(true)
+  const [labelMode, setLabelMode] = useState<MapLabelMode>('auto')
   const [animateMap, setAnimateMap] = useState(() => !window.matchMedia('(prefers-reduced-motion: reduce)').matches)
   const placed = useRef<{ before: WorldDocumentV2; after: WorldDocumentV2 } | null>(null)
   function markPlacement() {
@@ -1013,16 +1016,19 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   })
   const [propGroup, setPropGroup] = useState<PropGroup>('all')
   const [propSearch, setPropSearch] = useState('')
+  const [propPlace, setPropPlace] = useState<UnifiedAssetFilter['place']>('all')
+  const [propTags, setPropTags] = useState<string[]>([])
   const [catalogPackOverride, setCatalogPackOverride] = useState('')
   const [propsViewMode, setPropsViewMode] = useState<'catalog' | 'unified'>('catalog')
   const [stamp, setStamp] = useState<PropCatalogItem>(PROP_CATALOG[0])
   const [armedAsset, setArmedAsset] = useState<UnifiedAssetEntry | null>(null)
   const [furniture, setFurniture] = useState<FurnitureSet | null>(null)
   const [tokenStamp, setTokenStamp] = useState<MapTokenPlacementV2 | null>(atlas?.returnToken?.placement ?? null)
+  const tokenCatalogIds = useRef(new WeakMap<MapTokenPlacementV2, string>())
+  const tokenRequest = useRef(0)
   const [catalogData, setCatalogData] = useState<UnifiedAssetCatalog>({ entries: [], packSummaries: [] })
   const catalogRevision = useRef(0)
   const [catalogActivated, setCatalogActivated] = useState(false)
-  const [assetFavorites, setAssetFavorites] = useState<ReadonlySet<string>>(() => readAssetFavorites())
   const [doorPreset, setDoorPreset] = useState<OpeningToolPreset>(() => defaultOpeningPreset('door'))
   const [windowPreset, setWindowPreset] = useState<OpeningToolPreset>(() => defaultOpeningPreset('window'))
   const [lightPreset, setLightPreset] = useState<LightToolPreset>(() => defaultLightPreset())
@@ -1039,7 +1045,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const pose = tokenStamp?.appearance.poses.find(pose => pose.id === tokenStamp.appearance.poseId)
   const [noteScope, setNoteScope] = useState<Visibility>('gm')
   const [noteText, setNoteText] = useState('')
-  const [modal, setModal] = useState<'blueprint' | 'export' | 'player-image' | 'shortcuts' | 'generator' | 'scenery' | 'district' | 'fill' | 'catalog' | 'ai' | 'grid' | 'expand' | 'underlay' | 'links' | 'asset' | 'pack-switch' | null>(null)
+  const [modal, setModal] = useState<'blueprint' | 'export' | 'shortcuts' | 'generator' | 'scenery' | 'district' | 'fill' | 'catalog' | 'ai' | 'grid' | 'expand' | 'underlay' | 'links' | 'asset' | 'pack-switch' | null>(null)
   const [pendingPackSwitch, setPendingPackSwitch] = useState<string | null>(null)
   const [packSwitchOptions, setPackSwitchOptions] = useState({ syncProps: true, syncBuildings: true, syncSurfaces: true })
   const [lastFill, setLastFill] = useState<FillSettings>()
@@ -1065,6 +1071,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const editor = useRef<SceneweaveCanvas2DEditor | null>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const threeHost = useRef<HTMLDivElement>(null)
+  const sandTableLabels = useRef<HTMLCanvasElement>(null)
   const modelInput = useRef<HTMLInputElement>(null)
   const imageInput = useRef<HTMLInputElement>(null)
   const drag = useRef<DragPreview | null>(null)
@@ -1092,7 +1099,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     isGM, index => chooseCategory(categories[index].id))
   const rotateKey = keyLabel(nav.bindings.rotate)
   const moveKeys = [nav.bindings.w, nav.bindings.a, nav.bindings.s, nav.bindings.d].map(keyLabel)
-  const threePackId = Object.hasOwn(STUDIO_PACK_LABELS, doc.packId) ? doc.packId : 'fantasy-medieval'
+  const threePackId = isKnownStudioPackId(doc.packId) ? doc.packId : DEFAULT_CREATION_THEME
   const activeFloor = doc.floors.find(floor => floor.id === floorId) ?? doc.floors[0]
   const runtimeScope = JSON.stringify([doc.id, activeFloor.id, audience, threePackId, sceneRevision])
   const activeThreePack = readyThree?.scope === runtimeScope && readyThree.runtime === runtime ? readyThree.pack : null
@@ -1129,12 +1136,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const relationsEnabled = Boolean(doc.relations?.enabled)
   const derivedByEntityId = authorizedView.derivedRelations?.byEntityId
   const effectiveWeathering = resolveWeathering(view.environment, view.packId)
-  const catalogPackId = catalogPackOverride || doc.packId
-  const packLabel = (packId: string) => isKnownStudioPackId(packId)
-    ? STUDIO_PACK_LABELS[packId as keyof typeof STUDIO_PACK_LABELS] : packId
-  const packChoices = { '': `跟随地图主题（${packLabel(doc.packId)}）`, ...STUDIO_PACK_LABELS }
-  const choicesForPack = (packId?: string) => packId && !isKnownStudioPackId(packId)
-    ? { ...packChoices, [packId]: packId } : packChoices
+  const catalogPackId = catalogPackOverride || (isKnownStudioPackId(doc.packId) ? doc.packId : DEFAULT_CREATION_THEME)
+  const followPackChoice = { '': `跟随地图主题（${packLabel(doc.packId)}）` }
+  const packChoices = { ...followPackChoice, ...CREATION_THEME_LABELS }
+  const choicesForPack = (packId?: string) => ({ ...followPackChoice, ...creationThemeChoices(packId) })
+  const missingViewPacks = [...collectViewPackIds([view])].filter(id => !isKnownStudioPackId(id))
+  const missingViewPackNotice = missingViewPacks.length
+    ? `当前地图含有无法加载的主题（${missingViewPacks.join('、')}）。受影响对象暂用可用主题显示，保存时保留原主题。`
+    : null
   const stackedViews = useMemo(() => show3D ? getStackedFloorViews(doc, audience, activeFloor, stackFloors, hidden) : [],
     [show3D, doc, audience, activeFloor, stackFloors, hidden])
   const neededPackIdsKey = JSON.stringify(show3D
@@ -1150,6 +1159,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const effects = useMemo(() => sceneEffects(view), [view])
   const clock = useMemo(() => mapClock(view.environment), [view.environment])
   const roofMode = roofChoice ?? (effects.exterior ? 'exterior' : 'cutaway')
+  const showSandTableLabels = show3D && !!activeThreePack && !threeError && !stackFloors && labelMode !== 'none'
+    && (view.rooms.some(room => room.mapLabel || room.address) || view.paths.some(path => path.mapLabel)
+      || view.terrainAreas.some(area => area.mapLabel))
+  useLayoutEffect(() => {
+    if (!runtime || !showSandTableLabels) return
+    runtime.engine.setMapLabelCanvas(sandTableLabels.current, labelMode)
+    return () => runtime.engine.setMapLabelCanvas(null, 'none')
+  }, [runtime, showSandTableLabels, labelMode, audience, activeFloor.id])
   const canFrameWater = effects.hasWater && !stackFloors
   const cameraOptions: Partial<Record<CameraPreset, string>> = {
     ...cameras, ...(effects.hasGrass && { street: '地表近景' }), ...(canFrameWater && { waterside: '水岸近景' }),
@@ -1182,6 +1199,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const activeLayerId = editingLayer?.id
   const practicing = isGM && practiceFloor === activeFloor.id && !editingLayer
   const groupLocked = (key: LayerGroup) => hidden.includes(key) || lockedGroups.includes(key)
+  const housesLocked = !!editingLayer?.locked || groupLocked('rooms') || groupLocked('walls')
   function isGroupLocked(item: HitResult2D) {
     if (groupLocked(hitGroup[item.kind])) return true
     if (item.kind !== 'privacyMask') return false
@@ -1205,12 +1223,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     || unifiedImport.open
   useEffect(() => {
     if (!shouldLoadUnifiedCatalog) return
-    if (!catalogActivated) setCatalogActivated(true)
+    if (!catalogActivated) {
+      setCatalogActivated(true)
+      return
+    }
     const rev = ++catalogRevision.current
-    void loadUnifiedAssetCatalog(libraryItems, doc.packId).then(next => {
+    void loadUnifiedAssetCatalog(libraryItems, catalogPackId).then(next => {
       if (rev === catalogRevision.current) setCatalogData(next)
     }).catch(() => {})
-  }, [shouldLoadUnifiedCatalog, catalogActivated, libraryItems, doc.packId])
+  }, [shouldLoadUnifiedCatalog, catalogActivated, libraryItems, catalogPackId])
   const editingFluid = isGM && show2D && drawerOpen && !modal && tab === 'inspect' && tool === 'select' && !selectedLocked
     && selectedFluid && fluidEdit?.areaId === selectedFluid.id ? fluidEdit.mode : undefined
   useLayoutEffect(() => {
@@ -1242,17 +1263,27 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const buildingLayout = useMemo(() => selectedRoom && building && isGM
     ? layoutBuildingDetails(view, selectedRoom, building) : undefined, [selectedRoom, building, view, isGM])
   const clearance = useMemo(() => showClearance ? computeClearanceWarnings(view) : [], [view, showClearance])
+  const furnitureEntries = useMemo(() => furnitureSets.map(furnitureCatalogEntry), [])
+  const showSets = tool !== 'prop-scatter' && (propGroup === 'all' || propGroup === 'interior')
+  const propCatalogEntries = useMemo(() => [
+    ...(showSets ? furnitureEntries : []),
+    ...[...PROP_CATALOG, ...PROP_MODULE_PRESETS].filter(item => propGroup === 'all' || item.group === propGroup)
+      .map(item => propFacetEntry(item, catalogPackId)),
+  ], [propGroup, furnitureEntries, showSets, catalogPackId])
+  const placementCatalogId = tokenStamp ? tokenCatalogIds.current.get(tokenStamp)
+    : furniture ? furnitureEntries[furnitureSets.indexOf(furniture)]?.id
+      : armedAsset?.id ?? propAssetCatalogId(propCatalogKey(stamp))
   const catalog = useMemo(() => {
-    const items = filterPropCatalog(propSearch, propGroup, catalogPackId)
-    const terms = propSearch.normalize('NFKC').toLowerCase().split(/[\s_-]+/).filter(Boolean)
-    for (const item of PROP_MODULE_PRESETS) {
-      if (propGroup !== 'all' && propGroup !== item.group) continue
-      const label = [item.label, item.moduleKind, PROP_GROUP_LABELS[item.group], ...item.keywords].join(' ').normalize('NFKC').toLowerCase()
-      if (terms.every(term => label.includes(term))) items.push(item)
+    const matching = filterUnifiedAssets(propCatalogEntries, {
+      query: propSearch.replace(/[_-]+/g, ' '), place: propPlace, tags: propTags,
+      favoritesOnly: libraryFilter === 'stars', favoriteIds: assetFavorites,
+      recentIds: libraryFilter === 'recent' ? assetRecentIds : undefined,
+    })
+    return {
+      sets: matching.flatMap(entry => entry.furnitureSetIndex === undefined ? [] : [furnitureSets[entry.furnitureSetIndex]]),
+      items: matching.flatMap(entry => propItemForEntry(entry) ?? []),
     }
-    if (libraryFilter === 'all') return items
-    return (libraryFilter === 'recent' ? recent : stars).flatMap(key => items.filter(item => propCatalogKey(item) === key))
-  }, [propSearch, propGroup, catalogPackId, libraryFilter, stars, recent])
+  }, [propSearch, libraryFilter, assetFavorites, assetRecentIds, propCatalogEntries, propPlace, propTags])
   const thumbKey = selectedProp ? JSON.stringify([selectedProp.packId ?? view.packId, effectiveWeathering, selectedProp.id, selectedProp.category, selectedProp.sizeMm,
     selectedProp.volumeKind, selectedProp.textureAssetId, selectedProp.sideTextureAssetId, selectedProp.modelAssetId, selectedProp.tint, selectedProp.modelSeed,
     selectedProp.moduleKind, selectedProp.mount, selectedProp.pinnedMount, selectedProp.joint, selectedProp.growth]) : ''
@@ -1279,7 +1310,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function requestPackSwitch(packId: string) {
-    if (packId === doc.packId) return
+    if (packId === doc.packId || !isCreationThemeId(packId)) return
     const ground = doc.terrainAreas[0]
     const floor = ground && doc.floors.find(item => item.id === ground.floorId)
     const bounds = floor?.boundsMm
@@ -1395,9 +1426,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (terrainHint.current && terrainHint.current.textContent !== reading) terrainHint.current.textContent = reading
   }
 
-  function selectHit(next: HitResult2D | null) {
+  function selectHit(next: HitResult2D | null, activeTool = tool) {
     setSelectedItems(next ? [next] : [])
-    inspectHit(next)
+    inspectHit(next, activeTool)
   }
 
   useEffect(() => {
@@ -1419,10 +1450,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
   }, [moreMenuOpen, snapMenuOpen, floorMenuOpen])
 
-  function inspectHit(next: HitResult2D | null) {
+  function inspectHit(next: HitResult2D | null, activeTool = tool) {
     if (!isGM) return
-    if (window.innerWidth <= 960 && (practicing || (tool !== 'select' && tool !== 'prop'))) return
-    if (window.innerWidth <= 960 && tool === 'prop' && (continuous || tokenStamp)) return
+    setDrawerPage('selection')
+    if (layout === 'canvas') {
+      if (next && activeTool === 'select' && !practicing && window.innerWidth <= 960) setLeftOpen(false)
+      return
+    }
+    if (window.innerWidth <= 960 && (practicing || (activeTool !== 'select' && activeTool !== 'prop'))) return
+    if (window.innerWidth <= 960 && activeTool === 'prop' && (continuous || tokenStamp)) return
     if (next || window.innerWidth <= 960) setDrawerOpen(!!next)
     if (next && window.innerWidth <= 960) setLeftOpen(false)
   }
@@ -1430,16 +1466,19 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   function selectNew(kind: Exclude<HitResult2D['kind'], 'opening'>, id: Id | null) {
     if (!id) return
     selectHit({ kind, id })
-    if (kind === 'prop' && tool === 'prop' && !tokenStamp && !furniture) {
-      if (!armedAsset) setRecent(items => [propCatalogKey(stamp), ...items.filter(item => item !== propCatalogKey(stamp))].slice(0, 24))
-      if (!continuous) {
-        chooseTool('select')
-        if (window.innerWidth <= 960 && !practicing) { setDrawerOpen(true); setLeftOpen(false) }
-      }
+    if (kind === 'prop' && tool === 'prop' && !tokenStamp && !furniture && !continuous) {
+      chooseTool('select')
+      if (window.innerWidth <= 960 && !practicing) { setDrawerOpen(true); setLeftOpen(false) }
     }
   }
 
+  function selectPlacedProp(id: Id | null, catalogId = placementCatalogId) {
+    if (id && catalogId) recordAssetCatalogUse(catalogId)
+    selectNew('prop', id)
+  }
+
   function chooseTool(next: Tool2D) {
+    tokenRequest.current++
     setPaintingLocal(false)
     setSnapMenuOpen(false)
     setFloorMenuOpen(false)
@@ -1513,10 +1552,36 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function openPanel(next: StudioPanelTab) {
+    if (next === 'scene') setDrawerPage('selection')
     setViewsOpen(false)
     setLeftOpen(true)
     setTab(tab === next && leftOpen && !viewsOpen ? 'inspect' : next)
     if (window.innerWidth <= 960) setDrawerOpen(false)
+  }
+
+  function openMapProperties() {
+    if (tab === 'scene') {
+      setTab('inspect')
+      setPaintingLocal(false)
+    }
+    setDrawerPage('map')
+    setDrawerOpen(true)
+    if (window.innerWidth <= 960 || layout === 'canvas') setLeftOpen(false)
+  }
+
+  function changeLayout(next: WorkspaceLayout) {
+    if (next === layout) return
+    const plan = editor.current
+    if (plan?.isViewFitted()) plan.restoreViewport(plan.getViewport())
+    setLayout(next)
+    try { window.localStorage.setItem(workspaceLayoutKey, next) } catch { /* Storage may be disabled. */ }
+    if (next === 'canvas') {
+      if (tool === 'select' && category === 'select' && !viewsOpen && tab === 'inspect' && !practicing) setLeftOpen(false)
+      if (drawerPage === 'selection' && !visibleSelection.length) setDrawerOpen(false)
+    } else if (isGM && window.innerWidth > 960) {
+      setLeftOpen(true)
+      if (show2D) setDrawerOpen(true)
+    }
   }
 
   function focusSelection() {
@@ -1556,9 +1621,22 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     requestFocus(n => n + 1)
   }
 
-  function previewPlayerImage(bounds?: BoundsMm) {
-    setPlayerFrame(bounds)
-    setModal('player-image')
+  function openExport(initialBounds?: BoundsMm) {
+    const viewport = show2D ? editor.current?.getViewport() : undefined
+    let viewportBounds: BoundsMm | undefined
+    if (viewport) {
+      const board = floorView.boundsMm
+      const { centerMm, widthPx, heightPx, zoomPxPerM } = viewport
+      const halfWidth = 500 * widthPx / zoomPxPerM
+      const halfHeight = 500 * heightPx / zoomPxPerM
+      const x = Math.max(board.x, Math.round(centerMm.x - halfWidth))
+      const y = Math.max(board.y, Math.round(centerMm.y - halfHeight))
+      const right = Math.min(board.x + board.width, Math.round(centerMm.x + halfWidth))
+      const bottom = Math.min(board.y + board.height, Math.round(centerMm.y + halfHeight))
+      if (right > x && bottom > y) viewportBounds = { x, y, width: right - x, height: bottom - y }
+    }
+    setExportScope({ initialBounds, viewportBounds })
+    setModal('export')
   }
 
   function armFurnitureSet(set: FurnitureSet) {
@@ -1598,8 +1676,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           chooseTool(action.tool)
         }
         break
-      case 'privacy': setTab('scene'); break
-      case 'preview': previewPlayerImage(); break
+      case 'privacy': openPanel('scene'); break
+      case 'preview': openExport(); break
     }
   }
 
@@ -1611,6 +1689,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function changeAudience(next: Audience) {
     if (next === audience) return
+    tokenRequest.current++
     setCamera(undefined)
     setAudience(next)
     setPointDraft(null)
@@ -1658,7 +1737,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       notifyToast(linkedRooms.has(room.id) ? '请进入关联地图布置室内。' : '请先选中房屋，开放原地室内后再布置。', { tone: 'warning' })
       return
     }
-    selectNew('prop', apply(() => store.addProp({ ...input, positionMm, floorId: activeFloor.id,
+    selectPlacedProp(apply(() => store.addProp({ ...input, positionMm, floorId: activeFloor.id, visibility: room?.visibility ?? input.visibility,
       layerId: resolveAssemblyLayerId(doc, room, activeLayerId), roomId: room?.id,
       elevationMm: (room?.elevationMm ?? activeFloor.elevationMm) + input.elevationMm }, asset)))
   }
@@ -1697,7 +1776,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           })
         })
       })
-      selectNew('prop', id)
+      selectPlacedProp(id, entry.id)
       return
     }
     const catalogItem = entry.propCategory ? getPropCatalogItem(entry.propCategory, entry.packId ?? catalogPackId) : undefined
@@ -1721,17 +1800,19 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       ...(entry.modelVariant !== undefined ? { modelVariant: entry.modelVariant } : {}),
       ...(catalogItem?.defaultGlow ? { glow: catalogItem.defaultGlow } : {}),
     }))
-    selectNew('prop', id)
+    selectPlacedProp(id, entry.id)
   }
 
   function placeFurniture(set: FurnitureSet, center: PointMm, rotationDeg: number, elevationMm?: number) {
     const ids = apply(() => {
       const layerId = resolveAssemblyLayerId(doc, roomAt(authorizedView, center), activeLayerId)
-      const items = furnitureForFloor(set, authorizedView, center, rotationDeg, layerId, elevationMm)
+      const items = furnitureForFloor(set, authorizedView, center, rotationDeg, layerId, elevationMm,
+        catalogPackId === doc.packId ? undefined : catalogPackId)
       const placed = store.addPropsBatch(items)
       return placed.length ? placed : null
     })
     if (ids) {
+      recordAssetCatalogUse(furnitureEntries[furnitureSets.indexOf(set)].id)
       markPlacement()
       if (!continuous) chooseTool('select')
       if (window.innerWidth > 960 || (!continuous && !practicing)) {
@@ -1759,22 +1840,36 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   function placeToken(positionMm: PointMm, rotationDeg: number, elevationMm?: number) {
     if (!tokenStamp) return
     const room = roomAt(authorizedView, positionMm)
-    selectNew('prop', apply(() => store.placeMapToken({ ...tokenStamp, floorId: activeFloor.id,
+    selectPlacedProp(apply(() => store.placeMapToken({ ...tokenStamp, floorId: activeFloor.id,
       layerId: resolveAssemblyLayerId(doc, room, activeLayerId), positionMm, rotationDeg,
       elevationMm: elevationMm ?? room?.elevationMm ?? activeFloor.elevationMm })))
   }
 
-  function toggleAssetFavorite(entryId: string) {
-    setAssetFavorites(prev => {
-      const next = new Set(prev)
-      if (next.has(entryId)) next.delete(entryId)
-      else next.add(entryId)
-      writeAssetFavorites(next)
-      return next
-    })
-  }
-
   function armUnifiedPlaceEntry(entry: UnifiedAssetEntry) {
+    const request = ++tokenRequest.current
+    if (entry.buildingId) {
+      if (housesLocked) {
+        notifyToast('建房需要显示并解锁「房间」「墙与门窗」和当前图层。', { tone: 'warning' })
+        return
+      }
+      setHouseNumber(entry.buildingId)
+      openCatalog()
+      return
+    }
+    if (entry.furnitureSetIndex !== undefined) {
+      armFurnitureSet(furnitureSets[entry.furnitureSetIndex])
+      return
+    }
+    if (entry.source === 'procedural' && entry.propCategory) {
+      const item = propItemForEntry(entry, catalogPackId)
+      if (!item) return
+      setFurniture(null)
+      setTokenStamp(null)
+      setArmedAsset(null)
+      setStamp(item)
+      chooseTool('prop')
+      return
+    }
     if (entry.source === 'cc0-pack' && entry.tokenId && entry.packId) {
       const packId = entry.packId
       const tokenId = entry.tokenId
@@ -1782,6 +1877,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         try {
           const { listInstalledPackTokens, preparePackToken } = await import('./miniatures/pack-tokens.js')
           const tokens = await listInstalledPackTokens([packId])
+          if (request !== tokenRequest.current || !currentScope.current?.gm) return
           const match = tokens.find(t => t.id === tokenId)
           if (!match) {
             notifyToast('找不到对应的 CC0 棋子素材包文件。', { tone: 'warning' })
@@ -1789,12 +1885,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           }
           const footprint: TokenFootprintV2 = entry.tokenFootprint ?? { mode: 'cells', columns: 1, rows: 1 }
           const placement = await preparePackToken(match, footprint)
+          if (request !== tokenRequest.current || !currentScope.current?.gm) return
+          tokenCatalogIds.current.set(placement, entry.id)
           setFurniture(null)
           setArmedAsset(null)
           setTokenStamp(placement)
           chooseTool('prop')
           notifyToast(`已切换为「${entry.name}」，点击地图放置`, { tone: 'info' })
         } catch (error) {
+          if (request !== tokenRequest.current || !currentScope.current?.gm) return
           notifyToast(`加载棋子素材失败：${detail(error)}`, { tone: 'error' })
         }
       })()
@@ -1855,6 +1954,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     ref: SurfaceAssetRefV2,
     commit: (surfaceAssetRef: SurfaceAssetRefV2, assets?: readonly EmbeddedAssetV2[]) => boolean,
   ): boolean {
+    const save = (nextRef: SurfaceAssetRefV2, assets?: readonly EmbeddedAssetV2[]) => {
+      const saved = apply(() => commit(nextRef, assets)) === true
+      if (saved) recordAssetCatalogUse(entry.id)
+      return saved
+    }
     if (entry.source === 'personal' && entry.personalItemId) {
       const item = libraryItems.find(i => i.id === entry.personalItemId)
       if (!item) {
@@ -1867,9 +1971,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         return false
       }
       const nextRef: SurfaceAssetRefV2 = { ...embedded.surfaceAssetRef, tileSizeMm: ref.tileSizeMm ?? embedded.surfaceAssetRef.tileSizeMm }
-      return apply(() => commit(nextRef, embedded.assets)) === true
+      return save(nextRef, embedded.assets)
     }
-    return apply(() => commit(ref, undefined)) === true
+    return save(ref)
   }
 
   function findDerivedOpeningRecord(openingId: Id): DerivedRelationRecordV2 | undefined {
@@ -2021,6 +2125,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       const embedded = buildEmbeddedFromPersonal(item)
       return apply(() => store.updateProp(prop.id, {
         category: item.category,
+        moduleKind: undefined,
         modelAssetId: embedded.modelAsset?.id ?? null,
         textureAssetId: embedded.textureAsset?.id ?? null,
         packAssetId: null,
@@ -2032,6 +2137,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
     return apply(() => store.updateProp(prop.id, {
       ...(entry.propCategory ? { category: entry.propCategory } : {}),
+      moduleKind: entry.moduleKind,
       packAssetId: entry.packAssetId ?? null,
       modelVariant: entry.modelVariant ?? null,
       modelAssetId: null,
@@ -2088,18 +2194,21 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (!selectedLocked && entry.fallbackMaterial) {
       if (selectedRoom) {
         if (apply(() => store.updateRoom(selectedRoom.id, { floorMaterial: entry.fallbackMaterial, surfaceAssetRef: null }))) {
+          recordAssetCatalogUse(entry.id)
           notifyToast(`已将「${entry.name}」应用到房间「${selectedRoom.name}」`, { tone: 'info' })
         }
         return
       }
       if (selectedArea && selectedArea.kind === 'ground') {
         if (apply(() => store.updateTerrainArea(selectedArea.id, { material: entry.fallbackMaterial, surfaceAssetRef: null }))) {
+          recordAssetCatalogUse(entry.id)
           notifyToast(`已将「${entry.name}」应用到所选地面`, { tone: 'info' })
         }
         return
       }
       if (selectedPath) {
         if (updatePathWithRelationRouting(selectedPath.id, { material: entry.fallbackMaterial, surfaceAssetRef: null })) {
+          recordAssetCatalogUse(entry.id)
           if (!findDerivedPathRecord(selectedPath.id)) {
             notifyToast(`已将「${entry.name}」应用到所选${pathNames[selectedPath.kind]}`, { tone: 'info' })
           }
@@ -2322,7 +2431,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           ...(openingPackId ? { packId: openingPackId } : {}),
           secret: (usePreset && preset.secret) || wallBordersSecret(wall, floorView.rooms),
         }, embeddedOpening?.assets))
-        if (id) selectHit({ kind: 'opening', id, wallId: draft.wallId })
+        if (id) {
+          if (usePreset && preset.assetEntryId) recordAssetCatalogUse(preset.assetEntryId)
+          selectHit({ kind: 'opening', id, wallId: draft.wallId })
+        }
         break
       }
       case 'terrain': case 'water': {
@@ -2501,7 +2613,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         return draft.addProp({ ...placement.prop, layerId: resolveAssemblyLayerId(doc, room, activeLayerId), id: crypto.randomUUID(),
           roomId: room?.id, elevationMm: room?.elevationMm ?? activeFloor.elevationMm })
       })
-      selectNew('prop', id)
+      selectPlacedProp(id, `personal:${item.id}`)
       chooseTool('select')
     })
   }
@@ -2757,7 +2869,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       if (tokenStamp) placeToken(positionMm, rotationDeg, elevationMm)
       else if (armedAsset) placeArmedAsset(armedAsset, positionMm, rotationDeg, elevationMm)
       else if (furniture) placeFurniture(furniture, positionMm, rotationDeg, elevationMm)
-      else selectNew('prop', apply(() => store.addProp({ ...buildCatalogProp(stamp), positionMm, rotationDeg, roomId: room?.id,
+      else selectPlacedProp(apply(() => store.addProp({ ...buildCatalogProp(stamp), positionMm, rotationDeg, roomId: room?.id,
         floorId: activeFloor.id, layerId: resolveAssemblyLayerId(doc, room, activeLayerId), elevationMm, visibility: room?.visibility ?? 'public' })))
     } else if (tool === 'terrain-sculpt') {
       const stroke = beginTerrainStroke(sculptFloor, positionMm, sculpt)
@@ -3153,11 +3265,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   useLayoutEffect(() => {
     editor.current?.setEditorGuides(isGM ? makeGuides(guides, doc.districts) : undefined)
-    editor.current?.setOptions({ terrainAnalysis: isGM ? relief : undefined, showGrid, showGuides, showClearanceHints: showClearance, clearanceWarnings: clearance,
-      showBuildingRoofs: isGM && tool === 'select' && buildingFocus?.mode === 'attachment' && roofMode === 'exterior',
+    editor.current?.setOptions({ terrainAnalysis: isGM ? relief : undefined, showGrid, labelMode, showGuides, showClearanceHints: showClearance, clearanceWarnings: clearance,
+      showBuildingRoofs: roofMode === 'exterior' && (view.rooms.some(room => room.address)
+        || (isGM && tool === 'select' && buildingFocus?.mode === 'attachment')),
       showSightlines: isGM && showSightlines, hideFluidDecorations: isGM && fluidPreview.hideDecorations })
-  }, [show2D, isGM, guides, doc.districts, relief, showGrid, showGuides, showClearance, clearance, showSightlines,
-    fluidPreview.hideDecorations, buildingFocus?.mode, roofMode, tool])
+  }, [show2D, isGM, guides, doc.districts, relief, showGrid, labelMode, showGuides, showClearance, clearance, showSightlines,
+    fluidPreview.hideDecorations, buildingFocus?.mode, roofMode, tool, view.rooms])
 
   useLayoutEffect(() => {
     editor.current?.setSelectedItems(visibleSelection)
@@ -3331,7 +3444,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       const unseen = missing.filter(id => !warnedMissingPacks.current.has(id))
       if (unseen.length) {
         unseen.forEach(id => warnedMissingPacks.current.add(id))
-        setPackNotice('部分素材主题暂不可用，已使用当前主题显示，原始主题设置已保留。')
+        setPackNotice(`当前画面无法加载主题 ${unseen.join('、')}。受影响对象暂用当前主题显示，保存时保留原主题。`)
       }
     })
     return () => { cancelled = true }
@@ -3772,7 +3885,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (!show3D || !current || current.view !== view || !threeHost.current) return null
     const engineCanvas = threeHost.current.querySelector('canvas')
     const dataUrl = current.runtime.engine.capturePng()
-    if (!engineCanvas?.style.filter) return dataUrl
+    if (!engineCanvas || (!engineCanvas.style.filter && !sandTableLabels.current)) return dataUrl
     const output = document.createElement('canvas')
     output.width = engineCanvas.width
     output.height = engineCanvas.height
@@ -3780,6 +3893,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (!ctx) return dataUrl
     ctx.filter = engineCanvas.style.filter
     ctx.drawImage(engineCanvas, 0, 0)
+    ctx.filter = 'none'
+    if (sandTableLabels.current) ctx.drawImage(sandTableLabels.current, 0, 0, output.width, output.height)
     return output.toDataURL('image/png')
   }
 
@@ -4198,6 +4313,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   function renderProps() {
     const stampName = tokenStamp?.name ?? armedAsset?.name ?? furniture?.label ?? stamp.label
     const stampKey = propCatalogKey(stamp)
+    const favorite = !!placementCatalogId && assetFavorites.has(placementCatalogId)
     const placementName = tool === 'prop-scatter' && scatterPreset !== 'current' ? scatterPresets[scatterPreset] : stampName
     return <>
       <div className="sw-props-mode-bar" role="group" aria-label="物品库视图">
@@ -4207,14 +4323,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             title={catalogData.entries.length > 0 ? `共 ${catalogData.entries.length} 项素材（CC0 / 内置 / 个人）` : '全量素材库'}
             onClick={() => setPropsViewMode('unified')}>全量素材库</button>
         </div>
-        <button type="button" className="sw-button" onClick={() => openUnifiedImport('prop')}>
+        {propsViewMode === 'catalog' && <button type="button" className="sw-button" onClick={() => openUnifiedImport('prop')}>
           <Plus size={13} aria-hidden="true" /> 导入
-        </button>
+        </button>}
       </div>
       {propsViewMode === 'unified' ? <>
         <section className="sw-panel-section" aria-label="统一素材库操作">
           <header className="sw-prop-catalog-heading">
-            <h3>{armedAsset ? `放置 · ${armedAsset.name}` : '统一素材库'}</h3>
+            <h3>{tool === 'prop' ? `放置 · ${stampName}` : '统一素材库'}</h3>
             <button type="button" className="sw-button" title="停止放置并切换到选择/移动（Esc）" aria-keyshortcuts="Escape"
               onClick={() => { chooseTool('select'); canvas.current?.focus({ preventScroll: true }) }}>
               <MousePointer2 size={14} aria-hidden="true" />选择/移动
@@ -4227,13 +4343,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         </section>
         <AssetLibraryPanel
           entries={catalogData.entries}
-          activeEntryId={armedAsset?.id ?? null}
+          activeEntryId={tool === 'prop' ? placementCatalogId : null}
           favoriteIds={assetFavorites}
+          recentIds={assetRecentIds}
+          packId={catalogPackId}
+          weatheringLevel={effectiveWeathering}
           onSelectPlaceEntry={armUnifiedPlaceEntry}
           onSelectOpeningEntry={selectOpeningFromLibrary}
           onSelectSurfaceEntry={selectSurfaceFromLibrary}
           onOpenImport={role => openUnifiedImport(role)}
-          onToggleFavorite={toggleAssetFavorite}
+          onToggleFavorite={toggleAssetCatalogFavorite}
           onEditPersonalEntry={entry => {
             const item = libraryItems.find(candidate => candidate.id === entry.personalItemId)
             if (item) setEditingPersonalAsset(item)
@@ -4243,40 +4362,45 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       </> : <>
         <section className="sw-panel-section sw-prop-catalog" aria-label="物件目录">
           <header className="sw-prop-catalog-heading">
-            <h3>物件目录</h3>
+            <SelectField label="素材主题" choices={packChoices} value={catalogPackOverride} onChange={setCatalogPackOverride} />
             <button type="button" className="sw-button" title="停止放置并切换到选择/移动（Esc）" aria-keyshortcuts="Escape"
               aria-label={tokenStamp ? `结束落子 · ${tokenStamp.name}` : undefined} onClick={() => {
                 chooseTool('select')
                 canvas.current?.focus({ preventScroll: true })
               }}><MousePointer2 size={14} aria-hidden="true" />{tokenStamp ? '结束落子' : '选择/移动'}</button>
           </header>
-          <SelectField label="素材主题" choices={packChoices} value={catalogPackOverride} onChange={setCatalogPackOverride} />
           <input type="search" aria-label="搜索物件" placeholder="搜索物件" value={propSearch} onChange={event => setPropSearch(event.currentTarget.value)} />
           <Segmented label="物件分组" choices={propGroups} value={propGroup} onChange={setPropGroup} />
+          <AssetPlaceTagFilters entries={propCatalogEntries} place={propPlace} tags={propTags} onPlace={setPropPlace} onTags={setPropTags} />
           <div className="sw-prop-placement">
             <p role="status" title={furniture ? `每次放置 ${furniture.parts.length} 件，整套可一步撤销` : placementName}>
               {tool === 'prop-scatter' ? '撒点笔刷' : continuous || tokenStamp ? '连续放置' : '单次放置'} · <strong>{placementName}</strong>
               {furniture && `（${furniture.parts.length} 件/次）`}
             </p>
+            {placementCatalogId && <button type="button" className="sw-button sw-catalog-star" aria-pressed={favorite}
+              aria-label={`${favorite ? '★' : '☆'} ${stampName}`} title={`${favorite ? '取消收藏' : '收藏'}「${stampName}」`}
+              onClick={() => toggleAssetCatalogFavorite(placementCatalogId)}>{favorite ? '★' : '☆'}</button>}
             {tool === 'prop' && !show2D && <button type="button" className="sw-button" aria-label="旋转印章" title={`旋转 45°（${rotateKey}，按住 Shift 反向）`}
               onClick={event => rotateStamp(event.shiftKey)}>旋转印章 · {stampAngle}°</button>}
           </div>
           <div className="sw-actions">
             <Segmented label="收藏与最近" choices={{ all: '全部', stars: '收藏', recent: '最近' }} value={libraryFilter} onChange={setLibraryFilter} />
-            <button type="button" className="sw-button" aria-pressed={stars.includes(stampKey)}
-              onClick={() => setStars(items => items.includes(stampKey) ? items.filter(key => key !== stampKey) : [...items, stampKey])}>
-              {stars.includes(stampKey) ? '★' : '☆'} {stamp.label}</button>
+            <button type="button" className="sw-button sw-lib-reset"
+              disabled={!propSearch && propPlace === 'all' && !propTags.length && propGroup === 'all' && libraryFilter === 'all'}
+              onClick={() => {
+                setPropSearch(''); setPropGroup('all'); setPropPlace('all'); setPropTags([]); setLibraryFilter('all')
+              }}>清空筛选</button>
           </div>
           <div className="sw-prop-results" role="group" aria-label="物件结果"
             ref={restoreList} onScroll={event => { listScroll.current = event.currentTarget.scrollTop }}>
-            {libraryFilter === 'all' && tool !== 'prop-scatter' && (propGroup === 'all' || propGroup === 'interior') && !propSearch.trim() &&
+            {catalog.sets.length > 0 &&
               <div className="sw-furniture-sets" role="group" aria-label="成套家具">
-                {furnitureSets.map(set => <button className="sw-catalog-item" key={set.label} type="button" aria-pressed={furniture === set}
+                {catalog.sets.map(set => <button className="sw-catalog-item" key={set.label} type="button" aria-pressed={furniture === set}
                   title={set.parts.map(part => part.name).join(' · ')} onClick={() => armFurnitureSet(set)}>
                   <CatalogPreview item={set} packId={catalogPackId} weatheringLevel={effectiveWeathering} /><span>{set.label}</span></button>)}
               </div>}
             <div className="sw-catalog">
-              {catalog.map(item => <button type="button" className="sw-catalog-item" key={propCatalogKey(item)}
+              {catalog.items.map(item => <button type="button" className="sw-catalog-item" key={propCatalogKey(item)}
                 aria-pressed={!tokenStamp && !armedAsset && !furniture && (tool === 'prop' || (tool === 'prop-scatter' && scatterPreset === 'current')) && stampKey === propCatalogKey(item)}
                 title={`${PROP_GROUP_LABELS[item.group]} · ${formatSize(item.defaultSizeMm.width, item.defaultSizeMm.depth, grid)}`}
                 onClick={() => {
@@ -4290,7 +4414,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
                 <CatalogPreview item={item} packId={catalogPackId} weatheringLevel={effectiveWeathering} /> <span>{item.label}</span>
               </button>)}
             </div>
-            {!catalog.length && <p className="sw-muted">没有匹配的物件</p>}
+            {!catalog.items.length && !catalog.sets.length && <p className="sw-muted">没有匹配的物件</p>}
           </div>
           {show3D && !furniture && <SelectField label="3D 放置面" choices={placementModes} value={placementMode} onChange={setPlacementMode} />}
           {viewMode === '3d' && <button type="button" className="sw-button sw-button-primary" onClick={() => placeAtCenter(buildCatalogProp(stamp))}>
@@ -4383,7 +4507,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           chooseFluidMode('river')
           setFluidLiquid('water')
         }}>绘制溪流</button>}
-        <button type="button" className="sw-button" onClick={() => setTab('scene')}>调整天气</button>
+        <button type="button" className="sw-button" onClick={openMapProperties}>调整天气</button>
         <button type="button" className="sw-button" onClick={() => chooseTool('terrain')}>植被与地表</button>
       </div>
       {effects.hasWater && !water && <p className="sw-muted">点选一片水域可调整流速与流向。</p>}
@@ -4423,7 +4547,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   function renderAtmosphere() {
     return <>
       <PanelSection title="主题包">
-        <SelectField label="地图主题" choices={STUDIO_PACK_LABELS} value={doc.packId} onChange={requestPackSwitch} />
+        <SelectField label="地图主题" choices={creationThemeChoices(doc.packId)} value={doc.packId} onChange={requestPackSwitch} />
         <div className="sw-field">
           <span>场景旧化 · {doc.environment.weathering === undefined ? '默认' : WEATHERING_LABELS[effectiveWeathering]}</span>
           <div className="sw-weathering-segments" role="group" aria-label="场景旧化">
@@ -4523,7 +4647,6 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function renderToolDetails() {
-    const housesLocked = !!editingLayer?.locked || groupLocked('rooms') || groupLocked('walls')
     if (category === 'houses') return <>
       <PanelSection title="整栋建筑">
         <div className="sw-actions">
@@ -4531,7 +4654,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           <label className="sw-check"><input type="checkbox" checked={houseContinuous} onChange={e => setHouseContinuous(e.currentTarget.checked)} />连续建房</label>
         </div>
         {housesLocked && <p className="sw-muted">建房需要显示并解锁「房间」「墙与门窗」和当前图层。</p>}
-        <HouseCatalogBrowser favorites={starHouses} recent={recentHouses} onFavorites={setStarHouses} disabled={housesLocked}
+        <HouseCatalogBrowser favorites={starHouses} recent={recentHouses} onFavorites={setHouseAssetCatalogFavorites} disabled={housesLocked}
           onChoose={value => { setHouseNumber(value); openCatalog() }} />
         {atlas && <button type="button" className="sw-button" onClick={() => setModal('links')}>地图与建筑拼装</button>}
       </PanelSection>
@@ -4705,6 +4828,17 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     return null
   }
 
+  function renderMapLabelEditor() {
+    if (visibleSelection.length !== 1) return null
+    const entity = selectedRoom ?? selectedArea ?? (selectedPath && !findDerivedPathRecord(selectedPath.id) ? selectedPath : undefined)
+    if (!entity) return null
+    return <MapLabelEditor key={JSON.stringify([entity.id, entity.mapLabel, selectedRoom?.address])}
+      doc={doc} entity={entity} locked={selectedLocked}
+      onSave={(mapLabel, address) => apply(() => selectedRoom ? store.updateRoom(entity.id, { mapLabel, address })
+        : selectedArea ? store.updateTerrainArea(entity.id, { mapLabel }) : store.updatePath(entity.id, { mapLabel }))}
+      onAssign={changes => apply(() => store.assignStreetNumbers(changes))} />
+  }
+
   function renderInspect() {
     if (buildingGroup) return <section className="sw-building-controls" aria-label="建筑组合">
       <strong>已选 {groupRooms.length} 间房{visibleSelection.length > groupRooms.length && '及 ' + (visibleSelection.length - groupRooms.length) + ' 件物品'}</strong>
@@ -4802,7 +4936,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         onUpdate={patch => {
           updateOpeningWithRelationRouting(selectedWall.id, selectedOpening.id, patch)
         }}
-        onSelectAsset={(entry, patch) => { applyOpeningAsset(selectedWall.id, selectedOpening.id, entry, patch) }}
+        onSelectAsset={(entry, patch) => {
+          if (applyOpeningAsset(selectedWall.id, selectedOpening.id, entry, patch)) recordAssetCatalogUse(entry.id)
+        }}
         onUpdateWallLayer={ownerWallForLayer ? layerId => { apply(() => store.setEntityLayer({ kind: 'wall', id: ownerWallForLayer }, layerId ?? null)) } : undefined}
         onOpenInterior={extRoom ? () => { if (apply(() => store.openDistrictInterior(extRoom.id, false))) setRoofMode('cutaway') } : undefined}
         onLinkMap={atlas && !derivedOpeningRecord && selectedOpening.kind === 'door' ? () => setModal('links') : undefined}
@@ -5133,7 +5269,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             ])
             apply(() => store.updateProp(selectedProp.id, normalized as Parameters<WorldStore['updateProp']>[1]))
           }}
-          onSelectAsset={entry => { applyPropAsset(selectedProp, entry) }}
+          onSelectAsset={entry => { if (applyPropAsset(selectedProp, entry)) recordAssetCatalogUse(entry.id) }}
           onEditTokenInWorkshop={atlas?.onOpenWorkshop && selectedProp.token ? () => {
             if (!canLeaveEditor()) return
             void atlas.onOpenWorkshop!({ mapId: doc.id, floorId: activeFloor.id, pointMm: selectedProp.positionMm })
@@ -5429,9 +5565,6 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const draftHint = !pointDraft ? '' : pointDraft.canFinish ? `已定 ${pointDraft.pointCount} 点`
     : !pointDraft.pointCount && pointDraft.canRedo ? '可重做' : pointDraft.pointCount < minPoints
       ? `还需 ${minPoints - pointDraft.pointCount} 点` : '请调整轮廓'
-  const panelButtons = (inMenu: boolean) => isGM && (['scene', 'extensions'] as const).map(id =>
-    <button key={id} type="button" className="sw-button sw-panel-toggle" role={inMenu ? 'menuitem' : undefined}
-      aria-pressed={inMenu ? undefined : leftOpen && tab === id} onClick={() => { setMoreMenuOpen(false); openPanel(id) }}>{tabs[id]}</button>)
   const renderPanel = {
     inspect: renderToolDetails,
     layers: renderLayers,
@@ -5454,7 +5587,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       onCommit: (command: (store: WorldStore) => boolean) => { apply(() => command(store)) },
       onFocus: setFocusedDetail, onPreview: setGesturePreview,
     } : undefined
-  return <main className="sw-workspace" data-view={preparing ? '2d' : viewMode} data-opening={preparing ? viewMode : anticipating ? '3d' : undefined}
+  return <main className="sw-workspace" data-view={preparing ? '2d' : viewMode} data-layout={layout} data-opening={preparing ? viewMode : anticipating ? '3d' : undefined}
     data-left={isGM && leftOpen} data-gm={isGM} data-drawer={drawerOpen && isGM} data-saving={saveStatus.kind === 'saving' || undefined}>
     {isGM && <>
       <MapToolRail category={category} onChoose={chooseCategory} />
@@ -5599,6 +5732,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           onPointerDownCapture={event => { nav.active.current = '3d'; beginThreeDrag(event) }} onPointerMove={updateThreeDrag}
           onPointerUp={event => { updateThreeDrag(event); stopThreeDrag(event, true) }}
           onPointerCancel={event => stopThreeDrag(event)} onLostPointerCapture={event => stopThreeDrag(event)} />
+        {showSandTableLabels && <canvas key={JSON.stringify([audience, activeFloor.id])} ref={sandTableLabels}
+          className="sw-sand-table-labels" aria-hidden="true" />}
         {show3D && !preparing && !threeError && runtime && handleProps && <DirectHandles {...handleProps} runtime={runtime} />}
         {show3D && !preparing && !threeError && runtime && landformProps && <TerrainHandles {...landformProps} runtime={runtime} />}
         {viewMode === 'split' && !preparing && <span className="sw-pane-label">Three.js 3D 实时同步</span>}
@@ -5628,7 +5763,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             : <span className="sw-save-status" role="status" data-saved={saveStatus.kind === 'saved'}
                 title={saveStatus.kind === 'temporary' ? '刷新或关闭页面后会丢失，请先备份工程。' : undefined}>
               {saveStatus.kind === 'saved' ? '已存此浏览器' : saveStatus.kind === 'temporary' ? '仅本页暂存'
-                : saveStatus.kind === 'preview' ? '示范预览 · 编辑后另存' : '保存中…'}
+                : saveStatus.kind === 'preview' ? <><span className="sw-full-label">示范预览 · </span>编辑后另存</> : '保存中…'}
             </span>}
           {isGM && !saveConflict && <button type="button" className="sw-button sw-backup-button" title="备份工程（含秘密）"
             aria-label="备份工程" onClick={downloadBackup}><Download size={13} aria-hidden="true" /><span>备份</span></button>}
@@ -5638,32 +5773,37 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           继续{pausedFloor && floorLabel(pausedFloor.index)}{railTools.find(entry => entry.tool === paused.tool)?.label}草稿
         </button>}
       </div>
-      <Segmented label="视图模式" choices={viewModes} compact={{ '2d': '2D', split: '分屏', '3d': '3D' }} value={viewMode}
-        onChange={switchView} onIntent={anticipateView} status={preparing ? '正在切换到 3D' : undefined} />
-      {show3D && !preparing && <div className="sw-roof-controls">
-        <Segmented label="屋顶视图" choices={roofModes} value={roofMode} onChange={setRoofMode} />
-        {doc.floors.length > 1 && <button type="button" className="sw-button" aria-pressed={stackFloors}
-          title="在 3D 视图中同时显示上下楼层（上层半透明透视）" onClick={() => setStackFloors(enabled => !enabled)}>叠层透视</button>}
-      </div>}
-      <Segmented label="受众" choices={audiences} compact={{ gm: 'GM' }} value={audience} onChange={changeAudience} />
-      {panelButtons(false)}
-      {viewMode === 'split' && <button className="sw-button" type="button" title="同步两侧视图中心" aria-pressed={nav.linked}
-        onClick={() => nav.setLinked(!nav.linked)}>联动</button>}
-      <div className="sw-toolbar-actions">
-        <button type="button" className="sw-button sw-button-primary sw-send-player" onClick={() => previewPlayerImage()}>
-          <Send size={15} aria-hidden="true" />发给玩家</button>
+      <div className="sw-toolbar-modes">
+        <Segmented label="视图模式" choices={viewModes} compact={{ '2d': '2D', split: '分屏', '3d': '3D' }} value={viewMode}
+          onChange={switchView} onIntent={anticipateView} status={preparing ? '正在切换到 3D' : undefined} />
+        {show3D && !preparing && <div className="sw-roof-controls">
+          <Segmented label="屋顶视图" choices={roofModes} value={roofMode} onChange={setRoofMode} />
+          {doc.floors.length > 1 && <button type="button" className="sw-button" aria-pressed={stackFloors}
+            title="在 3D 视图中同时显示上下楼层（上层半透明透视）" onClick={() => setStackFloors(enabled => !enabled)}>叠层透视</button>}
+        </div>}
+        <Segmented label="受众" choices={audiences} compact={{ gm: 'GM' }} value={audience} onChange={changeAudience} />
+        {viewMode === 'split' && <button className="sw-button" type="button" title="同步两侧视图中心" aria-pressed={nav.linked}
+          onClick={() => nav.setLinked(!nav.linked)}>联动</button>}
+        <Segmented label="工作区布局" choices={workspaceLayouts} value={layout} onChange={changeLayout} />
         <button type="button" className="sw-icon-button" title={pointDraft ? '退回上一个点（Ctrl+Z）' : '撤销（Ctrl+Z）'} aria-label="撤销" disabled={!isGM || (pointDraft ? !canUndoPoint : !store.canUndo())}
           onClick={undoEdit}><Undo2 size={16} aria-hidden="true" /></button>
         <button type="button" className="sw-icon-button" title={pointDraft ? '恢复上一个点（Ctrl+Y）' : '重做（Ctrl+Y / Ctrl+Shift+Z）'} aria-label="重做"
           disabled={!isGM || (pointDraft ? !pointDraft.canRedo : !store.canRedo())} onClick={redoEdit}><Redo2 size={16} aria-hidden="true" /></button>
-        <button type="button" className="sw-button sw-open-export" onClick={() => setModal('export')}><Download size={15} aria-hidden="true" /> 导出</button>
+      </div>
+      <div className="sw-toolbar-actions">
+        <button type="button" className="sw-button sw-button-primary sw-open-export" onClick={() => openExport()}><Download size={15} aria-hidden="true" /> 导出</button>
         <div className="sw-toolbar-more" ref={moreMenuRef}>
           <button type="button" className="sw-button" aria-expanded={moreMenuOpen} aria-label="更多工具"
             onClick={() => setMoreMenuOpen(open => !open)}>
             <MoreHorizontal size={15} aria-hidden="true" /> 更多<ChevronDown size={13} aria-hidden="true" />
           </button>
           {moreMenuOpen && <div className="sw-more-popover" role="menu" aria-label="更多工具">
-            {panelButtons(true)}
+            {isGM && (['scene', 'extensions'] as const).map(id =>
+              <button key={id} type="button" className="sw-button" role="menuitem"
+                onClick={() => { setMoreMenuOpen(false); openPanel(id) }}>{tabs[id]}</button>)}
+            {isGM && <button type="button" role="menuitem" className="sw-button" onClick={() => { setMoreMenuOpen(false); openMapProperties() }}>
+              <Settings2 size={15} aria-hidden="true" /> 地图属性与天气
+            </button>}
             <button type="button" role="menuitem" className="sw-button" disabled={!isGM} onClick={() => { setMoreMenuOpen(false); setModal('generator') }}>
               <Sparkles size={15} aria-hidden="true" /> 生成地图
             </button>
@@ -5673,6 +5813,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             <button type="button" role="menuitem" className="sw-button" disabled={!isGM} onClick={() => { setMoreMenuOpen(false); setModal('blueprint') }}>
               <FileCode2 size={15} aria-hidden="true" /> 蓝图 JSON
             </button>
+            {isGM && !saveConflict && <button type="button" role="menuitem" className="sw-button" onClick={() => {
+              setMoreMenuOpen(false)
+              downloadBackup()
+            }}><Download size={15} aria-hidden="true" /> 备份工程（含秘密）</button>}
             <button type="button" role="menuitem" className="sw-button" aria-label="快捷键与操作指南" onClick={() => { setMoreMenuOpen(false); setModal('shortcuts') }}>
               <CircleHelp size={15} aria-hidden="true" /> 快捷键与指南
             </button>
@@ -5683,13 +5827,30 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       </div>
     </header>
 
-    {isGM && drawerOpen && <aside ref={drawer} className="sw-drawer" id={controlsId} aria-label="对象属性">
+    {isGM && drawerOpen && <aside ref={drawer} className="sw-drawer" id={controlsId}
+      aria-label={drawerPage === 'map' ? '地图属性' : '对象属性'}>
       <header className="sw-pane-head">
-        <strong>对象属性</strong>
+        <strong>{drawerPage === 'map' ? '地图属性' : '对象属性'}</strong>
+        {drawerPage !== 'selection' && <button type="button" className="sw-button" onClick={() => setDrawerPage('selection')}>返回选区</button>}
         {visibleSelection.length > 0 && <button type="button" className="sw-button" onClick={focusSelection}>聚焦 {keyLabel(nav.bindings.focus)}</button>}
         <button type="button" className="sw-icon-button" aria-label="收起属性" onClick={() => setDrawerOpen(false)}>›</button>
       </header>
-      <div className="sw-drawer-body" data-tab="inspect">{renderInspect()}</div>
+      <div className="sw-drawer-body" key={drawerPage} data-tab="inspect">{drawerPage === 'map' ? renderAtmosphere()
+        : <>{renderMapLabelEditor()}{renderInspect()}</>}</div>
+    </aside>}
+
+    {isGM && layout === 'canvas' && !drawerOpen && (pointDraft ? !leftOpen : visibleSelection.length > 0) && <aside className="sw-canvas-quick" aria-label="画布快捷属性">
+      {pointDraft ? <><strong>未完成绘制</strong><span role="status">{draftHint}</span>
+        <button type="button" className="sw-button" disabled={!canUndoPoint} onClick={undoEdit}>退一点</button>
+        <button type="button" className="sw-button sw-button-primary" disabled={!pointDraft.canFinish} onClick={() => { editor.current?.finishDraft(); focusDrawing() }}>完成</button>
+        <button type="button" className="sw-button" onClick={() => { editor.current?.cancelDraft(); focusDrawing() }}>取消</button>
+        <button type="button" className="sw-button" onClick={() => { setLeftOpen(true); setTab('inspect'); setViewsOpen(false) }}>绘制选项</button></>
+        : <><strong>{selectedRoom?.mapLabel?.name || selectedRoom?.name || selectedArea?.mapLabel?.name || selectedPath?.mapLabel?.name || '已选对象'}</strong>
+          <button type="button" className="sw-button sw-button-primary" onClick={() => {
+            setDrawerPage('selection')
+            setDrawerOpen(true)
+            if (window.innerWidth <= 960) setLeftOpen(false)
+          }}><Settings2 size={14} aria-hidden="true" />编辑属性</button></>}
     </aside>}
 
     {contextMenu && isGM && !modal && <div className="sw-context-menu" ref={menuRef} role="menu" tabIndex={-1} aria-label="画布操作"
@@ -5757,9 +5918,25 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           {isGM && atlas && <button type="button" onClick={() => setModal('links')}>地图与入口</button>}
           {editingLayer && <button type="button" className="sw-exit-assembly" onClick={() => { setAssemblyFocus(null); editor.current?.fitToView() }}
             title={`正在编辑「${editingLayer.name}」，新增内容会随建筑移动`}>退出建筑 · {editingLayer.name}</button>}
-          <button type="button" className="sw-quick-player" onClick={() => previewPlayerImage()}><Download size={13} aria-hidden="true" />玩家图</button>
         </div>
         <div className="sw-telemetry">
+          <MapLabelMenu key={JSON.stringify([activeFloor.id, audience])} view={view} mode={labelMode} onMode={setLabelMode}
+            onLocate={item => {
+              if (isGM) {
+                chooseTool('select')
+                selectHit({ kind: item.kind === 'terrain' ? 'terrainArea' : item.kind, id: item.id }, 'select')
+              }
+              if (show2D && editor.current) {
+                const zoom = editor.current.getViewport().zoomPxPerM
+                if (item.kind === 'room' && zoom < 42) editor.current.zoomBy(42 / zoom)
+                editor.current.centerOn(item.positionMm)
+              }
+              if (show3D) runtime?.engine.centerOn(item.positionMm)
+            }} />
+          {show2D && !show3D && view.rooms.some(room => room.address) && <button type="button"
+            aria-pressed={roofMode === 'exterior'} onClick={() => setRoofMode(roofMode === 'exterior' ? 'cutaway' : 'exterior')}>
+            {roofMode === 'exterior' ? '剖切屋顶' : '显示屋顶'}
+          </button>}
           {isGM ? <>
             <button type="button" className="sw-map-size" aria-label="扩大地图" title="扩大当前楼层范围" onClick={() => setModal('expand')}>
               扩图 · {formatSize(view.boundsMm.width, view.boundsMm.height, grid)}<Plus size={13} aria-hidden="true" />
@@ -5820,6 +5997,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       alert={saveStatus.kind === 'error' ? null : (editError ?? packNotice)}
       onDismissAlert={() => { setEditError(null); setPackNotice(null) }}
     />
+    {missingViewPackNotice && <div className="sw-workspace-alert sw-modal-status" role="status">{missingViewPackNotice}</div>}
 
     {isGM && saveStatus.kind === 'temporary' && !temporaryNoticeDismissed && !packNotice && !editError &&
       <div className="sw-workspace-alert sw-modal-status" role="alert">
@@ -5879,14 +6057,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           onImport={(mm, token) => { setModal(null); setIncoming(null); void importProp(incoming.file, incoming.kind, mm, token) }} />
         : modal === 'expand' ? <ExpandDialog view={floorView} store={store} onClose={() => setModal(null)} />
         : modal === 'underlay' && floorView.floor.underlay ? <UnderlayDialog view={floorView} store={store} onClose={() => setModal(null)} />
-        : modal === 'player-image' ? <PlayerImageDialog doc={doc} extensionHost={extensionHost} floorId={activeFloor.id}
-          bounds={playerFrame} onClose={() => setModal(null)} />
         : modal === 'links' && atlas ? <MapLinkDialog atlas={{
           ...atlas,
           onOpenMap: id => { if (canLeaveEditor()) atlas.onOpenMap(id) },
           onFollowLink: id => { if (canLeaveEditor()) atlas.onFollowLink(id) },
         }} view={floorView} doorId={selectedOpening?.kind === 'door' && !findDerivedOpeningRecord(selectedOpening.id) ? selectedOpening.id : undefined}
-          store={store} onFocus={bounds => focusMap(bounds)} onShare={previewPlayerImage}
+          store={store} onFocus={bounds => focusMap(bounds)} onShare={openExport}
           assemblyPanel={isGM && atlas.onPreviewMap && atlas.onSaveAssemblyMap && <Suspense fallback={<p role="status">正在打开建筑拼装…</p>}>
             <AssemblyPanel store={store} doc={doc} floorId={activeFloor.id} maps={atlas.maps}
               loadMap={atlas.onPreviewMap} onSaveMap={atlas.onSaveAssemblyMap} busy={atlas.busy} links={atlas.links} loadLinks={atlas.loadLinks}
@@ -5896,11 +6072,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         : modal === 'shortcuts' ? <StudioShortcutsModal bindings={nav.bindings} onBindings={nav.setBindings} onClose={() => setModal(null)} />
         : modal === 'catalog' ? isGM && <CatalogHouseDialog view={view} store={store} doc={doc} initialCenter={catalogCenter} rotateKey={nav.bindings.rotate}
           engine={show3D && activeThreePack ? runtime?.engine : undefined}
-          number={houseNumber} setNumber={setHouseNumber} favorites={starHouses} onFavorites={setStarHouses}
+          number={houseNumber} setNumber={setHouseNumber} favorites={starHouses} onFavorites={setHouseAssetCatalogFavorites}
           layerId={activeLayerId} defaultVisibility={defaultVisibility} onClose={() => setModal(null)}
           onPlaced={(houses, expanded, roomId) => {
             const placed = String(Number(houseNumber))
-            setRecentHouses(items => [placed, ...items.filter(value => value !== placed)].slice(0, 8))
+            recordAssetCatalogUse(houseAssetCatalogId(placed))
             if (houseContinuous) {
               markPlacement()
               setRoofMode('exterior')
@@ -5977,7 +6153,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           </PackSwitchDialog>
         })()
         : modal === 'blueprint' ? <StudioBlueprintModal open doc={doc} onClose={() => setModal(null)} onApplyBlueprint={applyBlueprint} />
-        : <StudioExportModal open doc={doc} extensionHost={extensionHost} activeFloorId={activeFloor.id} defaultAudience={audience}
+        : <StudioExportModal open doc={doc} extensionHost={extensionHost} activeFloorId={activeFloor.id} defaultAudience={audience} {...exportScope}
         capture3DReady={show3D && !!activeThreePack && !threeError}
         onExportFloor={isGM && atlas?.onExportScope ? () => {
           setModal(null)

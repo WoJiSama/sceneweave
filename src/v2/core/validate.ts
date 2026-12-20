@@ -35,6 +35,9 @@ export { assertSafeJsonKeys } from './safe-json.js'
 const id = z.string().min(1)
 const mm = z.number().int()
 const pointMm = z.object({ x: mm, y: mm })
+const signText = z.string().trim().min(1).max(48).regex(/^[^\r\n\t]+$/u)
+const mapLabel = z.strictObject({ name: signText, landmark: z.boolean().optional(), offsetMm: pointMm.optional() }).optional()
+const streetAddress = z.strictObject({ streetId: id, number: signText.max(12) }).optional()
 const ringMm = z.array(pointMm).min(3)
 const visibility = z.enum(['public', 'gm'])
 const extras = z.record(z.string(), z.json()).optional()
@@ -375,6 +378,7 @@ export const autoStairIntentSchema = z.strictObject({
 const pinnedRelationKeysSchema = z.array(z.string().min(1).max(160)).max(128)
 
 const roomSchema = z.object({
+  mapLabel, address: streetAddress,
   ...layerable, packId: id.optional(), buildingId: id.optional(), name: z.string(), purpose: z.string(), polygonMm: ringMm,
   footprintKind: z.enum(['polygon', 'circle']).optional(),
   tower: roundTowerSpecSchema.optional(),
@@ -490,6 +494,7 @@ export const fluidSettingsSchema = z.strictObject({
 })
 
 const terrainSchema = z.object({
+  mapLabel,
   townSurface: z.boolean().optional(),
   ...layerable, packId: id.optional(), kind: z.enum(['ground', 'water']), polygonMm: ringMm, elevationMm: mm,
   priority: mm, material, textureAssetId: id.optional(), surfaceAssetRef: surfaceAssetRefSchema.nullish(),
@@ -512,6 +517,7 @@ const terrainSchema = z.object({
   }
 })
 const pathSchema = z.object({
+  mapLabel,
   bridgeProfile: z.enum(['jetty', 'arch']).optional(),
   pinnedSource: pinnedSource.optional(),
   townSurface: z.boolean().optional(),
@@ -635,6 +641,14 @@ const worldFields = z.object({
 })
 
 function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
+  if (doc.rooms.some(room => room.address)) {
+    const roads = new Map(doc.paths.filter(path => path.kind === 'road').map(path => [path.id, path.floorId]))
+    for (const [i, room] of doc.rooms.entries()) {
+      if (room.address && roads.get(room.address.streetId) !== room.floorId) {
+        ctx.addIssue({ code: 'custom', path: ['rooms', i, 'address'], message: '门牌必须关联本层的街道' })
+      }
+    }
+  }
   if (doc.buildings.some(building => building.profile?.roomOverrides) || doc.rooms.some(room => room.storeySection)
     || doc.paths.some(path => path.stairConnection)) {
     const rooms = new Map(doc.rooms.map(room => [room.id, room]))

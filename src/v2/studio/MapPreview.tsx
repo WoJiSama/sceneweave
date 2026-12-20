@@ -8,6 +8,7 @@ interface MapPreviewProps {
   view: WorldViewV2
   fit?: BoundsMm
   gridVisible?: boolean
+  showBuildingRoofs?: boolean
   marker?: PointMm
   segment?: [PointMm, PointMm]
   outline?: BoundsMm
@@ -28,7 +29,7 @@ export function clampPoint(p: PointMm, bounds: BoundsMm) {
 }
 
 // All gestures run against an audience-filtered copy. Only the dialog's Apply button changes the world.
-export function MapPreview({ label, view, fit = view.boundsMm, gridVisible = true, marker, segment, outline, shaded, overlay, onGesture }: MapPreviewProps) {
+export function MapPreview({ label, view, fit = view.boundsMm, gridVisible = true, showBuildingRoofs, marker, segment, outline, shaded, overlay, onGesture }: MapPreviewProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const gesture = useRef<{ id: number; point: PointMm } | null>(null)
   const [revision, repaint] = useState(0)
@@ -79,7 +80,7 @@ export function MapPreview({ label, view, fit = view.boundsMm, gridVisible = tru
     if (el.width !== Math.round(widthPx * scale)) el.width = Math.round(widthPx * scale)
     if (el.height !== Math.round(heightPx * scale)) el.height = Math.round(heightPx * scale)
     ctx.setTransform(el.width / widthPx, 0, 0, el.height / heightPx, 0, 0)
-    renderWorldView2D(ctx, view, viewport, { showGrid: gridVisible, overlayDrawers: overlay ? [overlay] : undefined }, textures, motion, true)
+    renderWorldView2D(ctx, view, viewport, { showGrid: gridVisible, showBuildingRoofs, overlayDrawers: overlay ? [overlay] : undefined }, textures, motion, true)
     ctx.lineWidth = 2
     ctx.strokeStyle = '#ffdd87'
     ctx.fillStyle = '#301e0e'
@@ -116,7 +117,7 @@ export function MapPreview({ label, view, fit = view.boundsMm, gridVisible = tru
       ctx.stroke()
     }
     return () => motion.cancel()
-  }, [view, gridVisible, marker, segment, outline, shaded, overlay, viewport, revision, textures, motion])
+  }, [view, gridVisible, showBuildingRoofs, marker, segment, outline, shaded, overlay, viewport, revision, textures, motion])
   return <div className="sw-map-preview">
     <canvas aria-label={label} ref={canvas} data-active={!!onGesture}
       onPointerDown={event => {

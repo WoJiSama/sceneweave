@@ -1,135 +1,16 @@
-import { Box, CheckCircle2, Download, DoorOpen, Layers, Plus, Search, Sparkles, Star, Trash2, TriangleAlert, Upload, UserRound, X } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { CheckCircle2, Download, Plus, Trash2, TriangleAlert, Upload, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import type { AssetUsageRole, PropV2 } from '@sceneweave/core'
-import type { InstalledPackSummary, UnifiedAssetEntry, UnifiedAssetSource } from './asset-catalog-types.js'
+import type { InstalledPackSummary, UnifiedAssetEntry } from './asset-catalog-types.js'
 import { PRESET_ASSET_TAGS, ROLE_LABELS } from './pack-asset-metadata.js'
+import { AssetLibraryCard, AssetLibraryPreview } from './AssetLibraryCard.js'
+import { AssetLibraryFilters, useAssetLibraryFilters } from './AssetLibraryFilters.js'
+import { assetPlaceLabel } from './asset-catalog-facets.js'
 import { notifyToast } from './feedback.js'
 import './inspector/inspector.css'
 import './asset-library-ui.css'
 
-type RoleTab = 'all' | 'prop' | 'token' | 'opening' | 'architecture' | 'surface'
-type SourceFilter = 'all' | 'cc0-pack' | 'builtin' | 'personal'
-
-const ROLE_TABS: readonly { key: RoleTab; label: string }[] = [
-  { key: 'all', label: '全部素材' },
-  { key: 'prop', label: '物件摆件' },
-  { key: 'token', label: '棋子' },
-  { key: 'opening', label: '门窗' },
-  { key: 'architecture', label: '建筑构件' },
-  { key: 'surface', label: '表面材质' },
-]
-
-const SOURCE_FILTERS: readonly { key: SourceFilter; label: string }[] = [
-  { key: 'all', label: '全部来源' },
-  { key: 'cc0-pack', label: 'CC0 3D' },
-  { key: 'builtin', label: '内置' },
-  { key: 'personal', label: '个人素材' },
-]
-
 const ALL_ROLES: readonly AssetUsageRole[] = ['prop', 'token', 'door', 'window', 'architecture', 'surface']
-
-function matchesRoleTab(entry: UnifiedAssetEntry, tab: RoleTab): boolean {
-  if (tab === 'all') return true
-  if (tab === 'opening') return entry.roles.includes('door') || entry.roles.includes('window')
-  return entry.roles.includes(tab)
-}
-
-function matchesSourceFilter(source: UnifiedAssetSource, filter: SourceFilter): boolean {
-  if (filter === 'all') return true
-  if (filter === 'builtin') return source === 'builtin-glb' || source === 'procedural'
-  return source === filter
-}
-
-function EntryIcon({ entry, size = 24 }: { entry: UnifiedAssetEntry; size?: number }) {
-  if (entry.roles.includes('surface')) return <Layers size={size} aria-hidden="true" />
-  if (entry.roles.includes('door') || entry.roles.includes('window')) return <DoorOpen size={size} aria-hidden="true" />
-  if (entry.roles.includes('token')) return <UserRound size={size} aria-hidden="true" />
-  if (entry.roles.includes('architecture')) return <Sparkles size={size} aria-hidden="true" />
-  return <Box size={size} aria-hidden="true" />
-}
-
-function HomeCard({
-  entry,
-  active,
-  favorite,
-  bakedThumb,
-  onSelect,
-  onToggleFavorite,
-  onRequestThumb,
-  onThumbLoaded,
-}: {
-  entry: UnifiedAssetEntry
-  active: boolean
-  favorite: boolean
-  bakedThumb?: string
-  onSelect: () => void
-  onToggleFavorite?: () => void
-  onRequestThumb?: (entry: UnifiedAssetEntry) => Promise<string | undefined>
-  onThumbLoaded: (id: string, url: string) => void
-}) {
-  const ref = useRef<HTMLDivElement>(null)
-  const requested = useRef(false)
-  const thumb = entry.thumbnailUrl ?? bakedThumb
-
-  useEffect(() => {
-    if (thumb || !onRequestThumb || !entry.bakeModelUrl || requested.current) return
-    const node = ref.current
-    if (!node) return
-    let cancelled = false
-    const run = () => {
-      if (requested.current || cancelled) return
-      requested.current = true
-      void onRequestThumb(entry).then(url => {
-        if (!cancelled && url) onThumbLoaded(entry.id, url)
-      }).catch(() => {})
-    }
-    if (typeof IntersectionObserver === 'undefined') {
-      run()
-      return () => { cancelled = true }
-    }
-    const observer = new IntersectionObserver(items => {
-      if (items.some(item => item.isIntersecting)) {
-        observer.disconnect()
-        run()
-      }
-    }, { rootMargin: '140px' })
-    observer.observe(node)
-    return () => {
-      cancelled = true
-      observer.disconnect()
-    }
-  }, [thumb, entry, onRequestThumb, onThumbLoaded])
-
-  return (
-    <div ref={ref} className="sw-lib-card" data-active={active ? 'true' : 'false'}>
-      <button type="button" className="sw-lib-card-main" onClick={onSelect} title={entry.name}>
-        <span className="sw-lib-card-thumb">
-          {thumb
-            ? <img src={thumb} alt="" loading="lazy" decoding="async" />
-            : <EntryIcon entry={entry} />}
-          <span className="sw-lib-card-badge" data-source={entry.source}>{entry.sourceLabel}</span>
-        </span>
-        <span className="sw-lib-card-name">{entry.name}</span>
-      </button>
-      {onToggleFavorite && (
-        <div className="sw-lib-card-tools">
-          <button
-            type="button"
-            className="sw-lib-card-icon-btn"
-            aria-label={favorite ? '取消收藏' : '收藏'}
-            aria-pressed={favorite}
-            onClick={event => {
-              event.stopPropagation()
-              onToggleFavorite()
-            }}
-          >
-            <Star size={11} aria-hidden="true" fill={favorite ? 'currentColor' : 'none'} />
-          </button>
-        </div>
-      )}
-    </div>
-  )
-}
 
 export interface PersonalAssetUpdatePatch {
   name: string
@@ -141,8 +22,10 @@ export interface PersonalAssetUpdatePatch {
 
 export interface StudioAssetLibraryHomeProps {
   entries: readonly UnifiedAssetEntry[]
+  packId?: string
   packSummaries?: readonly InstalledPackSummary[]
   favoriteIds?: ReadonlySet<string>
+  recentIds?: readonly string[]
   busy?: boolean
   onOpenImport: () => void
   onExportLibraryZip?: () => void
@@ -155,8 +38,10 @@ export interface StudioAssetLibraryHomeProps {
 
 export function StudioAssetLibraryHome({
   entries,
+  packId,
   packSummaries,
   favoriteIds,
+  recentIds,
   busy,
   onOpenImport,
   onExportLibraryZip,
@@ -167,13 +52,7 @@ export function StudioAssetLibraryHome({
   onRequestThumb,
 }: StudioAssetLibraryHomeProps) {
   const zipInputRef = useRef<HTMLInputElement>(null)
-  const [roleTab, setRoleTab] = useState<RoleTab>('all')
-  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all')
-  const [query, setQuery] = useState('')
-  const [selectedTags, setSelectedTags] = useState<string[]>([])
-  const [favoritesOnly, setFavoritesOnly] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [bakedThumbs, setBakedThumbs] = useState<Record<string, string>>({})
 
   // Personal item inline edit state
   const [editName, setEditName] = useState('')
@@ -186,30 +65,9 @@ export function StudioAssetLibraryHome({
   const [editTileM, setEditTileM] = useState('2.4')
   const [confirmDelete, setConfirmDelete] = useState(false)
 
-  const handleThumbLoaded = useMemo(() => (id: string, url: string) => {
-    setBakedThumbs(prev => (prev[id] === url ? prev : { ...prev, [id]: url }))
-  }, [])
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return entries.filter(entry => {
-      if (!matchesRoleTab(entry, roleTab)) return false
-      if (!matchesSourceFilter(entry.source, sourceFilter)) return false
-      if (favoritesOnly && !favoriteIds?.has(entry.id)) return false
-      if (selectedTags.length > 0 && !selectedTags.every(tag => entry.tags.includes(tag))) return false
-      if (!q) return true
-      return entry.name.toLowerCase().includes(q)
-        || entry.sourceLabel.toLowerCase().includes(q)
-        || entry.tags.some(tag => tag.toLowerCase().includes(q))
-        || (entry.propCategory?.toLowerCase().includes(q) ?? false)
-        || (entry.packId?.toLowerCase().includes(q) ?? false)
-    })
-  }, [entries, roleTab, sourceFilter, favoritesOnly, favoriteIds, selectedTags, query])
-
-  const selectedEntry = useMemo(
-    () => (selectedId ? entries.find(item => item.id === selectedId) ?? null : null),
-    [entries, selectedId],
-  )
+  const filters = useAssetLibraryFilters(entries, favoriteIds, recentIds)
+  const { filtered } = filters
+  const selectedEntry = selectedId ? filtered.find(item => item.id === selectedId) : undefined
 
   useEffect(() => {
     if (!selectedEntry) return
@@ -223,10 +81,6 @@ export function StudioAssetLibraryHome({
     setEditTileM(selectedEntry.tileSizeMm ? String(Number((selectedEntry.tileSizeMm / 1000).toFixed(3))) : '2.4')
     setConfirmDelete(false)
   }, [selectedEntry])
-
-  function toggleFilterTag(tag: string) {
-    setSelectedTags(prev => (prev.includes(tag) ? prev.filter(item => item !== tag) : [...prev, tag]))
-  }
 
   function addEditTag(raw: string) {
     const pieces = raw.split(/[,，]/).map(item => item.trim()).filter(Boolean)
@@ -349,62 +203,9 @@ export function StudioAssetLibraryHome({
         )}
 
         <div className="sw-home-lib-toolbar">
-          <div className="sw-home-lib-toolbar-row">
-            <div className="sw-home-lib-role-tabs" role="group" aria-label="用途筛选">
-              {ROLE_TABS.map(tab => (
-                <button key={tab.key} type="button" aria-pressed={roleTab === tab.key} onClick={() => setRoleTab(tab.key)}>
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-            <div className="sw-lib-search-box" style={{ maxWidth: 280, marginLeft: 'auto' }}>
-              <Search size={14} aria-hidden="true" />
-              <input
-                type="search"
-                aria-label="搜索全部素材"
-                placeholder="搜索名称、标签、类别…"
-                value={query}
-                onChange={event => setQuery(event.currentTarget.value)}
-              />
-            </div>
-            {onToggleFavorite && (
-              <button type="button" className="sw-button" aria-pressed={favoritesOnly} onClick={() => setFavoritesOnly(prev => !prev)}>
-                <Star size={14} aria-hidden="true" fill={favoritesOnly ? 'currentColor' : 'none'} /> 仅收藏
-              </button>
-            )}
-          </div>
-
-          <div className="sw-home-lib-toolbar-row">
-            <div className="sw-lib-source-pills" role="group" aria-label="来源筛选">
-              {SOURCE_FILTERS.map(item => (
-                <button key={item.key} type="button" aria-pressed={sourceFilter === item.key} onClick={() => setSourceFilter(item.key)}>
-                  {item.label}
-                </button>
-              ))}
-            </div>
-            <span className="sw-muted" style={{ fontSize: '.78rem', marginLeft: 'auto' }}>
-              共 {filtered.length} / {entries.length} 项
-            </span>
-          </div>
-
-          <div className="sw-asset-tag-chips" role="group" aria-label="标签筛选">
-            {PRESET_ASSET_TAGS.map(tag => (
-              <button
-                key={tag}
-                type="button"
-                className="sw-lib-tag-chip"
-                aria-pressed={selectedTags.includes(tag)}
-                onClick={() => toggleFilterTag(tag)}
-              >
-                {tag}
-              </button>
-            ))}
-            {selectedTags.length > 0 && (
-              <button type="button" className="sw-lib-tag-chip" onClick={() => setSelectedTags([])}>
-                清空标签
-              </button>
-            )}
-          </div>
+          <AssetLibraryFilters state={filters} searchLabel="搜索全部素材"
+            favoritesEnabled={Boolean(onToggleFavorite)} recentEnabled={Boolean(recentIds)} />
+          <span className="sw-muted" role="status">共 {filtered.length} 项</span>
         </div>
 
         <div className="sw-home-lib-layout" data-detail={selectedEntry ? 'true' : 'false'}>
@@ -414,14 +215,13 @@ export function StudioAssetLibraryHome({
             ) : (
               <div className="sw-home-lib-grid">
                 {filtered.map(entry => (
-                  <HomeCard
+                  <AssetLibraryCard
                     key={entry.id}
                     entry={entry}
+                    packId={packId}
                     active={entry.id === selectedId}
                     favorite={Boolean(favoriteIds?.has(entry.id))}
-                    bakedThumb={bakedThumbs[entry.id]}
                     onRequestThumb={onRequestThumb}
-                    onThumbLoaded={handleThumbLoaded}
                     onSelect={() => setSelectedId(entry.id)}
                     onToggleFavorite={onToggleFavorite ? () => onToggleFavorite(entry.id) : undefined}
                   />
@@ -431,7 +231,8 @@ export function StudioAssetLibraryHome({
           </div>
 
           {selectedEntry && (
-            <aside className="sw-home-lib-detail" aria-label="素材详情">
+            <aside key={selectedEntry.id} className="sw-home-lib-detail" aria-label="素材详情"
+              onKeyDown={event => { if (event.key === 'Escape' && !event.nativeEvent.isComposing) setSelectedId(null) }}>
               <div className="sw-home-lib-detail-header">
                 <h3>{selectedEntry.name}</h3>
                 <button type="button" className="sw-icon-button" style={{ width: 28, minHeight: 28 }} aria-label="关闭详情" onClick={() => setSelectedId(null)}>
@@ -439,13 +240,12 @@ export function StudioAssetLibraryHome({
                 </button>
               </div>
               <div className="sw-home-lib-detail-preview">
-                {(selectedEntry.thumbnailUrl ?? bakedThumbs[selectedEntry.id])
-                  ? <img src={selectedEntry.thumbnailUrl ?? bakedThumbs[selectedEntry.id]} alt={selectedEntry.name} />
-                  : <EntryIcon entry={selectedEntry} size={42} />}
+                <AssetLibraryPreview entry={selectedEntry} packId={packId} onRequestThumb={onRequestThumb} />
               </div>
 
               <div className="sw-home-lib-detail-meta">
                 <span>来源：<strong>{selectedEntry.sourceLabel}</strong></span>
+                {Boolean(selectedEntry.places?.length) && <span>场所：<strong>{selectedEntry.places?.map(assetPlaceLabel).join('、')}</strong></span>}
                 {selectedEntry.packId && <span>所属包：<strong>{selectedEntry.packId}</strong></span>}
                 {selectedEntry.license && <span>许可协议：<strong>{selectedEntry.license}</strong></span>}
                 {selectedEntry.sizeMm && (

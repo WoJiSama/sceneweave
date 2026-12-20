@@ -293,7 +293,7 @@ function recordingContext() {
 }
 
 describe('Canvas2D town roofs and symbols', () => {
-  const packs = ['fantasy-medieval', 'modern-urban', 'cyberpunk-industrial', 'cthulhu-investigation', 'ocean-archipelago']
+  const packs = ['fantasy-medieval', 'fairytale-riverside', 'modern-urban', 'cyberpunk-industrial', 'cthulhu-investigation', 'ocean-archipelago']
   const categories = ['street-lamp', 'stone-well', 'handcart', 'notice-board', 'wooden-fence', 'hay-bale'] as const
   const frame = { centerMm: { x: 2000, y: 2000 }, zoomPxPerM: 80, widthPx: 640, heightPx: 480 }
   const roofTones = [
@@ -316,6 +316,16 @@ describe('Canvas2D town roofs and symbols', () => {
       roof: { style: 'gable', material: 'terracotta', overhangMm: 200, pitchDeg: 35, ridgeAxis: 'auto' },
     } }]
   }
+
+  it('matches the light deck and red rails of a modern bridge in a mixed plan', () => {
+    const doc = townWorld()
+    doc.paths = [{ id: 'bridge', floorId, kind: 'bridge', packId: 'modern-urban', material: 'stone-floor', railing: true,
+      centerlineMm: [{ x: 2000, y: 0 }, { x: 2000, y: 4000 }], widthMm: 1700, elevationMm: 240, visibility: 'public' }]
+    const { ctx, strokes } = recordingContext()
+    renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'), frame, { transparentBackground: true, showGrid: false })
+    expect(strokes.map(stroke => stroke.color)).toContain('#dad9d4')
+    expect(strokes.filter(stroke => stroke.color === '#a94f44')).toHaveLength(2)
+  })
 
   it.each(categories)('draws %s in every theme and art style without covering the full footprint', category => {
     for (const packId of packs) for (const style of ['original', 'handDrawn', 'lineArt'] as const) {
@@ -2069,6 +2079,22 @@ describe('Canvas2D privacy composition', () => {
         ? [{ opacity: 0.65, priorFills: doc.rooms.length }] : [{ opacity: 0.2, priorFills: 0 }])
     }
     expect(doc.floors[0].underlay).toEqual(saved)
+  })
+
+  it('draws published signs only on the filtered floor and respects wordless mode and cropping', () => {
+    const doc = world()
+    doc.rooms[0].mapLabel = { name: '余烬酒馆' }
+    doc.rooms[1].mapLabel = { name: '密室招牌' }
+    const view = filterWorldForAudience(doc, 'player')
+    const frame = { centerMm: { x: 3500, y: 2200 }, widthPx: 900, heightPx: 650, zoomPxPerM: 100 }
+    for (const labelMode of ['auto', 'full', 'none'] as const) {
+      const { ctx, labels } = recordingContext()
+      renderWorldView2D(ctx, view, frame, { labelMode })
+      expect(labels).toEqual(labelMode === 'none' ? [] : ['余烬酒馆'])
+    }
+    const crop = recordingContext()
+    renderWorldView2D(crop.ctx, { ...view, boundsMm: { x: 2500, y: 0, width: 4000, height: 4000 } }, frame, { labelMode: 'full' })
+    expect(crop.labels).toEqual([])
   })
 
   it('uses opaque cover, solid floors and distinct visible door and grid symbols in tactical images', () => {

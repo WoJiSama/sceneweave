@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { filterWorldForAudience, type WorldDocumentV2 } from '../src/v2/core/index.js'
-import { chooseMapTool, openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint, openStudioPanel } from './home-actions'
 
 type MetrePoint = readonly [number, number]
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
@@ -66,7 +66,7 @@ async function road(page: Page, locations: readonly MetrePoint[]) {
 }
 
 async function setRelations(page: Page, enabled: boolean) {
-  if (!(await relationToggle(page).isVisible())) await button(page, '场景').click()
+  if (!(await relationToggle(page).isVisible())) await openStudioPanel(page, '场景')
   await relationToggle(page).setChecked(enabled)
   await expect(relationToggle(page)).toBeChecked({ checked: enabled })
   if (await button(page, '属性').getAttribute('aria-expanded') !== 'true') await button(page, '属性').click()

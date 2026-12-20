@@ -86,7 +86,7 @@ test('starts a 12 × 8 m map, adds a stable on the east wall and undoes the enti
   expect(await blueprint(page)).toEqual(after)
   await page.getByRole('button', { name: '导出', exact: true }).click()
   const [download] = await Promise.all([
-    page.waitForEvent('download'), page.getByRole('button', { name: '下载玩家图 PNG' }).click(),
+    page.waitForEvent('download'), page.getByRole('link', { name: '保存 PNG' }).click(),
   ])
   const png = await readFile(await download.path())
   expect(png.readUInt32BE(16)).toBe(2 * png.readUInt32BE(20))

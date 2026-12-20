@@ -152,6 +152,9 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
       return handles
     }
     const pitched = room.storeySection?.hasRoof !== false && ['gable', 'saltbox', 'gambrel', 'hip', 'spire'].includes(layout.roof.style)
+    // Leave the two-line sign and address readable under the 28 px touch targets.
+    const labelY = !space && (room.mapLabel || room.address) ? projection.project(center, top)?.y : undefined
+    const roofOffsetY = labelY == null ? -20 : labelY < 56 ? 42 : -42
     function pitchChange({ dyMm }: DragInput) {
       const pitchDeg = clamp(layout!.roof.pitchDeg + Math.round(dyMm / 100), 0, 75)
       return { text: '屋顶坡度 ' + pitchDeg + '°', action: action({ kind: 'pitch', pitchDeg }) }
@@ -159,7 +162,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
     if (!room.storeySection?.sourceRoomId) {
       const storeys = room.frontage?.storeys ?? building.profile?.storeys ?? 1
       handles.push({ key: 'height', kind: 'height', label: '拖动增减层数 · Shift 调墙高' + (pitched ? ' · Ctrl 调坡度' : ''),
-        point: center, elevation: top, offset: { x: 0, y: -20 },
+        point: center, elevation: top, offset: { x: 0, y: roofOffsetY },
         change(input) {
           if (input.ctrlKey && pitched) return pitchChange(input)
           if (input.shiftKey) {
@@ -171,7 +174,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
         } })
     }
     if (pitched) handles.push({ key: 'pitch', kind: 'pitch', label: '拖动调整屋顶坡度', point: center, elevation: top,
-      offset: { x: 32, y: -20 }, change: pitchChange })
+      offset: { x: 32, y: roofOffsetY }, change: pitchChange })
     if (room.tower) {
       const tower = room.tower
       handles.push({ key: 'radius', kind: 'radius', label: '拖动调整圆塔半径', elevation, point: shift(center, { x: tower.radiusMm, y: 0 }),

@@ -105,10 +105,11 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     await expect(page.locator('.sw-viewport-2d')).toHaveCount(0)
     await expect(page.locator('.sw-viewport-3d')).toBeVisible()
 
-    // Return home and verify independent cyberpunk ThemePack showcase loads cleanly.
+    // Legacy sample links remain readable, but new maps use the three creation themes.
     await page.getByRole('button', { name: '首页' }).click()
     await page.getByRole('button', { name: '街区建筑', exact: true }).click()
-    await page.locator('[data-showcase="cyberpunk-hub"]').click()
+    await expect(page.locator('[data-showcase="cyberpunk-hub"]')).toHaveCount(0)
+    await page.goto('./?scene=cyberpunk-hub')
     await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue('冷媒转运枢纽')
     await expect(page.locator('.sw-canvas2d')).toBeVisible()
     expect(errors).toEqual([])
@@ -165,16 +166,21 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     const gmCounts = await page.locator('.sw-map-counts').textContent()
 
     const exportButton = page.getByRole('button', { name: '导出', exact: true })
-    const exportDialog = page.getByRole('dialog', { name: '导出场景' })
+    const exportDialog = page.getByRole('dialog', { name: '导出' })
     const echoisButton = exportDialog.getByRole('button', { name: /下载 \.echois\.json/ })
     const playerPngButton = exportDialog.getByRole('button', { name: '导出 3D PNG', exact: true })
     const gmPngButton = exportDialog.getByRole('button', { name: '导出 3D PNG（含秘密）', exact: true })
+    const otherFormats = exportDialog.getByRole('button', { name: '其他格式' })
+    const format = exportDialog.getByRole('combobox', { name: '格式', exact: true })
     const audience = page.getByRole('group', { name: '受众' })
 
     // Switch to player audience and check zero-leakage filtering & UI badge.
     await audience.getByRole('button', { name: '玩家' }).click()
     await exportButton.click()
+    await otherFormats.click()
+    await format.selectOption('echois')
     await expect(echoisButton).toBeEnabled()
+    await format.selectOption('capture')
     await expect(playerPngButton).toBeDisabled()
     await exportDialog.getByRole('button', { name: '关闭' }).click()
     await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '联动分屏' }).click()
@@ -188,12 +194,14 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     // Open export modal and verify all delivery formats + real downloads.
     await exportButton.click()
     await expect(exportDialog).toBeVisible()
+    await otherFormats.click()
 
-    for (const label of ['导出 \\.dd2vtt', '导出 3D PNG', '导出 \\.glb', '导出 \\.scene3d\\.json', '下载 \\.echois\\.json']) {
-      await expect(page.getByRole('button', { name: new RegExp(label) })).toBeVisible()
+    for (const [value, label] of [['uvtt', '导出 .dd2vtt'], ['capture', '导出 3D PNG'], ['glb', '导出 .glb'],
+      ['bundle', '导出 .scene3d.json'], ['echois', '下载 .echois.json']]) {
+      await format.selectOption(value)
+      await expect(exportDialog.getByRole('button', { name: label, exact: true })).toBeVisible()
     }
-    await expect(playerPngButton).toBeEnabled()
-    await expect(page.getByRole('button', { name: /完整可编辑工程包|单独打包当前楼层/ })).toHaveCount(0)
+    await expect(format.getByRole('option', { name: '当前楼层地图包' })).toHaveCount(0)
 
     const [echoisDownload] = await Promise.all([
       page.waitForEvent('download'),
@@ -204,6 +212,8 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     expect(echoisPath).not.toBeNull()
     const echoisJson = JSON.parse(await readFile(echoisPath!, 'utf8'))
     expect(echoisJson).toBeTruthy()
+    await format.selectOption('capture')
+    await expect(playerPngButton).toBeEnabled()
     const [playerCapture] = await Promise.all([
       page.waitForEvent('download'), playerPngButton.click(),
     ])
@@ -217,6 +227,8 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     await audience.getByRole('button', { name: '主持人 GM' }).click()
     await exportButton.click()
     await expect(page.getByRole('radio', { name: /玩家视角/ })).toBeChecked()
+    await otherFormats.click()
+    await format.selectOption('capture')
     await expect(playerPngButton).toBeDisabled()
     await page.getByRole('radio', { name: /主持人视角/ }).check()
     await expect(gmPngButton).toBeEnabled({ timeout: threeReadyTimeout })
@@ -227,9 +239,10 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     const gmPng = await readFile(await gmCapture.path())
     expect(gmPng.toString('ascii', 1, 4)).toBe('PNG')
     expect(gmPng.equals(playerPng)).toBe(false)
+    await exportDialog.getByRole('button', { name: '关闭' }).click()
     const [zipDownload] = await Promise.all([
       page.waitForEvent('download'),
-      page.getByRole('button', { name: /完整可编辑工程包/ }).click(),
+      page.getByRole('button', { name: '备份工程' }).click(),
     ])
     expect(zipDownload.suggestedFilename()).toMatch(/\.sceneweave2\.zip$/)
     const zipPath = await zipDownload.path()
@@ -291,9 +304,12 @@ test('generates a masked dungeon, filters the player delivery, and undoes a wild
     await expect(playerTools.getByRole('menuitem', { name, exact: true })).toBeDisabled()
   }
   await page.getByRole('button', { name: '导出', exact: true }).click()
+  const exportDialog = page.getByRole('dialog', { name: '导出' })
+  await exportDialog.getByRole('button', { name: '其他格式', exact: true }).click()
+  await exportDialog.getByRole('combobox', { name: '格式', exact: true }).selectOption('bundle')
   const [download] = await Promise.all([
     page.waitForEvent('download'),
-    dialog.getByRole('button', { name: /导出 \.scene3d\.json/ }).click(),
+    exportDialog.getByRole('button', { name: /导出 \.scene3d\.json/ }).click(),
   ])
   const json = await readFile((await download.path())!, 'utf8')
   const bundle: import('../src/v2/exporters/scene3d-exporter.js').Scene3DBundleV1 = JSON.parse(json)
@@ -535,7 +551,7 @@ test('locks and hides a user layer, draws prop sightlines and stamps a room in a
   expect(errors).toEqual([])
 })
 
-test('switches five ThemePacks and 3D quality, and docks the editor drawer on mobile and tablet', async ({ page }) => {
+test('switches creation themes and 3D quality, and docks the editor drawer on mobile and tablet', async ({ page }) => {
   test.slow()
   const expectNoWorldKitBridge = trackWorldKitBridge(page)
   const errors = trackErrors(page)
@@ -555,15 +571,15 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
   await page.goto('./')
   const canvas2D = page.locator('.sw-canvas2d')
 
-  const checkExtensionsDrawer = async (viaMenu = false) => {
+  const checkExtensionsDrawer = async () => {
     const drawer = page.getByRole('complementary', { name: '工具设置' })
     const tabs = page.locator('.sw-workspace')
     await expect(page.getByRole('navigation', { name: '绘图工具' }).getByRole('button')).toHaveCount(8)
     for (const name of ['属性', '图层', '更多工具']) {
       await expect(tabs.getByRole('button', { name, exact: true })).toBeInViewport({ ratio: 1 })
     }
-    const tools = viaMenu ? await openMoreTools(page) : tabs
-    const panel = (name: string) => tools.getByRole(viaMenu ? 'menuitem' : 'button', { name, exact: true })
+    const tools = await openMoreTools(page)
+    const panel = (name: string) => tools.getByRole('menuitem', { name, exact: true })
     await expect(panel('场景')).toBeInViewport({ ratio: 1 })
     await expect(panel('扩展')).toBeInViewport({ ratio: 1 })
     await panel('扩展').click()
@@ -584,7 +600,7 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
     await expect(page.locator('.sw-map-counts')).toContainText('房间 1')
 
     await checkExtensionsDrawer()
-    await page.locator('.sw-workspace').getByRole('button', { name: '场景', exact: true }).click()
+    await (await openMoreTools(page)).getByRole('menuitem', { name: '场景', exact: true }).click()
     await expect(page.getByText('氛围与画面', { exact: true })).toBeVisible()
     await expect(page.getByText('保密与玩家所见', { exact: true })).toBeVisible()
     const theme = page.getByRole('combobox', { name: '地图主题' })
@@ -594,9 +610,9 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
         .getByRole('button', { name: '确认切换', exact: true }).click()
       await expect(theme.locator('option:checked')).toHaveText(label)
     }
-    const themeNames = ['奇幻中世纪', '工业赛博朋克', '克苏鲁调查', '现代都市', '远洋海岛']
+    const themeNames = ['中世纪', '童话', '现代']
     await expect.poll(async () => (await theme.locator('option').allTextContents()).sort()).toEqual(themeNames.sort())
-    await switchTheme('克苏鲁调查')
+    await switchTheme('童话')
     expect(packRequests(), 'Theme packs requested by Home or 2D').toEqual([])
     expect(requestedThree(), 'Three.js requested by Home or 2D').toBe(false)
     await expectNoWorldKitBridge()
@@ -613,13 +629,12 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
         .every(value => Number.isFinite(value) && value >= 0)
     }).toBe(true)
 
-    await expect.poll(packRequests).toEqual(['cthulhu-investigation'])
+    await expect.poll(packRequests).toEqual(['fairytale-riverside'])
     expect(requestedThree()).toBe(true)
     const quality = page.getByRole('group', { name: '3D 画质档位' })
     await quality.getByRole('button', { name: '流畅模式' }).click()
     await expect.poll(async () => (await readMetrics())?.quality, { timeout: threeReadyTimeout }).toBe('balanced')
-    for (const [id, label] of [['modern-urban', '现代都市'], ['ocean-archipelago', '远洋海岛'],
-      ['fantasy-medieval', '奇幻中世纪'], ['cyberpunk-industrial', '工业赛博朋克']]) {
+    for (const [id, label] of [['modern-urban', '现代'], ['fantasy-medieval', '中世纪']]) {
       await switchTheme(label)
       await expect.poll(packRequests).toContain(id)
       await expect(page.locator('.sw-viewport-3d')).toHaveAttribute('data-preparing', 'false', { timeout: threeReadyTimeout })
@@ -645,7 +660,7 @@ test('switches five ThemePacks and 3D quality, and docks the editor drawer on mo
       await panel.click()
       await expect(panel).toHaveAttribute('aria-expanded', 'true')
       await expect(drawer).toBeVisible()
-      await checkExtensionsDrawer(viewport.width === 390)
+      await checkExtensionsDrawer()
       await expect(drawer).toBeHidden()
       const box = await page.getByRole('complementary', { name: '工具设置' }).boundingBox()
       if (!box) throw new Error('Expected a visible editor drawer')
@@ -761,9 +776,8 @@ test('wires all five Wave H extensions and keeps Home and 2D free of 3D download
   await expect(page.locator('.sw-map-counts')).toContainText('房间 1')
 
   const drawer = page.getByRole('complementary', { name: '工具设置' })
-  const tabs = page.locator('.sw-workspace')
-  const extensions = tabs.getByRole('button', { name: '扩展', exact: true })
-  await extensions.click()
+  const extensions = async () => (await openMoreTools(page)).getByRole('menuitem', { name: '扩展', exact: true })
+  await (await extensions()).click()
   await expect(drawer.getByRole('switch')).toHaveCount(5)
   for (const name of ['WorldKit 玩法', '天象与动态物件', '地表材质', '漫游与战争迷雾', '导演分镜（WorldKit-Director v1）']) {
     const toggle = drawer.getByRole('switch', { name, exact: true })
@@ -797,7 +811,7 @@ test('wires all five Wave H extensions and keeps Home and 2D free of 3D download
   expect([...sceneScripts], 'Scene scripts after selecting a prop in 2D').toEqual([])
 
   expect(requestedExtensionPart(extensionScripts, 'surface-materials', 'panel')).toBe(false)
-  await tabs.getByRole('button', { name: '场景', exact: true }).click()
+  await (await openMoreTools(page)).getByRole('menuitem', { name: '场景', exact: true }).click()
   const sky = drawer.getByRole('combobox', { name: '天空效果' })
   await sky.selectOption({ label: '极光' })
   await expect(sky).toHaveValue('aurora')
@@ -838,7 +852,7 @@ test('loads the atmosphere panel on demand and retries a failed panel request', 
   await expect(page.getByLabel('编辑战术地图')).toBeVisible()
   expect([...extensionScripts]).toEqual([])
   try {
-    await page.getByRole('button', { name: '场景', exact: true }).click()
+    await (await openMoreTools(page)).getByRole('menuitem', { name: '场景', exact: true }).click()
     await expect(drawer.getByText('正在加载扩展面板…', { exact: true }).first()).toBeVisible()
     await expect.poll(() => requestedExtensionPart(extensionScripts, 'atmosphere-plus', 'panel')).toBe(true)
   } finally { failRequest() }
@@ -863,7 +877,7 @@ test('toggles the 3D walkthrough and keeps its controls within desktop and mobil
   await createBlankMap(page)
   const toolbar = page.getByLabel('编辑器工具栏')
   const drawer = page.getByRole('complementary', { name: '工具设置' })
-  const extensions = page.locator('.sw-workspace').getByRole('button', { name: '扩展', exact: true })
+  const extensions = async () => (await openMoreTools(page)).getByRole('menuitem', { name: '扩展', exact: true })
 
   await toolbar.getByRole('button', { name: '3D 沙盘' }).click()
   await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0),
@@ -899,7 +913,7 @@ test('toggles the 3D walkthrough and keeps its controls within desktop and mobil
   await freeCamera.click()
   await expect(freeCamera).toHaveAttribute('aria-pressed', 'true')
 
-  await extensions.click()
+  await (await extensions()).click()
   const walkthrough = drawer.getByRole('switch', { name: '漫游与战争迷雾', exact: true })
   await walkthrough.click()
   await expect(walkthrough).toHaveAttribute('aria-checked', 'false')

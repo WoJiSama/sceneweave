@@ -10,6 +10,7 @@ import { generateInterior } from './interior-generator.js'
 import { generateDungeon } from './dungeon-generator.js'
 import { generateWilderness } from './wilderness-generator.js'
 import { generateStreet } from './street-generator.js'
+import type { StreetOptions } from './street-planner.js'
 import { wildernessTerrainProfile } from './wilderness-terrain.js'
 
 export { planStreet, type StreetLot, type StreetOptions } from './street-planner.js'
@@ -21,12 +22,17 @@ export { supportsWildernessTerrain, wildernessTerrainProfile, withWildernessTerr
 
 export type GeneratorArchetype = 'interior' | 'dungeon' | 'wilderness' | 'street'
 export type GeneratorSize = 'small' | 'medium' | 'large'
+export type GeneratorDepth = 'basic' | 'standard' | 'detailed'
 export type GeneratorSecretRoomDisplay = 'conceal' | 'fog'
 export interface GeneratorOptions {
   archetype: GeneratorArchetype
   packId?: string
   size?: GeneratorSize
   seed?: number
+  /** Detail level for the riverside district. Defaults to the existing standard street scene. */
+  depth?: GeneratorDepth
+  /** Use a common road network when comparing districts across themes. */
+  streetLayout?: StreetOptions['layout']
   name?: string
   includeSecretRoom?: boolean
   secretRoomDisplay?: GeneratorSecretRoomDisplay
@@ -39,7 +45,7 @@ export const GENERATOR_PRESETS = [
   { archetype: 'interior', title: '室内建筑', subtitle: '共墙厅堂、生活设施与可剖切屋顶', defaultName: '边境驿站', defaultSecretRoom: false },
   { archetype: 'dungeon', title: '探索地城', subtitle: '沿廊探索地下室群，寻找封存的密室', defaultName: '地下封存库', defaultSecretRoom: true },
   { archetype: 'wilderness', title: '林溪营地', subtitle: '穿过林地与浅溪，沿桥抵达营地', defaultName: '溪岸营地', defaultSecretRoom: false },
-  { archetype: 'street', title: '河畔街区', subtitle: '沿街民居、林地与跨河木桥', defaultName: '河畔街区', defaultSecretRoom: false },
+  { archetype: 'street', title: '河畔街区', subtitle: '沿街商住、滨河绿地与跨河通路', defaultName: '河畔街区', defaultSecretRoom: false },
 ] as const
 
 interface ServiceRoomProfile {
@@ -96,6 +102,16 @@ const profiles = {
     colors: ['#ffb35c', '#ff8c3a'], table: 'trestle-table', seat: 'wooden-bench',
     rooms: ['主厅', '厨房', '客房', '储藏室', '随从房'],
     vault: { name: '密藏室', cacheName: '封蜡宝箱', clueTitle: '封印的来历', text: '宝箱的蜡印与失踪信使的纹章相同。' },
+  },
+  'fairytale-riverside': {
+    industrial: false, exterior: 'plaster-timber', cabin: 'timber-cabin', floor: 'wood-floor',
+    roofs: ['gable', 'hip'], shingles: ['terracotta', 'slate'], colors: ['#ffc778', '#ffac89', '#c7a0ed'],
+    table: 'trestle-table', seat: 'wooden-bench', rooms: ['手工坊', '果酱厨房', '阁楼客房', '储物间', '溪岸门厅'],
+    environment: { timeOfDay: 'noon', weather: 'clear' },
+    vault: { name: '树根密室', cacheName: '彩漆宝匣', clueTitle: '不长在树上的果实', text: '只有溪桥的倒影能照出这颗种子的果实。' },
+    wilderness: {
+      ground: 'ground-grass', road: 'path-gravel', shelterName: '果木溪小屋', tentName: '花坡营帐', campLight: 'campfire',
+    },
   },
   'cyberpunk-industrial': {
     industrial: true, exterior: 'plaster-timber', cabin: 'plaster-timber', floor: 'basalt-floor',
@@ -211,6 +227,8 @@ class ScenePlan {
   readonly seed
   readonly theme: GeneratorProfile
   readonly size
+  readonly depth
+  readonly streetLayout
   readonly secret
   readonly reserveVaultSpace
   readonly secretRoomDisplay
@@ -224,11 +242,13 @@ class ScenePlan {
     this.rng = createSeededRng(seed)
     this.seed = seed >>> 0
     this.size = options.size ?? 'medium'
+    this.depth = options.depth ?? 'standard'
     this.secret = options.includeSecretRoom ?? preset.defaultSecretRoom
     // A preview with an explicit display mode keeps the public layout when the vault is toggled.
     this.reserveVaultSpace = this.secret || options.secretRoomDisplay !== undefined
     this.secretRoomDisplay = options.secretRoomDisplay ?? 'fog'
     const packId = options.packId ?? 'fantasy-medieval'
+    this.streetLayout = options.streetLayout ?? (packId === 'fantasy-medieval' || packId === 'fairytale-riverside' ? 'terraced' : 'detached')
     this.theme = Object.hasOwn(profiles, packId) ? profiles[packId as GeneratorPackId] : profiles['fantasy-medieval']
     const outdoor = options.archetype === 'wilderness' || options.archetype === 'street'
     const theme = this.theme.industrial ? 'cyberpunk' : outdoor ? 'outdoor' : 'indoor'

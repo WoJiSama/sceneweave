@@ -130,7 +130,9 @@ test('places two library miniatures with independent poses, footprint rules, and
   await expect(page.getByRole('region', { name: 'Three.js 3D 实时同步' }).locator('canvas')).toBeVisible()
   await expect(canvas).toBeVisible()
   await page.getByRole('button', { name: '导出', exact: true }).click()
-  const exported = page.getByRole('dialog', { name: '导出场景' })
+  const exported = page.getByRole('dialog', { name: '导出' })
+  await exported.getByRole('button', { name: '其他格式' }).click()
+  await exported.getByRole('combobox', { name: '格式', exact: true }).selectOption('glb')
   const [download] = await Promise.all([
     page.waitForEvent('download'), exported.getByRole('button', { name: '导出 .glb', exact: true }).click(),
   ])

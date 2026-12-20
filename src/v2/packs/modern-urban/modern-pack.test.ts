@@ -123,7 +123,9 @@ it('provides modern town frontage and bridge styles', () => {
     windowStyle: 'modern-panel', storeyTrim: 'metal-band', cornerStyle: 'flat-pilaster',
     terraceRailing: 'glass-panel', stairhouseStyle: 'flat-box',
   })
-  expect(pack.getBridgeStyle?.()).toEqual({ railingStyle: 'metal', stoneAbutments: false })
+  expect(pack.getBridgeStyle?.()).toEqual({
+    railingStyle: 'metal', railingColor: '#a94f44', archRiseMm: 1250, deckStyle: 'solid', stoneAbutments: false,
+  })
 })
 
 describe('modern-urban atmosphere', () => {
@@ -214,7 +216,9 @@ describe('modern-urban materials', () => {
     const water = pack.getSurfaceMaterial(THREE, 'water-stream')
     expect(water).toMatchObject({ transparent: true, opacity: 0.81 })
     expect(water.roughness).toBeLessThan(pack.getSurfaceMaterial(THREE, 'path-cobble').roughness)
-    expect(pack.getSurfaceMaterial(THREE, 'stone-floor').roughness).toBeLessThan(pack.getSurfaceMaterial(THREE, 'basalt-floor').roughness)
+    const stone = pack.getSurfaceMaterial(THREE, 'stone-floor')
+    expect(stone.roughness).toBeLessThan(pack.getSurfaceMaterial(THREE, 'basalt-floor').roughness)
+    expect(pack.getTownGroundMaterial!(THREE, 'stone-floor')?.color).toBe(stone.color)
     expect(pack.getRoofMaterial(THREE, 'terracotta').metalness).toBeGreaterThan(pack.getRoofMaterial(THREE, 'slate').metalness)
   })
 
