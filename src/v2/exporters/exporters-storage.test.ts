@@ -611,7 +611,16 @@ describe('v2 exporter plugins', () => {
     light.name = 'preview light'
     const sky = new Mesh(geometry, new ShaderMaterial())
     sky.name = 'sky-dome'
-    group.add(mesh, hidden, light, sky)
+    const lamp = new Mesh(geometry, material)
+    lamp.name = 'gm-light-proxy'
+    lamp.userData.lightProxy = true
+    const plume = new Mesh(geometry, material)
+    plume.name = 'air-source'
+    plume.userData.exportExclude = true
+    const outline = new Mesh(geometry, material)
+    outline.name = 'editor-outline'
+    outline.userData.viewportOnly = true
+    group.add(mesh, hidden, light, sky, lamp, plume, outline)
 
     const glb = await exportThreeGroupToGlb(group)
     const header = new DataView(glb.buffer, glb.byteOffset, glb.byteLength)
@@ -622,8 +631,8 @@ describe('v2 exporter plugins', () => {
     const scene = JSON.parse(json)
     expect(scene).toMatchObject({ nodes: [{ children: [1] }, { name: 'kept mesh', mesh: 0 }], meshes: [{}], materials: [{}] })
     expect(scene.nodes[1].matrix[12]).toBe(2)
-    expect(json).not.toMatch(/hidden mesh|preview light|sky-dome|discarded metadata/)
-    expect(group.children).toEqual([mesh, hidden, light, sky])
+    expect(json).not.toMatch(/hidden mesh|preview light|sky-dome|discarded metadata|gm-light-proxy|air-source|editor-outline/)
+    expect(group.children).toEqual([mesh, hidden, light, sky, lamp, plume, outline])
     expect(mesh.userData).toEqual({ editor: 'discarded metadata' })
     const view = filterWorldForAudience(sampleWorld(), 'player')
     expect(await createGlbExporter(() => group).exportView(view)).toMatchObject({

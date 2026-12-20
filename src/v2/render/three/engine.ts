@@ -1,12 +1,13 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { EnvironmentAtlas } from './environment-atlas.js'
-import { pointInResolvedMask, resolveVisuals, resolveWeathering, sameJsonValue } from '@sceneweave/core'
+import { collectViewPackIds, pointInResolvedMask, resolveVisuals, resolveWeathering, sameJsonValue } from '@sceneweave/core'
 import type { ArtStyle2D, AtmosphereLightingPreset, BoundsMm, BuildingStamp, BuiltPropLight, EnvironmentV2, MaterialTriple, PointMm, RoofMode, WeatheringLevel, WeatherPreset, WorldViewV2 } from '@sceneweave/core'
 import { createTerrainProvider, getFluidSurfaceElevationMm, groundRain, groundWind, hasNonZeroHeightfield, isWindTree, mapLight, daylightTime,
   rainFieldSteps, reliefChanges, reliefTouchesWater, sameRainField, windowLights, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
 import { buildArchitectureSteps } from './architecture.js'
 import { visibleBuildingAnchors } from './building-anchors.js'
+import { effectPermissions, InteractiveQuality, type EffectFrame, type RenderEffectMetrics } from './effect-frame.js'
 import { onArchitectureDetail, prepareDetailPrograms } from './architecture-details.js'
 import { preloadBuildingDetails } from './arch-assets.js'
 import type { ArchitectureScene, ThreeThemePack } from './architecture.js'
@@ -19,6 +20,7 @@ import { buildPropNode, clonePackAssetScene, preloadBuiltinHeroModels, previewPr
 import type { PropEntity3D, PropNode3D, ThreeQuality } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { RefractionPass } from './refraction.js'
+import { ReflectionPass } from './reflection.js'
 import { FluidMeshCache } from './fluid-mesh-cache.js'
 import { StaticPropBatches } from './static-prop-batches.js'
 import { OverviewPropBatches } from './overview-prop-batches.js'
@@ -31,9 +33,14 @@ import type { FluidDebugView, TerrainMeshCache, TerrainScene } from './terrain.j
 import { SceneVisualPass } from './volumetric-fog.js'
 import { SunMotes } from './sun-motes.js'
 import { LampShadows } from './lamp-shadows.js'
+import { LocalLights, type LocalLightSource } from './local-lights.js'
 import { TreeShadowDepth } from './tree-shadow.js'
 import { TreeWind } from './tree-wind.js'
-import { surfaceVisuals } from './surface-visuals.js'
+import { mountSurfaceDetails, surfaceVisuals } from './surface-visuals.js'
+import { setSurfaceDetailFrame, setSurfaceDetailWater } from './surface-detail.js'
+import { SceneAirEffects } from './air-effects.js'
+import { CanopyDetails } from './canopy-details.js'
+import type { StaticFramePlan } from './static-frame.js'
 import { warmViewport } from './viewport-warmup.js'
 import { drawPlacementMotion, type PlacementMotion3D } from './placement-motion.js'
 import { startGroundRaster } from './natural-textures.js'
@@ -43,6 +50,7 @@ import { collectLoadedPacksKey, makePackResolver, type PackResolver, type ThemeP
 
 export type { ThreeQuality } from './prop-adapter.js'
 export interface RenderMetrics3D {
+  effects?: RenderEffectMetrics
   frame: number
   propCount: number
   drawCalls: number
@@ -257,6 +265,7 @@ const qualityBudgets = {
 
 type PointLightSettings = Pick<THREE.PointLight, 'color' | 'intensity' | 'distance' | 'decay'>
 interface LightSource {
+  id: string
   parent: THREE.Object3D
   offset: THREE.Vector3
   settings: PointLightSettings
@@ -300,6 +309,7 @@ interface MountedView {
   replacedProps: THREE.Object3D[]
   lights: LightSource[]
   lampShadows?: LampShadows
+  localLights?: LocalLights
   editorSamples?: THREE.Group
   fillMaterials?: WeakSet<THREE.Material>
   buildingPreview?: ResourceTracker
@@ -369,9 +379,16 @@ function touchesWall(view: WorldViewV2, bounds: BoundsMm) {
   })
 }
 
+function usesLocalLights(view: WorldViewV2, pack: ThreeThemePack, options?: ThemePackLoadOptions) {
+  if (pack.renderRecipe?.light) return true
+  const packs = options?.packs
+  return !!packs?.size && collectViewPackIds([view]).some(id => !!packs.get(id)?.renderRecipe?.light)
+}
+
 function sameVisualState(mounted: MountedView, view: WorldViewV2, pack: ThreeThemePack, options?: ThemePackLoadOptions): boolean {
   return mounted.pack === pack && mounted.view.packId === view.packId &&
     mounted.packsSignature === collectLoadedPacksKey(pack, options?.packs) &&
+    !!mounted.localLights === usesLocalLights(view, pack, options) &&
     mounted.weatheringLevel === resolveWeathering(view.environment, view.packId) &&
     mounted.visualRevision === options?.visualRevision && !visibleEntityPacksChanged(mounted.view, view)
 }
@@ -624,7 +641,7 @@ function* mountArchitecture(view: WorldViewV2, pack: ThreeThemePack, mode: Surfa
   try {
     const architecture = yield* buildArchitectureSteps(view, pack, structureTracker, mode, terrainProvider, resolvePack)
     yield
-    const applyArchitecture = surfaceVisuals(undefined, architecture.group, view, structureTracker)
+    const applyArchitecture = surfaceVisuals(undefined, architecture.group, view, structureTracker, undefined, { pack, resolvePack })
     const wallBatches = new WallRenderBatches(architecture.group, structureTracker)
     complete = true
     return { structureTracker, architecture, wallBatches, applyArchitecture }
@@ -676,7 +693,7 @@ function* mountSurfaces(view: WorldViewV2, pack: ThreeThemePack, mode: SurfaceTe
     if (wet && (!meshes.rain || !sameRainField(meshes.rain.view, view))) {
       meshes.rain = { view, field: yield* rainFieldSteps(view) }
     }
-    const applySurface = surfaceVisuals(terrain, undefined, view, tracker, wet ? meshes.rain?.field : undefined)
+    const applySurface = surfaceVisuals(terrain, undefined, view, tracker, wet ? meshes.rain?.field : undefined, { pack, resolvePack, quality })
     installed = true
     return {
       tracker, terrain, terrainProvider, stageMode: view.environment.stageMode ?? 'plinth', applySurface,
@@ -718,12 +735,14 @@ function playableBounds(view: WorldViewV2, group: THREE.Group, terrain: TerrainS
   return bounds
 }
 
-function lightCollector(lights: LightSource[]) {
-  const collect = (parent: THREE.Object3D, offset: THREE.Vector3, settings: PointLightSettings, flicker = 0) => {
-    if (settings.intensity > 0) lights.push({ parent, offset, settings, flicker, phase: lights.length * 2.39996, rank: 0 })
+function lightCollector(lights: LightSource[], propId?: string) {
+  let ordinal = 0
+  const collect = (parent: THREE.Object3D, offset: THREE.Vector3, settings: PointLightSettings, flicker = 0,
+    id = 'prop/' + propId + '/' + ordinal++) => {
+    if (settings.intensity > 0) lights.push({ id, parent, offset, settings, flicker, phase: lights.length * 2.39996, rank: 0 })
   }
-  const addLight = (parent: THREE.Object3D, light: BuiltPropLight) => collect(parent, new THREE.Vector3(light.x, light.y, light.z),
-    { color: new THREE.Color(light.color), intensity: light.intensity, distance: light.distance, decay: 2 }, light.flicker)
+  const addLight = (parent: THREE.Object3D, light: BuiltPropLight, id?: string) => collect(parent, new THREE.Vector3(light.x, light.y, light.z),
+    { color: new THREE.Color(light.color), intensity: light.intensity, distance: light.distance, decay: 2 }, light.flicker, id)
   return { collect, addLight }
 }
 
@@ -771,21 +790,30 @@ function collectFloorLights(view: WorldViewV2, group: THREE.Group, lights: Light
   const { collect, addLight } = lightCollector(lights)
   for (const light of view.lights) {
     addLight(group, { x: light.positionMm.x / 1000, y: light.elevationMm / 1000, z: light.positionMm.y / 1000,
-      color: light.color, intensity: light.intensity, distance: light.radiusMm / 1000, flicker: light.flicker })
+      color: light.color, intensity: light.intensity, distance: light.radiusMm / 1000, flicker: light.flicker }, 'light/' + light.id)
   }
   for (const lamp of windowLights(view)) {
     if (view.audience === 'player' && view.privacyMasks.some(mask => pointInResolvedMask(mask, lamp.positionMm))) continue
     collect(group, new THREE.Vector3(lamp.positionMm.x / 1000, lamp.elevationMm / 1000, lamp.positionMm.y / 1000),
-      { color: new THREE.Color('#ffbd68'), intensity: 1.65, distance: lamp.radiusMm / 1000, decay: 2 })
+      { color: new THREE.Color('#ffbd68'), intensity: 1.65, distance: lamp.radiusMm / 1000, decay: 2 }, 0,
+      'opening/' + lamp.openingId)
     lights[lights.length - 1].window = true
   }
   if (tracker) syncLightProxies(view, group, tracker)
 }
 
+// A public model can be wider than its placement anchor. A bulb offset into
+// the covered portion must not illuminate the visible side of the boundary.
+function coveredLight(view: WorldViewV2, position: THREE.Vector3) {
+  if (view.audience !== 'player' || !view.privacyMasks.length) return false
+  const point = { x: Math.round(position.x * 1000), y: Math.round(position.z * 1000) }
+  return view.privacyMasks.some(mask => pointInResolvedMask(mask, point))
+}
+
 function createProp(prop: WorldViewV2['props'][number], view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker,
   quality: ThreeQuality, surfaces: MountedSurfaces, lights: LightSource[], onReplaced: (object: THREE.Object3D) => void,
   resourceScope?: object, packs?: ReadonlyMap<string, ThreeThemePack>) {
-  const { collect, addLight } = lightCollector(lights)
+  const { collect, addLight } = lightCollector(lights, prop.id)
   const node = buildPropNode(prop, view, pack, tracker, quality, addLight, surfaces.terrainProvider, onReplaced, resourceScope, packs)
   applyBridgeRailPose(node, surfaces.terrain.bridgeRailPoses.get(prop.id))
   // Legacy pack meshes can contain native lights. Anchor them to the prop so a later model swap preserves their offsets.
@@ -827,7 +855,9 @@ function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuali
   let overview: OverviewPropBatches | undefined
   let installed = false
   try {
-    let lampShadows = interactive ? new LampShadows(view, tracker, qualityBudgets[quality].pointLights) : undefined
+    const localLights = usesLocalLights(view, pack, options) ? new LocalLights(quality === 'high' ? 32 : 16) : undefined
+    let lampShadows = interactive || localLights
+      ? new LampShadows(view, tracker, localLights ? 0 : qualityBudgets[quality].pointLights, localLights) : undefined
     const samples = lampShadows ? editorSamples(tracker, view, lampShadows) : undefined
     if (samples && queuePrograms) {
       // Queue a few shaders at a time. In particular, the very first call
@@ -922,7 +952,7 @@ function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuali
       if (staticBounds && !node.userData.animators.length) propBox(staticBounds, node)
     }
     collectFloorLights(view, group, lights, tracker)
-    if (!interactive && view.walls.length && lights.length) lampShadows = new LampShadows(view, tracker)
+    if (!lampShadows && view.walls.length && lights.length) lampShadows = new LampShadows(view, tracker)
     if (lampShadows) {
       lampShadows.attach(surfaces.terrain.group)
       if (surfaces.terrain.grass) lampShadows.attachMaterial(surfaces.terrain.grass.material)
@@ -945,7 +975,7 @@ function* mountView(view: WorldViewV2, pack: ThreeThemePack, quality: ThreeQuali
       yield* batches.prepare()
     }
     installed = true
-    return { group, tracker, view, surfaces, pack, props, trees, treeShadow, batches, overview, resourceScope, replacedProps, lights, lampShadows, bounds, center, datum,
+    return { group, tracker, view, surfaces, pack, props, trees, treeShadow, batches, overview, resourceScope, replacedProps, lights, lampShadows, localLights, bounds, center, datum,
       editorSamples: samples, staticBounds, pendingProps: new Map(), packs: options?.packs,
       packsSignature, weatheringLevel,
       visualRevision: options?.visualRevision,
@@ -985,6 +1015,14 @@ export class SceneweaveThreeEngine {
   private readonly renderer: THREE.WebGLRenderer
   private readonly camera = new THREE.PerspectiveCamera(40, 1, 0.05, 600)
   private readonly controls: OrbitControls
+  private readonly interaction = new InteractiveQuality()
+  private fast = false
+  private orbiting = false
+  private detailsPending = false
+  private readonly effectMetrics: RenderEffectMetrics = {
+    fast: false, activeLocalLights: 0, reflectionDraws: 0, aoSamples: 0, tileInstances: 0, clippedTiles: 0,
+    nearBuildings: 0, treesWithLeaves: 0, particles: 0, staticCaptureCount: 0, staticReuseCount: 0, targetBytes: 0,
+  }
   private readonly browser: Window
   private readonly observer?: ResizeObserver
   private quality: ThreeQuality
@@ -1033,6 +1071,7 @@ export class SceneweaveThreeEngine {
   private retiredResources: ResourceTracker[] = []
   private readonly cleanup: Generator<void>[] = []
   private preparingSettings?: AbortSignal
+  private preparingViewport?: AbortController
   private viewGeneration = 0
   private viewportRevision = 0
   private readonly viewportListeners = new Set<() => void>()
@@ -1054,6 +1093,9 @@ export class SceneweaveThreeEngine {
   private fluidElapsed = 0
   private fluidPreview: FluidPreview3D = { paused: false, channel: 'surface' }
   private readonly refraction = new RefractionPass()
+  private readonly reflection = new ReflectionPass()
+  private readonly airEffects = new SceneAirEffects()
+  private readonly canopy = new CanopyDetails()
   private visualPass?: SceneVisualPass
   private visuals = resolveVisuals({ weather: 'clear' })
   private readonly wind = new THREE.Vector2()
@@ -1104,6 +1146,10 @@ export class SceneweaveThreeEngine {
     this.controls.maxPolarAngle = Math.PI * 0.47
     this.controls.minDistance = 0.55
     this.controls.addEventListener('change', this.clearPlacementPreview)
+    this.controls.addEventListener('start', this.beginOrbit)
+    this.controls.addEventListener('change', this.orbitMotion)
+    this.controls.addEventListener('end', this.endOrbit)
+    canvas.addEventListener('webglcontextrestored', this.onContextRestored)
     this.sun.castShadow = true
     this.sun.shadow.bias = -0.0004
     this.sun.shadow.normalBias = 0.025
@@ -1113,7 +1159,7 @@ export class SceneweaveThreeEngine {
     this.waterOutline.visible = false
     this.waterOutline.renderOrder = 4
     this.scene.add(this.sky.dome, this.sun, this.sun.target, this.hemisphere, this.ambient, this.ring,
-      this.waterOutline, ...this.weather.map(layer => layer.object))
+      this.waterOutline, this.canopy.group, this.airEffects.group, ...this.weather.map(layer => layer.object))
 
     canvas.addEventListener('pointerdown', this.onPointerDown)
     canvas.addEventListener('pointermove', this.onPointerMove)
@@ -1144,8 +1190,25 @@ export class SceneweaveThreeEngine {
   /** Prepare the hidden viewport without blocking the plan's input or animation. */
   async prepareViewport(view: WorldViewV2, pack: ThreeThemePack, preset: CameraPreset, signal?: AbortSignal, focus?: PlanFocus,
     options?: ThemePackLoadOptions) {
-    if (this.disposed) return
-    signal ??= new AbortController().signal
+    if (this.disposed || signal?.aborted) return
+    // Clearing a view must also stop generators already uploading shaders
+    // and meshes, even for callers that never supplied an abort signal.
+    this.preparingViewport?.abort()
+    const controller = this.preparingViewport = new AbortController()
+    const abort = () => controller.abort(signal?.reason)
+    signal?.addEventListener('abort', abort, { once: true })
+    try {
+      await this.buildViewport(view, pack, preset, controller.signal, focus, options)
+    } catch (error) {
+      if (!controller.signal.aborted || signal?.aborted || error !== controller.signal.reason) throw error
+    } finally {
+      signal?.removeEventListener('abort', abort)
+      if (this.preparingViewport === controller) this.preparingViewport = undefined
+    }
+  }
+
+  private async buildViewport(view: WorldViewV2, pack: ThreeThemePack, preset: CameraPreset, signal: AbortSignal,
+    focus?: PlanFocus, options?: ThemePackLoadOptions) {
     const generation = ++this.viewGeneration
     options = options && { ...options, packs: options.packs && new Map(options.packs) }
     const preserveCamera = this.mounted && samePlacementScope(this.mounted.view, view) && this.preset === preset && !focus &&
@@ -1169,8 +1232,9 @@ export class SceneweaveThreeEngine {
     let next: MountedView | undefined
     try {
       if (!this.viewportFrame && this.interactive) await yieldToBrowser()
+      if (this.disposed || signal.aborted || generation !== this.viewGeneration) return
       const queue = !this.mounted && this.interactive
-        ? (samples: THREE.Group) => this.queueEditorPrograms(samples) : undefined
+        ? (samples: THREE.Group) => this.queueEditorPrograms(samples, usesLocalLights(view, pack, options)) : undefined
       next = await prepareBuild(mountView(view, pack, this.quality, this.surfaceTextureMode, this.terrainMeshes, raster?.pixels,
         this.interactive, queue, options, () => modelsPending), signal)
       if (raster) await prepareBuild(raster.complete(), signal)
@@ -1197,6 +1261,7 @@ export class SceneweaveThreeEngine {
     })
     await yieldToBrowser()
     signal.throwIfAborted()
+    if (this.disposed || generation !== this.viewGeneration || this.mounted !== next) return
     if (warm) await Promise.all([this.visualPass?.prepare(this.renderer), prepareBuild(warm, signal)])
     await yieldToBrowser()
     if (this.disposed || signal.aborted || generation !== this.viewGeneration || this.mounted !== next) return
@@ -1206,9 +1271,9 @@ export class SceneweaveThreeEngine {
 
   /** Submit the common lit and editor materials before terrain and model
    * generation. The normal warm-up checks completion and uploads buffers. */
-  private queueEditorPrograms(samples: THREE.Group) {
+  private queueEditorPrograms(samples: THREE.Group, localLights: boolean) {
     const renderer = this.renderer
-    this.resizeLightPool(qualityBudgets[this.quality].pointLights)
+    this.resizeLightPool(localLights ? 0 : qualityBudgets[this.quality].pointLights)
     if (this.supportsVisualPass() && !this.visualPass) {
       this.visualPass = new SceneVisualPass(renderer)
       void this.visualPass.prepare(renderer)?.catch(() => {})
@@ -1232,6 +1297,7 @@ export class SceneweaveThreeEngine {
 
   loadView(view: WorldViewV2, pack: ThreeThemePack, options?: ThemePackLoadOptions): void {
     if (this.disposed) throw new Error('The Three.js engine has been disposed')
+    this.preparingViewport?.abort()
     this.viewGeneration++
     const interactive = this.interactive
     const sameVisuals = this.mounted && sameVisualState(this.mounted, view, pack, options)
@@ -1265,13 +1331,16 @@ export class SceneweaveThreeEngine {
     const old = this.layerView
     if (!old || !sameVisualState(m, view, m.pack, options) || view.audience !== 'gm' || !samePlacementScope(m.view, view) ||
         !this.layersAllowEdits()) return false
-    const { heightfield, implicitWaterLevel, nature, environmentPaint, underlay } = view.floor
+    const { heightfield, implicitWaterLevel, nature, environmentPaint, underlay, terrainLandforms } = view.floor
     const { boundsMm } = view
     const resized = !sameJsonValue(old.boundsMm, boundsMm)
-    const floor = { ...old.floor, heightfield, implicitWaterLevel, nature, environmentPaint, underlay,
+    // Landform handles are editor metadata. Their terrain effect is already
+    // represented by the heightfield, so they must not remount the map.
+    const floor = { ...old.floor, heightfield, implicitWaterLevel, nature, environmentPaint, underlay, terrainLandforms,
       boundsMm: view.floor.boundsMm, name: view.floor.name }
     const { props, paths, terrainAreas, rooms, walls, lights, buildings, notes, privacyMasks, assets, name, extensions, layers, grid } = view
     if (!sameJsonValue({ ...old, floor, boundsMm, props, paths, terrainAreas, rooms, walls, lights, buildings, notes, privacyMasks,
+      derivedRelations: view.derivedRelations, relations: view.relations,
       assets, name, extensions, layers, grid }, view)) return false
     const paintChanged = !sameJsonValue(old.floor.environmentPaint, environmentPaint)
     const gridChanged = !sameJsonValue(old.grid, grid)
@@ -1279,6 +1348,8 @@ export class SceneweaveThreeEngine {
     const areasChanged = resized || !sameJsonValue(old.terrainAreas, terrainAreas) || terrainAreas.some(area => assetChanged(area.textureAssetId))
     const wallsChanged = !sameJsonValue(old.walls, walls)
     const buildingChanged = wallsChanged || !sameJsonValue(old.rooms, rooms) || !sameJsonValue(old.buildings, buildings) ||
+      !sameJsonValue(old.derivedRelations?.foundations, view.derivedRelations?.foundations) ||
+      !sameJsonValue(old.derivedRelations?.fenceWallIds, view.derivedRelations?.fenceWallIds) ||
       !sameJsonValue(old.privacyMasks, privacyMasks) || rooms.some(room => assetChanged(room.floorTextureAssetId))
     const lightsChanged = buildingChanged || !sameJsonValue(old.lights, lights)
     const unchangedProps = !gridChanged && old.props.length === props.length &&
@@ -1306,7 +1377,7 @@ export class SceneweaveThreeEngine {
     for (const prop of added) if (m.props.has(prop.id)) removed.add(prop.id)
     const relief = buildingChanged || areasChanged || !sameJsonValue(old.floor.heightfield, heightfield)
     const natureChanged = !sameJsonValue(old.floor.nature, nature)
-    const pathsChanged = !sameJsonValue(old.paths, view.paths)
+    const pathsChanged = !sameJsonValue(old.paths, view.paths) || !sameJsonValue(old.derivedRelations?.junctions, view.derivedRelations?.junctions)
     const groundChanged = relief || natureChanged || old.floor.implicitWaterLevel !== implicitWaterLevel || pathsChanged
     if (buildingChanged || areasChanged || natureChanged || resized || privacyMasks.length) m.sculptGrid = undefined
     if (!groundChanged && !lightsChanged && !moved.size && !removed.size) {
@@ -1349,7 +1420,7 @@ export class SceneweaveThreeEngine {
         this.visuals.surface.drying >= 100 && m.surfaces.stageMode === 'plinth' &&
         // The floor stores its water-level convention explicitly on sculpt.
         // A swap still requires the entire target view to match in loadView.
-        sameJsonValue({ ...old, floor: { ...old.floor, heightfield, implicitWaterLevel } }, view)
+        sameJsonValue({ ...old, floor: { ...old.floor, heightfield, implicitWaterLevel, terrainLandforms } }, view)
       const keepFlat = isolated && firstStroke
       // Starting or stopping the provider can also apply distant foundations
       // and raised areas. Only level floors have unchanged support elsewhere.
@@ -1616,6 +1687,11 @@ export class SceneweaveThreeEngine {
     const view = this.layerView
     if (view) this.visitLayers(layer => { if (this.layerView === view) layer.sync(view) })
     this.syncUnbatchedProps()
+    if (this.mounted) {
+      const { tracker, view, surfaces } = this.mounted
+      setSurfaceDetailWater(tracker, view)
+      setSurfaceDetailWater(surfaces.structureTracker, view)
+    }
     this.viewportRevision++
     for (const listener of this.viewportListeners) listener()
   }
@@ -1693,7 +1769,7 @@ export class SceneweaveThreeEngine {
         // scene never becomes visible or participates in picking and export.
         const scene = new THREE.Scene()
         scene.fog = this.scene.fog
-        const pool = Array.from({ length: qualityBudgets[quality].pointLights }, () => new THREE.PointLight(0xffffff, 0))
+        const pool = Array.from({ length: next.localLights ? 0 : qualityBudgets[quality].pointLights }, () => new THREE.PointLight(0xffffff, 0))
         scene.children = [sun, this.ambient, this.hemisphere, sky, ...pool,
           next.group, next.batches.group, next.surfaces.wallBatches.group]
         if (next.overview) scene.children.push(next.overview.group)
@@ -1765,6 +1841,19 @@ export class SceneweaveThreeEngine {
   }
 
   private detachView(previous: MountedView) {
+    // A mirror can be the first view drawn for the next audience. Its
+    // directional shadow must never come from the retired scene.
+    const shadow = this.sun.shadow
+    shadow.map?.dispose()
+    shadow.map = null
+    shadow.needsUpdate = true
+    previous.localLights?.reset()
+    this.resolvedLights.length = 0
+    this.airEffects.reset()
+    this.canopy.reset()
+    this.visualPass?.resetHistory()
+    this.refraction.release()
+    this.reflection.release()
     this.releaseSculpt()
     previous.buildingPreview?.disposeAll()
     previous.group.removeFromParent()
@@ -1821,7 +1910,7 @@ export class SceneweaveThreeEngine {
       else this.updateCameraRange(next)
       next.surfaces.architecture.applyRoofMode(this.roofMode, this.camera.position)
       this.setEnvironment(view.environment)
-      this.applyAtmosphere(previous ? 0 : 1)
+      this.applyAtmosphere(previous && sameFloor && previous.view.audience === view.audience ? 0 : 1)
       this.fitSunShadow()
       this.configureLightPool(next)
       this.watchArchitecture(next, next.surfaces)
@@ -2026,13 +2115,21 @@ export class SceneweaveThreeEngine {
 
   private watchArchitecture(mounted: MountedView, structure: MountedArchitecture) {
     const lamps = mounted.lampShadows
-    if (!lamps) return
     let prepare: ReturnType<typeof prepareDetailPrograms> | undefined
     onArchitectureDetail(structure.architecture.group, child => {
-      lamps.attach(child)
+      if (this.disposed || this.mounted !== mounted) return
+      this.viewportRevision++
+      mountSurfaceDetails(child, mounted.view, structure.structureTracker, {
+        pack: mounted.pack, resolvePack: makePackResolver(mounted.pack, mounted.packs), quality: this.quality,
+      })
+      lamps?.attach(child)
       if (!this.interactive || this.disposed || this.mounted !== mounted || !this.renderer.compileAsync) return
       prepare ??= this.detailPrograms()
-      return prepare(child)
+      return prepare(child).then(() => {
+        // The source is replaced after its program links. A long compilation
+        // can outlive the delay before a stationary frame is captured.
+        if (!this.disposed && this.mounted?.surfaces.architecture === structure.architecture) this.viewportRevision++
+      })
     })
   }
 
@@ -2058,6 +2155,7 @@ export class SceneweaveThreeEngine {
     next.terrain.setFluidDebug(this.fluidPreview.channel)
     next.terrain.setFluidDecorations(!this.fluidPreview.hideDecorations)
     if (!next.terrain.hasFluidRefraction) this.refraction.release()
+    this.reflection.release()
     const previous = mounted.surfaces
     const grass = next.terrain.grass
     if (grass) {
@@ -2191,12 +2289,13 @@ export class SceneweaveThreeEngine {
   }
 
   private configurePaint(mounted: MountedView, environment: EnvironmentV2, draft?: import('@sceneweave/core').EnvironmentStrokeV2) {
+    this.viewportRevision++
     this.environmentAtlas.update(mounted.view, environment, draft)
     mounted.trees.local = this.environmentAtlas.field
     const field = this.environmentAtlas.field
     // Switching from a linear target to the display target changes every
     // material's program. Keep a stable target across live weather edits.
-    if (this.supportsVisualPass() && (this.interactive || SceneVisualPass.needed(this.visuals) || field?.fog || (field?.light && this.visuals.light.lamps))) {
+    if (this.supportsVisualPass() && (this.interactive || mounted.pack.renderRecipe?.grade || SceneVisualPass.needed(this.visuals) || field?.fog || (field?.light && this.visuals.light.lamps))) {
       this.visualPass ??= new SceneVisualPass(this.renderer)
     } else {
       this.visualPass?.dispose()
@@ -2541,10 +2640,41 @@ export class SceneweaveThreeEngine {
     this.placementPreview?.update(null)
   }
 
+  private readonly beginOrbit = () => { this.orbiting = true }
+  private readonly endOrbit = () => { this.orbiting = false }
+  private readonly orbitMotion = () => {
+    if (this.orbiting) this.setEditingMotion(true)
+  }
+  private readonly onContextRestored = () => {
+    this.viewportRevision++
+    this.interaction.finish()
+    this.refraction.release()
+    this.reflection.release()
+    this.visualPass?.resetHistory()
+  }
+
+  /** Studio forwards direct manipulation from either pane, including split view. */
+  setEditingMotion(moving: boolean) {
+    if (!this.interactive || this.disposed) return
+    if (moving) this.interaction.motion(this.elapsed)
+    else this.interaction.finish()
+  }
+
+  private effectFrame(purpose: EffectFrame['purpose']): EffectFrame {
+    const view = this.mounted!.view
+    const fast = this.interactive && purpose === 'viewport' && this.interaction.fast(this.elapsed)
+    const masked = !!view.privacyMasks.length || this.siblingViews.some(s => s.view.privacyMasks.length > 0)
+    const debug = !!this.scene.overrideMaterial || purpose === 'viewport' && this.fluidPreview.channel !== 'surface'
+    return { purpose, generation: this.viewportRevision, quality: this.quality, elapsed: this.elapsed, fast,
+      widthPx: this.viewportWidth, heightPx: this.viewportHeight,
+      ...effectPermissions(view.audience, masked, !!this.multiFloorGroup, fast, debug) }
+  }
+
   nudgePropTransform(propId: string, delta: { rotationDeg?: number; elevationMm?: number }): void {
     const mounted = this.mounted
     const prop = mounted?.props.get(propId)
     if (!mounted || !prop) return
+    this.viewportRevision++
     if (delta.rotationDeg !== undefined && Number.isFinite(delta.rotationDeg)) prop.rotation.y -= THREE.MathUtils.degToRad(delta.rotationDeg)
     if (delta.elevationMm !== undefined && Number.isFinite(delta.elevationMm)) prop.position.y += delta.elevationMm / 1000
     const bridgePose = mounted.surfaces.terrain.bridgeRailPoses.get(propId)
@@ -2624,6 +2754,9 @@ export class SceneweaveThreeEngine {
 
   getExportSceneRoot(): THREE.Object3D | null {
     while (!this.disposed && this.mounted?.pendingProps.size) this.addPendingProps(this.mounted)
+    if (!this.disposed && this.mounted) {
+      this.mounted.surfaces.architecture.updateDetails?.(this.camera, this.effectFrame('export'))
+    }
     return this.getViewportRoot()
   }
 
@@ -2633,18 +2766,19 @@ export class SceneweaveThreeEngine {
 
   getRenderMetrics(): RenderMetrics3D {
     const { render, memory } = this.renderer.info
-    const pass = this.scene.overrideMaterial ? undefined : this.visualPass
+    const pass = !this.mounted || this.scene.overrideMaterial ? undefined : this.visualPass
     const fluidSurfaces = this.mounted?.surfaces.terrain.fluidSurfaces.length ?? 0
     return {
       // Shadow, refraction and shader warm-up draws do not present a new frame.
       frame: this.disposed ? 0 : this.interactive ? this.viewportFrame : render.frame,
+      ...(!this.disposed && this.mounted && { effects: { ...this.effectMetrics } }),
       ...(this.multiFloorGroup && { stackedFloors: this.siblingViews.length }),
       ...(this.mounted?.unbatchedProps && { unbatchedProps: this.mounted.unbatchedProps.size }),
-      ...((this.refinement || this.pendingFloors || this.cleanup.length || this.preparingSettings || this.mounted?.pendingProps.size ||
+      ...((this.detailsPending || this.refinement || this.pendingFloors || this.cleanup.length || this.preparingSettings || this.mounted?.pendingProps.size ||
         (this.interactive && this.mounted?.surfaces.terrain.grass?.refining)) && { refining: true }),
       propCount: this.mounted?.props.size ?? 0,
-      drawCalls: this.disposed ? 0 : render.calls + this.refraction.calls + (pass?.sceneCalls ?? 0),
-      triangles: this.disposed ? 0 : render.triangles + this.refraction.triangles + (pass?.sceneTriangles ?? 0),
+      drawCalls: this.disposed ? 0 : render.calls + this.refraction.calls + this.reflection.calls + (pass?.sceneCalls ?? 0),
+      triangles: this.disposed ? 0 : render.triangles + this.refraction.triangles + this.reflection.triangles + (pass?.sceneTriangles ?? 0),
       geometries: this.disposed ? 0 : memory.geometries,
       textures: this.disposed ? 0 : memory.textures,
       quality: this.quality,
@@ -2684,11 +2818,13 @@ export class SceneweaveThreeEngine {
     if (this.paused && (!this.container.clientWidth || !this.container.clientHeight)) return
     const width = Math.max(1, this.container.clientWidth)
     const height = Math.max(1, this.container.clientHeight)
-    const ratio = Math.min(this.browser.devicePixelRatio || 1, qualityBudgets[this.quality].pixelRatio)
+    const ratio = this.interaction.ratio(this.quality, this.browser.devicePixelRatio, this.fast)
     if (width === this.viewportWidth && height === this.viewportHeight && ratio === this.renderer.getPixelRatio()) return
+    const resized = width !== this.viewportWidth || height !== this.viewportHeight
     this.viewportWidth = width
     this.viewportHeight = height
-    this.clearPlacementPreview()
+    this.viewportRevision++
+    if (resized) this.clearPlacementPreview()
     if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio)
     this.renderer.setSize(width, height)
     this.camera.aspect = this.container.clientWidth && this.container.clientHeight ? width / height : 1
@@ -2698,6 +2834,7 @@ export class SceneweaveThreeEngine {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.preparingViewport?.abort()
     this.cancelRefinement()
     this.browser.cancelAnimationFrame(this.frameId)
     this.observer?.disconnect()
@@ -2709,6 +2846,10 @@ export class SceneweaveThreeEngine {
     for (const unregister of this.layers.keys()) unregister()
     this.layerView = null
     this.controls.removeEventListener('change', this.clearPlacementPreview)
+    this.controls.removeEventListener('start', this.beginOrbit)
+    this.controls.removeEventListener('change', this.orbitMotion)
+    this.controls.removeEventListener('end', this.endOrbit)
+    canvas.removeEventListener('webglcontextrestored', this.onContextRestored)
     this.viewportListeners.clear()
     this.controls.dispose()
     if (this.pendingFloors) cancelBuild(this.pendingFloors)
@@ -2718,6 +2859,8 @@ export class SceneweaveThreeEngine {
     this.siblingViews = []
     this.resizeLightPool(0)
     this.mounted?.batches.dispose()
+    this.canopy.dispose()
+    this.airEffects.dispose()
     this.mounted?.buildingPreview?.disposeAll()
     this.releaseSculpt()
     this.mounted?.overview?.dispose()
@@ -2737,6 +2880,7 @@ export class SceneweaveThreeEngine {
     this.activeLights = 0
     this.tracker.disposeAll()
     this.refraction.release()
+    this.reflection.release()
     this.visualPass?.dispose()
     this.visualPass = undefined
     this.motes?.dispose()
@@ -2811,6 +2955,10 @@ export class SceneweaveThreeEngine {
   }
 
   private configureLightPool(mounted: MountedView): void {
+    if (mounted.localLights) {
+      this.resizeLightPool(0)
+      return
+    }
     const budget = qualityBudgets[this.quality].pointLights
     const count = Math.min(mounted.lights.length, budget)
     if (mounted.lampShadows) mounted.lampShadows.count.value = count
@@ -2829,21 +2977,66 @@ export class SceneweaveThreeEngine {
     }
   }
 
-  private rankLights({ lights }: MountedView): void {
+  private rankLights({ lights, localLights }: MountedView): void {
+    if (localLights) return
     this.rankedCameraPosition.copy(this.camera.position)
     if (lights.length <= this.pointPool.length) return
     for (const source of lights) {
       source.parent.localToWorld(this.lightPosition.copy(source.offset))
       const distanceSq = this.lightPosition.distanceToSquared(this.camera.position)
-      source.rank = source.settings.intensity / (1 + distanceSq / Math.max(4, source.settings.distance ** 2))
+      source.rank = this.mounted && coveredLight(this.mounted.view, this.lightPosition) ? -1
+        : source.settings.intensity / (1 + distanceSq / Math.max(4, source.settings.distance ** 2))
     }
     lights.sort((a, b) => b.rank - a.rank)
+  }
+
+  private readonly resolvedLights: LocalLightSource[] = []
+
+  private updateLocalLights(mounted: MountedView, local: LocalLights) {
+    const sources = this.resolvedLights
+    const time = this.elapsed * (this.visuals.motion.props / 100)
+    let count = 0
+    // Keep the same vectors as the camera moves. Only the selected slots
+    // require a reach calculation and a write to the occlusion texture.
+    const next = () => sources[count++] ?? (sources[count - 1] = {
+      id: '', position: new THREE.Vector3(), color: new THREE.Color(), distance: 0, intensity: 0, decay: 2,
+    })
+    for (const lamp of mounted.lights) {
+      const source = next()
+      source.id = lamp.id
+      lamp.parent.localToWorld(source.position.copy(lamp.offset))
+      if (coveredLight(mounted.view, source.position)) {
+        count--
+        continue
+      }
+      source.color.copy(lamp.window ? this.windowColor : lamp.settings.color)
+      source.distance = lamp.settings.distance
+      source.decay = lamp.settings.decay
+      const phase = lamp.phase
+      const flicker = Math.min(1, lamp.flicker) * (.65 * Math.sin(time * 7.4 + phase) + .35 * Math.sin(time * 13.1 + phase * 2.1))
+      source.intensity = lamp.settings.intensity * (lamp.window ? this.windowIntensity : this.pointMultiplier) * (1 + flicker)
+    }
+    const architecture = mounted.surfaces.architecture
+    for (const light of architecture.exteriorLights ?? []) {
+      if (!light.exteriorOnly && this.roofMode !== 'exterior') continue
+      const source = next()
+      source.id = 'facade/' + light.id
+      source.position.copy(light.position)
+      source.color.copy(this.windowColor)
+      source.distance = light.radius
+      source.decay = 2
+      source.intensity = this.windowIntensity * (light.type === 'lantern' ? 2.6 : 1.15)
+    }
+    sources.length = count
+    local.update(this.camera, sources, mounted.lampShadows)
+    this.activeLights = local.count
   }
 
   private updateLights(): void {
     const mounted = this.mounted
     this.activeLights = 0
     if (!mounted) return
+    if (mounted.localLights) return this.updateLocalLights(mounted, mounted.localLights)
     if (this.camera.position.distanceToSquared(this.rankedCameraPosition) > 0.01) this.rankLights(mounted)
     for (const [index, light] of this.pointPool.entries()) {
       const source = mounted.lights[index]
@@ -2852,6 +3045,10 @@ export class SceneweaveThreeEngine {
         continue
       }
       source.parent.localToWorld(light.position.copy(source.offset))
+      if (coveredLight(mounted.view, light.position)) {
+        light.intensity = 0
+        continue
+      }
       light.color.copy(source.window ? this.windowColor : source.settings.color)
       light.distance = source.settings.distance
       light.decay = source.settings.decay
@@ -2918,6 +3115,36 @@ export class SceneweaveThreeEngine {
     this.ring.scale.set(width / 2 + 0.14, depth / 2 + 0.14, 1)
   }
 
+  /** Called inside the batch and wind scopes, so the capture and each redraw
+   * see the same visibility, materials and camera as a normal frame. */
+  private stationaryPlan(m: MountedView, frame: EffectFrame, revision: number): StaticFramePlan | undefined {
+    if (!this.interactive || !m.pack.renderRecipe || frame.purpose !== 'viewport' || frame.fast ||
+      !frame.allowNeighbourSamples || this.multiFloorGroup || this.pendingFloors || this.refinement ||
+      this.detailsPending || this.preparingSettings || this.placementMotion || m.replacedProps.length ||
+      m.pendingProps.size || m.unbatchedProps?.size || this.terrainPreview?.root.visible || this.placementPreview?.root.visible ||
+      this.roofMode === 'cutaway' || this.canopy.obscuring || m.trees.active || !this.layersPreserveStaticMeshes() ||
+      m.surfaces.terrain.grass?.refining || this.fluidPreview.channel !== 'surface' || !this.controls.enabled) return
+    if (this.visuals.motion.props && this.activeLights && m.lights.some(light => light.flicker > 0)) return
+    const { scene, camera, renderer, sun, hemisphere, fog } = this
+    const { terrain } = m.surfaces
+    const key = [this.viewportRevision, this.viewGeneration, revision, this.quality, this.roofMode,
+      this.fluidPreview.hideDecorations, m.overview?.group.visible, this.canopy.count,
+      ...camera.matrixWorld.elements, ...camera.projectionMatrix.elements,
+      sun.intensity, sun.color.getHex(), hemisphere.color.getHex(), this.windowIntensity, this.pointMultiplier,
+      ...this.sunDirection.toArray(), fog.near, fog.far, fog.color.getHex(), this.sky.uniformColors.skyTop.value.getHex()]
+      .map(value => typeof value === 'number' ? Math.round(value * 1e5) : value).join('/')
+    return {
+      key, scene, fixed: [this.sky.dome, m.group, m.batches.group, m.overview?.group, m.surfaces.wallBatches.group],
+      moving: terrain.fluidSurfaces,
+      drawMoving: background => {
+        if (terrain.hasFluidRefraction && !m.view.privacyMasks.length) terrain.setFluidRefraction(background)
+        try { renderer.render(scene, camera) } finally {
+          if (terrain.hasFluidRefraction) terrain.setFluidRefraction()
+        }
+      },
+    }
+  }
+
   private renderFrame(batch = true, weatherBlend = 0, prepare?: () => void): void {
     if (this.disposed) return
     this.updateLights()
@@ -2934,7 +3161,23 @@ export class SceneweaveThreeEngine {
       return
     }
     const { surfaces, view } = this.mounted
+    this.refraction.calls = this.refraction.triangles = 0
+    camera.updateMatrixWorld()
     // Natural floors share a breeze by default. Keep legacy animation on floors without grass.
+    const effect = this.effectFrame(!batch ? 'capture' : 'viewport')
+    if (this.fast !== effect.fast) {
+      this.fast = effect.fast
+      this.resize()
+    }
+    const details = surfaces.architecture.updateDetails?.(camera, effect)
+    if (this.mounted.replacedProps.length) this.viewportRevision++
+    setSurfaceDetailFrame(this.mounted.tracker, effect, this.visuals.surface)
+    setSurfaceDetailFrame(surfaces.structureTracker, effect, this.visuals.surface)
+    setSurfaceDetailFrame(surfaces.tracker, effect, this.visuals.surface)
+    if (this.multiFloorGroup) setSurfaceDetailFrame(this.multiFloorGroup.tracker, effect, this.visuals.surface)
+    this.detailsPending = !!details?.pending
+    Object.assign(this.effectMetrics, { fast: effect.fast, activeLocalLights: this.activeLights, tileInstances: details?.tileInstances ?? 0,
+      clippedTiles: details?.clippedTiles ?? 0, nearBuildings: details?.nearBuildings ?? 0 })
     const { strength, angle, sway, motes } = this.visuals.wind
     surfaces.architecture.updateWind(this.elapsed, this.wind, sway)
     this.mounted.treeShadow.update(this.visuals.light.canopy, this.sunDirection, this.wind, sway, this.elapsed, this.environmentAtlas)
@@ -2959,37 +3202,57 @@ export class SceneweaveThreeEngine {
         stampPropGrass(terrain, prop, this.elapsed, previous)
         previous.copy(prop.position)
       }
-      grass.update(camera, this.elapsed, this.wind, this.environmentAtlas)
+      grass.update(camera, this.elapsed, this.wind, this.environmentAtlas, effect)
       if (terrain.sampled && this.interactive) {
         const draft = batch && !prepare ? this.terrainPreview?.draft : undefined
         grass.followRelief(draft ?? view.floor.heightfield)
       }
     }
     this.motes?.update(this.mounted.bounds, this.mounted.datum, this.wind, this.elapsed, this.visuals.wind.motes)
+    const mounted = this.mounted
+    const { pack, packs } = mounted
+    const resolvePack = makePackResolver(pack, packs)
+    const darkness = THREE.MathUtils.clamp(this.windowIntensity, 0, 1)
+    this.airEffects.update(effect, { view, architecture: surfaces.architecture.group, camera, wind: this.wind, resolvePack,
+      groundY: (x, z) => surfaces.terrainProvider?.getGroundHeightAt(x, z) ?? mounted.datum, darkness })
+    this.canopy.update(effect, { view, props: mounted.props, camera, resolvePack, batches: mounted.batches })
+    this.effectMetrics.particles = this.airEffects.count
+    this.effectMetrics.treesWithLeaves = this.canopy.count
+    const helpers = [this.ring, this.waterOutline, this.placementPreview?.root, this.terrainPreview?.root, this.refinement?.preview?.root,
+      this.weather[0].object, this.weather[1].object, grass?.group, this.motes?.points, this.airEffects.group,
+      mounted.group.userData.lightProxyGroup as THREE.Group | undefined]
+    const allowCapture = effect.allowReflection && !view.privacyMasks.length
     const renderTerrain = () => {
       if (!terrain.hasFluidRefraction) {
         renderer.render(scene, camera)
         return
       }
       // A screen-space offset must never sample behind a cover or into another floor.
-      const enabled = !scene.overrideMaterial && !this.multiFloorGroup && !view.privacyMasks.length
-      this.refraction.render(renderer, scene, camera, terrain, enabled,
-        [this.ring, this.waterOutline, this.placementPreview?.root, this.terrainPreview?.root, this.refinement?.preview?.root, this.weather[0].object, this.weather[1].object, grass?.group, this.motes?.points])
+      this.refraction.render(renderer, scene, camera, terrain, allowCapture, helpers)
     }
     const pass = scene.overrideMaterial ? undefined : this.visualPass
     const { bounds, datum } = this.mounted
+    // Reflect before any background partition hides fixed geometry. Mirror
+    // uniforms stay bound until the live water has been drawn over its depth.
+    const reflect = (draw: () => void, reuse: boolean) => this.reflection.render(
+      renderer, scene, camera, terrain, allowCapture, helpers, draw, reuse, effect.generation)
     const render = pass && !prepare ? () => pass.render(renderer, camera, {
       bounds, datum, atlas: this.environmentAtlas, color: this.fog.color, density: this.targetAtmosphere?.fogDensity ?? 1,
       elapsed: this.elapsed, quality: this.quality, sun: this.sun, settings: this.visuals, wind: breeze,
       grassAngle: view.floor.nature?.enabled === false ? undefined : view.floor.nature?.grass.windAngleDeg,
       focusDistance: Math.max(0.1, camera.position.distanceTo(this.controls.target)),
-      allowNeighbourSamples: view.audience === 'gm' || (!view.privacyMasks.length && !this.siblingViews.some(s => s.view.privacyMasks.length)),
-    }, renderTerrain) : prepare ?? renderTerrain
+      allowNeighbourSamples: effect.allowNeighbourSamples,
+      grade: view.environment.visuals3D?.color?.enabled === false ? undefined : pack.renderRecipe?.grade,
+      light: pack.renderRecipe?.light,
+      windowGlow: view.environment.visuals3D?.color?.enabled === false || view.environment.visuals3D?.color?.glow === 0
+        ? 0 : darkness * Math.min(1, this.visuals.light.lamps / 100),
+      stationary: this.stationaryPlan(mounted, effect, details?.revision ?? 0),
+      reflect: terrain.fluidSurfaces.length ? reflect : undefined,
+    }, renderTerrain) : prepare ?? (() => reflect(renderTerrain, false))
     if (terrain.fluidSurfaces.length) {
       terrain.animate(this.fluidElapsed * (this.visuals.motion.water / 100), this.rain > 0)
       terrain.setFluidSky(this.sky.uniformColors.skyTop.value, this.sky.uniformColors.skyHorizon.value, breeze, this.environmentAtlas)
     }
-    const mounted = this.mounted
     const draw = () => this.drawBatches(mounted, scene, render, batch)
     const context = batch && this.layersPreserveStaticMeshes() && this.multiFloorGroup
     const paint = context ? () => context.render(draw) : draw
@@ -2999,6 +3262,11 @@ export class SceneweaveThreeEngine {
     else paint()
     if (batch && !prepare && !frame) this.placementMotion = undefined
     if (!prepare) {
+      this.effectMetrics.aoSamples = pass?.aoSamples ?? 0
+      this.effectMetrics.staticCaptureCount = pass?.cache.captures ?? 0
+      this.effectMetrics.staticReuseCount = pass?.cache.reuses ?? 0
+      this.effectMetrics.reflectionDraws = this.reflection.captures
+      this.effectMetrics.targetBytes = (pass?.targetBytes ?? 0) + this.refraction.targetBytes + this.reflection.targetBytes
       this.viewportFrame++
       if (this.retiredResources.length) {
         this.releaseRetiredResources()
@@ -3014,7 +3282,8 @@ export class SceneweaveThreeEngine {
     if (!batch || scene.overrideMaterial || renderer.sortObjects === false) {
       const visible = batches.group.visible
       batches.group.visible = false
-      try { trees.render(batches, camera, this.wind, this.visuals.wind.sway, this.elapsed, render) } finally { batches.group.visible = visible }
+      try { trees.render(batches, camera, this.wind, this.visuals.wind.sway, this.elapsed, () => this.canopy.render(render)) }
+      finally { batches.group.visible = visible }
       return
     }
     // An unfurnished street can already contain hundreds of walls and windows.
@@ -3038,13 +3307,16 @@ export class SceneweaveThreeEngine {
     // recover the same overview as zooming in from the full map.
     const distant = stable && !mounted.unbatchedProps && !this.multiFloorGroup && this.controls.enabled
       && overview?.renderIfDistant(camera, renderer.domElement.height, () => {
-        const visible = batches.group.visible
+        const visible = batches.group.visible, leaves = this.canopy.group.visible
+        this.canopy.group.visible = false
         batches.group.visible = false
-        try { draw() } finally { batches.group.visible = visible }
+        try { draw() } finally { batches.group.visible = visible; this.canopy.group.visible = leaves }
       })
     if (!distant) trees.render(batches, camera, this.wind, this.visuals.wind.sway, this.elapsed, () => {
-      if (stable) batches.renderStable(draw)
-      else draw()
+      this.canopy.render(() => {
+        if (stable) batches.renderStable(draw)
+        else draw()
+      })
     })
     // Retire old meshes only after rebuilding the proxies and restoring the full floor.
     if (mounted === this.mounted && this.retiredStructure) {
@@ -3057,6 +3329,11 @@ export class SceneweaveThreeEngine {
   /** A previous floor or audience must not remain in the preserved canvas. */
   clearViewport(): void {
     if (this.disposed) return
+    this.viewGeneration++
+    this.preparingViewport?.abort()
+    this.detailsPending = false
+    this.viewportRevision++
+    this.interaction.finish()
     this.setPaused(true)
     this.cancelRefinement()
     this.clearPlacementPreview()
@@ -3071,15 +3348,19 @@ export class SceneweaveThreeEngine {
     this.ring.visible = this.waterOutline.visible = false
     if (this.mounted) this.detachView(this.mounted)
     this.mounted = undefined
+    this.activeLights = 0
+    this.resizeLightPool(0)
     this.siblingViews = []
     this.refreshMultiFloorContext()
     this.renderer.clear()
+    this.renderer.info.reset?.()
   }
 
   setPaused(paused: boolean): void {
     if (this.disposed || this.paused === paused) return
     this.paused = paused
     if (paused) {
+      this.interaction.finish()
       this.releaseSculpt()
       this.browser.cancelAnimationFrame(this.frameId)
       this.frameId = 0

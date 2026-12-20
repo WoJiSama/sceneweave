@@ -1,9 +1,11 @@
 import * as THREE from 'three'
 import { cloudDensity, cloudOffset, cloudSize, cloudSpanMm } from '@sceneweave/terrain'
-import type { resolveVisuals } from '@sceneweave/core'
+import type { PackRenderRecipe, resolveVisuals } from '@sceneweave/core'
 import type { ThreeQuality } from './prop-adapter.js'
 import { visualShader } from './visual-shader.js'
 import { environmentSampler } from './environment-atlas.js'
+import { WarmHighlights } from './warm-highlights.js'
+import { StaticFrameCache, type StaticFramePlan } from './static-frame.js'
 
 const noiseSize = 32
 let noiseData: Uint8Array | undefined
@@ -166,8 +168,17 @@ const fragmentShader = /* glsl */`
   void main() {
     vec4 color = texture(sceneColor, fogUV);
     float z = viewDepth(fogUV);
-    if (lens.z > 0.0) color.rgb = focusColor(color.rgb, z);
+    if (!prefiltered) {
+      if (lens.z > 0.0) color.rgb = focusColor(color.rgb, z);
+      color.rgb = ambientContact(color.rgb, z);
+    }
+    #ifdef CACHE_BACKGROUND
+    gl_FragDepth = texture(sceneDepth, fogUV).r;
+    gl_FragColor = color;
+    return;
+    #endif
     if (glow > 0.0) color.rgb += softGlow();
+    if (warmBloom > 0.0) color.rgb += warmScatter();
     color.rgb = paintLight(underCloud(color.rgb, z), z);
     color.rgb = mix(color.rgb, scatter * 1.55, paintedMist(z));
     if (extinction > 0.0) color.rgb = mix(color.rgb, scatter, fogOpacity(z));
@@ -199,6 +210,11 @@ interface VisualFrame {
   wind?: THREE.Vector2
   grassAngle?: number
   allowNeighbourSamples: boolean
+  grade?: PackRenderRecipe['grade']
+  light?: PackRenderRecipe['light']
+  windowGlow?: number
+  stationary?: StaticFramePlan
+  reflect?: (draw: () => void, reuse: boolean) => void
 }
 
 /** One capture of the filtered scene, regardless of how many effects are active. */
@@ -230,6 +246,15 @@ export class SceneVisualPass {
     aspectScale: { value: new THREE.Vector2() },
     grade: { value: new THREE.Vector3() },
     glow: { value: 0 },
+    occlusionTaps: { value: 0 },
+    occlusionWeight: { value: 0 },
+    coolAmbient: { value: new THREE.Color() },
+    warmSun: { value: new THREE.Color() },
+    pixelStep: { value: new THREE.Vector2() },
+    viewSlope: { value: new THREE.Vector2() },
+    warmHighlights: { value: null as THREE.Texture | null },
+    warmBloom: { value: 0 },
+    prefiltered: { value: false },
     sunDepth: { value: null as THREE.DepthTexture | null },
     cloudMap: { value: null as THREE.DataTexture | null },
     cloudUV: { value: new THREE.Vector4() },
@@ -243,11 +268,31 @@ export class SceneVisualPass {
     depthTest: false, depthWrite: false, blending: THREE.NoBlending, name: 'scene-visuals',
   })
   private readonly scene = new THREE.Scene()
+  private readonly bakeScene = new THREE.Scene()
+  private readonly bakeMaterial = new THREE.ShaderMaterial({
+    name: 'bake-static-occlusion-and-focus', uniforms: this.uniforms, vertexShader, fragmentShader,
+    defines: { CACHE_BACKGROUND: 1 }, glslVersion: THREE.GLSL3, toneMapped: false,
+    depthFunc: THREE.AlwaysDepth, depthWrite: true, blending: THREE.NoBlending,
+  })
+  private readonly highlights = new WarmHighlights(this.geometry)
+  readonly cache = new StaticFrameCache(this.geometry)
   private readonly camera = new THREE.Camera()
   private readonly samples: number
   private target?: THREE.WebGLRenderTarget
   sceneCalls = 0
   sceneTriangles = 0
+  aoSamples = 0
+
+  get targetBytes() {
+    const rt = this.target
+    return (rt ? rt.width * rt.height * 12 * (1 + rt.samples) : 0) + this.highlights.bytes + this.cache.bytes
+  }
+
+  resetHistory() {
+    this.cache.invalidate(true)
+    this.highlights.release()
+    this.uniforms.warmHighlights.value = null
+  }
 
   static supported(renderer: THREE.WebGLRenderer): boolean {
     return Boolean(renderer.extensions?.has('EXT_color_buffer_float') || renderer.extensions?.has('EXT_color_buffer_half_float'))
@@ -262,13 +307,18 @@ export class SceneVisualPass {
     const triangle = new THREE.Mesh(this.geometry, this.material)
     triangle.frustumCulled = false
     this.scene.add(triangle)
+    const bakeTriangle = new THREE.Mesh(this.geometry, this.bakeMaterial)
+    bakeTriangle.frustumCulled = false
+    this.bakeScene.add(bakeTriangle)
     const gl = renderer.getContext() as WebGL2RenderingContext
     const samples = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES) as Int32Array | null
     this.samples = samples ? Math.max(0, ...Array.from(samples).filter(count => count <= 4)) : 0
   }
 
   prepare(renderer: THREE.WebGLRenderer) {
-    if (renderer.extensions.has('KHR_parallel_shader_compile')) return renderer.compileAsync(this.scene, this.camera)
+    if (renderer.extensions.has('KHR_parallel_shader_compile')) return Promise.all([
+      renderer.compileAsync(this.scene, this.camera), renderer.compileAsync(this.bakeScene, this.camera),
+    ])
   }
 
   render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: VisualFrame, drawScene: () => void): void {
@@ -290,13 +340,26 @@ export class SceneVisualPass {
     } else this.target.setSize(captureWidth, captureHeight)
 
     this.sceneCalls = this.sceneTriangles = 0
-    try {
-      renderer.setRenderTarget(this.target)
-      drawScene()
-      this.sceneCalls = renderer.info.render.calls
-      this.sceneTriangles = renderer.info.render.triangles
-    } finally {
-      renderer.setRenderTarget(original)
+    const phase = this.cache.step(frame.stationary, captureWidth, captureHeight)
+    const draw = () => this.compose(renderer, camera, frame, drawScene, phase, width, height, captureWidth, captureHeight, budget.steps)
+    if (frame.reflect) frame.reflect(draw, phase === 'reuse')
+    else draw()
+  }
+
+  private compose(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: VisualFrame, drawScene: () => void,
+    phase: ReturnType<StaticFrameCache['step']>, width: number, height: number, captureWidth: number, captureHeight: number, steps: number) {
+    if (!this.target) return
+    const original = renderer.getRenderTarget()
+    if (phase !== 'reuse') {
+      try {
+        renderer.setRenderTarget(this.target)
+        if (phase === 'bake') this.cache.drawStatic(frame.stationary!, renderer, camera)
+        else drawScene()
+        this.sceneCalls = renderer.info.render.calls
+        this.sceneTriangles = renderer.info.render.triangles
+      } finally {
+        renderer.setRenderTarget(original)
+      }
     }
 
     const { min, max } = frame.bounds
@@ -326,12 +389,42 @@ export class SceneVisualPass {
       (frame.elapsed * (wind ? wind.y * 0.51 / 48 : -0.0047)) % 1)
     this.uniforms.scatter.value.copy(frame.color).multiplyScalar(0.69)
     this.uniforms.extinction.value = 0.007 * air.mist * Math.sqrt(THREE.MathUtils.clamp(frame.density / 2.65, 0.38, 1.6))
-    this.uniforms.maxSteps.value = budget.steps
+    this.uniforms.maxSteps.value = steps
     this.uniforms.aspectScale.value.set(height / width, 1)
     this.uniforms.lens.value.set(focusDistance * focus.distance / 100, focusDistance * focus.width / 100,
       allowNeighbourSamples ? focus.blur * 0.000125 : 0)
     this.uniforms.grade.value.set(color.warmth / 100, color.saturation / 100, color.contrast / 100)
     this.uniforms.glow.value = allowNeighbourSamples ? color.glow / 100 : 0
+    const grade = frame.grade
+    this.uniforms.prefiltered.value = false
+    this.uniforms.pixelStep.value.set(1 / captureWidth, 1 / captureHeight)
+    this.uniforms.viewSlope.value.set(1 / camera.projectionMatrix.elements[0], 1 / camera.projectionMatrix.elements[5])
+    this.uniforms.occlusionTaps.value = allowNeighbourSamples && grade?.ambientOcclusion
+      ? frame.quality === 'high' ? 18 : 8 : 0
+    this.aoSamples = phase === 'reuse' ? 0 : this.uniforms.occlusionTaps.value
+    this.uniforms.occlusionWeight.value = grade?.ambientOcclusion ?? 0
+    if (grade) {
+      this.uniforms.coolAmbient.value.set(grade.coolAmbient)
+      this.uniforms.warmSun.value.set(grade.warmSun)
+    }
+    if (phase === 'bake') {
+      this.cache.bake(renderer, captureWidth, captureHeight, () => renderer.render(this.bakeScene, this.camera))
+      this.sceneCalls++
+      this.sceneTriangles++
+    }
+    if (phase !== 'live') {
+      this.cache.composite(frame.stationary!, renderer, this.target, phase === 'reuse')
+      this.sceneCalls += 1 + renderer.info.render.calls
+      this.sceneTriangles += 1 + renderer.info.render.triangles
+      this.uniforms.prefiltered.value = true
+    }
+    const bloom = allowNeighbourSamples && frame.light ? frame.light.halo * (frame.windowGlow ?? 0) : 0
+    this.uniforms.warmBloom.value = bloom
+    if (bloom > 0 && frame.light) {
+      this.uniforms.warmHighlights.value = this.highlights.render(renderer, this.target, frame.light.warmTint)
+      this.sceneCalls++
+      this.sceneTriangles++
+    } else this.uniforms.warmHighlights.value = null
     this.uniforms.datum.value = frame.datum
     const depth = renderer.shadowMap.enabled && sun.castShadow ? sun.shadow.map?.depthTexture : null
     this.uniforms.sunDepth.value = depth?.compareFunction != null ? depth : null
@@ -357,6 +450,9 @@ export class SceneVisualPass {
   }
 
   dispose(): void {
+    this.cache.dispose()
+    this.highlights.dispose()
+    this.bakeMaterial.dispose()
     this.geometry.dispose()
     this.material.dispose()
     this.noise.dispose()

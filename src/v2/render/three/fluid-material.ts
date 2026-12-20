@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import type { FluidLiquidV2 } from '@sceneweave/core'
+import type { FluidLiquidV2, PackRenderRecipe } from '@sceneweave/core'
 import type { FluidProfile } from '@sceneweave/terrain'
 import type { ThreeThemePack } from './architecture.js'
 import {
@@ -11,7 +11,25 @@ import type { ResourceTracker } from './resource-tracker.js'
 export type FluidDebugView = 'surface' | 'depth' | 'flow' | 'speed' | 'obstacles' | 'normal'
 const debugViews: readonly FluidDebugView[] = ['surface', 'depth', 'flow', 'speed', 'obstacles', 'normal']
 const noiseTextures = new WeakMap<ResourceTracker, THREE.DataTexture>()
+const mirrorMaterials = new WeakMap<THREE.Material, FluidMirror>()
 let noiseData: Uint8Array | undefined
+
+interface FluidMirror {
+  readonly water: boolean
+  readonly style: THREE.Vector2
+  readonly texture: THREE.IUniform<THREE.Texture | null>
+  readonly projection: THREE.IUniform<THREE.Matrix4>
+  readonly weight: THREE.IUniform<number>
+}
+
+export function fluidMirror(material: THREE.Material | THREE.Material[]) {
+  return Array.isArray(material) ? undefined : mirrorMaterials.get(material)
+}
+
+export function configureFluidReflection(mesh: THREE.Mesh, recipe?: PackRenderRecipe['water']) {
+  const mirror = fluidMirror(mesh.material)
+  if (mirror?.water && recipe) mirror.style.set(Math.max(0, recipe.reflection), Math.max(0, recipe.ripple))
+}
 
 interface FluidPalette {
   shallow: THREE.Color
@@ -95,6 +113,7 @@ export function createFluidRenderState() {
     fluidShelter: { value: null as THREE.DataTexture | null },
     fluidRegion: { value: new THREE.Vector4() },
     fluidRainPhase: { value: -1 },
+    fluidRipplePhase: { value: 0 },
   }
   return {
     uniforms,
@@ -108,6 +127,7 @@ export function createFluidRenderState() {
       const time = Number.isFinite(seconds) ? Math.max(0, seconds) : 0
       uniforms.fluidBreezeTime.value = time % (Math.PI * 200)
       uniforms.fluidRainPhase.value = rain ? (time * 0.93) % 1 : -1
+      uniforms.fluidRipplePhase.value = (time * 0.22) % 1
       for (const [scale, variants] of phaseSets) {
         for (const [coolant, { value: phases }] of variants) {
           const sx = coolant ? 0.25 : 0.355, sy = coolant ? 0.29 : 0.81
@@ -151,6 +171,11 @@ export function setUpFluidSurface(
   const high = quality === 'high'
   const refractive = high && liquid !== 'lava' && opacity < 0.995
   const velocity = profile.hasReliableFlow ? Math.max(0.001, speedMmPerSec / 950) : 1
+  const mirror: FluidMirror = {
+    water: liquid === 'water', style: new THREE.Vector2(-1, 0),
+    texture: { value: null }, projection: { value: new THREE.Matrix4() }, weight: { value: 0 },
+  }
+  mirrorMaterials.set(material, mirror)
   const uniforms = {
     ...renderState.uniforms,
     fluidPhases: renderState.phasesFor(velocity, liquid === 'coolant'),
@@ -161,6 +186,10 @@ export function setUpFluidSurface(
     fluidShallow: { value: palette.shallow },
     fluidDeep: { value: palette.deep },
     fluidFoamColor: { value: palette.foam },
+    fluidMirrorStyle: { value: mirror.style },
+    fluidMirrorMap: mirror.texture,
+    fluidMirrorProject: mirror.projection,
+    fluidMirrorWeight: mirror.weight,
   }
   const vertexCode = '#include <common>' + '\n' + fluidVertexInputs
   const fragmentCode = (high ? '#define SCENEWEAVE_FLUID_HIGH\n' : '') + '#include <common>\n' + fluidFragmentInputs

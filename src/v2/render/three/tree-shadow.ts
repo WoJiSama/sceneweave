@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { environmentSampler } from './environment-atlas.js'
+import { isWindCrown } from './wind-field.js'
 
 /** Carve small gaps in the sun depth pass only. Project onto a common
  * plane so overlapping leaf clusters don't close each other's gaps. */
@@ -116,10 +117,10 @@ export class TreeShadowDepth extends THREE.MeshDepthMaterial {
 
   attach(node: THREE.Object3D) {
     let separate = false
-    node.traverse(part => { if (part.userData.windCrown === true) separate = true })
+    node.traverse(part => { if (isWindCrown(part)) separate = true })
     node.traverse(part => {
       if (part instanceof THREE.Mesh && part.castShadow && !part.customDepthMaterial && !part.userData.groundDecal
-        && (!separate || part.userData.windCrown)) part.customDepthMaterial = this.depthFor(part.material)
+        && (!separate || isWindCrown(part))) part.customDepthMaterial = this.depthFor(part.material)
     })
   }
 }

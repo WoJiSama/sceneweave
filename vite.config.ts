@@ -78,7 +78,7 @@ export default defineConfig({
           if (entry?.endsWith('/src/v2/render/three/index.ts') || modules.some(id => id.endsWith('/src/v2/render/three/index.ts'))) {
             return 'assets/render-three-[hash].js'
           }
-          if (name === 'pack-registry') return 'assets/studio-pack-registry-[hash].js'
+          if (name === 'pack-registry' || name === 'pack-tokens') return `assets/studio-${name}-[hash].js`
           return 'assets/[name]-[hash].js'
         },
         manualChunks(id) {

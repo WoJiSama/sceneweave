@@ -131,7 +131,7 @@ export function PropInspector({
         <div className="sw-prop-inspector">
           <span className="sw-asset-picker-thumb" style={{ width: 52, height: 52 }}>
             {thumb
-              ? <img src={thumb} alt="" style={{ objectFit: 'contain' }} />
+              ? <img src={thumb} alt={previewThumb ? '物件俯视预览' : '物件款式预览'} style={{ objectFit: 'contain' }} />
               : <Box size={22} aria-hidden="true" />}
           </span>
           <label className="sw-field" style={{ flex: 1, minWidth: 0 }}>
@@ -252,8 +252,8 @@ export function PropInspector({
               onCommit={elevationMm => onUpdate({ elevationMm })}
             />
             <div className="sw-inspector-chip-row" style={{ paddingBottom: 3 }}>
-              <button type="button" className="sw-button" onClick={() => onUpdate({ elevationMm: prop.elevationMm - 100 })}>-0.1m</button>
-              <button type="button" className="sw-button" onClick={() => onUpdate({ elevationMm: prop.elevationMm + 100 })}>+0.1m</button>
+              <button type="button" className="sw-button" onClick={() => onUpdate({ elevationMm: prop.elevationMm - 100 })}>-0.1 米</button>
+              <button type="button" className="sw-button" onClick={() => onUpdate({ elevationMm: prop.elevationMm + 100 })}>+0.1 米</button>
             </div>
           </div>
 

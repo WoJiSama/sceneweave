@@ -4,6 +4,7 @@ import type { BoundsMm, NaturalSurfaceV2, TerrainHeightfieldV2, WorldViewV2 } fr
 import { decodeHeightfieldRle, grassWave, hasNonZeroHeightfield, naturalChanges, reliefChanges, sampleHeightfieldMm,
   type NaturalField, type NaturalSample, type TerrainBoundsM } from '@sceneweave/terrain'
 import { GrassFootprints, grassFootprintShader } from './grass-footprints.js'
+import type { EffectFrame } from './effect-frame.js'
 import { environmentSampler } from './environment-atlas.js'
 import { terrainNoise, terrainRandom } from './natural-samples.js'
 import type { ThreeQuality } from './prop-adapter.js'
@@ -134,6 +135,7 @@ export class NaturalGrassRendering {
   private aspect = 0
   private fov = 0
   private pending = false
+  private fast = false
   private relief?: { target?: TerrainHeightfieldV2; changes?: BoundsMm[]; delta: (x: number, z: number) => number }
   private visibleChunks = 0
   private visibleTufts = 0
@@ -143,7 +145,7 @@ export class NaturalGrassRendering {
     quality: ThreeQuality, private readonly tracker: ResourceTracker) {
     this.group.name = 'natural-grass'
     this.group.userData.ignorePlacement = true
-    this.group.userData.viewportOnly = true
+    Object.assign(this.group.userData, { viewportOnly: true, sceneweaveDynamic: true, exportExclude: true })
     this.budget = grassQuality[quality]
     this.bladeMesh = bladeGeometry(this.budget.blades)
     this.protectedAreas = view.audience === 'player' ? view.privacyMasks.map(mask => {
@@ -223,7 +225,11 @@ export class NaturalGrassRendering {
       const x = xMm / 1000, z = zMm / 1000
       if (x < minX || x > maxX || z < minZ || z > maxZ || this.isProtected(xMm, zMm)) continue
       sample = this.field.sample(xMm, zMm, sample)
-      const place = sample.grass * grass.density
+      // The contact field already includes padded room walls, decks, and fluid banks.
+      // Shorten the remaining fringe so wind cannot sweep tall blades over the edge.
+      const cover = Math.max(sample.indoor, sample.road, sample.water)
+      const clearance = 1 - THREE.MathUtils.smoothstep(cover, .12, .66)
+      const place = sample.grass * grass.density * clearance
       if (terrainRandom(gx, gz, seed + 127) >= place) continue
       const height = this.groundAt(x, z)
       if (height === undefined) continue
@@ -233,7 +239,7 @@ export class NaturalGrassRendering {
       const variation = terrainRandom(gx, gz, seed + 241)
       const colony = THREE.MathUtils.lerp(variation, patch, 0.44 + grass.clumping * 0.56)
       const stem = THREE.MathUtils.smoothstep(colony, 0.40, 0.76)
-      const scale = (0.27 + 0.98 * stem) * (0.77 + variation * 0.46) * (1 - sample.wear * 0.48)
+      const scale = (0.27 + 0.98 * stem) * (0.77 + variation * 0.46) * (1 - sample.wear * 0.48) * clearance
       const slopeX = ((this.groundAt(x + 0.056, z) ?? height) - height) / 0.056
       const slopeZ = ((this.groundAt(x, z + 0.056) ?? height) - height) / 0.056
       traits.push(scale, patch, THREE.MathUtils.clamp(slopeX, -2.5, 2.5), THREE.MathUtils.clamp(slopeZ, -2.5, 2.5))
@@ -263,7 +269,9 @@ export class NaturalGrassRendering {
     return { mesh, count }
   }
 
-  update(camera: THREE.PerspectiveCamera, elapsedSec: number, wind?: THREE.Vector2, atlas?: import('./environment-atlas.js').EnvironmentAtlas): void {
+  update(camera: THREE.PerspectiveCamera, elapsedSec: number, wind?: THREE.Vector2,
+    atlas?: import('./environment-atlas.js').EnvironmentAtlas, effect?: EffectFrame): void {
+    const fast = effect?.fast === true
     this.shelter.value = atlas?.texture ?? null
     if (atlas) this.region.copy(atlas.region)
     this.time.value = elapsedSec
@@ -275,11 +283,12 @@ export class NaturalGrassRendering {
       this.wave.copy(this.baseWind).setLength(grassWave.frequency)
     }
     this.footprints?.upload()
-    const framingChanged = this.aspect !== camera.aspect || this.fov !== camera.fov ||
+    const framingChanged = this.fast !== fast || this.aspect !== camera.aspect || this.fov !== camera.fov ||
       this.cameraPosition.distanceToSquared(camera.position) >= 0.0025 || this.cameraRotation.angleTo(camera.quaternion) >= 0.008
     if (!this.pending && !framingChanged) return
     if (framingChanged) this.outsideView.clear()
     this.pending = false
+    this.fast = fast
     this.aspect = camera.aspect; this.fov = camera.fov
     this.cameraPosition.copy(camera.position); this.cameraRotation.copy(camera.quaternion)
     camera.updateMatrixWorld()
@@ -300,9 +309,9 @@ export class NaturalGrassRendering {
     candidates.sort((a, b) => a.distance - b.distance)
     for (const chunk of this.chunks.values()) chunk.mesh.visible = false
     this.visibleChunks = this.visibleTufts = 0
-    let builds = 3
+    let builds = fast ? 0 : 3
     for (const { x, z, distance } of candidates) {
-      if (this.visibleChunks >= this.budget.visible) break
+      if (this.visibleChunks >= (fast ? 8 : this.budget.visible)) break
       const key = `${x},${z}`
       if (this.outsideView.has(key)) continue
       if (this.emptyChunks.delete(key)) {
@@ -333,7 +342,7 @@ export class NaturalGrassRendering {
         this.outsideView.add(key)
         continue
       }
-      const fraction = 1 - 0.84 * THREE.MathUtils.smoothstep(distance, near * 0.63, far)
+      const fraction = fast ? .2 : 1 - 0.84 * THREE.MathUtils.smoothstep(distance, near * 0.63, far)
       chunk.mesh.geometry.instanceCount = Math.max(1, Math.round(chunk.count * fraction))
       chunk.mesh.visible = true
       this.visibleChunks++

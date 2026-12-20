@@ -14,6 +14,8 @@ import type { ThreeThemePack } from './architecture.js'
 import { colorBuiltinMaterial } from './builtin-material-color.js'
 import { makePackResolver } from './pack-context.js'
 import { ResourceTracker } from './resource-tracker.js'
+import { attachSurfaceDetail, setSurfaceDetailWater } from './surface-detail.js'
+import type { SurfaceDetailKind } from '@sceneweave/core'
 
 export type ThreeQuality = 'high' | 'balanced'
 export interface PropEntity3D {
@@ -941,6 +943,7 @@ function mountBuiltinHeroModel(
   pack: ThreeThemePack, weatheringLevel: WeatheringLevel, weathering: number,
   addLight: (group: THREE.Object3D, light: BuiltPropLight) => void,
   onReplaced?: (object: THREE.Object3D) => void,
+  detailModel?: (object: THREE.Object3D, imported?: boolean) => void,
 ): void {
   const explicit = parsePackAssetId(prop.packAssetId)
   const targetPackId = explicit && explicit.source !== 'builtin' ? explicit.packId : packId
@@ -969,7 +972,9 @@ function mountBuiltinHeroModel(
       || (manifestRequest && builtinHeroManifest !== manifestRequest)
       || (packRequest && packManifestRequests.get(targetPackId) !== packRequest)
       || (!explicit && pack.canUseCachedModel?.(prop) === false)) return
-    const model = tracker.trackObject(buildBuiltinHeroModel(scene, prop, tracker, pack, weatheringLevel, weathering))
+    const model = buildBuiltinHeroModel(scene, prop, tracker, pack, weatheringLevel, weathering)
+    detailModel?.(model, explicit?.source === 'pack-model')
+    tracker.trackObject(model)
     const fallbacks = group.children.filter(child => !(child instanceof THREE.Light))
     let hasLight = group.children.some(child => child instanceof THREE.Light)
     group.add(model)
@@ -1051,6 +1056,29 @@ export function buildPropNode(
   const effectivePackId = prop.packId ?? view.packId
   const weatheringLevel = resolveWeathering(view.environment, view.packId)
   const weathering = weatheringStrength(weatheringLevel)
+  const recipes = effectivePack.renderRecipe?.surface
+  const waterLayer = recipes ? setSurfaceDetailWater(tracker, view) : undefined
+  const elevationMm = (prop.roomId ? view.rooms.find(room => room.id === prop.roomId)?.elevationMm : undefined) ?? view.floor.elevationMm
+  const detailModel = recipes && ((object: THREE.Object3D, imported = false) => {
+    object.traverse(node => {
+      if (!(node instanceof THREE.Mesh) || /glass|glow|leaf|foliage|canopy|flare|shadow|decal/i.test(node.name)) return
+      const detail = (material: THREE.Material) => {
+        if (!(material instanceof THREE.MeshStandardMaterial) || /glass|glow|leaf|foliage|canopy|flame|decal/i.test(material.name)) return material
+        if (material.emissiveMap || (material.emissiveIntensity > 0 && material.emissive.getHex() !== 0)) return material
+        const name = [node.name, material.name, prop.category].join(' ')
+        const kind: SurfaceDetailKind = /wood|bench|table|chest|chair|crate|barrel|post|fence|scaffold|door|trunk|twig|branch|stump|reed/i.test(name) ? 'wood' : 'stone'
+        let localGrain: 'x' | 'y' | 'z' | undefined
+        if (kind === 'wood') {
+          if (!node.geometry.boundingBox) node.geometry.computeBoundingBox()
+          const size = node.geometry.boundingBox?.getSize(new THREE.Vector3())
+          if (size) localGrain = size.x >= Math.max(size.y, size.z) ? 'x' : size.y >= size.z ? 'y' : 'z'
+        }
+        return attachSurfaceDetail(material, tracker, { kind, recipe: recipes[kind], quality, elevationMm, waterLayer,
+          localGrain, imported, mossTint: effectivePack.renderRecipe?.canopy?.leafTint })
+      }
+      node.material = Array.isArray(node.material) ? node.material.map(detail) : detail(node.material)
+    })
+  })
   const cacheKey = JSON.stringify([effectivePack.id, weatheringLevel])
   const embedded = embeddedModelAsset(prop.modelAssetId ? view.assets[prop.modelAssetId] : undefined, tracker)
   const loadTexture = () => prop.textureAssetId ? embeddedTexture(view.assets[prop.textureAssetId], tracker) : undefined
@@ -1100,14 +1128,18 @@ export function buildPropNode(
     const fallbackTier = volumeKind && volumeKind !== 'flat' ? 'B' : 'C'
     const sideTexture = fallbackTier === 'B' && prop.sideTextureAssetId ? embeddedTexture(view.assets[prop.sideTextureAssetId], tracker) : undefined
     addFallbackMeshes(group, fallback, [width, height, depth], effectivePack, tracker, quality, weatheringLevel, topTexture, sideTexture)
+    detailModel?.(group, !!topTexture || !!sideTexture)
     group.userData.entity.tier = fallbackTier
   }
   let emitsLight = false
   if (model) {
+    detailModel?.(model, explicit?.source === 'pack-model')
     group.add(model)
   } else if (embedded?.scene) {
     const scene = embedded.scene
-    group.add(fitGlbTemplate(scene, tracker, prop.sizeMm, () => scene.clone(true), cacheKey, usesAuthoredTokenTransform(prop.token)))
+    const mounted = fitGlbTemplate(scene, tracker, prop.sizeMm, () => scene.clone(true), cacheKey, usesAuthoredTokenTransform(prop.token))
+    detailModel?.(mounted, true)
+    group.add(mounted)
   } else if (embedded) {
     const removePlaceholder = addGlbPlaceholder(group, prop.sizeMm, tracker)
     void mountEmbeddedGlb(group, embedded, prop, tracker, cacheKey).then(model => {
@@ -1115,6 +1147,7 @@ export function buildPropNode(
       if (retired.has(group)) return removePlaceholder()
       if (model) {
         removePlaceholder()
+        detailModel?.(model, true)
         group.add(model)
       } else {
         addFallback(loadTexture())
@@ -1125,6 +1158,7 @@ export function buildPropNode(
       // Retain the placeholder if the pack's fallback also fails to build.
     })
   } else if (built) {
+    detailModel?.(built.object, !!texture)
     built.object.traverse(node => {
       if (node instanceof THREE.PointLight && node.intensity > 0) emitsLight = true
       if (node instanceof THREE.Mesh) {
@@ -1150,7 +1184,7 @@ export function buildPropNode(
   }
   if (builtin && !model) {
     mountBuiltinHeroModel(group, prop, effectivePackId, tracker, effectivePack, weatheringLevel, weathering, addLight,
-      built?.ownsDrawResources ? onReplaced : undefined)
+      built?.ownsDrawResources ? onReplaced : undefined, detailModel)
   }
   return tracker.trackObject(group, !!built)
 }

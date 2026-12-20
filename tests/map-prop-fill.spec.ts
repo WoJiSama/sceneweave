@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
-import { addRoomWithSharedWalls, createBlankWorld, FILL_MODEL_SEEDS, type WorldDocumentV2 } from '../src/v2/core/index.js'
+import { addRoomWithSharedWalls, createBlankWorld, type WorldDocumentV2 } from '../src/v2/core/index.js'
+import { FILL_VARIANT_SEEDS } from '../src/v2/generators/prop-fill.js'
 import { exportProjectArchiveV2 } from '../src/v2/storage/project-archive.js'
 import { openBlueprint } from './home-actions'
 
@@ -54,7 +55,7 @@ test('a mixed patch supports preview, reroll, cancellation, one-step undo and re
   const placed = await blueprint(page)
   expect(placed.props).toHaveLength(96)
   expect(new Set(placed.props.map(p => p.category))).toEqual(new Set(['grass-tuft', 'flower-patch', 'boulder']))
-  expect(new Set(placed.props.map(p => p.modelSeed))).toEqual(new Set(FILL_MODEL_SEEDS))
+  expect(new Set(placed.props.map(p => p.modelSeed))).toEqual(new Set(FILL_VARIANT_SEEDS))
   expect(new Set(placed.props.map(p => p.id)).size).toBe(96)
   await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '批量生成' }).click()
   await button(page, '批量填充').click()

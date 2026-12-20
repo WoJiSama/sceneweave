@@ -12,6 +12,7 @@ import type { PlanPoint, PlanRing, ThreeThemePack } from './architecture.js'
 import { nativeRailingSpans, resolveBridgeRailings, type BridgeDeck, type BridgeRailingCoverage, type BridgeRailPose } from './bridge-railings.js'
 import type { SurfaceTextureMode } from './engine.js'
 import { createFluidRendering } from './fluid.js'
+import { configureFluidReflection } from './fluid-material.js'
 import type { FluidMeshCache } from './fluid-mesh-cache.js'
 import type { FluidDebugView } from './fluid-material.js'
 import { createNaturalGround, type NaturalGround } from './natural-ground.js'
@@ -34,6 +35,7 @@ export interface TerrainScene {
   bridgeRailPoses: ReadonlyMap<string, BridgeRailPose>
   readonly fluidSurfaces: readonly THREE.Mesh[]
   readonly hasFluidRefraction: boolean
+  readonly allowFluidReflection: boolean
   readonly grass?: NaturalGrassRendering
   readonly naturalPixels?: NaturalGround['pixels']
   readonly naturalResponse?: THREE.Vector3
@@ -1640,6 +1642,10 @@ export function* buildTerrainSteps(
   }
   yield
   yield* fluid.mount(group, (x, z) => groundHeight(x, z) ?? datum, grid && { ...grid, recordStageEdge: (x, z) => recordStageEdge(grid, x, z) }, landHeight)
+  const fluidAreas = new Map(water.map(({ area }) => [area.id, area]))
+  for (const mesh of fluid.surfaces) {
+    configureFluidReflection(mesh, pickPack(fluidAreas.get(mesh.userData.fluidAreaId)?.packId).renderRecipe?.water)
+  }
   for (const surface of fluid.surfaces) {
     if (typeof surface.userData.fluidAreaId === 'string') {
       surface.userData.pickTarget = { kind: 'terrainArea' as const, id: surface.userData.fluidAreaId }
@@ -1694,6 +1700,7 @@ export function* buildTerrainSteps(
     grass = new NaturalGrassRendering(view, natural.settings, natural.field, bounds,
       [lower - 0.02, upper + natural.settings.grass.heightMm / 1000 * 2.2], grassContact, quality, tracker)
   }
+  let fluidDebug: FluidDebugView = 'surface'
   return {
     group, sampled: !!grid, plinth, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, bridgeRailPoses: bridgeRails.poses, animate: fluid.animate,
     *patchPropContacts(before, next) {
@@ -1708,6 +1715,9 @@ export function* buildTerrainSteps(
       return true
     },
     fluidSurfaces: fluid.surfaces, hasFluidRefraction: fluid.hasRefraction, setFluidRefraction: fluid.setRefraction,
-    setFluidSky: fluid.setSky, setFluidDebug: fluid.setDebug, setFluidDecorations: fluid.setDecorations, setFluidDetail: fluid.setDetail,
+    get allowFluidReflection() { return fluidDebug === 'surface' && !view.privacyMasks.length },
+    setFluidSky: fluid.setSky,
+    setFluidDebug(debug) { fluidDebug = debug; fluid.setDebug(debug) },
+    setFluidDecorations: fluid.setDecorations, setFluidDetail: fluid.setDetail,
   }
 }

@@ -1,10 +1,19 @@
 import * as THREE from 'three'
 import type { WorldViewV2 } from '@sceneweave/core'
 import { lightReach } from '@sceneweave/terrain'
+import { localLightSlots, type LocalLights } from './local-lights.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
-const width = 256, rows = 24
-const ordinary = new WeakMap<THREE.Material, [THREE.Material['onBeforeCompile'], THREE.Material['customProgramCacheKey']]>()
+const width = 256, rows = localLightSlots
+type ShaderHooks = readonly [THREE.Material['onBeforeCompile'], THREE.Material['customProgramCacheKey']]
+const ordinary = new WeakMap<THREE.Material, ShaderHooks>()
+const lampHooks = new WeakMap<THREE.Material, { upstream: ShaderHooks; installed: ShaderHooks }>()
+
+export function wrapsWithLampShader(material: THREE.Material, compare: ShaderHooks): boolean {
+  const hooks = lampHooks.get(material)
+  return hooks !== undefined && hooks.installed[0] === material.onBeforeCompile && hooks.installed[1] === material.customProgramCacheKey
+    && hooks.upstream[0] === compare[0] && hooks.upstream[1] === compare[1]
+}
 export function plainLampShader(material: THREE.Material) {
   const hooks = ordinary.get(material) ?? [THREE.Material.prototype.onBeforeCompile, THREE.Material.prototype.customProgramCacheKey]
   return hooks[0] === material.onBeforeCompile && hooks[1] === material.customProgramCacheKey
@@ -34,6 +43,41 @@ const pooledShader = shader.replace(pointLoop, loop =>
     .replace('UNROLLED_LOOP_INDEX < NUM_POINT_LIGHT_SHADOWS', '0 < NUM_POINT_LIGHT_SHADOWS')
     .replaceAll('UNROLLED_LOOP_INDEX', 'i'))
 
+const localUniforms = /* glsl */ `
+uniform int swLocalLightCount;
+uniform vec4 swLocalPositionRange[${rows}];
+uniform vec4 swLocalColorDecay[${rows}];
+`
+
+const localShader = THREE.ShaderChunk.lights_fragment_begin + /* glsl */ `
+#if defined(RE_Direct)
+  #if defined(STANDARD) && !(NUM_SUN_LIGHTS > 0 || NUM_DIR_LIGHTS > 0 || NUM_POINT_LIGHTS > 0 || NUM_SPOT_LIGHTS > 0)
+    float swSingleScatter = material.dfg.x + material.dfg.y;
+    material.multiScatteringCompensation = 1.0 + material.specularColorBlended * (1.0 / swSingleScatter - 1.0);
+  #endif
+  // Keep positions in world space so the active perspective or reflection camera can shade them.
+  vec3 swWorldPosition = (geometryPosition - viewMatrix[3].xyz) * mat3(viewMatrix);
+  for (int swSlot = 0; swSlot < ${rows}; swSlot++) {
+    if (swSlot >= swLocalLightCount) break;
+    vec4 swPositionRange = swLocalPositionRange[swSlot];
+    vec3 swToLight = swPositionRange.xyz - swWorldPosition;
+    float swDistance = length(swToLight);
+    if (swDistance < 0.00001 || (swPositionRange.w > 0.0 && swDistance >= swPositionRange.w)) continue;
+    vec2 swLampDelta = -swToLight.xz;
+    float swLampAngle = atan(swLampDelta.y, swLampDelta.x + 0.00001) * 0.15915494;
+    float swLampLimit = texture2D(lampDepth, vec2(swLampAngle + 0.5 / ${width}.0,
+      (float(swSlot) + 0.5) / ${rows}.0)).r;
+    float swVisibility = 1.0 - smoothstep(swLampLimit - 0.04, swLampLimit + 0.04, length(swLampDelta));
+    if (swVisibility <= 0.0) continue;
+    vec4 swColorDecay = swLocalColorDecay[swSlot];
+    directLight.direction = mat3(viewMatrix) * (swToLight / swDistance);
+    directLight.color = swColorDecay.rgb * swVisibility * getDistanceAttenuation(swDistance, swPositionRange.w, swColorDecay.w);
+    directLight.visible = true;
+    RE_Direct(directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight);
+  }
+#endif
+`
+
 export class LampShadows {
   private reach: ReturnType<typeof lightReach>
   private readonly keys: string[] = []
@@ -43,7 +87,8 @@ export class LampShadows {
 
   readonly count = { value: 0 }
 
-  constructor(view: WorldViewV2, tracker: ResourceTracker, private readonly poolSize = 0) {
+  constructor(view: WorldViewV2, tracker: ResourceTracker, private readonly poolSize = 0,
+    private readonly localLights?: LocalLights) {
     this.reach = lightReach(view)
     this.atlas.wrapS = THREE.RepeatWrapping
     this.atlas.needsUpdate = true
@@ -64,26 +109,41 @@ export class LampShadows {
 
   attachMaterial(m: THREE.Material) {
     if (!(m instanceof THREE.MeshStandardMaterial) || this.installed.has(m)) return
-    const original = m.onBeforeCompile, key = m.customProgramCacheKey()
+    const original = m.onBeforeCompile, originalKey = m.customProgramCacheKey
     const plain = plainLampShader(m)
-    m.customProgramCacheKey = () => key + (this.poolSize ? '-lamp-pool' : '-lamps')
+    const key = originalKey === THREE.Material.prototype.customProgramCacheKey ? originalKey.call(m) : undefined
+    const branch = this.localLights ? '-local-lamps' : this.poolSize ? '-lamp-pool' : '-lamps'
+    m.customProgramCacheKey = () => (key ?? originalKey.call(m)) + branch
     m.onBeforeCompile = (program, renderer) => {
       original.call(m, program, renderer)
       program.uniforms.lampDepth = { value: this.atlas }
+      if (this.localLights) {
+        Object.assign(program.uniforms, this.localLights.uniforms)
+        program.fragmentShader = localUniforms + 'uniform highp sampler2D lampDepth;\n' + program.fragmentShader
+          .replace('#include <lights_fragment_begin>', localShader)
+        return
+      }
       const pooled = this.poolSize > 0 && !program.numPointLightShadows && program.numPointLights === this.poolSize
       if (pooled) program.uniforms.liveLamps = this.count
       const count = pooled ? 'uniform int liveLamps;\n' : ''
       program.fragmentShader = count + 'uniform highp sampler2D lampDepth;\n' + program.fragmentShader
         .replace('#include <lights_fragment_begin>', pooled ? pooledShader : shader)
     }
-    if (plain) ordinary.set(m, [m.onBeforeCompile, m.customProgramCacheKey])
+    const hooks: ShaderHooks = [m.onBeforeCompile, m.customProgramCacheKey]
+    lampHooks.set(m, { upstream: [original, originalKey], installed: hooks })
+    if (plain) ordinary.set(m, hooks)
     this.installed.add(m)
     m.needsUpdate = true
   }
 
   update(i: number, light: THREE.PointLight) {
-    const x = Math.round(light.position.x * 1000), y = Math.round(light.position.z * 1000)
-    const radius = (light.distance || 200) * 1000
+    this.updatePosition(i, light.position, light.distance)
+  }
+
+  updatePosition(i: number, position: THREE.Vector3, distance: number) {
+    if (i < 0 || i >= rows) return
+    const x = Math.round(position.x * 1000), y = Math.round(position.z * 1000)
+    const radius = (distance || 200) * 1000
     const key = [x, y, radius].join('/')
     if (this.keys[i] === key) return
     this.keys[i] = key

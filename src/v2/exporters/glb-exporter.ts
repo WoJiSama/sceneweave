@@ -4,7 +4,8 @@ const helperNames = new Set(['sky-dome', 'selection-ring', 'water-selection', 'w
 
 function isRenderHelper(node: Object3D): boolean {
   return ('isLight' in node && node.isLight === true) || ('isSky' in node && node.isSky === true)
-    || node.type === 'Sky' || helperNames.has(node.name)
+    || node.type === 'Sky' || helperNames.has(node.name) || node.userData.lightProxy === true
+    || node.userData.exportExclude === true || node.userData.viewportOnly === true
 }
 
 export async function exportThreeGroupToGlb(root: Object3D): Promise<Uint8Array> {
@@ -27,7 +28,8 @@ export async function exportThreeGroupToGlb(root: Object3D): Promise<Uint8Array>
     const cached = textures.get(map)
     if (cached) return cached
     const { data, width, height } = map.image
-    if (map.format !== RGBAFormat || map.type !== UnsignedByteType || !(data instanceof Uint8Array)) {
+    if (map.format !== RGBAFormat || map.type !== UnsignedByteType ||
+      !(data instanceof Uint8Array || data instanceof Uint8ClampedArray) || data.length !== width * height * 4) {
       throw new Error('无法导出非 RGBA8 的程序化材质贴图。')
     }
     const canvas = document.createElement('canvas')

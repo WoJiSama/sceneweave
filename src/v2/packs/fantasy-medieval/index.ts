@@ -52,6 +52,21 @@ export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Obj
     id: 'fantasy-medieval',
     name: 'Fantasy Medieval',
     description: 'Handcrafted taverns, wooded trails, and weathered ruins with warm miniature materials and lighting.',
+    renderRecipe: {
+      roof: { widthMm: 295, courseMm: 275, archMm: 44, tintSpread: .085, profile: 'clay' },
+      surface: {
+        wall: { relief: .48, staining: .44, moss: .36, importedWeight: .18 },
+        stone: { relief: .72, staining: .56, moss: .50, importedWeight: .23 },
+        wood: { relief: .43, staining: .27, moss: .16, importedWeight: .16 },
+        roof: { relief: .38, staining: .26, moss: .20, importedWeight: .16 },
+        terrain: { relief: .65, staining: .48, moss: .40, importedWeight: .25 },
+      },
+      light: { warmTint: '#ffb46d', halo: .43 },
+      water: { reflection: .62, ripple: .46 },
+      air: { plumeTint: '#ded6c6', moteTint: '#ffee8a', moteDensity: .65, plume: 'smoke', motes: 'firefly' },
+      canopy: { leafTint: '#9db455', density: .72 },
+      grade: { coolAmbient: '#b2c9e3', warmSun: '#ffe3b5', ambientOcclusion: .58 },
+    },
     getAtmosphere: getFantasyAtmosphere,
     fluidStyle: {
       shallow: '#418576', deep: '#16596a', foam: '#c9efef',

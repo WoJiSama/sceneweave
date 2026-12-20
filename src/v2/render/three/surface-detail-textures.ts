@@ -1,0 +1,183 @@
+import * as THREE from 'three'
+import { pointInPolygonMm, resolveFluidSettings, type PointMm, type WorldViewV2 } from '@sceneweave/core'
+import { getFluidSurfaceElevationMm } from '@sceneweave/terrain'
+import type { ResourceTracker } from './resource-tracker.js'
+
+const SIZE = 256
+const BANK_MM = 1500
+
+function hash(x: number, y: number, seed: number) {
+  let n = Math.imul(x + 37 * seed, 0x1f123bb5) ^ Math.imul(y + 83 * seed, 0x5f356495)
+  n = Math.imul(n ^ (n >>> 15), 0x45d9f3b)
+  return ((n ^ (n >>> 16)) >>> 0) / 0x100000000
+}
+
+function repeat(value: number, period: number) {
+  return (value % period + period) % period
+}
+
+function lattice(u: number, v: number, period: number, seed: number) {
+  const x = Math.floor(u), y = Math.floor(v)
+  const fade = (t: number) => t * t * (3 - 2 * t)
+  const fx = fade(u - x), fy = fade(v - y)
+  const sample = (i: number, j: number) => hash(repeat(x + i, period), repeat(y + j, period), seed)
+  return THREE.MathUtils.lerp(THREE.MathUtils.lerp(sample(0, 0), sample(1, 0), fx),
+    THREE.MathUtils.lerp(sample(0, 1), sample(1, 1), fx), fy)
+}
+
+/** Fine grain, cellular joints, low-frequency weather and cell variation share a tile. */
+export function sampleSurfaceNoise(u: number, v: number): [number, number, number, number] {
+  const x = u * 16, y = v * 16
+  const ix = Math.floor(x), iy = Math.floor(y)
+  let nearest = Infinity, second = Infinity, cell = 0
+  for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+    const cx = ix + i, cy = iy + j
+    const a = repeat(cx, 16), b = repeat(cy, 16)
+    const px = cx + 0.16 + hash(a, b, 5) * 0.68
+    const py = cy + 0.16 + hash(a, b, 7) * 0.68
+    const d = (x - px) ** 2 + (y - py) ** 2
+    if (d < nearest) { second = nearest; nearest = d; cell = hash(a, b, 9) }
+    else if (d < second) second = d
+  }
+  const joint = Math.min(1, (Math.sqrt(second) - Math.sqrt(nearest)) * 1.6)
+  const grain = lattice(u * 64, v * 64, 64, 2) * .68 + lattice(u * 128, v * 128, 128, 3) * .32
+  const weather = lattice(u * 6, v * 6, 6, 11) * .68 + lattice(u * 24, v * 24, 24, 13) * .32
+  return [grain, joint, weather, cell]
+}
+
+let noiseBytes: Uint8Array | undefined
+let sharedNoise: THREE.DataTexture | undefined
+let noiseUsers = 0
+const trackerNoise = new WeakMap<ResourceTracker, THREE.DataTexture>()
+
+export function surfaceNoiseTexture(tracker: ResourceTracker): THREE.DataTexture {
+  const owned = trackerNoise.get(tracker)
+  if (owned) return owned
+  if (!noiseBytes) {
+    noiseBytes = new Uint8Array(SIZE * SIZE * 4)
+    for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) {
+      const sample = sampleSurfaceNoise((x + .5) / SIZE, (y + .5) / SIZE)
+      const offset = (y * SIZE + x) * 4
+      for (let channel = 0; channel < 4; channel++) noiseBytes[offset + channel] = Math.round(255 * sample[channel])
+    }
+  }
+  const texture = sharedNoise ??= new THREE.DataTexture(noiseBytes, SIZE, SIZE)
+  texture.name = 'Sceneweave periodic surface grain'
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping
+  texture.magFilter = THREE.LinearFilter
+  texture.minFilter = THREE.LinearMipmapLinearFilter
+  texture.generateMipmaps = true
+  if (!noiseUsers) texture.needsUpdate = true
+  noiseUsers++
+  trackerNoise.set(tracker, texture)
+  // All mounted views borrow the same constant texture. A tracked, non-drawing
+  // material owns a lease so GPU resources release when the last tracker retires.
+  const lease = tracker.trackMaterial(new THREE.Material())
+  lease.addEventListener('dispose', () => {
+    if (!trackerNoise.delete(tracker)) return
+    if (--noiseUsers !== 0) return
+    texture.dispose()
+    sharedNoise = undefined
+  })
+  return texture
+}
+
+interface WaterPolygon {
+  ring: PointMm[]
+  elevation: number
+  minX: number
+  minY: number
+  maxX: number
+  maxY: number
+}
+
+export interface SurfaceWaterDetails {
+  readonly region: THREE.Vector4
+  readonly elevations: THREE.Vector2
+  readonly pixels: Uint8Array
+  readonly width: number
+  readonly height: number
+}
+
+const waterDetails = new WeakMap<WorldViewV2, SurfaceWaterDetails | null>()
+
+function shorelineDistance(point: PointMm, ring: PointMm[]) {
+  if (pointInPolygonMm(point, ring)) return 0
+  let closest = BANK_MM ** 2
+  for (const [i, a] of ring.entries()) {
+    const b = ring[(i + 1) % ring.length]
+    const dx = b.x - a.x, dy = b.y - a.y
+    const lengthSquared = dx * dx + dy * dy
+    const x = point.x - a.x, y = point.y - a.y
+    const t = lengthSquared ? THREE.MathUtils.clamp((x * dx + y * dy) / lengthSquared, 0, 1) : 0
+    closest = Math.min(closest, (x - t * dx) ** 2 + (y - t * dy) ** 2)
+  }
+  return Math.sqrt(closest)
+}
+
+/** Encode each visible water elevation and its horizontal bank proximity. */
+export function surfaceWaterDetails(view: WorldViewV2): SurfaceWaterDetails | undefined {
+  if (view.audience === 'player' && view.privacyMasks.length) return
+  const cached = waterDetails.get(view)
+  if (cached !== undefined) return cached ?? undefined
+  const polygons: WaterPolygon[] = view.terrainAreas.flatMap(area => {
+    if (area.kind !== 'water' || resolveFluidSettings(area).liquid !== 'water') return []
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (const point of area.polygonMm) {
+      minX = Math.min(minX, point.x)
+      minY = Math.min(minY, point.y)
+      maxX = Math.max(maxX, point.x)
+      maxY = Math.max(maxY, point.y)
+    }
+    return [{ ring: area.polygonMm, elevation: getFluidSurfaceElevationMm(view, area),
+      minX: minX - BANK_MM, minY: minY - BANK_MM, maxX: maxX + BANK_MM, maxY: maxY + BANK_MM }]
+  })
+  if (!polygons.length) {
+    waterDetails.set(view, null)
+    return
+  }
+  const minX = Math.min(...polygons.map(item => item.minX)), minY = Math.min(...polygons.map(item => item.minY))
+  const spanX = Math.max(...polygons.map(item => item.maxX)) - minX
+  const spanY = Math.max(...polygons.map(item => item.maxY)) - minY
+  const low = Math.min(...polygons.map(item => item.elevation))
+  const range = Math.max(1, Math.max(...polygons.map(item => item.elevation)) - low)
+  const step = Math.max(100, spanX / 128, spanY / 128)
+  const width = Math.max(2, Math.ceil(spanX / step)), height = Math.max(2, Math.ceil(spanY / step))
+  const pixels = new Uint8Array(width * height * 4)
+  for (const { minX: x0, minY: y0, maxX: x1, maxY: y1, elevation, ring } of polygons) {
+    const i0 = Math.max(0, Math.floor((x0 - minX) / spanX * width))
+    const j0 = Math.max(0, Math.floor((y0 - minY) / spanY * height))
+    const i1 = Math.min(width, Math.ceil((x1 - minX) / spanX * width))
+    const j1 = Math.min(height, Math.ceil((y1 - minY) / spanY * height))
+    for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) {
+      const point = { x: minX + (i + .5) * spanX / width, y: minY + (j + .5) * spanY / height }
+      const closeness = Math.round(255 * (1 - shorelineDistance(point, ring) / BANK_MM))
+      if (!closeness) continue
+      const offset = (j * width + i) * 4
+      const heightByte = Math.round((elevation - low) / range * 255)
+      if (closeness < pixels[offset + 1] || (closeness === pixels[offset + 1] && heightByte <= pixels[offset])) continue
+      pixels[offset] = heightByte
+      pixels[offset + 1] = closeness
+      pixels[offset + 3] = 255
+    }
+  }
+  const result = { pixels, width, height, region: new THREE.Vector4(minX / 1000, minY / 1000, 1000 / spanX, 1000 / spanY),
+    elevations: new THREE.Vector2(low / 1000, range / 1000) }
+  waterDetails.set(view, result)
+  return result
+}
+
+const atlases = new WeakMap<ResourceTracker, WeakMap<SurfaceWaterDetails, THREE.DataTexture>>()
+
+export function surfaceWaterTexture(tracker: ResourceTracker, water: SurfaceWaterDetails) {
+  let entries = atlases.get(tracker)
+  if (!entries) { entries = new WeakMap(); atlases.set(tracker, entries) }
+  const existing = entries.get(water)
+  if (existing) return existing
+  const texture = tracker.trackTexture(new THREE.DataTexture(water.pixels, water.width, water.height))
+  texture.name = 'Sceneweave visible shore elevations'
+  texture.magFilter = texture.minFilter = THREE.NearestFilter
+  texture.needsUpdate = true
+  entries.set(water, texture)
+  return texture
+}

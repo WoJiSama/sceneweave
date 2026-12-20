@@ -1,7 +1,7 @@
 import * as THREE from 'three'
-import { grassPhase, treeBend } from '@sceneweave/terrain'
 import type { PropNode3D } from './prop-adapter.js'
 import type { StaticPropBatches } from './static-prop-batches.js'
+import { isWindCrown, sampleSceneGust } from './wind-field.js'
 
 /** Apply a small wind-driven tilt about each trunk base during the draw only.
  * Picking, placement, persisted transforms and GLB export keep the authored pose. */
@@ -17,6 +17,7 @@ export class TreeWind {
   private readonly inverse = new THREE.Matrix3()
   private readonly rotation = new THREE.Quaternion()
   private readonly axis = new THREE.Vector3()
+  get active() { return this.poses.size > 0 }
 
   add(node: PropNode3D, heightMm: number) { this.trees.push({ node, heightMm }) }
 
@@ -33,7 +34,7 @@ export class TreeWind {
       part.updateWorldMatrix(true, false)
       part.matrixWorldAutoUpdate = false
       this.grounded.push(part)
-    } else if (part.userData.windCrown === true && part.matrixAutoUpdate && part.parent) {
+    } else if (isWindCrown(part) && part.matrixAutoUpdate && part.parent) {
       const original = this.rest.get(part)
       if (original) original.copy(part.position)
       else this.rest.set(part, part.position.clone())
@@ -53,8 +54,7 @@ export class TreeWind {
         this.inverse.setFromMatrix4(parent.matrixWorld).invert()
       }
       const point = this.offset.copy(part.position).applyMatrix4(parent.matrixWorld)
-      const phase = grassPhase(Math.round(point.x * 1000), Math.round(point.z * 1000), wind)
-      const branch = treeBend(phase, seconds, height * 0.4, this.gust)
+      const branch = sampleSceneGust(point.x, point.z, wind, seconds, height * 0.4, this.gust)
       const distance = (branch - trunk) * height / 1000 * amount * 0.22
       this.offset.set(wind.x * distance, 0, wind.y * distance).applyMatrix3(this.inverse)
       part.position.add(this.offset)
@@ -78,9 +78,8 @@ export class TreeWind {
           continue
         }
         const influence = exposure * (1 - THREE.MathUtils.smoothstep(d2, 14 * 14, 32 * 32))
-        const phase = grassPhase(Math.round(node.position.x * 1000), Math.round(node.position.z * 1000), wind)
         const height = heightMm * node.scale.y
-        const bend = treeBend(phase, seconds, height, this.gust)
+        const bend = sampleSceneGust(node.position.x, node.position.z, wind, seconds, height, this.gust)
         const pose = this.poses.get(node)
         if (pose) pose.copy(node.quaternion)
         else this.poses.set(node, node.quaternion.clone())

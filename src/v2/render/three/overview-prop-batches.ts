@@ -7,6 +7,7 @@ import { canInstance } from './instance-transform.js'
 import type { PackResolver } from './pack-context.js'
 import type { PropNode3D } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
+import { isInstancedSurfaceDetailMaterial } from './surface-detail.js'
 
 type OverviewModels = ThreeThemePack['overviewModels']
 type Source = {
@@ -47,7 +48,7 @@ function emitsLight(material: THREE.Material): boolean {
 }
 
 function usesCustomMaterial(material: THREE.Material): boolean {
-  return material instanceof THREE.ShaderMaterial || !plainLampShader(material)
+  return material instanceof THREE.ShaderMaterial || !(plainLampShader(material) || isInstancedSurfaceDetailMaterial(material))
     || material.onBeforeRender !== THREE.Material.prototype.onBeforeRender
 }
 

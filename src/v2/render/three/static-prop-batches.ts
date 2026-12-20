@@ -3,6 +3,7 @@ import { plainLampShader } from './lamp-shadows.js'
 import { finishBuild } from './build-steps.js'
 import { builtinMaterialColor, type BuiltinMaterialColor } from './builtin-material-color.js'
 import { canInstance } from './instance-transform.js'
+import { isInstancedSurfaceDetailMaterial, surfaceDetailInstanceColor } from './surface-detail.js'
 import { buildEmissiveBatch, collectEmissivePart } from './emissive-batches.js'
 import { buildMergedPropMesh, changedMergeMember, matchesMergedPropMaterial, mergeMember, mergePropMeshKey, moveMergedProp } from './merged-prop-mesh.js'
 import type { MergedPropMesh, MergeMember } from './merged-prop-mesh.js'
@@ -48,7 +49,7 @@ function isBatchMaterial(material: THREE.Material): boolean {
   return !material.transparent && material.visible && material.depthTest && material.depthWrite && material.colorWrite
     && material.depthFunc === THREE.LessEqualDepth && material.blending === THREE.NormalBlending
     && !material.stencilWrite && !material.clippingPlanes
-    && plainLampShader(material)
+    && (plainLampShader(material) || isInstancedSurfaceDetailMaterial(material))
     && material.onBeforeRender === THREE.Material.prototype.onBeforeRender
 }
 
@@ -80,7 +81,7 @@ function sameMaterials(a: PropMaterial, b: PropMaterial): boolean {
 
 function batchMaterialColor(material: PropMaterial, checked: Map<THREE.Material, BuiltinMaterialColor | null>): BuiltinMaterialColor | undefined {
   if (Array.isArray(material)) return
-  const color = builtinMaterialColor(material, checked)
+  const color = surfaceDetailInstanceColor(material) ?? builtinMaterialColor(material, checked)
   if (color && isBatchMaterial(material) && isBatchMaterial(color.base)) return color
 }
 

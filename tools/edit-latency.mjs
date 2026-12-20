@@ -151,6 +151,11 @@ async function run(page, scenario, round, report) {
   page.on('pageerror', e => errors.push(e.message))
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text().slice(0, 300)) })
   const button = name => page.getByRole('button', { name, exact: true })
+  const rail = name => page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name, exact: true })
+  const sculptTool = async () => {
+    await rail('室外环境').click()
+    await button('工具：雕塑').click()
+  }
   const ready = () => page.waitForFunction(() => window.__sceneweave3dMetrics?.().drawCalls > 0)
   const metrics = () => page.evaluate(() => window.__sceneweave3dMetrics?.())
   const plan = page.getByLabel('编辑战术地图', { exact: true })
@@ -201,8 +206,7 @@ async function run(page, scenario, round, report) {
   }
   await button('2D 平面').click()
   await plan.waitFor()
-  await button('室外环境').click()
-  await button('工具：雕塑').click()
+  await sculptTool()
   await page.waitForLoadState('networkidle')
   await page.evaluate(observe)
   const measure = async (name, action, check) => {
@@ -349,7 +353,7 @@ async function run(page, scenario, round, report) {
   }
   if (scenario === 'bank') {
     await measure('split', () => button('联动分屏').click())
-    await button('工具：选择').click()
+    await rail('选择').click()
     const blueprint = async () => {
       await button('更多工具').click()
       await page.getByRole('menuitem', { name: '蓝图 JSON' }).click()
@@ -419,7 +423,7 @@ async function run(page, scenario, round, report) {
   }
   if (scenario === 'forest') {
     const [x, y] = await xy(canvas, 0.5, 0.52)
-    const orbit = () => drag([x, y], 115, -8)
+    const orbit = () => drag([x, y], 115, -8, 'right')
     assert(initial.drawCalls > 0 && initial.drawCalls < 100 && initial.propCount === 10000)
     // At fit zoom the plan must redraw every tree and its shadow.
     await measure('to-plan', async () => { await button('2D 平面').click(); await plan.waitFor() })
@@ -429,12 +433,11 @@ async function run(page, scenario, round, report) {
     await measure('plan-undo', undo, reset)
     await measure('plan-stroke', () => drag(center, 94, 45), valid)
     await measure('plan-undo-stroke', undo, reset)
-    await button('工具：物件').click()
+    await rail('物品库').click()
     await button('木架长桌').click()
     await measure('plan-place', () => page.mouse.click(...center), valid)
     await measure('plan-undo-place', undo, reset)
-    await button('工具：地形').click()
-    await button('塑造地形').click()
+    await sculptTool()
     await measure('plan-pan-overview', async () => {
       await page.keyboard.down('Space')
       await drag(center, 31, 12)
@@ -507,10 +510,16 @@ async function run(page, scenario, round, report) {
       for (let i = 0; i < 6; i++) await undo()
     }, async () => assert(await button('撤销').isDisabled(), 'Sculpt history did not return to start'))
   }
+  // A roof can cover a usable floor after restoring the 3D viewport. Open it
+  // before choosing the tool so both measured clicks still use its ground picker.
+  if (campus && await button('剖切').getAttribute('aria-pressed') !== 'true') {
+    await button('剖切').click()
+    await ready()
+  }
   for (const mode of ['room', 'terrain', 'water']) {
     await solid.selectOption(mode)
     // Both corners need a dry placement surface.
-    const [left, top] = scenario === 'waters' ? [0.5, 0.59] : river ? [0.37, 0.812] : [0.45, 0.492]
+    const [left, top] = campus ? [0.46, 0.57] : river ? [0.37, 0.812] : [0.45, 0.492]
     const [x, y] = await xy(canvas, left, top)
     const next = await xy(canvas, left + 0.055, top + 0.048)
     const before = await metrics()
@@ -526,6 +535,7 @@ async function run(page, scenario, round, report) {
   }
   await solid.selectOption('prop')
   await button('木架长桌').click()
+  await page.getByRole('checkbox', { name: '连续放置' }).check()
   await page.getByLabel('3D 放置面').selectOption('ground')
   const [x, y] = await target()
   await page.mouse.move(x, y)
@@ -548,14 +558,20 @@ async function run(page, scenario, round, report) {
   }, props(1))
   await button('暖光提灯').click()
   await measure('place-lamp', () => page.mouse.click(x + 20, y + 12), props(2))
+  const inspector = page.getByRole('region', { name: '所选物件', exact: true })
+  if (await inspector.isVisible()) await button('收起属性').click()
   await measure('inspect-prop', async () => {
-    await page.getByText('编辑所选物件', { exact: true }).click()
-    await page.getByAltText('物件俯视预览').waitFor()
+    await button('属性').click()
+    await inspector.waitFor()
+    const thumbnail = inspector.locator('.sw-prop-inspector img')
+    await thumbnail.waitFor()
+    assert.equal(await inspector.getByRole('textbox', { name: '物件名称' }).inputValue(), '暖光提灯')
   }, (_m, data) => assert.equal(data.newContexts, 0))
-  const adjustment = label => page.locator('.sw-adjustment').filter({ has: button(label) }).locator('b').innerText()
-  const angle = await adjustment('+15°'), height = await adjustment('+0.1 米')
-  await measure('rotate', () => button('+15°').click(), async () => assert.notEqual(await adjustment('+15°'), angle))
-  await measure('elevate', () => button('+0.1 米').click(), async () => assert.notEqual(await adjustment('+0.1 米'), height))
+  const rotation = inspector.getByRole('spinbutton', { name: /^旋转角度/ })
+  const elevation = inspector.getByRole('spinbutton', { name: '离地高度', exact: true })
+  const angle = await rotation.inputValue(), height = await elevation.inputValue()
+  await measure('rotate', () => button('+15°').click(), async () => assert.notEqual(await rotation.inputValue(), angle))
+  await measure('elevate', () => button('+0.1 米').click(), async () => assert.notEqual(await elevation.inputValue(), height))
   await measure('drag-prop', async () => {
     await page.keyboard.down('Shift')
     await page.mouse.move(x + 20, y + 12)
@@ -566,15 +582,15 @@ async function run(page, scenario, round, report) {
   }, props(2))
   await measure('undo-drag-prop', undo, async m => {
     props(2)(m)
-    assert.notEqual(await adjustment('+0.1 米'), height, 'Drag did not create a history entry')
+    assert.notEqual(await elevation.inputValue(), height, 'Drag did not create a history entry')
   })
   await measure('duplicate', key('Control+d'), props(3))
   await measure('delete', key('Delete'), props(2))
   await measure('orbit', async () => {
     await page.mouse.move(x, y)
-    await page.mouse.down()
+    await page.mouse.down({ button: 'right' })
     await page.mouse.move(x + 90, y - 34, { steps: 18 })
-    await page.mouse.up()
+    await page.mouse.up({ button: 'right' })
   }, props(2))
   await measure('zoom', () => page.mouse.wheel(0, -90))
   await solid.selectOption('terrain-sculpt')
@@ -595,8 +611,7 @@ async function run(page, scenario, round, report) {
   for (const label of originalStage ? ['沙盘底座', '无限远景山丘'] : ['无限远景山丘', '沙盘底座']) {
     await measure(label, () => button(label).click(), async () => assert.equal(await button(label).getAttribute('aria-pressed'), 'true'))
   }
-  if (!await page.getByRole('navigation', { name: '编辑类别' }).isVisible()) await button('面板').click()
-  await page.getByRole('navigation', { name: '编辑类别' }).getByRole('button', { name: '场景', exact: true }).click()
+  await button('场景').click()
   for (const label of ['深夜', '正午', '晴朗', '细雨', '飘雪', '薄雾', '晴朗']) {
     if (await button(label).getAttribute('aria-pressed') !== 'true') await measure(label, () => button(label).click())
   }
@@ -613,11 +628,10 @@ async function run(page, scenario, round, report) {
   }
   await measure('mixed-to-plan', async () => { await button('2D 平面').click(); await plan.waitFor() })
   await measure('plan-rain', () => button('细雨').click())
-  await button('工具：地形').click()
-  await button('塑造地形').click()
+  await sculptTool()
   const xyPlan = await xy(plan, 0.44, 0.48)
   await measure('plan-sculpt', () => page.mouse.click(...xyPlan), valid)
-  await button('工具：物件').click()
+  await rail('物品库').click()
   await button('木架长桌').click()
   await measure('plan-place', () => page.mouse.click(...xyPlan), valid)
   await measure('warm-combined', three, async (m, data) => {
@@ -648,6 +662,10 @@ try {
     try {
       await page.goto(url)
       await run(page, scenario, round, report)
+    } catch (error) {
+      await mkdir(new URL('work/', root), { recursive: true })
+      await page.screenshot({ path: fileURLToPath(new URL(`work/edit-latency-${scenario}-${round}.png`, root)) })
+      throw error
     } finally { await page.close() }
   }
   const failed = report.results.filter(row => row.worst > budget)

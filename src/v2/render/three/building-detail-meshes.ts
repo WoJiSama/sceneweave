@@ -1,9 +1,11 @@
 import {
-  BoxGeometry, Color, CylinderGeometry, ExtrudeGeometry, IcosahedronGeometry, Mesh, MeshStandardMaterial,
-  Quaternion, Shape, Vector3, type BufferGeometry, type Group,
+  BoxGeometry, Color, CylinderGeometry, ExtrudeGeometry, IcosahedronGeometry, InstancedMesh, Matrix4, Mesh,
+  MeshStandardMaterial, OctahedronGeometry, Quaternion, Shape, Vector3, type BufferGeometry, type Group,
 } from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
 import type { ResourceTracker } from './resource-tracker.js'
+import type { RegisterBuildingDetail } from './building-lod.js'
 
 type Point = [number, number, number]
 type ProfilePoint = [number, number]
@@ -81,26 +83,48 @@ interface Batch {
   material: MeshStandardMaterial
   detail: boolean
   geometries: BufferGeometry[]
+  simpler?: BufferGeometry[]
 }
+
+interface LeafBatch {
+  name: string
+  material: MeshStandardMaterial
+  sites: { at: Point; size: number; tilt: number; vertical: boolean }[]
+}
+
+const leafShapes = new WeakMap<ResourceTracker, { near: BufferGeometry; medium: BufferGeometry }>()
 
 /** One mesh per part and material. Small repeat geometry stays available to wall-detail LOD. */
 export class BuildingPieces {
   private readonly batches = new Map<string, Batch>()
+  private readonly leaves = new Map<string, LeafBatch>()
 
-  constructor(private readonly tracker: ResourceTracker) {}
+  constructor(private readonly tracker: ResourceTracker, private readonly register?: RegisterBuildingDetail) {}
 
-  add(name: string, material: MeshStandardMaterial, geometry: BufferGeometry, detail = false) {
+  add(name: string, material: MeshStandardMaterial, geometry: BufferGeometry, detail = false, medium?: BufferGeometry) {
     const key = name + '/' + material.id + '/' + detail
     let batch = this.batches.get(key)
     if (!batch) this.batches.set(key, batch = { name, material, detail, geometries: [] })
     if (!geometry.index) geometry.setIndex(Array.from({ length: geometry.getAttribute('position').count }, (_, i) => i))
     geometry.clearGroups()
     batch.geometries.push(geometry)
+    if (medium) {
+      if (!medium.index) medium.setIndex(Array.from({ length: medium.getAttribute('position').count }, (_, i) => i))
+      medium.clearGroups()
+      const simpler = batch.simpler ?? (batch.simpler = [])
+      simpler.push(medium)
+    }
   }
 
   box(name: string, material: MeshStandardMaterial, size: Point, position: Point, detail = false, tilt = 0) {
     if (size.some(d => d <= 0)) return
-    this.add(name, material, new BoxGeometry(...size).rotateX(tilt).translate(...position), detail)
+    const box = new BoxGeometry(...size).rotateX(tilt).translate(...position)
+    const masonry = name === 'facade-stone-arch-jamb' || name === 'roof-chimney-course'
+    if (masonry && this.register) {
+      const radius = Math.min(.018, ...size.map(size => size * .26))
+      const stone = new RoundedBoxGeometry(...size, 1, radius).rotateX(tilt).translate(...position)
+      this.add(name, material, stone, detail, box)
+    } else this.add(name, material, box, detail)
   }
 
   beam(name: string, material: MeshStandardMaterial, from: Point, to: Point, breadth: number, depth = breadth, detail = false) {
@@ -120,15 +144,62 @@ export class BuildingPieces {
     for (const point of ring.slice(1)) shape.lineTo(...point)
     shape.closePath()
     const geometry = new ExtrudeGeometry(shape, { bevelEnabled: false, depth, steps: 1 }).translate(0, 0, z)
-    this.add(name, material, geometry)
+    if (this.register && name === 'facade-stone-arch-voussoir') {
+      const masonry = new ExtrudeGeometry(shape, {
+        bevelEnabled: true, bevelSegments: 1, bevelThickness: .009, bevelSize: .009, depth: depth - .018, steps: 1,
+      }).translate(0, 0, z + .009)
+      this.add(name, material, masonry, false, geometry)
+    } else this.add(name, material, geometry)
+  }
+
+  leaf(name: string, material: MeshStandardMaterial, size: number, tilt: number, at: Point, vertical: boolean) {
+    if (!this.register) {
+      const geometry = new IcosahedronGeometry(1, 0).scale(size * .62, size, size * .20).rotateZ(tilt)
+      if (!vertical) geometry.rotateX(1.08)
+      this.add(name, material, geometry.translate(...at), true)
+      return
+    }
+    const key = `${name}/${material.id}`
+    const batch = this.leaves.get(key) ?? { name, material, sites: [] }
+    batch.sites.push({ at, size, tilt, vertical })
+    this.leaves.set(key, batch)
+  }
+
+  private mountLeaves(group: Group, mirrorX: boolean) {
+    if (!this.register || !this.leaves.size) return
+    let shapes = leafShapes.get(this.tracker)
+    if (!shapes) {
+      const shared = (geometry: BufferGeometry) => {
+        geometry.setIndex(Array.from({ length: geometry.getAttribute('position').count }, (_, i) => i))
+        return this.tracker.trackGeometry(geometry)
+      }
+      shapes = { near: shared(new IcosahedronGeometry(1, 0)), medium: shared(new OctahedronGeometry(1, 0)) }
+      leafShapes.set(this.tracker, shapes)
+    }
+    const xSign = mirrorX ? -1 : 1
+    const matrix = new Matrix4(), angle = new Matrix4(), scale = new Vector3()
+    for (const { name, material, sites } of this.leaves.values()) {
+      const mesh = new InstancedMesh(shapes.near, material, sites.length)
+      mesh.name = name
+      mesh.receiveShadow = true
+      for (const [i, { at, size, tilt, vertical }] of sites.entries()) {
+        matrix.makeRotationX(vertical ? 0 : 1.08).multiply(angle.makeRotationZ(tilt * xSign))
+          .scale(scale.set(size * .62, size, size * .2)).setPosition(at[0] * xSign, at[1], at[2])
+        mesh.setMatrixAt(i, matrix)
+      }
+      mesh.computeBoundingSphere()
+      group.add(mesh)
+      this.tracker.trackInstance(mesh)
+      this.register(mesh, shapes.medium, true)
+    }
+    this.leaves.clear()
   }
 
   mount(group: Group, mirrorX = false): boolean {
-    for (const { geometries, name, material, detail } of this.batches.values()) {
-      const geometry = geometries.length === 1 ? geometries[0] : mergeGeometries(geometries)
-      if (geometries.length > 1) geometries.forEach(source => source.dispose())
-      if (!geometry) continue
-      if (mirrorX) {
+    const mountGeometry = (parts: BufferGeometry[]) => {
+      const geometry = parts.length === 1 ? parts[0] : mergeGeometries(parts)
+      if (parts.length > 1) parts.forEach(source => source.dispose())
+      if (geometry && mirrorX) {
         geometry.scale(-1, 1, 1)
         const index = geometry.index!
         for (let i = 0; i < index.count; i += 3) {
@@ -137,14 +208,22 @@ export class BuildingPieces {
           index.setX(i + 2, b)
         }
       }
-      const mesh = new Mesh(this.tracker.trackGeometry(geometry), material)
+      return geometry ? this.tracker.trackGeometry(geometry) : undefined
+    }
+    for (const { geometries, name, material, detail, simpler } of this.batches.values()) {
+      const geometry = mountGeometry(geometries)
+      const medium = simpler && mountGeometry(simpler)
+      if (!geometry) continue
+      const mesh = new Mesh(geometry, material)
       mesh.name = name
       mesh.castShadow = !detail
       mesh.receiveShadow = true
       mesh.userData.wallDetailLod = detail
       group.add(mesh)
+      this.register?.(mesh, medium, detail && !name.startsWith('facade-ivy-stem'))
     }
     this.batches.clear()
+    this.mountLeaves(group, mirrorX)
     return group.children.length > 0
   }
 }
@@ -169,6 +248,7 @@ export function addWindow(pieces: BuildingPieces, f: DetailFinishes, x: number, 
   pieces.box('facade-window-mullion', f.trim, [width, rail * .68, .058], [x, y + height * .58, frameZ])
   pieces.box('facade-window-sill', f.stone, [width + .16, .065, .175], [x, y - .036, z + .079])
   if (display) pieces.box('facade-shop-shelf', f.timber, [width + .12, .046, .26], [x, y + .075, z + .123])
+  return [x, y + height / 2, glassZ + .012] as const
 }
 
 export function addShutters(pieces: BuildingPieces, f: DetailFinishes, x: number, y: number, z: number,
@@ -203,7 +283,7 @@ export function addShutters(pieces: BuildingPieces, f: DetailFinishes, x: number
 export function addBayWindow(p: BuildingPieces, f: DetailFinishes, x: number, y: number, z: number, w: number, h: number) {
   const depth = Math.min(.28, w * .39)
   const front = w * .72
-  addWindow(p, f, x, y, z + depth, front, h)
+  const emitter = addWindow(p, f, x, y, z + depth, front, h)
   const wing = (w - front) / 2
   const run = Math.hypot(wing, depth)
   for (const side of [-1, 1]) {
@@ -219,6 +299,7 @@ export function addBayWindow(p: BuildingPieces, f: DetailFinishes, x: number, y:
       [x + side * front * .41, y - .045, z + depth], .075)
   }
   p.box('facade-bay-window-hood', f.roof, [w + .13, .087, depth + .15], [x, y + h + .047, z + depth / 2], false, .13)
+  return emitter
 }
 
 function archRing(x: number, y: number, r: number, spring: number) {
@@ -256,6 +337,7 @@ export function addArchedWindow(p: BuildingPieces, f: DetailFinishes, x: number,
       [point(radius, from), point(outer, from), point(outer, to), point(radius, to)], z - .014, i === 4 ? .19 : .162)
   }
   p.box('facade-stone-arch-sill', f.stone, [radius * 2 + .34, .09, .21], [x, y - .053, z + .08])
+  return [x, y + height / 2 + .003, z + .057] as const
 }
 
 export function addTimberBay(p: BuildingPieces, f: DetailFinishes, from: number, to: number, y: number,
@@ -356,9 +438,7 @@ const flowerPalettes: Record<string, readonly string[]> = {
 
 function leaf(p: BuildingPieces, name: string, material: MeshStandardMaterial, x: number, y: number, z: number,
   size: number, tilt: number, vertical = true) {
-  const geometry = new IcosahedronGeometry(1, 0).scale(size * .62, size, size * .20).rotateZ(tilt)
-  if (!vertical) geometry.rotateX(1.08)
-  p.add(name, material, geometry.translate(x, y, z), true)
+  p.leaf(name, material, size, tilt, [x, y, z], vertical)
 }
 
 export function addFlowerbox(p: BuildingPieces, f: DetailFinishes, w: number, style?: string, color?: string) {
@@ -446,13 +526,13 @@ export function addLantern(p: BuildingPieces, f: DetailFinishes, metal: MeshStan
   const square = style === 'industrial' ? 8 : 4
   const rotation = square === 4 ? Math.PI / 4 : 0
   const radius = square === 4 ? .151 : .122
-  const loc = .24
+  const loc = .24, glassY = -.046
   p.box('facade-lantern-backplate', metal, [.106, .27, .04], [0, .07, .019])
   p.beam('facade-lantern-bracket', metal, [0, .175, .041], [0, .175, loc], .03)
   p.beam('facade-lantern-bracket', metal, [0, .037, .035], [0, .148, loc * .76], .027)
   p.box('facade-lantern-bracket', metal, [.035, .058, .038], [0, .151, loc])
   p.add('facade-lantern-glass', warm,
-    new CylinderGeometry(radius * .92, radius * .68, .198, square).rotateY(rotation).translate(0, -.046, loc))
+    new CylinderGeometry(radius * .92, radius * .68, .198, square).rotateY(rotation).translate(0, glassY, loc))
   p.add('facade-lantern-hood', metal,
     new CylinderGeometry(.032, radius * 1.18, .109, square).rotateY(rotation).translate(0, .107, loc))
   p.add('facade-lantern-base', metal,
@@ -462,6 +542,7 @@ export function addLantern(p: BuildingPieces, f: DetailFinishes, metal: MeshStan
     const sx = Math.sin(a) * radius, sz = Math.cos(a) * radius
     p.beam('facade-lantern-cage', metal, [sx * .67, -.144, loc + sz * .67], [sx, .059, loc + sz], .021, .021, true)
   }
+  return [0, glassY, loc] as const
 }
 
 export function addChimney(p: BuildingPieces, f: DetailFinishes, bottom: number, roof: number,
@@ -478,7 +559,7 @@ export function addChimney(p: BuildingPieces, f: DetailFinishes, bottom: number,
       p.box('roof-chimney-cap-stay', metal, [.027, .127, .027],
         [Math.cos(a) * .121, roof + 1.074, Math.sin(a) * .121], true)
     }
-    return
+    return roof + 1.23
   }
   const body = f.tint(f.stone, color ?? (style === 'brick' ? '#a05642' : undefined))
   const mortar = f.shade(body, .68)
@@ -518,6 +599,7 @@ export function addChimney(p: BuildingPieces, f: DetailFinishes, bottom: number,
     p.box('roof-chimney-coping', cap, [shaftWidth + .14, .06, .105], [0, top, (shaftDepth / 2 + .017) * side])
     p.box('roof-chimney-coping', cap, [.111, .06, shaftDepth - .072], [(shaftWidth / 2 + .017) * side, top, 0])
   }
+  return top + .035
 }
 
 export function addDormer(p: BuildingPieces, f: DetailFinishes, bottom: number, frontRoof: number, rearRoof: number, color?: string) {

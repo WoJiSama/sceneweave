@@ -37,13 +37,17 @@ uniform sampler2D fluidNoise;
 uniform sampler2D fluidSceneColor;
 uniform sampler2D fluidSceneDepth;
 uniform mat4 fluidToWorld, fluidProject;
+uniform sampler2D fluidMirrorMap;
+uniform mat4 fluidMirrorProject;
+uniform vec2 fluidMirrorStyle;
+uniform float fluidMirrorWeight;
 uniform float fluidBreezeTime;
 uniform vec3 fluidShallow, fluidDeep, fluidFoamColor, fluidSkyTop, fluidSkyHorizon;
 uniform vec3 fluidResponse;
 uniform vec3 fluidWind;
 uniform vec4 fluidRegion;
 uniform sampler2D fluidShelter;
-uniform float fluidRainPhase;
+uniform float fluidRainPhase, fluidRipplePhase;
 varying float vFluidOutdoor;
 uniform float fluidRefraction, fluidLiquid, fluidDebug, fluidShowDecoration, fluidBandScale;
 
@@ -51,13 +55,24 @@ vec3 fluidWaves(vec2 path, vec2 dx, vec2 dy, int band) {
   vec4 phase = fluidPhases[band];
   vec2 scale = fluidLiquid > 0.5 && fluidLiquid < 1.5 ? vec2(0.25, 0.29) : vec2(0.355, 0.81);
   vec3 first = textureGrad(fluidNoise, path * scale + phase.xy, dx * scale, dy * scale).rgb * 2.0 - 1.0;
-  #ifdef SCENEWEAVE_FLUID_HIGH
+  #ifndef SCENEWEAVE_FLUID_HIGH
+    if (fluidMirrorStyle.y <= 0.0) return first * 0.86;
+  #endif
     mat2 slant = mat2(0.89, 0.13, -0.18, 1.21);
     vec3 fine = textureGrad(fluidNoise, slant * path + phase.zw + 0.051 * first.rb, slant * dx, slant * dy).rgb * 2.0 - 1.0;
-    return 0.68 * first + 0.46 * fine.grb;
-  #else
-    return first * 0.86;
-  #endif
+    return 0.68 * first + (0.46 + fluidMirrorStyle.y * 0.16) * fine.grb;
+}
+
+vec4 fluidMirrorColor(vec2 tilt, float viewHeight) {
+  vec4 base = fluidMirrorProject * vec4(vFluidWorld, 1.0);
+  vec2 offset = tilt * (0.030 + 0.075 * fluidMirrorStyle.y) * (0.6 + 0.4 * max(base.w, 0.0));
+  vec4 clip = base + fluidMirrorProject * vec4(offset.x, 0.0, offset.y, 0.0);
+  if (base.w <= 0.0 || clip.w <= 0.0) return vec4(0.0);
+  vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+  float border = min(min(uv.x, uv.y), 1.0 - max(uv.x, uv.y));
+  float edge = smoothstep(0.002, 0.055, border);
+  float horizon = smoothstep(0.005, 0.10, viewHeight);
+  return vec4(texture2D(fluidMirrorMap, clamp(uv, vec2(0.0), vec2(1.0))).rgb, edge * horizon);
 }
 
 #ifdef SCENEWEAVE_FLUID_HIGH
@@ -147,20 +162,28 @@ if (fluidLiquid < 0.5) {
   fTilt += fluidWind.xy * exposure * (ripple * gust * fActive * fluidResponse.x * 0.14);
   float eddy = sin(fPath.x * 18.0 - fluidBreezeTime * 5.0 + fWave.z);
   fTilt += vec2(fAxis.y, -fAxis.x) * eddy * fWake * fluidResponse.x * 0.53;
-  if (fluidRainPhase >= 0.0) {
-    // A stationary impact point per cell. The circular crest expands then fades.
+  bool raining = fluidRainPhase >= 0.0;
+  if (raining || fluidMirrorStyle.y > 0.0) {
+    // The seeded center stays in place across frames while the crests expand and fade.
     vec2 cells = vFluidWorld.xz * 1.35;
     vec3 hash = fract(floor(cells).xyx * vec3(0.1031, 0.1030, 0.0973));
     hash += dot(hash, hash.yzx + 33.33);
     vec3 seed = fract((hash.xxy + hash.yzz) * hash.zyx);
     vec2 radial = fract(cells) - (0.30 + seed.xy * 0.40);
-    float age = fract(fluidRainPhase + seed.z) / 0.55;
+    float age = fract((raining ? fluidRainPhase : fluidRipplePhase) + seed.z) / (raining ? 0.55 : 0.28);
     float radius = length(radial);
     float band = max(0.018, length(fwidth(cells)) * 0.72);
-    float ring = 1.0 - smoothstep(0.0, band, abs(radius - age * 0.23));
-    fRainRing = ring * smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(0.26, 1.0, age))
+    float crest = 1.0 - smoothstep(0.0, band, abs(radius - age * 0.23));
+    float inner = 0.0;
+    if (fluidMirrorStyle.y > 0.0) {
+      inner = (1.0 - smoothstep(0.0, band, abs(radius - max(0.0, age * 0.23 - 0.048))))
+        * smoothstep(0.22, 0.39, age) * fluidMirrorStyle.y;
+    }
+    float activity = smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(0.26, 1.0, age))
       * smoothstep(0.50, 0.95, vFluidOutdoor) * (1.0 - smoothstep(0.04, 0.14, band)) * fActive;
-    fTilt += radial * (fRainRing * 0.53 / max(radius, 0.001));
+    if (!raining) activity *= 0.29 * fluidMirrorStyle.y * step(0.70, seed.z) * (1.0 - smoothstep(0.10, 0.46, fBandSpeed));
+    fRainRing = (crest + 0.38 * inner) * activity;
+    fTilt += radial * ((crest - 0.62 * inner) * activity * 0.53 / max(radius, 0.001));
   }
 }
 vec3 fWorldNormal = normalize(vec3(fTilt.x * 0.32, 1.0, fTilt.y * 0.32));
@@ -178,6 +201,12 @@ float fSun = clamp(dot(fDirect, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.15);
 vec3 fReflect = reflect(-fView, fWorldNormal);
 vec3 fSky = mix(fluidSkyHorizon, fluidSkyTop, smoothstep(0.0, 0.82, fReflect.y)) * (0.23 + 0.72 * fLit);
 float fFresnel = 0.032 + 0.82 * pow(1.0 - clamp(dot(fWorldNormal, fView), 0.0, 1.0), 4.0);
+if (fluidMirrorWeight > 0.0 && fluidDebug < 0.5 && fView.y > 0.0) {
+  vec4 mirrored = fluidMirrorColor(fTilt, fView.y);
+  float coverage = mirrored.a * fluidMirrorWeight;
+  fSky = mix(fSky, mirrored.rgb, coverage);
+  fFresnel = mix(fFresnel, max(fFresnel, 0.44 * (1.0 - fView.y * fView.y)), coverage);
+}
 float fTravel = fDepth / max(0.38, fView.y);
 float fOptical = pow(max(0.015, opacity), 1.25);
 vec3 fAbsorb = vec3(5.4, 3.07, 2.68) * fOptical;
@@ -185,7 +214,7 @@ vec3 fBedColor = vec3(0.0);
 float fCaptured = 0.0;
 #ifdef SCENEWEAVE_FLUID_HIGH
   if (fluidRefraction > 0.0 && fDepth > 0.001) {
-    if (fView.y < 0.91 && fReflect.y > 0.0) {
+    if (fluidMirrorStyle.x < 0.0 && fView.y < 0.91 && fReflect.y > 0.0) {
       vec3 direction = normalize(mix(reflect(-fView, vec3(0,1,0)), fReflect, 0.38));
       vec4 reflected = shoreImage(direction);
       float coverage = reflected.a * fluidRefraction * (1.0 - smoothstep(0.62,0.91,fView.y));

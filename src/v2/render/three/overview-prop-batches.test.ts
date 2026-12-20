@@ -1,12 +1,16 @@
 import * as THREE from 'three'
+import { createBlankWorld, filterWorldForAudience } from '@sceneweave/core'
 import type { PropV2 } from '@sceneweave/core'
 import { describe, expect, it, vi } from 'vitest'
 import type { ThreeThemePack } from './architecture.js'
+import { LampShadows } from './lamp-shadows.js'
+import { LocalLights } from './local-lights.js'
 import { OverviewPropBatches } from './overview-prop-batches.js'
 import { makePackResolver } from './pack-context.js'
 import type { PackResolver } from './pack-context.js'
 import type { PropNode3D } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
+import { attachSurfaceDetail } from './surface-detail.js'
 
 function fixture(count = 3, resolvePack?: PackResolver, omitModels = false) {
   const scene = new THREE.Scene()
@@ -63,6 +67,41 @@ function fixture(count = 3, resolvePack?: PackResolver, omitModels = false) {
 }
 
 describe('overview prop batches', () => {
+  it.each(['surface', 'lamp first', 'surface first', 'custom source', 'replaced hook', 'custom render callback'])(
+    'selects overview sources with %s', variant => {
+      const { root, terrain, nodes, overview, camera, cameraAt, tracker } = fixture()
+      const view = filterWorldForAudience(createBlankWorld(), 'gm')
+      const lamps = new LampShadows(view, tracker, 0, new LocalLights(16))
+      const source = (nodes[0].children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>).material
+      if (variant === 'custom source') source.onBeforeCompile = shader => { shader.uniforms.custom = { value: 1 } }
+      if (variant === 'custom render callback') source.onBeforeRender = vi.fn()
+      if (variant === 'lamp first') lamps.attachMaterial(source)
+      const detailed = attachSurfaceDetail(source, tracker, {
+        kind: 'wood', elevationMm: 0, localGrain: 'y', recipe: { relief: .5, moss: .4, staining: .2, importedWeight: .2 },
+      })
+      for (const node of nodes) (node.children[0] as THREE.Mesh).material = detailed
+      if (variant === 'surface first' || variant === 'custom source' || variant === 'replaced hook') lamps.attach(root)
+      if (variant === 'replaced hook') {
+        const builtin = detailed.onBeforeCompile
+        detailed.onBeforeCompile = (program, renderer) => builtin.call(detailed, program, renderer)
+      }
+      try {
+        cameraAt(1500)
+        const draw = vi.fn(() => {
+          expect(root.children).toEqual([terrain])
+          expect(overview.group.children).toHaveLength(2)
+        })
+        const builtIn = ['surface', 'lamp first', 'surface first'].includes(variant)
+        expect(overview.renderIfDistant(camera, 1600, draw)).toBe(builtIn)
+        expect(draw).toHaveBeenCalledTimes(builtIn ? 1 : 0)
+        expect(root.children).toEqual([terrain, ...nodes])
+      } finally {
+        overview.dispose()
+        tracker.disposeAll()
+      }
+    },
+  )
+
   it.each([false, true])('isolates matching overview keys by effective pack with omitted primary models %s', omitModels => {
     type Models = NonNullable<ThreeThemePack['overviewModels']>
     const makeModels = (color: string): Models => ({

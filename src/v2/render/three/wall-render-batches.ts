@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { isWorldSurfaceDetailMaterial } from './surface-detail.js'
 import { plainLampShader } from './lamp-shadows.js'
 import { canInstance } from './instance-transform.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -54,13 +55,13 @@ function opaqueWallMaterial(material: THREE.Material): boolean {
     && material.blending === THREE.NormalBlending && !material.stencilWrite && !material.clippingPlanes
     && !material.displacementMap && (!material.normalMap || material.normalMapType !== THREE.ObjectSpaceNormalMap)
     && Object.keys(material.defines ?? {}).length === 1 && material.defines?.STANDARD === ''
-    && plainLampShader(material)
+    && (plainLampShader(material) || isWorldSurfaceDetailMaterial(material))
     && material.onBeforeRender === THREE.Material.prototype.onBeforeRender
 }
 
 function ordinaryWallMesh(mesh: WallMesh): boolean {
   return Object.getPrototypeOf(mesh) === THREE.Mesh.prototype && mesh.visible && mesh.layers.mask === 1 && mesh.frustumCulled
-    && !mesh.morphTargetInfluences && !mesh.customDepthMaterial && !mesh.customDistanceMaterial
+    && mesh.userData.buildingPartLod !== true && !mesh.morphTargetInfluences && !mesh.customDepthMaterial && !mesh.customDistanceMaterial
     && mesh.onBeforeRender === onBeforeRender && mesh.onAfterRender === onAfterRender
     && mesh.onBeforeShadow === onBeforeShadow && mesh.onAfterShadow === onAfterShadow
 }

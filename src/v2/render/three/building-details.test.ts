@@ -2,8 +2,10 @@ import * as THREE from 'three'
 import { createBlankWorld, filterWorldForAudience, layoutBuildingDetails, moveBuildingDetail, WorldStore,
   type BuildingProfileV2, type WorldDocumentV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
+import { windowLights } from '@sceneweave/terrain'
 import { describe, expect, it } from 'vitest'
 import { buildArchitecture } from './architecture.js'
+import type { EffectFrame } from './effect-frame.js'
 import { resolvePickHits3D } from './engine.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { WallRenderBatches } from './wall-render-batches.js'
@@ -51,6 +53,51 @@ function mesh(root: THREE.Object3D, name: string) {
 }
 
 describe('building attributes through the 3D architecture entry point', () => {
+  it('uses shared foliage models and beveled masonry at close range, with exact geometry restored for export', () => {
+    const { mount, worldWithProfile, dispose } = fixture()
+    try {
+      const { group, updateDetails, applyRoofMode } = mount(worldWithProfile({
+        facadeStyle: 'arched-stone', attachments: { chimney: true, ivy: 'lush', flowerboxes: true },
+      }))
+      const arch = mesh(faceNode(group, 0)!, 'facade-stone-arch-voussoir')
+      const flowers = parts(group, 'flowerbox').flatMap(part => part.getObjectsByProperty('name', 'facade-flowerbox-blossoms')) as THREE.InstancedMesh[]
+      expect(flowers.length).toBeGreaterThan(1)
+      expect(flowers.every(mesh => mesh.isInstancedMesh && mesh.geometry === flowers[0].geometry)).toBe(true)
+      const flower = flowers[0]
+      const pot = mesh(parts(group, 'flowerbox')[0], 'facade-flowerbox-bottom')
+      const stem = mesh(parts(group, 'ivy')[0], 'facade-ivy-stem')
+      const vent = group.getObjectByName('chimney-vent')!
+      expect(vent.userData).toMatchObject({ airSource: 'chimney', exportExclude: true })
+      expect(vent.position.y).toBeGreaterThan(.8)
+      const camera = new THREE.PerspectiveCamera(45, 1.4, .1, 350)
+      const frame: EffectFrame = { quality: 'high', fast: false, purpose: 'viewport', generation: 1, elapsed: 0,
+        heightPx: 700, widthPx: 980, allowNeighbourSamples: true, allowReflection: false }
+      camera.position.set(7, 6, -4)
+      camera.lookAt(7, 3, 6)
+      updateDetails!(camera, frame)
+      const detailed = arch.geometry
+      const nearLeaves = flower.geometry
+      expect(flower.castShadow).toBe(true)
+      camera.position.set(7, 7, -19)
+      camera.lookAt(7, 3, 6)
+      updateDetails!(camera, frame)
+      expect(flower.geometry.index!.count).toBeLessThan(nearLeaves.index!.count)
+      expect(flower.castShadow).toBe(false)
+      expect(arch.geometry.index!.count).toBeLessThan(detailed.index!.count)
+      updateDetails!(camera, { ...frame, fast: true })
+      expect(flower.visible).toBe(false)
+      expect(pot.visible).toBe(true)
+      expect(stem.visible).toBe(true)
+      updateDetails!(camera, { ...frame, purpose: 'export' })
+      expect(flower.geometry).toBe(nearLeaves)
+      expect(arch.geometry).toBe(detailed)
+      applyRoofMode('cutaway', camera.position)
+      const roof = group.children.find(node => node.userData.roofGroup)!
+      expect(roof.visible).toBe(false)
+      expect(roof.getObjectByName('chimney-vent')).toBe(vent)
+    } finally { dispose() }
+  })
+
   it('adopts only the edited chimney on a diagonal row and keeps its neighbour on the legacy mesh', () => {
     const { store, mount, dispose } = fixture()
     try {
@@ -251,10 +298,91 @@ describe('building attributes through the 3D architecture entry point', () => {
       const gm = mount(privateOpenings)
       const player = mount(privateOpenings, 'player')
       expect(parts(gm.group, 'door-lantern')).toHaveLength(1)
+      expect(gm.exteriorLights?.filter(light => light.type === 'lantern')).toHaveLength(1)
       expect(parts(gm.group, 'flowerbox').some(node => node.userData.pickTarget.id.endsWith('window-' + window))).toBe(true)
       expect(parts(player.group, 'door-lantern')).toHaveLength(0)
+      expect(player.exteriorLights?.some(light => light.type === 'lantern')).toBeFalsy()
       expect(parts(player.group, 'flowerbox').some(node => node.userData.pickTarget.id.includes(window))).toBe(false)
       expect(player.group.getObjectByName('door-frame')).toBeUndefined()
+    } finally { dispose() }
+  })
+
+  it('anchors the derived facade emitters to glass and excludes authored wall openings', () => {
+    const { mount, store, worldWithProfile, dispose } = fixture()
+    try {
+      const floorId = store.getSnapshot().floors[0].id
+      expect(store.setFloorHeightfield(floorId, { originMm: { x: 0, y: 0 }, cellSizeMm: 5000, cols: 7, rows: 7,
+        rleMm: [7, -250, 42, -650] })).toBe(true)
+      const doc = worldWithProfile({ facadeStyle: 'arched-stone', attachments: { doorLantern: true } })
+      const architecture = mount(doc)
+      const { group, view, exteriorLights } = architecture
+      const lantern = exteriorLights!.find(light => light.type === 'lantern')!
+      const lanternGlass = mesh(parts(group, 'door-lantern')[0], 'facade-lantern-glass')
+      const bulb = new THREE.Box3().setFromObject(lanternGlass).getCenter(new THREE.Vector3())
+      expect(lantern.position.distanceTo(bulb)).toBeLessThan(.0001)
+      expect(lantern).toMatchObject({ exteriorOnly: false, radius: 3.2 })
+
+      const windows = exteriorLights!.filter(light => light.type === 'window')
+      expect(windows.length).toBeGreaterThan(2)
+      expect(windowLights(view)).toHaveLength(1)
+      const opening = windowLights(view)[0]
+      const openingXZ = new THREE.Vector2(opening.positionMm.x, opening.positionMm.y).divideScalar(1000)
+      expect(windows.every(({ position }) => new THREE.Vector2(position.x, position.z).distanceTo(openingXZ) > .5)).toBe(true)
+
+      const target = windows.find(light => light.position.z < 3)!
+      const { x, z } = target.position
+      const mask = (u: number, v: number) => ({ x: Math.round(x * 1000 + u), y: Math.round(z * 1000 + v) })
+      expect(store.addPrivacyMask({ floorId, preservePublicRooms: false,
+        polygonMm: [mask(-22, -22), mask(22, -22), mask(22, 22), mask(-22, 22)] })).toBeTruthy()
+      const maskedDoc = { ...doc, privacyMasks: store.getSnapshot().privacyMasks }
+      expect(mount(maskedDoc, 'gm').exteriorLights?.some(light => light.id === target.id)).toBe(true)
+      const player = mount(maskedDoc, 'player')
+      expect(player.exteriorLights?.some(light => light.id === target.id)).toBe(false)
+      expect(player.exteriorLights?.some(light => light.id === lantern.id)).toBe(true)
+    } finally { dispose() }
+  })
+
+  it('collects deterministic town and tower windows at their elevated glass', () => {
+    const { mount, store, dispose } = fixture()
+    try {
+      const floorId = store.getSnapshot().floors[0].id
+      expect(store.setFloorHeightfield(floorId, { originMm: { x: 0, y: 0 }, cellSizeMm: 5000, cols: 7, rows: 7,
+        rleMm: [21, 750, 28, 1450] })).toBe(true)
+      const town = store.addRoom({ floorId, elevationMm: 1800, purpose: 'district-exterior', polygonMm: [
+        { x: 14_000, y: 3000 }, { x: 22_000, y: 3000 }, { x: 22_000, y: 9000 }, { x: 14_000, y: 9000 },
+      ] })!
+      expect(store.updateRoomFrontage(town.roomId, { storeys: 2, roof: { style: 'gable', ridgeAxis: 'x', pitchDeg: 40,
+        material: 'terracotta', overhangMm: 220 }, wallStyle: 'tavern-masonry', roofTone: 'clay' })).toBe(true)
+      const tower = store.addRoundTower({ floorId, centerMm: { x: 18_000, y: 16_000 }, radiusMm: 2200,
+        elevationMm: 1700, storeys: 3 })!
+      const { group, exteriorLights, applyRoofMode } = mount()
+      const sourcesFor = (id: string) => exteriorLights!.filter(light => light.id.startsWith(`${id}:`))
+      const townSources = sourcesFor(town.roomId)
+      const towerSources = sourcesFor(tower.roomId)
+      expect(townSources.some(light => light.id.startsWith(`${town.roomId}:town:`))).toBe(true)
+      expect(townSources.some(light => light.id.startsWith(`${town.roomId}:attic:`))).toBe(true)
+      expect(towerSources.length).toBeGreaterThan(4)
+      expect(townSources.every(light => light.exteriorOnly && light.type === 'window')).toBe(true)
+      expect(towerSources.every(light => !light.exteriorOnly && light.type === 'window')).toBe(true)
+      const townRoof = group.children.find(node => node.userData.roomId === town.roomId && node.userData.roofGroup)!
+      const towerRoof = group.children.find(node => node.userData.roomId === tower.roomId && node.userData.roofGroup)!
+      const check = (sources: typeof townSources, pane: THREE.Mesh) => {
+        const bounds = new THREE.Box3().setFromObject(pane).expandByScalar(.0001)
+        expect(sources.every(({ position }) => bounds.containsPoint(position) && position.y > 4.5)).toBe(true)
+      }
+      check(townSources.filter(light => light.id.includes(':town:')), mesh(townRoof, 'town-window-glass'))
+      check(townSources.filter(light => light.id.includes(':attic:')), mesh(townRoof, 'town-attic-window'))
+      check(towerSources, mesh(towerRoof, 'tower-window-glass'))
+      expect(new Set(exteriorLights!.map(light => light.id)).size).toBe(exteriorLights!.length)
+      expect(mount().exteriorLights).toEqual(exteriorLights)
+      applyRoofMode('floor', new THREE.Vector3(16, 9, 4))
+      expect(townRoof.visible).toBe(true)
+      expect(towerRoof.visible).toBe(false)
+
+      const snapshot = store.getSnapshot()
+      const privateTower = { ...snapshot, rooms: snapshot.rooms.map(room => room.id === tower.roomId ? { ...room, visibility: 'gm' as const } : room) }
+      const player = mount(privateTower, 'player')
+      expect(player.exteriorLights?.some(light => light.id.startsWith(`${tower.roomId}:`))).toBe(false)
     } finally { dispose() }
   })
 })

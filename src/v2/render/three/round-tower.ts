@@ -2,8 +2,9 @@ import * as THREE from 'three'
 import clipping from 'polygon-clipping'
 import type { BuildingDetailPlacement } from '@sceneweave/core'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import { openRing, ringStrip, surfaceGeometry, type PlanPoint, type PlanRing } from './architecture.js'
+import { openRing, ringStrip, surfaceGeometry, type PlanPoint, type PlanRing, type RegisterExteriorLight } from './architecture.js'
 import type { ResourceTracker } from './resource-tracker.js'
+import { sampleSceneGust } from './wind-field.js'
 import {
   containsProjectedPoint,
   buildExtendedRoofProfile,
@@ -50,13 +51,14 @@ export interface RoundTowerSpec {
   materials: RoundTowerMaterials
   neighbourEnvelopes?: readonly RoofEnvelope3D[]
   tracker: ResourceTracker
+  windField?: boolean
 }
 
 export interface RoundTowerResult {
   group: THREE.Group
   envelope: RoofEnvelope3D
   decks: Array<{ positions: ArrayLike<number>; indices: ArrayLike<number> }>
-  updateWind(seconds: number, strength: number): void
+  updateWind(seconds: number, direction: THREE.Vector2, sway: number): void
 }
 
 function distancePointToRing(x: number, z: number, ring: PlanRing): number {
@@ -384,7 +386,7 @@ function buildCurvedPennantGeometry(poleHeight: number, length: number, drop: nu
   return geometry
 }
 
-export function buildRoundTowerRoofAndDetails(spec: RoundTowerSpec): RoundTowerResult {
+export function buildRoundTowerRoofAndDetails(spec: RoundTowerSpec, registerLight?: RegisterExteriorLight): RoundTowerResult {
   const {
     roomId,
     buildingId,
@@ -417,7 +419,14 @@ export function buildRoundTowerRoofAndDetails(spec: RoundTowerSpec): RoundTowerR
   group.userData = { roomId, buildingId, roundTower: true }
 
   const decks: RoundTowerResult['decks'] = []
-  const flags: Array<{ seconds: { value: number }; strength: { value: number } }> = []
+  const flags: {
+    mesh: THREE.Mesh
+    site: THREE.Vector3
+    restAngle: number
+    seconds: { value: number }
+    strength: { value: number }
+  }[] = []
+  const windPoint = new THREE.Vector3()
 
   const addMesh = (
     name: string,
@@ -481,7 +490,11 @@ export function buildRoundTowerRoofAndDetails(spec: RoundTowerSpec): RoundTowerR
             block(right - 0.015, right + 0.035, sill, head, 0.008, 0.065),
             block(left - 0.05, right + 0.05, sill - 0.09, sill + 0.008, 0.035, 0.10),
             block(left - 0.041, right + 0.041, head - 0.006, head + 0.075, 0.012, 0.075))
-          glassParts.push(block(left, right, sill, head, -0.026, 0.018))
+          const glassOffset = -.026, glassDepth = .018
+          glassParts.push(block(left, right, sill, head, glassOffset, glassDepth))
+          const face = glassOffset + glassDepth / 2
+          registerLight?.(`tower:${s}:${edge}`,
+            new THREE.Vector3((ax + bx) / 2 + nx * face, windowMidY, (az + bz) / 2 + nz * face), 'window', width)
         } else wallBand(0, length, floorY, floorY + storeyHeightM)
 
         const rows = Math.min(11, Math.max(5, Math.round(storeyHeightM / 0.34)))
@@ -704,8 +717,7 @@ export function buildRoundTowerRoofAndDetails(spec: RoundTowerSpec): RoundTowerR
     })
 
     const wind = { seconds: { value: 0 }, strength: { value: 0 } }
-    flags.push(wind)
-    pennantMaterial.onBeforeCompile = (shader) => {
+    const attachWind = (shader: THREE.WebGLProgramParametersWithUniforms) => {
       shader.uniforms.towerWindSeconds = wind.seconds
       shader.uniforms.towerWindStrength = wind.strength
       shader.vertexShader = `uniform float towerWindSeconds;
@@ -718,12 +730,22 @@ transformed.z += looseCloth * looseCloth * sin(flutter) * towerWindStrength * 0.
 transformed.y += looseCloth * sin(flutter * 0.71) * towerWindStrength * 0.043;
 `)
     }
-    const pennantMesh = addMesh('tower-pennant', pennantGeo, pennantMaterial, false, true)
+    pennantMaterial.onBeforeCompile = attachWind
+    const pennantMesh = addMesh('tower-pennant', pennantGeo, pennantMaterial, Boolean(spec.windField), true)
+    if (spec.windField) {
+      const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, side: THREE.DoubleSide })
+      const distance = new THREE.MeshDistanceMaterial({ side: THREE.DoubleSide })
+      depth.onBeforeCompile = distance.onBeforeCompile = attachWind
+      pennantMesh.customDepthMaterial = depth
+      pennantMesh.customDistanceMaterial = distance
+      pennantMesh.userData.sceneweaveDynamic = true
+    }
     // Keep the deforming mesh out of static region batches and preserve its local flag coordinate.
     pennantMesh.renderOrder = 1
     pennantMesh.userData.ignoreRoofClip = true
     pennantMesh.rotation.y = windAngle
     pennantMesh.position.set(flagX, siteY, flagZ)
+    flags.push({ ...wind, mesh: pennantMesh, site: new THREE.Vector3(0, poleHeight, 0), restAngle: windAngle })
     pennantMesh.userData.windPennant = true
     pennantMesh.userData.pickTarget = {
       kind: 'buildingAttachment',
@@ -742,10 +764,19 @@ transformed.y += looseCloth * sin(flutter * 0.71) * towerWindStrength * 0.043;
   // Track all created geometries and materials cleanly.
   tracker.trackObject(group)
 
-  return { group, envelope, decks, updateWind(seconds, strength) {
+  return { group, envelope, decks, updateWind(seconds, direction, sway) {
+    const strength = THREE.MathUtils.clamp(direction.length() * sway / 100, 0, 2)
     for (const wind of flags) {
       wind.seconds.value = seconds
-      wind.strength.value = strength
+      if (!spec.windField) {
+        wind.strength.value = strength
+        continue
+      }
+      windPoint.copy(wind.site)
+      wind.mesh.localToWorld(windPoint)
+      const gust = sampleSceneGust(windPoint.x, windPoint.z, direction, seconds, 700)
+      wind.strength.value = strength * THREE.MathUtils.clamp(.68 + gust * 11, .22, 1.6)
+      wind.mesh.rotation.y = strength ? -Math.atan2(direction.y, direction.x) + gust * 3 : wind.restAngle
     }
   } }
 }

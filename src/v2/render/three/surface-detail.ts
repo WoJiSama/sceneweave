@@ -1,0 +1,338 @@
+import * as THREE from 'three'
+import type { SurfaceDetailKind, SurfaceDetailRecipe, WorldViewV2, resolveVisuals } from '@sceneweave/core'
+import { hasNonZeroHeightfield } from '@sceneweave/terrain'
+import type { EffectFrame } from './effect-frame.js'
+import type { ThreeQuality } from './prop-adapter.js'
+import type { ResourceTracker } from './resource-tracker.js'
+import { builtinMaterialColor } from './builtin-material-color.js'
+import { plainLampShader, wrapsWithLampShader } from './lamp-shadows.js'
+import { surfaceNoiseTexture, surfaceWaterDetails, surfaceWaterTexture, type SurfaceWaterDetails } from './surface-detail-textures.js'
+
+export { surfaceWaterDetails, type SurfaceWaterDetails } from './surface-detail-textures.js'
+
+type SurfaceSettings = ReturnType<typeof resolveVisuals>['surface']
+type SurfaceFrame = Pick<EffectFrame, 'quality' | 'purpose' | 'fast'>
+
+export interface SurfaceDetailOptions {
+  kind: SurfaceDetailKind
+  recipe?: SurfaceDetailRecipe
+  quality?: ThreeQuality
+  elevationMm: number
+  water?: SurfaceWaterDetails
+  waterLayer?: SurfaceWaterLayer
+  imported?: boolean
+  localGrain?: 'x' | 'y' | 'z'
+  mossTint?: THREE.ColorRepresentation
+}
+
+const kinds: Record<SurfaceDetailKind, number> = { wall: 0, stone: 1, wood: 2, roof: 3, terrain: 4 }
+const frames = new WeakMap<ResourceTracker, { value: THREE.Vector4 }>()
+
+interface SurfaceWaterLayer {
+  readonly id: number
+  readonly swShoreAtlas: { value: THREE.DataTexture | null }
+  readonly swShoreRect: { value: THREE.Vector4 }
+  readonly swShoreElevations: { value: THREE.Vector2 }
+  view?: WorldViewV2
+  signature?: string
+}
+
+const waterLayers = new WeakMap<ResourceTracker, Map<string, SurfaceWaterLayer>>()
+
+/** Refit one floor's material waterline on view changes without recompiling its materials. */
+export function setSurfaceDetailWater(tracker: ResourceTracker, view: WorldViewV2): SurfaceWaterLayer {
+  let floors = waterLayers.get(tracker)
+  if (!floors) { floors = new Map(); waterLayers.set(tracker, floors) }
+  const key = JSON.stringify([view.sourceId, view.floor.id, view.audience])
+  let layer = floors.get(key)
+  if (!layer) {
+    layer = { id: ++lastWaterId, swShoreAtlas: { value: null }, swShoreRect: { value: new THREE.Vector4(0, 0, 0, 0) },
+      swShoreElevations: { value: new THREE.Vector2() } }
+    floors.set(key, layer)
+  }
+  if (tracker.isDisposed() || layer.view === view) return layer
+  layer.view = view
+  const masked = view.audience === 'player' && view.privacyMasks.length > 0
+  const waters = masked ? [] : view.terrainAreas.filter(item => item.kind === 'water')
+  const signature = waters.length ? JSON.stringify([view.floor.elevationMm, view.floor.implicitWaterLevel,
+    hasNonZeroHeightfield(view.floor.heightfield), waters.map(item => [item.polygonMm, item.elevationMm, item.fluid?.liquid, item.fluid?.surfaceElevationMm])]) : ''
+  if (layer.signature === signature) return layer
+  layer.signature = signature
+  const old = layer.swShoreAtlas.value
+  const data = signature ? surfaceWaterDetails(view) : undefined
+  if (!data) {
+    if (old) tracker.disposeTexture(old)
+    layer.swShoreAtlas.value = null
+    layer.swShoreRect.value.set(0, 0, 0, 0)
+    return layer
+  }
+  if (old && old.image.width === data.width && old.image.height === data.height) {
+    const pixels = old.image.data as Uint8Array
+    pixels.set(data.pixels)
+    old.needsUpdate = true
+  } else {
+    if (old) tracker.disposeTexture(old)
+    const texture = tracker.trackTexture(new THREE.DataTexture(data.pixels.slice(), data.width, data.height))
+    texture.name = 'Sceneweave editable shore elevations'
+    texture.magFilter = texture.minFilter = THREE.NearestFilter
+    texture.needsUpdate = true
+    layer.swShoreAtlas.value = texture
+  }
+  layer.swShoreRect.value.copy(data.region)
+  layer.swShoreElevations.value.copy(data.elevations)
+  return layer
+}
+
+function frameUniform(tracker: ResourceTracker, quality: ThreeQuality = 'high') {
+  let state = frames.get(tracker)
+  if (!state) {
+    state = { value: new THREE.Vector4(quality === 'balanced' ? .55 : 1, 1, 0, 0) }
+    frames.set(tracker, state)
+  }
+  return state
+}
+
+/** Fast viewport gestures skip microdetail branches. Captures and export keep full detail. */
+export function setSurfaceDetailFrame(tracker: ResourceTracker, frame: SurfaceFrame, settings?: SurfaceSettings) {
+  const state = frameUniform(tracker)
+  state.value.x = frame.purpose !== 'viewport' ? 1 : frame.fast ? 0 : frame.quality === 'balanced' ? .55 : 1
+  if (settings) setSurfaceDetailSettings(tracker, settings)
+}
+
+export function setSurfaceDetailSettings(tracker: ResourceTracker, settings: SurfaceSettings) {
+  const { value } = frameUniform(tracker)
+  value.y = settings.relief / 100
+  value.z = settings.wet / 100
+  value.w = (100 - settings.drying) / 100
+}
+
+const vertex = /* glsl */ `
+varying vec3 swDetailWorld;
+varying vec3 swDetailLocal;
+`
+
+const vertexPosition = /* glsl */ `
+vec4 swDetailPosition = vec4( transformed, 1.0 );
+#ifdef USE_BATCHING
+  swDetailPosition = batchingMatrix * swDetailPosition;
+#endif
+#ifdef USE_INSTANCING
+  swDetailPosition = instanceMatrix * swDetailPosition;
+#endif
+swDetailWorld = ( modelMatrix * swDetailPosition ).xyz;
+swDetailLocal = transformed;
+`
+
+const fragment = /* glsl */ `
+varying vec3 swDetailWorld;
+varying vec3 swDetailLocal;
+uniform sampler2D swSurfaceNoise;
+uniform vec4 swDetailFrame;
+uniform vec4 swDetailRecipe;
+uniform vec4 swDetailPlacement;
+uniform vec3 swDetailMoss;
+#ifdef SW_SURFACE_WATER
+  uniform sampler2D swShoreAtlas;
+  uniform vec4 swShoreRect;
+  uniform vec2 swShoreElevations;
+#endif
+
+vec4 swDetailSample( vec3 p, vec3 weight ) {
+  if (swDetailFrame.x > 0.75) {
+    return texture2D(swSurfaceNoise, p.zy) * weight.x
+      + texture2D(swSurfaceNoise, p.xz) * weight.y
+      + texture2D(swSurfaceNoise, p.xy) * weight.z;
+  }
+  vec2 uv = weight.y >= max(weight.x, weight.z) ? p.xz
+    : weight.x > weight.z ? p.zy : p.xy;
+  return texture2D(swSurfaceNoise, uv);
+}
+
+float swDetailShore( vec3 world ) {
+#ifdef SW_SURFACE_WATER
+  if (swShoreRect.z <= 0.0) return 0.0;
+  vec2 uv = (world.xz - swShoreRect.xy) * swShoreRect.zw;
+  if (all(greaterThanEqual(uv,vec2(0.0))) && all(lessThanEqual(uv,vec2(1.0)))) {
+    vec4 shore = texture2D(swShoreAtlas, uv);
+    float surface = swShoreElevations.x + shore.r * swShoreElevations.y;
+    float edge = world.y - surface;
+    float damp = (1.0 - smoothstep(0.12,0.78,edge)) * smoothstep(-0.75,-0.18,edge);
+    return damp * smoothstep(0.02,0.95,shore.g) * shore.a;
+  }
+#endif
+  return 0.0;
+}
+
+vec3 swDetailNormal( vec3 base, vec3 vx, vec3 vy, float height ) {
+  vec3 ax = cross(vy, base);
+  vec3 ay = cross(base, vx);
+  float area = dot(vx, ax);
+  vec3 bump = sign(area) * (ax * dFdx(height) + ay * dFdy(height));
+  return normalize(max(1e-9, abs(area)) * base - bump);
+}
+`
+
+const finish = /* glsl */ `
+if (swDetailFrame.x > 0.0) {
+  vec3 worldDx = dFdx(swDetailWorld);
+  vec3 worldDy = dFdy(swDetailWorld);
+  vec3 plane = cross(worldDx, worldDy);
+  vec3 steepness = abs(plane) / max(1e-10, length(plane));
+  vec3 weights = steepness * steepness;
+  weights = weights * weights;
+  weights /= max(1e-10, weights.x + weights.y + weights.z);
+  float kind = swDetailPlacement.y;
+  float timber = 1.0 - step(0.1,abs(kind - 2.0));
+  float ceramic = 1.0 - step(0.1,abs(kind - 3.0));
+  float terrain = step(3.5,kind);
+  float stone = max(terrain, 1.0 - step(0.1,abs(kind - 1.0)));
+  vec4 grain = swDetailSample(swDetailWorld * (0.59 + kind * 0.06), weights);
+  float weather = grain.b;
+  float relief = mix(grain.r - 0.5, (grain.g - 0.46) * 0.64 + (grain.r - 0.5) * 0.36, stone);
+  if (timber > 0.0) {
+    vec3 wood = swDetailLocal;
+    if (swDetailPlacement.z < 0.5) wood = swDetailWorld;
+    vec2 axis = swDetailPlacement.z > 2.5 ? wood.zx
+      : swDetailPlacement.z > 1.5 ? wood.yz : wood.xz;
+    vec2 strand = axis * vec2(0.22, 1.65);
+    float grainNoise = texture2D(swSurfaceNoise, strand).r;
+    float growth = 1.0 - abs(fract(strand.y * 11.0 + grainNoise * 0.28) - 0.5) * 2.0;
+    float stripe = mix(0.5,growth,1.0 - smoothstep(0.2,0.82,fwidth(strand.y * 11.0)));
+    relief = (grainNoise - 0.5) * 0.62 + (stripe - 0.5) * 0.38;
+  }
+  float effective = swDetailFrame.x * swDetailRecipe.w;
+  float up = steepness.y;
+  float cliff = terrain * (1.0 - smoothstep(0.53,0.76,up));
+  float band = 0.5 + 0.5 * sin(swDetailWorld.y * 18.0 + weather * 3.1);
+  float crease = (1.0 - smoothstep(0.04,0.31,grain.g)) * (0.25 + 0.75 * band);
+  float groundLine = swDetailWorld.y - swDetailPlacement.x;
+  float capillary = (1.0 - smoothstep(0.10, 0.68 + weather * 0.35, groundLine))
+    * smoothstep(-0.22,-0.05,groundLine) * (1.0 - up * 0.8);
+  float nearWater = swDetailShore(swDetailWorld);
+  float wet = clamp(max(nearWater,capillary * (0.54 + weather * 0.46))
+    * swDetailRecipe.y * (0.78 + swDetailFrame.z + swDetailFrame.w * 0.25),0.0,1.0);
+  float mottling = smoothstep(0.48,0.81,weather + grain.r * 0.12);
+  float moss = clamp((wet * 1.12 + cliff * crease * 0.5) * mottling * swDetailRecipe.z,0.0,1.0);
+  float oxide = max(ceramic, metalnessFactor * 0.72) * swDetailRecipe.y
+    * smoothstep(0.63,0.91,weather + grain.r * 0.24);
+  vec3 paint = diffuseColor.rgb * (1.0 + relief * 0.16 * swDetailRecipe.x);
+  float luminance = dot(paint, vec3(0.2126,0.7152,0.0722));
+  vec3 strata = mix(vec3(luminance * (0.62 + 0.38 * band)), paint, 0.32);
+  paint = mix(paint, strata, cliff * swDetailRecipe.x * (0.56 + crease * 0.28));
+  paint *= 1.0 - wet * vec3(0.31,0.34,0.37);
+  paint = mix(paint, swDetailMoss * (0.6 + 0.65 * band), min(0.64,moss + oxide * 0.28));
+  diffuseColor.rgb = mix(diffuseColor.rgb,paint,effective);
+  roughnessFactor = mix(roughnessFactor, clamp(roughnessFactor - wet * 0.28 + moss * 0.17 + cliff * crease * 0.12,0.095,1.0), effective);
+  metalnessFactor *= 1.0 - effective * oxide * 0.25;
+  float height = (relief * 0.006 - cliff * crease * 0.005) * swDetailRecipe.x * effective * swDetailFrame.y;
+  if (swDetailFrame.y > 0.0) normal = swDetailNormal(normal, dFdx(-vViewPosition), dFdy(-vViewPosition), height);
+}
+`
+
+type Standard = THREE.MeshStandardMaterial
+const variants = new WeakMap<ResourceTracker, WeakMap<Standard, Map<string, Standard>>>()
+const installed = new WeakSet<Standard>()
+const batchable = new WeakMap<THREE.Material, {
+  hooks: readonly [THREE.Material['onBeforeCompile'], THREE.Material['customProgramCacheKey']]
+  worldGrain: boolean
+}>()
+const instanceColors = new WeakMap<THREE.Material, { base: Standard; multiplier: THREE.Color }>()
+const waterIds = new WeakMap<SurfaceWaterDetails, number>()
+let lastWaterId = 0
+
+function waterId(water?: SurfaceWaterDetails) {
+  if (!water) return 0
+  let id = waterIds.get(water)
+  if (id === undefined) { id = ++lastWaterId; waterIds.set(water, id) }
+  return id
+}
+
+export function isInstancedSurfaceDetailMaterial(material: THREE.Material): boolean {
+  const batch = batchable.get(material)
+  return batch !== undefined && ((material.onBeforeCompile === batch.hooks[0] && material.customProgramCacheKey === batch.hooks[1])
+    || wrapsWithLampShader(material, batch.hooks))
+}
+
+export function isWorldSurfaceDetailMaterial(material: THREE.Material) {
+  return batchable.get(material)?.worldGrain === true && isInstancedSurfaceDetailMaterial(material)
+}
+
+export function surfaceDetailInstanceColor(material: THREE.Material) {
+  const color = instanceColors.get(material)
+  if (!color) return
+  const { base, multiplier } = color
+  if (!(material instanceof THREE.MeshStandardMaterial)) return
+  const same = material.color.r === Math.min(1, base.color.r * multiplier.r)
+    && material.color.g === Math.min(1, base.color.g * multiplier.g)
+    && material.color.b === Math.min(1, base.color.b * multiplier.b)
+    && material.roughness === base.roughness && material.metalness === base.metalness && material.map === base.map
+    && material.normalMap === base.normalMap && material.bumpMap === base.bumpMap
+  if (same) return color
+}
+
+/** Clone the assigned lit material, retain upstream GLSL and all authored PBR textures. */
+export function attachSurfaceDetail(source: Standard, tracker: ResourceTracker, options: SurfaceDetailOptions): Standard {
+  const { kind, recipe, quality, water, waterLayer, imported, localGrain, mossTint } = options
+  if (!recipe || (!recipe.relief && !recipe.staining && !recipe.moss) || tracker.isDisposed() || installed.has(source)
+    || source.userData.pulsing === true || source.transparent
+    || (source instanceof THREE.MeshPhysicalMaterial && source.transmission > 0)) return source
+  const weight = imported ? recipe.importedWeight : source.normalMap || source.bumpMap ? 0.43 : source.map ? 0.72 : 1
+  if (!weight) return source
+  const moss = new THREE.Color(mossTint ?? '#87946f')
+  const grain = localGrain === 'z' ? 3 : localGrain === 'y' ? 2 : localGrain === 'x' ? 1 : 0
+  // Geometry batches share actual material objects. Retain their complete
+  // uniform identity here and keep it out of Three's GLSL program cache.
+  const variantKey = [kind, recipe.relief, recipe.staining, recipe.moss, weight, grain,
+    options.elevationMm, moss.r, moss.g, moss.b, waterLayer?.id ?? waterId(water)].join('/')
+  let sourceVariants = variants.get(tracker)
+  if (!sourceVariants) { sourceVariants = new WeakMap(); variants.set(tracker, sourceVariants) }
+  let materials = sourceVariants.get(source)
+  if (!materials) { materials = new Map(); sourceVariants.set(source, materials) }
+  const existing = materials.get(variantKey)
+  if (existing) return existing
+
+  const colored = builtinMaterialColor(source, new Map())
+  let instanceBase: Standard | undefined
+  if (colored && colored.base instanceof THREE.MeshStandardMaterial) {
+    const detailedBase = attachSurfaceDetail(colored.base, tracker, options)
+    if (isInstancedSurfaceDetailMaterial(detailedBase)) instanceBase = detailedBase
+  }
+
+  const material = tracker.trackMaterial(source.clone(), true)
+  material.onBeforeRender = source.onBeforeRender
+  if (source.defines) material.defines = { ...source.defines }
+  const previous = source.onBeforeCompile, previousKey = source.customProgramCacheKey
+  const defaultKey = previousKey === THREE.Material.prototype.customProgramCacheKey ? previous.toString() : undefined
+  const hasWater = Boolean(waterLayer || water)
+  const frame = frameUniform(tracker, quality)
+  const uniforms = {
+    swSurfaceNoise: { value: surfaceNoiseTexture(tracker) }, swDetailFrame: frame,
+    swDetailRecipe: { value: new THREE.Vector4(recipe.relief, recipe.staining, recipe.moss, weight) },
+    swDetailPlacement: { value: new THREE.Vector4(options.elevationMm / 1000, kinds[kind], grain, 0) },
+    swDetailMoss: { value: moss },
+    ...(waterLayer ? {
+      swShoreAtlas: waterLayer.swShoreAtlas, swShoreRect: waterLayer.swShoreRect, swShoreElevations: waterLayer.swShoreElevations,
+    } : water && {
+      swShoreAtlas: { value: surfaceWaterTexture(tracker, water) },
+      swShoreRect: { value: water.region }, swShoreElevations: { value: water.elevations },
+    }),
+  }
+  material.customProgramCacheKey = () => (defaultKey ?? previousKey.call(source)) + (hasWater ? '/sw-surface/water' : '/sw-surface/dry')
+  material.onBeforeCompile = (shader, renderer) => {
+    previous.call(material, shader, renderer)
+    Object.assign(shader.uniforms, uniforms)
+    shader.vertexShader = vertex + shader.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n' + vertexPosition)
+    shader.fragmentShader = (hasWater ? '#define SW_SURFACE_WATER\n' : '') + fragment + shader.fragmentShader.replace(
+      '#include <clearcoat_normal_fragment_begin>', finish + '\n#include <clearcoat_normal_fragment_begin>')
+  }
+  installed.add(material)
+  if (instanceBase && colored) instanceColors.set(material, { base: instanceBase, multiplier: colored.multiplier })
+  if (Object.getPrototypeOf(source) === THREE.MeshStandardMaterial.prototype && plainLampShader(source)) {
+    batchable.set(material, { hooks: [material.onBeforeCompile, material.customProgramCacheKey], worldGrain: !localGrain })
+  }
+  materials.set(variantKey, material)
+  material.addEventListener('dispose', () => {
+    if (materials.get(variantKey) === material) materials.delete(variantKey)
+  })
+  return material
+}

@@ -1233,6 +1233,93 @@ describe('SceneweaveThreeEngine theme packs and weathering', () => {
     } finally { engine.dispose() }
   })
 
+  it('uses lower resolution only for the duration of the drag and always captures a full-size frame', () => {
+    const { engine, renderer, frame } = createTestEngine({ interactive: true, quality: 'high' })
+    try {
+      engine.loadView(fixtureView(), mockPack())
+      expect(renderer.getPixelRatio()).toBe(2)
+      engine.setEditingMotion(true)
+      frame(10)
+      expect(renderer.getPixelRatio()).toBeLessThan(1)
+      expect(engine.getRenderMetrics().effects?.fast).toBe(true)
+      engine.capturePng()
+      expect(renderer.getPixelRatio()).toBe(2)
+      expect(engine.getRenderMetrics().effects?.fast).toBe(false)
+      engine.setEditingMotion(false)
+      frame(26)
+      expect(renderer.getPixelRatio()).toBe(2)
+      engine.setEditingMotion(true)
+      for (let i = 0; i < 12; i++) frame(43 + i * 17)
+      expect(engine.getRenderMetrics().effects?.fast).toBe(false)
+      expect(engine.getQuality()).toBe('high')
+    } finally { engine.dispose() }
+  })
+
+  it('enables the local light path only when an effective visible pack calls for it, including a secondary theme', () => {
+    const { engine, frame } = createTestEngine({ interactive: true, quality: 'high' })
+    const main = mockPack()
+    const extra = mockPack({ id: 'accent', renderRecipe: { light: { warmTint: '#ffd28e', halo: .6 } } })
+    const packs = new Map([[main.id, main], [extra.id, extra]])
+    const empty = fixtureView()
+    try {
+      engine.loadView(empty, main, { packs })
+      const native = () => engine.getViewportRoot()!.parent!.getObjectsByProperty('isPointLight', true)
+      expect(native()).toHaveLength(24)
+      engine.loadView({ ...empty, props: [{ ...testProp, packId: extra.id, positionMm: { x: 4300, y: 5000 } }] }, main, { packs })
+      frame(16)
+      expect(native()).toHaveLength(0)
+      expect(engine.getStats().activeLights).toBe(1)
+      engine.loadView(empty, main, { packs })
+      frame(32)
+      expect(native()).toHaveLength(24)
+      expect(engine.getStats().activeLights).toBe(0)
+    } finally { engine.dispose() }
+  })
+
+  it.each([true, false])('checks an offset bulb against player cover after the prop transform, with local lights %s', local => {
+    const { engine } = createTestEngine({ quality: 'high', interactive: true })
+    const pack = mockPack({
+      renderRecipe: local ? { light: { warmTint: '#ffd28e', halo: .6 } } : undefined,
+      buildProp: () => ({ object: new THREE.Group(),
+        lights: [{ x: 1, y: .4, z: 0, color: '#ff6633', intensity: 2, distance: 6 }] }),
+    })
+    const view = fixtureView({ audience: 'player', props: [
+      { ...testProp, positionMm: { x: 5000, y: 4600 }, rotationDeg: 0, glow: undefined },
+    ] })
+    try {
+      engine.loadView(view, pack)
+      expect(engine.getStats().activeLights).toBe(1)
+      const scene = engine.getViewportRoot()!.parent!
+      expect(scene.getObjectsByProperty('isPointLight', true)).toHaveLength(local ? 0 : 24)
+      const mask = { id: 'cover', floorId: 'floor', outerMm: rect(5800, 4200, 6300, 5200), holesMm: [] }
+      engine.loadView({ ...view, privacyMasks: [mask] }, pack)
+      expect(engine.getStats().activeLights).toBe(0)
+      expect(engine.getRenderMetrics().effects?.activeLocalLights).toBe(0)
+      engine.loadView(view, pack)
+      expect(engine.getStats().activeLights).toBe(1)
+    } finally { engine.dispose() }
+  })
+
+  it('keeps the same mounted prop tree when an editable terrain stamp is created or undone', () => {
+    const { engine, frame } = createTestEngine({ interactive: true })
+    const pack = mockPack()
+    const view = fixtureView({ props: [testProp] })
+    const raised = sculptedView((x, z) => x === 6 && z === 6 ? 400 : 0, view)
+    raised.floor.terrainLandforms = [{ id: 'mound', kind: 'hill', heightMm: 400, radiusMm: 1000,
+      contribution: raised.floor.heightfield!, centerMm: { x: 3000, y: 3000 }, hardness: .6, falloff: 'smooth' }]
+    try {
+      engine.loadView(view, pack)
+      const initial = engine.getViewportRoot()!
+      const prop = propById(initial, testProp.id)
+      for (const state of [raised, view]) {
+        engine.loadView(state, pack)
+        for (let i = 0; i < 128 && engine.getRenderMetrics().refining; i++) frame(i * 16)
+        expect(engine.getViewportRoot()).toBe(initial)
+        expect(propById(initial, testProp.id)).toBe(prop)
+      }
+    } finally { engine.dispose() }
+  })
+
   it('discards an older prepared viewport and releases its meshes while preserving shared pack textures', async () => {
     const { engine } = createTestEngine()
     vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
@@ -1264,6 +1351,74 @@ describe('SceneweaveThreeEngine theme packs and weathering', () => {
 })
 
 describe('interactive viewport edits', () => {
+  it('drops cached lighting between audiences and disallows screen sampling through a masked upper floor', () => {
+    const { engine, renderer, frame } = createTestEngine({ interactive: true, quality: 'high' })
+    renderer.extensions.has.mockImplementation(name => name === 'EXT_color_buffer_float')
+    const pack = mockPack({ renderRecipe: { light: { warmTint: '#ffe0ab', halo: .6 } } })
+    const gm = fixtureView({ props: [{ ...testProp, glow: { ...testProp.glow!, flicker: 0 }, visibility: 'gm' }] })
+    const player = fixtureView({ audience: 'player' })
+    let now = 0
+    const advance = () => {
+      for (let i = 0; i < 24; i++) frame(now += 1000 / 60)
+      return engine.getRenderMetrics().effects!
+    }
+    const upper = (view: WorldViewV2) => ({ ...view, floor: { ...view.floor, id: 'upper', index: 1, elevationMm: 3100 },
+      privacyMasks: [{ id: 'mask', floorId: 'upper', outerMm: rect(1000, 1000, 2400, 2400), holesMm: [] }] })
+    try {
+      engine.loadView(gm, pack)
+      engine.setRoofMode('exterior')
+      const first = advance()
+      expect(first.staticReuseCount).toBeGreaterThan(0)
+      expect(first.activeLocalLights).toBe(1)
+      const cache = engine['visualPass']!.cache
+      const released = vi.spyOn(cache['background']!, 'dispose')
+      engine.loadView(player, pack)
+      expect(released).toHaveBeenCalledOnce()
+      expect(cache.bytes).toBe(0)
+      expect(advance().activeLocalLights).toBe(0)
+      expect(cache.bytes).toBeGreaterThan(0)
+      engine.setMultiFloorContext([{ view: upper(gm), relative: 'above' }])
+      expect(engine.getRenderMetrics().stackedFloors).toBeUndefined()
+      engine.setMultiFloorContext([{ view: upper(player), relative: 'above' }])
+      const previous = cache.reuses
+      expect(advance()).toMatchObject({ aoSamples: 0, reflectionDraws: 0, staticReuseCount: previous })
+      engine.setMultiFloorContext([])
+      expect(advance().staticReuseCount).toBeGreaterThan(previous)
+      engine.clearViewport()
+      expect(cache.bytes).toBe(0)
+    } finally { engine.dispose() }
+  })
+
+  it('cancels an in-flight GM build on clear even without a caller signal', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    try {
+      const pending = engine.prepareViewport(fixtureView({ props: [testProp] }), mockPack(), 'overview')
+      engine.clearViewport()
+      await pending
+      expect(engine.getViewportRoot()).toBeNull()
+      expect(renderer.render).not.toHaveBeenCalled()
+      expect(renderer.compile).not.toHaveBeenCalled()
+      await engine.prepareViewport(fixtureView({ audience: 'player', props: [] }), mockPack(), 'overview')
+      expect(engine.getViewportRoot()).not.toBeNull()
+      expect(engine.getStats().activeLights).toBe(0)
+    } finally { engine.dispose() }
+  })
+
+  it.each([false, true])('clears the previous audience’s lamp pool and frame counts (local %s)', local => {
+    const { engine } = createTestEngine({ interactive: true })
+    const pack = mockPack(local ? { renderRecipe: { light: { warmTint: '#ffb245', halo: .4 } } } : {})
+    try {
+      engine.loadView(fixtureView({ props: [testProp] }), pack)
+      const scene = engine.getViewportRoot()!.parent!
+      expect(engine.getStats().activeLights).toBe(1)
+      engine.clearViewport()
+      expect(scene.getObjectsByProperty('isPointLight', true)).toHaveLength(0)
+      expect(engine.getStats().activeLights).toBe(0)
+      expect(engine.getRenderMetrics()).toMatchObject({ drawCalls: 0, triangles: 0, propCount: 0 })
+    } finally { engine.dispose() }
+  })
+
   it('prepares both first and repeated detailed stamps on an empty GM floor only', async () => {
     vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
     for (const audience of ['gm', 'player'] as const) {
@@ -3548,7 +3703,8 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
       expect(engine.getRenderMetrics()).toEqual({ frame: 0, propCount: 0, drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
       Object.assign(renderer.info.render, { frame: 9, calls: 31, triangles: 2051 })
       Object.assign(renderer.info.memory, { geometries: 11, textures: 7 })
-      const { quality, grass, fluid, volumetricFog, refining, ...metrics } = engine.getRenderMetrics()
+      const { quality, grass, fluid, volumetricFog, refining, effects, ...metrics } = engine.getRenderMetrics()
+      expect(effects).toBeUndefined()
       expect(quality).toBe('high')
       expect(grass).toBeUndefined()
       expect(fluid).toBeUndefined()

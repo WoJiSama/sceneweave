@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { resolveBuildingProfile, type FrontageV2, type RoomV2, type TownFrontageStyle3D, type WallV2, type WorldViewV2 } from '@sceneweave/core'
-import type { PlanPoint, PlanRing } from './architecture.js'
+import type { PlanPoint, PlanRing, RegisterExteriorLight } from './architecture.js'
 import { isPackAssetInstalled, mountArchAsset, mountPairedArchAssets } from './arch-assets.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
@@ -239,11 +239,17 @@ function outwardFaceAngle(frame: FaceFrame, normal: PlanPoint): number {
     : frame.angle + Math.PI
 }
 
+function townWindowGlass(style?: TownFrontageStyle3D, glb = false) {
+  if (style?.windowStyle === 'medieval-mullion') return glb ? { z: .025, thickness: .02 } : { z: .065, thickness: .025 }
+  return { z: .067, thickness: .018 }
+}
+
 function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, span: Span, bottom: number, height: number,
   maxCount = 8, style?: TownFrontageStyle3D, skipProceduralFrame = false,
   visible?: (x: number, y: number, z: number) => boolean): WindowSpan[] {
   const windows = windowSpans(span, bottom, height, maxCount).filter(win =>
     !visible || visible(...frame.point(win.center, win.bottom, 0.065)))
+  const glass = townWindowGlass(style, skipProceduralFrame)
   for (const window of windows) {
     const { center: x, width, height: windowHeight } = window
     const center = (window.bottom + window.top) / 2
@@ -251,14 +257,14 @@ function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, 
       pieces.box(name, material, [w, h, d], frame.point(x + lx, center + ly, z), frame.angle, casts)
     if (style?.windowStyle === 'medieval-mullion') {
       if (skipProceduralFrame) {
-        box('town-window-glass', palette.glass, width * 0.86, windowHeight * 0.86, 0.02, 0, 0, 0.025, false)
+        box('town-window-glass', palette.glass, width * 0.86, windowHeight * 0.86, glass.thickness, 0, 0, glass.z, false)
         continue
       }
       for (const side of [-1, 1]) {
         box('town-window-frame', palette.trim, 0.09, windowHeight + 0.18, 0.12, side * (width / 2 + 0.045), 0, 0.055)
         box('town-window-frame', palette.trim, width, 0.09, 0.12, 0, side * (windowHeight / 2 + 0.045), 0.055)
       }
-      box('town-window-glass', palette.glass, width, windowHeight, 0.025, 0, 0, 0.065, false)
+      box('town-window-glass', palette.glass, width, windowHeight, glass.thickness, 0, 0, glass.z, false)
       box('town-window-mullion', palette.trim, 0.055, windowHeight, 0.07, 0, 0, 0.102)
       for (const offset of [-windowHeight / 6, windowHeight / 6]) {
         box('town-window-mullion', palette.trim, width, 0.045, 0.07, 0, offset, 0.102)
@@ -275,7 +281,7 @@ function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, 
       continue
     }
     box('town-window-frame', palette.trim, width + 0.12, windowHeight + 0.1, 0.055, 0, 0, 0.031)
-    box('town-window-glass', palette.glass, width, windowHeight, 0.018, 0, 0, 0.067, false)
+    box('town-window-glass', palette.glass, width, windowHeight, glass.thickness, 0, 0, glass.z, false)
     box('town-window-frame', palette.trim, 0.035, windowHeight, 0.024, 0, 0, 0.081)
     box('town-window-frame', palette.trim, width, 0.035, 0.024, 0, windowHeight * 0.14, 0.081)
     box('town-window-sill', palette.sill, width + 0.24, 0.085, 0.15, 0, -windowHeight / 2 - 0.055, 0.075)
@@ -344,14 +350,20 @@ function neighborHeight(
 export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: TownPalette,
   adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D, arch?: TownArchContext,
   visible?: (x: number, y: number, z: number) => boolean, customFacade?: (edgeIndex: number) => boolean,
-  upperWallFinish?: (edgeIndex: number) => Surface | undefined): void {
+  upperWallFinish?: (edgeIndex: number) => Surface | undefined, registerLight?: RegisterExteriorLight): void {
   if (plan.frontage.storeys <= 1) return
   const jetty = style?.upperJettyMm ? style.upperJettyMm / 1000 : 0
   const outline = townOutline(plan, jetty)
   const useArchGlb = Boolean(arch && style?.windowStyle === 'medieval-mullion' && isPackAssetInstalled(arch.packId))
   const baseSeed = plan.frontage.facadeSeed ?? 0
   const pieces = new TownPieces()
+  const glass = townWindowGlass(style, useArchGlb)
   const mountUpperWindows = (windows: WindowSpan[], frame: FaceFrame, normal: PlanPoint, level: number, edgeIndex: number) => {
+    if (registerLight) for (const win of windows) {
+      const pos = frame.point(win.center, (win.bottom + win.top) / 2, glass.z + glass.thickness / 2)
+      if (!visible || visible(...pos)) registerLight(`town:${edgeIndex}:${level}:${Math.round(win.center * 1000)}`,
+        new THREE.Vector3(...pos), 'window', win.width)
+    }
     if (!useArchGlb || !arch) return
     const angle = outwardFaceAngle(frame, normal)
     for (const [winIdx, win] of windows.entries()) {
@@ -458,6 +470,7 @@ export function addTownGables(
   group: THREE.Group, plan: TownRoomPlan, palette: TownPalette, roofHeight: (x: number, z: number) => number,
   adjoiningRoof: NeighbourRoofHeight, style?: TownFrontageStyle3D, arch?: TownArchContext,
   visible?: (x: number, y: number, z: number) => boolean, customFacade?: (edgeIndex: number) => boolean,
+  registerLight?: RegisterExteriorLight,
 ): void {
   const jetty = plan.frontage.storeys > 1 && style?.upperJettyMm ? style.upperJettyMm / 1000 : 0
   const outline = townOutline(plan, jetty)
@@ -520,6 +533,7 @@ export function addTownGables(
       pieces.box('town-attic-frame', palette.trim, [0.56, 0.65, 0.068], frame.point(center, y, 0.032), frame.angle)
     }
     pieces.box('town-attic-window', palette.glass, [0.425, 0.49, 0.022], frame.point(center, y, 0.072), frame.angle, false)
+    registerLight?.(`attic:${i}`, new THREE.Vector3(...frame.point(center, y, .083)), 'window', .425)
     pieces.box('town-attic-frame', palette.trim, medieval ? [0.045, 0.49, 0.045] : [0.027, 0.49, 0.019],
       frame.point(center, y, medieval ? 0.1 : 0.089), frame.angle)
     if (medieval) {

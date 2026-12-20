@@ -4,12 +4,14 @@ import {
   type BuildingAttachmentKind, type BuildingDetailLayout, type BuildingDetailPlacement, type BuildingFaceLayout,
   type BuildingV2, type OpeningV2, type PointMm, type RoomV2, type WallV2, type WorldViewV2,
 } from '@sceneweave/core'
-import { Group, type MeshStandardMaterial, type Vector3 } from 'three'
+import { Group, Object3D, Vector3, type MeshStandardMaterial } from 'three'
 import {
   BuildingPieces, addArchedWindow, addAwning, addBalcony, addBayWindow, addChimney, addDormer, addFlowerbox, addIvy, addLantern,
   addShutters, addTimberBay, addWindow, buildDetailFinishes, type BuildingDetailMaterials,
 } from './building-detail-meshes.js'
 import type { ResourceTracker } from './resource-tracker.js'
+import type { RegisterBuildingDetail } from './building-lod.js'
+import type { RegisterExteriorLight } from './architecture.js'
 
 export interface RoofSurfaceSample {
   y: number
@@ -33,6 +35,17 @@ export interface BuildingDetailContext {
   sampleRoof: SampleBuildingRoof
   materials?: BuildingDetailMaterials | ((face?: BuildingFaceLayout) => BuildingDetailMaterials)
   tracker: ResourceTracker
+  registerDetail?: RegisterBuildingDetail
+  registerLight?: RegisterExteriorLight
+}
+
+export function addChimneyVent(parent: Object3D, x: number, y: number, z: number, buildingId: string, roomId?: string) {
+  const source = new Object3D()
+  source.name = 'chimney-vent'
+  source.position.set(x, y, z)
+  source.visible = false
+  source.userData = { airSource: 'chimney', buildingId, roomId, exportExclude: true, viewportOnly: true }
+  parent.add(source)
 }
 
 interface BuildingFacePick {
@@ -172,8 +185,9 @@ function windowClearance(face: BuildingFaceLayout, along: number, max: number, o
 function addFaceWindows(context: BuildingDetailContext, layout: BuildingDetailLayout, face: BuildingFaceLayout, group: Group) {
   if (!usesBuildingFacadeStyle(context.building, context.room, face.edgeIndex)) return
   const { style, baysMm } = face
+  const handedness = faceXAxisSign(face)
   const finishes = buildDetailFinishes(context.tracker, sourceMaterials(context, face), face.override?.tint)
-  const pieces = new BuildingPieces(context.tracker)
+  const pieces = new BuildingPieces(context.tracker, context.registerDetail)
   // Ground windows hosted by a real opening retain their own pane, hinges, and interactable pick target.
   for (const { opening, alongMm } of face.openings) {
     if (opening.kind !== 'window' || opening.assetRef) continue
@@ -212,12 +226,15 @@ function addFaceWindows(context: BuildingDetailContext, layout: BuildingDetailLa
       const y = bottom - context.baseY
       const z = faceDepth(context, face, along, bottom, level ? 0 : support.depth)
       const height = Math.min(1.28, storeyHeight * .44)
-      if (style === 'arched-stone') addArchedWindow(pieces, finishes, x, y, z, width, height)
-      else if (style === 'bay-balcony') addBayWindow(pieces, finishes, x, y, z, width, height)
+      let emitter: readonly [number, number, number]
+      if (style === 'arched-stone') emitter = addArchedWindow(pieces, finishes, x, y, z, width, height)
+      else if (style === 'bay-balcony') emitter = addBayWindow(pieces, finishes, x, y, z, width, height)
       else {
-        addWindow(pieces, finishes, x, y, z, width, height, style === 'shopfront' && !level)
+        emitter = addWindow(pieces, finishes, x, y, z, width, height, style === 'shopfront' && !level)
         if (style === 'shuttered') addShutters(pieces, finishes, x, y, z, width, height, space)
       }
+      context.registerLight?.(`facade:${face.edgeIndex}:${level}:${Math.round(along)}`,
+        group.localToWorld(new Vector3(emitter[0] * handedness, emitter[1], emitter[2])), 'window', width)
     }
     if (style !== 'half-timber') continue
     for (const span of face.spans) {
@@ -233,7 +250,7 @@ function addFaceWindows(context: BuildingDetailContext, layout: BuildingDetailLa
       addTimberBay(pieces, finishes, span.fromMm / 1000, span.toMm / 1000, low - context.baseY, storeyHeight, z, gaps)
     }
   }
-  pieces.mount(group, faceXAxisSign(face) < 0)
+  pieces.mount(group, handedness < 0)
 }
 
 function addFacadeAttachment(context: BuildingDetailContext, layout: BuildingDetailLayout,
@@ -295,7 +312,8 @@ function addFacadeAttachment(context: BuildingDetailContext, layout: BuildingDet
   group.userData.pickTarget = attachmentPick(context, placement, grabY + offset, grabPoint)
   const finishes = buildDetailFinishes(context.tracker, sourceMaterials(context, face), face.override?.tint)
   const material = (role: MeshStandardMaterial) => finishes.tint(role, placement.color)
-  const pieces = new BuildingPieces(context.tracker)
+  const pieces = new BuildingPieces(context.tracker, context.registerDetail)
+  let emitter: ReturnType<typeof addLantern> | undefined
   if (placement.kind === 'flowerbox') addFlowerbox(pieces, finishes, width!, placement.style, placement.color)
   else if (placement.kind === 'ivy') {
     const lush = (placement.style ?? face.override?.ivy ?? layout.profile.attachments?.ivy) === 'lush'
@@ -318,8 +336,11 @@ function addFacadeAttachment(context: BuildingDetailContext, layout: BuildingDet
       lush, placement.alongRatio > .5 ? -1 : 1, placement.color, clearAboveRoot)
   } else if (placement.kind === 'awning') addAwning(pieces, finishes, width!, material(finishes.fabric), placement.style)
   else if (placement.kind === 'balcony') addBalcony(pieces, finishes, width!, material(finishes.timber), placement.style)
-  else addLantern(pieces, finishes, material(finishes.iron), placement.style)
-  if (pieces.mount(group, handedness < 0)) parent.add(group)
+  else emitter = addLantern(pieces, finishes, material(finishes.iron), placement.style)
+  if (pieces.mount(group, handedness < 0)) {
+    parent.add(group)
+    if (emitter) context.registerLight?.(`lantern:${placement.id}`, group.localToWorld(new Vector3(...emitter)), 'lantern')
+  }
 }
 
 function addRoofAttachment(context: BuildingDetailContext, face: BuildingFaceLayout, placement: BuildingDetailPlacement, roofChimney: boolean) {
@@ -350,11 +371,14 @@ function addRoofAttachment(context: BuildingDetailContext, face: BuildingFaceLay
     : { x: Math.round((ax + nx * frontDepth) * 1000), y: Math.round((az + nz * frontDepth) * 1000) }
   group.userData.pickTarget = attachmentPick(context, placement, grabY, grabPoint)
   const finishes = buildDetailFinishes(context.tracker, sourceMaterials(context, face), face.override?.tint)
-  const pieces = new BuildingPieces(context.tracker)
+  const pieces = new BuildingPieces(context.tracker, context.registerDetail)
   const bottom = minY - surface.y - Math.max(0, placement.offsetMm / 1000) - .13
-  if (isChimney) addChimney(pieces, finishes, bottom, y, placement.style, placement.color)
-  else addDormer(pieces, finishes, bottom, y, maxY - surface.y, placement.color)
-  if (pieces.mount(group)) context.group.add(group)
+  const outlet = isChimney ? addChimney(pieces, finishes, bottom, y, placement.style, placement.color) : undefined
+  if (!isChimney) addDormer(pieces, finishes, bottom, y, maxY - surface.y, placement.color)
+  if (pieces.mount(group)) {
+    if (outlet !== undefined) addChimneyVent(group, 0, outlet, 0, context.building.id, context.room.id)
+    context.group.add(group)
+  }
 }
 
 export function addBuildingDetails(context: BuildingDetailContext): void {

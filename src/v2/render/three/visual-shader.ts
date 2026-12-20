@@ -4,6 +4,15 @@ export const visualShader = /* glsl */`
   uniform vec3 lens; // focus distance, in-focus half-width, maximum radius / image height
   uniform vec3 grade; // temperature, saturation, contrast
   uniform float glow;
+  uniform int occlusionTaps;
+  uniform float occlusionWeight;
+  uniform vec3 coolAmbient;
+  uniform vec3 warmSun;
+  uniform vec2 pixelStep;
+  uniform vec2 viewSlope;
+  uniform sampler2D warmHighlights;
+  uniform float warmBloom;
+  uniform bool prefiltered;
   uniform vec2 aspectScale;
   uniform highp sampler2DShadow sunDepth;
   uniform mat4 worldToSun;
@@ -32,6 +41,67 @@ export const visualShader = /* glsl */`
   float viewDepth(vec2 uv) {
     float d = texture(sceneDepth, uv).r;
     return clipRange.x * clipRange.y / mix(clipRange.y, clipRange.x, d);
+  }
+
+  vec3 viewPosition(vec2 uv, float depthM) {
+    return vec3((uv * 2.0 - 1.0) * viewSlope, -1.0) * depthM;
+  }
+
+  // Take the nearer one-sided derivative on each axis. A distant background
+  // must not become the tangent plane of an eave or a foreground silhouette.
+  vec3 surfaceDelta(vec3 p, vec2 stepUV) {
+    vec2 plusUV = fogUV + stepUV;
+    vec2 minusUV = fogUV - stepUV;
+    float plus = viewDepth(plusUV);
+    float minus = viewDepth(minusUV);
+    return abs(plus + p.z) < abs(minus + p.z)
+      ? viewPosition(plusUV, plus) - p
+      : p - viewPosition(minusUV, minus);
+  }
+
+  vec3 ambientContact(vec3 base, float depthM) {
+    if (occlusionTaps <= 0 || depthM >= clipRange.y * 0.997) return base;
+    vec3 center = viewPosition(fogUV, depthM);
+    vec3 dX = surfaceDelta(center, vec2(pixelStep.x, 0.0));
+    vec3 dY = surfaceDelta(center, vec2(0.0, pixelStep.y));
+    vec3 axis = cross(dX, dY);
+    float lengthSq = dot(axis, axis);
+    if (lengthSq < 1e-16) return base;
+    vec3 normal = axis * inversesqrt(lengthSq);
+    float radiusM = clamp(0.043 * depthM, 0.24, 1.45);
+    float falloff = radiusM / max(depthM, 0.05) * 0.5;
+    float metresPerPixel = 2.0 * depthM * viewSlope.y * pixelStep.y;
+    float bias = clamp(metresPerPixel * 0.8, 0.009, 0.12);
+    vec2 direction = vec2(0.9238795, 0.3826834);
+    float shadow = 0.0;
+    float weight = 0.0;
+    for (int i = 0; i < 18; ++i) {
+      if (i >= occlusionTaps) break;
+      direction = mat2(-0.73736888, 0.67549029, -0.67549029, -0.73736888) * direction;
+      float radius = (float(i) + 0.6) / float(occlusionTaps);
+      vec2 uv = fogUV + direction * falloff * radius / viewSlope;
+      if (any(lessThanEqual(uv, pixelStep)) || any(greaterThanEqual(uv, 1.0 - pixelStep))) continue;
+      float other = viewDepth(uv);
+      vec3 offset = viewPosition(uv, other) - center;
+      float distSq = max(1e-7, dot(offset, offset));
+      float nearby = 1.0 - smoothstep(0.12, 1.0, distSq / (radiusM * radiusM));
+      float above = max(0.0, (dot(normal, offset) - bias) * inversesqrt(distSq) - 0.08);
+      shadow += nearby * above;
+      weight += 1.0;
+    }
+    float lightness = dot(base, vec3(0.2126, 0.7152, 0.0722));
+    float diffuse = 1.0 - smoothstep(0.15, 1.1, lightness);
+    float contact = min(0.68, 4.3 * shadow / max(weight, 1.0)) * occlusionWeight * diffuse;
+    vec3 shade = mix(vec3(0.48), coolAmbient, 0.46);
+    vec3 sunTone = mix(vec3(1.0), warmSun, (1.0-diffuse) * 0.055 * occlusionWeight);
+    return base * mix(sunTone, shade, contact);
+  }
+
+  vec3 warmScatter() {
+    vec3 spread = textureLod(warmHighlights, fogUV, 0.75).rgb * 0.50;
+    spread += textureLod(warmHighlights, fogUV, 2.0).rgb * 0.32;
+    spread += textureLod(warmHighlights, fogUV, 3.5).rgb * 0.18;
+    return spread * warmBloom;
   }
 
   vec3 focusColor(vec3 center, float z) {

@@ -33,6 +33,7 @@ export function windowLights(view: Pick<import('@sceneweave/core').WorldViewV2, 
     const len = Math.hypot(dx, dy)
     if (!len || wall.roomIds.length > 1) return []
     return wall.openings.filter(o => o.kind === 'window' && (!o.secret || o.revealed)).map(o => ({
+      openingId: o.id,
       positionMm: { x: Math.round(wall.startMm.x + dx * o.centerOffsetMm / len), y: Math.round(wall.startMm.y + dy * o.centerOffsetMm / len) },
       elevationMm: wall.elevationMm + o.sillMm + Math.round(o.heightMm * 0.4),
       radiusMm: Math.round(Math.min(3300, Math.max(1600, o.widthMm * 2.3))),

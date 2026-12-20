@@ -54,6 +54,8 @@ export class SunMotes {
     })
     this.points = new THREE.Points(geometry, material)
     this.points.name = 'sun-motes'
+    Object.assign(this.points.userData, { sceneweaveDynamic: true, viewportOnly: true, exportExclude: true, ignorePlacement: true })
+    this.points.raycast = () => {}
     this.points.frustumCulled = false
     this.points.onBeforeRender = renderer => {
       const depth = renderer.shadowMap.enabled && sun.castShadow ? sun.shadow.map?.depthTexture : null

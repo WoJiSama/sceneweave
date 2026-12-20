@@ -1,17 +1,89 @@
 import * as THREE from 'three'
+import type { ThreeThemePack } from './architecture.js'
+import type { PackResolver } from './pack-context.js'
+import type { ThreeQuality } from './prop-adapter.js'
 import { outdoorFilm } from './rain-film.js'
+import { attachSurfaceDetail, setSurfaceDetailSettings, setSurfaceDetailWater } from './surface-detail.js'
 import type { ResourceTracker } from './resource-tracker.js'
-import type { resolveVisuals, WorldViewV2 } from '@sceneweave/core'
+import type { MaterialCategory, SurfaceDetailKind, resolveVisuals, WorldViewV2 } from '@sceneweave/core'
 import type { rainField } from '@sceneweave/terrain'
 import type { TerrainScene } from './terrain.js'
 
 type Settings = ReturnType<typeof resolveVisuals>['surface']
 type Original = Pick<THREE.MeshStandardMaterial, 'color' | 'roughness' | 'bumpScale' | 'normalScale'>
 
+interface SurfaceVisualOptions {
+  pack: ThreeThemePack
+  resolvePack?: PackResolver
+  quality?: ThreeQuality
+}
+
+function categorySurface(category?: MaterialCategory): SurfaceDetailKind {
+  if (category === 'wood-floor' || category === 'bridge-timber') return 'wood'
+  if (category === 'stone-floor' || category === 'basalt-floor' || category === 'path-cobble' || category === 'path-gravel') return 'stone'
+  return 'terrain'
+}
+
+export function mountSurfaceDetails(root: THREE.Object3D, view: WorldViewV2, tracker: ResourceTracker, options: SurfaceVisualOptions,
+  terrain?: TerrainScene) {
+  const resolve = options.resolvePack ?? (() => options.pack)
+  const walls = new Map(view.walls.map(item => [item.id, item]))
+  const buildings = new Map(view.buildings.map(item => [item.id, item]))
+  const rooms = new Map(view.rooms.map(item => [item.id, item]))
+  const areas = new Map(view.terrainAreas.map(item => [item.id, item]))
+  const paths = new Map(view.paths.map(item => [item.id, item]))
+  const liquids = new Set(terrain?.fluidSurfaces)
+  root.traverse(node => {
+    if (!(node instanceof THREE.Mesh) || liquids.has(node) || node.userData.exportExclude
+      || node.userData.sceneweaveDynamic || /glass|pane\b|glow|pennant|mask|grass|leaf|liquid|soil-skirt/i.test(node.name)) return
+    const context: Record<string, string> = {}
+    for (let parent: THREE.Object3D | null = node; parent; parent = parent.parent) {
+      for (const key of ['roomId', 'buildingId', 'wallId', 'terrainId', 'pathId', 'packId']) {
+        if (context[key] === undefined && typeof parent.userData[key] === 'string') context[key] = parent.userData[key]
+      }
+      if (parent === root) break
+    }
+    const wall = walls.get(context.wallId), room = rooms.get(context.roomId)
+    const building = buildings.get(context.buildingId ?? room?.buildingId ?? '')
+    const area = areas.get(context.terrainId), path = paths.get(context.pathId)
+    const pack = resolve(context.packId ?? wall?.packId ?? room?.packId ?? building?.packId ?? area?.packId ?? path?.packId)
+    const recipes = pack.renderRecipe?.surface
+    if (!recipes) return
+    let kind: SurfaceDetailKind | undefined
+    if (/wood|shutter|door-leaf|timber|trim|beam|plank|post/i.test(node.name)) kind = 'wood'
+    else if (/roof|tile|flashing/i.test(node.name)) kind = 'roof'
+    else if (/stone|masonry|chimney|foundation|pier|cobble/i.test(node.name)) kind = 'stone'
+    else if (wall) kind = wall.style === 'timber-cabin' ? 'wood' : wall.style === 'ruins-stone' ? 'stone' : 'wall'
+    else if (area || path) kind = categorySurface(area?.material ?? path?.material)
+    else if (room && node.name === 'room-floor') kind = categorySurface(room.floorMaterial)
+    else if (node.userData.naturalSurface || /terrain-ground|landscape|road-ribbon/.test(node.name)) kind = 'terrain'
+    else if (room || building) kind = 'wall'
+    if (!kind) return
+    const recipe = recipes[kind]
+    if (!recipe) return
+    const detail = (material: THREE.Material) => {
+      if (!(material instanceof THREE.MeshStandardMaterial) || material.emissive.getHex() !== 0 || material.emissiveMap) return material
+      let localGrain: 'x' | 'y' | 'z' | undefined
+      if (kind === 'wood' && !wall) {
+        if (!node.geometry.boundingBox) node.geometry.computeBoundingBox()
+        const size = node.geometry.boundingBox?.getSize(new THREE.Vector3())
+        if (size) localGrain = size.x >= Math.max(size.y, size.z) ? 'x' : size.y >= size.z ? 'y' : 'z'
+      }
+      return attachSurfaceDetail(material, tracker, { kind, recipe, localGrain, quality: options.quality,
+        elevationMm: wall?.elevationMm ?? room?.elevationMm ?? area?.elevationMm ?? view.floor.elevationMm,
+        waterLayer: setSurfaceDetailWater(tracker, view), mossTint: pack.renderRecipe?.canopy?.leafTint,
+        imported: !!(wall?.surfaceAssetRef || room?.surfaceAssetRef || area?.surfaceAssetRef || path?.surfaceAssetRef) })
+    }
+    node.material = Array.isArray(node.material) ? node.material.map(detail) : detail(node.material)
+  })
+}
+
 /** Only local floor materials are edited. Liquid shaders, glass, props and
  * shared theme textures keep their own responses. Never multiply a prior edit. */
 export function surfaceVisuals(terrain: TerrainScene | undefined, architecture: THREE.Group | undefined, view: WorldViewV2, tracker: ResourceTracker,
-  field?: ReturnType<typeof rainField>) {
+  field?: ReturnType<typeof rainField>, options?: SurfaceVisualOptions) {
+  if (options && terrain) mountSurfaceDetails(terrain.group, view, tracker, options, terrain)
+  if (options && architecture) mountSurfaceDetails(architecture, view, tracker, options)
   const film = terrain && outdoorFilm(view, terrain.group, tracker, field)
   const sources = new Map<THREE.MeshStandardMaterial, Original>()
   function collect() {
@@ -29,6 +101,10 @@ export function surfaceVisuals(terrain: TerrainScene | undefined, architecture: 
 
   let last: Settings | undefined
   return (settings: Settings, rain: number, sun: { x: number; y: number; z: number }, current = view) => {
+    if (options) {
+      setSurfaceDetailSettings(tracker, settings)
+      if (current !== view) setSurfaceDetailWater(tracker, current)
+    }
     film?.(rain > 0 ? 0 : settings.drying, sun, current)
     const { roughness, relief, wet } = settings
     const polish = roughness / 100 * (1 - wet * 0.006)

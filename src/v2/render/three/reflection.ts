@@ -1,0 +1,256 @@
+import * as THREE from 'three'
+import { fluidMirror } from './fluid-material.js'
+import { captureScene } from './refraction.js'
+import type { TerrainScene } from './terrain.js'
+
+const maxDistance = 64
+const minPixels = 144
+const maxTargets = 2
+const clipPlanes = [
+  (p: THREE.Vector4) => p.w + p.x, (p: THREE.Vector4) => p.w - p.x,
+  (p: THREE.Vector4) => p.w + p.y, (p: THREE.Vector4) => p.w - p.y,
+  (p: THREE.Vector4) => p.w + p.z, (p: THREE.Vector4) => p.w - p.z,
+]
+
+/** Measure the part of the world-space surface bounds that reaches the viewport. */
+function projectedArea(bounds: THREE.Box3, elevation: number, projection: THREE.Matrix4) {
+  const { min, max } = bounds
+  let polygon = [[min.x, min.z], [max.x, min.z], [max.x, max.z], [min.x, max.z]]
+    .map(([x, z]) => new THREE.Vector4(x, elevation, z, 1).applyMatrix4(projection))
+  for (const distance of clipPlanes) {
+    if (!polygon.length) return 0
+    const clipped: THREE.Vector4[] = []
+    let a = polygon[polygon.length - 1], da = distance(a)
+    for (const b of polygon) {
+      const db = distance(b)
+      if ((da < 0) !== (db < 0)) clipped.push(a.clone().lerp(b, da / (da - db)))
+      if (db >= 0) clipped.push(b)
+      a = b
+      da = db
+    }
+    polygon = clipped
+  }
+  let twiceArea = 0
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i], b = polygon[(i + 1) % polygon.length]
+    twiceArea += (a.x * b.y - a.y * b.x) / Math.max(0.000001, a.w * b.w)
+  }
+  return Math.abs(twiceArea) / 8
+}
+
+/** Reflect a perspective camera across the actual water plane. The modified
+ * near row clips submerged meshes before rasterization, including shadowed geometry. */
+export function mirrorWaterCamera(source: THREE.PerspectiveCamera, mirror: THREE.PerspectiveCamera, y: number) {
+  source.updateWorldMatrix(true, false)
+  mirror.copy(source, false)
+  mirror.matrixAutoUpdate = mirror.matrixWorldAutoUpdate = true
+  mirror.scale.setScalar(1)
+  mirror.position.setFromMatrixPosition(source.matrixWorld)
+  mirror.position.y = 2 * y - mirror.position.y
+  mirror.up.setFromMatrixColumn(source.matrixWorld, 1)
+  mirror.up.y *= -1
+  const target = source.getWorldDirection(new THREE.Vector3())
+  target.y *= -1
+  mirror.lookAt(target.add(mirror.position))
+  mirror.updateMatrixWorld(true)
+
+  const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -y + 0.002).applyMatrix4(mirror.matrixWorldInverse)
+  const clip = new THREE.Vector4(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant)
+  const farCorner = new THREE.Vector4(Math.sign(clip.x), Math.sign(clip.y), 1, 1).applyMatrix4(source.projectionMatrixInverse)
+  const denominator = clip.dot(farCorner)
+  if (denominator <= 0.00001 || !Number.isFinite(denominator)) return false
+  clip.multiplyScalar(2 / denominator)
+  const projection = mirror.projectionMatrix.elements
+  projection[2] = clip.x - projection[3]
+  projection[6] = clip.y - projection[7]
+  projection[10] = clip.z - projection[11]
+  projection[14] = clip.w - projection[15]
+  mirror.projectionMatrixInverse.copy(mirror.projectionMatrix).invert()
+  return true
+}
+
+type MirrorMaterial = NonNullable<ReturnType<typeof fluidMirror>>
+type Body = { mirror: MirrorMaterial; weight: number }
+type Plane = { y: number; area: number; bodies: Body[] }
+type Reflection = {
+  target: THREE.WebGLRenderTarget
+  reflected: THREE.Matrix4
+  view: THREE.Matrix4
+  projection: THREE.Matrix4
+  generation?: number
+  y: number
+  used: number
+}
+
+function visibleTo(node: THREE.Object3D, camera: THREE.Camera) {
+  if (!node.layers.test(camera.layers)) return false
+  for (let next: THREE.Object3D | null = node; next; next = next.parent) {
+    if (!next.visible) return false
+  }
+  return true
+}
+
+export class ReflectionPass {
+  private readonly reflections = new Map<number, Reflection>()
+  private readonly mirror = new THREE.PerspectiveCamera()
+  private readonly sourceProjection = new THREE.Matrix4()
+  private readonly viewport = new THREE.Vector4()
+  private readonly eye = new THREE.Vector3()
+  private readonly bounds = new THREE.Box3()
+  private readonly waterProbe = new THREE.Raycaster(new THREE.Vector3(), new THREE.Vector3(0, -1, 0), 0, .04)
+  private readonly active = new Set<MirrorMaterial>()
+  private terrain?: TerrainScene
+  private serial = 0
+  private rendering = false
+  captures = 0
+  calls = 0
+  triangles = 0
+
+  get targetBytes() {
+    let bytes = 0
+    for (const { target } of this.reflections.values()) {
+      bytes += target.width * target.height * (target.texture.type === THREE.HalfFloatType ? 12 : 8)
+    }
+    return bytes
+  }
+
+  release(): void {
+    this.clearMaterials()
+    for (const frame of this.reflections.values()) frame.target.dispose()
+    this.reflections.clear()
+    this.terrain = undefined
+    this.captures = this.calls = this.triangles = 0
+  }
+
+  private clearMaterials() {
+    for (const material of this.active) {
+      material.weight.value = 0
+      material.texture.value = null
+    }
+    this.active.clear()
+  }
+
+  private planes(terrain: TerrainScene, camera: THREE.PerspectiveCamera, pixels: number) {
+    const levels = new Map<number, Plane>()
+    const maxRange = Math.min(maxDistance, camera.far)
+    this.eye.setFromMatrixPosition(camera.matrixWorld)
+    this.sourceProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    for (const surface of terrain.fluidSurfaces) {
+      const mirror = fluidMirror(surface.material)
+      if (!mirror || mirror.style.x <= 0 || !visibleTo(surface, camera)) continue
+      if (!surface.geometry.boundingBox) surface.geometry.computeBoundingBox()
+      const bounds = surface.geometry.boundingBox
+      if (!bounds || bounds.isEmpty()) continue
+      this.bounds.copy(bounds).applyMatrix4(surface.matrixWorld)
+      const y = (this.bounds.min.y + this.bounds.max.y) * 0.5
+      if (this.bounds.max.y - this.bounds.min.y > 0.005) continue
+      if (this.eye.y <= y + .008) {
+        if (this.eye.x >= this.bounds.min.x && this.eye.x <= this.bounds.max.x &&
+            this.eye.z >= this.bounds.min.z && this.eye.z <= this.bounds.max.z) {
+          this.waterProbe.layers.mask = camera.layers.mask
+          this.waterProbe.ray.origin.set(this.eye.x, y + .02, this.eye.z)
+          if (this.waterProbe.intersectObject(surface, false).length) return new Map<number, Plane>()
+        }
+        continue
+      }
+      const distance = this.bounds.distanceToPoint(this.eye)
+      if (distance >= maxRange) continue
+      const area = projectedArea(this.bounds, y, this.sourceProjection) * pixels
+      if (area < minPixels) continue
+      const level = Math.round(y * 1000)
+      let plane = levels.get(level)
+      if (!plane) { plane = { y, area: 0, bodies: [] }; levels.set(level, plane) }
+      plane.area += area
+      const weight = (1 - THREE.MathUtils.smoothstep(distance, maxRange * 0.66, maxRange))
+        * THREE.MathUtils.smoothstep(area, minPixels, minPixels * 5)
+      plane.bodies.push({ mirror, weight })
+    }
+    return levels
+  }
+
+  private target(level: number, width: number, height: number, renderer: THREE.WebGLRenderer, y: number) {
+    let reflection = this.reflections.get(level)
+    if (!reflection) {
+      if (this.reflections.size === maxTargets) {
+        const oldest = [...this.reflections].sort(([, a], [, b]) => a.used - b.used)[0]
+        oldest[1].target.dispose()
+        this.reflections.delete(oldest[0])
+      }
+      const target = new THREE.WebGLRenderTarget(width, height, {
+        type: renderer.extensions?.has('EXT_color_buffer_float') ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      })
+      target.texture.name = 'Sceneweave planar water reflection'
+      reflection = { target, reflected: new THREE.Matrix4(), view: new THREE.Matrix4(), projection: new THREE.Matrix4(), y, used: 0 }
+      this.reflections.set(level, reflection)
+    }
+    reflection.target.setSize(width, height)
+    return reflection
+  }
+
+  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, terrain: TerrainScene,
+    enabled: boolean, helpers: readonly (THREE.Object3D | undefined)[], draw: () => void, reuse = false, generation = 0): void {
+    if (this.rendering) return
+    this.captures = this.calls = this.triangles = 0
+    const allowed = enabled && terrain.allowFluidReflection && !scene.overrideMaterial &&
+      terrain.fluidSurfaces.length > 0 && !camera.reversedDepth
+    if (this.terrain !== terrain || !allowed) this.release()
+    if (!allowed) {
+      draw()
+      return
+    }
+    this.terrain = terrain
+    const output = renderer.getRenderTarget() ?? renderer.domElement
+    const viewport = renderer.getCurrentViewport?.(this.viewport)
+    const pixelWidth = viewport?.z || output.width, pixelHeight = viewport?.w || output.height
+    const width = Math.max(1, Math.ceil(pixelWidth / 2)), height = Math.max(1, Math.ceil(pixelHeight / 2))
+    camera.updateWorldMatrix(true, false)
+    if (scene.matrixWorldAutoUpdate) terrain.group.updateWorldMatrix(true, true)
+    const levels = this.planes(terrain, camera, pixelWidth * pixelHeight)
+    const next = [...levels].sort(([aKey, a], [bKey, b]) => b.area - a.area || aKey - bKey)[0]
+    const valid = (frame: Reflection | undefined, plane: Plane): frame is Reflection =>
+      frame?.generation === generation && Math.abs(frame.y - plane.y) < 0.0005 &&
+      frame.target.width === width && frame.target.height === height &&
+      frame.view.equals(camera.matrixWorld) && frame.projection.equals(camera.projectionMatrix)
+    this.rendering = true
+    try {
+      if (next) {
+        const [level, plane] = next
+        if (!(reuse && valid(this.reflections.get(level), plane)) && mirrorWaterCamera(camera, this.mirror, plane.y)) {
+          const frame = this.target(level, width, height, renderer, plane.y)
+          frame.generation = undefined
+          const excluded = new Set([...helpers, ...terrain.fluidSurfaces])
+          scene.traverseVisible(node => {
+            if (node instanceof THREE.Points || node instanceof THREE.Sprite || node.userData.reflectionExclude === true ||
+                (node instanceof THREE.Mesh && fluidMirror(node.material))) excluded.add(node)
+          })
+          captureScene(renderer, frame.target, excluded, () => {
+            renderer.render(scene, this.mirror)
+            this.captures = 1
+            this.calls = renderer.info.render.calls
+            this.triangles = renderer.info.render.triangles
+          }, !!renderer.shadowMap.enabled && renderer.shadowMap.autoUpdate !== false)
+          frame.reflected.multiplyMatrices(this.mirror.projectionMatrix, this.mirror.matrixWorldInverse)
+          frame.view.copy(camera.matrixWorld)
+          frame.projection.copy(camera.projectionMatrix)
+          frame.y = plane.y
+          frame.generation = generation
+        }
+      }
+      for (const [level, plane] of levels) {
+        const frame = this.reflections.get(level)
+        if (!valid(frame, plane)) continue
+        frame.used = ++this.serial
+        for (const { mirror, weight } of plane.bodies) {
+          mirror.texture.value = frame.target.texture
+          mirror.projection.value.copy(frame.reflected)
+          mirror.weight.value = mirror.style.x * weight
+          this.active.add(mirror)
+        }
+      }
+      draw()
+    } finally {
+      this.clearMaterials()
+      this.rendering = false
+    }
+  }
+}

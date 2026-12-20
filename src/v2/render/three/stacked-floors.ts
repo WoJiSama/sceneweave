@@ -99,7 +99,8 @@ function* mountStackedFloor({ view, relative }: StackedFloorView3D, active: Worl
     props.set(prop.id, node)
     content.add(node)
   }
-  return { floor, content, architecture, props, applySurface: surfaceVisuals(terrain, architecture.group, view, tracker) }
+  return { floor, content, architecture, props,
+    applySurface: surfaceVisuals(terrain, architecture.group, view, tracker, undefined, { pack, resolvePack, quality }) }
 }
 
 /** Context floors stay outside the editable scene tree. A partially built

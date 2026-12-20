@@ -171,7 +171,40 @@ export interface BridgeStyle3D {
   plankToneSpread?: number
 }
 
+export type SurfaceDetailKind = 'wall' | 'stone' | 'wood' | 'roof' | 'terrain'
+export interface SurfaceDetailRecipe {
+  readonly relief: number
+  readonly staining: number
+  readonly moss: number
+  readonly importedWeight: number
+}
+
+/** Theme data only. Distances are integer millimetres, colours are sRGB, other weights are 0..1.
+ * Omitted sections leave the existing pack material and atmosphere in control. */
+export interface PackRenderRecipe {
+  readonly roof?: {
+    readonly widthMm: number
+    readonly courseMm: number
+    readonly archMm: number
+    readonly tintSpread: number
+    readonly profile?: 'clay' | 'plate' | 'slate' | 'shingle' | 'thatch'
+  }
+  readonly surface?: Partial<Readonly<Record<SurfaceDetailKind, SurfaceDetailRecipe>>>
+  readonly light?: { readonly warmTint: string; readonly halo: number }
+  readonly water?: { readonly reflection: number; readonly ripple: number }
+  readonly air?: {
+    readonly plumeTint: string
+    readonly moteTint: string
+    readonly moteDensity: number
+    readonly plume?: 'smoke' | 'steam'
+    readonly motes?: 'firefly' | 'dust' | 'spark'
+  }
+  readonly canopy?: { readonly leafTint: string; readonly density: number }
+  readonly grade?: { readonly coolAmbient: string; readonly warmSun: string; readonly ambientOcclusion: number }
+}
+
 export interface ThemePack3D<TThree = unknown, TObject = unknown, TTexture = unknown> {
+  readonly renderRecipe?: PackRenderRecipe
   readonly id: string
   readonly name: string
   readonly description: string

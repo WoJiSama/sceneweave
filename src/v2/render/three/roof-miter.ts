@@ -883,14 +883,12 @@ function ringVerticalPlanes(ring: PlanRing): RoofPlane[] {
 
 type RoofVolume = { planes: RoofPlane[]; bounds: ReturnType<typeof ringBounds2D> }
 
-function footprintVolumePlanes(polygon: PlanPolygon, base: number, topPlanes: RoofPlane[]): RoofVolume[] {
+function footprintPrisms(polygon: PlanPolygon): RoofVolume[] {
   const [ring, ...holes] = polygon.map(normalizeRingCCW)
   if (!ring) return []
   if (ring.length < 3) return []
-  const basePlane: RoofPlane = { nx: 0, ny: -1, nz: 0, d: -base }
-  if (!topPlanes.length) return []
   const volume = (ring: PlanRing): RoofVolume => ({
-    bounds: ringBounds2D(ring), planes: [...ringVerticalPlanes(ring), basePlane, ...topPlanes],
+    bounds: ringBounds2D(ring), planes: ringVerticalPlanes(ring),
   })
   if (!holes.length && isConvexCCW(ring)) {
     return [volume(ring)]
@@ -911,6 +909,49 @@ function footprintVolumePlanes(polygon: PlanPolygon, base: number, topPlanes: Ro
     volumes.push(volume(tri))
   }
   return volumes
+}
+
+function footprintVolumePlanes(polygon: PlanPolygon, base: number, topPlanes: RoofPlane[]): RoofVolume[] {
+  if (!topPlanes.length) return []
+  const basePlane: RoofPlane = { nx: 0, ny: -1, nz: 0, d: -base }
+  return footprintPrisms(polygon).map(({ bounds, planes }) => ({ bounds, planes: [...planes, basePlane, ...topPlanes] }))
+}
+
+type ProjectedBounds = ReturnType<typeof ringBounds2D>
+
+function segmentHitsBounds(a: PlanPoint, b: PlanPoint, box: ProjectedBounds): boolean {
+  if (Math.max(a[0], b[0]) < box.minX || Math.min(a[0], b[0]) > box.maxX
+    || Math.max(a[1], b[1]) < box.minZ || Math.min(a[1], b[1]) > box.maxZ) return false
+  const dx = b[0] - a[0], dz = b[1] - a[1]
+  const midX = (box.minX + box.maxX) / 2 - a[0], midZ = (box.minZ + box.maxZ) / 2 - a[1]
+  return Math.abs(dx * midZ - dz * midX)
+    <= (Math.abs(dx) * (box.maxZ - box.minZ) + Math.abs(dz) * (box.maxX - box.minX)) / 2 + CLIP_EPS
+}
+
+/** Keep fast whole-tile coverage and precise vertical prism clipping on the same footprint. */
+export function prepareRoofFootprintClip(polygon: PlanPolygon) {
+  const edges = polygon.flatMap(ring => ring.map((a, i) => [a, ring[(i + 1) % ring.length]] as const))
+  let prisms: RoofVolume[] | undefined
+  return {
+    classify(box: ProjectedBounds): 'inside' | 'outside' | 'clip' {
+      if (edges.some(([a, b]) => segmentHitsBounds(a, b, box))) return 'clip'
+      return containsProjectedPoint(polygon, (box.minX + box.maxX) / 2, (box.minZ + box.maxZ) / 2) ? 'inside' : 'outside'
+    },
+    clip(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
+      const { triangles, hasNormal, hasUv } = readTriangles(geometry)
+      const kept: [ClipVertex, ClipVertex, ClipVertex][] = []
+      for (const prism of prisms ??= footprintPrisms(polygon)) for (const triangle of triangles) {
+        if (!projectedBoundsOverlap(triangleBounds(triangle), prism.bounds)) continue
+        let pieces = [triangle]
+        for (const plane of prism.planes) {
+          pieces = pieces.flatMap(piece => clipTriangleByPlane(piece, plane, 'below'))
+          if (!pieces.length) break
+        }
+        kept.push(...pieces)
+      }
+      return buildGeometryFromTriangles(kept, hasNormal, hasUv)
+    },
+  }
 }
 
 const envelopeVolumes = new WeakMap<RoofEnvelope3D, { roof: RoofVolume[]; body: RoofVolume[] }>()

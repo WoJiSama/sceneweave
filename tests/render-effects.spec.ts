@@ -1,0 +1,151 @@
+import { expect, test, type Page } from '@playwright/test'
+import { createBlankWorld, WorldStore } from '../src/v2/core/index.js'
+import { allowLongThreeSequence, expectThreeReady } from './home-actions'
+
+const metrics = (page: Page) => page.evaluate(() => window.__sceneweave3dMetrics?.())
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+const box = (x: number, y: number, w: number, h: number) => [
+  { x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h },
+]
+
+function waterfront(masked: boolean) {
+  const doc = createBlankWorld({ theme: 'outdoor', widthMm: 28_000, heightMm: 22_000 })
+  const store = new WorldStore(doc)
+  const floorId = doc.floors[0].id
+  const inn = store.addRoom({ floorId, polygonMm: box(4800, 4600, 8200, 6000) })!
+  expect(store.updateBuildingProfile(inn.buildingId, { facadeStyle: 'half-timber',
+    attachments: { chimney: true, ivy: 'lush', flowerboxes: true, doorLantern: true, dormers: 'auto' } })).toBe(true)
+  const tower = store.addRoundTower({ floorId, centerMm: { x: 15300, y: 8000 }, radiusMm: 2150 })!
+  expect(store.updateBuildingProfile(tower.buildingId, { attachments: { towerPennant: true, pennantColor: '#ae3447' } })).toBe(true)
+  expect(store.addRoom({ floorId, polygonMm: box(20300, 4500, 5000, 4900), visibility: 'gm' })).toBeTruthy()
+  if (masked) expect(store.addPrivacyMask({ floorId, polygonMm: box(19600, 3900, 6600, 8000), preservePublicRooms: false })).toBeTruthy()
+  expect(store.addTerrainArea({ floorId, kind: 'water', polygonMm: box(1000, 13000, 26000, 5200),
+    material: 'water-stream', elevationMm: -400, priority: 2, visibility: 'public' })).toBeTruthy()
+  expect(store.addPath({ floorId, kind: 'road', centerlineMm: [{ x: 9000, y: 10700 }, { x: 9000, y: 21100 }],
+    elevationMm: 0, widthMm: 2000, material: 'path-gravel', autoBridge: true, visibility: 'public' })).toBeTruthy()
+  for (const [x, visibility] of [[5500, 'public'], [21500, 'gm']] as const) {
+    expect(store.addLight({ floorId, positionMm: { x, y: 11100 }, elevationMm: 1800, intensity: 2, radiusMm: 3800,
+      color: '#ffd49f', visibility })).toBeTruthy()
+  }
+  store.setEnvironment({ timeOfDay: 'dusk', weather: 'clear' })
+  store.setVisualModule('motion', { props: 0 })
+  return store.getSnapshot()
+}
+
+async function openWaterfront(page: Page, masked: boolean) {
+  const doc = waterfront(masked)
+  const requested: string[] = []
+  page.on('request', request => {
+    if (/\/(?:render-three-[^/?]+\.js|v2\/render\/three\/index\.ts)(\?|$)/.test(request.url())) requested.push(request.url())
+  })
+  await page.goto('./')
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'), button(page, '导入地图 / 工程').click(),
+  ])
+  await chooser.setFiles({ name: 'waterfront.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(doc)) })
+  await expect(page.getByLabel('编辑战术地图', { exact: true })).toBeVisible()
+  expect(requested).toEqual([])
+  await button(page, '场景').click()
+  await button(page, '3D 沙盘').click()
+  await expectThreeReady(page)
+  expect(requested.length).toBeGreaterThan(0)
+  await button(page, '高画质').click()
+  await button(page, '带顶').click()
+  await page.getByRole('group', { name: '3D 镜头预设' }).getByRole('button', { name: '全景', exact: true }).click()
+}
+
+async function shot(page: Page, id: string) {
+  const output = process.env.SCENEWEAVE_EFFECT_SHOTS
+  if (!output) return
+  console.log(id, JSON.stringify(await metrics(page)))
+  await page.locator('.sw-three-host canvas').screenshot({ path: output + '/' + id + '.png' })
+}
+
+function renderErrors(page: Page) {
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  page.on('console', message => {
+    if (message.type() === 'error' || /GL_INVALID|WebGLProgram|Shader Error|feedback loop/i.test(message.text())) errors.push(message.text())
+  })
+  return errors
+}
+
+test('a lit waterfront reuses stationary geometry, restores quality after orbit and drops private effects', async ({ page }) => {
+  allowLongThreeSequence(page, 6)
+  const errors = renderErrors(page)
+  await openWaterfront(page, true)
+  await shot(page, 'opening')
+  expect(errors).toEqual([])
+  await page.getByRole('group', { name: '3D 镜头预设' }).getByRole('button', { name: '街道低角' }).click()
+  await shot(page, 'street')
+  expect(errors).toEqual([])
+  await expect.poll(async () => (await metrics(page))?.effects?.tileInstances ?? 0, { timeout: 30_000 }).toBeGreaterThan(0)
+  await shot(page, 'high')
+  expect(errors).toEqual([])
+  await expect.poll(async () => (await metrics(page))?.effects?.staticReuseCount ?? 0, { timeout: 30_000 }).toBeGreaterThan(1)
+  const first = (await metrics(page))!
+  expect(first.effects!.activeLocalLights).toBeGreaterThan(0)
+  expect(first.effects!.targetBytes).toBeGreaterThan(0)
+  await expect.poll(async () => (await metrics(page))?.effects?.staticReuseCount ?? 0)
+    .toBeGreaterThan(first.effects!.staticReuseCount + 5)
+  const steady = (await metrics(page))!
+  expect(steady.effects!.staticCaptureCount).toBe(first.effects!.staticCaptureCount)
+  expect(steady.effects!.aoSamples).toBe(0)
+  expect(steady.fluid!.elapsed).toBeGreaterThan(first.fluid!.elapsed)
+  await shot(page, 'steady')
+  const canvas = page.locator('.sw-three-host canvas')
+  const bounds = (await canvas.boundingBox())!
+  const x = bounds.x + bounds.width * .65, y = bounds.y + bounds.height * .7
+  await page.mouse.move(x, y)
+  await page.mouse.down({ button: 'right' })
+  try {
+    const observed = page.waitForFunction(() => {
+      const state = window.__sceneweave3dMetrics?.()?.effects
+      return state?.fast && state.aoSamples === 0 && state.reflectionDraws === 0
+    })
+    await page.mouse.move(x - 130, y - 50, { steps: 13 })
+    await observed
+    await shot(page, 'orbit')
+  } finally { await page.mouse.up({ button: 'right' }) }
+  await expect.poll(async () => (await metrics(page))?.effects?.fast).toBe(false)
+  await expect.poll(async () => (await metrics(page))?.effects?.staticCaptureCount ?? 0, { timeout: 30_000 })
+    .toBeGreaterThan(steady.effects!.staticCaptureCount)
+  await button(page, '流畅模式').click()
+  await expect.poll(async () => (await metrics(page))?.quality).toBe('balanced')
+  await expect.poll(async () => (await metrics(page))?.effects?.particles ?? 0).toBeGreaterThan(0)
+  await shot(page, 'balanced')
+  await button(page, '高画质').click()
+  await expect.poll(async () => (await metrics(page))?.quality).toBe('high')
+  await page.getByRole('combobox', { name: '取景', exact: true }).selectOption('overview')
+  await expect.poll(async () => (await metrics(page))?.effects?.activeLocalLights ?? 0).toBeGreaterThan(16)
+  const gm = (await metrics(page))!
+  await button(page, '玩家').click()
+  await expectThreeReady(page)
+  await expect.poll(async () => (await metrics(page))?.effects?.activeLocalLights ?? Infinity).toBeLessThan(gm.effects!.activeLocalLights)
+  const player = (await metrics(page))!
+  expect(player.effects!.reflectionDraws).toBe(0)
+  expect(player.effects!.aoSamples).toBe(0)
+  expect(player.effects!.particles).toBe(0)
+  await shot(page, 'player')
+  expect(errors).toEqual([])
+})
+
+test('a close unmasked water surface has a mirror and the idle view reuses it', async ({ page }) => {
+  allowLongThreeSequence(page, 5)
+  const errors = renderErrors(page)
+  await openWaterfront(page, false)
+  const mirrored = page.waitForFunction(() => {
+    const effect = window.__sceneweave3dMetrics?.()?.effects
+    return effect?.reflectionDraws === 1 && effect.aoSamples === 18
+  })
+  await page.getByRole('combobox', { name: '取景', exact: true }).selectOption('waterside')
+  await mirrored
+  const prior = (await metrics(page))!
+  await expect.poll(async () => (await metrics(page))?.effects?.staticReuseCount ?? 0, { timeout: 30_000 })
+    .toBeGreaterThan(prior.effects!.staticReuseCount + 4)
+  const cached = (await metrics(page))!
+  expect(cached.effects!.reflectionDraws).toBe(0)
+  expect(cached.fluid!.elapsed).toBeGreaterThan(prior.fluid!.elapsed)
+  await shot(page, 'waterside')
+  expect(errors).toEqual([])
+})

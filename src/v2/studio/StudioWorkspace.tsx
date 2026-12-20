@@ -640,6 +640,7 @@ async function exportGlb(view: WorldViewV2, surfaceMode: SurfaceTextureMode, qua
     // frame. A one-shot export must resolve the same catalog before building.
     await waitForExportAssets(preloadBuiltinHeroModels(view, pack, packs))
     runtime.engine.setRoofMode('exterior')
+    runtime.engine.setPaused(true)
     runtime.engine.loadView(view, pack, { packs })
     const root = runtime.engine.getExportSceneRoot()
     if (!root) throw new Error('当前楼层没有可导出的 3D 场景。')
@@ -5486,7 +5487,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         </div>
       </aside>}
     </>}
-    <div ref={bindCanvasTouches} className="sw-viewport" aria-label="场景画布">
+    <div ref={bindCanvasTouches} className="sw-viewport" aria-label="场景画布"
+      onPointerMoveCapture={event => { if (show3D && event.buttons) runtime?.engine.setEditingMotion(true) }}
+      onPointerUpCapture={() => runtime?.engine.setEditingMotion(false)}
+      onPointerCancelCapture={() => runtime?.engine.setEditingMotion(false)}>
       {(show2D || fading === '2d') && <section className="sw-viewport-pane sw-viewport-2d" aria-label={isGM ? '2D 战术编辑' : '2D 玩家视图'}
         data-leaving={fading === '2d' || undefined} inert={!show2D} aria-hidden={!show2D}>
         <canvas onDoubleClick={() => { if (tool === 'select') focusSelection() }}

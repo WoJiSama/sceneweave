@@ -1022,7 +1022,12 @@ function deciduous(s: Sculpt, willow: boolean, varyColor = false): void {
     }
   }
   const foliage = (mesh: Three.Mesh) => { mesh.userData.windCrown = true }
-  foliage(s.organic([0.57, 0.43, 0.59], [crown[0] - 0.03, 0.791, -0.025], greens[0], greens[2], 1, 0.21))
+  foliage(s.organic([0.58, 0.40, 0.59], [crown[0] - 0.03, 0.770, -0.025], greens[0], greens[2], 1, 0.19))
+  for (const [x, y, z] of [[-.12, .862, -.125], [.09, .894, .047], [.122, .82, .171]] as const) {
+    const dx = Math.cos(rotation) * x - Math.sin(rotation) * z
+    const dz = Math.sin(rotation) * x + Math.cos(rotation) * z
+    foliage(s.organic([.32, .24, .35], [crown[0] * .82 + dx, y, crown[2] + dz], greens[1], greens[2], 1, .13, .79))
+  }
   for (let i = 0; i < 7; i++) {
     const angle = rotation + i * TAU / 7
     const spread = 0.231 + s.rand() * 0.07

@@ -31,6 +31,7 @@ interface CrownProfile {
   rim: number
   ruffle: number
   pitch: number
+  rounded?: boolean
 }
 
 const poses: readonly TreePose[] = [
@@ -56,7 +57,7 @@ const broadleafLayers: readonly CrownLayer[] = [
 ]
 
 const sharpNeedles: CrownProfile = { sides: 6, rim: 0.12, ruffle: 0.12, pitch: 0.78 }
-const roundedLeaves: CrownProfile = { sides: 5, rim: 0.48, ruffle: 0.06, pitch: 1.24 }
+const roundedLeaves: CrownProfile = { sides: 4, rim: 0.52, ruffle: 0.07, pitch: 1.24, rounded: true }
 
 function vertex(tree: TreeGeometry, x: number, y: number, z: number, color: Three.Color): number {
   const index = tree.positions.length / 3
@@ -105,10 +106,26 @@ function addCrown(
     vertex(tree, x + Math.cos(angle) * layer.width / 2 * radius, rimY + wave * 0.018,
       z + Math.sin(angle) * layer.depth / 2 * radius, color)
   }
-  const peak = vertex(tree, layer.x + pose.leanX * top, top, layer.z + pose.leanZ * top, sunlight)
   const base = vertex(tree, layer.x + pose.leanX * bottom, bottom, layer.z + pose.leanZ * bottom, underside)
+  // A short ridge softens each of the five overlapping broadleaf lobes
+  // without spending more than ten triangles on a sub-24-pixel crown.
+  if (profile.rounded) {
+    const dx = Math.cos(phase) * layer.width * spread * .245, dz = Math.sin(phase) * layer.depth * spread * .245
+    const cx = layer.x + pose.leanX * top, cz = layer.z + pose.leanZ * top
+    const left = vertex(tree, cx + dx, top, cz + dz, sunlight)
+    const right = vertex(tree, cx - dx, top - (top - bottom) * .075, cz - dz, sunlight)
+    for (let i = 0; i < 4; i++) {
+      const a = start + i, b = start + (i + 1) % 4
+      const side = i === 0 || i === 3 ? left : right
+      tree.triangles.push(a, side, b, a, b, base)
+    }
+    tree.triangles.push(start + 1, left, right, start + 3, right, left)
+    return
+  }
+  const peak = vertex(tree, layer.x + pose.leanX * top, top, layer.z + pose.leanZ * top, sunlight)
   for (let i = 0; i < profile.sides; i++) {
-    const a = start + i, b = start + (i + 1) % profile.sides
+    const next = (i + 1) % profile.sides
+    const a = start + i, b = start + next
     tree.triangles.push(a, peak, b, a, b, base)
   }
 }

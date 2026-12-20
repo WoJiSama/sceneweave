@@ -1,10 +1,59 @@
 import * as THREE from 'three'
 import type { TerrainScene } from './terrain.js'
 
+/** Both water passes capture into their own targets and then resume the active viewport. */
+export function captureScene(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget,
+  exclude: Iterable<THREE.Object3D | undefined>, draw: () => void, updateShadows: boolean) {
+  const original = renderer.getRenderTarget()
+  const cube = renderer.getActiveCubeFace?.() ?? 0, mip = renderer.getActiveMipmapLevel?.() ?? 0
+  const viewport = renderer.getViewport?.(new THREE.Vector4())
+  const currentViewport = renderer.getCurrentViewport?.(new THREE.Vector4())
+  const scissor = renderer.getScissor?.(new THREE.Vector4())
+  const scissorTest = renderer.getScissorTest?.()
+  const { sortObjects, autoClear, autoClearColor, autoClearDepth, autoClearStencil,
+    clippingPlanes, localClippingEnabled, shadowMap, xr } = renderer
+  const xrEnabled = xr?.enabled
+  const { autoUpdate, needsUpdate } = shadowMap
+  const hidden: THREE.Object3D[] = []
+  let completed = false
+  try {
+    for (const node of exclude) if (node?.visible) {
+      node.visible = false
+      hidden.push(node)
+    }
+    if (xr) xr.enabled = false
+    if (!updateShadows) shadowMap.autoUpdate = shadowMap.needsUpdate = false
+    renderer.autoClear = renderer.autoClearColor = renderer.autoClearDepth = renderer.autoClearStencil = true
+    renderer.setRenderTarget(target)
+    draw()
+    completed = true
+  } finally {
+    for (const node of hidden) node.visible = true
+    if (xr) xr.enabled = xrEnabled
+    shadowMap.autoUpdate = autoUpdate
+    if (!updateShadows || !completed) shadowMap.needsUpdate = needsUpdate
+    renderer.sortObjects = sortObjects
+    renderer.autoClear = autoClear
+    renderer.autoClearColor = autoClearColor
+    renderer.autoClearDepth = autoClearDepth
+    renderer.autoClearStencil = autoClearStencil
+    renderer.clippingPlanes = clippingPlanes
+    renderer.localClippingEnabled = localClippingEnabled
+    if (viewport) renderer.setViewport(viewport)
+    if (scissor) renderer.setScissor(scissor)
+    if (scissorTest !== undefined) renderer.setScissorTest(scissorTest)
+    // Three stores the active target's viewport separately from the canvas viewport.
+    if (original && currentViewport) {
+      const stored = original.viewport.clone()
+      original.viewport.copy(currentViewport)
+      try { renderer.setRenderTarget(original, cube, mip) } finally { original.viewport.copy(stored) }
+    } else renderer.setRenderTarget(original, cube, mip)
+  }
+}
+
 /** A single linear colour + depth capture for the active audience and floor. */
 export class RefractionPass {
   private target?: THREE.WebGLRenderTarget
-  private readonly hidden: THREE.Object3D[] = []
   private readonly frustum = new THREE.Frustum()
   private readonly projection = new THREE.Matrix4()
   private readonly worldBounds = new THREE.Box3()
@@ -12,17 +61,12 @@ export class RefractionPass {
   calls = 0
   triangles = 0
 
+  get targetBytes() { return this.target ? this.target.width * this.target.height * 12 : 0 }
+
   release(): void {
     this.target?.dispose()
     this.target = undefined
     this.calls = this.triangles = 0
-  }
-
-  private hide(node: THREE.Object3D | undefined): void {
-    if (node?.visible) {
-      this.hidden.push(node)
-      node.visible = false
-    }
   }
 
   render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, terrain: TerrainScene,
@@ -69,22 +113,14 @@ export class RefractionPass {
       })
     } else this.target.setSize(width, height)
 
-    const original = renderer.getRenderTarget()
     const shadows = renderer.shadowMap
     const autoUpdate = shadows.autoUpdate
     try {
-      try {
-        for (const surface of terrain.fluidSurfaces) this.hide(surface)
-        for (const helper of helpers) this.hide(helper)
-        renderer.setRenderTarget(this.target)
+      captureScene(renderer, this.target, [...terrain.fluidSurfaces, ...helpers], () => {
         renderer.render(scene, camera)
         this.calls = renderer.info.render.calls
         this.triangles = renderer.info.render.triangles
-      } finally {
-        for (const node of this.hidden) node.visible = true
-        this.hidden.length = 0
-        renderer.setRenderTarget(original)
-      }
+      }, true)
       // Lighting, casters and camera are identical in this pass.
       shadows.autoUpdate = false
       terrain.setFluidRefraction(this.target, weight)
