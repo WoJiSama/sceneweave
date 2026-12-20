@@ -4,12 +4,11 @@ import { readBuildingRoomOverrides, type BuildingRoomOverridesV2 } from './build
 import { layoutBuildingDetails } from './building-layout.js'
 import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js'
 import { publicTokenFootprint, usesAuthoredTokenTransform } from './map-token.js'
-import { resolveWorldRelations } from './relations/index.js'
+import { buildRecordsByEntityId, resolveWorldRelations } from './relations/index.js'
 import { getTacticalGrid } from './tactical-grid.js'
 import type {
   Audience,
   BoundsMm,
-  DerivedRelationRecordV2,
   Id,
   PointMm,
   PrivacyMaskV2,
@@ -79,7 +78,7 @@ function maskedSpan(a: PointMm, b: PointMm, rings: PointMm[][], masked: (p: Poin
   return entire
 }
 
-function prunePlayerMaskedRelations(view: WorldViewV2): WorldViewV2 {
+export function prunePlayerMaskedRelations(view: WorldViewV2): WorldViewV2 {
   const derived = view.derivedRelations
   if (!view.privacyMasks.length) return view
   // Keep authored doors in the relation solver so their removal cannot trigger a replacement.
@@ -155,37 +154,14 @@ function prunePlayerMaskedRelations(view: WorldViewV2): WorldViewV2 {
     return true
   })
 
-  const byEntityId: Record<Id, DerivedRelationRecordV2> = {}
-  const specificity = (record: DerivedRelationRecordV2): number => {
-    if (record.kind === 'room-room-fusion' && record.wallId !== undefined) return 4
-    switch (record.kind) {
-      case 'path-water-bridge':
-      case 'path-water-jetty':
-      case 'path-slope-stairs':
-      case 'room-road-door':
-      case 'path-wall-archway': return 4
-      case 'slope-foundation':
-      case 'path-path-junction': return 3
-      case 'wall-low-fence': return 2
-      default: return 1
-    }
-  }
-  for (const record of records) {
-    const id = record.entityId
-    if (id === '__proto__' || id === 'constructor' || id === 'prototype') continue
-    const existing = Object.hasOwn(byEntityId, id) ? byEntityId[id] : undefined
-    if (!existing || specificity(record) > specificity(existing)) {
-      byEntityId[id] = record
-    }
-  }
-
   return {
     ...view,
     walls,
     paths,
     derivedRelations: {
+      ...derived,
       records,
-      byEntityId,
+      byEntityId: buildRecordsByEntityId(records),
       fenceWallIds,
       junctions,
       foundations,
@@ -399,9 +375,10 @@ export function filterWorldForAudience(
     const openings = wall.openings
       .filter(opening => !opening.secret || opening.revealed)
       .map(opening => {
-        if (opening.gmNote === undefined) return opening
+        if (opening.gmNote === undefined && opening.pinnedSource === undefined) return opening
         const filtered = { ...opening }
         delete filtered.gmNote
+        delete filtered.pinnedSource
         return filtered
       })
     const exposed = roomIds.length === 1 && wall.roomIds.length > 1
@@ -464,12 +441,17 @@ export function filterWorldForAudience(
       && !mask.holesMm.some(hole => onRingBoundary(entity.positionMm, hole))))
   const lights = doc.lights.filter(exposed)
   const notes = doc.notes.filter(exposed)
-  const props = doc.props.filter(exposed).map(prop => {
+  // Preserve the frozen GM array for the editor's spatial index when every
+  // prop belongs to this floor and none require a projected shape.
+  const props = !player && Object.isFrozen(doc.props) && doc.props.every(prop => onFloor(prop) && !prop.pinnedGrowth)
+    ? doc.props : doc.props.filter(exposed).map(source => {
+    const prop = source.pinnedGrowth ? { ...source, growth: source.pinnedGrowth } : source
     if (!player) return prop
     const maskedSightlines = prop.sightlineSegmentsMm !== undefined && privacyMasks.some(mask => pointInResolvedMask(mask, prop.positionMm))
-    if (prop.extras === undefined && !maskedSightlines && !prop.token) return prop
+    if (prop.extras === undefined && !maskedSightlines && !prop.token && !prop.mountSource) return prop
     const filtered = { ...prop }
     delete filtered.extras
+    delete filtered.mountSource
     if (prop.token) {
       filtered.token = { footprint: publicTokenFootprint(prop.token.footprint) }
       if (usesAuthoredTokenTransform(prop.token)) filtered.token.authoredScaleAndAnchor = true
@@ -535,8 +517,8 @@ export function filterWorldForAudience(
   }
 
   // Run spatial relations strictly AFTER audience filtering so hidden GM entities never affect player views.
-  let view = doc.relations?.enabled ? resolveWorldRelations(preView, reservedDoorWalls.size ? reservedDoorWalls : undefined) : preView
-  if (player && view.privacyMasks.length) {
+  let view = resolveWorldRelations(preView, reservedDoorWalls.size ? reservedDoorWalls : undefined)
+  if (player && !view.derivedRelations && view.privacyMasks.length) {
     view = prunePlayerMaskedRelations(view)
   }
 
@@ -597,19 +579,31 @@ export function filterWorldForAudience(
     if (visibleFloor.underlay) referencedAssets.add(visibleFloor.underlay.assetId)
     else if (floor.underlay) referencedAssets.delete(floor.underlay.assetId)
 
-    function withoutPinnedKeys<T extends { pinnedRelationKeys?: string[] }>(entity: T): T {
-      if (entity.pinnedRelationKeys === undefined) return entity
+    function withoutPinnedKeys<T extends { pinnedRelationKeys?: string[]; pinnedSource?: unknown }>(entity: T): T {
+      if (entity.pinnedRelationKeys === undefined && entity.pinnedSource === undefined) return entity
       const cleaned = { ...entity }
       delete cleaned.pinnedRelationKeys
+      delete cleaned.pinnedSource
       return cleaned
     }
     view = {
       ...view, walls: view.walls.map(withoutPinnedKeys), paths: view.paths.map(withoutPinnedKeys),
+      rooms: view.rooms.map(withoutGroup),
+      terrainAreas: view.terrainAreas.map(withoutGroup),
+      props: view.props.map(withoutGroup),
       assets: Object.fromEntries(Object.entries(doc.assets).filter(([id]) => referencedAssets.has(id))),
     }
   }
 
   return view
+}
+
+function withoutGroup<T extends { bakedJoinGroup?: Id; bakedWaterGroup?: Id }>(entity: T): T {
+  if (!entity.bakedJoinGroup && !entity.bakedWaterGroup) return entity
+  const copy = { ...entity }
+  delete copy.bakedJoinGroup
+  delete copy.bakedWaterGroup
+  return copy
 }
 
 /** Call only with audience-filtered views, including each visible stacked floor. */
@@ -626,6 +620,8 @@ export function collectViewPackIds(views: readonly WorldViewV2[]): string[] {
     if (view.derivedRelations) {
       for (const junction of view.derivedRelations.junctions) if (junction.packId) ids.add(junction.packId)
       for (const foundation of view.derivedRelations.foundations) if (foundation.packId) ids.add(foundation.packId)
+      for (const pier of view.derivedRelations.waterfronts ?? []) if (pier.packId) ids.add(pier.packId)
+      for (const fall of view.derivedRelations.falls ?? []) if (fall.packId) ids.add(fall.packId)
     }
   }
   return [...ids]

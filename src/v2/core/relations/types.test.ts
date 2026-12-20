@@ -110,6 +110,7 @@ describe('relations defaults & config resolution', () => {
       autoWallClip: false,
       autoRoadMerge: false,
       autoSlopeFoundation: false,
+      autoWaterMerge: false, autoWaterfront: false, autoMount: false, autoPropJoin: false, autoVegetation: false,
     })
     expect(resolveRelationsConfig({ enabled: false, autoBridge: true, autoRoomFusion: true })).toEqual({
       enabled: false,
@@ -121,6 +122,7 @@ describe('relations defaults & config resolution', () => {
       autoWallClip: false,
       autoRoadMerge: false,
       autoSlopeFoundation: false,
+      autoWaterMerge: false, autoWaterfront: false, autoMount: false, autoPropJoin: false, autoVegetation: false,
     })
   })
 
@@ -135,6 +137,7 @@ describe('relations defaults & config resolution', () => {
       autoWallClip: false,
       autoRoadMerge: true,
       autoSlopeFoundation: true,
+      autoWaterMerge: true, autoWaterfront: true, autoMount: true, autoPropJoin: true, autoVegetation: true,
     })
   })
 })

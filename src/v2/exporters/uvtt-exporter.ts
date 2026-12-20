@@ -1,4 +1,4 @@
-import { effectiveOpeningBlocksSight, getTacticalGrid, transformPropSightlinesToWorldMm } from '@sceneweave/core'
+import { effectiveOpeningBlocksSight, getTacticalGrid, pointInResolvedMask, propFixtureGlow, propGlowPoint, transformPropSightlinesToWorldMm } from '@sceneweave/core'
 import { mapClock } from '@sceneweave/terrain'
 import type { BoundsMm, ExporterPlugin, PointMm, PropGlowV2, TimeOfDay, WorldViewV2 } from '@sceneweave/core'
 
@@ -127,7 +127,13 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
     environment: { baked_lighting: true, ambient_light: formatColor(ambient, colorFormat) },
     lights: [
       ...view.lights.map(light => lightAt(light.positionMm, light)),
-      ...view.props.flatMap(prop => prop.glow ? [lightAt(prop.positionMm, prop.glow)] : []),
+      ...view.props.flatMap(prop => {
+        const glow = propFixtureGlow(prop)
+        if (!glow) return []
+        const position = propGlowPoint(prop)
+        if (view.audience === 'player' && view.privacyMasks.some(mask => pointInResolvedMask(mask, position))) return []
+        return [lightAt(position, glow)]
+      }),
     ],
     image: options.imagePngBase64 ?? '',
   }

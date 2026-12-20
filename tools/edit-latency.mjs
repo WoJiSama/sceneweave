@@ -366,7 +366,9 @@ async function run(page, scenario, round, report) {
     const doc = await blueprint()
     const bridge = doc.paths.find(p => p.kind === 'bridge'), rock = doc.props.find(p => p.category === 'boulder')
     const [a, b] = bridge.centerlineMm
-    const anchor = { x: a.x * 0.65 + b.x * 0.35, y: a.y * 0.65 + b.y * 0.35 }
+    // The midpoint inserts a vertex. In the split viewport the bridge only
+    // spans ~52 px. Grab the east half, clear of the willow on the west bank.
+    const anchor = { x: a.x * 0.25 + b.x * 0.75, y: a.y * 0.25 + b.y * 0.75 }
     const locate = async point => {
       const { x, y, width, height } = await plan.boundingBox()
       const bounds = doc.floors[0].boundsMm
@@ -400,10 +402,11 @@ async function run(page, scenario, round, report) {
     return
   }
   if (scenario === 'fill') {
-    await solid.selectOption('prop')
+    await rail('批量生成').click()
     const dialog = page.getByRole('dialog', { name: '批量填充' })
     const place = dialog.getByRole('button', { name: /^放置 [1-9]\d* 件$/, disabled: false })
     for (const count of [96, 512, 2000]) {
+      if (!(await button('批量填充').isVisible())) await rail('批量生成').click()
       await measure('dialog-open-' + count, async () => {
         await button('批量填充').click()
         await place.waitFor()

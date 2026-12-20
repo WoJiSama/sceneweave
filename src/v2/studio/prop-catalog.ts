@@ -1,4 +1,4 @@
-import { FANTASY_PROP_LABELS, getPackPropLabel, type PropCategory } from '@sceneweave/core'
+import { FANTASY_PROP_LABELS, getPackPropLabel, type PropCategory, type PropModuleKindV2 } from '@sceneweave/core'
 import type { PropCatalogItem } from './studio-types.js'
 
 export type PropCatalogGroup = PropCatalogItem['group']
@@ -10,6 +10,23 @@ export const PROP_GROUP_LABELS: Record<PropCatalogItem['group'], string> = {
   ruins: '遗迹仪式',
   lights: '灯光与火源',
 }
+
+export const PROP_MODULE_LABELS: Readonly<Record<PropModuleKindV2, string>> = {
+  counter: '吧台', bookcase: '书架', shelf: '货架', table: '长桌', fence: '围栏', stall: '摊位',
+  lamp: '两用路灯', sign: '挂招牌', flag: '挂旗', 'flower-box': '壁挂花箱',
+}
+
+const module = (moduleKind: PropModuleKindV2, width: number, depth: number, height: number, group: PropCatalogGroup = 'interior'): PropCatalogItem => ({
+  category: 'generic', moduleKind, label: PROP_MODULE_LABELS[moduleKind], group, keywords: [moduleKind, '施工', '模块'],
+  defaultSizeMm: { width, depth, height }, layer: 'object',
+})
+
+export const PROP_MODULE_PRESETS: readonly PropCatalogItem[] = [
+  module('counter', 1500, 600, 1040), module('bookcase', 1150, 420, 1880), module('shelf', 1250, 530, 1580),
+  module('table', 1750, 740, 760), module('fence', 1800, 175, 980, 'camp'), module('stall', 1800, 880, 2140),
+  module('lamp', 510, 400, 2500, 'lights'), module('sign', 760, 140, 470, 'camp'), module('flag', 810, 185, 1050, 'camp'),
+  module('flower-box', 940, 320, 390, 'nature'),
+]
 
 export const PROP_CATALOG: readonly PropCatalogItem[] = [
   {

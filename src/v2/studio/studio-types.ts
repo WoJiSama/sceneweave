@@ -1,4 +1,4 @@
-import type { Audience, MapTokenPlacementV2, PropCategory, PropGlowV2, PropV2, TacticalGridV2, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
+import type { Audience, MapTokenPlacementV2, PropCategory, PropGlowV2, PropModuleKindV2, PropV2, TacticalGridV2, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
 import type { MapArchiveScope, MapLinkV2, MapLocationV2, MapSummaryV2, StoredMiniature } from '@sceneweave/storage'
 import type { StudioExtensionHost } from './extension-host.js'
 import type { UnderlayImage } from './underlay-import.js'
@@ -37,6 +37,7 @@ export interface StudioAtlasProps {
 
 export interface PropCatalogItem {
   category: PropCategory
+  moduleKind?: PropModuleKindV2
   label: string
   group: 'interior' | 'nature' | 'camp' | 'ruins' | 'lights'
   keywords: string[]

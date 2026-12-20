@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { pointInPolygonMm, resolveFluidSettings, type PointMm, type WorldViewV2 } from '@sceneweave/core'
+import { pointInWaterPolygon, resolveFluidSettings, type PointMm, type WaterEdgeV2, type WaterPolygonV2, type WorldViewV2 } from '@sceneweave/core'
 import { getFluidSurfaceElevationMm } from '@sceneweave/terrain'
 import type { ResourceTracker } from './resource-tracker.js'
 
@@ -83,7 +83,8 @@ export function surfaceNoiseTexture(tracker: ResourceTracker): THREE.DataTexture
 }
 
 interface WaterPolygon {
-  ring: PointMm[]
+  shapes: WaterPolygonV2[]
+  shores: WaterEdgeV2[]
   elevation: number
   minX: number
   minY: number
@@ -101,11 +102,10 @@ export interface SurfaceWaterDetails {
 
 const waterDetails = new WeakMap<WorldViewV2, SurfaceWaterDetails | null>()
 
-function shorelineDistance(point: PointMm, ring: PointMm[]) {
-  if (pointInPolygonMm(point, ring)) return 0
+function shorelineDistance(point: PointMm, shapes: WaterPolygonV2[], shores: WaterEdgeV2[]) {
+  if (shapes.some(shape => pointInWaterPolygon(point, shape))) return 0
   let closest = BANK_MM ** 2
-  for (const [i, a] of ring.entries()) {
-    const b = ring[(i + 1) % ring.length]
+  for (const { startMm: a, endMm: b } of shores) {
     const dx = b.x - a.x, dy = b.y - a.y
     const lengthSquared = dx * dx + dy * dy
     const x = point.x - a.x, y = point.y - a.y
@@ -120,17 +120,22 @@ export function surfaceWaterDetails(view: WorldViewV2): SurfaceWaterDetails | un
   if (view.audience === 'player' && view.privacyMasks.length) return
   const cached = waterDetails.get(view)
   if (cached !== undefined) return cached ?? undefined
-  const polygons: WaterPolygon[] = view.terrainAreas.flatMap(area => {
-    if (area.kind !== 'water' || resolveFluidSettings(area).liquid !== 'water') return []
+  const describe = (shapes: WaterPolygonV2[], shores: WaterEdgeV2[], elevation: number): WaterPolygon => {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-    for (const point of area.polygonMm) {
+    for (const shape of shapes) for (const point of shape.outerMm) {
       minX = Math.min(minX, point.x)
       minY = Math.min(minY, point.y)
       maxX = Math.max(maxX, point.x)
       maxY = Math.max(maxY, point.y)
     }
-    return [{ ring: area.polygonMm, elevation: getFluidSurfaceElevationMm(view, area),
-      minX: minX - BANK_MM, minY: minY - BANK_MM, maxX: maxX + BANK_MM, maxY: maxY + BANK_MM }]
+    return { shapes, shores, elevation, minX: minX - BANK_MM, minY: minY - BANK_MM, maxX: maxX + BANK_MM, maxY: maxY + BANK_MM }
+  }
+  const polygons = view.derivedRelations?.waterRegions?.flatMap(region => region.liquid === 'water'
+    ? [describe(region.polygons, region.shores, region.surfaceElevationMm)] : []) ?? view.terrainAreas.flatMap(area => {
+    if (area.kind !== 'water' || resolveFluidSettings(area).liquid !== 'water') return []
+    const ring = area.polygonMm
+    return [describe([{ outerMm: ring, holesMm: [] }], ring.map((startMm, i) => ({ startMm, endMm: ring[(i + 1) % ring.length] })),
+      getFluidSurfaceElevationMm(view, area))]
   })
   if (!polygons.length) {
     waterDetails.set(view, null)
@@ -144,14 +149,14 @@ export function surfaceWaterDetails(view: WorldViewV2): SurfaceWaterDetails | un
   const step = Math.max(100, spanX / 128, spanY / 128)
   const width = Math.max(2, Math.ceil(spanX / step)), height = Math.max(2, Math.ceil(spanY / step))
   const pixels = new Uint8Array(width * height * 4)
-  for (const { minX: x0, minY: y0, maxX: x1, maxY: y1, elevation, ring } of polygons) {
+  for (const { minX: x0, minY: y0, maxX: x1, maxY: y1, elevation, shapes, shores } of polygons) {
     const i0 = Math.max(0, Math.floor((x0 - minX) / spanX * width))
     const j0 = Math.max(0, Math.floor((y0 - minY) / spanY * height))
     const i1 = Math.min(width, Math.ceil((x1 - minX) / spanX * width))
     const j1 = Math.min(height, Math.ceil((y1 - minY) / spanY * height))
     for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) {
       const point = { x: minX + (i + .5) * spanX / width, y: minY + (j + .5) * spanY / height }
-      const closeness = Math.round(255 * (1 - shorelineDistance(point, ring) / BANK_MM))
+      const closeness = Math.round(255 * (1 - shorelineDistance(point, shapes, shores) / BANK_MM))
       if (!closeness) continue
       const offset = (j * width + i) * 4
       const heightByte = Math.round((elevation - low) / range * 255)

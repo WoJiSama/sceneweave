@@ -31,6 +31,25 @@ export function createModernUrbanPack(): ThemePack3D<typeof THREE, THREE.Object3
     id: 'modern-urban',
     name: '现代都市',
     description: 'Contemporary city blocks with asphalt streets, tiled offices, concrete apartments, streetlights, and urban furnishings.',
+    getRelationStyle: () => ({
+      architecture: 'modern', bridge: 'concrete', gate: 'portal', pier: 'glass', fitting: 'aluminium',
+      frame: '#5e7080', panel: '#bbc0ba', accent: '#92aab3', trim: '#3e505c', light: '#ffddb1', foliage: '#7ea463', foam: '#d6ede9',
+    }),
+    renderRecipe: {
+      roof: { widthMm: 670, courseMm: 460, archMm: 12, tintSpread: .034, profile: 'plate' },
+      surface: {
+        wall: { relief: .39, staining: .24, moss: .1, importedWeight: .16 },
+        stone: { relief: .48, staining: .29, moss: .2, importedWeight: .19 },
+        wood: { relief: .34, staining: .25, moss: .12, importedWeight: .16 },
+        roof: { relief: .24, staining: .17, moss: .07, importedWeight: .16 },
+        terrain: { relief: .45, staining: .36, moss: .3, importedWeight: .21 },
+      },
+      light: { warmTint: '#ffdab2', halo: .29 },
+      water: { reflection: .73, ripple: .24 },
+      air: { plumeTint: '#c6d4d8', moteTint: '#dde3bc', moteDensity: .15, plume: 'steam', motes: 'dust' },
+      canopy: { leafTint: '#85ac66', density: .53 },
+      grade: { coolAmbient: '#b7cfe7', warmSun: '#ffedd0', ambientOcclusion: .4 },
+    },
     getAtmosphere: getModernUrbanAtmosphere,
     fluidStyle: {
       shallow: '#65968c', deep: '#2b5363', foam: '#d7ebf4',
@@ -43,7 +62,7 @@ export function createModernUrbanPack(): ThemePack3D<typeof THREE, THREE.Object3
     getFacadeStyle: style => facadeStyles[style],
     getTownFrontageStyle: () => ({
       windowStyle: 'modern-panel', storeyTrim: 'metal-band', cornerStyle: 'flat-pilaster',
-      terraceRailing: 'iron-bar', stairhouseStyle: 'flat-box',
+      terraceRailing: 'glass-panel', stairhouseStyle: 'flat-box',
     }),
     getBridgeStyle: () => ({ railingStyle: 'metal', stoneAbutments: false }),
     // The utility enclosure has a separate line mesh for its chain-link fence.

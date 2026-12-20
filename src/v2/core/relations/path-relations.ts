@@ -1,5 +1,5 @@
 import polygonClipping, { type Polygon } from 'polygon-clipping'
-import { pointInPolygonMm } from '../audience.js'
+import { pointInPolygonMm, pointInResolvedMask } from '../audience.js'
 import { cleanPointsMm, polygonAreaMm2, roundPointMm } from '../drawing.js'
 import { clampOpeningOnWall, wallLengthMm } from '../topology.js'
 import type {
@@ -20,6 +20,8 @@ import {
   type DerivedRelationRecordV2,
   type ResolvedRelationsConfigV2,
 } from './types.js'
+import { clipWaterPolygon, indexWaterBounds, waterBounds, waterPolygons } from './water.js'
+import { pointInWaterPolygon, type DerivedWaterRegionV2, type WaterPolygonV2 } from './water-types.js'
 
 // Water crossing & bridge/jetty parameters
 const WATER_PROXIMITY_MM = 50
@@ -255,8 +257,28 @@ function pointToPolygonDistMm(x: number, y: number, polygon: readonly PointMm[])
   return best
 }
 
-function waterSurfaceElevationMm(area: TerrainAreaV2): number {
-  return area.fluid?.surfaceElevationMm ?? area.elevationMm
+function waterSearch(waterAreas: readonly TerrainAreaV2[], regions?: readonly DerivedWaterRegionV2[], masks: WorldViewV2['privacyMasks'] = []) {
+  const masksNear = masks.length ? indexWaterBounds(masks.map(mask => ({ bounds: waterBounds(mask.outerMm), polygon: clipWaterPolygon(mask) }))) : undefined
+  const indexed = indexWaterBounds(regions === undefined
+    ? waterAreas.filter(area => area.kind === 'water' && area.polygonMm.length >= 3).flatMap(area => {
+      const authored = { outerMm: area.polygonMm, holesMm: [] }
+      const masks = masksNear?.(waterBounds(area.polygonMm))
+      const pieces = masks?.length ? waterPolygons(polygonClipping.difference(clipWaterPolygon(authored), ...masks.map(item => item.polygon))) : [authored]
+      return pieces.map(polygon => ({ polygon, bounds: waterBounds(polygon.outerMm), sourceId: area.id,
+        level: area.fluid?.surfaceElevationMm ?? area.elevationMm }))
+    })
+    : regions.flatMap(region => region.fragments.flatMap(fragment => fragment.polygons.map(polygon => ({
+      polygon, bounds: waterBounds(polygon.outerMm), sourceId: fragment.sourceId, level: region.surfaceElevationMm,
+    })))))
+  return (point: PointMm) => indexed({ minX: point.x - WATER_PROXIMITY_MM, maxX: point.x + WATER_PROXIMITY_MM,
+    minY: point.y - WATER_PROXIMITY_MM, maxY: point.y + WATER_PROXIMITY_MM }).filter(({ polygon }) => nearWater(point, polygon))
+}
+
+function nearWater(point: PointMm, polygon: WaterPolygonV2): boolean {
+  if (pointInWaterPolygon(point, polygon)) return true
+  const hole = polygon.holesMm.find(ring => pointInPolygonMm(point, ring))
+  if (hole) return hole.some((a, i) => pointToSegmentClosestMm(point.x, point.y, a, hole[(i + 1) % hole.length]).distMm <= WATER_PROXIMITY_MM)
+  return pointToPolygonDistMm(point.x, point.y, polygon.outerMm) <= WATER_PROXIMITY_MM
 }
 
 function segmentIntersectionPoint(a: PointMm, b: PointMm, c: PointMm, d: PointMm): {
@@ -378,18 +400,13 @@ export function solvePathWaterSpansMm(
   roadCenterlineMm: readonly PointMm[],
   waterAreas: readonly TerrainAreaV2[],
 ): PathWaterSpanMm[] {
+  return solveWaterSpans(roadCenterlineMm, waterSearch(waterAreas))
+}
+
+function solveWaterSpans(roadCenterlineMm: readonly PointMm[], waterAt: ReturnType<typeof waterSearch>): PathWaterSpanMm[] {
   const metric = buildPolylineMetric(roadCenterlineMm)
   if (!metric) return []
-  const waters = waterAreas.filter(area => area.kind === 'water' && area.polygonMm.length >= 3)
-  if (waters.length === 0) return []
-
-  const isWet = (sMm: number): boolean => {
-    const pt = samplePolylineAt(metric, sMm)
-    for (const water of waters) {
-      if (pointToPolygonDistMm(pt.x, pt.y, water.polygonMm) <= WATER_PROXIMITY_MM) return true
-    }
-    return false
-  }
+  const isWet = (sMm: number): boolean => waterAt(samplePolylineAt(metric, sMm)).length > 0
 
   const rawIntervals = findPolylineIntervalsMm(metric.lengthMm, isWet, {
     stepMm: WATER_SAMPLE_STEP_MM,
@@ -441,12 +458,9 @@ export function solvePathWaterSpansMm(
     for (let i = 0; i < count; i++) {
       const s = sampleLen === 0 ? span.rawStartMm : span.rawStartMm + (sampleLen * i) / (count - 1)
       const pt = samplePolylineAt(metric, s)
-      for (const water of waters) {
-        if (pointToPolygonDistMm(pt.x, pt.y, water.polygonMm) <= WATER_PROXIMITY_MM) {
-          touching.add(water.id)
-          const surface = waterSurfaceElevationMm(water)
-          if (surface > maxWaterSurfaceMm) maxWaterSurfaceMm = surface
-        }
+      for (const water of waterAt(pt)) {
+        touching.add(water.sourceId)
+        maxWaterSurfaceMm = Math.max(maxWaterSurfaceMm, water.level)
       }
     }
     if (touching.size === 0) continue
@@ -1259,6 +1273,14 @@ export function solvePathAndWallRelations(
   const floorId = view.floor.id
   const floorRoads = view.paths.filter(p => p.kind === 'road' && p.floorId === floorId)
   const floorWaters = view.terrainAreas.filter(a => a.kind === 'water' && a.floorId === floorId)
+  const effectiveWaters = view.derivedRelations?.waterRegions
+  const masks = view.audience === 'player' ? view.privacyMasks : []
+  const atWater = waterSearch(floorWaters, effectiveWaters, masks)
+  const maskedPolygons = masks.map(clipWaterPolygon)
+  const visibleWaterAt: typeof atWater = masks.length
+    ? point => masks.some(mask => pointInResolvedMask(mask, point)) ? [] : atWater(point)
+    : atWater
+  const hasWater = (effectiveWaters ?? floorWaters).length > 0
   const existingBridgeMetrics = view.paths
     .filter(p => p.kind === 'bridge' && p.floorId === floorId)
     .flatMap(p => {
@@ -1277,13 +1299,13 @@ export function solvePathAndWallRelations(
   const bridgeBlockedByRoadId = new Map<Id, ArcIntervalMm[]>()
 
   // 1. Path × Water → Auto Bridge & Jetty
-  if (config.autoBridge && floorWaters.length > 0) {
+  if (config.autoBridge && hasWater) {
     for (const road of floorRoads) {
       if (road.autoBridge === false) continue
       const metric = buildPolylineMetric(road.centerlineMm)
       if (!metric) continue
 
-      const spans = solvePathWaterSpansMm(road.centerlineMm, floorWaters)
+      const spans = solveWaterSpans(road.centerlineMm, visibleWaterAt)
       if (spans.length === 0) continue
 
       const pinned = new Set(road.pinnedRelationKeys ?? [])
@@ -1311,6 +1333,7 @@ export function solvePathAndWallRelations(
           BRIDGE_MIN_WIDTH_MM,
           Math.round(road.widthMm + (intent?.widthDeltaMm ?? DEFAULT_BRIDGE_WIDTH_DELTA_MM)),
         )
+        if (maskedPolygons.length && polygonClipping.intersection(buildLocalRibbonPolygons(centerlineMm, widthMm), maskedPolygons).length) continue
         const railing = intent?.railing ?? (!span.isJetty && spanLen >= BRIDGE_RAILING_MIN_SPAN_MM)
         const packId = intent?.packId !== undefined ? intent.packId : road.packId
         const elevationMm = Math.round(
@@ -1408,12 +1431,12 @@ export function solvePathAndWallRelations(
 
         // Block segments covered by derived bridges/water so stairs don't fight bridges.
         const blocked: ArcIntervalMm[] = [...(bridgeBlockedByRoadId.get(road.id) ?? [])]
-        if (floorWaters.length > 0) {
+        if (hasWater) {
           const waterIntervals = findPolylineIntervalsMm(
             metric.lengthMm,
             s => {
               const pt = samplePolylineAt(metric, s)
-              return floorWaters.some(w => pointToPolygonDistMm(pt.x, pt.y, w.polygonMm) <= WATER_PROXIMITY_MM)
+              return visibleWaterAt(pt).length > 0
             },
             { stepMm: WATER_SAMPLE_STEP_MM, toleranceMm: WATER_REFINE_TOL_MM },
           )

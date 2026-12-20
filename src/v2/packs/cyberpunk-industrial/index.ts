@@ -35,6 +35,25 @@ export function createCyberpunkIndustrialPack(): ThemePack3D<typeof THREE, THREE
     id: 'cyberpunk-industrial',
     name: '工业赛博朋克',
     description: 'Rain-slicked dockyards with riveted steel, cyan coolant, and sodium-amber work lights.',
+    getRelationStyle: () => ({
+      architecture: 'utility', bridge: 'grating', gate: 'airlock', pier: 'steel', fitting: 'conduit',
+      frame: '#3a515e', panel: '#617986', accent: '#f6a741', trim: '#263845', light: '#ffb865', foliage: '#519384', foam: '#b2efff',
+    }),
+    renderRecipe: {
+      roof: { widthMm: 590, courseMm: 410, archMm: 27, tintSpread: .065, profile: 'plate' },
+      surface: {
+        wall: { relief: .62, staining: .57, moss: .12, importedWeight: .19 },
+        stone: { relief: .62, staining: .49, moss: .26, importedWeight: .18 },
+        wood: { relief: .31, staining: .34, moss: .16, importedWeight: .18 },
+        roof: { relief: .51, staining: .51, moss: .1, importedWeight: .24 },
+        terrain: { relief: .59, staining: .46, moss: .27, importedWeight: .24 },
+      },
+      light: { warmTint: '#ffaa65', halo: .62 },
+      water: { reflection: .82, ripple: .29 },
+      air: { plumeTint: '#bcdfe2', moteTint: '#68ded9', moteDensity: .31, plume: 'steam', motes: 'dust' },
+      canopy: { leafTint: '#679c81', density: .57 },
+      grade: { coolAmbient: '#8cbee4', warmSun: '#eeaf7b', ambientOcclusion: .57 },
+    },
     getAtmosphere: getCyberpunkAtmosphere,
     fluidStyle: {
       shallow: '#438c91', deep: '#1c405c', foam: '#9ddcfc',
@@ -47,7 +66,7 @@ export function createCyberpunkIndustrialPack(): ThemePack3D<typeof THREE, THREE
     getFacadeStyle: style => facadeStyles[style],
     getTownFrontageStyle: () => ({
       windowStyle: 'modern-panel', storeyTrim: 'metal-band', cornerStyle: 'flat-pilaster',
-      terraceRailing: 'iron-bar', stairhouseStyle: 'flat-box',
+      terraceRailing: 'pipe-rail', stairhouseStyle: 'flat-box',
     }),
     getBridgeStyle: () => ({ railingStyle: 'metal', stoneAbutments: false }),
     canShareSeededModel: prop => prop.category !== 'generic' && !litProps.has(prop.category),

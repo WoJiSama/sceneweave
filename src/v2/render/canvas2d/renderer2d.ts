@@ -1,5 +1,5 @@
-import { bridgeRailIds, getTacticalGrid, getTokenFootprintMm, hexCellCenterMm, hexCellCornersMm, isLayerHidden, isLayerLocked, measurePathDeckMm, projectFluidCenterlineMm,
-  pointInPolygonMm, pointInResolvedMask, propRotationAxes, resolveEntityPackId, resolveVisuals, transformPropSightlinesToWorldMm, withFloorHeightfield } from '@sceneweave/core'
+import { bridgeRailIds, effectiveFluidBridgeProfile, getTacticalGrid, getTokenFootprintMm, hexCellCenterMm, hexCellCornersMm, isLayerHidden, isLayerLocked, measurePathDeckMm, projectFluidCenterlineMm,
+  pointInPolygonMm, pointInResolvedMask, pointInWaterPolygon, projectEditorView, propFixtureGlow, propGlowPoint, propRotationAxes, resolveEntityPackId, resolveVisuals, transformPropSightlinesToWorldMm, withFloorHeightfield } from '@sceneweave/core'
 import type {
   ArtStyle2D, BoundsMm, DerivedJunctionV2, EmbeddedAssetV2, Id, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
   PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TownRoofTone, WallV2, WorldViewV2,
@@ -13,7 +13,9 @@ import { spriteBatch } from './sprite-batch.js'
 import { grassPainter, type GrassTuft } from './grass-paint.js'
 import type { EnvironmentMotion2D } from './environment-motion.js'
 import { canvasFluidField, paintFluid } from './fluid-paint.js'
+import { drawWaterRelations2D, traceWaterFragment } from './water-relations-paint.js'
 import { drawNaturalGround2D, paintRainFilm } from './natural-paint.js'
+import { drawModuleSymbol, hasModuleSymbol, type ModuleAppearance } from './prop-relations-paint.js'
 import type { HitResult2D } from './editor2d.js'
 import type { SnapGuide2D } from './snap2d.js'
 import { boundsOfPlanPoints, MIN_INDEXED_ITEMS, overlapBounds, pointBounds, spatialQuery } from './spatial-index2d.js'
@@ -43,7 +45,7 @@ export interface CanvasOverlayDrawContextV2 {
 
 export type CanvasOverlayDrawerV2 = (context: CanvasOverlayDrawContextV2) => void
 
-export type PropAppearance2D = Pick<PropV2, 'category' | 'packId' | 'rotationDeg' | 'mirrored' | 'sizeMm' | 'positionMm' | 'scale' | 'textureAssetId' | 'tint' | 'token'>
+export type PropAppearance2D = ModuleAppearance & Pick<PropV2, 'packId' | 'sizeMm' | 'scale'>
 
 export interface SelectionHandle2D {
   kind: 'vertex' | 'midpoint' | 'start' | 'end' | 'opening-edge' | 'rotation' | 'scale'
@@ -792,7 +794,9 @@ function drawTerrain(ctx: Context, view: WorldViewV2, area: TerrainAreaV2, style
     }
   }
   ctx.beginPath()
-  trace(ctx, area.polygonMm, true)
+  const fragment = traceWaterFragment(ctx, view, area)
+  if (fragment === false) { ctx.restore(); return }
+  if (fragment === undefined) trace(ctx, area.polygonMm, true)
   const fluid = area.kind === 'water' ? canvasFluidField(view).profile(area) : undefined
   ctx.globalAlpha = 1
   if (tactical && area.kind === 'ground') {
@@ -1067,7 +1071,7 @@ function drawRoadJunctions(ctx: Context, junctions: readonly DerivedJunctionV2[]
 
 function drawBridge(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number, visible: BoundsMm, sun: ReturnType<typeof mapLight>,
   paths: readonly PathV2[], rails: readonly PropV2[], surface?: SurfaceArtwork2D, isJetty = false,
-  waterAreas?: readonly TerrainAreaV2[]): void {
+  inWater?: (point: PointMm) => boolean): void {
   const palette = palettes[style]
   const timber = path.material === 'bridge-timber'
   const showPlanks = timber || isJetty
@@ -1174,8 +1178,7 @@ function drawBridge(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: number
     const sections = measurePathDeckMm(path)?.corners
     if (sections && sections.length >= 2) {
       const first = sections[0], last = sections[sections.length - 1]
-      const inWater = (pt: PointMm) => Boolean(waterAreas?.some(area => pointInPlanPolygon(pt, area.polygonMm)))
-      const firstWet = inWater(first.center), lastWet = inWater(last.center)
+      const firstWet = inWater?.(first.center), lastWet = inWater?.(last.center)
       const tipEnds = firstWet && lastWet ? [first, last]
         : firstWet ? [first]
           : [last]
@@ -1830,11 +1833,14 @@ const PROP_SHADOW_TRAVEL_MM = 850
 const PROP_SHADOW_SCALE = 0.69
 
 // Radius covers every rotation, including oversized artwork, shifted shadows and token bases.
-export const queryProps = spatialQuery<PropV2>((prop, gridSizeMm) => {
+export const queryProps = spatialQuery<WorldViewV2['props'][number]>((prop, gridSizeMm) => {
   const { width, depth } = propFootprint(prop)
   const token = prop.token && getTokenFootprintMm(prop.token, { sizeMm: gridSizeMm })
-  const radius = Math.max(Math.hypot(width, depth) * 0.7 + (isWindTree(prop) ? 3500 : PROP_SHADOW_TRAVEL_MM),
+  let radius = Math.max(Math.hypot(width, depth) * 0.7 + (isWindTree(prop) ? 3500 : PROP_SHADOW_TRAVEL_MM),
     token ? Math.hypot(token.width, token.depth) / 2 : 0)
+  if (prop.joint) for (const joint of Object.values(prop.joint.ends)) {
+    for (const point of joint.polygonMm ?? []) radius = Math.max(radius, Math.hypot(point.x - prop.positionMm.x, point.y - prop.positionMm.y))
+  }
   return pointBounds(prop.positionMm, radius)
 })
 
@@ -1975,7 +1981,11 @@ function createExportTextures() {
 
 function paintProp(ctx: Context, prop: PropAppearance2D, style: ArtStyle2D, width: number, depth: number,
   image?: HTMLImageElement | HTMLCanvasElement, docPackId = 'fantasy-medieval'): void {
-  if (drawableThumbnail(image)) {
+  if (hasModuleSymbol(prop)) {
+    const c = palettes[style], theme = townTheme2D(resolveEntityPackId(prop.packId, docPackId))
+    drawModuleSymbol(ctx, prop, width, depth, style === 'lineArt' ? { wood: c.wood, lightWood: c.lightWood,
+      metal: c.metal, cargo: c.paper, lamp: c.paper, ink: c.ink, leaf: c.leaf } : { ...theme, ink: c.ink, leaf: c.leaf }, style === 'lineArt')
+  } else if (drawableThumbnail(image)) {
     ctx.save()
     if (style === 'lineArt') ctx.filter = 'grayscale(1) contrast(1.2)'
     ctx.drawImage(image, -width / 2, -depth / 2, width, depth)
@@ -2037,7 +2047,7 @@ function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DO
   const style = view.environment.artStyle2D
   const { width, depth } = propFootprint(prop)
   const thumbnail = image ?? opts.bakedPropThumbnails?.get(prop.id)
-  const small = editor && Math.max(width, depth) <= pixel * 22 && !prop.token && !thumbnail && !prop.tint
+  const small = editor && Math.max(width, depth) <= pixel * 22 && !prop.token && !thumbnail && !prop.tint && !hasModuleSymbol(prop)
     && ctx.canvas?.ownerDocument && style !== 'lineArt'
   if ((!small || !isWindTree(prop)) && style !== 'lineArt') drawPropShadow(ctx, prop, view, sun, opts.transparentBackground)
   ctx.save()
@@ -2526,12 +2536,13 @@ const defaultGlows: Partial<Record<PropCategory, PropGlowV2>> = {
 }
 
 function getPropGlow(prop: PropV2): PropGlowV2 | null | undefined {
-  return prop.glow === undefined ? defaultGlows[prop.category] : prop.glow
+  const glow = propFixtureGlow(prop)
+  return glow === undefined ? defaultGlows[prop.category] : glow
 }
 
-const queryPropGlows = spatialQuery<PropV2>(prop => {
+const queryPropGlows = spatialQuery<WorldViewV2['props'][number]>(prop => {
   const glow = getPropGlow(prop)
-  if (glow && glow.radiusMm > 0 && glow.intensity > 0) return pointBounds(prop.positionMm, glow.radiusMm)
+  if (glow && glow.radiusMm > 0 && glow.intensity > 0) return pointBounds(propGlowPoint(prop), glow.radiusMm)
 })
 
 function lightGradient(ctx: Context, x: number, y: number, radius: number, color: string) {
@@ -2648,7 +2659,8 @@ function drawAtmosphere(ctx: Context, view: WorldViewV2, visible: BoundsMm, tran
     }
     for (const prop of glows) {
       const glow = getPropGlow(prop)
-      if (glow && !maskedForPlayer(view, prop.positionMm)) drawLight(target, prop.positionMm, glow, strength, reach, !!motion)
+      const position = propGlowPoint(prop)
+      if (glow && !maskedForPlayer(view, position)) drawLight(target, position, glow, strength, reach, !!motion)
     }
     for (const lamp of windowLights(view)) {
       if (!maskedForPlayer(view, lamp.positionMm) && nearBounds(lamp.positionMm, visible, lamp.radiusMm)) {
@@ -3417,9 +3429,9 @@ export function visibleLayerView2D(view: WorldViewV2): WorldViewV2 {
   const layers = view.layers
   if (view.audience !== 'gm' || !layers?.some(layer => !layer.visible)) return view
   const visible = (entity: { layerId?: Id }) => !isLayerHidden(layers, entity.layerId)
-  return { ...view, layers: layers.filter(layer => layer.visible), rooms: view.rooms.filter(visible), walls: view.walls.filter(visible),
-    terrainAreas: view.terrainAreas.filter(visible), paths: view.paths.filter(visible), props: view.props.filter(visible),
-    lights: view.lights.filter(visible), notes: view.notes.filter(visible) }
+  return projectEditorView(view, source => ({ ...source, layers: layers.filter(layer => layer.visible), rooms: source.rooms.filter(visible),
+    walls: source.walls.filter(visible), terrainAreas: source.terrainAreas.filter(visible), paths: source.paths.filter(visible),
+    props: source.props.filter(visible), lights: source.lights.filter(visible), notes: source.notes.filter(visible) }))
 }
 
 export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldViewV2, viewport: Viewport2D,
@@ -3628,6 +3640,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       ctx.restore()
     }
     for (let i = firstFeature; i < terrain.length; i++) paintArea(terrain[i])
+    drawWaterRelations2D(ctx, view, style, pixel, visible)
     let trees: ReturnType<EnvironmentMotion2D['prepare']>
     if (environmentVisible) {
       const grass = tufts?.length && !underlayImage ? grassPainter(tufts, view.floor.nature!.grass, style, pixel, local) : undefined
@@ -3644,12 +3657,16 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       drawRoadJunctions(ctx, view.derivedRelations.junctions, style, visible, surfaceArtwork)
     }
     const rails = paths.some(path => path.kind === 'bridge') ? props.filter(p => p.category === 'bridge-rail') : []
-    const waterAreas = view.derivedRelations && paths.some(path => view.derivedRelations?.byEntityId[path.id]?.kind === 'path-water-jetty')
-      ? terrain.filter(area => area.kind === 'water') : undefined
+    const isJettyPath = (path: PathV2) => effectiveFluidBridgeProfile(view, path) === 'jetty'
+    const touchesWater = paths.some(path => isJettyPath(path))
+      ? (point: PointMm) => view.derivedRelations?.waterRegions
+        ? view.derivedRelations.waterRegions.some(region => region.polygons.some(polygon => pointInWaterPolygon(point, polygon)))
+        : terrain.some(area => area.kind === 'water' && pointInPlanPolygon(point, area.polygonMm))
+      : undefined
     for (const path of paths) {
       if (path.kind === 'bridge') {
-        const isJetty = view.derivedRelations?.byEntityId[path.id]?.kind === 'path-water-jetty'
-        drawBridge(ctx, path, style, pixel, visible, sun, view.paths, rails, surfaceArtwork(path.surfaceAssetRef), isJetty, waterAreas)
+        const isJetty = isJettyPath(path)
+        drawBridge(ctx, path, style, pixel, visible, sun, view.paths, rails, surfaceArtwork(path.surfaceAssetRef), isJetty, touchesWater)
       }
     }
     if (environmentVisible) {

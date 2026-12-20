@@ -3,6 +3,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { resolveBuildingProfile, type FrontageV2, type RoomV2, type TownFrontageStyle3D, type WallV2, type WorldViewV2 } from '@sceneweave/core'
 import type { PlanPoint, PlanRing, RegisterExteriorLight } from './architecture.js'
 import { isPackAssetInstalled, mountArchAsset, mountPairedArchAssets } from './arch-assets.js'
+import { relationGlassFor } from './relation-building-details.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
 export interface TownArchContext {
@@ -653,6 +654,52 @@ export function addTownTerrace(group: THREE.Group, plan: TownRoomPlan, palette: 
       const length = right - left
       if (length < 0.14) continue
       const center = (right + left) / 2
+      if (style?.terraceRailing === 'glass-panel' && arch) {
+        const count = Math.max(1, Math.min(32, Math.ceil(length / 1.46)))
+        const width = length / count
+        const glass = relationGlassFor(arch.tracker)
+        pieces.box('town-terrace-glass-top', palette.iron, [length + .07, .06, .056],
+          frame.point(center, y + .93, -.14), frame.angle)
+        for (let index = 0; index < count; index++) {
+          const x = left + (index + .5) * width
+          pieces.box('town-terrace-glass-panel', glass, [Math.max(.05, width - .046), .76, .027],
+            frame.point(x, y + .49, -.14), frame.angle, false)
+        }
+        for (let index = 0; index <= count; index++) {
+          const x = left + index * width
+          pieces.box('town-terrace-glass-post', palette.iron, [.053, .93, .057], frame.point(x, y + .465, -.14), frame.angle)
+        }
+        continue
+      }
+      if (style?.terraceRailing === 'pipe-rail' || style?.terraceRailing === 'rope-rail') {
+        const isRope = style.terraceRailing === 'rope-rail'
+        const finish = isRope ? palette.beam ?? palette.trim : palette.iron
+        const count = Math.max(1, Math.min(64, Math.ceil(length / (isRope ? .88 : 1.39))))
+        const width = length / count
+        for (let index = 0; index <= count; index++) {
+          const x = left + index * width
+          const post = new THREE.CylinderGeometry(isRope ? .059 : .036, isRope ? .073 : .038, .94, 7)
+            .translate(...frame.point(x, y + .47, -.14))
+          pieces.add('town-terrace-rail-post', finish, post)
+        }
+        for (const height of [.39, .84]) {
+          if (!isRope) {
+            const tube = new THREE.CylinderGeometry(.028, .028, length + .065, 7).rotateZ(Math.PI / 2).rotateY(frame.angle)
+              .translate(...frame.point(center, y + height, -.14))
+            pieces.add('town-terrace-pipe-rail', finish, tube)
+            continue
+          }
+          const run = width / 2, sag = Math.min(.095, run * .3)
+          for (let index = 0; index < count; index++) for (const sign of [-1, 1]) {
+            const x = left + (index + .5) * width + sign * run / 2
+            const geometry = new THREE.CylinderGeometry(.023, .023, Math.hypot(run, sag), 6)
+              .rotateZ(Math.PI / 2 + sign * Math.atan2(sag, run)).rotateY(frame.angle)
+              .translate(...frame.point(x, y + height - sag / 2, -.14))
+            pieces.add('town-terrace-rope-rail', palette.trim, geometry)
+          }
+        }
+        continue
+      }
       if (style?.terraceRailing === 'stone-parapet') {
         pieces.box('town-terrace-parapet', palette.groundDado?.material ?? palette.wall.material, [length + 0.08, 0.69, 0.22],
           frame.point(center, y + 0.345, -0.14), frame.angle)

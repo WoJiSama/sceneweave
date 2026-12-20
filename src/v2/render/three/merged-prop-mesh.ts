@@ -1,5 +1,6 @@
 import * as THREE from 'three'
-import { plainLampShader } from './lamp-shadows.js'
+import { lampAtlasId, plainLampShader } from './lamp-shadows.js'
+import { mergedSurfaceDetail } from './surface-detail.js'
 
 export type MergedPropMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
 
@@ -13,7 +14,7 @@ const fixedFields = Object.keys(defaults).filter(key => !keyFields.has(key)) as 
 function isMergeMaterial(material: THREE.Material, stable = false): material is THREE.MeshStandardMaterial {
   if (Object.getPrototypeOf(material) !== THREE.MeshStandardMaterial.prototype || !(material instanceof THREE.MeshStandardMaterial)
     || material.alphaHash || material.wireframe || material.alphaTest !== 0 || material.opacity !== 1
-    || !plainLampShader(material)
+    || !(plainLampShader(material) || stable && mergedSurfaceDetail(material))
     || material.onBeforeRender !== THREE.Material.prototype.onBeforeRender) return false
   if (Object.keys(material.defines ?? {}).length !== 1 || material.defines?.STANDARD !== '') return false
   for (const field of fixedFields) {
@@ -63,7 +64,8 @@ export function mergePropMeshKey(mesh: THREE.Mesh<THREE.BufferGeometry, THREE.Ma
   if (!isMergeMaterial(material, stable)) return
   const { map, bumpMap, roughnessMap, bumpScale } = material
   if ((map || bumpMap || roughnessMap) && !geometry.hasAttribute('uv')) return
-  return [material.customProgramCacheKey(), +!!geometry.index, +geometry.hasAttribute('uv'), +bakeTint,
+  return [material.customProgramCacheKey(), lampAtlasId(material), mergedSurfaceDetail(material)?.uniformKey,
+    +!!geometry.index, +geometry.hasAttribute('uv'), +bakeTint,
     map?.id, bumpMap?.id, roughnessMap?.id, bumpScale, ...varyingFields.map(field => material[field])].join('/')
 }
 
@@ -146,6 +148,11 @@ export function buildMergedPropMesh(members: MergeMember[]): MergedPropMesh {
   const vertices = members.reduce((n, m) => n + m.geometry.getAttribute('position').count, 0)
   const geometry = new THREE.BufferGeometry()
   const color = new THREE.BufferAttribute(new Float32Array(vertices * 3), 3)
+  // A merged mesh is in world space. Preserve local positions for the wood
+  // shader, including after the individual pieces rotate, move or sway.
+  const local = mergedSurfaceDetail(source.material)?.worldGrain === false
+    ? new THREE.BufferAttribute(new Float32Array(vertices * 3), 3) : undefined
+  if (local) geometry.setAttribute('swOriginalPosition', local)
   const uv = source.geometry.hasAttribute('uv') && new THREE.BufferAttribute(new Float32Array(vertices * 2), 2)
   const indices = source.geometry.index && new Uint16Array(members.reduce((n, m) => n + m.geometry.index!.count, 0))
   geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertices * 3), 3))
@@ -157,6 +164,7 @@ export function buildMergedPropMesh(members: MergeMember[]): MergedPropMesh {
   for (const { geometry: part, material, matrix } of members) {
     const count = part.getAttribute('position').count
     writeTransform(geometry, offset, part, matrix)
+    if (local) local.set(part.getAttribute('position').array, offset * 3)
     if (uv) uv.set(part.getAttribute('uv').array, offset * 2)
     if (indices && part.index) {
       for (let i = 0; i < part.index.count; i++) indices[cursor++] = part.index.getX(i) + offset
@@ -172,11 +180,12 @@ export function buildMergedPropMesh(members: MergeMember[]): MergedPropMesh {
     offset += count
   }
   let material = source.material
-  if (!material.vertexColors || material.color.r !== 1 || material.color.g !== 1 || material.color.b !== 1) {
+  if (local || !material.vertexColors || material.color.r !== 1 || material.color.g !== 1 || material.color.b !== 1) {
     material = source.material.clone()
     material.color.setScalar(1)
     material.vertexColors = true
-    // Three does not clone program hooks. These have passed plainLampShader.
+    if (local) material.defines = { ...source.material.defines, SW_BATCH_LOCAL_GRAIN: '' }
+    // Three does not clone the verified surface and lamp program hooks.
     material.onBeforeCompile = source.material.onBeforeCompile
     material.customProgramCacheKey = source.material.customProgramCacheKey
   }

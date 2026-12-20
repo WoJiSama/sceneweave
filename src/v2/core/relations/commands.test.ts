@@ -8,13 +8,10 @@ import { parseWorldBlueprint } from '../validate.js'
 import type {
   EmbeddedAssetV2,
   FrontageV2,
-  OpeningV2,
   PathV2,
   PointMm,
   WorldDocumentV2,
-  WorldViewV2,
 } from '../world.js'
-import type { DerivedRelationRecordV2 } from './types.js'
 
 const GROUND = 'ground'
 
@@ -58,20 +55,6 @@ function makeRoad(store: WorldStore, centerlineMm: PointMm[], patch: Partial<Pat
     visibility: 'public',
     ...patch,
   }))
-}
-
-function makeViewWith(
-  doc: WorldDocumentV2,
-  mutate: (view: WorldViewV2) => void,
-): WorldViewV2 {
-  const base = filterWorldForAudience(doc, 'gm', GROUND)
-  const view: WorldViewV2 = {
-    ...base,
-    walls: base.walls.map(w => ({ ...w, openings: [...w.openings] })),
-    paths: base.paths.map(p => ({ ...p, centerlineMm: [...p.centerlineMm] })),
-  }
-  mutate(view)
-  return view
 }
 
 function findWallOnSegment(doc: WorldDocumentV2, a: PointMm, b: PointMm) {
@@ -306,33 +289,11 @@ describe('pinDerivedRelation & unpinDerivedRelation', () => {
     const southWall = required(findWallOnSegment(store.getSnapshot(), { x: 1000, y: 5000 }, { x: 5000, y: 5000 }))
     expect(store.updateDerivedStyleIntent({ kind: 'room', id: roomId }, 'door', { style: 'double', widthMm: 1200 })).toBe(true)
 
+    makeRoad(store, [{ x: 500, y: 6000 }, { x: 10000, y: 6000 }])
+    store.setWorldRelations({ enabled: true })
     const beforePin = store.getSnapshot()
-    const derivedOpening: OpeningV2 = {
-      id: 'derived-door-1',
-      wallId: southWall.id,
-      kind: 'door',
-      centerOffsetMm: 2000,
-      widthMm: 1200,
-      sillMm: 0,
-      heightMm: 2100,
-      state: 'closed',
-      locked: false,
-      secret: false,
-      revealed: false,
-      style: 'double',
-    }
-    const record: DerivedRelationRecordV2 = {
-      key: `room-door:${roomId}:road-1`,
-      kind: 'room-road-door',
-      entityId: derivedOpening.id,
-      wallId: southWall.id,
-      sourceIds: [roomId, 'road-1'],
-      intentOwner: { kind: 'room', id: roomId },
-    }
-    const view = makeViewWith(beforePin, v => {
-      const vw = v.walls.find(w => w.id === southWall.id)!
-      vw.openings.push(derivedOpening)
-    })
+    const view = filterWorldForAudience(beforePin, 'gm')
+    const record = required(view.derivedRelations?.records.find(item => item.kind === 'room-road-door'))
 
     const pinnedId = required(store.pinDerivedRelation(record, view, { secret: true, revealed: false, locked: true }))
     const afterPin = store.getSnapshot()
@@ -369,39 +330,13 @@ describe('pinDerivedRelation & unpinDerivedRelation', () => {
     const wallId = required(store.addWall({ floorId: GROUND, startMm: { x: 1000, y: 4000 }, endMm: { x: 9000, y: 4000 } }))
     expect(store.updateDerivedStyleIntent({ kind: 'wall', id: wallId }, 'arch', { style: 'archway', widthMm: 1800 })).toBe(true)
 
+    makeRoom(store, rect(200, 2400, 3000, 5200))
+    makeRoad(store, [{ x: 5000, y: 1000 }, { x: 5000, y: 8000 }])
+    expect(store.setWorldRelations({ enabled: true, autoRoadDoor: false })).toBe(true)
     const beforePin = store.getSnapshot()
-    const record: DerivedRelationRecordV2 = {
-      key: `arch:${wallId}:road-1`,
-      kind: 'path-wall-archway',
-      entityId: 'derived-arch-1',
-      wallId: 'clipped-wall-fragment-99',
-      sourceIds: [wallId, 'road-1'],
-      intentOwner: { kind: 'wall', id: wallId },
-    }
-    const view = makeViewWith(beforePin, v => {
-      const baseWall = v.walls.find(w => w.id === wallId)!
-      v.walls = v.walls.filter(w => w.id !== wallId)
-      v.walls.push({
-        ...baseWall,
-        id: 'clipped-wall-fragment-99',
-        startMm: { x: 3000, y: 4000 },
-        endMm: { x: 9000, y: 4000 },
-        openings: [{
-          id: 'derived-arch-1',
-          wallId: 'clipped-wall-fragment-99',
-          kind: 'door',
-          centerOffsetMm: 2000, // world x = 5000 -> doc wall offset = 4000
-          widthMm: 1800,
-          sillMm: 0,
-          heightMm: 2400,
-          state: 'open',
-          locked: false,
-          secret: false,
-          revealed: false,
-          style: 'archway',
-        }],
-      })
-    })
+    const view = filterWorldForAudience(beforePin, 'gm')
+    const record = required(view.derivedRelations?.records.find(item => item.kind === 'path-wall-archway'))
+    expect(record.wallId).not.toBe(wallId)
 
     const pinnedId = required(store.pinDerivedRelation(record, view))
     const wall = store.getSnapshot().walls.find(w => w.id === wallId)!
@@ -433,28 +368,12 @@ describe('pinDerivedRelation & unpinDerivedRelation', () => {
       { material: 'bridge-timber', railing: true, widthDeltaMm: 300 },
     )).toBe(true)
 
+    store.addTerrainArea({ floorId: GROUND, kind: 'water', polygonMm: rect(6400, 3000, 9600, 7000),
+      visibility: 'public', priority: 1, elevationMm: -600, material: 'water-stream' })
+    store.setWorldRelations({ enabled: true })
     const beforePin = store.getSnapshot()
-    const derivedBridge: PathV2 = {
-      id: 'derived-bridge-1',
-      floorId: GROUND,
-      kind: 'bridge',
-      centerlineMm: [{ x: 6000, y: 5000 }, { x: 10000, y: 5000 }],
-      widthMm: 1900,
-      elevationMm: 200,
-      railing: true,
-      material: 'bridge-timber',
-      visibility: 'public',
-    }
-    const record: DerivedRelationRecordV2 = {
-      key: `bridge:${roadId}:water-1`,
-      kind: 'path-water-bridge',
-      entityId: derivedBridge.id,
-      sourceIds: [roadId, 'water-1'],
-      intentOwner: { kind: 'path', id: roadId },
-    }
-    const view = makeViewWith(beforePin, v => {
-      v.paths.push(derivedBridge)
-    })
+    const view = filterWorldForAudience(beforePin, 'gm')
+    const record = required(view.derivedRelations?.records.find(item => item.kind === 'path-water-bridge'))
 
     const bridgeId = required(store.pinDerivedRelation(record, view, { widthMm: 2200 }))
     const afterPin = store.getSnapshot()
@@ -492,32 +411,11 @@ describe('pinDerivedRelation & unpinDerivedRelation', () => {
     const partyWall = required(store.getSnapshot().walls.find(w => w.roomIds.length === 2))
     expect(store.setRoomFusionMode(r1, 'party-door')).toBe(true)
 
+    store.setWorldRelations({ enabled: true })
     const beforePin = store.getSnapshot()
-    const record: DerivedRelationRecordV2 = {
-      key: `fusion-door:${r1}+${r2}`,
-      kind: 'room-room-fusion',
-      entityId: 'derived-party-door-1',
-      wallId: partyWall.id,
-      sourceIds: [r1, r2],
-      intentOwner: { kind: 'room', id: r1 },
-      mode: 'party-door',
-    }
-    const view = makeViewWith(beforePin, v => {
-      v.walls.find(w => w.id === partyWall.id)!.openings.push({
-        id: 'derived-party-door-1',
-        wallId: partyWall.id,
-        kind: 'door',
-        centerOffsetMm: 2000,
-        widthMm: 900,
-        sillMm: 0,
-        heightMm: 2100,
-        state: 'closed',
-        locked: false,
-        secret: false,
-        revealed: false,
-        style: 'single',
-      })
-    })
+    const view = filterWorldForAudience(beforePin, 'gm')
+    const record = required(view.derivedRelations?.records.find(item => item.kind === 'room-room-fusion' && item.wallId))
+    expect(record.sourceIds).toEqual(expect.arrayContaining([r1, r2]))
 
     const openingId = required(store.pinDerivedRelation(record, view))
     const afterPin = store.getSnapshot()
@@ -542,6 +440,170 @@ describe('pinDerivedRelation & unpinDerivedRelation', () => {
     expect(store.unpinDerivedRelation(record.intentOwner, record.key)).toBe(true)
     expect(store.getSnapshot().walls.find(w => w.id === partyWall.id)!.pinnedRelationKeys).toBeUndefined()
     expect(store.getSnapshot().walls.find(w => w.id === partyWall.id)!.openings).toHaveLength(1)
+  })
+
+  it.each([true, false])('restores current and legacy party doors from the wall with relations enabled=%s', enabled => {
+    const store = new WorldStore(createBlankWorld({ theme: 'outdoor', widthMm: 20000, heightMm: 20000 }))
+    const { roomId } = makeRoom(store, rect(1000, 1000, 5000, 5000))
+    makeRoom(store, rect(5000, 1000, 9000, 5000))
+    store.setRoomFusionMode(roomId, 'party-door')
+    store.setWorldRelations({ enabled: true })
+    const view = filterWorldForAudience(store.getSnapshot(), 'gm')
+    const record = required(view.derivedRelations?.records.find(r => r.kind === 'room-room-fusion' && r.wallId))
+    const id = required(store.pinDerivedRelation(record, view))
+    if (!enabled) store.setWorldRelations({ enabled: false })
+    const pinned = store.getSnapshot()
+    const wall = required(pinned.walls.find(w => w.id === record.wallId))
+    const owner = { kind: 'wall' as const, id: wall.id }
+    expect(wall.openings[0].pinnedSource).toEqual({ ...owner, key: record.key })
+    for (const legacy of [false, true]) {
+      const doc = structuredClone(pinned)
+      const opening = required(doc.walls.flatMap(w => w.openings).find(o => o.id === id))
+      if (legacy) opening.pinnedSource = { kind: 'room', id: roomId, key: record.key }
+      const copy = new WorldStore(parseWorldBlueprint(doc))
+      const before = copy.getSnapshot()
+      expect(copy.restoreAutoOpening(owner, record.key)).toBe(true)
+      const restored = copy.getSnapshot()
+      const shared = required(restored.walls.find(w => w.id === wall.id))
+      expect(shared.pinnedRelationKeys).toBeUndefined()
+      expect(shared.openings).toHaveLength(0)
+      expect(!!filterWorldForAudience(restored, 'gm').derivedRelations?.records.some(r => r.key === record.key)).toBe(enabled)
+      roundTrip(copy, before)
+    }
+  })
+
+  it('rejects public pins whose derived geometry uses GM-only inputs', () => {
+    const cases = [
+      'bridge', 'archway', 'room-door',
+    ] as const
+    for (const kind of cases) {
+      const store = new WorldStore(createBlankWorld({ theme: 'outdoor', widthMm: 20000, heightMm: 20000 }))
+      if (kind === 'bridge') {
+        makeRoad(store, [{ x: 1000, y: 4000 }, { x: 14000, y: 4000 }])
+        store.addTerrainArea({ floorId: GROUND, kind: 'water', polygonMm: rect(4500, 2600, 9500, 7200),
+          visibility: 'gm', priority: 1, elevationMm: -300, material: 'water-stream' })
+      } else {
+        const roadId = makeRoad(store, [{ x: 1000, y: 4000 }, { x: 14000, y: 4000 }], { visibility: 'gm' })
+        if (kind === 'archway') {
+          const wallId = required(store.addWall({ floorId: GROUND, startMm: { x: 6500, y: 500 }, endMm: { x: 6500, y: 9000 }, heightMm: 3000 }))
+          expect(store.updateDerivedStyleIntent({ kind: 'wall', id: wallId }, 'arch', { style: 'archway', widthMm: 1800 })).toBe(true)
+        } else {
+          expect(store.addRoom({ floorId: GROUND, polygonMm: rect(3600, 5100, 8900, 9600) })).toBeTruthy()
+        }
+        void roadId
+      }
+      expect(store.setWorldRelations({ enabled: true })).toBe(true)
+      const before = store.getSnapshot()
+      const gm = filterWorldForAudience(before, 'gm')
+      const player = filterWorldForAudience(before, 'player')
+      const expectedKind = kind === 'bridge' ? 'path-water-bridge' : kind === 'archway' ? 'path-wall-archway' : 'room-road-door'
+      const record = required(gm.derivedRelations?.records.find(item => item.kind === expectedKind))
+      expect(player.derivedRelations?.records.some(item => item.key === record.key)).toBe(false)
+      expect(store.pinDerivedRelation(record, gm)).toBeNull()
+      expect(store.getSnapshot()).toEqual(before)
+    }
+  })
+
+  it('permits a legitimate GM-only room door and preserves its audience boundary', () => {
+    const store = new WorldStore(createBlankWorld({ theme: 'outdoor', widthMm: 20000, heightMm: 20000 }))
+    makeRoad(store, [{ x: 1000, y: 4000 }, { x: 14000, y: 4000 }])
+    const { roomId } = makeRoom(store, rect(3600, 5100, 8900, 9600), { visibility: 'gm' })
+    expect(store.setWorldRelations({ enabled: true })).toBe(true)
+    const gm = filterWorldForAudience(store.getSnapshot(), 'gm')
+    const record = required(gm.derivedRelations?.records.find(item => item.kind === 'room-road-door'))
+    const openingId = required(store.pinDerivedRelation(record, gm))
+    const pinned = store.getSnapshot()
+    expect(pinned.walls.some(wall => wall.openings.some(opening => opening.id === openingId))).toBe(true)
+    expect(filterWorldForAudience(pinned, 'player').walls.flatMap(wall => wall.openings)
+      .some(opening => opening.pinnedSource?.key === record.key)).toBe(false)
+    expect(pinned.rooms.find(room => room.id === roomId)?.pinnedAutoDoor).toBe(true)
+  })
+
+  it('rejects stale same-key geometry and restores a pinned auto opening atomically', () => {
+    const store = new WorldStore(createBlankWorld({ theme: 'outdoor', widthMm: 20000, heightMm: 20000 }))
+    const roadId = makeRoad(store, [{ x: 1000, y: 4000 }, { x: 14000, y: 4000 }])
+    store.addTerrainArea({ floorId: GROUND, kind: 'water', polygonMm: rect(4500, 2600, 9500, 7200),
+      visibility: 'public', priority: 1, elevationMm: -300, material: 'water-stream' })
+    expect(store.setWorldRelations({ enabled: true })).toBe(true)
+    const before = store.getSnapshot()
+    const oldView = filterWorldForAudience(before, 'gm')
+    const oldRecord = required(oldView.derivedRelations?.records.find(item => item.kind === 'path-water-bridge'))
+    const shifted = rect(5000, 2600, 10000, 7200)
+    expect(store.updateTerrainArea('terrain-1', { polygonMm: shifted })).toBe(true)
+    const current = filterWorldForAudience(store.getSnapshot(), 'gm')
+    const currentRecord = required(current.derivedRelations?.records.find(item => item.kind === oldRecord.kind))
+    expect(currentRecord.key).toBe(oldRecord.key)
+    expect(current.paths.find(path => path.id === currentRecord.entityId)?.centerlineMm)
+      .not.toEqual(oldView.paths.find(path => path.id === oldRecord.entityId)?.centerlineMm)
+    expect(store.pinDerivedRelation(oldRecord, oldView)).toBeNull()
+    expect(store.getSnapshot().paths.find(path => path.id === roadId)?.pinnedRelationKeys).toBeUndefined()
+
+    const room = makeRoom(store, rect(3600, 5100, 8900, 9600))
+    const view = filterWorldForAudience(store.getSnapshot(), 'gm')
+    const record = required(view.derivedRelations?.records.find(item => item.kind === 'room-road-door' && item.intentOwner.id === room.roomId))
+    const pinnedId = required(store.pinDerivedRelation(record, view))
+    const pinned = store.getSnapshot()
+    expect(pinned.walls.flatMap(wall => wall.openings).some(opening => opening.id === pinnedId)).toBe(true)
+    expect(store.restoreAutoOpening({ kind: 'room', id: room.roomId }, record.key)).toBe(true)
+    const restored = store.getSnapshot()
+    expect(restored.walls.flatMap(wall => wall.openings).some(opening => opening.id === pinnedId)).toBe(false)
+    expect(filterWorldForAudience(restored, 'gm').derivedRelations?.records.some(item => item.key === record.key)).toBe(true)
+    roundTrip(store, pinned)
+  })
+
+  it('retains the pinned door and history while another map uses it as an entrance', () => {
+    const store = new WorldStore(createBlankWorld({ theme: 'outdoor', widthMm: 20000, heightMm: 20000 }))
+    const { roomId } = makeRoom(store, rect(3600, 5100, 8900, 9600))
+    makeRoad(store, [{ x: 1000, y: 4000 }, { x: 14000, y: 4000 }])
+    store.setWorldRelations({ enabled: true })
+    const view = filterWorldForAudience(store.getSnapshot(), 'gm')
+    const record = required(view.derivedRelations?.records.find(item => item.kind === 'room-road-door'))
+    const owner = { kind: 'room' as const, id: roomId }
+    const id = required(store.pinDerivedRelation(record, view))
+    const pinned = store.getSnapshot()
+    const wall = required(pinned.walls.find(w => w.openings.some(o => o.id === id)))
+    const unlink = store.bindLinkedDoors([id])
+    expect(store.restoreAutoOpening(owner, record.key)).toBe(false)
+    expect(store.getLastError()).toContain('地图关联')
+    expect(store.previewCommand(draft => draft.restoreAutoOpening(owner, record.key))).toMatchObject({ error: expect.stringContaining('地图关联') })
+    expect(store.deleteOpening(wall.id, id)).toBe(false)
+    expect(store.updateOpening(wall.id, id, { kind: 'window' })).toBe(false)
+    expect(store.undo()).toBe(false)
+    expect(store.getSnapshot()).toBe(pinned)
+    expect(store.updateOpening(wall.id, id, { state: 'open' })).toBe(true)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(pinned)
+    unlink()
+    expect(store.restoreAutoOpening(owner, record.key)).toBe(true)
+    expect(store.undo()).toBe(true)
+    const relinked = store.bindLinkedDoors([id])
+    expect(store.redo()).toBe(false)
+    expect(store.getSnapshot()).toBe(pinned)
+    relinked()
+    expect(store.redo()).toBe(true)
+    expect(store.getSnapshot().walls.flatMap(w => w.openings)).toHaveLength(0)
+  })
+
+  it('honors locks while pinning and restoring derived openings', () => {
+    const store = new WorldStore(createBlankWorld({ theme: 'outdoor', widthMm: 20000, heightMm: 20000 }))
+    const layerId = required(store.addLayer('Locked'))
+    const room = makeRoom(store, rect(3600, 5100, 8900, 9600), { layerId })
+    const wall = required(store.getSnapshot().walls.find(item => item.roomIds.includes(room.roomId)))
+    expect(wall.layerId).toBe(layerId)
+    makeRoad(store, [{ x: 1000, y: 4000 }, { x: 14000, y: 4000 }])
+    expect(store.setWorldRelations({ enabled: true })).toBe(true)
+    const view = filterWorldForAudience(store.getSnapshot(), 'gm')
+    const record = required(view.derivedRelations?.records.find(item => item.kind === 'room-road-door'))
+    expect(store.pinDerivedRelation(record, view)).toBeTruthy()
+    const pinned = store.getSnapshot()
+    expect(store.updateLayer(layerId, { locked: true })).toBe(true)
+    expect(store.restoreAutoOpening({ kind: 'room', id: room.roomId }, record.key)).toBe(false)
+    expect(store.getSnapshot().walls.flatMap(item => item.openings).length)
+      .toBe(pinned.walls.flatMap(item => item.openings).length)
+    expect(store.updateLayer(layerId, { locked: false })).toBe(true)
+    const before = store.getSnapshot()
+    expect(store.unpinDerivedRelation(record.intentOwner, record.key)).toBe(true)
+    expect(store.getSnapshot()).not.toEqual(before)
   })
 })
 

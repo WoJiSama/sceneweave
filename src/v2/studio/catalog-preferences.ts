@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 import { HOUSE_CATALOG_SIZE } from '@sceneweave/generators'
-import { PROP_CATALOG } from './prop-catalog.js'
+import { PROP_CATALOG, PROP_MODULE_PRESETS } from './prop-catalog.js'
+import type { PropCatalogItem } from './studio-types.js'
 
-const categories = new Set<string>(PROP_CATALOG.map(item => item.category))
+export const propCatalogKey = (item: PropCatalogItem) => item.moduleKind ? 'module-' + item.moduleKind : item.category
+const categories = new Set<string>([...PROP_CATALOG, ...PROP_MODULE_PRESETS].map(propCatalogKey))
 type List = 'recentHouses' | 'favoriteHouses' | 'recentProps' | 'favoriteProps'
 
 export function houseId(value: string): string | undefined {

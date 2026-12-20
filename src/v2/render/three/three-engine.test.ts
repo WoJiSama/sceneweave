@@ -2103,8 +2103,10 @@ describe('interactive viewport edits', () => {
 
   it('warms seeded fill materials once, without mounting drafts or touching shared GLB resources', async () => {
     const { engine, renderer } = interactiveEngine()
-    const pack = mockPack({ canUseCachedModel: () => true })
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial({ map: new THREE.Texture() }))
+    const pack = mockPack({ canUseCachedModel: () => true, renderRecipe: {
+      surface: { stone: { relief: .45, staining: .25, moss: .35, importedWeight: .5 } },
+    } })
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial({ map: new THREE.Texture(), alphaTest: .5 }))
     const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(() => glbFixture(new THREE.Group().add(mesh)))
     const compile = vi.fn(async (group: THREE.Group) => group)
     Object.assign(renderer, { compileAsync: compile })
@@ -2126,11 +2128,16 @@ describe('interactive viewport edits', () => {
       expect(compile).not.toHaveBeenCalled()
       engine.preparePropFill([draft, draft])
       engine.preparePropFill([draft])
-      await vi.waitFor(() => expect(compile).toHaveBeenCalledOnce())
+      await vi.waitFor(() => expect(compile).toHaveBeenCalledTimes(2))
       const [single, batch] = compile.mock.calls[0][0].children as THREE.Mesh<THREE.BufferGeometry, THREE.Material>[]
       expect(batch).toBeInstanceOf(THREE.InstancedMesh)
       expect(batch.material).not.toBe(single.material)
       expect(single.material.customProgramCacheKey()).toContain('-lamp-pool')
+      expect(batch.material.customProgramCacheKey()).toContain('/sw-surface/')
+      const [depth, depthBatch] = compile.mock.calls[1][0].children as THREE.Mesh[]
+      expect(depth.material).toBeInstanceOf(THREE.MeshDepthMaterial)
+      expect(depthBatch).toBeInstanceOf(THREE.InstancedMesh)
+      expect(depthBatch.material).toMatchObject({ alphaTest: .5 })
       expect(mesh.material.customProgramCacheKey()).not.toContain('-lamp')
       expect(engine.getRenderMetrics().propCount).toBe(0)
       const released = vi.spyOn(batch.material, 'dispose')
@@ -3728,7 +3735,7 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
       prop.add(new THREE.Group().add(lateMesh))
       const program = { fragmentShader: '#include <lights_fragment_begin>', uniforms: {} }
       material.onBeforeCompile(program as Parameters<typeof material.onBeforeCompile>[0], renderer as unknown as THREE.WebGLRenderer)
-      expect(program.fragmentShader).toContain('texture2D(lampDepth')
+      expect(program.fragmentShader).toContain('textureLod(lampDepth')
       expect(program.uniforms).toMatchObject({ lampDepth: { value: expect.any(THREE.DataTexture) } })
     } finally {
       engine.dispose()

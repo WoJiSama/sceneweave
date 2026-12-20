@@ -7,12 +7,14 @@ import {
   getTacticalGrid, getTokenFootprintMm, packAssetManifestSchema, packIdPattern, packModelPath, resolveWeathering,
   usesAuthoredTokenTransform, weatheringStrength, type PackAssetManifest,
 } from '@sceneweave/core'
-import type { BuiltProp3D, BuiltPropLight, EmbeddedAssetV2, PropV2, WeatheringLevel, WorldViewV2 } from '@sceneweave/core'
+import type { BuiltProp3D, BuiltPropLight, EmbeddedAssetV2, PropV2, ResolvedPropV2, WeatheringLevel, WorldViewV2 } from '@sceneweave/core'
 import type { TerrainProviderV2 } from '@sceneweave/terrain'
 import { addBox, addMesh, embeddedAssetUrl, surfaceMaterial } from './architecture.js'
 import type { ThreeThemePack } from './architecture.js'
 import { colorBuiltinMaterial } from './builtin-material-color.js'
+import { buildContactGrowth } from './contact-growth.js'
 import { makePackResolver } from './pack-context.js'
+import { buildPropRelationModel } from './prop-relation-model.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { attachSurfaceDetail, setSurfaceDetailWater } from './surface-detail.js'
 import type { SurfaceDetailKind } from '@sceneweave/core'
@@ -1005,11 +1007,12 @@ const staticTemplates = new WeakMap<ResourceTracker, WeakMap<ThreeThemePack, Map
 const maxStaticTemplates = 192
 
 function buildPackProp(
-  prop: PropV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
+  prop: ResolvedPropV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
   weatheringLevel: WeatheringLevel, weathering: number, texture?: THREE.Texture, resourceScope?: object,
 ): StaticModel | null {
   const build = () => pack.buildProp(THREE, prop, {
     rand: seededRandom(prop.modelSeed ?? prop.id), embeddedTexture: texture, quality, resourceScope, weatheringLevel, weathering,
+    joint: prop.joint, mount: prop.mount,
   })
   if (prop.modelSeed === undefined || prop.textureAssetId || prop.sideTextureAssetId || prop.modelAssetId
     || prop.token || prop.glow || !pack.canShareSeededModel?.(prop)) return build()
@@ -1039,13 +1042,13 @@ function buildPackProp(
   return result
 }
 
-export function propGroundY(prop: PropV2, floor: WorldViewV2['floor'], terrain?: TerrainProviderV2) {
-  if (!terrain || prop.roomId) return prop.elevationMm / 1000
+export function propGroundY(prop: ResolvedPropV2, floor: WorldViewV2['floor'], terrain?: TerrainProviderV2) {
+  if (!terrain || prop.roomId || prop.mount || prop.pinnedMount || prop.growth) return prop.elevationMm / 1000
   return terrain.getGroundHeightAt(prop.positionMm.x / 1000, prop.positionMm.y / 1000) + (prop.elevationMm - floor.elevationMm) / 1000
 }
 
 export function buildPropNode(
-  prop: PropV2, view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
+  prop: ResolvedPropV2, view: WorldViewV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
   addLight: (group: THREE.Object3D, light: BuiltPropLight) => void = attachLight,
   terrainProvider?: TerrainProviderV2,
   onReplaced?: (object: THREE.Object3D) => void,
@@ -1080,13 +1083,15 @@ export function buildPropNode(
     })
   })
   const cacheKey = JSON.stringify([effectivePack.id, weatheringLevel])
+  const relationModel = (prop.growth && buildContactGrowth(prop, effectivePack))
+    || buildPropRelationModel(prop, effectivePack.getRelationStyle?.(), tracker)
   const embedded = embeddedModelAsset(prop.modelAssetId ? view.assets[prop.modelAssetId] : undefined, tracker)
   const loadTexture = () => prop.textureAssetId ? embeddedTexture(view.assets[prop.textureAssetId], tracker) : undefined
   const texture = embedded ? undefined : loadTexture()
   // A quality change often remounts thousands of already decoded objects. Do not build
   // and upload a second procedural scene only to replace it on the next microtask.
   const explicit = parsePackAssetId(prop.packAssetId)
-  const builtinCandidate = allowsBuiltinHeroModel(prop) && !tracker.isDisposed()
+  const builtinCandidate = !relationModel && allowsBuiltinHeroModel(prop) && !tracker.isDisposed()
   const packAllowsBuiltin = builtinCandidate && (Boolean(explicit) || effectivePack.canUseCachedModel?.(prop))
   const builtin = builtinCandidate && packAllowsBuiltin !== false
   const seed = prop.modelSeed ?? prop.id
@@ -1099,8 +1104,8 @@ export function buildPropNode(
     : null
   const ready = readyUrl && readyModels.get(readyUrl)
   const model = ready && buildBuiltinHeroModel(ready, prop, tracker, effectivePack, weatheringLevel, weathering)
-  const built = !embedded && !model && allowsPackModel(prop)
-    ? buildPackProp(prop, effectivePack, tracker, quality, weatheringLevel, weathering, texture, resourceScope) : null
+  const built = relationModel ?? (!embedded && !model && allowsPackModel(prop)
+    ? buildPackProp(prop, effectivePack, tracker, quality, weatheringLevel, weathering, texture, resourceScope) : null)
   const tier: PropEntity3D['tier'] = embedded || model || built ? 'A' : 'C'
   const scale = prop.scale ?? 1
   const width = prop.sizeMm.width / 1000

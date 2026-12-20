@@ -1,6 +1,11 @@
 import type { Id, WorldViewV2 } from '../world.js'
+import { prunePlayerMaskedRelations } from '../audience.js'
+import { resolvePropRelations } from './prop-joints.js'
 import { solvePathAndWallRelations } from './path-relations.js'
 import { solveRoomAndWallFusion } from './room-fusion.js'
+import { resolveWaterRelations } from './water.js'
+import { resolveWaterfronts } from './waterfront.js'
+import { resolveVegetation } from './vegetation.js'
 import {
   resolveRelationsConfig,
   type DerivedRelationRecordV2,
@@ -11,6 +16,12 @@ const RECORD_SPECIFICITY: Record<DerivedRelationRecordV2['kind'], number> = {
   'wall-room-clip': 1,
   'wall-low-fence': 2,
   'slope-foundation': 3,
+  'prop-joint': 3,
+  'wall-mount': 4,
+  'bridge-mount': 4,
+  'water-merge': 2,
+  'waterfall': 3,
+  'waterfront-pier': 3,
   'path-path-junction': 3,
   'path-water-bridge': 4,
   'path-water-jetty': 4,
@@ -24,7 +35,18 @@ function recordSpecificity(record: DerivedRelationRecordV2): number {
   return RECORD_SPECIFICITY[record.kind]
 }
 
-function buildRecordsByEntityId(
+// A GM projection must be able to restore a plant suppressed by a hidden
+// building, or a freestanding lamp when the wall layer is turned off.
+const editableSources = new WeakMap<WorldViewV2, WorldViewV2>()
+
+export function projectEditorView(view: WorldViewV2, project: (source: WorldViewV2) => WorldViewV2): WorldViewV2 {
+  if (view.audience !== 'gm') return view
+  const source = editableSources.get(view)
+  if (!source) return project(view)
+  return resolveWorldRelations(project(source))
+}
+
+export function buildRecordsByEntityId(
   records: readonly DerivedRelationRecordV2[],
 ): Record<Id, DerivedRelationRecordV2> {
   const byEntityId: Record<Id, DerivedRelationRecordV2> = {}
@@ -47,16 +69,31 @@ function buildRecordsByEntityId(
  */
 export function resolveWorldRelations(view: WorldViewV2, reservedDoorWalls?: ReadonlySet<Id>): WorldViewV2 {
   const config = resolveRelationsConfig(view.relations)
-  if (!config.enabled) return view
+  const join = config.autoPropJoin || view.props.some(prop => prop.bakedJoinGroup)
+  const merge = config.autoWaterMerge || view.terrainAreas.some(area => area.bakedWaterGroup)
+  const piersEnabled = config.autoWaterfront || view.rooms.some(room => room.bakedWaterGroup)
+  if (!config.enabled && !join && !merge && !piersEnabled) return view
+  // A fixed set of members stays connected with all automatic switches off.
+  config.enabled = true
 
   // Pass 1: Rooms, shared walls, freestanding wall clipping, road auto-doors, slope foundations
   const roomResult = solveRoomAndWallFusion(view, config, reservedDoorWalls)
 
-  // Intermediate view feeding Pass 2
+  // Resolve exposed water before crossing spans. The source polygons remain
+  // editable, including the flow settings of each tributary.
+  const hasWater = view.terrainAreas.some(area => area.kind === 'water')
+  const water = merge && hasWater
+    ? resolveWaterRelations(view, config) : undefined
+  const records = [...roomResult.records, ...(water?.records ?? [])]
   const intermediateView: WorldViewV2 = {
     ...view,
     rooms: roomResult.rooms,
     walls: roomResult.walls,
+    derivedRelations: {
+      records, byEntityId: {}, foundations: roomResult.foundations,
+      fenceWallIds: [], junctions: [],
+      ...(water && { waterRegions: water.waterRegions, falls: water.falls }),
+    },
   }
 
   // Pass 2: Paths, bridges/jetties, wall archways/low fences, slope stairs, road junctions
@@ -65,23 +102,56 @@ export function resolveWorldRelations(view: WorldViewV2, reservedDoorWalls?: Rea
     reservedDoorWalls,
   })
 
-  const records = [...roomResult.records, ...pathResult.records]
-  const byEntityId = buildRecordsByEntityId(records)
+  records.push(...pathResult.records)
 
-  return {
-    ...view,
-    rooms: roomResult.rooms,
+  let effective: WorldViewV2 = {
+    ...intermediateView,
     walls: pathResult.walls,
     paths: pathResult.paths,
     derivedRelations: {
+      ...intermediateView.derivedRelations!,
       records,
-      byEntityId,
+      byEntityId: buildRecordsByEntityId(records),
       fenceWallIds: pathResult.fenceWallIds,
       junctions: pathResult.junctions,
-      foundations: roomResult.foundations,
     },
   }
+
+  // Resolve attachments against the same walls and bridge heads that will
+  // reach the audience. A discarded opening must never become a lamp post.
+  if (view.audience === 'player' && view.privacyMasks.length) effective = prunePlayerMaskedRelations(effective)
+  const additions: DerivedRelationRecordV2[] = []
+  if (hasWater && piersEnabled && effective.rooms.length) {
+    const piers = resolveWaterfronts(effective, config)
+    if (piers.waterfronts.length) {
+      additions.push(...piers.records)
+      effective.derivedRelations = { ...effective.derivedRelations!, waterfronts: piers.waterfronts }
+    }
+  }
+  if (effective.props.length && (join || config.autoMount)) {
+    const objects = resolvePropRelations(effective, config)
+    if (objects.records.length) {
+      additions.push(...objects.records)
+      effective.props = objects.props
+    }
+  }
+  if (additions.length) {
+    const derived = effective.derivedRelations!
+    const combined = [...derived.records, ...additions]
+    effective.derivedRelations = { ...derived, records: combined, byEntityId: buildRecordsByEntityId(combined) }
+  }
+  if (config.autoVegetation && effective.props.length) effective.props = resolveVegetation(effective)
+  if (view.audience === 'gm') editableSources.set(effective, view)
+  return effective
 }
+
+export * from './prop-types.js'
+export { relationGroupIds, type RelationGroupRef } from './baked-groups.js'
+export { joinedPropIds, resolvePropRelations } from './prop-joints.js'
+export * from './water-types.js'
+export { resolveWaterRelations } from './water.js'
+export { resolveWaterfronts } from './waterfront.js'
+export { canAdaptVegetation, adaptsVegetation, resolveVegetation } from './vegetation.js'
 
 export {
   DEFAULT_BRIDGE_WIDTH_DELTA_MM,
@@ -129,3 +199,4 @@ export type {
   UnpinEntityRef,
   WallAutoRelationsPatch,
 } from './commands.js'
+export { createGroundSamplerMm } from './ground.js'

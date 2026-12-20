@@ -1,6 +1,6 @@
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
-import { measurePathDeckMm, pointInResolvedMask } from '@sceneweave/core'
+import { effectiveFluidBridgeProfile, measureFluidBridgeDeckMm, measurePathDeckMm, pointInResolvedMask, pointInWaterPolygon } from '@sceneweave/core'
 import type { BoundsMm, DerivedJunctionV2, MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
 import { createNaturalField, createTerrainProvider, getFluidSurfaceElevationMm, hasNonZeroHeightfield, propContactChanges, terrainGrid as sculptGrid, usesNaturalSurfaceColor,
   type NaturalSample, type TerrainBoundsM, type TerrainProviderV2, type rainField } from '@sceneweave/terrain'
@@ -13,6 +13,9 @@ import { nativeRailingSpans, resolveBridgeRailings, type BridgeDeck, type Bridge
 import type { SurfaceTextureMode } from './engine.js'
 import { createFluidRendering } from './fluid.js'
 import { configureFluidReflection } from './fluid-material.js'
+import { buildRelationBridge } from './relation-bridge.js'
+import { mountWaterfalls } from './waterfalls.js'
+import { mountWaterfronts } from './waterfront.js'
 import type { FluidMeshCache } from './fluid-mesh-cache.js'
 import type { FluidDebugView } from './fluid-material.js'
 import { createNaturalGround, type NaturalGround } from './natural-ground.js'
@@ -34,6 +37,7 @@ export interface TerrainScene {
   readonly plinth?: { base: THREE.Group; skirt: THREE.Mesh; top: number }
   bridgeRailPoses: ReadonlyMap<string, BridgeRailPose>
   readonly fluidSurfaces: readonly THREE.Mesh[]
+  readonly fluidEffects: readonly THREE.Mesh[]
   readonly hasFluidRefraction: boolean
   readonly allowFluidReflection: boolean
   readonly grass?: NaturalGrassRendering
@@ -51,7 +55,12 @@ export interface TerrainScene {
 interface TerrainRegion {
   area: TerrainAreaV2
   ring: PlanRing
+  holes?: PlanRing[]
   y: number
+}
+
+function waterCut(region: TerrainRegion): PlanRing[] {
+  return [region.ring, ...region.holes ?? []]
 }
 
 type GroundHeight = (x: number, z: number) => number | undefined
@@ -321,12 +330,24 @@ export function refitGround(terrain: TerrainScene, view: WorldViewV2, provider?:
 }
 
 function terrainRegions(view: WorldViewV2) {
-  const regions = view.terrainAreas.toSorted((a, b) => a.priority - b.priority).flatMap(area => {
+  const regions: TerrainRegion[] = view.terrainAreas.toSorted((a, b) => a.priority - b.priority).flatMap(area => {
     const ring = footprintRing(area.polygonMm)
     if (ringArea(ring) < 0) ring.reverse()
     return ring.length >= 3 ? [{ area, ring, y: area.elevationMm / 1000 + area.priority * 0.002 }] : []
   })
-  return { regions, ground: regions.filter(region => region.area.kind === 'ground'), water: regions.filter(region => region.area.kind === 'water') }
+  const ground = regions.filter(region => region.area.kind === 'ground')
+  const authoredWater = regions.filter(region => region.area.kind === 'water')
+  const effective = view.derivedRelations?.waterRegions
+  if (!effective) return { regions, ground, water: authoredWater }
+  const sources = new Map(authoredWater.map(region => [region.area.id, region]))
+  // Land needs the continuous outline rather than each source's internal cut.
+  const water = effective.flatMap(region => {
+    const source = sources.get(region.fragments[0]?.sourceId)
+    if (!source) return []
+    return region.polygons.map(polygon => ({ ...source, ring: footprintRing(polygon.outerMm),
+      holes: polygon.holesMm.map(footprintRing) }))
+  })
+  return { regions, ground, water }
 }
 
 /** Only cut the horizontal mesh while the brush is active. No view objects,
@@ -358,7 +379,7 @@ function* cutGround(view: WorldViewV2, ground: TerrainRegion[], water: TerrainRe
     ? undefined : groundMaterial(pickPack(area?.packId), area).triple.repeatMeters
   const key = cache && !view.privacyMasks.length ? JSON.stringify([view.sourceId, view.audience, view.floor.id, grid.x, grid.z,
     footprint, ground.map(({ area, ring }) => [area.id, pickPack(area.packId).id, ring, area.priority, area.elevationMm, repeatFor(area)]),
-    water.map(({ ring }) => ring), pickPack().id, repeatFor()]) : undefined
+    water.map(waterCut), pickPack().id, repeatFor()]) : undefined
   const cached = cache?.ground
   const templates: GroundPlan['pieces'] = []
   const landHeight = draw?.landHeight ?? (() => 0)
@@ -470,7 +491,7 @@ function* cutGround(view: WorldViewV2, ground: TerrainRegion[], water: TerrainRe
   } else {
     // Paint only the winning area at a point. Equal-height paint never needs a Z offset.
     let remaining: clipping.MultiPolygon = [[bounds]]
-    if (water.length) remaining = clipping.difference(remaining, ...water.map(({ ring }) => [ring]))
+    if (water.length) remaining = clipping.difference(remaining, ...water.map(waterCut))
     outline = remaining
     for (const { area, ring } of ground.toSorted((a, b) => b.area.priority - a.area.priority || b.area.elevationMm - a.area.elevationMm)) {
       if (!remaining.length) break
@@ -1088,8 +1109,20 @@ function buildRoad(
   frame.castShadow = false
 }
 
-function bridgeDeck(path: PathV2, curve: PathCurve, groundHeight: GroundHeight, isJetty = false): BridgeDeck {
+function bridgeDeck(path: PathV2, curve: PathCurve, groundHeight: GroundHeight, isJetty = false, useSharedDeck = false): BridgeDeck {
   const width = path.widthMm / 1000
+  const measured = useSharedDeck ? measureFluidBridgeDeckMm(path, point => {
+    const y = groundHeight(point.x / 1000, point.y / 1000)
+    return y === undefined ? undefined : y * 1000
+  }, isJetty) : undefined
+  if (measured) return {
+    path, curve, width, length: measured.lengthMm / 1000,
+    widthAt: distance => measured.widthAt(distance * 1000) / 1000,
+    pointAt(distance, offset = 0, drop = 0) {
+      const point = measured.pointAt(distance * 1000, offset * 1000, drop * 1000)
+      return new THREE.Vector3(point.x / 1000, point.elevationMm / 1000, point.y / 1000)
+    },
+  }
   const length = curve.getLength()
   const pathY = path.elevationMm / 1000
   const approachLength = Math.min(0.9, length * 0.20)
@@ -1121,7 +1154,7 @@ function bridgeDeck(path: PathV2, curve: PathCurve, groundHeight: GroundHeight, 
 function buildBridge(
   group: THREE.Group, deck: BridgeDeck, pierBottom: number, pack: ThreeThemePack, tracker: ResourceTracker,
   groundHeight: GroundHeight, view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode, occupied?: BridgeRailingCoverage,
-  isJetty = false, waterRings?: readonly PlanRing[],
+  isJetty = false, waterAt?: (x: number, z: number) => boolean,
 ): void {
   const { path, curve, length, width, widthAt, pointAt } = deck
   const bridgeStyle = pack.getBridgeStyle?.()
@@ -1138,6 +1171,21 @@ function buildBridge(
   const timber = path.surfaceAssetRef
     ? resolveSurfaceAssetMaterial(triple, path.surfaceAssetRef, view, tracker, surfaceTextureMode)
     : surfaceMaterial(triple, tracker)
+  const wetEnds = () => {
+    const start = pointAt(0), end = pointAt(length)
+    const startWet = waterAt?.(start.x, start.z), endWet = waterAt?.(end.x, end.z)
+    return startWet && endWet ? [0, length] : startWet ? [0] : [length]
+  }
+  const style = view.relations?.enabled && !path.surfaceAssetRef ? pack.getRelationStyle?.() : undefined
+  if (style) {
+    const railingSpans = path.railing ? ([-1, 1] as const).flatMap(side =>
+      nativeRailingSpans(length, pathRailingBarWidth(width), occupied?.[side]).map(([start, end]) => ({ side, start, end }))) : []
+    const endRamps = [[0, deckStart], [deckEnd, length]].map(([start, end]) =>
+      ribbonGeometry(curve, start, end, widthAt, (distance, offset) => pointAt(distance, offset).y, triple.repeatMeters, 0.10))
+    bridge.add(buildRelationBridge({ style, deck, approachLength, pierBottom, groundHeight, railingSpans, timber, tracker, isJetty,
+      wetEnds: isJetty ? wetEnds() : undefined, endRamps }))
+    return
+  }
   const oak = tracker.trackMaterial(timber.clone())
   oak.color.multiplyScalar(0.46)
   const spread = bridgeStyle?.plankToneSpread
@@ -1251,13 +1299,9 @@ function buildBridge(
       triple.repeatMeters, 0.10), timber)
   }
   if (isJetty) {
-    const startPt = pointAt(0), endPt = pointAt(length)
-    const inWater = (pt: THREE.Vector3) => Boolean(waterRings?.some(ring => pointInRing(pt.x, pt.z, ring)))
-    const startWet = inWater(startPt), endWet = inWater(endPt)
-    const tipDistances = startWet && endWet ? [0, length] : startWet ? [0] : [length]
     const bollardGeo = new THREE.CylinderGeometry(0.085, 0.095, 0.52, 8)
     const capGeo = new THREE.CylinderGeometry(0.11, 0.11, 0.07, 8)
-    for (const tipDistance of tipDistances) {
+    for (const tipDistance of wetEnds()) {
       for (const side of [-1, 1] as const) {
         const tip = pointAt(tipDistance, side * width * 0.40)
         const bollard = addMesh(bridge, 'jetty-bollard', bollardGeo, oak)
@@ -1470,12 +1514,12 @@ function groundSkirtOutsideFluids(geometry: THREE.BufferGeometry, water: readonl
     const vertices = [index.getX(i), index.getX(i + 1), index.getX(i + 2)]
     const x = (position.getX(vertices[0]) + position.getX(vertices[1]) + position.getX(vertices[2])) / 3
     const z = (position.getZ(vertices[0]) + position.getZ(vertices[1]) + position.getZ(vertices[2])) / 3
-    const onFluid = water.some(({ ring }) => ring.some(([ax, az], station) => {
+    const onFluid = water.some(region => waterCut(region).some(ring => ring.some(([ax, az], station) => {
       const [bx, bz] = ring[(station + 1) % ring.length]
       if (x < Math.min(ax, bx) - tolerance || x > Math.max(ax, bx) + tolerance
         || z < Math.min(az, bz) - tolerance || z > Math.max(az, bz) + tolerance) return false
       return Math.abs((x - ax) * (bz - az) - (z - az) * (bx - ax)) <= tolerance * Math.hypot(bx - ax, bz - az)
-    }))
+    })))
     if (!onFluid) ordinary.push(...vertices)
   }
   geometry.setIndex(ordinary)
@@ -1507,7 +1551,8 @@ export function* buildTerrainSteps(
   const { regions, ground, water } = terrainRegions(view)
   // The clipped land owns its shoreline vertices. Float32 rounding must never assign
   // some of those vertices the water polygon's elevation.
-  const landHeight = sampled && water.length ? createTerrainProvider({ ...view, paths: [], terrainAreas: ground.map(region => region.area) }).getGroundHeightAt
+  const landHeight = sampled && water.length ? createTerrainProvider({ ...view, paths: [], derivedRelations: undefined,
+    terrainAreas: ground.map(region => region.area) }).getGroundHeightAt
     : sampled?.getGroundHeightAt
   const patches: GroundPatch[] = []
   const groundHeight: GroundHeight = sampled?.getGroundHeightAt ?? ((x, z) => {
@@ -1519,10 +1564,16 @@ export function* buildTerrainSteps(
       if (y !== undefined) height = Math.max(height ?? -Infinity, y)
     }
     if (height === undefined && natural && x >= bounds.minX && x <= bounds.maxX && z >= bounds.minZ && z <= bounds.maxZ &&
-      !water.some(({ ring }) => pointInRing(x, z, ring))) return datum
+      !water.some(({ ring, holes }) => pointInRing(x, z, ring) && !holes?.some(hole => pointInRing(x, z, hole)))) return datum
     return height
   })
-  const fluid = createFluidRendering(view, water, pack, tracker, quality, groundHeight, meshes?.fluid)
+  const effectiveWater = view.derivedRelations?.waterRegions
+  const isJettyPath = (path: PathV2) => effectiveFluidBridgeProfile(view, path) === 'jetty'
+  const usesSharedBridge = (path: PathV2) => effectiveFluidBridgeProfile(view, path) !== undefined
+  const bridgeGround = view.paths.some(usesSharedBridge)
+    ? (terrainProvider ?? sampled ?? createTerrainProvider(view)).getGroundHeightAt : groundHeight
+  const fluid = createFluidRendering(view, effectiveWater ? regions.filter(item => item.area.kind === 'water') : water,
+    pack, tracker, quality, (x, z, path) => (usesSharedBridge(path) ? bridgeGround : groundHeight)(x, z), meshes?.fluid, effectiveWater && pickPack)
   yield
   const pierBottom = Math.min(datum - 0.8, fluid.lowestBed)
   const lowestSampleMm = view.floor.heightfield?.rleMm.reduce((low, value, i) => i % 2 ? Math.min(low, value) : low, 0) ?? 0
@@ -1531,7 +1582,7 @@ export function* buildTerrainSteps(
     ...view.paths.map(path => path.kind === 'bridge' ? pierBottom : Math.min(path.elevationMm,
       path.fromElevationMm ?? path.elevationMm, path.toElevationMm ?? path.elevationMm) / 1000))
   const base = includePlinth && stageMode === 'plinth' ? yield* addPlinth(group, view, plinthTop, pack, tracker, Boolean(natural)) : undefined
-  const holes = water.map(({ ring }) => [ring])
+  const holes = water.map(waterCut)
   // Continuous landscapes have no exposed vertical edge. Avoid painting a
   // set of procedural soil textures unless a skirt will actually use it.
   function createSkirtMaterial() {
@@ -1642,7 +1693,9 @@ export function* buildTerrainSteps(
   }
   yield
   yield* fluid.mount(group, (x, z) => groundHeight(x, z) ?? datum, grid && { ...grid, recordStageEdge: (x, z) => recordStageEdge(grid, x, z) }, landHeight)
-  const fluidAreas = new Map(water.map(({ area }) => [area.id, area]))
+  const waterfalls = yield* mountWaterfalls(group, view, pickPack, tracker)
+  yield* mountWaterfronts(group, view, pickPack, tracker, fluid.bedHeightAt)
+  const fluidAreas = new Map(regions.map(({ area }) => [area.id, area]))
   for (const mesh of fluid.surfaces) {
     configureFluidReflection(mesh, pickPack(fluidAreas.get(mesh.userData.fluidAreaId)?.packId).renderRecipe?.water)
   }
@@ -1663,10 +1716,13 @@ export function* buildTerrainSteps(
       if (!water.length) plinth = { base, skirt, top: plinthTop }
     }
   }
-  const isJettyPath = (path: PathV2) => view.derivedRelations?.byEntityId[path.id]?.kind === 'path-water-jetty'
-  const waterRings = view.derivedRelations && bridges.some(({ path }) => isJettyPath(path))
-    ? water.map(region => region.ring) : undefined
-  const decks = bridges.map(({ path, curve }) => bridgeDeck(path, curve, groundHeight, isJettyPath(path)))
+  const waterAt = bridges.some(({ path }) => isJettyPath(path))
+    ? (x: number, z: number) => view.derivedRelations?.waterRegions
+      ? view.derivedRelations.waterRegions.some(region => region.polygons.some(polygon => pointInWaterPolygon({ x: x * 1000, y: z * 1000 }, polygon)))
+      : water.some(({ ring }) => pointInRing(x, z, ring))
+    : undefined
+  const decks = bridges.map(({ path, curve }) => bridgeDeck(path, curve,
+    usesSharedBridge(path) ? bridgeGround : groundHeight, isJettyPath(path), usesSharedBridge(path)))
   const decksByPath = new Map(decks.map(deck => [deck.path, deck]))
   const bridgeRails = resolveBridgeRailings(decks, view.props)
   for (const path of view.paths) {
@@ -1681,7 +1737,7 @@ export function* buildTerrainSteps(
     if (!curve) continue
     const deck = decksByPath.get(path)
     if (deck) buildBridge(group, deck, pierBottom, effectivePack, tracker, groundHeight, view, surfaceTextureMode, bridgeRails.occupied.get(deck),
-      isJettyPath(path), waterRings)
+      isJettyPath(path), waterAt)
     else buildRoad(group, path, curve, groundHeight, joins.get(path) ?? [undefined, undefined], effectivePack, tracker, view, surfaceTextureMode, roadSurface,
       Math.min(0.23, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000), natural)
   }
@@ -1702,7 +1758,11 @@ export function* buildTerrainSteps(
   }
   let fluidDebug: FluidDebugView = 'surface'
   return {
-    group, sampled: !!grid, plinth, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, bridgeRailPoses: bridgeRails.poses, animate: fluid.animate,
+    group, sampled: !!grid, plinth, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, bridgeRailPoses: bridgeRails.poses,
+    animate(elapsedSec, rain) {
+      fluid.animate(elapsedSec, rain)
+      waterfalls.animate(elapsedSec)
+    },
     *patchPropContacts(before, next) {
       const changes = propContactChanges(before, next)
       if (!changes) return false
@@ -1714,10 +1774,14 @@ export function* buildTerrainSteps(
       }
       return true
     },
-    fluidSurfaces: fluid.surfaces, hasFluidRefraction: fluid.hasRefraction, setFluidRefraction: fluid.setRefraction,
+    fluidSurfaces: fluid.surfaces, fluidEffects: waterfalls.meshes, hasFluidRefraction: fluid.hasRefraction, setFluidRefraction: fluid.setRefraction,
     get allowFluidReflection() { return fluidDebug === 'surface' && !view.privacyMasks.length },
     setFluidSky: fluid.setSky,
-    setFluidDebug(debug) { fluidDebug = debug; fluid.setDebug(debug) },
+    setFluidDebug(debug) {
+      fluidDebug = debug
+      fluid.setDebug(debug)
+      for (const mesh of waterfalls.meshes) mesh.visible = debug === 'surface'
+    },
     setFluidDecorations: fluid.setDecorations, setFluidDetail: fluid.setDetail,
   }
 }

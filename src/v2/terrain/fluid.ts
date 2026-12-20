@@ -1,10 +1,10 @@
 import {
+  getFluidSurfaceElevationMm,
   createUnmaskedAreaTest, isFluidGuideInsideMm, isLayerHidden, measureFluidCenterlineMm, pointInResolvedMask, projectFluidCenterlineSegmentMm,
-  resolveFluidSettings, type BoundsMm, type FluidBankPatchV2, type FluidContactBankV2, type PointMm,
+  resolveFluidSettings, type BoundsMm, type FluidBankPatchV2, type FluidContactBankV2, type PathV2, type PointMm,
   type ResolvedFluidSettingsV2, type ResolvedMaskPolygonV2, type TerrainAreaV2, type WorldViewV2,
 } from '@sceneweave/core'
 import { bankEditingContexts, bankResponses, intervalContains, matchFluidBankOverride } from './fluid-bank.js'
-import type { FluidBridgeGroundSampler } from './fluid-bridge.js'
 import { createFluidContacts, materialBank } from './fluid-contact.js'
 import {
   advance, clamp01, dot, fluidRing, mix, mixPoint, modulo, padBounds, pointBounds, segmentBounds, smoothstep01, spatialIndex, unit,
@@ -84,7 +84,7 @@ export interface FluidField {
 export interface FluidFieldOptions {
   defaultBank?: FluidContactBankV2
   /** Ground heights used by 3D bridge landings, including any raised ground bevels. */
-  bridgeGroundHeightMm?: FluidBridgeGroundSampler
+  bridgeGroundHeightMm?: (point: PointMm, path: PathV2) => number | undefined
 }
 
 const ZERO_FLOW = { x: 0, y: 0 }
@@ -92,14 +92,7 @@ const MAX_BOUNDARY_INTERVALS = 2048
 const MAX_EXACT_CUTS = 4096
 const MAX_EXACT_CUTS_PER_EDGE = 160
 
-export function getFluidSurfaceElevationMm(view: Pick<WorldViewV2, 'floor'>, area: TerrainAreaV2): number {
-  return surfaceElevationMm(area, view.floor, hasNonZeroHeightfield(view.floor.heightfield))
-}
-
-function surfaceElevationMm(area: TerrainAreaV2, floor: WorldViewV2['floor'], sculpted: boolean) {
-  const useBed = floor.implicitWaterLevel === undefined ? sculpted : floor.implicitWaterLevel === 'bed'
-  return area.fluid?.surfaceElevationMm ?? (useBed ? area.elevationMm : Math.min(area.elevationMm + 160, floor.elevationMm - 20))
-}
+export { getFluidSurfaceElevationMm }
 
 interface FluidRegion {
   area: TerrainAreaV2
@@ -156,6 +149,7 @@ function sameFluid(a: FluidRegion, b: FluidRegion): boolean {
 export function createFluidField(view: WorldViewV2, options: FluidFieldOptions = {}): FluidField {
   const terrainAreas = view.terrainAreas.filter(area => !isLayerHidden(view.layers, area.layerId))
   const sculpted = hasNonZeroHeightfield(view.floor.heightfield)
+  const effective = view.derivedRelations?.waterRegions
   const masks = view.audience === 'player' ? view.privacyMasks : []
   const maskIndex = spatialIndex(masks.map(mask => ({ mask, ring: fluidRing(mask.outerMm) })), entry => entry.ring.bounds)
   const isMasked = masks.length ? (point: PointMm) => maskIndex.search(pointBounds(point), ({ mask }) => pointInResolvedMask(mask, point)) : () => false
@@ -166,12 +160,28 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
     return !createUnmaskedAreaTest(candidates)(shape.points)
   }
   const regions: FluidRegion[] = terrainAreas.filter(area => area.kind === 'water' && area.polygonMm.length >= 3)
-    .map(area => ({ area, ring: fluidRing(area.polygonMm), elevationMm: surfaceElevationMm(area, view.floor, sculpted),
+    .map(area => ({ area, ring: fluidRing(area.polygonMm), elevationMm: getFluidSurfaceElevationMm(view, area, sculpted),
       settings: resolveFluidSettings(area), rank: 0 }))
     .filter(region => region.ring.lengthMm > 0 && !isFullyMasked(region.ring))
-    .sort((a, b) => b.area.priority - a.area.priority || b.elevationMm - a.elevationMm)
+    .sort((a, b) => b.area.priority - a.area.priority || b.elevationMm - a.elevationMm ||
+      (effective ? (a.area.id < b.area.id ? -1 : a.area.id > b.area.id ? 1 : 0) : 0))
   regions.forEach((region, rank) => { region.rank = rank })
   const areaMap = new Map(regions.map(region => [region.area.id, region]))
+  const componentsBySource = new Map<string, typeof effective>()
+  for (const region of effective ?? []) for (const sourceId of region.sourceIds) {
+    const found = componentsBySource.get(sourceId)
+    if (found) found.push(region)
+    else componentsBySource.set(sourceId, [region])
+  }
+  const fallsBySource = new Map<string, ReturnType<typeof measureFluidCenterlineMm>>()
+  for (const fall of view.derivedRelations?.falls ?? []) {
+    const spans = measureFluidCenterlineMm(fall.pointsMm)
+    for (const id of [fall.highSourceId, fall.lowSourceId]) {
+      const found = fallsBySource.get(id)
+      if (found) found.push(...spans)
+      else fallsBySource.set(id, [...spans])
+    }
+  }
   const waterIndex = spatialIndex(regions, region => region.ring.bounds)
   const pierBottomMm = regions.reduce((bottom, region) => Math.min(bottom, region.elevationMm - region.settings.depthMm), view.floor.elevationMm - 800)
   const ground = terrainAreas.filter(area => area.kind === 'ground' && area.polygonMm.length >= 3).sort(terrainAreaOrder)
@@ -246,6 +256,7 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
 
   function buildProfile(region: FluidRegion, solids: ReturnType<typeof createFluidContacts>) {
     const { area, ring, settings, elevationMm } = region
+    const waterfall = spatialIndex(fallsBySource.get(area.id) ?? [], span => segmentBounds(span.startMm, span.endMm))
     const guide = guideProfile(area)
     const flowGuide = settings.mode === 'still' ? undefined : createFluidFlowGuide(guide.spans, settings.widthMm)
     const hasReliableFlow = flowGuide !== undefined
@@ -253,6 +264,10 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
     const overrideMatches = settings.bankOverrides?.map(override => matchFluidBankOverride(editing, override)) ?? []
     const matchedOverrides = new Set<number>()
     const joined = new Set<FluidRegion>()
+    for (const component of componentsBySource.get(area.id) ?? []) for (const id of component.sourceIds) {
+      const neighbour = areaMap.get(id)
+      if (neighbour && neighbour !== region) joined.add(neighbour)
+    }
     const intervals: EffectiveBoundary[] = []
     const spacingMm = Math.max(320, ring.lengthMm / (MAX_BOUNDARY_INTERVALS - ring.edges.length))
     let exactCuts = MAX_EXACT_CUTS
@@ -284,6 +299,10 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
           entry.ring.cuts(edge, exactCut)
           return !exactCuts || cuts.length >= MAX_EXACT_CUTS_PER_EDGE
         })
+        if (effective) maskIndex.search(edge.bounds, entry => {
+          entry.ring.cuts(edge, exactCut)
+          return !exactCuts || cuts.length >= MAX_EXACT_CUTS_PER_EDGE
+        })
         solids.cuts(edge, exactCut)
       }
       const steps = Math.ceil(edge.lengthMm / spacingMm)
@@ -296,12 +315,16 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
         const point = advance(edge.startMm, edge.flow, middle)
         const exterior = advance(point, edge.outward, 0.4), interior = advance(point, edge.outward, -0.4)
         const occluder = waterAt(interior, region, region.rank)
-        const visible = !occluder
+        const masked = isMasked(point) || isMasked(exterior)
+        let visible = !occluder && (!effective || !masked)
         const neighbour = occluder ?? (isMasked(exterior) ? undefined : waterAt(exterior, region))
         const same = neighbour && sameFluid(region, neighbour)
         let kind: FluidBoundaryKind = neighbour ? (same ? 'seam' : visible ? 'interface' : 'covered') : 'shore'
+        // The exposed vertical face belongs to the water curtain. A hard bank
+        // here would fill the foam strip and interrupt its falling profile.
+        if (kind === 'interface' && waterfall.search(pointBounds(point, 2), span =>
+          projectFluidCenterlineSegmentMm(span, point).separationMm <= 2)) visible = false
         if (same && neighbour) joined.add(neighbour)
-        const masked = isMasked(point) || isMasked(exterior)
         const contact = !masked && kind === 'shore' ? solids.at(point, elevationMm) : undefined
         if (contact?.protected) kind = 'covered'
 
@@ -314,7 +337,10 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
           applied.push(index)
         }
 
-        const startsAtOutlet = hasReliableFlow && pointsOnFloorOutlet(point, edge, view.floor.boundsMm, guide, settings.widthMm)
+        const stage = view.boundsMm
+        const clippedEdge = effective && ((edge.startMm.x === edge.endMm.x && (edge.startMm.x === stage.x || edge.startMm.x === stage.x + stage.width))
+          || (edge.startMm.y === edge.endMm.y && (edge.startMm.y === stage.y || edge.startMm.y === stage.y + stage.height)))
+        const startsAtOutlet = clippedEdge || hasReliableFlow && pointsOnFloorOutlet(point, edge, view.floor.boundsMm, guide, settings.widthMm)
         const manualBank = patch.bank ?? settings.bank
         const open = kind === 'shore' && (manualBank === 'open' || (startsAtOutlet && patch.bank === undefined))
         if (open) kind = 'open'
@@ -430,6 +456,19 @@ export function createFluidField(view: WorldViewV2, options: FluidFieldOptions =
       sampleKey() {
         if (masks.length) return
         const bounds = padBounds(ring.bounds, 1)
+        if (effective) {
+          // A distant tributary can change the global rank without changing the
+          // winning polygon or physical bank anywhere in this piece.
+          const candidates: FluidRegion[] = []
+          waterIndex.search(padBounds(bounds, 6000), other => { candidates.push(other) })
+          candidates.sort((a, b) => a.rank - b.rank)
+          const neighbours = candidates.filter(other => joined.has(other))
+          const input = JSON.stringify([area.id, area.polygonMm, elevationMm, settings.mode, settings.widthMm, settings.centerlineMm,
+            settings.reversed, settings.seed, settings.depthMm, settings.speedMmPerSec,
+            candidates.map(basin => [basin.area.id, basin.area.polygonMm, basin.elevationMm, basin.settings.liquid]),
+            solids.obstacleInputs(bounds, elevationMm)])
+          return [input, bankKey(region), ...neighbours.map(bankKey)]
+        }
         const adjacent = joined.size || waterIndex.search(bounds, other => other !== region)
         if (adjacent && regions.length > 32) return
         // The winning polygon and the order in which equidistant banks are

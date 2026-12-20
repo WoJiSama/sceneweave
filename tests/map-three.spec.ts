@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import { createBlankWorld, WorldStore, type WorldDocumentV2 } from '../src/v2/core/index.js'
-import { chooseMapTool, createBlankMap, openBlueprint } from './home-actions'
+import { chooseMapTool, createBlankMap, expectThreeReady, openBlueprint } from './home-actions'
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
   await openBlueprint(page)
@@ -55,6 +55,39 @@ test('keeps the plan editable while loading 3D and resumes the same canvas after
   expect(await original.evaluate(el => el === document.querySelector('.sw-three-host canvas'))).toBe(true)
   expect((await blueprint(page)).floors[0].heightfield).toBeUndefined()
   await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
+test('uses the editor camera for a terrain prop drag when water reflections are active', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('./')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await page.locator('.sw-showcase-item').filter({ hasText: '溪岸巡林补给站' }).locator('button').first().click()
+  await button('3D 沙盘').click()
+  await expectThreeReady(page)
+  await button('联动分屏').click()
+  await chooseMapTool(page, '选择')
+  const before = await blueprint(page)
+  const rock = before.props.find(prop => prop.category === 'boulder')!
+  const bounds = before.floors[0].boundsMm
+  await button('适应画布').click()
+  const plan = (await page.getByLabel('编辑战术地图', { exact: true }).boundingBox())!
+  const scale = Math.min((plan.width - 56) / bounds.width, (plan.height - 56) / bounds.height)
+  await page.mouse.click(plan.x + plan.width / 2 + (rock.positionMm.x - bounds.x - bounds.width / 2) * scale,
+    plan.y + plan.height / 2 + (rock.positionMm.y - bounds.y - bounds.height / 2) * scale)
+  await expect(page.getByLabel('物件名称', { exact: true })).toHaveValue(rock.name)
+  const scene = (await page.locator('.sw-three-host canvas').boundingBox())!
+  const x = scene.x + scene.width * .48, y = scene.y + scene.height * .72
+  await page.keyboard.down('Shift')
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 16, y + 15, { steps: 8 })
+  await page.mouse.up()
+  await page.keyboard.up('Shift')
+  const after = await blueprint(page)
+  expect(after.props.find(prop => prop.id === rock.id)?.positionMm).not.toEqual(rock.positionMm)
+  expect(after.props.filter(prop => prop.id !== rock.id)).toEqual(before.props.filter(prop => prop.id !== rock.id))
+  await button('撤销').click()
+  expect(await blueprint(page)).toEqual(before)
 })
 
 test('a passing cursor and a cancelled download do not allocate a WebGL context', async ({ page }) => {

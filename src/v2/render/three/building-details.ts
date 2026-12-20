@@ -2,7 +2,7 @@ import {
   buildingFacePoint, buildingRoofPieceFootprint, isRoofAttachment, layoutBuildingDetails, pointInResolvedMask,
   resolveBuildingProfile,
   type BuildingAttachmentKind, type BuildingDetailLayout, type BuildingDetailPlacement, type BuildingFaceLayout,
-  type BuildingV2, type OpeningV2, type PointMm, type RoomV2, type WallV2, type WorldViewV2,
+  type BuildingV2, type OpeningV2, type PointMm, type RelationStyle3D, type RoomV2, type WallV2, type WorldViewV2,
 } from '@sceneweave/core'
 import { Group, Object3D, Vector3, type MeshStandardMaterial } from 'three'
 import {
@@ -12,6 +12,9 @@ import {
 import type { ResourceTracker } from './resource-tracker.js'
 import type { RegisterBuildingDetail } from './building-lod.js'
 import type { RegisterExteriorLight } from './architecture.js'
+import {
+  addRelationAwning, addRelationBalcony, addRelationChimney, addRelationDormer, addRelationLantern, relationBuildingStyle,
+} from './relation-building-details.js'
 
 export interface RoofSurfaceSample {
   y: number
@@ -37,6 +40,8 @@ export interface BuildingDetailContext {
   tracker: ResourceTracker
   registerDetail?: RegisterBuildingDetail
   registerLight?: RegisterExteriorLight
+  relationStyle?: RelationStyle3D
+  themedRoofChimney?: boolean
 }
 
 export function addChimneyVent(parent: Object3D, x: number, y: number, z: number, buildingId: string, roomId?: string) {
@@ -311,9 +316,12 @@ function addFacadeAttachment(context: BuildingDetailContext, layout: BuildingDet
   group.position.set(x, y + offset - context.baseY, z)
   group.userData.pickTarget = attachmentPick(context, placement, grabY + offset, grabPoint)
   const finishes = buildDetailFinishes(context.tracker, sourceMaterials(context, face), face.override?.tint)
+  const theme = context.relationStyle
+  const variant = relationBuildingStyle(theme)
+  const themed = !placement.style && variant && theme
   const material = (role: MeshStandardMaterial) => finishes.tint(role, placement.color)
   const pieces = new BuildingPieces(context.tracker, context.registerDetail)
-  let emitter: ReturnType<typeof addLantern> | undefined
+  let emitter: readonly [number, number, number] | undefined
   if (placement.kind === 'flowerbox') addFlowerbox(pieces, finishes, width!, placement.style, placement.color)
   else if (placement.kind === 'ivy') {
     const lush = (placement.style ?? face.override?.ivy ?? layout.profile.attachments?.ivy) === 'lush'
@@ -333,13 +341,21 @@ function addFacadeAttachment(context: BuildingDetailContext, layout: BuildingDet
       }
     }
     addIvy(pieces, finishes, Math.min(height - .08, lush ? 3.15 : 2.35), Math.min(spanWidth, lush ? 1.4 : .97),
-      lush, placement.alongRatio > .5 ? -1 : 1, placement.color, clearAboveRoot)
-  } else if (placement.kind === 'awning') addAwning(pieces, finishes, width!, material(finishes.fabric), placement.style)
-  else if (placement.kind === 'balcony') addBalcony(pieces, finishes, width!, material(finishes.timber), placement.style)
-  else emitter = addLantern(pieces, finishes, material(finishes.iron), placement.style)
+      lush, placement.alongRatio > .5 ? -1 : 1, placement.color ?? (variant ? theme?.foliage : undefined), clearAboveRoot)
+  } else if (placement.kind === 'awning') {
+    if (themed && variant !== 'weathered') addRelationAwning(pieces, finishes, themed, width!, placement.color)
+    else addAwning(pieces, finishes, width!, material(finishes.fabric), placement.style)
+  } else if (placement.kind === 'balcony') {
+    if (themed && variant !== 'weathered') addRelationBalcony(pieces, finishes, themed, width!, context.tracker, placement.color)
+    else addBalcony(pieces, finishes, width!, material(finishes.timber), placement.style)
+  } else {
+    emitter = themed ? addRelationLantern(pieces, finishes, themed, finishes.tint(finishes.glass, themed.light), placement.color)
+      : addLantern(pieces, finishes, material(finishes.iron), placement.style)
+  }
   if (pieces.mount(group, handedness < 0)) {
     parent.add(group)
-    if (emitter) context.registerLight?.(`lantern:${placement.id}`, group.localToWorld(new Vector3(...emitter)), 'lantern')
+    if (emitter) context.registerLight?.(`lantern:${placement.id}`, group.localToWorld(new Vector3(...emitter)), 'lantern', undefined,
+      themed ? themed.light : undefined)
   }
 }
 
@@ -373,20 +389,25 @@ function addRoofAttachment(context: BuildingDetailContext, face: BuildingFaceLay
   const finishes = buildDetailFinishes(context.tracker, sourceMaterials(context, face), face.override?.tint)
   const pieces = new BuildingPieces(context.tracker, context.registerDetail)
   const bottom = minY - surface.y - Math.max(0, placement.offsetMm / 1000) - .13
-  const outlet = isChimney ? addChimney(pieces, finishes, bottom, y, placement.style, placement.color) : undefined
-  if (!isChimney) addDormer(pieces, finishes, bottom, y, maxY - surface.y, placement.color)
+  const theme = context.relationStyle
+  const themed = !placement.style && relationBuildingStyle(theme) && theme
+  let outlet: [number, number, number] | undefined
+  if (isChimney) outlet = themed ? addRelationChimney(pieces, finishes, themed, bottom, y, placement.color)
+    : [0, addChimney(pieces, finishes, bottom, y, placement.style, placement.color), 0]
+  else if (themed) addRelationDormer(pieces, finishes, themed, bottom, y, maxY - surface.y, placement.color)
+  else addDormer(pieces, finishes, bottom, y, maxY - surface.y, placement.color)
   if (pieces.mount(group)) {
-    if (outlet !== undefined) addChimneyVent(group, 0, outlet, 0, context.building.id, context.room.id)
+    if (outlet) addChimneyVent(group, ...outlet, context.building.id, context.room.id)
     context.group.add(group)
   }
 }
 
 export function addBuildingDetails(context: BuildingDetailContext): void {
   const { view, room, building } = context
-  if (!building.profile && room.footprintKind !== 'circle') return
+  if (!building.profile && room.footprintKind !== 'circle' && !context.themedRoofChimney) return
   const layout = layoutFor(view, room, building)
   const facade = new Map<number, BuildingDetailPlacement[]>()
-  const roofChimney = usesBuildingRoofChimney(building, room)
+  const roofChimney = usesBuildingRoofChimney(building, room) || context.themedRoofChimney === true
   for (const piece of layout.attachments) {
     if (isRoofAttachment(piece.kind)) addRoofAttachment(context, layout.faces[piece.edgeIndex], piece, roofChimney)
     else {

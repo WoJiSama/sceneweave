@@ -1,6 +1,9 @@
 import polygonClipping, { type MultiPolygon, type Polygon } from 'polygon-clipping'
-import { effectiveOpeningBlocksMovement, propRotationAxes, wallLengthMm, type PathV2, type PointMm, type WallV2, type WorldViewV2 } from '@sceneweave/core'
-import { createTerrainProvider, terrainAreaOrder, terrainOriginMm, terrainPathSpans, type PlanBounds, type TerrainProviderV2 } from './provider.js'
+import { WATERFRONT_DECK_THICKNESS_MM, effectiveOpeningBlocksMovement, propJointFootprintsMm, propRotationAxes, wallLengthMm,
+  type PathV2, type PointMm, type WallV2, type WorldViewV2 } from '@sceneweave/core'
+import { fluidHeightSampler, type FluidHeightSampler } from './fluid-bed.js'
+import { createFluidField } from './fluid.js'
+import { createTerrainProvider, effectiveBridgeDeck, terrainAreaOrder, terrainOriginMm, terrainPathSpans, type PlanBounds, type TerrainProviderV2 } from './provider.js'
 
 export interface WorldKitColliderV2 {
   id: string
@@ -48,10 +51,10 @@ function wallBoxes(wall: WallV2, emit: EmitBox): void {
   solidWall(cursor, length)
 }
 
-function pathBoxes(path: PathV2, datum: number, emit: EmitBox): void {
+function pathBoxes(path: PathV2, datum: number, emit: EmitBox, bridge?: ReturnType<typeof effectiveBridgeDeck>): void {
   if (path.kind === 'road') return
   let part = 0
-  for (const { start, end, startHeightMm, endHeightMm } of terrainPathSpans(path)) {
+  for (const { start, end, startHeightMm, endHeightMm } of terrainPathSpans(path, bridge)) {
     const length = end.distanceMm - start.distanceMm, rise = endHeightMm - startHeightMm
     const angled = start.center.x !== end.center.x && start.center.y !== end.center.y
     // Axis-aligned treads need exactly one box. Inclines also limit each vertical step to about 180 mm.
@@ -145,7 +148,8 @@ export function compileColliders(view: WorldViewV2, options: { centered?: boolea
   }
   for (const wall of view.walls) wallBoxes(wall, emit)
   const datum = view.floor.elevationMm
-  for (const path of view.paths) pathBoxes(path, datum, emit)
+  for (const path of view.paths) pathBoxes(path, datum, emit, effectiveBridgeDeck(view, path, point =>
+    terrain.getGroundHeightAt((point.x - origin.x) / 1000, (point.y - origin.y) / 1000) * 1000))
 
   const higherLayers: Polygon[] = []
   for (const room of view.rooms) {
@@ -167,14 +171,71 @@ export function compileColliders(view: WorldViewV2, options: { centered?: boolea
     higherLayers.push(shape)
   }
 
+  const waterfronts = view.derivedRelations?.waterfronts
+  if (waterfronts?.length) {
+    const groundAt = (x: number, z: number) => terrain.getGroundHeightAt(x - origin.x / 1000, z - origin.y / 1000)
+    const land = createTerrainProvider({ ...view, terrainAreas: view.terrainAreas.filter(area => area.kind === 'ground'),
+      derivedRelations: undefined, paths: [] })
+    const field = createFluidField(view, { bridgeGroundHeightMm: point => groundAt(point.x / 1000, point.y / 1000) * 1000 })
+    const byId = new Map(field.areas.map(area => [area.id, area]))
+    const beds = new Map<string, FluidHeightSampler>()
+    for (const pier of waterfronts) {
+      let part = 0
+      const base = `waterfront:${pier.id}`
+      platformFootprint(pier.platforms.map(platform => [
+        ...polygon(platform.outerMm), ...platform.holesMm.flatMap(polygon),
+      ]), plan => emit(`${base}:deck:${part++}`, 'bridge', 'platform', plan, pier.elevationMm - WATERFRONT_DECK_THICKNESS_MM, pier.elevationMm))
+      for (const [i, step] of (pier.steps ?? []).entries()) {
+        platformFootprint([[...polygon(step.polygon.outerMm), ...step.polygon.holesMm.flatMap(polygon)]], plan =>
+          emit(`${base}:threshold:${i}:${part++}`, 'stairs', 'platform', plan, pier.elevationMm, step.elevationMm))
+      }
+      for (const [i, { positionMm: { x, y }, waterSourceId, sizeMm }] of pier.supports.entries()) {
+        let bed = beds.get(waterSourceId)
+        if (!bed) {
+          const area = byId.get(waterSourceId)
+          const profile = area && field.profile(area)
+          if (!profile) continue
+          bed = fluidHeightSampler(profile, land.getGroundHeightAt)
+          beds.set(waterSourceId, bed)
+        }
+        const half = sizeMm / 2
+        const bottom = bed.heightAt(x / 1000, y / 1000) * 1000 - 45
+        emit(`${base}:support:${i}`, 'prop', 'solid', { minX: x - half, maxX: x + half, minY: y - half, maxY: y + half },
+          bottom, pier.elevationMm - WATERFRONT_DECK_THICKNESS_MM)
+      }
+      for (const [i, { startMm: a, endMm: b }] of pier.rails.entries()) {
+        const count = a.x === b.x || a.y === b.y ? 1 : Math.min(256, Math.ceil(Math.hypot(a.x - b.x, a.y - b.y) / 160))
+        const half = 48
+        for (let j = 0; j < count; j++) {
+          const point = (t: number) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+          const start = point(j / count), end = point((j + 1) / count)
+          emit(`${base}:rail:${i}:${j}`, 'wall', 'solid', {
+            minX: Math.min(start.x, end.x) - half, maxX: Math.max(start.x, end.x) + half,
+            minY: Math.min(start.y, end.y) - half, maxY: Math.max(start.y, end.y) + half,
+          }, pier.elevationMm, pier.elevationMm + 890)
+        }
+      }
+    }
+  }
+
   for (const prop of view.props) {
     const scale = prop.scale ?? 1, height = prop.sizeMm.height * scale
-    if (prop.isDecoration || prop.volumeKind === 'flat' || prop.layer === 'ground' || height < 400) continue
+    if (prop.isDecoration || prop.growth || prop.volumeKind === 'flat' || prop.layer === 'ground' || height < 400) continue
+    const { x, y } = prop.positionMm
+    const ground = terrain.getHeightAt((x - origin.x) / 1000, (y - origin.y) / 1000) * 1000
+    if (prop.joint) {
+      const base = prop.roomId ? prop.elevationMm : ground + prop.elevationMm - view.floor.elevationMm
+      for (const [i, footprint] of propJointFootprintsMm(prop).entries()) {
+        const xs = footprint.map(point => point.x), ys = footprint.map(point => point.y)
+        emit(i ? `prop:${prop.id}:splice-${i}` : `prop:${prop.id}`, 'prop', 'solid',
+          { minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys), maxY: Math.max(...ys) }, base, base + height)
+      }
+      continue
+    }
     const { cos, sin } = propRotationAxes(prop.rotationDeg), { width, depth } = prop.sizeMm
     const halfX = (Math.abs(cos) * width + Math.abs(sin) * depth) * scale / 2
     const halfY = (Math.abs(sin) * width + Math.abs(cos) * depth) * scale / 2
-    const { x, y } = prop.positionMm
-    const base = terrain.getHeightAt((x - origin.x) / 1000, (y - origin.y) / 1000) * 1000
+    const base = prop.mount || prop.pinnedMount ? prop.elevationMm : ground
     emit('prop:' + prop.id, 'prop', 'solid', { minX: x - halfX, maxX: x + halfX, minY: y - halfY, maxY: y + halfY }, base, base + height)
   }
   return boxes

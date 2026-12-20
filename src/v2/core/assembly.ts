@@ -244,6 +244,7 @@ function transformContent(content: AssemblyContent, point: (value: PointMm) => P
       fromElevationMm: path.fromElevationMm === undefined ? undefined : numberMm(path.fromElevationMm + elevationOffset),
       toElevationMm: path.toElevationMm === undefined ? undefined : numberMm(path.toElevationMm + elevationOffset) })),
     props: content.props.map(prop => height({ ...position(prop),
+      ...(prop.mountSource && { mountSource: { ...prop.mountSource, offsetMm: direction(prop.mountSource.offsetMm) } }),
       rotationDeg: turns ? ((prop.rotationDeg % 360 + turns * 90 + 360) % 360) : prop.rotationDeg })),
     lights: content.lights.map(light => height(position(light))),
     privacyMasks: content.privacyMasks.map(polygon),
@@ -299,6 +300,37 @@ function checkPlacement(input: AssemblyPlacementV2) {
   numberMm(input.anchorMm.y)
 }
 
+/** The legacy key joins sorted IDs with '+', which can also occur within an ID. */
+function remapJoinedRelationIds(body: string, lookup: (id: Id) => Id | undefined): string | undefined {
+  const memo = new Map<string, Id[] | null | undefined>()
+  const ends = Array.from({ length: body.length }, (_, index) => index).filter(index => body[index] === '+')
+  ends.push(body.length)
+  // A null result means that more than one interpretation fits the source map.
+  function visit(offset: number, previous: Id): Id[] | null | undefined {
+    // Offset and the preceding ID's length uniquely identify that substring.
+    const state = `${offset}:${previous.length}`
+    if (memo.has(state)) return memo.get(state)
+    let result: Id[] | null | undefined
+    for (const end of ends) {
+      if (end <= offset) continue
+      const oldId = body.slice(offset, end)
+      if (oldId <= previous) continue
+      const id = lookup(oldId)
+      if (!id) continue
+      const rest = end === body.length ? [] : visit(end + 1, oldId)
+      if (rest === undefined) continue
+      if (rest === null || result) {
+        result = null
+        break
+      }
+      result = [id, ...rest]
+    }
+    memo.set(state, result)
+    return result
+  }
+  return visit(0, '')?.sort().join('+')
+}
+
 function copyPlacement(
   target: WorldDocumentV2, source: WorldDocumentV2, input: AssemblyPlacementV2, sourceFloorId: Id, sourceAnchor: PointMm,
   options: { source?: AssemblyV2['source']; parentId?: Id; duplicateFrom?: AssemblyV2; replace?: AssemblyV2 }, reservedIds?: ReadonlySet<Id>,
@@ -337,8 +369,54 @@ function copyPlacement(
   }))
 
   const roomsById = new Map(source.rooms.map(room => [room.id, allocate('room')]))
+  // Allocate every structural source ID before copying relations. Relation pins
+  // carry source IDs in their keys, so allocating lazily would leave ancestry
+  // pointing back at the source map (or at an unrelated same-named target ID).
+  const wallsById = new Map(source.walls.map(wall => [wall.id, allocate('wall')]))
+  const terrainById = new Map(source.terrainAreas.map(area => [area.id, allocate('terrain')]))
+  const pathsById = new Map(source.paths.map(path => [path.id, allocate('path')]))
+  const relationIds = new Map<Id, Id>()
+  function relationId(id: Id): Id {
+    const mapped = relationIds.get(id) ?? allocate('relation-group')
+    relationIds.set(id, mapped)
+    return mapped
+  }
   const buildingsById = new Map(source.buildings.map(building => [building.id, allocate('building')]))
   const openingsById = new Map(source.walls.flatMap(wall => wall.openings.map(opening => [opening.id, allocate('opening')])))
+  const waterFloors = new Map(source.terrainAreas.filter(area => area.kind === 'water').map(area => [area.id, area.floorId]))
+  const roadFloors = new Map(source.paths.filter(path => path.kind === 'road').map(path => [path.id, path.floorId]))
+  const roomFloors = new Map(source.rooms.map(room => [room.id, room.floorId]))
+  function mapRelationKey(key: string, kind: 'wall' | 'path' | 'room', ownerId: Id, floorId: Id): string | undefined {
+    const family = /^(bridge|arch|stairs|room-door|fusion-door|fusion):/.exec(key)?.[1]
+    if (family === undefined) return key
+    if (key.length > 160) return undefined
+    if (family === 'room-door') {
+      const room = kind === 'room' ? roomsById.get(ownerId) : undefined
+      return room && key === `room-door:${ownerId}` ? `room-door:${room}` : undefined
+    }
+    if (family === 'fusion-door' || family === 'fusion') {
+      if (kind === 'path') return undefined
+      const rooms = remapJoinedRelationIds(key.slice(family.length + 1), id => roomFloors.get(id) === floorId ? roomsById.get(id) : undefined)
+      const result = rooms && `${family}:${rooms}`
+      return result && result.length <= 160 ? result : undefined
+    }
+    const isArch = family === 'arch'
+    if (kind !== (isArch ? 'wall' : 'path')) return undefined
+    const prefix = `${family}:${ownerId}:`
+    const newOwner = isArch ? wallsById.get(ownerId) : pathsById.get(ownerId)
+    if (!newOwner || !key.startsWith(prefix)) return undefined
+    const tail = key.slice(prefix.length)
+    if (family === 'stairs') return /^\d+$/.test(tail) ? `stairs:${newOwner}:${tail}` : undefined
+    const suffixStart = tail.lastIndexOf(':')
+    const index = tail.slice(suffixStart + 1)
+    if (suffixStart < 1 || !/^\d+$/.test(index)) return undefined
+    const floors = isArch ? roadFloors : waterFloors
+    const ids = isArch ? pathsById : terrainById
+    const remapped = remapJoinedRelationIds(tail.slice(0, suffixStart), id => floors.get(id) === floorId ? ids.get(id) : undefined)
+    if (!remapped) return undefined
+    const result = `${family}:${newOwner}:${remapped}:${index}`
+    return result.length <= 160 ? result : undefined
+  }
   const unique = (ids: ReadonlyMap<Id, Id>, id?: Id): Id | undefined => {
     if (id === undefined) return undefined
     const mapped = ids.get(id)
@@ -365,6 +443,7 @@ function copyPlacement(
       ...token.appearance, poses: token.appearance.poses.map(pose => ({ ...pose, modelAssetId: asset(pose.modelAssetId)!, textureAssetId: asset(pose.textureAssetId)! })),
     }
     return { ...prop, ...layerOnFloor(prop), id: sceneryIds.props.get(prop.id)!, roomId: unique(roomsById, prop.roomId), textureAssetId: asset(prop.textureAssetId),
+      ...(prop.bakedJoinGroup && { bakedJoinGroup: relationId(prop.bakedJoinGroup) }),
       sideTextureAssetId: asset(prop.sideTextureAssetId), modelAssetId: asset(prop.modelAssetId), token, extras: undefined }
   }
   function copyOverrides<T extends BuildingRoomOverridesV2>(value: T): T {
@@ -385,19 +464,47 @@ function copyPlacement(
           return mappedRoom ? [[mappedRoom, copyOverrides(overrides)]] : []
         })) }) } }) })),
     rooms: source.rooms.map(room => ({ ...room, ...layerOnFloor(room), id: roomsById.get(room.id)!,
+      ...(room.bakedWaterGroup && { bakedWaterGroup: relationId(room.bakedWaterGroup) }),
       buildingId: unique(buildingsById, room.buildingId), floorTextureAssetId: asset(room.floorTextureAssetId),
       ...(room.storeySection && { storeySection: { ...room.storeySection, sourceRoomId: unique(roomsById, room.storeySection.sourceRoomId) } }) })),
     walls: source.walls.map(wall => {
-      const entity = identity(wall, 'wall')
+      const entity = { id: wallsById.get(wall.id)!, ...layerOnFloor(wall) }
       if (wall.layerId === undefined && wall.roomIds.length) entity.layerId = undefined
-      return { ...wall, ...entity, buildingId: unique(buildingsById, wall.buildingId), roomIds: wall.roomIds.map(id => unique(roomsById, id)!),
-        openings: wall.openings.map(opening => ({ ...opening, id: openingsById.get(opening.id)!, wallId: entity.id })) }
+      const pinnedRelationKeys = (wall.pinnedRelationKeys ?? []).map(key => mapRelationKey(key, 'wall', wall.id, wall.floorId))
+        .filter((key): key is string => key !== undefined)
+      const mappedWall: typeof wall = { ...wall, ...entity, buildingId: unique(buildingsById, wall.buildingId), roomIds: wall.roomIds.map(id => unique(roomsById, id)!),
+        openings: wall.openings.map(opening => {
+          const copy = { ...opening, id: openingsById.get(opening.id)!, wallId: entity.id }
+          const pin = opening.pinnedSource
+          if (pin?.kind === 'room' || pin?.kind === 'wall') {
+            const id = (pin.kind === 'room' ? roomsById : wallsById).get(pin.id)
+            const key = mapRelationKey(pin.key, pin.kind, pin.id, wall.floorId)
+            if (id && key) copy.pinnedSource = { kind: pin.kind, id, key,
+              ...(pin.bakedWaterGroup && { bakedWaterGroup: relationId(pin.bakedWaterGroup) }) }
+            else delete copy.pinnedSource
+          }
+          return copy
+        }) }
+      if (pinnedRelationKeys.length) mappedWall.pinnedRelationKeys = pinnedRelationKeys
+      else delete mappedWall.pinnedRelationKeys
+      return mappedWall
     }),
-    terrainAreas: source.terrainAreas.map(area => ({ ...area, ...identity(area, 'terrain'), textureAssetId: asset(area.textureAssetId) })),
+    terrainAreas: source.terrainAreas.map(area => ({ ...area, id: terrainById.get(area.id)!, ...layerOnFloor(area), textureAssetId: asset(area.textureAssetId),
+      ...(area.bakedWaterGroup && { bakedWaterGroup: relationId(area.bakedWaterGroup) }) })),
     paths: source.paths.map(path => {
       const fromRoomId = path.stairConnection && roomsById.get(path.stairConnection.fromRoomId)
       const toRoomId = path.stairConnection && roomsById.get(path.stairConnection.toRoomId)
-      return { ...path, ...identity(path, 'path'), stairConnection: fromRoomId && toRoomId ? { fromRoomId, toRoomId } : undefined }
+      const pinnedSource = path.pinnedSource
+      const sourceOwner = pinnedSource && pinnedSource.kind === 'path' ? pathsById.get(pinnedSource.id) : undefined
+      const sourceKey = pinnedSource && sourceOwner ? mapRelationKey(pinnedSource.key, 'path', pinnedSource.id, path.floorId) : undefined
+      const pinnedRelationKeys = (path.pinnedRelationKeys ?? []).map(key => mapRelationKey(key, 'path', path.id, path.floorId))
+        .filter((key): key is string => key !== undefined)
+      const mappedPath: typeof path = { ...path, id: pathsById.get(path.id)!, ...layerOnFloor(path),
+        ...(sourceOwner && sourceKey ? { pinnedSource: { kind: 'path' as const, id: sourceOwner, key: sourceKey } } : pinnedSource ? { pinnedSource: undefined } : {}),
+        stairConnection: fromRoomId && toRoomId ? { fromRoomId, toRoomId } : undefined }
+      if (pinnedRelationKeys.length) mappedPath.pinnedRelationKeys = pinnedRelationKeys
+      else delete mappedPath.pinnedRelationKeys
+      return mappedPath
     }),
     props: source.props.map(copyProp),
     lights: source.lights.map(light => ({ ...light, ...identity(light, 'light'), roomId: unique(roomsById, light.roomId) })),

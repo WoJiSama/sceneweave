@@ -1,8 +1,9 @@
 import {
-  isLayerHidden, measurePathDeckMm, sameJsonValue, type BoundsMm, projectFluidCenterlineSegmentMm, propRotationAxes, resolveFluidSettings,
+  effectiveFluidBridgeProfile, fluidBridgeProfilesChanged, isLayerHidden, measureFluidBridgeDeckMm, measureFluidCenterlineMm, measurePathDeckMm, sameJsonValue, type BoundsMm,
+  projectFluidCenterlineSegmentMm, propRotationAxes, resolveFluidSettings, type WaterPolygonV2, type WaterEdgeV2,
   type MaterialCategory, type NaturalBiomeV2, type PointMm, type PropV2, type TerrainAreaV2, type WorldViewV2,
 } from '@sceneweave/core'
-import { fluidRing, mix, overlaps, padBounds, pointBounds, smoothstep01, spatialIndex, type FluidRing, type SpatialIndex } from './fluid-geometry.js'
+import { fluidRing, mix, overlaps, padBounds, pointBounds, segmentBounds, smoothstep01, spatialIndex, type FluidRing, type SpatialIndex } from './fluid-geometry.js'
 import { terrainAreaOrder } from './provider.js'
 import { roadEdgeWidthMm, roadEndFootprintsMm } from './road-ends.js'
 import { createFluidField, fluidContactMarginMm, type EffectiveFluidBank } from './fluid.js'
@@ -61,9 +62,48 @@ function wallsAsRings(view: WorldViewV2): FluidRing[] {
   })
 }
 
+function coveredShape(shape: WaterPolygonV2): FluidRing {
+  const outer = fluidRing(shape.outerMm)
+  if (!shape.holesMm.length) return outer
+  const holes = shape.holesMm.map(fluidRing)
+  const edges = outer.edges.concat(...holes.map(hole => hole.edges))
+  return { ...outer, edges, index: spatialIndex(edges, edge => edge.bounds),
+    contains: (point, boundary = true) => outer.contains(point, boundary) && !holes.some(hole => hole.contains(point, !boundary)) }
+}
+
 function pathsAsRings(view: WorldViewV2): FluidRing[] {
   const rings = roadEndFootprintsMm(view).map(fluidRing)
+  const pillar = ({ x, y }: PointMm, width: number) => {
+    const r = width / 2
+    rings.push(fluidRing([{ x: x - r, y: y - r }, { x: x + r, y: y - r }, { x: x + r, y: y + r }, { x: x - r, y: y + r }]))
+  }
+  for (const pier of view.derivedRelations?.waterfronts ?? []) {
+    for (const platform of pier.platforms) rings.push(coveredShape(platform))
+    for (const step of pier.steps ?? []) rings.push(coveredShape(step.polygon))
+    for (const post of pier.supports) pillar(post.positionMm, post.sizeMm)
+  }
   for (const path of view.paths) {
+    const profile = effectiveFluidBridgeProfile(view, path)
+    if (profile && view.relations?.autoVegetation !== false) {
+      const deck = measureFluidBridgeDeckMm(path, () => view.floor.elevationMm, profile === 'jetty')
+      if (deck) {
+        for (const pier of deck.piers) pillar(pier.centerMm, pier.widthMm)
+        // Grass can grow below a high arch. Suppress it only under the landings and supports.
+        const count = Math.max(6, Math.min(128, Math.ceil(deck.lengthMm / 350)))
+        const edgeAt = (station: number) => [deck.pointAt(station, deck.widthAt(station) / 2),
+          deck.pointAt(station, -deck.widthAt(station) / 2)]
+        let [a, b] = edgeAt(0)
+        for (let i = 1; i <= count; i++) {
+          const [c, d] = edgeAt(deck.lengthMm * i / count)
+          if (Math.min(a.elevationMm, b.elevationMm, c.elevationMm, d.elevationMm) - view.floor.elevationMm < 360) {
+            rings.push(fluidRing([a, c, d, b]))
+          }
+          a = c
+          b = d
+        }
+        continue
+      }
+    }
     const corners = measurePathDeckMm(path.kind === 'road' ? { ...path, widthMm: path.widthMm + 2 * roadEdgeWidthMm } : path)?.corners
     if (!corners) continue
     for (let i = 1; i < corners.length; i++) {
@@ -88,19 +128,41 @@ function bankBiome(bank: EffectiveFluidBank | 'auto', lava: boolean): NaturalBio
 
 function waterContact(view: WorldViewV2) {
   let field: ReturnType<typeof createFluidField> | undefined
+  const regions = view.derivedRelations?.waterRegions
+  const shores = new Map<string, WaterEdgeV2[]>()
+  for (const region of regions ?? []) for (const edge of region.shores) {
+    const edges = shores.get(edge.sourceId)
+    if (edges) edges.push(edge)
+    else shores.set(edge.sourceId, [edge])
+  }
+  const shapes = regions?.flatMap(region => region.polygons.map(polygon => ({
+    ring: coveredShape(polygon), liquid: region.liquid,
+  })))
+  const inside = shapes && spatialIndex(shapes, shape => shape.ring.bounds)
   const bodies = view.terrainAreas.filter(area => area.kind === 'water').map(area => {
     const settings = resolveFluidSettings(area)
     // Resolve brushed stretches with the exact same bank selection used to draw the water.
     const profile = settings.bankOverrides?.length ? (field ??= createFluidField(view)).profile(area) : undefined
     const reachMm = Math.max(1400, Math.min(3200, (settings.bankWidthMm ?? 650) * 2.25))
-    return { ring: fluidRing(area.polygonMm), reachMm, profile, settings }
+    const edges = shores.get(area.id)?.flatMap(edge => measureFluidCenterlineMm([edge.startMm, edge.endMm]))
+    const bank = edges && spatialIndex(edges, edge => segmentBounds(edge.startMm, edge.endMm))
+    return { ring: fluidRing(area.polygonMm), reachMm, profile, settings, bank }
   })
   const index = spatialIndex(bodies, body => padBounds(body.ring.bounds, body.profile ? 3200 : body.reachMm))
   const contact = { water: 0, wet: 0, shore: 0, biome: 'sand' as NaturalBiomeV2 }
   return (point: PointMm) => {
     contact.water = contact.wet = contact.shore = 0
-    index.search(pointBounds(point), ({ ring, reachMm, profile, settings }) => {
-      const distanceMm = ringDistance(ring, point, profile ? 3200 : reachMm)
+    inside?.search(pointBounds(point), ({ ring, liquid }) => {
+      if (!ring.contains(point)) return
+      contact.water = 1
+      if (liquid !== 'lava') contact.wet = 1
+      return true
+    })
+    index.search(pointBounds(point), ({ ring, reachMm, profile, settings, bank: shoreIndex }) => {
+      const search = profile ? 3200 : reachMm
+      const distanceMm = regions
+        ? shoreIndex?.nearest(point, edge => projectFluidCenterlineSegmentMm(edge, point), search)?.separationMm ?? Infinity
+        : ringDistance(ring, point, search)
       if (!Number.isFinite(distanceMm)) return
       const closest = profile?.nearestBank(point, distanceMm + 1)
       const local = closest?.overrideIndices?.length ? closest : undefined
@@ -361,7 +423,10 @@ export function naturalChanges(before: WorldViewV2, after: WorldViewV2): BoundsM
   if (before === after) return []
   if (before.sourceId !== after.sourceId || before.audience !== after.audience ||
       before.privacyMasks.length || after.privacyMasks.length ||
-      !sameJsonValue(before.boundsMm, after.boundsMm) || !sameJsonValue(before.layers, after.layers)) return
+      !sameJsonValue(before.boundsMm, after.boundsMm) || !sameJsonValue(before.layers, after.layers) ||
+      !sameJsonValue(before.derivedRelations?.waterfronts, after.derivedRelations?.waterfronts) ||
+      !sameJsonValue(before.derivedRelations?.waterRegions, after.derivedRelations?.waterRegions) ||
+      before.relations?.autoVegetation !== after.relations?.autoVegetation) return
   const { heightfield, implicitWaterLevel, nature, environmentPaint } = after.floor
   const prior = before.floor.nature
   if (!sameJsonValue({ ...before.floor, heightfield, implicitWaterLevel, nature, environmentPaint }, after.floor) ||
@@ -409,7 +474,7 @@ export function naturalChanges(before: WorldViewV2, after: WorldViewV2): BoundsM
   const props = changedProps(before, after)
   if (!props) return
   for (const p of props) changes.push(propBounds(p, 1050))
-  if (!sameJsonValue(before.paths, after.paths)) {
+  if (!sameJsonValue(before.paths, after.paths) || fluidBridgeProfilesChanged(before, after)) {
     // Includes mitered corners and nearby roads that used to join a moved bridge.
     const footprint = (view: WorldViewV2) => new Map(pathsAsRings(view).map(ring =>
       [JSON.stringify(ring.edges.map(e => e.startMm)), ring.bounds]))
@@ -472,7 +537,8 @@ export function createNaturalReliefProtection(view: WorldViewV2, cellSizeMm: num
   const paddingMm = Math.SQRT2 * cellSizeMm
   const foundations = [...view.rooms.map(room => fluidRing(room.polygonMm)), ...wallsAsRings(view)]
   const paths = pathsAsRings(view)
-  const water = view.terrainAreas.filter(area => area.kind === 'water').map(area => fluidRing(area.polygonMm))
+  const water = view.derivedRelations?.waterRegions?.flatMap(region => region.polygons.map(coveredShape))
+    ?? view.terrainAreas.filter(area => area.kind === 'water').map(area => fluidRing(area.polygonMm))
   const masks = [
     ringMask(foundations, Math.max(900, cellSizeMm), paddingMm + 250),
     ringMask(paths, Math.max(900, cellSizeMm), paddingMm + 250),

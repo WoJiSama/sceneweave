@@ -109,6 +109,19 @@ export class CanopyDetails {
   get obscuring() { return this.cutting.size > 0 }
 
   private register(input: CanopyFrameInput) {
+    const previous = this.input
+    if (previous && previous.props === input.props && previous.batches === input.batches &&
+      previous.view.audience === 'gm' && input.view.audience === 'gm' &&
+      previous.view.sourceId === input.view.sourceId && previous.view.floor === input.view.floor &&
+      input.view.props.length === input.props.size && previous.view.props.length !== input.view.props.length) {
+      const current = input.view.props, before = previous.view.props
+      const shorter = current.length < before.length ? current : before
+      const longer = shorter === current ? before : current
+      if (shorter.every((_, i) => before[i] === current[i]) && !longer.slice(shorter.length).some(isWindTree)) {
+        this.input = input
+        return
+      }
+    }
     this.reset()
     this.input = input
     for (const prop of input.view.props) {

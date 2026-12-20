@@ -77,7 +77,7 @@ vec4 fluidMirrorColor(vec2 tilt, float viewHeight) {
 
 #ifdef SCENEWEAVE_FLUID_HIGH
 vec3 fluidScenePoint(vec2 uv) {
-  float depth = texture2D(fluidSceneDepth, uv).r;
+  float depth = textureLod(fluidSceneDepth, uv, 0.0).r;
   vec4 position = fluidToWorld * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
   return position.xyz / position.w;
 }
@@ -112,7 +112,7 @@ vec4 shoreImage(vec3 direction) {
       float gap = distance(p, vFluidWorld + direction * high);
       float trust = (1.0 - smoothstep(0.08, 0.33 + high * 0.12, gap))
         * smoothstep(0.002, 0.045, border) * (1.0 - smoothstep(3.0, 6.5, high));
-      return vec4(texture2D(fluidSceneColor, uv).rgb, trust);
+      return vec4(textureLod(fluidSceneColor, uv, 0.0).rgb, trust);
     }
     previous = t;
   }

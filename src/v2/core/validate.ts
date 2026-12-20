@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { propModuleKinds } from './relations/prop-types.js'
 import { pointInPolygonMm } from './audience.js'
 import {
   BUILDING_ATTACHMENT_KINDS,
@@ -328,6 +329,11 @@ export const worldRelationsConfigSchema = z.strictObject({
   autoWallClip: z.boolean().optional(),
   autoRoadMerge: z.boolean().optional(),
   autoSlopeFoundation: z.boolean().optional(),
+  autoPropJoin: z.boolean().optional(),
+  autoMount: z.boolean().optional(),
+  autoWaterMerge: z.boolean().optional(),
+  autoWaterfront: z.boolean().optional(),
+  autoVegetation: z.boolean().optional(),
 })
 
 export const autoDoorIntentSchema = z.strictObject({
@@ -378,6 +384,8 @@ const roomSchema = z.object({
   frontage: frontageSchema.optional(),
   fusionMode: roomFusionModeSchema.optional(),
   autoDoor: z.boolean().optional(),
+  autoWaterfront: z.boolean().optional(),
+  bakedWaterGroup: id.optional(),
   autoDoorIntent: autoDoorIntentSchema.optional(),
   pinnedAutoDoor: z.boolean().optional(),
 }).superRefine((room, ctx) => {
@@ -398,7 +406,9 @@ const roomSchema = z.object({
   }
   ctx.addIssue({ code: 'custom', path: ['tower'], message: '圆塔参数与房间轮廓不一致' })
 })
+const pinnedSource = z.strictObject({ kind: z.enum(['path', 'room', 'wall']), id, key: z.string().min(1).max(160), bakedWaterGroup: id.optional() })
 export const openingSchema = z.object({
+  pinnedSource: pinnedSource.optional(),
   id, wallId: id, kind: z.enum(['door', 'window']), centerOffsetMm: z.number().nonnegative(),
   widthMm: mm.positive(), sillMm: mm.nonnegative(), heightMm: mm.positive(),
   state: z.enum(['open', 'closed']), locked: z.boolean(), secret: z.boolean(), revealed: z.boolean(),
@@ -484,6 +494,8 @@ const terrainSchema = z.object({
   ...layerable, packId: id.optional(), kind: z.enum(['ground', 'water']), polygonMm: ringMm, elevationMm: mm,
   priority: mm, material, textureAssetId: id.optional(), surfaceAssetRef: surfaceAssetRefSchema.nullish(),
   visibility, fluid: fluidSettingsSchema.optional(), fluidContact: fluidContactBank.optional(),
+  autoWaterMerge: z.boolean().optional(),
+  bakedWaterGroup: id.optional(),
 }).superRefine((area, ctx) => {
   if (area.kind === 'ground') {
     if (area.fluid) ctx.addIssue({ code: 'custom', path: ['fluid'], message: 'Fluid settings require a liquid area' })
@@ -500,6 +512,8 @@ const terrainSchema = z.object({
   }
 })
 const pathSchema = z.object({
+  bridgeProfile: z.enum(['jetty', 'arch']).optional(),
+  pinnedSource: pinnedSource.optional(),
   townSurface: z.boolean().optional(),
   ...layerable, packId: id.optional(), kind: z.enum(['road', 'bridge', 'stairs', 'ramp']), centerlineMm: z.array(pointMm).min(2),
   widthMm: mm.positive(), elevationMm: mm, fromElevationMm: mm.optional(), toElevationMm: mm.optional(),
@@ -533,6 +547,17 @@ const mapTokenSchema = z.object({
 })
 
 export const propSchema = z.object({
+  moduleKind: z.enum(propModuleKinds).optional(),
+  pinnedMount: z.enum(['wall', 'door-post', 'bridge-post']).optional(),
+  pinnedGrowth: z.enum(['moss', 'vine']).optional(),
+  mountSource: z.strictObject({
+    offsetMm: pointMm.strict(), elevationOffsetMm: mm, rotationOffsetDeg: z.number(), sizeMm: propSizeMm.strict(),
+    mirrored: z.boolean().optional(), scale: z.number().positive().optional(),
+  }).optional(),
+  autoJoin: z.boolean().optional(),
+  bakedJoinGroup: id.optional(),
+  autoMount: z.boolean().optional(),
+  autoVegetation: z.boolean().optional(),
   ...layerable, packId: id.optional(), name: z.string(), nameOrigin: nameOriginSchema.optional(), category: propCategory, positionMm: pointMm, elevationMm: mm, rotationDeg: z.number(),
   sizeMm: propSizeMm, scale: z.number().positive().optional(),
   mirrored: z.boolean().optional(),

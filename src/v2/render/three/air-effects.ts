@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { pointInPolygonMm, pointInResolvedMask, type PackRenderRecipe, type PointMm, type WorldViewV2 } from '@sceneweave/core'
+import { pointInPolygonMm, pointInResolvedMask, pointInWaterPolygon, type PackRenderRecipe, type PointMm, type WaterEdgeV2, type WorldViewV2 } from '@sceneweave/core'
 import type { EffectFrame } from './effect-frame.js'
 import type { PackResolver } from './pack-context.js'
 
@@ -92,7 +92,7 @@ function gatherEmitters({ view, architecture, resolvePack, groundY }: SceneAirIn
     else if (garden) glow(point, air, key, at.y + .23, node)
   })
   for (const prop of view.props) {
-    if (prop.floorId !== view.floor.id || prop.category !== 'flower-patch') continue
+    if (prop.floorId !== view.floor.id || prop.category !== 'flower-patch' || prop.growth) continue
     const air = getAir(prop.packId)
     const { x, y } = prop.positionMm
     const floor = rooms.get(prop.roomId ?? '')?.elevationMm ?? view.floor.elevationMm
@@ -100,15 +100,25 @@ function gatherEmitters({ view, architecture, resolvePack, groundY }: SceneAirIn
       + (prop.elevationMm - floor) / 1000
     glow(prop.positionMm, air, prop.id, elevation + Math.min(.8, prop.sizeMm.height / 1000))
   }
+  const regions = view.derivedRelations?.waterRegions
+  const shores = new Map<string, WaterEdgeV2[]>()
+  for (const region of regions ?? []) for (const edge of region.shores) {
+    const list = shores.get(edge.sourceId)
+    if (list) list.push(edge)
+    else shores.set(edge.sourceId, [edge])
+  }
+  const containsWater = (point: PointMm) => regions
+    ? regions.some(region => region.polygons.some(shape => pointInWaterPolygon(point, shape)))
+    : water.some(item => pointInPolygonMm(point, item.polygonMm))
   for (const area of water) {
     const air = getAir(area.packId)
-    if (!air || air.moteDensity <= 0) continue
+    if (!air || air.moteDensity <= 0 || area.fluid?.liquid === 'lava') continue
     const ring = area.polygonMm, seed = seedOf(area.id)
-    const containsWater = (point: PointMm) => water.some(item => pointInPolygonMm(point, item.polygonMm))
+    const edges = regions ? shores.get(area.id) ?? [] : ring.map((startMm, i) => ({ startMm, endMm: ring[(i + 1) % ring.length] }))
     let count = 0
-    for (const [i, a] of ring.entries()) {
+    for (const [i, { startMm: a, endMm: b }] of edges.entries()) {
       if (count >= 96) break
-      const b = ring[(i + 1) % ring.length], dx = b.x - a.x, dz = b.y - a.y
+      const dx = b.x - a.x, dz = b.y - a.y
       const length = Math.hypot(dx, dz)
       if (length < 500) continue
       const size = Math.min(12, Math.max(1, Math.round(length / 3500)))

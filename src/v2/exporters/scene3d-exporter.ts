@@ -1,4 +1,4 @@
-import { getTacticalGrid, getTokenFootprintMm, resolveFluidSettings, resolveWeathering } from '@sceneweave/core'
+import { getTacticalGrid, getTokenFootprintMm, pointInResolvedMask, propFixtureGlow, propGlowPoint, propModuleKind, resolveFluidSettings, resolveWeathering } from '@sceneweave/core'
 import { getFluidSurfaceElevationMm, mapClock, mapLight } from '@sceneweave/terrain'
 import type {
   Audience, BuildingV2, EmbeddedAssetV2, EnvironmentV2, ExporterPlugin, FloorV2, LightV2, OpeningV2, PathV2,
@@ -48,9 +48,10 @@ export interface Scene3DBundleV1 {
     polygon: Point3D[]
     fluid?: ReturnType<typeof sceneFluid>
   })[]
-  paths: (Pick<PathV2, 'id' | 'kind' | 'material' | 'townSurface' | 'packId' | 'railing'> & { centerline: Point3D[]; width: number })[]
+  paths: (Pick<PathV2, 'id' | 'kind' | 'material' | 'townSurface' | 'packId' | 'railing' | 'bridgeProfile'> & { centerline: Point3D[]; width: number })[]
   props: (Pick<PropV2, 'id' | 'name' | 'category' | 'roomId' | 'volumeKind' | 'textureAssetId' | 'sideTextureAssetId' | 'modelAssetId' | 'tint' | 'modelSeed' | 'packId'> & {
-    position: Point3D; yawRadians: number; size: Point3D; scale: number; glow?: SceneGlow
+    position: Point3D; yawRadians: number; size: Point3D; scale: number; glow?: SceneGlow & { position?: Point3D }
+    moduleKind?: PropV2['moduleKind']; mountedAs?: PropV2['pinnedMount']; growth?: PropV2['pinnedGrowth']; mirrored?: boolean
     footprint?: { width: number; depth: number; columns?: number; rows?: number }
   })[]
   lights: (Pick<LightV2, 'id' | 'roomId'> & SceneGlow & { position: Point3D })[]
@@ -109,6 +110,16 @@ export function buildScene3DBundle(view: WorldViewV2): Scene3DBundleV1 {
   function sceneGlow({ color, intensity, radiusMm, flicker }: PropGlowV2): SceneGlow {
     return { color, intensity: intensity * (light.lamps / 100), radius: radiusMm / 1000, flicker }
   }
+  function fixtureGlow(prop: WorldViewV2['props'][number]) {
+    const glow = propFixtureGlow(prop)
+    if (!glow) return
+    const point = propGlowPoint(prop)
+    if (view.audience === 'player' && view.privacyMasks.some(mask => pointInResolvedMask(mask, point))) return
+    if (propModuleKind(prop) !== 'lamp' || !(prop.mount || prop.pinnedMount || prop.moduleKind)) return sceneGlow(glow)
+    const height = prop.mount || prop.pinnedMount ? .6 : .86
+    const elevation = prop.mount?.lightPositionMm?.elevationMm ?? prop.elevationMm + Math.round(prop.sizeMm.height * (prop.scale ?? 1) * height)
+    return { ...sceneGlow(glow), position: point3D(point, elevation) }
+  }
   function sceneRoof(roof: RoofSpecV2): Scene3DBundleV1['buildings'][number]['roof'] {
     const { style, material, overhangMm, pitchDeg, ridgeAxis, hasChimney, chimneyPositionMm } = roof
     return {
@@ -160,6 +171,8 @@ export function buildScene3DBundle(view: WorldViewV2): Scene3DBundleV1 {
       id: path.id, kind: path.kind, material: path.material, width: path.widthMm / 1000,
       ...(path.packId !== undefined && { packId: path.packId }),
       ...(path.railing !== undefined && { railing: path.railing }),
+      ...(path.kind === 'bridge' && (path.bridgeProfile || view.derivedRelations?.byEntityId[path.id]?.kind === 'path-water-jetty') &&
+        { bridgeProfile: path.bridgeProfile ?? 'jetty' as const }),
       ...(path.townSurface && { townSurface: true }),
       centerline: path.centerlineMm.map(point => point3D(point, path.elevationMm)),
     })),
@@ -170,7 +183,11 @@ export function buildScene3DBundle(view: WorldViewV2): Scene3DBundleV1 {
       ...(prop.modelSeed !== undefined && { modelSeed: prop.modelSeed }),
       position: point3D(prop.positionMm, prop.elevationMm), yawRadians: prop.rotationDeg * (-Math.PI / 180),
       size: { x: prop.sizeMm.width / 1000, y: prop.sizeMm.height / 1000, z: prop.sizeMm.depth / 1000 },
-      scale: prop.scale ?? 1, glow: prop.glow ? sceneGlow(prop.glow) : undefined,
+      scale: prop.scale ?? 1, glow: fixtureGlow(prop),
+      ...(prop.mirrored && { mirrored: true }),
+      ...((prop.moduleKind || prop.joint || prop.mount || prop.pinnedMount) && { moduleKind: propModuleKind(prop) }),
+      ...((prop.mount || prop.pinnedMount) && { mountedAs: prop.mount?.kind ?? prop.pinnedMount }),
+      ...(prop.growth && { growth: prop.growth }),
       ...(prop.token && { footprint: tokenFootprint(prop.token) }),
     })),
     lights: view.lights.map(light => ({

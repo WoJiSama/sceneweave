@@ -132,7 +132,8 @@ function LinkForm({ view, atlas, existing, doorId, initialMapId, onClose, shop }
   const floor = map.floors.find(item => item.id === floorId) ?? map.floors[0]
   const target = scene?.sourceId === map.id && scene.floor.id === floor.id ? scene : null
   const destination = point ?? center(target?.boundsMm ?? floor.boundsMm)
-  const doors = view.walls.flatMap(wall => wall.openings.filter(opening => opening.kind === 'door'))
+  const doors = view.walls.flatMap(wall => wall.openings.filter(opening =>
+    opening.kind === 'door' && !view.derivedRelations?.byEntityId[opening.id]))
   const preview = atlas.onPreviewMap
   useEffect(() => {
     let active = true
@@ -145,6 +146,10 @@ function LinkForm({ view, atlas, existing, doorId, initialMapId, onClose, shop }
   return <form className="sw-map-settings" onSubmit={event => {
     event.preventDefault()
     if (!name.trim() || !target || atlas.busy) return
+    if (door && !doors.some(item => item.id === door)) {
+      setError('请将自动门固定为独立门窗后再关联。')
+      return
+    }
     if (door && atlas.links.some(l => l.id !== existing?.id && l.source.mapId === view.sourceId &&
       l.source.kind === 'door' && l.source.openingId === door)) {
       setError('这扇门已有关联，请编辑已有入口。')

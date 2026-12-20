@@ -39,6 +39,9 @@ export function spatialQuery<T>(boundsFor: (item: T, variant: number) => BoundsM
   type Grid = { cells: Map<string, Entry[]>; spanning: Entry[] }
   type Index = { length: number; variant: number; entries: Entry[]; grid?: Grid }
   const indices = new WeakMap<readonly T[], Index>()
+  // A stamp usually appends to the last snapshot. Do not keep a closed map's
+  // props and grid alive through a module-level query function.
+  let previous: WeakRef<readonly T[]> | undefined
 
   function build(items: readonly T[], variant: number): Index {
     const entries: Entry[] = []
@@ -46,6 +49,22 @@ export function spatialQuery<T>(boundsFor: (item: T, variant: number) => BoundsM
       const bounds = boundsFor(item, variant)
       if (bounds) entries.push({ order, bounds, item })
     })
+    const index = { length: items.length, variant, entries }
+    indices.set(items, index)
+    return index
+  }
+
+  function buildFromPrefix(items: readonly T[], variant: number, prior?: readonly T[]): Index | undefined {
+    if (!prior || items.length <= prior.length) return
+    const source = indices.get(prior)
+    if (!source || source.length !== prior.length || source.variant !== variant) return
+    for (let i = 0; i < prior.length; i++) if (items[i] !== prior[i]) return
+    const entries = source.entries.slice()
+    for (let i = prior.length; i < items.length; i++) {
+      const item = items[i]
+      const bounds = boundsFor(item, variant)
+      if (bounds) entries.push({ order: i, bounds, item })
+    }
     const index = { length: items.length, variant, entries }
     indices.set(items, index)
     return index
@@ -71,12 +90,19 @@ export function spatialQuery<T>(boundsFor: (item: T, variant: number) => BoundsM
   }
 
   return (items: readonly T[], bounds: BoundsMm, paddingMm = 0, variant = 0): T[] => {
-    if (items.length < MIN_INDEXED_ITEMS) return items.filter(item => {
-      const itemBounds = boundsFor(item, variant)
-      return itemBounds !== undefined && overlapBounds(itemBounds, bounds, paddingMm)
-    })
+    if (items.length < MIN_INDEXED_ITEMS) {
+      previous = undefined
+      return items.filter(item => {
+        const itemBounds = boundsFor(item, variant)
+        return itemBounds !== undefined && overlapBounds(itemBounds, bounds, paddingMm)
+      })
+    }
     const cached = indices.get(items)
-    const index = cached?.length === items.length && cached.variant === variant ? cached : build(items, variant)
+    const prior = previous?.deref()
+    const index = cached?.length === items.length && cached.variant === variant
+      ? cached
+      : buildFromPrefix(items, variant, prior) ?? build(items, variant)
+    if (prior !== items) previous = new WeakRef(items)
     const area = cellsFor(bounds, paddingMm)
     const intersects = (entry: Entry) => overlapBounds(entry.bounds, bounds, paddingMm)
     // Wide overviews usually touch nearly every cell. Keep those in paint

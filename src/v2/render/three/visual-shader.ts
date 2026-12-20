@@ -25,7 +25,7 @@ export const visualShader = /* glsl */`
   float cloudShade(vec3 p) {
     vec2 edge = max(max(mapBounds.xy - p.xz, p.xz - mapBounds.zw), vec2(0.0));
     float fade = 1.0 - smoothstep(1.0, 18.0, length(edge));
-    return fade * cloudUV.w * texture(cloudMap, (p.xz - skySlope * p.y - cloudUV.xy) * cloudUV.z).r;
+    return fade * cloudUV.w * textureLod(cloudMap, (p.xz - skySlope * p.y - cloudUV.xy) * cloudUV.z, 0.0).r;
   }
 
   vec3 underCloud(vec3 c, float z) {
@@ -39,7 +39,7 @@ export const visualShader = /* glsl */`
   }
 
   float viewDepth(vec2 uv) {
-    float d = texture(sceneDepth, uv).r;
+    float d = textureLod(sceneDepth, uv, 0.0).r;
     return clipRange.x * clipRange.y / mix(clipRange.y, clipRange.x, d);
   }
 
@@ -119,7 +119,7 @@ export const visualShader = /* glsl */`
       vec2 uv = fogUV + direction * aspectScale * radius * sqrt((float(i) + 0.5) / float(count));
       float other = viewDepth(uv);
       float w = smoothstep(0.84 * z, 0.99 * z, other);
-      total += texture(sceneColor, uv).rgb * w;
+      total += textureLod(sceneColor, uv, 0.0).rgb * w;
       weight += w;
     }
     return total / weight;
@@ -131,7 +131,7 @@ export const visualShader = /* glsl */`
     for (int i = 0; i < 12; ++i) {
       direction = mat2(-0.73737, 0.67549, -0.67549, -0.73737) * direction;
       float r = (float(i) + 1.0) / 12.0;
-      vec3 c = texture(sceneColor, fogUV + direction * aspectScale * r * 0.019).rgb;
+      vec3 c = textureLod(sceneColor, fogUV + direction * aspectScale * r * 0.019, 0.0).rgb;
       float peak = max(max(c.r, c.g), c.b);
       halo += min(c, vec3(2.0)) * smoothstep(0.54, 1.55, peak) * (1.0 - r * 0.68);
     }
@@ -159,9 +159,9 @@ export const visualShader = /* glsl */`
       vec3 p = eye + fogRay * d;
       vec3 uvw = (worldToSun * vec4(p.x, p.y + datum, p.z, 1.0)).xyz;
       float border = min(min(uvw.x, 1.0 - uvw.x), min(uvw.y, 1.0 - uvw.y));
-      float visible = texture(sunDepth, uvw) * smoothstep(0.0, 0.06, border);
+      float visible = textureLod(sunDepth, uvw, 0.0) * smoothstep(0.0, 0.06, border);
       vec3 offset = (i % 2 == 0) ? across : along;
-      float edge = 1.0 - 0.5 * (texture(sunDepth, uvw - offset) + texture(sunDepth, uvw + offset));
+      float edge = 1.0 - 0.5 * (textureLod(sunDepth, uvw - offset, 0.0) + textureLod(sunDepth, uvw + offset, 0.0));
       float layer = smoothstep(-1.0, 0.35, p.y) * (1.0 - smoothstep(2.0, 8.5, p.y));
       if (cloudUV.w > 0.0) visible *= 1.0 - cloudShade(p);
       lit += visible * layer * smoothstep(2.0, 8.0, d) * (0.035 + edge * 1.7);

@@ -1,3 +1,4 @@
+import type { PropJointV2, PropMountV2 } from './relations/prop-types.js'
 import type {
   MaterialCategory,
   PropV2,
@@ -90,6 +91,8 @@ export interface BuiltProp3D<TObject = unknown> {
 }
 
 export interface PropBuildContext<TTexture = unknown> {
+  readonly joint?: PropJointV2
+  readonly mount?: PropMountV2
   /** Opaque cache identity for immutable geometry/materials shared only within this mounted view. */
   readonly resourceScope?: object
   /** Deterministic helper in [0, 1) keyed by modelSeed when specified, otherwise by prop ID. */
@@ -152,7 +155,7 @@ export interface TownFrontageStyle3D {
   windowStyle?: 'medieval-mullion' | 'tall-sash' | 'modern-panel'
   storeyTrim?: 'timber-beam' | 'stone-belt' | 'metal-band'
   cornerStyle?: 'timber-post' | 'stone-quoin' | 'flat-pilaster'
-  terraceRailing?: 'timber-post-rail' | 'stone-parapet' | 'iron-bar'
+  terraceRailing?: 'timber-post-rail' | 'stone-parapet' | 'iron-bar' | 'glass-panel' | 'pipe-rail' | 'rope-rail'
   stairhouseStyle?: 'pitched-timber' | 'flat-box'
   groundDadoHeightMm?: number
   roofTrimColor?: string
@@ -162,6 +165,22 @@ export interface TownFrontageStyle3D {
   extraRoofOverhangMm?: number
   /** Upper-storey jetty overhang in mm on free edges (never crosses party walls). */
   upperJettyMm?: number
+}
+
+/** Colours in sRGB. Each shape selects construction details independent of the map's active theme. */
+export interface RelationStyle3D {
+  readonly architecture?: 'hearth' | 'utility' | 'weathered' | 'modern' | 'tropical'
+  readonly frame: string
+  readonly panel: string
+  readonly accent: string
+  readonly trim: string
+  readonly light: string
+  readonly foliage: string
+  readonly foam: string
+  readonly bridge: 'plank' | 'grating' | 'masonry' | 'concrete' | 'suspension'
+  readonly gate: 'voussoir' | 'airlock' | 'wrought' | 'portal' | 'carved'
+  readonly pier: 'timber' | 'steel' | 'weathered' | 'glass' | 'bamboo'
+  readonly fitting: 'forged' | 'conduit' | 'ironwork' | 'aluminium' | 'rope'
 }
 
 export interface BridgeStyle3D {
@@ -225,6 +244,7 @@ export interface ThemePack3D<TThree = unknown, TObject = unknown, TTexture = unk
   getFacadeStyle?(style: WallStyleKind): FacadeStyle3D | undefined
   getTownFrontageStyle?(): TownFrontageStyle3D
   getBridgeStyle?(): BridgeStyle3D
+  getRelationStyle?(): RelationStyle3D
   getTownMaterials?(three: TThree, style: WallStyleKind, tone: TownRoofTone, context?: TownMaterialsContext): TownMaterials3D<TTexture>
   /** Opt in only for static meshes determined by the seed, category, size, quality, tint and decoration flag.
    * Shared resources live inside one mounted view. Each prop still has a separate scene node. */

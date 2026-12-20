@@ -10,6 +10,7 @@ export { resolveFluidSettings } from '@sceneweave/core'
 export { createFluidField, createFluidProfile, getFluidSurfaceElevationMm, type EffectiveFluidBank,
   type FluidBoundaryKind, type FluidBoundarySegment, type FluidField, type FluidFieldOptions, type FluidProfile, type FluidSample } from './fluid.js'
 export { fluidBankOverrideSegments, paintFluidBankOverride } from './fluid-bank.js'
+export { fluidHeightSampler, type FluidHeightSampler } from './fluid-bed.js'
 export { measureFluidBridgeDeckMm, type FluidBridgeGroundSampler, type FluidBridgePier } from './fluid-bridge.js'
 export { naturalChanges, propContactChanges, reliefChanges, reliefTouchesWater, sameGroundFloor, treeRootShade, usesNaturalSurfaceColor } from './natural-contacts.js'
 export { createNaturalField, type NaturalField, type NaturalSample } from './natural-field.js'

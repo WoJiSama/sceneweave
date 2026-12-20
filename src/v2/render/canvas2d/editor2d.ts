@@ -2,13 +2,13 @@ import {
   bridgeRailIds, buildCirclePolygonMm, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, diagnoseRoomBoundaryFailureMm, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
   MAX_ROUND_TOWER_RADIUS_MM, MIN_ROUND_TOWER_RADIUS_MM,
   getTokenFootprintMm, isFluidGuideInsideMm, isLayerLocked, MAX_BRUSH_STROKE_POINTS, MAX_FLUID_BANK_OVERRIDES, MAX_NATURAL_STROKE_POINTS,
-  isSimplePolygonMm, measurePathDeckMm, pointInPolygonMm, polygonAreaMm2, polylineLengthMm, propRotationAxes,
+  isSimplePolygonMm, measurePathDeckMm, pointInPolygonMm, polygonAreaMm2, polylineLengthMm, propJointSpanMm, propRotationAxes,
   resizeWallWithOpenings, resolveFluidSettings, sameJsonValue, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
   strokeFluidFootprintMm, strokeFootprintMm, transformFluidSettingsMm, WALL_SNAP_MM,
 } from '@sceneweave/core'
 import type {
   BatchEntityRef, BoundsMm, EnvironmentStrokeV2, FluidSettingsV2, Id, LightV2, NaturalSurfaceStrokeV2, NoteV2, PathV2, PointMm, PrivacyMaskV2, PropV2, ScatterPlacementMm, StrokeFootprintMm,
-  TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformStampV2, Visuals3D, WallV2, WorldViewV2,
+  ResolvedPropV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformStampV2, Visuals3D, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { beginTerrainStroke, inspectTerrain, type TerrainAnalysis, type TerrainSculptConfig, type TerrainStroke, type TerrainStrokePreview } from '@sceneweave/terrain'
 import {
@@ -104,10 +104,16 @@ function propLocalPoint(prop: PropPlanTransform, point: PointMm): PointMm {
   return { x: (x * cos + y * sin) / scale, y: (y * cos - x * sin) / scale * (prop.mirrored ? -1 : 1) }
 }
 
-function propContains(prop: PropV2, point: PointMm, tolerance: number, grid: TacticalGridV2): boolean {
+function propContains(prop: ResolvedPropV2, point: PointMm, tolerance: number, grid: TacticalGridV2): boolean {
   const local = propLocalPoint(prop, point)
   const scale = prop.scale ?? 1
   const x = Math.abs(local.x) * scale, y = Math.abs(local.y) * scale
+  if (prop.joint) {
+    const start = prop.joint.ends.start, end = prop.joint.ends.end
+    const [left, right] = propJointSpanMm(prop)
+    if (local.x * scale >= left - tolerance && local.x * scale <= right + tolerance && y <= prop.sizeMm.depth * scale / 2 + tolerance) return true
+    return [start, end].some(joint => joint?.polygonMm && pointInPolygonMm(point, joint.polygonMm))
+  }
   if (x <= prop.sizeMm.width * scale / 2 + tolerance && y <= prop.sizeMm.depth * scale / 2 + tolerance) return true
   if (!prop.token) return false
   const { width, depth } = getTokenFootprintMm(prop.token, grid)

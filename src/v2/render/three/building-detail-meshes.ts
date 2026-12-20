@@ -22,7 +22,7 @@ export interface BuildingDetailMaterials {
   fabric?: MeshStandardMaterial
 }
 
-type DetailFinishes = Required<BuildingDetailMaterials> & {
+export type DetailFinishes = Required<BuildingDetailMaterials> & {
   tint(material: MeshStandardMaterial, color?: string): MeshStandardMaterial
   shade(material: MeshStandardMaterial, factor: number): MeshStandardMaterial
 }

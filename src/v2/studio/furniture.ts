@@ -7,6 +7,7 @@ export type FreshProp = Omit<PropV2, 'id' | 'floorId' | 'positionMm'>
 export function catalogProp(item: PropCatalogItem): FreshProp {
   return {
     name: item.label, category: item.category, sizeMm: item.defaultSizeMm, layer: item.layer,
+    ...(item.moduleKind && { moduleKind: item.moduleKind }),
     elevationMm: 0, rotationDeg: 0, visibility: 'public', glow: item.defaultGlow,
   }
 }

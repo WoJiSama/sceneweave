@@ -31,6 +31,25 @@ export function createOceanArchipelagoPack(): ThemePack3D<typeof THREE, THREE.Ob
     id: 'ocean-archipelago',
     name: '远洋海岛',
     description: 'Sun-drenched coral lagoons, white sand beaches, weathered ship timber decks, coastal lighthouses, and tropical palms.',
+    getRelationStyle: () => ({
+      architecture: 'tropical', bridge: 'suspension', gate: 'carved', pier: 'bamboo', fitting: 'rope',
+      frame: '#9b7345', panel: '#c9ae79', accent: '#427c84', trim: '#65563b', light: '#ffcf86', foliage: '#85a957', foam: '#d5fff4',
+    }),
+    renderRecipe: {
+      roof: { widthMm: 334, courseMm: 302, archMm: 40, tintSpread: .12, profile: 'thatch' },
+      surface: {
+        wall: { relief: .51, staining: .36, moss: .27, importedWeight: .22 },
+        stone: { relief: .68, staining: .53, moss: .33, importedWeight: .24 },
+        wood: { relief: .63, staining: .39, moss: .19, importedWeight: .21 },
+        roof: { relief: .56, staining: .33, moss: .19, importedWeight: .22 },
+        terrain: { relief: .62, staining: .39, moss: .3, importedWeight: .23 },
+      },
+      light: { warmTint: '#ffd08a', halo: .42 },
+      water: { reflection: .69, ripple: .54 },
+      air: { plumeTint: '#e6dbc7', moteTint: '#fff2a5', moteDensity: .47, plume: 'smoke', motes: 'firefly' },
+      canopy: { leafTint: '#a1c65a', density: .81 },
+      grade: { coolAmbient: '#91c8d8', warmSun: '#ffe0a1', ambientOcclusion: .46 },
+    },
     getAtmosphere: (timeOfDay, weather) => getOceanArchipelagoAtmosphere({ timeOfDay, weather }),
     fluidStyle: {
       shallow: '#53baad', deep: '#195586', foam: '#cefffa',
@@ -43,7 +62,8 @@ export function createOceanArchipelagoPack(): ThemePack3D<typeof THREE, THREE.Ob
     getFacadeStyle: style => facadeStyles[style],
     getTownFrontageStyle: () => ({
       windowStyle: 'medieval-mullion', storeyTrim: 'timber-beam', cornerStyle: 'timber-post',
-      terraceRailing: 'timber-post-rail', stairhouseStyle: 'pitched-timber',
+      terraceRailing: 'rope-rail', stairhouseStyle: 'pitched-timber',
+      roofTrimColor: '#796242', extraRoofOverhangMm: 190,
     }),
     getBridgeStyle: () => ({ railingStyle: 'heavy-timber', stoneAbutments: false }),
     canShareSeededModel: prop => !litProps.has(prop.category),

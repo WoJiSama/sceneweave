@@ -246,7 +246,7 @@ describe('ocean-archipelago props', () => {
   it('provides island town frontage and bridge styles', () => {
     expect(pack.getTownFrontageStyle?.()).toEqual({
       windowStyle: 'medieval-mullion', storeyTrim: 'timber-beam', cornerStyle: 'timber-post',
-      terraceRailing: 'timber-post-rail', stairhouseStyle: 'pitched-timber',
+      terraceRailing: 'rope-rail', stairhouseStyle: 'pitched-timber', roofTrimColor: '#796242', extraRoofOverhangMm: 190,
     })
     expect(pack.getBridgeStyle?.()).toEqual({ railingStyle: 'heavy-timber', stoneAbutments: false })
   })

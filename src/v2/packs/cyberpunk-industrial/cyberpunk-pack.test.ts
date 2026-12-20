@@ -239,7 +239,7 @@ describe('cyberpunk-industrial props', () => {
   it('uses cyberpunk frontage and bridge details', () => {
     expect(pack.getTownFrontageStyle?.()).toMatchObject({
       windowStyle: 'modern-panel', storeyTrim: 'metal-band', cornerStyle: 'flat-pilaster',
-      terraceRailing: 'iron-bar', stairhouseStyle: 'flat-box',
+      terraceRailing: 'pipe-rail', stairhouseStyle: 'flat-box',
     })
     expect(pack.getBridgeStyle?.()).toMatchObject({ railingStyle: 'metal', stoneAbutments: false })
   })

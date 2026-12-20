@@ -164,6 +164,7 @@ export interface OpeningInspectorProps {
   deleteDisabled?: boolean
   derivedRecord?: DerivedRelationRecordV2
   onPinDerived?: () => void
+  onRestoreDerived?: () => void
   linkSlot?: ReactNode
   linkButtonLabel?: string
   onUpdate: (patch: Partial<OpeningV2>) => void
@@ -189,6 +190,7 @@ export function OpeningInspector({
   deleteDisabled,
   derivedRecord,
   onPinDerived,
+  onRestoreDerived,
   linkSlot,
   linkButtonLabel,
   onUpdate,
@@ -258,6 +260,12 @@ export function OpeningInspector({
           )}
         </div>
       )}
+      {onRestoreDerived && <div className="sw-inspector-hint-box">
+        <p>{deleteDisabled ? '请先解除这扇门的地图关联。' : '恢复后移除独立门窗，按当前联动设置重新生成。'}</p>
+        <button type="button" className="sw-button" disabled={locked || deleteDisabled} onClick={onRestoreDerived}>
+          恢复自动联动
+        </button>
+      </div>}
       {hasSecretBoundaryWarning && (
         <div className="sw-inspector-hint-box">
           <p>此门窗位于秘密房间边界墙上，若希望玩家看不到，请勾选「秘密门窗」。</p>

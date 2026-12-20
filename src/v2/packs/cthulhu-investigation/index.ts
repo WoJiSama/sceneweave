@@ -33,6 +33,25 @@ export function createCthulhuInvestigationPack(): ThemePack3D<typeof THREE, THRE
     id: 'cthulhu-investigation',
     name: '克苏鲁调查',
     description: '1920s Arkham and New England gaslight studies, fog-shrouded manors, antique walnut paneling, mossy cobblestones, and eldritch relics.',
+    getRelationStyle: () => ({
+      architecture: 'weathered', bridge: 'masonry', gate: 'wrought', pier: 'weathered', fitting: 'ironwork',
+      frame: '#514133', panel: '#817463', accent: '#89755b', trim: '#343a3b', light: '#ecbc81', foliage: '#718254', foam: '#bfd1c5',
+    }),
+    renderRecipe: {
+      roof: { widthMm: 258, courseMm: 242, archMm: 24, tintSpread: .12, profile: 'slate' },
+      surface: {
+        wall: { relief: .55, staining: .64, moss: .31, importedWeight: .21 },
+        stone: { relief: .71, staining: .72, moss: .52, importedWeight: .26 },
+        wood: { relief: .48, staining: .58, moss: .23, importedWeight: .22 },
+        roof: { relief: .38, staining: .58, moss: .26, importedWeight: .19 },
+        terrain: { relief: .62, staining: .57, moss: .53, importedWeight: .2 },
+      },
+      light: { warmTint: '#efb878', halo: .4 },
+      water: { reflection: .54, ripple: .28 },
+      air: { plumeTint: '#b5b6a3', moteTint: '#c6bbaa', moteDensity: .24, plume: 'smoke', motes: 'dust' },
+      canopy: { leafTint: '#899266', density: .52 },
+      grade: { coolAmbient: '#9ea9b0', warmSun: '#e3c69a', ambientOcclusion: .66 },
+    },
     getAtmosphere: (timeOfDay, weather) => getCthulhuAtmosphere({ timeOfDay, weather }),
     fluidStyle: {
       shallow: '#527468', deep: '#253943', foam: '#b7cbc6',

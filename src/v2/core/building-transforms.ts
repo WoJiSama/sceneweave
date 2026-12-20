@@ -616,6 +616,13 @@ function transformRoomEntities(
     props: doc.props.map(prop => {
       const moved = position(prop, selected?.propIds)
       if (moved === prop) return prop
+      if (prop.mountSource) {
+        const free = prop.mountSource
+        const original = point({ x: prop.positionMm.x + free.offsetMm.x, y: prop.positionMm.y + free.offsetMm.y })
+        moved.mountSource = { ...free, offsetMm: { x: original.x - moved.positionMm.x, y: original.y - moved.positionMm.y },
+          ...(axis && { mirrored: !free.mirrored, rotationOffsetDeg: -free.rotationOffsetDeg }),
+          ...(factor !== 1 && { scale: (free.scale ?? 1) * factor }) }
+      }
       return { ...moved,
         ...(angle && { rotationDeg: angle(prop.rotationDeg) }),
         ...(axis && { mirrored: prop.mirrored ? undefined : true }),

@@ -134,6 +134,21 @@ export class OverviewPropBatches {
     this.releasePlan()
   }
 
+  /** A hand-placed prop without a generation seed always uses its own mesh.
+   * Keep the existing woodland instances when only these exceptions change. */
+  keepAfterStamp(definitions: readonly PropV2[]): boolean {
+    if (this.invalid || !this.layout || this.props.size !== definitions.length) return false
+    const previous = this.definitions
+    const count = Math.min(previous.length, definitions.length)
+    for (let i = 0; i < count; i++) if (previous[i] !== definitions[i]) return false
+    const longer = definitions.length > previous.length ? definitions : previous
+    for (let i = count; i < longer.length; i++) if (longer[i].modelSeed !== undefined) return false
+    const included = this.plan?.omitted.size ?? this.layout.sources.length
+    if (!this.hasEnoughSources(included, definitions.length)) return false
+    this.definitions = definitions
+    return true
+  }
+
   /** Unknown changes to the original models require a fresh mount. */
   invalidate(): void {
     this.invalid = true
@@ -179,8 +194,7 @@ export class OverviewPropBatches {
     this.group.clear()
   }
 
-  private hasEnoughSources(count: number): boolean {
-    const props = this.definitions.length
+  private hasEnoughSources(count: number, props = this.definitions.length): boolean {
     return count > 0 && props - count <= Math.min(32, Math.floor(props * 0.1))
   }
 

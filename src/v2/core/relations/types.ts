@@ -1,3 +1,4 @@
+import type { DerivedFallV2, DerivedWaterfrontV2, DerivedWaterRegionV2 } from './water-types.js'
 import type {
   Id,
   MaterialCategory,
@@ -24,6 +25,11 @@ export interface WorldRelationsConfigV2 {
   autoWallClip?: boolean
   autoRoadMerge?: boolean
   autoSlopeFoundation?: boolean
+  autoPropJoin?: boolean
+  autoMount?: boolean
+  autoWaterMerge?: boolean
+  autoWaterfront?: boolean
+  autoVegetation?: boolean
 }
 
 export interface AutoDoorIntentV2 {
@@ -76,6 +82,12 @@ export type DerivedRelationKindV2 =
   | 'wall-room-clip'
   | 'path-path-junction'
   | 'slope-foundation'
+  | 'prop-joint'
+  | 'wall-mount'
+  | 'bridge-mount'
+  | 'water-merge'
+  | 'waterfall'
+  | 'waterfront-pier'
 
 export interface DerivedRelationRecordV2 {
   key: string
@@ -83,7 +95,7 @@ export interface DerivedRelationRecordV2 {
   entityId: Id
   wallId?: Id
   sourceIds: Id[]
-  intentOwner: { kind: 'room' | 'wall' | 'path'; id: Id }
+  intentOwner: { kind: 'room' | 'wall' | 'path' | 'prop' | 'terrain'; id: Id }
   mode?: string
 }
 
@@ -119,6 +131,9 @@ export interface DerivedRelationsViewV2 {
   fenceWallIds: Id[]
   junctions: DerivedJunctionV2[]
   foundations: DerivedFoundationV2[]
+  waterRegions?: DerivedWaterRegionV2[]
+  falls?: DerivedFallV2[]
+  waterfronts?: DerivedWaterfrontV2[]
 }
 
 export interface ResolvedRelationsConfigV2 {
@@ -131,6 +146,11 @@ export interface ResolvedRelationsConfigV2 {
   autoWallClip: boolean
   autoRoadMerge: boolean
   autoSlopeFoundation: boolean
+  autoPropJoin: boolean
+  autoMount: boolean
+  autoWaterMerge: boolean
+  autoWaterfront: boolean
+  autoVegetation: boolean
 }
 
 export function resolveRelationsConfig(config?: WorldRelationsConfigV2): ResolvedRelationsConfigV2 {
@@ -145,6 +165,11 @@ export function resolveRelationsConfig(config?: WorldRelationsConfigV2): Resolve
       autoWallClip: false,
       autoRoadMerge: false,
       autoSlopeFoundation: false,
+      autoPropJoin: false,
+      autoMount: false,
+      autoWaterMerge: false,
+      autoWaterfront: false,
+      autoVegetation: false,
     }
   }
   return {
@@ -157,5 +182,10 @@ export function resolveRelationsConfig(config?: WorldRelationsConfigV2): Resolve
     autoWallClip: config.autoWallClip ?? true,
     autoRoadMerge: config.autoRoadMerge ?? true,
     autoSlopeFoundation: config.autoSlopeFoundation ?? true,
+    autoPropJoin: config.autoPropJoin ?? true,
+    autoMount: config.autoMount ?? true,
+    autoWaterMerge: config.autoWaterMerge ?? true,
+    autoWaterfront: config.autoWaterfront ?? true,
+    autoVegetation: config.autoVegetation ?? true,
   }
 }

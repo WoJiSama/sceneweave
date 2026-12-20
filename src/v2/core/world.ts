@@ -6,6 +6,7 @@ import type {
   RoundTowerSpecV2,
 } from './building-attributes.js'
 import type { NaturalSurfaceV2 } from './natural-surface.js'
+import type { PropModuleKindV2, ResolvedPropV2 } from './relations/prop-types.js'
 import type {
   AutoArchIntentV2,
   AutoBridgeIntentV2,
@@ -439,12 +440,24 @@ export interface RoomV2 {
   frontage?: FrontageV2
   fusionMode?: RoomFusionModeV2
   autoDoor?: boolean
+  autoWaterfront?: boolean
+  /** Explicit membership survives switching off automatic shoreline adaptation. */
+  bakedWaterGroup?: Id
   autoDoorIntent?: AutoDoorIntentV2
   pinnedAutoDoor?: boolean
   visibility: Visibility
 }
 
+export interface PinnedSourceV2 {
+  kind: 'path' | 'room' | 'wall'
+  id: Id
+  key: string
+  /** Only a doorway fixed together with its pier is released with the group. */
+  bakedWaterGroup?: Id
+}
+
 export interface OpeningV2 {
+  pinnedSource?: PinnedSourceV2
   id: Id
   wallId: Id
   kind: 'door' | 'window'
@@ -592,6 +605,8 @@ export interface TerrainAreaV2 {
   visibility: Visibility
   /** Water appearance and editable flow geometry. The physical bed remains elevationMm. */
   fluid?: FluidSettingsV2
+  autoWaterMerge?: boolean
+  bakedWaterGroup?: Id
   /** Explicit contact material when this is a ground surface. */
   fluidContact?: FluidContactBankV2
 }
@@ -603,6 +618,8 @@ export interface PathV2 {
   packId?: string
   layerId?: Id
   kind: 'road' | 'bridge' | 'stairs' | 'ramp'
+  bridgeProfile?: 'jetty' | 'arch'
+  pinnedSource?: PinnedSourceV2
   townSurface?: boolean
   centerlineMm: PointMm[]
   widthMm: number
@@ -737,6 +754,23 @@ export interface PropV2 {
   name: string
   nameOrigin?: PropNameOrigin
   category: PropCategory
+  moduleKind?: PropModuleKindV2
+  /** A mounted prop can keep its form and pose without retaining its host's ID. */
+  pinnedMount?: 'wall' | 'door-post' | 'bridge-post'
+  pinnedGrowth?: 'moss' | 'vine'
+  /** Original free-standing pose, relative to the frozen fixture so a copy can be released in place. */
+  mountSource?: {
+    offsetMm: PointMm
+    elevationOffsetMm: number
+    rotationOffsetDeg: number
+    sizeMm: PropV2['sizeMm']
+    mirrored?: boolean
+    scale?: number
+  }
+  autoJoin?: boolean
+  bakedJoinGroup?: Id
+  autoMount?: boolean
+  autoVegetation?: boolean
   /** Center position in world mm. */
   positionMm: PointMm
   /** Base elevation off floor datum in mm (includes table/crate contact height). */
@@ -950,7 +984,7 @@ export interface WorldViewV2 {
   walls: WallV2[]
   terrainAreas: TerrainAreaV2[]
   paths: PathV2[]
-  props: PropV2[]
+  props: ResolvedPropV2[]
   lights: LightV2[]
   /** Resolved solid privacy masks (present only for `player` audience, or translucent overlay for `gm`). */
   privacyMasks: ResolvedMaskPolygonV2[]

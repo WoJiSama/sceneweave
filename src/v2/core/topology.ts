@@ -215,6 +215,9 @@ export function worldEntityIds(doc: WorldDocumentV2): Set<Id> {
 
 export function createWorldIdAllocator(doc: WorldDocumentV2, reservedIds?: ReadonlySet<Id>): (kind: string) => Id {
   const ids = worldEntityIds(doc)
+  for (const item of doc.rooms) if (item.bakedWaterGroup) ids.add(item.bakedWaterGroup)
+  for (const item of doc.terrainAreas) if (item.bakedWaterGroup) ids.add(item.bakedWaterGroup)
+  for (const prop of doc.props) if (prop.bakedJoinGroup) ids.add(prop.bakedJoinGroup)
   for (const layer of doc.layers ?? []) ids.add(layer.id)
   let sequence = 0
   return kind => {

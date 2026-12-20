@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import type { FluidBoundarySegment, FluidProfile, FluidSample } from '@sceneweave/terrain'
 import type { PlanRing, ThreeThemePack } from './architecture.js'
-import type { FluidHeightSampler } from './fluid-bed.js'
+import type { FluidHeightSampler } from '@sceneweave/terrain'
 import type { ThreeQuality } from './prop-adapter.js'
 
 interface ExposedStone { x: number; z: number; radius: number }

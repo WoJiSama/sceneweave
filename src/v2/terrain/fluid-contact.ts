@@ -1,11 +1,10 @@
 import {
-  bridgeRailIds, getTacticalGrid, getTokenFootprintMm, measureFluidCenterlineMm, projectFluidCenterlineMm, projectFluidCenterlineSegmentMm, propRotationAxes,
-  type BoundsMm, type FluidCenterlineSegmentMm, type FluidContactBankV2, type MaterialCategory, type PointMm, type WorldViewV2,
+  WATERFRONT_DECK_THICKNESS_MM, bridgeRailIds, createGroundSamplerMm, effectiveFluidBridgeProfile, getTacticalGrid, getTokenFootprintMm, measureFluidCenterlineMm, projectFluidCenterlineMm, projectFluidCenterlineSegmentMm, propRotationAxes,
+  type BoundsMm, type FluidCenterlineSegmentMm, type FluidContactBankV2, type MaterialCategory, type PathV2, type PointMm, type WorldViewV2,
 } from '@sceneweave/core'
 import { bridgePlankCornersMm, measureFluidBridgeDeckMm, sliceBridgePlankMm, type FluidBridgeDeck, type FluidBridgeGroundSampler } from './fluid-bridge.js'
 import { advance, difference, fluidRing, mix, padBounds, pointBounds, segmentBounds, smoothstep01, spatialIndex, unit, type FluidRing } from './fluid-geometry.js'
 import { hasNonZeroHeightfield } from './heightfield.js'
-import { createTerrainProvider } from './provider.js'
 
 export function materialBank(material: MaterialCategory): FluidContactBankV2 {
   switch (material) {
@@ -38,7 +37,7 @@ interface RockEllipse {
 interface FluidContactOptions {
   nearby(bounds: BoundsMm): boolean
   isFullyMasked(ring: FluidRing): boolean
-  bridgeGroundHeightMm?: FluidBridgeGroundSampler
+  bridgeGroundHeightMm?: (point: PointMm, path: PathV2) => number | undefined
   flatGroundHeightMm: FluidBridgeGroundSampler
   pierBottomMm: number
   liquidLevelsAt(bounds: BoundsMm, lowMm: number, highMm: number): number[]
@@ -75,11 +74,19 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
   const grid = getTacticalGrid(view)
   const solids: SolidContact[] = []
   const add = (solid: SolidContact) => { if (!isFullyMasked(solid.shape)) solids.push(solid) }
+  const waterfronts = view.derivedRelations?.waterfronts ?? []
+  const suspended = new Set(waterfronts.map(pier => pier.roomId))
   for (const room of view.rooms) {
     if (room.polygonMm.length < 3) continue
     const shape = fluidRing(room.polygonMm)
-    if (nearby(shape.bounds)) add({ shape, lowMm: -Infinity, highMm: room.elevationMm, rank: 6,
+    if (nearby(shape.bounds)) add({ shape, lowMm: suspended.has(room.id) ? room.elevationMm - WATERFRONT_DECK_THICKNESS_MM : -Infinity, highMm: room.elevationMm, rank: 6,
       bank: materialBank(room.floorMaterial), protected: true })
+  }
+  for (const pier of waterfronts) for (const { positionMm, sizeMm } of pier.supports) {
+    if (!nearby(pointBounds(positionMm, sizeMm))) continue
+    add({ shape: rectangle(positionMm, { x: 1, y: 0 }, sizeMm, sizeMm), lowMm: pierBottomMm,
+      highMm: pier.elevationMm - WATERFRONT_DECK_THICKNESS_MM, rank: 5, protected: false,
+      obstacle: { center: positionMm, radiusMm: sizeMm * Math.SQRT1_2, minExposureMm: 0 } })
   }
   for (const wall of view.walls) {
     const length = Math.hypot(wall.endMm.x - wall.startMm.x, wall.endMm.y - wall.startMm.y)
@@ -93,9 +100,9 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
   const datumMm = view.floor.elevationMm
   // Match the authored elevation offset used for grounded 3D props on sculpted floors.
   const sculpted = hasNonZeroHeightfield(view.floor.heightfield)
-  const terrain = sculpted || (!options.bridgeGroundHeightMm && view.environment.stageMode === 'landscape') ? createTerrainProvider(view) : undefined
-  const sampleGroundMm: FluidBridgeGroundSampler = options.bridgeGroundHeightMm ?? (terrain
-    ? point => terrain.getGroundHeightAt(point.x / 1000, point.y / 1000) * 1000 : options.flatGroundHeightMm)
+  let terrain = sculpted || (!options.bridgeGroundHeightMm && view.environment.stageMode === 'landscape') ? createGroundSamplerMm(view) : undefined
+  const legacyGroundMm = terrain ?? options.flatGroundHeightMm
+  const bridgeGroundHeightMm = options.bridgeGroundHeightMm
   // Attached rails rest on the arched deck. Grounding them on the riverbed
   // creates a row of fictitious obstacles downstream of the real piers.
   const decks = new Map<string, FluidBridgeDeck>()
@@ -104,7 +111,10 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
   for (const path of view.paths) {
     if (path.kind !== 'bridge' || !path.centerlineMm.some((point, i, all) =>
       i > 0 && nearby(padBounds(segmentBounds(all[i - 1], point), path.widthMm / 2)))) continue
-    const deck = measureFluidBridgeDeckMm(path, sampleGroundMm)
+    const profile = effectiveFluidBridgeProfile(view, path)
+    const groundAt = bridgeGroundHeightMm ? (point: PointMm) => bridgeGroundHeightMm(point, path)
+      : profile ? (terrain ??= createGroundSamplerMm(view)) : legacyGroundMm
+    const deck = measureFluidBridgeDeckMm(path, groundAt, profile === 'jetty')
     if (!deck) continue
     decks.set(path.id, deck)
     if (!rails.length) continue
@@ -133,7 +143,7 @@ export function createFluidContacts(view: WorldViewV2, options: FluidContactOpti
     if (!nearby(pointBounds(center, Math.hypot(width, depth) * scale / 2))) continue
     const { cos, sin } = propRotationAxes(prop.rotationDeg)
     const shape = rectangle(center, { x: cos, y: sin }, width * scale, depth * scale)
-    const ground = sculpted && terrain && !prop.roomId ? terrain.getGroundHeightAt(prop.positionMm.x / 1000, prop.positionMm.y / 1000) * 1000 : datumMm
+    const ground = sculpted && terrain && !prop.roomId ? terrain(prop.positionMm) : datumMm
     const lowMm = rail?.elevation ?? (prop.elevationMm + ground - datumMm)
     const highMm = lowMm + prop.sizeMm.height * scale
     const rock = prop.volumeKind === 'rock' || prop.category === 'boulder'

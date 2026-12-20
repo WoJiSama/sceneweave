@@ -5,7 +5,7 @@ import type { EffectFrame } from './effect-frame.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { builtinMaterialColor } from './builtin-material-color.js'
-import { plainLampShader, wrapsWithLampShader } from './lamp-shadows.js'
+import { lampAtlasId, plainLampShader, wrapsWithLampShader } from './lamp-shadows.js'
 import { surfaceNoiseTexture, surfaceWaterDetails, surfaceWaterTexture, type SurfaceWaterDetails } from './surface-detail-textures.js'
 
 export { surfaceWaterDetails, type SurfaceWaterDetails } from './surface-detail-textures.js'
@@ -109,6 +109,9 @@ export function setSurfaceDetailSettings(tracker: ResourceTracker, settings: Sur
 const vertex = /* glsl */ `
 varying vec3 swDetailWorld;
 varying vec3 swDetailLocal;
+#ifdef SW_BATCH_LOCAL_GRAIN
+  attribute vec3 swOriginalPosition;
+#endif
 `
 
 const vertexPosition = /* glsl */ `
@@ -120,7 +123,11 @@ vec4 swDetailPosition = vec4( transformed, 1.0 );
   swDetailPosition = instanceMatrix * swDetailPosition;
 #endif
 swDetailWorld = ( modelMatrix * swDetailPosition ).xyz;
-swDetailLocal = transformed;
+#ifdef SW_BATCH_LOCAL_GRAIN
+  swDetailLocal = swOriginalPosition;
+#else
+  swDetailLocal = transformed;
+#endif
 `
 
 const fragment = /* glsl */ `
@@ -138,14 +145,17 @@ uniform vec3 swDetailMoss;
 #endif
 
 vec4 swDetailSample( vec3 p, vec3 weight ) {
+  vec4 detail = vec4(0.0);
   if (swDetailFrame.x > 0.75) {
-    return texture2D(swSurfaceNoise, p.zy) * weight.x
+    detail = texture2D(swSurfaceNoise, p.zy) * weight.x
       + texture2D(swSurfaceNoise, p.xz) * weight.y
       + texture2D(swSurfaceNoise, p.xy) * weight.z;
+  } else {
+    vec2 uv = weight.y >= max(weight.x, weight.z) ? p.xz
+      : weight.x > weight.z ? p.zy : p.xy;
+    detail = texture2D(swSurfaceNoise, uv);
   }
-  vec2 uv = weight.y >= max(weight.x, weight.z) ? p.xz
-    : weight.x > weight.z ? p.zy : p.xy;
-  return texture2D(swSurfaceNoise, uv);
+  return detail;
 }
 
 float swDetailShore( vec3 world ) {
@@ -235,6 +245,7 @@ const installed = new WeakSet<Standard>()
 const batchable = new WeakMap<THREE.Material, {
   hooks: readonly [THREE.Material['onBeforeCompile'], THREE.Material['customProgramCacheKey']]
   worldGrain: boolean
+  uniformKey: string
 }>()
 const instanceColors = new WeakMap<THREE.Material, { base: Standard; multiplier: THREE.Color }>()
 const waterIds = new WeakMap<SurfaceWaterDetails, number>()
@@ -255,6 +266,10 @@ export function isInstancedSurfaceDetailMaterial(material: THREE.Material): bool
 
 export function isWorldSurfaceDetailMaterial(material: THREE.Material) {
   return batchable.get(material)?.worldGrain === true && isInstancedSurfaceDetailMaterial(material)
+}
+
+export function mergedSurfaceDetail(material: THREE.Material) {
+  return isInstancedSurfaceDetailMaterial(material) ? batchable.get(material) : undefined
 }
 
 export function surfaceDetailInstanceColor(material: THREE.Material) {
@@ -328,7 +343,8 @@ export function attachSurfaceDetail(source: Standard, tracker: ResourceTracker, 
   installed.add(material)
   if (instanceBase && colored) instanceColors.set(material, { base: instanceBase, multiplier: colored.multiplier })
   if (Object.getPrototypeOf(source) === THREE.MeshStandardMaterial.prototype && plainLampShader(source)) {
-    batchable.set(material, { hooks: [material.onBeforeCompile, material.customProgramCacheKey], worldGrain: !localGrain })
+    batchable.set(material, { hooks: [material.onBeforeCompile, material.customProgramCacheKey], worldGrain: !localGrain,
+      uniformKey: uniforms.swSurfaceNoise.value.id + '/' + lampAtlasId(source) + '/' + variantKey })
   }
   materials.set(variantKey, material)
   material.addEventListener('dispose', () => {

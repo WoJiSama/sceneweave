@@ -41,14 +41,16 @@ import { buildFluidFootprintMm, transformFluidSettingsMm } from './fluid.js'
 import { getMapTokenAssetIds } from './map-token.js'
 import type { NaturalSurfaceV2 } from './natural-surface.js'
 import { getPackPropLabel, isPackDefaultPropName } from './pack-labels.js'
+import { applyRelationGroup, type RelationGroupRef } from './relations/baked-groups.js'
 import {
   applyBakeRoomFusion, applyPinDerivedRelation, applySetEntityAutoRelations, applySetRoomFusionMode,
-  applySetWorldRelations, applyUnpinDerivedRelation, applyUpdateDerivedStyleIntent,
+  applySetWorldRelations, applyUnpinDerivedRelation, applyUpdateDerivedStyleIntent, sameDerivedPlacement,
   type DerivedStyleIntentPatch, type DerivedStyleSlot, type EntityAutoRelationsPatch,
   type PathAutoRelationsPatch, type RelationEntityRef, type RoomAutoRelationsPatch,
   type UnpinEntityRef, type WallAutoRelationsPatch,
 } from './relations/commands.js'
 import type { DerivedRelationRecordV2, RoomFusionModeV2, WorldRelationsConfigV2 } from './relations/types.js'
+import { propModuleKind } from './relations/prop-types.js'
 import { cloneSafeJson, freezeSnapshot, sameJsonValue } from './safe-json.js'
 import { getTacticalGrid } from './tactical-grid.js'
 import { patchVisualModule, type VisualModule, type Visuals3D } from './visuals.js'
@@ -187,15 +189,15 @@ export class UndoStack<T> {
     return this.future.length > 0
   }
 
-  undo(): boolean {
-    if (!this.canUndo()) return false
+  undo(allow?: (target: T) => boolean): boolean {
+    if (!this.canUndo() || (allow && !allow(this.past.at(-1)!))) return false
     this.future.push(this.current)
     this.current = this.past.pop()!
     return true
   }
 
-  redo(): boolean {
-    if (!this.canRedo()) return false
+  redo(allow?: (target: T) => boolean): boolean {
+    if (!this.canRedo() || (allow && !allow(this.future.at(-1)!))) return false
     this.past.push(this.current)
     this.current = this.future.pop()!
     return true
@@ -404,6 +406,7 @@ function translateEntity<T extends MovableEntity>(doc: WorldDocumentV2, entity: 
 
 export class WorldStore {
   private districtPlanner?: DistrictPlanner
+  private linkedDoors: ReadonlySet<Id> = new Set()
   private readonly collectionLocks = new Set<{ keys: ReadonlySet<LayerCollection>; blocked?: (key: LayerCollection) => void }>()
   private readonly history: UndoStack<WorldDocumentV2>
   private readonly listeners = new Set<WorldListener>()
@@ -450,6 +453,7 @@ export class WorldStore {
       districtPlanner: this.districtPlanner, expandFloorBounds: this.expandFloorBounds, extensions: this.extensionRegistry,
     })
     for (const { keys } of this.collectionLocks) draft.bindCollectionLocks([...keys])
+    draft.linkedDoors = this.linkedDoors
     return command(draft) ? { doc: draft.getSnapshot() } : { error: draft.getLastError() ?? '当前位置无法放置' }
   }
 
@@ -480,7 +484,7 @@ export class WorldStore {
         return this.failFalse('当前对象类型处于锁定编辑状态')
       }
     }
-    if (!this.history.push(freezeSnapshot(next))) return false
+    if (!this.preservesLinkedDoors(next) || !this.history.push(freezeSnapshot(next))) return false
     for (const id of worldIdsWithLayers(next)) this.reservedIds.add(id)
     return this.notify()
   }
@@ -602,6 +606,28 @@ export class WorldStore {
     return () => { this.collectionLocks.delete(lock) }
   }
 
+  /** Map links live outside the document's undo history. Protect their authored
+   * doors across topology edits, automatic restoration and history traversal. */
+  bindLinkedDoors(ids: Iterable<Id>) {
+    const previous = this.linkedDoors
+    const linked = new Set(ids)
+    this.linkedDoors = linked
+    return () => { if (this.linkedDoors === linked) this.linkedDoors = previous }
+  }
+
+  private preservesLinkedDoors(next: WorldDocumentV2): boolean {
+    const before = this.getSnapshot()
+    if (!this.linkedDoors.size || before.walls === next.walls) return true
+    const needed = new Map<Id, Id>()
+    for (const wall of before.walls) for (const door of wall.openings) {
+      if (door.kind === 'door' && this.linkedDoors.has(door.id)) needed.set(door.id, wall.floorId)
+    }
+    for (const wall of next.walls) for (const door of wall.openings) {
+      if (door.kind === 'door' && needed.get(door.id) === wall.floorId) needed.delete(door.id)
+    }
+    return !needed.size || this.failFalse('请先解除门的地图关联，再执行此操作。')
+  }
+
   bindDistrictPlanner(planner: DistrictPlanner) {
     const previous = this.districtPlanner
     this.districtPlanner = planner
@@ -690,7 +716,7 @@ export class WorldStore {
         const next = migrate(prop, syncProps)
         const translate = prop.nameOrigin === 'catalog' || (prop.nameOrigin === undefined
           && isPackDefaultPropName(prop.name, prop.category, prop.packId ?? prevPackId))
-        return syncProps && translate ? { ...next, name: getPackPropLabel(packId, prop.category) } : next
+        return syncProps && translate && !prop.moduleKind ? { ...next, name: getPackPropLabel(packId, prop.category) } : next
       })
       const districts = doc.districts?.map(district => {
         const generationPacks = { ...district.generationPacks }
@@ -1758,6 +1784,7 @@ export class WorldStore {
       const source = doc.floors.find(floor => floor.id === area.floorId)
       if (!source) return null
       const moved = translateTerrainArea(area, { x: 0, y: 0 }, floorId, target.elevationMm - source.elevationMm)
+      delete moved.bakedWaterGroup
       return this.encloseFloorPoints({ ...doc, terrainAreas: doc.terrainAreas.with(index, moved) }, floorId, moved.polygonMm)
     })
   }
@@ -1772,6 +1799,7 @@ export class WorldStore {
       const offset = roundPointMm(options.offsetMm ?? (source === target ? { x: 500, y: 500 } : { x: 0, y: 0 }))
       const nextId = this.entityId(doc, 'terrain')!
       const duplicate = { ...translateTerrainArea(area, offset, target.id, target.elevationMm - source.elevationMm), id: nextId }
+      delete duplicate.bakedWaterGroup
       return { doc: this.encloseFloorPoints({ ...doc, terrainAreas: [...doc.terrainAreas, duplicate] }, target.id, duplicate.polygonMm), result: nextId }
     })
   }
@@ -1812,6 +1840,7 @@ export class WorldStore {
       const merged = mergeAssets(doc.assets, assets)
       if ('error' in merged) return this.fail(merged.error)
       let next = deleteNullFields({ ...before, ...normalized, id: before.id, floorId: before.floorId } as PathV2, ['surfaceAssetRef'])
+      if (next.kind !== 'bridge') delete next.bridgeProfile
       if (Object.hasOwn(patch, 'surfaceAssetRef') && patch.surfaceAssetRef === null) delete next.surfaceAssetRef
       if (patch.packId === null) next = withEntityPackId(next, null)
       const changed = { ...doc, paths: doc.paths.with(index, next), assets: merged.assets }
@@ -1978,6 +2007,24 @@ export class WorldStore {
     const merged = mergeAssets(doc.assets, assets)
     if ('error' in merged) return this.failFalse(merged.error)
     const proposed = { ...before, ...patch, id: before.id, floorId: before.floorId, token: before.token }
+    const releasing = before.pinnedGrowth ? patch.autoVegetation === true : patch.autoMount === true
+    if (releasing || 'moduleKind' in patch && patch.moduleKind !== before.moduleKind ||
+      patch.category && patch.category !== before.category) {
+      const free = (before.pinnedMount || before.pinnedGrowth) && before.mountSource
+      if (free && releasing) {
+        proposed.positionMm = patch.positionMm ?? { x: before.positionMm.x + free.offsetMm.x, y: before.positionMm.y + free.offsetMm.y }
+        proposed.elevationMm = patch.elevationMm ?? before.elevationMm + free.elevationOffsetMm
+        proposed.rotationDeg = patch.rotationDeg ?? before.rotationDeg + free.rotationOffsetDeg
+        proposed.sizeMm = patch.sizeMm ?? free.sizeMm
+        proposed.scale = patch.scale ?? free.scale
+        proposed.mirrored = patch.mirrored ?? free.mirrored
+        if (proposed.scale === undefined) delete proposed.scale
+        if (proposed.mirrored === undefined) delete proposed.mirrored
+      }
+      delete proposed.pinnedMount
+      delete proposed.pinnedGrowth
+      delete proposed.mountSource
+    }
     if (patch.name !== undefined && patch.name !== before.name && patch.nameOrigin === undefined) proposed.nameOrigin = 'custom'
     let prop: PropV2
     try {
@@ -1987,8 +2034,10 @@ export class WorldStore {
       throw error
     }
     prop = deleteNullFields(prop, [
-      'packAssetId', 'modelVariant', 'tint', 'glow', 'textureAssetId', 'sideTextureAssetId', 'modelAssetId',
+      'packAssetId', 'modelVariant', 'tint', 'textureAssetId', 'sideTextureAssetId', 'modelAssetId',
     ])
+    // On an automatically lit lamp, absence means 'use the pack light'.
+    if (prop.glow === null && propModuleKind(prop) !== 'lamp') delete prop.glow
     if (!before.token) delete prop.token
     if (before.token?.appearance && (before.modelAssetId !== prop.modelAssetId || before.textureAssetId !== prop.textureAssetId)) {
       return this.failFalse('棋子外观模型与贴图不可单独替换')
@@ -2015,7 +2064,9 @@ export class WorldStore {
       if (!source) return null
       const id = createWorldIdAllocator(doc, this.reservedIds)('prop')
       const positionMm = { x: source.positionMm.x + offsetMm.x, y: source.positionMm.y + offsetMm.y }
-      return { doc: { ...doc, props: [...doc.props, { ...source, id, positionMm }] }, result: id }
+      const copy = { ...source, id, positionMm }
+      delete copy.bakedJoinGroup
+      return { doc: { ...doc, props: [...doc.props, copy] }, result: id }
     })
   }
 
@@ -2132,6 +2183,7 @@ export class WorldStore {
       const allocate = createWorldIdAllocator(doc, this.reservedIds)
       const result: BatchEntityRef[] = []
       const next = { ...doc, props: [...doc.props], lights: [...doc.lights], notes: [...doc.notes] }
+      const copies = new Map<Id, PropV2[]>()
       function copier<T extends MovableEntity>(kind: BatchEntityRef['kind'], entities: T[]) {
         const sources = new Map(entities.filter(entity => entity.floorId === floorId).map(entity => [entity.id, entity]))
         return (sourceId: Id) => {
@@ -2141,13 +2193,26 @@ export class WorldStore {
           const duplicate = translateEntity(doc, source, offsetMm, rooms)
           if (!duplicate) return false
           const id = allocate(kind)
-          entities.push({ ...duplicate, id })
+          const copy = { ...duplicate, id }
+          if ('bakedJoinGroup' in copy && copy.bakedJoinGroup) {
+            const group = copies.get(copy.bakedJoinGroup) ?? []
+            group.push(copy)
+            copies.set(copy.bakedJoinGroup, group)
+          }
+          entities.push(copy)
           result.push({ kind, id })
           return true
         }
       }
       const copy = { prop: copier('prop', next.props), light: copier('light', next.lights), note: copier('note', next.notes) }
       for (const { kind, id } of items) if (!copy[kind](id)) return null
+      for (const group of copies.values()) {
+        if (group.length < 2) delete group[0].bakedJoinGroup
+        else {
+          const id = allocate('relation-group')
+          for (const prop of group) prop.bakedJoinGroup = id
+        }
+      }
       return result.length ? { doc: next, result } : null
     })
   }
@@ -2169,6 +2234,21 @@ export class WorldStore {
     return this.change(patch, doc => applySetWorldRelations(doc, patch))
   }
 
+  bakeRelationGroup(ref: RelationGroupRef): boolean {
+    return this.editRelationGroup(ref, false)
+  }
+
+  releaseRelationGroup(ref: RelationGroupRef): boolean {
+    return this.editRelationGroup(ref, true)
+  }
+
+  private editRelationGroup(ref: RelationGroupRef, release: boolean): boolean {
+    return this.change(ref, doc => {
+      const result = applyRelationGroup(doc, ref, release, this.reservedIds)
+      return typeof result === 'string' ? this.fail(result) : result
+    })
+  }
+
   setRoomFusionMode(roomId: Id, mode: RoomFusionModeV2 | null): boolean {
     return this.change({ roomId, mode }, doc => applySetRoomFusionMode(doc, roomId, mode))
   }
@@ -2181,7 +2261,7 @@ export class WorldStore {
   }
 
   updateDerivedStyleIntent(
-    owner: RelationEntityRef,
+    owner: DerivedRelationRecordV2['intentOwner'],
     slot: DerivedStyleSlot,
     patch: DerivedStyleIntentPatch | null,
   ): boolean {
@@ -2193,14 +2273,102 @@ export class WorldStore {
     view: WorldViewV2,
     overridePatch?: Partial<OpeningV2> | Partial<PathV2>,
   ): Id | null {
+    const before = this.getSnapshot()
+    if (view.audience !== 'gm' || view.sourceId !== before.id || !before.relations?.enabled ||
+      !before.floors.some(floor => floor.id === view.floor.id)) return this.fail('当前工程没有此联动结果')
+    const current = filterWorldForAudience(before, 'gm', view.floor.id)
+    if (!sameDerivedPlacement(record, current, view)) return this.fail('联动结果已变化，请重新选择')
+    if (record.kind === 'wall-mount' || record.kind === 'bridge-mount') {
+      if (overridePatch) return null
+      return this.pinPropMount(record.entityId, record.key) ? record.entityId : null
+    }
     return this.edit({ record, overridePatch }, doc => {
-      const applied = applyPinDerivedRelation(doc, record, view, overridePatch, this.reservedIds)
-      return applied && { doc: applied.doc, result: applied.entityId }
+      const applied = applyPinDerivedRelation(doc, record, current, overridePatch, this.reservedIds)
+      if (!applied) return null
+      const path = applied.doc.paths.find(p => p.id === applied.entityId)
+      const wall = !path && applied.doc.walls.find(w => w.openings.some(o => o.id === applied.entityId))
+      // An exterior wall shared with even one public room remains visible.
+      const publicTarget = path ? path.visibility === 'public' : wall && (!wall.roomIds.length ||
+        doc.rooms.some(room => wall.roomIds.includes(room.id) && room.visibility === 'public'))
+      if (publicTarget && !sameDerivedPlacement(record, current, filterWorldForAudience(doc, 'player', view.floor.id))) {
+        return this.fail('联动结果包含玩家不可见的来源，无法固定为公开对象')
+      }
+      return { doc: applied.doc, result: applied.entityId }
     })
   }
 
+  /** Freeze only the visible shape and transform. Never persist a hidden
+   * opening, wall id, computed lighting data or transient bridge id. */
+  pinPropMount(propId: Id, relationKey?: string): boolean {
+    return this.pinPropShape(propId, 'mount', relationKey)
+  }
+
+  pinPropGrowth(propId: Id): boolean {
+    return this.pinPropShape(propId, 'growth')
+  }
+
+  private pinPropShape(propId: Id, kind: 'mount' | 'growth', relationKey?: string): boolean {
+    const doc = this.getSnapshot()
+    const source = doc.props.find(prop => prop.id === propId)
+    if (!source || isLayerLocked(doc, source.layerId)) return this.failFalse('找不到物件或其图层已锁定')
+    const visible = (audience: 'gm' | 'player') =>
+      filterWorldForAudience(doc, audience, source.floorId).props.find(prop => prop.id === propId)
+    const effective = visible('gm')
+    if (!effective?.[kind] || source.pinnedMount || source.pinnedGrowth || (relationKey && effective.mount?.relationKey !== relationKey)) {
+      return this.failFalse('联动位置已改变，请重新选择物件')
+    }
+    if (source.visibility === 'public') {
+      const publicProp = visible('player')
+      const placement = (prop: typeof effective) => [prop[kind], prop.positionMm, prop.elevationMm, prop.sizeMm, prop.rotationDeg, prop.scale, prop.mirrored]
+      if (!publicProp?.[kind] || !sameJsonValue(placement(publicProp), placement(effective))) {
+        return this.failFalse('该位置在玩家视图中不可见，无法把它固定为公开物件')
+      }
+    }
+    const { positionMm, elevationMm, sizeMm, rotationDeg, scale, mirrored } = effective
+    return this.updateProp(propId, { positionMm, elevationMm, sizeMm, rotationDeg, scale, mirrored,
+      mountSource: {
+        offsetMm: { x: source.positionMm.x - positionMm.x, y: source.positionMm.y - positionMm.y },
+        elevationOffsetMm: source.elevationMm - elevationMm, rotationOffsetDeg: source.rotationDeg - rotationDeg,
+        sizeMm: source.sizeMm, ...(source.scale !== undefined && { scale: source.scale }),
+        ...(source.mirrored !== undefined && { mirrored: source.mirrored }),
+      },
+      ...(kind === 'growth' ? { pinnedGrowth: effective.growth, autoVegetation: false }
+        : { pinnedMount: effective.mount!.kind, autoMount: false }) })
+  }
+
+  restoreAutoOpening(owner: { kind: 'room' | 'wall'; id: Id }, key: string): boolean {
+    const doc = this.getSnapshot()
+    const original = (owner.kind === 'room' ? doc.rooms : doc.walls).find(item => item.id === owner.id)
+    if (!original || isLayerLocked(doc, original.layerId)) return this.failFalse('来源已删除或图层锁定')
+    // Party doors used to store the style owner (a room) on the opening,
+    // although the suppression key always lives on the shared wall.
+    const partyDoor = key.startsWith('fusion-door:')
+    if (partyDoor && owner.kind === 'room') {
+      const candidates = doc.walls.filter(wall => wall.floorId === original.floorId && wall.roomIds.includes(owner.id)
+        && wall.pinnedRelationKeys?.includes(key))
+      if (candidates.length !== 1) return this.failFalse('无法确定共墙门的来源，请先检查共墙')
+      return this.restoreAutoOpening({ kind: 'wall', id: candidates[0].id }, key)
+    }
+    const matches = doc.walls.filter(wall => wall.floorId === original.floorId).flatMap(wall =>
+      wall.openings.filter(o => {
+        const pin = o.pinnedSource
+        if (!pin || pin.key !== key) return false
+        if (pin.kind === owner.kind && pin.id === owner.id) return true
+        return partyDoor && pin.kind === 'room' && wall.id === owner.id && wall.roomIds.includes(pin.id)
+          && wall.pinnedRelationKeys?.includes(key)
+      }))
+    if (matches.length > 1) return this.failFalse('多个门洞指向同一来源，请先检查副本')
+    const opening = matches[0]
+    if (opening?.pinnedSource?.bakedWaterGroup) return this.failFalse('请先解除水域与桩台组合')
+    if (partyDoor && opening?.pinnedSource?.kind === 'room') {
+      const room = doc.rooms.find(room => room.id === opening.pinnedSource!.id && room.floorId === original.floorId)
+      if (!room || isLayerLocked(doc, room.layerId)) return this.failFalse('共墙门的来源房间已删除或图层锁定')
+    }
+    return this.unpinDerivedRelation(owner, key, opening ? { kind: 'opening', wallId: opening.wallId, id: opening.id } : undefined)
+  }
+
   unpinDerivedRelation(
-    owner: RelationEntityRef,
+    owner: DerivedRelationRecordV2['intentOwner'],
     relationKey: string,
     removeEntity?: UnpinEntityRef,
   ): boolean {
@@ -2224,10 +2392,12 @@ export class WorldStore {
   }
 
   undo(): boolean {
-    return this.history.undo() && this.notify()
+    this.lastError = null
+    return this.history.undo(next => this.preservesLinkedDoors(next)) && this.notify()
   }
 
   redo(): boolean {
-    return this.history.redo() && this.notify()
+    this.lastError = null
+    return this.history.redo(next => this.preservesLinkedDoors(next)) && this.notify()
   }
 }

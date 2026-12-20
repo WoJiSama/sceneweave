@@ -1,4 +1,4 @@
-import type { LayerCollection, PointMm, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
+import { projectEditorView, type LayerCollection, type PointMm, type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
 import type { CanvasOverlayDrawerV2, HitResult2D } from '@sceneweave/render-canvas2d'
 
 export const mapViews = { standard: '标准', building: '建筑', plan: '区域规划', relief: '地形', lighting: '灯光', access: '通行' }
@@ -21,7 +21,7 @@ export const hitGroup = {
 
 export function filterGroups(view: WorldViewV2, hidden: LayerGroup[]): WorldViewV2 {
   if (!hidden.length || view.audience !== 'gm') return view
-  return { ...view, ...Object.fromEntries(hidden.map(key => [key, []])) }
+  return projectEditorView(view, source => ({ ...source, ...Object.fromEntries(hidden.map(key => [key, []])) }))
 }
 
 export function makeGuides(enabled: Aid[], districts: WorldDocumentV2['districts']): CanvasOverlayDrawerV2 | undefined {

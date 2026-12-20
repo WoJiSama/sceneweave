@@ -7,7 +7,12 @@ import type { ResourceTracker } from './resource-tracker.js'
 const width = 256, rows = localLightSlots
 type ShaderHooks = readonly [THREE.Material['onBeforeCompile'], THREE.Material['customProgramCacheKey']]
 const ordinary = new WeakMap<THREE.Material, ShaderHooks>()
-const lampHooks = new WeakMap<THREE.Material, { upstream: ShaderHooks; installed: ShaderHooks }>()
+const lampHooks = new WeakMap<THREE.Material, { upstream: ShaderHooks; installed: ShaderHooks; atlasId: number }>()
+
+/** Equal GLSL is insufficient for merging meshes that read different light atlases. */
+export function lampAtlasId(material: THREE.Material): number {
+  return lampHooks.get(material)?.atlasId ?? 0
+}
 
 export function wrapsWithLampShader(material: THREE.Material, compare: ShaderHooks): boolean {
   const hooks = lampHooks.get(material)
@@ -27,8 +32,8 @@ const shader = THREE.ShaderChunk.lights_fragment_begin.replace(
     if (directLight.visible && UNROLLED_LOOP_INDEX < ${rows}) {
       vec2 lampDelta = ((geometryPosition - pointLight.position) * mat3(viewMatrix)).xz;
       float lampAngle = atan(lampDelta.y, lampDelta.x + 0.00001) * 0.15915494;
-      float lampLimit = texture2D(lampDepth, vec2(lampAngle + 0.5 / ${width}.0,
-        (float(UNROLLED_LOOP_INDEX) + 0.5) / ${rows}.0)).r;
+      float lampLimit = textureLod(lampDepth, vec2(lampAngle + 0.5 / ${width}.0,
+        (float(UNROLLED_LOOP_INDEX) + 0.5) / ${rows}.0), 0.0).r;
       directLight.color *= 1.0 - smoothstep(lampLimit - 0.04, lampLimit + 0.04, length(lampDelta));
     }
   `)
@@ -65,8 +70,9 @@ const localShader = THREE.ShaderChunk.lights_fragment_begin + /* glsl */ `
     if (swDistance < 0.00001 || (swPositionRange.w > 0.0 && swDistance >= swPositionRange.w)) continue;
     vec2 swLampDelta = -swToLight.xz;
     float swLampAngle = atan(swLampDelta.y, swLampDelta.x + 0.00001) * 0.15915494;
-    float swLampLimit = texture2D(lampDepth, vec2(swLampAngle + 0.5 / ${width}.0,
-      (float(swSlot) + 0.5) / ${rows}.0)).r;
+    // Single-level atlas. Fragment derivatives are undefined after a divergent continue.
+    float swLampLimit = textureLod(lampDepth, vec2(swLampAngle + 0.5 / ${width}.0,
+      (float(swSlot) + 0.5) / ${rows}.0), 0.0).r;
     float swVisibility = 1.0 - smoothstep(swLampLimit - 0.04, swLampLimit + 0.04, length(swLampDelta));
     if (swVisibility <= 0.0) continue;
     vec4 swColorDecay = swLocalColorDecay[swSlot];
@@ -130,7 +136,7 @@ export class LampShadows {
         .replace('#include <lights_fragment_begin>', pooled ? pooledShader : shader)
     }
     const hooks: ShaderHooks = [m.onBeforeCompile, m.customProgramCacheKey]
-    lampHooks.set(m, { upstream: [original, originalKey], installed: hooks })
+    lampHooks.set(m, { upstream: [original, originalKey], installed: hooks, atlasId: this.atlas.id })
     if (plain) ordinary.set(m, hooks)
     this.installed.add(m)
     m.needsUpdate = true

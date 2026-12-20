@@ -1,5 +1,6 @@
 import polygonClipping, { type Polygon } from 'polygon-clipping'
 import { cleanPointsMm, isSimpleRingMm, MIN_POLYGON_AREA_MM2, roundPointMm } from '../drawing.js'
+import { sameJsonValue } from '../safe-json.js'
 import {
   addRoomWithSharedWalls,
   clampOpeningOnWall,
@@ -36,6 +37,7 @@ export type RelationEntityRef = { kind: 'room' | 'wall' | 'path'; id: Id }
 
 export type RoomAutoRelationsPatch = {
   autoDoor?: boolean | null
+  autoWaterfront?: boolean | null
   fusionMode?: RoomFusionModeV2 | null
 }
 
@@ -87,7 +89,7 @@ function unitDir(start: PointMm, end: PointMm): { ux: number; uy: number; length
   return length > 0 ? { ux: dx / length, uy: dy / length, length } : { ux: 0, uy: 0, length: 0 }
 }
 
-function openingWorldCenter(wall: Pick<WallV2, 'startMm' | 'endMm'>, centerOffsetMm: number): PointMm | null {
+export function openingWorldCenter(wall: Pick<WallV2, 'startMm' | 'endMm'>, centerOffsetMm: number): PointMm | null {
   const length = wallLengthMm(wall)
   if (length <= 0) return null
   const t = centerOffsetMm / length
@@ -180,6 +182,10 @@ export function applySetEntityAutoRelations(
     if (isLocked(doc, room.layerId)) return null
     const next: RoomV2 = { ...room }
     const p = patch as RoomAutoRelationsPatch
+    if (Object.hasOwn(p, 'autoWaterfront')) {
+      if (p.autoWaterfront == null) delete next.autoWaterfront
+      else next.autoWaterfront = p.autoWaterfront
+    }
     if (Object.hasOwn(p, 'autoDoor')) {
       if (p.autoDoor == null) delete next.autoDoor
       else next.autoDoor = p.autoDoor
@@ -242,7 +248,7 @@ function mergeIntentObject(
 
 export function applyUpdateDerivedStyleIntent(
   doc: WorldDocumentV2,
-  owner: RelationEntityRef,
+  owner: DerivedRelationRecordV2['intentOwner'],
   slot: DerivedStyleSlot,
   patch: DerivedStyleIntentPatch | null,
 ): WorldDocumentV2 | null {
@@ -299,12 +305,35 @@ export function applyUpdateDerivedStyleIntent(
   return null
 }
 
+/** Compare the actual opening or span, including its source provenance. A
+ * stable relation key alone can survive a wall move or a different crossing. */
+export function sameDerivedPlacement(record: DerivedRelationRecordV2, source: WorldViewV2, target: WorldViewV2): boolean {
+  if (source.sourceId !== target.sourceId || source.floor.id !== target.floor.id) return false
+  const matches = (view: WorldViewV2) => view.derivedRelations?.records.some(r => r.key === record.key && sameJsonValue(r, record))
+  if (!matches(source) || !matches(target)) return false
+  const placement = (view: WorldViewV2) => {
+    if (isOpeningRelationRecord(record)) {
+      const wall = view.walls.find(w => w.id === record.wallId)
+      const opening = wall?.openings.find(o => o.id === record.entityId)
+      return wall && opening && [wall.startMm, wall.endMm, wall.elevationMm, opening]
+    }
+    if (isPathRelationRecord(record)) {
+      const path = view.paths.find(p => p.id === record.entityId)
+      return path && { ...path, layerId: undefined, pinnedRelationKeys: undefined }
+    }
+    return view.props.find(prop => prop.id === record.entityId)?.mount
+  }
+  const current = placement(source)
+  return !!current && sameJsonValue(current, placement(target))
+}
+
 export function applyPinDerivedRelation(
   doc: WorldDocumentV2,
   record: DerivedRelationRecordV2,
   view: WorldViewV2,
   overridePatch?: Partial<OpeningV2> | Partial<PathV2>,
   reservedIds?: ReadonlySet<Id>,
+  bakedWaterGroup?: Id,
 ): { doc: WorldDocumentV2; entityId: Id } | null {
   const allocate = createWorldIdAllocator(doc, reservedIds)
 
@@ -330,6 +359,7 @@ export function applyPinDerivedRelation(
     if (!placement) return null
 
     const newId = allocate('opening')
+    const ownerWallId = record.intentOwner.kind === 'wall' ? record.intentOwner.id : targetWall.id
     const opening: OpeningV2 = {
       ...derivedOpening,
       ...patch,
@@ -337,6 +367,9 @@ export function applyPinDerivedRelation(
       wallId: targetWall.id,
       centerOffsetMm: placement.centerOffsetMm,
       widthMm: placement.widthMm,
+      pinnedSource: record.kind === 'room-road-door' && record.intentOwner.kind === 'room'
+        ? { kind: 'room', id: record.intentOwner.id, key: record.key, ...(bakedWaterGroup && { bakedWaterGroup }) }
+        : { kind: 'wall', id: ownerWallId, key: record.key },
     }
 
     if (record.kind === 'room-road-door') {
@@ -355,7 +388,6 @@ export function applyPinDerivedRelation(
       return { doc: { ...doc, walls, rooms }, entityId: newId }
     }
 
-    const ownerWallId = record.intentOwner.kind === 'wall' ? record.intentOwner.id : targetWall.id
     const ownerWall = doc.walls.find(w => w.id === ownerWallId)
     if (!ownerWall || isLocked(doc, ownerWall.layerId)) return null
 
@@ -383,7 +415,7 @@ export function applyPinDerivedRelation(
     const ownerIndex = doc.paths.findIndex(p => p.id === ownerPathId)
     if (ownerIndex < 0) return null
     const ownerPath = doc.paths[ownerIndex]
-    if (isLocked(doc, ownerPath.layerId)) return null
+    if (ownerPath.floorId !== derivedPath.floorId || isLocked(doc, ownerPath.layerId)) return null
 
     const patch = (overridePatch ?? {}) as Partial<PathV2>
     if (Object.hasOwn(patch, 'layerId') && !canAssignLayerId(doc, patch.layerId)) return null
@@ -396,7 +428,11 @@ export function applyPinDerivedRelation(
       id: newId,
       floorId: derivedPath.floorId,
       centerlineMm: rawCenterline.map(roundPointMm),
+      pinnedSource: { kind: 'path', id: ownerPathId, key: record.key },
     }
+    if (newPath.kind === 'bridge') {
+      newPath.bridgeProfile = patch.bridgeProfile ?? derivedPath.bridgeProfile ?? (record.kind === 'path-water-jetty' ? 'jetty' : 'arch')
+    } else delete newPath.bridgeProfile
     delete newPath.autoBridge
     delete newPath.autoBridgeIntent
     delete newPath.autoStairs
@@ -428,7 +464,7 @@ function stripPinnedKeyFromWall(wall: WallV2, key: string): WallV2 | null {
 
 export function applyUnpinDerivedRelation(
   doc: WorldDocumentV2,
-  owner: RelationEntityRef,
+  owner: DerivedRelationRecordV2['intentOwner'],
   relationKey: string,
   removeEntity?: UnpinEntityRef,
 ): WorldDocumentV2 | null {
@@ -468,6 +504,12 @@ export function applyUnpinDerivedRelation(
     const path = paths[index]
     if (isLocked(doc, path.layerId)) return null
     if (path.pinnedRelationKeys?.includes(relationKey)) {
+      if (!removeEntity) {
+        const matching = paths.filter(candidate => candidate.id !== path.id && candidate.floorId === path.floorId
+          && candidate.pinnedSource?.kind === 'path' && candidate.pinnedSource.id === path.id && candidate.pinnedSource.key === relationKey)
+        if (matching.length > 1 || matching.some(candidate => isLocked(doc, candidate.layerId))) return null
+        if (matching.length) removeEntity = { kind: 'path', id: matching[0].id }
+      }
       const remaining = path.pinnedRelationKeys.filter(k => k !== relationKey)
       const next: PathV2 = { ...path }
       if (remaining.length) next.pinnedRelationKeys = remaining
@@ -667,6 +709,7 @@ export function applyBakeRoomFusion(
       ...(primary.surfaceAssetRef !== undefined && { surfaceAssetRef: primary.surfaceAssetRef }),
       ...(primary.frontage !== undefined && { frontage: primary.frontage }),
       ...(primary.autoDoor !== undefined && { autoDoor: primary.autoDoor }),
+      ...(primary.autoWaterfront !== undefined && { autoWaterfront: primary.autoWaterfront }),
       ...(primary.autoDoorIntent !== undefined && { autoDoorIntent: primary.autoDoorIntent }),
     }
     next = { ...next, rooms: next.rooms.with(newRoomIndex, mergedRoom) }

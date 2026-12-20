@@ -121,7 +121,7 @@ it('provides modern town frontage and bridge styles', () => {
   const pack = createModernUrbanPack()
   expect(pack.getTownFrontageStyle?.()).toEqual({
     windowStyle: 'modern-panel', storeyTrim: 'metal-band', cornerStyle: 'flat-pilaster',
-    terraceRailing: 'iron-bar', stairhouseStyle: 'flat-box',
+    terraceRailing: 'glass-panel', stairhouseStyle: 'flat-box',
   })
   expect(pack.getBridgeStyle?.()).toEqual({ railingStyle: 'metal', stoneAbutments: false })
 })

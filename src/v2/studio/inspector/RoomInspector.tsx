@@ -104,10 +104,12 @@ export interface RoomInspectorProps {
   relationsEnabled?: boolean
   fusionClusterRoomIds?: readonly Id[]
   connectionsSlot?: ReactNode
+  waterfrontSlot?: ReactNode
   districtSlot?: ReactNode
   onUpdateRoom: (patch: Partial<RoomV2>) => void
   onSetFusionMode?: (mode: RoomFusionModeV2) => void
   onToggleAutoDoor?: (enabled: boolean) => void
+  onToggleWaterfront?: (enabled: boolean) => void
   onUnpinAutoDoor?: () => void
   onBakeFusion?: (roomIds: readonly Id[]) => void
   onSelectFloorSurface?: (entry: UnifiedAssetEntry, ref: SurfaceAssetRefV2) => void
@@ -137,10 +139,12 @@ export function RoomInspector({
   relationsEnabled,
   fusionClusterRoomIds,
   connectionsSlot,
+  waterfrontSlot,
   districtSlot,
   onUpdateRoom,
   onSetFusionMode,
   onToggleAutoDoor,
+  onToggleWaterfront,
   onUnpinAutoDoor,
   onBakeFusion,
   onSelectFloorSurface,
@@ -288,6 +292,7 @@ export function RoomInspector({
         </label>
 
         {districtSlot}
+        {waterfrontSlot}
 
         {relationsEnabled && (
           <div className="sw-inspector-hint-box">
@@ -313,6 +318,11 @@ export function RoomInspector({
                 />
                 <span>贴近道路自动开门</span>
               </label>
+              {onToggleWaterfront && !room.bakedWaterGroup && <label className="sw-check">
+                <input type="checkbox" checked={room.autoWaterfront !== false}
+                  onChange={event => onToggleWaterfront(event.currentTarget.checked)} />
+                <span>临水自动搭建桩基与挑台</span>
+              </label>}
               {room.pinnedAutoDoor && onUnpinAutoDoor && (
                 <button type="button" className="sw-button" onClick={onUnpinAutoDoor} style={{ justifySelf: 'start' }}>
                   恢复自动朝路开门（保留已选门样式）

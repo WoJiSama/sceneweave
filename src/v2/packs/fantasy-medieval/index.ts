@@ -67,6 +67,10 @@ export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Obj
       canopy: { leafTint: '#9db455', density: .72 },
       grade: { coolAmbient: '#b2c9e3', warmSun: '#ffe3b5', ambientOcclusion: .58 },
     },
+    getRelationStyle: () => ({
+      architecture: 'hearth', bridge: 'plank', gate: 'voussoir', pier: 'timber', fitting: 'forged',
+      frame: '#6a432b', panel: '#ac9380', accent: '#b7834e', trim: '#382e29', light: '#ffc37b', foliage: '#92a554', foam: '#d0e8dc',
+    }),
     getAtmosphere: getFantasyAtmosphere,
     fluidStyle: {
       shallow: '#418576', deep: '#16596a', foam: '#c9efef',

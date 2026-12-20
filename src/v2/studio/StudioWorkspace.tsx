@@ -4,11 +4,11 @@ import {
 } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
-import type { BufferGeometry, Camera, Material, Object3D, Texture } from 'three'
+import type { BufferGeometry, Material, Object3D, Texture } from 'three'
 import {
   ARCHIVE_LIMITS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, filterWorldForAudience, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
   clampOpeningOnWall, createNaturalSurface, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, MAX_NATURAL_STROKES, PackRegistry, pointInPolygonMm,
-  layoutBuildingDetails, resolveAssemblyLayerId, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef,
+  adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
 } from '@sceneweave/core'
 import type {
   ArtStyle2D, AssetUsageRole, Audience, BoundsMm, BuildingV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
@@ -35,14 +35,14 @@ import {
 import { ExtensionSlotRender, ExtensionsTabPanel, useStudioExtensions, type InstalledStudioExtension, type StudioExtensionHost } from './extension-host.js'
 import { defaultExtensions } from './extension-catalog.js'
 import { isKnownStudioPackId, loadThreeThemePack, loadThemePacks, STUDIO_PACK_LABELS, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
-import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
+import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS, PROP_MODULE_PRESETS } from './prop-catalog.js'
 import { MapDrawingSession } from './map-drawing-session.js'
 import { DrawingOptions } from './DrawingOptions.js'
 import { districtBounds, FILL_VARIANT_SEEDS, planDistrict } from '@sceneweave/generators'
 import { placementMotion } from './placement-motion.js'
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import { CatalogPreview } from './CatalogPreview.js'
-import { useCatalogList } from './catalog-preferences.js'
+import { propCatalogKey, useCatalogList } from './catalog-preferences.js'
 import { HouseCatalogBrowser } from './HouseCatalogBrowser.js'
 import type { FillSettings } from './fill-settings.js'
 import { terraceNames, townTones } from './scenery-preview.js'
@@ -556,7 +556,6 @@ interface ThreeRuntime {
   three: typeof import('three')
   projection: Pick<typeof import('@sceneweave/render-three'), 'projectRayToAxis' | 'projectRayToHorizontalPlane'>
   resolveSurfacePlacementWithReason: typeof resolveSurfacePlacementWithReason
-  camera?: Camera
   framing?: string
   lastPlan?: string
 }
@@ -748,25 +747,17 @@ interface ThreeDragPreview {
   positionMm: PointMm
 }
 
-function captureSceneCamera(runtime: ThreeRuntime, root: Object3D | null) {
-  const scene = root?.parent
-  if (runtime.camera || !scene) return
-  const previous = scene.onBeforeRender
-  scene.onBeforeRender = function (...args) {
-    runtime.camera = args[2]
-    scene.onBeforeRender = previous
-    previous.apply(scene, args)
-  }
-}
-
-function pointOnPropPlane(runtime: ThreeRuntime, event: ReactPointerEvent<HTMLDivElement>, elevationMm: number): PointMm | null {
-  const { camera, three } = runtime
+function pointOnPropPlane(runtime: ThreeRuntime, event: ReactPointerEvent<HTMLDivElement>, planeY: number): PointMm | null {
+  const { engine, three, projection } = runtime
   const rect = event.currentTarget.getBoundingClientRect()
-  if (!camera || !rect.width || !rect.height) return null
+  if (!rect.width || !rect.height) return null
   const pointer = new three.Vector2((event.clientX - rect.left) / rect.width * 2 - 1, 1 - (event.clientY - rect.top) / rect.height * 2)
   const raycaster = new three.Raycaster()
+  // Water and shadow passes may render this scene before the editor camera.
+  const camera = engine.getViewportCamera()
+  camera.updateMatrixWorld()
   raycaster.setFromCamera(pointer, camera)
-  const point = raycaster.ray.intersectPlane(new three.Plane(new three.Vector3(0, 1, 0), -elevationMm / 1000), new three.Vector3())
+  const point = projection.projectRayToHorizontalPlane(raycaster.ray, planeY)
   return point ? { x: Math.round(point.x * 1000), y: Math.round(point.z * 1000) } : null
 }
 
@@ -873,6 +864,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     link.source.kind === 'door' && link.source.mapId === doc.id ? [[link.source.openingId, link] as const] : [])), [doc.id, atlas?.links])
   const linkedRooms = useMemo(() => new Set(doc.walls.filter(w => w.openings.some(o => doorLinks.has(o.id)))
     .flatMap(w => w.roomIds)), [doorLinks, doc.walls])
+  useLayoutEffect(() => store.bindLinkedDoors(doorLinks.keys()), [store, doorLinks])
   useLayoutEffect(() => store.bindDistrictPlanner((snapshot, edit, reserved) => {
     const protectedRooms = new Set(snapshot.walls.filter(wall => wall.openings.some(o => doorLinks.has(o.id))).flatMap(w => w.roomIds))
     return planDistrict(snapshot, edit, reserved, protectedRooms)
@@ -1153,7 +1145,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     return pack ? [[id, pack] as const] : []
   })), [loadedExtraPacks, neededPackIds])
   useEffect(() => {
-    setStamp(current => getPropCatalogItem(current.category, catalogPackId) ?? current)
+    setStamp(current => current.moduleKind ? current : getPropCatalogItem(current.category, catalogPackId) ?? current)
   }, [catalogPackId])
   const effects = useMemo(() => sceneEffects(view), [view])
   const clock = useMemo(() => mapClock(view.environment), [view.environment])
@@ -1231,7 +1223,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
   }, [editingFluid, fluidEdit, fluidDraft, drawerOpen, modal, isGM, tab, selectedFluid, selectedLocked])
   function buildCatalogProp(item: PropCatalogItem) {
-    return { ...catalogProp(item), name: getPackPropLabel(catalogPackId, item.category), nameOrigin: 'catalog' as const,
+    return { ...catalogProp(item), name: item.moduleKind ? item.label : getPackPropLabel(catalogPackId, item.category), nameOrigin: 'catalog' as const,
       ...(catalogPackId !== doc.packId ? { packId: catalogPackId } : {}) }
   }
   const scatterStamps = useMemo(() => scatterPreset === 'current' ? [buildCatalogProp(stamp)]
@@ -1252,11 +1244,18 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const clearance = useMemo(() => showClearance ? computeClearanceWarnings(view) : [], [view, showClearance])
   const catalog = useMemo(() => {
     const items = filterPropCatalog(propSearch, propGroup, catalogPackId)
+    const terms = propSearch.normalize('NFKC').toLowerCase().split(/[\s_-]+/).filter(Boolean)
+    for (const item of PROP_MODULE_PRESETS) {
+      if (propGroup !== 'all' && propGroup !== item.group) continue
+      const label = [item.label, item.moduleKind, PROP_GROUP_LABELS[item.group], ...item.keywords].join(' ').normalize('NFKC').toLowerCase()
+      if (terms.every(term => label.includes(term))) items.push(item)
+    }
     if (libraryFilter === 'all') return items
-    return (libraryFilter === 'recent' ? recent : stars).flatMap(key => items.filter(item => item.category === key))
+    return (libraryFilter === 'recent' ? recent : stars).flatMap(key => items.filter(item => propCatalogKey(item) === key))
   }, [propSearch, propGroup, catalogPackId, libraryFilter, stars, recent])
   const thumbKey = selectedProp ? JSON.stringify([selectedProp.packId ?? view.packId, effectiveWeathering, selectedProp.id, selectedProp.category, selectedProp.sizeMm,
-    selectedProp.volumeKind, selectedProp.textureAssetId, selectedProp.sideTextureAssetId, selectedProp.modelAssetId, selectedProp.tint, selectedProp.modelSeed]) : ''
+    selectedProp.volumeKind, selectedProp.textureAssetId, selectedProp.sideTextureAssetId, selectedProp.modelAssetId, selectedProp.tint, selectedProp.modelSeed,
+    selectedProp.moduleKind, selectedProp.mount, selectedProp.pinnedMount, selectedProp.joint, selectedProp.growth]) : ''
   const currentScope = useRef<{ gm: boolean; floor: Id } | null>(null)
 
   function apply<T>(action: () => T): T | null {
@@ -1432,7 +1431,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (!id) return
     selectHit({ kind, id })
     if (kind === 'prop' && tool === 'prop' && !tokenStamp && !furniture) {
-      if (!armedAsset) setRecent(items => [stamp.category, ...items.filter(item => item !== stamp.category)].slice(0, 24))
+      if (!armedAsset) setRecent(items => [propCatalogKey(stamp), ...items.filter(item => item !== propCatalogKey(stamp))].slice(0, 24))
       if (!continuous) {
         chooseTool('select')
         if (window.innerWidth <= 960 && !practicing) { setDrawerOpen(true); setLeftOpen(false) }
@@ -1915,6 +1914,17 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     selectHit({ kind: 'path', id: newId })
     notifyToast('已固定为独立路径', { tone: 'info' })
     return true
+  }
+
+  function restoreRelations(command: (draft: WorldStore) => boolean, clearSelection = false) {
+    const ok = apply(() => {
+      const result = store.previewCommand(command)
+      if ('error' in result) throw new Error(result.error)
+      return store.replaceDocument(result.doc)
+    })
+    if (!ok) return
+    if (clearSelection) selectHit(null)
+    notifyToast('已恢复自动联动（保留已选样式）', { tone: 'info' })
   }
 
   function updateOpeningWithRelationRouting(wallId: Id, openingId: Id, patch: Partial<OpeningV2>): boolean {
@@ -2597,8 +2607,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (!event.shiftKey && (tool !== 'select' || runtime.engine.pickEntityAt(event.clientX, event.clientY) !== selectedProp.id)) return
     const root = runtime.engine.getViewportRoot()
     const node = propNode(root, selectedProp.id)
-    const anchorMm = pointOnPropPlane(runtime, event, selectedProp.elevationMm)
-    if (!root || !node || !anchorMm) return
+    if (!root || !node) return
+    const anchorMm = pointOnPropPlane(runtime, event, node.position.y)
+    if (!anchorMm) return
     event.preventDefault()
     event.stopPropagation()
     const host = event.currentTarget
@@ -2612,7 +2623,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (tap && Math.hypot(event.clientX - tap.x, event.clientY - tap.y) > 5) threePress.current = null
     const preview = threeDrag.current
     if (!preview || preview.pointerId !== event.pointerId || preview.root !== preview.runtime.engine.getViewportRoot()) return
-    const pointer = pointOnPropPlane(preview.runtime, event, preview.prop.elevationMm)
+    const pointer = pointOnPropPlane(preview.runtime, event, preview.node.position.y)
     if (!pointer) return
     preview.positionMm = {
       x: preview.prop.positionMm.x + pointer.x - preview.anchorMm.x,
@@ -2719,7 +2730,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       let reason = '这里没有可用的放置面。可转动视角，或切换到剖切查看室内。'
       const root = current.engine.getViewportRoot()
       const host = threeHost.current
-      if (root && current.camera && host) {
+      if (root && host) {
         const rect = host.getBoundingClientRect()
         if (rect.width > 0 && rect.height > 0) {
           const pointer = new current.three.Vector2(
@@ -2727,7 +2738,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             1 - (event.clientY - rect.top) / rect.height * 2,
           )
           const raycaster = new current.three.Raycaster()
-          raycaster.setFromCamera(pointer, current.camera)
+          raycaster.setFromCamera(pointer, current.engine.getViewportCamera())
           const resolution = current.resolveSurfacePlacementWithReason(raycaster, root, view, undefined, {
             sculpt: tool === 'terrain-sculpt',
             mode: tool === 'prop' && !furniture ? placementMode : 'ground',
@@ -3363,7 +3374,6 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         stopDrag()
         stopThreeDrag()
         engine.loadView(view, activeThreePack, { packs: extraPacks })
-        captureSceneCamera(runtime, engine.getViewportRoot())
       } else if (previous.view !== view) {
         if (previous.view.environment !== view.environment) engine.setEnvironment(view.environment)
         engine.syncLayerView(view)
@@ -3464,12 +3474,23 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   useEffect(() => {
     if (!previewSelectedProp || !runtime || !activeThreePack || !selectedProp || applied.current?.view !== view || thumbnail?.key === thumbKey) return
     let cancelled = false
-    void bakeSelectedProp(runtime, view, selectedProp, () => cancelled).then(url => {
-      if (!cancelled) setThumbnail({ key: thumbKey, url })
-    }).catch(() => {
-      if (!cancelled) setThumbnail({ key: thumbKey, url: null })
+    // Let the first scene frame reach the compositor before compiling the
+    // thumbnail's materials and reading back its separate render target.
+    let task: number | undefined
+    const frame = requestAnimationFrame(() => {
+      task = window.setTimeout(() => {
+        void bakeSelectedProp(runtime, view, selectedProp, () => cancelled).then(url => {
+          if (!cancelled) setThumbnail({ key: thumbKey, url })
+        }).catch(() => {
+          if (!cancelled) setThumbnail({ key: thumbKey, url: null })
+        })
+      }, 0)
     })
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      cancelAnimationFrame(frame)
+      window.clearTimeout(task)
+    }
   }, [previewSelectedProp, runtime, activeThreePack, threeQuality, selectedProp, view, thumbnail?.key, thumbKey])
 
   function duplicate(refs: BatchEntityRef[], offsetMm?: PointMm) {
@@ -3503,6 +3524,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       return
     }
     const props = movable.filter(item => item.kind === 'prop')
+    if (props.length > 1 && props.length === movable.length) {
+      const joined = new Set(joinedPropIds(view, props[0].id))
+      if (joined.size === props.length && props.every(prop => joined.has(prop.id))) {
+        apply(() => store.transformPlanSelection(view.floor.id, { propIds: [...joined] }, { kind: 'rotate', deltaDeg: reverse ? -90 : 90 }))
+        return
+      }
+    }
     if (props.length) apply(() => store.batchRotateProps(props.map(prop => prop.id), reverse ? -90 : 90))
   }
 
@@ -3576,16 +3604,18 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function undoEdit() {
-    if (!pointDraft) store.undo()
-    else {
+    if (!pointDraft) {
+      if (store.canUndo()) apply(() => store.undo())
+    } else {
       editor.current?.undoDraftPoint()
       focusDrawing()
     }
   }
 
   function redoEdit() {
-    if (!pointDraft) store.redo()
-    else {
+    if (!pointDraft) {
+      if (store.canRedo()) apply(() => store.redo())
+    } else {
       editor.current?.redoDraftPoint()
       focusDrawing()
     }
@@ -4039,6 +4069,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
   }
 
+  function renderGroupAction(ref: RelationGroupRef, group?: Id) {
+    if (!group && (!relationsEnabled || relationGroupIds(view, ref).length < 2)) return null
+    const label = ref.kind === 'prop' ? '拼接组合' : '水域与桩台组合'
+    return <button className="sw-button" type="button" disabled={selectedLocked}
+      title={group ? '恢复随自动联动开关变化' : '固定当前组合成员，关闭自动联动后仍然有效。原件仍可单独编辑。'}
+      onClick={() => group ? restoreRelations(draft => draft.releaseRelationGroup(ref)) : apply(() => store.bakeRelationGroup(ref))}>
+      {group ? '解除' : '固化'}{label}
+    </button>
+  }
+
   function renderSelectedWaterSection() {
     if (!selectedFluid) return null
     return <PanelSection key={selectedFluid.id} title="所选水域" locked={selectedLocked}
@@ -4048,6 +4088,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         onDraft={patch => setFluidDraft(patch ? { areaId: selectedFluid.id, patch } : undefined)} />
       <WaterExtraFields area={selectedFluid} grid={grid} disabled={selectedLocked}
         onUpdate={patch => apply(() => store.updateTerrainArea(selectedFluid.id, patch))} />
+      {renderGroupAction({ kind: 'terrain', id: selectedFluid.id }, selectedFluid.bakedWaterGroup)}
+      {relationsEnabled && !selectedFluid.bakedWaterGroup && <label className="sw-check">
+        <input type="checkbox" disabled={selectedLocked} checked={selectedFluid.autoWaterMerge !== false}
+          onChange={event => apply(() => store.updateTerrainArea(selectedFluid.id, { autoWaterMerge: event.currentTarget.checked }))} />
+        <span>与邻水合并或形成跌水</span>
+      </label>}
       <SelectField label="水域可见性" value={selectedFluid.visibility} choices={noteVisibility}
         onChange={visibility => apply(() => store.updateTerrainArea(selectedFluid.id, { visibility }))} />
       {renderLayerField()}
@@ -4151,6 +4197,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function renderProps() {
     const stampName = tokenStamp?.name ?? armedAsset?.name ?? furniture?.label ?? stamp.label
+    const stampKey = propCatalogKey(stamp)
     const placementName = tool === 'prop-scatter' && scatterPreset !== 'current' ? scatterPresets[scatterPreset] : stampName
     return <>
       <div className="sw-props-mode-bar" role="group" aria-label="物品库视图">
@@ -4216,9 +4263,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           </div>
           <div className="sw-actions">
             <Segmented label="收藏与最近" choices={{ all: '全部', stars: '收藏', recent: '最近' }} value={libraryFilter} onChange={setLibraryFilter} />
-            <button type="button" className="sw-button" aria-pressed={stars.includes(stamp.category)}
-              onClick={() => setStars(items => items.includes(stamp.category) ? items.filter(key => key !== stamp.category) : [...items, stamp.category])}>
-              {stars.includes(stamp.category) ? '★' : '☆'} {stamp.label}</button>
+            <button type="button" className="sw-button" aria-pressed={stars.includes(stampKey)}
+              onClick={() => setStars(items => items.includes(stampKey) ? items.filter(key => key !== stampKey) : [...items, stampKey])}>
+              {stars.includes(stampKey) ? '★' : '☆'} {stamp.label}</button>
           </div>
           <div className="sw-prop-results" role="group" aria-label="物件结果"
             ref={restoreList} onScroll={event => { listScroll.current = event.currentTarget.scrollTop }}>
@@ -4229,8 +4276,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
                   <CatalogPreview item={set} packId={catalogPackId} weatheringLevel={effectiveWeathering} /><span>{set.label}</span></button>)}
               </div>}
             <div className="sw-catalog">
-              {catalog.map(item => <button type="button" className="sw-catalog-item" key={item.category}
-                aria-pressed={!tokenStamp && !armedAsset && !furniture && (tool === 'prop' || (tool === 'prop-scatter' && scatterPreset === 'current')) && stamp.category === item.category}
+              {catalog.map(item => <button type="button" className="sw-catalog-item" key={propCatalogKey(item)}
+                aria-pressed={!tokenStamp && !armedAsset && !furniture && (tool === 'prop' || (tool === 'prop-scatter' && scatterPreset === 'current')) && stampKey === propCatalogKey(item)}
                 title={`${PROP_GROUP_LABELS[item.group]} · ${formatSize(item.defaultSizeMm.width, item.defaultSizeMm.depth, grid)}`}
                 onClick={() => {
                   setFurniture(null)
@@ -4353,9 +4400,17 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             />
             <span>智能空间联动与万物融合</span>
           </label>
-          {relationsEnabled && (
-            <p className="sw-muted">拖路过河自动建桥、穿墙自动拱门、矮墙变木篱、房近路自动迁门、重叠房间实时融合（改样式自动记忆）。</p>
-          )}
+          {relationsEnabled && <>
+            <p className="sw-muted">道路过河搭桥、穿墙开门。房间相交时按融合模式连接，移开再靠近会记住样式。</p>
+            {([
+              ['autoPropJoin', '拼接家具与围栏'], ['autoMount', '挂接灯具与墙饰'], ['autoWaterMerge', '合并水域与生成跌水'],
+              ['autoWaterfront', '搭建水上桩基与挑台'], ['autoVegetation', '植被避让与墙脚绿化'],
+            ] as const).map(([key, label]) => <label className="sw-check" key={key}>
+              <input type="checkbox" checked={doc.relations?.[key] !== false}
+                onChange={event => apply(() => store.setWorldRelations({ [key]: event.currentTarget.checked }))} />
+              <span>{label}</span>
+            </label>)}
+          </>}
         </div>
       )}
       {!activeFloor.nature && effects.flow?.visibility === 'public' && effects.flow.fluid?.liquid === 'water' && <Suspense fallback={null}>
@@ -4720,6 +4775,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
     if (selectedOpening && selectedWall) {
       const derivedOpeningRecord = findDerivedOpeningRecord(selectedOpening.id)
+      const pin = selectedOpening.pinnedSource
       const link = derivedOpeningRecord ? undefined : doorLinks.get(selectedOpening.id)
       const extRoom = selectedWall.roomIds.map(rid => view.rooms.find(r => r.id === rid)).find(r => r?.purpose === 'district-exterior')
       const hasSecretBoundaryWarning = publicSecretBoundaries(authorizedView).some(entry => entry.opening.id === selectedOpening.id)
@@ -4737,6 +4793,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         deleteDisabled={!!link || Boolean(derivedOpeningRecord)}
         derivedRecord={derivedOpeningRecord}
         onPinDerived={derivedOpeningRecord ? () => { pinAndSelectOpening(derivedOpeningRecord) } : undefined}
+        onRestoreDerived={!derivedOpeningRecord && pin && pin.kind !== 'path' && !pin.bakedWaterGroup
+          ? () => restoreRelations(draft => draft.restoreAutoOpening({ kind: pin.kind === 'room' ? 'room' : 'wall', id: pin.id }, pin.key), true)
+          : undefined}
         linkSlot={link?.target ? <button className="sw-button sw-button-primary" type="button" disabled={atlas?.busy}
           onClick={() => { if (canLeaveEditor()) atlas?.onFollowLink(link.id) }}>进入 {link.name}</button> : undefined}
         linkButtonLabel={link ? '编辑地图关联' : '关联另一张地图'}
@@ -4800,14 +4859,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           const targetWall = doc.walls.find(w => w.id === targetWallId)
           const keys = targetWall?.pinnedRelationKeys
           if (!keys?.length) return
-          const ok = apply(() => commitAssetEdit(draft => {
-            let changed = false
-            for (const key of keys) {
-              if (draft.unpinDerivedRelation({ kind: 'wall', id: targetWallId }, key)) changed = true
-            }
-            return changed ? true : null
-          })) === true
-          if (ok) notifyToast('已恢复自动联动（保留已选样式）', { tone: 'info' })
+          restoreRelations(draft => keys.every(key => draft.restoreAutoOpening({ kind: 'wall', id: targetWallId }, key)))
         }}
         onSelectSurfaceAsset={(entry, ref) => {
           applySurfaceAsset(entry, ref, (surfaceAssetRef, assets) => store.updateWall(targetWallId, { surfaceAssetRef }, assets))
@@ -4861,7 +4913,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             : facade ? <>
               <button type="button" className="sw-button sw-button-primary" onClick={() => local(true)}>改为可进入的酒馆</button>
               <button type="button" className="sw-button" onClick={() => local(false)}>开放原地室内</button>
-              {atlas && <button type="button" className="sw-button" onClick={() => {
+              {atlas && !findDerivedOpeningRecord(streetDoor.id) && <button type="button" className="sw-button" onClick={() => {
                 selectHit({ kind: 'opening', wallId: streetDoor.wallId, id: streetDoor.id })
                 setModal('links')
               }}>关联独立室内</button>}
@@ -4871,6 +4923,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         </fieldset> : undefined
       return <RoomInspector
         room={selectedRoom}
+        waterfrontSlot={renderGroupAction({ kind: 'room', id: selectedRoom.id }, selectedRoom.bakedWaterGroup)}
         building={building}
         buildingControls={!building ? <button type="button" className="sw-button"
           disabled={groupLocked('walls') || groupLocked('rooms')}
@@ -4900,10 +4953,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         fusionClusterRoomIds={fusionClusterRoomIds}
         onSetFusionMode={mode => { apply(() => store.setRoomFusionMode(selectedRoom.id, mode)) }}
         onToggleAutoDoor={enabled => { apply(() => store.setEntityAutoRelations({ kind: 'room', id: selectedRoom.id }, { autoDoor: enabled })) }}
-        onUnpinAutoDoor={() => {
-          const ok = apply(() => store.unpinDerivedRelation({ kind: 'room', id: selectedRoom.id }, `room-door:${selectedRoom.id}`)) === true
-          if (ok) notifyToast('已恢复自动朝路开门（保留已选门样式）', { tone: 'info' })
-        }}
+        onToggleWaterfront={enabled => { apply(() => store.setEntityAutoRelations({ kind: 'room', id: selectedRoom.id }, { autoWaterfront: enabled })) }}
+        onUnpinAutoDoor={() => restoreRelations(draft => draft.restoreAutoOpening(
+          { kind: 'room', id: selectedRoom.id }, `room-door:${selectedRoom.id}`))}
         onBakeFusion={roomIds => {
           const bakedId = apply(() => store.bakeRoomFusion(roomIds))
           if (bakedId) {
@@ -5013,11 +5065,43 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
     if (selectedProp) {
       const segmentCount = selectedProp.sightlineSegmentsMm?.length ?? 0
+      const original = selectedProp.mount || selectedProp.growth ? doc.props.find(p => p.id === selectedProp.id) ?? selectedProp : selectedProp
+      const fixtureGlow = propFixtureGlow(selectedProp)
+      const editable = fixtureGlow === original.glow ? original : { ...original, glow: fixtureGlow }
       const canSavePersonal = Boolean(libraryBinary(doc.assets[selectedProp.textureAssetId ?? '']) || libraryBinary(doc.assets[selectedProp.modelAssetId ?? '']))
       const previewThumb = (show3D && thumbnail?.key === thumbKey ? thumbnail.url : undefined) ?? doc.assets[selectedProp.textureAssetId ?? '']?.dataUrl
       return <>
+        {selectedProp.joint && <button type="button" className="sw-button"
+          onClick={() => setSelectedItems(joinedPropIds(view, selectedProp.id).map(id => ({ kind: 'prop', id })))}>
+          选中整组拼接物件
+        </button>}
+        {(selectedProp.bakedJoinGroup || selectedProp.joint) && renderGroupAction({ kind: 'prop', id: selectedProp.id }, selectedProp.bakedJoinGroup)}
+        {selectedProp.mount && <button type="button" className="sw-button" disabled={selectedLocked}
+          onClick={() => apply(() => store.pinPropMount(selectedProp.id, selectedProp.mount?.relationKey))}>
+          固定当前挂点与造型
+        </button>}
+        {selectedProp.pinnedMount && <button type="button" className="sw-button" disabled={selectedLocked}
+          onClick={() => apply(() => store.updateProp(selectedProp.id, { autoMount: true }))}>
+          恢复自动挂接
+        </button>}
+        {selectedProp.pinnedGrowth ? <button type="button" className="sw-button" disabled={selectedLocked}
+          onClick={() => apply(() => store.updateProp(selectedProp.id, { autoVegetation: true }))}>
+          恢复自动攀附
+        </button> : selectedProp.growth && <button type="button" className="sw-button" disabled={selectedLocked}
+          onClick={() => apply(() => store.pinPropGrowth(selectedProp.id))}>
+          固定攀附造型
+        </button>}
+        {relationsEnabled && !selectedProp.pinnedGrowth && canAdaptVegetation(selectedProp) && <label className="sw-check">
+          <input type="checkbox" checked={adaptsVegetation(selectedProp)} disabled={selectedLocked}
+            onChange={event => {
+              const autoVegetation = event.currentTarget.checked
+              apply(() => store.updateProp(selectedProp.id, { autoVegetation }))
+            }} />
+          随地表避让与攀附
+        </label>}
+        {(selectedProp.mount || selectedProp.growth && !selectedProp.pinnedGrowth) && <p className="sw-muted">尺寸与变换编辑原件，画布显示联动后的造型。</p>}
         <PropInspector
-          prop={selectedProp}
+          prop={editable}
           grid={grid}
           layers={doc.layers ?? []}
           catalogEntries={catalogData.entries}
@@ -5137,6 +5221,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
     if (selectedPath) {
       const derivedPathRecord = findDerivedPathRecord(selectedPath.id)
+      const pin = selectedPath.pinnedSource
       return <PathInspector
         path={selectedPath}
         grid={grid}
@@ -5147,6 +5232,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         derivedRecord={derivedPathRecord}
         relationsEnabled={relationsEnabled}
         onPinDerived={derivedPathRecord ? () => { pinAndSelectPath(derivedPathRecord) } : undefined}
+        onRestoreDerived={!derivedPathRecord && pin?.kind === 'path'
+          ? () => restoreRelations(draft => draft.unpinDerivedRelation({ kind: 'path', id: pin.id }, pin.key), true)
+          : undefined}
         onUpdateAutoRelations={patch => {
           apply(() => store.setEntityAutoRelations({ kind: 'path', id: selectedPath.id }, patch))
         }}
@@ -5154,14 +5242,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           const targetPath = doc.paths.find(p => p.id === selectedPath.id)
           const keys = targetPath?.pinnedRelationKeys
           if (!keys?.length) return
-          const ok = apply(() => commitAssetEdit(draft => {
-            let changed = false
-            for (const key of keys) {
-              if (draft.unpinDerivedRelation({ kind: 'path', id: selectedPath.id }, key)) changed = true
-            }
-            return changed ? true : null
-          })) === true
-          if (ok) notifyToast('已恢复自动联动（保留已选样式）', { tone: 'info' })
+          restoreRelations(draft => keys.every(key => draft.unpinDerivedRelation({ kind: 'path', id: selectedPath.id }, key)))
         }}
         onUpdate={patch => {
           if (derivedPathRecord) {
@@ -5804,7 +5885,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           ...atlas,
           onOpenMap: id => { if (canLeaveEditor()) atlas.onOpenMap(id) },
           onFollowLink: id => { if (canLeaveEditor()) atlas.onFollowLink(id) },
-        }} view={floorView} doorId={selectedOpening?.kind === 'door' ? selectedOpening.id : undefined}
+        }} view={floorView} doorId={selectedOpening?.kind === 'door' && !findDerivedOpeningRecord(selectedOpening.id) ? selectedOpening.id : undefined}
           store={store} onFocus={bounds => focusMap(bounds)} onShare={previewPlayerImage}
           assemblyPanel={isGM && atlas.onPreviewMap && atlas.onSaveAssemblyMap && <Suspense fallback={<p role="status">正在打开建筑拼装…</p>}>
             <AssemblyPanel store={store} doc={doc} floorId={activeFloor.id} maps={atlas.maps}

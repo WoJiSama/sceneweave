@@ -1,17 +1,19 @@
 import { BookmarkPlus, Box, ChevronDown, Copy, Trash2, Wand2 } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { useMemo } from 'react'
+import { acceptsPropRelationGeometry, isMountablePropModule, propModuleKind, propModuleKinds } from '@sceneweave/core'
 import type {
   AssetUsageRole,
   FluidContactBankV2,
   PropCategory,
+  PropModuleKindV2,
   PropV2,
   PropVolumeKind,
   TacticalGridV2,
   UserLayerV2,
 } from '@sceneweave/core'
 import type { UnifiedAssetEntry } from '../asset-catalog-types.js'
-import { PROP_CATALOG } from '../prop-catalog.js'
+import { PROP_CATALOG, PROP_MODULE_LABELS } from '../prop-catalog.js'
 import { AssetPickerField } from './AssetPickerField.js'
 import { LengthField, NumberField } from './LengthField.js'
 
@@ -112,6 +114,8 @@ export function PropInspector({
   onDelete,
 }: PropInspectorProps) {
   const isToken = Boolean(prop.token)
+  const moduleKind = propModuleKind(prop)
+  const mountable = moduleKind !== undefined && isMountablePropModule(moduleKind)
   const scale = prop.scale ?? 1
   const selectedAssetId = useMemo(
     () => resolvePropAssetSelectionId(prop, catalogEntries),
@@ -326,6 +330,25 @@ export function PropInspector({
           <span>仅主持人可见</span>
         </label>
 
+        {!isToken && acceptsPropRelationGeometry(prop) && (
+          <div className="sw-inspector-stack">
+            <label className="sw-field">
+              <span>构件语义</span>
+              <select value={prop.moduleKind ?? ''} onChange={event => onUpdate({
+                moduleKind: (event.currentTarget.value || undefined) as PropModuleKindV2 | undefined,
+              })}>
+                <option value="">{moduleKind ? `随品类（${PROP_MODULE_LABELS[moduleKind]}）` : '随品类'}</option>
+                {propModuleKinds.map(kind => <option key={kind} value={kind}>{PROP_MODULE_LABELS[kind]}</option>)}
+              </select>
+            </label>
+            {moduleKind && !prop.pinnedMount && !prop.bakedJoinGroup && <label className="sw-check">
+              <input type="checkbox" checked={mountable ? prop.autoMount !== false : prop.autoJoin !== false}
+                onChange={event => onUpdate(mountable ? { autoMount: event.currentTarget.checked } : { autoJoin: event.currentTarget.checked })} />
+              <span>{mountable ? '自动挂接' : '自动拼接'}</span>
+            </label>}
+          </div>
+        )}
+
         <div className="sw-inspector-actions">
           {onDuplicate && (
             <button type="button" className="sw-button" onClick={onDuplicate}>
@@ -354,6 +377,7 @@ export function PropInspector({
                 value={prop.category}
                 onChange={event => onUpdate({ category: event.currentTarget.value as PropCategory })}
               >
+                <option value="generic">通用物件</option>
                 {PROP_CATALOG.map(item => (
                   <option key={item.category} value={item.category}>{item.label}</option>
                 ))}

@@ -111,6 +111,7 @@ export interface PathInspectorProps {
   derivedRecord?: DerivedRelationRecordV2
   relationsEnabled?: boolean
   onPinDerived?: () => void
+  onRestoreDerived?: () => void
   onUpdateAutoRelations?: (patch: { autoBridge?: boolean | null; autoStairs?: boolean | null }) => void
   onRestorePinnedRelations?: () => void
   onUpdate: (patch: Partial<PathV2>) => void
@@ -133,6 +134,7 @@ export function PathInspector({
   derivedRecord,
   relationsEnabled,
   onPinDerived,
+  onRestoreDerived,
   onUpdateAutoRelations,
   onRestorePinnedRelations,
   onUpdate,
@@ -144,7 +146,8 @@ export function PathInspector({
   onRequestThumb,
   onDelete,
 }: PathInspectorProps) {
-  const label = PATH_KIND_LABELS[path.kind]
+  const profile = path.bridgeProfile ?? (derivedRecord?.kind === 'path-water-jetty' ? 'jetty' : 'arch')
+  const label = path.kind === 'bridge' && profile === 'jetty' ? '栈桥' : PATH_KIND_LABELS[path.kind]
   const isSlope = path.kind === 'stairs' || path.kind === 'ramp'
   const selectedSurfaceId = useMemo(
     () => resolveSurfaceSelectionId(path.surfaceAssetRef, catalogEntries),
@@ -165,6 +168,12 @@ export function PathInspector({
           )}
         </div>
       )}
+      {onRestoreDerived && <div className="sw-inspector-hint-box">
+        <p>恢复后移除独立路径，按当前联动设置重新生成。</p>
+        <button type="button" className="sw-button" disabled={locked} onClick={onRestoreDerived}>
+          恢复自动联动
+        </button>
+      </div>}
       <fieldset className="sw-locked-fields" disabled={locked}>
         <label className="sw-field">
           <span>所选路径材质</span>
@@ -227,6 +236,13 @@ export function PathInspector({
 
         {path.kind === 'bridge' && (
           <div className="sw-inspector-stack">
+            {!derivedRecord && <label className="sw-field">
+              <span>桥面形态</span>
+              <select value={profile} onChange={event => onUpdate({ bridgeProfile: event.currentTarget.value as 'jetty' | 'arch' })}>
+                <option value="arch">拱桥</option>
+                <option value="jetty">平面栈桥</option>
+              </select>
+            </label>}
             <LengthField
               label="桥面高程"
               valueMm={path.elevationMm}
@@ -337,12 +353,13 @@ export function PathInspector({
               />
               <span>爬坡自动生成石阶</span>
             </label>
-            {Boolean(path.pinnedRelationKeys?.length) && onRestorePinnedRelations && (
-              <button type="button" className="sw-button" onClick={onRestorePinnedRelations} style={{ justifySelf: 'start' }}>
-                恢复自动联动
-              </button>
-            )}
           </div>
+        )}
+
+        {!derivedRecord && path.kind === 'road' && Boolean(path.pinnedRelationKeys?.length) && onRestorePinnedRelations && (
+          <button type="button" className="sw-button" onClick={onRestorePinnedRelations} style={{ justifySelf: 'start' }}>
+            恢复自动联动
+          </button>
         )}
 
         <div className="sw-inspector-actions">

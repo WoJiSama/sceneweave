@@ -32,6 +32,7 @@ export {
   strokeFluidFootprintMm, strokeFootprintMm, type FluidStrokeFootprintMm, type ScatterPlacementMm, type StrokeFootprintMm,
 } from './drawing.js'
 export * from './fluid.js'
+export * from './fluid-bridge.js'
 export { bridgeRailIds } from './bridge-rails.js'
 export * from './natural-surface.js'
 export * from './pack.js'

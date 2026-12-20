@@ -1,8 +1,8 @@
 import {
-  distancePointToSegmentMm, measurePathDeckMm, pointInPolygonMm,
+  createGroundSamplerMm, distancePointToSegmentMm, effectiveFluidBridgeProfile, measureFluidBridgeDeckMm, measurePathDeckMm, pointInPolygonMm, pointInWaterPolygon,
   type MaterialCategory, type PathSectionMm, type PathV2, type PointMm, type TerrainAreaV2, type WorldViewV2,
 } from '@sceneweave/core'
-import { decodeHeightfieldRle, normalFromSlopes, sampleHeightfieldMm, smoothstep } from './heightfield.js'
+import { normalFromSlopes } from './heightfield.js'
 import { roadEndFootprintsMm } from './road-ends.js'
 
 export type TerrainSurfaceType = 'ground' | 'water' | 'road' | 'wood' | 'stone' | 'stairs' | 'bridge'
@@ -89,10 +89,30 @@ interface DeckSpan {
   startHeightMm: number
   endHeightMm: number
   bounds: PlanBounds
+  sideHeightsMm?: readonly [number, number, number, number]
+}
+
+export function effectiveBridgeDeck(view: WorldViewV2, path: PathV2, groundAt: (point: PointMm) => number | undefined) {
+  const profile = effectiveFluidBridgeProfile(view, path)
+  if (profile) return measureFluidBridgeDeckMm(path, groundAt, profile === 'jetty')
 }
 
 /** Measured treads meet both landings. Each span stops at every bend in the original centreline. */
-export function terrainPathSpans(path: PathV2): DeckSpan[] {
+export function terrainPathSpans(path: PathV2, bridge?: ReturnType<typeof effectiveBridgeDeck>): DeckSpan[] {
+  if (bridge) {
+    const { lengthMm, approachMm, widthAt, pointAt } = bridge
+    const count = Math.min(1024, Math.max(1, Math.ceil(lengthMm / 250)))
+    const distances = [...new Set([approachMm, lengthMm - approachMm, ...Array.from({ length: count + 1 }, (_, i) => i * lengthMm / count)])]
+      .sort((a, b) => a - b)
+    const sections = distances.map(distanceMm => ({ distanceMm, center: pointAt(distanceMm),
+      left: pointAt(distanceMm, widthAt(distanceMm) / 2), right: pointAt(distanceMm, -widthAt(distanceMm) / 2) }))
+    return sections.slice(0, -1).map((start, i) => {
+      const end = sections[i + 1]
+      return { start, end, startHeightMm: start.center.elevationMm, endHeightMm: end.center.elevationMm,
+        sideHeightsMm: [start.left.elevationMm, start.right.elevationMm, end.left.elevationMm, end.right.elevationMm],
+        bounds: planBounds([start.left, start.right, end.left, end.right]) }
+    })
+  }
   const deck = measurePathDeckMm(path)
   if (!deck) return []
   const { lengthMm } = deck
@@ -113,22 +133,25 @@ export function terrainPathSpans(path: PathV2): DeckSpan[] {
 }
 
 // On each top-face triangle vertex A is on the start section, B is on the end section.
-function triangleProgress(p: PointMm, a: PointMm, b: PointMm, c: PointMm, cOnEnd: boolean): number | undefined {
+function triangleHeight(p: PointMm, a: PointMm, b: PointMm, c: PointMm, ah: number, bh: number, ch: number): number | undefined {
   const bx = b.x - a.x, by = b.y - a.y, cx = c.x - a.x, cy = c.y - a.y
   const determinant = bx * cy - by * cx
   if (determinant === 0) return
   const x = p.x - a.x, y = p.y - a.y
   const u = (x * cy - y * cx) / determinant, v = (bx * y - by * x) / determinant
   if (u < -1e-10 || v < -1e-10 || u + v > 1 + 1e-10) return
-  return Math.max(0, Math.min(1, cOnEnd ? u + v : u))
+  return ah + (bh - ah) * u + (ch - ah) * v
 }
 
 function deckHeightMm(point: PointMm, span: DeckSpan): number | undefined {
   if (!inBounds(point, span.bounds)) return
   const { start: a, end: b } = span
-  const t = triangleProgress(point, a.left, b.left, b.center, true) ?? triangleProgress(point, a.left, b.center, a.center, false)
-    ?? triangleProgress(point, a.center, b.center, b.right, true) ?? triangleProgress(point, a.center, b.right, a.right, false)
-  if (t !== undefined) return span.startHeightMm + (span.endHeightMm - span.startHeightMm) * t
+  const { startHeightMm: start, endHeightMm: end } = span
+  const [leftStart, rightStart, leftEnd, rightEnd] = span.sideHeightsMm ?? [start, start, end, end]
+  return triangleHeight(point, a.left, b.left, b.center, leftStart, leftEnd, end)
+    ?? triangleHeight(point, a.left, b.center, a.center, leftStart, end, start)
+    ?? triangleHeight(point, a.center, b.center, b.right, start, end, rightEnd)
+    ?? triangleHeight(point, a.center, b.right, a.right, start, rightEnd, rightStart)
 }
 
 function materialSurface(material?: MaterialCategory): 'wood' | 'stone' | 'ground' {
@@ -145,54 +168,35 @@ export function createTerrainProvider(view: WorldViewV2, options: { centered?: b
   const bounds = { minX: (x - origin.x) / 1000, maxX: (x + width - origin.x) / 1000,
     minZ: (y - origin.y) / 1000, maxZ: (y + height - origin.y) / 1000 }
   const pointAt = (xM: number, zM: number): PointMm => ({ x: origin.x + xM * 1000, y: origin.y + zM * 1000 })
-  const { elevationMm: datum, heightfield } = view.floor
-  const decoded = heightfield && decodeHeightfieldRle(heightfield)
-  const blendMm = (options.foundationBlendM ?? 0.5) * 1000
-  if (!Number.isFinite(blendMm) || blendMm < 0) throw new RangeError('Invalid foundation blend distance')
-  const areas = view.terrainAreas.toSorted(terrainAreaOrder).map(area => ({ area, bounds: planBounds(area.polygonMm) }))
-  // A floor painted entirely at its datum still has different surface types,
-  // but none of its paint can change a ground-height query.
-  const raisedOrWater = areas.some(({ area }) => area.kind === 'water' || area.elevationMm !== datum)
-  const rooms = view.rooms.map(room => ({ room, bounds: planBounds(room.polygonMm) }))
-  const nearbyAreas = spatialCandidates(areas)
-  const nearbyRooms = spatialCandidates(rooms, blendMm)
-  const areaAt = (p: PointMm) => nearbyAreas(p).find(({ area, bounds }) => covers(p, area.polygonMm, bounds))?.area
-  const roomAt = (p: PointMm) => nearbyRooms(p).find(({ room, bounds }) => covers(p, room.polygonMm, bounds))?.room
-  const pathRank = { stairs: 3, ramp: 3, bridge: 2, road: 1 }
-  const paths = view.paths.toSorted((a, b) => pathRank[b.kind] - pathRank[a.kind]).map(path => ({ kind: path.kind, spans: terrainPathSpans(path) }))
-  let roadEnds: { ring: PointMm[]; bounds: PlanBounds }[] | undefined
-
-  function groundMm(p: PointMm): number {
-    let foundationWeight = 0, weightedElevation = 0
-    for (const { room, bounds } of nearbyRooms(p)) {
-      if (!inBounds(p, bounds, blendMm)) continue
-      if (pointInPolygonMm(p, room.polygonMm)) return room.elevationMm
-      const distance = edgeDistance(p, room.polygonMm)
-      if (distance < 1e-7) return room.elevationMm
-      if (distance < blendMm) {
-        // Odds preserve a single smoothstep curve and combine overlapping bands continuously.
-        const terrainWeight = smoothstep(distance / blendMm)
-        const weight = (1 - terrainWeight) / Math.max(terrainWeight, Number.EPSILON)
-        foundationWeight += weight
-        weightedElevation += weight * room.elevationMm
+  const datum = view.floor.elevationMm
+  const groundMm = createGroundSamplerMm(view, (options.foundationBlendM ?? .5) * 1000)
+  const { areaAt, roomAt } = groundMm
+  const platforms = spatialCandidates(view.derivedRelations?.waterfronts?.flatMap(pier => [
+    ...pier.platforms.map(polygon => ({ polygon, elevationMm: pier.elevationMm })), ...pier.steps ?? [],
+  ].map(({ polygon, elevationMm }) => ({ polygon, bounds: planBounds(polygon.outerMm), elevation: elevationMm }))) ?? [])
+  const platformAt = (p: PointMm) => {
+    let level: number | undefined
+    for (const { polygon, bounds, elevation } of platforms(p)) {
+      if (inBounds(p, bounds) && (pointInWaterPolygon(p, polygon) || edgeDistance(p, polygon.outerMm) < 1e-7)) {
+        level = Math.max(level ?? -Infinity, elevation)
       }
     }
-    const area = raisedOrWater ? areaAt(p) : undefined
-    // Datum-level ground is the paint layer on the sculptable floor, including the full-size starter polygon.
-    const base = area && (area.kind === 'water' || area.elevationMm !== datum) ? area.elevationMm :
-      datum + (heightfield ? sampleHeightfieldMm(heightfield, p.x, p.y, decoded) : 0)
-    return (base + weightedElevation) / (1 + foundationWeight)
+    return level
   }
+  const pathRank = { stairs: 3, ramp: 3, bridge: 2, road: 1 }
+  const paths = spatialCandidates(view.paths.toSorted((a, b) => pathRank[b.kind] - pathRank[a.kind]).flatMap(path =>
+    terrainPathSpans(path, effectiveBridgeDeck(view, path, groundMm)).map(span => ({ kind: path.kind, bounds: span.bounds, span }))))
+  let roadEnds: { ring: PointMm[]; bounds: PlanBounds }[] | undefined
 
   function getHeightAt(xM: number, zM: number): number {
     const p = pointAt(xM, zM)
     let top = groundMm(p)
-    for (const path of paths) {
+    const platform = platformAt(p)
+    if (platform !== undefined) top = Math.max(top, platform)
+    for (const path of paths(p)) {
       if (path.kind === 'road') continue
-      for (const span of path.spans) {
-        const deck = deckHeightMm(p, span)
-        if (deck !== undefined) top = Math.max(top, deck)
-      }
+      const deck = deckHeightMm(p, path.span)
+      if (deck !== undefined) top = Math.max(top, deck)
     }
     return top / 1000
   }
@@ -209,9 +213,10 @@ export function createTerrainProvider(view: WorldViewV2, options: { centered?: b
     },
     getSurfaceType(xM, zM) {
       const p = pointAt(xM, zM)
-      for (const path of paths) {
-        if (path.spans.some(span => deckHeightMm(p, span) !== undefined)) return path.kind === 'ramp' ? 'stairs' : path.kind
+      for (const path of paths(p)) {
+        if (deckHeightMm(p, path.span) !== undefined) return path.kind === 'ramp' ? 'stairs' : path.kind
       }
+      if (platformAt(p) !== undefined) return 'bridge'
       roadEnds ??= roadEndFootprintsMm(view).map(ring => ({ ring, bounds: planBounds(ring) }))
       if (roadEnds.some(({ ring, bounds }) => covers(p, ring, bounds))) return 'road'
       const room = roomAt(p)
@@ -223,9 +228,9 @@ export function createTerrainProvider(view: WorldViewV2, options: { centered?: b
       if (!Number.isFinite(xM) || !Number.isFinite(zM) || xM < bounds.minX || xM > bounds.maxX || zM < bounds.minZ || zM > bounds.maxZ) return false
       const p = pointAt(xM, zM), area = areaAt(p)
       // Water beds up to 300 mm below the floor datum are wadeable.
-      if (area?.kind !== 'water' || datum - area.elevationMm <= 300 || roomAt(p)) return true
+      if (area?.kind !== 'water' || datum - area.elevationMm <= 300 || roomAt(p) || platformAt(p) !== undefined) return true
       const bed = groundMm(p)
-      return paths.some(path => path.kind === 'bridge' && path.spans.some(span => (deckHeightMm(p, span) ?? -Infinity) >= bed))
+      return paths(p).some(path => path.kind === 'bridge' && (deckHeightMm(p, path.span) ?? -Infinity) >= bed)
     },
     getBounds: () => ({ ...bounds }),
   }

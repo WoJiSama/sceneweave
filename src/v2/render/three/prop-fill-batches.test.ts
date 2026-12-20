@@ -10,6 +10,9 @@ import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
 import { TransparentFloorBatches } from './transparent-floor-batches.js'
 import { finishBuild } from './build-steps.js'
+import { LampShadows } from './lamp-shadows.js'
+import { mergePropMeshKey } from './merged-prop-mesh.js'
+import { attachSurfaceDetail } from './surface-detail.js'
 
 const assetUrl = 'data:model/gltf-binary;base64,Z2xURg=='
 const trackers: ResourceTracker[] = []
@@ -305,6 +308,76 @@ describe('bulk placement draw resources', () => {
     batches.dispose()
     expect(released).toHaveBeenCalledOnce()
     expect(retained).not.toHaveBeenCalled()
+  })
+
+  it('batches lit wood without changing local grain, source colours, picking geometry or lamp uniforms on move', () => {
+    const doc = createBlankWorld()
+    doc.props = Array.from({ length: 6 }, (_, i) => prop(i))
+    const recipe = { relief: .6, staining: .4, moss: .25, importedWeight: .2 }
+    const pack = { ...fixture((_three, source) => {
+      const i = Number(source.id.at(-1))
+      return { object: new THREE.Mesh(new THREE.BoxGeometry(1 + i / 10, .5, .6),
+        new THREE.MeshStandardMaterial({ color: new THREE.Color(.1 + i / 10, .4, .2) })) }
+    }), renderRecipe: { surface: { wood: recipe } } }
+    const { root, view, tracker, batches, nodes } = mount(doc, pack, false, true)
+    const lamps = new LampShadows(view, tracker)
+    lamps.attach(root)
+    batches.renderStable(() => expect(root.children).toHaveLength(0))
+    expect(batches.group.children).toHaveLength(1)
+    const merged = batches.group.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+    const originals = meshes(root)
+    const { swOriginalPosition: local, position, color } = merged.geometry.attributes
+    expect(merged.material.defines?.SW_BATCH_LOCAL_GRAIN).toBe('')
+    expect(merged.geometry.index!.count).toBe(36 * 6)
+    expect(originals).toHaveLength(6)
+    for (const [i, mesh] of originals.entries()) {
+      expect(local.array.slice(i * 72, i * 72 + 72)).toEqual(mesh.geometry.attributes.position.array)
+      expect(color.getX(i * 24)).toBeCloseTo(.1 + i / 10)
+      expect(mesh.geometry.hasAttribute('swOriginalPosition')).toBe(false)
+    }
+    const localStart = local.array.slice(), worldStart = position.array.slice()
+    nodes[2].rotateY(.7)
+    nodes[2].position.x += .4
+    batches.move(nodes[2])
+    batches.renderStable(() => expect(root.children).toHaveLength(0))
+    expect(batches.group.children[0]).toBe(merged)
+    expect(local.array).toEqual(localStart)
+    expect(position.array).not.toEqual(worldStart)
+    const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.standard.vertexShader,
+      fragmentShader: THREE.ShaderLib.standard.fragmentShader } as Parameters<THREE.Material['onBeforeCompile']>[0]
+    merged.material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+    expect(shader.vertexShader).toContain('swDetailLocal = swOriginalPosition')
+    expect(shader.uniforms.lampDepth.value).toBeInstanceOf(THREE.DataTexture)
+    expect(shader.uniforms.swDetailRecipe.value.x).toBe(.6)
+    const released = vi.spyOn(merged.material, 'dispose')
+    const retained = vi.spyOn(originals[0].material as THREE.Material, 'dispose')
+    batches.dispose()
+    expect(released).toHaveBeenCalledOnce()
+    expect(retained).not.toHaveBeenCalled()
+  })
+
+  it('separates draw batches across surface recipes, UV textures, lamp atlases and unverified hooks', () => {
+    const view = filterWorldForAudience(createBlankWorld(), 'gm')
+    const tracker = new ResourceTracker()
+    trackers.push(tracker)
+    const first = new LampShadows(view, tracker), second = new LampShadows(view, tracker)
+    const geometry = new THREE.BoxGeometry()
+    const key = (lamp: LampShadows, moss = .5, map: THREE.Texture | null = null, custom = false, lampsFirst = false) => {
+      const source = new THREE.MeshStandardMaterial({ map })
+      if (custom) source.onBeforeCompile = shader => { shader.uniforms.privateTint = { value: .37 } }
+      if (lampsFirst) lamp.attachMaterial(source)
+      const material = attachSurfaceDetail(source, tracker, { kind: 'stone', elevationMm: 0,
+        recipe: { relief: .5, staining: .3, moss, importedWeight: .4 } })
+      if (!lampsFirst) lamp.attachMaterial(material)
+      return mergePropMeshKey(new THREE.Mesh(geometry, material), true)
+    }
+    expect(key(first)).toBeTruthy()
+    expect(key(first)).toBe(key(first))
+    expect(key(first)).not.toBe(key(second))
+    expect(key(first, .5, null, false, true)).not.toBe(key(second, .5, null, false, true))
+    expect(key(first)).not.toBe(key(first, .6))
+    expect(key(first, .5, new THREE.Texture())).not.toBe(key(first, .5, new THREE.Texture()))
+    expect(key(first, .5, null, true)).toBeUndefined()
   })
 
   it('loads a repeated rigid GLB once per filtered mount and shares it over independent fitted nodes', async () => {

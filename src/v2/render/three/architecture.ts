@@ -3,7 +3,7 @@ import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type {
-  BuildingV2, DerivedFoundationV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RoofMaterialKind, RoofMode, RoomV2, SurfaceAssetRefV2,
+  BuildingV2, DerivedFoundationV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RelationStyle3D, RoofMaterialKind, RoofMode, RoomV2, SurfaceAssetRefV2,
   ThemePack3D, TownFrontageStyle3D, TownMaterialsContext, TownRoofTone, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { layoutBuildingDetails, pointInResolvedMask, resolveBuildingProfile, resolveWeathering, usesBuildingRoofProfile, weatheringStrength } from '@sceneweave/core'
@@ -13,6 +13,8 @@ import { finishBuild, type BuildSteps } from './build-steps.js'
 import type { EffectFrame } from './effect-frame.js'
 import { RoofTileLod, roofTileRecipe, type ArchitectureDetailMetrics } from './roof-tiles.js'
 import { BuildingPartLod } from './building-lod.js'
+import { mountRelationGate } from './relation-gate.js'
+import { relationBuildingStyle } from './relation-building-details.js'
 import {
   addBuildingDetails, addChimneyVent, facadeFaceFinish, usesBuildingFacadeStyle, usesBuildingRoofChimney,
   type SampleBuildingRoof,
@@ -50,9 +52,11 @@ export interface ArchitectureExteriorLight {
   radius: number
   type: 'lantern' | 'window'
   exteriorOnly?: boolean
+  color?: string
 }
 
-export type RegisterExteriorLight = (id: string, position: THREE.Vector3, type: ArchitectureExteriorLight['type'], width?: number) => void
+export type RegisterExteriorLight = (id: string, position: THREE.Vector3, type: ArchitectureExteriorLight['type'],
+  width?: number, color?: string) => void
 
 export interface ArchitectureScene {
   group: THREE.Group
@@ -742,6 +746,7 @@ function addOpening(
   marker?: THREE.Material, town?: TownPalette, wallLength?: number,
   frontageStyle?: TownFrontageStyle3D, arch?: TownArchContext, archSeed = 0,
   view?: WorldViewV2, wallId?: string, customFacade = false,
+  physicalGate?: { style: RelationStyle3D; wallHeight: number; twoSided: boolean; registerLight?: RegisterExteriorLight },
 ): void {
   const { left, right, sill, head } = openingBounds
   const width = right - left
@@ -771,6 +776,16 @@ function addOpening(
   const outFace = outward || 1
   const outRot = outward < 0 ? Math.PI : 0
   const assetRef = opening.assetRef ?? undefined
+  let themedGate = false
+  if (physicalGate && tracker && wallLength !== undefined && !assetRef && (style === 'archway' || style === 'gate')) {
+    const count = openingGroup.children.length
+    const sources = mountRelationGate(openingGroup, { style: physicalGate.style, tracker, width, height, thickness,
+      center, sill, outward: physicalGate.twoSided ? 0 : outward, wallLength, wallHeight: physicalGate.wallHeight })
+    themedGate = openingGroup.children.length > count
+    for (const [index, position] of sources.entries()) {
+      physicalGate.registerLight?.(`gate:${opening.id}:${index}`, position, 'lantern', undefined, physicalGate.style.light)
+    }
+  }
   if (town && outward) {
     const lintel = Math.min(medieval ? 0.175 : 0.11, trim * 1.7)
     trimBox(openingGroup, 'town-opening-lintel', [width + 2 * margin, lintel, medieval ? 0.14 : 0.087],
@@ -958,7 +973,7 @@ function addOpening(
 
   // Archway: open framed passage with curved header + invisible clickable hitbox plane
   if (style === 'archway') {
-    if (tracker) {
+    if (tracker && !themedGate) {
       addArchedTrim(openingGroup, 'archway-header', center, head - Math.min(clearWidth * 0.45, clearHeight * 0.28),
         Math.max(0.1, clearWidth * 0.49), frameDepth + 0.02, trim * 1.05, frame, tracker)
     }
@@ -1349,6 +1364,7 @@ function buildWall(
   wall: WallV2, view: WorldViewV2, cuts: WallCuts, palette: WallPalette, glass: THREE.Material, marker?: THREE.Material,
   facade?: WallFacade, town?: TownPalette, frontageStyle?: TownFrontageStyle3D, frontageSeed?: number, weatheringMultiplier = 1,
   arch?: TownArchContext, surfaceTextureMode: SurfaceTextureMode = 'blend-2d', customFacade = false, customIvy = false,
+  relationStyle?: RelationStyle3D, registerGateLight?: RegisterExteriorLight,
 ): { group: THREE.Group; center: THREE.Vector2; height: number; normal?: THREE.Vector2 } | undefined {
   const [dx, dz] = [(wall.endMm.x - wall.startMm.x) / 1000, (wall.endMm.y - wall.startMm.y) / 1000]
   const length = Math.hypot(dx, dz)
@@ -1452,7 +1468,8 @@ function buildWall(
   }
   for (const cut of openings) {
     addOpening(group, cut.opening, cut, thickness, palette, glass, outward, marker, town, length, frontageStyle, arch,
-      frontageSeed ?? 0, view, wall.id, customFacade)
+      frontageSeed ?? 0, view, wall.id, customFacade,
+      relationStyle && { style: relationStyle, wallHeight: height, twoSided: wall.roomIds.length === 0, registerLight: registerGateLight })
   }
   if (town && outward) {
     const stops = [0, length, ...openings.filter(opening => opening.sill < 0.21).flatMap(({ left, right }) => [left - 0.02, right + 0.02])]
@@ -1985,6 +2002,7 @@ function buildRoof(
   shape: ReturnType<typeof planDetachedRoofs>, view: WorldViewV2, materials: RoofPalette, palette: WallPalette,
   decks: RoofDeck[], neighbours: readonly RoofEnvelope3D[],
   tracker?: ResourceTracker, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
+  themedRoofChimney = false,
 ): THREE.Group {
   const { building, rooms, frame, base, footprint, patches, roof } = shape
   const group = new THREE.Group()
@@ -2055,7 +2073,7 @@ function buildRoof(
   for (const node of group.children) {
     if (node instanceof THREE.Mesh && (node.name === 'pitched-roof-deck' || node.name === 'flat-roof-deck')) registerRoofDeck(decks, node)
   }
-  if (roof.hasChimney && !isRoofDeckStyle(roof.style) && !usesBuildingRoofChimney(building, rooms[0])) {
+  if (roof.hasChimney && !isRoofDeckStyle(roof.style) && !themedRoofChimney && !usesBuildingRoofChimney(building, rooms[0])) {
     const sampleRoof = roofSampler(patches, neighbours)
     addChimney(group, footprint, building, (x, z) => sampleRoof(x, z)?.y ?? NaN, materials, rooms)
   }
@@ -2129,6 +2147,7 @@ function buildTownRoof(
   view?: WorldViewV2, surfaceTextureMode: SurfaceTextureMode = 'blend-2d',
   upperWallFinish?: (edgeIndex: number) => TownPalette['wall'] | undefined,
   registerLight?: RegisterExteriorLight,
+  themedRoofChimney = false,
 ): THREE.Group {
   const { plan, outline, polygon, frame, profile, roof } = shape
   const group = new THREE.Group()
@@ -2240,7 +2259,7 @@ function buildTownRoof(
   const resolved = resolveBuildingProfile(building, plan.room)
   const roofSeed = (plan.frontage.facadeSeed ?? 0) * 17 + plan.room.id.charCodeAt(plan.room.id.length - 1)
   const useArchRoof = Boolean(arch && style?.windowStyle === 'medieval-mullion' && isPackAssetInstalled(arch.packId))
-  const wantChimney = !usesBuildingRoofChimney(building, plan.room)
+  const wantChimney = !themedRoofChimney && !usesBuildingRoofChimney(building, plan.room)
     && (roof.hasChimney ?? (useArchRoof && Math.abs(roofSeed) % 10 < 6))
   if (wantChimney && useArchRoof && arch) {
     const spanU = profile.end - profile.start
@@ -2382,20 +2401,22 @@ export function* buildArchitectureSteps(
   const exteriorDetails = new THREE.Group()
   exteriorDetails.name = 'building-facades'
   const exteriorLights: ArchitectureExteriorLight[] = []
-  const registerLightsFor = (room: RoomV2, effectivePack: ThreeThemePack): RegisterExteriorLight | undefined => {
+  const registerLights = (ownerId: string, exteriorOnly: boolean, effectivePack: ThreeThemePack): RegisterExteriorLight | undefined => {
     if (!effectivePack.renderRecipe?.light) return undefined
-    return (id, position, type, width = .4) => {
+    return (id, position, type, width = .4, color) => {
       const { x, y, z } = position
       if (view.audience === 'player' && view.privacyMasks.length) {
         const at = { x: Math.round(x * 1000), y: Math.round(z * 1000) }
         if (view.privacyMasks.some(mask => pointInResolvedMask(mask, at))) return
       }
       if (terrainProvider && y <= terrainProvider.getGroundHeightAt(x, z)) return
-      exteriorLights.push({ id: `${room.id}:${id}`, position, type,
+      exteriorLights.push({ id: `${ownerId}:${id}`, position, type,
         radius: type === 'lantern' ? 3.2 : THREE.MathUtils.clamp(width * 2.3, 1.6, 3.3),
-        exteriorOnly: room.purpose === 'district-exterior' })
+        exteriorOnly, ...(color && { color }) })
     }
   }
+  const registerLightsFor = (room: RoomV2, effectivePack: ThreeThemePack) =>
+    registerLights(room.id, room.purpose === 'district-exterior', effectivePack)
   const wallPalettes = new WeakMap<ThreeThemePack, Map<WallV2['style'], WallPalette>>()
   const roofPalettes = new WeakMap<ThreeThemePack, RoofPalette>()
   const frontageStyles = new WeakMap<ThreeThemePack, TownFrontageStyle3D | undefined>()
@@ -2493,7 +2514,7 @@ export function* buildArchitectureSteps(
   }
   const townRoofs = new Map([...town].flatMap(([id, plan]) => {
     const owner = ownerByRoom.get(id)
-    return owner ? [[id, townRoofShape(plan, owner, frontageStyleFor(pickPack(plan.room.packId)))] as const] : []
+    return owner ? [[id, townRoofShape(plan, owner, frontageStyleFor(pickPack(plan.room.packId ?? owner.packId)))] as const] : []
   }))
   const adjoiningRoof: NeighbourRoofHeight = (id, a, b, normal) => townAdjoiningRoofHeight(townRoofs.get(id), a, b, normal)
   const townPaletteSets = new WeakMap<ThreeThemePack, ReturnType<typeof townPalettes>>()
@@ -2506,7 +2527,7 @@ export function* buildArchitectureSteps(
     return palettes
   }
   const frontageVariant = ({ facadeSeed = 0 }: TownRoomPlan['frontage']) => ((facadeSeed % 4) + 4) % 4
-  const townPalette = ({ room, frontage }: TownRoomPlan) => paletteForTown(pickPack(room.packId))(
+  const townPalette = ({ room, frontage }: TownRoomPlan) => paletteForTown(pickPack(room.packId ?? ownerByRoom.get(room.id)?.packId))(
     frontage.wallStyle, frontage.roofTone, frontage.roof.material, frontageVariant(frontage))
   const detailsMaterials = (room: RoomV2, building: BuildingV2, wallStyle = room.frontage?.wallStyle ?? building.wallStyle): BuildingDetailMaterials => {
     const effectivePack = pickPack(room.packId ?? building.packId)
@@ -2549,14 +2570,17 @@ export function* buildArchitectureSteps(
     const surface = townFinish && finish?.tint ? { ...townFinish,
       wall: { ...townFinish.wall, material: faceTint(townFinish.wall.material, finish.tint) } } : townFinish
     const wallSurface = finish?.tint ? { ...wallPalette, exterior: faceTint(wallPalette.exterior, finish.tint) } : wallPalette
+    const relationStyle = view.relations?.enabled && view.relations.autoArchway !== false ? effectivePack.getRelationStyle?.() : undefined
+    const exteriorOnly = wall.roomIds.some(id => exteriorIds.has(id))
     const built = buildWall(wall, view, cuts, wallSurface, glass, marker, facade, surface,
       frontageStyleFor(effectivePack), plan?.frontage.facadeSeed, weatheringStrength(weatheringLevel),
-      { packId: effectivePack.id, tracker }, surfaceTextureMode, customFacade, customIvy)
+      { packId: effectivePack.id, tracker }, surfaceTextureMode, customFacade, customIvy,
+      relationStyle, relationStyle ? registerLights(wall.id, exteriorOnly, effectivePack) : undefined)
     if (!built) continue
     if (finish) built.group.traverse(node => {
       if (node.userData.wallPart && node.userData.pickTarget?.kind === 'wall') node.userData.pickTarget = finish.pickTarget
     })
-    built.group.userData.exteriorOnly = wall.roomIds.some(id => exteriorIds.has(id))
+    built.group.userData.exteriorOnly = exteriorOnly
     group.add(built.group)
     if (terrainProvider && built.normal) {
       const foundation = foundationFor(effectivePack)
@@ -2642,7 +2666,7 @@ export function* buildArchitectureSteps(
     const rooms = roomsByBuilding.get(building.id) ?? []
     const frontages = rooms.flatMap(room => { const plan = town.get(room.id); return plan ? [plan] : [] })
     for (const plan of frontages) {
-      const roomPack = pickPack(plan.room.packId)
+      const roomPack = pickPack(plan.room.packId ?? building.packId)
       const shape = townRoofs.get(plan.room.id)!
       const neighbours = neighboursFor(shape.profile.envelope)
       const resolved = resolveBuildingProfile(building, plan.room)
@@ -2654,9 +2678,11 @@ export function* buildArchitectureSteps(
         const surface = palette.upperWall ?? palette.wall
         return { ...surface, material: faceTint(surface.material, override.tint) }
       }
-      const registerLight = registerLightsFor(plan.room, pickPack(plan.room.packId ?? building.packId))
+      const registerLight = registerLightsFor(plan.room, roomPack)
+      const relationStyle = roomPack.getRelationStyle?.()
+      const themedRoofChimney = shape.roof.hasChimney === true && Boolean(relationBuildingStyle(relationStyle))
       const roof = buildTownRoof(building, shape, townPalette(plan), roofPaletteFor(roomPack), decks, neighbours, adjoiningRoof,
-        frontageStyleFor(roomPack), { packId: roomPack.id, tracker }, view, surfaceTextureMode, finish, registerLight)
+        frontageStyleFor(roomPack), { packId: roomPack.id, tracker }, view, surfaceTextureMode, finish, registerLight, themedRoofChimney)
       const recipe = roomPack.renderRecipe?.roof
       const deck = roof.getObjectByName('pitched-roof-deck')
       if (recipe && deck instanceof THREE.Mesh && deck.material instanceof THREE.MeshStandardMaterial) {
@@ -2666,7 +2692,7 @@ export function* buildArchitectureSteps(
       const style = frontageStyleFor(roomPack)
       addBuildingDetails({ group: roof, facadeGroup: exteriorDetails, view, room: plan.room, building,
         baseY: plan.room.elevationMm / 1000, groundTopY: plan.base, eaveY: plan.top, sampleRoof: roofSampler([shape], neighbours), tracker,
-        registerDetail: roomPack.renderRecipe ? visualDetail.add : undefined, registerLight,
+        registerDetail: roomPack.renderRecipe ? visualDetail.add : undefined, registerLight, relationStyle, themedRoofChimney,
         facadeDepth: (face, _alongMm, y) => {
           const edge = plan.edges[face.edgeIndex]
           if (!edge || y <= plan.base) return
@@ -2704,16 +2730,18 @@ export function* buildArchitectureSteps(
       }
       addBuildingDetails({ group: roof, facadeGroup: exteriorDetails, view, room, building, baseY: tower.baseY,
         groundTopY: tower.wallTopY, eaveY: envelope.baseY, sampleRoof: (x, z) => sampleRoofSurface(envelope, neighbours, x, z),
-        registerDetail: roomPack.renderRecipe ? visualDetail.add : undefined, registerLight,
+        registerDetail: roomPack.renderRecipe ? visualDetail.add : undefined, registerLight, relationStyle: roomPack.getRelationStyle?.(),
         materials: face => detailsMaterials(room, building, face?.override?.wallStyle), tracker })
       roofs.push(tracker.trackObject(roof))
       yield
     }
     for (const shape of detached.get(building.id) ?? []) {
-      const effectivePack = pickPack(building.packId)
+      const firstRoom = shape.rooms[0]
+      const effectivePack = pickPack(firstRoom.packId ?? building.packId)
       const neighbours = neighboursFor(...shape.patches.map(patch => patch.profile.envelope))
+      const themedRoofChimney = shape.roof.hasChimney === true && Boolean(relationBuildingStyle(effectivePack.getRelationStyle?.()))
       const roof = buildRoof(shape, view, roofPaletteFor(effectivePack), paletteFor(effectivePack, building.wallStyle),
-        decks, neighbours, tracker, surfaceTextureMode)
+        decks, neighbours, tracker, surfaceTextureMode, themedRoofChimney)
       const recipe = effectivePack.renderRecipe?.roof
       const deck = roof.getObjectByName('pitched-roof-deck')
       if (recipe && deck instanceof THREE.Mesh && deck.material instanceof THREE.MeshStandardMaterial) {
@@ -2721,11 +2749,14 @@ export function* buildArchitectureSteps(
           neighbours, recipe: roofTileRecipe(recipe, shape.roof.material), packId: effectivePack.id,
           preserveMaps: Boolean(shape.roof.surfaceAssetRef), material: deck.material, trim: paletteFor(effectivePack, building.wallStyle).trim })
       }
-      for (const room of shape.rooms) addBuildingDetails({ group: roof, facadeGroup: exteriorDetails, view, room, building,
-        baseY: room.elevationMm / 1000, groundTopY: shape.base, eaveY: shape.base, sampleRoof: roofSampler(shape.patches, neighbours),
-        registerDetail: pickPack(room.packId ?? building.packId).renderRecipe ? visualDetail.add : undefined,
-        registerLight: registerLightsFor(room, pickPack(room.packId ?? building.packId)),
-        materials: face => detailsMaterials(room, building, face?.override?.wallStyle), tracker })
+      for (const room of shape.rooms) {
+        const roomPack = pickPack(room.packId ?? building.packId)
+        addBuildingDetails({ group: roof, facadeGroup: exteriorDetails, view, room, building,
+          baseY: room.elevationMm / 1000, groundTopY: shape.base, eaveY: shape.base, sampleRoof: roofSampler(shape.patches, neighbours),
+          registerDetail: roomPack.renderRecipe ? visualDetail.add : undefined, registerLight: registerLightsFor(room, roomPack),
+          relationStyle: roomPack.getRelationStyle?.(), themedRoofChimney: room === firstRoom && themedRoofChimney,
+          materials: face => detailsMaterials(room, building, face?.override?.wallStyle), tracker })
+      }
       roofs.push(tracker.trackObject(roof))
     }
   }

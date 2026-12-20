@@ -78,13 +78,14 @@ class PropModel {
     return material
   }
 
-  private mesh(name: string, geometry: THREE.BufferGeometry, at: Vec3, finish: Finish | THREE.MeshStandardMaterial): void {
+  private mesh(name: string, geometry: THREE.BufferGeometry, at: Vec3, finish: Finish | THREE.MeshStandardMaterial): THREE.Mesh {
     const material = typeof finish === 'string' ? this.material(finish) : finish
     const mesh = new this.three.Mesh(geometry, material)
     mesh.name = name
     mesh.position.set(...at)
     mesh.castShadow = mesh.receiveShadow = !material.transparent
     this.group.add(mesh)
+    return mesh
   }
 
   box(name: string, size: Vec3, at: Vec3, finish: Finish, rotation?: Vec3): void {
@@ -148,15 +149,15 @@ class PropModel {
     this.mesh(name, geometry, at, finish)
   }
 
-  patch(name: string, points: readonly Vec3[], indices: number[], finish: Finish): void {
+  patch(name: string, points: readonly Vec3[], indices: number[], finish: Finish): THREE.Mesh {
     const geometry = new this.three.BufferGeometry()
     geometry.setAttribute('position', new this.three.Float32BufferAttribute(points.flat(), 3))
     geometry.setIndex(indices)
     geometry.computeVertexNormals()
-    this.mesh(name, geometry, [0, 0, 0], finish)
+    return this.mesh(name, geometry, [0, 0, 0], finish)
   }
 
-  leaves(name: string, blades: readonly Blade[], finish: Finish): void {
+  leaves(name: string, blades: readonly Blade[], finish: Finish, windCrown = false): void {
     const points: Vec3[] = []
     const indices: number[] = []
     for (const { base, tip, width } of blades) {
@@ -170,7 +171,8 @@ class PropModel {
       indices.push(index, index + 1, index + 4, index + 1, index + 2, index + 4,
         index + 2, index + 3, index + 4, index + 3, index, index + 4)
     }
-    this.patch(name, points, indices, finish)
+    const mesh = this.patch(name, points, indices, finish)
+    if (windCrown) mesh.userData.windCrown = true
   }
 
   chartSurface(width: number, depth: number, at: Vec3): void {
@@ -312,7 +314,7 @@ function palm(model: PropModel, wide: boolean): void {
     const length = (wide ? 1.04 : 0.86) * (outer ? 1 : 0.63) * (0.87 + 0.19 * context.rand())
     const blades = pinnateFrond(crown, angle, length, outer ? 0.16 : 0.35, outer ? 0.34 : 0.03,
       wide ? 0.212 : 0.173, segments === 24 ? 12 : 8)
-    model.leaves('palm-frond', blades, outer ? (i % 3 ? 'palm' : 'leaf') : 'frondTip')
+    model.leaves('palm-frond', blades, outer ? (i % 3 ? 'palm' : 'leaf') : 'frondTip', true)
   }
   for (let i = 0; i < 5; i++) {
     const angle = i * turn / 5
@@ -337,8 +339,8 @@ function pandanus(model: PropModel): void {
       outer.push({ base: [dx * 0.22, 0.98 + tier * 0.1, dz * 0.22], tip: [dx * (0.71 - tier * 0.18), 0.52 + tier * 0.26, dz * (0.71 - tier * 0.18)], width: 0.17 })
     }
   }
-  model.leaves('pandanus-straps', outer, 'palm')
-  model.leaves('pandanus-crown', inner, 'leaf')
+  model.leaves('pandanus-straps', outer, 'palm', true)
+  model.leaves('pandanus-crown', inner, 'leaf', true)
 }
 
 function driftwoodSnag(model: PropModel): void {

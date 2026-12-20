@@ -63,7 +63,7 @@ function fixture(count = 3, resolvePack?: PackResolver, omitModels = false) {
     camera.position.set(root.position.x + 3, root.position.y + 2, root.position.z + distance)
     camera.lookAt(root.position.x + 3, root.position.y + 2, root.position.z)
   }
-  return { scene, root, terrain, definitions, nodes, templates, build, excluded, originalGeometry, tracker, overview, camera, cameraAt }
+  return { scene, root, terrain, definitions, nodes, props, templates, build, excluded, originalGeometry, tracker, overview, camera, cameraAt }
 }
 
 describe('overview prop batches', () => {
@@ -189,6 +189,30 @@ describe('overview prop batches', () => {
       expect(overview.renderIfDistant(camera, 800, draw)).toBe(true)
       expect(overview.group.children).toEqual(batches)
       expect(build).toHaveBeenCalledTimes(2)
+    } finally {
+      overview.dispose()
+      tracker.disposeAll()
+    }
+  })
+
+  it('preserves the distant forest across a manual stamp and undo, retaining the real mesh only while placed', () => {
+    const { root, terrain, definitions, nodes, props, build, overview, camera, cameraAt, tracker } = fixture(30)
+    cameraAt(1600)
+    try {
+      expect(overview.renderIfDistant(camera, 1600, vi.fn())).toBe(true)
+      const table = { ...definitions[0], id: 'table', modelSeed: undefined }
+      const node = nodes[0].clone()
+      props.set(table.id, node)
+      root.add(node)
+      expect(overview.keepAfterStamp([...definitions, { ...table, modelSeed: 1 }])).toBe(false)
+      expect(overview.keepAfterStamp([...definitions, table])).toBe(true)
+      expect(overview.renderIfDistant(camera, 1600, () => expect(root.children).toEqual([terrain, node]))).toBe(true)
+      props.delete(table.id)
+      node.removeFromParent()
+      expect(overview.keepAfterStamp(definitions)).toBe(true)
+      expect(overview.renderIfDistant(camera, 1600, () => expect(root.children).toEqual([terrain]))).toBe(true)
+      expect(build).toHaveBeenCalledTimes(2)
+      expect(overview.keepAfterStamp(definitions.toReversed())).toBe(false)
     } finally {
       overview.dispose()
       tracker.disposeAll()
