@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
-import { chooseMapTool, createBlankMap } from './home-actions'
+import { chooseMapTool, createBlankMap, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 test('keeps the catalog in view while placing, switching stamps, and returning to object editing', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 })

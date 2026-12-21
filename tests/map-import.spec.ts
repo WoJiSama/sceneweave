@@ -2,7 +2,9 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { chooseMapTool, createBlankMap, openBlueprint } from './home-actions'
+import { chooseMapTool, createBlankMap, openBlueprint, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 async function openImportPanel(page: Page) {
   await expect(page.getByLabel('编辑战术地图')).toHaveAttribute('data-tool', 'select')

@@ -1,8 +1,10 @@
 import { expect, test, type Page } from '@playwright/test'
-import { chooseMapTool, openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint, useSidebarLayout } from './home-actions'
 import { createBlankWorld, WorldStore, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { planWoodland } from '../src/v2/generators/woodland-planner.js'
 import { exportProjectArchiveV2 } from '../src/v2/storage/project-archive.js'
+
+useSidebarLayout()
 
 function button(page: Page, name: string) {
   return page.getByRole('button', { name, exact: true })

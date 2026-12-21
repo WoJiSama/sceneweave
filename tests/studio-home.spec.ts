@@ -78,8 +78,12 @@ test('keeps Maps home, Token home and blank maps within their on-demand loading 
     await mapTab(page).click()
     await createBlankMap(page)
     await expect(page.getByLabel('编辑战术地图')).toBeVisible()
+    // Rollup can inline editor2d in the lazy workspace chunk. In development
+    // the source modules are served separately.
+    const editorModules = [workspaceChunk, coreChunk, storageChunk]
+    if (!production) editorModules.push(editor2dChunk)
     expect(requests, 'Blank 2D editor modules').toEqual(expect.arrayContaining(
-      [workspaceChunk, coreChunk, storageChunk, editor2dChunk].map(pattern => expect.stringMatching(pattern)),
+      editorModules.map(pattern => expect.stringMatching(pattern)),
     ))
     expect(requests.filter(path => blank2dDeferred.some(pattern => pattern.test(path))), 'Deferred requests in blank 2D').toEqual([])
   })

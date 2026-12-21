@@ -3,7 +3,9 @@ import { expect, test, type Page } from '@playwright/test'
 import { addRoomWithSharedWalls, createBlankWorld, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { FILL_VARIANT_SEEDS } from '../src/v2/generators/prop-fill.js'
 import { exportProjectArchiveV2 } from '../src/v2/storage/project-archive.js'
-import { openBlueprint } from './home-actions'
+import { openBlueprint, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const fill = (page: Page) => page.getByRole('dialog', { name: '批量填充' })

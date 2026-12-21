@@ -1,5 +1,20 @@
 import { expect, test, type Page } from '@playwright/test'
 
+// Coordinate-based editing and inspector tests opt into the docked workbench.
+// Layout and startup tests can still exercise the default floating workspace.
+export function useSidebarLayout() {
+  test.use({
+    storageState: async ({ baseURL }, use) => {
+      await use({
+        cookies: [],
+        origins: [{ origin: new URL(baseURL!).origin, localStorage: [
+          { name: 'sceneweave.v2.workspace-layout', value: 'professional' },
+        ] }],
+      })
+    },
+  })
+}
+
 // On software WebGL several rendered frames can take 15–20 seconds per click.
 // Budget the whole sequence separately while keeping individual actions bounded.
 export function allowLongThreeSequence(page: Page, softwareMinutes: number) {

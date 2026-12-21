@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 import { createBlankWorld, WorldStore, type WorldDocumentV2 } from '../src/v2/core/index.js'
-import { allowLongThreeSequence, chooseMapTool, createBlankMap, expectThreeReady, openBlueprint } from './home-actions'
+import { allowLongThreeSequence, chooseMapTool, createBlankMap, expectThreeReady, openBlueprint, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
   await openBlueprint(page)

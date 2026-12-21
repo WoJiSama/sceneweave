@@ -1,5 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
-import { expectThreeReady } from './home-actions'
+import { expectThreeReady, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const labels = (page: Page) => page.getByRole('region', { name: '地图标注' })

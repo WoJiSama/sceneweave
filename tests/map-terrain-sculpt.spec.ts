@@ -1,7 +1,9 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
 import { decodeHeightfieldRle, sampleHeightfieldMm } from '../src/v2/terrain/index.js'
-import { chooseMapTool, createBlankMap, openBlueprint } from './home-actions'
+import { chooseMapTool, createBlankMap, openBlueprint, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const readout = (page: Page) => page.getByLabel('地形读数')

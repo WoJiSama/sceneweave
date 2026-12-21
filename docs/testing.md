@@ -21,6 +21,8 @@
 
 CI 先用 `npm run assets:sync -- --ci` 校验并同步素材，再对生产构建自动发现的全部 Chromium 用例做 10 路分片回归。Firefox 和 WebKit 冒烟验证首页、示范工程、目录搜索、2D 绘房与存档。`main` 通过验证后将 `dist/` 发布到 GitHub Pages。 [CI 工作流](../.github/workflows/deploy.yml)
 
+依赖固定侧栏、画布坐标和完整属性面板的浏览器用例通过 `useSidebarLayout()` 选用「侧栏」。默认「悬浮」布局、快捷属性和布局切换由工作区交互用例覆盖。 [浏览器测试辅助函数](../tests/home-actions.ts) · [工作区交互](../tests/map-editor-ux.spec.ts)
+
 Chromium 在 CI 使用软件 WebGL 时，每个分片默认用一个工作进程，避免多个 3D 视口争用 CPU。绘制时使用 0.5 像素比，仍按原 CSS 视口尺寸检查布局和交互。连续调光、预设重载和多次切换水景的测试单独设置总时限，单次操作限时 60 秒，检查画面前需等待 3D 画布显示。 [测试配置](../tests/production-playwright.config.ts) · [画布检查](../tests/home-actions.ts)
 
 **编辑延迟复测**时关闭其他图形负载。脚本覆盖空白室内外、溪岸、旅舍、其他主题、500 和 2,000 件物件、万棵林地、九片相交水域、批量填充、扩图、叠层以及动画和材质扩展。可用 `SCENEWEAVE_SCENES=river,bank` 选场景，`SCENEWEAVE_ROUNDS=1` 选轮数，`SCENEWEAVE_BROWSER_CHANNEL=chrome` 选本机 Chrome。Windows 默认用 Playwright Chromium 的 Vulkan 后端。

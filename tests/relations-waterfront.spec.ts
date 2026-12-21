@@ -1,7 +1,9 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { createBlankWorld, filterWorldForAudience, type PointMm, type RoomV2, type TerrainAreaV2, type WallV2, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { exportProjectArchiveV2 } from '../src/v2/storage/project-archive.js'
-import { chooseMapTool, openBlueprint, openStudioPanel } from './home-actions'
+import { chooseMapTool, openBlueprint, openStudioPanel, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 const mapSize = { widthMm: 20_000, heightMm: 16_000 }
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })

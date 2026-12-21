@@ -1,9 +1,11 @@
-import { chooseMapTool, expectThreeReady, openStudioPanel } from './home-actions'
+import { chooseMapTool, expectThreeReady, openStudioPanel, useSidebarLayout } from './home-actions'
 import { expect, test, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
+
+useSidebarLayout()
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const slider = (page: Page, name: string) => page.getByRole('slider', { name, exact: true })

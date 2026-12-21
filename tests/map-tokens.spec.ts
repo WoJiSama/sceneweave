@@ -3,7 +3,9 @@ import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, unzipSync } from 'fflate'
 import type { TokenDesign } from '../src/v2/core/miniature.js'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { chooseMapTool, createBlankMap, openBlueprint, openCrawler } from './home-actions'
+import { chooseMapTool, createBlankMap, openBlueprint, openCrawler, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
   await openBlueprint(page)

@@ -1,7 +1,9 @@
 import { expect, test, type Page } from '@playwright/test'
 import { addRoomWithSharedWalls, createBlankWorld, type WorldDocumentV2 } from '../src/v2/core/index.js'
 import { sampleHeightfieldMm } from '../src/v2/terrain/index.js'
-import { chooseMapTool, openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const lakes = (doc: WorldDocumentV2) => doc.terrainAreas.filter(a => a.kind === 'water')

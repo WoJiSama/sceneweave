@@ -2,7 +2,9 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { allowLongThreeSequence, createBlankMap, expectThreeReady, openStudioPanel } from './home-actions'
+import { allowLongThreeSequence, createBlankMap, expectThreeReady, openStudioPanel, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const camera = (page: Page) => page.getByRole('combobox', { name: '取景', exact: true })

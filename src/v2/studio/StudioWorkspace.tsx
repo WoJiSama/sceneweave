@@ -918,7 +918,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const moodMenuRef = useRef<HTMLDivElement>(null)
   const snapMenuRef = useRef<HTMLDivElement>(null)
   const [practiceFloor, setPracticeFloor] = useState(innPractice ? floorId : null)
-  const [drawerOpen, setDrawerOpen] = useState(() => layout === 'professional' && window.innerWidth > 960)
+  const [drawerOpen, setDrawerOpen] = useState(() => layout === 'professional' && !startIn3D && window.innerWidth > 960)
   const [leftOpen, setLeftOpen] = useState(() => !!innPractice || !!atlas?.returnToken || (layout === 'professional' && window.innerWidth > 960))
   const [tokenLibraryId, setTokenLibraryId] = useState(atlas?.returnToken?.id)
   const [continuous, setContinuous] = useState(false)

@@ -235,6 +235,7 @@
 @media (max-width: 345px) {
   .sw-toolbar-history .sw-icon-button { width: 26px; }
   .sw-toolbar-actions .sw-hide-hud { width: 26px; }
+  .sw-workspace-toolbar .sw-toolbar-actions .sw-button { padding-inline: 3px; }
   .sw-workspace-toolbar .sw-project-title { grid-template-columns: minmax(0, 1fr) 24px; gap: 0 2px; }
 }
 

@@ -2,7 +2,9 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { strFromU8, unzipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { chooseMapTool, createBlankMap } from './home-actions'
+import { chooseMapTool, createBlankMap, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 async function backup(page: Page) {
   const [download] = await Promise.all([

@@ -1,8 +1,10 @@
 import { expect, test, type Page } from '@playwright/test'
-import { chooseMapTool, openBlueprint, openStudioPanel } from './home-actions'
+import { chooseMapTool, openBlueprint, openStudioPanel, useSidebarLayout } from './home-actions'
 import { readFile } from 'node:fs/promises'
 import { strFromU8, unzipSync } from 'fflate'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
+
+useSidebarLayout()
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 

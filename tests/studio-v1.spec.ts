@@ -1,7 +1,9 @@
 import { expect, test } from '@playwright/test'
 import type { Page, Request } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { chooseMapTool, createBlankMap, openBlueprint } from './home-actions'
+import { chooseMapTool, createBlankMap, openBlueprint, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 const threeScript = /\/(?:three[./_-]|render-three-|v2\/render\/three\/)/
 const themePackScript = /\/(?:assets\/pack-[^/]+-[\w-]{8}\.js$|v2\/packs\/)/

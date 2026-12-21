@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 import { createBlankWorld, WorldStore } from '../src/v2/core/index.js'
-import { allowLongThreeSequence, expectThreeReady, openStudioPanel } from './home-actions'
+import { allowLongThreeSequence, expectThreeReady, openStudioPanel, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 const metrics = (page: Page) => page.evaluate(() => window.__sceneweave3dMetrics?.())
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })

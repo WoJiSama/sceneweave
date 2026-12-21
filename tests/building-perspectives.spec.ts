@@ -1,6 +1,8 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { isSimplePolygonMm, type PointMm, type WorldDocumentV2 } from '../src/v2/core/index.js'
-import { allowLongThreeSequence, chooseMapTool, createBlankMap, expectThreeReady, openBlueprint, openStudioPanel } from './home-actions'
+import { allowLongThreeSequence, chooseMapTool, createBlankMap, expectThreeReady, openBlueprint, openStudioPanel, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const handle = (page: Page, id: string, perspective = '2d') =>

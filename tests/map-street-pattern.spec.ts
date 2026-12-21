@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { WorldDocumentV2 } from '../src/v2/core/world.js'
-import { chooseMapTool, openBlueprint } from './home-actions'
+import { chooseMapTool, openBlueprint, useSidebarLayout } from './home-actions'
+
+useSidebarLayout()
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
   await openBlueprint(page)
