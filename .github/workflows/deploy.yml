@@ -36,13 +36,14 @@ jobs:
         run: npm run check:architecture
       - name: Lint source and E2E tests
         run: npm run lint
+      # 素材目录不进 Git，单测需要读取同步后的清单。
+      - name: Sync locked external CC0 asset packs
+        run: npm run assets:sync -- --ci
       - name: Run unit tests
         run: npm test -- --maxWorkers=2
       - name: Run local MCP server stdio tests
         run: npm run test:mcp
       # base 前缀（/sceneweave/）由 vite.config.ts 统一提供
-      - name: Sync locked external CC0 asset packs
-        run: npm run assets:sync -- --ci
       - name: Build production bundle
         run: npm run build
       - name: Upload built dist for E2E shards
