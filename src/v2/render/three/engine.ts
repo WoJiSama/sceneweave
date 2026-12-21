@@ -3198,7 +3198,10 @@ export class SceneweaveThreeEngine {
       ...camera.matrixWorld.elements, ...camera.projectionMatrix.elements,
       sun.intensity, sun.color.getHex(), hemisphere.color.getHex(), this.windowIntensity, this.pointMultiplier,
       ...this.sunDirection.toArray(), fog.near, fog.far, fog.color.getHex(), this.sky.uniformColors.skyTop.value.getHex()]
-      .map(value => typeof value === 'number' ? Math.round(value * 1e5) : value).join('/')
+      // OrbitControls damping can continue to move by sub-millimetre amounts
+      // after input ends. Those changes are below a visible pixel at viewport
+      // scale and should not keep invalidating the stationary-frame cache.
+      .map(value => typeof value === 'number' ? Math.round(value * 1e3) : value).join('/')
     return {
       key, scene, fixed: [this.sky.dome, m.group, m.batches.group, m.overview?.group, m.surfaces.wallBatches.group],
       moving: [...terrain.fluidSurfaces, ...(terrain.fluidEffects ?? [])],

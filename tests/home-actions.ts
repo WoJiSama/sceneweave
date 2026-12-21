@@ -16,7 +16,7 @@ export async function expectThreeReady(page: Page) {
 
 export async function openBlueprint(page: Page) {
   await page.getByRole('button', { name: '更多工具', exact: true }).click()
-  await page.getByRole('menuitem', { name: '蓝图 JSON' }).click()
+  await page.getByRole('menu', { name: '更多工具' }).getByRole('menuitem', { name: '蓝图 JSON' }).click()
 }
 
 export async function openStudioPanel(page: Page, name: '场景' | '扩展') {

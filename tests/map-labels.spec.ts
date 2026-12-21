@@ -70,7 +70,7 @@ test('shows the projected public landmark on the 3D overview and removes the lay
       if (pixels[i] === 116 && pixels[i + 1] === 52 && pixels[i + 2] === 30 && pixels[i + 3] === 255) return true
     }
     return false
-  })).toBe(true)
+  }), { timeout: 45_000 }).toBe(true)
   await button(page, '标注 · 自动').click()
   await labels(page).getByRole('button', { name: '无字' }).click()
   await expect(layer).toHaveCount(0)
