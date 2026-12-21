@@ -94,7 +94,10 @@ function circleRing(cx: number, cz: number, radius: number, segments: number, ph
   return ring
 }
 
-function planarTowerRoof(spec: RoundTowerSpec, footprint: PlanRing, top: number) {
+type TowerShape = Pick<RoundTowerSpec, 'roomId' | 'centerM' | 'radiusM' | 'segments' | 'phase' | 'wallTopY' | 'baseY'
+  | 'storeys' | 'storeyHeightM' | 'roofStyle' | 'pitchDeg' | 'ridgeAxis' | 'saltboxSide' | 'overhangM'>
+
+function planarTowerRoof(spec: TowerShape, footprint: PlanRing, top: number) {
   const [cx, cz] = spec.centerM
   const cos = Math.cos(spec.phase ?? 0), sin = Math.sin(spec.phase ?? 0)
   return buildExtendedRoofProfile([footprint], {
@@ -107,7 +110,7 @@ function planarTowerRoof(spec: RoundTowerSpec, footprint: PlanRing, top: number)
   })
 }
 
-export function prepareRoundTowerEnvelope(spec: RoundTowerSpec): RoofEnvelope3D {
+export function prepareRoundTowerEnvelope(spec: TowerShape): RoofEnvelope3D {
   const { roomId, centerM: [cx, cz], wallTopY, storeys, storeyHeightM, roofStyle, pitchDeg, overhangM, baseY, phase = 0 } = spec
   const segments = Math.max(12, Math.min(36, Math.round(spec.segments)))
   const radius = Math.max(0.6, spec.radiusM)

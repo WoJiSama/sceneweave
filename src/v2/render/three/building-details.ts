@@ -12,6 +12,7 @@ import {
 import type { ResourceTracker } from './resource-tracker.js'
 import type { RegisterBuildingDetail } from './building-lod.js'
 import type { RegisterExteriorLight } from './architecture.js'
+import { upperWindowRow } from './storey-windows.js'
 import {
   addRelationAwning, addRelationBalcony, addRelationChimney, addRelationDormer, addRelationLantern, relationBuildingStyle,
 } from './relation-building-details.js'
@@ -189,7 +190,7 @@ function windowClearance(face: BuildingFaceLayout, along: number, max: number, o
 
 function addFaceWindows(context: BuildingDetailContext, layout: BuildingDetailLayout, face: BuildingFaceLayout, group: Group) {
   if (!usesBuildingFacadeStyle(context.building, context.room, face.edgeIndex)) return
-  const { style, baysMm } = face
+  const { style } = face
   const handedness = faceXAxisSign(face)
   const finishes = buildDetailFinishes(context.tracker, sourceMaterials(context, face), face.override?.tint)
   const pieces = new BuildingPieces(context.tracker, context.registerDetail)
@@ -214,6 +215,10 @@ function addFaceWindows(context: BuildingDetailContext, layout: BuildingDetailLa
   const upperStart = context.groundTopY ?? (context.eaveY - (count - 1) * layout.profile.storeyHeightMm / 1000)
   const upperHeight = (context.eaveY - upperStart) / Math.max(1, count - 1)
   for (let level = 0; level < count; level++) {
+    const baysMm = level ? face.upperBaysMm : face.baysMm
+    // A chosen facade keeps its authored bay centres and window spacing.
+    const row = upperWindowRow(context.room.frontage?.facadeSeed ?? context.building.facade?.seed ?? 0,
+      face.edgeIndex, level ? (context.room.storeySection?.storeyNumber ?? 1) + level : 1)
     for (const [index, along] of baysMm.entries()) {
       if (!pointVisible(context.view, buildingFacePoint(face, along / face.lengthMm, -200))) continue
       const support = wallSupport(context, face, along)
@@ -224,13 +229,14 @@ function addFaceWindows(context: BuildingDetailContext, layout: BuildingDetailLa
       const right = (baysMm[index + 1] ?? Infinity) - along
       const spacing = Math.min(left / 1000, right / 1000, 1.8)
       const space = level ? availableWidth(face, along, spacing) : windowClearance(face, along, spacing)
-      const width = Math.min(style === 'shopfront' ? 1.25 : .93, space * (style === 'shuttered' ? .62 : .77))
-      if (width < .38) continue
+      const fit = Math.min(style === 'shopfront' ? 1.25 : .93, space * (style === 'shuttered' ? .62 : .77))
+      if (fit < .38) continue
+      const width = Math.max(.38, fit * Math.min(1, row.width))
       const x = along / 1000
       const bottom = low + storeyHeight * (style === 'shopfront' && !level ? .22 : .32)
       const y = bottom - context.baseY
       const z = faceDepth(context, face, along, bottom, level ? 0 : support.depth)
-      const height = Math.min(1.28, storeyHeight * .44)
+      const height = Math.min(1.28, storeyHeight * .44) * row.height
       let emitter: readonly [number, number, number]
       if (style === 'arched-stone') emitter = addArchedWindow(pieces, finishes, x, y, z, width, height)
       else if (style === 'bay-balcony') emitter = addBayWindow(pieces, finishes, x, y, z, width, height)

@@ -5,7 +5,7 @@ import { collectViewPackIds, effectiveFluidBridgeProfile, fluidBridgeProfilesCha
 import type { ArtStyle2D, AtmosphereLightingPreset, BoundsMm, BuildingStamp, BuiltPropLight, EnvironmentV2, MaterialTriple, PointMm, RoofMode, WeatheringLevel, WeatherPreset, WorldViewV2 } from '@sceneweave/core'
 import { createTerrainProvider, getFluidSurfaceElevationMm, groundRain, groundWind, hasNonZeroHeightfield, isWindTree, mapLight, daylightTime,
   rainFieldSteps, reliefChanges, reliefTouchesWater, sameRainField, windowLights, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
-import { buildArchitectureSteps } from './architecture.js'
+import { buildArchitectureSteps, buildingGuides } from './architecture.js'
 import { visibleBuildingAnchors } from './building-anchors.js'
 import { MapLabelLayer3D } from './map-labels.js'
 import type { MapLabelMode } from '@sceneweave/core'
@@ -260,6 +260,7 @@ interface EngineOptions {
 
 type Atmosphere = ReturnType<typeof atmosphereState>
 const largeViewPropCount = 128
+const largeWallCount = 128
 const propChunkSize = 128
 const largeShadowMapSpanMm = 128_000
 const qualityBudgets = {
@@ -335,6 +336,22 @@ function visibleEntityPacksChanged(previous: WorldViewV2, next: WorldViewV2): bo
     if (next[kind].some(entity => packs.has(entity.id) && packs.get(entity.id) !== entity.packId)) return true
   }
   return false
+}
+
+/** Only shape changes have a useful outline while the street is rebuilt.
+ * Keep placement, attachments and material previews immediately visible. */
+function editedHouseShape(before: WorldViewV2, after: WorldViewV2): boolean {
+  if (before.rooms.length !== after.rooms.length || after.rooms.some((room, i) => room.id !== before.rooms[i].id)) return false
+  return after.rooms.some((room, i) => {
+    const old = before.rooms[i]
+    return room !== old && (room.elevationMm !== old.elevationMm || room.frontage?.storeys !== old.frontage?.storeys ||
+      room.frontage?.roof.pitchDeg !== old.frontage?.roof.pitchDeg || !sameJsonValue(room.polygonMm, old.polygonMm) ||
+      !sameJsonValue(room.storeySection, old.storeySection))
+  }) || after.buildings.some((building, i) => {
+    const old = before.buildings[i]
+    return old?.id === building.id && (building.profile?.storeys !== old.profile?.storeys ||
+      building.profile?.storeyHeightMm !== old.profile?.storeyHeightMm || building.roof.pitchDeg !== old.roof.pitchDeg)
+  })
 }
 
 /** A foundation samples the outside face, a 500 mm blend band and the
@@ -1068,6 +1085,7 @@ export class SceneweaveThreeEngine {
     propsOnly?: boolean
     keepFlat?: boolean
     updateFoundations: boolean
+    pendingArchitecture?: { revision: number; camera: THREE.Matrix4 }
     presentFirst: boolean
     source: WorldViewV2
     preview?: ReturnType<typeof previewFootprints>
@@ -1117,6 +1135,8 @@ export class SceneweaveThreeEngine {
   private frameId = 0
   private viewportWidth = 0
   private viewportHeight = 0
+  private bufferWidth = 0
+  private bufferHeight = 0
   private readonly presetTarget = new THREE.Vector3()
   private readonly presetPosition = new THREE.Vector3()
   private presetDistance = 0
@@ -1140,6 +1160,10 @@ export class SceneweaveThreeEngine {
     const canvas = this.renderer.domElement
     canvas.style.display = 'block'
     canvas.style.touchAction = 'none'
+    if (this.interactive) {
+      canvas.style.width = canvas.style.height = '100%'
+      canvas.style.objectFit = 'cover'
+    }
     container.appendChild(canvas)
 
     this.controls = new OrbitControls(this.camera, canvas)
@@ -1433,8 +1457,15 @@ export class SceneweaveThreeEngine {
       const changes = relief && !buildingChanged && !areasChanged ? reliefChanges(old, view) : undefined
       const raised = hasNonZeroHeightfield(heightfield)
       const needsTerrain = !!m.surfaces.terrainProvider || raised
-      const updateFoundations = !buildingChanged && walls.length > 0 &&
-        (!!this.refinement?.updateFoundations || needsTerrain && relief && foundationsChanged(old, view, changes))
+      // A street-wide wall/roof rebuild can take several frames. For edits to
+      // existing houses keep the last presented street behind the edit guide
+      // until the replacement (including the new roof shelter) is ready.
+      const deferArchitecture = buildingChanged ? walls.length >= largeWallCount && !m.buildingPreview &&
+        !this.siblingViews.length && this.layersPreserveSurfaces() && !privacyMasks.length && !old.privacyMasks.length &&
+        editedHouseShape(old, view)
+        : !!this.refinement?.pendingArchitecture
+      const updateFoundations = deferArchitecture || (!buildingChanged && walls.length > 0 &&
+        (!!this.refinement?.updateFoundations || needsTerrain && relief && foundationsChanged(old, view, changes)))
       // Only the first stroke leaves the outgoing flat mesh intact. Later
       // strokes refit the live mesh, so it cannot represent their undo state.
       const firstStroke = !m.surfaces.terrain.sampled && !m.surfaces.terrainProvider && raised
@@ -1471,7 +1502,7 @@ export class SceneweaveThreeEngine {
         }
         this.terrainPreview?.rebind(view, m.surfaces.terrain.group)
       }
-      if (buildingChanged) {
+      if (buildingChanged && !deferArchitecture) {
         const prepared = m.buildingPreview
         m.buildingPreview = undefined
         const next = finishBuild(mountArchitecture(view, m.pack, this.surfaceTextureMode, m.surfaces.terrainProvider,
@@ -1486,6 +1517,7 @@ export class SceneweaveThreeEngine {
         !m.surfaces.terrain.sampled && !sameJsonValue(source.floor.heightfield, heightfield))
       if (preview) this.scene.add(preview.root)
       this.refinement = { source, preview, propsOnly, keepFlat, updateFoundations, presentFirst: true,
+        pendingArchitecture: deferArchitecture ? { revision: this.viewportRevision, camera: this.camera.matrixWorld.clone() } : undefined,
         steps: this.prepareSurfaces(m, view, updateFoundations, propsOnly ? source : undefined) }
     } else if (groundChanged || contact) {
       this.replaceSurfaces(m, view, this.surfaceTextureMode, () => finish(true))
@@ -2074,6 +2106,25 @@ export class SceneweaveThreeEngine {
       previous.terrain.naturalPixels, updateFoundations ? undefined : previous, m.packs)
     let complete = false
     try {
+      // Picking or exporting must finish synchronously and can skip the warm-up.
+      const pendingStreet = this.refinement?.pendingArchitecture
+      if (pendingStreet && !(yield)) {
+        // Pre-upload the actual draw list, including shared wall batches.
+        // The old scene stays mounted and remains the owner of the shadow map.
+        const { architecture, wallBatches } = next
+        architecture.applyRoofMode(this.roofMode, this.camera.position)
+        m.lampShadows?.attach(architecture.group)
+        const pending = new THREE.Group()
+        pending.children = [architecture.group, wallBatches.group]
+        pending.updateMatrixWorld()
+        yield
+        let warm: BuildSteps<void> | undefined
+        wallBatches.render(() => {
+          warm = warmViewport(this.renderer, this.scene, this.camera, !!this.visualPass, { pending, upload: true })
+        }, true, true, { camera: this.camera, viewportHeight: this.renderer.domElement.height })
+        yield
+        if (warm) yield* warm
+      }
       const firstWater = next.terrain.fluidSurfaces.length && !previous.terrain.fluidSurfaces.length
       if (firstWater || (next.terrain.sampled && !previous.terrain.sampled) || next.stageMode !== previous.stageMode) {
         // First water adds a second, linear render of the scene for refraction.
@@ -2118,8 +2169,9 @@ export class SceneweaveThreeEngine {
     const m = this.mounted, steps = this.refinement?.steps
     if (!m || !steps) return
     const start = performance.now()
+    const budget = this.refinement?.pendingArchitecture ? 12 : 9
     let result = steps.next(flush)
-    while (!result.done && (flush || (result.value !== 'frame' && performance.now() - start < 9))) result = steps.next(flush)
+    while (!result.done && (flush || (result.value !== 'frame' && performance.now() - start < budget))) result = steps.next(flush)
     if (!result.done) return
     const flat = this.refinement?.keepFlat ? this.refinement.source : undefined
     this.refinement?.preview?.dispose()
@@ -2170,10 +2222,14 @@ export class SceneweaveThreeEngine {
     mounted.lampShadows?.attach(next.architecture.group)
     this.watchArchitecture(mounted, next)
     replaceGroup(mounted.group, previous.architecture.group, next.architecture.group)
-    previous.wallBatches.dispose()
+    const largeStreet = this.interactive && mounted.view.walls.length >= largeWallCount
+    previous.wallBatches.dispose(largeStreet ? previous.structureTracker : undefined)
     this.scene.add(next.wallBatches.group)
-    this.retiredStructure?.disposeAll()
-    this.retiredStructure = previous.structureTracker
+    if (largeStreet) this.retiredResources.push(previous.structureTracker)
+    else {
+      this.retiredStructure?.disposeAll()
+      this.retiredStructure = previous.structureTracker
+    }
   }
 
   private installSurfaces(mounted: MountedView, view: WorldViewV2, next: MountedSurfaces, finishEdit?: () => void, retain?: WorldViewV2): void {
@@ -2294,7 +2350,7 @@ export class SceneweaveThreeEngine {
         const updateFoundations = this.refinement?.updateFoundations ?? false
         const preview = this.refinement?.preview
         if (this.refinement) cancelBuild(this.refinement.steps)
-        this.refinement = { source, preview, updateFoundations, presentFirst: true,
+        this.refinement = { source, preview, updateFoundations, presentFirst: true, pendingArchitecture: this.refinement?.pendingArchitecture,
           steps: this.prepareSurfaces(mounted, this.layerView, updateFoundations) }
       }
       return
@@ -2795,6 +2851,24 @@ export class SceneweaveThreeEngine {
   getViewportCamera(): THREE.PerspectiveCamera { return this.camera }
   getViewportCanvas(): HTMLCanvasElement { return this.renderer.domElement }
   getViewportRevision(): number { return this.viewportRevision }
+  isBuildingPending(): boolean { return !!this.refinement?.pendingArchitecture }
+  getBuildingGuides(draft: Pick<WorldViewV2, 'rooms' | 'walls' | 'buildings'>, ids: string[]) {
+    const m = this.mounted
+    if (this.disposed || !m || m.view.audience !== 'gm') return
+    const visible = new Set(m.view.rooms.map(room => room.id))
+    const selected = new Set(ids.filter(id => visible.has(id)))
+    const related = new Set(selected)
+    for (const wall of draft.walls) {
+      if (wall.roomIds.some(id => selected.has(id))) for (const id of wall.roomIds) related.add(id)
+    }
+    return buildingGuides({
+      rooms: draft.rooms.filter(room => related.has(room.id)),
+      buildings: draft.buildings.filter(building => building.roomIds.some(id => related.has(id))),
+      walls: draft.walls.filter(wall => wall.roomIds.some(id => related.has(id))),
+      audience: 'gm',
+    }, selected, makePackResolver(m.pack, m.packs))
+  }
+
   getBuildingAnchors(roomId: string) {
     if (this.disposed || !this.mounted || this.mounted.view.audience !== 'gm') return
     return visibleBuildingAnchors(this.mounted.group, this.camera, roomId)
@@ -2815,6 +2889,7 @@ export class SceneweaveThreeEngine {
 
   getExportSceneRoot(): THREE.Object3D | null {
     while (!this.disposed && this.mounted?.pendingProps.size) this.addPendingProps(this.mounted)
+    if (this.refinement?.pendingArchitecture) this.refineTerrain(true)
     if (!this.disposed && this.mounted) {
       this.mounted.surfaces.architecture.updateDetails?.(this.camera, this.effectFrame('export'))
     }
@@ -2876,22 +2951,38 @@ export class SceneweaveThreeEngine {
 
   resize(): void {
     if (this.disposed) return
-    // setSize clears the drawing buffer even if the dimensions are unchanged.
-    // A hidden, paused viewport keeps its last complete frame.
-    if (this.paused && (!this.container.clientWidth || !this.container.clientHeight)) return
-    const width = Math.max(1, this.container.clientWidth)
-    const height = Math.max(1, this.container.clientHeight)
+    const { clientWidth, clientHeight } = this.container
+    if (this.paused && (!clientWidth || !clientHeight)) return
+    const width = Math.max(1, clientWidth), height = Math.max(1, clientHeight)
+    if (width !== this.viewportWidth || height !== this.viewportHeight) {
+      this.viewportWidth = width
+      this.viewportHeight = height
+      this.clearPlacementPreview()
+      this.camera.aspect = clientWidth && clientHeight ? width / height : 1
+      this.camera.updateProjectionMatrix()
+    }
+    // ResizeObserver runs after animation callbacks. Resizing the WebGL
+    // buffer there would present a cleared canvas for a whole frame.
+    if (!this.interactive || !this.viewportFrame) this.sizeDrawingBuffer(false)
+  }
+
+  private sizeDrawingBuffer(allowCrop: boolean) {
+    const { viewportWidth: width, viewportHeight: height, renderer } = this
     const ratio = this.interaction.ratio(this.quality, this.browser.devicePixelRatio, this.fast)
-    if (width === this.viewportWidth && height === this.viewportHeight && ratio === this.renderer.getPixelRatio()) return
-    const resized = width !== this.viewportWidth || height !== this.viewportHeight
-    this.viewportWidth = width
-    this.viewportHeight = height
+    if (height === this.bufferHeight && ratio === renderer.getPixelRatio()) {
+      if (width === this.bufferWidth) return
+      // Docking a panel removes the sides of a perspective view. Retain
+      // a ready backdrop at the same pixel density, bounded to one pane
+      // and never across a split, a quality change or an explicit capture.
+      if (allowCrop && !this.preparingViewport && !this.detailsPending && !this.siblingViews.length &&
+        width < this.bufferWidth && this.bufferWidth <= width * 1.6 &&
+        this.visualPass?.cache.ready && this.controls.enabled && this.mounted?.view.audience === 'gm') return
+    }
+    this.bufferWidth = width
+    this.bufferHeight = height
     this.viewportRevision++
-    if (resized) this.clearPlacementPreview()
-    if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio)
-    this.renderer.setSize(width, height)
-    this.camera.aspect = this.container.clientWidth && this.container.clientHeight ? width / height : 1
-    this.camera.updateProjectionMatrix()
+    if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio)
+    renderer.setSize(width, height, !this.interactive)
   }
 
   dispose(): void {
@@ -3057,7 +3148,7 @@ export class SceneweaveThreeEngine {
 
   private readonly resolvedLights: LocalLightSource[] = []
 
-  private updateLocalLights(mounted: MountedView, local: LocalLights) {
+  private updateLocalLights(mounted: MountedView, local: LocalLights, viewport: boolean) {
     const sources = this.resolvedLights
     const time = this.elapsed * (this.visuals.motion.props / 100)
     let count = 0
@@ -3077,8 +3168,16 @@ export class SceneweaveThreeEngine {
       source.color.copy(lamp.window ? this.windowColor : lamp.settings.color)
       source.distance = lamp.settings.distance
       source.decay = lamp.settings.decay
+      // At street scale small flames still cast their full mean light.
+      // Fade just the oscillation with distance, keeping close-ups and
+      // explicit captures at the authored strength.
       const phase = lamp.phase
-      const flicker = Math.min(1, lamp.flicker) * (.65 * Math.sin(time * 7.4 + phase) + .35 * Math.sin(time * 13.1 + phase * 2.1))
+      let amplitude = Math.min(1, lamp.flicker)
+      if (amplitude && viewport && source.distance > 0) {
+        const range = this.camera.position.distanceTo(source.position) / source.distance
+        amplitude *= 1 - THREE.MathUtils.smoothstep(range, 12, 24)
+      }
+      const flicker = amplitude * (.65 * Math.sin(time * 7.4 + phase) + .35 * Math.sin(time * 13.1 + phase * 2.1))
       source.intensity = lamp.settings.intensity * (lamp.window ? this.windowIntensity : this.pointMultiplier) * (1 + flicker)
     }
     const architecture = mounted.surfaces.architecture
@@ -3098,11 +3197,11 @@ export class SceneweaveThreeEngine {
     this.activeLights = local.count
   }
 
-  private updateLights(): void {
+  private updateLights(viewport = this.interactive): void {
     const mounted = this.mounted
     this.activeLights = 0
     if (!mounted) return
-    if (mounted.localLights) return this.updateLocalLights(mounted, mounted.localLights)
+    if (mounted.localLights) return this.updateLocalLights(mounted, mounted.localLights, viewport)
     if (this.camera.position.distanceToSquared(this.rankedCameraPosition) > 0.01) this.rankLights(mounted)
     for (const [index, light] of this.pointPool.entries()) {
       const source = mounted.lights[index]
@@ -3190,10 +3289,10 @@ export class SceneweaveThreeEngine {
       m.pendingProps.size || m.unbatchedProps?.size || this.terrainPreview?.root.visible || this.placementPreview?.root.visible ||
       this.roofMode === 'cutaway' || this.canopy.obscuring || m.trees.active || !this.layersPreserveStaticMeshes() ||
       m.surfaces.terrain.grass?.refining || this.fluidPreview.channel !== 'surface' || !this.controls.enabled) return
-    if (this.visuals.motion.props && this.activeLights && m.lights.some(light => light.flicker > 0)) return
+    if (!m.localLights && this.visuals.motion.props && this.activeLights && m.lights.some(light => light.flicker > 0)) return
     const { scene, camera, renderer, sun, hemisphere, fog } = this
     const { terrain } = m.surfaces
-    const key = [this.viewportRevision, this.viewGeneration, revision, this.quality, this.roofMode,
+    const key = [this.viewportRevision, this.viewGeneration, revision, m.localLights?.version, this.quality, this.roofMode,
       this.fluidPreview.hideDecorations, m.overview?.group.visible, this.canopy.count,
       ...camera.matrixWorld.elements, ...camera.projectionMatrix.elements,
       sun.intensity, sun.color.getHex(), hemisphere.color.getHex(), this.windowIntensity, this.pointMultiplier,
@@ -3203,7 +3302,8 @@ export class SceneweaveThreeEngine {
       // scale and should not keep invalidating the stationary-frame cache.
       .map(value => typeof value === 'number' ? Math.round(value * 1e3) : value).join('/')
     return {
-      key, scene, fixed: [this.sky.dome, m.group, m.batches.group, m.overview?.group, m.surfaces.wallBatches.group],
+      key, scene, rebakeOnWidthChange: m.view.audience === 'gm',
+      fixed: [this.sky.dome, m.group, m.batches.group, m.overview?.group, m.surfaces.wallBatches.group],
       moving: [...terrain.fluidSurfaces, ...(terrain.fluidEffects ?? [])],
       drawMoving: background => {
         if (terrain.hasFluidRefraction && !m.view.privacyMasks.length) terrain.setFluidRefraction(background)
@@ -3216,7 +3316,33 @@ export class SceneweaveThreeEngine {
 
   private renderFrame(batch = true, weatherBlend = 0, prepare?: () => void): void {
     if (this.disposed) return
-    this.updateLights()
+    this.fast = batch && this.interactive && this.interaction.fast(this.elapsed)
+    this.sizeDrawingBuffer(batch && !prepare && !this.fast && !this.refinement)
+    const cropped = this.bufferWidth !== this.viewportWidth
+    // Only the GPU uses the wider projection. All picking, editor handles
+    // and labels use the visible pane, including between animation frames.
+    if (cropped) {
+      this.camera.aspect = this.bufferWidth / this.bufferHeight
+      this.camera.updateProjectionMatrix()
+    }
+    try {
+      this.drawFrame(batch, weatherBlend, prepare)
+    } finally {
+      if (cropped) {
+        this.camera.aspect = this.viewportWidth / this.viewportHeight
+        this.camera.updateProjectionMatrix()
+      }
+    }
+    if (this.mapLabels && this.mounted && !prepare) {
+      const { view, surfaces } = this.mounted
+      if (this.multiFloorGroup || !this.controls.enabled) this.mapLabels.clear()
+      else this.mapLabels.draw(view, this.camera, this.viewportWidth, this.viewportHeight, this.roofMode,
+        surfaces.architecture.roofShelter, surfaces.terrainProvider)
+    }
+  }
+
+  private drawFrame(batch: boolean, weatherBlend: number, prepare?: () => void) {
+    this.updateLights(batch && this.interactive)
     this.sky.dome.position.copy(this.camera.position)
     const { scene, camera, renderer } = this
     // A distant orbit camera can otherwise put the entire map beyond the theme's
@@ -3234,10 +3360,6 @@ export class SceneweaveThreeEngine {
     camera.updateMatrixWorld()
     // Natural floors share a breeze by default. Keep legacy animation on floors without grass.
     const effect = this.effectFrame(!batch ? 'capture' : 'viewport')
-    if (this.fast !== effect.fast) {
-      this.fast = effect.fast
-      this.resize()
-    }
     const details = surfaces.architecture.updateDetails?.(camera, effect)
     if (this.mounted.replacedProps.length) this.viewportRevision++
     setSurfaceDetailFrame(this.mounted.tracker, effect, this.visuals.surface)
@@ -3331,11 +3453,6 @@ export class SceneweaveThreeEngine {
     else paint()
     if (batch && !prepare && !frame) this.placementMotion = undefined
     if (!prepare) {
-      if (this.mapLabels) {
-        if (this.multiFloorGroup || !this.controls.enabled) this.mapLabels.clear()
-        else this.mapLabels.draw(view, camera, this.viewportWidth, this.viewportHeight, this.roofMode,
-          surfaces.architecture.roofShelter, surfaces.terrainProvider)
-      }
       this.effectMetrics.aoSamples = pass?.aoSamples ?? 0
       this.effectMetrics.staticCaptureCount = pass?.cache.captures ?? 0
       this.effectMetrics.staticReuseCount = pass?.cache.reuses ?? 0
@@ -3505,6 +3622,12 @@ export class SceneweaveThreeEngine {
         return
       }
     }
+    const pending = this.refinement?.pendingArchitecture
+    if (pending && this.controls.enabled) {
+      if (pending.revision === this.viewportRevision && pending.camera.equals(this.camera.matrixWorld)) return
+      pending.revision = this.viewportRevision
+      pending.camera.copy(this.camera.matrixWorld)
+    }
     if (!refining || this.refinement) this.renderFrame(true, 1 - Math.exp(-dt * 5))
   }
 
@@ -3513,6 +3636,7 @@ export class SceneweaveThreeEngine {
     if (this.disposed || !mounted || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return
     const rect = this.renderer.domElement.getBoundingClientRect()
     if (!rect.width || !rect.height) return
+    if (this.refinement?.pendingArchitecture) this.refineTerrain(true)
     this.pointer.set((clientX - rect.left) / rect.width * 2 - 1, 1 - (clientY - rect.top) / rect.height * 2)
     this.camera.updateMatrixWorld()
     mounted.group.updateWorldMatrix(true, !surfacesOnly)

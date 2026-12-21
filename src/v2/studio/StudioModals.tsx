@@ -117,7 +117,7 @@ export function ExportExtensionStatus({ readiness, retry }: ReturnType<typeof us
 }
 
 function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capture3DReady, initialBounds, viewportBounds,
-  onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
+  initialCutaway, onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
   const [audience, setAudience] = useState<Audience>('player')
   const [playerName] = useState(newPlayerExportName)
   const [tab, setTab] = useState<'image' | 'other'>('image')
@@ -288,7 +288,7 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
       <ModalNotice notice={notice} />
 
       <PlayerImagePanel active={tab === 'image'} audience={audience} view={view} initialBounds={initialBounds} viewportBounds={viewportBounds}
-        regions={regions} filename={name} options={imageOptions} onOptionsChange={setImageOptions} />
+        initialCutaway={initialCutaway} regions={regions} filename={name} options={imageOptions} onOptionsChange={setImageOptions} />
 
       {tab === 'other' && <section className="sw-export-other" aria-label="其他导出格式">
         <label className="sw-field"><span>格式</span>

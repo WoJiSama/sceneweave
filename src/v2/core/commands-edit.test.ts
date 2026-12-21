@@ -561,6 +561,23 @@ describe('opening placement and player privacy', () => {
     expect(filterWorldForAudience(store.getSnapshot(), 'player')).toMatchObject({ props: [], lights: [], assets: {} })
   })
 
+  it('checks the door height against signs, floor paint and scaled objects on raised ground', () => {
+    const store = new WorldStore(createBlankWorld())
+    const wall = required(store.addWall({ floorId: ground, startMm: { x: 0, y: 0 }, endMm: { x: 6000, y: 0 } }))
+    const door = required(store.addOpening(wall, { kind: 'door', centerOffsetMm: 2000, widthMm: 1000, heightMm: 2100 }))
+    const near = { x: 2000, y: 400 }
+    required(store.addProp(prop(ground, near, { elevationMm: 2100 })))
+    required(store.addProp(prop(ground, near, { volumeKind: 'flat' })))
+    const low = required(store.addProp(prop(ground, near, { elevationMm: 2099 })))
+    const tall = required(store.addProp(prop(ground, near, { scale: 2 })))
+    const view = filterWorldForAudience(store.getSnapshot(), 'player')
+    expect(computeClearanceWarnings(view).map(w => w.id)).toEqual([`${door}:${low}:swing`, `${door}:${tall}:swing`])
+    const raised = { ...view, terrainAreas: [{ id: 'landing', kind: 'ground' as const, floorId: ground, polygonMm: rect(500, 0, 3500, 1000),
+      priority: 10, elevationMm: 500, material: 'stone-floor' as const, visibility: 'public' as const }],
+      walls: view.walls.map(w => ({ ...w, elevationMm: 1400 })) }
+    expect(computeClearanceWarnings(raised).map(w => w.id)).toEqual(raised.props.filter(p => p.volumeKind !== 'flat').map(p => `${door}:${p.id}:swing`))
+  })
+
   it('reports narrow doors and encroaching scaled and rotated footprints without affecting history', () => {
     const store = new WorldStore(createBlankWorld())
     const wall = required(store.addWall({ floorId: ground, startMm: { x: 0, y: 0 }, endMm: { x: 6000, y: 0 } }))

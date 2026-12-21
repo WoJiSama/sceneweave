@@ -33,6 +33,50 @@ function setup() {
 }
 
 describe('shared plan and sandbox controls', () => {
+  it('previews just the moved room in the sandbox and commits a single undoable move', () => {
+    const { store, handles, right } = setup()
+    const before = store.getSnapshot()
+    const move = handles([right]).find(handle => handle.key === 'room-move')!
+    expect(move.change!({ ...initial, to: initial.from }).action).toBeUndefined()
+    const { action } = move.change!(initial)
+    const preview = store.previewCommand(action!)
+    if (!('doc' in preview)) throw new Error(preview.error)
+    expect(preview.doc.rooms[1].polygonMm[0].x).toBe(6000)
+    expect(preview.doc.rooms[0].polygonMm).toEqual(before.rooms[0].polygonMm)
+    expect(store.getSnapshot()).toBe(before)
+    expect(action!(store)).toBe(true)
+    expect(store.getSnapshot().rooms[1].polygonMm).toEqual(preview.doc.rooms[1].polygonMm)
+    expect(store.undo() && store.getSnapshot()).toBe(before)
+  })
+
+  it('ignores movement within a snap step and distinguishes wall height from storey count', () => {
+    const { handles } = setup()
+    const height = handles().find(handle => handle.key === 'height')!
+    const start = height.change!(initial)
+    expect(start.action).toBeUndefined()
+    expect(height.change!({ ...initial, dyMm: 100 }).previewKey).toBe(start.previewKey)
+    expect(height.change!({ ...initial, dyMm: 100, shiftKey: true }).previewKey).not.toBe(start.previewKey)
+    expect(height.change!({ ...initial, dyMm: 3000 }).action).toBeDefined()
+  })
+
+  it('keeps the height grip reachable when a low camera projects a flip button onto it', () => {
+    const { store, getView, left } = setup()
+    const camera: HandleProjection = {
+      ...projection, project: p => ({ x: 300 + (p.x - 3000) * .0055, y: 200 + (p.y - 3000) * .004 }),
+    }
+    const handles = buildDirectHandles({ doc: store.getSnapshot(), view: getView(), selection: [left], buildingLocked: false }, camera, true)
+    const position = (key: string) => {
+      const handle = handles.find(item => item.key === key)!
+      const p = camera.project(handle.point, handle.elevation)!
+      return { x: p.x + (handle.offset?.x ?? 0), y: p.y + (handle.offset?.y ?? 0) }
+    }
+    const height = position('height')
+    for (const handle of handles.filter(h => h.key !== 'height')) {
+      const p = position(handle.key)
+      expect(Math.hypot(height.x - p.x, height.y - p.y)).toBeGreaterThanOrEqual(28)
+    }
+  })
+
   it('includes only enclosed rooms in a host marquee and edits the group as a unit', () => {
     const { store, left, right, getView, handles, layerId } = setup()
     const enclosed = { x: 1000, y: 1000, width: 8000, height: 4000 }

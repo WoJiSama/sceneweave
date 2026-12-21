@@ -16,6 +16,19 @@ interface OcclusionRows {
   updatePosition(slot: number, position: THREE.Vector3, distance: number): void
 }
 
+function writeRow(buffer: Float32Array, offset: number, x: number, y: number, z: number, w: number) {
+  // Compare at shader precision so rounding a JS double cannot dirty every frame.
+  const changed = buffer[offset] !== Math.fround(x) || buffer[offset + 1] !== Math.fround(y) ||
+    buffer[offset + 2] !== Math.fround(z) || buffer[offset + 3] !== Math.fround(w)
+  if (changed) {
+    buffer[offset] = x
+    buffer[offset + 1] = y
+    buffer[offset + 2] = z
+    buffer[offset + 3] = w
+  }
+  return changed
+}
+
 export class LocalLights {
   readonly uniforms = {
     swLocalLightCount: { value: 0 },
@@ -33,12 +46,17 @@ export class LocalLights {
   private readonly sphere = new THREE.Sphere()
   private readonly inView = new THREE.Vector3()
   private readonly ndc = new THREE.Vector3()
+  private revision = 0
 
   constructor(private readonly cap: 16 | 32) {}
 
   get count() { return this.uniforms.swLocalLightCount.value }
+  /** Only changes to the light buffer actually consumed by the shaders
+   * invalidate a stationary frame. Most candidates never occupy a slot. */
+  get version() { return this.revision }
 
   reset() {
+    if (this.count) this.revision++
     this.uniforms.swLocalLightCount.value = 0
     this.uniforms.swLocalPositionRange.value.fill(0)
     this.uniforms.swLocalColorDecay.value.fill(0)
@@ -111,19 +129,14 @@ export class LocalLights {
 
     const { swLocalPositionRange, swLocalColorDecay, swLocalLightCount } = this.uniforms
     const positions = swLocalPositionRange.value, colors = swLocalColorDecay.value
+    let changed = this.count !== count
     this.previous.clear()
     for (let i = 0; i < count; i++) {
       const source = this.slots[i]!
       const { id, position, color, distance, decay, intensity } = source
       const offset = i * 4
-      positions[offset] = position.x
-      positions[offset + 1] = position.y
-      positions[offset + 2] = position.z
-      positions[offset + 3] = distance
-      colors[offset] = color.r * intensity
-      colors[offset + 1] = color.g * intensity
-      colors[offset + 2] = color.b * intensity
-      colors[offset + 3] = decay
+      if (writeRow(positions, offset, position.x, position.y, position.z, distance)) changed = true
+      if (writeRow(colors, offset, color.r * intensity, color.g * intensity, color.b * intensity, decay)) changed = true
       if (!this.previous.has(id)) this.previous.set(id, i)
       shadows?.updatePosition(i, position, distance)
     }
@@ -132,5 +145,6 @@ export class LocalLights {
       colors.fill(0, count * 4)
     }
     swLocalLightCount.value = count
+    if (changed) this.revision++
   }
 }

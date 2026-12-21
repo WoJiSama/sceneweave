@@ -12,7 +12,7 @@ import { ExtensionSlotRender, ExtensionsTabPanel, StudioExtensionHost, type Stud
   type StudioExtensionPlugin, type StudioExtensionSlotContext } from './extension-host.js'
 import { preparePlayerPack } from './map-player-pack.js'
 import { applyAiPlanToStore } from '../ai/index.js'
-import { generateProceduralWorld } from '../generators/index.js'
+import { buildCatalogHouse, generateProceduralWorld } from '../generators/index.js'
 import { filterWorldForAudience } from '../core/audience.js'
 import { WorldStore } from '../core/commands.js'
 import { PackRegistry } from '../core/registry.js'
@@ -147,6 +147,13 @@ describe('Studio theme packs and prop catalog', () => {
       )
     }
     expect(filterPropCatalog(lamp, 'ruins', packId)).toEqual([])
+  })
+
+  it('finds the modern car among outdoor street props without relabelling other themes', () => {
+    expect(filterPropCatalog('汽车', 'camp', 'modern-urban')).toMatchObject([{ category: 'fallen-log', label: '微型轿车',
+      defaultSizeMm: { width: 3700, depth: 1600, height: 1360 } }])
+    expect(filterPropCatalog('汽车', 'nature', 'modern-urban')).toEqual([])
+    expect(getPropCatalogItem('fallen-log', 'fairytale-riverside')?.label).toBe('林间倒木')
   })
 
   it('preserves optional arguments, original references and fantasy labels for unknown packs', () => {
@@ -551,6 +558,25 @@ describe('Studio native projects and reusable assets', () => {
         expect(effects.hasCrossing || effects.hasGrass).toBe(false)
       }
     } finally { fetchArchive.mockRestore() }
+  })
+
+  it('keeps unnumbered houses and towers roofed without exposing hidden ones or covering an indoor plan', () => {
+    const blank = createBlankWorld({ widthMm: 30000, heightMm: 20000 })
+    const store = new WorldStore(blank)
+    const floorId = blank.floors[0].id
+    const effects = () => sceneEffects(filterWorldForAudience(store.getSnapshot(), 'player'))
+    const house = buildCatalogHouse(0, { floorId, originMm: { x: 9000, y: 10000 } })
+    const [id] = store.addBuildingsBatch([house])
+    expect(effects()).toMatchObject({ planRoofs: true, exterior: true })
+    expect(store.updateBuildingRoof(id, { style: 'none' })).toBe(true)
+    expect(effects().planRoofs).toBe(false)
+    expect(store.undo()).toBe(true)
+    expect(store.updateRoom(store.getSnapshot().rooms[0].id, { visibility: 'gm' })).toBe(true)
+    expect(effects().planRoofs).toBe(false)
+    expect(store.addRoundTower({ floorId, centerMm: { x: 23000, y: 10000 }, radiusMm: 2400 })).toBeTruthy()
+    expect(effects()).toMatchObject({ planRoofs: true, exterior: true })
+    const indoor = generateProceduralWorld({ archetype: 'interior', seed: 852 })
+    expect(sceneEffects(filterWorldForAudience(indoor, 'player')).planRoofs).toBe(false)
   })
 
   it('uses only visible water and bridge data to choose the initial camera and label the coolant', () => {

@@ -104,6 +104,7 @@
 }
 .sw-workspace[data-view="split"] .sw-viewport-3d { border-left: 1px solid rgb(228 184 121 / 41%); }
 .sw-canvas2d, .sw-three-host { position: absolute; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; }
+.sw-canvas2d { object-fit: cover; }
 .sw-canvas2d:focus-visible { outline-offset: -2px; }
 .sw-canvas2d:not([data-tool="select"]) { cursor: crosshair; }
 .sw-pane-label {

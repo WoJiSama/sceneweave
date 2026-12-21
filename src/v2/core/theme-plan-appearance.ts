@@ -2,6 +2,7 @@ import type { MaterialCategory, PropCategory, TownRoofTone } from './world.js'
 
 interface ThemePlanAppearance {
   roof: Record<TownRoofTone, string>
+  terraceGarden?: string
   wood: string
   lightWood: string
   stone: string
@@ -15,12 +16,23 @@ interface ThemePlanAppearance {
   neon: boolean
   surfaces?: Partial<Record<MaterialCategory, SurfaceTones>>
   foliage?: Partial<Record<PropCategory, readonly [string, string, string]>>
+  propShapes?: Partial<Record<PropCategory, PropPlanShape>>
   bridgeRails?: string
+}
+
+type PropPlanShape = {
+  kind: 'compact-car'
+  body: string
+  glass: string
+  tire: string
+  headlight: string
+  tailLight: string
 }
 
 export type SurfaceTones = readonly [base: string, shadow: string, highlight: string]
 const themePlanAppearances: Record<string, ThemePlanAppearance> = {
   'fantasy-medieval': {
+    terraceGarden: '#778357',
     roof: { clay: '#9d533c', ochre: '#a87444', slate: '#596471', sage: '#6d7550', teal: '#516863', plum: '#74504c' },
     wood: '#9b7049', lightWood: '#c49a65', stone: '#8d8a7b', metal: '#535550', water: '#203e56',
     cargo: '#bd914b', rope: '#6b5032', lamp: '#ffd079', industrial: false, canopy: true, neon: false,
@@ -49,10 +61,15 @@ const themePlanAppearances: Record<string, ThemePlanAppearance> = {
     bridgeRails: '#996147',
   },
   'modern-urban': {
+    terraceGarden: '#5f783e',
     roof: { clay: '#7b7775', ochre: '#8c8980', slate: '#626e7a', sage: '#73807b', teal: '#607b80', plum: '#756f7c' },
     wood: '#7c8790', lightWood: '#b7c1c9', stone: '#a3abb0', metal: '#8998a5', water: '#24546c',
     cargo: '#b69b70', rope: '#596574', lamp: '#e3edf5', industrial: true, canopy: false, neon: false,
     bridgeRails: '#a94f44',
+    propShapes: {
+      'fallen-log': { kind: 'compact-car', body: '#bd5140', glass: '#344c59', tire: '#282e32',
+        headlight: '#f0eee4', tailLight: '#9b3037' },
+    },
     surfaces: {
       'stone-floor': ['#dad9d4', '#969a97', '#fbfaf1'],
       'path-gravel': ['#666d75', '#454d57', '#838891'],

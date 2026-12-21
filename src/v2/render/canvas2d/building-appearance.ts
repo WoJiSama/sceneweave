@@ -1,4 +1,4 @@
-import { buildingRoofPieceFootprint, isRoofAttachment, layoutBuildingDetails, pointInResolvedMask } from '@sceneweave/core'
+import { buildingRoofPieceFootprint, isRoofAttachment, layoutBuildingDetails, pointInResolvedMask, TERRACE_GARDEN_MM, themePlanAppearance } from '@sceneweave/core'
 import type { BuildingDetailLayout, BuildingDetailPlacement, BuildingFaceLayout, BuildingV2, PointMm, RoomV2, WorldViewV2 } from '@sceneweave/core'
 
 type Context = CanvasRenderingContext2D
@@ -241,7 +241,27 @@ export function drawBuildingAttachments2D(ctx: Context, layout: BuildingDetailLa
   ctx.restore()
 }
 
-export function drawBuildingRoofPattern2D(ctx: Context, room: RoomV2, layout: BuildingDetailLayout, palette: BuildingPalette2D, pixel: number) {
+function drawTerraceGarden(ctx: Context, layout: BuildingDetailLayout, palette: BuildingPalette2D, monochrome: boolean) {
+  const { faces, packId } = layout
+  const lawn = themePlanAppearance(packId).terraceGarden
+  if (!lawn || faces.length !== 4) return
+  const entrance = faces.find(face => face.openings.some(({ opening }) => opening.kind === 'door')) ?? faces[0]
+  const { edgeIndex: i, lengthMm: width } = entrance
+  const depth = faces[(i + 3) % 4].lengthMm
+  // The plan is clipped to the wall centreline. Keep the paving inside this outline.
+  const back = faces[(i + 2) % 4]
+  const cornerError = (along: number, p: PointMm) => {
+    const corner = facePoint(entrance, along, -depth)
+    return Math.hypot(corner.x - p.x, corner.y - p.y)
+  }
+  if (width < 2700 || depth < 2700 || cornerError(0, back.endMm) > 40 || cornerError(width, back.startMm) > 50) return
+  const { side, front, rear } = TERRACE_GARDEN_MM
+  path(ctx, [facePoint(entrance, side, -front), facePoint(entrance, width - side, -front),
+    facePoint(entrance, width - side, rear - depth), facePoint(entrance, side, rear - depth)], monochrome ? palette.paper : lawn)
+}
+
+export function drawBuildingRoofPattern2D(ctx: Context, room: RoomV2, layout: BuildingDetailLayout,
+  palette: BuildingPalette2D, pixel: number, monochrome: boolean) {
   const { roof, profile } = layout
   const ring = room.polygonMm
   const tower = room.footprintKind === 'circle' ? room.tower : undefined
@@ -269,6 +289,7 @@ export function drawBuildingRoofPattern2D(ctx: Context, room: RoomV2, layout: Bu
     ctx.globalAlpha = 1
     fillDot(ctx, center.x, center.y, Math.max(75, 2 * pixel), palette.softInk)
   } else if (roof.style === 'battlement' || roof.style === 'terrace' || roof.style === 'flat') {
+    if (roof.style !== 'battlement' && room.frontage?.terrace === 'garden') drawTerraceGarden(ctx, layout, palette, monochrome)
     ctx.globalAlpha = .65
     if (roof.style !== 'flat') for (const face of layout.faces) {
       const outline = [facePoint(face, 0, -155), facePoint(face, face.lengthMm, -155)]

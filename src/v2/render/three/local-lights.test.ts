@@ -26,6 +26,25 @@ function compile(material: THREE.Material) {
 }
 
 describe('local direct lights', () => {
+  it('invalidates stationary lighting only when an active shader row changes', () => {
+    const camera = cameraAt(15), lights = new LocalLights(32)
+    const lamps = Array.from({ length: 32 }, (_, i) => source(String(i), .03 * i, 1, 2.1))
+    const dim = source('dim', 0, 1, .01)
+    lights.update(camera, [...lamps, dim])
+    const first = lights.version
+    lights.update(camera, [...lamps.toReversed(), { ...dim, intensity: .02 }])
+    expect(lights.version).toBe(first)
+    lamps[0].intensity += .1
+    lights.update(camera, lamps)
+    expect(lights.version).toBe(first + 1)
+    lamps[0].position.x += .1
+    lights.update(camera, lamps)
+    expect(lights.version).toBe(first + 2)
+    lights.update(camera, [])
+    lights.update(camera, [])
+    expect(lights.version).toBe(first + 3)
+  })
+
   it('distinguishes two crossing windows at one position and fills all rows even with repeated source labels', () => {
     const map = createBlankWorld({ theme: 'outdoor' })
     const floorId = map.floors[0].id

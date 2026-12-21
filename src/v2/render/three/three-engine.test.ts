@@ -1064,7 +1064,7 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
     dispose: vi.fn(), forceContextLoss: vi.fn(),
   }
   vi.mocked(THREE.WebGLRenderer).mockImplementation(function () { return renderer as unknown as THREE.WebGLRenderer })
-  return { engine: new SceneweaveThreeEngine(container, options), renderer, canvas, frame: (time: number) => frame(time) }
+  return { engine: new SceneweaveThreeEngine(container, options), renderer, container, canvas, frame: (time: number) => frame(time) }
 }
 
 describe('SceneweaveThreeEngine theme packs and weathering', () => {
@@ -1351,6 +1351,69 @@ describe('SceneweaveThreeEngine theme packs and weathering', () => {
 })
 
 describe('interactive viewport edits', () => {
+  it('keeps the stationary street behind a docked inspector and uses visible dimensions for picking and PNGs', () => {
+    const { engine, renderer, frame, container } = createTestEngine({ interactive: true, quality: 'high' })
+    renderer.extensions.has.mockImplementation(name => name === 'EXT_color_buffer_float')
+    const pack = mockPack({ renderRecipe: { light: { warmTint: '#ffe0ab', halo: .6 } } })
+    let now = 0
+    const resize = (clientWidth: number) => {
+      Object.assign(container, { clientWidth })
+      engine.resize()
+      expect(engine.getViewportCamera().aspect).toBe(clientWidth / 600)
+    }
+    try {
+      engine.loadView(fixtureView(), pack)
+      engine.setRoofMode('exterior')
+      for (let i = 0; i < 20; i++) frame(now += 16)
+      const first = engine.getRenderMetrics().effects!
+      expect(first.staticReuseCount).toBeGreaterThan(0)
+      renderer.setSize.mockClear()
+      for (const width of [600, 800, 600]) {
+        resize(width)
+        frame(now += 16)
+        expect(engine.getViewportCamera().aspect).toBe(width / 600)
+      }
+      expect(renderer.setSize).not.toHaveBeenCalled()
+      expect(engine.getRenderMetrics().effects).toMatchObject({ staticCaptureCount: first.staticCaptureCount,
+        staticReuseCount: first.staticReuseCount + 3 })
+      engine.capturePng()
+      expect(renderer.setSize).toHaveBeenCalledWith(600, 600, false)
+      renderer.setSize.mockClear()
+      resize(360)
+      expect(renderer.setSize).not.toHaveBeenCalled()
+      frame(now += 16)
+      expect(renderer.setSize).toHaveBeenCalledWith(360, 600, false)
+    } finally { engine.dispose() }
+  })
+
+  it('retains distant lamp illumination while live close-ups and captures still flicker', () => {
+    const { engine, renderer, frame } = createTestEngine({ interactive: true, quality: 'high' })
+    renderer.extensions.has.mockImplementation(name => name === 'EXT_color_buffer_float')
+    const pack = mockPack({ renderRecipe: { light: { warmTint: '#ffe0ab', halo: .6 } } })
+    const lamp = { ...testProp, positionMm: { x: 6000, y: 6000 }, glow: { ...testProp.glow!, radiusMm: 500 } }
+    try {
+      engine.loadView(fixtureView({ props: [lamp] }), pack)
+      engine.setRoofMode('exterior')
+      const camera = engine.getViewportCamera()
+      camera.position.set(6, 12, 20)
+      const lights = engine['mounted']!.localLights!
+      let now = 0
+      for (let i = 0; i < 24; i++) frame(now += 16)
+      expect(lights.count).toBe(1)
+      expect(engine.getRenderMetrics().effects!.staticReuseCount).toBeGreaterThan(0)
+      const far = lights.version
+      frame(now += 16)
+      expect(lights.version).toBe(far)
+      engine.capturePng()
+      expect(lights.version).toBeGreaterThan(far)
+      camera.position.set(6, 3, 9)
+      frame(now += 16)
+      const near = lights.version
+      frame(now += 16)
+      expect(lights.version).toBeGreaterThan(near)
+    } finally { engine.dispose() }
+  })
+
   it('drops cached lighting between audiences and disallows screen sampling through a masked upper floor', () => {
     const { engine, renderer, frame } = createTestEngine({ interactive: true, quality: 'high' })
     renderer.extensions.has.mockImplementation(name => name === 'EXT_color_buffer_float')
@@ -1509,6 +1572,47 @@ describe('interactive viewport edits', () => {
     }
     return { engine, renderer, settle, tick: () => frame(time += 16) }
   }
+
+  it('keeps the last street visible during edits, cancels stale roofs and exports the latest house', () => {
+    const { engine, tick, settle } = interactiveEngine()
+    const pack = mockPack()
+    const walls = Array.from({ length: 128 }, (_, i) => ({
+      ...frontWall, id: 'extra-' + i, roomIds: [], openings: [],
+      startMm: { x: 8000, y: i * 90 }, endMm: { x: 8500, y: i * 90 },
+    }))
+    const view = fixtureView({ rooms: [room], buildings: [building], walls: [frontWall, ...walls] })
+    const tall = { ...view, buildings: [{ ...building, profile: { storeys: 3 as const } }] }
+    try {
+      engine.loadView(view, pack)
+      const root = engine.getViewportRoot()!
+      const guide = engine.getBuildingGuides(tall, [room.id])!
+      expect(guide.levels).toHaveLength(4)
+      expect(guide.roofs.length).toBeGreaterThan(0)
+      expect(engine.getBuildingGuides(tall, ['other'])!.levels).toHaveLength(0)
+      engine.loadView(tall, pack)
+      tick()
+      expect(engine.isBuildingPending()).toBe(true)
+      expect(root.getObjectByName('town-upper-wall')).toBeUndefined()
+      engine.loadView(view, pack)
+      settle()
+      expect(root.getObjectByName('town-upper-wall')).toBeUndefined()
+      const facade = { ...building, profile: { facadeStyle: 'shuttered' as const } }
+      engine.loadView({ ...view, buildings: [facade] }, pack)
+      expect(engine.isBuildingPending()).toBe(false)
+      engine.loadView(tall, pack)
+      expect(engine.isBuildingPending()).toBe(true)
+      expect(engine.getExportSceneRoot()!.getObjectByName('town-upper-wall')).toBeDefined()
+      expect(engine.isBuildingPending()).toBe(false)
+      engine.loadView(view, pack)
+      settle()
+      expect(root.getObjectByName('town-upper-wall')).toBeUndefined()
+      engine.loadView(tall, pack)
+      engine.loadView({ ...view, audience: 'player' }, pack)
+      settle()
+      expect(engine.getBuildingGuides(tall, [room.id])).toBeUndefined()
+      expect(engine.getViewportRoot()!.getObjectByName('town-upper-wall')).toBeUndefined()
+    } finally { engine.dispose() }
+  })
 
   it('cancels an unfinished fill on undo, applies newer moves, prioritizes selection and exports every part', () => {
     const { engine, tick, settle } = interactiveEngine()

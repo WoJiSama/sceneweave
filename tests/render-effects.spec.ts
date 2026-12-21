@@ -70,6 +70,38 @@ function renderErrors(page: Page) {
   return errors
 }
 
+test('docking properties keeps the stationary street and its live river', async ({ page }) => {
+  allowLongThreeSequence(page, 4)
+  const errors = renderErrors(page)
+  await page.goto('./')
+  await page.locator('[data-open-3d="terraced"]').click()
+  await expectThreeReady(page)
+  const panel = button(page, '属性')
+  const canvas = page.locator('.sw-three-host canvas')
+  const size = () => canvas.evaluate((el: HTMLCanvasElement) =>
+    ({ visible: el.clientWidth, width: el.width, height: el.height }))
+  const reuse = async () => (await metrics(page))?.effects?.staticReuseCount ?? 0
+  const timeout = test.info().project.metadata.softwareWebGL ? 90_000 : 30_000
+  await expect(panel).toHaveAttribute('aria-expanded', 'false')
+  await expect.poll(reuse, { timeout }).toBeGreaterThan(2)
+  const full = await size()
+  const initial = (await metrics(page))!
+  for (const open of [true, false]) {
+    await panel.click()
+    await expect(panel).toHaveAttribute('aria-expanded', String(open))
+    const previous = await reuse()
+    await expect.poll(reuse, { timeout }).toBeGreaterThan(previous + 1)
+    const current = await size()
+    if (open) expect(current.visible).toBeLessThan(full.visible)
+    else expect(current.visible).toBe(full.visible)
+    expect([current.width, current.height]).toEqual([full.width, full.height])
+    const state = (await metrics(page))!
+    expect(state.effects!.staticCaptureCount).toBe(initial.effects!.staticCaptureCount)
+    expect(state.fluid!.elapsed).toBeGreaterThan(initial.fluid!.elapsed)
+  }
+  expect(errors).toEqual([])
+})
+
 test('a lit waterfront reuses stationary geometry, restores quality after orbit and drops private effects', async ({ page }) => {
   allowLongThreeSequence(page, 6)
   const renderTimeout = test.info().project.metadata.softwareWebGL ? 90_000 : 30_000

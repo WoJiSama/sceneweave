@@ -1,6 +1,7 @@
 /// <reference types="vitest/importMeta" />
 
 import * as THREE from 'three'
+import { themePlanAppearance } from '@sceneweave/core'
 import type { MaterialTriple, PropBuildContext } from '../../core/pack.js'
 import type { EnvironmentV2, MaterialCategory, PropCategory, PropV2, RoofMaterialKind, TimeOfDay, WallStyleKind, WeatherKind } from '../../core/world.js'
 import { getModernUrbanAtmosphere } from './atmosphere.js'
@@ -115,6 +116,16 @@ it('exports the Modern Urban identity and wired factory', () => {
     description: 'Contemporary city blocks with asphalt streets, tiled offices, concrete apartments, streetlights, and urban furnishings.',
     buildProp: buildModernUrbanProp,
   })
+})
+
+it('uses the plan roof tones on flat decks and supplies turf for rooftop gardens', () => {
+  const pack = createModernUrbanPack()
+  const plan = themePlanAppearance(pack.id)
+  for (const tone of ['clay', 'ochre', 'slate', 'sage', 'teal', 'plum'] as const) {
+    const materials = pack.getTownMaterials!(THREE, 'plaster-timber', tone)
+    expect(materials.terrace?.color).toBe(plan.roof[tone])
+  }
+  expect(pack.getTownGroundMaterial!(THREE, 'ground-grass')).toEqual(pack.getSurfaceMaterial(THREE, 'ground-grass'))
 })
 
 it('provides modern town frontage and bridge styles', () => {

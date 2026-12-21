@@ -232,6 +232,39 @@ describe('building attributes through the 3D architecture entry point', () => {
     } finally { batches?.dispose(); dispose() }
   })
 
+  it('places upper windows above an authored storefront and stops the rows at a shared wall', () => {
+    const { store, created, front, door, window, mount, worldWithProfile, dispose } = fixture()
+    try {
+      expect(store.deleteOpening(front.id, door)).toBe(true)
+      expect(store.deleteOpening(front.id, window)).toBe(true)
+      const floorId = store.getSnapshot().floors[0].id
+      expect(store.addRoom({ floorId, polygonMm: [
+        { x: 9000, y: 1000 }, { x: 12_000, y: 1000 }, { x: 12_000, y: 3000 }, { x: 9000, y: 3000 },
+      ] })).toBeTruthy()
+      const exposedFront = store.getSnapshot().walls.find(wall => wall.roomIds.length === 1 && wall.roomIds[0] === created.roomId
+        && wall.startMm.y === 3000 && wall.endMm.y === 3000)!
+      const storefront = store.addOpening(exposedFront.id, { kind: 'window', widthMm: 6600, centerOffsetMm: 3500, sillMm: 450 })!
+      expect(storefront).toBeTruthy()
+
+      const { group, view, exteriorLights } = mount(worldWithProfile({
+        storeys: 3, facadeStyle: 'half-timber', windowSpacingMm: 3200,
+        faceOverrides: { 0: { windowSpacingMm: 2000, flowerboxes: true } },
+      }))
+      const room = view.rooms.find(room => room.id === created.roomId)!
+      const building = view.buildings.find(building => building.id === created.buildingId)!
+      const layout = layoutBuildingDetails(view, room, building)
+      expect(layout.faces[0].spans).toEqual([{ wallId: exposedFront.id, fromMm: 0, toMm: 7000 }])
+      expect(layout.faces[0].baysMm).toEqual([])
+      expect(layout.attachments.filter(piece => piece.kind === 'flowerbox' && piece.edgeIndex === 0).map(piece => piece.id))
+        .toEqual([`auto:flowerbox:0:window-${storefront}`])
+      expect(group.children.find(node => node.userData.wallId === exposedFront.id)?.getObjectByName('window-frame')).toBeDefined()
+
+      const prefix = `${room.id}:facade:0:`
+      expect(exteriorLights!.filter(light => light.id.startsWith(prefix)).map(light => light.id.slice(prefix.length)))
+        .toEqual(['1:1000', '1:3000', '1:5000', '2:1000', '2:3000', '2:5000'])
+    } finally { dispose() }
+  })
+
   it('places authorable attachments on the rendered wall and sampled roof and respects deletion and cutaway', () => {
     const { mount, worldWithProfile, dispose } = fixture()
     try {

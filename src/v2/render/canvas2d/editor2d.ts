@@ -748,6 +748,7 @@ export class SceneweaveCanvas2DEditor {
   private readonly addedTabIndex: boolean
   private managedWidth?: string
   private managedHeight?: string
+  private pendingBitmap?: { width: number; height: number }
   private view?: WorldViewV2
   private movables: ReturnType<typeof movableLookup> = new Map()
   private viewport: Viewport2D = { centerMm: { x: 0, y: 0 }, zoomPxPerM: defaultPanZoom, widthPx: 1, heightPx: 1 }
@@ -1142,29 +1143,32 @@ export class SceneweaveCanvas2DEditor {
     const bitmapWidth = Math.max(1, Math.round(width * ratio))
     const bitmapHeight = Math.max(1, Math.round(height * ratio))
     const resetBitmap = rect.width > 0 && rect.height > 0 && (this.canvas.width !== bitmapWidth || this.canvas.height !== bitmapHeight)
+    this.pendingBitmap = resetBitmap ? { width: bitmapWidth, height: bitmapHeight } : undefined
     // The initial ResizeObserver notification often repeats the synchronous
     // measurement. Avoid fitting and painting a large plan twice in a row.
     if (!resetBitmap && width === this.viewport.widthPx && height === this.viewport.heightPx) return
     this.viewport = { ...this.viewport, widthPx: width, heightPx: height }
-    if (resetBitmap) {
-      this.canvas.width = bitmapWidth
-      this.canvas.height = bitmapHeight
-      // Keep an intrinsically sized canvas from growing with each DPR update.
-      const resized = this.canvas.getBoundingClientRect()
-      if (Math.abs(resized.width - width) > 0.5) this.canvas.style.width = this.managedWidth = `${width}px`
-      if (Math.abs(resized.height - height) > 0.5) this.canvas.style.height = this.managedHeight = `${height}px`
-    }
+    // Hit tests need the new viewport now. Keep the previous pixels until
+    // the scheduled repaint so opening a panel can finish in this frame.
+    if (!this.view) this.resizeBitmap()
     if (this.fitOnResize && rect.width && rect.height) this.fitToView()
     else {
       this.refreshHover()
       this.invalidate()
     }
-    // Resizing the backing store clears it. Repaint before the browser presents
-    // a blank frame, even when the resize observer ran after the animation frame.
-    if (resetBitmap && this.view && this.frame !== undefined) {
-      this.host?.cancelAnimationFrame(this.frame)
-      this.render()
-    }
+  }
+
+  private resizeBitmap() {
+    if (!this.pendingBitmap) return
+    const { widthPx, heightPx } = this.viewport
+    const { width, height } = this.pendingBitmap
+    this.pendingBitmap = undefined
+    if (this.canvas.width !== width) this.canvas.width = width
+    if (this.canvas.height !== height) this.canvas.height = height
+    // Keep an intrinsically sized canvas from growing with each DPR update.
+    const resized = this.canvas.getBoundingClientRect()
+    if (Math.abs(resized.width - widthPx) > 0.5) this.canvas.style.width = this.managedWidth = `${widthPx}px`
+    if (Math.abs(resized.height - heightPx) > 0.5) this.canvas.style.height = this.managedHeight = `${heightPx}px`
   }
 
   private invalidate(): void {
@@ -1182,6 +1186,7 @@ export class SceneweaveCanvas2DEditor {
     this.frame = undefined
     this.motion?.cancel()
     if (!this.view || this.disposed) return
+    this.resizeBitmap()
     for (const listener of this.viewportObservers) listener()
     const gesture = this.gesture
     let view = this.view

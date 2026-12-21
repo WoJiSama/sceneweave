@@ -1971,7 +1971,7 @@ function roofSampler(patches: RoofPatch[], neighbours: readonly RoofEnvelope3D[]
 }
 
 function planDetachedRoofs(
-  building: BuildingV2, view: WorldViewV2, rooms: RoomV2[], excluded?: PlanPolygon[],
+  building: BuildingV2, view: Pick<WorldViewV2, 'walls'>, rooms: RoomV2[], excluded?: PlanPolygon[],
 ) {
   const rings = rooms.map(room => footprintRing(room.polygonMm)).filter(ring => ring.length >= 3)
   const footprint = rings.length ? roofPolygons(clipping.union([rings[0]], ...rings.slice(1).map(ring => [ring]))) : []
@@ -2099,10 +2099,83 @@ function townRoofShape(plan: TownRoomPlan, building: BuildingV2, style?: TownFro
     polygon: [townOutline(plan, jetty)], bottom: plan.room.elevationMm / 1000,
     top: profile.envelope.baseY,
   }
-  return { plan, outline: polygon[0], polygon, frame, profile, roof }
+  // Rails and rooftop fittings use the room's edge indices and outward normals.
+  // Only the deck mesh needs the winding normalized for polygon clipping.
+  return { plan, outline, polygon, frame, profile, roof }
 }
 
 type TownRoofShape = ReturnType<typeof townRoofShape>
+
+function towerShape(view: Pick<WorldViewV2, 'walls'>, room: RoomV2, building: BuildingV2,
+  profile: ReturnType<typeof resolveBuildingProfile>) {
+  const tower = room.tower!
+  const roof = room.storeySection?.hasRoof === false ? { ...building.roof, style: 'none' as const } : room.frontage?.roof ?? building.roof
+  const baseY = room.elevationMm / 1000
+  const wallTopY = Math.max(baseY, ...view.walls.filter(wall => wall.roomIds.includes(room.id))
+    .map(wall => (wall.elevationMm + wall.heightMm) / 1000))
+  return {
+    roof,
+    shape: {
+      roomId: room.id, centerM: planPoint(tower.centerMm), radiusM: tower.radiusMm / 1000,
+      segments: tower.segments ?? planRing(room.polygonMm).length, phase: THREE.MathUtils.degToRad(tower.phaseDeg ?? 0),
+      baseY, wallTopY: wallTopY > baseY ? wallTopY : baseY + profile.storeyHeightMm / 1000,
+      storeys: profile.storeys, storeyHeightM: profile.storeyHeightMm / 1000,
+      roofStyle: roof.style, pitchDeg: roof.pitchDeg, ridgeAxis: roof.ridgeAxis, saltboxSide: profile.saltboxSide,
+      overhangM: roof.overhangMm / 1000,
+    },
+  }
+}
+
+type GuidePoint = [x: number, height: number, z: number]
+
+/** Plan only the selected shells, without meshes, asset requests or a scene swap. */
+export function buildingGuides(view: Pick<WorldViewV2, 'audience' | 'rooms' | 'buildings' | 'walls'>,
+  selected: ReadonlySet<string>, resolvePack: PackResolver) {
+  const levels: GuidePoint[][] = [], posts: GuidePoint[][] = [], roofs: GuidePoint[][] = []
+  const town = planTownRooms(view, selected)
+  for (const room of view.rooms) {
+    if (!selected.has(room.id)) continue
+    const building = view.buildings.find(item => item.roomIds.includes(room.id) || item.id === room.buildingId)
+    if (!building) continue
+    const plan = town.get(room.id)
+    const profile = resolveBuildingProfile(building, room)
+    const ring = planRing(room.polygonMm)
+    const ground = room.elevationMm / 1000
+    const style = resolvePack(room.packId ?? building.packId).getTownFrontageStyle?.()
+    const shape = plan && townRoofShape(plan, building, style)
+    const round = room.tower && towerShape(view, room, building, profile).shape
+    const detached = !shape && !round ? planDetachedRoofs(building, view, [room]) : undefined
+    const base = plan?.base ?? detached?.base ?? round!.wallTopY
+    const step = plan?.storeyHeight ?? profile.storeyHeightMm / 1000
+    const top = base + (profile.storeys - 1) * step
+    const outline = shape?.profile.envelope.body?.polygon[0] ?? ring
+    levels.push(ring.map(([x, z]) => [x, ground, z]))
+    for (let i = 0; i < profile.storeys; i++) levels.push(outline.map(([x, z]) => [x, base + i * step, z]))
+    for (const [i, [x, z]] of outline.entries()) {
+      if (!room.tower || i % Math.ceil(outline.length / 6) === 0) posts.push([[x, ground, z], [x, top, z]])
+    }
+    if (room.storeySection?.hasRoof === false || (round?.roofStyle ?? shape?.roof.style ?? detached?.roof.style) === 'none') continue
+    if (round) {
+      const tower = prepareRoundTowerEnvelope(round)
+      if (tower.cone) {
+        const { cx, cz, peakY } = tower.cone
+        for (const [x, z] of tower.footprint) posts.push([[x, top, z], [cx, peakY, cz]])
+      } else {
+        posts.push(...tower.ridgeSegments)
+        roofs.push(tower.footprint.map(([x, z]) => [x, tower.heightAt(x, z), z]))
+      }
+      continue
+    }
+    for (const patch of shape ? [shape] : detached?.patches ?? []) {
+      const { polygon, profile } = patch
+      const clip = roofFaceClipper(polygon, shape?.frame ?? detached?.frame)
+      for (const face of profile.faces) for (const [outer] of clip(face)) {
+        roofs.push(outer.map(([x, z]) => [x, profile.height(x, z), z]))
+      }
+    }
+  }
+  return { levels, posts, roofs }
+}
 
 /** A narrow raised edge separates tiles on the gable end from roofs visible behind it.
  * Inset the entire trim into its own deck so it never crosses a party wall. */
@@ -2615,24 +2688,14 @@ export function* buildArchitectureSteps(
     }
     const towerRooms = rooms.filter(room => room.footprintKind === 'circle' && room.tower)
     for (const room of towerRooms) {
-      const tower = room.tower!
-      const roof = room.storeySection?.hasRoof === false ? { ...building.roof, style: 'none' as const } : room.frontage?.roof ?? building.roof
+      const profile = resolveBuildingProfile(building, room)
+      const { roof, shape } = towerShape(view, room, building, profile)
       const pack = pickPack(room.packId ?? building.packId)
       const tiles = roofPaletteFor(pack)
       const wall = paletteFor(pack, room.frontage?.wallStyle ?? building.wallStyle)
-      const profile = resolveBuildingProfile(building, room)
-      const baseY = room.elevationMm / 1000
-      const wallTopY = Math.max(baseY, ...view.walls.filter(wall => wall.roomIds.includes(room.id))
-        .map(wall => (wall.elevationMm + wall.heightMm) / 1000))
       const tile = roof.style === 'none' ? undefined : tiles.tile(roof.material)
       const spec: RoundTowerSpec = {
-        roomId: room.id, buildingId: building.id, centerM: planPoint(tower.centerMm),
-        radiusM: tower.radiusMm / 1000, segments: tower.segments ?? openRing(planRing(room.polygonMm)).length,
-        phase: THREE.MathUtils.degToRad(tower.phaseDeg ?? 0),
-        baseY, wallTopY: wallTopY > baseY ? wallTopY : baseY + profile.storeyHeightMm / 1000,
-        storeys: profile.storeys, storeyHeightM: profile.storeyHeightMm / 1000,
-        roofStyle: roof.style, pitchDeg: roof.pitchDeg, ridgeAxis: roof.ridgeAxis, saltboxSide: profile.saltboxSide,
-        overhangM: roof.overhangMm / 1000,
+        ...shape, buildingId: building.id,
         pennants: profile.attachments?.towerPennant || profile.attachmentOverrides?.some(item => item.kind === 'pennant')
           ? layoutBuildingDetails(view, room, building).attachments.filter(item => item.kind === 'pennant')
           : [],

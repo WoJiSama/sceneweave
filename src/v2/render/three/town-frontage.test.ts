@@ -87,6 +87,33 @@ describe('town frontage style', () => {
     terraceRailing: 'timber-post-rail', stairhouseStyle: 'pitched-timber',
   } as TownFrontageStyle3D
 
+  it('varies upper window rows without changing earlier floors when the house grows', () => {
+    const fixture = terraceFixture()
+    try {
+      const plan = planTownRooms(filterWorldForAudience(fixture.world, 'gm')).get(fixture.roomIds[0])!
+      function rows(storeys: 3 | 6) {
+        plan.frontage = { ...plan.frontage, storeys }
+        plan.top = plan.base + (storeys - 1) * plan.storeyHeight
+        const group = new THREE.Group()
+        addTownStoreys(group, plan, frontagePalette(), () => 0, style)
+        const result = Array.from({ length: storeys - 1 }, (): number[][] => [])
+        for (const pane of boundsOfEachBox(mesh(group, 'town-window-glass'))) {
+          const center = pane.getCenter(new THREE.Vector3())
+          if (center.z >= 1) continue
+          const size = pane.getSize(new THREE.Vector3())
+          const index = Math.floor((center.y - plan.base) / plan.storeyHeight)
+          result[index].push([center.x, size.x, size.y].map(v => Math.round(v * 1000)))
+        }
+        return result
+      }
+      const original = rows(3), extended = rows(6)
+      expect(extended.map(row => row.length)).toEqual([2, 1, 2, 1, 2])
+      expect(new Set(extended.map(row => JSON.stringify(row))).size).toBe(5)
+      expect(extended.slice(0, 2)).toEqual(original)
+      expect(rows(3)).toEqual(original)
+    } finally { fixture.dispose() }
+  })
+
   it('keeps the modern default and places medieval posts, diagonal braces and beams away from windows', () => {
     const fixture = terraceFixture()
     try {
@@ -360,6 +387,26 @@ describe('contiguous town frontages', () => {
       expect(mesh(planted, 'town-terrace-garden').material.map).toBeTruthy()
       expect(planters.getObjectByName('town-terrace-planter')).toBeDefined()
       expect(planters.getObjectByName('town-terrace-garden')).toBeUndefined()
+    } finally { dispose() }
+  })
+
+  it('keeps garden and planter on the same side of the roof for either room winding', () => {
+    const { world, roomIds, mount, dispose } = terraceFixture()
+    try {
+      const room = world.rooms[1]
+      const bounds = (reverse: boolean) => {
+        const { group } = mount({ ...world, rooms: world.rooms.with(1, {
+          ...room, polygonMm: reverse ? room.polygonMm.toReversed() : room.polygonMm,
+          frontage: { ...room.frontage!, terrace: 'garden' },
+        }) })
+        const roof = roofFor(group, roomIds[1])
+        return ['town-terrace-garden', 'town-terrace-planter'].flatMap(name => {
+          const box = new THREE.Box3().setFromObject(mesh(roof, name))
+          return [...box.min.toArray(), ...box.max.toArray()]
+        })
+      }
+      const expected = bounds(false)
+      bounds(true).forEach((value, i) => expect(value).toBeCloseTo(expected[i], 4))
     } finally { dispose() }
   })
 

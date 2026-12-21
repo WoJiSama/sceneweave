@@ -1128,11 +1128,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const floorView = useMemo(() => filterGroups(authorizedView, hidden), [authorizedView, hidden])
   const view = useMemo(() => visibleLayerView2D(floorView), [floorView])
   const [gesturePreview, setGesturePreview] = useState<WorldDocumentV2>()
+  const [roomPreview, setRoomPreview] = useState<WorldDocumentV2>()
+  const outlining = !!roomPreview && isGM && tool === 'select' && !modal && show3D && !!activeThreePack
   const previewDocument = isGM && tool === 'select' && !modal && gesturePreview ? gesturePreview : doc
-  const previewFloor = useMemo(() => previewDocument === doc ? floorView
-    : filterGroups(filterWorldForAudience(previewDocument, 'gm', activeFloor.id), hidden),
-  [previewDocument, doc, floorView, activeFloor.id, hidden])
-  const previewView = useMemo(() => previewFloor === floorView ? view : visibleLayerView2D(previewFloor), [previewFloor, floorView, view])
+  // The plan can draw the draft directly. Keep the sandbox on its committed
+  // scene while its handle overlay projects just the rooms being manipulated.
+  const planDocument = outlining && show2D ? roomPreview : previewDocument
+  const previewFloor = useMemo(() => planDocument === doc ? floorView
+    : filterGroups(filterWorldForAudience(planDocument, 'gm', activeFloor.id), hidden),
+  [planDocument, doc, floorView, activeFloor.id, hidden])
+  const previewView = useMemo(() => previewDocument === doc ? view : visibleLayerView2D(previewFloor), [previewDocument, doc, previewFloor, view])
   const relationsEnabled = Boolean(doc.relations?.enabled)
   const derivedByEntityId = authorizedView.derivedRelations?.byEntityId
   const effectiveWeathering = resolveWeathering(view.environment, view.packId)
@@ -1267,8 +1272,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const showSets = tool !== 'prop-scatter' && (propGroup === 'all' || propGroup === 'interior')
   const propCatalogEntries = useMemo(() => [
     ...(showSets ? furnitureEntries : []),
-    ...[...PROP_CATALOG, ...PROP_MODULE_PRESETS].filter(item => propGroup === 'all' || item.group === propGroup)
-      .map(item => propFacetEntry(item, catalogPackId)),
+    ...[...PROP_CATALOG, ...PROP_MODULE_PRESETS].map(item => propFacetEntry(item, catalogPackId))
+      .filter(entry => propGroup === 'all' || propItemForEntry(entry)?.group === propGroup),
   ], [propGroup, furnitureEntries, showSets, catalogPackId])
   const placementCatalogId = tokenStamp ? tokenCatalogIds.current.get(tokenStamp)
     : furniture ? furnitureEntries[furnitureSets.indexOf(furniture)]?.id
@@ -3266,11 +3271,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   useLayoutEffect(() => {
     editor.current?.setEditorGuides(isGM ? makeGuides(guides, doc.districts) : undefined)
     editor.current?.setOptions({ terrainAnalysis: isGM ? relief : undefined, showGrid, labelMode, showGuides, showClearanceHints: showClearance, clearanceWarnings: clearance,
-      showBuildingRoofs: roofMode === 'exterior' && (view.rooms.some(room => room.address)
+      showBuildingRoofs: roofMode === 'exterior' && (effects.planRoofs
         || (isGM && tool === 'select' && buildingFocus?.mode === 'attachment')),
       showSightlines: isGM && showSightlines, hideFluidDecorations: isGM && fluidPreview.hideDecorations })
   }, [show2D, isGM, guides, doc.districts, relief, showGrid, labelMode, showGuides, showClearance, clearance, showSightlines,
-    fluidPreview.hideDecorations, buildingFocus?.mode, roofMode, tool, view.rooms])
+    fluidPreview.hideDecorations, buildingFocus?.mode, roofMode, tool, effects.planRoofs])
 
   useLayoutEffect(() => {
     editor.current?.setSelectedItems(visibleSelection)
@@ -3521,10 +3526,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }, [show3D, runtime, activeThreePack, isGM, fluidPreview])
 
   useLayoutEffect(() => {
-    runtime?.engine.setPaused(!show3D || !activeThreePack || !!threeError || Boolean(modal))
+    runtime?.engine.setPaused(!show3D || !activeThreePack || !!threeError || Boolean(modal) || outlining)
     const sync = show3D && runtime && activeThreePack && !threeError ? () => runtime.engine.getEnvironmentTime() : undefined
     editor.current?.setEnvironmentPlayback(animateMap && !modal, isGM && fluidPreview.paused, sync)
-  }, [show2D, show3D, runtime, activeThreePack, threeError, animateMap, modal, isGM, fluidPreview.paused, extensionHost])
+  }, [show2D, show3D, runtime, activeThreePack, threeError, animateMap, modal, isGM, fluidPreview.paused, extensionHost, outlining])
 
   useLayoutEffect(() => {
     const edit = placed.current
@@ -5586,6 +5591,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       buildingLocked: groupLocked('rooms') || groupLocked('walls'),
       onCommit: (command: (store: WorldStore) => boolean) => { apply(() => command(store)) },
       onFocus: setFocusedDetail, onPreview: setGesturePreview,
+      onRoomPreview: show3D && activeThreePack && !threeError ? setRoomPreview : undefined,
+      roomPreview: outlining ? roomPreview : undefined,
     } : undefined
   return <main className="sw-workspace" data-view={preparing ? '2d' : viewMode} data-layout={layout} data-opening={preparing ? viewMode : anticipating ? '3d' : undefined}
     data-left={isGM && leftOpen} data-gm={isGM} data-drawer={drawerOpen && isGM} data-saving={saveStatus.kind === 'saving' || undefined}>
@@ -5933,7 +5940,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
               }
               if (show3D) runtime?.engine.centerOn(item.positionMm)
             }} />
-          {show2D && !show3D && view.rooms.some(room => room.address) && <button type="button"
+          {show2D && !show3D && effects.planRoofs && <button type="button"
             aria-pressed={roofMode === 'exterior'} onClick={() => setRoofMode(roofMode === 'exterior' ? 'cutaway' : 'exterior')}>
             {roofMode === 'exterior' ? '剖切屋顶' : '显示屋顶'}
           </button>}
@@ -6154,6 +6161,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         })()
         : modal === 'blueprint' ? <StudioBlueprintModal open doc={doc} onClose={() => setModal(null)} onApplyBlueprint={applyBlueprint} />
         : <StudioExportModal open doc={doc} extensionHost={extensionHost} activeFloorId={activeFloor.id} defaultAudience={audience} {...exportScope}
+        initialCutaway={roofChoice === 'cutaway'}
         capture3DReady={show3D && !!activeThreePack && !threeError}
         onExportFloor={isGM && atlas?.onExportScope ? () => {
           setModal(null)

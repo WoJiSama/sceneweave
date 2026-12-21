@@ -6,6 +6,9 @@ import type {
   FacadeStyleKind, Id, OpeningV2, PointMm, RoofSpecV2, RoomV2, WallV2, WorldViewV2,
 } from './world.js'
 
+/** Keep paving at both sides and leave space for the planter along the entrance edge. */
+export const TERRACE_GARDEN_MM = { side: 470, front: 1110, rear: 570 } as const
+
 export interface BuildingFaceLayout {
   edgeIndex: number
   startMm: PointMm
@@ -18,8 +21,10 @@ export interface BuildingFaceLayout {
   /** Only intervals remaining on the exterior after wall fusion, measured from startMm. */
   spans: { wallId: Id; fromMm: number; toMm: number }[]
   openings: { opening: OpeningV2; alongMm: number }[]
-  /** Additional decorative bays. Authoritative doors and windows are excluded. */
+  /** Decorative bays on the first row, clear of authored doors and windows. */
   baysMm: number[]
+  /** Decorative bays above that row, within exposed spans. */
+  upperBaysMm: number[]
 }
 
 export interface BuildingDetailPlacement {
@@ -295,14 +300,16 @@ export function layoutBuildingDetails(view: WorldViewV2, room: RoomV2, building:
     const override = profile.faceOverrides?.[edgeIndex]
     const face: BuildingFaceLayout = {
       edgeIndex, startMm, endMm, lengthMm: Math.round(length), normal, override,
-      style: override?.facadeStyle ?? profile.facadeStyle, spans: [], openings: [], baysMm: [],
+      style: override?.facadeStyle ?? profile.facadeStyle, spans: [], openings: [], baysMm: [], upperBaysMm: [],
     }
     fillVisibleSpans(face, walls)
     const spacing = override?.windowSpacingMm ?? profile.windowSpacingMm
     const count = Math.min(24, Math.max(1, Math.floor(length / spacing)))
     for (let i = 0; i < count; i++) {
       const along = Math.round(length * (i + .5) / count)
-      if (exposed(face, along, 575) && !inOpening(face, along, 570)) face.baysMm.push(along)
+      if (!exposed(face, along, 575)) continue
+      face.upperBaysMm.push(along)
+      if (!inOpening(face, along, 570)) face.baysMm.push(along)
     }
     return face
   })
@@ -438,7 +445,7 @@ export function layoutBuildingDetails(view: WorldViewV2, room: RoomV2, building:
     const face = faces[item.edgeIndex ?? primary?.edgeIndex ?? 0]
     if (face) place(item.id, item.kind, face, item.alongRatio ?? .5)
   }
-  return { profile, roof, faces, attachments }
+  return { profile, roof, faces, attachments, packId: room.packId ?? building.packId ?? view.packId }
 }
 
 export type BuildingDetailLayout = ReturnType<typeof layoutBuildingDetails>

@@ -3,6 +3,8 @@ import * as THREE from 'three'
 export interface StaticFramePlan {
   readonly key: string
   readonly scene: THREE.Scene
+  /** A docked panel can change width without starting a camera gesture. */
+  readonly rebakeOnWidthChange?: boolean
   /** Only these owned top-level branches can become part of the background.
    * Extension groups, editor helpers and new top-level children stay live. */
   readonly fixed: readonly (THREE.Object3D | undefined)[]
@@ -72,6 +74,7 @@ function without(nodes: THREE.Object3D[], draw: () => void) {
 }
 
 export type StaticStep = 'live' | 'bake' | 'reuse'
+const steadyFrames = 6
 
 /** A linear, depth-bearing backing image. Atmosphere, colour grading, exposure
  * and output conversion remain live and are applied once, after moving objects. */
@@ -110,6 +113,8 @@ export class StaticFrameCache {
   captures = 0
   reuses = 0
 
+  get ready() { return !!this.tree && !!this.background }
+
   constructor(geometry: THREE.BufferGeometry) {
     const quad = new THREE.Mesh(geometry, this.material)
     quad.frustumCulled = false
@@ -119,11 +124,18 @@ export class StaticFrameCache {
   step(plan: StaticFramePlan | undefined, width: number, height: number): StaticStep {
     const key = plan && plan.key + '/' + width + 'x' + height
     if (!plan || !key || this.key !== key) {
+      // Rebuild the stationary image at its new width before compositing.
+      const resized = plan?.rebakeOnWidthChange && this.ready &&
+        this.background?.height === height && this.background.width !== width
       this.invalidate()
       this.key = key ?? ''
+      if (resized) {
+        this.steady = steadyFrames
+        return 'bake'
+      }
       return 'live'
     }
-    if (++this.steady < 6) return 'live'
+    if (++this.steady < steadyFrames) return 'live'
     if (this.tree) {
       for (const [texture, version] of this.tree.versions) {
         if (texture.version !== version) {

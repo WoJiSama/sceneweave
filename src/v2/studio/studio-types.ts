@@ -53,6 +53,7 @@ export interface StudioExportModalProps {
   activeFloorId: string
   defaultAudience: Audience
   capture3DReady: boolean
+  initialCutaway?: boolean
   initialBounds?: BoundsMm
   viewportBounds?: BoundsMm
   onClose: () => void

@@ -444,10 +444,10 @@ function drawExteriorRoof(ctx: Context, room: WorldViewV2['rooms'][number], pale
   const tone = frontage?.roofTone ?? (layout?.roof.material === 'terracotta' ? 'clay'
     : layout?.roof.material === 'wood-shingle' || layout?.roof.material === 'thatch' ? 'ochre' : 'slate')
   ctx.fillStyle = palette === palettes.lineArt ? palette.metal
-    : themePlanAppearance(resolveEntityPackId(room.packId, docPackId)).roof[tone]
+    : themePlanAppearance(layout?.packId ?? resolveEntityPackId(room.packId, docPackId)).roof[tone]
   ctx.fill()
   if (layout) {
-    drawBuildingRoofPattern2D(ctx, room, layout, palette, pixel)
+    drawBuildingRoofPattern2D(ctx, room, layout, palette, pixel, palette === palettes.lineArt)
     return
   }
   if (ring.length !== 4 || frontage?.roof.style === 'flat') return
@@ -1658,7 +1658,31 @@ function drawPropSymbol(ctx: Context, prop: PropAppearance2D, style: ArtStyle2D,
       stoneChip(5, 6, 43, 31)
       stoneChip(-30, 13, 42, 34)
       break
-    case 'fallen-log':
+    case 'fallen-log': {
+      const appearance = theme.propShapes?.[prop.category]
+      if (appearance?.kind === 'compact-car') {
+        const original = style === 'original'
+        const body = original ? prop.tint ?? appearance.body : c.cloth
+        const glass = original ? appearance.glass : c.glass
+        const tire = original ? appearance.tire : c.softInk
+        const headlight = original ? appearance.headlight : c.paper
+        const tailLight = original ? appearance.tailLight : c.softInk
+        for (const y of [-49, 34]) {
+          for (const x of [-46, 20]) rect(x, y, 26, 15, tire, 4)
+        }
+        for (const y of [-48, 37]) rect(21, y, 8, 11, body, 3)
+        polygon([[-50, -31], [-45, -40], [35, -40], [46, -35], [50, -25],
+          [50, 25], [46, 35], [35, 40], [-45, 40], [-50, 31]], body)
+        polygon([[-33, -27], [-25, -35], [24, -35], [36, -28],
+          [36, 28], [24, 35], [-25, 35], [-33, 27]], glass)
+        polygon([[-22, -27], [21, -27], [24, -22], [24, 22], [21, 27], [-22, 27]], body)
+        // The model's front bumper is on local +X.
+        for (const y of [-29, 16]) {
+          rect(42, y, 6, 13, headlight, 2)
+          rect(-49, y, 5, 13, tailLight, 2)
+        }
+        break
+      }
       rect(-43, -30, 82, 60, c.wood, 9)
       mark(-41, -15, 35, -21, c.ink, 3)
       mark(-38, 3, 32, -1, c.lightWood, 3)
@@ -1666,6 +1690,7 @@ function drawPropSymbol(ctx: Context, prop: PropAppearance2D, style: ArtStyle2D,
       oval(35, 1, 13, 29, c.lightWood)
       oval(36, 1, 7, 17, c.wood)
       break
+    }
     case 'tent':
       polygon([[-43, -39], [41, -39], [45, 33], [-45, 33]], dye)
       polygon([[0, -40], [41, -39], [45, 33], [0, 33]], c.lightWood)

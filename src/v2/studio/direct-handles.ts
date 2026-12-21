@@ -25,6 +25,8 @@ export interface HandleChange {
   text: string
   action?: HandleAction
   invalid?: boolean
+  /** Exact snapped value, independent of the rounded display label. */
+  previewKey?: string
 }
 export interface DirectHandle {
   key: string
@@ -157,7 +159,8 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
     const roofOffsetY = labelY == null ? -20 : labelY < 56 ? 42 : -42
     function pitchChange({ dyMm }: DragInput) {
       const pitchDeg = clamp(layout!.roof.pitchDeg + Math.round(dyMm / 100), 0, 75)
-      return { text: '屋顶坡度 ' + pitchDeg + '°', action: action({ kind: 'pitch', pitchDeg }) }
+      return { text: '屋顶坡度 ' + pitchDeg + '°', previewKey: 'pitch-' + pitchDeg,
+        action: pitchDeg === layout!.roof.pitchDeg ? undefined : action({ kind: 'pitch', pitchDeg }) }
     }
     if (!room.storeySection?.sourceRoomId) {
       const storeys = room.frontage?.storeys ?? building.profile?.storeys ?? 1
@@ -167,10 +170,12 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
           if (input.ctrlKey && pitched) return pitchChange(input)
           if (input.shiftKey) {
             const heightMm = clamp(quantize(profile.storeyHeightMm + input.dyMm, 100), MIN_STOREY_HEIGHT_MM, MAX_STOREY_HEIGHT_MM)
-            return { text: '单层墙高 ' + m(heightMm), action: action({ kind: 'height', heightMm }) }
+            return { text: '单层墙高 ' + m(heightMm), previewKey: 'height-' + heightMm,
+              action: heightMm === profile.storeyHeightMm ? undefined : action({ kind: 'height', heightMm }) }
           }
           const n = clamp(storeys + Math.round(input.dyMm / profile.storeyHeightMm), 1, 6)
-          return { text: n + ' 层 · ' + m(n * profile.storeyHeightMm), action: action({ kind: 'storeys', storeys: n }) }
+          return { text: n + ' 层 · ' + m(n * profile.storeyHeightMm), previewKey: 'storeys-' + n,
+            action: n === storeys ? undefined : action({ kind: 'storeys', storeys: n }) }
         } })
     }
     if (pitched) handles.push({ key: 'pitch', kind: 'pitch', label: '拖动调整屋顶坡度', point: center, elevation: top,
@@ -182,7 +187,8 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
         change({ from, to, altKey }) {
           const radiusMm = clamp(quantize(tower.radiusMm + dist(to, center) - dist(from, center), altKey ? 10 : 100),
             MIN_ROUND_TOWER_RADIUS_MM, MAX_ROUND_TOWER_RADIUS_MM)
-          return { text: '半径 ' + m(radiusMm), action: action({ kind: 'radius', radiusMm }) }
+          return { text: '半径 ' + m(radiusMm), previewKey: 'radius-' + radiusMm,
+            action: radiusMm === tower.radiusMm ? undefined : action({ kind: 'radius', radiusMm }) }
         } })
     } else {
       for (const face of layout.faces) {
@@ -198,7 +204,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
               ? shift(point, normal, deltaMm) : point)
             const dimensions = describeFootprint(polygon, profile.storeys)
             return { text: dimensions + ' · ' + (deltaMm < 0 ? '内缩 ' : '外扩 ') + m(Math.abs(deltaMm)),
-              action: action({ kind: 'edge', edgeIndex, deltaMm }) }
+              previewKey: 'edge-' + deltaMm, action: deltaMm ? action({ kind: 'edge', edgeIndex, deltaMm }) : undefined }
           } })
       }
     }
@@ -225,13 +231,21 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
         const result = computeSmartRotationSnapDeg(doc, roomIds, raw, { bypassSnap: altKey })
         const deltaDeg = result.snapped ? result.deltaDeg : Math.round(raw * 10) / 10
         return { text: '旋转 ' + Number(deltaDeg.toFixed(1)) + '°' + (result.reason ? ' · ' + snapText[result.reason] : ''),
-          action: transform({ kind: 'rotate', deltaDeg }) }
+          previewKey: 'rotate-' + deltaDeg, action: deltaDeg ? transform({ kind: 'rotate', deltaDeg }) : undefined }
+      } })
+    if (space && room) handles.push({ kind: 'move', key: 'room-move', label: '拖动移动本房间',
+      point: center, elevation,
+      change({ from, to }) {
+        const offset = delta(from, to)
+        return { text: '平移 ' + m(dist(from, to)), previewKey: offset.x + ',' + offset.y,
+          action: offset.x || offset.y ? store => store.moveRoom(room.id, offset) : undefined }
       } })
     if (group || (space && prop)) handles.push({ kind: 'scale', key: 'scale', label: '拖动等比缩放选区',
       point: { x: right, y: bottom }, elevation, offset: { x: 20, y: 20 },
       change({ from, to }) {
         const factor = clamp(Math.round(100 * dist(to, center) / Math.max(1, dist(from, center))) / 100, .1, 10)
-        return { text: '缩放 ' + Math.round(factor * 100) + '%', action: transform({ kind: 'scale', factor }) }
+        return { text: '缩放 ' + Math.round(factor * 100) + '%', previewKey: 'scale-' + factor,
+          action: factor === 1 ? undefined : transform({ kind: 'scale', factor }) }
       } })
     for (const axis of ['x', 'y'] as const) {
       handles.push({ kind: axis === 'x' ? 'flip-x' : 'flip-y', key: 'flip-' + axis,
@@ -245,7 +259,39 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
         return { text: '标高 ' + m(elevationMm), action: store => store.updateProp(prop.id, { elevationMm }) }
       } })
   }
+  if (space && room) spaceRoomControls(handles, projection)
   return [...handles, ...lineHandles(target, projection, space)]
+}
+
+/** Leave edge grips on their own face. A low camera can project the flip
+ * buttons directly over the storey control, even on a full-size house. */
+function spaceRoomControls(handles: DirectHandle[], projection: HandleProjection) {
+  const occupied: PointMm[] = []
+  const buttons: { handle: DirectHandle; anchor: PointMm; point: PointMm }[] = []
+  for (const handle of handles) {
+    const anchor = projection.project(handle.point, handle.elevation)
+    if (!anchor) continue
+    const origin = handle.offset ?? { x: 0, y: 0 }
+    const point = shift(anchor, origin)
+    if (handle.kind === 'edge' || handle.guide) occupied.push(point)
+    else buttons.push({ handle, anchor, point })
+  }
+  const free = (p: PointMm) => p.x >= 14 && p.y >= 14 && p.x <= projection.width - 14
+    && p.y <= projection.height - 14 && occupied.every(other => dist(other, p) >= 29)
+  for (const { handle, anchor, point } of buttons) {
+    let next = point
+    if (!free(point)) {
+      for (const step of [31, 62, 93]) {
+        const available = [{ x: point.x - step, y: point.y }, { x: point.x, y: point.y - step },
+          { x: point.x + step, y: point.y }, { x: point.x, y: point.y + step }].find(free)
+        if (!available) continue
+        next = available
+        handle.offset = delta(anchor, next)
+        break
+      }
+    }
+    occupied.push(next)
+  }
 }
 
 function lineHandles({ doc, selection, view }: HandleTarget, projection: HandleProjection, space: boolean) {

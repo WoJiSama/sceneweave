@@ -1,6 +1,7 @@
 import { pointInPolygonMm } from './audience.js'
 import { mapBuildingOverridePositions, readBuildingRoomOverrides, type BuildingRoomOverridesV2 } from './building-attributes.js'
 import { cleanPointsMm, isSimpleRingMm, MIN_POLYGON_AREA_MM2, polygonAreaMm2, roundPointMm, translatePointMm } from './drawing.js'
+import { createGroundSamplerMm } from './relations/ground.js'
 import type {
   BuildingV2, Id, MaterialCategory, PointMm, PropV2, RoofSpecV2, RoomV2, Visibility, WallStyleKind,
   WallV2, WorldDocumentV2, WorldViewV2,
@@ -979,6 +980,7 @@ function distanceToPropFootprint(point: PointMm, prop: PropV2): number {
 
 export function computeClearanceWarnings(view: WorldViewV2, minClearanceMm = 850): ClearanceWarning[] {
   const warnings: ClearanceWarning[] = []
+  let ground: ReturnType<typeof createGroundSamplerMm> | undefined
   for (const wall of view.walls) {
     const frame = segmentFrame(wall.startMm, wall.endMm)
     for (const door of wall.openings) {
@@ -988,11 +990,16 @@ export function computeClearanceWarnings(view: WorldViewV2, minClearanceMm = 850
       if (door.widthMm < minClearanceMm) {
         warnings.push({ id: `${door.id}:width`, positionMm, measuredMm: door.widthMm, requiredMm: minClearanceMm, reason: 'narrow-door' })
       }
+      const sill = wall.elevationMm + door.sillMm
       for (const prop of view.props) {
+        if (!prop.sizeMm.height || prop.volumeKind === 'flat') continue
         const measuredMm = distanceToPropFootprint(center, prop)
-        if (measuredMm <= DOOR_SWING_MM) {
-          warnings.push({ id: `${door.id}:${prop.id}:swing`, positionMm, measuredMm, requiredMm: DOOR_SWING_MM, reason: 'prop-in-door-swing' })
-        }
+        if (measuredMm > DOOR_SWING_MM) continue
+        // Only free-standing props follow terrain. Mounted signs above the lintel leave the door clear.
+        const base = prop.roomId || prop.mount || prop.pinnedMount || prop.growth ? prop.elevationMm
+          : (ground ??= createGroundSamplerMm(view))(prop.positionMm) + prop.elevationMm - view.floor.elevationMm
+        if (base >= sill + door.heightMm || base + prop.sizeMm.height * (prop.scale ?? 1) <= sill) continue
+        warnings.push({ id: `${door.id}:${prop.id}:swing`, positionMm, measuredMm, requiredMm: DOOR_SWING_MM, reason: 'prop-in-door-swing' })
       }
     }
   }

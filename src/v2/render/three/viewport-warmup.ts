@@ -4,6 +4,7 @@ import type { StaticPropBatches } from './static-prop-batches.js'
 
 interface WarmupOptions {
   pending?: THREE.Group
+  upload?: boolean
   refraction?: boolean
   background?: boolean
   tools?: THREE.Group
@@ -17,7 +18,7 @@ interface WarmupOptions {
  * Temporarily restrict its draw list for one synchronous draw at a time.
  */
 export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, linear: boolean,
-  { pending, refraction, background = !!pending, tools, detail }: WarmupOptions = {}): BuildSteps<void> {
+  { pending, upload = !pending, refraction, background = !!pending, tools, detail }: WarmupOptions = {}): BuildSteps<void> {
   const lights: THREE.Light[] = []
   const objects: THREE.Object3D[] = []
   const variants = new Set<string>()
@@ -41,7 +42,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         const m = material as THREE.MeshStandardMaterial
         // Geometry and shader variants can match while their maps differ.
         // Stage those uploads separately, even for shared GLB geometry.
-        if (!pending && !visited.has(m)) {
+        if (upload && !visited.has(m)) {
           visited.add(m)
           for (const map of [m.map, m.normalMap, m.bumpMap, m.roughnessMap, m.metalnessMap, m.emissiveMap, m.alphaMap, m.aoMap]) {
             if (map?.image && map.version && !map.isRenderTargetTexture) textures.add(map)
@@ -55,7 +56,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         node instanceof THREE.BatchedMesh, node instanceof THREE.SkinnedMesh, node.castShadow, node.customDepthMaterial?.customProgramCacheKey(),
         node.geometry.attributes.color?.itemSize, ...Object.keys(node.geometry.attributes), ...keys].join('|')
       if (variants.has(key)) {
-        if (!pending && !buffers.has(node.geometry)) uploads.push(node)
+        if (upload && !buffers.has(node.geometry)) uploads.push(node)
       } else {
         variants.add(key)
         objects.push(node)
@@ -76,7 +77,9 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
   // variants so zooming in never waits for the first tree/shadow shader.
   if (detail && !detail.group.visible) detail.visitDetail(node => collect(node, true))
   tools?.traverse(node => collect(node, true))
-  const warmCount = objects.length
+  // Existing streets already have their material programs. Batch their
+  // replacement geometry without waiting on a second shader compile pass.
+  const warmCount = pending && upload ? 0 : objects.length
   objects.push(...uploads)
   return drawBatches()
 
@@ -167,7 +170,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         start = end
         // Bound the upload backlog. A single long command queue can prevent
         // the browser compositor from presenting even an unrelated 2D frame.
-        if (!pending && start > warmCount && ((start - warmCount) % 384 === 0 || start === objects.length)) {
+        if (upload && start > warmCount && ((start - warmCount) % 384 === 0 || start === objects.length)) {
           yield* waitForUploads(renderer)
         } else yield
       }

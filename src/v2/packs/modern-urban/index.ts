@@ -61,6 +61,7 @@ export function createModernUrbanPack(): ThemePack3D<typeof THREE, THREE.Object3
     getSurfaceMaterial: textures.getSurfaceMaterial,
     getTownGroundMaterial: (three, category) => {
       if (category === 'path-gravel' || category === 'path-cobble') return textures.getStreetMaterial(three, category)
+      if (category === 'ground-grass') return textures.getSurfaceMaterial(three, category)
       const color = plan.surfaces?.[category]?.[0]
       return color ? { color, roughness: .88, metalness: 0 } : undefined
     },
@@ -75,7 +76,7 @@ export function createModernUrbanPack(): ThemePack3D<typeof THREE, THREE.Object3
       wall: textures.getWallMaterials(three, style).exterior,
       upperWall: { color: cladding[(context?.variant ?? 0) % cladding.length], roughness: .7, metalness: .08 },
       roof: { color: plan.roof[tone], roughness: .8, metalness: .11 },
-      terrace: { color: '#b7bfc1', roughness: .84, metalness: 0 },
+      terrace: { color: plan.roof[tone], roughness: .84, metalness: 0 },
       trimColor: '#4f6475', sillColor: '#b9bfc3', doorColor: '#57778a', glassColor: '#91bbcf', ironColor: '#495e70',
     }),
     getBridgeStyle: () => ({

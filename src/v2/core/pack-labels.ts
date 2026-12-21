@@ -166,6 +166,7 @@ export const PACK_PROP_LABEL_OVERRIDES: Record<Exclude<BuiltinThemePackId, 'fant
     'chain-ring': '生锈铁链环',
   },
   'modern-urban': {
+    'fallen-log': '微型轿车',
     'street-lamp': '市政 LED 路灯',
     'stone-well': '景观石材喷泉',
     handcart: '仓储平板推车',

@@ -5,6 +5,7 @@ import { getPlayerEntrances2D, renderWorldView2DToCanvas } from '@sceneweave/ren
 import { downloadBlob } from './download-blob.js'
 import { ExportCrop } from './ExportCrop.js'
 import { formatSize } from './MapUnits.js'
+import { hasPlanRoofs } from './scene-effects.js'
 import { composeMapImage, encodeMapImage } from './map-image-layout.js'
 import './player-image.css'
 
@@ -39,6 +40,7 @@ interface ImagePanelProps {
   active: boolean
   audience: Audience
   view: WorldViewV2 | null
+  initialCutaway?: boolean
   initialBounds?: BoundsMm
   viewportBounds?: BoundsMm
   regions?: WorldDocumentV2['regions']
@@ -47,10 +49,11 @@ interface ImagePanelProps {
   onOptionsChange: (options: ImageOptions) => void
 }
 
-export default function PlayerImagePanel({ active, audience, view, initialBounds, viewportBounds, regions, filename, options, onOptionsChange }: ImagePanelProps) {
+export default function PlayerImagePanel({ active, audience, view, initialCutaway, initialBounds, viewportBounds, regions,
+  filename, options, onOptionsChange }: ImagePanelProps) {
   const [style, setStyle] = useState<'map' | 'lineArt' | 'tactical'>('map')
   const [showGrid, setShowGrid] = useState(true)
-  const [showRoofs, setShowRoofs] = useState<boolean>()
+  const [showRoofs, setShowRoofs] = useState<boolean | undefined>(initialCutaway ? false : undefined)
   const [labelMode, setLabelMode] = useState<MapLabelMode>('auto')
   const [scope, setScope] = useState<ImageScope>(initialBounds ? 'crop' : 'floor')
   const [crop, setCrop] = useState(initialBounds)
@@ -76,7 +79,8 @@ export default function PlayerImagePanel({ active, audience, view, initialBounds
   const entranceList = useMemo(() => view ? getPlayerEntrances2D(view) : [], [view])
   const grid = useMemo(() => getTacticalGrid(view ?? {}), [view])
   const secret = audience === 'gm' ? '（含秘密）' : ''
-  const showBuildingRoofs = style !== 'tactical' && (showRoofs ?? !!view?.rooms.some(room => room.address))
+  const defaultRoofs = useMemo(() => !!view && hasPlanRoofs(view), [view])
+  const showBuildingRoofs = style !== 'tactical' && (showRoofs ?? defaultRoofs)
   const currentRegion = scope === 'region' && regions?.find(region => region.id === regionId)
   const activeScope = scope === 'region' && !currentRegion ? 'floor' : scope
   const bounds = (activeScope === 'crop' ? crop : activeScope === 'viewport' ? viewportBounds

@@ -76,6 +76,24 @@ describe('per-frame effect permissions', () => {
 })
 
 describe('linear colour and depth cache', () => {
+  it('captures newly exposed pixels immediately when a stationary pane grows', () => {
+    const { geometry, renderer, camera, plan } = harness()
+    const cache = new StaticFrameCache(geometry)
+    const pane = { ...plan, rebakeOnWidthChange: true }
+    try {
+      for (let i = 0; i < 6; i++) expect(cache.step(pane, 20, 10)).toBe('live')
+      for (const width of [20, 28]) {
+        expect(cache.step(pane, width, 10)).toBe('bake')
+        expect(cache.ready).toBe(false)
+        cache.drawStatic(pane, renderer, camera)
+        cache.bake(renderer, width, 10, () => {})
+        expect(cache.step(pane, width, 10)).toBe('reuse')
+      }
+      expect(cache.captures).toBe(2)
+      expect(cache.step(pane, 30, 15)).toBe('live')
+    } finally { cache.dispose() }
+  })
+
   it('bakes the fixed tree once and composites only live layers until a map, dimension, texture or audience changes', () => {
     const { geometry, renderer, scene, camera, plan, draws, map, hidden } = harness()
     const cache = new StaticFrameCache(geometry)

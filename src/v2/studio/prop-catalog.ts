@@ -260,18 +260,28 @@ export const PROP_CATALOG: readonly PropCatalogItem[] = [
   },
 ]
 
+export function themedCatalogItem(item: PropCatalogItem, packId?: string): PropCatalogItem {
+  if (!packId || item.moduleKind) return item
+  const label = getPackPropLabel(packId, item.category)
+  if (packId === 'modern-urban' && item.category === 'fallen-log') {
+    return { ...item, label, group: 'camp', keywords: ['汽车', '轿车', '车辆', '交通', '街道', 'car'],
+      defaultSizeMm: { width: 3700, depth: 1600, height: 1360 } }
+  }
+  return { ...item, label }
+}
+
 export function filterPropCatalog(query: string, group: PropCatalogGroup | 'all' = 'all', packId?: string): PropCatalogItem[] {
   const terms = query.normalize('NFKC').toLowerCase().split(/[\s_-]+/).filter(Boolean)
-  return PROP_CATALOG.flatMap(item => {
-    const label = packId === undefined ? item.label : getPackPropLabel(packId, item.category)
+  return PROP_CATALOG.flatMap(base => {
+    const item = themedCatalogItem(base, packId)
     if (group !== 'all' && item.group !== group) return []
-    const searchable = [label, FANTASY_PROP_LABELS[item.category], item.category,
+    const searchable = [item.label, FANTASY_PROP_LABELS[item.category], item.category,
       PROP_GROUP_LABELS[item.group], ...item.keywords].join(' ').normalize('NFKC').toLowerCase()
-    return terms.every(term => searchable.includes(term)) ? [packId === undefined ? item : { ...item, label }] : []
+    return terms.every(term => searchable.includes(term)) ? [item] : []
   })
 }
 
 export function getPropCatalogItem(category: PropCategory, packId?: string): PropCatalogItem | undefined {
   const item = PROP_CATALOG.find(item => item.category === category)
-  return item && packId !== undefined ? { ...item, label: getPackPropLabel(packId, item.category) } : item
+  return item && themedCatalogItem(item, packId)
 }

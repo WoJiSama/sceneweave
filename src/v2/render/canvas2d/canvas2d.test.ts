@@ -294,7 +294,7 @@ function recordingContext() {
 
 describe('Canvas2D town roofs and symbols', () => {
   const packs = ['fantasy-medieval', 'fairytale-riverside', 'modern-urban', 'cyberpunk-industrial', 'cthulhu-investigation', 'ocean-archipelago']
-  const categories = ['street-lamp', 'stone-well', 'handcart', 'notice-board', 'wooden-fence', 'hay-bale'] as const
+  const categories = ['street-lamp', 'stone-well', 'handcart', 'notice-board', 'wooden-fence', 'hay-bale', 'fallen-log'] as const
   const frame = { centerMm: { x: 2000, y: 2000 }, zoomPxPerM: 80, widthPx: 640, heightPx: 480 }
   const roofTones = [
     ['clay', '#9d533c'], ['ochre', '#a87444'], ['slate', '#596471'],
@@ -317,6 +317,40 @@ describe('Canvas2D town roofs and symbols', () => {
     } }]
   }
 
+  it('shows a terrace lawn for the effective building theme, respecting orientation and line art', () => {
+    const doc = townWorld('fairytale-riverside')
+    addRoof(doc, 'slate')
+    const room = doc.rooms[0]
+    const frontage = room.frontage!
+    room.buildingId = 'house'
+    frontage.roof.style = 'flat'
+    frontage.terrace = 'garden'
+    doc.buildings = [{ id: 'house', name: 'House', floorId, packId: 'modern-urban', roomIds: [room.id],
+      wallStyle: frontage.wallStyle, roof: frontage.roof, visibility: 'public' }]
+    doc.walls = [{ ...world().walls[0], roomIds: [room.id], openings: [opening('front', 2000)] }]
+    const paint = () => {
+      const { ctx, strokes, fills } = recordingContext()
+      renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'), frame,
+        { transparentBackground: true, showGrid: false, showBuildingRoofs: true })
+      return { colors: fills.map(fill => fill.color), strokes }
+    }
+    for (const polygon of [room.polygonMm, room.polygonMm.toReversed()]) {
+      room.polygonMm = polygon
+      const { colors, strokes } = paint()
+      expect(colors).toEqual(expect.arrayContaining(['#626e7a', '#5f783e']))
+      expect(strokes.some(stroke => stroke.clipDepth && stroke.path.length === 4 &&
+        stroke.path.every(([x, y]) => [570, 2890].includes(x) && [470, 3530].includes(y)))).toBe(true)
+    }
+    doc.environment.artStyle2D = 'lineArt'
+    expect(paint().colors).not.toContain('#5f783e')
+    doc.environment.artStyle2D = 'original'
+    frontage.terrace = 'open'
+    expect(paint().colors).not.toContain('#5f783e')
+    frontage.terrace = 'garden'
+    room.polygonMm[0].x += 500
+    expect(paint().colors).not.toContain('#5f783e')
+  })
+
   it('matches the light deck and red rails of a modern bridge in a mixed plan', () => {
     const doc = townWorld()
     doc.paths = [{ id: 'bridge', floorId, kind: 'bridge', packId: 'modern-urban', material: 'stone-floor', railing: true,
@@ -325,6 +359,45 @@ describe('Canvas2D town roofs and symbols', () => {
     renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'), frame, { transparentBackground: true, showGrid: false })
     expect(strokes.map(stroke => stroke.color)).toContain('#dad9d4')
     expect(strokes.filter(stroke => stroke.color === '#a94f44')).toHaveLength(2)
+  })
+
+  it('draws the modern compact car with its front lamps along local +X and preserves its shape in line art', () => {
+    const doc = townWorld('modern-urban')
+    doc.props = [prop('car', frame.centerMm, { category: 'fallen-log', rotationDeg: 90,
+      sizeMm: { width: 3700, depth: 1600, height: 1360 } })]
+    const paint = () => {
+      const { ctx, fills } = recordingContext()
+      const lights: { localX: number; screenY: number }[] = []
+      vi.spyOn(ctx, 'roundRect').mockImplementation((x, y, width, height) => {
+        if (width > 6 || height !== 13) return
+        const { b, d, f } = ctx.getTransform()
+        const localX = x + width / 2
+        lights.push({ localX, screenY: b * localX + d * (y + height / 2) + f })
+      })
+      const logEnds = vi.spyOn(ctx, 'ellipse')
+      renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'), frame, { transparentBackground: true, showGrid: false })
+      return { colors: fills.map(fill => fill.color), lights, logEnds }
+    }
+
+    const model = paint()
+    expect(model.colors).toEqual(expect.arrayContaining(['#bd5140', '#344c59', '#282e32', '#f0eee4', '#9b3037']))
+    expect(model.lights.filter(({ localX, screenY }) => localX > 0 && screenY > frame.heightPx / 2)).toHaveLength(2)
+    expect(model.lights.filter(({ localX, screenY }) => localX < 0 && screenY < frame.heightPx / 2)).toHaveLength(2)
+
+    doc.packId = 'fantasy-medieval'
+    doc.props[0].packId = 'modern-urban'
+    doc.props[0].tint = '#3779a5'
+    expect(paint().colors).toContain('#3779a5')
+    doc.environment.artStyle2D = 'lineArt'
+    const lineArt = paint()
+    expect(lineArt.colors).not.toContain('#3779a5')
+    expect(lineArt.lights).toEqual(model.lights)
+
+    doc.packId = 'modern-urban'
+    doc.props[0].packId = 'fantasy-medieval'
+    const log = paint()
+    expect(log.logEnds).toHaveBeenCalledTimes(2)
+    expect(log.lights).toHaveLength(0)
   })
 
   it.each(categories)('draws %s in every theme and art style without covering the full footprint', category => {
@@ -704,7 +777,7 @@ function testEditor(options: Canvas2DEditorOptions, devicePixelRatio?: number, s
     Object.assign(rect, { width, height })
     host.dispatchEvent(new Event('resize'))
   }
-  return { editor, ctx, doc, host, fills, strokes, labels, send, tap, click, key, drag, touch, wheel, capture, resize, rect }
+  return { editor, canvas, ctx, doc, host, fills, strokes, labels, send, tap, click, key, drag, touch, wheel, capture, resize, rect }
 }
 
 describe('Canvas2D overview zoom', () => {
@@ -751,6 +824,26 @@ describe('Canvas2D overview zoom', () => {
     editor.zoomBy(0.001)
     expect(editor.getViewport().zoomPxPerM).toBe(8)
     editor.dispose()
+  })
+
+  it('updates picking immediately and keeps the old bitmap until a single repaint after docking', () => {
+    const { editor, canvas, host, resize } = testEditor({}, 1)
+    let repaint: FrameRequestCallback
+    const request = vi.fn((cb: FrameRequestCallback) => { repaint = cb; return 1 })
+    Object.assign(host!, { requestAnimationFrame: request, cancelAnimationFrame: vi.fn() })
+    try {
+      resize(760, 650)
+      resize(620, 650)
+      expect(editor.getViewport().widthPx).toBe(620)
+      expect(canvas.width).toBe(900)
+      expect(request).toHaveBeenCalledOnce()
+      repaint!(16)
+      expect(canvas.width).toBe(620)
+      resize(900, 650)
+      resize(620, 650)
+      repaint!(32)
+      expect(canvas.width).toBe(620)
+    } finally { editor.dispose() }
   })
 
   it('ignores a repeated resize but repaints on a pixel ratio change', () => {

@@ -17,6 +17,8 @@ interface Props extends ProjectionInput, HandleTarget {
   onFocus: (focus: BuildingFocus) => void
   onCommit: (action: HandleAction) => void
   onPreview: (preview?: WorldDocumentV2) => void
+  onRoomPreview?: (preview?: WorldDocumentV2) => void
+  roomPreview?: WorldDocumentV2
 }
 
 interface Drag {
@@ -30,6 +32,9 @@ interface Drag {
   frame?: number
   current?: PointMm
   change?: HandleChange
+  outline?: boolean
+  previewKey?: string
+  error?: string
   lastPreview?: number
   pending?: number
 }
@@ -58,6 +63,25 @@ function localPoint(owner: HTMLElement, event: Pick<PointerEvent, 'clientX' | 'c
   return { x: event.clientX - left, y: event.clientY - top }
 }
 
+function RoomOutline({ draft, selection, projection, runtime }: {
+  draft: WorldDocumentV2; selection: HandleTarget['selection']; projection: HandleProjection; runtime: NonNullable<Props['runtime']>
+}) {
+  const geometry = useMemo(() => runtime.engine.getBuildingGuides(draft, selection.map(hit => hit.id)), [runtime, draft, selection])
+  if (!geometry) return null
+  function path(rings: [number, number, number][][], close = true) {
+    return rings.map(ring => {
+      const points = ring.map(([x, y, z]) => projection.project({ x: x * 1000, y: z * 1000 }, y * 1000))
+      if (!points.length || points.some(p => !p)) return ''
+      return 'M' + points.map(p => p!.x + ',' + p!.y).join('L') + (close ? 'Z' : '')
+    }).join('')
+  }
+  return <svg className="sw-room-outline" width={projection.width} height={projection.height} aria-hidden>
+    <path d={path(geometry.posts, false)} />
+    <path d={path(geometry.levels)} />
+    <path d={path(geometry.roofs)} fill="#87e6cb" fillOpacity=".23" />
+  </svg>
+}
+
 function release(drag: Drag) {
   if (drag.frame) cancelAnimationFrame(drag.frame)
   if (drag.pending) window.clearTimeout(drag.pending)
@@ -80,7 +104,7 @@ function readChange(drag: Drag, event: ReactPointerEvent): HandleChange | undefi
 }
 
 export function DirectHandles(props: Props) {
-  const { editor, runtime, store, focus, onCommit, onPreview, onFocus } = props
+  const { editor, runtime, store, focus, onCommit, onPreview, onRoomPreview, onFocus } = props
   const projection = useHandleProjection({ editor, runtime })
   const host = useRef<HTMLDivElement>(null)
   const active = useRef<Drag | null>(null)
@@ -96,7 +120,8 @@ export function DirectHandles(props: Props) {
       active.current = null
       release(drag)
       setGrabbed(undefined)
-      onPreview()
+      if (drag.outline) onRoomPreview?.()
+      else onPreview()
       setHud(undefined)
     }
     function key(event: KeyboardEvent) {
@@ -116,7 +141,7 @@ export function DirectHandles(props: Props) {
       document.removeEventListener('visibilitychange', cancel)
       cancel()
     }
-  }, [props.doc, scope, runtime, onPreview])
+  }, [props.doc, scope, runtime, onPreview, onRoomPreview])
 
   if (!projection) return null
   const space = !!runtime
@@ -133,7 +158,9 @@ export function DirectHandles(props: Props) {
     const control = event.currentTarget
     control.setPointerCapture(event.pointerId)
     setGrabbed(handle)
-    active.current = { id: event.pointerId, handle, projection, owner, control, start: localPoint(owner, event) }
+    const outline = !!onRoomPreview && handle.kind !== 'attachment' && props.selection.every(hit => hit.kind === 'room')
+    active.current = { id: event.pointerId, handle, projection, owner, control, start: localPoint(owner, event), outline }
+    if (outline) onRoomPreview(props.doc)
   }
   function update(event: ReactPointerEvent<HTMLDivElement>) {
     const drag = active.current
@@ -141,23 +168,29 @@ export function DirectHandles(props: Props) {
     const change = readChange(drag, event)
     if (!change) return
     drag.change = change
-    setHud({ ...change, point: drag.current!, start: drag.start })
+    const same = change.previewKey !== undefined && change.previewKey === drag.previewKey
+    const message = same && drag.error ? { text: drag.error, invalid: true } : change
+    setHud({ ...message, point: drag.current!, start: drag.start })
+    if (same) return
     if (drag.frame || drag.pending) return
     const render = () => {
       drag.pending = undefined
       drag.frame = requestAnimationFrame(() => {
         drag.frame = undefined
         if (active.current !== drag) return
+        const latest = drag.change!
+        if (latest.previewKey !== undefined && latest.previewKey === drag.previewKey) return
         drag.lastPreview = performance.now()
-        const result = drag.change?.action && store.previewCommand(drag.change.action)
-        if (result && 'doc' in result) onPreview(result.doc)
-        else {
-          onPreview()
-          if (result) setHud({ text: result.error, invalid: true, point: drag.current!, start: drag.start })
-        }
+        drag.previewKey = latest.previewKey
+        const result = latest.action && store.previewCommand(latest.action)
+        const draft = result && 'doc' in result ? result.doc : undefined
+        if (drag.outline) onRoomPreview?.(draft ?? props.doc)
+        else onPreview(draft)
+        drag.error = result && 'error' in result ? result.error : undefined
+        if (drag.error) setHud({ text: drag.error, invalid: true, point: drag.current!, start: drag.start })
       })
     }
-    const delay = (drag.lastPreview ?? -Infinity) + (space ? 100 : 40) - performance.now()
+    const delay = (drag.lastPreview ?? -Infinity) + (drag.outline ? 0 : space ? 100 : 40) - performance.now()
     if (delay > 0) drag.pending = window.setTimeout(render, delay)
     else render()
   }
@@ -168,16 +201,21 @@ export function DirectHandles(props: Props) {
     release(drag)
     setGrabbed(undefined)
     setHud(undefined)
-    onPreview()
+    if (drag.outline) onRoomPreview?.()
+    else onPreview()
     if (!commit || store.getSnapshot() !== props.doc) return
     const change = readChange(drag, event)
     if (change?.action) onCommit(change.action)
     else if (!drag.moved && drag.handle.activate) onCommit(drag.handle.activate)
   }
   if (!handles.length && !hud) return null
-  return <div ref={host} className="sw-direct-handles" role="group" aria-label={space ? '沙盘图内操控' : '平面图内操控'}
+  const outline = props.roomPreview ?? (runtime?.engine.isBuildingPending() ? props.doc : undefined)
+  return <div ref={host} className="sw-direct-handles" role="group" data-outlining={!!props.roomPreview && !!hud || undefined}
+    aria-label={space ? '沙盘图内操控' : '平面图内操控'}
     onPointerMove={update} onPointerUp={event => end(event, true)} onPointerCancel={event => end(event, false)}
     onLostPointerCapture={event => end(event, false)}>
+    {runtime && outline && props.selection.every(hit => hit.kind === 'room') &&
+      <RoomOutline draft={outline} selection={props.selection} projection={projection} runtime={runtime} />}
     {handles.some(handle => handle.guide) && <svg width={projection.width} height={projection.height}
       className="sw-handle-guides" aria-hidden>
       {handles.map(handle => {

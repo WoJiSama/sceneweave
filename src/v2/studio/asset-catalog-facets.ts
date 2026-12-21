@@ -1,6 +1,5 @@
-import { getPackPropLabel } from '@sceneweave/core'
 import type { AssetPlace, UnifiedAssetEntry, UnifiedAssetFilter } from './asset-catalog-types.js'
-import { getPropCatalogItem, PROP_GROUP_LABELS, PROP_MODULE_PRESETS } from './prop-catalog.js'
+import { getPropCatalogItem, PROP_GROUP_LABELS, PROP_MODULE_PRESETS, themedCatalogItem } from './prop-catalog.js'
 import type { PropCatalogItem } from './studio-types.js'
 
 const BOTH_PLACES = ['indoor', 'outdoor'] as const
@@ -70,11 +69,12 @@ export function propItemForEntry(entry: UnifiedAssetEntry, packId?: string): Pro
     : entry.propCategory ? getPropCatalogItem(entry.propCategory, entry.packId ?? packId) : undefined
 }
 
-export function propFacetEntry(item: PropCatalogItem, packId?: string): UnifiedAssetEntry {
+export function propFacetEntry(base: PropCatalogItem, packId?: string): UnifiedAssetEntry {
+  const item = themedCatalogItem(base, packId)
   const buildKey = item.moduleKind ? `module:${item.moduleKind}` : `prop:${item.category}`
   return {
     id: `procedural:${buildKey}`,
-    name: packId && !item.moduleKind ? getPackPropLabel(packId, item.category) : item.label,
+    name: item.label,
     packId,
     source: 'procedural',
     sourceLabel: '程序化',
