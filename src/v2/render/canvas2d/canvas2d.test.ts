@@ -258,6 +258,7 @@ function recordingContext() {
   let points: number[][] = []
   const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }
   const state = { fillStyle: '', strokeStyle: '', globalAlpha: 1, globalCompositeOperation: 'source-over',
+    shadowColor: 'transparent', shadowBlur: 0, shadowOffsetX: 0, shadowOffsetY: 0,
     lineWidth: 1, clipDepth: 0, dash: [] as number[], matrix: identity }
   function transform(a: number, b: number, c: number, d: number, e: number, f: number) {
     const m = state.matrix
@@ -271,6 +272,7 @@ function recordingContext() {
   const context = Object.assign(state, {
     save: () => stack.push({ fillStyle: state.fillStyle, strokeStyle: state.strokeStyle,
       globalAlpha: state.globalAlpha, globalCompositeOperation: state.globalCompositeOperation,
+      shadowColor: state.shadowColor, shadowBlur: state.shadowBlur, shadowOffsetX: state.shadowOffsetX, shadowOffsetY: state.shadowOffsetY,
       lineWidth: state.lineWidth, clipDepth: state.clipDepth, dash: state.dash, matrix: state.matrix }),
     restore: () => Object.assign(state, stack.pop()),
     fill: record, fillRect: () => record(), fillText: (text: string) => labels.push(text),
@@ -291,6 +293,76 @@ function recordingContext() {
   })
   return { ctx: context as unknown as CanvasRenderingContext2D, strokes, fills, labels }
 }
+
+describe('Canvas2D surface themes', () => {
+  const frame = { centerMm: { x: 3500, y: 2250 }, zoomPxPerM: 70, widthPx: 800, heightPx: 600 }
+
+  it.each([
+    { surfaceTheme: 'light', table: '#e7e1d3', board: '#efe9d8', border: '#b6a386' },
+    { surfaceTheme: 'dark', table: '#192221', board: '#4a4d40', border: '#9b805a' },
+    { surfaceTheme: undefined, table: '#232825', board: '#5b5943', border: '#9b805a' },
+  ] as const)('paints the $surfaceTheme desk and board', ({ surfaceTheme, table, board, border }) => {
+    const { ctx, fills } = recordingContext()
+    const addColorStop = vi.fn()
+    const gradient = { addColorStop } as unknown as CanvasGradient
+    vi.spyOn(ctx, 'createLinearGradient').mockReturnValue(gradient)
+    const boardFrame = vi.fn()
+    vi.spyOn(ctx, 'strokeRect').mockImplementation((...rect) => boardFrame(ctx.strokeStyle, ...rect))
+    const shadow = vi.fn()
+    const fillRect = ctx.fillRect.bind(ctx)
+    vi.spyOn(ctx, 'fillRect').mockImplementation((...rect) => {
+      if (ctx.fillStyle === board) shadow(ctx.shadowColor, ctx.shadowBlur)
+      fillRect(...rect)
+    })
+
+    renderWorldView2D(ctx, filterWorldForAudience(world(), 'gm'), frame, { surfaceTheme })
+
+    if (surfaceTheme === undefined) {
+      expect(fills[0].color).toBe(gradient)
+      expect(addColorStop.mock.calls).toEqual([[0, '#38382f'], [0.55, table], [1, '#1b2020']])
+    } else expect(fills[0].color).toBe(table)
+    expect(fills[1].color).toBe(board)
+    expect(boardFrame).toHaveBeenCalledWith(border, -1000, -1000, 9000, 6500)
+    expect(shadow).toHaveBeenCalledWith(surfaceTheme === 'light' ? 'rgba(42, 36, 22, 0.14)' : 'transparent', surfaceTheme === 'light' ? 16 : 0)
+  })
+
+  it.each(['light', 'dark'] as const)('leaves the %s desk and board out of transparent rendering', surfaceTheme => {
+    const { ctx, fills } = recordingContext()
+    const doc = { ...world(), rooms: [], walls: [], props: [] }
+    renderWorldView2D(ctx, filterWorldForAudience(doc, 'gm'), frame, { surfaceTheme, transparentBackground: true, showGrid: false })
+    expect(fills).toEqual([])
+  })
+
+  it.each([
+    { surfaceTheme: 'light', grid: '#645746', selection: '#9a411d', hover: '#24635c', halo: 'rgba(255, 250, 237, 0.9)' },
+    { surfaceTheme: 'dark', grid: '#171c1b', selection: '#ffd17a', hover: '#f6e9cf', halo: 'rgba(25, 34, 33, 0.85)' },
+  ] as const)('keeps the grid and highlights legible on the $surfaceTheme surface', ({ surfaceTheme, grid, selection, hover, halo }) => {
+    const { ctx, strokes } = recordingContext()
+    renderWorldView2D(ctx, filterWorldForAudience(world(), 'gm'), frame, {
+      surfaceTheme, grid: { kind: 'square', sizeMm: 1000, originMm: { x: 0, y: 0 }, unit: 'm' }, selectedId: 'hall', hoveredId: 'table',
+      previewOverlay: { guide: { kind: 'grid', pointMm: { x: 1000, y: 1000 }, fromMm: { x: 2000, y: 2000 } } },
+    })
+    expect(strokes).toContainEqual(expect.objectContaining({ color: grid, alpha: 0.32 }))
+    for (const color of [selection, hover]) {
+      const index = strokes.findIndex(stroke => stroke.color === color)
+      expect(index).toBeGreaterThan(0)
+      expect(strokes[index - 1]).toMatchObject({ color: halo, path: strokes[index].path })
+    }
+    expect(strokes).toContainEqual(expect.objectContaining({ color: surfaceTheme === 'light' ? hover : '#adf1e4', dash: [5, 4] }))
+  })
+
+  it.each(['handDrawn', 'tea', 'lineArt'] as const)('keeps the %s palette independent of the surface theme', artStyle2D => {
+    const view = filterWorldForAudience(world(), 'gm')
+    view.environment.artStyle2D = artStyle2D
+    const paints = ([undefined, 'light', 'dark'] as const).map(surfaceTheme => {
+      const { ctx, fills, strokes } = recordingContext()
+      renderWorldView2D(ctx, view, frame, { surfaceTheme })
+      return { surface: fills.slice(0, 2), strokes }
+    })
+    expect(paints[1]).toEqual(paints[0])
+    expect(paints[2]).toEqual(paints[0])
+  })
+})
 
 describe('Canvas2D town roofs and symbols', () => {
   const packs = ['fantasy-medieval', 'fairytale-riverside', 'modern-urban', 'cyberpunk-industrial', 'cthulhu-investigation', 'ocean-archipelago']
@@ -735,7 +807,7 @@ function testEditor(options: Canvas2DEditorOptions, devicePixelRatio?: number, s
   })
   const doc = selectionWorld()
   const editor = new SceneweaveCanvas2DEditor(canvas as unknown as HTMLCanvasElement, {
-    ...options, view: filterWorldForAudience(doc, 'gm'), renderOptions: { showGrid: false, transparentBackground: true },
+    ...options, view: filterWorldForAudience(doc, 'gm'), renderOptions: { showGrid: false, transparentBackground: true, ...options.renderOptions },
   })
   function send(type: string, worldMm: PointMm, shiftKey = false, detail = 1, altKey = false, ctrlKey = false) {
     const px = worldMmToScreen(worldMm, editor.getViewport())
@@ -779,6 +851,23 @@ function testEditor(options: Canvas2DEditorOptions, devicePixelRatio?: number, s
   }
   return { editor, canvas, ctx, doc, host, fills, strokes, labels, send, tap, click, key, drag, touch, wheel, capture, resize, rect }
 }
+
+it.each([
+  { surfaceTheme: undefined, desk: '#192221' },
+  { surfaceTheme: 'light', desk: '#e7e1d3' },
+] as const)('redraws the editor when the surface theme changes from $surfaceTheme', ({ surfaceTheme, desk }) => {
+  const { editor, fills } = testEditor({ surfaceTheme, renderOptions: { transparentBackground: false } })
+  try {
+    expect(fills[0].color).toBe(desk)
+    for (const theme of [surfaceTheme === 'light' ? 'dark' : 'light', surfaceTheme ?? 'dark'] as const) {
+      fills.length = 0
+      editor.setSurfaceTheme(theme)
+      expect(fills.slice(0, 2).map(fill => fill.color)).toEqual(theme === 'light' ? ['#e7e1d3', '#efe9d8'] : ['#192221', '#4a4d40'])
+    }
+  } finally {
+    editor.dispose()
+  }
+})
 
 describe('Canvas2D overview zoom', () => {
   it.each([{ width: 1500, height: 980 }, { width: 320, height: 240 }])(

@@ -31,6 +31,47 @@ describe('fairytale riverside theme', () => {
     pack.disposeTextures()
   })
 
+  it('moves from peach dawn and sunlit noon to golden dusk and lantern-lit twilight', () => {
+    const pack = createFairytaleRiversidePack()
+    const dawn = pack.getAtmosphere('dawn', 'clear').lighting
+    const noon = pack.getAtmosphere('noon', 'clear').lighting
+    const dusk = pack.getAtmosphere('dusk', 'clear').lighting
+    const night = pack.getAtmosphere('night', 'clear').lighting
+    expect(dawn).toMatchObject({ skyHorizon: '#ffdbb8', fogColor: '#f7dec4' })
+    expect(noon).toMatchObject({ fogNearM: 46, fogFarM: 185, hemiGroundColor: '#dfd4ab', hemiIntensity: 1.72 })
+    expect(dusk).toMatchObject({ sunColor: '#ffaa5e', fogColor: '#f1c3a3', hemiGroundColor: '#e5a795' })
+    expect(night).toMatchObject({ skyTop: '#2a3660', hemiIntensity: .92, windowEmissiveColor: '#ffc86e' })
+    expect(noon.sunIntensity).toBeGreaterThan(dawn.sunIntensity)
+    expect(dawn.sunIntensity).toBeGreaterThan(dusk.sunIntensity)
+    expect(dusk.sunIntensity).toBeGreaterThan(night.sunIntensity)
+    expect(dusk.windowEmissiveIntensity).toBeGreaterThan(noon.windowEmissiveIntensity)
+    expect(night.windowEmissiveIntensity).toBeGreaterThan(dusk.windowEmissiveIntensity)
+    expect(night.pointLightMultiplier).toBeGreaterThan(dusk.pointLightMultiplier)
+  })
+
+  it('softens direct light in fog while keeping the warm dusk haze and fill', () => {
+    const pack = createFairytaleRiversidePack()
+    const clear = pack.getAtmosphere('dusk', 'clear')
+    const fog = pack.getAtmosphere('dusk', 'fog')
+    expect(fog.lighting).toMatchObject({ fogColor: '#f1c3a3', hemiGroundColor: '#e5a795' })
+    expect(fog.weather.fogDensityMultiplier).toBeGreaterThan(clear.weather.fogDensityMultiplier)
+    expect(fog.weather.sunMultiplier).toBeLessThan(clear.weather.sunMultiplier)
+    expect(fog.lighting.windowEmissiveIntensity).toBe(clear.lighting.windowEmissiveIntensity)
+  })
+
+  it('uses lightly weathered plaster and roofs with a turquoise brook palette', () => {
+    expect(createFairytaleRiversidePack()).toMatchObject({
+      renderRecipe: {
+        surface: {
+          wall: { relief: .30, staining: .10, moss: .08, importedWeight: 0 },
+          roof: { relief: .48, staining: .11, moss: .06, importedWeight: 0 },
+        },
+        grade: { coolAmbient: '#bdd4ff', warmSun: '#fff3ce', ambientOcclusion: .30 },
+      },
+      fluidStyle: { shallow: '#7cc6c6', deep: '#4189ad', foam: '#ecfaf2' },
+    })
+  })
+
   const streetProps: PropCategory[] = [
     'trestle-table', 'watch-table', 'bed', 'wooden-bench', 'stone-bench', 'counter-kitchen', 'stool',
     'tool-rack', 'grain-sack', 'tableware', 'barrel', 'crate', 'handcart', 'wooden-fence', 'grass-tuft', 'boulder',

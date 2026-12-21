@@ -15,7 +15,7 @@
 .sw-fill-seed label { display: flex; align-items: center; white-space: nowrap; }
 .sw-fill-mix { border-top: 1px solid var(--sw-line); padding-top: 9px; display: grid; gap: 8px; }
 .sw-fill-mix strong { color: var(--sw-gold); margin-right: auto; }
-.sw-fill-items { max-height: clamp(122px, 29dvh, 290px); overflow-y: auto; overscroll-behavior: contain; scrollbar-color: #786450 transparent; }
+.sw-fill-items { max-height: clamp(122px, 29dvh, 290px); overflow-y: auto; overscroll-behavior: contain; scrollbar-color: var(--sw-muted) transparent; }
 .sw-fill-items .sw-fill-line { min-height: 37px; border-bottom: 1px solid var(--sw-line); }
 .sw-fill-items .sw-catalog-preview { width: 32px; height: 32px; flex-shrink: 0; }
 .sw-fill-items span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -29,7 +29,7 @@
 .sw-fill-tip, .sw-fill .sw-modal-actions span { margin: 0; color: var(--sw-muted); line-height: 1.5; font-size: .78rem; }
 .sw-fill .sw-modal-actions { border-top: 1px solid var(--sw-line); padding: 10px 15px; gap: 8px; flex: none; }
 .sw-fill .sw-modal-actions > :first-child { flex: 1; }
-.sw-fill .sw-modal-actions [role="alert"] { color: #ffc5a3; font-size: .81rem; }
+.sw-fill .sw-modal-actions [role="alert"] { color: var(--sw-danger); font-size: .81rem; }
 @media (max-width: 790px) {
   .sw-fill-body { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .sw-fill-left .sw-map-preview { min-height: clamp(150px, 25dvh, 255px); }

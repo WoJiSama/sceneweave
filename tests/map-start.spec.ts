@@ -30,6 +30,7 @@ test('starts a 12 × 8 m map, adds a stable on the east wall and undoes the enti
   await width.fill('12')
   await dialog.getByLabel('深度（米）').fill('8')
   await dialog.getByRole('button', { name: '创建地图' }).click()
+  await page.getByRole('button', { name: '侧栏', exact: true }).click()
   const size = page.getByRole('button', { name: '扩大地图', exact: true })
   await expect(size).toHaveText('扩图 · 12 × 8 米')
   const canvas = page.getByLabel('编辑战术地图')

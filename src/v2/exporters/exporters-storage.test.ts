@@ -290,7 +290,7 @@ describe('v2 audience-filtered exporters', () => {
     light.minute = 1200
     expect(buildUvttDocument(player(), { colorFormat: 'rgba' }).environment.ambient_light).toBe('736f99ff')
     light.enabled = false
-    expect(buildScene3DBundle(player()).environment).toEqual({ ...sampleWorld().environment, effectiveWeathering: 'weathered' })
+    expect(buildScene3DBundle(player()).environment).toEqual({ ...sampleWorld().environment, effectiveWeathering: 'lived-in' })
     expect(buildUvttDocument(player()).environment.ambient_light).toBe('ffa089b4')
     expect(doc.environment.timeOfDay).toBe('dusk')
   })
@@ -326,7 +326,7 @@ describe('v2 audience-filtered exporters', () => {
     expect(buildScene3DBundle(filterWorldForAudience(doc, 'player')).paths[0].railing).toBe(true)
   })
 
-  it.each([['fantasy-medieval', 'weathered'], ['modern-urban', 'lived-in']])('resolves legacy %s wear without adding optional overrides', (packId, effectiveWeathering) => {
+  it.each([['fairytale-riverside', 'clean'], ['fantasy-medieval', 'lived-in'], ['modern-urban', 'lived-in'], ['cthulhu-investigation', 'weathered']])('resolves legacy %s wear without adding optional overrides', (packId, effectiveWeathering) => {
     const doc = sampleWorld()
     doc.packId = packId
     const bundle = buildScene3DBundle(filterWorldForAudience(doc, 'player'))

@@ -109,6 +109,7 @@ test('imports a tagged custom door in Home Asset Library and uses it alongside C
   await chooseMapTool(page, '门')
   await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.35)
 
+  await page.getByRole('button', { name: '编辑属性', exact: true }).click()
   const inspector = page.getByRole('complementary', { name: '对象属性' })
   await expect(inspector).toContainText('所选门')
   await expect(inspector.getByLabel('上锁', { exact: true })).toBeVisible()

@@ -67,6 +67,7 @@ test('round tower drag, cancellation, one-step undo and real upstairs', async ({
   await button(page, '重做').click()
   expect((await blueprint(page)).rooms).toEqual(grown.rooms)
   await drag(page, handle(page, 'height'), 0, -134)
+  await button(page, '编辑属性').click()
   const count = page.getByRole('combobox', { name: '外观层数', exact: true })
   expect(Number(await count.inputValue())).toBeGreaterThan(1)
   await button(page, '将第 2 层转为可编辑室内').click()
@@ -85,6 +86,7 @@ test('a room stretches, changes a face and pins one attachment without editing i
   expect(after.rooms[0].polygonMm).not.toEqual(start.rooms[0].polygonMm)
   await button(page, '撤销').click()
   expect((await blueprint(page)).rooms).toEqual(start.rooms)
+  await button(page, '编辑属性').click()
   await button(page, '立面').click()
   await handle(page, 'face-1').click()
   await page.getByRole('combobox', { name: '本面立面', exact: true }).selectOption('shopfront')
@@ -248,6 +250,7 @@ test('the plan and sandbox share one snapped rotation and one free rotation, inc
 test('adjusting a roof component in 3D updates the same pinned piece in 2D', async ({ page }) => {
   allowLongThreeSequence(page, 4)
   await draw(page, false)
+  await button(page, '编辑属性').click()
   await page.getByRole('checkbox', { name: '烟囱', exact: true }).check()
   await button(page, '构件').click()
   const chimney = 'attachment-auto:chimney'

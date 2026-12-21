@@ -65,13 +65,13 @@ vec3 fluidWaves(vec2 path, vec2 dx, vec2 dy, int band) {
 
 vec4 fluidMirrorColor(vec2 tilt, float viewHeight) {
   vec4 base = fluidMirrorProject * vec4(vFluidWorld, 1.0);
-  vec2 offset = tilt * (0.030 + 0.075 * fluidMirrorStyle.y) * (0.6 + 0.4 * max(base.w, 0.0));
+  vec2 offset = tilt * (0.012 + 0.027 * fluidMirrorStyle.y) * (0.6 + 0.4 * max(base.w, 0.0));
   vec4 clip = base + fluidMirrorProject * vec4(offset.x, 0.0, offset.y, 0.0);
   if (base.w <= 0.0 || clip.w <= 0.0) return vec4(0.0);
   vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
   float border = min(min(uv.x, uv.y), 1.0 - max(uv.x, uv.y));
-  float edge = smoothstep(0.002, 0.055, border);
-  float horizon = smoothstep(0.005, 0.10, viewHeight);
+  float edge = smoothstep(0.002, 0.042, border);
+  float horizon = smoothstep(0.002, 0.036, viewHeight);
   return vec4(texture2D(fluidMirrorMap, clamp(uv, vec2(0.0), vec2(1.0))).rgb, edge * horizon);
 }
 
@@ -199,17 +199,18 @@ vec3 fLight = max(vec3(0.016), (reflectedLight.indirectDiffuse / fBase + fDirect
 float fLit = clamp(dot(fLight, vec3(0.2126, 0.7152, 0.0722)), 0.02, 1.35);
 float fSun = clamp(dot(fDirect, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.15);
 vec3 fReflect = reflect(-fView, fWorldNormal);
-vec3 fSky = mix(fluidSkyHorizon, fluidSkyTop, smoothstep(0.0, 0.82, fReflect.y)) * (0.23 + 0.72 * fLit);
-float fFresnel = 0.032 + 0.82 * pow(1.0 - clamp(dot(fWorldNormal, fView), 0.0, 1.0), 4.0);
-if (fluidMirrorWeight > 0.0 && fluidDebug < 0.5 && fView.y > 0.0) {
-  vec4 mirrored = fluidMirrorColor(fTilt, fView.y);
-  float coverage = mirrored.a * fluidMirrorWeight;
-  fSky = mix(fSky, mirrored.rgb, coverage);
-  fFresnel = mix(fFresnel, max(fFresnel, 0.44 * (1.0 - fView.y * fView.y)), coverage);
+bool fWater = fluidLiquid < 0.5;
+float fSkyLight = fWater ? 0.46 + 0.54 * fLit : 0.23 + 0.72 * fLit;
+vec3 fSky = mix(fluidSkyHorizon, fluidSkyTop, smoothstep(0.0, 0.82, fReflect.y)) * fSkyLight;
+float fFresnel = 0.032 + 0.82 * pow(1.0 - clamp(dot(fWorldNormal, fView), 0.0, 1.0), fWater ? 3.4 : 4.0);
+vec4 fMirror = vec4(0.0);
+if (fWater && fluidMirrorWeight > 0.0 && fluidDebug < 0.5 && fView.y > 0.0) {
+  fMirror = fluidMirrorColor(fTilt, fView.y);
+  fMirror.a *= fluidMirrorWeight;
 }
 float fTravel = fDepth / max(0.38, fView.y);
 float fOptical = pow(max(0.015, opacity), 1.25);
-vec3 fAbsorb = vec3(5.4, 3.07, 2.68) * fOptical;
+vec3 fAbsorb = (fWater ? vec3(4.5, 2.38, 1.98) : vec3(5.4, 3.07, 2.68)) * fOptical;
 vec3 fBedColor = vec3(0.0);
 float fCaptured = 0.0;
 #ifdef SCENEWEAVE_FLUID_HIGH
@@ -248,21 +249,41 @@ float fCrest = dot(fWave, vec3(0.72, 0.52, 0.50));
 float fSparkle = smoothstep(0.48, 0.77, fCrest) * fActive * fluidResponse.y;
 float fLace = (1.0 - smoothstep(0.008, 0.049, abs(fWave.z - fWave.x * 0.065 - 0.11)))
   * smoothstep(0.12, 0.39, fWave.y) * fActive * fluidResponse.y;
-float fBankFoam = fShoreFactor * smoothstep(0.023, 0.16, fDepth)
-  * (1.0 - smoothstep(0.08, 0.32, fDepth)) * smoothstep(0.02, 0.44, fBandSpeed);
-float fFoam = max(fWake * 1.7, fBankFoam * 0.43) * smoothstep(-0.22, 0.54, fWave.y + fWave.z + 0.10)
+float fBankFoam = fShoreFactor * smoothstep(0.023, 0.16, fDepth) * (1.0 - smoothstep(0.08, 0.32, fDepth))
+  * (1.0 - smoothstep(0.10, 0.46, fShoreDistance)) * smoothstep(0.05, 0.53, fBandSpeed);
+float fFoam = max(fWake * 1.7, fBankFoam * 0.32) * smoothstep(-0.22, 0.54, fWave.y + fWave.z + 0.10)
   * smoothstep(0.004, 0.045, fDepth) * fluidResponse.z;
+if (fWater) fLace *= mix(0.30, 0.74, smoothstep(0.06, 0.59, fBandSpeed));
 vec3 fGlints = fluidFoamColor * (fLit * (0.047 * max(0.0, fCrest) * fActive * fluidResponse.y
-  + 0.135 * fLace + 0.43 * fFoam + 0.46 * fRainRing) + fSun * 0.96 * fSparkle);
+  + 0.135 * fLace + 0.43 * fFoam + 0.46 * fRainRing) + (fWater ? 0.0 : fSun * 0.96 * fSparkle));
+#if NUM_DIR_LIGHTS > 0
+  if (fWater && fluidDebug < 0.5) {
+    vec3 sunColor = directionalLights[0].color;
+    float daylight = smoothstep(-0.20, 0.15, sunColor.r - sunColor.b) * smoothstep(0.03, 0.30, fSun);
+    float alignment = max(0.0, dot(mat3(viewMatrix) * fReflect, directionalLights[0].direction));
+    float tips = smoothstep(0.24, 0.59, fCrest) * fActive * fluidResponse.y;
+    float sparkle = tips * (0.12 + 0.36 * pow(alignment, 40.0) + 0.72 * pow(alignment, 104.0));
+    fGlints += vec3(1.0, 0.94, 0.78) * (daylight * sparkle);
+  }
+#endif
 // Preserve the silhouette of a bridge even over a very bright riverbed.
 float fDeckShade = 1.0 - 0.28 * (1.0 - smoothstep(0.015, 0.18, fSun)) * smoothstep(0.25,0.74,fLit);
-fSky *= fDeckShade;
 fBedColor *= fDeckShade;
 fVolume *= (1.0 + fWave.z * fActive * 0.19) * fDeckShade;
+vec3 fReflection = fSky * (fFresnel * fDeckShade);
+if (fMirror.a > 0.0) {
+  float grazing = 1.0 - clamp(fView.y, 0.0, 1.0);
+  float depthFade = mix(0.76, 1.0, smoothstep(0.025, 0.42, fDepth));
+  float fresnel = max(fFresnel, (0.18 + 0.77 * pow(grazing, 1.45)) * depthFade);
+  // The mirror already contains scene lighting, including emissive windows and lamps.
+  fReflection = mix(fReflection, fMirror.rgb * fresnel, fMirror.a);
+  fFresnel = mix(fFresnel, fresnel, fMirror.a);
+}
 float fAlpha = 1.0 - fVisibility * (1.0 - fFresnel);
-vec3 fTop = mix(fVolume, fSky, fFresnel) + fGlints + totalSpecular * 0.35;
+vec3 fSurfaceLight = fReflection + fGlints + totalSpecular * 0.35;
+vec3 fTop = fVolume * (1.0 - fFresnel) + fSurfaceLight;
 if (fCaptured > 0.0) {
-  vec3 refracted = mix(fBedColor * fClear + fVolume * (1.0 - fClear), fSky, fFresnel) + fGlints + totalSpecular * 0.35;
+  vec3 refracted = (fBedColor * fClear + fVolume * (1.0 - fClear)) * (1.0 - fFresnel) + fSurfaceLight;
   fTop = mix(fTop, refracted, fluidRefraction * fCaptured);
   fAlpha = mix(clamp(fAlpha + 0.24 * fFoam, 0.0, 1.0), 1.0, fluidRefraction * fCaptured);
 } else {

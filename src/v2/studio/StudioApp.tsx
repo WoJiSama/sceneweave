@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ExtensionRegistry, WorldDocumentV2, WorldStore } from '@sceneweave/core'
 import type { MiniaturePreset } from '@sceneweave/pack-miniatures'
 import type { createMiniatureLibrary, createProjectStorage, MapArchiveScope, MapDirectoryImportV2, MapLinkV2, MapLocationV2, StoredMiniature } from '@sceneweave/storage'
@@ -14,6 +14,7 @@ import { DEFAULT_CREATION_THEME, type CreationThemeId } from './pack-registry.js
 import { readShowcaseBytes, riversideShowcaseThemes, showcases, showcaseUrl, type ShowcaseProgress } from './studio-showcases.js'
 import type { UnderlayMapDraft } from './underlay-import.js'
 import type { UvttMap } from './uvtt-import.js'
+import { applyUiTheme, readUiTheme, writeUiTheme, type UiTheme } from './ui-theme.js'
 import './studio-home.css'
 import type { StudioSaveStatus } from './StudioWorkspace.js'
 
@@ -69,6 +70,7 @@ async function withMiniatureLibrary<T>(action: (library: ReturnType<typeof creat
 const saveDelayMs = 600
 const cachedMapLimit = 2
 const lastMapKey = 'sceneweave.last-opened-map.v2'
+const autoResumeKey = 'sceneweave.v2.auto-resume'
 const blankNames: Record<BlankStarterKey, string> = { outdoor: '空白野外', indoor: '空白室内' }
 
 interface WorkspaceSession {
@@ -138,6 +140,10 @@ function readLastMapId() {
   try { return localStorage.getItem(lastMapKey) } catch { return null }
 }
 
+function readAutoResume() {
+  try { return localStorage.getItem(autoResumeKey) === 'true' } catch { return false }
+}
+
 function hasUnsavedChanges(active: WorkspaceSession) {
   return active.pending !== null || (active.saved ?? active.preview) !== active.store.getSnapshot()
 }
@@ -167,8 +173,9 @@ export async function loadShowcase(key: StarterShowcaseKey, report?: (progress: 
   const riversideTheme = riversideShowcaseThemes[key]
   if (riversideTheme) {
     const { generateProceduralWorld } = await import('@sceneweave/generators')
-    return generateProceduralWorld({ name, archetype: 'street', packId: riversideTheme, size: 'medium', seed: 852,
+    const doc = generateProceduralWorld({ name, archetype: 'street', packId: riversideTheme, size: 'medium', seed: 852,
       streetLayout: 'terraced', depth: 'detailed', timeOfDay: 'noon', weather: 'clear' })
+    return { ...doc, environment: { ...doc.environment, stageMode: 'landscape' } }
   }
   const cached = cache?.get(key)
   if (cached) return (await loadStorage()).importProjectArchiveV2(cached)
@@ -213,6 +220,14 @@ async function withProjectLock<T>(id: string, action: () => Promise<T>): Promise
 }
 
 export function StudioApp() {
+  const [uiTheme, setUiTheme] = useState(readUiTheme)
+  useLayoutEffect(() => applyUiTheme(uiTheme), [uiTheme])
+
+  function changeUiTheme(theme: UiTheme) {
+    setUiTheme(theme)
+    writeUiTheme(theme)
+  }
+
   const [temporaryStorage, setTemporaryStorage] = useState(false)
   const storageRef = useRef<Promise<ReturnType<typeof createProjectStorage>> | undefined>(undefined)
   const getStorage = useCallback(() => {
@@ -249,11 +264,22 @@ export function StudioApp() {
   const saveStatus: StudioSaveStatus = temporaryStorage && writeStatus.kind === 'saved'
     ? { kind: 'temporary' } : writeStatus
   const [lastMapId, setLastMapId] = useState(readLastMapId)
+  const [autoResume, setAutoResume] = useState(readAutoResume)
+  const autoResumed = useRef(false)
   const [homeModal, setHomeModal] = useState<HomeModal | null>(null)
   const inOperation = useRef(false)
   const visitedShortcut = useRef<string | null>(null)
   const openedMaps = useRef(new Map<string, WorkspaceSession>())
   const session = screen.kind === 'workspace' ? screen.session : null
+  const maps = directory.maps.filter(map => map.packId !== 'miniatures')
+  const recentMap = maps.find(map => map.id === lastMapId) ?? maps[0]
+
+  function changeAutoResume(enabled: boolean) {
+    // Apply preference changes on the next startup.
+    autoResumed.current = true
+    setAutoResume(enabled)
+    try { localStorage.setItem(autoResumeKey, String(enabled)) } catch { /* Storage may be disabled. */ }
+  }
 
   const remember = useCallback((summary: MapSummaryV2) => {
     setDirectory(current => ({
@@ -591,14 +617,21 @@ export function StudioApp() {
     runHomeTask('正在加载棋子工坊…', () => newMiniature(preset))
   }
 
-  async function openStoredMap(id: string, active?: WorkspaceSession) {
+  const openStoredMap = useCallback(async (id: string, active?: WorkspaceSession) => {
     const doc = await directoryStorage.loadProject(id)
     if (!doc || (active && doc.packId === 'miniatures')) throw new Error('找不到这张本地地图。')
     const next = await makeSession(doc, true, directory.maps.find(map => map.id === id)?.containerId ?? null)
     if (active && !(await flush(active))) return
     setBusyLabel(doc.packId === 'miniatures' ? '正在打开棋子工坊…' : '正在打开工作区…')
     activate(next)
-  }
+  }, [activate, directory.maps, directoryStorage, flush, makeSession])
+
+  useEffect(() => {
+    if (session || !autoResume || autoResumed.current || inOperation.current || busyLabel || homeModal
+      || homeTab !== 'maps' || shortcutScene(window.location) || !recentMap) return
+    autoResumed.current = true
+    runHomeTask('正在恢复上次地图…', () => openStoredMap(recentMap.id))
+  }, [autoResume, busyLabel, homeModal, homeTab, openStoredMap, recentMap, runHomeTask, session])
 
   async function followMapLink(active: WorkspaceSession, linkId: string) {
     const [storage, { resolveMapLocation }] = await Promise.all([getStorage(), loadStorage()])
@@ -779,6 +812,7 @@ export function StudioApp() {
     const origin = screen.kind === 'workspace' ? screen.workshopOrigin : undefined
     const isMiniature = session.store.getSnapshot().packId === 'miniatures'
     const goHome = (discardConflict: boolean) => runHomeTask('正在返回首页…', async () => {
+      autoResumed.current = true
       if (discardConflict || await flush(session)) {
         if (discardConflict) openedMaps.current.delete(session.store.getSnapshot().id)
         const tab = isMiniature ? 'tokens' : 'maps'
@@ -865,6 +899,7 @@ export function StudioApp() {
     }
     return <>
       <StudioWorkspace key={activeId} loading="正在打开工作区…" onBack={leave} store={session.store} saveStatus={saveStatus} atlas={atlas}
+        uiTheme={uiTheme} onChangeUiTheme={changeUiTheme}
         innPractice={screen.kind === 'workspace' && screen.innPractice}
         startIn3D={screen.kind === 'workspace' && screen.startIn3D}
         onHome={leave} onRetrySave={() => { void flush(session) }}
@@ -876,10 +911,9 @@ export function StudioApp() {
     </>
   }
 
-  const maps = directory.maps.filter(map => map.packId !== 'miniatures')
-  const recentMap = maps.find(map => map.id === lastMapId) ?? maps[0]
   return <>
     <StudioHome tab={homeTab} gallery={gallery} onChangeGallery={setGallery}
+      uiTheme={uiTheme} onChangeUiTheme={changeUiTheme} autoResume={autoResume} onChangeAutoResume={changeAutoResume}
       temporaryStorage={temporaryStorage} onChangeTab={changeHomeTab} directory={{
       directory, containerId, onChangeContainer: setContainerId, onEdit: editDirectory,
       onOpenMap: id => runHomeTask('正在读取本地地图…', () => openStoredMap(id)),

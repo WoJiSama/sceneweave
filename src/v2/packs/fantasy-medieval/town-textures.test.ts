@@ -56,7 +56,7 @@ describe('fantasy town surfaces', () => {
   it('uses the same noon lighting for town surfaces and other scenes', () => {
     const { getAtmosphere } = createFantasyMedievalPack()
     const base = getAtmosphere('noon', 'clear')
-    expect(base.lighting).toMatchObject({ exposure: 1.02, fogNearM: 38, fogFarM: 145 })
+    expect(base.lighting).toMatchObject({ exposure: 1.04, fogNearM: 44, fogFarM: 175 })
     expect(getAtmosphere('noon', 'clear', { townSurface: true })).toEqual(base)
     expect(getAtmosphere('noon', 'clear', { townSurface: false })).toEqual(base)
     expect(getAtmosphere('noon', 'rain', { townSurface: true })).toEqual(getAtmosphere('noon', 'rain'))

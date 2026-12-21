@@ -96,6 +96,29 @@ describe('procedural surface detail', () => {
     tracker.disposeAll()
   })
 
+  it('anchors plaster and stone grounding to the assigned elevation and weights imported finishes', () => {
+    const tracker = new ResourceTracker()
+    const source = new THREE.MeshStandardMaterial()
+    try {
+      for (const [kind, index] of [['wall', 0], ['stone', 1], ['roof', 3]] as const) {
+        const detail = attachSurfaceDetail(source, tracker, { kind, elevationMm: 2350, imported: true, recipe })
+        const shader = thisShader(detail)
+        expect(shader.uniforms.swDetailPlacement.value.toArray()).toEqual([2.35, index, 0, 0])
+        expect(shader.uniforms.swDetailRecipe.value.toArray()).toEqual([.7, .6, .5, .18])
+        expect(shader.fragmentShader).toContain('swDetailWorld.y - swDetailPlacement.x')
+        expect(shader.fragmentShader).toContain('smoothstep(0.05,0.55,groundLine)')
+        expect(shader.fragmentShader).toContain('ceramic * firing')
+        expect(shader.fragmentShader).toContain('mix(diffuseColor.rgb,paint,effective)')
+        expect(attachSurfaceDetail(source, tracker, {
+          kind, elevationMm: 2350, imported: true, recipe: { ...recipe, importedWeight: 0 },
+        })).toBe(source)
+      }
+    } finally {
+      tracker.disposeAll()
+      source.dispose()
+    }
+  })
+
   it('shares programs across material parameters, trackers and water layers while keeping their uniforms separate', () => {
     const a = new ResourceTracker(), b = new ResourceTracker()
     const source = new THREE.MeshStandardMaterial()

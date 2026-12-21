@@ -196,6 +196,7 @@ if (swDetailFrame.x > 0.0) {
   float ceramic = 1.0 - step(0.1,abs(kind - 3.0));
   float terrain = step(3.5,kind);
   float stone = max(terrain, 1.0 - step(0.1,abs(kind - 1.0)));
+  float masonry = 1.0 - step(1.5,kind);
   vec4 grain = swDetailSample(swDetailWorld * (0.59 + kind * 0.06), weights);
   float weather = grain.b;
   float relief = mix(grain.r - 0.5, (grain.g - 0.46) * 0.64 + (grain.r - 0.5) * 0.36, stone);
@@ -218,6 +219,10 @@ if (swDetailFrame.x > 0.0) {
   float groundLine = swDetailWorld.y - swDetailPlacement.x;
   float capillary = (1.0 - smoothstep(0.10, 0.68 + weather * 0.35, groundLine))
     * smoothstep(-0.22,-0.05,groundLine) * (1.0 - up * 0.8);
+  float wallFace = masonry * (1.0 - smoothstep(0.15,0.72,up));
+  float wallBase = wallFace * (1.0 - smoothstep(0.05,0.55,groundLine))
+    * (0.82 + 0.18 * weather) * swDetailRecipe.y;
+  capillary *= 1.0 - wallFace * 0.48;
   float nearWater = swDetailShore(swDetailWorld);
   float wet = clamp(max(nearWater,capillary * (0.54 + weather * 0.46))
     * swDetailRecipe.y * (0.78 + swDetailFrame.z + swDetailFrame.w * 0.25),0.0,1.0);
@@ -225,7 +230,15 @@ if (swDetailFrame.x > 0.0) {
   float moss = clamp((wet * 1.12 + cliff * crease * 0.5) * mottling * swDetailRecipe.z,0.0,1.0);
   float oxide = max(ceramic, metalnessFactor * 0.72) * swDetailRecipe.y
     * smoothstep(0.63,0.91,weather + grain.r * 0.24);
+  float mineral = (grain.r - 0.5) * 0.62 + (weather - 0.5) * 0.38;
+  relief += masonry * mineral * 0.24;
   vec3 paint = diffuseColor.rgb * (1.0 + relief * 0.16 * swDetailRecipe.x);
+  paint *= 1.0 + masonry * mineral * swDetailRecipe.x * vec3(0.10,0.11,0.13);
+  paint *= 1.0 - wallBase * vec3(0.085,0.14,0.18);
+  // Mineral firing varies the hue over broad patches and across nearby courses.
+  float firing = (weather - 0.5) * 0.72 + (grain.a - 0.5) * 0.28;
+  paint *= 1.0 + ceramic * firing * (swDetailRecipe.x * 0.34 + swDetailRecipe.y * 0.66)
+    * vec3(0.22,0.025,-0.23);
   float luminance = dot(paint, vec3(0.2126,0.7152,0.0722));
   vec3 strata = mix(vec3(luminance * (0.62 + 0.38 * band)), paint, 0.32);
   paint = mix(paint, strata, cliff * swDetailRecipe.x * (0.56 + crease * 0.28));

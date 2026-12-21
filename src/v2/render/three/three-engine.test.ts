@@ -877,12 +877,16 @@ describe('buildTerrain', () => {
     tracker.disposeAll()
   })
 
-  it('adds a 0.6 m display margin around interior scenes', () => {
+  it('keeps the interior display margin and deck offset with a slimmer plinth', () => {
     const tracker = new ResourceTracker()
     const { group } = buildTerrain(fixtureView({ rooms: [room] }), mockPack(), tracker)
-    const plinth = new THREE.Box3().setFromObject(group.getObjectByName('diorama-plinth')!)
-    expect(plinth.getSize(new THREE.Vector3()).toArray()).toEqual([expect.closeTo(13.2), expect.closeTo(0.65), expect.closeTo(13.2)])
-    expect(plinth.max.y).toBeLessThan(0)
+    const board = group.getObjectByName('diorama-plinth')!
+    const plinth = new THREE.Box3().setFromObject(board)
+    expect(plinth.getSize(new THREE.Vector3()).toArray()).toEqual([expect.closeTo(13.2), expect.closeTo(0.40), expect.closeTo(13.2)])
+    expect(plinth.max.y).toBeCloseTo(-0.004, 6)
+    expect(new THREE.Box3().setFromObject(meshNamed(board, 'plinth-body')).getSize(new THREE.Vector3()).y).toBeCloseTo(0.30)
+    expect((meshNamed(board, 'plinth-upper-edge').material as THREE.MeshStandardMaterial).color.getHexString()).toBe('8f806e')
+    expect((meshNamed(board, 'plinth-walnut-trim').material as THREE.MeshStandardMaterial).color.getHexString()).toBe('6a5646')
     tracker.disposeAll()
   })
 })
@@ -1052,6 +1056,7 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
   let renderTarget: THREE.WebGLRenderTarget | null = null
   const renderer = {
     domElement: canvas, shadowMap: {}, renderLists: { dispose: vi.fn() },
+    toneMapping: THREE.NoToneMapping, toneMappingExposure: 1, outputColorSpace: THREE.SRGBColorSpace,
     info: { render: { frame: 0, triangles: 0, calls: 0 }, memory: { geometries: 0, textures: 0 } },
     getPixelRatio: () => pixelRatio, setPixelRatio: (ratio: number) => { pixelRatio = ratio }, setSize: vi.fn(),
     extensions: { has: vi.fn((_extension: string) => false) },
@@ -2408,7 +2413,9 @@ describe('interactive viewport edits', () => {
 
   it('drapes the blank floor, blades and plinth over the first cut, then restores them on cancel and capture', () => {
     const { engine, renderer, tick, settle } = interactiveEngine()
-    const view = filterWorldForAudience(createBlankMapProject({ widthMm: 12000, heightMm: 12000 }), 'gm')
+    const doc = createBlankMapProject({ widthMm: 12000, heightMm: 12000 })
+    doc.environment.stageMode = 'plinth'
+    const view = filterWorldForAudience(doc, 'gm')
     const draft = sculptedView(() => -400).floor.heightfield
     try {
       engine.loadView(view, mockPack())
@@ -3481,6 +3488,82 @@ describe('SceneweaveThreeEngine extension layers', () => {
 })
 
 describe('SceneweaveThreeEngine rendering budgets', () => {
+  it('uses Neutral tone mapping for direct and composited frames and vignettes only the viewport', () => {
+    const { engine, renderer, frame } = createTestEngine()
+    const view = fixtureView()
+    try {
+      engine.loadView(view, mockPack())
+      const scene = engine.getExportSceneRoot()!.parent!
+      expect(renderer.toneMapping).toBe(THREE.NeutralToneMapping)
+      expect(renderer.outputColorSpace).toBe(THREE.SRGBColorSpace)
+      expect(renderer.render.mock.lastCall![0]).toBe(scene)
+      expect(renderer.setRenderTarget).not.toHaveBeenCalled()
+
+      renderer.extensions.has.mockReturnValue(true)
+      engine.setEnvironment({ ...view.environment, visuals3D: { color: { warmth: 5 } } })
+      renderer.render.mockClear()
+      frame(16)
+      const [[world], [composite]] = renderer.render.mock.calls
+      expect(world).toBe(scene)
+      expect(renderer.getRenderTarget()).toBeNull()
+      expect(renderer.toneMapping).toBe(THREE.NeutralToneMapping)
+      const material = (composite.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>).material
+      expect(material.toneMapped).toBe(true)
+      expect(material.fragmentShader).toContain('#include <tonemapping_fragment>')
+      expect(material.uniforms.vignette.value).toBe(true)
+      engine.capturePng()
+      expect(material.uniforms.vignette.value).toBe(false)
+    } finally { engine.dispose() }
+  })
+
+  it('eases Medieval daylight into cool grim mist and boosts warm lanterns and windows', () => {
+    const { engine, renderer, frame } = createTestEngine()
+    const view = fixtureView({ packId: 'fantasy-medieval', walls: [frontWall], rooms: [room], buildings: [building],
+      lights: [{ id: 'lantern', floorId: 'floor', positionMm: { x: 3000, y: 3000 }, elevationMm: 1400,
+        color: '#ffae59', intensity: 2500, radiusMm: 4500, visibility: 'public' }],
+      environment: { ...fixtureView().environment, mood: 'bright', weathering: 'lived-in' },
+    })
+    // Use one daylight preset for both moods to exercise only the renderer's mood shaping.
+    const pack = mockPack({ id: view.packId })
+    try {
+      engine.loadView(view, pack)
+      engine.setCameraPreset('street')
+      frame(16)
+      const root = engine.getExportSceneRoot()!
+      const scene = root.parent as THREE.Scene
+      const sun = scene.getObjectByProperty('type', 'DirectionalLight') as THREE.DirectionalLight
+      const hemi = scene.getObjectByProperty('type', 'HemisphereLight') as THREE.HemisphereLight
+      const fog = scene.fog as THREE.Fog
+      const window = meshNamed(root, 'window-pane').material as THREE.MeshStandardMaterial
+      const lantern = (scene.getObjectsByProperty('type', 'PointLight') as THREE.PointLight[])
+        .find(light => light.color.getHexString() === 'ffae59')!
+      const brightLantern = lantern.intensity
+      expect(brightLantern).toBeGreaterThan(0)
+      expect(sun.shadow.radius).toBe(2.6)
+      expect(hemi.intensity).toBeCloseTo(lighting.hemiIntensity * 1.06)
+      expect(renderer.toneMappingExposure).toBeCloseTo(lighting.exposure * 1.03)
+      expect(fog.near).toBeCloseTo(lighting.fogNearM * 1.12)
+      expect(fog.far).toBeCloseTo(lighting.fogFarM * 1.18)
+      expect(fog.color.getHexString()).toBe(lighting.fogColor.slice(1))
+      expect(window.emissiveIntensity).toBeCloseTo(lighting.windowEmissiveIntensity)
+
+      engine.setEnvironment({ ...view.environment, mood: 'grim' })
+      expect(engine.getExportSceneRoot()).toBe(root)
+      expect(sun.intensity).toBeCloseTo(lighting.sunIntensity)
+      frame(116)
+      expect(sun.intensity).toBeLessThan(lighting.sunIntensity)
+      expect(sun.intensity).toBeGreaterThan(lighting.sunIntensity * 0.68)
+      for (let i = 2; i <= 40; i++) frame(16 + i * 100)
+      expect(sun.intensity).toBeCloseTo(lighting.sunIntensity * 0.68)
+      expect(fog.near).toBeCloseTo(lighting.fogNearM * 0.78)
+      expect(fog.far).toBeCloseTo(lighting.fogFarM * 0.80)
+      expect(fog.color.getHex()).toBe(new THREE.Color(lighting.fogColor).lerp(new THREE.Color('#798a9f'), 0.42).getHex())
+      expect(hemi.groundColor.getHex()).toBe(new THREE.Color(lighting.hemiGroundColor).lerp(new THREE.Color('#596272'), 0.32).getHex())
+      expect(lantern.intensity).toBeCloseTo(brightLantern * 1.50)
+      expect(window.emissiveIntensity).toBeCloseTo(lighting.windowEmissiveIntensity * 1.48)
+    } finally { engine.dispose() }
+  })
+
   it('maintains a press trail across a prop drag, recovers it, and clears it for the next audience', () => {
     const { engine, frame } = createTestEngine(), pack = mockPack()
     const prop: PropV2 = { ...testProp, elevationMm: 0, positionMm: { x: 3000, y: 3000 }, visibility: 'gm' }
@@ -3802,7 +3885,7 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
       engine.setCameraPreset('street')
       frame(16)
       const scene = engine.getExportSceneRoot()!.parent as THREE.Scene
-      expect((scene.fog as THREE.Fog).far).toBeCloseTo(lighting.fogFarM / 3)
+      expect((scene.fog as THREE.Fog).far).toBeCloseTo(lighting.fogFarM * 1.18 / 3)
       expect(renderer.setRenderTarget).not.toHaveBeenCalled()
       expect(engine.getRenderMetrics()).not.toHaveProperty('volumetricFog')
     } finally { engine.dispose() }
@@ -4160,8 +4243,8 @@ describe('large 3D maps', () => {
       engine.setCameraPreset('street')
       frame(16)
       expect(camera.near).toBeCloseTo(0.05)
-      expect(fog.near).toBeCloseTo(lighting.fogNearM)
-      expect(fog.far).toBeCloseTo(lighting.fogFarM)
+      expect(fog.near).toBeCloseTo(lighting.fogNearM * 1.12)
+      expect(fog.far).toBeCloseTo(lighting.fogFarM * 1.18)
     } finally { engine.dispose() }
   })
 

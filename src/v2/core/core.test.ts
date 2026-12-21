@@ -4,7 +4,8 @@ import { WorldStore } from './commands.js'
 import type { ExporterPlugin, ThemePack3D } from './pack.js'
 import { PackRegistry } from './registry.js'
 import { sameJsonValue } from './safe-json.js'
-import { parseWorldBlueprint, serializeWorldBlueprint } from './validate.js'
+import { environmentSchema, parseWorldBlueprint, serializeWorldBlueprint } from './validate.js'
+import { ATMOSPHERE_MOODS, defaultWeatheringForPack, moodEnvironmentPatch, resolveMood, resolveWeathering } from './world.js'
 import type { LightV2, OpeningV2, PointMm, PropV2, ResolvedMaskPolygonV2, WallV2, WorldDocumentV2 } from './world.js'
 
 const floorId = 'ground'
@@ -228,6 +229,96 @@ describe('world blueprints', () => {
     expect(() => parseWorldBlueprint({ ...doc, schemaVersion: 3 })).toThrow()
     expect(() => parseWorldBlueprint({ ...doc, props: [prop('fractional', 0.5)] })).toThrow()
     expect(() => parseWorldBlueprint({ ...doc, walls: [wall('wrong', ['lobby'], [opening('door', 500)])] })).toThrow(/containing wall/)
+  })
+})
+
+describe('atmosphere mood and weathering', () => {
+  it('accepts and round-trips the four moods through the environment schema', () => {
+    expect(ATMOSPHERE_MOODS).toEqual(['bright', 'warm', 'grim', 'night'])
+    for (const mood of ATMOSPHERE_MOODS) {
+      const doc = world()
+      doc.environment.mood = mood
+      expect(environmentSchema.parse(doc.environment)).toStrictEqual(doc.environment)
+      expect(parseWorldBlueprint(serializeWorldBlueprint(doc)).environment).toStrictEqual(doc.environment)
+    }
+  })
+
+  it.each(['sunny', 'Bright', null, 1])('rejects invalid mood %s', mood => {
+    const doc = world()
+    const environment = { ...doc.environment, mood }
+    expect(environmentSchema.safeParse(environment).success).toBe(false)
+    expect(() => parseWorldBlueprint({ ...doc, environment })).toThrow()
+  })
+
+  it('keeps omitted mood, weathering and stage fields absent in legacy blueprints', () => {
+    const doc = world()
+    const parsed = parseWorldBlueprint(serializeWorldBlueprint(doc))
+    expect(environmentSchema.parse(doc.environment)).toStrictEqual(doc.environment)
+    expect(parsed.environment).toStrictEqual(doc.environment)
+    expect(parsed.environment).not.toHaveProperty('mood')
+    expect(parsed.environment).not.toHaveProperty('weathering')
+    expect(parsed.environment).not.toHaveProperty('stageMode')
+    expect(resolveMood(parsed.environment, parsed.packId)).toBe('warm')
+    expect(resolveWeathering(parsed.environment, parsed.packId)).toBe('lived-in')
+  })
+
+  it.each([
+    ['night', 'fog', 'cthulhu-investigation', 'night'],
+    ['night', 'fog', 'fantasy-medieval', 'night'],
+    ['noon', 'clear', 'cthulhu-investigation', 'grim'],
+    ['dusk', 'fog', 'fantasy-medieval', 'grim'],
+    ['dusk', 'fog', 'fairytale-riverside', 'warm'],
+    ['dawn', 'clear', 'modern-urban', 'warm'],
+    ['noon', 'clear', 'fantasy-medieval', 'bright'],
+    ['noon', 'fog', undefined, 'bright'],
+  ] as const)('infers mood from legacy %s, %s and %s', (timeOfDay, weather, packId, expected) => {
+    expect(resolveMood({ timeOfDay, weather }, packId)).toBe(expected)
+  })
+
+  it('uses explicit mood before legacy lighting, weather and pack rules', () => {
+    expect(resolveMood({ mood: 'bright', timeOfDay: 'night', weather: 'fog' }, 'cthulhu-investigation')).toBe('bright')
+    expect(resolveMood({ mood: 'night', timeOfDay: 'noon', weather: 'clear' }, 'fairytale-riverside')).toBe('night')
+  })
+
+  it.each([
+    ['bright', 'noon', 'clear', 48, 'lived-in', 'clean'],
+    ['warm', 'dusk', 'clear', 18, 'lived-in', 'clean'],
+    ['grim', 'dusk', 'fog', 22, 'weathered', 'weathered'],
+    ['night', 'night', 'clear', 12, 'lived-in', 'clean'],
+  ] as const)('builds the %s environment patch', (mood, timeOfDay, weather, sunElevationDeg, weathering, fairytaleWeathering) => {
+    const expected = { mood, timeOfDay, weather, sunElevationDeg, weathering }
+    expect(moodEnvironmentPatch(mood)).toStrictEqual(expected)
+    expect(moodEnvironmentPatch(mood, 'fantasy-medieval')).toStrictEqual(expected)
+    expect(moodEnvironmentPatch(mood, 'modern-urban')).toStrictEqual(expected)
+    expect(moodEnvironmentPatch(mood, 'fairytale-riverside')).toStrictEqual({ ...expected, weathering: fairytaleWeathering })
+  })
+
+  it.each([
+    ['fairytale-riverside', 'clean', { bright: 'clean', warm: 'clean', grim: 'weathered', night: 'clean' }],
+    ['modern-urban', 'lived-in', { bright: 'clean', warm: 'lived-in', grim: 'weathered', night: 'lived-in' }],
+    ['fantasy-medieval', 'lived-in', { bright: 'lived-in', warm: 'lived-in', grim: 'weathered', night: 'lived-in' }],
+    ['cthulhu-investigation', 'weathered', { bright: 'weathered', warm: 'weathered', grim: 'weathered', night: 'weathered' }],
+    ['cyberpunk-industrial', 'lived-in', { bright: 'lived-in', warm: 'lived-in', grim: 'weathered', night: 'lived-in' }],
+    ['ocean-archipelago', 'lived-in', { bright: 'lived-in', warm: 'lived-in', grim: 'weathered', night: 'lived-in' }],
+    ['custom-pack', 'lived-in', { bright: 'lived-in', warm: 'lived-in', grim: 'weathered', night: 'lived-in' }],
+  ] as const)('defaults weathering for %s with and without a mood', (packId, legacy, byMood) => {
+    expect(defaultWeatheringForPack(packId)).toBe(legacy)
+    expect(resolveWeathering({}, packId)).toBe(legacy)
+    for (const mood of ATMOSPHERE_MOODS) {
+      expect(defaultWeatheringForPack(packId, mood)).toBe(byMood[mood])
+      expect(resolveWeathering({ mood }, packId)).toBe(byMood[mood])
+    }
+  })
+
+  it('uses explicit weathering and keeps inferred legacy moods independent of weathering defaults', () => {
+    expect(resolveWeathering({ mood: 'grim', weathering: 'clean' }, 'fantasy-medieval')).toBe('clean')
+    expect(resolveWeathering({ weathering: 'ruined' }, 'fairytale-riverside')).toBe('ruined')
+    const doc = world()
+    doc.packId = 'fantasy-medieval'
+    doc.environment.weather = 'fog'
+    const legacy = parseWorldBlueprint(serializeWorldBlueprint(doc))
+    expect(resolveMood(legacy.environment, legacy.packId)).toBe('grim')
+    expect(resolveWeathering(legacy.environment, legacy.packId)).toBe('lived-in')
   })
 })
 

@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, filterWorldForAudience, type TerrainAreaV2 } from '@sceneweave/core'
-import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
+import type { ThreeThemePack } from './architecture.js'
 import { fluidMirror } from './fluid-material.js'
 import { mirrorWaterCamera, ReflectionPass } from './reflection.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -16,7 +16,17 @@ function pool(id: string, x: number, width: number, depth: number, elevation: nu
 }
 
 function fixture() {
-  const pack = createFantasyMedievalPack()
+  const stone = { color: '#726d60', roughness: .85, metalness: 0 }
+  const pack: ThreeThemePack = {
+    id: 'reflection-test', name: 'Reflection test', description: 'Flat test materials',
+    renderRecipe: { water: { reflection: .62, ripple: .46 } },
+    getSurfaceMaterial: () => stone,
+    getRoofMaterial: () => stone,
+    getWallMaterials: () => ({ exterior: stone, interior: stone, cap: stone, trimColor: stone.color }),
+    getAtmosphere: () => { throw new Error('Reflection fixtures use the scene sky') },
+    buildProp: () => null,
+    disposeTextures: () => {},
+  }
   const tracker = new ResourceTracker(), reflection = new ReflectionPass()
   const doc = createBlankWorld({ widthMm: 18000, heightMm: 10000 })
   doc.terrainAreas = [pool('small', 1000, 3000, 2600, -1200), pool('large', 5500, 9000, 6500, 340)]
@@ -42,7 +52,7 @@ function fixture() {
   }
   const run = (draw: () => void, enabled = true, reuse = false, generation = 0, helpers: THREE.Object3D[] = [], next = terrain) =>
     reflection.render(renderer as unknown as THREE.WebGLRenderer, scene, camera, next, enabled, helpers, draw, reuse, generation)
-  const dispose = () => { reflection.release(); tracker.disposeAll(); pack.disposeTextures() }
+  const dispose = () => { reflection.release(); tracker.disposeAll() }
   return { pack, tracker, doc, terrain, scene, camera, renderer, reflection, small, large, run, dispose }
 }
 
@@ -62,6 +72,24 @@ describe('planar water reflection', () => {
     expect(new THREE.Vector3(0, 2, 0).project(mirror).z).toBeGreaterThan(-1)
     expect(new THREE.Vector3(0, 1, 0).project(mirror).z).toBeLessThan(-1)
     expect(source.projectionMatrix).toEqual(matrix)
+  })
+
+  it('keeps shoreline silhouettes while clipping coplanar terrain at grazing angles', () => {
+    const source = new THREE.PerspectiveCamera(54, 1.5, .05, 120)
+    const mirror = new THREE.PerspectiveCamera()
+    for (const height of [.15, 2]) {
+      source.position.set(0, height, 10)
+      source.lookAt(0, 0, 0)
+      expect(mirrorWaterCamera(source, mirror, 0)).toBe(true)
+      const shore = new THREE.Vector3(1, .25, -3).project(mirror)
+      expect(shore.z).toBeGreaterThan(-1)
+      expect(shore.z).toBeLessThan(1)
+      expect(new THREE.Vector3(1, 0, -3).project(mirror).z).toBeLessThan(-1)
+      const screen = new THREE.Vector3(1, 0, -3).project(source)
+      const reflectedScreen = new THREE.Vector3(1, 0, -3).project(mirror)
+      expect(reflectedScreen.x).toBeCloseTo(-screen.x)
+      expect(reflectedScreen.y).toBeCloseTo(screen.y)
+    }
   })
 
   it('captures the dominant visible water level and reuses a validated snapshot for each sampled height', () => {
@@ -141,15 +169,22 @@ describe('planar water reflection', () => {
     const points = new THREE.Points()
     const tool = new THREE.Group()
     const hidden = new THREE.Group()
+    const skyParent = new THREE.Group(), sky = new THREE.Object3D()
+    skyParent.position.set(2, 1, -3)
+    sky.name = 'sky-dome'
+    sky.position.set(5.5, 5, 15)
+    skyParent.add(sky)
+    const skyPosition = sky.getWorldPosition(new THREE.Vector3())
     hidden.visible = false
-    f.scene.add(points, tool, hidden)
+    f.scene.add(points, tool, hidden, skyParent)
     const output = new THREE.WebGLRenderTarget(720, 400)
     const { clippingPlanes } = f.renderer
     f.renderer.target = output
     try {
-      const draw = vi.fn()
-      f.renderer.render.mockImplementationOnce(() => {
+      const draw = vi.fn(() => expect(sky.getWorldPosition(new THREE.Vector3())).toEqual(skyPosition))
+      f.renderer.render.mockImplementationOnce((_scene, camera) => {
         expect(points.visible || tool.visible || hidden.visible).toBe(false)
+        expect(new THREE.Vector3().setFromMatrixPosition(sky.matrixWorld)).toEqual(camera.position)
         expect(f.renderer.shadowMap).toEqual({ autoUpdate: false, needsUpdate: false })
         expect(f.renderer.xr.enabled).toBe(false)
         f.reflection.render(f.renderer as unknown as THREE.WebGLRenderer, f.scene, f.camera, f.terrain, true, [], draw)
@@ -166,6 +201,7 @@ describe('planar water reflection', () => {
       expect(f.renderer.shadowMap).toEqual({ autoUpdate: true, needsUpdate: true })
       expect(points.visible && tool.visible && f.large.visible).toBe(true)
       expect(hidden.visible).toBe(false)
+      expect(new THREE.Vector3().setFromMatrixPosition(sky.matrixWorld)).toEqual(skyPosition)
       f.run(draw, true, true)
       expect(draw).toHaveBeenCalledOnce()
       expect(f.reflection.captures).toBe(1)

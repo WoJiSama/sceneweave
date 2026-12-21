@@ -28,7 +28,7 @@ export function fluidMirror(material: THREE.Material | THREE.Material[]) {
 
 export function configureFluidReflection(mesh: THREE.Mesh, recipe?: PackRenderRecipe['water']) {
   const mirror = fluidMirror(mesh.material)
-  if (mirror?.water && recipe) mirror.style.set(Math.max(0, recipe.reflection), Math.max(0, recipe.ripple))
+  if (mirror?.water && recipe) mirror.style.set(THREE.MathUtils.clamp(recipe.reflection, 0, 1), Math.max(0, recipe.ripple))
 }
 
 interface FluidPalette {

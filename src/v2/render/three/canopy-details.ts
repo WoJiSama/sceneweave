@@ -32,6 +32,7 @@ interface Tree {
 
 interface Detail {
   mesh: THREE.InstancedMesh
+  budget: number
   closeCount: number
   midCount: number
   crowns: Crown[]
@@ -46,8 +47,8 @@ interface CutPose {
 
 const cellSize = 16
 const sizeByLevel = [
-  { trees: 5, pixels: 142, fullest: 258, leaves: 105 },
-  { trees: 12, pixels: 104, fullest: 212, leaves: 185 },
+  { trees: 7, pixels: 128, fullest: 240, leaves: 125 },
+  { trees: 16, pixels: 92, fullest: 196, leaves: 220 },
 ]
 const seedFor = (id: string) => [...id].reduce((acc, c) => Math.imul(acc, 31) + c.charCodeAt(0) | 0, 21931)
 
@@ -188,7 +189,7 @@ export class CanopyDetails {
       const current = this.active.get(tree)
       const crowns = this.getCrowns(tree)
       if (!crowns.length) continue
-      if (current && current.crowns !== crowns) this.retire(tree, current)
+      if (current && (current.crowns !== crowns || current.budget !== tier.leaves)) this.retire(tree, current)
       const detail = this.active.get(tree) ?? this.wake(tree, crowns, tier.leaves)
       if (!detail) continue
       detail.mesh.count = capture || tree.pixels > tier.fullest ? detail.closeCount : detail.midCount
@@ -221,11 +222,11 @@ export class CanopyDetails {
   }
 
   private wake(tree: Tree, crowns: Crown[], budget: number): Detail | undefined {
-    const useful = crowns.filter(crown => crown.geometry.getAttribute('position').count >= 3)
+    const useful = crowns.filter(({ geometry }) => (geometry.index?.count ?? geometry.getAttribute('position').count) >= 3)
     if (!useful.length) return
     const total = Math.max(12, Math.round(budget * Math.min(1, tree.recipe.density)))
     const geometry = this.geometry ??= crownGeometry()
-    const material = this.material ??= new THREE.MeshStandardMaterial({ roughness: .81, side: THREE.DoubleSide })
+    const material = this.material ??= new THREE.MeshStandardMaterial({ roughness: .84, side: THREE.DoubleSide })
     const mesh = new THREE.InstancedMesh(geometry, material, total)
     mesh.name = 'tree-crown-individual-leaves'
     mesh.receiveShadow = mesh.castShadow = true
@@ -238,24 +239,31 @@ export class CanopyDetails {
     const up = new THREE.Vector3(0, 0, 1), localRotation = new THREE.Quaternion(), spin = new THREE.Quaternion()
     const local = new THREE.Matrix4(), inverse = new THREE.Matrix4()
     const tone = new THREE.Color(tree.recipe.leafTint), color = tone.clone()
+    const cool = new THREE.Color().setRGB(.79, .88, 1.02), warm = new THREE.Color().setRGB(1.18, 1.09, .93)
+    const light = new THREE.Color(), sample = new THREE.Color()
     tree.node.updateWorldMatrix(true, true)
     inverse.copy(tree.node.matrixWorld).invert()
-    const parts = useful.map(crown => ({ crown, frame: inverse.clone().multiply(crown.matrixWorld) }))
+    size.setFromMatrixScale(tree.node.matrixWorld)
+    const parts = useful.map(crown => {
+      const frame = inverse.clone().multiply(crown.matrixWorld)
+      return { crown, frame, normalMatrix: new THREE.Matrix3().getNormalMatrix(frame) }
+    })
     const fit = Math.max(.045, Math.min(.22, tree.prop.sizeMm.height / 1000 * .036))
     for (let i = 0; i < total; i++) {
       const n = seed + i * 347
-      const { crown, frame } = parts[i % parts.length]
+      const { crown, frame, normalMatrix } = parts[i % parts.length]
       const index = crown.geometry.index, positions = crown.geometry.getAttribute('position')
       const triangles = Math.floor((index?.count ?? positions.count) / 3)
       const j = Math.floor(sampleUnit(n + 89) * triangles) * 3
-      a.fromBufferAttribute(positions, index ? index.getX(j) : j)
-      b.fromBufferAttribute(positions, index ? index.getX(j + 1) : j + 1).sub(a)
-      c.fromBufferAttribute(positions, index ? index.getX(j + 2) : j + 2).sub(a)
+      const ia = index ? index.getX(j) : j, ib = index ? index.getX(j + 1) : j + 1, ic = index ? index.getX(j + 2) : j + 2
+      a.fromBufferAttribute(positions, ia)
+      b.fromBufferAttribute(positions, ib).sub(a)
+      c.fromBufferAttribute(positions, ic).sub(a)
       const r = Math.sqrt(sampleUnit(n + 241)), t = sampleUnit(n + 817)
-      stem.copy(a).addScaledVector(b, r * (1 - t)).addScaledVector(c, r * t).applyMatrix4(frame)
-      outward.crossVectors(b, c).transformDirection(frame)
+      const wb = r * (1 - t), wc = r * t, wa = 1 - r
+      stem.copy(a).addScaledVector(b, wb).addScaledVector(c, wc).applyMatrix4(frame)
+      outward.crossVectors(b, c).applyNormalMatrix(normalMatrix)
       if (!outward.lengthSq()) outward.set(0, 1, 0)
-      size.setFromMatrixScale(tree.node.matrixWorld)
       const scale = fit * (.64 + sampleUnit(n + 479) * .75)
       localScale.set(scale / Math.max(.001, size.x), scale / Math.max(.001, size.y), scale / Math.max(.001, size.z))
       stem.addScaledVector(outward, scale * .47 / Math.max(.001, size.length() / Math.sqrt(3)))
@@ -264,11 +272,24 @@ export class CanopyDetails {
       localRotation.multiply(spin)
       local.compose(stem, localRotation, localScale)
       mesh.setMatrixAt(i, local)
-      color.copy(tone).multiplyScalar(.68 + sampleUnit(n + 307) * .71)
+      // Sample the surface under the leaf so seeded blossoms and other crown colors carry through to the shoots.
+      const surface = (Array.isArray(crown.material)
+        ? crown.material[crown.geometry.groups.find(group => j >= group.start && j < group.start + group.count)?.materialIndex ?? 0]
+        : crown.material) as THREE.Material & { color?: THREE.Color }
+      const base = surface?.color
+      const vertexColors = surface?.vertexColors && crown.geometry.getAttribute('color')
+      if (vertexColors) {
+        color.fromBufferAttribute(vertexColors, ia).multiplyScalar(wa)
+          .add(sample.fromBufferAttribute(vertexColors, ib).multiplyScalar(wb))
+          .add(sample.fromBufferAttribute(vertexColors, ic).multiplyScalar(wc))
+        if (base) color.multiply(base)
+      } else color.copy(base && base.getHex() !== 0xffffff ? base : tone)
+      const sun = THREE.MathUtils.clamp(.5 + .43 * outward.y - .14 * outward.x + .09 * outward.z, 0, 1)
+      color.multiply(light.copy(cool).lerp(warm, sun)).multiplyScalar(.92 + sampleUnit(n + 307) * .23)
       mesh.setColorAt(i, color)
     }
     this.group.add(mesh)
-    const detail = { mesh, closeCount: total, midCount: Math.max(8, Math.round(total * .49)), crowns }
+    const detail = { mesh, budget, closeCount: total, midCount: Math.max(8, Math.round(total * .49)), crowns }
     this.active.set(tree, detail)
     return detail
   }

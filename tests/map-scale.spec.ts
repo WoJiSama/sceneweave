@@ -55,6 +55,7 @@ test('converts grid, metre and foot starters exactly and keeps changes to the ta
   const doc = await blueprint(page)
   expect(doc.floors[0].boundsMm).toMatchObject({ width: 45720, height: 30480 })
   expect(doc.grid).toMatchObject({ sizeMm: 1524, unit: 'ft' })
+  await chooseMapTool(page, '选择')
   await page.getByRole('button', { name: '吸附设置' }).click()
   await page.getByLabel('吸附模式').selectOption('grid')
   await page.getByRole('combobox', { name: '网格吸附', exact: true }).selectOption('500')

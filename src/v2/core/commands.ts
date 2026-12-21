@@ -840,8 +840,10 @@ export class WorldStore {
     const doc = this.getSnapshot()
     assertSafeJsonKeys(patch)
     const next = { ...doc.environment, ...patch }
+    if ('mood' in patch && patch.mood === undefined) delete next.mood
     if ('weathering' in patch && patch.weathering === undefined) delete next.weathering
     const environment = environmentSchema.parse(next)
+    if (environment.mood === undefined) delete environment.mood
     if (environment.stageMode === undefined) delete environment.stageMode
     if (environment.visuals3D === undefined) delete environment.visuals3D
     return !sameJsonValue(environment, doc.environment) && this.commit({ ...doc, environment })

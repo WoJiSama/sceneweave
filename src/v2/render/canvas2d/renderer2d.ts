@@ -191,7 +191,11 @@ export function hitTestHandle2D(handles: readonly SelectionHandle2D[], screenPoi
   return hit
 }
 
+export type SurfaceTheme2D = 'light' | 'dark'
+
 export interface Render2DOptions {
+  /** The original-style editor surface. Omit to use the legacy map palette. */
+  surfaceTheme?: SurfaceTheme2D
   labelMode?: MapLabelMode
   /** Temporary host preview, excluded from player images and file exports. */
   hideFluidDecorations?: boolean
@@ -403,6 +407,8 @@ const defaultTextureCaches = new WeakMap<CanvasRenderingContext2D, TextureCache2
 const DEG = Math.PI / 180
 const TAU = 2 * Math.PI
 const SELECTION = '#ffd17a'
+const HOVER = '#f6e9cf'
+const PAPER_GUIDE = '#24635c'
 
 const palettes = {
   original: { table: '#232825', board: '#5b5943', frame: '#9b805a', ink: '#352b22', softInk: '#665441',
@@ -419,6 +425,12 @@ const palettes = {
     cloth: '#d9d4ca', metal: '#c8c4b9', water: '#e7eceb', foam: '#faf9f2', glass: '#e6edec', fire: '#f4efe4' },
 }
 
+const originalSurfaces = {
+  light: { table: '#e7e1d3', board: '#efe9d8', frame: '#b6a386', selection: '#9a411d', hover: PAPER_GUIDE, halo: 'rgba(255, 250, 237, 0.9)' },
+  dark: { table: '#192221', board: '#4a4d40', frame: palettes.original.frame, selection: SELECTION, hover: HOVER, halo: 'rgba(25, 34, 33, 0.85)' },
+}
+
+type SurfaceAppearance2D = (typeof originalSurfaces)[SurfaceTheme2D]
 type Palette = (typeof palettes)[ArtStyle2D]
 type Context = CanvasRenderingContext2D
 type Artwork = HTMLImageElement | HTMLCanvasElement
@@ -434,6 +446,17 @@ function line(ctx: Context, x0: number, y0: number, x1: number, y1: number): voi
   ctx.beginPath()
   ctx.moveTo(x0, y0)
   ctx.lineTo(x1, y1)
+  ctx.stroke()
+}
+
+function strokeAccent(ctx: Context, color: string, width: number, pixel: number, halo?: string): void {
+  if (halo) {
+    ctx.strokeStyle = halo
+    ctx.lineWidth = width + 2 * pixel
+    ctx.stroke()
+  }
+  ctx.strokeStyle = color
+  ctx.lineWidth = width
   ctx.stroke()
 }
 
@@ -1288,11 +1311,11 @@ function drawInclinedPath(ctx: Context, path: PathV2, style: ArtStyle2D, pixel: 
   ctx.restore()
 }
 
-function drawGrid(ctx: Context, visible: BoundsMm, grid: TacticalGridV2, pixel: number, style: ArtStyle2D, tactical: boolean): void {
+function drawGrid(ctx: Context, visible: BoundsMm, grid: TacticalGridV2, pixel: number, style: ArtStyle2D, tactical: boolean, onPaper: boolean): void {
   const { kind, sizeMm, originMm } = grid
   if (kind === 'none' || !(sizeMm > 0) || !Number.isFinite(sizeMm + originMm.x + originMm.y)) return
   ctx.save()
-  ctx.strokeStyle = tactical ? '#526778' : style === 'original' ? '#171c1b' : palettes[style].ink
+  ctx.strokeStyle = tactical ? '#526778' : onPaper ? '#645746' : style === 'original' ? '#171c1b' : palettes[style].ink
   // Keep a grid readable when a high-resolution tactical image is scaled down to fit a screen.
   ctx.lineWidth = tactical ? Math.min(14 * pixel, Math.max(1.4 * pixel, sizeMm * 0.038))
     : Math.min(4.5 * pixel, Math.max(0.75 * pixel, sizeMm * 0.015))
@@ -2016,14 +2039,15 @@ function paintProp(ctx: Context, prop: PropAppearance2D, style: ArtStyle2D, widt
   }
 }
 
-function drawTokenFootprint(ctx: Context, { width, depth }: { width: number; depth: number }, pixel: number, emphasized: boolean): void {
+function drawTokenFootprint(ctx: Context, { width, depth }: { width: number; depth: number }, pixel: number, emphasized: boolean,
+  surface?: SurfaceAppearance2D): void {
   ctx.save()
   ctx.beginPath()
   ctx.roundRect(-width / 2, -depth / 2, width, depth, Math.min(3 * pixel, width / 8, depth / 8))
-  ctx.strokeStyle = '#183c39'
+  ctx.strokeStyle = (emphasized && surface?.halo) || '#183c39'
   ctx.lineWidth = 2.5 * pixel
   ctx.stroke()
-  ctx.strokeStyle = emphasized ? SELECTION : '#adf1e4'
+  ctx.strokeStyle = emphasized ? (surface?.selection ?? SELECTION) : '#adf1e4'
   ctx.lineWidth = 1.2 * pixel
   ctx.setLineDash([5 * pixel, 3 * pixel])
   ctx.stroke()
@@ -2061,7 +2085,8 @@ function smallSymbol(doc: Document, prop: PropV2, style: ArtStyle2D, spanPx: num
 }
 
 function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DOptions, selected: boolean, pixel: number, sun: ReturnType<typeof mapLight>,
-  image?: HTMLImageElement | HTMLCanvasElement, tokenFootprint?: { width: number; depth: number }, dx = 0, dy = 0, editor = false): void {
+  image?: HTMLImageElement | HTMLCanvasElement, tokenFootprint?: { width: number; depth: number }, dx = 0, dy = 0, editor = false,
+  surface?: SurfaceAppearance2D): void {
   const style = view.environment.artStyle2D
   const { width, depth } = propFootprint(prop)
   const thumbnail = image ?? opts.bakedPropThumbnails?.get(prop.id)
@@ -2087,20 +2112,19 @@ function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DO
   } else if (prop.mirrored) {
     ctx.scale(1, -1)
   }
-  if (tokenFootprint) drawTokenFootprint(ctx, tokenFootprint, pixel, selected)
+  if (tokenFootprint) drawTokenFootprint(ctx, tokenFootprint, pixel, selected, surface)
   const hasTransformFrame = view.audience === 'gm' && selected && opts.previewOverlay?.handles?.some(handle => handle.kind === 'scale')
   if ((selected || prop.id === opts.hoveredId) && !hasTransformFrame) {
     const gap = pixel * 3
     const top = -depth / 2 - gap
-    ctx.strokeStyle = selected ? SELECTION : '#f6e9cf'
-    ctx.lineWidth = (selected ? 2 : 1.25) * pixel
+    const color = selected ? (surface?.selection ?? SELECTION) : (surface?.hover ?? HOVER)
     ctx.beginPath()
     ctx.roundRect(-width / 2 - gap, top, width + gap * 2, depth + gap * 2, pixel * 3)
-    ctx.stroke()
+    strokeAccent(ctx, color, (selected ? 2 : 1.25) * pixel, pixel, surface?.halo)
     if (prop.id === opts.selectedId || prop.id === opts.selectedItem?.id) {
       line(ctx, 0, top, 0, top - 9 * pixel)
       circle(ctx, 0, top - 10 * pixel, 3.3 * pixel)
-      ctx.fillStyle = SELECTION
+      ctx.fillStyle = surface?.selection ?? SELECTION
       ctx.fill()
       ctx.lineWidth = pixel
       ctx.strokeStyle = '#412e1c'
@@ -2804,7 +2828,7 @@ function pin(ctx: Context, position: PointMm, pixel: number, fill: string, ink: 
 }
 
 function drawNotes(ctx: Context, view: WorldViewV2, masks: readonly ResolvedMaskPolygonV2[], selectedIds: ReadonlySet<Id>,
-  visible: BoundsMm, pixel: number, replacements?: PositionedReplacements): void {
+  visible: BoundsMm, pixel: number, surface?: SurfaceAppearance2D, replacements?: PositionedReplacements): void {
   // A note's label can reach over a hundred CSS pixels beyond its pin at any zoom.
   const notes = queryWithReplacements(queryNotes, view.notes, visible, 120 * pixel, 0, replacements?.notes)
   if (!notes.length) return
@@ -2827,9 +2851,7 @@ function drawNotes(ctx: Context, view: WorldViewV2, masks: readonly ResolvedMask
     const fill = note.visibility === 'gm' || selected ? SELECTION : c.paper
     if (selected) {
       circle(ctx, x, y, 10 * pixel)
-      ctx.strokeStyle = SELECTION
-      ctx.lineWidth = 1.5 * pixel
-      ctx.stroke()
+      strokeAccent(ctx, surface?.selection ?? SELECTION, 1.5 * pixel, pixel, surface?.halo)
     }
     const label = (note.title?.trim() || note.text.trim()).split(/\r?\n/, 1)[0].slice(0, 88)
     if (note.kind !== 'label') pin(ctx, note.positionMm, pixel, fill, c.ink)
@@ -3026,14 +3048,14 @@ function drawScatter(ctx: Context, scatter: NonNullable<PreviewOverlay2D['scatte
 }
 
 /** Draw outside the board clip so boundary vertices and rotation handles can be seen and picked. */
-function drawHandles(ctx: Context, handles: readonly SelectionHandle2D[]): void {
+function drawHandles(ctx: Context, handles: readonly SelectionHandle2D[], surface?: SurfaceAppearance2D): void {
   const corners = handles.filter(handle => handle.kind === 'scale').sort((a, b) => a.index - b.index)
+  const selection = surface?.selection ?? SELECTION
   ctx.lineWidth = 1.5
   if (corners.length === 4) {
-    ctx.strokeStyle = SELECTION
     ctx.beginPath()
     trace(ctx, corners.map(corner => corner.screenPx), true)
-    ctx.stroke()
+    strokeAccent(ctx, selection, 1.5, 1, surface?.halo)
     const rotation = handles.find(handle => handle.kind === 'rotation')
     if (rotation) {
       const a = corners[0].screenPx, b = corners[1].screenPx
@@ -3041,11 +3063,11 @@ function drawHandles(ctx: Context, handles: readonly SelectionHandle2D[]): void 
     }
   }
   for (const { kind, screenPx: { x, y } } of handles) {
-    ctx.fillStyle = kind === 'rotation' ? SELECTION : '#d4fff5'
+    ctx.fillStyle = kind === 'rotation' ? selection : '#d4fff5'
     ctx.strokeStyle = '#183c39'
     if (kind === 'vertex') {
       ctx.fillStyle = '#ffffff'
-      ctx.strokeStyle = SELECTION
+      ctx.strokeStyle = selection
     }
     if (kind === 'midpoint') {
       ctx.beginPath()
@@ -3070,8 +3092,8 @@ function drawHandles(ctx: Context, handles: readonly SelectionHandle2D[]): void 
 }
 
 function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D, pixel: number, grid: TacticalGridV2,
-  texture: (id: Id | undefined, token?: boolean) => Artwork | undefined, docPackId: string): void {
-  const ink = '#adf1e4'
+  texture: (id: Id | undefined, token?: boolean) => Artwork | undefined, docPackId: string, onPaper: boolean): void {
+  const ink = onPaper ? PAPER_GUIDE : '#adf1e4'
   let label: { position: PointMm; text: string } | undefined
   ctx.save()
   ctx.strokeStyle = ink
@@ -3169,7 +3191,7 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
           drawTokenFootprint(ctx, getTokenFootprintMm(prop.token, grid), pixel, true)
         } else ctx.strokeRect(-width / 2, -depth / 2, width, depth)
         if (!preview.group && !preview.hud) tag(ctx, { x: 0, y: -depth / 2 - 13 * pixel },
-          `${metres(width)} × ${metres(depth)} m · ${Math.round(prop.rotationDeg)}°`, pixel, '#183c39', ink)
+          `${metres(width)} × ${metres(depth)} m · ${Math.round(prop.rotationDeg)}°`, pixel, '#183c39', '#adf1e4')
         ctx.restore()
       }
       break
@@ -3247,7 +3269,7 @@ function drawPreview(ctx: Context, preview: PreviewOverlay2D, style: ArtStyle2D,
     }
   }
   ctx.setLineDash([])
-  if (label && !preview.hud) tag(ctx, label.position, label.text, pixel, '#183c39', ink)
+  if (label && !preview.hud) tag(ctx, label.position, label.text, pixel, '#183c39', '#adf1e4')
   ctx.restore()
 }
 
@@ -3257,7 +3279,7 @@ function nearBounds(point: PointMm, bounds: BoundsMm, margin: number): boolean {
 }
 
 function drawHighlights(ctx: Context, view: WorldViewV2, visible: BoundsMm, selectedIds: ReadonlySet<Id>,
-  hoveredId: Id | null | undefined, props: readonly PropV2[], pixel: number, replacements?: PositionedReplacements,
+  hoveredId: Id | null | undefined, props: readonly PropV2[], pixel: number, surface?: SurfaceAppearance2D, replacements?: PositionedReplacements,
   placement?: EnvironmentMotion2D['placement']): void {
   const ids = new Set(selectedIds)
   if (hoveredId) ids.add(hoveredId)
@@ -3265,14 +3287,15 @@ function drawHighlights(ctx: Context, view: WorldViewV2, visible: BoundsMm, sele
   for (const prop of props) ids.delete(prop.id)
   if (!ids.size) return
   for (const note of queryWithReplacements(queryNotes, view.notes, visible, 120 * pixel, 0, replacements?.notes)) ids.delete(note.id)
+  const selection = surface?.selection ?? SELECTION
+  const hover = surface?.hover ?? HOVER
   ctx.save()
   for (const light of queryWithReplacements(queryLights, view.lights, visible, 9 * pixel, 0, replacements?.lights)) {
     if (!ids.delete(light.id) || maskedForPlayer(view, light.positionMm)) continue
-    ctx.strokeStyle = selectedIds.has(light.id) ? SELECTION : '#f6e9cf'
-    ctx.lineWidth = (selectedIds.has(light.id) ? 1.8 : 1.15) * pixel
+    const selected = selectedIds.has(light.id)
     ctx.setLineDash([5 * pixel, 3 * pixel])
     circle(ctx, light.positionMm.x, light.positionMm.y, Math.max(7 * pixel, light.radiusMm))
-    ctx.stroke()
+    strokeAccent(ctx, selected ? selection : hover, (selected ? 1.8 : 1.15) * pixel, pixel, surface?.halo)
   }
   ctx.restore()
   if (!ids.size) return
@@ -3291,8 +3314,7 @@ function drawHighlights(ctx: Context, view: WorldViewV2, visible: BoundsMm, sele
     if (!polygon && !path && !wall && !mask) continue
     ctx.save()
     scalePlacement(ctx, placement, id)
-    ctx.strokeStyle = selectedIds.has(id) ? SELECTION : '#f6e9cf'
-    ctx.lineWidth = (selectedIds.has(id) ? 1.8 : 1.15) * pixel
+    const selected = selectedIds.has(id)
     ctx.setLineDash([5 * pixel, 3 * pixel])
     ctx.beginPath()
     if (polygon) trace(ctx, polygon, true)
@@ -3307,7 +3329,7 @@ function drawHighlights(ctx: Context, view: WorldViewV2, visible: BoundsMm, sele
       const width = opening?.widthMm ?? Math.hypot(dx, dy)
       ctx.rect(start, -wall.thicknessMm / 2, width, wall.thicknessMm)
     } else if (mask) traceMask(ctx, mask)
-    ctx.stroke()
+    strokeAccent(ctx, selected ? selection : hover, (selected ? 1.8 : 1.15) * pixel, pixel, surface?.halo)
     ctx.restore()
   }
 }
@@ -3342,9 +3364,9 @@ function visibleSurfaces(view: WorldViewV2, visible: BoundsMm, pixel: number, gr
 
 type VisibleSurfaces = ReturnType<typeof visibleSurfaces>
 
-function drawBackdrop(ctx: Context, viewport: Viewport2D, style: ArtStyle2D): void {
-  let paint: string | CanvasGradient = palettes[style].table
-  if (style === 'original') {
+function drawBackdrop(ctx: Context, viewport: Viewport2D, style: ArtStyle2D, bounds: BoundsMm, surface?: SurfaceAppearance2D): void {
+  let paint: string | CanvasGradient = surface?.table ?? palettes[style].table
+  if (style === 'original' && !surface) {
     const wash = ctx.createLinearGradient(0, 0, viewport.widthPx * 0.75, viewport.heightPx)
     wash.addColorStop(0, '#38382f')
     wash.addColorStop(0.55, paint)
@@ -3353,16 +3375,30 @@ function drawBackdrop(ctx: Context, viewport: Viewport2D, style: ArtStyle2D): vo
   }
   ctx.fillStyle = paint
   ctx.fillRect(0, 0, viewport.widthPx, viewport.heightPx)
+  if (surface === originalSurfaces.light) {
+    // Keep the shadow in screen space, including when the board is a cached bitmap.
+    const { x, y } = worldMmToScreen(bounds, viewport)
+    const scale = viewport.zoomPxPerM / 1000
+    const { a, b } = ctx.getTransform()
+    const density = Math.hypot(a, b)
+    ctx.save()
+    ctx.shadowColor = 'rgba(42, 36, 22, 0.14)'
+    ctx.shadowBlur = 16 * density
+    ctx.shadowOffsetY = 5 * density
+    ctx.fillStyle = surface.board
+    ctx.fillRect(x, y, bounds.width * scale, bounds.height * scale)
+    ctx.restore()
+  }
 }
 
-function drawExpansion(ctx: Context, original: BoundsMm, expanded: BoundsMm, pixel: number): void {
+function drawExpansion(ctx: Context, original: BoundsMm, expanded: BoundsMm, pixel: number, onPaper: boolean): void {
   ctx.save()
   ctx.beginPath()
   ctx.rect(expanded.x, expanded.y, expanded.width, expanded.height)
   ctx.rect(original.x, original.y, original.width, original.height)
   ctx.fillStyle = 'rgba(101, 214, 192, 0.24)'
   ctx.fill('evenodd')
-  ctx.strokeStyle = '#adf1e4'
+  ctx.strokeStyle = onPaper ? PAPER_GUIDE : '#adf1e4'
   ctx.lineWidth = 2 * pixel
   ctx.setLineDash([7 * pixel, 5 * pixel])
   ctx.strokeRect(expanded.x, expanded.y, expanded.width, expanded.height)
@@ -3385,9 +3421,10 @@ const guideLabels: Record<NonNullable<SnapGuide2D['kind']>, string> = {
   close: '闭合起点', shared: '共墙', angle: '角度约束',
 }
 
-function drawSnapGuide(ctx: Context, guide: SnapGuide2D, viewport: Viewport2D): void {
+function drawSnapGuide(ctx: Context, guide: SnapGuide2D, viewport: Viewport2D, onPaper: boolean): void {
   const { x, y } = worldMmToScreen(guide.pointMm, viewport)
-  const ink = guide.invalid ? '#ff8b82' : '#adf1e4'
+  const ink = onPaper ? (guide.invalid ? '#a43f38' : PAPER_GUIDE) : (guide.invalid ? '#ff8b82' : '#adf1e4')
+  const halo = onPaper ? originalSurfaces.light.halo : undefined
   const origin = guide.fromMm && worldMmToScreen(guide.fromMm, viewport)
   const showOffset = origin && Math.hypot(x - origin.x, y - origin.y) >= 4
   if (guide.segments?.length || showOffset) {
@@ -3401,10 +3438,8 @@ function drawSnapGuide(ctx: Context, guide: SnapGuide2D, viewport: Viewport2D): 
       ctx.moveTo(origin.x, origin.y)
       ctx.lineTo(x, y)
     }
-    ctx.lineWidth = 1.5
-    ctx.strokeStyle = ink
     ctx.setLineDash([5, 4])
-    ctx.stroke()
+    strokeAccent(ctx, ink, 1.5, 1, halo)
     ctx.setLineDash([])
   }
 
@@ -3434,12 +3469,7 @@ function drawSnapGuide(ctx: Context, guide: SnapGuide2D, viewport: Viewport2D): 
       ctx.arc(x, y, 2.5, 0, Math.PI * 2)
     }
   }
-  ctx.strokeStyle = '#183c39'
-  ctx.lineWidth = 3
-  ctx.stroke()
-  ctx.strokeStyle = ink
-  ctx.lineWidth = 1.5
-  ctx.stroke()
+  strokeAccent(ctx, ink, 1.5, 0.75, halo ?? '#183c39')
 }
 
 /** The GM canvas and its hit tests share the same workspace visibility. */
@@ -3513,7 +3543,10 @@ export function drawCameraMotion2D(ctx: Context, view: WorldViewV2, viewport: Vi
   const ratio = zoomPxPerM / raster.viewport.zoomPxPerM
   const w = raster.viewport.widthPx * ratio, h = raster.viewport.heightPx * ratio
   ctx.save()
-  drawBackdrop(ctx, viewport, options.tacticalContrast ? 'lineArt' : view.environment.artStyle2D)
+  const style = options.tacticalContrast ? 'lineArt' : view.environment.artStyle2D
+  const surface = style === 'original' && options.surfaceTheme ? originalSurfaces[options.surfaceTheme] : undefined
+  if (options.transparentBackground) ctx.clearRect(0, 0, widthPx, heightPx)
+  else drawBackdrop(ctx, viewport, style, bounds, surface)
   ctx.drawImage(raster.canvas, center.x - w / 2, center.y - h / 2, w, h)
   ctx.restore()
   return raster
@@ -3539,6 +3572,8 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     ? { ...source, environment: { ...source.environment, artStyle2D: 'lineArt' as const } } : source
   const style = view.environment.artStyle2D
   const palette = palettes[style]
+  const surface = style === 'original' && options.surfaceTheme ? originalSurfaces[options.surfaceTheme] : undefined
+  const onPaper = surface === originalSurfaces.light
   const preview = view.audience === 'gm' ? options.previewOverlay : undefined
   const guide = (options.showGuides ?? true) ? preview?.guide : undefined
   const expansion = preview?.expansion
@@ -3592,18 +3627,20 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     ctx.imageSmoothingEnabled = true
     ctx.imageSmoothingQuality = 'high'
     ctx.clearRect(0, 0, widthPx, heightPx)
-    if (!transparent && !cameraOwner) drawBackdrop(ctx, viewport, style)
+    if (!transparent && !cameraOwner) drawBackdrop(ctx, viewport, style, bounds, surface)
     ctx.translate(widthPx / 2, heightPx / 2)
     ctx.scale(1 / pixel, 1 / pixel)
     ctx.translate(-centerMm.x, -centerMm.y)
     if (!transparent) {
-      ctx.fillStyle = palette.board
-      ctx.fillRect(bounds.x, bounds.y, bounds.width, bounds.height)
-      ctx.strokeStyle = palette.frame
+      if (!onPaper || cameraOwner) {
+        ctx.fillStyle = surface?.board ?? palette.board
+        ctx.fillRect(bounds.x, bounds.y, bounds.width, bounds.height)
+      }
+      ctx.strokeStyle = surface?.frame ?? palette.frame
       ctx.lineWidth = 2.6 * pixel
       ctx.strokeRect(originalBounds.x, originalBounds.y, originalBounds.width, originalBounds.height)
     }
-    if (expansion) drawExpansion(ctx, originalBounds, bounds, pixel)
+    if (expansion) drawExpansion(ctx, originalBounds, bounds, pixel, onPaper)
     if (visible.width <= 0 || visible.height <= 0) return
     ctx.beginPath()
     ctx.rect(bounds.x, bounds.y, bounds.width, bounds.height)
@@ -3783,7 +3820,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     }
     if (options.showGrid ?? true) {
       drawGrid(ctx, visible, options.grid === undefined && options.gridSizeMm !== undefined
-        ? { ...grid, sizeMm: options.gridSizeMm } : grid, pixel, style, tactical)
+        ? { ...grid, sizeMm: options.gridSizeMm } : grid, pixel, style, tactical, onPaper)
     }
 
     const paint = (prop: PropV2, dx?: number, dy?: number, target = ctx) => {
@@ -3796,7 +3833,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
         target.save()
         scalePlacement(target, motion?.placement, prop.id)
       }
-      drawProp(target, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion)
+      drawProp(target, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion, surface)
       if (placing) target.restore()
     }
     if (trees) trees.paint(paint)
@@ -3823,7 +3860,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       const highlights = cached.filter(p => selectedIds.has(p.id) || p.id === options.hoveredId)
         .map(p => [p.id, selectedIds.has(p.id), p.id === options.selectedId || p.id === options.selectedItem?.id])
       motion.cache.props.draw(ctx, [view.audience, view.packId, cached, style, pixel, sun, view.floor.elevationMm, highlights,
-        highlights.length && !!preview?.handles?.some(handle => handle.kind === 'scale')], target => {
+        highlights.length && !!preview?.handles?.some(handle => handle.kind === 'scale'), highlights.length && options.surfaceTheme], target => {
         // A distant grove needs only its symbols. Its canopy shadows have
         // already been projected underneath the grid. Keep selection handles
         // and every other prop in their regular paint order.
@@ -3867,7 +3904,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       ctx.restore()
     }
     if (!tactical) drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements)
-    drawHighlights(ctx, view, visible, selectedIds, options.hoveredId, props, pixel, replacements, motion?.placement)
+    drawHighlights(ctx, view, visible, selectedIds, options.hoveredId, props, pixel, surface, replacements, motion?.placement)
     if (drawers && cssToBitmap) {
       const frame = { ...viewport, centerMm: { ...centerMm } }
       let overlayView = replacements ? { ...view,
@@ -3896,7 +3933,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     drawMapLabels(ctx, view, visible, pixel, options.labelMode ?? 'auto', prepared ? Math.max(1, Math.max(widthPx, heightPx) / 1650) : 1)
     if (options.entranceOpeningId) drawEntrance(ctx, view, options.entranceOpeningId, visible, Math.max(1, Math.max(widthPx, heightPx) / 460) * pixel)
     drawMasks(ctx, view, masks, visible, pixel)
-    if (options.labelMode !== 'none') drawNotes(ctx, view, masks, selectedIds, visible, pixel, replacements)
+    if (options.labelMode !== 'none') drawNotes(ctx, view, masks, selectedIds, visible, pixel, surface, replacements)
     if (view.audience === 'gm') {
       for (const room of rooms) {
         if (room.visibility !== 'gm' || !selectedIds.has(room.id)) continue
@@ -3911,7 +3948,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       }
       if (options.showClearanceHints && options.clearanceWarnings) drawWarnings(ctx, options.clearanceWarnings, pixel)
       if (preview?.kind && preview.kind !== 'overlay') {
-        drawPreview(ctx, preview, style, pixel, grid, texture, view.packId)
+        drawPreview(ctx, preview, style, pixel, grid, texture, view.packId, onPaper)
       }
       if (preview?.sketch) drawSketch(ctx, preview.sketch, pixel)
       if (preview?.scatter) drawScatter(ctx, preview.scatter, pixel, style, texture, view.packId)
@@ -3920,7 +3957,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       const { x, y, width, height } = options.marqueeMm
       ctx.save()
       ctx.fillStyle = 'rgba(93, 183, 203, 0.14)'
-      ctx.strokeStyle = '#80d2de'
+      ctx.strokeStyle = onPaper ? PAPER_GUIDE : '#80d2de'
       ctx.lineWidth = pixel
       ctx.setLineDash([5 * pixel, 3 * pixel])
       ctx.fillRect(x, y, width, height)
@@ -3942,11 +3979,11 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
             const pivot = worldMmToScreen({ x: part.xMm, y: part.yMm }, viewport)
             ctx.save()
             ctx.transform(part.scale, 0, 0, part.scale, pivot.x * (1 - part.scale), pivot.y * (1 - part.scale))
-            drawHandles(ctx, preview.handles)
+            drawHandles(ctx, preview.handles, surface)
             ctx.restore()
-          } else drawHandles(ctx, preview.handles)
+          } else drawHandles(ctx, preview.handles, surface)
         }
-        if (guide) drawSnapGuide(ctx, guide, viewport)
+        if (guide) drawSnapGuide(ctx, guide, viewport, onPaper)
         const anchor = expansion?.pointMm ?? preview?.hud?.pointMm ?? guide?.pointMm
         if (anchor) {
           const { x, y } = worldMmToScreen(anchor, viewport)

@@ -205,10 +205,14 @@ export interface TacticalGridV2 {
 }
 
 export type WeatheringLevel = 'clean' | 'lived-in' | 'weathered' | 'ruined'
+export type AtmosphereMood = 'bright' | 'warm' | 'grim' | 'night'
+
+export const ATMOSPHERE_MOODS: readonly AtmosphereMood[] = ['bright', 'warm', 'grim', 'night']
 
 export interface EnvironmentV2 {
   timeOfDay: TimeOfDay
   weather: WeatherKind
+  mood?: AtmosphereMood
   weathering?: WeatheringLevel
   artStyle2D: ArtStyle2D
   sunAzimuthDeg: number
@@ -218,12 +222,32 @@ export interface EnvironmentV2 {
   visuals3D?: Visuals3D
 }
 
-export function defaultWeatheringForPack(packId: string): WeatheringLevel {
-  return packId === 'modern-urban' ? 'lived-in' : 'weathered'
+export function resolveMood(env: Pick<EnvironmentV2, 'mood' | 'timeOfDay' | 'weather'>, packId?: string): AtmosphereMood {
+  if (env.mood !== undefined) return env.mood
+  if (env.timeOfDay === 'night') return 'night'
+  if (packId === 'cthulhu-investigation' || (env.weather === 'fog' && packId === 'fantasy-medieval')) return 'grim'
+  if (env.timeOfDay === 'dusk' || env.timeOfDay === 'dawn') return 'warm'
+  return 'bright'
 }
 
-export function resolveWeathering(env: Pick<EnvironmentV2, 'weathering'>, packId: string): WeatheringLevel {
-  return env.weathering ?? defaultWeatheringForPack(packId)
+export function moodEnvironmentPatch(mood: AtmosphereMood, packId?: string): Pick<EnvironmentV2, 'mood' | 'timeOfDay' | 'weather' | 'weathering' | 'sunElevationDeg'> {
+  const weathering = packId === 'fairytale-riverside' ? 'clean' : 'lived-in'
+  switch (mood) {
+    case 'bright': return { mood, timeOfDay: 'noon', weather: 'clear', weathering, sunElevationDeg: 48 }
+    case 'warm': return { mood, timeOfDay: 'dusk', weather: 'clear', weathering, sunElevationDeg: 18 }
+    case 'grim': return { mood, timeOfDay: 'dusk', weather: 'fog', weathering: 'weathered', sunElevationDeg: 22 }
+    case 'night': return { mood, timeOfDay: 'night', weather: 'clear', weathering, sunElevationDeg: 12 }
+  }
+}
+
+export function defaultWeatheringForPack(packId: string, mood?: AtmosphereMood): WeatheringLevel {
+  if (mood === 'grim' || packId === 'cthulhu-investigation') return 'weathered'
+  if (packId === 'fairytale-riverside' || (packId === 'modern-urban' && mood === 'bright')) return 'clean'
+  return 'lived-in'
+}
+
+export function resolveWeathering(env: Pick<EnvironmentV2, 'weathering' | 'mood'>, packId: string): WeatheringLevel {
+  return env.weathering ?? defaultWeatheringForPack(packId, env.mood)
 }
 
 export function weatheringStrength(level: WeatheringLevel): number {

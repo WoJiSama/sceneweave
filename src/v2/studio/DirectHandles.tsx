@@ -78,7 +78,7 @@ function RoomOutline({ draft, selection, projection, runtime }: {
   return <svg className="sw-room-outline" width={projection.width} height={projection.height} aria-hidden>
     <path d={path(geometry.posts, false)} />
     <path d={path(geometry.levels)} />
-    <path d={path(geometry.roofs)} fill="#87e6cb" fillOpacity=".23" />
+    <path d={path(geometry.roofs)} fill="#fff3cf" fillOpacity=".2" />
   </svg>
 }
 
@@ -232,6 +232,7 @@ export function DirectHandles(props: Props) {
       const x = base.x + (handle.offset?.x ?? 0), y = base.y + (handle.offset?.y ?? 0)
       if (x < 0 || y < 0 || x > projection.width || y > projection.height) return null
       const Icon = icons[handle.kind]
+      const iconSize = handle.kind === 'attachment' ? 12 : handle.kind === 'point' || handle.kind === 'insert' ? 13 : 18
       const selected = handle.focus && (handle.kind === 'attachment' ? focus?.attachmentId === handle.focus.attachmentId
         : focus?.edgeIndex === handle.focus.edgeIndex)
       return <button type="button" key={handle.key} className="sw-direct-handle" data-handle={handle.key}
@@ -253,13 +254,13 @@ export function DirectHandles(props: Props) {
           }
         }}>
         {handle.kind === 'face' ? (handle.focus?.edgeIndex ?? 0) + 1 :
-          <Icon size={handle.kind === 'attachment' ? 11 : 15} strokeWidth={2.4} style={{ transform: 'rotate(' + (handle.angle ?? 0) + 'deg)' }} />}
+          <Icon size={iconSize} strokeWidth={2} aria-hidden style={{ transform: 'rotate(' + (handle.angle ?? 0) + 'deg)' }} />}
       </button>
     })}
     {hud && <>
-      <svg width={projection.width} height={projection.height} className="sw-handle-delta" aria-hidden="true">
+      <svg width={projection.width} height={projection.height} className="sw-handle-delta" data-invalid={hud.invalid || undefined} aria-hidden="true">
         <line x1={hud.start.x} y1={hud.start.y} x2={hud.point.x} y2={hud.point.y}
-          stroke={hud.invalid ? '#fb776e' : '#fff0b3'} strokeWidth="2" strokeDasharray="5 4" />
+          strokeDasharray="5 4" />
       </svg>
       <output className="sw-handle-value" data-invalid={hud.invalid || undefined}
         style={{ left: Math.max(88, Math.min(projection.width - 88, hud.point.x)),

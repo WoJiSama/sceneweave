@@ -4,14 +4,18 @@
   --object: #e9a6ff;
   --portal: #ff9b54;
   --light: #ffe06b;
+  --sw-proof-legend-tint: 26%;
   display: grid;
   gap: 8px;
   width: 100%;
 }
+:root[data-ui-theme="dark"] .sw-uvtt-proof { --sw-proof-legend-tint: 100%; }
 .sw-uvtt-proof label { display: inline-flex; gap: 4px; align-items: center; padding: 5px 5px 5px 0; }
-.sw-uvtt-proof label:nth-child(1) { color: var(--wall); }
-.sw-uvtt-proof label:nth-child(2) { color: var(--object); }
-.sw-uvtt-proof label:nth-child(3) { color: var(--portal); }
-.sw-uvtt-proof label:nth-child(4) { color: var(--light); }
+.sw-uvtt-proof label:nth-child(1) { color: color-mix(in srgb, var(--wall) var(--sw-proof-legend-tint), var(--sw-text)); }
+.sw-uvtt-proof label:nth-child(2) { color: color-mix(in srgb, var(--object) var(--sw-proof-legend-tint), var(--sw-text)); }
+.sw-uvtt-proof label:nth-child(3) { color: color-mix(in srgb, var(--portal) var(--sw-proof-legend-tint), var(--sw-text)); }
+.sw-uvtt-proof label:nth-child(4) { color: color-mix(in srgb, var(--light) var(--sw-proof-legend-tint), var(--sw-text)); }
 .sw-uvtt-proof input { accent-color: currentColor; }
-.sw-uvtt-proof svg { display: block; width: 100%; max-height: 52dvh; background: #17130f; border-radius: 5px; }
+/* Keep bright diagnostic strokes visible over transparent map pixels. */
+.sw-uvtt-proof svg { display: block; width: 100%; max-height: 52dvh; background: var(--sw-text); border-radius: 5px; }
+:root[data-ui-theme="dark"] .sw-uvtt-proof svg { background: var(--sw-bg); }

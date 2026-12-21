@@ -20,6 +20,49 @@ const brazier: PropV2 = {
   sizeMm: { width: 850, height: 1130, depth: 690 }, layer: 'object', visibility: 'public',
 }
 
+it('balances misty dawn, bright noon, warm dusk and readable moonlight', () => {
+  const dawn = pack.getAtmosphere('dawn', 'clear').lighting
+  const noon = pack.getAtmosphere('noon', 'clear').lighting
+  const dusk = pack.getAtmosphere('dusk', 'clear').lighting
+  const night = pack.getAtmosphere('night', 'clear').lighting
+  expect(dawn).toMatchObject({ fogColor: '#dfd0c8', sunColor: '#ffd4a0' })
+  expect(noon).toMatchObject({ fogNearM: 44, fogFarM: 175, hemiGroundColor: '#bca989', hemiIntensity: 1.48 })
+  expect(dusk).toMatchObject({ sunColor: '#ffb978', hemiGroundColor: '#96746b', windowEmissiveIntensity: 1.45 })
+  expect(night).toMatchObject({ skyTop: '#1c294a', hemiIntensity: 1.02, windowEmissiveColor: '#ffba58' })
+  expect(noon.sunIntensity).toBeGreaterThan(dawn.sunIntensity)
+  expect(dawn.sunIntensity).toBeGreaterThan(dusk.sunIntensity)
+  expect(dusk.sunIntensity).toBeGreaterThan(night.sunIntensity)
+  expect(dusk.windowEmissiveIntensity).toBeGreaterThan(noon.windowEmissiveIntensity)
+  expect(night.windowEmissiveIntensity).toBeGreaterThan(dusk.windowEmissiveIntensity)
+  expect(night.pointLightMultiplier).toBeGreaterThan(dusk.pointLightMultiplier)
+})
+
+it.each([
+  ['dusk', 'fog', '#b1adb7', 1.15],
+  ['dusk', 'rain', '#b3adb6', 1.10],
+  ['night', 'fog', '#435275', 1.15],
+  ['night', 'rain', '#435275', 1.10],
+] as const)('adds slate haze and boosts lanterns through %s %s', (time, weather, fogColor, lampMultiplier) => {
+  const clear = pack.getAtmosphere(time, 'clear')
+  const overcast = pack.getAtmosphere(time, weather)
+  expect(overcast.lighting.fogColor).toBe(fogColor)
+  expect(overcast.weather.fogDensityMultiplier).toBeGreaterThan(clear.weather.fogDensityMultiplier)
+  expect(overcast.weather.sunMultiplier).toBeLessThan(clear.weather.sunMultiplier)
+  expect(overcast.lighting.windowEmissiveIntensity).toBeCloseTo(clear.lighting.windowEmissiveIntensity * lampMultiplier)
+  expect(overcast.lighting.pointLightMultiplier).toBeCloseTo(clear.lighting.pointLightMultiplier * lampMultiplier)
+})
+
+it('keeps wall, stone and roof patina restrained in the base recipe', () => {
+  expect(pack.renderRecipe).toMatchObject({
+    surface: {
+      wall: { relief: .44, staining: .28, moss: .22, importedWeight: .16 },
+      stone: { relief: .66, staining: .38, moss: .34, importedWeight: .20 },
+      roof: { relief: .38, staining: .18, moss: .14, importedWeight: .15 },
+    },
+    grade: { coolAmbient: '#b4cdf0', warmSun: '#ffebbf', ambientOcclusion: .42 },
+  })
+})
+
 it('varies market awnings within a stable three-color palette and preserves the unseeded awning', () => {
   function colors(modelSeed?: number) {
     const built = pack.buildProp(THREE, { ...brazier, category: 'market-stall', modelSeed },

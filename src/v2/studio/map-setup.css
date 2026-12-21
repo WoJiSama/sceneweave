@@ -30,7 +30,8 @@
 .sw-region-row { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
 .sw-region-row { padding-block: 8px; border-top: 1px solid var(--sw-line); }
 .sw-region-row .sw-item-info { overflow-wrap: anywhere; }
-.sw-player-image { display: grid; place-items: center; min-height: 140px; background: #17130f; border-radius: 8px; overflow: hidden; }
+.sw-player-image { display: grid; place-items: center; min-height: 140px; background: var(--sw-surface-subtle, rgba(47, 100, 78, .06)); border-radius: 8px; overflow: hidden; }
+:root[data-ui-theme="dark"] .sw-player-image { background: var(--sw-bg); }
 .sw-player-image img { display: block; max-width: 100%; max-height: min(55dvh, 580px); object-fit: contain; }
 @media (max-width: 550px) {
   .sw-measure-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }

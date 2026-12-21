@@ -14,7 +14,7 @@
 }
 .sw-visuals[aria-label="局部环境"] .sw-visuals-row { flex-wrap: wrap; }
 .sw-visuals[aria-label="局部环境"] button[aria-pressed="true"] {
-  background: #443722;
+  background: var(--sw-gold-soft);
   border-color: var(--sw-gold);
   color: var(--sw-gold);
 }

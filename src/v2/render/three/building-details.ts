@@ -355,7 +355,7 @@ function addFacadeAttachment(context: BuildingDetailContext, layout: BuildingDet
     if (themed && variant !== 'weathered') addRelationBalcony(pieces, finishes, themed, width!, context.tracker, placement.color)
     else addBalcony(pieces, finishes, width!, material(finishes.timber), placement.style)
   } else {
-    emitter = themed ? addRelationLantern(pieces, finishes, themed, finishes.tint(finishes.glass, themed.light), placement.color)
+    emitter = themed ? addRelationLantern(pieces, finishes, themed, finishes.tint(finishes.lanternGlass, themed.light), placement.color)
       : addLantern(pieces, finishes, material(finishes.iron), placement.style)
   }
   if (pieces.mount(group, handedness < 0)) {

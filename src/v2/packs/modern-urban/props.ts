@@ -3,9 +3,22 @@ import type { BuiltProp3D, BuiltPropLight, PropBuildContext, PropCategory, PropV
 
 type Vec3 = readonly [x: number, y: number, z: number]
 type Outline = readonly (readonly [x: number, y: number])[]
+type LeafPalette = readonly [shade: string, leaf: string, sun: string]
 
 const warmWhite = '#ffe9c5'
 const sodiumAmber = '#ffbb72'
+const tau = Math.PI * 2
+const parkGreen = ['#365b46', '#64934f', '#a6bd69'] as const
+const springLime = ['#50693d', '#94ab50', '#cfd77f'] as const
+const cherryBlossom = ['#894f57', '#cf8c89', '#f4c6bc'] as const
+const conifer = ['#274e46', '#4d8061', '#8eae79'] as const
+const streetPalettes = [parkGreen, springLime, cherryBlossom]
+const boughProfile = [[0, -.45], [.33, -.49], [.48, -.39], [.39, -.17], [.27, .08], [.12, .34], [0, .5]]
+
+function treeVariation(seed: number, offset: number): number {
+  const bits = Math.imul(seed ^ (seed >>> 16) ^ offset, 0x45d9f3b)
+  return ((bits ^ (bits >>> 16)) >>> 0) / 0x1_0000_0000
+}
 
 const finishes = {
   asphalt: { color: '#282e32', roughness: 0.89 },
@@ -48,6 +61,7 @@ class PropModel {
   readonly group: THREE.Group
   readonly segments: number
   private readonly materials = new Map<Finish, THREE.MeshStandardMaterial>()
+  private foliageMaterial?: THREE.MeshStandardMaterial
   private readonly lights: BuiltPropLight[] = []
   private readonly animators: NonNullable<BuiltProp3D['animators']> = []
 
@@ -67,13 +81,14 @@ class PropModel {
     return material
   }
 
-  private mesh(name: string, geometry: THREE.BufferGeometry, position: Vec3, finish: Finish): void {
-    const mesh = new this.three.Mesh(geometry, this.material(finish))
+  private mesh(name: string, geometry: THREE.BufferGeometry, position: Vec3, finish: Finish | THREE.MeshStandardMaterial) {
+    const mesh = new this.three.Mesh(geometry, typeof finish === 'string' ? this.material(finish) : finish)
     mesh.name = name
     mesh.position.set(...position)
     mesh.castShadow = !mesh.material.transparent
     mesh.receiveShadow = true
     this.group.add(mesh)
+    return mesh
   }
 
   box(name: string, size: Vec3, position: Vec3, finish: Finish, tiltX = 0): void {
@@ -95,6 +110,28 @@ class PropModel {
   facet(name: string, size: Vec3, position: Vec3, finish: Finish): void {
     const geometry = new this.three.IcosahedronGeometry(0.5, this.view.quality === 'high' ? 1 : 0)
     this.mesh(name, geometry.scale(...size), position, finish)
+  }
+
+  foliage(name: string, size: Vec3, at: Vec3, palette: LeafPalette, phase: number, lift = 0, bough = false): void {
+    const { three } = this
+    const geometry = bough
+      ? new three.LatheGeometry(boughProfile.map(([x, y]) => new three.Vector2(x, y)), this.segments)
+      : new three.IcosahedronGeometry(.5, this.view.quality === 'high' ? 2 : 1)
+    const positions = geometry.getAttribute('position')
+    const colors = new Float32Array(positions.count * 3)
+    const [shade, leaf, sun] = palette.map(tone => new three.Color(tone))
+    const tint = new three.Color()
+    for (let i = 0; i < positions.count; i++) {
+      const x = positions.getX(i), y = positions.getY(i), z = positions.getZ(i)
+      const wave = Math.sin(x * 14 + z * 9 + phase) * Math.cos(y * 8 - z * 7 + phase)
+      const ripple = 1 + wave * (bough ? .1 * (.5 - y) : .085)
+      positions.setXYZ(i, x * ripple, bough ? y + wave * .07 * Math.hypot(x, z) : y * ripple, z * ripple)
+      const light = three.MathUtils.clamp(.48 + y * .92 - x * .17 + z * .11 + wave * .04 + lift, 0, 1)
+      tint.copy(leaf).lerp(light < .5 ? shade : sun, Math.abs(light * 2 - 1)).toArray(colors, i * 3)
+    }
+    geometry.setAttribute('color', new three.BufferAttribute(colors, 3))
+    const material = this.foliageMaterial ??= new three.MeshStandardMaterial({ vertexColors: true, flatShading: false, roughness: .88 })
+    this.mesh(name, geometry.scale(...size), at, material).userData.windCrown = true
   }
 
   ring(name: string, size: Vec3, position: Vec3, finish: Finish, horizontal = true): void {
@@ -414,20 +451,21 @@ function treeGrate(model: PropModel): void {
 function streetTree(model: PropModel, kind: 'pine' | 'broadleaf' | 'willow' | 'bare'): void {
   treeGrate(model)
   model.cylinder('street-tree-trunk', [0.143, 0.65, 0.146], [0, 0.413, 0], 'bark', { top: 0.58 })
+  const seed = model.prop.modelSeed
   if (kind === 'pine') {
-    const seeded = model.prop.modelSeed !== undefined
-    const phase = seeded ? model.view.rand() * Math.PI * 2 : 0
-    const sway = seeded ? 0.04 + model.view.rand() * 0.08 : 0
+    const angle = seed === undefined ? 0 : treeVariation(seed, 89) * tau
+    const sway = seed === undefined ? 0 : 0.04 + treeVariation(seed, 241) * 0.08
     for (let level = 0; level < 3; level++) {
-      const width = (0.89 - level * 0.196) * (seeded ? 0.92 + model.view.rand() * 0.16 : 1)
+      const width = (0.89 - level * 0.196) * (seed === undefined ? 1 : 0.92 + treeVariation(seed, level * 347 + 479) * 0.16)
       const offset = sway * level / 2
-      model.cylinder('trimmed-conifer-crown', [width, 0.405, width],
-        [offset * Math.cos(phase), 0.549 + 0.156 * level, offset * Math.sin(phase)],
-        level === 2 ? 'leafTip' : 'leaf', { top: 0.09 })
+      model.foliage('trimmed-conifer-crown', [width, 0.405, width],
+        [offset * Math.cos(angle), 0.549 + 0.156 * level, offset * Math.sin(angle)],
+        conifer, angle + level * 1.76, (level - 1) * .09, true)
     }
     return
   }
-  const angle = model.view.rand() * Math.PI * 2
+  const angle = (seed === undefined || kind === 'bare' ? model.view.rand() : treeVariation(seed, 89)) * tau
+  const palette = seed === undefined ? parkGreen : streetPalettes[seed % streetPalettes.length]
   for (let limb = 0; limb < 5; limb++) {
     const direction = angle + limb * Math.PI * 2 / 5
     const x = Math.cos(direction) * 0.29
@@ -437,15 +475,21 @@ function streetTree(model: PropModel, kind: 'pine' | 'broadleaf' | 'willow' | 'b
     if (kind === 'bare') {
       model.beam('bare-sapling-twig', [x * 0.76, y - 0.03, z * 0.76], [x * 1.28, y + 0.16, z * 1.28], 0.024, 'bark')
     } else {
-      model.facet('street-tree-leaf-cluster', [0.51, 0.39, 0.49], [x, y + 0.045, z], limb % 2 ? 'leafTip' : 'leaf')
-      if (kind === 'willow') model.facet('weeping-willow-frond', [0.25, 0.49, 0.27], [x * 1.3, y - 0.15, z * 1.3], 'leaf')
+      model.foliage('street-tree-leaf-cluster', [0.54, 0.41, 0.53], [x, y + 0.045, z], palette, direction, -.04)
+      if (kind === 'willow') model.foliage('weeping-willow-frond', [0.26, 0.49, 0.28], [x * 1.3, y - 0.15, z * 1.3],
+        palette, direction + .7, -.12)
     }
   }
   if (kind === 'bare') {
     for (const x of [-0.19, 0.19]) model.box('sapling-stake', [0.038, 0.48, 0.05], [x, 0.34, 0], 'oak')
     model.box('sapling-support-tie', [0.39, 0.039, 0.053], [0, 0.49, 0.039], 'charcoal')
   } else {
-    model.facet('street-tree-crown', [0.62, 0.40, 0.63], [0, 0.89, 0], 'leafTip')
+    model.foliage('street-tree-crown', [0.63, 0.42, 0.64], [0, 0.88, 0], palette, angle, .08)
+    for (let i = 0; i < 2; i++) {
+      const side = angle + i * Math.PI
+      model.foliage('street-tree-leaf-cluster', [.37, .28, .38], [Math.cos(side) * .16, .96 - i * .045, Math.sin(side) * .16],
+        palette, side, .12)
+    }
   }
 }
 
@@ -459,10 +503,13 @@ function planter(model: PropModel, height: number): void {
 
 function hedge(model: PropModel): void {
   planter(model, 0.28)
-  model.profile('clipped-hedge', [[-0.43, 0.28], [-0.46, 0.69], [-0.36, 0.90], [0.36, 0.90], [0.46, 0.69], [0.43, 0.28]],
-    0.77, [0, 0, 0], 'leaf')
-  for (const x of [-0.29, 0, 0.29]) {
-    model.facet('hedge-new-growth', [0.38, 0.25, 0.73], [x, 0.84, 0], 'leafTip')
+  const seed = model.prop.modelSeed
+  const palette = seed !== undefined && seed % 3 === 1 ? springLime : parkGreen
+  const phase = (seed === undefined ? model.view.rand() : treeVariation(seed, 89)) * tau
+  for (let i = -1; i <= 1; i++) {
+    const x = i * .27, angle = phase + i * 2.4
+    model.foliage('clipped-hedge', [.48, .68, .79], [x, .57, 0], palette, angle)
+    model.foliage('hedge-new-growth', [.41, .25, .70], [x, .84 + Math.sin(angle) * .027, 0], palette, angle + 1, .13)
   }
 }
 

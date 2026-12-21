@@ -54,7 +54,8 @@ export function mirrorWaterCamera(source: THREE.PerspectiveCamera, mirror: THREE
   mirror.lookAt(target.add(mirror.position))
   mirror.updateMatrixWorld(true)
 
-  const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -y + 0.002).applyMatrix4(mirror.matrixWorldInverse)
+  // Keep coplanar bed and bank faces out of the capture at grazing angles.
+  const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -(y + 0.001)).applyMatrix4(mirror.matrixWorldInverse)
   const clip = new THREE.Vector4(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant)
   const farCorner = new THREE.Vector4(Math.sign(clip.x), Math.sign(clip.y), 1, 1).applyMatrix4(source.projectionMatrixInverse)
   const denominator = clip.dot(farCorner)
@@ -224,7 +225,22 @@ export class ReflectionPass {
                 (node instanceof THREE.Mesh && fluidMirror(node.material))) excluded.add(node)
           })
           captureScene(renderer, frame.target, excluded, () => {
-            renderer.render(scene, this.mirror)
+            const sky = scene.getObjectByName('sky-dome')
+            const skyPosition = sky && visibleTo(sky, this.mirror) ? sky.position.clone() : undefined
+            try {
+              if (sky && skyPosition) {
+                // The small dome must enclose the reflected eye so the horizon fills the target.
+                sky.position.copy(this.mirror.position)
+                sky.parent?.worldToLocal(sky.position)
+                sky.updateWorldMatrix(false, false)
+              }
+              renderer.render(scene, this.mirror)
+            } finally {
+              if (sky && skyPosition) {
+                sky.position.copy(skyPosition)
+                sky.updateWorldMatrix(false, false)
+              }
+            }
             this.captures = 1
             this.calls = renderer.info.render.calls
             this.triangles = renderer.info.render.triangles

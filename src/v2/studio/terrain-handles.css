@@ -1,29 +1,8 @@
 .sw-terrain-handle-guide {
-  position: absolute;
-  inset: 0;
   overflow: visible;
-  pointer-events: none;
-  color: #d3ffae;
-}
-.sw-terrain-handle-guide polygon, .sw-terrain-handle-guide line {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.5;
-  filter: drop-shadow(0 0 2px #182611);
 }
 .sw-terrain-handle-guide polygon { stroke-dasharray: 6 4; }
-.sw-terrain-handle-guide polygon.sw-terrain-radius-grab {
-  stroke: transparent;
+.sw-terrain-handle-guide .sw-terrain-radius-grab {
   stroke-width: 16;
-  stroke-dasharray: none;
-  filter: none;
-  cursor: grab;
-  pointer-events: stroke;
   touch-action: none;
-}
-.sw-terrain-handles .sw-direct-handle[data-terrain-handle] { color: #d3ffae; }
-.sw-terrain-handles .sw-direct-handle[data-terrain-handle="height"] { color: #ffdc89; }
-.sw-terrain-handles .sw-direct-handle[aria-pressed="true"] {
-  background: #e3ffc6;
-  color: #243b1b;
 }

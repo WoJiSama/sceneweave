@@ -16,7 +16,7 @@ import {
   propLayerOrder2D, queryLights, queryNotes, queryPaths, queryProps, queryRooms, queryTerrain, queryWalls,
   renderWorldPositionPreview2D, renderWorldView2D, visibleLayerView2D,
 } from './renderer2d.js'
-import type { CanvasOverlayDrawerV2, PreviewOverlay2D, Render2DOptions, SelectionHandle2D, Viewport2D } from './renderer2d.js'
+import type { CanvasOverlayDrawerV2, PreviewOverlay2D, Render2DOptions, SelectionHandle2D, SurfaceTheme2D, Viewport2D } from './renderer2d.js'
 import { distance, integerPoint, projectToSegment, propSnap2D, samePoint, snapPointMm, snapToBoardMm, snapToleranceMm, structureSnap2D } from './snap2d.js'
 import type { PropSnap2D, SnapGuide2D, SnapMode2D, StructureSnap2D } from './snap2d.js'
 import { pointBounds } from './spatial-index2d.js'
@@ -435,6 +435,7 @@ export interface Editor2DCallbacks {
 export interface Canvas2DEditorOptions extends Editor2DCallbacks {
   view?: WorldViewV2
   renderOptions?: Render2DOptions
+  surfaceTheme?: SurfaceTheme2D
   /** The workspace owns this cache for one map, floor and audience. */
   planLayers?: PlanLayerCache2D
   /** The host's drawing commands expand the floor bounds to include the committed geometry. */
@@ -753,6 +754,7 @@ export class SceneweaveCanvas2DEditor {
   private movables: ReturnType<typeof movableLookup> = new Map()
   private viewport: Viewport2D = { centerMm: { x: 0, y: 0 }, zoomPxPerM: defaultPanZoom, widthPx: 1, heightPx: 1 }
   private options: Render2DOptions
+  private surfaceTheme: SurfaceTheme2D
   private traceOverlay = false
   private tool: Tool2D = 'select'
   private toolConfig: EditorToolConfig2D = {}
@@ -800,7 +802,9 @@ export class SceneweaveCanvas2DEditor {
         else this.invalidate()
       }, { signal: this.controller.signal })
     }
-    this.options = callbacks.renderOptions ?? {}
+    const { surfaceTheme, ...renderOptions } = callbacks.renderOptions ?? {}
+    this.options = renderOptions
+    this.surfaceTheme = callbacks.surfaceTheme ?? surfaceTheme ?? 'dark'
     this.originalTouchAction = canvas.style.touchAction
     this.originalWidth = canvas.style.width
     this.originalHeight = canvas.style.height
@@ -989,7 +993,14 @@ export class SceneweaveCanvas2DEditor {
     }
   }
 
-  setOptions(opts: Render2DOptions): void {
+  setSurfaceTheme(theme: SurfaceTheme2D): void {
+    if (theme === this.surfaceTheme) return
+    this.surfaceTheme = theme
+    this.invalidate()
+  }
+
+  setOptions({ surfaceTheme, ...opts }: Render2DOptions): void {
+    if (surfaceTheme !== undefined) this.surfaceTheme = surfaceTheme
     if (opts.selectedId !== undefined && opts.selectedId !== this.options.selectedId
       && opts.selectedItem === undefined && opts.selectedItems === undefined) {
       this.options = { ...this.options, selectedItem: undefined, selectedItems: undefined }
@@ -1226,6 +1237,7 @@ export class SceneweaveCanvas2DEditor {
     const preview = this.editorOverlay(view, fluidDraft)
     const options = {
       ...this.options,
+      surfaceTheme: this.surfaceTheme,
       overlayDrawers: this.guides ? [...(this.options.overlayDrawers ?? []), this.guides] : this.options.overlayDrawers,
       traceOverlay: this.traceOverlay,
       terrainAnalysis: sculpting ? this.terrainAnalysis : this.options.terrainAnalysis,

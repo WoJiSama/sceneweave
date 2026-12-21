@@ -111,15 +111,22 @@ export function TerrainHandles({ floor, editor, runtime, selectedId, preview, on
     y: active.centerMm.y + Math.sin(angle) * active.radiusMm,
   })) : []
   const ring = ringWorld.map(p => projection.project(p, terrainY(p.x, p.y)))
-  const ringStart = ring.findIndex(point => inViewport(point, projection))
-  const radiusCursor = ringStart < 0 ? null : ring[ringStart]
   const ringPath = ring.every(point => point !== null) ? ring.map(({ x, y }) => x + ',' + y).join(' ') : undefined
   const verticalGround = active ? terrainY(active.centerMm.x, active.centerMm.y) : 0
   const verticalPin = active && projection.project(active.centerMm, verticalGround)
   const verticalTip = active && projection.project(active.centerMm, verticalGround + Math.min(1700, Math.max(700, active.radiusMm * .30)))
   const heightCursor = verticalPin && verticalTip
-    ? (Math.hypot(verticalPin.x - verticalTip.x, verticalPin.y - verticalTip.y) < 34
-      ? { x: verticalPin.x, y: verticalPin.y - 39 } : verticalTip) : null
+    ? (Math.hypot(verticalPin.x - verticalTip.x, verticalPin.y - verticalTip.y) < 38
+      ? { x: verticalPin.x, y: verticalPin.y - 42 } : verticalTip) : null
+  const clearRingIndex = ring.findIndex(point => inViewport(point, projection)
+    && (!verticalPin || Math.hypot(point.x - verticalPin.x, point.y - verticalPin.y) >= 38)
+    && (!heightCursor || Math.hypot(point.x - heightCursor.x, point.y - heightCursor.y) >= 38))
+  const ringStart = clearRingIndex < 0 ? ring.findIndex(point => inViewport(point, projection)) : clearRingIndex
+  const radiusPin = ring[ringStart]
+  // Keep the radius grip reachable when the entire ring fits behind the center grip.
+  const radiusCursor = radiusPin && verticalPin && clearRingIndex < 0
+    ? { x: verticalPin.x + (verticalPin.x < projection.width / 2 ? 42 : -42), y: verticalPin.y }
+    : radiusPin
 
   function begin(event: PointerEvent<HTMLElement | SVGElement>, stamp: TerrainLandformV2, kind: HandleKind, elevationMm: number) {
     const owner = host.current
@@ -186,10 +193,10 @@ export function TerrainHandles({ floor, editor, runtime, selectedId, preview, on
   return <div ref={host} className="sw-direct-handles sw-terrain-handles" role="group"
     aria-label={runtime ? '沙盘地形操控' : '平面地形操控'} onPointerMove={update} onPointerUp={event => end(event, true)}
     onPointerCancel={event => end(event, false)} onLostPointerCapture={event => end(event, false)}>
-    {active && selected && <svg className="sw-terrain-handle-guide" width={projection.width} height={projection.height} aria-hidden>
-      {ringPath && <>
+    {active && selected && <svg className="sw-handle-guides sw-terrain-handle-guide" width={projection.width} height={projection.height} aria-hidden>
+      {ringPath && <g>
         <polygon points={ringPath} />
-        <polygon points={ringPath} className="sw-terrain-radius-grab"
+        <polygon points={ringPath} className="sw-handle-grab sw-terrain-radius-grab"
           onPointerDown={event => {
             const p = localPoint(host.current!, event)
             const nearest = ring.reduce((best, cursor, index) => cursor && Math.hypot(cursor.x - p.x, cursor.y - p.y)
@@ -197,8 +204,10 @@ export function TerrainHandles({ floor, editor, runtime, selectedId, preview, on
             const ringPoint = ringWorld[nearest]
             begin(event, selected, 'radius', terrainY(ringPoint.x, ringPoint.y))
           }} />
-      </>}
+      </g>}
       {verticalPin && heightCursor && <line x1={verticalPin.x} y1={verticalPin.y} x2={heightCursor.x} y2={heightCursor.y} />}
+      {radiusPin && radiusCursor && radiusCursor !== radiusPin &&
+        <line x1={radiusPin.x} y1={radiusPin.y} x2={radiusCursor.x} y2={radiusCursor.y} />}
     </svg>}
     {floor.terrainLandforms.map(stamp => {
       const shown = stamp.id === active?.id ? active : stamp
@@ -206,21 +215,21 @@ export function TerrainHandles({ floor, editor, runtime, selectedId, preview, on
       const point = projection.project(shown.centerMm, elevation)
       if (!inViewport(point, projection)) return null
       const name = stamp.kind === 'hill' ? '山丘' : '台地'
-      return <button type="button" key={stamp.id} className="sw-direct-handle" data-terrain-handle="center"
+      return <button type="button" key={stamp.id} className="sw-direct-handle" data-kind="move" data-terrain-handle="center"
         data-landform-id={stamp.id} aria-label={name + '中心'} title={name + '中心，可拖动'} aria-pressed={stamp.id === selectedId}
         style={{ left: point.x, top: point.y }} onPointerDown={event => begin(event, stamp, 'move', elevation)}
         onClick={() => onSelect(stamp.id)} onKeyDown={event => action(event, stamp, 'move')}>
-        {stamp.id === selectedId ? <Move size={14} /> : <Mountain size={14} />}
+        {stamp.id === selectedId ? <Move size={18} aria-hidden /> : <Mountain size={18} aria-hidden />}
       </button>
     })}
-    {selected && radiusCursor && <button type="button" className="sw-direct-handle" data-terrain-handle="radius"
+    {selected && radiusCursor && <button type="button" className="sw-direct-handle" data-kind="radius" data-terrain-handle="radius"
       style={{ left: radiusCursor.x, top: radiusCursor.y }} aria-label="调整地形半径" title="调整地形半径"
       onPointerDown={event => begin(event, selected, 'radius', terrainY(ringWorld[ringStart].x, ringWorld[ringStart].y))}
-      onKeyDown={event => action(event, selected, 'radius')}><Maximize2 size={14} /></button>}
-    {selected && inViewport(heightCursor, projection) && <button type="button" className="sw-direct-handle" data-terrain-handle="height"
+      onKeyDown={event => action(event, selected, 'radius')}><Maximize2 size={18} aria-hidden /></button>}
+    {selected && inViewport(heightCursor, projection) && <button type="button" className="sw-direct-handle" data-kind="height" data-terrain-handle="height"
       style={{ left: heightCursor.x, top: heightCursor.y }} aria-label="调整地形高度" title="调整地形高度"
       onPointerDown={event => begin(event, selected, 'height', verticalGround)}
-      onKeyDown={event => action(event, selected, 'height')}><ArrowUp size={16} /></button>}
+      onKeyDown={event => action(event, selected, 'height')}><ArrowUp size={18} aria-hidden /></button>}
     {anchor && description && <output className="sw-handle-value" style={{
       left: Math.min(projection.width - 94, Math.max(94, anchor.x)), top: Math.max(8, anchor.y - 56),
     }}>{description}</output>}

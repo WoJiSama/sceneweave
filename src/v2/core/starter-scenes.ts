@@ -68,7 +68,10 @@ export function createBlankWorld(options: BlankWorldOptions = {}): WorldDocument
 /** Blank map projects start with the editing defaults for their chosen theme. */
 export function createBlankMapProject(options: BlankWorldOptions = {}): WorldDocumentV2 {
   const doc = createBlankWorld(options)
-  if ((options.theme ?? 'outdoor') === 'outdoor') doc.floors[0].nature = createNaturalSurface()
+  if ((options.theme ?? 'outdoor') === 'outdoor') {
+    doc.floors[0].nature = createNaturalSurface()
+    doc.environment.stageMode = 'landscape'
+  }
   return doc
 }
 

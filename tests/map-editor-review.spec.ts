@@ -15,6 +15,7 @@ async function rename(page: Page, name: string) {
 test('keeps the next room default separate and applies it to the selected room explicitly', async ({ page }) => {
   await page.goto('./')
   await createBlankMap(page)
+  await button(page, '侧栏').click()
   await chooseMapTool(page, '房间')
   const canvas = page.getByLabel('编辑战术地图')
   const box = (await canvas.boundingBox())!
@@ -273,7 +274,9 @@ test.describe('portrait touch controls', () => {
       await expect(more).toBeInViewport({ ratio: 1 })
       await more.tap({ trial: true })
       await panel.tap({ trial: true })
-      await expect(toolbar.getByRole('button', { name: '画布', exact: true })).toBeInViewport({ ratio: 1 })
+      await expect(toolbar.getByRole('button', { name: '悬浮', exact: true })).toBeInViewport({ ratio: 1 })
+      await expect(toolbar.getByRole('button', { name: '侧栏', exact: true })).toBeInViewport({ ratio: 1 })
+      await expect(toolbar.getByRole('button', { name: '隐藏界面' })).toBeInViewport({ ratio: 1 })
       expect((await toolbar.boundingBox())!.height).toBeLessThan(90)
       const titleBox = (await title.boundingBox())!
       const sendBox = await send.boundingBox()
@@ -305,5 +308,13 @@ test.describe('portrait touch controls', () => {
       expect(await send.boundingBox()).toEqual(sendBox)
       expect(await panel.boundingBox()).toEqual(panelBox)
     }
+    await toolbar.getByRole('button', { name: '更多工具' }).tap()
+    await page.getByRole('menuitem', { name: '切换到深色' }).tap()
+    await expect(page.locator('html')).toHaveAttribute('data-ui-theme', 'dark')
+    await toolbar.getByRole('button', { name: '隐藏界面' }).tap()
+    await expect(toolbar).toBeHidden()
+    await expect(page.getByRole('navigation', { name: '绘图工具' })).toBeHidden()
+    await button(page, '显示界面').tap()
+    await expect(toolbar).toBeVisible()
   })
 })

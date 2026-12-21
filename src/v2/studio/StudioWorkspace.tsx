@@ -1,17 +1,17 @@
 import {
-  Bot, Box, Check, ChevronDown, ChevronUp, CircleHelp, Download, FileCode2, Home, Image, LockKeyhole, LockKeyholeOpen, Magnet, Minus,
-  MoreHorizontal, MousePointer2, PanelRight, Plus, Redo2, RotateCw, Settings2, Sparkles, SprayCan, Undo2, Upload,
+  Bot, Box, Check, ChevronDown, ChevronUp, CircleHelp, CloudSun, Download, Eye, EyeOff, FileCode2, Home, Image, LockKeyhole, LockKeyholeOpen, Magnet, Minus,
+  Moon, MoreHorizontal, MousePointer2, PanelRight, Plus, Redo2, RotateCw, Settings2, Sparkles, SprayCan, Sun, Undo2, Upload,
 } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { BufferGeometry, Material, Object3D, Texture } from 'three'
 import {
-  ARCHIVE_LIMITS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, filterWorldForAudience, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
+  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, filterWorldForAudience, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
   clampOpeningOnWall, createNaturalSurface, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, MAX_NATURAL_STROKES, PackRegistry, pointInPolygonMm,
-  adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
+  adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, moodEnvironmentPatch, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveMood, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
 } from '@sceneweave/core'
 import type {
-  ArtStyle2D, AssetUsageRole, Audience, BoundsMm, BuildingV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
+  ArtStyle2D, AssetUsageRole, AtmosphereMood, Audience, BoundsMm, BuildingV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
   FrontageV2, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoomFusionModeV2, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
@@ -55,7 +55,8 @@ import type { FillSettings } from './fill-settings.js'
 import { terraceNames, townTones } from './scenery-preview.js'
 import { defaultPitchDeg, roofStyles, townRoofStyles } from './roof-options.js'
 import { BuildingControls } from './inspector/BuildingControls.js'
-import type { BuildingFocus } from './building-edit.js'
+import { applyBuildingEdit, convertedStoreys, type BuildingFocus } from './building-edit.js'
+import type { UiTheme } from './ui-theme.js'
 import { DirectHandles } from './DirectHandles.js'
 import { RoomConnections, wallBordersSecret } from './RoomTools.js'
 import { filterUnifiedAssets, furnitureCatalogEntry, loadUnifiedAssetCatalog, type UnifiedAssetCatalog } from './asset-catalog.js'
@@ -275,15 +276,15 @@ const audiences: Record<Audience, string> = { gm: '主持人 GM', player: '玩�
 const tabs: Record<StudioPanelTab, string> = {
   inspect: '属性', layers: '图层', scene: '场景', extensions: '扩展',
 }
-const workspaceLayouts = { professional: '专业', canvas: '画布' } as const
+const workspaceLayouts = { canvas: '悬浮', professional: '侧栏' } as const
 type WorkspaceLayout = keyof typeof workspaceLayouts
 const workspaceLayoutKey = 'sceneweave.v2.workspace-layout'
 
-function readWorkspaceLayout(): WorkspaceLayout {
+export function readWorkspaceLayout(): WorkspaceLayout {
   try {
-    return window.localStorage.getItem(workspaceLayoutKey) === 'canvas' ? 'canvas' : 'professional'
+    return window.localStorage.getItem(workspaceLayoutKey) === 'professional' ? 'professional' : 'canvas'
   } catch {
-    return 'professional'
+    return 'canvas'
   }
 }
 const threeQualities: Record<ThreeQuality, string> = { high: '高画质', balanced: '流畅模式' }
@@ -300,6 +301,12 @@ function readThreeQuality(): ThreeQuality {
 const surfaceModes: Record<SurfaceTextureMode, string> = { 'blend-2d': '2D 血脉融合', 'pure-3d': '纯 3D PBR' }
 const artStyles: Record<ArtStyle2D, string> = { original: '原画', handDrawn: '手绘', tea: '茶绘', lineArt: '线稿' }
 const times: Record<TimeOfDay, string> = { dawn: '清晨', noon: '正午', dusk: '黄昏', night: '深夜' }
+const moodOptions: Record<AtmosphereMood, { label: string; title: string }> = {
+  bright: { label: '明朗', title: '晴昼明朗，清透日光与轻柔和画风' },
+  warm: { label: '暖暮', title: '暖金黄昏，柔和夕照与暖色窗灯' },
+  grim: { label: '阴郁', title: '冷雾阴沉，高对比暖灯与苍古质感' },
+  night: { label: '夜色', title: '静谧夜幕，月色蓝调与灯火微光' },
+}
 const cameras = { overview: '全景', tactical: '战棋俯视', street: '街道低角' } as const
 const floorMaterials = { 'wood-floor': '木地板', 'stone-floor': '石地板', 'basalt-floor': '玄武岩', 'dirt-floor': '夯土地面' }
 const terrainMaterials = { 'ground-grass': '草地', 'ground-moss': '苔地', 'ground-loam': '腐土', 'ground-gravel': '砾石', 'ground-rock': '岩面' }
@@ -316,6 +323,14 @@ const townWalls: Record<WallStyleKind, string> = {
 const PackSwitchDialog = lazy(() => import('./StudioModals.js').then(module => ({ default: module.StudioDialog })))
 const roofMaterials: Record<RoofMaterialKind, string> = {
   terracotta: '红陶瓦', slate: '青石板', 'wood-shingle': '木瓦', thatch: '茅草', stone: '石板',
+}
+const roofMaterialColors: Record<RoofMaterialKind, string> = {
+  terracotta: '#b95638', slate: '#496379', 'wood-shingle': '#89664c', thatch: '#b68341', stone: '#727570',
+}
+
+function townRoofTonePatch(frontage: FrontageV2, tone: TownRoofTone): Partial<FrontageV2> {
+  return { roofTone: tone, roof: { ...frontage.roof,
+    material: tone === 'clay' || tone === 'ochre' ? 'terracotta' : tone === 'sage' ? 'wood-shingle' : 'slate' } }
 }
 const roomVisibility: Record<Visibility, string> = { public: '公开', gm: '秘密房间' }
 const noteVisibility: Record<Visibility, string> = { gm: '主持人私密', public: '公开标签' }
@@ -405,8 +420,7 @@ function FrontageFields({ frontage, town, changeUnit }: {
           {(Object.keys(townTones) as TownRoofTone[]).map(tone => {
             const [label, color] = townTones[tone]
             return <button type="button" key={tone} aria-label={label} title={label} aria-pressed={tone === frontage.roofTone}
-              onClick={() => { if (tone !== frontage.roofTone) changeUnit({ roofTone: tone, roof: { ...frontage.roof,
-                material: tone === 'clay' || tone === 'ochre' ? 'terracotta' : tone === 'sage' ? 'wood-shingle' : 'slate' } }) }}>
+              onClick={() => { if (tone !== frontage.roofTone) changeUnit(townRoofTonePatch(frontage, tone)) }}>
               <i aria-hidden="true" style={{ background: color }} /></button>
           })}
         </div></> : <SelectField label="屋顶材质" choices={roofMaterials} value={frontage.roof.material}
@@ -837,6 +851,8 @@ interface WorkspaceProps {
   atlas?: StudioAtlasProps
   plugins?: readonly InstalledStudioExtension[]
   store: WorldStore
+  uiTheme: UiTheme
+  onChangeUiTheme: (theme: UiTheme) => void
   saveStatus: StudioSaveStatus
   onHome: () => void
   onRetrySave: () => void
@@ -857,7 +873,7 @@ function bindCanvasTouches(viewport: HTMLDivElement | null) {
 }
 
 export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveConflict, onSaveCopy, onExitAfterConflict,
-  atlas, plugins = defaultExtensions, innPractice = false, startIn3D = false }: WorkspaceProps) {
+  atlas, plugins = defaultExtensions, innPractice = false, startIn3D = false, uiTheme, onChangeUiTheme }: WorkspaceProps) {
   const { host: extensionHost, enabledPlugins, registryRevision } = useStudioExtensions(plugins)
   const doc = useSyncExternalStore(store.subscribe, store.getSnapshot)
   const doorLinks = useMemo(() => new Map(atlas?.links.flatMap(link =>
@@ -890,13 +906,19 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [sceneRevision, reframeScene] = useState(0)
   const [tab, setTab] = useState<StudioPanelTab>('inspect')
   const [layout, setLayout] = useState(readWorkspaceLayout)
+  const [cleanView, setCleanView] = useState(false)
+  const hideHudButton = useRef<HTMLButtonElement>(null)
+  const restoreHudButton = useRef<HTMLButtonElement>(null)
+  const focusHudButton = useRef(false)
   const [drawerPage, setDrawerPage] = useState<'selection' | 'map'>('selection')
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const [moodMenuOpen, setMoodMenuOpen] = useState(false)
   const [snapMenuOpen, setSnapMenuOpen] = useState(false)
   const moreMenuRef = useRef<HTMLDivElement>(null)
+  const moodMenuRef = useRef<HTMLDivElement>(null)
   const snapMenuRef = useRef<HTMLDivElement>(null)
   const [practiceFloor, setPracticeFloor] = useState(innPractice ? floorId : null)
-  const [drawerOpen, setDrawerOpen] = useState(() => layout === 'professional' && !startIn3D && window.innerWidth > 960)
+  const [drawerOpen, setDrawerOpen] = useState(() => layout === 'professional' && window.innerWidth > 960)
   const [leftOpen, setLeftOpen] = useState(() => !!innPractice || !!atlas?.returnToken || (layout === 'professional' && window.innerWidth > 960))
   const [tokenLibraryId, setTokenLibraryId] = useState(atlas?.returnToken?.id)
   const [continuous, setContinuous] = useState(false)
@@ -1089,13 +1111,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   useEffect(() => {
     const small = window.matchMedia('(max-width: 960px)')
     const adapt = () => {
-      if (small.matches && leftOpen && drawerOpen) setDrawerOpen(false)
+      if (!small.matches) return
+      setMoodMenuOpen(false)
+      if (leftOpen && drawerOpen) setDrawerOpen(false)
     }
     adapt()
     small.addEventListener('change', adapt)
     return () => small.removeEventListener('change', adapt)
   }, [leftOpen, drawerOpen])
-  const nav = useMapNavigation(viewMode, editor, runtime?.engine, !!modal || unifiedImport.open || !!editingPersonalAsset || !!contextMenu || moreMenuOpen || snapMenuOpen || floorMenuOpen,
+  const popoverOpen = moreMenuOpen || moodMenuOpen || snapMenuOpen || floorMenuOpen
+  const nav = useMapNavigation(viewMode, editor, runtime?.engine, !!modal || unifiedImport.open || !!editingPersonalAsset || !!contextMenu || popoverOpen,
     isGM, index => chooseCategory(categories[index].id))
   const rotateKey = keyLabel(nav.bindings.rotate)
   const moveKeys = [nav.bindings.w, nav.bindings.a, nav.bindings.s, nav.bindings.d].map(keyLabel)
@@ -1141,6 +1166,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const relationsEnabled = Boolean(doc.relations?.enabled)
   const derivedByEntityId = authorizedView.derivedRelations?.byEntityId
   const effectiveWeathering = resolveWeathering(view.environment, view.packId)
+  const currentMood = resolveMood(doc.environment, doc.packId)
   const catalogPackId = catalogPackOverride || (isKnownStudioPackId(doc.packId) ? doc.packId : DEFAULT_CREATION_THEME)
   const followPackChoice = { '': `跟随地图主题（${packLabel(doc.packId)}）` }
   const packChoices = { ...followPackChoice, ...CREATION_THEME_LABELS }
@@ -1455,6 +1481,25 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
   }, [moreMenuOpen, snapMenuOpen, floorMenuOpen])
 
+  useEffect(() => {
+    if (!moodMenuOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (!moodMenuRef.current?.contains(event.target as Node | null)) setMoodMenuOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      const menu = moodMenuRef.current
+      if (menu?.contains(document.activeElement)) menu.querySelector<HTMLButtonElement>('.sw-mood-toggle')?.focus()
+      setMoodMenuOpen(false)
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [moodMenuOpen])
+
   function inspectHit(next: HitResult2D | null, activeTool = tool) {
     if (!isGM) return
     setDrawerPage('selection')
@@ -1473,7 +1518,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     selectHit({ kind, id })
     if (kind === 'prop' && tool === 'prop' && !tokenStamp && !furniture && !continuous) {
       chooseTool('select')
-      if (window.innerWidth <= 960 && !practicing) { setDrawerOpen(true); setLeftOpen(false) }
+      if (window.innerWidth <= 960 && !practicing) {
+        setDrawerOpen(layout === 'professional')
+        setLeftOpen(false)
+      }
     }
   }
 
@@ -1582,12 +1630,29 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     try { window.localStorage.setItem(workspaceLayoutKey, next) } catch { /* Storage may be disabled. */ }
     if (next === 'canvas') {
       if (tool === 'select' && category === 'select' && !viewsOpen && tab === 'inspect' && !practicing) setLeftOpen(false)
-      if (drawerPage === 'selection' && !visibleSelection.length) setDrawerOpen(false)
-    } else if (isGM && window.innerWidth > 960) {
+      if (drawerPage === 'selection') setDrawerOpen(false)
+    } else if (isGM) {
       setLeftOpen(true)
-      if (show2D) setDrawerOpen(true)
+      setDrawerOpen(window.innerWidth > 960)
     }
   }
+
+  function changeCleanView(next: boolean) {
+    focusHudButton.current = true
+    setCleanView(next)
+    setContextMenu(null)
+    setMoreMenuOpen(false)
+    setMoodMenuOpen(false)
+    setSnapMenuOpen(false)
+    setFloorMenuOpen(false)
+  }
+
+  useLayoutEffect(() => {
+    if (!focusHudButton.current) return
+    focusHudButton.current = false
+    const button = cleanView ? restoreHudButton.current : hideHudButton.current
+    button?.focus({ preventScroll: true })
+  }, [cleanView])
 
   function focusSelection() {
     const points = selectedRoom?.polygonMm ?? selectedArea?.polygonMm ?? selectedPath?.centerlineMm ??
@@ -1697,6 +1762,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     tokenRequest.current++
     setCamera(undefined)
     setAudience(next)
+    setMoodMenuOpen(false)
     setPointDraft(null)
     setCorner(null)
     setTokenStamp(null)
@@ -2918,7 +2984,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     const header = toolbar.current
     const workspace = header?.parentElement
     if (!header || !workspace) return
-    const update = () => workspace.style.setProperty('--sw-top', `${header.offsetTop + header.offsetHeight + 6}px`)
+    const update = () => {
+      if (!header.offsetHeight) return
+      const top = `${header.offsetTop + header.offsetHeight + 6}px`
+      workspace.style.setProperty('--sw-top', top)
+      workspace.style.setProperty('--sw-viewport-hud-top', top)
+    }
     update()
     const observer = new ResizeObserver(update)
     observer.observe(header)
@@ -3089,7 +3160,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   })
 
   const drawingShortcut = useEffectEvent((event: KeyboardEvent) => {
-    if (!isGM || !show2D || contextMenu || snapMenuOpen || moreMenuOpen || inControl(event) || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return
+    if (!isGM || !show2D || contextMenu || snapMenuOpen || moreMenuOpen || moodMenuOpen || inControl(event) || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return
     if (event.shiftKey || modal) return
     const upper = event.key.toUpperCase()
     const entry = railTools.find(item => item.key === upper)
@@ -3117,11 +3188,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     }
   }, [session, show2D, isGM, draftScope, activeLayerId, canvasTool, draftMode, extensionHost])
 
+  const createPlanEditor = useEffectEvent((element: HTMLCanvasElement) => {
+    const options = Object.assign(editorCallbacks.current, { surfaceTheme: uiTheme })
+    return new SceneweaveCanvas2DEditor(element, options)
+  })
+
   useLayoutEffect(() => {
     if (!show2D || !canvas.current) return
     const onDrawingKey = (event: KeyboardEvent) => drawingShortcut(event)
     window.addEventListener('keydown', onDrawingKey, true)
-    const instance = new SceneweaveCanvas2DEditor(canvas.current, editorCallbacks.current)
+    const instance = createPlanEditor(canvas.current)
     const cancel = () => stopDrag()
     editor.current = instance
     const detachOverlays = extensionHost.attachCanvas(instance)
@@ -3136,6 +3212,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       setPointDraft(null)
     }
   }, [show2D, audience, extensionHost])
+
+  useEffect(() => {
+    (editor.current as { setSurfaceTheme?: (theme: UiTheme) => void } | null)?.setSurfaceTheme?.(uiTheme)
+  }, [uiTheme, show2D])
 
   useLayoutEffect(() => {
     // The editor applies layer visibility itself. Keep all authorized walls available for shared-wall alignment.
@@ -3697,6 +3777,19 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     })
   }
 
+  function toggleQuickVisibility() {
+    if (movable.length === 1) {
+      toggleVisibility(movable[0])
+      return
+    }
+    const source = selectedRoom ?? selectedPath ?? selectedArea
+    if (!source) return
+    const visibility = source.visibility === 'gm' ? 'public' : 'gm'
+    if (selectedRoom) apply(() => store.updateRoom(source.id, { visibility }))
+    else if (selectedPath) apply(() => store.updatePath(source.id, { visibility }))
+    else apply(() => store.updateTerrainArea(source.id, { visibility }))
+  }
+
   useLayoutEffect(() => {
     const menu = menuRef.current
     if (!contextMenu || !menu) return
@@ -3795,15 +3888,22 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (inControl(event) && modal !== 'shortcuts' && (!contextMenu || event.key !== 'Escape')) return
     const key = bindingKey(event)
     const modifier = event.ctrlKey || event.metaKey
+    if (!modifier && (key === 'h' || (cleanView && key === 'escape'))
+      && !modal && !unifiedImport.open && !editingPersonalAsset && !document.querySelector('dialog[open]')) {
+      event.preventDefault()
+      event.stopPropagation()
+      if (!event.repeat) changeCleanView(!cleanView)
+      return
+    }
     if (!modifier && (key === '?' || (event.shiftKey && event.code === 'Slash')) && (!modal || modal === 'shortcuts')) {
       event.preventDefault()
       setContextMenu(null)
       if (!event.repeat) setModal(modal ? null : 'shortcuts')
       return
     }
-    if (modal || unifiedImport.open || editingPersonalAsset || (key !== 'escape' && (contextMenu || moreMenuOpen || snapMenuOpen || floorMenuOpen))) return
+    if (modal || unifiedImport.open || editingPersonalAsset || (key !== 'escape' && (contextMenu || popoverOpen))) return
     if (key === 'escape') {
-      if (contextMenu || moreMenuOpen || snapMenuOpen || floorMenuOpen) {
+      if (contextMenu || popoverOpen) {
         setContextMenu(null)
         setFloorMenuOpen(false)
         return
@@ -4549,10 +4649,23 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </PanelSection>
   }
 
+  function renderMoodPills(label: string) {
+    return <div className="sw-mood-pills" role="group" aria-label={label}>
+      {ATMOSPHERE_MOODS.map(mood => <button key={mood} type="button" className="sw-button"
+        aria-pressed={currentMood === mood} title={moodOptions[mood].title}
+        onClick={() => atmosphere(moodEnvironmentPatch(mood, doc.packId))}>{moodOptions[mood].label}</button>)}
+    </div>
+  }
+
   function renderAtmosphere() {
     return <>
       <PanelSection title="主题包">
         <SelectField label="地图主题" choices={creationThemeChoices(doc.packId)} value={doc.packId} onChange={requestPackSwitch} />
+        <div className="sw-field">
+          <span>场景氛围</span>
+          {renderMoodPills('场景氛围')}
+          <p className="sw-muted">氛围独立于主题包：中世纪等主题可一键切换明朗晴昼或冷雾阴郁。</p>
+        </div>
         <div className="sw-field">
           <span>场景旧化 · {doc.environment.weathering === undefined ? '默认' : WEATHERING_LABELS[effectiveWeathering]}</span>
           <div className="sw-weathering-segments" role="group" aria-label="场景旧化">
@@ -5570,6 +5683,22 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const draftHint = !pointDraft ? '' : pointDraft.canFinish ? `已定 ${pointDraft.pointCount} 点`
     : !pointDraft.pointCount && pointDraft.canRedo ? '可重做' : pointDraft.pointCount < minPoints
       ? `还需 ${minPoints - pointDraft.pointCount} 点` : '请调整轮廓'
+  const quickBuilding = layout === 'canvas' && !drawerOpen && !pointDraft && selectedRoom ? building : undefined
+  const frontage = selectedRoom?.frontage
+  const storeys = frontage?.storeys ?? quickBuilding?.profile?.storeys ?? 1
+  const minimumStoreys = quickBuilding ? Math.max(1, ...convertedStoreys(doc, frontage && selectedRoom
+    ? [selectedRoom.id] : quickBuilding.roomIds).map(room => room.storeySection!.storeyNumber)) : 1
+  const quickBuildingLocked = selectedLocked || housesLocked || (!!quickBuilding && isBuildingLocked(doc, quickBuilding))
+  const quickVisibility = (selectedRoom ?? selectedProp ?? selectedPath ?? selectedArea ?? selectedLight ?? selectedNote)?.visibility
+  const quickLabel = visibleSelection.length > 1 ? `已选 ${visibleSelection.length} 项`
+    : selectedRoom?.mapLabel?.name || selectedRoom?.name || selectedProp?.name || selectedNote?.title
+      || selectedArea?.mapLabel?.name || selectedPath?.mapLabel?.name || selectedOpening?.name
+      || railTools.find(entry => entry.tool === (selectedPath?.kind ?? selectedOpening?.kind))?.label
+      || (selectedArea ? selectedArea.kind === 'water' ? '水域' : '地形'
+        : selectedWall ? '墙体' : selectedLight ? '光源' : selectedNote ? '注记' : '已选对象')
+  const nextTheme = uiTheme === 'light' ? 'dark' : 'light'
+  const themeLabel = nextTheme === 'dark' ? '切换到深色' : '切换到浅色'
+  const ThemeIcon = nextTheme === 'dark' ? Moon : Sun
   const renderPanel = {
     inspect: renderToolDetails,
     layers: renderLayers,
@@ -5594,7 +5723,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       onRoomPreview: show3D && activeThreePack && !threeError ? setRoomPreview : undefined,
       roomPreview: outlining ? roomPreview : undefined,
     } : undefined
-  return <main className="sw-workspace" data-view={preparing ? '2d' : viewMode} data-layout={layout} data-opening={preparing ? viewMode : anticipating ? '3d' : undefined}
+  return <main className="sw-workspace" data-view={preparing ? '2d' : viewMode} data-layout={layout} data-clean={cleanView || undefined}
+    data-opening={preparing ? viewMode : anticipating ? '3d' : undefined}
     data-left={isGM && leftOpen} data-gm={isGM} data-drawer={drawerOpen && isGM} data-saving={saveStatus.kind === 'saving' || undefined}>
     {isGM && <>
       <MapToolRail category={category} onChoose={chooseCategory} />
@@ -5759,80 +5889,116 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </div>
 
     <header ref={toolbar} className="sw-workspace-toolbar" aria-label="编辑器工具栏">
-      <button type="button" className="sw-button" onClick={returnHome}><Home size={15} aria-hidden="true" /> 首页</button>
-      <div className="sw-project-title">
-        {isGM ? <NameInput className="sw-project-name" label="工程名称" value={doc.name} onRename={name => apply(() => store.setName(name))} />
-          : <span className="sw-project-name sw-player-name">玩家地图</span>}
-        <div className="sw-save-controls">
-          {saveStatus.kind === 'error' ? saveConflict ? <span className="sw-save-status sw-save-error">保存冲突</span>
-            : isGM ? <button type="button" className="sw-save-status sw-save-error" onClick={onRetrySave}>重试保存</button>
-              : <span className="sw-save-status sw-save-error">保存失败</span>
-            : <span className="sw-save-status" role="status" data-saved={saveStatus.kind === 'saved'}
-                title={saveStatus.kind === 'temporary' ? '刷新或关闭页面后会丢失，请先备份工程。' : undefined}>
-              {saveStatus.kind === 'saved' ? '已存此浏览器' : saveStatus.kind === 'temporary' ? '仅本页暂存'
-                : saveStatus.kind === 'preview' ? <><span className="sw-full-label">示范预览 · </span>编辑后另存</> : '保存中…'}
-            </span>}
-          {isGM && !saveConflict && <button type="button" className="sw-button sw-backup-button" title="备份工程（含秘密）"
-            aria-label="备份工程" onClick={downloadBackup}><Download size={13} aria-hidden="true" /><span>备份</span></button>}
+      <div className="sw-toolbar-start">
+        <button type="button" className="sw-button" onClick={returnHome}><Home size={15} aria-hidden="true" /> 首页</button>
+        <div className="sw-project-title">
+          {isGM ? <NameInput className="sw-project-name" label="工程名称" value={doc.name} onRename={name => apply(() => store.setName(name))} />
+            : <span className="sw-project-name sw-player-name">玩家地图</span>}
+          <div className="sw-save-controls">
+            {saveStatus.kind === 'error' ? saveConflict ? <span className="sw-save-status sw-save-error">保存冲突</span>
+              : isGM ? <button type="button" className="sw-save-status sw-save-error" onClick={onRetrySave}>重试保存</button>
+                : <span className="sw-save-status sw-save-error">保存失败</span>
+              : <span className="sw-save-status" role="status" data-saved={saveStatus.kind === 'saved'}
+                  title={saveStatus.kind === 'temporary' ? '刷新或关闭页面后会丢失，请先备份工程。' : undefined}>
+                {saveStatus.kind === 'saved' ? '已存此浏览器' : saveStatus.kind === 'temporary' ? '仅本页暂存'
+                  : saveStatus.kind === 'preview' ? <><span className="sw-full-label">示范预览 · </span>编辑后另存</> : '保存中…'}
+              </span>}
+            {isGM && !saveConflict && <button type="button" className="sw-button sw-backup-button" title="备份工程（含秘密）"
+              aria-label="备份工程" onClick={downloadBackup}><Download size={13} aria-hidden="true" /><span>备份</span></button>}
+          </div>
+          {isGM && pointDraft && <span className="sw-unsaved" title="当前绘制还未写入工程，完成绘制后才会保存和导出">草稿未完成</span>}
+          {isGM && paused && !pointDraft && <button type="button" className="sw-resume-draft" title="返回草稿所在位置并继续绘制" onClick={continueDraft}>
+            继续{pausedFloor && floorLabel(pausedFloor.index)}{railTools.find(entry => entry.tool === paused.tool)?.label}草稿
+          </button>}
         </div>
-        {isGM && pointDraft && <span className="sw-unsaved" title="当前绘制还未写入工程，完成绘制后才会保存和导出">草稿未完成</span>}
-        {isGM && paused && !pointDraft && <button type="button" className="sw-resume-draft" title="返回草稿所在位置并继续绘制" onClick={continueDraft}>
-          继续{pausedFloor && floorLabel(pausedFloor.index)}{railTools.find(entry => entry.tool === paused.tool)?.label}草稿
-        </button>}
+        <div className="sw-toolbar-history">
+          <button type="button" className="sw-icon-button" title={pointDraft ? '退回上一个点（Ctrl+Z）' : '撤销（Ctrl+Z）'} aria-label="撤销" disabled={!isGM || (pointDraft ? !canUndoPoint : !store.canUndo())}
+            onClick={undoEdit}><Undo2 size={16} aria-hidden="true" /></button>
+          <button type="button" className="sw-icon-button" title={pointDraft ? '恢复上一个点（Ctrl+Y）' : '重做（Ctrl+Y / Ctrl+Shift+Z）'} aria-label="重做"
+            disabled={!isGM || (pointDraft ? !pointDraft.canRedo : !store.canRedo())} onClick={redoEdit}><Redo2 size={16} aria-hidden="true" /></button>
+        </div>
       </div>
-      <div className="sw-toolbar-modes">
-        <Segmented label="视图模式" choices={viewModes} compact={{ '2d': '2D', split: '分屏', '3d': '3D' }} value={viewMode}
-          onChange={switchView} onIntent={anticipateView} status={preparing ? '正在切换到 3D' : undefined} />
-        {show3D && !preparing && <div className="sw-roof-controls">
-          <Segmented label="屋顶视图" choices={roofModes} value={roofMode} onChange={setRoofMode} />
-          {doc.floors.length > 1 && <button type="button" className="sw-button" aria-pressed={stackFloors}
-            title="在 3D 视图中同时显示上下楼层（上层半透明透视）" onClick={() => setStackFloors(enabled => !enabled)}>叠层透视</button>}
-        </div>}
-        <Segmented label="受众" choices={audiences} compact={{ gm: 'GM' }} value={audience} onChange={changeAudience} />
-        {viewMode === 'split' && <button className="sw-button" type="button" title="同步两侧视图中心" aria-pressed={nav.linked}
-          onClick={() => nav.setLinked(!nav.linked)}>联动</button>}
-        <Segmented label="工作区布局" choices={workspaceLayouts} value={layout} onChange={changeLayout} />
-        <button type="button" className="sw-icon-button" title={pointDraft ? '退回上一个点（Ctrl+Z）' : '撤销（Ctrl+Z）'} aria-label="撤销" disabled={!isGM || (pointDraft ? !canUndoPoint : !store.canUndo())}
-          onClick={undoEdit}><Undo2 size={16} aria-hidden="true" /></button>
-        <button type="button" className="sw-icon-button" title={pointDraft ? '恢复上一个点（Ctrl+Y）' : '重做（Ctrl+Y / Ctrl+Shift+Z）'} aria-label="重做"
-          disabled={!isGM || (pointDraft ? !pointDraft.canRedo : !store.canRedo())} onClick={redoEdit}><Redo2 size={16} aria-hidden="true" /></button>
-      </div>
-      <div className="sw-toolbar-actions">
-        <button type="button" className="sw-button sw-button-primary sw-open-export" onClick={() => openExport()}><Download size={15} aria-hidden="true" /> 导出</button>
-        <div className="sw-toolbar-more" ref={moreMenuRef}>
-          <button type="button" className="sw-button" aria-expanded={moreMenuOpen} aria-label="更多工具"
-            onClick={() => setMoreMenuOpen(open => !open)}>
-            <MoreHorizontal size={15} aria-hidden="true" /> 更多<ChevronDown size={13} aria-hidden="true" />
-          </button>
-          {moreMenuOpen && <div className="sw-more-popover" role="menu" aria-label="更多工具">
-            {isGM && (['scene', 'extensions'] as const).map(id =>
-              <button key={id} type="button" className="sw-button" role="menuitem"
-                onClick={() => { setMoreMenuOpen(false); openPanel(id) }}>{tabs[id]}</button>)}
-            {isGM && <button type="button" role="menuitem" className="sw-button" onClick={() => { setMoreMenuOpen(false); openMapProperties() }}>
-              <Settings2 size={15} aria-hidden="true" /> 地图属性与天气
-            </button>}
-            <button type="button" role="menuitem" className="sw-button" disabled={!isGM} onClick={() => { setMoreMenuOpen(false); setModal('generator') }}>
-              <Sparkles size={15} aria-hidden="true" /> 生成地图
-            </button>
-            <button type="button" role="menuitem" className="sw-button" disabled={!isGM} aria-label="AI 地图助手" onClick={() => { setMoreMenuOpen(false); setModal('ai') }}>
-              <Bot size={15} aria-hidden="true" /> AI 地图助手
-            </button>
-            <button type="button" role="menuitem" className="sw-button" disabled={!isGM} onClick={() => { setMoreMenuOpen(false); setModal('blueprint') }}>
-              <FileCode2 size={15} aria-hidden="true" /> 蓝图 JSON
-            </button>
-            {isGM && !saveConflict && <button type="button" role="menuitem" className="sw-button" onClick={() => {
-              setMoreMenuOpen(false)
-              downloadBackup()
-            }}><Download size={15} aria-hidden="true" /> 备份工程（含秘密）</button>}
-            <button type="button" role="menuitem" className="sw-button" aria-label="快捷键与操作指南" onClick={() => { setMoreMenuOpen(false); setModal('shortcuts') }}>
-              <CircleHelp size={15} aria-hidden="true" /> 快捷键与指南
-            </button>
+      <div className="sw-toolbar-end">
+        <div className="sw-toolbar-modes">
+          <Segmented label="视图模式" choices={viewModes} compact={{ '2d': '2D', split: '分屏', '3d': '3D' }} value={viewMode}
+            onChange={switchView} onIntent={anticipateView} status={preparing ? '正在切换到 3D' : undefined} />
+          {show3D && !preparing && <div className="sw-roof-controls">
+            <Segmented label="屋顶视图" choices={roofModes} value={roofMode} onChange={setRoofMode} />
+            {doc.floors.length > 1 && <button type="button" className="sw-button" aria-pressed={stackFloors}
+              title="在 3D 视图中同时显示上下楼层（上层半透明透视）" onClick={() => setStackFloors(enabled => !enabled)}>叠层透视</button>}
           </div>}
+          <Segmented label="受众" choices={audiences} compact={{ gm: 'GM' }} value={audience} onChange={changeAudience} />
+          {viewMode === 'split' && <button className="sw-button" type="button" title="同步两侧视图中心" aria-pressed={nav.linked}
+            onClick={() => nav.setLinked(!nav.linked)}>联动</button>}
+          <Segmented label="工作区布局" choices={workspaceLayouts} value={layout} onChange={changeLayout} />
         </div>
-        {isGM && <button type="button" className="sw-button" aria-expanded={drawerOpen} aria-controls={controlsId}
-          onClick={() => { setDrawerOpen(!drawerOpen); if (window.innerWidth <= 960) setLeftOpen(false) }}><PanelRight size={15} aria-hidden="true" /> 属性</button>}
+        <div className="sw-toolbar-actions">
+          <button type="button" className="sw-button sw-button-primary sw-open-export" onClick={() => openExport()}><Download size={15} aria-hidden="true" /> 导出</button>
+          {isGM && <div className="sw-toolbar-mood" ref={moodMenuRef}>
+            <button type="button" className="sw-button sw-mood-toggle" aria-expanded={moodMenuOpen} aria-label="场景氛围"
+              title={moodOptions[currentMood].label} onClick={() => { setMoreMenuOpen(false); setMoodMenuOpen(open => !open) }}>
+              <CloudSun size={15} aria-hidden="true" /> 氛围
+            </button>
+            {moodMenuOpen && <div className="sw-mood-popover" role="region" aria-label="场景氛围">
+              <div className="sw-field"><span>氛围基调</span>{renderMoodPills('场景氛围基调')}</div>
+              <div className="sw-field"><span>时段</span>
+                <Segmented label="快捷时段" choices={times} value={clock.minute < 0 || clock.t === 0 ? clock.period : null} onChange={changeTime} />
+              </div>
+              <div className="sw-field"><span>天气</span>
+                <Segmented label="快捷天气" choices={weatherLabels} value={doc.environment.weather} onChange={kind => atmosphere({ weather: kind })} />
+              </div>
+              <div className="sw-mood-popover-footer">
+                <button type="button" className="sw-button" onClick={() => { setMoodMenuOpen(false); openMapProperties() }}>
+                  更多画面与光影…
+                </button>
+              </div>
+            </div>}
+          </div>}
+          <div className="sw-toolbar-more" ref={moreMenuRef}>
+            <button type="button" className="sw-button" aria-expanded={moreMenuOpen} aria-label="更多工具"
+              onClick={() => { setMoodMenuOpen(false); setMoreMenuOpen(open => !open) }}>
+              <MoreHorizontal size={15} aria-hidden="true" /> 更多<ChevronDown size={13} aria-hidden="true" />
+            </button>
+            {moreMenuOpen && <div className="sw-more-popover" role="menu" aria-label="更多工具">
+              <button type="button" role="menuitem" className="sw-button sw-theme-menu"
+                onClick={() => { onChangeUiTheme(nextTheme); setMoreMenuOpen(false) }}><ThemeIcon size={15} aria-hidden="true" /> {themeLabel}</button>
+              {isGM && (['scene', 'extensions'] as const).map(id =>
+                <button key={id} type="button" className="sw-button" role="menuitem"
+                  onClick={() => { setMoreMenuOpen(false); openPanel(id) }}>{tabs[id]}</button>)}
+              {isGM && <button type="button" role="menuitem" className="sw-button" onClick={() => { setMoreMenuOpen(false); openMapProperties() }}>
+                <Settings2 size={15} aria-hidden="true" /> 地图属性与天气
+              </button>}
+              <button type="button" role="menuitem" className="sw-button" disabled={!isGM} onClick={() => { setMoreMenuOpen(false); setModal('generator') }}>
+                <Sparkles size={15} aria-hidden="true" /> 生成地图
+              </button>
+              <button type="button" role="menuitem" className="sw-button" disabled={!isGM} aria-label="AI 地图助手" onClick={() => { setMoreMenuOpen(false); setModal('ai') }}>
+                <Bot size={15} aria-hidden="true" /> AI 地图助手
+              </button>
+              <button type="button" role="menuitem" className="sw-button" disabled={!isGM} onClick={() => { setMoreMenuOpen(false); setModal('blueprint') }}>
+                <FileCode2 size={15} aria-hidden="true" /> 蓝图 JSON
+              </button>
+              {isGM && !saveConflict && <button type="button" role="menuitem" className="sw-button" onClick={() => {
+                setMoreMenuOpen(false)
+                downloadBackup()
+              }}><Download size={15} aria-hidden="true" /> 备份工程（含秘密）</button>}
+              <button type="button" role="menuitem" className="sw-button" aria-label="快捷键与操作指南" onClick={() => { setMoreMenuOpen(false); setModal('shortcuts') }}>
+                <CircleHelp size={15} aria-hidden="true" /> 快捷键与指南
+              </button>
+            </div>}
+          </div>
+          {isGM && <button type="button" className="sw-button" aria-expanded={drawerOpen} aria-controls={controlsId}
+            onClick={() => { setDrawerOpen(!drawerOpen); if (window.innerWidth <= 960) setLeftOpen(false) }}><PanelRight size={15} aria-hidden="true" /> 属性</button>}
+          <button type="button" className="sw-icon-button sw-theme-toggle" aria-label="切换界面外观" title={themeLabel}
+            onClick={() => onChangeUiTheme(nextTheme)}><ThemeIcon size={17} aria-hidden="true" /></button>
+          <button ref={hideHudButton} type="button" className="sw-icon-button sw-hide-hud" aria-label="隐藏界面" title="隐藏界面 (H)"
+            aria-keyshortcuts="H" onClick={() => changeCleanView(true)}><EyeOff size={17} aria-hidden="true" /></button>
+        </div>
       </div>
     </header>
+    {cleanView && <button ref={restoreHudButton} type="button" className="sw-icon-button sw-restore-hud"
+      aria-label="显示界面" title="显示界面 (H / Esc)" aria-keyshortcuts="H Escape" onClick={() => changeCleanView(false)}>
+      <Eye size={19} aria-hidden="true" />
+    </button>}
 
     {isGM && drawerOpen && <aside ref={drawer} className="sw-drawer" id={controlsId}
       aria-label={drawerPage === 'map' ? '地图属性' : '对象属性'}>
@@ -5846,13 +6012,46 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         : <>{renderMapLabelEditor()}{renderInspect()}</>}</div>
     </aside>}
 
-    {isGM && layout === 'canvas' && !drawerOpen && (pointDraft ? !leftOpen : visibleSelection.length > 0) && <aside className="sw-canvas-quick" aria-label="画布快捷属性">
+    {isGM && layout === 'canvas' && !drawerOpen && (pointDraft || visibleSelection.length > 0) && <aside className="sw-canvas-quick" aria-label="画布快捷属性">
       {pointDraft ? <><strong>未完成绘制</strong><span role="status">{draftHint}</span>
         <button type="button" className="sw-button" disabled={!canUndoPoint} onClick={undoEdit}>退一点</button>
         <button type="button" className="sw-button sw-button-primary" disabled={!pointDraft.canFinish} onClick={() => { editor.current?.finishDraft(); focusDrawing() }}>完成</button>
         <button type="button" className="sw-button" onClick={() => { editor.current?.cancelDraft(); focusDrawing() }}>取消</button>
         <button type="button" className="sw-button" onClick={() => { setLeftOpen(true); setTab('inspect'); setViewsOpen(false) }}>绘制选项</button></>
-        : <><strong>{selectedRoom?.mapLabel?.name || selectedRoom?.name || selectedArea?.mapLabel?.name || selectedPath?.mapLabel?.name || '已选对象'}</strong>
+        : <><strong>{quickLabel}</strong>
+          {selectedRoom && quickBuilding && <>
+            <div className="sw-quick-storeys" role="group" aria-label="楼层数">
+              <button type="button" className="sw-icon-button" aria-label="减少层数" disabled={quickBuildingLocked || storeys <= minimumStoreys}
+                onClick={() => apply(() => applyBuildingEdit(store, selectedRoom, quickBuilding, { kind: 'storeys', storeys: storeys - 1 }))}><Minus size={14} aria-hidden="true" /></button>
+              <span>{storeys} 层</span>
+              <button type="button" className="sw-icon-button" aria-label="增加层数" disabled={quickBuildingLocked || storeys >= 6}
+                onClick={() => apply(() => applyBuildingEdit(store, selectedRoom, quickBuilding, { kind: 'storeys', storeys: storeys + 1 }))}><Plus size={14} aria-hidden="true" /></button>
+            </div>
+            <div className="sw-quick-roof" role="group" aria-label="屋顶色">
+              {frontage ? (Object.keys(townTones) as TownRoofTone[]).map(tone => {
+                const [label, color] = townTones[tone]
+                return <button type="button" key={tone} aria-label={label} title={label} disabled={quickBuildingLocked}
+                  aria-pressed={frontage.roofTone === tone} onClick={() => {
+                    if (tone !== frontage.roofTone && apply(() => store.updateRoomFrontage(selectedRoom.id, townRoofTonePatch(frontage, tone)))) setRoofMode('exterior')
+                  }}><i style={{ backgroundColor: color }} /></button>
+              }) : entries(roofMaterials).map(([material, label]) =>
+                <button type="button" key={material} aria-label={label} title={label} disabled={quickBuildingLocked}
+                  aria-pressed={quickBuilding.roof.material === material} onClick={() => {
+                    if (material !== quickBuilding.roof.material && apply(() => store.updateBuildingRoof(quickBuilding.id, { material }))) setRoofMode('exterior')
+                  }}><i style={{ backgroundColor: roofMaterialColors[material] }} /></button>)}
+            </div>
+          </>}
+          {(buildingGroup || movable.some(item => item.kind === 'prop')) &&
+            <button type="button" className="sw-button" disabled={selectedLocked} onClick={() => rotateSelection()}>
+              <RotateCw size={14} aria-hidden="true" />旋转 90°
+            </button>}
+          {quickVisibility && <button type="button" className="sw-button" aria-pressed={quickVisibility === 'gm'}
+            title={quickVisibility === 'gm' ? '设为公开' : '设为秘密'} disabled={selectedLocked} onClick={toggleQuickVisibility}>
+            {quickVisibility === 'gm' ? <LockKeyhole size={14} aria-hidden="true" /> : <LockKeyholeOpen size={14} aria-hidden="true" />}
+            {quickVisibility === 'gm' ? '秘密' : '公开'}
+          </button>}
+          {!selectedRoom && !buildingGroup && (hit || movable.length > 0) &&
+            <button type="button" className="sw-button sw-button-danger" disabled={selectedLocked} onClick={deleteSelection}>删除</button>}
           <button type="button" className="sw-button sw-button-primary" onClick={() => {
             setDrawerPage('selection')
             setDrawerOpen(true)
@@ -5927,7 +6126,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             title={`正在编辑「${editingLayer.name}」，新增内容会随建筑移动`}>退出建筑 · {editingLayer.name}</button>}
         </div>
         <div className="sw-telemetry">
-          <MapLabelMenu key={JSON.stringify([activeFloor.id, audience])} view={view} mode={labelMode} onMode={setLabelMode}
+          {!cleanView && <MapLabelMenu key={JSON.stringify([activeFloor.id, audience])} view={view} mode={labelMode} onMode={setLabelMode}
             onLocate={item => {
               if (isGM) {
                 chooseTool('select')
@@ -5939,7 +6138,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
                 editor.current.centerOn(item.positionMm)
               }
               if (show3D) runtime?.engine.centerOn(item.positionMm)
-            }} />
+            }} />}
           {show2D && !show3D && effects.planRoofs && <button type="button"
             aria-pressed={roofMode === 'exterior'} onClick={() => setRoofMode(roofMode === 'exterior' ? 'cutaway' : 'exterior')}>
             {roofMode === 'exterior' ? '剖切屋顶' : '显示屋顶'}

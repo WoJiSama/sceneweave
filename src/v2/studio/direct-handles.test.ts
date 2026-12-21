@@ -73,7 +73,7 @@ describe('shared plan and sandbox controls', () => {
     const height = position('height')
     for (const handle of handles.filter(h => h.key !== 'height')) {
       const p = position(handle.key)
-      expect(Math.hypot(height.x - p.x, height.y - p.y)).toBeGreaterThanOrEqual(28)
+      expect(Math.hypot(height.x - p.x, height.y - p.y)).toBeGreaterThanOrEqual(36)
     }
   })
 

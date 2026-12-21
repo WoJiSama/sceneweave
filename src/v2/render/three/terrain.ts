@@ -72,17 +72,20 @@ function* addPlinth(group: THREE.Group, view: WorldViewV2, top: number, pack: Th
   const centerZ = (y + height / 2) / 1000
   const spanX = Math.max(0.1, width / 1000) + margin * 2
   const spanZ = Math.max(0.1, height / 1000) + margin * 2
-  const wood = pack.getSurfaceMaterial(THREE, 'wood-floor')
   const outdoor = margin === 0
-  // The first request for either finish can paint three procedural maps.
-  if (outdoor) yield
-  const material = surfaceMaterial(outdoor ? pack.getSurfaceMaterial(THREE, 'ground-loam') : wood, tracker)
-  material.color.multiplyScalar(outdoor ? 0.57 : 0.44)
-  const walnut = surfaceMaterial(wood, tracker)
-  walnut.color.multiply(new THREE.Color('#755643'))
-  const lip = surfaceMaterial(wood, tracker)
-  lip.color.multiply(new THREE.Color('#a47857'))
-  // The wooden lip is nearly coplanar with the ground in wide views.
+  const finish = (color: string, roughness: number) => tracker.trackMaterial(new THREE.MeshStandardMaterial({ color, roughness }))
+  const wood = outdoor ? pack.getSurfaceMaterial(THREE, 'wood-floor') : undefined
+  // The first request for either outdoor finish can paint three procedural maps.
+  if (wood) yield
+  const material = outdoor ? surfaceMaterial(pack.getSurfaceMaterial(THREE, 'ground-loam'), tracker) : finish('#6a5646', 0.64)
+  const walnut = wood ? surfaceMaterial(wood, tracker) : material
+  const lip = wood ? surfaceMaterial(wood, tracker) : finish('#8f806e', 0.58)
+  if (outdoor) {
+    material.color.multiplyScalar(0.57)
+    walnut.color.multiply(new THREE.Color('#755643'))
+    lip.color.multiply(new THREE.Color('#a47857'))
+  }
+  // The lip is nearly coplanar with the ground in wide views.
   lip.polygonOffset = true
   lip.polygonOffsetFactor = 1
   lip.polygonOffsetUnits = 4
@@ -93,9 +96,15 @@ function* addPlinth(group: THREE.Group, view: WorldViewV2, top: number, pack: Th
   group.add(plinth)
   // Keep the plinth deck slightly below y = top so priority-0 ground planes never Z-fight with the plinth lip.
   const deck = top - 0.004
-  addBox(plinth, 'plinth-body', [spanX - 0.016, 0.48, spanZ - 0.016], [centerX, deck - 0.31, centerZ], material)
-  addBox(plinth, 'plinth-upper-edge', [spanX, 0.07, spanZ], [centerX, deck - 0.035, centerZ], lip)
-  addBox(plinth, 'plinth-walnut-trim', [spanX, 0.10, spanZ], [centerX, deck - 0.60, centerZ], walnut)
+  const bodyDepth = outdoor ? 0.48 : 0.30
+  const lipDepth = outdoor ? 0.07 : 0.045
+  const trimDepth = outdoor ? 0.10 : 0.055
+  const trimInset = outdoor ? 0 : 0.012
+  addBox(plinth, 'plinth-body', [spanX - 0.016, bodyDepth, spanZ - 0.016],
+    [centerX, deck - lipDepth - bodyDepth / 2, centerZ], material)
+  addBox(plinth, 'plinth-upper-edge', [spanX, lipDepth, spanZ], [centerX, deck - lipDepth / 2, centerZ], lip)
+  addBox(plinth, 'plinth-walnut-trim', [spanX - trimInset, trimDepth, spanZ - trimInset],
+    [centerX, deck - lipDepth - bodyDepth - trimDepth / 2, centerZ], walnut)
   return plinth
 }
 
@@ -778,7 +787,7 @@ function* addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Te
   const mesh = sampledMesh((x, z) => {
     const edgeX = THREE.MathUtils.clamp(x, minX, maxX), edgeZ = THREE.MathUtils.clamp(z, minZ, maxZ)
     const distance = Math.hypot(x - edgeX, z - edgeZ)
-    const blend = THREE.MathUtils.smoothstep(distance, 0, 26)
+    const blend = THREE.MathUtils.smoothstep(distance, 0, sea ? 26 : 24)
     const roll = 0.74 * countrysideNoise(x / 16, z / 16) + 0.26 * countrysideNoise(x / 8 + 13, z / 8 - 7)
     const hill = sea ? seaLevel + (roll - 0.5) * 0.09 : datum + 1.5 + 4 * roll
     if (naturalLand && landscapeField) {
@@ -794,19 +803,20 @@ function* addDistantLandscape(group: THREE.Group, view: WorldViewV2, regions: Te
         }
         tint.lerp(color, 1 - THREE.MathUtils.smoothstep(distance, 0, 4))
       }
-      tint.multiplyScalar(0.96 + blend * (0.29 * roll - 0.14))
+      tint.multiplyScalar(1 + blend * (0.18 * roll - 0.055))
     } else {
       if (countryside) {
         tint.copy(countryside.grass).lerp(countryside.loam, 0.30 * (1 - roll)).lerp(countryside.rock, 0.22 * roll).multiplyScalar(0.94 + 0.14 * roll)
       } else tint.copy(lagoon).multiplyScalar(0.86 + 0.22 * roll)
       tint.lerp(albedo, 1 - blend)
     }
-    tint.lerp(horizon, 0.16 * THREE.MathUtils.smoothstep(distance, 14, 50))
+    const haze = sea ? 0.16 * THREE.MathUtils.smoothstep(distance, 14, 50) : 0.32 * THREE.MathUtils.smoothstep(distance, 8, 48)
+    tint.lerp(horizon, haze)
     colors.push(tint.r / Math.max(0.001, reference.r), tint.g / Math.max(0.001, reference.g), tint.b / Math.max(0.001, reference.b))
     const edgeHeight = heightAt(edgeX, edgeZ)
-    // Keep the exact shoreline. At sea the next row must already be level so a riverbed cannot cut a trench across the ocean.
-    const foot = sea || naturalLand
-      ? THREE.MathUtils.lerp(edgeHeight, seaLevel, THREE.MathUtils.smoothstep(distance, 0, sea ? 2 : 6)) : edgeHeight
+    // Carry the playable land edge into the hills. At sea the next row must
+    // already be level so a riverbed cannot cut a trench across the ocean.
+    const foot = sea ? THREE.MathUtils.lerp(edgeHeight, seaLevel, THREE.MathUtils.smoothstep(distance, 0, 2)) : edgeHeight
     let height = THREE.MathUtils.lerp(foot, hill, blend)
     for (const outlet of outlets) {
       const along = ((outlet.axis === 0 ? x : z) - outlet.edge) * outlet.outward

@@ -97,6 +97,7 @@ const weatheringSchema = z.enum(['clean', 'lived-in', 'weathered', 'ruined'])
 export const environmentSchema = z.object({
   timeOfDay: z.enum(['dawn', 'noon', 'dusk', 'night']),
   weather: z.enum(['clear', 'rain', 'snow', 'fog']),
+  mood: z.enum(['bright', 'warm', 'grim', 'night']).optional(),
   weathering: weatheringSchema.optional(),
   artStyle2D: z.enum(['original', 'handDrawn', 'tea', 'lineArt']),
   sunAzimuthDeg: z.number(),

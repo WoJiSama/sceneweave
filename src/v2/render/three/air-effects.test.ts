@@ -111,4 +111,32 @@ describe('recipe air emitters', () => {
       expect(air.group.visible).toBe(false)
     } finally { air.dispose() }
   })
+
+  it('fades fireflies in with darkness while retaining the frame clock and quality budget', () => {
+    const { base, camera, wind, model } = setup()
+    const air = new SceneAirEffects()
+    const fireflyPack = { renderRecipe: { air: { ...pack.renderRecipe.air, motes: 'firefly' } } }
+    const input = { camera, wind, architecture: model, resolvePack: (() => fireflyPack) as unknown as PackResolver,
+      view: filterWorldForAudience(base, 'gm') }
+    const motes = air.group.children[1] as THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial>
+    const { uniforms } = motes.material
+    try {
+      air.update(frame, { ...input, darkness: .35 })
+      expect(uniforms.fireflyLight.value).toBe(0)
+      const daylight = snapshot(air.group)
+      expect(daylight[1].count).toBeGreaterThan(0)
+      expect(daylight[1].traits[1]).toBe(2)
+
+      air.update(frame, { ...input, darkness: .76 })
+      expect(uniforms.fireflyLight.value).toBeGreaterThan(.5)
+      expect(uniforms.fireflyLight.value).toBeLessThan(1)
+      expect(uniforms.time.value).toBe(frame.elapsed)
+      expect(snapshot(air.group)).toEqual(daylight)
+
+      air.update({ ...frame, quality: 'balanced', elapsed: frame.elapsed + 1 }, { ...input, darkness: 1 })
+      expect(uniforms.fireflyLight.value).toBe(1)
+      expect(uniforms.time.value).toBe(frame.elapsed + 1)
+      expect(air.count).toBeLessThan(daylight[0].count + daylight[1].count)
+    } finally { air.dispose() }
+  })
 })

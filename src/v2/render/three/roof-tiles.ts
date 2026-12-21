@@ -37,7 +37,7 @@ export interface ArchitectureDetailMetrics {
 
 type Lod = 0 | 1 | 2
 type TileShape = { near: THREE.BufferGeometry; medium: THREE.BufferGeometry }
-type TileCandidate = { matrix: THREE.Matrix4; shade: number; clip: FootprintClip; neighbours: readonly RoofEnvelope3D[] }
+type TileCandidate = { matrix: THREE.Matrix4; tintSample: number; clip: FootprintClip; neighbours: readonly RoofEnvelope3D[] }
 type RoofChunk = {
   group: THREE.Group
   tiles?: THREE.InstancedMesh
@@ -51,6 +51,9 @@ const maxRoofTilesInViewport = 40_000
 const maxViewportChunksPerFrame = 4
 const maxUnusedRoofs = 8
 const surfaceBiasM = .004
+const tileThickness = .24
+const nearTileSteps = 4
+const tileLipStart = .86
 const up = new THREE.Vector3(0, 1, 0)
 
 export function roofTileRecipe(recipe: RoofRecipe, material: RoofMaterialKind): RoofRecipe {
@@ -73,36 +76,47 @@ function seedFor(id: string): number {
   return seed
 }
 
+function tileSurface(profile: RoofRecipe['profile'], u: number, v: number) {
+  const rise = Math.max(0, 1 - (2 * u - 1) ** 2)
+  const curvature = profile === 'plate' ? .14 : profile === 'slate' ? .24 : profile === 'shingle' ? .32 : profile === 'thatch' ? .58 : 1
+  return .21 + rise * curvature + .2 * (1 - v)
+}
+
+function tileBrightness(u: number, v: number, underside: number, detailed: boolean) {
+  // Concentrate the overlap shade in the last strip. The crown sits at
+  // the top of glTF's color range and the two-row LOD softens the lip.
+  const edge = (2 * u - 1) ** 2
+  const overlap = detailed ? .22 * Math.max(0, (v - tileLipStart) / (1 - tileLipStart)) : .045 * v
+  return THREE.MathUtils.lerp(1 - .028 * edge - overlap, .55, underside)
+}
+
 /** Closed tile shell. Normalized dimensions allow the same geometry on plane and tower courses. */
 export function makeRoofTileGeometry(profile: RoofRecipe['profile'], detailed: boolean, scaleTile = false): THREE.BufferGeometry {
-  const steps = detailed ? 4 : 2
-  const rows = detailed ? 3 : 2
-  const positions: number[] = [], uv: number[] = [], indices: number[] = []
-  const surface = (x: number, z: number) => {
-    const rise = Math.max(0, 1 - x * x * 4)
-    const curvature = profile === 'plate' ? .14 : profile === 'slate' ? .24 : profile === 'shingle' ? .32 : profile === 'thatch' ? .58 : 1
-    return .21 + rise * curvature + .2 * (1 - z)
-  }
+  const steps = detailed ? nearTileSteps : 2
+  const rows = detailed ? [0, tileLipStart, 1] : [0, 1]
+  const positions: number[] = [], uv: number[] = [], indices: number[] = [], colors: number[] = []
   const write = (i: number, j: number, top: boolean) => {
-    const u = i / steps, v = j / (rows - 1)
+    const u = i / steps, v = rows[j]
     const x = u - .5
     const roundedTail = scaleTile ? .19 * Math.pow(Math.abs(x * 2), 2) : .025 * Math.pow(Math.abs(x * 2), 4)
     const z = v - .5 + roundedTail * (1 - v)
     const taper = scaleTile ? 1 - v * .25 : 1 - v * .035
-    positions.push(x * taper, surface(x, v) - (top ? 0 : .24), z)
+    positions.push(x * taper, tileSurface(profile, u, v) - (top ? 0 : tileThickness), z)
     uv.push(u, v)
+    const brightness = tileBrightness(u, v, top ? 0 : 1, detailed)
+    colors.push(brightness, brightness, brightness)
   }
-  for (const top of [true, false]) for (let j = 0; j < rows; j++) for (let i = 0; i <= steps; i++) write(i, j, top)
-  const cols = steps + 1, layer = cols * rows
-  for (let z = 0; z < rows - 1; z++) for (let x = 0; x < steps; x++) {
+  for (const top of [true, false]) for (let j = 0; j < rows.length; j++) for (let i = 0; i <= steps; i++) write(i, j, top)
+  const cols = steps + 1, layer = cols * rows.length
+  for (let z = 0; z < rows.length - 1; z++) for (let x = 0; x < steps; x++) {
     const a = z * cols + x, b = a + 1, c = a + cols, d = c + 1
     indices.push(a, c, b, b, c, d, a + layer, b + layer, c + layer, b + layer, d + layer, c + layer)
   }
   const rim = [
     ...Array.from({ length: cols }, (_, i) => i),
-    ...Array.from({ length: rows - 1 }, (_, i) => (i + 1) * cols + steps),
+    ...Array.from({ length: rows.length - 1 }, (_, i) => (i + 1) * cols + steps),
     ...Array.from({ length: steps }, (_, i) => layer - i - 2),
-    ...Array.from({ length: rows - 2 }, (_, i) => (rows - i - 2) * cols),
+    ...Array.from({ length: rows.length - 2 }, (_, i) => (rows.length - i - 2) * cols),
   ]
   for (const [i, a] of rim.entries()) {
     const b = rim[(i + 1) % rim.length]
@@ -111,6 +125,7 @@ export function makeRoofTileGeometry(profile: RoofRecipe['profile'], detailed: b
   const result = new THREE.BufferGeometry()
   result.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
   result.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+  result.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
   result.setIndex(indices)
   result.computeVertexNormals()
   result.computeBoundingBox()
@@ -174,8 +189,33 @@ function tileDimensions(recipe: RoofRecipe) {
   }
 }
 
-function tileShade(random: number, tint: number) {
-  return Math.max(.2, 1 - (random * .8 + .1) * tint)
+function tileShade(random: number, tint: number, color: THREE.Color) {
+  const firing = (random * 2 - 1) * tint
+  const warm = Math.max(firing, 0), cool = Math.max(-firing, 0)
+  const value = 1 - tint * (.035 + .12 * random)
+  return color.setRGB(value - .3 * cool, value - .11 * warm - .075 * cool, value - .38 * warm)
+}
+
+function paintClippedTile(geometry: THREE.BufferGeometry, inverse: THREE.Matrix4, profile: RoofRecipe['profile'], tint: THREE.Color) {
+  // The roof clippers interpolate UVs and positions. Recover shading along the
+  // piecewise-linear crown and across the rim from those same attributes.
+  const position = geometry.getAttribute('position'), uv = geometry.getAttribute('uv')
+  const rgb = new Float32Array(position.count * 3)
+  const point = new THREE.Vector3()
+  for (let i = 0; i < position.count; i++) {
+    const u = THREE.MathUtils.clamp(uv.getX(i), 0, 1), v = THREE.MathUtils.clamp(uv.getY(i), 0, 1)
+    const step = u * nearTileSteps
+    const lo = Math.floor(step), hi = Math.min(lo + 1, nearTileSteps)
+    const top = THREE.MathUtils.lerp(tileSurface(profile, lo / nearTileSteps, v),
+      tileSurface(profile, hi / nearTileSteps, v), step - lo)
+    point.fromBufferAttribute(position, i).applyMatrix4(inverse)
+    const underside = THREE.MathUtils.clamp((top - point.y) / tileThickness, 0, 1)
+    const shade = tileBrightness(u, v, underside, true)
+    rgb[i * 3] = shade * tint.r
+    rgb[i * 3 + 1] = shade * tint.g
+    rgb[i * 3 + 2] = shade * tint.b
+  }
+  geometry.setAttribute('color', new THREE.BufferAttribute(rgb, 3))
 }
 
 function roofTileMaterial(source: RoofTileSource): THREE.MeshStandardMaterial {
@@ -239,7 +279,7 @@ function roofTileNeighbours(source: RoofTileSource, plane: RoofPlane, arch: numb
 
 function* planarTiles(source: RoofTileSource): Generator<TileCandidate> {
   const { envelope: roof, recipe } = source
-  const { width, course, arch, tint } = tileDimensions(recipe)
+  const { width, course, arch } = tileDimensions(recipe)
   const seed = seedFor(roof.id)
   for (const [facet, plane] of roof.planes.entries()) {
     const normal = new THREE.Vector3(plane.nx, plane.ny, plane.nz)
@@ -266,7 +306,7 @@ function* planarTiles(source: RoofTileSource): Generator<TileCandidate> {
             .addScaledVector(basis.uphill, v)
           yield {
             matrix: buildTileMatrix({ ...basis, origin: point }, width * 1.015, course * 1.24, arch, (random - .5) * .033),
-            shade: tileShade(hash(seed - facet, col, row), tint), clip, neighbours,
+            tintSample: hash(seed - facet, col, row), clip, neighbours,
           }
         }
       }
@@ -278,7 +318,7 @@ function* radialTiles(source: RoofTileSource): Generator<TileCandidate> {
   const { envelope: roof, recipe, neighbours } = source
   const cone = roof.cone
   if (!cone) return
-  const { width, course, arch, tint } = tileDimensions(recipe)
+  const { width, course, arch } = tileDimensions(recipe)
   const polygon = [roof.footprint, ...roof.holes ?? []]
   const clip = prepareRoofFootprintClip(polygon)
   const radiusLimit = cone.baseRadius
@@ -300,7 +340,7 @@ function* radialTiles(source: RoofTileSource): Generator<TileCandidate> {
       const random = hash(seed, row, col)
       yield {
         matrix: buildTileMatrix(basis, (Math.PI * 2 * radius / columns) * 1.065, course * 1.27, arch, (random - .5) * .036),
-        shade: tileShade(random, tint), clip, neighbours,
+        tintSample: random, clip, neighbours,
       }
     }
     radius -= depth
@@ -314,7 +354,7 @@ function matrixBox(box: THREE.Box3) {
 export class RoofTileLod {
   private readonly entries: TileRoof[] = []
   private readonly shapes = new Map<string, TileShape>()
-  private readonly materials = new WeakMap<THREE.MeshStandardMaterial, THREE.MeshStandardMaterial>()
+  private readonly materials = new WeakMap<THREE.MeshStandardMaterial, Map<number, THREE.MeshStandardMaterial>>()
   private readonly frustum = new THREE.Frustum()
   private readonly projection = new THREE.Matrix4()
   private readonly center = new THREE.Vector3()
@@ -329,18 +369,28 @@ export class RoofTileLod {
   add(source: RoofTileSource) {
     const { envelope } = source
     if (envelope.style === 'none' || isRoofDeckStyle(envelope.style) || envelope.footprint.length < 3) return
-    this.entries.push(new TileRoof(source, this.tracker, () => this.shape(source), () => this.material(source)))
+    this.entries.push(new TileRoof(source, this.tracker, () => this.shape(source), colors => this.material(source, colors)))
   }
 
   get active() { return this.entries.length > 0 }
 
-  private material(source: RoofTileSource) {
-    if (source.preserveMaps) return source.material
-    let material = this.materials.get(source.material)
-    if (!material) {
-      material = roofTileMaterial(source)
-      this.materials.set(source.material, material)
+  private material(source: RoofTileSource, vertexColors: boolean): THREE.MeshStandardMaterial {
+    let variants = this.materials.get(source.material)
+    if (!variants) this.materials.set(source.material, variants = new Map())
+    const key = Number(Boolean(source.preserveMaps)) * 2 + Number(vertexColors)
+    const existing = variants.get(key)
+    if (existing) return existing
+    const plain = vertexColors ? this.material(source, false) : roofTileMaterial(source)
+    const material = plain.vertexColors === vertexColors ? plain : plain.clone()
+    if (material !== source.material) {
+      material.vertexColors = vertexColors
+      material.onBeforeCompile = source.material.onBeforeCompile
+      material.customProgramCacheKey = source.material.customProgramCacheKey
+      material.onBeforeRender = source.material.onBeforeRender
+      this.tracker.trackMaterial(material, true)
+      material.addEventListener('dispose', () => variants.delete(key))
     }
+    variants.set(key, material)
     return material
   }
 
@@ -437,12 +487,11 @@ class TileRoof {
   private trim?: THREE.Group
   private chunks: RoofChunk[] = []
   private candidate?: Iterator<TileCandidate>
-  private cutMaterial?: THREE.MeshStandardMaterial
   private readonly scratchBox = new THREE.Box3()
 
   constructor(
     readonly source: RoofTileSource, private readonly tracker: ResourceTracker,
-    private readonly shape: () => TileShape, private readonly material: () => THREE.MeshStandardMaterial,
+    private readonly shape: () => TileShape, private readonly material: (vertexColors: boolean) => THREE.MeshStandardMaterial,
   ) {
     const { envelope } = source
     const { minX, maxX, minZ, maxZ } = planBounds(envelope.footprint)
@@ -499,7 +548,7 @@ class TileRoof {
       chunks++
     }
     if (this.done && !this.trim) {
-      this.trim = createRoofTrim(this.source, this.material())
+      this.trim = createRoofTrim(this.source, this.material(false))
       this.mount(this.trim, awaitProgram)
     }
     return chunks
@@ -529,7 +578,9 @@ class TileRoof {
 
   private buildChunk(awaitProgram: boolean) {
     const shape = this.shape()
-    const matrices: THREE.Matrix4[] = [], shades: number[] = [], clipped: THREE.BufferGeometry[] = []
+    const matrices: THREE.Matrix4[] = [], samples: number[] = [], clipped: THREE.BufferGeometry[] = []
+    const { tint } = tileDimensions(this.source.recipe)
+    const tileColor = new THREE.Color(), inverse = new THREE.Matrix4()
     for (let i = 0; i < verticesPerBuildChunk; i++) {
       const item = this.candidate!.next()
       if (item.done) {
@@ -537,7 +588,7 @@ class TileRoof {
         this.candidate = undefined
         break
       }
-      const { matrix, shade, neighbours, clip } = item.value
+      const { matrix, tintSample, neighbours, clip } = item.value
       const bounds = matrixBox(this.scratchBox.copy(shape.near.boundingBox!).applyMatrix4(matrix))
       const own = clip.classify(bounds)
       if (own === 'outside') continue
@@ -545,7 +596,7 @@ class TileRoof {
       if (adjacent === 'cull') continue
       if (own === 'inside' && adjacent !== 'clip') {
         matrices.push(matrix)
-        shades.push(shade)
+        samples.push(tintSample)
         continue
       }
       let world = shape.near.clone().applyMatrix4(matrix)
@@ -568,22 +619,18 @@ class TileRoof {
         world.dispose()
         world = triangles
       }
-      const n = world.getAttribute('position').count
-      const rgb = new Float32Array(n * 3)
-      rgb.fill(shade)
-      world.setAttribute('color', new THREE.BufferAttribute(rgb, 3))
+      paintClippedTile(world, inverse.copy(matrix).invert(), this.source.recipe.profile, tileShade(tintSample, tint, tileColor))
       clipped.push(world)
     }
     if (!matrices.length && !clipped.length) return
     const group = new THREE.Group()
     const chunk: RoofChunk = { group, clipped: clipped.length }
     if (matrices.length) {
-      const mesh = new THREE.InstancedMesh(shape.near, this.material(), matrices.length)
+      const mesh = new THREE.InstancedMesh(shape.near, this.material(shape.near.hasAttribute('color')), matrices.length)
       mesh.name = this.source.envelope.cone ? 'tower-fish-scale-tiles' : 'roof-tile-instances'
-      const white = new THREE.Color()
       matrices.forEach((matrix, index) => {
         mesh.setMatrixAt(index, matrix)
-        mesh.setColorAt(index, white.setScalar(shades[index]))
+        mesh.setColorAt(index, tileShade(samples[index], tint, tileColor))
       })
       mesh.computeBoundingSphere()
       mesh.receiveShadow = true
@@ -595,11 +642,7 @@ class TileRoof {
       const merged = mergeGeometries(clipped)
       clipped.forEach(geometry => geometry.dispose())
       if (merged) {
-        if (!this.cutMaterial) {
-          this.cutMaterial = this.material().clone()
-          this.cutMaterial.vertexColors = true
-        }
-        const mesh = new THREE.Mesh(merged, this.cutMaterial)
+        const mesh = new THREE.Mesh(merged, this.material(merged.hasAttribute('color')))
         mesh.name = 'roof-tiles-cut'
         mesh.castShadow = mesh.receiveShadow = true
         group.add(mesh)
@@ -619,7 +662,7 @@ class TileRoof {
     layer.removeFromParent()
     this.layer = this.trim = undefined
     this.chunks = []
-    this.candidate = this.cutMaterial = undefined
+    this.candidate = undefined
     this.instances = this.clipped = 0
     this.awaiting = this.late = 0
     this.done = false

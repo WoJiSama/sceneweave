@@ -1,6 +1,7 @@
 import {
-  BoxGeometry, Color, CylinderGeometry, ExtrudeGeometry, IcosahedronGeometry, InstancedMesh, Matrix4, Mesh,
-  MeshStandardMaterial, OctahedronGeometry, Quaternion, Shape, Vector3, type BufferGeometry, type Group,
+  BoxGeometry, Color, CylinderGeometry, DataTexture, ExtrudeGeometry, IcosahedronGeometry, InstancedMesh, LinearFilter,
+  LinearMipmapLinearFilter, MathUtils, Matrix4, Mesh, MeshStandardMaterial, OctahedronGeometry, Quaternion, Shape,
+  SRGBColorSpace, Vector3, type BufferGeometry, type Group,
 } from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
@@ -23,21 +24,111 @@ export interface BuildingDetailMaterials {
 }
 
 export type DetailFinishes = Required<BuildingDetailMaterials> & {
+  lanternGlass: MeshStandardMaterial
   tint(material: MeshStandardMaterial, color?: string): MeshStandardMaterial
   shade(material: MeshStandardMaterial, factor: number): MeshStandardMaterial
 }
 
 const cachedMaterials = new WeakMap<ResourceTracker, Map<string, MeshStandardMaterial>>()
+type GlazingStyle = 'hearth' | 'modern-panel'
+type GlazingMaps = { map: DataTexture; emissiveMap: DataTexture }
+const glazingMaps = new WeakMap<ResourceTracker, Map<GlazingStyle, GlazingMaps>>()
 
-export function buildDetailFinishes(tracker: ResourceTracker, supplied: BuildingDetailMaterials = {}, faceTint?: string): DetailFinishes {
+function detailMaterialCache(tracker: ResourceTracker) {
   let cache = cachedMaterials.get(tracker)
   if (!cache) cachedMaterials.set(tracker, cache = new Map())
+  return cache
+}
+
+function glazingTextures(tracker: ResourceTracker, style: GlazingStyle): GlazingMaps {
+  let cache = glazingMaps.get(tracker)
+  if (!cache) glazingMaps.set(tracker, cache = new Map())
+  const existing = cache.get(style)
+  if (existing) return existing
+
+  const size = 64
+  const skyBytes = new Uint8Array(size * size * 4), lightBytes = new Uint8Array(skyBytes.length)
+  const modern = style === 'modern-panel'
+  const interior = new Color(modern ? '#2e4855' : '#264350'), sky = new Color(modern ? '#96c5d6' : '#7fb3c4')
+  const reflection = new Color('#daedf4'), room = new Color('#ba9d7b'), pixel = new Color()
+  const { smoothstep } = MathUtils
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const u = (x + .5) / size, v = (y + .5) / size
+    const edge = smoothstep(Math.min(u, 1 - u, v, 1 - v), .015, .095)
+    const lintel = smoothstep(v, .84, 1)
+    let light: number
+    if (modern) {
+      const horizon = smoothstep(v, .43, .54)
+      const blind = 1 - smoothstep(Math.abs(v - .30), .012, .042)
+      const slab = 1 - smoothstep(Math.abs(v - .57), .009, .031)
+      const bead = 1 - smoothstep(Math.abs(v - .069), .006, .038)
+      pixel.copy(interior).lerp(sky, .1 * v + horizon * .76)
+        .lerp(room, (1 - horizon) * edge * .19)
+        .multiplyScalar(1 - .23 * blind - .25 * slab)
+        .lerp(reflection, bead * .53 * edge)
+      light = (.74 - .17 * blind - .15 * slab - .16 * horizon)
+    } else {
+      const gleam = 1 - smoothstep(Math.abs(v - .67 - (u - .5) * .43), .018, .129)
+      pixel.copy(interior).lerp(sky, .86 * v ** 2).lerp(reflection, gleam * .42)
+      light = .76 - .2 * v
+    }
+    pixel.multiplyScalar((.58 + .42 * edge) * (1 - .26 * lintel)).convertLinearToSRGB()
+    const offset = (y * size + x) * 4
+    skyBytes.set([pixel.r * 255, pixel.g * 255, pixel.b * 255, 255], offset)
+    const glow = Math.round(light * (.62 + .38 * edge) * (1 - .25 * lintel) * 255)
+    lightBytes.set([glow, glow, glow, 255], offset)
+  }
+  const texture = (data: Uint8Array, role: string) => {
+    const map = tracker.trackTexture(new DataTexture(data, size, size))
+    map.name = `Sceneweave ${style} ${role}`
+    map.colorSpace = SRGBColorSpace
+    map.magFilter = LinearFilter
+    map.minFilter = LinearMipmapLinearFilter
+    map.generateMipmaps = true
+    map.needsUpdate = true
+    return map
+  }
+  const maps = { map: texture(skyBytes, 'glazing'), emissiveMap: texture(lightBytes, 'interior light') }
+  cache.set(style, maps)
+  maps.map.addEventListener('dispose', () => cache.delete(style))
+  return maps
+}
+
+export function windowGlazing(tracker: ResourceTracker, base: MeshStandardMaterial, style: GlazingStyle): MeshStandardMaterial {
+  const cache = detailMaterialCache(tracker)
+  const key = `${base.id}/glazing/${style}`
+  const existing = cache.get(key)
+  if (existing) return existing
+  const material = base.clone()
+  Object.assign(material, glazingTextures(tracker, style))
+  material.color.lerp(new Color(0xffffff), .88)
+  material.roughness = style === 'hearth' ? .16 : .13
+  material.metalness = .14
+  material.transparent = false
+  material.depthWrite = true
+  material.opacity = 1
+  if (base.emissive.getHex() !== 0) {
+    // Authored windows update this source material as the time of day changes.
+    material.emissive = base.emissive
+    Object.defineProperty(material, 'emissiveIntensity', { get: () => base.emissiveIntensity, enumerable: true })
+  } else {
+    material.emissive.set('#ffc28a')
+    material.emissiveIntensity = style === 'modern-panel' ? .28 : .2
+  }
+  cache.set(key, tracker.trackMaterial(material, true))
+  material.addEventListener('dispose', () => cache.delete(key))
+  return material
+}
+
+export function buildDetailFinishes(tracker: ResourceTracker, supplied: BuildingDetailMaterials = {}, faceTint?: string): DetailFinishes {
+  const cache = detailMaterialCache(tracker)
   const create = (color: string, roughness: number, metalness = 0) => {
     const key = [color, roughness, metalness].join('/')
     let material = cache.get(key)
     if (!material) {
       material = tracker.trackMaterial(new MeshStandardMaterial({ color, roughness, metalness }))
       cache.set(key, material)
+      material.addEventListener('dispose', () => cache.delete(key))
     }
     return material
   }
@@ -47,8 +138,9 @@ export function buildDetailFinishes(tracker: ResourceTracker, supplied: Building
     if (!result) {
       result = material.clone()
       update(result)
-      tracker.trackMaterial(result)
+      tracker.trackMaterial(result, true)
       cache.set(id, result)
+      result.addEventListener('dispose', () => cache.delete(id))
     }
     return result
   }
@@ -57,19 +149,20 @@ export function buildDetailFinishes(tracker: ResourceTracker, supplied: Building
   const shade = (material: MeshStandardMaterial, factor: number) =>
     variant(material, String(factor), next => { next.color.multiplyScalar(factor) })
   const baseGlass = supplied.glass ?? create('#56696b', .25, .18)
-  const glass = baseGlass.transparent ? variant(baseGlass, 'opaque-recess', next => {
-    next.color.lerp(new Color('#30393d'), .65)
-    next.transparent = false
-    next.depthWrite = true
-    next.opacity = 1
-  }) : baseGlass
   return {
     wall: supplied.wall ?? create('#b5aa95', .94),
     trim: tint(supplied.trim ?? create('#6a5645', .84), faceTint),
     timber: tint(supplied.timber ?? supplied.trim ?? create('#654b37', .89), faceTint),
     stone: supplied.stone ?? create('#8e8981', .93),
     iron: supplied.iron ?? create('#343a3a', .52, .62),
-    glass,
+    get glass() { return windowGlazing(tracker, baseGlass, 'hearth') },
+    get lanternGlass() {
+      return baseGlass.transparent ? variant(baseGlass, 'opaque-lantern', next => {
+        next.transparent = false
+        next.depthWrite = true
+        next.opacity = 1
+      }) : baseGlass
+    },
     roof: supplied.roof ?? create('#6c5349', .91),
     foliage: supplied.foliage ?? create('#557449', .92),
     fabric: tint(supplied.fabric ?? create('#a85340', .93), faceTint),
@@ -93,6 +186,21 @@ interface LeafBatch {
 }
 
 const leafShapes = new WeakMap<ResourceTracker, { near: BufferGeometry; medium: BufferGeometry }>()
+const windowTrims = new Set([
+  'facade-window-frame', 'facade-window-sill', 'facade-stone-arch-sill',
+  'facade-shutter-backing', 'facade-shutter-stile', 'facade-shutter-rail',
+])
+
+class BeveledWindowTrim extends Mesh {
+  plainGeometry?: BufferGeometry
+
+  override clone(recursive?: boolean): this {
+    const snapshot = super.clone(recursive)
+    // The static exporter clones the scene while viewport LOD still owns the bevel.
+    snapshot.geometry = this.plainGeometry ?? this.geometry
+    return snapshot
+  }
+}
 
 /** One mesh per part and material. Small repeat geometry stays available to wall-detail LOD. */
 export class BuildingPieces {
@@ -120,10 +228,10 @@ export class BuildingPieces {
     if (size.some(d => d <= 0)) return
     const box = new BoxGeometry(...size).rotateX(tilt).translate(...position)
     const masonry = name === 'facade-stone-arch-jamb' || name === 'roof-chimney-course'
-    if (masonry && this.register) {
-      const radius = Math.min(.018, ...size.map(size => size * .26))
-      const stone = new RoundedBoxGeometry(...size, 1, radius).rotateX(tilt).translate(...position)
-      this.add(name, material, stone, detail, box)
+    if (this.register && (masonry || windowTrims.has(name))) {
+      const radius = Math.min(masonry ? .018 : .014, ...size.map(size => size * .26))
+      const beveled = new RoundedBoxGeometry(...size, 1, radius).rotateX(tilt).translate(...position)
+      this.add(name, material, beveled, detail, box)
     } else this.add(name, material, box, detail)
   }
 
@@ -144,6 +252,14 @@ export class BuildingPieces {
     for (const point of ring.slice(1)) shape.lineTo(...point)
     shape.closePath()
     const geometry = new ExtrudeGeometry(shape, { bevelEnabled: false, depth, steps: 1 }).translate(0, 0, z)
+    if (name === 'facade-stone-arch-glass') {
+      geometry.computeBoundingBox()
+      const { min, max } = geometry.boundingBox!
+      const position = geometry.getAttribute('position'), uv = geometry.getAttribute('uv')
+      for (let i = 0; i < uv.count; i++) {
+        uv.setXY(i, (position.getX(i) - min.x) / (max.x - min.x), (position.getY(i) - min.y) / (max.y - min.y))
+      }
+    }
     if (this.register && name === 'facade-stone-arch-voussoir') {
       const masonry = new ExtrudeGeometry(shape, {
         bevelEnabled: true, bevelSegments: 1, bevelThickness: .009, bevelSize: .009, depth: depth - .018, steps: 1,
@@ -214,7 +330,8 @@ export class BuildingPieces {
       const geometry = mountGeometry(geometries)
       const medium = simpler && mountGeometry(simpler)
       if (!geometry) continue
-      const mesh = new Mesh(geometry, material)
+      const mesh = medium && windowTrims.has(name) ? new BeveledWindowTrim(geometry, material) : new Mesh(geometry, material)
+      if (mesh instanceof BeveledWindowTrim) mesh.plainGeometry = medium
       mesh.name = name
       mesh.castShadow = !detail
       mesh.receiveShadow = true
@@ -521,7 +638,7 @@ export function addIvy(p: BuildingPieces, f: DetailFinishes, height: number, w: 
 }
 
 export function addLantern(p: BuildingPieces, f: DetailFinishes, metal: MeshStandardMaterial, style?: string) {
-  const glow = f.shade(f.glass, 1.1)
+  const glow = f.shade(f.lanternGlass, 1.1)
   const warm = f.tint(glow, style === 'cool' ? '#a1c6d1' : '#efad64')
   const square = style === 'industrial' ? 8 : 4
   const rotation = square === 4 ? Math.PI / 4 : 0

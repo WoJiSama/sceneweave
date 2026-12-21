@@ -147,7 +147,7 @@ const airVertex = /* glsl */ `
   attribute vec4 traits;
   attribute vec3 tint;
   uniform vec2 breeze;
-  uniform float time, heightPx, night;
+  uniform float time, heightPx, fireflyLight;
   varying vec4 vTone;
   varying vec3 vGrain;
   void main() {
@@ -161,20 +161,30 @@ const airVertex = /* glsl */ `
     float fade, worldSize;
     if (plume) {
       float steam = step(0.5, type);
-      float age = fract(time * mix(0.136, 0.23, steam) + start);
-      float rise = mix(3.7, 2.7, steam) * age * (0.84 + 0.23 * variant);
-      float spread = 0.06 + age * mix(0.59, 0.42, steam);
-      p.xz += breeze * (0.13 + 1.73 * age * age) + spread * vec2(sin(phase + seed * 57.0), cos(phase * 1.34 + seed * 31.0));
+      float age = fract(time * mix(0.115, 0.17, steam) + start);
+      float rise = mix(2.85, 2.25, steam) * age * (0.90 + 0.18 * variant);
+      float curl = age * 6.8 - time * 0.42 + seed * 2.2;
+      float spread = age * mix(0.44, 0.32, steam);
+      p.xz += breeze * (1.48 * age * age) + spread * vec2(sin(curl), cos(curl * 0.83));
       p.y += rise;
-      fade = smoothstep(0.0, 0.14, age) * (1.0 - smoothstep(0.43, 1.0, age)) * mix(0.28, 0.39, steam);
-      worldSize = 0.29 + age * mix(1.07, 0.81, steam);
-      vGrain = vec3(seed, age, phase);
+      fade = smoothstep(0.0, 0.13, age) * (1.0 - smoothstep(0.37, 0.94, age)) * mix(0.23, 0.28, steam);
+      worldSize = 0.27 + age * mix(1.12, 0.95, steam);
+      vGrain = vec3(seed, age, time);
+    } else if (type < 2.5) {
+      float flight = time * (0.62 + 0.28 * variant) + seed * 31.0;
+      float pulse = pow(0.5 + 0.5 * sin(time * (0.91 + 0.48 * variant) + start * 6.3 + seed * 37.0), 2.4);
+      float wander = mix(0.18, 0.43, variant);
+      p.xz += wander * vec2(sin(flight) + 0.20 * sin(flight * 0.43), cos(flight * 0.81)) + breeze * 0.05;
+      p.y += 0.16 + 0.30 * variant + 0.16 * sin(1.27 * flight);
+      fade = (0.02 + 0.55 * pulse) * fireflyLight;
+      worldSize = 0.052 + 0.030 * pulse;
+      vGrain = vec3(seed, -type, phase);
     } else {
       float heartbeat = pow(max(0.0, sin(phase * 1.46 + seed * 79.0)), mix(2.5, 7.5, step(3.5, type)));
       float wander = mix(0.40, 1.02, variant);
       p.xz += wander * vec2(sin(phase + seed * 13.0), cos(phase * 1.17)) + breeze * (0.12 + 0.20 * variant);
       p.y += 0.32 + 0.34 * sin(phase * 1.36 + 6.3 * start) + 0.41 * variant;
-      fade = (0.06 + heartbeat * 0.88) * mix(night, 0.68, float(type > 2.5));
+      fade = (0.06 + heartbeat * 0.88) * 0.68;
       worldSize = 0.055 + 0.026 * heartbeat;
       vGrain = vec3(seed, -type, phase);
     }
@@ -202,11 +212,16 @@ const airFragment = /* glsl */ `
     float alpha;
     vec3 color = vTone.rgb;
     if (vGrain.y >= 0.0) {
-      float cloud = grain(p * 3.6 + vec2(vGrain.x * 31.0, vGrain.z * 0.23)) * 0.55
-        + grain(p * 7.3 + vec2(vGrain.x * 19.0, -vGrain.z * 0.24)) * 0.45;
-      float relief = smoothstep(0.1, 0.91, 1.0 - r + 0.42 * (cloud - 0.54));
-      alpha = (1.0 - smoothstep(0.58, 1.0, r)) * relief * (0.42 + 0.61 * cloud);
-      color *= 0.70 + 0.39 * cloud + 0.12 * p.y;
+      float billow = grain(p * 2.7 + vec2(vGrain.x * 31.0, -vGrain.z * 0.17));
+      float detail = grain(p * 6.1 + vec2(vGrain.x * 19.0, -vGrain.z * 0.24));
+      float body = max(0.0, 1.0 - r + 0.27 * (billow - 0.5));
+      alpha = body * body * (0.69 + 0.40 * detail) * (1.0 - smoothstep(0.74, 1.0, r));
+      color = mix(color, vec3(1.0, 0.87, 0.69), 0.38) * (0.87 + 0.20 * billow);
+    } else if (vGrain.y > -2.5) {
+      float center = exp(-25.0 * r * r);
+      float halo = exp(-5.5 * r * r);
+      alpha = (center + 0.27 * halo) * (1.0 - smoothstep(0.72, 1.0, r));
+      color = mix(color, vec3(1.0, 0.69, 0.20), 0.48) * (1.0 + 0.65 * center);
     } else {
       float center = exp(-r * r * 12.0);
       alpha = (0.58 * center + 0.52 * (1.0 - smoothstep(0.06, 0.91, r))) * (1.0 - smoothstep(0.72, 1.0, r));
@@ -224,7 +239,7 @@ export class SceneAirEffects {
   readonly group = new THREE.Group()
   private readonly uniforms = {
     time: { value: 0 }, breeze: { value: new THREE.Vector2() },
-    night: { value: 1 }, heightPx: { value: 1 },
+    fireflyLight: { value: 0 }, heightPx: { value: 1 },
   }
   private readonly plume = this.create(false)
   private readonly sparks = this.create(true)
@@ -279,7 +294,8 @@ export class SceneAirEffects {
     this.uniforms.breeze.value.copy(wind).clampLength(0, 2.5)
     this.uniforms.heightPx.value = frame.heightPx
     const time = view.environment.timeOfDay
-    this.uniforms.night.value = input.darkness ?? (time === 'night' ? 1 : time === 'dusk' ? .76 : time === 'dawn' ? .43 : .09)
+    const darkness = input.darkness ?? (time === 'night' ? 1 : time === 'dusk' ? .76 : time === 'dawn' ? .48 : .09)
+    this.uniforms.fireflyLight.value = THREE.MathUtils.smoothstep(darkness, .36, .90)
     const density = frame.purpose === 'capture' || frame.quality === 'high' ? 1 : .58
     let visibilityChanged = false
     for (const source of this.sources) {

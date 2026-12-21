@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { EnvironmentAtlas } from './environment-atlas.js'
-import { collectViewPackIds, effectiveFluidBridgeProfile, fluidBridgeProfilesChanged, pointInResolvedMask, resolveVisuals, resolveWeathering, sameJsonValue } from '@sceneweave/core'
+import { collectViewPackIds, effectiveFluidBridgeProfile, fluidBridgeProfilesChanged, pointInResolvedMask, resolveMood, resolveVisuals, resolveWeathering, sameJsonValue } from '@sceneweave/core'
 import type { ArtStyle2D, AtmosphereLightingPreset, BoundsMm, BuildingStamp, BuiltPropLight, EnvironmentV2, MaterialTriple, PointMm, RoofMode, WeatheringLevel, WeatherPreset, WorldViewV2 } from '@sceneweave/core'
 import { createTerrainProvider, getFluidSurfaceElevationMm, groundRain, groundWind, hasNonZeroHeightfield, isWindTree, mapLight, daylightTime,
   rainFieldSteps, reliefChanges, reliefTouchesWater, sameRainField, windowLights, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
@@ -416,15 +416,16 @@ function sameVisualState(mounted: MountedView, view: WorldViewV2, pack: ThreeThe
     mounted.visualRevision === options?.visualRevision && !visibleEntityPacksChanged(mounted.view, view)
 }
 
-function atmosphereState(lighting: AtmosphereLightingPreset, weather: WeatherPreset, environment: EnvironmentV2,
+function atmosphereState(lighting: AtmosphereLightingPreset, weather: WeatherPreset, environment: EnvironmentV2, packId: string,
   { air, light, color }: ReturnType<typeof resolveVisuals>, volumeSupported: boolean) {
+  const mood = resolveMood(environment, packId)
   const sun = mapLight(environment, light)
   const direction = new THREE.Vector3(sun.x, sun.y, sun.z)
   const fogDensity = Math.max(0.01, weather.fogDensityMultiplier)
   const base = environment.weather === 'fog' && volumeSupported ? THREE.MathUtils.lerp(1, fogDensity, 0.12) : fogDensity
   const density = Math.max(0.001, base * air.haze / 100)
   const fogNear = lighting.fogNearM / density
-  return {
+  const state = {
     skyTop: new THREE.Color(lighting.skyTop),
     skyHorizon: new THREE.Color(lighting.skyHorizon),
     skyBottom: new THREE.Color(lighting.skyBottom),
@@ -446,6 +447,45 @@ function atmosphereState(lighting: AtmosphereLightingPreset, weather: WeatherPre
     windowIntensity: lighting.windowEmissiveIntensity * light.lamps / 100,
     pointMultiplier: lighting.pointLightMultiplier * light.lamps / 100,
   }
+  switch (mood) {
+    case 'bright':
+      state.fogNear *= 1.12
+      state.fogFar *= 1.18
+      state.hemiIntensity *= 1.06
+      state.exposure *= 1.03
+      break
+    case 'warm': {
+      const haze = new THREE.Color('#f2c099')
+      state.sunColor.lerp(new THREE.Color('#ffba72'), 0.22)
+      state.skyHorizon.lerp(haze, 0.18)
+      state.fogColor.lerp(haze, 0.18)
+      state.windowIntensity *= 1.18
+      state.pointMultiplier *= 1.15
+      break
+    }
+    case 'grim': {
+      const mist = new THREE.Color('#798a9f')
+      state.skyTop.lerp(new THREE.Color('#52637d'), 0.35)
+      state.skyHorizon.lerp(mist, 0.42)
+      state.fogColor.lerp(mist, 0.42)
+      state.fogNear *= 0.78
+      state.fogFar *= 0.80
+      state.sunIntensity *= 0.68
+      state.sunColor.lerp(new THREE.Color('#b9cbe0'), 0.35)
+      state.hemiSky.lerp(new THREE.Color('#9cb4d4'), 0.35)
+      state.hemiGround.lerp(new THREE.Color('#596272'), 0.32)
+      state.windowIntensity *= 1.48
+      state.pointMultiplier *= 1.50
+      break
+    }
+    case 'night':
+      state.hemiSky.lerp(new THREE.Color('#a5b5e1'), 0.20)
+      state.hemiGround.lerp(new THREE.Color('#626887'), 0.24)
+      state.windowIntensity *= 1.2
+      state.pointMultiplier *= 1.2
+      break
+  }
+  return state
 }
 
 function buildSky(tracker: ResourceTracker) {
@@ -1152,7 +1192,7 @@ export class SceneweaveThreeEngine {
     this.onPick = options.onPick
     this.browser = container.ownerDocument.defaultView ?? window
     this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, powerPreference: 'high-performance' })
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMapping = THREE.NeutralToneMapping
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
     this.renderer.shadowMap.enabled = true
     // Three.js r187 uses its soft PCF implementation for WebGL shadows.
@@ -1184,7 +1224,7 @@ export class SceneweaveThreeEngine {
     this.sun.castShadow = true
     this.sun.shadow.bias = -0.0004
     this.sun.shadow.normalBias = 0.025
-    this.sun.shadow.radius = 2.3
+    this.sun.shadow.radius = 2.6
     this.scene.fog = this.fog
     this.waterOutline.name = 'water-selection'
     this.waterOutline.visible = false
@@ -2417,10 +2457,11 @@ export class SceneweaveThreeEngine {
       this.motes.dispose()
       this.motes = undefined
     }
-    this.targetAtmosphere = atmosphereState(lighting, weather, environment, settings, supported)
+    const { packId } = mounted.view
+    this.targetAtmosphere = atmosphereState(lighting, weather, environment, packId, settings, supported)
     if (from !== to && t > 0) {
       const preset = mounted.pack.getAtmosphere(to, environment.weather, context)
-      const target = atmosphereState(preset.lighting, preset.weather, environment, settings, supported)
+      const target = atmosphereState(preset.lighting, preset.weather, environment, packId, settings, supported)
       const current = this.targetAtmosphere
       for (const key of Object.keys(current) as (keyof Atmosphere)[]) {
         const a = current[key], b = target[key]
@@ -3433,6 +3474,7 @@ export class SceneweaveThreeEngine {
       grassAngle: view.floor.nature?.enabled === false ? undefined : view.floor.nature?.grass.windAngleDeg,
       focusDistance: Math.max(0.1, camera.position.distanceTo(this.controls.target)),
       allowNeighbourSamples: effect.allowNeighbourSamples,
+      vignette: effect.purpose === 'viewport',
       grade: view.environment.visuals3D?.color?.enabled === false ? undefined : pack.renderRecipe?.grade,
       light: pack.renderRecipe?.light,
       windowGlow: view.environment.visuals3D?.color?.enabled === false || view.environment.visuals3D?.color?.glow === 0

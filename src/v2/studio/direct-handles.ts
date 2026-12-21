@@ -154,7 +154,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
       return handles
     }
     const pitched = room.storeySection?.hasRoof !== false && ['gable', 'saltbox', 'gambrel', 'hip', 'spire'].includes(layout.roof.style)
-    // Leave the two-line sign and address readable under the 28 px touch targets.
+    // Keep the roof grips clear of the two-line sign and address in plan view.
     const labelY = !space && (room.mapLabel || room.address) ? projection.project(center, top)?.y : undefined
     const roofOffsetY = labelY == null ? -20 : labelY < 56 ? 42 : -42
     function pitchChange({ dyMm }: DragInput) {
@@ -179,7 +179,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
         } })
     }
     if (pitched) handles.push({ key: 'pitch', kind: 'pitch', label: '拖动调整屋顶坡度', point: center, elevation: top,
-      offset: { x: 32, y: roofOffsetY }, change: pitchChange })
+      offset: { x: 38, y: roofOffsetY }, change: pitchChange })
     if (room.tower) {
       const tower = room.tower
       handles.push({ key: 'radius', kind: 'radius', label: '拖动调整圆塔半径', elevation, point: shift(center, { x: tower.radiusMm, y: 0 }),
@@ -250,7 +250,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
     for (const axis of ['x', 'y'] as const) {
       handles.push({ kind: axis === 'x' ? 'flip-x' : 'flip-y', key: 'flip-' + axis,
         label: axis === 'x' ? '图内水平翻转' : '图内垂直翻转', point: { x: left, y: top }, elevation,
-        offset: { x: axis === 'x' ? -19 : 11, y: -28 }, activate: transform({ kind: 'flip', axis }) })
+        offset: { x: axis === 'x' ? -23 : 15, y: -28 }, activate: transform({ kind: 'flip', axis }) })
     }
     if (prop) handles.push({ kind: 'height', key: 'prop-height', label: '拖动调整物件高度', point: prop.positionMm,
       elevation: Math.round(elevation + prop.sizeMm.height * (prop.scale ?? 1)), offset: { x: 32, y: -24 },
@@ -276,12 +276,12 @@ function spaceRoomControls(handles: DirectHandle[], projection: HandleProjection
     if (handle.kind === 'edge' || handle.guide) occupied.push(point)
     else buttons.push({ handle, anchor, point })
   }
-  const free = (p: PointMm) => p.x >= 14 && p.y >= 14 && p.x <= projection.width - 14
-    && p.y <= projection.height - 14 && occupied.every(other => dist(other, p) >= 29)
+  const free = (p: PointMm) => p.x >= 18 && p.y >= 19 && p.x <= projection.width - 18
+    && p.y <= projection.height - 19 && occupied.every(other => dist(other, p) >= 36)
   for (const { handle, anchor, point } of buttons) {
     let next = point
     if (!free(point)) {
-      for (const step of [31, 62, 93]) {
+      for (const step of [38, 76, 114]) {
         const available = [{ x: point.x - step, y: point.y }, { x: point.x, y: point.y - step },
           { x: point.x + step, y: point.y }, { x: point.x, y: point.y + step }].find(free)
         if (!available) continue

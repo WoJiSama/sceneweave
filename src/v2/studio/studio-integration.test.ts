@@ -3,9 +3,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { BUILTIN_THEME_PACK_IDS, coreExtensions, ExtensionRegistry, FANTASY_PROP_LABELS,
-  generateScatterPointsMm, getPackPropLabel } from '@sceneweave/core'
+  generateScatterPointsMm, getPackPropLabel, moodEnvironmentPatch, resolveMood } from '@sceneweave/core'
 import { createFluidProfile } from '@sceneweave/terrain'
 import { sceneEffects } from './scene-effects.js'
+import { applyUiTheme, readUiTheme, writeUiTheme } from './ui-theme.js'
 import type { CanvasOverlayDrawerV2 } from '@sceneweave/render-canvas2d'
 import type { ThreeLayerContextV2, ThreeLayerFactoryV2, ThreeThemePack } from '@sceneweave/render-three'
 import { ExtensionSlotRender, ExtensionsTabPanel, StudioExtensionHost, type StudioExtensionManifest,
@@ -29,7 +30,7 @@ import { createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportA
 import { createTemplateLibraryStorage, exportTemplateLibraryZip, extractGroupTemplate, importTemplateLibraryZip, stampTemplateOntoStore } from '../storage/template-library.js'
 import { loadShowcase } from './StudioApp.js'
 import { readShowcaseBytes, type ShowcaseProgress } from './studio-showcases.js'
-import { getStackedFloorViews } from './StudioWorkspace.js'
+import { getStackedFloorViews, readWorkspaceLayout } from './StudioWorkspace.js'
 import { CREATION_THEME_LABELS, isCreationThemeId, isKnownStudioPackId, loadThemePacks, STUDIO_PACK_LABELS, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
 import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
 import { CatalogPreview } from './CatalogPreview.js'
@@ -43,6 +44,96 @@ function required<T>(value: T | null | undefined): T {
   if (value == null) throw new Error('Expected an accepted edit or an existing entity')
   return value
 }
+
+describe('Studio workspace preferences', () => {
+  it('defaults to warm paper and the floating layout, including with unavailable storage', () => {
+    const localStorage = { getItem: vi.fn(() => { throw new Error('Storage unavailable') }), setItem: vi.fn(() => { throw new Error('Storage unavailable') }) }
+    vi.stubGlobal('window', { localStorage })
+    try {
+      expect(readUiTheme()).toBe('light')
+      expect(readWorkspaceLayout()).toBe('canvas')
+      expect(() => writeUiTheme('dark')).not.toThrow()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('persists the UI skin and recognizes explicitly saved docked layouts', () => {
+    const entries = new Map<string, string>()
+    const root = { dataset: {}, style: {} }
+    vi.stubGlobal('window', { localStorage: { getItem: (key: string) => entries.get(key), setItem: (key: string, value: string) => entries.set(key, value) } })
+    vi.stubGlobal('document', { documentElement: root })
+    try {
+      expect(readUiTheme()).toBe('light')
+      expect(readWorkspaceLayout()).toBe('canvas')
+      writeUiTheme('dark')
+      expect(entries.get('sceneweave.v2.ui-theme')).toBe('dark')
+      expect(readUiTheme()).toBe('dark')
+      applyUiTheme('dark')
+      expect(root).toEqual({ dataset: { uiTheme: 'dark' }, style: { colorScheme: 'dark' } })
+      writeUiTheme('light')
+      expect(readUiTheme()).toBe('light')
+      entries.set('sceneweave.v2.ui-theme', 'auto')
+      expect(readUiTheme()).toBe('light')
+      for (const value of ['canvas', 'professional', 'invalid']) {
+        entries.set('sceneweave.v2.workspace-layout', value)
+        expect(readWorkspaceLayout()).toBe(value === 'professional' ? 'professional' : 'canvas')
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('Studio atmosphere moods', () => {
+  it('switches all four medieval moods and undoes and redoes each preset as a single edit', () => {
+    const packId = 'fantasy-medieval'
+    const store = new WorldStore(createBlankWorld({ packId }))
+    const initial = store.getSnapshot()
+    expect(initial.environment.mood).toBeUndefined()
+    expect(resolveMood(initial.environment, initial.packId)).toBe('bright')
+    const snapshots = [initial]
+    const presets = [
+      { mood: 'bright', weathering: 'lived-in', timeOfDay: 'noon', weather: 'clear' },
+      { mood: 'warm', weathering: 'lived-in', timeOfDay: 'dusk', weather: 'clear' },
+      { mood: 'grim', weathering: 'weathered', timeOfDay: 'dusk', weather: 'fog' },
+      { mood: 'night', weathering: 'lived-in', timeOfDay: 'night', weather: 'clear' },
+    ] as const
+    for (const preset of presets) {
+      expect(store.setEnvironment(moodEnvironmentPatch(preset.mood, store.getSnapshot().packId))).toBe(true)
+      const snapshot = store.getSnapshot()
+      expect(snapshot.packId).toBe(packId)
+      expect(snapshot.environment).toMatchObject(preset)
+      expect(resolveMood(snapshot.environment, snapshot.packId)).toBe(preset.mood)
+      snapshots.push(snapshot)
+    }
+
+    for (const previous of snapshots.slice(0, -1).reverse()) {
+      expect(store.undo()).toBe(true)
+      expect(store.getSnapshot()).toEqual(previous)
+    }
+    expect(store.canUndo()).toBe(false)
+    for (const next of snapshots.slice(1)) {
+      expect(store.redo()).toBe(true)
+      expect(store.getSnapshot()).toEqual(next)
+    }
+    expect(store.canRedo()).toBe(false)
+  })
+
+  it('restores clean daylight when a fairytale scene moves from grim back to bright', () => {
+    const packId = 'fairytale-riverside'
+    const store = new WorldStore(createBlankWorld({ packId }))
+    expect(store.setEnvironment(moodEnvironmentPatch('grim', packId))).toBe(true)
+    expect(store.getSnapshot()).toMatchObject({ packId,
+      environment: { mood: 'grim', weathering: 'weathered', timeOfDay: 'dusk', weather: 'fog' } })
+
+    expect(store.setEnvironment(moodEnvironmentPatch('bright', packId))).toBe(true)
+    const snapshot = store.getSnapshot()
+    expect(snapshot).toMatchObject({ packId,
+      environment: { mood: 'bright', weathering: 'clean', timeOfDay: 'noon', weather: 'clear' } })
+    expect(resolveMood(snapshot.environment, snapshot.packId)).toBe('bright')
+  })
+})
 
 describe('Studio theme packs and prop catalog', () => {
   it('recognizes exactly the six Studio packs and rejects inherited property names', () => {

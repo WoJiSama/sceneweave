@@ -27,14 +27,14 @@ function createLod() {
   const root = new THREE.Group()
   const lod = new RoofTileLod(root, tracker)
   const material = tracker.trackMaterial(new THREE.MeshStandardMaterial({ color: '#845145' }))
-  const add = (envelope: ReturnType<typeof buildExtendedRoofProfile>['envelope'], neighbours: typeof envelope[] = []) => {
+  const add = (envelope: ReturnType<typeof buildExtendedRoofProfile>['envelope'], neighbours: typeof envelope[] = [], preserveMaps = false) => {
     const group = new THREE.Group()
     group.userData.buildingId = envelope.id
     root.add(group)
-    lod.add({ root: group, envelope, neighbours, recipe, packId: 'fixture', material, trim: material })
+    lod.add({ root: group, envelope, neighbours, recipe, packId: 'fixture', material, trim: material, preserveMaps })
     return group
   }
-  return { root, lod, add, tracker }
+  return { root, lod, add, tracker, material }
 }
 
 const gable = (id: string, footprint = rectangle(0, 0, 8, 6), ridgeAxis: 'x' | 'y' = 'x') =>
@@ -61,8 +61,63 @@ describe('profiled roof tile geometry', () => {
     expect(n.getY(back + 2)).toBeLessThan(-.78)
     expect(uv.count).toBe(p.count)
     expect(high.index!.count).toBeGreaterThan(medium.index!.count * 2)
+    const colors = high.getAttribute('color')
+    expect(colors.count).toBe(p.count)
+    expect(colors.getX(2)).toBeCloseTo(1)
+    expect(colors.getX(back - 3)).toBeCloseTo(.78)
+    expect(colors.getX(back + 2)).toBeCloseTo(.55)
+    const indices = high.index!.array
+    let topAverage = 0
+    for (let i = 0; i < indices.length; i += 3) {
+      const a = indices[i], b = indices[i + 1], c = indices[i + 2]
+      if (a >= back || b >= back || c >= back) continue
+      const area = Math.abs((uv.getX(b) - uv.getX(a)) * (uv.getY(c) - uv.getY(a)) -
+        (uv.getX(c) - uv.getX(a)) * (uv.getY(b) - uv.getY(a))) / 2
+      topAverage += area * (colors.getX(a) + colors.getX(b) + colors.getX(c)) / 3
+    }
+    expect(topAverage).toBeCloseTo(.976, 2)
+    expect(medium.getAttribute('color').getX(1)).toBeCloseTo(1)
+    expect(medium.getAttribute('color').getX(4)).toBeGreaterThan(.93)
     high.dispose()
     medium.dispose()
+  })
+
+  it('shares shaded tile finishes, preserves authored maps and disposes owned variants', () => {
+    const { lod, add, tracker, material } = createLod()
+    const map = tracker.trackTexture(new THREE.DataTexture(new Uint8Array([190, 130, 90, 255]), 1, 1))
+    material.map = map
+    try {
+      const roof = add(gable('painted'))
+      const second = add(gable('painted-again', rectangle(10, 0, 8, 6)))
+      const imported = add(gable('imported', rectangle(20, 0, 8, 6)), [], true)
+      lod.update(camera(8, 15, 16, new THREE.Vector3(4, 4, 3)), { ...frame, purpose: 'export' })
+      const tile = instances(roof)[0] as THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+      const importedFinish = instances(imported)[0].material as THREE.MeshStandardMaterial
+      expect(tile.material).not.toBe(material)
+      expect(tile.material).toMatchObject({ vertexColors: true, map: null })
+      expect(instances(second)[0].material).toBe(tile.material)
+      expect(cutTiles(roof)[0].material).toBe(tile.material)
+      expect(importedFinish).toMatchObject({ vertexColors: true, map })
+      expect(material).toMatchObject({ vertexColors: false, map })
+      expect((roof.getObjectByName('roof-ridge-tiles') as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>)
+        .material.vertexColors).toBe(false)
+      const tint = new THREE.Color()
+      const warm = [], cool = []
+      for (let i = 0; i < tile.count; i++) {
+        tile.getColorAt(i, tint)
+        if (tint.r > tint.b + .01) warm.push(i)
+        if (tint.b > tint.r + .01) cool.push(i)
+      }
+      expect(warm.length).toBeGreaterThan(0)
+      expect(cool.length).toBeGreaterThan(0)
+      const clipped = cutTiles(roof)[0].geometry.getAttribute('color')
+      expect(Math.min(...clipped.array)).toBeLessThan(.56)
+      expect(Math.max(...clipped.array)).toBeGreaterThan(.94)
+
+      const dispose = [tile.geometry, tile.material, importedFinish, map].map(resource => vi.spyOn(resource, 'dispose'))
+      tracker.disposeAll()
+      for (const release of dispose) expect(release).toHaveBeenCalledTimes(1)
+    } finally { tracker.disposeAll() }
   })
 
   it('wakes roof courses incrementally and changes screen detail without rebuilding already-present tiles', () => {
@@ -162,6 +217,10 @@ describe('profiled roof tile geometry', () => {
         } }),
         expect.objectContaining({ name: 'roof-tiles-cut', mesh: expect.any(Number) }),
       ]))
+      for (const name of ['roof-tile-instances', 'roof-tiles-cut']) {
+        const node = json.nodes.find((node: { name?: string }) => node.name === name)
+        expect(json.meshes[node.mesh].primitives[0].attributes.COLOR_0).toEqual(expect.any(Number))
+      }
     } finally {
       vi.unstubAllGlobals()
       a.tracker.disposeAll()

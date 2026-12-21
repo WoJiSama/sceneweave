@@ -31,7 +31,6 @@ interface CrownProfile {
   rim: number
   ruffle: number
   pitch: number
-  rounded?: boolean
 }
 
 const poses: readonly TreePose[] = [
@@ -43,21 +42,21 @@ const poses: readonly TreePose[] = [
 // Levels, masses and colors follow the normalized built-in pine-tree.glb and broadleaf-tree.glb.
 const pineLayers: readonly CrownLayer[] = [
   { x: 0, z: 0, width: 1, depth: 1, low: 0.132, high: 0.540, color: '#395748' },
-  { x: 0.061, z: -0.025, width: 0.78, depth: 0.90, low: 0.290, high: 0.689, color: '#496954' },
-  { x: 0.012, z: -0.053, width: 0.57, depth: 0.73, low: 0.461, high: 0.847, color: '#597760' },
-  { x: -0.004, z: -0.002, width: 0.46, depth: 0.50, low: 0.629, high: 1, color: '#6c8766' },
+  { x: 0.061, z: -0.025, width: 0.78, depth: 0.90, low: 0.290, high: 0.689, color: '#497052' },
+  { x: 0.012, z: -0.053, width: 0.57, depth: 0.73, low: 0.461, high: 0.847, color: '#5a8155' },
+  { x: -0.004, z: -0.002, width: 0.46, depth: 0.50, low: 0.629, high: 1, color: '#719458' },
 ]
 
 const broadleafLayers: readonly CrownLayer[] = [
-  { x: -0.231, z: 0.195, width: 0.54, depth: 0.61, low: 0.485, high: 0.856, color: '#527047' },
-  { x: 0.239, z: 0.173, width: 0.52, depth: 0.55, low: 0.514, high: 0.866, color: '#648151' },
-  { x: -0.174, z: -0.204, width: 0.50, depth: 0.59, low: 0.522, high: 0.855, color: '#587756' },
-  { x: 0.135, z: -0.179, width: 0.53, depth: 0.63, low: 0.576, high: 0.918, color: '#7c905f' },
-  { x: 0.043, z: 0.121, width: 0.57, depth: 0.71, low: 0.569, high: 1, color: '#758d59' },
+  { x: -0.231, z: 0.195, width: 0.54, depth: 0.61, low: 0.485, high: 0.856, color: '#537a4a' },
+  { x: 0.239, z: 0.173, width: 0.52, depth: 0.55, low: 0.514, high: 0.866, color: '#65884e' },
+  { x: -0.174, z: -0.204, width: 0.50, depth: 0.59, low: 0.522, high: 0.855, color: '#547b51' },
+  { x: 0.135, z: -0.179, width: 0.53, depth: 0.63, low: 0.576, high: 0.918, color: '#789857' },
+  { x: 0.043, z: 0.121, width: 0.57, depth: 0.71, low: 0.569, high: 1, color: '#729153' },
 ]
 
 const sharpNeedles: CrownProfile = { sides: 6, rim: 0.12, ruffle: 0.12, pitch: 0.78 }
-const roundedLeaves: CrownProfile = { sides: 4, rim: 0.52, ruffle: 0.07, pitch: 1.24, rounded: true }
+const roundedLeaves: CrownProfile = { sides: 6, rim: 0.52, ruffle: 0.07, pitch: 1.24 }
 
 function vertex(tree: TreeGeometry, x: number, y: number, z: number, color: Three.Color): number {
   const index = tree.positions.length / 3
@@ -89,9 +88,11 @@ function addTrunk(tree: TreeGeometry, three: typeof Three, isPine: boolean, pose
 function addCrown(
   tree: TreeGeometry, three: typeof Three, layer: CrownLayer, profile: CrownProfile, pose: TreePose, index: number, tone: Three.Color,
 ): void {
-  const color = new three.Color(layer.color).multiply(tone)
-  const underside = color.clone().multiplyScalar(0.78)
-  const sunlight = color.clone().multiplyScalar(1.16)
+  const color = new three.Color(layer.color)
+  const underside = color.clone().lerp(new three.Color('#2e543e'), .4).multiply(tone)
+  const sunlight = color.clone().lerp(new three.Color('#8cae54'), .36).multiply(tone)
+  color.multiply(tone)
+  const tint = new three.Color()
   const shiftY = pose.lift * Math.cos(index * 1.4 + pose.phase)
   const bottom = layer.low + shiftY, top = layer.high + shiftY
   const rimY = bottom + (top - bottom) * profile.rim
@@ -101,27 +102,14 @@ function addCrown(
   const start = tree.positions.length / 3
   for (let i = 0; i < profile.sides; i++) {
     const angle = phase + i * Math.PI * 2 / profile.sides
-    const wave = Math.sin(angle * 3 + phase)
+    const wave = Math.sin(angle * 2 + phase) * .6 + Math.sin(angle * 3 - phase) * .4
     const radius = spread * (1 + profile.ruffle * wave)
+    const light = (-Math.cos(angle) + Math.sin(angle) * .6) * .12
+    tint.copy(color).lerp(light < 0 ? underside : sunlight, Math.abs(light))
     vertex(tree, x + Math.cos(angle) * layer.width / 2 * radius, rimY + wave * 0.018,
-      z + Math.sin(angle) * layer.depth / 2 * radius, color)
+      z + Math.sin(angle) * layer.depth / 2 * radius, tint)
   }
   const base = vertex(tree, layer.x + pose.leanX * bottom, bottom, layer.z + pose.leanZ * bottom, underside)
-  // A short ridge softens each of the five overlapping broadleaf lobes
-  // without spending more than ten triangles on a sub-24-pixel crown.
-  if (profile.rounded) {
-    const dx = Math.cos(phase) * layer.width * spread * .245, dz = Math.sin(phase) * layer.depth * spread * .245
-    const cx = layer.x + pose.leanX * top, cz = layer.z + pose.leanZ * top
-    const left = vertex(tree, cx + dx, top, cz + dz, sunlight)
-    const right = vertex(tree, cx - dx, top - (top - bottom) * .075, cz - dz, sunlight)
-    for (let i = 0; i < 4; i++) {
-      const a = start + i, b = start + (i + 1) % 4
-      const side = i === 0 || i === 3 ? left : right
-      tree.triangles.push(a, side, b, a, b, base)
-    }
-    tree.triangles.push(start + 1, left, right, start + 3, right, left)
-    return
-  }
   const peak = vertex(tree, layer.x + pose.leanX * top, top, layer.z + pose.leanZ * top, sunlight)
   for (let i = 0; i < profile.sides; i++) {
     const next = (i + 1) % profile.sides
@@ -151,7 +139,7 @@ function makeTree(three: typeof Three, key: string): Three.Mesh | null {
   geometry.scale(1 / size.x, 1 / size.y, 1 / size.z)
   geometry.computeVertexNormals()
   geometry.computeBoundingBox()
-  const material = new three.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, flatShading: true })
+  const material = new three.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, flatShading: false })
   const mesh = new three.Mesh(geometry, material)
   mesh.name = `fantasy-medieval/overview/${key}`
   return mesh

@@ -3,8 +3,9 @@ import { createBlankWorld, filterWorldForAudience, layoutBuildingDetails, moveBu
   type BuildingProfileV2, type WorldDocumentV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
 import { windowLights } from '@sceneweave/terrain'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildArchitecture } from './architecture.js'
+import { buildDetailFinishes } from './building-detail-meshes.js'
 import type { EffectFrame } from './effect-frame.js'
 import { resolvePickHits3D } from './engine.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -53,6 +54,67 @@ function mesh(root: THREE.Object3D, name: string) {
 }
 
 describe('building attributes through the 3D architecture entry point', () => {
+  it('shares reflective hearth glazing and retains live window emission while disposing owned textures', () => {
+    const tracker = new ResourceTracker()
+    const base = new THREE.MeshStandardMaterial({
+      color: '#b7a382', transparent: true, opacity: .79, depthWrite: false, emissive: '#ffaf64', emissiveIntensity: .24,
+    })
+    try {
+      const finishes = buildDetailFinishes(tracker, { glass: base })
+      const { glass } = finishes
+      const { map, emissiveMap } = glass
+      expect(glass).toMatchObject({ transparent: false, depthWrite: true, opacity: 1, roughness: .16, metalness: .14 })
+      expect(base).toMatchObject({ transparent: true, depthWrite: false, opacity: .79, map: null })
+      expect(finishes.lanternGlass.map).toBeNull()
+      expect(buildDetailFinishes(tracker, { glass: base }).glass).toBe(glass)
+      expect(buildDetailFinishes(tracker, { glass: base.clone() }).glass.map).toBe(map)
+      expect(map).toBeInstanceOf(THREE.DataTexture)
+      expect(map?.colorSpace).toBe(THREE.SRGBColorSpace)
+      expect(map?.image).toMatchObject({ width: 64, height: 64 })
+      const pixels = (map as THREE.DataTexture).image.data as Uint8Array
+      const blue = (x: number, y: number) => pixels[(y * 64 + x) * 4 + 2]
+      expect(blue(32, 43)).toBeGreaterThan(blue(32, 12) + 65)
+      expect(blue(46, 49)).toBeGreaterThan(blue(12, 49) + 20)
+      expect(blue(32, 57)).toBeGreaterThan(blue(32, 63))
+      base.emissive.set('#ffc86e')
+      base.emissiveIntensity = 1.15
+      expect(glass.emissive.getHex()).toBe(0xffc86e)
+      expect(glass.emissiveIntensity).toBe(1.15)
+
+      const disposed = [glass, map!, emissiveMap!].map(resource => vi.spyOn(resource, 'dispose'))
+      tracker.disposeAll()
+      for (const dispose of disposed) expect(dispose).toHaveBeenCalledTimes(1)
+      expect(tracker.getStats()).toEqual({ geometries: 0, materials: 0, textures: 0 })
+    } finally {
+      tracker.disposeAll()
+      base.dispose()
+    }
+  })
+
+  it('uses beveled window trims in near LOD and plain boxes in medium LOD and export snapshots', () => {
+    const { mount, worldWithProfile, dispose } = fixture()
+    try {
+      const { group, updateDetails } = mount(worldWithProfile({ facadeStyle: 'shuttered' }))
+      const face = faceNode(group, 0)!
+      const trims = ['facade-window-sill', 'facade-window-frame', 'facade-shutter-stile'].map(name => mesh(face, name))
+      const beveled = trims.map(trim => trim.geometry)
+      expect(trims.every(trim => trim.userData.buildingPartLod === true && !trim.userData.exportExclude)).toBe(true)
+      const camera = new THREE.PerspectiveCamera(45, 1, .1, 1000)
+      camera.position.set(7, 3, -20)
+      camera.lookAt(7, 2, 3)
+      const frame: EffectFrame = { quality: 'high', fast: false, purpose: 'viewport', generation: 1, elapsed: 0,
+        widthPx: 900, heightPx: 900, allowReflection: false, allowNeighbourSamples: true }
+      updateDetails!(camera, frame)
+      const plain = trims.map(trim => trim.geometry)
+      for (const [i, geometry] of plain.entries()) {
+        expect(geometry.getAttribute('position').count).toBeLessThan(beveled[i].getAttribute('position').count)
+      }
+      updateDetails!(camera, { ...frame, purpose: 'export' })
+      expect(trims.map(trim => trim.geometry)).toEqual(beveled)
+      expect(trims.map(trim => trim.clone().geometry)).toEqual(plain)
+    } finally { dispose() }
+  })
+
   it('uses shared foliage models and beveled masonry at close range, with exact geometry restored for export', () => {
     const { mount, worldWithProfile, dispose } = fixture()
     try {

@@ -2,25 +2,53 @@ import type * as THREE from 'three'
 import { themePlanAppearance, type PropCategory, type PropV2, type ThemePack3D } from '@sceneweave/core'
 
 type Pack = ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture>
+type Point = [number, number, number]
+type LeafPalette = readonly [string, string, string, string]
 const plan = themePlanAppearance('fairytale-riverside')
 const treeKinds: ReadonlySet<string> = new Set(['pine-tree', 'broadleaf-tree', 'willow-tree'])
 const bark = '#784f52'
+const tau = Math.PI * 2
+const goldenAngle = Math.PI * (3 - Math.sqrt(5))
+const oak = ['#2f6948', '#5b9846', '#96be46', '#dfd868'] as const
+const lime = ['#5d8038', '#94b03c', '#c4cf48', '#f2de74'] as const
+const maple = ['#a6552c', '#d97530', '#efa640', '#fad568'] as const
+const cherry = ['#965450', '#c87c78', '#e89290', '#fde0cb'] as const
+const cypress = ['#24564a', '#347a5b', '#5c9c4d', '#a3c556'] as const
+const storybookPalettes: readonly LeafPalette[] = [oak, lime, maple, cherry, cypress]
+const riversidePalettes = [oak, oak, lime, cypress]
+const boughProfile = [[0, -.39], [.27, -.48], [.47, -.40], [.45, -.28], [.32, -.08], [.19, .16], [.08, .34], [0, .5]]
+const overviewBoughProfile = [[0, -.42], [.49, -.36], [.29, .03], [0, .5]]
+
+function seedFor({ modelSeed, id }: Pick<PropV2, 'modelSeed' | 'id'>): number {
+  if (modelSeed !== undefined) return modelSeed
+  let hash = 2166136261
+  for (let i = 0; i < id.length; i++) hash = Math.imul(hash ^ id.charCodeAt(i), 16777619)
+  return hash >>> 0
+}
+
+function treePalette(prop: Pick<PropV2, 'category' | 'modelSeed'>, seed: number): LeafPalette {
+  if (prop.category === 'pine-tree') return cypress
+  const palettes = prop.modelSeed === undefined ? riversidePalettes : storybookPalettes
+  return palettes[seed % palettes.length]
+}
 
 /** Build in normalized prop coordinates. The footprint measures the actual crown or furnishing. */
 class Figure {
   readonly object: THREE.Group
   private readonly materials = new Map<string, THREE.MeshStandardMaterial>()
+  private foliageMaterial?: THREE.MeshStandardMaterial
 
   constructor(private readonly three: typeof THREE) {
     this.object = new three.Group()
   }
 
-  private part(geometry: THREE.BufferGeometry, color: string, x: number, y: number, z: number) {
-    let finish = this.materials.get(color)
-    if (!finish) {
-      finish = new this.three.MeshStandardMaterial({ color, roughness: .8 })
-      this.materials.set(color, finish)
-    }
+  private part(geometry: THREE.BufferGeometry, color: string | THREE.MeshStandardMaterial, x: number, y: number, z: number) {
+    let finish: THREE.MeshStandardMaterial
+    if (typeof color === 'string') {
+      const cached = this.materials.get(color)
+      finish = cached ?? new this.three.MeshStandardMaterial({ color, roughness: .8 })
+      if (!cached) this.materials.set(color, finish)
+    } else finish = color
     const mesh = new this.three.Mesh(geometry, finish)
     mesh.position.set(x, y, z)
     mesh.castShadow = mesh.receiveShadow = true
@@ -42,6 +70,49 @@ class Figure {
     return mesh
   }
 
+  limb(from: Point, to: Point, base: number, tip: number, sides = 7) {
+    const start = new this.three.Vector3(...from)
+    const direction = new this.three.Vector3(...to).sub(start)
+    const geometry = new this.three.CylinderGeometry(tip, base, direction.length(), sides)
+    geometry.applyQuaternion(new this.three.Quaternion().setFromUnitVectors(
+      new this.three.Vector3(0, 1, 0), direction.clone().normalize()))
+    return this.part(geometry, bark, ...start.addScaledVector(direction, .5).toArray())
+  }
+
+  foliage(name: string, at: Point, size: Point, palette: LeafPalette, phase: number, lift: number, overview: boolean, bough = false) {
+    const { three } = this
+    const profile = overview ? overviewBoughProfile : boughProfile
+    const geometry = bough
+      ? new three.LatheGeometry(profile.map(([x, y]) => new three.Vector2(x, y)), overview ? 6 : 20)
+      : new three.IcosahedronGeometry(.5, overview ? 0 : 2)
+    const positions = geometry.getAttribute('position')
+    const normals = geometry.getAttribute('normal')
+    const colors = new Float32Array(positions.count * 3)
+    const tones = palette.map(color => new three.Color(color))
+    const tint = new three.Color(), normal = new three.Vector3()
+    for (let i = 0; i < positions.count; i++) {
+      const x = positions.getX(i), y = positions.getY(i), z = positions.getZ(i)
+      const wave = Math.sin(x * 13 + y * 7 + phase) * Math.cos(z * 12 - y * 4 - phase)
+      const ripple = 1 + wave * (bough ? .14 * (.5 - y) : .08)
+      positions.setXYZ(i, x * ripple, bough ? y + wave * .08 * Math.hypot(x, z) : y * ripple, z * ripple)
+      if (!bough) {
+        // The icosahedron duplicates face corners. Use the same smooth normal on both sides.
+        normal.set(x, y, z).normalize()
+        normals.setXYZ(i, normal.x, normal.y, normal.z)
+      }
+      const light = three.MathUtils.clamp(.45 + y * .82 - x * .18 + z * .13 + lift + wave * .044, 0, 1) * 3
+      const band = Math.min(2, Math.floor(light))
+      tint.copy(tones[band]).lerp(tones[band + 1], light - band).toArray(colors, i * 3)
+    }
+    geometry.setAttribute('color', new three.BufferAttribute(colors, 3))
+    const material = this.foliageMaterial ??= new three.MeshStandardMaterial({ vertexColors: true, flatShading: false, roughness: .88 })
+    const mesh = this.part(geometry, material, ...at)
+    mesh.name = name
+    mesh.scale.set(...size)
+    mesh.userData.windCrown = true
+    return mesh
+  }
+
   fit(width: number, height: number, depth: number) {
     const bounds = new this.three.Box3().setFromObject(this.object)
     const center = bounds.getCenter(new this.three.Vector3())
@@ -52,25 +123,76 @@ class Figure {
     group.scale.set(width / size.x, Math.max(.001, height) / size.y, depth / size.z)
     return group
   }
+
+  overviewMesh(name: string) {
+    const { three } = this
+    const fitted = this.fit(1, 1, 1)
+    fitted.updateMatrixWorld(true)
+    const positions: number[] = [], normals: number[] = [], colors: number[] = [], indices: number[] = []
+    const point = new three.Vector3(), normal = new three.Vector3(), normalMatrix = new three.Matrix3()
+    for (const { geometry, material, matrixWorld } of this.object.children as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>[]) {
+      const position = geometry.getAttribute('position'), vertexNormal = geometry.getAttribute('normal')
+      const vertexColor = geometry.getAttribute('color'), index = geometry.index
+      const offset = positions.length / 3
+      normalMatrix.getNormalMatrix(matrixWorld)
+      for (let i = 0; i < position.count; i++) {
+        point.fromBufferAttribute(position, i).applyMatrix4(matrixWorld)
+        normal.fromBufferAttribute(vertexNormal, i).applyNormalMatrix(normalMatrix)
+        positions.push(point.x, point.y, point.z)
+        normals.push(normal.x, normal.y, normal.z)
+        if (vertexColor) colors.push(vertexColor.getX(i), vertexColor.getY(i), vertexColor.getZ(i))
+        else colors.push(material.color.r, material.color.g, material.color.b)
+      }
+      for (let i = 0; i < (index?.count ?? position.count); i++) indices.push(offset + (index ? index.getX(i) : i))
+      geometry.dispose()
+    }
+    for (const material of this.materials.values()) material.dispose()
+    const geometry = new three.BufferGeometry()
+    geometry.setAttribute('position', new three.Float32BufferAttribute(positions, 3))
+    geometry.setAttribute('normal', new three.Float32BufferAttribute(normals, 3))
+    geometry.setAttribute('color', new three.Float32BufferAttribute(colors, 3))
+    geometry.setIndex(indices)
+    const mesh = new three.Mesh(geometry, this.foliageMaterial)
+    mesh.name = name
+    return mesh
+  }
 }
 
-function tree(figure: Figure, kind: PropCategory, overview: boolean) {
-  const [shade, leaf, light] = plan.foliage![kind]!
-  figure.cone(0, 0, 0, .043, .081, .68, bark, 7)
+function tree(figure: Figure, kind: PropCategory, overview: boolean, palette: LeafPalette, seed: number) {
+  const phase = (Math.imul(seed, 0x9e3779b1) >>> 0) / 0x1_0000_0000 * tau
+  const willow = kind === 'willow-tree'
+  const lean = willow ? .13 : .07
+  const dx = Math.cos(phase) * lean, dz = Math.sin(phase) * lean
+  const fork: Point = [dx * .38, .36, dz * .38]
+  figure.limb([0, .015, 0], fork, .084, .057, overview ? 5 : 8)
+  figure.limb(fork, [dx, kind === 'pine-tree' ? .91 : .81, dz], .061, .023, overview ? 5 : 8)
+  if (!overview) for (let i = 0; i < 5; i++) {
+    const angle = phase + i * tau / 5
+    const reach = .17 + .034 * Math.sin(angle * 3)
+    figure.limb([0, .145, 0], [Math.cos(angle) * reach, .018, Math.sin(angle) * reach], .053, .012)
+  }
   if (kind === 'pine-tree') {
-    figure.cone(0, .22, 0, .15, .5, .32, shade, 9)
-    figure.cone(.015, .38, -.012, .10, .385, .32, leaf, 9)
-    figure.cone(.021, .55, -.015, .06, .275, .3, leaf, 9)
-    figure.cone(.033, .73, -.018, 0, .18, .29, light, 9)
+    for (let i = 0; i < 4; i++) {
+      const width = .98 - i * .205
+      figure.foliage('pine-crown-bough', [dx * i / 3, .37 + i * .165, dz * i / 3], [width, .4 - i * .028, width],
+        palette, phase + i * 1.72, (i - 1.5) * .07, overview, true)
+    }
     return
   }
-  const willow = kind === 'willow-tree'
-  figure.crown(0, .79, .018, .69, .45, .72, light, overview)
-  for (let i = 0; i < 5; i++) {
-    const angle = i * Math.PI * 2 / 5
-    const x = Math.cos(angle) * .24, z = Math.sin(angle) * .26
-    figure.crown(x, willow ? .53 : .67, z, .52, willow ? .58 : .45, .49, i < 3 ? leaf : shade, overview)
+  const lowerCount = overview ? 3 : 5
+  const count = overview ? 3 : 9
+  for (let i = 0; i < count; i++) {
+    const lower = i < lowerCount
+    const angle = phase + (lower ? i * tau / lowerCount : .65 + (i - lowerCount) * tau / 4)
+    const spread = (lower ? .285 : .17) + .029 * Math.sin(i * goldenAngle + phase)
+    const at: Point = [dx * .65 + Math.cos(angle) * spread,
+      (lower ? (willow ? .56 : .65) : .79) + .034 * Math.sin(angle * 2), dz * .65 + Math.sin(angle) * spread]
+    const width = (overview ? .65 : lower ? .47 : .43) + .038 * Math.cos(i * goldenAngle + phase)
+    if (!overview && lower) figure.limb(fork, at, .034, .011)
+    figure.foliage('tree-crown', at, [width, willow && lower ? .6 : .41, width * .95],
+      palette, angle, lower ? -.085 : .07, overview)
   }
+  figure.foliage('tree-crown', [dx, .885, dz], [overview ? .67 : .51, .35, .53], palette, phase, .15, overview)
 }
 
 function trestle(figure: Figure) {
@@ -217,24 +339,37 @@ const props: Partial<Record<PropCategory, (figure: Figure) => void>> = {
   },
 }
 
-function flowering(figure: Figure, kind: PropCategory) {
-  const tones = plan.foliage![kind]!
-  const bush = kind === 'shrub'
-  if (bush) figure.crown(0, .29, 0, 1, .58, 1, tones[0])
+function flowering(figure: Figure, prop: PropV2) {
+  const bush = prop.category === 'shrub'
+  const phase = seedFor(prop) % 360 * Math.PI / 180
+  const blooms = bush ? ['#b879a6', '#e6abc8', '#f6c1a9'] : ['#efca68', '#e599b0', '#b692d3', '#ffe1bc']
+  figure.foliage('foliage', [0, bush ? .34 : .17, 0], [.78, bush ? .64 : .29, .74], oak, phase, -.03, false)
   for (let i = 0; i < 7; i++) {
-    const angle = i * 2.39996, radius = .14 + i * .032
+    const angle = phase + i * goldenAngle, radius = .17 + i * .025
     const x = radius * Math.cos(angle), z = radius * Math.sin(angle)
-    const height = (bush ? .62 : .29) + (i % 3) * .12
-    if (!bush) figure.cone(x, 0, z, .012, .02, height, '#679454', 5)
-    figure.crown(x, height, z, .21, .27, .21, tones[i % tones.length])
+    const y = (bush ? .31 : .15) + (i % 3) * .058
+    figure.foliage('foliage', [x, y, z], [.43, bush ? .51 : .25, .41], i % 3 === 0 ? lime : oak,
+      angle, i % 2 ? -.06 : .05, false)
+    if (bush && i % 2) continue
+    const height = y + (bush ? .27 : .18)
+    if (!bush) figure.cone(x, y, z, .01, .016, height - y, '#679454', 5)
+    const tone = blooms[i % blooms.length]
+    for (let petal = 0; petal < 5; petal++) {
+      const turn = angle + petal * tau / 5
+      const bloom = figure.crown(x + .054 * Math.cos(turn), height, z + .054 * Math.sin(turn), .104, .046, .071, tone)
+      bloom.rotation.y = -turn
+    }
+    figure.crown(x, height + .017, z, .065, .05, .065, '#e8af49')
   }
 }
 
 export const buildFairytaleProp: Pack['buildProp'] = (three, prop: PropV2) => {
   if (prop.volumeKind === 'flat' || prop.sizeMm.height === 0) return null
   const figure = new Figure(three)
-  if (treeKinds.has(prop.category)) tree(figure, prop.category, false)
-  else if (prop.category === 'shrub' || prop.category === 'flower-patch') flowering(figure, prop.category)
+  if (treeKinds.has(prop.category)) {
+    const seed = seedFor(prop)
+    tree(figure, prop.category, false, treePalette(prop, seed), seed)
+  } else if (prop.category === 'shrub' || prop.category === 'flower-patch') flowering(figure, prop)
   else {
     const make = props[prop.category]
     if (!make) return null
@@ -246,11 +381,20 @@ export const buildFairytaleProp: Pack['buildProp'] = (three, prop: PropV2) => {
 }
 
 export const fairytaleOverviewModels: Pack['overviewModels'] = {
-  key: prop => treeKinds.has(prop.category) && !prop.tint ? prop.category : undefined,
+  key(prop) {
+    if (!treeKinds.has(prop.category) || prop.tint || prop.token || prop.glow
+      || prop.modelAssetId || prop.packAssetId || prop.textureAssetId || prop.sideTextureAssetId
+      || (prop.volumeKind !== undefined && prop.volumeKind !== 'tree')) return
+    if (prop.category === 'pine-tree') return prop.category
+    const index = storybookPalettes.indexOf(treePalette(prop, seedFor(prop)))
+    return index === 0 ? prop.category : `${prop.category}:${index}`
+  },
   build(three, key) {
-    if (!treeKinds.has(key)) return null
+    const match = /^(pine-tree|broadleaf-tree|willow-tree)(?::([1-4]))?$/.exec(key)
+    if (!match || (match[1] === 'pine-tree' && match[2])) return null
+    const kind = match[1] as PropCategory, index = Number(match[2] ?? 0)
     const figure = new Figure(three)
-    tree(figure, key as PropCategory, true)
-    return figure.fit(1, 1, 1)
+    tree(figure, kind, true, kind === 'pine-tree' ? cypress : storybookPalettes[index], index)
+    return figure.overviewMesh(`fairytale-riverside/overview/${key}`)
   },
 }

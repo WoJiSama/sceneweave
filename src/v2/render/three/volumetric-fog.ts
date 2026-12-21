@@ -78,6 +78,7 @@ const fragmentShader = /* glsl */`
   uniform vec3 scatter;
   uniform float extinction;
   uniform int maxSteps;
+  uniform bool vignette;
   in vec2 fogUV;
   in vec3 fogRay;
   out vec4 fogColor;
@@ -186,6 +187,10 @@ const fragmentShader = /* glsl */`
     gl_FragColor = color;
     #include <tonemapping_fragment>
     gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
+    if (vignette) {
+      vec2 d = fogUV - 0.5;
+      gl_FragColor.rgb *= 1.0 - dot(d, d) * 0.14;
+    }
     #include <colorspace_fragment>
   }
 `
@@ -210,6 +215,7 @@ interface VisualFrame {
   wind?: THREE.Vector2
   grassAngle?: number
   allowNeighbourSamples: boolean
+  vignette?: boolean
   grade?: PackRenderRecipe['grade']
   light?: PackRenderRecipe['light']
   windowGlow?: number
@@ -245,6 +251,7 @@ export class SceneVisualPass {
     lens: { value: new THREE.Vector3() },
     aspectScale: { value: new THREE.Vector2() },
     grade: { value: new THREE.Vector3() },
+    vignette: { value: false },
     glow: { value: 0 },
     occlusionTaps: { value: 0 },
     occlusionWeight: { value: 0 },
@@ -368,6 +375,7 @@ export class SceneVisualPass {
     this.uniforms.eye.value.setFromMatrixPosition(camera.matrixWorld)
     this.uniforms.eye.value.y -= frame.datum
     this.uniforms.clipRange.value.set(camera.near, camera.far)
+    this.uniforms.vignette.value = frame.vignette === true && original === null
     this.uniforms.mapBounds.value.set(min.x, min.z, max.x, max.z)
     if (frame.atlas) this.uniforms.localRegion.value.copy(frame.atlas.region)
     const field = frame.atlas?.field

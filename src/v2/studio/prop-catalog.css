@@ -37,7 +37,7 @@
   padding: 3px;
   overflow: auto;
   scrollbar-width: thin;
-  scrollbar-color: #786450 transparent;
+  scrollbar-color: var(--sw-muted) transparent;
   scrollbar-gutter: stable;
 }
 

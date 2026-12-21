@@ -45,7 +45,7 @@
   flex: none;
   min-height: 28px;
   padding: 3px 9px;
-  border-color: rgb(228 184 121 / 52%);
+  border-color: var(--sw-gold);
   background: var(--sw-gold-soft);
   color: var(--sw-gold);
   font-size: .75rem;
@@ -54,7 +54,7 @@
 }
 
 .sw-lib-import-btn:hover:not(:disabled) {
-  background: rgb(228 184 121 / 22%);
+  background: color-mix(in srgb, var(--sw-gold) 9%, var(--sw-gold-soft));
 }
 
 .sw-lib-filters {
@@ -90,7 +90,7 @@
   padding: 5px 8px 5px 26px;
   border: 1px solid var(--sw-line);
   border-radius: 6px;
-  background: rgb(14 10 8 / 42%);
+  background: var(--sw-input-bg, light-dark(rgba(255, 255, 255, .72), rgba(14, 20, 19, .55)));
   color: var(--sw-text);
   font-size: .78rem;
 }
@@ -116,7 +116,7 @@
   padding-inline: 6px;
   border: 1px solid var(--sw-line);
   border-radius: 6px;
-  background: rgb(14 10 8 / 42%);
+  background: var(--sw-input-bg, light-dark(rgba(255, 255, 255, .72), rgba(14, 20, 19, .55)));
   color: var(--sw-text);
   font-size: .78rem;
 }
@@ -157,7 +157,7 @@
   padding: 6px;
   border: 1px solid var(--sw-line);
   border-radius: 7px;
-  background: rgb(14 11 9 / 45%);
+  background: var(--sw-surface-subtle, rgba(47, 100, 78, .06));
 }
 
 .sw-lib-tag-chip {
@@ -168,14 +168,14 @@
   padding: 1px 7px;
   border: 1px solid var(--sw-line);
   border-radius: 999px;
-  background: rgb(255 241 219 / 3%);
+  background: var(--sw-surface-subtle, rgba(47, 100, 78, .06));
   color: var(--sw-muted);
   font-size: .7rem;
   cursor: pointer;
 }
 
 .sw-lib-tag-chip[aria-pressed="true"] {
-  border-color: rgb(228 184 121 / 58%);
+  border-color: var(--sw-gold);
   background: var(--sw-gold-soft);
   color: var(--sw-gold);
 }
@@ -195,7 +195,7 @@
   overflow: auto;
   padding: 2px;
   scrollbar-width: thin;
-  scrollbar-color: #786450 transparent;
+  scrollbar-color: var(--sw-muted) transparent;
 }
 
 .sw-lib-grid {
@@ -212,14 +212,14 @@
   padding: 5px;
   border: 1px solid var(--sw-line);
   border-radius: 8px;
-  background: rgb(238 207 172 / 4%);
+  background: var(--sw-surface-subtle, rgba(47, 100, 78, .06));
   color: var(--sw-text);
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 
 .sw-lib-card:hover {
   border-color: var(--sw-line-strong);
-  background: rgb(255 233 197 / 8%);
+  background: var(--sw-surface-hover, rgba(47, 100, 78, .11));
 }
 
 .sw-lib-card[data-active="true"] {
@@ -247,7 +247,7 @@
   aspect-ratio: 4 / 3;
   overflow: hidden;
   border-radius: 6px;
-  background: rgb(14 10 8 / 50%);
+  background: var(--sw-input-bg, light-dark(rgba(255, 255, 255, .72), rgba(14, 20, 19, .55)));
   color: var(--sw-gold);
 }
 
@@ -281,14 +281,14 @@
   top: 4px;
   padding: 1px 5px;
   border-radius: 4px;
-  background: rgb(12 11 10 / 84%);
+  background: var(--sw-panel);
   color: var(--sw-muted);
   font-size: .63rem;
   line-height: 1.25;
 }
 
 .sw-lib-card-badge[data-source="cc0-pack"] {
-  color: #a9e6dd;
+  color: var(--sw-accent, var(--sw-text));
 }
 
 .sw-lib-card-badge[data-source="personal"] {
@@ -296,7 +296,7 @@
 }
 
 .sw-lib-card-badge[data-source="builtin-glb"] {
-  color: #cfe0b8;
+  color: var(--sw-text);
 }
 
 .sw-lib-card-name {
@@ -324,9 +324,9 @@
   width: 22px;
   height: 22px;
   padding: 0;
-  border: 1px solid rgb(255 241 219 / 18%);
+  border: 1px solid var(--sw-line-strong);
   border-radius: 5px;
-  background: rgb(12 11 10 / 76%);
+  background: var(--sw-panel);
   color: var(--sw-muted);
   cursor: pointer;
 }
@@ -370,12 +370,12 @@
   padding: 11px 14px;
   border: 1px solid var(--sw-line);
   border-radius: 10px;
-  background: rgb(24 37 35 / 88%);
+  background: var(--sw-panel);
 }
 
 .sw-home-lib-pack-card[data-installed="false"] {
-  border-color: rgb(242 172 156 / 38%);
-  background: rgb(46 27 24 / 52%);
+  border-color: color-mix(in srgb, var(--sw-danger) 50%, var(--sw-line));
+  background: color-mix(in srgb, var(--sw-danger) 10%, var(--sw-panel));
 }
 
 .sw-home-lib-pack-info {
@@ -405,8 +405,8 @@
   padding: 3px 8px;
   border: 1px solid var(--sw-line);
   border-radius: 6px;
-  background: rgb(16 26 25 / 65%);
-  color: #cfe0d6;
+  background: var(--sw-surface-subtle, rgba(47, 100, 78, .06));
+  color: var(--sw-text);
   font-size: .74rem;
 }
 
@@ -417,7 +417,7 @@
   margin-bottom: 14px;
   border: 1px solid var(--sw-line);
   border-radius: 11px;
-  background: rgb(20 34 32 / 78%);
+  background: var(--sw-panel);
 }
 
 @media (min-width: 960px) {
@@ -458,7 +458,7 @@
   padding: 14px;
   border: 1px solid var(--sw-line-strong);
   border-radius: 12px;
-  background: rgb(20 34 32 / 94%);
+  background: var(--sw-panel);
 }
 
 .sw-home-lib-detail-preview {
@@ -469,7 +469,7 @@
   overflow: hidden;
   border: 1px solid var(--sw-line);
   border-radius: 9px;
-  background: rgb(11 20 19 / 82%);
+  background: var(--sw-surface-subtle, rgba(47, 100, 78, .06));
   color: var(--sw-gold);
 }
 
@@ -494,7 +494,7 @@
   position: sticky;
   top: -14px;
   padding-block: 7px;
-  background: #142220;
+  background: var(--sw-panel);
   z-index: 1;
   display: flex;
   align-items: flex-start;
@@ -523,7 +523,7 @@
   padding: 10px 12px;
   border: 1px dashed var(--sw-line-strong);
   border-radius: 9px;
-  background: rgb(14 10 8 / 34%);
+  background: var(--sw-surface-subtle, rgba(47, 100, 78, .06));
 }
 
 .sw-import-file-drop strong {
@@ -544,12 +544,12 @@
   padding: 7px 9px;
   border: 1px solid var(--sw-line);
   border-radius: 8px;
-  background: rgb(255 241 219 / 3%);
+  background: var(--sw-surface-subtle, rgba(47, 100, 78, .06));
   cursor: pointer;
 }
 
 .sw-import-role-option[data-checked="true"] {
-  border-color: rgb(228 184 121 / 52%);
+  border-color: var(--sw-gold);
   background: var(--sw-gold-soft);
 }
 
@@ -588,9 +588,9 @@
 .sw-import-error {
   margin: 0;
   padding: 7px 10px;
-  border: 1px solid #915a4d;
+  border: 1px solid color-mix(in srgb, var(--sw-danger) 50%, var(--sw-line));
   border-radius: 7px;
-  background: rgb(55 36 31 / 72%);
+  background: color-mix(in srgb, var(--sw-danger) 10%, var(--sw-panel));
   color: var(--sw-danger);
   font-size: .8rem;
 }
@@ -604,8 +604,7 @@
     z-index: 5;
     inset: auto 10px max(10px, env(safe-area-inset-bottom));
     max-height: min(70dvh, 640px);
-    background: #142220;
-    box-shadow: 0 0 0 100vmax rgb(4 13 12 / 24%), 0 -8px 32px rgb(0 0 0 / 32%);
+    box-shadow: 0 0 0 100vmax color-mix(in srgb, var(--sw-bg) 55%, transparent), var(--sw-shadow);
   }
   .sw-home-lib-detail-preview { max-height: 23dvh; }
 }

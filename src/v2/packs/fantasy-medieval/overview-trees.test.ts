@@ -38,11 +38,12 @@ describe('fantasy overview tree models', () => {
       variants.add(String(factors))
       const mesh = overview.build(THREE, overview.key(pine)!) as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
       const colors = mesh.geometry.getAttribute('color')
-      const firstLeaf = Array.from({ length: colors.count }, (_, i) => i).find(i => colors.getY(i) > colors.getX(i))!
-      const expected = new THREE.Color('#395748').multiply(new THREE.Color().fromArray(factors))
-      expect(colors.getX(firstLeaf)).toBeCloseTo(expected.r)
-      expect(colors.getY(firstLeaf)).toBeCloseTo(expected.g)
-      expect(colors.getZ(firstLeaf)).toBeCloseTo(expected.b)
+      const firstUnderside = 8 + 6
+      const expected = new THREE.Color('#395748').lerp(new THREE.Color('#2e543e'), .4).multiply(new THREE.Color().fromArray(factors))
+      expect(colors.getX(firstUnderside)).toBeCloseTo(expected.r)
+      expect(colors.getY(firstUnderside)).toBeCloseTo(expected.g)
+      expect(colors.getZ(firstUnderside)).toBeCloseTo(expected.b)
+      expect(colors.getY(firstUnderside + 1)).toBeGreaterThan(colors.getY(firstUnderside))
       mesh.geometry.dispose()
       mesh.material.dispose()
     }
@@ -52,7 +53,7 @@ describe('fantasy overview tree models', () => {
 
   it.each([
     ['pine-tree', 58, 0.09, 0.18],
-    ['broadleaf-tree', 60, 0.43, 0.55],
+    ['broadleaf-tree', 70, 0.43, 0.55],
   ] as const)('makes three distinct unit %s meshes within the triangle budget', (category, triangles, crownMin, crownMax) => {
     const keys = [1, 5, 19].map(modelSeed => overview.key({ ...tree, category, modelSeed })!)
     expect(new Set(keys).size).toBe(3)
@@ -67,7 +68,7 @@ describe('fantasy overview tree models', () => {
         expect(mesh.quaternion.toArray()).toEqual([0, 0, 0, 1])
         expect(mesh.scale.toArray()).toEqual([1, 1, 1])
         expect(mesh.material).toBeInstanceOf(THREE.MeshStandardMaterial)
-        expect(mesh.material).toMatchObject({ vertexColors: true, map: null })
+        expect(mesh.material).toMatchObject({ vertexColors: true, flatShading: false, map: null })
 
         const { geometry } = mesh
         const box = geometry.boundingBox!

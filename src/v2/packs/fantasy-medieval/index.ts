@@ -55,17 +55,17 @@ export function createFantasyMedievalPack(): ThemePack3D<typeof Three, Three.Obj
     renderRecipe: {
       roof: { widthMm: 295, courseMm: 275, archMm: 44, tintSpread: .085, profile: 'clay' },
       surface: {
-        wall: { relief: .48, staining: .44, moss: .36, importedWeight: .18 },
-        stone: { relief: .72, staining: .56, moss: .50, importedWeight: .23 },
+        wall: { relief: .44, staining: .28, moss: .22, importedWeight: .16 },
+        stone: { relief: .66, staining: .38, moss: .34, importedWeight: .20 },
         wood: { relief: .43, staining: .27, moss: .16, importedWeight: .16 },
-        roof: { relief: .38, staining: .26, moss: .20, importedWeight: .16 },
+        roof: { relief: .38, staining: .18, moss: .14, importedWeight: .15 },
         terrain: { relief: .65, staining: .48, moss: .40, importedWeight: .25 },
       },
       light: { warmTint: '#ffb46d', halo: .43 },
       water: { reflection: .62, ripple: .46 },
       air: { plumeTint: '#ded6c6', moteTint: '#ffee8a', moteDensity: .65, plume: 'smoke', motes: 'firefly' },
       canopy: { leafTint: '#9db455', density: .72 },
-      grade: { coolAmbient: '#b2c9e3', warmSun: '#ffe3b5', ambientOcclusion: .58 },
+      grade: { coolAmbient: '#b4cdf0', warmSun: '#ffebbf', ambientOcclusion: .42 },
     },
     getRelationStyle: () => ({
       architecture: 'hearth', bridge: 'plank', gate: 'voussoir', pier: 'timber', fitting: 'forged',

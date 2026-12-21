@@ -73,7 +73,7 @@ interface LocalLight extends BuiltPropLight {
 }
 
 function organicMaterial(three: typeof Three): Three.MeshStandardMaterial {
-  return new three.MeshStandardMaterial({ vertexColors: true, roughness: 0.93 })
+  return new three.MeshStandardMaterial({ vertexColors: true, flatShading: false, roughness: 0.93 })
 }
 
 // Keep only the unmodified CPU templates. Each sculpt edits its own vertex
@@ -964,9 +964,9 @@ function pine(s: Sculpt): void {
   s.branch([0, 0.018, 0], [lean * 0.5, 0.568, -0.025], 0.079, 0.044, '#77513b')
   s.branch([lean * 0.5, 0.568, -0.025], [lean, 0.935, -0.046], 0.043, 0.019, bark)
   roots(s, [0, 0, 0], '#77513b', 0.19)
-  const green = new s.three.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.96 })
+  const green = new s.three.MeshStandardMaterial({ vertexColors: true, flatShading: false, roughness: 0.96 })
   const hues = [
-    ['#294c42', '#577358'], ['#315643', '#698257'], ['#375c45', '#748959'], ['#41664c', '#879763'],
+    ['#2e543e', '#6a8d54'], ['#345c45', '#759754'], ['#3d6848', '#81a252'], ['#4c7350', '#8cae54'],
   ]
   for (let tier = 0; tier < 4; tier++) {
     const radius = 0.494 - tier * 0.097 + s.rand() * 0.016
@@ -992,12 +992,21 @@ function pine(s: Sculpt): void {
       const scale = 1 + ruffle * (1.12 - t)
       const collar = Math.hypot(x, z) / radius
       positions.setXYZ(i, x * scale + lean * t * 0.45, h + ruffle * 0.17 * collar, z * scale - t * 0.02)
-      const light = s.three.MathUtils.clamp(t * 0.94 + 0.12 + ruffle * 0.92 + Math.cos(angle - phase) * 0.1, 0, 1)
+      const light = s.three.MathUtils.clamp(t * 0.86 + 0.12 + ruffle * 0.55 + Math.cos(angle - phase) * 0.1, 0, 1)
       tint.copy(shade).lerp(lit, light)
       colors.push(tint.r, tint.g, tint.b)
     }
     geometry.setAttribute('color', new s.three.Float32BufferAttribute(colors, 3))
     geometry.computeVertexNormals()
+    // Smooth the duplicate vertices at the lathe seam after ruffling the profile.
+    const normals = geometry.getAttribute('normal')
+    const normal = new s.three.Vector3(), seam = new s.three.Vector3()
+    for (let i = 0; i < profile.length; i++) {
+      const last = normals.count - profile.length + i
+      normal.fromBufferAttribute(normals, i).add(seam.fromBufferAttribute(normals, last)).normalize()
+      normals.setXYZ(i, normal.x, normal.y, normal.z)
+      normals.setXYZ(last, normal.x, normal.y, normal.z)
+    }
     s.mesh(geometry, green, [lean * (tier + 1) / 4, y, -tier * 0.012]).userData.windCrown = true
   }
 }
@@ -1014,15 +1023,15 @@ function deciduous(s: Sculpt, willow: boolean, varyColor = false): void {
   s.branch(fork, crown, 0.078, 0.037, wood)
   roots(s, foot, wood, 0.26)
   const rotation = s.rand() * TAU
-  const greens = willow ? ['#63734a', '#7b8e57', '#8b9b61'] : ['#526c49', '#658051', '#7e905b']
+  const greens = willow ? ['#41684a', '#6d8d56', '#9eb362'] : ['#2e543e', '#62864e', '#8cae54']
   if (varyColor) {
-    const hue = (s.rand() - 0.5) * 0.07, saturation = (s.rand() - 0.5) * 0.09, lightness = (s.rand() - 0.5) * 0.1
+    const hue = (s.rand() - 0.5) * 0.13, saturation = (s.rand() - 0.5) * 0.13, lightness = (s.rand() - 0.5) * 0.09
     for (let i = 0; i < greens.length; i++) {
       greens[i] = '#' + new s.three.Color(greens[i]).offsetHSL(hue, saturation, lightness).getHexString()
     }
   }
   const foliage = (mesh: Three.Mesh) => { mesh.userData.windCrown = true }
-  foliage(s.organic([0.58, 0.40, 0.59], [crown[0] - 0.03, 0.770, -0.025], greens[0], greens[2], 1, 0.19))
+  foliage(s.organic([0.58, 0.40, 0.59], [crown[0] - 0.03, 0.770, -0.025], greens[0], greens[2], 1, 0.16, 0.86))
   for (const [x, y, z] of [[-.12, .862, -.125], [.09, .894, .047], [.122, .82, .171]] as const) {
     const dx = Math.cos(rotation) * x - Math.sin(rotation) * z
     const dz = Math.sin(rotation) * x + Math.cos(rotation) * z
@@ -1036,15 +1045,21 @@ function deciduous(s: Sculpt, willow: boolean, varyColor = false): void {
     const y = 0.663 + s.rand() * (willow ? 0.111 : 0.166)
     if (i % 2 === 0) s.branch(fork, [x, y, z], 0.046, 0.022, wood)
     const w = 0.36 + s.rand() * 0.162
-    foliage(s.organic([w, 0.28 + s.rand() * 0.14, w * 1.07], [x, y, z], greens[i % 2], greens[(i + 1) % 3], 1, 0.22))
+    foliage(s.organic([w, 0.28 + s.rand() * 0.14, w * 1.07], [x, y, z], greens[0], greens[i % 3 === 0 ? 1 : 2], 1, 0.17, 0.84))
     if (willow) {
       const length = 0.29 + s.rand() * 0.19
       const drift = 0.083 + s.rand() * 0.061
       const end: Point = [x + Math.cos(angle) * drift, y - length, z + Math.sin(angle) * drift]
       s.branch([x, y + 0.04, z], end, 0.023, 0.007, greens[0])
-      foliage(s.organic([0.18, length * 0.79, 0.171], [x + Math.cos(angle) * 0.076, y - length * 0.39, z + Math.sin(angle) * 0.076], greens[0], greens[1], 1, 0.2))
-      foliage(s.organic([0.106, length * 0.62, 0.112], [end[0] - 0.009, end[1] + length * 0.22, end[2]], greens[0], greens[2], 1, 0.2))
+      foliage(s.organic([0.18, length * 0.79, 0.171], [x + Math.cos(angle) * 0.076, y - length * 0.39, z + Math.sin(angle) * 0.076], greens[0], greens[1], 1, 0.16, 0.84))
+      foliage(s.organic([0.106, length * 0.62, 0.112], [end[0] - 0.009, end[1] + length * 0.22, end[2]], greens[0], greens[2], 1, 0.16, 0.84))
     }
+  }
+  for (let i = 0; i < 3; i++) {
+    const angle = rotation + (i + .5) * TAU / 3
+    const spread = .28 + s.rand() * .04
+    foliage(s.organic([.32, .28, .33], [crown[0] * .65 + Math.cos(angle) * spread,
+      .77 + s.rand() * .075, crown[2] + Math.sin(angle) * spread], greens[1], greens[2], 1, .13, .86))
   }
 }
 
@@ -1082,9 +1097,9 @@ function shrub(s: Sculpt): void {
     const z = Math.sin(angle) * (0.23 + s.rand() * 0.041)
     s.branch([x * 0.24, 0.02, z * 0.24], [x, 0.51, z], 0.03, 0.017, bark)
     s.organic([0.414 + s.rand() * 0.14, 0.56 + s.rand() * 0.24, 0.45], [x, 0.41 + s.rand() * 0.13, z],
-      i % 2 ? '#405c42' : '#496843', i % 3 === 0 ? '#85935a' : '#6d8554', 1, 0.22)
+      i % 2 ? '#2e543e' : '#406445', i % 3 === 0 ? '#8cae54' : '#739554', 1, 0.17, 0.85).userData.windCrown = true
   }
-  s.organic([0.53, 0.73, 0.51], [-0.03, 0.59, -0.04], '#4e6d48', '#849660', 1, 0.2)
+  s.organic([0.53, 0.73, 0.51], [-0.03, 0.59, -0.04], '#426b49', '#8cae54', 1, 0.16, 0.85).userData.windCrown = true
 }
 
 class Foliage {

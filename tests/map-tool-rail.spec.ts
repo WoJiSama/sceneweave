@@ -26,6 +26,7 @@ test.beforeEach(async ({ page }) => {
 })
 
 test('keeps tools on the left and shows only selection properties on the right', async ({ page }) => {
+  await button(page, '侧栏').click()
   const canvas = page.getByLabel('编辑战术地图')
   const rail = page.getByRole('navigation', { name: '绘图工具' })
   const options = page.getByRole('complementary', { name: '工具设置' })
@@ -117,6 +118,7 @@ test('WASD moves both cameras without changing tools and leaves form input alone
 })
 
 test('narrow tool strip is keyboard accessible and leaves room for drawing', async ({ page }) => {
+  await button(page, '侧栏').click()
   await page.setViewportSize({ width: 390, height: 844 })
   const rail = page.getByRole('navigation', { name: '绘图工具' })
   await expect(rail).toBeVisible()
@@ -135,6 +137,7 @@ test('narrow tool strip is keyboard accessible and leaves room for drawing', asy
 })
 
 test('swaps conflicting keys, rotates in reverse, and downloads full backups only as GM', async ({ page }) => {
+  await button(page, '侧栏').click()
   const canvas = page.getByLabel('编辑战术地图')
   await canvas.press('7')
   const angle = button(page, '旋转印章')
@@ -187,6 +190,7 @@ test('swaps conflicting keys, rotates in reverse, and downloads full backups onl
 
 test('locked categories remain inspectable in both views and cannot be changed by a drag or keyboard command', async ({ page }) => {
   test.slow()
+  await button(page, '侧栏').click()
   const canvas = page.getByLabel('编辑战术地图')
   await canvas.press('7')
   await button(page, '木架长桌').click()
@@ -239,6 +243,7 @@ test('locked categories remain inspectable in both views and cannot be changed b
 })
 
 test('searches real house styles and remembers both libraries across sessions', async ({ page }) => {
+  await button(page, '侧栏').click()
   const houses = page.getByRole('group', { name: '建筑样式' })
   const search = page.getByLabel('搜索建筑样式')
   await button(page, '建筑库').click()

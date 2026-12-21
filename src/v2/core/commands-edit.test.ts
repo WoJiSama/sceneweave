@@ -3,8 +3,9 @@ import { filterWorldForAudience, pointInPolygonMm } from './audience.js'
 import { buildDefaultPropSightlinesMm, isLayerHidden, isLayerLocked, transformPropSightlinesToWorldMm, WorldStore } from './commands.js'
 import type { BatchEntityRef } from './commands.js'
 import { resolveDistrictGenerationPack } from './district.js'
+import { createNaturalSurface } from './natural-surface.js'
 import { getPackPropLabel } from './pack-labels.js'
-import { createBlankWorld, createCyberpunkHubStarter } from './starter-scenes.js'
+import { createBlankMapProject, createBlankWorld, createCyberpunkHubStarter } from './starter-scenes.js'
 import { addRoomWithSharedWalls, clampOpeningOnWall, computeClearanceWarnings, distancePointToSegmentMm, wallLengthMm } from './topology.js'
 import { parseWorldBlueprint } from './validate.js'
 import type { DistrictV2, EmbeddedAssetV2, LightV2, PointMm, PropV2, TerrainHeightfieldV2, WorldDocumentV2 } from './world.js'
@@ -1681,6 +1682,33 @@ describe('floor heightfields and 3D stage modes', () => {
   })
 })
 
+describe('atmosphere mood edits', () => {
+  it('sets and clears mood independently of other environment fields with undo and redo', () => {
+    const doc = createBlankWorld()
+    doc.environment.weathering = 'ruined'
+    doc.environment.stageMode = 'plinth'
+    const store = new WorldStore(doc)
+    const before = store.getSnapshot()
+
+    expect(store.setEnvironment({ mood: undefined })).toBe(false)
+    expect(store.canUndo()).toBe(false)
+    expect(store.setEnvironment({ mood: 'grim' })).toBe(true)
+    const grim = store.getSnapshot()
+    expect(grim.environment).toStrictEqual({ ...before.environment, mood: 'grim' })
+    expect(parseWorldBlueprint(JSON.stringify(grim)).environment).toStrictEqual(grim.environment)
+    expect(store.setEnvironment({ mood: 'grim' })).toBe(false)
+    roundTrip(store, before)
+
+    expect(store.setEnvironment({ mood: undefined })).toBe(true)
+    const cleared = store.getSnapshot()
+    expect(cleared.environment).toStrictEqual(before.environment)
+    expect(cleared.environment).not.toHaveProperty('mood')
+    expect(parseWorldBlueprint(JSON.stringify(cleared)).environment).toStrictEqual(before.environment)
+    expect(store.setEnvironment({ mood: undefined })).toBe(false)
+    roundTrip(store, grim)
+  })
+})
+
 describe('native starter worlds', () => {
   it.each([
     ['outdoor', 24000, 18000, 'ground-grass', 'fantasy-medieval'],
@@ -1693,6 +1721,21 @@ describe('native starter worlds', () => {
     expect(doc.terrainAreas[0]).toMatchObject({ material, polygonMm: rect(0, 0, width, height), visibility: 'public' })
     expect(doc).toMatchObject({ buildings: [], rooms: [], walls: [], props: [], lights: [] })
     if (theme === 'cyberpunk') expect(doc.environment).toMatchObject({ timeOfDay: 'night', weather: 'rain' })
+  })
+
+  it('defaults outdoor map projects to landscape with a natural surface', () => {
+    const project = createBlankMapProject({ theme: 'outdoor' })
+    expect(project.environment.stageMode).toBe('landscape')
+    expect(project.floors[0].nature).toEqual(createNaturalSurface())
+    expect(createBlankMapProject()).toStrictEqual(project)
+    expect(parseWorldBlueprint(JSON.stringify(project))).toStrictEqual(project)
+    expect(createBlankWorld().environment).not.toHaveProperty('stageMode')
+  })
+
+  it.each(['indoor', 'cyberpunk'] as const)('keeps %s map projects on the default plinth', theme => {
+    const project = createBlankMapProject({ theme })
+    expect(project.environment).not.toHaveProperty('stageMode')
+    expect(project.floors[0]).not.toHaveProperty('nature')
   })
 
   it('honors custom dimensions and returns independent blueprints', () => {

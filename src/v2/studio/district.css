@@ -20,14 +20,14 @@
   border: 1px solid var(--sw-line); border-radius: 7px;
 }
 .sw-district-types button[aria-pressed=true], .sw-district-types button:hover {
-  color: var(--sw-gold); border-color: var(--sw-gold); background: #b5863820;
+  color: var(--sw-gold); border-color: var(--sw-gold); background: var(--sw-gold-soft);
 }
 .sw-district-fields label, .sw-district-road label:not(.sw-check) { display: grid; min-width: 0; gap: 4px; }
 .sw-district-fields input, .sw-district-road select { width: 100%; min-width: 0; }
 .sw-district-slider input { accent-color: var(--sw-gold); min-height: 30px; margin: 0; }
 .sw-district-road .sw-check { min-height: 30px; }
 .sw-district .sw-map-preview canvas { height: clamp(225px, 47dvh, 470px); }
-.sw-district .sw-map-preview { background: #211c16; }
+.sw-district .sw-map-preview { background: var(--sw-bg); }
 .sw-district-count, .sw-district-pick { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .sw-district-count { color: var(--sw-gold); flex-wrap: wrap; }
 .sw-district-count span { color: var(--sw-muted); }

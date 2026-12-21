@@ -3,6 +3,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { resolveBuildingProfile, TERRACE_GARDEN_MM, type FrontageV2, type RoomV2, type TownFrontageStyle3D, type WallV2, type WorldViewV2 } from '@sceneweave/core'
 import type { PlanPoint, PlanRing, RegisterExteriorLight } from './architecture.js'
 import { isPackAssetInstalled, mountArchAsset, mountPairedArchAssets } from './arch-assets.js'
+import { windowGlazing } from './building-detail-meshes.js'
 import { relationGlassFor } from './relation-building-details.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { upperWindowRow } from './storey-windows.js'
@@ -249,7 +250,7 @@ function townWindowGlass(style?: TownFrontageStyle3D, glb = false) {
   return { z: .067, thickness: .018 }
 }
 
-function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, span: Span, bottom: number, height: number,
+function addWindows(pieces: TownPieces, palette: TownPalette, glazing: Material, frame: FaceFrame, span: Span, bottom: number, height: number,
   maxCount: number, row: ReturnType<typeof upperWindowRow>, style?: TownFrontageStyle3D, skipProceduralFrame = false,
   visible?: (x: number, y: number, z: number) => boolean): WindowSpan[] {
   const windows = windowSpans(span, bottom, height, maxCount, row).filter(win =>
@@ -262,14 +263,14 @@ function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, 
       pieces.box(name, material, [w, h, d], frame.point(x + lx, center + ly, z), frame.angle, casts)
     if (style?.windowStyle === 'medieval-mullion') {
       if (skipProceduralFrame) {
-        box('town-window-glass', palette.glass, width * 0.86, windowHeight * 0.86, glass.thickness, 0, 0, glass.z, false)
+        box('town-window-glass', glazing, width * 0.86, windowHeight * 0.86, glass.thickness, 0, 0, glass.z, false)
         continue
       }
       for (const side of [-1, 1]) {
         box('town-window-frame', palette.trim, 0.09, windowHeight + 0.18, 0.12, side * (width / 2 + 0.045), 0, 0.055)
         box('town-window-frame', palette.trim, width, 0.09, 0.12, 0, side * (windowHeight / 2 + 0.045), 0.055)
       }
-      box('town-window-glass', palette.glass, width, windowHeight, glass.thickness, 0, 0, glass.z, false)
+      box('town-window-glass', glazing, width, windowHeight, glass.thickness, 0, 0, glass.z, false)
       box('town-window-mullion', palette.trim, 0.055, windowHeight, 0.07, 0, 0, 0.102)
       for (const offset of [-windowHeight / 6, windowHeight / 6]) {
         box('town-window-mullion', palette.trim, width, 0.045, 0.07, 0, offset, 0.102)
@@ -286,7 +287,7 @@ function addWindows(pieces: TownPieces, palette: TownPalette, frame: FaceFrame, 
       continue
     }
     box('town-window-frame', palette.trim, width + 0.12, windowHeight + 0.1, 0.055, 0, 0, 0.031)
-    box('town-window-glass', palette.glass, width, windowHeight, glass.thickness, 0, 0, glass.z, false)
+    box('town-window-glass', glazing, width, windowHeight, glass.thickness, 0, 0, glass.z, false)
     box('town-window-frame', palette.trim, 0.035, windowHeight, 0.024, 0, 0, 0.081)
     box('town-window-frame', palette.trim, width, 0.035, 0.024, 0, windowHeight * 0.14, 0.081)
     box('town-window-sill', palette.sill, width + 0.24, 0.085, 0.15, 0, -windowHeight / 2 - 0.055, 0.075)
@@ -363,6 +364,8 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
   const baseSeed = plan.frontage.facadeSeed ?? 0
   const pieces = new TownPieces()
   const glass = townWindowGlass(style, useArchGlb)
+  const glazing = arch ? windowGlazing(arch.tracker, palette.glass, style?.windowStyle === 'medieval-mullion' ? 'hearth' : 'modern-panel')
+    : palette.glass
   const mountUpperWindows = (windows: WindowSpan[], frame: FaceFrame, normal: PlanPoint, level: number, edgeIndex: number) => {
     if (registerLight) for (const win of windows) {
       const pos = frame.point(win.center, (win.bottom + win.top) / 2, glass.z + glass.thickness / 2)
@@ -403,7 +406,7 @@ export function addTownStoreys(group: THREE.Group, plan: TownRoomPlan, palette: 
       const y = plan.base + level * plan.storeyHeight
       const inset = shared ? 0.23 : 0.08
       const row = upperWindowRow(baseSeed, edgeIndex, (plan.room.storeySection?.storeyNumber ?? 1) + level + 1)
-      const windows = addWindows(pieces, palette, frame, { left: left + inset, right: right - inset },
+      const windows = addWindows(pieces, palette, glazing, frame, { left: left + inset, right: right - inset },
         y, plan.storeyHeight, shared ? 2 : 8, row, style, useArchGlb, visible)
       mountUpperWindows(windows, frame, edge.normal, level, edgeIndex)
       if (style?.cornerStyle === 'timber-post') addTimberPanels(pieces, palette, frame, { left, right }, windows, y, plan.storeyHeight)
@@ -539,7 +542,8 @@ export function addTownGables(
     } else {
       pieces.box('town-attic-frame', palette.trim, [0.56, 0.65, 0.068], frame.point(center, y, 0.032), frame.angle)
     }
-    pieces.box('town-attic-window', palette.glass, [0.425, 0.49, 0.022], frame.point(center, y, 0.072), frame.angle, false)
+    const glazing = arch ? windowGlazing(arch.tracker, palette.glass, medieval ? 'hearth' : 'modern-panel') : palette.glass
+    pieces.box('town-attic-window', glazing, [0.425, 0.49, 0.022], frame.point(center, y, 0.072), frame.angle, false)
     registerLight?.(`attic:${i}`, new THREE.Vector3(...frame.point(center, y, .083)), 'window', .425)
     pieces.box('town-attic-frame', palette.trim, medieval ? [0.045, 0.49, 0.045] : [0.027, 0.49, 0.019],
       frame.point(center, y, medieval ? 0.1 : 0.089), frame.angle)

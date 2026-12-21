@@ -163,14 +163,20 @@ describe('modern-urban atmosphere', () => {
     else expect(visibility.particleCount).toBeGreaterThan(0)
   })
 
-  it('shifts from neutral noon to golden dusk and cool, lamp-lit night', () => {
+  it('shifts from coastal noon to golden dusk and sapphire night', () => {
     const noon = pack.getAtmosphere('noon', 'clear').lighting
     const dusk = pack.getAtmosphere('dusk', 'clear').lighting
     const night = pack.getAtmosphere('night', 'clear').lighting
+    expect(noon).toMatchObject({ fogColor: '#cee7ee', fogNearM: 48, fogFarM: 195, hemiGroundColor: '#c5beb4' })
+    expect(dusk).toMatchObject({ sunColor: '#ffb566', fogColor: '#f0d4be', hemiSkyColor: '#ffd8d2' })
+    expect(night).toMatchObject({ skyTop: '#1d2e50', hemiIntensity: 0.92, windowEmissiveColor: '#ffdb99' })
+    expect(noon.sunIntensity).toBeGreaterThan(dusk.sunIntensity)
+    expect(dusk.sunIntensity).toBeGreaterThan(night.sunIntensity)
     expect(new THREE.Color(dusk.sunColor).b).toBeLessThan(new THREE.Color(noon.sunColor).b)
     expect(new THREE.Color(night.skyTop).b).toBeGreaterThan(new THREE.Color(night.skyTop).r)
     expect(night.pointLightMultiplier).toBeGreaterThan(dusk.pointLightMultiplier)
-    expect(night.windowEmissiveIntensity).toBeGreaterThan(noon.windowEmissiveIntensity)
+    expect(dusk.windowEmissiveIntensity).toBeGreaterThan(noon.windowEmissiveIntensity)
+    expect(night.windowEmissiveIntensity).toBeGreaterThan(dusk.windowEmissiveIntensity)
     expect(new Set(times.map(time => pack.getAtmosphere(time, 'clear').lighting.skyHorizon)).size).toBe(4)
   })
 
@@ -184,6 +190,8 @@ describe('modern-urban atmosphere', () => {
     expect(rain.weather.fogDensityMultiplier).toBeGreaterThan(clear.weather.fogDensityMultiplier)
     expect(fog.weather.sunMultiplier).toBeLessThan(rain.weather.sunMultiplier)
     expect(rain.weather.sunMultiplier).toBeLessThan(clear.weather.sunMultiplier)
+    expect(fog.lighting.ambientIntensity).toBeGreaterThan(clear.lighting.ambientIntensity)
+    expect(fog.lighting.windowEmissiveIntensity).toBe(clear.lighting.windowEmissiveIntensity)
   })
 
   it('returns independent preset objects and vectors', () => {
@@ -197,6 +205,19 @@ describe('modern-urban atmosphere', () => {
 })
 
 describe('modern-urban materials', () => {
+  it('uses clean walls and roofs with a clear bay palette', () => {
+    expect(createModernUrbanPack()).toMatchObject({
+      renderRecipe: {
+        surface: {
+          wall: { relief: .34, staining: .14, moss: .05, importedWeight: .16 },
+          roof: { relief: .22, staining: .10, moss: .04, importedWeight: .16 },
+        },
+        grade: { coolAmbient: '#b9d6f0', warmSun: '#fff0d2', ambientOcclusion: .34 },
+      },
+      fluidStyle: { shallow: '#6eb4b8', deep: '#337996', foam: '#e2f5f7' },
+    })
+  })
+
   it('finishes each facade with its own post and keeps the glass mullions slender', () => {
     const pack = createModernUrbanPack()
     const styles = walls.map(style => pack.getFacadeStyle!(style)!)

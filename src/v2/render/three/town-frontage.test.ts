@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { createBlankWorld, filterWorldForAudience, WorldStore, type BuildingStamp, type RoofSpecV2, type TownFrontageStyle3D } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildArchitecture } from './architecture.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { WallRenderBatches } from './wall-render-batches.js'
@@ -86,6 +86,35 @@ describe('town frontage style', () => {
     windowStyle: 'medieval-mullion', storeyTrim: 'timber-beam', cornerStyle: 'timber-post',
     terraceRailing: 'timber-post-rail', stairhouseStyle: 'pitched-timber',
   } as TownFrontageStyle3D
+
+  it('shares opaque modern glazing with a reflected horizon, interior silhouettes and a bright lower bead', () => {
+    const fixture = terraceFixture()
+    try {
+      const plan = planTownRooms(filterWorldForAudience(fixture.world, 'gm')).get(fixture.roomIds[0])!
+      const palette = frontagePalette(), modern = new THREE.Group(), repeat = new THREE.Group(), medieval = new THREE.Group()
+      const arch = { packId: 'fixture', tracker: fixture.tracker }
+      addTownStoreys(modern, plan, palette, () => 0, undefined, arch)
+      addTownStoreys(repeat, plan, palette, () => 0, { ...style, windowStyle: 'modern-panel' }, arch)
+      addTownStoreys(medieval, plan, palette, () => 0, style, arch)
+      const material = mesh(modern, 'town-window-glass').material
+      const { map, emissiveMap } = material
+      expect(material).toMatchObject({ depthWrite: true, transparent: false, roughness: .13 })
+      expect(mesh(repeat, 'town-window-glass').material).toBe(material)
+      expect(mesh(medieval, 'town-window-glass').material.map).not.toBe(map)
+      expect(palette.glass.map).toBeNull()
+      expect(map).toBeInstanceOf(THREE.DataTexture)
+      expect(emissiveMap).toBeInstanceOf(THREE.DataTexture)
+      const pixels = (map as THREE.DataTexture).image.data as Uint8Array
+      const blue = (x: number, y: number) => pixels[(y * 64 + x) * 4 + 2]
+      expect(blue(32, 40)).toBeGreaterThan(blue(32, 26) + 55)
+      expect(blue(32, 19)).toBeLessThan(blue(32, 23))
+      expect(blue(32, 4)).toBeGreaterThan(blue(32, 10) + 30)
+      expect(blue(1, 40)).toBeLessThan(blue(32, 40))
+      const release = vi.spyOn(map!, 'dispose')
+      fixture.tracker.disposeAll()
+      expect(release).toHaveBeenCalledTimes(1)
+    } finally { fixture.dispose() }
+  })
 
   it('varies upper window rows without changing earlier floors when the house grows', () => {
     const fixture = terraceFixture()

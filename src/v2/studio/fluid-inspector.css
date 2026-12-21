@@ -32,7 +32,7 @@
   min-width: 0;
   border: 1px solid var(--sw-line);
   border-radius: 6px;
-  background: rgb(14 10 8 / 23%);
+  background: var(--sw-surface-subtle, rgba(47, 100, 78, .06));
 }
 
 .sw-fluid-details > summary {

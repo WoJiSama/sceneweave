@@ -82,7 +82,7 @@
   max-width: 100%;
   padding-inline: 9px;
   color: var(--sw-muted);
-  background: #0c1615;
+  background: var(--sw-input-bg, light-dark(rgba(255, 255, 255, .72), rgba(14, 20, 19, .55)));
   border: 1px solid var(--sw-line);
   border-radius: 7px;
 }

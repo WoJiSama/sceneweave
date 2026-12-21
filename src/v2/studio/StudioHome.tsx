@@ -1,4 +1,4 @@
-import { ArrowRight, ArrowUpRight, Box, ChessKnight, ClipboardPaste, FolderOpen, ImagePlus, Map, Plus, Sparkles, Upload } from 'lucide-react'
+import { ArrowRight, ArrowUpRight, Box, ChessKnight, ClipboardPaste, FolderOpen, ImagePlus, Map, Moon, Plus, Sparkles, Sun, Upload } from 'lucide-react'
 import { useEffect, useRef } from 'react'
 import type { ChangeEvent, KeyboardEvent, ReactNode } from 'react'
 import { StudioMapDirectory } from './StudioMapDirectory.js'
@@ -8,6 +8,7 @@ import { StudioHomeStatus, StudioStarterCards, type HomeActionError } from './st
 import { useHomeIntent, type HomeIntentHandlers } from './studio-loading.js'
 import { innPlan, type StarterShowcaseKey } from './studio-types.js'
 import { showcaseGroups, showcases, type ShowcaseGroup, type ShowcaseProgress } from './studio-showcases.js'
+import type { UiTheme } from './ui-theme.js'
 
 const tabs = ['maps', 'tokens', 'assets'] as const
 export type HomeTab = typeof tabs[number]
@@ -20,6 +21,10 @@ export interface HomeGallery {
 
 interface StudioHomeProps {
   temporaryStorage?: boolean
+  uiTheme: UiTheme
+  onChangeUiTheme: (theme: UiTheme) => void
+  autoResume?: boolean
+  onChangeAutoResume?: (enabled: boolean) => void
   tab: HomeTab
   onChangeTab: (tab: HomeTab) => void
   gallery: HomeGallery
@@ -160,6 +165,11 @@ export function StudioHome(props: StudioHomeProps) {
           }} aria-label={mapsActive ? '前往本地工程库' : tokensActive ? '前往个人棋子库' : '前往本地素材库'}>
             <FolderOpen size={17} aria-hidden="true" /><span>{mapsActive ? '本地工程库' : tokensActive ? '个人棋子库' : '本地素材库'}</span>
           </button>
+          <button className="sw-icon-button sw-home-theme" type="button" aria-label="切换界面外观"
+            title={props.uiTheme === 'light' ? '切换到柔暗夜览' : '切换到浅色纸韵'}
+            onClick={() => props.onChangeUiTheme(props.uiTheme === 'light' ? 'dark' : 'light')}>
+            {props.uiTheme === 'light' ? <Moon size={16} aria-hidden="true" /> : <Sun size={16} aria-hidden="true" />}
+          </button>
         </div>
       </header>
       <div className="sw-home-content">
@@ -202,12 +212,19 @@ export function StudioHome(props: StudioHomeProps) {
             </header>
 
             <div className="sw-home-start">
-              {recentMap && <button type="button" className="sw-button sw-home-start-card sw-resume" disabled={isBusy}
-                onClick={() => props.directory.onOpenMap(recentMap.id)} {...mapIntent}>
-                <Map size={24} aria-hidden="true" />
-                <span><strong>继续上次</strong><small>{recentMap.name || '未命名工程'}</small></span>
-                <ArrowRight size={17} aria-hidden="true" />
-              </button>}
+              {recentMap && <div className="sw-resume-wrap">
+                <button type="button" className="sw-button sw-home-start-card sw-resume" disabled={isBusy}
+                  onClick={() => props.directory.onOpenMap(recentMap.id)} {...mapIntent}>
+                  <Map size={24} aria-hidden="true" />
+                  <span><strong>继续上次</strong><small>{recentMap.name || '未命名工程'}</small></span>
+                  <ArrowRight size={17} aria-hidden="true" />
+                </button>
+                {props.onChangeAutoResume && <label className="sw-auto-resume">
+                  <input type="checkbox" checked={Boolean(props.autoResume)}
+                    onChange={event => props.onChangeAutoResume?.(event.currentTarget.checked)} />
+                  <span>启动时自动恢复上次地图</span>
+                </label>}
+              </div>}
               <button type="button" className="sw-button sw-home-start-card" disabled={isBusy} aria-haspopup="dialog"
                 onClick={props.onOpenInnPractice} {...mapIntent}>
                 <img src={innPlan} width={72} height={48} alt="" />

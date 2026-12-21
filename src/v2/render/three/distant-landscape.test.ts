@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { expect, it } from 'vitest'
 import { createBlankWorld, createNaturalSurface, filterWorldForAudience, type PointMm, type TerrainAreaV2 } from '@sceneweave/core'
+import { createEmptyHeightfield, createNaturalField, encodeHeightfieldRle } from '@sceneweave/terrain'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
 import { ResourceTracker } from './resource-tracker.js'
 import { buildTerrain } from './terrain.js'
@@ -98,6 +99,24 @@ it('keeps the shoreline paint near the join and uses independent meadow colors a
       expect(sampleHeight(wet, x / 1000, z)).toBeCloseTo(sampleHeight(dry, x / 1000, z)!, 6)
     }
   } finally { tracker.disposeAll() }
+})
+
+it('continues raised meadow edges into the foothills without darkening the join', () => {
+  const tracker = new ResourceTracker()
+  const { doc } = meadow()
+  const floor = doc.floors[0]
+  const field = createEmptyHeightfield(floor.boundsMm!)
+  floor.heightfield = { ...field, rleMm: encodeHeightfieldRle(Array(field.cols * field.rows).fill(3000)) }
+  const pack = createFantasyMedievalPack()
+  try {
+    const view = filterWorldForAudience(doc, 'gm')
+    const { x, y } = place(0, 0)
+    const stage = buildTerrain(view, pack, tracker).group.getObjectByName('distant-landscape') as THREE.Mesh
+    const edgeColor = new THREE.Color(createNaturalField(view).sample(x, y).color)
+    expect(colorsAt(stage, x / 1000, y / 1000)).toEqual(edgeColor.toArray().map(Math.fround))
+    expect(sampleHeight(stage, x / 1000, y / 1000)).toBeCloseTo(3)
+    expect(sampleHeight(stage, x / 1000, y / 1000 - 2)).toBeCloseTo(3, 1)
+  } finally { tracker.disposeAll(); pack.disposeTextures() }
 })
 
 it('matches a fresh build after an interior edit, a shoreline edit, a new river mouth and an audience change', () => {

@@ -87,11 +87,11 @@ export function StudioStarterCards<Key extends string>({ cards, kind, disabled, 
       if (!onOpen3D) return primary
       return <div className="sw-showcase-item" role="group" aria-labelledby={titleId} key={card.key}>
         {primary}
-        {onDownload && <button type="button" className="sw-icon-button sw-showcase-download" disabled={disabled}
+        {onDownload && <button type="button" className="sw-icon-button sw-showcase-action sw-showcase-download" disabled={disabled}
           onClick={() => onDownload(card.key)} aria-label="下载工程" title="下载可编辑的工程包" aria-describedby={titleId}>
           <Download size={15} aria-hidden="true" />
         </button>}
-        <button type="button" className="sw-button sw-showcase-3d" data-open-3d={card.key}
+        <button type="button" className="sw-button sw-showcase-action sw-showcase-3d" data-open-3d={card.key}
           title="在 3D 沙盘预览，编辑后存为副本" aria-describedby={titleId} disabled={disabled} onClick={() => onOpen3D(card.key)} {...intent}>
           <Box size={15} aria-hidden="true" />3D 打开
         </button>

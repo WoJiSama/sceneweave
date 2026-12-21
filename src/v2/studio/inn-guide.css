@@ -4,7 +4,7 @@
   padding: 10px;
   margin: 6px 0;
   border: 1px solid var(--sw-line-strong);
-  background: rgb(65 52 35 / 50%);
+  background: var(--sw-gold-soft);
   border-radius: 9px;
 }
 .sw-inn-guide header { display: flex; align-items: center; gap: 8px; color: var(--sw-gold); }

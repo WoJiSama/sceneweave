@@ -7,7 +7,7 @@
 .sw-assembly-coordinates { grid-template-columns: repeat(auto-fit, minmax(min(105px, 100%), 1fr)); }
 .sw-assembly input[type="number"], .sw-assembly input[type="text"], .sw-assembly .sw-field select { min-width: 0; width: 100%; }
 .sw-assembly-list { display: grid; gap: 8px; list-style: none; padding: 0; margin: 0; }
-.sw-assembly-row { border: 1px solid var(--sw-line); border-radius: 8px; padding: 10px; }
+.sw-assembly-row { border: 1px solid var(--sw-line); border-radius: 8px; padding: 10px; background: var(--sw-surface-subtle, rgba(47, 100, 78, .06)); }
 .sw-assembly-title { display: flex; gap: 8px; align-items: flex-start; overflow-wrap: anywhere; }
 .sw-assembly-title svg { flex: 0 0 auto; color: var(--sw-gold); margin-top: 2px; }
 .sw-assembly-enter { display: flex; align-items: stretch; flex-wrap: wrap; gap: 4px; }

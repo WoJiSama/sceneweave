@@ -90,10 +90,10 @@ export const visualShader = /* glsl */`
       weight += 1.0;
     }
     float lightness = dot(base, vec3(0.2126, 0.7152, 0.0722));
-    float diffuse = 1.0 - smoothstep(0.15, 1.1, lightness);
-    float contact = min(0.68, 4.3 * shadow / max(weight, 1.0)) * occlusionWeight * diffuse;
-    vec3 shade = mix(vec3(0.48), coolAmbient, 0.46);
-    vec3 sunTone = mix(vec3(1.0), warmSun, (1.0-diffuse) * 0.055 * occlusionWeight);
+    float diffuse = 1.0 - smoothstep(0.10, 0.95, lightness);
+    float contact = min(0.62, 4.3 * shadow / max(weight, 1.0)) * occlusionWeight * diffuse;
+    vec3 shade = mix(vec3(0.56, 0.58, 0.64), coolAmbient, 0.58);
+    vec3 sunTone = mix(vec3(1.0), warmSun, (1.0 - diffuse) * 0.045 * occlusionWeight);
     return base * mix(sunTone, shade, contact);
   }
 
@@ -173,6 +173,7 @@ export const visualShader = /* glsl */`
     c *= vec3(1.0 + grade.x * 0.40, 1.0 + grade.x * 0.035, 1.0 - grade.x * 0.47);
     float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
     c = mix(vec3(y), c, grade.y);
-    return max(vec3(0.0), (c - 0.18) * grade.z + 0.18);
+    c = max(vec3(0.0), (c - 0.18) * grade.z + 0.18);
+    return c * (1.0 + 0.04 * (1.0 - smoothstep(0.0, 0.8, y)));
   }
 `

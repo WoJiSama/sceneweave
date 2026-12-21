@@ -108,4 +108,48 @@ describe('nearby tree canopy', () => {
       expect(dispose).toHaveBeenCalledOnce()
     } finally { canopy.dispose() }
   })
+
+  it('samples the crown palette, warms upward-facing leaves, and refreshes the budget when quality changes', () => {
+    const fixture = scene()
+    const { crown } = fixture
+    const pink = new THREE.Color('#e89290')
+    const positions = crown.geometry.getAttribute('position')
+    const colors = new Float32Array(positions.count * 3)
+    for (let i = 0; i < positions.count; i++) pink.toArray(colors, i * 3)
+    crown.geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+    crown.material.vertexColors = true
+    const canopy = new CanopyDetails()
+    try {
+      canopy.update({ ...frame, quality: 'balanced' }, fixture)
+      const balanced = canopy.group.children[0] as THREE.InstancedMesh
+      expect(balanced.count).toBe(Math.round(125 * .87))
+      const dispose = vi.spyOn(balanced, 'dispose')
+      canopy.update({ ...frame, elapsed: 1.06 }, fixture)
+      const high = canopy.group.children[0] as THREE.InstancedMesh
+      expect(high.count).toBe(Math.round(220 * .87))
+      expect(high.material).toMatchObject({ side: THREE.DoubleSide, roughness: .84 })
+      expect(dispose).toHaveBeenCalledOnce()
+
+      const color = new THREE.Color(), matrix = new THREE.Matrix4(), normal = new THREE.Vector3()
+      const upper: number[] = [], lower: number[] = []
+      for (let i = 0; i < high.count; i++) {
+        high.getColorAt(i, color)
+        high.getMatrixAt(i, matrix)
+        normal.set(0, 0, 1).transformDirection(matrix)
+        expect(color.r).toBeGreaterThan(color.g)
+        if (normal.y > .6) upper.push(color.r / color.b)
+        if (normal.y < -.6) lower.push(color.r / color.b)
+      }
+      expect(upper.length).toBeGreaterThan(0)
+      expect(lower.length).toBeGreaterThan(0)
+      expect(Math.min(...upper)).toBeGreaterThan(Math.max(...lower))
+      expect(high.instanceColor!.array.slice(0, balanced.count * 3)).toEqual(balanced.instanceColor!.array)
+    } finally {
+      canopy.dispose()
+      crown.geometry.dispose()
+      crown.material.dispose()
+      fixture.trunk.geometry.dispose()
+      fixture.trunk.material.dispose()
+    }
+  })
 })
