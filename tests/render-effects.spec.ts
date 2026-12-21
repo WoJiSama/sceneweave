@@ -72,6 +72,7 @@ function renderErrors(page: Page) {
 
 test('a lit waterfront reuses stationary geometry, restores quality after orbit and drops private effects', async ({ page }) => {
   allowLongThreeSequence(page, 6)
+  const renderTimeout = test.info().project.metadata.softwareWebGL ? 90_000 : 30_000
   const errors = renderErrors(page)
   await openWaterfront(page, true)
   await shot(page, 'opening')
@@ -111,17 +112,15 @@ test('a lit waterfront reuses stationary geometry, restores quality after orbit 
     await shot(page, 'orbit')
   } finally { await page.mouse.up({ button: 'right' }) }
   await expect.poll(async () => (await metrics(page))?.effects?.fast).toBe(false)
-  await expect.poll(async () => (await metrics(page))?.effects?.staticCaptureCount ?? 0, { timeout: 30_000 })
-    // A software-WebGL runner can keep the reflection pass in its live path
-    // after the orbit settles. The important invariant is that the cache does
-    // not lose an already captured frame.
-    .toBeGreaterThanOrEqual(steady.effects!.staticCaptureCount)
+  // Damping and the cache's stability check both advance on rendered frames.
+  await expect.poll(async () => (await metrics(page))?.effects?.staticCaptureCount ?? 0, { timeout: renderTimeout })
+    .toBeGreaterThan(steady.effects!.staticCaptureCount)
   await button(page, '流畅模式').click()
-  await expect.poll(async () => (await metrics(page))?.quality).toBe('balanced')
+  await expect.poll(async () => (await metrics(page))?.quality, { timeout: renderTimeout }).toBe('balanced')
   await expect.poll(async () => (await metrics(page))?.effects?.particles ?? 0).toBeGreaterThan(0)
   await shot(page, 'balanced')
   await button(page, '高画质').click()
-  await expect.poll(async () => (await metrics(page))?.quality).toBe('high')
+  await expect.poll(async () => (await metrics(page))?.quality, { timeout: renderTimeout }).toBe('high')
   await page.getByRole('combobox', { name: '取景', exact: true }).selectOption('overview')
   await expect.poll(async () => (await metrics(page))?.effects?.activeLocalLights ?? 0).toBeGreaterThan(16)
   const gm = (await metrics(page))!

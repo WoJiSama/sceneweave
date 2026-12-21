@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import { createBlankWorld, WorldStore, type WorldDocumentV2 } from '../src/v2/core/index.js'
-import { chooseMapTool, createBlankMap, expectThreeReady, openBlueprint } from './home-actions'
+import { allowLongThreeSequence, chooseMapTool, createBlankMap, expectThreeReady, openBlueprint } from './home-actions'
 
 async function blueprint(page: Page): Promise<WorldDocumentV2> {
   await openBlueprint(page)
@@ -58,15 +58,16 @@ test('keeps the plan editable while loading 3D and resumes the same canvas after
 })
 
 test('uses the editor camera for a terrain prop drag when water reflections are active', async ({ page }) => {
+  allowLongThreeSequence(page, 4)
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('./')
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   await page.locator('.sw-showcase-item').filter({ hasText: '溪岸巡林补给站' }).locator('button').first().click()
+  const before = await blueprint(page)
   await button('3D 沙盘').click()
   await expectThreeReady(page)
   await button('联动分屏').click()
   await chooseMapTool(page, '选择')
-  const before = await blueprint(page)
   const rock = before.props.find(prop => prop.category === 'boulder')!
   const bounds = before.floors[0].boundsMm
   await button('适应画布').click()
@@ -83,6 +84,7 @@ test('uses the editor camera for a terrain prop drag when water reflections are 
   await page.mouse.move(x + 16, y + 15, { steps: 8 })
   await page.mouse.up()
   await page.keyboard.up('Shift')
+  await button('2D 平面').click()
   const after = await blueprint(page)
   expect(after.props.find(prop => prop.id === rock.id)?.positionMm).not.toEqual(rock.positionMm)
   expect(after.props.filter(prop => prop.id !== rock.id)).toEqual(before.props.filter(prop => prop.id !== rock.id))
