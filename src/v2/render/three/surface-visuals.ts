@@ -83,6 +83,7 @@ export function mountSurfaceDetails(root: THREE.Object3D, view: WorldViewV2, tra
 export function surfaceVisuals(terrain: TerrainScene | undefined, architecture: THREE.Group | undefined, view: WorldViewV2, tracker: ResourceTracker,
   field?: ReturnType<typeof rainField>, options?: SurfaceVisualOptions) {
   if (options && terrain) mountSurfaceDetails(terrain.group, view, tracker, options, terrain)
+  terrain?.batchPaths?.()
   if (options && architecture) mountSurfaceDetails(architecture, view, tracker, options)
   const film = terrain && outdoorFilm(view, terrain.group, tracker, field)
   const sources = new Map<THREE.MeshStandardMaterial, Original>()

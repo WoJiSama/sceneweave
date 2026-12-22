@@ -13,6 +13,7 @@ async function search(page: Page, query: string) {
 
 test('locates and edits an address and sign as one command, reopens it and protects the player directory', async ({ page }) => {
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await button(page, '河畔街区').click()
   await search(page, '河湾街-13')
   await labels(page).getByRole('button', { name: /余烬酒馆.*河湾街-13/ }).click()
@@ -63,6 +64,7 @@ test('keeps the map index usable in a narrow viewport and follows a renamed road
 test('shows the projected public landmark on the 3D overview and removes the layer in wordless mode', async ({ page }) => {
   test.slow()
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('[data-open-3d="terraced"]').click()
   await expectThreeReady(page)
   const layer = page.locator('.sw-sand-table-labels')

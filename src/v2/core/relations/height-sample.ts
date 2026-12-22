@@ -17,6 +17,15 @@ function clamp(value: number, min: number, max: number): number {
  * vertex elevations (mm relative to the floor datum).
  */
 export function decodeHeightfieldSamplesMm(hf: TerrainHeightfieldV2): Int32Array {
+  return decodeGrid(hf, false)
+}
+
+// The store shares frozen runs between projections. Hold the decoded grid
+// only while a sampler needs it, never as part of the undo history. A caller
+// of the public decoder still gets its own mutable typed array.
+const samplerGrids = new WeakMap<number[], WeakRef<Int32Array>>()
+
+function decodeGrid(hf: TerrainHeightfieldV2, forSampler: boolean): Int32Array {
   const { cellSizeMm, cols, rows, rleMm } = hf
   if (!Number.isSafeInteger(cellSizeMm) || cellSizeMm < MIN_CELL_SIZE_MM || cellSizeMm > MAX_CELL_SIZE_MM) {
     throw new RangeError('Invalid heightfield cellSizeMm')
@@ -31,6 +40,9 @@ export function decodeHeightfieldSamplesMm(hf: TerrainHeightfieldV2): Int32Array
   if (!Array.isArray(rleMm) || rleMm.length < 2 || rleMm.length % 2 !== 0 || rleMm.length > 2 * size) {
     throw new RangeError('Invalid heightfield rleMm length')
   }
+  const reusable = forSampler && Object.isFrozen(rleMm)
+  const previous = reusable && samplerGrids.get(rleMm)?.deref()
+  if (previous && previous.length === size) return previous
   const samples = new Int32Array(size)
   let offset = 0
   for (let i = 0; i < rleMm.length; i += 2) {
@@ -48,6 +60,7 @@ export function decodeHeightfieldSamplesMm(hf: TerrainHeightfieldV2): Int32Array
     offset = end
   }
   if (offset !== size) throw new RangeError('Heightfield runs do not cover every grid vertex')
+  if (reusable) samplerGrids.set(rleMm, new WeakRef(samples))
   return samples
 }
 
@@ -84,7 +97,7 @@ export function createHeightSamplerMm(floor: Pick<FloorV2, 'elevationMm' | 'heig
     }
   }
 
-  const samples = decodeHeightfieldSamplesMm(hf)
+  const samples = decodeGrid(hf, true)
   const { cols, rows, cellSizeMm, originMm } = hf
   const originX = originMm.x
   const originY = originMm.y

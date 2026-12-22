@@ -1,11 +1,18 @@
 import type * as THREE from 'three'
-import type { ThemePack3D } from '@sceneweave/core'
+import type { AudienceSceneV2, CameraViewpointV2, FloorCompositionV2, ThemePack3D } from '@sceneweave/core'
 
 type ThemePack3DInstance = ThemePack3D<typeof THREE, THREE.Object3D, THREE.Texture>
 
 export interface ThemePackLoadOptions {
   packs?: ReadonlyMap<string, ThemePack3DInstance>
   visualRevision?: number
+  spatial?: {
+    scene: AudienceSceneV2
+    composition: FloorCompositionV2
+    openingPose?: CameraViewpointV2
+    /** Only an offscreen export may replace dynamic optics with physical geometry. */
+    staticExport?: boolean
+  }
 }
 
 export type PackResolver = (packId?: string) => ThemePack3DInstance

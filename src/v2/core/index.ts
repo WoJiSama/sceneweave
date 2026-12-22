@@ -1,4 +1,9 @@
 export * from './world.js'
+export * from './spatial/ownership.js'
+export type { SpaceMemberCollection, SpatialFloorOptions } from './spatial/edits.js'
+export { hasSpatialFeatures } from './spatial/validation.js'
+export { excavationSchema, enclosureSchema, viewpointSchema, groundSupportSchema } from './spatial/schema.js'
+export * from './spatial/enclosures.js'
 export * from './visuals.js'
 export {
   assertSafeJsonKeys, autoArchIntentSchema, autoBridgeIntentSchema, autoDoorIntentSchema, autoStairIntentSchema,

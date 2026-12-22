@@ -13,10 +13,13 @@
 | 单元测试 | `npm test` | Vitest 全仓单测。绘制回归覆盖自由绘制、拓扑改形、2D 手柄与撒点、触控和异形屋顶。 |
 | 本机 MCP 测试 | `npm run test:mcp` | Node test runner 验证 stdio JSON-RPC 2.0 协议、受众隐私过滤与工作区路径隔离 |
 | 类型与生产构建 | `npm run typecheck` / `npm run build` | TypeScript 全量检查与 Vite 生产分包构建（`base: /sceneweave/`） |
+| 首页精选工程 | `npm run showcases:build -- --check` | 只在内存重建四份 ZIP 并比对发布文件。核对素材、编辑撤销、两种受众的机位和抵达点、飞瀑、围护体通行、暗门遮罩和叠洞。生产 E2E 另验首页 4 个 JS/CSS 响应合计低于 115 KiB gzip、相对 110,867 字节基线增量低于 0.8 KiB，四张缩略图合计低于 180,000 字节。 |
 | 开发环境 E2E | `npm run test:e2e` | Playwright 在开发服并行检查地图和棋子工坊。支持 `SCENEWEAVE_E2E_WORKERS` 覆盖并发数，本机自动启用硬件 ANGLE（可用 `SCENEWEAVE_E2E_GPU=off` 回退软件渲染）。 [起稿和扩图](../tests/map-start.spec.ts) · [地图场景](../tests/studio-v1.spec.ts) · [棋子场景](../tests/miniature-workshop.spec.ts) |
 | 生产构建 E2E | `npm run test:e2e:production` | 使用 `dist/` 的 `/sceneweave/` 预览全并行回归。设置 `SCENEWEAVE_CROSS_BROWSER=1` 可启用 Firefox 与 WebKit。 |
 | 编辑响应与卡顿 | `npm run build` 后单独运行 `npm run bench:edit` | 在 1440 × 900、像素比 1 的生产页面执行三轮真实键鼠操作，结果写入 `work/edit-latency.json`。任何动作的最长停顿超过 100 毫秒即失败。复测前另存上轮结果。 [基准脚本](../tools/edit-latency.mjs) |
 | 大场景性能 | `npm run bench:perf` 或 `npm run bench:perf -- --sustained` | 先完成生产构建，再比较 500 与 2,000 件物件在各视图和画质下的帧率、绘制调用与内存。长测额外采集 2,000 件流畅模式下连续转动的 1,440 帧。 [基准脚本](../tools/perf-benchmark.mjs) |
+| 智能画质逐档对照 | 生产构建后单独运行 `npm run bench:spatial -- --throughput` | 关闭帧率限制，以固定外景对照原画质、降 2 档、降 4 档和恢复后各 300 帧。每段均先撤去额外压力并预热 28 帧。均值包含尾帧的 GPU 等待时间。帧间隔、绘制量和离屏缓冲占用写入 `work/spatial-bench/throughput-<后端>.json`。对照需要设备能维持原画质，低配设备的自动调节用下方 `--pressure` 测量。 |
+| 空间组合与智能画质 | `npm run build` 后单独运行 `npm run bench:spatial -- --pressure` | 导入 112 × 92 米双层工程，测 2D 打开和 3D 就绪时间、三个机位的帧时间分位数、绘制调用、缓冲占用、加压降档和卸压恢复。在 3D 改围护体和洞腔，或从 2D 改洞后切回原 3D 视图，最长帧间隔超过 100 毫秒即失败。完整更新耗时单独记录。报告、截图和可直接在工坊打开的 `spatial-benchmark.sceneweave2.zip` 写入 `work/spatial-bench/`，复测前另存。可设置 `SCENEWEAVE_E2E_GPU=d3d11` 或 `vulkan` 切换后端，`SCENEWEAVE_DPR=2` 测试高像素密度屏幕，`SCENEWEAVE_CPU_RATE=4` 模拟浏览器 CPU 限速。限速测试在编辑结束后另测解除 CPU 限制和额外负载后的恢复情况，仍需单独实测低功耗显卡。 [基准脚本](../tools/spatial-benchmark.mjs) |
 | 2D 局部编辑 | `node tools/viewport-benchmark.mjs` | 本机 Chromium 开发版分别在 2,000 与 50,000 件场景采样三轮。比较首次绘制、平移缩放的 CPU 提交耗时、点击命中与 10 × 8 米出图解码请求数。报告保存在 `work/viewport-benchmark-report.json`，显示帧率另用整图基准测量。 |
 
 CI 先用 `npm run assets:sync -- --ci` 校验并同步素材，再对生产构建自动发现的全部 Chromium 用例做 10 路分片回归。Firefox 和 WebKit 冒烟验证首页、示范工程、目录搜索、2D 绘房与存档。`main` 通过验证后将 `dist/` 发布到 GitHub Pages。 [CI 工作流](../.github/workflows/deploy.yml)

@@ -13,6 +13,7 @@ import { addBox, addMesh, embeddedAssetUrl, surfaceMaterial } from './architectu
 import type { ThreeThemePack } from './architecture.js'
 import { colorBuiltinMaterial } from './builtin-material-color.js'
 import { buildContactGrowth } from './contact-growth.js'
+import { immutablePackImages } from './pack-layers.js'
 import { makePackResolver } from './pack-context.js'
 import { buildPropRelationModel } from './prop-relation-model.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -126,6 +127,11 @@ const packManifestRequests = new Map<string, Promise<PackAssetManifest | null>>(
 const readyPackManifests = new Map<string, PackAssetManifest>()
 const readyModels = new Map<string, THREE.Group>()
 const builtinHeroScenes = new Map<string, Promise<THREE.Group | null>>()
+// GLTFLoader creates a fresh TextureSource per parser even when ImageBitmapLoader
+// served the exact same decoded pack image. Three keys its GPU allocations by
+// source *and* sampler/format/colour space. Share the source, never the view's
+// mutable texture or a private project's decoded assets.
+const packImageSources = new WeakMap<object, THREE.Texture['source']>()
 const builtinHeroResources = new WeakMap<ResourceTracker, {
   geometries: WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>
   materials: Map<string, WeakMap<THREE.Material, THREE.Material>>
@@ -300,6 +306,25 @@ async function getMeshoptDecoder(): Promise<unknown> {
   return meshoptDecoderPromise
 }
 
+// Normalize before both warm-up and Texture.clone(). Only decoded pack
+// images are immutable. Never join live canvases, data textures or targets.
+function sharePackImages(node: THREE.Object3D) {
+  if (!(node instanceof THREE.Mesh || node instanceof THREE.Line || node instanceof THREE.Points)) return
+  for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
+    for (const map of Object.values(material)) {
+      if (!(map instanceof THREE.Texture) || map.mipmaps.length || map.isRenderTargetTexture) continue
+      const image: unknown = map.image
+      if ((typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) ||
+        (typeof HTMLImageElement !== 'undefined' && image instanceof HTMLImageElement && image.complete)) {
+        const shared = packImageSources.get(image)
+        if (shared) map.source = shared
+        else packImageSources.set(image, map.source)
+        immutablePackImages.add(map.source)
+      }
+    }
+  }
+}
+
 function loadBuiltinHeroScene(url: string): Promise<THREE.Group | null> {
   let request = builtinHeroScenes.get(url)
   if (!request) {
@@ -315,6 +340,7 @@ function loadBuiltinHeroScene(url: string): Promise<THREE.Group | null> {
     }).then(({ scene, animations }) => {
       const bounds = new THREE.Box3().setFromObject(scene)
       if (bounds.isEmpty() || ![...bounds.min.toArray(), ...bounds.max.toArray()].every(Number.isFinite)) return null
+      scene.traverse(sharePackImages)
       if (animations?.length) rigidGlbScenes.set(scene, false)
       if (builtinHeroScenes.get(url) === request) readyModels.set(url, scene)
       return scene
@@ -930,12 +956,16 @@ function buildBuiltinHeroModel(
     return animated
   }
   const model = fitGlbTemplate(scene, tracker, prop.sizeMm, clone, cacheKey)
-  if (prop.modelSeed !== undefined && palette?.builtinMaterialMultiplier) model.traverse(node => {
-    if (!(node instanceof THREE.Mesh) || Array.isArray(node.material)) return
-    const factors = palette.builtinMaterialMultiplier?.(prop, node.material.name)
-    if (factors) node.material = colorBuiltinMaterial(node.material, factors, tracker)
+  const tint = prop.tint ? new THREE.Color(prop.tint) : undefined
+  if (tint || (prop.modelSeed !== undefined && palette?.builtinMaterialMultiplier)) model.traverse(node => {
+    if (!(node instanceof THREE.Mesh)) return
+    const color = (material: THREE.Material, seeded: boolean) => {
+      const factors = seeded && prop.modelSeed !== undefined && palette?.builtinMaterialMultiplier?.(prop, material.name)
+      const base = factors ? colorBuiltinMaterial(material, factors, tracker) : material
+      return tint ? colorBuiltinMaterial(base, [tint.r, tint.g, tint.b], tracker) : base
+    }
+    node.material = Array.isArray(node.material) ? node.material.map(m => color(m, false)) : color(node.material, true)
   })
-  if (prop.tint) applyTintToModel(model, prop.tint, tracker)
   if (prop.category === 'candle-cluster') attachCandleGlowCue(model, prop, tracker)
   return model
 }
@@ -1043,8 +1073,9 @@ function buildPackProp(
 }
 
 export function propGroundY(prop: ResolvedPropV2, floor: WorldViewV2['floor'], terrain?: TerrainProviderV2) {
-  if (!terrain || prop.roomId || prop.mount || prop.pinnedMount || prop.growth) return prop.elevationMm / 1000
-  return terrain.getGroundHeightAt(prop.positionMm.x / 1000, prop.positionMm.y / 1000) + (prop.elevationMm - floor.elevationMm) / 1000
+  if (!terrain || prop.roomId || prop.mount || prop.pinnedMount || prop.growth
+    || (prop.spaceId && terrain.isExcavation?.(prop.spaceId))) return prop.elevationMm / 1000
+  return terrain.getGroundHeightAt(prop.positionMm.x / 1000, prop.positionMm.y / 1000, prop.spaceId) + (prop.elevationMm - floor.elevationMm) / 1000
 }
 
 export function buildPropNode(

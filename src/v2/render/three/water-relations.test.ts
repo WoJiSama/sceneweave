@@ -99,6 +99,70 @@ describe('derived water consumers', () => {
     } finally { tracker.disposeAll(); pack.disposeTextures() }
   })
 
+  it('bakes soft edges and a splash into one tall water curtain without changing short spills or lava', () => {
+    const doc = createBlankWorld({ widthMm: 16000, heightMm: 16000 })
+    const pack = createFantasyMedievalPack(), tracker = new ResourceTracker()
+    try {
+      for (const [liquid, drop, foam, cascades] of [
+        ['water', 18000, .7, true], ['water', 4000, 0, true], ['water', 3999, .5, false], ['lava', 18000, .5, false],
+      ] as const) {
+        const source = pond('source', rect(2000, 2000, 6000, 6000), drop + 1000)
+        source.fluid = { ...source.fluid!, liquid, foam }
+        const view = filterWorldForAudience({ ...doc, terrainAreas: [source] }, 'player')
+        view.spills = [{ sourceFloorId: source.floorId, sourceAreaId: source.id, sourceElevationMm: drop + 1000,
+          edgeMm: source.polygonMm.slice(1, 3), landingKind: 'water', landingElevationMm: 1000 }]
+        const group = new THREE.Group()
+        for (const _ of mountWaterfalls(group, view, () => pack, tracker)) void _
+        const sheet = group.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+        expect(group.children).toHaveLength(foam ? 2 : 1)
+        expect(sheet.userData.pickTarget).toEqual({ kind: 'terrainArea', id: source.id })
+        expect(sheet.userData.exportExclude).toBeUndefined()
+        const color = sheet.geometry.getAttribute('color'), uv = sheet.geometry.getAttribute('uv')
+        expect(color.itemSize).toBe(cascades ? 4 : 3)
+        expect(sheet.material.depthWrite).toBe(!cascades)
+        expect(sheet.material.customProgramCacheKey()).toBe(cascades ? 'waterfall-cascade' : 'waterfall-sheet')
+        const vs = Array.from({ length: uv.count }, (_, i) => uv.getY(i))
+        expect(Math.min(...vs) < 0).toBe(cascades && !!foam)
+        if (cascades) {
+          expect(sheet.material.forceSinglePass).toBe(true)
+          expect(Math.max(...vs)).toBeCloseTo(Math.sqrt(2 * drop / 9810))
+          const alpha = vs.map((_, i) => color.getW(i))
+          expect(Math.min(...alpha)).toBe(0)
+          expect(Math.max(...alpha)).toBeGreaterThan(.8)
+        }
+      }
+    } finally { tracker.disposeAll(); pack.disposeTextures() }
+  })
+
+  it('aligns the curved falling core, surrounding spray and animated water rings with the downstream collision', () => {
+    const doc = createBlankWorld({ widthMm: 16000, heightMm: 16000 })
+    const source = pond('source', rect(2000, 2000, 6000, 6000), 22000)
+    const view = filterWorldForAudience({ ...doc, terrainAreas: [source] }, 'gm')
+    view.spills = [{ sourceFloorId: source.floorId, sourceAreaId: source.id, sourceElevationMm: 22000,
+      edgeMm: source.polygonMm.slice(1, 3), landingOffsetMm: { x: 3300, y: 1000 }, landingKind: 'water', landingElevationMm: 0 }]
+    const pack = createFantasyMedievalPack(), tracker = new ResourceTracker(), group = new THREE.Group()
+    try {
+      for (const _ of mountWaterfalls(group, view, () => pack, tracker)) void _
+      const [curtain, foam] = group.children as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>[]
+      const { position, uv } = curtain.geometry.attributes
+      const seconds = Math.sqrt(44 / 9.81)
+      const midFlight = Array.from({ length: uv.count }, (_, i) => i)
+        .filter(i => Math.abs(uv.getY(i) / seconds - .48) < .001)
+      expect(midFlight.length).toBeGreaterThan(0)
+      const first = midFlight.find(i => uv.getX(i) < 4)!
+      const veil = midFlight.find(i => uv.getX(i) > 4)!
+      expect(position.getY(first)).toBeCloseTo(22 * (1 - .48 ** 2), 2)
+      expect(Math.abs(position.getX(first) - (6 + 3.3 * .48))).toBeLessThan(.04)
+      expect(position.getX(veil)).toBeGreaterThan(position.getX(first) + .05)
+      const center = new THREE.Box3().setFromObject(foam).getCenter(new THREE.Vector3())
+      expect(center.toArray().map(x => Math.round(x * 1000))).toEqual([9300, 11, 5000])
+      const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.standard.vertexShader,
+        fragmentShader: THREE.ShaderLib.standard.fragmentShader } as Parameters<THREE.Material['onBeforeCompile']>[0]
+      foam.material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+      expect(shader.uniforms.swFallPool.value.toArray().slice(0, 2)).toEqual([9.3, 5])
+    } finally { tracker.disposeAll(); pack.disposeTextures() }
+  })
+
   it('preserves clipped holes in the foam mesh and fades towards their edges', () => {
     const doc = createBlankWorld({ widthMm: 16000, heightMm: 16000 })
     doc.relations = { enabled: true }

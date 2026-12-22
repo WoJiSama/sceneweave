@@ -15,6 +15,7 @@
 
 - 原创代码、内置程序化生成 `.glb` 主角模型与文档均采用根目录 [MIT License](../LICENSE)。
 - 首页样板包与封面图（`public/assets/home-scenes/`）随仓库提供用于演示与回归。「主题对照」的三张河湾街缩略图来自织境生成的中型精细街区，以种子 852、晴天正午和桥心镜位渲染。若后续引入第三方 `.glb`、图片或规则书内容，须分别核对各自许可证与署名要求，不将仓库 MIT 延伸到外部素材。
+  - 「精选」的四份工程由 [制图脚本](../tools/flagships/) 使用通用地图实体和工程导出器组装。自制 PNG 纹理与 GLB 摆件采用仓库 MIT 许可，直接嵌入 ZIP。运行 `npm run showcases:build` 可重建工程。安装 Playwright Chromium 后运行 `npm run showcases:capture`，从工坊实际打开的画布生成浮空城双封面和四张 WebP 缩略图。不同设备和动画时刻会影响截图。
   - [原始工程](../public/assets/home-scenes/projects/)保留 PNG 素材。酒馆、溪岸和旧墓库的首页预览及下载使用[轻量工程](../public/assets/home-scenes/web/projects/)，以原分辨率 WebP 压缩纹理，保留透明度和所有素材。更新原始工程后，用安装了 WebP 支持的 Pillow 运行 `python -B tools/build-showcase-web.py` 重新生成这三份工程。
 - 方块人的行旅者示例皮肤为 Sceneweave 原创像素图，包含经典臂与纤细臂两张 64×64 RGBA PNG，和程序化方块裂钳穴兽一起采用仓库 MIT 许可。玩家导入的皮肤依其来源许可使用。[经典臂皮肤](../public/assets/miniatures/wayfarer-skin-classic.png) · [纤细臂皮肤](../public/assets/miniatures/wayfarer-skin-slim.png)
 - 美术与视觉效果的最终签收由用户基于实际渲染截图完成，自动化测试通过不代替美术签收。

@@ -2,11 +2,13 @@ import * as THREE from 'three'
 import type { WorldViewV2 } from '@sceneweave/core'
 import { lightReach } from '@sceneweave/terrain'
 import { localLightSlots, type LocalLights } from './local-lights.js'
+import { applyPackLayers, packBinding } from './pack-layers.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
 const width = 256, rows = localLightSlots
 type ShaderHooks = readonly [THREE.Material['onBeforeCompile'], THREE.Material['customProgramCacheKey']]
 const ordinary = new WeakMap<THREE.Material, ShaderHooks>()
+const optical = new WeakMap<THREE.Material['onBeforeCompile'], { material: THREE.Material; key: ShaderHooks[1] }>()
 const lampHooks = new WeakMap<THREE.Material, { upstream: ShaderHooks; installed: ShaderHooks; atlasId: number }>()
 
 /** Equal GLSL is insufficient for merging meshes that read different light atlases. */
@@ -20,8 +22,16 @@ export function wrapsWithLampShader(material: THREE.Material, compare: ShaderHoo
     && hooks.upstream[0] === compare[0] && hooks.upstream[1] === compare[1]
 }
 export function plainLampShader(material: THREE.Material) {
+  const overlay = optical.get(material.onBeforeCompile)
+  if (overlay?.material === material && overlay.key === material.customProgramCacheKey) return true
   const hooks = ordinary.get(material) ?? [THREE.Material.prototype.onBeforeCompile, THREE.Material.prototype.customProgramCacheKey]
   return hooks[0] === material.onBeforeCompile && hooks[1] === material.customProgramCacheKey
+}
+
+/** The transparent pass may install its material hook before prop warmup.
+ * Recognise that exact wrapper only, never an arbitrary shader with the same key. */
+export function registerPlainOptics(material: THREE.Material) {
+  optical.set(material.onBeforeCompile, { material, key: material.customProgramCacheKey })
 }
 
 // Point lights in the viewport share a radial depth atlas. Distances are in
@@ -119,9 +129,11 @@ export class LampShadows {
     const plain = plainLampShader(m)
     const key = originalKey === THREE.Material.prototype.customProgramCacheKey ? originalKey.call(m) : undefined
     const branch = this.localLights ? '-local-lamps' : this.poolSize ? '-lamp-pool' : '-lamps'
-    m.customProgramCacheKey = () => (key ?? originalKey.call(m)) + branch
+    const layers = packBinding(m, this.atlas)
+    m.customProgramCacheKey = () => (key ?? originalKey.call(m)) + branch + (layers?.slots.length ? '/array/' + layers.slots.join('/') : '')
     m.onBeforeCompile = (program, renderer) => {
       original.call(m, program, renderer)
+      if (layers) applyPackLayers(layers, m, program)
       program.uniforms.lampDepth = { value: this.atlas }
       if (this.localLights) {
         Object.assign(program.uniforms, this.localLights.uniforms)

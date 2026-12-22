@@ -79,5 +79,10 @@ export const worldKitGameplayCore: CoreExtensionDescriptor<WorldKitGameplayState
   id: 'worldkit-gameplay',
   version: 1,
   parse: parseWorldKitGameplayState,
-  filterForAudience: (state, { audience }) => filterWorldKitGameplayForAudience(state, audience),
+  filterForAudience(state, { audience, isVisiblePosition }) {
+    const projection = filterWorldKitGameplayForAudience(state, audience)
+    if (audience !== 'player' || !isVisiblePosition) return projection
+    const allowed = ({ xMm, yMm }: { xMm: number; yMm: number }) => isVisiblePosition({ x: xMm, y: yMm })
+    return { ...projection, portals: projection.portals.filter(allowed), triggers: projection.triggers.filter(allowed) }
+  },
 }

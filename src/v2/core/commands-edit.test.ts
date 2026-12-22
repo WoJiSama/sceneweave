@@ -268,6 +268,23 @@ describe('atomic theme migration', () => {
     roundTrip(store, before)
   })
 
+  it('keeps imported appearance fields stable on a transform and still honours explicit clearing', () => {
+    const doc = createBlankWorld()
+    doc.props.push({ id: 'rock', name: '岩石', category: 'boulder', layer: 'object', visibility: 'public',
+      floorId: doc.floors[0].id, positionMm: { x: 2000, y: 2000 }, rotationDeg: 0, elevationMm: 0,
+      sizeMm: { width: 1000, depth: 1000, height: 700 }, tint: null, glow: null, modelVariant: null })
+    const store = new WorldStore(doc), before = store.getSnapshot()
+    const positionMm = { x: 2500, y: 2200 }
+    expect(store.updateProp('rock', { positionMm })).toBe(true)
+    const moved = store.getSnapshot().props.find(p => p.id === 'rock')!
+    expect(moved).toEqual({ ...before.props.find(p => p.id === 'rock'), positionMm })
+    expect(store.updateProp('rock', { tint: null, glow: null, modelVariant: null })).toBe(true)
+    const cleared = store.getSnapshot().props.find(p => p.id === 'rock')!
+    for (const key of ['tint', 'glow', 'modelVariant']) expect(Object.hasOwn(cleared, key)).toBe(false)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot().props).toContainEqual(moved)
+  })
+
   it('pins manual theme edits and removes nullable overrides from every editable entity kind', () => {
     const store = new WorldStore(mixedWorld())
     const doc = store.getSnapshot(), room = doc.rooms[0], item = doc.props[0], wall = doc.walls.find(item => item.roomIds.includes(room.id))!

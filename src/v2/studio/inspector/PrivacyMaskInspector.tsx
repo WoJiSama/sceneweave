@@ -1,14 +1,16 @@
 import { Trash2 } from 'lucide-react'
 import { polygonAreaMm2, type Id, type PrivacyMaskV2, type TacticalGridV2, type UserLayerV2 } from '@sceneweave/core'
+import { Check, Metres } from '../SpatialFields.js'
 import { UNIT_LABELS } from './LengthField.js'
 
 export interface PrivacyMaskInspectorProps {
   mask: PrivacyMaskV2
   layers: readonly UserLayerV2[]
   grid: TacticalGridV2
+  floorDatum?: number
   locked?: boolean
   lockedReason?: string
-  onUpdate: (patch: Partial<Pick<PrivacyMaskV2, 'preservePublicRooms' | 'layerId'>>) => void
+  onUpdate: (patch: Partial<Pick<PrivacyMaskV2, 'preservePublicRooms' | 'layerId' | 'bottomElevationMm' | 'topElevationMm'>>) => void
   onDelete: (cleanId: Id) => void
 }
 
@@ -20,6 +22,7 @@ export function PrivacyMaskInspector({
   mask,
   layers,
   grid,
+  floorDatum = 0,
   locked,
   lockedReason,
   onUpdate,
@@ -46,6 +49,12 @@ export function PrivacyMaskInspector({
           />
           <span>保留公开房间（自动抠出公开房间内部）</span>
         </label>
+        <Check label="自定三维遮罩高度" value={mask.bottomElevationMm !== undefined} onChange={enabled =>
+          onUpdate({ bottomElevationMm: enabled ? floorDatum : undefined, topElevationMm: enabled ? floorDatum + 2650 : undefined })} />
+        {mask.bottomElevationMm !== undefined && mask.topElevationMm !== undefined && <>
+          <Metres label="遮罩底标高" value={mask.bottomElevationMm} max={mask.topElevationMm - 1} onChange={bottomElevationMm => onUpdate({ bottomElevationMm })} />
+          <Metres label="遮罩顶标高" value={mask.topElevationMm} min={mask.bottomElevationMm + 1} onChange={topElevationMm => onUpdate({ topElevationMm })} />
+        </>}
         <label className="sw-field">
           <span>所属图层</span>
           <select

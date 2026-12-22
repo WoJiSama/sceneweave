@@ -103,6 +103,20 @@ describe('production import firewall', () => {
     ['studio/view.ts', "import type { T } from '@sceneweave/ext-future-addon'"],
     ['studio/view.ts', 'import(`@sceneweave/worldkit-bridge`); import("@sceneweave/pack-new-pack")'],
   ]
+  it('keeps showcase identity in the catalog and out of spatial features', () => {
+    expect(() => checkSource('studio/studio-showcases.ts', "export const example = { key: 'sky-island' }")).not.toThrow()
+    expect(() => checkSource('studio/studio-showcases.ts', "export const data = [{ key: 'atlantis' }] as const")).not.toThrow()
+    for (const [file, source] of [
+      ['core/world.ts', "type Form = 'vault' | 'atlantis'"],
+      ['terrain/ground.ts', 'const cliffFortress = true'],
+      ['studio/studio-showcases.ts', "if (key === 'sky-island') loadWithOverrides()"],
+      ['render/three/frame.ts', 'const isAtlantisFrame = true'],
+      ['core/world.ts', "type Settings = { 'useCanyonCityWalls': boolean }"],
+      ['render/three/sky.ts', "if (id === 'canyon-city') sky()"],
+      ['studio/Tools.tsx', 'const menu = <button>云境浮空城专用</button>'],
+    ]) expect(() => checkSource(file, source)).toThrow(/showcase-specific/)
+  })
+
   it.each(allowed)('allows %s → %s', (file, source) => expect(() => checkSource(file, source)).not.toThrow())
 
   const forbidden = [

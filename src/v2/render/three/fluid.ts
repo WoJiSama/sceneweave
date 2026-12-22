@@ -1,10 +1,12 @@
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { resolveFluidSettings, type PathV2, type TerrainAreaV2, type WorldViewV2 } from '@sceneweave/core'
-import { createFluidField, fluidHeightSampler, getFluidSurfaceElevationMm, type FluidField, type FluidHeightSampler } from '@sceneweave/terrain'
+import { createFluidField, fluidHeightSampler, geologyForView, getFluidSurfaceElevationMm, hasSpatialGround,
+  type FluidField, type FluidHeightSampler } from '@sceneweave/terrain'
 import { addMesh, footprintRing, meshGeometry, openRing } from './architecture.js'
 import type { PlanRing, ThreeThemePack } from './architecture.js'
 import { addFluidBed, addFluidCliffs, sampleFluidOpening, type FluidGroundGrid } from './fluid-bed.js'
+import { hullSection, makeHull } from './enclosure-geometry.js'
 import { FluidMeshCache } from './fluid-mesh-cache.js'
 import { addFluidDecorations } from './fluid-decorations.js'
 import { createFluidRenderState, fluidPalette, setUpFluidSurface, type FluidDebugView } from './fluid-material.js'
@@ -14,6 +16,28 @@ import type { PackResolver } from './pack-context.js'
 
 interface FluidRegion { area: TerrainAreaV2; ring: PlanRing }
 interface VisibleFluidRegion { area: TerrainAreaV2; polygons: PlanRing[][] }
+
+/** Static geometry has no optical shader. Keep submerged authored ponds
+ * inside the union of sealed hulls, even when their centre is outside.
+ * Only the duplicate surface is removed. Beds must remain underwater. */
+function shelteredWater(view: WorldViewV2) {
+  const hulls = view.enclosures?.filter(item => item.sealMedium).map(item => makeHull(item, true)) ?? []
+  const byLevel = new Map<number, PlanRing[][]>()
+  return (level: number, polygons: PlanRing[][]): PlanRing[][] => {
+    if (!hulls.length) return []
+    let union = byLevel.get(level)
+    if (!union) {
+      const sections: PlanRing[][] = []
+      for (const hull of hulls) {
+        const outline = hullSection(hull, level)
+        if (outline) sections.push([outline.map(([x, y]) => [x / 1000, y / 1000])])
+      }
+      union = sections.length ? clipping.union(sections[0], ...sections.slice(1)) : []
+      byLevel.set(level, union)
+    }
+    return union.length ? clipping.intersection(polygons, union).map(piece => piece.map(openRing)) : []
+  }
+}
 
 function fluidRegions(field: FluidField, regions: FluidRegion[]): VisibleFluidRegion[] {
   const rings = new Map(regions.map(region => [region.area, region.ring]))
@@ -45,6 +69,7 @@ function fluidRegions(field: FluidField, regions: FluidRegion[]): VisibleFluidRe
 export function createFluidRendering(
   view: WorldViewV2, regions: FluidRegion[], pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
   rawGroundHeight: (x: number, z: number, path: PathV2) => number | undefined, cache?: FluidMeshCache, resolvePack?: PackResolver,
+  staticExport = false,
 ) {
   const field = regions.length ? createFluidField(view, { bridgeGroundHeightMm: ({ x, y }, path) => {
     const ground = rawGroundHeight(x / 1000, y / 1000, path)
@@ -58,10 +83,19 @@ export function createFluidRendering(
     if (existing) existing.push(...polygons)
     else fragments.set(fragment.sourceId, polygons)
   }
-  const bodies = field ? effective === undefined ? fluidRegions(field, regions) : field.areas.flatMap(area => {
+  let bodies = field ? effective === undefined ? fluidRegions(field, regions) : field.areas.flatMap(area => {
     const polygons = fragments.get(area.id)
     return polygons ? [{ area, polygons }] : []
   }) : []
+  const geologicalBed = hasSpatialGround(view) && view.floor.terrainDomain !== 'none'
+  if (bodies.length && view.floor.terrainDomain === 'patches') {
+    const supports = geologyForView(view).patchOutlines(view.floor.id)
+      .map(rings => rings.map(ring => footprintRing(ring)))
+    bodies = supports.length ? bodies.flatMap(({ area, polygons }) => {
+      const visible = clipping.intersection(polygons, supports).map(piece => piece.map(openRing))
+      return visible.length ? [{ area, polygons: visible }] : []
+    }) : []
+  }
   const meshes = cache ?? new FluidMeshCache()
   cache?.begin(view, new Set(bodies.map(({ area }) => area.id)))
   const state = bodies.length ? createFluidRenderState() : undefined
@@ -72,6 +106,7 @@ export function createFluidRendering(
   const bedHeights = new Map<string, FluidHeightSampler>()
   const supportedSources = new Set(view.derivedRelations?.waterfronts?.flatMap(pier => pier.supports.map(part => part.waterSourceId)))
   let hasRefraction = false
+  let shelter: ReturnType<typeof shelteredWater> | undefined
 
   function* mount(parent: THREE.Group, groundHeight: (x: number, z: number) => number, grid?: FluidGroundGrid, shoreHeight = groundHeight) {
     if (!state || !field) return
@@ -82,19 +117,40 @@ export function createFluidRendering(
       const group = new THREE.Group()
       group.name = 'recessed-water'
       group.userData.terrainId = profile.area.id
-      const { geometry, samples, sampleDecoration, sampleShore, bed, flow: flowCache } = yield* meshes.mesh(profile, polygons, quality, budgetFactor)
+      const ocean = view.environment.globalWaterLevelMm
+      const submerged = profile.settings.liquid === 'water' && ocean !== undefined && profile.surfaceElevationMm <= ocean
+      let { geometry, samples, sampleDecoration, sampleShore, bed, flow: flowCache } = yield* meshes.mesh(profile, polygons, quality, budgetFactor)
       if (!geometry.indices.length) continue
       yield
       const height = fluidHeightSampler(profile, shoreHeight, sampleShore)
       if (supportedSources.has(area.id)) bedHeights.set(area.id, height)
       const sourcePack = resolvePack?.(area.packId) ?? pack
       const palette = fluidPalette(profile.settings.liquid, sourcePack)
-      const bedY = addFluidBed(group, profile, geometry, samples, height, sourcePack, tracker, bed)
+      // Carved and suspended land already contains a solid bed, including
+      // its cut openings. A second bed could protrude into a tunnel or sky.
+      const integral = geologicalBed && !view.excavations?.some(cut => cut.id === area.spaceId)
+      let bedY = integral ? geometry.points.map(([x, z]) => groundHeight(x, z))
+        : addFluidBed(group, profile, geometry, samples, height, sourcePack, tracker, bed)
       yield
-      addFluidCliffs(group, profile, geometry, height, groundHeight, sourcePack, tracker, grid, shoreHeight)
+      if (!integral) addFluidCliffs(group, profile, geometry, height, groundHeight, sourcePack, tracker, grid, shoreHeight)
       if (profile.boundaries.some(boundary => boundary.kind === 'open')) openings.push(sampleFluidOpening(profile, height))
       yield
-      const attachment = yield* addFluidDecorations(group, profile, height, groundHeight, sourcePack, quality, budgetFactor, sampleDecoration)
+      if (staticExport && submerged) {
+        const visible = (shelter ??= shelteredWater(view))(profile.surfaceElevationMm, polygons)
+        if (visible.length) {
+          const clipped = yield* meshes.mesh(profile, visible, quality, budgetFactor)
+          geometry = clipped.geometry
+          samples = clipped.samples
+          bedY = geometry.points.map(([x, z]) => integral ? groundHeight(x, z) : height.heightAt(x, z))
+        }
+        if (!visible.length || !geometry.indices.length) {
+          if (group.children.length) parent.add(group)
+          continue
+        }
+      }
+      const attachment = view.floor.terrainDomain === 'patches' || staticExport && submerged
+        ? { group: new THREE.Group(), flow: () => new Float32Array(3 * samples.length), setDetail: () => {} }
+        : yield* addFluidDecorations(group, profile, height, groundHeight, sourcePack, quality, budgetFactor, sampleDecoration)
       yield
       if (attachment.group.children.length) decorations.push(attachment.group)
       const positions: number[] = [], uvs: number[] = []
@@ -143,6 +199,10 @@ export function createFluidRendering(
       })
       const mesh = addMesh(group, 'water-surface', surface, material) as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
       mesh.userData.fluidAreaId = profile.area.id
+      // Reuse the resolved shoreline, including islands and higher-priority
+      // cuts. A winding river's bounding rectangle is mostly dry land.
+      if (!staticExport) mesh.userData.fluidOutline = polygons
+      if (liquid === 'water' && ocean !== undefined && !staticExport) material.userData.globalWaterClip = true
       mesh.castShadow = false
       mesh.renderOrder = 1
       yield

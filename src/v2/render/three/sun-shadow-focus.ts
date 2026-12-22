@@ -1,10 +1,145 @@
 import * as THREE from 'three'
+import { passBudget } from './adaptive-quality.js'
+import { movingMergeMembers, type MergeMember } from './merged-prop-mesh.js'
 
 const cubeEdges = [
   [0, 1], [2, 3], [4, 5], [6, 7],
   [0, 2], [1, 3], [4, 6], [5, 7],
   [0, 4], [1, 5], [2, 6], [3, 7],
 ] as const
+
+type ShadowFrame = {
+  scene: THREE.Scene
+  camera: THREE.Camera
+  revision: number | string
+  dynamic: boolean
+}
+
+interface Caster {
+  id: number
+  geometry: number
+  count: number
+  instances: number
+  positions: number
+  matrix: THREE.Matrix4
+}
+
+// Bound the movement of a point on the mesh since the most recent depth
+// pass. Sub-texel motion accumulates until a new shadow is actually drawn.
+function moved(mesh: THREE.Mesh, previous: THREE.Matrix4, tolerance: number, matrix = mesh.matrixWorld) {
+  if (matrix.equals(previous)) return false
+  const sphere = mesh.geometry.boundingSphere
+  if (!sphere || !tolerance) return true
+  const current = matrix.elements, before = previous.elements
+  const { radius, center } = sphere
+  for (let i = 0; i < 3; i++) {
+    const dx = current[i] - before[i], dy = current[4 + i] - before[4 + i], dz = current[8 + i] - before[8 + i]
+    const travel = Math.abs(current[12 + i] - before[12 + i] + dx * center.x + dy * center.y + dz * center.z)
+      + radius * Math.sqrt(dx * dx + dy * dy + dz * dz)
+    if (travel > tolerance) return true
+  }
+  return false
+}
+
+/** Inspect the active proxy set inside the batch and wind scopes. Only the
+ * directional depth can persist. Sky drift, rain, emission and waves remain
+ * live and do not invalidate stationary opaque casters. */
+export class SunShadowCadence {
+  private last = -Infinity
+  private revision = -1
+  private depth = -1
+  private detailRevision?: number | string
+  private readonly projection = new THREE.Matrix4()
+  private readonly position = new THREE.Vector3()
+  private readonly target = new THREE.Vector3()
+  private readonly casters: Caster[] = []
+  private readonly merged = new WeakMap<MergeMember, THREE.Matrix4>()
+  reuses = 0
+
+  private movedVertices(geometry: THREE.BufferGeometry, tolerance: number, store: boolean) {
+    const members = movingMergeMembers(geometry)
+    if (!members) return true
+    for (const member of members) {
+      const prior = this.merged.get(member)
+      if (store) {
+        if (!member.geometry.boundingSphere) member.geometry.computeBoundingSphere()
+        if (prior) prior.copy(member.matrix)
+        else this.merged.set(member, member.matrix.clone())
+      } else if (!prior || moved(member.source, prior, tolerance, member.matrix)) return true
+    }
+    return false
+  }
+
+  private changed(frame: ShadowFrame, shadow: THREE.DirectionalLightShadow, refreshMotion: boolean, store: boolean) {
+    const light = shadow.camera
+    const layers = (light.layers.mask & ~1) ? light.layers : frame.camera.layers
+    const tolerance = frame.dynamic
+      ? .5 * Math.min((light.right - light.left) / shadow.mapSize.x, (light.top - light.bottom) / shadow.mapSize.y)
+      : 0
+    let count = 0, dirty = false
+    frame.scene.traverseVisible(node => {
+      if (dirty || !node.castShadow || !layers.test(node.layers) || !(node instanceof THREE.Mesh)) return
+      const geometry = node.geometry
+      const position = geometry.attributes.position
+      const positions = position instanceof THREE.InterleavedBufferAttribute ? position.data.version : position?.version ?? 0
+      const instances = node instanceof THREE.InstancedMesh ? node.instanceMatrix.version : 0
+      const size = node instanceof THREE.InstancedMesh ? node.count : geometry.drawRange.count
+      const i = count++, old = this.casters[i]
+      if (store && positions) this.movedVertices(geometry, tolerance, true)
+      if (store && old) {
+        old.id = node.id
+        old.geometry = geometry.id
+        old.count = size
+        old.instances = instances
+        old.positions = positions
+        old.matrix.copy(node.matrixWorld)
+      } else if (store) {
+        this.casters[i] = { id: node.id, geometry: geometry.id, count: size, instances, positions, matrix: node.matrixWorld.clone() }
+      } else {
+        dirty = !old || old.id !== node.id || old.geometry !== geometry.id || old.count !== size
+          || refreshMotion && (old.positions !== positions && this.movedVertices(geometry, tolerance, false) || old.instances !== instances
+            || node instanceof THREE.SkinnedMesh || node instanceof THREE.BatchedMesh
+            || !!node.morphTargetInfluences?.some(Number) || moved(node, old.matrix, tolerance))
+      }
+    })
+    if (store) this.casters.length = count
+    return dirty || count !== this.casters.length
+  }
+
+  render(sun: THREE.DirectionalLight, elapsed: number, detail: number, revision: number, draw: () => void, frame?: ShadowFrame | false) {
+    const shadow = sun.shadow
+    const available = frame !== false && (!!frame || detail < 1) && sun.castShadow && shadow.autoUpdate
+    const age = elapsed - this.last
+    const refreshMotion = 1000 * age >= passBudget(detail).sunMs
+    if (available && shadow.map && !shadow.needsUpdate && revision === this.revision
+      && this.depth === shadow.map.texture.id && this.detailRevision === (frame ? frame.revision : undefined)
+      && this.projection.equals(shadow.camera.projectionMatrix)
+      && this.position.equals(sun.position) && this.target.equals(sun.target.position)
+      && age >= 0 && Number.isFinite(age) && (frame ? !this.changed(frame, shadow, refreshMotion || !frame.dynamic, false)
+        : age < .025 + .1 * (1 - detail))) {
+      shadow.autoUpdate = false
+      try {
+        draw()
+        this.reuses++
+      } finally {
+        shadow.autoUpdate = true
+      }
+      return
+    }
+    this.last = -Infinity
+    draw()
+    if (available && shadow.map && !shadow.needsUpdate) {
+      this.last = elapsed
+      this.revision = revision
+      this.depth = shadow.map.texture.id
+      this.detailRevision = frame ? frame.revision : undefined
+      if (frame) this.changed(frame, shadow, true, true)
+      this.projection.copy(shadow.camera.projectionMatrix)
+      this.position.copy(sun.position)
+      this.target.copy(sun.target.position)
+    }
+  }
+}
 
 function createCorners() {
   return Array.from({ length: 8 }, () => new THREE.Vector3())

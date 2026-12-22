@@ -4,6 +4,7 @@ import {
 } from '@sceneweave/core'
 import { normalFromSlopes } from './heightfield.js'
 import { roadEndFootprintsMm } from './road-ends.js'
+import { geologyForView, hasSpatialGround, type GeologyV2 } from './geology.js'
 
 export type TerrainSurfaceType = 'ground' | 'water' | 'road' | 'wood' | 'stone' | 'stairs' | 'bridge'
 
@@ -11,7 +12,8 @@ export interface TerrainBoundsM { minX: number; maxX: number; minZ: number; maxZ
 
 export interface TerrainProviderV2 {
   getHeightAt(xM: number, zM: number): number
-  getGroundHeightAt(xM: number, zM: number): number
+  getGroundHeightAt(xM: number, zM: number, spaceId?: string): number
+  isExcavation?(spaceId: string): boolean
   getNormalAt(xM: number, zM: number): { x: number; y: number; z: number }
   getSurfaceType(xM: number, zM: number): TerrainSurfaceType
   isInsidePlayable(xM: number, zM: number): boolean
@@ -162,15 +164,20 @@ function materialSurface(material?: MaterialCategory): 'wood' | 'stone' | 'groun
   }
 }
 
-export function createTerrainProvider(view: WorldViewV2, options: { centered?: boolean; foundationBlendM?: number } = {}): TerrainProviderV2 {
+export function createTerrainProvider(view: WorldViewV2,
+  options: { centered?: boolean; foundationBlendM?: number; geology?: GeologyV2 } = {}): TerrainProviderV2 {
   const origin = terrainOriginMm(view, options.centered)
   const { x, y, width, height } = view.boundsMm
   const bounds = { minX: (x - origin.x) / 1000, maxX: (x + width - origin.x) / 1000,
     minZ: (y - origin.y) / 1000, maxZ: (y + height - origin.y) / 1000 }
   const pointAt = (xM: number, zM: number): PointMm => ({ x: origin.x + xM * 1000, y: origin.y + zM * 1000 })
   const datum = view.floor.elevationMm
-  const groundMm = createGroundSamplerMm(view, (options.foundationBlendM ?? .5) * 1000)
-  const { areaAt, roomAt } = groundMm
+  const sample = createGroundSamplerMm(view, (options.foundationBlendM ?? .5) * 1000)
+  const { areaAt, roomAt } = sample
+  const geology = options.geology ?? (hasSpatialGround(view) ? geologyForView(view) : undefined)
+  const caves = new Set(view.excavations?.map(cut => cut.id))
+  const groundMm = geology ? (p: PointMm, spaceId?: string) =>
+    geology.groundAt(view.floor.id, p, spaceId) ?? datum : sample
   const platforms = spatialCandidates(view.derivedRelations?.waterfronts?.flatMap(pier => [
     ...pier.platforms.map(polygon => ({ polygon, elevationMm: pier.elevationMm })), ...pier.steps ?? [],
   ].map(({ polygon, elevationMm }) => ({ polygon, bounds: planBounds(polygon.outerMm), elevation: elevationMm }))) ?? [])
@@ -191,6 +198,10 @@ export function createTerrainProvider(view: WorldViewV2, options: { centered?: b
   function getHeightAt(xM: number, zM: number): number {
     const p = pointAt(xM, zM)
     let top = groundMm(p)
+    if (geology) {
+      const room = roomAt(p)
+      if (room && !(room.spaceId && caves.has(room.spaceId))) top = Math.max(top, room.elevationMm)
+    }
     const platform = platformAt(p)
     if (platform !== undefined) top = Math.max(top, platform)
     for (const path of paths(p)) {
@@ -203,7 +214,8 @@ export function createTerrainProvider(view: WorldViewV2, options: { centered?: b
 
   return {
     getHeightAt,
-    getGroundHeightAt: (xM, zM) => groundMm(pointAt(xM, zM)) / 1000,
+    getGroundHeightAt: (xM, zM, spaceId) => groundMm(pointAt(xM, zM), spaceId) / 1000,
+    isExcavation: spaceId => caves.has(spaceId),
     getNormalAt(xM, zM) {
       const step = 0.001
       const left = xM === bounds.minX ? xM : xM - step, right = xM === bounds.maxX ? xM : xM + step
@@ -227,6 +239,10 @@ export function createTerrainProvider(view: WorldViewV2, options: { centered?: b
     isInsidePlayable(xM, zM) {
       if (!Number.isFinite(xM) || !Number.isFinite(zM) || xM < bounds.minX || xM > bounds.maxX || zM < bounds.minZ || zM > bounds.maxZ) return false
       const p = pointAt(xM, zM), area = areaAt(p)
+      if (geology && (view.floor.terrainDomain === 'none' && !view.floor.surfaceHostFloorId ||
+          geology.groundAt(view.floor.id, p) === undefined) && !roomAt(p) && platformAt(p) === undefined) {
+        return paths(p).some(path => deckHeightMm(p, path.span) !== undefined)
+      }
       // Water beds up to 300 mm below the floor datum are wadeable.
       if (area?.kind !== 'water' || datum - area.elevationMm <= 300 || roomAt(p) || platformAt(p) !== undefined) return true
       const bed = groundMm(p)

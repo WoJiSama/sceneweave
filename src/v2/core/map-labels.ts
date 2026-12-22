@@ -4,6 +4,7 @@ import type { BoundsMm, Id, PathV2, PointMm, RoomV2, StreetAddressV2, TerrainAre
 
 export interface MapLabelEntry {
   id: Id
+  spaceId?: Id
   kind: 'room' | 'path' | 'terrain'
   name: string
   address: string
@@ -82,6 +83,7 @@ export function collectMapLabels(view: WorldViewV2, bounds: BoundsMm = view.boun
       spanMm = Math.hypot(a.x - b.x, a.y - b.y)
     }
     labels.push({ id: place.id, kind, positionMm, name, elevationMm: place.elevationMm, spanMm,
+      ...(place.spaceId && { spaceId: place.spaceId }),
       landmark: !!place.mapLabel?.landmark, streetId: street ? address?.streetId : undefined,
       address: street && address ? street + '-' + address.number : '', number: street && address ? address.number : '' })
   }

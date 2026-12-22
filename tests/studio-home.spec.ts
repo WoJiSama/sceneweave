@@ -49,15 +49,19 @@ test('keeps Maps home, Token home and blank maps within their on-demand loading 
     await expect(mapTab(page)).toHaveAttribute('aria-selected', 'true')
     await expect.poll(() => responsesMatching(mapThumbnails).length).toBe(4)
     await page.waitForLoadState('networkidle')
+    expect(responsesMatching(mapThumbnails)).toHaveLength(4)
     const entry = await page.locator('script[type="module"][src]').last()
       .evaluate((script: HTMLScriptElement) => new URL(script.src).pathname)
     const isProduction = entry.includes('/assets/')
     if (isProduction) {
       const bundles = responsesMatching(/\.(?:js|css)$/)
       expect(bundles.map(response => new URL(response.url()).pathname)).toContain(entry)
+      expect(bundles.length, 'Initial JS and CSS requests').toBeLessThanOrEqual(4)
       // Measure gzipped bodies consistently even when Vite Preview serves them uncompressed.
-      expect(await totalResponseBytes(bundles, 'gzip'), 'Initial JS and CSS gzip bytes').toBeLessThan(115 * 1024)
-      expect(await totalResponseBytes(responsesMatching(mapThumbnails)), 'Map showcase WebP bytes').toBeLessThan(180 * 1024)
+      const bytes = await totalResponseBytes(bundles, 'gzip')
+      expect(bytes, 'Initial JS and CSS gzip bytes').toBeLessThan(115 * 1024)
+      expect(bytes - 110_867, 'Gzip growth from the previous home page').toBeLessThan(819)
+      expect(await totalResponseBytes(responsesMatching(mapThumbnails)), 'Map showcase WebP bytes').toBeLessThan(180_000)
     }
     expect(requests.filter(path => tokenThumbnails.test(path) || homeDeferred.some(pattern => pattern.test(path))),
       'Deferred requests on Maps home').toEqual([])
@@ -188,7 +192,7 @@ test('synchronizes keyboard tabs, direct links, and browser history under the cu
 test('cancels quick hover and focus prefetch, then warms only editor modules on intent', async ({ page }) => {
   const requests = requestsFrom(page)
   await page.goto('./')
-  const mapStarter = page.locator('[data-showcase="ruins"]')
+  const mapStarter = page.locator('[data-showcase="sky-island"]')
   await mapStarter.evaluate(node => {
     node.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }))
     node.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'mouse' }))
@@ -241,6 +245,7 @@ test('reports actual showcase bytes on a scrolled home and in the template dialo
   const finish = () => page.evaluate(() => window.dispatchEvent(new Event('finish-showcase')))
   const progress = page.getByRole('progressbar')
   const group = page.getByRole('group', { name: '河畔街区', exact: true })
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await group.getByRole('button', { name: '下载工程' }).click()
   await expect(progress).toHaveAccessibleName('河畔街区下载进度')
   await expect(progress).toHaveAttribute('aria-valuenow', '50')
@@ -257,6 +262,7 @@ test('reports actual showcase bytes on a scrolled home and in the template dialo
   await page.getByRole('button', { name: '新建地图', exact: true }).click()
   const modal = page.getByRole('dialog', { name: '新建地图' })
   await modal.getByRole('button', { name: '使用模板' }).click()
+  await modal.getByRole('button', { name: '经典', exact: true }).click()
   await modal.getByRole('button', { name: '旧墓库', exact: true }).click()
   await expect(progress).toHaveAccessibleName('旧墓库下载进度')
   await expect(modal.locator('.sw-download')).toContainText(/已下载 \d+\.\d+ KB/)
@@ -303,6 +309,7 @@ test('recovers a workspace chunk with retry and returns to Token home after a wo
   await page.route(workspace, route => route.abort())
   await page.route(workshop, route => route.abort())
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('[data-showcase="terraced"]').click()
   await expect(page.getByRole('alert')).toContainText('加载所需的文件失败')
   await page.unroute(workspace)
@@ -321,6 +328,7 @@ test('retries a failed editor stylesheet and restores the styled workspace', asy
   const stylesheet = (url: URL) => editorStyles.test(url.pathname) && url.pathname.includes('studio-workspace-styles')
   await page.route(stylesheet, route => route.abort())
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('[data-showcase="terraced"]').click()
   await expect(page.getByRole('alert')).toContainText('加载所需的文件失败')
   await page.unroute(stylesheet)

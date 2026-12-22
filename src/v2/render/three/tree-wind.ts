@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import type { SpatialQueryV2, WorldPointMm } from '@sceneweave/core'
 import type { PropNode3D } from './prop-adapter.js'
 import type { StaticPropBatches } from './static-prop-batches.js'
 import { isWindCrown, sampleSceneGust } from './wind-field.js'
@@ -7,6 +8,9 @@ import { isWindCrown, sampleSceneGust } from './wind-field.js'
  * Picking, placement, persisted transforms and GLB export keep the authored pose. */
 export class TreeWind {
   gust?: number
+  spatial?: SpatialQueryV2
+  private lastQuery?: SpatialQueryV2
+  private exposure = new WeakMap<PropNode3D, WorldPointMm & { wind: number }>()
   local?: import('@sceneweave/terrain').LocalEnvironment
   private readonly trees: { node: PropNode3D; heightMm: number }[] = []
   private readonly poses = new Map<PropNode3D, THREE.Quaternion>()
@@ -21,10 +25,30 @@ export class TreeWind {
 
   add(node: PropNode3D, heightMm: number) { this.trees.push({ node, heightMm }) }
 
+  /** Proximity and cutting a canopy can take a tree out of an instance
+   * batch. Collect source variants before compact rendering hides them. */
+  collectSources(target: THREE.Mesh[]) {
+    const visit = (node: THREE.Object3D) => {
+      if (node instanceof THREE.Mesh && node.visible) target.push(node)
+    }
+    for (const { node } of this.trees) node.traverseVisible(visit)
+  }
+
   remove(node: PropNode3D) {
     this.poses.delete(node)
+    this.exposure.delete(node)
     const index = this.trees.findIndex(tree => tree.node === node)
     if (index >= 0) this.trees.splice(index, 1)
+  }
+
+  private windAt(node: PropNode3D, x: number, y: number, elevationMm: number) {
+    if (!this.spatial) return 1
+    const cached = this.exposure.get(node)
+    if (cached && cached.x === x && cached.y === y && cached.elevationMm === elevationMm) return cached.wind
+    const point = { x, y, elevationMm }
+    const { wind } = this.spatial.exposureAt(point)
+    this.exposure.set(node, { ...point, wind })
+    return wind
   }
 
   private readonly collect = (part: THREE.Object3D) => {
@@ -64,6 +88,10 @@ export class TreeWind {
   render(batches: StaticPropBatches, camera: THREE.Camera, wind: THREE.Vector2, amount: number, seconds: number, draw: () => void) {
     const speed = wind.length()
     if ((!amount || !speed || !this.trees.length) && !this.poses.size) return draw()
+    if (this.lastQuery !== this.spatial) {
+      this.lastQuery = this.spatial
+      this.exposure = new WeakMap()
+    }
     this.axis.set(wind.y, 0, -wind.x).normalize()
     try {
       for (const { node, heightMm } of this.trees) {
@@ -72,13 +100,15 @@ export class TreeWind {
           if (this.poses.delete(node)) batches.allowMerge(node)
           continue
         }
-        const exposure = 1 - (this.local?.shelter(node.position.x * 1000, node.position.z * 1000) ?? 0)
+        const height = heightMm * node.scale.y
+        const x = node.position.x * 1000, y = node.position.z * 1000
+        const outdoor = this.windAt(node, x, y, node.position.y * 1000 + height * .76)
+        const exposure = outdoor * (1 - (this.local?.shelter(x, y) ?? 0))
         if (exposure <= 0) {
           if (this.poses.delete(node)) batches.allowMerge(node)
           continue
         }
         const influence = exposure * (1 - THREE.MathUtils.smoothstep(d2, 14 * 14, 32 * 32))
-        const height = heightMm * node.scale.y
         const bend = sampleSceneGust(node.position.x, node.position.z, wind, seconds, height, this.gust)
         const pose = this.poses.get(node)
         if (pose) pose.copy(node.quaternion)

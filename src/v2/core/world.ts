@@ -17,6 +17,12 @@ import type {
   WorldRelationsConfigV2,
 } from './relations/types.js'
 import type { Visuals3D } from './visuals.js'
+import type {
+  CameraViewpointV2, DerivedSpillV2, EnclosureV2, GroundSupportV2, LandscapeV2, Opening3DV2, ResolvedMaskVolumeV2,
+  SkyV2, SpaceMembershipV2, TerrainDomainV2, TerrainExcavationV2, UnderwaterV2,
+} from './spatial/types.js'
+
+export * from './spatial/types.js'
 
 export {
   BUILDING_ATTACHMENT_KINDS,
@@ -210,6 +216,10 @@ export type AtmosphereMood = 'bright' | 'warm' | 'grim' | 'night'
 export const ATMOSPHERE_MOODS: readonly AtmosphereMood[] = ['bright', 'warm', 'grim', 'night']
 
 export interface EnvironmentV2 {
+  globalWaterLevelMm?: number
+  underwater?: UnderwaterV2
+  sky?: SkyV2
+  landscape?: LandscapeV2
   timeOfDay: TimeOfDay
   weather: WeatherKind
   mood?: AtmosphereMood
@@ -317,6 +327,9 @@ export interface EnvironmentStrokeV2 {
 
 export interface FloorV2 {
   id: Id
+  visibility?: Visibility
+  terrainDomain?: TerrainDomainV2
+  surfaceHostFloorId?: Id
   name: string
   index: number
   elevationMm: number
@@ -455,7 +468,7 @@ export interface StreetAddressV2 {
 
 export type MapLabelMode = 'auto' | 'full' | 'none'
 
-export interface RoomV2 {
+export interface RoomV2 extends SpaceMembershipV2 {
   id: Id
   floorId: Id
   mapLabel?: MapLabelV2
@@ -540,7 +553,7 @@ export function effectiveOpeningBlocksMovement(opening: OpeningV2): boolean {
   return opening.state !== 'open' || opening.locked
 }
 
-export interface WallV2 {
+export interface WallV2 extends SpaceMembershipV2 {
   id: Id
   floorId: Id
   /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
@@ -628,7 +641,8 @@ export interface FluidSettingsV2 {
   styleVersion?: 1
 }
 
-export interface TerrainAreaV2 {
+export interface TerrainAreaV2 extends SpaceMembershipV2 {
+  groundSupport?: GroundSupportV2
   id: Id
   floorId: Id
   mapLabel?: MapLabelV2
@@ -653,7 +667,7 @@ export interface TerrainAreaV2 {
   fluidContact?: FluidContactBankV2
 }
 
-export interface PathV2 {
+export interface PathV2 extends SpaceMembershipV2 {
   id: Id
   floorId: Id
   mapLabel?: MapLabelV2
@@ -788,7 +802,7 @@ export interface MapTokenV2 {
   appearance?: MapTokenAppearanceV2
 }
 
-export interface PropV2 {
+export interface PropV2 extends SpaceMembershipV2 {
   id: Id
   floorId: Id
   /** Optional explicit theme pack override. Omitted follows WorldDocumentV2.packId. */
@@ -848,7 +862,7 @@ export interface PropV2 {
   extras?: Record<string, unknown>
 }
 
-export interface LightV2 {
+export interface LightV2 extends SpaceMembershipV2 {
   id: Id
   floorId: Id
   layerId?: Id
@@ -862,7 +876,9 @@ export interface LightV2 {
   roomId?: Id
 }
 
-export interface PrivacyMaskV2 {
+export interface PrivacyMaskV2 extends SpaceMembershipV2 {
+  bottomElevationMm?: number
+  topElevationMm?: number
   id: Id
   floorId: Id
   layerId?: Id
@@ -871,7 +887,7 @@ export interface PrivacyMaskV2 {
   preservePublicRooms: boolean
 }
 
-export interface NoteV2 {
+export interface NoteV2 extends SpaceMembershipV2 {
   id: Id
   floorId: Id
   layerId?: Id
@@ -979,6 +995,10 @@ export interface WorldDocumentV2 {
   grid?: TacticalGridV2
   environment: EnvironmentV2
   floors: FloorV2[]
+  excavations?: TerrainExcavationV2[]
+  enclosures?: EnclosureV2[]
+  cameraViewpoints?: CameraViewpointV2[]
+  opening3D?: Opening3DV2
   layers?: UserLayerV2[]
   assemblies?: AssemblyV2[]
   regions?: MapRegionV2[]
@@ -1031,6 +1051,11 @@ export interface WorldViewV2 {
   lights: LightV2[]
   /** Resolved solid privacy masks (present only for `player` audience, or translucent overlay for `gm`). */
   privacyMasks: ResolvedMaskPolygonV2[]
+  privacyVolumes?: ResolvedMaskVolumeV2[]
+  excavations?: TerrainExcavationV2[]
+  enclosures?: EnclosureV2[]
+  spatialReferences?: { floorId: Id; polygonMm: PointMm[] }[]
+  spills?: readonly DerivedSpillV2[]
   notes: NoteV2[]
   assets: Record<Id, EmbeddedAssetV2>
   /** Player views contain only projections explicitly published by registered filters. */

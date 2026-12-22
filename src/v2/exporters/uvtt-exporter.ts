@@ -1,5 +1,5 @@
-import { effectiveOpeningBlocksSight, getTacticalGrid, pointInResolvedMask, propFixtureGlow, propGlowPoint, transformPropSightlinesToWorldMm } from '@sceneweave/core'
-import { mapClock } from '@sceneweave/terrain'
+import { createPublicSegmentClipper, effectiveOpeningBlocksSight, getTacticalGrid, pointInResolvedMask, propFixtureGlow, propGlowPoint, transformPropSightlinesToWorldMm } from '@sceneweave/core'
+import { excavationWallSegments, mapClock } from '@sceneweave/terrain'
 import type { BoundsMm, ExporterPlugin, PointMm, PropGlowV2, TimeOfDay, WorldViewV2 } from '@sceneweave/core'
 
 interface GridPoint {
@@ -70,6 +70,15 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
   const toGrid = (point: PointMm): GridPoint => ({ x: (point.x - origin.x) / gridSizeMm, y: (point.y - origin.y) / gridSizeMm })
   const lineOfSight: UvttDocumentV03['line_of_sight'] = []
   const portals: UvttPortal[] = []
+  // Legacy exports have established portal and room-boundary conventions. Spatial
+  // maps additionally close the mask perimeter and clip all geometry behind it.
+  const masks = view.audience === 'player' && (view.relations?.spatialVersion || view.excavations?.length
+    || view.privacyVolumes?.some(mask => mask.bottomElevationMm !== view.floor.elevationMm
+      || mask.topElevationMm !== view.floor.elevationMm + 2650)) ? view.privacyMasks : []
+  const clip = createPublicSegmentClipper(masks)
+  const addSegment = (target: [GridPoint, GridPoint][], a: PointMm, b: PointMm) => {
+    for (const [start, end] of clip(a, b)) target.push([toGrid(start), toGrid(end)])
+  }
   for (const wall of view.walls) {
     const { startMm, endMm } = wall
     const dx = endMm.x - startMm.x
@@ -82,11 +91,20 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
       const fraction = offset / length / gridSizeMm
       return { x: start.x + dx * fraction, y: start.y + dy * fraction }
     }
+    const worldAt = (offset: number) => ({ x: startMm.x + dx * offset / length, y: startMm.y + dy * offset / length })
+    const wallSegment = (from: number, to: number) => {
+      if (masks.length) addSegment(lineOfSight, worldAt(from), worldAt(to))
+      else lineOfSight.push([atOffset(from), atOffset(to)])
+    }
     const openings = wall.openings.map(opening => ({
       opening,
       from: Math.max(0, opening.centerOffsetMm - opening.widthMm / 2),
       to: Math.min(length, opening.centerOffsetMm + opening.widthMm / 2),
-    }))
+    })).filter(({ from, to }) => {
+      if (!masks.length) return true
+      const fragments = clip(worldAt(from), worldAt(to))
+      return fragments.reduce((sum, [a, b]) => sum + Math.hypot(a.x - b.x, a.y - b.y), 0) >= to - from - 1e-6
+    })
     for (const { opening, from, to } of openings) {
       portals.push({
         position: atOffset(opening.centerOffsetMm), bounds: [atOffset(from), atOffset(to)], rotation,
@@ -98,15 +116,21 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
     let nextStart = 0
     for (const { opening, from, to } of openings) {
       if (opening.secret && !opening.revealed) continue
-      if (nextStart < from) lineOfSight.push([atOffset(nextStart), atOffset(from)])
+      if (nextStart < from) wallSegment(nextStart, from)
       nextStart = Math.max(nextStart, to)
     }
-    if (nextStart < length) lineOfSight.push([atOffset(nextStart), atOffset(length)])
+    if (nextStart < length) wallSegment(nextStart, length)
+  }
+  for (const [a, b] of excavationWallSegments(view)) addSegment(lineOfSight, a, b)
+  for (const mask of masks) {
+    for (const ring of [mask.outerMm, ...mask.holesMm]) {
+      for (let i = 0; i < ring.length; i++) lineOfSight.push([toGrid(ring[i]), toGrid(ring[(i + 1) % ring.length])])
+    }
   }
 
   const objectSightlines: [GridPoint, GridPoint][] = []
   for (const prop of view.props) {
-    for (const [a, b] of transformPropSightlinesToWorldMm(prop)) objectSightlines.push([toGrid(a), toGrid(b)])
+    for (const [a, b] of transformPropSightlinesToWorldMm(prop)) addSegment(objectSightlines, a, b)
   }
 
   const { from, to, t, light } = mapClock(view.environment)
@@ -126,7 +150,8 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
     portals,
     environment: { baked_lighting: true, ambient_light: formatColor(ambient, colorFormat) },
     lights: [
-      ...view.lights.map(light => lightAt(light.positionMm, light)),
+      ...view.lights.filter(light => !masks.some(mask => pointInResolvedMask(mask, light.positionMm)))
+        .map(light => lightAt(light.positionMm, light)),
       ...view.props.flatMap(prop => {
         const glow = propFixtureGlow(prop)
         if (!glow) return []

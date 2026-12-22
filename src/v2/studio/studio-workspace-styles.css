@@ -189,6 +189,12 @@
   .sw-workspace[data-layout="canvas"]:has(.sw-canvas-quick) .sw-workspace-footer .sw-tool-hint { display: none; }
 }
 
+/* Leave room for the project title, save state and history on multi-storey maps. */
+@media (min-width: 961px) and (max-width: 1512px) {
+  .sw-toolbar-modes:has(.sw-roof-controls > button) .sw-full-label { display: none; }
+  .sw-toolbar-modes:has(.sw-roof-controls > button) .sw-compact-label { display: inline; }
+}
+
 @media (min-width: 961px) and (max-width: 1680px) {
   .sw-workspace[data-layout="canvas"] .sw-toolbar-end:has(.sw-roof-controls) {
     flex-direction: column;

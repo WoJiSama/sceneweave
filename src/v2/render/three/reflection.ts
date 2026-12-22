@@ -1,4 +1,6 @@
 import * as THREE from 'three'
+import { passBudget } from './adaptive-quality.js'
+import type { PlanRing } from './architecture.js'
 import { fluidMirror } from './fluid-material.js'
 import { captureScene } from './refraction.js'
 import type { TerrainScene } from './terrain.js'
@@ -12,11 +14,10 @@ const clipPlanes = [
   (p: THREE.Vector4) => p.w + p.z, (p: THREE.Vector4) => p.w - p.z,
 ]
 
-/** Measure the part of the world-space surface bounds that reaches the viewport. */
-function projectedArea(bounds: THREE.Box3, elevation: number, projection: THREE.Matrix4) {
-  const { min, max } = bounds
-  let polygon = [[min.x, min.z], [max.x, min.z], [max.x, max.z], [min.x, max.z]]
-    .map(([x, z]) => new THREE.Vector4(x, elevation, z, 1).applyMatrix4(projection))
+/** Clip before the perspective divide. The signed area also works for
+ * concave outlines whose visible spans separate at the edge of the view. */
+function projectedArea(ring: PlanRing, elevation: number, projection: THREE.Matrix4, bounds?: THREE.Box2) {
+  let polygon = ring.map(([x, z]) => new THREE.Vector4(x, elevation, z, 1).applyMatrix4(projection))
   for (const distance of clipPlanes) {
     if (!polygon.length) return 0
     const clipped: THREE.Vector4[] = []
@@ -34,8 +35,26 @@ function projectedArea(bounds: THREE.Box3, elevation: number, projection: THREE.
   for (let i = 0; i < polygon.length; i++) {
     const a = polygon[i], b = polygon[(i + 1) % polygon.length]
     twiceArea += (a.x * b.y - a.y * b.x) / Math.max(0.000001, a.w * b.w)
+    if (bounds && a.w > 0) {
+      const x = a.x / a.w, y = a.y / a.w
+      bounds.min.x = Math.min(bounds.min.x, x)
+      bounds.max.x = Math.max(bounds.max.x, x)
+      bounds.min.y = Math.min(bounds.min.y, y)
+      bounds.max.y = Math.max(bounds.max.y, y)
+    }
   }
   return Math.abs(twiceArea) / 8
+}
+
+/** On a level surface the reflected view reverses screen X only. Guard
+ * the shore against ripple displacement, then align to whole pixel blocks
+ * so the centre and sample density match the original half-size mirror. */
+function mirrorWindow(bounds: THREE.Box2, width: number, height: number) {
+  const lo = (x: number, size: number) => Math.max(0, Math.floor((.435 + .5 * x) * size / 32) * 32)
+  const hi = (x: number, size: number) => Math.min(size, Math.ceil((.565 + .5 * x) * size / 32) * 32)
+  const x = lo(-bounds.max.x, width), y = lo(bounds.min.y, height)
+  const w = hi(-bounds.min.x, width) - x, h = hi(bounds.max.y, height) - y
+  return new THREE.Vector4(x / width, y / height, w / width, h / height)
 }
 
 /** Reflect a perspective camera across the actual water plane. The modified
@@ -72,13 +91,26 @@ export function mirrorWaterCamera(source: THREE.PerspectiveCamera, mirror: THREE
 
 type MirrorMaterial = NonNullable<ReturnType<typeof fluidMirror>>
 type Body = { mirror: MirrorMaterial; weight: number }
-type Plane = { y: number; area: number; bodies: Body[] }
+type Plane = { y: number; area: number; bodies: Body[]; bounds: THREE.Box2; window: THREE.Vector4 }
+type MirrorFrame = {
+  stable: boolean
+  revision: number | string
+  elapsed: number
+  dynamic: boolean
+  detail: number
+  shadowDrawn?: boolean
+}
 type Reflection = {
   target: THREE.WebGLRenderTarget
   reflected: THREE.Matrix4
   view: THREE.Matrix4
   projection: THREE.Matrix4
   generation?: number
+  revision?: number | string
+  capturedAt?: number
+  layers?: number
+  window?: THREE.Vector4
+  deferred?: boolean
   y: number
   used: number
 }
@@ -95,6 +127,9 @@ export class ReflectionPass {
   private readonly reflections = new Map<number, Reflection>()
   private readonly mirror = new THREE.PerspectiveCamera()
   private readonly sourceProjection = new THREE.Matrix4()
+  private readonly localProjection = new THREE.Matrix4()
+  private readonly crop = new THREE.Matrix4()
+  private readonly extent = new THREE.Box2()
   private readonly viewport = new THREE.Vector4()
   private readonly eye = new THREE.Vector3()
   private readonly bounds = new THREE.Box3()
@@ -131,12 +166,30 @@ export class ReflectionPass {
     this.active.clear()
   }
 
-  private planes(terrain: TerrainScene, camera: THREE.PerspectiveCamera, pixels: number) {
+  private coverage(surface: THREE.Mesh, bounds: THREE.Box3, y: number) {
+    const outlines: PlanRing[][] | undefined = surface.userData.fluidOutline
+    this.extent.makeEmpty()
+    if (!outlines) {
+      const { min, max } = this.bounds
+      return projectedArea([[min.x, min.z], [max.x, min.z], [max.x, max.z], [min.x, max.z]], y, this.sourceProjection, this.extent)
+    }
+    this.localProjection.multiplyMatrices(this.sourceProjection, surface.matrixWorld)
+    const elevation = (bounds.min.y + bounds.max.y) * .5
+    let area = 0
+    for (const rings of outlines) {
+      for (let i = 0; i < rings.length; i++) {
+        area += (i ? -1 : 1) * projectedArea(rings[i], elevation, this.localProjection, i ? undefined : this.extent)
+      }
+    }
+    return Math.max(0, Math.min(1, area))
+  }
+
+  private planes(surfaces: readonly THREE.Mesh[], camera: THREE.PerspectiveCamera, pixels: number) {
     const levels = new Map<number, Plane>()
     const maxRange = Math.min(maxDistance, camera.far)
     this.eye.setFromMatrixPosition(camera.matrixWorld)
     this.sourceProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-    for (const surface of terrain.fluidSurfaces) {
+    for (const surface of surfaces) {
       const mirror = fluidMirror(surface.material)
       if (!mirror || mirror.style.x <= 0 || !visibleTo(surface, camera)) continue
       if (!surface.geometry.boundingBox) surface.geometry.computeBoundingBox()
@@ -156,11 +209,15 @@ export class ReflectionPass {
       }
       const distance = this.bounds.distanceToPoint(this.eye)
       if (distance >= maxRange) continue
-      const area = projectedArea(this.bounds, y, this.sourceProjection) * pixels
+      const area = this.coverage(surface, bounds, y) * pixels
       if (area < minPixels) continue
       const level = Math.round(y * 1000)
       let plane = levels.get(level)
-      if (!plane) { plane = { y, area: 0, bodies: [] }; levels.set(level, plane) }
+      if (!plane) {
+        plane = { y, area: 0, bodies: [], bounds: new THREE.Box2(), window: new THREE.Vector4(0, 0, 1, 1) }
+        levels.set(level, plane)
+      }
+      plane.bounds.union(this.extent)
       plane.area += area
       const weight = (1 - THREE.MathUtils.smoothstep(distance, maxRange * 0.66, maxRange))
         * THREE.MathUtils.smoothstep(area, minPixels, minPixels * 5)
@@ -189,11 +246,15 @@ export class ReflectionPass {
   }
 
   render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, terrain: TerrainScene,
-    enabled: boolean, helpers: readonly (THREE.Object3D | undefined)[], draw: () => void, reuse = false, generation = 0): void {
+    enabled: boolean, helpers: readonly (THREE.Object3D | undefined)[], draw: () => void, reuse = false, generation = 0,
+    siblings?: readonly TerrainScene[], policy?: MirrorFrame): void {
     if (this.rendering) return
     this.captures = this.calls = this.triangles = 0
-    const allowed = enabled && terrain.allowFluidReflection && !scene.overrideMaterial &&
-      terrain.fluidSurfaces.length > 0 && !camera.reversedDepth
+    // All opaque storeys compete for one capture, regardless of the active editing floor.
+    const budget = passBudget(policy?.detail)
+    const allowed = enabled && budget.mirrorArea < 1 && terrain.allowFluidReflection && !scene.overrideMaterial && !camera.reversedDepth
+      && !siblings?.some(t => !t.allowFluidReflection)
+      && (terrain.fluidSurfaces.length > 0 || siblings?.some(t => t.fluidSurfaces.length))
     if (this.terrain !== terrain || !allowed) this.release()
     if (!allowed) {
       draw()
@@ -203,31 +264,77 @@ export class ReflectionPass {
     const output = renderer.getRenderTarget() ?? renderer.domElement
     const viewport = renderer.getCurrentViewport?.(this.viewport)
     const pixelWidth = viewport?.z || output.width, pixelHeight = viewport?.w || output.height
-    const width = Math.max(1, Math.ceil(pixelWidth / 2)), height = Math.max(1, Math.ceil(pixelHeight / 2))
+    const ratio = budget.detail < .85 ? .375 : .5
+    const width = Math.max(1, Math.ceil(pixelWidth * ratio)), height = Math.max(1, Math.ceil(pixelHeight * ratio))
     camera.updateWorldMatrix(true, false)
-    if (scene.matrixWorldAutoUpdate) terrain.group.updateWorldMatrix(true, true)
-    const levels = this.planes(terrain, camera, pixelWidth * pixelHeight)
+    const surfaces = siblings?.length ? [...terrain.fluidSurfaces, ...siblings.flatMap(t => t.fluidSurfaces)] : terrain.fluidSurfaces
+    if (scene.matrixWorldAutoUpdate) for (const surface of surfaces) surface.updateWorldMatrix(true, false)
+    const pixels = pixelWidth * pixelHeight
+    const levels = this.planes(surfaces, camera, pixels)
+    const threshold = Math.max(minPixels, policy ? budget.mirrorArea * pixels : minPixels)
+    for (const [level, plane] of levels) {
+      if (plane.area < threshold) levels.delete(level)
+      else if (policy && !camera.projectionMatrix.elements[8] && !plane.bounds.isEmpty()) {
+        plane.window = mirrorWindow(plane.bounds, width, height)
+      }
+    }
     const next = [...levels].sort(([aKey, a], [bKey, b]) => b.area - a.area || aKey - bKey)[0]
     const valid = (frame: Reflection | undefined, plane: Plane): frame is Reflection =>
-      frame?.generation === generation && Math.abs(frame.y - plane.y) < 0.0005 &&
-      frame.target.width === width && frame.target.height === height &&
+      frame?.generation === generation && frame.layers === camera.layers.mask &&
+      frame.revision === policy?.revision && Math.abs(frame.y - plane.y) < 0.0005 &&
+      frame.window?.equals(plane.window) === true &&
+      frame.target.width === Math.round(width * plane.window.z) && frame.target.height === Math.round(height * plane.window.w) &&
       frame.view.equals(camera.matrixWorld) && frame.projection.equals(camera.projectionMatrix)
+    // Global waves and fog keep animating without invalidating reflected
+    // buildings. A narrow stream tolerates slower refresh of moving objects
+    // than a lake. Never use a stale projection when the camera moves.
+    const current = (frame: Reflection, plane: Plane, dominant = false) => {
+      if (reuse && (!policy || frame.capturedAt !== undefined)) return true
+      if (!policy?.stable || frame.capturedAt === undefined) return false
+      const age = (policy.elapsed - frame.capturedAt) * 1000
+      const interval = budget.mirrorMs * (plane.area < pixels * .04 ? 3 : 1)
+      if (age < 0) return false
+      if (!policy.dynamic || age < interval) return true
+      // Stagger animation refreshes by at most one frame. Invalid snapshots
+      // (including camera moves, edits and an audience switch) never wait.
+      if (!dominant || !policy.shadowDrawn || frame.deferred || age > interval + 40) return false
+      frame.deferred = true
+      return true
+    }
     this.rendering = true
     try {
       if (next) {
         const [level, plane] = next
-        if (!(reuse && valid(this.reflections.get(level), plane)) && mirrorWaterCamera(camera, this.mirror, plane.y)) {
-          const frame = this.target(level, width, height, renderer, plane.y)
+        const prior = this.reflections.get(level)
+        if (!(valid(prior, plane) && current(prior, plane, true)) && mirrorWaterCamera(camera, this.mirror, plane.y)) {
+          const depthReady = !renderer.shadowMap.autoUpdate && !renderer.shadowMap.needsUpdate
+          const sameSource = prior?.generation === generation && prior.revision === policy?.revision && policy?.stable
+          const { x, y, z: w, w: h } = plane.window
+          this.crop.makeScale(1 / w, 1 / h, 1).setPosition((1 - 2 * x - w) / w, (1 - 2 * y - h) / h, 0)
+          this.mirror.projectionMatrix.premultiply(this.crop)
+          this.mirror.projectionMatrixInverse.copy(this.mirror.projectionMatrix).invert()
+          const frame = this.target(level, Math.round(width * w), Math.round(height * h), renderer, plane.y)
           frame.generation = undefined
-          const excluded = new Set([...helpers, ...terrain.fluidSurfaces])
+          const excluded = new Set([...helpers, ...surfaces])
+          const pending: THREE.Light[] = []
+          for (const other of siblings ?? []) {
+            excluded.add(other.grass?.group)
+            for (const effect of other.fluidEffects) excluded.add(effect)
+          }
           scene.traverseVisible(node => {
             if (node instanceof THREE.Points || node instanceof THREE.Sprite || node.userData.reflectionExclude === true ||
                 (node instanceof THREE.Mesh && fluidMirror(node.material))) excluded.add(node)
+            // Legacy colour draws still need the mirror first. Never sample
+            // a depth map left by the previous floor, audience or projection.
+            if (!depthReady && node.castShadow && (node instanceof THREE.DirectionalLight ||
+                node instanceof THREE.PointLight || node instanceof THREE.SpotLight) &&
+                (!sameSource || !node.shadow.map || node.shadow.needsUpdate)) pending.push(node)
           })
           captureScene(renderer, frame.target, excluded, () => {
             const sky = scene.getObjectByName('sky-dome')
             const skyPosition = sky && visibleTo(sky, this.mirror) ? sky.position.clone() : undefined
             try {
+              for (const light of pending) light.castShadow = false
               if (sky && skyPosition) {
                 // The small dome must enclose the reflected eye so the horizon fills the target.
                 sky.position.copy(this.mirror.position)
@@ -236,6 +343,7 @@ export class ReflectionPass {
               }
               renderer.render(scene, this.mirror)
             } finally {
+              for (const light of pending) light.castShadow = true
               if (sky && skyPosition) {
                 sky.position.copy(skyPosition)
                 sky.updateWorldMatrix(false, false)
@@ -244,22 +352,28 @@ export class ReflectionPass {
             this.captures = 1
             this.calls = renderer.info.render.calls
             this.triangles = renderer.info.render.triangles
-          }, !!renderer.shadowMap.enabled && renderer.shadowMap.autoUpdate !== false)
+          }, false)
           frame.reflected.multiplyMatrices(this.mirror.projectionMatrix, this.mirror.matrixWorldInverse)
           frame.view.copy(camera.matrixWorld)
           frame.projection.copy(camera.projectionMatrix)
+          frame.layers = camera.layers.mask
+          frame.window = plane.window
+          frame.deferred = false
+          frame.revision = policy?.revision
+          frame.capturedAt = policy?.stable && !pending.length ? policy.elapsed : undefined
           frame.y = plane.y
           frame.generation = generation
         }
       }
       for (const [level, plane] of levels) {
         const frame = this.reflections.get(level)
-        if (!valid(frame, plane)) continue
+        if (!valid(frame, plane) || (level !== next?.[0] && !current(frame, plane))) continue
         frame.used = ++this.serial
         for (const { mirror, weight } of plane.bodies) {
           mirror.texture.value = frame.target.texture
           mirror.projection.value.copy(frame.reflected)
-          mirror.weight.value = mirror.style.x * weight
+          mirror.viewport.value.copy(plane.window)
+          mirror.weight.value = mirror.style.x * weight * THREE.MathUtils.smoothstep(plane.area, threshold, threshold * 2)
           this.active.add(mirror)
         }
       }

@@ -2,9 +2,10 @@ import * as THREE from 'three'
 import type { WorldViewV2 } from '@sceneweave/core'
 import { rainField } from '@sceneweave/terrain'
 import type { ResourceTracker } from './resource-tracker.js'
+import { enclosureShader, enclosureUniforms, setEnclosureUniforms } from './enclosure-uniforms.js'
 
 const fragment = /* glsl */ `
-  if (filmAmount > 0.0) {
+  if (filmAmount > 0.0 && swExteriorAir(filmPoint + vec3(0.0, 0.002, 0.0))) {
     vec2 film = texture2D(rainAtlas, filmUV).rg * filmAmount;
     diffuseColor.rgb *= 1.0 - film.r * vec3(0.68, 0.60, 0.51);
     roughnessFactor = mix(roughnessFactor, min(roughnessFactor, 0.13), min(1.0, film.g * 1.65));
@@ -17,6 +18,7 @@ export function outdoorFilm(view: WorldViewV2, terrain: THREE.Group, tracker: Re
   const b = view.boundsMm
   const region = new THREE.Vector4(b.x / 1000, b.y / 1000, 1000 / b.width, 1000 / b.height)
   const amount = { value: 0 }
+  const volumes = setEnclosureUniforms(enclosureUniforms(), view.enclosures, view.environment.globalWaterLevelMm)
   // Install the branch before the first compile. A dry surface does not need
   // the exposure field or a texture, and the first raindrop changes uniforms only.
   const rainAtlas = { value: null as THREE.DataTexture | null }
@@ -31,10 +33,12 @@ export function outdoorFilm(view: WorldViewV2, terrain: THREE.Group, tracker: Re
       m.customProgramCacheKey = () => variant + '-rain'
       m.onBeforeCompile = (shader, renderer) => {
         original.call(m, shader, renderer)
-        Object.assign(shader.uniforms, { rainAtlas, filmRegion: { value: region }, filmAmount: amount })
-        shader.vertexShader = 'varying vec2 filmUV; uniform vec4 filmRegion;\n' + shader.vertexShader.replace(
-          '#include <project_vertex>', '#include <project_vertex>\nfilmUV = ((modelMatrix * vec4(transformed,1.)).xz - filmRegion.xy) * filmRegion.zw;')
-        shader.fragmentShader = 'varying vec2 filmUV; uniform sampler2D rainAtlas; uniform float filmAmount;\n'
+        Object.assign(shader.uniforms, volumes, { rainAtlas, filmRegion: { value: region }, filmAmount: amount })
+        shader.vertexShader = 'varying vec3 filmPoint; varying vec2 filmUV; uniform vec4 filmRegion;\n' + shader.vertexShader.replace(
+          '#include <project_vertex>', `#include <project_vertex>
+          filmPoint = (modelMatrix * vec4(transformed,1.)).xyz;
+          filmUV = (filmPoint.xz - filmRegion.xy) * filmRegion.zw;`)
+        shader.fragmentShader = enclosureShader + 'varying vec3 filmPoint; varying vec2 filmUV; uniform sampler2D rainAtlas; uniform float filmAmount;\n'
           + shader.fragmentShader.replace('#include <normal_fragment_begin>', fragment + '\n#include <normal_fragment_begin>')
       }
       m.needsUpdate = true
@@ -42,6 +46,7 @@ export function outdoorFilm(view: WorldViewV2, terrain: THREE.Group, tracker: Re
   })
   let key = ''
   return (drying: number, sun: { x: number; y: number; z: number }, current = view) => {
+    setEnclosureUniforms(volumes, current.enclosures, current.environment.globalWaterLevelMm)
     // A dry in-place sculpt keeps these materials. Recompute exposure from
     // the latest slopes when rain or drying is next enabled.
     if (view.floor.heightfield !== current.floor.heightfield) {

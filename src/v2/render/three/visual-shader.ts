@@ -1,3 +1,13 @@
+export const gradeShader = /* glsl */`
+  vec3 gradeColor(vec3 c) {
+    c *= vec3(1.0 + grade.x * 0.40, 1.0 + grade.x * 0.035, 1.0 - grade.x * 0.47);
+    float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(vec3(y), c, grade.y);
+    c = max(vec3(0.0), (c - 0.18) * grade.z + 0.18);
+    return c * (1.0 + 0.04 * (1.0 - smoothstep(0.0, 0.8, y)));
+  }
+`
+
 // These functions share one linear scene capture. All distances are view metres,
 // except for shadow lookup, which uses the same world transform as ground shadows.
 export const visualShader = /* glsl */`
@@ -159,9 +169,15 @@ export const visualShader = /* glsl */`
       vec3 p = eye + fogRay * d;
       vec3 uvw = (worldToSun * vec4(p.x, p.y + datum, p.z, 1.0)).xyz;
       float border = min(min(uvw.x, 1.0 - uvw.x), min(uvw.y, 1.0 - uvw.y));
-      float visible = textureLod(sunDepth, uvw, 0.0) * smoothstep(0.0, 0.06, border);
+      // ANGLE's D3D11 backend emits an implicit SampleCmp for textureLod
+      // on a comparison sampler. Specify the level-zero derivatives directly.
+      float visible = textureGrad(sunDepth, uvw, vec2(0.0), vec2(0.0)) * smoothstep(0.0, 0.06, border);
       vec3 offset = (i % 2 == 0) ? across : along;
-      float edge = 1.0 - 0.5 * (textureLod(sunDepth, uvw - offset, 0.0) + textureLod(sunDepth, uvw + offset, 0.0));
+      float edge = 1.0 - 0.5 * (textureGrad(sunDepth, uvw - offset, vec2(0.0), vec2(0.0))
+        + textureGrad(sunDepth, uvw + offset, vec2(0.0), vec2(0.0)));
+      #ifdef SW_SPATIAL
+      if (!swExteriorAir(p + vec3(0.0, datum, 0.0))) visible = 0.0;
+      #endif
       float layer = smoothstep(-1.0, 0.35, p.y) * (1.0 - smoothstep(2.0, 8.5, p.y));
       if (cloudUV.w > 0.0) visible *= 1.0 - cloudShade(p);
       lit += visible * layer * smoothstep(2.0, 8.0, d) * (0.035 + edge * 1.7);
@@ -169,11 +185,5 @@ export const visualShader = /* glsl */`
     return sunScatter * (1.0 - exp(-0.135 * lit * stepSize));
   }
 
-  vec3 gradeColor(vec3 c) {
-    c *= vec3(1.0 + grade.x * 0.40, 1.0 + grade.x * 0.035, 1.0 - grade.x * 0.47);
-    float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    c = mix(vec3(y), c, grade.y);
-    c = max(vec3(0.0), (c - 0.18) * grade.z + 0.18);
-    return c * (1.0 + 0.04 * (1.0 - smoothstep(0.0, 0.8, y)));
-  }
+  ${gradeShader}
 `

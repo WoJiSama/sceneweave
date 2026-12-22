@@ -20,13 +20,20 @@ function elevationBand(min: number, max: number, heightMm: number) {
   return Math.round(4 * Math.max(0, Math.min(1, (heightMm - min) / (max - min))))
 }
 
+const immutableRanges = new WeakMap<number[], { min: number; max: number }>()
+
 export function terrainRange(hf?: TerrainHeightfieldV2) {
+  if (!hf) return { min: 0, max: 0 }
+  const { rleMm } = hf
+  const known = immutableRanges.get(rleMm)
+  if (known) return { ...known }
   let min = Infinity, max = -Infinity
-  if (hf) for (let i = 1; i < hf.rleMm.length; i += 2) {
-    min = Math.min(min, hf.rleMm[i])
-    max = Math.max(max, hf.rleMm[i])
+  for (let i = 1; i < rleMm.length; i += 2) {
+    min = Math.min(min, rleMm[i])
+    max = Math.max(max, rleMm[i])
   }
-  return hf ? { min, max } : { min: 0, max: 0 }
+  if (Object.isFrozen(rleMm)) immutableRanges.set(rleMm, { min, max })
+  return { min, max }
 }
 
 export function inspectTerrain(hf: TerrainHeightfieldV2 | undefined, p: PointMm, samples?: Int32Array) {

@@ -1,51 +1,30 @@
 import polygonClipping from 'polygon-clipping'
-import type { MultiPolygon, Polygon, Ring } from 'polygon-clipping'
 import { readBuildingRoomOverrides, type BuildingRoomOverridesV2 } from './building-attributes.js'
 import { layoutBuildingDetails } from './building-layout.js'
 import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js'
 import { publicTokenFootprint, usesAuthoredTokenTransform } from './map-token.js'
 import { mapLabelAnchor } from './map-labels.js'
 import { buildRecordsByEntityId, resolveWorldRelations } from './relations/index.js'
+import { cloneJsonDocument, freezeSnapshot } from './safe-json.js'
+import {
+  emptyPlayerView, onRingBoundary, pointInPolygonMm, pointInResolvedMask, polygon,
+  resolvePrivacyVolumes, spatialDocument, toRing, visibleViewpoints,
+} from './spatial/privacy.js'
+export { emptyPlayerView, pointInPolygonMm, pointInResolvedMask, visibleAudienceFloors } from './spatial/privacy.js'
 import { getTacticalGrid } from './tactical-grid.js'
 import type {
   Audience,
   BoundsMm,
   Id,
   PointMm,
-  PrivacyMaskV2,
+  AudienceSceneV2,
+  FloorV2,
+  ResolvedMaskVolumeV2,
   ResolvedMaskPolygonV2,
   RoofSpecV2,
   WorldDocumentV2,
   WorldViewV2,
 } from './world.js'
-
-/** The boundary is excluded. Shared walls and door thresholds belong to neither room interior. */
-export function pointInPolygonMm(pt: PointMm, poly: PointMm[]): boolean {
-  let inside = false
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const a = poly[j]
-    const b = poly[i]
-    const cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x)
-    if (cross === 0 && pt.x >= Math.min(a.x, b.x) && pt.x <= Math.max(a.x, b.x)
-      && pt.y >= Math.min(a.y, b.y) && pt.y <= Math.max(a.y, b.y)) return false
-    if ((a.y > pt.y) !== (b.y > pt.y) && (b.y > a.y ? cross > 0 : cross < 0)) inside = !inside
-  }
-  return inside
-}
-
-function onRingBoundary(point: PointMm, ring: PointMm[]) {
-  return ring.some((a, i) => {
-    const b = ring[(i + 1) % ring.length]
-    return (b.x - a.x) * (point.y - a.y) === (b.y - a.y) * (point.x - a.x)
-      && point.x >= Math.min(a.x, b.x) && point.x <= Math.max(a.x, b.x)
-      && point.y >= Math.min(a.y, b.y) && point.y <= Math.max(a.y, b.y)
-  })
-}
-
-export function pointInResolvedMask(mask: ResolvedMaskPolygonV2, point: PointMm): boolean {
-  return (pointInPolygonMm(point, mask.outerMm) || onRingBoundary(point, mask.outerMm))
-    && !mask.holesMm.some(hole => pointInPolygonMm(point, hole))
-}
 
 function pointStrictlyInResolvedMask(mask: ResolvedMaskPolygonV2, point: PointMm): boolean {
   return pointInPolygonMm(point, mask.outerMm)
@@ -57,7 +36,7 @@ function allPointsStrictlyMasked(points: readonly PointMm[], masks: readonly Res
 }
 
 /** Split at every edge, including concave notches and holes, then classify each open interval. */
-function maskedSpan(a: PointMm, b: PointMm, rings: PointMm[][], masked: (p: PointMm) => boolean, entire: boolean) {
+function spanCuts(a: PointMm, b: PointMm, rings: PointMm[][]) {
   const dx = b.x - a.x, dy = b.y - a.y
   const cuts = [0, 1]
   for (const ring of rings) for (let i = 0; i < ring.length; i++) {
@@ -70,13 +49,35 @@ function maskedSpan(a: PointMm, b: PointMm, rings: PointMm[][], masked: (p: Poin
     const u = (cx * dy - cy * dx) / determinant
     if (t > 0 && t < 1 && u >= 0 && u <= 1) cuts.push(t)
   }
-  cuts.sort((u, v) => u - v)
+  return cuts.sort((u, v) => u - v)
+}
+
+function maskedSpan(a: PointMm, b: PointMm, rings: PointMm[][], masked: (p: PointMm) => boolean, entire: boolean) {
+  const dx = b.x - a.x, dy = b.y - a.y
+  const cuts = spanCuts(a, b, rings)
   for (let i = 1; i < cuts.length; i++) {
     if (cuts[i] - cuts[i - 1] < 1e-10) continue
     const t = (cuts[i] + cuts[i - 1]) / 2
     if (masked({ x: a.x + dx * t, y: a.y + dy * t }) !== entire) return !entire
   }
   return entire
+}
+
+/** Public fragments of an LOS line, including inner holes of concave covers. */
+export function createPublicSegmentClipper(masks: readonly ResolvedMaskPolygonV2[]) {
+  const rings = masks.flatMap(mask => [mask.outerMm, ...mask.holesMm])
+  return (a: PointMm, b: PointMm): [PointMm, PointMm][] => {
+    if (!rings.length) return [[a, b]]
+    const cuts = spanCuts(a, b, rings)
+    const at = (t: number) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+    const fragments: [PointMm, PointMm][] = []
+    for (let i = 1; i < cuts.length; i++) {
+      if (cuts[i] - cuts[i - 1] < 1e-10) continue
+      const mid = at((cuts[i] + cuts[i - 1]) / 2)
+      if (!masks.some(mask => pointStrictlyInResolvedMask(mask, mid))) fragments.push([at(cuts[i - 1]), at(cuts[i])])
+    }
+    return fragments
+  }
 }
 
 export function prunePlayerMaskedRelations(view: WorldViewV2): WorldViewV2 {
@@ -170,41 +171,68 @@ export function prunePlayerMaskedRelations(view: WorldViewV2): WorldViewV2 {
   }
 }
 
-function toRing(points: PointMm[]): Ring {
-  return points.map(({ x, y }) => [x, y])
-}
-
-function polygon(points: PointMm[]): Polygon {
-  return [toRing(points)]
-}
-
 /** Prepare the resolved masks once when testing multiple footprints against the same view. */
 export function createUnmaskedAreaTest(masks: readonly ResolvedMaskPolygonV2[]): (points: PointMm[]) => boolean {
   const clips = masks.map(mask => [mask.outerMm, ...mask.holesMm].map(toRing))
   return points => points.length >= 3 && polygonClipping.difference(polygon(points), ...clips).length > 0
 }
 
-function ringPoints(ring: Ring): PointMm[] {
-  return ring.slice(0, -1).map(([x, y]) => ({ x, y }))
-}
-
-function resolvedMasks(shapes: MultiPolygon, floorId: Id, prefix: string): ResolvedMaskPolygonV2[] {
-  return shapes.map(([outer, ...holes], index) => ({
-    id: `${prefix}:${index}`,
-    floorId,
-    outerMm: ringPoints(outer),
-    holesMm: holes.map(ringPoints),
-  }))
-}
-
-function gmMasks(masks: PrivacyMaskV2[], publicRooms: Polygon[]): ResolvedMaskPolygonV2[] {
-  return masks.flatMap(mask => {
-    const subject = polygon(mask.polygonMm)
-    const shapes = mask.preservePublicRooms && publicRooms.length
-      ? polygonClipping.difference(subject, ...publicRooms)
-      : polygonClipping.union(subject)
-    return resolvedMasks(shapes, mask.floorId, mask.id)
-  })
+/** A height cover must hide the records of wholly concealed spaces, including
+ * their occupants and media. Partially exposed geometry is clipped at export.
+ * Legacy 2D covers keep their original room and shared-wall semantics. */
+function concealedEntities(doc: WorldDocumentV2, { elevated, supports }: ReturnType<typeof resolvePrivacyVolumes>) {
+  const concealed = new Set<Id>()
+  const covers = [...elevated]
+  const hosts = new Set(doc.floors.filter(floor => floor.surfaceHostFloorId).map(floor => floor.id))
+  const cuts = new Set(doc.excavations?.map(cut => cut.id))
+  type Supported = { floorId: Id; spaceId?: Id }
+  function between(low: number, high: number, item?: Supported) {
+    const lift = item && hosts.has(item.floorId) && !(item.spaceId && cuts.has(item.spaceId)) ? supports.get(item.floorId) : undefined
+    return covers.filter(mask => mask.topElevationMm - mask.bottomElevationMm >= high - low
+      && mask.bottomElevationMm <= low + (lift?.[1] ?? 0) && mask.topElevationMm >= high + (lift?.[0] ?? 0))
+  }
+  function area(points: PointMm[], low: number, high: number, item?: Supported) {
+    const masks = between(low, high, item)
+    return masks.length && points.every(p => masks.some(mask => pointInResolvedMask(mask, p)))
+      && !createUnmaskedAreaTest(masks)(points)
+  }
+  function line(points: PointMm[], low: number, high: number, item: Supported) {
+    const masks = between(low, high, item)
+    if (!masks.length) return false
+    const rings = masks.flatMap(mask => [mask.outerMm, ...mask.holesMm])
+    const covered = (point: PointMm) => masks.some(mask => pointInResolvedMask(mask, point))
+    return points.every((p, i) => covered(p) && (!i || maskedSpan(points[i - 1], p, rings, covered, true)))
+  }
+  for (const room of doc.rooms) {
+    if (room.visibility === 'public' && area(room.polygonMm, room.elevationMm, room.elevationMm + 1, room)) concealed.add(room.id)
+  }
+  for (const ground of doc.terrainAreas) {
+    if (area(ground.polygonMm, ground.elevationMm, ground.elevationMm + 1, ground)) concealed.add(ground.id)
+  }
+  for (const wall of doc.walls) {
+    if (line([wall.startMm, wall.endMm], wall.elevationMm, wall.elevationMm + wall.heightMm, wall)) concealed.add(wall.id)
+  }
+  for (const path of doc.paths) {
+    const a = path.fromElevationMm ?? path.elevationMm
+    const b = path.toElevationMm ?? (path.kind === 'stairs' || path.kind === 'ramp' ? path.elevationMm + 1200 : a)
+    if (line(path.centerlineMm, Math.min(a, b), Math.max(a, b) + 1, path)) concealed.add(path.id)
+  }
+  for (const cut of doc.excavations ?? []) {
+    const rise = cut.ceiling?.kind === 'arch' ? cut.ceiling.riseMm : 0
+    if (area(cut.polygonMm, cut.bottomElevationMm, cut.bottomElevationMm + cut.clearHeightMm + rise)) concealed.add(cut.id)
+  }
+  for (const item of doc.enclosures ?? []) {
+    const { shape, centerMm } = item
+    const theta = shape.kind === 'dome' ? 0 : item.rotationDeg * Math.PI / 180
+    const c = Math.cos(theta), s = Math.sin(theta)
+    const w = shape.kind === 'dome' ? shape.radiusMm : shape.widthMm / 2
+    const d = shape.kind === 'dome' ? w : (shape.kind === 'vault' ? shape.lengthMm : shape.depthMm) / 2
+    const corners = [[w, d], [-w, d], [-w, -d], [w, -d]].map(([u, v]) => ({
+      x: centerMm.x + c * u - s * v, y: centerMm.y + s * u + c * v,
+    }))
+    if (area(corners, item.baseElevationMm, item.baseElevationMm + shape.heightMm)) concealed.add(item.id)
+  }
+  return concealed
 }
 
 function enclosingBounds(points: Iterable<PointMm>, origin: PointMm): BoundsMm {
@@ -224,19 +252,101 @@ function enclosingBounds(points: Iterable<PointMm>, origin: PointMm): BoundsMm {
   return { x, y, width: Math.max(1, Math.ceil(maxX) - x), height: Math.max(1, Math.ceil(maxY) - y) }
 }
 
+function createAudienceProjection(source: WorldDocumentV2, audience: Audience, options?: ExtensionOptions) {
+  const registry = resolveExtensionRegistry(options)
+  const accessible = spatialDocument(source, audience)
+  const coverage = resolvePrivacyVolumes(accessible, audience)
+  const { volumes, elevated } = coverage
+  const concealed = elevated.size ? concealedEntities(accessible, coverage) : undefined
+  const doc = concealed?.size ? spatialDocument(accessible, audience, concealed) : accessible
+  const cameraViewpoints = visibleViewpoints(doc, audience, volumes)
+  const opening = doc.opening3D
+  const opening3D = opening?.kind === 'viewpoint' && !cameraViewpoints.some(v => v.id === opening.viewpointId)
+    ? undefined : opening
+  const views = new Map<Id, WorldViewV2>()
+  function floorView(floor: FloorV2) {
+    let view = views.get(floor.id)
+    if (!view) {
+      view = projectFloor(doc, audience, floor, coverage)
+      views.set(floor.id, view)
+    }
+    return view
+  }
+  let published: WorldDocumentV2 | undefined
+  function playerContext(floorId: Id) {
+    // Build only when a registered, present namespace actually publishes a projection.
+    // This permits cross-storey references without passing the source document to filters.
+    if (!published) {
+      const floors = doc.floors.map(floorView)
+      published = freezeSnapshot(cloneJsonDocument({
+        format: doc.format, schemaVersion: doc.schemaVersion, id: doc.id, name: doc.name, packId: doc.packId,
+        grid: doc.grid, environment: doc.environment, floors: floors.map(view => view.floor),
+        cameraViewpoints, opening3D,
+        excavations: floors.flatMap(view => view.excavations?.filter(cut => cut.floorId === view.floor.id) ?? []),
+        enclosures: floors.flatMap(view => view.enclosures ?? []),
+        buildings: floors.flatMap(view => view.buildings), rooms: floors.flatMap(view => view.rooms),
+        walls: floors.flatMap(view => view.walls), terrainAreas: floors.flatMap(view => view.terrainAreas),
+        paths: floors.flatMap(view => view.paths), props: floors.flatMap(view => view.props),
+        lights: floors.flatMap(view => view.lights), notes: floors.flatMap(view => view.notes),
+        privacyMasks: [], assets: Object.fromEntries(floors.flatMap(view => Object.entries(view.assets))),
+      } satisfies WorldDocumentV2))
+    }
+    const hasRestrictedSpaces = source.floors.length !== doc.floors.length
+      || source.excavations?.length !== doc.excavations?.length || source.enclosures?.length !== doc.enclosures?.length
+      || (source.cameraViewpoints?.length ?? 0) !== cameraViewpoints.length
+      || source.privacyMasks.some(mask => mask.bottomElevationMm !== undefined)
+      || source.terrainAreas.some(area => area.kind === 'ground' && area.visibility !== 'public'
+        && (area.groundSupport || source.floors.some(floor => floor.id === area.floorId && floor.terrainDomain === 'patches')))
+    const masks = views.get(floorId)?.privacyMasks
+    const isVisiblePosition = hasRestrictedSpaces && masks?.length
+      ? (point: PointMm) => !masks.some(mask => pointInResolvedMask(mask, point)) : undefined
+    return { doc: published, hasRestrictedSpaces, isVisiblePosition }
+  }
+  function withExtensions(floor: FloorV2): WorldViewV2 {
+    const view = floorView(floor)
+    const extensions = registry.filterDocumentExtensions(source, audience, floor.id, playerContext)
+    return extensions === undefined ? view : { ...view, extensions }
+  }
+  return { doc, volumes, cameraViewpoints, opening3D, withExtensions }
+}
+
 export function filterWorldForAudience(
   doc: WorldDocumentV2, audience: Audience, floorOrOptions?: Id | ExtensionOptions, options?: ExtensionOptions,
 ): WorldViewV2 {
   const floorId = typeof floorOrOptions === 'string' ? floorOrOptions : undefined
-  const registry = resolveExtensionRegistry(typeof floorOrOptions === 'object' ? floorOrOptions : options)
-  const floor = floorId === undefined ? doc.floors[0] : doc.floors.find(candidate => candidate.id === floorId)
-  if (!floor) throw new Error(`World floor not found${floorId === undefined ? '' : `: ${floorId}`}`)
+  const projection = createAudienceProjection(doc, audience, typeof floorOrOptions === 'object' ? floorOrOptions : options)
+  const floor = floorId === undefined ? projection.doc.floors[0] : projection.doc.floors.find(f => f.id === floorId)
+  if (floor) return projection.withExtensions(floor)
+  if (audience === 'player' && (floorId === undefined || doc.floors.some(f => f.id === floorId))) return emptyPlayerView(doc)
+  throw new Error(`World floor not found${floorId === undefined ? '' : `: ${floorId}`}`)
+}
 
+/** Select the audience once, before geometry, overlays, extension hooks and scene exports. */
+export function filterSceneForAudience(
+  source: WorldDocumentV2, audience: Audience, options?: ExtensionOptions,
+): AudienceSceneV2 {
+  const { doc, volumes, cameraViewpoints, opening3D, withExtensions } = createAudienceProjection(source, audience, options)
+  const floors = doc.floors.map(withExtensions)
+  const empty = !floors.length && audience === 'player' ? emptyPlayerView(source) : undefined
+  return {
+    sourceId: empty?.sourceId ?? doc.id, audience, environment: empty?.environment ?? { ...doc.environment },
+    floors, privacyVolumes: volumes, cameraViewpoints, ...(opening3D && { opening3D }),
+    excavations: floors.flatMap(view => view.excavations?.filter(item => item.floorId === view.floor.id) ?? []),
+    enclosures: floors.flatMap(view => view.enclosures ?? []),
+  }
+}
+
+function projectFloor(
+  doc: WorldDocumentV2, audience: Audience, floor: FloorV2, coverage: ReturnType<typeof resolvePrivacyVolumes>,
+): WorldViewV2 {
   const player = audience === 'player'
   const visibleFloor = { ...floor, boundsMm: { ...floor.boundsMm } }
   if (floor.heightfield) {
     const { originMm, rleMm } = floor.heightfield
-    visibleFloor.heightfield = { ...floor.heightfield, originMm: { ...originMm }, rleMm: rleMm.slice() }
+    // Reuse only immutable scalar runs from a store snapshot. A mutable
+    // blueprint (or a player projection) must own a detached copy.
+    visibleFloor.heightfield = { ...floor.heightfield, originMm: { ...originMm },
+      rleMm: !player && Object.isFrozen(rleMm) ? rleMm : rleMm.slice() }
   }
   if (player) delete visibleFloor.terrainLandforms
   if (floor.environmentPaint) {
@@ -257,6 +367,12 @@ export function filterWorldForAudience(
   const onFloor = (entity: { floorId: Id }) => entity.floorId === floor.id
   const visibleOnFloor = (entity: { floorId: Id; visibility: string }) =>
     onFloor(entity) && (!player || entity.visibility === 'public')
+  const { volumes, elevated, applies } = coverage
+  const volumesHere = volumes.filter(volume => onFloor(volume) || applies(volume, floor.id))
+  const baseMasks = volumesHere.filter(volume => applies(volume, floor.id))
+  const privacyMasks = baseMasks.map(({ id, outerMm, holesMm }, i) => ({
+    id: player ? `mask:${i}` : id, floorId: floor.id, outerMm, holesMm,
+  }))
   const floorRooms = doc.rooms.filter(onFloor)
   const publicRooms = floorRooms.filter(room => room.visibility === 'public')
   const publicRoomIds = new Set(publicRooms.map(room => room.id))
@@ -264,27 +380,33 @@ export function filterWorldForAudience(
   const privateRoomIds = new Set(privateRooms.map(room => room.id))
   const hiddenRooms = privateRooms.filter(onFloor)
   const inHiddenRoom = (position: PointMm) => hiddenRooms.some(room => pointInPolygonMm(position, room.polygonMm))
-  const privatePoint = (floorId: Id, point: PointMm) => privateRooms.some(room => room.floorId === floorId && pointInPolygonMm(point, room.polygonMm))
-    || doc.privacyMasks.some(mask => mask.floorId === floorId && pointInPolygonMm(point, mask.polygonMm)
-      && (!mask.preservePublicRooms || !doc.rooms.some(room => room.floorId === floorId && room.visibility === 'public'
-        && pointInPolygonMm(point, room.polygonMm))))
+  const privatePoint = (floorId: Id, point: PointMm, elevationMm?: number) =>
+    privateRooms.some(room => room.floorId === floorId && pointInPolygonMm(point, room.polygonMm))
+    || volumes.some(mask => applies(mask, floorId, elevationMm) && pointStrictlyInResolvedMask(mask, point))
   const hiddenStorey = (room: WorldDocumentV2['rooms'][number]) => {
     if (room.visibility !== 'public') return true
     const blockers = [...privateRooms.filter(other => other.floorId === room.floorId).map(other => polygon(other.polygonMm)),
-      ...doc.privacyMasks.filter(mask => mask.floorId === room.floorId && !mask.preservePublicRooms).map(mask => polygon(mask.polygonMm))]
+      ...doc.privacyMasks.filter(mask => mask.floorId === room.floorId && mask.bottomElevationMm === undefined
+        && !mask.preservePublicRooms).map(mask => polygon(mask.polygonMm))]
     return blockers.length > 0 && polygonClipping.difference(polygon(room.polygonMm), ...blockers).length === 0
   }
   const privateOpeningIds = new Set<Id>()
   // The solver only needs to know that a source wall already has an entrance.
   // No hidden opening, position or reservation is attached to the public view.
   const reservedDoorWalls = new Set<Id>()
+  if (player) {
+    const retained = new Set(floorRooms.map(room => room.id))
+    for (const wall of doc.walls) {
+      if (onFloor(wall) && wall.roomIds.some(id => !retained.has(id))) reservedDoorWalls.add(wall.id)
+    }
+  }
   if (player) for (const wall of doc.walls.filter(onFloor)) for (const item of wall.openings) {
     if (item.secret && item.kind === 'door') reservedDoorWalls.add(wall.id)
     const length = Math.hypot(wall.endMm.x - wall.startMm.x, wall.endMm.y - wall.startMm.y)
     const t = item.centerOffsetMm / length
     const position = { x: wall.startMm.x + (wall.endMm.x - wall.startMm.x) * t, y: wall.startMm.y + (wall.endMm.y - wall.startMm.y) * t }
     if ((item.secret && !item.revealed) || (wall.roomIds.length && wall.roomIds.every(id => privateRoomIds.has(id)))
-      || privatePoint(wall.floorId, position)) privateOpeningIds.add(item.id)
+      || privatePoint(wall.floorId, position, wall.elevationMm + item.sillMm)) privateOpeningIds.add(item.id)
   }
   const visibleOccupant = (entity: { floorId: Id; visibility: string; roomId?: Id; positionMm: PointMm }) =>
     visibleOnFloor(entity) && (!player || ((entity.roomId === undefined || !privateRoomIds.has(entity.roomId))
@@ -328,7 +450,7 @@ export function filterWorldForAudience(
           const b = edge === undefined ? undefined : room.polygonMm[(edge + 1) % room.polygonMm.length]
           const ratio = item.alongRatio ?? 0.5
           const position = item.positionMm ?? (a && b ? { x: a.x + (b.x - a.x) * ratio, y: a.y + (b.y - a.y) * ratio } : undefined)
-          if (position && privatePoint(room.floorId, position)) return automatic && !openingSlot
+          if (position && privatePoint(room.floorId, position, room.elevationMm)) return automatic && !openingSlot
             ? [{ id: item.id, kind: item.kind, deleted: true }] : []
           return [automatic ? item : { ...item, id: `attachment:${i}` }]
         })
@@ -400,46 +522,37 @@ export function filterWorldForAudience(
     if (from?.visibility !== 'public' || to?.visibility !== 'public') return false
     const levels = new Set([from.floorId, to.floorId])
     const rings = [...doc.privacyMasks, ...doc.rooms].filter(entity => levels.has(entity.floorId)).map(entity => entity.polygonMm)
-    const blocked = (point: PointMm) => privatePoint(from.floorId, point) || privatePoint(to.floorId, point)
+    const blocked = (point: PointMm) => privatePoint(from.floorId, point, from.elevationMm) || privatePoint(to.floorId, point, to.elevationMm)
     return path.centerlineMm.every((point, i) => !blocked(point)
       && (!i || !maskedSpan(path.centerlineMm[i - 1], point, rings, blocked, false)))
   })
     .map(path => player && path.stairConnection ? { ...path, stairConnection: undefined } : path)
 
-  const masks = doc.privacyMasks.filter(onFloor)
-  const publicRoomPolygons = publicRooms.map(room => polygon(room.polygonMm))
-  let privacyMasks: ResolvedMaskPolygonV2[]
-  if (player) {
-    const subjects = masks.map(mask => polygon(mask.polygonMm))
-    if (masks.length || visibleFloor.underlay) subjects.push(...hiddenRooms.map(room => polygon(room.polygonMm)))
-    const [first, ...rest] = subjects
-    let shapes = first ? polygonClipping.union(first, ...rest) : []
-    const preserve = masks.filter(mask => mask.preservePublicRooms).map(mask => polygon(mask.polygonMm))
-    if (shapes.length && publicRoomPolygons.length && preserve.length) {
-      // A room-preserving mask only opens the public parts of its own extent.
-      // Overlapping masks still honour a locally preserved public threshold.
-      const clear = polygonClipping.intersection(polygonClipping.union(preserve[0], ...preserve.slice(1)),
-        polygonClipping.union(publicRoomPolygons[0], ...publicRoomPolygons.slice(1)))
-      if (clear.length) shapes = polygonClipping.difference(shapes, clear)
-    }
-    // Resolved geometry has view-local IDs, so neither hidden room IDs nor source mask IDs carry through.
-    privacyMasks = resolvedMasks(shapes, floor.id, 'mask')
-  } else {
-    privacyMasks = gmMasks(masks, publicRoomPolygons)
-  }
-
   // A fully covered bed must not cut a hole in the player's terrain or publish its texture.
   // Keep partially exposed polygons intact. Clipping them here would turn the mask edge into a bank.
-  const hasExposedArea = player && privacyMasks.length ? createUnmaskedAreaTest(privacyMasks) : undefined
+  // Explicit volume coverage has already been checked at the area's own
+  // elevation. Only legacy masks apply to everything in the 2D projection.
+  const localMasks = player ? baseMasks.filter(mask => !elevated.has(mask)) : []
+  const hasExposedArea = localMasks.length ? createUnmaskedAreaTest(localMasks) : undefined
   const terrainAreas = doc.terrainAreas.filter(area => visibleOnFloor(area) && (!hasExposedArea
-    || area.polygonMm.some(p => !privacyMasks.some(mask => pointInResolvedMask(mask, p)))
+    || area.polygonMm.some(p => !localMasks.some(mask => pointInResolvedMask(mask, p)))
     || hasExposedArea(area.polygonMm)))
 
   // Filter anchors before collecting media and before building any 3D, UVTT or player statistics.
   // A shared threshold on the outline of a preserved public room belongs to the open area.
-  const exposed = (entity: Parameters<typeof visibleOccupant>[0]) => visibleOccupant(entity) && (!player ||
-    !privacyMasks.some(mask => pointInResolvedMask(mask, entity.positionMm)
-      && !mask.holesMm.some(hole => onRingBoundary(entity.positionMm, hole))))
+  const exposed = (entity: Parameters<typeof visibleOccupant>[0] & { elevationMm?: number; spaceId?: Id }) => {
+    if (!visibleOccupant(entity)) return false
+    if (!player) return true
+    const anchor = entity.elevationMm ?? (entity.spaceId
+      ? doc.excavations?.find(cut => cut.id === entity.spaceId)?.bottomElevationMm
+        ?? doc.enclosures?.find(item => item.id === entity.spaceId)?.baseElevationMm
+      : undefined)
+    return !volumes.some(mask => {
+      const followsGround = (!entity.spaceId && (!!floor.surfaceHostFloorId || ('sizeMm' in entity && !entity.roomId)))
+      if (!applies(mask, floor.id, anchor, followsGround)) return false
+      return pointInResolvedMask(mask, entity.positionMm) && !mask.holesMm.some(hole => onRingBoundary(entity.positionMm, hole))
+    })
+  }
   const lights = doc.lights.filter(exposed)
   const notes = doc.notes.filter(exposed)
   // Preserve the frozen GM array for the editor's spatial index when every
@@ -492,9 +605,17 @@ export function filterWorldForAudience(
     })
   }
 
-  const extensions = registry.filterDocumentExtensions(doc, audience, floor.id)
+  const excavations = (doc.excavations ?? []).filter(item => onFloor(item) || item.terrainFloorId === floor.id)
+  const enclosures = (doc.enclosures ?? []).filter(onFloor)
+  const spatialReferences = player ? [] : doc.terrainAreas.filter(area => area.kind === 'ground' && !onFloor(area)
+    && (!area.layerId || !doc.layers?.some(layer => layer.id === area.layerId && !layer.visible))
+    && (area.groundSupport?.mode !== undefined && area.groundSupport.mode !== 'grounded'
+      || area.floorId === floor.surfaceHostFloorId)).map(({ floorId, polygonMm }) => ({ floorId, polygonMm }))
   const preView: WorldViewV2 = {
-    ...(extensions !== undefined && { extensions }),
+    ...(excavations.length && { excavations: audienceEntities(excavations) }),
+    ...(enclosures.length && { enclosures: audienceEntities(enclosures) }),
+    ...(volumesHere.length && { privacyVolumes: volumesHere }),
+    ...(spatialReferences.length && { spatialReferences }),
     ...(!player && doc.layers ? { layers: doc.layers } : {}),
     ...(doc.relations && { relations: { ...doc.relations } }),
     sourceId: doc.id,

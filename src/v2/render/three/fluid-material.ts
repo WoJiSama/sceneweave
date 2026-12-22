@@ -19,6 +19,7 @@ interface FluidMirror {
   readonly style: THREE.Vector2
   readonly texture: THREE.IUniform<THREE.Texture | null>
   readonly projection: THREE.IUniform<THREE.Matrix4>
+  readonly viewport: THREE.IUniform<THREE.Vector4>
   readonly weight: THREE.IUniform<number>
 }
 
@@ -174,6 +175,7 @@ export function setUpFluidSurface(
   const mirror: FluidMirror = {
     water: liquid === 'water', style: new THREE.Vector2(-1, 0),
     texture: { value: null }, projection: { value: new THREE.Matrix4() }, weight: { value: 0 },
+    viewport: { value: new THREE.Vector4(0, 0, 1, 1) },
   }
   mirrorMaterials.set(material, mirror)
   const uniforms = {
@@ -189,6 +191,7 @@ export function setUpFluidSurface(
     fluidMirrorStyle: { value: mirror.style },
     fluidMirrorMap: mirror.texture,
     fluidMirrorProject: mirror.projection,
+    fluidMirrorViewport: mirror.viewport,
     fluidMirrorWeight: mirror.weight,
   }
   const vertexCode = '#include <common>' + '\n' + fluidVertexInputs

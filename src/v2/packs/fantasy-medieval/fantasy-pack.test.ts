@@ -345,6 +345,7 @@ describe('shared fantasy prop microtextures', () => {
         const surface = textures.get(THREE, kind)!
         const same = reference.get(THREE, kind)!
         expect(surface).toBe(textures.get(THREE, kind))
+        expect(surface.bumpMap).toBe(surface.roughnessMap)
         expect(surface.bumpScale).toBe({ wood: 0.014, stone: 0.018, iron: 0.011, cloth: 0.012 }[kind])
         for (const channel of ['map', 'bumpMap', 'roughnessMap'] as const) {
           const texture = surface[channel]
@@ -369,7 +370,7 @@ describe('shared fantasy prop microtextures', () => {
           let sum = 0, opaque = true
           for (let i = 0; i < pixels.length; i += 4) {
             sum += (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3
-            values.add(pixels[i])
+            values.add(pixels[i + (channel === 'roughnessMap' ? 1 : 0)])
             opaque &&= pixels[i + 3] === 255
           }
           expect(opaque).toBe(true)
@@ -382,7 +383,7 @@ describe('shared fantasy prop microtextures', () => {
           }
         }
       }
-      expect(allocations.size).toBe(12)
+      expect(allocations.size).toBe(8)
       expect(textures.get(THREE, 'ceramic')).toBeUndefined()
     } finally {
       textures.disposeAll()
@@ -396,14 +397,14 @@ describe('shared fantasy prop microtextures', () => {
     const dispose = new Map<THREE.DataTexture, ReturnType<typeof vi.fn>>()
     for (const three of [THREE, otherThree]) for (const kind of texturedSurfaces) {
       const surface = textures.get(three, kind)!
-      for (const texture of [surface.map, surface.bumpMap, surface.roughnessMap]) {
+      for (const texture of new Set([surface.map, surface.bumpMap, surface.roughnessMap])) {
         const listener = vi.fn()
         texture.addEventListener('dispose', listener)
         dispose.set(texture, listener)
       }
     }
     expect(textures.get(THREE, 'wood')).not.toBe(textures.get(otherThree, 'wood'))
-    expect(dispose.size).toBe(24)
+    expect(dispose.size).toBe(16)
     textures.disposeAll()
     textures.disposeAll()
     for (const listener of dispose.values()) expect(listener).toHaveBeenCalledTimes(1)

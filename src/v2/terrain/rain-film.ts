@@ -43,9 +43,36 @@ export function rainField(view: WorldViewV2, maxCells?: number) {
   return step.value
 }
 
+interface RainGrid {
+  readonly key: string
+  readonly cells: Float32Array
+  readonly width: number
+  readonly height: number
+}
+
+// A switch between the plan and the viewport must not rasterise the same
+// 48k samples twice. Share only a finished full-resolution grid. The weak
+// reference retains neither the project nor the typed array after both views
+// close. A caller may mutate its output bytes or its input between calls.
+const fullResolution = 48000
+let latestGrid: WeakRef<RainGrid> | undefined
+
+function rainGridKey(view: WorldViewV2) {
+  return JSON.stringify([
+    view.sourceId, view.audience, view.floor.id, view.boundsMm, view.floor.heightfield, view.floor.nature,
+    view.rooms.map(r => [r.polygonMm, r.buildingId, r.frontage?.roof?.style, r.frontage?.roof?.overhangMm]),
+    view.buildings.map(b => [b.id, b.roof.style, b.roof.overhangMm]),
+    view.terrainAreas.map(a => [a.polygonMm, a.kind, a.priority, a.elevationMm, a.material]),
+    view.paths.map(p => [p.centerlineMm, p.widthMm, p.kind, p.material]),
+  ])
+}
+
 /** A small world-space field shared by plan and perspective. Build terrain and
  * shelter once. Scrubbing the sun or drying progress only updates the bytes. */
-export function* rainFieldSteps(view: WorldViewV2, maxCells = 48000) {
+export function* rainFieldSteps(view: WorldViewV2, maxCells = fullResolution) {
+  const key = maxCells === fullResolution ? rainGridKey(view) : ''
+  const previous = latestGrid?.deref()
+  if (key && previous?.key === key) return rainReader(previous)
   const { floor, boundsMm: b } = view
   const { nature, heightfield: hf } = floor
   const heights = hf && decodeHeightfieldRle(hf)
@@ -69,7 +96,6 @@ export function* rainFieldSteps(view: WorldViewV2, maxCells = 48000) {
     .map(span => ({ span, path, radius: path.widthMm / 2 })))
   const pathIndex = spatialIndex(spans, ({ span, radius }) => padBounds(segmentBounds(span.startMm, span.endMm), radius))
   const strokes = createNaturalStrokeField(natural?.strokes ?? [])
-  const data = new Uint8Array(width * height * 4)
   const cells = new Float32Array(width * height * 6)
   const base = biomeMaterial[natural?.biome ?? 'meadow']
   for (let row = 0; row < height; row++) for (let col = 0; col < width; col++) {
@@ -127,15 +153,25 @@ export function* rainFieldSteps(view: WorldViewV2, maxCells = 48000) {
     cells[offset + 3] = retention * (0.58 + 0.98 * pool) * (0.38 + 0.62 * n.y)
     cells[offset + 4] = dark * (1 - locked) * (1 - paint)
     cells[offset + 5] = gloss * (1 - locked) * (1 - paint)
-    data[i * 4 + 3] = 255
   }
+  const grid = { key, width, height, cells }
+  if (key) latestGrid = new WeakRef(grid)
+  return rainReader(grid)
+}
+
+function rainReader(grid: RainGrid) {
+  const { width, height } = grid
+  const data = new Uint8Array(width * height * 4)
   function update(drying: number, sun: { x: number; y: number; z: number }) {
+    const { cells } = grid
     for (let i = 0, k = 0; i < cells.length; i += 6, k += 4) {
       const incidence = cells[i] * sun.x + cells[i + 1] * sun.y + cells[i + 2] * sun.z
       const film = drying === 0 ? 1 : remainingFilm(drying, cells[i + 3], incidence)
       data[k] = Math.round(255 * cells[i + 4] * film)
       data[k + 1] = Math.round(255 * cells[i + 5] * film)
       data[k + 2] = Math.round(255 * film)
+      // Water and roof samples have no retention. All exposed finishes do.
+      data[k + 3] = cells[i + 3] > 0 ? 255 : 0
     }
     return data
   }

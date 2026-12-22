@@ -39,6 +39,40 @@ function scene() {
 }
 
 describe('nearby tree canopy', () => {
+  it('keeps leaf instances on a spatial re-projection and drops them across audience changes', () => {
+    const fixture = scene()
+    const canopy = new CanopyDetails()
+    try {
+      canopy.update(frame, fixture)
+      const leaves = canopy.group.children[0] as THREE.InstancedMesh
+      const dispose = vi.spyOn(leaves.material as THREE.Material, 'dispose')
+      const view = { ...fixture.view, floor: { ...fixture.view.floor }, props: [...fixture.view.props] }
+      canopy.update(frame, { ...fixture, view })
+      expect(canopy.group.children[0]).toBe(leaves)
+      expect(dispose).not.toHaveBeenCalled()
+      const mask = { id: 'mask', floorId: view.floor.id, holesMm: [],
+        outerMm: [{ x: 0, y: 0 }, { x: 30000, y: 0 }, { x: 30000, y: 30000 }, { x: 0, y: 30000 }] }
+      canopy.update(frame, { ...fixture, view: { ...view, audience: 'player', privacyMasks: [mask] } })
+      expect(canopy.count).toBe(0)
+      expect(dispose).toHaveBeenCalledOnce()
+    } finally { canopy.dispose() }
+  })
+
+  it('invalidates the canopy if a node is replaced under the same prop id', () => {
+    const fixture = scene()
+    const canopy = new CanopyDetails()
+    try {
+      canopy.update(frame, fixture)
+      const leaves = canopy.group.children[0]
+      const node = fixture.node.clone() as PropNode3D
+      fixture.node.parent!.add(node)
+      fixture.props.set(fixture.view.props[0].id, node)
+      canopy.update(frame, { ...fixture, view: { ...fixture.view } })
+      expect(canopy.count).toBe(1)
+      expect(canopy.group.children[0]).not.toBe(leaves)
+    } finally { canopy.dispose() }
+  })
+
   it('wakes once and follows the wind pose during both color and shadow draws, then releases its instances at distance', () => {
     const fixture = scene()
     const { node, camera } = fixture

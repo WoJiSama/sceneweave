@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { pointInPolygonMm, propRotationAxes } from '@sceneweave/core'
+import { excavationTopMm, matchesConstructionSite, pointInPolygonMm, propRotationAxes } from '@sceneweave/core'
 import type { Id, PointMm, WorldViewV2 } from '@sceneweave/core'
 import type { TerrainProviderV2 } from '@sceneweave/terrain'
 
@@ -23,6 +23,8 @@ export interface PropPlacement3D {
   elevationMm: number
   /** Absolute scene height for drawing a placement preview over relief. */
   worldElevationMm: number
+  /** The physical hit disambiguates overlapping rooms and the ground above. */
+  site?: Id | null
   roomId?: Id
   targetId?: Id
   rotationDeg?: number
@@ -42,6 +44,7 @@ export const PLACEMENT_REJECT_REASONS = {
 } as const
 
 const groundSurfaces = new Set([
+  'excavation-shell', 'exposed-rock',
   'room-floor', 'terrain-ground', 'sloped-ground-skirt', 'road-ribbon', 'road-soft-edges', 'bridge-deck-plank',
   'bridge-end-ramp', 'stair-tread', 'ramp-wedge', 'plinth-upper-edge',
 ])
@@ -68,15 +71,29 @@ function placementAt(view: WorldViewV2, point: THREE.Vector3, kind: PropPlacemen
   }
   const surfaceElevationMm = point.y * 1000
   const selectedRoom = kind === 'ground' ? view.rooms.find(room => room.id === targetId) : undefined
+  let site: Id | null | undefined
+  if (view.excavations?.length) {
+    const cut = view.excavations.find(c => c.id === targetId)
+    if (cut && cut.floorId !== view.floor.id) {
+      return { placement: null, reason: '请切换到洞腔所属楼层后再放置。' }
+    }
+    const physical = cut ?? view.excavations.find(c => c.floorId === view.floor.id && (selectedRoom
+      ? c.id === selectedRoom.spaceId
+      : surfaceElevationMm + 1 >= c.bottomElevationMm && surfaceElevationMm < excavationTopMm(c, positionMm)
+        && pointInPolygonMm(positionMm, c.polygonMm)))
+    site = physical?.id ?? null
+  }
   const room = selectedRoom ?? view.rooms.reduce<WorldViewV2['rooms'][number] | undefined>((highest, candidate) =>
-    candidate.elevationMm <= surfaceElevationMm + 0.5 && (!highest || candidate.elevationMm >= highest.elevationMm)
+    matchesConstructionSite(candidate, site, view.excavations)
+      && candidate.elevationMm <= surfaceElevationMm + 0.5 && (!highest || candidate.elevationMm >= highest.elevationMm)
       && pointInPolygonMm(positionMm, candidate.polygonMm) ? candidate : highest, undefined)
   const worldElevationMm = selectedRoom?.elevationMm ?? Math.round(surfaceElevationMm)
   // The prop adapter adds terrain height to floor-relative elevation for outdoor props.
-  const elevationMm = terrain && !room
+  const elevationMm = terrain && !room && !site
     ? view.floor.elevationMm + Math.round(surfaceElevationMm - terrain.getGroundHeightAt(positionMm.x / 1000, positionMm.y / 1000) * 1000)
     : worldElevationMm
-  return { placement: { kind, positionMm, elevationMm, worldElevationMm, roomId: room?.id, targetId, rotationDeg } }
+  return { placement: { kind, positionMm, elevationMm, worldElevationMm, roomId: room?.id, targetId, rotationDeg,
+    ...(site !== undefined && { site }) } }
 }
 
 export function resolveSurfacePlacementWithReason(raycaster: THREE.Raycaster, root: THREE.Object3D, view: WorldViewV2,
@@ -136,6 +153,9 @@ export function resolveSurfacePlacementWithReason(raycaster: THREE.Raycaster, ro
       continue
     }
     if (groundSurfaces.has(object.name)) {
+      if (object.name === 'excavation-shell' && (options.sculpt || normal.y < .35)) {
+        return { placement: null, reason: options.sculpt ? '请在地表塑形，洞内尺寸可在凿岩工具中调整。' : PLACEMENT_REJECT_REASONS.steepGround }
+      }
       if (normal.y < (options.sculpt ? 0 : 0.35)) {
         firstRejectReason ??= PLACEMENT_REJECT_REASONS.steepGround
         continue

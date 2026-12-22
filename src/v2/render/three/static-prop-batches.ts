@@ -60,7 +60,7 @@ function isGroundDecal(mesh: PropMesh): boolean {
   return mesh.userData.groundDecal === true && !mesh.castShadow && m instanceof THREE.MeshBasicMaterial
     && m.visible && m.transparent && m.depthTest && !m.depthWrite && m.vertexColors && !m.map && !m.alphaMap
     && m.blending === THREE.NormalBlending && m.polygonOffset && !m.stencilWrite && !m.clippingPlanes
-    && m.onBeforeCompile === THREE.Material.prototype.onBeforeCompile
+    && plainLampShader(m)
     && m.onBeforeRender === THREE.Material.prototype.onBeforeRender
 }
 
@@ -391,7 +391,7 @@ class PropBlock {
   }
 
   private addMergedBatch(sources: SingleMaterialMesh[]): void {
-    if (sources.length < 4) return
+    if (sources.length < (this.interactive ? 2 : 4)) return
     const members = sources.map(mergeMember)
     const mesh = buildMergedPropMesh(members)
     mesh.raycast = () => {}

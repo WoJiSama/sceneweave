@@ -331,13 +331,14 @@ function overviewBanks(ctx: Context, groups: Map<FluidContactBankV2, BankStrip[]
 }
 
 function fillBand(ctx: Context, segments: BankStrip[], tint: string, alpha: number, dry: boolean) {
+  // fill() implicitly closes every subpath, including the last strip. An
+  // explicit closePath per strip can re-scan the entire accumulated path.
   ctx.beginPath()
   for (const { edge, from, to } of segments) {
     ctx.moveTo(edge.startMm.x, edge.startMm.y)
     ctx.lineTo(edge.endMm.x, edge.endMm.y)
     ctx.lineTo(dry ? to.dryX : to.x, dry ? to.dryY : to.y)
     ctx.lineTo(dry ? from.dryX : from.x, dry ? from.dryY : from.y)
-    ctx.closePath()
   }
   ctx.fillStyle = tint
   ctx.globalAlpha = alpha

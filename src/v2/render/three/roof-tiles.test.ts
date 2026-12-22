@@ -152,6 +152,8 @@ describe('profiled roof tile geometry', () => {
       expect(cutTiles(roof).every(mesh => !mesh.visible)).toBe(true)
       expect(lod.update(close, { ...frame, fast: true }).tileInstances).toBe(0)
       expect(mesh.parent!.parent!.visible).toBe(false)
+      expect(lod.update(close, { ...frame, detailScale: .4 }).tileInstances).toBe(0)
+      expect(lod.update(close, { ...frame, detailScale: .4, purpose: 'capture' }).tileInstances).toBe(high.tileInstances)
       expect(lod.update(close, frame).tileInstances).toBe(high.tileInstances)
       expect(mesh.geometry).toBe(highGeometry)
       expect(roof.getObjectByName('roof-ridge-tiles')).toBeInstanceOf(THREE.Mesh)

@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
-  addRoomWithSharedWalls, createBlankWorld, filterWorldForAudience, measureFluidCenterlineMm,
+  addRoomWithSharedWalls, createBlankWorld, filterWorldForAudience, measureFluidCenterlineMm, WorldStore,
   type PathV2, type PointMm, type TerrainHeightfieldV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import { createEmptyHeightfield, decodeHeightfieldRle, encodeHeightfieldRle, sampleHeightfieldMm } from './heightfield.js'
 import { computeSlopedFoundationsMm, gradeWorldTerrainReactiveMm } from './reactive-grading.js'
+import { gradeTerrain } from './earthworks.js'
 import { samplePathCrossSectionSupportMm, solveDpStairFlightMm, solvePathSlopeStairsMm } from './slope-stairs.js'
 
 const pt = (x: number, y: number): PointMm => ({ x, y })
@@ -205,6 +206,38 @@ describe('DP curved slope stairs', () => {
 })
 
 describe('reactive terrain grading and sloped foundations', () => {
+  it('keeps surface earthworks independent of public rooms, roads and water in a lower gallery', () => {
+    const store = new WorldStore(withRelief(createBlankWorld({ widthMm: 16000, heightMm: 16000 }), x => 9000 + x / 5))
+    const floorId = 'ground', polygonMm = rect(4000, 4000, 8000, 8000)
+    const summit = store.addRoom({ floorId, elevationMm: 11000, polygonMm, spaceId: null })!.roomId
+    const original = gradeWorldTerrainReactiveMm(visible(store.getSnapshot()))
+    const spaceId = store.addExcavation({ floorId, terrainFloorId: floorId, visibility: 'public',
+      polygonMm: rect(1000, 1000, 14000, 14000), bottomElevationMm: 0, clearHeightMm: 5000 })!
+    const room = store.addRoom({ floorId, polygonMm, spaceId })!.roomId
+    const road = store.addPath({ ...makeRoad('tunnel', [pt(3000, 9000), pt(12000, 9000)]), spaceId })!
+    const water = store.addTerrainArea({ floorId, kind: 'water', visibility: 'public', material: 'water-stream',
+      polygonMm: rect(4000, 10000, 8000, 12000), spaceId, elevationMm: 0, priority: 2 })!
+    const before = store.getSnapshot(), view = visible(before)
+    expect([summit, spaceId, room, road, water].every(Boolean)).toBe(true)
+    expect(gradeWorldTerrainReactiveMm(view)).toEqual(original)
+    expect(gradeTerrain(view, { kind: 'room', id: summit, shoulderMm: 500 }).heightfield).toBeDefined()
+    for (const [kind, id] of [['room', room], ['road', road], ['water', water]] as const) {
+      expect(() => gradeTerrain(view, { kind, id, shoulderMm: 500 })).toThrow('洞内')
+    }
+    expect(store.excavateWaterBed(water, 1500, 1500, original.heightfield)).toBe(false)
+    expect(store.getSnapshot()).toBe(before)
+  })
+
+  it('cannot bake grades or plinths into a layer without its own terrain', () => {
+    const doc = createBlankWorld()
+    doc.floors[0].terrainDomain = 'none'
+    const street = makeRoad('street', [pt(1000, 3000), pt(4000, 3000)])
+    const view = visible({ ...doc, paths: [street] })
+    expect(() => gradeTerrain(view, { kind: 'road', id: street.id, shoulderMm: 0 })).toThrow('高度场')
+    expect(() => gradeWorldTerrainReactiveMm(view)).toThrow('高度场')
+    expect(computeSlopedFoundationsMm(view)).toEqual([])
+  })
+
   it('merges adjacent rooms into one Union-Find plinth cluster while keeping distant rooms independent', () => {
     let doc = createBlankWorld({ widthMm: 24000, heightMm: 16000 })
     withRelief(doc, x => x * 0.25, 1000)

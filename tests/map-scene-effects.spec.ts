@@ -49,6 +49,7 @@ test('the home 3D shortcut opens live water, grass and fog, with full-map and pl
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()) })
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('[data-open-3d="wilderness"]').click()
   await expectRiverside(page)
   // Read real rendered frames at a stationary camera as well as the renderer counters.
@@ -117,6 +118,7 @@ test('the ordinary 2D opening leaves a saved legacy river alone until one undoab
   const legacy = zipSync({ ...files, 'world.json': strToU8(JSON.stringify(doc)) }, { level: 0 })
   await page.route('**/wilderness.sceneweave2.zip', route => route.fulfill({ body: Buffer.from(legacy) }))
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('[data-showcase="wilderness"]').click()
   await expect(page.getByLabel('编辑战术地图')).toBeVisible()
   await expect(page.locator('.sw-three-host canvas')).toHaveCount(0)
@@ -152,6 +154,7 @@ test('a hand-drawn outdoor map starts with editable grass and no invented river'
 
 test('a dry template exposes the river brush without changing the interior on open', async ({ page }) => {
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('[data-showcase="fantasy"]').click()
   await openStudioPanel(page, '场景')
   await expect(button(page, '查看水岸近景')).toHaveCount(0)

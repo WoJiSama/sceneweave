@@ -56,6 +56,7 @@ export interface Scene3DBundleV1 {
   })[]
   lights: (Pick<LightV2, 'id' | 'roomId'> & SceneGlow & { position: Point3D })[]
   privacyMasks: { id: string; outer: Point3D[]; holes: Point3D[][] }[]
+  privacyVolumes?: { id: string; outer: Point3D[]; holes: Point3D[][]; bottom: number; top: number }[]
   assets: Record<string, EmbeddedAssetV2>
 }
 
@@ -197,6 +198,13 @@ export function buildScene3DBundle(view: WorldViewV2): Scene3DBundleV1 {
       id: mask.id, outer: mask.outerMm.map(point => point3D(point, elevationMm)),
       holes: mask.holesMm.map(hole => hole.map(point => point3D(point, elevationMm))),
     })),
+    ...(view.privacyVolumes?.length && (view.relations?.spatialVersion
+      || view.privacyVolumes.some(mask => mask.bottomElevationMm !== elevationMm || mask.topElevationMm !== elevationMm + 2650))
+      ? { privacyVolumes: view.privacyVolumes.map(mask => ({
+        id: mask.id, outer: mask.outerMm.map(point => point3D(point, mask.bottomElevationMm)),
+        holes: mask.holesMm.map(hole => hole.map(point => point3D(point, mask.bottomElevationMm))),
+        bottom: mask.bottomElevationMm / 1000, top: mask.topElevationMm / 1000,
+      })) } : {}),
     assets: Object.fromEntries(Object.entries(view.assets).filter(([id]) => modelMedia.has(id))
       .map(([key, { id, mimeType, dataUrl, pixelWidth, pixelHeight }]) => [key, {
       id, mimeType, dataUrl: dataUrl?.startsWith('data:') ? dataUrl : undefined, pixelWidth, pixelHeight,

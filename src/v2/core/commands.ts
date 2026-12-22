@@ -52,6 +52,10 @@ import {
 import type { DerivedRelationRecordV2, RoomFusionModeV2, WorldRelationsConfigV2 } from './relations/types.js'
 import { propModuleKind } from './relations/prop-types.js'
 import { cloneSafeJson, freezeSnapshot, sameJsonValue } from './safe-json.js'
+import { constructionSites, inferNewMembers, inferredHost, moveToSpace, type SpaceMemberCollection, type SpatialFloorOptions } from './spatial/edits.js'
+import { footprintInside, matchesConstructionSite } from './spatial/ownership.js'
+import { checkSpatialReferences, protectSpatialVersion } from './spatial/validation.js'
+import type { CameraViewpointV2, EnclosureV2, Opening3DV2, TerrainExcavationV2 } from './spatial/types.js'
 import { getTacticalGrid } from './tactical-grid.js'
 import { patchVisualModule, type VisualModule, type Visuals3D } from './visuals.js'
 import {
@@ -233,10 +237,10 @@ function preservesLockedEntities(before: WorldDocumentV2, after: WorldDocumentV2
   if (!before.layers?.some(layer => layer.locked)) return true
   const lockedIds = new Set(before.layers.filter(layer => layer.locked).map(layer => layer.id))
   const locked = (entity: { layerId?: Id }) => entity.layerId !== undefined && lockedIds.has(entity.layerId)
-  for (const key of [...Object.values(layerCollections), 'privacyMasks' as const]) {
+  for (const key of [...Object.values(layerCollections), 'privacyMasks', 'excavations', 'enclosures'] as const) {
     if (before[key] === after[key]) continue
-    const previous = before[key].filter(locked)
-    const next = after[key].filter(locked)
+    const previous = (before[key] ?? []).filter(locked)
+    const next = (after[key] ?? []).filter(locked)
     if (previous.length !== next.length || previous.some((entity, i) => !sameJsonValue(entity, next[i]))) return false
   }
   return true
@@ -344,6 +348,11 @@ type PathPatch = Partial<Omit<PathV2, 'id' | 'floorId' | 'packId'>>
   & PackPatch
 type NewEntity<T> = Omit<T, 'id'> & { id?: Id }
 type WorldListener = (doc: WorldDocumentV2) => void
+// Ownership changes must go through moveToSpace, including in untyped patches.
+function changesSpace(before: { spaceId?: Id }, patch: object) {
+  return 'spaceId' in patch && patch.spaceId !== before.spaceId
+}
+const SPACE_TRANSFER_REQUIRED = '请通过所属空间单独调整归属'
 // Only a store can supply a validated, frozen snapshot to its own preview.
 const previewSource = Symbol('previewSource')
 type WorldStoreOptions = ExtensionOptions & {
@@ -356,7 +365,7 @@ type WorldStoreOptions = ExtensionOptions & {
 type EditableCollection = 'terrainAreas' | 'paths' | 'lights' | 'notes'
 type EditableEntity<K extends EditableCollection> = WorldDocumentV2[K][number]
 type DeletableCollection = EditableCollection | 'walls' | 'props' | 'privacyMasks'
-type EditResult<T> = { doc: WorldDocumentV2; result: T }
+type EditResult<T> = { doc: WorldDocumentV2; result: T; sites?: ReadonlyMap<Id, Id | null> }
 
 type WallDimensions = { thicknessMm?: number; heightMm?: number; style?: WallStyleKind; packId?: string }
 
@@ -467,7 +476,15 @@ export class WorldStore {
     return true
   }
 
-  private commit(next: WorldDocumentV2, skipDistrictPinning = false): boolean {
+  private commit(next: WorldDocumentV2, skipDistrictPinning = false, parsed = false): boolean {
+    if (!parsed) {
+      next = protectSpatialVersion(next)
+      if (next.relations?.spatialVersion) {
+        let error: string | undefined
+        checkSpatialReferences(next, (_, message) => { error ??= message })
+        if (error) return this.failFalse(error)
+      }
+    }
     const exteriors = new Set(next.rooms.filter(r => r.purpose === 'district-exterior').map(r => r.id))
     if (exteriors.size && (next.props.some(p => p.roomId && exteriors.has(p.roomId)) ||
       next.lights.some(p => p.roomId && exteriors.has(p.roomId)))) return this.failFalse('仅外观建筑不能包含室内道具或灯光')
@@ -508,6 +525,7 @@ export class WorldStore {
           return rest
         }) }
       }
+      next.doc = inferNewMembers(before, next.doc, next.sites)
       if (protectLayers && !preservesLockedEntities(before, next.doc)) return this.fail('操作会影响已锁定图层上的对象')
       if (next.doc.extensions === before.extensions) {
         // An unrelated edit keeps the previously accepted payloads, including data from a hot-disabled plugin.
@@ -518,7 +536,7 @@ export class WorldStore {
     } catch (error) {
       return this.fail(formatStoreError(error))
     }
-    return !sameJsonValue(before, validated) && this.commit(validated, skipDistrictPinning) ? next.result : null
+    return !sameJsonValue(before, validated) && this.commit(validated, skipDistrictPinning, true) ? next.result : null
   }
 
   private change(input: unknown, apply: (doc: WorldDocumentV2) => WorldDocumentV2 | null, protectLayers = true, skipDistrictPinning = false): boolean {
@@ -561,6 +579,7 @@ export class WorldStore {
   private addOnFloor<K extends EditableCollection>(
     key: K, kind: string, input: NewEntity<EditableEntity<K>>,
     pointsOf?: (entity: NewEntity<EditableEntity<K>>) => readonly PointMm[],
+    site?: Id | null,
   ): Id | null {
     return this.edit(input, doc => {
       if (!doc.floors.some(floor => floor.id === input.floorId) || !canAssignLayer(doc, input.layerId)) return null
@@ -569,7 +588,7 @@ export class WorldStore {
       if (!id) return null
       const entity = { ...input, id }
       const next = { ...doc, [key]: [...doc[key], entity] }
-      return { doc: pointsOf ? this.encloseFloorPoints(next, entity.floorId, pointsOf(entity)) : next, result: id }
+      return { doc: pointsOf ? this.encloseFloorPoints(next, entity.floorId, pointsOf(entity)) : next, result: id, sites: constructionSites(site, id) }
     })
   }
 
@@ -583,6 +602,7 @@ export class WorldStore {
       const index = entities.findIndex(entity => entity.id === id)
       if (index < 0) return null
       const before = entities[index]
+      if (changesSpace(before, patch)) return this.fail(SPACE_TRANSFER_REQUIRED)
       if (!canAssignLayer(doc, patch.layerId)) return null
       if ('roomId' in patch && !roomExistsOnFloor(doc, patch.roomId, before.floorId)) return null
       const proposed = { ...before, ...patch, id: before.id, floorId: before.floorId }
@@ -846,6 +866,9 @@ export class WorldStore {
     if (environment.mood === undefined) delete environment.mood
     if (environment.stageMode === undefined) delete environment.stageMode
     if (environment.visuals3D === undefined) delete environment.visuals3D
+    for (const key of ['globalWaterLevelMm', 'sky', 'landscape', 'underwater'] as const) {
+      if (environment[key] === undefined) delete environment[key]
+    }
     return !sameJsonValue(environment, doc.environment) && this.commit({ ...doc, environment })
   }
 
@@ -894,6 +917,8 @@ export class WorldStore {
       const fallback = doc.assemblies?.find(group => group.id === layer.assemblyId)?.editLayerId ?? null
       const clear = <T extends { layerId?: Id }>(entity: T) => entity.layerId === layerId ? withEntityLayer(entity, fallback) : entity
       return { ...doc, layers: doc.layers!.filter(layer => layer.id !== layerId), rooms: doc.rooms.map(clear), walls: doc.walls.map(clear),
+        ...(doc.enclosures && { enclosures: doc.enclosures.map(clear) }),
+        ...(doc.excavations && { excavations: doc.excavations.map(clear) }),
         terrainAreas: doc.terrainAreas.map(clear), paths: doc.paths.map(clear), props: doc.props.map(clear),
         lights: doc.lights.map(clear), privacyMasks: doc.privacyMasks.map(clear), notes: doc.notes.map(clear) }
     }, false)
@@ -909,15 +934,29 @@ export class WorldStore {
     })
   }
 
-  addFloor(input: { name: string; elevationMm?: number; boundsMm?: BoundsMm }): Id | null {
+  addFloor(input: { name: string; elevationMm?: number; boundsMm?: BoundsMm } & SpatialFloorOptions): Id | null {
     return this.edit(input, doc => {
       const last = doc.floors.reduce((top, floor) => floor.index > top.index ? floor : top)
       const id = createWorldIdAllocator(doc, this.reservedIds)('floor')
-      const floor = {
-        id, name: input.name, index: last.index + 1, elevationMm: input.elevationMm ?? last.elevationMm + 3000,
+      const elevationMm = input.elevationMm ?? last.elevationMm + 3000
+      const floor: FloorV2 = {
+        id, name: input.name, index: last.index + 1, elevationMm,
+        terrainDomain: input.terrainDomain ?? (input.surfaceHostFloorId ? 'none' : elevationMm > 0 ? 'patches' : 'continuous'),
+        ...(input.surfaceHostFloorId && { surfaceHostFloorId: input.surfaceHostFloorId }),
+        ...(input.visibility && { visibility: input.visibility }),
         boundsMm: input.boundsMm ?? last.boundsMm,
       }
       return { doc: { ...doc, floors: [...doc.floors, floor] }, result: id }
+    })
+  }
+
+  setFloorSpatial(floorId: Id, patch: SpatialFloorOptions): boolean {
+    return this.change(patch, doc => {
+      const i = doc.floors.findIndex(floor => floor.id === floorId)
+      if (i < 0) return this.fail('找不到指定的楼层')
+      const floor = { ...doc.floors[i], ...pickPatch(patch, ['visibility', 'terrainDomain', 'surfaceHostFloorId']) }
+      if (floor.terrainDomain !== 'none' || floor.surfaceHostFloorId === undefined) delete floor.surfaceHostFloorId
+      return { ...doc, floors: doc.floors.with(i, floor) }
     })
   }
 
@@ -1082,6 +1121,11 @@ export class WorldStore {
       if (!floors.length) return this.fail('至少需要保留一个楼层')
       if (floors.length === doc.floors.length) return this.fail('找不到指定的楼层')
       const keep = (entity: { floorId: Id }) => entity.floorId !== floorId
+      const opening = doc.opening3D
+      const resetOpening = opening?.kind === 'viewpoint'
+        ? doc.cameraViewpoints?.some(c => c.id === opening.viewpointId && !keep(c)) : opening?.floorId === floorId
+      if (doc.floors.some(f => f.surfaceHostFloorId === floorId)
+        || doc.excavations?.some(c => keep(c) && c.terrainFloorId === floorId)) return this.fail('该楼层仍被其他楼层或洞腔使用，请先更换宿主')
       for (const room of doc.rooms) if (!keep(room) && room.storeySection) doc = removeRoomFromTopology(doc, room.id)
       const removedRooms = new Map(doc.rooms.filter(room => !keep(room)).map(room => [room.id, room]))
       const detachRoom = <T extends PropV2 | LightV2>(entity: T): T => {
@@ -1090,11 +1134,101 @@ export class WorldStore {
       }
       return {
         ...doc, floors, ...(doc.regions && { regions: doc.regions.filter(keep) }),
+        ...(doc.excavations && { excavations: doc.excavations.filter(keep) }),
+        ...(doc.enclosures && { enclosures: doc.enclosures.filter(keep) }),
+        ...(doc.cameraViewpoints && { cameraViewpoints: doc.cameraViewpoints.filter(keep) }),
+        ...(resetOpening && { opening3D: undefined }),
+        ...(doc.environment.landscape?.baseFloorId === floorId && { environment: { ...doc.environment, landscape: undefined } }),
         buildings: doc.buildings.filter(keep), rooms: doc.rooms.filter(keep), walls: doc.walls.filter(keep),
         terrainAreas: doc.terrainAreas.filter(keep), paths: doc.paths.filter(keep), props: doc.props.filter(keep).map(detachRoom),
         lights: doc.lights.filter(keep).map(detachRoom), privacyMasks: doc.privacyMasks.filter(keep), notes: doc.notes.filter(keep),
       }
     })
+  }
+
+  private addSpace(key: 'enclosures' | 'excavations', input: NewEntity<EnclosureV2> | NewEntity<TerrainExcavationV2>) {
+    return this.edit(input, doc => {
+      if (!canAssignLayer(doc, input.layerId)) return this.fail('目标图层不存在或已锁定')
+      const id = this.entityId(doc, key === 'excavations' ? 'excavation' : 'enclosure', input.id)
+      if (!id) return this.fail('该空间 ID 已存在')
+      const entity = inferredHost(doc, { ...input, id })
+      const next = 'polygonMm' in entity ? this.encloseFloorPoints(doc, input.floorId, entity.polygonMm) : doc
+      return { doc: { ...next, [key]: [...doc[key] ?? [], entity] }, result: id }
+    })
+  }
+
+  private editSpace(key: 'excavations' | 'enclosures' | 'cameraViewpoints', id: Id,
+    patch: Partial<TerrainExcavationV2 | EnclosureV2 | CameraViewpointV2> | null) {
+    return this.change(patch, doc => {
+      const list = doc[key]
+      const row = list?.find(item => item.id === id)
+      if (!list || !row) return this.fail('找不到空间对象')
+      if (patch && (changesSpace(row, patch) || ('floorId' in patch && patch.floorId !== row.floorId))) {
+        return this.fail(SPACE_TRANSFER_REQUIRED)
+      }
+      if (patch && 'layerId' in patch && !canAssignLayer(doc, patch.layerId)) return this.fail('目标图层不存在或已锁定')
+      const result = { ...doc, [key]: patch ? list.map(item => item.id === id ? { ...item, ...patch, id } : item)
+        : list.filter(item => item.id !== id) }
+      if (!patch && doc.opening3D?.kind === 'viewpoint' && doc.opening3D.viewpointId === id) delete result.opening3D
+      if (patch && 'polygonMm' in patch && patch.polygonMm) {
+        return this.encloseFloorPoints(result, patch.floorId ?? row.floorId, patch.polygonMm)
+      }
+      return result
+    })
+  }
+
+  addExcavation(input: NewEntity<TerrainExcavationV2>) {
+    return this.addSpace('excavations', input)
+  }
+
+  updateExcavation(id: Id, patch: Partial<Omit<TerrainExcavationV2, 'id'>>) {
+    return this.editSpace('excavations', id, patch)
+  }
+
+  deleteExcavation(id: Id) {
+    return this.editSpace('excavations', id, null)
+  }
+
+  addEnclosure(input: NewEntity<EnclosureV2>) {
+    return this.addSpace('enclosures', input)
+  }
+
+  updateEnclosure(id: Id, patch: Partial<Omit<EnclosureV2, 'id'>>) {
+    return this.editSpace('enclosures', id, patch)
+  }
+
+  deleteEnclosure(id: Id) {
+    return this.editSpace('enclosures', id, null)
+  }
+
+  addCameraViewpoint(input: Omit<NewEntity<CameraViewpointV2>, 'visibility'> & { visibility?: Visibility }) {
+    return this.edit(input, doc => {
+      const id = this.entityId(doc, 'viewpoint', input.id)
+      if (!id) return this.fail('该机位 ID 已存在')
+      const camera = { ...input, id, visibility: input.visibility ?? 'gm' }
+      return { doc: { ...doc, cameraViewpoints: [...doc.cameraViewpoints ?? [], camera] }, result: id }
+    })
+  }
+
+  updateCameraViewpoint(id: Id, patch: Partial<Omit<CameraViewpointV2, 'id'>>) {
+    return this.editSpace('cameraViewpoints', id, patch)
+  }
+
+  deleteCameraViewpoint(id: Id) {
+    return this.editSpace('cameraViewpoints', id, null)
+  }
+
+  setOpening3D(opening: Opening3DV2 | null) {
+    return this.change(opening, doc => {
+      const next = { ...doc }
+      if (opening) next.opening3D = opening
+      else delete next.opening3D
+      return next
+    })
+  }
+
+  setEntitySpace(key: SpaceMemberCollection, id: Id, spaceId: Id | null) {
+    return this.change({ key, id, spaceId }, doc => moveToSpace(doc, key, id, spaceId))
   }
 
   addRoom(input: AddRoomInput): { roomId: Id; buildingId: Id } | null {
@@ -1203,18 +1337,19 @@ export class WorldStore {
     })
   }
 
-  addWall(input: WallDimensions & { floorId: Id; startMm: PointMm; endMm: PointMm; layerId?: Id }): Id | null {
+  addWall(input: WallDimensions & { floorId: Id; startMm: PointMm; endMm: PointMm; layerId?: Id }, site?: Id | null): Id | null {
     return this.edit(input, doc => {
       const floor = doc.floors.find(candidate => candidate.id === input.floorId)
       if (!floor || !canAssignLayer(doc, input.layerId)) return null
       const id = createWorldIdAllocator(doc, this.reservedIds)('wall')
       const wall = standaloneWall(id, floor, input.startMm, input.endMm, input)
       if (input.layerId !== undefined) wall.layerId = input.layerId
-      return { doc: this.encloseFloorPoints({ ...doc, walls: [...doc.walls, wall] }, wall.floorId, [wall.startMm, wall.endMm]), result: id }
+      return { doc: this.encloseFloorPoints({ ...doc, walls: [...doc.walls, wall] }, wall.floorId, [wall.startMm, wall.endMm]),
+        result: id, sites: constructionSites(site, id) }
     })
   }
 
-  addWallChain(input: WallDimensions & { floorId: Id; pointsMm: readonly PointMm[]; layerId?: Id }): Id[] {
+  addWallChain(input: WallDimensions & { floorId: Id; pointsMm: readonly PointMm[]; layerId?: Id }, site?: Id | null): Id[] {
     return this.edit(input, doc => {
       const floor = doc.floors.find(candidate => candidate.id === input.floorId)
       if (!floor || !canAssignLayer(doc, input.layerId)) return null
@@ -1226,7 +1361,8 @@ export class WorldStore {
         if (input.layerId !== undefined) wall.layerId = input.layerId
         return wall
       })
-      return { doc: this.encloseFloorPoints({ ...doc, walls: [...doc.walls, ...walls] }, floor.id, points), result: walls.map(wall => wall.id) }
+      const ids = walls.map(wall => wall.id)
+      return { doc: this.encloseFloorPoints({ ...doc, walls: [...doc.walls, ...walls] }, floor.id, points), result: ids, sites: constructionSites(site, ids) }
     }) ?? []
   }
 
@@ -1722,8 +1858,14 @@ export class WorldStore {
     })
   }
 
-  addTerrainArea(input: NewEntity<TerrainAreaV2>): Id | null {
-    return this.addOnFloor('terrainAreas', 'terrain', input, area => area.polygonMm)
+  addTerrainArea(input: NewEntity<TerrainAreaV2>, site?: Id | null): Id | null {
+    const natural = !input.townSurface && typeof input.material === 'string'
+      && (input.material.startsWith('ground-') || input.material === 'dirt-floor')
+    if (input.kind === 'ground' && natural && !input.groundSupport && !input.spaceId && !site
+      && this.getSnapshot().floors.find(f => f.id === input.floorId)?.terrainDomain === 'patches') {
+      input = { ...input, groundSupport: { mode: 'auto' } }
+    }
+    return this.addOnFloor('terrainAreas', 'terrain', input, area => area.polygonMm, site)
   }
 
   /** A shoreline can split into multiple water polygons around islands. Undo them together. */
@@ -1742,6 +1884,9 @@ export class WorldStore {
       const index = doc.terrainAreas.findIndex(area => area.id === id && area.kind === 'water')
       const area = doc.terrainAreas[index]
       if (!area || area.visibility !== 'public' || isLayerLocked(doc, area.layerId) || isLayerHidden(doc.layers, area.layerId)) return null
+      if (heightfield && !matchesConstructionSite(area, null, doc.excavations)) {
+        return this.fail('洞内水域不能改变山体地表，请调整洞底或水位。')
+      }
       const fluid: FluidSettingsV2 = area.fluid ?? { liquid: 'water', mode: 'still', bank: 'auto' }
       const elevationMm = Math.min(area.elevationMm, surfaceElevationMm - depthMm)
       const next = { ...area, elevationMm, fluid: { ...fluid, surfaceElevationMm, depthMm } }
@@ -1762,6 +1907,7 @@ export class WorldStore {
       const index = doc.terrainAreas.findIndex(area => area.id === id)
       if (index < 0) return this.fail('找不到指定的地形区域')
       const before = doc.terrainAreas[index]
+      if (changesSpace(before, patch)) return this.fail(SPACE_TRANSFER_REQUIRED)
       if (isLayerLocked(doc, before.layerId)) return this.fail('目标图层已锁定，无法修改')
       if (!canAssignLayer(doc, normalized.layerId)) return this.fail('目标图层不存在或已锁定')
       const merged = mergeAssets(doc.assets, assets)
@@ -1834,11 +1980,17 @@ export class WorldStore {
     return this.deleteEntity('terrainAreas', id)
   }
 
-  addPath(input: NewEntity<PathV2>): Id | null {
-    return this.addOnFloor('paths', 'path', input, path => path.centerlineMm)
+  addPath(input: NewEntity<PathV2>, site?: Id | null): Id | null {
+    return this.addOnFloor('paths', 'path', input, path => path.centerlineMm, site)
   }
 
-  addGradedRoad(input: NewEntity<PathV2>, heightfield: TerrainHeightfieldV2): Id | null {
+  addGradedRoad(input: NewEntity<PathV2>, heightfield: TerrainHeightfieldV2, site?: Id | null): Id | null {
+    const space = input.spaceId ?? site
+    if (site || this.getSnapshot().excavations?.some(c => c.floorId === input.floorId &&
+      (space === undefined ? footprintInside(input.centerlineMm, c.polygonMm, false) : c.id === space))) {
+      // The road belongs on the tunnel floor. Never grade the rock above it.
+      return input.kind === 'road' ? this.addPath(input, site) : null
+    }
     return this.edit({ input, heightfield }, doc => {
       if (!heightfield || input.kind !== 'road' || input.visibility !== 'public' || !canAssignLayer(doc, input.layerId)
         || isLayerHidden(doc.layers, input.layerId) || !doc.floors.some(f => f.id === input.floorId)) return null
@@ -1846,7 +1998,7 @@ export class WorldStore {
       if (!id) return null
       const floors = doc.floors.map(f => f.id === input.floorId ? withFloorHeightfield(f, heightfield) : f)
       const next = { ...doc, floors, paths: [...doc.paths, { ...input, id }] }
-      return { doc: this.encloseFloorPoints(next, input.floorId, input.centerlineMm), result: id }
+      return { doc: this.encloseFloorPoints(next, input.floorId, input.centerlineMm), result: id, sites: constructionSites(site, id) }
     })
   }
 
@@ -1861,6 +2013,7 @@ export class WorldStore {
       const index = doc.paths.findIndex(path => path.id === id)
       if (index < 0) return this.fail('找不到指定的路径')
       const before = doc.paths[index]
+      if (changesSpace(before, patch)) return this.fail(SPACE_TRANSFER_REQUIRED)
       if (isLayerLocked(doc, before.layerId)) return this.fail('目标图层已锁定，无法修改')
       if (!canAssignLayer(doc, normalized.layerId)) return this.fail('目标图层不存在或已锁定')
       const merged = mergeAssets(doc.assets, assets)
@@ -1903,7 +2056,7 @@ export class WorldStore {
     return this.deleteEntity('paths', id)
   }
 
-  addProp(input: NewEntity<PropV2>, asset?: EmbeddedAssetV2): Id | null {
+  addProp(input: NewEntity<PropV2>, asset?: EmbeddedAssetV2, site?: Id | null): Id | null {
     return this.edit({ input, asset }, doc => {
       if (!doc.floors.some(floor => floor.id === input.floorId) || !roomExistsOnFloor(doc, input.roomId, input.floorId)) return null
       if (!canAssignLayer(doc, input.layerId)) return null
@@ -1921,13 +2074,13 @@ export class WorldStore {
         }
       }
       const id = this.entityId({ ...doc, assets }, 'prop', input.id)
-      return id ? { doc: { ...doc, props: [...doc.props, { ...prop, id }], assets }, result: id } : null
+      return id ? { doc: { ...doc, props: [...doc.props, { ...prop, id }], assets }, result: id, sites: constructionSites(site, id) } : null
     })
   }
 
   placeMapToken(input: MapTokenPlacementV2 & {
     floorId: Id; positionMm: PointMm; layerId?: Id; elevationMm?: number; rotationDeg?: number; visibility?: Visibility
-  }): Id | null {
+  }, site?: Id | null): Id | null {
     return this.edit(input, doc => {
       const floor = doc.floors.find(floor => floor.id === input.floorId)
       if (!floor || !canAssignLayer(doc, input.layerId)) return null
@@ -1949,7 +2102,8 @@ export class WorldStore {
 
       const pose = appearance.poses.find(pose => pose.id === appearance.poseId)!
       const positionMm = roundPointMm(input.positionMm)
-      const room = doc.rooms.findLast(room => room.floorId === floor.id && pointInPolygonMm(positionMm, room.polygonMm))
+      const room = doc.rooms.findLast(room => room.floorId === floor.id && matchesConstructionSite(room, site, doc.excavations)
+        && pointInPolygonMm(positionMm, room.polygonMm))
       const id = this.entityId({ ...doc, assets }, 'prop')!
       const prop: PropV2 = {
         id, floorId: floor.id, name: input.name, category: 'generic', layer: 'object', volumeKind: 'flat',
@@ -1958,7 +2112,7 @@ export class WorldStore {
         visibility: room?.visibility === 'gm' ? 'gm' : (input.visibility ?? 'public'),
         sizeMm: pose.sizeMm, modelAssetId: pose.modelAssetId, textureAssetId: pose.textureAssetId, token,
       }
-      return { doc: { ...doc, props: [...doc.props, prop], assets }, result: id }
+      return { doc: { ...doc, props: [...doc.props, prop], assets }, result: id, sites: constructionSites(site, id) }
     })
   }
 
@@ -1988,7 +2142,7 @@ export class WorldStore {
     })
   }
 
-  addPropsBatch(inputs: readonly NewEntity<PropV2>[], options?: { requireAll?: boolean }): Id[] {
+  addPropsBatch(inputs: readonly NewEntity<PropV2>[], options?: { requireAll?: boolean; site?: Id | null }): Id[] {
     return this.edit(inputs, doc => {
       const floors = new Map(doc.floors.map(floor => [floor.id, floor]))
       const rooms = new Map(doc.rooms.filter(r => r.purpose !== 'district-exterior').map(room => [room.id, room.floorId]))
@@ -2011,7 +2165,8 @@ export class WorldStore {
       // Allocate after validating explicit IDs so a generated ID cannot displace a later valid item.
       const allocate = createWorldIdAllocator(doc, reserved)
       const props = accepted.map(({ prop, requestedId }) => ({ ...prop, id: requestedId ?? allocate('prop') }))
-      return { doc: { ...doc, props: [...doc.props, ...props] }, result: props.map(prop => prop.id) }
+      const ids = props.map(prop => prop.id)
+      return { doc: { ...doc, props: [...doc.props, ...props] }, result: ids, sites: constructionSites(options?.site, ids) }
     }) ?? []
   }
 
@@ -2021,6 +2176,7 @@ export class WorldStore {
     const index = doc.props.findIndex(prop => prop.id === propId)
     if (index < 0) return this.failFalse('找不到指定的道具')
     const before = doc.props[index]
+    if (changesSpace(before, patch)) return this.failFalse(SPACE_TRANSFER_REQUIRED)
     if (isLayerLocked(doc, before.layerId)) return this.failFalse('目标图层已锁定，无法修改')
     try {
       assertSafeJsonKeys(patch)
@@ -2059,11 +2215,13 @@ export class WorldStore {
       this.lastError = formatStoreError(error)
       throw error
     }
-    prop = deleteNullFields(prop, [
-      'packAssetId', 'modelVariant', 'tint', 'textureAssetId', 'sideTextureAssetId', 'modelAssetId',
-    ])
+      // Imported objects may already store explicit nulls. Normalizing them
+      // during a drag turns a transform into a model edit and breaks batching.
+      for (const key of ['packAssetId', 'modelVariant', 'tint', 'textureAssetId', 'sideTextureAssetId', 'modelAssetId'] as const) {
+        if (patch[key] === null) delete prop[key]
+      }
     // On an automatically lit lamp, absence means 'use the pack light'.
-    if (prop.glow === null && propModuleKind(prop) !== 'lamp') delete prop.glow
+      if (prop.glow === null && (patch.glow === null || propModuleKind(before) === 'lamp') && propModuleKind(prop) !== 'lamp') delete prop.glow
     if (!before.token) delete prop.token
     if (before.token?.appearance && (before.modelAssetId !== prop.modelAssetId || before.textureAssetId !== prop.textureAssetId)) {
       return this.failFalse('棋子外观模型与贴图不可单独替换')
@@ -2100,8 +2258,8 @@ export class WorldStore {
     return this.deleteEntity('props', propId)
   }
 
-  addLight(input: NewEntity<LightV2>): Id | null {
-    return this.addOnFloor('lights', 'light', input)
+  addLight(input: NewEntity<LightV2>, site?: Id | null): Id | null {
+    return this.addOnFloor('lights', 'light', input, undefined, site)
   }
 
   updateLight(id: Id, patch: Partial<Omit<LightV2, 'id' | 'floorId'>>): boolean {
@@ -2112,23 +2270,24 @@ export class WorldStore {
     return this.deleteEntity('lights', id)
   }
 
-  addPrivacyMask(input: { floorId: Id; polygonMm: PointMm[]; preservePublicRooms?: boolean; layerId?: Id }): Id | null {
+  addPrivacyMask(input: Omit<PrivacyMaskV2, 'id' | 'preservePublicRooms'> & { preservePublicRooms?: boolean }, site?: Id | null): Id | null {
     return this.edit(input, doc => {
       if (!doc.floors.some(floor => floor.id === input.floorId) || !canAssignLayer(doc, input.layerId)) return this.fail('楼层或图层无效')
       const id = createWorldIdAllocator(doc, this.reservedIds)('mask')
       const mask = { id, floorId: input.floorId, polygonMm: input.polygonMm, preservePublicRooms: input.preservePublicRooms ?? true,
+        ...pickPatch(input, ['bottomElevationMm', 'topElevationMm', 'spaceId']),
         ...(input.layerId !== undefined && { layerId: input.layerId }) }
-      return { doc: { ...doc, privacyMasks: [...doc.privacyMasks, mask] }, result: id }
+      return { doc: { ...doc, privacyMasks: [...doc.privacyMasks, mask] }, result: id, sites: constructionSites(site, id) }
     })
   }
 
-  updatePrivacyMask(id: Id, patch: Partial<Pick<PrivacyMaskV2, 'preservePublicRooms'>> & { layerId?: Id | null }): boolean {
+  updatePrivacyMask(id: Id, patch: Partial<Pick<PrivacyMaskV2, 'preservePublicRooms' | 'bottomElevationMm' | 'topElevationMm'>> & { layerId?: Id | null }): boolean {
     return this.change(patch, doc => {
       const index = doc.privacyMasks.findIndex(mask => mask.id === id)
       if (index < 0) return this.fail('找不到指定的隐私遮罩')
       const before = doc.privacyMasks[index]
       if (isLayerLocked(doc, before.layerId)) return this.fail('目标图层已锁定，无法修改')
-      let next: PrivacyMaskV2 = before
+      let next: PrivacyMaskV2 = { ...before, ...pickPatch(patch, ['bottomElevationMm', 'topElevationMm']) }
       if (Object.hasOwn(patch, 'preservePublicRooms') && patch.preservePublicRooms !== undefined) {
         next = { ...next, preservePublicRooms: patch.preservePublicRooms }
       }
@@ -2150,8 +2309,8 @@ export class WorldStore {
     return this.deleteEntity('privacyMasks', id)
   }
 
-  addNote(input: NewEntity<NoteV2>): Id | null {
-    return this.addOnFloor('notes', 'note', input)
+  addNote(input: NewEntity<NoteV2>, site?: Id | null): Id | null {
+    return this.addOnFloor('notes', 'note', input, undefined, site)
   }
 
   updateNote(id: Id, patch: Partial<Omit<NoteV2, 'id' | 'floorId'>>): boolean {

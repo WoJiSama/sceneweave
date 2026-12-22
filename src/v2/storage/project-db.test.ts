@@ -53,6 +53,29 @@ describe('map directory storage', () => {
     expect((await storage.loadProject(first.id))?.name).toBe(first.name)
   })
 
+  it('runs conflict validation off thread for large heightfields even after the last terrain is removed', async () => {
+    useDatabase()
+    const storage = createProjectStorage()
+    const doc = createBlankWorld({ widthMm: 48000, heightMm: 48000 })
+    doc.floors[0].heightfield = { originMm: { x: 0, y: 0 }, cellSizeMm: 500, cols: 97, rows: 97,
+      rleMm: Array.from({ length: 97 * 97 }, (_, i) => [1, i % 2]).flat() }
+    const original = new WorldStore(doc).getSnapshot()
+    const cleared = new WorldStore({ ...createBlankWorld(), id: doc.id }).getSnapshot()
+    const terminate = vi.fn()
+    const save = vi.spyOn(storage, 'saveProject')
+    vi.stubGlobal('Worker', class {
+      onmessage?: (event: { data: SnapshotReply }) => void
+      terminate = terminate
+      constructor() { queueMicrotask(() => this.onmessage?.({ data: { status: 'ready' } })) }
+      postMessage() { queueMicrotask(() => this.onmessage?.({ data: { status: 'conflict' } })) }
+    })
+    for (const [next, previous] of [[original, null], [cleared, original]] as const) {
+      await expect(saveEditorSnapshot(storage, next, null, previous)).rejects.toBeInstanceOf(ProjectSaveConflictError)
+    }
+    expect(terminate).toHaveBeenCalledTimes(2)
+    expect(save).not.toHaveBeenCalled()
+  })
+
   it('keeps miniature drafts at root and detaches older drafts when deleting an empty map folder', async () => {
     const indexedDB = useDatabase()
     const storage = createProjectStorage()

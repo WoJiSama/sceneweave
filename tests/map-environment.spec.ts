@@ -13,6 +13,7 @@ const slider = (page: Page, name: string) => page.getByRole('slider', { name, ex
 async function openRiverside(page: Page) {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('.sw-showcase-item').filter({ hasText: '溪岸巡林补给站' }).locator('button').first().click()
   await expect(button(page, '2D 环境动态')).toBeVisible()
   await button(page, '适应画布').click()

@@ -1,5 +1,5 @@
 import type * as THREE from 'three'
-import type { WorldViewV2 } from '@sceneweave/core'
+import type { SpatialQueryV2, WorldPointMm, WorldViewV2 } from '@sceneweave/core'
 import { compileColliders, createTerrainProvider } from '@sceneweave/terrain'
 import {
   computeFogOfWarGrid, defaultPhysics, eyeHeight, insetCoordinate, overlapsFootprint, resolveCharacterMove,
@@ -7,6 +7,8 @@ import {
 } from './physics.js'
 import { walkthroughSchema, type WalkthroughState } from './model.js'
 import { previewFor } from './preview.js'
+import { cameraReach, resolveArrival, resolveSpatialMove, spatialSpawn, toMillimetres, walkBounds } from './spatial-motion.js'
+import { spatialSight } from './spatial-sight.js'
 
 export { previewFor, resetExplored } from './preview.js'
 
@@ -21,12 +23,17 @@ export interface Walkthrough3DContext {
   readonly view: WorldViewV2 | null
   readonly state: WalkthroughState | undefined
   readonly getLighting?: () => FloorLighting | undefined
+  readonly getSpatialQuery?: () => SpatialQueryV2 | undefined
+  readonly getArrivalFeetMm?: () => WorldPointMm | undefined
+  readonly getArrivalRevision?: () => number
   readonly stampGrass?: (xM: number, yM: number, zM: number, radiusM?: number, fromX?: number, fromZ?: number) => void
 }
 
-function collisionWorld(view: WorldViewV2) {
+function collisionWorld(view: WorldViewV2, query?: SpatialQueryV2) {
+  if (query && query.audience !== view.audience) throw new Error('漫游查询与当前受众不匹配。')
   const terrain = createTerrainProvider(view)
-  return { terrain, bounds: terrain.getBounds(), colliders: compileColliders(view, { terrain }) }
+  return { terrain, query, bounds: query ? walkBounds(query) : terrain.getBounds(),
+    colliders: query ? [] : compileColliders(view, { terrain }) }
 }
 type CollisionWorld = ReturnType<typeof collisionWorld>
 
@@ -199,7 +206,7 @@ const fragmentShader = `
     #include <colorspace_fragment>
   }`
 
-function createFog(t: typeof THREE, { bounds, terrain, colliders }: CollisionWorld) {
+function createFog(t: typeof THREE, { bounds, terrain, colliders, query }: CollisionWorld, elevationMm: number) {
   const { minX, minZ, maxX, maxZ } = bounds, width = maxX - minX, depth = maxZ - minZ
   const group = new t.Group()
   group.name = 'walkthrough-fog'
@@ -213,7 +220,8 @@ function createFog(t: typeof THREE, { bounds, terrain, colliders }: CollisionWor
   const positions = geometry.getAttribute('position')
   for (let i = 0; i < positions.count; i++) {
     const x = insetCoordinate(positions.getX(i), minX, maxX, 0), z = insetCoordinate(positions.getZ(i), minZ, maxZ, 0)
-    positions.setY(i, terrain.getHeightAt(x, z))
+    const support = query?.supportBelow({ x: 1000 * x, y: 1000 * z, elevationMm }, { maxRiseMm: 450 })
+    positions.setY(i, query ? (support?.pointMm.elevationMm ?? elevationMm) / 1000 : terrain.getHeightAt(x, z))
   }
   // Raise the surrounding grid corners over solid silhouettes so travel cameras see mist on their approaching faces.
   const cellX = (width + 16) / segments, cellZ = (depth + 16) / segments
@@ -240,7 +248,10 @@ function createFog(t: typeof THREE, { bounds, terrain, colliders }: CollisionWor
     group.add(plane)
     return material
   })
-  return { group, clock, configure(state: WalkthroughState) {
+  return { group, clock, clear() {
+    rgba.fill(0)
+    texture.needsUpdate = true
+  }, configure(state: WalkthroughState) {
     memory.value = Number(state.fowMode === 'warcraft')
     // The orbit preview projects sight over the whole map, including roofs above the cloud bands.
     // At walking height the depth buffer keeps nearby opaque scenery in front of distant mist.
@@ -267,10 +278,15 @@ export function mount3d(ctx: Walkthrough3DContext) {
   let yaw = 0, pitch = 0, heading = 0, facing = 0, stride = 0, bob = 0
   let avatar: ReturnType<typeof createAvatar> | undefined, fog: ReturnType<typeof createFog> | undefined
   let explored: Uint8Array | undefined, lastSight: { x: number; y: number; z: number; radius: number; blocked: boolean } | undefined
+  let sight: ReturnType<typeof spatialSight> | undefined, arrivalRevision: number | undefined
+  let sightBudget = 24
+  let boom: { query: SpatialQueryV2; x: number; y: number; z: number; yaw: number; angle: number;
+    near: number; aspect: number; fov: number; reach: number } | undefined
+  let freeSupport: { query: SpatialQueryV2; x: number; z: number; targetY: number; y: number } | undefined
 
   function leaveWalk(hostReframed = false) {
     if (!saved) return
-    input?.dispose(); input = undefined; body = undefined; lastSight = undefined
+    input?.dispose(); input = undefined; body = undefined; lastSight = undefined; sight = undefined; boom = undefined
     if (avatar) avatar.group.visible = false
     if (!hostReframed) {
       camera.position.copy(saved.position); camera.quaternion.copy(saved.rotation); controls.target.copy(saved.target)
@@ -280,12 +296,18 @@ export function mount3d(ctx: Walkthrough3DContext) {
     saved = undefined
   }
   function enterWalk() {
-    if (saved || !world) return
+    if (saved || !world || !view) return
+    const query = world.query
+    const arrival = query && ctx.getArrivalFeetMm?.()
+    arrivalRevision = ctx.getArrivalRevision?.()
+    body = query ? (arrival ? resolveArrival(query, arrival) : undefined)
+      ?? spatialSpawn(query, controls.target, view.floor.elevationMm) : spawnCharacter(world, controls.target)
+    // A blank high-altitude storey may have no physical surface at all.
+    if (!body) return
     saved = { position: camera.position.clone(), rotation: camera.quaternion.clone(), target: controls.target.clone(), fov: camera.fov, enabled: controls.enabled }
     controls.enabled = false
     camera.getWorldDirection(direction)
     yaw = Math.atan2(-direction.x, -direction.z); pitch = 0; heading = facing = yaw; stride = 0; bob = 0
-    body = spawnCharacter(world, controls.target)
     input = listenToInput(ctx.renderer.domElement, (dx, dy) => {
       yaw -= dx * 0.005
       pitch = Math.max(-1.32, Math.min(1.32, pitch - dy * 0.004))
@@ -293,8 +315,27 @@ export function mount3d(ctx: Walkthrough3DContext) {
   }
   function pose(dt: number) {
     if (!world || !body || !input) return
+    const { query } = world
+    const revision = query && ctx.getArrivalRevision?.()
+    if (query && revision !== arrivalRevision) {
+      arrivalRevision = revision
+      const feet = ctx.getArrivalFeetMm?.()
+      const landed = feet && resolveArrival(query, feet)
+      if (landed) {
+        body = landed
+        stride = bob = 0
+        sight = undefined; lastSight = undefined; explored = undefined
+        fog?.dispose(); fog = undefined
+        if (settings.fowEnabled) {
+          fog = createFog(t, world, landed.y * 1000)
+          scene.add(fog.group)
+          fog.configure(settings)
+        }
+      }
+    }
     const before = body
-    if (dt > 0) body = resolveCharacterMove(body, input.read(yaw), dt, world.terrain, world.colliders)
+    if (dt > 0) body = query ? resolveSpatialMove(body, input.read(yaw), dt, query)
+      : resolveCharacterMove(body, input.read(yaw), dt, world.terrain, world.colliders)
     const { x, y, z } = body, dx = x - before.x, dz = z - before.z, distance = Math.hypot(dx, dz)
     if (body.grounded && distance > 1e-6) ctx.stampGrass?.(x, y, z, defaultPhysics.radius, before.x, before.z)
     stride += distance * 8
@@ -310,10 +351,20 @@ export function mount3d(ctx: Walkthrough3DContext) {
     } else {
       if (avatar) { avatar.group.position.set(x, y, z); avatar.group.rotation.y = facing }
       aim.set(x, y + 1.20, z)
-      const angle = Math.max(0.12, Math.min(1.36, 0.36 - pitch))
+      const angle = Math.max(query ? -1.22 : 0.12, Math.min(1.36, 0.36 - pitch))
       direction.set(Math.sin(yaw) * Math.cos(angle), Math.sin(angle), Math.cos(yaw) * Math.cos(angle))
       ray.set(aim, direction)
       let distanceToCamera = 3.8
+      if (query) {
+        // Particle or clock updates do not move an idle camera. Reuse the
+        // swept boom only for the exact same audience, projection and pose.
+        const { near, aspect, fov } = camera
+        if (!boom || boom.query !== query || boom.x !== x || boom.y !== y || boom.z !== z || boom.yaw !== yaw
+          || boom.angle !== angle || boom.near !== near || boom.aspect !== aspect || boom.fov !== fov) {
+          boom = { query, x, y, z, yaw, angle, near, aspect, fov, reach: cameraReach(query, aim, direction, near, aspect, fov) }
+        }
+        distanceToCamera = boom.reach
+      }
       for (const b of world.colliders) {
         const reach = distanceToCamera + 0.09
         if (b.minX > x + reach || b.maxX < x - reach || b.minZ > z + reach || b.maxZ < z - reach) continue
@@ -321,17 +372,38 @@ export function mount3d(ctx: Walkthrough3DContext) {
         if (ray.intersectBox(box, hit)) distanceToCamera = Math.min(distanceToCamera, Math.max(0.06, hit.distanceTo(aim) - 0.04))
       }
       camera.position.copy(aim).addScaledVector(direction, distanceToCamera)
-      camera.position.y = Math.max(camera.position.y, world.terrain.getGroundHeightAt(camera.position.x, camera.position.z) + 0.15)
+      if (!query) camera.position.y = Math.max(camera.position.y, world.terrain.getGroundHeightAt(camera.position.x, camera.position.z) + 0.15)
+      else if (avatar) avatar.group.visible = distanceToCamera > .5
       camera.lookAt(aim)
     }
     controls.target.copy(aim); camera.updateMatrixWorld()
   }
   function refreshSight() {
     if (!world || !fog) return
-    const { bounds, terrain, colliders } = world
+    const { bounds, terrain, colliders, query } = world
     const x = body?.x ?? insetCoordinate(controls.target.x, bounds.minX, bounds.maxX, 0)
     const z = body?.z ?? insetCoordinate(controls.target.z, bounds.minZ, bounds.maxZ, 0)
-    const y = body?.y ?? (lastSight && x === lastSight.x && z === lastSight.z ? lastSight.y : terrain.getHeightAt(x, z))
+    if (query && !body && (!freeSupport || freeSupport.query !== query || x !== freeSupport.x || z !== freeSupport.z
+      || controls.target.y !== freeSupport.targetY)) {
+      const support = query.supportBelow(toMillimetres({ x, y: controls.target.y, z }), { maxRiseMm: 450 })
+      freeSupport = { query, x, z, targetY: controls.target.y, y: (support?.pointMm.elevationMm ?? view?.floor.elevationMm ?? 0) / 1000 }
+    }
+    const y = body?.y ?? freeSupport?.y ?? (lastSight && x === lastSight.x && z === lastSight.z ? lastSight.y : terrain.getHeightAt(x, z))
+    if (query && settings.blockSight) {
+      if (lastSight && !sight && lastSight.radius === settings.visionRadiusM && lastSight.blocked &&
+        Math.hypot(x - lastSight.x, z - lastSight.z) < .055 && Math.abs(y - lastSight.y) < .06) return
+      if (!sight || sight.frame.radiusM !== settings.visionRadiusM) {
+        sight = spatialSight(query, { bounds, resolution: fogResolution, viewerX: x, viewerY: y, viewerZ: z, radiusM: settings.visionRadiusM })
+      }
+      const frame = sight.frame
+      const grid = sight.advance(sightBudget, explored)
+      if (!grid) return
+      explored = grid.explored; fog.upload(grid.visible, explored)
+      lastSight = { x: frame.viewerX, y: frame.viewerY, z: frame.viewerZ, radius: frame.radiusM, blocked: true }
+      sight = undefined
+      return
+    }
+    sight = undefined
     if (lastSight && x === lastSight.x && y === lastSight.y && z === lastSight.z && settings.visionRadiusM === lastSight.radius &&
         settings.blockSight === lastSight.blocked) return
     const grid = computeFogOfWarGrid({ bounds, resolution: fogResolution, viewerX: x, viewerY: y, viewerZ: z,
@@ -344,10 +416,21 @@ export function mount3d(ctx: Walkthrough3DContext) {
     settings = { ...base, ...previewFor(view).local }
     const lighting = ctx.getLighting?.()
     if (avatar && avatar.lighting !== lighting) { avatar.dispose(); avatar = undefined }
-    if (reset) { explored = undefined; lastSight = undefined }
+    if (reset) { explored = undefined; lastSight = undefined; sight = undefined; fog?.clear() }
+    const query = settings.cameraMode !== 'free' || settings.fowEnabled ? ctx.getSpatialQuery?.() : undefined
+    if (world?.query !== query) {
+      world = undefined; fog?.dispose(); fog = undefined; sight = undefined
+      lastSight = undefined; explored = undefined; boom = undefined; freeSupport = undefined
+    }
     if (!world && (settings.cameraMode !== 'free' || settings.fowEnabled)) {
-      world = collisionWorld(view)
-      if (body) {
+      world = collisionWorld(view, query)
+      if (body && query) {
+        const feet = toMillimetres(body)
+        if (!resolveArrival(query, feet)) {
+          body = spatialSpawn(query, body, view.floor.elevationMm)
+          if (!body) leaveWalk()
+        }
+      } else if (body) {
         const { x, y, z } = body
         if (!world.terrain.isInsidePlayable(x, z) || world.colliders.some(b => b.kind === 'solid' && b.maxY > y &&
             b.minY < y + defaultPhysics.height && overlapsFootprint(x, z, b, defaultPhysics.radius))) body = spawnCharacter(world, body)
@@ -356,6 +439,7 @@ export function mount3d(ctx: Walkthrough3DContext) {
     if (settings.cameraMode === 'free') leaveWalk()
     else {
       enterWalk()
+      if (!body) return
       const third = settings.cameraMode === 'third', fov = third ? 54 : 62
       if (camera.fov !== fov) { camera.fov = fov; camera.updateProjectionMatrix() }
       if (third && !avatar) { avatar = createAvatar(t, lighting); scene.add(avatar.group) }
@@ -363,10 +447,13 @@ export function mount3d(ctx: Walkthrough3DContext) {
       pose(0)
     }
     if (settings.fowEnabled && world) {
-      if (!fog) { fog = createFog(t, world); scene.add(fog.group); lastSight = undefined }
+      if (!fog) {
+        fog = createFog(t, world, body ? body.y * 1000 : view.floor.elevationMm)
+        scene.add(fog.group); lastSight = undefined; sight = undefined
+      }
       fog.configure(settings)
       refreshSight()
-    } else if (fog) { fog.dispose(); fog = undefined; lastSight = undefined }
+    } else if (fog) { fog.dispose(); fog = undefined; lastSight = undefined; sight = undefined }
   }
   function sync(next: WorldViewV2, state: WalkthroughState | undefined) {
     if (disposed) return
@@ -380,7 +467,8 @@ export function mount3d(ctx: Walkthrough3DContext) {
       // The engine frames a newly loaded floor before syncing its layers.
       if (changedScope) leaveWalk(changedFloor && controls.target.distanceToSquared(aim) > 1e-8)
       if (changedScope || changedBounds || (world && view && !sameGeometry(view, next))) {
-        world = undefined; fog?.dispose(); fog = undefined; lastSight = undefined
+        world = undefined; fog?.dispose(); fog = undefined; lastSight = undefined; sight = undefined
+        boom = undefined; freeSupport = undefined
       }
       unsubscribe?.(); view = next; unsubscribe = previewFor(view).subscribe(configure)
     }
@@ -392,13 +480,15 @@ export function mount3d(ctx: Walkthrough3DContext) {
     disposed = true
     unsubscribe?.(); unsubscribe = undefined
     leaveWalk(); avatar?.dispose(); fog?.dispose()
-    avatar = undefined; fog = undefined; world = undefined; view = null; explored = undefined
+    avatar = undefined; fog = undefined; world = undefined; view = null; explored = undefined; sight = undefined
+    boom = undefined; freeSupport = undefined
   }
   if (ctx.view) {
     try { sync(ctx.view, ctx.state) } catch (error) { dispose(); throw error }
   }
   return { preservesStaticMeshes: true, sync, dispose, update(dt: number, elapsed: number) {
     if (disposed) return
+    if (world?.query && dt > 0) sightBudget = dt > .035 ? 12 : dt > .021 ? 20 : 32
     pose(dt)
     if (fog) { fog.clock.value = elapsed; refreshSight() }
   } }

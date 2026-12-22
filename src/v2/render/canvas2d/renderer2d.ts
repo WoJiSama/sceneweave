@@ -4,10 +4,11 @@ import type {
   ArtStyle2D, BoundsMm, DerivedJunctionV2, EmbeddedAssetV2, Id, MaterialCategory, NaturalSurfaceStrokeV2, OpeningV2, PathSectionMm, PathV2, PointMm,
   PropCategory, PropGlowV2, PropV2, ResolvedMaskPolygonV2, SurfaceAssetRefV2, SurfaceTones, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, WallV2, WorldViewV2,
 } from '@sceneweave/core'
-import { localEnvironment, daylightTime, lightReach, windowLights, decodeHeightfieldRle, hasNonZeroHeightfield, isWindTree, mapLight, projectRoadEndsMm, roadLandingsMm, sampleHeightfieldNormal, terrainAreaOrder, townPavingMm,
+import { bindGeologyToView, geologyForView, localEnvironment, daylightTime, lightReach, windowLights, decodeHeightfieldRle, hasNonZeroHeightfield, isWindTree, mapLight, projectRoadEndsMm, roadLandingsMm, sampleHeightfieldNormal, terrainAreaOrder, townPavingMm,
   usesNaturalSurfaceColor, inspectTerrain, terrainBandRaster, terrainColor, terrainRange, type TerrainAnalysis, type TerrainSculptConfig } from '@sceneweave/terrain'
-import { paintEnvironment } from './environment-paint.js'
+import { paintEnvironment, planEnvironment } from './environment-paint.js'
 import { drawMapLabels } from './map-labels.js'
+import { drawEnclosures2D, drawSpatialGround } from './spatial-paint.js'
 import type { MapLabelMode } from '@sceneweave/core'
 import { drawBuildingAttachments2D, drawBuildingFacade2D, drawBuildingRoofPattern2D, getBuildingDetails2D } from './building-appearance.js'
 import { daylightPainter } from './daylight.js'
@@ -1939,6 +1940,21 @@ function queryWithReplacements<T extends object>(query: (items: readonly T[], bo
   return unchanged.concat(changed).sort((a, b) => index(a) - index(b))
 }
 
+// Both falloffs are defined in unit space. The placement transform is applied
+// when filling, so a context needs only two gradients regardless of map size.
+const propShadows = new WeakMap<Context, CanvasGradient[]>()
+function propShadow(ctx: Context, decoration: boolean) {
+  let gradients = propShadows.get(ctx)
+  if (!gradients) propShadows.set(ctx, gradients = [])
+  const key = decoration ? 1 : 0
+  if (gradients[key]) return gradients[key]
+  const shadow = ctx.createRadialGradient(0, 0, 0.27, 0, 0, 1)
+  shadow.addColorStop(0, decoration ? 'rgba(26, 22, 20, 0.23)' : 'rgba(27, 24, 20, 0.43)')
+  shadow.addColorStop(0.65, 'rgba(27, 24, 20, 0.23)')
+  shadow.addColorStop(1, 'rgba(27, 24, 20, 0)')
+  return gradients[key] = shadow
+}
+
 function drawPropShadow(ctx: Context, prop: PropV2, view: WorldViewV2, sun: ReturnType<typeof mapLight>, transparent?: boolean): void {
   const { width, depth } = propFootprint(prop)
   const height = prop.sizeMm.height * (prop.scale ?? 1)
@@ -1954,11 +1970,7 @@ function drawPropShadow(ctx: Context, prop: PropV2, view: WorldViewV2, sun: Retu
   ctx.rotate(prop.rotationDeg * DEG)
   const spread = tree ? 0.22 : PROP_SHADOW_SCALE
   ctx.scale(width * spread, depth * spread)
-  const shadow = ctx.createRadialGradient(0, 0, 0.27, 0, 0, 1)
-  shadow.addColorStop(0, prop.isDecoration ? 'rgba(26, 22, 20, 0.23)' : 'rgba(27, 24, 20, 0.43)')
-  shadow.addColorStop(0.65, 'rgba(27, 24, 20, 0.23)')
-  shadow.addColorStop(1, 'rgba(27, 24, 20, 0)')
-  ctx.fillStyle = shadow
+  ctx.fillStyle = propShadow(ctx, !!prop.isDecoration)
   ctx.fillRect(-1, -1, 2, 2)
   ctx.restore()
 }
@@ -2113,25 +2125,31 @@ function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DO
     ctx.scale(1, -1)
   }
   if (tokenFootprint) drawTokenFootprint(ctx, tokenFootprint, pixel, selected, surface)
-  const hasTransformFrame = view.audience === 'gm' && selected && opts.previewOverlay?.handles?.some(handle => handle.kind === 'scale')
-  if ((selected || prop.id === opts.hoveredId) && !hasTransformFrame) {
-    const gap = pixel * 3
-    const top = -depth / 2 - gap
-    const color = selected ? (surface?.selection ?? SELECTION) : (surface?.hover ?? HOVER)
-    ctx.beginPath()
-    ctx.roundRect(-width / 2 - gap, top, width + gap * 2, depth + gap * 2, pixel * 3)
-    strokeAccent(ctx, color, (selected ? 2 : 1.25) * pixel, pixel, surface?.halo)
-    if (prop.id === opts.selectedId || prop.id === opts.selectedItem?.id) {
-      line(ctx, 0, top, 0, top - 9 * pixel)
-      circle(ctx, 0, top - 10 * pixel, 3.3 * pixel)
-      ctx.fillStyle = surface?.selection ?? SELECTION
-      ctx.fill()
-      ctx.lineWidth = pixel
-      ctx.strokeStyle = '#412e1c'
-      ctx.stroke()
-    }
-  }
+  if (selected || prop.id === opts.hoveredId) drawPropFrame(ctx, prop, view, opts, selected, pixel, surface)
   ctx.restore()
+}
+
+/** In the prop's rotated local coordinates, without any mirroring or wind offset. */
+function drawPropFrame(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DOptions, selected: boolean,
+  pixel: number, surface?: SurfaceAppearance2D) {
+  const hasTransformFrame = view.audience === 'gm' && selected && opts.previewOverlay?.handles?.some(handle => handle.kind === 'scale')
+  if (hasTransformFrame) return
+  const { width, depth } = propFootprint(prop)
+  const gap = pixel * 3
+  const top = -depth / 2 - gap
+  const color = selected ? (surface?.selection ?? SELECTION) : (surface?.hover ?? HOVER)
+  ctx.beginPath()
+  ctx.roundRect(-width / 2 - gap, top, width + gap * 2, depth + gap * 2, pixel * 3)
+  strokeAccent(ctx, color, (selected ? 2 : 1.25) * pixel, pixel, surface?.halo)
+  if (prop.id === opts.selectedId || prop.id === opts.selectedItem?.id) {
+    line(ctx, 0, top, 0, top - 9 * pixel)
+    circle(ctx, 0, top - 10 * pixel, 3.3 * pixel)
+    ctx.fillStyle = surface?.selection ?? SELECTION
+    ctx.fill()
+    ctx.lineWidth = pixel
+    ctx.strokeStyle = '#412e1c'
+    ctx.stroke()
+  }
 }
 
 interface WallSpan {
@@ -3477,9 +3495,12 @@ export function visibleLayerView2D(view: WorldViewV2): WorldViewV2 {
   const layers = view.layers
   if (view.audience !== 'gm' || !layers?.some(layer => !layer.visible)) return view
   const visible = (entity: { layerId?: Id }) => !isLayerHidden(layers, entity.layerId)
-  return projectEditorView(view, source => ({ ...source, layers: layers.filter(layer => layer.visible), rooms: source.rooms.filter(visible),
+  const filtered = projectEditorView(view, source => ({ ...source, layers: layers.filter(layer => layer.visible), rooms: source.rooms.filter(visible),
+    excavations: source.excavations?.filter(visible), enclosures: source.enclosures?.filter(visible),
     walls: source.walls.filter(visible), terrainAreas: source.terrainAreas.filter(visible), paths: source.paths.filter(visible),
     props: source.props.filter(visible), lights: source.lights.filter(visible), notes: source.notes.filter(visible) }))
+  if (view.excavations?.length || view.floor.surfaceHostFloorId) bindGeologyToView(filtered, geologyForView(view))
+  return filtered
 }
 
 export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldViewV2, viewport: Viewport2D,
@@ -3655,7 +3676,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     const settings = resolveVisuals(paintView.environment)
     const sun = mapLight(view.environment, settings.light)
     const local = style !== 'lineArt' && !traceOverlay && !transparent
-      ? localEnvironment(paintView, view.audience === 'gm' ? motion?.draft : undefined) : undefined
+      ? planEnvironment(source, localEnvironment(paintView, view.audience === 'gm' ? motion?.draft : undefined)) : undefined
     const useNature = view.floor.nature && view.floor.nature.enabled !== false
     let tufts: GrassTuft[] | undefined
     if (useNature) {
@@ -3706,6 +3727,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     }
     drawHeightfield(ctx, preview?.terrainDraft ?? view.floor.heightfield, style, visible, pixel,
       view.audience === 'gm' ? options.terrainAnalysis : undefined)
+    drawSpatialGround(ctx, source, visible, pixel, style !== 'lineArt' && !traceOverlay && !transparent)
     const paths = queryPaths(view.paths, visible, 8 * pixel).sort((a, b) => a.elevationMm - b.elevationMm)
     const roads = paths.filter(path => path.kind === 'road' && !paving?.pieces.has(path))
     if (paving) drawTownPaving(ctx, paving, style, pixel, view.packId)
@@ -3823,18 +3845,18 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
         ? { ...grid, sizeMm: options.gridSizeMm } : grid, pixel, style, tactical, onPaper)
     }
 
-    const paint = (prop: PropV2, dx?: number, dy?: number, target = ctx) => {
+    const paint = (prop: PropV2, dx?: number, dy?: number) => {
       if (underRoof(prop.positionMm)) return
       const tokenFootprint = prop.token && getTokenFootprintMm(prop.token, grid)
       const source = texture(prop.textureAssetId, !!prop.token)
       const image = source && trees?.crowns.has(prop) && 'naturalWidth' in source ? crownImage(ctx, source, prop, pixel) : source
       const placing = motion?.placement?.has(prop.id)
       if (placing) {
-        target.save()
-        scalePlacement(target, motion?.placement, prop.id)
+        ctx.save()
+        scalePlacement(ctx, motion?.placement, prop.id)
       }
-      drawProp(target, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion, surface)
-      if (placing) target.restore()
+      drawProp(ctx, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion, surface)
+      if (placing) ctx.restore()
     }
     if (trees) trees.paint(paint)
     else if (motion && !transparent && !exteriorRooms.length && props.length >= 256 &&
@@ -3857,19 +3879,15 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       }
       for (let i = 0; i < start; i++) paint(props[i])
       const cached = start || end !== props.length ? props.slice(start, end) : props
-      const highlights = cached.filter(p => selectedIds.has(p.id) || p.id === options.hoveredId)
-        .map(p => [p.id, selectedIds.has(p.id), p.id === options.selectedId || p.id === options.selectedItem?.id])
-      motion.cache.props.draw(ctx, [view.audience, view.packId, cached, style, pixel, sun, view.floor.elevationMm, highlights,
-        highlights.length && !!preview?.handles?.some(handle => handle.kind === 'scale'), highlights.length && options.surfaceTheme], target => {
+      motion.cache.props.draw(ctx, [view.audience, view.packId, cached, style, pixel, sun, view.floor.elevationMm], target => {
         // A distant grove needs only its symbols. Its canopy shadows have
-        // already been projected underneath the grid. Keep selection handles
-        // and every other prop in their regular paint order.
+        // already been projected underneath the grid.
+        const still = { ...options, hoveredId: null }
         let stamp: ReturnType<typeof spriteBatch> | undefined
         for (const prop of cached) {
           const { width, depth } = propFootprint(prop)
           const span = Math.max(width, depth)
-          if (style !== 'lineArt' && target.canvas.ownerDocument && span <= pixel * 22 && !prop.tint && !prop.mirrored && isWindTree(prop) &&
-            !selectedIds.has(prop.id) && prop.id !== options.hoveredId) {
+          if (style !== 'lineArt' && target.canvas.ownerDocument && span <= pixel * 22 && !prop.tint && !prop.mirrored && isWindTree(prop)) {
             if (!stamp) {
               target.save()
               stamp = spriteBatch(target)
@@ -3879,11 +3897,22 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
           } else {
             if (stamp) target.restore()
             stamp = undefined
-            paint(prop, 0, 0, target)
+            drawProp(target, prop, view, still, false, pixel, sun, undefined, undefined, 0, 0, true)
           }
         }
         if (stamp) target.restore()
       }, bounds)
+      // Pointer feedback must never invalidate thousands of unchanged stamps.
+      // The bitmap contains only non-token props and keeps their paint order.
+      if (selectedIds.size || options.hoveredId) for (const prop of cached) {
+        const selected = selectedIds.has(prop.id)
+        if (!selected && prop.id !== options.hoveredId) continue
+        ctx.save()
+        ctx.translate(prop.positionMm.x, prop.positionMm.y)
+        ctx.rotate(prop.rotationDeg * DEG)
+        drawPropFrame(ctx, prop, view, options, selected, pixel, surface)
+        ctx.restore()
+      }
       for (let i = end; i < props.length; i++) paint(props[i])
     } else for (const prop of props) paint(prop)
     const walls = queryWalls(view.walls, visible, 27 * pixel)
@@ -3904,6 +3933,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       ctx.restore()
     }
     if (!tactical) drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements)
+    drawEnclosures2D(ctx, view, pixel, style === 'lineArt', selectedIds)
     drawHighlights(ctx, view, visible, selectedIds, options.hoveredId, props, pixel, surface, replacements, motion?.placement)
     if (drawers && cssToBitmap) {
       const frame = { ...viewport, centerMm: { ...centerMm } }
@@ -3932,8 +3962,9 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     const masks = queryMasks(view.privacyMasks, visible, 2 * pixel)
     drawMapLabels(ctx, view, visible, pixel, options.labelMode ?? 'auto', prepared ? Math.max(1, Math.max(widthPx, heightPx) / 1650) : 1)
     if (options.entranceOpeningId) drawEntrance(ctx, view, options.entranceOpeningId, visible, Math.max(1, Math.max(widthPx, heightPx) / 460) * pixel)
-    drawMasks(ctx, view, masks, visible, pixel)
+    if (view.audience === 'gm') drawMasks(ctx, view, masks, visible, pixel)
     if (options.labelMode !== 'none') drawNotes(ctx, view, masks, selectedIds, visible, pixel, surface, replacements)
+    if (view.audience === 'player') drawMasks(ctx, view, masks, visible, pixel)
     if (view.audience === 'gm') {
       for (const room of rooms) {
         if (room.visibility !== 'gm' || !selectedIds.has(room.id)) continue
@@ -4036,6 +4067,7 @@ export async function renderWorldView2DToCanvas(view: WorldViewV2, options: Rast
   const textures = createTextureCache2D()
   // Keep the original bounds for clipping map content away from any export padding.
   const exportView = view.layers ? { ...view, layers: undefined } : view
+  if (exportView !== view && (view.excavations?.length || view.floor.surfaceHostFloorId)) bindGeologyToView(exportView, geologyForView(view))
   const viewport = { centerMm: { x: x + width / 2, y: y + height / 2 }, zoomPxPerM, widthPx, heightPx }
   const pixel = 1000 / zoomPxPerM
   const visible = visibleBoardRect(exportView.boundsMm, viewport, pixel)

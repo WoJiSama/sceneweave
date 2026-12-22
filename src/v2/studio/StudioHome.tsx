@@ -7,7 +7,7 @@ import { StudioTokenHome, type StudioTokenHomeProps } from './StudioTokenHome.js
 import { StudioHomeStatus, StudioStarterCards, type HomeActionError } from './studio-home-ui.js'
 import { useHomeIntent, type HomeIntentHandlers } from './studio-loading.js'
 import { innPlan, type StarterShowcaseKey } from './studio-types.js'
-import { showcaseGroups, showcases, type ShowcaseGroup, type ShowcaseProgress } from './studio-showcases.js'
+import { showcaseCover, showcaseGroups, showcases, type ShowcaseGroup, type ShowcaseProgress } from './studio-showcases.js'
 import type { UiTheme } from './ui-theme.js'
 
 const tabs = ['maps', 'tokens', 'assets'] as const
@@ -77,16 +77,18 @@ function ScenePreview({ disabled, onOpenShowcase, cover3D, onChangeView }: Pick<
   cover3D: boolean
   onChangeView: (cover3D: boolean) => void
 }) {
-  return <div className="sw-scene-preview" aria-label="溪岸巡林补给站" role="group">
+  const { scene, plan, view } = showcaseCover
+  const image = cover3D ? view : plan
+  return <div className="sw-scene-preview" aria-label={scene.title} role="group">
     <div className="sw-home-switch" role="group" aria-label="切换封面视图">
       <button type="button" aria-pressed={!cover3D} disabled={disabled} onClick={() => onChangeView(false)}><Map size={14} aria-hidden="true" />2D</button>
       <button type="button" aria-pressed={cover3D} disabled={disabled} onClick={() => onChangeView(true)}><Box size={14} aria-hidden="true" />3D</button>
     </div>
-    <button className="sw-scene-open" type="button" disabled={disabled} onClick={() => onOpenShowcase('wilderness', cover3D)}
+    <button className="sw-scene-open" type="button" disabled={disabled} onClick={() => onOpenShowcase(scene.key, cover3D)}
       aria-label={cover3D ? '进入封面沙盘' : '进入封面地图'}>
-      <img className="sw-scene-landscape" src={`${import.meta.env.BASE_URL}assets/home-scenes/${cover3D ? 'canopy' : 'plan'}.webp`}
-        alt={cover3D ? '树林、木屋与溪流的立体沙盘' : '同一座木屋与溪流的俯视地图'} width={1200} height={675} fetchPriority="high" />
-      <span>溪岸巡林补给站 <ArrowUpRight size={15} aria-hidden="true" /></span>
+      <img className="sw-scene-landscape" src={`${import.meta.env.BASE_URL}assets/home-scenes/${image.file}`}
+        alt={image.alt} width={1200} height={675} fetchPriority="high" />
+      <span>{scene.title} <ArrowUpRight size={15} aria-hidden="true" /></span>
     </button>
   </div>
 }

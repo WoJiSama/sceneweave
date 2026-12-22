@@ -1,4 +1,4 @@
-import type { Audience, BoundsMm, MapTokenPlacementV2, PropCategory, PropGlowV2, PropModuleKindV2, PropV2, TacticalGridV2, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
+import type { Audience, AudienceSceneV2, BoundsMm, MapTokenPlacementV2, PropCategory, PropGlowV2, PropModuleKindV2, PropV2, TacticalGridV2, WorldDocumentV2, WorldViewV2 } from '@sceneweave/core'
 import type { MapArchiveScope, MapLinkV2, MapLocationV2, MapSummaryV2, StoredMiniature } from '@sceneweave/storage'
 import type { StudioExtensionHost } from './extension-host.js'
 import type { UnderlayImage } from './underlay-import.js'
@@ -58,7 +58,7 @@ export interface StudioExportModalProps {
   viewportBounds?: BoundsMm
   onClose: () => void
   onCapture3DPng: () => Promise<string | null>
-  onExportGlb: (view: WorldViewV2) => Promise<Uint8Array | null>
+  onExportGlb: (view: WorldViewV2, scene?: AudienceSceneV2, wholeWorld?: boolean, compact?: boolean) => Promise<Uint8Array | null>
   onExportFloor?: () => void
 }
 

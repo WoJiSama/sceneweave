@@ -108,6 +108,12 @@ describe('map clock and painted environment', () => {
         widthMm: 900, sillMm: 0, heightMm: 2100, state: 'closed', locked: false, secret: false, revealed: true }] }
     const east = () => lightReach({ walls: [wall] })({ x: 0, y: 0 }, 4000, 64)[0]
     expect(east()).toBe(1000)
+    const reach = lightReach({ walls: [wall] })
+    const first = reach({ x: 0, y: 0 }, 4000, 128)
+    expect(reach({ x: 500, y: 0 }, 4000, 128)[0]).toBe(500)
+    expect(reach({ x: 1500, y: 0 }, 4000, 64)[32]).toBe(500)
+    expect(first[0]).toBe(1000)
+    expect(reach({ x: 0, y: 0 }, 4000, 128)).toEqual(first)
     wall.openings[0].state = 'open'
     expect(east()).toBe(4000)
   })

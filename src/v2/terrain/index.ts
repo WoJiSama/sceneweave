@@ -1,3 +1,9 @@
+export * from './geology.js'
+export * from './spatial-query.js'
+export { rockVertexIndex, rockEdgeIndex, unpairedRockEdges } from './excavation-weld.js'
+export { resolveWalkArrival } from './walk-arrival.js'
+export * from './spills.js'
+export { excavationWallSegments } from './excavation-section.js'
 export {
   applyTerrainBrush, createEmptyHeightfield, decodeHeightfieldRle, encodeHeightfieldRle, hasNonZeroHeightfield,
   heightfieldFromGrayscale, sampleHeightfieldMm, sampleHeightfieldNormal, type TerrainBrushMode, type TerrainBrushStroke,

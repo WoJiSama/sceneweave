@@ -860,14 +860,17 @@ export function mount3d(ctx: AtmospherePlus3DContext) {
 
   function sync(view: WorldViewV2, state: AtmospherePlusState | undefined) {
     if (disposed) return
-    const nextEffect = state?.skyEffect ?? 'auto'
+    // Native skies and global oceans are authored fields. Keep the legacy
+    // extension settings intact so removing the fields restores the old sky.
+    const nativeSky = !!view.environment.sky || view.environment.globalWaterLevelMm !== undefined
+    const nextEffect = nativeSky ? 'auto' : state?.skyEffect ?? 'auto'
     if (nextEffect !== skyEffect) {
       sky?.dispose()
       sky = nextEffect === 'auto' ? undefined : mountSkyEffect(three, group, nextEffect)
       skyEffect = nextEffect
     }
     sky?.update(camera, elapsed)
-    const nextUrl = panoramaUrl(view, state)
+    const nextUrl = nativeSky ? undefined : panoramaUrl(view, state)
     if (nextUrl !== skyUrl) {
       panorama?.dispose()
       panorama = nextUrl ? mountPanorama(three, group, nextUrl) : undefined
@@ -889,7 +892,8 @@ export function mount3d(ctx: AtmospherePlus3DContext) {
       weather = undefined
       restoreBaseWeather()
     }
-    atmosphere.configure(activeFloorSeason(view) ?? state?.season ?? 'spring', config)
+    const nativeFog = nativeSky || !!view.environment.landscape || view.enclosures?.some(item => item.sealMedium)
+    atmosphere.configure(activeFloorSeason(view) ?? state?.season ?? 'spring', nativeFog ? undefined : config)
     syncProps(view, state)
   }
 

@@ -1,8 +1,9 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createBlankMapProject, createBlankWorld, createNaturalSurface, ExtensionRegistry, filterWorldForAudience } from '@sceneweave/core'
-import { createEmptyHeightfield, createTerrainProvider, encodeHeightfieldRle } from '@sceneweave/terrain'
+import { createBlankMapProject, createBlankWorld, createNaturalSurface, ExtensionRegistry, filterSceneForAudience, filterWorldForAudience, WorldStore } from '@sceneweave/core'
+import { createEmptyHeightfield, createTerrainProvider, encodeHeightfieldRle, prepareSpatialScene } from '@sceneweave/terrain'
+import * as terrainModule from '@sceneweave/terrain'
 import type {
   AtmosphereLightingPreset, EmbeddedAssetV2, MaterialTriple, OpeningV2, PathV2, PointMm, PropV2, WallV2, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
@@ -635,6 +636,34 @@ describe('buildTerrain', () => {
         expect(anchors.getY(0)).toBeCloseTo(rayHits(ground, [x, 9, z], [0, -1, 0])[0].point.y - 0.01, 4)
         expect(rayHits([chunk], [x, 9, z], [0, -1, 0])).toHaveLength(0)
       }
+    } finally {
+      tracker.disposeAll()
+    }
+  })
+
+  it('keeps grass fixed on a cloned grid without decoding it and restores anchors after a real sculpt', () => {
+    const view = sculptedView(() => 100)
+    view.floor.nature = createNaturalSurface()
+    const tracker = new ResourceTracker()
+    try {
+      const grass = buildTerrain(view, mockPack(), tracker).grass!
+      const camera = new THREE.PerspectiveCamera(70, 1, .05, 120)
+      camera.position.set(6, 8, 12)
+      camera.lookAt(6, 0, 5)
+      for (let i = 0; i < 8; i++) grass.update(camera, i / 60)
+      const anchors = meshes(grass.group, mesh => mesh.visible)[0].geometry.getAttribute('grassAnchor')
+      const before = anchors.getY(0)
+      const decode = vi.spyOn(terrainModule, 'decodeHeightfieldRle')
+      const copy = structuredClone(view.floor.heightfield)
+      grass.followRelief(copy)
+      grass.followRelief(copy)
+      expect(decode).not.toHaveBeenCalled()
+      grass.followRelief(sculptedView(() => 600).floor.heightfield)
+      expect(anchors.getY(0)).toBeCloseTo(before + .5)
+      decode.mockClear()
+      grass.followRelief(copy)
+      expect(anchors.getY(0)).toEqual(before)
+      expect(decode).not.toHaveBeenCalled()
     } finally {
       tracker.disposeAll()
     }
@@ -1355,6 +1384,204 @@ describe('SceneweaveThreeEngine theme packs and weathering', () => {
   })
 })
 
+describe('spatial viewport transactions', () => {
+  const pocket = { x: 5000, y: 5000, elevationMm: -3000 }
+  const outside = { ...pocket, elevationMm: 1000 }
+  function fixture() {
+    const store = new WorldStore(createBlankWorld({ widthMm: 18000, heightMm: 14000 }))
+    const shell = store.addEnclosure({ floorId: 'ground', visibility: 'gm', frame: 'minimal', sealMedium: true,
+      shape: { kind: 'dome', radiusMm: 1900, heightMm: 3000 }, baseElevationMm: 0,
+      rotationDeg: 0, centerMm: { x: 5000, y: 5000 } })!
+    const pack = mockPack()
+    const { engine, frame } = createTestEngine({ interactive: true, automaticQuality: true })
+    function load(audience: 'gm' | 'player' = 'gm') {
+      const scene = prepareSpatialScene(filterSceneForAudience(store.getSnapshot(), audience))
+      engine.loadView(scene.floors[0], pack, { spatial: { scene, composition: 'world' } }, 'edit')
+    }
+    const dig = () => store.addExcavation({ visibility: 'gm', floorId: 'ground', terrainFloorId: 'ground',
+      bottomElevationMm: -6000, clearHeightMm: 4200, polygonMm: rect(3000, 3000, 7000, 7000) })!
+    load()
+    return { engine, frame, load, store, shell, dig }
+  }
+
+  it('keeps the old query until the last edit is published and reuses untouched terrain for a seal', () => {
+    const { engine, load, store, frame, shell } = fixture()
+    try {
+      const original = engine.getSpatialQuery()!
+      const terrain = engine.getExportSceneRoot()!.getObjectByName('terrain')
+      expect(terrain).toBeDefined()
+      expect(original.mediumAt(outside)).toBe('sealed-air')
+      expect(store.updateEnclosure(shell, { centerMm: { x: 9000, y: 5000 } })).toBe(true)
+      load()
+      expect(engine.getSpatialQuery()).toBe(original)
+      expect(store.undo()).toBe(true)
+      load()
+      frame(17)
+      expect(engine.getSpatialQuery()!.mediumAt(outside)).toBe('sealed-air')
+      expect(store.redo()).toBe(true)
+      load()
+      frame(34)
+      expect(engine.getSpatialQuery()!.mediumAt(outside)).toBe('sealed-air')
+      frame(51)
+      expect(engine.getSpatialQuery()!.mediumAt(outside)).toBe('air')
+      expect(engine.getExportSceneRoot()!.getObjectByName('terrain')).toBe(terrain)
+      expect(original.mediumAt(outside)).toBe('sealed-air')
+      engine.setEnvironment({ ...store.getSnapshot().environment, globalWaterLevelMm: 2100 })
+      expect(engine.getSpatialQuery()!.mediumAt(outside)).toBe('water')
+    } finally { engine.dispose() }
+  })
+
+  it('stages plan edits across a warm resume and never carries a pending GM cut into the player view', () => {
+    const { engine, load, store, frame, dig } = fixture()
+    try {
+      const before = engine.getSpatialQuery()!
+      const oldFrame = engine.getRenderMetrics().frame
+      engine.setPaused(true)
+      const cut = dig()
+      load()
+      expect(engine.getSpatialQuery()).toBe(before)
+      expect(engine.getRenderMetrics()).toMatchObject({ frame: oldFrame, refining: true })
+      engine.setPaused(false)
+      for (let i = 1; i <= 80 && engine.getRenderMetrics().refining; i++) frame(i * 17)
+      expect(engine.getSpatialQuery()?.mediumAt(pocket)).toBe('air')
+      expect(engine.getRenderMetrics().frame).toBeGreaterThan(oldFrame)
+      engine.setPaused(true)
+      expect(store.updateExcavation(cut, { clearHeightMm: 2200 })).toBe(true)
+      load()
+      expect(engine.getRenderMetrics().refining).toBe(true)
+      load('player')
+      expect(engine.getSpatialQuery()?.audience).toBe('player')
+      expect(engine.getSpatialQuery()?.mediumAt(pocket)).toBe('solid')
+      engine.setPaused(false)
+      for (let i = 81; i <= 100; i++) frame(i * 17)
+      expect(engine.getSpatialQuery()?.mediumAt(outside)).toBe('air')
+    } finally { engine.dispose() }
+  })
+
+  it('flushes the newest excavation for capture and cancels work immediately on audience change', () => {
+    const { engine, load, store, frame, dig } = fixture()
+    try {
+      const cut = dig()
+      expect(cut).toBeTruthy()
+      load()
+      expect(engine.getRenderMetrics().refining).toBe(true)
+      expect(engine.getSpatialQuery()!.mediumAt(pocket)).toBe('solid')
+      engine.capturePng()
+      expect(engine.getSpatialQuery()!.mediumAt(pocket)).toBe('air')
+      expect(store.updateExcavation(cut, { bottomElevationMm: -5200 })).toBe(true)
+      load()
+      frame(16)
+      load('player')
+      expect(engine.getSpatialQuery()?.audience).toBe('player')
+      for (let i = 2; i < 30; i++) frame(i * 17)
+      expect(engine.getSpatialQuery()!.mediumAt(pocket)).toBe('solid')
+      expect(engine.getSpatialQuery()!.mediumAt(outside)).toBe('air')
+      expect(engine.getExportSceneRoot()!.getObjectByName('enclosures')).toBeUndefined()
+    } finally { engine.dispose() }
+  })
+
+  it('activates resident world floors, transfers one mask and never reuses an earlier audience', () => {
+    const { engine } = createTestEngine({ interactive: true })
+    const store = new WorldStore(createBlankWorld())
+    const pack = mockPack()
+    const upper = store.addFloor({ name: 'Upper', elevationMm: 6000 })!
+    store.addPrivacyMask({ floorId: upper, polygonMm: [{ x: 500, y: 500 }, { x: 2200, y: 500 },
+      { x: 2200, y: 2000 }, { x: 500, y: 2000 }], bottomElevationMm: 6000, topElevationMm: 8600 })
+    const project = (audience: 'player' | 'gm') => prepareSpatialScene(filterSceneForAudience(store.getSnapshot(), audience))
+    let scene = project('gm')
+    const load = (i: number) => engine.loadView(scene.floors[i], pack, { spatial: { scene, composition: 'world' } }, 'edit')
+    try {
+      load(0)
+      const base = engine.getViewportRoot()!
+      const query = engine.getSpatialQuery()
+      const mask = base.getObjectByName('gm-privacy-overlay')!
+      expect(mask.visible).toBe(true)
+      engine.setEditorGuides(false)
+      for (const i of [1, 0, 1, 0]) {
+        load(i)
+        const root = engine.getViewportRoot()!
+        expect(root === base).toBe(i === 0)
+        expect(root.getObjectsByProperty('name', mask.name)).toHaveLength(1)
+        expect(mask.parent).toBe(root)
+        expect(mask.visible).toBe(false)
+        expect(engine.getSpatialQuery()).toBe(query)
+      }
+      expect(engine.getRenderMetrics().effects!.performance).toMatchObject({ installations: 1, floorActivations: 4 })
+      engine.setEditorGuides(true)
+      engine.capturePng()
+      expect(mask.visible).toBe(true)
+      scene = project('player')
+      load(1)
+      expect(engine.getSpatialQuery()).not.toBe(query)
+      expect(engine.getViewportRoot()!.getObjectByName(mask.name)).toBeUndefined()
+      engine.setEditorGuides(false)
+      load(0)
+      expect(engine.getViewportRoot()!.getObjectByName('player-privacy-mask')?.visible).toBe(true)
+      expect(engine.getRenderMetrics().effects!.performance).toMatchObject({ installations: 2, floorActivations: 5 })
+    } finally { engine.dispose() }
+  })
+
+  it('switches x-ray without replacing the active layer, unlike the complete opaque composition', () => {
+    const { engine } = createTestEngine({ interactive: true })
+    const store = new WorldStore(createBlankWorld())
+    const pack = mockPack()
+    store.addFloor({ name: 'Another', elevationMm: 6000 })
+    const scene = prepareSpatialScene(filterSceneForAudience(store.getSnapshot(), 'gm'))
+    const load = (composition: 'single' | 'xray' | 'world') => engine.loadView(scene.floors[0], pack, { spatial: { scene, composition } }, 'edit')
+    try {
+      load('single')
+      const initial = engine.getViewportRoot()
+      const query = engine.getSpatialQuery()
+      for (const mode of ['xray', 'single'] as const) {
+        load(mode)
+        engine.setMultiFloorContext(mode === 'single' ? [] : [{ view: scene.floors[1], relative: 'above' }])
+        expect(engine.getViewportRoot()).toBe(initial)
+        expect(engine.getSpatialQuery()).toBe(query)
+        expect(engine.getRenderMetrics().effects!.composition).toBe(mode)
+      }
+      load('world')
+      expect(engine.getSpatialQuery()).not.toBe(query)
+      expect(engine.getRenderMetrics().worldFloors).toBe(2)
+    } finally { engine.dispose() }
+  })
+
+  it('never changes the authored projection under sustained pressure and restores manual detail', () => {
+    const { engine, frame } = fixture()
+    try {
+      const original = engine.getSpatialQuery()
+      for (let i = 1; i < 102; i++) frame(i * 34)
+      const stats = () => engine.getRenderMetrics().effects!.performance!
+      expect(stats().level).toBeGreaterThan(0)
+      engine.setAutomaticQuality(false)
+      expect(stats()).toMatchObject({ automatic: false, level: 0, detailScale: 1 })
+      expect(engine.getSpatialQuery()).toBe(original)
+    } finally { engine.dispose() }
+  })
+
+  it('restores the original fog and framebuffer on every medium warm-up yield, including cancellation', () => {
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    const scene = new THREE.Scene()
+    const fog = scene.fog = new THREE.Fog('#abcdef', 1, 20)
+    const sample = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial())
+    scene.add(sample)
+    const calls: THREE.Scene['fog'][] = []
+    renderer.render.mockImplementation(s => { calls.push(s.fog) })
+    try {
+      for (const stop of [true, false]) {
+        const warm = warmViewport(renderer as unknown as THREE.WebGLRenderer, scene, new THREE.PerspectiveCamera(), true, { spatial: true })
+        while (!warm.next().done) {
+          expect(renderer.getRenderTarget()).toBeNull()
+          expect(scene.fog).toBe(fog)
+          if (stop) { warm.return(); break }
+        }
+        expect(scene.fog).toBe(fog)
+      }
+      expect(calls.length).toBeGreaterThan(0)
+      expect(calls.every(v => v === null)).toBe(true)
+    } finally { sample.geometry.dispose(); sample.material.dispose(); engine.dispose() }
+  })
+})
+
 describe('interactive viewport edits', () => {
   it('keeps the stationary street behind a docked inspector and uses visible dimensions for picking and PNGs', () => {
     const { engine, renderer, frame, container } = createTestEngine({ interactive: true, quality: 'high' })
@@ -1786,6 +2013,49 @@ describe('interactive viewport edits', () => {
     } finally { engine.dispose() }
   })
 
+  it('presents a paused edit footprint on resume before rebuilding, without re-rendering idle resumes', () => {
+    const { engine, settle } = interactiveEngine()
+    const view = fixtureView({ props: [testProp] }), pack = mockPack()
+    const boundsMm = { ...view.boundsMm, width: view.boundsMm.width + 4000 }
+    try {
+      engine.loadView(view, pack)
+      engine.setPaused(true)
+      const before = engine.getRenderMetrics().frame
+      engine.loadView({ ...view, floor: { ...view.floor, boundsMm }, boundsMm }, pack, undefined, 'edit')
+      expect(engine.getRenderMetrics().frame).toBe(before)
+      engine.setPaused(false)
+      expect(engine.getRenderMetrics()).toMatchObject({ frame: before + 1, refining: true })
+      expect(engine.getViewportRoot()!.parent!.getObjectByName('pending-footprints')).toBeDefined()
+      settle()
+      const ready = engine.getRenderMetrics().frame
+      engine.setPaused(true)
+      engine.setPaused(false)
+      expect(engine.getRenderMetrics().frame).toBe(ready)
+    } finally { engine.dispose() }
+  })
+
+  it('presents only one styled preview on the first animation frame when returning from plan edits', () => {
+    const { engine, tick, settle } = interactiveEngine()
+    const view = fixtureView({ props: [testProp] }), pack = mockPack()
+    const boundsMm = { ...view.boundsMm, width: view.boundsMm.width + 4000 }
+    try {
+      engine.loadView(view, pack)
+      engine.setPaused(true)
+      const before = engine.getRenderMetrics().frame
+      engine.loadView({ ...view, floor: { ...view.floor, boundsMm }, boundsMm }, pack, undefined, 'edit')
+      engine.setPaused(false, 'next-frame')
+      expect(engine.getRenderMetrics().frame).toBe(before)
+      const update = vi.fn()
+      engine.registerLayer(() => ({ sync() {}, update, dispose() {} }))
+      tick()
+      expect(update).toHaveBeenCalledOnce()
+      expect(engine.getRenderMetrics()).toMatchObject({ frame: before + 1, refining: true })
+      expect(engine.getViewportRoot()!.parent!.getObjectByName('pending-footprints')).toBeDefined()
+      settle()
+      expect(engine.getViewportRoot()!.parent!.getObjectByName('pending-footprints')).toBeUndefined()
+    } finally { engine.dispose() }
+  })
+
   it('expands the floor and undoes it without rebuilding props or replacing the viewport', () => {
     const { engine, settle } = interactiveEngine()
     const view = fixtureView({ props: [testProp] })
@@ -2111,6 +2381,7 @@ describe('interactive viewport edits', () => {
     const material = (node: THREE.Group) => (node.children[0] as THREE.Mesh<THREE.BoxGeometry, THREE.MeshStandardMaterial>).material
     const first = clone(tracker), second = clone(tracker), separate = clone(other)
     const compile = vi.fn(async () => {})
+    renderer.extensions.has.mockImplementation(name => name === 'KHR_parallel_shader_compile')
     Object.assign(renderer, { compileAsync: compile })
     try {
       const pack = mockPack()
@@ -2145,6 +2416,7 @@ describe('interactive viewport edits', () => {
     const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(() => glbFixture(new THREE.Group().add(mesh)))
     const compile = vi.fn(async (group: THREE.Group) => group)
     const initTexture = vi.fn()
+    renderer.extensions.has.mockImplementation(name => name === 'KHR_parallel_shader_compile')
     Object.assign(renderer, { compileAsync: compile, initTexture })
     const shared = vi.spyOn(map, 'dispose')
     const enabled = THREE.Cache.enabled
@@ -2218,6 +2490,7 @@ describe('interactive viewport edits', () => {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial({ map: new THREE.Texture(), alphaTest: .5 }))
     const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(() => glbFixture(new THREE.Group().add(mesh)))
     const compile = vi.fn(async (group: THREE.Group) => group)
+    renderer.extensions.has.mockImplementation(name => name === 'KHR_parallel_shader_compile')
     Object.assign(renderer, { compileAsync: compile })
     const fetch = vi.fn(async () => Response.json({
       format: 'sceneweave-hero-models', schemaVersion: 1, license: 'MIT', attribution: 'Fixture',

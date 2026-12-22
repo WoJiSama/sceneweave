@@ -17,7 +17,9 @@ export type WallRegion<T extends RegionWall> = {
   members: RegionMember<T>[]
 }
 
-const regionSize = 48
+// A neighbourhood wider than a single street avoids drawing both sides of
+// an intersection once per finish. Retain local origins and the uint16 cap.
+const regionSize = 80
 const relativeMatrix = new THREE.Matrix4()
 const normalMatrix = new THREE.Matrix3()
 const anchor = new THREE.Vector3()

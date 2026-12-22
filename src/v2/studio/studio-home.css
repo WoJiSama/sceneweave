@@ -626,7 +626,7 @@ body > #root > .sw-busy { position: fixed; inset: auto 14px 14px auto; box-shado
   .sw-home-hero { margin-top: 12px; }
   .sw-home-nav { gap: 6px; }
   .sw-home-tabs { gap: 8px; }
-  .sw-home-switch button { padding-inline: 9px; }
+  .sw-home-switch button { padding-inline: clamp(4px, 5vw - 12px, 9px); min-height: 32px; }
   .sw-home .sw-showcase-item .sw-showcase-image { aspect-ratio: 1.18; }
   .sw-showcase-item .sw-showcase-action { top: 6px; min-height: 32px; }
   .sw-showcase-3d { right: 6px; padding-inline: 7px; gap: 3px; }
@@ -647,7 +647,7 @@ body > #root > .sw-busy { position: fixed; inset: auto 14px 14px auto; box-shado
   .sw-home-grid { gap: 8px; }
   .sw-showcase-body { padding: 8px; }
 }
-@media (max-width: 345px) {
+@media (max-width: 350px) {
   .sw-download-label { gap: 4px; font-size: .75rem; }
   .sw-home-grid { grid-template-columns: minmax(0, 1fr); }
   .sw-home { --sw-home-gutter: 10px; }

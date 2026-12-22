@@ -1,0 +1,419 @@
+import type { MultiPolygon } from 'polygon-clipping'
+import {
+  isLayerHidden, sameJsonValue, type AudienceSceneV2, type BoundsMm, type Id, type PointMm, type SolidIntervalV2,
+  type SpatialQueryOptionsV2, type SpatialSurfaceHitV2, type SpatialTraceHitV2, type WorldPointMm, type WorldViewV2,
+} from '@sceneweave/core'
+import { gridCell, prepareCavity, prepareHost, type Host } from './excavation.js'
+import { appendCell, bakeTile, facetNormal, tileExtents, type GeologyFacetV2, type GeologyTileV2, type TileExtent } from './excavation-mesh.js'
+import { roofSupport } from './floating.js'
+import { overlaps, padBounds, pointBounds, segmentBounds } from './fluid-geometry.js'
+import { sectionEdges, solidSlice } from './geology-slice.js'
+import { projectSupportedView } from './geology-support.js'
+
+export type { GeologyFacetV2, GeologyTileV2 } from './excavation-mesh.js'
+
+export interface GeologyV2 {
+  readonly audience?: WorldViewV2['audience']
+  readonly sourceId?: Id
+  terrainIntervalsAt(terrainFloorId: Id, p: PointMm, stage: 'host' | 'excavated'): readonly SolidIntervalV2[]
+  terrainSurfaceAt(terrainFloorId: Id, p: PointMm): SpatialSurfaceHitV2 | undefined
+  traceSegment(fromMm: WorldPointMm, toMm: WorldPointMm, options?: SpatialQueryOptionsV2): SpatialTraceHitV2 | undefined
+  groundAt(floorId: Id, p: PointMm, spaceId?: Id): number | undefined
+  tiles(terrainFloorId: Id, boundsMm?: BoundsMm): Iterable<GeologyTileV2>
+  /** A void step is a cooperative pause. Only complete tiles enter the shared cache. */
+  tileSteps(terrainFloorId: Id, boundsMm?: BoundsMm): Iterable<GeologyTileV2 | void>
+  /** Optionally omit faces whose highest vertex cannot raise a known foundation. */
+  facetsIn(terrainFloorId: Id, boundsMm: BoundsMm, aboveMm?: number): readonly GeologyFacetV2[]
+  /** True rock cross-section, or the dry top surface as seen from above. */
+  solidSlice(terrainFloorId: Id, elevationMm: number, kind?: 'solid' | 'surface'): MultiPolygon
+  section(terrainFloorId: Id, elevationMm: number): readonly [PointMm, PointMm][]
+  patchOutlines(terrainFloorId: Id): readonly (readonly PointMm[][])[]
+  /** A support change here can also move the underside of a higher patch. */
+  supportsPatchAbove(terrainFloorId: Id, outline: PointMm[]): boolean
+}
+
+type ProjectedScene = Pick<AudienceSceneV2, 'floors' | 'excavations'>
+const byView = new WeakMap<WorldViewV2, GeologyV2>()
+const compiled = new WeakMap<ProjectedScene, GeologyV2>()
+const supported = new WeakMap<AudienceSceneV2, AudienceSceneV2>()
+// A presentation or glass edit must not evict the last welded terrain
+// or its ray index. Key the last result by immutable source data, never
+// by a project id. Weak references avoid pinning meshes to undo history.
+const previousTerrain = new WeakMap<object, WeakRef<GeologyV2>>()
+const terrainInputs = new WeakMap<GeologyV2, unknown>()
+function geometryInputs(scene: ProjectedScene) {
+  return [scene.excavations, scene.floors.map(v => [
+    v.sourceId, v.audience, v.floor, v.boundsMm, v.excavations, v.layers,
+    v.rooms, v.walls, v.buildings, v.paths, v.terrainAreas, v.derivedRelations,
+    v.relations, v.environment.landscape?.baseFloorId,
+  ])]
+}
+
+export function hasSpatialGround(view: WorldViewV2): boolean {
+  return view.floor.terrainDomain === 'none' || view.floor.terrainDomain === 'patches' ||
+    !!view.floor.surfaceHostFloorId || !!view.excavations?.length ||
+    view.environment.landscape?.baseFloorId === view.floor.id
+}
+
+/** Binding is intentionally ephemeral. A document, serialized scene or
+ * different audience must never retain a pointer to unfiltered geology. */
+export function bindGeologyToView(view: WorldViewV2, geology: GeologyV2) {
+  if (geology.audience !== view.audience || geology.sourceId !== view.sourceId) throw new Error('地形与当前工程或受众不符。')
+  byView.set(view, geology)
+  return view
+}
+
+export function geologyForView(view: WorldViewV2): GeologyV2 {
+  return byView.get(view) ?? compileGeology({ floors: [view], excavations: view.excavations ?? [] })
+}
+
+function facetBounds({ a, b, c }: GeologyFacetV2): BoundsMm {
+  const x = Math.min(a.x, b.x, c.x), y = Math.min(a.y, b.y, c.y)
+  return { x, y, width: Math.max(a.x, b.x, c.x) - x, height: Math.max(a.y, b.y, c.y) - y }
+}
+
+interface FaceIndex { head: Int32Array; prev: Int32Array }
+const faceIndexes = new WeakMap<GeologyTileV2, FaceIndex>()
+
+/** The cut kernel already split every face at grid cell boundaries. Retain
+ * those bins for ray, capsule and footprint queries instead of sorting a
+ * second BVH. A vertical wall can lie exactly on a bin boundary. */
+type Ray = { origin: WorldPointMm; dx: number; dy: number; dz: number; limit: number }
+function rayRange(origin: number, delta: number, left: number, right: number) {
+  if (Math.abs(delta) < 1e-8) return left <= origin && origin <= right ? [0, 1] : undefined
+  const first = (left - origin) / delta, last = (right - origin) / delta
+  const lo = Math.max(0, Math.min(first, last)), hi = Math.min(1, Math.max(first, last))
+  if (lo <= hi) return [lo, hi]
+}
+
+/** A small footprint or a 2D sight line may be queried before there is
+ * any 3D renderer. Only generate cells it actually touches, through the
+ * same cut kernel. Subsequent tile welding only subdivides these faces. */
+const probes = new WeakMap<Host, Map<number, GeologyFacetV2[]>>()
+function probe(host: Host, col: number, row: number, ray?: Ray, aboveMm?: number) {
+  const { xs, ys, heightAt } = host.grid, index = row * xs.length + col
+  if (ray || aboveMm !== undefined) {
+    const a = heightAt(index), b = heightAt(index + 1), c = heightAt(index + xs.length), d = heightAt(index + xs.length + 1)
+    // The two affine triangles attain their maximum at a grid corner.
+    // Subtracting voids or truncating a suspended base cannot raise it.
+    const peak = Math.max(a, b, c, d)
+    if (aboveMm !== undefined && Math.ceil(peak) <= aboveMm) return
+    if (ray) {
+      const start = ray.origin.elevationMm, end = start + ray.dz * ray.limit
+      if (Math.min(start, end) > peak + 1e-5) return
+      if (!host.patchy && Math.max(start, end) < Math.min(a, b, c, d) - 1e-5 && (!host.cuts.length ||
+        !host.intersectsCavity({ x: xs[col], y: ys[row], width: xs[col + 1] - xs[col], height: ys[row + 1] - ys[row] }))) return
+    }
+  }
+  let cache = probes.get(host)
+  if (!cache) probes.set(host, cache = new Map())
+  let faces = cache.get(index)
+  if (!faces) {
+    if (cache.size >= 2048) cache.delete(cache.keys().next().value!)
+    appendCell(host, faces = [], col, row)
+    cache.set(index, faces)
+  }
+  return faces
+}
+
+function visitFaces(host: Host, extent: TileExtent, tile: GeologyTileV2 | undefined, bounds: BoundsMm,
+  visit: (face: GeologyFacetV2) => void, ray?: Ray, aboveMm?: number) {
+  const { xs, ys } = host.grid
+  const { x: left, y: top } = extent
+  const right = extent.endX - 1, bottom = extent.endY - 1
+  const width = right - left + 1
+  let index = tile && faceIndexes.get(tile)
+  if (tile && !index) {
+    const head = new Int32Array(width * (bottom - top + 1)).fill(-1)
+    const prev = new Int32Array(tile.facets.length)
+    for (let k = 0; k < tile.facets.length; k++) {
+      const { a, b, c } = tile.facets[k]
+      const i = Math.min(right, Math.max(left, gridCell(xs, (a.x + b.x + c.x) / 3)))
+      const j = Math.min(bottom, Math.max(top, gridCell(ys, (a.y + b.y + c.y) / 3)))
+      const cell = (j - top) * width + i - left
+      prev[k] = head[cell]
+      head[cell] = k
+    }
+    faceIndexes.set(tile, index = { head, prev })
+  }
+  const startX = Math.max(left, gridCell(xs, bounds.x - 1e-5)), startY = Math.max(top, gridCell(ys, bounds.y - 1e-5))
+  const endX = Math.min(right, gridCell(xs, bounds.x + bounds.width + 1e-5))
+  const endY = Math.min(bottom, gridCell(ys, bounds.y + bounds.height + 1e-5))
+  for (let j = startY; j <= endY; j++) {
+    let lo = startX, hi = endX
+    if (ray && endX - startX >= 2) {
+      const t = rayRange(ray.origin.y, ray.dy, ys[j] - 1e-5, ys[j + 1] + 1e-5)
+      if (!t || ray.limit < t[0]) continue
+      const a = ray.origin.x + ray.dx * t[0], b = ray.origin.x + ray.dx * Math.min(ray.limit, t[1])
+      lo = Math.max(lo, gridCell(xs, Math.min(a, b) - 1e-5))
+      hi = Math.min(hi, gridCell(xs, Math.max(a, b) + 1e-5))
+    }
+    for (let i = lo; i <= hi; i++) {
+      if (tile && index) {
+        for (let k = index.head[(j - top) * width + i - left]; k >= 0; k = index.prev[k]) visit(tile.facets[k])
+      } else {
+        const local = probe(host, i, j, ray, aboveMm)
+        if (local) for (const face of local) visit(face)
+      }
+    }
+  }
+}
+
+function intersection(from: WorldPointMm, dx: number, dy: number, dz: number, { a, b, c }: GeologyFacetV2) {
+  const ux = b.x - a.x, uy = b.y - a.y, uz = b.elevationMm - a.elevationMm
+  const vx = c.x - a.x, vy = c.y - a.y, vz = c.elevationMm - a.elevationMm
+  const px = dy * vz - dz * vy, py = dz * vx - dx * vz, pz = dx * vy - dy * vx
+  const determinant = ux * px + uy * py + uz * pz
+  if (Math.abs(determinant) < 1e-9) return
+  const tx = from.x - a.x, ty = from.y - a.y, tz = from.elevationMm - a.elevationMm
+  const u = (tx * px + ty * py + tz * pz) / determinant
+  if (u < -1e-8 || u > 1 + 1e-8) return
+  const qx = ty * uz - tz * uy, qy = tz * ux - tx * uz, qz = tx * uy - ty * ux
+  const v = (dx * qx + dy * qy + dz * qz) / determinant
+  if (v < -1e-8 || u + v > 1 + 1e-8) return
+  const t = (vx * qx + vy * qy + vz * qz) / determinant
+  if (t > 1e-9 && t <= 1 + 1e-9) return Math.min(1, t)
+}
+
+/** Projections deep-copy bounds and samples on every edit. Keep only weak
+ * references to the previous tile per audience and location, so switching
+ * maps does not retain entire scenes. Compare exact local samples and
+ * outlines, never a document revision or a lossy hash. */
+const revisions = new Map<string, WeakRef<GeologyTileV2>>()
+const signatures = new WeakMap<GeologyTileV2, string>()
+const areaBounds = new WeakMap<readonly PointMm[], BoundsMm>()
+function footprint(points: readonly PointMm[]) {
+  const previous = areaBounds.get(points)
+  if (previous) return previous
+  let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity
+  for (const p of points) {
+    x = Math.min(x, p.x); y = Math.min(y, p.y)
+    right = Math.max(right, p.x); bottom = Math.max(bottom, p.y)
+  }
+  const box = { x, y, width: right - x, height: bottom - y }
+  areaBounds.set(points, box)
+  return box
+}
+
+function* cachedTile(host: Host, view: WorldViewV2, extent: TileExtent) {
+  const { x, y, endX, endY, boundsMm } = extent
+  const { grid } = host
+  const margin = padBounds(boundsMm, grid.step)
+  const local = host.candidates(margin)
+  const samples: number[] = []
+  const fromX = Math.max(0, x - 1), fromY = Math.max(0, y - 1)
+  const toX = Math.min(grid.xs.length - 1, endX + 1), toY = Math.min(grid.ys.length - 1, endY + 1)
+  for (let j = fromY; j <= toY; j++) for (let i = fromX; i <= toX; i++) samples.push(grid.heightAt(j * grid.xs.length + i))
+  // Multiple small patches can share a tile. Only sample the base planes
+  // of cells that intersect that particular outline and their common rim.
+  for (const patch of local.patches) {
+    const b = patch.rings[0].bounds
+    const left = Math.max(fromX, gridCell(grid.xs, b.x - 1e-5)), top = Math.max(fromY, gridCell(grid.ys, b.y - 1e-5))
+    const right = Math.min(toX, 1 + gridCell(grid.xs, b.x + b.width + 1e-5))
+    const bottom = Math.min(toY, 1 + gridCell(grid.ys, b.y + b.height + 1e-5))
+    for (let j = top; j <= bottom; j++) for (let i = left; i <= right; i++) samples.push(grid.heightAt(j * grid.xs.length + i, patch))
+  }
+  const key = JSON.stringify([boundsMm, grid.xs.slice(fromX, endX + 2), grid.ys.slice(fromY, endY + 2), host.patchy,
+    // Finish colour and entrance framing belong to the renderer. They do
+    // not move a seam or change which excavation owns a collision facet.
+    samples, local.cuts.map(({ cavity: c }) => [c.id, c.floorId, c.terrainFloorId, c.polygonMm,
+      c.bottomElevationMm, c.clearHeightMm, c.ceiling]), local.patches.map(p => [p.areaId, p.support, p.rings.map(r => r.points)]),
+    view.terrainAreas.filter(area => overlaps(margin, footprint(area.polygonMm)) && !isLayerHidden(view.layers, area.layerId))
+      .map(area => [area.id, area.spaceId, area.kind, area.priority, area.elevationMm, area.polygonMm]),
+    view.derivedRelations?.waterRegions?.flatMap(region => region.fragments.flatMap(fragment =>
+      fragment.polygons.filter(poly => overlaps(margin, footprint(poly.outerMm))).map(poly => [fragment.sourceId, poly])))])
+  const slot = JSON.stringify([view.sourceId, view.audience, view.floor.id, x, y])
+  const last = revisions.get(slot)?.deref()
+  if (last && signatures.get(last) === key) return last
+  const tile = yield* bakeTile(host, extent)
+  if (revisions.size >= 1024) revisions.delete(revisions.keys().next().value!)
+  revisions.set(slot, new WeakRef(tile))
+  signatures.set(tile, key)
+  return tile
+}
+
+export function compileGeology(scene: ProjectedScene): GeologyV2 {
+  const previous = compiled.get(scene)
+  if (previous) return previous
+  const { sourceId, audience } = scene.floors[0] ?? {}
+  const views = new Map(scene.floors.map(view => [view.floor.id, view]))
+  for (const view of views.values()) {
+    if (view.sourceId !== sourceId || view.audience !== audience) throw new Error('不能混用不同工程或受众的地表。')
+  }
+  const key = audience === 'gm' && scene.floors.find(v => v.floor.heightfield)?.floor.heightfield?.rleMm
+  const anchor = key && Object.isFrozen(key) ? key : undefined
+  const inputs = anchor ? geometryInputs(scene) : undefined
+  const reuse = anchor && previousTerrain.get(anchor)?.deref()
+  if (reuse && sameJsonValue(terrainInputs.get(reuse), inputs)) {
+    compiled.set(scene, reuse)
+    for (const view of views.values()) bindGeologyToView(view, reuse)
+    return reuse
+  }
+  const cavities = scene.excavations.filter(cut => (audience !== 'player' || cut.visibility === 'public') &&
+    !isLayerHidden(views.get(cut.floorId)?.layers, cut.layerId)).map(prepareCavity)
+  const ordered = scene.floors.toSorted((a, b) => a.floor.elevationMm - b.floor.elevationMm || a.floor.index - b.floor.index)
+  const hosts = new Map<Id, Host>()
+  const tilesByHost = new Map<Id, Map<number, GeologyTileV2>>()
+  const cutsById = new Map(cavities.map(c => [c.cavity.id, c]))
+  const decks = ordered.some(v => v.floor.terrainDomain === 'patches') ? roofSupport(ordered) : undefined
+
+  for (const view of ordered) {
+    if (view.floor.terrainDomain === 'none') continue
+    const beneath = [...hosts.values()].filter(h => h.floor.elevationMm < view.floor.elevationMm)
+    const host = prepareHost(view, cavities, (p, top, margin) => {
+      let support = decks?.(p, top, margin)
+      for (const lower of beneath) {
+        for (const span of lower.intervals(p)) {
+          if (span.topElevationMm <= top + 350 && span.topElevationMm > (support ?? -Infinity)) support = span.topElevationMm
+        }
+      }
+      return support
+    })
+    hosts.set(view.floor.id, host)
+    tilesByHost.set(view.floor.id, new Map())
+  }
+
+  function* tileSteps(id: Id, boundsMm?: BoundsMm) {
+    const host = hosts.get(id)
+    if (!host) return
+    const cache = tilesByHost.get(id)!
+    for (const extent of tileExtents(host, boundsMm ?? host.boundsMm)) {
+      const index = extent.y * host.grid.xs.length + extent.x
+      let tile = cache.get(index)
+      if (!tile) {
+        const built = yield* cachedTile(host, views.get(id)!, extent)
+        tile = cache.get(index) ?? built
+        cache.set(index, tile)
+      }
+      yield tile
+    }
+  }
+
+  function* tiles(id: Id, boundsMm?: BoundsMm) {
+    for (const step of tileSteps(id, boundsMm)) if (step) yield step
+  }
+
+  function visitRegion(id: Id, bounds: BoundsMm, visit: (face: GeologyFacetV2) => void, ray?: Ray, aboveMm?: number) {
+    const host = hosts.get(id)
+    if (!host) return
+    const cache = tilesByHost.get(id)!
+    for (const extent of tileExtents(host, bounds)) {
+      const tile = cache.get(extent.y * host.grid.xs.length + extent.x)
+      if (tile && aboveMm !== undefined && tile.maxElevationMm <= aboveMm) continue
+      if (ray) {
+        const { x, y, width, height } = extent.boundsMm
+        const xRange = rayRange(ray.origin.x, ray.dx, x - 1e-5, x + width + 1e-5)
+        const yRange = rayRange(ray.origin.y, ray.dy, y - 1e-5, y + height + 1e-5)
+        if (!xRange || !yRange) continue
+        const lo = Math.max(xRange[0], yRange[0])
+        const hi = Math.min(xRange[1], yRange[1], ray.limit)
+        if (lo > hi) continue
+        if (tile) {
+          const a = ray.origin.elevationMm + ray.dz * lo, b = ray.origin.elevationMm + ray.dz * hi
+          if (Math.max(a, b) < tile.minElevationMm - 1e-5 || Math.min(a, b) > tile.maxElevationMm + 1e-5) continue
+        }
+      }
+      visitFaces(host, extent, tile, bounds, visit, ray, aboveMm)
+    }
+  }
+
+  function traceSegment(from: WorldPointMm, to: WorldPointMm, options?: SpatialQueryOptionsV2) {
+    const bounds = padBounds(segmentBounds(from, to), 1e-5)
+    const dx = to.x - from.x, dy = to.y - from.y, dz = to.elevationMm - from.elevationMm
+    const length = Math.hypot(dx, dy, dz)
+    const ray = { origin: from, dx, dy, dz, limit: 1 }
+    let hit: SpatialTraceHitV2 | undefined
+    const hostId = options?.floorId && views.get(options.floorId)?.floor.surfaceHostFloorId
+    const cut = options?.spaceId && cutsById.get(options.spaceId)
+    for (const [id, host] of hosts) {
+      if (!rayRange(from.elevationMm, dz, host.low - 1e-5, host.high + 1e-5)) continue
+      if (options?.floorId && id !== options.floorId && id !== hostId &&
+          !(cut && cut.cavity.terrainFloorId === id) && !host.cuts.some(c => c.cavity.floorId === options.floorId)) continue
+      visitRegion(id, bounds, face => {
+        if (options?.excludeEntityId && face.entityId === options.excludeEntityId) return
+        const t = intersection(from, dx, dy, dz, face)
+        if (t === undefined || hit && hit.t <= t) return
+        ray.limit = t
+        hit = { t, distanceMm: length * t, floorId: id, kind: face.kind, normal: facetNormal(face),
+          pointMm: { x: from.x + dx * t, y: from.y + dy * t, elevationMm: from.elevationMm + dz * t },
+          ...(face.entityId && { entityId: face.entityId }), ...(face.spaceId && { spaceId: face.spaceId }) }
+      }, ray)
+    }
+    return hit
+  }
+
+  const slices = new Map<string, MultiPolygon>()
+  function slice(id: Id, level: number, kind: 'solid' | 'surface' = 'solid') {
+    const host = hosts.get(id)
+    if (!host) return []
+    const key = JSON.stringify([id, level, kind])
+    let polygons = slices.get(key)
+    if (!polygons) {
+      if (slices.size >= 16) slices.delete(slices.keys().next().value!)
+      slices.set(key, polygons = solidSlice(host, level, kind))
+    }
+    return polygons
+  }
+
+  const result: GeologyV2 = {
+    sourceId, audience, tiles, tileSteps, traceSegment,
+    terrainIntervalsAt: (id, p, stage) => hosts.get(id)?.intervals(p, stage) ?? [],
+    terrainSurfaceAt: (id, p) => hosts.get(id)?.surface(p),
+    facetsIn(id, bounds, aboveMm) {
+      const faces: GeologyFacetV2[] = []
+      visitRegion(id, bounds, face => {
+        if (aboveMm !== undefined && Math.max(face.a.elevationMm, face.b.elevationMm, face.c.elevationMm) <= aboveMm) return
+        if (overlaps(facetBounds(face), bounds)) faces.push(face)
+      }, undefined, aboveMm)
+      return faces
+    },
+    groundAt(id, p, spaceId) {
+      const floor = views.get(id)?.floor
+      if (!floor || !overlaps(floor.boundsMm, pointBounds(p))) return
+      const cut = spaceId && cutsById.get(spaceId)
+      if (cut && cut.cavity.floorId === id && cut.ring.contains(p)) {
+        const level = cut.bottom()
+        return hosts.get(cut.cavity.terrainFloorId)?.intervals(p).find(span =>
+          Math.abs(span.topElevationMm - level) < 1e-6)?.topElevationMm
+      }
+      if (floor.surfaceHostFloorId) return hosts.get(floor.surfaceHostFloorId)?.surface(p)?.pointMm.elevationMm
+      if (floor.terrainDomain === 'none') return floor.elevationMm
+      return hosts.get(id)?.intervals(p).at(-1)?.topElevationMm
+    },
+    solidSlice: slice,
+    section: (id, level) => hosts.has(id) ? sectionEdges(hosts.get(id)!, slice(id, level)) : [],
+    patchOutlines: id => hosts.get(id)?.patches.map(patch => patch.rings.map(ring => ring.points)) ?? [],
+    supportsPatchAbove(id, outline) {
+      const host = hosts.get(id)
+      if (!host) return false
+      const bounds = footprint(outline)
+      for (const upper of hosts.values()) {
+        if (!upper.patchy || upper.floor.elevationMm <= host.floor.elevationMm) continue
+        // An edge vertex is interpolated from the stations of its grid cell.
+        const area = padBounds(bounds, upper.grid.step)
+        if (upper.candidates(area).patches.some(p => p.support.mode !== 'grounded')) return true
+      }
+      return false
+    },
+  }
+  compiled.set(scene, result)
+  if (anchor) {
+    terrainInputs.set(result, inputs)
+    previousTerrain.set(anchor, new WeakRef(result))
+  }
+  for (const view of views.values()) bindGeologyToView(view, result)
+  return result
+}
+
+/** Project once, after audience filtering. Neither the document nor its
+ * shared rooms/walls are changed, including when the terrain host is hidden. */
+export function resolveSupportedFloors(scene: AudienceSceneV2): AudienceSceneV2 {
+  const prior = supported.get(scene)
+  if (prior) return prior
+  if (!scene.floors.some(v => v.floor.surfaceHostFloorId || v.rooms.some(room => room.spaceId))) return scene
+  const source = compileGeology(scene)
+  const result = { ...scene, floors: scene.floors.map(view => projectSupportedView(view, source)) }
+  supported.set(scene, result)
+  supported.set(result, result)
+  return result
+}

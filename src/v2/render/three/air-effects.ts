@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { pointInPolygonMm, pointInResolvedMask, pointInWaterPolygon, type PackRenderRecipe, type PointMm, type WaterEdgeV2, type WorldViewV2 } from '@sceneweave/core'
 import type { EffectFrame } from './effect-frame.js'
 import type { PackResolver } from './pack-context.js'
+import { enclosureShader, enclosureUniforms, setEnclosureUniforms } from './enclosure-uniforms.js'
 
 type AirRecipe = NonNullable<PackRenderRecipe['air']>
 type AirKind = 'smoke' | 'steam' | 'firefly' | 'dust' | 'spark'
@@ -144,6 +145,7 @@ function gatherEmitters({ view, architecture, resolvePack, groundY }: SceneAirIn
 const types: Record<AirKind, number> = { smoke: 0, steam: 1, firefly: 2, dust: 3, spark: 4 }
 const particleLimit = 1024
 const airVertex = /* glsl */ `
+  ${enclosureShader}
   attribute vec4 traits;
   attribute vec3 tint;
   uniform vec2 breeze;
@@ -158,6 +160,7 @@ const airVertex = /* glsl */ `
     bool plume = type < 1.5;
     float phase = time * (0.44 + variant * 0.67) + start * 7.0;
     vec3 p = position;
+    vec2 localBreeze = swExteriorAir(p) ? breeze : vec2(0.0);
     float fade, worldSize;
     if (plume) {
       float steam = step(0.5, type);
@@ -165,7 +168,7 @@ const airVertex = /* glsl */ `
       float rise = mix(2.85, 2.25, steam) * age * (0.90 + 0.18 * variant);
       float curl = age * 6.8 - time * 0.42 + seed * 2.2;
       float spread = age * mix(0.44, 0.32, steam);
-      p.xz += breeze * (1.48 * age * age) + spread * vec2(sin(curl), cos(curl * 0.83));
+      p.xz += localBreeze * (1.48 * age * age) + spread * vec2(sin(curl), cos(curl * 0.83));
       p.y += rise;
       fade = smoothstep(0.0, 0.13, age) * (1.0 - smoothstep(0.37, 0.94, age)) * mix(0.23, 0.28, steam);
       worldSize = 0.27 + age * mix(1.12, 0.95, steam);
@@ -174,7 +177,7 @@ const airVertex = /* glsl */ `
       float flight = time * (0.62 + 0.28 * variant) + seed * 31.0;
       float pulse = pow(0.5 + 0.5 * sin(time * (0.91 + 0.48 * variant) + start * 6.3 + seed * 37.0), 2.4);
       float wander = mix(0.18, 0.43, variant);
-      p.xz += wander * vec2(sin(flight) + 0.20 * sin(flight * 0.43), cos(flight * 0.81)) + breeze * 0.05;
+      p.xz += wander * vec2(sin(flight) + 0.20 * sin(flight * 0.43), cos(flight * 0.81)) + localBreeze * 0.05;
       p.y += 0.16 + 0.30 * variant + 0.16 * sin(1.27 * flight);
       fade = (0.02 + 0.55 * pulse) * fireflyLight;
       worldSize = 0.052 + 0.030 * pulse;
@@ -182,12 +185,13 @@ const airVertex = /* glsl */ `
     } else {
       float heartbeat = pow(max(0.0, sin(phase * 1.46 + seed * 79.0)), mix(2.5, 7.5, step(3.5, type)));
       float wander = mix(0.40, 1.02, variant);
-      p.xz += wander * vec2(sin(phase + seed * 13.0), cos(phase * 1.17)) + breeze * (0.12 + 0.20 * variant);
+      p.xz += wander * vec2(sin(phase + seed * 13.0), cos(phase * 1.17)) + localBreeze * (0.12 + 0.20 * variant);
       p.y += 0.32 + 0.34 * sin(phase * 1.36 + 6.3 * start) + 0.41 * variant;
       fade = (0.06 + heartbeat * 0.88) * 0.68;
       worldSize = 0.055 + 0.026 * heartbeat;
       vGrain = vec3(seed, -type, phase);
     }
+    if (swUnderwater(p) || swSheltered(position) != swSheltered(p)) fade = 0.0;
     vec4 cameraSpace = viewMatrix * vec4(p, 1.0);
     float distance = max(0.1, -cameraSpace.z);
     float orthographic = float(projectionMatrix[3][3] > 0.5);
@@ -238,6 +242,7 @@ const airFragment = /* glsl */ `
 export class SceneAirEffects {
   readonly group = new THREE.Group()
   private readonly uniforms = {
+    ...enclosureUniforms(),
     time: { value: 0 }, breeze: { value: new THREE.Vector2() },
     fireflyLight: { value: 0 }, heightPx: { value: 1 },
   }
@@ -285,6 +290,7 @@ export class SceneAirEffects {
       return
     }
     if (this.input?.view !== view || this.input.architecture !== input.architecture) {
+      setEnclosureUniforms(this.uniforms, view.enclosures, view.environment.globalWaterLevelMm)
       this.sources = gatherEmitters(input)
       this.changed.clear()
       this.input = input
@@ -296,7 +302,7 @@ export class SceneAirEffects {
     const time = view.environment.timeOfDay
     const darkness = input.darkness ?? (time === 'night' ? 1 : time === 'dusk' ? .76 : time === 'dawn' ? .48 : .09)
     this.uniforms.fireflyLight.value = THREE.MathUtils.smoothstep(darkness, .36, .90)
-    const density = frame.purpose === 'capture' || frame.quality === 'high' ? 1 : .58
+    const density = frame.purpose === 'capture' ? 1 : (frame.quality === 'high' ? 1 : .58) * (frame.detailScale ?? 1)
     let visibilityChanged = false
     for (const source of this.sources) {
       const shown = !source.node || visibleAnchor(source.node)

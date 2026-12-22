@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as THREE from 'three'
+import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js'
+import { hideNamedChildren, mountEmbeddedOpeningGlb, waitForArchitectureDetails } from './arch-assets.js'
 import { createBlankWorld, filterWorldForAudience, type OpeningV2, type WallV2 } from '@sceneweave/core'
 import { buildArchitecture, type ThreeThemePack } from './architecture.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -136,6 +138,30 @@ type DrawMesh = THREE.Mesh<THREE.BufferGeometry, THREE.Material[]>
 function visibleRegions(batches: WallRenderBatches): DrawMesh[] {
   return batches.group.children.filter(child => child.visible && child.name === 'render-wall-region') as DrawMesh[]
 }
+
+it('keeps the street proxy after a pending door model hides its fallback geometry', async () => {
+  const { walls, tracker, mount, scene } = fixture(24)
+  walls.forEach(({ slab }, i) => slab.geometry.scale(1 + i / 50, 1, 1))
+  const frame = walls[0].pane!.parent!
+  frame.children[0].name = 'wood-door'
+  const sceneModel = new THREE.Group().add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial()))
+  const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockResolvedValue({ scene: sceneModel } as GLTF)
+  try {
+    mountEmbeddedOpeningGlb(frame, { id: 'wood', mimeType: 'model/gltf-binary', dataUrl: 'data:model/gltf-binary;base64,Z2xURg==' },
+      'embedded-door-model', tracker, () => hideNamedChildren(frame, new Set(['wood-door'])))
+    const batches = mount()
+    const draw = () => batches.render(() => {
+      expect(walls.every(({ slab }) => slab.layers.mask === 0)).toBe(true)
+      expect(visibleRegions(batches).length + visibleInstances(batches).length).toBeGreaterThan(0)
+    }, true, true)
+    draw()
+    await waitForArchitectureDetails(frame)
+    scene.updateMatrixWorld()
+    expect(frame.children[0].visible).toBe(false)
+    expect(frame.getObjectByName('embedded-door-model')).toBe(sceneModel)
+    draw()
+  } finally { load.mockRestore() }
+})
 
 function wallDraws(scene: THREE.Scene) {
   let count = 0

@@ -57,6 +57,113 @@ function fixture() {
 }
 
 describe('planar water reflection', () => {
+  it('reuses a mirror independently of the static background and never publishes its own shadow map', () => {
+    const f = fixture()
+    const state = { stable: true, revision: 1, elapsed: 0, dynamic: true, detail: 1, shadowDrawn: false }
+    const sun = new THREE.DirectionalLight()
+    sun.castShadow = true
+    f.scene.add(sun)
+    const sample = (time: number) => {
+      state.elapsed = time
+      f.reflection.render(f.renderer as unknown as THREE.WebGLRenderer, f.scene, f.camera, f.terrain, true, [],
+        () => expect(fluidMirror(f.large.material)!.weight.value).toBeGreaterThan(0), false, 4, [], state)
+      return f.reflection.captures
+    }
+    try {
+      // The spatial main pass has already provided a valid shared depth.
+      f.renderer.shadowMap.autoUpdate = f.renderer.shadowMap.needsUpdate = false
+      f.renderer.render.mockImplementation(() => {
+        expect(f.renderer.shadowMap).toEqual({ autoUpdate: false, needsUpdate: false })
+        expect(sun.castShadow).toBe(true)
+      })
+      expect(sample(0)).toBe(1)
+      expect(sample(.012)).toBe(0)
+      state.shadowDrawn = true
+      expect(sample(.082)).toBe(0)
+      expect(sample(.099)).toBe(1)
+      state.dynamic = false
+      expect(sample(12)).toBe(0)
+      state.revision++
+      expect(sample(12.001)).toBe(1)
+      f.camera.position.x += .3
+      expect(sample(12.002)).toBe(1)
+      state.stable = false
+      expect(sample(12.003)).toBe(1)
+      state.stable = true
+      expect(sample(12.004)).toBe(1)
+    } finally { f.dispose() }
+  })
+
+  it('crops the reflection frustum to the visible shoreline without shifting the projected image', () => {
+    const f = fixture()
+    const state = { stable: true, revision: 1, elapsed: 0, dynamic: false, detail: 1 }
+    try {
+      f.large.visible = false
+      const original = new THREE.PerspectiveCamera()
+      expect(mirrorWaterCamera(f.camera, original, -1.2)).toBe(true)
+      const mirror = fluidMirror(f.small.material)!
+      const draw = () => {
+        const { x, y, z: width, w: height } = mirror.viewport.value
+        expect(width * height).toBeLessThan(.55)
+        expect(f.reflection.targetBytes).toBeCloseTo(450 * width * 300 * height * 8)
+        const point = new THREE.Vector3(3, -1.2, 3.4)
+        const cropped = point.clone().applyMatrix4(mirror.projection.value)
+        const full = point.clone().project(original)
+        expect(Math.max(Math.abs(cropped.x), Math.abs(cropped.y))).toBeLessThan(1)
+        expect((cropped.x + 1) * width + x * 2).toBeCloseTo(full.x + 1, 7)
+        expect((cropped.y + 1) * height + y * 2).toBeCloseTo(full.y + 1, 7)
+        expect(cropped.z).toBeCloseTo(full.z, 7)
+      }
+      for (const expected of [1, 0]) {
+        f.reflection.render(f.renderer as unknown as THREE.WebGLRenderer, f.scene, f.camera, f.terrain, true,
+          [], draw, false, 1, [], state)
+        expect(f.reflection.captures).toBe(expected)
+      }
+    } finally { f.dispose() }
+  })
+
+  it('measures water through clipped shorelines and holes, and frees the mirror at the lowest budget', () => {
+    const f = fixture()
+    const state = { stable: true, revision: 1, elapsed: 0, dynamic: false, detail: 1 }
+    const sample = () => f.reflection.render(f.renderer as unknown as THREE.WebGLRenderer, f.scene, f.camera, f.terrain,
+      true, [], () => {}, false, 4, [], state)
+    try {
+      f.small.visible = false
+      const shore = f.large.userData.fluidOutline
+      expect(shore).toHaveLength(1)
+      f.large.userData.fluidOutline = [[shore[0][0], shore[0][0]]]
+      sample()
+      expect(f.reflection.captures).toBe(0)
+      f.large.userData.fluidOutline = [[[[6, 2], [6.001, 2], [13, 7], [12.999, 7]]]]
+      sample()
+      expect(f.reflection.captures).toBe(0)
+      f.large.userData.fluidOutline = shore
+      sample()
+      expect(f.reflection.captures).toBe(1)
+      state.detail = .4
+      sample()
+      expect(f.reflection.captures).toBe(0)
+      expect(f.reflection.targetBytes).toBe(0)
+    } finally { f.dispose() }
+  })
+
+  it('shares the dominant water plane between storeys without bypassing privacy', () => {
+    const f = fixture()
+    try {
+      const dry = { ...f.terrain, fluidSurfaces: [] }
+      const sibling = { ...f.terrain }
+      const mirror = fluidMirror(f.large.material)!
+      const sample = (visible: boolean) => f.reflection.render(f.renderer as unknown as THREE.WebGLRenderer, f.scene,
+        f.camera, dry, true, [], () => expect(mirror.weight.value > 0).toBe(visible), false, 0, [sibling])
+      sample(true)
+      expect(f.reflection.captures).toBe(1)
+      sibling.allowFluidReflection = false
+      sample(false)
+      expect(f.reflection.captures).toBe(0)
+      expect(f.reflection.targetBytes).toBe(0)
+    } finally { f.dispose() }
+  })
+
   it('mirrors the world camera pose and clips samples below the water plane at an oblique angle', () => {
     const source = new THREE.PerspectiveCamera(54, 1.5, .12, 100)
     const parent = new THREE.Group()

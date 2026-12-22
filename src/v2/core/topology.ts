@@ -2,6 +2,8 @@ import { pointInPolygonMm } from './audience.js'
 import { mapBuildingOverridePositions, readBuildingRoomOverrides, type BuildingRoomOverridesV2 } from './building-attributes.js'
 import { cleanPointsMm, isSimpleRingMm, MIN_POLYGON_AREA_MM2, polygonAreaMm2, roundPointMm, translatePointMm } from './drawing.js'
 import { createGroundSamplerMm } from './relations/ground.js'
+import { roomExcavation } from './spatial/ownership.js'
+import { islandOwner } from './spatial/edits.js'
 import type {
   BuildingV2, Id, MaterialCategory, PointMm, PropV2, RoofSpecV2, RoomV2, Visibility, WallStyleKind,
   WallV2, WorldDocumentV2, WorldViewV2,
@@ -9,6 +11,8 @@ import type {
 
 export interface AddRoomInput {
   floorId: Id
+  /** Omit to infer a cave. Null explicitly draws on the outer terrain. */
+  spaceId?: Id | null
   polygonMm: PointMm[]
   layerId?: Id
   packId?: string
@@ -197,7 +201,7 @@ export function resizeWallWithOpenings(wall: WallV2, startMm: PointMm, endMm: Po
 export function worldEntityIds(doc: WorldDocumentV2): Set<Id> {
   const ids = new Set([doc.id, ...Object.keys(doc.assets)])
   for (const entities of [doc.floors, doc.buildings, doc.rooms, doc.walls, doc.terrainAreas, doc.paths,
-    doc.props, doc.lights, doc.privacyMasks, doc.notes]) {
+    doc.props, doc.lights, doc.privacyMasks, doc.notes, doc.enclosures ?? [], doc.excavations ?? [], doc.cameraViewpoints ?? []]) {
     for (const entity of entities) ids.add(entity.id)
   }
   for (const wall of doc.walls) for (const opening of wall.openings) ids.add(opening.id)
@@ -429,11 +433,14 @@ export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput
   const floor = doc.floors.find(candidate => candidate.id === input.floorId)
   if (!floor) throw new RangeError(`Unknown floor: ${input.floorId}`)
   const allocate = createWorldIdAllocator(doc, reservedIds)
+  const cavity = roomExcavation(doc, input)
+  const spaceId = input.spaceId ?? cavity?.id ?? islandOwner(doc, input.floorId, input.polygonMm)?.id
   const room: RoomV2 = {
+    ...(spaceId && { spaceId }),
     id: allocate('room'), floorId: floor.id, name: input.name ?? 'Room', purpose: input.purpose ?? '',
     ...(input.layerId !== undefined && { layerId: input.layerId }),
     ...(input.packId !== undefined && { packId: input.packId }),
-    polygonMm: roomRing(input.polygonMm, 0), elevationMm: input.elevationMm ?? floor.elevationMm,
+    polygonMm: roomRing(input.polygonMm, 0), elevationMm: input.elevationMm ?? cavity?.bottomElevationMm ?? floor.elevationMm,
     floorMaterial: input.floorMaterial ?? 'wood-floor', visibility: input.visibility ?? 'public',
     floorTextureAssetId: input.floorTextureAssetId,
   }
@@ -649,7 +656,7 @@ function insertRoomWithSharedWalls(
   original?: { building?: BuildingV2; walls: RoomWallSource[] },
 ) {
   const { id: roomId, floorId, polygonMm: ring } = room
-  const floorWalls = doc.walls.filter(wall => wall.floorId === floorId)
+  const floorWalls = doc.walls.filter(wall => wall.floorId === floorId && wall.spaceId === room.spaceId)
   const { polygonMm, claims, exterior } = resolveRoomBoundary(ring, floorWalls, original ? MIN_POLYGON_AREA_MM2 : 0)
   if (doc.assemblies?.length && claims.size) {
     const layers = new Map(doc.layers?.map(layer => [layer.id, layer.assemblyId]))
@@ -671,6 +678,7 @@ function insertRoomWithSharedWalls(
   const buildingId = building.id
   const newWalls = exterior.map(segment => inheritExteriorWall({
     ...segment, id: allocate('wall'), floorId, buildingId, roomIds: [roomId], openings: [],
+    ...(room.spaceId && { spaceId: room.spaceId }),
     ...(room.layerId !== undefined && { layerId: room.layerId }),
     ...(room.packId !== undefined && { packId: room.packId }),
     thicknessMm: defaults.wallThicknessMm ?? DEFAULT_WALL_THICKNESS_MM,
@@ -898,7 +906,7 @@ export function reshapeRoomWithSharedWalls(
   }
 }
 
-export function removeRoomReference<T extends { roomId?: Id; floorId: Id; positionMm: PointMm; visibility: Visibility }>(
+export function removeRoomReference<T extends { roomId?: Id; spaceId?: Id; floorId: Id; positionMm: PointMm; visibility: Visibility }>(
   entity: T, room: RoomV2,
 ): T {
   const wasAssigned = entity.roomId === room.id
@@ -906,7 +914,11 @@ export function removeRoomReference<T extends { roomId?: Id; floorId: Id; positi
     && pointInPolygonMm(entity.positionMm, room.polygonMm)))
   if (!wasAssigned && (!preservePrivacy || entity.visibility === 'gm')) return entity
   const next = { ...entity, visibility: preservePrivacy ? 'gm' as const : entity.visibility }
-  if (wasAssigned) delete next.roomId
+  if (wasAssigned) {
+    delete next.roomId
+    // An imported occupant may have inherited the room's space implicitly.
+    if (!next.spaceId && room.spaceId) next.spaceId = room.spaceId
+  }
   return next
 }
 

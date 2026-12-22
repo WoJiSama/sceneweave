@@ -1,5 +1,5 @@
 import {
-  expandedBoundsMm, isLayerHidden, isLayerLocked, measureFluidCenterlineMm, projectFluidCenterlineSegmentMm, resolveFluidSettings,
+  expandedBoundsMm, isLayerHidden, isLayerLocked, matchesConstructionSite, measureFluidCenterlineMm, projectFluidCenterlineSegmentMm, resolveFluidSettings,
   type PathV2, type PointMm, type RoomV2, type TerrainAreaV2, type WorldViewV2,
 } from '@sceneweave/core'
 import { getFluidSurfaceElevationMm } from './fluid.js'
@@ -29,6 +29,10 @@ function checkGrade(view: WorldViewV2, entity: Road | RoomV2 | TerrainAreaV2, op
   if (view.audience !== 'player' || entity.floorId !== view.floor.id || entity.visibility !== 'public' ||
     isLayerHidden(view.layers, entity.layerId) || isLayerLocked(view, entity.layerId)) {
     throw new Error('整地仅适用于已公开、可见且未锁定的对象。')
+  }
+  if (view.floor.terrainDomain === 'none') throw new Error('本层没有独立高度场，请到地形所在楼层整地。')
+  if (!matchesConstructionSite(entity, null, view.excavations)) {
+    throw new Error('洞内对象不参与地表整地，请在凿岩工具中调整洞底标高。')
   }
 }
 

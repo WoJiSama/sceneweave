@@ -113,12 +113,16 @@ export class CanopyDetails {
     const previous = this.input
     if (previous && previous.props === input.props && previous.batches === input.batches &&
       previous.view.audience === 'gm' && input.view.audience === 'gm' &&
-      previous.view.sourceId === input.view.sourceId && previous.view.floor === input.view.floor &&
-      input.view.props.length === input.props.size && previous.view.props.length !== input.view.props.length) {
+      previous.view.sourceId === input.view.sourceId && previous.view.floor.id === input.view.floor.id &&
+      input.view.props.length === input.props.size) {
       const current = input.view.props, before = previous.view.props
       const shorter = current.length < before.length ? current : before
       const longer = shorter === current ? before : current
-      if (shorter.every((_, i) => before[i] === current[i]) && !longer.slice(shorter.length).some(isWindTree)) {
+      // A new floor projection can keep all the same trees. Retain their
+      // instances and linked shader only if the mounted nodes also survived.
+      if ((before === current || shorter.every((_, i) => before[i] === current[i]))
+        && (before.length === current.length || !longer.slice(shorter.length).some(isWindTree))
+        && this.sameTreeNodes(input)) {
         this.input = input
         return
       }
@@ -139,6 +143,13 @@ export class CanopyDetails {
     }
   }
 
+  private sameTreeNodes(input: CanopyFrameInput) {
+    for (const cell of this.cells.values()) for (const tree of cell) {
+      if (input.props.get(tree.prop.id) !== tree.node) return false
+    }
+    return true
+  }
+
   update(frame: EffectFrame, input: CanopyFrameInput) {
     if (frame.purpose === 'export') return this.reset()
     if (this.input?.view !== input.view || this.input.props !== input.props || this.input.batches !== input.batches) this.register(input)
@@ -146,6 +157,7 @@ export class CanopyDetails {
     const { camera } = input
     const capture = frame.purpose === 'capture'
     const tier = sizeByLevel[frame.quality === 'high' || capture ? 1 : 0]
+    const limit = Math.ceil(tier.trees * (capture ? 1 : frame.detailScale ?? 1))
     camera.getWorldPosition(this.eye)
     camera.getWorldDirection(this.direction)
     const frameId = ++this.seen
@@ -185,7 +197,7 @@ export class CanopyDetails {
     this.candidates.sort((a, b) => b.pixels - a.pixels || a.distance2 - b.distance2)
     let count = 0
     for (const tree of this.candidates) {
-      if (count >= tier.trees) break
+      if (count >= limit) break
       const current = this.active.get(tree)
       const crowns = this.getCrowns(tree)
       if (!crowns.length) continue

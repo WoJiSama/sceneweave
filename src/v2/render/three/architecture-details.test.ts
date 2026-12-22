@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mountArchAsset, mountPairedArchAssets, waitForArchitectureDetails } from './arch-assets.js'
-import { isArchitectureDetail, onArchitectureDetail, prepareDetailPrograms } from './architecture-details.js'
+import { isArchitectureDetail, linkingArchitectureDetails, onArchitectureDetail, prepareDetailPrograms } from './architecture-details.js'
 import { clearBuiltinHeroModelCache, setInstalledAssetPacksForTesting } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 
@@ -48,7 +48,8 @@ describe('architectural detail warmup', () => {
     const { tracker, parent, root, load, place, placeholder, source } = fixture()
     const linking = gate()
     const target = new THREE.WebGLRenderTarget(1, 1)
-    const renderer = { getRenderTarget: () => target, setRenderTarget: vi.fn(), compileAsync: vi.fn(() => linking.pending) }
+    const renderer = { getRenderTarget: () => target, setRenderTarget: vi.fn(),
+      extensions: { has: () => true }, compileAsync: vi.fn(() => linking.pending) }
     const prepare = vi.fn(prepareDetailPrograms(renderer as unknown as THREE.WebGLRenderer, new THREE.Camera(), new THREE.Scene(), true))
     onArchitectureDetail(root, prepare)
     for (let i = 0; i < 2; i++) mountArchAsset(parent, 'fixture', 'window-wide', i, tracker, place)
@@ -58,12 +59,15 @@ describe('architectural detail warmup', () => {
     await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(2))
     expect(load.mock.calls.map(([url]) => url)).toEqual([import.meta.env.BASE_URL + 'assets/packs/fixture/pane.glb'])
     expect(renderer.compileAsync).toHaveBeenCalledTimes(1)
+    expect(linkingArchitectureDetails(root)).toBe(true)
+    expect(linkingArchitectureDetails(new THREE.Group())).toBe(false)
     expect(renderer.setRenderTarget).toHaveBeenLastCalledWith(target)
     expect(place).not.toHaveBeenCalled()
     expect(placeholder.visible).toBe(true)
     expect(exported).not.toHaveBeenCalled()
     linking.done()
     await ready
+    expect(linkingArchitectureDetails(root)).toBe(false)
     expect(place).toHaveBeenCalledTimes(2)
     expect(placeholder.visible).toBe(false)
     const [, first, second] = parent.children
@@ -92,6 +96,7 @@ describe('architectural detail warmup', () => {
     if (scenario === 'undo') tracker.disposeAll()
     linking.done()
     await ready
+    expect(linkingArchitectureDetails(root)).toBe(false)
     expect(parent.children).toEqual([placeholder])
     expect(placeholder.visible).toBe(true)
     expect(place).not.toHaveBeenCalled()

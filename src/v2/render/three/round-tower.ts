@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import clipping from 'polygon-clipping'
 import type { BuildingDetailPlacement } from '@sceneweave/core'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { architecturalBox, assembleArchitecture, type ArchitecturalPart } from './architectural-parts.js'
 import { openRing, ringStrip, surfaceGeometry, type PlanPoint, type PlanRing, type RegisterExteriorLight } from './architecture.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { sampleSceneGust } from './wind-field.js'
@@ -58,7 +59,7 @@ export interface RoundTowerResult {
   group: THREE.Group
   envelope: RoofEnvelope3D
   decks: Array<{ positions: ArrayLike<number>; indices: ArrayLike<number> }>
-  updateWind(seconds: number, direction: THREE.Vector2, sway: number): void
+  updateWind(seconds: number, direction: THREE.Vector2, sway: number, spatial?: import('@sceneweave/core').SpatialQueryV2): void
 }
 
 function distancePointToRing(x: number, z: number, ring: PlanRing): number {
@@ -449,11 +450,11 @@ export function buildRoundTowerRoofAndDetails(spec: RoundTowerSpec, registerLigh
   // 1. Upper-storey radial masonry cylinder, stringcourses, and slit/arched windows.
   if (extraStoreys > 0) {
     const shell = envelope.body!.polygon[0]
-    const wallParts: THREE.BufferGeometry[] = []
-    const jointParts: THREE.BufferGeometry[] = []
+    const wallParts: ArchitecturalPart[] = []
+    const jointParts: ArchitecturalPart[] = []
     const courseParts: THREE.BufferGeometry[] = []
-    const surroundParts: THREE.BufferGeometry[] = []
-    const glassParts: THREE.BufferGeometry[] = []
+    const surroundParts: ArchitecturalPart[] = []
+    const glassParts: ArchitecturalPart[] = []
 
     for (let s = 0; s < extraStoreys; s++) {
       const floorY = wallTopY + s * storeyHeightM
@@ -478,8 +479,8 @@ export function buildRoundTowerRoofAndDetails(spec: RoundTowerSpec, registerLigh
         const left = (length - width) / 2, right = left + width
         const block = (from: number, to: number, low: number, high: number, offset: number, depth: number) => {
           const center = (from + to) / (2 * length)
-          return new THREE.BoxGeometry(to - from, high - low, depth).rotateY(angle)
-            .translate(ax + dx * center + nx * offset, (low + high) / 2, az + dz * center + nz * offset)
+          return architecturalBox(tracker, [to - from, high - low, depth],
+            [ax + dx * center + nx * offset, (low + high) / 2, az + dz * center + nz * offset], angle, 'y')
         }
         const wallBand = (from: number, to: number, low: number, high: number) => {
           if (to - from > 0.001 && high - low > 0.001) wallParts.push(block(from, to, low, high, -0.06, 0.12))
@@ -521,17 +522,17 @@ export function buildRoundTowerRoofAndDetails(spec: RoundTowerSpec, registerLigh
       }
     }
 
-    const walls = mergeAndDispose(wallParts)
+    const walls = assembleArchitecture(wallParts)
     if (walls) addMesh('tower-upper-masonry', walls, materials.wall)
-    const radialStone = mergeAndDispose(jointParts)
+    const radialStone = assembleArchitecture(jointParts)
     if (radialStone) addMesh('tower-radial-stone', radialStone, materials.wall)
     const coursesMerged = mergeAndDispose(courseParts)
     if (coursesMerged) addMesh('tower-stringcourse', coursesMerged, materials.stone)
 
-    const surroundsMerged = mergeAndDispose(surroundParts)
+    const surroundsMerged = assembleArchitecture(surroundParts)
     if (surroundsMerged) addMesh('tower-window', surroundsMerged, materials.stone)
 
-    const glassMerged = mergeAndDispose(glassParts)
+    const glassMerged = assembleArchitecture(glassParts)
     if (glassMerged) addMesh('tower-window-glass', glassMerged, materials.glass, false, false)
   }
 
@@ -553,71 +554,54 @@ export function buildRoundTowerRoofAndDetails(spec: RoundTowerSpec, registerLigh
 
     if (roofStyle === 'battlement') {
       // Corbelled machicolations under parapet ring.
-      const corbelParts: THREE.BufferGeometry[] = []
-      const merlonParts: THREE.BufferGeometry[] = []
-      const copingParts: THREE.BufferGeometry[] = []
+      const corbelParts: ArchitecturalPart[] = []
+      const merlonParts: ArchitecturalPart[] = []
+      const copingParts: ArchitecturalPart[] = []
       const merlonCount = Math.min(96, Math.max(8, Math.round(2 * Math.PI * deckRadius / 0.86)))
 
       for (let i = 0; i < merlonCount; i++) {
         const angle = (i / merlonCount) * Math.PI * 2 + phase
         const rotY = -angle + Math.PI / 2
 
-        const corbel = new THREE.BoxGeometry(0.18, 0.24, 0.20)
-        corbel.rotateY(rotY).translate(
+        corbelParts.push(architecturalBox(tracker, [0.18, 0.24, 0.20], [
           cx + Math.cos(angle) * (safeRadius + 0.06),
           towerTopY - 0.04,
           cz + Math.sin(angle) * (safeRadius + 0.06),
-        )
-        corbelParts.push(corbel)
+        ], rotY, 'y'))
 
-        const merlonAngle = angle
         const arcSpan = ((Math.PI * 2) / merlonCount) * deckRadius
         const merlonWidth = Math.max(0.26, arcSpan * 0.56)
-        const merlon = new THREE.BoxGeometry(merlonWidth, 0.52, 0.24)
-        merlon.rotateY(-merlonAngle + Math.PI / 2).translate(
-          cx + Math.cos(merlonAngle) * (deckRadius - 0.06),
-          deckY + 0.58,
-          cz + Math.sin(merlonAngle) * (deckRadius - 0.06),
-        )
-        merlonParts.push(merlon)
-
-        const merlonCoping = new THREE.BoxGeometry(merlonWidth + 0.06, 0.08, 0.30)
-        merlonCoping.rotateY(-merlonAngle + Math.PI / 2).translate(
-          cx + Math.cos(merlonAngle) * (deckRadius - 0.06),
-          deckY + 0.88,
-          cz + Math.sin(merlonAngle) * (deckRadius - 0.06),
-        )
-        copingParts.push(merlonCoping)
+        const x = cx + Math.cos(angle) * (deckRadius - 0.06), z = cz + Math.sin(angle) * (deckRadius - 0.06)
+        merlonParts.push(architecturalBox(tracker, [merlonWidth, 0.52, 0.24], [x, deckY + 0.58, z], rotY, 'y'))
+        copingParts.push(architecturalBox(tracker, [merlonWidth + 0.06, 0.08, 0.30], [x, deckY + 0.88, z], rotY, 'y'))
       }
 
       // Continuous low parapet ring wall.
       const ringOuter = deckRadius + 0.04
       const ringInner = Math.max(0.3, deckRadius - 0.22)
-      const wallParts: THREE.BufferGeometry[] = []
+      const wallParts: ArchitecturalPart[] = []
       for (let i = 0; i < segments; i++) {
         const a0 = (i / segments) * Math.PI * 2
         const a1 = ((i + 1) / segments) * Math.PI * 2
         const mid = (a0 + a1) / 2 + phase
         const segLen = 2 * ringOuter * Math.sin((a1 - a0) / 2) + 0.02
-        const seg = new THREE.BoxGeometry(segLen, 0.34, ringOuter - ringInner)
-        seg.rotateY(-mid + Math.PI / 2).translate(
+        wallParts.push(architecturalBox(tracker, [segLen, 0.34, ringOuter - ringInner], [
           cx + Math.cos(mid) * ((ringOuter + ringInner) / 2),
           deckY + 0.17,
           cz + Math.sin(mid) * ((ringOuter + ringInner) / 2),
-        )
-        wallParts.push(seg)
+        ], -mid + Math.PI / 2, 'y'))
       }
 
-      const corbelsMerged = mergeAndDispose(corbelParts)
+      const corbelsMerged = assembleArchitecture(corbelParts)
       if (corbelsMerged) addMesh('tower-machicolation', corbelsMerged, materials.stone)
 
-      const wallMerged = mergeAndDispose(wallParts)
+      const wallMerged = assembleArchitecture(wallParts)
       if (wallMerged) addMesh('tower-parapet-wall', wallMerged, materials.stone)
 
-      const merlonsMerged = mergeAndDispose(merlonParts)
+      const merlonsMerged = assembleArchitecture(merlonParts)
       if (merlonsMerged) addMesh('tower-merlon', merlonsMerged, materials.stone)
 
-      const copingsMerged = mergeAndDispose(copingParts)
+      const copingsMerged = assembleArchitecture(copingParts)
       if (copingsMerged) addMesh('tower-coping', copingsMerged, materials.trim)
     }
     pennantAnchorY = deckY
@@ -767,16 +751,23 @@ transformed.y += looseCloth * sin(flutter * 0.71) * towerWindStrength * 0.043;
   // Track all created geometries and materials cleanly.
   tracker.trackObject(group)
 
-  return { group, envelope, decks, updateWind(seconds, direction, sway) {
+  return { group, envelope, decks, updateWind(seconds, direction, sway, spatial) {
     const strength = THREE.MathUtils.clamp(direction.length() * sway / 100, 0, 2)
     for (const wind of flags) {
       wind.seconds.value = seconds
+      if (spatial || spec.windField) {
+        windPoint.copy(wind.site)
+        wind.mesh.localToWorld(windPoint)
+      }
+      if (spatial && spatial.exposureAt({ x: windPoint.x * 1000, y: windPoint.z * 1000, elevationMm: windPoint.y * 1000 }).wind <= 0) {
+        wind.strength.value = 0
+        wind.mesh.rotation.y = wind.restAngle
+        continue
+      }
       if (!spec.windField) {
         wind.strength.value = strength
         continue
       }
-      windPoint.copy(wind.site)
-      wind.mesh.localToWorld(windPoint)
       const gust = sampleSceneGust(windPoint.x, windPoint.z, direction, seconds, 700)
       wind.strength.value = strength * THREE.MathUtils.clamp(.68 + gust * 11, .22, 1.6)
       wind.mesh.rotation.y = strength ? -Math.atan2(direction.y, direction.x) + gust * 3 : wind.restAngle

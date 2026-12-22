@@ -5,6 +5,9 @@ import type { ThreeQuality } from './prop-adapter.js'
 export interface EffectFrame {
   readonly quality: ThreeQuality
   readonly fast: boolean
+  /** Density for secondary outdoor details only. Structural geometry and
+   * all authored surfaces, picking, occlusion and export remain unchanged. */
+  readonly detailScale?: number
   readonly purpose: 'viewport' | 'capture' | 'export'
   readonly generation: number
   readonly allowNeighbourSamples: boolean
@@ -14,7 +17,24 @@ export interface EffectFrame {
   readonly widthPx: number
 }
 
+export interface StartupTiming {
+  /** Model requests overlap the other intervals. All durations include cooperative yields. */
+  modelsMs: number
+  mountMs: number
+  installMs: number
+  warmupMs: number
+  firstFrameMs: number
+}
+
+interface DrawCount { calls: number; triangles: number }
+
 export interface RenderEffectMetrics {
+  composition?: import('@sceneweave/core').FloorCompositionV2
+  passes?: Record<'shadow' | 'reflection' | 'refraction' | 'scene' | 'transparent' | 'composite', DrawCount>
+  performance?: { automatic: boolean; level: number; changes: number; p95Ms: number; p99Ms: number
+    installations: number; floorActivations: number; viewpointChanges: number; startup?: StartupTiming
+    bufferWidth: number; bufferHeight: number; setupMs: number; detailScale: number; medium: boolean; bubbles: number;
+    sunShadowReuses: number; sunShadowSize: number; mirrorBytes: number }
   fast: boolean
   activeLocalLights: number
   reflectionDraws: number

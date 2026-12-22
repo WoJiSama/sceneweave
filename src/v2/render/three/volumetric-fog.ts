@@ -1,11 +1,20 @@
 import * as THREE from 'three'
 import { cloudDensity, cloudOffset, cloudSize, cloudSpanMm } from '@sceneweave/terrain'
-import type { PackRenderRecipe, resolveVisuals } from '@sceneweave/core'
+import { compileMaterials, releaseMaterial } from './material-link.js'
+import type { EnclosureV2, EnvironmentV2, PackRenderRecipe, resolveVisuals } from '@sceneweave/core'
 import type { ThreeQuality } from './prop-adapter.js'
-import { visualShader } from './visual-shader.js'
+import { gradeShader, visualShader } from './visual-shader.js'
 import { environmentSampler } from './environment-atlas.js'
 import { WarmHighlights } from './warm-highlights.js'
 import { StaticFrameCache, type StaticFramePlan } from './static-frame.js'
+import { configureOptics, mediumOptics, opticalUniforms } from './medium-optics.js'
+import { configureSky, mediumSky, skyUniforms } from './medium-sky.js'
+import { MediumTransparency } from './medium-transparent.js'
+import { passBudget } from './adaptive-quality.js'
+
+export function requiresMediumPass(env: EnvironmentV2, items?: readonly EnclosureV2[]) {
+  return env.globalWaterLevelMm !== undefined || !!env.sky || !!env.landscape || !!items?.some(item => item.sealMedium)
+}
 
 const noiseSize = 32
 let noiseData: Uint8Array | undefined
@@ -83,8 +92,53 @@ const fragmentShader = /* glsl */`
   in vec3 fogRay;
   out vec4 fogColor;
   #define gl_FragColor fogColor
+  #ifdef SW_SPATIAL
+  ${mediumOptics}
+  ${mediumSky}
+  #endif
   ${visualShader}
   ${environmentSampler}
+
+  #if defined(SW_SPATIAL) && !defined(SW_NO_OCEAN)
+  uniform mat4 swWorldToClip;
+  uniform bool swReflectScene;
+
+  // Project an upward reflection into the already filtered opaque capture.
+  // A second depth test at the estimated hit rejects disoccluded foreground
+  // objects. Out-of-frame rays retain the analytic sky and moon.
+  vec3 swOceanReflection(vec3 p, vec3 reflected, vec3 fallback) {
+    vec3 sky = fallback;
+    if (swMoon.w > .0) {
+      float d = length(swMoon.xyz - reflected) / max(.025, swMoon.w);
+      sky += swMoonColor * (.78 * exp(-1.08 * d*d) + .13 * exp(-.075 * d*d));
+    }
+    if (!swReflectScene || reflected.y < .012) return sky;
+    vec4 origin = swWorldToClip * vec4(p, 1.0);
+    vec4 advance = swWorldToClip * vec4(reflected, 0.0);
+    if (advance.w <= .08 || origin.w > 135.0) return sky;
+    float previous = .0;
+    for (int i = 1; i <= 8; i++) {
+      float travel = 1.43 * float(i*i);
+      vec4 probe = origin + advance * travel;
+      vec2 uv = probe.xy / probe.w * .5 + .5;
+      if (any(greaterThan(abs(uv - .5), vec2(.498)))) break;
+      float depth = viewDepth(uv);
+      if (depth < probe.w) {
+        float distanceM = (depth - origin.w) / advance.w;
+        if (distanceM < max(.025, previous - .45)) break;
+        vec4 hit = origin + advance * distanceM;
+        uv = hit.xy / hit.w * .5 + .5;
+        float err = abs(viewDepth(uv) - hit.w);
+        float weight = (1.0 - smoothstep(.10, 1.65, err)) * (1.0 - smoothstep(55.0, 92.0, distanceM));
+        weight *= 1.0 - smoothstep(.45, .498, max(abs(uv.x-.5),abs(uv.y-.5)));
+        vec3 surface = textureLod(sceneColor, uv, .0).rgb;
+        return mix(sky, min(surface, vec3(2.25)) * .78, weight * .87);
+      }
+      previous = travel;
+    }
+    return sky;
+  }
+  #endif
 
   float fogOpacity(float z) {
     // The camera ray starts above, inside, or below this floor's low-lying air.
@@ -109,6 +163,9 @@ const fragmentShader = /* glsl */`
       float distanceInFog = (float(i) + 0.5) * stepLength;
       float distanceFromEye = entry + distanceInFog;
       vec3 p = eye + ray * distanceFromEye;
+      #ifdef SW_SPATIAL
+      if (!swExteriorAir(p + vec3(0.0, datum, 0.0))) continue;
+      #endif
       vec3 noisePoint = p * vec3(1.0 / 67.0, 1.0 / 17.0, 1.0 / 48.0);
       noisePoint.xz -= drift;
       float wisp = smoothstep(0.37, 0.76, textureLod(densityField, noisePoint, 0.0).r);
@@ -140,6 +197,9 @@ const fragmentShader = /* glsl */`
     for (int i = 0; i < maxSteps; ++i) {
       float distanceFromEye = start + (float(i) + 0.5) * stride;
       vec3 p = eye + ray * distanceFromEye;
+      #ifdef SW_SPATIAL
+      if (!swExteriorAir(p + vec3(0.0, datum, 0.0))) continue;
+      #endif
       vec4 paint = paintedEnvironment(localMap, localRegion, p.xz);
       if (paint.r <= 0.0) continue;
       float ground = localRelief.x + paint.a * localRelief.y;
@@ -181,15 +241,51 @@ const fragmentShader = /* glsl */`
     if (glow > 0.0) color.rgb += softGlow();
     if (warmBloom > 0.0) color.rgb += warmScatter();
     color.rgb = paintLight(underCloud(color.rgb, z), z);
+    #ifdef SW_SPATIAL
+    float distanceM = z * length(fogRay);
+    vec3 ray = normalize(fogRay);
+    bool sky = textureLod(sceneDepth, fogUV, 0.0).r >= 1.0;
+    color.rgb = sky ? swDome(color.rgb, ray) : swIlluminated(color.rgb, swEye + ray * distanceM);
+    color.rgb = swLowClouds(color.rgb, ray, distanceM);
+    #endif
     color.rgb = mix(color.rgb, scatter * 1.55, paintedMist(z));
     if (extinction > 0.0) color.rgb = mix(color.rgb, scatter, fogOpacity(z));
     if (sunScatter.r > 0.0) color.rgb += sunlight(z);
+    #ifdef SW_SPATIAL
+    SwPath path = swTransport(ray, distanceM, sky);
+    gl_FragColor = vec4(path.light + path.through * color.rgb, color.a);
+    gl_FragDepth = textureLod(sceneDepth, fogUV, 0.0).r;
+    #else
     gl_FragColor = color;
     #include <tonemapping_fragment>
     gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
     if (vignette) {
       vec2 d = fogUV - 0.5;
       gl_FragColor.rgb *= 1.0 - dot(d, d) * 0.14;
+    }
+    #include <colorspace_fragment>
+    #endif
+  }
+`
+
+// The two spatial targets are linear single-sample buffers. Restore the
+// original opaque depth in the transport draw, then apply the display
+// conversion exactly once, after the transparent draw has finished.
+const displayShader = /* glsl */ `
+  uniform sampler2D composedColor;
+  uniform vec3 grade;
+  uniform bool vignette;
+  in vec2 fogUV;
+  out vec4 pixel;
+  #define gl_FragColor pixel
+  ${gradeShader}
+  void main() {
+    gl_FragColor = texture(composedColor, fogUV);
+    #include <tonemapping_fragment>
+    gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
+    if (vignette) {
+      vec2 d = fogUV - .5;
+      gl_FragColor.rgb *= 1.0 - dot(d,d) * .14;
     }
     #include <colorspace_fragment>
   }
@@ -202,6 +298,12 @@ const qualityBudgets = {
 
 type Visuals = ReturnType<typeof resolveVisuals>
 interface VisualFrame {
+  worldScene?: THREE.Scene
+  environment?: EnvironmentV2
+  enclosures?: readonly EnclosureV2[]
+  fast?: boolean
+  budgetScale?: number
+  bindOpaqueCapture?: (target?: THREE.WebGLRenderTarget) => void
   atlas?: import('./environment-atlas.js').EnvironmentAtlas
   bounds: THREE.Box3
   datum: number
@@ -282,17 +384,54 @@ export class SceneVisualPass {
     depthFunc: THREE.AlwaysDepth, depthWrite: true, blending: THREE.NoBlending,
   })
   private readonly highlights = new WarmHighlights(this.geometry)
+  private readonly optical = opticalUniforms()
+  private readonly sky = skyUniforms()
+  private readonly swWorldToClip = { value: new THREE.Matrix4() }
+  private readonly swReflectScene = { value: false }
+  private readonly medium = new THREE.Scene()
+  private readonly mediumMaterial = new THREE.ShaderMaterial({
+    name: 'spatial-optical-transport', uniforms: { ...this.uniforms, ...this.optical, ...this.sky,
+      swWorldToClip: this.swWorldToClip, swReflectScene: this.swReflectScene },
+    vertexShader, fragmentShader, glslVersion: THREE.GLSL3, toneMapped: false, defines: { SW_SPATIAL: 1 },
+    depthFunc: THREE.AlwaysDepth, depthWrite: true, blending: THREE.NoBlending,
+  })
+  private readonly display = new THREE.Scene()
+  private readonly displayMaterial = new THREE.ShaderMaterial({
+    name: 'spatial-display', uniforms: {
+      composedColor: { value: null as THREE.Texture | null },
+      grade: this.uniforms.grade, vignette: this.uniforms.vignette,
+    },
+    vertexShader: `out vec2 fogUV;
+      void main() {
+        fogUV = position.xy * .5 + .5;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }`,
+    fragmentShader: displayShader, glslVersion: THREE.GLSL3,
+    depthTest: false, depthWrite: false, blending: THREE.NoBlending,
+  })
+  private readonly transparency = new MediumTransparency(this.optical)
   readonly cache = new StaticFrameCache(this.geometry)
   private readonly camera = new THREE.Camera()
   private readonly samples: number
+  private readonly hdr: boolean
   private target?: THREE.WebGLRenderTarget
+  private composed?: THREE.WebGLRenderTarget
+  get bubbleCount() { return this.transparency.count }
+  get mediumActive() { return !!this.composed }
   sceneCalls = 0
   sceneTriangles = 0
+  opaqueCalls = 0
+  opaqueTriangles = 0
+  transparentCalls = 0
+  transparentTriangles = 0
   aoSamples = 0
 
   get targetBytes() {
     const rt = this.target
-    return (rt ? rt.width * rt.height * 12 * (1 + rt.samples) : 0) + this.highlights.bytes + this.cache.bytes
+    const bytes = this.hdr ? 12 : 8
+    return (rt ? rt.width * rt.height * bytes * (1 + rt.samples) : 0)
+      + (this.composed ? this.composed.width * this.composed.height * bytes : 0)
+      + this.highlights.bytes + this.cache.bytes
   }
 
   resetHistory() {
@@ -303,6 +442,10 @@ export class SceneVisualPass {
 
   static supported(renderer: THREE.WebGLRenderer): boolean {
     return Boolean(renderer.extensions?.has('EXT_color_buffer_float') || renderer.extensions?.has('EXT_color_buffer_half_float'))
+  }
+
+  static supportsMedium(renderer: THREE.WebGLRenderer): boolean {
+    return typeof (renderer.getContext?.() as WebGL2RenderingContext | undefined)?.getInternalformatParameter === 'function'
   }
 
   static needed({ air, focus, color }: Visuals): boolean {
@@ -317,15 +460,57 @@ export class SceneVisualPass {
     const bakeTriangle = new THREE.Mesh(this.geometry, this.bakeMaterial)
     bakeTriangle.frustumCulled = false
     this.bakeScene.add(bakeTriangle)
+    const medium = new THREE.Mesh(this.geometry, this.mediumMaterial)
+    const display = new THREE.Mesh(this.geometry, this.displayMaterial)
+    medium.frustumCulled = display.frustumCulled = false
+    this.medium.add(medium)
+    this.display.add(display)
+    this.hdr = SceneVisualPass.supported(renderer)
     const gl = renderer.getContext() as WebGL2RenderingContext
-    const samples = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES) as Int32Array | null
+    const samples = this.hdr ? gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES) as Int32Array | null : null
     this.samples = samples ? Math.max(0, ...Array.from(samples).filter(count => count <= 4)) : 0
   }
 
   prepare(renderer: THREE.WebGLRenderer) {
     if (renderer.extensions.has('KHR_parallel_shader_compile')) return Promise.all([
-      renderer.compileAsync(this.scene, this.camera), renderer.compileAsync(this.bakeScene, this.camera),
+      compileMaterials(renderer, this.scene, this.camera), compileMaterials(renderer, this.bakeScene, this.camera),
     ])
+  }
+
+  // Treat missing staging information conservatively. The real draw also
+  // checks the filtered scene in case a live edit adds the first enclosure.
+  private configureMedium(noSeals: boolean, noOcean: boolean) {
+    const current = this.mediumMaterial.defines
+    if (!!current.SW_NO_SEALS === noSeals && !!current.SW_NO_OCEAN === noOcean) return
+    this.mediumMaterial.defines = { SW_SPATIAL: 1, ...(noSeals && { SW_NO_SEALS: 1 }), ...(noOcean && { SW_NO_OCEAN: 1 }) }
+    this.mediumMaterial.needsUpdate = true
+    this.transparency.configure(noSeals, noOcean)
+  }
+
+  stageMedium(scene: THREE.Object3D, env?: EnvironmentV2, shells?: readonly EnclosureV2[]) {
+    this.configureMedium(!!shells && !shells.some(item => item.sealMedium), !!env && env.globalWaterLevelMm === undefined)
+    this.transparency.stage(scene)
+    this.optical.swOcean.value.x = env?.globalWaterLevelMm === undefined ? 0 : 1
+  }
+
+  prepareMedium(renderer: THREE.WebGLRenderer, world: THREE.Scene) {
+    if (renderer.extensions.has('KHR_parallel_shader_compile')) {
+      // The compositor and particles write linear color. Only the display
+      // material writes to the screen. Compiling all three on the default
+      // framebuffer creates a second set of variants on the first real draw.
+      const jobs = [compileMaterials(renderer, this.display, this.camera)]
+      const target = new THREE.WebGLRenderTarget(1, 1)
+      const previous = renderer.getRenderTarget()
+      try {
+        renderer.setRenderTarget(target)
+        jobs.push(compileMaterials(renderer, this.medium, this.camera))
+        if (this.optical.swOcean.value.x) jobs.push(this.transparency.prepareBubbles(renderer, this.camera, world))
+      } finally {
+        renderer.setRenderTarget(previous)
+        target.dispose()
+      }
+      return Promise.all(jobs)
+    }
   }
 
   render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: VisualFrame, drawScene: () => void): void {
@@ -336,21 +521,55 @@ export class SceneVisualPass {
     const scale = Math.min(1, Math.sqrt(budget.pixels / (width * height)))
     const captureWidth = Math.max(1, Math.round(width * scale))
     const captureHeight = Math.max(1, Math.round(height * scale))
-    const samples = captureWidth * captureHeight <= budget.msaaPixels ? this.samples : 0
+    const spatial = frame.worldScene && frame.environment && requiresMediumPass(frame.environment, frame.enclosures)
+    const samples = !spatial && captureWidth * captureHeight <= budget.msaaPixels ? this.samples : 0
+    const type = this.hdr ? THREE.HalfFloatType : THREE.UnsignedByteType
     if (!this.target || this.target.samples !== samples) {
       this.target?.dispose()
       this.target = new THREE.WebGLRenderTarget(captureWidth, captureHeight, {
-        type: THREE.HalfFloatType, samples, depthTexture: new THREE.DepthTexture(captureWidth, captureHeight),
+        type, samples, depthTexture: new THREE.DepthTexture(captureWidth, captureHeight),
       })
       this.uniforms.sceneColor.value = this.target.texture
       this.uniforms.sceneDepth.value = this.target.depthTexture
     } else this.target.setSize(captureWidth, captureHeight)
 
-    this.sceneCalls = this.sceneTriangles = 0
-    const phase = this.cache.step(frame.stationary, captureWidth, captureHeight)
-    const draw = () => this.compose(renderer, camera, frame, drawScene, phase, width, height, captureWidth, captureHeight, budget.steps)
-    if (frame.reflect) frame.reflect(draw, phase === 'reuse')
-    else draw()
+    this.sceneCalls = this.sceneTriangles = this.opaqueCalls = this.opaqueTriangles = 0
+    this.transparentCalls = this.transparentTriangles = 0
+    if (spatial) {
+      if (!this.composed) {
+        this.cache.invalidate(true)
+        this.composed = new THREE.WebGLRenderTarget(captureWidth, captureHeight, { type, samples: 0 })
+        this.displayMaterial.uniforms.composedColor.value = this.composed.texture
+      } else this.composed.setSize(captureWidth, captureHeight)
+    } else if (this.composed || this.transparency.hasBindings) {
+      this.composed?.dispose()
+      this.composed = undefined
+      this.displayMaterial.uniforms.composedColor.value = null
+      this.transparency.reset()
+    }
+    const phase = this.cache.step(spatial || !this.hdr ? undefined : frame.stationary, captureWidth, captureHeight)
+    const steps = Math.max(3, Math.round(budget.steps * THREE.MathUtils.clamp(frame.budgetScale ?? 1, .4, 1)))
+    const scene = frame.worldScene, fog = scene?.fog ?? null
+    try {
+      if (spatial && scene && frame.environment) {
+        configureOptics(this.optical, frame.environment, frame.enclosures ?? [], camera, captureWidth, captureHeight,
+          frame.sun, frame.elapsed, frame.color, fog)
+        this.configureMedium(this.optical.swCount.value === 0, this.optical.swOcean.value.x === 0)
+        configureSky(this.sky, frame.environment)
+        this.swWorldToClip.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+        this.swReflectScene.value = frame.allowNeighbourSamples && !frame.fast && frame.environment.globalWaterLevelMm !== undefined
+          && (frame.budgetScale ?? 1) >= .7 && frame.quality === 'high'
+        this.optical.swQuality.value = THREE.MathUtils.clamp((frame.budgetScale ?? 1) * (frame.fast ? .5 : 1), .3, 1)
+        scene.fog = null
+      }
+      const draw = () => this.compose(renderer, camera, frame, drawScene, phase, width, height, captureWidth, captureHeight, steps)
+      // Spatial water is drawn with the other transparent surfaces. Delay its
+      // mirror until the main camera has populated the complete sun depth map.
+      if (frame.reflect && !spatial) frame.reflect(draw, phase === 'reuse')
+      else draw()
+    } finally {
+      if (spatial && scene) scene.fog = fog
+    }
   }
 
   private compose(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: VisualFrame, drawScene: () => void,
@@ -361,9 +580,10 @@ export class SceneVisualPass {
       try {
         renderer.setRenderTarget(this.target)
         if (phase === 'bake') this.cache.drawStatic(frame.stationary!, renderer, camera)
+        else if (this.composed && frame.worldScene) this.transparency.drawOpaque(frame.worldScene, drawScene)
         else drawScene()
-        this.sceneCalls = renderer.info.render.calls
-        this.sceneTriangles = renderer.info.render.triangles
+        this.sceneCalls = this.opaqueCalls = renderer.info.render.calls
+        this.sceneTriangles = this.opaqueTriangles = renderer.info.render.triangles
       } finally {
         renderer.setRenderTarget(original)
       }
@@ -393,8 +613,12 @@ export class SceneVisualPass {
     this.uniforms.localLamps.value = field?.light ? frame.settings.light.lamps / 100 : 0
     const { air, focus, color } = frame.settings
     const { wind, sun, focusDistance, allowNeighbourSamples } = frame
-    this.uniforms.drift.value.set((frame.elapsed * (wind ? wind.x * 0.51 / 67 : 0.0068)) % 1,
-      (frame.elapsed * (wind ? wind.y * 0.51 / 48 : -0.0047)) % 1)
+    const dx = frame.elapsed * (wind ? wind.x * 0.51 / 67 : 0.0068)
+    const dy = frame.elapsed * (wind ? wind.y * 0.51 / 48 : -0.0047)
+    this.uniforms.drift.value.set(dx % 1, dy % 1)
+    // Clouds use different frequencies. Wrapping the shared fog phase
+    // before their frequency scaling would snap their positions mid-flight.
+    this.sky.swCloudDrift.value.set(dx, dy)
     this.uniforms.scatter.value.copy(frame.color).multiplyScalar(0.69)
     this.uniforms.extinction.value = 0.007 * air.mist * Math.sqrt(THREE.MathUtils.clamp(frame.density / 2.65, 0.38, 1.6))
     this.uniforms.maxSteps.value = steps
@@ -408,7 +632,7 @@ export class SceneVisualPass {
     this.uniforms.pixelStep.value.set(1 / captureWidth, 1 / captureHeight)
     this.uniforms.viewSlope.value.set(1 / camera.projectionMatrix.elements[0], 1 / camera.projectionMatrix.elements[5])
     this.uniforms.occlusionTaps.value = allowNeighbourSamples && grade?.ambientOcclusion
-      ? frame.quality === 'high' ? 18 : 8 : 0
+      ? Math.min(frame.quality === 'high' ? 18 : 8, passBudget(frame.budgetScale).ao) : 0
     this.aoSamples = phase === 'reuse' ? 0 : this.uniforms.occlusionTaps.value
     this.uniforms.occlusionWeight.value = grade?.ambientOcclusion ?? 0
     if (grade) {
@@ -416,6 +640,9 @@ export class SceneVisualPass {
       this.uniforms.warmSun.value.set(grade.warmSun)
     }
     if (phase === 'bake') {
+      // A bake may render depth with moving casters hidden. The next live
+      // view must not treat that partial depth map as a complete one.
+      if (sun.castShadow && sun.shadow.autoUpdate) sun.shadow.needsUpdate = true
       this.cache.bake(renderer, captureWidth, captureHeight, () => renderer.render(this.bakeScene, this.camera))
       this.sceneCalls++
       this.sceneTriangles++
@@ -426,7 +653,7 @@ export class SceneVisualPass {
       this.sceneTriangles += 1 + renderer.info.render.triangles
       this.uniforms.prefiltered.value = true
     }
-    const bloom = allowNeighbourSamples && frame.light ? frame.light.halo * (frame.windowGlow ?? 0) : 0
+    const bloom = this.hdr && allowNeighbourSamples && frame.light ? frame.light.halo * (frame.windowGlow ?? 0) : 0
     this.uniforms.warmBloom.value = bloom
     if (bloom > 0 && frame.light) {
       this.uniforms.warmHighlights.value = this.highlights.render(renderer, this.target, frame.light.warmTint)
@@ -454,15 +681,52 @@ export class SceneVisualPass {
     }
     this.uniforms.sunScatter.value.copy(sun.color).multiplyScalar(
       this.uniforms.sunDepth.value ? air.shafts * 0.00074 * sun.intensity * sun.shadow.intensity : 0)
-    renderer.render(this.scene, this.camera)
+    if (!this.composed || !frame.worldScene) {
+      renderer.render(this.scene, this.camera)
+      return
+    }
+    const shadows = renderer.shadowMap
+    const { autoUpdate, needsUpdate } = shadows
+    try {
+      shadows.autoUpdate = shadows.needsUpdate = false
+      renderer.setRenderTarget(this.composed)
+      renderer.render(this.medium, this.camera)
+      this.sceneCalls++
+      this.sceneTriangles++
+      const scene = frame.worldScene
+      const drawTransparent = () => {
+        frame.bindOpaqueCapture?.(this.target)
+        const bubbles = (frame.environment?.underwater?.bubbles ?? .55) * (frame.fast ? .45 : 1)
+          * (frame.budgetScale ?? 1) * (frame.quality === 'balanced' ? .65 : 1)
+        if (this.transparency.drawTransparent(scene, renderer, camera, bubbles, frame.elapsed, captureHeight)) {
+          this.transparentCalls = renderer.info.render.calls
+          this.transparentTriangles = renderer.info.render.triangles
+          this.sceneCalls += this.transparentCalls
+          this.sceneTriangles += this.transparentTriangles
+        }
+      }
+      if (frame.reflect) frame.reflect(drawTransparent, false)
+      else drawTransparent()
+    } finally {
+      shadows.autoUpdate = autoUpdate
+      shadows.needsUpdate = needsUpdate
+      renderer.setRenderTarget(original)
+      frame.bindOpaqueCapture?.()
+    }
+    renderer.render(this.display, this.camera)
   }
 
   dispose(): void {
     this.cache.dispose()
     this.highlights.dispose()
-    this.bakeMaterial.dispose()
+    releaseMaterial(this.bakeMaterial)
+    releaseMaterial(this.mediumMaterial)
+    releaseMaterial(this.displayMaterial)
+    this.transparency.dispose()
+    this.composed?.dispose()
+    this.composed = undefined
     this.geometry.dispose()
-    this.material.dispose()
+    releaseMaterial(this.material)
     this.noise.dispose()
     this.clouds?.dispose()
     this.target?.dispose()

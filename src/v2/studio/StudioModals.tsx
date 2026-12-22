@@ -1,7 +1,8 @@
 import { Box, Camera, Copy, Download, FileArchive, FileCode, LoaderCircle, Map, X } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
-import { filterWorldForAudience, getTacticalGrid, parseWorldBlueprint, serializeWorldBlueprint, type Audience, type WorldDocumentV2 } from '@sceneweave/core'
+import { projectForExport } from './spatial-scene.js'
+import { getTacticalGrid, parseWorldBlueprint, serializeWorldBlueprint, type Audience, type WorldDocumentV2 } from '@sceneweave/core'
 import { buildEchoisBlueprint, buildScene3DBundle } from '@sceneweave/exporters'
 import { prepareUvtt, UvttProof } from './UvttProof.js'
 import PlayerImagePanel, { RasterExportSettings } from './PlayerImageDialog.js'
@@ -135,19 +136,20 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
 
   const extensions = useDocumentExtensionsReady(extensionHost, doc)
   const { readiness, registryRevision } = extensions
-  const { view, issue } = useMemo(() => {
-    if (readiness !== 'ready') return { view: null, issue: null }
-    try {
-      const filtered = filterWorldForAudience(doc, audience, activeFloorId)
-      // Player exports use neutral titles while keeping the floor and entity references intact.
-      const view = audience === 'player'
-        ? { ...filtered, name: 'Sceneweave 玩家地图', floor: { ...filtered.floor, name: `楼层 ${filtered.floor.index}` } }
-        : filtered
-      return { view, issue: null }
-    } catch (error) {
-      return { view: null, issue: `无法准备当前楼层的导出视图。${messageOf(error)}` }
+  const [wholeWorld, setWholeWorld] = useState(false)
+  const [compactGlb, setCompactGlb] = useState(false)
+  const world = tab === 'other' && format === 'glb' && wholeWorld
+  const { view, scene, issue } = useMemo(() => {
+    if (defaultAudience === 'player' && audience === 'gm') {
+      return { view: null, scene: undefined, issue: '请先在工作区切换到主持人视角，再打开导出。' }
     }
-  }, [doc, audience, activeFloorId, readiness, registryRevision])
+    if (readiness !== 'ready') return { view: null, scene: undefined, issue: null }
+    try {
+      return { ...projectForExport(doc, audience, activeFloorId, world), issue: null }
+    } catch (error) {
+      return { view: null, scene: undefined, issue: `无法准备当前楼层的导出视图。${messageOf(error)}` }
+    }
+  }, [doc, audience, defaultAudience, activeFloorId, readiness, registryRevision, world])
   const echois = useMemo(() => view && tab === 'other' && format === 'echois' ? buildEchoisBlueprint(view) : null, [view, tab, format])
   const visibleOpenings = view?.walls.reduce((total, wall) => total + wall.openings.length, 0) ?? 0
   const isBusy = pending !== null
@@ -158,7 +160,7 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
   const name = audience === 'player' ? playerName : gmName
   const privateLabel = audience === 'gm' ? '（含秘密）' : ''
   const grid = getTacticalGrid(view ?? {})
-  const regions = audience === 'gm' ? doc.regions?.filter(region => region.floorId === activeFloorId) : undefined
+  const regions = view && audience === 'gm' ? doc.regions?.filter(region => region.floorId === activeFloorId) : undefined
   const { longEdgePx, pad, transparentBackground } = imageOptions
   const uvtt = useMemo(() => view && tab === 'other' && format === 'uvtt' && prepareUvtt(view, longEdgePx, pad, transparentBackground),
     [view, tab, format, longEdgePx, pad, transparentBackground])
@@ -214,7 +216,7 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
   function exportGlb() {
     if (!view) return
     download('导出 GLB', `${name}.glb`, async () => {
-      const bytes = await onExportGlb(view)
+      const bytes = await onExportGlb(view, scene, world, compactGlb)
       if (!bytes?.byteLength) throw new Error('无法生成当前导出视图的 3D 模型。')
       return bytesToBlob(bytes, 'model/gltf-binary')
     })
@@ -227,7 +229,7 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
       let staticGlbBytes: Uint8Array | undefined
       let meshIssue = ''
       try {
-        staticGlbBytes = (await onExportGlb(view)) ?? undefined
+        staticGlbBytes = (await onExportGlb(view, scene)) ?? undefined
       } catch (error) {
         meshIssue = '3D 模型生成失败。' + messageOf(error)
       }
@@ -276,7 +278,7 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
           <label><input type="radio" name={audienceGroupName} checked={audience === 'gm'} onChange={() => selectAudience('gm')} /> 主持人视角 · 含秘密</label>
         </div>
       </fieldset>
-      {audience === 'gm' && <p className="sw-export-private" role="status">主持人版含秘密，请确认分享对象。</p>}
+      {view && audience === 'gm' && <p className="sw-export-private" role="status">主持人版含秘密，请确认分享对象。</p>}
       {view && tab === 'other' && (
         <p className="sw-export-readout" role="status">
           可见房间 {view.rooms.length} · 可见门窗 {visibleOpenings} · {gridLabel(grid)}
@@ -287,8 +289,8 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
       {pending && <p className="sw-busy" role="status"><LoaderCircle size={16} aria-hidden="true" /> 正在{pending}…</p>}
       <ModalNotice notice={notice} />
 
-      <PlayerImagePanel active={tab === 'image'} audience={audience} view={view} initialBounds={initialBounds} viewportBounds={viewportBounds}
-        initialCutaway={initialCutaway} regions={regions} filename={name} options={imageOptions} onOptionsChange={setImageOptions} />
+      {view && <PlayerImagePanel active={tab === 'image'} audience={audience} view={view} initialBounds={initialBounds} viewportBounds={viewportBounds}
+        initialCutaway={initialCutaway} regions={regions} filename={name} options={imageOptions} onOptionsChange={setImageOptions} />}
 
       {tab === 'other' && <section className="sw-export-other" aria-label="其他导出格式">
         <label className="sw-field"><span>格式</span>
@@ -332,7 +334,13 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
         </article>}
         {format === 'glb' && <article className="sw-export-card">
           <h3><Box size={18} aria-hidden="true" /> 标准 3D 模型 (.glb)</h3>
-          <p>二进制 glTF 2.0 场景，兼容 Blender 与 3D VTT。</p>
+          <p>二进制 glTF 2.0 场景。默认使用兼容格式。</p>
+          <label className="sw-check"><input type="checkbox" checked={wholeWorld} disabled={isBusy}
+            onChange={e => setWholeWorld(e.currentTarget.checked)} /> 整景（天地同显）静态 GLB</label>
+          <p>{wholeWorld ? '包含当前受众可见的全部楼层。' : '只导出当前楼层。'}水面和玻璃保留静态几何，不含动态天气与光效。</p>
+          <label className="sw-check"><input type="checkbox" checked={compactGlb} disabled={isBusy}
+            onChange={e => setCompactGlb(e.currentTarget.checked)} /> 紧凑 GLB（Meshopt + WebP）</label>
+          {compactGlb && <p>压缩网格与贴图，部分细节会有损失。请使用支持 Meshopt、顶点量化和 WebP 的查看器。</p>}
           <button type="button" className="sw-button" disabled={exportDisabled} onClick={exportGlb}>
             <Download size={16} aria-hidden="true" /> 导出 .glb{privateLabel}
           </button>

@@ -6,6 +6,7 @@ import { decodeHeightfieldRle, grassWave, hasNonZeroHeightfield, naturalChanges,
 import { GrassFootprints, grassFootprintShader } from './grass-footprints.js'
 import type { EffectFrame } from './effect-frame.js'
 import { environmentSampler } from './environment-atlas.js'
+import { enclosureShader, enclosureUniforms, setEnclosureUniforms } from './enclosure-uniforms.js'
 import { terrainNoise, terrainRandom } from './natural-samples.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -47,6 +48,9 @@ float broad = 0.46 + 0.54 * sin(phase * 0.44 + sin(phase * 0.18) * 1.1);
 float wave = sin(phase + blade * 0.29) * (0.32 + grassGust * 0.53 * broad);
 vec2 wind = grassWind * (0.25 + wave + broad * 0.36 * grassGust);
 wind *= 1.0 - paintedEnvironment(shelterMap, breezeRegion, grassAnchor.xz).g;
+#ifdef SW_ENCLOSURE_FIELD
+if (!swExteriorAir(grassAnchor.xyz + vec3(0.0, 0.035, 0.0))) wind = vec2(0.0);
+#endif
 vec3 pressure = vec3(0.0);
 #ifdef SCENEWEAVE_GRASS_BEND
   pressure = grassPressure(grassAnchor.xz, time);
@@ -118,6 +122,7 @@ export class NaturalGrassRendering {
   private readonly footprints?: GrassFootprints
   private readonly time = { value: 0 }
   private readonly shelter = { value: null as THREE.DataTexture | null }
+  private volumes?: ReturnType<typeof enclosureUniforms>
   private readonly region = new THREE.Vector4()
   private readonly breeze = new THREE.Vector2()
   private readonly baseWind = new THREE.Vector2()
@@ -136,7 +141,8 @@ export class NaturalGrassRendering {
   private fov = 0
   private pending = false
   private fast = false
-  private relief?: { target?: TerrainHeightfieldV2; changes?: BoundsMm[]; delta: (x: number, z: number) => number }
+  private detail = 1
+  private relief?: { target?: TerrainHeightfieldV2; changes?: BoundsMm[]; delta?: (x: number, z: number) => number }
   private visibleChunks = 0
   private visibleTufts = 0
 
@@ -170,15 +176,16 @@ export class NaturalGrassRendering {
       this.footprints = new GrassFootprints(bounds.minX, bounds.minZ, recovery)
       tracker.trackTexture(this.footprints.texture)
     }
-    this.material.customProgramCacheKey = () => this.footprints ? 'sceneweave-grass-bend' : 'sceneweave-grass'
+    this.setSpatialShelter(view)
+    this.material.customProgramCacheKey = () => (this.footprints ? 'sceneweave-grass-bend' : 'sceneweave-grass') + (this.volumes ? '-shelter' : '')
     this.material.onBeforeCompile = shader => {
-      Object.assign(shader.uniforms, uniforms)
+      Object.assign(shader.uniforms, uniforms, this.volumes)
       const bend = this.footprints ? `#define SCENEWEAVE_GRASS_BEND\n${grassFootprintShader}` : ''
       if (this.footprints) Object.assign(shader.uniforms, {
         grassFootprints: { value: this.footprints.texture }, grassFootprintOrigin: { value: this.footprints.origin },
         grassBend: { value: new THREE.Vector2(grass.bend, recovery) },
       })
-      shader.vertexShader = `${bend}\n${grassAttributes}\n${shader.vertexShader}`
+      shader.vertexShader = `${this.volumes ? enclosureShader : ''}\n${bend}\n${grassAttributes}\n${shader.vertexShader}`
         .replace('#include <beginnormal_vertex>', grassVertex)
         .replace('#include <begin_vertex>', 'vec3 transformed = grassPosition;')
       shader.fragmentShader = `${grassFragment}\n${shader.fragmentShader}`
@@ -186,6 +193,17 @@ export class NaturalGrassRendering {
         .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\nnormal = normalize(normal + mat3(viewMatrix) * vec3(0.0, 0.63, 0.0));')
         .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor -= grassSheen * (0.30 + 0.28 * bladeTip);')
     }
+  }
+
+  // Legacy blades keep their lean shader. Once opted into a spatial field,
+  // edits, undo and redo update the same uniforms without rebuilding tufts.
+  setSpatialShelter(view: WorldViewV2) {
+    if (!this.volumes) {
+      if (!view.enclosures?.some(e => e.sealMedium) && view.environment.globalWaterLevelMm === undefined) return
+      this.volumes = enclosureUniforms()
+      this.material.needsUpdate = true
+    }
+    setEnclosureUniforms(this.volumes, view.enclosures, view.environment.globalWaterLevelMm)
   }
 
   private isProtected(x: number, z: number): boolean {
@@ -272,6 +290,7 @@ export class NaturalGrassRendering {
   update(camera: THREE.PerspectiveCamera, elapsedSec: number, wind?: THREE.Vector2,
     atlas?: import('./environment-atlas.js').EnvironmentAtlas, effect?: EffectFrame): void {
     const fast = effect?.fast === true
+    const detail = effect?.detailScale ?? 1
     this.shelter.value = atlas?.texture ?? null
     if (atlas) this.region.copy(atlas.region)
     this.time.value = elapsedSec
@@ -283,12 +302,13 @@ export class NaturalGrassRendering {
       this.wave.copy(this.baseWind).setLength(grassWave.frequency)
     }
     this.footprints?.upload()
-    const framingChanged = this.fast !== fast || this.aspect !== camera.aspect || this.fov !== camera.fov ||
+    const framingChanged = this.detail !== detail || this.fast !== fast || this.aspect !== camera.aspect || this.fov !== camera.fov ||
       this.cameraPosition.distanceToSquared(camera.position) >= 0.0025 || this.cameraRotation.angleTo(camera.quaternion) >= 0.008
     if (!this.pending && !framingChanged) return
     if (framingChanged) this.outsideView.clear()
     this.pending = false
     this.fast = fast
+    this.detail = detail
     this.aspect = camera.aspect; this.fov = camera.fov
     this.cameraPosition.copy(camera.position); this.cameraRotation.copy(camera.quaternion)
     camera.updateMatrixWorld()
@@ -309,9 +329,10 @@ export class NaturalGrassRendering {
     candidates.sort((a, b) => a.distance - b.distance)
     for (const chunk of this.chunks.values()) chunk.mesh.visible = false
     this.visibleChunks = this.visibleTufts = 0
-    let builds = fast ? 0 : 3
+    let builds = fast ? 0 : Math.ceil(3 * detail)
+    const visible = Math.ceil((fast ? 8 : this.budget.visible) * Math.sqrt(detail))
     for (const { x, z, distance } of candidates) {
-      if (this.visibleChunks >= (fast ? 8 : this.budget.visible)) break
+      if (this.visibleChunks >= visible) break
       const key = `${x},${z}`
       if (this.outsideView.has(key)) continue
       if (this.emptyChunks.delete(key)) {
@@ -343,7 +364,7 @@ export class NaturalGrassRendering {
         continue
       }
       const fraction = fast ? .2 : 1 - 0.84 * THREE.MathUtils.smoothstep(distance, near * 0.63, far)
-      chunk.mesh.geometry.instanceCount = Math.max(1, Math.round(chunk.count * fraction))
+      chunk.mesh.geometry.instanceCount = Math.max(1, Math.round(chunk.count * fraction * (1 - (1 - detail) * THREE.MathUtils.smoothstep(distance, 2, near))))
       chunk.mesh.visible = true
       this.visibleChunks++
       this.visibleTufts += chunk.mesh.geometry.instanceCount
@@ -392,11 +413,18 @@ export class NaturalGrassRendering {
       this.relief = undefined
       if (target === source) return
       const changes = reliefChanges(this.view, { ...this.view, floor: { ...this.view.floor, heightfield: target } })
+      // A new audience projection may clone an unchanged heightfield. Cache
+      // that identity without validating and decoding both grids again.
+      if (changes?.length === 0) {
+        this.relief = { target }
+        return
+      }
       const before = source && decodeHeightfieldRle(source), after = target && decodeHeightfieldRle(target)
       this.relief = { target, changes, delta: (x, z) => ((target ? sampleHeightfieldMm(target, x, z, after) : 0)
         - (source ? sampleHeightfieldMm(source, x, z, before) : 0)) / 1000 }
     }
     const { changes, delta } = this.relief
+    if (!delta) return
     for (const [key, chunk] of this.chunks) {
       if (!chunk.mesh.visible || chunk.originalY || (changes && !touchesChunk(key, changes, 300))) continue
       const anchor = chunk.mesh.geometry.getAttribute('grassAnchor')

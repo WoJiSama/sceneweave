@@ -505,6 +505,9 @@ export function StudioApp() {
   }, [runHomeTask])
 
   const openShowcase = useCallback((key: StarterShowcaseKey, startIn3D = false, containerId: string | null = null) => {
+    // Begin downloads only after explicit 3D intent. The workspace handles
+    // network errors and retries through its regular lazy loaders.
+    if (startIn3D) void Promise.all([loadWorkspace(), loadWorkspaceStyles(), import('@sceneweave/render-three')]).catch(() => {})
     prepareShowcase(key, async doc => {
       setBusyLabel('正在打开工作区…')
       await open(copyProject(doc), { containerId, startIn3D, preview: true })

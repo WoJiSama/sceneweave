@@ -26,7 +26,7 @@ export async function exportWorldKitPackZip(view: WorldViewV2, options: WorldKit
   let glb = options.staticGlbBytes
   if (glb === undefined && options.rootObject) {
     const { exportThreeGroupToGlb: exportSceneToGlb } = await import('@sceneweave/exporters/glb')
-    glb = await exportSceneToGlb(options.rootObject)
+    glb = await exportSceneToGlb(options.rootObject, { playerMasks: view.audience === 'player' ? view.privacyVolumes : undefined })
   }
   if (glb?.byteLength) {
     if (glb.byteLength > modelLimit) throw new RangeError('静态 GLB 超过回声岛单模型 32 MiB 上限。')

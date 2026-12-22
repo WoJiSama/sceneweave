@@ -193,9 +193,15 @@ async function run(page, scenario, round, report) {
     await chooser.setFiles({ name: 'campus.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(doc)) })
     await page.locator('.sw-map-counts').filter({ hasText: '物件 ' + (scenario === 'upper' ? 0 : doc.props.length) }).waitFor()
     await button('适应画布').click()
+  } else if (map === 'hub') {
+    // The archived sample is still reachable by its public shortcut.
+    const shortcut = new URL(page.url())
+    shortcut.searchParams.set('scene', 'cyberpunk-hub')
+    await page.goto(shortcut.href)
+    await plan.waitFor()
   } else if (Object.hasOwn(showcases, map)) {
     const title = showcases[map]
-    if (map === 'hub') await button('街区建筑').click()
+    await button('经典').click()
     await page.locator('.sw-showcase-item').filter({ hasText: title }).locator('button').first().click()
   } else {
     await button('新建地图').click()
@@ -384,7 +390,7 @@ async function run(page, scenario, round, report) {
       await button('适应画布').click()
       const point = path ? anchor : rock.positionMm
       await page.mouse.click(...await locate(point))
-      if (path) await page.getByLabel('所选路径材质').waitFor()
+      if (path) await page.getByText('桥梁', { exact: true }).first().waitFor()
       const shift = name === 'rock-3d'
       const modifier = shift ? 'Shift' : 'Alt'
       await page.keyboard.down(modifier)
@@ -614,7 +620,8 @@ async function run(page, scenario, round, report) {
   for (const label of originalStage ? ['沙盘底座', '无限远景山丘'] : ['无限远景山丘', '沙盘底座']) {
     await measure(label, () => button(label).click(), async () => assert.equal(await button(label).getAttribute('aria-pressed'), 'true'))
   }
-  await button('场景').click()
+  await button('更多工具').click()
+  await page.getByRole('menuitem', { name: '场景', exact: true }).click()
   for (const label of ['深夜', '正午', '晴朗', '细雨', '飘雪', '薄雾', '晴朗']) {
     if (await button(label).getAttribute('aria-pressed') !== 'true') await measure(label, () => button(label).click())
   }

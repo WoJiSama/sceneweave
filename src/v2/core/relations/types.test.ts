@@ -323,6 +323,22 @@ describe('height-sample', () => {
     expect(() => decodeHeightfieldSamplesMm({ ...hf, rleMm: [6, 50001] })).toThrow(RangeError)
   })
 
+  it('isolates frozen height samples from mutable callers and rechecks grid metadata on every projection', () => {
+    const hf = { originMm: { x: 0, y: 0 }, cellSizeMm: 500, cols: 3, rows: 2, rleMm: [2, 25, 4, 800] }
+    Object.freeze(hf.rleMm)
+    const sample = (heightfield: TerrainHeightfieldV2) => createHeightSamplerMm({ elevationMm: 100, heightfield })
+    const original = sample(hf)
+    decodeHeightfieldSamplesMm(hf).fill(300)
+    expect(original.sampleMm(500, 0)).toBe(125)
+    expect(sample({ ...hf, originMm: { x: -500, y: 0 } }).sampleMm(500, 0)).toBe(900)
+    expect(() => sample({ ...hf, cellSizeMm: 10 })).toThrow(RangeError)
+    expect(() => sample({ ...hf, cols: 4 })).toThrow(RangeError)
+    const draft = { ...hf, rleMm: hf.rleMm.slice() }
+    expect(sample(draft).sampleMm(500, 0)).toBe(125)
+    draft.rleMm[1] = 50
+    expect(sample(draft).sampleMm(500, 0)).toBe(150)
+  })
+
   it('matches terrain/heightfield.ts sampleHeightfieldMm exactly across corners, edges, interiors, diagonals, and bounds', () => {
     const hf: TerrainHeightfieldV2 = {
       originMm: { x: -1000, y: 500 },

@@ -10,7 +10,10 @@ import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
 import { TransparentFloorBatches } from './transparent-floor-batches.js'
 import { finishBuild } from './build-steps.js'
-import { LampShadows } from './lamp-shadows.js'
+import { LampShadows, plainLampShader } from './lamp-shadows.js'
+import { MediumTransparency } from './medium-transparent.js'
+import { opticalUniforms } from './medium-optics.js'
+import { buildEmissiveBatch } from './emissive-batches.js'
 import { mergePropMeshKey } from './merged-prop-mesh.js'
 import { attachSurfaceDetail } from './surface-detail.js'
 
@@ -519,16 +522,46 @@ describe('bulk placement draw resources', () => {
     } finally { pack.disposeTextures() }
   })
 
+  it('merges rigid hearth and street-light supports while keeping each emitter and its light controls live', () => {
+    const doc = createBlankWorld()
+    doc.props = [prop(0, { category: 'stove-masonry' }), prop(1, { category: 'street-lamp' }),
+      prop(2, { category: 'campfire' }), prop(3, { category: 'street-lamp', glow: null })]
+    const pack = createFantasyMedievalPack()
+    try {
+      const { batches, scene, nodes } = mount(doc, pack, false, true)
+      const frames = nodes.map(n => meshes(n).filter(part => part.userData.staticPart))
+      expect(frames.every(frame => frame.length > 1)).toBe(true)
+      expect(nodes.slice(0, 3).every(node => node.getObjectByProperty('isPointLight', true))).toBe(true)
+      expect(nodes[3].getObjectByProperty('isPointLight', true)).toBeUndefined()
+      const animated = meshes(nodes[0]).filter((part): part is THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial> =>
+        part.material instanceof THREE.MeshStandardMaterial && part.material.userData.pulsing === true)
+      expect(animated.length).toBeGreaterThan(0)
+      expect(animated.some(p => p.userData.staticPart)).toBe(false)
+      const before = animated.map(p => p.material.emissiveIntensity)
+      batches.renderStable(() => {
+        scene.updateMatrixWorld()
+        for (const fn of nodes[0].userData.animators) fn(.87, 1 / 60)
+        batches.updateEmissiveParts()
+        expect(frames[0].filter(p => !p.layers.mask).length).toBeGreaterThan(frames[0].length / 2)
+        expect(animated.map(p => p.material.emissiveIntensity)).not.toEqual(before)
+      })
+      expect(frames.flat().every(p => p.layers.mask === 1)).toBe(true)
+    } finally { pack.disposeTextures() }
+  })
+
   it('keeps individual poses, opacity and emission in animated batches, leaving glass and picking intact', () => {
     const doc = createBlankWorld()
     doc.props = Array.from({ length: 16 }, (_, i) => prop(i, { category: i % 2 ? 'lantern' : 'brazier' }))
     const pack = createFantasyMedievalPack()
+    const optics = new MediumTransparency(opticalUniforms())
     try {
       const { batches, scene, nodes } = mount(doc, pack, false, true)
+      optics.stage(scene)
       const parts = nodes.flatMap(meshes).filter((m): m is THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial> =>
         m.material instanceof THREE.MeshStandardMaterial && m.material.userData.pulsing === true)
       const glass = meshes(nodes[1]).find(m => m.material instanceof THREE.MeshStandardMaterial && m.material.transparent && m.renderOrder === 0)!
       expect(parts.length).toBeGreaterThan(32)
+      expect(parts.every(p => plainLampShader(p.material))).toBe(true)
       expect(glass).toBeDefined()
       const render = (t: number) => {
         for (const node of nodes) for (const animate of node.userData.animators) animate(t, 1 / 60)
@@ -541,37 +574,104 @@ describe('bulk placement draw resources', () => {
         expect(parts.every(part => part.layers.mask === 1)).toBe(true)
       }
       render(0)
-      const proxies = meshes(batches.group).filter(m => m instanceof THREE.BatchedMesh)
+      const proxies = meshes(batches.group).filter(m => m.name === 'emissive-parts')
       expect(proxies.map(p => p.renderOrder).sort()).toEqual([0, 0, 1, 2])
+      const solids = proxies.filter(p => p.renderOrder === 0)
+      expect(solids.every(p => !(p instanceof THREE.BatchedMesh) && p.geometry.hasAttribute('swPulse'))).toBe(true)
+      const positions = solids.map(p => p.geometry.attributes.position as THREE.BufferAttribute)
+      const revisions = positions.map(p => p.version)
+      render(.5)
+      expect(positions.map(p => p.version)).toEqual(revisions)
       const core = proxies.find(p => p.renderOrder === 1)!
-      expect(core.sortObjects && core.perObjectFrustumCulled).toBe(true)
+      expect(proxies.some(p => p instanceof THREE.BatchedMesh)).toBe(false)
       const sources = parts.filter(part => part.renderOrder === 1)
-      const old = core.getColorAt(0, new THREE.Color())
+      const old = core.geometry.attributes.swPulse.getX(0)
       const moved = nodes[0]
       moved.position.x += 1.5
       batches.move(moved)
       render(0.75)
-      expect(core.getColorAt(0, new THREE.Color()).r).not.toBeCloseTo(old.r, 4)
+      expect(core.geometry.attributes.swPulse.getX(0)).not.toBeCloseTo(old, 4)
       for (const proxy of proxies) {
         const { material } = proxy
         if (!(material instanceof THREE.MeshStandardMaterial)) throw new Error('Missing animated material')
         const members = parts.filter(p => p.renderOrder === proxy.renderOrder && p.material.color.equals(material.color))
-        expect(proxy.instanceCount).toBe(members.length)
-        for (const [i, source] of members.entries()) {
-          const data = proxy.getColorAt(i, new THREE.Color())
-          expect(data.r).toBeCloseTo(source.material.emissiveIntensity, 5)
-          expect(data.g).toBeCloseTo(source.material.opacity, 5)
-          const pose = proxy.getMatrixAt(i, new THREE.Matrix4())
-          expect(pose.elements).toEqual(Array.from(Float32Array.from(source.matrixWorld.elements)))
+        const pulse = proxy.geometry.attributes.swPulse
+        let start = 0
+        for (const source of members) {
+          const sourceVertex = new THREE.Vector3().fromBufferAttribute(source.geometry.attributes.position, 0)
+          const world = sourceVertex.applyMatrix4(source.matrixWorld)
+          const copied = new THREE.Vector3().fromBufferAttribute(proxy.geometry.attributes.position, start)
+          expect(world.distanceTo(copied)).toBeLessThan(.00001)
+          expect(pulse.getX(start)).toBeCloseTo(source.material.emissiveIntensity, 5)
+          expect(pulse.getY(start)).toBeCloseTo(source.material.opacity, 5)
+          start += source.geometry.attributes.position.count
         }
+        expect(pulse.count).toBe(start)
       }
-      const release = vi.spyOn(core, 'dispose')
+      const release = vi.spyOn(core.geometry, 'dispose')
       const shared = vi.spyOn(sources[0].geometry, 'dispose')
       batches.exclude(moved, true)
       batches.renderStable(() => expect(sources[0].layers.mask).toBe(1))
       expect(release).toHaveBeenCalledOnce()
       expect(shared).not.toHaveBeenCalled()
-    } finally { pack.disposeTextures() }
+    } finally { optics.dispose(); pack.disposeTextures() }
+  })
+
+  it('only accepts exact optical overlays on standard lamp shaders', () => {
+    const optics = new MediumTransparency(opticalUniforms())
+    const ordinary = new THREE.MeshStandardMaterial({ transparent: true })
+    const custom = ordinary.clone(), clipped = ordinary.clone()
+    custom.onBeforeCompile = () => {}
+    clipped.userData.globalWaterClip = true
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), [ordinary, custom, clipped])
+    try {
+      optics.stage(mesh)
+      expect([ordinary, custom, clipped].map(plainLampShader)).toEqual([true, false, false])
+      const key = ordinary.customProgramCacheKey()
+      ordinary.customProgramCacheKey = () => key
+      expect(plainLampShader(ordinary)).toBe(false)
+      optics.reset()
+      expect(plainLampShader(ordinary)).toBe(true)
+    } finally {
+      optics.dispose()
+      mesh.geometry.dispose()
+      for (const material of mesh.material) material.dispose()
+    }
+  })
+
+  it('culls per flame and redraws sorted ranges for each camera without texture indirection', () => {
+    const material = new THREE.MeshStandardMaterial({ transparent: true, depthWrite: false })
+    const g = new THREE.BoxGeometry(1, 1, 1)
+    const parts = [-3, -8, -5].map(z => {
+      const mesh = new THREE.Mesh(g, material)
+      mesh.position.z = z
+      mesh.renderOrder = 1
+      mesh.updateMatrixWorld()
+      return mesh
+    })
+    const batch = buildEmissiveBatch(parts)
+    const mesh = batch.proxy
+    const camera = new THREE.PerspectiveCamera(50, 1, .1, 30)
+    const render = (z: number, reverse: boolean) => {
+      camera.position.z = z
+      camera.rotation.y = reverse ? Math.PI : 0
+      camera.updateMatrixWorld()
+      mesh.onBeforeRender({} as THREE.WebGLRenderer, new THREE.Scene(), camera, mesh.geometry, material, new THREE.Group())
+      const { drawRange, index } = mesh.geometry
+      return Array.from({ length: drawRange.count / g.index!.count }, (_, i) =>
+        Math.floor(index!.getX(i * g.index!.count) / g.attributes.position.count))
+    }
+    try {
+      expect(render(0, false)).toEqual([1, 2, 0])
+      expect(render(-4, false)).toEqual([1, 2])
+      expect(render(-9, false)).toEqual([])
+      expect(render(-9, true)).toEqual([0, 2, 1])
+      expect(render(0, false)).toEqual([1, 2, 0])
+      const index = mesh.geometry.index!
+      const version = index.version
+      expect(render(0, false)).toEqual([1, 2, 0])
+      expect(index.version).toBe(version)
+    } finally { batch.dispose(); g.dispose(); material.dispose() }
   })
 
   it('balances overview cells without leaving thin edge strips in their own draw batches', () => {

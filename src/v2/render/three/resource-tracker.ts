@@ -1,5 +1,6 @@
 ﻿import { BufferGeometry, InstancedMesh, Material, ShaderMaterial, SkinnedMesh, Texture } from 'three'
 import type { Object3D } from 'three'
+import { releaseMaterial } from './material-link.js'
 
 type Drawable = Object3D & { geometry?: BufferGeometry; material?: Material | Material[] }
 
@@ -110,7 +111,7 @@ export class ResourceTracker {
   }
 
   disposeMaterial(material: Material): void {
-    if (this.materials.delete(material)) material.dispose()
+    if (this.materials.delete(material)) releaseMaterial(material)
   }
 
   disposeTexture(texture: Texture): void {
@@ -173,7 +174,8 @@ export class ResourceTracker {
     // Remove owned geometry first and yield more often for that scan.
     for (const group of [this.geometries, this.instances, this.skeletons, this.materials]) {
       for (const value of group) {
-        value.dispose()
+        if (value instanceof Material) releaseMaterial(value)
+        else value.dispose()
         if (++count % (group === this.instances ? 8 : 64) === 0) yield
       }
     }

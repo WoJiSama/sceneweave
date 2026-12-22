@@ -659,6 +659,7 @@ export function createFantasyTextures(quaternius?: QuaterniusSurfaceStore) {
 
     function texture(ctx: Canvas, channel: string, colorSpace: Three.ColorSpace): Three.CanvasTexture {
       const result = new three.CanvasTexture(ctx.canvas)
+      if (colorSpace === three.NoColorSpace) result.userData.staticSurface = true
       result.name = `fantasy-medieval/${key}/${channel}`
       result.colorSpace = colorSpace
       result.wrapS = result.wrapT = three.RepeatWrapping

@@ -1,10 +1,12 @@
 import * as THREE from 'three'
 import { environmentSampler } from './environment-atlas.js'
 import { isWindCrown } from './wind-field.js'
+import { enclosureShader, enclosureUniforms, setEnclosureUniforms } from './enclosure-uniforms.js'
 
 /** Carve small gaps in the sun depth pass only. Project onto a common
  * plane so overlapping leaf clusters don't close each other's gaps. */
 export class TreeShadowDepth extends THREE.MeshDepthMaterial {
+  private readonly shelterVolumes = enclosureUniforms()
   private readonly mapRegion = { value: new THREE.Vector4() }
   private readonly shelter = { value: null as THREE.DataTexture | null }
   private readonly coverage = { value: 1 }
@@ -17,7 +19,7 @@ export class TreeShadowDepth extends THREE.MeshDepthMaterial {
     const state = source ?? this
     this.overview = state
     this.onBeforeCompile = shader => {
-      Object.assign(shader.uniforms, { canopyRegion: state.mapRegion, canopyShelter: state.shelter,
+      Object.assign(shader.uniforms, state.shelterVolumes, { canopyRegion: state.mapRegion, canopyShelter: state.shelter,
         leafCoverage: state.coverage, leafSlope: state.slope, leafDrift: state.flutter })
       shader.vertexShader = 'varying vec3 canopyWorld;\n' + shader.vertexShader.replace('#include <project_vertex>', `
         #include <project_vertex>
@@ -29,6 +31,7 @@ export class TreeShadowDepth extends THREE.MeshDepthMaterial {
       `)
       shader.fragmentShader = `
         ${environmentSampler}
+        ${enclosureShader}
         varying vec3 canopyWorld;
         uniform vec2 leafSlope, leafDrift;
         uniform float leafCoverage;
@@ -51,6 +54,7 @@ export class TreeShadowDepth extends THREE.MeshDepthMaterial {
         if (leafCoverage < 1.0) {
           vec2 p = canopyWorld.xz - canopyWorld.y * leafSlope;
           float breeze = 1.0 - paintedEnvironment(canopyShelter, canopyRegion, canopyWorld.xz).g;
+          if (!swExteriorAir(canopyWorld)) breeze = 0.0;
           p -= leafDrift * breeze * (0.4 + leafNoise(p * 1.9));
           float n = mix(leafNoise(p * 4.6), leafNoise(p * 11.3), 0.36);
           if (n > 0.13 + 0.74 * leafCoverage) discard;
@@ -107,7 +111,8 @@ export class TreeShadowDepth extends THREE.MeshDepthMaterial {
   }
 
   update(density: number, sun: THREE.Vector3, wind: THREE.Vector2, sway: number, seconds: number,
-    atlas?: import('./environment-atlas.js').EnvironmentAtlas) {
+    atlas?: import('./environment-atlas.js').EnvironmentAtlas, items?: readonly import('@sceneweave/core').EnclosureV2[], levelMm?: number) {
+    setEnclosureUniforms(this.shelterVolumes, items, levelMm)
     this.shelter.value = atlas?.texture ?? null
     if (atlas) this.mapRegion.value.copy(atlas.region)
     this.coverage.value = density / 100

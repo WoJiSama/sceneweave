@@ -131,6 +131,7 @@ function validateTowerParams(centerMm: PointMm, radiusMm: number, segments?: num
 
 export interface AddRoundTowerInput {
   floorId: Id
+  spaceId?: Id | null
   centerMm: PointMm
   radiusMm: number
   segments?: number
@@ -161,6 +162,7 @@ export function applyAddRoundTower(
     doc,
     {
       floorId: input.floorId,
+      spaceId: input.spaceId,
       polygonMm,
       layerId: input.layerId,
       packId: input.packId,

@@ -1,6 +1,128 @@
 import * as THREE from 'three'
 import { describe, expect, it } from 'vitest'
-import { hasShadowReceiver, SunShadowFocus } from './sun-shadow-focus.js'
+import { hasShadowReceiver, SunShadowCadence, SunShadowFocus } from './sun-shadow-focus.js'
+import { buildMergedPropMesh, mergeMember, moveMergedProp } from './merged-prop-mesh.js'
+
+it('tracks sub-texel wind in a merged caster from the last depth draw, independently of vertex uploads', () => {
+  const sun = new THREE.DirectionalLight()
+  const cadence = new SunShadowCadence()
+  sun.castShadow = true
+  // The default directional coverage is 10 m wide. Each texel spans .1 m.
+  sun.shadow.mapSize.set(100, 100)
+  const leaf = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial())
+  leaf.castShadow = true
+  const part = mergeMember(leaf)
+  const merged = buildMergedPropMesh([part])
+  const frame = { scene: new THREE.Scene().add(sun, merged), camera: new THREE.Camera(), revision: 1, dynamic: true }
+  const render = (seconds: number, x: number, revision = 1) => {
+    leaf.position.x = x
+    leaf.updateMatrixWorld()
+    moveMergedProp(merged, part, 0)
+    let update = false
+    cadence.render(sun, seconds, 1, revision, () => {
+      update = sun.shadow.autoUpdate
+      sun.shadow.map ??= new THREE.WebGLRenderTarget(100, 100)
+    }, frame)
+    return update
+  }
+  try {
+    expect(render(0, .01)).toBe(true)
+    expect(render(.1, .03)).toBe(false)
+    expect(render(.2, .05)).toBe(false)
+    expect(render(.3, .07)).toBe(true)
+    expect(render(.31, .071, 2)).toBe(true)
+  } finally {
+    merged.geometry.dispose()
+    merged.material.dispose()
+    leaf.geometry.dispose()
+    leaf.material.dispose()
+    sun.shadow.dispose()
+  }
+})
+
+it('keeps full-quality stationary depth live across sky motion and revalidates changes to the actual caster set', () => {
+  const cadence = new SunShadowCadence()
+  const sun = new THREE.DirectionalLight()
+  const camera = new THREE.PerspectiveCamera()
+  const caster = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial())
+  const cloud = new THREE.Group()
+  sun.castShadow = caster.castShadow = true
+  const scene = new THREE.Scene().add(sun, caster, cloud)
+  const frame = { scene, camera, dynamic: true, revision: 'exterior' }
+  const { shadow } = sun
+  const sample = (seconds: number, revision = 1, active = true) => {
+    scene.updateMatrixWorld(true)
+    let updates = false
+    cadence.render(sun, seconds, 1, revision, () => {
+      updates = shadow.autoUpdate
+      shadow.map ??= new THREE.WebGLRenderTarget(2, 2)
+      shadow.needsUpdate = false
+    }, active && frame)
+    expect(shadow.autoUpdate).toBe(true)
+    return updates
+  }
+  try {
+    expect(sample(0)).toBe(true)
+    cloud.position.x = 2
+    camera.position.set(0, 8, 5)
+    expect(sample(40)).toBe(false)
+    caster.position.x = 1
+    expect(sample(40.05)).toBe(true)
+    caster.position.x = 2
+    expect(sample(40.06)).toBe(false)
+    expect(sample(40.1)).toBe(true)
+    caster.position.z = 1
+    // Editing and changes to layer visibility have no cadence delay.
+    expect(sample(40.11, 2)).toBe(true)
+    caster.visible = false
+    expect(sample(40.12, 2)).toBe(true)
+    caster.visible = true
+    expect(sample(40.13, 2)).toBe(true)
+    camera.layers.set(1)
+    expect(sample(40.14, 2)).toBe(true)
+    shadow.camera.right++
+    shadow.camera.updateProjectionMatrix()
+    expect(sample(40.15, 2)).toBe(true)
+    frame.revision = 'interior'
+    expect(sample(40.16, 2)).toBe(true)
+    expect(sample(40.17, 2)).toBe(false)
+    expect(sample(40.18, 2, false)).toBe(true)
+    expect(sample(40.19, 2)).toBe(true)
+  } finally {
+    shadow.dispose()
+    caster.geometry.dispose()
+    caster.material.dispose()
+  }
+})
+
+it('reuses only stable sun depth, and never crosses an edit, a lighting change, or an explicit full-quality frame', () => {
+  const cadence = new SunShadowCadence()
+  const sun = new THREE.DirectionalLight()
+  sun.castShadow = true
+  const shadow = sun.shadow
+  const draws: boolean[] = []
+  const draw = () => {
+    draws.push(shadow.autoUpdate)
+    shadow.map ??= new THREE.WebGLRenderTarget(2, 2)
+    shadow.needsUpdate = false
+  }
+  const step = (t: number, rev = 1, scale = .7) => cadence.render(sun, t, scale, rev, draw)
+  step(0)
+  step(.02)
+  step(.06)
+  step(.07, 2)
+  sun.position.x++
+  step(.08, 2)
+  shadow.needsUpdate = true
+  step(.09, 2)
+  step(.1, 2, 1)
+  step(.11, 2)
+  expect(draws).toEqual([true, false, true, true, true, true, true, true])
+  expect(() => cadence.render(sun, .13, .7, 2, () => { throw new Error('cancel') })).toThrow()
+  expect(shadow.autoUpdate).toBe(true)
+  expect(cadence.reuses).toBe(1)
+  shadow.dispose()
+})
 
 function frustum(camera: THREE.PerspectiveCamera | THREE.OrthographicCamera) {
   camera.updateMatrixWorld(true)

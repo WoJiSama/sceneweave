@@ -1,11 +1,14 @@
 import { Trash2, X } from 'lucide-react'
 import { useState } from 'react'
-import type { FloorV2, TacticalGridV2 } from '@sceneweave/core'
+import type { FloorV2, SpatialFloorOptions, TacticalGridV2 } from '@sceneweave/core'
+import { FloorFields } from '../SpatialFields.js'
 import { LengthField } from './LengthField.js'
 
 export interface FloorMenuProps {
   floor: FloorV2
   floorCount: number
+  floors?: readonly FloorV2[]
+  onChangeSpatial?: (patch: SpatialFloorOptions) => void
   grid: TacticalGridV2
   disabled?: boolean
   onRename: (name: string) => void
@@ -17,6 +20,8 @@ export interface FloorMenuProps {
 export function FloorMenu({
   floor,
   floorCount,
+  floors,
+  onChangeSpatial,
   grid,
   disabled,
   onRename,
@@ -86,6 +91,9 @@ export function FloorMenu({
         disabled={disabled}
         onCommit={onUpdateElevation}
       />
+      {onChangeSpatial && floors && <fieldset className="sw-locked-fields" disabled={disabled}>
+        <FloorFields floor={floor} floors={floors} onChange={onChangeSpatial} />
+      </fieldset>}
       <div className="sw-floor-menu-actions">
         {confirmDelete ? (
           <>

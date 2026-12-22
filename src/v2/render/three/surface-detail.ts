@@ -66,22 +66,24 @@ export function setSurfaceDetailWater(tracker: ResourceTracker, view: WorldViewV
     layer.swShoreRect.value.set(0, 0, 0, 0)
     return layer
   }
-  if (old && old.image.width === data.width && old.image.height === data.height) {
-    const pixels = old.image.data as Uint8Array
-    pixels.set(data.pixels)
-    old.needsUpdate = true
-  } else {
-    if (old) tracker.disposeTexture(old)
-    const texture = tracker.trackTexture(new THREE.DataTexture(data.pixels.slice(), data.width, data.height))
-    texture.name = 'Sceneweave editable shore elevations'
-    texture.magFilter = texture.minFilter = THREE.NearestFilter
-    texture.needsUpdate = true
-    layer.swShoreAtlas.value = texture
-  }
+  // Terrain, props and walls have separate owners but read the same
+  // immutable projection. A changed shape takes a new source even when
+  // dimensions match, so a pending edit cannot mutate a visible sibling.
+  if (old) tracker.disposeTexture(old)
+  const texture = tracker.trackTexture(new THREE.DataTexture(data.pixels, data.width, data.height))
+  texture.name = 'Sceneweave editable shore elevations'
+  texture.magFilter = texture.minFilter = THREE.NearestFilter
+  const shared = shoreSources.get(data)
+  if (shared) texture.source = shared
+  else shoreSources.set(data, texture.source)
+  texture.needsUpdate = true
+  layer.swShoreAtlas.value = texture
   layer.swShoreRect.value.copy(data.region)
   layer.swShoreElevations.value.copy(data.elevations)
   return layer
 }
+
+const shoreSources = new WeakMap<SurfaceWaterDetails, THREE.DataTexture['source']>()
 
 function frameUniform(tracker: ResourceTracker, quality: ThreeQuality = 'high') {
   let state = frames.get(tracker)

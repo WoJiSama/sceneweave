@@ -2,6 +2,8 @@ import * as THREE from 'three'
 import { isWorldSurfaceDetailMaterial } from './surface-detail.js'
 import { plainLampShader } from './lamp-shadows.js'
 import { canInstance } from './instance-transform.js'
+import { BuildingDrawBatches } from './building-draw.js'
+import { pendingArchitectureDetail } from './arch-assets.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { buildWallRegions, copyWallVertices, updateWallRegion, wallVertexLimit, type WallDrawMesh, type WallRegion } from './wall-region-batches.js'
 
@@ -254,6 +256,7 @@ export class WallRenderBatches {
   private readonly unmatched: WallParts[] = []
   private readonly roofs: WallParts[] = []
   private readonly details: Detail[] = []
+  private readonly extras?: BuildingDrawBatches
   private readonly scratchMatrix = new THREE.Matrix4()
   private readonly scratchPosition = new THREE.Vector3()
   private fast: FastBatches | undefined
@@ -272,6 +275,10 @@ export class WallRenderBatches {
         if (node.renderOrder !== 0) return
         const part = wallPart(node)
         if (!part) return
+        // A door or window may hide its procedural leaves after loading.
+        // Keep those in the refittable detail batches, so one replacement
+        // cannot invalidate the whole street. Wall/roof attachments only add.
+        for (let p = node.parent; p && p !== wall; p = p.parent) if (pendingArchitectureDetail(p)) return
         if (part.detail) {
           part.geometry.computeBoundingBox()
           part.geometry.computeBoundingSphere()
@@ -303,6 +310,9 @@ export class WallRenderBatches {
       }
     }
     this.hasFastCandidates = wallCount >= minimumWallCount || roofCount >= 2
+    // A short street has too few repeated components to amortise the
+    // additional detail buffers and transparent depth sorting.
+    if (wallCount >= 16 || roofCount >= 2) this.extras = new BuildingDrawBatches(architecture, this.group)
   }
 
   dispose(retiring?: ResourceTracker): void {
@@ -322,6 +332,7 @@ export class WallRenderBatches {
 
   private releaseFast(retiring?: ResourceTracker): void {
     if (!this.fast) return
+    this.extras?.clear()
     for (const { proxy } of this.fast.instances) {
       proxy.removeFromParent()
       if (retiring) retiring.trackInstance(proxy)
@@ -371,7 +382,10 @@ export class WallRenderBatches {
     const grouped = new Set<Batch>()
     const shared = new Set<THREE.BufferGeometry>()
     for (const layouts of buckets.values()) for (const layout of layouts) {
-      if (layout.length < 2) continue
+      // Many small groups of identical multi-material walls duplicate all
+      // their material draws. A dense street benefits more from one regional
+      // draw per material, while long repeated rows still share a buffer.
+      if (layout.length < (candidates.length > 32 ? 16 : 2)) continue
       const batch = instanceWalls(layout, this.scratchMatrix)
       instances.push(batch)
       shared.add(batch.proxy.geometry)
@@ -433,7 +447,8 @@ export class WallRenderBatches {
         source.layers.mask = 0
         unbatchedDetails.push(source)
       }
-      draw()
+      if (fast && viewport && this.extras) this.extras.render(draw, viewport.camera)
+      else draw()
     } finally {
       for (const { proxy, sources } of active) {
         proxy.visible = false

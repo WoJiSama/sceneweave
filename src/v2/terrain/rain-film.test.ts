@@ -25,6 +25,31 @@ describe('rain and drying', () => {
     expect(dried.equals(rainField(after).update(42, sun))).toBe(true)
   })
 
+  it('shares only complete matching rain grids across renderers and keeps their pixel buffers independent', () => {
+    const doc = createBlankWorld({ widthMm: 7430, heightMm: 8710 })
+    const view = filterWorldForAudience(doc, 'gm')
+    const sun = { x: 0, y: 1, z: 0 }
+    const first = rainField(view)
+    const plan = first.update(0, sun)
+    const bytes = plan.slice()
+    const coarse = rainField(view, 200)
+    expect(coarse.width).toBeLessThan(first.width)
+    const hit = rainFieldSteps(structuredClone(view)).next()
+    if (!hit.done) throw new Error('The 3D viewport missed the completed full-resolution field')
+    expect(hit.value.update(0, sun)).toEqual(bytes)
+    hit.value.update(80, sun).fill(0)
+    expect(plan).toEqual(bytes)
+    expect(first.update(0, sun)).toEqual(bytes)
+    expect(rainFieldSteps({ ...view, audience: 'player' }).next().done).toBe(false)
+    expect(rainFieldSteps({ ...view, sourceId: 'other' }).next().done).toBe(false)
+    expect(rainFieldSteps({ ...view, floor: { ...view.floor, id: 'upper' } }).next().done).toBe(false)
+    const mutable = structuredClone(view)
+    mutable.boundsMm.width += 100
+    expect(rainFieldSteps(mutable).next().done).toBe(false)
+    expect(rainFieldSteps(mutable).next().done).toBe(false)
+    expect(rainFieldSteps(view).next().done).toBe(true)
+  })
+
   it('retains rain longer in basins and on shadowed slopes and is independent of playback', () => {
     expect(remainingFilm(0, 0.8, 1)).toBe(1)
     expect(remainingFilm(100, 2, 0)).toBe(0)

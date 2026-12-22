@@ -224,6 +224,7 @@ async function measureScenario(browser, url, scenario, propCount, doc = buildCam
     await cdp.send('Performance.enable')
     await page.goto(url, { waitUntil: 'domcontentloaded' })
     if (scenario === 'river' || scenario === 'waterside') {
+      await page.getByRole('button', { name: '经典', exact: true }).click()
       await page.locator('.sw-showcase-item').filter({ hasText: '溪岸巡林补给站' }).locator('button').first().click()
       await page.locator('.sw-map-counts').filter({ hasText: '物件 ' + propCount }).waitFor()
     } else {
@@ -241,7 +242,8 @@ async function measureScenario(browser, url, scenario, propCount, doc = buildCam
     await page.getByRole('button', { name: '适应画布', exact: true }).click()
     const measurements = [await measure(page, cdp, page.locator('.sw-canvas2d'), '2d')]
 
-    await page.getByRole('button', { name: '场景', exact: true }).click()
+    await page.getByRole('button', { name: '更多工具', exact: true }).click()
+    await page.getByRole('menuitem', { name: '场景', exact: true }).click()
     const started = performance.now()
     await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '3D 沙盘' }).click()
     const canvas = page.locator('.sw-three-host canvas')

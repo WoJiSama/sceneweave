@@ -11,6 +11,27 @@ function publicEntry(specifier) {
 }
 const glbEntry = 'exporters/glb-exporter.js'
 const homeIndexEntry = 'storage/home-index.js'
+// Home metadata can name example projects. Loading, tools and rendering
+// must operate on the same fields when an author renames any one of them.
+const reservedShowcase = /(?:^|[^a-z0-9])(?:sky[-_]?island|atlantis|cliff[-_]?fortress|canyon[-_]?city)(?:$|[^a-z0-9])|云境浮空城|碧海亚特兰蒂斯|雾岭崖堡|千仞崖城/i
+function catalogLiteral(file, node) {
+  if (file !== 'studio/studio-showcases.ts' || !ts.isStringLiteralLike(node)) return false
+  // The catalog also contains the archive loader. Only top-level static
+  // metadata values may name a showcase, never a condition or a call.
+  let value = node
+  for (;;) {
+    const parent = value.parent
+    if (ts.isVariableDeclaration(parent)) {
+      const list = parent.parent
+      return parent.initializer === value && ts.isVariableDeclarationList(list) && !!(list.flags & ts.NodeFlags.Const)
+        && ts.isVariableStatement(list.parent) && ts.isSourceFile(list.parent.parent)
+    }
+    if (!(ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) ||
+      ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent) || ts.isParenthesizedExpression(parent) ||
+      (ts.isPropertyAssignment(parent) && parent.initializer === value))) return false
+    value = parent
+  }
+}
 const pureLibraries = ['zod', 'earcut', 'polygon-clipping']
 const storageLibraries = ['dexie', 'fflate', ...pureLibraries]
 const policies = {
@@ -20,7 +41,7 @@ const policies = {
   'render/three': { packages: ['core', 'terrain'], external: ['three', ...pureLibraries] },
   packs: { packages: ['core'], external: ['three', ...pureLibraries] },
   storage: { packages: ['core'], external: storageLibraries },
-  exporters: { packages: ['core', 'terrain', 'render/canvas2d', 'render/three'], external: ['three', ...storageLibraries] },
+  exporters: { packages: ['core', 'terrain', 'render/canvas2d', 'render/three'], external: ['three', 'meshoptimizer', ...storageLibraries] },
   generators: { packages: ['core', 'terrain'], external: pureLibraries },
   ai: { packages: ['core'], external: pureLibraries },
   extensions: { packages: ['core', 'terrain'], external: ['three', 'react', 'lucide-react', 'zod'] },
@@ -45,6 +66,7 @@ function allowsExternal(policy, specifier) {
       (!name.startsWith('@') || subpath.length > 0) && subpath.every(part => /^[\w-][\w.-]*$/.test(part))
   }
   if (!policy.external.includes(name)) return false
+  if (name === 'meshoptimizer') return specifier === 'meshoptimizer/encoder'
   if (!subpath.length) return true
   return ['three', 'react', 'react-dom'].includes(name) && subpath.every(part => /^[\w-][\w.-]*$/.test(part))
 }
@@ -75,6 +97,9 @@ export function checkSource(file, text) {
       if (owner === 'studio' && target.endsWith('.css') && target.startsWith('../') && !target.startsWith('../../../')) return
     }
     if (!target) {
+      if (/^meshoptimizer(?:\/|$)/.test(specifier) && (owner !== 'exporters' || mode === 'static')) {
+        fail(node, 'load the mesh encoder on demand in exporters')
+      }
       const extensionModel = owner.startsWith('extensions/') && posix.basename(file) === 'model.ts'
       if (!allowsExternal(policy, specifier) || (extensionModel && specifier !== 'zod')) {
         fail(node, `dependency outside ${owner}: ${specifier}`)
@@ -109,6 +134,10 @@ export function checkSource(file, text) {
     fail(syntax, 'use package imports for dependencies instead of triple-slash references')
   }
   function visit(node) {
+    if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node) || ts.isJsxText(node) || ts.isTemplateLiteralToken(node))
+      && reservedShowcase.test(node.text.replace(/([a-z0-9])([A-Z])/g, '$1-$2')) && !catalogLiteral(file, node)) {
+      fail(node, 'showcase-specific logic or copy outside the home catalog')
+    }
     if (ts.isImportDeclaration(node)) inspect(node.moduleSpecifier, node.importClause?.isTypeOnly ? 'type' : 'static')
     if (ts.isExportDeclaration(node) && node.moduleSpecifier) inspect(node.moduleSpecifier, node.isTypeOnly ? 'type' : 'static')
     if (ts.isImportTypeNode(node)) {

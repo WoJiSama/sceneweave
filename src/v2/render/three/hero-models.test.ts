@@ -6,7 +6,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PropV2, WorldViewV2 } from '@sceneweave/core'
 import { weatheringStrength } from '@sceneweave/core'
 import type { ThreeThemePack } from './architecture.js'
-import { buildPropNode, clearBuiltinHeroModelCache, preloadBuiltinHeroModels, resolveBuiltinHeroModelUrl, setInstalledAssetPacksForTesting } from './prop-adapter.js'
+import {
+  buildPropNode, clearBuiltinHeroModelCache, clonePackAssetScene, loadPackAssetScene, preloadBuiltinHeroModels,
+  resolveBuiltinHeroModelUrl, setInstalledAssetPacksForTesting,
+} from './prop-adapter.js'
 import type { HeroModelManifest } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
@@ -147,6 +150,41 @@ describe('resolveBuiltinHeroModelUrl', () => {
 })
 
 describe('lazy built-in model loading', () => {
+  it('shares identical decoded pack images before warm-up without sharing texture state or disposal', async () => {
+    class Bitmap { close = vi.fn() }
+    vi.stubGlobal('ImageBitmap', Bitmap)
+    const image = new Bitmap()
+    const source = (bitmap: Bitmap) => {
+      const map = new THREE.Texture(bitmap as unknown as ImageBitmap)
+      return new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial({ map }))
+    }
+    const meshes = [source(image), source(image), source(new Bitmap())]
+    const models = meshes.map(mesh => new THREE.Group().add(mesh))
+    const load = vi.spyOn(GLTFLoader.prototype, 'loadAsync').mockImplementation(async url =>
+      ({ scene: models[Number(url)] }) as GLTF)
+    await Promise.all(['0', '1', '2', '1'].map(loadPackAssetScene))
+    expect(load).toHaveBeenCalledTimes(3)
+    expect(meshes[0].material.map!.source).toBe(meshes[1].material.map!.source)
+    expect(meshes[2].material.map!.source).not.toBe(meshes[1].material.map!.source)
+    const owners = [newTracker(), newTracker()]
+    const [a, b] = owners.map((owner, i) => {
+      const copy = owner.trackObject(clonePackAssetScene(models[i], owner))
+      return (firstMesh(copy).material as THREE.MeshStandardMaterial).map!
+    })
+    a.wrapS = THREE.RepeatWrapping
+    a.colorSpace = THREE.SRGBColorSpace
+    expect(a.source).toBe(b.source)
+    expect(b.wrapS).not.toBe(a.wrapS)
+    expect(b.colorSpace).not.toBe(a.colorSpace)
+    const retire = vi.spyOn(b, 'dispose')
+    owners[0].disposeAll()
+    expect(retire).not.toHaveBeenCalled()
+    owners[1].disposeAll()
+    expect(retire).toHaveBeenCalledTimes(1)
+    expect(image.close).not.toHaveBeenCalled()
+    for (const mesh of meshes) { mesh.geometry.dispose(); mesh.material.map!.dispose(); mesh.material.dispose() }
+  })
+
   it('renders the procedural volume synchronously in Node without fetching', () => {
     const fetch = vi.fn()
     vi.stubGlobal('fetch', fetch)

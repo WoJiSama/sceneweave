@@ -3,8 +3,7 @@ import {
   LinearMipmapLinearFilter, MathUtils, Matrix4, Mesh, MeshStandardMaterial, OctahedronGeometry, Quaternion, Shape,
   SRGBColorSpace, Vector3, type BufferGeometry, type Group,
 } from 'three'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
+import { architecturalBox, architecturalShape, assembleArchitecture, type ArchitecturalPart } from './architectural-parts.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import type { RegisterBuildingDetail } from './building-lod.js'
 
@@ -33,6 +32,8 @@ const cachedMaterials = new WeakMap<ResourceTracker, Map<string, MeshStandardMat
 type GlazingStyle = 'hearth' | 'modern-panel'
 type GlazingMaps = { map: DataTexture; emissiveMap: DataTexture }
 const glazingMaps = new WeakMap<ResourceTracker, Map<GlazingStyle, GlazingMaps>>()
+// Two fixed styles. Only the read-only pixels are shared across floors.
+const glazingMasters = new Map<GlazingStyle, GlazingMaps>()
 
 function detailMaterialCache(tracker: ResourceTracker) {
   let cache = cachedMaterials.get(tracker)
@@ -46,6 +47,15 @@ function glazingTextures(tracker: ResourceTracker, style: GlazingStyle): Glazing
   const existing = cache.get(style)
   if (existing) return existing
 
+  let master = glazingMasters.get(style)
+  if (!master) glazingMasters.set(style, master = makeGlazingMaps(style))
+  const maps = { map: tracker.trackTexture(master.map.clone()), emissiveMap: tracker.trackTexture(master.emissiveMap.clone()) }
+  cache.set(style, maps)
+  maps.map.addEventListener('dispose', () => cache.delete(style))
+  return maps
+}
+
+function makeGlazingMaps(style: GlazingStyle): GlazingMaps {
   const size = 64
   const skyBytes = new Uint8Array(size * size * 4), lightBytes = new Uint8Array(skyBytes.length)
   const modern = style === 'modern-panel'
@@ -79,7 +89,7 @@ function glazingTextures(tracker: ResourceTracker, style: GlazingStyle): Glazing
     lightBytes.set([glow, glow, glow, 255], offset)
   }
   const texture = (data: Uint8Array, role: string) => {
-    const map = tracker.trackTexture(new DataTexture(data, size, size))
+    const map = new DataTexture(data, size, size)
     map.name = `Sceneweave ${style} ${role}`
     map.colorSpace = SRGBColorSpace
     map.magFilter = LinearFilter
@@ -88,10 +98,7 @@ function glazingTextures(tracker: ResourceTracker, style: GlazingStyle): Glazing
     map.needsUpdate = true
     return map
   }
-  const maps = { map: texture(skyBytes, 'glazing'), emissiveMap: texture(lightBytes, 'interior light') }
-  cache.set(style, maps)
-  maps.map.addEventListener('dispose', () => cache.delete(style))
-  return maps
+  return { map: texture(skyBytes, 'glazing'), emissiveMap: texture(lightBytes, 'interior light') }
 }
 
 export function windowGlazing(tracker: ResourceTracker, base: MeshStandardMaterial, style: GlazingStyle): MeshStandardMaterial {
@@ -175,8 +182,8 @@ interface Batch {
   name: string
   material: MeshStandardMaterial
   detail: boolean
-  geometries: BufferGeometry[]
-  simpler?: BufferGeometry[]
+  geometries: ArchitecturalPart[]
+  simpler?: ArchitecturalPart[]
 }
 
 interface LeafBatch {
@@ -186,12 +193,14 @@ interface LeafBatch {
 }
 
 const leafShapes = new WeakMap<ResourceTracker, { near: BufferGeometry; medium: BufferGeometry }>()
+type Profile = { near: ArchitecturalPart; medium?: ArchitecturalPart }
+const extrusions = new WeakMap<ResourceTracker, Map<string, Profile>>()
 const windowTrims = new Set([
   'facade-window-frame', 'facade-window-sill', 'facade-stone-arch-sill',
   'facade-shutter-backing', 'facade-shutter-stile', 'facade-shutter-rail',
 ])
 
-class BeveledWindowTrim extends Mesh {
+export class BeveledWindowTrim extends Mesh {
   plainGeometry?: BufferGeometry
 
   override clone(recursive?: boolean): this {
@@ -210,29 +219,27 @@ export class BuildingPieces {
   constructor(private readonly tracker: ResourceTracker, private readonly register?: RegisterBuildingDetail) {}
 
   add(name: string, material: MeshStandardMaterial, geometry: BufferGeometry, detail = false, medium?: BufferGeometry) {
+    const part = (source: BufferGeometry): ArchitecturalPart => ({ shape: architecturalShape(source), at: [0, 0, 0] })
+    this.append(name, material, part(geometry), detail, medium && part(medium))
+  }
+
+  private append(name: string, material: MeshStandardMaterial, geometry: ArchitecturalPart, detail: boolean, medium?: ArchitecturalPart) {
     const key = name + '/' + material.id + '/' + detail
     let batch = this.batches.get(key)
     if (!batch) this.batches.set(key, batch = { name, material, detail, geometries: [] })
-    if (!geometry.index) geometry.setIndex(Array.from({ length: geometry.getAttribute('position').count }, (_, i) => i))
-    geometry.clearGroups()
     batch.geometries.push(geometry)
-    if (medium) {
-      if (!medium.index) medium.setIndex(Array.from({ length: medium.getAttribute('position').count }, (_, i) => i))
-      medium.clearGroups()
-      const simpler = batch.simpler ?? (batch.simpler = [])
-      simpler.push(medium)
-    }
+    if (medium) (batch.simpler ??= []).push(medium)
   }
 
   box(name: string, material: MeshStandardMaterial, size: Point, position: Point, detail = false, tilt = 0) {
     if (size.some(d => d <= 0)) return
-    const box = new BoxGeometry(...size).rotateX(tilt).translate(...position)
+    const box = architecturalBox(this.tracker, size, position, tilt, 'x')
     const masonry = name === 'facade-stone-arch-jamb' || name === 'roof-chimney-course'
     if (this.register && (masonry || windowTrims.has(name))) {
       const radius = Math.min(masonry ? .018 : .014, ...size.map(size => size * .26))
-      const beveled = new RoundedBoxGeometry(...size, 1, radius).rotateX(tilt).translate(...position)
-      this.add(name, material, beveled, detail, box)
-    } else this.add(name, material, box, detail)
+      const beveled = architecturalBox(this.tracker, size, position, tilt, 'x', radius)
+      this.append(name, material, beveled, detail, box)
+    } else this.append(name, material, box, detail)
   }
 
   beam(name: string, material: MeshStandardMaterial, from: Point, to: Point, breadth: number, depth = breadth, detail = false) {
@@ -247,12 +254,21 @@ export class BuildingPieces {
   }
 
   prism(name: string, material: MeshStandardMaterial, ring: ProfilePoint[], z: number, depth: number) {
+    // Opposite faces often repeat the very same arch. Include every local
+    // point because the extrusion also lays out its UVs in that plane.
+    const bevel = !!this.register && name === 'facade-stone-arch-voussoir'
+    const glazing = name === 'facade-stone-arch-glass'
+    const key = [bevel, glazing, z, depth, ...ring.flat()].join('/')
+    let cache = extrusions.get(this.tracker)
+    if (!cache) extrusions.set(this.tracker, cache = new Map())
+    const cached = cache.get(key)
+    if (cached) return this.append(name, material, cached.near, false, cached.medium)
     const shape = new Shape()
     shape.moveTo(...ring[0])
     for (const point of ring.slice(1)) shape.lineTo(...point)
     shape.closePath()
     const geometry = new ExtrudeGeometry(shape, { bevelEnabled: false, depth, steps: 1 }).translate(0, 0, z)
-    if (name === 'facade-stone-arch-glass') {
+    if (glazing) {
       geometry.computeBoundingBox()
       const { min, max } = geometry.boundingBox!
       const position = geometry.getAttribute('position'), uv = geometry.getAttribute('uv')
@@ -260,12 +276,17 @@ export class BuildingPieces {
         uv.setXY(i, (position.getX(i) - min.x) / (max.x - min.x), (position.getY(i) - min.y) / (max.y - min.y))
       }
     }
-    if (this.register && name === 'facade-stone-arch-voussoir') {
+    const plain: ArchitecturalPart = { shape: architecturalShape(geometry), at: [0, 0, 0] }
+    let profile: Profile = { near: plain }
+    if (bevel) {
       const masonry = new ExtrudeGeometry(shape, {
         bevelEnabled: true, bevelSegments: 1, bevelThickness: .009, bevelSize: .009, depth: depth - .018, steps: 1,
       }).translate(0, 0, z + .009)
-      this.add(name, material, masonry, false, geometry)
-    } else this.add(name, material, geometry)
+      profile = { near: { shape: architecturalShape(masonry), at: [0, 0, 0] }, medium: plain }
+    }
+    if (cache.size >= 512) cache.delete(cache.keys().next().value!)
+    cache.set(key, profile)
+    this.append(name, material, profile.near, false, profile.medium)
   }
 
   leaf(name: string, material: MeshStandardMaterial, size: number, tilt: number, at: Point, vertical: boolean) {
@@ -312,9 +333,8 @@ export class BuildingPieces {
   }
 
   mount(group: Group, mirrorX = false): boolean {
-    const mountGeometry = (parts: BufferGeometry[]) => {
-      const geometry = parts.length === 1 ? parts[0] : mergeGeometries(parts)
-      if (parts.length > 1) parts.forEach(source => source.dispose())
+    const mountGeometry = (parts: ArchitecturalPart[]) => {
+      const geometry = assembleArchitecture(parts)
       if (geometry && mirrorX) {
         geometry.scale(-1, 1, 1)
         const index = geometry.index!

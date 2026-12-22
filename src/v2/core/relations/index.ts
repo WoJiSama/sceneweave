@@ -73,6 +73,10 @@ export function resolveWorldRelations(view: WorldViewV2, reservedDoorWalls?: Rea
   const merge = config.autoWaterMerge || view.terrainAreas.some(area => area.bakedWaterGroup)
   const piersEnabled = config.autoWaterfront || view.rooms.some(room => room.bakedWaterGroup)
   if (!config.enabled && !join && !merge && !piersEnabled) return view
+  if (view.excavations?.some(cut => cut.floorId === view.floor.id)) {
+    const separated = resolveExcavationRelations(view, reservedDoorWalls)
+    if (separated) return separated
+  }
   // A fixed set of members stays connected with all automatic switches off.
   config.enabled = true
 
@@ -143,6 +147,45 @@ export function resolveWorldRelations(view: WorldViewV2, reservedDoorWalls?: Rea
   if (config.autoVegetation && effective.props.length) effective.props = resolveVegetation(effective)
   if (view.audience === 'gm') editableSources.set(effective, view)
   return effective
+}
+
+// Use the normal solver in each excavation's own reference plane. In particular
+// a road under rock cannot form a junction with the road on top of that rock.
+function resolveExcavationRelations(view: WorldViewV2, reservedDoorWalls?: ReadonlySet<Id>) {
+  const cavities = view.excavations!.filter(c => c.floorId === view.floor.id)
+  const cuts = new Set(cavities.map(c => c.id))
+  const assigned = (row: { spaceId?: Id }) => row.spaceId && cuts.has(row.spaceId) ? row.spaceId : undefined
+  const used = new Set<Id>()
+  for (const rows of [view.rooms, view.walls, view.terrainAreas, view.paths, view.props, view.lights]) {
+    for (const row of rows) {
+      const space = assigned(row)
+      if (space) used.add(space)
+    }
+  }
+  if (!used.size) return
+  const parts = [undefined, ...cavities.filter(c => used.has(c.id))].map(cut => {
+    const keep = (item: { spaceId?: Id }) => assigned(item) === cut?.id
+    const floor = !cut ? view.floor : { ...view.floor, heightfield: undefined, terrainLandforms: undefined, elevationMm: cut.bottomElevationMm }
+    const isolated = { ...view, floor, excavations: undefined, rooms: view.rooms.filter(keep), walls: view.walls.filter(keep),
+      terrainAreas: view.terrainAreas.filter(keep), paths: view.paths.filter(keep), props: view.props.filter(keep), lights: view.lights.filter(keep) }
+    const solved = resolveWorldRelations(isolated, reservedDoorWalls)
+    const inherit = <T extends { spaceId?: Id }>(row: T) => cut && !row.spaceId ? { ...row, spaceId: cut.id } : row
+    return { ...solved, rooms: solved.rooms.map(inherit), walls: solved.walls.map(inherit), paths: solved.paths.map(inherit) }
+  })
+  const sets = parts.flatMap(p => p.derivedRelations ? [p.derivedRelations] : [])
+  const records = sets.flatMap(s => s.records)
+  const resolved: WorldViewV2 = {
+    ...view, rooms: parts.flatMap(p => p.rooms), walls: parts.flatMap(p => p.walls),
+    paths: parts.flatMap(p => p.paths), props: parts.flatMap(p => p.props),
+    derivedRelations: {
+      records, byEntityId: buildRecordsByEntityId(records), foundations: sets.flatMap(s => s.foundations),
+      junctions: sets.flatMap(s => s.junctions), fenceWallIds: sets.flatMap(s => s.fenceWallIds),
+      ...(sets.some(s => s.waterRegions) && { waterRegions: sets.flatMap(s => s.waterRegions ?? []), falls: sets.flatMap(s => s.falls ?? []) }),
+      ...(sets.some(s => s.waterfronts) && { waterfronts: sets.flatMap(s => s.waterfronts ?? []) }),
+    },
+  }
+  if (view.audience === 'gm') editableSources.set(resolved, view)
+  return resolved
 }
 
 export * from './prop-types.js'

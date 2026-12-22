@@ -31,12 +31,26 @@ export interface ArchAssetBounds {
 
 const boundsCache = new WeakMap<THREE.Group, ArchAssetBounds>()
 const pendingDetails = new WeakMap<THREE.Object3D, Set<Promise<void>>>()
+const detailVersions = new WeakMap<THREE.Object3D, number>()
+
+export function architectureDetailVersion(root: THREE.Object3D): number {
+  return detailVersions.get(root) ?? 0
+}
+
+/** A replacement may hide procedural parts even after a viewport was warmed. */
+export function pendingArchitectureDetail(node: THREE.Object3D) {
+  return !!pendingDetails.get(node)?.size
+}
 
 function trackDetail(parent: THREE.Object3D, task: Promise<void>) {
   let pending = pendingDetails.get(parent)
   if (!pending) pendingDetails.set(parent, pending = new Set())
   pending.add(task)
-  const settled = () => { pending.delete(task) }
+  const settled = () => {
+    pending.delete(task)
+    // Refit only the viewport proxies that contain this replacement.
+    for (let p: THREE.Object3D | null = parent; p; p = p.parent) detailVersions.set(p, architectureDetailVersion(p) + 1)
+  }
   void task.then(settled, settled)
 }
 

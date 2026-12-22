@@ -333,6 +333,7 @@ test.describe('touch editing', () => {
 
   test('canvas tools, selection and map properties leave room to edit on a phone', async ({ page }) => {
     await page.goto('./')
+    await page.getByRole('button', { name: '经典', exact: true }).tap()
     await button(page, '河畔街区').tap()
     const canvas = page.getByLabel('编辑战术地图')
     const rail = page.getByRole('navigation', { name: '绘图工具' })

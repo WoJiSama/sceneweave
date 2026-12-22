@@ -125,9 +125,19 @@ function writeTransform(target: THREE.BufferGeometry, offset: number, source: TH
   }
 }
 
+// Keep the members which moved, not a second copy of their vertex buffers.
+// A depth pass can then bound their displacement since its last capture.
+const moving = new WeakMap<THREE.BufferGeometry, Set<MergeMember>>()
+export const movingMergeMembers = (geometry: THREE.BufferGeometry): ReadonlySet<MergeMember> | undefined => moving.get(geometry)
+
 export function moveMergedProp(mesh: MergedPropMesh, member: MergeMember, offset: number) {
   const { geometry, matrix, source } = member
   if (matrix.equals(source.matrixWorld)) return
+  if (mesh.castShadow) {
+    let members = moving.get(mesh.geometry)
+    if (!members) moving.set(mesh.geometry, members = new Set())
+    members.add(member)
+  }
   matrix.copy(source.matrixWorld)
   writeTransform(mesh.geometry, offset, geometry, matrix)
   mesh.geometry.boundingSphere = mesh.geometry.boundingBox = null
@@ -143,11 +153,11 @@ export function moveMergedProp(mesh: MergedPropMesh, member: MergeMember, offset
   }
 }
 
-export function buildMergedPropMesh(members: MergeMember[]): MergedPropMesh {
+export function buildMergedPropGeometry(members: MergeMember[], pulse?: THREE.BufferAttribute): THREE.BufferGeometry {
   const source = members[0].source
   const vertices = members.reduce((n, m) => n + m.geometry.getAttribute('position').count, 0)
   const geometry = new THREE.BufferGeometry()
-  const color = new THREE.BufferAttribute(new Float32Array(vertices * 3), 3)
+  const color = pulse ?? new THREE.BufferAttribute(new Float32Array(vertices * 3), 3)
   // A merged mesh is in world space. Preserve local positions for the wood
   // shader, including after the individual pieces rotate, move or sway.
   const local = mergedSurfaceDetail(source.material)?.worldGrain === false
@@ -157,7 +167,7 @@ export function buildMergedPropMesh(members: MergeMember[]): MergedPropMesh {
   const indices = source.geometry.index && new Uint16Array(members.reduce((n, m) => n + m.geometry.index!.count, 0))
   geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertices * 3), 3))
   geometry.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(vertices * 3), 3))
-  geometry.setAttribute('color', color)
+  geometry.setAttribute(pulse ? 'swPulse' : 'color', color)
   if (uv) geometry.setAttribute('uv', uv)
   if (indices) geometry.setIndex(new THREE.BufferAttribute(indices, 1))
   let offset = 0, cursor = 0
@@ -169,6 +179,7 @@ export function buildMergedPropMesh(members: MergeMember[]): MergedPropMesh {
     if (indices && part.index) {
       for (let i = 0; i < part.index.count; i++) indices[cursor++] = part.index.getX(i) + offset
     }
+    if (pulse) { offset += count; continue }
     const { r, g, b } = material.color
     const input = material.vertexColors ? part.getAttribute('color').array : undefined
     if (input && r === 1 && g === 1 && b === 1) color.set(input, offset * 3)
@@ -179,6 +190,13 @@ export function buildMergedPropMesh(members: MergeMember[]): MergedPropMesh {
     }
     offset += count
   }
+  return geometry
+}
+
+export function buildMergedPropMesh(members: MergeMember[]): MergedPropMesh {
+  const geometry = buildMergedPropGeometry(members)
+  const source = members[0].source
+  const local = geometry.hasAttribute('swOriginalPosition')
   let material = source.material
   if (local || !material.vertexColors || material.color.r !== 1 || material.color.g !== 1 || material.color.b !== 1) {
     material = source.material.clone()

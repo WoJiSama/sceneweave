@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
-import { resolveVisuals } from '@sceneweave/core'
+import { createBlankWorld, resolveVisuals } from '@sceneweave/core'
 import { effectPermissions, InteractiveQuality } from './effect-frame.js'
 import { StaticFrameCache, type StaticFramePlan } from './static-frame.js'
 import { SceneVisualPass } from './volumetric-fog.js'
@@ -159,6 +159,11 @@ describe('linear colour and depth cache', () => {
     }
     const draw = vi.fn(() => renderer.render(plan.scene, camera))
     const reflect = vi.fn((paint: () => void, _reuse: boolean) => paint())
+    for (const [budgetScale, taps] of [[1, 18], [.85, 16], [.7, 12], [.55, 6], [.4, 0]]) {
+      pass.render(renderer, camera, { ...frame, stationary: undefined, budgetScale }, draw)
+      expect(pass.aoSamples).toBe(taps)
+    }
+    draw.mockClear()
     for (let i = 0; i < 7; i++) pass.render(renderer, camera, { ...frame, reflect }, draw)
     expect(draw).toHaveBeenCalledTimes(6)
     expect(pass.aoSamples).toBe(18)
@@ -180,5 +185,34 @@ describe('linear colour and depth cache', () => {
     expect(pass.targetBytes).toBeLessThan(bytes)
     pass.dispose()
     expect(pass.targetBytes).toBe(0)
+  })
+
+  it('captures a spatial mirror only after the complete primary depth, then applies transparent transport and display once', () => {
+    const { renderer, camera, scene, water, draws } = harness()
+    const pass = new SceneVisualPass(renderer)
+    try {
+      water.material.transparent = true
+      const env = { ...createBlankWorld().environment, globalWaterLevelMm: 0 }
+      pass.render(renderer, camera, {
+        quality: 'high', bounds: new THREE.Box3(new THREE.Vector3(), new THREE.Vector3(15, 6, 10)), datum: 0,
+        color: new THREE.Color(0xffffff), density: 1, elapsed: 2, focusDistance: 5, sun: new THREE.DirectionalLight(),
+        settings: resolveVisuals(env), worldScene: scene, environment: env, allowNeighbourSamples: true,
+        reflect: paint => {
+          expect(renderer.shadowMap.autoUpdate).toBe(false)
+          expect(water.material.visible).toBe(true)
+          draws.push('mirror')
+          paint()
+        },
+      }, () => {
+        expect(water.material.visible).toBe(false)
+        expect(renderer.shadowMap.autoUpdate).toBe(true)
+        draws.push('opaque')
+      })
+      expect(draws).toEqual(['opaque', 'spatial-optical-transport', 'mirror', '11110', 'spatial-display'])
+      expect(pass.opaqueCalls).toBe(1)
+      expect(pass.transparentCalls).toBe(1)
+      expect(pass.sceneCalls).toBe(3)
+      expect(renderer.shadowMap.autoUpdate).toBe(true)
+    } finally { pass.dispose() }
   })
 })

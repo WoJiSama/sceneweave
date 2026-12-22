@@ -1,5 +1,5 @@
 import {
-  distancePointToSegmentMm, isLayerHidden, measureFluidCenterlineMm, pointInPolygonMm, polygonAreaMm2,
+  distancePointToSegmentMm, isLayerHidden, matchesConstructionSite, measureFluidCenterlineMm, pointInPolygonMm, polygonAreaMm2,
   projectFluidCenterlineSegmentMm,
   type Id, type PointMm, type RoomV2, type TerrainHeightfieldV2, type WorldViewV2,
 } from '@sceneweave/core'
@@ -212,6 +212,7 @@ export function computeSlopedFoundationsMm(
   roomElevationsMm?: Record<Id, number>,
   options?: Pick<ReactiveGradingOptions, 'minFoundationDropMm' | 'foundationStepMm'>,
 ): ReactiveFoundationPlanMm[] {
+  if (view.floor.terrainDomain === 'none') return []
   const minFoundationDropMm = Math.max(0, options?.minFoundationDropMm ?? DEFAULT_MIN_FOUNDATION_DROP_MM)
   const foundationStepMm = Math.max(50, options?.foundationStepMm ?? DEFAULT_FOUNDATION_STEP_MM)
 
@@ -222,7 +223,7 @@ export function computeSlopedFoundationsMm(
   const sampleGroundWorldMm = (p: PointMm): number =>
     floorDatum + (hf && decoded ? sampleHeightfieldMm(hf, p.x, p.y, decoded) : 0)
 
-  const rooms = view.rooms
+  const rooms = view.rooms.filter(r => matchesConstructionSite(r, null, view.excavations))
     .filter(r => r.floorId === view.floor.id && r.visibility === 'public' && !isLayerHidden(view.layers, r.layerId) && r.polygonMm.length >= 3)
     .toSorted((a, b) => a.id.localeCompare(b.id))
 
@@ -289,6 +290,7 @@ export function gradeWorldTerrainReactiveMm(
   view: WorldViewV2,
   options?: ReactiveGradingOptions,
 ): ReactiveGradingResult {
+  if (view.floor.terrainDomain === 'none') throw new Error('本层没有独立高度场，请到地形所在楼层整地。')
   const clusterGapMm = Math.max(0, options?.clusterGapMm ?? DEFAULT_CLUSTER_GAP_MM)
   const padApronMm = Math.max(0, options?.padApronMm ?? DEFAULT_PAD_APRON_MM)
   const maxRoadGrade = Math.max(0.05, options?.maxRoadGrade ?? DEFAULT_MAX_ROAD_GRADE)
@@ -301,19 +303,23 @@ export function gradeWorldTerrainReactiveMm(
   const source = decodeHeightfieldRle(grid)
   const floorDatum = view.floor.elevationMm
 
-  const rooms = view.rooms
+  // Project only the surface. Even a public tunnel sharing the same editing
+  // floor must not leave a road grade, gate threshold or plinth on the ridge.
+  const surface = (item: { spaceId?: Id }) => matchesConstructionSite(item, null, view.excavations)
+  const rooms = view.rooms.filter(surface)
     .filter(r => r.floorId === view.floor.id && r.visibility === 'public' && !isLayerHidden(view.layers, r.layerId) && r.polygonMm.length >= 3)
     .toSorted((a, b) => a.id.localeCompare(b.id))
 
-  const roads = view.paths
+  const roads = view.paths.filter(surface)
     .filter(p => p.floorId === view.floor.id && p.kind === 'road' && p.visibility === 'public' && !isLayerHidden(view.layers, p.layerId) && p.centerlineMm.length >= 2)
     .toSorted((a, b) => a.id.localeCompare(b.id))
 
   const waters = view.terrainAreas.filter(
-    a => a.floorId === view.floor.id && a.kind === 'water' && a.visibility === 'public' && !isLayerHidden(view.layers, a.layerId) && a.polygonMm.length >= 3,
+    a => a.floorId === view.floor.id && a.kind === 'water' && a.visibility === 'public' && surface(a)
+      && !isLayerHidden(view.layers, a.layerId) && a.polygonMm.length >= 3,
   )
 
-  const walls = view.walls
+  const walls = view.walls.filter(surface)
     .filter(w => w.floorId === view.floor.id && !isLayerHidden(view.layers, w.layerId))
     .toSorted((a, b) => a.id.localeCompare(b.id))
 

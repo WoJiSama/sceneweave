@@ -58,9 +58,9 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
 
     const cards = page.locator('.sw-showcase-card')
     await expect(cards).toHaveCount(4)
-    await expect(cards.locator('.sw-showcase-title strong')).toHaveText(['余烬酒馆与旅舍', '溪岸巡林补给站', '旧墓库', '河畔街区'])
+    await expect(cards.locator('.sw-showcase-title strong')).toHaveText(['云境浮空城', '碧海亚特兰蒂斯', '长夜海门 · 雾岭崖堡', '千仞崖城'])
     for (const card of await cards.all()) await expect(card).toBeVisible()
-    await expect(cards.last()).toHaveAttribute('data-showcase', 'terraced')
+    await expect(cards.last()).toHaveAttribute('data-showcase', 'canyon-city')
 
     await expect.poll(async () => page.evaluate(() => {
       const imgs = Array.from(document.querySelectorAll<HTMLImageElement>('.sw-showcase-image'))
@@ -77,6 +77,7 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     const errors = trackErrors(page)
     await page.goto('./')
 
+    await page.getByRole('button', { name: '经典', exact: true }).click()
     await page.locator('[data-showcase="fantasy"]').click()
     await expect(page.locator('.sw-canvas2d')).toBeVisible()
     await expect(page.locator('.sw-map-counts')).toContainText('房间')
@@ -163,6 +164,7 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     const errors = trackErrors(page)
     await page.goto('./')
 
+    await page.getByRole('button', { name: '经典', exact: true }).click()
     await page.locator('[data-showcase="ruins"]').click()
     await expect(page.locator('.sw-canvas2d')).toBeVisible()
     const gmCounts = await page.locator('.sw-map-counts').textContent()

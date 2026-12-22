@@ -1,5 +1,6 @@
 import { strToU8, zipSync, type Zippable } from 'fflate'
-import { ARCHIVE_LIMITS, ExtensionRegistry, filterWorldForAudience, type WorldViewV2 } from '@sceneweave/core'
+import { ARCHIVE_LIMITS, ExtensionRegistry, filterSceneForAudience, type WorldViewV2 } from '@sceneweave/core'
+import { bindGeologyToView, geologyForView, prepareSpatialScene } from '@sceneweave/terrain'
 import { renderWorldView2DToCanvas } from '@sceneweave/render-canvas2d'
 import { selectMapScope, type MapArchiveScope, type MapArchiveSource } from '@sceneweave/storage'
 import { defaultExtensions } from './extension-catalog.js'
@@ -12,15 +13,24 @@ export async function preparePlayerPack(storage: MapArchiveSource, scope: MapArc
   host.setPlugins(defaultExtensions)
   const views: WorldViewV2[] = []
   try {
-    for (const [index, item] of maps.entries()) {
+    let index = 0
+    for (const item of maps) {
       const doc = await storage.loadProject(item.id)
       if (!doc) throw new Error('无法读取所选地图。')
       await host.ensureDocumentExtensionsReady(doc)
-      const floors = doc.floors.filter(floor => scope.kind !== 'floor' || floor.id === scope.floorId)
-      if (!floors.length) throw new Error('所选楼层已被移除。')
-      for (const [level, floor] of floors.entries()) {
-        const view = filterWorldForAudience(doc, 'player', floor.id, registry)
-        views.push({ ...view, name: `地图 ${index + 1}`, floor: { ...view.floor, name: `楼层 ${level + 1}` } })
+      const projected = filterSceneForAudience(doc, 'player', registry)
+      const scene = projected.excavations.length || projected.floors.some(view => !!view.floor.surfaceHostFloorId)
+        ? prepareSpatialScene(projected) : projected
+      const floors = scene.floors.filter(view => scope.kind !== 'floor' || view.floor.id === scope.floorId)
+      if (!floors.length) {
+        if (scope.kind === 'floor') throw new Error('所选楼层不可用于玩家交付。')
+        continue
+      }
+      index++
+      for (const [level, view] of floors.entries()) {
+        const page = { ...view, name: `地图 ${index}`, floor: { ...view.floor, name: `楼层 ${level + 1}` } }
+        if (scene.excavations.length || view.floor.surfaceHostFloorId) bindGeologyToView(page, geologyForView(view))
+        views.push(page)
       }
     }
   } finally {

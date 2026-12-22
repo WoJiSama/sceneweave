@@ -21,7 +21,8 @@ export const hitGroup = {
 
 export function filterGroups(view: WorldViewV2, hidden: LayerGroup[]): WorldViewV2 {
   if (!hidden.length || view.audience !== 'gm') return view
-  return projectEditorView(view, source => ({ ...source, ...Object.fromEntries(hidden.map(key => [key, []])) }))
+  return projectEditorView(view, source => ({ ...source, ...Object.fromEntries(hidden.map(key => [key, []])),
+    ...(hidden.includes('privacyMasks') && source.privacyVolumes && { privacyVolumes: [] }) }))
 }
 
 export function makeGuides(enabled: Aid[], districts: WorldDocumentV2['districts']): CanvasOverlayDrawerV2 | undefined {

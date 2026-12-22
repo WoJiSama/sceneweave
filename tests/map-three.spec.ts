@@ -64,6 +64,7 @@ test('uses the editor camera for a terrain prop drag when water reflections are 
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('./')
   const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('.sw-showcase-item').filter({ hasText: '溪岸巡林补给站' }).locator('button').first().click()
   const before = await blueprint(page)
   await button('3D 沙盘').click()

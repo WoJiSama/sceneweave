@@ -2,15 +2,17 @@ import { readFileSync } from 'node:fs'
 import { strFromU8, unzipSync } from 'fflate'
 import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
-import { filterWorldForAudience, parseWorldBlueprint, type PathV2, type PointMm, type PropV2, type WorldViewV2 } from '@sceneweave/core'
+import { createBlankWorld, filterWorldForAudience, parseWorldBlueprint, type PathV2, type PointMm, type PropV2, type WorldViewV2 } from '@sceneweave/core'
 import { exportThreeGroupToGlb } from '@sceneweave/exporters/glb'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
 import { createEmptyHeightfield, encodeHeightfieldRle } from '@sceneweave/terrain'
 import { applyBridgeRailPose } from './bridge-railings.js'
-import { SceneweaveThreeEngine } from './engine.js'
+import { resolvePickHits3D, SceneweaveThreeEngine } from './engine.js'
+import { pickPropPlacement3D } from './placement.js'
 import { buildPropNode } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { buildTerrain } from './terrain.js'
+import { surfaceVisuals } from './surface-visuals.js'
 import type { ThreeThemePack } from './architecture.js'
 
 vi.mock('three', async load => ({ ...await load<typeof THREE>(), WebGLRenderer: vi.fn() }))
@@ -61,6 +63,73 @@ function testEngine(): SceneweaveThreeEngine {
   vi.mocked(THREE.WebGLRenderer).mockImplementation(function () { return renderer as unknown as THREE.WebGLRenderer })
   return new SceneweaveThreeEngine(container, { quality: 'high' })
 }
+
+it('batches only like parts of each spatial viewport path, preserving detail, contact and separate picks', () => {
+  const bridge = path('main', points([[1000, 2400], [11000, 2400]]), { kind: 'bridge', material: 'bridge-timber', railing: true })
+  const v = fixtureView([bridge, { ...bridge, id: 'other', centerlineMm: points([[1000, 5000], [11000, 5000]]) },
+    path('flight', points([[1000, 8400], [8000, 8400]]), { kind: 'stairs', material: 'stone-floor',
+      fromElevationMm: 1000, toElevationMm: 4200, stepCount: 20 })])
+  v.relations = { enabled: false, spatialVersion: 1 }
+  const tracker = new ResourceTracker(), theme = createFantasyMedievalPack()
+  try {
+    function build(view: WorldViewV2, staticExport: boolean) {
+      const scene = buildTerrain(view, theme, tracker, 'blend-2d', true, undefined, 'balanced',
+        undefined, undefined, undefined, true, { staticExport })
+      surfaceVisuals(scene, undefined, view, tracker, undefined, { pack: theme })
+      scene.group.updateMatrixWorld(true)
+      return scene.group
+    }
+    const original = build(v, true), viewport = build(v, false), legacy = build({ ...v, relations: undefined }, false)
+    const names = ['bridge-deck-plank', 'bridge-oak-stringer', 'bridge-rail-midrail', 'bridge-rail-post-cap',
+      'path-rail-post', 'path-handrail', 'stair-tread']
+    const parts = (group: THREE.Group) => meshesNamed(group, ...names)
+    expect(parts(legacy)).toHaveLength(parts(original).length)
+    expect(parts(viewport).length).toBeLessThan(parts(original).length / 5)
+    expect(meshesNamed(original, 'stair-tread')).toHaveLength(20)
+    expect(meshesNamed(viewport, 'stair-tread')).toHaveLength(1)
+    function shaderFor(material: THREE.Material) {
+      const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.standard.vertexShader,
+        fragmentShader: THREE.ShaderLib.standard.fragmentShader } as Parameters<THREE.Material['onBeforeCompile']>[0]
+      material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+      return shader
+    }
+    // Compare each indexed triangle, including wood coordinates before its transform.
+    const triangles = (group: THREE.Group) => parts(group).flatMap(mesh => {
+      const m = mesh.material as THREE.MeshStandardMaterial
+      const attributes = mesh.geometry.attributes
+      const transformed = mesh.matrixWorld.equals(new THREE.Matrix4()) ? mesh.geometry : mesh.geometry.clone().applyMatrix4(mesh.matrixWorld)
+      const { position, normal, uv } = transformed.attributes
+      const axis = shaderFor(m).uniforms.swDetailPlacement.value.z
+      const grain = axis ? attributes.swOriginalPosition ?? attributes.position : position
+      const key = [mesh.parent!.userData.pathId, mesh.name, mesh.castShadow, mesh.receiveShadow,
+        ...m.color.toArray(), m.roughness, m.metalness, axis].join('/')
+      const vertices = Array.from({ length: position.count }, (_, i) => [position.getX(i), position.getY(i), position.getZ(i),
+        normal.getX(i), normal.getY(i), normal.getZ(i), uv.getX(i), uv.getY(i), grain.getX(i), grain.getY(i), grain.getZ(i)].join(','))
+      const idx = transformed.index!
+      return Array.from({ length: idx.count / 3 }, (_, i) =>
+        [key, vertices[idx.getX(i * 3)], vertices[idx.getX(i * 3 + 1)], vertices[idx.getX(i * 3 + 2)]].join('|'))
+    }).sort()
+    expect(triangles(viewport)).toEqual(triangles(original))
+    const plank = meshesNamed(viewport, 'bridge-deck-plank')[0]
+    const material = plank.material as THREE.MeshStandardMaterial
+    expect(material.defines).toHaveProperty('SW_BATCH_LOCAL_GRAIN')
+    const shader = shaderFor(material)
+    expect(shader.uniforms).toHaveProperty('swDetailPlacement')
+    expect(shader.uniforms).toHaveProperty('rainAtlas')
+    for (const [id, z] of [['main', 2.4], ['other', 5], ['flight', 8.4]] as const) {
+      const ray = new THREE.Raycaster(new THREE.Vector3(6.064, 10, z), new THREE.Vector3(0, -1, 0))
+      expect(resolvePickHits3D(ray.intersectObject(viewport), { audience: 'gm', root: viewport })).toEqual({ kind: 'path', id })
+      const hit = pickPropPlacement3D(ray, viewport, v, undefined)
+      expect(hit?.kind).toBe('ground')
+      expect(hit).toEqual(pickPropPlacement3D(ray, original, v, undefined))
+    }
+    const doc = createBlankWorld({ widthMm: 12000, heightMm: 12000 })
+    doc.relations = v.relations
+    doc.paths = v.paths.map(p => ({ ...p, floorId: doc.floors[0].id, visibility: p.id === 'other' ? 'gm' : 'public' }))
+    const player = build(filterWorldForAudience(doc, 'player'), false)
+    expect(new Set(parts(player).map(m => m.parent!.userData.pathId))).toEqual(new Set(['main', 'flight']))
+  } finally { tracker.disposeAll(); theme.disposeTextures?.() }
+})
 
 describe('3D road ends', () => {
   it.each([false, true])('keeps a round material cap above the drawn ground (heightfield %s)', heightfield => {

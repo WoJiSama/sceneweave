@@ -44,12 +44,26 @@ async function saveInWorker(request: SnapshotRequest): Promise<MapSummaryV2 | un
   }
 }
 
+// Validation walks every encoded height value, including the previous
+// revision for conflict detection. A dense field can outweigh thousands
+// of props even when almost nothing is visible on its floor.
+function largeSnapshot(doc: WorldDocumentV2 | null) {
+  if (!doc) return false
+  if (doc.props.length >= 4096) return true
+  let values = 0
+  for (const floor of doc.floors) {
+    values += floor.heightfield?.rleMm.length ?? 0
+    if (values >= 16_384) return true
+  }
+  return false
+}
+
 /** Only pass snapshots owned by WorldStore. Raw imports go through saveProject. */
 export async function saveEditorSnapshot(
   storage: ReturnType<typeof createProjectStorage>, doc: WorldDocumentV2,
   containerId: string | null | undefined, expected: WorldDocumentV2 | null,
 ): Promise<MapSummaryV2> {
-  if (typeof Worker !== 'undefined' && Math.max(doc.props.length, expected?.props.length ?? 0) >= 4096
+  if (typeof Worker !== 'undefined' && (largeSnapshot(doc) || largeSnapshot(expected))
       && Object.isFrozen(doc) && await storage.usesIndexedDB()) {
     const summary = await saveInWorker({ doc, containerId, expected })
     if (summary) return summary

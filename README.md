@@ -6,9 +6,11 @@
 
 ## 首页精选样板
 
-| 余烬酒馆与旅舍 | 溪岸巡林补给站 | 旧墓库 | 河畔街区 |
+| 云境浮空城 | 碧海亚特兰蒂斯 | 长夜海门 · 雾岭崖堡 | 千仞崖城 |
 | :---: | :---: | :---: | :---: |
-| ![余烬酒馆与旅舍](public/assets/home-scenes/thumbs/fantasy.webp) | ![溪岸巡林补给站](public/assets/home-scenes/thumbs/wilderness.webp) | ![旧墓库](public/assets/home-scenes/thumbs/ruins.webp) | ![河畔街区](public/assets/home-scenes/thumbs/terraced.webp) |
+| ![镜湖与浮岛](public/assets/home-scenes/thumbs/sky-island.webp) | ![海底穹顶](public/assets/home-scenes/thumbs/atlantis.webp) | ![渔港与海门](public/assets/home-scenes/thumbs/cliff-fortress.webp) | ![赤岩拱廊](public/assets/home-scenes/thumbs/canyon-city.webp) |
+
+点场景卡查看 2D 地图，点「3D 打开」从第一个故事机位进入。四张地图都能逐层编辑、另存或下载完整工程。余烬酒馆与旅舍、溪岸巡林补给站、旧墓库和河畔街区在「经典」分类中。
 
 ## 核心工作流
 

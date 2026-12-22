@@ -39,6 +39,7 @@ uniform sampler2D fluidSceneDepth;
 uniform mat4 fluidToWorld, fluidProject;
 uniform sampler2D fluidMirrorMap;
 uniform mat4 fluidMirrorProject;
+uniform vec4 fluidMirrorViewport;
 uniform vec2 fluidMirrorStyle;
 uniform float fluidMirrorWeight;
 uniform float fluidBreezeTime;
@@ -69,8 +70,11 @@ vec4 fluidMirrorColor(vec2 tilt, float viewHeight) {
   vec4 clip = base + fluidMirrorProject * vec4(offset.x, 0.0, offset.y, 0.0);
   if (base.w <= 0.0 || clip.w <= 0.0) return vec4(0.0);
   vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
-  float border = min(min(uv.x, uv.y), 1.0 - max(uv.x, uv.y));
+  // Use the original screen edge, even for a cropped reflection camera.
+  vec2 screen = fluidMirrorViewport.xy + uv * fluidMirrorViewport.zw;
+  float border = min(min(screen.x, screen.y), 1.0 - max(screen.x, screen.y));
   float edge = smoothstep(0.002, 0.042, border);
+  edge *= smoothstep(0.0, 0.002, min(min(uv.x, uv.y), 1.0 - max(uv.x, uv.y)));
   float horizon = smoothstep(0.002, 0.036, viewHeight);
   return vec4(texture2D(fluidMirrorMap, clamp(uv, vec2(0.0), vec2(1.0))).rgb, edge * horizon);
 }

@@ -88,7 +88,8 @@ export const atmospherePlusCore = {
   id: 'atmosphere-plus',
   version: 1,
   parse: (raw: unknown) => atmospherePlusSchema.parse(raw),
-  filterForAudience(state, { audience, doc }) {
+  publishedImageIds: state => state.skyTextureAssetId ? [state.skyTextureAssetId] : [],
+  filterForAudience(state, { audience, doc, imageDataUrl }) {
     if (audience === 'gm') return state
 
     const { season, skyEffect, skyTextureDataUrl, skyTextureAssetId, weatherConfig, propMotions, propClips } = state
@@ -110,8 +111,8 @@ export const atmospherePlusCore = {
     // A panorama explicitly publishes its image even when no visible entity references the same asset.
     const asset = skyTextureAssetId !== undefined && Object.hasOwn(doc.assets, skyTextureAssetId)
       ? doc.assets[skyTextureAssetId] : undefined
-    const embeddedPanorama = !skyTextureDataUrl && asset?.mimeType !== 'model/gltf-binary'
-      ? panoramaDataUrlSchema.safeParse(asset?.dataUrl) : undefined
+    const embeddedPanorama = !skyTextureDataUrl && skyTextureAssetId && asset?.mimeType !== 'model/gltf-binary'
+      ? panoramaDataUrlSchema.safeParse(asset?.dataUrl ?? imageDataUrl?.(skyTextureAssetId)) : undefined
     const panorama = skyTextureDataUrl ?? (embeddedPanorama?.success ? embeddedPanorama.data : undefined)
     return {
       season, skyEffect,

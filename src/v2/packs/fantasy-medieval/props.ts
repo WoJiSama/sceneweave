@@ -1547,16 +1547,17 @@ function mergeOpaqueParts(s: Sculpt): void {
   }
 }
 
-// Only the rigid frame is identical. Embers, flames, light offsets and
-// animation closures belong to each instance, including on a cache hit.
-function rememberFixtureFrame(s: Sculpt, scope: object, frameKey: string): void {
+// Stonework, posts and grate pieces can join a render batch. Only identical
+// frames also share geometry across props. Keep lit or moving pieces separate.
+function markFixtureFrame(s: Sculpt, scope: object | undefined, frameKey: string): void {
   const frame: Three.Mesh[] = []
   for (const mesh of s.body.children) {
     if (!(mesh instanceof s.three.Mesh) || !(mesh.material instanceof s.three.MeshStandardMaterial)
       || mesh.material.transparent || mesh.material.emissive.getHex() !== 0) continue
     mesh.userData.staticPart = true
-    frame.push(mesh.clone())
+    if (scope) frame.push(mesh.clone())
   }
+  if (!scope) return
   const frames = fixtureFrames.get(scope) ?? new Map<string, Three.Mesh[]>()
   if (frames.size < 192) frames.set(frameKey, frame)
   fixtureFrames.set(scope, frames)
@@ -1853,7 +1854,7 @@ export function buildFantasyProp(
   }
   const batchFixture = fixture && (cache || context.quality === 'balanced')
   if (batchFixture || seeded) mergeOpaqueParts(sculpt)
-  if (fixture && scope && !frame) rememberFixtureFrame(sculpt, scope, frameKey)
+  if (!frame && animatedOrLit.has(prop.category)) markFixtureFrame(sculpt, fixture ? scope : undefined, frameKey)
 
   const object = new three.Group()
   object.name = `fantasy-medieval/${prop.category}`

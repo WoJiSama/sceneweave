@@ -1,5 +1,5 @@
-import { cloneJsonDocument, cloneSafeJson, freezeSnapshot, isSafeJsonKey } from './safe-json.js'
-import type { Audience, Id, WorldDocumentV2 } from './world.js'
+import { cloneSafeJson, isSafeJsonKey } from './safe-json.js'
+import type { Audience, Id, PointMm, WorldDocumentV2 } from './world.js'
 
 export function isSafeExtensionId(id: string): boolean {
   return typeof id === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(id) && isSafeJsonKey(id)
@@ -8,8 +8,12 @@ export function isSafeExtensionId(id: string): boolean {
 export interface ExtensionFilterContext {
   readonly audience: Audience
   readonly floorId: Id
-  /** A detached, deeply frozen document shared by filters for this view. */
+  /** Detached and deeply frozen. Player hooks only see the audience projection. */
   readonly doc: WorldDocumentV2
+  /** Resolve an explicitly published image without handing filters the private asset catalog. */
+  readonly imageDataUrl?: (id: Id) => string | undefined
+  readonly hasRestrictedSpaces?: boolean
+  readonly isVisiblePosition?: (point: PointMm) => boolean
 }
 
 export interface CoreExtensionDescriptor<TState = unknown> {
@@ -17,6 +21,8 @@ export interface CoreExtensionDescriptor<TState = unknown> {
   readonly version: number
   /** Validate detached wire data. The runtime state can differ from the JSON kept in the document. */
   parse?(raw: unknown): TState
+  /** Only images explicitly referenced by this namespace are available to its publication filter. */
+  publishedImageIds?(state: TState): readonly Id[]
   /** Receives parsed state for a player view. Returning undefined omits this namespace. */
   filterForAudience?(state: TState, ctx: ExtensionFilterContext): unknown
 }
@@ -74,7 +80,8 @@ export class ExtensionRegistry {
     return extensions
   }
 
-  filterDocumentExtensions(doc: WorldDocumentV2, audience: Audience, floorId: Id): Record<string, unknown> | undefined {
+  filterDocumentExtensions(doc: WorldDocumentV2, audience: Audience, floorId: Id,
+    playerContext?: (floorId: Id) => Pick<ExtensionFilterContext, 'doc' | 'hasRestrictedSpaces' | 'isVisiblePosition'>): Record<string, unknown> | undefined {
     const property = Object.getOwnPropertyDescriptor(doc, 'extensions')
     if (!property) return undefined
     if (!('value' in property)) {
@@ -84,10 +91,16 @@ export class ExtensionRegistry {
     const raw: unknown = property.value
     if (raw === undefined) return undefined
     if (audience === 'gm') return cloneExtensionMap(raw)
-    if (!isRecord(raw)) return undefined
+    // Only the audience projector knows all the visible floors, spaces and
+    // attachments. Never supply a raw world as the fallback for a player hook.
+    if (!isRecord(raw) || !playerContext) return undefined
 
     const published: Record<string, unknown> = {}
-    let contextDoc: WorldDocumentV2 | undefined
+    let context: Pick<ExtensionFilterContext, 'doc' | 'hasRestrictedSpaces' | 'isVisiblePosition'> | undefined
+    function imageDataUrl(id: Id) {
+      const asset = Object.hasOwn(doc.assets, id) ? doc.assets[id] : undefined
+      return asset?.mimeType !== 'model/gltf-binary' ? asset?.dataUrl : undefined
+    }
     for (const [id, { descriptor }] of this.entries) {
       try {
         if (!descriptor.filterForAudience) continue
@@ -95,8 +108,11 @@ export class ExtensionRegistry {
         if (!entry?.enumerable || !('value' in entry)) continue
         const wire = cloneSafeJson(entry.value)
         const state = descriptor.parse ? descriptor.parse(wire) : wire
-        contextDoc ??= freezeSnapshot(cloneJsonDocument(doc))
-        const result = descriptor.filterForAudience(state, { audience, floorId, doc: contextDoc })
+        context ??= playerContext(floorId)
+        const images = descriptor.publishedImageIds?.(state)
+        const result = descriptor.filterForAudience(state, { audience, floorId, ...context,
+          ...(images?.length && { imageDataUrl: (id: Id) => images.includes(id) ? imageDataUrl(id) : undefined }),
+        })
         if (result !== undefined) published[id] = cloneSafeJson(result)
       } catch {
         // A broken parser or filter can suppress only its own publication.

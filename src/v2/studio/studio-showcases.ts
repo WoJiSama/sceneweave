@@ -1,13 +1,17 @@
 import { CREATION_THEME_LABELS, type CreationThemeId } from './pack-registry.js'
 
-export const showcaseGroups = ['精选', '主题对照', '街区建筑', '地形水域'] as const
+export const showcaseGroups = ['精选', '经典', '主题对照', '街区建筑', '地形水域'] as const
 export type ShowcaseGroup = typeof showcaseGroups[number]
 
 export const showcases = [
-  { key: 'fantasy', group: '精选', title: '余烬酒馆与旅舍', thumb: 'fantasy.webp', tags: ['奇幻室内', '暖光', '可剖切屋顶'] },
-  { key: 'wilderness', group: '精选', title: '溪岸巡林补给站', thumb: 'wilderness.webp', tags: ['溪流木桥', '风动草甸', '体积雾'] },
-  { key: 'ruins', group: '精选', title: '旧墓库', thumb: 'ruins.webp', tags: ['地下遗迹', '秘密藏室', '不透明遮罩'] },
-  { key: 'terraced', group: '精选', title: '河畔街区', thumb: 'terraced.webp', tags: ['沿河小镇', '联排住宅', '86 间房'] },
+  { key: 'sky-island', group: '精选', title: '云境浮空城', thumb: 'sky-island.webp', tags: ['镜湖飞瀑', '云上市集', '蓝顶城堡'] },
+  { key: 'atlantis', group: '精选', title: '碧海亚特兰蒂斯', thumb: 'atlantis.webp', tags: ['海底穹顶', '樱花广场', '玻璃长廊'] },
+  { key: 'cliff-fortress', group: '精选', title: '长夜海门 · 雾岭崖堡', thumb: 'cliff-fortress.webp', tags: ['海门灯火', '双层酒馆', '暗门密室'] },
+  { key: 'canyon-city', group: '精选', title: '千仞崖城', thumb: 'canyon-city.webp', tags: ['赤岩绝壁', '悬空楼阁', '云上冠城'] },
+  { key: 'fantasy', group: '经典', title: '余烬酒馆与旅舍', thumb: 'fantasy.webp', tags: ['奇幻室内', '暖光', '可剖切屋顶'] },
+  { key: 'wilderness', group: '经典', title: '溪岸巡林补给站', thumb: 'wilderness.webp', tags: ['溪流木桥', '风动草甸', '体积雾'] },
+  { key: 'ruins', group: '经典', title: '旧墓库', thumb: 'ruins.webp', tags: ['地下遗迹', '秘密藏室', '不透明遮罩'] },
+  { key: 'terraced', group: '经典', title: '河畔街区', thumb: 'terraced.webp', tags: ['沿河小镇', '联排住宅', '86 间房'] },
   { key: 'riverside-inn', group: '街区建筑', title: '河畔旅店', thumb: 'riverside-inn.webp', tags: ['跟画成品', '参考底图', '室内陈设'] },
   { key: 'amber-street', group: '街区建筑', title: '琥珀街', thumb: 'amber-street.webp', tags: ['30 米样板', '临街商铺', '摊位'] },
   { key: 'amber-town', group: '街区建筑', title: '琥珀镇', thumb: 'amber-town.webp', tags: ['300 米长街', '40 间房', '441 件摆件'] },
@@ -29,6 +33,12 @@ export const showcases = [
 }[]
 
 export type StarterShowcaseKey = typeof showcases[number]['key']
+
+export const showcaseCover = {
+  scene: showcases[0],
+  plan: { file: 'sky-island-plan.webp', alt: '云境浮空城的俯视地图' },
+  view: { file: 'sky-island-view.webp', alt: '从镜湖望向飞瀑与云上的蓝顶城堡' },
+}
 
 export const riversideShowcaseThemes: Partial<Record<StarterShowcaseKey, CreationThemeId>> = {
   'riverside-medieval': 'fantasy-medieval',

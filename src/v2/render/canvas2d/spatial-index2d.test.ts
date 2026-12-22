@@ -1,11 +1,30 @@
 import { describe, expect, it, vi } from 'vitest'
-import { pointBounds, spatialQuery } from './spatial-index2d.js'
+import { overlapBounds, pointBounds, spatialQuery } from './spatial-index2d.js'
 
 type Item = { id: number; x: number }
 
 const all = { x: -100, y: -100, width: 1000, height: 1000 }
 
 describe('spatial index prefix reuse', () => {
+  it('keeps paint order without omissions or duplicates while indexing large snapshots', () => {
+    const bounds = ({ x, id }: Item) => id % 53 === 0 ? undefined
+      : pointBounds({ x, y: -500 }, id % 37 === 0 ? 45_000 : 900)
+    const query = spatialQuery(bounds)
+    const items = Array.from({ length: 4_900 }, (_, id) => ({ id, x: id % 7 * 4_000 - 12_000 }))
+    const next = [...items, { id: 6000, x: -5000 }]
+    for (let i = 0; i < 32; i++) {
+      const snapshot = i % 2 ? items : next
+      const box = pointBounds({ x: i % 3 * 4000 - 6000, y: -100 }, 2000)
+      const expected = snapshot.filter(item => {
+        const b = bounds(item)
+        return b && overlapBounds(b, box, 200)
+      })
+      const result = query(snapshot, box, 200)
+      expect(result.length).toBe(expected.length)
+      expect(result.every((item, j) => item === expected[j])).toBe(true)
+    }
+  })
+
   it('extends an appended snapshot without rebuilding the shared prefix', () => {
     const boundsFor = vi.fn((item: Item) => pointBounds({ x: item.x, y: 0 }, 1))
     const query = spatialQuery(boundsFor)

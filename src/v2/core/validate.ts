@@ -26,6 +26,8 @@ import { packIdPattern, packModelPath } from './pack-assets.js'
 import { assertSafeJsonKeys } from './safe-json.js'
 import { distancePointToSegmentMm, WALL_SNAP_MM } from './topology.js'
 import { visualsSchema } from './visuals.js'
+import { groundSupportSchema, spatialElevation, spatialEnvironmentFields, spatialWorldFields } from './spatial/schema.js'
+import { checkSpatialReferences, protectSpatialVersion } from './spatial/validation.js'
 import { MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, OPENING_STYLE_KINDS,
   type Id, type OpeningAssetRefV2, type SurfaceAssetRefV2, type WorldDocumentV2,
 } from './world.js'
@@ -59,7 +61,7 @@ const propCategory = z.enum([
 export const nameOriginSchema = z.enum(['catalog', 'generated', 'custom'])
 export const districtGenerationPacksSchema = z.strictObject({ buildings: id.optional(), props: id.optional(), surfaces: id.optional() })
 const onFloor = { id, floorId: id }
-const layerable = { ...onFloor, layerId: id.optional() }
+const layerable = { ...onFloor, layerId: id.optional(), spaceId: id.optional() }
 export const userLayerSchema = z.object({ id, name: z.string().min(1).max(80), order: mm, visible: z.boolean(), locked: z.boolean(), assemblyId: id.optional() })
 const boundsMm = z.object({ x: mm, y: mm, width: mm.nonnegative(), height: mm.nonnegative() })
 const mapRegionSchema = z.object({
@@ -95,6 +97,7 @@ export const tacticalGridSchema = z.object({
 const weatheringSchema = z.enum(['clean', 'lived-in', 'weathered', 'ruined'])
 
 export const environmentSchema = z.object({
+  ...spatialEnvironmentFields,
   timeOfDay: z.enum(['dawn', 'noon', 'dusk', 'night']),
   weather: z.enum(['clear', 'rain', 'snow', 'fog']),
   mood: z.enum(['bright', 'warm', 'grim', 'night']).optional(),
@@ -177,6 +180,7 @@ export const environmentPaintSchema = z.array(z.strictObject({
 })).max(MAX_NATURAL_STROKES)
 
 const floorSchema = z.object({
+  visibility: visibility.optional(), terrainDomain: z.enum(['continuous', 'patches', 'none']).optional(), surfaceHostFloorId: id.optional(),
   id, name: z.string(), index: mm, elevationMm: mm, boundsMm, underlay: underlaySchema.optional(),
   heightfield: terrainHeightfieldSchema.optional(), terrainLandforms: terrainLandformsSchema.optional(),
   implicitWaterLevel: z.enum(['inset', 'bed']).optional(),
@@ -325,6 +329,7 @@ export const roomFusionModeSchema = z.enum(['open-merge', 'party-door', 'exterio
 
 export const worldRelationsConfigSchema = z.strictObject({
   enabled: z.boolean(),
+  spatialVersion: z.literal(1).optional(),
   autoBridge: z.boolean().optional(),
   autoArchway: z.boolean().optional(),
   autoRoadDoor: z.boolean().optional(),
@@ -495,6 +500,7 @@ export const fluidSettingsSchema = z.strictObject({
 })
 
 const terrainSchema = z.object({
+  groundSupport: groundSupportSchema.optional(),
   mapLabel,
   townSurface: z.boolean().optional(),
   ...layerable, packId: id.optional(), kind: z.enum(['ground', 'water']), polygonMm: ringMm, elevationMm: mm,
@@ -507,6 +513,7 @@ const terrainSchema = z.object({
     if (area.fluid) ctx.addIssue({ code: 'custom', path: ['fluid'], message: 'Fluid settings require a liquid area' })
     return
   }
+  if (area.groundSupport) ctx.addIssue({ code: 'custom', path: ['groundSupport'], message: '水面不能独立生成岩底' })
   if (area.fluidContact) ctx.addIssue({ code: 'custom', path: ['fluidContact'], message: 'Contact material requires a solid surface' })
   if (area.polygonMm.length > MAX_FLUID_POLYGON_POINTS || !isSimpleRingMm(cleanPointsMm(area.polygonMm, true), 1)) {
     ctx.addIssue({ code: 'custom', path: ['polygonMm'], message: `Expected a simple water polygon with at most ${MAX_FLUID_POLYGON_POINTS} vertices` })
@@ -580,7 +587,11 @@ export const propSchema = z.object({
 })
 
 const lightSchema = glow.extend({ ...layerable, positionMm: pointMm, elevationMm: mm, visibility, roomId: id.optional() })
-const maskSchema = z.object({ ...layerable, polygonMm: ringMm, preservePublicRooms: z.boolean() })
+const maskSchema = z.object({
+  ...layerable, polygonMm: ringMm, preservePublicRooms: z.boolean(),
+  bottomElevationMm: spatialElevation.optional(), topElevationMm: spatialElevation.optional(),
+}).refine(mask => mask.bottomElevationMm === undefined ? mask.topElevationMm === undefined
+  : mask.topElevationMm !== undefined && mask.topElevationMm > mask.bottomElevationMm, '遮罩需同时设置底部和顶部，顶部必须高于底部')
 const noteSchema = z.object({
   ...layerable, positionMm: pointMm, title: z.string().optional(), text: z.string(),
   kind: z.enum(['note', 'clue', 'label']), visibility,
@@ -627,6 +638,7 @@ const districtSchema = z.strictObject({
 })
 
 const worldFields = z.object({
+  ...spatialWorldFields,
   format: z.literal('sceneweave-world'), schemaVersion: z.literal(2), id, name: z.string(), packId: id,
   grid: tacticalGridSchema.optional(),
   layers: z.array(userLayerSchema).max(4096).refine(layers => layers.filter(layer => !layer.assemblyId).length <= 64).optional(),
@@ -642,6 +654,7 @@ const worldFields = z.object({
 })
 
 function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
+  checkSpatialReferences(doc, (path, message) => ctx.addIssue({ code: 'custom', path, message }))
   if (doc.rooms.some(room => room.address)) {
     const roads = new Map(doc.paths.filter(path => path.kind === 'road').map(path => [path.id, path.floorId]))
     for (const [i, room] of doc.rooms.entries()) {
@@ -848,9 +861,14 @@ export function parseWorldEdit(before: WorldDocumentV2, next: WorldDocumentV2): 
     indices.push(i)
     return true
   }) : []
-  const input = { ...next, extensions: undefined, props: changed }
+  // Sculpted floors can contain hundreds of thousands of RLE values. Preserve
+  // the validated snapshot by identity only. Replacing even one floor
+  // still takes the complete floor schema and raw descriptor checks.
+  const sameFloors = next.floors === before.floors
+  const input = { ...next, extensions: undefined, props: changed, floors: sameFloors ? [] : next.floors }
   assertSafeJsonKeys(input)
   const schema = worldFields.extend({
+    floors: sameFloors ? z.array(floorSchema).transform(() => before.floors) : worldFields.shape.floors,
     props: z.array(propSchema).transform(rows => {
       if (!original) return before.props
       const result = props.slice()
@@ -861,7 +879,7 @@ export function parseWorldEdit(before: WorldDocumentV2, next: WorldDocumentV2): 
   const parsed = schema.parse(input)
   if (before.extensions !== undefined) parsed.extensions = before.extensions
   else delete parsed.extensions
-  return parsed
+  return protectSpatialVersion(parsed)
 }
 
 export function parseWorldBlueprint(input: unknown, options?: ExtensionOptions): WorldDocumentV2 {
@@ -872,7 +890,7 @@ export function parseWorldBlueprint(input: unknown, options?: ExtensionOptions):
   const extensions = resolveExtensionRegistry(options).validateDocumentExtensions(rawExtensions)
   const doc = worldSchema.parse(value)
   if (extensions !== undefined) doc.extensions = extensions
-  return doc
+  return protectSpatialVersion(doc)
 }
 
 export function serializeWorldBlueprint(doc: WorldDocumentV2, options?: ExtensionOptions): string {

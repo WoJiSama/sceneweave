@@ -4,7 +4,7 @@ import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type {
   BuildingV2, DerivedFoundationV2, EmbeddedAssetV2, MaterialTriple, OpeningV2, PointMm, RelationStyle3D, RoofMaterialKind, RoofMode, RoomV2, SurfaceAssetRefV2,
-  ThemePack3D, TownFrontageStyle3D, TownMaterialsContext, TownRoofTone, WallV2, WorldViewV2,
+  SpatialQueryV2, ThemePack3D, TownFrontageStyle3D, TownMaterialsContext, TownRoofTone, WallV2, WorldViewV2,
 } from '@sceneweave/core'
 import { layoutBuildingDetails, pointInResolvedMask, resolveBuildingProfile, resolveWeathering, usesBuildingRoofProfile, weatheringStrength } from '@sceneweave/core'
 import { createRoofShelter, createTerrainProvider, hasNonZeroHeightfield, type RoofDeck, type RoofShelter, type TerrainProviderV2 } from '@sceneweave/terrain'
@@ -64,7 +64,7 @@ export interface ArchitectureScene {
   readonly exteriorLights?: readonly ArchitectureExteriorLight[]
   applyRoofMode(mode: RoofMode, cameraPosition: THREE.Vector3, blend?: number): void
   setWindowLighting(color: THREE.ColorRepresentation, intensity: number): void
-  updateWind(seconds: number, direction: THREE.Vector2, sway: number): void
+  updateWind(seconds: number, direction: THREE.Vector2, sway: number, spatial?: SpatialQueryV2): void
   updateDetails?(camera: THREE.PerspectiveCamera, frame: EffectFrame): ArchitectureDetailMetrics
 }
 
@@ -268,12 +268,14 @@ export function embeddedAssetUrl(asset: EmbeddedAssetV2 | undefined): string | u
 interface SurfaceTextureLoad {
   texture?: THREE.Texture
   onErrors?: (() => void)[]
+  onLoads?: (() => void)[]
 }
 
 const surfaceTextures = new WeakMap<ResourceTracker, WeakMap<EmbeddedAssetV2, Map<string, SurfaceTextureLoad | null>>>()
 
 export function loadEmbeddedSurfaceTexture(
   view: WorldViewV2, assetId: string | undefined, tracker: ResourceTracker, repeat: Tiling = [1, 1], onError?: () => void,
+  onLoad?: () => void,
 ): THREE.Texture | undefined {
   if (!assetId || typeof document === 'undefined' || tracker.isDisposed()) return undefined
   const asset = view.assets[assetId]
@@ -292,23 +294,29 @@ export function loadEmbeddedSurfaceTexture(
   const existing = variants.get(repeatKey)
   if (existing !== undefined) {
     if (onError) existing?.onErrors?.push(onError)
+    if (onLoad && existing?.onErrors) (existing.onLoads ??= []).push(onLoad)
     return existing?.texture
   }
   const url = embeddedAssetUrl(asset)
   if (!url) return undefined
 
-  const load: SurfaceTextureLoad = { onErrors: onError ? [onError] : [] }
-  const clearErrorHandlers = () => { load.onErrors = undefined }
+  const load: SurfaceTextureLoad = { onErrors: onError ? [onError] : [], onLoads: onLoad && [onLoad] }
+  const clearHandlers = () => { load.onErrors = load.onLoads = undefined }
+  const onDecoded = () => {
+    const ready = load.onLoads
+    clearHandlers()
+    if (ready && !tracker.isDisposed()) for (const notify of ready) notify()
+  }
   const onLoadError = () => {
     variants.set(repeatKey, null)
     const fallbacks = load.onErrors ?? []
-    clearErrorHandlers()
+    clearHandlers()
     if (tracker.isDisposed()) return
     for (const fallback of fallbacks) fallback()
     if (load.texture) tracker.disposeTexture(load.texture)
   }
   try {
-    const texture = new THREE.TextureLoader().load(url, clearErrorHandlers, undefined, onLoadError)
+    const texture = new THREE.TextureLoader().load(url, onDecoded, undefined, onLoadError)
     if (variants.get(repeatKey) === null) {
       texture.dispose()
       return undefined
@@ -319,7 +327,7 @@ export function loadEmbeddedSurfaceTexture(
     texture.flipY = false
     texture.anisotropy = 4
     texture.repeat.set(...repeat)
-    texture.addEventListener('dispose', clearErrorHandlers)
+    texture.addEventListener('dispose', clearHandlers)
     load.texture = tracker.trackTexture(texture)
     variants.set(repeatKey, load)
     return texture
@@ -332,6 +340,7 @@ export function loadEmbeddedSurfaceTexture(
 export function texturedSurfaceMaterial(
   triple: MaterialTriple<THREE.Texture>, tracker: ResourceTracker, view: WorldViewV2, assetId: string | undefined,
   mode: SurfaceTextureMode, embeddedTileMeters: Tiling, embeddedBumpFactor: number,
+  onUpdated?: () => void,
 ): THREE.MeshStandardMaterial {
   const material = surfaceMaterial(triple, tracker)
   material.userData.surfaceSource = 'pure-3d'
@@ -346,7 +355,8 @@ export function texturedSurfaceMaterial(
     material.bumpScale = bumpScale
     material.userData.surfaceSource = 'pure-3d'
     material.needsUpdate = true
-  })
+    onUpdated?.()
+  }, onUpdated)
   if (map) {
     material.map = map
     material.color.set('#ffffff')
@@ -421,7 +431,7 @@ export function resolveSurfaceAssetMaterial(
   onUpdated?: () => void,
 ): THREE.MeshStandardMaterial {
   if (!ref) {
-    return texturedSurfaceMaterial(triple, tracker, view, legacyAssetId, mode, embeddedTileMeters, embeddedBumpFactor)
+    return texturedSurfaceMaterial(triple, tracker, view, legacyAssetId, mode, embeddedTileMeters, embeddedBumpFactor, onUpdated)
   }
   const [uBase, vBase] = triple.repeatMeters ?? [1, 1]
   if (ref.source === 'embedded') {
@@ -437,7 +447,7 @@ export function resolveSurfaceAssetMaterial(
       material.userData.surfaceSource = 'pure-3d'
       material.needsUpdate = true
       onUpdated?.()
-    })
+    }, onUpdated)
     if (map) {
       material.map = map
       material.color.set('#ffffff')
@@ -2378,8 +2388,8 @@ function buildTownRoof(
   return group
 }
 
-function addPrivacyMasks(group: THREE.Group, view: WorldViewV2, tracker: ResourceTracker): void {
-  if (!view.privacyMasks.length) return
+export function addPrivacyMasks(group: THREE.Group, view: WorldViewV2, tracker: ResourceTracker): void {
+  if (!view.privacyMasks.length && !view.privacyVolumes?.length) return
   const player = view.audience === 'player'
   const surface = tracker.trackMaterial(new THREE.MeshBasicMaterial({
     color: player ? '#15181c' : '#a47cd9',
@@ -2390,26 +2400,32 @@ function addPrivacyMasks(group: THREE.Group, view: WorldViewV2, tracker: Resourc
   }))
   const outline = player ? tracker.trackMaterial(new THREE.MeshBasicMaterial({ color: '#242830', side: THREE.DoubleSide }))
     : tracker.trackMaterial(new THREE.LineDashedMaterial({ color: '#ca985f', transparent: true, opacity: 0.54, depthWrite: false, dashSize: 0.15, gapSize: 0.1 }))
-  const base = view.floor.elevationMm / 1000
-  for (const mask of view.privacyMasks) {
+  const volumes = view.privacyVolumes ?? view.privacyMasks.map(mask => ({
+    ...mask, bottomElevationMm: view.floor.elevationMm, topElevationMm: view.floor.elevationMm + 2650,
+  }))
+  for (const mask of volumes) {
+    const base = mask.bottomElevationMm / 1000
     const rings = [planRing(mask.outerMm), ...mask.holesMm.map(planRing).filter(ring => ring.length >= 3)]
     if (rings[0].length < 3) continue
     const volume = new THREE.Group()
     volume.name = player ? 'player-privacy-mask' : 'gm-privacy-overlay'
     volume.userData.privacyMask = true
     group.add(volume)
-    const top = base + (player ? 2.65 : 0.023)
+    const explicit = mask.topElevationMm !== mask.bottomElevationMm + 2650 || mask.bottomElevationMm !== view.floor.elevationMm
+    const top = player || explicit ? mask.topElevationMm / 1000 : base + 0.023
     addMesh(volume, 'privacy-mask-top', surfaceGeometry(rings, top), surface)
     if (player) {
       addMesh(volume, 'privacy-mask-bottom', surfaceGeometry(rings, base, [1, 1], false), surface)
       for (const [i, ring] of rings.entries()) {
         addMesh(volume, 'privacy-mask-side', ringStrip(ring, ring, base, top), surface)
+        if (top - base < 0.07) continue
         const lip = offsetRing(ring, i === 0 ? 0.027 : -0.027)
         addMesh(volume, 'privacy-mask-bevel', ringStrip(lip, ring, top - 0.042, top), outline as THREE.MeshBasicMaterial)
         addMesh(volume, 'privacy-mask-bevel', ringStrip(ring, lip, top - 0.069, top - 0.042), outline as THREE.MeshBasicMaterial)
       }
     } else {
       for (const ring of rings) {
+        if (explicit) addMesh(volume, 'privacy-mask-side', ringStrip(ring, ring, base, top), surface)
         const points = [...ring, ring[0]].map(([x, z]) => new THREE.Vector3(x, top + 0.003, z))
         const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(points), outline as THREE.LineDashedMaterial)
         line.computeLineDistances()
@@ -2431,6 +2447,8 @@ function addFloor(
   const triple = pack.getSurfaceMaterial(THREE, room.floorMaterial)
   const material = resolveSurfaceAssetMaterial(triple, room.surfaceAssetRef, view, tracker, surfaceTextureMode,
     room.floorTextureAssetId, triple.repeatMeters ?? [2.4, 2.4], 0.55)
+  // A floor also closes the storey below when the camera can look up.
+  material.side = THREE.DoubleSide
   const floor = addMesh(group, 'room-floor', surfaceGeometry([polygon], room.elevationMm / 1000 + 0.008, triple.repeatMeters), material)
   floor.userData.roomId = room.id
   floor.userData.pickTarget = { kind: 'room' as const, id: room.id }
@@ -2673,7 +2691,7 @@ export function* buildArchitectureSteps(
   yield
   const decks: RoofDeck[] = []
   const roofs: THREE.Group[] = []
-  const updateTowerWind: Array<(seconds: number, direction: THREE.Vector2, sway: number) => void> = []
+  const updateTowerWind: ArchitectureScene['updateWind'][] = []
   const roofOwners = new Map<RoofEnvelope3D, { room: RoomV2; building: BuildingV2 }>()
   const detached = new Map<string, ReturnType<typeof planDetachedRoofs>[]>()
   const towers = new Map<string, RoundTowerSpec>()
@@ -2876,8 +2894,8 @@ export function* buildArchitectureSteps(
       glass.emissive.set(color)
       glass.emissiveIntensity = intensity
     },
-    updateWind(seconds, direction, sway) {
-      for (const update of updateTowerWind) update(seconds, direction, sway)
+    updateWind(seconds, direction, sway, spatial) {
+      for (const update of updateTowerWind) update(seconds, direction, sway, spatial)
     },
   }
 }

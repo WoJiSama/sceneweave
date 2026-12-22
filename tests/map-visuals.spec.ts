@@ -11,6 +11,7 @@ const metrics = (page: Page) => page.evaluate(() => window.__sceneweave3dMetrics
 
 async function openVisuals(page: Page) {
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('[data-open-3d="wilderness"]').click()
   await expectThreeReady(page)
   await expect.poll(async () => (await metrics(page))?.grass?.tufts ?? 0).toBeGreaterThan(0)
@@ -101,6 +102,7 @@ test('the clock and independent local brushes work on indoor floors, including e
   page.on('pageerror', e => errors.push(e.message))
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()) })
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('.sw-showcase-item').filter({ hasText: '余烬酒馆与旅舍' }).locator('button').first().click()
   await button(page, '联动分屏').click()
   await expect.poll(async () => (await metrics(page))?.propCount ?? 0).toBeGreaterThan(0)
@@ -152,6 +154,7 @@ test('the clock and independent local brushes work on indoor floors, including e
 
 test('local fog cancels cleanly, honours bypass and stays out of the player view when private', async ({ page }) => {
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('.sw-showcase-item').filter({ hasText: '余烬酒馆与旅舍' }).locator('button').first().click()
   await button(page, '联动分屏').click()
   await expect.poll(async () => (await metrics(page))?.propCount ?? 0).toBeGreaterThan(0)
@@ -190,7 +193,7 @@ test('reuses a saved light and wind preset across themes from the plan without l
   page.on('request', request => { if (/\/render\/three\/|\/render-three-|\/three\.module/.test(request.url())) three.push(request.url()) })
   const open = async (name: string) => {
     await page.goto('./')
-    if (name === '河湾街 · 现代') await button(page, '主题对照').click()
+    await button(page, name === '河湾街 · 现代' ? '主题对照' : '经典').click()
     await page.locator('.sw-showcase-item').filter({ hasText: name }).locator('button').first().click()
     await expect(page.getByLabel('编辑战术地图', { exact: true })).toBeVisible()
     await openStudioPanel(page, '场景')

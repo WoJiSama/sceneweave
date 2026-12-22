@@ -123,8 +123,10 @@ export type DirectorExtensionState = z.infer<typeof directorExtensionStateSchema
 export const directorCore = {
   id: 'director', version: 1,
   parse: (raw: unknown) => directorExtensionStateSchema.parse(raw),
-  filterForAudience(state: DirectorExtensionState, _ctx: ExtensionFilterContext) {
-    if (state.publishToPlayer !== true || !state.script) return undefined
+  filterForAudience(state: DirectorExtensionState, ctx: ExtensionFilterContext) {
+    // V1 scripts contain unscoped world coordinates and arbitrary actor/event payloads.
+    // Camera paths cannot be safely redacted point by point through a hidden space.
+    if (state.publishToPlayer !== true || !state.script || ctx.hasRestrictedSpaces) return undefined
     return { script: state.script, showPaths: false, publishToPlayer: true }
   },
 } satisfies CoreExtensionDescriptor<DirectorExtensionState>

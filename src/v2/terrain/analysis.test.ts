@@ -7,6 +7,17 @@ describe('terrain analysis maps', () => {
     rleMm: encodeHeightfieldRle([-1500, -240, 350, 180, -700, 100, 0, 150, 400, 210, -70, 225]),
   }
 
+  it('keeps cached ranges independent of consumers and mutable sculpt drafts', () => {
+    const copy = { ...field, rleMm: field.rleMm.slice() }
+    expect(terrainRange(copy).min).toBe(-1500)
+    copy.rleMm[1] = -2400
+    Object.freeze(copy.rleMm)
+    const range = terrainRange(copy)
+    expect(range.min).toBe(-2400)
+    range.max = 4000
+    expect(terrainRange({ ...copy })).toEqual({ min: -2400, max: 400 })
+  })
+
   it.each(['elevation', 'slope'] as const)('matches the %s readout inside cells, including a saddle and an offset origin', mode => {
     const { data, width, height } = terrainBandRaster(field, mode)
     const { max, min } = terrainRange(field)

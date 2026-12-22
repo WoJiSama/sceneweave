@@ -76,6 +76,7 @@ test('docking properties keeps the stationary street and its live river', async 
   allowLongThreeSequence(page, 4)
   const errors = renderErrors(page)
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('[data-open-3d="terraced"]').click()
   await expectThreeReady(page)
   const panel = button(page, '属性')

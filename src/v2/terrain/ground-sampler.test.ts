@@ -27,6 +27,21 @@ function fixture() {
 }
 
 describe('shared ground sampler', () => {
+  it('retains diagonal edge contacts and corner blends when culling distant segments', () => {
+    const v = fixture()
+    const triangle = [{ x: 8000, y: 8000 }, { x: 13000, y: 8000 }, { x: 8000, y: 13000 }]
+    v.rooms = [room('diagonal', triangle, 1800)]
+    v.terrainAreas = [{ ...v.terrainAreas[0], id: 'slope', kind: 'ground', polygonMm: triangle }]
+    const sample = createGroundSamplerMm(v, 500)
+    const edge = { x: 10000, y: 11000 }
+    expect(sample.roomAt(edge)?.id).toBe('diagonal')
+    expect(sample.areaAt(edge)?.id).toBe('slope')
+    expect(sample.areaAt({ x: 10001, y: 11000 })).toBeUndefined()
+    expect(sample({ x: 7850, y: 7800 })).toBeCloseTo(1300, 6)
+    expect(sample({ x: 7700, y: 7600 })).toBe(800)
+    expect(createGroundSamplerMm(v, 0)(edge)).toBe(1800)
+  })
+
   it('honors terrain priority, water bed elevation, furnished floors, sculpt samples and blended foundations', () => {
     const view = fixture()
     const sample = createGroundSamplerMm(view)

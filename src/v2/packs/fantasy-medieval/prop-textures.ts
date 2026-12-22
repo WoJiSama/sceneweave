@@ -56,8 +56,9 @@ function byte(value: number): number {
 
 function createSurface(three: typeof Three, kind: TexturedSurfaceKind): SurfaceTextures {
   const color = new Uint8Array(SIZE * SIZE * 4)
-  const bump = new Uint8Array(color.length)
-  const roughness = new Uint8Array(color.length)
+  // Three reads bump in R and roughness in G. Both are unencoded linear
+  // channels with the same UVs and mip chain, separate from the sRGB albedo.
+  const relief = new Uint8Array(color.length)
   for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) {
     const u = x / SIZE, v = y / SIZE
     const fine = hash(x, y, 97) * 2 - 1
@@ -99,9 +100,9 @@ function createSurface(three: typeof Three, kind: TexturedSurfaceKind): SurfaceT
     color[i] = byte(brightness + warmth)
     color[i + 1] = byte(brightness)
     color[i + 2] = byte(brightness - warmth)
-    bump[i] = bump[i + 1] = bump[i + 2] = byte(height * 255)
-    roughness[i] = roughness[i + 1] = roughness[i + 2] = byte(grainRoughness)
-    color[i + 3] = bump[i + 3] = roughness[i + 3] = 255
+    relief[i] = byte(height * 255)
+    relief[i + 1] = byte(grainRoughness)
+    color[i + 3] = relief[i + 2] = relief[i + 3] = 255
   }
 
   function texture(pixels: Uint8Array, channel: string, colorSpace: Three.ColorSpace): Three.DataTexture {
@@ -117,15 +118,17 @@ function createSurface(three: typeof Three, kind: TexturedSurfaceKind): SurfaceT
     return result
   }
 
+  const linear = texture(relief, 'height-roughness', three.NoColorSpace)
+  linear.userData.staticSurface = true
   return {
     map: texture(color, 'color', three.SRGBColorSpace),
-    bumpMap: texture(bump, 'bump', three.NoColorSpace),
-    roughnessMap: texture(roughness, 'roughness', three.NoColorSpace),
+    bumpMap: linear,
+    roughnessMap: linear,
     bumpScale: bumpScales[kind],
   }
 }
 
-/** Four shared masters use about 4 MiB including mipmaps. Weathering only changes materials. */
+/** Four shared masters use about 2.7 MiB including mipmaps. Weathering only changes materials. */
 export function createFantasyPropTextures() {
   const instances = new Map<typeof Three, Map<TexturedSurfaceKind, SurfaceTextures>>()
   return {
@@ -142,7 +145,6 @@ export function createFantasyPropTextures() {
       for (const surfaces of instances.values()) for (const surface of surfaces.values()) {
         surface.map.dispose()
         surface.bumpMap.dispose()
-        surface.roughnessMap.dispose()
       }
       instances.clear()
     },

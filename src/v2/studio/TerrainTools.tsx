@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode, type RefObject } from 'react'
 import { LandPlot, Mountain, Waves } from 'lucide-react'
-import { createUnmaskedAreaTest, isLayerLocked, polygonAreaMm2, polylineLengthMm, type FloorV2, type WorldViewV2 } from '@sceneweave/core'
+import { createUnmaskedAreaTest, isLayerLocked, matchesConstructionSite, polygonAreaMm2, polylineLengthMm, type FloorV2, type WorldViewV2 } from '@sceneweave/core'
 import { isLandform, slopeBreaks, terrainPalettes, terrainRange,
   type GradeSettings, type TerrainAnalysis, type TerrainSculptConfig } from '@sceneweave/terrain'
 import './terrain-tools.css'
@@ -172,7 +172,8 @@ export function Grading({ view, selected, onApply }: {
       ...view.rooms.map(r => ({ item: r, kind: 'room' as const, title: '建筑 · ' + r.name })),
       ...view.terrainAreas.filter(a => !exposed || exposed(a.polygonMm)).map((a, i) => ({ item: a, kind: a.kind,
         title: `${a.kind === 'water' ? '水域' : '地块'} ${i + 1} · ${+(polygonAreaMm2(a.polygonMm) / 1e6).toFixed(2)} m²` })),
-    ].filter(({ item }) => item.visibility === 'public' && !isLayerLocked(view, item.layerId))
+    ].filter(({ item }) => item.visibility === 'public' && !isLayerLocked(view, item.layerId)
+      && matchesConstructionSite(item, null, view.excavations))
   }, [view])
   const [choice, setChoice] = useState(selected)
   const entry = targets.find(t => t.item.id === choice)
@@ -180,7 +181,8 @@ export function Grading({ view, selected, onApply }: {
   const [custom, setCustom] = useState(false)
   const [start, setStart] = useState(0)
   const [end, setEnd] = useState(0)
-  if (!targets.length) return <p className="sw-muted">先绘制公开且未锁定的道路、房间、地块或水域。</p>
+  if (!targets.length) return <p className="sw-muted">{view.excavations?.length
+    ? '请选择公开的地表对象。洞内地面请用「凿岩掏洞」调整洞底标高。' : '先绘制公开且未锁定的道路、房间、地块或水域。'}</p>
   const picker = <label className="sw-field"><span>整地对象</span><select value={entry?.item.id ?? ''} onChange={e => {
     setChoice(e.target.value)
     setCustom(false)

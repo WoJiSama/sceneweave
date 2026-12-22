@@ -129,7 +129,8 @@ export function applyPromoteStoreyToInteriorFloor(
     let index = wantedIndex
     while (usedIndices.has(index)) index++
     floor = { id: allocate('floor'), name: `${storeyNumber}F`, index, elevationMm: targetElevationMm,
-      boundsMm: { ...sourceFloor.boundsMm } } satisfies FloorV2
+      terrainDomain: 'none', boundsMm: { ...sourceFloor.boundsMm },
+      ...(sourceFloor.visibility === 'gm' && { visibility: 'gm' }) } satisfies FloorV2
     floors = [...floors, floor]
   }
   const floorId = floor.id

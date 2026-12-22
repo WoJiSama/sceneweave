@@ -167,6 +167,7 @@ test('opens a fresh editable template copy from the mobile creation dialog', asy
   await dialog.getByRole('button', { name: '使用模板' }).click()
   await expect(dialog.locator('[data-showcase]')).toHaveCount(4)
   expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+  await dialog.getByRole('button', { name: '经典', exact: true }).click()
   await dialog.locator('[data-showcase="fantasy"]').click()
   await expect(page.locator('.sw-canvas2d')).toBeVisible()
   const name = page.getByRole('textbox', { name: '工程名称' })
@@ -176,6 +177,7 @@ test('opens a fresh editable template copy from the mobile creation dialog', asy
   await name.blur()
   await page.getByRole('button', { name: '首页', exact: true }).click()
   await expect(page.locator('.sw-project-row')).toContainText('河畔旅店')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   for (let i = 0; i < 2; i++) {
     await page.locator('[data-showcase="fantasy"]').click()
     await expect(name).toHaveValue('余烬酒馆与旅舍')
@@ -188,6 +190,7 @@ test('opens a fresh editable template copy from the mobile creation dialog', asy
 
 test('backs up and packages a showcase preview and returns from Token Workshop without saving a map', async ({ page }) => {
   await page.goto('./')
+  await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('[data-showcase="fantasy"]').click()
   const preview = page.getByText('示范预览 · 编辑后另存')
   await expect(preview).toBeVisible()

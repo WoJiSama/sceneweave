@@ -138,6 +138,7 @@ export function createQuaterniusSurfaces() {
       loaders.set(three, loader)
     }
     const tex = loader.load(base + file)
+    if (colorSpace === three.NoColorSpace) tex.userData.staticSurface = true
     tex.name = `fantasy-medieval/quaternius/${file}`
     tex.colorSpace = colorSpace
     tex.wrapS = tex.wrapT = three.RepeatWrapping

@@ -711,6 +711,33 @@ it.each(['building', 'waterside'])('reuses %s walls until a door, lighting or au
   expect(labels).not.toContain('S')
 })
 
+it('paints hover and selection immediately without repainting a static prop layer', () => {
+  const { ctx } = recordingContext()
+  const clear = vi.fn(), frame = vi.spyOn(ctx, 'roundRect')
+  const ownerDocument = { createElement: () => {
+    const { ctx: target } = recordingContext()
+    const canvas = { width: 0, height: 0, getContext: () => target }
+    Object.assign(target, { canvas, clearRect: clear })
+    return canvas
+  } }
+  Object.assign(ctx, { canvas: { width: 600, height: 400, ownerDocument }, drawImage: vi.fn(), resetTransform: vi.fn() })
+  const motion = new EnvironmentMotion2D({} as Window)
+  const viewport = { widthPx: 600, heightPx: 400, zoomPxPerM: 55, centerMm: { x: 3400, y: 2200 } }
+  const doc = world()
+  doc.rooms = []
+  doc.walls = []
+  doc.environment.artStyle2D = 'lineArt'
+  doc.props = Array.from({ length: 260 }, (_, i) => prop('seat-' + i, { x: i * 20, y: 800 }))
+  const view = filterWorldForAudience(doc, 'gm')
+  renderWorldView2D(ctx, view, viewport, {}, undefined, motion)
+  expect(frame).not.toHaveBeenCalled()
+  renderWorldView2D(ctx, view, viewport, { hoveredId: 'seat-32' }, undefined, motion)
+  renderWorldView2D(ctx, view, viewport, { selectedId: 'seat-15', hoveredId: 'seat-32' }, undefined, motion)
+  renderWorldView2D(ctx, view, viewport, {}, undefined, motion)
+  expect(frame).toHaveBeenCalledTimes(3)
+  expect(clear).toHaveBeenCalledOnce()
+})
+
 it('moves the full canopy and shadow bitmaps with the plan but discards them on a scope change', () => {
   const { ctx } = recordingContext()
   const draw = vi.fn()

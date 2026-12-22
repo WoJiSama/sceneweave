@@ -1,6 +1,13 @@
 import { Matrix4, Vector3, type PerspectiveCamera } from 'three'
-import { collectMapLabels, type MapLabelEntry, type MapLabelMode, type RoofMode, type WorldViewV2 } from '@sceneweave/core'
+import { collectMapLabels, type MapLabelEntry, type MapLabelMode, type RoofMode, type SpatialQueryV2, type WorldViewV2 } from '@sceneweave/core'
 import type { RoofShelter, TerrainProviderV2 } from '@sceneweave/terrain'
+import { worldPointMm } from './spatial-view.js'
+
+interface LabelFloor {
+  view: WorldViewV2
+  architecture: { readonly roofShelter?: RoofShelter }
+  terrainProvider?: TerrainProviderV2
+}
 
 function behindWall(view: WorldViewV2, eye: Vector3, point: Vector3) {
   const dx = eye.x - point.x, dz = eye.z - point.z
@@ -22,7 +29,11 @@ export function visibleLabelPoint(view: WorldViewV2, entry: MapLabelEntry, eye: 
   shelter?: RoofShelter, terrain?: TerrainProviderV2) {
   const x = entry.positionMm.x / 1000, z = entry.positionMm.y / 1000
   let y = entry.elevationMm / 1000
-  if (entry.kind !== 'room') y = Math.max(y, terrain?.getHeightAt(x, z) ?? y)
+  if (entry.kind !== 'room' && terrain) {
+    const ground = entry.spaceId && terrain.isExcavation?.(entry.spaceId)
+      ? terrain.getGroundHeightAt(x, z, entry.spaceId) : terrain.getHeightAt(x, z)
+    y = Math.max(y, ground)
+  }
   if (mode === 'exterior' && shelter) {
     if (entry.kind === 'room' && entry.address) {
       const top = shelter.maxHeight + 1
@@ -42,7 +53,9 @@ export class MapLabelLayer3D {
   private projection = new Matrix4()
   private roof?: RoofMode
   private shelter?: RoofShelter
-  private entries: MapLabelEntry[] = []
+  private query?: SpatialQueryV2
+  private siblings?: readonly LabelFloor[]
+  private entries: { entry: MapLabelEntry; floor?: LabelFloor }[] = []
   private width = 0
   private height = 0
 
@@ -51,18 +64,29 @@ export class MapLabelLayer3D {
   clear() {
     this.canvas.getContext('2d')?.clearRect(0, 0, this.canvas.width, this.canvas.height)
     this.view = undefined
+    this.query = this.siblings = undefined
+    this.shelter = undefined
     this.entries = []
   }
 
   draw(view: WorldViewV2, camera: PerspectiveCamera, width: number, height: number, roof: RoofMode,
-    shelter?: RoofShelter, terrain?: TerrainProviderV2) {
+    shelter?: RoofShelter, terrain?: TerrainProviderV2, query?: SpatialQueryV2, siblings?: readonly LabelFloor[]) {
     if (width <= 0 || height <= 0 || this.mode === 'none') return
-    if (this.view === view && this.width === width && this.height === height && this.roof === roof
+    const unchanged = this.view === view && this.query === query && this.siblings === siblings
+    if (unchanged && this.width === width && this.height === height && this.roof === roof
       && this.shelter === shelter && this.cameraMatrix.equals(camera.matrixWorld) && this.projection.equals(camera.projectionMatrix)) return
-    if (this.view !== view) {
+    if (!unchanged) {
       this.view = view
+      this.query = query
+      this.siblings = siblings
       const score = (item: MapLabelEntry) => item.landmark ? 3 : item.kind === 'path' ? 2 : item.name ? 1 : 0
-      this.entries = collectMapLabels(view).sort((a, b) => score(b) - score(a))
+      const labels = (v: WorldViewV2) => collectMapLabels(v).sort((a, b) => score(b) - score(a))
+      this.entries = labels(view).map(entry => ({ entry }))
+      for (const floor of siblings ?? []) {
+        const v = floor.view
+        if (v.sourceId !== view.sourceId || v.audience !== view.audience || v.floor.id === view.floor.id) continue
+        for (const entry of labels(v)) this.entries.push({ entry, floor })
+      }
     }
     this.roof = roof
     this.shelter = shelter
@@ -85,15 +109,19 @@ export class MapLabelLayer3D {
     const focalLength = height * camera.projectionMatrix.elements[5] / 2
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    for (const entry of this.entries) {
+    const eye = query && worldPointMm(camera.position)
+    const pos = new Vector3()
+    for (const { entry, floor } of this.entries) {
       const room = entry.kind === 'room'
       if (this.mode === 'auto' && room && !entry.name && !entry.landmark
-        && entry.spanMm * focalLength < camera.position.y * 48000) continue
-      const point = visibleLabelPoint(view, entry, camera.position, roof, shelter, terrain)
+        && entry.spanMm * focalLength < (camera.position.y - entry.elevationMm / 1000) * 48000) continue
+      const point = floor
+        ? visibleLabelPoint(floor.view, entry, camera.position, roof, floor.architecture.roofShelter, floor.terrainProvider)
+        : visibleLabelPoint(view, entry, camera.position, roof, shelter, terrain)
       if (!point) continue
       const span = entry.spanMm / 1000 * focalLength / point.distanceTo(camera.position)
       if (this.mode === 'auto' && room && !entry.landmark && span < (entry.name ? 15 : 50)) continue
-      const pos = point.project(camera)
+      pos.copy(point).project(camera)
       if (Math.max(Math.abs(pos.x), Math.abs(pos.y), Math.abs(pos.z)) > 1) continue
       const x = (1 + pos.x) * width / 2, y = (1 - pos.y) * height / 2
       const short = entry.streetId && visibleStreets.has(entry.streetId) && span < 75
@@ -103,6 +131,9 @@ export class MapLabelLayer3D {
       const w = Math.min(224, ctx.measureText(text).width + 14)
       if (x < w / 2 || x > width - w / 2 || y < 12 || y > height - 12 ||
         boxes.some(box => Math.abs(box.y - y) < 25 && Math.abs(box.x - x) < (box.w + w) / 2 + 5)) continue
+      // Only trace labels that could claim space on screen. Never label through
+      // a solid cliff, an upper deck, or another floor's opaque privacy volume.
+      if (query && eye && query.traceSegment(eye, worldPointMm(point), 'sight', { ignoreRoofs: roof !== 'exterior' })) continue
       boxes.push({ x, y, w })
       if (entry.kind === 'path') visibleStreets.add(entry.id)
       const paper = room && !entry.landmark

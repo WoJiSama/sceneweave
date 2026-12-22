@@ -7,10 +7,16 @@ import { pointInWaterPolygon } from './water-types.js'
 
 const edgeToleranceMm = 1e-7
 
-function edgeDistance(point: PointMm, ring: PointMm[]) {
+function edgeDistance(point: PointMm, ring: PointMm[], margin = edgeToleranceMm) {
   let distance = Infinity
   for (let i = 0; i < ring.length; i++) {
-    distance = Math.min(distance, distancePointToSegmentMm(point, ring[i], ring[(i + 1) % ring.length]).distMm)
+    const a = ring[i], b = ring[(i + 1) % ring.length]
+    // Most samples outside a lake or a foundation are nowhere near its
+    // edges. Keep the exact projection for every possible contact.
+    if (point.x < Math.min(a.x, b.x) - margin || point.x > Math.max(a.x, b.x) + margin ||
+        point.y < Math.min(a.y, b.y) - margin || point.y > Math.max(a.y, b.y) + margin) continue
+    distance = Math.min(distance, distancePointToSegmentMm(point, a, b).distMm)
+    if (distance < edgeToleranceMm) return distance
   }
   return distance
 }
@@ -29,17 +35,19 @@ export function createGroundSamplerMm(view: WorldViewV2, blendMm = 500) {
   const { elevationMm: datum } = view.floor
   const heightfield = createHeightSamplerMm(view.floor)
   const effectiveWater = view.derivedRelations?.waterRegions
-  const authored = view.terrainAreas.filter(area => !effectiveWater || area.kind !== 'water').toSorted(typeOrder)
+  const cavities = new Set(view.excavations?.map(cavity => cavity.id))
+  const onGround = (entity: { spaceId?: string }) => !entity.spaceId || !cavities.has(entity.spaceId)
+  const authored = view.terrainAreas.filter(area => onGround(area) && (!effectiveWater || area.kind !== 'water')).toSorted(typeOrder)
   const waterSources = effectiveWater ? new Map(view.terrainAreas.map(area => [area.id, area])) : undefined
   const water = effectiveWater?.flatMap(region => region.fragments.flatMap(fragment => {
     const area = waterSources?.get(fragment.sourceId)
-    return area ? fragment.polygons.map(polygon => ({ area, polygon })) : []
+    return area && onGround(area) ? fragment.polygons.map(polygon => ({ area, polygon })) : []
   })).sort((a, b) => typeOrder(a.area, b.area) || compareId(a.area.id, b.area.id)) ?? []
   const areas = indexWaterBounds([
     ...water,
     ...authored.map(area => ({ area, polygon: { outerMm: area.polygonMm, holesMm: [] as PointMm[][] } })),
   ].map((entry, rank) => ({ ...entry, rank, bounds: waterBounds(entry.polygon.outerMm) })))
-  const rooms = indexWaterBounds(view.rooms.map((room, rank) => {
+  const rooms = indexWaterBounds(view.rooms.filter(onGround).map((room, rank) => {
     const ring = waterBounds(room.polygonMm)
     return { room, rank, ring, bounds: { minX: ring.minX - blendMm, minY: ring.minY - blendMm,
       maxX: ring.maxX + blendMm, maxY: ring.maxY + blendMm } }
@@ -75,7 +83,7 @@ export function createGroundSamplerMm(view: WorldViewV2, blendMm = 500) {
     let foundationWeight = 0, weightedElevation = 0
     if (view.rooms.length) rooms.atPoint(point, ({ room, bounds, rank }) => {
       if (!contains(point, bounds)) return
-      const distance = pointInPolygonMm(point, room.polygonMm) ? 0 : edgeDistance(point, room.polygonMm)
+      const distance = pointInPolygonMm(point, room.polygonMm) ? 0 : edgeDistance(point, room.polygonMm, Math.max(edgeToleranceMm, blendMm))
       if (distance < edgeToleranceMm && rank < first) {
         level = room.elevationMm
         first = rank

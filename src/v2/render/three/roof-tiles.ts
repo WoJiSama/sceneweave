@@ -10,6 +10,7 @@ import {
 import type { PlanPoint, PlanRing } from './architecture.js'
 import { prepareArchitectureDetail } from './architecture-details.js'
 import type { EffectFrame } from './effect-frame.js'
+import { passBudget } from './adaptive-quality.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
 type RoofRecipe = NonNullable<PackRenderRecipe['roof']>
@@ -47,7 +48,6 @@ type RoofChunk = {
 
 const precision = 1e6
 const verticesPerBuildChunk = 192
-const maxRoofTilesInViewport = 40_000
 const maxViewportChunksPerFrame = 4
 const maxUnusedRoofs = 8
 const surfaceBiasM = .004
@@ -417,8 +417,9 @@ export class RoofTileLod {
     const focal = frame.heightPx * camera.projectionMatrix.elements[5] * .5
     const exportAll = frame.purpose === 'export'
     const viewport = frame.purpose === 'viewport'
+    const { tiles, detail } = passBudget(viewport ? frame.detailScale : 1)
     let hits = 0, clipped = 0, pending = false
-    let budget = viewport ? maxViewportChunksPerFrame : Infinity
+    let budget = viewport ? Math.ceil(maxViewportChunksPerFrame * detail * detail) : Infinity
     const nearBuildings = new Set<string>()
     const eligible: TileRoof[] = [], unused: TileRoof[] = []
     for (const roof of this.entries) {
@@ -427,9 +428,9 @@ export class RoofTileLod {
       this.sphere.copy(roof.bounds).applyMatrix4(root.matrixWorld)
       const distance = this.center.copy(this.sphere.center).sub(this.cameraPosition).dot(this.front)
       const visible = root.visible && (exportAll || this.frustum.intersectsSphere(this.sphere))
-      const pixels = focal * roof.widthM / Math.max(camera.near, distance - this.sphere.radius * .38)
+      const pixels = focal * detail * roof.widthM / Math.max(camera.near, distance - this.sphere.radius * .38)
       const hi = frame.quality === 'high' ? 15 : 20
-      const tier: Lod = !visible || (viewport && frame.fast) ? 0 : !viewport || pixels >= hi - (roof.lod === 2 ? 2 : 0) ? 2
+      const tier: Lod = !visible || (viewport && (frame.fast || !tiles)) ? 0 : !viewport || pixels >= hi - (roof.lod === 2 ? 2 : 0) ? 2
         : pixels >= (roof.lod >= 1 ? 5 : 6.5) ? 1 : 0
       if (tier) {
         roof.lastUsed = this.tick
@@ -443,14 +444,14 @@ export class RoofTileLod {
     }
     eligible.sort((a, b) => b.priority - a.priority)
     for (const roof of eligible) {
-      if (viewport && hits >= maxRoofTilesInViewport) {
+      if (viewport && (hits >= tiles || hits + roof.instances > tiles && detail < 1)) {
         if (roof.setTier(0)) this.revision++
         if (roof.built) unused.push(roof)
         continue
       }
       if (roof.setTier(roof.requestedLod)) this.revision++
       if (!viewport && roof.revealPreparedForCapture()) this.revision++
-      const hasBudget = !viewport || hits + roof.instances < maxRoofTilesInViewport
+      const hasBudget = !viewport || hits + roof.instances < tiles
       const work = roof.advance(hasBudget ? budget : 0, viewport)
       if (work) this.revision++
       if (roof.takeReady()) this.revision++
