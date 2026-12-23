@@ -13,6 +13,7 @@ type ShadowFrame = {
   camera: THREE.Camera
   revision: number | string
   dynamic: boolean
+  ecologyWind?: { maxSwayMm: number; windDirX: number; windDirZ: number; windStrength: number }
 }
 
 interface Caster {
@@ -52,9 +53,28 @@ export class SunShadowCadence {
   private readonly projection = new THREE.Matrix4()
   private readonly position = new THREE.Vector3()
   private readonly target = new THREE.Vector3()
+  private readonly ecologyWind = new THREE.Vector2()
   private readonly casters: Caster[] = []
   private readonly merged = new WeakMap<MergeMember, THREE.Matrix4>()
   reuses = 0
+
+  private ecologyMoved(wind: ShadowFrame['ecologyWind'], shadow: THREE.DirectionalLightShadow, age: number, detail: number) {
+    if (!wind || wind.windStrength <= 0 || age * 1000 < Math.max(160, 2 * passBudget(detail).sunMs)) return false
+    const { camera, mapSize } = shadow
+    const light = camera.matrixWorldInverse.elements
+    const x = wind.windDirX * wind.windStrength, z = wind.windDirZ * wind.windStrength
+    // The two sine terms advance by at most 2.3 amplitude units per second.
+    // Project that bound into each shadow-map axis, accumulating from the last draw.
+    const phaseTravel = Math.min(2, 2.3 * age)
+    const sway = wind.maxSwayMm / 1000
+    const exceedsHalfTexel = (axis: number, texelM: number) => {
+      const a = light[axis] * this.ecologyWind.x + light[axis + 8] * this.ecologyWind.y
+      const b = light[axis] * x + light[axis + 8] * z
+      return sway * (Math.abs(a - b) + Math.min(Math.abs(a), Math.abs(b)) * phaseTravel) > .5 * texelM
+    }
+    return exceedsHalfTexel(0, (camera.right - camera.left) / (mapSize.x * camera.zoom)) ||
+      exceedsHalfTexel(1, (camera.top - camera.bottom) / (mapSize.y * camera.zoom))
+  }
 
   private movedVertices(geometry: THREE.BufferGeometry, tolerance: number, store: boolean) {
     const members = movingMergeMembers(geometry)
@@ -115,7 +135,8 @@ export class SunShadowCadence {
       && this.depth === shadow.map.texture.id && this.detailRevision === (frame ? frame.revision : undefined)
       && this.projection.equals(shadow.camera.projectionMatrix)
       && this.position.equals(sun.position) && this.target.equals(sun.target.position)
-      && age >= 0 && Number.isFinite(age) && (frame ? !this.changed(frame, shadow, refreshMotion || !frame.dynamic, false)
+      && age >= 0 && Number.isFinite(age) && (frame ? !this.ecologyMoved(frame.ecologyWind, shadow, age, detail) &&
+        !this.changed(frame, shadow, refreshMotion || !frame.dynamic, false)
         : age < .025 + .1 * (1 - detail))) {
       shadow.autoUpdate = false
       try {
@@ -133,6 +154,8 @@ export class SunShadowCadence {
       this.revision = revision
       this.depth = shadow.map.texture.id
       this.detailRevision = frame ? frame.revision : undefined
+      const wind = frame ? frame.ecologyWind : undefined
+      this.ecologyWind.set(wind ? wind.windDirX * wind.windStrength : 0, wind ? wind.windDirZ * wind.windStrength : 0)
       if (frame) this.changed(frame, shadow, true, true)
       this.projection.copy(shadow.camera.projectionMatrix)
       this.position.copy(sun.position)

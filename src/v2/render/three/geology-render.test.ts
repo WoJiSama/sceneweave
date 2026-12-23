@@ -3,7 +3,18 @@ import { describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, createNaturalSurface, filterWorldForAudience, type TerrainAreaV2, type WorldViewV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
 import { compileGeology, compileRockMassPlan, createEmptyHeightfield, encodeHeightfieldRle, geologyForView, type GeologyFacetV2 } from '@sceneweave/terrain'
+import * as terrainPlanner from '@sceneweave/terrain'
 import { mountGeologicalGround } from './geology-render.js'
+import { finishBuild } from './build-steps.js'
+import { createNaturalGround } from './natural-ground.js'
+import { sampleSize } from './natural-samples.js'
+import * as edgeFoliage from './edge-foliage.js'
+import * as atlasBinding from './rock-contact-atlas.js'
+import * as rockEcology from './rock-ecology.js'
+import * as rockSurface from './rock-surface.js'
+import { rockContactAtlas } from './rock-contact-atlas.js'
+import { rockFinish } from './rock-finish.js'
+import { mountSurfaceDetails } from './surface-visuals.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { pickPropPlacement3D } from './placement.js'
 import { tintLandscape } from './geology-landscape.js'
@@ -41,6 +52,28 @@ function covers(geometry: THREE.BufferGeometry, x: number, y: number, z: number)
 }
 
 describe('spatial terrain in the ordinary Three scene', () => {
+  it('uploads both natural control layers even when the worker finishes after ground construction', () => {
+    const v = view(), tracker = new ResourceTracker()
+    v.floor.nature = createNaturalSurface()
+    const bounds = { minX: 0, minZ: 0, maxX: 12, maxZ: 10 }
+    const { width, height } = sampleSize(bounds)
+    const channels = () => new Uint8Array(width * height * 4)
+    const previous = { view: v, colors: channels(), biomes: channels(), controls: channels() }
+    try {
+      const ground = finishBuild(createNaturalGround(v, bounds, tracker, previous))!
+      const material = ground.apply(tracker.trackGeometry(new THREE.PlaneGeometry()))
+      const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as Parameters<typeof material.onBeforeCompile>[0]
+      material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+      previous.biomes.fill(57)
+      previous.controls.fill(136)
+      const layers = shader.uniforms.naturalLayers.value as THREE.DataArrayTexture
+      expect(layers.image.depth).toBe(2)
+      const data = layers.image.data!
+      expect(data[0]).toBe(57)
+      expect(data[previous.biomes.length]).toBe(136)
+    } finally { tracker.disposeAll() }
+  })
+
   it.each(['sampled', 'geological'] as const)('mounts the heightfield rock plan once on %s ground', path => {
     const v = filterWorldForAudience(createBlankWorld({ widthMm: 64000, heightMm: 32000 }), 'gm')
     const field = createEmptyHeightfield(v.boundsMm)
@@ -51,14 +84,58 @@ describe('spatial terrain in the ordinary Three scene', () => {
     const plan = compileRockMassPlan(v)
     expect(plan.instances.some(instance => instance.hostKind === 'heightfield')).toBe(true)
     const pack = createFantasyMedievalPack(), tracker = new ResourceTracker()
+    const runoff: terrainPlanner.EdgeRunoffV3 = { id: 'test-runoff', pocketId: 'test-pocket', ecologyClass: 'dry',
+      centerMm: p(24000, 12000), crownElevationMm: 6700, radiusMm: 4000, reachMm: 1500, intensity: .8,
+      activeSpray: false, mossRgb: [.12, .19, .08] }
+    const planEcology = vi.spyOn(terrainPlanner, 'planEdgeEcology').mockImplementation(input => ({
+      sourceId: input.view.sourceId, audience: input.view.audience, floorId: input.view.floor.id,
+      pockets: [], cascades: [], runoffs: [runoff], needsBotanicalAtlas: false, rejectedCount: 0, signature: 'test',
+    }))
+    const register = vi.spyOn(rockEcology, 'registerRockEcologyRunoffs')
+    const bind = vi.spyOn(atlasBinding, 'bindRockContactAtlas')
+    const shade = vi.spyOn(rockSurface, 'attachRockSurface')
+    const mount = vi.spyOn(edgeFoliage, 'mountEdgeEcology')
     try {
-      const { group } = buildTerrain(v, pack, tracker, 'pure-3d', false)
+      const terrain = buildTerrain(v, pack, tracker, 'pure-3d', false)
+      const { group } = terrain
+      mountSurfaceDetails(group, v, tracker, { pack, quality: 'balanced' }, terrain)
       const [rocks] = group.getObjectsByProperty('name', 'rock-masses')
       expect(group.getObjectsByProperty('name', 'rock-masses')).toEqual([rocks])
       const batches = rocks.children as THREE.InstancedMesh[]
       expect(batches.every(batch => batch instanceof THREE.InstancedMesh)).toBe(true)
       expect(batches.reduce((count, batch) => count + batch.count, 0)).toBe(plan.instances.length)
       expect(batches.length).toBeLessThanOrEqual(16)
+      const input = planEcology.mock.calls[0][0]
+      expect(planEcology).toHaveBeenCalledOnce()
+      expect(input.rockPlan?.instances).toEqual(plan.instances)
+      expect(input.surfaces!.meshes.some(m => m.hostKind === 'host-cliff')).toBe(true)
+      const structural = plan.instances.filter(rock => rock.role === 'structural')
+      expect(input.surfaces!.meshes.filter(m => m.hostKind === 'heightfield').map(m => m.id).sort())
+        .toEqual(structural.filter(rock => rock.hostKind === 'heightfield').map(rock => rock.id).sort())
+      const order = [planEcology, register, bind, shade, mount].map(spy => spy.mock.invocationCallOrder[0])
+      expect(order).toEqual(order.toSorted((a, b) => a - b))
+      expect(mount.mock.calls[0][0].getObjectByName('rock-masses')).toBe(rocks)
+      expect(rockEcology.getRockEcologyRunoffs(tracker, v)).toEqual([runoff])
+      expect(bind.mock.calls[0][6]).toBe(input.contacts)
+      const atlas = rockContactAtlas(v, tracker)!
+      expect(atlas.swRockContactFlags.value.x).toBe(1)
+      expect(atlas.swRockContact.value.image.data).not.toEqual(input.contacts!.pixels)
+      const ground = group.getObjectByName('terrain-ground') as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+      for (const m of [ground.material, batches[0].material as THREE.MeshStandardMaterial]) {
+        const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as Parameters<typeof m.onBeforeCompile>[0]
+        m.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+        expect(shader.uniforms.swRockContact).toBe(atlas.swRockContact)
+        expect(shader.fragmentShader.match(/uniform highp sampler2DArray swRockContact;/g)).toHaveLength(1)
+        expect(shader.fragmentShader.match(/uniform vec4 swRockFrame;/g)).toHaveLength(1)
+        if (m === ground.material) {
+          expect(shader.fragmentShader).toContain('swHeightBlend(tg,substrate,sediment)')
+          expect(shader.fragmentShader).toContain('swSedimentSlope(swGroundWorld.xz,sediment.y)')
+          if (path === 'sampled') {
+            expect(shader.fragmentShader).toContain('max(.62,swRockAO*swGroundAO)')
+            expect(shader.fragmentShader.match(/reflectedLight.indirectDiffuse \*=/g)).toHaveLength(1)
+          }
+        }
+      }
       if (path === 'geological') {
         const slope = group.getObjectByName('exposed-rock') as THREE.Mesh
         expect(slope.userData.rockSurface).toBe(true)
@@ -68,9 +145,33 @@ describe('spatial terrain in the ordinary Three scene', () => {
         expect(group.getObjectByName('exposed-rock')).toBeUndefined()
       }
     } finally {
+      for (const spy of [planEcology, register, bind, shade, mount]) spy.mockRestore()
       tracker.disposeAll()
       pack.disposeTextures?.()
     }
+  })
+
+  it('inherits the painted cliff finish inside an unpainted cut and retains an explicit cut colour', () => {
+    const v = view(), floorId = v.floor.id
+    v.escarpments = [{ id: 'host', floorId, visibility: 'public', highSide: 'left',
+      surfaceAssetRef: { source: 'pack', packId: 'test', surfaceKey: 'opaque' },
+      guideMm: [p(0,6500),p(12000,6500)], stations: [0,12000].map(distanceMm => ({
+        distanceMm, topElevationMm: 10000, bottomElevationMm: 0,
+      })) }]
+    v.excavations = [1000,7000].map((x, i) => ({
+      id: 'chamber-' + i, floorId, terrainFloorId: floorId, visibility: 'public',
+      polygonMm: rect(x,2500,x+3000,7600), bottomElevationMm: 100, clearHeightMm: 4000,
+      ...(i && { cutColor: '#873638' }),
+    }))
+    render(v, group => {
+      const material = (id: string) => (group.children.find(m => m.userData.terrainId === id) as THREE.Mesh)
+        .material as THREE.MeshStandardMaterial
+      const host = material('host')
+      expect(rockFinish(host)).toMatchObject({ paint: 'pbr', library: false })
+      expect(material('chamber-0')).toBe(host)
+      expect(material('chamber-1')).not.toBe(host)
+      expect(material('chamber-1').color.getHexString()).toBe('873638')
+    })
   })
 
   it('recognizes a symmetric 53° turf ridge even when its area-weighted normals point up', () => {
@@ -278,7 +379,7 @@ describe('spatial terrain in the ordinary Three scene', () => {
       edgeMm: [p(10800, 4000), p(10800, 6000)], landingKind: 'ocean', landingElevationMm: 0 }]
     render(v, (group, surfaces) => {
       expect(group.getObjectByName('diorama-plinth')).toBeUndefined()
-      expect(group.getObjectByName('hanging-roots')).toBeTruthy()
+      expect(group.getObjectByName('hanging-roots')).toBeUndefined()
       expect(group.getObjectByName('floating-rock')?.castShadow).toBe(true)
       expect(group.getObjectByName('riverbed-floor')).toBeUndefined()
       expect(surfaces).toHaveLength(1)

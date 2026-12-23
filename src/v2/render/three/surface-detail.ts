@@ -73,9 +73,17 @@ export function setSurfaceDetailWater(tracker: ResourceTracker, view: WorldViewV
   const texture = tracker.trackTexture(new THREE.DataTexture(data.pixels, data.width, data.height))
   texture.name = 'Sceneweave editable shore elevations'
   texture.magFilter = texture.minFilter = THREE.NearestFilter
-  const shared = shoreSources.get(data)
-  if (shared) texture.source = shared
-  else shoreSources.set(data, texture.source)
+  // A layer-filtered floor copy can have a different view object and still
+  // produce an identical shoreline. Share only byte-identical projections
+  // within the same project, audience and floor. Owners keep separate handles.
+  const shared = shoreSources.get(key)?.deref()
+  const image = shared?.data
+  if (shared && image?.width === data.width && image.height === data.height &&
+    (image.data === data.pixels || data.pixels.every((value, i) => value === image.data?.[i]))) texture.source = shared
+  else {
+    for (const [id, source] of shoreSources) if (!source.deref()) shoreSources.delete(id)
+    shoreSources.set(key, new WeakRef(texture.source))
+  }
   texture.needsUpdate = true
   layer.swShoreAtlas.value = texture
   layer.swShoreRect.value.copy(data.region)
@@ -83,7 +91,7 @@ export function setSurfaceDetailWater(tracker: ResourceTracker, view: WorldViewV
   return layer
 }
 
-const shoreSources = new WeakMap<SurfaceWaterDetails, THREE.DataTexture['source']>()
+const shoreSources = new Map<string, WeakRef<THREE.DataTexture['source']>>()
 
 export function frameUniform(tracker: ResourceTracker, quality: ThreeQuality = 'high') {
   let state = frames.get(tracker)

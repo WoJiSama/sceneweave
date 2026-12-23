@@ -1,5 +1,5 @@
 import {
-  DataTexture, LinearFilter, LinearMipmapLinearFilter, Material, MeshStandardMaterial, NoColorSpace, RepeatWrapping,
+  DataArrayTexture, DataTexture, LinearFilter, LinearMipmapLinearFilter, Material, MeshStandardMaterial, NoColorSpace, RepeatWrapping,
   RGBAFormat, SRGBColorSpace, Texture, TextureSource, UnsignedByteType, type ColorSpace,
 } from 'three'
 
@@ -34,7 +34,7 @@ function staticRockMaps() {
     height[i] = .48 * fracture + .38 * mineral + .14 * grain
     const tint = Math.round(235 + 19 * (mineral - .5) + 11 * (grain - .5))
     color.set([tint, tint, tint, 255], offset)
-    roughness.set([255, Math.round(226 + 28 * height[i]), 255, 255], offset)
+    roughness.set([255, Math.round(226 + 28 * height[i]), 0, 255], offset)
   }
   const at = (x: number, y: number) => height[((y + size) % size) * size + (x + size) % size]
   for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
@@ -55,6 +55,10 @@ function copyTexture(map: Texture, source: TextureSource<unknown>, drawable = fa
   return drawable ? new Texture().copy(input) : input.clone()
 }
 
+function runtimeRockMap(map: unknown): boolean {
+  return map instanceof Texture && (map.userData.rockPbrRuntime === true || map instanceof DataArrayTexture)
+}
+
 /** These caches are owned by one filtered export. No textures are registered
  * for hidden helpers, and no packed map can outlive the audience snapshot. */
 export function exportTextures(compact: boolean) {
@@ -65,6 +69,7 @@ export function exportTextures(compact: boolean) {
   const detached = new Map<Texture, Texture>()
   const colors = new Map<Texture, Texture>()
   const pairs = new Map<Texture | null, Map<Texture | null, Texture>>()
+  const glazing = new Map<TextureSource<unknown>, { map: Texture; emissiveMap: Texture }>()
   let rockMaps: ReturnType<typeof staticRockMaps> | undefined
   const webp = compact && typeof document !== 'undefined' && context2d(1, 1).canvas.toDataURL('image/webp').startsWith('data:image/webp')
   function drawable(map: Texture | null) {
@@ -113,6 +118,34 @@ export function exportTextures(compact: boolean) {
     return copy
   }
 
+  function unpackGlazing(map: DataTexture, emission: Uint8Array) {
+    const cached = glazing.get(map.source)
+    if (cached) return cached
+    const { data, width, height } = map.image
+    if (!(data instanceof Uint8Array) || data.length !== emission.length * 4 || emission.length !== width * height) {
+      throw new Error('无法拆分导出窗玻璃贴图。')
+    }
+    const base = new Uint8Array(data), light = new Uint8Array(base.length)
+    for (let i = 0; i < emission.length; i++) {
+      const offset = i * 4
+      base[offset + 3] = light[offset + 3] = 255
+      light[offset] = light[offset + 1] = light[offset + 2] = emission[i]
+    }
+    function asImage(data: Uint8Array) {
+      const context = context2d(width, height)
+      const pixels = context.createImageData(width, height)
+      pixels.data.set(data)
+      context.putImageData(pixels, 0, 0)
+      const texture = copyTexture(map, new TextureSource(context.canvas), true)
+      texture.userData = {}
+      return texture
+    }
+    const result = { map: asImage(base), emissiveMap: asImage(light) }
+    result.emissiveMap.name = map.name.replace(/glazing$/, 'interior light')
+    glazing.set(map.source, result)
+    return result
+  }
+
   // Standard glTF packs linear roughness in green and metalness in blue.
   // A missing map contributes 1, subsequently multiplied by the material factor.
   function packed(metal: Texture | null, rough: Texture | null) {
@@ -145,29 +178,43 @@ export function exportTextures(compact: boolean) {
     return texture
   }
   function prepare(material: Material, defaultRock = false): Material {
-    if (!(material instanceof MeshStandardMaterial)) return material
-    const rock = defaultRock && !material.userData.surfaceAssetRef && !material.map && !material.normalMap &&
-      !material.bumpMap && !material.roughnessMap && !material.metalnessMap
+    const standard = material instanceof MeshStandardMaterial
+    const finishMaps = standard ? [material.map, material.normalMap, material.bumpMap, material.roughnessMap, material.metalnessMap] : []
+    const rock = defaultRock && standard && !material.userData.surfaceAssetRef && finishMaps.every(map => !map || runtimeRockMap(map))
     const cache = rock ? rockMaterials : materials
     const cached = cache.get(material)
     if (cached) return cached
-    const separate = material.metalnessMap !== material.roughnessMap
-    const maps = [material.map, material.normalMap, material.roughnessMap, material.aoMap, material.bumpMap, material.emissiveMap]
-    if (!rock && !separate && !material.normalMap && !maps.some(map => map instanceof DataTexture || (compact && map))) return material
+    const runtimeSlots = Object.entries(material).filter(([, value]) => runtimeRockMap(value)).map(([slot]) => slot)
+    const maps = standard ? [...finishMaps, material.aoMap, material.emissiveMap] : []
+    const convert = standard && (material.metalnessMap !== material.roughnessMap || material.normalMap ||
+      maps.some(map => map instanceof DataTexture || (compact && map)))
+    if (!rock && !convert && !runtimeSlots.length) return material
     const copy = material.clone()
     cache.set(material, copy)
+    // The controls' blue channel is height. Runtime maps have no static
+    // glTF equivalent, even if one was temporarily assigned to a map slot.
+    for (const slot of runtimeSlots) Reflect.set(copy, slot, null)
+    if (!(copy instanceof MeshStandardMaterial)) return copy
+    if (runtimeSlots.includes('metalnessMap')) copy.metalness = 0
     if (rock) {
       const maps = rockMaps ??= staticRockMaps()
       copy.map = maps.color
       copy.normalMap = maps.normal
       copy.normalScale.set(.65, .65)
+      copy.metalness = 0
       copy.metalnessMap = copy.roughnessMap = maps.roughness
     }
-    copy.map = colorMap(copy.map, !copy.transparent && copy.alphaTest > 0)
-    copy.emissiveMap = colorMap(copy.emissiveMap)
+    const packedGlazing = copy.map === copy.emissiveMap && copy.map instanceof DataTexture && copy.map.userData.glazingEmissiveSrgb
+    if (packedGlazing instanceof Uint8Array && copy.map instanceof DataTexture) {
+      Object.assign(copy, unpackGlazing(copy.map, packedGlazing))
+    } else {
+      copy.map = colorMap(copy.map, !copy.transparent && copy.alphaTest > 0)
+      copy.emissiveMap = colorMap(copy.emissiveMap)
+    }
     copy.normalMap = detachable(copy.normalMap)
     copy.bumpMap = drawable(copy.bumpMap)
     copy.aoMap = drawable(copy.aoMap)
+    const separate = copy.metalnessMap !== copy.roughnessMap
     const metal = drawable(copy.metalnessMap), rough = drawable(copy.roughnessMap)
     const pair = separate ? packed(metal, rough) : undefined
     const merge = separate && !pair
@@ -180,6 +227,7 @@ export function exportTextures(compact: boolean) {
     dispose() {
       for (const cache of [materials, rockMaterials]) for (const material of cache.values()) material.dispose()
       for (const cache of [converted, detached, colors, ...pairs.values()]) for (const texture of cache.values()) texture.dispose()
+      for (const { map, emissiveMap } of glazing.values()) { map.dispose(); emissiveMap.dispose() }
       if (rockMaps) for (const texture of Object.values(rockMaps)) texture.dispose()
     },
   }

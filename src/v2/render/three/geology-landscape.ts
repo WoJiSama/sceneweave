@@ -3,6 +3,7 @@ import { createGroundSamplerMm, pointInResolvedMask, resolveFluidSettings, type 
 import { geologyForView, naturalNoise, usesNaturalSurfaceColor, type GeologyFacetV2 } from '@sceneweave/terrain'
 import { addMesh, meshGeometry } from './architecture.js'
 import { mineralTint, type EdgeFinish } from './geology-render.js'
+import { registerRockFinish } from './rock-finish.js'
 import type { NaturalGround } from './natural-ground.js'
 import type { PackResolver } from './pack-context.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -161,6 +162,7 @@ export function* mountLandscape(group: THREE.Group, view: WorldViewV2, edges: Ed
     landscape.userData.hideInStaticExport = true
     landscape.userData.rockSurface = true
     landscape.userData.rockRepeat = [1, 1]
+    registerRockFinish({ material, repeat: [1, 1] }, { paint: 'landscape' })
     landscape.raycast = () => {}
     const tint = new THREE.Color(-1, -1, -1)
     horizonColors.set(geometry, { base, weights, tint, painted })

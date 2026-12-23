@@ -7,10 +7,99 @@ import { opticalUniforms } from './medium-optics.js'
 import { MediumTransparency } from './medium-transparent.js'
 import { applyPackLayers, packBinding } from './pack-layers.js'
 import { ResourceTracker } from './resource-tracker.js'
+import { registerRockCustomTexture } from './rock-pbr.js'
 import { buildExtendedRoofProfile } from './roof-miter.js'
 import { prepareRoofTilePrograms, RoofTileLod } from './roof-tiles.js'
 import { TreeShadowDepth } from './tree-shadow.js'
 import { warmViewport } from './viewport-warmup.js'
+
+it('links the ecology depth variant and warms its shared atlas before drawing', () => {
+  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera()
+  const sun = new THREE.DirectionalLight()
+  sun.castShadow = true
+  const atlas = new THREE.DataTexture(new Uint8Array(512 * 512 * 4), 512, 512)
+  atlas.needsUpdate = true
+  const surface = new THREE.MeshStandardMaterial({ map: atlas, alphaTest: .43, side: THREE.DoubleSide })
+  const leaf = new THREE.Mesh(new THREE.PlaneGeometry(), surface)
+  leaf.frustumCulled = false
+  leaf.castShadow = true
+  const depth = leaf.customDepthMaterial = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking })
+  depth.userData.ecologyShadowDepth = true
+  depth.customProgramCacheKey = () => 'test-ecology-shadow'
+  depth.onBeforeCompile = vi.fn()
+  scene.add(sun, leaf)
+  const compiled: THREE.MeshDepthMaterial[] = []
+  const upload = vi.fn<(map: THREE.Texture) => void>()
+  const render = vi.fn(() => {
+    expect(upload).toHaveBeenCalledOnce()
+    expect(upload.mock.calls[0][0]).toBe(atlas)
+  })
+  const renderer = {
+    shadowMap: { enabled: true, autoUpdate: true }, extensions: { has: () => false },
+    getViewport: (v: THREE.Vector4) => v, setViewport() {}, getRenderTarget: () => null, setRenderTarget() {},
+    getContext: () => ({ flush() {}, fenceSync: () => null }), initTexture: upload, render,
+    compile(stage: THREE.Scene) {
+      for (const node of stage.children) {
+        if (node instanceof THREE.Mesh && node.material instanceof THREE.MeshDepthMaterial) compiled.push(node.material)
+      }
+    },
+  } as unknown as THREE.WebGLRenderer
+  try {
+    finishBuild(warmViewport(renderer, scene, camera, false, { programsOnly: true }))
+    expect(render).not.toHaveBeenCalled()
+    expect(upload).not.toHaveBeenCalled()
+    expect(compiled).toHaveLength(1)
+    expect(compiled[0].map).toBe(atlas)
+    expect(compiled[0]).toMatchObject({ alphaTest: .43, side: THREE.DoubleSide, depthPacking: THREE.RGBADepthPacking })
+    expect(compiled[0].onBeforeCompile).toBe(depth.onBeforeCompile)
+    expect(compiled[0].customProgramCacheKey()).toBe(depth.customProgramCacheKey())
+    finishBuild(warmViewport(renderer, scene, camera, false))
+    expect(render).toHaveBeenCalled()
+    expect(depth.map).toBeNull()
+  } finally {
+    atlas.dispose()
+    leaf.geometry.dispose()
+    surface.dispose()
+    depth.dispose()
+    sun.dispose()
+  }
+})
+
+it('uploads registered uniform-only rock maps and a floor contact array before the hidden draw', () => {
+  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera()
+  const active = new ResourceTracker(), sibling = new ResourceTracker()
+  const normal = active.trackTexture(new THREE.DataTexture(new Uint8Array(1024 ** 2 * 2), 1024, 1024, THREE.RGFormat))
+  const contact = sibling.trackTexture(new THREE.DataArrayTexture(new Uint8Array(4 * 4 * 4 * 3), 4, 4, 3))
+  normal.needsUpdate = contact.needsUpdate = true
+  registerRockCustomTexture(active, normal)
+  registerRockCustomTexture(sibling, normal)
+  registerRockCustomTexture(sibling, contact)
+  const material = new THREE.MeshStandardMaterial()
+  material.onBeforeCompile = shader => {
+    shader.uniforms.swRockNormalXY = { value: normal }
+    shader.uniforms.swRockContact = { value: contact }
+  }
+  const mesh = active.trackObject(new THREE.Mesh(new THREE.PlaneGeometry(), material))
+  mesh.frustumCulled = false
+  scene.add(mesh)
+  const initTexture = vi.fn()
+  const render = vi.fn(() => expect(initTexture.mock.calls.map(([texture]) => texture)).toEqual([normal, contact]))
+  const renderer = {
+    shadowMap: { enabled: false, autoUpdate: true },
+    extensions: { has: () => false }, getViewport: (v: THREE.Vector4) => v, setViewport() {},
+    getRenderTarget: () => null, setRenderTarget() {},
+    getContext: () => ({ flush() {}, fenceSync: () => null }),
+    initTexture, render, compile() {},
+  } as unknown as THREE.WebGLRenderer
+  try {
+    finishBuild(warmViewport(renderer, scene, camera, false, { rockTrackers: [active, sibling] }))
+    expect(render).toHaveBeenCalled()
+    expect(initTexture).toHaveBeenCalledTimes(2)
+  } finally {
+    active.disposeAll()
+    sibling.disposeAll()
+  }
+})
 
 it('uploads maps while programs link and retains only depth proxies until a cancelled link finishes', async () => {
   const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera()

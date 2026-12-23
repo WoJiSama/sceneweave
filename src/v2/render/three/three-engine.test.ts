@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -19,6 +20,11 @@ import { clonePackAssetScene, setInstalledAssetPacksForTesting } from './prop-ad
 import { prepareSculptGrid } from './terrain.js'
 import { FluidMeshCache } from './fluid-mesh-cache.js'
 import { createNaturalDetailTexture, startGroundRaster } from './natural-textures.js'
+import { ROCK_PBR_DEFAULTS } from './rock-pbr.js'
+import { windowGlazing } from './building-detail-meshes.js'
+import { edgeEcologyUniforms } from './edge-ecology-frame.js'
+import * as edgeFoliage from './edge-foliage.js'
+import { SunShadowCadence } from './sun-shadow-focus.js'
 
 vi.mock('three', async importOriginal => ({ ...await importOriginal<typeof THREE>(), WebGLRenderer: vi.fn() }))
 
@@ -1101,6 +1107,90 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
   return { engine: new SceneweaveThreeEngine(container, options), renderer, container, canvas, frame: (time: number) => frame(time) }
 }
 
+it('uses one linear-alpha glazing texture while retaining the live night-light controls', () => {
+  const tracker = new ResourceTracker()
+  const base = new THREE.MeshStandardMaterial({ emissive: '#ffbb88', emissiveIntensity: .4 })
+  try {
+    const material = windowGlazing(tracker, base, 'hearth')
+    const map = material.map as THREE.DataTexture
+    const original = map.userData.glazingEmissiveSrgb as Uint8Array
+    const pixels = map.image.data!
+    expect(material.emissiveMap).toBe(map)
+    expect(tracker.getStats().textures).toBe(1)
+    expect(map.colorSpace).toBe(THREE.SRGBColorSpace)
+    expect(pixels[0]).toBeGreaterThan(0)
+    for (const i of [0, 350, 2067, 4095]) {
+      const linear = new THREE.Color().setScalar(original[i] / 255).convertSRGBToLinear().r
+      expect(pixels[i * 4 + 3]).toBe(Math.round(linear * 255))
+    }
+    const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as Parameters<typeof material.onBeforeCompile>[0]
+    material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+    expect(shader.fragmentShader).toContain('sampledDiffuseColor.a = 1.0')
+    expect(shader.fragmentShader).toContain('totalEmissiveRadiance *= swWindowEmission')
+    expect(shader.fragmentShader).not.toContain('#include <emissivemap_fragment>')
+    base.emissiveIntensity = 1.2
+    expect(material.emissiveIntensity).toBe(1.2)
+  } finally {
+    base.dispose()
+    tracker.disposeAll()
+  }
+})
+
+it('keeps the grass footprint shader stable and allocates its texture only on a valid stamp', () => {
+  const tracker = new ResourceTracker(), view = fixtureView()
+  const nature = createNaturalSurface()
+  view.floor.nature = nature
+  const grass = new NaturalGrassRendering(view, nature, terrainModule.createNaturalField(view),
+    { minX: 0, minZ: 0, maxX: 12, maxZ: 12 }, [0, 1], () => 0, 'high', tracker)
+  try {
+    const material = grass.material
+    const version = material.version, key = material.customProgramCacheKey()
+    const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as Parameters<typeof material.onBeforeCompile>[0]
+    material.onBeforeCompile(shader, {} as THREE.WebGLRenderer)
+    expect(shader.uniforms.grassFootprints.value).toBeNull()
+    expect(shader.uniforms.grassBend.value.x).toBe(0)
+    expect(shader.vertexShader).toContain('if (grassBend.x > 0.0)')
+    grass.stamp(4, 3, 4, 1)
+    expect(tracker.getStats().textures).toBe(0)
+    grass.stamp(4, 0, 4, 2, .3)
+    expect(tracker.getStats().textures).toBe(1)
+    expect(shader.uniforms.grassFootprints.value).toBeInstanceOf(THREE.DataTexture)
+    expect(grass.pressureAt(4, 4, 2)).toBeGreaterThan(0)
+    grass.stamp(4.3, 0, 4.2, 3, .3)
+    expect(tracker.getStats().textures).toBe(1)
+    expect(material.version).toBe(version)
+    expect(material.customProgramCacheKey()).toBe(key)
+  } finally { tracker.disposeAll() }
+})
+
+it('reuses shader-driven ecology shadows until motion reaches half a texel at the bounded cadence', () => {
+  const cadence = new SunShadowCadence(), sun = new THREE.DirectionalLight()
+  const wind = { windStrength: .7, windDirX: 1, windDirZ: 0, maxSwayMm: 100 }
+  const scene = new THREE.Scene().add(sun), camera = new THREE.Camera()
+  const frame = { scene, camera, revision: 1, dynamic: true, ecologyWind: wind }
+  sun.castShadow = true
+  sun.shadow.mapSize.set(100, 100)
+  const step = (seconds: number, revision = 1) => {
+    let redrawn = false
+    cadence.render(sun, seconds, 1, revision, () => {
+      redrawn = sun.shadow.autoUpdate
+      sun.shadow.map ??= new THREE.WebGLRenderTarget(100, 100)
+    }, frame)
+    return redrawn
+  }
+  try {
+    expect(step(0)).toBe(true)
+    expect(step(.017)).toBe(false)
+    expect(step(.18)).toBe(false)
+    expect(step(.32)).toBe(true)
+    expect(step(.337)).toBe(false)
+    wind.windStrength = 0
+    expect(step(.34, 2)).toBe(true)
+    expect(step(10, 2)).toBe(false)
+    expect(step(30, 2)).toBe(false)
+  } finally { sun.shadow.dispose() }
+})
+
 describe('SceneweaveThreeEngine theme packs and weathering', () => {
   function themedPack(id: string, color: string) {
     const surface: MaterialTriple<THREE.Texture> = { color, roughness: 0.8, metalness: 0, repeatMeters: [2, 2] }
@@ -1403,6 +1493,56 @@ describe('spatial viewport transactions', () => {
     load()
     return { engine, frame, load, store, shell, dig }
   }
+
+  it('updates resident ecology wind uniforms and rebuilds sibling projections deterministically through undo and redo', () => {
+    const document = createBlankWorld({ widthMm: 63000, heightMm: 30000 })
+    const lower = document.floors[0]
+    lower.terrainDomain = 'patches'
+    lower.elevationMm = 22000
+    const upper = { ...lower, id: 'upper-island', name: 'Upper', index: 1, elevationMm: 27400 }
+    document.floors.push(upper)
+    document.relations = { enabled: false, spatialVersion: 2 }
+    document.terrainAreas = [lower, upper].map((floor, i) => ({ ...document.terrainAreas[0], id: `island-${i}`,
+      floorId: floor.id, polygonMm: rect(5000 + i * 30000, 5000, 23000 + i * 30000, 23000),
+      elevationMm: floor.elevationMm, groundSupport: { mode: 'floating', seed: 19, rootDensity: .74 } }))
+    const store = new WorldStore(document), pack = mockPack()
+    const { engine, frame } = createTestEngine({ interactive: true, quality: 'high' })
+    const mount = vi.spyOn(edgeFoliage, 'mountEdgeEcology')
+    const load = () => {
+      const scene = prepareSpatialScene(filterSceneForAudience(store.getSnapshot(), 'gm'))
+      mount.mockClear()
+      engine.loadView(scene.floors[0], pack, { spatial: { scene, composition: 'world' } }, 'edit')
+      engine.getExportSceneRoot()
+      expect(mount).toHaveBeenCalledTimes(2)
+      return mount.mock.calls.map(([, plan]) => plan.runoffs)
+    }
+    try {
+      const baseline = load()
+      expect(baseline.every(runoffs => runoffs.length > 0)).toBe(true)
+      const uniforms = mount.mock.calls.map(([, , , tracker]) => edgeEcologyUniforms(tracker).swEcologyWind.value)
+      const meshes = mount.mock.results.map(({ value }) => value.group?.children[0] as THREE.Mesh)
+      const windAttributes = meshes.map(mesh => mesh.geometry.getAttribute('aEcoWind')) as THREE.BufferAttribute[]
+      const versions = windAttributes.map(attribute => attribute.version)
+      frame(16)
+      frame(132)
+      expect(uniforms[0]).not.toBe(uniforms[1])
+      expect(uniforms[0].toArray()).toEqual(uniforms[1].toArray())
+      expect(uniforms[0].x).toBeGreaterThan(0)
+      expect(uniforms[0].w).toBeGreaterThan(0)
+      expect(windAttributes.map(attribute => attribute.version)).toEqual(versions)
+
+      const before = engine.getViewportRoot()
+      const contact = baseline[1][0]
+      expect(store.addProp({ ...testProp, floorId: upper.id, positionMm: contact.centerMm,
+        elevationMm: upper.elevationMm, visibility: 'public', glow: undefined })).toBeTruthy()
+      const edited = load()
+      expect(engine.getViewportRoot()).not.toBe(before)
+      expect(store.undo()).toBe(true)
+      expect(load()).toEqual(baseline)
+      expect(store.redo()).toBe(true)
+      expect(load()).toEqual(edited)
+    } finally { engine.dispose() }
+  })
 
   it.each(['road', 'building', 'wall', 'excavation', 'prop'] as const)('replaces sampled rocks and their query together after a %s edit', kind => {
     const doc = createBlankWorld({ widthMm: 64000, heightMm: 32000 })
@@ -1744,6 +1884,92 @@ describe('interactive viewport edits', () => {
       expect(cache.bytes).toBe(0)
     } finally { engine.dispose() }
   })
+
+  it('waits for rock uploads before presenting or capturing and cancels an obsolete audience', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const png = await readFile(new URL('../../../../public/assets/materials/rock/sandstone-controls.png', import.meta.url))
+    const fetch = vi.fn(async (url: string, _options: RequestInit) => {
+      if (!url.includes('/materials/rock/')) throw new Error('Unexpected asset request ' + url)
+      if (url.endsWith('manifest.json')) return Response.json({ version: 1, materials: ROCK_PBR_DEFAULTS })
+      if (url.endsWith('.png')) return new Response(new Uint8Array(png))
+      return new Response(url)
+    })
+    vi.stubGlobal('fetch', fetch)
+    const pixels = new Uint8ClampedArray(1024 ** 2 * 4)
+    vi.stubGlobal('OffscreenCanvas', class {
+      constructor(public width: number, public height: number) {}
+      getContext() { return { drawImage() {}, getImageData: () => ({ data: pixels }) } }
+    })
+    const lateBitmap = { width: 1024, height: 1024, close: vi.fn() }
+    const liveBitmap = { width: 1024, height: 1024, close: vi.fn() }
+    let late!: () => void, complete!: () => void, albedos = 0
+    const obsolete = new Promise(resolve => { late = () => resolve(lateBitmap) })
+    const live = new Promise(resolve => { complete = () => resolve(liveBitmap) })
+    vi.stubGlobal('createImageBitmap', vi.fn(async (blob: Blob) => (await blob.text()).endsWith('-albedo.webp')
+      ? (++albedos === 1 ? obsolete : live)
+      : { width: 1024, height: 1024, close() {} }))
+
+    const { engine, renderer, canvas } = createTestEngine({ interactive: true })
+    const pack = mockPack()
+    const boundsMm = { x: 0, y: 0, width: 64000, height: 32000 }
+    const steep = sculptedView((_, row) => Math.min(8000, Math.max(0, (19 - row) * 1000)), { boundsMm })
+    const flat = fixtureView()
+    const pbr = () => renderer.initTexture.mock.calls.map(([texture]) => texture as THREE.Texture)
+      .filter(texture => /-albedo\.webp$|-normal\.webp$|-controls\.png$/.test(texture.name))
+    try {
+      await engine.prepareViewport(flat, pack, 'overview')
+      expect(fetch).not.toHaveBeenCalled()
+      const initialFrame = engine.getRenderMetrics().frame
+      const gm = engine.prepareViewport(steep, pack, 'overview')
+      await vi.waitFor(() => expect(albedos).toBe(1))
+      expect(engine.getRenderMetrics().frame).toBe(initialFrame)
+      expect(pbr()).toEqual([])
+
+      await engine.prepareViewport({ ...flat, audience: 'player' }, pack, 'overview')
+      await gm
+      expect(renderer.clear).toHaveBeenCalled()
+      expect(engine.getViewportRoot()?.getObjectByName('rock-masses')).toBeUndefined()
+      expect(pbr()).toEqual([])
+      expect(fetch.mock.calls.filter(([url]) => url.endsWith('manifest.json'))).toHaveLength(1)
+
+      const nextGm = engine.prepareViewport(steep, pack, 'overview')
+      await vi.waitFor(() => expect(albedos).toBe(2))
+      const ready = vi.fn()
+      const capture = engine.awaitReadyForCapture().then(ready)
+      expect(ready).not.toHaveBeenCalled()
+      late()
+      await vi.waitFor(() => expect(lateBitmap.close).toHaveBeenCalledOnce())
+      expect(ready).not.toHaveBeenCalled()
+      expect(pbr()).toEqual([])
+      complete()
+      await Promise.all([nextGm, capture])
+      expect(ready).toHaveBeenCalledOnce()
+      expect(engine.getViewportRoot()?.getObjectByName('rock-masses')).toBeDefined()
+      const uploads = pbr()
+      expect(uploads.map(map => map.name).sort()).toEqual(['sandstone-albedo.webp', 'sandstone-controls.png', 'sandstone-normal.webp'])
+      expect(uploads.find(map => map.name.endsWith('-albedo.webp'))?.image).toBe(liveBitmap)
+      expect(engine.getRenderMetrics().rockPbrGpuBytes).toBeGreaterThanOrEqual(9_786_706)
+      expect(engine.capturePng()).toBe('data:image/png;base64,')
+
+      await engine.prepareSettings('high', 'blend-2d', new AbortController().signal)
+      expect(pbr()).toEqual(uploads)
+      const lost = new Event('webglcontextlost', { cancelable: true })
+      canvas.dispatchEvent(lost)
+      expect(lost.defaultPrevented).toBe(true)
+      const restored = engine.awaitReadyForCapture()
+      canvas.dispatchEvent(new Event('webglcontextrestored'))
+      await restored
+      expect(pbr()).toHaveLength(6)
+      expect(pbr().slice(3)).toEqual(expect.arrayContaining(uploads))
+      expect(engine.capturePng()).toBe('data:image/png;base64,')
+    } finally {
+      late()
+      complete()
+      engine.dispose()
+    }
+    expect(liveBitmap.close).toHaveBeenCalledOnce()
+    expect(engine.getRenderMetrics().rockPbrGpuBytes).toBe(0)
+  }, 15_000)
 
   it('cancels an in-flight GM build on clear even without a caller signal', async () => {
     vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
@@ -4265,7 +4491,8 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
   it('reads finite frame and memory counters from renderer.info on each request', () => {
     const { engine, renderer } = createTestEngine({ quality: 'high' })
     try {
-      expect(engine.getRenderMetrics()).toEqual({ frame: 0, propCount: 0, drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
+      expect(engine.getRenderMetrics()).toEqual({ frame: 0, propCount: 0, drawCalls: 0, triangles: 0, geometries: 0, textures: 0,
+        rockPbrGpuBytes: 0, quality: 'high' })
       Object.assign(renderer.info.render, { frame: 9, calls: 31, triangles: 2051 })
       Object.assign(renderer.info.memory, { geometries: 11, textures: 7 })
       const { quality, grass, fluid, volumetricFog, refining, effects, ...metrics } = engine.getRenderMetrics()
@@ -4275,12 +4502,13 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
       expect(fluid).toBeUndefined()
       expect(volumetricFog).toBeUndefined()
       expect(refining).toBeUndefined()
-      expect(metrics).toEqual({ frame: 9, propCount: 0, drawCalls: 31, triangles: 2051, geometries: 11, textures: 7 })
+      expect(metrics).toEqual({ frame: 9, propCount: 0, drawCalls: 31, triangles: 2051, geometries: 11, textures: 7, rockPbrGpuBytes: 0 })
       expect(Object.values(metrics).every(value => Number.isFinite(value) && value >= 0)).toBe(true)
     } finally {
       engine.dispose()
     }
-    expect(engine.getRenderMetrics()).toEqual({ frame: 0, propCount: 0, drawCalls: 0, triangles: 0, geometries: 0, textures: 0, quality: 'high' })
+    expect(engine.getRenderMetrics()).toEqual({ frame: 0, propCount: 0, drawCalls: 0, triangles: 0, geometries: 0, textures: 0,
+      rockPbrGpuBytes: 0, quality: 'high' })
   })
 
   it('applies the same wall occlusion to a replacement mesh arriving after the first frame', () => {
@@ -4360,6 +4588,50 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
 })
 
 describe('SceneweaveThreeEngine wall render batches', () => {
+  it('skips every ecology descendant and caster in clay and restores their original visibility', () => {
+    const { engine, renderer, frame } = createTestEngine({ interactive: true })
+    const root = new THREE.Group()
+    const geometry = new THREE.BoxGeometry(), material = new THREE.MeshStandardMaterial()
+    const groups = [new THREE.Group(), new THREE.Group(), new THREE.Group(), new THREE.Group()]
+    groups[0].name = 'edge-ecology'
+    groups[1].userData.edgeEcology = true
+    groups[2].name = 'hanging-roots'
+    groups[3].name = 'hanging-root-leaves'
+    const parts = groups.map(group => {
+      const part = new THREE.Mesh(geometry, material)
+      part.castShadow = true
+      root.add(group.add(new THREE.Group().add(part)))
+      return part
+    })
+    const hidden = new THREE.Mesh(geometry, material)
+    hidden.visible = false
+    groups[0].add(hidden)
+    engine.registerLayer(({ scene }) => {
+      scene.add(root)
+      return { preservesStaticMeshes: true, sync() {}, dispose() { root.removeFromParent() } }
+    })
+    try {
+      engine.loadView(fixtureView(), mockPack())
+      const visibleCasters = () => {
+        const casters: THREE.Object3D[] = []
+        root.traverseVisible(node => { if (node.castShadow) casters.push(node) })
+        return casters
+      }
+      renderer.render.mockImplementationOnce(() => expect(visibleCasters()).toEqual([]))
+      engine.setClayInspectionMode(true)
+      expect(visibleCasters()).toEqual(parts)
+      renderer.render.mockImplementationOnce(() => expect(visibleCasters()).toEqual([]))
+      frame(16)
+      engine.setClayInspectionMode(false)
+      expect(visibleCasters()).toEqual(parts)
+      expect(hidden.visible).toBe(false)
+    } finally {
+      engine.dispose()
+      material.dispose()
+      geometry.dispose()
+    }
+  })
+
   it('compacts opaque clay draws while keeping the original heightfield instance batches', () => {
     const { engine, renderer, frame } = createTestEngine({ interactive: true })
     renderer.extensions.has.mockImplementation(extension => extension === 'WEBGL_multi_draw')

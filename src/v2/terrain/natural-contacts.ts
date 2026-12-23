@@ -22,7 +22,7 @@ const groundBiomes: Partial<Record<MaterialCategory, NaturalBiomeV2>> = {
   'ground-loam': 'mud', 'dirt-floor': 'mud',
 }
 
-function areaBiome(area: TerrainAreaV2): NaturalBiomeV2 | undefined {
+export function areaBiome(area: TerrainAreaV2): NaturalBiomeV2 | undefined {
   const biome = groundBiomes[area.material]
   if (biome && (area.fluidContact === 'sand' || area.fluidContact === 'rock')) return area.fluidContact
   return biome

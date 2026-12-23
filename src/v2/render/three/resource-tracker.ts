@@ -3,6 +3,7 @@ import type { Object3D } from 'three'
 import { releaseMaterial } from './material-link.js'
 
 type Drawable = Object3D & { geometry?: BufferGeometry; material?: Material | Material[] }
+let staticBuildDepth = 0
 
 function eachTexture(material: Material, visit: (texture: Texture) => void) {
   for (const value of Object.values(material)) if (value instanceof Texture) visit(value)
@@ -15,12 +16,20 @@ function eachTexture(material: Material, visit: (texture: Texture) => void) {
 }
 
 export class ResourceTracker {
+  /** A static scene still resolves authored maps and owns its geometry. */
+  static buildStatic<T>(build: () => T): T {
+    staticBuildDepth++
+    try { return build() } finally { staticBuildDepth-- }
+  }
+
+  readonly staticScene = staticBuildDepth > 0
   private readonly geometries = new Set<BufferGeometry>()
   private readonly materials = new Set<Material>()
   private readonly textures = new Set<Texture>()
   private readonly sharedTextures = new Set<Texture>()
   private readonly instances = new Set<InstancedMesh>()
   private readonly skeletons = new Set<SkinnedMesh['skeleton']>()
+  private readonly disposeCallbacks = new Set<() => void>()
   private disposed = false
   private cleanup?: Generator<void>
 
@@ -51,6 +60,10 @@ export class ResourceTracker {
   /** A render proxy borrows its material and geometry from its source. */
   trackInstance(mesh: InstancedMesh): void {
     this.instances.add(mesh)
+  }
+
+  collectInstances(target: Set<InstancedMesh>): void {
+    for (const mesh of this.instances) target.add(mesh)
   }
 
   trackGeometry<T extends BufferGeometry>(geometry: T): T {
@@ -84,6 +97,12 @@ export class ResourceTracker {
 
   isDisposed(): boolean {
     return this.disposed
+  }
+
+  /** Cancel asynchronous owners as soon as retirement starts. */
+  onDispose(callback: () => void): void {
+    if (this.disposed) callback()
+    else this.disposeCallbacks.add(callback)
   }
 
   /** Upper bound for retaining packed terrain buffers. Shared pack maps
@@ -163,9 +182,17 @@ export class ResourceTracker {
 
   /** Reject late model completions immediately, even when releasing the
    * GPU allocations over several frames. Reentrant callers share one job. */
-  beginDisposal(): Generator<void> {
+  beginDisposal(releaseTexturesNow = false): Generator<void> {
+    if (this.cleanup) return this.cleanup
     this.disposed = true
-    return this.cleanup ??= this.release()
+    const cleanup = this.cleanup = this.release()
+    for (const callback of this.disposeCallbacks) callback()
+    this.disposeCallbacks.clear()
+    if (releaseTexturesNow) {
+      const textures = this.releaseTextures()
+      while (!textures.next().done) { /* release before uploading the replacement */ }
+    }
+    return cleanup
   }
 
   private *release(): Generator<void> {
@@ -179,8 +206,18 @@ export class ResourceTracker {
         if (++count % (group === this.instances ? 8 : 64) === 0) yield
       }
     }
+    yield* this.releaseTextures()
+    this.instances.clear()
+    this.skeletons.clear()
+    this.geometries.clear()
+    this.materials.clear()
+    this.sharedTextures.clear()
+  }
+
+  private *releaseTextures(): Generator<void> {
     const sharedImages = new Set([...this.sharedTextures].map(texture => texture.image))
     const bitmaps = new Set<ImageBitmap>()
+    let count = 0
     for (const texture of this.textures) {
       const image: unknown = texture.image
       if (typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap && !sharedImages.has(image)) bitmaps.add(image)
@@ -188,12 +225,7 @@ export class ResourceTracker {
       if (++count % 64 === 0) yield
     }
     for (const bitmap of bitmaps) bitmap.close()
-    this.instances.clear()
-    this.skeletons.clear()
-    this.geometries.clear()
-    this.materials.clear()
     this.textures.clear()
-    this.sharedTextures.clear()
   }
 
   getStats(): { geometries: number; materials: number; textures: number } {

@@ -1,4 +1,4 @@
-import type { BufferGeometry, Material, Object3D } from 'three'
+import type { BufferAttribute, BufferGeometry, InterleavedBufferAttribute, Material, Object3D } from 'three'
 import { indexStaticGeometry, normalizeExportNormals } from './glb-index.js'
 import { exportTextures } from './glb-textures.js'
 import { packStaticGlb } from './glb-packing.js'
@@ -6,17 +6,14 @@ import type { StaticGlbOptions } from './glb-plugin.js'
 
 const helperNames = new Set(['sky-dome', 'selection-ring', 'water-selection', 'weather-rain', 'weather-snow', 'gm-privacy-overlay'])
 
-function boundedRockColors(geometry: BufferGeometry) {
-  const color = geometry.getAttribute('color')
-  if (!color) return geometry
-  let copy: BufferGeometry | undefined
+function boundRockColors(color: BufferAttribute | InterleavedBufferAttribute, copy: () => BufferAttribute | InterleavedBufferAttribute) {
+  let bounded: ReturnType<typeof copy> | undefined
   for (let i = 0; i < color.count; i++) for (let k = 0; k < color.itemSize; k++) {
     const value = color.getComponent(i, k)
     if (value >= 0 && value <= 1) continue
-    copy ??= geometry.clone()
-    copy.getAttribute('color').setComponent(i, k, value > 1 ? 1 : 0)
+    bounded ??= copy()
+    bounded.setComponent(i, k, value > 1 ? 1 : 0)
   }
-  return copy ?? geometry
 }
 
 function isRenderHelper(node: Object3D): boolean {
@@ -31,7 +28,7 @@ export async function exportThreeGroupToGlb(root: Object3D, options: StaticGlbOp
     import('three/addons/utils/SkeletonUtils.js'),
     import('three'),
   ])
-  const { Mesh, Scene } = three
+  const { InstancedMesh, Mesh, Scene } = three
   // Clone the hierarchy with remapped skeletons while sharing its mesh resources.
   let exportRoot = root.visible && !isRenderHelper(root) ? clone(root) : new Scene()
   let coverMaterial: Material | undefined
@@ -41,9 +38,26 @@ export async function exportThreeGroupToGlb(root: Object3D, options: StaticGlbOp
   const indexed = new Map<BufferGeometry, BufferGeometry>()
   const rockGeometry = new Map<BufferGeometry, BufferGeometry>()
   const groupedGeometry = new Map<BufferGeometry, BufferGeometry>()
+  const ecologyGeometry = new Map<BufferGeometry, BufferGeometry>()
+  function prepareEcologyGeometry(node: Object3D) {
+    if (!(node instanceof Mesh) || !node.geometry.hasAttribute('aEcoWind')) return
+    const source: BufferGeometry = node.geometry
+    let geometry = ecologyGeometry.get(source)
+    if (!geometry) {
+      geometry = source.clone()
+      for (const name of Object.keys(geometry.attributes)) if (name.startsWith('aEco')) geometry.deleteAttribute(name)
+      // The positions are already in their rest pose. Include the full static
+      // silhouette before clipping, even if this source used a reduced draw range.
+      geometry.setDrawRange(0, Infinity)
+      staticGeometry.add(geometry)
+      ecologyGeometry.set(source, geometry)
+    }
+    node.geometry = geometry
+  }
   function prepareNode(node: Object3D) {
     if (node instanceof Mesh) {
-      const rock = node.userData.rockSurface === true
+      const rockMass = node instanceof InstancedMesh && node.parent?.name === 'rock-masses'
+      const rock = node.userData.rockSurface === true || rockMass
       const defaultRock = rock && !node.userData.naturalSurface && node.geometry.hasAttribute('uv')
       const prepare = (material: Material) => textures.prepare(material, defaultRock)
       node.material = Array.isArray(node.material) ? node.material.map(prepare) : prepare(node.material)
@@ -51,11 +65,20 @@ export async function exportThreeGroupToGlb(root: Object3D, options: StaticGlbOp
         const source = node.geometry
         let geometry = rockGeometry.get(source)
         if (!geometry) {
-          geometry = boundedRockColors(source)
-          if (geometry !== source) staticGeometry.add(geometry)
-          rockGeometry.set(source, geometry)
+          const colors = source.getAttribute('color')
+          if (colors) boundRockColors(colors, () => {
+            const bounded = source.clone()
+            staticGeometry.add(bounded)
+            geometry = bounded
+            return bounded.getAttribute('color')
+          })
+          rockGeometry.set(source, geometry ??= source)
         }
         node.geometry = geometry
+        if (node instanceof InstancedMesh && node.instanceColor) {
+          const colors = node.instanceColor
+          boundRockColors(colors, () => node.instanceColor = colors.clone() as typeof colors)
+        }
       }
       // Playable water and distant extensions use the same flow attributes.
       // Keep baked colours, terrain UVs and PBR materials on the static mesh.
@@ -101,6 +124,12 @@ export async function exportThreeGroupToGlb(root: Object3D, options: StaticGlbOp
   }
 
   try {
+    exportRoot.traverse(node => {
+      if (isRenderHelper(node)) helpers.push(node)
+      else if (node.userData.fluidDecoration) node.visible = true
+    })
+    for (const node of helpers) node.removeFromParent()
+    exportRoot.traverseVisible(prepareEcologyGeometry)
     if (options.playerMasks?.length) {
       const { redactMaskedGeometry } = await import('./glb-privacy.js')
       const cover = redactMaskedGeometry(exportRoot, options.playerMasks, staticGeometry)
@@ -109,11 +138,6 @@ export async function exportThreeGroupToGlb(root: Object3D, options: StaticGlbOp
         exportRoot = new Scene().add(exportRoot, cover)
       }
     }
-    exportRoot.traverse(node => {
-      if (isRenderHelper(node)) helpers.push(node)
-      else if (node.userData.fluidDecoration) node.visible = true
-    })
-    for (const node of helpers) node.removeFromParent()
     exportRoot.traverseVisible(prepareNode)
     const result = await new GLTFExporter().parseAsync(exportRoot, {
       binary: true, onlyVisible: true, maxTextureSize: options.compact ? 512 : Infinity,

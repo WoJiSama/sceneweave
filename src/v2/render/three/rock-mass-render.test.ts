@@ -1,11 +1,19 @@
 import * as THREE from 'three'
+import { readFileSync } from 'node:fs'
+import { strFromU8, unzipSync } from 'fflate'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createBlankWorld, filterSceneForAudience, filterWorldForAudience, type WorldViewV2 } from '@sceneweave/core'
+import { createBlankWorld, filterSceneForAudience, filterWorldForAudience, parseWorldBlueprint,
+  type Audience, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
-import { compileRockMassPlan, type RockMassInstanceV3 } from '@sceneweave/terrain'
+import { compileRockMassPlan, planEdgeEcology, prepareSpatialScene, type EdgeEcologyPlanV3, type EdgeRunoffV3,
+  type RockMassInstanceV3 } from '@sceneweave/terrain'
 import { resolvePickHits3D, SceneweaveThreeEngine } from './engine.js'
 import * as archetypes from './rock-archetypes.js'
-import { mountRockMasses } from './rock-mass-render.js'
+import { bindRockMassScene, mountRockMasses, mountTerrainRocks } from './rock-mass-render.js'
+import { rockContactAtlas } from './rock-contact-atlas.js'
+import { getRockEcologyRunoffs, rockEcologyUniforms } from './rock-ecology.js'
+import { rockFinish } from './rock-finish.js'
+import { buildTerrain } from './terrain.js'
 import { makePackResolver } from './pack-context.js'
 import * as rockSurface from './rock-surface.js'
 import { ResourceTracker } from './resource-tracker.js'
@@ -14,12 +22,13 @@ import { SceneVisualPass } from './volumetric-fog.js'
 vi.mock('three', async importOriginal => ({ ...await importOriginal<typeof THREE>(), WebGLRenderer: vi.fn() }))
 vi.mock('@sceneweave/terrain', async importOriginal => {
   const terrain = await importOriginal<typeof import('@sceneweave/terrain')>()
-  return { ...terrain, compileRockMassPlan: vi.fn(terrain.compileRockMassPlan) }
+  return { ...terrain, compileRockMassPlan: vi.fn(terrain.compileRockMassPlan), planEdgeEcology: vi.fn(terrain.planEdgeEcology) }
 })
 
 afterEach(() => {
   vi.restoreAllMocks()
   vi.mocked(compileRockMassPlan).mockReset()
+  vi.mocked(planEdgeEcology).mockReset()
   vi.unstubAllGlobals()
 })
 
@@ -45,6 +54,25 @@ function slopeWorld() {
   return world
 }
 
+function publishedScene(name: string, audience: Audience) {
+  const zip = readFileSync(new URL(`../../../../public/assets/home-scenes/projects/${name}.sceneweave2.zip`, import.meta.url))
+  const doc = parseWorldBlueprint(strFromU8(unzipSync(zip)['world.json']))
+  return prepareSpatialScene(filterSceneForAudience(doc, audience))
+}
+
+function mountedSlot(view: WorldViewV2, tracker: ResourceTracker) {
+  const atlas = rockContactAtlas(view,tracker)!
+  const { data, width, height, depth } = atlas.swRockContact.value.image
+  const rect = atlas.swRockContactRect.value
+  expect(depth).toBe(4)
+  return ({ x, y }: PointMm) => {
+    const col = Math.floor((x / 1000 - rect.x) * rect.z * width)
+    const row = Math.floor((y / 1000 - rect.y) * rect.w * height)
+    const alpha = data![4 * (row * width + col) + 3]
+    return Math.min(alpha,255-alpha)
+  }
+}
+
 function buildTestEngine() {
   let animate: FrameRequestCallback
   const browser = { devicePixelRatio: 1, requestAnimationFrame: (fn: FrameRequestCallback) => { animate = fn; return 1 },
@@ -55,7 +83,7 @@ function buildTestEngine() {
     toDataURL: vi.fn(() => 'data:image/png;base64,') })
   const container = { ownerDocument, clientWidth: 800, clientHeight: 600, appendChild: vi.fn() } as unknown as HTMLElement
   const renderer = {
-    domElement, extensions: { has: () => true }, renderLists: { dispose: vi.fn() },
+    domElement, initTexture: vi.fn(), extensions: { has: () => true }, renderLists: { dispose: vi.fn() },
     shadowMap: { enabled: false, type: THREE.BasicShadowMap, autoUpdate: false, needsUpdate: false },
     toneMappingExposure: 1, setSize: vi.fn(), getPixelRatio: () => 1, setPixelRatio: vi.fn(), getRenderTarget: () => null,
     getContext: () => ({ getInternalformatParameter: () => Int32Array.of(4) }),
@@ -66,7 +94,137 @@ function buildTestEngine() {
   return { engine: new SceneweaveThreeEngine(container, { interactive: true }), renderer, composite, frame: () => animate(0) }
 }
 
+describe('mounted rock ecology', () => {
+  it('hands off crowded host pockets and independent spray before binding the player atlas', () => {
+    const scene = filterSceneForAudience(createBlankWorld({ widthMm: 20000, heightMm: 10000 }), 'player')
+    const view = scene.floors[0], tracker = new ResourceTracker()
+    view.floor = { ...view.floor, terrainDomain: 'patches' }
+    const point = (x: number) => ({ x, y: 5000 })
+    const first: EdgeRunoffV3 = { id: 'head', hostId: 'right', pocketId: 'crown', sourceKind: 'cascade',
+      ecologyClass: 'lush', centerMm: point(10000), crownElevationMm: 8000, radiusMm: 1000, reachMm: 2000,
+      intensity: .1, activeSpray: false, mossRgb: [.08,.16,.05] }
+    const spray: EdgeRunoffV3 = { ...first, id: 'spray', pocketId: 'spill', activeSpray: true,
+      sourceKind: 'spray', centerMm: point(14000), intensity: .9 }
+    const runoffs = Array.from({ length: 34 }, (_, i) => ({ ...first, id: 'main-' + i, hostId: 'main',
+      sourceKind: 'pocket' as const, centerMm: point(2000), intensity: 1 }))
+    vi.mocked(planEdgeEcology).mockReturnValueOnce({
+      sourceId: view.sourceId, floorId: view.floor.id, audience: view.audience, pockets: [], cascades: [],
+      runoffs: [...runoffs,first,{ ...first, id: 'left', hostId: 'left', sourceKind: 'pocket', centerMm: point(6000) }],
+      sprayRunoffs: [spray,{ ...spray, id: 'private', centerMm: point(18000), intensity: 1 }],
+      needsBotanicalAtlas: false, signature: 'multi-host', rejectedCount: 0,
+    })
+    const cover = { id: 'below', floorId: view.floor.id, holesMm: [], bottomElevationMm: 5500, topElevationMm: 6000,
+      outerMm: [{x:17000,y:4000},{x:19000,y:4000},{x:19000,y:6000},{x:17000,y:6000}] }
+    try {
+      mountTerrainRocks(new THREE.Group(),view,{ ...scene, privacyVolumes: [cover] },vi.fn(),tracker,'high','pure-3d',{})
+      const slot = mountedSlot(view,tracker)
+      expect([10000,2000,6000,14000,18000].map(x => slot(point(x)))).toEqual([1,2,3,65,0])
+      expect(rockEcologyUniforms(tracker,view).swRockEcoFlags.value.toArray()).toEqual([33,32,0,0])
+      expect(getRockEcologyRunoffs(tracker,view).filter(r => r.activeSpray)).toEqual([spray])
+    } finally { tracker.disposeAll() }
+  })
+
+  it.each(['player','gm'] as const)('encodes both Sky Island waterfall lips and every right-island cascade for %s', audience => {
+    const scene = publishedScene('sky-island',audience)
+    const view = scene.floors.find(v => v.floor.terrainDomain === 'patches')!
+    const tracker = new ResourceTracker(), pack = createFantasyMedievalPack()
+    vi.spyOn(pack,'getSurfaceMaterial').mockReturnValue({ color: '#929295', roughness: .82, metalness: 0 })
+    try {
+      bindRockMassScene(view,scene)
+      const { group } = buildTerrain(view,pack,tracker,'pure-3d',false,undefined,'high')
+      const plan: EdgeEcologyPlanV3 = vi.mocked(planEdgeEcology).mock.results[0].value
+      const registered = getRockEcologyRunoffs(tracker,view), slot = mountedSlot(view,tracker)
+      const uniforms = rockEcologyUniforms(tracker,view)
+      const fall = view.spills!.find(s => s.sourceAreaId === 'area-149')!
+      const spray = registered.filter(r => r.activeSpray)
+      expect(spray.length).toBeGreaterThanOrEqual(2)
+      expect(new Set(fall.edgeMm.map(slot)).size).toBe(2)
+      for (const lip of fall.edgeMm) {
+        const q = slot(lip)
+        expect(q).toBeGreaterThanOrEqual(65)
+        expect(q).toBeLessThanOrEqual(96)
+        const r = spray[q-65]
+        expect(r).toMatchObject({ sourceKind: 'spray', crownElevationMm: fall.sourceElevationMm })
+        expect(plan.sprayRunoffs).toContainEqual(r)
+        expect(Math.hypot(lip.x-r.centerMm.x,lip.y-r.centerMm.y)).toBeLessThan(r.radiusMm)
+        expect(uniforms.swRockEcoMeta.value[q-1].z).toBe(2)
+      }
+      const heads = plan.cascades.filter(c => c.hostId === 'area-148')
+      const front = heads.filter(c => c.branches.find(b => b.primary)!.stations[0].outward.y > .5)
+      expect(front.length).toBeGreaterThanOrEqual(3)
+      for (const head of heads) {
+        const r = registered.find(r => r.pocketId === head.pocketId)!
+        expect(r).toMatchObject({ hostId: head.hostId, sourceKind: 'cascade', activeSpray: false, ecologyClass: 'lush' })
+        const q = slot(r.centerMm)
+        expect(q).toBeGreaterThanOrEqual(1)
+        expect(q).toBeLessThanOrEqual(32)
+        expect(registered[q-1]).toBe(r)
+      }
+      const faces = group.children.filter(m => m.name === 'floating-rock')
+      const materials = new Set(faces.map(m => (m as THREE.Mesh).material as THREE.MeshStandardMaterial))
+      expect(new Set(faces.map(m => m.userData.terrainId)).size).toBe(3)
+      expect(materials.size).toBe(2)
+      for (const material of materials) {
+        const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as Parameters<typeof material.onBeforeCompile>[0]
+        material.onBeforeCompile(shader,{} as THREE.WebGLRenderer)
+        expect(shader.uniforms.swRockContact).toBe(rockContactAtlas(view,tracker)!.swRockContact)
+        expect(shader.uniforms.swRockEcoMeta).toBe(uniforms.swRockEcoMeta)
+      }
+    } finally { tracker.disposeAll(); pack.disposeTextures?.() }
+  }, 20000)
+
+  it.each([['canyon-city','dry'],['cliff-fortress','coastal']] as const)('keeps %s exclusively in the hardy range', (name, biome) => {
+    const scene = publishedScene(name,'player'), view = scene.floors.find(v => v.escarpments?.length)!
+    const tracker = new ResourceTracker(), pack = createFantasyMedievalPack()
+    vi.spyOn(pack,'getSurfaceMaterial').mockReturnValue({ color: '#929295', roughness: .82, metalness: 0 })
+    try {
+      bindRockMassScene(view,scene)
+      buildTerrain(view,pack,tracker,'pure-3d',false,undefined,'high')
+      const records = getRockEcologyRunoffs(tracker,view), slot = mountedSlot(view,tracker)
+      expect(records.length).toBeGreaterThan(0)
+      const flags = rockEcologyUniforms(tracker,view).swRockEcoFlags.value
+      expect(flags.toArray()).toEqual([records.length,0,biome === 'dry' ? records.length : 0,biome === 'coastal' ? records.length : 0])
+      for (const r of records) {
+        expect(r).toMatchObject({ ecologyClass: biome, activeSpray: false })
+        expect(slot(r.centerMm)).toBeGreaterThanOrEqual(33)
+        expect(slot(r.centerMm)).toBeLessThanOrEqual(64)
+      }
+    } finally { tracker.disposeAll(); pack.disposeTextures?.() }
+  }, 20000)
+})
+
 describe('instanced rock masses', () => {
+  it('preserves the unsplit Sky Island triangle allocation and matches each mounted host', () => {
+    const scene = publishedScene('sky-island','player')
+    const view = scene.floors.find(v => v.floor.terrainDomain === 'patches')!
+    const tracker = new ResourceTracker(), pack = createFantasyMedievalPack()
+    vi.spyOn(pack, 'getSurfaceMaterial').mockReturnValue({ color: '#929295', roughness: .82, metalness: 0 })
+    try {
+      bindRockMassScene(view, scene)
+      const expected = new Map(compileRockMassPlan(view,scene).instances.map(i => [i.hostId, i.lithology]))
+      const baseline = new THREE.Group(), material = tracker.trackMaterial(new THREE.MeshStandardMaterial())
+      mountRockMasses(baseline,view,scene,() => pack,tracker,'high','pure-3d',() => ({ material, repeat: [1,1] }))
+      const { group } = buildTerrain(view,pack,tracker,'pure-3d',false,undefined,'high')
+      const draws = (root: THREE.Group) => root.getObjectByName('rock-masses')!.children as THREE.InstancedMesh[]
+      const triangles = (meshes: THREE.InstancedMesh[]) => meshes.reduce((n, m) => n + m.geometry.index!.count*m.count/3, 0)
+      const mounts = draws(group)
+      expect(triangles(mounts)).toBe(triangles(draws(baseline)))
+      expect(triangles(mounts)).toBe(179304)
+      const blocks = mounts.filter(m => m.name === 'fissured-block')
+      expect(triangles(blocks)).toBe(99584)
+      expect(blocks.filter(m => m.geometry.index!.count / 3 === 1048).reduce((n,m) => n + m.count,0)).toBe(8)
+      const hosts = new Map(group.children.filter(m => m.name === 'floating-rock')
+        .map(m => [m.userData.terrainId, (m as THREE.Mesh).material as THREE.MeshStandardMaterial]))
+      expect(hosts.size).toBe(3)
+      expect(new Set(hosts.values()).size).toBe(2)
+      for (const [id, host] of hosts) expect(rockFinish(host)?.lithology).toBe(expected.get(id))
+      for (const batch of mounts) {
+        expect(batch.castShadow).toBe(true)
+        for (const { id } of batch.userData.rockMassHosts ?? []) expect(batch.material).toBe(hosts.get(id))
+      }
+    } finally { tracker.disposeAll(); pack.disposeTextures?.() }
+  }, 20000)
+
   it.each([false, true])('leaves resources untouched for an empty plan, with a possible host: %s', eligible => {
     const scene = filterSceneForAudience(eligible ? slopeWorld() : createBlankWorld(), 'player'), view = scene.floors[0]
     usePlan(view, [])
@@ -111,15 +269,18 @@ describe('instanced rock masses', () => {
         material: r.hostId === painted.hostId ? paint : material, repeat: [2, 2],
       }))
       const meshes = root.getObjectByName('rock-masses')!.children as THREE.InstancedMesh[]
-      const [structures, debris] = meshes
+      const structures = meshes.find(m => m.count === 3)!
+      const debris = meshes.find(m => !m.userData.rockMassHosts)!
+      const paintedBatch = meshes.find(m => m.material === paint)!
       expect(meshes.map(m => m.count)).toEqual([3, 1, 1])
       expect(build).toHaveBeenCalledExactlyOnceWith('sedimentary-pillar', 'low')
       expect(attach.mock.calls.map(([finish]) => finish)).toEqual([material, paint])
       expect(computeBounds).toHaveBeenCalledTimes(meshes.length)
       expect(meshes.every(m => m.geometry === box && m.frustumCulled && m.receiveShadow)).toBe(true)
-      expect([structures.material, meshes[2].material]).toEqual([material, paint])
+      expect([structures.material, debris.material, paintedBatch.material]).toEqual([material, material, paint])
+      expect(paintedBatch.userData.rockMassHosts).toEqual([{ kind: 'escarpment', id: painted.hostId }])
       expect(material.vertexColors).toBe(true)
-      expect([structures.castShadow, debris.castShadow]).toEqual([true, false])
+      expect([structures.castShadow, debris.castShadow, paintedBatch.castShadow]).toEqual([true, false, true])
       expect(structures.userData.rockMassHosts).toEqual([
         { kind: 'escarpment', id: 'cliff-a' }, { kind: 'terrain-area', id: 'island' }, { kind: 'escarpment', id: 'cliff-a' },
       ])
@@ -239,7 +400,8 @@ describe('instanced rock masses', () => {
     const tracker = new ResourceTracker(), root = new THREE.Group()
     const material = tracker.trackMaterial(new THREE.MeshStandardMaterial())
     try {
-      mountRockMasses(root, view, undefined, vi.fn(), tracker, 'high', 'pure-3d', () => ({ material, repeat: [1, 1] }))
+      root.position.set(1.25, .5, -.75)
+      const surfaces = mountRockMasses(root, view, undefined, vi.fn(), tracker, 'high', 'pure-3d', () => ({ material, repeat: [1, 1] }))
       const batches = root.getObjectByName('rock-masses')!.children as THREE.InstancedMesh[]
       expect(batches).toHaveLength(2)
       const [fine, coarse] = batches
@@ -250,6 +412,51 @@ describe('instanced rock masses', () => {
       const matrix = new THREE.Matrix4()
       fine.getMatrixAt(0, matrix)
       expect(new THREE.Vector3().setFromMatrixScale(matrix).toArray()).toEqual([12, 8, 6].map(x => expect.closeTo(x)))
+      expect(surfaces).toMatchObject({ sourceId: view.sourceId, floorId: view.floor.id, audience: 'gm', quality: 'high' })
+      expect(surfaces.meshes).toHaveLength(instances.length)
+      const first = surfaces.meshes[0]
+      expect(first).toMatchObject({ id: 'rock-307', hostId: 'cliff-a', hostKind: 'escarpment' })
+      expect(first.indices).toEqual(fine.geometry.index!.array)
+      expect(first.indices).not.toBe(fine.geometry.index!.array)
+      expect(surfaces.meshes[fine.count].indices).toEqual(coarse.geometry.index!.array)
+      fine.updateWorldMatrix(true, false)
+      matrix.premultiply(fine.matrixWorld)
+      const p = new THREE.Vector3()
+      const vertices = fine.geometry.getAttribute('position')
+      const exact = Array.from({ length: vertices.count }, (_, i) => {
+        p.fromBufferAttribute(vertices, i).applyMatrix4(matrix)
+        return [p.x, p.z, p.y].map(metres => Math.round(metres * 1000))
+      })
+      expect(Array.from(first.positionsMm)).toEqual(exact.flat())
+      expect(first.boundsMm).toEqual({
+        minX: Math.min(...exact.map(p => p[0])), maxX: Math.max(...exact.map(p => p[0])),
+        minY: Math.min(...exact.map(p => p[1])), maxY: Math.max(...exact.map(p => p[1])),
+        minElevationMm: Math.min(...exact.map(p => p[2])), maxElevationMm: Math.max(...exact.map(p => p[2])),
+      })
+    } finally { tracker.disposeAll() }
+  })
+
+  it('charges both finishes returned by an external resolver to the original rock cohort', () => {
+    const view = filterWorldForAudience(slopeWorld(), 'gm')
+    const instances = Array.from({ length: 312 }, (_, i) => instance(view, {
+      id: 'block-' + i, hostId: i < 88 ? 'host-a' : 'host-b', archetype: 'fissured-block',
+      lithology: i < 88 ? 'basalt' : 'granite', scaleM: i >= 304 ? [6, 3, 4] : [2, 1, 3],
+    }))
+    usePlan(view, instances)
+    const tracker = new ResourceTracker(), root = new THREE.Group()
+    const a = tracker.trackMaterial(new THREE.MeshStandardMaterial())
+    const b = tracker.trackMaterial(new THREE.MeshStandardMaterial())
+    try {
+      mountRockMasses(root, view, undefined, vi.fn(), tracker, 'high', 'pure-3d', rock => ({
+        material: rock.lithology === 'basalt' ? a : b, repeat: [1, 1],
+      }))
+      const draws = root.getObjectByName('rock-masses')!.children as THREE.InstancedMesh[]
+      expect([rockFinish(a)?.lithology, rockFinish(b)?.lithology]).toEqual(['basalt', 'granite'])
+      expect(draws.reduce((sum, mesh) => sum + mesh.geometry.index!.count * mesh.count / 3, 0)).toBe(99584)
+      expect(draws.find(m => m.geometry.index!.count === 1048 * 3)).toMatchObject({ count: 8, material: b })
+      for (const mesh of draws) expect(mesh.userData.rockMassHosts).toEqual(Array(mesh.count).fill({
+        kind: 'escarpment', id: mesh.material === a ? 'host-a' : 'host-b',
+      }))
     } finally { tracker.disposeAll() }
   })
 
@@ -389,6 +596,8 @@ describe('clay inspection', () => {
         const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as Parameters<typeof clay.onBeforeCompile>[0]
         clay.onBeforeCompile(shader, renderer as unknown as THREE.WebGLRenderer)
         expect(shader.vertexShader).toContain('vColor = vec4(1.0);')
+        expect(shader.fragmentShader).toBe(THREE.ShaderLib.standard.fragmentShader)
+        expect(shader.uniforms.swRockEcoTint).toBeUndefined()
       })
       engine.setClayInspectionMode(true)
       expect(composite).not.toHaveBeenCalled()

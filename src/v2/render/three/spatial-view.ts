@@ -1,8 +1,8 @@
 import * as THREE from 'three'
 import { isLayerHidden, sameJsonValue, type PointMm, type SpatialQueryV2, type WorldPointMm, type WorldViewV2 } from '@sceneweave/core'
-import { bindGeologyToView, geologyForView, hasRockMassHosts, type RoofShelter } from '@sceneweave/terrain'
+import { bindGeologyToView, geologyForView, type RoofShelter } from '@sceneweave/terrain'
 import type { ThemePackLoadOptions } from './pack-context.js'
-import { bindRockMassScene } from './rock-mass-render.js'
+import { bindRockMassScene, hasEdgeEcologyHost } from './rock-mass-render.js'
 import { spatialRoofShelter } from './weather-shelter.js'
 
 type Context = NonNullable<ThemePackLoadOptions['spatial']>
@@ -48,13 +48,14 @@ export function spatialEdit(a: Context, b: Context, floorId: string) {
     || a.scene.sourceId !== b.scene.sourceId || a.scene.audience !== b.scene.audience) return
   if (a.scene === b.scene) return 'same'
   const p = a.scene, q = b.scene
-  if (p.floors.length !== q.floors.length || !sameJsonValue(p.privacyVolumes, q.privacyVolumes)) return
+  if (p.floors.length !== q.floors.length || !sameJsonValue(p.privacyVolumes, q.privacyVolumes) ||
+    !sameJsonValue(p.escarpments, q.escarpments)) return
   const environment = !sameJsonValue(p.environment, q.environment)
   if (environment && (p.environment.globalWaterLevelMm !== q.environment.globalWaterLevelMm
     || p.environment.stageMode !== q.environment.stageMode || !sameJsonValue(p.environment.landscape, q.environment.landscape))) return
   if ((!sameJsonValue(p.cameraViewpoints, q.cameraViewpoints) ||
     environment && !sameJsonValue(p.environment.sky?.lowClouds, q.environment.sky?.lowClouds)) &&
-    (p.floors.some(hasRockMassHosts) || q.floors.some(hasRockMassHosts))) return
+    (p.floors.some(hasEdgeEcologyHost) || q.floors.some(hasEdgeEcologyHost))) return
   const shells = !sameJsonValue(p.enclosures, q.enclosures)
   const cuts = !sameJsonValue(p.excavations, q.excavations)
   let props = false
@@ -68,6 +69,9 @@ export function spatialEdit(a: Context, b: Context, floorId: string) {
       ...(main && { props: after.props, notes: after.notes, lights: after.lights, ...(cuts && { excavations: after.excavations }) }) }, after)) return
     if (main && !sameJsonValue(before.lights, after.lights)) props = true
   }
+  // Any floor can contribute headroom, shelter or a runoff source to another
+  // floor's ecology, even in the single-floor projection.
+  if ((props || shells || cuts) && (p.floors.some(hasEdgeEcologyHost) || q.floors.some(hasEdgeEcologyHost))) return
   if (cuts) {
     // A cut can change a roof garden, foundation, spill, mounted light or
     // the ground height of a neighbour. Narrow the swap to the active

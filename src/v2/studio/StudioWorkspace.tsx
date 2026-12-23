@@ -651,7 +651,7 @@ async function exportGlb(view: WorldViewV2, surfaceMode: SurfaceTextureMode, qua
   const [{ exportThreeGroupToGlb }, { preloadBuiltinHeroModels, waitForArchitectureDetails }] = await Promise.all([
     import('@sceneweave/exporters/glb'), import('@sceneweave/render-three'),
   ])
-  const runtime = await startThree(document.createElement('div'), { surfaceTextureMode: surfaceMode, quality })
+  const runtime = await startThree(document.createElement('div'), { surfaceTextureMode: surfaceMode, quality, staticExport: true })
   try {
     const pack = await loadThreeThemePack(view.packId)
     runtime.registry.registerPack(pack)
@@ -1168,7 +1168,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const directOpen = preparing && viewMode === '3d' && startIn3D && !fromPlan.current && !outgoing
   const show2D = viewMode !== '3d' || (preparing && !directOpen)
   const keepThree = show3D || (warmScope === runtimeScope && !threeError)
-  const anticipating = keepThree && !show3D && !activeThreePack
+  const anticipating = keepThree && !show3D && !runtime
   const fading = outgoing?.scope === runtimeScope && animateMap && !preparing && !threeError &&
     viewMode !== 'split' && viewMode !== outgoing.pane ? outgoing.pane : undefined
   const ownsTerrain = activeFloor.terrainDomain !== 'none'
@@ -3523,8 +3523,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       onThreeSelection.current({ kind: picked.kind, id: picked.id }, picked, additive)
     },
   }, threePackId, signal))
-  // A passing cursor should not download Three or allocate a WebGL context.
-  // A deliberate hover can use the same hidden, paused view as a return trip.
+  // A deliberate hover can load Three and the theme into a paused canvas.
+  // Preparing the scene and its rock maps starts on entry to 3D.
   function anticipateView(next: StudioViewMode | null) {
     window.clearTimeout(warmTimer.current)
     if (!next || next === '2d' || keepThree || modal || threeError) return
@@ -3635,13 +3635,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         return
       }
       if (!cached) runtime.registry.registerPack(pack)
+      if (!show3D) return
       await prepareViewport(runtime.engine, pack, controller.signal)
       // Never unmount the plan in the middle of a pointer stroke.
       while (!cancelled && editor.current?.hasActiveGesture()) await new Promise(requestAnimationFrame)
       if (!cancelled) setReadyThree({ runtime, pack, scope: runtimeScope })
     }).catch((error: unknown) => { if (!cancelled) setThreeError(detail(error)) })
     return () => { cancelled = true; controller.abort() }
-  }, [keepThree, runtime, threePackId, activeThreePack, runtimeScope, waitingForPacks])
+  }, [keepThree, show3D, runtime, threePackId, activeThreePack, runtimeScope, waitingForPacks])
 
   useEffect(() => {
     if (!keepThree || !runtime || !neededPackIds.length) return
@@ -4140,9 +4141,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   async function capturePng() {
     const current = applied.current
-    if (!show3D || !current || current.view !== view || !threeHost.current) return null
-    const engineCanvas = threeHost.current.querySelector('canvas')
-    const dataUrl = current.runtime.engine.capturePng()
+    const host = threeHost.current
+    if (!show3D || !current || current.view !== view || !host) return null
+    const engine = current.runtime.engine
+    await engine.awaitReadyForCapture()
+    if (applied.current !== current || threeHost.current !== host) return null
+    const engineCanvas = host.querySelector('canvas')
+    const dataUrl = engine.capturePng()
     if (!engineCanvas || (!engineCanvas.style.filter && !sandTableLabels.current)) return dataUrl
     const output = document.createElement('canvas')
     output.width = engineCanvas.width

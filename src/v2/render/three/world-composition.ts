@@ -3,6 +3,7 @@ import { resolveVisuals, type SpatialQueryV2, type WorldViewV2 } from '@scenewea
 import { mapLight } from '@sceneweave/terrain'
 import type { ArchitectureScene, ThreeThemePack } from './architecture.js'
 import type { BuildSteps } from './build-steps.js'
+import { setEdgeEcologyFrame, type EdgeEcologyFrameV3 } from './edge-ecology-frame.js'
 import type { EffectFrame } from './effect-frame.js'
 import type { SurfaceTextureMode } from './engine.js'
 import type { EnvironmentAtlas } from './environment-atlas.js'
@@ -151,9 +152,14 @@ export class WorldComposition {
     return true
   }
 
+  *resourceTrackers(): Iterable<ResourceTracker> {
+    yield this.tracker
+    for (const { tracker, surfaces } of this.layers) yield* [tracker, surfaces.tracker, surfaces.structureTracker]
+  }
+
   stats() {
-    const total = this.tracker.getStats()
-    for (const layer of this.layers) for (const tracker of [layer.tracker, layer.surfaces.tracker, layer.surfaces.structureTracker]) {
+    const total = { geometries: 0, materials: 0, textures: 0 }
+    for (const tracker of this.resourceTrackers()) {
       const { geometries, materials, textures } = tracker.getStats()
       total.geometries += geometries
       total.materials += materials
@@ -173,6 +179,18 @@ export class WorldComposition {
       if (this.labelFloors[i]) this.labelFloors[i].view = view
       layer.surfaces.terrain.grass?.setSpatialShelter(view)
     })
+  }
+
+  updateEdgeEcology(frame: EdgeEcologyFrameV3): number {
+    if (this.retired || !this.group.visible) return 0
+    let maxSwayMm = 0
+    for (const { group, surfaces: { terrain, tracker } } of this.layers) {
+      const ecology = terrain.edgeEcology
+      if (!group.visible || !terrain.group.visible || !ecology?.group?.visible || !ecology.hasWindMotion) continue
+      setEdgeEcologyFrame(tracker, frame)
+      maxSwayMm = Math.max(maxSwayMm, ecology.maxSwayMm)
+    }
+    return maxSwayMm
   }
 
   update(camera: THREE.PerspectiveCamera, effect: EffectFrame, wind: THREE.Vector2, sway: number,

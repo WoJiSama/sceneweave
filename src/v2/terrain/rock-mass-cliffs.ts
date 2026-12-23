@@ -5,7 +5,7 @@ import {
 import { prepareCavity } from './excavation.js'
 import { advance, difference, dot, mix } from './fluid-geometry.js'
 import type { GeologyV2 } from './geology.js'
-import { cliffRail, fitCourse, fitPanels, railPoint, rise, type CliffBay, type CliffCourse, type CliffWindow } from './rock-mass-fit.js'
+import { cliffRail, fitCourse, fitPanels, railPoint, rise, visibleMouthAccent, type CliffBay, type CliffCourse, type CliffWindow } from './rock-mass-fit.js'
 import type { RockMassProtectionIndex } from './rock-mass-protection.js'
 import {
   ROCK_DEG, rockBeddingField, rockClamp, rockHash, rockNoise, rockShallowDip, type RockCandidate, type RockSizeMm,
@@ -194,7 +194,8 @@ function cliffCandidates(cliff: EscarpmentV2, geology: GeologyV2, out: RockCandi
               if (brow.length) return brow
               return fitPanels(rail, { ...course, archetype: 'weathered-shoulder' }, protection, attempt, window(b.shoulder), b.part)
             })
-            if (pieces.length) return pieces
+            // Filter after selection. Even [] is a final result, never a request for a replacement course.
+            if (pieces.length) return pieces.filter(visibleMouthAccent)
           }
           const pieces = fitCourse(rail, course, protection, attempt, coverage)
           // The first result owns a reserved slot. Additional pieces

@@ -4,10 +4,14 @@ import type { StaticPropBatches } from './static-prop-batches.js'
 import { compileMaterials, releaseMaterial } from './material-link.js'
 import { TreeShadowDepth } from './tree-shadow.js'
 import { stagePackLayers } from './pack-layers.js'
+import type { ResourceTracker } from './resource-tracker.js'
+import { collectRockCustomTextures } from './rock-pbr.js'
+import { uploadRockCustomTexture } from './rock-pbr-resources.js'
 
 interface WarmupOptions {
   pending?: THREE.Group
   upload?: boolean
+  rockTrackers?: readonly ResourceTracker[]
   refraction?: boolean
   background?: boolean
   /** The medium compositor owns fog, including for transparent surfaces. */
@@ -21,6 +25,8 @@ interface WarmupOptions {
   priority?: readonly THREE.Object3D[]
   stageOptics?: (samples: THREE.Group) => void
   target?: THREE.WebGLRenderTarget
+  /** A replacement can link its programs while the outgoing textures are live. */
+  programsOnly?: boolean
 }
 
 type Drawable = THREE.Mesh | THREE.Line | THREE.Points
@@ -33,8 +39,8 @@ type Candidate = { node: Drawable; sample: boolean; compileOnly: boolean }
  * Temporarily restrict its draw list for one synchronous draw at a time.
  */
 export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, linear: boolean,
-  { pending, upload = !pending, refraction, background = !!pending, spatial = false, nearby, tools, detail, residentSources,
-    priority, stageOptics, target: sharedTarget }: WarmupOptions = {}): BuildSteps<void> {
+  { pending, upload = !pending, rockTrackers, refraction, background = !!pending, spatial = false, nearby, tools, detail, residentSources,
+    priority, stageOptics, target: sharedTarget, programsOnly = false }: WarmupOptions = {}): BuildSteps<void> {
   const lights: THREE.Light[] = []
   const candidates: Candidate[] = [], transparent: Candidate[] = [], visible: Candidate[] = []
   const textures = new Set<THREE.Texture>()
@@ -47,7 +53,8 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
     if (!sample && !node.layers.test(camera.layers)) return
     if (node instanceof THREE.Light) lights.push(node)
     else if (node instanceof THREE.Mesh || node instanceof THREE.Line || node instanceof THREE.Points) {
-      if (!tool && !spatial && !node.castShadow && node.frustumCulled && !frustum.intersectsObject(node)) return
+      const ecology = node instanceof THREE.Mesh && node.geometry.hasAttribute('aEcoWind')
+      if (!tool && !spatial && !ecology && !node.castShadow && node.frustumCulled && !frustum.intersectsObject(node)) return
       if (node instanceof THREE.Points && node.geometry.drawRange.count === 0) return
       const assigned = Array.isArray(node.material) ? node.material : [node.material]
       const queue = spatial && inScene && (!node.frustumCulled || frustum.intersectsObject(node))
@@ -93,6 +100,15 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
   // An array may split two materials that looked identical with ordinary
   // samplers. Optics also captures the upstream key when it wraps a shader.
   if (!pending && upload) stagePackLayers(renderer, materials, textures)
+  const customTextures = new Set<THREE.Texture>()
+  for (const tracker of rockTrackers ?? []) {
+    for (const map of collectRockCustomTextures(tracker)) {
+      if (map.image && map.version && !map.isRenderTargetTexture) {
+        customTextures.add(map)
+        textures.delete(map)
+      }
+    }
+  }
   if (stageOptics) {
     const stage = new THREE.Group()
     stage.children = ordered.map(({ node }) => node)
@@ -147,12 +163,12 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       let failure: unknown
       // A texture upload can drain ANGLE's queued commands. Finish staging
       // maps before the broad link batch when the driver cannot poll links.
-      if (!parallel && spatial) yield* uploadMaps()
-      if (warmCount && (parallel || background || spatial || firstDraws > 0)) {
+      if (!programsOnly && !parallel && spatial) yield* uploadMaps()
+      const depthSamples = shadows.length ? Array.from(depths.values(), entry => entry.sample) : []
+      if (depthSamples.length || warmCount && (parallel || background || spatial || programsOnly || firstDraws > 0)) {
         const { children } = scene
         const groupSize = background ? 3 : spatial ? 12 : 6
-        const compile = [...objects.slice(0, firstDraws), ...(shadows.length ? Array.from(depths.values(), entry => entry.sample) : []),
-          ...objects.slice(firstDraws, warmCount)]
+        const compile = [...objects.slice(0, firstDraws), ...depthSamples, ...objects.slice(firstDraws, warmCount)]
         // Match the actual light budget, target colour space and instancing.
         // Poll without issuing the first draw (which asks for LINK_STATUS).
         for (let start = 0; start < compile.length; start += groupSize) {
@@ -188,9 +204,10 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       }
       // These uploads do not require a linked shader. Overlap their costly
       // image decode and mip generation with the parallel compile queue.
-      if (parallel || !spatial) yield* uploadMaps()
+      if (!programsOnly && (parallel || !spatial)) yield* uploadMaps()
       while (compiling) if (yield 'frame') break
       if (failure) throw failure
+      if (programsOnly) return
       const draws = compileOnly.size ? objects.filter(node => !compileOnly.has(node)) : objects
       warmCount = Math.max(0, warmCount - compileOnly.size)
       // Shader linking covers every distinct material above. A hidden warm
@@ -261,6 +278,10 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
     }
 
     function* uploadMaps(): BuildSteps<void> {
+      for (const map of customTextures) {
+        uploadRockCustomTexture(renderer, map)
+        yield
+      }
       for (const map of textures) {
         renderer.initTexture(map)
         yield
@@ -293,7 +314,9 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         node instanceof THREE.SkinnedMesh, node.geometry.attributes.color?.itemSize,
         ...Object.keys(node.geometry.attributes), ...keys].join('|')
       const m = node.material
-      const newDepth = prepareDepth && node instanceof THREE.Mesh && node.castShadow && m instanceof THREE.MeshStandardMaterial && collectDepth(node, m)
+      const ecologyDepth = node instanceof THREE.Mesh && node.customDepthMaterial?.userData.ecologyShadowDepth === true
+      const newDepth = (prepareDepth || ecologyDepth && renderer.shadowMap.enabled) && node instanceof THREE.Mesh &&
+        node.castShadow && m instanceof THREE.MeshStandardMaterial && collectDepth(node, m)
       if (!variants.has(key)) {
         variants.add(key)
         objects.push(node)
@@ -314,7 +337,8 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
 
     function collectDepth(node: THREE.Mesh, m: THREE.MeshStandardMaterial) {
       const custom = node.customDepthMaterial
-      if (custom && !(custom instanceof TreeShadowDepth)) return
+      if (custom && (!(custom instanceof THREE.MeshDepthMaterial) ||
+        !(custom instanceof TreeShadowDepth) && custom.userData.ecologyShadowDepth !== true)) return
       const instanced = node instanceof THREE.InstancedMesh
       const vsm = renderer.shadowMap.type === THREE.VSMShadowMap
       const side = m.shadowSide ?? (vsm || m.side === THREE.DoubleSide ? m.side : m.side === THREE.FrontSide ? THREE.BackSide : THREE.FrontSide)
@@ -325,7 +349,10 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       if (depths.has(slot)) return
       const depth = new THREE.MeshDepthMaterial({ depthPacking, side, alphaTest, map: m.map, alphaMap: m.alphaMap,
         displacementMap: m.displacementMap, displacementScale: m.displacementScale, displacementBias: m.displacementBias })
-      if (custom) depth.onBeforeCompile = custom.onBeforeCompile
+      if (custom) {
+        depth.onBeforeCompile = custom.onBeforeCompile
+        depth.customProgramCacheKey = () => custom.customProgramCacheKey()
+      }
       const sample = instanced ? new THREE.InstancedMesh(node.geometry, depth, 1) : new THREE.Mesh(node.geometry, depth)
       if (sample instanceof THREE.InstancedMesh && instanced && node.instanceColor) sample.setColorAt(0, new THREE.Color(1, 1, 1))
       depths.set(slot, { node, sample })

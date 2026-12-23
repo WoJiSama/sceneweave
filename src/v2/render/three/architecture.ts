@@ -23,6 +23,7 @@ import type { BuildingDetailMaterials } from './building-detail-meshes.js'
 import { type PackResolver } from './pack-context.js'
 import { updateSurfaceNormals } from './surface-normals.js'
 import type { ResourceTracker } from './resource-tracker.js'
+import { registerRockPreparation } from './rock-pbr-resources.js'
 import {
   addTownGables, addTownStoreys, addTownTerrace, planTownRooms, townOutline,
   type NeighbourRoofHeight, type TownArchContext, type TownPalette, type TownRoomPlan,
@@ -269,6 +270,7 @@ interface SurfaceTextureLoad {
   texture?: THREE.Texture
   onErrors?: (() => void)[]
   onLoads?: (() => void)[]
+  wait?: () => void
 }
 
 const surfaceTextures = new WeakMap<ResourceTracker, WeakMap<EmbeddedAssetV2, Map<string, SurfaceTextureLoad | null>>>()
@@ -293,21 +295,33 @@ export function loadEmbeddedSurfaceTexture(
   const repeatKey = repeat.join(',')
   const existing = variants.get(repeatKey)
   if (existing !== undefined) {
-    if (onError) existing?.onErrors?.push(onError)
-    if (onLoad && existing?.onErrors) (existing.onLoads ??= []).push(onLoad)
+    if (existing?.wait) {
+      if (onError) (existing.onErrors ??= []).push(onError)
+      if (onLoad) {
+        (existing.onLoads ??= []).push(onLoad)
+        existing.wait()
+      }
+    }
     return existing?.texture
   }
   const url = embeddedAssetUrl(asset)
   if (!url) return undefined
 
   const load: SurfaceTextureLoad = { onErrors: onError ? [onError] : [], onLoads: onLoad && [onLoad] }
-  const clearHandlers = () => { load.onErrors = load.onLoads = undefined }
+  let deadline: ReturnType<typeof setTimeout> | undefined
+  let resolve: (() => void) | undefined
+  const clearHandlers = () => {
+    clearTimeout(deadline)
+    load.onErrors = load.onLoads = load.wait = undefined
+    resolve?.()
+  }
   const onDecoded = () => {
     const ready = load.onLoads
     clearHandlers()
     if (ready && !tracker.isDisposed()) for (const notify of ready) notify()
   }
   const onLoadError = () => {
+    if (!load.wait) return
     variants.set(repeatKey, null)
     const fallbacks = load.onErrors ?? []
     clearHandlers()
@@ -315,6 +329,13 @@ export function loadEmbeddedSurfaceTexture(
     for (const fallback of fallbacks) fallback()
     if (load.texture) tracker.disposeTexture(load.texture)
   }
+  load.wait = () => {
+    if (deadline !== undefined) return
+    const ready = new Promise<void>(done => { resolve = done })
+    registerRockPreparation(tracker, ready)
+    deadline = setTimeout(onLoadError, 4_000)
+  }
+  if (onLoad) load.wait()
   try {
     const texture = new THREE.TextureLoader().load(url, onDecoded, undefined, onLoadError)
     if (variants.get(repeatKey) === null) {
@@ -332,6 +353,7 @@ export function loadEmbeddedSurfaceTexture(
     variants.set(repeatKey, load)
     return texture
   } catch {
+    clearHandlers()
     variants.set(repeatKey, null)
     return undefined
   }

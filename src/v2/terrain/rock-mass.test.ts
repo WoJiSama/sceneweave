@@ -705,8 +705,13 @@ describe('read-only published worlds', () => {
     expect(jamb).toBeDefined()
     const crown = rocks.filter(i => i.positionMm.x > 49750 && i.positionMm.x < 64250 &&
       i.proxyMm.minElevationMm > 14980 && i.proxyMm.maxElevationMm < 15740)
-    expect(crown.length).toBeLessThanOrEqual(1)
-    expect(crown.every(i => i.scaleM[0] < 1.8 && i.scaleM[1] < .65)).toBe(true)
+    expect(crown).toHaveLength(0)
+    expect(rocks.some(i => i.id.includes(':mouth:51100:14980'))).toBe(false)
+    for (const i of rocks.filter(i => i.archetype === 'overhang-brow' && i.id.includes(':mouth:'))) {
+      const [width, , height] = physicalSize(i)
+      expect(height).toBeGreaterThanOrEqual(700)
+      expect(height / width).toBeGreaterThanOrEqual(.27)
+    }
     for (const [id, top] of [['cut-117', 20520], ['cut-176', 33790]] as const) {
       const box = plan.protections.find(p => p.kind === 'cave' && p.sourceId === id)!.boxMm
       expect(box.maxElevationMm).toBe(top)

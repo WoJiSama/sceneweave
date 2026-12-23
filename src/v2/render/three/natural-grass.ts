@@ -53,7 +53,7 @@ if (!swExteriorAir(grassAnchor.xyz + vec3(0.0, 0.035, 0.0))) wind = vec2(0.0);
 #endif
 vec3 pressure = vec3(0.0);
 #ifdef SCENEWEAVE_GRASS_BEND
-  pressure = grassPressure(grassAnchor.xz, time);
+  if (grassBend.x > 0.0) pressure = grassPressure(grassAnchor.xz, time);
 #endif
 float h = position.y;
 float scaledHeight = height * lod;
@@ -119,7 +119,10 @@ export class NaturalGrassRendering {
   private readonly budget: GrassBudget
   readonly material: THREE.MeshStandardMaterial
   private readonly bladeMesh: ReturnType<typeof bladeGeometry>
-  private readonly footprints?: GrassFootprints
+  private footprints?: GrassFootprints
+  private readonly footprintTexture = { value: null as THREE.DataTexture | null }
+  private readonly footprintOrigin = { value: new THREE.Vector2() }
+  private readonly footprintBend = { value: new THREE.Vector2() }
   private readonly time = { value: 0 }
   private readonly shelter = { value: null as THREE.DataTexture | null }
   private volumes?: ReturnType<typeof enclosureUniforms>
@@ -171,19 +174,15 @@ export class NaturalGrassRendering {
       grassRootColor: { value: new THREE.Color(grass.rootColor) }, grassTipColor: { value: new THREE.Color(grass.tipColor) },
       grassSheen: { value: grass.sheen },
     }
-    const recovery = Math.max(0.05, grass.recoverySec)
-    if (grass.bend > 0) {
-      this.footprints = new GrassFootprints(bounds.minX, bounds.minZ, recovery)
-      tracker.trackTexture(this.footprints.texture)
-    }
+    const canBend = grass.bend > 0
+    this.footprintBend.value.y = Math.max(0.05, grass.recoverySec)
     this.setSpatialShelter(view)
-    this.material.customProgramCacheKey = () => (this.footprints ? 'sceneweave-grass-bend' : 'sceneweave-grass') + (this.volumes ? '-shelter' : '')
+    this.material.customProgramCacheKey = () => (canBend ? 'sceneweave-grass-bend' : 'sceneweave-grass') + (this.volumes ? '-shelter' : '')
     this.material.onBeforeCompile = shader => {
       Object.assign(shader.uniforms, uniforms, this.volumes)
-      const bend = this.footprints ? `#define SCENEWEAVE_GRASS_BEND\n${grassFootprintShader}` : ''
-      if (this.footprints) Object.assign(shader.uniforms, {
-        grassFootprints: { value: this.footprints.texture }, grassFootprintOrigin: { value: this.footprints.origin },
-        grassBend: { value: new THREE.Vector2(grass.bend, recovery) },
+      const bend = canBend ? `#define SCENEWEAVE_GRASS_BEND\n${grassFootprintShader}` : ''
+      if (canBend) Object.assign(shader.uniforms, {
+        grassFootprints: this.footprintTexture, grassFootprintOrigin: this.footprintOrigin, grassBend: this.footprintBend,
       })
       shader.vertexShader = `${this.volumes ? enclosureShader : ''}\n${bend}\n${grassAttributes}\n${shader.vertexShader}`
         .replace('#include <beginnormal_vertex>', grassVertex)
@@ -385,13 +384,26 @@ export class NaturalGrassRendering {
   }
 
   stamp(xM: number, yM: number, zM: number, elapsedSec: number, radiusM = 0, fromX = xM, fromZ = zM): void {
-    if (!this.footprints || ![xM, yM, zM, elapsedSec, radiusM, fromX, fromZ].every(Number.isFinite)) return
+    if (this.settings.grass.bend <= 0 || this.tracker.isDisposed() ||
+      ![xM, yM, zM, elapsedSec, radiusM, fromX, fromZ].every(Number.isFinite)) return
     const ground = this.groundAt(xM, zM)
     if (ground === undefined || Math.abs(yM - ground) > 0.52 || this.isProtected(Math.round(xM * 1000), Math.round(zM * 1000))) return
     const radius = this.settings.grass.radiusMm / 1000 + THREE.MathUtils.clamp(radiusM, 0, 2)
+    if (radius <= 0) return
     // A direct edit across the map is a fresh contact. Only trace reasonably local drags.
     if (Math.hypot(xM - fromX, zM - fromZ) > 8) { fromX = xM; fromZ = zM }
-    this.footprints.stamp(fromX, fromZ, xM, zM, radius, elapsedSec)
+    this.enableFootprints().stamp(fromX, fromZ, xM, zM, radius, elapsedSec)
+  }
+
+  private enableFootprints() {
+    if (!this.footprints) {
+      const { minX, minZ } = this.bounds
+      this.footprints = new GrassFootprints(minX, minZ, this.footprintBend.value.y)
+      this.footprintTexture.value = this.tracker.trackTexture(this.footprints.texture)
+      this.footprintOrigin.value.copy(this.footprints.origin)
+      this.footprintBend.value.x = this.settings.grass.bend
+    }
+    return this.footprints
   }
 
   get refining() { return this.pending }
@@ -450,7 +462,7 @@ export class NaturalGrassRendering {
   }
 
   inherit(previous: NaturalGrassRendering | undefined): void {
-    if (previous?.footprints) this.footprints?.inherit(previous.footprints)
+    if (previous?.footprints && this.settings.grass.bend > 0) this.enableFootprints().inherit(previous.footprints)
     if (!previous || previous.budget !== this.budget || this.view.audience !== 'gm') return
     if (previous.relief) previous.followRelief(previous.view.floor.heightfield)
     const changes = naturalChanges(previous.view, this.view)

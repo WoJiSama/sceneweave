@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BoxGeometry, Color, DataTexture, DoubleSide, Float32BufferAttribute, Group, InstancedMesh, Matrix4, Mesh, MeshStandardMaterial,
-  PlaneGeometry, SRGBColorSpace } from 'three'
+import { BoxGeometry, Color, DataArrayTexture, DataTexture, DoubleSide, Float32BufferAttribute, Group, InstancedMesh, Matrix4, Mesh, MeshStandardMaterial,
+  PlaneGeometry, RGFormat, SRGBColorSpace } from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
+import { windowGlazing } from '../render/three/building-detail-meshes.js'
+import { ResourceTracker } from '../render/three/resource-tracker.js'
 import { exportThreeGroupToGlb } from './glb-plugin.js'
 
 beforeEach(() => {
@@ -61,6 +63,154 @@ function textureCanvas(webp = false) {
 }
 
 describe('static GLB resource sharing', () => {
+  it('exports the complete ecology rest pose with one MASK PNG and clips it to the player projection', async () => {
+    textureCanvas(true)
+    const root = new Group(), ecology = new Group()
+    ecology.name = 'edge-ecology'
+    ecology.userData = { edgeEcology: true, runtime: 'private-runoff-uniform-table' }
+    root.add(ecology)
+    const geometry = new BoxGeometry(.6, .6, .6)
+    const vertexCount = geometry.getAttribute('position').count
+    geometry.setAttribute('aEcoWind', new Float32BufferAttribute(new Float32Array(vertexCount * 4).fill(.14), 4))
+    const rest = geometry.getAttribute('position').array.slice()
+    geometry.setDrawRange(0, 3)
+    const atlas = new DataTexture(new Uint8Array(512 * 512 * 4).fill(180), 512, 512)
+    atlas.name = 'Edge botanical atlas'
+    atlas.colorSpace = SRGBColorSpace
+    const foliage = new MeshStandardMaterial({ map: atlas, side: DoubleSide, alphaTest: .43 })
+    const opaque = new MeshStandardMaterial({ color: 0x4a392c })
+    const leaf = new Mesh(geometry, foliage), hanging = new Mesh(geometry, foliage.clone()), stem = new Mesh(geometry, opaque)
+    leaf.name = 'edge-shrub'
+    hanging.name = 'edge-cascade'
+    stem.name = 'edge-stem'
+    leaf.position.x = 2
+    hanging.position.x = 4
+    stem.position.x = 5
+    leaf.onBeforeRender = () => { throw new Error('Static export rendered the live wind mesh') }
+    const privateLeaf = new Mesh(geometry, foliage)
+    privateLeaf.name = 'masked-foliage'
+    const helper = new Mesh(geometry, foliage)
+    helper.name = 'runoff-runtime-helper'
+    helper.userData.exportExclude = true
+    ecology.add(leaf, hanging, stem, privateLeaf, helper)
+    const playerMasks = [{ id: 'private-pocket', floorId: 'base', bottomElevationMm: -1000, topElevationMm: 1000,
+      outerMm: [{ x: -1000, y: -1000 }, { x: 1000, y: -1000 }, { x: 1000, y: 1000 }, { x: -1000, y: 1000 }], holesMm: [] }]
+    const exported = await exportThreeGroupToGlb(root, { compact: true, playerMasks })
+    const doc = documentOf(exported)
+    expect(doc.images).toEqual([expect.objectContaining({ mimeType: 'image/png' })])
+    expect(JSON.stringify(doc)).not.toMatch(/aEco|_AECO|private-runoff|runoff-runtime-helper|masked-foliage/)
+    const scene = await read(exported)
+    const first = scene.getObjectByName(leaf.name) as Mesh<BoxGeometry, MeshStandardMaterial>
+    const second = scene.getObjectByName(hanging.name) as Mesh<BoxGeometry, MeshStandardMaterial>
+    const core = scene.getObjectByName(stem.name) as Mesh<BoxGeometry, MeshStandardMaterial>
+    expect(first.material.map).toBe(second.material.map)
+    expect(first.material).toMatchObject({ transparent: false, alphaTest: .43 })
+    expect(core.material).toMatchObject({ map: null, transparent: false, alphaTest: 0 })
+    expect(first.geometry.index!.count).toBe(36)
+    expect(first.position.x).toBe(2)
+    expect(first.geometry.getAttribute('position').getX(0)).toBeCloseTo(geometry.getAttribute('position').getX(0), 4)
+    expect((scene.getObjectByName('player-privacy-mask') as Mesh).material).toMatchObject({ transparent: false })
+    expect(geometry.drawRange).toEqual({ start: 0, count: 3 })
+    expect(geometry.getAttribute('aEcoWind').count).toBe(vertexCount)
+    expect(geometry.getAttribute('position').array).toEqual(rest)
+  })
+
+  it('separates packed runtime glazing into exact sRGB base and emissive PNGs', async () => {
+    textureCanvas(true)
+    const tracker = new ResourceTracker(), root = new Group()
+    const original = new MeshStandardMaterial({ emissive: '#ffbb88', emissiveIntensity: .7 })
+    const glazing = windowGlazing(tracker, original, 'modern-panel')
+    const map = glazing.map as DataTexture
+    const bytes = map.image.data!.slice()
+    const emission = map.userData.glazingEmissiveSrgb as Uint8Array
+    const facade = tracker.trackObject(new Mesh(new PlaneGeometry(), glazing))
+    facade.name = 'glazing'
+    root.add(facade)
+    try {
+      const exported = await exportThreeGroupToGlb(root, { compact: true })
+      const doc = documentOf(exported)
+      expect(doc.images.map(({ mimeType }: { mimeType: string }) => mimeType)).toEqual(['image/png', 'image/png'])
+      const scene = await read(exported)
+      const { material } = scene.getObjectByName(facade.name) as Mesh<PlaneGeometry, MeshStandardMaterial>
+      const albedo = (material.map!.image as { data: Uint8Array }).data
+      const emissive = (material.emissiveMap!.image as { data: Uint8Array }).data
+      expect(material.transparent).toBe(false)
+      for (const i of [0, 220, 2500, 4095]) {
+        const offset = i * 4
+        expect([...albedo.slice(offset, offset + 4)]).toEqual([...bytes.slice(offset, offset + 3), 255])
+        expect([...emissive.slice(offset, offset + 4)]).toEqual([emission[i], emission[i], emission[i], 255])
+      }
+      expect(glazing.emissiveMap).toBe(map)
+      expect(map.image.data).toEqual(bytes)
+    } finally {
+      tracker.disposeAll()
+      original.dispose()
+    }
+  })
+
+  it.each([false, true])('keeps the filtered rock instances and discards runtime geology in compact=%s', async compact => {
+    textureCanvas()
+    const geometry = new BoxGeometry(1, 1, 1)
+    const group = new Group()
+    group.name = 'rock-masses'
+    geometry.userData = { private: 'rock-private-geometry' }
+    const library = new DataTexture(null, 1024, 1024)
+    const xy = new DataTexture(null, 1024, 1024, RGFormat)
+    const controls = new DataTexture(new Uint8Array(4).fill(203), 512, 512)
+    const contact = new DataArrayTexture(null, 128, 128, 4)
+    for (const map of [library, xy, controls]) map.userData.rockPbrRuntime = true
+    library.name = 'runtime-triplanar'
+    contact.name = 'rock-contact-atlas'
+    const palette = [0xa17c52, 0x5b666f, 0xc8c7c4]
+    const families = ['sandstone', 'basalt', 'granite']
+    for (const [i, name] of families.entries()) {
+      const stone = new MeshStandardMaterial({ color: palette[i], roughness: .92, map: library, normalMap: xy,
+        metalness: .9, roughnessMap: controls, metalnessMap: controls, aoMap: contact })
+      stone.userData = { private: 'rock-private-material' }
+      stone.onBeforeCompile = () => { throw new Error('Static export called a rock shader') }
+      const mass = new InstancedMesh(geometry, stone, 2)
+      mass.name = name + '-mass'
+      mass.userData = { rockMassHosts: ['private-rock-host'] }
+      mass.setMatrixAt(0, new Matrix4().makeTranslation(i + 3, 0, 0))
+      mass.setMatrixAt(1, new Matrix4())
+      mass.setColorAt(0, new Color(1.08, .75, .5))
+      mass.setColorAt(1, new Color(.25, .25, .25))
+      group.add(mass)
+    }
+    const playerMasks = [{ id: 'rock-private-mask', floorId: 'base', bottomElevationMm: -2000, topElevationMm: 2000,
+      outerMm: [{ x: -1000, y: -1000 }, { x: 1000, y: -1000 }, { x: 1000, y: 1000 }, { x: -1000, y: 1000 }], holesMm: [] }]
+    const bytes = await exportThreeGroupToGlb(group, { compact, playerMasks })
+    const doc = documentOf(bytes)
+    expect(bytes.byteLength).toBeLessThan(25_000_000)
+    expect(doc.extensionsUsed).toContain('EXT_mesh_gpu_instancing')
+    expect(doc.images).toHaveLength(3)
+    expect(doc.images.every((image: { uri?: string }) => !image.uri)).toBe(true)
+    expect(JSON.stringify(doc)).not.toMatch(/runtime-triplanar|rock-contact-atlas|rock-private-|private-rock-host/)
+    const scene = await read(bytes)
+    expect((scene.getObjectByName('player-privacy-mask') as Mesh).material).toMatchObject({ transparent: false })
+    const masses = families.map(name => scene.getObjectByName(name + '-mass') as InstancedMesh<BoxGeometry, MeshStandardMaterial>)
+    expect(masses.map(mass => mass.material.color.getHex())).toEqual(palette)
+    for (const [i, mass] of masses.entries()) {
+      expect(mass).toBeInstanceOf(InstancedMesh)
+      expect(mass.count).toBe(1)
+      const transform = new Matrix4()
+      mass.getMatrixAt(0, transform)
+      expect(transform.elements[12]).toBe(i + 3)
+      expect([...mass.instanceColor!.array]).toEqual([1, .75, .5])
+      expect(mass.material.metalness).toBe(0)
+      expect(mass.material.aoMap).toBeNull()
+      expect(mass.material.map).toBe(masses[0].material.map)
+      expect(mass.material.map?.image).toMatchObject({ width: 64, height: 64 })
+      const rough = mass.material.roughnessMap!.image as { width: number; data: Uint8Array }
+      expect(rough.width).toBe(64)
+      expect(rough.data.every((v, index) => index % 4 !== 2 || v === 0)).toBe(true)
+    }
+    const source = group.children[0] as InstancedMesh<BoxGeometry, MeshStandardMaterial>
+    expect(source.count).toBe(2)
+    expect(source.material.metalnessMap).toBe(controls)
+    expect(source.instanceColor!.getX(0)).toBeCloseTo(1.08)
+  })
+
   it('isolates the default rock PBR maps and clamps only the export copy before 8-bit colour quantization', async () => {
     textureCanvas()
     const root = new Group(), geometry = new PlaneGeometry(8, 4, 32, 16)

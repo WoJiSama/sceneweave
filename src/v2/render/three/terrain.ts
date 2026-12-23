@@ -12,6 +12,7 @@ import {
 import type { PlanPoint, PlanRing, ThreeThemePack } from './architecture.js'
 import { nativeRailingSpans, resolveBridgeRailings, type BridgeDeck, type BridgeRailingCoverage, type BridgeRailPose } from './bridge-railings.js'
 import type { SurfaceTextureMode } from './engine.js'
+import type { EdgeEcologyMountResult } from './edge-foliage.js'
 import { createFluidRendering } from './fluid.js'
 import { mountGeologicalGround, type EdgeFinish } from './geology-render.js'
 import { mountLandscape } from './geology-landscape.js'
@@ -28,7 +29,8 @@ import { batchPathParts } from './path-batches.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { matchRoadLandings, roadEdgeWidth, roadEndStations, roadLandings, type RoadJoin, type RoadJoins } from './road-landings.js'
-import { mountRockMasses } from './rock-mass-render.js'
+import { plannedLithologies, registerRockFinish, rockFinish, rockPaint, surfaceSwatch } from './rock-finish.js'
+import { mountTerrainRocks, rockPlanForView, rockSceneForView, rockSurfaceMesh } from './rock-mass-render.js'
 import { gridCutter, gridInterval, rectangularGround, sampledGroundContact } from './terrain-grid.js'
 import { finishBuild, type BuildSteps } from './build-steps.js'
 import { type PackResolver } from './pack-context.js'
@@ -49,6 +51,7 @@ export interface TerrainScene {
   readonly grass?: NaturalGrassRendering
   readonly naturalPixels?: NaturalGround['pixels']
   readonly naturalResponse?: THREE.Vector3
+  readonly edgeEcology?: EdgeEcologyMountResult
   patchPropContacts(before: WorldViewV2, next: WorldViewV2): BuildSteps<boolean>
   animate(elapsedSec: number, rain?: boolean): void
   setFluidRefraction(target?: THREE.WebGLRenderTarget, weight?: number): void
@@ -550,20 +553,31 @@ function* cutGround(view: WorldViewV2, ground: TerrainRegion[], water: TerrainRe
 function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: TerrainRegion[], water: TerrainRegion[],
   terrain: TerrainProviderV2, grid: TerrainGrid, tracker: ResourceTracker, mode: SurfaceTextureMode,
   roadJoins: ReadonlyMap<PathV2, RoadJoins>, natural: NaturalGround | undefined, needGrassContact: boolean,
-  landHeight: TerrainProviderV2['getGroundHeightAt'], cache: TerrainMeshCache | undefined, pickPack: PackResolver) {
+  landHeight: TerrainProviderV2['getGroundHeightAt'], cache: TerrainMeshCache | undefined, pickPack: PackResolver,
+  lithologies: ReturnType<typeof plannedLithologies>) {
   const geometries: THREE.BufferGeometry[] = []
+  const groundContacts = new Map<THREE.MeshStandardMaterial, boolean>()
   function addGround(geometry: THREE.BufferGeometry, area?: TerrainAreaV2) {
     tracker.trackGeometry(geometry)
     geometries.push(geometry)
-    const naturalMaterial = natural && (!area || !area.textureAssetId && !area.surfaceAssetRef && usesNaturalSurfaceColor(area)) ? natural.apply(geometry) : undefined
+    const automatic = !area || !area.townSurface && !area.textureAssetId && !area.surfaceAssetRef && usesNaturalSurfaceColor(area)
+    const naturalMaterial = natural && automatic ? natural.apply(geometry) : undefined
     let material = naturalMaterial
     let repeat: [number, number] = [1, 1]
     if (!material) {
       const surface = groundMaterial(pickPack(area?.packId), area).triple
       repeat = surface.repeatMeters ?? repeat
-      material = resolveSurfaceAssetMaterial(surface, area?.surfaceAssetRef, view, tracker, mode, area?.textureAssetId, [3, 3], 0.5)
+      material = resolveSurfaceAssetMaterial(surface, area?.surfaceAssetRef, view, tracker, mode, area?.textureAssetId, [3, 3], 0.5,
+        () => { if (material) rockFinish(material)?.refresh() })
       tintGround(geometry, view.floor.elevationMm / 1000)
       material.vertexColors = true
+    }
+    if (automatic) groundContacts.set(material, !!naturalMaterial)
+    if (!rockFinish(material)) {
+      const stoneColor = automatic && lithologies.size
+        ? surfaceSwatch(pickPack(area?.packId).getSurfaceMaterial(THREE, 'ground-rock')) : undefined
+      registerRockFinish({ material, repeat, stoneColor }, { ...rockPaint(area?.surfaceAssetRef, area, !automatic),
+        planner: lithologies.get(area?.id ?? view.floor.id) })
     }
     const mesh = addMesh(group, 'terrain-ground', geometry, material)
     mesh.userData.rockRepeat = repeat
@@ -580,6 +594,7 @@ function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terr
   return {
     road: roadGroundFacets(view, grid, geometries, terrain, outline, roadJoins),
     grass: needGrassContact ? sampledGroundContact(grid.x, grid.z, geometries) : undefined,
+    groundContacts,
   }
 }
 
@@ -611,47 +626,6 @@ function countrysideNoise(x: number, z: number): number {
   const u = THREE.MathUtils.smoothstep(x - ix, 0, 1), v = THREE.MathUtils.smoothstep(z - iz, 0, 1)
   return THREE.MathUtils.lerp(THREE.MathUtils.lerp(hash(ix, iz), hash(ix + 1, iz), u),
     THREE.MathUtils.lerp(hash(ix, iz + 1), hash(ix + 1, iz + 1), u), v)
-}
-
-const surfaceColors = new WeakMap<object, { version: number; color?: THREE.Color }>()
-
-// Sample the decoded albedo, never the renderer. Pack clones share the same
-// image, whereas a painted canvas can change in place.
-function surfaceAverage(map: THREE.Texture): THREE.Color | undefined {
-  const image = map.image as CanvasImageSource | undefined
-  if (!image || typeof document === 'undefined') return
-  const version = map instanceof THREE.CanvasTexture ? map.version : 0
-  const cached = surfaceColors.get(image)
-  if (cached?.version === version) return cached.color
-  const canvas = document.createElement('canvas')
-  const size = map instanceof THREE.CanvasTexture ? 1 : 8
-  canvas.width = canvas.height = size
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })
-  let color: THREE.Color | undefined
-  if (ctx) {
-    try {
-      if (size > 1) ctx.imageSmoothingQuality = 'high'
-      ctx.drawImage(image, 0, 0, size, size)
-      const bytes = ctx.getImageData(0, 0, size, size).data
-      const sum = new THREE.Color(0, 0, 0), pixel = new THREE.Color()
-      for (let i = 0; i < bytes.length; i += 4) {
-        sum.add(pixel.setRGB(bytes[i] / 255, bytes[i + 1] / 255, bytes[i + 2] / 255, THREE.SRGBColorSpace))
-      }
-      color = sum.multiplyScalar(4 / bytes.length)
-    } catch { /* Keep the pack swatch for unreadable images. */ }
-  }
-  surfaceColors.set(image, { version, color })
-  return color
-}
-
-function surfaceSwatch(surface: MaterialTriple<THREE.Texture>, finish?: THREE.MeshStandardMaterial): THREE.Color {
-  if (finish?.map && finish.userData.surfaceSource !== 'pure-3d') {
-    const sample = surfaceAverage(finish.map)
-    if (sample) return finish.color.clone().multiply(sample)
-  }
-  const color = new THREE.Color(surface.color)
-  const sample = surface.map instanceof THREE.CanvasTexture && surfaceAverage(surface.map)
-  return sample ? color.multiply(sample) : color
 }
 
 interface LandscapeOutlet {
@@ -1900,12 +1874,15 @@ export function* buildTerrainSteps(
   const pavedGround = paving?.footprint.map(polygon => polygon.map(pavingRing)) ?? []
   let roadSurface: RoadGround | undefined
   let finishes: Map<string, EdgeFinish> | undefined
+  let edgeEcology: EdgeEcologyMountResult | undefined
   let grassContact: GroundHeight = groundHeight
   if (spatial && grid) {
     const geology = geologyForView(view)
-    finishes = yield* mountGeologicalGround(group, view, pickPack, tracker, surfaceTextureMode, quality, natural,
+    const mounted = yield* mountGeologicalGround(group, view, pickPack, tracker, surfaceTextureMode, quality, natural,
       area => groundMaterial(pickPack(area?.packId), area).triple, tintGround,
-      (x, z, h) => recordStageEdge(grid, Math.fround(x), Math.fround(z), h), surfaceSwatch)
+      (x, z, h) => recordStageEdge(grid, Math.fround(x), Math.fround(z), h), surfaceSwatch, undefined, options?.staticExport)
+    finishes = mounted.finishes
+    edgeEcology = mounted.edgeEcology
     yield* paintSupportedAreas(group, view, ground, pickPack, tracker, surfaceTextureMode)
     grassContact = (x, z) => {
       if (view.floor.terrainDomain === 'none') return
@@ -1913,9 +1890,20 @@ export function* buildTerrainSteps(
       if (hit?.kind === 'ground') return hit.pointMm.elevationMm / 1000
     }
   } else if (sampled && grid) {
+    const scene = rockSceneForView(view)
+    const plan = rockPlanForView(view, scene)
+    const lithologies = plannedLithologies(plan)
     const contact = yield* buildSampledGround(group, view, ground, water, sampled, grid, tracker, surfaceTextureMode, joins, natural, needGrass,
-      landHeight ?? sampled.getGroundHeightAt, meshes, pickPack)
-    mountRockMasses(group, view, undefined, pickPack, tracker, quality, surfaceTextureMode)
+      landHeight ?? sampled.getGroundHeightAt, meshes, pickPack, lithologies)
+    const hostSurfaces = plan ? group.children.flatMap((node, i) => {
+      if (!(node instanceof THREE.Mesh) || node.name !== 'terrain-ground') return []
+      const hostId = node.userData.terrainId ?? view.floor.id
+      node.updateWorldMatrix(true, false)
+      return [rockSurfaceMesh(node.geometry, { id: `${hostId}/sample/${i}`, hostId, hostKind: 'host-cliff' }, node.matrixWorld)]
+    }) : []
+    edgeEcology = mountTerrainRocks(group, view, scene, pickPack, tracker, quality, surfaceTextureMode, {
+      geology: plan ? geologyForView(view) : undefined, plan, hostSurfaces, groundContacts: contact?.groundContacts, exportStatic: options?.staticExport,
+    })
     roadSurface = contact?.road
     grassContact = contact?.grass ?? groundHeight
   } else {
@@ -2070,7 +2058,7 @@ export function* buildTerrainSteps(
   }
   let fluidDebug: FluidDebugView = 'surface'
   return {
-    group, sampled: !!grid, plinth, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, bridgeRailPoses: bridgeRails.poses,
+    group, sampled: !!grid, plinth, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, edgeEcology, bridgeRailPoses: bridgeRails.poses,
     batchPaths: view.relations?.spatialVersion !== undefined && options?.staticExport === false
       ? () => batchPathParts(group, tracker) : undefined,
     animate(elapsedSec, rain) {

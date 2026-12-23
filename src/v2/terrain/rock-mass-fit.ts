@@ -159,6 +159,14 @@ export function cliffRail(cliff: EscarpmentV2, geology: GeologyV2) {
 
 type Rail = ReturnType<typeof cliffRail>
 export interface CliffWindow { left: number; right: number; low: number; high: number }
+
+/** A selected mouth accent owns the window even if it is too thin to expose. */
+export function visibleMouthAccent({ archetype, scaleM: [w, d, h] }: RockMassInstanceV3) {
+  if (archetype !== 'overhang-brow') return true
+  const [width, , height] = rockPhysicalSizeMm(archetype, [1000 * w, 1000 * d, 1000 * h])
+  return height >= 700 && height >= width * .27
+}
+
 type Rect = CliffWindow
 export interface CliffBay {
   left: number

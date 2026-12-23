@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "materials": {
+    "sandstone": {
+      "lithology": "sandstone",
+      "albedoFile": "sandstone-albedo.webp",
+      "normalFile": "sandstone-normal.webp",
+      "controlsFile": "sandstone-controls.png",
+      "albedoSize": 1024,
+      "normalSize": 1024,
+      "controlsSize": 512,
+      "albedoMeanLinear": [
+        0.661397845,
+        0.624387769,
+        0.587945387
+      ],
+      "seed": 104729,
+      "macroMeters": [
+        12.4,
+        11.2
+      ],
+      "microMeters": [
+        3.1,
+        2.9
+      ],
+      "normalStrength": 1,
+      "bakerVersion": 1
+    },
+    "basalt": {
+      "lithology": "basalt",
+      "albedoFile": "basalt-albedo.webp",
+      "normalFile": "basalt-normal.webp",
+      "controlsFile": "basalt-controls.png",
+      "albedoSize": 1024,
+      "normalSize": 1024,
+      "controlsSize": 512,
+      "albedoMeanLinear": [
+        0.586838714,
+        0.624757849,
+        0.659498658
+      ],
+      "seed": 224737,
+      "macroMeters": [
+        11.3,
+        12.7
+      ],
+      "microMeters": [
+        2.8,
+        3.2
+      ],
+      "normalStrength": 1.05,
+      "bakerVersion": 1
+    },
+    "granite": {
+      "lithology": "granite",
+      "albedoFile": "granite-albedo.webp",
+      "normalFile": "granite-normal.webp",
+      "controlsFile": "granite-controls.png",
+      "albedoSize": 1024,
+      "normalSize": 1024,
+      "controlsSize": 512,
+      "albedoMeanLinear": [
+        0.640360517,
+        0.63448878,
+        0.627438039
+      ],
+      "seed": 350377,
+      "macroMeters": [
+        13.1,
+        10.9
+      ],
+      "microMeters": [
+        2.7,
+        3
+      ],
+      "normalStrength": 1,
+      "bakerVersion": 1
+    }
+  }
+}

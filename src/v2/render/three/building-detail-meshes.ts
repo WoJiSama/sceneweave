@@ -1,6 +1,6 @@
 import {
   BoxGeometry, Color, CylinderGeometry, DataTexture, ExtrudeGeometry, IcosahedronGeometry, InstancedMesh, LinearFilter,
-  LinearMipmapLinearFilter, MathUtils, Matrix4, Mesh, MeshStandardMaterial, OctahedronGeometry, Quaternion, Shape,
+  LinearMipmapLinearFilter, MathUtils, Matrix4, Mesh, MeshStandardMaterial, OctahedronGeometry, Quaternion, ShaderChunk, Shape,
   SRGBColorSpace, Vector3, type BufferGeometry, type Group,
 } from 'three'
 import { architecturalBox, architecturalShape, assembleArchitecture, type ArchitecturalPart } from './architectural-parts.js'
@@ -30,10 +30,9 @@ export type DetailFinishes = Required<BuildingDetailMaterials> & {
 
 const cachedMaterials = new WeakMap<ResourceTracker, Map<string, MeshStandardMaterial>>()
 type GlazingStyle = 'hearth' | 'modern-panel'
-type GlazingMaps = { map: DataTexture; emissiveMap: DataTexture }
-const glazingMaps = new WeakMap<ResourceTracker, Map<GlazingStyle, GlazingMaps>>()
+const glazingMaps = new WeakMap<ResourceTracker, Map<GlazingStyle, DataTexture>>()
 // Two fixed styles. Only the read-only pixels are shared across floors.
-const glazingMasters = new Map<GlazingStyle, GlazingMaps>()
+const glazingMasters = new Map<GlazingStyle, ReturnType<typeof makeGlazingMap>>()
 
 function detailMaterialCache(tracker: ResourceTracker) {
   let cache = cachedMaterials.get(tracker)
@@ -41,23 +40,25 @@ function detailMaterialCache(tracker: ResourceTracker) {
   return cache
 }
 
-function glazingTextures(tracker: ResourceTracker, style: GlazingStyle): GlazingMaps {
+function glazingTexture(tracker: ResourceTracker, style: GlazingStyle): DataTexture {
   let cache = glazingMaps.get(tracker)
   if (!cache) glazingMaps.set(tracker, cache = new Map())
   const existing = cache.get(style)
   if (existing) return existing
 
   let master = glazingMasters.get(style)
-  if (!master) glazingMasters.set(style, master = makeGlazingMaps(style))
-  const maps = { map: tracker.trackTexture(master.map.clone()), emissiveMap: tracker.trackTexture(master.emissiveMap.clone()) }
-  cache.set(style, maps)
-  maps.map.addEventListener('dispose', () => cache.delete(style))
-  return maps
+  if (!master) glazingMasters.set(style, master = makeGlazingMap(style))
+  const map = tracker.trackTexture(master.map.clone())
+  // Retain the original sRGB samples for lossless separation in a static export.
+  map.userData.glazingEmissiveSrgb = master.emissiveSrgb
+  cache.set(style, map)
+  map.addEventListener('dispose', () => cache.delete(style))
+  return map
 }
 
-function makeGlazingMaps(style: GlazingStyle): GlazingMaps {
+function makeGlazingMap(style: GlazingStyle) {
   const size = 64
-  const skyBytes = new Uint8Array(size * size * 4), lightBytes = new Uint8Array(skyBytes.length)
+  const pixels = new Uint8Array(size * size * 4), emissiveSrgb = new Uint8Array(size * size)
   const modern = style === 'modern-panel'
   const interior = new Color(modern ? '#2e4855' : '#264350'), sky = new Color(modern ? '#96c5d6' : '#7fb3c4')
   const reflection = new Color('#daedf4'), room = new Color('#ba9d7b'), pixel = new Color()
@@ -83,22 +84,25 @@ function makeGlazingMaps(style: GlazingStyle): GlazingMaps {
       light = .76 - .2 * v
     }
     pixel.multiplyScalar((.58 + .42 * edge) * (1 - .26 * lintel)).convertLinearToSRGB()
-    const offset = (y * size + x) * 4
-    skyBytes.set([pixel.r * 255, pixel.g * 255, pixel.b * 255, 255], offset)
+    const index = y * size + x
+    const offset = index * 4
+    pixels[offset] = pixel.r * 255
+    pixels[offset + 1] = pixel.g * 255
+    pixels[offset + 2] = pixel.b * 255
     const glow = Math.round(light * (.62 + .38 * edge) * (1 - .25 * lintel) * 255)
-    lightBytes.set([glow, glow, glow, 255], offset)
+    emissiveSrgb[index] = glow
+    const linear = pixel.setScalar(glow / 255).convertSRGBToLinear().r
+    // The GPU decodes sRGB in RGB only and filters the emissive alpha in linear space.
+    pixels[offset + 3] = Math.round(linear * 255)
   }
-  const texture = (data: Uint8Array, role: string) => {
-    const map = new DataTexture(data, size, size)
-    map.name = `Sceneweave ${style} ${role}`
-    map.colorSpace = SRGBColorSpace
-    map.magFilter = LinearFilter
-    map.minFilter = LinearMipmapLinearFilter
-    map.generateMipmaps = true
-    map.needsUpdate = true
-    return map
-  }
-  return { map: texture(skyBytes, 'glazing'), emissiveMap: texture(lightBytes, 'interior light') }
+  const map = new DataTexture(pixels, size, size)
+  map.name = `Sceneweave ${style} glazing`
+  map.colorSpace = SRGBColorSpace
+  map.magFilter = LinearFilter
+  map.minFilter = LinearMipmapLinearFilter
+  map.generateMipmaps = true
+  map.needsUpdate = true
+  return { map, emissiveSrgb }
 }
 
 export function windowGlazing(tracker: ResourceTracker, base: MeshStandardMaterial, style: GlazingStyle): MeshStandardMaterial {
@@ -107,7 +111,17 @@ export function windowGlazing(tracker: ResourceTracker, base: MeshStandardMateri
   const existing = cache.get(key)
   if (existing) return existing
   const material = base.clone()
-  Object.assign(material, glazingTextures(tracker, style))
+  // Both material slots describe the same source. The shader samples it once.
+  material.map = material.emissiveMap = glazingTexture(tracker, style)
+  material.customProgramCacheKey = () => 'packed-window-glazing'
+  material.onBeforeCompile = shader => {
+    shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>',
+      ShaderChunk.map_fragment.replace('diffuseColor *= sampledDiffuseColor;', `
+        float swWindowEmission = sampledDiffuseColor.a;
+        sampledDiffuseColor.a = 1.0;
+        diffuseColor *= sampledDiffuseColor;`))
+      .replace('#include <emissivemap_fragment>', '#ifdef USE_MAP\n  totalEmissiveRadiance *= swWindowEmission;\n#endif')
+  }
   material.color.lerp(new Color(0xffffff), .88)
   material.roughness = style === 'hearth' ? .16 : .13
   material.metalness = .14

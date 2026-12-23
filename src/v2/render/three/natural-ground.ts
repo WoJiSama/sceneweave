@@ -5,6 +5,7 @@ import { createNaturalDetailTexture, createNaturalGroundTextures } from './natur
 import { terrainRandom, type NaturalPixels } from './natural-samples.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import type { BuildResult } from './build-steps.js'
+import { attachGroundContact } from './rock-contact-atlas.js'
 
 const naturalVertex = /* glsl */ `
 varying vec2 vNaturalPosition;
@@ -24,8 +25,7 @@ vNaturalPosition = position.xz - naturalOrigin;
 
 const naturalFragment = /* glsl */ `
 varying vec2 vNaturalPosition;
-uniform sampler2D naturalBiomes;
-uniform sampler2D naturalResponse;
+uniform highp sampler2DArray naturalLayers;
 #ifdef SCENEWEAVE_ROOTS
   uniform sampler2D naturalRoots;
 #endif
@@ -42,9 +42,9 @@ vec4 groundDetail(vec2 coordinates, vec2 dx, vec2 dy, float scale, float layer) 
 `
 
 const naturalColor = /* glsl */ `
-vec4 weights = texture2D(naturalBiomes, vMapUv);
+vec4 weights = texture(naturalLayers, vec3(vMapUv,0.));
 float rockWeight = max(0.0, 1.0 - dot(weights, vec4(1.0)));
-vec4 response = texture2D(naturalResponse, vMapUv);
+vec4 response = texture(naturalLayers, vec3(vMapUv,1.));
 // Direction comes from the floor plane. Derivatives are uniform across neighbouring fragments.
 vec2 p = mat2(0.92, 0.39, -0.39, 0.92) * vNaturalPosition + naturalOffset;
 vec2 dx = dFdx(p), dy = dFdy(p);
@@ -159,8 +159,33 @@ export function* createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, 
   const nature = view.floor.nature
   if (!nature || nature.enabled === false) return
   const field = createNaturalField(view)
-  const { albedo, weights, response, pixels, patch } = yield* createNaturalGroundTextures(field, bounds, nature.seed, view, previous)
+  const { albedo, weights, response, pixels, patch: update } = yield* createNaturalGroundTextures(field, bounds, nature.seed, view, previous)
   yield
+  // The two linear maps have identical dimensions, filtering and publication
+  // boundaries. Retain all eight channels with one sampler and GPU allocation.
+  const data = new Uint8Array(pixels.biomes.length * 2)
+  const layers = tracker.trackTexture(new THREE.DataArrayTexture(data, weights.image.width, weights.image.height, 2))
+  layers.name = 'Natural biomes and response'
+  layers.minFilter = weights.minFilter
+  layers.magFilter = weights.magFilter
+  layers.generateMipmaps = weights.generateMipmaps
+  // On a cold open the ground worker may still be filling its arrays while
+  // the geometry is built. Read the published channels at upload time.
+  layers.image = {
+    width: weights.image.width, height: weights.image.height, depth: 2,
+    get data() {
+      data.set(pixels.biomes)
+      data.set(pixels.controls, pixels.biomes.length)
+      return data
+    },
+  }
+  layers.needsUpdate = true
+  weights.dispose()
+  response.dispose()
+  function* patch(...args: Parameters<typeof update>) {
+    yield* update(...args)
+    if (args[2].length) layers.needsUpdate = true
+  }
   const shade = treeRootShade(view)
   const roots = shade && tracker.trackTexture(new THREE.DataTexture(shade.values, shade.width, shade.height, THREE.RedFormat))
   if (roots) {
@@ -175,8 +200,7 @@ export function* createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, 
     naturalOrigin: { value: new THREE.Vector2(bounds.minX, bounds.minZ) },
     naturalOffset: { value: new THREE.Vector2(terrainRandom(3, 19, nature.seed) * 4, terrainRandom(6, 2, nature.seed) * 4) },
     naturalDetail: { value: tracker.trackTexture(createNaturalDetailTexture(previous?.detail)) },
-    naturalBiomes: { value: tracker.trackTexture(weights) },
-    naturalResponse: { value: tracker.trackTexture(response) },
+    naturalLayers: { value: layers },
     naturalRoots: { value: roots ?? null },
     surfaceResponse: { value: new THREE.Vector3(1, 1, 0) },
   }
@@ -202,6 +226,7 @@ export function* createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, 
         .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>\n${naturalRoughness}`)
         .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\n${naturalNormal}`)
     }
+    if (!shoulder) attachGroundContact(result, view, tracker, true)
     materials.set(shoulder, tracker.trackMaterial(result))
     return result
   }
