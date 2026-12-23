@@ -32,7 +32,7 @@ describe('editable world space', () => {
     expect(store.getSnapshot().relations).toMatchObject({ enabled: true, autoBridge: false, spatialVersion: 1 })
     store.setWorldRelations(null)
     expect(store.getSnapshot().relations).toEqual(saved.relations)
-    expect(() => parseWorldBlueprint({ ...doc, relations: { enabled: true, spatialVersion: 2 } })).toThrow()
+    expect(() => parseWorldBlueprint({ ...doc, relations: { enabled: true, spatialVersion: 3 } })).toThrow()
     expect(() => parseWorldBlueprint({ ...doc, environment: { ...doc.environment, globalWaterLevelMm: 1.1 } })).toThrow()
   })
 
@@ -124,7 +124,7 @@ describe('editable world space', () => {
     expect(store.getSnapshot().floors[1].terrainDomain).toBe('patches')
     const id = store.addTerrainArea({ floorId, elevationMm: 25000, polygonMm: square(0, 8500),
       visibility: 'gm', material: 'ground-rock', kind: 'ground', priority: 0 })!
-    expect(store.getSnapshot().terrainAreas.at(-1)?.groundSupport).toEqual({ mode: 'auto' })
+    expect(store.getSnapshot().terrainAreas.at(-1)?.groundSupport).toEqual({ mode: 'auto', shell: 'contour' })
     for (const paving of [{ material: 'wood-floor' }, { material: 'ground-loam', townSurface: true }] as const) {
       expect(store.addTerrainArea({ floorId, elevationMm: 25000, polygonMm: square(8900, 11000),
         visibility: 'public', kind: 'ground', priority: 1, ...paving })).toBeTruthy()

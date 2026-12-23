@@ -14,6 +14,7 @@ export interface AddRoomInput {
   /** Omit to infer a cave. Null explicitly draws on the outer terrain. */
   spaceId?: Id | null
   polygonMm: PointMm[]
+  supportElevationMm?: number
   layerId?: Id
   packId?: string
   name?: string
@@ -201,7 +202,7 @@ export function resizeWallWithOpenings(wall: WallV2, startMm: PointMm, endMm: Po
 export function worldEntityIds(doc: WorldDocumentV2): Set<Id> {
   const ids = new Set([doc.id, ...Object.keys(doc.assets)])
   for (const entities of [doc.floors, doc.buildings, doc.rooms, doc.walls, doc.terrainAreas, doc.paths,
-    doc.props, doc.lights, doc.privacyMasks, doc.notes, doc.enclosures ?? [], doc.excavations ?? [], doc.cameraViewpoints ?? []]) {
+    doc.props, doc.lights, doc.privacyMasks, doc.notes, doc.enclosures ?? [], doc.escarpments ?? [], doc.excavations ?? [], doc.cameraViewpoints ?? []]) {
     for (const entity of entities) ids.add(entity.id)
   }
   for (const wall of doc.walls) for (const opening of wall.openings) ids.add(opening.id)
@@ -440,6 +441,7 @@ export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput
     id: allocate('room'), floorId: floor.id, name: input.name ?? 'Room', purpose: input.purpose ?? '',
     ...(input.layerId !== undefined && { layerId: input.layerId }),
     ...(input.packId !== undefined && { packId: input.packId }),
+    ...(input.supportElevationMm !== undefined && { supportElevationMm: input.supportElevationMm }),
     polygonMm: roomRing(input.polygonMm, 0), elevationMm: input.elevationMm ?? cavity?.bottomElevationMm ?? floor.elevationMm,
     floorMaterial: input.floorMaterial ?? 'wood-floor', visibility: input.visibility ?? 'public',
     floorTextureAssetId: input.floorTextureAssetId,

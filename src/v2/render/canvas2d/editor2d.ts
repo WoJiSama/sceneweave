@@ -1,5 +1,5 @@
 import {
-  bridgeRailIds, buildCirclePolygonMm, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, diagnoseRoomBoundaryFailureMm, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
+  bridgeRailIds, buildCirclePolygonMm, clampOpeningOnWall, constrainAnglePointMm, createUnmaskedAreaTest, diagnoseRoomBoundaryFailureMm, escarpmentTrace, expandedBoundsMm, generateScatterPointsMm, getTacticalGrid,
   MAX_ROUND_TOWER_RADIUS_MM, MIN_ROUND_TOWER_RADIUS_MM,
   getTokenFootprintMm, isFluidGuideInsideMm, isLayerLocked, MAX_BRUSH_STROKE_POINTS, MAX_FLUID_BANK_OVERRIDES, MAX_NATURAL_STROKE_POINTS,
   isSimplePolygonMm, measurePathDeckMm, pointInPolygonMm, polygonAreaMm2, polylineLengthMm, propJointSpanMm, propRotationAxes,
@@ -417,6 +417,7 @@ export interface Editor2DCallbacks {
   onTransformProp?: (id: Id, patch: { rotationDeg?: number; scale?: number }) => void
   onScatterProps?: (placements: ScatterPlacementMm[]) => void
   onSelect?(hit: HitResult2D | null): void
+  onSelectEscarpment?(id: Id): void
   onSelectionChange?(items: HitResult2D[]): void
   onBatchMove?(items: HitResult2D[], deltaMm: PointMm): void
   onContextMenu?(info: { clientX: number; clientY: number; worldMm: PointMm; hit: HitResult2D | null }): void
@@ -1427,6 +1428,16 @@ export class SceneweaveCanvas2DEditor {
       return { hud: '墙长不能小于 0.2 米', toast: '墙长不能小于 0.2 米。' }
     }
     return { hud: '墙体过短，放不下已有门窗', toast: '墙体过短，无法容纳已有门窗，请保留足够长度或先移除门窗。' }
+  }
+
+  private escarpmentAt(point: PointMm) {
+    const tolerance = 8 * 1000 / this.viewport.zoomPxPerM
+    return visibleLayerView2D(this.view!).escarpments?.findLast(cliff => Object.values(escarpmentTrace(cliff)).some(line =>
+      line.some((end, i) => {
+        if (!i) return false
+        const edge = projectToSegment(point, line[i - 1], end)
+        return !!edge && edge.along >= 0 && edge.along <= edge.length && Math.abs(edge.across) < tolerance
+      })))?.id
   }
 
   private isHitLocked(view: WorldViewV2, hit: HitResult2D): boolean {
@@ -2625,7 +2636,15 @@ export class SceneweaveCanvas2DEditor {
       if (gesture.context) {
         this.suppressContext = true
         if (!gesture.moved) this.openContext(event)
-      } else if (!gesture.moved && gesture.click) this.selectItems(gesture.click)
+      } else if (!gesture.moved && gesture.click) {
+        const hit = gesture.click.at(-1)
+        const cliff = (!hit || hit.kind === 'terrainArea') && this.view?.audience === 'gm' && this.callbacks.onSelectEscarpment
+          ? this.escarpmentAt(screenToWorldMm(point, this.viewport)) : undefined
+        if (cliff) {
+          this.selectItems([])
+          this.callbacks.onSelectEscarpment?.(cliff)
+        } else this.selectItems(gesture.click)
+      }
       else if (!gesture.moved && gesture.place && this.tool === 'prop') {
         this.commitDrawing({ kind: 'draw', pointerId: gesture.pointerId, startPx: point,
           startMm: this.drawingPoint(point).pointMm, straightPath: false }, point)

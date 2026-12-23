@@ -3,6 +3,7 @@ import { pointInPolygonMm, pointInResolvedMask, pointInWaterPolygon, type PackRe
 import type { EffectFrame } from './effect-frame.js'
 import type { PackResolver } from './pack-context.js'
 import { enclosureShader, enclosureUniforms, setEnclosureUniforms } from './enclosure-uniforms.js'
+import { releaseMaterial } from './material-link.js'
 
 type AirRecipe = NonNullable<PackRenderRecipe['air']>
 type AirKind = 'smoke' | 'steam' | 'firefly' | 'dust' | 'spark'
@@ -281,6 +282,32 @@ export class SceneAirEffects {
     return points
   }
 
+  /** Give each live material a first draw even on a floor with no emitters. */
+  prepareWarmup(camera: THREE.PerspectiveCamera) {
+    const group = new THREE.Group()
+    camera.updateWorldMatrix(true, false)
+    const position = new THREE.Vector3(0, 0, -Math.min(Math.max(4, camera.near * 1.1), (camera.near + camera.far) / 2))
+      .applyMatrix4(camera.matrixWorld)
+    const samples = [this.plume, this.sparks].map((source, i) => {
+      const geometry = new THREE.BufferGeometry()
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute(position.toArray(), 3))
+      geometry.setAttribute('tint', new THREE.Float32BufferAttribute([1, 1, 1], 3))
+      geometry.setAttribute('traits', new THREE.Float32BufferAttribute([.24, i ? types.dust : types.smoke, .28, .5], 4))
+      geometry.setDrawRange(0, 1)
+      const points = new THREE.Points(geometry, source.material)
+      points.name = source.name
+      points.renderOrder = source.renderOrder
+      points.frustumCulled = false
+      points.layers.mask = camera.layers.mask
+      group.add(points)
+      return points
+    })
+    return { group, dispose: () => {
+      group.clear()
+      for (const points of samples) points.geometry.dispose()
+    } }
+  }
+
   update(frame: EffectFrame, input: SceneAirInput) {
     const { camera, wind, view } = input
     if (frame.purpose === 'export' || frame.fast || (view.audience === 'player' && view.privacyMasks.length > 0)) {
@@ -363,7 +390,7 @@ export class SceneAirEffects {
     this.group.removeFromParent()
     for (const points of [this.plume, this.sparks]) {
       points.geometry.dispose()
-      points.material.dispose()
+      releaseMaterial(points.material)
     }
   }
 }

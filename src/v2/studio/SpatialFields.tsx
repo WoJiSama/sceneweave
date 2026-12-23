@@ -106,6 +106,7 @@ export function SpaceField({ doc, floorId, id, spaceId, onChange, disabled }: {
     }
   }
   doc.excavations?.forEach((v, i) => option(v, '洞腔 ' + (i + 1) + ' · ' + v.bottomElevationMm / 1000 + ' m'))
+  doc.escarpments?.forEach((v, i) => option(v, '崖壁 ' + (i + 1)))
   doc.enclosures?.forEach((v, i) => option(v, '围护 ' + (i + 1)))
   if (spaceId || doc.floors.find(f => f.id === floorId)?.terrainDomain === 'patches') {
     doc.terrainAreas.filter(a => a.kind === 'ground').forEach((v, i) => option(v, v.mapLabel?.name ?? '地块 ' + (i + 1)))

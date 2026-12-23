@@ -88,10 +88,21 @@ export const mediumSky = /* glsl */`
     return base;
   }
 
+  float swLowCloudWeight(float t, float stop, bool sky) {
+    if (sky) return smoothstep(.75, 6.0, t);
+    return smoothstep(1.25, 7.5, t) * smoothstep(2.0, 8.0, stop - t);
+  }
+
   vec3 swLowClouds(vec3 base, vec3 ray, float stop) {
+    // The opaque capture leaves depth 1 at the sky. Its far-plane range
+    // still bounds the march but does not represent a surface.
+    bool sky = textureLod(sceneDepth, fogUV, 0.0).r >= 1.0;
     for (int k = 0; k < 2; ++k) {
       vec4 band = swCloudLayers[k];
-      if (band.y <= 0.0 || band.w <= 0.0 || swCloudStrength[k] <= 0.0) continue;
+      // ANGLE emulates dynamic vector indexing. Both layers use the
+      // same (opacity, noise offset) layout, so select a fixed swizzle.
+      vec2 cloudParams = k == 0 ? swCloudStrength.xz : swCloudStrength.yw;
+      if (band.y <= 0.0 || band.w <= 0.0 || cloudParams.x <= 0.0) continue;
       float slope = abs(ray.y) < .00001 ? .00001 : ray.y;
       vec2 heights = (vec2(band.x, band.x + band.y) - swEye.y) / slope;
       float entry = max(0.0, min(heights.x, heights.y));
@@ -103,21 +114,23 @@ export const mediumSky = /* glsl */`
       float integrated = 0.0;
       for (int i = 0; i < count; i++) {
         float t = entry + (float(i) + .5) * stride;
+        float weight = swLowCloudWeight(t, stop, sky);
+        if (weight <= 0.0) continue;
         vec3 p = swEye + ray * t;
         if (!swExteriorAir(p)) continue;
         float h = clamp((p.y - band.x) / band.y, 0.0, 1.0);
-        vec3 uv = vec3(p.xz * band.z * .14 - swCloudDrift * .20, h * .083) + swCloudStrength[k+2];
+        vec3 uv = vec3(p.xz * band.z * .14 - swCloudDrift * .20, h * .083) + cloudParams.y;
         float bank = swNoise(uv);
         float density = bank;
         if (swQuality > .6) density = mix(bank, swNoise(uv * 2.83 + .38), .24);
         float u = clamp(h + (bank - .5) * .45, .0, 1.0);
         float layer = 4.0 * u * (1.0 - u) * smoothstep(0.0, .16, min(h, 1.0 - h));
         float pocket = smoothstep(.72 - .45 * band.w, .98 - .45 * band.w, density);
-        integrated += pocket * layer * smoothstep(.75, 6.0, t);
+        integrated += pocket * layer * weight;
       }
       float coverage = 1.0 - exp(-1.6 * integrated * stride / max(band.y, 2.0));
       float back = max(0.0, dot(ray, swSun));
-      base = mix(base, swAir * .86 + swLight * (.10 + .18 * back), coverage * swCloudStrength[k]);
+      base = mix(base, swAir * .86 + swLight * (.10 + .18 * back), coverage * cloudParams.x);
     }
     return base;
   }

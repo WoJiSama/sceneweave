@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { createGroundSamplerMm, pointInResolvedMask, resolveFluidSettings, type TerrainAreaV2, type WorldViewV2 } from '@sceneweave/core'
-import { geologyForView, naturalNoise, usesNaturalSurfaceColor } from '@sceneweave/terrain'
+import { geologyForView, naturalNoise, usesNaturalSurfaceColor, type GeologyFacetV2 } from '@sceneweave/terrain'
 import { addMesh, meshGeometry } from './architecture.js'
 import { mineralTint, type EdgeFinish } from './geology-render.js'
 import type { NaturalGround } from './natural-ground.js'
@@ -10,6 +10,47 @@ import { gridInterval } from './terrain-grid.js'
 
 type Edges = { north: number[]; east: number[]; south: number[]; west: number[] }
 interface Sample { height: number; tint: THREE.Color; drowned: boolean; steep: number; finish?: string }
+type EdgePoint = GeologyFacetV2['a']
+type Section = { a: EdgePoint; b: EdgePoint; cliff?: string }
+
+// Preserve directed boundaries. In particular a vertical ledge has two
+// stations at one XY, while an undercut reverses the direction of travel.
+function edgeSections(view: WorldViewV2, geology: ReturnType<typeof geologyForView>) {
+  const result: Record<keyof Edges, Section[]> = { north: [], east: [], south: [], west: [] }
+  if (!view.escarpments?.length && !view.excavations?.length) return result
+  const { x, y, width, height } = view.boundsMm
+  const active = new Set<keyof Edges>()
+  function segment(side: keyof Edges, a: EdgePoint, b: EdgePoint, f: GeologyFacetV2) {
+    const cliff = f.kind === 'rock' && !f.spaceId ? f.cliffId ?? f.entityId : undefined
+    if (f.spaceId || f.cliffId || cliff) active.add(side)
+    result[side].push({ a, b, cliff })
+  }
+  function emit(a: EdgePoint, b: EdgePoint, c: EdgePoint, f: GeologyFacetV2) {
+    if (a.x === b.x && c.x !== a.x) {
+      if (a.x === x) segment('west', a, b, f)
+      if (a.x === x + width) segment('east', a, b, f)
+    }
+    if (a.y === b.y && c.y !== a.y) {
+      if (a.y === y) segment('north', a, b, f)
+      if (a.y === y + height) segment('south', a, b, f)
+    }
+  }
+  for (const tile of geology.tiles(view.floor.id)) {
+    const box = tile.boundsMm
+    if (box.x > x && box.y > y && box.x + box.width < x + width && box.y + box.height < y + height) continue
+    for (const f of tile.facets) {
+      emit(f.a, f.b, f.c, f)
+      emit(f.b, f.c, f.a, f)
+      emit(f.c, f.a, f.b, f)
+    }
+  }
+  for (const key of Object.keys(result) as (keyof Edges)[]) {
+    const hidden = view.audience === 'player' && view.privacyMasks.some(mask =>
+      result[key].some(({ a, b }) => pointInResolvedMask(mask, a) || pointInResolvedMask(mask, b)))
+    if (hidden || !active.has(key)) result[key] = []
+  }
+  return result
+}
 const lastHorizon = new WeakMap<ReturnType<PackResolver>, { signature: string; geometry: WeakRef<THREE.BufferGeometry> }>()
 interface HorizonColors { base: Float32Array; weights: Float32Array; tint: THREE.Color; painted: Map<string, number[]> }
 const horizonColors = new WeakMap<THREE.BufferGeometry, HorizonColors>()
@@ -25,7 +66,8 @@ export function tintLandscape(group: THREE.Group, color: THREE.Color) {
   const attribute = layer.geometry.getAttribute('color')
   for (let i = 0; i < weights.length; i++) {
     const t = weights[i], j = i * 3
-    attribute.setXYZ(i, base[j] + color.r * t, base[j + 1] + color.g * t, base[j + 2] + color.b * t)
+    attribute.setXYZ(i, Math.min(1, base[j] + color.r * t), Math.min(1, base[j + 1] + color.g * t),
+      Math.min(1, base[j + 2] + color.b * t))
   }
   state.tint.copy(color)
   attribute.needsUpdate = true
@@ -54,7 +96,9 @@ export function* mountLandscape(group: THREE.Group, view: WorldViewV2, edges: Ed
   const horizonTint = new THREE.Color(view.environment.sky?.horizonMist?.color ??
     pack.getAtmosphere(view.environment.timeOfDay, view.environment.weather).lighting.fogColor)
   const colours = new Map<string | undefined, THREE.Color>()
-  const sources = new Map<string, { finish: EdgeFinish; area: TerrainAreaV2 }>()
+  const sources = new Map<string, { finish: EdgeFinish; area?: TerrainAreaV2 }>()
+  const sections = edgeSections(view, geology)
+  for (const [id, finish] of finishes ?? []) if (id.startsWith('cliff/')) sources.set(finish.key, { finish })
   const samples = new Map<string, Sample>()
   const nearest = (xM: number, zM: number) => {
     const q = { x: clamp(xM * 1000, x, x + width), y: clamp(zM * 1000, y, y + height) }
@@ -105,16 +149,18 @@ export function* mountLandscape(group: THREE.Group, view: WorldViewV2, edges: Ed
   const south = profile(edges.south, minX, maxX, t => nearest(t, maxZ))
   const west = profile(edges.west, minZ, maxZ, t => nearest(minX, t))
   const east = profile(edges.east, minZ, maxZ, t => nearest(maxX, t))
-  const signature = JSON.stringify([view.sourceId, view.audience, options, sea,
+  const signature = JSON.stringify([view.sourceId, view.audience, options, sea, sections, [...sources.keys()],
     [...samples].map(([station, { height, tint, steep, finish }]) => [station, height, tint.r, tint.g, tint.b, steep, finish])])
   function mount(geometry: THREE.BufferGeometry, base: Float32Array, weights: Float32Array, painted: Map<string, number[]>) {
     lastHorizon.set(pack, { signature, geometry: new WeakRef(geometry) })
-    const material = tracker.trackMaterial(new THREE.MeshStandardMaterial({ roughness: .98, vertexColors: true }))
+    const material = tracker.trackMaterial(new THREE.MeshStandardMaterial({ roughness: .96, vertexColors: true }))
     const landscape = addMesh(group, 'distant-landscape', tracker.trackGeometry(geometry), material)
     landscape.castShadow = false
     landscape.receiveShadow = false
     landscape.userData.reflectionExclude = true
     landscape.userData.hideInStaticExport = true
+    landscape.userData.rockSurface = true
+    landscape.userData.rockRepeat = [1, 1]
     landscape.raycast = () => {}
     const tint = new THREE.Color(-1, -1, -1)
     horizonColors.set(geometry, { base, weights, tint, painted })
@@ -132,7 +178,8 @@ export function* mountLandscape(group: THREE.Group, view: WorldViewV2, edges: Ed
           base[j] = value.r * scale
           base[j + 1] = value.g * scale
           base[j + 2] = value.b * scale
-          attribute.setXYZ(i, base[j] + tint.r * haze, base[j + 1] + tint.g * haze, base[j + 2] + tint.b * haze)
+          attribute.setXYZ(i, Math.min(1, base[j] + tint.r * haze), Math.min(1, base[j + 1] + tint.g * haze),
+            Math.min(1, base[j + 2] + tint.b * haze))
         }
         attribute.needsUpdate = true
       }
@@ -150,13 +197,25 @@ export function* mountLandscape(group: THREE.Group, view: WorldViewV2, edges: Ed
   const painted = new Map<string, number[]>()
   const vertices = new Map<string, number>()
   const tint = new THREE.Color()
-  function vertex(xM: number, zM: number) {
-    const key = xM + '/' + zM
+  function vertex(xM: number, zM: number, station?: EdgePoint, cliff?: string) {
+    // Both side strips and the corner grid must reference the same point,
+    // including underwater borders where the apron gradually deepens.
+    if (station && (station.x === x || station.x === x + width) && (station.y === y || station.y === y + height)
+      && Math.abs(station.elevationMm - nearest(xM, zM).height * 1000) < 1e-5) station = undefined
+    const key = xM + '/' + zM + (station ? '/' + station.elevationMm + '/' + (cliff ?? '') : '')
     const existing = vertices.get(key)
     if (existing !== undefined) return existing
     const px = clamp(xM, minX, maxX), pz = clamp(zM, minZ, maxZ)
     const d = Math.hypot(xM - px, zM - pz)
-    const edge = nearest(px, pz)
+    let edge = nearest(px, pz)
+    if (station) {
+      edge = { ...edge, height: station.elevationMm / 1000 }
+      if (cliff) {
+        edge.steep = 1
+        edge.tint = rock
+        edge.finish = finishes?.get('cliff/' + cliff)?.key
+      }
+    }
     const far = smoothstep(d, 32, Math.max(33, decay))
     const shoulder = smoothstep(d, 1.8, 32)
     const long = naturalNoise(xM / 55, zM / 55, seed)
@@ -164,7 +223,7 @@ export function* mountLandscape(group: THREE.Group, view: WorldViewV2, edges: Ed
     const ridge = (long * .79 + short * .21)
     // Reduce small horizontal details only. Broad plateaux preserve their
     // local datum as they recede instead of converging on world elevation 0.
-    const spread = Math.min(Math.min(width, height) * .00018, Math.max(0, d - 32) * .11)
+    const spread = station ? 0 : Math.min(Math.min(width, height) * .00018, Math.max(0, d - 32) * .11)
     const alongX = pz === minZ || pz === maxZ
     let h = edge.height
     if (spread && px > minX && px < maxX && alongX) {
@@ -186,21 +245,27 @@ export function* mountLandscape(group: THREE.Group, view: WorldViewV2, edges: Ed
     else zM += shift
     const scale = horizon === 'mountains' ? 57 : horizon === 'meadow' ? 2.8 : 24
     const spur = naturalNoise(xM / 6 + edge.height / 16, zM / 7 - edge.height / 13, seed + 3)
-    const rock = smoothstep(d, 1.8, 10) * edge.steep
+    const rockAmount = smoothstep(d, 1.8, 10) * edge.steep
     const roll = relief * (.8 * shoulder * (short - .38) + far * scale * ridge * ridge +
-      rock * (3.7 * (spur - .45) + 5.4 * (short - .38)))
-    if (edge.drowned) {
+      (station ? 0 : rockAmount * (3.7 * (spur - .45) + 5.4 * (short - .38))))
+    if (station) {
+      // Translate the entire stack together. Per-face perturbation here
+      // would tear the lip away from the plateau or invert narrow intervals.
+      const water = (sea ?? view.floor.elevationMm) / 1000
+      h += sea === undefined ? roll : Math.max(0, roll) * smoothstep(h, water, water + 3)
+    } else if (edge.drowned) {
       const basin = (sea ?? view.floor.elevationMm) / 1000 - 5
       h = lerp(edge.height, Math.min(h, basin) - Math.max(0, roll), far)
     } else h += roll
     const haze = smoothstep(d, 32, extent) * .88
     weights.push(haze)
-    const gain = (1 + (.26 * short - .11) * shoulder + rock * (.94 * spur - .49 +
-      .44 * (naturalNoise(xM / 2.8 + h / 2, zM / 3 - h / 5, seed + 5) - .5))) * (1 - haze)
+    const gain = (1 + (.26 * short - .11) * shoulder + rockAmount * .37 * (spur - .5)) * (1 - haze)
     tint.copy(edge.tint).multiplyScalar(gain)
-    if (edge.steep && !edge.finish && d > 1.8) {
+    if (edge.steep && !edge.finish) {
       const [r, g, b] = mineralTint(xM, h, zM)
-      const shade = 1 + (.68 * spur - .35) * edge.steep
+      // At d=0 use precisely the edge's mineral palette. Fade in only
+      // the extra variation belonging to the distant relief.
+      const shade = 1 + (.31 * spur - .155) * rockAmount
       tint.r *= lerp(1, r * shade, edge.steep)
       tint.g *= lerp(1, g * shade, edge.steep)
       tint.b *= lerp(1, b * shade, edge.steep)
@@ -232,13 +297,26 @@ export function* mountLandscape(group: THREE.Group, view: WorldViewV2, edges: Ed
   reach.push(extent)
   const left = reach.map(d => minX - d).reverse(), right = reach.map(d => maxX + d)
   const back = reach.map(d => minZ - d).reverse(), front = reach.map(d => maxZ + d)
-  strip(north.axis, back)
+  function extend(section: Section[], dx: number, dz: number, xs: number[], zs: number[]) {
+    if (!section.length) return strip(xs, zs)
+    for (const { a, b, cliff } of section) {
+      let u = -1, v = -1
+      for (const d of reach) {
+        const i = vertex(a.x / 1000 + dx * d, a.y / 1000 + dz * d, a, cliff)
+        const j = vertex(b.x / 1000 + dx * d, b.y / 1000 + dz * d, b, cliff)
+        if (u >= 0) indices.push(u, v, j, u, j, i)
+        u = i
+        v = j
+      }
+    }
+  }
+  extend(sections.north, 0, -1, north.axis, back)
   yield
-  strip(south.axis, front)
+  extend(sections.south, 0, 1, south.axis, front)
   yield
-  strip(left, west.axis)
+  extend(sections.west, -1, 0, left, west.axis)
   yield
-  strip(right, east.axis)
+  extend(sections.east, 1, 0, right, east.axis)
   yield
   for (const xs of [left, right]) for (const zs of [back, front]) strip(xs, zs)
   const geometry = meshGeometry(positions, uv, indices)

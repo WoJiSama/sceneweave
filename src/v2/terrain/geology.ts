@@ -3,10 +3,11 @@ import {
   isLayerHidden, sameJsonValue, type AudienceSceneV2, type BoundsMm, type Id, type PointMm, type SolidIntervalV2,
   type SpatialQueryOptionsV2, type SpatialSurfaceHitV2, type SpatialTraceHitV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
+import { stitchFacets } from './excavation-weld.js'
 import { gridCell, prepareCavity, prepareHost, type Host } from './excavation.js'
 import { appendCell, bakeTile, facetNormal, tileExtents, type GeologyFacetV2, type GeologyTileV2, type TileExtent } from './excavation-mesh.js'
-import { roofSupport } from './floating.js'
-import { overlaps, padBounds, pointBounds, segmentBounds } from './fluid-geometry.js'
+import { floatingClearanceRisk, roofSupport } from './floating.js'
+import { overlaps, padBounds, pointBounds, segmentBounds, spatialIndex, type SpatialIndex } from './fluid-geometry.js'
 import { sectionEdges, solidSlice } from './geology-slice.js'
 import { projectSupportedView } from './geology-support.js'
 
@@ -18,7 +19,7 @@ export interface GeologyV2 {
   terrainIntervalsAt(terrainFloorId: Id, p: PointMm, stage: 'host' | 'excavated'): readonly SolidIntervalV2[]
   terrainSurfaceAt(terrainFloorId: Id, p: PointMm): SpatialSurfaceHitV2 | undefined
   traceSegment(fromMm: WorldPointMm, toMm: WorldPointMm, options?: SpatialQueryOptionsV2): SpatialTraceHitV2 | undefined
-  groundAt(floorId: Id, p: PointMm, spaceId?: Id): number | undefined
+  groundAt(floorId: Id, p: PointMm, spaceId?: Id, supportElevationMm?: number): number | undefined
   tiles(terrainFloorId: Id, boundsMm?: BoundsMm): Iterable<GeologyTileV2>
   /** A void step is a cooperative pause. Only complete tiles enter the shared cache. */
   tileSteps(terrainFloorId: Id, boundsMm?: BoundsMm): Iterable<GeologyTileV2 | void>
@@ -27,6 +28,9 @@ export interface GeologyV2 {
   /** True rock cross-section, or the dry top surface as seen from above. */
   solidSlice(terrainFloorId: Id, elevationMm: number, kind?: 'solid' | 'surface'): MultiPolygon
   section(terrainFloorId: Id, elevationMm: number): readonly [PointMm, PointMm][]
+  patchShells(id: Id): ReadonlyMap<Id, 'contour' | 'legacy'>
+  /** Shape decision for heightfield-only sculpted islands. */
+  sculptedShell(id: Id): 'contour' | 'legacy' | undefined
   patchOutlines(terrainFloorId: Id): readonly (readonly PointMm[][])[]
   /** A support change here can also move the underside of a higher patch. */
   supportsPatchAbove(terrainFloorId: Id, outline: PointMm[]): boolean
@@ -43,7 +47,7 @@ const previousTerrain = new WeakMap<object, WeakRef<GeologyV2>>()
 const terrainInputs = new WeakMap<GeologyV2, unknown>()
 function geometryInputs(scene: ProjectedScene) {
   return [scene.excavations, scene.floors.map(v => [
-    v.sourceId, v.audience, v.floor, v.boundsMm, v.excavations, v.layers,
+    v.sourceId, v.audience, v.floor, v.boundsMm, v.escarpments, v.excavations, v.layers,
     v.rooms, v.walls, v.buildings, v.paths, v.terrainAreas, v.derivedRelations,
     v.relations, v.environment.landscape?.baseFloorId,
   ])]
@@ -51,7 +55,7 @@ function geometryInputs(scene: ProjectedScene) {
 
 export function hasSpatialGround(view: WorldViewV2): boolean {
   return view.floor.terrainDomain === 'none' || view.floor.terrainDomain === 'patches' ||
-    !!view.floor.surfaceHostFloorId || !!view.excavations?.length ||
+    !!view.escarpments?.length || !!view.floor.surfaceHostFloorId || !!view.excavations?.length ||
     view.environment.landscape?.baseFloorId === view.floor.id
 }
 
@@ -72,12 +76,11 @@ function facetBounds({ a, b, c }: GeologyFacetV2): BoundsMm {
   return { x, y, width: Math.max(a.x, b.x, c.x) - x, height: Math.max(a.y, b.y, c.y) - y }
 }
 
-interface FaceIndex { head: Int32Array; prev: Int32Array }
+interface FaceIndex { head: Int32Array; prev: Int32Array; wide?: SpatialIndex<GeologyFacetV2> }
 const faceIndexes = new WeakMap<GeologyTileV2, FaceIndex>()
 
-/** The cut kernel already split every face at grid cell boundaries. Retain
- * those bins for ray, capsule and footprint queries instead of sorting a
- * second BVH. A vertical wall can lie exactly on a bin boundary. */
+// Keep the original 2.5D bins for small triangles. Merged faces crossing
+// cell boundaries live in a second index keyed by their complete footprint.
 type Ray = { origin: WorldPointMm; dx: number; dy: number; dz: number; limit: number }
 function rayRange(origin: number, delta: number, left: number, right: number) {
   if (Math.abs(delta) < 1e-8) return left <= origin && origin <= right ? [0, 1] : undefined
@@ -92,7 +95,9 @@ function rayRange(origin: number, delta: number, left: number, right: number) {
 const probes = new WeakMap<Host, Map<number, GeologyFacetV2[]>>()
 function probe(host: Host, col: number, row: number, ray?: Ray, aboveMm?: number) {
   const { xs, ys, heightAt } = host.grid, index = row * xs.length + col
-  if (ray || aboveMm !== undefined) {
+  if ((ray || aboveMm !== undefined) && !host.relief.index.search({
+    x: xs[col], y: ys[row], width: xs[col + 1] - xs[col], height: ys[row + 1] - ys[row],
+  }, () => true)) {
     const a = heightAt(index), b = heightAt(index + 1), c = heightAt(index + xs.length), d = heightAt(index + xs.length + 1)
     // The two affine triangles attain their maximum at a grid corner.
     // Subtracting voids or truncating a suspended base cannot raise it.
@@ -126,16 +131,23 @@ function visitFaces(host: Host, extent: TileExtent, tile: GeologyTileV2 | undefi
   if (tile && !index) {
     const head = new Int32Array(width * (bottom - top + 1)).fill(-1)
     const prev = new Int32Array(tile.facets.length)
+    const wide: GeologyFacetV2[] = []
     for (let k = 0; k < tile.facets.length; k++) {
       const { a, b, c } = tile.facets[k]
       const i = Math.min(right, Math.max(left, gridCell(xs, (a.x + b.x + c.x) / 3)))
       const j = Math.min(bottom, Math.max(top, gridCell(ys, (a.y + b.y + c.y) / 3)))
+      if (host.relief.panels.length && (Math.min(a.x, b.x, c.x) < xs[i] || Math.max(a.x, b.x, c.x) > xs[i + 1] ||
+        Math.min(a.y, b.y, c.y) < ys[j] || Math.max(a.y, b.y, c.y) > ys[j + 1])) {
+        wide.push(tile.facets[k])
+        continue
+      }
       const cell = (j - top) * width + i - left
       prev[k] = head[cell]
       head[cell] = k
     }
-    faceIndexes.set(tile, index = { head, prev })
+    faceIndexes.set(tile, index = { head, prev, wide: wide.length ? spatialIndex(wide, facetBounds) : undefined })
   }
+  index?.wide?.search(bounds, face => { visit(face) })
   const startX = Math.max(left, gridCell(xs, bounds.x - 1e-5)), startY = Math.max(top, gridCell(ys, bounds.y - 1e-5))
   const endX = Math.min(right, gridCell(xs, bounds.x + bounds.width + 1e-5))
   const endY = Math.min(bottom, gridCell(ys, bounds.y + bounds.height + 1e-5))
@@ -207,6 +219,7 @@ function* cachedTile(host: Host, view: WorldViewV2, extent: TileExtent) {
   // Multiple small patches can share a tile. Only sample the base planes
   // of cells that intersect that particular outline and their common rim.
   for (const patch of local.patches) {
+    if (patch.shell) continue
     const b = patch.rings[0].bounds
     const left = Math.max(fromX, gridCell(grid.xs, b.x - 1e-5)), top = Math.max(fromY, gridCell(grid.ys, b.y - 1e-5))
     const right = Math.min(toX, 1 + gridCell(grid.xs, b.x + b.width + 1e-5))
@@ -216,7 +229,7 @@ function* cachedTile(host: Host, view: WorldViewV2, extent: TileExtent) {
   const key = JSON.stringify([boundsMm, grid.xs.slice(fromX, endX + 2), grid.ys.slice(fromY, endY + 2), host.patchy,
     // Finish colour and entrance framing belong to the renderer. They do
     // not move a seam or change which excavation owns a collision facet.
-    samples, local.cuts.map(({ cavity: c }) => [c.id, c.floorId, c.terrainFloorId, c.polygonMm,
+    samples, view.escarpments, local.patches.map(p => p.shell?.facetsIn(margin).map(f => [f.a, f.b, f.c, host.broad.has(f)])), local.cuts.map(({ cavity: c }) => [c.id, c.floorId, c.terrainFloorId, c.polygonMm,
       c.bottomElevationMm, c.clearHeightMm, c.ceiling]), local.patches.map(p => [p.areaId, p.support, p.rings.map(r => r.points)]),
     view.terrainAreas.filter(area => overlaps(margin, footprint(area.polygonMm)) && !isLayerHidden(view.layers, area.layerId))
       .map(area => [area.id, area.spaceId, area.kind, area.priority, area.elevationMm, area.polygonMm]),
@@ -242,13 +255,6 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
   }
   const key = audience === 'gm' && scene.floors.find(v => v.floor.heightfield)?.floor.heightfield?.rleMm
   const anchor = key && Object.isFrozen(key) ? key : undefined
-  const inputs = anchor ? geometryInputs(scene) : undefined
-  const reuse = anchor && previousTerrain.get(anchor)?.deref()
-  if (reuse && sameJsonValue(terrainInputs.get(reuse), inputs)) {
-    compiled.set(scene, reuse)
-    for (const view of views.values()) bindGeologyToView(view, reuse)
-    return reuse
-  }
   const cavities = scene.excavations.filter(cut => (audience !== 'player' || cut.visibility === 'public') &&
     !isLayerHidden(views.get(cut.floorId)?.layers, cut.layerId)).map(prepareCavity)
   const ordered = scene.floors.toSorted((a, b) => a.floor.elevationMm - b.floor.elevationMm || a.floor.index - b.floor.index)
@@ -257,6 +263,7 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
   const cutsById = new Map(cavities.map(c => [c.cavity.id, c]))
   const decks = ordered.some(v => v.floor.terrainDomain === 'patches') ? roofSupport(ordered) : undefined
 
+  const occupied = decks && floatingClearanceRisk(ordered, id => hosts.get(id)?.high)
   for (const view of ordered) {
     if (view.floor.terrainDomain === 'none') continue
     const beneath = [...hosts.values()].filter(h => h.floor.elevationMm < view.floor.elevationMm)
@@ -268,11 +275,23 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
         }
       }
       return support
-    })
+    }, (bounds, minimum, maximum) => !!occupied?.(view.floor.id, bounds, minimum, maximum)
+      || beneath.some(h => h.high > minimum - 2200 && overlaps(h.boundsMm, bounds))
+      || ordered.some(v => v.rooms.some(r => overlaps(footprint(r.polygonMm), bounds))))
     hosts.set(view.floor.id, host)
     tilesByHost.set(view.floor.id, new Map())
   }
 
+  // Geometry sharing depends on the final shell decision. Moving an object
+  // with ample overhead clearance must not rebuild a multi-floor island.
+  const inputs = anchor ? [geometryInputs(scene), [...hosts.values()].map(h => h.patches.map(p => !!p.shell))] : undefined
+  const reuse = anchor && previousTerrain.get(anchor)?.deref()
+  if (reuse && sameJsonValue(terrainInputs.get(reuse), inputs)) {
+    compiled.set(scene, reuse)
+    for (const view of views.values()) bindGeologyToView(view, reuse)
+    return reuse
+  }
+  const broadTiles = new Map<Host, GeologyTileV2>()
   function* tileSteps(id: Id, boundsMm?: BoundsMm) {
     const host = hosts.get(id)
     if (!host) return
@@ -287,6 +306,26 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
       }
       yield tile
     }
+    if (!host.broad.size) return
+    let wide = broadTiles.get(host)
+    if (!wide && !boundsMm) {
+      const facets = [...host.broad]
+      const count = facets.length
+      // Conform the original large triangles to the exact carved seams.
+      // This only splits an edge, it never samples the underside on a grid.
+      for (const part of cache.values()) for (const f of part.facets) {
+        if (f.kind !== 'ground' || f.cliffId) facets.push(f)
+      }
+      yield* stitchFacets(facets, count, true)
+      wide = { boundsMm: host.boundsMm, facets, minElevationMm: host.low, maxElevationMm: host.high, castsShadow: true }
+      broadTiles.set(host, wide)
+    }
+    if (wide && !boundsMm) yield wide
+    else {
+      const faces: GeologyFacetV2[] = []
+      host.broadIndex.search(boundsMm!, f => { faces.push(f) })
+      if (faces.length) yield { boundsMm: host.boundsMm, facets: faces, minElevationMm: host.low, maxElevationMm: host.high, castsShadow: true }
+    }
   }
 
   function* tiles(id: Id, boundsMm?: BoundsMm) {
@@ -297,6 +336,7 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
     const host = hosts.get(id)
     if (!host) return
     const cache = tilesByHost.get(id)!
+    host.broadIndex.search(bounds, face => { visit(face) })
     for (const extent of tileExtents(host, bounds)) {
       const tile = cache.get(extent.y * host.grid.xs.length + extent.x)
       if (tile && aboveMm !== undefined && tile.maxElevationMm <= aboveMm) continue
@@ -367,7 +407,7 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
       }, undefined, aboveMm)
       return faces
     },
-    groundAt(id, p, spaceId) {
+    groundAt(id, p, spaceId, supportElevationMm) {
       const floor = views.get(id)?.floor
       if (!floor || !overlaps(floor.boundsMm, pointBounds(p))) return
       const cut = spaceId && cutsById.get(spaceId)
@@ -376,12 +416,39 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
         return hosts.get(cut.cavity.terrainFloorId)?.intervals(p).find(span =>
           Math.abs(span.topElevationMm - level) < 1e-6)?.topElevationMm
       }
-      if (floor.surfaceHostFloorId) return hosts.get(floor.surfaceHostFloorId)?.surface(p)?.pointMm.elevationMm
-      if (floor.terrainDomain === 'none') return floor.elevationMm
-      return hosts.get(id)?.intervals(p).at(-1)?.topElevationMm
+      if (!floor.surfaceHostFloorId && floor.terrainDomain === 'none') return floor.elevationMm
+      const host = hosts.get(floor.surfaceHostFloorId ?? id)
+      const intervals = host?.intervals(p)
+      if (intervals && intervals.length > 1 && host?.relief.panels.length) {
+        const limit = (supportElevationMm ?? floor.elevationMm) + 350
+        const support = intervals.findLast(s => s.topElevationMm <= limit && s.top !== 'excavation-floor')
+        if (support) return support.topElevationMm
+      }
+      return intervals?.at(-1)?.topElevationMm
     },
     solidSlice: slice,
     section: (id, level) => hosts.has(id) ? sectionEdges(hosts.get(id)!, slice(id, level)) : [],
+    patchShells(id) {
+      const result = new Map<Id, 'legacy' | 'contour'>()
+      const groups = hosts.get(id)?.patches.filter(p => p.sourceAreaIds?.length && p.support.mode !== 'grounded') ?? []
+      for (const p of groups) for (const key of p.sourceAreaIds!) {
+        if (result.get(key) !== 'legacy') result.set(key, p.shell ? 'contour' : 'legacy')
+      }
+      // All fragments of one user-drawn area share a single support mode.
+      let changed = true
+      while (changed) {
+        changed = false
+        for (const { sourceAreaIds: keys } of groups) if (keys!.some(k => result.get(k) === 'legacy')) {
+          for (const k of keys!) if (result.get(k) !== 'legacy') { result.set(k, 'legacy'); changed = true }
+        }
+      }
+      return result
+    },
+    sculptedShell(id) {
+      const patches = hosts.get(id)?.patches.filter(patch => patch.areaId === undefined) ?? []
+      if (!patches.length) return undefined
+      return patches.every(patch => !!patch.shell) ? 'contour' : 'legacy'
+    },
     patchOutlines: id => hosts.get(id)?.patches.map(patch => patch.rings.map(ring => ring.points)) ?? [],
     supportsPatchAbove(id, outline) {
       const host = hosts.get(id)
@@ -410,7 +477,7 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
 export function resolveSupportedFloors(scene: AudienceSceneV2): AudienceSceneV2 {
   const prior = supported.get(scene)
   if (prior) return prior
-  if (!scene.floors.some(v => v.floor.surfaceHostFloorId || v.rooms.some(room => room.spaceId))) return scene
+  if (!scene.floors.some(v => v.floor.surfaceHostFloorId || v.rooms.some(room => room.spaceId || room.supportElevationMm !== undefined))) return scene
   const source = compileGeology(scene)
   const result = { ...scene, floors: scene.floors.map(view => projectSupportedView(view, source)) }
   supported.set(scene, result)

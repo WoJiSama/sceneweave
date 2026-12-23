@@ -1,4 +1,7 @@
 import { z } from 'zod'
+import type { ZodType } from 'zod'
+import type { SurfaceAssetRefV2 } from '../world.js'
+import { MAX_ESCARPMENTS, MAX_ESCARPMENT_GUIDE_POINTS, MAX_ESCARPMENT_STATIONS, validEscarpmentGuide } from './escarpment.js'
 import { isSimpleRingMm } from '../drawing.js'
 import {
   MAX_CAMERA_VIEWPOINTS, MAX_ENCLOSURES, MAX_SEALED_ENCLOSURES, MAX_TERRAIN_EXCAVATIONS,
@@ -24,12 +27,27 @@ const ceiling = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('arch'), axisDeg: degree, riseMm: mm.min(100).max(20_000) }),
 ])
 
+export const floatingShellSchema = z.enum(['legacy', 'contour'])
+
 export const groundSupportSchema = z.discriminatedUnion('mode', [
   z.strictObject({ mode: z.literal('grounded') }),
-  z.strictObject({ mode: z.enum(['auto', 'floating']), depthMm, profile: z.enum(['terraced', 'rugged', 'weathered']).optional(),
+  z.strictObject({ mode: z.enum(['auto', 'floating']), depthMm, profile: z.enum(['terraced', 'rugged', 'weathered']).optional(), shell: floatingShellSchema.optional(),
     rootDensity: fraction.optional(), seed }),
   z.strictObject({ mode: z.literal('flat'), depthMm }),
 ])
+
+export function escarpmentsSchema(surface: ZodType<SurfaceAssetRefV2>) {
+  const displacement = mm.min(-120_000).max(120_000)
+  const station = z.strictObject({
+    distanceMm: mm.nonnegative(), bottomElevationMm: spatialElevation, topElevationMm: spatialElevation,
+    offsetMm: displacement.optional(), overhangMm: displacement.optional(), recessMm: displacement.nonnegative().optional(),
+  })
+  return z.array(z.strictObject({
+    ...entity, guideMm: z.array(point).min(2).max(MAX_ESCARPMENT_GUIDE_POINTS), closed: z.boolean().optional(),
+    highSide: z.enum(['left', 'right']), stations: z.array(station).min(1).max(MAX_ESCARPMENT_STATIONS),
+    seed, surfaceAssetRef: surface.optional(),
+  }).refine(validEscarpmentGuide, '请检查崖线自交、控制站顺序与崖高。')).max(MAX_ESCARPMENTS).optional()
+}
 
 export const excavationSchema = z.strictObject({
   ...entity, terrainFloorId: id, bottomElevationMm: spatialElevation, clearHeightMm: mm.min(250).max(50_000),

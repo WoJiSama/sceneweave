@@ -2,8 +2,11 @@ import polygonClipping, { type MultiPolygon, type Polygon } from 'polygon-clippi
 import { WATERFRONT_DECK_THICKNESS_MM, effectiveOpeningBlocksMovement, propJointFootprintsMm, propRotationAxes, wallLengthMm,
   type PathV2, type PointMm, type WallV2, type WorldViewV2 } from '@sceneweave/core'
 import { fluidHeightSampler, type FluidHeightSampler } from './fluid-bed.js'
+import { mix } from './fluid-geometry.js'
 import { createFluidField } from './fluid.js'
+import { geologyForView } from './geology.js'
 import { createTerrainProvider, effectiveBridgeDeck, terrainAreaOrder, terrainOriginMm, terrainPathSpans, type PlanBounds, type TerrainProviderV2 } from './provider.js'
+import { inclinedPathSpans, PATH_SLAB_MM } from './spatial-solids.js'
 
 export interface WorldKitColliderV2 {
   id: string
@@ -51,25 +54,34 @@ function wallBoxes(wall: WallV2, emit: EmitBox): void {
   solidWall(cursor, length)
 }
 
-function pathBoxes(path: PathV2, datum: number, emit: EmitBox, bridge?: ReturnType<typeof effectiveBridgeDeck>): void {
-  if (path.kind === 'road') return
+function pathBoxes(id: string, tag: Exclude<PathV2['kind'], 'road'>, spans: ReturnType<typeof inclinedPathSpans>, emit: EmitBox): void {
   let part = 0
-  for (const { start, end, startHeightMm, endHeightMm } of terrainPathSpans(path, bridge)) {
+  for (const { start, end, startHeightMm, endHeightMm, footings } of spans) {
     const length = end.distanceMm - start.distanceMm, rise = endHeightMm - startHeightMm
     const angled = start.center.x !== end.center.x && start.center.y !== end.center.y
     // Axis-aligned treads need exactly one box. Inclines also limit each vertical step to about 180 mm.
-    const count = path.kind === 'stairs' && !angled ? 1 : Math.min(4096, Math.max(Math.ceil(length / 500), Math.ceil(Math.abs(rise) / 180) + 1))
-    for (let i = 0; i < count; i++) {
-      const t0 = i / count, t1 = (i + 1) / count
-      const extent = (axis: 'x' | 'y') => {
-        const a = start.left[axis], b = start.right[axis], da = end.left[axis] - a, db = end.right[axis] - b
-        const values = [a + da * t0, b + db * t0, a + da * t1, b + db * t1]
-        return [Math.min(...values), Math.max(...values)]
+    const count = tag === 'stairs' && !angled ? 1 : Math.min(4096, Math.max(Math.ceil(length / 500), Math.ceil(Math.abs(rise) / 180) + 1))
+    function strip(left: 'left' | 'center', right: 'center' | 'right', base?: NonNullable<typeof footings>[number]) {
+      for (let i = 0; i < count; i++) {
+        const t0 = i / count, t1 = (i + 1) / count
+        const extent = (axis: 'x' | 'y') => {
+          const a = start[left][axis], b = start[right][axis], c = end[left][axis], d = end[right][axis]
+          const values = [mix(a, c, t0), mix(b, d, t0), mix(a, c, t1), mix(b, d, t1)]
+          return [Math.min(...values), Math.max(...values)]
+        }
+        const [minX, maxX] = extent('x'), [minY, maxY] = extent('y')
+        const top = startHeightMm + rise * (count === 1 ? 0.5 : i / (count - 1))
+        const bottom = base ? Math.min(mix(base[0], base[1], t0), mix(base[0], base[1], t1),
+          mix(base[3], base[2], t0), mix(base[3], base[2], t1)) : top - PATH_SLAB_MM
+        emit(tag + ':' + id + ':' + part++, tag, 'platform', { minX, maxX, minY, maxY }, bottom, top)
       }
-      const [minX, maxX] = extent('x'), [minY, maxY] = extent('y')
-      const top = startHeightMm + rise * (count === 1 ? 0.5 : i / (count - 1))
-      const bottom = path.kind === 'bridge' ? top - 100 : Math.min(datum, path.elevationMm, top - 25)
-      emit(path.kind + ':' + path.id + ':' + part++, path.kind, 'platform', { minX, maxX, minY, maxY }, bottom, top)
+    }
+    const [left, right] = footings ?? []
+    if (!footings || left && right && left[0] === left[3] && left[1] === left[2] &&
+        left.every((bottom, i) => bottom === right[i])) strip('left', 'right', left)
+    else {
+      strip('left', 'center', left)
+      strip('center', 'right', right)
     }
   }
 }
@@ -134,7 +146,7 @@ function levelTerrace(plan: PlanBounds, lowerRoomVertices: PointMm[], supportedA
   }
 }
 
-export function compileColliders(view: WorldViewV2, options: { centered?: boolean; terrain?: TerrainProviderV2 } = {}): WorldKitColliderV2[] {
+function compileBoxes(view: WorldViewV2, options: { centered?: boolean; terrain?: TerrainProviderV2 } = {}): WorldKitColliderV2[] {
   const origin = terrainOriginMm(view, options.centered)
   const terrain = options.terrain ?? createTerrainProvider(view, options)
   const boxes: WorldKitColliderV2[] = []
@@ -148,8 +160,14 @@ export function compileColliders(view: WorldViewV2, options: { centered?: boolea
   }
   for (const wall of view.walls) wallBoxes(wall, emit)
   const datum = view.floor.elevationMm
-  for (const path of view.paths) pathBoxes(path, datum, emit, effectiveBridgeDeck(view, path, point =>
-    terrain.getGroundHeightAt((point.x - origin.x) / 1000, (point.y - origin.y) / 1000) * 1000))
+  let geology: ReturnType<typeof geologyForView> | undefined
+  for (const path of view.paths) {
+    if (path.kind === 'road') continue
+    const spans = path.kind === 'bridge' ? terrainPathSpans(path, effectiveBridgeDeck(view, path, point =>
+      terrain.getGroundHeightAt((point.x - origin.x) / 1000, (point.y - origin.y) / 1000) * 1000)) :
+      inclinedPathSpans(view, path, geology ??= geologyForView(view))
+    pathBoxes(path.id, path.kind, spans, emit)
+  }
 
   const higherLayers: Polygon[] = []
   for (const room of view.rooms) {
@@ -240,3 +258,9 @@ export function compileColliders(view: WorldViewV2, options: { centered?: boolea
   }
   return boxes
 }
+
+/** The renderer and the box export share the same measured stair and ramp sections. */
+export const compileColliders = Object.assign(compileBoxes, {
+  inclinedPathSpans: (view: WorldViewV2, path: PathV2) => inclinedPathSpans(view, path),
+  pathSlabMm: PATH_SLAB_MM,
+})

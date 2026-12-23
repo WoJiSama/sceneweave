@@ -72,7 +72,7 @@ export function buildUvttDocument(view: WorldViewV2, options: UvttOptions = {}):
   const portals: UvttPortal[] = []
   // Legacy exports have established portal and room-boundary conventions. Spatial
   // maps additionally close the mask perimeter and clip all geometry behind it.
-  const masks = view.audience === 'player' && (view.relations?.spatialVersion || view.excavations?.length
+  const masks = view.audience === 'player' && (view.relations?.spatialVersion || view.excavations?.length || view.escarpments?.length
     || view.privacyVolumes?.some(mask => mask.bottomElevationMm !== view.floor.elevationMm
       || mask.topElevationMm !== view.floor.elevationMm + 2650)) ? view.privacyMasks : []
   const clip = createPublicSegmentClipper(masks)

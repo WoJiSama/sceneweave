@@ -5,6 +5,7 @@ import {
 } from '@sceneweave/core'
 import { enclosureUniforms, setEnclosureUniforms } from './enclosure-uniforms.js'
 import { configureOptics, opticalUniforms } from './medium-optics.js'
+import { mediumSky } from './medium-sky.js'
 import { requiresMediumPass, SceneVisualPass } from './volumetric-fog.js'
 
 const hall: EnclosureV2 = {
@@ -30,6 +31,8 @@ function harness(hdr = true) {
     else {
       const { material } = s.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>
       if (material.name === 'spatial-optical-transport') {
+        // ANGLE/D3D11 emulates dynamic vec4 component access in a loop.
+        expect(material.fragmentShader).not.toMatch(/swCloudStrength\s*\[/)
         expect(material.depthFunc).toBe(THREE.AlwaysDepth)
         expect(material.depthWrite).toBe(true)
         expect(material.toneMapped).toBe(false)
@@ -63,6 +66,26 @@ function harness(hdr = true) {
 }
 
 describe('external medium, sealed glass and display composition', () => {
+  it('retreats cloud samples at opaque depth and keeps the original sky ramp', () => {
+    expect(mediumSky).toContain('bool sky = textureLod(sceneDepth, fogUV, 0.0).r >= 1.0;')
+    expect(mediumSky).toContain('float weight = swLowCloudWeight(t, stop, sky);')
+    expect(mediumSky).toContain('integrated += pocket * layer * weight;')
+    const weight = mediumSky.match(/float swLowCloudWeight[^\{]+\{([^}]+)\}/)![1]
+    expect(weight).toContain('if (sky) return smoothstep(.75, 6.0, t);')
+    const solidRamp = /return smoothstep\(([.\d]+), ([.\d]+), t\) \* smoothstep\(([.\d]+), ([.\d]+), stop - t\);/.exec(weight)!
+    const [nearFrom, nearTo, solidFrom, solidTo] = solidRamp.slice(1).map(Number)
+    const { smoothstep } = THREE.MathUtils
+    const solid = (t: number, stop: number) => smoothstep(t, nearFrom, nearTo) * smoothstep(stop - t, solidFrom, solidTo)
+    expect(solid(20, 21.5)).toBe(0)
+    expect(solid(20, 25)).toBeGreaterThan(0)
+    expect(solid(20, 25)).toBeLessThan(1)
+    expect(solid(20, 29)).toBe(1)
+    expect(solid(2, 30)).toBeLessThan(smoothstep(2, .75, 6))
+    // A far-plane termination that happens to be this close still weighs
+    // the sky sample at its full original density.
+    expect(smoothstep(20, .75, 6)).toBe(1)
+  })
+
   it('prepares the same transport for glass, rain and the main image across topology edits', () => {
     const { renderer, pass, frame, scene, draw, render, pane } = harness()
     const sample = (noSeals: boolean, noOcean: boolean) => {

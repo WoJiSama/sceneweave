@@ -2,7 +2,8 @@ import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, createNaturalSurface, filterWorldForAudience, type TerrainAreaV2, type WorldViewV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
-import { compileGeology, encodeHeightfieldRle, geologyForView } from '@sceneweave/terrain'
+import { compileGeology, encodeHeightfieldRle, geologyForView, type GeologyFacetV2 } from '@sceneweave/terrain'
+import { mountGeologicalGround } from './geology-render.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { pickPropPlacement3D } from './placement.js'
 import { tintLandscape } from './geology-landscape.js'
@@ -40,6 +41,77 @@ function covers(geometry: THREE.BufferGeometry, x: number, y: number, z: number)
 }
 
 describe('spatial terrain in the ordinary Three scene', () => {
+  it('recognizes a symmetric 53° turf ridge even when its area-weighted normals point up', () => {
+    const v = view()
+    v.environment = { ...v.environment, landscape: { baseFloorId: v.floor.id } }
+    raised(v, x => 3000 - Math.abs(x - 6) * 500)
+    render(v, group => {
+      const ground = group.getObjectByName('terrain-ground') as THREE.Mesh<THREE.BufferGeometry>
+      const p = ground.geometry.getAttribute('position'), n = ground.geometry.getAttribute('normal')
+      const sides = new Set<number>()
+      for (let i = 0; i < p.count; i++) {
+        if (p.getX(i) === 6 && p.getZ(i) === 5) sides.add(Math.sign(n.getX(i)))
+      }
+      expect(sides).toEqual(new Set([-1, 1]))
+      expect(group.getObjectByName('exposed-rock')).toBeUndefined()
+    })
+  })
+
+  it('retains cave face roles through Float32 culling and regional packing without sharing writable buffers', () => {
+    const v = view(), id = 'gallery', floorId = v.floor.id
+    v.excavations = [{ id, floorId, terrainFloorId: floorId, polygonMm: rect(0,0,10000,8000),
+      bottomElevationMm: 0, clearHeightMm: 3000, visibility: 'public' }]
+    const point = (x: number, y: number, elevationMm: number) => ({ x, y, elevationMm })
+    const a = point(2000,3000,3000), b = point(6000,3000,3000)
+    const c = point(2000,1000,3000), d = point(2000,5000,2000)
+    const common = { spaceId: id, entityId: id }
+    const facets: GeologyFacetV2[] = [
+      { ...common, kind: 'rock', a, b, c: point(2000,3000,3000.0001) },
+      { ...common, kind: 'excavation-ceiling', a, b, c },
+      { ...common, kind: 'excavation-ceiling', a: b, b: a, c: d },
+      { ...common, kind: 'rock', a: c, b, c: point(2000,1000,0) },
+      { ...common, kind: 'excavation-floor', a: point(2000,3000,0), b: point(6000,3000,0), c: point(2000,5000,0) },
+    ]
+    const tiles = [facets.slice(0,2),facets.slice(2)].map(faces => ({
+      facets: faces, boundsMm: v.boundsMm, castsShadow: true, minElevationMm: 0, maxElevationMm: 3000,
+    }))
+    const steps = vi.spyOn(geologyForView(v), 'tileSteps').mockReturnValue(tiles)
+    const tracker = new ResourceTracker(), pack = createFantasyMedievalPack()
+    const triple = { color: '#99836e', metalness: 0, roughness: .85 }
+    const paint = vi.spyOn(pack, 'getSurfaceMaterial').mockReturnValue(triple)
+    function mount() {
+      const group = new THREE.Group()
+      const stages = mountGeologicalGround(group, v, () => pack, tracker, 'pure-3d', 'high', undefined,
+        () => triple, () => {}, () => {})
+      while (!stages.next().done) { /* drain tile steps */ }
+      expect(group.children).toHaveLength(1)
+      const shell = group.children[0] as THREE.Mesh<THREE.BufferGeometry>
+      expect(shell.userData.pickTarget).toEqual({ kind: 'excavation', id })
+      expect(shell.geometry.index!.count).toBe(12)
+      return shell.geometry
+    }
+    try {
+      const geometry = mount(), index = geometry.index!, normal = geometry.getAttribute('normal')
+      // Adjacent, differently tiled facets meet at ~26.57 degrees.
+      const shared = new THREE.Vector3().fromBufferAttribute(normal, index.getX(0))
+      expect(shared.y).toBeLessThan(-.9)
+      expect(shared.y).toBeGreaterThan(-1)
+      expect(new THREE.Vector3().fromBufferAttribute(normal, index.getX(5))).toEqual(shared)
+      const color = geometry.getAttribute('color').array.slice()
+      geometry.getAttribute('color').setXYZ(0, 0, 0, 0)
+      geometry.getAttribute('position').setY(0, 91)
+      index.setX(0, 3)
+      const restored = mount()
+      expect(restored.getAttribute('position').getY(restored.index!.getX(0))).toBe(3)
+      expect(restored.getAttribute('color').array).toEqual(color)
+    } finally {
+      paint.mockRestore()
+      steps.mockRestore()
+      tracker.disposeAll()
+      pack.disposeTextures?.()
+    }
+  })
+
   it('places on the actual cave floor and distinguishes the host rock above the same XY', () => {
     const v = view(), floorId = v.floor.id
     raised(v, () => 7000)

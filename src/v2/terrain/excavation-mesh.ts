@@ -1,12 +1,17 @@
 import type {
-  BoundsMm, Id, PointMm, SpatialNormalV2, SpatialSurfaceKindV2, WorldPointMm,
+  BoundsMm, Id, PointMm, SpatialSurfaceKindV2, WorldPointMm,
 } from '@sceneweave/core'
 import { epsilonMm, gridCell, type Cavity, type Height, type Host } from './excavation.js'
 import { stitchFacets } from './excavation-weld.js'
 import { cross, difference, mixPoint, overlaps, padBounds, type FluidRingEdge } from './fluid-geometry.js'
 import type { GroundPatch } from './floating.js'
 
+export { normalOf as facetNormal } from './escarpment.js'
+import { centroid, emit, split, worldPoint, type Face } from './facet-clipping.js'
+import { appendRelief, hasRelief } from './relief-column.js'
+
 export interface GeologyFacetV2 {
+  cliffId?: Id
   a: WorldPointMm
   b: WorldPointMm
   c: WorldPointMm
@@ -28,69 +33,6 @@ interface Plane {
   kind: GeologyFacetV2['kind']
   cut?: Cavity
   patch?: GroundPatch
-}
-
-type Face = PointMm[]
-type Line = (p: PointMm) => number
-
-export function facetNormal({ a, b, c }: GeologyFacetV2): SpatialNormalV2 {
-  const u = difference(b, a), v = difference(c, a)
-  const h = b.elevationMm - a.elevationMm, k = c.elevationMm - a.elevationMm
-  const x = u.y * k - h * v.y, y = h * v.x - u.x * k, z = cross(u, v)
-  const length = Math.hypot(x, y, z) || 1
-  return { x: x / length, y: y / length, z: z / length }
-}
-
-function centroid(points: Face): PointMm {
-  let x = 0, y = 0
-  for (const p of points) { x += p.x; y += p.y }
-  return { x: x / points.length, y: y / points.length }
-}
-
-/** Affine split in the ground plane. Both children use the exact same
- * intersection object. The original convex face is retained on a miss. */
-function split(faces: Face[], distance: Line) {
-  for (let i = faces.length - 1; i >= 0; i--) {
-    const face = faces[i]
-    let min = Infinity, max = -Infinity
-    for (const p of face) {
-      const d = distance(p)
-      min = Math.min(min, d)
-      max = Math.max(max, d)
-    }
-    if (min >= -epsilonMm || max <= epsilonMm) continue
-    const positive: Face = [], negative: Face = []
-    for (let j = 0; j < face.length; j++) {
-      const a = face[j], b = face[(j + 1) % face.length]
-      const da = distance(a), db = distance(b)
-      if (da >= -epsilonMm) positive.push(a)
-      if (da <= epsilonMm) negative.push(a)
-      if ((da > epsilonMm && db < -epsilonMm) || (db > epsilonMm && da < -epsilonMm)) {
-        const vertex = mixPoint(a, b, da / (da - db))
-        positive.push(vertex)
-        negative.push(vertex)
-      }
-    }
-    faces[i] = positive
-    faces.push(negative)
-  }
-}
-
-function worldPoint(p: PointMm, elevationMm: number): WorldPointMm {
-  // The same vertex can be computed from either adjacent slope. Canonicalise
-  // sub-nanometre roundoff before welding or exporting independent tiles.
-  return { x: Math.round(p.x * 1e7) / 1e7, y: Math.round(p.y * 1e7) / 1e7,
-    elevationMm: Math.round(elevationMm * 1e7) / 1e7 }
-}
-
-function emit(facets: GeologyFacetV2[], a: WorldPointMm, b: WorldPointMm, c: WorldPointMm,
-  kind: GeologyFacetV2['kind'], entityId?: Id, spaceId?: Id) {
-  const dx = b.x - a.x, dy = b.y - a.y, dz = b.elevationMm - a.elevationMm
-  const ex = c.x - a.x, ey = c.y - a.y, ez = c.elevationMm - a.elevationMm
-  if (Math.abs(dx * ey - dy * ex) + Math.abs(dy * ez - dz * ey) + Math.abs(dz * ex - dx * ez) <= epsilonMm ** 2) return
-  if (spaceId) facets.push({ a, b, c, kind, entityId, spaceId })
-  else if (entityId) facets.push({ a, b, c, kind, entityId })
-  else facets.push({ a, b, c, kind })
 }
 
 function skin(facets: GeologyFacetV2[], face: Face, plane: Plane, upwards: boolean, groundId?: Id) {
@@ -244,12 +186,19 @@ export function appendCell(host: Host, facets: GeologyFacetV2[], col: number, ro
   const a = point(i), b = point(i + 1), c = point(i + xs.length), d = point(i + xs.length + 1)
   const bounds = { ...a, width: d.x - a.x, height: d.y - a.y }
   const { patches, cuts } = host.candidates(bounds)
-  if (host.patchy && !patches.length) return
+  const panel = host.relief.index.search(bounds, () => true)
+  if (host.patchy && !patches.length && !panel) return
   const borders: Boundary[] = []
   for (const patch of patches) for (const ring of patch.rings) {
     ring.index.search(bounds, edge => { borders.push({ patch, edge }) })
   }
   for (const cut of cuts) cut.ring.index.search(bounds, edge => { borders.push({ cut, edge }) })
+  if (panel || patches.some(p => p.shell && (borders.length || cuts.length ||
+      p.shell.facetsIn(bounds).some(f => !host.broad.has(f))))) {
+    appendRelief(host, facets, [a, b, d], bounds, patches, cuts)
+    appendRelief(host, facets, [a, d, c], bounds, patches, cuts)
+    return
+  }
   if (!borders.length && !cuts.length) {
     // A cell entirely inside one patch cannot change its interval order.
     // Emit the known grid split directly, retaining the true finite base.
@@ -261,7 +210,7 @@ export function appendCell(host: Host, facets: GeologyFacetV2[], col: number, ro
     const id = host.sample.areaAt(center)?.id
     emit(facets, A, B, D, 'ground', id)
     emit(facets, A, D, C, 'ground', id)
-    if (patch) {
+    if (patch && !patch.shell) {
       const kind = patch.suspendedAt(center, (A.elevationMm + D.elevationMm) / 2) ? 'floating-rock' : 'rock'
       const a0 = worldPoint(a, heightAt(i, patch)), b0 = worldPoint(b, heightAt(i + 1, patch))
       const c0 = worldPoint(c, heightAt(i + xs.length, patch)), d0 = worldPoint(d, heightAt(i + xs.length + 1, patch))
@@ -297,7 +246,7 @@ export function* tileExtents(host: Host, bounds: BoundsMm) {
   for (let y = firstY; y <= lastY; y += span) for (let x = firstX; x <= lastX; x += span) {
     const endX = Math.min(x + span, xs.length - 1), endY = Math.min(y + span, ys.length - 1)
     const boundsMm = { x: xs[x], y: ys[y], width: xs[endX] - xs[x], height: ys[endY] - ys[y] }
-    if (!host.patchy || host.candidates(boundsMm).patches.length) yield { x, y, endX, endY, boundsMm }
+    if (!host.patchy || host.candidates(boundsMm).patches.length || host.relief.index.search(boundsMm, () => true)) yield { x, y, endX, endY, boundsMm }
   }
 }
 
@@ -306,10 +255,34 @@ export function* bakeTile(host: Host, extent: TileExtent): Generator<void, Geolo
   const facets: GeologyFacetV2[] = []
   const margin = padBounds(boundsMm, host.grid.step)
   const nearCuts = host.candidates(margin)
-  const split = nearCuts.cuts.length > 0 || nearCuts.patches.some(patch =>
+  const complex = hasRelief(host, margin, nearCuts.patches)
+  const split = complex || nearCuts.cuts.length > 0 || nearCuts.patches.some(patch =>
     patch.rings.some(ring => ring.index.search(margin, () => true)))
+  // Inside the loft no part of the 2.5D grid contributes to a column.
+  // Group clipping windows there, keeping a single-cell tile halo so a
+  // neighbour can still be baked (or queried) entirely independently.
+  const coarse = !host.patchy && complex
+  const span = 4, width = endX - x
+  const merged = coarse ? new Uint8Array(width * (endY - y)) : undefined
   for (let row = y; row < endY; row++) {
-    for (let col = x; col < endX; col++) appendCell(host, facets, col, row)
+    for (let col = x; col < endX; col++) {
+      if (merged && row > y && col > x) {
+        const i = (row - y) * width + col - x
+        if (merged[i]) continue
+        if (row + span < endY && col + span < endX &&
+            !merged.subarray(i, i + span).includes(1)) {
+          const { xs, ys } = host.grid
+          const a = { x: xs[col], y: ys[row] }, d = { x: xs[col + span], y: ys[row + span] }
+          const b = { ...a, width: d.x - a.x, height: d.y - a.y }
+          if (host.relief.interior(b)) {
+            for (let j = i; j < i + width * span; j += width) merged.fill(1, j, j + span)
+            appendRelief(host, facets, [a, { x: d.x, y: a.y }, d, { x: a.x, y: d.y }], b, [], host.candidates(b).cuts)
+            continue
+          }
+        }
+      }
+      appendCell(host, facets, col, row)
+    }
     if (split && (row - y) % 8 === 7) yield
   }
   if (split && facets.length) {
@@ -319,9 +292,10 @@ export function* bakeTile(host: Host, extent: TileExtent): Generator<void, Geolo
         if (i < x || i >= endX || j < y || j >= endY) appendCell(host, facets, i, j)
       }
     }
+    if (complex) host.broadIndex.search(margin, face => { facets.push(face) })
     yield* stitchFacets(facets, count)
   }
-  let castsShadow = nearCuts.cuts.length > 0
+  let castsShadow = complex || nearCuts.cuts.length > 0
   let minElevationMm = Infinity, maxElevationMm = -Infinity
   for (const { kind, a, b, c } of facets) {
     minElevationMm = Math.min(minElevationMm, a.elevationMm, b.elevationMm, c.elevationMm)

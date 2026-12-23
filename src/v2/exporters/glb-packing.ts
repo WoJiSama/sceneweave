@@ -13,7 +13,7 @@ interface StaticDocument {
   textures?: { sampler?: number; source?: number; extensions?: { EXT_texture_webp?: { source: number } } }[]
   materials?: { extras?: unknown }[]
   meshes: { primitives: Primitive[] }[]
-  nodes: { mesh?: number; extensions?: { EXT_mesh_gpu_instancing?: { attributes: Slots } } }[]
+  nodes: { mesh?: number; extras?: { weldedTerrain?: boolean }; extensions?: { EXT_mesh_gpu_instancing?: { attributes: Slots } } }[]
   skins?: { inverseBindMatrices?: number }[]
   extensionsUsed?: string[]
   extensionsRequired?: string[]
@@ -79,6 +79,10 @@ function remapMeshes(doc: StaticDocument) {
   const meshes = unique(doc.meshes)
   for (const node of doc.nodes) {
     if (node.mesh !== undefined) node.mesh = meshes[node.mesh]
+    if (node.mesh !== undefined && node.extras?.weldedTerrain) {
+      for (const primitive of doc.meshes[node.mesh].primitives) semantics.set(primitive.attributes.POSITION, 'shared')
+    }
+    delete node.extras
     const slots = node.extensions?.EXT_mesh_gpu_instancing?.attributes
     if (slots) for (const key of Object.keys(slots)) slots[key] = use(slots[key], 'instance')
   }
@@ -123,6 +127,16 @@ function align(n: number) { return Math.ceil(n / 4) * 4 }
 
 type Encoder = typeof import('meshoptimizer/encoder').MeshoptEncoder
 
+function quantizeColors(floats: Float32Array, count: number, size: number) {
+  const colors = new Uint8Array(count * 4)
+  for (let i = 0; i < count; i++) for (let k = 0; k < size; k++) {
+    const value = floats[i * size + k]
+    if (!(value >= 0 && value <= 1)) return
+    colors[i * 4 + k] = Math.round(value * 255)
+  }
+  return colors
+}
+
 function encodeStream(encoder: Encoder, view: View, bytes: Uint8Array, a: Accessor, kind: string | undefined, masked: boolean) {
   const index = view.target === 34963
   const { count } = a
@@ -132,6 +146,7 @@ function encodeStream(encoder: Encoder, view: View, bytes: Uint8Array, a: Access
   if (!stride || stride > 256 || (!index && stride % 4) || bytes.length !== align(stride * count)) return
   let data = bytes.subarray(0, stride * count)
   let filter: string | undefined
+  let quantizedColor = false
   if (a.componentType === 5126) {
     const floats = new Float32Array(data.buffer, data.byteOffset, data.length / 4)
     if (kind === 'NORMAL' && stride === 12) {
@@ -144,13 +159,12 @@ function encodeStream(encoder: Encoder, view: View, bytes: Uint8Array, a: Access
       stride = 4
     } else if (kind === 'COLOR_0' && (stride === 12 || stride === 16)
       && a.min?.every(x => x >= 0) && a.max?.every(x => x <= 1)) {
-      const colors = new Uint8Array(count * 4)
-      const size = stride / 4
-      for (let j = 0; j < count; j++) {
-        for (let k = 0; k < size; k++) colors[j * 4 + k] = Math.round(floats[j * size + k] * 255)
+      const colors = quantizeColors(floats, count, stride / 4)
+      if (colors) {
+        data = colors
+        stride = 4
+        quantizedColor = true
       }
-      data = colors
-      stride = 4
     } else if (kind?.startsWith('TEXCOORD_') || (kind === 'POSITION' && !masked && stride === 12)) {
       // A player cut and its opaque cover must agree exactly. Preserve
       // every position bit whenever the export was subject to masking.
@@ -160,8 +174,8 @@ function encodeStream(encoder: Encoder, view: View, bytes: Uint8Array, a: Access
   }
   const encoded = encoder.encodeGltfBuffer(data, count, stride, mode)
   if (encoded.length + 150 >= bytes.length) return // account for the JSON extension
-  if (filter === 'OCTAHEDRAL' || (kind === 'COLOR_0' && a.componentType === 5126 && stride === 4)) {
-    a.componentType = filter ? 5120 : 5121
+  if (filter === 'OCTAHEDRAL' || quantizedColor) {
+    a.componentType = quantizedColor ? 5121 : 5120
     a.normalized = true
   }
   if (kind === 'POSITION' && filter === 'EXPONENTIAL') {

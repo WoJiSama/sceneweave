@@ -18,7 +18,7 @@ import type {
 } from './relations/types.js'
 import type { Visuals3D } from './visuals.js'
 import type {
-  CameraViewpointV2, DerivedSpillV2, EnclosureV2, GroundSupportV2, LandscapeV2, Opening3DV2, ResolvedMaskVolumeV2,
+  CameraViewpointV2, DerivedSpillV2, EnclosureV2, EscarpmentV2, FloatingRockShellV2, GroundSupportV2, LandscapeV2, Opening3DV2, ResolvedMaskVolumeV2,
   SkyV2, SpaceMembershipV2, TerrainDomainV2, TerrainExcavationV2, UnderwaterV2,
 } from './spatial/types.js'
 
@@ -330,6 +330,8 @@ export interface FloorV2 {
   visibility?: Visibility
   terrainDomain?: TerrainDomainV2
   surfaceHostFloorId?: Id
+  /** Rock shell for land formed by height brushes on a floor without ground paint. */
+  floatingShell?: FloatingRockShellV2
   name: string
   index: number
   elevationMm: number
@@ -346,13 +348,16 @@ export interface FloorV2 {
 /** Old flat maps inset water below the floor, while sculpted maps used the bed elevation.
  * Retain that convention across terrain edits without touching private or locked water entities. */
 export function withFloorHeightfield(floor: FloorV2, heightfield: TerrainHeightfieldV2 | undefined): FloorV2 {
-  const convention = floor.implicitWaterLevel ?? (hasNonZeroHeightfield(floor.heightfield) ? 'bed' : 'inset')
+  const sculpted = hasNonZeroHeightfield(floor.heightfield)
+  const nextSculpted = hasNonZeroHeightfield(heightfield)
+  const convention = floor.implicitWaterLevel ?? (sculpted ? 'bed' : 'inset')
   const next = { ...floor, heightfield }
   if (heightfield === undefined) {
     delete next.heightfield
     delete next.terrainLandforms
   }
-  if (hasNonZeroHeightfield(heightfield) === (convention === 'bed')) delete next.implicitWaterLevel
+  if (!sculpted && nextSculpted && floor.terrainDomain === 'patches') next.floatingShell ??= 'contour'
+  if (nextSculpted === (convention === 'bed')) delete next.implicitWaterLevel
   else next.implicitWaterLevel = convention
   return next
 }
@@ -995,6 +1000,7 @@ export interface WorldDocumentV2 {
   grid?: TacticalGridV2
   environment: EnvironmentV2
   floors: FloorV2[]
+  escarpments?: EscarpmentV2[]
   excavations?: TerrainExcavationV2[]
   enclosures?: EnclosureV2[]
   cameraViewpoints?: CameraViewpointV2[]
@@ -1052,6 +1058,7 @@ export interface WorldViewV2 {
   /** Resolved solid privacy masks (present only for `player` audience, or translucent overlay for `gm`). */
   privacyMasks: ResolvedMaskPolygonV2[]
   privacyVolumes?: ResolvedMaskVolumeV2[]
+  escarpments?: EscarpmentV2[]
   excavations?: TerrainExcavationV2[]
   enclosures?: EnclosureV2[]
   spatialReferences?: { floorId: Id; polygonMm: PointMm[] }[]

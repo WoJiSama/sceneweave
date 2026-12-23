@@ -2,10 +2,10 @@ import { readFileSync } from 'node:fs'
 import { strFromU8, unzipSync } from 'fflate'
 import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
-import { createBlankWorld, filterWorldForAudience, parseWorldBlueprint, type PathV2, type PointMm, type PropV2, type WorldViewV2 } from '@sceneweave/core'
+import { createBlankWorld, filterSceneForAudience, filterWorldForAudience, parseWorldBlueprint, type PathV2, type PointMm, type PropV2, type WorldViewV2 } from '@sceneweave/core'
 import { exportThreeGroupToGlb } from '@sceneweave/exporters/glb'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
-import { createEmptyHeightfield, encodeHeightfieldRle } from '@sceneweave/terrain'
+import { compileColliders, compileSpatialQuery, createEmptyHeightfield, encodeHeightfieldRle, geologyForView } from '@sceneweave/terrain'
 import { applyBridgeRailPose } from './bridge-railings.js'
 import { resolvePickHits3D, SceneweaveThreeEngine } from './engine.js'
 import { pickPropPlacement3D } from './placement.js'
@@ -52,6 +52,143 @@ function meshesNamed(group: THREE.Object3D, ...names: string[]): THREE.Mesh[] {
 function heightAt(meshes: THREE.Object3D[], x: number, z: number): number | undefined {
   return new THREE.Raycaster(new THREE.Vector3(x, 20, z), new THREE.Vector3(0, -1, 0)).intersectObjects(meshes, false)[0]?.point.y
 }
+
+function undersideAt(meshes: THREE.Object3D[], x: number, z: number): number | undefined {
+  return new THREE.Raycaster(new THREE.Vector3(x, -1, z), new THREE.Vector3(0, 1, 0)).intersectObjects(meshes, false)[0]?.point.y
+}
+
+function slopePaths(paths: PathV2[], bed: (col: number, row: number) => number) {
+  const doc = createBlankWorld({ widthMm: 12000, heightMm: 12000 })
+  doc.terrainAreas = []
+  const host = doc.floors[0]
+  const field = createEmptyHeightfield(host.boundsMm)
+  field.rleMm = encodeHeightfieldRle(Array.from({ length: field.cols * field.rows }, (_, i) => bed(i % field.cols, Math.floor(i / field.cols))))
+  host.heightfield = field
+  const landing = { ...host, id: 'landing', index: 1, elevationMm: 11400, terrainDomain: 'none' as const, heightfield: undefined }
+  doc.floors.push(landing)
+  doc.paths = paths.map(p => ({ ...p, floorId: landing.id }))
+  return { doc, host, landing }
+}
+
+describe('short masonry footings', () => {
+  it('joins the rock bed under every tread on a terrain-free floor, in the mesh and both collision paths', () => {
+    const bed = (col: number, row: number) => 1100 + 200 * col + 40 * (row - 6)
+    const { doc, landing } = slopePaths([path('slope-flight', points([[2000, 6000], [4000, 6000]]), {
+      kind: 'stairs', material: 'stone-floor', fromElevationMm: 1830, toElevationMm: 2130, stepCount: 4, railing: false,
+    })], bed)
+    const scene = filterSceneForAudience(doc, 'gm')
+    const query = compileSpatialQuery(scene), view = scene.floors.find(v => v.floor.id === landing.id)!
+    const tracker = new ResourceTracker()
+    try {
+      expect(geologyForView(view).groundAt(view.floor.id, { x: 2200, y: 6000 })).toBe(11400)
+      const { group } = buildTerrain(view, pack, tracker)
+      group.updateMatrixWorld(true)
+      const treads = meshesNamed(group, 'stair-tread'), boxes = compileColliders(view)
+      expect(treads).toHaveLength(4)
+      for (let i = 0; i < treads.length; i++) {
+        for (const x of [2.002, 2.25, 2.498].map(x => x + i * .5)) for (const z of [5.301, 6, 6.699]) {
+          const topMm = 1830 + i * 100, bottomMm = bed(x, z)
+          expect(heightAt(treads, x, z)).toBeCloseTo(topMm / 1000, 5)
+          expect(undersideAt(treads, x, z)).toBeCloseTo(bottomMm / 1000, 4)
+          const solids = query.solidIntervalsAt({ x: x * 1000, y: z * 1000 }, { floorId: view.floor.id })
+          expect(solids.find(s => s.entityId === 'slope-flight')?.bottomElevationMm).toBeCloseTo(bottomMm, 5)
+          expect(boxes.some(box => box.minX <= x && box.maxX >= x && box.minZ <= z && box.maxZ >= z &&
+            box.minY <= (bottomMm + .01) / 1000 && box.maxY === topMm / 1000)).toBe(true)
+        }
+      }
+      const skirt = new THREE.Raycaster(new THREE.Vector3(2.22, 1.66, 5), new THREE.Vector3(0, 0, 1))
+      expect(skirt.intersectObjects(treads)[0].point.z).toBeCloseTo(5.3, 5)
+      const riser = new THREE.Raycaster(new THREE.Vector3(2.2, 1.88, 6.1), new THREE.Vector3(1, 0, 0))
+      expect(riser.intersectObjects(treads)[0].point.x).toBeCloseTo(2.5, 5)
+    } finally { tracker.disposeAll() }
+  })
+
+  it.each([0, 600, 601])('respects a %imm gap below a stone landing and preserves the nearby water span', gap => {
+    const top = 1100 + gap
+    const { doc, landing } = slopePaths([
+      path('landing', points([[2000, 4000], [4000, 4000]]), { kind: 'ramp', material: 'stone-floor', fromElevationMm: top, toElevationMm: top, railing: false }),
+      path('water-span', points([[2000, 8000], [4000, 8000]]), { kind: 'bridge', material: 'stone-floor', elevationMm: 1450, railing: false }),
+    ], () => 1000)
+    doc.terrainAreas.push({ id: 'water', floorId: landing.id, kind: 'water', material: 'water-stream', visibility: 'public',
+      elevationMm: 1070, priority: 1, polygonMm: points([[2500, 6900], [3500, 6900], [3500, 9100], [2500, 9100]]) })
+    const scene = filterSceneForAudience(doc, 'gm')
+    const query = compileSpatialQuery(scene), view = scene.floors.find(v => v.floor.id === landing.id)!
+    const bottom = gap <= 600 ? 1000 : top - 100
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(view, pack, tracker)
+      group.updateMatrixWorld(true)
+      expect(undersideAt(meshesNamed(group, 'ramp-wedge'), 3.1, 4)).toBeCloseTo(bottom / 1000, 5)
+      expect(query.ceilingAbove({ x: 3100, y: 4000, elevationMm: 1001 }, { floorId: landing.id })?.pointMm.elevationMm)
+        .toBe(gap <= 600 ? undefined : bottom)
+      const boxes = compileColliders(view)
+      expect(boxes.filter(b => b.tag === 'ramp').every(b => b.minY === bottom / 1000)).toBe(true)
+      const bridge = query.solidIntervalsAt({ x: 3000, y: 8100 }).find(s => s.entityId === 'water-span')!
+      expect(bridge.topElevationMm - bridge.bottomElevationMm).toBeCloseTo(100, 5)
+      expect(boxes.filter(b => b.tag === 'bridge').every(b => Math.abs(b.maxY - b.minY - .1) < 1e-6)).toBe(true)
+    } finally { tracker.disposeAll() }
+  })
+
+  it('supports the rock side of a landing while leaving the exposed side and a cave crossing thin', () => {
+    const { doc, host, landing } = slopePaths([
+      path('rock-edge', points([[2000, 6000], [4000, 6000]]), { kind: 'ramp', material: 'stone-floor', fromElevationMm: 1450, toElevationMm: 1450, railing: false }),
+      path('cave-crossing', points([[2000, 9000], [4000, 9000]]), { kind: 'ramp', material: 'stone-floor', fromElevationMm: 1450, toElevationMm: 1450, railing: false }),
+    ], (_col, row) => row < 6 ? 0 : 1000)
+    doc.excavations = [{ id: 'open-cut', floorId: landing.id, terrainFloorId: host.id, visibility: 'public', bottomElevationMm: 800,
+      clearHeightMm: 2400, ceiling: { kind: 'flat' }, polygonMm: points([[1000, 8000], [5000, 8000], [5000, 10000], [1000, 10000]]) }]
+    const scene = filterSceneForAudience(doc, 'gm')
+    const query = compileSpatialQuery(scene), view = scene.floors.find(v => v.floor.id === landing.id)!
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(view, pack, tracker)
+      group.updateMatrixWorld(true)
+      const ramps = meshesNamed(group, 'ramp-wedge'), boxes = compileColliders(view)
+      for (const [id, z, bottom] of [['rock-edge', 6.35, 1000], ['rock-edge', 5.65, 1350], ['cave-crossing', 9, 1350]] as const) {
+        expect(undersideAt(ramps, 2.75, z)).toBeCloseTo(bottom / 1000, 5)
+        const parts = query.solidIntervalsAt({ x: 2750, y: z * 1000 }).filter(s => s.entityId === id)
+        expect(parts.length).toBeGreaterThan(0)
+        expect(parts.every(s => s.bottomElevationMm === bottom)).toBe(true)
+        const matching = boxes.filter(box => box.id.startsWith(`ramp:${id}:`) && box.minX <= 2.75 && box.maxX >= 2.75 && box.minZ <= z && box.maxZ >= z)
+        expect(matching.map(box => box.minY)).toEqual([bottom / 1000])
+      }
+    } finally { tracker.disposeAll() }
+  })
+
+  it('seats a nonplanar footing over a dip using the same underside triangles as the spatial query', () => {
+    const { doc, host, landing } = slopePaths([path('uneven-bed', points([[2200, 6000], [2600, 6000]]), {
+      kind: 'ramp', material: 'stone-floor', fromElevationMm: 1550, toElevationMm: 1550, widthMm: 1600, railing: false,
+    })], (col, row) => 1100 + (col >= 3 && row >= 7 ? 200 : 0))
+    const scene = filterSceneForAudience(doc, 'gm')
+    const query = compileSpatialQuery(scene), view = scene.floors.find(v => v.floor.id === landing.id)!
+    const tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(view, pack, tracker)
+      group.updateMatrixWorld(true)
+      const ramps = meshesNamed(group, 'ramp-wedge')
+      for (const [x, z] of [[2.4, 6.4], [2.25, 6.55], [2.53, 6.31]]) {
+        const p = { x: x * 1000, y: z * 1000 }
+        const rock = query.terrainSurfaceAt(host.id, p)!.pointMm.elevationMm
+        const bottom = query.solidIntervalsAt(p).find(s => s.entityId === 'uneven-bed')!.bottomElevationMm
+        expect(undersideAt(ramps, x, z)).toBeCloseTo(bottom / 1000, 5)
+        expect(bottom).toBeLessThanOrEqual(rock + .01)
+      }
+    } finally { tracker.disposeAll() }
+  })
+
+  it('does not derive a player footing from a GM-only host floor', () => {
+    const { doc, host, landing } = slopePaths([path('public-deck', points([[2000, 4000], [4000, 4000]]), {
+      kind: 'ramp', material: 'stone-floor', fromElevationMm: 1300, toElevationMm: 1300, railing: false,
+    })], () => 1000)
+    host.visibility = 'gm'
+    for (const [audience, bottom] of [['gm', 1000], ['player', 1200]] as const) {
+      const scene = filterSceneForAudience(doc, audience)
+      const query = compileSpatialQuery(scene), view = scene.floors.find(v => v.floor.id === landing.id)!
+      const parts = query.solidIntervalsAt({ x: 2750, y: 3900 }).filter(s => s.entityId === 'public-deck')
+      expect(parts.map(p => p.bottomElevationMm)).toEqual([bottom])
+      expect(compileColliders(view).every(box => box.minY === bottom / 1000)).toBe(true)
+    }
+  })
+})
 
 function testEngine(): SceneweaveThreeEngine {
   const browser = { devicePixelRatio: 1, requestAnimationFrame: vi.fn(), cancelAnimationFrame: vi.fn() }

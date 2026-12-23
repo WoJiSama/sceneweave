@@ -2,6 +2,8 @@ import clipping, { type MultiPolygon, type Pair, type Polygon } from 'polygon-cl
 import type { PointMm } from '@sceneweave/core'
 import { gridCell, type Cavity, type Host } from './excavation.js'
 import type { GroundPatch } from './floating.js'
+import { heightOn } from './escarpment.js'
+import { reliefPieces } from './relief-column.js'
 import { mixPoint } from './fluid-geometry.js'
 
 // Two neighbouring triangles reach an iso-height along opposite directions.
@@ -52,10 +54,12 @@ function voidAt(cut: Cavity, h: number): MultiPolygon {
 function hostAt(host: Host, h: number, patch?: GroundPatch, ignoreBase = false) {
   const { grid: { xs, ys, heightAt, point, plane } } = host
   const bounds = patch?.rings[0].bounds ?? host.boundsMm
-  const underside = ignoreBase ? undefined : patch
+  const underside = ignoreBase || patch?.shell ? undefined : patch
   const polygons: Polygon[] = []
-  const left = gridCell(xs, bounds.x), right = gridCell(xs, bounds.x + bounds.width)
-  const first = gridCell(ys, bounds.y), last = gridCell(ys, bounds.y + bounds.height)
+  const elevated: Polygon[] = []
+  const apron = patch && host.relief.panels.length ? host.boundsMm : bounds
+  const left = gridCell(xs, apron.x), right = gridCell(xs, apron.x + apron.width)
+  const first = gridCell(ys, apron.y), last = gridCell(ys, apron.y + apron.height)
   // Run-length compression keeps flat highlands to at most one rectangle per
   // row, with exact triangle intersections reserved for mixed shoreline cells.
   for (let y = first; y <= last; y++) {
@@ -68,6 +72,26 @@ function hostAt(host: Host, h: number, patch?: GroundPatch, ignoreBase = false) 
     for (let x = left; x <= right; x++) {
       const i = y * xs.length + x
       const k = i + xs.length
+      if (host.relief.panels.length) {
+        const bounds = { x: xs[x], y: ys[y], width: xs[x + 1] - xs[x], height: ys[y + 1] - ys[y] }
+        if (host.relief.index.search(bounds, () => true)) {
+          flush(x)
+          const a = point(i), b = point(i + 1), c = point(k), d = point(k + 1)
+          for (const triangle of [[a, b, d], [a, d, c]]) {
+            reliefPieces(host, triangle, bounds, patch ? [patch] : [], [], (face, spans) => {
+              for (const { top, bottom } of spans) {
+                let piece = halfSpace(face, p => top.value(p) - h)
+                if (!ignoreBase && bottom) piece = halfSpace(piece, p => h - bottom.value(p))
+                if (piece.length >= 3) {
+                  if (patch && bottom?.cliffId) elevated.push([pairs(piece)])
+                  else polygons.push([pairs(piece)])
+                }
+              }
+            })
+          }
+          continue
+        }
+      }
       const a0 = heightAt(i), b0 = heightAt(i + 1), c0 = heightAt(k), d0 = heightAt(k + 1)
       const a1 = underside ? heightAt(i, underside) : -Infinity, b1 = underside ? heightAt(i + 1, underside) : -Infinity
       const c1 = underside ? heightAt(k, underside) : -Infinity, d1 = underside ? heightAt(k + 1, underside) : -Infinity
@@ -91,7 +115,17 @@ function hostAt(host: Host, h: number, patch?: GroundPatch, ignoreBase = false) 
     flush(right + 1)
   }
   const merged = merge(polygons)
-  return patch ? clipping.intersection(merged, patch.rings.map(ring => pairs(ring.points))) : merged
+  const combine = (surface: MultiPolygon) => elevated.length ? clipping.union(surface, merge(elevated)) : surface
+  if (patch?.shell && !ignoreBase) {
+    const bottom: Polygon[] = []
+    for (const face of patch.shell.faces) {
+      const sample = heightOn(face)
+      const fragment = halfSpace([face.a, face.c, face.b], p => h - sample(p))
+      if (fragment.length >= 3) bottom.push([pairs(fragment)])
+    }
+    return combine(clipping.intersection(merged, merge(bottom)))
+  }
+  return patch ? combine(clipping.intersection(merged, patch.rings.map(ring => pairs(ring.points)))) : merged
 }
 
 function merge(polygons: Polygon[]): MultiPolygon {

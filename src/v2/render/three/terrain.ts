@@ -2,7 +2,7 @@ import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { effectiveFluidBridgeProfile, measureFluidBridgeDeckMm, measurePathDeckMm, pointInResolvedMask, pointInWaterPolygon } from '@sceneweave/core'
 import type { BoundsMm, DerivedJunctionV2, MaterialTriple, PathSectionMm, PathV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
-import { createNaturalField, createTerrainProvider, geologyForView, getFluidSurfaceElevationMm, hasNonZeroHeightfield, hasSpatialGround,
+import { compileColliders, createNaturalField, createTerrainProvider, geologyForView, getFluidSurfaceElevationMm, hasNonZeroHeightfield, hasSpatialGround,
   propContactChanges, terrainGrid as sculptGrid, townPavingMm, usesNaturalSurfaceColor,
   type NaturalSample, type RoofShelter, type TerrainBoundsM, type TerrainProviderV2, type rainField } from '@sceneweave/terrain'
 import {
@@ -414,7 +414,7 @@ function* cutGround(view: WorldViewV2, ground: TerrainRegion[], water: TerrainRe
   const natural = view.floor.nature && view.floor.nature.enabled !== false
   // Natural ground derives UVs from the full map bounds. Asking the pack
   // for a repeat distance here would generate an unused set of textures.
-  const repeatFor = (area?: TerrainAreaV2) => natural && (!area || usesNaturalSurfaceColor(area))
+  const repeatFor = (area?: TerrainAreaV2) => natural && (!area || !area.textureAssetId && !area.surfaceAssetRef && usesNaturalSurfaceColor(area))
     ? undefined : groundMaterial(pickPack(area?.packId), area).triple.repeatMeters
   const key = cache && !view.privacyMasks.length ? JSON.stringify([view.sourceId, view.audience, view.floor.id, grid.x, grid.z,
     footprint, ground.map(({ area, ring }) => [area.id, pickPack(area.packId).id, ring, area.priority, area.elevationMm, repeatFor(area)]),
@@ -554,15 +554,18 @@ function* buildSampledGround(group: THREE.Group, view: WorldViewV2, ground: Terr
   function addGround(geometry: THREE.BufferGeometry, area?: TerrainAreaV2) {
     tracker.trackGeometry(geometry)
     geometries.push(geometry)
-    const naturalMaterial = natural && (!area || usesNaturalSurfaceColor(area)) ? natural.apply(geometry) : undefined
-    const material = naturalMaterial ?? resolveSurfaceAssetMaterial(
-      groundMaterial(pickPack(area?.packId), area).triple, area?.surfaceAssetRef, view, tracker, mode, area?.textureAssetId, [3, 3], 0.5,
-    )
-    if (!naturalMaterial) {
+    const naturalMaterial = natural && (!area || !area.textureAssetId && !area.surfaceAssetRef && usesNaturalSurfaceColor(area)) ? natural.apply(geometry) : undefined
+    let material = naturalMaterial
+    let repeat: [number, number] = [1, 1]
+    if (!material) {
+      const surface = groundMaterial(pickPack(area?.packId), area).triple
+      repeat = surface.repeatMeters ?? repeat
+      material = resolveSurfaceAssetMaterial(surface, area?.surfaceAssetRef, view, tracker, mode, area?.textureAssetId, [3, 3], 0.5)
       tintGround(geometry, view.floor.elevationMm / 1000)
       material.vertexColors = true
     }
     const mesh = addMesh(group, 'terrain-ground', geometry, material)
+    mesh.userData.rockRepeat = repeat
     mesh.castShadow = false
     if (naturalMaterial) mesh.userData.naturalSurface = true
     if (area) {
@@ -1044,7 +1047,7 @@ function roadCrossSections(curve: PathCurve, width: number, spacing: number, joi
 // one sample. Clip only affected strips against their actual support planes.
 function roadAtCuts(view: WorldViewV2, path: PathV2) {
   const { surfaceHostFloorId: host, id, elevationMm } = view.floor
-  if (!host && !view.excavations?.some(c => c.terrainFloorId === id)) return
+  if (!host && !view.escarpments?.length && !view.excavations?.some(c => c.terrainFloorId === id)) return
   if (path.spaceId && view.excavations?.some(c => c.id === path.spaceId)) return
   const geology = geologyForView(view)
   // Neighbouring strips and their two road edges revisit the same host
@@ -1055,7 +1058,7 @@ function roadAtCuts(view: WorldViewV2, path: PathV2) {
     const { minX, minZ, maxX, maxZ } = ringBounds(quad)
     const faces = geology.facetsIn(host ?? id, { x: minX * 1000, y: minZ * 1000,
       width: (maxX - minX) * 1000, height: (maxZ - minZ) * 1000 })
-    if (!faces.some(f => f.spaceId)) return
+    if (!faces.some(f => f.spaceId || f.cliffId)) return
     const facets: GroundFacet[] = []
     for (const face of faces) {
       const { a, b, c, kind, spaceId } = face
@@ -1064,6 +1067,14 @@ function roadAtCuts(view: WorldViewV2, path: PathV2) {
       if (cached !== undefined) {
         if (cached) facets.push(cached)
         continue
+      }
+      if (face.cliffId) {
+        const p = { x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 }
+        const support = geology.groundAt(id, p, path.spaceId, path.supportElevationMm)
+        if (support === undefined || Math.abs(support - (a.elevationMm + b.elevationMm + c.elevationMm) / 3) > .001) {
+          planes.set(face, null)
+          continue
+        }
       }
       if (kind === 'excavation-floor') {
         // Only exposed floors belong to the outside road. A buried floor has
@@ -1543,8 +1554,8 @@ function addHeavyTimberRailing(
   }
 }
 
-function solidDeckGeometry(sections: PathSectionMm[], height: (section: PathSectionMm) => number, base: number | undefined,
-  repeat: [number, number] = [1, 1], riser = 0): THREE.BufferGeometry {
+function solidDeckGeometry(sections: PathSectionMm[], height: (section: PathSectionMm) => number,
+  spans: ReturnType<typeof compileColliders.inclinedPathSpans>, base: number | undefined, repeat: [number, number] = [1, 1], riser = 0): THREE.BufferGeometry {
   const positions: number[] = []
   const uvs: number[] = []
   const indices: number[] = []
@@ -1557,13 +1568,30 @@ function solidDeckGeometry(sections: PathSectionMm[], height: (section: PathSect
     }
     indices.push(start, start + 1, start + 2, start, start + 2, start + 3)
   }
+  if (spans.some(span => span.footings)) {
+    const slab = compileColliders.pathSlabMm
+    for (const { start, end, startHeightMm: a, endHeightMm: b, footings } of spans) {
+      const upper = [a, b, b, a]
+      const halves = [[start.left, end.left, end.center, start.center], [start.center, end.center, end.right, start.right]]
+      for (const [side, points] of halves.entries()) {
+        const top = points.map((p, i) => new THREE.Vector3(p.x / 1000, upper[i] / 1000, p.y / 1000))
+        const bottom = top.map((p, i) => p.clone().setY((footings?.[side]?.[i] ?? upper[i] - slab) / 1000))
+        quad(top[0], top[1], top[2], top[3], true)
+        quad(bottom[0], bottom[3], bottom[2], bottom[1], true)
+        for (let i = 0; i < 4; i++) {
+          const next = (i + 1) % 4
+          quad(bottom[i], bottom[next], top[next], top[i])
+        }
+      }
+    }
+    return meshGeometry(positions, uvs, indices)
+  }
   const edges = sections.map(section => {
     const y = height(section)
     const left = new THREE.Vector3(section.left.x / 1000, y, section.left.y / 1000)
     const right = new THREE.Vector3(section.right.x / 1000, y, section.right.y / 1000)
     const center = new THREE.Vector3(section.center.x / 1000, y, section.center.y / 1000)
-    // Free spans have the same 100 mm underside as the spatial deck.
-    const bottom = base ?? y - .1
+    const bottom = base ?? y - compileColliders.pathSlabMm / 1000
     return { left, right, center, lowLeft: left.clone().setY(bottom), lowRight: right.clone().setY(bottom) }
   })
   if (riser) {
@@ -1610,9 +1638,7 @@ function buildInclinedPath(
   const to = deck.toElevationMm / 1000
   const base = Math.min(datum, path.elevationMm / 1000, from, to)
   const stairs = path.kind === 'stairs'
-  const count = stairs ? THREE.MathUtils.clamp(Math.round(path.stepCount ?? Math.abs(to - from) / 0.18), 2, 64) : 1
-  // Fixed-height storeys can carry a flight over open air. A borrowed
-  // surface or an explicitly assigned cave still supplies solid footing.
+  const count = stairs ? path.stepCount ?? THREE.MathUtils.clamp(Math.round(Math.abs(deck.toElevationMm - deck.fromElevationMm) / 180), 2, 64) : 1
   const suspended = view.floor.terrainDomain === 'none' && !view.floor.surfaceHostFloorId &&
     !view.excavations?.some(cut => cut.id === path.spaceId)
   const rise = suspended && stairs ? (to - from) / (count - 1) : 0
@@ -1628,11 +1654,15 @@ function buildInclinedPath(
   solid.userData.pathId = path.id
   solid.userData.pickTarget = { kind: 'path' as const, id: path.id }
   group.add(solid)
+  const measured = suspended ? compileColliders.inclinedPathSpans(view, path) : []
+  let cursor = 0
   for (const [i, span] of deck.split(count).entries()) {
     const height = stairs ? () => treadTop(i) : grade
+    const start = cursor, end = span.at(-1)!.distanceMm
+    while (cursor < measured.length && measured[cursor].start.distanceMm < end) cursor++
     const bottom = suspended ? undefined : stairs || from === to ? Math.min(base, height(span[0]) - 0.025) : base
     const riser = (rise > 0 ? i > 0 : i < count - 1) ? rise : 0
-    addMesh(solid, stairs ? 'stair-tread' : 'ramp-wedge', solidDeckGeometry(span, height, bottom, triple.repeatMeters, riser), material)
+    addMesh(solid, stairs ? 'stair-tread' : 'ramp-wedge', solidDeckGeometry(span, height, suspended ? measured.slice(start, cursor) : [], bottom, triple.repeatMeters, riser), material)
   }
   if (path.railing === false) return
   const rail = tracker.trackMaterial(material.clone())
@@ -1874,7 +1904,7 @@ export function* buildTerrainSteps(
     const geology = geologyForView(view)
     finishes = yield* mountGeologicalGround(group, view, pickPack, tracker, surfaceTextureMode, quality, natural,
       area => groundMaterial(pickPack(area?.packId), area).triple, tintGround,
-      (x, z, h) => recordStageEdge(grid, Math.fround(x), Math.fround(z), h))
+      (x, z, h) => recordStageEdge(grid, Math.fround(x), Math.fround(z), h), surfaceSwatch)
     yield* paintSupportedAreas(group, view, ground, pickPack, tracker, surfaceTextureMode)
     grassContact = (x, z) => {
       if (view.floor.terrainDomain === 'none') return
@@ -1997,8 +2027,8 @@ export function* buildTerrainSteps(
       ? view.derivedRelations.waterRegions.some(region => region.polygons.some(polygon => pointInWaterPolygon({ x: x * 1000, y: z * 1000 }, polygon)))
       : water.some(({ ring }) => pointInRing(x, z, ring))
     : undefined
-  const pathGround = (path: PathV2, normal: GroundHeight) => sampled && path.spaceId && sampled.isExcavation?.(path.spaceId)
-    ? (x: number, z: number) => sampled.getGroundHeightAt(x, z, path.spaceId) : normal
+  const pathGround = (path: PathV2, normal: GroundHeight) => sampled && (path.supportElevationMm !== undefined || path.spaceId && sampled.isExcavation?.(path.spaceId))
+    ? (x: number, z: number) => sampled.getGroundHeightAt(x, z, path.spaceId, path.supportElevationMm) : normal
   const decks = bridges.map(({ path, curve }) => bridgeDeck(path, curve,
     pathGround(path, usesSharedBridge(path) ? bridgeGround : groundHeight), isJettyPath(path), usesSharedBridge(path)))
   const decksByPath = new Map(decks.map(deck => [deck.path, deck]))
@@ -2039,7 +2069,7 @@ export function* buildTerrainSteps(
   let fluidDebug: FluidDebugView = 'surface'
   return {
     group, sampled: !!grid, plinth, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, bridgeRailPoses: bridgeRails.poses,
-    batchPaths: view.relations?.spatialVersion === 1 && options?.staticExport === false
+    batchPaths: view.relations?.spatialVersion !== undefined && options?.staticExport === false
       ? () => batchPathParts(group, tracker) : undefined,
     animate(elapsedSec, rain) {
       fluid.animate(elapsedSec, rain)

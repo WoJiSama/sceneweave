@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BoxGeometry, Color, Group, InstancedMesh, Matrix4, Mesh, MeshStandardMaterial, PlaneGeometry } from 'three'
+import { BoxGeometry, Color, DataTexture, DoubleSide, Float32BufferAttribute, Group, InstancedMesh, Matrix4, Mesh, MeshStandardMaterial,
+  PlaneGeometry, SRGBColorSpace } from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { exportThreeGroupToGlb } from './glb-plugin.js'
@@ -25,7 +26,143 @@ async function read(bytes: Uint8Array) {
   return (await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).parseAsync(bytes.slice().buffer, '')).scene
 }
 
+// Stand in for the browser's codecs, carrying the exact RGBA bytes through
+// GLTFExporter, the packed BIN and GLTFLoader's embedded-image path.
+function textureCanvas(webp = false) {
+  class Canvas {
+    width = 0
+    height = 0
+    pixels: Uint8ClampedArray = new Uint8ClampedArray()
+    getContext() {
+      return {
+        canvas: this,
+        createImageData: (width: number, height: number) => ({ data: new Uint8ClampedArray(width * height * 4) }),
+        putImageData: (pixels: { data: Uint8ClampedArray }) => { this.pixels = pixels.data.slice() },
+        getImageData: () => ({ data: this.pixels.slice() }),
+        drawImage: (other: Canvas) => { this.pixels = other.pixels.slice() },
+      }
+    }
+    toDataURL() { return webp ? 'data:image/webp;base64,' : 'data:image/png;base64,' }
+    toBlob(resolve: (blob: Blob) => void, type: string) {
+      expect(this.pixels).toHaveLength(this.width * this.height * 4)
+      resolve(new Blob([new Uint16Array([this.width, this.height]), new Uint8Array(this.pixels)], { type }))
+    }
+  }
+  vi.stubGlobal('HTMLCanvasElement', Canvas)
+  vi.stubGlobal('document', { createElement: () => new Canvas() })
+  vi.stubGlobal('self', { URL })
+  const decode = vi.fn(async (blob: Blob) => {
+    const bytes = await blob.arrayBuffer()
+    const [width, height] = new Uint16Array(bytes, 0, 2)
+    return { width, height, data: new Uint8Array(bytes, 4) }
+  })
+  vi.stubGlobal('createImageBitmap', decode)
+  return decode
+}
+
 describe('static GLB resource sharing', () => {
+  it('isolates the default rock PBR maps and clamps only the export copy before 8-bit colour quantization', async () => {
+    textureCanvas()
+    const root = new Group(), geometry = new PlaneGeometry(8, 4, 32, 16)
+    const uv = geometry.getAttribute('uv'), normal = geometry.getAttribute('normal')
+    uv.setXY(0, 4, 2)
+    normal.setXYZ(0, 1, 0, 0)
+    const colors = new Float32BufferAttribute(new Float32Array(uv.count * 3).fill(.6), 3)
+    colors.setXYZ(0, 1.15, -.1, .42)
+    geometry.setAttribute('color', colors)
+    const stone = new MeshStandardMaterial({ color: 0xb3a18a, vertexColors: true, roughness: .91 })
+    const shader = vi.fn()
+    stone.onBeforeCompile = shader
+    const rock = new Mesh(geometry, stone)
+    rock.name = 'rock'
+    rock.userData = { rockSurface: true, weldedTerrain: true }
+    const other = new Mesh(geometry, stone.clone())
+    other.name = 'other-rock'
+    other.userData.rockSurface = true
+    const atlas = new DataTexture(new Uint8Array([57, 111, 186, 255]), 1, 1)
+    atlas.colorSpace = SRGBColorSpace
+    const customMaterial = new MeshStandardMaterial({ map: atlas })
+    customMaterial.userData.surfaceAssetRef = { source: 'embedded', assetId: 'user-stone' }
+    const custom = new Mesh(new PlaneGeometry(), customMaterial)
+    custom.name = 'painted-rock'
+    custom.userData.rockSurface = true
+    const ordinary = new Mesh(new PlaneGeometry(), stone)
+    ordinary.name = 'ordinary'
+    root.add(rock, other, custom, ordinary)
+    const sourceVersion = atlas.source.version
+
+    const bytes = await exportThreeGroupToGlb(root, { compact: true })
+    const doc = documentOf(bytes)
+    expect(doc.images).toHaveLength(4)
+    const node = doc.nodes.find((n: { name: string }) => n.name === 'rock')
+    const prim = doc.meshes[node.mesh].primitives[0]
+    expect(doc.accessors[prim.attributes.COLOR_0]).toMatchObject({ componentType: 5121, normalized: true })
+    expect(doc.materials[prim.material].pbrMetallicRoughness).toHaveProperty('metallicRoughnessTexture')
+    expect(doc.materials[prim.material]).toHaveProperty('normalTexture')
+    expect(node.extras).toBeUndefined()
+    const scene = await read(bytes)
+    const loaded = scene.getObjectByName('rock') as Mesh<PlaneGeometry, MeshStandardMaterial>
+    const rgba = loaded.geometry.getAttribute('color')
+    expect([rgba.getX(0), rgba.getY(0), rgba.getZ(0)]).toEqual([1, 0, 107 / 255])
+    expect(rgba.array.every((value: number) => value >= 0 && value <= 255)).toBe(true)
+    expect(loaded.geometry.getAttribute('normal').getX(0)).toBe(1)
+    expect(loaded.geometry.getAttribute('uv').getX(0)).toBe(4)
+    expect(loaded.material.map?.image).toMatchObject({ width: 64, height: 64 })
+    const loadedOther = scene.getObjectByName('other-rock') as Mesh<PlaneGeometry, MeshStandardMaterial>
+    expect(loadedOther.material.map).toBe(loaded.material.map)
+    const painted = scene.getObjectByName('painted-rock') as Mesh<PlaneGeometry, MeshStandardMaterial>
+    expect(painted.material.map?.image).toMatchObject({ data: new Uint8Array([57, 111, 186, 255]) })
+    expect(painted.material.normalMap).toBeNull()
+    expect((scene.getObjectByName('ordinary') as Mesh<PlaneGeometry, MeshStandardMaterial>).material.map).toBeNull()
+
+    expect(rock.geometry).toBe(geometry)
+    expect(geometry.getAttribute('color')).toBe(colors)
+    expect(colors.getX(0)).toBeCloseTo(1.15)
+    expect(colors.getY(0)).toBeCloseTo(-.1)
+    expect(stone.onBeforeCompile).toBe(shader)
+    expect([stone.map, stone.normalMap, stone.roughnessMap]).toEqual([null, null, null])
+    expect(custom.material).toBe(customMaterial)
+    expect(customMaterial.map).toBe(atlas)
+    expect(atlas.source.version).toBe(sourceVersion)
+  })
+
+  it.each([false, true])('round-trips a shared alpha-cutout atlas as one embedded PNG (compact %s)', async compact => {
+    const decode = textureCanvas(true)
+    const pixels = new Uint8Array(256 * 256 * 4)
+    for (let i = 0; i < pixels.length; i += 4) pixels.set([86, 127, 31, [0, 112, 113, 255][(i / 4) % 4]], i)
+    const atlas = new DataTexture(pixels, 256, 256)
+    atlas.colorSpace = SRGBColorSpace
+    const source = atlas.source
+    const first = new MeshStandardMaterial({ map: atlas, alphaTest: .44, transparent: false, side: DoubleSide })
+    const second = new MeshStandardMaterial({ map: atlas.clone(), alphaTest: .46, transparent: false, side: DoubleSide })
+    const root = new Group()
+    const a = new Mesh(new PlaneGeometry(), first), b = new Mesh(new PlaneGeometry(), second)
+    a.name = 'first-leaves'
+    b.name = 'second-leaves'
+    root.add(a, b)
+    const version = source.version
+
+    const bytes = await exportThreeGroupToGlb(root, { compact })
+    const doc = documentOf(bytes)
+    expect(bytes.length).toBeLessThan(25_000_000)
+    expect(doc.images).toEqual([expect.objectContaining({ mimeType: 'image/png' })])
+    expect(doc.images[0].uri).toBeUndefined()
+    expect(doc.textures).toHaveLength(1)
+    expect(doc.materials).toEqual([.44, .46].map(alphaCutoff => expect.objectContaining({ alphaMode: 'MASK', alphaCutoff,
+      pbrMetallicRoughness: expect.objectContaining({ baseColorTexture: { index: 0, texCoord: 0 } }) })))
+    const scene = await read(bytes)
+    const materials = ['first-leaves', 'second-leaves'].map(name => (scene.getObjectByName(name) as Mesh<PlaneGeometry, MeshStandardMaterial>).material)
+    expect(materials.map(mat => mat.alphaTest)).toEqual([.44, .46])
+    expect(materials.every(mat => !mat.transparent && mat.side === DoubleSide)).toBe(true)
+    expect(materials[0].map).toBe(materials[1].map)
+    expect(materials[0].map?.image).toMatchObject({ width: 256, height: 256 })
+    const decoded = (materials[0].map!.image as { data: Uint8Array }).data
+    for (let i = 3; i < pixels.length; i += 4) if (decoded[i] !== pixels[i]) throw new Error('Leaf atlas alpha changed')
+    expect(decode).toHaveBeenCalledTimes(1)
+    expect(first.map).toBe(atlas)
+    expect(source.version).toBe(version)
+  })
+
   it('normalizes export-only normals, including degenerate vertices, without changing the source', async () => {
     const root = new Group(), geometry = new PlaneGeometry()
     const normal = geometry.getAttribute('normal')

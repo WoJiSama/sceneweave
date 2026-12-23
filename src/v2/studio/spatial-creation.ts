@@ -1,5 +1,6 @@
 import {
-  MAX_SEALED_ENCLOSURES, type EnclosureV2, type Id, type PointMm, type Visibility, type WorldStore, type WorldViewV2,
+  escarpmentSeed, MAX_SEALED_ENCLOSURES, type EnclosureV2, type EscarpmentV2, type Id, type PointMm,
+  type Visibility, type WorldStore, type WorldViewV2,
 } from '@sceneweave/core'
 import { enclosureShape, possibleHosts, type SpatialAction, type SpatialTool } from './spatial-tools-model.js'
 
@@ -11,6 +12,15 @@ export interface BuildContext {
   visibility: Visibility
   tool: SpatialTool
   onTool: (tool: SpatialTool) => void
+}
+
+/** Only new natural cliffs opt into displacement. Keep edits to unseeded
+ * engineering profiles and imported worlds on their original geometry. */
+export function naturalCliffDraft({ view, visibility, layerId }: BuildContext, guideMm: PointMm[], bottomElevationMm: number): EscarpmentV2 {
+  return {
+    id: '', floorId: view.floor.id, guideMm, highSide: 'left', visibility, layerId, seed: escarpmentSeed(guideMm),
+    stations: [{ distanceMm: 0, bottomElevationMm, topElevationMm: Math.min(1e6, bottomElevationMm + 6000) }],
+  }
 }
 
 export function finishCut(context: BuildContext, polygonMm = context.tool.points ?? [], level?: number) {
@@ -29,7 +39,7 @@ export function finishCut(context: BuildContext, polygonMm = context.tool.points
 
 export function glassPreview(context: BuildContext, centerMm: PointMm, elevationMm: number, reach?: number): Omit<EnclosureV2, 'id'> | undefined {
   const { store, view, tool: { drawing }, layerId, visibility } = context
-  if (!drawing || drawing === 'cut' || drawing === 'tunnel') return
+  if (!drawing || drawing === 'cut' || drawing === 'tunnel' || drawing === 'cliff') return
   const kind = drawing === 'geodesic' ? 'dome' : drawing
   const width = Math.max(500, Math.min(60_000, Math.round(reach ?? (kind === 'vault' ? 1800 : 4000))))
   const shape = enclosureShape(kind, width, kind === 'vault' ? width * 2.5 : width, Math.min(60_000, Math.max(2500, width)))

@@ -411,7 +411,14 @@ export function StudioApp() {
       registry = new ExtensionRegistry()
       registry.register(tokenDescriptor)
     }
-    const store = new WorldStore(doc, { extensions: registry, expandFloorBounds: doc.packId !== 'miniatures' })
+    const mayNeedShell = doc.packId !== 'miniatures' && (
+      doc.terrainAreas.some(({ groundSupport: s }) => (s?.mode === 'auto' || s?.mode === 'floating') && s.shell === undefined)
+      || doc.floors.some(f => f.terrainDomain === 'patches' && !f.floatingShell && !!f.heightfield)
+    )
+    const { next, restoredGeometry } = mayNeedShell
+      ? (await loadWorkspace()).prepareOpeningFloatingShells(doc)
+      : { next: doc, restoredGeometry: undefined }
+    const store = new WorldStore(next, { extensions: registry, expandFloorBounds: doc.packId !== 'miniatures', restoredGeometry })
     if (registry) {
       const design = tokenDescriptor.parse(store.getSnapshot().extensions![MINIATURE_ID])
       const baseTextureId = design.baseStyle?.textureAssetId
@@ -420,7 +427,7 @@ export function StudioApp() {
         baseTextureId && import('./miniatures/base-texture.js').then(({ validateBaseTexture }) => validateBaseTexture(doc.assets[baseTextureId])),
       ])
     }
-    return { store, saved: saved ? store.getSnapshot() : null, pending: null,
+    return { store, saved: saved ? next === doc ? store.getSnapshot() : doc : null, pending: null,
       preview: preview ? store.getSnapshot() : null, containerId: registry ? null : containerId }
   }, [])
 

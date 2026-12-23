@@ -82,13 +82,15 @@ function outlets(view: WorldViewV2, geology: GeologyV2): Outlet[] {
       if (b - a < 1) continue
       const middle = at((a + b) / 2)
       const inside = advance(middle, outward, -5), outside = advance(middle, outward, 55)
-      if (geology.terrainIntervalsAt(sourceFloorId, outside, 'host').length ||
-          geology.terrainIntervalsAt(sourceFloorId, inside, 'host')[0]?.bottom !== 'floating-rock') continue
       if (view.audience === 'player' && view.privacyMasks.some(mask => pointInResolvedMask(mask, inside))) continue
       const source = sources.find(item => item.ring.contains(inside))
       if (!source) continue
       const profile = field.profile(source.area)
       if (!profile || !profile.hasReliableFlow || profile.settings.speedMmPerSec <= 0) continue
+      const level = profile.surfaceElevationMm
+      const sourceBed = geology.terrainIntervalsAt(sourceFloorId, inside, 'host').findLast(s => s.bottomElevationMm < level)
+      if (sourceBed?.bottom !== 'floating-rock' || geology.terrainIntervalsAt(sourceFloorId, outside, 'host')
+        .some(s => s.bottomElevationMm < level && s.topElevationMm >= sourceBed.topElevationMm)) continue
       const sample = profile.sample(inside.x, inside.y)
       if (!sample.visible || dot(sample.flow, outward) <= .15 || sample.speedMmPerSec <= 0) continue
       const sourceAreaId = source.area.id, sourceElevationMm = profile.surfaceElevationMm

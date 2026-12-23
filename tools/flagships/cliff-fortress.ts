@@ -1,4 +1,6 @@
 import * as THREE from 'three'
+import { measureFluidCenterlineMm, type EscarpmentV2 } from '@sceneweave/core'
+import { naturalNoise } from '@sceneweave/terrain'
 import { Layout, mm, pt, rect, smooth, type XY } from './layout.js'
 import { archivolt, Detail, tile } from './details.js'
 import { cutter, inn, quay } from './harbour.js'
@@ -30,25 +32,45 @@ function stairBed(x: number, y: number, rock: number) {
 // seabed and the winding shore all belong to one continuous editable floor.
 function bay(w: Layout) {
   w.doc.terrainAreas[0].material = 'ground-rock'
-  const stone = tile(w, 'basalt', 11600, (u, v) => {
-    const a = u * Math.PI * 2, b = v * Math.PI * 2
-    const fold = Math.sin(a - b * 2) + .46 * Math.sin(a * 3 + b * 5)
-    const split = Math.sin(4 * a + fold + .65 * Math.cos(b * 4))
-    const shade = 5 * fold + split * 6 + 2 * Math.sin(23 * b + Math.sin(10 * a)) - 17 * Math.max(0, 1 - Math.abs(split) * 12)
-    return [84 + shade, 90 + shade, 99 + shade]
+  // Keep the whole bay within one basalt colour field. The common rock
+  // material supplies the fractures, including those above the side cave.
+  const stone = tile(w, 'basalt', 112000, (u, v) => {
+    const x = u * 112, h = v * 112
+    const column = naturalNoise((x + .12 * h) / 5.4, h / 14, 301) - .5
+    const shade = 24 * column + 12 * (naturalNoise(x / 12, (h - .07 * x) / 3.8, 719) - .5)
+    return [94 + shade, 99 + shade, 110 + shade - 6 * column]
   })
   w.doc.terrainAreas[0].surfaceAssetRef = stone
-  // Leave a natural buttress underneath the switchbacks, narrowing towards
-  // the top so the harbour remains open to the sea.
-  const cliff = (x: number) => 26 + smooth(9, 21, Math.abs(x - 52)) * (1.66 * Math.cos(x * .42) + 1.25 * Math.sin(x * 1.35) + .75 * Math.cos(x * 2.32))
+  const guide: XY[] = [[28, 25.5], [38.5, 23.4], [47, 23.9], [57, 23.9],
+    [67.5, 23.2], [77.5, 24.8], [86.5, 24.9], [96, 22.8], [104, 22.8]]
+  const guideMm = guide.map(pt)
+  const chain = measureFluidCenterlineMm(guideMm)
+  const distances = [...chain.map(edge => edge.distanceMm), chain.at(-1)!.distanceMm + chain.at(-1)!.lengthMm]
+  const crests = [32, 32, 32, 32, 32.6, 30.5, 31.7, 29.9, 29]
+  const offsets = [-6.4, -1.15, 0, 0, -.45, .95, 1.5, -.8, -.5]
+  const recesses = [0, .32, 0, 0, .57, .96, .65, .3, 0]
+  const cliff: EscarpmentV2 = {
+    id: 'main-sea-cliff', floorId: w.base.id, visibility: 'public', highSide: 'left',
+    guideMm, seed: 301, surfaceAssetRef: stone,
+    stations: distances.map((d, i) => ({
+      distanceMm: Math.round(d), bottomElevationMm: mm(.68), topElevationMm: mm(crests[i]),
+      overhangMm: mm(offsets[i]), recessMm: mm(recesses[i]),
+    })),
+  }
+  w.doc.escarpments = [cliff]
+  w.doc.relations = { enabled: false, spatialVersion: 2 }
+
+  // Keep the original mountain editable underneath the loft. The western
+  // stair spur and the harbor remain separate, low-frequency heightfields.
   w.relief((x, y) => {
-    const side = smooth(33, 54, Math.abs(x - 52))
-    const rim = cliff(x)
-    const beach = .61 - 4.91 * smooth(28, 36, y) + .45 * Math.cos(x * .43 + y * .12) * smooth(29, 39, y)
-    const crags = smooth(44, 52, Math.abs(x - 52)) * (3.8 * Math.sin(y * .61 + x * .1) + 2.15 * Math.cos(y * 1.97))
-    const height = 32 + side * (4.4 * Math.sin(x * .61) - 5.4) + smooth(6, 0, y) * Math.sin(.37 * x) * 4.65 + crags
-    const mass = smooth(rim + .23, rim - 3.2, y) * (1 - smooth(38, 51, Math.abs(x - 52)) * smooth(14, 25, y))
-    const base = beach + (height - beach) * mass
+    const i = Math.max(0, Math.min(guide.length - 2, guide.findLastIndex(([u]) => u <= x)))
+    const t = Math.max(0, Math.min(1, (x - guide[i][0]) / (guide[i + 1][0] - guide[i][0])))
+    const rim = guide[i][1] + (guide[i + 1][1] - guide[i][1]) * t
+    const crest = crests[i] + (crests[i + 1] - crests[i]) * t
+    const rake = offsets[i] + (offsets[i + 1] - offsets[i]) * t
+    const beach = .68 - 4.98 * smooth(28, 36, y) + .45 * Math.cos(x * .43 + y * .12) * smooth(29, 39, y)
+    const ridge = crest + smooth(9, 0, y) * 1.4 * Math.cos((x - 18) * .09)
+    const base = beach + (ridge - beach) * smooth(rim, rim + Math.min(0, rake) - 2.5, y)
     const breakwater = Math.max(
       Math.min(4.4 - Math.abs(x - 52), 71 - y, y - 24),
       Math.min(x - 16.5, 44 - x, 63 - y, y - 46.5),
@@ -57,11 +79,10 @@ function bay(w: Layout) {
       Math.min(x - 22, 32 - x, 69 - y, y - 59),
       Math.min(x - 71, 89 - x, 40 - y, y - 25),
       Math.min(x - 33, 76 - x, 31.5 - y, y - 25))
-    const t = smooth(-1.58, .06, breakwater) * smooth(rim - .2, rim + .42, y)
-    const west = .9 * Math.sin(.74 * x + .48 * y) + .35 * Math.cos(1.58 * x + .41 * y)
-    const spur = smooth(8, 14, x + west) * smooth(32, 23.45, x - west) * smooth(48, 44, y + west) * smooth(13, 24, y)
-    const back = .68 + 31.3 * smooth(48.6, 18, y) + west
-    return stairBed(x, y, Math.max(base + (.68 - base) * t, base + (back - base) * spur))
+    const quay = smooth(-1.58, .06, breakwater) * smooth(rim - .2, rim + .42, y)
+    const spur = smooth(5.5, 13, x) * smooth(32, 23.45, x) * smooth(50, 44, y) * smooth(11, 24, y)
+    const back = .68 + 31.3 * smooth(48.6, 18, y)
+    return stairBed(x, y, Math.max(base + (.68 - base) * quay, base + (back - base) * spur))
   })
   for (const points of [rect(17, 47, 26.5, 15.7), rect(19.4, 66.5, 36.5, 4), rect(22, 61.8, 9, 5.15), rect(42, 52, 7.5, 6),
   rect(48, 26.8, 8, 43), rect(32.5, 26.4, 44, 5.1), rect(71, 28.4, 17, 11.12)]) {
@@ -78,8 +99,8 @@ function bay(w: Layout) {
     w.prop('lantern', x - 1, 67.45, [.38, .38, .64], { elevationMm: 980 })
   }
   w.path('bridge', [[68, 30], [73, 37]], 1.84, { bridgeProfile: 'jetty', elevationMm: 680 })
-  for (const [x, y, size] of [[35, 64, 1.7], [19, 62, 2.2], [10, 32, 6], [15, 42, 5], [92, 34, 5.8], [86, 37, 2.8], [72, 34, 2.4],
-  [96, 30, 7], [42, 50, 1.8], [49, 62, 1.3], [12, 27, 5.2], [75, 42, 3.8]]) w.rocks(x, y, size)
+  for (const [x, y, size] of [[35, 64, 1.7], [19, 62, 2.2], [7, 32, 6], [7.2, 42, 5], [92, 34, 5.8], [86, 37, 2.8], [72, 34, 2.4],
+  [96, 30, 7], [42, 50, 1.8], [49, 62, 1.3], [8, 25.7, 5.2], [75, 42, 3.8]]) w.rocks(x, y, size)
   for (const x of [49.2, 54.8]) for (const y of [33, 59]) {
     w.prop('stone-altar', x, y, [.69, .66, .88])
     w.prop('brazier', x, y, [.72, .72, .92], { elevationMm: 880 })
@@ -290,7 +311,7 @@ export default async function compose(id: string, title: string) {
       toElevationMm: mm(landings[k]), railing: true, surfaceAssetRef: w.doc.terrainAreas[0].surfaceAssetRef
     })
   }
-  for (const [x, y, r] of [[7, 38, 5.49], [11.4, 39, 3.3], [10.2, 30.3, 4.26], [15.8, 30.7, 3.65], [21, 32, 2.69]]) w.rocks(x, y, r, 3, '#57656e')
+  for (const [x, y, r] of [[7, 38, 5.49], [8.8, 36, 3.3], [10.2, 30.3, 4.26], [18.5, 30.7, 3.65], [21, 31.2, 2.69]]) w.rocks(x, y, r, 3, '#57656e')
   citadel(w)
   return w.doc
 }

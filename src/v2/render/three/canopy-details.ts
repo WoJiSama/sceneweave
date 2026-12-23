@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { releaseMaterial } from './material-link.js'
 import { pointInResolvedMask, type PackRenderRecipe, type PropV2, type WorldViewV2 } from '@sceneweave/core'
 import { isWindTree } from '@sceneweave/terrain'
 import type { EffectFrame } from './effect-frame.js'
@@ -92,6 +93,7 @@ export class CanopyDetails {
   private input?: CanopyFrameInput
   private material?: THREE.MeshStandardMaterial
   private geometry?: THREE.BufferGeometry
+  private warmup?: THREE.InstancedMesh
   private seen = 0
   private last = 0
   private readonly eye = new THREE.Vector3()
@@ -108,6 +110,19 @@ export class CanopyDetails {
 
   get count() { return this.active.size }
   get obscuring() { return this.cutting.size > 0 }
+
+  /** Keep the exact shared leaf material in the hidden warm-up set. The first
+   * nearby tree can then reuse an already linked instanced and shadow variant. */
+  prepareWarmup() {
+    if (this.warmup) return this.warmup
+    const geometry = this.geometry ??= crownGeometry()
+    const material = this.material ??= new THREE.MeshStandardMaterial({ roughness: .84, side: THREE.DoubleSide })
+    const mesh = this.warmup = new THREE.InstancedMesh(geometry, material, 1)
+    mesh.name = 'foliage-detail-warmup'
+    mesh.castShadow = mesh.receiveShadow = true
+    mesh.setColorAt(0, new THREE.Color(1, 1, 1))
+    return mesh
+  }
 
   private register(input: CanopyFrameInput) {
     const previous = this.input
@@ -346,9 +361,9 @@ export class CanopyDetails {
   }
 
   private releaseShared() {
-    if (this.active.size) return
+    if (this.active.size || this.warmup) return
     this.geometry?.dispose()
-    this.material?.dispose()
+    if (this.material) releaseMaterial(this.material)
     this.geometry = undefined
     this.material = undefined
   }
@@ -372,6 +387,12 @@ export class CanopyDetails {
 
   dispose() {
     this.reset()
+    this.warmup?.dispose()
+    this.warmup = undefined
+    this.geometry?.dispose()
+    if (this.material) releaseMaterial(this.material)
+    this.geometry = undefined
+    this.material = undefined
     this.group.removeFromParent()
   }
 }

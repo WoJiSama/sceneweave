@@ -18,7 +18,7 @@ export type RoomFusionModeV2 = 'open-merge' | 'party-door' | 'exterior-only'
 export interface WorldRelationsConfigV2 {
   enabled: boolean
   /** Capability guard for readers with a strict pre-spatial relations schema. */
-  spatialVersion?: 1
+  spatialVersion?: 1 | 2
   autoBridge?: boolean
   autoArchway?: boolean
   autoRoadDoor?: boolean

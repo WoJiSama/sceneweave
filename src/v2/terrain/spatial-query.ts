@@ -157,7 +157,7 @@ export function compileSpatialQuery(input: AudienceSceneV2, scope?: SpatialScope
         const kind = above ? span.bottom : span.top
         const level = above ? span.bottomElevationMm : span.topElevationMm
         const cut = entityId && cutById.get(entityId)
-        const normal = above ? down : kind === 'ground' ? geology.terrainSurfaceAt(id, p)?.normal ?? up : up
+        const normal = above ? span.bottomNormal ?? down : span.topNormal ?? up
         consider({ floorId: span.floorId, entityId, kind, ...(cut && { spaceId: cut.id }) }, level, normal)
       }
     }

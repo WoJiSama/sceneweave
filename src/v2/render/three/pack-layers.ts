@@ -68,9 +68,15 @@ export function applyPackLayers(binding: Binding, m: THREE.MeshStandardMaterial,
     const chunk = chunks[name]
     const code = THREE.ShaderChunk[chunk].replace(new RegExp('texture2D\\( ' + name + ', ([^)]+) \\)', 'g'),
       'texture(' + sampler + ', vec3($1, ' + index + '))')
-    shader.fragmentShader = 'uniform highp sampler2DArray ' + sampler + ';\nuniform float ' + index + ';\n' +
+    shader.fragmentShader = '#define SW_ARRAY_' + name + '\nuniform highp sampler2DArray ' + sampler + ';\nuniform float ' + index + ';\n' +
       shader.fragmentShader.replace('#include <' + chunk + '>', code)
   }
+}
+
+/** An early link would use the ordinary samplers until the whole viewport's
+ * material set has supplied the array candidates. */
+export function waitingForPackLayers(material: THREE.Material) {
+  return bindings.get(material)?.scope.ready === false
 }
 
 /** No readback or RGBA copy. Three has bound and allocated the array before
@@ -107,7 +113,7 @@ function makeArray(renderer: THREE.WebGLRenderer, scope: Scope, sources: Texture
   sources.forEach((t, index) => scope.layers.set(t.source, { array, index }))
 }
 
-export function stagePackLayers(renderer: THREE.WebGLRenderer, materials: Set<THREE.Material>, textures: Set<Texture>) {
+export function stagePackLayers(renderer: THREE.WebGLRenderer, materials: ReadonlySet<THREE.Material>, textures: Set<Texture>) {
   if (!(renderer instanceof THREE.WebGLRenderer)) return
   const requests = new Map<Scope, THREE.MeshStandardMaterial[]>()
   for (const material of materials) {
@@ -130,8 +136,9 @@ export function stagePackLayers(renderer: THREE.WebGLRenderer, materials: Set<TH
         groups.set(key, group)
       }
       for (const group of groups.values()) {
-        if (group.size < 2 || group.size > 16) continue
-        makeArray(renderer, scope, [...group.values()])
+        const sources = [...group.values()]
+        // Cap each upload, even when many materials use the same texel scale.
+        for (let i = 0; i + 1 < sources.length; i += 16) makeArray(renderer, scope, sources.slice(i, i + 16))
       }
       scope.ready = true
       for (const m of materials) {
@@ -139,13 +146,21 @@ export function stagePackLayers(renderer: THREE.WebGLRenderer, materials: Set<TH
         if (binding.slots.length) m.needsUpdate = true
       }
     }
-    for (const m of materials) for (const name of bindings.get(m)!.slots) {
-      const t = m[name]
+  }
+  const layers = new Set<Texture>(), ordinary = new Set<Texture>()
+  for (const material of materials) {
+    if (!(material instanceof THREE.MeshStandardMaterial)) continue
+    const binding = bindings.get(material)
+    for (const name of slots) {
+      const t = material[name]
       if (!t) continue
-      const layer = scope.layers.get(t.source)
-      if (!layer) continue
-      textures.delete(t)
-      textures.add(layer.array)
+      const layer = binding?.slots.includes(name) && binding.scope.layers.get(t.source)
+      if (layer) {
+        layers.add(layer.array)
+        textures.delete(t)
+      } else if (textures.has(t) || t.image && t.version && !t.isRenderTargetTexture) ordinary.add(t)
     }
   }
+  for (const t of ordinary) textures.add(t)
+  for (const t of layers) textures.add(t)
 }

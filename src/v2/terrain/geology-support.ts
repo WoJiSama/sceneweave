@@ -4,15 +4,19 @@ import type { GeologyV2 } from './geology.js'
 
 /** On a piecewise-planar roof of rock a maximum must be a polygon vertex,
  * a mesh vertex inside it, or an intersection of the two sets of edges. */
-function foundationLevel(geology: GeologyV2, host: string, room: RoomV2) {
+function foundationLevel(geology: GeologyV2, host: string, room: RoomV2, datum: number) {
   const ring = fluidRing(room.polygonMm)
+  const support = (p: PointMm) => geology.groundAt(host, p, room.spaceId, room.supportElevationMm ?? datum) ?? -Infinity
   let level = -Infinity
-  for (const p of ring.points) level = Math.max(level, geology.terrainSurfaceAt(host, p)?.pointMm.elevationMm ?? -Infinity)
+  for (const p of ring.points) level = Math.max(level, support(p))
   // Foundations are placed at the next whole millimetre. Only a cell
   // higher than that ceiling can still change the answer.
   for (const facet of geology.facetsIn(host, ring.bounds, Math.ceil(level - 1e-6))) {
     if (facet.kind !== 'ground' && facet.kind !== 'excavation-floor') continue
-    const points = [facet.a, facet.b, facet.c]
+    const { a, b, c } = facet
+    if (facet.cliffId && Math.abs(support({ x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 })
+        - (a.elevationMm + b.elevationMm + c.elevationMm) / 3) > 1e-3) continue
+    const points = [a, b, c]
     if (points.every(p => p.elevationMm <= level)) continue
     for (let k = 0; k < 3; k++) {
       const a = points[k], b = points[(k + 1) % 3]
@@ -35,12 +39,12 @@ function foundationLevel(geology: GeologyV2, host: string, room: RoomV2) {
 
 export function projectSupportedView(view: WorldViewV2, geology: GeologyV2): WorldViewV2 {
   const { id, surfaceHostFloorId: host, elevationMm: datum } = view.floor
-  if (!host) return view
+  if (!host && !view.rooms.some(r => r.supportElevationMm !== undefined)) return view
   const caveIds = new Set(view.excavations?.map(cut => cut.id))
   const onRock = (item: { spaceId?: string }) => !item.spaceId || !caveIds.has(item.spaceId)
   const height = (p: PointMm) => Math.round(geology.groundAt(id, p) ?? datum)
   const offsets = new Map<string, number>()
-  const adjacency = new Map(view.rooms.filter(onRock).map(room => [room.id, new Set<string>()]))
+  const adjacency = new Map(view.rooms.filter(r => onRock(r) && (host || r.supportElevationMm !== undefined)).map(room => [room.id, new Set<string>()]))
   for (const wall of view.walls) for (const a of wall.roomIds) for (const b of wall.roomIds) {
     if (a !== b && adjacency.has(b)) adjacency.get(a)?.add(b)
   }
@@ -51,18 +55,18 @@ export function projectSupportedView(view: WorldViewV2, geology: GeologyV2): Wor
     let highest = -Infinity
     for (const key of group) {
       const room = rooms.get(key)!
-      const candidate = foundationLevel(geology, host, room)
+      const candidate = foundationLevel(geology, host ?? id, room, datum)
       if (candidate !== undefined) highest = Math.max(highest, candidate)
       for (const neighbour of adjacency.get(key)!) group.add(neighbour)
     }
     for (const key of group) offsets.set(key, Number.isFinite(highest) ? highest - datum : 0)
   }
-  const offsetAt = (item: { roomId?: string; positionMm: PointMm }) =>
-    item.roomId ? offsets.get(item.roomId) ?? 0 : height(item.positionMm) - datum
+  const offsetAt = (item: { roomId?: string; positionMm: PointMm; supportElevationMm?: number }) =>
+    item.roomId ? offsets.get(item.roomId) ?? 0 : host ? Math.round(geology.groundAt(id, item.positionMm, undefined, item.supportElevationMm) ?? datum) - datum : 0
   const wallOffsets = new Map<string, number>()
   const walls = view.walls.map(wall => {
     if (!onRock(wall)) return wall
-    const offset = offsets.get(wall.roomIds[0]) ?? Math.max(height(wall.startMm), height(wall.endMm)) - datum
+    const offset = offsets.get(wall.roomIds[0]) ?? (host ? Math.max(height(wall.startMm), height(wall.endMm)) - datum : 0)
     wallOffsets.set(wall.id, offset)
     return offset ? { ...wall, elevationMm: wall.elevationMm + offset } : wall
   })
@@ -73,7 +77,7 @@ export function projectSupportedView(view: WorldViewV2, geology: GeologyV2): Wor
     }),
     walls,
     paths: view.paths.map(path => {
-      if (!onRock(path) || path.kind === 'road' || path.centerlineMm.length < 2) return path
+      if (!host || !onRock(path) || path.kind === 'road' || path.centerlineMm.length < 2) return path
       const lift = (point: PointMm, roomId?: string) => roomId ? offsets.get(roomId) ?? 0 : height(point) - datum
       const from = lift(path.centerlineMm[0], path.stairConnection?.fromRoomId)
       const to = lift(path.centerlineMm.at(-1)!, path.stairConnection?.toRoomId)

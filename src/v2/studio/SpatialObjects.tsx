@@ -1,5 +1,5 @@
 import {
-  isLayerLocked, matchesConstructionSite, MAX_ENCLOSURES, MAX_SEALED_ENCLOSURES, MAX_TERRAIN_EXCAVATIONS, type EnclosureV2, type GroundSupportV2,
+  hasNonZeroHeightfield, isLayerLocked, matchesConstructionSite, MAX_ENCLOSURES, MAX_SEALED_ENCLOSURES, MAX_TERRAIN_EXCAVATIONS, type EnclosureV2, type GroundSupportV2,
   type Id, type TerrainExcavationV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import { Check, Choice, FloorFields, floorChoices, Metres, PrivacyChoice, Scalar, SpaceField, Strength, Tint } from './SpatialFields.js'
@@ -27,6 +27,9 @@ export function FloorPanel({ doc, view, apply, store, tool, onTool, selectedArea
     <p className="sw-muted">{floor.terrainDomain === 'none' ? '可固定在本层标高，也可让建筑、道路和物件跟随其他楼层的起伏。'
       : floor.terrainDomain === 'patches' ? '绘制自然地面后，悬空处会自动生成岩底。下方有楼板或地面支撑的部分可作为花园。'
         : '连续地形覆盖整个地图，可塑造山坡、凿洞或延展远景。'}</p>
+    {floor.terrainDomain === 'patches' && !patch && floor.floatingShell !== 'contour' && hasNonZeroHeightfield(floor.heightfield)
+      && <button type="button" className="sw-button"
+        onClick={() => apply(() => store.setFloorSpatial(floor.id, { floatingShell: 'contour' }))}>重塑岩底</button>}
     {floor.terrainDomain === 'patches' && patch && <>
       <Choice label="地表地块" value={patch.id} choices={Object.fromEntries(patches.map((p, i) => [p.id,
         p.mapLabel?.name ?? '地块 ' + (i + 1) + ' · ' + p.elevationMm / 1000 + ' m']))}
@@ -40,6 +43,8 @@ export function FloorPanel({ doc, view, apply, store, tool, onTool, selectedArea
             onChange={depthMm => update({ ...support, depthMm })} />}
         </>}
         {rock && <>
+          {rock.shell !== 'contour' && <button type="button" className="sw-button"
+            onClick={() => update({ ...rock, shell: 'contour' })}>重塑岩底</button>}
           <Choice label="岩底形态" value={rock.profile ?? 'terraced'} choices={{ terraced: '分层', rugged: '粗砺', weathered: '风化岩锥' }}
             onChange={profile => update({ ...rock, profile })} />
           <Strength label="垂根密度" value={rock.rootDensity ?? .48} onChange={rootDensity => update({ ...rock, rootDensity })} />

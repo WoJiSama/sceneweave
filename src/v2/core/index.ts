@@ -1,5 +1,6 @@
 export * from './world.js'
 export * from './spatial/ownership.js'
+export * from './spatial/escarpment.js'
 export type { SpaceMemberCollection, SpatialFloorOptions } from './spatial/edits.js'
 export { hasSpatialFeatures } from './spatial/validation.js'
 export { excavationSchema, enclosureSchema, viewpointSchema, groundSupportSchema } from './spatial/schema.js'

@@ -1,0 +1,306 @@
+import earcut, { flatten } from 'earcut'
+import clipping, { type MultiPolygon, type Pair, type Polygon } from 'polygon-clipping'
+import { projectFluidCenterlineSegmentMm, type BoundsMm, type PointMm, type WorldPointMm } from '@sceneweave/core'
+import type { GeologyFacetV2 } from './excavation-mesh.js'
+import { stitchFacets } from './excavation-weld.js'
+import { cross, difference, mix, mixPoint, pointBounds, spatialIndex, type FluidRing } from './fluid-geometry.js'
+import { normalOf } from './escarpment.js'
+import { naturalNoise } from './natural-noise.js'
+
+export interface FloatingShell {
+  readonly faces: readonly GeologyFacetV2[]
+  level(point: PointMm): number | undefined
+  faceAt(point: PointMm): GeologyFacetV2 | undefined
+  facetsIn(bounds: BoundsMm): GeologyFacetV2[]
+  /** Unchanged triangles and replacement pairs use the same lifted knots. */
+  readonly beforeFlips?: readonly GeologyFacetV2[]
+  protect?(unsafe: (face: GeologyFacetV2) => boolean): FloatingShell
+}
+
+function open(ring: Pair[]): Pair[] {
+  const first = ring[0], last = ring.at(-1)
+  return last && first[0] === last[0] && first[1] === last[1] ? ring.slice(0, -1) : ring
+}
+
+function union(polygons: Polygon[]): MultiPolygon {
+  let work: (Polygon | MultiPolygon)[] = polygons
+  while (work.length > 32) {
+    const merged: MultiPolygon[] = []
+    for (let i = 0; i < work.length; i += 32) merged.push(clipping.union(work[i], ...work.slice(i + 1, i + 32)))
+    work = merged
+  }
+  return clipping.union(work[0], ...work.slice(1))
+}
+
+const roundOffset = Array.from({ length: 16 }, (_, i) => {
+  const angle = Math.PI * (i + .5) / 8
+  const scale = 1 / Math.cos(Math.PI / 16)
+  return { x: Math.cos(angle) * scale, y: Math.sin(angle) * scale }
+})
+
+const insetPoint = (x: number, y: number): Pair => [Math.round(x * 100) / 100, Math.round(y * 100) / 100]
+
+/** Erode by the union of thin boundary capsules. Convex vertices require
+ * only the segment strips on their interior side. Re-entrant vertices
+ * receive a small polygonal arc, including the corners of internal holes. */
+function insetShape(polygon: MultiPolygon, outline: readonly FluidRing[], radius: number): MultiPolygon {
+  if (!polygon.length) return []
+  const fringe: Polygon[] = []
+  for (const [ring, { edges }] of outline.entries()) {
+    for (let i = 0; i < edges.length; i++) {
+      const { startMm: a, endMm: b, outward: n, flow } = edges[i]
+      const dx = n.x * radius, dy = n.y * radius
+      fringe.push([[insetPoint(a.x + dx, a.y + dy), insetPoint(b.x + dx, b.y + dy),
+        insetPoint(b.x - dx, b.y - dy), insetPoint(a.x - dx, a.y - dy)]])
+      if (cross(edges[(i + edges.length - 1) % edges.length].flow, flow) * (ring ? -1 : 1) < -1e-10) {
+        fringe.push([roundOffset.map(v => insetPoint(a.x + v.x * radius, a.y + v.y * radius))])
+      }
+    }
+  }
+  return fringe.length ? clipping.difference(polygon, union(fringe)) : polygon
+}
+
+function faceBounds({ a, b, c }: GeologyFacetV2): BoundsMm {
+  const x = Math.min(a.x, b.x, c.x), y = Math.min(a.y, b.y, c.y)
+  return { x, y, width: Math.max(a.x, b.x, c.x) - x, height: Math.max(a.y, b.y, c.y) - y }
+}
+
+function barycentric({ a, b, c }: GeologyFacetV2, p: PointMm) {
+  const u = difference(b, a), v = difference(c, a), q = difference(p, a)
+  const area = cross(u, v)
+  return [cross(q, v) / area, cross(u, q) / area]
+}
+
+type ShellShape = {
+  rings: readonly FluidRing[]
+  depth: number
+  extent: number
+  seed: number
+  profile?: 'terraced' | 'rugged' | 'weathered'
+  cacheScope?: string
+  areaId?: string
+  base(point: PointMm, thickness: number): number
+  suspendedAt(point: PointMm): boolean
+}
+
+// A fresh ring map per connected band also distinguishes separate lobes.
+// Terminal fans and bands split open at a neck have no flippable diagonals.
+type PlanFace = GeologyFacetV2 & { band?: ReadonlyMap<string, number> }
+const plans = new Map<string, readonly PlanFace[]>()
+const keyOf = (p: PointMm) => p.x + '/' + p.y
+
+function contourPlan(rings: readonly FluidRing[], stations: readonly number[], distance: (p: PointMm) => number, scope?: string) {
+  const signature = scope && JSON.stringify([scope, stations, rings.map(ring => ring.points)])
+  const cached = signature && plans.get(signature)
+  if (cached) {
+    plans.delete(signature)
+    plans.set(signature, cached)
+    return cached
+  }
+  const planar: PlanFace[] = []
+  function mesh(poly: Polygon, terminal: boolean) {
+    const band = !terminal && poly.length > 1
+      ? new Map(poly.flatMap((ring, i) => ring.map(([x, y]) => [keyOf({ x, y }), i] as const))) : undefined
+    function emit(a: PointMm, b: PointMm, c: PointMm) {
+      const area = cross(difference(b, a), difference(c, a))
+      if (Math.abs(area) <= 1e-6) return
+      const point = ({ x, y }: PointMm) => ({ x, y, elevationMm: 0 })
+      planar.push({ a: point(a), b: point(area < 0 ? b : c), c: point(area < 0 ? c : b), kind: 'floating-rock', band })
+    }
+    const { vertices: flat, holes } = flatten(poly.map(open))
+    const indices = earcut(flat, holes)
+    let peak: { i: number; p: PointMm; d: number } | undefined
+    if (terminal) {
+      // Supply a discrete core vertex for each terminal component. This is
+      // also the fallback for an island narrower than its first inset.
+      for (let i = 0; i < indices.length; i += 3) {
+        const pairs = [indices[i], indices[i + 1], indices[i + 2]]
+        const p = { x: pairs.reduce((sum, k) => sum + flat[2 * k], 0) / 3,
+          y: pairs.reduce((sum, k) => sum + flat[2 * k + 1], 0) / 3 }
+        const d = distance(p)
+        if (d > (peak?.d ?? 0)) peak = { i, p, d }
+      }
+    }
+    for (let i = 0; i < indices.length; i += 3) {
+      const [a, b, c] = indices.slice(i, i + 3).map(k => ({ x: flat[k * 2], y: flat[k * 2 + 1] }))
+      if (peak?.i === i) {
+        const apex = peak.p
+        emit(a, b, apex); emit(b, c, apex); emit(c, a, apex)
+      } else emit(a, b, c)
+    }
+  }
+  let inner: MultiPolygon = [rings.map(ring => ring.points.map(({ x, y }) => [x, y]))]
+  for (const d of stations) {
+    if (!inner.length) break
+    const next = insetShape(inner, rings, d)
+    for (const poly of inner) {
+      const intersection = next.length && clipping.intersection(poly, next)
+      if (!intersection || !intersection.length) mesh(poly, true)
+      else for (const band of clipping.difference(poly, intersection)) mesh(band, false)
+    }
+    inner = next
+  }
+  for (const core of inner) mesh(core, true)
+
+  // Earcut can discard collinear boundary vertices on one side of a band.
+  // Match the edges in plan before lifting, so both faces share every knot.
+  for (const _step of stitchFacets(planar, planar.length)) { /* Completed shell is atomic. */ }
+  if (signature && planar.length <= 4000) {
+    if (plans.size >= 32) plans.delete(plans.keys().next().value!)
+    plans.set(signature, planar)
+  }
+  return planar
+}
+
+function quality({ a, b, c }: GeologyFacetV2) {
+  const ab = Math.hypot(a.x - b.x, a.y - b.y), bc = Math.hypot(c.x - b.x, c.y - b.y)
+  const ca = Math.hypot(a.x - c.x, a.y - c.y)
+  const longest = Math.max(ab, bc, ca)
+  const area2 = -cross(difference(b, a), difference(c, a))
+  // The smallest angle lies between the two longest sides.
+  return { altitude: area2 / longest, aspect: longest * longest / area2,
+    sine: area2 / Math.max(ab * bc, bc * ca, ca * ab) }
+}
+
+function bend(a: GeologyFacetV2, b: GeologyFacetV2) {
+  const n = normalOf(a), m = normalOf(b)
+  return Math.acos(Math.max(-1, Math.min(1, n.x * m.x + n.y * m.y + n.z * m.z)))
+}
+
+// Only opposite half-edges from the same pair of rings are eligible. A
+// single worst-first pass uses each triangle at most once, so replacements
+// are independent and can be rolled back locally after the grid is known.
+function improveBands(plan: readonly PlanFace[], faces: GeologyFacetV2[], depth: number, base: ShellShape['base']) {
+  const pending = new Map<string, { i: number; tip: WorldPointMm }>()
+  const candidates: { i: number; j: number; left: GeologyFacetV2; right: GeologyFacetV2; gain: number; key: string }[] = []
+  const shape = faces.map(quality)
+  for (const [i, f] of faces.entries()) {
+    const band = plan[i].band
+    if (!band || f.kind !== 'floating-rock') continue
+    for (const [a, b, c] of [[f.a, f.b, f.c], [f.b, f.c, f.a], [f.c, f.a, f.b]]) {
+      const u = keyOf(a), v = keyOf(b)
+      const outer = band.get(u), inner = band.get(v)
+      if (outer === undefined || inner === undefined || (outer === 0) === (inner === 0)) continue
+      const other = pending.get(v + '|' + u)
+      if (!other) { pending.set(u + '|' + v, { i, tip: c }); continue }
+      const { i: j, tip: d } = other
+      const g = faces[j]
+      const from = band.get(keyOf(c)), to = band.get(keyOf(d))
+      if (plan[j].band !== band || !((from === inner && to === outer) || (from === outer && to === inner))) continue
+      const aspect = Math.max(shape[i].aspect, shape[j].aspect)
+      if (aspect < 16) continue
+      const left = { ...f, a: c, b: d, c: b }, right = { ...g, a: d, b: c, c: a }
+      const l = quality(left), r = quality(right)
+      // Both signed areas must stay negative (strictly convex quad).
+      if (Math.min(l.altitude, r.altitude) <= Math.max(.01, 1.25 * Math.min(shape[i].altitude, shape[j].altitude))
+        || Math.min(l.sine, r.sine) <= Math.min(shape[i].sine, shape[j].sine)
+        || Math.max(l.aspect, r.aspect) >= .75 * aspect) continue
+      const before = bend(f, g), after = bend(left, right)
+      if (before < Math.PI / 7 || after > before * .75) continue
+      // The maximum change between the two affine interpolants occurs
+      // where the diagonals intersect. Recheck the actual support there.
+      const ab = difference(b, a), cd = difference(d, c), ac = difference(c, a)
+      const det = cross(ab, cd)
+      const t = cross(ac, cd) / det, s = cross(ac, ab) / det
+      const p = mixPoint(a, b, t), z = mix(c.elevationMm, d.elevationMm, s)
+      const delta = Math.abs(z - mix(a.elevationMm, b.elevationMm, t))
+      if (delta > Math.min(1100, depth * .06) || z < base(p, depth) - 1e-6 || z > base(p, 20) + 1e-6) continue
+      const gain = aspect / Math.max(l.aspect, r.aspect) * (before - after) / (1 + delta / depth)
+      candidates.push({ i, j, left, right, gain, key: outer === 0 ? u + '|' + v : v + '|' + u })
+    }
+  }
+  if (!candidates.length) return indexedShell(faces)
+  const beforeFlips = faces.slice()
+  const swaps: [number, number][] = []
+  candidates.sort((a, b) => b.gain - a.gain || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+  for (const { i, j, left, right } of candidates) {
+    if (faces[i] !== beforeFlips[i] || faces[j] !== beforeFlips[j]) continue
+    swaps.push([i, j])
+    faces[i] = left
+    faces[j] = right
+  }
+  const result: FloatingShell = { ...indexedShell(faces), beforeFlips }
+  result.protect = unsafe => {
+    let safe: GeologyFacetV2[] | undefined
+    for (const [i, j] of swaps) {
+      if (!unsafe(faces[i]) && !unsafe(faces[j]) && !unsafe(beforeFlips[i]) && !unsafe(beforeFlips[j])) continue
+      safe ??= faces.slice()
+      safe[i] = beforeFlips[i]
+      safe[j] = beforeFlips[j]
+    }
+    return safe ? indexedShell(safe) : result
+  }
+  return result
+}
+
+export function buildFloatingShell({ rings, depth, extent, seed, profile, areaId, cacheScope, base, suspendedAt }: ShellShape): FloatingShell {
+  const distances = spatialIndex(rings.flatMap(ring => ring.edges), edge => edge.bounds)
+  function distance(p: PointMm) {
+    return distances.nearest(p, edge => projectFluidCenterlineSegmentMm(edge, p))?.separationMm ?? 0
+  }
+  const vertices = new Map<string, WorldPointMm>()
+  const lip = Math.max(20, Math.min(380, depth * .022))
+  const collar = Math.min(600, Math.max(80, extent * .045), lip * 2)
+  const bands = profile === 'terraced'
+    ? [[.16, .16], [.29, .17], [.42, .39], [.54, .41], [.71, .68], [1, 1]]
+    : [[.19, .1], [.39, .24], [.62, .41], [.82, .68], [1, 1]]
+  const leanStrength = profile === 'rugged' ? .22 : .12
+  function relief(t: number) {
+    let from = 0, base = 0
+    for (const [station, elevation] of bands) {
+      if (t <= station) return base + (elevation - base) * (t - from) / (station - from)
+      from = station
+      base = elevation
+    }
+    return 1
+  }
+  function vertex(p: PointMm) {
+    const { x, y } = p
+    const key = keyOf(p)
+    const previous = vertices.get(key)
+    if (previous) return previous
+    const d = distance(p)
+    const lean = naturalNoise((x + y * .31) / 11300, (y - x * .18) / 7900, seed)
+    const core = Math.min(1, d / extent)
+    const slope = relief(core) * (.97 - leanStrength / 2 + leanStrength * lean)
+    const bevel = Math.min(1, d / collar) * Math.min(depth * .045, 420)
+    const elevationMm = base(p, Math.min(depth, lip + bevel + (depth - lip) * slope))
+    const result = { x, y, elevationMm }
+    vertices.set(key, result)
+    return result
+  }
+  const stations = [collar, ...bands.slice(0, -1).map(([t]) => extent * t)].filter((d, i) => !i || d > collar)
+  const plan = contourPlan(rings, stations, distance, cacheScope)
+  const faces: GeologyFacetV2[] = plan.map(({ a, b, c }) => {
+    const p = { x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 }
+    return { a: vertex(a), b: vertex(b), c: vertex(c), kind: suspendedAt(p) ? 'floating-rock' : 'rock', entityId: areaId }
+  })
+  return improveBands(plan, faces, depth, base)
+}
+
+function indexedShell(faces: GeologyFacetV2[]): FloatingShell {
+  const index = spatialIndex(faces, faceBounds)
+  function faceAt(p: PointMm) {
+    let hit: GeologyFacetV2 | undefined
+    index.search(pointBounds(p, 1e-6), face => {
+      const [u, v] = barycentric(face, p)
+      if (u < -1e-9 || v < -1e-9 || u + v > 1 + 1e-9) return
+      hit = face
+      return true
+    })
+    return hit
+  }
+  return { faces, faceAt,
+    level(p) {
+      const face = faceAt(p)
+      if (!face) return
+      const [u, v] = barycentric(face, p)
+      return face.a.elevationMm + u * (face.b.elevationMm - face.a.elevationMm) + v * (face.c.elevationMm - face.a.elevationMm)
+    },
+    facetsIn(bounds) {
+      const local: GeologyFacetV2[] = []
+      index.search(bounds, face => { local.push(face) })
+      return local
+    },
+  }
+}

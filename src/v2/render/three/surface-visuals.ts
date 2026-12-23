@@ -3,6 +3,8 @@ import type { ThreeThemePack } from './architecture.js'
 import type { PackResolver } from './pack-context.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import { outdoorFilm } from './rain-film.js'
+import { attachRockSurface } from './rock-surface.js'
+import { rockNormals } from './rock-normals.js'
 import { attachSurfaceDetail, setSurfaceDetailSettings, setSurfaceDetailWater } from './surface-detail.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import type { MaterialCategory, SurfaceDetailKind, resolveVisuals, WorldViewV2 } from '@sceneweave/core'
@@ -33,9 +35,32 @@ export function mountSurfaceDetails(root: THREE.Object3D, view: WorldViewV2, tra
   const areas = new Map(view.terrainAreas.map(item => [item.id, item]))
   const paths = new Map(view.paths.map(item => [item.id, item]))
   const liquids = new Set(terrain?.fluidSurfaces)
+  const legacy: Parameters<typeof rockNormals>[0] = []
   root.traverse(node => {
     if (!(node instanceof THREE.Mesh) || liquids.has(node) || node.userData.exportExclude
       || node.userData.sceneweaveDynamic || /glass|pane\b|glow|pennant|mask|grass|leaf|liquid|soil-skirt/i.test(node.name)) return
+    if (terrain && node.userData.rockRepeat && node.material instanceof THREE.MeshStandardMaterial) {
+      if (!node.userData.rockSurface) {
+        const normals = node.geometry.getAttribute('normal')
+        let steep = false
+        for (let i = 0; normals && i < normals.count; i++) {
+          if (normals.getY(i) < .76) { steep = true; break }
+        }
+        if (steep) {
+          legacy.push({ geometry: node.geometry, rock: false, heightfield: true })
+          node.userData.rockSurface = true
+          node.userData.weldedTerrain = true
+          const area = areas.get(node.userData.terrainId)
+          node.userData.autoStone = !area || (!area.surfaceAssetRef && !area.textureAssetId &&
+            (area.material === 'ground-grass' || area.material === 'ground-loam'))
+        }
+      }
+      if (node.userData.rockSurface) {
+        attachRockSurface(node.material, view, tracker, options.quality, node.userData.rockRepeat,
+          node.userData.naturalSurface, node.userData.autoStone || node.userData.naturalSurface)
+        return
+      }
+    }
     const context: Record<string, string> = {}
     for (let parent: THREE.Object3D | null = node; parent; parent = parent.parent) {
       for (const key of ['roomId', 'buildingId', 'wallId', 'terrainId', 'pathId', 'packId']) {
@@ -76,6 +101,13 @@ export function mountSurfaceDetails(root: THREE.Object3D, view: WorldViewV2, tra
     }
     node.material = Array.isArray(node.material) ? node.material.map(detail) : detail(node.material)
   })
+  if (legacy.length) {
+    rockNormals(legacy)
+    // The sculpt brush refreshes just the one-ring of changed vertices
+    // using Three's area weighting. For one uninterrupted slab there is
+    // no second tile to weld. Use that same weighting after hard splits.
+    if (legacy.length === 1) legacy[0].geometry.computeVertexNormals()
+  }
 }
 
 /** Only local floor materials are edited. Liquid shaders, glass, props and

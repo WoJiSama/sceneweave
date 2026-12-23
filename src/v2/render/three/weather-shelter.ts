@@ -8,11 +8,11 @@ const rockByTerrain = new WeakMap<SpatialQueryV2['terrainIntervalsAt'], {
 /** Only roofs formed by actual rock need terrain lookups. A small direct
  * mapped cache is scoped to this mounted projection and discarded with it.
  * Sample a vertical column, never the full room/prop collision scene. */
-function rockCoverage(query: SpatialQueryV2 | undefined, views: readonly WorldViewV2[]) {
+function rockCoverage(query: Pick<SpatialQueryV2, 'terrainIntervalsAt'> | undefined, views: readonly WorldViewV2[]) {
   if (!query) return
   const hosts = new Set<string>()
   for (const view of views) {
-    if (view.floor.terrainDomain === 'patches') hosts.add(view.floor.id)
+    if (view.floor.terrainDomain === 'patches' || view.escarpments?.length) hosts.add(view.floor.id)
     for (const cut of view.excavations ?? []) hosts.add(cut.terrainFloorId)
   }
   if (!hosts.size) return
@@ -26,6 +26,7 @@ function rockCoverage(query: SpatialQueryV2 | undefined, views: readonly WorldVi
     const highest = Math.max(0, terrainRange(view.floor.heightfield).max)
     top = Math.max(top, (view.floor.elevationMm + highest) / 1000)
     for (const area of view.terrainAreas) top = Math.max(top, area.elevationMm / 1000)
+    for (const cliff of view.escarpments ?? []) for (const station of cliff.stations) top = Math.max(top, station.topElevationMm / 1000)
     for (const room of view.rooms) top = Math.max(top, room.elevationMm / 1000)
   }
   if (!Number.isFinite(top)) return
@@ -57,7 +58,7 @@ function rockCoverage(query: SpatialQueryV2 | undefined, views: readonly WorldVi
 
 /** Rain is a finite line, not a point. Stop the whole line at the first
  * roof, water or sealed boundary. Tests are in world metres at this edge. */
-export function spatialRoofShelter(roof: RoofShelter | undefined, query: SpatialQueryV2 | undefined,
+export function spatialRoofShelter(roof: RoofShelter | undefined, query: Pick<SpatialQueryV2, 'terrainIntervalsAt'> | undefined,
   items: readonly EnclosureV2[], levelMm?: number, views: readonly WorldViewV2[] = []): RoofShelter | undefined {
   const rock = rockCoverage(query, views)
   const sealed = items.filter(item => item.sealMedium)

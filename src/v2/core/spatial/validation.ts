@@ -1,5 +1,6 @@
 import polygonClipping, { type MultiPolygon, type Polygon } from 'polygon-clipping'
 import type { Id, PointMm, TerrainExcavationV2, WorldDocumentV2 } from '../world.js'
+import { escarpmentCorridor, validEscarpmentGuide } from './escarpment.js'
 import { excavationTopMm, footprintInside } from './ownership.js'
 import { MAX_EXCAVATION_INTERVALS, MAX_HOST_EXCAVATIONS } from './types.js'
 
@@ -7,19 +8,23 @@ const memberships = ['rooms', 'walls', 'terrainAreas', 'paths', 'props', 'lights
 
 export function hasSpatialFeatures(doc: WorldDocumentV2): boolean {
   const env = doc.environment
-  return !!(doc.opening3D || doc.cameraViewpoints?.length || doc.excavations?.length || doc.enclosures?.length
+  return !!(doc.opening3D || doc.cameraViewpoints?.length || doc.excavations?.length || doc.escarpments?.length || doc.enclosures?.length
     || env.globalWaterLevelMm !== undefined || env.underwater || env.sky || env.landscape
-    || doc.floors.some(f => f.terrainDomain || f.visibility || f.surfaceHostFloorId)
+    || doc.floors.some(f => f.terrainDomain || f.visibility || f.surfaceHostFloorId || f.floatingShell)
     || doc.privacyMasks.some(mask => mask.bottomElevationMm !== undefined || mask.topElevationMm !== undefined)
     || doc.terrainAreas.some(area => area.groundSupport)
-    || memberships.some(key => doc[key].some(row => row.spaceId)))
+    || memberships.some(key => doc[key].some(row => row.spaceId || row.supportElevationMm !== undefined)))
 }
 
 /** The strict relations namespace is also an old-reader fuse. Never turn on
  * automatic editing because a user added an unrelated world feature. */
 export function protectSpatialVersion(doc: WorldDocumentV2): WorldDocumentV2 {
-  if (doc.relations?.spatialVersion === 1 || !hasSpatialFeatures(doc)) return doc
-  return { ...doc, relations: { ...doc.relations, enabled: doc.relations?.enabled ?? false, spatialVersion: 1 } }
+  const needsV2 = doc.escarpments?.length || doc.floors.some(floor => floor.floatingShell)
+    || doc.terrainAreas.some(({ groundSupport: rock }) => rock && 'shell' in rock && rock.shell)
+    || memberships.some(key => doc[key].some(item => item.supportElevationMm !== undefined))
+  const spatialVersion = needsV2 ? 2 : hasSpatialFeatures(doc) ? 1 : undefined
+  if (!spatialVersion || (doc.relations?.spatialVersion ?? 0) >= spatialVersion) return doc
+  return { ...doc, relations: { ...doc.relations, enabled: doc.relations?.enabled ?? false, spatialVersion } }
 }
 
 type Issue = (path: (string | number)[], message: string) => void
@@ -46,7 +51,7 @@ export function checkSpatialReferences(doc: WorldDocumentV2, issue: Issue) {
   const floors = new Map(doc.floors.map(floor => [floor.id, floor]))
   if (floors.size !== doc.floors.length) issue(['floors'], '空间楼层 ID 不能重复')
   const areas = doc.terrainAreas.filter(a => a.kind === 'ground')
-  const spaces = new Map([...areas, ...doc.excavations ?? [], ...doc.enclosures ?? []].map(space => [space.id, space]))
+  const spaces = new Map([...areas, ...doc.excavations ?? [], ...doc.enclosures ?? [], ...doc.escarpments ?? []].map(space => [space.id, space]))
   const ids = new Set<Id>([doc.id, ...floors.keys(), ...Object.keys(doc.assets)])
   for (const key of [...memberships, 'buildings', 'layers', 'regions', 'assemblies'] as const) {
     for (const item of doc[key] ?? []) ids.add(item.id)
@@ -55,6 +60,9 @@ export function checkSpatialReferences(doc: WorldDocumentV2, issue: Issue) {
   const layers = new Set(doc.layers?.map(item => item.id))
   if (new Set(areas.map(a => a.id)).size !== areas.length) issue(['terrainAreas'], '地块 ID 不能重复')
   for (const [i, floor] of doc.floors.entries()) {
+    if (floor.floatingShell && floor.terrainDomain !== 'patches') {
+      issue(['floors', i, 'floatingShell'], '雕塑岩底需要分离地块楼层')
+    }
     if (floor.terrainDomain === 'none' && (floor.heightfield || floor.terrainLandforms?.length)) {
       issue(['floors', i, 'terrainDomain'], '无自有地形的楼层不能存放高度场，请先移除地形')
     }
@@ -89,9 +97,39 @@ export function checkSpatialReferences(doc: WorldDocumentV2, issue: Issue) {
     else if (exceedsDepthLimit(list)) issue(['excavations'], '同一位置最多允许 8 层洞腔')
   }
 
+  const corridors = new Map<Id, Polygon[]>()
+  for (const [i, cliff] of (doc.escarpments ?? []).entries()) {
+    const host = floors.get(cliff.floorId)
+    const owner = cliff.spaceId ? spaces.get(cliff.spaceId) : undefined
+    if (!host || host.terrainDomain === 'none' || (host.terrainDomain === 'patches' && (!owner || !('groundSupport' in owner)))) {
+      issue(['escarpments', i, 'floorId'], '立体崖壁需要有地形的楼层，浮空崖壁需归属自然地块')
+    }
+    if (!validEscarpmentGuide(cliff)) {
+      issue(['escarpments', i, 'guideMm'], '请检查崖线自交、控制站顺序与崖高')
+      continue
+    }
+    const rails = escarpmentCorridor(cliff)
+    if (!rails) {
+      issue(['escarpments', i, 'stations'], '崖面折返或自交，请缩小局部偏移或拉开崖线')
+      continue
+    }
+    const rings: Polygon = rails.map(ring => ring.map(({ x, y }) => [x, y]))
+    const footprint = rings.length > 1
+      ? polygonClipping.xor([rings[0]], [rings[1]]) : [rings]
+    if (cliff.closed && (footprint.length !== 1 || footprint[0].length !== 2)) {
+      issue(['escarpments', i, 'stations'], '闭合崖线的两道边界必须连续围合')
+      continue
+    }
+    const local = corridors.get(cliff.floorId) ?? []
+    if (local.some(other => footprint.some(part => polygonClipping.intersection(part, other).length))) {
+      issue(['escarpments', i, 'guideMm'], '崖壁的地形衔接范围重叠，请移动崖线或将它们合成一条')
+    }
+    local.push(...footprint)
+    corridors.set(cliff.floorId, local)
+  }
   const roomSpaces = new Map(doc.rooms.map(room => [room.id, room.spaceId]))
-  for (const key of ['excavations', 'enclosures', 'cameraViewpoints', ...memberships] as const) {
-    const spatial = key === 'excavations' || key === 'enclosures' || key === 'cameraViewpoints'
+  for (const key of ['excavations', 'enclosures', 'cameraViewpoints', 'escarpments', ...memberships] as const) {
+    const spatial = key === 'excavations' || key === 'enclosures' || key === 'cameraViewpoints' || key === 'escarpments'
     for (const [i, item] of (doc[key] ?? []).entries()) {
       if (spatial) {
         if (ids.has(item.id)) issue([key, i, 'id'], '空间对象 ID 不能与现有 ID 重复')
@@ -105,7 +143,8 @@ export function checkSpatialReferences(doc: WorldDocumentV2, issue: Issue) {
       if (!spaceId) continue
       const owner = spaces.get(spaceId)
       const fail = (message: string) => issue([key, i, 'spaceId'], message)
-      if (!owner || (owner.floorId !== item.floorId && !('terrainFloorId' in item && owner.floorId === item.terrainFloorId))) {
+      const onHostedCliff = owner && 'guideMm' in owner && floors.get(item.floorId)?.surfaceHostFloorId === owner.floorId
+      if (!owner || (owner.floorId !== item.floorId && !onHostedCliff && !('terrainFloorId' in item && owner.floorId === item.terrainFloorId))) {
         fail('所属空间不存在或与楼层不符，请先处理归属对象')
         continue
       }

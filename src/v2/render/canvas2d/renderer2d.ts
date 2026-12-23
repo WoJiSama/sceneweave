@@ -3496,10 +3496,11 @@ export function visibleLayerView2D(view: WorldViewV2): WorldViewV2 {
   if (view.audience !== 'gm' || !layers?.some(layer => !layer.visible)) return view
   const visible = (entity: { layerId?: Id }) => !isLayerHidden(layers, entity.layerId)
   const filtered = projectEditorView(view, source => ({ ...source, layers: layers.filter(layer => layer.visible), rooms: source.rooms.filter(visible),
+    escarpments: source.escarpments?.filter(visible),
     excavations: source.excavations?.filter(visible), enclosures: source.enclosures?.filter(visible),
     walls: source.walls.filter(visible), terrainAreas: source.terrainAreas.filter(visible), paths: source.paths.filter(visible),
     props: source.props.filter(visible), lights: source.lights.filter(visible), notes: source.notes.filter(visible) }))
-  if (view.excavations?.length || view.floor.surfaceHostFloorId) bindGeologyToView(filtered, geologyForView(view))
+  if (view.excavations?.length || view.escarpments?.length || view.floor.surfaceHostFloorId) bindGeologyToView(filtered, geologyForView(view))
   return filtered
 }
 
@@ -4067,7 +4068,7 @@ export async function renderWorldView2DToCanvas(view: WorldViewV2, options: Rast
   const textures = createTextureCache2D()
   // Keep the original bounds for clipping map content away from any export padding.
   const exportView = view.layers ? { ...view, layers: undefined } : view
-  if (exportView !== view && (view.excavations?.length || view.floor.surfaceHostFloorId)) bindGeologyToView(exportView, geologyForView(view))
+  if (exportView !== view && (view.excavations?.length || view.escarpments?.length || view.floor.surfaceHostFloorId)) bindGeologyToView(exportView, geologyForView(view))
   const viewport = { centerMm: { x: x + width / 2, y: y + height / 2 }, zoomPxPerM, widthPx, heightPx }
   const pixel = 1000 / zoomPxPerM
   const visible = visibleBoardRect(exportView.boundsMm, viewport, pixel)

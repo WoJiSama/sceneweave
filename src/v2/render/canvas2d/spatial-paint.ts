@@ -1,4 +1,4 @@
-import type { BoundsMm, EnclosureV2, PointMm, WorldViewV2 } from '@sceneweave/core'
+import { escarpmentTrace, type BoundsMm, type EnclosureV2, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import { excavationWallSegments, geologyForView } from '@sceneweave/terrain'
 
 type Context = CanvasRenderingContext2D
@@ -48,7 +48,7 @@ function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm) {
   if (level === undefined) return
   const cuts = view.excavations?.filter(item => item.floorId === view.floor.id && item.bottomElevationMm < level)
   const patches = view.floor.terrainDomain === 'patches'
-  const relief = view.floor.heightfield || view.floor.surfaceHostFloorId || patches
+  const relief = view.floor.heightfield || view.floor.surfaceHostFloorId || patches || view.escarpments?.length
     || view.terrainAreas.some(area => area.elevationMm !== view.floor.elevationMm)
   if (!relief && view.floor.elevationMm >= level && !cuts?.length) return
   const { x, y, width, height } = visible
@@ -111,7 +111,7 @@ function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm) {
 
 /** Draw below furniture, buildings, labels and the final opaque privacy pass. */
 export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number, color: boolean) {
-  if (!view.excavations?.length && !view.spatialReferences?.length && view.environment.globalWaterLevelMm === undefined) return
+  if (!view.excavations?.length && !view.escarpments?.length && !view.spatialReferences?.length && view.environment.globalWaterLevelMm === undefined) return
   ctx.save()
   for (const cut of view.excavations ?? []) {
     if (cut.floorId !== view.floor.id) continue
@@ -128,6 +128,19 @@ export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: Boun
   }
   ctx.globalAlpha = 1
   if (color) drawOcean(ctx, view, visible)
+  for (const cliff of view.escarpments ?? []) {
+    const outline = escarpmentTrace(cliff)
+    ctx.strokeStyle = color ? '#634635' : '#272522'
+    ctx.lineWidth = Math.max(55, pixel * 1.5)
+    for (const [key, points] of Object.entries(outline)) {
+      ctx.setLineDash(key === 'crest' ? [pixel * 6, pixel * 4] : [])
+      ctx.beginPath()
+      ctx.moveTo(points[0].x, points[0].y)
+      for (const p of points.slice(1)) ctx.lineTo(p.x, p.y)
+      ctx.stroke()
+    }
+  }
+  ctx.setLineDash([])
   const section = excavationWallSegments(view)
   if (section.length) {
     ctx.beginPath()

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  BoxGeometry, BufferGeometry, Color, Group, InstancedMesh, Matrix4, Mesh, MeshStandardMaterial, PlaneGeometry, Vector3,
+  BoxGeometry, BufferGeometry, Color, DataTexture, Group, InstancedMesh, Matrix4, Mesh, MeshStandardMaterial, PlaneGeometry, Vector3,
 } from 'three'
 import { createBlankWorld, filterSceneForAudience, type ResolvedMaskVolumeV2 } from '@sceneweave/core'
 import { compileGeology, excavationWallSegments } from '@sceneweave/terrain'
@@ -69,9 +69,14 @@ describe('spatial player exports', () => {
     root.add(inner)
     inner.position.set(3, 1, 3)
     const secret = new Mesh(new BoxGeometry(1, 1, 1), new MeshStandardMaterial())
-    secret.name = 'secret geometry'
-    secret.material.name = 'secret material'
-    inner.add(secret)
+    secret.name = 'secret rock'
+    secret.userData.rockSurface = true
+    secret.material.name = 'secret rock material'
+    const atlas = new DataTexture(new Uint8Array([65, 100, 43, 0]), 1, 1)
+    atlas.name = 'secret leaf atlas'
+    const leaves = new Mesh(new PlaneGeometry(1, 2), new MeshStandardMaterial({ map: atlas, alphaTest: .44 }))
+    leaves.name = 'secret hanging leaves'
+    inner.add(secret, leaves)
     const marker = new Mesh(new BoxGeometry(), new MeshStandardMaterial())
     marker.position.set(3, 1, 3)
     marker.name = 'secret imported extras'
@@ -94,6 +99,7 @@ describe('spatial player exports', () => {
     expect(json).toContain('player-privacy-mask')
     expect(json).toContain('upper')
     const model = JSON.parse(json)
+    expect(model.images).toBeUndefined()
     const mesh = model.nodes.find((node: { name: string }) => node.name === 'wall').mesh
     const position = model.meshes[mesh].primitives[0].attributes.POSITION
     const accessor = model.accessors[position], buffer = model.bufferViews[accessor.bufferView]
@@ -105,7 +111,7 @@ describe('spatial player exports', () => {
     }
     expect(plane.geometry.index).not.toBeNull()
     expect(plane.geometry.boundingBox).toBeNull()
-    expect(inner.children).toEqual([secret])
+    expect(inner.children).toEqual([secret, leaves])
   })
 
   it('retains a public atrium inside a cover and removes a hidden instance and its colour', () => {

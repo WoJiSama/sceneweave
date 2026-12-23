@@ -4,7 +4,7 @@ import {
   type AudienceSceneV2, type PointMm, type SpatialQueryV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import { importProjectArchiveV2 } from '@sceneweave/storage'
-import { compileGeology, compileSpatialQuery, prepareSpatialScene, resolveWalkArrival } from '@sceneweave/terrain'
+import { compileColliders, compileGeology, compileSpatialQuery, prepareSpatialScene, resolveWalkArrival } from '@sceneweave/terrain'
 
 // Keep all scene-specific expectations in the authoring tools.
 export const flagshipSpecs = {
@@ -23,7 +23,7 @@ export function verifyFlagship(key: keyof typeof flagshipSpecs, title: string, s
   assert(base?.terrainDomain === 'continuous' && base.heightfield?.cellSizeMm === 500)
   assert((landscape?.extentMm ?? 0) >= 600000)
   assert.deepEqual([doc.packId, mood, base.boundsMm.width, base.boundsMm.height, doc.floors.length], flagshipSpecs[key])
-  assert(doc.relations?.spatialVersion === 1 && !doc.relations.enabled && !doc.extensions && !doc.extras)
+  assert(doc.relations?.spatialVersion === (key === 'atlantis' ? 1 : 2) && !doc.relations.enabled && !doc.extensions && !doc.extras)
   assert(doc.rooms.length && doc.buildings.length && doc.walls.length && doc.props.length && Object.keys(doc.assets).length)
   for (const asset of Object.values(doc.assets)) assert(asset.dataUrl?.startsWith('data:' + asset.mimeType + ';base64,'))
   for (const prop of doc.props) if (prop.modelAssetId) assert.equal(doc.assets[prop.modelAssetId]?.mimeType, 'model/gltf-binary')
@@ -62,11 +62,21 @@ function center(polygon: PointMm[]) {
 function verifyIslands(scene: AudienceSceneV2, query: SpatialQueryV2) {
   const sky = scene.floors.find(v => v.floor.terrainDomain === 'patches')
   assert(sky && sky.floor.elevationMm === 22000)
-  assert.equal(compileGeology(scene).patchOutlines(sky.floor.id).length, 3)
+  const geology = compileGeology(scene)
+  assert.equal(geology.patchOutlines(sky.floor.id).length, 3)
+  const mist = scene.environment.sky?.lowClouds?.[0]
+  assert(mist && mist.baseElevationMm >= 4000 && (mist.opacity ?? 1) <= .2)
+  // A contour shell's deepest tip need not be at the polygon centre.
+  let tip = Infinity
+  for (const tile of geology.tiles(sky.floor.id)) for (const { a, b, c, kind } of tile.facets) {
+    if (kind === 'floating-rock') tip = Math.min(tip, a.elevationMm, b.elevationMm, c.elevationMm)
+  }
+  assert(Number.isFinite(tip) && mist.baseElevationMm + mist.thicknessMm < tip, 'Lake mist must clear the rock tips')
   const islands = sky.terrainAreas.filter(a => a.groundSupport?.mode === 'auto')
   assert.equal(islands.length, 3)
   for (const island of islands) {
     assert(island.groundSupport?.mode === 'auto' && island.groundSupport.profile === 'weathered')
+    assert(island.groundSupport.shell === 'contour' && (island.groundSupport.rootDensity ?? 0) > 0)
     const rock = query.terrainIntervalsAt(sky.floor.id, center(island.polygonMm), 'host')[0]
     assert(rock?.bottom === 'floating-rock' && rock.bottomElevationMm > 0 && rock.bottomElevationMm < rock.topElevationMm)
   }
@@ -136,6 +146,19 @@ function verifyEnclosures(scene: AudienceSceneV2, query: SpatialQueryV2) {
   assert.equal(groups.length, 1, 'All halls must share a continuous dry enclosure')
 }
 
+// Check actual support and clearance along the routes. Leave room at the
+// feet for adjacent risers, as in the walking controller's step-up sweep.
+function passage(query: SpatialQueryV2, id: string, a: PointMm, b: PointMm, from: number, to = from) {
+  const steps = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 300)
+  for (let i = 0; i <= steps; i++) {
+    const mix = (s: number, t: number) => Math.round(s + (t - s) * i / steps)
+    const x = mix(a.x, b.x), y = mix(a.y, b.y)
+    const feet = query.supportBelow({ x, y, elevationMm: mix(from, to) }, { maxRiseMm: 450, maxDropMm: 450 })
+    assert(feet && !query.intersectsCapsule({ x, y, elevationMm: feet.pointMm.elevationMm + 450 },
+      { radiusMm: 360, heightMm: 1250 }), id + ' blocked or unsupported at ' + x + ', ' + y)
+  }
+}
+
 function verifyFortress(doc: WorldDocumentV2, scene: AudienceSceneV2, query: SpatialQueryV2) {
   assert.equal(scene.environment.globalWaterLevelMm, 0)
   const base = scene.floors.find(v => v.floor.id === scene.environment.landscape?.baseFloorId)
@@ -143,7 +166,11 @@ function verifyFortress(doc: WorldDocumentV2, scene: AudienceSceneV2, query: Spa
   const upstairs = scene.floors.find(v => v.props.some(p => p.category === 'bed'))
   assert(base && inn && base.props.some(p => p.roomId === inn.id) && upstairs && base.paths.some(p => p.kind === 'stairs'
     && p.fromElevationMm === inn.elevationMm && p.toElevationMm === upstairs.floor.elevationMm))
+  assert(base.escarpments?.some(c => c.id === 'main-sea-cliff' && c.seed !== undefined))
   assert(scene.floors.some(v => v.floor.surfaceHostFloorId === base.floor.id && v.rooms.length))
+  for (const path of base.paths.filter(p => p.kind === 'stairs' && (p.toElevationMm ?? 0) > 6100)) {
+    passage(query, path.id, path.centerlineMm[0], path.centerlineMm[1], path.fromElevationMm ?? path.elevationMm, path.toElevationMm)
+  }
   const gate = scene.excavations.find(e => e.floorId === base.floor.id && e.clearHeightMm > 10000)
   assert(gate && gate.terrainFloorId === base.floor.id && gate.ceiling?.kind === 'arch')
   assert(query.terrainIntervalsAt(base.floor.id, center(gate.polygonMm), 'excavated').some(s => s.bottomEntityId === gate.id))
@@ -188,11 +215,51 @@ function verifyFortress(doc: WorldDocumentV2, scene: AudienceSceneV2, query: Spa
   assert.equal(across(5200), undefined)
 }
 
+function verifyWestStairs(scene: AudienceSceneV2, query: SpatialQueryV2, host: string) {
+  const market = scene.floors.find(v => v.paths.some(p => p.kind === 'stairs' && !p.spaceId))
+  const stairs = market?.paths.find(p => p.kind === 'stairs' && !p.spaceId)
+  assert(market && stairs)
+  const spans = compileColliders.inclinedPathSpans(market, stairs)
+  assert.equal(spans.length, 62)
+  for (const [i, { start, end, startHeightMm, footings }] of spans.entries()) {
+    // The centre line can be walkable even if the outer stringer floats.
+    const halves = [[start.left, end.left, end.center, start.center], [start.center, end.center, end.right, start.right]]
+    for (const [side, corners] of halves.entries()) {
+      const bottom = footings?.[side]
+      const label = 'West stair ' + (i + 1) + (side ? ' right' : ' left')
+      assert(bottom, label + ' has no stone footing')
+      for (const [j, p] of corners.entries()) {
+        const bed = query.terrainSurfaceAt(host, p)?.pointMm.elevationMm
+        assert(bed !== undefined && bed < startHeightMm && bottom[j] <= bed + 1, label + ' buried or unsupported')
+      }
+    }
+  }
+}
+
 function verifyCanyon(scene: AudienceSceneV2, query: SpatialQueryV2) {
   const host = scene.environment.landscape?.baseFloorId
   const crown = scene.floors.find(v => v.floor.surfaceHostFloorId === host && v.floor.elevationMm >= 34000)
   assert(host && crown?.floor.terrainDomain === 'none' && crown.floor.surfaceHostFloorId === host && crown.rooms.length)
-  assert(crown.floor.elevationMm <= 42000)
+  assert.equal(crown.floor.elevationMm, 39000)
+  const mist = scene.environment.sky?.lowClouds?.[0]
+  assert(mist && mist.baseElevationMm >= 3000 && mist.baseElevationMm + mist.thicknessMm <= 8000 && (mist.opacity ?? 1) <= .18)
+  const geology = compileGeology(scene)
+  for (const room of crown.rooms) {
+    assert(room.polygonMm.every(p => query.terrainSurfaceAt(host, p)?.pointMm.elevationMm === crown.floor.elevationMm), room.name)
+  }
+  // A pine placed over a projecting lip can otherwise snap to the cliff foot.
+  for (const tree of crown.props.filter(p => p.category === 'pine-tree')) {
+    assert.equal(geology.groundAt(host, tree.positionMm, undefined, tree.elevationMm),
+      geology.terrainSurfaceAt(host, tree.positionMm)?.pointMm.elevationMm, tree.id)
+  }
+  for (const name of ['望舒楼', '东府']) {
+    const room = crown.rooms.find(r => r.name === name)
+    assert(room, name)
+    const { x, y } = center(room.polygonMm)
+    const roof = crown.props.find(p => p.modelAssetId === 'hip-eave' && p.positionMm.x === x && p.positionMm.y === y)
+    assert(roof && !geology.traceSegment(scene.cameraViewpoints[0].positionMm, { x, y, elevationMm: roof.elevationMm }),
+      name + ' eaves hidden by the ridge')
+  }
   const props = scene.floors.flatMap(v => v.props)
   for (const fitting of ['cantilever', 'red-colonnade', 'hip-eave', 'hall-roof']) {
     assert(props.some(p => p.modelAssetId === fitting), fitting)
@@ -203,11 +270,18 @@ function verifyCanyon(scene: AudienceSceneV2, query: SpatialQueryV2) {
   const lookout = scene.cameraViewpoints[3].arrivalFeetMm
   assert(lookout && query.terrainSurfaceAt(host, lookout)?.pointMm.elevationMm === crown.floor.elevationMm)
   assert(scene.floors.some(v => v.floor.elevationMm > 0 && v.paths.some(p => p.kind === 'bridge')))
+  const cliff = scene.floors.find(f => f.floor.id === host)!.escarpments?.[0]
+  assert(cliff?.seed !== undefined)
+  assert(cliff.stations.some(s => (s.overhangMm ?? 0) >= 3000) && cliff.stations.some(s => !s.overhangMm))
+  verifyWestStairs(scene, query, host)
+  const exit = scene.floors.flatMap(f => f.paths).find(p => p.kind === 'stairs' && p.toElevationMm === crown.floor.elevationMm)
+  assert(exit?.spaceId && scene.excavations.some(c => c.id === exit.spaceId && c.bottomElevationMm + c.clearHeightMm > crown.floor.elevationMm))
   const levels = new Set<string>()
   let stacked = false
   for (const cut of scene.excavations) {
     const floor = scene.floors.find(v => v.floor.id === cut.floorId)
     assert(cut.terrainFloorId === host)
+    if (cut.id === exit.spaceId) continue
     assert(floor?.rooms.some(r => r.spaceId === cut.id) && floor.lights.some(l => l.spaceId === cut.id), cut.id)
     const rock = query.terrainIntervalsAt(host, center(cut.polygonMm), 'excavated')
     assert(rock.some(s => s.entityId === cut.id) && rock.some(s => s.bottomEntityId === cut.id), cut.id)
@@ -218,19 +292,8 @@ function verifyCanyon(scene: AudienceSceneV2, query: SpatialQueryV2) {
   assert(stacked && levels.size === 3 && levels.has(host), 'Expected three stacked excavated levels below the city')
   if (scene.audience !== 'player') return
 
-  // Check actual support and clearance along the routes. Leave room at the
-  // feet for adjacent risers, as in the walking controller's step-up sweep.
-  function passage(id: string, a: PointMm, b: PointMm, from: number, to = from) {
-    const steps = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 300)
-    for (let i = 0; i <= steps; i++) {
-      const mix = (s: number, t: number) => Math.round(s + (t - s) * i / steps)
-      const x = mix(a.x, b.x), y = mix(a.y, b.y)
-      const feet = query.supportBelow({ x, y, elevationMm: mix(from, to) }, { maxRiseMm: 450, maxDropMm: 450 })
-      assert(feet && !query.intersectsCapsule({ x, y, elevationMm: feet.pointMm.elevationMm + 450 },
-        { radiusMm: 360, heightMm: 1250 }), id + ' blocked or unsupported at ' + x + ', ' + y)
-    }
-  }
   for (const cut of scene.excavations) {
+    if (cut.id === exit.spaceId) continue
     const { x } = center(cut.polygonMm)
     const deck = scene.floors.find(f => f.floor.id === cut.floorId)?.paths.find(p =>
       p.kind === 'bridge' && p.elevationMm === cut.bottomElevationMm)
@@ -238,15 +301,15 @@ function verifyCanyon(scene: AudienceSceneV2, query: SpatialQueryV2) {
     const flight = scene.floors.flatMap(f => f.paths).find(p => p.spaceId === cut.id && p.kind === 'stairs')
     if (flight) {
       const y = flight.centerlineMm[0].y
-      passage(cut.id, { x, y: back + 3600 }, { x, y }, cut.bottomElevationMm)
-      passage(cut.id, { x, y }, flight.centerlineMm[0], cut.bottomElevationMm)
-    } else passage(cut.id, { x, y: back + 3600 }, { x, y: deck?.centerlineMm[0].y ?? 31400 }, cut.bottomElevationMm)
+      passage(query, cut.id, { x, y: back + 3600 }, { x, y }, cut.bottomElevationMm)
+      passage(query, cut.id, { x, y }, flight.centerlineMm[0], cut.bottomElevationMm)
+    } else passage(query, cut.id, { x, y: back + 3600 }, { x, y: deck?.centerlineMm[0].y ?? 31400 }, cut.bottomElevationMm)
   }
   for (const floor of scene.floors) for (const path of floor.paths) {
     if (path.kind !== 'bridge' && path.kind !== 'stairs' && path.kind !== 'ramp') continue
     const [a, b] = path.centerlineMm
-    passage(path.id, a, b, path.fromElevationMm ?? path.elevationMm, path.toElevationMm ?? path.elevationMm)
+    passage(query, path.id, a, b, path.fromElevationMm ?? path.elevationMm, path.toElevationMm ?? path.elevationMm)
   }
   const approach = crown.paths.find(p => p.kind === 'road')!.centerlineMm
-  for (let i = 1; i < approach.length; i++) passage('Palace approach', approach[i - 1], approach[i], crown.floor.elevationMm)
+  for (let i = 1; i < approach.length; i++) passage(query, 'Palace approach', approach[i - 1], approach[i], crown.floor.elevationMm)
 }

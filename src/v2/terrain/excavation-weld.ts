@@ -62,7 +62,8 @@ export function* unpairedRockEdges(facets: readonly GeologyFacetV2[], step = tol
   const { unmatched, triangle } = rockEdgeIndex()
   for (let index = 0; index < facets.length; index++) {
     const facet = facets[index]
-    triangle(index, id(facet.a), id(facet.b), id(facet.c))
+    const a = id(facet.a), b = id(facet.b), c = id(facet.c)
+    if (a !== b && a !== c && b !== c) triangle(index, a, b, c)
     if ((index & 2047) === 2047) yield
   }
   return { unmatched, id }
@@ -71,7 +72,7 @@ export function* unpairedRockEdges(facets: readonly GeologyFacetV2[], step = tol
 /** A crown station can end at a cell edge where the adjacent face is
  * entirely uncut. Only unmatched half-edges can contain such T vertices.
  * Include a one-cell halo to make the result independent of tile order. */
-export function* stitchFacets(facets: GeologyFacetV2[], count: number) {
+export function* stitchFacets(facets: GeologyFacetV2[], count: number, complete = false) {
   const { unmatched, id } = yield* unpairedRockEdges(facets)
   const open: Edge[] = []
   const vertices = new Map<number, WorldPointMm>()
@@ -85,7 +86,8 @@ export function* stitchFacets(facets: GeologyFacetV2[], count: number) {
     vertices.set(id(b), b)
   }
   facets.length = count
-  if (!open.length) return
+  // Fragments smaller than the weld tolerance can collapse to one edge.
+  // Cull after splitting, preserving stable halo indices during stitching.
   const index = spatialIndex([...vertices.values()], p => pointBounds(p))
   const split = new Map<number, WorldPointMm[][]>()
   for (const edge of open) {
@@ -93,12 +95,44 @@ export function* stitchFacets(facets: GeologyFacetV2[], count: number) {
     const extra: { p: WorldPointMm; t: number }[] = []
     index.search(padBounds(segmentBounds(edge.a, edge.b), tolerance), p => {
       const t = interior(edge.a, edge.b, p)
-      if (t !== undefined) extra.push({ p, t })
+      if (t !== undefined && id(p) !== id(edge.a) && id(p) !== id(edge.b)) extra.push({ p, t })
     })
     if (!extra.length) continue
     const sides = split.get(edge.index) ?? [[], [], []]
     sides[edge.side] = extra.sort((a, b) => a.t - b.t).map(item => item.p)
     split.set(edge.index, sides)
+  }
+  // At a three-way contact (a cut, a shoulder and a panel) the two
+  // independently clipped lips may end less than one document unit apart.
+  // Complete only an isolated triangular circuit with a sub-mm short edge.
+  // Never bridge an open rim or move a vertex on an authored surface.
+  const residual = new Map<number, Edge>()
+  for (const e of open) {
+    let a = e.a
+    const step = (b: WorldPointMm) => {
+      const u = id(a), v = id(b)
+      const hi = Math.max(u, v)
+      const key = hi * (hi + 1) / 2 + Math.min(u, v)
+      if (u !== v && !residual.delete(key)) residual.set(key, { ...e, a, b })
+      a = b
+    }
+    split.get(e.index)?.[e.side].forEach(step)
+    step(e.b)
+  }
+  const onward = new Map<number, Edge | null>()
+  for (const edge of residual.values()) {
+    const u = id(edge.a)
+    onward.set(u, onward.has(u) ? null : edge)
+  }
+  for (const e of residual.values()) {
+    if (Math.abs(e.a.x - e.b.x) + Math.abs(e.a.y - e.b.y) + Math.abs(e.a.elevationMm - e.b.elevationMm) >= 1) continue
+    const second = onward.get(id(e.b)), third = second && onward.get(id(second.b))
+    if (!second || !third || onward.get(id(third.b)) !== e) continue
+    if (complete ? [e, second, third].every(s => s.index >= count)
+      : [e, second, third].some(s => s.index >= count)) continue
+    const local = [e, second, third].find(s => s.index < count)!
+    facets.push({ ...facets[local.index], a: e.b, b: e.a, c: second.b })
+    onward.delete(id(e.a))
   }
   for (const [i, sides] of split) {
     const facet = facets[i]
@@ -118,4 +152,10 @@ export function* stitchFacets(facets: GeologyFacetV2[], count: number) {
       else facets.push(triangle)
     }
   }
+  let write = 0
+  for (const face of facets) {
+    const a = id(face.a), b = id(face.b), c = id(face.c)
+    if (a !== b && a !== c && b !== c) facets[write++] = face
+  }
+  facets.length = write
 }

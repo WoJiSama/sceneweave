@@ -282,6 +282,7 @@ function createAudienceProjection(source: WorldDocumentV2, audience: Audience, o
         format: doc.format, schemaVersion: doc.schemaVersion, id: doc.id, name: doc.name, packId: doc.packId,
         grid: doc.grid, environment: doc.environment, floors: floors.map(view => view.floor),
         cameraViewpoints, opening3D,
+        escarpments: floors.flatMap(view => view.escarpments ?? []),
         excavations: floors.flatMap(view => view.excavations?.filter(cut => cut.floorId === view.floor.id) ?? []),
         enclosures: floors.flatMap(view => view.enclosures ?? []),
         buildings: floors.flatMap(view => view.buildings), rooms: floors.flatMap(view => view.rooms),
@@ -292,7 +293,7 @@ function createAudienceProjection(source: WorldDocumentV2, audience: Audience, o
       } satisfies WorldDocumentV2))
     }
     const hasRestrictedSpaces = source.floors.length !== doc.floors.length
-      || source.excavations?.length !== doc.excavations?.length || source.enclosures?.length !== doc.enclosures?.length
+      || source.excavations?.length !== doc.excavations?.length || source.escarpments?.length !== doc.escarpments?.length || source.enclosures?.length !== doc.enclosures?.length
       || (source.cameraViewpoints?.length ?? 0) !== cameraViewpoints.length
       || source.privacyMasks.some(mask => mask.bottomElevationMm !== undefined)
       || source.terrainAreas.some(area => area.kind === 'ground' && area.visibility !== 'public'
@@ -331,6 +332,7 @@ export function filterSceneForAudience(
   return {
     sourceId: empty?.sourceId ?? doc.id, audience, environment: empty?.environment ?? { ...doc.environment },
     floors, privacyVolumes: volumes, cameraViewpoints, ...(opening3D && { opening3D }),
+    escarpments: floors.flatMap(view => view.escarpments ?? []),
     excavations: floors.flatMap(view => view.excavations?.filter(item => item.floorId === view.floor.id) ?? []),
     enclosures: floors.flatMap(view => view.enclosures ?? []),
   }
@@ -588,6 +590,7 @@ function projectFloor(
     for (const room of rooms) yield* room.polygonMm
     for (const wall of walls) yield* [wall.startMm, wall.endMm]
     for (const area of terrainAreas) yield* area.polygonMm
+    for (const cliff of doc.escarpments ?? []) if (onFloor(cliff)) yield* cliff.guideMm
     for (const path of paths) yield* path.centerlineMm
     for (const mask of privacyMasks) yield* mask.outerMm
     for (const entity of [...props, ...lights, ...notes]) yield entity.positionMm
@@ -605,6 +608,7 @@ function projectFloor(
     })
   }
 
+  const escarpments = (doc.escarpments ?? []).filter(onFloor)
   const excavations = (doc.excavations ?? []).filter(item => onFloor(item) || item.terrainFloorId === floor.id)
   const enclosures = (doc.enclosures ?? []).filter(onFloor)
   const spatialReferences = player ? [] : doc.terrainAreas.filter(area => area.kind === 'ground' && !onFloor(area)
@@ -612,6 +616,7 @@ function projectFloor(
     && (area.groundSupport?.mode !== undefined && area.groundSupport.mode !== 'grounded'
       || area.floorId === floor.surfaceHostFloorId)).map(({ floorId, polygonMm }) => ({ floorId, polygonMm }))
   const preView: WorldViewV2 = {
+    ...(escarpments.length && { escarpments: audienceEntities(escarpments) }),
     ...(excavations.length && { excavations: audienceEntities(excavations) }),
     ...(enclosures.length && { enclosures: audienceEntities(enclosures) }),
     ...(volumesHere.length && { privacyVolumes: volumesHere }),
@@ -709,6 +714,7 @@ function projectFloor(
       referencedAssets.add(area.textureAssetId)
       addSurfaceRef(area.surfaceAssetRef)
     }
+    for (const cliff of view.escarpments ?? []) addSurfaceRef(cliff.surfaceAssetRef)
     for (const path of view.paths) addSurfaceRef(path.surfaceAssetRef)
     if (view.derivedRelations) {
       for (const junction of view.derivedRelations.junctions) addSurfaceRef(junction.surfaceAssetRef)

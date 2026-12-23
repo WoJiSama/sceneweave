@@ -1,11 +1,11 @@
 import type {
-  EnclosureV2, FloorV2, Id, PointMm, SpaceMembershipV2, TerrainExcavationV2, WorldDocumentV2,
+  EnclosureV2, EscarpmentV2, FloorV2, Id, PointMm, SpaceMembershipV2, TerrainExcavationV2, WorldDocumentV2,
 } from '../world.js'
 import { excavationTopMm, footprintInside } from './ownership.js'
 
-export type SpatialFloorOptions = Pick<FloorV2, 'terrainDomain' | 'surfaceHostFloorId' | 'visibility'>
+export type SpatialFloorOptions = Pick<FloorV2, 'terrainDomain' | 'surfaceHostFloorId' | 'visibility' | 'floatingShell'>
 export type SpaceMemberCollection = 'rooms' | 'terrainAreas' | 'paths' | 'walls' | 'props' | 'lights' | 'notes'
-  | 'privacyMasks' | 'enclosures' | 'cameraViewpoints' | 'excavations'
+  | 'privacyMasks' | 'enclosures' | 'cameraViewpoints' | 'excavations' | 'escarpments'
 
 type Site = SpaceMembershipV2 & { id: Id; floorId: Id; elevationMm?: number; roomId?: Id }
 
@@ -78,7 +78,7 @@ export function moveToSpace(doc: WorldDocumentV2, key: SpaceMemberCollection, id
   const rows = doc[key]
   const member = rows?.find(item => item.id === id)
   if (!rows || !member || member.spaceId === (spaceId ?? undefined)) return null
-  const spaces = new Map([...doc.terrainAreas, ...doc.excavations ?? [], ...doc.enclosures ?? []].map(item => [item.id, item]))
+  const spaces = new Map([...doc.terrainAreas, ...doc.excavations ?? [], ...doc.enclosures ?? [], ...doc.escarpments ?? []].map(item => [item.id, item]))
   const privateSpace = (current?: Id): boolean => {
     if (!current) return false
     const space = spaces.get(current)
@@ -110,11 +110,12 @@ export function moveToSpace(doc: WorldDocumentV2, key: SpaceMemberCollection, id
   }
 }
 
-export function inferredHost(doc: WorldDocumentV2, entity: TerrainExcavationV2 | EnclosureV2) {
+export function inferredHost<T extends TerrainExcavationV2 | EnclosureV2 | EscarpmentV2>(doc: WorldDocumentV2, entity: T): T {
   if (entity.spaceId) return entity
   const island = 'terrainFloorId' in entity
     ? islandOwner(doc, entity.terrainFloorId, [center(entity.polygonMm)])
-    : islandOwner(doc, entity.floorId, [entity.centerMm])
+    : 'guideMm' in entity ? islandOwner(doc, entity.floorId, entity.guideMm, !!entity.closed)
+      : islandOwner(doc, entity.floorId, [entity.centerMm])
   return island ? { ...entity, spaceId: island.id } : entity
 }
 

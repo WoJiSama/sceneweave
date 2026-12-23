@@ -45,14 +45,29 @@ export function sampleSurfaceNoise(u: number, v: number): [number, number, numbe
   return [grain, joint, weather, cell]
 }
 
-let noiseBytes: Uint8Array | undefined
-let sharedNoise: THREE.DataTexture | undefined
-let noiseUsers = 0
-const trackerNoise = new WeakMap<ResourceTracker, THREE.DataTexture>()
+/** Only position-independent pixels may be leased across views. Hold one
+ * texture until the last tracker using it retires, even for material maps. */
+export function sharedDetailTexture(create: () => THREE.DataTexture) {
+  const users = new WeakSet<ResourceTracker>()
+  let shared: THREE.DataTexture | undefined, count = 0
+  return (tracker: ResourceTracker) => {
+    const texture = shared ??= create()
+    if (!users.has(tracker)) {
+      users.add(tracker)
+      count++
+      tracker.trackSharedTexture(texture)
+      tracker.trackMaterial(new THREE.Material()).addEventListener('dispose', () => {
+        if (!users.delete(tracker) || --count) return
+        texture.dispose()
+        shared = undefined
+      })
+    }
+    return texture
+  }
+}
 
-export function surfaceNoiseTexture(tracker: ResourceTracker): THREE.DataTexture {
-  const owned = trackerNoise.get(tracker)
-  if (owned) return owned
+let noiseBytes: Uint8Array | undefined
+export const surfaceNoiseTexture = sharedDetailTexture(() => {
   if (!noiseBytes) {
     noiseBytes = new Uint8Array(SIZE * SIZE * 4)
     for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) {
@@ -61,26 +76,15 @@ export function surfaceNoiseTexture(tracker: ResourceTracker): THREE.DataTexture
       for (let channel = 0; channel < 4; channel++) noiseBytes[offset + channel] = Math.round(255 * sample[channel])
     }
   }
-  const texture = sharedNoise ??= new THREE.DataTexture(noiseBytes, SIZE, SIZE)
+  const texture = new THREE.DataTexture(noiseBytes, SIZE, SIZE)
   texture.name = 'Sceneweave periodic surface grain'
   texture.wrapS = texture.wrapT = THREE.RepeatWrapping
   texture.magFilter = THREE.LinearFilter
   texture.minFilter = THREE.LinearMipmapLinearFilter
   texture.generateMipmaps = true
-  if (!noiseUsers) texture.needsUpdate = true
-  noiseUsers++
-  trackerNoise.set(tracker, texture)
-  // All mounted views borrow the same constant texture. A tracked, non-drawing
-  // material owns a lease so GPU resources release when the last tracker retires.
-  const lease = tracker.trackMaterial(new THREE.Material())
-  lease.addEventListener('dispose', () => {
-    if (!trackerNoise.delete(tracker)) return
-    if (--noiseUsers !== 0) return
-    texture.dispose()
-    sharedNoise = undefined
-  })
+  texture.needsUpdate = true
   return texture
-}
+})
 
 interface WaterPolygon {
   shapes: WaterPolygonV2[]

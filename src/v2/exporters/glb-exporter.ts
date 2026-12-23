@@ -6,6 +6,19 @@ import type { StaticGlbOptions } from './glb-plugin.js'
 
 const helperNames = new Set(['sky-dome', 'selection-ring', 'water-selection', 'weather-rain', 'weather-snow', 'gm-privacy-overlay'])
 
+function boundedRockColors(geometry: BufferGeometry) {
+  const color = geometry.getAttribute('color')
+  if (!color) return geometry
+  let copy: BufferGeometry | undefined
+  for (let i = 0; i < color.count; i++) for (let k = 0; k < color.itemSize; k++) {
+    const value = color.getComponent(i, k)
+    if (value >= 0 && value <= 1) continue
+    copy ??= geometry.clone()
+    copy.getAttribute('color').setComponent(i, k, value > 1 ? 1 : 0)
+  }
+  return copy ?? geometry
+}
+
 function isRenderHelper(node: Object3D): boolean {
   return ('isLight' in node && node.isLight === true) || ('isSky' in node && node.isSky === true)
     || node.type === 'Sky' || helperNames.has(node.name) || node.userData.lightProxy === true
@@ -26,9 +39,24 @@ export async function exportThreeGroupToGlb(root: Object3D, options: StaticGlbOp
   const staticGeometry = new Set<BufferGeometry>()
   const textures = exportTextures(!!options.compact)
   const indexed = new Map<BufferGeometry, BufferGeometry>()
+  const rockGeometry = new Map<BufferGeometry, BufferGeometry>()
+  const groupedGeometry = new Map<BufferGeometry, BufferGeometry>()
   function prepareNode(node: Object3D) {
     if (node instanceof Mesh) {
-      node.material = Array.isArray(node.material) ? node.material.map(textures.prepare) : textures.prepare(node.material)
+      const rock = node.userData.rockSurface === true
+      const defaultRock = rock && !node.userData.naturalSurface && node.geometry.hasAttribute('uv')
+      const prepare = (material: Material) => textures.prepare(material, defaultRock)
+      node.material = Array.isArray(node.material) ? node.material.map(prepare) : prepare(node.material)
+      if (rock) {
+        const source = node.geometry
+        let geometry = rockGeometry.get(source)
+        if (!geometry) {
+          geometry = boundedRockColors(source)
+          if (geometry !== source) staticGeometry.add(geometry)
+          rockGeometry.set(source, geometry)
+        }
+        node.geometry = geometry
+      }
       // Playable water and distant extensions use the same flow attributes.
       // Keep baked colours, terrain UVs and PBR materials on the static mesh.
       const water = node.geometry.hasAttribute('fluidControl')
@@ -53,8 +81,23 @@ export async function exportThreeGroupToGlb(root: Object3D, options: StaticGlbOp
         indexed.set(node.geometry, normalized ?? result ?? node.geometry)
       }
       node.geometry = indexed.get(node.geometry)!
+      // Three installs an index across an asynchronous material write for
+      // grouped, non-indexed geometry. Keep that change on the export clone.
+      if (Array.isArray(node.material) && !node.geometry.index && !staticGeometry.has(node.geometry)) {
+        const source: BufferGeometry = node.geometry
+        let geometry = groupedGeometry.get(source)
+        if (!geometry) {
+          geometry = source.clone()
+          staticGeometry.add(geometry)
+          groupedGeometry.set(source, geometry)
+        }
+        node.geometry = geometry
+      }
     }
-    node.userData = {}
+    // Adjacent rock/soil chunks use independent accessors. Keep their
+    // welded positions bit-identical through compact mesh encoding.
+    node.userData = options.compact && node instanceof Mesh && node.userData.weldedTerrain === true
+      ? { weldedTerrain: true } : {}
   }
 
   try {

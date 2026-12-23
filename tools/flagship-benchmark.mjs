@@ -142,11 +142,13 @@ try {
     console.log(key, runs[0].device, JSON.stringify(summary), 'warnings', runs.reduce((n, r) => n + r.warnings.length, 0))
     if (process.argv.includes('--budget')) {
       assert.equal(quality, 'high')
+      if (summary.frameMs.p95 > 16.8) failures.push({ key, metric: 'p95', value: summary.frameMs.p95, limit: 16.8 })
+      for (const run of runs) assert.deepEqual(run.warnings.filter(w => /WebGL|GLSL/i.test(w)), [])
       assert(samples >= 3 && frames >= 120)
       for (const [metric, value, limit] of [
         ['cold', summary.open.median, 2500], ['switch', summary.change.p95, 150],
         ['calls', summary.drawCalls.median, 800], ['triangles', summary.triangles.median, 2_000_000],
-        ['textures', summary.textures.max, 60], ['p95', summary.frameMs.p95, 25],
+        ['textures', summary.textures.max, 60],
       ]) if (value >= limit) failures.push({ key, metric, value, limit })
     }
   }

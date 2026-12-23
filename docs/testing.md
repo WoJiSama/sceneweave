@@ -13,7 +13,9 @@
 | 单元测试 | `npm test` | Vitest 全仓单测。绘制回归覆盖自由绘制、拓扑改形、2D 手柄与撒点、触控和异形屋顶。 |
 | 本机 MCP 测试 | `npm run test:mcp` | Node test runner 验证 stdio JSON-RPC 2.0 协议、受众隐私过滤与工作区路径隔离 |
 | 类型与生产构建 | `npm run typecheck` / `npm run build` | TypeScript 全量检查与 Vite 生产分包构建（`base: /sceneweave/`） |
-| 首页精选工程 | `npm run showcases:build -- --check` | 只在内存重建四份 ZIP 并比对发布文件。核对素材、编辑撤销、两种受众的机位和抵达点、飞瀑、围护体通行、暗门遮罩和叠洞。生产 E2E 另验首页 4 个 JS/CSS 响应合计低于 115 KiB gzip、相对 110,867 字节基线增量低于 0.8 KiB，四张缩略图合计低于 180,000 字节。 |
+| 首页精选工程 | `npm run showcases:build -- --check` | 只在内存重建四份 ZIP 并比对发布文件。核对素材、编辑撤销、两种受众的机位和抵达点、飞瀑、围护体通行、暗门遮罩和叠洞。生产 E2E 另验首页 4 个 JS/CSS 响应合计低于 115 KiB gzip、相对 110,867 字节基线增量低于 819 字节，四张缩略图合计低于 180,000 字节。 [首页 E2E](../tests/studio-home.spec.ts) |
+| 立体地形 | `npm test -- src/v2/terrain` · `npm run test:e2e:production -- tests/escarpment-editor.spec.ts tests/spatial-world.spec.ts` | 检查岩体几何、浮岛岩壳与浏览器空间编辑。 [回归覆盖](#立体地形回归) |
+| 精选实机基准 | `npm run bench:showcases -- --budget` · `npm run check:showcase-glb` | 生产构建后分别设 `SCENEWEAVE_E2E_GPU=d3d11` 和 `vulkan`。High 首机位每图 3 轮各 120 帧，记录调用与三角面中位数、帧时间 P95、刷新峰值、冷开与机位切换。紧凑 GLB 须低于 25 MB 并可重读。 |
 | 开发环境 E2E | `npm run test:e2e` | Playwright 在开发服并行检查地图和棋子工坊。支持 `SCENEWEAVE_E2E_WORKERS` 覆盖并发数，本机自动启用硬件 ANGLE（可用 `SCENEWEAVE_E2E_GPU=off` 回退软件渲染）。 [起稿和扩图](../tests/map-start.spec.ts) · [地图场景](../tests/studio-v1.spec.ts) · [棋子场景](../tests/miniature-workshop.spec.ts) |
 | 生产构建 E2E | `npm run test:e2e:production` | 使用 `dist/` 的 `/sceneweave/` 预览全并行回归。设置 `SCENEWEAVE_CROSS_BROWSER=1` 可启用 Firefox 与 WebKit。 |
 | 编辑响应与卡顿 | `npm run build` 后单独运行 `npm run bench:edit` | 在 1440 × 900、像素比 1 的生产页面执行三轮真实键鼠操作，结果写入 `work/edit-latency.json`。任何动作的最长停顿超过 100 毫秒即失败。复测前另存上轮结果。 [基准脚本](../tools/edit-latency.mjs) |
@@ -35,6 +37,13 @@ Chromium 在 CI 使用软件 WebGL 时，每个分片默认用一个工作进程
 **3D 帧率复测**时关闭其他图形负载。默认窗口为 1280 × 800、像素比 1，可用 `--viewport=1920x1080` 更改窗口。记录显卡、实际绘图缓冲尺寸、三角形和绘制调用数。预热 10 帧后默认采样 60 帧，3D 用右键转镜并核对方位角变化，`--pan` 改用左键平移。每帧检查 WebGL 帧号递增且有实际绘制。首次加载、切换画质和细化等待另计。
 
 运行 `npm run bench:perf -- --compare --uncapped --idle --river --waterside`，对 500 件、2,000 件、万树、溪岸全景和水岸近景分别采样两种画质，每种动作三轮，每轮 600 帧。也可传入 `--map=work/样板.json` 单独测工程蓝图。转镜、平移和静止各自按总帧数除以总时间汇总，计入末尾 GPU 等待，记录快显帧、背景复用帧、P95、P99 和超过 6.67 毫秒的帧数。平均 150 FPS 对应约 6.67 毫秒一帧。解除限帧只测渲染吞吐，实际显示还受刷新率限制。去掉 `--uncapped` 复测普通刷新。原始数据写入 `work/perf-benchmark-report.json`，复测前另存上轮结果。
+
+## 立体地形回归
+
+- G01–G04 核对垂直、倒悬、内退和连续变倾角崖壁的剖面、射线、支撑与接缝。G05–G07 核对拱洞开口、岩檐上下落脚和海水交界。 [崖壁几何](../src/v2/terrain/escarpment.test.ts)
+- G08–G11 核对月牙形与窄颈分瓣、带孔轮廓、矿道穿底及岛缘悬挑。G12 核对玩家场景滤除私有岩体后的轮廓、剖面、网格与射线。 [岩壳轮廓](../src/v2/terrain/floating-shell.test.ts) · [矿道穿底](../src/v2/terrain/floating-shell-geology.test.ts) · [岛缘悬挑与隐私](../src/v2/terrain/escarpment.test.ts)
+- 渲染单测检查岩面折痕与 GLB 回读、岛缘垂藤的分簇留白和避让、短距石基的 600 毫米边界和网格与碰撞一致性，以及低云随不透明表面深度渐退。 [岩材](../src/v2/render/three/rock-surface.test.ts) · [垂藤](../src/v2/render/three/hanging-roots.test.ts) · [石基](../src/v2/render/three/terrain-paths.test.ts) · [低云](../src/v2/render/three/medium.test.ts)
+- 生产 E2E 检查画线成崖、种子写入、旧工程回读、2D/3D 手柄与撤销，以及洞腔、围护体、跨层机位和玩家导出。 [崖壁编辑](../tests/escarpment-editor.spec.ts) · [空间组合](../tests/spatial-world.spec.ts)
 
 <a id="inn-check"></a>
 ## 从河畔旅店到王城的制图验收

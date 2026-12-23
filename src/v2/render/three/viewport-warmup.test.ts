@@ -1,5 +1,14 @@
 import * as THREE from 'three'
 import { expect, it, vi } from 'vitest'
+import { SceneAirEffects } from './air-effects.js'
+import { finishBuild } from './build-steps.js'
+import { CanopyDetails } from './canopy-details.js'
+import { opticalUniforms } from './medium-optics.js'
+import { MediumTransparency } from './medium-transparent.js'
+import { applyPackLayers, packBinding } from './pack-layers.js'
+import { ResourceTracker } from './resource-tracker.js'
+import { buildExtendedRoofProfile } from './roof-miter.js'
+import { prepareRoofTilePrograms, RoofTileLod } from './roof-tiles.js'
 import { TreeShadowDepth } from './tree-shadow.js'
 import { warmViewport } from './viewport-warmup.js'
 
@@ -62,5 +71,175 @@ it('uploads maps while programs link and retains only depth proxies until a canc
     depth.dispose()
     m.dispose()
     map.dispose()
+  }
+})
+
+it('links and draws both optical point materials before the other 64-slot candidates', async () => {
+  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera()
+  const fog = scene.fog = new THREE.Fog(0, 10, 50)
+  const air = new SceneAirEffects()
+  scene.add(air.group)
+  const samples = air.prepareWarmup(camera)
+  const optics = new MediumTransparency(opticalUniforms())
+  optics.configure(true, false)
+  const geometry = new THREE.PlaneGeometry()
+  const crowd = Array.from({ length: 70 }, (_, i) => {
+    const material = new THREE.MeshBasicMaterial()
+    material.customProgramCacheKey = () => `fixture/${i}`
+    return new THREE.Mesh(geometry, material)
+  })
+  scene.add(...crowd)
+  const hidden = new THREE.WebGLRenderTarget(1, 1)
+  let target: THREE.WebGLRenderTarget | null = null
+  const linked = new Set<THREE.Object3D>()
+  const drawn: THREE.Object3D[] = []
+  const renderer = {
+    shadowMap: { enabled: false, autoUpdate: true }, extensions: { has: () => true }, getViewport: (v: THREE.Vector4) => v,
+    getRenderTarget: () => target, setRenderTarget: (t: typeof target) => { target = t }, initTexture: vi.fn(),
+    compileAsync: async (s: THREE.Scene) => {
+      expect(s.fog).toBeNull()
+      expect(target).toBe(hidden)
+      for (const node of s.children) linked.add(node)
+      return s
+    },
+    render: (s: THREE.Scene) => {
+      expect(s.fog).toBeNull()
+      expect(target).toBe(hidden)
+      for (const node of s.children) {
+        expect(linked.has(node)).toBe(true)
+        drawn.push(node)
+      }
+    },
+  } as unknown as THREE.WebGLRenderer
+  const steps = warmViewport(renderer, scene, camera, true, {
+    spatial: true, priority: [samples.group], target: hidden, stageOptics: root => optics.stage(root),
+  })
+  try {
+    for (let step = steps.next(); !step.done; step = steps.next()) await Promise.resolve()
+    expect(drawn).toHaveLength(64)
+    expect(drawn.slice(0, 2)).toEqual(samples.group.children)
+    expect(linked.size).toBe(72)
+    for (const node of drawn.slice(0, 2)) {
+      const points = node as THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial>
+      const shader = { fragmentShader: points.material.fragmentShader, uniforms: {} } as Parameters<THREE.Material['onBeforeCompile']>[0]
+      points.material.onBeforeCompile(shader, renderer)
+      expect(shader.fragmentShader).toContain('#define SW_NO_SEALS 1')
+      expect(shader.fragmentShader).not.toContain('#define SW_NO_OCEAN 1')
+      expect(shader.fragmentShader).toContain('SW_FRAGMENT_TRANSPORT')
+      expect(points.geometry.drawRange.count).toBe(1)
+    }
+    expect(scene.children).toEqual([air.group, ...crowd])
+    expect(scene.fog).toBe(fog)
+    expect(air.count).toBe(0)
+    expect(target).toBeNull()
+  } finally {
+    steps.return()
+    samples.dispose()
+    optics.dispose()
+    air.dispose()
+    for (const item of crowd) item.material.dispose()
+    geometry.dispose()
+    hidden.dispose()
+  }
+})
+
+it('collects both final shader keys when pack array assembly splits equivalent materials', () => {
+  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera()
+  const owner = new THREE.DataTexture(), geometry = new THREE.PlaneGeometry()
+  const textures = [THREE.ClampToEdgeWrapping, THREE.RepeatWrapping, THREE.RepeatWrapping].map(wrap => {
+    const texture = new THREE.DataTexture(new Uint8Array(16), 2, 2)
+    texture.userData.staticSurface = true
+    texture.wrapS = texture.wrapT = wrap
+    texture.minFilter = THREE.LinearMipmapLinearFilter
+    texture.magFilter = THREE.LinearFilter
+    texture.generateMipmaps = true
+    texture.needsUpdate = true
+    return texture
+  })
+  const materials = textures.map(normalMap => {
+    const material = new THREE.MeshStandardMaterial({ normalMap })
+    const binding = packBinding(material, owner)!
+    material.customProgramCacheKey = () => binding.slots.join('/')
+    material.onBeforeCompile = shader => applyPackLayers(binding, material, shader)
+    scene.add(new THREE.Mesh(geometry, material))
+    return material
+  })
+  expect(materials.map(m => m.customProgramCacheKey())).toEqual(['', '', ''])
+  let target: THREE.WebGLRenderTarget | null = null
+  const compiled: string[] = [], drawn: string[] = []
+  const collect = (s: THREE.Scene, output: string[]) => s.children.forEach(node => {
+    const material = (node as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>).material
+    const shader = { fragmentShader: THREE.ShaderLib.standard.fragmentShader, uniforms: {} } as Parameters<THREE.Material['onBeforeCompile']>[0]
+    material.onBeforeCompile(shader, renderer)
+    output.push(shader.fragmentShader.includes('#define SW_ARRAY_normalMap') ? 'array' : 'ordinary')
+  })
+  const renderer = Object.assign(Object.create(THREE.WebGLRenderer.prototype) as THREE.WebGLRenderer, {
+    shadowMap: { enabled: false, autoUpdate: true }, properties: { has: () => false },
+    extensions: { has: () => false }, getViewport: (v: THREE.Vector4) => v,
+    getRenderTarget: () => target, setRenderTarget: (t: typeof target) => { target = t },
+    getContext: () => ({ flush: vi.fn() }), initTexture: vi.fn(),
+    compile: (s: THREE.Scene) => collect(s, compiled), render: (s: THREE.Scene) => collect(s, drawn),
+  })
+  try {
+    finishBuild(warmViewport(renderer, scene, camera, true, { spatial: true }))
+    expect(compiled).toEqual(['ordinary', 'array'])
+    expect(drawn).toEqual(compiled)
+    expect(renderer.initTexture.mock.calls.map(([texture]) => texture)).toEqual([textures[0], expect.any(THREE.DataArrayTexture)])
+  } finally {
+    for (const material of materials) material.dispose()
+    for (const texture of textures) texture.dispose()
+    geometry.dispose()
+    owner.dispose()
+  }
+})
+
+it('warms instanced and clipped roof shadow programs while leaving authored roofs unbuilt', () => {
+  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera()
+  const sun = new THREE.DirectionalLight()
+  sun.castShadow = true
+  const shadowSize = sun.shadow.mapSize.clone()
+  scene.add(sun)
+  const canopy = new CanopyDetails(), tracker = new ResourceTracker()
+  const architecture = new THREE.Group(), roof = new THREE.Group()
+  architecture.add(roof)
+  const lod = new RoofTileLod(architecture, tracker)
+  const material = tracker.trackMaterial(new THREE.MeshStandardMaterial())
+  const envelope = buildExtendedRoofProfile([[[0, 0], [9, 0], [9, 8], [0, 8]]],
+    { id: 'roof', style: 'gable', pitchDeg: 36, ridgeAxis: 'x' }, 3).envelope
+  lod.add({ root: roof, envelope, material, trim: material, packId: 'fixture', neighbours: [],
+    recipe: { widthMm: 300, courseMm: 280, archMm: 42, tintSpread: .16 } })
+  const tiles = prepareRoofTilePrograms(architecture)!
+  const mesh = canopy.prepareWarmup()
+  const depths: THREE.Mesh<THREE.BufferGeometry, THREE.MeshDepthMaterial>[] = []
+  const casters = new Set<string>()
+  let target: THREE.WebGLRenderTarget | null = null
+  const renderer = {
+    shadowMap: { enabled: true, autoUpdate: true, needsUpdate: true, type: THREE.PCFShadowMap },
+    extensions: { has: () => false }, getViewport: (v: THREE.Vector4) => v,
+    getRenderTarget: () => target, setRenderTarget: (t: typeof target) => { target = t },
+    getContext: () => ({ flush() {} }),
+    compile: (s: THREE.Scene) => s.traverse(node => {
+      if (node instanceof THREE.Mesh && node.material instanceof THREE.MeshDepthMaterial) depths.push(node)
+    }),
+    render: (s: THREE.Scene) => {
+      expect(sun.shadow.mapSize).toEqual(shadowSize)
+      for (const object of s.children) if (object instanceof THREE.Mesh && object.castShadow) casters.add(object.name)
+    },
+  } as unknown as THREE.WebGLRenderer
+  try {
+    finishBuild(warmViewport(renderer, scene, camera, true, { spatial: true, priority: [tiles.group, mesh] }))
+    expect(roof.children).toHaveLength(0)
+    expect(canopy.group.children).toHaveLength(0)
+    expect(casters).toEqual(new Set(['roof-tile-instances', 'roof-tiles-cut', 'foliage-detail-warmup']))
+    expect(depths.map(node => [node instanceof THREE.InstancedMesh, node.material.side, node.material.depthPacking])).toEqual([
+      [true, THREE.BackSide, THREE.BasicDepthPacking], [false, THREE.BackSide, THREE.BasicDepthPacking],
+      [true, THREE.DoubleSide, THREE.BasicDepthPacking],
+    ])
+    expect(renderer.shadowMap.needsUpdate).toBe(true)
+    expect(scene.children).toEqual([sun])
+  } finally {
+    tiles.dispose()
+    tracker.disposeAll()
+    canopy.dispose()
   }
 })

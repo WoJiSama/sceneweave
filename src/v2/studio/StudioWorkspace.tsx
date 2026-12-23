@@ -90,9 +90,10 @@ import { DEFAULT_FLUID_BANK_BRUSH, DEFAULT_FLUID_PREVIEW, FluidCreationControls,
 } from './FluidInspector.js'
 import './prop-catalog.css'
 import { bindingKey, inControl, keyLabel, useMapNavigation } from './use-map-navigation.js'
-import { SpaceField } from './SpatialFields.js'
+import { Check as SpatialCheck, Metres, SpaceField } from './SpatialFields.js'
 import type { SpatialTool } from './spatial-tools-model.js'
-import { openingView, projectWorkspace, workspaceProjection, type ViewpointRequest } from './spatial-scene.js'
+export { prepareOpeningFloatingShells } from './spatial-scene.js'
+import { escarpmentPlacementSupport, openingView, projectWorkspace, workspaceProjection, type ViewpointRequest } from './spatial-scene.js'
 import { aids, filterGroups, groups, hitGroup, makeGuides, mapViews, presets, type Aid, type LayerGroup, type MapView } from './map-views.js'
 
 const GridDialog = lazy(async () => ({ default: (await import('./MapSetupDialog.js')).GridDialog }))
@@ -101,6 +102,7 @@ const ExpandDialog = lazy(async () => ({ default: (await import('./MapSetupDialo
 const UnderlayDialog = lazy(() => import('./UnderlayDialog.js'))
 const SpatialTools = lazy(() => import('./SpatialTools.js'))
 const SpatialHandles = lazy(() => import('./SpatialHandles.js'))
+const EscarpmentHandles = lazy(() => import('./EscarpmentHandles.js'))
 const MapLinkDialog = lazy(() => import('./MapLinkDialog.js'))
 const AssemblyPanel = lazy(async () => ({ default: (await import('./AssemblyPanel.js')).AssemblyPanel }))
 const InnGuide = lazy(() => import('./InnGuide.js'))
@@ -361,7 +363,7 @@ const snapSteps: readonly SnapStepMm[] = [1000, 500, 250, 100]
 const placementModes: Record<PropPlacementMode3D, string> = { auto: '自动', ground: '贴地', surface: '桌面', wall: '贴墙' }
 function isPathTool(tool: Tool2D): tool is PathV2['kind'] { return Object.hasOwn(pathNames, tool) }
 
-const geometryCollections = ['layers', 'floors', 'buildings', 'rooms', 'walls', 'terrainAreas', 'paths', 'props', 'lights', 'privacyMasks', 'notes', 'assets', 'enclosures', 'excavations'] as const
+const geometryCollections = ['layers', 'floors', 'buildings', 'rooms', 'walls', 'terrainAreas', 'paths', 'props', 'lights', 'privacyMasks', 'notes', 'assets', 'enclosures', 'excavations', 'escarpments'] as const
 
 function entries<T extends string>(choices: Readonly<Partial<Record<T, string>>>) {
   return Object.entries(choices) as [T, string][]
@@ -932,7 +934,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const focusHudButton = useRef(false)
   const [drawerPage, setDrawerPage] = useState<'selection' | 'map' | 'spatial'>('selection')
   const [spatialTool, setSpatialTool] = useState<SpatialTool | null>(null)
-  const onSpatialPick = useRef<(kind: 'enclosure' | 'excavation', id: Id) => void>(() => {})
+  const onSpatialPick = useRef<(kind: 'enclosure' | 'excavation' | 'escarpment', id: Id) => void>(() => {})
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const [moodMenuOpen, setMoodMenuOpen] = useState(false)
   const [snapMenuOpen, setSnapMenuOpen] = useState(false)
@@ -1087,6 +1089,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const hover3D = useRef<Pick<PointerEvent, 'clientX' | 'clientY' | 'altKey'> | null>(null)
   const [corner, setCorner] = useState<PointMm | null>(null)
   const cornerSite = useRef<Id | null | undefined>(undefined)
+  const cornerSupport = useRef<number | undefined>(undefined)
+  const cornerCliff = useRef<Id | undefined>(undefined)
   const threePress = useRef<{ id: number; x: number; y: number } | null>(null)
   const pose = tokenStamp?.appearance.poses.find(pose => pose.id === tokenStamp.appearance.poseId)
   const [noteScope, setNoteScope] = useState<Visibility>('gm')
@@ -1899,8 +1903,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       elevationMm: (room?.elevationMm ?? siteDatum(site)) + input.elevationMm }, asset, site)))
   }
 
-  function placeArmedAsset(entry: UnifiedAssetEntry, positionMm: PointMm, rotationDeg: number, elevationOverrideMm?: number, site = buildSpaceId) {
-    const room = roomAt(authorizedView, positionMm, site)
+  function placeArmedAsset(entry: UnifiedAssetEntry, positionMm: PointMm, rotationDeg: number, elevationOverrideMm?: number, site = buildSpaceId, support?: Pick<PropV2, 'supportElevationMm' | 'spaceId'>) {
+    const room = support?.supportElevationMm === undefined ? roomAt(authorizedView, positionMm, site) : undefined
     if (room?.purpose === 'district-exterior') {
       notifyToast(linkedRooms.has(room.id) ? '请进入关联地图布置室内。' : '请先选中房屋，开放原地室内后再布置。', { tone: 'warning' })
       return
@@ -1928,6 +1932,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             layerId: resolveAssemblyLayerId(doc, room, activeLayerId),
             roomId: room?.id,
             elevationMm: baseElevation,
+            ...support,
             rotationDeg,
             visibility: room?.visibility ?? 'public',
             }, undefined, site)
@@ -1945,6 +1950,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       positionMm,
       rotationDeg,
       elevationMm: baseElevation,
+      ...support,
       name: entry.name,
       nameOrigin: 'catalog',
       category: entry.propCategory ?? 'generic',
@@ -1960,15 +1966,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     selectPlacedProp(id, entry.id)
   }
 
-  function placeFurniture(set: FurnitureSet, center: PointMm, rotationDeg: number, elevationMm?: number, site = buildSpaceId) {
+  function placeFurniture(set: FurnitureSet, center: PointMm, rotationDeg: number, elevationMm?: number, site = buildSpaceId, support?: Pick<PropV2, 'supportElevationMm' | 'spaceId'>) {
     const ids = apply(() => {
-      const floor = site === undefined ? authorizedView : { ...authorizedView,
+      const floor = support ? { ...authorizedView, rooms: [] } : site === undefined ? authorizedView : { ...authorizedView,
         rooms: authorizedView.rooms.filter(room => matchesConstructionSite(room, site, roomCaves)) }
-      const room = roomAt(floor, center)
+      const room = support?.supportElevationMm === undefined ? roomAt(floor, center) : undefined
       const layerId = resolveAssemblyLayerId(doc, room, activeLayerId)
       const items = furnitureForFloor(set, floor, center, rotationDeg, layerId, elevationMm ?? room?.elevationMm ?? siteDatum(site),
         catalogPackId === doc.packId ? undefined : catalogPackId)
-      const placed = store.addPropsBatch(items, { site })
+      const placed = store.addPropsBatch(support ? items.map(prop => ({ ...prop, ...support, roomId: undefined })) : items, { site })
       return placed.length ? placed : null
     })
     if (ids) {
@@ -1997,12 +2003,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     else placeProp(center, { ...input, rotationDeg: stampAngle })
   }
 
-  function placeToken(positionMm: PointMm, rotationDeg: number, elevationMm?: number, site = buildSpaceId) {
+  function placeToken(positionMm: PointMm, rotationDeg: number, elevationMm?: number, site = buildSpaceId, support?: Pick<PropV2, 'supportElevationMm' | 'spaceId'>) {
     if (!tokenStamp) return
     const room = roomAt(authorizedView, positionMm, site)
     selectPlacedProp(apply(() => store.placeMapToken({ ...tokenStamp, floorId: activeFloor.id,
       layerId: resolveAssemblyLayerId(doc, room, activeLayerId), positionMm, rotationDeg,
-      elevationMm: elevationMm ?? room?.elevationMm ?? siteDatum(site) }, site)))
+      elevationMm: elevationMm ?? room?.elevationMm ?? siteDatum(site), ...support }, site)))
   }
 
   function armUnifiedPlaceEntry(entry: UnifiedAssetEntry) {
@@ -2531,10 +2537,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     notifyToast(`已导入「${saved.name}」到个人素材库`, { tone: 'info' })
   }
 
-  function createDraft(draft: EditorDraft2D, site = buildSpaceId) {
+  function createDraft(draft: EditorDraft2D, site = buildSpaceId, supportElevationMm?: number, cliffId?: Id) {
     if (!isGM || modal) return
     const floorId = activeFloor.id
-    if (site === undefined && roomCaves.length) {
+    if (site === undefined && supportElevationMm === undefined && roomCaves.length) {
       const points = 'polygonMm' in draft ? draft.polygonMm : 'centerlineMm' in draft ? draft.centerlineMm
         : 'startMm' in draft ? [draft.startMm, draft.endMm] : 'positionMm' in draft ? [draft.positionMm] : []
       const matching = points.length ? roomCaves.filter(c => footprintInside(points, c.polygonMm, 'polygonMm' in draft)) : []
@@ -2551,7 +2557,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         if (draft.tower) {
           const tower = draft.tower
           const result = apply(() => store.addRoundTower({ ...tower, floorId, layerId: activeLayerId,
-            name: `圆塔 ${floorView.rooms.filter(room => room.tower).length + 1}`, spaceId: site,
+            name: `圆塔 ${floorView.rooms.filter(room => room.tower).length + 1}`, spaceId: cliffId ?? site, supportElevationMm,
             wallStyle, floorMaterial: roomMaterial, visibility: defaultVisibility }))
           if (result) {
             markPlacement()
@@ -2561,7 +2567,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           break
         }
         const name = practicing ? practiceRoomName(draft.polygonMm) : undefined
-        const room = apply(() => store.addRoom({ floorId, layerId: activeLayerId, spaceId: site, polygonMm: draft.polygonMm,
+        const room = apply(() => store.addRoom({ floorId, layerId: activeLayerId, spaceId: cliffId ?? site, polygonMm: draft.polygonMm, supportElevationMm,
           name: name ?? `房间 ${floorView.rooms.length + 1}`, floorMaterial: roomMaterial, wallStyle, visibility: defaultVisibility }))
         if (room) {
           markPlacement()
@@ -2615,7 +2621,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           fluid = { liquid: fluidLiquid, mode, bank: 'auto' }
           if (stroke) fluid = { ...fluid, footprint: 'stroke', centerlineMm: stroke.centerlineMm, widthMm: stroke.widthMm }
         }
-        selectNew('terrainArea', apply(() => store.addTerrainArea({ floorId, layerId: activeLayerId, elevationMm, visibility, polygonMm: draft.polygonMm,
+        selectNew('terrainArea', apply(() => store.addTerrainArea({ floorId, layerId: activeLayerId, elevationMm, visibility, spaceId: cliffId, polygonMm: draft.polygonMm,
           kind: draft.tool === 'water' ? 'water' : 'ground', material: draft.tool === 'water' ? 'water-stream' : terrainMaterial,
           priority: 1 + view.terrainAreas.reduce((priority, area) => Math.max(priority, area.priority), 0),
           ...(fluid && (fluid.liquid !== 'water' || fluid.mode !== 'still') ? { fluid } : {}) }, site)))
@@ -3037,17 +3043,24 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       return
     }
     const { positionMm, roomId, rotationDeg = 0, site } = target
+    const support = target.kind === 'ground' && !site && !roomId
+      ? escarpmentPlacementSupport(view, scene, { ...positionMm, elevationMm: target.worldElevationMm }, target.targetId)
+      : undefined
+    const supportElevationMm = support?.supportElevationMm
+    const ownerId = support?.spaceId
     if (tool === 'prop') {
-      const room = authorizedView.rooms.find(item => item.id === roomId) ?? roomAt(authorizedView, positionMm, site)
+      const room = authorizedView.rooms.find(item => item.id === roomId)
+        ?? (supportElevationMm === undefined ? roomAt(authorizedView, positionMm, site) : undefined)
       // A hosted room's projected datum already includes its foundation lift.
       // The stored prop follows that room on the next projection.
       const lifted = room && activeFloor.surfaceHostFloorId ? view.rooms.find(r => r.id === room.id) : undefined
-      const elevationMm = target.elevationMm - (room && lifted ? lifted.elevationMm - room.elevationMm : 0)
-      if (tokenStamp) placeToken(positionMm, rotationDeg, elevationMm, site)
-      else if (armedAsset) placeArmedAsset(armedAsset, positionMm, rotationDeg, elevationMm, site)
-      else if (furniture) placeFurniture(furniture, positionMm, rotationDeg, elevationMm, site)
+      const elevationMm = supportElevationMm !== undefined ? activeFloor.elevationMm
+        : target.elevationMm - (room && lifted ? lifted.elevationMm - room.elevationMm : 0)
+      if (tokenStamp) placeToken(positionMm, rotationDeg, elevationMm, site, support)
+      else if (armedAsset) placeArmedAsset(armedAsset, positionMm, rotationDeg, elevationMm, site, support)
+      else if (furniture) placeFurniture(furniture, positionMm, rotationDeg, elevationMm, site, support)
       else selectPlacedProp(apply(() => store.addProp({ ...buildCatalogProp(stamp), positionMm, rotationDeg, roomId: room?.id,
-        floorId: activeFloor.id, layerId: resolveAssemblyLayerId(doc, room, activeLayerId), elevationMm, visibility: room?.visibility ?? 'public' }, undefined, site)))
+        floorId: activeFloor.id, layerId: resolveAssemblyLayerId(doc, room, activeLayerId), elevationMm, supportElevationMm, spaceId: ownerId, visibility: room?.visibility ?? 'public' }, undefined, site)))
     } else if (tool === 'terrain-sculpt') {
       const stroke = beginTerrainStroke(sculptFloor, positionMm, sculpt)
       if (stroke.draft === stroke.base) {
@@ -3059,6 +3072,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       const point = sceneCorner(positionMm, event.altKey)
       if (!corner) {
         cornerSite.current = site
+        cornerSupport.current = supportElevationMm
+        cornerCliff.current = ownerId
         setCorner(point)
         setEditError(null)
         return
@@ -3069,7 +3084,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       }
       if (tool === 'room' && shapeMode === 'circle') {
         if (point.x === corner.x && point.y === corner.y) return
-        createDraft(roundTowerDraft(corner, point), site)
+        createDraft(roundTowerDraft(corner, point), site, cornerSupport.current, cornerCliff.current ?? ownerId)
         setCorner(null)
         return
       }
@@ -3077,7 +3092,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         notifyToast('请点击矩形的另一对角。', { tone: 'warning' })
         return
       }
-      createDraft({ tool, polygonMm: [corner, { x: point.x, y: corner.y }, point, { x: corner.x, y: point.y }] }, site)
+      createDraft({ tool, polygonMm: [corner, { x: point.x, y: corner.y }, point, { x: corner.x, y: point.y }] }, site, cornerSupport.current, cornerCliff.current ?? ownerId)
       setCorner(null)
     }
   }
@@ -3130,6 +3145,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         inspectHit(next)
       },
       onSelectionChange: setSelectedItems,
+      onSelectEscarpment: id => { if (isGM && !modal) openSpatialTool('escarpment', id) },
       onPointDraftChange: setPointDraft,
       onDrawingError: message => notifyToast(message, { tone: 'warning' }),
       onCreate: createDraft, onMoveProp: moveProp,
@@ -3494,7 +3510,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         onThreeSelection.current(null, undefined, additive)
         return
       }
-      if (picked.kind === 'excavation' || picked.kind === 'enclosure') {
+      if (picked.kind === 'excavation' || picked.kind === 'enclosure' || picked.kind === 'escarpment') {
         if (applied.current.view.audience === 'gm' && applied.current.view.floor.id === currentScope.current?.floor) {
           onSpatialPick.current(picked.kind, picked.id)
         }
@@ -4229,11 +4245,25 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           {layers.map(layer => <option key={layer.id} value={layer.id} disabled={layer.locked}>{layer.name}</option>)}
         </select>
       </div>
-      {doc.relations?.spatialVersion === 1 && <SpaceField doc={doc} floorId={activeFloor.id} id={ref.id}
+      {doc.relations?.spatialVersion !== undefined && <SpaceField doc={doc} floorId={activeFloor.id} id={ref.id}
           spaceId={layerOwner.spaceId} disabled={selectedLocked} onChange={id => apply(() => store.setEntitySpace(hitGroup[hit.kind], ref.id, id))} />}
+      {doc.relations?.spatialVersion === 2 && !layerOwner.spaceId &&
+        ((hit.kind === 'room' && selectedRoom) || (hit.kind === 'prop' && selectedProp && !selectedProp.roomId)
+          || (hit.kind === 'path' && selectedPath?.kind === 'road')) && <>
+        <SpatialCheck label="指定落脚标高" disabled={selectedLocked} value={layerOwner.supportElevationMm !== undefined}
+          onChange={enabled => changeSupport(enabled ? activeFloor.elevationMm : undefined)} />
+        {layerOwner.supportElevationMm !== undefined && <Metres label="落脚参考标高"
+          value={layerOwner.supportElevationMm} disabled={selectedLocked} onChange={changeSupport} />}
+      </>}
         {selectedLocked && <span className="sw-lock-badge">{groupLocked(hitGroup[hit.kind])
         ? `「${groups[hitGroup[hit.kind]]}」分类已锁定，仅可查看` : '所属图层已锁定，无法编辑'}</span>}
     </>
+  }
+
+  function changeSupport(supportElevationMm: number | undefined) {
+    if (hit?.kind === 'room') apply(() => store.updateRoom(hit.id, { supportElevationMm }))
+    if (hit?.kind === 'path') apply(() => store.updatePath(hit.id, { supportElevationMm }))
+    if (hit?.kind === 'prop') apply(() => store.updateProp(hit.id, { supportElevationMm }))
   }
 
   function moveLayer(index: number, step: -1 | 1) {
@@ -4490,6 +4520,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     return <SculptPanel floor={sculptFloor} brush={sculpt} change={setSculpt} analysis={analysis} onAnalysis={setAnalysis}
       readout={terrainReading} show3D={show3D} drag={dragTerrain} onDrag={setDragSculpt}>
       <button type="button" className="sw-button" onClick={() => openSpatialTool('excavation')}>凿岩掏洞</button>
+      <button type="button" className="sw-button" onClick={() => openSpatialTool('escarpment')}>立体崖壁</button>
       <details className="sw-grading">
         <summary>工程整地</summary>
         <Grading key={activeFloor.id + ':' + hit?.id} view={view} selected={hit?.id} onApply={applyTerrainOperation} />
@@ -5885,6 +5916,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     tool: spatialTool ?? { section: 'floor' as const }, onTool: setSpatialTool, view, store, apply,
     layerId: activeLayerId, visibility: defaultVisibility,
   } : undefined
+  const escarpmentHandles = spatialProps?.tool.section === 'escarpment' && spatialProps
   const spatialHandles = spatialProps && (spatialProps.tool.section === 'excavation' || spatialProps.tool.section === 'enclosure') &&
     (spatialProps.tool.drawing || spatialProps.tool.id) && spatialProps
   const handleProps = isGM && !spatialEditing && !modal && !editingLocal && !contextMenu && !editingFluid && !editingSightlines
@@ -6029,7 +6061,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           onPointerMove={updateDrag} onPointerUpCapture={stopDrag} onPointerCancel={stopDrag} onLostPointerCapture={stopDrag} />
         {show2D && handleProps && <DirectHandles {...handleProps} />}
         {show2D && landformProps && <TerrainHandles {...landformProps} />}
-        {show2D && spatialHandles && <Suspense fallback={null}><SpatialHandles {...spatialHandles} editor={editor} /></Suspense>}
+        {show2D && escarpmentHandles && <Suspense fallback={null}><EscarpmentHandles {...escarpmentHandles} editor={editor} /></Suspense>}
+      {show2D && spatialHandles && <Suspense fallback={null}><SpatialHandles {...spatialHandles} editor={editor} /></Suspense>}
         {show2D && isGM && (secretSelection || stampFootprint) &&
           <div className="sw-canvas-readout" role="status">
             {secretSelection &&
@@ -6053,7 +6086,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           className="sw-sand-table-labels" aria-hidden="true" />}
         {show3D && !preparing && !threeError && runtime && handleProps && <DirectHandles {...handleProps} runtime={runtime} />}
         {show3D && !preparing && !threeError && runtime && landformProps && <TerrainHandles {...landformProps} runtime={runtime} />}
-        {show3D && !preparing && !threeError && runtime && spatialHandles && <Suspense fallback={null}>
+        {show3D && !preparing && !threeError && runtime && escarpmentHandles && <Suspense fallback={null}>
+        <EscarpmentHandles {...escarpmentHandles} editor={editor} runtime={runtime} />
+      </Suspense>}
+      {show3D && !preparing && !threeError && runtime && spatialHandles && <Suspense fallback={null}>
           <SpatialHandles {...spatialHandles} editor={editor} runtime={runtime} /></Suspense>}
         {viewMode === 'split' && !preparing && <span className="sw-pane-label">Three.js 3D 实时同步</span>}
         {show3D && !preparing && <div className="sw-viewport3d-controls">

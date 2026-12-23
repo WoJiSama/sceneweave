@@ -1,25 +1,79 @@
 import clipping, { type MultiPolygon, type Polygon } from 'polygon-clipping'
 import {
   isLayerHidden, polygonAreaMm2, projectFluidCenterlineSegmentMm,
-  type GroundSupportV2, type PointMm, type WorldViewV2,
+  type BoundsMm, type GroundSupportV2, type Id, type PointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { fluidRing, pointBounds, spatialIndex, type FluidRing } from './fluid-geometry.js'
+import { fluidRing, padBounds, pointBounds, spatialIndex, type FluidRing } from './fluid-geometry.js'
 import { naturalNoise } from './natural-noise.js'
 import { decodeHeightfieldRle } from './heightfield.js'
+import { buildFloatingShell, type FloatingShell } from './floating-shell.js'
 
 export interface GroundPatch {
   rings: FluidRing[]
   support: GroundSupportV2
   maxDepthMm: number
   areaId?: string
+  sourceAreaIds?: readonly Id[]
+  shell?: FloatingShell
   contains(p: PointMm): boolean
   suspendedAt(p: PointMm, top: number): boolean
   /** Sample only at grid stations. Between them both collision and render
    * interpolate the same triangular underside, including through tunnels. */
   baseAtVertex(p: PointMm, top: number, marginMm: number): number
+  contour(top: (p: PointMm) => number): FloatingShell
 }
 
 export type SupportLevel = (p: PointMm, elevationMm: number, marginMm?: number) => number | undefined
+
+/** Check any visible object whose clearance could depend on a legacy shell.
+ * Ground-relative props use their floor's existing high-water mark. A bound
+ * can conservatively preserve an old shell even if the object misses it. */
+export function floatingClearanceRisk(views: readonly WorldViewV2[], hostHigh: (floorId: Id) => number | undefined) {
+  interface Occupancy { floorId: Id; bounds: BoundsMm; bottom: number; top: () => number; anchored: boolean }
+  const items: Occupancy[] = []
+  for (const view of views) {
+    const { id: floorId, elevationMm: datum, surfaceHostFloorId } = view.floor
+    const visible = (item: { layerId?: Id }) => !isLayerHidden(view.layers, item.layerId)
+    for (const prop of view.props) {
+      if (!visible(prop) || prop.isDecoration || prop.volumeKind === 'flat' || prop.layer === 'ground') continue
+      const scale = prop.scale ?? 1
+      const radius = Math.hypot(prop.sizeMm.width, prop.sizeMm.depth) * scale / 2
+      const height = prop.sizeMm.height * scale
+      const anchored = !!(prop.roomId || prop.mount || prop.pinnedMount || prop.supportElevationMm !== undefined ||
+        prop.spaceId && view.excavations?.some(cut => cut.id === prop.spaceId))
+      const bottom = prop.supportElevationMm ?? (anchored ? prop.elevationMm : -Infinity)
+      const top = anchored ? () => Math.max(prop.elevationMm, bottom) + height
+        : () => (hostHigh(surfaceHostFloorId ?? floorId) ?? datum) + prop.elevationMm - datum + height
+      items.push({ floorId, bounds: pointBounds(prop.positionMm, radius), bottom, top, anchored })
+    }
+    for (const path of view.paths) {
+      if (!visible(path) || path.kind === 'road' || path.centerlineMm.length < 2) continue
+      const { centerlineMm, elevationMm, fromElevationMm, toElevationMm, supportElevationMm } = path
+      let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity
+      for (const p of centerlineMm) {
+        x = Math.min(x, p.x); y = Math.min(y, p.y)
+        right = Math.max(right, p.x); bottom = Math.max(bottom, p.y)
+      }
+      const bounds = { x, y, width: right - x, height: bottom - y }
+      const lo = Math.min(fromElevationMm ?? elevationMm, toElevationMm ?? elevationMm)
+      const hi = Math.max(fromElevationMm ?? elevationMm, toElevationMm ?? elevationMm)
+      const anchored = fromElevationMm !== undefined || toElevationMm !== undefined || supportElevationMm !== undefined
+      items.push({ floorId, bounds: padBounds(bounds, path.widthMm / 2), bottom: Math.min(lo, supportElevationMm ?? lo) - 1000,
+        top: () => hi + 2200, anchored })
+    }
+    for (const item of view.enclosures ?? []) {
+      if (!visible(item)) continue
+      const { shape, baseElevationMm } = item
+      const radius = shape.kind === 'dome' ? shape.radiusMm
+        : Math.hypot(shape.widthMm, shape.kind === 'vault' ? shape.lengthMm : shape.depthMm) / 2
+      items.push({ floorId, bounds: pointBounds(item.centerMm, radius), bottom: baseElevationMm,
+        top: () => baseElevationMm + shape.heightMm, anchored: true })
+    }
+  }
+  const index = spatialIndex(items, item => item.bounds)
+  return (floorId: Id, bounds: BoundsMm, minBottomMm: number, maxTopMm: number) => index.search(bounds, item =>
+    (item.floorId !== floorId || item.anchored) && item.bottom < maxTopMm && item.top() > minBottomMm)
+}
 
 /** Sample the same stepped bedrock for mesh, excavation, spill and collision.
  * The rim is thick even at grid vertices just outside a trimmed outline.
@@ -69,7 +123,7 @@ export function roofSupport(views: readonly WorldViewV2[]): SupportLevel {
   }
 }
 
-function patch(rings: FluidRing[], areaId: string | undefined, support: GroundSupportV2, below: SupportLevel): GroundPatch {
+function patch(rings: FluidRing[], areaId: string | undefined, support: GroundSupportV2, below: SupportLevel, scope: string): GroundPatch {
   const [outer, ...holes] = rings
   const contains = (p: PointMm) => outer.contains(p) && !holes.some(ring => ring.contains(p, false))
   const suspendedAt = (p: PointMm, top: number) =>
@@ -81,14 +135,18 @@ function patch(rings: FluidRing[], areaId: string | undefined, support: GroundSu
   const seed = 'seed' in support ? support.seed ?? 0 : 0
   const inset = Math.max(250, Math.min(radius * .8, Math.min(outer.bounds.width, outer.bounds.height) * .46))
 
+  function supportedBase(p: PointMm, top: number, thickness: number, marginMm = 0) {
+    const level = below(p, top, support.mode === 'auto' ? marginMm : 0)
+    const gap = level === undefined ? Infinity : top - level
+    if (support.mode === 'auto' && gap <= 350) return top - Math.max(20, gap)
+    // Reserve pedestrian headroom when possible.
+    return top - Math.max(20, Math.min(thickness, Math.max(gap - 2200, gap * .18)))
+  }
   function baseAtVertex(p: PointMm, top: number, marginMm: number) {
     if (support.mode === 'grounded') return top - depth
     // At an unaligned roof rim all three vertices of a triangle may lie
     // outside the supporting room. Limit thickness at neighbouring stations
     // without changing the exact outline used for support classification.
-    const level = below(p, top, support.mode === 'auto' ? marginMm : 0)
-    const gap = level === undefined ? Infinity : top - level
-    if (support.mode === 'auto' && gap <= 350) return top - Math.max(20, gap)
     let thickness = depth
     if (support.mode !== 'flat') {
       let distance = contains(p) ? inset : 0
@@ -107,15 +165,26 @@ function patch(rings: FluidRing[], areaId: string | undefined, support: GroundSu
         thickness = lip + (depth - lip) * shape
       }
     }
-    // Reserve pedestrian headroom when possible. Never push rock through
-    // nearby ground just because an author requested a deeper underside.
-    return top - Math.max(20, Math.min(thickness, Math.max(gap - 2200, gap * .18)))
+    return supportedBase(p, top, thickness, marginMm)
   }
   return { rings, areaId, support, maxDepthMm: Math.max(depth, support.mode === 'auto' ? 350 : 20),
-    contains, suspendedAt, baseAtVertex }
+    contains, suspendedAt, baseAtVertex,
+    contour: top => buildFloatingShell({ rings, depth, extent: inset, areaId, seed, cacheScope: scope,
+      profile: 'profile' in support ? support.profile : undefined,
+      base: (p, thickness) => supportedBase(p, top(p), thickness),
+      suspendedAt: p => suspendedAt(p, top(p)),
+    }),
+  }
 }
 
-function sculptedPatches(view: WorldViewV2, below: SupportLevel) {
+export function prepareShell(patch: GroundPatch, top: (p: PointMm) => number, preserveLegacy = false): FloatingShell | undefined {
+  const { support } = patch
+  if (support.mode !== 'auto' && support.mode !== 'floating') return
+  if (support.shell === 'legacy' || preserveLegacy && support.shell !== 'contour') return
+  return patch.contour(top)
+}
+
+function sculptedPatches(view: WorldViewV2, below: SupportLevel, scope: string) {
   const field = view.floor.heightfield
   if (!field) return []
   const { cols, rows, originMm, cellSizeMm: step } = field
@@ -138,29 +207,35 @@ function sculptedPatches(view: WorldViewV2, below: SupportLevel) {
   if (!stripes.length) return []
   const { x, y, width, height } = view.boundsMm
   return clipping.intersection(stripes, [[[x, y], [x + width, y], [x + width, y + height], [x, y + height]]]).map(piece =>
-    patch(piece.map(ring => fluidRing(ring.slice(0, -1).map(([x, y]) => ({ x, y })))), undefined, { mode: 'auto' }, below))
+    patch(piece.map(ring => fluidRing(ring.slice(0, -1).map(([x, y]) => ({ x, y })))), undefined,
+      { mode: 'auto', shell: view.floor.floatingShell }, below, scope))
 }
 
 /** Unite compatible paints before deriving depth. Keep priorities only for
  * conflicting support profiles, never as seams between different colours. */
 export function groundPatches(view: WorldViewV2, below: SupportLevel): GroundPatch[] {
+  const scope = JSON.stringify([view.sourceId, view.audience, view.floor.id])
   const cavities = new Set(view.excavations?.map(cut => cut.id))
   const order = view.terrainAreas.filter(a => a.kind === 'ground' && !(a.spaceId && cavities.has(a.spaceId)) && !isLayerHidden(view.layers, a.layerId))
     .sort((a, b) => b.priority - a.priority || b.elevationMm - a.elevationMm)
   // Sculpting an empty upper layer is also a direct way to form a patch.
   // Once painted, the editable outline owns its exact coast and overhang.
-  if (!order.length) return sculptedPatches(view, below)
+  if (!order.length) return sculptedPatches(view, below, scope)
   const { x, y, width, height } = view.boundsMm
   const editable: Polygon = [[[x, y], [x + width, y], [x + width, y + height], [x, y + height]]]
   const entries = order.map((area, rank) => {
     const support = area.groundSupport ?? { mode: 'grounded' }
     const key = JSON.stringify([support.mode, 'depthMm' in support && support.depthMm, 'profile' in support && support.profile,
-      'seed' in support && support.seed, 'rootDensity' in support && support.rootDensity])
+      'seed' in support && support.seed, 'rootDensity' in support && support.rootDensity, 'shell' in support && support.shell])
     const polygon: Polygon = [area.polygonMm.map(p => [p.x, p.y])]
     return { key, support, area, polygon, rank, ring: fluidRing(area.polygonMm) }
   })
   const index = spatialIndex(entries, entry => entry.ring.bounds)
-  const groups = new Map<string, { support: GroundSupportV2; pieces: MultiPolygon; sources: typeof entries }>()
+  const groups = new Map<string, {
+    support: GroundSupportV2
+    pieces: MultiPolygon
+    sources: Array<{ entry: typeof entries[number]; visible: MultiPolygon }>
+  }>()
   for (const entry of entries) {
     const { key, support, rank, polygon, ring } = entry
     const above: Polygon[] = []
@@ -174,15 +249,20 @@ export function groundPatches(view: WorldViewV2, below: SupportLevel): GroundPat
     let group = groups.get(key)
     if (!group) groups.set(key, group = { support, pieces: [], sources: [] })
     group.pieces.push(...visible)
-    group.sources.push(entry)
+    group.sources.push({ entry, visible })
   }
   const patches: GroundPatch[] = []
   for (const { pieces, support, sources } of groups.values()) {
     const merged = clipping.union(pieces[0], ...pieces.slice(1))
     for (const piece of clipping.intersection(merged, editable)) {
       const rings = piece.map(ring => fluidRing(ring.slice(0, -1).map(([x, y]) => ({ x, y }))))
-      const owner = sources.find(source => source.ring.contains(rings[0].points[0])) ?? sources[0]
-      patches.push(patch(rings, owner.area.id, support, below))
+      const owner = sources.find(({ entry }) => entry.ring.contains(rings[0].points[0])) ?? sources[0]
+      const result = patch(rings, owner.entry.area.id, support, below, scope)
+      let ids: Id[] | undefined
+      Object.defineProperty(result, 'sourceAreaIds', { get: () => ids ??= sources
+        .filter(({ visible }) => sources.length === 1 || clipping.intersection(piece, visible).length)
+        .map(({ entry }) => entry.area.id) })
+      patches.push(result)
     }
   }
   return patches

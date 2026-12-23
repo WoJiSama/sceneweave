@@ -351,6 +351,12 @@ function matrixBox(box: THREE.Box3) {
   return { minX: box.min.x, maxX: box.max.x, minY: box.min.y, maxY: box.max.y, minZ: box.min.z, maxZ: box.max.z }
 }
 
+const lodByRoot = new WeakMap<THREE.Group, RoofTileLod>()
+
+export function prepareRoofTilePrograms(root: THREE.Group) {
+  return lodByRoot.get(root)?.prepareWarmup()
+}
+
 export class RoofTileLod {
   private readonly entries: TileRoof[] = []
   private readonly shapes = new Map<string, TileShape>()
@@ -364,7 +370,9 @@ export class RoofTileLod {
   private revision = 0
   private tick = 0
 
-  constructor(private readonly root: THREE.Group, private readonly tracker: ResourceTracker) {}
+  constructor(private readonly root: THREE.Group, private readonly tracker: ResourceTracker) {
+    lodByRoot.set(root, this)
+  }
 
   add(source: RoofTileSource) {
     const { envelope } = source
@@ -373,6 +381,45 @@ export class RoofTileLod {
   }
 
   get active() { return this.entries.length > 0 }
+
+  /** Use the same material factory as real tiles, with one tile per draw.
+   * No footprint clipping or camera-dependent courses are needed here. */
+  prepareWarmup() {
+    if (!this.active || this.tracker.isDisposed()) return
+    const group = new THREE.Group()
+    const geometry = makeRoofTileGeometry('clay', true)
+    const clipped = geometry.toNonIndexed()
+    const seen = new Map<THREE.Material, Set<string>>()
+    const dispose = () => {
+      group.traverse(node => { if (node instanceof THREE.InstancedMesh) node.dispose() })
+      group.clear()
+      geometry.dispose()
+      clipped.dispose()
+    }
+    try {
+      for (const { source } of this.entries) {
+        const material = this.material(source, true)
+        let packs = seen.get(material)
+        if (!packs) seen.set(material, packs = new Set())
+        if (packs.has(source.packId)) continue
+        packs.add(source.packId)
+        const sample = new THREE.Group()
+        Object.assign(sample.userData, { packId: source.packId, roomId: source.root.userData.roomId,
+          buildingId: source.root.userData.buildingId })
+        const tile = new THREE.InstancedMesh(geometry, material, 1)
+        tile.name = source.envelope.cone ? 'tower-fish-scale-tiles' : 'roof-tile-instances'
+        tile.setColorAt(0, new THREE.Color(1, 1, 1))
+        const cut = new THREE.Mesh(clipped, material)
+        cut.name = 'roof-tiles-cut'
+        tile.castShadow = tile.receiveShadow = cut.castShadow = cut.receiveShadow = true
+        group.add(sample.add(tile, cut))
+      }
+      return { group, dispose }
+    } catch (error) {
+      dispose()
+      throw error
+    }
+  }
 
   private material(source: RoofTileSource, vertexColors: boolean): THREE.MeshStandardMaterial {
     let variants = this.materials.get(source.material)

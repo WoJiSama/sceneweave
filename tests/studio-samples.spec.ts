@@ -38,7 +38,12 @@ test('downloads each featured map as an editable project with four public story 
     expect(download.suggestedFilename()).toBe(groups.精选[i] + '.sceneweave2.zip')
     const doc = importProjectArchiveV2(await readFile(await download.path()))
     expect(doc.name).toBe(groups.精选[i])
-    expect(doc.relations?.spatialVersion).toBe(1)
+    expect(doc.relations).toEqual({ enabled: false, spatialVersion: key === 'atlantis' ? 1 : 2 })
+    if (key === 'sky-island') expect(doc.terrainAreas.filter(a => a.groundSupport && 'shell' in a.groundSupport &&
+      a.groundSupport.shell === 'contour')).toHaveLength(3)
+    if (key === 'canyon-city' || key === 'cliff-fortress') {
+      expect(doc.escarpments?.some(c => c.visibility === 'public' && c.stations.some(s => (s.overhangMm ?? 0) > 0))).toBe(true)
+    }
     const views = doc.cameraViewpoints ?? []
     expect(views).toHaveLength(4)
     for (const view of views) expect(view).toMatchObject({ visibility: 'public', composition: 'world' })

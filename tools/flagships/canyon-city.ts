@@ -1,4 +1,6 @@
 import * as THREE from 'three'
+import { createEscarpmentProfile, type EscarpmentV2 } from '@sceneweave/core'
+import { naturalNoise } from '@sceneweave/terrain'
 import { Layout, mm, pt, rect, smooth, type XY } from './layout.js'
 import { Detail, tile } from './details.js'
 import { carpentry } from './cliff-carpentry.js'
@@ -10,57 +12,74 @@ type Timber = Awaited<ReturnType<typeof carpentry>>
 // relief. Keep the edge of the groove beyond the stair's clear width.
 const west = [[5.5, 35.8], [23, 32]] as [XY, XY]
 const east = [[85.3, 30.43], [95.3, 7.8]] as [XY, XY]
-function channel([a, b]: [XY, XY], foot: number, end: number, x: number, z: number, rock: number) {
+function channel(side: 'west' | 'east', x: number, z: number, rock: number) {
+  const [a, b] = side === 'west' ? west : east
   const dx = b[0] - a[0], dz = b[1] - a[1]
-  const t = Math.max(0, Math.min(1, ((x - a[0]) * dx + (z - a[1]) * dz) / (dx * dx + dz * dz)))
+  const grade = ((x - a[0]) * dx + (z - a[1]) * dz) / (dx * dx + dz * dz)
+  const t = Math.max(0, Math.min(1, grade))
   const distance = Math.hypot(x - a[0] - t * dx, z - a[1] - t * dz)
-  const bed = foot + (end - foot) * t - .14
-  const skirt = smooth(6.9 + Math.sin(x + z) * .7, 1.6, distance)
-  const mass = Math.max(rock, base + (bed - base) * skirt)
-  return mass + (bed - mass) * smooth(2.3, 1.47, distance)
+  if (distance >= 7.6) return rock
+  // Continue the west bearing plane through the half-metre relief cells
+  // at both landings. Keep the return slope outside the tread corners.
+  const bed = side === 'west'
+    ? base + (lower - base) * Math.max(-.01, Math.min(1.03, grade)) - .25
+    : high + (crown - high) * t - .14
+  // A shallow shoulder meets the steep face along the valley, then
+  // tapers back to the approach road beyond the upper landing.
+  const height = side === 'west'
+    ? Math.max(0, bed - base - .87 * Math.max(0, distance - 1.62)) * smooth(39, 36, z) * smooth(5.85, 3.6, distance)
+    : (bed - base) * smooth(6.9 + Math.sin(x + z) * .7, 1.6, distance)
+  const mass = Math.max(rock, base + height)
+  return mass + (bed - mass) * smooth(2.3, side === 'west' ? 1.62 : 1.47, distance)
 }
 
-function valley(w: Layout) {
-  const stone = tile(w, 'sandstone', 8700, (u, v) => {
-    const a = Math.PI * 2 * u, b = Math.PI * 2 * v
-    const fold = b + .37 * Math.cos(a + .39 * Math.sin(b)) + .114 * Math.sin(3 * a + b)
-    const fault = Math.abs(Math.sin(2 * a + .28 * Math.cos(b) + .16 * Math.sin(4 * b)))
-    const grit = Math.sin(51 * a + 29 * b + 5 * Math.cos(11 * a + 35 * b))
-    const d = 13 * Math.sin(2 * fold) + 6 * Math.cos(9 * fold) + 9 * Math.sin(3 * a + Math.cos(b)) +
-      5 * Math.sin(31 * a + 5 * b) + 5 * Math.cos(37 * a - 23 * b) + 5 * grit - 26 * Math.max(0, 1 - fault * 12)
-    return [161 + d, 94 + .93 * d, 68 + d * .86]
+async function valley(w: Layout) {
+  // One colour field wider than the whole cliff. Iron-rich and buff beds
+  // share the rock shader's dip, leaving joints and grain to the renderer.
+  const stone = tile(w, 'sandstone', 120000, (u, v) => {
+    const x = u * 120, h = v * 120
+    const bed = h + .073 * x + 1.2 * Math.sin(.14 * x) + .51 * Math.cos(.32 * x + .16 * h)
+    const band = naturalNoise(x / 11, bed / 2.6, 187) - .5
+    const iron = naturalNoise(x / 16, bed / 6, 438) - .5
+    const fleck = naturalNoise(x / 2.3, bed / 1.7, 26) - .5
+    const shade = 39 * band + 17 * fleck
+    return [155 + shade + 12 * iron, 114 + shade - 5 * iron, 92 + shade - 14 * iron]
   })
   const n = w.nature('meadow', .67, '#ead071')
   n.grass.rootColor = '#729344'
-  // Ledges and tall fluted buttresses belong to the 0.5m host heightfield.
-  // Keep a true plateau for the city and carry the same profile out both sides.
+  // The broad western recess, plumb gate and eastern projecting roof
+  // share one editable guide. Keep open sky above the last stone flight.
+  const wall: EscarpmentV2 = {
+    id: 'red-scarp', floorId: w.base.id, visibility: 'public', highSide: 'left', surfaceAssetRef: stone,
+    guideMm: [pt([0, 27]), pt([108, 27])], seed: 21,
+    stations: [
+      // Low saddles frame the two outlying eaves. The rear bench meets
+      // the level palace approach behind them and the ridge over the gate.
+      [0, 7, -3.3, .34, 41.8], [5.5, 4.13, -.94, .73, 43.12], [10, 3.4, -2.2, 0, 42.65],
+      [12.8, 2.21, -.65, .53, 41.89], [16, 1.74, .74, 1.3, 43.7], [21, .75, -.3, .27, 40.3],
+      [27, 1.48, .42, 1.4, 36.4], [33.5, 2.17, .23, 2.04, 35.25], [42, 1.28, -.45, .72, 39.82],
+      [47, 1.05, 0, 0, 39.13], [51, .44, 0, 0, 40.52], [57.3, .44, 0, 0, 39.68],
+      [63, .44, 0, 0, 36.56], [68, .67, 1.02, .5, 35.08], [77, .86, 3.48, .68, 39],
+      [81, .74, 3.82, .57, 41.95], [85, .62, 1.15, .38, 39.52], [89, .58, .85, .38, 40.4],
+      [93, 1.77, .89, 1.52, 42.23], [97, 3.1, -1.32, 0, 43.55], [101.4, 5.7, 1.18, 2.38, 42.06],
+      [104, 6.25, -.6, 2.36, 40.67], [108, 9.3, -3.6, .87, 41.9],
+    ].map(([x, offset, tilt, alcove, top]) => ({
+      distanceMm: mm(x), bottomElevationMm: mm(base), topElevationMm: mm(top),
+      offsetMm: mm(offset), overhangMm: mm(tilt), recessMm: mm(alcove),
+    })),
+  }
+  w.doc.escarpments = [wall]
+  w.doc.relations = { enabled: false, spatialVersion: 2 }
+  const profile = createEscarpmentProfile(wall)
   w.relief((x, y) => {
-    const wings = Math.max(smooth(22, 0, x), smooth(84, 108, x))
-    const tooth = Math.cos(.79 * x + 1.8) * .63 + Math.sin(x * .25) * .94 + Math.cos(1.93 * x) * .38
-    const buttress = Math.pow(Math.max(0, Math.cos(.28 * x + .6)), 3)
-    const ridge = Math.pow(Math.max(0, Math.cos(.39 * x + 1.38)), 3)
-    const outer = 29.3 + .71 * tooth + .84 * buttress + wings * (5.12 + tooth * 2.12 + 4.17 * ridge)
-    const ledge = 26.16 + .57 * tooth + .58 * buttress + wings * (3.76 + tooth + 3.88 * ridge)
-    const edge = 22.56 + .68 * tooth + 1.13 * buttress + wings * (2.79 + tooth + 2.35 * ridge)
-    const crest = crown + smooth(20.5, 21.8, y) * (.47 * tooth + .77 * buttress)
-      + wings * Math.max(smooth(12, 6, x), smooth(20.5, 22.4, y), smooth(96, 102, x)) * (Math.sin(.73 * x) * 2.5 + Math.cos(1.62 * x) * 1.73 + 2.67 * ridge)
     const grass = base + smooth(44, 68, y) * (.17 + .13 * Math.sin(.17 * x + .18 * y) + .11 * Math.cos(.41 * y)) +
       smooth(22, 46, Math.abs(x - 53)) * smooth(36, 48, y) * (1 + .7 * Math.sin(x * .22 + y * .28))
-    const toe = .12 + .081 * Math.sin(.35 * x + tooth) + .06 * ridge
-    const mid = .48 + .15 * Math.sin(x * .34) + .05 * Math.cos(x * 1.51)
-    const rim = .87 + .061 * Math.cos(x * .39 + tooth)
-    const rise = toe * smooth(outer + .77, outer - .28, y) + (mid - toe) * smooth(outer - .75, ledge + .33, y) +
-      .16 * smooth(ledge + .13, ledge - .57, y) + (rim - mid - .16) * smooth(ledge - 1.24, edge + .24, y) +
-      (1 - rim) * smooth(edge + .08, edge - .46, y)
-    // The stairwell is a slot behind a buttress. Leave a narrow terrace
-    // outside the lower opening, with stone below the landings.
-    const spur = smooth(4.6, 2.62, Math.abs(x - 46.72))
-    const cliff = Math.max(grass + (crest - grass) * rise, spur *
-      (10.9 * smooth(32, 30.54, y) + 13.8 * smooth(29.74, 28.23, y)))
-    return channel(east, high, crown, x, y, channel(west, base, lower, x, y, cliff))
+    const front = 27 + profile.at(mm(x)).offsetMm / 1000
+    const hill = grass + (crown - grass) * smooth(front + .25, front - 5, y)
+    return channel('east', x, y, channel('west', x, y, hill))
   })
   w.area('ground-rock', [[0, 0], [108, 0], [108, 44], [96, 38.6], [86, 40.6], [81, 35.1], [62, 31.55],
-    [48, 32.4], [33, 32], [22, 38.7], [11, 39.4], [0, 43.2]], { surfaceAssetRef: stone })
+    [48, 32.4], [33, 32], [27.2, 36.75], [22, 39.2], [11, 39.4], [0, 43.2]], { surfaceAssetRef: stone })
   const creek: XY[] = [[95, 36], [84, 39.7], [73, 43], [65, 46.2], [58, 48.9], [51, 54], [50.1, 59],
     [53.5, 65], [59.8, 70], [69.2, 77], [74, 84]]
   const bank = (s: number): XY[] => creek.map(([x, y], i) => {
@@ -86,7 +105,19 @@ function valley(w: Layout) {
   for (const [x, y, r] of [[3, 43, 3.4], [18, 39, 2.1], [27, 33.6, 2.6], [42.5, 33.5, 1.84], [48, 33.4, 1.73],
     [67, 32.8, 3.8], [73, 33.3, 2.2], [81, 36.3, 2.73], [102, 43.7, 5.15], [44, 59, 1.73], [50, 50, 1.9],
     [57.3, 65, 1.4], [59.6, 72, 1.3], [71.1, 46.1, 1.56], [68.9, 49.2, 1.11]]) w.rocks(x, y, r, 3, '#b47753')
-  w.prop('trail-sign', 46.1, 57.66, [1.16, .35, 1.64], { rotationDeg: 18 })
+  // Repeat the gate's red lacquer and brass in the timber waymark without
+  // loading a separate set of maps just for one prop by the footbridge.
+  const sign = new Detail()
+  sign.box('#613827', [.17, 1.5, .16], [0, .75, 0])
+  sign.box('#bb8948', [.26, .1, .25], [0, 1.53, 0])
+  for (const side of [-1, 1]) {
+    const y = 1.07 + side * .18
+    sign.box('#903923', [1, .27, .1], [side * .08, y, .13])
+    sign.box('#eabc69', [.63, .046, .04], [0, y, .19])
+    for (const dy of [-1, 1]) sign.box('#eabc69', [.18, .046, .04], [side * .33, y + dy * .046, .19], -side * dy * .55)
+  }
+  const waymark = await sign.embed(w, 'valley-sign', '长明关路标')
+  waymark(46.1, 57.66, 1, { category: 'trail-sign', rotationDeg: 18, isDecoration: false })
   for (let i = 0; i < 46; i++) {
     const x = 34 + 35 * w.random(), y = 68 + 15.2 * w.random()
     if (x > 41 && x < 54 || x > 56 + (y - 70) * .62) continue
@@ -244,8 +275,11 @@ function galleries(w: Layout, kit: Timber) {
   })
   w.open(pavilion, 0, .5, 'door', 1.65, 'archway')
   kit.dormer(76.2, 24.15, 1.29, { spaceId: pavilion.spaceId, elevationMm: mm(high + 6.45) })
-  w.stairs(east, 2.08, high, crown)
-  w.pose('03 悬廊 · 松风阁', [61.85, 30.93, 24.59], [76.2, 27.42, 26.07], 77, [61.85, 30.78, 22.816])
+  const ascent = w.cave([[83.43, 31.8], [94.15, 7.05], [97.03, 7.05], [86.26, 31.8]], high, 20, 0,
+    { cutColor: '#805041', entranceFrame: 'none' })
+  w.path('stairs', east, 2.08, { spaceId: ascent.id, railing: true, fromElevationMm: mm(high), toElevationMm: mm(crown) })
+  w.path('ramp', [[95.87, 6.51], [95.3, 7.8]], 2.1, { elevationMm: mm(crown), railing: false, fromElevationMm: mm(crown), toElevationMm: mm(crown) })
+  w.pose('03 悬廊 · 松风阁', [66.24, 34.25, 25.16], [76.6, 26.85, 26.45], 72, [66.24, 30.78, 22.816])
 }
 
 function skyline(w: Layout, kit: Timber) {
@@ -273,13 +307,17 @@ function skyline(w: Layout, kit: Timber) {
       kit.dormer(x, z, (width + 3.23) / 7.8, at(n))
     } else kit.canopy(x, z, Math.max((width + 1.83) / 10.1, (depth + .98) / 5.9), at(n))
   }
-  w.path('road', [[12, 19.87], [37, 20.08], [49, 20.1], [73, 20.09], [86.25, 20], [88.4, 11.6], [91.6, 6.1], [95.3, 7.8]], 2.16,
+  w.path('road', [[12, 19.87], [37, 20.08], [49, 20.1], [73, 20.09], [86.25, 20], [88.4, 11.6], [91.6, 6.1], [95.87, 6.51]], 2.16,
     { material: 'path-cobble' })
   for (const [x, z, size] of [[17.5, 13, 6.8], [21, 16, 4.5], [26, 16, 5.2], [34, 7, 6.9], [36, 6, 5.24],
     [50.5, 11.2, 6.7], [61, 5, 4.65], [69.8, 6, 5.7], [74.54, 17.9, 4.6], [85.9, 8.3, 7], [98.15, 13.5, 5.4]]) {
     w.tree(x, z, size, 'pine-tree')
   }
-  w.pose('04 云上 · 望阙', [93.5, 33.4, 45.7], [44, 10.5, 46.7], 61, [68.5, 20, crown])
+  for (const [x, z, size] of [[10.1, 25.9, 4.1], [14.2, 27.35, 5.45], [17.1, 26.4, 3.4], [22.8, 25.1, 2.65],
+    [39.4, 25.8, 2.9], [78.7, 27.1, 3.2], [80.6, 26.8, 5.65], [95.4, 26.5, 5.2], [100.3, 28.9, 5.65]]) {
+    w.tree(x, z, size, 'pine-tree')
+  }
+  w.pose('04 云上 · 望阙', [93.5, 33.4, 51.1], [46, 10.5, 44.5], 61, [68.5, 20, crown])
 }
 
 export default async function compose(id: string, title: string) {
@@ -290,14 +328,14 @@ export default async function compose(id: string, title: string) {
   env.landscape = { ...env.landscape!, horizon: 'mountains', reliefStrength: 1.31 }
   env.sky = {
     cloudShape: 'wispy', horizonMist: { nearMm: 52500, farMm: 197000, color: '#ffdbb6', opacity: .88 },
-    lowClouds: [{ baseElevationMm: 30300, thicknessMm: 4120, scaleMm: 13400, coverage: .64, opacity: .51, seed: 402 },
+    lowClouds: [{ baseElevationMm: 3200, thicknessMm: 4400, scaleMm: 13400, coverage: .29, opacity: .11, seed: 402 },
       { baseElevationMm: 41200, thicknessMm: 3300, scaleMm: 22400, coverage: .28, opacity: .235, seed: 137 }]
   }
   env.visuals3D = {
     color: { contrast: 99, saturation: 97, glow: 14, exposure: 114 },
-    light: { lamps: 152, fill: 112, minute: 953, azimuth: 101, elevation: -4 }, air: { clouds: 21 }
+    light: { lamps: 152, fill: 108, minute: 953, azimuth: 127, elevation: -4 }, air: { clouds: 21 }
   }
-  valley(w)
+  await valley(w)
   w.pose('01 远望 · 千仞云阙', [43.45, 83.2, 2.6], [54.16, 28, 17.68], 59)
   w.pose('02 门前 · 长明关', [54.1, 42.4, 1.96], [58.4, 24.4, 11.39], 74, [54.1, 42.4, base])
   await lowGate(w)

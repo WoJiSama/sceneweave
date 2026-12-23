@@ -12,7 +12,7 @@ export interface TerrainBoundsM { minX: number; maxX: number; minZ: number; maxZ
 
 export interface TerrainProviderV2 {
   getHeightAt(xM: number, zM: number): number
-  getGroundHeightAt(xM: number, zM: number, spaceId?: string): number
+  getGroundHeightAt(xM: number, zM: number, spaceId?: string, supportElevationMm?: number): number
   isExcavation?(spaceId: string): boolean
   getNormalAt(xM: number, zM: number): { x: number; y: number; z: number }
   getSurfaceType(xM: number, zM: number): TerrainSurfaceType
@@ -176,8 +176,8 @@ export function createTerrainProvider(view: WorldViewV2,
   const { areaAt, roomAt } = sample
   const geology = options.geology ?? (hasSpatialGround(view) ? geologyForView(view) : undefined)
   const caves = new Set(view.excavations?.map(cut => cut.id))
-  const groundMm = geology ? (p: PointMm, spaceId?: string) =>
-    geology.groundAt(view.floor.id, p, spaceId) ?? datum : sample
+  const groundMm = geology ? (p: PointMm, spaceId?: string, supportElevationMm?: number) =>
+    geology.groundAt(view.floor.id, p, spaceId, supportElevationMm) ?? datum : sample
   const platforms = spatialCandidates(view.derivedRelations?.waterfronts?.flatMap(pier => [
     ...pier.platforms.map(polygon => ({ polygon, elevationMm: pier.elevationMm })), ...pier.steps ?? [],
   ].map(({ polygon, elevationMm }) => ({ polygon, bounds: planBounds(polygon.outerMm), elevation: elevationMm }))) ?? [])
@@ -214,7 +214,7 @@ export function createTerrainProvider(view: WorldViewV2,
 
   return {
     getHeightAt,
-    getGroundHeightAt: (xM, zM, spaceId) => groundMm(pointAt(xM, zM), spaceId) / 1000,
+    getGroundHeightAt: (xM, zM, spaceId, support) => groundMm(pointAt(xM, zM), spaceId, support) / 1000,
     isExcavation: spaceId => caves.has(spaceId),
     getNormalAt(xM, zM) {
       const step = 0.001

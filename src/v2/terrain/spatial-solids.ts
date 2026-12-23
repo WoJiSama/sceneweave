@@ -2,11 +2,11 @@ import earcut from 'earcut'
 import {
   effectiveOpeningBlocksMovement, effectiveOpeningBlocksSight, getFluidSurfaceElevationMm, isLayerHidden,
   propJointFootprintsMm, propRotationAxes, wallLengthMm,
-  type Id, type PointMm, type ResolvedMaskVolumeV2, type SpatialNormalV2, type SpatialSurfaceKindV2,
+  type Id, type MaterialCategory, type PathSectionMm, type PathV2, type PointMm, type ResolvedMaskVolumeV2, type SpatialNormalV2, type SpatialSurfaceKindV2,
   type TracePurposeV2, type WallV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { fluidRing, padBounds, pointBounds, segmentBounds, spatialIndex, type FluidRing } from './fluid-geometry.js'
-import type { GeologyV2 } from './geology.js'
+import { difference, dot, fluidRing, mix, mixPoint, padBounds, pointBounds, segmentBounds, spatialIndex, type FluidRing } from './fluid-geometry.js'
+import { geologyForView, type GeologyV2 } from './geology.js'
 import { effectiveBridgeDeck, terrainPathSpans } from './provider.js'
 import type { Contact, TriangleMm } from './spatial-sweep.js'
 
@@ -24,10 +24,113 @@ interface Solid extends SolidSource {
   bottom: Level
   top: Level
   normal: SpatialNormalV2
+  bottomNormal?: SpatialNormalV2
   facets?: TriangleMm[]
 }
 
 const up = { x: 0, y: 0, z: 1 }
+export const PATH_SLAB_MM = 100
+const MAX_FOOTING_DROP_MM = 600
+const contactToleranceMm = 1e-5
+const masonry = new Set<MaterialCategory>(['stone-floor', 'basalt-floor', 'ground-rock', 'ground-gravel', 'path-cobble'])
+
+type Corners<T> = readonly [T, T, T, T]
+type DeckSpan = ReturnType<typeof terrainPathSpans>[number]
+type InclinedSpan = Omit<DeckSpan, 'bounds'> & { footings?: readonly [Corners<number> | undefined, Corners<number> | undefined] }
+
+function rockContact(geology: GeologyV2, p: PointMm, treadMm: number) {
+  const underside = treadMm - PATH_SLAB_MM
+  const lowest = underside - MAX_FOOTING_DROP_MM
+  const ray = (from: number, to: number) => geology.traceSegment({ ...p, elevationMm: from }, { ...p, elevationMm: to })
+  // With no floor restriction the ray can land on any visible host, including
+  // the shoulder of an overhang on a lower floor. A cavity face is kept clear.
+  const hit = ray(treadMm + contactToleranceMm, lowest - contactToleranceMm)
+  if (hit) {
+    if (!hit.floorId || hit.spaceId || hit.normal.z <= 0 || hit.kind === 'excavation-floor') return
+    const level = hit.pointMm.elevationMm
+    return { host: hit.floorId, bottom: Math.max(lowest, Math.min(underside, Math.floor(level + contactToleranceMm))) }
+  }
+  // An edge already embedded in rock is bearing. An outward-facing hit
+  // above it only counts if the excavated interval actually contains it.
+  const above = ray(underside, treadMm + PATH_SLAB_MM)
+  if (above?.floorId && !above.spaceId && above.normal.z > 0 && above.kind !== 'excavation-floor' &&
+      geology.terrainIntervalsAt(above.floorId, p, 'excavated').some(part =>
+        part.bottomElevationMm <= underside && part.topElevationMm >= underside)) return { host: above.floorId, bottom: underside }
+}
+
+function shortFooting(geology: GeologyV2, points: Corners<PointMm>, a: number, b: number): Corners<number> | undefined {
+  const deck = [a, b, b, a]
+  const first = rockContact(geology, points[0], a)
+  if (!first) return
+  const bearing = (p: PointMm, level: number) => {
+    const contact = rockContact(geology, p, level)
+    if (contact?.host === first.host) return contact.bottom
+  }
+  const second = bearing(points[1], b), third = bearing(points[2], b), fourth = bearing(points[3], a)
+  if (second === undefined || third === undefined || fourth === undefined) return
+  const base = [first.bottom, second, third, fourth] as const
+  // Verify the front, back, longitudinal edges and the interior before
+  // joining these contacts with a solid skirt. Each side can bear separately.
+  const probes = points.map((point, i) => ({ point, plane: base[i], contact: base[i] }))
+  let sink = 0
+  for (const [i, j] of [[0, 1], [1, 2], [2, 3], [3, 0], [0, 2]]) {
+    const point = mixPoint(points[i], points[j], .5), plane = mix(base[i], base[j], .5)
+    const contact = bearing(point, mix(deck[i], deck[j], .5))
+    if (contact === undefined) return
+    sink = Math.max(sink, plane - contact)
+    probes.push({ point, plane, contact })
+  }
+  // Seat the planar underside at dips between its corners, within the
+  // sampled rock's thickness and the same short-distance limit.
+  const drop = Math.ceil(sink - contactToleranceMm)
+  const bottom = [base[0] - drop, base[1] - drop, base[2] - drop, base[3] - drop] as const
+  if (!bottom.some((height, i) => height < deck[i] - PATH_SLAB_MM - contactToleranceMm) ||
+      bottom.some((height, i) => deck[i] - PATH_SLAB_MM - height > MAX_FOOTING_DROP_MM + contactToleranceMm)) return
+  for (const { point, plane, contact } of probes) {
+    if (plane - drop >= contact - 1) continue
+    if (!geology.terrainIntervalsAt(first.host, point, 'excavated').some(part =>
+      part.topElevationMm >= contact - contactToleranceMm && part.bottomElevationMm <= plane - drop + contactToleranceMm)) return
+  }
+
+  // An opening narrower than the probes can still cross this footprint.
+  const xs = points.map(p => p.x), ys = points.map(p => p.y)
+  const x = Math.min(...xs), y = Math.min(...ys), low = Math.min(...bottom), high = Math.max(a, b) - PATH_SLAB_MM
+  if (geology.facetsIn(first.host, { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y }, low)
+    .some(face => !!face.spaceId && Math.min(face.a.elevationMm, face.b.elevationMm, face.c.elevationMm) < high)) return
+  return bottom
+}
+
+/** Subdivide straight ramps so supported terrain under one end cannot fill a
+ * void under the other. A mitred bend retains its original walking planes. */
+export function inclinedPathSpans(view: WorldViewV2, path: PathV2, geology = geologyForView(view)): InclinedSpan[] {
+  if (path.kind !== 'stairs' && path.kind !== 'ramp') return []
+  const spans = terrainPathSpans(path)
+  if (!masonry.has(path.material) || path.bridgeProfile || isLayerHidden(view.layers, path.layerId)) return spans
+  return spans.flatMap<InclinedSpan>(span => {
+    const { start, end, startHeightMm, endHeightMm } = span
+    const axis = difference(end.center, start.center)
+    const length = end.distanceMm - start.distanceMm
+    const straight = Math.abs(dot(axis, difference(start.left, start.center))) <= length * contactToleranceMm &&
+      Math.abs(dot(axis, difference(end.left, end.center))) <= length * contactToleranceMm
+    const count = path.kind === 'ramp' && straight ? Math.min(128, Math.max(1, Math.ceil(length / 500))) : 1
+    const sections: PathSectionMm[] = [start]
+    for (let i = 1; i < count; i++) {
+      const t = i / count
+      sections.push({ center: mixPoint(start.center, end.center, t), left: mixPoint(start.left, end.left, t),
+        right: mixPoint(start.right, end.right, t), distanceMm: mix(start.distanceMm, end.distanceMm, t) })
+    }
+    sections.push(end)
+    const parts: InclinedSpan[] = []
+    for (let i = 0; i < count; i++) {
+      const s = sections[i], e = sections[i + 1], a = mix(startHeightMm, endHeightMm, i / count), b = mix(startHeightMm, endHeightMm, (i + 1) / count)
+      const left = shortFooting(geology, [s.left, e.left, e.center, s.center], a, b)
+      const right = shortFooting(geology, [s.center, e.center, e.right, s.right], a, b)
+      parts.push({ start: s, end: e, startHeightMm: a, endHeightMm: b, ...(left || right ? { footings: [left, right] } : {}) })
+    }
+    return parts.some(part => part.footings) ? parts : [span]
+  })
+}
+
 export function covers(solid: Solid, point: PointMm) {
   return solid.rings[0].contains(point) && !solid.rings.some((ring, i) => i > 0 && ring.contains(point, false))
 }
@@ -54,7 +157,7 @@ export function traceSolid(part: Solid, a: WorldPointMm, b: WorldPointMm): Conta
   const n = part.normal
   face(part.top, n)
   if (part.kind === 'water') return hit
-  face(part.bottom, { x: -n.x, y: -n.y, z: -n.z })
+  face(part.bottom, part.bottomNormal ?? { x: -n.x, y: -n.y, z: -n.z })
   const dx = b.x - a.x, dy = b.y - a.y
   const bounds = segmentBounds(a, b)
   for (const [i, ring] of part.rings.entries()) {
@@ -159,7 +262,7 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
       const { positionMm: p, sizeMm, scale = 1 } = prop
       if (sizeMm.height * scale < 100) continue
       const base = prop.roomId || prop.mount || prop.pinnedMount || (prop.spaceId && cavities.has(prop.spaceId))
-        ? prop.elevationMm : (geology.groundAt(floorId, p, prop.spaceId) ?? view.floor.elevationMm) + prop.elevationMm - view.floor.elevationMm
+        ? prop.elevationMm : (geology.groundAt(floorId, p, prop.spaceId, prop.supportElevationMm) ?? view.floor.elevationMm) + prop.elevationMm - view.floor.elevationMm
       const w = sizeMm.width * scale / 2, d = sizeMm.depth * scale / 2
       const { cos, sin } = propRotationAxes(prop.rotationDeg)
       const box = () => [[-w, -d], [w, -d], [w, d], [-w, d]].map(([x, y]) => ({ x: p.x + x * cos - y * sin, y: p.y + x * sin + y * cos }))
@@ -169,23 +272,29 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
     }
     for (const path of view.paths) {
       if (!visible(path) || path.kind === 'road') continue
-      const bridge = effectiveBridgeDeck(view, path, p => geology.groundAt(floorId, p, path.spaceId))
+      const bridge = effectiveBridgeDeck(view, path, p => geology.groundAt(floorId, p, path.spaceId, path.supportElevationMm))
       const deck = source(path, path.kind)
-      const triangle = (a: PointMm, b: PointMm, c: PointMm, ah: number, bh: number, ch: number) => {
+      const triangle = (a: PointMm, b: PointMm, c: PointMm, ah: number, bh: number, ch: number,
+        ba = ah - PATH_SLAB_MM, bb = bh - PATH_SLAB_MM, bc = ch - PATH_SLAB_MM) => {
         const dx = b.x - a.x, dy = b.y - a.y, ux = c.x - a.x, uy = c.y - a.y
         const det = dx * uy - dy * ux
         if (Math.abs(det) < 1e-7) return
-        const gx = ((bh - ah) * uy - (ch - ah) * dy) / det, gy = (dx * (ch - ah) - ux * (bh - ah)) / det
-        const top = (p: PointMm) => ah + (p.x - a.x) * gx + (p.y - a.y) * gy
-        const nz = 1 / Math.hypot(gx, gy, 1)
-        parts.push({ ...deck, rings: [fluidRing([a, b, c])], top, bottom: p => top(p) - 100, normal: { x: -gx * nz, y: -gy * nz, z: nz } })
+        const plane = (h: number, riseB: number, riseC: number, sign: number) => {
+          const gx = (riseB * uy - riseC * dy) / det, gy = (dx * riseC - ux * riseB) / det
+          const nz = sign / Math.hypot(gx, gy, 1)
+          return { level: (p: PointMm) => h + (p.x - a.x) * gx + (p.y - a.y) * gy, normal: { x: -gx * nz, y: -gy * nz, z: nz } }
+        }
+        const top = plane(ah, bh - ah, ch - ah, 1), bottom = plane(ba, bb - ba, bc - ba, -1)
+        parts.push({ ...deck, rings: [fluidRing([a, b, c])], top: top.level, bottom: bottom.level, normal: top.normal, bottomNormal: bottom.normal })
       }
-      for (const { start, end, startHeightMm: a, endHeightMm: b, sideHeightsMm } of terrainPathSpans(path, bridge)) {
+      const spans: InclinedSpan[] = path.kind === 'bridge' ? terrainPathSpans(path, bridge) : inclinedPathSpans(view, path, geology)
+      for (const { start, end, startHeightMm: a, endHeightMm: b, sideHeightsMm, footings } of spans) {
         const [al, ar, bl, br] = sideHeightsMm ?? [a, a, b, b]
-        triangle(start.left, end.left, end.center, al, bl, b)
-        triangle(start.left, end.center, start.center, al, b, a)
-        triangle(start.center, end.center, end.right, a, b, br)
-        triangle(start.center, end.right, start.right, a, br, ar)
+        const [left, right] = footings ?? []
+        triangle(start.left, end.left, end.center, al, bl, b, left?.[0], left?.[1], left?.[2])
+        triangle(start.left, end.center, start.center, al, b, a, left?.[0], left?.[2], left?.[3])
+        triangle(start.center, end.center, end.right, a, b, br, right?.[0], right?.[1], right?.[2])
+        triangle(start.center, end.right, start.right, a, br, ar, right?.[0], right?.[2], right?.[3])
       }
     }
     for (const area of view.terrainAreas) {

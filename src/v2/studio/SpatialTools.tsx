@@ -5,6 +5,7 @@ import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import { resolveWalkArrival } from '@sceneweave/terrain'
 import { notifyToast } from './feedback.js'
 import { Choice, Metres, PrivacyChoice, Scalar, SpaceField } from './SpatialFields.js'
+import EscarpmentPanel from './EscarpmentPanel.js'
 import { EnclosurePanel, ExcavationPanel, FloorPanel } from './SpatialObjects.js'
 import { OceanFields, SkyFields } from './SpatialEnvironment.js'
 import { spatialSections } from './spatial-tools-model.js'
@@ -112,7 +113,8 @@ export default function SpatialTools(props: Props) {
     </div>
     <h3>{spatialSections[tool.section]}</h3>
     {tool.section === 'floor' ? <FloorPanel {...props} />
-      : tool.section === 'excavation' ? <ExcavationPanel {...props} />
+      : tool.section === 'escarpment' ? <EscarpmentPanel {...props} />
+        : tool.section === 'excavation' ? <ExcavationPanel {...props} />
         : tool.section === 'enclosure' ? <EnclosurePanel {...props} />
           : tool.section === 'ocean' ? <OceanFields {...env} />
             : tool.section === 'sky' ? <SkyFields {...env} /> : <CameraPanel {...props} />}

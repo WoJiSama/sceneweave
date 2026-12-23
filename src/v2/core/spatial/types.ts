@@ -1,9 +1,10 @@
 import type {
-  Audience, BoundsMm, EnvironmentV2, Id, PointMm, ResolvedMaskPolygonV2, RoofMode, Visibility, WorldViewV2,
+  Audience, BoundsMm, EnvironmentV2, Id, PointMm, ResolvedMaskPolygonV2, RoofMode, SurfaceAssetRefV2, Visibility, WorldViewV2,
 } from '../world.js'
 
 export type FloorCompositionV2 = 'single' | 'xray' | 'world'
 export type TerrainDomainV2 = 'continuous' | 'patches' | 'none'
+export type FloatingRockShellV2 = 'legacy' | 'contour'
 
 /** Horizontal map coordinates and absolute world elevation, in millimetres. */
 export interface WorldPointMm extends PointMm {
@@ -12,6 +13,7 @@ export interface WorldPointMm extends PointMm {
 
 export interface SpaceMembershipV2 {
   spaceId?: Id
+  supportElevationMm?: number
 }
 
 export interface SpatialEntityV2 extends SpaceMembershipV2 {
@@ -23,8 +25,26 @@ export interface SpatialEntityV2 extends SpaceMembershipV2 {
 
 export type GroundSupportV2 =
   | { mode: 'grounded' }
-  | { mode: 'auto' | 'floating'; depthMm?: number; profile?: 'terraced' | 'rugged' | 'weathered'; rootDensity?: number; seed?: number }
+  | { mode: 'auto' | 'floating'; depthMm?: number; profile?: 'terraced' | 'rugged' | 'weathered'; shell?: FloatingRockShellV2; rootDensity?: number; seed?: number }
   | { mode: 'flat'; depthMm?: number }
+
+export interface EscarpmentStationV2 {
+  distanceMm: number
+  bottomElevationMm: number
+  topElevationMm: number
+  offsetMm?: number
+  overhangMm?: number
+  recessMm?: number
+}
+
+export interface EscarpmentV2 extends SpatialEntityV2 {
+  guideMm: PointMm[]
+  closed?: boolean
+  highSide: 'left' | 'right'
+  stations: EscarpmentStationV2[]
+  seed?: number
+  surfaceAssetRef?: SurfaceAssetRefV2
+}
 
 export type ExcavationCeilingV2 =
   | { kind: 'natural' | 'flat' }
@@ -150,6 +170,7 @@ export interface AudienceSceneV2 {
   readonly audience: Audience
   readonly environment: EnvironmentV2
   readonly floors: readonly WorldViewV2[]
+  readonly escarpments?: readonly EscarpmentV2[]
   readonly excavations: readonly TerrainExcavationV2[]
   readonly enclosures: readonly EnclosureV2[]
   readonly cameraViewpoints: readonly CameraViewpointV2[]
@@ -183,11 +204,16 @@ export interface SpatialSurfaceHitV2 {
   floorId?: Id
   entityId?: Id
   spaceId?: Id
+  supportElevationMm?: number
 }
 
 export interface SolidIntervalV2 {
   bottomElevationMm: number
   topElevationMm: number
+  bottomNormal?: SpatialNormalV2
+  topNormal?: SpatialNormalV2
+  bottomCliffId?: Id
+  topCliffId?: Id
   bottom: SpatialSurfaceKindV2
   top: SpatialSurfaceKindV2
   floorId?: Id

@@ -60,10 +60,11 @@ async function marketBunting(w: Layout) {
 
 export default async function compose(id: string, title: string) {
   const w = new Layout(id, title, 'fairytale-riverside', 'bright', 104, 88, '镜湖 · 柳堤', 2419)
+  w.doc.relations = { enabled: false, spatialVersion: 2 }
   const env = w.doc.environment
   env.sky = {
     cloudShape: 'soft', horizonMist: { nearMm: 52000, farMm: 234000, color: '#dae6ed' },
-    lowClouds: [{ baseElevationMm: 14800, thicknessMm: 3600, coverage: .45, opacity: .38, scaleMm: 18800, seed: 253 },
+    lowClouds: [{ baseElevationMm: 4100, thicknessMm: 2000, coverage: .36, opacity: .14, scaleMm: 18800, seed: 253 },
     { baseElevationMm: 28800, thicknessMm: 5100, coverage: .3, opacity: .29, scaleMm: 24000, seed: 758 }]
   }
   env.landscape = { ...env.landscape!, horizon: 'mountains', reliefStrength: 1.2 }
@@ -117,16 +118,18 @@ export default async function compose(id: string, title: string) {
   w.relief((x, y) => 4.6 * Math.min(1, Math.max(0, (32.88 - y) / 9.86)) * smooth(30, 37, x) * smooth(68, 58, x) +
     .65 * smooth(66, 73, x) * smooth(38, 20, y))
   const coast: XY[] = [[26, 26], [28, 19], [32, 16], [32, 12], [41, 10], [47, 6], [56, 7], [59, 10], [68, 10], [72, 14],
-  [71, 18], [77, 22], [76, 27], [79, 31], [74, 34], [73, 39], [67, 40], [66, 43], [57, 43], [54, 46], [47, 44], [41, 45],
-  [39, 42], [32, 41], [31, 36], [25, 34], [27, 30]]
-  const island = (outline: XY[], depth: number, seed: number) => w.area('ground-grass', outline, {
+  [71, 18], [77, 22], [76, 27], [79, 31], [74, 34], [73, 39], [67, 40], [66, 43], [57, 43], [54.43, 46.5], [46.54, 44.45],
+  [41.8, 45.25], [37.7, 42.3], [32.4, 41.15], [31, 36], [25, 34], [27, 30]]
+  // Break the long south-facing facet beneath the market. Keep the
+  // waterfall's lip fixed and leave more bare rock on the outer islands.
+  const island = (outline: XY[], depth: number, seed: number, rootDensity: number) => w.area('ground-grass', outline, {
     groundSupport: {
-      mode: 'auto', profile: 'weathered', depthMm: mm(depth), rootDensity: .56, seed
+      mode: 'auto', profile: 'weathered', shell: 'contour', depthMm: mm(depth), rootDensity, seed
     }
   })
-  const crown = island(coast, 17.7, 131)
-  island(oval(13.6, 32.6, 9.1, 8, 20, .15), 8.9, 7)
-  island(oval(90, 24, 8.5, 7.1, 19, .23), 10.8, 24)
+  const crown = island(coast, 18.6, 153, .74)
+  island(oval(13.6, 32.6, 9.1, 8, 20, .15), 8.9, 7, .49)
+  island(oval(90, 24, 8.5, 7.1, 19, .23), 10.8, 24, .44)
   w.area('water-stream', [[63, 25], [65, 23], [68, 24], [70, 27], [68.5, 31], [66.2, 35], [65, 39], [65, 43.3],
   [60.2, 43.3], [60.2, 38], [61.8, 34], [63.8, 30], [62, 28]], {
     elevationMm: 21400, spaceId: crown.id, fluid: {
@@ -199,9 +202,9 @@ export default async function compose(id: string, title: string) {
   w.floor = sky
   w.pose('01 远望 · 镜湖云城', [49.8, 87.5, 4.15], [49.55, 28, 16.7], 62, undefined, { floorId: sky.id })
   w.floor = w.base
-  w.pose('02 柳堤 · 瀑声', [58, 75.16, 2.06], [56.1, 34, 12.3], 64, [58, 75.16, .57])
+  w.pose('02 柳堤 · 瀑声', [58, 75.16, 2.06], [52.55, 34, 11.2], 66, [58, 75.16, .57])
   w.floor = sky
-  w.pose('03 市集 · 登星阶', [49, 38.7, 23.65], [49, 16, 31.4], 67, [49, 38.7, 22], { spaceId: crown.id })
+  w.pose('03 市集 · 登星阶', [49, 38.7, 23.65], [49, 16, 34.35], 64, [49, 38.7, 22], { spaceId: crown.id })
   w.floor = w.base
   w.pose('04 仰望 · 岩底银练', [58.8, 63.1, 1.7], [54.1, 34.8, 16.65], 74)
   return w.doc

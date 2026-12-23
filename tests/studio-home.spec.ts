@@ -59,9 +59,10 @@ test('keeps Maps home, Token home and blank maps within their on-demand loading 
       expect(bundles.length, 'Initial JS and CSS requests').toBeLessThanOrEqual(4)
       // Measure gzipped bodies consistently even when Vite Preview serves them uncompressed.
       const bytes = await totalResponseBytes(bundles, 'gzip')
-      expect(bytes, 'Initial JS and CSS gzip bytes').toBeLessThan(115 * 1024)
-      expect(bytes - 110_867, 'Gzip growth from the previous home page').toBeLessThan(819)
-      expect(await totalResponseBytes(responsesMatching(mapThumbnails)), 'Map showcase WebP bytes').toBeLessThan(180_000)
+      // Report every budget result and continue checking the loading transitions even when a budget fails the test.
+      expect.soft(bytes, 'Initial JS and CSS gzip bytes').toBeLessThan(115 * 1024)
+      expect.soft(bytes - 110_867, 'Gzip growth from the previous home page').toBeLessThan(819)
+      expect.soft(await totalResponseBytes(responsesMatching(mapThumbnails)), 'Map showcase WebP bytes').toBeLessThan(180_000)
     }
     expect(requests.filter(path => tokenThumbnails.test(path) || homeDeferred.some(pattern => pattern.test(path))),
       'Deferred requests on Maps home').toEqual([])

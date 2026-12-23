@@ -3,14 +3,15 @@ import type {
 } from '@sceneweave/core'
 
 export const spatialSections = {
-  floor: '楼层与地表', excavation: '凿岩掏洞', enclosure: '透明围护', ocean: '海平面', sky: '天空与远景', camera: '故事机位',
+  floor: '楼层与地表', escarpment: '立体崖壁', excavation: '凿岩掏洞', enclosure: '透明围护', ocean: '海平面', sky: '天空与远景', camera: '故事机位',
 } as const
 
 export interface SpatialTool {
   section: keyof typeof spatialSections
   id?: Id
   hostId?: Id
-  drawing?: 'cut' | 'tunnel' | EnclosureShapeV2['kind'] | 'geodesic'
+  station?: number
+  drawing?: 'cut' | 'tunnel' | 'cliff' | EnclosureShapeV2['kind'] | 'geodesic'
   points?: PointMm[]
 }
 

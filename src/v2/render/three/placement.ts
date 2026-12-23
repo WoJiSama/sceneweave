@@ -90,7 +90,7 @@ function placementAt(view: WorldViewV2, point: THREE.Vector3, kind: PropPlacemen
   const worldElevationMm = selectedRoom?.elevationMm ?? Math.round(surfaceElevationMm)
   // The prop adapter adds terrain height to floor-relative elevation for outdoor props.
   const elevationMm = terrain && !room && !site
-    ? view.floor.elevationMm + Math.round(surfaceElevationMm - terrain.getGroundHeightAt(positionMm.x / 1000, positionMm.y / 1000) * 1000)
+    ? view.floor.elevationMm + Math.round(surfaceElevationMm - terrain.getGroundHeightAt(positionMm.x / 1000, positionMm.y / 1000, undefined, worldElevationMm) * 1000)
     : worldElevationMm
   return { placement: { kind, positionMm, elevationMm, worldElevationMm, roomId: room?.id, targetId, rotationDeg,
     ...(site !== undefined && { site }) } }

@@ -85,12 +85,12 @@ export function spatialEdit(a: Context, b: Context, floorId: string) {
     // Local cuts only subtract rock inside their footprint. Explicit space
     // references still need checking, as do activation and removal of a host.
     const probe = new THREE.Vector3()
-    for (const { positionMm: point, spaceId } of main.props) {
+    for (const { positionMm: point, spaceId, supportElevationMm } of main.props) {
       if (columns?.length && !spaceId) {
         probe.set(point.x / 1000, 0, point.y / 1000)
         if (!columns.some(column => column.containsPoint(probe))) continue
       }
-      if (old.groundAt(floorId, point, spaceId) !== next.groundAt(floorId, point, spaceId)) return
+      if (old.groundAt(floorId, point, spaceId, supportElevationMm) !== next.groundAt(floorId, point, spaceId, supportElevationMm)) return
     }
     return 'terrain'
   }

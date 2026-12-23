@@ -26,7 +26,7 @@ import { packIdPattern, packModelPath } from './pack-assets.js'
 import { assertSafeJsonKeys } from './safe-json.js'
 import { distancePointToSegmentMm, WALL_SNAP_MM } from './topology.js'
 import { visualsSchema } from './visuals.js'
-import { groundSupportSchema, spatialElevation, spatialEnvironmentFields, spatialWorldFields } from './spatial/schema.js'
+import { escarpmentsSchema, floatingShellSchema, groundSupportSchema, spatialElevation, spatialEnvironmentFields, spatialWorldFields } from './spatial/schema.js'
 import { checkSpatialReferences, protectSpatialVersion } from './spatial/validation.js'
 import { MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, OPENING_STYLE_KINDS,
   type Id, type OpeningAssetRefV2, type SurfaceAssetRefV2, type WorldDocumentV2,
@@ -61,7 +61,7 @@ const propCategory = z.enum([
 export const nameOriginSchema = z.enum(['catalog', 'generated', 'custom'])
 export const districtGenerationPacksSchema = z.strictObject({ buildings: id.optional(), props: id.optional(), surfaces: id.optional() })
 const onFloor = { id, floorId: id }
-const layerable = { ...onFloor, layerId: id.optional(), spaceId: id.optional() }
+const layerable = { ...onFloor, layerId: id.optional(), spaceId: id.optional(), supportElevationMm: spatialElevation.optional() }
 export const userLayerSchema = z.object({ id, name: z.string().min(1).max(80), order: mm, visible: z.boolean(), locked: z.boolean(), assemblyId: id.optional() })
 const boundsMm = z.object({ x: mm, y: mm, width: mm.nonnegative(), height: mm.nonnegative() })
 const mapRegionSchema = z.object({
@@ -183,6 +183,7 @@ const floorSchema = z.object({
   visibility: visibility.optional(), terrainDomain: z.enum(['continuous', 'patches', 'none']).optional(), surfaceHostFloorId: id.optional(),
   id, name: z.string(), index: mm, elevationMm: mm, boundsMm, underlay: underlaySchema.optional(),
   heightfield: terrainHeightfieldSchema.optional(), terrainLandforms: terrainLandformsSchema.optional(),
+  floatingShell: floatingShellSchema.optional(),
   implicitWaterLevel: z.enum(['inset', 'bed']).optional(),
   nature: naturalSurfaceSchema.optional(), environmentPaint: environmentPaintSchema.optional(),
 })
@@ -329,7 +330,7 @@ export const roomFusionModeSchema = z.enum(['open-merge', 'party-door', 'exterio
 
 export const worldRelationsConfigSchema = z.strictObject({
   enabled: z.boolean(),
-  spatialVersion: z.literal(1).optional(),
+  spatialVersion: z.union([z.literal(1), z.literal(2)]).optional(),
   autoBridge: z.boolean().optional(),
   autoArchway: z.boolean().optional(),
   autoRoadDoor: z.boolean().optional(),
@@ -639,6 +640,7 @@ const districtSchema = z.strictObject({
 
 const worldFields = z.object({
   ...spatialWorldFields,
+  escarpments: escarpmentsSchema(surfaceAssetRefSchema),
   format: z.literal('sceneweave-world'), schemaVersion: z.literal(2), id, name: z.string(), packId: id,
   grid: tacticalGridSchema.optional(),
   layers: z.array(userLayerSchema).max(4096).refine(layers => layers.filter(layer => !layer.assemblyId).length <= 64).optional(),

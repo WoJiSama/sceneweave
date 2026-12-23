@@ -11,7 +11,7 @@ import { surfaceNoiseTexture, surfaceWaterDetails, surfaceWaterTexture, type Sur
 export { surfaceWaterDetails, type SurfaceWaterDetails } from './surface-detail-textures.js'
 
 type SurfaceSettings = ReturnType<typeof resolveVisuals>['surface']
-type SurfaceFrame = Pick<EffectFrame, 'quality' | 'purpose' | 'fast'>
+type SurfaceFrame = Pick<EffectFrame, 'quality' | 'purpose' | 'fast' | 'detailScale'>
 
 export interface SurfaceDetailOptions {
   kind: SurfaceDetailKind
@@ -85,7 +85,7 @@ export function setSurfaceDetailWater(tracker: ResourceTracker, view: WorldViewV
 
 const shoreSources = new WeakMap<SurfaceWaterDetails, THREE.DataTexture['source']>()
 
-function frameUniform(tracker: ResourceTracker, quality: ThreeQuality = 'high') {
+export function frameUniform(tracker: ResourceTracker, quality: ThreeQuality = 'high') {
   let state = frames.get(tracker)
   if (!state) {
     state = { value: new THREE.Vector4(quality === 'balanced' ? .55 : 1, 1, 0, 0) }
@@ -97,7 +97,7 @@ function frameUniform(tracker: ResourceTracker, quality: ThreeQuality = 'high') 
 /** Fast viewport gestures skip microdetail branches. Captures and export keep full detail. */
 export function setSurfaceDetailFrame(tracker: ResourceTracker, frame: SurfaceFrame, settings?: SurfaceSettings) {
   const state = frameUniform(tracker)
-  state.value.x = frame.purpose !== 'viewport' ? 1 : frame.fast ? 0 : frame.quality === 'balanced' ? .55 : 1
+  state.value.x = frame.purpose !== 'viewport' ? 1 : frame.fast ? 0 : Math.min(frame.quality === 'balanced' ? .55 : 1, frame.detailScale ?? 1)
   if (settings) setSurfaceDetailSettings(tracker, settings)
 }
 
@@ -214,9 +214,9 @@ if (swDetailFrame.x > 0.0) {
     relief = (grainNoise - 0.5) * 0.62 + (stripe - 0.5) * 0.38;
   }
   float effective = swDetailFrame.x * swDetailRecipe.w;
-  float up = steepness.y;
+  float up = clamp((normal * mat3(viewMatrix)).y, 0.0, 1.0);
   float cliff = terrain * (1.0 - smoothstep(0.53,0.76,up));
-  float band = 0.5 + 0.5 * sin(swDetailWorld.y * 18.0 + weather * 3.1);
+  float band = mix(weather, grain.a, 0.2);
   float crease = (1.0 - smoothstep(0.04,0.31,grain.g)) * (0.25 + 0.75 * band);
   float groundLine = swDetailWorld.y - swDetailPlacement.x;
   float capillary = (1.0 - smoothstep(0.10, 0.68 + weather * 0.35, groundLine))
@@ -230,6 +230,7 @@ if (swDetailFrame.x > 0.0) {
     * swDetailRecipe.y * (0.78 + swDetailFrame.z + swDetailFrame.w * 0.25),0.0,1.0);
   float mottling = smoothstep(0.48,0.81,weather + grain.r * 0.12);
   float moss = clamp((wet * 1.12 + cliff * crease * 0.5) * mottling * swDetailRecipe.z,0.0,1.0);
+  moss *= smoothstep(0.0,0.38,up);
   float oxide = max(ceramic, metalnessFactor * 0.72) * swDetailRecipe.y
     * smoothstep(0.63,0.91,weather + grain.r * 0.24);
   float mineral = (grain.r - 0.5) * 0.62 + (weather - 0.5) * 0.38;
@@ -241,9 +242,7 @@ if (swDetailFrame.x > 0.0) {
   float firing = (weather - 0.5) * 0.72 + (grain.a - 0.5) * 0.28;
   paint *= 1.0 + ceramic * firing * (swDetailRecipe.x * 0.34 + swDetailRecipe.y * 0.66)
     * vec3(0.22,0.025,-0.23);
-  float luminance = dot(paint, vec3(0.2126,0.7152,0.0722));
-  vec3 strata = mix(vec3(luminance * (0.62 + 0.38 * band)), paint, 0.32);
-  paint = mix(paint, strata, cliff * swDetailRecipe.x * (0.56 + crease * 0.28));
+  paint *= 1.0 + cliff * swDetailRecipe.x * (0.09 * (band - 0.5) - 0.045 * crease);
   paint *= 1.0 - wet * vec3(0.31,0.34,0.37);
   paint = mix(paint, swDetailMoss * (0.6 + 0.65 * band), min(0.64,moss + oxide * 0.28));
   diffuseColor.rgb = mix(diffuseColor.rgb,paint,effective);

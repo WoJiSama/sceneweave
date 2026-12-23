@@ -57,6 +57,38 @@ function snapshot(group: THREE.Group) {
 }
 
 describe('recipe air emitters', () => {
+  it('uses isolated one-point buffers and preserves the live materials on release', () => {
+    const { camera } = setup()
+    const air = new SceneAirEffects()
+    const before = snapshot(air.group)
+    const samples = air.prepareWarmup(camera)
+    try {
+      expect(samples.group.parent).toBeNull()
+      const releases = samples.group.children.map((child, i) => {
+        const points = child as THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial>
+        const live = air.group.children[i] as typeof points
+        expect(points).toBeInstanceOf(THREE.Points)
+        expect(points.material).toBe(live.material)
+        expect(points.material.blending).toBe(i === 0 ? THREE.NormalBlending : THREE.AdditiveBlending)
+        expect(points.geometry).not.toBe(live.geometry)
+        expect(points.geometry.drawRange).toEqual({ start: 0, count: 1 })
+        for (const [name, size] of [['position', 3], ['tint', 3], ['traits', 4]] as const) {
+          expect(points.geometry.getAttribute(name)).toMatchObject({ itemSize: size, count: 1 })
+        }
+        return { geometry: vi.spyOn(points.geometry, 'dispose'), live: vi.spyOn(live.material, 'dispose') }
+      })
+      samples.dispose()
+      for (const { geometry, live } of releases) {
+        expect(geometry).toHaveBeenCalledOnce()
+        expect(live).not.toHaveBeenCalled()
+      }
+      expect(samples.group.children).toHaveLength(0)
+      expect(air.group.visible).toBe(false)
+      expect(snapshot(air.group)).toEqual(before)
+      expect(air.count).toBe(0)
+    } finally { air.dispose() }
+  })
+
   it('uses the actual chimney marker and keeps public emitters present for an unobstructed player', () => {
     const { base, camera, wind, model, vents } = setup()
     const air = new SceneAirEffects()

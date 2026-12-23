@@ -150,7 +150,7 @@ export function spatialDocument(doc: WorldDocumentV2, audience: Audience, concea
   const floors = visibleAudienceFloors(doc, audience)
   const floorIds = new Set(floors.map(floor => floor.id))
   const spaces = new Map([...doc.terrainAreas.filter(area => area.kind === 'ground'),
-    ...doc.excavations ?? [], ...doc.enclosures ?? []].map(space => [space.id, space]))
+    ...doc.excavations ?? [], ...doc.enclosures ?? [], ...doc.escarpments ?? []].map(space => [space.id, space]))
   const access = new Map<Id, boolean>()
   function accessible(entity: Member): boolean {
     if (!floorIds.has(entity.floorId) || concealed?.has(entity.id)) return false
@@ -199,6 +199,7 @@ export function spatialDocument(doc: WorldDocumentV2, audience: Audience, concea
     floors: floors.map(floor => floor.terrainDomain === 'patches'
       && doc.terrainAreas.some(area => surfacePatch(area, floor.id) && !published(area))
       ? publicPatches(floor, terrainAreas.filter(area => surfacePatch(area, floor.id))) : floor),
+    escarpments: doc.escarpments?.filter(published),
     excavations: doc.excavations?.filter(item => published(item) && floorIds.has(item.terrainFloorId)),
     enclosures: doc.enclosures?.filter(published), cameraViewpoints, opening3D, rooms, terrainAreas,
     buildings: doc.buildings.filter(accessible),

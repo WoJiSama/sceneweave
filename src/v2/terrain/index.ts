@@ -1,4 +1,5 @@
 export * from './geology.js'
+export { migrateFloatingShells } from './floating-shell-migration.js'
 export * from './spatial-query.js'
 export { rockVertexIndex, rockEdgeIndex, unpairedRockEdges } from './excavation-weld.js'
 export { resolveWalkArrival } from './walk-arrival.js'

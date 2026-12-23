@@ -1,11 +1,14 @@
 import {
   createGroundSamplerMm, excavationArchProfile, excavationTopMm, getFluidSurfaceElevationMm, isLayerHidden, resolveFluidSettings,
-  type BoundsMm, type Id, type PointMm, type SolidIntervalV2, type SpatialSurfaceHitV2,
+  type BoundsMm, type SpatialNormalV2, type SpatialSurfaceKindV2, type Id, type PointMm, type SolidIntervalV2, type SpatialSurfaceHitV2,
   type TerrainExcavationV2, type WorldViewV2,
 } from '@sceneweave/core'
 import { terrainRange } from './analysis.js'
 import { fluidRing, overlaps, pointBounds, spatialIndex } from './fluid-geometry.js'
-import { groundPatches, type GroundPatch, type SupportLevel } from './floating.js'
+import type { GeologyFacetV2 } from './excavation-mesh.js'
+import { escarpmentPanels, heightOn, normalOf, triangleBounds } from './escarpment.js'
+import { groundPatches, prepareShell, type GroundPatch, type SupportLevel } from './floating.js'
+import type { FloatingShell } from './floating-shell.js'
 
 export const epsilonMm = 1e-6
 export type Height = (p: PointMm) => number
@@ -104,7 +107,83 @@ function heightGrid(view: WorldViewV2, sample: Height) {
   return { xs, ys, step, point, heightAt, plane, level }
 }
 
-export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: SupportLevel) {
+// A long contour chord can cross a channel between its two endpoints.
+// Bound the difference of both affine surfaces at all overlap vertices.
+// Lower the shared contour knots only where necessary. No regular grid
+// vertices are added to the island, even along an oblique river mouth.
+function fitShellUnderSurface(shell: FloatingShell, grid: ReturnType<typeof heightGrid>, depth: number,
+  below: SupportLevel, free: (face: GeologyFacetV2) => boolean) {
+  const { xs, ys, point, heightAt } = grid
+  function requiredDrop(face: GeologyFacetV2, checkClearance = false) {
+    const { a, b, c } = face
+    const box = triangleBounds(face)
+    const x0 = gridCell(xs, box.x), x1 = gridCell(xs, box.x + box.width)
+    const y0 = gridCell(ys, box.y), y1 = gridCell(ys, box.y + box.height)
+    const max = Math.max(a.elevationMm, b.elevationMm, c.elevationMm) + 20
+    const sample = heightOn(face)
+    let lower = 0
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const i = y * xs.length + x, k = i + xs.length
+      if (!checkClearance && Math.min(heightAt(i), heightAt(i + 1), heightAt(k), heightAt(k + 1)) >= max) continue
+      for (const indices of [[i, i + 1, k + 1], [i, k + 1, k]]) {
+        let poly: PointMm[] = [a, b, c]
+        for (let side = 0; side < 3 && poly.length; side++) {
+          const start = point(indices[side]), end = point(indices[(side + 1) % 3])
+          const edge = (p: PointMm) => (end.x - start.x) * (p.y - start.y) - (end.y - start.y) * (p.x - start.x)
+          const next: PointMm[] = []
+          for (let j = 0; j < poly.length; j++) {
+            const u = poly[j], v = poly[(j + 1) % poly.length], du = edge(u), dv = edge(v)
+            if (du >= 0) next.push(u)
+            if (du * dv < 0) next.push({ x: u.x + (v.x - u.x) * du / (du - dv), y: u.y + (v.y - u.y) * du / (du - dv) })
+          }
+          poly = next
+        }
+        const top = grid.plane(i, indices[1] === k + 1)
+        for (const p of poly) {
+          const z = sample(p), surface = top(p)
+          if (checkClearance && (z < surface - depth - epsilonMm ||
+            z < (below(p, surface, grid.step * Math.SQRT2) ?? -Infinity) + 2200 - epsilonMm)) return Infinity
+          lower = Math.max(lower, z + 20 - surface)
+        }
+      }
+    }
+    return lower
+  }
+  // Fit the original knots first. A neighbouring channel can lower a shared
+  // knot, invalidating a previously safe diagonal and its dihedral angle.
+  const adjusted = new Set<PointMm>()
+  for (const face of shell.beforeFlips ?? shell.faces) {
+    const lower = requiredDrop(face)
+    if (lower > epsilonMm) for (const p of [face.a, face.b, face.c]) {
+      p.elevationMm -= lower
+      adjusted.add(p)
+    }
+  }
+  // Check both triangulations against mines and the complete overlap grid.
+  // Reject locally if the new interpolation would need any further fitting.
+  return shell.protect?.(face => adjusted.has(face.a) || adjusted.has(face.b) || adjusted.has(face.c)
+    || !free(face) || requiredDrop(face, true) > epsilonMm) ?? shell
+}
+
+export interface BedPlane {
+  kind: SpatialSurfaceKindV2
+  value: Height
+  normal: SpatialNormalV2
+  entityId?: Id
+  spaceId?: Id
+  cliffId?: Id
+  face?: GeologyFacetV2
+}
+export interface BedSpan { bottom?: BedPlane; top: BedPlane }
+
+function incline(point: PointMm, height: Height, sign: number): SpatialNormalV2 {
+  const h = height(point)
+  const dx = h - height({ x: point.x + 1, y: point.y }), dy = h - height({ x: point.x, y: point.y + 1 })
+  const s = sign / Math.hypot(dx, dy, 1)
+  return { x: dx * s, y: dy * s, z: s }
+}
+
+export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: SupportLevel, legacySupportRisk?: (b: BoundsMm, minimum: number, maximum: number) => boolean) {
   const { floor, boundsMm } = view
   const patchy = floor.terrainDomain === 'patches'
   const patches = patchy ? groundPatches(view, below) : []
@@ -112,24 +191,67 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
   const cuts = cavities.filter(c => c.cavity.terrainFloorId === floor.id)
   const cavityIndex = spatialIndex(cuts, cut => cut.ring.bounds)
   const spaceIds = new Set(cavities.map(c => c.cavity.id))
-  const rooms = view.rooms.filter(r => !(r.spaceId && spaceIds.has(r.spaceId)) && !isLayerHidden(view.layers, r.layerId))
+  const rooms = view.rooms.filter(r => r.supportElevationMm === undefined && !(r.spaceId && spaceIds.has(r.spaceId)) && !isLayerHidden(view.layers, r.layerId))
   const terrainAreas = view.terrainAreas.filter(a => !(a.spaceId && spaceIds.has(a.spaceId)) && !isLayerHidden(view.layers, a.layerId))
     .map(area => area.kind === 'water' && (patchy || cuts.length || view.environment.landscape?.baseFloorId === floor.id)
       ? { ...area, elevationMm: Math.min(area.elevationMm, getFluidSurfaceElevationMm(view, area) - resolveFluidSettings(area).depthMm) }
       : area)
   const sample = createGroundSamplerMm({ ...view, rooms, terrainAreas })
   const grid = heightGrid(view, sample)
+  const cliffs = (view.escarpments ?? []).filter(c => c.floorId === floor.id &&
+    (view.audience !== 'player' || c.visibility === 'public') && !isLayerHidden(view.layers, c.layerId))
+  const supported = patchy ? cliffs.filter(c => patches.some(p => c.spaceId && p.sourceAreaIds?.includes(c.spaceId))) : cliffs
+  const relief = escarpmentPanels(supported, grid.level)
+  const { min, max } = terrainRange(floor.heightfield)
+  let lowBed = floor.elevationMm + min, highBed = floor.elevationMm + max
+  for (const a of [...rooms, ...terrainAreas]) {
+    lowBed = Math.min(lowBed, a.elevationMm)
+    highBed = Math.max(highBed, a.elevationMm)
+  }
+  for (const patch of patches) {
+    // Existing tunnels and narrow lower decks must keep their exact headroom.
+    // Only new shells or safe old islands opt into a change of physical shape.
+    const b = patch.rings[0].bounds
+    const risk = cavityIndex.search(b, () => true) || legacySupportRisk?.(b, lowBed - patch.maxDepthMm, highBed)
+    const shell = prepareShell(patch, grid.level, risk)
+    if (shell) patch.shell = fitShellUnderSurface(shell, grid, patch.maxDepthMm, below, free)
+  }
+
+  // Keep broad, untouched surfaces in their own BVH. A mine only splits
+  // triangles it actually reaches. The remaining shell keeps its original
+  // topology even when a different part of the island is excavated.
+  const broad = new Set<GeologyFacetV2>()
+  function free(face: GeologyFacetV2) {
+    const bounds = triangleBounds(face)
+    const lo = Math.min(face.a.elevationMm, face.b.elevationMm, face.c.elevationMm)
+    const hi = Math.max(face.a.elevationMm, face.b.elevationMm, face.c.elevationMm)
+    return !cavityIndex.search(bounds, ({ cavity: c }) => hi >= c.bottomElevationMm &&
+      lo <= c.bottomElevationMm + c.clearHeightMm + (c.ceiling?.kind === 'arch' ? c.ceiling.riseMm : 0))
+  }
+  for (const patch of patches) for (const face of patch.shell?.faces ?? []) {
+    if (free(face) && !relief.index.search(triangleBounds(face), () => true)) broad.add(face)
+  }
+  if (!patchy) for (const { face, level, bounds: b } of relief.panels) {
+    if (!level || face.kind !== 'rock' || !free(face)) continue
+    if (b.x >= boundsMm.x && b.y >= boundsMm.y && b.x + b.width <= boundsMm.x + boundsMm.width
+        && b.y + b.height <= boundsMm.y + boundsMm.height) broad.add(face)
+  }
+  const broadIndex = spatialIndex([...broad], triangleBounds)
 
   // Conservative bounds on exposed faces, including all foundation blends,
   // water beds, gallery floors and suspended bases. A horizontal sight line
   // far below a floating patch should never cause it to be meshed.
   let low = floor.elevationMm, high = low
   const include = (h: number) => { low = Math.min(low, h); high = Math.max(high, h) }
-  const { min, max } = terrainRange(floor.heightfield)
   include(floor.elevationMm + min)
   include(floor.elevationMm + max)
   for (const room of rooms) include(room.elevationMm)
   for (const area of terrainAreas) include(area.elevationMm)
+  for (const { face } of relief.panels) {
+    include(face.a.elevationMm)
+    include(face.b.elevationMm)
+    include(face.c.elevationMm)
+  }
   if (patchy) low -= patches.reduce((depth, p) => Math.max(depth, p.maxDepthMm), 0)
   else for (const cut of cuts) low = Math.min(low, cut.bottom())
 
@@ -141,60 +263,84 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
     return match
   }
 
-  function intervals(p: PointMm, stage: 'host' | 'excavated' = 'excavated'): SolidIntervalV2[] {
+  // A vertical line crosses the oriented panels in height order. Coplanar
+  // neighbours can both own a station edge; emit its transition only once.
+  function column(p: PointMm, stage: 'host' | 'excavated' = 'excavated'): BedSpan[] {
     if (!overlaps(boundsMm, pointBounds(p))) return []
     const patch = patchAt(p)
-    if (patchy && !patch) return []
-    const top = grid.level(p)
-    const base = patch ? grid.level(p, patch) : -Infinity
-    const first: SolidIntervalV2 = {
-      floorId: floor.id, bottomElevationMm: base, topElevationMm: top,
-      bottom: patch?.suspendedAt(p, top) ? 'floating-rock' : 'rock', top: 'ground',
-      ...(patch && { entityId: sample.areaAt(p)?.id ?? patch.areaId, bottomEntityId: patch.areaId }),
+    if (patchy && !patch && !relief.panels.length) return []
+    const { xs, ys } = grid
+    const col = gridCell(xs, p.x), row = gridCell(ys, p.y)
+    const lower = (p.y - ys[row]) * (xs[col + 1] - xs[col]) >= (p.x - xs[col]) * (ys[row + 1] - ys[row])
+    const index = row * xs.length + col
+    const level = grid.plane(index, lower)
+    const owner = sample.areaAt(p)?.id ?? patch?.areaId
+    const panels = relief.panels.length ? relief.at(p) : []
+    let bottom: BedPlane | undefined
+    if (patch) {
+      const tri = patch.shell?.faceAt(p)
+      const value = tri ? heightOn(tri) : grid.plane(index, lower, patch)
+      bottom = { kind: patch.suspendedAt(p, level(p)) ? 'floating-rock' : 'rock',
+        value, face: tri, entityId: patch.areaId, normal: tri ? normalOf(tri) : incline(p, value, -1) }
     }
-    if (!cuts.length || stage === 'host') return [first]
+    const solids: BedSpan[] = []
+    let inside = true
+    for (const panel of panels) {
+      const positive = panel.normal.z > 0
+      if (inside !== positive) continue
+      const { kind, cliffId, entityId } = panel.face
+      const get = panel.level!
+      const end: BedPlane = { value: get, face: panel.face, normal: panel.normal, kind, entityId: entityId ?? owner, cliffId }
+      if (positive) {
+        if (bottom ? bottom.value(p) < get(p) - epsilonMm : !patchy) solids.push({ bottom, top: end })
+      } else if (!bottom || bottom.value(p) < get(p)) bottom = end
+      inside = !inside
+    }
+    if (!panels.length && (!patchy || patch)) {
+      solids.push({ bottom, top: { value: level, kind: 'ground', entityId: owner, normal: incline(p, level, 1) } })
+    }
+    if (!cuts.length || stage === 'host') return solids
     const active: Cavity[] = []
     cavityIndex.search(pointBounds(p), cut => {
       if (cut.ring.contains(p)) active.push(cut)
     })
-    if (!active.length) return [first]
+    if (!active.length) return solids
     active.sort((a, b) => a.bottom() - b.bottom() || a.top(p) - b.top(p))
-    const spans: SolidIntervalV2[] = []
-    // Advancing the cursor over sorted voids subtracts their union. Crossing
-    // a finite rock base leaves an opening, not an artificial tunnel floor.
-    let start = base
-    let ceiling: Id | undefined
-    for (const cut of active) {
-      const end = cut.top(p)
-      if (end <= start + epsilonMm) continue
-      if (cut.bottom() >= top - epsilonMm) break
-      if (cut.bottom() > start + epsilonMm) spans.push({
-        floorId: floor.id, bottomElevationMm: start, topElevationMm: cut.bottom(), entityId: cut.cavity.id,
-        bottom: ceiling ? 'excavation-ceiling' : first.bottom, bottomEntityId: ceiling ?? first.bottomEntityId, top: 'excavation-floor',
-      })
-      start = end
-      ceiling = cut.cavity.id
-      if (start >= top - epsilonMm) return spans
+    const result: BedSpan[] = []
+    // Subtract the union of voids from each finite/infinite rock interval.
+    for (const span of solids) {
+      let base = span.bottom, start = base?.value(p) ?? -Infinity
+      const top = span.top.value(p)
+      for (const cut of active) {
+        const end = cut.top(p)
+        if (end <= start + epsilonMm) continue
+        if (cut.bottom() >= top - epsilonMm) break
+        const id = cut.cavity.id
+        if (cut.bottom() > start + epsilonMm) result.push({ bottom: base, top: {
+          kind: 'excavation-floor', value: cut.bottom, normal: { x: 0, y: 0, z: 1 }, entityId: id, spaceId: id,
+        } })
+        start = end
+        if (start >= top - epsilonMm) break
+        base = { kind: 'excavation-ceiling', value: cut.top, normal: incline(p, cut.top, -1), entityId: id, spaceId: id }
+      }
+      if (start < top - epsilonMm) result.push({ bottom: base, top: span.top })
     }
-    if (ceiling) spans.push({ ...first, bottomElevationMm: start, bottom: 'excavation-ceiling', bottomEntityId: ceiling })
-    else spans.push(first)
-    return spans
+    return result
+  }
+
+  function intervals(p: PointMm, stage: 'host' | 'excavated' = 'excavated'): SolidIntervalV2[] {
+    return column(p, stage).map(({ bottom, top }) => ({
+      floorId: floor.id, bottomElevationMm: bottom?.value(p) ?? -Infinity, topElevationMm: top.value(p),
+      bottom: bottom?.kind ?? 'rock', top: top.kind, topNormal: top.normal, bottomNormal: bottom?.normal,
+      entityId: top.entityId, bottomEntityId: bottom?.entityId, topCliffId: top.cliffId, bottomCliffId: bottom?.cliffId,
+    }))
   }
 
   function surface(p: PointMm): SpatialSurfaceHitV2 | undefined {
-    const span = intervals(p).at(-1)
-    if (!span) return
-    const { xs, ys } = grid
-    const col = gridCell(xs, p.x), row = gridCell(ys, p.y)
-    const lower = (p.y - ys[row]) * (xs[col + 1] - xs[col]) >= (p.x - xs[col]) * (ys[row + 1] - ys[row])
-    const level = grid.plane(row * xs.length + col, lower)
-    const flat = span.top === 'excavation-floor'
-    const dx = flat ? 0 : level(p) - level({ x: p.x + 1, y: p.y })
-    const dy = flat ? 0 : level(p) - level({ x: p.x, y: p.y + 1 })
-    const s = 1 / Math.hypot(dx, dy, 1)
-    return { pointMm: { x: p.x, y: p.y, elevationMm: span.topElevationMm }, floorId: floor.id, kind: span.top,
-      normal: { x: dx * s, y: dy * s, z: s },
-      ...(span.entityId && { entityId: span.entityId }), ...(flat && { spaceId: span.entityId }) }
+    const plane = column(p).at(-1)?.top
+    if (!plane) return
+    return { pointMm: { x: p.x, y: p.y, elevationMm: plane.value(p) }, floorId: floor.id, kind: plane.kind,
+      normal: plane.normal, ...(plane.entityId && { entityId: plane.entityId }), ...(plane.spaceId && { spaceId: plane.spaceId }) }
   }
 
   function candidates(bounds: BoundsMm) {
@@ -206,5 +352,5 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
   function intersectsCavity(bounds: BoundsMm) {
     return cavityIndex.search(bounds, () => true)
   }
-  return { floor, boundsMm, low, high, grid, cuts, patches, patchy, sample, intervals, surface, candidates, patchAt, intersectsCavity }
+  return { floor, boundsMm, low, high, grid, relief, broad, broadIndex, column, cuts, patches, patchy, sample, intervals, surface, candidates, patchAt, intersectsCavity }
 }
