@@ -1,4 +1,8 @@
 export * from './geology.js'
+export * from './rock-mass-types.js'
+export * from './rock-shape-contract.js'
+export { hasRockMassHosts, hasSteepHeightfieldHost } from './rock-mass-eligibility.js'
+export { compileRockMassPlan } from './rock-mass.js'
 export { migrateFloatingShells } from './floating-shell-migration.js'
 export * from './spatial-query.js'
 export { rockVertexIndex, rockEdgeIndex, unpairedRockEdges } from './excavation-weld.js'

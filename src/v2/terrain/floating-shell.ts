@@ -1,10 +1,11 @@
 import earcut, { flatten } from 'earcut'
 import clipping, { type MultiPolygon, type Pair, type Polygon } from 'polygon-clipping'
-import { projectFluidCenterlineSegmentMm, type BoundsMm, type PointMm, type WorldPointMm } from '@sceneweave/core'
+import type { BoundsMm, PointMm, WorldPointMm } from '@sceneweave/core'
 import type { GeologyFacetV2 } from './excavation-mesh.js'
 import { stitchFacets } from './excavation-weld.js'
-import { cross, difference, mix, mixPoint, pointBounds, spatialIndex, type FluidRing } from './fluid-geometry.js'
+import { clamp01, cross, difference, mix, mixPoint, pointBounds, spatialIndex, type FluidRing } from './fluid-geometry.js'
 import { normalOf } from './escarpment.js'
+import { islandMorphology, type IslandRoot } from './island-morphology.js'
 import { naturalNoise } from './natural-noise.js'
 
 export interface FloatingShell {
@@ -233,10 +234,82 @@ function improveBands(plan: readonly PlanFace[], faces: GeologyFacetV2[], depth:
   return result
 }
 
+// Bisect long interior edges on both incident faces in the same order.
+// No boundary, hole, collar or narrow-neck edge is split. This gives a
+// terminal fan enough shared knots for more than one rock spine, even on
+// a rectangular island whose inset bands have just four corners.
+function refineInterior(plan: readonly PlanFace[], extent: number, distance: (p: PointMm) => number) {
+  let faces = plan
+  const budget = Math.min(2900, plan.length + 600)
+  const edgeKey = (a: PointMm, b: PointMm) => [keyOf(a), keyOf(b)].sort().join('|')
+  for (let pass = 0; pass < 3 && faces.length + 2 <= budget; pass++) {
+    const candidates = new Map<string, { mid: WorldPointMm; length: number }>()
+    for (const { a, b, c } of faces) {
+      for (const [u, v] of [[a, b], [b, c], [c, a]]) {
+        const length = Math.hypot(u.x - v.x, u.y - v.y)
+        if (length < Math.max(240, extent * .24) || Math.min(distance(u), distance(v)) < extent * .29) continue
+        const key = edgeKey(u, v)
+        if (!candidates.has(key)) candidates.set(key, { length, mid: { x: (u.x + v.x) / 2, y: (u.y + v.y) / 2, elevationMm: 0 } })
+      }
+    }
+    if (!candidates.size) break
+    // Reserve two faces per edge, never exhaust the budget halfway
+    // through a pair. Dense coasts already have ample short edges.
+    const midpoints = new Map([...candidates].sort((a, b) => b[1].length - a[1].length).slice(0, (budget - faces.length) / 2))
+    const result: PlanFace[] = []
+    for (const face of faces) {
+      const { a, b, c } = face
+      const cuts = [[a, b], [b, c], [c, a]].flatMap(([u, v]) => {
+        const cut = midpoints.get(edgeKey(u, v))
+        return cut ? [{ u, v, ...cut }] : []
+      }).sort((p, q) => q.length - p.length)
+      if (!cuts.length) { result.push(face); continue }
+      const parts = [[a, b, c]]
+      for (const { u, v, mid } of cuts) {
+        const index = parts.findIndex(t => t.includes(u) && t.includes(v))
+        const [tri] = parts.splice(index, 1)
+        const other = tri[(tri.indexOf(v) + 1) % 3]
+        parts.push([u, mid, other], [mid, v, other])
+      }
+      for (const [a, b, c] of parts) result.push({ a, b, c, kind: 'floating-rock' })
+    }
+    faces = result
+  }
+  return faces
+}
+
+// Insert each root strictly inside a face. In the near-collinear case move
+// it a few percent into that triangle instead of splitting a shared edge
+// on only one side. Never mutate the cached, seed-independent plan.
+function pinRoots(plan: readonly PlanFace[], roots: readonly IslandRoot[]) {
+  const faces = plan.slice()
+  for (const { point } of roots) {
+    for (const [i, face] of faces.entries()) {
+      const [u, v] = barycentric(face, point)
+      if (Math.min(u, v, 1 - u - v) < -1e-9) continue
+      const { a, b, c } = face
+      const centre = { x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 }
+      const tip = { ...mixPoint(point, centre, Math.min(u, v, 1 - u - v) < .015 ? .045 : 0), elevationMm: 0 }
+      faces[i] = { a, b, c: tip, kind: face.kind }
+      faces.push({ a: b, b: c, c: tip, kind: face.kind }, { a: c, b: a, c: tip, kind: face.kind })
+      break
+    }
+  }
+  return faces
+}
+
 export function buildFloatingShell({ rings, depth, extent, seed, profile, areaId, cacheScope, base, suspendedAt }: ShellShape): FloatingShell {
-  const distances = spatialIndex(rings.flatMap(ring => ring.edges), edge => edge.bounds)
+  const morphology = islandMorphology(rings, seed)
+  const shallow = morphology.shallowness(depth)
+  const offsets = new Map<string, number>()
   function distance(p: PointMm) {
-    return distances.nearest(p, edge => projectFluidCenterlineSegmentMm(edge, p))?.separationMm ?? 0
+    const key = keyOf(p)
+    let d = offsets.get(key)
+    if (d === undefined) {
+      d = morphology.distance(p)
+      offsets.set(key, d)
+    }
+    return d
   }
   const vertices = new Map<string, WorldPointMm>()
   const lip = Math.max(20, Math.min(380, depth * .022))
@@ -254,23 +327,58 @@ export function buildFloatingShell({ rings, depth, extent, seed, profile, areaId
     }
     return 1
   }
+  const stations = [collar, ...bands.slice(0, -1).map(([t]) => extent * t)].filter((d, i) => !i || d > collar)
+  const original = contourPlan(rings, stations, distance, cacheScope)
+  const bevel = (d: number) => Math.min(1, d / collar) * Math.min(depth * .045, 420)
+  function originalSlope({ x, y }: PointMm, t: number) {
+    const lean = naturalNoise((x + y * .31) / 11300, (y - x * .18) / 7900, seed)
+    return relief(t) * (.97 - leanStrength / 2 + leanStrength * lean)
+  }
+  const thickness = (d: number, slope: number) => Math.min(depth, lip + bevel(d) + (depth - lip) * slope)
+  // Preserve the old shell's deepest fitted station as a hard lower bound.
+  // New vertices can redistribute volume laterally without spending more
+  // vertical clearance. 'base' still clips each vertex to local support.
+  let lowest = Infinity
+  const knots = new Set<string>()
+  for (const face of original) for (const p of [face.a, face.b, face.c]) {
+    const key = keyOf(p)
+    if (knots.has(key)) continue
+    knots.add(key)
+    const d = distance(p)
+    lowest = Math.min(lowest, base(p, thickness(d, originalSlope(p, Math.min(1, d / extent)))))
+  }
+  const plan = pinRoots(refineInterior(original, extent, distance), morphology.roots)
   function vertex(p: PointMm) {
     const { x, y } = p
     const key = keyOf(p)
     const previous = vertices.get(key)
     if (previous) return previous
-    const d = distance(p)
-    const lean = naturalNoise((x + y * .31) / 11300, (y - x * .18) / 7900, seed)
-    const core = Math.min(1, d / extent)
-    const slope = relief(core) * (.97 - leanStrength / 2 + leanStrength * lean)
-    const bevel = Math.min(1, d / collar) * Math.min(depth * .045, 420)
-    const elevationMm = base(p, Math.min(depth, lip + bevel + (depth - lip) * slope))
+    const d = distance(p), t = Math.min(1, d / extent)
+    // Transfer excess lip thickness into the bevel without moving any
+    // coastline or inset knot in plan. The short exposed seam follows the
+    // local fracture instead of becoming a straight 380 mm fascia.
+    const skin = 85 + 65 * naturalNoise(x / 3300, y / 3300, seed ^ 0x61c3)
+    const recess = clamp01((lip - 180) / 170) * (lip - skin) * clamp01(1 - d / collar)
+    // Scale the whole cone into the available clearance. Clipping the
+    // individual peaks at a common floor would turn them into a plateau.
+    const { inward, fraction } = morphology.sample(p, d)
+    const blend = Math.max(0, Math.min(1, (Math.max(t, inward) - .22) / .25))
+    const top = base(p, 20) + 20
+    const available = Math.min(depth, top - base(p, depth))
+    // A shallow plate needs extra recess beneath the primary peak. Its
+    // sculpted toe is off-axis and its supporting torso is much wider.
+    const shoulder = clamp01((fraction - .68) / .08)
+    const apex = clamp01((fraction - .81) / .175)
+    const support = .735 + .115 * shoulder - shallow * (.09 - .05 * shoulder + .09 * apex)
+    const limit = Math.min(support * available, .98 * (top - lowest))
+    const fitted = mix(thickness(d, originalSlope(p, t)) - recess, Math.max(20, limit * fraction), blend)
+    // Broad faces meet the excavator's rounded fragments at these knots.
+    // Snap the shared elevation once so both land in the same weld bucket.
+    const elevationMm = Math.ceil(base(p, Math.min(depth, fitted)) * 1e5) / 1e5
     const result = { x, y, elevationMm }
     vertices.set(key, result)
     return result
   }
-  const stations = [collar, ...bands.slice(0, -1).map(([t]) => extent * t)].filter((d, i) => !i || d > collar)
-  const plan = contourPlan(rings, stations, distance, cacheScope)
   const faces: GeologyFacetV2[] = plan.map(({ a, b, c }) => {
     const p = { x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 }
     return { a: vertex(a), b: vertex(b), c: vertex(c), kind: suspendedAt(p) ? 'floating-rock' : 'rock', entityId: areaId }

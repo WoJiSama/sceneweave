@@ -1,7 +1,8 @@
 import * as THREE from 'three'
 import { isLayerHidden, sameJsonValue, type PointMm, type SpatialQueryV2, type WorldPointMm, type WorldViewV2 } from '@sceneweave/core'
-import { bindGeologyToView, geologyForView, type RoofShelter } from '@sceneweave/terrain'
+import { bindGeologyToView, geologyForView, hasRockMassHosts, type RoofShelter } from '@sceneweave/terrain'
 import type { ThemePackLoadOptions } from './pack-context.js'
+import { bindRockMassScene } from './rock-mass-render.js'
 import { spatialRoofShelter } from './weather-shelter.js'
 
 type Context = NonNullable<ThemePackLoadOptions['spatial']>
@@ -30,10 +31,12 @@ export function spatialViews(view: WorldViewV2, context?: Context) {
     // The active layer owns the only copy of each mask and shell.
     const copy = { ...v, enclosures, privacyVolumes: [], privacyMasks: v.privacyMasks }
     bindGeologyToView(copy, geology)
+    bindRockMassScene(copy, scene)
     return copy
   }) : []
   const copy = { ...view, enclosures, ...(world && { privacyVolumes: [...scene.privacyVolumes] }) }
   bindGeologyToView(copy, geology)
+  bindRockMassScene(copy, scene)
   return { view: copy, siblings }
 }
 
@@ -49,6 +52,9 @@ export function spatialEdit(a: Context, b: Context, floorId: string) {
   const environment = !sameJsonValue(p.environment, q.environment)
   if (environment && (p.environment.globalWaterLevelMm !== q.environment.globalWaterLevelMm
     || p.environment.stageMode !== q.environment.stageMode || !sameJsonValue(p.environment.landscape, q.environment.landscape))) return
+  if ((!sameJsonValue(p.cameraViewpoints, q.cameraViewpoints) ||
+    environment && !sameJsonValue(p.environment.sky?.lowClouds, q.environment.sky?.lowClouds)) &&
+    (p.floors.some(hasRockMassHosts) || q.floors.some(hasRockMassHosts))) return
   const shells = !sameJsonValue(p.enclosures, q.enclosures)
   const cuts = !sameJsonValue(p.excavations, q.excavations)
   let props = false

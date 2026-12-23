@@ -28,6 +28,7 @@ import { batchPathParts } from './path-batches.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { matchRoadLandings, roadEdgeWidth, roadEndStations, roadLandings, type RoadJoin, type RoadJoins } from './road-landings.js'
+import { mountRockMasses } from './rock-mass-render.js'
 import { gridCutter, gridInterval, rectangularGround, sampledGroundContact } from './terrain-grid.js'
 import { finishBuild, type BuildSteps } from './build-steps.js'
 import { type PackResolver } from './pack-context.js'
@@ -1914,6 +1915,7 @@ export function* buildTerrainSteps(
   } else if (sampled && grid) {
     const contact = yield* buildSampledGround(group, view, ground, water, sampled, grid, tracker, surfaceTextureMode, joins, natural, needGrass,
       landHeight ?? sampled.getGroundHeightAt, meshes, pickPack)
+    mountRockMasses(group, view, undefined, pickPack, tracker, quality, surfaceTextureMode)
     roadSurface = contact?.road
     grassContact = contact?.grass ?? groundHeight
   } else {

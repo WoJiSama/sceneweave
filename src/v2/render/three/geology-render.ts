@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import {
   createEscarpmentProfile, createGroundSamplerMm, resolveFluidSettings, type EscarpmentV2,
-  type MaterialTriple, type PointMm, type TerrainAreaV2, type TerrainExcavationV2, type WorldPointMm, type WorldViewV2,
+  type AudienceSceneV2, type MaterialTriple, type PointMm, type TerrainAreaV2, type TerrainExcavationV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
 import { geologyForView, naturalNoise, rockEdgeIndex, unpairedRockEdges, usesNaturalSurfaceColor, type GeologyFacetV2, type GeologyTileV2 } from '@sceneweave/terrain'
 import { addMesh, meshGeometry, resolveSurfaceAssetMaterial, surfaceMaterial } from './architecture.js'
@@ -9,6 +9,7 @@ import type { SurfaceTextureMode } from './engine.js'
 import type { NaturalGround } from './natural-ground.js'
 import type { PackResolver } from './pack-context.js'
 import { rockNormals, weldTable, type RockFaceKind } from './rock-normals.js'
+import { mountRockMasses, type RockMassSurface } from './rock-mass-render.js'
 import { updateSurfaceNormals } from './surface-normals.js'
 import { hangingRoots } from './hanging-roots.js'
 import type { ThreeQuality } from './prop-adapter.js'
@@ -334,6 +335,14 @@ export interface EdgeFinish {
   updated?: () => void
 }
 
+type GeologicalFinish = EdgeFinish & RockMassSurface
+
+function rockFinishKey(cliff: EscarpmentV2 | undefined, area: TerrainAreaV2 | undefined, packId: string): string {
+  return cliff?.surfaceAssetRef || area?.surfaceAssetRef || area?.textureAssetId
+    ? JSON.stringify(['rock-host', cliff?.id, area?.id])
+    : 'rock-host/' + packId
+}
+
 /** Keep the 16m editable topology and face indices. Only the GPU geometry
  * is coalesced, by region, pick owner, finish and shadow eligibility. */
 export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, packFor: PackResolver, tracker: ResourceTracker,
@@ -341,7 +350,8 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
   lookup: (area?: TerrainAreaV2) => MaterialTriple<THREE.Texture>,
   tint: (geometry: THREE.BufferGeometry, datum: number) => void,
   recordEdge: (x: number, z: number, h: number) => void,
-  swatch: (surface: MaterialTriple<THREE.Texture>) => THREE.Color = s => new THREE.Color(s.color)) {
+  swatch: (surface: MaterialTriple<THREE.Texture>) => THREE.Color = s => new THREE.Color(s.color),
+  scene?: AudienceSceneV2) {
   const geology = geologyForView(view)
   const areas = new Map(view.terrainAreas.map(area => [area.id, area]))
   const cuts = new Map(view.excavations?.filter(cut => cut.terrainFloorId === view.floor.id).map(cut => [cut.id, cut]))
@@ -349,13 +359,17 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
   const bends = new Map([...cliffs].map(([id, cliff]) => [id, guideBends(cliff)]))
   const sampler = [...cliffs.values()].some(c => !c.surfaceAssetRef) && view.terrainAreas.some(a => a.surfaceAssetRef || a.textureAssetId)
     ? createGroundSamplerMm(view) : undefined
-  const paint = sampler && (({ a, b, c }: GeologyFacetV2) => {
-    const sample = sampler.areaAt({ x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 })
-    if (sample?.kind === 'ground' && (sample.surfaceAssetRef || sample.textureAssetId)) return sample.id
+  const paintedAreaAt = sampler && ((point: PointMm) => {
+    const sample = sampler.areaAt(point)
+    if (sample?.kind === 'ground' && (sample.surfaceAssetRef || sample.textureAssetId)) return sample
   })
+  const paint = paintedAreaAt && (({ a, b, c }: GeologyFacetV2) =>
+    paintedAreaAt({ x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 })?.id)
   const normals: Parameters<typeof rockNormals>[0] = []
   const portals = portalCollector(cuts)
-  const surfaces = new Map<string, EdgeFinish>()
+  const surfaces = new Map<string, GeologicalFinish>()
+  const hostFinishes = new Map<string, Map<string, GeologicalFinish>>()
+  const slopeFinishes = new Map<string, GeologicalFinish>()
   const minerals = new Map<MaterialTriple<THREE.Texture>, MaterialTriple<THREE.Texture>>()
   // The pack's small ground tile can contain gravel, veins or mortar.
   // Repeating those features up a massive wall produces a visible grid.
@@ -397,12 +411,14 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
       const automatic = !area || (!area.surfaceAssetRef && !area.textureAssetId && usesNaturalSurfaceColor(area))
       const useNature = natural && part === 'ground' && automatic
       const stone = part === 'slope' && automatic
-      const surface = !exterior || stone ? packFor(area?.packId).getSurfaceMaterial(THREE, 'ground-rock') :
+      const rockPack = !exterior || stone ? packFor(area?.packId) : undefined
+      const surface = rockPack ? rockPack.getSurfaceMaterial(THREE, 'ground-rock') :
         area?.kind === 'water' ? packFor(area.packId).getSurfaceMaterial(THREE, resolveFluidSettings(area).bedMaterial) : lookup(area)
       const triple = !exterior || stone || area?.material === 'ground-rock' ? mineral(surface) : surface
       const piece = yield* geometryFor(batch, triple.repeatMeters, tile.castsShadow && !!portals, cave)
       if (tile.castsShadow && portals) yield* portals.collect(batch)
-      const materialKey = part + '/' + (cliff?.id ?? '') + '/' + (area?.id ?? colour ?? '')
+      const rockHost = !!cliff || part === 'floating-rock'
+      const materialKey = rockHost || stone ? rockFinishKey(cliff, area, rockPack!.id) : part + '//' + (area?.id ?? colour ?? '')
       const painted = finishes && (ref || area?.textureAssetId) && !useNature
       let finish = surfaces.get(materialKey)
       let material = finish?.material
@@ -414,9 +430,15 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
         if (colour) material.color.set(colour)
         material.vertexColors = true
         material.flatShading = false
-        finish = { key: materialKey, areaId: area?.id, material }
+        finish = { key: materialKey, areaId: area?.id, material, repeat: triple.repeatMeters ?? [1, 1] }
         surfaces.set(materialKey, finish)
       }
+      if (rockHost && entityId && finish) {
+        let variants = hostFinishes.get(entityId)
+        if (!variants) hostFinishes.set(entityId, variants = new Map())
+        variants.set(materialKey, finish)
+      }
+      if (part === 'slope' && finish) slopeFinishes.set(entityId ?? view.floor.id, finish)
       const key = JSON.stringify([Math.floor((box.x - x) / 48000), Math.floor((box.y - y) / 48000),
         part, material?.id, entityId, tile.castsShadow])
       let region = regions.get(key)
@@ -463,5 +485,25 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
   if (normals.some(s => s.rock || s.folded)) rockNormals(normals)
   portals?.finish(group, packFor, tracker)
   hangingRoots(view, quality, tracker, group)
+  mountRockMasses(group, view, scene, packFor, tracker, quality, mode, (instance, resolvePack) => {
+    const cliff = cliffs.get(instance.hostId)
+    if (instance.hostKind === 'heightfield' || instance.hostKind === 'talus' && !cliff && view.floor.terrainDomain !== 'patches') {
+      return slopeFinishes.get(instance.hostId)
+    }
+    const area = cliff ? (!cliff.surfaceAssetRef ? paintedAreaAt?.(instance.positionMm) : undefined) : areas.get(instance.hostId)
+    const pack = resolvePack(area?.packId)
+    const variants = hostFinishes.get(instance.hostId)
+    const host = variants?.get(rockFinishKey(cliff, area, pack.id)) ?? variants?.values().next().value
+    if (host) return host
+    // Use the existing mineral palette for deposits outside a painted shell.
+    const key = rockFinishKey(undefined, undefined, pack.id)
+    let finish = surfaces.get(key)
+    if (!finish) {
+      const triple = mineral(pack.getSurfaceMaterial(THREE, 'ground-rock'))
+      finish = { key, material: surfaceMaterial(triple, tracker), repeat: triple.repeatMeters ?? [1, 1] }
+      surfaces.set(key, finish)
+    }
+    return finish
+  })
   return finishes
 }

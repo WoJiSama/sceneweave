@@ -1404,6 +1404,67 @@ describe('spatial viewport transactions', () => {
     return { engine, frame, load, store, shell, dig }
   }
 
+  it.each(['road', 'building', 'wall', 'excavation', 'prop'] as const)('replaces sampled rocks and their query together after a %s edit', kind => {
+    const doc = createBlankWorld({ widthMm: 64000, heightMm: 32000 })
+    const floorId = doc.floors[0].id
+    doc.floors[0].heightfield = sculptedView((_, row) => Math.min(8000, Math.max(0, (19 - row) * 1000)),
+      { boundsMm: doc.floors[0].boundsMm }).floor.heightfield
+    const store = new WorldStore(doc)
+    const blocker = kind === 'prop' ? store.addProp({ ...testProp, floorId, category: 'crate', volumeKind: 'box', glow: undefined,
+      rotationDeg: 0, positionMm: { x: 5000, y: 29000 }, elevationMm: 0, sizeMm: { width: 12000, depth: 8000, height: 8000 } }) : null
+    const pack = mockPack()
+    const { engine } = createTestEngine({ interactive: true })
+    function load() {
+      const scene = prepareSpatialScene(filterSceneForAudience(store.getSnapshot(), 'gm'))
+      engine.loadView(scene.floors[0], pack, { spatial: { scene, composition: 'single' } }, 'edit')
+      return scene
+    }
+    function rocks() {
+      return engine.getViewportRoot()!.getObjectByName('rock-masses')!
+    }
+    function positions() {
+      return rocks().children.flatMap(batch => Array.from((batch as THREE.InstancedMesh).instanceMatrix.array))
+    }
+    try {
+      const scene = load()
+      const original = rocks(), query = engine.getSpatialQuery()!, initial = positions()
+      const [rock] = terrainModule.compileRockMassPlan(scene.floors[0], scene).instances
+        .filter(rock => rock.hostKind === 'heightfield' && rock.role === 'structural' &&
+          rock.positionMm.x > 8000 && rock.positionMm.x < 56000)
+        .sort((a, b) => b.proxyMm.maxElevationMm - a.proxyMm.maxElevationMm)
+      const { minX, maxX, minY, maxY, maxElevationMm } = rock.proxyMm
+      const probe = { x: Math.round((minX + maxX) / 2), y: Math.round((minY + maxY) / 2), elevationMm: maxElevationMm - 100 }
+      const hitsRock = () => engine.getSpatialQuery()!.solidIntervalsAt(probe).some(span => span.entityId === rock.id)
+      expect(hitsRock()).toBe(true)
+      const { x, y } = probe, elevationMm = rock.positionMm.elevationMm - 1000
+      const startMm = { x: x - 6000, y }, endMm = { x: x + 6000, y }
+      const polygonMm = rect(startMm.x, y - 4000, endMm.x, y + 4000)
+      const edit = {
+        prop: () => store.updateProp(blocker!, { positionMm: { x, y } }),
+        road: () => store.addPath({ floorId, kind: 'road', centerlineMm: [startMm, endMm],
+          widthMm: 8000, elevationMm, material: 'path-cobble', visibility: 'public' }),
+        building: () => store.addRoom({ floorId, polygonMm, elevationMm, visibility: 'public' }),
+        wall: () => store.addWall({ floorId, startMm, endMm, heightMm: 5000 }),
+        excavation: () => store.addExcavation({ floorId, terrainFloorId: floorId, polygonMm, bottomElevationMm: elevationMm - 3000,
+          clearHeightMm: 6500, visibility: 'public' }),
+      }
+      expect(edit[kind]()).toBeTruthy()
+      load()
+      expect(rocks()).toBe(original)
+      expect(engine.getSpatialQuery()).toBe(query)
+      engine.capturePng()
+      expect(rocks()).not.toBe(original)
+      expect(positions()).not.toEqual(initial)
+      expect(hitsRock()).toBe(false)
+
+      expect(store.undo()).toBe(true)
+      load()
+      engine.capturePng()
+      expect(positions()).toEqual(initial)
+      expect(hitsRock()).toBe(true)
+    } finally { engine.dispose() }
+  })
+
   it('keeps the old query until the last edit is published and reuses untouched terrain for a seal', () => {
     const { engine, load, store, frame, shell } = fixture()
     try {
@@ -2580,6 +2641,43 @@ describe('interactive viewport edits', () => {
       engine.loadView(flat, pack)
       settle()
       expect(root.getObjectByName('wall-foundation-skirt')).toBeUndefined()
+    } finally { engine.dispose() }
+  })
+
+  it('rebuilds rock batches as interior sculpting creates, moves and removes a steep host', () => {
+    const { engine, settle } = interactiveEngine()
+    const pack = mockPack()
+    const boundsMm = { x: 0, y: 0, width: 64000, height: 32000 }
+    const sculpt = (height: number) => sculptedView((x, y) =>
+      200 + Math.max(0, Math.min(height, 1000 * Math.min(x - 5, 59 - x, y - 5, 27 - y))), { boundsMm })
+    const flat = sculpt(0), steep = sculpt(8000), edited = sculpt(6000)
+    const compile = vi.spyOn(terrainModule, 'compileRockMassPlan')
+    try {
+      engine.loadView(flat, pack)
+      expect(compile).not.toHaveBeenCalled()
+      const root = engine.getViewportRoot()!
+      const rocks = () => root.getObjectByName('rock-masses')
+      expect(rocks()).toBeUndefined()
+      engine.loadView(steep, pack)
+      settle()
+      const first = rocks()
+      expect(first).toBeDefined()
+      const positions = (rockGroup: THREE.Object3D) => rockGroup.children.flatMap(batch =>
+        Array.from((batch as THREE.InstancedMesh).instanceMatrix.array))
+      const initial = positions(first!)
+
+      engine.loadView(edited, pack)
+      settle()
+      expect(rocks()).toBeDefined()
+      expect(rocks()).not.toBe(first)
+      expect(positions(rocks()!)).not.toEqual(initial)
+
+      compile.mockClear()
+      engine.loadView(flat, pack)
+      settle()
+      expect(engine.getViewportRoot()).toBe(root)
+      expect(rocks()).toBeUndefined()
+      expect(compile).not.toHaveBeenCalled()
     } finally { engine.dispose() }
   })
 
@@ -4262,6 +4360,126 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
 })
 
 describe('SceneweaveThreeEngine wall render batches', () => {
+  it('compacts opaque clay draws while keeping the original heightfield instance batches', () => {
+    const { engine, renderer, frame } = createTestEngine({ interactive: true })
+    renderer.extensions.has.mockImplementation(extension => extension === 'WEBGL_multi_draw')
+    const geometry = new THREE.BoxGeometry(.4, .8, .4)
+    const material = new THREE.MeshStandardMaterial({ shadowSide: THREE.FrontSide })
+    const sources = Array.from({ length: 36 }, (_, i) => {
+      const mesh = new THREE.Mesh(geometry, material)
+      mesh.castShadow = mesh.receiveShadow = true
+      mesh.position.set(i + 1, .4, 4)
+      return mesh
+    })
+    const group = new THREE.Group().add(...sources)
+    engine.registerLayer(({ scene }) => {
+      scene.add(group)
+      return { preservesStaticMeshes: true, sync() {}, dispose() { group.removeFromParent() } }
+    })
+    const boundsMm = { x: 0, y: 0, width: 64000, height: 32000 }
+    const view = sculptedView((_, row) => Math.min(8000, Math.max(0, (19 - row) * 1000)), { boundsMm })
+    try {
+      engine.loadView(view, mockPack())
+      const rocks = engine.getViewportRoot()!.getObjectByName('rock-masses')!.children
+      expect(rocks.length).toBeGreaterThan(0)
+      expect(rocks.length).toBeLessThanOrEqual(16)
+      let batch!: THREE.BatchedMesh
+      renderer.render.mockImplementationOnce(scene => {
+        expect(scene.overrideMaterial).toBeInstanceOf(THREE.MeshStandardMaterial)
+        expect(sources.every(mesh => !mesh.visible)).toBe(true)
+        const compact = scene.getObjectsByProperty('name', 'clay-opaque-batch')
+        expect(compact).toHaveLength(1)
+        batch = compact[0] as THREE.BatchedMesh
+        expect(batch).toMatchObject({ instanceCount: sources.length, castShadow: true, receiveShadow: true })
+        expect(rocks.every(mesh => mesh instanceof THREE.InstancedMesh && mesh.visible && mesh.castShadow)).toBe(true)
+      })
+      engine.setClayInspectionMode(true)
+      expect(sources.every(mesh => mesh.visible)).toBe(true)
+      expect(batch.parent).toBeNull()
+
+      sources[0].position.x = 7
+      renderer.render.mockImplementationOnce(scene => {
+        expect(scene.getObjectByName(batch.name)).toBe(batch)
+        expect(new THREE.Vector3().setFromMatrixPosition(batch.getMatrixAt(0, new THREE.Matrix4())).x).toBe(7)
+      })
+      frame(16)
+      const dispose = vi.spyOn(batch, 'dispose')
+      engine.setClayInspectionMode(false)
+      expect(dispose).toHaveBeenCalledOnce()
+      expect(sources.every(mesh => mesh.visible)).toBe(true)
+    } finally {
+      engine.dispose()
+      geometry.dispose()
+      material.dispose()
+    }
+  })
+
+  it.each([false, true])('keeps opaque clay props and walls batched with vegetation present: %s', withVegetation => {
+    const { engine, renderer, frame } = createTestEngine({ interactive: true })
+    const geometry = new THREE.BoxGeometry(.5, 1, .5), material = new THREE.MeshStandardMaterial()
+    const pack = mockPack({ buildProp: () => ({ object: new THREE.Mesh(geometry, material), castShadow: true, receiveShadow: true }) })
+    const props: PropV2[] = Array.from({ length: 48 }, (_, i) => ({ ...testProp, id: 'post-' + i, glow: undefined,
+      positionMm: { x: 1000 + i % 12 * 700, y: 500 + Math.floor(i / 12) * 1500 } }))
+    if (withVegetation) props.push({ ...props[0], id: 'flower', category: 'flower-patch' })
+    const walls = Array.from({ length: 9 }, (_, i): WallV2 => ({
+      ...frontWall, id: 'clay-wall-' + i, buildingId: undefined, roomIds: [],
+      startMm: { x: 300, y: i * 1200 }, endMm: { x: 6000 + 150 * i, y: i * 1200 }, openings: [],
+    }))
+    try {
+      engine.loadView(fixtureView({ props, walls }), pack)
+      frame(16)
+      const root = engine.getExportSceneRoot()!, scene = root.parent!
+      const original = meshes(root, mesh => mesh.geometry === geometry)
+      const litBatch = scene.getObjectByName('static-prop-batches')!.children[0] as THREE.InstancedMesh
+      const wallRegion = meshNamed(scene, 'render-wall-region')
+      const wallMaterial = wallRegion.material
+      const solid = meshNamed(root, 'wall-solid')
+      expect(original).toHaveLength(props.length)
+      expect(litBatch.count).toBe(props.length)
+      expect(Array.isArray(wallMaterial) && wallRegion.geometry.groups.length > 1).toBe(true)
+
+      let clayBatch!: THREE.InstancedMesh
+      renderer.render.mockImplementationOnce((active, camera) => {
+        const posts = meshes(active, mesh => mesh.geometry === geometry && mesh.layers.test(camera.layers))
+          .filter(mesh => {
+            for (let node: THREE.Object3D | null = mesh; node; node = node.parent) if (!node.visible) return false
+            return true
+          })
+        expect(posts).toHaveLength(1)
+        expect(posts[0]).toMatchObject({ isInstancedMesh: true, count: 48, castShadow: true, receiveShadow: true })
+        clayBatch = posts[0] as THREE.InstancedMesh
+        if (!withVegetation) expect(clayBatch).toBe(litBatch)
+        expect(solid.layers.test(camera.layers)).toBe(false)
+        expect(wallRegion).toMatchObject({ visible: true, castShadow: true, material: active.overrideMaterial })
+      })
+      engine.setClayInspectionMode(true)
+      expect(wallRegion.visible).toBe(false)
+      expect(wallRegion.material).toBe(wallMaterial)
+      expect(original.every(mesh => mesh.layers.mask === 1)).toBe(true)
+      expect(meshes(root, mesh => mesh.geometry === geometry)).toEqual(original)
+      expect(scene.getObjectsByProperty('name', 'static-prop-batches')).toHaveLength(1)
+
+      const dispose = vi.spyOn(clayBatch, 'dispose')
+      renderer.render.mockImplementationOnce(() => {
+        expect(solid.layers.mask).toBe(0)
+        throw new Error('clay draw failed')
+      })
+      expect(() => engine.capturePng()).toThrow('clay draw failed')
+      expect(solid.layers.mask).toBe(1)
+      expect(wallRegion.visible).toBe(false)
+      expect(wallRegion.material).toBe(wallMaterial)
+
+      renderer.render.mockImplementationOnce(active => {
+        expect(active.overrideMaterial).toBeNull()
+        expect(litBatch.parent?.visible).toBe(true)
+        expect(litBatch.count).toBe(props.length)
+        expect(wallRegion.material).toBe(wallMaterial)
+      })
+      engine.setClayInspectionMode(false)
+      expect(dispose).toHaveBeenCalledTimes(withVegetation ? 1 : 0)
+    } finally { engine.dispose() }
+  })
+
   it('batches unfurnished streets across layouts only while layers preserve static meshes', () => {
     const { engine, frame, renderer } = createTestEngine()
     const walls = Array.from({ length: 9 }, (_, i): WallV2 => ({

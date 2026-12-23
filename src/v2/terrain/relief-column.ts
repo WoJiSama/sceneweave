@@ -73,14 +73,15 @@ function onEdge({ a, b, nx, ny }: Edge, p: PointMm) {
     p.y >= Math.min(a.y, b.y) - 1e-5 && p.y <= Math.max(a.y, b.y) + 1e-5
 }
 
-// Reuse the original panel knot at a cut or a vertical seam. Rounding a
-// clipped copy can otherwise put it on the other side of a weld bucket.
+// Both the taper and the vertical seam must use the same coastal knot.
+// Rounding a clipped copy (especially on a steep bevel) can put it on
+// the other side of a weld bucket.
 function lift(host: Host, p: PointMm, plane: BedPlane) {
   const f = plane.face
-  if (f?.cliffId) {
+  if (f && (f.cliffId || f.kind === 'floating-rock')) {
     for (const knot of [f.a, f.b, f.c]) {
       if (Math.abs(p.x - knot.x) <= epsilonMm && Math.abs(p.y - knot.y) <= epsilonMm &&
-        host.relief.rockKnots.has(knot)) return knot
+        (f.kind === 'floating-rock' || host.relief.rockKnots.has(knot))) return knot
     }
   }
   return worldPoint(p, plane.value(p))

@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, createNaturalSurface, filterWorldForAudience, type TerrainAreaV2, type WorldViewV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
-import { compileGeology, encodeHeightfieldRle, geologyForView, type GeologyFacetV2 } from '@sceneweave/terrain'
+import { compileGeology, compileRockMassPlan, createEmptyHeightfield, encodeHeightfieldRle, geologyForView, type GeologyFacetV2 } from '@sceneweave/terrain'
 import { mountGeologicalGround } from './geology-render.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { pickPropPlacement3D } from './placement.js'
@@ -41,6 +41,38 @@ function covers(geometry: THREE.BufferGeometry, x: number, y: number, z: number)
 }
 
 describe('spatial terrain in the ordinary Three scene', () => {
+  it.each(['sampled', 'geological'] as const)('mounts the heightfield rock plan once on %s ground', path => {
+    const v = filterWorldForAudience(createBlankWorld({ widthMm: 64000, heightMm: 32000 }), 'gm')
+    const field = createEmptyHeightfield(v.boundsMm)
+    v.floor = { ...v.floor, heightfield: { ...field,
+      rleMm: encodeHeightfieldRle(Array.from({ length: field.cols * field.rows }, (_, i) =>
+        Math.min(8000, Math.max(0, 2 * (19000 - Math.floor(i / field.cols) * field.cellSizeMm))))) } }
+    if (path === 'geological') v.environment = { ...v.environment, landscape: { baseFloorId: v.floor.id } }
+    const plan = compileRockMassPlan(v)
+    expect(plan.instances.some(instance => instance.hostKind === 'heightfield')).toBe(true)
+    const pack = createFantasyMedievalPack(), tracker = new ResourceTracker()
+    try {
+      const { group } = buildTerrain(v, pack, tracker, 'pure-3d', false)
+      const [rocks] = group.getObjectsByProperty('name', 'rock-masses')
+      expect(group.getObjectsByProperty('name', 'rock-masses')).toEqual([rocks])
+      const batches = rocks.children as THREE.InstancedMesh[]
+      expect(batches.every(batch => batch instanceof THREE.InstancedMesh)).toBe(true)
+      expect(batches.reduce((count, batch) => count + batch.count, 0)).toBe(plan.instances.length)
+      expect(batches.length).toBeLessThanOrEqual(16)
+      if (path === 'geological') {
+        const slope = group.getObjectByName('exposed-rock') as THREE.Mesh
+        expect(slope.userData.rockSurface).toBe(true)
+        expect(batches.every(batch => batch.material === slope.material)).toBe(true)
+      } else {
+        expect(group.getObjectByName('terrain-ground')).toBeDefined()
+        expect(group.getObjectByName('exposed-rock')).toBeUndefined()
+      }
+    } finally {
+      tracker.disposeAll()
+      pack.disposeTextures?.()
+    }
+  })
+
   it('recognizes a symmetric 53° turf ridge even when its area-weighted normals point up', () => {
     const v = view()
     v.environment = { ...v.environment, landscape: { baseFloorId: v.floor.id } }

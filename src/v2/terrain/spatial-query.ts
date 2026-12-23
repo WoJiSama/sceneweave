@@ -5,10 +5,12 @@ import {
   type TracePurposeV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
 import { bindGeologyToView, compileGeology, resolveSupportedFloors } from './geology.js'
-import { padBounds, segmentBounds } from './fluid-geometry.js'
+import { fluidRing, padBounds, pointBounds, segmentBounds, spatialIndex } from './fluid-geometry.js'
 import { deriveSpills } from './spills.js'
 import { facetsOf, interpolateSpace, spatialSolids, surfaceBlocks, traceSolid } from './spatial-solids.js'
 import { capsuleSweep, type Contact } from './spatial-sweep.js'
+import { hasRockMassHosts } from './rock-mass-eligibility.js'
+import { compileRockMassPlan } from './rock-mass.js'
 
 const up = { x: 0, y: 0, z: 1 }
 const down = { x: 0, y: 0, z: -1 }
@@ -21,6 +23,21 @@ const cache = new WeakMap<AudienceSceneV2, Map<string, SpatialQueryV2>>()
 type SolidIndex = ReturnType<typeof spatialSolids>
 const previousIndex = new WeakMap<ReturnType<typeof compileGeology>, { inputs: unknown; index: SolidIndex }>()
 
+function structuralRocks(scene: AudienceSceneV2, views: readonly WorldViewV2[]) {
+  const parts: Parameters<typeof facetsOf>[0][] = []
+  for (const view of views) {
+    if (!hasRockMassHosts(view)) continue
+    for (const rock of compileRockMassPlan(view, scene).instances) {
+      if (rock.role !== 'structural') continue
+      const { minX: x, minY: y, maxX, maxY, minElevationMm: low, maxElevationMm: high } = rock.proxyMm
+      const ring = fluidRing([{ x, y }, { x: maxX, y }, { x: maxX, y: maxY }, { x, y: maxY }])
+      parts.push({ kind: 'rock', floorId: rock.floorId, entityId: rock.id, rings: [ring],
+        bottom: () => low, top: () => high, normal: up })
+    }
+  }
+  return spatialIndex(parts, part => part.rings[0].bounds)
+}
+
 /** Only accepts audience projections. A single layer can still use hidden
  * support, rock and spill landings without displaying any ghost geometry. */
 export function prepareSpatialScene(input: AudienceSceneV2): AudienceSceneV2 {
@@ -30,7 +47,9 @@ export function prepareSpatialScene(input: AudienceSceneV2): AudienceSceneV2 {
   const geology = compileGeology(scene)
   let result = scene
   if (scene.floors.some(view => view.floor.terrainDomain === 'patches' && view.terrainAreas.some(a => a.kind === 'water'))) {
-    const query = compileSpatialQuery(scene)
+    // Falls land on the original hosts. Only the completed spill paths
+    // constrain rock placement, so this temporary query has no proxies.
+    const query = buildQuery(scene, undefined, true)
     const spills = deriveSpills(scene, query)
     if (spills.length) {
       result = { ...scene, floors: scene.floors.map(view => {
@@ -40,8 +59,6 @@ export function prepareSpatialScene(input: AudienceSceneV2): AudienceSceneV2 {
         bindGeologyToView(withFalls, geology)
         return withFalls
       }) }
-      const compiled = cache.get(scene)
-      if (compiled) cache.set(result, compiled)
     }
   }
   prepared.set(input, result)
@@ -76,9 +93,12 @@ function surface(src: Source, p: PointMm, elevationMm: number, normal: SpatialNo
 }
 
 export function compileSpatialQuery(input: AudienceSceneV2, scope?: SpatialScopeV2): SpatialQueryV2 {
-  const scene = prepared.get(input) ?? resolveSupportedFloors(input)
+  return buildQuery(prepareSpatialScene(input), scope)
+}
+
+function buildQuery(scene: AudienceSceneV2, scope?: SpatialScopeV2, forSpills = false): SpatialQueryV2 {
   const all = !scope || scope.composition === 'world'
-  const key = all ? '*' : 'floor:' + scope.activeFloorId
+  const key = forSpills ? 'spills' : all ? '*' : 'floor:' + scope.activeFloorId
   const queries = cache.get(scene) ?? new Map<string, SpatialQueryV2>()
   const cached = queries.get(key)
   if (cached) return cached
@@ -108,6 +128,17 @@ export function compileSpatialQuery(input: AudienceSceneV2, scope?: SpatialScope
     || ((!opt.excludeEntityId || item.entityId !== opt.excludeEntityId)
       && (!opt.spaceId || !item.spaceId || item.spaceId === opt.spaceId)
       && (!opt.floorId || item.floorId === opt.floorId || item.kind === 'privacy-mask'))
+  // Match the same host scope as excavated terrain, including a hidden
+  // support floor behind a single editing layer. Never walk on box tops.
+  let rockIndex: ReturnType<typeof structuralRocks> | undefined
+  function rocks(bounds: BoundsMm, opt: SpatialQueryOptionsV2 | undefined,
+    visit: (part: Parameters<typeof facetsOf>[0]) => void) {
+    if (forSpills) return
+    rockIndex ??= structuralRocks(scene, scene.floors.filter(v => relevantHost(v.floor.id)))
+    rockIndex.search(bounds, part => {
+      if (relevantHost(part.floorId, opt) && opt?.excludeEntityId !== part.entityId) visit(part)
+    })
+  }
   // A sky-only scene never pays to prepare all object footprints.
   let index: SolidIndex | undefined
   function solids() {
@@ -131,6 +162,10 @@ export function compileSpatialQuery(input: AudienceSceneV2, scope?: SpatialScope
         if (!options?.excludeEntityId || span.entityId !== options.excludeEntityId) result.push(span)
       }
     }
+    rocks(pointBounds(p), options, part => {
+      result.push({ bottomElevationMm: part.bottom(p), topElevationMm: part.top(p), bottom: 'rock', top: 'rock',
+        floorId: part.floorId, entityId: part.entityId, bottomEntityId: part.entityId })
+    })
     solids().at(p, part => {
       if (part.kind === 'water' || !relevant(part, options)) return
       result.push({ bottomElevationMm: part.bottom(p), topElevationMm: part.top(p), bottom: part.kind, top: part.kind,
@@ -165,6 +200,7 @@ export function compileSpatialQuery(input: AudienceSceneV2, scope?: SpatialScope
       if (!relevant(part, opt) || part.kind === 'water' || part.movement === false) return
       consider(part, above ? part.bottom(p) : part.top(p), above ? down : part.normal)
     })
+    if (above) rocks(pointBounds(p), opt, part => consider(part, part.bottom(p), down))
     if (above && enclosures.length) {
       const b = { ...p, elevationMm: p.elevationMm + 3_000_000 }
       const shell = field.traceSegment(p, b, opt)
@@ -186,6 +222,14 @@ export function compileSpatialQuery(input: AudienceSceneV2, scope?: SpatialScope
       const p = interpolateSpace(a, b, t)
       hit = { ...surface(source, p, p.elevationMm, normal), t, distanceMm: total * t }
     }
+    if (purpose !== 'spill') rocks(segmentBounds(a, b), options, part => {
+      if (part.rings[0].contains(a) && a.elevationMm > part.bottom(a) && a.elevationMm < part.top(a)) {
+        take(part, { t: 0, normal: up })
+        return
+      }
+      const contact = traceSolid(part, a, b)
+      if (contact) take(part, contact)
+    })
     solids().along(a, b, 0, part => {
       if (purpose === 'sight' && opt?.ignoreRoofs && part.kind === 'roof') return
       if (!relevant(part, opt) || !surfaceBlocks(part, purpose)) return
@@ -237,6 +281,18 @@ export function compileSpatialQuery(input: AudienceSceneV2, scope?: SpatialScope
         const p = interpolateSpace(a, b, contact.t)
         hit = { ...surface(source, p, p.elevationMm, contact.normal), t: contact.t, distanceMm: contact.t * length(a, b) }
       }
+      rocks(bounds, opt, part => {
+        if (part.bottom(a) >= Math.max(a.elevationMm, b.elevationMm) + capsule.heightMm ||
+          part.top(a) <= Math.min(a.elevationMm, b.elevationMm)) return
+        if (part.rings[0].contains(a) && a.elevationMm < part.top(a) && a.elevationMm + capsule.heightMm > part.bottom(a)) {
+          take(part, { t: 0, normal: up })
+          return
+        }
+        for (const facet of facetsOf(part)) {
+          const contact = sweep(facet, hit?.t)
+          if (contact) take(part, contact)
+        }
+      })
       for (const id of hostIds) {
         if (!relevantHost(id, opt)) continue
         for (const facet of geology.facetsIn(id, bounds)) {

@@ -76,6 +76,7 @@ ${projection('swRockGrain')}
 `
 
 const maps = ['map', 'roughnessMap', 'normalMap', 'bumpMap'].map(projection).join('')
+// Three's defaultnormal_vertex already compensates for non-uniform instance scale.
 const base = /* glsl */ `
 vec3 swN = normalize(vNormal * mat3(viewMatrix));
 vec3 swW = swRockWeights(swN);
@@ -162,7 +163,12 @@ export function attachRockSurface(material: THREE.MeshStandardMaterial, view: Wo
     old.call(material, shader, renderer)
     Object.assign(shader.uniforms, uniforms)
     shader.vertexShader = 'varying vec3 swRockPosition;\n' + shader.vertexShader.replace('#include <project_vertex>',
-      '#include <project_vertex>\nswRockPosition = (modelMatrix * vec4(transformed, 1.)).xyz;')
+      /* glsl */ `#include <project_vertex>
+vec4 swWorldPos = vec4(transformed, 1.0);
+#ifdef USE_INSTANCING
+  swWorldPos = instanceMatrix * swWorldPos;
+#endif
+swRockPosition = (modelMatrix * swWorldPos).xyz;`)
     const header = '#include <clipping_planes_pars_fragment>'
     let source = shader.fragmentShader.replace(header, header + '\n' + declarations + (natural ? '' : maps))
       .replace('#include <map_fragment>', base + (natural ? '#include <map_fragment>' : `

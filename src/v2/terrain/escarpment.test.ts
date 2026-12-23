@@ -59,6 +59,60 @@ it('displaces seeded vertical rock only within the envelope and preserves exact 
   shellEdges(f)
 })
 
+it('inserts cleavage inside every dense control span while keeping the foot, crest, ends and unseeded section fixed', () => {
+  const distances = [0, 1600, 4600, 8600, 13200, 15800, 21000, 25000, 29000, 32000]
+  const f = fixture(0, (_, cliff) => {
+    cliff.seed = 21
+    cliff.stations = distances.map(distanceMm => ({ distanceMm, bottomElevationMm: 0, topElevationMm: 39000 }))
+  })
+  const vertices = (cliff: EscarpmentV2) => facesOf(cliff).filter(f => f.kind === 'rock').flatMap(f => [f.a, f.b, f.c])
+  const rock = vertices(f.cliff)
+  for (const [i, x] of distances.slice(1).entries()) {
+    const inside = rock.filter(v => v.x > distances[i] && v.x < x)
+    expect(inside.some(v => Math.abs(v.y - 12000) > 60), String(x)).toBe(true)
+    expect(inside.some(v => v.elevationMm !== 0 && v.elevationMm !== 39000)).toBe(true)
+  }
+  expect(rock.filter(p => p.elevationMm === 0 || p.elevationMm === 39000 || distances.includes(p.x))
+    .every(p => p.y === 12000)).toBe(true)
+  expect(rock.some(v => Math.abs(v.y - 12000) > 300)).toBe(true)
+  const exact = vertices({ ...f.cliff, seed: undefined })
+  expect(exact.every(p => p.y === 12000)).toBe(true)
+  expect(exact.every(p => p.x <= 15800 || p.x >= 21000 || p.x === 18400)).toBe(true)
+  shellEdges(f)
+})
+
+it('carves a welded recess under a protected deck without changing the arch, control rails or collision face', () => {
+  const controls = [0, 9000, 15300, 21000, 32000]
+  const f = fixture(0, (doc, c) => {
+    c.seed = 21
+    c.stations = controls.map(distanceMm => ({ distanceMm, bottomElevationMm: 0, topElevationMm: 40000 }))
+    doc.excavations = [{ id: 'portal', floorId: c.floorId, terrainFloorId: c.floorId, visibility: 'public',
+      polygonMm: rect(9300, 8000, 21300, 16000), bottomElevationMm: 3000, clearHeightMm: 8200,
+      ceiling: { kind: 'arch', riseMm: 3000, axisDeg: 90 } }]
+    doc.floors.push({ ...doc.floors[0], id: 'upper', terrainDomain: 'none', elevationMm: 15000, index: 1 })
+    doc.props = [{ id: 'deck', floorId: 'upper', name: 'Cantilever', category: 'generic', positionMm: p(15300, 12000),
+      elevationMm: 15000, rotationDeg: 0, sizeMm: { width: 16000, depth: 9000, height: 9500 },
+      visibility: 'public', layer: 'object', isDecoration: true }]
+  })
+  const wall = facesOf(f.cliff).filter(face => face.kind === 'rock').flatMap(face => [face.a, face.b, face.c])
+  expect(wall.filter(v => controls.some(x => Math.abs(v.x - x) < .01) || !v.elevationMm || v.elevationMm === 40000)
+    .every(v => v.y === 12000)).toBe(true)
+  const recess = wall.filter(v => v.x > 9300 && v.x < 21300 && v.elevationMm > 15000 && v.elevationMm < 24500)
+    .sort((a, b) => a.y - b.y)[0]
+  expect(12000 - recess.y).toBeGreaterThan(350)
+  expect(12000 - recess.y).toBeLessThanOrEqual(650)
+  const from = q(recess.x, 15000, recess.elevationMm), to = q(recess.x, 9000, recess.elevationMm)
+  const check = () => {
+    expect(f.geology.traceSegment(from, to)?.pointMm.y).toBeCloseTo(recess.y, 4)
+    expect(f.query.traceSegment(from, to, 'movement')?.pointMm.y).toBeCloseTo(recess.y, 4)
+    expect(f.query.ceilingAbove(q(15300, 11000, 5000))?.pointMm.elevationMm).toBeCloseTo(14200)
+    expect(f.query.traceSegment(q(15300, 14500, 6500), q(15300, 8500, 6500), 'movement')).toBeUndefined()
+  }
+  check()
+  shellEdges(f)
+  check()
+})
+
 it('keeps high courses rock and welds multiple suspended intervals through a short ledge and arch', () => {
   const f = fixture(0, (doc, c) => {
     c.seed = 19

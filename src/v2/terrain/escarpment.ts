@@ -50,11 +50,11 @@ const exactProfile: Joint[] = [0, .12, .36, .5, .74, .91, 1].map(t => ({ t, orde
 // Share the large-scale dip and course boundaries over a whole ridge.
 // Only the block tilt changes at every station. Interior points on the
 // resulting triangles are affine, including along a vertical guide.
-function rockCourses(profile: Profile, ridges: number, s: number, h: number, span: number, reach: number, scale: number): Joint[] {
+function rockCourses(profile: Profile, ridges: number, s: number, h: number, span: number, reach: number, scale: number, betweenControls: boolean): Joint[] {
   const { lengthMm, seed } = profile
   if (seed === undefined || !scale) return exactProfile
   const count = escarpmentCourses(h), step = h / count
-  const amplitude = Math.floor(Math.min(650, h * .022, span * .14, reach * .45))
+  const amplitude = Math.floor(Math.min(650, h * .022, span * (betweenControls ? .24 : .14), reach * .45))
   const u = s * ridges / lengthMm, index = Math.min(ridges - 1, Math.floor(u))
   const key = (distance: number) => escarpmentSeed([profile.at(distance).pointMm], seed)
   const left = key(lengthMm * index / ridges), right = key(lengthMm * (index + 1) / ridges)
@@ -77,8 +77,18 @@ function rockCourses(profile: Profile, ridges: number, s: number, h: number, spa
     if (amplitude >= 90 && step >= 2000 && (group + j) % 5 === 0) {
       const rise = 450 + (group >>> 9) % 651
       const limit = Math.min(550, 2 * amplitude, Math.floor(.95 * rise))
-      const run = 180 + (group >>> 16) % (limit - 179)
-      const low = Math.max(-amplitude, Math.min(amplitude - run, offset - Math.round(run / 2)))
+      let run = 180 + (group >>> 16) % (limit - 179)
+      let low = Math.max(-amplitude, Math.min(amplitude - run, offset - Math.round(run / 2)))
+      // Cut a shallow cleft into the sheltered side of a tall course.
+      // Keep the outer lip at or behind its old position. The shared
+      // loft carries the fracture through covered faces and is clipped
+      // by the same excavation planes for rendering and collision.
+      if (count >= 5) {
+        const lip = low + run
+        const bite = Math.round(Math.min(240, amplitude * (.32 + .16 * tilt)))
+        low = Math.max(-amplitude, lip - limit, Math.min(low - bite, -Math.round(.55 * amplitude)))
+        run = Math.min(limit, lip - low, run + bite)
+      }
       const outward = (group & 1) === 0
       courses.push({ t, order, offset: outward ? low : low + run },
         { t: (z + rise) / h, order: (j + .25) / count, offset: outward ? low + run : low })
@@ -171,10 +181,24 @@ function advances(a: RockColumn, b: RockColumn) {
 // The guide follows canvas coordinates. Travel from low ground over the
 // face to high ground. Its signed projection may reverse several times.
 // Each turn creates an independent bottom/top pair in the same column.
-function loft(cliff: EscarpmentV2, sample: (p: PointMm) => number) {
+function loft(cliff: EscarpmentV2, sample: (p: PointMm) => number, infill = true): { panels: Panel[]; boundary: BoundsMm[] } {
   const profile = createEscarpmentProfile(cliff)
   const end = profile.lengthMm
-  const distances = escarpmentMeshStations(profile, cliff.stations)
+  const stations = escarpmentMeshStations(profile, cliff.stations)
+  const control = (s: number) => cliff.stations.some(st => Math.abs(st.distanceMm - s) <= .5)
+  const pinned = (s: number) => control(s === end && cliff.closed ? 0 : s) || !cliff.closed && (s === 0 || s === end)
+  const distances = [stations[0]]
+  // Fill even short spans between pinned sections. Keep existing sampled
+  // joints on long runs and avoid tiny slivers either side of a control.
+  for (let i = 1; i < stations.length; i++) {
+    const a = stations[i - 1], b = stations[i], width = b - a
+    if (infill && cliff.seed !== undefined && cliff.stations.length > 1 &&
+        width >= Math.max(900, end / 1024) && (width > 3600 || pinned(a) && pinned(b))) {
+      const key = escarpmentSeed([profile.at(a).pointMm, profile.at(b).pointMm], cliff.seed)
+      distances.push(Math.round(a + width * (.43 + (key % 15) / 100)))
+    }
+    distances.push(b)
+  }
   const highLeft = cliff.highSide === 'left'
   const closed = cliff.closed && distances.length >= 4
   const highInside = closed && (cliff.guideMm.reduce((v, a, i, pts) => v + cross(a, pts[(i + 1) % pts.length]), 0) < 0) === highLeft
@@ -195,9 +219,13 @@ function loft(cliff: EscarpmentV2, sample: (p: PointMm) => number) {
     const prev = distances[i - 1] ?? distances.at(-2)! - end
     const next = distances[i + 1] ?? end + distances[1]
     const span = Math.min(s - prev, next - s)
-    const fixed = (!closed && (s === 0 || s === end)) || cliff.stations.some(st => Math.abs(st.distanceMm - s) <= .5)
+    // The foot and crest always follow the authored profile. An isolated
+    // interior joint can use nearly the full .26 advance budget because
+    // both neighbouring offsets are exactly zero.
+    const fixed = pinned(s)
+    const betweenControls = i > 0 && i + 1 < distances.length && pinned(prev) && pinned(next)
     function row(scale: number) {
-      const joints = fixed && recessMm ? exactProfile : rockCourses(profile, ridges, s, h, fixed ? 0 : span, reach, scale)
+      const joints = fixed && recessMm ? exactProfile : rockCourses(profile, ridges, s, h, fixed ? 0 : span, reach, scale, betweenControls)
       const rock = joints.map(({ t, offset }) => place(t * overhangMm - 4 * t * (1 - t) * recessMm + offset, mix(foot, top, t)))
       return { pointMm, low, high, bench, rock, joints, foot: rock[0], crest: rock.at(-1)! }
     }
@@ -217,11 +245,12 @@ function loft(cliff: EscarpmentV2, sample: (p: PointMm) => number) {
     })
     if (closed) rows[rows.length - 1] = rows[0]
     const panels: Panel[] = [], boundary: BoundsMm[] = []
+    let folded = false
     function append(a: WorldPointMm, b: WorldPointMm, c: WorldPointMm, ground = false) {
       const face: GeologyFacetV2 = { a, b: highLeft ? c : b, c: highLeft ? b : c,
         kind: ground ? 'ground' : 'rock', entityId: ground ? undefined : cliff.id, cliffId: cliff.id }
       const candidate = panel(face)
-      if (ground && candidate.normal.z <= 0) throw new Error('崖线肩部交叉，请拉开转角或减小偏移。')
+      if (ground && candidate.normal.z <= 0) folded = true
       panels.push(candidate)
     }
     function shoulder(a: WorldPointMm, b: WorldPointMm, c: WorldPointMm, d: WorldPointMm) {
@@ -251,6 +280,10 @@ function loft(cliff: EscarpmentV2, sample: (p: PointMm) => number) {
         shoulder(a.bench, b.bench, b.high, a.high)
         boundary.push(segmentBounds(a.high, b.high))
       }
+    }
+    if (folded) {
+      if (distances.length > stations.length) return loft(cliff, sample, false)
+      throw new Error('崖线肩部交叉，请拉开转角或减小偏移。')
     }
     if (closed) {
       const rim = rows.slice(0, -1).map(r => highInside ? r.crest : r.foot)

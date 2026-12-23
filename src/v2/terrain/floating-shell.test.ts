@@ -3,6 +3,7 @@ import { createBlankWorld, filterWorldForAudience, type PointMm } from '@scenewe
 import { fluidRing } from './fluid-geometry.js'
 import { floatingClearanceRisk, prepareShell, type GroundPatch } from './floating.js'
 import { buildFloatingShell } from './floating-shell.js'
+import { islandMorphology } from './island-morphology.js'
 import { normalOf } from './escarpment.js'
 import { prepareCavity, prepareHost } from './excavation.js'
 
@@ -41,6 +42,76 @@ function checkCoverage(shell: ReturnType<typeof make>, outer: ReturnType<typeof 
 }
 
 describe('contour-aligned floating rock', () => {
+  it('keeps a continuous, monotone coast-to-tip profile and a reproducible offset over 200 seeds', () => {
+    const coast = rect(3000, 3000, 52000, 35000)
+    const offsets = new Set<string>()
+    for (let seed = 0; seed < 200; seed++) {
+      const shape = islandMorphology([coast], seed)
+      expect(islandMorphology([coast], seed).roots).toEqual(shape.roots)
+      const [primary, ...secondary] = shape.roots
+      const { x, y } = primary.point
+      offsets.add(Math.round(x) + '/' + Math.round(y))
+      expect(Math.hypot(x - 29000, y - 20500)).toBeGreaterThan(1800)
+      expect(secondary.length).toBeGreaterThanOrEqual(1)
+      for (const root of secondary) {
+        const gap = primary.fraction - shape.sample(root.point).fraction
+        expect(gap).toBeGreaterThanOrEqual(.15)
+        expect(gap).toBeLessThanOrEqual(.28)
+      }
+      let last = 0
+      for (let j = 0; j <= 100; j++) {
+        const { inward, fraction } = shape.sample(point(x, 3000 + (y - 3000) * j / 100))
+        if (j && (fraction < last - 1e-9 || fraction - last > .025)) throw new Error('Depth jump at seed ' + seed)
+        const [low, high] = inward <= .15 ? [.15, .35] : inward <= .35 ? [.3, .55] : inward <= .72 ? [.45, .78] : [.6, 1]
+        if (fraction < low || fraction > high) throw new Error('Taper outside band at seed ' + seed)
+        last = fraction
+      }
+      expect(last).toBeGreaterThanOrEqual(.95)
+    }
+    expect(offsets.size).toBe(200)
+  })
+
+  it('retains the perimeter and first bevel on a deep island with a short, varied vertical seam', () => {
+    const coast = rect(1500, 1500, 48000, 35000)
+    const shell = buildFloatingShell({ rings: [coast], depth: 18600, extent: 16000, seed: 34,
+      base: (_, thickness) => 26000 - thickness, suspendedAt: () => true })
+    const lips = coast.points.map(p => 26000 - shell.level(p)!)
+    expect(Math.max(...lips)).toBeLessThanOrEqual(150)
+    expect(Math.min(...lips)).toBeGreaterThanOrEqual(85)
+    expect(new Set(lips).size).toBe(4)
+    expect(shell.level(point(20000, 2100))).toBeLessThan(25200)
+    expect(shell.level(point(20000, 1499))).toBeUndefined()
+    const vertices = shell.faces.flatMap(f => [f.a, f.b, f.c])
+    const bottom = Math.min(...vertices.map(v => v.elevationMm))
+    const low = vertices.filter(v => v.elevationMm <= bottom + .1 * (26000 - bottom))
+    expect(Math.max(...low.map(v => v.x)) - Math.min(...low.map(v => v.x))).toBeLessThan(.30 * 48000)
+    expect(Math.max(...low.map(v => v.y)) - Math.min(...low.map(v => v.y))).toBeLessThan(.30 * 35000)
+  })
+
+  it.each(['weathered', 'rugged', 'terraced'] as const)('breaks the central apex into offset ridges on a symmetric %s island', profile => {
+    const outer = rect(0, 0, 32000, 24000)
+    const shape = (seed: number) => buildFloatingShell({
+      rings: [outer], depth: 8000, extent: 11040, seed, profile,
+      base: (_, t) => 22000 - t, suspendedAt: () => true,
+    })
+    const seed = profile === 'weathered' ? 9 : profile === 'rugged' ? 10 : 11
+    const shell = shape(seed)
+    checkCoverage(shell, outer)
+    expect(shell.faces).toEqual(shape(seed).faces)
+    expect(shape(seed + 1).level(point(14000, 12000))).not.toBeCloseTo(shell.level(point(14000, 12000))!, 1)
+    const vertices = new Set(shell.faces.flatMap(f => [f.a, f.b, f.c]))
+    const minima = new Set([...vertices].filter(v => v.elevationMm < 17000))
+    for (const { a, b, c } of shell.faces) {
+      const low = Math.min(a.elevationMm, b.elevationMm, c.elevationMm)
+      for (const p of [a, b, c]) if (p.elevationMm > low) minima.delete(p)
+    }
+    const [deepest, ...peaks] = [...minima].sort((a, b) => a.elevationMm - b.elevationMm)
+    expect(Math.hypot(deepest.x - 16000, deepest.y - 12000)).toBeGreaterThan(1200)
+    expect(peaks.some(p => Math.hypot(deepest.x - p.x, deepest.y - p.y) > 4000 &&
+      p.elevationMm > deepest.elevationMm + 150 && shell.level(point((p.x + deepest.x) / 2, (p.y + deepest.y) / 2))! >
+      p.elevationMm + 350)).toBe(true)
+  })
+
   it('repairs the long diagonal of the western sky island band', () => {
     const coast = ring([[26, 26], [28, 19], [32, 16], [32, 12], [41, 10], [47, 6], [56, 7], [59, 10], [68, 10], [72, 14],
       [71, 18], [77, 22], [76, 27], [79, 31], [74, 34], [73, 39], [67, 40], [66, 43], [57, 43], [54, 46], [47, 44], [41, 45],
@@ -111,6 +182,9 @@ describe('contour-aligned floating rock', () => {
     const dumbbell = ring([[0, 0], [8000, 0], [8000, 3650], [10000, 3650], [10000, 0], [18000, 0],
       [18000, 8000], [10000, 8000], [10000, 4350], [8000, 4350], [8000, 8000], [0, 8000]])
     const shell = make(dumbbell)
+    const shape = islandMorphology([dumbbell], 9)
+    expect(shape.roots.filter(r => r.fraction >= .95)).toHaveLength(2)
+    expect(shape.sample(point(9000, 4000)).fraction).toBeLessThan(.35)
     checkCoverage(shell, dumbbell)
     expect(shell.level(point(4000, 4000))).toBeLessThan(16500)
     expect(shell.level(point(14000, 4000))).toBeLessThan(16500)
@@ -123,6 +197,9 @@ describe('contour-aligned floating rock', () => {
     const outer = rect(0, 0, 16000, 11500)
     const holes = [rect(3500, 2500, 2600, 4000), rect(8800, 2000, 3200, 5000)]
     const shell = make(outer, ...holes)
+    const shape = islandMorphology([outer, ...holes], 9)
+    expect(shape.distance(point(3330, 4000))).toBe(170)
+    expect(shape.roots.every(root => shape.contains(root.point))).toBe(true)
     checkCoverage(shell, outer, ...holes)
     expect(shell.level(point(3800, 3500))).toBeUndefined()
     expect(shell.level(point(3500, 4000))).toBeCloseTo(21824)

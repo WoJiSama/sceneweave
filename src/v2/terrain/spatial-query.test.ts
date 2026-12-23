@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, filterSceneForAudience, WorldStore, type WorldDocumentV2 } from '@sceneweave/core'
 import { compileSpatialQuery, prepareSpatialScene, encodeHeightfieldRle, geologyForView } from './index.js'
+import * as rockMass from './rock-mass.js'
 
 const p = (x: number, y: number, elevationMm: number) => ({ x, y, elevationMm })
 const rect = (x: number, y: number, x1: number, y1: number) => [{ x, y }, { x: x1, y }, { x: x1, y: y1 }, { x, y: y1 }]
@@ -34,6 +35,52 @@ function example(keys: string) {
 
 const project = (doc: WorldDocumentV2, player = false) => prepareSpatialScene(filterSceneForAudience(doc, player ? 'player' : 'gm'))
 const capsule = { radiusMm: 260, heightMm: 1700 }
+
+describe('heightfield rock collision', () => {
+  it.each(['continuous', undefined] as const)('adds exposed slope proxies on %s terrain', terrainDomain => {
+    const doc = createBlankWorld({ widthMm: 64000, heightMm: 32000 })
+    const floor = doc.floors[0]
+    const cols = 65, rows = 33, cellSizeMm = 1000
+    const heightfield = { originMm: { x: 0, y: 0 }, cols, rows, cellSizeMm,
+      rleMm: encodeHeightfieldRle(Array.from({ length: cols * rows }, (_, i) =>
+        Math.min(8000, Math.max(0, 19000 - Math.floor(i / cols) * cellSizeMm)))) }
+    doc.floors[0] = { ...floor, terrainDomain, heightfield }
+    const scene = project(doc, true), view = scene.floors[0]
+    const query = compileSpatialQuery(scene)
+    const [rock] = rockMass.compileRockMassPlan(view, scene).instances
+      .filter(instance => instance.hostKind === 'heightfield' && instance.role === 'structural')
+      .sort((a, b) => b.proxyMm.maxElevationMm - a.proxyMm.maxElevationMm)
+    expect(rock).toBeDefined()
+    const box = rock.proxyMm
+    const x = Math.round((box.minX + box.maxX) / 2), y = Math.round((box.minY + box.maxY) / 2)
+    const inside = p(x, y, box.maxElevationMm - 100), above = p(x, y, box.maxElevationMm + 1000)
+    const hit = { kind: 'rock', floorId: floor.id, entityId: rock.id }
+    expect(query.terrainSurfaceAt(floor.id, inside)?.pointMm.elevationMm).toBeLessThan(inside.elevationMm)
+    expect(query.traceSegment(above, inside, 'movement')).toMatchObject(hit)
+    expect(query.mediumAt(above)).toBe('air')
+    expect(query.mediumAt(inside)).toBe('solid')
+    expect(query.solidIntervalsAt(inside)).toContainEqual(expect.objectContaining({
+      entityId: rock.id, top: 'rock', bottom: 'rock', topElevationMm: box.maxElevationMm, bottomElevationMm: box.minElevationMm,
+    }))
+    expect(query.sweepCapsule(above, inside, capsule)).toMatchObject(hit)
+  })
+
+  it('answers on flat ground without compiling a rock plan', () => {
+    const q = compileSpatialQuery(project(createBlankWorld()))
+    const compile = vi.spyOn(rockMass, 'compileRockMassPlan')
+    try {
+      const a = p(3000, 4000, 1000), b = p(6000, 4000, 1000)
+      expect(q.traceSegment(a, b, 'movement')).toBeUndefined()
+      expect(q.mediumAt(a)).toBe('air')
+      expect(q.solidIntervalsAt(a)).toEqual([expect.objectContaining({ top: 'ground', topElevationMm: 0 })])
+      expect(q.sweepCapsule(a, b, capsule)).toBeUndefined()
+      expect(compile).not.toHaveBeenCalled()
+    } finally {
+      compile.mockRestore()
+    }
+  })
+})
+
 describe('solid, floating, external medium and enclosure composition', () => {
   for (const keys of ['GF', 'GM', 'GE', 'FM', 'FE', 'ME', 'GFM', 'GFE', 'GME', 'FME', 'GFME']) {
     it('shares one set of physical rules for ' + keys, () => {
