@@ -150,9 +150,11 @@ test('a lit waterfront reuses stationary geometry, restores quality after orbit 
     await shot(page, 'orbit')
   } finally { await page.mouse.up({ button: 'right' }) }
   await expect.poll(async () => (await metrics(page))?.effects?.fast).toBe(false)
-  // Damping and the cache's stability check both advance on rendered frames.
+  // The manually moved view must settle and build a new stationary background.
   await expect.poll(async () => (await metrics(page))?.effects?.staticCaptureCount ?? 0, { timeout: renderTimeout })
     .toBeGreaterThan(steady.effects!.staticCaptureCount)
+  const settled = (await metrics(page))!
+  expect(Math.cos(settled.azimuth! - steady.azimuth!)).toBeLessThan(0.99)
   await button(page, '流畅模式').click()
   await expect.poll(async () => (await metrics(page))?.quality, { timeout: renderTimeout }).toBe('balanced')
   await expect.poll(async () => (await metrics(page))?.effects?.particles ?? 0).toBeGreaterThan(0)

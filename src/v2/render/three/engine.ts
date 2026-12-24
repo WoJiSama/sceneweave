@@ -5158,7 +5158,15 @@ export class SceneweaveThreeEngine {
     }
     this.elapsed += dt
     if (!this.fluidPreview.paused) this.fluidElapsed += dt
-    this.controls.update(dt)
+    // OrbitControls applies damping per update. Scale the animation step by
+    // elapsed time and keep the base factor for pointer-driven updates.
+    const damping = this.controls.dampingFactor
+    this.controls.dampingFactor = 1 - (1 - damping) ** (dt * 60)
+    try {
+      this.controls.update(dt)
+    } finally {
+      this.controls.dampingFactor = damping
+    }
     if (this.controls.enabled && this.mounted?.query) {
       if (this.atPreset()) this.orbitBoundary.remember(this.camera.position, this.controls.target)
       else {
