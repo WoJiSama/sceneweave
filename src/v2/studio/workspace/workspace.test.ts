@@ -140,6 +140,7 @@ describe('ToolContextBar', () => {
     expect(render(drawing)).toMatch(/落笔宽度.*智能吸附.*智能空间联动.*全部设置/)
     expect(render({ ...drawing, menus: { ...menus, open: 'relations' } })).toContain('拼接家具与围栏')
     expect(render({ ...drawing, menus: { ...menus, open: 'snap' } })).toContain('端点')
+    expect(render({ menus: { ...menus, open: 'snap' } })).toContain('端点')
     const selection = { ...drawing, drawingParams: undefined }
     const html = render({ ...selection, layout: 'professional' })
     expect(html).toMatch(/所属分区：河岸森林.*所属建筑：余烬酒馆.*旋转 90°/)

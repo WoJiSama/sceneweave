@@ -93,6 +93,7 @@
 .sw-ws-end { flex: none; }
 .sw-ws-end [aria-busy="true"] { box-shadow: inset 0 -2px var(--sw-gold); }
 .sw-ws-end [data-menu="atmosphere"] { color: var(--sw-gold); background: var(--sw-gold-soft); }
+.sw-ws-button.sw-ws-theme-menu { display: none; }
 .sw-ws-name {
   flex: 1 1 110px;
   min-width: 4em;
@@ -353,13 +354,19 @@ input.sw-ws-name:is(:focus, :hover) { border-color: var(--sw-line); background: 
   .sw-ws-top[data-layout] .sw-ws-start, .sw-ws-top[data-layout] .sw-ws-end {
     flex: 1 1 100%;
     max-width: 100%;
+    padding-block: 2px;
     overflow: auto hidden;
     scrollbar-width: none;
     overscroll-behavior-x: contain;
   }
-  .sw-ws-top[data-layout] .sw-ws-end { justify-content: space-between; padding-inline: 3px; gap: 1px; }
-  .sw-ws-top .sw-ws-button { padding-inline: 4px; }
-  .sw-ws-top .sw-ws-segments > button { padding-inline: 4px; }
+  .sw-ws-top[data-layout] .sw-ws-end { justify-content: space-between; padding-inline: 2px; gap: 1px; }
+  .sw-ws-top .sw-ws-segments { padding: 1px; gap: 0; }
+  .sw-ws-top .sw-ws-button { padding-inline: 2px; }
+  .sw-ws-top .sw-ws-segments > button { padding-inline: 1px; }
+  .sw-ws-top .sw-ws-name { min-width: 84px; }
+  .sw-ws-save .sw-save-status[data-saved] { min-width: 7.5em; }
+  .sw-ws-top .sw-ws-theme { display: none; }
+  .sw-ws-button.sw-ws-theme-menu { display: inline-flex; }
   .sw-ws-atmo-text, .sw-ws-top [data-menu="atmosphere"] svg:last-child, .sw-ws-top .sw-ws-primary svg { display: none; }
 }
 @media (max-width: 560px) {

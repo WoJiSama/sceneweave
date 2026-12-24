@@ -82,7 +82,7 @@ for (const key of featuredKeys) {
     expect(Math.cos(first.azimuth! - azimuth(start))).toBeCloseTo(1, 5)
     await expect(title(page)).toHaveValue(doc.name)
     const camera = page.getByLabel('切换故事机位')
-    await expect(camera.locator('option')).toHaveText(['选择视角', ...views.map(v => v.name)])
+    await expect(camera.locator('option')).toHaveText(['故事机位', ...views.map(v => v.name)])
     // Compare directions from the actual archive, including across the ±π seam.
     const similarity = (view: typeof views[number]) => Math.cos(azimuth(view) - azimuth(start))
     const next = views.filter(v => v.id !== start.id).sort((a, b) => similarity(a) - similarity(b))[0]

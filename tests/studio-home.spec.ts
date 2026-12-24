@@ -140,14 +140,14 @@ test('keeps an untouched Maps home lightweight and reads miniature summaries onl
     || [workspaceChunk, workshopChunk, miniaturePack, heavyAssets, ...lazyData].some(pattern => pattern.test(path)))).toEqual([])
   expect(await page.evaluate(() => performance.getEntriesByName('home-miniatures-read').length)).toBe(0)
 
-  // Preview builds expose the complete first-screen JS/CSS closure as these four requests.
+  // Preview builds load the home entry, React, and the home stylesheet.
   const entry = await page.locator('script[type="module"][src]').last().getAttribute('src')
   if (entry?.includes('/assets/')) {
     const initial = [...new Set(requests.filter(path => /\.(?:js|css)$/.test(path)))].sort()
-    expect(initial).toHaveLength(4)
+    expect(initial).toHaveLength(3)
     expect(initial).toContain(entry)
     expect(initial).toEqual(expect.arrayContaining([
-      expect.stringMatching(/\/vendor-react-/), expect.stringMatching(/\/vendor-icons-/), expect.stringMatching(/\/index-[\w-]+\.css$/),
+      expect.stringMatching(/\/vendor-react-/), expect.stringMatching(/\/index-[\w-]+\.css$/),
     ]))
   }
 

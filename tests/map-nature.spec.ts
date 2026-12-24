@@ -27,6 +27,8 @@ async function openMap(page: Page) {
   await dialog.getByLabel('深度（米）').fill(String(height))
   await button(page, '创建地图').click()
   await expect(page.getByLabel('编辑战术地图')).toBeVisible()
+  await chooseMapTool(page, '地形')
+  await button(page, '全部设置').click()
 }
 
 async function editNumber(scope: Locator, label: string, value: number) {
@@ -78,7 +80,6 @@ async function playerImagePixel(page: Page, point: MetrePoint) {
 test('edits the current floor, keeps a single brush edit, and shares seasons with Atmosphere', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 810 })
   await openMap(page)
-  await chooseMapTool(page, '地形')
   const panel = terrainPanel(page)
   const toggle = panel.getByLabel('启用本层自然地表')
   await button(page, '适应画布').click()
@@ -157,7 +158,6 @@ test('previews slider and precision input locally, commits once, and reuses grou
     return { tiles: performance.getEntriesByName('terrain-tile-painted').length, frames: performance.getEntriesByName('terrain-frame').length }
   })
   await openMap(page)
-  await chooseMapTool(page, '地形')
   await button(page, '适应画布').click()
   const panel = terrainPanel(page)
   await panel.getByLabel('启用本层自然地表').check()
@@ -244,7 +244,6 @@ test('previews slider and precision input locally, commits once, and reuses grou
 
 test('keeps the player mask opaque in the natural raster and undoes generated height and a sculpt separately', async ({ page }) => {
   await openMap(page)
-  await chooseMapTool(page, '地形')
   const panel = terrainPanel(page)
   const location = [6.3, 4.4] as const
   await button(page, '适应画布').click()
@@ -294,7 +293,6 @@ test('keeps the player mask opaque in the natural raster and undoes generated he
 test('can adjust vegetation and arm the nature brush from the narrow panel', async ({ page, browserName }) => {
   await page.setViewportSize({ width: 390, height: 820 })
   await openMap(page)
-  await chooseMapTool(page, '地形')
   const panel = terrainPanel(page)
   await panel.getByLabel('启用本层自然地表').check()
   const parameters = panel.getByText('植被、风与地表状态', { exact: true })
@@ -329,7 +327,9 @@ test('can adjust vegetation and arm the nature brush from the narrow panel', asy
   await button(page, '收起工具设置').click()
   await expect(panel).toHaveCount(0)
   await expect(page.getByLabel('编辑战术地图')).toHaveAttribute('data-tool', 'nature-brush')
+  await button(page, '展开视口控制').click()
   await button(page, '适应画布').click()
+  await button(page, '收起视口控制').click()
   await drag(page, [[4.3, 4], [7.8, 4]])
   expect((await blueprint(page)).floors[0].nature?.strokes).toHaveLength(1)
 })

@@ -97,6 +97,7 @@ test('imports a tagged custom door in Home Asset Library and uses it alongside C
   await page.getByRole('tab', { name: '地图工坊' }).click()
   await createBlankMap(page)
   const canvas = page.getByLabel('编辑战术地图')
+  await expect(canvas).toBeVisible()
   const box = (await canvas.boundingBox())!
 
   await chooseMapTool(page, '房间')
@@ -109,6 +110,7 @@ test('imports a tagged custom door in Home Asset Library and uses it alongside C
   await chooseMapTool(page, '门')
   await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.35)
 
+  await chooseMapTool(page, '选择')
   await page.getByRole('button', { name: '编辑属性', exact: true }).click()
   const inspector = page.getByRole('complementary', { name: '对象属性' })
   await expect(inspector).toContainText('所选门')

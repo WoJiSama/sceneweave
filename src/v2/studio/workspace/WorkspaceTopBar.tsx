@@ -134,6 +134,8 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
   const Weather = environment.weather === 'clear' && atmospherePeriod(environment, props.clockMinute) === 'night'
     ? Moon : weatherIcons[environment.weather]
   const Theme = theme === 'dark' ? Sun : Moon
+  const nextTheme = theme === 'dark' ? 'light' : 'dark'
+  const themeLabel = nextTheme === 'dark' ? '切换到深色' : '切换到浅色'
   return <header ref={props.ref} className="sw-ws-top" data-layout={layout} aria-label="编辑器工具栏">
     <div className="sw-ws-start">
       <button type="button" className="sw-ws-button" aria-label="首页" title="首页" onClick={props.onHome}>
@@ -157,6 +159,8 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
         disabled={!gm || !props.canUndo} onClick={props.onUndo}><Undo2 size={16} aria-hidden="true" /></button>
       <button type="button" className="sw-ws-button" aria-label="重做" title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
         disabled={!gm || !props.canRedo} onClick={props.onRedo}><Redo2 size={16} aria-hidden="true" /></button>
+      <button type="button" className="sw-ws-button" ref={props.hideHudButtonRef} aria-label="隐藏界面"
+        title="隐藏界面 (H)" aria-keyshortcuts="H" onClick={props.onHideHud}><EyeOff size={16} aria-hidden="true" /></button>
     </div>
     <div className="sw-ws-end">
       <div className="sw-ws-segments" role="group" aria-label="视图模式">
@@ -194,6 +198,10 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
         <button type="button" role="menuitem" className="sw-ws-button" aria-label="快捷键与操作指南" onClick={props.onShortcuts}>
           <CircleHelp size={15} aria-hidden="true" />快捷键与指南
         </button>
+        <button type="button" role="menuitem" className="sw-ws-button sw-ws-theme-menu" onClick={() => {
+          menus.onChange(null)
+          props.onThemeChange(nextTheme)
+        }}><Theme size={16} aria-hidden="true" />{themeLabel}</button>
       </WorkspacePopover>
       <div className="sw-ws-segments" role="group" aria-label="工作区布局">
         <button type="button" aria-pressed={layout === 'canvas'} onClick={() => props.onLayoutChange('canvas')}>悬浮</button>
@@ -203,12 +211,10 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
         aria-expanded={props.drawerOpen} aria-controls={props.drawerId} onClick={props.onToggleDrawer}>
         <PanelRight size={15} aria-hidden="true" /><span className="sw-ws-detail">属性</span>
       </button>}
-      <button type="button" className="sw-ws-button" aria-label="切换界面外观"
-        title={theme === 'dark' ? '切换到浅色' : '切换到深色'} onClick={() => props.onThemeChange(theme === 'dark' ? 'light' : 'dark')}>
+      <button type="button" className="sw-ws-button sw-ws-theme" aria-label="切换界面外观"
+        title={themeLabel} onClick={() => props.onThemeChange(nextTheme)}>
         <Theme size={16} aria-hidden="true" />
       </button>
-      <button type="button" className="sw-ws-button" ref={props.hideHudButtonRef} aria-label="隐藏界面"
-        title="隐藏界面 (H)" aria-keyshortcuts="H" onClick={props.onHideHud}><EyeOff size={16} aria-hidden="true" /></button>
     </div>
   </header>
 }

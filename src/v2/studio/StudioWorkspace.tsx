@@ -5089,6 +5089,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     fromPlan.current = null
     if (next === camera) runtime?.engine.setCameraPreset(next)
     setCamera(next)
+    nav.setActiveViewport('3d')
     if (!show3D) setViewMode('split')
   }
 
@@ -6330,7 +6331,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           onCancel={() => { editor.current?.cancelDraft(); chooseRailTool('select') }} />
       </>
     }
-    return <DrawingOptions resetKey={tool}>
+    return <DrawingOptions resetKey={tool} actions={(tool === 'prop' || (show2D && traceUnderlay)) && <>
+      {tool === 'prop' && <button type="button" className="sw-button sw-rotate-stamp" aria-label="旋转印章" title={`旋转 45°（${rotateKey}，按住 Shift 反向）`}
+        onClick={event => rotateStamp(event.shiftKey)}>
+        <RotateCw size={15} aria-hidden="true" />旋转 <b>{propSample.rotationDeg}°</b>
+      </button>}
+      {show2D && traceUnderlay && <TracePeek key={`${viewScope}:${traceUnderlay.assetId}`} editor={editor} />}
+    </>}>
       <ToolChoices category={category} tool={tool} onChoose={chooseRailTool} />
       {(show2D || !showToolSettings) && tool === 'water' &&
         <FluidCreationControls compact liquid={fluidLiquid} mode={fluidMode} onLiquid={setFluidLiquid} onMode={chooseFluidMode} />}
@@ -6350,14 +6357,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       </>}
       {(tool === 'prop' || tool === 'prop-scatter') && <Segmented label="物件放置模式" choices={{ prop: '单点印章', 'prop-scatter': '撒点笔刷' }}
         value={tool} onChange={chooseTool} />}
-      {tool === 'prop' && <button type="button" className="sw-button sw-rotate-stamp" aria-label="旋转印章" title={`旋转 45°（${rotateKey}，按住 Shift 反向）`}
-        onClick={event => rotateStamp(event.shiftKey)}>
-        <RotateCw size={15} aria-hidden="true" />旋转 <b>{propSample.rotationDeg}°</b>
-      </button>}
       {tool === 'prop' && !tokenStamp && <label className="sw-check"><input type="checkbox" checked={continuous}
         onChange={event => setContinuous(event.currentTarget.checked)} />连续放置</label>}
       {!showToolSettings && renderDrawingSettings()}
-      {show2D && traceUnderlay && <TracePeek key={`${viewScope}:${traceUnderlay.assetId}`} editor={editor} />}
     </DrawingOptions>
   }
 

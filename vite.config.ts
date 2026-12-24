@@ -84,7 +84,6 @@ export default defineConfig({
         manualChunks(id) {
           if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(id)) return 'vendor-react'
           if (/\/node_modules\/(?:zod|dexie|fflate|polygon-clipping|earcut)\//.test(id)) return 'vendor-data'
-          if (id.includes('/node_modules/lucide-react/')) return 'vendor-icons'
         },
       },
     },

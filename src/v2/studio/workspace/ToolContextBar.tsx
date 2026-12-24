@@ -50,7 +50,11 @@ const relationOptions = [
   ['autoWaterfront', '搭建水上桩基与挑台'], ['autoVegetation', '植被避让与墙脚绿化'],
 ] as const
 
-function DrawingConstraints({ params, menus }: { params: WorkspaceDrawingParams; menus: WorkspaceMenus }) {
+function DrawingConstraints({ params, menus, drafting }: {
+  params: WorkspaceDrawingParams
+  menus: WorkspaceMenus
+  drafting: boolean
+}) {
   const { relations, onRelationsChange, snapSummary = '智能吸附' } = params
   const enabled = !!relations?.enabled
   return <div className="sw-ws-constraints" role="group" aria-label="实时约束">
@@ -59,20 +63,22 @@ function DrawingConstraints({ params, menus }: { params: WorkspaceDrawingParams;
       trigger={<><Magnet size={15} aria-hidden="true" /><span>{snapSummary}</span><ChevronDown size={12} aria-hidden="true" /></>}>
       {params.snapOptions}
     </WorkspacePopover>
-    <button type="button" className="sw-ws-button" aria-label="智能空间联动" aria-pressed={enabled}
-      title={enabled ? '关闭智能空间联动' : '开启智能空间联动'} onClick={() => onRelationsChange({ enabled: !enabled })}>
-      <Link2 size={15} aria-hidden="true" /><span>智能空间联动</span>
-    </button>
-    <WorkspacePopover menus={menus} name="relations" label="智能空间联动设置" role="group"
-      trigger={<ChevronDown size={14} aria-hidden="true" />}>
-      <strong>智能空间联动</strong>
-      {!enabled && <span>开启联动后可调整以下选项</span>}
-      {relationOptions.map(([key, label]) =>
-        <label className="sw-check" key={key}>
-          <input type="checkbox" disabled={!enabled} checked={relations?.[key] !== false}
-            onChange={event => onRelationsChange({ [key]: event.currentTarget.checked })} />{label}
-        </label>)}
-    </WorkspacePopover>
+    {!drafting && <>
+      <button type="button" className="sw-ws-button" aria-label="智能空间联动" aria-pressed={enabled}
+        title={enabled ? '关闭智能空间联动' : '开启智能空间联动'} onClick={() => onRelationsChange({ enabled: !enabled })}>
+        <Link2 size={15} aria-hidden="true" /><span>智能空间联动</span>
+      </button>
+      <WorkspacePopover menus={menus} name="relations" label="智能空间联动设置" role="group"
+        trigger={<ChevronDown size={14} aria-hidden="true" />}>
+        <strong>智能空间联动</strong>
+        {!enabled && <span>开启联动后可调整以下选项</span>}
+        {relationOptions.map(([key, label]) =>
+          <label className="sw-check" key={key}>
+            <input type="checkbox" disabled={!enabled} checked={relations?.[key] !== false}
+              onChange={event => onRelationsChange({ [key]: event.currentTarget.checked })} />{label}
+          </label>)}
+      </WorkspacePopover>
+    </>}
   </div>
 }
 
@@ -107,7 +113,8 @@ export function ToolContextBar(props: ToolContextBarProps) {
       </>}
       {mode === 'emptyHint' && <span>{props.emptyHint ?? '点击选择对象 · 拖动画布平移'}</span>}
     </div>
-    {mode === 'drawingParams' && drawingParams && <DrawingConstraints params={drawingParams} menus={props.menus} />}
+    {(mode === 'drawingParams' || mode === 'activeDraft') && drawingParams &&
+      <DrawingConstraints params={drawingParams} menus={props.menus} drafting={mode === 'activeDraft'} />}
     {mode !== 'player' && layout === 'canvas' &&
       <button type="button" className="sw-ws-button sw-ws-settings" aria-label="全部设置" title="全部设置" onClick={props.onOpenSettings}>
         <Settings2 size={15} aria-hidden="true" /><span>全部设置</span>

@@ -6,6 +6,7 @@ useSidebarLayout()
 
 const metrics = (page: Page) => page.evaluate(() => window.__sceneweave3dMetrics?.())
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+const camera = (page: Page) => page.getByRole('combobox', { name: '取景', exact: true })
 const box = (x: number, y: number, w: number, h: number) => [
   { x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h },
 ]
@@ -53,7 +54,7 @@ async function openWaterfront(page: Page, masked: boolean) {
   expect(requested.length).toBeGreaterThan(0)
   await button(page, '高画质').click()
   await button(page, '带顶').click()
-  await page.getByRole('group', { name: '3D 镜头预设' }).getByRole('button', { name: '全景', exact: true }).click()
+  await camera(page).selectOption('overview')
 }
 
 async function shot(page: Page, id: string) {
@@ -75,6 +76,8 @@ function renderErrors(page: Page) {
 test('docking properties keeps the stationary street and its live river', async ({ page }) => {
   allowLongThreeSequence(page, 4)
   const errors = renderErrors(page)
+  // Hold quality fixed so resizing the dock is the only change to the frame.
+  await page.addInitScript(() => localStorage.setItem('sceneweave-v2-three-quality', 'high'))
   await page.goto('./')
   await page.getByRole('button', { name: '经典', exact: true }).click()
   await page.locator('[data-open-3d="terraced"]').click()
@@ -112,7 +115,7 @@ test('a lit waterfront reuses stationary geometry, restores quality after orbit 
   await openWaterfront(page, true)
   await shot(page, 'opening')
   expect(errors).toEqual([])
-  await page.getByRole('group', { name: '3D 镜头预设' }).getByRole('button', { name: '街道低角' }).click()
+  await camera(page).selectOption('street')
   await shot(page, 'street')
   expect(errors).toEqual([])
   await expect.poll(async () => (await metrics(page))?.effects?.tileInstances ?? 0, { timeout: 30_000 }).toBeGreaterThan(0)
@@ -156,7 +159,7 @@ test('a lit waterfront reuses stationary geometry, restores quality after orbit 
   await shot(page, 'balanced')
   await button(page, '高画质').click()
   await expect.poll(async () => (await metrics(page))?.quality, { timeout: renderTimeout }).toBe('high')
-  await page.getByRole('combobox', { name: '取景', exact: true }).selectOption('overview')
+  await camera(page).selectOption('overview')
   await expect.poll(async () => (await metrics(page))?.effects?.activeLocalLights ?? 0).toBeGreaterThan(16)
   const gm = (await metrics(page))!
   await button(page, '玩家').click()
@@ -178,7 +181,7 @@ test('a close unmasked water surface has a mirror and the idle view reuses it', 
     const effect = window.__sceneweave3dMetrics?.()?.effects
     return effect?.reflectionDraws === 1 && effect.aoSamples === 18
   })
-  await page.getByRole('combobox', { name: '取景', exact: true }).selectOption('waterside')
+  await camera(page).selectOption('waterside')
   await mirrored
   const prior = (await metrics(page))!
   await expect.poll(async () => (await metrics(page))?.effects?.staticReuseCount ?? 0, { timeout: 30_000 })

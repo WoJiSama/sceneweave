@@ -225,7 +225,7 @@ test('river tool taps fall back to a pool and a 3D canal draws from two corners'
   })).toBe(true)
   const box = (await host.boundingBox())!
   await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.48)
-  await expect(page.locator('.sw-tool-hint')).toContainText('请点选对角')
+  await expect(page.locator('.sw-ws-hint')).toContainText('请点选对角')
   await page.mouse.click(box.x + box.width * 0.52, box.y + box.height * 0.60)
   const canal = await blueprint(page)
   expect(waters(canal)).toHaveLength(2)

@@ -12,6 +12,12 @@ async function rename(page: Page, name: string) {
   await title(page).press('Enter')
 }
 
+async function fitTouchPlan(page: Page) {
+  await button(page, '展开视口控制').tap()
+  await button(page, '适应画布').tap()
+  await button(page, '收起视口控制').tap()
+}
+
 test('keeps the next room default separate and applies it to the selected room explicitly', async ({ page }) => {
   await page.goto('./')
   await createBlankMap(page)
@@ -143,7 +149,7 @@ test.describe('touch map editing', () => {
     const drawer = page.getByRole('complementary', { name: '工具设置' })
     const panel = button(page, '属性')
     const peek = button(page, '按住叠看底图')
-    await button(page, '适应画布').tap()
+    await fitTouchPlan(page)
     const frame = (await canvas.boundingBox())!
     const drawerFrame = (await drawer.boundingBox())!
     const margin = Math.min(28, frame.width * .12, frame.height * .12)
@@ -231,8 +237,8 @@ test.describe('portrait touch controls', () => {
       const canvas = page.getByLabel('编辑战术地图')
       const guide = page.getByRole('region', { name: '河畔旅店制图练习' })
       const panel = button(page, '属性')
-      const floorControls = page.locator('.sw-footer-controls')
-      await button(page, '适应画布').tap()
+      const floorControls = page.getByRole('group', { name: '楼层', exact: true })
+      await fitTouchPlan(page)
       const frame = (await canvas.boundingBox())!
       const margin = Math.min(28, frame.width * .12, frame.height * .12)
       const scale = Math.min((frame.width - 2 * margin) / 12, (frame.height - 2 * margin) / 8)
@@ -289,7 +295,7 @@ test.describe('portrait touch controls', () => {
         const status = header.querySelector('[data-saved]')!
         const observer = new MutationObserver(() => {
           if (status.getAttribute('data-saved') !== 'false') return
-          const controls = header.querySelectorAll('.sw-project-name, .sw-open-export, [aria-controls]')
+          const controls = Array.from(['工程名称', '导出', '属性'], name => header.querySelector(`[aria-label="${name}"]`)!)
           const boxes = Array.from(controls, element => {
             const { x, y, width, height } = element.getBoundingClientRect()
             return { x, y, width, height }

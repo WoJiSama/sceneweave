@@ -148,11 +148,12 @@ test('rejects corrupt images and keeps a fitted reference visible only to the GM
   const reference = doc.floors[0].underlay!
   expect(reference).toMatchObject({ visibility: 'gm', boundsMm: { x: 0, y: 2500, width: 18000, height: 9000 } })
   expect(doc.assets[reference.assetId]).toMatchObject({ pixelWidth: 120, pixelHeight: 60 })
+  await expect(page.locator('.sw-save-status')).toHaveAttribute('data-saved', 'true')
   const audience = page.getByRole('group', { name: '受众' })
   await audience.getByRole('button', { name: '玩家' }).click()
   await expect(page.locator('.sw-player-name')).toBeVisible()
   await expect.poll(visibleBlue).toBe(false)
-  await expect(page.locator('.sw-save-status')).toHaveAttribute('data-saved', 'true')
+  await expect(page.locator('.sw-save-status')).toHaveCount(0)
   await page.reload()
   await expect(page.locator('.sw-project-row')).toHaveCount(1)
   await page.getByRole('button', { name: /^继续上次/ }).click()
