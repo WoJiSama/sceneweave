@@ -9,6 +9,7 @@ import {
 } from './roof-miter.js'
 import type { PlanPoint, PlanRing } from './architecture.js'
 import { prepareArchitectureDetail } from './architecture-details.js'
+import { finishBuild, type BuildSteps } from './build-steps.js'
 import type { EffectFrame } from './effect-frame.js'
 import { passBudget } from './adaptive-quality.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -45,11 +46,20 @@ type RoofChunk = {
   cut?: THREE.Mesh
   clipped: number
 }
+type CourseChunk = {
+  matrices: Float32Array
+  colors: Float32Array
+  cut?: { position: Float32Array; normal: Float32Array; uv: Float32Array; color: Float32Array }
+  clipped: number
+  last: boolean
+}
+type Courses = { candidates: Iterator<TileCandidate>; chunks: CourseChunk[]; bytes: number }
 
 const precision = 1e6
 const verticesPerBuildChunk = 192
 const maxViewportChunksPerFrame = 4
 const maxUnusedRoofs = 8
+const maxPreparedBytes = 8 * 1024 * 1024
 const surfaceBiasM = .004
 const tileThickness = .24
 const nearTileSteps = 4
@@ -357,8 +367,46 @@ export function prepareRoofTilePrograms(root: THREE.Group) {
   return lodByRoot.get(root)?.prepareWarmup()
 }
 
+export function* primeRoofTileSteps(root: THREE.Group, camera: THREE.PerspectiveCamera, frame: EffectFrame): BuildSteps<void> {
+  const lod = lodByRoot.get(root)
+  if (lod) yield* lod.primeSteps(camera, frame)
+}
+
+/** A source is the immutable roof patch made by buildArchitectureSteps,
+ * including transformed slopes, holes, ordered neighbours and tile recipe.
+ * Architecture edits replace this entire map on both sides of every seam.
+ * Cache only CPU arrays. The clipped detail is always the near shape, while
+ * both instance LODs use exactly the same transforms and firing colours. */
+class RoofCourseCache {
+  private readonly entries = new Map<RoofTileSource, Courses>()
+  private bytes = 0
+
+  clear() {
+    this.entries.clear()
+    this.bytes = 0
+  }
+
+  take(source: RoofTileSource) {
+    const courses = this.entries.get(source)
+    if (courses) {
+      this.entries.delete(source)
+      this.bytes -= courses.bytes
+    }
+    return courses
+  }
+
+  retain(source: RoofTileSource, courses: Courses) {
+    if (courses.bytes > maxPreparedBytes) return
+    this.take(source)
+    this.entries.set(source, courses)
+    this.bytes += courses.bytes
+    while (this.bytes > maxPreparedBytes || this.entries.size > 32) this.take(this.entries.keys().next().value!)
+  }
+}
+
 export class RoofTileLod {
   private readonly entries: TileRoof[] = []
+  private readonly courses = new RoofCourseCache()
   private readonly shapes = new Map<string, TileShape>()
   private readonly materials = new WeakMap<THREE.MeshStandardMaterial, Map<number, THREE.MeshStandardMaterial>>()
   private readonly frustum = new THREE.Frustum()
@@ -372,12 +420,14 @@ export class RoofTileLod {
 
   constructor(private readonly root: THREE.Group, private readonly tracker: ResourceTracker) {
     lodByRoot.set(root, this)
+    tracker.onDispose(() => this.courses.clear())
   }
 
   add(source: RoofTileSource) {
     const { envelope } = source
     if (envelope.style === 'none' || isRoofDeckStyle(envelope.style) || envelope.footprint.length < 3) return
-    this.entries.push(new TileRoof(source, this.tracker, () => this.shape(source), colors => this.material(source, colors)))
+    this.entries.push(new TileRoof(source, this.tracker, this.courses, () => this.shape(source),
+      (vertexColors: boolean) => this.material(source, vertexColors)))
   }
 
   get active() { return this.entries.length > 0 }
@@ -453,9 +503,7 @@ export class RoofTileLod {
     return shape
   }
 
-  update(camera: THREE.PerspectiveCamera, frame: EffectFrame): ArchitectureDetailMetrics {
-    if (this.tracker.isDisposed()) return { tileInstances: 0, clippedTiles: 0, nearBuildings: 0, pending: false, revision: this.revision }
-    this.tick++
+  private rank(camera: THREE.PerspectiveCamera, frame: EffectFrame, unused?: TileRoof[]) {
     camera.updateWorldMatrix(true, false)
     this.cameraPosition.setFromMatrixPosition(camera.matrixWorld)
     this.front.set(0, 0, -1).transformDirection(camera.matrixWorld)
@@ -465,31 +513,53 @@ export class RoofTileLod {
     const exportAll = frame.purpose === 'export'
     const viewport = frame.purpose === 'viewport'
     const { tiles, detail } = passBudget(viewport ? frame.detailScale : 1)
-    let hits = 0, clipped = 0, pending = false
-    let budget = viewport ? Math.ceil(maxViewportChunksPerFrame * detail * detail) : Infinity
-    const nearBuildings = new Set<string>()
-    const eligible: TileRoof[] = [], unused: TileRoof[] = []
+    const eligible: TileRoof[] = []
     for (const roof of this.entries) {
       const root = roof.source.root
       root.updateWorldMatrix(true, false)
       this.sphere.copy(roof.bounds).applyMatrix4(root.matrixWorld)
       const distance = this.center.copy(this.sphere.center).sub(this.cameraPosition).dot(this.front)
-      const visible = root.visible && (exportAll || this.frustum.intersectsSphere(this.sphere))
+      const visible = (!unused || root.visible) && (exportAll || this.frustum.intersectsSphere(this.sphere))
       const pixels = focal * detail * roof.widthM / Math.max(camera.near, distance - this.sphere.radius * .38)
       const hi = frame.quality === 'high' ? 15 : 20
       const tier: Lod = !visible || (viewport && (frame.fast || !tiles)) ? 0 : !viewport || pixels >= hi - (roof.lod === 2 ? 2 : 0) ? 2
         : pixels >= (roof.lod >= 1 ? 5 : 6.5) ? 1 : 0
       if (tier) {
-        roof.lastUsed = this.tick
+        if (unused) roof.lastUsed = this.tick
         roof.priority = pixels
-        roof.requestedLod = tier
+        if (unused) roof.requestedLod = tier
         eligible.push(roof)
-      } else {
+      } else if (unused) {
         if (roof.setTier(0)) this.revision++
         if (roof.built) unused.push(roof)
       }
     }
     eligible.sort((a, b) => b.priority - a.priority)
+    return { eligible, tiles, detail, viewport }
+  }
+
+  /** Prepare up to two viewport frames of a saved arrival without changing
+   * the presented tiers, revision, visibility, materials or GPU ownership. */
+  *primeSteps(camera: THREE.PerspectiveCamera, frame: EffectFrame): BuildSteps<void> {
+    if (!this.active || this.tracker.isDisposed()) return
+    const { eligible, tiles, detail } = this.rank(camera, frame)
+    let budget = 2 * Math.ceil(maxViewportChunksPerFrame * detail * detail)
+    let hits = 0
+    for (const roof of eligible) {
+      if (this.tracker.isDisposed() || budget <= 0 || hits >= tiles) return
+      if (!roof.built) budget -= yield* roof.primeSteps(budget)
+      hits += roof.instances
+    }
+  }
+
+  update(camera: THREE.PerspectiveCamera, frame: EffectFrame): ArchitectureDetailMetrics {
+    if (this.tracker.isDisposed()) return { tileInstances: 0, clippedTiles: 0, nearBuildings: 0, pending: false, revision: this.revision }
+    this.tick++
+    const unused: TileRoof[] = []
+    const { eligible, tiles, detail, viewport } = this.rank(camera, frame, unused)
+    let hits = 0, clipped = 0, pending = false
+    let budget = viewport ? Math.ceil(maxViewportChunksPerFrame * detail * detail) : Infinity
+    const nearBuildings = new Set<string>()
     for (const roof of eligible) {
       if (viewport && (hits >= tiles || hits + roof.instances > tiles && detail < 1)) {
         if (roof.setTier(0)) this.revision++
@@ -534,11 +604,13 @@ class TileRoof {
   private layer?: THREE.Group
   private trim?: THREE.Group
   private chunks: RoofChunk[] = []
-  private candidate?: Iterator<TileCandidate>
+  private courses?: Courses
+  private mountedChunks = 0
   private readonly scratchBox = new THREE.Box3()
 
   constructor(
     readonly source: RoofTileSource, private readonly tracker: ResourceTracker,
+    private readonly cache: RoofCourseCache,
     private readonly shape: () => TileShape, private readonly material: (vertexColors: boolean) => THREE.MeshStandardMaterial,
   ) {
     const { envelope } = source
@@ -581,6 +653,29 @@ class TileRoof {
     if (chunk.cut) chunk.cut.visible = this.lod === 2
   }
 
+  private newCourses(): Courses {
+    return { candidates: this.source.envelope.cone ? radialTiles(this.source) : planarTiles(this.source), chunks: [], bytes: 0 }
+  }
+
+  *primeSteps(budget: number): BuildSteps<number> {
+    const courses = this.cache.take(this.source)
+    if (courses) {
+      this.cache.retain(this.source, courses)
+      return courses.chunks.length
+    }
+    // The viewport can consume the roof while this generator is suspended.
+    // Keep the speculative cursor private until every recorded chunk is whole.
+    const next = this.newCourses()
+    while (next.chunks.length < budget) {
+      const chunk = yield* this.prepareChunk(next)
+      if (this.built || this.tracker.isDisposed() || next.bytes > maxPreparedBytes) return 0
+      if (chunk.last) break
+      yield
+    }
+    if (!this.built && !this.tracker.isDisposed()) this.cache.retain(this.source, next)
+    return next.chunks.length
+  }
+
   advance(budget: number, awaitProgram: boolean): number {
     if (!this.lod || budget <= 0 || this.done) return 0
     if (!this.layer) {
@@ -588,11 +683,14 @@ class TileRoof {
       this.layer.name = 'roof-tile-courses'
       this.layer.userData.ignorePlacement = true
       this.source.root.add(this.layer)
-      this.candidate = this.source.envelope.cone ? radialTiles(this.source) : planarTiles(this.source)
+      this.courses = this.cache.take(this.source) ?? this.newCourses()
     }
     let chunks = 0
     while (!this.done && chunks < budget) {
-      this.buildChunk(awaitProgram)
+      const courses = this.courses!
+      const chunk = courses.chunks[this.mountedChunks++] ?? finishBuild(this.prepareChunk(courses))
+      this.done = chunk.last
+      this.mountChunk(chunk, awaitProgram)
       chunks++
     }
     if (this.done && !this.trim) {
@@ -624,16 +722,17 @@ class TileRoof {
     })
   }
 
-  private buildChunk(awaitProgram: boolean) {
+  private *prepareChunk(courses: Courses): BuildSteps<CourseChunk> {
     const shape = this.shape()
     const matrices: THREE.Matrix4[] = [], samples: number[] = [], clipped: THREE.BufferGeometry[] = []
     const { tint } = tileDimensions(this.source.recipe)
     const tileColor = new THREE.Color(), inverse = new THREE.Matrix4()
+    let last = false
     for (let i = 0; i < verticesPerBuildChunk; i++) {
-      const item = this.candidate!.next()
+      if (i && i % 12 === 0) yield
+      const item = courses.candidates.next()
       if (item.done) {
-        this.done = true
-        this.candidate = undefined
+        last = true
         break
       }
       const { matrix, tintSample, neighbours, clip } = item.value
@@ -670,33 +769,52 @@ class TileRoof {
       paintClippedTile(world, inverse.copy(matrix).invert(), this.source.recipe.profile, tileShade(tintSample, tint, tileColor))
       clipped.push(world)
     }
-    if (!matrices.length && !clipped.length) return
-    const group = new THREE.Group()
-    const chunk: RoofChunk = { group, clipped: clipped.length }
-    if (matrices.length) {
-      const mesh = new THREE.InstancedMesh(shape.near, this.material(shape.near.hasAttribute('color')), matrices.length)
-      mesh.name = this.source.envelope.cone ? 'tower-fish-scale-tiles' : 'roof-tile-instances'
-      matrices.forEach((matrix, index) => {
-        mesh.setMatrixAt(index, matrix)
-        mesh.setColorAt(index, tileShade(samples[index], tint, tileColor))
-      })
-      mesh.computeBoundingSphere()
-      mesh.receiveShadow = true
-      chunk.tiles = mesh
-      group.add(mesh)
-      this.instances += matrices.length
-    }
+    const data: CourseChunk = { last, clipped: clipped.length, matrices: new Float32Array(matrices.length * 16),
+      colors: new Float32Array(matrices.length * 3) }
+    matrices.forEach((matrix, index) => {
+      matrix.toArray(data.matrices, index * 16)
+      tileShade(samples[index], tint, tileColor).toArray(data.colors, index * 3)
+    })
+    courses.bytes += data.matrices.byteLength + data.colors.byteLength
     if (clipped.length) {
       const merged = mergeGeometries(clipped)
       clipped.forEach(geometry => geometry.dispose())
       if (merged) {
-        const mesh = new THREE.Mesh(merged, this.material(merged.hasAttribute('color')))
-        mesh.name = 'roof-tiles-cut'
-        mesh.castShadow = mesh.receiveShadow = true
-        group.add(mesh)
-        chunk.cut = mesh
-        this.clipped += chunk.clipped
+        const read = (name: string) => merged.getAttribute(name).array as Float32Array
+        data.cut = { position: read('position'), normal: read('normal'), uv: read('uv'), color: read('color') }
+        for (const array of Object.values(data.cut)) courses.bytes += array.byteLength
+        merged.dispose()
       }
+    }
+    courses.chunks.push(data)
+    return data
+  }
+
+  private mountChunk({ matrices, colors, cut, clipped }: CourseChunk, awaitProgram: boolean) {
+    if (!matrices.length && !cut) return
+    const group = new THREE.Group()
+    const chunk: RoofChunk = { group, clipped }
+    if (matrices.length) {
+      const shape = this.shape()
+      const mesh = new THREE.InstancedMesh(shape.near, this.material(shape.near.hasAttribute('color')), matrices.length / 16)
+      mesh.name = this.source.envelope.cone ? 'tower-fish-scale-tiles' : 'roof-tile-instances'
+      mesh.instanceMatrix = new THREE.InstancedBufferAttribute(matrices, 16)
+      mesh.instanceColor = new THREE.InstancedBufferAttribute(colors, 3)
+      mesh.computeBoundingSphere()
+      mesh.receiveShadow = true
+      chunk.tiles = mesh
+      group.add(mesh)
+      this.instances += mesh.count
+    }
+    if (cut) {
+      const geometry = new THREE.BufferGeometry()
+      for (const [name, array] of Object.entries(cut)) geometry.setAttribute(name, new THREE.BufferAttribute(array, name === 'uv' ? 2 : 3))
+      const mesh = new THREE.Mesh(geometry, this.material(true))
+      mesh.name = 'roof-tiles-cut'
+      mesh.castShadow = mesh.receiveShadow = true
+      group.add(mesh)
+      chunk.cut = mesh
+      this.clipped += chunk.clipped
     }
     group.traverse(node => { if (node instanceof THREE.Mesh) node.raycast = () => {} })
     this.chunks.push(chunk)
@@ -710,7 +828,9 @@ class TileRoof {
     layer.removeFromParent()
     this.layer = this.trim = undefined
     this.chunks = []
-    this.candidate = undefined
+    if (this.courses) this.cache.retain(this.source, this.courses)
+    this.courses = undefined
+    this.mountedChunks = 0
     this.instances = this.clipped = 0
     this.awaiting = this.late = 0
     this.done = false

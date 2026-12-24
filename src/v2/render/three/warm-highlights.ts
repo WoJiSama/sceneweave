@@ -1,4 +1,6 @@
 import * as THREE from 'three'
+import type { A4WarmupJob } from './a4-contract.js'
+import { releaseMaterial } from './material-link.js'
 
 /** Threshold in linear HDR before downsampling, so sky, fog and neutral
  * highlights cannot bleed into a window's coloured halo. */
@@ -8,6 +10,7 @@ export class WarmHighlights {
   private readonly uniforms = {
     lit: { value: null as THREE.Texture | null },
     depth: { value: null as THREE.DepthTexture | null },
+    spatial: { value: false },
     stepUV: { value: new THREE.Vector2() },
     tint: { value: new THREE.Color() },
   }
@@ -24,17 +27,20 @@ export class WarmHighlights {
     fragmentShader: `
       uniform sampler2D lit;
       uniform sampler2D depth;
+      uniform bool spatial;
       uniform vec2 stepUV;
       uniform vec3 tint;
       in vec2 uvScreen;
       out vec4 highlights;
       vec3 extractLight(vec2 uv) {
-        if (texture(depth, uv).r >= 0.999999) return vec3(0.0);
-        vec3 radiance = texture(lit, uv).rgb;
+        vec4 pixel = texture(lit, uv);
+        float eligible = spatial ? clamp(pixel.a, 0.0, 1.0) : float(texture(depth, uv).r < .999999);
+        vec3 radiance = pixel.rgb;
+        float warm = smoothstep(.025, .18, radiance.r - radiance.b);
         vec3 hue = radiance / max(length(radiance), 0.0001);
         float temperature = smoothstep(0.87, 0.983, dot(hue, normalize(tint)));
         float peak = max(max(radiance.r, radiance.g), radiance.b);
-        return min(radiance, vec3(3.5)) * temperature * smoothstep(0.68, 1.9, peak);
+        return min(radiance, vec3(3.5)) * eligible * warm * temperature * smoothstep(0.68, 1.9, peak);
       }
       void main() {
         vec3 glow = extractLight(uvScreen + stepUV) + extractLight(uvScreen - stepUV)
@@ -52,12 +58,15 @@ export class WarmHighlights {
     this.scene.add(triangle)
   }
 
-  render(renderer: THREE.WebGLRenderer, source: THREE.WebGLRenderTarget, tint: string) {
+  get warmup(): A4WarmupJob { return { scene: this.scene, camera: this.camera, target: 'RGBA16F' } }
+
+  render(renderer: THREE.WebGLRenderer, source: THREE.WebGLRenderTarget, tint: string, spatial = false) {
     const width = Math.max(1, Math.ceil(source.width / 4)), height = Math.max(1, Math.ceil(source.height / 4))
     this.target ??= new THREE.WebGLRenderTarget(width, height, {
       type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, depthBuffer: false,
     })
     this.target.setSize(width, height)
+    this.uniforms.spatial.value = spatial
     this.uniforms.lit.value = source.texture
     this.uniforms.depth.value = source.depthTexture
     this.uniforms.stepUV.value.set(1 / source.width, 1 / source.height)
@@ -80,6 +89,6 @@ export class WarmHighlights {
 
   dispose() {
     this.release()
-    this.material.dispose()
+    releaseMaterial(this.material)
   }
 }

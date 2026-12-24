@@ -10,6 +10,10 @@ export function opticalUniforms() {
     swBeam: { value: new THREE.Vector4() }, // refracted slope.xz, projected eye.xz
     swLight: { value: new THREE.Color() },
     swHorizon: { value: new THREE.Vector3() },
+    swAerial: { value: new THREE.Vector4(0, 6, .18, .15) }, // absolute base, height, middle weight, vertical variation
+    swSkyFill: { value: new THREE.Color() },
+    swForward: { value: new THREE.Vector3(0, 1, 0) },
+    swBeamColor: { value: new THREE.Color() },
     swAir: { value: new THREE.Color() },
     swShallow: { value: new THREE.Color() },
     swDeep: { value: new THREE.Color() },
@@ -70,9 +74,14 @@ export const mediumOptics = /* glsl */ `
   ${enclosureShader}
   uniform vec4 swTint[SW_SEALS];
   uniform vec3 swEye, swSun, swLight, swAir, swShallow, swDeep, swHorizon;
-  uniform vec4 swSea, swBeam;
+  uniform vec4 swSea, swBeam, swAerial;
+  uniform vec3 swSkyFill, swForward, swBeamColor;
   uniform vec2 swWaves;
   uniform float swQuality, swDepthUnit, swPixelAngle, swNight;
+  #ifdef SW_SPATIAL
+    vec4 swPortals(vec3 eyeM, vec3 ray, float start, float stop, bool surface);
+    float swOpaqueStop;
+  #endif
   #if defined(SW_SPATIAL) && !defined(SW_NO_OCEAN)
   vec3 swOceanReflection(vec3 p, vec3 reflected, vec3 fallback);
   #endif
@@ -88,6 +97,7 @@ export const mediumOptics = /* glsl */ `
     vec3 light;
     vec3 through;
     float air;
+    float coverage;
   };
 
   #ifndef SW_NO_SEALS
@@ -254,19 +264,50 @@ export const mediumOptics = /* glsl */ `
     path.through *= trans;
   }
   #endif
-  void swAirSpan(inout SwPath path, float distanceM, vec3 ray, bool sky) {
-    if (distanceM <= 0.0) return;
-    // A sky ray retains the sun, moon and stars at high elevations.
+  // Primitive of clamp(h, 0, 1). Use a trapezoid for spans within one
+  // linear region to avoid subtracting two large, nearly equal heights.
+  float swRampIntegral(float h) {
+    float c = clamp(h, 0.0, 1.0);
+    return .5 * c * c + max(0.0, h - 1.0);
+  }
+  float swAirDistance(float a, float b, vec3 ray) {
+    vec2 h = (swEye.y + ray.y * vec2(a, b) - swAerial.x) / swAerial.y;
+    float low = min(h.x, h.y), high = max(h.x, h.y);
+    float mean = .5 * (clamp(low, 0.0, 1.0) + clamp(high, 0.0, 1.0));
+    if (high - low > .0001 && ((low < 0.0 && high > 0.0) || (low < 1.0 && high > 1.0)))
+      mean = (swRampIntegral(high) - swRampIntegral(low)) / (high - low);
+    return (b - a) * (1.0 + swAerial.w * (.5 - mean));
+  }
+  vec2 swTiers(float distanceM) {
+    float m = mix(swHorizon.x, swHorizon.y, .42);
+    return vec2(swAerial.z * smoothstep(swHorizon.x, m, distanceM),
+      (1.0 - swAerial.z) * smoothstep(m, swHorizon.y, distanceM));
+  }
+  void swAirSpan(inout SwPath path, float a, float b, vec3 ray, bool sky) {
+    if (b <= a) return;
     float amount = swHorizon.z * (sky ? 1.0 - smoothstep(.012, .21, max(0.0, ray.y)) : 1.0);
-    float from = smoothstep(swHorizon.x, swHorizon.y, path.air) * amount;
-    path.air += distanceM;
-    float to = smoothstep(swHorizon.x, swHorizon.y, path.air) * amount;
-    float opacity = clamp((to - from) / max(1.0 - from, .00001), 0.0, 1.0);
-    path.light += path.through * swAir * opacity;
-    path.through *= 1.0 - opacity;
+    vec2 from = swTiers(path.air) * amount;
+    path.air += swAirDistance(a, b, ray);
+    vec2 to = swTiers(path.air) * amount;
+    vec2 alpha = (to - from) / max(1.0 - from.x - from.y, .00001);
+    #ifdef SW_SPATIAL
+      bool surface = !sky && b == swOpaqueStop;
+      #ifndef SW_NO_OCEAN
+        surface = surface || (swOcean.x > .5 && abs(swEye.y + ray.y * b - swOcean.y) < .001);
+      #endif
+      vec4 portal = swPortals(swEye, ray, a, b, surface);
+      path.light += path.through * portal.rgb * (1.0 - .5 * (alpha.x + alpha.y));
+      path.coverage = max(path.coverage, portal.a);
+    #endif
+    float forward = pow(max(dot(ray, swForward), 0.0), 8.0);
+    vec3 middle = mix(swAir, swSkyFill, .32) + swBeamColor * (.045 * forward);
+    vec3 farTint = swAir + swBeamColor * (.085 * forward);
+    path.light += path.through * (middle * alpha.x + farTint * alpha.y);
+    path.through *= 1.0 - clamp(alpha.x + alpha.y, 0.0, 1.0);
   }
   #ifndef SW_NO_OCEAN
   void swWaterline(inout SwPath path, vec3 ray, float t) {
+    path.coverage = 1.0;
     vec3 p = swEye + t * ray;
     // A single grazing pixel may cover metres of ocean. Filter each wave
     // band by that footprint before applying the nonlinear specular term.
@@ -302,9 +343,9 @@ export const mediumOptics = /* glsl */ `
   void swExterior(inout SwPath path, vec3 ray, float a, float b, bool sky) {
     if (b <= a) return;
     #ifdef SW_NO_OCEAN
-    swAirSpan(path, b - a, ray, sky);
+    swAirSpan(path, a, b, ray, sky);
     #else
-    if (swOcean.x < .5) { swAirSpan(path, b - a, ray, sky); return; }
+    if (swOcean.x < .5) { swAirSpan(path, a, b, ray, sky); return; }
     // There is at most one crossing of a plane in a disjoint open
     // interval. Compose air, surface and water in ray order, keeping a
     // single instance of each expensive function in the driver IR.
@@ -313,24 +354,27 @@ export const mediumOptics = /* glsl */ `
     bool crossing = wetA != wetB;
     float t = b;
     if (crossing) t = clamp((swOcean.y - swEye.y) / ray.y, a, b);
-    SwPath water = SwPath(vec3(0.0), vec3(1.0), 0.0);
+    SwPath water = SwPath(vec3(0.0), vec3(1.0), 0.0, 0.0);
     if (wetA || wetB) swWater(water, ray, wetA ? a : t, wetB ? b : t);
     if (wetA) {
       path.light += path.through * water.light;
       path.through *= water.through;
-    } else swAirSpan(path, t - a, ray, sky);
+    } else swAirSpan(path, a, t, ray, sky);
     if (crossing) {
       swWaterline(path, ray, t);
       if (wetB) {
         path.light += path.through * water.light;
         path.through *= water.through;
-      } else swAirSpan(path, b - t, ray, sky);
+      } else swAirSpan(path, t, b, ray, sky);
     }
     #endif
   }
 
   SwPath swTransport(vec3 ray, float stop, bool sky) {
-    SwPath path = SwPath(vec3(0.0), vec3(1.0), 0.0);
+    #ifdef SW_SPATIAL
+      swOpaqueStop = stop;
+    #endif
+    SwPath path = SwPath(vec3(0.0), vec3(1.0), 0.0, 0.0);
     #ifdef SW_NO_SEALS
     swExterior(path, ray, 0.0, stop, sky);
     #else

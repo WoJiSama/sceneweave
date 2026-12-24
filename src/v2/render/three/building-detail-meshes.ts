@@ -348,16 +348,7 @@ export class BuildingPieces {
 
   mount(group: Group, mirrorX = false): boolean {
     const mountGeometry = (parts: ArchitecturalPart[]) => {
-      const geometry = assembleArchitecture(parts)
-      if (geometry && mirrorX) {
-        geometry.scale(-1, 1, 1)
-        const index = geometry.index!
-        for (let i = 0; i < index.count; i += 3) {
-          const b = index.getX(i + 1)
-          index.setX(i + 1, index.getX(i + 2))
-          index.setX(i + 2, b)
-        }
-      }
+      const geometry = assembleArchitecture(parts, mirrorX)
       return geometry ? this.tracker.trackGeometry(geometry) : undefined
     }
     for (const { geometries, name, material, detail, simpler } of this.batches.values()) {

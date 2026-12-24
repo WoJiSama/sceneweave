@@ -108,12 +108,19 @@ function cutsFace(edge: GeologyFacetV2, { face, normal: n }: Panel) {
     (p.x - a.x) * n.x + (p.y - a.y) * n.y + (p.elevationMm - a.elevationMm) * n.z
   const project = (p: WorldPointMm) => Math.abs(n.z) >= Math.max(Math.abs(n.x), Math.abs(n.y)) ? p
     : { x: Math.abs(n.x) > Math.abs(n.y) ? p.y : p.x, y: p.elevationMm }
-  const tri = [a, b, c].map(project)
-  const side = Math.sign(cross(difference(tri[1], tri[0]), difference(tri[2], tri[0])))
-  for (const [u, v] of [[edge.a, edge.b], [edge.b, edge.c], [edge.c, edge.a]]) {
+  // Most pairs share an endpoint or lie on the same side of the plane.
+  // Project a triangle only when an eligible segment reaches its plane.
+  let tri: PointMm[] | undefined, side = 0
+  for (let i = 0; i < 3; i++) {
+    const u = i === 0 ? edge.a : i === 1 ? edge.b : edge.c
+    const v = i === 0 ? edge.b : i === 1 ? edge.c : edge.a
     if (u === a || u === b || u === c || v === a || v === b || v === c) continue
     const du = distance(u), dv = distance(v)
     if (Math.min(du, dv) > eps || Math.max(du, dv) < -eps) continue
+    if (!tri) {
+      tri = [project(a), project(b), project(c)]
+      side = Math.sign(cross(difference(tri[1], tri[0]), difference(tri[2], tri[0])))
+    }
     let lo = 0, hi = 1
     if (Math.max(Math.abs(du), Math.abs(dv)) > eps) lo = hi = Math.max(0, Math.min(1, du / (du - dv)))
     const p = project(u), q = project(v)

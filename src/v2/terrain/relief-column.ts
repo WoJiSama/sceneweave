@@ -41,29 +41,43 @@ export function reliefPieces(host: Host, original: Face, bounds: BoundsMm, patch
     if (!cut.profile) continue
     const { min, max, nx, ny, segments } = cut.profile
     const step = (max - min) / segments
-    const projection = original.map(p => p.x * nx + p.y * ny)
-    const first = Math.max(0, Math.ceil((Math.min(...projection) - min) / step))
-    const last = Math.min(segments, Math.floor((Math.max(...projection) - min) / step))
+    let lo = Infinity, hi = -Infinity
+    for (const p of original) {
+      const projection = p.x * nx + p.y * ny
+      lo = Math.min(lo, projection)
+      hi = Math.max(hi, projection)
+    }
+    const first = Math.max(0, Math.ceil((lo - min) / step))
+    const last = Math.min(segments, Math.floor((hi - min) / step))
     for (let i = first; i <= last; i++) split(faces, p => p.x * nx + p.y * ny - min - i * step)
   }
   // A cut can follow a vertical station exactly. Its sill and crown must
   // then take precedence over the coincident projected rock edge.
-  if (cuts.length) edges.sort((a, b) => Number(!!b.cut) - Number(!!a.cut))
+  if (cuts.length && edges.length > 1) edges.sort((a, b) => Number(!!b.cut) - Number(!!a.cut))
   for (const face of faces) {
     const p = centroid(face)
     const rock = host.column(p, 'host')
     if (!rock.length) continue
+    if (!cuts.length) { visit(face, rock, edges); continue }
     const active = cuts.filter(cut => cut.ring.contains(p))
     if (!active.length) { visit(face, rock, edges); continue }
     // The validated rock intervals cannot change order inside this
     // projection. Only a cavity plane can cross them or another cavity.
-    const planes = rock.flatMap(({ bottom, top }) => bottom ? [bottom.value, top.value] : [top.value])
     const pieces = [face]
-    for (const cut of active) for (const plane of [cut.bottom, cut.top]) {
-      for (const other of planes) split(pieces, q => plane(q) - other(q))
-      planes.push(plane)
+    const planes = []
+    for (const span of rock) {
+      if (span.bottom) planes.push(span.bottom.value)
+      planes.push(span.top.value)
     }
-    for (const piece of pieces) visit(piece, host.column(centroid(piece)), edges)
+    for (const cut of active) {
+      for (const other of planes) split(pieces, q => cut.bottom() - other(q))
+      for (const other of planes) split(pieces, q => cut.top(q) - other(q))
+      // The crown never crosses its own floor.
+      planes.push(cut.bottom, cut.top)
+    }
+    // No new centroid means the same oriented panel stack, including ties.
+    if (pieces.length === 1) visit(face, host.excavate(p, rock), edges)
+    else for (const piece of pieces) visit(piece, host.column(centroid(piece)), edges)
   }
 }
 
@@ -79,7 +93,8 @@ function onEdge({ a, b, nx, ny }: Edge, p: PointMm) {
 function lift(host: Host, p: PointMm, plane: BedPlane) {
   const f = plane.face
   if (f && (f.cliffId || f.kind === 'floating-rock')) {
-    for (const knot of [f.a, f.b, f.c]) {
+    for (let i = 0; i < 3; i++) {
+      const knot = i === 0 ? f.a : i === 1 ? f.b : f.c
       if (Math.abs(p.x - knot.x) <= epsilonMm && Math.abs(p.y - knot.y) <= epsilonMm &&
         (f.kind === 'floating-rock' || host.relief.rockKnots.has(knot))) return knot
     }
@@ -146,11 +161,14 @@ export function appendRelief(host: Host, facets: GeologyFacetV2[], triangle: Fac
   reliefPieces(host, triangle, padBounds(bounds, 1e-6), patches, cuts, (face, spans, edges) => {
     function draw(plane: BedPlane, up: boolean) {
       if (plane.face && host.broad.has(plane.face)) return
-      const points = face.map(p => lift(host, p, plane))
-      for (let j = 2; j < points.length; j++) {
+      const first = lift(host, face[0], plane)
+      let previous = lift(host, face[1], plane)
+      for (let j = 2; j < face.length; j++) {
         const before = facets.length
-        emit(facets, points[0], points[up ? j - 1 : j], points[up ? j : j - 1], plane.kind, plane.entityId, plane.spaceId)
+        const next = lift(host, face[j], plane)
+        emit(facets, first, up ? previous : next, up ? next : previous, plane.kind, plane.entityId, plane.spaceId)
         if (before !== facets.length && plane.cliffId) facets[before].cliffId = plane.cliffId
+        previous = next
       }
     }
     for (const span of spans) {
@@ -160,8 +178,11 @@ export function appendRelief(host: Host, facets: GeologyFacetV2[], triangle: Fac
     if (!edges.length || !spans.length) return
     for (let i = 0; i < face.length; i++) {
       const a = face[i], b = face[(i + 1) % face.length]
-      const edge = edges.find(e => onEdge(e, a) && onEdge(e, b))
-      if (edge) seam(host, facets, a, b, spans, edge, cuts)
+      for (const edge of edges) {
+        if (!onEdge(edge, a) || !onEdge(edge, b)) continue
+        seam(host, facets, a, b, spans, edge, cuts)
+        break
+      }
     }
   })
 }

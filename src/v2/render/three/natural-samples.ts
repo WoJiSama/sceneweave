@@ -32,6 +32,20 @@ export interface Channels {
 
 export interface NaturalPixels extends Channels { view: WorldViewV2; detail?: Uint8Array<ArrayBuffer> }
 
+/** Only deterministic, scene-independent pixels may be supplied here. The
+ * ground job lends them to the synchronous texture factories until disposal. */
+export interface DetailSamples {
+  waves?: Uint8Array<ArrayBuffer>
+  grain?: Uint8Array<ArrayBuffer>
+  clouds?: Uint8Array<ArrayBuffer>
+  leaves?: { width: number; height: number; data: Uint8Array<ArrayBuffer> }[]
+}
+export let detailSamples: DetailSamples | undefined
+export function lendDetailSamples(samples: DetailSamples) {
+  detailSamples = samples
+  return () => { if (detailSamples === samples) detailSamples = undefined }
+}
+
 export function sampleSize(bounds: TerrainBoundsM) {
   const spanX = Math.max(0.001, bounds.maxX - bounds.minX), spanZ = Math.max(0.001, bounds.maxZ - bounds.minZ)
   const spacing = Math.max(0.135, Math.sqrt(spanX * spanZ / 90000))

@@ -3,16 +3,17 @@ import {
   createEscarpmentProfile, createGroundSamplerMm, resolveFluidSettings, type EscarpmentV2,
   type AudienceSceneV2, type MaterialTriple, type PointMm, type TerrainAreaV2, type TerrainExcavationV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { geologyForView, naturalNoise, rockEdgeIndex, unpairedRockEdges, usesNaturalSurfaceColor,
+import { A4_PORTAL_USERDATA_KEY, extractExcavationApertures, geologyForView, naturalNoise, rockEdgeIndex, unpairedRockEdges, usesNaturalSurfaceColor,
   type GeologyFacetV2, type GeologyTileV2, type RockSurfaceMeshV3 } from '@sceneweave/terrain'
 import { addMesh, meshGeometry, resolveSurfaceAssetMaterial, surfaceMaterial } from './architecture.js'
 import type { SurfaceTextureMode } from './engine.js'
 import type { NaturalGround } from './natural-ground.js'
 import type { PackResolver } from './pack-context.js'
-import { rockNormals, weldTable, type RockFaceKind } from './rock-normals.js'
-import { mountTerrainRocks, rockPlanForView, rockSceneForView, rockSurfaceMesh } from './rock-mass-render.js'
+import { rockNormalSteps, weldTable, type RockFaceKind } from './rock-normals.js'
+import { bakeTerrainSkySteps, beginRockBake, mountTerrainRocksSteps, rockPlanForView, rockSceneForView, rockSurfaceMesh } from './rock-mass-render.js'
 import { mineralSurface, plannedLithologies, registerRockFinish, resolveRockAppearance, rockFinish, rockPaint, type RockMassSurface } from './rock-finish.js'
 import { updateSurfaceNormals } from './surface-normals.js'
+import { setGeometryBounds } from './geometry-bounds.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
@@ -105,10 +106,13 @@ function coords(p: WorldPointMm) {
 
 /** Cache only immutable tile data. A mount owns its normals, split vertices,
  * natural UVs and colours, even for a region made from a single tile. */
-function* geometryFor(batch: Batch, repeat: [number, number] = [1, 1], collectRim = false, cave?: TerrainExcavationV2): Generator<void, Piece> {
+function* geometryFor(batch: Batch, repeat: [number, number] = [1, 1], collectRim = false, cave?: TerrainExcavationV2,
+  untextured = false): Generator<void, Piece> {
   const seed = cave?.seed ?? 0
   const natural = cave && (cave.ceiling?.kind ?? 'natural') === 'natural'
-  const signature = repeat.join(',') + '/' + seed + '/' + !!natural
+  const returns = untextured && cave
+  const signature = repeat.join(',') + '/' + seed + '/' + !!natural +
+    (returns ? '/' + returns.bottomElevationMm + '/' + returns.clearHeightMm + '/' + !!returns.cutColor : '')
   if (batch.piece && batch.repeat === signature) return batch.piece
   const textureOffset = ((Math.imul(seed, 0x9e3779b1) >>> 0) / 4294967296) * 19 + .37
   const count = batch.faces.length
@@ -142,6 +146,7 @@ function* geometryFor(batch: Batch, repeat: [number, number] = [1, 1], collectRi
   const positions = new Float32Array(points.length * 3), uv = new Float32Array(points.length * 2)
   const colors = batch.part === 'ground' ? undefined : new Float32Array(positions.length)
   for (let i = 0; i < points.length; i++) {
+    if ((i & 2047) === 2047) yield
     const q = points[i], axis = axes[i] % 3
     const x = q.x / 1000, y = q.elevationMm / 1000, z = q.y / 1000
     positions[i * 3] = x
@@ -152,10 +157,15 @@ function* geometryFor(batch: Batch, repeat: [number, number] = [1, 1], collectRi
     uv[i * 2] = ((axis === 1 ? z : x) + shift) / repeat[0]
     uv[i * 2 + 1] = (axis ? y : z) / repeat[1]
     if (colors) {
-      const [r, g, b] = mineralTint(x, y, z, seed, batch.part === 'floating-rock')
-      colors[i * 3] = r
-      colors[i * 3 + 1] = g
-      colors[i * 3 + 2] = b
+      // Keep the floor and inherited texture finishes unchanged. The same
+      // value field crosses tile, UV and arch boundaries. Explicit paint
+      // supplies the entire hue, automatic rock keeps its mineral variation.
+      const wallOrCeiling = axes[i] && returns
+      const shade = wallOrCeiling ? returnValue(x, y, z, wallOrCeiling) : 1
+      const [r, g, b] = wallOrCeiling && wallOrCeiling.cutColor ? [1, 1, 1] : mineralTint(x, y, z, seed, batch.part === 'floating-rock')
+      colors[i * 3] = r * shade
+      colors[i * 3 + 1] = g * shade
+      colors[i * 3 + 2] = b * shade
     }
   }
   // Cull the same Float32 collapses as meshGeometry. Face metadata must
@@ -164,6 +174,7 @@ function* geometryFor(batch: Batch, repeat: [number, number] = [1, 1], collectRi
   let folded: Uint8Array | undefined
   let used = 0
   for (let i = 0; i < indices.length; i += 3) {
+    if (i && (i & 4095) === 0) yield
     const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3
     const bx = positions[b] - positions[a], by = positions[b + 1] - positions[a + 1], bz = positions[b + 2] - positions[a + 2]
     const cx = positions[c] - positions[a], cy = positions[c + 1] - positions[a + 1], cz = positions[c + 2] - positions[a + 2]
@@ -185,6 +196,14 @@ function* geometryFor(batch: Batch, repeat: [number, number] = [1, 1], collectRi
   }
   batch.repeat = signature
   return batch.piece = { positions, uv, colors, indices: indices.subarray(0, used), faceKinds, folded }
+}
+
+function returnValue(x: number, y: number, z: number, cut: TerrainExcavationV2) {
+  const h = y - cut.bottomElevationMm / 1000
+  const heel = 1 - THREE.MathUtils.smoothstep(h, 0, .65)
+  const recess = THREE.MathUtils.smoothstep(h / Math.max(.001, cut.clearHeightMm / 1000), .62, 1.18)
+  const bedding = naturalNoise(.39 * x - .21 * z, .17 * x + .089 * z + 1.13 * y, (cut.seed ?? 0) ^ 1283)
+  return .985 - .108 * bedding - .103 * heel - .074 * recess
 }
 
 function regionGeometry(pieces: Piece[], natural: boolean) {
@@ -220,6 +239,7 @@ function regionGeometry(pieces: Piece[], natural: boolean) {
   if (uv) geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2))
   if (colors) geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
   geometry.setIndex(new THREE.BufferAttribute(indices, 1))
+  setGeometryBounds(geometry, positions)
   // Only turf needs initial normals for tint and the gentle-interior shortcut.
   if (!colors) updateSurfaceNormals(geometry)
   return { geometry, faceKinds, folded }
@@ -294,10 +314,12 @@ function retainRim(batch: Batch, unmatched: Map<number, number>) {
   return edges
 }
 
-function portalCollector(cuts: Map<string, TerrainExcavationV2>) {
-  if (![...cuts.values()].some(cut => cut.entranceFrame && cut.entranceFrame !== 'none')) return
+function portalCollector(cuts: Map<string, TerrainExcavationV2>, exportStatic: boolean) {
+  if (![...cuts.values()].some(cut => !exportStatic && cut.visibility === 'public' ||
+    cut.entranceFrame && cut.entranceFrame !== 'none')) return
   const edges = new Map<string, Rim>()
   return {
+    edges,
     *collect(batch: Batch) {
       if (batch.part !== 'excavation') return
       // A finish-only edit can add a frame to already cached rock.
@@ -356,6 +378,8 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
   const geology = geologyForView(view)
   scene = rockSceneForView(view, scene)
   const plan = rockPlanForView(view, scene)
+  const synchronous: boolean | void = yield
+  const bake = exportStatic || synchronous ? undefined : beginRockBake(view, scene, geology, plan, quality, tracker)
   const lithologies = plannedLithologies(plan)
   const groundContacts = new Map<THREE.MeshStandardMaterial, boolean>()
   const areas = new Map(view.terrainAreas.map(area => [area.id, area]))
@@ -392,8 +416,8 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
   })
   const paint = paintedAreaAt && (({ a, b, c }: GeologyFacetV2) =>
     paintedAreaAt({ x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 })?.id)
-  const normals: Parameters<typeof rockNormals>[0] = []
-  const portals = portalCollector(cuts)
+  const normals: Parameters<typeof rockNormalSteps>[0] = []
+  const portals = portalCollector(cuts, exportStatic)
   const surfaces = new Map<string, GeologicalFinish>()
   const hostFinishes = new Map<string, Map<string, GeologicalFinish>>()
   const slopeFinishes = new Map<string, GeologicalFinish>()
@@ -441,7 +465,7 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
       const surface = rockPack ? rockPack.getSurfaceMaterial(THREE, 'ground-rock') :
         area?.kind === 'water' ? packFor(area.packId).getSurfaceMaterial(THREE, resolveFluidSettings(area).bedMaterial) : lookup(area)
       const triple = !exterior || stone || area?.material === 'ground-rock' ? mineral(surface) : surface
-      const piece = yield* geometryFor(batch, triple.repeatMeters, tile.castsShadow && !!portals, cave)
+      const piece = yield* geometryFor(batch, triple.repeatMeters, tile.castsShadow && !!portals, cave, !ref && !area?.textureAssetId)
       if (tile.castsShadow && portals) yield* portals.collect(batch)
       const rockHost = !!cliff || part === 'floating-rock' || part === 'excavation' && !colour
       const cohort = rockHost || stone ? rockFinishKey(cliff, area, rockPack!.id) : part + '//' + (area?.id ?? colour ?? '')
@@ -529,15 +553,21 @@ export function* mountGeologicalGround(group: THREE.Group, view: WorldViewV2, pa
     }
     yield
   }
-  if (normals.some(s => s.rock || s.folded)) rockNormals(normals)
+  if (normals.some(s => s.rock || s.folded)) yield* rockNormalSteps(normals, exportStatic)
   portals?.finish(group, packFor, tracker)
+  if (!exportStatic) {
+    yield
+    group.userData[A4_PORTAL_USERDATA_KEY] = extractExcavationApertures(view, geology, scene, portals?.edges.values())
+  }
+  const sky = exportStatic ? undefined : yield* bakeTerrainSkySteps(group, view, scene, geology, plan, quality, normals.map(s => s.geometry), bake)
   const hostSurfaces: RockSurfaceMeshV3[] = []
   for (const { mesh, id, hostKind } of hostMeshes) {
     mesh.updateWorldMatrix(true, false)
     hostSurfaces.push(rockSurfaceMesh(mesh.geometry, { id: `${id}/face/${hostSurfaces.length}`, hostId: id, hostKind }, mesh.matrixWorld))
+    yield
   }
-  const edgeEcology = mountTerrainRocks(group, view, scene, packFor, tracker, quality, mode, {
-    geology, plan, hostSurfaces, groundContacts, exportStatic,
+  const edgeEcology = yield* mountTerrainRocksSteps(group, view, scene, packFor, tracker, quality, mode, {
+    geology, plan, hostSurfaces, groundContacts, exportStatic, sky, bake,
     resolveMaterial(instance, resolvePack) {
       const cliff = cliffs.get(instance.hostId)
       if (instance.hostKind === 'heightfield' || instance.hostKind === 'talus' && !cliff && view.floor.terrainDomain !== 'patches') {

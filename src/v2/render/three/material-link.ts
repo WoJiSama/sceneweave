@@ -1,4 +1,40 @@
 import type { Camera, Material, Object3D, Scene, WebGLRenderer } from 'three'
+import type { BuildSteps } from './build-steps.js'
+
+export type Program = NonNullable<WebGLRenderer['info']['programs']>[number] & { isReady?(): boolean }
+
+// Three r187's compileAsync polls only materialProperties.currentProgram. A
+// shared material can have both instanced and ordinary variants, and two
+// sides for transparent draws. Retain the actual linked programs, never a
+// hand-built approximation to the renderer's cache key. A disposed program
+// cannot make a later program with the same key appear ready.
+const initialized = new WeakMap<WebGLRenderer, WeakSet<Program>>()
+
+export function collectPrograms(renderer: WebGLRenderer, materials: Set<Material>, programs: Set<Program>) {
+  for (const m of materials) {
+    const state = renderer.properties.get(m) as { programs?: Map<string, Program> }
+    for (const p of state.programs?.values() ?? []) programs.add(p)
+  }
+}
+
+export function* initializePrograms(renderer: WebGLRenderer, programs: Set<Program>): BuildSteps<void> {
+  let ready = initialized.get(renderer)
+  if (!ready) initialized.set(renderer, ready = new WeakSet())
+  while (programs.size) {
+    for (const p of programs) {
+      if (p.usedTimes > 0 && p.program && !ready.has(p)) {
+        if (p.isReady && !p.isReady()) continue
+        // Leave WebGL diagnostics enabled. First-use logs, uniforms and
+        // attributes are initialized together, outside the visible draw.
+        p.getUniforms()
+        ready.add(p)
+        yield
+      }
+      programs.delete(p)
+    }
+    if (programs.size && (yield 'frame')) return
+  }
+}
 
 // Cancelling a preview must remove it from all render/pick lists immediately.
 // ANGLE can still be polling COMPLETION_STATUS_KHR for the cancelled batch.

@@ -2,8 +2,8 @@ import { timeAnchors } from '@sceneweave/terrain'
 import { Aperture, Box, CloudSun, Eye, EyeOff, Palette, RotateCcw, Save, Sun, Waves, Wind } from 'lucide-react'
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import type { SceneweaveCanvas2DEditor } from '@sceneweave/render-canvas2d'
-import { patchVisualModule, resolveVisuals, sameJsonValue, visualRanges, visualsSchema } from '@sceneweave/core'
-import type { EnvironmentV2, VisualModule, Visuals3D, WorldStore } from '@sceneweave/core'
+import { patchVisualModule, resolveLookStyle, resolveVisuals, sameJsonValue, visualRanges, visualsSchema } from '@sceneweave/core'
+import type { EnvironmentV2, LightingLook, VisualModule, Visuals3D, WorldStore } from '@sceneweave/core'
 import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import './visuals-panel.css'
 
@@ -60,6 +60,7 @@ function readPresets(): Preset[] {
 
 interface VisualProps {
   environment: EnvironmentV2
+  lookStyle?: LightingLook
   store: WorldStore
   engine?: SceneweaveThreeEngine
   editor: RefObject<SceneweaveCanvas2DEditor | null>
@@ -67,7 +68,7 @@ interface VisualProps {
   hasPaint: boolean
 }
 
-export function VisualsPanel({ environment, store, engine, masked, editor, hasPaint }: VisualProps) {
+export function VisualsPanel({ environment, lookStyle, store, engine, masked, editor, hasPaint }: VisualProps) {
   const [active, setActive] = useState<VisualModule>(engine ? 'focus' : 'wind')
   const [saved, setSaved] = useState(readPresets)
   const [naming, setNaming] = useState(false)
@@ -78,7 +79,12 @@ export function VisualsPanel({ environment, store, engine, masked, editor, hasPa
   const gesture = useRef<{ id: number; key: string; patch?: Visuals3D[VisualModule] } | null>(null)
   const edits = environment.visuals3D
   const enabled = edits?.[active]?.enabled !== false
-  const values: Record<string, number> = resolveVisuals({ ...environment, visuals3D: draft ?? edits }, true)[active]
+  const effectiveEdits = draft ?? edits
+  const values: Record<string, number> = resolveVisuals({ ...environment, visuals3D: effectiveEdits }, true)[active]
+  if (active === 'air' && effectiveEdits?.air?.shafts === undefined
+    && environment.sky && (environment.sky.sunVisible ?? environment.timeOfDay !== 'night')) {
+    values.shafts = (lookStyle ?? resolveLookStyle(environment)) === 'monumental' ? 16 : 7
+  }
   const ranges: Record<string, readonly [number, number]> = visualRanges[active]
   const choices = [...presets, ...saved]
   const selected = edits ? choices.findIndex(item => sameJsonValue(item.settings, edits)) : -2

@@ -3,7 +3,7 @@ import { createEscarpmentProfile, type EscarpmentV2 } from '@sceneweave/core'
 import { naturalNoise } from '@sceneweave/terrain'
 import { Layout, mm, pt, rect, smooth, type XY } from './layout.js'
 import { Detail, tile } from './details.js'
-import { carpentry } from './cliff-carpentry.js'
+import { carpentry, cutStone } from './cliff-carpentry.js'
 
 const base = .23, lower = 11.4, high = 22.8, crown = 39
 type Timber = Awaited<ReturnType<typeof carpentry>>
@@ -168,9 +168,11 @@ async function lowGate(w: Layout) {
   }
   const back = await screen.embed(w, 'carved-screen', '鎏金透雕屏')
   back(57, 4.86, 1, at)
-  const vault = new Detail()
+  const stoneShades = ['#54362a', '#6c4635', '#623423']
+  const masonry = [...stoneShades, '#71442e', '#825339', '#b5804e', '#6b4637', '#905c3c']
+  const vault = new Detail(Object.fromEntries(masonry.map(color => [color, cutStone])))
   for (let i = 0; i < 3; i++) {
-    const z = -i * 6.8, shade = ['#54362a', '#6c4635', '#623423'][i]
+    const z = -i * 6.8, shade = stoneShades[i]
     for (const dir of [-1, 1]) {
       const x = dir * 5.05
       for (let block = 0; block < 8; block++) vault.box(block % 3 ? shade : '#71442e',
@@ -323,6 +325,7 @@ function skyline(w: Layout, kit: Timber) {
 export default async function compose(id: string, title: string) {
   const w = new Layout(id, title, 'fantasy-medieval', 'warm', 108, 84, '金溪 · 长明关', 5978)
   const env = w.doc.environment
+  env.lookStyle = 'monumental'
   env.sunAzimuthDeg = 222
   env.sunElevationDeg = 26
   env.landscape = { ...env.landscape!, horizon: 'mountains', reliefStrength: 1.31 }

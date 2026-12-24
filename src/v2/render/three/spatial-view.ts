@@ -1,6 +1,6 @@
 import * as THREE from 'three'
-import { isLayerHidden, sameJsonValue, type PointMm, type SpatialQueryV2, type WorldPointMm, type WorldViewV2 } from '@sceneweave/core'
-import { bindGeologyToView, geologyForView, type RoofShelter } from '@sceneweave/terrain'
+import { isLayerHidden, propFixtureGlow, propModuleKind, sameJsonValue, type PointMm, type SpatialQueryV2, type WorldPointMm, type WorldViewV2 } from '@sceneweave/core'
+import { bindGeologyToView, geologyForView, isWindTree, propContactChanges, type RoofShelter } from '@sceneweave/terrain'
 import type { ThemePackLoadOptions } from './pack-context.js'
 import { bindRockMassScene, hasEdgeEcologyHost } from './rock-mass-render.js'
 import { spatialRoofShelter } from './weather-shelter.js'
@@ -40,6 +40,68 @@ export function spatialViews(view: WorldViewV2, context?: Context) {
   return { view: copy, siblings }
 }
 
+/** Compare visibility at both ends before allowing a previous GM frame to
+ * remain interactive. A new object need not invalidate an entire floor, but
+ * a change of the disclosure of an existing object always does. */
+export function sameFloorPrivacy(a: WorldViewV2, b: WorldViewV2) {
+  if (a === b) return true
+  if (a.audience !== b.audience || a.sourceId !== b.sourceId || a.floor.id !== b.floor.id ||
+    a.floor.visibility !== b.floor.visibility || !sameJsonValue(a.layers, b.layers) ||
+    !sameJsonValue(a.privacyVolumes, b.privacyVolumes) || !sameJsonValue(a.privacyMasks, b.privacyMasks)) return false
+  for (const key of ['buildings', 'rooms', 'props', 'lights', 'paths', 'terrainAreas', 'excavations', 'escarpments', 'enclosures', 'notes'] as const) {
+    if (a[key] === b[key]) continue
+    const before = new Map<string, { visibility: string; layerId?: string }>()
+    for (const item of a[key] ?? []) before.set(item.id, item)
+    for (const item of b[key] ?? []) {
+      const old = before.get(item.id)
+      if (old && (old.visibility !== item.visibility || old.layerId !== ('layerId' in item ? item.layerId : undefined))) return false
+    }
+  }
+  if (a.walls !== b.walls) {
+    const secrets = (view: WorldViewV2) => view.walls.flatMap(w => w.openings.filter(o => o.secret && !o.revealed).map(o => [w.id, o.id]))
+    if (!sameJsonValue(secrets(a), secrets(b))) return false
+  }
+  return true
+}
+
+export function sameSpatialPrivacy(a?: Context, b?: Context) {
+  if (!a || !b) return !a && !b
+  const p = a.scene, q = b.scene
+  return p === q || (p.sourceId === q.sourceId && p.audience === q.audience && p.floors.length === q.floors.length &&
+    sameJsonValue(p.privacyVolumes, q.privacyVolumes) && p.floors.every((v, i) => sameFloorPrivacy(v, q.floors[i])))
+}
+
+function plainLights(before: WorldViewV2, after: WorldViewV2) {
+  const old = new Map(before.lights.map(l => [l.id, l]))
+  const independent = (l: WorldViewV2['lights'][number]) => !l.roomId && !l.spaceId && l.supportElevationMm === undefined &&
+    !isLayerHidden(after.layers, l.layerId)
+  for (const light of after.lights) {
+    const previous = old.get(light.id)
+    old.delete(light.id)
+    if (sameJsonValue(previous, light)) continue
+    if (!independent(light) || previous && (!independent(previous) || previous.visibility !== light.visibility)) return false
+  }
+  return [...old.values()].every(independent)
+}
+
+/** Only rigid transforms of independent, already mounted objects qualify.
+ * Full structural and runoff results still need comparing on rock hosts. */
+function plainPoses(before: WorldViewV2, after: WorldViewV2) {
+  if (before.props.length !== after.props.length || geologyForView(before) !== geologyForView(after)) return false
+  for (let i = 0; i < after.props.length; i++) {
+    const a = before.props[i], b = after.props[i]
+    if (sameJsonValue(a, b)) continue
+    const { positionMm, elevationMm, rotationDeg } = b
+    if (!sameJsonValue({ ...a, positionMm, elevationMm, rotationDeg }, b) ||
+      b.roomId || b.spaceId || b.supportElevationMm !== undefined || b.mount || b.mountSource || b.pinnedMount ||
+      b.pinnedGrowth || b.growth || b.joint || b.bakedJoinGroup || b.autoJoin || b.autoMount || b.autoVegetation ||
+      b.fluidContact || b.sightlineSegmentsMm || b.token || b.extras || b.modelAssetId || b.glow ||
+      b.category === 'bridge-rail' || b.volumeKind === 'rail' || b.volumeKind === 'lamp' || propModuleKind(b) === 'lamp' ||
+      propFixtureGlow(b) || isWindTree(b) || isLayerHidden(after.layers, b.layerId)) return false
+  }
+  return propContactChanges(before, after)?.length === 0
+}
+
 /** Keep presentation edits local. X-ray shares the active floor and query
  * with single mode. Never cross audience or world boundaries. Geometry carrying privacy,
  * spill landings, landscape or host changes always fails this check. */
@@ -58,7 +120,7 @@ export function spatialEdit(a: Context, b: Context, floorId: string) {
     (p.floors.some(hasEdgeEcologyHost) || q.floors.some(hasEdgeEcologyHost))) return
   const shells = !sameJsonValue(p.enclosures, q.enclosures)
   const cuts = !sameJsonValue(p.excavations, q.excavations)
-  let props = false
+  let props = false, lights = false
   for (let i = 0; i < p.floors.length; i++) {
     const before = p.floors[i], after = q.floors[i]
     if (before === after) continue
@@ -67,21 +129,25 @@ export function spatialEdit(a: Context, b: Context, floorId: string) {
     if (main && !sameJsonValue(before.props, after.props)) props = true
     if (!sameJsonValue({ ...before, environment: after.environment, enclosures: after.enclosures,
       ...(main && { props: after.props, notes: after.notes, lights: after.lights, ...(cuts && { excavations: after.excavations }) }) }, after)) return
-    if (main && !sameJsonValue(before.lights, after.lights)) props = true
+    if (main && !sameJsonValue(before.lights, after.lights)) lights = true
   }
   // Any floor can contribute headroom, shelter or a runoff source to another
   // floor's ecology, even in the single-floor projection.
-  if ((props || shells || cuts) && (p.floors.some(hasEdgeEcologyHost) || q.floors.some(hasEdgeEcologyHost))) return
+  const ecology = p.floors.some(hasEdgeEcologyHost) || q.floors.some(hasEdgeEcologyHost)
+  if (shells && ecology) return
   if (cuts) {
     // A cut can change a roof garden, foundation, spill, mounted light or
     // the ground height of a neighbour. Narrow the swap to the active
     // terrain only when every other support consumer will remain valid.
-    if (environment || shells || props || q.audience !== 'gm' || q.floors.some(v => v.floor.surfaceHostFloorId === floorId)) return
+    if (environment || shells || props || lights || q.audience !== 'gm' || q.floors.some(v => v.floor.surfaceHostFloorId === floorId)) return
     const main = q.floors.find(v => v.floor.id === floorId)
     if (!main) return
     const otherHosts = (scene: Context['scene']) => scene.excavations.filter(c => c.terrainFloorId !== floorId || c.floorId !== floorId)
     if (!sameJsonValue(otherHosts(p), otherHosts(q))) return
     const previous = p.floors.find(v => v.floor.id === floorId)!
+    // The engine also excludes resident sibling ecology before swapping a
+    // local surface. Test the host itself here, and both outlines below.
+    if (hasEdgeEcologyHost(previous) || hasEdgeEcologyHost(main)) return
     const columns = changedExcavationBounds(previous, main)
     if (affectsConstruction(main, columns)) return
     const old = geologyForView(previous)
@@ -104,7 +170,15 @@ export function spatialEdit(a: Context, b: Context, floorId: string) {
     }
     return 'terrain'
   }
-  if (props) return environment || shells ? undefined : 'props'
+  if (props || lights) {
+    if (environment || shells || !sameJsonValue(p.cameraViewpoints, q.cameraViewpoints)) return
+    const i = q.floors.findIndex(v => v.floor.id === floorId)
+    if (lights && !plainLights(p.floors[i], q.floors[i])) return
+    if (!props) return 'lights'
+    if (!lights && plainPoses(p.floors[i], q.floors[i])) return 'pose'
+    if (!ecology) return 'props'
+    return
+  }
   if (shells) return 'shells'
   return environment ? 'atmosphere' : 'same'
 }

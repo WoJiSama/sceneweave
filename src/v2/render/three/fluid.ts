@@ -8,6 +8,7 @@ import type { PlanRing, ThreeThemePack } from './architecture.js'
 import { addFluidBed, addFluidCliffs, sampleFluidOpening, type FluidGroundGrid } from './fluid-bed.js'
 import { hullSection, makeHull } from './enclosure-geometry.js'
 import { FluidMeshCache } from './fluid-mesh-cache.js'
+import { setGeometryBounds } from './geometry-bounds.js'
 import { addFluidDecorations } from './fluid-decorations.js'
 import { createFluidRenderState, fluidPalette, setUpFluidSurface, type FluidDebugView } from './fluid-material.js'
 import type { ThreeQuality } from './prop-adapter.js'
@@ -16,6 +17,15 @@ import type { PackResolver } from './pack-context.js'
 
 interface FluidRegion { area: TerrainAreaV2; ring: PlanRing }
 interface VisibleFluidRegion { area: TerrainAreaV2; polygons: PlanRing[][] }
+
+function* sampleBed(points: PlanRing, height: (x: number, z: number) => number) {
+  const bed = new Float64Array(points.length)
+  for (let i = 0; i < points.length; i++) {
+    if (i && i % 128 === 0) yield
+    bed[i] = height(points[i][0], points[i][1])
+  }
+  return bed
+}
 
 /** Static geometry has no optical shader. Keep submerged authored ponds
  * inside the union of sealed hulls, even when their centre is outside.
@@ -129,7 +139,7 @@ export function createFluidRendering(
       // Carved and suspended land already contains a solid bed, including
       // its cut openings. A second bed could protrude into a tunnel or sky.
       const integral = geologicalBed && !view.excavations?.some(cut => cut.id === area.spaceId)
-      let bedY = integral ? geometry.points.map(([x, z]) => groundHeight(x, z))
+      let bedY = integral ? yield* sampleBed(geometry.points, groundHeight)
         : addFluidBed(group, profile, geometry, samples, height, sourcePack, tracker, bed)
       yield
       if (!integral) addFluidCliffs(group, profile, geometry, height, groundHeight, sourcePack, tracker, grid, shoreHeight)
@@ -141,7 +151,7 @@ export function createFluidRendering(
           const clipped = yield* meshes.mesh(profile, visible, quality, budgetFactor)
           geometry = clipped.geometry
           samples = clipped.samples
-          bedY = geometry.points.map(([x, z]) => integral ? groundHeight(x, z) : height.heightAt(x, z))
+          bedY = yield* sampleBed(geometry.points, integral ? groundHeight : (x, z) => height.heightAt(x, z))
         }
         if (!visible.length || !geometry.indices.length) {
           if (group.children.length) parent.add(group)
@@ -153,7 +163,7 @@ export function createFluidRendering(
         : yield* addFluidDecorations(group, profile, height, groundHeight, sourcePack, quality, budgetFactor, sampleDecoration)
       yield
       if (attachment.group.children.length) decorations.push(attachment.group)
-      const positions: number[] = [], uvs: number[] = []
+      const positions = new Float32Array(3 * samples.length), uvs = new Float32Array(2 * samples.length)
       const colors = new Float32Array(3 * samples.length)
       const control = new Float32Array(4 * samples.length), flow = new Float32Array(4 * samples.length)
       const decorationFlow = attachment.flow(geometry.points, samples, flowCache)
@@ -162,11 +172,14 @@ export function createFluidRendering(
       // A still surface uses one phase origin across every visible source in the view.
       const { x: originX, y: originZ } = effective ? view.boundsMm : profile.boundsMm
       for (let i = 0; i < geometry.points.length; i++) {
+        if (i && i % 1024 === 0) yield
         const [x, z] = geometry.points[i]
         const sample = samples[i], depth = Math.max(0, height.level - bedY[i])
-        positions.push(x, height.level, z)
-        if (profile.hasReliableFlow) uvs.push(sample.alongMm / 1000, sample.acrossMm / 1000)
-        else uvs.push(x - originX / 1000, z - originZ / 1000)
+        positions[i * 3] = x
+        positions[i * 3 + 1] = height.level
+        positions[i * 3 + 2] = z
+        uvs[i * 2] = profile.hasReliableFlow ? sample.alongMm / 1000 : x - originX / 1000
+        uvs[i * 2 + 1] = profile.hasReliableFlow ? sample.acrossMm / 1000 : z - originZ / 1000
         const distance = Math.min(100, sample.distanceToBankMm / 1000)
         const shoreFoam = sample.bank === 'open' ? 0 : sample.bank === 'sand' ? 0.23 : sample.bank === 'soil' ? 0.58 : 0.92
         const slot = i * 4
@@ -182,6 +195,7 @@ export function createFluidRendering(
         tint.copy(palette.shallow).lerp(palette.deep, colorDepth)
         tint.toArray(colors, i * 3)
       }
+      yield
       const surface = meshGeometry(positions, uvs, geometry.indices, true)
       if (!surface.index!.count) {
         surface.dispose()
@@ -189,6 +203,7 @@ export function createFluidRendering(
         continue
       }
       surface.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+      setGeometryBounds(surface, positions)
       surface.setAttribute('fluidControl', new THREE.BufferAttribute(control, 4))
       surface.setAttribute('fluidFlow', new THREE.BufferAttribute(flow, 4))
       surface.setAttribute('fluidDecorationFlow', new THREE.Float32BufferAttribute(decorationFlow, 3))

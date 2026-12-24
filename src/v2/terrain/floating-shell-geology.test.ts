@@ -1,7 +1,8 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import {
   createBlankWorld, filterSceneForAudience, parseWorldBlueprint, WorldStore, type TerrainAreaV2, type WorldPointMm,
 } from '@sceneweave/core'
+import * as geologyModule from './geology.js'
 import { compileGeology } from './geology.js'
 import { rockVertexIndex } from './excavation-weld.js'
 import { migrateFloatingShells } from './floating-shell-migration.js'
@@ -10,6 +11,64 @@ import { encodeHeightfieldRle } from './heightfield.js'
 
 const rectangle = (left: number, top: number, right: number, bottom: number) =>
   [{ x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom }]
+
+function paintedSculptedFloor() {
+  const doc = createBlankWorld({ widthMm: 16000, heightMm: 16000 })
+  const heightfield = { originMm: { x: 0, y: 0 }, cols: 17, rows: 17, cellSizeMm: 1000,
+    rleMm: encodeHeightfieldRle(Array.from({ length: 289 }, (_, i) => {
+      const x = i % 17, y = Math.trunc(i / 17)
+      return x >= 3 && x <= 13 && y >= 3 && y <= 13 ? 750 : 0
+    })) }
+  const floor = { ...doc.floors[0], id: 'sky', index: 1, name: 'Sky', terrainDomain: 'patches' as const,
+    elevationMm: 22000, heightfield }
+  const empty = { ...floor, id: 'empty-above', index: 2, name: 'Empty upper floor', elevationMm: 34000,
+    heightfield: { ...heightfield, rleMm: [289, 0] } }
+  const paint: TerrainAreaV2 = { id: 'contour-paint', floorId: floor.id, elevationMm: 22000,
+    kind: 'ground', material: 'ground-rock', polygonMm: rectangle(3000, 3000, 13000, 13000),
+    visibility: 'public', priority: 1, groundSupport: { mode: 'auto', shell: 'contour', depthMm: 6500 } }
+  doc.floors.push(floor, empty)
+  doc.terrainAreas.push(paint)
+  return { doc, floor, empty, paint }
+}
+
+it('skips geology on explicit contour ground with sculpt data and on an empty upper floor', () => {
+  const { doc, empty } = paintedSculptedFloor()
+  const compile = vi.spyOn(geologyModule, 'compileGeology')
+  try {
+    expect(migrateFloatingShells(doc)).toBe(doc)
+    expect(migrateFloatingShells({ ...doc, floors: [doc.floors[0], empty], terrainAreas: [doc.terrainAreas[0]] }).floors[1]).toBe(empty)
+    expect(compile).not.toHaveBeenCalled()
+  } finally { compile.mockRestore() }
+})
+
+it('keeps the sculpted fallback eligible when an explicit ground layer is hidden in the GM view', () => {
+  const { doc, floor, empty, paint } = paintedSculptedFloor()
+  doc.layers = [{ id: 'hidden-paint', name: 'Hidden paint', visible: false, locked: false, order: 0 }]
+  paint.layerId = 'hidden-paint'
+  expect(compileGeology(filterSceneForAudience(doc, 'gm')).sculptedShell(floor.id)).toBe('contour')
+  expect(compileGeology(filterSceneForAudience(doc, 'player')).sculptedShell(floor.id)).toBeUndefined()
+  const migrated = migrateFloatingShells(doc)
+  expect(migrated.floors[1].floatingShell).toBe('contour')
+  expect(migrated.floors[2]).toBe(empty)
+  expect(migrated.terrainAreas.find(area => area.id === paint.id)).toBe(paint)
+  expect(migrateFloatingShells(migrated)).toBe(migrated)
+})
+
+it('treats paint inside a private cut as an interior finish and retains legacy clearance', () => {
+  const { doc, floor, empty, paint } = paintedSculptedFloor()
+  const cut = { id: 'gm-mine', floorId: floor.id, terrainFloorId: floor.id, polygonMm: rectangle(6000, 6000, 10000, 10000),
+    bottomElevationMm: 19000, clearHeightMm: 2200, visibility: 'gm' as const }
+  doc.excavations = [cut]
+  paint.spaceId = cut.id
+  const player = filterSceneForAudience(doc, 'player')
+  expect(player.excavations).toEqual([])
+  expect(compileGeology(player).sculptedShell(floor.id)).toBe('contour')
+  const migrated = migrateFloatingShells(doc)
+  expect(migrated.floors[1].floatingShell).toBe('legacy')
+  expect(migrated.floors[2]).toBe(empty)
+  expect(migrated.terrainAreas.find(area => area.id === paint.id)).toBe(paint)
+  expect(migrateFloatingShells(migrated)).toBe(migrated)
+})
 
 it('fits the final lifted shell at a deep channel between contour vertices without changing its cached plan', () => {
   const doc = createBlankWorld({ widthMm: 32000, heightMm: 24000 })

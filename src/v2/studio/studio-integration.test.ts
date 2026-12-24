@@ -3,8 +3,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { BUILTIN_THEME_PACK_IDS, coreExtensions, ExtensionRegistry, FANTASY_PROP_LABELS,
-  generateScatterPointsMm, getPackPropLabel, moodEnvironmentPatch, resolveMood } from '@sceneweave/core'
-import { createFluidProfile } from '@sceneweave/terrain'
+  generateScatterPointsMm, getPackPropLabel, moodEnvironmentPatch, resolveLookStyle, resolveMood } from '@sceneweave/core'
+import { createFluidProfile, geologyForView, prepareSpatialScene } from '@sceneweave/terrain'
+import { parsePreviewLookOverride as parseRenderPreviewLook } from '../render/three/a4-contract.js'
+import { portalProjection } from '../render/three/portal-scattering.js'
 import { sceneEffects } from './scene-effects.js'
 import { applyUiTheme, readUiTheme, writeUiTheme } from './ui-theme.js'
 import type { CanvasOverlayDrawerV2 } from '@sceneweave/render-canvas2d'
@@ -30,7 +32,8 @@ import { createAssetLibraryStorage, createPropAndAssetsFromPersonalItem, exportA
 import { createTemplateLibraryStorage, exportTemplateLibraryZip, extractGroupTemplate, importTemplateLibraryZip, stampTemplateOntoStore } from '../storage/template-library.js'
 import { loadShowcase } from './StudioApp.js'
 import { readShowcaseBytes, type ShowcaseProgress } from './studio-showcases.js'
-import { getStackedFloorViews, readWorkspaceLayout } from './StudioWorkspace.js'
+import { captureAppliedView, getStackedFloorViews, parsePreviewLookOverride, readWorkspaceLayout, withPreviewLook } from './StudioWorkspace.js'
+import { prepareOpeningFloatingShells, projectWorkspace, workspaceProjection, workspaceProjectionWithLook, workspacePublicScene } from './spatial-scene.js'
 import { CREATION_THEME_LABELS, isCreationThemeId, isKnownStudioPackId, loadThemePacks, STUDIO_PACK_LABELS, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
 import { filterPropCatalog, getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS } from './prop-catalog.js'
 import { CatalogPreview } from './CatalogPreview.js'
@@ -132,6 +135,210 @@ describe('Studio atmosphere moods', () => {
     expect(snapshot).toMatchObject({ packId,
       environment: { mood: 'bright', weathering: 'clean', timeOfDay: 'noon', weather: 'clear' } })
     expect(resolveMood(snapshot.environment, snapshot.packId)).toBe('bright')
+  })
+})
+
+describe('Studio lighting looks', () => {
+  it.each([
+    [undefined, undefined],
+    ['?look=miniature', 'miniature'],
+    ['?look=monumental&clay=0', 'monumental'],
+    ['?look=Monumental', undefined],
+    ['?look=monumental%20', undefined],
+    ['?look=grim', undefined],
+    ['?look=monumental&look=miniature', undefined],
+    ['?look=monumental&clay=1', undefined],
+  ] as const)('resolves preview search %s consistently in Studio and Three', (search, expected) => {
+    expect(parsePreviewLookOverride(search)).toBe(expected)
+    expect(parseRenderPreviewLook(search)).toBe(expected)
+  })
+
+  it('projects the URL preview for 3D without writing the saved look or starting undo history', () => {
+    const store = new WorldStore(createBlankWorld())
+    const before = store.getSnapshot()
+    const preview = withPreviewLook(before, parsePreviewLookOverride('?look=monumental'))
+    const { view, scene } = projectWorkspace(preview, 'player', before.floors[0].id, 'world')
+    expect(view.environment.lookStyle).toBe('monumental')
+    expect(scene?.environment.lookStyle).toBe('monumental')
+    expect(scene?.floors.every(floor => floor.environment.lookStyle === 'monumental')).toBe(true)
+    expect(store.getSnapshot()).toBe(before)
+    expect(before.environment).not.toHaveProperty('lookStyle')
+    expect(store.canUndo()).toBe(false)
+    expect(withPreviewLook(before, parsePreviewLookOverride('?look=monumental&clay=1'))).toBe(before)
+  })
+
+  it('publishes a saved look to both audiences and undoes it in one step', () => {
+    const store = new WorldStore(createBlankWorld())
+    const before = store.getSnapshot()
+    expect(resolveLookStyle(before.environment)).toBe('miniature')
+    expect(store.setEnvironment({ lookStyle: 'monumental' })).toBe(true)
+    for (const audience of ['gm', 'player'] as const) {
+      expect(projectWorkspace(store.getSnapshot(), audience, before.floors[0].id, 'single').view.environment.lookStyle).toBe('monumental')
+    }
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot()).toBe(before)
+    expect(store.canUndo()).toBe(false)
+  })
+})
+
+describe('Studio 3D projection and capture', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>(done => { resolve = done })
+    return { promise, resolve }
+  }
+
+  function spatialWorkshop() {
+    const doc = createBlankWorld({ widthMm: 12000, heightMm: 10000 })
+    const floor = doc.floors[0], floorId = floor.id, upper = 'upper-gallery'
+    floor.heightfield = { originMm: { x: 0, y: 0 }, cols: 13, rows: 11, cellSizeMm: 1000, rleMm: [143, 4000] }
+    doc.floors.push({ ...floor, id: upper, name: 'Gallery', index: 1, terrainDomain: 'none', surfaceHostFloorId: floorId,
+      elevationMm: 3000, heightfield: undefined })
+    doc.relations = { enabled: false, spatialVersion: 1 }
+    doc.rooms = [{ id: 'gm-vault', floorId, name: 'Unlisted vault', purpose: 'hidden', visibility: 'gm',
+      polygonMm: rect(1000, 1000, 3000, 3000), elevationMm: 0, floorMaterial: 'stone-floor' }]
+    doc.privacyMasks = [{ id: 'gm-cover-name', floorId, polygonMm: rect(8000, 1000, 10000, 3000), preservePublicRooms: false }]
+    doc.layers = [{ id: 'switched-off', name: 'Unlit fixtures', visible: false, locked: false, order: 0 }]
+    const light = { id: 'visible-light', floorId, visibility: 'public' as const, positionMm: { x: 6000, y: 4000 },
+      elevationMm: 2000, intensity: 3, radiusMm: 3000, color: '#ffb35c' }
+    doc.lights = [light, { ...light, id: 'gm-only-light', visibility: 'gm' },
+      { ...light, id: 'secret-room-light', positionMm: { x: 2200, y: 2200 } },
+      { ...light, id: 'covered-light', positionMm: { x: 9000, y: 2000 } },
+      { ...light, id: 'layer-hidden-light', layerId: 'switched-off' },
+      { ...light, id: 'gallery-light', floorId: upper, elevationMm: 5200 }]
+    return { doc, floorId, upper }
+  }
+
+  it('supplies an already prepared player scene for visible sources across the GM viewport scopes', () => {
+    const { doc, floorId, upper } = spatialWorkshop()
+    const publicScene = required(workspacePublicScene(doc, 'gm', true, []))
+    expect(publicScene.audience).toBe('player')
+    expect(prepareSpatialScene(publicScene)).toBe(publicScene)
+    expect(publicScene.privacyVolumes).toHaveLength(2)
+    expect(publicScene.floors.map(view => view.privacyMasks.length)).toEqual([2, 0])
+    expect(publicScene.floors.map(view => view.lights.map(light => light.id))).toEqual([['visible-light'], ['gallery-light']])
+    expect(JSON.stringify(publicScene)).not.toMatch(/gm-vault|Unlisted vault|gm-cover-name|gm-only-light|secret-room-light|layer-hidden-light|covered-light/)
+    for (const composition of ['single', 'world'] as const) {
+      const project = workspaceProjection(doc, 'gm', composition, ['privacyMasks'])
+      for (const floor of [floorId, upper]) {
+        const { view, scene } = project(floor)
+        expect(portalProjection(view, { publicScene, spatial: { scene: required(scene), composition } })).toBe(publicScene)
+      }
+    }
+    const dark = required(workspacePublicScene(doc, 'gm', true, ['lights']))
+    expect(dark.floors.flatMap(view => view.lights)).toEqual([])
+    expect(dark.privacyVolumes).toEqual(publicScene.privacyVolumes)
+    expect(required(workspacePublicScene(doc, 'gm', true, ['privacyMasks'])).privacyVolumes).toEqual([])
+    expect(workspacePublicScene(doc, 'player', true, [])).toBeUndefined()
+    expect(workspacePublicScene(doc, 'gm', false, [])).toBeUndefined()
+  })
+
+  it('reuses scene and floor objects within each look and shares prepared geology across looks', () => {
+    const { doc, floorId, upper } = spatialWorkshop()
+    const base = vi.fn(workspaceProjection(doc, 'gm', 'world'))
+    const project = workspaceProjectionWithLook(base)
+    const miniature = project(floorId, undefined)
+    const monumental = project(floorId, 'monumental')
+    const gallery = project(upper, 'monumental')
+    const scene = required(monumental.scene)
+    expect(scene.environment.lookStyle).toBe('monumental')
+    expect(scene.floors).toEqual([monumental.view, gallery.view])
+    expect(gallery.scene).toBe(scene)
+    expect(scene.floors[0]).toBe(monumental.view)
+    expect(scene.floors[1]).toBe(gallery.view)
+    expect(monumental.view.floor).toBe(miniature.view.floor)
+    expect(geologyForView(monumental.view)).toBe(geologyForView(miniature.view))
+    expect(geologyForView(gallery.view)).toBe(geologyForView(project(upper, undefined).view))
+    for (let i = 0; i < 30; i++) {
+      expect(project(floorId, undefined)).toBe(miniature)
+      expect(project(floorId, 'monumental')).toBe(monumental)
+      expect(project(upper, 'monumental')).toBe(gallery)
+    }
+    expect(base.mock.calls).toEqual([[floorId], [upper]])
+  })
+
+  it('restores a newly migrated auto shell in one undo and preserves an authored legacy shell', () => {
+    const store = new WorldStore(createBlankWorld({ widthMm: 18000, heightMm: 16000 }))
+    const floorId = required(store.addFloor({ name: 'Islands', elevationMm: 16000 }))
+    const area = { floorId, kind: 'ground' as const, material: 'ground-rock' as const, visibility: 'public' as const,
+      elevationMm: 16000, priority: 0 }
+    const implicit = required(store.addTerrainArea({ ...area, polygonMm: rect(1500, 2000, 7600, 11000),
+      groundSupport: { mode: 'auto', depthMm: 4500 } }))
+    const legacy = required(store.addTerrainArea({ ...area, polygonMm: rect(10000, 2000, 16500, 11000),
+      groundSupport: { mode: 'auto', shell: 'legacy', depthMm: 4500 } }))
+    const { next, restoredGeometry } = prepareOpeningFloatingShells(store.getSnapshot())
+    const reopened = new WorldStore(next, { restoredGeometry: required(restoredGeometry) })
+    const shells = () => [implicit, legacy].map(id => reopened.getSnapshot().terrainAreas.find(item => item.id === id)?.groundSupport)
+    expect(shells()).toMatchObject([{ shell: 'contour' }, { shell: 'legacy' }])
+    expect(reopened.undo()).toBe(true)
+    expect(shells()).toMatchObject([{ shell: 'legacy' }, { shell: 'legacy' }])
+    expect(reopened.canUndo()).toBe(false)
+    expect(reopened.redo()).toBe(true)
+    expect(shells()).toMatchObject([{ shell: 'contour' }, { shell: 'legacy' }])
+  })
+
+  it('lets the requested viewport settle, then captures only once its assets and revision are current', async () => {
+    const view = projectWorkspace(createBlankWorld(), 'player', 'ground', 'world').view
+    const applied = { view }
+    let revision = 0
+    const engine = { awaitReadyForCapture: vi.fn(async () => { revision = 1 }), getViewportRevision: () => revision }
+    const assetWait = deferred<boolean>()
+    const started = deferred<void>()
+    const capture = vi.fn(() => 'player frame')
+    const pending = captureAppliedView(view, 'player', () => applied, engine, () => {
+      started.resolve()
+      return assetWait.promise
+    }, capture)
+    await started.promise
+    expect(engine.awaitReadyForCapture).toHaveBeenCalledOnce()
+    expect(capture).not.toHaveBeenCalled()
+    assetWait.resolve(true)
+    await expect(pending).resolves.toBe('player frame')
+    expect(engine.awaitReadyForCapture).toHaveBeenCalledTimes(2)
+    expect(capture).toHaveBeenCalledOnce()
+  })
+
+  it('rejects a request with the wrong audience before starting viewport work', async () => {
+    const view = projectWorkspace(createBlankWorld(), 'gm', 'ground', 'world').view
+    const engine = { awaitReadyForCapture: vi.fn(), getViewportRevision: () => 0 }
+    const capture = vi.fn()
+    await expect(captureAppliedView(view, 'player', () => ({ view }), engine, vi.fn(), capture)).resolves.toBeNull()
+    expect(engine.awaitReadyForCapture).not.toHaveBeenCalled()
+    expect(capture).not.toHaveBeenCalled()
+  })
+
+  it.each(['audience', 'floor', 'applied view'] as const)('rejects a pending capture after the %s changes', async changed => {
+    const { doc, floorId, upper } = spatialWorkshop()
+    const view = projectWorkspace(doc, 'gm', floorId, 'world').view
+    let applied = { view }
+    const engine = { awaitReadyForCapture: vi.fn(async () => {}), getViewportRevision: () => 4 }
+    const capture = vi.fn()
+    const loading = deferred<void>()
+    const started = deferred<void>()
+    const pending = captureAppliedView(view, 'gm', () => applied, engine, async cancelled => {
+      started.resolve()
+      await loading.promise
+      expect(cancelled()).toBe(true)
+      return true
+    }, capture)
+    await started.promise
+    applied = { view: changed === 'audience' ? projectWorkspace(doc, 'player', floorId, 'world').view
+      : changed === 'floor' ? projectWorkspace(doc, 'gm', upper, 'world').view : view }
+    loading.resolve()
+    await expect(pending).resolves.toBeNull()
+    expect(capture).not.toHaveBeenCalled()
+  })
+
+  it('rejects a renderer revision change during the final readiness wait', async () => {
+    const view = projectWorkspace(createBlankWorld(), 'player', 'ground', 'world').view
+    const applied = { view }
+    let revision = 1
+    const engine = { awaitReadyForCapture: vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(async () => { revision++ }), getViewportRevision: () => revision }
+    const capture = vi.fn()
+    await expect(captureAppliedView(view, 'player', () => applied, engine, async () => true, capture)).resolves.toBeNull()
+    expect(engine.awaitReadyForCapture).toHaveBeenCalledTimes(2)
+    expect(capture).not.toHaveBeenCalled()
   })
 })
 

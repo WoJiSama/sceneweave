@@ -4,7 +4,9 @@ import { frameUniform } from './surface-detail.js'
 import { acquireRockPbrLease } from './rock-pbr.js'
 import type { RockPbrUniformBundle } from './rock-pbr-types.js'
 import { registerRockFinish, rockFinish, type RockFinish } from './rock-finish.js'
-import { contactGLSL, rockContactAtlas } from './rock-contact-atlas.js'
+import { bindSkyVisibility, contactGLSL, groundIndirect, rockContactAtlas } from './rock-contact-atlas.js'
+import { A4_SKY_VIS_ATTR } from './a4-contract.js'
+import { installIndirectCapture } from './indirect-capture.js'
 import { MAX_ROCK_ECOLOGY_RUNOFFS, rockEcologyUniforms } from './rock-ecology.js'
 import { mineralGLSL, projectionGLSL, sampleMineralGLSL } from './rock-projection.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -189,7 +191,7 @@ if (swRockEcoFlags.w > .5 && swRockProfile.x == 1.) {
 
 function finishGLSL(library: boolean, contact: boolean, ground: boolean) {
   return /* glsl */ `
-float swRockAO = 1.;
+float swRockAO = swSkyAO(vec2(0.));
 if (swRockFrame.x > 0.) {
   vec3 p = swRockPosition;
   vec3 vx = dFdx(-vViewPosition), vy = dFdy(-vViewPosition);
@@ -234,7 +236,7 @@ if (swRockFrame.x > 0.) {
   ${contact ? `
   vec2 uv = swContactUV(p);
   wetness = swMoisture(uv,p.y);
-  shelter = swShelter(uv,p.y);
+  shelter = ${ground ? 'swGroundShelter' : 'swShelter(uv,p.y)'};
   vec3 toe = ${ground ? 'swGroundToe' : 'swToe(uv,p.y)'};
   if (toe.y > 0. && toe.x >= -.18 && toe.x < 1.6) {
     vec4 pigment = ${ground ? 'swGroundPigment' : 'swPigment(uv)'};
@@ -293,9 +295,8 @@ if (swRockFrame.x > 0.) {
     normal = normalize(mix(normal,normalize(vNormal)*faceDirection,.45*moss*min(1.,swRockFrame.y)));
   }` : ''}
 
-  float occlusion = (1.-.36*(1.-controls.r))*(1.-.11*smoothstep(.12,.88,-swN.y))
-    *(1.-.22*max(shelter.x,contactShadow))*(1.-.065*shelter.y)*(1.-.65*swSculptCavity);
-  swRockAO = mix(1.,max(.62,occlusion),stone);
+  float occlusion = (1.-.36*(1.-controls.r))*(1.-.22*contactShadow)*(1.-.65*swSculptCavity);
+  swRockAO = max(swSkyVisFloor,swSkyAO(shelter)*mix(1.,max(.62,occlusion),stone));
 }
 `
 }
@@ -306,6 +307,8 @@ export function attachRockSurface(material: THREE.MeshStandardMaterial, view: Wo
   quality: ThreeQuality | undefined, repeat: number[], natural = false, automatic = natural) {
   if (tracker.staticScene || installed.has(material)) return
   installed.add(material)
+  // The distant apron has no playable sky receivers.
+  Object.assign(material, { defaultAttributeValues: { [A4_SKY_VIS_ATTR]: [1] } })
   const old = material.onBeforeCompile, key = material.customProgramCacheKey
   const fallback = key === THREE.Material.prototype.customProgramCacheKey ? old.toString() : undefined
   const finish = rockFinish(material) ?? registerRockFinish({ material, repeat: [repeat[0], repeat[1]] },
@@ -325,6 +328,7 @@ export function attachRockSurface(material: THREE.MeshStandardMaterial, view: Wo
     old.call(material, shader, renderer)
     const contact = contacts()
     const ground = !!shader.uniforms.swRockContact
+    bindSkyVisibility(shader, tracker)
     Object.assign(shader.uniforms, uniforms)
     if (contact) Object.assign(shader.uniforms, contact, rockEcologyUniforms(tracker, view))
     shader.vertexShader = 'varying vec3 swRockPosition;\nvarying float swSculptCavity;\n' +
@@ -361,7 +365,7 @@ float roughnessFactor = roughness;
     const last = '#include <clearcoat_normal_fragment_begin>'
     // A sampled slope and its bench can share a single shader. Apply one
     // combined AO multiplier so their overlap still obeys the indirect floor.
-    if (ground) source = source.replace('reflectedLight.indirectDiffuse *= swGroundAO;', '')
+    source = source.replace(groundIndirect, '')
     const indirect = ground ? 'max(.62,swRockAO*swGroundAO)' : 'swRockAO'
     shader.fragmentShader = source.replace(last, (natural ? 'float swHeight = 0.;\n' : '') + `
 float swStone = 1.;
@@ -376,5 +380,6 @@ if (swAutoStone > 0.5) {
       .replace('#include <aomap_fragment>', (contact && finish.library ? coastalShadeGLSL : '') +
         '#include <aomap_fragment>\nreflectedLight.indirectDiffuse *= ' + indirect + ';')
   }
+  installIndirectCapture(material, tracker)
   material.needsUpdate = true
 }

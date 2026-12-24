@@ -215,9 +215,12 @@ class PropBlock {
     const pulses = new Map<string, THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>[]>()
     const mergeBuckets = new Map<string, SingleMaterialMesh[]>()
     const checked = new Map<THREE.Material, BuiltinMaterialColor | null>()
+    // During one synchronous slice, many leaves share the same finish. Flush
+    // before yielding so asynchronously installed hooks are checked again.
+    const finishes = new Map<THREE.Material, THREE.MeshStandardMaterial | null>()
     const considerMerge = ({ mesh, location }: Candidate) => {
       if (this.moving.has(mesh) || !hasSingleMaterial(mesh)) return
-      const appearance = mergePropMeshKey(mesh, stable && this.interactive)
+      const appearance = mergePropMeshKey(mesh, stable && this.interactive, finishes)
       if (appearance === undefined) return
       const key = `${location}/${appearance}`
       const bucket = mergeBuckets.get(key)
@@ -227,7 +230,7 @@ class PropBlock {
     const cellFor = stable ? overviewCells(this.props.values()) : fixedCells(cellSize)
     let processed = 0
     for (const prop of this.props.values()) {
-      if (++processed % 32 === 0) yield
+      if (++processed % 16 === 0) { finishes.clear(); yield }
       const animated = prop.userData.animators.length > 0
       if (this.excluded.has(prop) || prop.userData.staticBatchingDisabled || (!stable && animated) || !isVisible(prop, this.root)) continue
       const { x, z } = prop.position
@@ -255,6 +258,7 @@ class PropBlock {
         else buckets.set(key, [candidate])
       })
     }
+    finishes.clear()
     for (const parts of pulses.values()) {
       if (parts.length < 8) continue
       const batch = buildEmissiveBatch(parts)
@@ -263,7 +267,7 @@ class PropBlock {
       yield
     }
     for (const sources of buckets.values()) {
-      if (++processed % 128 === 0) yield
+      if (++processed % 64 === 0) { finishes.clear(); yield }
       if (sources.length < 2) {
         considerMerge(sources[0])
         continue
@@ -302,10 +306,10 @@ class PropBlock {
       this.addMergedBatch(sources.slice(start))
       yield
     }
-    if (stable) this.plan = this.compilePlan()
+    if (stable) this.plan = yield* this.compilePlan()
   }
 
-  private compilePlan(): StaticPlan {
+  private *compilePlan(): Generator<void, StaticPlan> {
     const instances: StaticPlan['instances'] = new Map()
     const baked: StaticPlan['baked'] = new Map()
     for (const { mesh, members } of this.batches) {
@@ -320,7 +324,9 @@ class PropBlock {
     }
     const omitted = new Set<THREE.Object3D>()
     const partial: PropMesh[] = []
+    let processed = 0
     for (const prop of this.props.values()) {
+      if (++processed % 32 === 0) yield
       const start = partial.length
       let complete = !prop.userData.animators.length
       prop.traverseVisible(node => {
@@ -369,7 +375,11 @@ class PropBlock {
     if (!this.dirty && this.plan && this.moved.size) this.applyMoves(this.plan)
     if (this.dirty || !this.plan) {
       this.root.updateWorldMatrix(true, false)
-      for (const prop of this.props) prop.updateWorldMatrix(false, true)
+      let processed = 0
+      for (const prop of this.props) {
+        prop.updateWorldMatrix(false, true)
+        if (++processed % 32 === 0) yield
+      }
       yield* this.buildPlan(true)
     }
     return this.plan!

@@ -47,6 +47,11 @@ export interface RenderEffectMetrics {
   staticCaptureCount: number
   staticReuseCount: number
   targetBytes: number
+  aoWidth?: number
+  aoHeight?: number
+  portalCount?: number
+  skyVisBakeMs?: number
+  a4Bytes?: number
 }
 
 export function effectPermissions(audience: 'gm' | 'player', masked: boolean, stacked: boolean, fast: boolean,

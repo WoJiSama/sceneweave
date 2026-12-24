@@ -12,7 +12,7 @@ export function skyUniforms() {
   }
 }
 
-export function configureSky(u: ReturnType<typeof skyUniforms>, environment: EnvironmentV2) {
+export function configureSky(u: ReturnType<typeof skyUniforms>, environment: EnvironmentV2, exposure = 1) {
   const { sky } = environment
   const moon = sky?.moon, night = environment.timeOfDay === 'night'
   u.swSkyBody.value.set((sky?.sunVisible ?? (!!sky && !night)) ? 1 : 0, sky?.stars ?? 0, sky?.aurora ?? 0,
@@ -21,7 +21,9 @@ export function configureSky(u: ReturnType<typeof skyUniforms>, environment: Env
   const alt = THREE.MathUtils.degToRad(moon?.elevationDeg ?? 38)
   u.swMoon.value.set(Math.sin(a) * Math.cos(alt), Math.sin(alt), -Math.cos(a) * Math.cos(alt),
     moon?.visible ? 2 * Math.sin(THREE.MathUtils.degToRad(moon.angularDiameterDeg ?? 5) / 4) : 0)
-  u.swMoonColor.value.set(moon?.color ?? '#ffedcd')
+  const silver = u.swMoonColor.value.set(moon?.color ?? '#DDE9FA').lerp(new THREE.Color('#DDE9FA'), .84)
+  const luminance = .2126 * silver.r + .7152 * silver.g + .0722 * silver.b
+  silver.multiplyScalar(1 / (luminance * Math.max(1, exposure)))
   for (let i = 0; i < 2; i++) {
     const band = sky?.lowClouds?.[i]
     const cloud = u.swCloudLayers.value[i]
@@ -70,9 +72,18 @@ export const mediumSky = /* glsl */`
     if (swMoon.w > .0) {
       float radius = length(ray - swMoon.xyz) / swMoon.w;
       float disc = 1.0 - smoothstep(.968,1.018,radius);
-      float detail = swNoise((ray - swMoon.xyz) / swMoon.w * .23);
-      base += swMoonColor * (.14 * exp(-.63 * radius * radius));
-      base = mix(base, swMoonColor * (.9 + .45 * detail), disc);
+      base += swMoonColor * (.035 * exp(-.63 * radius * radius));
+      if (disc > 0.0) {
+        vec3 reference = abs(swMoon.y) < .98 ? vec3(0, 1, 0) : vec3(1, 0, 0);
+        vec3 right = normalize(cross(reference, swMoon.xyz));
+        vec3 up = cross(swMoon.xyz, right);
+        float mu = sqrt(max(0.0, 1.0 - radius * radius));
+        vec3 local = vec3(dot(ray, right) / swMoon.w, dot(ray, up) / swMoon.w, mu);
+        float maria = smoothstep(.32, .69, swNoise(local * .39));
+        float detail = swNoise(local * 1.85);
+        float silver = clamp(.664 - .109 * maria + .052 * detail + .049 * mu, .55, .72);
+        base = mix(base, swMoonColor * silver, disc);
+      }
     }
     if (swSkyBody.x > .0) {
       float distanceSun = length(ray - swSun);

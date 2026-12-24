@@ -135,8 +135,7 @@ function patch(rings: FluidRing[], areaId: string | undefined, support: GroundSu
   const seed = 'seed' in support ? support.seed ?? 0 : 0
   const inset = Math.max(250, Math.min(radius * .8, Math.min(outer.bounds.width, outer.bounds.height) * .46))
 
-  function supportedBase(p: PointMm, top: number, thickness: number, marginMm = 0) {
-    const level = below(p, top, support.mode === 'auto' ? marginMm : 0)
+  function supportedBase(level: number | undefined, top: number, thickness: number) {
     const gap = level === undefined ? Infinity : top - level
     if (support.mode === 'auto' && gap <= 350) return top - Math.max(20, gap)
     // Reserve pedestrian headroom when possible.
@@ -165,15 +164,27 @@ function patch(rings: FluidRing[], areaId: string | undefined, support: GroundSu
         thickness = lip + (depth - lip) * shape
       }
     }
-    return supportedBase(p, top, thickness, marginMm)
+    return supportedBase(below(p, top, support.mode === 'auto' ? marginMm : 0), top, thickness)
   }
   return { rings, areaId, support, maxDepthMm: Math.max(depth, support.mode === 'auto' ? 350 : 20),
     contains, suspendedAt, baseAtVertex,
-    contour: top => buildFloatingShell({ rings, depth, extent: inset, areaId, seed, cacheScope: scope,
-      profile: 'profile' in support ? support.profile : undefined,
-      base: (p, thickness) => supportedBase(p, top(p), thickness),
-      suspendedAt: p => suspendedAt(p, top(p)),
-    }),
+    contour(top) {
+      // Thin, full-depth and fitted probes at one knot differ only in
+      // thickness. Its terrain and supporting deck stay fixed throughout.
+      let last: PointMm | undefined, surface: number, level: number | undefined
+      return buildFloatingShell({ rings, depth, extent: inset, areaId, seed, cacheScope: scope,
+        profile: 'profile' in support ? support.profile : undefined,
+        base(p, thickness) {
+          if (last !== p) {
+            last = p
+            surface = top(p)
+            level = below(p, surface, 0)
+          }
+          return supportedBase(level, surface, thickness)
+        },
+        suspendedAt: p => support.mode === 'floating' || suspendedAt(p, top(p)),
+      })
+    },
   }
 }
 
@@ -211,13 +222,18 @@ function sculptedPatches(view: WorldViewV2, below: SupportLevel, scope: string) 
       { mode: 'auto', shell: view.floor.floatingShell }, below, scope))
 }
 
+/** This selection precedes clipping. Even a clipped-away paint prevents
+ * the heightfield fallback. Call only on an audience-filtered floor. */
+export function groundPaints(view: WorldViewV2) {
+  const cavities = new Set(view.excavations?.map(cut => cut.id))
+  return view.terrainAreas.filter(a => a.kind === 'ground' && !(a.spaceId && cavities.has(a.spaceId)) && !isLayerHidden(view.layers, a.layerId))
+}
+
 /** Unite compatible paints before deriving depth. Keep priorities only for
  * conflicting support profiles, never as seams between different colours. */
 export function groundPatches(view: WorldViewV2, below: SupportLevel): GroundPatch[] {
   const scope = JSON.stringify([view.sourceId, view.audience, view.floor.id])
-  const cavities = new Set(view.excavations?.map(cut => cut.id))
-  const order = view.terrainAreas.filter(a => a.kind === 'ground' && !(a.spaceId && cavities.has(a.spaceId)) && !isLayerHidden(view.layers, a.layerId))
-    .sort((a, b) => b.priority - a.priority || b.elevationMm - a.elevationMm)
+  const order = groundPaints(view).sort((a, b) => b.priority - a.priority || b.elevationMm - a.elevationMm)
   // Sculpting an empty upper layer is also a direct way to form a patch.
   // Once painted, the editable outline owns its exact coast and overhang.
   if (!order.length) return sculptedPatches(view, below, scope)

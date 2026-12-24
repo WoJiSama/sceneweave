@@ -25,9 +25,11 @@ export function split(faces: Face[], distance: Line) {
     }
     if (min >= -epsilonMm || max <= epsilonMm) continue
     const positive: Face = [], negative: Face = []
+    const first = distance(face[0])
+    let da = first
     for (let j = 0; j < face.length; j++) {
       const a = face[j], b = face[(j + 1) % face.length]
-      const da = distance(a), db = distance(b)
+      const db = j + 1 === face.length ? first : distance(b)
       if (da >= -epsilonMm) positive.push(a)
       if (da <= epsilonMm) negative.push(a)
       if ((da > epsilonMm && db < -epsilonMm) || (db > epsilonMm && da < -epsilonMm)) {
@@ -35,6 +37,7 @@ export function split(faces: Face[], distance: Line) {
         positive.push(vertex)
         negative.push(vertex)
       }
+      da = db
     }
     faces[i] = positive
     faces.push(negative)

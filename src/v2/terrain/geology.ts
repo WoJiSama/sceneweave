@@ -4,12 +4,13 @@ import {
   type SpatialQueryOptionsV2, type SpatialSurfaceHitV2, type SpatialTraceHitV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
 import { stitchFacets } from './excavation-weld.js'
-import { gridCell, prepareCavity, prepareHost, type Host } from './excavation.js'
+import { gridCell, islandContacts, prepareCavity, prepareHost, type Host } from './excavation.js'
 import { appendCell, bakeTile, facetNormal, tileExtents, type GeologyFacetV2, type GeologyTileV2, type TileExtent } from './excavation-mesh.js'
 import { floatingClearanceRisk, roofSupport } from './floating.js'
 import { overlaps, padBounds, pointBounds, segmentBounds, spatialIndex, type SpatialIndex } from './fluid-geometry.js'
 import { sectionEdges, solidSlice } from './geology-slice.js'
 import { projectSupportedView } from './geology-support.js'
+import { projectionGeology as compiled } from './terrain-projection.js'
 
 export type { GeologyFacetV2, GeologyTileV2 } from './excavation-mesh.js'
 
@@ -38,7 +39,6 @@ export interface GeologyV2 {
 
 type ProjectedScene = Pick<AudienceSceneV2, 'floors' | 'excavations'>
 const byView = new WeakMap<WorldViewV2, GeologyV2>()
-const compiled = new WeakMap<ProjectedScene, GeologyV2>()
 const supported = new WeakMap<AudienceSceneV2, AudienceSceneV2>()
 // A presentation or glass edit must not evict the last welded terrain
 // or its ray index. Key the last result by immutable source data, never
@@ -95,9 +95,9 @@ function rayRange(origin: number, delta: number, left: number, right: number) {
 const probes = new WeakMap<Host, Map<number, GeologyFacetV2[]>>()
 function probe(host: Host, col: number, row: number, ray?: Ray, aboveMm?: number) {
   const { xs, ys, heightAt } = host.grid, index = row * xs.length + col
-  if ((ray || aboveMm !== undefined) && !host.relief.index.search({
+  if ((ray || aboveMm !== undefined) && (!host.relief.panels.length || !host.relief.index.search({
     x: xs[col], y: ys[row], width: xs[col + 1] - xs[col], height: ys[row + 1] - ys[row],
-  }, () => true)) {
+  }, () => true))) {
     const a = heightAt(index), b = heightAt(index + 1), c = heightAt(index + xs.length), d = heightAt(index + xs.length + 1)
     // The two affine triangles attain their maximum at a grid corner.
     // Subtracting voids or truncating a suspended base cannot raise it.
@@ -270,6 +270,12 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
     const host = prepareHost(view, cavities, (p, top, margin) => {
       let support = decks?.(p, top, margin)
       for (const lower of beneath) {
+        if (!lower.patchy && !lower.cuts.length && !lower.relief.panels.length) {
+          if (!overlaps(lower.boundsMm, pointBounds(p))) continue
+          const level = lower.grid.surfaceLevel(p)
+          if (level <= top + 350 && level > (support ?? -Infinity)) support = level
+          continue
+        }
         for (const span of lower.intervals(p)) {
           if (span.topElevationMm <= top + 350 && span.topElevationMm > (support ?? -Infinity)) support = span.topElevationMm
         }
@@ -403,7 +409,10 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
       const faces: GeologyFacetV2[] = []
       visitRegion(id, bounds, face => {
         if (aboveMm !== undefined && Math.max(face.a.elevationMm, face.b.elevationMm, face.c.elevationMm) <= aboveMm) return
-        if (overlaps(facetBounds(face), bounds)) faces.push(face)
+        const { a, b, c } = face
+        const x = Math.min(a.x, b.x, c.x), y = Math.min(a.y, b.y, c.y)
+        if (x <= bounds.x + bounds.width && y <= bounds.y + bounds.height &&
+          bounds.x <= x + (Math.max(a.x, b.x, c.x) - x) && bounds.y <= y + (Math.max(a.y, b.y, c.y) - y)) faces.push(face)
       }, undefined, aboveMm)
       return faces
     },
@@ -418,13 +427,20 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
       }
       if (!floor.surfaceHostFloorId && floor.terrainDomain === 'none') return floor.elevationMm
       const host = hosts.get(floor.surfaceHostFloorId ?? id)
-      const intervals = host?.intervals(p)
-      if (intervals && intervals.length > 1 && host?.relief.panels.length) {
+      if (!host || !overlaps(host.boundsMm, pointBounds(p))) return
+      // A foundation only needs the top of the column. Away from cuts
+      // and panels the underside and the two normals cannot affect it.
+      if ((!host.cuts.length || !host.intersectsCavity(pointBounds(p))) &&
+        (!host.relief.panels.length || !host.relief.index.search(pointBounds(p, 1e-6), () => true))) {
+        return !host.patchy || host.patchAt(p) ? host.grid.surfaceLevel(p) : undefined
+      }
+      const intervals = host.intervals(p)
+      if (intervals.length > 1 && host.relief.panels.length) {
         const limit = (supportElevationMm ?? floor.elevationMm) + 350
         const support = intervals.findLast(s => s.topElevationMm <= limit && s.top !== 'excavation-floor')
         if (support) return support.topElevationMm
       }
-      return intervals?.at(-1)?.topElevationMm
+      return intervals.at(-1)?.topElevationMm
     },
     solidSlice: slice,
     section: (id, level) => hosts.has(id) ? sectionEdges(hosts.get(id)!, slice(id, level)) : [],
@@ -464,6 +480,11 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
     },
   }
   compiled.set(scene, result)
+  if (decks) {
+    const contacts = new Map<Id, NonNullable<Host['contact']>>()
+    for (const [id, host] of hosts) if (host.contact) contacts.set(id, host.contact)
+    if (contacts.size) islandContacts.set(result, contacts)
+  }
   if (anchor) {
     terrainInputs.set(result, inputs)
     previousTerrain.set(anchor, new WeakRef(result))
@@ -480,6 +501,12 @@ export function resolveSupportedFloors(scene: AudienceSceneV2): AudienceSceneV2 
   if (!scene.floors.some(v => v.floor.surfaceHostFloorId || v.rooms.some(room => room.spaceId || room.supportElevationMm !== undefined))) return scene
   const source = compileGeology(scene)
   const result = { ...scene, floors: scene.floors.map(view => projectSupportedView(view, source)) }
+  // Foundation projection also creates new arrays when every lift is zero.
+  // In that case the source already owns the exact fitted shells and panels.
+  if (sameJsonValue(scene.floors, result.floors)) {
+    compiled.set(result, source)
+    for (const view of result.floors) bindGeologyToView(view, source)
+  }
   supported.set(scene, result)
   supported.set(result, result)
   return result

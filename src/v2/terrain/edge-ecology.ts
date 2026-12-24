@@ -17,6 +17,7 @@ import { railPoint } from './rock-mass-fit.js'
 import { protectionIntersectsBox, rockProtectionIndex, rockScene, type RockMassProtectionIndex } from './rock-mass-protection.js'
 import { rockHash, rockNoise } from './rock-mass-shared.js'
 import type { RockMassBoxProxyMm as Box } from './rock-mass-types.js'
+import { sourceFloor } from './terrain-projection.js'
 
 type Biome = ReturnType<typeof edgeBiome>
 type Surfaces = ReturnType<typeof edgeSurfaces>
@@ -135,6 +136,16 @@ interface Candidate {
   seed: number
   arc: number
   score: number
+}
+
+function insertionPoint(items: readonly { arc: number }[], arc: number) {
+  let lo = 0, hi = items.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (items[mid].arc < arc) lo = mid + 1
+    else hi = mid
+  }
+  return lo
 }
 
 function candidates(rail: Rail, biome: Biome, protection: RockMassProtectionIndex) {
@@ -401,7 +412,7 @@ function checkedInput(input: EdgeEcologyInputV3) {
       'sourceId' in rockPlan && rockPlan.sourceId !== sourceId)) throw new Error('边缘生态与当前工程、楼层或受众不符。')
   // An editor can supply an updated projection of just this floor. Do
   // not replace its support opt-outs or its new exclusions with stale data.
-  const prepared = rockScene(view, scene && !scene.floors.includes(view) ?
+  const prepared = rockScene(view, scene && !scene.floors.includes(sourceFloor(view, scene)) ?
     { ...scene, floors: scene.floors.map(v => v.floor.id === id ? view : v) } : scene)
   return prepared ? { ...input, scene: prepared, view: prepared.floors.find(v => v.floor.id === id)! } : input
 }
@@ -427,7 +438,10 @@ function groupBy<T>(values: T[], key: (item: T) => string) {
 // Kept internal to the terrain package so tests can measure coverage on
 // exactly the post-exclusion arc, without adding renderer-facing fields.
 export function edgeEcologyLayout(source: EdgeEcologyInputV3) {
-  const input = checkedInput(source)
+  return layout(checkedInput(source))
+}
+
+function layout(input: EdgeEcologyInputV3) {
   const { scene, view } = input
   const { sourceId, audience, floor: { id: floorId } } = view
   const pockets: EdgePocketV3[] = [], cascades: EdgeCascadeV3[] = [], runoffs: EdgeRunoffV3[] = []
@@ -474,9 +488,18 @@ export function edgeEcologyLayout(source: EdgeEcologyInputV3) {
       // Give separated lush sectors a first pick before filling shorter
       // gaps. A local maximum in one sheltered bay cannot consume a coast.
       const broad: Candidate[] = [], infill: Candidate[] = []
+      const stations: Candidate[] = []
       for (const choice of group) {
-        if (ecologyClass === 'lush' && broad.some(c => distance(c.arc, choice.arc) < 5400)) infill.push(choice)
-        else broad.push(choice)
+        if (ecologyClass === 'lush') {
+          const i = insertionPoint(stations, choice.arc)
+          if (stations.length && (distance((stations[i] ?? stations[0]).arc, choice.arc) < 5400 ||
+            distance(stations.at(i - 1)!.arc, choice.arc) < 5400)) {
+            infill.push(choice)
+            continue
+          }
+          stations.splice(i, 0, choice)
+        }
+        broad.push(choice)
       }
       const order = [...broad, ...infill]
       const tight: Candidate[] = []
@@ -486,7 +509,14 @@ export function edgeEcologyLayout(source: EdgeEcologyInputV3) {
         let free = Math.floor(eligibleMm * cover[1]) - occupiedMm
         if (!rail.closed) free = Math.min(free, 2 * Math.min(arc, rail.length - arc))
         const gap = pass === tight ? spacing : spacing + Math.floor(rockNoise(seed, 11) * (ecologyClass === 'lush' ? 360 : 750))
-        for (const other of used) free = Math.min(free, 2 * (distance(arc, other.arc) - gap) - other.width)
+        // Placed intervals are disjoint. Only the predecessor and successor
+        // can bind the free width, including across a closed rail's seam.
+        const index = insertionPoint(used, arc)
+        if (used.length) {
+          const before = used.at(index - 1)!, after = used[index] ?? used[0]
+          free = Math.min(free, 2 * (distance(arc, before.arc) - gap) - before.width,
+            2 * (distance(arc, after.arc) - gap) - after.width)
+        }
         // Revisit constrained gaps at minimum spacing only after giving
         // the other sectors a chance. Keep all hard exclusions in force.
         if (pass === order && ecologyClass === 'lush' && free < max && free + 2 * (gap - spacing) >= min) tight.push(choice)
@@ -502,7 +532,7 @@ export function edgeEcologyLayout(source: EdgeEcologyInputV3) {
             continue
           }
           pockets.push(pocket)
-          used.push({ arc, width: size })
+          used.splice(index, 0, { arc, width: size })
           occupiedMm += size
           accepted.push({ pocket, choice })
           break
@@ -543,7 +573,23 @@ export function edgeEcologyLayout(source: EdgeEcologyInputV3) {
   return finish()
 }
 
+// Anchor large contact and mesh inputs weakly. A new LOD, changed contact
+// atlas or explicitly rebound geology must never inherit the previous drape.
+type LayoutEntry = { input: EdgeEcologyInputV3; plan: EdgeEcologyPlanV3 }
+const layouts = new WeakMap<WorldViewV2, WeakMap<object, LayoutEntry>>()
+
 /** Derive supported turf, draped branches and biological runoff from one audience projection. */
 export function planEdgeEcology(input: EdgeEcologyInputV3): EdgeEcologyPlanV3 {
-  return edgeEcologyLayout(input).plan
+  const prepared = checkedInput(input)
+  const { view, scene, surfaces, contacts, rockPlan, geology, quality } = prepared
+  if (!scene) return layout(prepared).plan
+  const anchor = surfaces ?? contacts ?? rockPlan ?? scene
+  const plans = layouts.get(view) ?? new WeakMap<object, LayoutEntry>()
+  const last = plans.get(anchor)
+  if (last && last.input.scene === scene && last.input.geology === geology && last.input.rockPlan === rockPlan &&
+    last.input.surfaces === surfaces && last.input.contacts === contacts && last.input.quality === quality) return last.plan
+  const plan = layout(prepared).plan
+  plans.set(anchor, { input: prepared, plan })
+  layouts.set(view, plans)
+  return plan
 }

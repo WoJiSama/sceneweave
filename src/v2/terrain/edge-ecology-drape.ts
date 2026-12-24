@@ -10,9 +10,10 @@ import { rockPhysicalSizeMm } from './rock-shape-contract.js'
 
 type Frame = Pick<EdgeCushionSectionV3, 'pointMm' | 'outward' | 'tangent'>
 type Local = { s: number; d: number; r: number }
-type Face = Local[]
-type Axis = keyof Local
 const stepS = 200, stepD = 160, clearance = 18
+const aboveBrow = 600
+// Include the clipped top row and one spare row for roundoff at its edge.
+const rowOffset = Math.ceil(aboveBrow / stepD) + 1
 const maxReach = 4000
 
 // Only used without selected-LOD buffers. Use the rotated physical span,
@@ -42,30 +43,78 @@ function overlap(a: Box, b: Box) {
     a.minElevationMm <= b.maxElevationMm && a.maxElevationMm >= b.minElevationMm
 }
 
-function plane(face: Face, axis: Axis, edge: number, sign: number) {
-  const result: Face = []
-  let a = face.at(-1)!
-  for (const b of face) {
-    const da = sign * (a[axis] - edge), db = sign * (b[axis] - edge)
-    if (da * db < 0) {
-      const t = da / (da - db)
-      result.push({ s: mix(a.s, b.s, t), d: mix(a.d, b.d, t), r: mix(a.r, b.r, t) })
-    }
-    if (db >= 0) result.push(b)
-    a = b
+// Each query owns its scratch. Only retained faces are copied, into slots
+// reused by the next section. Keep JS doubles through every clipping plane.
+const S = 0, D = 1, R = 2
+class Face {
+  readonly points: number[] = []
+  end = 0
+  peak = -Infinity
+
+  append(s: number, d: number, r: number) {
+    this.points[this.end++] = s
+    this.points[this.end++] = d
+    this.points[this.end++] = r
   }
-  return result
 }
 
-function strip(face: Face, axis: Axis, lower: number, upper: number) {
-  let min = Infinity, max = -Infinity
-  for (const p of face) {
-    min = Math.min(min, p[axis])
-    max = Math.max(max, p[axis])
+class FacePool {
+  readonly faces: Face[] = []
+  count = 0
+
+  save(source: Face) {
+    const face = this.faces[this.count++] ??= new Face()
+    face.end = source.end
+    let peak = -Infinity
+    for (let i = 0; i < source.end; i += 3) {
+      face.points[i] = source.points[i]
+      face.points[i + 1] = source.points[i + 1]
+      face.points[i + 2] = source.points[i + 2]
+      peak = Math.max(peak, source.points[i + 2])
+    }
+    face.peak = peak
+    return face
   }
-  if (max < lower || min > upper) return []
-  const clipped = min < lower ? plane(face, axis, lower, 1) : face
-  return max > upper ? plane(clipped, axis, upper, -1) : clipped
+}
+
+class Clipper {
+  private readonly first = new Face()
+  private readonly second = new Face()
+  private readonly empty = new Face()
+
+  private plane(face: Face, axis: number, edge: number, sign: number) {
+    const out = face === this.first ? this.second : this.first
+    out.end = 0
+    const p = face.points
+    let a = face.end - 3
+    let da = sign * (p[a + axis] - edge)
+    for (let b = 0; b < face.end; b += 3) {
+      const db = sign * (p[b + axis] - edge)
+      if (da * db < 0) {
+        const t = da / (da - db)
+        out.append(mix(p[a], p[b], t), mix(p[a + 1], p[b + 1], t), mix(p[a + 2], p[b + 2], t))
+      }
+      if (db >= 0) out.append(p[b], p[b + 1], p[b + 2])
+      a = b
+      da = db
+    }
+    return out
+  }
+
+  strip(face: Face, axis: number, lower: number, upper: number) {
+    let min = Infinity, max = -Infinity
+    for (let i = axis; i < face.end; i += 3) {
+      min = Math.min(min, face.points[i])
+      max = Math.max(max, face.points[i])
+    }
+    return this.clipRange(face, axis, lower, upper, min, max)
+  }
+
+  clipRange(face: Face, axis: number, lower: number, upper: number, min: number, max: number) {
+    if (max < lower || min > upper) return this.empty
+    const clipped = min < lower ? this.plane(face, axis, lower, 1) : face
+    return max > upper ? this.plane(clipped, axis, upper, -1) : clipped
+  }
 }
 
 function local(frame: Frame, x: number, y: number, z: number): Local {
@@ -86,31 +135,40 @@ function surfaceQuery(input: EdgeEcologyInputV3, geology: GeologyV2) {
   const meshes = edgeRockMeshes(input)
   // Host batches can span dozens of tiles. Bound short runs of triangles
   // once so a narrow section needn't reproject a whole mountain.
-  type Chunk = { mesh: RockSurfaceMeshV3; start: number; end: number; box: Box }
-  const index = new Map<string, Chunk[]>()
-  for (const mesh of meshes) {
+  type Chunk = { mesh: RockSurfaceMeshV3; start: number; end: number; box: Box; bounds: Float32Array; stamp: number }
+  type Body = { mesh: RockSurfaceMeshV3; index?: Map<string, Chunk[]> }
+  const bodies: Body[] = meshes.map(mesh => ({ mesh }))
+  const nearby: Map<string, Chunk[]>[] = []
+  function indexMesh(mesh: RockSurfaceMeshV3) {
+    const index = new Map<string, Chunk[]>()
     const { positionsMm: pos, indices } = mesh
+    // Mesh coordinates are Float32. Min/max select original coordinates,
+    // so the six stored endpoints never round a triangle inward.
+    const bounds = new Float32Array(2 * indices.length)
     for (let start = 0; start < indices.length; start += 96) {
       const end = Math.min(start + 96, indices.length)
       let minX = Infinity, minY = Infinity, minElevationMm = Infinity
       let maxX = -Infinity, maxY = -Infinity, maxElevationMm = -Infinity
-      for (let i = start; i < end; i++) {
-        const v = 3 * indices[i]
-        minX = Math.min(minX, pos[v])
-        maxX = Math.max(maxX, pos[v])
-        minY = Math.min(minY, pos[v + 1])
-        maxY = Math.max(maxY, pos[v + 1])
-        minElevationMm = Math.min(minElevationMm, pos[v + 2])
-        maxElevationMm = Math.max(maxElevationMm, pos[v + 2])
+      for (let i = start; i < end; i += 3) {
+        const a = 3 * indices[i], b = 3 * indices[i + 1], c = 3 * indices[i + 2], j = i * 2
+        minX = Math.min(minX, bounds[j] = Math.min(pos[a], pos[b], pos[c]))
+        maxX = Math.max(maxX, bounds[j + 1] = Math.max(pos[a], pos[b], pos[c]))
+        minY = Math.min(minY, bounds[j + 2] = Math.min(pos[a + 1], pos[b + 1], pos[c + 1]))
+        maxY = Math.max(maxY, bounds[j + 3] = Math.max(pos[a + 1], pos[b + 1], pos[c + 1]))
+        minElevationMm = Math.min(minElevationMm, bounds[j + 4] = Math.min(pos[a + 2], pos[b + 2], pos[c + 2]))
+        maxElevationMm = Math.max(maxElevationMm, bounds[j + 5] = Math.max(pos[a + 2], pos[b + 2], pos[c + 2]))
       }
-      const chunk = { mesh, start, end, box: { minX, minY, minElevationMm, maxX, maxY, maxElevationMm } }
+      const chunk = { mesh, start, end, bounds, stamp: 0, box: { minX, minY, minElevationMm, maxX, maxY, maxElevationMm } }
       tiles(chunk.box, key => {
         const bucket = index.get(key)
         if (bucket) bucket.push(chunk)
         else index.set(key, [chunk])
       })
     }
+    return index
   }
+  const triangle = new Face(), clip = new Clipper(), faces = new FacePool()
+  let stamp = 0
   // All neighbours obstruct a branch. Only the owning host and mounted
   // upper rocks can provide a ledge for a new cushion.
   return (frame: Frame, halfSpan: number, drop: number,
@@ -123,36 +181,62 @@ function surfaceQuery(input: EdgeEcologyInputV3, geology: GeologyV2) {
     const x = Math.abs(t.x) * halfSpan + Math.abs(n.x) * (reach - near) / 2 + 1
     const y = Math.abs(t.y) * halfSpan + Math.abs(n.y) * (reach - near) / 2 + 1
     const box = { minX: center.x - x, maxX: center.x + x, minY: center.y - y, maxY: center.y + y,
-      minElevationMm: p.elevationMm - drop, maxElevationMm: p.elevationMm + 600 }
-    const faces: Face[] = []
-    function add(a: Local, b: Local, c: Local) {
-      if (Math.min(a.s, b.s, c.s) > halfSpan || Math.max(a.s, b.s, c.s) < -halfSpan ||
-        Math.min(a.d, b.d, c.d) > drop || Math.max(a.d, b.d, c.d) < -600 ||
-        Math.min(a.r, b.r, c.r) > reach || Math.max(a.r, b.r, c.r) < near) return
-      const face = strip(strip(strip([a, b, c], 's', -halfSpan, halfSpan), 'd', -600, drop), 'r', near, reach)
-      if (face.length) faces.push(face)
+      minElevationMm: p.elevationMm - drop, maxElevationMm: p.elevationMm + aboveBrow }
+    // The padded world box bounds the local strips only in a unit frame.
+    const error = Math.abs(t.x * n.x + t.y * n.y) + Math.abs(t.x * t.x + t.y * t.y - 1) +
+      Math.abs(n.x * n.x + n.y * n.y - 1)
+    const unit = error * (halfSpan + reach) < .25
+    faces.count = 0
+    stamp++
+    function add(ax: number, ay: number, az: number, bx: number, by: number, bz: number, cx: number, cy: number, cz: number) {
+      // A brow is only 190 mm wide. Most triangles in its world box miss
+      // this first strip, so defer the other projections and scratch writes.
+      const sa = (ax - p.x) * t.x + (ay - p.y) * t.y, sb = (bx - p.x) * t.x + (by - p.y) * t.y
+      const sc = (cx - p.x) * t.x + (cy - p.y) * t.y
+      const left = Math.min(sa, sb, sc), right = Math.max(sa, sb, sc)
+      if (left > halfSpan || right < -halfSpan) return
+      const da = p.elevationMm - az, db = p.elevationMm - bz, dc = p.elevationMm - cz
+      const top = Math.min(da, db, dc), bottom = Math.max(da, db, dc)
+      if (top > drop || bottom < -aboveBrow) return
+      const ra = (ax - p.x) * n.x + (ay - p.y) * n.y, rb = (bx - p.x) * n.x + (by - p.y) * n.y
+      const rc = (cx - p.x) * n.x + (cy - p.y) * n.y
+      const low = Math.min(ra, rb, rc), high = Math.max(ra, rb, rc)
+      if (low > reach || high < near) return
+      triangle.end = 0
+      triangle.append(sa, da, ra)
+      triangle.append(sb, db, rb)
+      triangle.append(sc, dc, rc)
+      const slice = clip.clipRange(triangle, S, -halfSpan, halfSpan, left, right)
+      const band = slice === triangle ? clip.clipRange(triangle, D, -aboveBrow, drop, top, bottom)
+        : clip.strip(slice, D, -aboveBrow, drop)
+      const face = band === triangle ? clip.clipRange(triangle, R, near, reach, low, high) : clip.strip(band, R, near, reach)
+      if (face.end) faces.save(face)
     }
-    const visited = new Set<Chunk>()
+    // Many cliff meshes never reach a viable section. Build triangle
+    // bounds only on first contact and keep the original tile/mesh order.
+    // Fallback rocks have nominal proxies, not measured draw bounds.
+    nearby.length = 0
+    for (const body of bodies) {
+      const { mesh } = body
+      if (input.surfaces && !overlap(mesh.boundsMm, box)) continue
+      if (neighbourOf && (mesh.hostId === neighbourOf || mesh.hostId === input.view.floor.id + '|' + neighbourOf ||
+        mesh.hostKind !== 'floating-island' && mesh.hostKind !== 'host-shell')) continue
+      if (supportHost && (mesh.hostKind === 'talus' || mesh.hostKind === 'heightfield' ||
+        mesh.hostId !== supportHost && mesh.hostId !== input.view.floor.id + '|' + supportHost)) continue
+      nearby.push(body.index ??= indexMesh(mesh))
+    }
     tiles(box, key => {
-      for (const chunk of index.get(key) ?? []) {
-        if (!overlap(chunk.box, box) || visited.has(chunk)) continue
-        visited.add(chunk)
-        const { start, end, mesh } = chunk
-        if (neighbourOf && (mesh.hostId === neighbourOf || mesh.hostId === input.view.floor.id + '|' + neighbourOf ||
-          mesh.hostKind !== 'floating-island' && mesh.hostKind !== 'host-shell')) continue
-        if (supportHost && (mesh.hostKind === 'talus' || mesh.hostKind === 'heightfield' ||
-          mesh.hostId !== supportHost && mesh.hostId !== input.view.floor.id + '|' + supportHost)) continue
+      for (const index of nearby) for (const chunk of index.get(key) ?? []) {
+        if (chunk.stamp === stamp || !overlap(chunk.box, box)) continue
+        chunk.stamp = stamp
+        const { start, end, mesh, bounds } = chunk
         const { positionsMm: pos, indices } = mesh
         for (let i = start; i < end; i += 3) {
+          const j = i * 2
+          if (bounds[j + 5] < box.minElevationMm || bounds[j + 4] > box.maxElevationMm || unit &&
+            (bounds[j + 1] < box.minX || bounds[j] > box.maxX || bounds[j + 3] < box.minY || bounds[j + 2] > box.maxY)) continue
           const a = 3 * indices[i], b = 3 * indices[i + 1], c = 3 * indices[i + 2]
-          if (Math.max(pos[a + 2], pos[b + 2], pos[c + 2]) < box.minElevationMm ||
-            Math.min(pos[a + 2], pos[b + 2], pos[c + 2]) > box.maxElevationMm) continue
-          const sa = (pos[a] - p.x) * t.x + (pos[a + 1] - p.y) * t.y
-          const sb = (pos[b] - p.x) * t.x + (pos[b + 1] - p.y) * t.y
-          const sc = (pos[c] - p.x) * t.x + (pos[c + 1] - p.y) * t.y
-          if (Math.min(sa, sb, sc) > halfSpan || Math.max(sa, sb, sc) < -halfSpan) continue
-          add(local(frame, pos[a], pos[a + 1], pos[a + 2]), local(frame, pos[b], pos[b + 1], pos[b + 2]),
-            local(frame, pos[c], pos[c + 1], pos[c + 2]))
+          add(pos[a], pos[a + 1], pos[a + 2], pos[b], pos[b + 1], pos[b + 2], pos[c], pos[c + 1], pos[c + 2])
         }
       }
     })
@@ -161,54 +245,114 @@ function surfaceQuery(input: EdgeEcologyInputV3, geology: GeologyV2) {
       if (neighbourOf && (kind !== 'floating-rock' || !entityId || entityId === neighbourOf)) continue
       if (rockOnly && kind !== 'floating-rock' && kind !== 'rock' && !cliffId) continue
       if (supportHost && (cliffId ?? entityId) && (cliffId ?? entityId) !== supportHost) continue
-      add(localPoint(frame, a), localPoint(frame, b), localPoint(frame, c))
+      add(a.x, a.y, a.elevationMm, b.x, b.y, b.elevationMm, c.x, c.y, c.elevationMm)
     }
     return faces
   }
 }
 
-// Each occupied cell retains its clipped polygons. Partial edge cells and
-// the refined shoulder bands must be clipped again, not rounded out to the
-// next cell. r is affine, so its extremum is always a polygon vertex.
-function grid(faces: Face[]) {
-  type Cell = { peak: number; faces: { peak: number; clipped: Face }[] }
-  const rows = new Map<number, Map<number, Cell>>()
-  for (const f of faces) {
-    const ss = f.map(p => Math.floor(p.s / stepS))
-    for (let x = Math.min(...ss); x <= Math.max(...ss); x++) {
-      const slice = strip(f, 's', x * stepS, (x + 1) * stepS)
-      const ds = slice.map(p => Math.floor(p.d / stepD))
-      for (let y = Math.min(...ds); y <= Math.max(...ds); y++) {
-        const clipped = strip(slice, 'd', y * stepD, (y + 1) * stepD)
-        let peak = -Infinity
-        for (const p of clipped) peak = Math.max(peak, p.r)
-        let row = rows.get(y)
-        if (!row) rows.set(y, row = new Map())
-        let bin = row.get(x)
-        if (!bin) row.set(x, bin = { peak, faces: [] })
-        bin.peak = Math.max(bin.peak, peak)
-        bin.faces.push({ peak, clipped })
+interface Bin { ready: boolean; parts: Face[]; peak: number }
+
+// A retry often fails at the collar. Bin the source faces first, then clip
+// only the requested columns and rows, in the original order. Keep each
+// clipped polygon for later partial-cell queries and narrower retries.
+class DrapeGrid {
+  private readonly columns = new Clipper()
+  private readonly rows = new Clipper()
+  private readonly clipped = new FacePool()
+  private readonly bins: { ready: boolean; faces: Face[] }[] = []
+  private readonly cells: Bin[] = []
+  private stride = 0
+  private middle = 0
+
+  build(faces: FacePool, span: number) {
+    this.middle = Math.ceil(span / stepS) + 1
+    this.stride = 2 * this.middle + 1
+    this.clipped.count = 0
+    for (const bin of this.bins) if (bin) {
+      bin.faces.length = 0
+      bin.ready = false
+    }
+    for (const cell of this.cells) if (cell) {
+      cell.peak = -Infinity
+      cell.parts.length = 0
+      cell.ready = false
+    }
+    for (let i = 0; i < faces.count; i++) {
+      const face = faces.faces[i]
+      let left = Infinity, right = -Infinity
+      for (let j = S; j < face.end; j += 3) {
+        left = Math.min(left, face.points[j])
+        right = Math.max(right, face.points[j])
+      }
+      const first = Math.floor(left / stepS), last = Math.floor(right / stepS)
+      for (let x = first; x <= last; x++) {
+        const bin = this.bins[x + this.middle] ??= { ready: false, faces: [] }
+        bin.faces.push(face)
       }
     }
   }
-  return (left: number, right: number, top: number, bottom: number) => {
+
+  private column(x: number, faces: Face[]) {
+    for (const face of faces) {
+      const slice = this.columns.strip(face, S, x * stepS, (x + 1) * stepS)
+      if (!slice.end) continue
+      let top = Infinity, bottom = -Infinity
+      for (let j = D; j < slice.end; j += 3) {
+        top = Math.min(top, slice.points[j])
+        bottom = Math.max(bottom, slice.points[j])
+      }
+      const start = Math.floor(top / stepD), end = Math.floor(bottom / stepD)
+      const retained = slice === face ? face : this.clipped.save(slice)
+      for (let y = start; y <= end; y++) {
+        const key = (y + rowOffset) * this.stride + x + this.middle
+        const cell = this.cells[key] ??= { peak: -Infinity, ready: false, parts: [] }
+        cell.parts.push(retained)
+      }
+    }
+  }
+
+  private row(bin: Bin, y: number) {
+    let count = 0
+    for (const slice of bin.parts) {
+      const part = this.rows.strip(slice, D, y * stepD, (y + 1) * stepD)
+      if (!part.end) continue
+      const retained = part === slice ? slice : this.clipped.save(part)
+      bin.parts[count++] = retained
+      bin.peak = Math.max(bin.peak, retained.peak)
+    }
+    bin.parts.length = count
+    bin.ready = true
+  }
+
+  peak = (left: number, right: number, top: number, bottom: number) => {
     let peak = -Infinity
+    const start = Math.max(-this.middle, Math.floor(left / stepS)), end = Math.min(this.middle, Math.floor(right / stepS))
+    for (let x = start; x <= end; x++) {
+      const bin = this.bins[x + this.middle]
+      if (bin && !bin.ready) {
+        this.column(x, bin.faces)
+        bin.ready = true
+      }
+    }
     for (let y = Math.floor(top / stepD); y <= Math.floor(bottom / stepD); y++) {
-      const row = rows.get(y)
-      if (!row) continue
       const cutY = top > y * stepD || bottom < (y + 1) * stepD
-      for (let x = Math.floor(left / stepS); x <= Math.floor(right / stepS); x++) {
-        const bin = row.get(x)
-        if (!bin || bin.peak <= peak) continue
+      const row = (y + rowOffset) * this.stride + this.middle
+      for (let x = start; x <= end; x++) {
+        const bin = this.cells[row + x]
+        if (!bin) continue
+        if (!bin.ready) this.row(bin, y)
+        if (bin.peak <= peak) continue
         const cutX = left > x * stepS || right < (x + 1) * stepS
         if (!cutX && !cutY) {
           peak = bin.peak
           continue
         }
-        for (const part of bin.faces) {
+        for (const part of bin.parts) {
           if (part.peak <= peak) continue
-          const f = cutX ? strip(part.clipped, 's', left, right) : part.clipped
-          for (const p of cutY ? strip(f, 'd', top, bottom) : f) peak = Math.max(peak, p.r)
+          const f = cutX ? this.columns.strip(part, S, left, right) : part
+          const clipped = cutY ? this.rows.strip(f, D, top, bottom) : f
+          for (let i = R; i < clipped.end; i += 3) peak = Math.max(peak, clipped.points[i])
         }
       }
     }
@@ -229,7 +373,7 @@ interface Shape {
 const width = (q: Shape) => q.halfWidthMm + q.safeSwayMm
 const inward = (q: Shape) => q.depthMm / 2 + q.safeSwayMm
 
-function band(a: Shape, b: Shape, peak: ReturnType<typeof grid>) {
+function band(a: Shape, b: Shape, peak: DrapeGrid['peak']) {
   const pad = Math.max(a.stemRadiusMm, b.stemRadiusMm) + 1
   return peak(Math.min(a.s - width(a), b.s - width(b)) - 2, Math.max(a.s + width(a), b.s + width(b)) + 2,
     a.d - pad, b.d + pad)
@@ -237,13 +381,13 @@ function band(a: Shape, b: Shape, peak: ReturnType<typeof grid>) {
 
 // Variable-slope least Lipschitz majorant. A fast turn around the brow
 // gives way to a small inward drift in the tail, even over a deep recess.
-function solve(samples: Shape[], peak: ReturnType<typeof grid>, shoulder: number, roll: number) {
+function solve(samples: Shape[], bands: number[], shoulder: number, roll: number) {
   const bounds = samples.map(p => Math.max(-1800 + inward(p),
     shoulder - .65 * Math.max(0, p.d - roll)))
   const change = [0]
   for (let i = 1; i < samples.length; i++) {
     const a = samples[i - 1], b = samples[i]
-    const bound = band(a, b, peak) + Math.max(inward(a), inward(b)) + clearance
+    const bound = bands[i - 1]
     bounds[i] = Math.max(bounds[i], bound)
     bounds[i - 1] = Math.max(bounds[i - 1], bound)
     const k = mix(2.65, .21, smoothstep01((b.u - .22) / .21)) * (1 - .82 * smoothstep01((b.u - .45) / .55))
@@ -294,7 +438,7 @@ function crownSupport(section: EdgeCushionSectionV3, fraction: number) {
 // In every swept strip, compare the clipped maximum against the smaller
 // of the two *rounded* inner radii. This also certifies the chord when
 // removing redundant stations for the renderer.
-function path(frame: Frame, faces: Face[], input: BranchInput, scale: number, peak: ReturnType<typeof grid>,
+function path(frame: Frame, faces: FacePool, clip: Clipper, input: BranchInput, scale: number, peak: DrapeGrid['peak'],
   crown: ReturnType<typeof crownSupport>) {
   const { seed, lengthMm: length, spread } = input
   const phase = rockNoise(seed, 21) * 2 * Math.PI
@@ -325,17 +469,35 @@ function path(frame: Frame, faces: Face[], input: BranchInput, scale: number, pe
 
   const collar = Math.max(stepD, Math.min(terminal, crown.drop))
   const samples = [shape(-lift), shape(0)]
+  const bands: number[] = []
+  // Both majorant passes preserve every clearance lower bound. Projecting
+  // and rounding a station along its own outward axis is monotone, so a
+  // bound already outside the collar cannot be repaired by the tail.
+  function outside(q: Shape, bound: number) {
+    const p = localPoint(frame, station(frame, q, bound).positionMm)
+    return p.d <= collar && p.r + inward(q) > crown.lip + 180
+  }
+  function clearanceBand(a: Shape, b: Shape, high: number) {
+    const bound = high + Math.max(inward(a), inward(b)) + clearance
+    bands.push(bound)
+    return a.d <= collar && bound > -Infinity && (outside(a, bound) || outside(b, bound))
+  }
+  if (clearanceBand(samples[0], samples[1], band(samples[0], samples[1], peak))) return
   let last = 0
   for (let d = 0; d < length;) {
     const a = samples.at(-1)!, b = shape(Math.min(length, d + stepD,
       d < collar ? collar : Infinity, d < terminal ? terminal : Infinity))
     const high = band(a, b, peak)
-    if (b.d - d > 80 && Math.abs(high - last) > 120) samples.push(shape(Math.round((d + b.d) / 2)))
+    if (b.d - d > 80 && Math.abs(high - last) > 120) {
+      const mid = shape(Math.round((d + b.d) / 2))
+      if (clearanceBand(a, mid, band(a, mid, peak)) || clearanceBand(mid, b, band(mid, b, peak))) return
+      samples.push(mid)
+    } else if (clearanceBand(a, b, high)) return
     samples.push(b)
     d = b.d
     last = high
   }
-  const r = solve(samples, peak, crown.lip - 52, crown.drop)
+  const r = solve(samples, bands, crown.lip - 52, crown.drop)
   // No long unsupported bridges to a detached wall across an air gap.
   if (r[0] > 2600 || r.some((value, i) => value + inward(samples[i]) > maxReach - 5)) return
   const knots = samples.map((q, i) => {
@@ -347,10 +509,9 @@ function path(frame: Frame, faces: Face[], input: BranchInput, scale: number, pe
   // Reject a high horizontal crossing or a projecting first bend rather
   // than moving any solved knot back through the swept stone envelope.
   if (knots[0].out + base > crown.lip || knots.some(q => q.d <= collar && q.out + inward(q) > crown.lip + 180)) return
-  for (const f of faces) {
-    for (const p of strip(strip(f, 's', -base - 2, base + 2), 'r', -base - 2, knots[0].out + base + 2)) {
-      if (lift + p.d < base + 15) return
-    }
+  for (let i = 0; i < faces.count; i++) {
+    const f = clip.strip(clip.strip(faces.faces[i], S, -base - 2, base + 2), R, -base - 2, knots[0].out + base + 2)
+    for (let j = D; j < f.end; j += 3) if (lift + f.points[j] < base + 15) return
   }
   function clear(i: number, j: number) {
     const a = knots[i], b = knots[j]
@@ -375,50 +536,68 @@ function path(frame: Frame, faces: Face[], input: BranchInput, scale: number, pe
   return { stations, exposedStartU: knots[0].u }
 }
 
+// Retain span records between queries, including queries with fewer hits.
+class Spans {
+  private readonly pool: { start: number; end: number }[] = []
+  readonly active: { start: number; end: number }[] = []
+
+  add(face: Face, axis: number) {
+    if (!face.end) return
+    let start = Infinity, end = -Infinity
+    for (let i = axis; i < face.end; i += 3) {
+      start = Math.min(start, face.points[i])
+      end = Math.max(end, face.points[i])
+    }
+    const item = this.pool[this.active.length] ??= { start, end }
+    item.start = start
+    item.end = end
+    this.active.push(item)
+  }
+
+  extent(gap: number) {
+    let end = 0
+    for (const span of this.active.sort((a, b) => a.start - b.start)) {
+      if (span.start > end + gap) break
+      end = Math.max(end, span.end)
+    }
+    this.active.length = 0
+    return end
+  }
+}
+
 // Check the *whole* chord, not only the supporting knots. In this frame s
 // is chord progress, d the perpendicular distance and r the excess ground
 // height above the chord. A cut or a steep trough leaves an uncovered span.
-function supported(a: WorldPointMm, b: WorldPointMm, facets: readonly GeologyFacetV2[]) {
+function supported(a: WorldPointMm, b: WorldPointMm, facets: readonly GeologyFacetV2[],
+  clip: Clipper, triangle: Face, spans: Spans) {
   const dx = b.x - a.x, dy = b.y - a.y, length = Math.hypot(dx, dy)
   if (length < 1) return false
   const project = (p: WorldPointMm) => {
     const x = p.x - a.x, y = p.y - a.y
     const s = (x * dx + y * dy) / (length * length)
-    return { s, d: (x * dy - y * dx) / length, r: p.elevationMm - mix(a.elevationMm, b.elevationMm, s) }
+    triangle.append(s, (x * dy - y * dx) / length, p.elevationMm - mix(a.elevationMm, b.elevationMm, s))
   }
-  const spans = []
   for (const f of facets) {
     if (f.kind !== 'ground') continue
-    const line = strip([project(f.a), project(f.b), project(f.c)], 'd', -.001, .001)
-    if (!line.length) continue
-    const contact = strip(line, 'r', -19.9, 240)
-    if (!contact.length) continue
-    const t = contact.map(p => p.s)
-    spans.push({ from: Math.min(...t), to: Math.max(...t) })
+    triangle.end = 0
+    project(f.a)
+    project(f.b)
+    project(f.c)
+    const line = clip.strip(triangle, D, -.001, .001)
+    if (line.end) spans.add(clip.strip(line, R, -19.9, 240), S)
   }
-  let end = 0
-  for (const span of spans.sort((a, b) => a.from - b.from)) {
-    if (span.from > end + 1e-6) break
-    end = Math.max(end, span.to)
-  }
-  return end >= 1 - 1e-6
+  return spans.extent(1e-6) >= 1 - 1e-6
 }
 
 export function edgeSurfaces(input: EdgeEcologyInputV3, geology: GeologyV2) {
   const query = surfaceQuery(input, geology)
+  const clip = new Clipper(), triangle = new Face(), spans = new Spans(), grid = new DrapeGrid()
   // Only local, upper support can extend a turf lip. A lower keel or
   // the outer corner of an unrelated boulder cannot support the seam.
   function brow(frame: Frame, thickness: number, hostId?: string) {
-    const intervals = query(frame, 95, thickness, { supportHost: hostId }).map(f => {
-      const r = f.map(p => p.r)
-      return { start: Math.min(...r), end: Math.max(...r) }
-    }).sort((a, b) => a.start - b.start)
-    let extent = 0
-    for (const interval of intervals) {
-      if (interval.start > extent + 95) break
-      extent = Math.max(extent, interval.end)
-    }
-    return Math.round(extent)
+    const faces = query(frame, 95, thickness, { supportHost: hostId })
+    for (let i = 0; i < faces.count; i++) spans.add(faces.faces[i], R)
+    return Math.round(spans.extent(95))
   }
   return {
     brow,
@@ -428,7 +607,7 @@ export function edgeSurfaces(input: EdgeEcologyInputV3, geology: GeologyV2) {
         const a = sections[i - 1], b = sections[i]
         const region = padBounds(segmentBounds(a.pointMm, b.pointMm), 241)
         const faces = geology.facetsIn(input.view.floor.id, region, Math.min(a.pointMm.elevationMm, b.pointMm.elevationMm) - 21)
-        if (!supported(a.pointMm, b.pointMm, faces) || !supported(inner(a), inner(b), faces)) return false
+        if (!supported(a.pointMm, b.pointMm, faces, clip, triangle, spans) || !supported(inner(a), inner(b), faces, clip, triangle, spans)) return false
       }
       return true
     },
@@ -437,31 +616,38 @@ export function edgeSurfaces(input: EdgeEcologyInputV3, geology: GeologyV2) {
     facesNeighbour(frame: Frame, hostId: string, halfWidth: number, approach: boolean) {
       const reach = approach ? 7800 : 5400
       const span = halfWidth + (approach ? 1900 : 900)
-      return query(frame, span, 2200, { neighbourOf: hostId, reach }).length > 0
+      return query(frame, span, 2200, { neighbourOf: hostId, reach }).count > 0
     },
     // Project onto the outwardmost clipped upper face, below the grass.
     // This query may see lower projections that must never support a brow.
     upperRock(frame: Frame, hostId?: string) {
       const drop = hostId ? 960 : 1550
       const faces = query(frame, hostId ? 55 : 180, drop, { supportHost: hostId, rockOnly: true })
-      let best: Local | undefined
-      for (const face of faces) for (const p of strip(face, 'd', 100, drop)) {
-        if (hostId && p.r < 0) continue
-        if (!best || p.r > best.r || p.r === best.r && Math.abs(p.s) < Math.abs(best.s)) best = p
+      let bestR = -Infinity, bestS = 0
+      for (let i = 0; i < faces.count; i++) {
+        const f = clip.strip(faces.faces[i], D, 100, drop)
+        for (let j = 0; j < f.end; j += 3) {
+          const r = f.points[j + R], s = f.points[j + S]
+          if (hostId && r < 0) continue
+          if (r > bestR || r === bestR && Math.abs(s) < Math.abs(bestS)) {
+            bestR = r
+            bestS = s
+          }
+        }
       }
-      if (best) return advance(advance(frame.pointMm, frame.outward, best.r), frame.tangent, best.s)
+      if (bestR !== -Infinity) return advance(advance(frame.pointMm, frame.outward, bestR), frame.tangent, bestS)
     },
     drape(frame: Frame | EdgeCushionSectionV3, branch: BranchInput): EdgeCascadeBranchV3 | undefined {
       const { id, primary, lengthMm, seed } = branch
       const span = branch.halfWidthMm + Math.abs(branch.spread) + 380
-      const faces = query(frame, span, lengthMm + 80)
-      const peak = grid(faces)
       // Bare numeric frames have no authored turf dimensions. The planner
       // always supplies the full section, including its position on the rim.
       const crown = 'rockOutMm' in frame ? crownSupport(frame, branch.sectionFraction ?? .5)
         : { lip: brow(frame, 300) + 480, lift: 65, drop: 180 }
+      const faces = query(frame, span, lengthMm + 80)
+      grid.build(faces, span)
       for (const scale of [1, .72, .52, .4]) {
-        const solution = path(frame, faces, branch, scale, peak, crown)
+        const solution = path(frame, faces, clip, branch, scale, grid.peak, crown)
         if (solution) return { id, primary, seed, lengthMm, leafVariant: (seed & 3) as 0 | 1 | 2 | 3, ...solution }
       }
     },

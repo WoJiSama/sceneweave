@@ -2,6 +2,7 @@ import {
   isLayerHidden, type AudienceSceneV2, type PointMm, type SolidIntervalV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
 import { terrainRange } from './analysis.js'
+import { islandContacts } from './excavation.js'
 import { advance, difference, fluidRing, unit, type FluidRing } from './fluid-geometry.js'
 import type { GeologyV2 } from './geology.js'
 import { islandMorphology, type IslandRoot } from './island-morphology.js'
@@ -17,8 +18,23 @@ import {
 
 type Morphology = ReturnType<typeof islandMorphology>
 type Zone = 'rim' | 'lip' | 'shelf' | 'bed' | 'buttress' | 'keel' | 'repair' | 'shaft'
-type Sample = (p: PointMm) => SolidIntervalV2 | undefined
+type Contact = Pick<SolidIntervalV2, 'topElevationMm' | 'bottomElevationMm'>
+type Sample = (p: PointMm) => Contact | undefined
 type Interval = { low: number; high: number }
+
+// Width/height retries revisit the same seat and crest. Cache misses too.
+// The cell hash selects a slot only. Fractions are compared at full precision.
+function stationSamples(at: Sample): Sample {
+  const slots: { x: number; y: number; span?: Contact }[] = []
+  return p => {
+    const i = (Math.imul(p.x, 73856093) ^ Math.imul(p.y, 19349663)) & 1023
+    const old = slots[i]
+    if (old && old.x === p.x && old.y === p.y) return old.span
+    const span = at(p)
+    slots[i] = { x: p.x, y: p.y, span }
+    return span
+  }
+}
 
 const round = (p: PointMm) => ({ x: Math.round(p.x), y: Math.round(p.y) })
 const separation = (p: PointMm, q: PointMm) => Math.hypot(p.x - q.x, p.y - q.y)
@@ -251,13 +267,17 @@ function repairStations(outer: FluidRing, field: Morphology, scale: number, at: 
     if (!field.contains(anchor) && field.distance(anchor) > size * Math.SQRT1_2) continue
     const uncovered = () => {
       const cells = new Map<number, WorldPointMm>()
+      // Snapshot only after earlier repairs have been seated. One footprint
+      // cull serves all 100 columns without changing their flood-fill order.
+      const nearby = placed.filter(({ proxyMm: box }) => box.maxX >= i && box.minX <= i + size &&
+        box.maxY >= j && box.minY <= j + size)
       for (let row = 0; row < 10; row++) for (let col = 0; col < 10; col++) {
         const p = { x: i + (col + .5) * step, y: j + (row + .5) * step }
         if (!field.contains(p) || field.distance(p) < field.inradius * .2) continue
         const span = at(p)
         if (!span) continue
         const elevationMm = span.bottomElevationMm, q = { ...p, elevationMm }
-        if (!placed.some(rock => covers(rock, q)) && !protection.intersects({
+        if (!nearby.some(rock => covers(rock, q)) && !protection.intersects({
           minX: p.x, maxX: p.x, minY: p.y, maxY: p.y, minElevationMm: elevationMm, maxElevationMm: elevationMm,
         })) cells.set(row * 11 + col, q)
       }
@@ -296,7 +316,8 @@ export function collectIslandRockCandidates(
   const areas = new Map(view.terrainAreas.filter(a => shells.get(a.id) === 'contour' && !isLayerHidden(view.layers, a.layerId)
     && (view.audience !== 'player' || a.visibility === 'public')).map(a => [a.id, a]))
   const minimumAt = clearance(view, scene, geology)
-  const host = (p: PointMm) => geology.terrainIntervalsAt(floorId, p, 'host').find(s => s.bottom === 'floating-rock')
+  const contact = islandContacts.get(geology)?.get(floorId)
+  const host = contact ?? ((p: PointMm) => geology.terrainIntervalsAt(floorId, p, 'host').find(s => s.bottom === 'floating-rock'))
   for (const outline of geology.patchOutlines(floorId)) {
     const rings = outline.map(fluidRing), [outer, ...holes] = rings
     const inside = (p: PointMm) => outer.contains(p) && !holes.some(h => h.contains(p))
@@ -318,12 +339,13 @@ export function collectIslandRockCandidates(
     const authored = support?.depthMm ?? rockClamp(radius * .65, 2500, 16000)
     if (Math.min(authored / 4500, radius / 5200) < .12) continue
     const spacing = Math.max(rockClamp(radius * .225, 3100, 6100) * scale, outer.lengthMm / 130)
-    const sameHost: Sample = p => {
+    const sample: Sample = p => {
       if (!field.contains(p)) return
       const span = host(p)
       if (span?.bottomEntityId === owner) return span
     }
-    const solid: Sample = p => field.contains(p) ? geology.terrainIntervalsAt(floorId, p, 'excavated')
+    const sameHost = stationSamples(sample)
+    const solid: Sample = contact ? sample : p => field.contains(p) ? geology.terrainIntervalsAt(floorId, p, 'excavated')
       .find(s => s.bottom === 'floating-rock' && s.bottomEntityId === owner) : undefined
     // The shell preserves its legacy deepest safe station. A broad paint
     // perforated by a shaft can have much less bearing rock than its area

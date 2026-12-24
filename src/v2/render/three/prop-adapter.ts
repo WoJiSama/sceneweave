@@ -620,7 +620,8 @@ function addFallbackMeshes(group: THREE.Group, prop: PropV2, size: Size, pack: T
     templates.set(key, template)
   }
   for (const mesh of template.children) {
-    const instance = mesh.clone()
+    const instance = Object.getPrototypeOf(mesh) === THREE.Mesh.prototype && mesh instanceof THREE.Mesh && !mesh.children.length
+      ? new THREE.Mesh(mesh.geometry, mesh.material).copy(mesh, false) : mesh.clone()
     // Keep the decal's clearance above the rendered floor as the footprint scales.
     if (instance.name === 'ground-decal') instance.position.y /= group.scale.y
     group.add(instance)
@@ -677,7 +678,8 @@ const glbPlaceholders = new WeakMap<ResourceTracker, ReturnType<typeof glbPlaceh
 function addGlbPlaceholder(group: THREE.Group, sizeMm: PropV2['sizeMm'], tracker: ResourceTracker): () => void {
   const resources = glbPlaceholders.get(tracker) ?? glbPlaceholder(tracker)
   glbPlaceholders.set(tracker, resources)
-  const placeholder = new THREE.Group().add(resources.box.clone(), resources.frame.clone())
+  const placeholder = new THREE.Group().add(new THREE.Mesh(resources.box.geometry, resources.box.material),
+    new THREE.LineSegments(resources.frame.geometry, resources.frame.material))
   placeholder.name = 'glb-loading-placeholder'
   placeholder.scale.set(...glbSizeM(sizeMm))
   placeholder.position.y = placeholder.scale.y / 2
@@ -1036,11 +1038,42 @@ type StaticModel = BuiltProp3D<THREE.Object3D>
 const staticTemplates = new WeakMap<ResourceTracker, WeakMap<ThreeThemePack, Map<string, StaticModel>>>()
 const maxStaticTemplates = 192
 
+// Seeded foliage deforms each crown independently. Cache the unmodified
+// subdivision and spherical UVs only. BufferGeometry.copy gives every pack
+// fresh writable attributes and a separate disposal lifetime. Keep the real
+// prototype and parameters for packs which inspect or clone the primitive.
+const primitives = new Map<string, THREE.IcosahedronGeometry>()
+const propThree: typeof THREE = {
+  ...THREE,
+  IcosahedronGeometry: new Proxy(THREE.IcosahedronGeometry, {
+    construct(Type, args: [number?, number?], ctor) {
+      const [radius = 1, detail = 0] = args
+      if (!Number.isInteger(detail) || detail < 1 || detail > 3 || !(radius > 0 && Number.isFinite(radius))) {
+        return Reflect.construct(Type, args, ctor)
+      }
+      const key = radius + '/' + detail
+      let base = primitives.get(key)
+      if (!base) {
+        if (primitives.size >= 16) return Reflect.construct(Type, args, ctor)
+        primitives.set(key, base = new Type(radius, detail))
+      }
+      const geometry: THREE.IcosahedronGeometry = Reflect.construct(THREE.BufferGeometry, [], ctor)
+      Object.assign(geometry, { type: base.type })
+      geometry.copy(base)
+      geometry.userData = {}
+      return geometry
+    },
+  }),
+}
+
 function buildPackProp(
   prop: ResolvedPropV2, pack: ThreeThemePack, tracker: ResourceTracker, quality: ThreeQuality,
   weatheringLevel: WeatheringLevel, weathering: number, texture?: THREE.Texture, resourceScope?: object,
 ): StaticModel | null {
-  const build = () => pack.buildProp(THREE, prop, {
+  // Model-backed packs key their own texture and primitive libraries by
+  // namespace. Keep the same Three identity they receive for architecture.
+  const library = resourceScope && !pack.canUseCachedModel ? propThree : THREE
+  const build = () => pack.buildProp(library, prop, {
     rand: seededRandom(prop.modelSeed ?? prop.id), embeddedTexture: texture, quality, resourceScope, weatheringLevel, weathering,
     joint: prop.joint, mount: prop.mount,
   })

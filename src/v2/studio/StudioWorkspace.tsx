@@ -8,11 +8,11 @@ import type { BufferGeometry, Material, Object3D, Texture } from 'three'
 import {
   ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, emptyPlayerView, filterWorldForAudience, visibleAudienceFloors, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
   clampOpeningOnWall, createNaturalSurface, footprintInside, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, matchesConstructionSite, MAX_NATURAL_STROKES, PackRegistry, pointInPolygonMm,
-  adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, moodEnvironmentPatch, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveMood, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
+  adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, moodEnvironmentPatch, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveLookStyle, resolveMood, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
 } from '@sceneweave/core'
 import type {
   ArtStyle2D, AssetUsageRole, AtmosphereMood, Audience, AudienceSceneV2, BoundsMm, BuildingV2, CameraViewpointV2, FloorCompositionV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
-  FrontageV2, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoomFusionModeV2, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
+  FrontageV2, LightingLook, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoomFusionModeV2, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
   PlanLayerCache2D, roundTowerDraft, SceneweaveCanvas2DEditor, snapPointMm, snapToBoardMm, togglePlanSelection, visibleLayerView2D, type Canvas2DEditorOptions, type DrawShapeMode, type Editor2DCallbacks, type EditorDraft2D, type HitResult2D,
@@ -93,7 +93,8 @@ import { bindingKey, inControl, keyLabel, useMapNavigation } from './use-map-nav
 import { Check as SpatialCheck, Metres, SpaceField } from './SpatialFields.js'
 import type { SpatialTool } from './spatial-tools-model.js'
 export { prepareOpeningFloatingShells } from './spatial-scene.js'
-import { escarpmentPlacementSupport, openingView, projectWorkspace, workspaceProjection, type ViewpointRequest } from './spatial-scene.js'
+import { escarpmentPlacementSupport, openingView, projectWorkspace, workspaceProjection, workspaceProjectionWithLook, workspacePublicScene,
+  type ViewpointRequest } from './spatial-scene.js'
 import { aids, filterGroups, groups, hitGroup, makeGuides, mapViews, presets, type Aid, type LayerGroup, type MapView } from './map-views.js'
 
 const GridDialog = lazy(async () => ({ default: (await import('./MapSetupDialog.js')).GridDialog }))
@@ -364,6 +365,37 @@ const placementModes: Record<PropPlacementMode3D, string> = { auto: '自动', gr
 function isPathTool(tool: Tool2D): tool is PathV2['kind'] { return Object.hasOwn(pathNames, tool) }
 
 const geometryCollections = ['layers', 'floors', 'buildings', 'rooms', 'walls', 'terrainAreas', 'paths', 'props', 'lights', 'privacyMasks', 'notes', 'assets', 'enclosures', 'excavations', 'escarpments'] as const
+const lightingLookLabels: Record<LightingLook, string> = { miniature: '清透微缩', monumental: '史诗巨构' }
+
+// Studio reads the URL before loading the renderer. Keep this in sync with a4-contract.ts.
+export function parsePreviewLookOverride(search?: string): LightingLook | undefined {
+  const params = new URLSearchParams(search)
+  const [look, ...duplicates] = params.getAll('look')
+  if (duplicates.length || params.get('clay') === '1') return
+  if (look === 'miniature' || look === 'monumental') return look
+}
+
+export function withPreviewLook(doc: WorldDocumentV2, lookStyle?: LightingLook): WorldDocumentV2 {
+  if (!lookStyle || lookStyle === doc.environment.lookStyle) return doc
+  return { ...doc, environment: { ...doc.environment, lookStyle } }
+}
+
+function hasPublicPortalSource(doc: WorldDocumentV2) {
+  return doc.lights.some(light => light.visibility === 'public')
+    || doc.props.some(prop => prop.visibility === 'public' && !!propFixtureGlow(prop))
+}
+
+function sameExceptLook(a: WorldDocumentV2, b: WorldDocumentV2) {
+  if (a === b) return true
+  const keys = Object.keys(a) as (keyof WorldDocumentV2)[]
+  if (keys.length !== Object.keys(b).length) return false
+  for (const key of keys) if (key !== 'environment' && a[key] !== b[key]) return false
+  return sameJsonValue(a.environment, { ...b.environment, lookStyle: a.environment.lookStyle })
+}
+
+function isLookOnlyEdit(before: WorldDocumentV2, after: WorldDocumentV2) {
+  return before.environment.lookStyle !== after.environment.lookStyle && sameExceptLook(before, after)
+}
 
 function entries<T extends string>(choices: Readonly<Partial<Record<T, string>>>) {
   return Object.entries(choices) as [T, string][]
@@ -646,6 +678,30 @@ async function waitForExportAssets(task: Promise<void>) {
   } finally { window.clearTimeout(timer) }
 }
 
+export async function captureAppliedView<T>(view: WorldViewV2, audience: Audience,
+  readApplied: () => { view: WorldViewV2 } | null,
+  engine: Pick<SceneweaveThreeEngine, 'awaitReadyForCapture' | 'getViewportRevision'>,
+  waitForAssets: (cancelled: () => boolean) => Promise<boolean>, capture: () => T): Promise<T | null> {
+  const requested = readApplied()
+  if (!requested || requested.view !== view || requested.view.audience !== audience) return null
+  const stale = () => {
+    const current = readApplied()
+    return current !== requested || current.view !== view || current.view.audience !== audience
+  }
+  try {
+    // The first wait may install the requested view and advance its revision.
+    await engine.awaitReadyForCapture()
+    if (stale() || !await waitForAssets(stale) || stale()) return null
+    const readyRevision = engine.getViewportRevision()
+    await engine.awaitReadyForCapture()
+    if (stale() || engine.getViewportRevision() !== readyRevision) return null
+    return capture()
+  } catch (error) {
+    if (stale()) return null
+    throw error
+  }
+}
+
 async function exportGlb(view: WorldViewV2, surfaceMode: SurfaceTextureMode, quality: ThreeQuality,
   extensionHost: StudioExtensionHost, scene?: AudienceSceneV2, wholeWorld = false, compact = false): Promise<Uint8Array> {
   const [{ exportThreeGroupToGlb }, { preloadBuiltinHeroModels, waitForArchitectureDetails }] = await Promise.all([
@@ -892,6 +948,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   atlas, plugins = defaultExtensions, innPractice = false, startIn3D = false, uiTheme, onChangeUiTheme }: WorkspaceProps) {
   const { host: extensionHost, enabledPlugins, registryRevision } = useStudioExtensions(plugins)
   const doc = useSyncExternalStore(store.subscribe, store.getSnapshot)
+  const [previewLookStyle] = useState(() => parsePreviewLookOverride(window.location.search))
   const doorLinks = useMemo(() => new Map(atlas?.links.flatMap(link =>
     link.source.kind === 'door' && link.source.mapId === doc.id ? [[link.source.openingId, link] as const] : [])), [doc.id, atlas?.links])
   const linkedRooms = useMemo(() => new Set(doc.walls.filter(w => w.openings.some(o => doorLinks.has(o.id)))
@@ -1129,7 +1186,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const threeDrag = useRef<ThreeDragPreview | null>(null)
   const syncingSelection = useRef(false)
   const applied = useRef<{ runtime: ThreeRuntime; doc: WorldDocumentV2; view: WorldViewV2; composition: FloorCompositionV2; scene?: AudienceSceneV2;
-    weathering: WeatheringLevel; packs: Map<string, ThreeThemePack> } | null>(null)
+    publicScene: ReturnType<typeof workspacePublicScene>; weathering: WeatheringLevel; packs: Map<string, ThreeThemePack>;
+    hidden: LayerGroup[]; registryRevision: number } | null>(null)
   const controlsId = useId()
   const entityLayerId = useId()
   const templateRotationId = useId()
@@ -1187,10 +1245,18 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const editingNature = isGM && show2D && !modal && !!activeNature && tool === 'nature-brush'
   const editingLocal = isGM && show2D && !modal && paintingLocal && tab === 'scene' && tool === 'select'
   const canvasTool = editingLocal ? 'nature-brush' : !isGM || unavailableBrush || (tool === 'nature-brush' && !editingNature) ? 'select' : tool
-  const projectedFloor = useMemo(() => workspaceProjection(doc, audience, projectionMode, hidden),
-    [doc, audience, projectionMode, hidden, registryRevision])
-  const projection = useMemo(() => projectedFloor(activeFloor.id), [projectedFloor, activeFloor.id])
+  const projectionDocRef = useRef(doc)
+  if (!sameExceptLook(projectionDocRef.current, doc)) projectionDocRef.current = doc
+  const projectionDoc = projectionDocRef.current
+  const activeLookStyle = previewLookStyle ?? doc.environment.lookStyle
+  const baseProjectedFloor = useMemo(() => workspaceProjection(projectionDoc, audience, projectionMode, hidden),
+    [projectionDoc, audience, projectionMode, hidden, registryRevision])
+  const projectedFloor = useMemo(() => workspaceProjectionWithLook(baseProjectedFloor), [baseProjectedFloor])
+  const projection = useMemo(() => projectedFloor(activeFloor.id, activeLookStyle), [projectedFloor, activeFloor.id, activeLookStyle])
   const { authorized: authorizedView, plan: floorView, view, scene } = projection
+  const spatialViewport = keepThree && !!scene && hasPublicPortalSource(projectionDoc)
+  const publicScene = useMemo(() => workspacePublicScene(projectionDoc, audience, spatialViewport, hidden),
+    [projectionDoc, audience, spatialViewport, hidden, registryRevision])
   const roomCaves = view.excavations?.filter(c => c.floorId === activeFloor.id) ?? []
   const buildSpaceId = roomSite === 'surface' ? null : roomCaves.find(c => 'cave:' + c.id === roomSite)?.id
   const siteDatum = (site?: Id | null) => roomCaves.find(c => c.id === site)?.bottomElevationMm ?? activeFloor.elevationMm
@@ -1202,10 +1268,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   // scene while its handle overlay projects just the rooms being manipulated.
   const planDocument = outlining && show2D ? roomPreview : previewDocument
   const preview = useMemo(() => planDocument === doc ? projection
-    : projectWorkspace(planDocument, 'gm', activeFloor.id, projectionMode, hidden),
-  [planDocument, doc, projection, activeFloor.id, projectionMode, hidden])
+    : projectWorkspace(withPreviewLook(planDocument, previewLookStyle), 'gm', activeFloor.id, projectionMode, hidden),
+  [planDocument, doc, previewLookStyle, projection, activeFloor.id, projectionMode, hidden])
   const previewFloor = preview.plan
   const { view: previewView, scene: previewScene } = previewDocument === doc ? projection : preview
+  const draftSource = previewDocument === doc ? undefined : planDocument
+  const spatialDraft = keepThree && !!previewScene && hasPublicPortalSource(planDocument)
+  const previewPublicScene = useMemo(() => draftSource ? workspacePublicScene(draftSource, audience, spatialDraft, hidden) : publicScene,
+    [draftSource, audience, spatialDraft, hidden, publicScene, registryRevision])
   const relationsEnabled = Boolean(doc.relations?.enabled)
   const derivedByEntityId = authorizedView.derivedRelations?.byEntityId
   const effectiveWeathering = resolveWeathering(view.environment, view.packId)
@@ -1220,10 +1290,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     : null
   const stackedViews = useMemo<StackedFloorView3D[]>(() => {
     if (!keepThree || !stackFloors) return []
-    if (!scene) return getStackedFloorViews(doc, audience, activeFloor, true, hidden)
+    if (!scene) return getStackedFloorViews(withPreviewLook(doc, previewLookStyle), audience, activeFloor, true, hidden)
     return scene.floors.filter(v => v.floor.id !== activeFloor.id).sort((a, b) => a.floor.index - b.floor.index)
       .map(v => ({ view: v, relative: v.floor.index < activeFloor.index ? 'below' : 'above' }))
-  }, [keepThree, stackFloors, scene, doc, audience, activeFloor, hidden])
+  }, [keepThree, stackFloors, scene, doc, previewLookStyle, audience, activeFloor, hidden])
   const neededPackIdsKey = JSON.stringify(keepThree
     ? collectViewPackIds(composition === 'world' && scene ? scene.floors : [view, ...stackedViews.map(s => s.view)])
       .filter(id => id !== threePackId).sort() : [])
@@ -1367,7 +1437,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const thumbKey = selectedProp ? JSON.stringify([selectedProp.packId ?? view.packId, effectiveWeathering, selectedProp.id, selectedProp.category, selectedProp.sizeMm,
     selectedProp.volumeKind, selectedProp.textureAssetId, selectedProp.sideTextureAssetId, selectedProp.modelAssetId, selectedProp.tint, selectedProp.modelSeed,
     selectedProp.moduleKind, selectedProp.mount, selectedProp.pinnedMount, selectedProp.joint, selectedProp.growth]) : ''
-  const currentScope = useRef<{ gm: boolean; floor: Id } | null>(null)
+  const currentScope = useRef<{ gm: boolean; floor: Id; show3D: boolean } | null>(null)
 
   function apply<T>(action: () => T): T | null {
     setEditError(null)
@@ -3127,7 +3197,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }, [hit?.kind, hit?.id])
 
   useLayoutEffect(() => {
-    currentScope.current = { gm: isGM, floor: activeFloor.id }
+    currentScope.current = { gm: isGM, floor: activeFloor.id, show3D }
     function editGeometry(command: () => unknown) {
       if (isGM && !modal) apply(command)
     }
@@ -3709,25 +3779,32 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     try {
       const previous = applied.current
       engine.resize()
+      const lookOnly = previous && previous.hidden === hidden && previous.registryRevision === registryRevision
+        && isLookOnlyEdit(previous.doc, doc)
       const rebuild = previous?.runtime !== runtime || previous.view.floor.id !== view.floor.id || previous.view.audience !== audience
-        || previous.composition !== composition || previous.scene !== previewScene
-        || previous.view.packId !== view.packId || geometryCollections.some(key => previous.doc[key] !== doc[key])
-        || previous.weathering !== effectiveWeathering || previous.packs !== extraPacks
+        || previous.composition !== composition || previous.view.packId !== view.packId
+        || !lookOnly && (previous.scene !== previewScene || geometryCollections.some(key => previous.doc[key] !== doc[key]))
+        || previous.publicScene !== previewPublicScene || previous.weathering !== effectiveWeathering || previous.packs !== extraPacks
         || (previous.view.grid?.sizeMm !== view.grid?.sizeMm && view.props.some(prop => prop.token?.footprint.mode === 'cells'))
       if (rebuild) {
         stopDrag()
         stopThreeDrag()
-        engine.loadView(view, activeThreePack, { packs: extraPacks, spatial: previewScene && { scene: previewScene, composition } }, 'edit')
+        engine.loadView(view, activeThreePack, { packs: extraPacks, publicScene: previewPublicScene,
+          spatial: previewScene && { scene: previewScene, composition } }, 'edit')
       } else if (previous.view !== view) {
-        if (previous.view.environment !== view.environment) engine.setEnvironment(view.environment)
+        if (previous.view.environment !== view.environment && (!lookOnly || previous.view.environment.lookStyle !== view.environment.lookStyle)) {
+          engine.setEnvironment(view.environment)
+        }
         engine.syncLayerView(view)
       }
-      if (previous?.runtime !== runtime || previous.view !== view || previous.composition !== composition || previous.packs !== extraPacks) {
+      // Stacked geometry shares the active viewport's lighting. Keep the stack mounted during a look switch.
+      if (rebuild || !lookOnly && previous.view !== view) {
         engine.setMultiFloorContext(stackedViews)
       }
       engine.setArtStyle2D(view.environment.artStyle2D)
       engine.selectEntity(selectedProp?.id ?? selectedFluid?.id ?? null)
-      applied.current = { runtime, doc, view, composition, scene: previewScene, weathering: effectiveWeathering, packs: extraPacks }
+      applied.current = { runtime, doc, view, composition, scene: previewScene, publicScene: previewPublicScene,
+        weathering: effectiveWeathering, packs: extraPacks, hidden, registryRevision }
       host.style.visibility = ''
       setThreeError(null)
     } catch (error) {
@@ -3737,7 +3814,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     } finally {
       syncingSelection.current = false
     }
-  }, [show3D, runtime, activeThreePack, previewDocument, previewView, previewScene, audience, composition, stackedViews, effectiveWeathering, extraPacks, selectedProp?.id, selectedFluid?.id])
+  }, [show3D, runtime, activeThreePack, previewDocument, previewView, previewScene, previewPublicScene, audience, composition, stackedViews,
+    effectiveWeathering, extraPacks, hidden, registryRevision, selectedProp?.id, selectedFluid?.id])
 
   useLayoutEffect(() => { extensionHost.setView(view) }, [extensionHost, view])
 
@@ -4140,25 +4218,40 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }, [])
 
   async function capturePng() {
-    const current = applied.current
     const host = threeHost.current
-    if (!show3D || !current || current.view !== view || !host) return null
-    const engine = current.runtime.engine
-    await engine.awaitReadyForCapture()
-    if (applied.current !== current || threeHost.current !== host) return null
-    const engineCanvas = host.querySelector('canvas')
-    const dataUrl = engine.capturePng()
-    if (!engineCanvas || (!engineCanvas.style.filter && !sandTableLabels.current)) return dataUrl
-    const output = document.createElement('canvas')
-    output.width = engineCanvas.width
-    output.height = engineCanvas.height
-    const ctx = output.getContext('2d')
-    if (!ctx) return dataUrl
-    ctx.filter = engineCanvas.style.filter
-    ctx.drawImage(engineCanvas, 0, 0)
-    ctx.filter = 'none'
-    if (sandTableLabels.current) ctx.drawImage(sandTableLabels.current, 0, 0, output.width, output.height)
-    return output.toDataURL('image/png')
+    const engine = applied.current?.runtime.engine
+    if (!show3D || !host || !engine) return null
+    const readApplied = () => {
+      const scope = currentScope.current
+      if (threeHost.current !== host || host.style.visibility === 'hidden' || !scope?.show3D
+        || scope.gm !== isGM || scope.floor !== activeFloor.id || store.getSnapshot() !== doc) return null
+      return applied.current
+    }
+    return captureAppliedView(view, audience, readApplied, engine, async stale => {
+      const root = engine.getViewportRoot()
+      if (!root) return false
+      const cancelled = () => stale() || engine.getViewportRoot() !== root
+      const sceneRoot = root.parent ?? root
+      const { waitForArchitectureDetails } = await import('@sceneweave/render-three')
+      if (cancelled()) return false
+      await waitForExportAssets(waitForArchitectureDetails(sceneRoot))
+      return waitForSceneAssets(sceneRoot, cancelled)
+    }, () => {
+      const engineCanvas = engine.getViewportCanvas()
+      const labels = sandTableLabels.current
+      const dataUrl = engine.capturePng()
+      if (!engineCanvas.style.filter && !labels) return dataUrl
+      const output = document.createElement('canvas')
+      output.width = engineCanvas.width
+      output.height = engineCanvas.height
+      const ctx = output.getContext('2d')
+      if (!ctx) return dataUrl
+      ctx.filter = engineCanvas.style.filter
+      ctx.drawImage(engineCanvas, 0, 0)
+      ctx.filter = 'none'
+      if (labels) ctx.drawImage(labels, 0, 0, output.width, output.height)
+      return output.toDataURL('image/png')
+    })
   }
 
   function changeThreeQuality(quality: QualityMode) {
@@ -4846,6 +4939,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </div>
   }
 
+  function renderLookStyle() {
+    return <div className="sw-field"><span>光影风格</span>
+      <Segmented label="光影风格" choices={lightingLookLabels} value={resolveLookStyle(doc.environment)}
+        onChange={lookStyle => atmosphere({ lookStyle })} />
+    </div>
+  }
+
   function renderAtmosphere() {
     return <>
       <PanelSection title="主题包">
@@ -4855,6 +4955,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           {renderMoodPills('场景氛围')}
           <p className="sw-muted">氛围独立于主题包：中世纪等主题可一键切换明朗晴昼或冷雾阴郁。</p>
         </div>
+        {renderLookStyle()}
         <div className="sw-field">
           <span>场景旧化 · {doc.environment.weathering === undefined ? '默认' : WEATHERING_LABELS[effectiveWeathering]}</span>
           <div className="sw-weathering-segments" role="group" aria-label="场景旧化">
@@ -5840,7 +5941,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function renderScene() {
-    const visuals = <VisualsPanel environment={doc.environment} store={store} masked={!!authorizedView.privacyMasks.length} editor={editor}
+    const visuals = <VisualsPanel environment={doc.environment} lookStyle={resolveLookStyle(view.environment)} store={store} masked={!!authorizedView.privacyMasks.length} editor={editor}
       hasPaint={!!view.floor.environmentPaint?.length}
       engine={show3D && activeThreePack && !threeError ? runtime?.engine : undefined} />
     const showVisualsFirst = show3D || effects.hasGrass || effects.hasWater || effects.hasTrees
@@ -6181,6 +6282,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
             </button>
             {moodMenuOpen && <div className="sw-mood-popover" role="region" aria-label="场景氛围">
               <div className="sw-field"><span>氛围基调</span>{renderMoodPills('场景氛围基调')}</div>
+              {renderLookStyle()}
               <div className="sw-field"><span>时段</span>
                 <Segmented label="快捷时段" choices={times} value={clock.minute < 0 || clock.t === 0 ? clock.period : null} onChange={changeTime} />
               </div>

@@ -1,3 +1,6 @@
+export * from './a4-types.js'
+export * from './sky-visibility.js'
+export * from './portal-apertures.js'
 export * from './geology.js'
 export * from './rock-mass-types.js'
 export * from './rock-shape-contract.js'

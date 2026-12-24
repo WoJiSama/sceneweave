@@ -1,10 +1,18 @@
+import { readFileSync } from 'node:fs'
+import { strFromU8, unzipSync } from 'fflate'
 import * as THREE from 'three'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  createBlankWorld, filterSceneForAudience, MAX_SEALED_ENCLOSURES, resolveVisuals, type EnclosureV2,
+  createBlankWorld, filterSceneForAudience, filterWorldForAudience, MAX_SEALED_ENCLOSURES, parseWorldBlueprint,
+  resolveVisuals, type EnclosureV2,
 } from '@sceneweave/core'
+import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
+import { createFairytaleRiversidePack } from '@sceneweave/pack-fairytale-riverside'
+import { createModernUrbanPack } from '@sceneweave/pack-modern-urban'
 import { enclosureUniforms, setEnclosureUniforms } from './enclosure-uniforms.js'
-import { configureOptics, opticalUniforms } from './medium-optics.js'
+import { configureOptics, mediumOptics, opticalUniforms } from './medium-optics.js'
+import { A4_LOOK_CALIBRATIONS } from './a4-contract.js'
+import { resolveLighting } from './lighting-look.js'
 import { mediumSky } from './medium-sky.js'
 import { requiresMediumPass, SceneVisualPass } from './volumetric-fog.js'
 
@@ -47,6 +55,7 @@ function harness(hdr = true) {
     getContext: () => ({ getInternalformatParameter: () => Int32Array.of(4) }),
     domElement: { width: 800, height: 400 }, autoClear: true,
     shadowMap: { autoUpdate: true, needsUpdate: true, enabled: false },
+    getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0,
     getRenderTarget: () => target,
     setRenderTarget: (rt: THREE.WebGLRenderTarget | null) => { target = rt },
     info: { render: { calls: 1, triangles: 1 } }, render: draw,
@@ -64,6 +73,167 @@ function harness(hdr = true) {
   const render = () => pass.render(renderer, camera, frame, () => renderer.render(scene, camera))
   return { pass, renderer, scene, pane, previous, stone, fog, background, frame, draw, draws, buffers, bind, render }
 }
+
+function outdoorHarness() {
+  const h = harness()
+  const { frame, renderer, pass } = h
+  renderer.shadowMap.enabled = true
+  renderer.shadowMap.needsUpdate = false
+  const depthTexture = new THREE.DepthTexture(64, 64)
+  depthTexture.compareFunction = THREE.LessEqualCompare
+  frame.sun.castShadow = true
+  const target = frame.sun.shadow.map = new THREE.WebGLRenderTarget(64, 64, { depthTexture })
+  frame.environment = { ...createBlankWorld().environment, sky: {}, timeOfDay: 'dusk', mood: 'warm' }
+  frame.enclosures = []
+  return { ...h, optics: pass['optical'], uniforms: pass['uniforms'], depthTexture,
+    dispose() { target.dispose(); pass.dispose() } }
+}
+
+describe('calibrated outdoor transport', () => {
+  it.each([
+    ['canyon-city', createFantasyMedievalPack, [52.5, 197, .88], 113.19, [.11, .08], [.055, .05]],
+    ['cliff-fortress', createFantasyMedievalPack, [43, 161, .88], 92.56, [.03, .05], [.015, .035]],
+    ['sky-island', createFairytaleRiversidePack, [52, 234, .90], 128.44, [.18, .15], [.34, .30]],
+    ['atlantis', createModernUrbanPack, [82, 215, .90], 137.86, [.18, .15], [.34, .30]],
+  ] as const)('binds the published %s sky, horizon and shaft energy in both looks', (name, theme, horizon, pivot, mini, mono) => {
+    const url = new URL('../../../../public/assets/home-scenes/projects/' + name + '.sceneweave2.zip', import.meta.url)
+    const doc = parseWorldBlueprint(strFromU8(unzipSync(readFileSync(url))['world.json']))
+    const view = filterWorldForAudience(doc, 'player', doc.cameraViewpoints![0].floorId)
+    const { frame, pass, render, dispose, optics: o, uniforms: u } = outdoorHarness()
+    const y = (c: THREE.Color) => .2126 * c.r + .7152 * c.g + .0722 * c.b
+    const material = pass['displayMaterial'], transport = pass['mediumMaterial']
+    const versions = [material.version, transport.version]
+    const lift = u.swShadowLift.value
+    try {
+      frame.environment = view.environment
+      for (const look of ['miniature', 'monumental'] as const) {
+        const { atmosphere: a, settings } = resolveLighting(view, theme(), view.environment, true, look)
+        const small = look === 'miniature'
+        frame.look = look
+        frame.lookGrade = a.lookGrade
+        frame.settings = settings
+        frame.sun.position.copy(a.direction)
+        frame.sun.color.copy(a.sunColor)
+        frame.sun.intensity = a.sunIntensity
+        frame.skyFill = a.hemiSky
+        frame.waterLight = a.waterLight
+        const original = frame.skyFill.clone()
+        render()
+        expect(frame.skyFill).toEqual(original)
+        expect(o.swSkyFill.value).not.toBe(frame.skyFill)
+        expect(o.swAerial.value.toArray().slice(2)).toEqual(small ? mini : mono)
+        expect(o.swHorizon.value.toArray()).toEqual(horizon)
+        expect(THREE.MathUtils.lerp(o.swHorizon.value.x, o.swHorizon.value.y, .42)).toBeCloseTo(pivot, 6)
+        expect(material.uniforms.swShadowLift).toBe(u.swShadowLift)
+        expect(u.swShadowLift.value).toBe(lift)
+        if (small) versions[1] = transport.version // Initial staging selects the ocean and seal variants.
+        expect([material.version, transport.version]).toEqual(versions)
+        const scatter = u.sunScatter.value.r / a.sunColor.r
+        if (name === 'canyon-city' || name === 'cliff-fortress') {
+          expect(Math.abs(y(o.swSkyFill.value) - y(o.swAir.value))).toBeLessThan(1e-6)
+          expect(o.swSkyFill.value.r / o.swSkyFill.value.b).toBeCloseTo(original.r / original.b, 8)
+          if (name === 'canyon-city') {
+            expect(o.swSkyFill.value.b).toBeCloseTo(small ? 1.072645 : 1.191889, 5)
+            expect(scatter).toBeCloseTo(small ? .006345 : .015667, 6)
+            expect(lift.toArray()).toEqual(small ? [.003, .0038, 0] : [.0045, .0075, 0])
+          } else {
+            expect(scatter).toBe(0)
+            expect(lift.toArray()).toEqual(small ? [.003, 0, 0] : [.0055, 0, 0])
+            expect(o.swForward.value.toArray()).toEqual(pass['sky'].swMoon.value.toArray().slice(0, 3))
+            expect(o.swBeamColor.value).toEqual(pass['sky'].swMoonColor.value.clone().multiplyScalar(.28))
+          }
+        } else {
+          expect(o.swSkyFill.value).toEqual(original)
+          expect(scatter).toBeCloseTo(.00074 * (small ? 7 : 16) * a.sunIntensity, 10)
+          expect(lift.toArray()).toEqual([small ? .003 : .0045, 0, 0])
+          if (name === 'atlantis') {
+            expect(o.swLight.value).toEqual(a.waterLight)
+            expect(o.swSea.value.toArray()).toEqual([1000 / 132000, 1000 / 29600, 1, .85])
+          }
+        }
+      }
+    } finally { dispose() }
+  })
+
+  it('interpolates both axes continuously and resets shadow and fill state for interiors, disabled grading and legacy views', () => {
+    const { frame, render, dispose, optics: o, uniforms: u } = outdoorHarness()
+    const env = frame.environment!
+    frame.look = 'monumental'
+    frame.lookGrade = new THREE.Vector3(0, .985, 1.1)
+    frame.skyFill = new THREE.Color().setScalar(.9)
+    frame.color = new THREE.Color().setScalar(.45)
+    frame.sun.position.set(.8, .6, 0)
+    frame.sun.intensity = 4
+    frame.settings.air.shafts = 16
+    try {
+      render()
+      expect(o.swSkyFill.value.r).toBeCloseTo(.675, 8)
+      expect(o.swAerial.value.z).toBeCloseTo(.1875, 8)
+      expect(o.swAerial.value.w).toBeCloseTo(.17125, 8)
+      expect(u.sunScatter.value.r).toBeCloseTo(.00074 * 16 * (4 + 4 / 3) / 2, 8)
+      const lift = u.swShadowLift.value
+      expect(lift.x).toBeCloseTo(.0045 * .75 + .0055 * .25, 8)
+      expect(lift.y).toBeCloseTo(.0075 * .25, 8)
+      expect(lift.z).toBeCloseTo(0, 8)
+      frame.interior = true
+      render()
+      expect(lift.toArray()).toEqual([.0045, 0, 0])
+      expect(u.swLookGrade.value.toArray()).toEqual([0, .985, 1])
+      expect(frame.lookGrade.z).toBe(1.1)
+      frame.interior = false
+      env.visuals3D = { color: { enabled: false } }
+      render()
+      expect(lift.toArray()).toEqual([0, 0, 0])
+      expect(u.swLookGrade.value.toArray()).toEqual([0, 1, 1])
+      env.visuals3D = {}
+      env.mood = 'bright'
+      frame.skyFill.setScalar(0)
+      frame.sun.position.set(1, .2, 0)
+      render()
+      expect(o.swSkyFill.value).toEqual(frame.color)
+      expect(lift.y).toBe(0)
+      frame.look = undefined
+      render()
+      expect(o.swAerial.value.toArray().slice(2)).toEqual([.18, .15])
+      expect(o.swSkyFill.value).toEqual(frame.skyFill)
+      expect(u.sunScatter.value.r).toBeCloseTo(.00074 * 16 * 4, 8)
+      expect(lift.toArray()).toEqual([0, 0, 0])
+    } finally { dispose() }
+  })
+
+  it('preserves authored shaft controls and requires a visible sun and a current comparison shadow', () => {
+    const { frame, render, dispose, uniforms: u, depthTexture } = outdoorHarness()
+    const env = frame.environment!
+    frame.look = 'monumental'
+    frame.sun.position.set(1, .2, 0)
+    frame.sun.intensity = 4
+    frame.sun.shadow.intensity = .75
+    frame.settings.air.shafts = 16
+    const scatter = () => { render(); return u.sunScatter.value.r }
+    try {
+      env.visuals3D = { air: { shafts: 16 } }
+      expect(scatter()).toBeCloseTo(.00074 * 16 * 4 * .75, 8)
+      env.visuals3D.air = { shafts: 0 }
+      expect(scatter()).toBe(0)
+      env.visuals3D.air = { enabled: false }
+      expect(scatter()).toBe(0)
+      env.visuals3D.air = {}
+      env.sky = { sunVisible: false }
+      expect(scatter()).toBe(0)
+      env.sky = {}
+      frame.sun.visible = false
+      expect(scatter()).toBe(0)
+      frame.sun.visible = true
+      expect(scatter()).toBeCloseTo(.00074 * 16 * (4 / 3) * .75, 8)
+      depthTexture.compareFunction = null
+      expect(scatter()).toBe(0)
+      depthTexture.compareFunction = THREE.GreaterEqualCompare
+      frame.sun.shadow.matrix.elements[0] = NaN
+      expect(scatter()).toBe(0)
+      expect(u.sunDepth.value).toBeNull()
+    } finally { dispose() }
+  })
+})
 
 describe('external medium, sealed glass and display composition', () => {
   it('retreats cloud samples at opaque depth and keeps the original sky ramp', () => {
@@ -191,7 +361,7 @@ describe('external medium, sealed glass and display composition', () => {
     try {
       pass.stageMedium(scene, frame.environment)
       await pass.prepareMedium(renderer, scene)
-      expect(visits).toEqual(['spatial-display', 'spatial-optical-transport', 'ocean-bubbles'])
+      expect(visits).toEqual(['spatial-display', 'spatial-optical-transport', 'ocean-bubbles', 'dual-scale-ao', 'warm-highlight-reduction'])
       expect(renderer.getRenderTarget()).toBeNull()
       expect(scene.fog).toBe(fog)
       expect(sun.parent).toBe(scene)
@@ -200,6 +370,37 @@ describe('external medium, sealed glass and display composition', () => {
       await pass.prepareMedium(renderer, scene)
       expect(visits).not.toContain('ocean-bubbles')
     } finally { pass.dispose() }
+  })
+
+  it('submits all real target formats synchronously on drivers without parallel compilation', async () => {
+    const { pass, renderer, scene, frame } = harness()
+    const flush = vi.fn()
+    const jobs: string[] = []
+    const previous = new THREE.WebGLRenderTarget(3, 3)
+    renderer.setRenderTarget(previous)
+    renderer.extensions.has = name => name === 'EXT_color_buffer_float'
+    const gl = renderer.getContext()
+    gl.flush = flush
+    renderer.getContext = () => gl
+    renderer.compile = probe => {
+      const material = (probe.children[0] as THREE.Mesh).material as THREE.Material
+      jobs.push(material.name + '/' + (renderer.getRenderTarget()?.texture.internalFormat ?? 'screen'))
+      return new Set([material])
+    }
+    try {
+      pass.stageMedium(scene, frame.environment)
+      const ready = pass.prepareMedium(renderer, scene)
+      expect(jobs).toEqual(['spatial-display/screen', 'spatial-optical-transport/RGBA16F', 'ocean-bubbles/RGBA16F',
+        'dual-scale-ao/RGBA8', 'warm-highlight-reduction/RGBA16F'])
+      expect(renderer.getRenderTarget()).toBe(previous)
+      await ready
+      jobs.length = 0
+      await pass.prepare(renderer)
+      expect(jobs).toEqual(['scene-visuals/screen', 'bake-static-occlusion-and-focus/RGBA16F',
+        'dual-scale-ao/RGBA8', 'warm-highlight-reduction/RGBA16F'])
+      expect(renderer.getRenderTarget()).toBe(previous)
+      expect(flush).toHaveBeenCalledTimes(2)
+    } finally { pass.dispose(); previous.dispose() }
   })
 
   it('uses only audience-visible seals in both the pass decision and the field', () => {
@@ -227,6 +428,138 @@ describe('external medium, sealed glass and display composition', () => {
     const limit = Array.from({ length: MAX_SEALED_ENCLOSURES }, (_, i) => ({ ...hall, id: 'seal-' + i }))
     expect(setEnclosureUniforms(field, [...limit, plain]).swCount.value).toBe(limit.length)
     expect(() => setEnclosureUniforms(field, [...limit, hall])).toThrow(RangeError)
+  })
+
+  it('captures signed indirect energy only for the opaque draw and reduces bloom from the completed HDR overlay', () => {
+    const { renderer, pass, frame, scene, stone, draw, draws, buffers, render } = harness()
+    frame.look = 'monumental'
+    frame.light = { warmTint: '#ffc077', halo: .55 }
+    frame.windowGlow = .7
+    frame.grade = { coolAmbient: '#aaccff', warmSun: '#ffddaa', ambientOcclusion: .42 }
+    const stages: number[] = []
+    const original = draw.getMockImplementation()!
+    draw.mockImplementation(world => {
+      original(world)
+      const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as Parameters<typeof stone.onBeforeCompile>[0]
+      stone.onBeforeCompile(shader, renderer)
+      stages.push(shader.uniforms.swIndirectCapture.value)
+    })
+    const material = (i: number) => (draw.mock.calls[i][0].children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>).material
+    try {
+      render()
+      expect(draws).toEqual(['opaque', 'dual-scale-ao', 'spatial-optical-transport', 'transparent', 'warm-highlight-reduction', 'spatial-display'])
+      expect(stages).toEqual([1, 0, 0, 0, 0, 0])
+      expect(draw.mock.calls[3][0]).toBe(scene)
+      expect(buffers[1]?.texture.internalFormat).toBe('RGBA8')
+      expect(buffers[2]).toBe(buffers[3])
+      expect(material(2).uniforms.swObscurance.value).toBe(buffers[1]!.texture)
+      expect(material(2).uniforms.swAoWeights.value.toArray()).toEqual([.43, .34, .58])
+      expect(material(2).fragmentShader).toContain('max(color.a, path.coverage)')
+      expect(material(2).fragmentShader).toContain('.32 * exp(-1.08 * d*d)')
+      expect(material(4).uniforms.lit.value).toBe(buffers[3]!.texture)
+      expect(material(4).uniforms.spatial.value).toBe(true)
+      expect(material(4).fragmentShader).toContain('smoothstep(.025, .18, radiance.r - radiance.b)')
+      expect(material(4).fragmentShader).toContain('clamp(pixel.a, 0.0, 1.0)')
+      expect(material(5).uniforms.warmHighlights.value).toBe(buffers[4]!.texture)
+      const display = material(5).fragmentShader
+      const order = ['+= warmScatter()', '#include <tonemapping_fragment>', '= gradeColor(', '#include <colorspace_fragment>']
+        .map(text => display.indexOf(text))
+      expect(order[0]).toBeGreaterThan(0)
+      expect(order.every((offset, i) => !i || offset > order[i - 1])).toBe(true)
+      expect(pass.targetBytes).toBe(800 * 400 * 24 + 400 * 200 * 4 + Math.ceil(200 * 100 * 8 * 4 / 3))
+      for (const fast of [false, true]) {
+        frame.fast = fast
+        frame.allowNeighbourSamples = fast
+        frame.settings.focus.blur = 70
+        frame.settings.color.glow = 40
+        frame.portals = { swPortalCount: 1, swPortalData: new Float32Array(96), swPortalGain: .29, swPortalGrazing: .06 }
+        render()
+        expect(draws.slice(-4)).toEqual(['opaque', 'spatial-optical-transport', 'transparent', 'spatial-display'])
+        expect(stages.slice(-4)).toEqual([0, 0, 0, 0])
+        const u = material(2).uniforms
+        expect([pass.aoSamples, u.lens.value.z, u.glow.value, u.warmBloom.value, u.swReflectScene.value]).toEqual([0, 0, 0, 0, false])
+        expect([u.swPortalCount.value, u.swPortalSteps.value]).toEqual([1, 4])
+        expect(u.swObscurance.value).toBeNull()
+        expect(u.warmHighlights.value).toBeNull()
+      }
+    } finally { pass.dispose() }
+  })
+
+  it.each([THREE.AdditiveBlending, THREE.CustomBlending])('resolves before blend mode %i even without the transparent flag', blending => {
+    const { pass, pane, frame, draws, render } = harness()
+    frame.grade = { coolAmbient: '#aaccff', warmSun: '#ffddaa', ambientOcclusion: .42 }
+    pane.transparent = false
+    pane.blending = blending
+    try {
+      render()
+      expect(draws).toEqual(['opaque', 'dual-scale-ao', 'spatial-optical-transport', 'transparent', 'spatial-display'])
+      expect(pane.transparent).toBe(false)
+      expect(pane.visible).toBe(true)
+      expect(pane.depthWrite).toBe(true)
+    } finally { pass.dispose() }
+  })
+
+  it('never runs signed AO or HDR reduction on RGBA8, even when the pack requests both', () => {
+    const { pass, frame, stone, draws, render } = harness(false)
+    const before = stone.onBeforeCompile
+    frame.grade = { coolAmbient: '#aaccff', warmSun: '#ffddaa', ambientOcclusion: .42 }
+    frame.light = { warmTint: '#ffc077', halo: .55 }
+    frame.windowGlow = 1
+    try {
+      render()
+      expect(draws).toEqual(['opaque', 'spatial-optical-transport', 'transparent', 'spatial-display'])
+      expect(stone.onBeforeCompile).toBe(before)
+      expect(pass.aoSamples).toBe(0)
+      expect(pass.targetBytes).toBe(800 * 400 * 16)
+    } finally { pass.dispose() }
+  })
+
+  it('binds world heights once, honors the authored aerial ranges and requires a current comparison shadow', () => {
+    const { pass, frame, renderer, draw, render } = harness()
+    frame.environment!.sky = { horizonMist: { nearMm: 43000, farMm: 161000, color: '#8899aa', opacity: .88 } }
+    frame.settings.air.shafts = 16
+    frame.bounds.set(new THREE.Vector3(-40, 8, -30), new THREE.Vector3(40, 58, 30))
+    frame.focusDistance = 50
+    frame.datum = 12
+    frame.waterLight = new THREE.Color(.2, .4, .6)
+    const sun = frame.sun
+    renderer.shadowMap.enabled = true
+    renderer.shadowMap.needsUpdate = false
+    sun.castShadow = true
+    const depthTexture = new THREE.DepthTexture(64, 64)
+    sun.shadow.map = new THREE.WebGLRenderTarget(64, 64, { depthTexture })
+    try {
+      render()
+      const u = (draw.mock.calls[1][0].children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>).material.uniforms
+      expect(u.sunScatter.value.r).toBe(0)
+      depthTexture.compareFunction = THREE.LessEqualCompare
+      for (const style of ['monumental', 'miniature'] as const) {
+        frame.look = style
+        frame.quality = style === 'monumental' ? 'high' : 'balanced'
+        render()
+        const { midWeight, verticalVariation } = A4_LOOK_CALIBRATIONS[style].aerial
+        expect(u.swAerial.value.toArray()).toEqual([8, 50, midWeight, verticalVariation])
+        expect(u.swHorizon.value.toArray()).toEqual([43, 161, .88])
+        expect(u.swLight.value).toEqual(frame.waterLight)
+        expect(u.shaftBounds.value.toArray()).toEqual([-6, 52, .65 * Math.hypot(80, 50, 60) + 10])
+        expect(u.shaftSteps.value).toBe(frame.quality === 'high' ? 12 : 7)
+        expect(u.sunDepth.value).toBe(depthTexture)
+        expect(u.sunScatter.value.r).toBeGreaterThan(0)
+      }
+      sun.shadow.needsUpdate = true
+      render()
+      expect(u.sunScatter.value.r).toBe(0)
+      expect(u.sunDepth.value).toBeNull()
+      sun.shadow.needsUpdate = false
+      renderer.shadowMap.needsUpdate = true
+      render()
+      expect(u.sunDepth.value).toBeNull()
+      expect(u.sunScatter.value.r).toBe(0)
+      expect(mediumOptics).toContain('swRampIntegral(high) - swRampIntegral(low)')
+      expect(mediumOptics).toContain('mix(swHorizon.x, swHorizon.y, .42)')
+      expect(mediumOptics).toContain('(to - from) / max(1.0 - from.x - from.y, .00001)')
+      expect(mediumOptics).toContain('pow(max(dot(ray, swForward), 0.0), 8.0)')
+    } finally { sun.shadow.map.dispose(); pass.dispose() }
   })
 
   it.each([true, false])('composes in ray order with single-sample depth and no cache, HDR=%s', hdr => {

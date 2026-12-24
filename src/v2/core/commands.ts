@@ -866,9 +866,11 @@ export class WorldStore {
     assertSafeJsonKeys(patch)
     const next = { ...doc.environment, ...patch }
     if ('mood' in patch && patch.mood === undefined) delete next.mood
+    if ('lookStyle' in patch && patch.lookStyle === undefined) delete next.lookStyle
     if ('weathering' in patch && patch.weathering === undefined) delete next.weathering
     const environment = environmentSchema.parse(next)
     if (environment.mood === undefined) delete environment.mood
+    if (environment.lookStyle === undefined) delete environment.lookStyle
     if (environment.stageMode === undefined) delete environment.stageMode
     if (environment.visuals3D === undefined) delete environment.visuals3D
     for (const key of ['globalWaterLevelMm', 'sky', 'landscape', 'underwater'] as const) {

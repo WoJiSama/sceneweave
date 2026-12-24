@@ -6,6 +6,8 @@ type ThemePack3DInstance = ThemePack3D<typeof THREE, THREE.Object3D, THREE.Textu
 export interface ThemePackLoadOptions {
   packs?: ReadonlyMap<string, ThemePack3DInstance>
   visualRevision?: number
+  /** Player- and layer-filtered portal inputs for the same project in either audience. */
+  publicScene?: AudienceSceneV2 & { readonly audience: 'player' }
   spatial?: {
     scene: AudienceSceneV2
     composition: FloorCompositionV2

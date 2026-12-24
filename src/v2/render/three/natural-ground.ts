@@ -5,7 +5,8 @@ import { createNaturalDetailTexture, createNaturalGroundTextures } from './natur
 import { terrainRandom, type NaturalPixels } from './natural-samples.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import type { BuildResult } from './build-steps.js'
-import { attachGroundContact } from './rock-contact-atlas.js'
+import { attachGroundContact, attachGroundSky } from './rock-contact-atlas.js'
+import { A4_SKY_VIS_ATTR } from './a4-contract.js'
 
 const naturalVertex = /* glsl */ `
 varying vec2 vNaturalPosition;
@@ -226,7 +227,12 @@ export function* createNaturalGround(view: WorldViewV2, bounds: TerrainBoundsM, 
         .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>\n${naturalRoughness}`)
         .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\n${naturalNormal}`)
     }
-    if (!shoulder) attachGroundContact(result, view, tracker, true)
+    if (!shoulder && !tracker.staticScene) {
+      // Flat paint can share the natural material without a welded surface.
+      Object.assign(result, { defaultAttributeValues: { [A4_SKY_VIS_ATTR]: [1] } })
+      attachGroundSky(result, tracker)
+      attachGroundContact(result, view, tracker, true)
+    }
     materials.set(shoulder, tracker.trackMaterial(result))
     return result
   }

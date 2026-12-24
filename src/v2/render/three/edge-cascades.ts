@@ -246,7 +246,7 @@ function branch(opaque: BotanicalBatch, leaves: BotanicalBatch | undefined, b: E
   }
 }
 
-export function buildCascades(opaque: BotanicalBatch, leaves: BotanicalBatch | undefined,
+export function* buildCascades(opaque: BotanicalBatch, leaves: BotanicalBatch | undefined,
   cascades: readonly EdgeCascadeV3[], high: boolean) {
   // The first, persistent fronds of primary branches also form the
   // Balanced shadow prefix. No separate shadow buffers are needed.
@@ -254,7 +254,10 @@ export function buildCascades(opaque: BotanicalBatch, leaves: BotanicalBatch | u
   for (const primary of [true, false]) {
     for (const cascade of cascades) {
       const palette = colors(cascade.palette)
-      for (const b of cascade.branches) if (b.primary === primary) branch(opaque, leaves, b, palette, high)
+      for (const b of cascade.branches) if (b.primary === primary) {
+        branch(opaque, leaves, b, palette, high)
+        yield
+      }
     }
     if (primary && leaves) primaryIndices = leaves.levels[0].length
   }

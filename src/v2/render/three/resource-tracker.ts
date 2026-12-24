@@ -95,6 +95,18 @@ export class ResourceTracker {
     return texture
   }
 
+  /** Ask the browser to decode loaded pack images off the upload path.
+   * The original elements remain the authority for texels and orientation. */
+  decodeImages(seen: Set<HTMLImageElement>): void {
+    if (typeof HTMLImageElement === 'undefined') return
+    for (const texture of this.sharedTextures) {
+      const image = texture.image
+      if (!(image instanceof HTMLImageElement) || !image.complete || seen.has(image) || !image.decode) continue
+      seen.add(image)
+      void image.decode().catch(() => {}) // A later upload still uses Three's normal load/error handling.
+    }
+  }
+
   isDisposed(): boolean {
     return this.disposed
   }

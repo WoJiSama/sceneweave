@@ -2,10 +2,11 @@ import * as THREE from 'three'
 import type { ThreeThemePack } from './architecture.js'
 import type { PackResolver } from './pack-context.js'
 import type { ThreeQuality } from './prop-adapter.js'
+import { finishBuild } from './build-steps.js'
 import { outdoorFilm } from './rain-film.js'
 import { attachRockSurface } from './rock-surface.js'
-import { rockNormals } from './rock-normals.js'
-import { attachSurfaceDetail, setSurfaceDetailSettings, setSurfaceDetailWater } from './surface-detail.js'
+import { rockNormalSteps } from './rock-normals.js'
+import { attachSurfaceDetail, nativePathShading, setSurfaceDetailSettings, setSurfaceDetailWater } from './surface-detail.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import type { MaterialCategory, SurfaceDetailKind, resolveVisuals, WorldViewV2 } from '@sceneweave/core'
 import type { rainField } from '@sceneweave/terrain'
@@ -26,7 +27,11 @@ function categorySurface(category?: MaterialCategory): SurfaceDetailKind {
   return 'terrain'
 }
 
-export function mountSurfaceDetails(root: THREE.Object3D, view: WorldViewV2, tracker: ResourceTracker, options: SurfaceVisualOptions,
+export function mountSurfaceDetails(...args: Parameters<typeof mountSurfaceDetailSteps>) {
+  finishBuild(mountSurfaceDetailSteps(...args))
+}
+
+function* mountSurfaceDetailSteps(root: THREE.Object3D, view: WorldViewV2, tracker: ResourceTracker, options: SurfaceVisualOptions,
   terrain?: TerrainScene) {
   const resolve = options.resolvePack ?? (() => options.pack)
   const walls = new Map(view.walls.map(item => [item.id, item]))
@@ -35,8 +40,9 @@ export function mountSurfaceDetails(root: THREE.Object3D, view: WorldViewV2, tra
   const areas = new Map(view.terrainAreas.map(item => [item.id, item]))
   const paths = new Map(view.paths.map(item => [item.id, item]))
   const liquids = new Set(terrain?.fluidSurfaces)
-  const legacy: Parameters<typeof rockNormals>[0] = []
-  root.traverse(node => {
+  const legacy: Parameters<typeof rockNormalSteps>[0] = []
+  let waterLayer: ReturnType<typeof setSurfaceDetailWater> | undefined
+  const visit = (node: THREE.Object3D) => {
     if (!(node instanceof THREE.Mesh) || liquids.has(node) || node.userData.exportExclude
       || node.userData.sceneweaveDynamic || /glass|pane\b|glow|pennant|mask|grass|leaf|liquid|soil-skirt/i.test(node.name)) return
     if (terrain && node.userData.rockRepeat && node.material instanceof THREE.MeshStandardMaterial) {
@@ -95,14 +101,25 @@ export function mountSurfaceDetails(root: THREE.Object3D, view: WorldViewV2, tra
         if (size) localGrain = size.x >= Math.max(size.y, size.z) ? 'x' : size.y >= size.z ? 'y' : 'z'
       }
       return attachSurfaceDetail(material, tracker, { kind, recipe, localGrain, quality: options.quality,
+        pathShade: path && nativePathShading.get(node.geometry),
         elevationMm: wall?.elevationMm ?? room?.elevationMm ?? area?.elevationMm ?? view.floor.elevationMm,
-        waterLayer: setSurfaceDetailWater(tracker, view), mossTint: pack.renderRecipe?.canopy?.leafTint,
+        waterLayer: waterLayer ??= setSurfaceDetailWater(tracker, view), mossTint: pack.renderRecipe?.canopy?.leafTint,
         imported: !!(wall?.surfaceAssetRef || room?.surfaceAssetRef || area?.surfaceAssetRef || path?.surfaceAssetRef) })
     }
     node.material = Array.isArray(node.material) ? node.material.map(detail) : detail(node.material)
-  })
+  }
+  // Match Object3D.traverse order, including hidden leaves. Keep visibility
+  // and child arrays untouched while another floor remains interactive.
+  const pending = [root]
+  let processed = 0
+  while (pending.length) {
+    const node = pending.pop()!
+    visit(node)
+    for (let i = node.children.length - 1; i >= 0; i--) pending.push(node.children[i])
+    if (++processed % 64 === 0) yield
+  }
   if (legacy.length) {
-    rockNormals(legacy)
+    yield* rockNormalSteps(legacy)
     // The sculpt brush refreshes just the one-ring of changed vertices
     // using Three's area weighting. For one uninterrupted slab there is
     // no second tile to weld. Use that same weighting after hard splits.
@@ -112,11 +129,17 @@ export function mountSurfaceDetails(root: THREE.Object3D, view: WorldViewV2, tra
 
 /** Only local floor materials are edited. Liquid shaders, glass, props and
  * shared theme textures keep their own responses. Never multiply a prior edit. */
-export function surfaceVisuals(terrain: TerrainScene | undefined, architecture: THREE.Group | undefined, view: WorldViewV2, tracker: ResourceTracker,
+export function surfaceVisuals(...args: Parameters<typeof surfaceVisualSteps>) {
+  return finishBuild(surfaceVisualSteps(...args))
+}
+
+export function* surfaceVisualSteps(terrain: TerrainScene | undefined, architecture: THREE.Group | undefined, view: WorldViewV2, tracker: ResourceTracker,
   field?: ReturnType<typeof rainField>, options?: SurfaceVisualOptions) {
-  if (options && terrain) mountSurfaceDetails(terrain.group, view, tracker, options, terrain)
-  terrain?.batchPaths?.()
-  if (options && architecture) mountSurfaceDetails(architecture, view, tracker, options)
+  if (options && terrain) yield* mountSurfaceDetailSteps(terrain.group, view, tracker, options, terrain)
+  if (terrain?.batchPathSteps) yield* terrain.batchPathSteps()
+  else terrain?.batchPaths?.()
+  if (options && architecture) yield* mountSurfaceDetailSteps(architecture, view, tracker, options)
+  yield
   const film = terrain && outdoorFilm(view, terrain.group, tracker, field)
   const sources = new Map<THREE.MeshStandardMaterial, Original>()
   function collect() {

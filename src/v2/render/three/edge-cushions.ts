@@ -431,10 +431,11 @@ function shrub(out: BotanicalBatch, leaves: BotanicalBatch | undefined, s: EdgeS
   if (lush && leaves) shrubSprays(leaves, s, palette, high, bases, lean, n, phase, sway)
 }
 
-export function buildCushions(out: BotanicalBatch, pockets: readonly EdgePocketV3[], high: boolean, leaves?: BotanicalBatch) {
+export function* buildCushions(out: BotanicalBatch, pockets: readonly EdgePocketV3[], high: boolean, leaves?: BotanicalBatch) {
   for (const pocket of pockets) {
     const palette = colors(pocket.palette)
     cushion(out, pocket, palette, high)
     for (const s of pocket.shrubs) shrub(out, leaves, s, palette, high)
+    yield
   }
 }

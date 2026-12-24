@@ -3,7 +3,7 @@ import {
   isLayerHidden, pointInPolygonMm, pointInResolvedMask, resolveFluidSettings, type PointMm, type TerrainAreaV2, type WorldPointMm,
 } from '@sceneweave/core'
 import type { EdgeEcologyClass, EdgeEcologyInputV3, EdgePaletteV3 } from './edge-ecology-types.js'
-import { advance, clamp01, difference, dot, mix, smoothstep01, unit } from './fluid-geometry.js'
+import { advance, clamp01, difference, dot, mix, pointBounds, segmentBounds, smoothstep01, spatialIndex, unit } from './fluid-geometry.js'
 import type { GeologyV2 } from './geology.js'
 import { areaBiome } from './natural-contacts.js'
 import { createNaturalField } from './natural-field.js'
@@ -81,13 +81,17 @@ function pigment(field: RockContactFieldV3 | undefined, p: WorldPointMm, ground:
 
 type Edge = { a: PointMm; b: PointMm; low: number; high: number }
 
-function proximity(p: WorldPointMm, edges: Edge[], reach: number) {
-  let nearest = reach
-  for (const { a, b, low, high } of edges) {
-    if (p.elevationMm < low || p.elevationMm > high) continue
-    nearest = Math.min(nearest, distancePointToSegmentMm(p, a, b).distMm)
+function proximity(edges: Edge[], reach: number) {
+  const index = spatialIndex(edges, edge => segmentBounds(edge.a, edge.b))
+  return (p: WorldPointMm) => {
+    let nearest = reach
+    index.search(pointBounds(p, reach), ({ a, b, low, high }) => {
+      if (p.elevationMm >= low && p.elevationMm <= high) {
+        nearest = Math.min(nearest, distancePointToSegmentMm(p, a, b).distMm)
+      }
+    })
+    return smoothstep01(1 - nearest / reach)
   }
-  return smoothstep01(1 - nearest / reach)
 }
 
 function waterEvidence({ view, scene }: EdgeEcologyInputV3) {
@@ -175,11 +179,16 @@ function waterEvidence({ view, scene }: EdgeEcologyInputV3) {
     }
   }
   const ocean = view.environment.globalWaterLevelMm
+  const water = spatialIndex(pools, ({ boxMm: b }) => ({
+    x: b.minX, y: b.minY, width: b.maxX - b.minX, height: b.maxY - b.minY,
+  }))
   return {
-    banks, spray, ocean, lips, publicFootprint,
+    banks: proximity(banks, 3800), spray: proximity(spray, 6500), ocean, lips, publicFootprint,
     limit(box: Box) {
       let low = ocean === undefined ? -Infinity : ocean + 300
-      for (const pool of pools) if (protectionIntersectsBox(box, pool)) low = Math.max(low, pool.boxMm.maxElevationMm)
+      if (pools.length) water.search({ x: box.minX, y: box.minY, width: box.maxX - box.minX, height: box.maxY - box.minY }, pool => {
+        if (pool.boxMm.maxElevationMm > low && protectionIntersectsBox(box, pool, 0)) low = pool.boxMm.maxElevationMm
+      })
       return low
     },
   }
@@ -232,8 +241,8 @@ export function edgeBiome(input: EdgeEcologyInputV3, geology: GeologyV2) {
     const G = clamp01(surface.grass * grass.density)
     const S = Math.max(shelter, contact(contacts, p, 'shelter'))
     const R = rootDensity ?? clamp01(.42 * T + .33 * G + .25 * S)
-    const F = proximity(p, spray, 6500)
-    const W = Math.max(surface.wetness, contact(contacts, p, 'moisture'), proximity(p, banks, 3800), F)
+    const F = spray(p)
+    const W = Math.max(surface.wetness, contact(contacts, p, 'moisture'), banks(p), F)
     const C = exposure(toe, outward)
     const A = (1 - T) * (1 - G) * (1 - W)
     const lushness = clamp01(.50 * T + .18 * R + .14 * G + .12 * W + .06 * S - .14 * C)

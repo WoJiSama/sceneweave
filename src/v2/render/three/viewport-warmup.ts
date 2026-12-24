@@ -1,7 +1,9 @@
 import * as THREE from 'three'
+import type { A4WarmupJob } from './a4-contract.js'
+import { warmA4Programs } from './a4-warmup.js'
 import type { BuildSteps } from './build-steps.js'
 import type { StaticPropBatches } from './static-prop-batches.js'
-import { compileMaterials, releaseMaterial } from './material-link.js'
+import { collectPrograms, compileMaterials, initializePrograms, releaseMaterial, type Program } from './material-link.js'
 import { TreeShadowDepth } from './tree-shadow.js'
 import { stagePackLayers } from './pack-layers.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -24,13 +26,66 @@ interface WarmupOptions {
   /** Detached samples which must reach the bounded first-draw list. */
   priority?: readonly THREE.Object3D[]
   stageOptics?: (samples: THREE.Group) => void
+  a4Jobs?: readonly A4WarmupJob[]
+  /** CPU-only work which can run while the driver links viewport programs. */
+  duringLink?: BuildSteps<void>
   target?: THREE.WebGLRenderTarget
   /** A replacement can link its programs while the outgoing textures are live. */
   programsOnly?: boolean
+  /** Keep link-only depth samples alive until the mounted caster uses them. */
+  owner?: ResourceTracker
+  /** The authorized, outgoing scene stays interactive during preparation. */
+  replacement?: THREE.Scene
 }
 
 type Drawable = THREE.Mesh | THREE.Line | THREE.Points
 type Candidate = { node: Drawable; sample: boolean; compileOnly: boolean }
+
+// r187 shares a WebGLTexture for identical Source/sampler pairs. Acquire the
+// replacement's own reference before retiring the old material. Never copy a
+// driver handle or a property record between textures, renderers or contexts.
+function samplerKey(t: THREE.Texture) {
+  return [t.wrapS, t.wrapT, 'wrapR' in t ? t.wrapR : 0, t.magFilter, t.minFilter, t.anisotropy,
+    t.internalFormat, t.format, t.type, t.generateMipmaps, t.mipmapsAutoUpdate,
+    t.premultiplyAlpha, t.flipY, t.unpackAlignment, t.colorSpace].join()
+}
+
+function* retainMaps(renderer: THREE.WebGLRenderer, live: THREE.Scene, maps: Set<THREE.Texture>): BuildSteps<void> {
+  const sources = new Map<THREE.Texture['source'], Set<string>>()
+  const seen = new Set<THREE.Material>()
+  live.traverse(node => {
+    if (!(node instanceof THREE.Mesh || node instanceof THREE.Line || node instanceof THREE.Points)) return
+    for (const m of Array.isArray(node.material) ? node.material : [node.material]) {
+      if (seen.has(m)) continue
+      seen.add(m)
+      const surface = m as THREE.MeshStandardMaterial
+      for (const t of [surface.map, surface.normalMap, surface.bumpMap, surface.roughnessMap, surface.metalnessMap,
+        surface.emissiveMap, surface.alphaMap, surface.aoMap, surface.displacementMap]) {
+        if (!t || !renderer.properties.has(t)) continue
+        const state = renderer.properties.get(t) as { __webglTexture?: WebGLTexture; __cacheKey?: string }
+        if (!state.__webglTexture || !state.__cacheKey) continue
+        let keys = sources.get(t.source)
+        if (!keys) sources.set(t.source, keys = new Set())
+        keys.add(state.__cacheKey)
+      }
+    }
+  })
+  yield
+  for (const t of maps) {
+    if (!sources.get(t.source)?.has(samplerKey(t))) continue
+    renderer.initTexture(t)
+    yield
+  }
+  // New pack arrays are the most expensive remaining uploads. Allow only
+  // spare slots, with headroom for the live shadow and mirror targets.
+  for (const t of maps) {
+    if (renderer.info.memory.textures >= 56) break
+    if (t instanceof THREE.DataArrayTexture && !renderer.properties.has(t)) {
+      renderer.initTexture(t)
+      yield
+    }
+  }
+}
 
 /**
  * compileAsync alone misses depth passes, vertex uploads and driver work
@@ -40,11 +95,14 @@ type Candidate = { node: Drawable; sample: boolean; compileOnly: boolean }
  */
 export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, linear: boolean,
   { pending, upload = !pending, rockTrackers, refraction, background = !!pending, spatial = false, nearby, tools, detail, residentSources,
-    priority, stageOptics, target: sharedTarget, programsOnly = false }: WarmupOptions = {}): BuildSteps<void> {
+    priority, stageOptics, a4Jobs, duringLink, target: sharedTarget, programsOnly = false, owner, replacement }: WarmupOptions = {}): BuildSteps<void> {
   const lights: THREE.Light[] = []
   const candidates: Candidate[] = [], transparent: Candidate[] = [], visible: Candidate[] = []
   const textures = new Set<THREE.Texture>()
   const materials = new Set<THREE.Material>()
+  const pendingBuffers = new Set<Drawable>()
+  const collected = new Set<Drawable>()
+  const staticBuffers = new Set<THREE.BufferGeometry>()
   const frustum = new THREE.Frustum().setFromProjectionMatrix(
     new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse))
   // Snapshot while the actual viewport's batching and LOD choices are active.
@@ -53,6 +111,9 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
     if (!sample && !node.layers.test(camera.layers)) return
     if (node instanceof THREE.Light) lights.push(node)
     else if (node instanceof THREE.Mesh || node instanceof THREE.Line || node instanceof THREE.Points) {
+      // Resident sources also contain the visible proxies and nearby trees.
+      // A detached sample must never displace a real upload or a depth draw.
+      if (sample && collected.has(node)) return
       const ecology = node instanceof THREE.Mesh && node.geometry.hasAttribute('aEcoWind')
       if (!tool && !spatial && !ecology && !node.castShadow && node.frustumCulled && !frustum.intersectsObject(node)) return
       if (node instanceof THREE.Points && node.geometry.drawRange.count === 0) return
@@ -60,6 +121,14 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       const queue = spatial && inScene && (!node.frustumCulled || frustum.intersectsObject(node))
         ? assigned.some(m => m.transparent) ? transparent : visible : candidates
       queue.push({ node, sample, compileOnly })
+      collected.add(node)
+      if (owner && (replacement || spatial) && inScene && !node.children.length && !sample && !(node instanceof THREE.SkinnedMesh)
+        && !(node instanceof THREE.BatchedMesh) && node.geometry.hasAttribute('position')) {
+        // Ordinary drawables upload only the shared geometry. An instanced
+        // mesh always needs its own matrices and optional instance colours.
+        if (node instanceof THREE.InstancedMesh || !staticBuffers.has(node.geometry)) pendingBuffers.add(node)
+        staticBuffers.add(node.geometry)
+      }
       if (upload && !compileOnly) for (const m of assigned) {
         if (materials.has(m)) continue
         materials.add(m)
@@ -146,6 +215,8 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
     const uploads: Drawable[] = [], buffers = new Set<THREE.BufferGeometry>()
     const depths = new Map<string, { node: THREE.Mesh; sample: THREE.Mesh<THREE.BufferGeometry, THREE.MeshDepthMaterial> }>()
     const prepareDepth = (spatial || priorityCount > 0) && !pending && renderer.shadowMap.enabled
+    const a4Warmup = a4Jobs?.length ? new AbortController() : undefined
+    const programs = new Set<Program>()
     try {
       let firstDraws = 0
       for (let i = 0; i < ordered.length; i++) {
@@ -161,6 +232,10 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       const parallel = renderer.extensions.has('KHR_parallel_shader_compile')
       let compiling = 0
       let failure: unknown
+      function track(job: Promise<unknown>) {
+        compiling++
+        job.then(() => { compiling-- }, error => { failure = error; compiling-- })
+      }
       // A texture upload can drain ANGLE's queued commands. Finish staging
       // maps before the broad link batch when the driver cannot poll links.
       if (!programsOnly && !parallel && spatial) yield* uploadMaps()
@@ -175,11 +250,15 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
           try {
             scene.children = [...lights, ...compile.slice(start, start + groupSize)]
             if (target) renderer.setRenderTarget(target)
-            const job = compileMaterials(renderer, scene, camera)
-            if (parallel) {
-              compiling++
-              job.then(() => { compiling-- }, error => { failure = error; compiling-- })
+            if (renderer.properties && renderer.info?.programs) {
+              // compile() takes a synchronous snapshot. Cancellation just
+              // drops this reference set, with no late poll of a dead context.
+              collectPrograms(renderer, renderer.compile(scene, camera), programs)
             } else {
+              const job = compileMaterials(renderer, scene, camera)
+              if (parallel) track(job)
+            }
+            if (!parallel) {
               // ANGLE can queue links even when the parallel extension is
               // absent. Give the driver time before the first uniform query.
               renderer.getContext().flush()
@@ -193,20 +272,50 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
           if (start + groupSize < compile.length || !parallel) {
             // Start another small batch within the current build slice if
             // there is room in the driver's asynchronous link queue.
-            const bounded = background || !spatial || compiling >= 3
+            const bounded = replacement ? false : background || !spatial || compiling >= 3
             if (yield bounded ? 'frame' : undefined) break
           }
+          if (programs.size && background && programs.size >= 9 && parallel) yield* initializePrograms(renderer, programs)
           if (background && compiling) {
             while (compiling) if (yield 'frame') break
             if (failure) throw failure
           }
         }
       }
+      if (a4Jobs && a4Warmup) {
+        const job = warmA4Programs(renderer, a4Jobs, a4Warmup.signal)
+        if (job) track(job)
+      }
+      // Even drivers without KHR_parallel_shader_compile can link off-thread.
+      // Image uploads and the first buffer allocation can otherwise drain the
+      // command queue before the public scene's CPU work gets a turn.
+      if (duringLink) {
+        if (parallel && programs.size) renderer.getContext().flush()
+        yield* duringLink
+      }
       // These uploads do not require a linked shader. Overlap their costly
       // image decode and mip generation with the parallel compile queue.
       if (!programsOnly && (parallel || !spatial)) yield* uploadMaps()
+      if (replacement && renderer instanceof THREE.WebGLRenderer) {
+        yield* retainMaps(renderer, replacement, textures)
+        // Contact fields are per-projection array textures. Use only spare
+        // slots after retaining the shared packs and before the upload fence.
+        for (const map of customTextures) {
+          if (renderer.info.memory.textures >= 56) break
+          if (map instanceof THREE.DataArrayTexture) {
+            uploadRockCustomTexture(renderer, map)
+            yield
+          }
+        }
+      }
+      if (pendingBuffers.size && renderer instanceof THREE.WebGLRenderer) yield* uploadBuffers()
       while (compiling) if (yield 'frame') break
       if (failure) throw failure
+      if (programs.size) {
+        if (!parallel && replacement) yield* waitForUploads(renderer)
+        yield* initializePrograms(renderer, programs)
+      }
+      if (replacement && renderer instanceof THREE.WebGLRenderer) yield* waitForUploads(renderer)
       if (programsOnly) return
       const draws = compileOnly.size ? objects.filter(node => !compileOnly.has(node)) : objects
       warmCount = Math.max(0, warmCount - compileOnly.size)
@@ -221,7 +330,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       let start = 0
       while (start < renderLimit) {
         const end = start < firstDraws ? start + 1 : start < warmCount
-          ? Math.min(renderLimit, warmCount, start + (spatial && !background && parallel ? 4 : 1))
+          ? Math.min(renderLimit, warmCount, start + (spatial && !background ? 6 : 1))
           : Math.min(renderLimit, start + 64)
         const { children, matrixWorldAutoUpdate } = scene
         const autoClear = renderer.autoClear
@@ -270,11 +379,56 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         } else yield
       }
     } finally {
+      a4Warmup?.abort()
       for (const { sample } of depths.values()) {
-        releaseMaterial(sample.material)
+        // No actual depth draw on the detached path. Hold the depth program
+        // through the swap so the first shadow draw can acquire it.
+        if (owner) owner.onDispose(() => releaseMaterial(sample.material))
+        else releaseMaterial(sample.material)
         if (sample instanceof THREE.InstancedMesh) sample.dispose()
       }
       if (target !== sharedTarget) target?.dispose()
+    }
+
+    function* uploadBuffers(): BuildSteps<void> {
+      // WebGLRenderer projects a visible mesh and updates its buffers before
+      // considering material visibility. Submit only leaves, with every
+      // material hidden. No draws, target allocations or shadow refreshes.
+      const list = [...pendingBuffers]
+      for (let i = 0; i < list.length; i += 48) {
+        const batch = list.slice(i, i + 48)
+        const { children, matrixWorldAutoUpdate, background } = scene
+        const { autoClear, shadowMap } = renderer
+        const { autoUpdate, needsUpdate } = shadowMap
+        const hidden = new Set<THREE.Material>()
+        const restored: Drawable[] = []
+        const culled: Drawable[] = []
+        try {
+          for (const node of batch) {
+            if (!node.visible) { restored.push(node); node.visible = true }
+            if (node.frustumCulled) { culled.push(node); node.frustumCulled = false }
+            for (const m of Array.isArray(node.material) ? node.material : [node.material]) {
+              if (m.visible) { hidden.add(m); m.visible = false }
+            }
+          }
+          scene.children = batch
+          scene.background = null
+          scene.matrixWorldAutoUpdate = false
+          renderer.autoClear = shadowMap.autoUpdate = shadowMap.needsUpdate = false
+          renderer.render(scene, camera)
+        } finally {
+          for (const m of hidden) m.visible = true
+          for (const node of restored) node.visible = false
+          for (const node of culled) node.frustumCulled = true
+          scene.children = children
+          scene.background = background
+          scene.matrixWorldAutoUpdate = matrixWorldAutoUpdate
+          renderer.autoClear = autoClear
+          shadowMap.autoUpdate = autoUpdate
+          shadowMap.needsUpdate = needsUpdate
+        }
+        yield
+      }
     }
 
     function* uploadMaps(): BuildSteps<void> {
@@ -338,7 +492,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
     function collectDepth(node: THREE.Mesh, m: THREE.MeshStandardMaterial) {
       const custom = node.customDepthMaterial
       if (custom && (!(custom instanceof THREE.MeshDepthMaterial) ||
-        !(custom instanceof TreeShadowDepth) && custom.userData.ecologyShadowDepth !== true)) return
+        !(custom instanceof TreeShadowDepth) && custom.userData.ecologyShadowDepth !== true && !node.userData.windPennant)) return
       const instanced = node instanceof THREE.InstancedMesh
       const vsm = renderer.shadowMap.type === THREE.VSMShadowMap
       const side = m.shadowSide ?? (vsm || m.side === THREE.DoubleSide ? m.side : m.side === THREE.FrontSide ? THREE.BackSide : THREE.FrontSide)

@@ -167,7 +167,7 @@ describe('linear colour and depth cache', () => {
     for (let i = 0; i < 7; i++) pass.render(renderer, camera, { ...frame, reflect }, draw)
     expect(draw).toHaveBeenCalledTimes(6)
     expect(pass.aoSamples).toBe(18)
-    expect(draws.slice(-6)).toEqual(['10000', 'bake-static-occlusion-and-focus', 'restore-static-depth', '01110',
+    expect(draws.slice(-7)).toEqual(['10000', 'dual-scale-ao', 'bake-static-occlusion-and-focus', 'restore-static-depth', '01110',
       'warm-highlight-reduction', 'scene-visuals'])
     const bytes = pass.targetBytes
     pass.render(renderer, camera, { ...frame, reflect }, draw)
@@ -175,6 +175,22 @@ describe('linear colour and depth cache', () => {
     expect(pass.aoSamples).toBe(0)
     expect(pass.cache.captures).toBe(1)
     expect(pass.cache.reuses).toBe(1)
+    // Even with the host's stationary key unchanged, style and interior
+    // weights invalidate the baked lighting. Each bake pays for AO once.
+    for (const interior of [false, true]) {
+      const start = draws.length
+      const next = { ...frame, look: 'monumental' as const, interior }
+      pass.render(renderer, camera, next, draw)
+      expect(pass.aoSamples).toBe(18)
+      for (let i = 0; i < 6; i++) pass.render(renderer, camera, next, draw)
+      expect(draws.slice(start).filter(name => name === 'dual-scale-ao')).toHaveLength(7)
+      const at = draws.length
+      pass.render(renderer, camera, next, draw)
+      expect(pass.aoSamples).toBe(0)
+      expect(draws.slice(at)).toEqual(['restore-static-depth', '01110', 'warm-highlight-reduction', 'scene-visuals'])
+    }
+    expect(pass.cache.captures).toBe(3)
+    expect(pass.cache.reuses).toBe(3)
     pass.render(renderer, camera, { ...frame, stationary: undefined, quality: 'balanced' }, draw)
     expect(pass.aoSamples).toBe(8)
     pass.render(renderer, camera, { ...frame, stationary: undefined, allowNeighbourSamples: false }, draw)
@@ -185,6 +201,35 @@ describe('linear colour and depth cache', () => {
     expect(pass.targetBytes).toBeLessThan(bytes)
     pass.dispose()
     expect(pass.targetBytes).toBe(0)
+  })
+
+  it('resolves live standard coverage before blending and borrows the cache pair without marking it reusable', () => {
+    const { renderer, camera, scene, water } = harness()
+    const pass = new SceneVisualPass(renderer)
+    water.material.transparent = true
+    const order: string[] = []
+    const draw = renderer.render
+    renderer.render = (s, c) => {
+      if (s === scene) order.push(water.material.visible ? 'transparent' : 'opaque')
+      else order.push(((s.children[0] as THREE.Mesh).material as THREE.ShaderMaterial).name)
+      draw(s, c)
+    }
+    const frame: Parameters<SceneVisualPass['render']>[2] = {
+      quality: 'high', bounds: new THREE.Box3(new THREE.Vector3(), new THREE.Vector3(15, 6, 10)), datum: 0,
+      color: new THREE.Color(0xffffff), density: 1, elapsed: 2, focusDistance: 5, sun: new THREE.DirectionalLight(),
+      settings: resolveVisuals({ weather: 'clear' }), worldScene: scene, allowNeighbourSamples: true,
+      grade: { coolAmbient: '#abb6dc', warmSun: '#ffe3c3', ambientOcclusion: .42 },
+    }
+    try {
+      pass.render(renderer, camera, frame, () => renderer.render(scene, camera))
+      expect(order).toEqual(['opaque', 'dual-scale-ao', 'bake-static-occlusion-and-focus', 'transparent', 'scene-visuals'])
+      expect(pass.cache.ready).toBe(false)
+      expect(pass.cache.captures).toBe(0)
+      expect(pass.cache.bytes).toBe(1001 * 500 * 12)
+      expect(pass.aoSamples).toBe(18)
+      expect(water.material.visible).toBe(true)
+      expect(renderer.getRenderTarget()).toBeNull()
+    } finally { pass.dispose() }
   })
 
   it('captures a spatial mirror only after the complete primary depth, then applies transparent transport and display once', () => {

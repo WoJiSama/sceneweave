@@ -3,6 +3,7 @@ import { measureFluidCenterlineMm, type EscarpmentV2 } from '@sceneweave/core'
 import { naturalNoise } from '@sceneweave/terrain'
 import { Layout, mm, pt, rect, smooth, type XY } from './layout.js'
 import { archivolt, Detail, tile } from './details.js'
+import { cutStone, sawnTimber, wornMetal } from './cliff-carpentry.js'
 import { cutter, inn, quay } from './harbour.js'
 
 const ironstone = ['#475467', '#5c6470', '#837c74']
@@ -118,8 +119,8 @@ function bay(w: Layout) {
 // behind them emits light, so the studs, hoops and carved waves catch it
 // indirectly and retain depth when approached from the quay.
 async function bronzeGate(w: Layout) {
-  const door = new Detail()
   const bronze = '#985f32', iron = '#533928', gold = '#d39b50', oak = '#62371e'
+  const door = new Detail({ [bronze]: wornMetal, [iron]: { ...wornMetal, roughness: .67 }, [gold]: wornMetal, [oak]: sawnTimber })
   const glow = '#ffca70/1.42'
   const fan = new THREE.Shape()
   fan.absarc(0, 0, 6.65, 0, Math.PI, false)
@@ -164,7 +165,8 @@ async function bronzeGate(w: Layout) {
 async function passage(w: Layout) {
   const cut = w.cave(rect(44, 6.2, 16, 26), .68, 13.1, 7.8, { cutColor: '#946b44', entranceFrame: 'none' })
   const spaceId = cut.id
-  const arch = await archivolt(w, 'port-ring', 15.16, 12.44, 7.31, ironstone, '#ac7746')
+  const arch = await archivolt(w, 'port-ring', 15.16, 12.44, 7.31, ironstone, '#ac7746',
+    { ...Object.fromEntries(ironstone.map(color => [color, cutStone])), '#ac7746': wornMetal })
   const place = { spaceId, elevationMm: 680 }
   for (const y of [26.6, 18, 10.8]) arch(52, y, 1, place)
   w.area('path-cobble', rect(44.1, 6.32, 15.8, 20.7), { ...place, townSurface: true })
@@ -273,6 +275,7 @@ function citadel(w: Layout) {
 export default async function compose(id: string, title: string) {
   const w = new Layout(id, title, 'fantasy-medieval', 'grim', 104, 88, '霜港 · 海门', 59351)
   const env = w.doc.environment
+  env.lookStyle = 'monumental'
   env.timeOfDay = 'night'
   env.sunAzimuthDeg = 222
   env.sunElevationDeg = 35

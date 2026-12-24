@@ -151,7 +151,7 @@ export function buildMiniatureBase(design: TokenDesign, finish: MiniatureBaseFin
   ]), [stone, foot, trim, rim])
   const map = !['plain', 'image'].includes(style.pattern) ? surfacePattern(style) : undefined
   const top = new THREE.Mesh(baseFace(points, radius * inset, 0, style.repeat, style.bearingDeg),
-    finish.apply(new THREE.MeshStandardMaterial({ color: map ? '#ffffff' : style.topColor, map, roughness: .91 }),
+    finish.apply(new THREE.MeshStandardMaterial({ color: map ? '#ffffff' : style.topColor, map: map ?? null, roughness: .91 }),
       style.pattern === 'planks' ? 'wood' : 'stone'))
   const bottom = new THREE.Mesh(baseFace(points, radius * inset, -t, 1, 0, true), foot)
   for (const mesh of [wall, top, bottom]) mesh.castShadow = mesh.receiveShadow = true

@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
-import { packModelPath, type BuildingStamp, type EmbeddedAssetV2 } from '@sceneweave/core'
+import { packModelPath, type BuildingStamp, type EmbeddedAssetV2, type WorldViewV2 } from '@sceneweave/core'
 import type { PackResolver } from './pack-context.js'
 import { clonePackAssetScene, getPackAssetManifest, isPackAssetInstalled, loadPackAssetScene } from './prop-adapter.js'
 import { prepareArchitectureDetail } from './architecture-details.js'
@@ -86,6 +86,43 @@ function hashIndex(seed: number, count: number): number {
   h = Math.imul(h ^ (h >>> 16), 0x45d9f3b)
   h = Math.imul(h ^ (h >>> 16), 0x45d9f3b)
   return ((h ^ (h >>> 16)) >>> 0) % count
+}
+
+/** A late floor can request a door after the viewport took its shader
+ * snapshot. Start the corresponding pack requests alongside prop models.
+ * Mounting still owns placement and falls back normally on cache misses. */
+export async function preloadFrontageDoors(views: readonly WorldViewV2[], resolve: PackResolver, signal: AbortSignal) {
+  const seeds = new Map<string, Set<number>>()
+  for (const view of views) {
+    const rooms = new Map(view.rooms.map(room => [room.id, room.frontage]))
+    for (const wall of view.walls) {
+      if (wall.roomIds.length !== 1 || !wall.openings.length) continue
+      const frontage = rooms.get(wall.roomIds[0])
+      if (!frontage) continue
+      const pack = resolve(wall.packId)
+      if (!isPackAssetInstalled(pack.id) || pack.getTownFrontageStyle?.()?.windowStyle !== 'medieval-mullion') continue
+      for (const opening of wall.openings) {
+        if (opening.kind !== 'door' || opening.assetRef || opening.style === 'archway') continue
+        let variants = seeds.get(pack.id)
+        if (!variants) seeds.set(pack.id, variants = new Set())
+        variants.add((frontage.facadeSeed ?? 0) + Math.round(opening.centerOffsetMm / 1000 * 13))
+      }
+    }
+  }
+  const urls = new Set<string>()
+  await Promise.all([...seeds].map(async ([id, variants]) => {
+    const files = (await getPackAssetManifest(id))?.architecture
+    if (!files || signal.aborted) return
+    for (const seed of variants) for (const slot of ['door-frame', 'door-leaf'] as const) {
+      if (urls.size >= 16) return
+      const options = files[slot]
+      if (!options?.length) continue
+      const file = options[hashIndex(slot === 'door-frame' ? seed : seed + 3, options.length)]
+      const url = `assets/packs/${id}/${file}`
+      urls.add(url)
+    }
+  }))
+  if (!signal.aborted) await Promise.all([...urls].map(loadPackAssetScene))
 }
 
 /** Fetch the same door/window variants as the placement, while the GM is

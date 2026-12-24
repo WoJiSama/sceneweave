@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { finishBuild } from './build-steps.js'
 
 const angles = {
   ground: 45, slope: 28, rock: 24, 'floating-rock': 27,
@@ -49,21 +50,24 @@ export function weldTable(count: number, step: number) {
 /** The authored mesh is never displaced. Resolve edge-connected fans by
  * position across materials and tiles, then copy a UV vertex only if it
  * belongs to more than one fan. Two solids touching at a point stay separate. */
-export function rockNormals(surfaces: Surface[]) {
+export function* rockNormalSteps(surfaces: Surface[], exportStatic = false) {
   const capacity = surfaces.reduce((n, { geometry }) => n + (geometry.index ? geometry.getAttribute('position').count : 0), 0)
   const id = weldTable(capacity, 1e-6)
   let vertices = 0
-  const entries = surfaces.flatMap(surface => {
+  const entries = []
+  for (const surface of surfaces) {
     const { geometry } = surface
-    if (!geometry.index) return []
+    if (!geometry.index) continue
     const p = geometry.getAttribute('position')
     const ids = new Int32Array(p.count)
     for (let i = 0; i < p.count; i++) {
+      if ((i & 4095) === 4095) yield
       ids[i] = id(p.getX(i), p.getZ(i), p.getY(i))
       vertices = Math.max(vertices, ids[i] + 1)
     }
-    return [{ ...surface, p, ids, index: geometry.index, offset: 0 }]
-  })
+    entries.push({ ...surface, p, ids, index: geometry.index, offset: 0 })
+  }
+  yield
   // The heightfield's existing normals already cover the interior of a
   // gentle meadow. Include its complete fans only at tile and material
   // seams. A slope or folded surface still gets the full crease pass.
@@ -71,6 +75,7 @@ export function rockNormals(surfaces: Surface[]) {
   for (const { geometry, ids, turf, folded } of entries) {
     const normal = geometry.getAttribute('normal')
     for (let i = 0; i < ids.length; i++) {
+      if ((i & 16383) === 16383) yield
       active[ids[i]] = !turf || active[ids[i]] || folded?.[i] || !normal || normal.getY(i) < .93 ? 2 : 1
     }
   }
@@ -86,6 +91,7 @@ export function rockNormals(surfaces: Surface[]) {
     const start = offset / 3, end = start + index.count / 3
     if (faceKinds) {
       for (let i = start; i < end; i++) {
+        if ((i & 8191) === 8191) yield
         const part = faceKinds[i - start] ?? kind ?? 'ground'
         limits[i] = angles[part]
         cave[i] = +part.startsWith('excavation-')
@@ -99,6 +105,7 @@ export function rockNormals(surfaces: Surface[]) {
   const unit = new Float32Array(length)
   const unitAngles = new Float32Array(length)
   const sums = new Float32Array(length * 3)
+  yield
   // Sparse adjacency at the origin of each oriented edge. A grid vertex
   // has a handful of neighbours. Avoid allocating a Map entry per edge.
   const edges = new Int32Array(vertices).fill(-1)
@@ -147,6 +154,7 @@ export function rockNormals(surfaces: Surface[]) {
   // split by an arch, cannot bias the average towards the denser side.
   for (const { offset, p, index, ids, heightfield, curvedGuide } of entries) {
     for (let i = 0; i < index.count; i += 3) {
+      if ((i & 1023) === 0) yield
       const ia = index.getX(i), ib = index.getX(i + 1), ic = index.getX(i + 2)
       const f = i + offset
       if (active[ids[ia]] !== 2 && active[ids[ib]] !== 2 && active[ids[ic]] !== 2) continue
@@ -154,7 +162,10 @@ export function rockNormals(surfaces: Surface[]) {
       ab.subVectors(b, a); ac.subVectors(c, a)
       n.crossVectors(ab, ac)
       const area = n.length()
-      n.multiplyScalar(1 / (area || 1)).toArray(unit, f)
+      n.multiplyScalar(1 / (area || 1))
+      unit[f] = n.x
+      unit[f + 1] = n.y
+      unit[f + 2] = n.z
       if (heightfield && n.y < 1 / Math.sqrt(3.04)) limits[f / 3] = angles.slope
       if (curvedGuide && limits[f / 3] === angles.rock && Math.abs(n.y) <= .32 &&
           (curvedGuide(a.x, a.z) || curvedGuide(b.x, b.z) || curvedGuide(c.x, c.z))) limits[f / 3] = bendAngle
@@ -169,6 +180,7 @@ export function rockNormals(surfaces: Surface[]) {
     }
   }
   for (let i = 0; i < length; i++) {
+    if ((i & 8191) === 0) yield
     if (unitAngles[i] === 0) continue
     const j = 3 * find(i), f = i - i % 3
     for (let k = 0; k < 3; k++) sums[j + k] += unitAngles[i] * unit[f + k]
@@ -179,6 +191,7 @@ export function rockNormals(surfaces: Surface[]) {
     const extra = new Map<number, number>()
     let indices: Uint32Array | undefined
     for (let i = 0; i < index.count; i++) {
+      if ((i & 8191) === 0) yield
       const vertex = index.getX(i)
       if (active[ids[vertex]] !== 2) continue
       const fan = find(offset + i)
@@ -201,7 +214,9 @@ export function rockNormals(surfaces: Surface[]) {
         const size = attribute.itemSize
         const data = new (attribute.array.constructor as THREE.TypedArrayConstructor)((p.count + copies.length) * size)
         data.set(attribute.array)
-        for (const [i, vertex] of copies.entries()) {
+        for (let i = 0; i < copies.length; i++) {
+          if ((i & 8191) === 8191) yield
+          const vertex = copies[i]
           for (let k = 0; k < size; k++) data[(p.count + i) * size + k] = data[vertex * size + k]
         }
         geometry.setAttribute(name, new THREE.BufferAttribute(data, size, attribute.normalized))
@@ -212,16 +227,18 @@ export function rockNormals(surfaces: Surface[]) {
     const original = geometry.getAttribute('normal')
     const colors = geometry.getAttribute('color')
     for (let i = 0; i < normals.length / 3; i++) {
+      if ((i & 4095) === 0) yield
       const fan = i < p.count ? first[i] : fans[i - p.count]
       if (fan >= 0) n.fromArray(sums, fan * 3).normalize()
       else if (original) n.fromBufferAttribute(original, i)
       else n.set(0, 1, 0)
       if (!n.lengthSq()) n.set(0, 1, 0)
-      n.toArray(normals, i * 3)
+      normals[i * 3] = n.x
+      normals[i * 3 + 1] = n.y
+      normals[i * 3 + 2] = n.z
       if (colors) {
-        // Sky visibility of a Lambertian lobe, baked into the linear glTF
-        // colour as well. Directional lighting stays entirely in the PBR pass.
-        const occlusion = rock ? 1 - .29 * Math.max(0, -n.y) : 1
+        // Only the isolated glTF build lacks the runtime indirect light hook.
+        const occlusion = exportStatic && rock ? 1 - .29 * Math.max(0, -n.y) : 1
         colors.setXYZ(i, clamp(colors.getX(i) * occlusion), clamp(colors.getY(i) * occlusion),
           clamp(colors.getZ(i) * (.22 + .78 * occlusion)))
         if (colors.itemSize === 4) colors.setW(i, clamp(colors.getW(i)))
@@ -229,4 +246,8 @@ export function rockNormals(surfaces: Surface[]) {
     }
     geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3))
   }
+}
+
+export function rockNormals(surfaces: Surface[], exportStatic = false) {
+  return finishBuild(rockNormalSteps(surfaces, exportStatic))
 }

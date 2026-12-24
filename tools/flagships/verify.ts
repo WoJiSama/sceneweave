@@ -1,41 +1,66 @@
 import assert from 'node:assert/strict'
 import {
-  WorldStore, compileEnclosures, enclosureContains, filterSceneForAudience, filterWorldForAudience, sameJsonValue,
-  type AudienceSceneV2, type PointMm, type SpatialQueryV2, type WorldDocumentV2,
+  WorldStore, compileEnclosures, enclosureContains, filterSceneForAudience, filterWorldForAudience, resolveLookStyle, sameJsonValue,
+  type AudienceSceneV2, type EnvironmentV2, type PointMm, type SpatialQueryV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import { importProjectArchiveV2 } from '@sceneweave/storage'
 import { compileColliders, compileGeology, compileSpatialQuery, prepareSpatialScene, resolveWalkArrival } from '@sceneweave/terrain'
 
 // Keep all scene-specific expectations in the authoring tools.
 export const flagshipSpecs = {
-  'sky-island': ['fairytale-riverside', 'bright', 104000, 88000, 2],
-  atlantis: ['modern-urban', 'bright', 112000, 92000, 1],
-  'cliff-fortress': ['fantasy-medieval', 'grim', 104000, 88000, 4],
-  'canyon-city': ['fantasy-medieval', 'warm', 108000, 84000, 4],
+  'sky-island': ['fairytale-riverside', 'bright', 104000, 88000, 2, undefined, 'miniature'],
+  atlantis: ['modern-urban', 'bright', 112000, 92000, 1, undefined, 'miniature'],
+  'cliff-fortress': ['fantasy-medieval', 'grim', 104000, 88000, 4, 'monumental', 'monumental'],
+  'canyon-city': ['fantasy-medieval', 'warm', 108000, 84000, 4, 'monumental', 'monumental'],
 } as const
 
 export function verifyFlagship(key: keyof typeof flagshipSpecs, title: string, source: WorldDocumentV2, bytes: Uint8Array) {
+  const [pack, expectedMood, width, height, floorCount, savedLook, effectiveLook] = flagshipSpecs[key]
+  function verifyLook(environment: EnvironmentV2) {
+    assert.equal(environment.lookStyle, savedLook, key + ' saved lighting look')
+    if (savedLook === undefined) assert(!Object.hasOwn(environment, 'lookStyle'), key + ' must omit the default lighting look')
+    assert.equal(resolveLookStyle(environment), effectiveLook, key + ' effective lighting look')
+  }
+  verifyLook(source.environment)
   const doc = importProjectArchiveV2(bytes)
   assert(sameJsonValue(source, doc), key + ' changed on archive round trip')
   assert.equal(doc.name, title)
+  verifyLook(doc.environment)
   const { landscape, mood } = doc.environment
   const base = doc.floors.find(f => f.id === landscape?.baseFloorId)
   assert(base?.terrainDomain === 'continuous' && base.heightfield?.cellSizeMm === 500)
   assert((landscape?.extentMm ?? 0) >= 600000)
-  assert.deepEqual([doc.packId, mood, base.boundsMm.width, base.boundsMm.height, doc.floors.length], flagshipSpecs[key])
+  assert.deepEqual([doc.packId, mood, base.boundsMm.width, base.boundsMm.height, doc.floors.length], [pack, expectedMood, width, height, floorCount])
   assert(doc.relations?.spatialVersion === (key === 'atlantis' ? 1 : 2) && !doc.relations.enabled && !doc.extensions && !doc.extras)
   assert(doc.rooms.length && doc.buildings.length && doc.walls.length && doc.props.length && Object.keys(doc.assets).length)
   for (const asset of Object.values(doc.assets)) assert(asset.dataUrl?.startsWith('data:' + asset.mimeType + ';base64,'))
   for (const prop of doc.props) if (prop.modelAssetId) assert.equal(doc.assets[prop.modelAssetId]?.mimeType, 'model/gltf-binary')
+  if (key === 'canyon-city') {
+    verifyCarpentry(doc, 'cantilever', 4, 4)
+    verifyCarpentry(doc, 'gallery-balustrade', 3, 3)
+    verifyCarpentry(doc, 'stone-threshold', 15, 8, [1.43])
+  }
+  if (key === 'cliff-fortress') {
+    verifyCarpentry(doc, 'port-ring', 4, 4)
+    verifyCarpentry(doc, 'tide-gate', 5, 4, [1.42])
+  }
 
   // Exercise the editor command path on the imported data, leaving the archive untouched.
   const store = new WorldStore(doc)
+  verifyLook(store.getSnapshot().environment)
+  const alternateLook = effectiveLook === 'miniature' ? 'monumental' : 'miniature'
+  assert(store.setEnvironment({ lookStyle: alternateLook }))
+  assert.equal(resolveLookStyle(store.getSnapshot().environment), alternateLook)
+  assert(store.undo() && sameJsonValue(store.getSnapshot(), doc))
+  verifyLook(store.getSnapshot().environment)
   assert(store.updateRoom(doc.rooms[0].id, { name: 'Preview' }))
   assert.equal(store.getSnapshot().rooms[0].name, 'Preview')
   assert(store.undo() && sameJsonValue(store.getSnapshot(), doc))
   assert(store.redo() && store.getSnapshot().rooms[0].name === 'Preview')
   for (const audience of ['gm', 'player'] as const) {
     const scene = prepareSpatialScene(filterSceneForAudience(doc, audience))
+    verifyLook(scene.environment)
+    for (const floor of scene.floors) verifyLook(floor.environment)
     const query = compileSpatialQuery(scene)
     const views = scene.cameraViewpoints
     assert.deepEqual(views.map(v => v.name.slice(0, 2)), ['01', '02', '03', '04'])
@@ -52,6 +77,55 @@ export function verifyFlagship(key: keyof typeof flagshipSpecs, title: string, s
     if (key === 'canyon-city') verifyCanyon(scene, query)
   }
   return doc
+}
+
+type CarpentryGlb = {
+  accessors: { bufferView: number; byteOffset?: number; count: number; componentType: number; type: string }[]
+  bufferViews: { byteOffset?: number; byteStride?: number }[]
+  meshes: { primitives: { material: number; indices?: number; attributes: { POSITION: number; COLOR_0?: number } }[] }[]
+  materials: { pbrMetallicRoughness: { roughnessFactor: number }; emissiveFactor?: number[];
+    extensions?: { KHR_materials_emissive_strength?: { emissiveStrength: number } } }[]
+}
+
+function verifyCarpentry(doc: WorldDocumentV2, id: string, groups: number, coloredGroups: number, emissiveStrengths: number[] = []) {
+  const data = doc.assets[id]?.dataUrl
+  assert(data, id + ' is missing its embedded GLB')
+  const glb = Buffer.from(data.slice(data.indexOf(',') + 1), 'base64')
+  assert.equal(glb.toString('ascii', 0, 4), 'glTF', id)
+  const jsonEnd = 20 + glb.readUInt32LE(12)
+  const model: CarpentryGlb = JSON.parse(glb.toString('utf8', 20, jsonEnd))
+  const primitives = model.meshes.flatMap(mesh => mesh.primitives)
+  assert.equal(primitives.length, groups, id + ' primitive count')
+  assert.equal(model.materials.length, groups, id + ' material count')
+  assert.equal(new Set(primitives.map(primitive => primitive.material)).size, groups, id + ' meshes per finish')
+  assert.deepEqual(model.materials.filter(material => material.emissiveFactor?.some(value => value > 0))
+    .map(material => material.extensions?.KHR_materials_emissive_strength?.emissiveStrength ?? 1), emissiveStrengths, id + ' emissive strengths')
+  let colored = 0
+  let min = 1, max = 0
+  for (const { indices, material, attributes } of primitives) {
+    assert(indices !== undefined && model.accessors[indices].count > 0, id + ' must remain welded')
+    const { roughnessFactor } = model.materials[material].pbrMetallicRoughness
+    if (attributes.COLOR_0 === undefined) {
+      assert.equal(roughnessFactor, .78, id + ' unchanged finish roughness')
+      continue
+    }
+    assert(!model.materials[material].emissiveFactor?.some(value => value > 0), id + ' recolored an emissive finish')
+    assert(roughnessFactor >= 0 && roughnessFactor <= 1 && roughnessFactor !== .78, id + ' needs authored roughness')
+    colored++
+    const color = model.accessors[attributes.COLOR_0]
+    assert(color.type === 'VEC3' && color.componentType === 5126 && color.count === model.accessors[attributes.POSITION].count, id)
+    const buffer = model.bufferViews[color.bufferView]
+    const start = jsonEnd + 8 + (buffer.byteOffset ?? 0) + (color.byteOffset ?? 0)
+    const stride = buffer.byteStride ?? 12
+    for (let i = 0; i < color.count; i++) for (let channel = 0; channel < 3; channel++) {
+      const value = glb.readFloatLE(start + i * stride + channel * 4)
+      assert(Number.isFinite(value) && value >= 0 && value <= 1, id + ' has an out-of-range vertex color')
+      min = Math.min(min, value)
+      max = Math.max(max, value)
+    }
+  }
+  assert.equal(colored, coloredGroups, id + ' colored finishes')
+  assert(min < max, id + ' lacks vertex color variation')
 }
 
 function center(polygon: PointMm[]) {

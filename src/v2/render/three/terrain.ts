@@ -25,12 +25,13 @@ import type { FluidDebugView } from './fluid-material.js'
 import { createNaturalGround, type NaturalGround } from './natural-ground.js'
 import { NaturalGrassRendering } from './natural-grass.js'
 import { acrossPath, atDistance, bridgeWidthAt, roundedCenterline, type PathCurve } from './path-profile.js'
-import { batchPathParts } from './path-batches.js'
+import { batchPathParts, batchPathPartSteps } from './path-batches.js'
+import { nativePathShading } from './surface-detail.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
 import { matchRoadLandings, roadEdgeWidth, roadEndStations, roadLandings, type RoadJoin, type RoadJoins } from './road-landings.js'
 import { plannedLithologies, registerRockFinish, rockFinish, rockPaint, surfaceSwatch } from './rock-finish.js'
-import { mountTerrainRocks, rockPlanForView, rockSceneForView, rockSurfaceMesh } from './rock-mass-render.js'
+import { mountTerrainRocksSteps, rockPlanForView, rockSceneForView, rockSurfaceMesh } from './rock-mass-render.js'
 import { gridCutter, gridInterval, rectangularGround, sampledGroundContact } from './terrain-grid.js'
 import { finishBuild, type BuildSteps } from './build-steps.js'
 import { type PackResolver } from './pack-context.js'
@@ -41,6 +42,7 @@ export type { FluidDebugView } from './fluid-material.js'
 export interface TerrainScene {
   group: THREE.Group
   batchPaths?: () => void
+  batchPathSteps?: () => BuildSteps<void>
   readonly sampled: boolean
   readonly plinth?: { base: THREE.Group; skirt: THREE.Mesh; top: number }
   bridgeRailPoses: ReadonlyMap<string, BridgeRailPose>
@@ -63,7 +65,11 @@ export interface TerrainScene {
 
 /** Retain the roof cover when the GM cuts away a storey. In world mode
  * the final shelter includes neighbouring roofs, rocks and sealed halls. */
-export function setFluidShelter(terrain: TerrainScene, shelter?: Pick<RoofShelter, 'contains'>,
+export function setFluidShelter(...args: Parameters<typeof setFluidShelterSteps>) {
+  finishBuild(setFluidShelterSteps(...args))
+}
+
+export function* setFluidShelterSteps(terrain: TerrainScene, shelter?: Pick<RoofShelter, 'contains'>,
   changedCover?: readonly THREE.Box3[]) {
   for (const water of terrain.fluidSurfaces) {
     if (changedCover && water.geometry.getAttribute('fluidOutdoor')) {
@@ -74,7 +80,10 @@ export function setFluidShelter(terrain: TerrainScene, shelter?: Pick<RoofShelte
     const previous = water.geometry.getAttribute('fluidOutdoor')
     const outside = previous?.array instanceof Uint8Array && previous.count === p.count ? previous.array : new Uint8Array(p.count)
     if (!shelter) outside.fill(1)
-    else for (let i = 0; i < p.count; i++) outside[i] = shelter.contains(p.getX(i), p.getY(i), p.getZ(i)) ? 0 : 1
+    else for (let i = 0; i < p.count; i++) {
+      if (i && i % 512 === 0) yield
+      outside[i] = shelter.contains(p.getX(i), p.getY(i), p.getZ(i)) ? 0 : 1
+    }
     if (previous?.array === outside) previous.needsUpdate = true
     else water.geometry.setAttribute('fluidOutdoor', new THREE.BufferAttribute(outside, 1))
   }
@@ -1280,11 +1289,43 @@ function bridgeDeck(path: PathV2, curve: PathCurve, groundHeight: GroundHeight, 
   return { path, curve, width, length, widthAt, pointAt }
 }
 
-function buildBridge(
+const pathShade = new Map([
+  // Keep the solid deck and end ramps on one finish, including the rain hook
+  // installed on the approach, and keep the rail arch with its uprights.
+  ['bridge-deck-plank', .098], ['bridge-solid-deck', .082], ['bridge-end-ramp', .082], ['stair-tread', .094],
+  ['path-rail-post', -.055], ['bridge-rail-post-cap', .069], ['path-handrail', .069],
+  ['bridge-rail-midrail', .089], ['bridge-railing-arch', .069], ['bridge-arch-upright', .069],
+])
+
+/** Leave the top finish untouched. The existing split edges put dark seams on
+ * the risers, beam undersides and feet without new faces or material groups. */
+function shadeNativePath(group: THREE.Group, path: PathV2) {
+  if (path.surfaceAssetRef) return
+  const direction = new THREE.Vector3()
+  for (const mesh of group.children) {
+    const amount = pathShade.get(mesh.name)
+    if (!amount || !(mesh instanceof THREE.Mesh) || !(mesh.material instanceof THREE.MeshStandardMaterial)
+      || mesh.material.transparent || mesh.material.emissiveMap || mesh.material.emissive.getHex()) continue
+    const { normal, position } = mesh.geometry.attributes
+    const colors = new Uint8Array(3 * position.count)
+    for (let i = 0; i < position.count; i++) {
+      const up = THREE.MathUtils.clamp(direction.fromBufferAttribute(normal, i).applyQuaternion(mesh.quaternion).y, -1, 1)
+      const foot = amount < 0 && position.getY(i) < 0 ? .12 : 0
+      const value = Math.round(255 * (1 - Math.abs(amount) * (1 - up) - foot))
+      colors[i * 3] = colors[i * 3 + 1] = colors[i * 3 + 2] = value
+    }
+    // glTF consumes COLOR_0 directly. The live surface shader evaluates the
+    // same scalar using the existing normal and local grain coordinates.
+    mesh.geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3, true))
+    nativePathShading.set(mesh.geometry, amount)
+  }
+}
+
+function* buildBridge(
   group: THREE.Group, deck: BridgeDeck, pierBottom: number, pack: ThreeThemePack, tracker: ResourceTracker,
   groundHeight: GroundHeight, view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode, occupied?: BridgeRailingCoverage,
   isJetty = false, waterAt?: (x: number, z: number) => boolean,
-): void {
+) {
   const { path, curve, length, width, widthAt, pointAt } = deck
   const bridgeStyle = pack.getBridgeStyle?.()
   const bridge = new THREE.Group()
@@ -1341,6 +1382,7 @@ function buildBridge(
     addMesh(bridge, 'bridge-solid-deck', ribbonGeometry(curve, deckStart, deckEnd, widthAt,
       (distance, offset) => pointAt(distance, offset).y, triple.repeatMeters, .17), timber)
   } else for (let i = 0; i < count; i++) {
+    if (i && i % 32 === 0) yield
     const distance = deckStart + (i + 0.5) * spacing
     // The curve tangent includes the arch so adjacent planks follow its slope.
     const along = pointAt(distance + spacing / 2).sub(pointAt(distance - spacing / 2)).normalize()
@@ -1358,6 +1400,7 @@ function buildBridge(
     const offset = side * width * 0.39
     const spans = THREE.MathUtils.clamp(Math.ceil((deckEnd - deckStart) / 0.7), 3, 96)
     for (let i = 0; i < spans; i++) {
+      if (i % 32 === 0) yield
       const start = pointAt(THREE.MathUtils.lerp(deckStart, deckEnd, i / spans), offset, 0.174)
       const end = pointAt(THREE.MathUtils.lerp(deckStart, deckEnd, (i + 1) / spans), offset, 0.174)
       addBeam(bridge, 'bridge-oak-stringer', start, end, 0.21, 0.17, oak)
@@ -1366,6 +1409,7 @@ function buildBridge(
       const bar = pathRailingBarWidth(width)
       const heavy = bridgeStyle?.railingStyle === 'heavy-timber'
       for (const [start, end] of nativeRailingSpans(length, bar, occupied?.[side])) {
+        yield
         // Keep the wider caps inside the unoccupied span, including next to authored rails.
         const padding = heavy ? bar * (1.65 * 1.35 - 1) / 2 : 0
         if (end - start <= padding * 2) continue
@@ -1393,6 +1437,7 @@ function buildBridge(
     }
   }
   for (const [start, end] of [[0, deckStart], [deckEnd, length]]) {
+    yield
     // A buried sill and two tapered cheeks close the daylight under each ramp.
     const lip = start === 0 ? start : end
     const heel = start === 0 ? end : start
@@ -1454,6 +1499,7 @@ function buildBridge(
       }
     }
   }
+  shadeNativePath(bridge, path)
 }
 
 function buildRoadJunction(
@@ -1603,10 +1649,10 @@ function solidDeckGeometry(sections: PathSectionMm[], height: (section: PathSect
   return meshGeometry(positions, uvs, indices)
 }
 
-function buildInclinedPath(
+function* buildInclinedPath(
   group: THREE.Group, path: PathV2, datum: number, pack: ThreeThemePack, tracker: ResourceTracker,
   view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode,
-): void {
+) {
   const deck = measurePathDeckMm(path)
   if (!deck) return
   const from = deck.fromElevationMm / 1000
@@ -1632,6 +1678,7 @@ function buildInclinedPath(
   const measured = suspended ? compileColliders.inclinedPathSpans(view, path) : []
   let cursor = 0
   for (const [i, span] of deck.split(count).entries()) {
+    if (i && i % 16 === 0) yield
     const height = stairs ? () => treadTop(i) : grade
     const start = cursor, end = span.at(-1)!.distanceMm
     while (cursor < measured.length && measured[cursor].start.distanceMm < end) cursor++
@@ -1639,12 +1686,13 @@ function buildInclinedPath(
     const riser = (rise > 0 ? i > 0 : i < count - 1) ? rise : 0
     addMesh(solid, stairs ? 'stair-tread' : 'ramp-wedge', solidDeckGeometry(span, height, suspended ? measured.slice(start, cursor) : [], bottom, triple.repeatMeters, riser), material)
   }
-  if (path.railing === false) return
+  if (path.railing === false) return shadeNativePath(solid, path)
   const rail = tracker.trackMaterial(material.clone())
   rail.color.multiplyScalar(0.55)
   const spans = deck.split(THREE.MathUtils.clamp(Math.ceil(deck.lengthMm / 1250), 1, 128))
   const stations = spans.flatMap((span, i) => i ? span.slice(1) : span)
   for (const side of ['left', 'right'] as const) {
+    yield
     addPathRailing(solid, stations.map(section => {
       const i = Math.min(count - 1, Math.floor(section.distanceMm / deck.lengthMm * count))
       const foot = new THREE.Vector3(THREE.MathUtils.lerp(section.center.x, section[side].x, 0.87) / 1000,
@@ -1652,6 +1700,7 @@ function buildInclinedPath(
       return { foot, top: grade(section) + 0.72 + (stairs ? Math.abs(to - from) / count : 0) }
     }), rail, path.widthMm / 1000)
   }
+  shadeNativePath(solid, path)
 }
 
 interface GroundPatch {
@@ -1895,13 +1944,15 @@ export function* buildTerrainSteps(
     const lithologies = plannedLithologies(plan)
     const contact = yield* buildSampledGround(group, view, ground, water, sampled, grid, tracker, surfaceTextureMode, joins, natural, needGrass,
       landHeight ?? sampled.getGroundHeightAt, meshes, pickPack, lithologies)
-    const hostSurfaces = plan ? group.children.flatMap((node, i) => {
-      if (!(node instanceof THREE.Mesh) || node.name !== 'terrain-ground') return []
+    const hostSurfaces: ReturnType<typeof rockSurfaceMesh>[] = []
+    if (plan) for (const [i, node] of group.children.entries()) {
+      if (!(node instanceof THREE.Mesh) || node.name !== 'terrain-ground') continue
       const hostId = node.userData.terrainId ?? view.floor.id
       node.updateWorldMatrix(true, false)
-      return [rockSurfaceMesh(node.geometry, { id: `${hostId}/sample/${i}`, hostId, hostKind: 'host-cliff' }, node.matrixWorld)]
-    }) : []
-    edgeEcology = mountTerrainRocks(group, view, scene, pickPack, tracker, quality, surfaceTextureMode, {
+      hostSurfaces.push(rockSurfaceMesh(node.geometry, { id: `${hostId}/sample/${i}`, hostId, hostKind: 'host-cliff' }, node.matrixWorld))
+      yield
+    }
+    edgeEcology = yield* mountTerrainRocksSteps(group, view, scene, pickPack, tracker, quality, surfaceTextureMode, {
       geology: plan ? geologyForView(view) : undefined, plan, hostSurfaces, groundContacts: contact?.groundContacts, exportStatic: options?.staticExport,
     })
     roadSurface = contact?.road
@@ -2029,13 +2080,13 @@ export function* buildTerrainSteps(
     if (path.widthMm <= 0 || paving?.pieces.has(path)) continue
     const effectivePack = pickPack(path.packId)
     if (path.kind === 'stairs' || path.kind === 'ramp') {
-      buildInclinedPath(group, path, datum, effectivePack, tracker, view, surfaceTextureMode)
+      yield* buildInclinedPath(group, path, datum, effectivePack, tracker, view, surfaceTextureMode)
       continue
     }
     const curve = curves.get(path)
     if (!curve) continue
     const deck = decksByPath.get(path)
-    if (deck) buildBridge(group, deck, pierBottom, effectivePack, tracker, pathGround(path, groundHeight), view, surfaceTextureMode, bridgeRails.occupied.get(deck),
+    if (deck) yield* buildBridge(group, deck, pierBottom, effectivePack, tracker, pathGround(path, groundHeight), view, surfaceTextureMode, bridgeRails.occupied.get(deck),
       isJettyPath(path), waterAt)
     else buildRoad(group, path, curve, pathGround(path, groundHeight), joins.get(path) ?? [undefined, undefined], effectivePack, tracker, view, surfaceTextureMode, roadSurface,
       Math.min(0.23, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000), natural)
@@ -2057,10 +2108,11 @@ export function* buildTerrainSteps(
       [lower - 0.02, upper + natural.settings.grass.heightMm / 1000 * 2.2], grassContact, quality, tracker)
   }
   let fluidDebug: FluidDebugView = 'surface'
+  const batch = view.relations?.spatialVersion !== undefined && options?.staticExport === false
   return {
     group, sampled: !!grid, plinth, grass, naturalPixels: natural?.pixels, naturalResponse: natural?.surfaceResponse, edgeEcology, bridgeRailPoses: bridgeRails.poses,
-    batchPaths: view.relations?.spatialVersion !== undefined && options?.staticExport === false
-      ? () => batchPathParts(group, tracker) : undefined,
+    batchPaths: batch ? () => batchPathParts(group, tracker) : undefined,
+    batchPathSteps: batch ? () => batchPathPartSteps(group, tracker) : undefined,
     animate(elapsedSec, rain) {
       fluid.animate(elapsedSec, rain)
       waterfalls.animate(elapsedSec)

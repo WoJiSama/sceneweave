@@ -9,11 +9,17 @@ import type { GeologyFacetV2 } from './excavation-mesh.js'
 import { escarpmentPanels, heightOn, normalOf, triangleBounds } from './escarpment.js'
 import { groundPatches, prepareShell, type GroundPatch, type SupportLevel } from './floating.js'
 import type { FloatingShell } from './floating-shell.js'
+import type { GeologyV2 } from './geology.js'
 
 export const epsilonMm = 1e-6
 export type Height = (p: PointMm) => number
 export type Cavity = ReturnType<typeof prepareCavity>
 export type Host = ReturnType<typeof prepareHost>
+
+// Rock fitting needs only the vertical limits. Keep this shortcut private
+// to the exact geology that fitted the shell, never the document or ID.
+type Contact = Pick<SolidIntervalV2, 'bottomElevationMm' | 'topElevationMm' | 'bottomEntityId'>
+export const islandContacts = new WeakMap<GeologyV2, Map<Id, (p: PointMm) => Contact | undefined>>()
 
 export function prepareCavity(cavity: TerrainExcavationV2) {
   const ring = fluidRing(cavity.polygonMm)
@@ -21,7 +27,10 @@ export function prepareCavity(cavity: TerrainExcavationV2) {
   const bottom = () => cavity.bottomElevationMm
   // Sample the very same arch stations as the editing constraints, once.
   // Each strip between two stations is affine, including the spring line.
-  if (!profile) return { ring, cavity, bottom, top: () => excavationTopMm(cavity, ring.points[0]), profile }
+  if (!profile) {
+    const level = excavationTopMm(cavity, ring.points[0])
+    return { ring, cavity, bottom, top: () => level, profile }
+  }
   const { nx, ny, min, max, segments } = profile
   const heights = Array.from({ length: segments + 1 }, (_, i) => {
     const d = min + (max - min) * i / segments
@@ -55,6 +64,10 @@ function stations(origin: number, samples: number, cell: number, step: number, s
 
 export function gridCell(values: number[], n: number) {
   let lo = 0, hi = values.length - 1
+  // Most grids are uniform. Verify the estimated cell against the actual
+  // stations so partial edges and irregular heightfields stay exact.
+  const guess = Math.floor((n - values[0]) * hi / (values[hi] - values[0]))
+  if (guess >= 0 && guess < hi && values[guess] <= n && n < values[guess + 1]) return guess
   while (hi - lo > 1) {
     const mid = (lo + hi) >>> 1
     if (n < values[mid]) hi = mid
@@ -104,7 +117,14 @@ function heightGrid(view: WorldViewV2, sample: Height) {
     return v >= u ? A + v * (heightAt(i + widthN, patch) - A) + u * (D - heightAt(i + widthN, patch))
       : A + u * (heightAt(i + 1, patch) - A) + v * (D - heightAt(i + 1, patch))
   }
-  return { xs, ys, step, point, heightAt, plane, level }
+  // Use the same diagonal comparison and arithmetic as column(), even on
+  // a fractional grid boundary. The shell's level() has a different order.
+  function surfacePlane(p: PointMm, patch?: GroundPatch) {
+    const col = gridCell(xs, p.x), row = gridCell(ys, p.y)
+    const lower = (p.y - ys[row]) * (xs[col + 1] - xs[col]) >= (p.x - xs[col]) * (ys[row + 1] - ys[row])
+    return plane(row * widthN + col, lower, patch)
+  }
+  return { xs, ys, step, point, heightAt, plane, level, surfacePlane, surfaceLevel: (p: PointMm) => surfacePlane(p)(p) }
 }
 
 // A long contour chord can cross a channel between its two endpoints.
@@ -221,6 +241,7 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
   // triangles it actually reaches. The remaining shell keeps its original
   // topology even when a different part of the island is excavated.
   const broad = new Set<GeologyFacetV2>()
+  const intact = new Set<GroundPatch>()
   function free(face: GeologyFacetV2) {
     const bounds = triangleBounds(face)
     const lo = Math.min(face.a.elevationMm, face.b.elevationMm, face.c.elevationMm)
@@ -228,8 +249,14 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
     return !cavityIndex.search(bounds, ({ cavity: c }) => hi >= c.bottomElevationMm &&
       lo <= c.bottomElevationMm + c.clearHeightMm + (c.ceiling?.kind === 'arch' ? c.ceiling.riseMm : 0))
   }
-  for (const patch of patches) for (const face of patch.shell?.faces ?? []) {
-    if (free(face) && !relief.index.search(triangleBounds(face), () => true)) broad.add(face)
+  for (const patch of patches) {
+    if (!patch.shell) continue
+    let whole = true
+    for (const face of patch.shell.faces) {
+      if (free(face) && !relief.index.search(triangleBounds(face), () => true)) broad.add(face)
+      else whole = false
+    }
+    if (whole) intact.add(patch)
   }
   if (!patchy) for (const { face, level, bounds: b } of relief.panels) {
     if (!level || face.kind !== 'rock' || !free(face)) continue
@@ -263,33 +290,44 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
     return match
   }
 
+  // Without panels or tunnels the host and excavated columns coincide.
+  // Use the same fitted plane (not barycentric interpolation) as column().
+  const contact = patchy && !cuts.length && !relief.panels.length ? (p: PointMm): Contact | undefined => {
+    if (!overlaps(boundsMm, pointBounds(p))) return
+    const patch = patchAt(p)
+    if (!patch) return
+    const topElevationMm = grid.surfaceLevel(p)
+    if (!patch.suspendedAt(p, topElevationMm)) return
+    const tri = patch.shell?.faceAt(p)
+    const bottomElevationMm = tri ? heightOn(tri)(p) : grid.surfacePlane(p, patch)(p)
+    return { topElevationMm, bottomElevationMm, bottomEntityId: patch.areaId }
+  } : undefined
+
   // A vertical line crosses the oriented panels in height order. Coplanar
   // neighbours can both own a station edge; emit its transition only once.
   function column(p: PointMm, stage: 'host' | 'excavated' = 'excavated'): BedSpan[] {
     if (!overlaps(boundsMm, pointBounds(p))) return []
     const patch = patchAt(p)
     if (patchy && !patch && !relief.panels.length) return []
-    const { xs, ys } = grid
-    const col = gridCell(xs, p.x), row = gridCell(ys, p.y)
-    const lower = (p.y - ys[row]) * (xs[col + 1] - xs[col]) >= (p.x - xs[col]) * (ys[row + 1] - ys[row])
-    const index = row * xs.length + col
-    const level = grid.plane(index, lower)
-    const owner = sample.areaAt(p)?.id ?? patch?.areaId
     const panels = relief.panels.length ? relief.at(p) : []
+    let level: Height | undefined
     let bottom: BedPlane | undefined
     if (patch) {
+      level = grid.surfacePlane(p)
       const tri = patch.shell?.faceAt(p)
-      const value = tri ? heightOn(tri) : grid.plane(index, lower, patch)
+      const value = tri ? heightOn(tri) : grid.surfacePlane(p, patch)
       bottom = { kind: patch.suspendedAt(p, level(p)) ? 'floating-rock' : 'rock',
         value, face: tri, entityId: patch.areaId, normal: tri ? normalOf(tri) : incline(p, value, -1) }
     }
     const solids: BedSpan[] = []
     let inside = true
+    let owner: Id | undefined
     for (const panel of panels) {
       const positive = panel.normal.z > 0
       if (inside !== positive) continue
       const { kind, cliffId, entityId } = panel.face
       const get = panel.level!
+      if (entityId === undefined) owner ??= sample.areaAt(p)?.id ?? patch?.areaId
       const end: BedPlane = { value: get, face: panel.face, normal: panel.normal, kind, entityId: entityId ?? owner, cliffId }
       if (positive) {
         if (bottom ? bottom.value(p) < get(p) - epsilonMm : !patchy) solids.push({ bottom, top: end })
@@ -297,15 +335,20 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
       inside = !inside
     }
     if (!panels.length && (!patchy || patch)) {
-      solids.push({ bottom, top: { value: level, kind: 'ground', entityId: owner, normal: incline(p, level, 1) } })
+      level ??= grid.surfacePlane(p)
+      const entityId = sample.areaAt(p)?.id ?? patch?.areaId
+      solids.push({ bottom, top: { value: level, kind: 'ground', entityId, normal: incline(p, level, 1) } })
     }
-    if (!cuts.length || stage === 'host') return solids
+    return !cuts.length || stage === 'host' ? solids : excavate(p, solids)
+  }
+
+  function excavate(p: PointMm, solids: BedSpan[]) {
     const active: Cavity[] = []
     cavityIndex.search(pointBounds(p), cut => {
       if (cut.ring.contains(p)) active.push(cut)
     })
     if (!active.length) return solids
-    active.sort((a, b) => a.bottom() - b.bottom() || a.top(p) - b.top(p))
+    if (active.length > 1) active.sort((a, b) => a.bottom() - b.bottom() || a.top(p) - b.top(p))
     const result: BedSpan[] = []
     // Subtract the union of voids from each finite/infinite rock interval.
     for (const span of solids) {
@@ -343,14 +386,17 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
       normal: plane.normal, ...(plane.entityId && { entityId: plane.entityId }), ...(plane.spaceId && { spaceId: plane.spaceId }) }
   }
 
+  const empty = { patches: [] as GroundPatch[], cuts: [] as Cavity[] }
   function candidates(bounds: BoundsMm) {
+    if (!patches.length && !cuts.length) return empty
     const localPatches: GroundPatch[] = [], localCuts: Cavity[] = []
-    patchIndex.search(bounds, item => { localPatches.push(item) })
-    cavityIndex.search(bounds, item => { localCuts.push(item) })
+    if (patches.length) patchIndex.search(bounds, item => { localPatches.push(item) })
+    if (cuts.length) cavityIndex.search(bounds, item => { localCuts.push(item) })
     return { patches: localPatches, cuts: localCuts }
   }
   function intersectsCavity(bounds: BoundsMm) {
     return cavityIndex.search(bounds, () => true)
   }
-  return { floor, boundsMm, low, high, grid, relief, broad, broadIndex, column, cuts, patches, patchy, sample, intervals, surface, candidates, patchAt, intersectsCavity }
+  return { floor, boundsMm, low, high, grid, relief, broad, broadIndex, intact, column, excavate, cuts, patches, patchy, sample,
+    intervals, surface, candidates, contact, patchAt, intersectsCavity }
 }

@@ -1,19 +1,28 @@
 import * as THREE from 'three'
 import { cloudDensity, cloudOffset, cloudSize, cloudSpanMm } from '@sceneweave/terrain'
-import { compileMaterials, releaseMaterial } from './material-link.js'
-import type { EnclosureV2, EnvironmentV2, PackRenderRecipe, resolveVisuals } from '@sceneweave/core'
+import { releaseMaterial } from './material-link.js'
+import { detailSamples } from './natural-samples.js'
+import { resolveMood, type EnclosureV2, type EnvironmentV2, type PackRenderRecipe, type resolveVisuals } from '@sceneweave/core'
 import type { ThreeQuality } from './prop-adapter.js'
-import { gradeShader, visualShader } from './visual-shader.js'
+import { bloomShader, gradeShader, visualShader } from './visual-shader.js'
 import { environmentSampler } from './environment-atlas.js'
 import { WarmHighlights } from './warm-highlights.js'
 import { StaticFrameCache, type StaticFramePlan } from './static-frame.js'
 import { configureOptics, mediumOptics, opticalUniforms } from './medium-optics.js'
 import { configureSky, mediumSky, skyUniforms } from './medium-sky.js'
 import { MediumTransparency } from './medium-transparent.js'
-import { passBudget } from './adaptive-quality.js'
+import { A4_LOOK_CALIBRATIONS, MAX_PORTAL_SLOTS, PORTAL_RECORDS_PER_SLOT,
+  type A4LookCalibration, type A4WarmupJob, type PortalUniformBuffers } from './a4-contract.js'
+import { warmA4Programs } from './a4-warmup.js'
+import { aoTaps, aoWeights, DualScaleAoPass } from './dual-scale-ao.js'
+import { captureIndirect, restoreDetailHooks, stageIndirectCapture } from './indirect-capture.js'
 
 export function requiresMediumPass(env: EnvironmentV2, items?: readonly EnclosureV2[]) {
   return env.globalWaterLevelMm !== undefined || !!env.sky || !!env.landscape || !!items?.some(item => item.sealMedium)
+}
+
+function luminance({ r, g, b }: THREE.Color) {
+  return .2126 * r + .7152 * g + .0722 * b
 }
 
 const noiseSize = 32
@@ -110,7 +119,7 @@ const fragmentShader = /* glsl */`
     vec3 sky = fallback;
     if (swMoon.w > .0) {
       float d = length(swMoon.xyz - reflected) / max(.025, swMoon.w);
-      sky += swMoonColor * (.78 * exp(-1.08 * d*d) + .13 * exp(-.075 * d*d));
+      sky += swMoonColor * (.32 * exp(-1.08 * d*d) + .035 * exp(-.075 * d*d));
     }
     if (!swReflectScene || reflected.y < .012) return sky;
     vec4 origin = swWorldToClip * vec4(p, 1.0);
@@ -229,9 +238,10 @@ const fragmentShader = /* glsl */`
   void main() {
     vec4 color = texture(sceneColor, fogUV);
     float z = viewDepth(fogUV);
+    bool sky = textureLod(sceneDepth, fogUV, 0.0).r >= 1.0;
     if (!prefiltered) {
+      color = resolveIndirect(color, z, sky);
       if (lens.z > 0.0) color.rgb = focusColor(color.rgb, z);
-      color.rgb = ambientContact(color.rgb, z);
     }
     #ifdef CACHE_BACKGROUND
     gl_FragDepth = texture(sceneDepth, fogUV).r;
@@ -239,12 +249,13 @@ const fragmentShader = /* glsl */`
     return;
     #endif
     if (glow > 0.0) color.rgb += softGlow();
+    #ifndef SW_SPATIAL
     if (warmBloom > 0.0) color.rgb += warmScatter();
+    #endif
     color.rgb = paintLight(underCloud(color.rgb, z), z);
     #ifdef SW_SPATIAL
     float distanceM = z * length(fogRay);
     vec3 ray = normalize(fogRay);
-    bool sky = textureLod(sceneDepth, fogUV, 0.0).r >= 1.0;
     color.rgb = sky ? swDome(color.rgb, ray) : swIlluminated(color.rgb, swEye + ray * distanceM);
     color.rgb = swLowClouds(color.rgb, ray, distanceM);
     #endif
@@ -253,10 +264,11 @@ const fragmentShader = /* glsl */`
     if (sunScatter.r > 0.0) color.rgb += sunlight(z);
     #ifdef SW_SPATIAL
     SwPath path = swTransport(ray, distanceM, sky);
-    gl_FragColor = vec4(path.light + path.through * color.rgb, color.a);
+    gl_FragColor = vec4(path.light + path.through * color.rgb, max(color.a, path.coverage));
     gl_FragDepth = textureLod(sceneDepth, fogUV, 0.0).r;
     #else
-    gl_FragColor = color;
+    vec4 portals = swPortals(eye + vec3(0.0, datum, 0.0), normalize(fogRay), 0.0, z * length(fogRay), !sky);
+    gl_FragColor = vec4(color.rgb + portals.rgb, 1.0);
     #include <tonemapping_fragment>
     gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
     if (vignette) {
@@ -279,8 +291,10 @@ const displayShader = /* glsl */ `
   out vec4 pixel;
   #define gl_FragColor pixel
   ${gradeShader}
+  ${bloomShader}
   void main() {
-    gl_FragColor = texture(composedColor, fogUV);
+    gl_FragColor = vec4(texture(composedColor, fogUV).rgb, 1.0);
+    if (warmBloom > 0.0) gl_FragColor.rgb += warmScatter();
     #include <tonemapping_fragment>
     gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
     if (vignette) {
@@ -298,6 +312,12 @@ const qualityBudgets = {
 
 type Visuals = ReturnType<typeof resolveVisuals>
 interface VisualFrame {
+  look?: EnvironmentV2['lookStyle']
+  lookGrade?: THREE.Vector3
+  interior?: boolean
+  waterLight?: THREE.Color
+  skyFill?: THREE.Color
+  portals?: PortalUniformBuffers
   worldScene?: THREE.Scene
   environment?: EnvironmentV2
   enclosures?: readonly EnclosureV2[]
@@ -356,9 +376,18 @@ export class SceneVisualPass {
     vignette: { value: false },
     glow: { value: 0 },
     occlusionTaps: { value: 0 },
-    occlusionWeight: { value: 0 },
-    coolAmbient: { value: new THREE.Color() },
-    warmSun: { value: new THREE.Color() },
+    swObscurance: { value: null as THREE.Texture | null },
+    swAoWeights: { value: new THREE.Vector3() },
+    swLookGrade: { value: new THREE.Vector3(0, 1, 1) },
+    swShadowLift: { value: new THREE.Vector3() },
+    swPortalData: { value: new Float32Array(MAX_PORTAL_SLOTS * PORTAL_RECORDS_PER_SLOT * 4) },
+    swPortalCount: { value: 0 },
+    swPortalSteps: { value: 4 },
+    swPortalGain: { value: 0 },
+    swPortalGrazing: { value: 0 },
+    shaftBounds: { value: new THREE.Vector3() },
+    shaftSteps: { value: 0 },
+    shaftBias: { value: 0 },
     pixelStep: { value: new THREE.Vector2() },
     viewSlope: { value: new THREE.Vector2() },
     warmHighlights: { value: null as THREE.Texture | null },
@@ -383,6 +412,7 @@ export class SceneVisualPass {
     defines: { CACHE_BACKGROUND: 1 }, glslVersion: THREE.GLSL3, toneMapped: false,
     depthFunc: THREE.AlwaysDepth, depthWrite: true, blending: THREE.NoBlending,
   })
+  readonly ao = new DualScaleAoPass(this.geometry)
   private readonly highlights = new WarmHighlights(this.geometry)
   private readonly optical = opticalUniforms()
   private readonly sky = skyUniforms()
@@ -400,6 +430,8 @@ export class SceneVisualPass {
     name: 'spatial-display', uniforms: {
       composedColor: { value: null as THREE.Texture | null },
       grade: this.uniforms.grade, vignette: this.uniforms.vignette,
+      swLookGrade: this.uniforms.swLookGrade, swShadowLift: this.uniforms.swShadowLift,
+      warmBloom: this.uniforms.warmBloom, warmHighlights: this.uniforms.warmHighlights,
     },
     vertexShader: `out vec2 fogUV;
       void main() {
@@ -409,7 +441,8 @@ export class SceneVisualPass {
     fragmentShader: displayShader, glslVersion: THREE.GLSL3,
     depthTest: false, depthWrite: false, blending: THREE.NoBlending,
   })
-  private readonly transparency = new MediumTransparency(this.optical)
+  private readonly captureScope = {}
+  private readonly transparency: MediumTransparency
   readonly cache = new StaticFrameCache(this.geometry)
   private readonly camera = new THREE.Camera()
   private readonly samples: number
@@ -431,11 +464,20 @@ export class SceneVisualPass {
     const bytes = this.hdr ? 12 : 8
     return (rt ? rt.width * rt.height * bytes * (1 + rt.samples) : 0)
       + (this.composed ? this.composed.width * this.composed.height * bytes : 0)
-      + this.highlights.bytes + this.cache.bytes
+      + this.highlights.bytes + this.cache.bytes + this.ao.bytes
+  }
+
+  clearPortals() {
+    this.uniforms.swPortalData.value.fill(0)
+    this.uniforms.swPortalCount.value = 0
   }
 
   resetHistory() {
+    this.clearPortals()
     this.cache.invalidate(true)
+    this.ao.release()
+    this.aoSamples = this.uniforms.occlusionTaps.value = 0
+    this.uniforms.swObscurance.value = null
     this.highlights.release()
     this.uniforms.warmHighlights.value = null
   }
@@ -466,15 +508,32 @@ export class SceneVisualPass {
     this.medium.add(medium)
     this.display.add(display)
     this.hdr = SceneVisualPass.supported(renderer)
+    this.transparency = new MediumTransparency(this.optical, this.hdr ? this.captureScope : undefined)
     const gl = renderer.getContext() as WebGL2RenderingContext
     const samples = this.hdr ? gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES) as Int32Array | null : null
     this.samples = samples ? Math.max(0, ...Array.from(samples).filter(count => count <= 4)) : 0
   }
 
+  private warm(renderer: THREE.WebGLRenderer, jobs: A4WarmupJob[]) {
+    if (this.hdr) jobs.push(this.ao.warmup, this.highlights.warmup)
+    return warmA4Programs(renderer, jobs) ?? Promise.resolve()
+  }
+
   prepare(renderer: THREE.WebGLRenderer) {
-    if (renderer.extensions.has('KHR_parallel_shader_compile')) return Promise.all([
-      compileMaterials(renderer, this.scene, this.camera), compileMaterials(renderer, this.bakeScene, this.camera),
-    ])
+    const jobs: A4WarmupJob[] = [{ scene: this.scene, camera: this.camera, target: 'screen' }]
+    if (this.hdr) jobs.push({ scene: this.bakeScene, camera: this.camera, target: 'RGBA16F' })
+    return this.warm(renderer, jobs)
+  }
+
+  finishStaging() { restoreDetailHooks(this.captureScope) }
+
+  stageOpaque(root: THREE.Object3D) {
+    if (this.hdr) stageIndirectCapture(root, this.captureScope)
+  }
+
+  stageMaterials(root: THREE.Object3D, env?: EnvironmentV2, shells?: readonly EnclosureV2[]) {
+    if (env) this.stageMedium(root, env, shells ?? [])
+    else this.stageOpaque(root)
   }
 
   // Treat missing staging information conservatively. The real draw also
@@ -494,23 +553,47 @@ export class SceneVisualPass {
   }
 
   prepareMedium(renderer: THREE.WebGLRenderer, world: THREE.Scene) {
-    if (renderer.extensions.has('KHR_parallel_shader_compile')) {
-      // The compositor and particles write linear color. Only the display
-      // material writes to the screen. Compiling all three on the default
-      // framebuffer creates a second set of variants on the first real draw.
-      const jobs = [compileMaterials(renderer, this.display, this.camera)]
-      const target = new THREE.WebGLRenderTarget(1, 1)
-      const previous = renderer.getRenderTarget()
-      try {
-        renderer.setRenderTarget(target)
-        jobs.push(compileMaterials(renderer, this.medium, this.camera))
-        if (this.optical.swOcean.value.x) jobs.push(this.transparency.prepareBubbles(renderer, this.camera, world))
-      } finally {
-        renderer.setRenderTarget(previous)
-        target.dispose()
+    const target = this.hdr ? 'RGBA16F' : 'RGBA8'
+    const jobs: A4WarmupJob[] = [
+      { scene: this.display, camera: this.camera, target: 'screen' },
+      { scene: this.medium, camera: this.camera, target },
+    ]
+    if (this.optical.swOcean.value.x) jobs.push(this.transparency.bubbleJob(this.camera, world, target))
+    return this.warm(renderer, jobs)
+  }
+
+  private configureAtmosphere(frame: VisualFrame, cal: A4LookCalibration | undefined, graded: boolean) {
+    const { swAerial, swSun, swSkyFill, swAir } = this.optical
+    const { min, max } = frame.bounds
+    const aerial = (cal ?? A4_LOOK_CALIBRATIONS.miniature).aerial
+    swAerial.value.set(min.y, Math.max(6, max.y - min.y), aerial.midWeight, aerial.verticalVariation)
+    const fill = frame.skyFill ?? swAir.value
+    swSkyFill.value.copy(fill)
+    if (!cal || !frame.environment?.sky) return 1
+
+    const { smoothstep, lerp } = THREE.MathUtils
+    const visibleSun = frame.sun.visible ? this.sky.swSkyBody.value.x : 0
+    const day = visibleSun * smoothstep(swSun.value.y, .50, .70)
+    if (day === 1) return day
+    const airY = luminance(swAir.value), fillY = luminance(fill)
+    const dark = 1 - smoothstep(airY, .30, .60)
+    // Match only the atmospheric copy. The hemisphere stays in scene-linear HDR.
+    if (fillY > 1e-6) swSkyFill.value.multiplyScalar(airY / fillY)
+    else swSkyFill.value.copy(swAir.value)
+    swSkyFill.value.lerp(fill, day)
+    const { dusk, night } = aerial
+    swAerial.value.z = lerp(lerp(dusk.midWeight, night.midWeight, dark), aerial.midWeight, day)
+    swAerial.value.w = lerp(lerp(dusk.verticalVariation, night.verticalVariation, dark), aerial.verticalVariation, day)
+    if (graded && !frame.interior) {
+      const shadow = this.uniforms.swShadowLift.value
+      if (resolveMood(frame.environment) === 'warm') shadow.y = cal.warmToe * (1 - day) * (1 - dark)
+      if (cal.nightShadow) {
+        const weight = dark * (1 - day)
+        shadow.x = lerp(cal.shadowLiftStrength, cal.nightShadow.lift, weight)
+        shadow.z = cal.nightShadow.strength * weight
       }
-      return Promise.all(jobs)
     }
+    return day
   }
 
   render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: VisualFrame, drawScene: () => void): void {
@@ -547,41 +630,81 @@ export class SceneVisualPass {
       this.displayMaterial.uniforms.composedColor.value = null
       this.transparency.reset()
     }
-    const phase = this.cache.step(spatial || !this.hdr ? undefined : frame.stationary, captureWidth, captureHeight)
+    this.uniforms.sceneColor.value = this.target.texture
+    this.uniforms.sceneDepth.value = this.target.depthTexture
+    const look = frame.look ?? frame.environment?.lookStyle
+    const cal = look ? A4_LOOK_CALIBRATIONS[look] : undefined
+    const weights = aoWeights(frame.grade?.ambientOcclusion ?? 0, cal, frame.interior)
+    this.uniforms.swAoWeights.value.set(...weights)
+    this.uniforms.swLookGrade.value.set(0, 1, 1)
+    const graded = !!cal && frame.environment?.visuals3D?.color?.enabled !== false
+    if (graded && frame.lookGrade) {
+      const grade = this.uniforms.swLookGrade.value.copy(frame.lookGrade)
+      if (frame.interior) grade.z = 1
+    }
+    this.uniforms.swShadowLift.value.set(graded ? cal.shadowLiftStrength : 0, 0, 0)
+    const neighbours = frame.allowNeighbourSamples && !frame.fast
+    const phase = this.cache.step(spatial || !this.hdr || !neighbours ? undefined : frame.stationary, captureWidth, captureHeight,
+      [look, ...weights, frame.quality, frame.budgetScale, frame.sun.intensity.toFixed(3), frame.sun.color.getHex(), frame.sun.shadow.intensity,
+        frame.settings.focus.blur, frame.settings.focus.distance, frame.settings.focus.width].join('/'))
     const steps = Math.max(3, Math.round(budget.steps * THREE.MathUtils.clamp(frame.budgetScale ?? 1, .4, 1)))
     const scene = frame.worldScene, fog = scene?.fog ?? null
+    let day = 1
     try {
       if (spatial && scene && frame.environment) {
         configureOptics(this.optical, frame.environment, frame.enclosures ?? [], camera, captureWidth, captureHeight,
           frame.sun, frame.elapsed, frame.color, fog)
         this.configureMedium(this.optical.swCount.value === 0, this.optical.swOcean.value.x === 0)
-        configureSky(this.sky, frame.environment)
+        configureSky(this.sky, frame.environment, renderer.toneMappingExposure)
+        const u = this.optical
+        day = this.configureAtmosphere(frame, cal, graded)
+        if (this.sky.swMoon.value.w > 0 && !this.sky.swSkyBody.value.x) {
+          const moon = this.sky.swMoon.value
+          u.swForward.value.set(moon.x, moon.y, moon.z)
+          u.swBeamColor.value.copy(this.sky.swMoonColor.value).multiplyScalar(.28)
+        } else {
+          u.swForward.value.copy(u.swSun.value)
+          u.swBeamColor.value.copy(u.swLight.value).multiplyScalar(this.sky.swSkyBody.value.x)
+        }
+        if (frame.waterLight && frame.environment.globalWaterLevelMm !== undefined) u.swLight.value.copy(frame.waterLight)
         this.swWorldToClip.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
         this.swReflectScene.value = frame.allowNeighbourSamples && !frame.fast && frame.environment.globalWaterLevelMm !== undefined
           && (frame.budgetScale ?? 1) >= .7 && frame.quality === 'high'
         this.optical.swQuality.value = THREE.MathUtils.clamp((frame.budgetScale ?? 1) * (frame.fast ? .5 : 1), .3, 1)
         scene.fog = null
       }
-      const draw = () => this.compose(renderer, camera, frame, drawScene, phase, width, height, captureWidth, captureHeight, steps)
+      const draw = () => this.compose(renderer, camera, frame, drawScene, phase, width, height, captureWidth, captureHeight, steps, day)
       // Spatial water is drawn with the other transparent surfaces. Delay its
       // mirror until the main camera has populated the complete sun depth map.
       if (frame.reflect && !spatial) frame.reflect(draw, phase === 'reuse')
       else draw()
     } finally {
+      this.finishStaging()
       if (spatial && scene) scene.fog = fog
     }
   }
 
   private compose(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: VisualFrame, drawScene: () => void,
-    phase: ReturnType<StaticFrameCache['step']>, width: number, height: number, captureWidth: number, captureHeight: number, steps: number) {
+    phase: ReturnType<StaticFrameCache['step']>, width: number, height: number, captureWidth: number, captureHeight: number,
+    steps: number, day: number) {
     if (!this.target) return
     const original = renderer.getRenderTarget()
+    const allowNeighbourSamples = frame.allowNeighbourSamples && !frame.fast
+    const taps = aoTaps(frame.quality, frame.budgetScale)
+    this.aoSamples = this.hdr && phase !== 'reuse' && allowNeighbourSamples && frame.grade?.ambientOcclusion
+      ? taps[0] + taps[1] : 0
+    const signed = this.aoSamples > 0
+    const scene = frame.worldScene ?? frame.stationary?.scene
     if (phase !== 'reuse') {
       try {
         renderer.setRenderTarget(this.target)
-        if (phase === 'bake') this.cache.drawStatic(frame.stationary!, renderer, camera)
-        else if (this.composed && frame.worldScene) this.transparency.drawOpaque(frame.worldScene, drawScene)
-        else drawScene()
+        captureIndirect(this.captureScope, signed, () => {
+          if (phase === 'bake') {
+            if (signed) this.stageOpaque(frame.stationary!.scene)
+            this.cache.drawStatic(frame.stationary!, renderer, camera)
+          } else if (scene && (this.composed || signed)) this.transparency.drawOpaque(scene, drawScene, !!this.composed)
+          else drawScene()
+        })
         this.sceneCalls = this.opaqueCalls = renderer.info.render.calls
         this.sceneTriangles = this.opaqueTriangles = renderer.info.render.triangles
       } finally {
@@ -589,6 +712,17 @@ export class SceneVisualPass {
       }
     }
 
+    const portals = frame.portals
+    this.clearPortals()
+    if (portals?.swPortalCount) {
+      const data = portals.swPortalData
+      if (data instanceof Float32Array) this.uniforms.swPortalData.value.set(data)
+      else data.forEach((record, i) => record.toArray(this.uniforms.swPortalData.value, 4 * i))
+      this.uniforms.swPortalCount.value = portals.swPortalCount
+      this.uniforms.swPortalSteps.value = frame.quality === 'high' ? 4 : 3
+      this.uniforms.swPortalGain.value = portals.swPortalGain
+      this.uniforms.swPortalGrazing.value = portals.swPortalGrazing
+    }
     const { min, max } = frame.bounds
     this.uniforms.clipToView.value.copy(camera.projectionMatrixInverse)
     this.uniforms.viewToWorld.value.setFromMatrix4(camera.matrixWorld)
@@ -612,7 +746,7 @@ export class SceneVisualPass {
     this.uniforms.localMap.value = frame.atlas?.texture ?? null
     this.uniforms.localLamps.value = field?.light ? frame.settings.light.lamps / 100 : 0
     const { air, focus, color } = frame.settings
-    const { wind, sun, focusDistance, allowNeighbourSamples } = frame
+    const { wind, sun, focusDistance } = frame
     const dx = frame.elapsed * (wind ? wind.x * 0.51 / 67 : 0.0068)
     const dy = frame.elapsed * (wind ? wind.y * 0.51 / 48 : -0.0047)
     this.uniforms.drift.value.set(dx % 1, dy % 1)
@@ -627,17 +761,44 @@ export class SceneVisualPass {
       allowNeighbourSamples ? focus.blur * 0.000125 : 0)
     this.uniforms.grade.value.set(color.warmth / 100, color.saturation / 100, color.contrast / 100)
     this.uniforms.glow.value = allowNeighbourSamples ? color.glow / 100 : 0
-    const grade = frame.grade
     this.uniforms.prefiltered.value = false
     this.uniforms.pixelStep.value.set(1 / captureWidth, 1 / captureHeight)
     this.uniforms.viewSlope.value.set(1 / camera.projectionMatrix.elements[0], 1 / camera.projectionMatrix.elements[5])
-    this.uniforms.occlusionTaps.value = allowNeighbourSamples && grade?.ambientOcclusion
-      ? Math.min(frame.quality === 'high' ? 18 : 8, passBudget(frame.budgetScale).ao) : 0
-    this.aoSamples = phase === 'reuse' ? 0 : this.uniforms.occlusionTaps.value
-    this.uniforms.occlusionWeight.value = grade?.ambientOcclusion ?? 0
-    if (grade) {
-      this.uniforms.coolAmbient.value.set(grade.coolAmbient)
-      this.uniforms.warmSun.value.set(grade.warmSun)
+    this.uniforms.occlusionTaps.value = this.aoSamples
+    this.uniforms.swObscurance.value = null
+    if (signed) {
+      this.uniforms.swObscurance.value = this.ao.render(renderer, this.target, camera, taps)
+      this.sceneCalls++
+      this.sceneTriangles++
+    }
+    let resolved = this.target
+    if (phase === 'live' && signed && !this.composed && scene && this.transparency.hasTransparent) {
+      // Reuse the legacy background pair for opaque resolve. The signed
+      // texture is never a blending destination, including for particles.
+      resolved = this.cache.filter(renderer, captureWidth, captureHeight, () => renderer.render(this.bakeScene, this.camera))
+      this.sceneCalls++
+      this.sceneTriangles++
+      this.uniforms.prefiltered.value = true
+      this.uniforms.sceneColor.value = resolved.texture
+      this.uniforms.sceneDepth.value = resolved.depthTexture
+      const shadows = renderer.shadowMap
+      const { autoUpdate, needsUpdate } = shadows
+      try {
+        shadows.autoUpdate = shadows.needsUpdate = false
+        renderer.setRenderTarget(resolved)
+        frame.bindOpaqueCapture?.(this.target)
+        if (this.transparency.drawTransparent(scene, renderer, camera, 0, frame.elapsed, captureHeight)) {
+          this.transparentCalls = renderer.info.render.calls
+          this.transparentTriangles = renderer.info.render.triangles
+          this.sceneCalls += this.transparentCalls
+          this.sceneTriangles += this.transparentTriangles
+        }
+      } finally {
+        frame.bindOpaqueCapture?.()
+        shadows.autoUpdate = autoUpdate
+        shadows.needsUpdate = needsUpdate
+        renderer.setRenderTarget(original)
+      }
     }
     if (phase === 'bake') {
       // A bake may render depth with moving casters hidden. The next live
@@ -655,19 +816,32 @@ export class SceneVisualPass {
     }
     const bloom = this.hdr && allowNeighbourSamples && frame.light ? frame.light.halo * (frame.windowGlow ?? 0) : 0
     this.uniforms.warmBloom.value = bloom
-    if (bloom > 0 && frame.light) {
-      this.uniforms.warmHighlights.value = this.highlights.render(renderer, this.target, frame.light.warmTint)
+    this.uniforms.warmHighlights.value = null
+    const reduceHighlights = (source: THREE.WebGLRenderTarget, spatial: boolean) => {
+      if (bloom <= 0 || !frame.light) return
+      this.uniforms.warmHighlights.value = this.highlights.render(renderer, source, frame.light.warmTint, spatial)
       this.sceneCalls++
       this.sceneTriangles++
-    } else this.uniforms.warmHighlights.value = null
+    }
     this.uniforms.datum.value = frame.datum
     const depth = renderer.shadowMap.enabled && sun.castShadow ? sun.shadow.map?.depthTexture : null
-    this.uniforms.sunDepth.value = depth?.compareFunction != null ? depth : null
+    const valid = phase === 'live' && sun.visible && sun.intensity > 0 && !sun.shadow.needsUpdate && !renderer.shadowMap.needsUpdate
+      && (depth?.compareFunction === THREE.LessEqualCompare || depth?.compareFunction === THREE.GreaterEqualCompare)
+      && sun.shadow.matrix.elements.every(Number.isFinite)
+    this.uniforms.sunDepth.value = valid ? depth : null
+    this.uniforms.shaftBias.value = depth?.compareFunction === THREE.GreaterEqualCompare ? -sun.shadow.bias : sun.shadow.bias
+    this.uniforms.shaftSteps.value = frame.quality === 'high' ? 12 : 7
+    const h = Math.max(6, max.y - min.y)
+    const diagonal = Math.hypot(max.x - min.x, max.y - min.y, max.z - min.z)
+    this.uniforms.shaftBounds.value.set(min.y - frame.datum - Math.max(1, .04 * h),
+      max.y - frame.datum + Math.max(3, .12 * h), THREE.MathUtils.clamp(.65 * diagonal + .20 * focusDistance, 26, 110))
     this.uniforms.worldToSun.value.copy(sun.shadow.matrix)
     this.uniforms.cloudUV.value.w = 0
     if (air.clouds && sun.intensity > 0) {
       if (!this.clouds) {
-        const tex = this.clouds = new THREE.DataTexture(cloudDensity(), cloudSize, cloudSize, THREE.RedFormat)
+        const samples = detailSamples?.clouds
+        const data = samples?.length === cloudSize ** 2 ? samples : cloudDensity()
+        const tex = this.clouds = new THREE.DataTexture(data, cloudSize, cloudSize, THREE.RedFormat)
         tex.wrapS = tex.wrapT = THREE.RepeatWrapping
         tex.magFilter = tex.minFilter = THREE.LinearFilter
         tex.needsUpdate = true
@@ -679,9 +853,16 @@ export class SceneVisualPass {
       this.uniforms.cloudUV.value.set(offset.x / 1000, offset.y / 1000, 1000 / cloudSpanMm,
         air.clouds / 100 * Math.min(1, sun.intensity / 1.1))
     }
+    const authoredAir = frame.environment?.visuals3D?.air
+    const intensity = Math.max(0, sun.intensity)
+    const shaftIntensity = day < 1 && authoredAir?.shafts === undefined
+      ? THREE.MathUtils.lerp(2 * intensity / (2 + intensity), intensity, day) : intensity
+    const shaftsEnabled = this.uniforms.sunDepth.value && authoredAir?.enabled !== false && authoredAir?.shafts !== 0
+      && (!this.composed || !frame.environment?.sky || this.sky.swSkyBody.value.x > 0)
     this.uniforms.sunScatter.value.copy(sun.color).multiplyScalar(
-      this.uniforms.sunDepth.value ? air.shafts * 0.00074 * sun.intensity * sun.shadow.intensity : 0)
+      shaftsEnabled ? air.shafts * 0.00074 * shaftIntensity * sun.shadow.intensity : 0)
     if (!this.composed || !frame.worldScene) {
+      reduceHighlights(resolved, false)
       renderer.render(this.scene, this.camera)
       return
     }
@@ -713,11 +894,14 @@ export class SceneVisualPass {
       renderer.setRenderTarget(original)
       frame.bindOpaqueCapture?.()
     }
+    reduceHighlights(this.composed, true)
     renderer.render(this.display, this.camera)
   }
 
   dispose(): void {
+    this.finishStaging()
     this.cache.dispose()
+    this.ao.dispose()
     this.highlights.dispose()
     releaseMaterial(this.bakeMaterial)
     releaseMaterial(this.mediumMaterial)

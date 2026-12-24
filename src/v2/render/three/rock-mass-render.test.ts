@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBlankWorld, filterSceneForAudience, filterWorldForAudience, parseWorldBlueprint,
   type Audience, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import { createFantasyMedievalPack } from '@sceneweave/pack-fantasy-medieval'
-import { compileRockMassPlan, planEdgeEcology, prepareSpatialScene, type EdgeEcologyPlanV3, type EdgeRunoffV3,
+import { A4_PORTAL_USERDATA_KEY, compileRockMassPlan, extractExcavationApertures, geologyForView,
+  planEdgeEcology, prepareSpatialScene, type EdgeEcologyPlanV3, type EdgeRunoffV3,
   type RockMassInstanceV3 } from '@sceneweave/terrain'
 import { resolvePickHits3D, SceneweaveThreeEngine } from './engine.js'
 import * as archetypes from './rock-archetypes.js'
@@ -18,6 +19,7 @@ import { makePackResolver } from './pack-context.js'
 import * as rockSurface from './rock-surface.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { SceneVisualPass } from './volumetric-fog.js'
+import { A4_INSTANCE_SKY_VIS_ATTR, A4_SKY_VIS_ATTR } from './a4-contract.js'
 
 vi.mock('three', async importOriginal => ({ ...await importOriginal<typeof THREE>(), WebGLRenderer: vi.fn() }))
 vi.mock('@sceneweave/terrain', async importOriginal => {
@@ -194,6 +196,62 @@ describe('mounted rock ecology', () => {
 })
 
 describe('instanced rock masses', () => {
+  it('shades exposed instance faces independently and excludes their own structural boxes', () => {
+    const view = filterWorldForAudience(createBlankWorld({ widthMm: 24000, heightMm: 18000 }), 'player')
+    const pack = createFantasyMedievalPack(), tracker = new ResourceTracker(), group = new THREE.Group()
+    const rocks = [6000,18000].map((x,i) => instance(view, {
+      id: 'pillar' + i, rotationRad: [0,0,0], positionMm: { x, y: 6000, elevationMm: 1000 },
+      proxyMm: { minX: x-1500, maxX: x+1500, minY: 4500, maxY: 7500, minElevationMm: 0, maxElevationMm: 3000 },
+    }))
+    const canopy = instance(view, { id: 'ledge', archetype: 'overhang-brow', rotationRad: [0,0,0],
+      positionMm: { x: 6000, y: 6000, elevationMm: 3800 },
+      proxyMm: { minX: 1000, maxX: 11000, minY: 1000, maxY: 11000, minElevationMm: 3300, maxElevationMm: 4300 } })
+    const material = tracker.trackMaterial(new THREE.MeshStandardMaterial())
+    try {
+      mountRockMasses(group,view,undefined,() => pack,tracker,'high','pure-3d',() => ({ material, repeat: [1,1] }),
+        { audience: view.audience, floorId: view.floor.id, instances: [...rocks,canopy], protections: [], rejectedCount: 0 })
+      const mesh = group.getObjectByName(rocks[0].archetype) as THREE.InstancedMesh
+      expect([...mesh.geometry.getAttribute(A4_INSTANCE_SKY_VIS_ATTR).array]).toEqual([0,128])
+    } finally { tracker.disposeAll(); pack.disposeTextures?.() }
+  })
+
+  it.each(['canyon-city','sky-island','cliff-fortress'])('keeps the complete %s player sky attributes under one MiB', name => {
+    const scene = publishedScene(name,'player')
+    const pack = createFantasyMedievalPack(), tracker = new ResourceTracker()
+    vi.spyOn(pack,'getSurfaceMaterial').mockReturnValue({ color: '#929295', roughness: .82, metalness: 0 })
+    let bytes = 0, instances = 0
+    try {
+      for (const view of scene.floors) {
+        if (view.floor.terrainDomain === 'none') continue
+        bindRockMassScene(view,scene)
+        const { group } = buildTerrain(view,pack,tracker,'pure-3d',false,undefined,'high')
+        expect(group.userData[A4_PORTAL_USERDATA_KEY]).toEqual(extractExcavationApertures(view,geologyForView(view),scene))
+        const stats = group.userData.swSkyVisStats
+        const attributes = new Set<THREE.BufferAttribute>()
+        group.traverse(node => {
+          if (!(node instanceof THREE.Mesh)) return
+          const geometry: THREE.BufferGeometry = node.geometry
+          for (const [key,attr] of Object.entries(geometry.attributes)) {
+            if (key !== A4_SKY_VIS_ATTR && !key.startsWith(A4_INSTANCE_SKY_VIS_ATTR)) continue
+            expect(attr.normalized).toBe(true)
+            expect(attr.itemSize).toBe(1)
+            expect(attr.array).toBeInstanceOf(Uint8Array)
+            attributes.add(attr as THREE.BufferAttribute)
+          }
+          if (node instanceof THREE.InstancedMesh && node.parent?.name === 'rock-masses') instances += node.count
+        })
+        const size = [...attributes].reduce((n,a) => n + a.array.byteLength,0)
+        expect(size).toBe(stats.receiverCount)
+        expect(stats.resolution).toBe(320)
+        expect(stats.triangleCount).toBeGreaterThan(50000)
+        bytes += size
+      }
+      expect(instances).toBeGreaterThan(0)
+      expect(bytes).toBeGreaterThan(instances)
+      expect(bytes).toBeLessThanOrEqual(1024 * 1024)
+    } finally { tracker.disposeAll(); pack.disposeTextures?.() }
+  }, 25000)
+
   it('preserves the unsplit Sky Island triangle allocation and matches each mounted host', () => {
     const scene = publishedScene('sky-island','player')
     const view = scene.floors.find(v => v.floor.terrainDomain === 'patches')!
@@ -277,6 +335,20 @@ describe('instanced rock masses', () => {
       expect(attach.mock.calls.map(([finish]) => finish)).toEqual([material, paint])
       expect(computeBounds).toHaveBeenCalledTimes(meshes.length)
       expect(meshes.every(m => m.geometry === box && m.frustumCulled && m.receiveShadow)).toBe(true)
+      const selected = new Set<THREE.InstancedBufferAttribute>()
+      const initial = box.getAttribute(A4_INSTANCE_SKY_VIS_ATTR)
+      for (const batch of meshes) {
+        const args = [{} as THREE.WebGLRenderer, new THREE.Scene(), new THREE.Camera(), box, material, new THREE.Group()] as const
+        batch.onBeforeRender(...args)
+        const attr = box.getAttribute(A4_INSTANCE_SKY_VIS_ATTR) as THREE.InstancedBufferAttribute
+        expect(attr).toBeInstanceOf(THREE.InstancedBufferAttribute)
+        expect(attr.normalized).toBe(true)
+        expect(attr.array.byteLength).toBe(batch.count)
+        selected.add(attr)
+        batch.onAfterRender(...args)
+        expect(box.getAttribute(A4_INSTANCE_SKY_VIS_ATTR)).toBe(initial)
+      }
+      expect(selected.size).toBe(meshes.length)
       expect([structures.material, debris.material, paintedBatch.material]).toEqual([material, material, paint])
       expect(paintedBatch.userData.rockMassHosts).toEqual([{ kind: 'escarpment', id: painted.hostId }])
       expect(material.vertexColors).toBe(true)

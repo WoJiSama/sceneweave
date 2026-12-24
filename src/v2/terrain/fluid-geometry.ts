@@ -55,25 +55,35 @@ function enclosingBounds<T>(items: readonly SpatialItem<T>[]): BoundsMm {
   return { x, y, width: maxX - x, height: maxY - y }
 }
 
-function buildNode<T>(items: SpatialItem<T>[]): SpatialNode<T> {
+function buildNode<T>(items: SpatialItem<T>[], sortedOnX?: boolean): SpatialNode<T> {
   const bounds = enclosingBounds(items)
   if (items.length <= 8) return { bounds, items }
   const horizontal = bounds.width >= bounds.height
-  items.sort(({ bounds: a }, { bounds: b }) => horizontal ? a.x + a.width / 2 - (b.x + b.width / 2) : a.y + a.height / 2 - (b.y + b.height / 2))
+  if (horizontal !== sortedOnX) {
+    items.sort(horizontal
+      ? ({ bounds: a }, { bounds: b }) => a.x + a.width / 2 - (b.x + b.width / 2)
+      : ({ bounds: a }, { bounds: b }) => a.y + a.height / 2 - (b.y + b.height / 2))
+  }
   const middle = Math.floor(items.length / 2)
-  return { bounds, left: buildNode(items.slice(0, middle)), right: buildNode(items.slice(middle)) }
+  return { bounds, left: buildNode(items.slice(0, middle), horizontal), right: buildNode(items.slice(middle), horizontal) }
+}
+
+// A terrain column can visit many leaves. Keep traversal order and early
+// exit semantics without allocating a closure for every visited leaf.
+function searchNode<T>(node: SpatialNode<T>, bounds: BoundsMm, visit: (value: T) => boolean | void): boolean {
+  if (!overlaps(bounds, node.bounds)) return false
+  if ('items' in node) {
+    for (const item of node.items) if (overlaps(bounds, item.bounds) && visit(item.value) === true) return true
+    return false
+  }
+  return searchNode(node.left, bounds, visit) || searchNode(node.right, bounds, visit)
 }
 
 export function spatialIndex<T>(items: readonly T[], boundsOf: (item: T) => BoundsMm) {
   const root = items.length ? buildNode(items.map(value => ({ value, bounds: boundsOf(value) }))) : undefined
 
   function search(bounds: BoundsMm, visit: (value: T) => boolean | void): boolean {
-    function scan(node: SpatialNode<T>): boolean {
-      if (!overlaps(bounds, node.bounds)) return false
-      if ('items' in node) return node.items.some(item => overlaps(bounds, item.bounds) && visit(item.value) === true)
-      return scan(node.left) || scan(node.right)
-    }
-    return root ? scan(root) : false
+    return root ? searchNode(root, bounds, visit) : false
   }
 
   function nearest<R extends { separationMm: number }>(point: PointMm, project: (value: T) => R | undefined, limitMm = Infinity): R | undefined {
@@ -138,15 +148,35 @@ export function fluidRing(points: PointMm[]) {
   const lengthMm = last ? last.distanceMm + last.lengthMm : 0
   const index = spatialIndex(edges, edge => edge.bounds)
 
+  // Repeated vertical column tests only need edges spanning this row.
+  // Small rings use the same loop directly. Build longer shoreline bins
+  // lazily so meshes used solely for clipping incur no extra storage.
+  let rows: FluidRingEdge[][] | undefined
+  const count = Math.min(64, Math.ceil(Math.sqrt(edges.length)))
+  const row = (y: number) => Math.max(0, Math.min(count - 1, Math.floor((y - bounds.y) * count / Math.max(1, bounds.height))))
+  function candidates(y: number) {
+    if (edges.length <= 8) return edges
+    if (!rows) {
+      rows = Array.from({ length: count }, () => [])
+      for (const edge of edges) {
+        const b = edge.bounds, end = row(b.y + b.height)
+        for (let i = row(b.y); i <= end; i++) rows[i].push(edge)
+      }
+    }
+    return rows[row(y)]
+  }
+
   function contains(point: PointMm, includeBoundary = true): boolean {
     if (!overlaps(bounds, pointBounds(point))) return false
     let inside = false
-    const boundary = index.search({ ...point, width: bounds.x + bounds.width - point.x, height: 0 }, ({ startMm: a, endMm: b, bounds: box }) => {
+    const right = point.x + (bounds.x + bounds.width - point.x)
+    for (const { startMm: a, endMm: b, bounds: box } of candidates(point.y)) {
+      if (box.x > right || point.x > box.x + box.width || box.y > point.y || point.y > box.y + box.height) continue
       const side = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x)
-      if (side === 0 && point.x >= box.x && point.x <= box.x + box.width) return true
+      if (side === 0 && point.x >= box.x && point.x <= box.x + box.width) return includeBoundary
       if ((a.y > point.y) !== (b.y > point.y) && (b.y > a.y ? side > 0 : side < 0)) inside = !inside
-    })
-    return boundary ? includeBoundary : inside
+    }
+    return inside
   }
 
   function cuts(span: FluidCenterlineSegmentMm, insert: (distance: number) => void) {

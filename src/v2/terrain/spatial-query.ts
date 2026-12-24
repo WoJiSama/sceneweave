@@ -1,5 +1,5 @@
 import {
-  compileEnclosures, isLayerHidden, sameJsonValue, type AudienceSceneV2, type BoundsMm, type EnvironmentV2, type Id, type PointMm,
+  compileEnclosures, isLayerHidden, type AudienceSceneV2, type BoundsMm, type EnvironmentV2, type Id, type PointMm,
   type SolidIntervalV2, type SpatialMediumV2, type SpatialNormalV2, type SpatialQueryOptionsV2, type SpatialQueryV2,
   type SpatialScopeV2, type SpatialSurfaceHitV2, type SpatialSurfaceKindV2, type SpatialTraceHitV2,
   type TracePurposeV2, type WorldPointMm, type WorldViewV2,
@@ -11,6 +11,7 @@ import { facetsOf, interpolateSpace, spatialSolids, surfaceBlocks, traceSolid } 
 import { capsuleSweep, type Contact } from './spatial-sweep.js'
 import { hasRockMassHosts } from './rock-mass-eligibility.js'
 import { compileRockMassPlan } from './rock-mass.js'
+import { projectionGeology, sameProjection } from './terrain-projection.js'
 
 const up = { x: 0, y: 0, z: 1 }
 const down = { x: 0, y: 0, z: -1 }
@@ -19,9 +20,13 @@ const inside = (z: number, span: SolidIntervalV2) => z > span.bottomElevationMm 
 const blockage = new Set<SpatialSurfaceKindV2>(['wall', 'prop', 'privacy-mask', 'glass'])
 const prepared = new WeakMap<AudienceSceneV2, AudienceSceneV2>()
 const originals = new WeakMap<AudienceSceneV2, AudienceSceneV2>()
-const cache = new WeakMap<AudienceSceneV2, Map<string, SpatialQueryV2>>()
-type SolidIndex = ReturnType<typeof spatialSolids>
-const previousIndex = new WeakMap<ReturnType<typeof compileGeology>, { inputs: unknown; index: SolidIndex }>()
+const projections = new WeakMap<WorldViewV2['floor'], WeakRef<AudienceSceneV2>>()
+interface QueryIndexes {
+  query?: SpatialQueryV2
+  solids?: ReturnType<typeof spatialSolids>
+  rocks?: ReturnType<typeof structuralRocks>
+}
+const cache = new WeakMap<AudienceSceneV2, Map<string, QueryIndexes>>()
 
 function structuralRocks(scene: AudienceSceneV2, views: readonly WorldViewV2[]) {
   const parts: Parameters<typeof facetsOf>[0][] = []
@@ -43,6 +48,21 @@ function structuralRocks(scene: AudienceSceneV2, views: readonly WorldViewV2[]) 
 export function prepareSpatialScene(input: AudienceSceneV2): AudienceSceneV2 {
   const previous = prepared.get(input)
   if (previous) return previous
+  // A floor reference only locates a candidate. Verify the complete ordered
+  // projection before sharing any preparation, including the spill targets.
+  const anchor = input.floors[0]?.floor
+  const candidate = anchor && projections.get(anchor)?.deref()
+  if (candidate) {
+    const raw = originals.get(candidate) ?? candidate
+    const matching = sameProjection(candidate, input) ? candidate : sameProjection(raw, input) ? raw : undefined
+    if (matching) {
+      const field = compileGeology(matching)
+      for (const view of input.floors) bindGeologyToView(view, field)
+      projectionGeology.set(input, field)
+      prepared.set(input, candidate)
+      return candidate
+    }
+  }
   const scene = resolveSupportedFloors(input)
   const geology = compileGeology(scene)
   let result = scene
@@ -59,11 +79,17 @@ export function prepareSpatialScene(input: AudienceSceneV2): AudienceSceneV2 {
         bindGeologyToView(withFalls, geology)
         return withFalls
       }) }
+      projectionGeology.set(result, geology)
     }
+    // The temporary world query excludes rock proxies. Only spills changed,
+    // and spatialSolids reads no spills. Keep its exact building/deck index.
+    const solids = cache.get(scene)?.get('spills')?.solids
+    if (solids) cache.set(result, new Map([['*', { solids }]]))
   }
   prepared.set(input, result)
   prepared.set(result, result)
   originals.set(result, input)
+  if (anchor) projections.set(anchor, new WeakRef(result))
   return result
 }
 
@@ -99,9 +125,9 @@ export function compileSpatialQuery(input: AudienceSceneV2, scope?: SpatialScope
 function buildQuery(scene: AudienceSceneV2, scope?: SpatialScopeV2, forSpills = false): SpatialQueryV2 {
   const all = !scope || scope.composition === 'world'
   const key = forSpills ? 'spills' : all ? '*' : 'floor:' + scope.activeFloorId
-  const queries = cache.get(scene) ?? new Map<string, SpatialQueryV2>()
-  const cached = queries.get(key)
-  if (cached) return cached
+  const queries = cache.get(scene) ?? new Map<string, QueryIndexes>()
+  const indexes: QueryIndexes = queries.get(key) ?? {}
+  if (indexes.query) return indexes.query
   if (scene.floors.some(v => v.audience !== scene.audience || v.sourceId !== scene.sourceId)) {
     throw new Error('空间查询不能跨工程或受众复用')
   }
@@ -130,28 +156,17 @@ function buildQuery(scene: AudienceSceneV2, scope?: SpatialScopeV2, forSpills = 
       && (!opt.floorId || item.floorId === opt.floorId || item.kind === 'privacy-mask'))
   // Match the same host scope as excavated terrain, including a hidden
   // support floor behind a single editing layer. Never walk on box tops.
-  let rockIndex: ReturnType<typeof structuralRocks> | undefined
   function rocks(bounds: BoundsMm, opt: SpatialQueryOptionsV2 | undefined,
     visit: (part: Parameters<typeof facetsOf>[0]) => void) {
     if (forSpills) return
-    rockIndex ??= structuralRocks(scene, scene.floors.filter(v => relevantHost(v.floor.id)))
-    rockIndex.search(bounds, part => {
+    indexes.rocks ??= structuralRocks(scene, scene.floors.filter(v => relevantHost(v.floor.id)))
+    indexes.rocks.search(bounds, part => {
       if (relevantHost(part.floorId, opt) && opt?.excludeEntityId !== part.entityId) visit(part)
     })
   }
   // A sky-only scene never pays to prepare all object footprints.
-  let index: SolidIndex | undefined
   function solids() {
-    if (index) return index
-    // Glass belongs to the analytic field. A new shell can intercept a
-    // spill or a ray without rebuilding every furniture collision volume.
-    const inputs = [masks, views.map(v => [v.floor, v.layers, v.rooms, v.buildings, v.walls,
-      v.excavations, v.props, v.paths, v.terrainAreas, v.derivedRelations])]
-    const last = previousIndex.get(geology)
-    if (last && sameJsonValue(last.inputs, inputs)) return index = last.index
-    index = spatialSolids(views, masks, geology)
-    previousIndex.set(geology, { inputs, index })
-    return index
+    return indexes.solids ??= spatialSolids(views, masks, geology)
   }
 
   function intervals(p: PointMm, options?: SpatialQueryOptionsV2) {
@@ -320,7 +335,8 @@ function buildQuery(scene: AudienceSceneV2, scope?: SpatialScopeV2, forSpills = 
       return { sealed, precipitation: covered ? 0 : 1, wind: 1, outdoorFog: 1 }
     },
   }
-  queries.set(key, query)
+  indexes.query = query
+  queries.set(key, indexes)
   cache.set(scene, queries)
   return query
 }

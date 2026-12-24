@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { requiresResolvedAlpha } from './indirect-capture.js'
 
 export interface StaticFramePlan {
   readonly key: string
@@ -28,7 +29,7 @@ function partitionFrame(plan: StaticFramePlan): Partition {
     if (node instanceof THREE.Light) return true
     const data = node.userData
     if (dynamic.has(node) || data.sceneweaveDynamic || data.windPennant || data.animators?.length ||
-      node instanceof THREE.Points || node instanceof THREE.SkinnedMesh ||
+      node instanceof THREE.Points || node instanceof THREE.SkinnedMesh || node instanceof THREE.Sprite || node instanceof THREE.Line ||
       node.parent === plan.scene && !fixedRoots.has(node)) {
       moving.push(node)
       return true
@@ -36,7 +37,8 @@ function partitionFrame(plan: StaticFramePlan): Partition {
     if (!node.visible) return false
     if (node instanceof THREE.Mesh) {
       const materials = Array.isArray(node.material) ? node.material : [node.material]
-      if (materials.some(m => m.userData.pulsing)) {
+      // Draw blended surfaces only after the opaque budget has been resolved.
+      if (materials.some(m => requiresResolvedAlpha(m) || m.userData.pulsing)) {
         moving.push(node)
         return true
       }
@@ -121,8 +123,8 @@ export class StaticFrameCache {
     this.copy.add(quad)
   }
 
-  step(plan: StaticFramePlan | undefined, width: number, height: number): StaticStep {
-    const key = plan && plan.key + '/' + width + 'x' + height
+  step(plan: StaticFramePlan | undefined, width: number, height: number, lightingKey = ''): StaticStep {
+    const key = plan && plan.key + '/' + lightingKey + '/' + width + 'x' + height
     if (!plan || !key || this.key !== key) {
       // Rebuild the stationary image at its new width before compositing.
       const resized = plan?.rebakeOnWidthChange && this.ready &&
@@ -159,6 +161,13 @@ export class StaticFrameCache {
   }
 
   bake(renderer: THREE.WebGLRenderer, width: number, height: number, paint: () => void) {
+    this.filter(renderer, width, height, paint)
+    this.captures++
+  }
+
+  /** A live legacy frame can borrow the same color/depth pair for the
+   * transparent draw. It is never reusable until a real static bake. */
+  filter(renderer: THREE.WebGLRenderer, width: number, height: number, paint: () => void) {
     this.background ??= new THREE.WebGLRenderTarget(width, height, {
       type: THREE.HalfFloatType, depthTexture: new THREE.DepthTexture(width, height),
     })
@@ -170,7 +179,7 @@ export class StaticFrameCache {
       paint()
       this.uniforms.fixedColor.value = target.texture
       this.uniforms.fixedDepth.value = target.depthTexture
-      this.captures++
+      return target
     } catch (error) {
       this.invalidate()
       throw error

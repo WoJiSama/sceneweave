@@ -25,6 +25,29 @@ interface Caster {
   matrix: THREE.Matrix4
 }
 
+function opaqueDepth(material: THREE.Material) {
+  return material instanceof THREE.MeshStandardMaterial && material.visible && !material.transparent &&
+    material.opacity === 1 && !material.wireframe && !material.displacementMap && !material.alphaMap &&
+    !material.alphaTest && !material.alphaHash && !material.alphaToCoverage && !material.clippingPlanes?.length
+}
+
+/** Only a complete, contiguous partition of the same depth finish may
+ * collapse to a single draw. Different colour maps don't affect opaque PCF
+ * depth. Never merge across alpha, clipping, displacement or side changes. */
+function uniformDepth(geometry: THREE.BufferGeometry, materials: THREE.Material[]) {
+  const { groups, drawRange } = geometry
+  if (groups.length < 2 || drawRange.start || drawRange.count !== Infinity) return
+  const first = materials[groups[0].materialIndex ?? 0]
+  let offset = 0
+  for (const group of groups) {
+    const material = materials[group.materialIndex ?? 0]
+    if (!opaqueDepth(material) || group.start !== offset || group.count % 3 ||
+      material.side !== first.side || material.shadowSide !== first.shadowSide) return
+    offset += group.count
+  }
+  if (offset === (geometry.index?.count ?? geometry.attributes.position?.count)) return first
+}
+
 // Bound the movement of a point on the mesh since the most recent depth
 // pass. Sub-texel motion accumulates until a new shadow is actually drawn.
 function moved(mesh: THREE.Mesh, previous: THREE.Matrix4, tolerance: number, matrix = mesh.matrixWorld) {
@@ -56,7 +79,60 @@ export class SunShadowCadence {
   private readonly ecologyWind = new THREE.Vector2()
   private readonly casters: Caster[] = []
   private readonly merged = new WeakMap<MergeMember, THREE.Matrix4>()
+  private readonly shadowBounds = new THREE.Box3()
   reuses = 0
+
+  /** Inside the renderer's PCF shadow callback, with the live batch masks
+   * and world matrices. Keep Three's own light-space sphere test. An extra
+   * box may exclude a long mesh only outside the entire light depth volume,
+   * even if the caster itself is invisible to both eye and mirror. */
+  drawShadowMap(lights: THREE.Light[], scene: THREE.Scene, camera: THREE.Camera, render: THREE.WebGLShadowMap['render']) {
+    const light = lights[0]
+    if (lights.length !== 1 || !(light instanceof THREE.DirectionalLight) || scene.overrideMaterial) {
+      return render(lights, scene, camera)
+    }
+    const { shadow } = light
+    if (!shadow.autoUpdate && !shadow.needsUpdate || shadow.getViewportCount() !== 1 ||
+      shadow.updateMatrices !== THREE.LightShadow.prototype.updateMatrices) return render(lights, scene, camera)
+    const layers = shadow.camera.layers.mask & ~1 ? shadow.camera.layers : camera.layers
+    const grouped = new Map<THREE.Mesh, THREE.Material[]>()
+    const hidden: THREE.Mesh[] = []
+    const previous = new Map<THREE.BufferGeometry, THREE.Mesh>()
+    // Three initializes the projection and depth convention on first use.
+    const frustum = shadow.map && shadow.getFrustum()
+    if (frustum) shadow.updateMatrices(light)
+    try {
+      scene.traverseVisible(mesh => {
+        if (!mesh.castShadow || !layers.test(mesh.layers) || !(mesh instanceof THREE.Mesh) || !mesh.frustumCulled ||
+          mesh.customDepthMaterial || mesh.customDistanceMaterial || mesh.morphTargetInfluences ||
+          mesh.onBeforeShadow !== THREE.Object3D.prototype.onBeforeShadow ||
+          mesh.onAfterShadow !== THREE.Object3D.prototype.onAfterShadow || mesh.userData.sceneweaveDynamic) return
+        const prototype = Object.getPrototypeOf(mesh)
+        if (prototype !== THREE.Mesh.prototype && prototype !== THREE.InstancedMesh.prototype) return
+        const { geometry, material } = mesh
+        if (geometry instanceof THREE.InstancedBufferGeometry) return
+        if (Array.isArray(material)) {
+          const depth = uniformDepth(geometry, material)
+          if (!depth) return
+          grouped.set(mesh, material)
+          mesh.material = depth
+        } else if (!opaqueDepth(material)) return
+        if (prototype !== THREE.Mesh.prototype || mesh.intersectsFrustum !== THREE.Mesh.prototype.intersectsFrustum) return
+        const box = geometry.boundingBox
+        const outside = frustum && box && geometry.attributes.position?.version === 0 &&
+          !frustum.intersectsBox(this.shadowBounds.copy(box).applyMatrix4(mesh.matrixWorld).expandByScalar(.01))
+        const prior = previous.get(geometry)
+        if (outside || prior && prior.material === mesh.material && prior.matrixWorld.equals(mesh.matrixWorld)) {
+          hidden.push(mesh)
+          mesh.castShadow = false
+        } else previous.set(geometry, mesh)
+      })
+      render(lights, scene, camera)
+    } finally {
+      for (const mesh of hidden) mesh.castShadow = true
+      for (const [mesh, materials] of grouped) mesh.material = materials
+    }
+  }
 
   private ecologyMoved(wind: ShadowFrame['ecologyWind'], shadow: THREE.DirectionalLightShadow, age: number, detail: number) {
     if (!wind || wind.windStrength <= 0 || age * 1000 < Math.max(160, 2 * passBudget(detail).sunMs)) return false

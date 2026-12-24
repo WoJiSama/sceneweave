@@ -4,6 +4,7 @@ import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { RoofStyle } from '@sceneweave/core'
 import type { PlanPoint, PlanRing } from './architecture.js'
+import { setGeometryBounds } from './geometry-bounds.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
 export type PlanPolygon = PlanRing[]
@@ -723,9 +724,9 @@ function clipTriangleByPlane(
   const d1 = dist(tri[1])
   const d2 = dist(tri[2])
   if (!keepCoplanar && d0 === 0 && d1 === 0 && d2 === 0) return []
-  if (d0 >= 0 && d1 >= 0 && d2 >= 0) {
-    return triangleArea2(tri[0], tri[1], tri[2]) > AREA_EPS ? [tri] : []
-  }
+  // Both readTriangles and the split below reject degenerates before they
+  // enter the next plane. A fully retained triangle has not changed.
+  if (d0 >= 0 && d1 >= 0 && d2 >= 0) return [tri]
   if (d0 <= 0 && d1 <= 0 && d2 <= 0) {
     return []
   }
@@ -785,13 +786,16 @@ function readTriangles(geometry: THREE.BufferGeometry): {
   })
   const index = geometry.getIndex()
   const count = index ? index.count : pos.count
+  // All clips read their inputs immutably, including shared shell corners.
+  const vertices = index ? new Array<ClipVertex>(pos.count) : undefined
+  const vertex = (i: number) => vertices ? vertices[i] ??= readVertex(i) : readVertex(i)
   for (let i = 0; i + 2 < count; i += 3) {
     const i0 = index ? index.getX(i) : i
     const i1 = index ? index.getX(i + 1) : i + 1
     const i2 = index ? index.getX(i + 2) : i + 2
-    const a = readVertex(i0)
-    const b = readVertex(i1)
-    const c = readVertex(i2)
+    const a = vertex(i0)
+    const b = vertex(i1)
+    const c = vertex(i2)
     if (triangleArea2(a, b, c) > AREA_EPS) triangles.push([a, b, c])
   }
   return { triangles, hasNormal, hasUv }
@@ -829,8 +833,11 @@ function buildGeometryFromTriangles(
   if (normals) out.setAttribute('normal', new THREE.BufferAttribute(normals, 3))
   if (uvs) out.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
   if (!hasNormal && count > 0) out.computeVertexNormals()
-  out.computeBoundingBox()
-  out.computeBoundingSphere()
+  if (count) setGeometryBounds(out, positions)
+  else {
+    out.computeBoundingBox()
+    out.computeBoundingSphere()
+  }
   return out
 }
 
@@ -940,14 +947,27 @@ export function prepareRoofFootprintClip(polygon: PlanPolygon) {
     clip(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
       const { triangles, hasNormal, hasUv } = readTriangles(geometry)
       const kept: [ClipVertex, ClipVertex, ClipVertex][] = []
-      for (const prism of prisms ??= footprintPrisms(polygon)) for (const triangle of triangles) {
-        if (!projectedBoundsOverlap(triangleBounds(triangle), prism.bounds)) continue
-        let pieces = [triangle]
-        for (const plane of prism.planes) {
-          pieces = pieces.flatMap(piece => clipTriangleByPlane(piece, plane, 'below'))
-          if (!pieces.length) break
+      const boxes = triangles.map(triangleBounds)
+      for (const prism of prisms ??= footprintPrisms(polygon)) {
+        // Most tiles straddle one edge. Only that edge needs per-triangle
+        // clipping. Keep the original prism, triangle and split order.
+        const box = geometry.boundingBox
+        const planes = box ? prism.planes.filter(({ nx, nz, d }) =>
+          nx * (nx < 0 ? box.min.x : box.max.x) + nz * (nz < 0 ? box.min.z : box.max.z) - d >= 0) : prism.planes
+        for (let i = 0; i < triangles.length; i++) {
+          if (!projectedBoundsOverlap(boxes[i], prism.bounds)) continue
+          if (!planes.length) {
+            kept.push(triangles[i])
+            continue
+          }
+          let pieces = clipTriangleByPlane(triangles[i], planes[0], 'below')
+          for (let j = 1; j < planes.length && pieces.length; j++) {
+            const next: typeof pieces = []
+            for (const piece of pieces) for (const part of clipTriangleByPlane(piece, planes[j], 'below')) next.push(part)
+            pieces = next
+          }
+          for (const part of pieces) kept.push(part)
         }
-        kept.push(...pieces)
       }
       return buildGeometryFromTriangles(kept, hasNormal, hasUv)
     },
@@ -1051,10 +1071,14 @@ function subtractConvexVolume(
   planes: readonly RoofPlane[],
   keepCoplanarRoof: boolean,
 ): [ClipVertex, ClipVertex, ClipVertex][] {
-  for (const plane of planes) {
-    const distances = tri.map(({ x, y, z }) => plane.nx * x + plane.ny * y + plane.nz * z - plane.d)
-    if (distances.every(distance => distance >= -CLIP_EPS)
-      && (distances.some(distance => distance > CLIP_EPS) || (plane.ny > CLIP_EPS && keepCoplanarRoof))) return [tri]
+  const [a, b, c] = tri
+  for (const { nx, ny, nz, d } of planes) {
+    const da = nx * a.x + ny * a.y + nz * a.z - d
+    if (da < -CLIP_EPS) continue
+    const db = nx * b.x + ny * b.y + nz * b.z - d
+    if (db < -CLIP_EPS) continue
+    const dc = nx * c.x + ny * c.y + nz * c.z - d
+    if (dc >= -CLIP_EPS && (Math.max(da, db, dc) > CLIP_EPS || ny > CLIP_EPS && keepCoplanarRoof)) return [tri]
   }
   const outside: [ClipVertex, ClipVertex, ClipVertex][] = []
   let inside: [ClipVertex, ClipVertex, ClipVertex][] = [tri]
@@ -1103,8 +1127,13 @@ export function clipRoofGeometryAgainstNeighbours(
     const bounds = envelopeBounds3D(neighbour)
     if (!boundsOverlap(geomBounds, bounds)) continue
     const { roof, body } = envelopeConvexVolumes(neighbour)
-    if (roof.length) active.push({ bounds, volumes: roof, keepCoplanar: ownEnvelope.id < neighbour.id })
-    if (body.length) active.push({ bounds, volumes: body, keepCoplanar: false })
+    // Many fittings touch the roof's overall box but lie entirely above
+    // its sloping planes. Reject those before expanding indexed triangles.
+    const intersects = (v: RoofVolume) => projectedBoundsOverlap(geomBounds, v.bounds)
+      && classifyBoxAgainstVolume(geomBounds, v.planes) !== 'outside'
+    const roofs = roof.filter(intersects), bodies = body.filter(intersects)
+    if (roofs.length) active.push({ bounds, volumes: roofs, keepCoplanar: ownEnvelope.id < neighbour.id })
+    if (bodies.length) active.push({ bounds, volumes: bodies, keepCoplanar: false })
   }
 
   if (!active.length) return geometry
@@ -1185,32 +1214,17 @@ export function sampleRoofSurface(envelope: RoofEnvelope3D, neighbours: readonly
   return { y, normal }
 }
 
-function boxCorners(b: TileBounds3D): Array<[number, number, number]> {
-  return [
-    [b.minX, b.minY, b.minZ],
-    [b.maxX, b.minY, b.minZ],
-    [b.minX, b.maxY, b.minZ],
-    [b.maxX, b.maxY, b.minZ],
-    [b.minX, b.minY, b.maxZ],
-    [b.maxX, b.minY, b.maxZ],
-    [b.minX, b.maxY, b.maxZ],
-    [b.maxX, b.maxY, b.maxZ],
-  ]
-}
-
 function classifyBoxAgainstVolume(
-  corners: Array<[number, number, number]>,
+  box: TileBounds3D,
   planes: readonly RoofPlane[],
 ): 'outside' | 'inside' | 'overlap' {
   let allInside = true
-  for (const plane of planes) {
-    let anyInside = false
-    for (const [x, y, z] of corners) {
-      const s = plane.nx * x + plane.ny * y + plane.nz * z - plane.d
-      if (s <= CLIP_EPS) anyInside = true
-      if (s > CLIP_EPS) allInside = false
-    }
-    if (!anyInside) return 'outside'
+  for (const { nx, ny, nz, d } of planes) {
+    // A linear function takes its extrema at the two support corners.
+    if (nx * (nx < 0 ? box.maxX : box.minX) + ny * (ny < 0 ? box.maxY : box.minY)
+      + nz * (nz < 0 ? box.maxZ : box.minZ) - d > CLIP_EPS) return 'outside'
+    if (nx * (nx < 0 ? box.minX : box.maxX) + ny * (ny < 0 ? box.minY : box.maxY)
+      + nz * (nz < 0 ? box.minZ : box.maxZ) - d > CLIP_EPS) allInside = false
   }
   return allInside ? 'inside' : 'overlap'
 }
@@ -1226,7 +1240,6 @@ export function classifyTileAgainstNeighbours(
   neighbours: readonly RoofEnvelope3D[],
 ): 'keep-instanced' | 'cull' | 'clip' {
   if (!neighbours.length) return 'keep-instanced'
-  const corners = boxCorners(bounds)
   let needsClip = false
 
   for (const neighbour of neighbours) {
@@ -1234,10 +1247,9 @@ export function classifyTileAgainstNeighbours(
     if (neighbour.footprint.length < 3) continue
     if (!boundsOverlap(bounds, envelopeBounds3D(neighbour))) continue
     const { roof, body } = envelopeConvexVolumes(neighbour)
-    const volumes = [...roof, ...body]
-    for (const vol of volumes) {
+    for (const volumes of [roof, body]) for (const vol of volumes) {
       if (!projectedBoundsOverlap(bounds, vol.bounds)) continue
-      const status = classifyBoxAgainstVolume(corners, vol.planes)
+      const status = classifyBoxAgainstVolume(bounds, vol.planes)
       if (status === 'inside') return 'cull'
       if (status === 'overlap') needsClip = true
     }

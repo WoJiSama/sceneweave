@@ -19,6 +19,7 @@ import { ResourceTracker } from './resource-tracker.js'
 import { pickPropPlacement3D } from './placement.js'
 import { tintLandscape } from './geology-landscape.js'
 import { buildTerrain, buildTerrainSteps, setFluidShelter } from './terrain.js'
+import { A4_INSTANCE_SKY_VIS_ATTR, A4_SKY_VIS_ATTR } from './a4-contract.js'
 
 const p = (x: number, y: number) => ({ x, y })
 const rect = (a: number, b: number, c: number, d: number) => [p(a, b), p(c, b), p(c, d), p(a, d)]
@@ -52,6 +53,74 @@ function covers(geometry: THREE.BufferGeometry, x: number, y: number, z: number)
 }
 
 describe('spatial terrain in the ordinary Three scene', () => {
+  it.each(['sampled', 'geological'])('applies sky visibility without toe paint on custom %s ground', path => {
+    const v = view()
+    raised(v, () => 100)
+    if (path === 'geological') v.environment = { ...v.environment, landscape: { baseFloorId: v.floor.id } }
+    v.terrainAreas[0].surfaceAssetRef = { source: 'pack', packId: 'test', surfaceKey: 'paint' }
+    const pack = createFantasyMedievalPack(), tracker = new ResourceTracker()
+    try {
+      const terrain = buildTerrain(v,pack,tracker,'pure-3d',false)
+      mountSurfaceDetails(terrain.group,v,tracker,{ pack, quality: 'balanced' },terrain)
+      const mesh = terrain.group.getObjectByName('terrain-ground') as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+      const attribute = mesh.geometry.getAttribute(A4_SKY_VIS_ATTR)
+      expect(attribute.count).toBe(mesh.geometry.getAttribute('position').count)
+      expect(attribute.getX(0)).toBe(1)
+      const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as Parameters<typeof mesh.material.onBeforeCompile>[0]
+      mesh.material.onBeforeCompile(shader,{} as THREE.WebGLRenderer)
+      expect(shader.uniforms.swSkyVisStrength).toBeDefined()
+      expect(shader.uniforms.swIndirectCapture).toBeDefined()
+      expect(shader.fragmentShader.match(/reflectedLight.indirectDiffuse \*=/g)).toHaveLength(1)
+      expect(shader.fragmentShader).not.toContain('swGroundPigment')
+    } finally { tracker.disposeAll(); pack.disposeTextures?.() }
+  })
+
+  it('mounts a public unframed opening and split vertex visibility only in the live projection', () => {
+    const v = view(), floorId = v.floor.id
+    v.escarpments = [{ id: 'ridge', floorId, visibility: 'public', highSide: 'left',
+      guideMm: [p(0,6500),p(12000,6500)], stations: [0,12000].map(distanceMm => ({
+        distanceMm, topElevationMm: 9000, bottomElevationMm: 0,
+      })) }]
+    v.excavations = [1500,7000].map((x,i) => ({
+      id: 'tunnel' + i, floorId, terrainFloorId: floorId, visibility: i ? 'gm' : 'public', entranceFrame: 'none',
+      polygonMm: rect(x,2500,x+3000,7600), bottomElevationMm: 100, clearHeightMm: 4000, ceiling: { kind: 'flat' },
+    }))
+    const pack = createFantasyMedievalPack()
+    const dynamic = new ResourceTracker(), isolated = ResourceTracker.buildStatic(() => new ResourceTracker())
+    try {
+      const live = buildTerrain(v,pack,dynamic,'pure-3d',false)
+      const frozen = buildTerrain(v,pack,isolated,'pure-3d',false)
+      const portals = live.group.userData[terrainPlanner.A4_PORTAL_USERDATA_KEY]
+      expect(portals.length).toBeGreaterThan(0)
+      expect(portals).toEqual(terrainPlanner.extractExcavationApertures(v))
+      expect(portals.every((a: terrainPlanner.PortalApertureV3) => a.spaceId === 'tunnel0')).toBe(true)
+      expect(live.group.getObjectByName('excavation-frame')).toBeUndefined()
+      expect(frozen.group.userData[terrainPlanner.A4_PORTAL_USERDATA_KEY]).toBeUndefined()
+      expect(frozen.group.userData.swSkyVisStats).toBeUndefined()
+      frozen.group.traverse(node => {
+        if (!(node instanceof THREE.Mesh)) return
+        expect(node.geometry.hasAttribute(A4_SKY_VIS_ATTR)).toBe(false)
+        expect(node.geometry.hasAttribute(A4_INSTANCE_SKY_VIS_ATTR)).toBe(false)
+      })
+      let bytes = 0
+      for (const mesh of live.group.children) {
+        if (!(mesh instanceof THREE.Mesh) || !mesh.userData.weldedTerrain) continue
+        const attribute = mesh.geometry.getAttribute(A4_SKY_VIS_ATTR)
+        expect(attribute).toBeInstanceOf(THREE.Uint8BufferAttribute)
+        expect(attribute.normalized).toBe(true)
+        expect(attribute.array.byteLength).toBe(mesh.geometry.getAttribute('position').count)
+        bytes += attribute.array.byteLength
+        if (mesh.name === 'excavation-shell') expect(attribute.array.some((n: number) => n <= 120)).toBe(true)
+      }
+      expect(bytes).toBeGreaterThan(0)
+      expect(live.group.userData.swSkyVisStats.resolution).toBe(192)
+    } finally {
+      dynamic.disposeAll()
+      isolated.disposeAll()
+      pack.disposeTextures?.()
+    }
+  })
+
   it('uploads both natural control layers even when the worker finishes after ground construction', () => {
     const v = view(), tracker = new ResourceTracker()
     v.floor.nature = createNaturalSurface()
@@ -121,6 +190,7 @@ describe('spatial terrain in the ordinary Three scene', () => {
       expect(atlas.swRockContactFlags.value.x).toBe(1)
       expect(atlas.swRockContact.value.image.data).not.toEqual(input.contacts!.pixels)
       const ground = group.getObjectByName('terrain-ground') as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
+      expect(ground.geometry.getAttribute(A4_SKY_VIS_ATTR).count).toBe(ground.geometry.getAttribute('position').count)
       for (const m of [ground.material, batches[0].material as THREE.MeshStandardMaterial]) {
         const shader = { ...THREE.ShaderLib.standard, uniforms: {} } as Parameters<typeof m.onBeforeCompile>[0]
         m.onBeforeCompile(shader, {} as THREE.WebGLRenderer)

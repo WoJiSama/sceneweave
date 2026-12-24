@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { lampAtlasId, plainLampShader } from './lamp-shadows.js'
 import { mergedSurfaceDetail } from './surface-detail.js'
+import { setGeometryBounds } from './geometry-bounds.js'
 
 export type MergedPropMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
 
@@ -56,17 +57,22 @@ function compatibleGeometry(geometry: THREE.BufferGeometry, color: boolean, allo
   })
 }
 
-export function mergePropMeshKey(mesh: THREE.Mesh<THREE.BufferGeometry, THREE.Material>, stable = false): string | undefined {
+export function mergePropMeshKey(mesh: THREE.Mesh<THREE.BufferGeometry, THREE.Material>, stable = false,
+  checked?: Map<THREE.Material, THREE.MeshStandardMaterial | null>): string | undefined {
   const { geometry, material } = mesh
-  const bakeTint = stable && (!material.vertexColors || (material instanceof THREE.MeshStandardMaterial &&
-    (material.color.r !== 1 || material.color.g !== 1 || material.color.b !== 1)))
   if (!compatibleGeometry(geometry, material.vertexColors, stable) || !(mesh.matrixWorld.determinant() > 0)) return
-  if (!isMergeMaterial(material, stable)) return
-  const { map, bumpMap, roughnessMap, bumpScale } = material
+  let standard = checked?.get(material)
+  if (standard === undefined) {
+    standard = isMergeMaterial(material, stable) ? material : null
+    checked?.set(material, standard)
+  }
+  if (!standard) return
+  const { map, bumpMap, roughnessMap, bumpScale, color } = standard
+  const bakeTint = stable && (!standard.vertexColors || color.r !== 1 || color.g !== 1 || color.b !== 1)
   if ((map || bumpMap || roughnessMap) && !geometry.hasAttribute('uv')) return
   return [material.customProgramCacheKey(), lampAtlasId(material), mergedSurfaceDetail(material)?.uniformKey,
     +!!geometry.index, +geometry.hasAttribute('uv'), +bakeTint,
-    map?.id, bumpMap?.id, roughnessMap?.id, bumpScale, ...varyingFields.map(field => material[field])].join('/')
+    map?.id, bumpMap?.id, roughnessMap?.id, bumpScale, ...varyingFields.map(field => standard[field])].join('/')
 }
 
 export function matchesMergedPropMaterial(source: THREE.Material, representative: THREE.MeshStandardMaterial): boolean {
@@ -107,21 +113,28 @@ export function changedMergeMember(member: MergeMember): boolean {
 
 /** Always transform the original attributes. Repeated moves must not
  * accumulate rounding error on the shared render buffer. */
-function writeTransform(target: THREE.BufferGeometry, offset: number, source: THREE.BufferGeometry, matrix: THREE.Matrix4) {
+export function writeTransform(target: THREE.BufferGeometry, offset: number, source: THREE.BufferGeometry, matrix: THREE.Matrix4,
+  scratch = new THREE.Matrix3()) {
   // compatibleGeometry guarantees tightly packed, unnormalized float triples.
   const position = target.getAttribute('position').array, normal = target.getAttribute('normal').array
   const points = source.getAttribute('position').array, normals = source.getAttribute('normal').array
-  const normalMatrix = new THREE.Matrix3().getNormalMatrix(matrix)
-  const v = new THREE.Vector3()
+  const m = matrix.elements, n = scratch.getNormalMatrix(matrix).elements
   for (let i = 0, j = offset * 3; i < points.length; i += 3, j += 3) {
-    v.fromArray(points, i).applyMatrix4(matrix)
-    position[j] = v.x
-    position[j + 1] = v.y
-    position[j + 2] = v.z
-    v.fromArray(normals, i).applyNormalMatrix(normalMatrix)
-    normal[j] = v.x
-    normal[j + 1] = v.y
-    normal[j + 2] = v.z
+    // Same order and perspective divide as Vector3.applyMatrix4. Retain
+    // inverse-transpose normalization for unequal scale and shear.
+    const x = points[i], y = points[i + 1], z = points[i + 2]
+    const w = 1 / (m[3] * x + m[7] * y + m[11] * z + m[15])
+    position[j] = (m[0] * x + m[4] * y + m[8] * z + m[12]) * w
+    position[j + 1] = (m[1] * x + m[5] * y + m[9] * z + m[13]) * w
+    position[j + 2] = (m[2] * x + m[6] * y + m[10] * z + m[14]) * w
+    const a = normals[i], b = normals[i + 1], c = normals[i + 2]
+    const nx = n[0] * a + n[3] * b + n[6] * c
+    const ny = n[1] * a + n[4] * b + n[7] * c
+    const nz = n[2] * a + n[5] * b + n[8] * c
+    const inv = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1)
+    normal[j] = nx * inv
+    normal[j + 1] = ny * inv
+    normal[j + 2] = nz * inv
   }
 }
 
@@ -165,15 +178,17 @@ export function buildMergedPropGeometry(members: MergeMember[], pulse?: THREE.Bu
   if (local) geometry.setAttribute('swOriginalPosition', local)
   const uv = source.geometry.hasAttribute('uv') && new THREE.BufferAttribute(new Float32Array(vertices * 2), 2)
   const indices = source.geometry.index && new Uint16Array(members.reduce((n, m) => n + m.geometry.index!.count, 0))
-  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertices * 3), 3))
+  const positions = new Float32Array(vertices * 3)
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
   geometry.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(vertices * 3), 3))
   geometry.setAttribute(pulse ? 'swPulse' : 'color', color)
   if (uv) geometry.setAttribute('uv', uv)
   if (indices) geometry.setIndex(new THREE.BufferAttribute(indices, 1))
+  const normalMatrix = new THREE.Matrix3()
   let offset = 0, cursor = 0
   for (const { geometry: part, material, matrix } of members) {
     const count = part.getAttribute('position').count
-    writeTransform(geometry, offset, part, matrix)
+    writeTransform(geometry, offset, part, matrix, normalMatrix)
     if (local) local.set(part.getAttribute('position').array, offset * 3)
     if (uv) uv.set(part.getAttribute('uv').array, offset * 2)
     if (indices && part.index) {
@@ -190,6 +205,7 @@ export function buildMergedPropGeometry(members: MergeMember[], pulse?: THREE.Bu
     }
     offset += count
   }
+  setGeometryBounds(geometry, positions)
   return geometry
 }
 

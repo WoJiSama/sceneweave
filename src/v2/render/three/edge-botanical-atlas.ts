@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import type { ResourceTracker } from './resource-tracker.js'
 import { registerRockCustomTexture } from './rock-pbr.js'
 import { sharedDetailTexture } from './surface-detail-textures.js'
+import { detailSamples } from './natural-samples.js'
 
 const size = 512, cell = size / 2, gutter = 15
 export const botanicalCutoff = .45
@@ -191,7 +192,7 @@ function finishCell(data: Uint8Array, width: number, tile: number, target?: numb
   return target
 }
 
-const acquire = sharedDetailTexture(() => {
+export function sampleBotanicalLevels() {
   const linear = Float32Array.from({ length: 256 }, (_, i) => {
     const v = i / 255
     return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4
@@ -219,6 +220,13 @@ const acquire = sharedDetailTexture(() => {
     }
     levels.push({ width, height: width, data })
   }
+  return levels
+}
+
+const acquire = sharedDetailTexture(() => {
+  const leaves = detailSamples?.leaves
+  const levels = leaves?.length === 10 && leaves.every(({ width, height, data }, i) =>
+    width === size >> i && height === width && data.length === width * height * 4) ? leaves : sampleBotanicalLevels()
   const texture = new THREE.DataTexture(levels[0].data, size, size, THREE.RGBAFormat, THREE.UnsignedByteType)
   texture.name = 'Edge botanical atlas'
   texture.colorSpace = THREE.SRGBColorSpace

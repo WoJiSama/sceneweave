@@ -8,6 +8,12 @@ const wood = '#552a21', lacquer = '#933c23', brass = '#d59447'
 const tile = '#294244', ridge = '#48706a', light = '#ffc468/1.32'
 type Vec = [number, number, number]
 
+export const sawnTimber = { roughness: .85, variation: .14, endGrain: .11 }
+const lacqueredTimber = { roughness: .58, variation: .09, endGrain: .08 }
+export const cutStone = { roughness: .94, variation: .16 }
+export const wornMetal = { roughness: .55, variation: .11 }
+const timberFittings = { [wood]: sawnTimber, [lacquer]: lacqueredTimber, [brass]: wornMetal }
+
 // A hipped tiled roof with a concave pitch, kicked corners and a dark soffit.
 function eave(width: number, depth: number, height: number) {
   const roof = new Detail()
@@ -70,7 +76,7 @@ export async function carpentry(w: Layout) {
   front.box(wood, [9.56, .33, .47], [0, 3.63, 0])
   front.box(brass, [9.64, .064, .52], [0, 3.76, 0])
   const colonnade = await front.embed(w, 'red-colonnade', '斗拱灯廊')
-  const frame = new Detail()
+  const frame = new Detail({ ...timberFittings, '#73513e': cutStone })
   // Two seated feet are let into the cliff; the forward ends carry a timber deck.
   for (const x of [-1.54, 1.54]) {
     frame.box('#73513e', [.85, .85, 2.1], [x, .425, -3.19])
@@ -84,7 +90,7 @@ export async function carpentry(w: Layout) {
   frame.beam(lacquer, [-1.54, 3.53, .05], [1.54, 6.04, 2.4], .091)
   frame.beam(lacquer, [1.54, 3.53, .05], [-1.54, 6.04, 2.4], .091)
   const corbel = await frame.embed(w, 'cantilever', '入岩悬臂撑架')
-  const rail = new Detail()
+  const rail = new Detail(timberFittings)
   for (let i = 0; i <= 8; i++) {
     const x = 4 * (i / 8 - .5)
     rail.box(i % 4 ? wood : lacquer, [.105, .96, .105], [x, .48, 0])

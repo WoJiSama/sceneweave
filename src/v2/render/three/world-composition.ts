@@ -66,7 +66,8 @@ export class WorldComposition {
 
   *build(views: readonly WorldViewV2[], pack: ThreeThemePack, quality: ThreeQuality, mode: SurfaceTextureMode,
     lamps?: LampShadows, packs?: ReadonlyMap<string, ThreeThemePack>, staticExport = false,
-    rasters?: ReadonlyMap<string, MountedSurfaces['terrain']['naturalPixels']>): BuildSteps<void> {
+    rasters?: ReadonlyMap<string, MountedSurfaces['terrain']['naturalPixels']>,
+    queuePrograms?: (samples: THREE.Group) => void): BuildSteps<void> {
     if (this.started || this.retired) throw new Error('整景楼层需要新的装载容器。')
     this.started = true
     let complete = false
@@ -82,6 +83,7 @@ export class WorldComposition {
         this.defaults ??= resolveVisuals(view.environment)
         const floor = yield* mountFloor(view, pack, quality, mode, this.lights, {
           lampShadows: lamps, packs, staticExport, interactive: !staticExport, sharedMasks: true, previous: rasters?.get(view.floor.id),
+          queuePrograms,
         })
         this.layers.push(floor)
         this.park(floor)

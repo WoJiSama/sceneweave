@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb'
-import { strToU8, zipSync } from 'fflate'
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { WorldStore } from '../core/commands.js'
 import { createBlankWorld } from '../core/starter-scenes.js'
 import {
@@ -279,5 +279,37 @@ describe('Cross-project template library (Wave D2)', () => {
       assets: { ...saved.assets, 'floor-tex': { id: 'floor-tex', mimeType: 'image/png' as const, dataUrl: 'blob:https://example.test/123' } },
     }
     await expect(storage.saveTemplate(badRoom)).rejects.toThrow()
+  })
+
+  it('round-trips a local template and rejects public backdrop fields at the template boundary', async () => {
+    Object.defineProperty(globalThis, 'indexedDB', { value: new IDBFactory(), configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'IDBKeyRange', { value: IDBKeyRange, configurable: true, writable: true })
+    const { store, floorId, propId } = buildSampleRoomWorld()
+    const storage = createTemplateLibraryStorage()
+    const draft = extractGroupTemplate(store.getSnapshot(), floorId, [{ kind: 'prop', id: propId }], 'Table fitting')
+    const saved = await storage.saveTemplate(draft)
+    const archive = exportTemplateLibraryZip([saved])
+    const [restored] = importTemplateLibraryZip(archive)
+    expect(restored).toStrictEqual(await storage.getTemplate(saved.id))
+    expect(restored.props[0]).not.toHaveProperty('publicBackdrop')
+    expect(restored.assets['table-glb'].dataUrl).toBe(VALID_GLB_DATA_URL)
+
+    const forged = { ...saved, props: saved.props.map(prop => ({ ...prop, publicBackdrop: true as const })) }
+    await expect(storage.saveTemplate(forged)).rejects.toThrow(/publicBackdrop/)
+    expect(() => exportTemplateLibraryZip([forged])).toThrow(/publicBackdrop/)
+    const entries = unzipSync(archive)
+    const manifest = JSON.parse(strFromU8(entries['templates.json']))
+    manifest.items[0].props[0].publicBackdrop = true
+    entries['templates.json'] = strToU8(JSON.stringify(manifest))
+    expect(() => importTemplateLibraryZip(zipSync(entries))).toThrow(/publicBackdrop/)
+    expect(await storage.listTemplates()).toEqual([saved])
+
+    const target = new WorldStore(createBlankWorld())
+    const before = target.getSnapshot()
+    const center = { x: 8000, y: 7000 }
+    expect(stampTemplateOntoStore(target, forged, before.floors[0].id, center).ok).toBe(false)
+    expect(target.getSnapshot()).toBe(before)
+    expect(stampTemplateOntoStore(target, restored, before.floors[0].id, center).ok).toBe(true)
+    expect(target.getSnapshot().props[0]).not.toHaveProperty('publicBackdrop')
   })
 })

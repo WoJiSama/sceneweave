@@ -1,20 +1,32 @@
 import * as THREE from 'three'
-import { isLayerHidden, type AudienceSceneV2, type WorldViewV2 } from '@sceneweave/core'
+import { isLayerHidden, sameJsonValue, type AudienceSceneV2, type WorldViewV2 } from '@sceneweave/core'
 import { compileRockContacts, hasRockMassHosts, type GeologyV2, type RockContactFieldV3, type RockMassPlanV3 } from '@sceneweave/terrain'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
+import { A4_INSTANCE_SKY_VIS_ATTR, A4_SKY_VIS_ATTR, skyVisibilityUniforms } from './a4-contract.js'
+import { installIndirectCapture } from './indirect-capture.js'
 import {
   encodeEcologyContactPixels, getRockEcologyRunoffs, matchesRockProjection, registerRockEcologyRunoffs,
 } from './rock-ecology.js'
 import { registerRockCustomTexture } from './rock-pbr.js'
 import { frameUniform } from './surface-detail.js'
 
-function participates(v: WorldViewV2) {
+export function participatesInRockContacts(v: WorldViewV2) {
   if (v.floor.terrainDomain === 'none' || v.audience === 'player' && v.floor.visibility === 'gm') return false
   const visible = (source: { layerId?: string; visibility: string }) =>
     (v.audience === 'gm' || source.visibility === 'public') && !isLayerHidden(v.layers, source.layerId)
   return v.floor.terrainDomain === 'patches' || v.escarpments?.some(visible) ||
     v.excavations?.some(c => c.terrainFloorId === v.floor.id && visible(c)) || hasRockMassHosts(v)
+}
+
+/** The planner, staging worker and texture owner divide exactly the same
+ * storage. Include a runoff-only sibling even when it has no mineral field. */
+export function rockContactBudget(view: WorldViewV2, scene?: AudienceSceneV2, tracker?: ResourceTracker) {
+  const count = 1 + (scene?.floors.filter(f => f.floor.id !== view.floor.id &&
+    (participatesInRockContacts(f) || tracker && getRockEcologyRunoffs(tracker, f).length)).length ?? 0)
+  // Keep a complete scene strictly below the shared cap, even for a
+  // perfectly square 512² domain. Standalone legacy fields may fill it.
+  return Math.floor((4 * 1024 * 1024 - (scene ? 16 : 0)) / count)
 }
 
 type AtlasLayout = Pick<RockContactFieldV3, 'sourceId' | 'floorId' | 'audience' | 'boundsMm' | 'width' | 'height' |
@@ -68,11 +80,95 @@ export function realizeRockContactAtlas(field: AtlasLayout & { pixels?: Uint8Arr
 }
 
 type Uniforms = ReturnType<typeof realizeRockContactAtlas>
-type Atlas = Pick<AtlasLayout, 'sourceId' | 'floorId' | 'audience'> & { uniforms: Uniforms }
+type Atlas = AtlasLayout & { uniforms: Uniforms; runoffs: ReturnType<typeof getRockEcologyRunoffs> }
 const atlases = new WeakMap<ResourceTracker, WeakMap<WorldViewV2, Atlas>>()
+const mounted = new WeakMap<ResourceTracker, WorldViewV2 | null>()
+function mountedView(view: WorldViewV2, tracker: ResourceTracker) {
+  if (atlases.get(tracker)?.has(view)) return view
+  const floor = mounted.get(tracker)
+  if (floor?.audience === 'gm' && view.audience === 'gm' && view.floor.id === floor.floor.id &&
+    view.sourceId === floor.sourceId) return floor
+  return view
+}
+
+/** Contacts can survive a plain GM pose edit only while the authorized
+ * disclosure scope remains identical. Props and lights are intentionally
+ * omitted here. Privacy, audience, floor and visible layers are the fence. */
+function sameAuthorizedScope(a: WorldViewV2, b: WorldViewV2) {
+  return a.audience === 'gm' && b.audience === 'gm' && a.sourceId === b.sourceId &&
+    a.floor.id === b.floor.id && a.floor.visibility === b.floor.visibility &&
+    sameJsonValue(a.layers, b.layers) && sameJsonValue(a.privacyVolumes ?? [], b.privacyVolumes ?? []) &&
+    sameJsonValue(a.privacyMasks, b.privacyMasks)
+}
 export function rockContactAtlas(view: WorldViewV2, tracker: ResourceTracker) {
   const atlas = atlases.get(tracker)?.get(view)
   if (atlas && matchesRockProjection(atlas, view)) return atlas.uniforms
+}
+
+/** An independent GM prop can change the shelter layer without changing a
+ * single shader or ecology probe. Require the exact same decoding contract
+ * and return false if even one projection or elevation range has changed. */
+export function canReplaceRockContacts(view: WorldViewV2, tracker: ResourceTracker, field: RockContactFieldV3 | null) {
+  if (view.audience !== 'gm' || tracker.isDisposed() || tracker.staticScene) return false
+  const candidate = view
+  view = mountedView(view, tracker)
+  if (!sameAuthorizedScope(view, candidate)) return false
+  const atlas = atlases.get(tracker)?.get(view)
+  if (!atlas || !field) return !atlas && !field
+  const a = atlas.boundsMm, b = field.boundsMm
+  const same = (u: AtlasLayout['toeRangeMm'], v: AtlasLayout['toeRangeMm']) => u.minMm === v.minMm && u.spanMm === v.spanMm
+  return atlas.runoffs === getRockEcologyRunoffs(tracker, view) &&
+    matchesRockProjection(atlas, view) && matchesRockProjection(field, view) &&
+    a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height &&
+    atlas.width === field.width && atlas.height === field.height && atlas.layerCount === field.layerCount &&
+    field.pixels.byteLength === atlas.width * atlas.height * 4 * atlas.layerCount &&
+    atlas.hasToe === field.hasToe && atlas.hasPigment === field.hasPigment &&
+    atlas.hasMoisture === field.hasMoisture && atlas.hasShelter === field.hasShelter &&
+    same(atlas.toeRangeMm, field.toeRangeMm) && same(atlas.moistureRangeMm, field.moistureRangeMm) &&
+    same(atlas.shelterRangeMm, field.shelterRangeMm)
+}
+
+/** A stable runoff table only changes the low seven bits of toe alpha.
+ * Check each differing texel against the original validity bit. In the
+ * common shelter-only edit, preserve the exact encoded disk winners. */
+function sameToe(upload: Uint8Array, field: Uint8Array, end: number) {
+  for (let i = 0; i < end; i += 4) {
+    if (upload[i] !== field[i] || upload[i + 1] !== field[i + 1] || upload[i + 2] !== field[i + 2] ||
+      (upload[i + 3] >= 128 ? 255 : 0) !== field[i + 3]) return false
+  }
+  return true
+}
+
+/** Keep both the image and uniforms resident. Never write into a planner's
+ * immutable byte array, even if the old atlas originally shared that array. */
+export function replaceRockContacts(view: WorldViewV2, tracker: ResourceTracker, field: RockContactFieldV3 | null) {
+  if (!canReplaceRockContacts(view, tracker, field)) return false
+  if (!field) return true
+  view = mountedView(view, tracker)
+  const texture = rockContactAtlas(view, tracker)!.swRockContact.value
+  const ecology = getRockEcologyRunoffs(tracker, view).length > 0
+  const current = texture.image.data, next = field.pixels
+  const size = field.width * field.height
+  if (current instanceof Uint8Array && current.length === next.length && !(current.byteOffset % 4 || next.byteOffset % 4) &&
+    (!ecology || sameToe(current, next, size * 4))) {
+    const a = new Uint32Array(current.buffer, current.byteOffset, current.length / 4)
+    const b = new Uint32Array(next.buffer, next.byteOffset, next.length / 4)
+    let start = ecology ? size : 0, end = a.length
+    while (start < end && a[start] === b[start]) start++
+    if (start === end) return true
+    if (ecology) {
+      // This texture owns an upload copy. Limit the CPU write to the dirty
+      // range. Keep a complete image for context recovery and first upload.
+      while (a[end - 1] === b[end - 1]) end--
+      a.set(b.subarray(start, end), start)
+    } else texture.image.data = next
+  } else {
+    const pixels = ecology ? next.slice() : next
+    if (ecology) encodeEcologyContactPixels(pixels, field, tracker, view)
+    texture.image.data = pixels
+  }
+  texture.needsUpdate = true
+  return true
 }
 
 /** Immutable projection per mounted floor. The sibling trackers collectively
@@ -82,11 +178,9 @@ export function bindRockContactAtlas(view: WorldViewV2, tracker: ResourceTracker
   scene?: AudienceSceneV2, geology?: GeologyV2, plan?: RockMassPlanV3, contacts?: RockContactFieldV3 | null) {
   if (tracker.isDisposed() || tracker.staticScene || rockContactAtlas(view, tracker)) return
   const runoffs = getRockEcologyRunoffs(tracker, view)
-  if (!participates(view) && !runoffs.length) return
+  if (!participatesInRockContacts(view) && !runoffs.length) return
   if (contacts) checkProjection(contacts, view)
-  const count = 1 + (scene?.floors.filter(f => f.floor.id !== view.floor.id &&
-    (participates(f) || getRockEcologyRunoffs(tracker, f).length)).length ?? 0)
-  const maxBytes = Math.floor(4 * 1024 * 1024 / count)
+  const maxBytes = rockContactBudget(view, scene, tracker)
   const compiled = contacts === undefined || (contacts && contacts.byteLength > maxBytes)
     ? compileRockContacts(view, scene, geology, plan, { quality, maxBytes }) : contacts
   if (scene && runoffs.length && view.audience === 'player') registerRockEcologyRunoffs(tracker, view, runoffs, scene)
@@ -95,10 +189,20 @@ export function bindRockContactAtlas(view: WorldViewV2, tracker: ResourceTracker
   let floors = atlases.get(tracker)
   if (!floors) {
     atlases.set(tracker, floors = new WeakMap())
-    tracker.onDispose(() => atlases.delete(tracker))
+    mounted.set(tracker, view)
+    tracker.onDispose(() => {
+      atlases.delete(tracker)
+      mounted.delete(tracker)
+    })
+  } else {
+    // Shared trackers may have more than one floor. Require exact identity.
+    mounted.set(tracker, null)
   }
-  floors.set(view, { sourceId: field.sourceId, floorId: field.floorId, audience: field.audience,
-    uniforms: realizeRockContactAtlas(field, tracker, view) })
+  const { sourceId, floorId, audience, boundsMm, width, height, layerCount, toeRangeMm, moistureRangeMm, shelterRangeMm,
+    hasToe, hasPigment, hasMoisture, hasShelter } = field
+  floors.set(view, { sourceId, floorId, audience, boundsMm, width, height, layerCount, toeRangeMm, moistureRangeMm, shelterRangeMm,
+    hasToe, hasPigment, hasMoisture, hasShelter,
+    runoffs: getRockEcologyRunoffs(tracker, view), uniforms: realizeRockContactAtlas(field, tracker, view) })
 }
 
 // A single nearest sample per active layer. Interpolating byte pairs or
@@ -158,13 +262,66 @@ float swTightShadow(float d, float pressure) {
 }
 `
 
+/** A shared host finish can be drawn with or without instancing. Three
+ * already specializes USE_INSTANCING for those two draw paths. */
+export function bindSkyVisibility(shader: Parameters<THREE.Material['onBeforeCompile']>[0], tracker: ResourceTracker) {
+  if (shader.uniforms.swSkyVisStrength) return
+  Object.assign(shader.uniforms, skyVisibilityUniforms(tracker))
+  shader.vertexShader = /* glsl */ `
+varying float swSkyVisibility;
+#ifdef USE_INSTANCING
+  attribute float ${A4_INSTANCE_SKY_VIS_ATTR};
+#else
+  attribute float ${A4_SKY_VIS_ATTR};
+#endif
+` + shader.vertexShader.replace('#include <begin_vertex>', /* glsl */ `#include <begin_vertex>
+#ifdef USE_INSTANCING
+  swSkyVisibility = ${A4_INSTANCE_SKY_VIS_ATTR};
+#else
+  swSkyVisibility = ${A4_SKY_VIS_ATTR};
+#endif`)
+  shader.fragmentShader = /* glsl */ `
+varying float swSkyVisibility;
+uniform float swSkyVisStrength;
+uniform float swSkyVisFloor;
+float swSkyAO(vec2 shelter) {
+  float cavity = max(1.0 - swSkyVisibility, 0.70 * shelter.x);
+  return 1.0 - swSkyVisStrength * cavity;
+}
+` + shader.fragmentShader
+}
+
+const skyGround = new WeakSet<THREE.MeshStandardMaterial>()
+const contactGround = new WeakSet<THREE.MeshStandardMaterial>()
+export const groundIndirect = 'reflectedLight.indirectDiffuse *= max(swSkyVisFloor,swGroundAO*swSkyAO(swGroundShelter));'
+
+export function attachGroundSky(material: THREE.MeshStandardMaterial, tracker: ResourceTracker) {
+  if (tracker.staticScene || skyGround.has(material)) return
+  skyGround.add(material)
+  const old = material.onBeforeCompile, key = material.customProgramCacheKey
+  const base = key === THREE.Material.prototype.customProgramCacheKey ? old.toString() : key.call(material)
+  material.customProgramCacheKey = () => base + '/ground-sky'
+  material.onBeforeCompile = (shader, renderer) => {
+    old.call(material, shader, renderer)
+    bindSkyVisibility(shader, tracker)
+    const hook = '#include <clearcoat_normal_fragment_begin>'
+    shader.fragmentShader = shader.fragmentShader
+      .replace(hook, 'float swGroundAO = 1.;\nvec2 swGroundShelter = vec2(0.);\n' + hook)
+      .replace('#include <aomap_fragment>', '#include <aomap_fragment>\n' + groundIndirect)
+  }
+  installIndirectCapture(material, tracker)
+}
+
 /** Apply after the ground PBR layers. Roads and authored paving never get
  * this hook. Natural ground reuses the existing rock slopes in array layer 4. */
 export function attachGroundContact(material: THREE.MeshStandardMaterial, view: WorldViewV2,
   tracker: ResourceTracker, natural = false) {
   const contact = rockContactAtlas(view, tracker)
-  // An ecology-only toe layer has no ground pigment or valid foot.
-  if (!contact?.swRockContactFlags.value.y) return
+  // A suspended shell can have rain shelter but no toe pigment.
+  if (!contact || !(contact.swRockContactFlags.value.y || contact.swRockContactFlags.value.w) ||
+    tracker.staticScene || contactGround.has(material)) return
+  contactGround.add(material)
+  attachGroundSky(material, tracker)
   const old = material.onBeforeCompile, key = material.customProgramCacheKey
   const base = key === THREE.Material.prototype.customProgramCacheKey ? old.toString() : key.call(material)
   material.customProgramCacheKey = () => base + '/rock-ground'
@@ -176,13 +333,15 @@ export function attachGroundContact(material: THREE.MeshStandardMaterial, view: 
     const hook = '#include <clearcoat_normal_fragment_begin>'
     shader.fragmentShader = 'varying vec3 swGroundWorld;\nuniform vec4 swRockFrame;\n' + contactGLSL +
       shader.fragmentShader.replace(hook, /* glsl */ `
-float swGroundAO = 1.;
 vec2 swGroundUV = swContactUV(swGroundWorld);
 vec3 swGroundToe = vec3(0.);
-if (swRockFrame.x > .0) swGroundToe = swToe(swGroundUV,swGroundWorld.y);
+if (swRockFrame.x > .0) {
+  swGroundToe = swToe(swGroundUV,swGroundWorld.y);
+  swGroundShelter = swShelter(swGroundUV,swGroundWorld.y);
+}
 vec4 swGroundPigment = vec4(0.);
-if (swGroundToe.y > 0.) swGroundPigment = swPigment(swGroundUV);
-if (swGroundToe.y > 0. && abs(swGroundToe.x) < .34) {
+if (swRockContactFlags.y > .5 && swGroundToe.y > 0.) swGroundPigment = swPigment(swGroundUV);
+if (swRockContactFlags.y > .5 && swGroundToe.y > 0. && abs(swGroundToe.x) < .34) {
   vec4 pigment = swGroundPigment;
   float reach = mix(.5,2.,pigment.a);
   float distanceM = (1.-swGroundToe.y)*reach;
@@ -203,6 +362,6 @@ if (swGroundToe.y > 0. && abs(swGroundToe.x) < .34) {
   normal = normalize(normal - mat3(viewMatrix)*vec3(tilt.x,0.,tilt.y)*amount*swRockFrame.y);
   swGroundAO -= .22*mask*swTightShadow(distanceM,pigment.a);
 }
-` + hook).replace('#include <aomap_fragment>', '#include <aomap_fragment>\nreflectedLight.indirectDiffuse *= swGroundAO;')
+` + hook)
   }
 }

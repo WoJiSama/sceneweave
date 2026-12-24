@@ -1,6 +1,6 @@
 import {
   emptyPlayerView, filterSceneForAudience, filterWorldForAudience, hasNonZeroHeightfield, visibleAudienceFloors,
-  type Audience, type AudienceSceneV2, type CameraViewpointV2, type FloorCompositionV2, type Id, type WorldPointMm,
+  type Audience, type AudienceSceneV2, type CameraViewpointV2, type FloorCompositionV2, type Id, type LightingLook, type WorldPointMm,
   type WorldDocumentV2, type WorldViewV2,
 } from '@sceneweave/core'
 import { bindGeologyToView, geologyForView, migrateFloatingShells, prepareSpatialScene } from '@sceneweave/terrain'
@@ -82,13 +82,8 @@ export function workspaceProjection(doc: WorldDocumentV2, audience: Audience,
   const plans = projection.floors.map(v => filterGroups(v, hidden))
   const floors = plans.map(v => publish(visibleLayerView2D(v)))
   const filtered = floors.some((v, i) => v !== projection.floors[i])
-  const scene = prepareSpatialScene(filtered ? {
-    ...projection, floors,
-    escarpments: floors.flatMap(v => v.escarpments ?? []),
-    excavations: floors.flatMap(v => v.excavations?.filter(c => c.floorId === v.floor.id) ?? []),
-    enclosures: floors.flatMap(v => v.enclosures ?? []),
-    privacyVolumes: audience === 'gm' && hidden.includes('privacyMasks') ? [] : projection.privacyVolumes,
-  } : projection)
+  const scene = prepareSpatialScene(filtered ? sceneWithFloors(projection, floors,
+    audience === 'gm' && hidden.includes('privacyMasks') ? [] : projection.privacyVolumes) : projection)
   return (floorId: Id) => {
     const index = projection.floors.findIndex(v => v.floor.id === floorId)
     if (index < 0) {
@@ -98,6 +93,102 @@ export function workspaceProjection(doc: WorldDocumentV2, audience: Audience,
     const view = scene.floors.find(v => v.floor.id === floorId)!
     const plan = visiblePlan(plans[index], view, floors[index])
     return { authorized: projection.floors[index], plan, view, scene }
+  }
+}
+
+function sceneWithFloors(scene: AudienceSceneV2, floors: WorldViewV2[], privacyVolumes = scene.privacyVolumes): AudienceSceneV2 {
+  return { ...scene, floors, privacyVolumes,
+    escarpments: floors.flatMap(v => v.escarpments ?? []),
+    excavations: floors.flatMap(v => v.excavations?.filter(c => c.floorId === v.floor.id) ?? []),
+    enclosures: floors.flatMap(v => v.enclosures ?? []),
+  }
+}
+
+/** Portal lighting uses the player projection with the GM viewport's layer
+ * visibility. Core removes layer IDs from published entities, so look up
+ * visibility by authored ID after filtering. Player masks always apply. */
+export function workspacePublicScene(doc: WorldDocumentV2, audience: Audience, spatial: boolean,
+  hidden: readonly LayerGroup[]): (AudienceSceneV2 & { readonly audience: 'player' }) | undefined {
+  if (audience !== 'gm' || !spatial) return
+  const projection = filterSceneForAudience(doc, 'player')
+  const hiddenLayers = new Set(doc.layers?.filter(layer => !layer.visible).map(layer => layer.id))
+  const showMasks = !hidden.includes('privacyMasks') && !doc.privacyMasks.some(mask => mask.layerId && hiddenLayers.has(mask.layerId))
+  const hiddenIds = new Set<Id>()
+  for (const key of ['rooms', 'walls', 'terrainAreas', 'paths', 'props', 'lights', 'notes', 'escarpments', 'excavations', 'enclosures'] as const) {
+    const groupHidden = hidden.some(group => group === key)
+    if (!groupHidden && !hiddenLayers.size) continue
+    for (const item of doc[key] ?? []) {
+      if (groupHidden || item.layerId && hiddenLayers.has(item.layerId)) hiddenIds.add(item.id)
+    }
+  }
+  const floors = hiddenIds.size ? projection.floors.map(view => {
+    const records = view.derivedRelations?.byEntityId
+    const visible = ({ id }: { id: Id }) => !hiddenIds.has(id) && !hiddenIds.has(records?.[id]?.intentOwner.id ?? id)
+    const inGroup = <T extends { id: Id }>(items: T[], group: LayerGroup) => hidden.includes(group) ? [] : items.filter(visible)
+    return { ...view, rooms: inGroup(view.rooms, 'rooms'), walls: inGroup(view.walls, 'walls'),
+      terrainAreas: inGroup(view.terrainAreas, 'terrainAreas'), paths: inGroup(view.paths, 'paths'),
+      props: inGroup(view.props, 'props'), lights: inGroup(view.lights, 'lights'), notes: inGroup(view.notes, 'notes'),
+      escarpments: view.escarpments?.filter(visible), excavations: view.excavations?.filter(visible),
+      enclosures: view.enclosures?.filter(visible),
+    }
+  }) : undefined
+  const source = floors ? sceneWithFloors(projection, floors) : projection
+  if (!showMasks) return prepareSpatialScene({ ...source, privacyVolumes: [], floors: source.floors.map(view => ({ ...view, privacyMasks: [], privacyVolumes: [] })) }) as AudienceSceneV2 & { readonly audience: 'player' }
+  return prepareSpatialScene(source) as AudienceSceneV2 & { readonly audience: 'player' }
+}
+
+type FloorProjection = ReturnType<ReturnType<typeof workspaceProjection>>
+
+function withViewLook(view: WorldViewV2, lookStyle?: LightingLook): WorldViewV2 {
+  if (view.environment.lookStyle === lookStyle) return view
+  const environment = { ...view.environment }
+  if (lookStyle === undefined) delete environment.lookStyle
+  else environment.lookStyle = lookStyle
+  return { ...view, environment }
+}
+
+/** Cache each look with its floor views. Only presentation data changes, and
+ * each view in a prepared scene keeps its existing geology binding. */
+export function workspaceProjectionWithLook(project: ReturnType<typeof workspaceProjection>) {
+  const originalFloors = new Map<Id, FloorProjection>()
+  const looks = new Map<LightingLook | undefined, {
+    floors: Map<Id, FloorProjection>
+    sceneCache: WeakMap<AudienceSceneV2, { scene: AudienceSceneV2; views: Map<Id, WorldViewV2> }>
+  }>()
+  return (floorId: Id, lookStyle: LightingLook | undefined): FloorProjection => {
+    let look = looks.get(lookStyle)
+    if (!look) {
+      look = { floors: new Map(), sceneCache: new WeakMap() }
+      looks.set(lookStyle, look)
+    }
+    const cached = look.floors.get(floorId)
+    if (cached) return cached
+    let base = originalFloors.get(floorId)
+    if (!base) {
+      base = project(floorId)
+      originalFloors.set(floorId, base)
+    }
+    let result = base
+    if (base.view.environment.lookStyle !== lookStyle || (base.scene && base.scene.environment.lookStyle !== lookStyle)) {
+      let scene = base.scene
+      let view = withViewLook(base.view, lookStyle)
+      if (scene) {
+        let projected = look.sceneCache.get(scene)
+        if (!projected) {
+          const floors = scene.floors.map(floor => bindGeologyToView(withViewLook(floor, lookStyle), geologyForView(floor)))
+          projected = { scene: { ...scene, environment: floors[0].environment, floors },
+            views: new Map(floors.map(floor => [floor.floor.id, floor])) }
+          look.sceneCache.set(scene, projected)
+        }
+        scene = projected.scene
+        view = projected.views.get(floorId)!
+      }
+      const plan = base.plan === base.view ? view : withViewLook(base.plan, lookStyle)
+      if (scene && plan !== view) bindGeologyToView(plan, geologyForView(base.view))
+      result = { view, plan, scene, authorized: base.authorized === base.view ? view : withViewLook(base.authorized, lookStyle) }
+    }
+    look.floors.set(floorId, result)
+    return result
   }
 }
 

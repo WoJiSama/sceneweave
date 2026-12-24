@@ -292,12 +292,12 @@ function horizontal(box: Box) {
 // Clip each edge against the padded query rectangle. Expanding the query
 // instead of moving vertices out from a centroid preserves concavities and
 // works even for degenerate vertical falls (a line segment in plan).
-export function protectionIntersectsBox(box: Box, { boxMm: b, polygonMm: polygon }: Volume) {
+export function protectionIntersectsBox(box: Box, { boxMm: b, polygonMm: polygon }: Volume, padding?: number) {
   if (box.maxElevationMm < b.minElevationMm || box.minElevationMm > b.maxElevationMm ||
       box.maxX < b.minX || box.minX > b.maxX || box.maxY < b.minY || box.minY > b.maxY) return false
   if (!polygon?.length) return true
   // Compilation stores the uniform safety margin in the outer box.
-  const margin = bounds(polygon).minX - b.minX
+  const margin = padding ?? bounds(polygon).minX - b.minX
   const left = box.minX - margin, right = box.maxX + margin, top = box.minY - margin, bottom = box.maxY + margin
   for (let i = 0; i < polygon.length; i++) {
     const a = polygon[i], c = polygon[(i + 1) % polygon.length]
@@ -307,14 +307,16 @@ export function protectionIntersectsBox(box: Box, { boxMm: b, polygonMm: polygon
     const y0 = (top - a.y) / (c.y - a.y), y1 = (bottom - a.y) / (c.y - a.y)
     if (Math.max(0, Math.min(x0, x1), Math.min(y0, y1)) <= Math.min(1, Math.max(x0, x1), Math.max(y0, y1))) return true
   }
-  return polygon.length > 2 && pointInPolygonMm({ x: left, y: top }, [...polygon])
+  return polygon.length > 2 && pointInPolygonMm({ x: left, y: top }, polygon as PointMm[])
 }
 
 export function createRockMassProtectionIndex(volumes: readonly Volume[]) {
-  const index = spatialIndex(volumes, v => horizontal(v.boxMm))
+  const index = spatialIndex(volumes.map(volume => ({
+    volume, margin: volume.polygonMm?.length ? bounds(volume.polygonMm).minX - volume.boxMm.minX : 0,
+  })), item => horizontal(item.volume.boxMm))
   return {
     volumes,
-    intersects: (box: Box) => index.search(horizontal(box), v => protectionIntersectsBox(box, v)),
+    intersects: (box: Box) => index.search(horizontal(box), v => protectionIntersectsBox(box, v.volume, v.margin)),
     // Intersect each padded footprint with a band along the local rail.
     // Clip long oblique roads to the band before measuring their strike.
     // These cuts guide the search. The whole proxy still has to clear the
@@ -324,12 +326,12 @@ export function createRockMassProtectionIndex(volumes: readonly Volume[]) {
       const normal = { x: -strike.y, y: strike.x }
       const dx = Math.abs(strike.x) * halfWidth + Math.abs(strike.y) * halfDepth
       const dy = Math.abs(strike.y) * halfWidth + Math.abs(strike.x) * halfDepth
-      index.search({ x: origin.x - dx, y: origin.y - dy, width: 2 * dx, height: 2 * dy }, ({ boxMm: b, polygonMm }) => {
+      index.search({ x: origin.x - dx, y: origin.y - dy, width: 2 * dx, height: 2 * dy }, ({ volume: { boxMm: b, polygonMm }, margin }) => {
         if (b.minElevationMm > high || b.maxElevationMm < low) return
         const ring = polygonMm ?? [
           { x: b.minX, y: b.minY }, { x: b.maxX, y: b.minY }, { x: b.maxX, y: b.maxY }, { x: b.minX, y: b.maxY },
         ]
-        const pad = (bounds(ring).minX - b.minX) * (Math.abs(strike.x) + Math.abs(strike.y))
+        const pad = margin * (Math.abs(strike.x) + Math.abs(strike.y))
         const reach = halfDepth + pad
         let left = Infinity, right = -Infinity
         let a = difference(ring.at(-1)!, origin)
@@ -357,7 +359,7 @@ export function createRockMassProtectionIndex(volumes: readonly Volume[]) {
     cuts(box: Box) {
       const cuts: Box[] = []
       index.search(horizontal(box), v => {
-        if (protectionIntersectsBox(box, v)) cuts.push(v.boxMm)
+        if (protectionIntersectsBox(box, v.volume, v.margin)) cuts.push(v.volume.boxMm)
       })
       return cuts.sort((a, b) => a.minElevationMm - b.minElevationMm)
     },

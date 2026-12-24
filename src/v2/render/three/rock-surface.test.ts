@@ -18,6 +18,10 @@ import { acquireRockPbrLease, collectRockCustomTextures, rockPbrGpuBytes } from 
 import { registerRockFinish } from './rock-finish.js'
 import { bindRockContactAtlas, contactGLSL, rockContactAtlas } from './rock-contact-atlas.js'
 import { ResourceTracker } from './resource-tracker.js'
+import {
+  A4_INDIRECT_CAPTURE_UNIFORM, A4_INSTANCE_SKY_VIS_ATTR, A4_LOOK_CALIBRATIONS, A4_SKY_VIS_ATTR,
+  A4_SKY_VIS_FLOOR, indirectCaptureUniform, skyVisibilityUniforms,
+} from './a4-contract.js'
 import { setSurfaceDetailFrame, setSurfaceDetailSettings } from './surface-detail.js'
 import { surfaceNoiseTexture } from './surface-detail-textures.js'
 import { spatialRoofShelter } from './weather-shelter.js'
@@ -50,6 +54,67 @@ function compile(material: THREE.MeshStandardMaterial) {
 }
 
 describe('world space rock', () => {
+  it('keeps the downward albedo correction exclusive to static COLOR_0', () => {
+    const build = (exportStatic: boolean) => {
+      const g = mesh([0,0,0, 1,0,0, 0,0,1], [0,1,2])
+      g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(9).fill(1),3))
+      rockNormals([{ geometry: g, rock: true, kind: 'floating-rock' }], exportStatic)
+      expect(g.getAttribute('normal').getY(0)).toBe(-1)
+      return g.getAttribute('color')
+    }
+    expect(build(false).array.every(x => x === 1)).toBe(true)
+    const baked = build(true)
+    expect(baked.getX(0)).toBeCloseTo(.71)
+    expect(baked.getZ(0)).toBeCloseTo(.22 + .78 * .71)
+    expect(baked.array.every(x => Number.isFinite(x) && x >= 0 && x <= 1)).toBe(true)
+  })
+
+  it('binds one indirect budget and sky factor across rock, ground and combined materials without pigment', () => {
+    const tracker = new ResourceTracker(), view = ridgeView()
+    view.floor.nature = createNaturalSurface()
+    try {
+      bindRockContactAtlas(view,tracker,'high')
+      const atlas = rockContactAtlas(view,tracker)!
+      atlas.swRockContactFlags.value.set(0,0,0,1)
+      const natural = finishBuild(createNaturalGround(view,{ minX: 0, minZ: 0, maxX: 12, maxZ: 10 },tracker))!
+      const ground = natural.apply(tracker.trackGeometry(new THREE.PlaneGeometry()))
+      const rock = tracker.trackMaterial(new THREE.MeshStandardMaterial())
+      attachRockSurface(rock,view,tracker,'high',[1,1])
+      const sky = skyVisibilityUniforms(tracker), capture = indirectCaptureUniform(tracker)[A4_INDIRECT_CAPTURE_UNIFORM]
+      for (const m of [rock,ground,ground]) {
+        const { vertexShader, fragmentShader: source, uniforms } = compile(m)
+        expect(vertexShader).toContain('attribute float ' + A4_SKY_VIS_ATTR + ';')
+        expect(vertexShader).toContain('attribute float ' + A4_INSTANCE_SKY_VIS_ATTR + ';')
+        expect(source.match(/uniform float swSkyVisStrength;/g)).toHaveLength(1)
+        expect(source.match(/uniform float swIndirectCapture;/g)).toHaveLength(1)
+        expect(source.match(/reflectedLight.indirectDiffuse \*=/g)).toHaveLength(1)
+        expect(source.match(/\bswShelter\(/g)).toHaveLength(2)
+        expect(source.match(/textureLod\(swRockContact,/g)).toHaveLength(4)
+        expect(source).toContain('max(1.0 - swSkyVisibility, 0.70 * shelter.x)')
+        expect(source).not.toContain('smoothstep(.12,.88,-swN.y)')
+        expect(source).not.toContain('reflectedLight.directDiffuse *=')
+        expect(source.indexOf('gl_FragColor.a = -min(')).toBeGreaterThan(source.indexOf('#include <fog_fragment>'))
+        expect(source).toContain('indirect *= 1.0 - fogFactor')
+        expect(source).toContain('min(available, 0.25)')
+        expect(uniforms.swRockContact).toBe(atlas.swRockContact)
+        expect(uniforms.swSkyVisFloor).toBe(sky.swSkyVisFloor)
+        expect(uniforms.swSkyVisFloor.value).toBe(A4_SKY_VIS_FLOOR)
+        expect(uniforms.swSkyVisStrength).toBe(sky.swSkyVisStrength)
+        expect(uniforms.swIndirectCapture).toBe(capture)
+        const key = m.customProgramCacheKey(), version = m.version
+        for (const look of ['monumental','miniature'] as const) {
+          sky.swSkyVisStrength.value = A4_LOOK_CALIBRATIONS[look].skyStrength
+          capture.value = +(look === 'monumental')
+          expect(uniforms.swSkyVisStrength.value).toBe(look === 'monumental' ? .34 : .22)
+          expect(uniforms.swIndirectCapture.value).toBe(look === 'monumental' ? 1 : 0)
+          expect(m.customProgramCacheKey()).toBe(key)
+          expect(m.version).toBe(version)
+        }
+        if (m === ground) attachRockSurface(ground,view,tracker,'high',[1,1],true)
+      }
+    } finally { tracker.disposeAll() }
+  })
+
   it('keeps shallow arches continuous while creasing cliffs and shell facets in the same draw', () => {
     function fold(angle: number, a: RockFaceKind, b = a, curvedGuide = false) {
       const t = angle * Math.PI / 180
@@ -464,6 +529,7 @@ describe('world space rock', () => {
       stations: [0,42000].map(distanceMm => ({ distanceMm, topElevationMm: 7321 + i * 6000, bottomElevationMm: 0, overhangMm: 1957 })),
     }))
     const pack = createFantasyMedievalPack(), tracker = new ResourceTracker()
+    const offline = ResourceTracker.buildStatic(() => new ResourceTracker())
     const paint = vi.spyOn(pack, 'getSurfaceMaterial').mockReturnValue({ color: '#836253', roughness: .86, metalness: 0 })
     try {
       for (const audience of ['gm','player'] as const) {
@@ -490,9 +556,23 @@ describe('world space rock', () => {
         const result = heights(decoded.scene)
         expect(result).toEqual(heights(group))
         expect(result.at(-1)).toBeCloseTo(audience === 'gm' ? 13.321 : 7.321)
+        const isolated = buildTerrain(scene.floors[0], pack, offline)
+        const compact = await exportThreeGroupToGlb(isolated.group, { compact: true })
+        const length = new DataView(compact.buffer, compact.byteOffset).getUint32(12, true)
+        const json = new TextDecoder().decode(compact.subarray(20, 20 + length))
+        expect(json).not.toMatch(/sw(?:Inst)?SkyVis|swPortalApertures|swIndirectCapture|confidential-cliff|weldedTerrain|pickTarget/i)
+        const exported = await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).parseAsync(compact.slice().buffer, '')
+        expect(heights(exported.scene)).toEqual(result)
+        exported.scene.traverse(node => {
+          if (!(node instanceof THREE.Mesh) || !node.name.startsWith('exposed-rock')) return
+          const colors = node.geometry.getAttribute('color')
+          expect(colors.normalized).toBe(true)
+          expect(colors.array).toBeInstanceOf(Uint8Array)
+        })
       }
     } finally {
       paint.mockRestore()
+      offline.disposeAll()
       tracker.disposeAll()
       pack.disposeTextures?.()
       vi.unstubAllGlobals()

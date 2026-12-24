@@ -134,24 +134,26 @@ function cutTriangle(host: Host, facets: GeologyFacetV2[], original: Face, index
   for (const cut of cuts) {
     if (!cut.profile) continue
     const { min, max, nx, ny, segments } = cut.profile
-    const projected = original.map(p => p.x * nx + p.y * ny)
+    const a = original[0].x * nx + original[0].y * ny
+    const b = original[1].x * nx + original[1].y * ny
+    const c = original[2].x * nx + original[2].y * ny
     const step = (max - min) / segments
     // Include both end stations. The crown is clamped outside the void and
     // its continuation is used when ordering planes on the opposite jamb.
-    const start = Math.max(0, Math.ceil((Math.min(...projected) - min) / step))
-    const stop = Math.min(segments, Math.floor((Math.max(...projected) - min) / step))
+    const start = Math.max(0, Math.ceil((Math.min(a, b, c) - min) / step))
+    const stop = Math.min(segments, Math.floor((Math.max(a, b, c) - min) / step))
     for (let k = start; k <= stop; k++) split(faces, p => nx * p.x + ny * p.y - (min + k * step))
   }
   for (const face of faces) {
-    const p = centroid(face)
     if (buried) {
       for (const cut of buried) {
         skin(facets, face, { value: cut.bottom, kind: 'excavation-floor', cut }, true)
         skin(facets, face, { value: cut.top, kind: 'excavation-ceiling', cut }, false)
       }
-      skin(facets, face, surface, true, host.sample.areaAt(p)?.id)
+      skin(facets, face, surface, true, host.sample.areaAt(centroid(face))?.id)
       continue
     }
+    const p = centroid(face)
     const patch = patches.find(patch => patch.contains(p))
     if (host.patchy && !patch) continue
     const active = cuts.filter(cut => cut.ring.contains(p))
@@ -180,13 +182,14 @@ function cutTriangle(host: Host, facets: GeologyFacetV2[], original: Face, index
   }
 }
 
-export function appendCell(host: Host, facets: GeologyFacetV2[], col: number, row: number) {
+export function appendCell(host: Host, facets: GeologyFacetV2[], col: number, row: number,
+  vertex?: (index: number) => WorldPointMm) {
   const { point, heightAt, xs } = host.grid
   const i = row * xs.length + col
   const a = point(i), b = point(i + 1), c = point(i + xs.length), d = point(i + xs.length + 1)
   const bounds = { ...a, width: d.x - a.x, height: d.y - a.y }
   const { patches, cuts } = host.candidates(bounds)
-  const panel = host.relief.index.search(bounds, () => true)
+  const panel = host.relief.panels.length && host.relief.index.search(bounds, () => true)
   if (host.patchy && !patches.length && !panel) return
   const borders: Boundary[] = []
   for (const patch of patches) for (const ring of patch.rings) {
@@ -194,7 +197,7 @@ export function appendCell(host: Host, facets: GeologyFacetV2[], col: number, ro
   }
   for (const cut of cuts) cut.ring.index.search(bounds, edge => { borders.push({ cut, edge }) })
   if (panel || patches.some(p => p.shell && (borders.length || cuts.length ||
-      p.shell.facetsIn(bounds).some(f => !host.broad.has(f))))) {
+      !host.intact.has(p) && p.shell.facetsIn(bounds).some(f => !host.broad.has(f))))) {
     appendRelief(host, facets, [a, b, d], bounds, patches, cuts)
     appendRelief(host, facets, [a, d, c], bounds, patches, cuts)
     return
@@ -205,8 +208,10 @@ export function appendCell(host: Host, facets: GeologyFacetV2[], col: number, ro
     const center = mixPoint(a, d, .5)
     const patch = patches.find(p => p.contains(center))
     if (host.patchy && !patch) return
-    const A = worldPoint(a, heightAt(i)), B = worldPoint(b, heightAt(i + 1))
-    const C = worldPoint(c, heightAt(i + xs.length)), D = worldPoint(d, heightAt(i + xs.length + 1))
+    const A = vertex ? vertex(i) : worldPoint(a, heightAt(i))
+    const B = vertex ? vertex(i + 1) : worldPoint(b, heightAt(i + 1))
+    const C = vertex ? vertex(i + xs.length) : worldPoint(c, heightAt(i + xs.length))
+    const D = vertex ? vertex(i + xs.length + 1) : worldPoint(d, heightAt(i + xs.length + 1))
     const id = host.sample.areaAt(center)?.id
     emit(facets, A, B, D, 'ground', id)
     emit(facets, A, D, C, 'ground', id)
@@ -250,6 +255,10 @@ export function* tileExtents(host: Host, bounds: BoundsMm) {
   }
 }
 
+// Both neighbours clip the same one-cell halo. Cache the original triangles
+// only, before either tile splits its seams. Merged interiors never enter it.
+const bordersByHost = new WeakMap<Host, Map<number, GeologyFacetV2[]>>()
+
 export function* bakeTile(host: Host, extent: TileExtent): Generator<void, GeologyTileV2> {
   const { x, y, endX, endY, boundsMm } = extent
   const facets: GeologyFacetV2[] = []
@@ -264,13 +273,37 @@ export function* bakeTile(host: Host, extent: TileExtent): Generator<void, Geolo
   const coarse = !host.patchy && complex
   const span = 4, width = endX - x
   const merged = coarse ? new Uint8Array(width * (endY - y)) : undefined
+  const { grid } = host
+  const stride = grid.xs.length
+  const offset = (y - 1) * stride + x - 1
+  const vertices: WorldPointMm[] = new Array((endY - y + 3) * (width + 3))
+  function vertex(index: number) {
+    const i = index - offset
+    const slot = Math.floor(i / stride) * (width + 3) + i % stride
+    return vertices[slot] ??= worldPoint(grid.point(index), grid.heightAt(index))
+  }
+  const borders = bordersByHost.get(host) ?? new Map<number, GeologyFacetV2[]>()
+  if (split) bordersByHost.set(host, borders)
+  function border(col: number, row: number) {
+    const key = row * stride + col
+    const existing = borders.get(key)
+    if (existing) {
+      borders.delete(key)
+      for (const face of existing) facets.push(face)
+      return
+    }
+    const start = facets.length
+    appendCell(host, facets, col, row, vertex)
+    if (borders.size >= 4096) borders.delete(borders.keys().next().value!)
+    borders.set(key, facets.slice(start))
+  }
   for (let row = y; row < endY; row++) {
     for (let col = x; col < endX; col++) {
       if (merged && row > y && col > x) {
         const i = (row - y) * width + col - x
         if (merged[i]) continue
         if (row + span < endY && col + span < endX &&
-            !merged.subarray(i, i + span).includes(1)) {
+            !(merged[i + 1] || merged[i + 2] || merged[i + 3])) {
           const { xs, ys } = host.grid
           const a = { x: xs[col], y: ys[row] }, d = { x: xs[col + span], y: ys[row + span] }
           const b = { ...a, width: d.x - a.x, height: d.y - a.y }
@@ -281,7 +314,8 @@ export function* bakeTile(host: Host, extent: TileExtent): Generator<void, Geolo
           }
         }
       }
-      appendCell(host, facets, col, row)
+      if (split && (row === y || col === x || row === endY - 1 || col === endX - 1)) border(col, row)
+      else appendCell(host, facets, col, row, vertex)
     }
     if (split && (row - y) % 8 === 7) yield
   }
@@ -289,7 +323,7 @@ export function* bakeTile(host: Host, extent: TileExtent): Generator<void, Geolo
     const count = facets.length
     for (let j = Math.max(0, y - 1); j <= Math.min(host.grid.ys.length - 2, endY); j++) {
       for (let i = Math.max(0, x - 1); i <= Math.min(host.grid.xs.length - 2, endX); i++) {
-        if (i < x || i >= endX || j < y || j >= endY) appendCell(host, facets, i, j)
+        if (i < x || i >= endX || j < y || j >= endY) border(i, j)
       }
     }
     if (complex) host.broadIndex.search(margin, face => { facets.push(face) })

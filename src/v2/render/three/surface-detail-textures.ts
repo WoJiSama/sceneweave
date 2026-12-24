@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { pointInWaterPolygon, resolveFluidSettings, type PointMm, type WaterEdgeV2, type WaterPolygonV2, type WorldViewV2 } from '@sceneweave/core'
 import { getFluidSurfaceElevationMm } from '@sceneweave/terrain'
 import type { ResourceTracker } from './resource-tracker.js'
+import { detailSamples } from './natural-samples.js'
 
 const SIZE = 256
 const BANK_MM = 1500
@@ -66,16 +67,20 @@ export function sharedDetailTexture(create: () => THREE.DataTexture) {
   }
 }
 
+export function sampleSurfaceGrain() {
+  const bytes = new Uint8Array(SIZE * SIZE * 4)
+  for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) {
+    const sample = sampleSurfaceNoise((x + .5) / SIZE, (y + .5) / SIZE)
+    const offset = (y * SIZE + x) * 4
+    for (let channel = 0; channel < 4; channel++) bytes[offset + channel] = Math.round(255 * sample[channel])
+  }
+  return bytes
+}
+
 let noiseBytes: Uint8Array | undefined
 export const surfaceNoiseTexture = sharedDetailTexture(() => {
-  if (!noiseBytes) {
-    noiseBytes = new Uint8Array(SIZE * SIZE * 4)
-    for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) {
-      const sample = sampleSurfaceNoise((x + .5) / SIZE, (y + .5) / SIZE)
-      const offset = (y * SIZE + x) * 4
-      for (let channel = 0; channel < 4; channel++) noiseBytes[offset + channel] = Math.round(255 * sample[channel])
-    }
-  }
+  const grain = detailSamples?.grain
+  noiseBytes ??= grain?.length === SIZE * SIZE * 4 ? grain : sampleSurfaceGrain()
   const texture = new THREE.DataTexture(noiseBytes, SIZE, SIZE)
   texture.name = 'Sceneweave periodic surface grain'
   texture.wrapS = texture.wrapT = THREE.RepeatWrapping
@@ -110,6 +115,7 @@ function shorelineDistance(point: PointMm, shapes: WaterPolygonV2[], shores: Wat
   if (shapes.some(shape => pointInWaterPolygon(point, shape))) return 0
   let closest = BANK_MM ** 2
   for (const { startMm: a, endMm: b } of shores) {
+    if (point.x < Math.min(a.x, b.x) - BANK_MM || point.x > Math.max(a.x, b.x) + BANK_MM) continue
     const dx = b.x - a.x, dy = b.y - a.y
     const lengthSquared = dx * dx + dy * dy
     const x = point.x - a.x, y = point.y - a.y
@@ -158,16 +164,27 @@ export function surfaceWaterDetails(view: WorldViewV2): SurfaceWaterDetails | un
     const j0 = Math.max(0, Math.floor((y0 - minY) / spanY * height))
     const i1 = Math.min(width, Math.ceil((x1 - minX) / spanX * width))
     const j1 = Math.min(height, Math.ceil((y1 - minY) / spanY * height))
-    for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) {
-      const point = { x: minX + (i + .5) * spanX / width, y: minY + (j + .5) * spanY / height }
-      const closeness = Math.round(255 * (1 - shorelineDistance(point, shapes, shores) / BANK_MM))
-      if (!closeness) continue
-      const offset = (j * width + i) * 4
-      const heightByte = Math.round((elevation - low) / range * 255)
-      if (closeness < pixels[offset + 1] || (closeness === pixels[offset + 1] && heightByte <= pixels[offset])) continue
-      pixels[offset] = heightByte
-      pixels[offset + 1] = closeness
-      pixels[offset + 3] = 255
+    const heightByte = Math.round((elevation - low) / range * 255)
+    for (let j = j0; j < j1; j++) {
+      const y = minY + (j + .5) * spanY / height
+      // Retain both endpoints of every scanline crossing, including horizontal
+      // edges. The omitted runs stay strictly on one side of the scanline.
+      const touches = (a: PointMm, b: PointMm, margin = 0) =>
+        y >= Math.min(a.y, b.y) - margin && y <= Math.max(a.y, b.y) + margin
+      const trim = (ring: PointMm[]) => ring.filter((p, k) =>
+        touches(p, ring[(k + 1) % ring.length]) || touches(p, ring[(k || ring.length) - 1]))
+      const row = shapes.map(shape => ({ outerMm: trim(shape.outerMm), holesMm: shape.holesMm.map(trim) }))
+      const nearby = shores.filter(edge => touches(edge.startMm, edge.endMm, BANK_MM))
+      for (let i = i0; i < i1; i++) {
+        const point = { x: minX + (i + .5) * spanX / width, y }
+        const closeness = Math.round(255 * (1 - shorelineDistance(point, row, nearby) / BANK_MM))
+        if (!closeness) continue
+        const offset = (j * width + i) * 4
+        if (closeness < pixels[offset + 1] || (closeness === pixels[offset + 1] && heightByte <= pixels[offset])) continue
+        pixels[offset] = heightByte
+        pixels[offset + 1] = closeness
+        pixels[offset + 3] = 255
+      }
     }
   }
   const result = { pixels, width, height, region: new THREE.Vector4(minX / 1000, minY / 1000, 1000 / spanX, 1000 / spanY),

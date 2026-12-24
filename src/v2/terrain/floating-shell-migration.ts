@@ -2,6 +2,7 @@ import {
   filterSceneForAudience, hasNonZeroHeightfield, type GroundSupportV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import { compileGeology } from './geology.js'
+import { groundPaints } from './floating.js'
 
 type Island = Extract<GroundSupportV2, { mode: 'floating' | 'auto' }>
 
@@ -17,9 +18,16 @@ export function migrateFloatingShells(doc: WorldDocumentV2): WorldDocumentV2 {
   const sculpted = doc.floors.filter(floor => layers.has(floor.id) && !floor.floatingShell && hasNonZeroHeightfield(floor.heightfield))
   const painted = new Set(doc.terrainAreas.filter(area => layers.has(area.floorId) && implicit(area.groundSupport)).map(area => area.floorId))
   if (!sculpted.length && !painted.size) return doc
-  const gm = compileGeology(filterSceneForAudience(doc, 'gm'))
-  const player = compileGeology(filterSceneForAudience(doc, 'player'))
   const sculptedIds = new Set(sculpted.map(floor => floor.id))
+  const gmScene = filterSceneForAudience(doc, 'gm')
+  const playerScene = filterSceneForAudience(doc, 'player')
+  // An implicit painted support still needs the full two-audience clearance
+  // decision, including paints that disappear from one projection.
+  const needsShell = (scene: typeof gmScene) => scene.floors.some(view =>
+    sculptedIds.has(view.floor.id) && !groundPaints(view).length)
+  if (!painted.size && !needsShell(gmScene) && !needsShell(playerScene)) return doc
+  const gm = compileGeology(gmScene)
+  const player = compileGeology(playerScene)
   let changed = false
   const floors = doc.floors.map(floor => {
     if (!sculptedIds.has(floor.id)) return floor

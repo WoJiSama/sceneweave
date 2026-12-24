@@ -1,4 +1,6 @@
 import * as THREE from 'three'
+import { setGeometryBounds } from './geometry-bounds.js'
+import { finishBuild } from './build-steps.js'
 import { isWorldSurfaceDetailMaterial } from './surface-detail.js'
 import { plainLampShader } from './lamp-shadows.js'
 import { canInstance } from './instance-transform.js'
@@ -145,7 +147,8 @@ function makeBatch({ wall, parts }: WallParts, allowSameDrawCount = false): Batc
   const reordered = new Uint16Array(offset)
   const uv = new Float32Array(vertices * 2)
   const geometry = new THREE.BufferGeometry()
-  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertices * 3), 3))
+  const positions = new Float32Array(vertices * 3)
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
   geometry.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(vertices * 3), 3))
   geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2))
   let first = 0, slot = 0
@@ -166,6 +169,7 @@ function makeBatch({ wall, parts }: WallParts, allowSameDrawCount = false): Batc
     firstVertex = copyWallVertices(part.geometry, matrices[i], geometry, firstVertex)
   }
   geometry.setIndex(new THREE.BufferAttribute(reordered, 1))
+  setGeometryBounds(geometry, positions)
   const proxy = new THREE.Mesh(geometry, [...ranges.keys()])
   configureProxy(proxy, parts[0].source, 'render-wall-batch')
   return { wall, parts, localTransforms, proxy, detail: parts[0].detail, sources: parts.map(({ source }) => source) }
@@ -251,24 +255,37 @@ function instanceWalls(batches: Batch[], scratch: THREE.Matrix4): InstanceBatch 
 /** Render opaque walls and roofs together and leave the original meshes available to picking and export. */
 export class WallRenderBatches {
   readonly group = new THREE.Group()
-  readonly hasFastCandidates: boolean
+  private fastCandidates = false
+  get hasFastCandidates() { return this.fastCandidates }
   private readonly batches: Batch[] = []
   private readonly unmatched: WallParts[] = []
   private readonly roofs: WallParts[] = []
   private readonly details: Detail[] = []
-  private readonly extras?: BuildingDrawBatches
+  private extras?: BuildingDrawBatches
   private readonly scratchMatrix = new THREE.Matrix4()
   private readonly scratchPosition = new THREE.Vector3()
   private fast: FastBatches | undefined
   private fastDirty = false
 
-  constructor(architecture: THREE.Group, private readonly tracker: ResourceTracker) {
+  constructor(architecture: THREE.Group, private readonly tracker: ResourceTracker, defer = false) {
     this.group.name = 'wall-render-batches'
+    if (!defer) finishBuild(this.build(architecture))
+  }
+
+  static *prepare(architecture: THREE.Group, tracker: ResourceTracker) {
+    const batches = new WallRenderBatches(architecture, tracker, true)
+    yield* batches.build(architecture)
+    return batches
+  }
+
+  private *build(architecture: THREE.Group) {
+    const { tracker } = this
     let wallCount = 0, roofCount = 0
     const members = architecture.children.flatMap(child => child.name === 'building-facades' ? child.children : [child])
     for (const wall of members) {
       const roof = wall.userData.roofGroup === true
       if (!(wall instanceof THREE.Group) || (!roof && wall.name !== 'wall' && wall.userData.buildingFacade !== true)) continue
+      yield
       const partsByDrawState = new Map<number, Part[]>()
       wall.updateWorldMatrix(false, true)
       const collect = (node: THREE.Object3D) => {
@@ -280,8 +297,8 @@ export class WallRenderBatches {
         // cannot invalidate the whole street. Wall/roof attachments only add.
         for (let p = node.parent; p && p !== wall; p = p.parent) if (pendingArchitectureDetail(p)) return
         if (part.detail) {
-          part.geometry.computeBoundingBox()
-          part.geometry.computeBoundingSphere()
+          if (!part.geometry.boundingBox) part.geometry.computeBoundingBox()
+          if (!part.geometry.boundingSphere) part.geometry.computeBoundingSphere()
           const bounds = part.geometry.boundingBox!
           this.details.push({ part, bounds: part.geometry.boundingSphere!, height: bounds.max.y - bounds.min.y, hidden: false })
         }
@@ -309,7 +326,7 @@ export class WallRenderBatches {
         this.group.add(batch.proxy)
       }
     }
-    this.hasFastCandidates = wallCount >= minimumWallCount || roofCount >= 2
+    this.fastCandidates = wallCount >= minimumWallCount || roofCount >= 2
     // A short street has too few repeated components to amortise the
     // additional detail buffers and transparent depth sorting.
     if (wallCount >= 16 || roofCount >= 2) this.extras = new BuildingDrawBatches(architecture, this.group)
@@ -373,7 +390,7 @@ export class WallRenderBatches {
       extra.push(geometry)
       // Roof geometry is already in plan coordinates. Its centre sets the cell without moving its source meshes.
       if (!this.matches(batch, true, true)) continue
-      geometry.computeBoundingBox()
+      if (!geometry.boundingBox) geometry.computeBoundingBox()
       batch.roofCenter = geometry.boundingBox!.getCenter(new THREE.Vector3())
       candidates.push(batch)
     }

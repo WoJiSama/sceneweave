@@ -7,6 +7,7 @@ import {
 } from './fluid-surface-shader.js'
 import type { ThreeQuality } from './prop-adapter.js'
 import type { ResourceTracker } from './resource-tracker.js'
+import { detailSamples } from './natural-samples.js'
 
 export type FluidDebugView = 'surface' | 'depth' | 'flow' | 'speed' | 'obstacles' | 'normal'
 const debugViews: readonly FluidDebugView[] = ['surface', 'depth', 'flow', 'speed', 'obstacles', 'normal']
@@ -47,7 +48,7 @@ export function fluidPalette(liquid: FluidLiquidV2, pack: ThreeThemePack): Fluid
 
 const tileSize = 256
 
-function generateNoise() {
+export function sampleWaveNoise() {
   let seed = 5053
   const random = () => {
     seed = Math.imul(seed, 1664525) + 1013904223
@@ -86,7 +87,9 @@ function generateNoise() {
 function waveTexture(tracker: ResourceTracker): THREE.DataTexture {
   const existing = noiseTextures.get(tracker)
   if (existing) return existing
-  const texture = tracker.trackTexture(new THREE.DataTexture(noiseData ??= generateNoise(), tileSize, tileSize))
+  const waves = detailSamples?.waves
+  noiseData ??= waves?.length === tileSize * tileSize * 4 ? waves : sampleWaveNoise()
+  const texture = tracker.trackTexture(new THREE.DataTexture(noiseData, tileSize, tileSize))
   texture.name = 'fluid-wave-field'
   texture.wrapS = texture.wrapT = THREE.RepeatWrapping
   texture.magFilter = THREE.LinearFilter

@@ -4,7 +4,7 @@ import { createTerrainProvider, groundRain, hasNonZeroHeightfield, hasSpatialGro
   rainFieldSteps, sameRainField, type TerrainProviderV2 } from '@sceneweave/terrain'
 import { buildArchitectureSteps, type ArchitectureScene, type ThreeThemePack } from './architecture.js'
 import { onArchitectureDetail } from './architecture-details.js'
-import type { BuildSteps } from './build-steps.js'
+import { cancelBuild, type BuildSteps } from './build-steps.js'
 import type { SurfaceTextureMode } from './engine.js'
 import { collectFloorLights, createProp, type LightSource } from './floor-lights.js'
 import type { LampShadows } from './lamp-shadows.js'
@@ -13,8 +13,8 @@ import { makePackResolver, type PackResolver } from './pack-context.js'
 import type { PropNode3D, ThreeQuality } from './prop-adapter.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { StaticPropBatches } from './static-prop-batches.js'
-import { surfaceVisuals } from './surface-visuals.js'
-import { buildTerrainSteps, setFluidShelter, type TerrainMeshCache, type TerrainScene } from './terrain.js'
+import { surfaceVisualSteps, type surfaceVisuals } from './surface-visuals.js'
+import { buildTerrainSteps, setFluidShelterSteps, type TerrainMeshCache, type TerrainScene } from './terrain.js'
 import { TreeShadowDepth } from './tree-shadow.js'
 import { TreeWind } from './tree-wind.js'
 import { WallRenderBatches } from './wall-render-batches.js'
@@ -61,8 +61,9 @@ export function* mountArchitecture(view: WorldViewV2, pack: ThreeThemePack, mode
   try {
     const architecture = yield* buildArchitectureSteps(view, pack, structureTracker, mode, terrainProvider, resolvePack)
     yield
-    const applyArchitecture = surfaceVisuals(undefined, architecture.group, view, structureTracker, undefined, { pack, resolvePack })
-    const wallBatches = new WallRenderBatches(architecture.group, structureTracker)
+    const applyArchitecture = yield* surfaceVisualSteps(undefined, architecture.group, view, structureTracker, undefined, { pack, resolvePack })
+    yield
+    const wallBatches = yield* WallRenderBatches.prepare(architecture.group, structureTracker)
     complete = true
     return { structureTracker, architecture, wallBatches, applyArchitecture }
   } finally {
@@ -84,17 +85,36 @@ export function* mountSurfaces(view: WorldViewV2, pack: ThreeThemePack, mode: Su
   let installed = false
   try {
     const terrainProvider = hasSpatialGround(view) || hasNonZeroHeightfield(view.floor.heightfield) ? createTerrainProvider(view) : undefined
-    const terrain = yield* buildTerrainSteps(view, pack, tracker, mode, !!meshes, terrainProvider, quality, meshes, previous, resolvePack, true, { staticExport })
-    yield
-    structure ??= yield* mountArchitecture(sharedMasks ? { ...view, privacyVolumes: [] } : view, pack, mode, terrainProvider, resolvePack)
+    const ground = buildTerrainSteps(view, pack, tracker, mode, !!meshes, terrainProvider, quality, meshes, previous, resolvePack, true, { staticExport })
+    const architecture = !structure && mountArchitecture(sharedMasks ? { ...view, privacyVolumes: [] } : view, pack, mode, terrainProvider, resolvePack)
+    let terrain: TerrainScene
+    try {
+      // Spend time waiting for numeric work on independent architecture.
+      // Keep the same assembly order and always join before shelter or bounds.
+      let step = ground.next()
+      while (!step.done) {
+        if (step.value === 'frame' && architecture && !structure) {
+          const part = architecture.next()
+          if (part.done) structure = part.value
+          step = ground.next(yield)
+        } else step = ground.next(yield step.value)
+      }
+      terrain = step.value
+      yield
+      if (!structure && architecture) structure = yield* architecture
+    } finally {
+      cancelBuild(ground)
+      if (architecture && !structure) cancelBuild(architecture)
+    }
+    if (!structure) throw new Error('Missing architecture')
     yield
     // Roof clipping for rain remains in force when the GM peels back a roof.
-    setFluidShelter(terrain, structure.architecture.roofShelter)
+    yield* setFluidShelterSteps(terrain, structure.architecture.roofShelter)
     const wet = groundRain(view.environment.weather) > 0 || resolveVisuals(view.environment).surface.drying < 100
     if (wet && meshes && (!meshes.rain || !sameRainField(meshes.rain.view, view))) {
       meshes.rain = { view, field: yield* rainFieldSteps(view) }
     }
-    const applySurface = surfaceVisuals(terrain, undefined, view, tracker, wet ? meshes?.rain?.field : undefined, { pack, resolvePack, quality })
+    const applySurface = yield* surfaceVisualSteps(terrain, undefined, view, tracker, wet ? meshes?.rain?.field : undefined, { pack, resolvePack, quality })
     installed = true
     return {
       tracker, terrain, terrainProvider, stageMode: view.environment.stageMode ?? 'plinth', applySurface,
@@ -181,20 +201,27 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
       // Queue the actual ground, shoulder, water and grass variants once
       // the rain and lamp hooks are installed, while models are still being
       // built. Do not upload textures until the sampling worker has finished.
-      const programs = new THREE.Group()
+      let programs = new THREE.Group()
       if (terrain.grass) {
         lampShadows?.attachMaterial(terrain.grass.material)
         programs.add(terrain.grass.compileSample())
       }
       const queued = new Set<string>()
       const surfaceTracker = surfaces.tracker
-      terrain.group.traverseVisible(node => {
-        if (!(node instanceof THREE.Mesh) || !(node.material instanceof THREE.MeshStandardMaterial)) return
+      const stack: THREE.Object3D[] = [terrain.group]
+      while (stack.length) {
+        const node = stack.pop()!
+        if (!node.visible) continue
+        for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i])
+        if (!(node instanceof THREE.Mesh) || !(node.material instanceof THREE.MeshStandardMaterial)) continue
         const material = node.material
-        const key = [material.customProgramCacheKey(), material.vertexColors, !!material.map, material.side].join('/')
-        if (queued.has(key)) return
+        const key = [material.customProgramCacheKey(), material.vertexColors, !!material.map, material.side,
+          node.type, node instanceof THREE.InstancedMesh && !!node.instanceColor, ...Object.keys(node.geometry.attributes)].join('/')
+        if (queued.has(key)) continue
         queued.add(key)
-        programs.children.push(new THREE.Mesh(node.geometry, material))
+        // Borrow the actual sample without reparenting it. A plain Mesh loses
+        // the instance colour and per-instance sky inputs of a rock batch.
+        programs.children.push(node)
         if (view.audience === 'gm' && !terrain.sampled && view.props.length >= largeViewPropCount && node.name === 'plinth-body') {
           // The first stroke introduces a double-sided soil skirt.
           const sample = surfaceTracker.trackMaterial(material.clone(), true)
@@ -203,7 +230,12 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
           sample.side = THREE.DoubleSide
           programs.children.push(new THREE.Mesh(node.geometry, sample))
         }
-      })
+        if (programs.children.length >= 3) {
+          queuePrograms(programs)
+          programs = new THREE.Group()
+          yield
+        }
+      }
       if (programs.children.length) {
         queuePrograms(programs)
         yield
@@ -261,7 +293,7 @@ export function* mountFloor(view: WorldViewV2, pack: ThreeThemePack, quality: Th
     overview = props.size >= largeViewPropCount && view.props.some(prop => resolvePack(prop.packId).overviewModels)
       ? new OverviewPropBatches(group, view.props, props, pack.overviewModels, new Set(lights.map(light => light.parent)), resolvePack) : undefined
     batches = new StaticPropBatches(group, props, interactive)
-    if (interactive && props.size && (!meshes || props.size >= largeViewPropCount)) {
+    if (interactive && props.size && (!meshes || props.size >= largeViewPropCount || query)) {
       yield
       yield* batches.prepare()
     }

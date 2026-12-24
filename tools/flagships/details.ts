@@ -9,27 +9,51 @@ import type { Layout } from './layout.js'
 
 type Vec = [number, number, number]
 const beamAxis = new THREE.Vector3(0, 1, 0)
+const grainAxes: Vec[] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+
+type Finish = { roughness?: number; variation?: number; endGrain?: number }
+type Finishes = Readonly<Record<string, Finish>>
 
 export class Detail {
   private parts = new Map<string, THREE.BufferGeometry[]>()
 
-  part(finish: string, geometry: THREE.BufferGeometry, at: Vec, roll = 0) {
+  constructor(private readonly finishes: Finishes = {}) {}
+
+  part(finish: string, geometry: THREE.BufferGeometry, at: Vec, roll = 0, grainAxis?: Vec) {
+    const parts = this.parts.get(finish) ?? []
+    const surface = this.finishes[finish]
+    if (surface?.variation || surface?.endGrain) {
+      const normals = geometry.getAttribute('normal')
+      const colors = new Float32Array(geometry.getAttribute('position').count * 3)
+      // Use the stable order within a material group so duplicate corners
+      // keep identical values when the finished meshes are welded.
+      const salt = (Math.imul(parts.length + 1, 0x9e3779b9) >>> 0) / 0x100000000
+      const shade = 1 - salt * THREE.MathUtils.clamp(surface.variation ?? 0, 0, .18)
+      const endGrain = THREE.MathUtils.clamp(surface.endGrain ?? 0, 0, .14)
+      for (let i = 0; i < colors.length / 3; i++) {
+        const alignment = grainAxis && normals ? Math.abs(normals.getX(i) * grainAxis[0] +
+          normals.getY(i) * grainAxis[1] + normals.getZ(i) * grainAxis[2]) : 0
+        const value = shade - endGrain * Math.min(1, alignment) ** 6
+        colors.fill(value, i * 3, i * 3 + 3)
+      }
+      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+    }
     geometry.deleteAttribute('uv')
     geometry.rotateZ(roll).translate(...at)
-    const parts = this.parts.get(finish) ?? []
     parts.push(geometry.index ? geometry.toNonIndexed() : geometry)
     this.parts.set(finish, parts)
   }
 
   box(color: string, size: Vec, at: Vec, roll = 0) {
-    this.part(color, new THREE.BoxGeometry(...size), at, roll)
+    this.part(color, new THREE.BoxGeometry(...size), at, roll, grainAxes[size.indexOf(Math.max(...size))])
   }
 
   beam(color: string, a: Vec, b: Vec, r: number, tip = r, segments = 6) {
     const from = new THREE.Vector3(...a), to = new THREE.Vector3(...b)
     const g = new THREE.CylinderGeometry(tip, r, from.distanceTo(to), segments)
-    g.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(beamAxis, to.clone().sub(from).normalize()))
-    this.part(color, g, from.lerp(to, .5).toArray())
+    const axis = to.clone().sub(from).normalize()
+    g.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(beamAxis, axis))
+    this.part(color, g, from.lerp(to, .5).toArray(), 0, axis.toArray())
   }
 
   async embed(w: Layout, id: string, name: string) {
@@ -39,7 +63,8 @@ export class Detail {
     for (const [finish, parts] of this.parts) {
       const [color, emission] = finish.split('/')
       const material = new THREE.MeshStandardMaterial({
-        color, roughness: .78, emissive: emission ? color : 0,
+        color, roughness: this.finishes[finish]?.roughness ?? .78,
+        vertexColors: parts[0].hasAttribute('color'), emissive: emission ? color : 0,
         emissiveIntensity: Number(emission ?? 0)
       })
       root.add(new THREE.Mesh(mergeVertices(mergeGeometries(parts)), material))
@@ -94,8 +119,8 @@ export function pennant(w: Layout) {
 
 // A decorative, hollow archivolt. The opening and its ceiling are cut in
 // the actual host, so removing the trim still leaves a walkable tunnel.
-export function archivolt(w: Layout, id: string, span: number, height: number, rise: number, stone: string[], accent: string) {
-  const a = new Detail()
+export function archivolt(w: Layout, id: string, span: number, height: number, rise: number, stone: string[], accent: string, finishes?: Finishes) {
+  const a = new Detail(finishes)
   const r = span / 2, thick = Math.min(.86, span * .061)
   for (const side of [-1, 1]) {
     const x = side * (r + thick * .35)

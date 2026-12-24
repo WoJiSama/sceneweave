@@ -1,8 +1,8 @@
 import * as THREE from 'three'
 import { NATURAL_BIOMES } from '@sceneweave/core'
 import type { BoundsMm, WorldViewV2 } from '@sceneweave/core'
-import { createNaturalField, naturalChanges, type NaturalField, type TerrainBoundsM } from '@sceneweave/terrain'
-import { detailSize, sampleDetails, samplePixels, sampleSize, type NaturalPixels, type Channels } from './natural-samples.js'
+import { createNaturalField, hasRockMassHosts, naturalChanges, type NaturalField, type TerrainBoundsM } from '@sceneweave/terrain'
+import { detailSize, lendDetailSamples, sampleDetails, samplePixels, sampleSize, type NaturalPixels, type Channels, type DetailSamples } from './natural-samples.js'
 import type { BuildSteps } from './build-steps.js'
 
 type GroundSamples = Channels & Pick<NaturalPixels, 'detail'>
@@ -34,6 +34,11 @@ export function startGroundRasters(views: readonly WorldViewV2[]) {
     pixels.set(view.floor.id, channels)
   }
   if (!jobs.length) return
+  const extra = views.length > 1 && !detailPixels ? {
+    waves: views.some(v => v.terrainAreas.some(a => a.kind === 'water')),
+    leaves: views.some(hasRockMassHosts),
+  } : undefined
+  let releaseSamples: (() => void) | undefined
   let worker: Worker | undefined
   let cursor = 0, deadline = 0, failed = false, disposed = false, hasDetail = false
   function post() {
@@ -41,7 +46,8 @@ export function startGroundRasters(views: readonly WorldViewV2[]) {
     const { pixels: { view }, bounds } = jobs[cursor]
     deadline = performance.now() + 1500
     // Never clone embedded media or extension data into a sampling job.
-    worker!.postMessage({ view: { ...view, assets: {}, notes: [], lights: [], extensions: undefined }, bounds, detail: !!detail && !cursor })
+    worker!.postMessage({ view: { ...view, assets: {}, notes: [], lights: [], extensions: undefined }, bounds, detail: !!detail && !cursor,
+      extra: cursor === jobs.length - 1 ? extra : undefined })
   }
   function write(data: GroundSamples) {
     const target = jobs[cursor].pixels
@@ -60,9 +66,14 @@ export function startGroundRasters(views: readonly WorldViewV2[]) {
   }
   try {
     worker = new Worker(new URL('./natural-ground.worker.ts', import.meta.url), { type: 'module' })
-    worker.onmessage = (event: MessageEvent<GroundSamples>) => {
-      if (failed || disposed || cursor === jobs.length) return
+    worker.onmessage = (event: MessageEvent<GroundSamples | { samples: DetailSamples }>) => {
+      if (failed || disposed) return
       try {
+        if ('samples' in event.data) {
+          if (extra && cursor === jobs.length) releaseSamples = lendDetailSamples(event.data.samples)
+          return
+        }
+        if (cursor === jobs.length) return
         write(event.data)
         post()
       } catch { failed = true }
@@ -93,6 +104,7 @@ export function startGroundRasters(views: readonly WorldViewV2[]) {
   function dispose() {
     if (disposed) return
     disposed = true
+    releaseSamples?.()
     worker!.terminate()
     for (const job of jobs) pending.delete(job.pixels)
   }

@@ -67,9 +67,9 @@ function faceBounds({ a, b, c }: GeologyFacetV2): BoundsMm {
 }
 
 function barycentric({ a, b, c }: GeologyFacetV2, p: PointMm) {
-  const u = difference(b, a), v = difference(c, a), q = difference(p, a)
-  const area = cross(u, v)
-  return [cross(q, v) / area, cross(u, q) / area]
+  const ux = b.x - a.x, uy = b.y - a.y, vx = c.x - a.x, vy = c.y - a.y
+  const x = p.x - a.x, y = p.y - a.y, area = ux * vy - uy * vx
+  return [(x * vy - y * vx) / area, (ux * y - uy * x) / area]
 }
 
 type ShellShape = {
@@ -234,38 +234,57 @@ function improveBands(plan: readonly PlanFace[], faces: GeologyFacetV2[], depth:
   return result
 }
 
+interface Knot { id: number; distance: number; vertex?: WorldPointMm }
+interface Bisection { mid: WorldPointMm; length: number; selected: boolean }
+interface Cut { u: WorldPointMm; v: WorldPointMm; edge: Bisection }
+
 // Bisect long interior edges on both incident faces in the same order.
 // No boundary, hole, collar or narrow-neck edge is split. This gives a
 // terminal fan enough shared knots for more than one rock spine, even on
 // a rectangular island whose inset bands have just four corners.
-function refineInterior(plan: readonly PlanFace[], extent: number, distance: (p: PointMm) => number) {
+function refineInterior(plan: readonly PlanFace[], extent: number, knot: (p: PointMm) => Knot) {
   let faces = plan
   const budget = Math.min(2900, plan.length + 600)
-  const edgeKey = (a: PointMm, b: PointMm) => [keyOf(a), keyOf(b)].sort().join('|')
+  const minLength = Math.max(240, extent * .24), minOffset = extent * .29
   for (let pass = 0; pass < 3 && faces.length + 2 <= budget; pass++) {
-    const candidates = new Map<string, { mid: WorldPointMm; length: number }>()
-    for (const { a, b, c } of faces) {
-      for (const [u, v] of [[a, b], [b, c], [c, a]]) {
-        const length = Math.hypot(u.x - v.x, u.y - v.y)
-        if (length < Math.max(240, extent * .24) || Math.min(distance(u), distance(v)) < extent * .29) continue
-        const key = edgeKey(u, v)
-        if (!candidates.has(key)) candidates.set(key, { length, mid: { x: (u.x + v.x) / 2, y: (u.y + v.y) / 2, elevationMm: 0 } })
+    const candidates = new Map<number, Bisection>()
+    const incident: Cut[][] = []
+    function consider(i: number, u: WorldPointMm, v: WorldPointMm) {
+      const length = Math.hypot(u.x - v.x, u.y - v.y)
+      if (length < minLength) return
+      const a = knot(u), b = knot(v)
+      if (Math.min(a.distance, b.distance) < minOffset) return
+      const hi = Math.max(a.id, b.id), key = hi * (hi + 1) / 2 + Math.min(a.id, b.id)
+      let edge = candidates.get(key)
+      if (!edge) {
+        const mid = { x: (u.x + v.x) / 2, y: (u.y + v.y) / 2, elevationMm: 0 }
+        candidates.set(key, edge = { length, mid, selected: true })
       }
+      const cuts = incident[i] ??= []
+      cuts.push({ u, v, edge })
+    }
+    for (let i = 0; i < faces.length; i++) {
+      const { a, b, c } = faces[i]
+      consider(i, a, b)
+      consider(i, b, c)
+      consider(i, c, a)
     }
     if (!candidates.size) break
-    // Reserve two faces per edge, never exhaust the budget halfway
-    // through a pair. Dense coasts already have ample short edges.
-    const midpoints = new Map([...candidates].sort((a, b) => b[1].length - a[1].length).slice(0, (budget - faces.length) / 2))
+    // Both incident faces refer to the same decision. Only a truncated
+    // pass needs a global stable sort, with encounter order breaking ties.
+    const limit = Math.floor((budget - faces.length) / 2)
+    if (candidates.size > limit) {
+      const ordered = [...candidates.values()].sort((a, b) => b.length - a.length)
+      for (let i = limit; i < ordered.length; i++) ordered[i].selected = false
+    }
     const result: PlanFace[] = []
-    for (const face of faces) {
-      const { a, b, c } = face
-      const cuts = [[a, b], [b, c], [c, a]].flatMap(([u, v]) => {
-        const cut = midpoints.get(edgeKey(u, v))
-        return cut ? [{ u, v, ...cut }] : []
-      }).sort((p, q) => q.length - p.length)
-      if (!cuts.length) { result.push(face); continue }
-      const parts = [[a, b, c]]
-      for (const { u, v, mid } of cuts) {
+    for (let i = 0; i < faces.length; i++) {
+      const face = faces[i], cuts = incident[i]
+      if (!cuts || !cuts.some(c => c.edge.selected)) { result.push(face); continue }
+      if (cuts.length > 1) cuts.sort((p, q) => q.edge.length - p.edge.length)
+      const parts = [[face.a, face.b, face.c]]
+      for (const { u, v, edge: { selected, mid } } of cuts) {
+        if (!selected) continue
         const index = parts.findIndex(t => t.includes(u) && t.includes(v))
         const [tri] = parts.splice(index, 1)
         const other = tri[(tri.indexOf(v) + 1) % 3]
@@ -301,17 +320,17 @@ function pinRoots(plan: readonly PlanFace[], roots: readonly IslandRoot[]) {
 export function buildFloatingShell({ rings, depth, extent, seed, profile, areaId, cacheScope, base, suspendedAt }: ShellShape): FloatingShell {
   const morphology = islandMorphology(rings, seed)
   const shallow = morphology.shallowness(depth)
-  const offsets = new Map<string, number>()
-  function distance(p: PointMm) {
-    const key = keyOf(p)
-    let d = offsets.get(key)
-    if (d === undefined) {
-      d = morphology.distance(p)
-      offsets.set(key, d)
-    }
-    return d
+  // Adjacent bands have separate point objects. Intern the exact XY pair
+  // locally, sharing the coast distance, edge ID and final lifted vertex.
+  const columns = new Map<number, Map<number, Knot>>()
+  let nextId = 0
+  function knot(p: PointMm) {
+    let column = columns.get(p.x)
+    if (!column) columns.set(p.x, column = new Map())
+    let entry = column.get(p.y)
+    if (!entry) column.set(p.y, entry = { id: nextId++, distance: morphology.distance(p) })
+    return entry
   }
-  const vertices = new Map<string, WorldPointMm>()
   const lip = Math.max(20, Math.min(380, depth * .022))
   const collar = Math.min(600, Math.max(80, extent * .045), lip * 2)
   const bands = profile === 'terraced'
@@ -328,7 +347,7 @@ export function buildFloatingShell({ rings, depth, extent, seed, profile, areaId
     return 1
   }
   const stations = [collar, ...bands.slice(0, -1).map(([t]) => extent * t)].filter((d, i) => !i || d > collar)
-  const original = contourPlan(rings, stations, distance, cacheScope)
+  const original = contourPlan(rings, stations, p => knot(p).distance, cacheScope)
   const bevel = (d: number) => Math.min(1, d / collar) * Math.min(depth * .045, 420)
   function originalSlope({ x, y }: PointMm, t: number) {
     const lean = naturalNoise((x + y * .31) / 11300, (y - x * .18) / 7900, seed)
@@ -339,21 +358,20 @@ export function buildFloatingShell({ rings, depth, extent, seed, profile, areaId
   // New vertices can redistribute volume laterally without spending more
   // vertical clearance. 'base' still clips each vertex to local support.
   let lowest = Infinity
-  const knots = new Set<string>()
+  const knots = new Set<Knot>()
   for (const face of original) for (const p of [face.a, face.b, face.c]) {
-    const key = keyOf(p)
-    if (knots.has(key)) continue
-    knots.add(key)
-    const d = distance(p)
+    const entry = knot(p)
+    if (knots.has(entry)) continue
+    knots.add(entry)
+    const d = entry.distance
     lowest = Math.min(lowest, base(p, thickness(d, originalSlope(p, Math.min(1, d / extent)))))
   }
-  const plan = pinRoots(refineInterior(original, extent, distance), morphology.roots)
+  const plan = pinRoots(refineInterior(original, extent, knot), morphology.roots)
   function vertex(p: PointMm) {
     const { x, y } = p
-    const key = keyOf(p)
-    const previous = vertices.get(key)
-    if (previous) return previous
-    const d = distance(p), t = Math.min(1, d / extent)
+    const entry = knot(p)
+    if (entry.vertex) return entry.vertex
+    const d = entry.distance, t = Math.min(1, d / extent)
     // Transfer excess lip thickness into the bevel without moving any
     // coastline or inset knot in plan. The short exposed seam follows the
     // local fracture instead of becoming a straight 380 mm fascia.
@@ -375,9 +393,8 @@ export function buildFloatingShell({ rings, depth, extent, seed, profile, areaId
     // Broad faces meet the excavator's rounded fragments at these knots.
     // Snap the shared elevation once so both land in the same weld bucket.
     const elevationMm = Math.ceil(base(p, Math.min(depth, fitted)) * 1e5) / 1e5
-    const result = { x, y, elevationMm }
-    vertices.set(key, result)
-    return result
+    entry.vertex = { x, y, elevationMm }
+    return entry.vertex
   }
   const faces: GeologyFacetV2[] = plan.map(({ a, b, c }) => {
     const p = { x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 }

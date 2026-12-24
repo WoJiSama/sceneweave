@@ -215,6 +215,9 @@ export type AtmosphereMood = 'bright' | 'warm' | 'grim' | 'night'
 
 export const ATMOSPHERE_MOODS: readonly AtmosphereMood[] = ['bright', 'warm', 'grim', 'night']
 
+export type LightingLook = 'miniature' | 'monumental'
+export const LIGHTING_LOOKS: readonly LightingLook[] = ['miniature', 'monumental']
+
 export interface EnvironmentV2 {
   globalWaterLevelMm?: number
   underwater?: UnderwaterV2
@@ -223,6 +226,7 @@ export interface EnvironmentV2 {
   timeOfDay: TimeOfDay
   weather: WeatherKind
   mood?: AtmosphereMood
+  lookStyle?: LightingLook
   weathering?: WeatheringLevel
   artStyle2D: ArtStyle2D
   sunAzimuthDeg: number
@@ -230,6 +234,10 @@ export interface EnvironmentV2 {
   /** Omitted in older blueprints, which use the plinth stage. */
   stageMode?: StageMode3D
   visuals3D?: Visuals3D
+}
+
+export function resolveLookStyle(env: Pick<EnvironmentV2, 'lookStyle'>): LightingLook {
+  return env.lookStyle ?? 'miniature'
 }
 
 export function resolveMood(env: Pick<EnvironmentV2, 'mood' | 'timeOfDay' | 'weather'>, packId?: string): AtmosphereMood {

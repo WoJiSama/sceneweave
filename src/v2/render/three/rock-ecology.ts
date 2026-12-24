@@ -163,8 +163,8 @@ export function rockEcologyUniforms(tracker: ResourceTracker, view: WorldViewV2)
   return binding.uniforms
 }
 
-/** Only visit cells under a disk. Re-evaluate a competing slot instead of allocating
- * another atlas-sized score buffer. The shader evaluates the exact footprint at p. */
+/** Rasterize one occupied row at a time. The winning strength is a double
+ * just like the original comparison, and ties keep the earlier table slot. */
 export function encodeEcologyContactPixels(upload: Uint8Array,
   { boundsMm, width, height }: Pick<RockContactFieldV3, 'boundsMm' | 'width' | 'height'>,
   tracker: ResourceTracker, view: WorldViewV2) {
@@ -176,28 +176,43 @@ export function encodeEcologyContactPixels(upload: Uint8Array,
   const cellRadiusMm = Math.ceil(500 * Math.hypot(dx, dz))
   // Rank by influence at the texel centre. If no disk covers the centre,
   // use peak influence on its boundary so sub-texel pockets still render.
-  function strength(i: number, x: number, z: number) {
-    const p = pos[i]
-    const u = Math.abs(x - p.x), v = Math.abs(z - p.y), d2 = u * u + v * v, r2 = p.w * p.w
-    if (d2 < r2) return 1 + meta[i].y * (1 - THREE.MathUtils.smoothstep(d2, 0, r2))
-    const edge = Math.max(0, u - dx * .5) ** 2 + Math.max(0, v - dz * .5) ** 2
-    return meta[i].y * (1 - THREE.MathUtils.smoothstep(edge, 0, r2))
-  }
+  const rows: { i: number; left: number; right: number; nearMask: boolean }[][] = []
+  let first = height, last = 0
   for (let i = 0; i < pos.length; i++) {
     if (!meta[i].w) continue
-    const p = pos[i], q = i + 1
+    const p = pos[i]
     // The nearest texel can extend beyond the physical disk. Reject touched
     // mask cells even if the shader would already fade out at those points.
     const nearMask = visible && !visible({ x: p.x * 1000, y: p.y * 1000 }, p.w * 1000 + 2 * cellRadiusMm,
       p.z * 1000, meta[i].x * 1000)
     const left = Math.max(0, Math.floor((p.x - p.w - x0) / dx)), right = Math.min(width, Math.ceil((p.x + p.w - x0) / dx))
     const top = Math.max(0, Math.floor((p.y - p.w - z0) / dz)), bottom = Math.min(height, Math.ceil((p.y + p.w - z0) / dz))
-    for (let row = top; row < bottom; row++) for (let col = left; col < right; col++) {
-      const x = x0 + (col + .5) * dx, z = z0 + (row + .5) * dz
-      const k = 4 * (row * width + col) + 3, a = upload[k], previous = Math.min(a, 255 - a)
-      if (strength(i, x, z) <= (previous ? strength(previous - 1, x, z) : 0)) continue
-      if (nearMask && !visible({ x: x * 1000, y: z * 1000 }, cellRadiusMm, p.z * 1000, meta[i].x * 1000)) continue
-      upload[k] = a >= 128 ? 255 - q : q
+    if (left >= right || top >= bottom) continue
+    const disk = { i, left, right, nearMask: !!nearMask }
+    first = Math.min(first, top)
+    last = Math.max(last, bottom)
+    for (let row = top; row < bottom; row++) (rows[row] ??= []).push(disk)
+  }
+  if (first >= last) return
+  const strength = new Float64Array(width)
+  for (let row = first; row < last; row++) {
+    const disks = rows[row]
+    if (!disks) continue
+    const z = z0 + (row + .5) * dz
+    strength.fill(0)
+    for (const { i, left, right, nearMask } of disks) {
+      const p = pos[i], q = i + 1, r2 = p.w * p.w
+      const v = Math.abs(z - p.y), edgeZ = Math.max(0, v - dz * .5) ** 2
+      for (let col = left; col < right; col++) {
+        const x = x0 + (col + .5) * dx, u = Math.abs(x - p.x), d2 = u * u + v * v
+        const score = d2 < r2 ? 1 + meta[i].y * (1 - THREE.MathUtils.smoothstep(d2, 0, r2))
+          : meta[i].y * (1 - THREE.MathUtils.smoothstep(Math.max(0, u - dx * .5) ** 2 + edgeZ, 0, r2))
+        if (score <= strength[col]) continue
+        if (nearMask && visible && !visible({ x: x * 1000, y: z * 1000 }, cellRadiusMm, p.z * 1000, meta[i].x * 1000)) continue
+        strength[col] = score
+        const k = 4 * (row * width + col) + 3
+        upload[k] = upload[k] >= 128 ? 255 - q : q
+      }
     }
   }
 }

@@ -1,6 +1,8 @@
 import * as THREE from 'three'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { writeTransform } from './merged-prop-mesh.js'
+import { setGeometryBounds } from './geometry-bounds.js'
 import { mergedSurfaceDetail } from './surface-detail.js'
+import { finishBuild } from './build-steps.js'
 import type { ResourceTracker } from './resource-tracker.js'
 
 // These are independent, fixed leaves built by addBox/addBeam or solidDeckGeometry.
@@ -12,7 +14,64 @@ const identity = new THREE.Matrix4()
 
 type Part = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
 
+/** Every native box and tread uses tightly packed, indexed triangles. Fill the
+ * final arrays directly. Leave unrelated geometry or custom attributes alone. */
+function* pathGeometry(batch: Part[], path: THREE.Group, local: boolean) {
+  let count = 0, corners = 0
+  const colored = batch[0].geometry.hasAttribute('color')
+  for (const { geometry } of batch) {
+    const { position, normal, uv, color } = geometry.attributes
+    if (!geometry.index || Object.keys(geometry.morphAttributes).length ||
+      Object.keys(geometry.attributes).length !== (colored ? 4 : 3) ||
+      !(position instanceof THREE.BufferAttribute) || !(normal instanceof THREE.BufferAttribute) || !(uv instanceof THREE.BufferAttribute) ||
+      position.itemSize !== 3 || normal.itemSize !== 3 || uv.itemSize !== 2 || normal.count !== position.count || uv.count !== position.count ||
+      !(position.array instanceof Float32Array) || !(normal.array instanceof Float32Array) || !(uv.array instanceof Float32Array) ||
+      position.normalized || normal.normalized || uv.normalized ||
+      colored && (!(color instanceof THREE.BufferAttribute) || !(color.array instanceof Uint8Array) ||
+        !color.normalized || color.itemSize !== 3 || color.count !== position.count)) return
+    count += position.count
+    corners += geometry.index.count
+  }
+  const result = new THREE.BufferGeometry()
+  const index = count > 65535 ? new Uint32Array(corners) : new Uint16Array(corners)
+  const positions = new Float32Array(count * 3), normals = new Float32Array(count * 3), uvs = new Float32Array(count * 2)
+  const colors = colored ? new Uint8Array(count * 3) : undefined
+  const grain = local ? new Float32Array(count * 3) : undefined
+  result.setIndex(new THREE.BufferAttribute(index, 1))
+  result.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  result.setAttribute('normal', new THREE.BufferAttribute(normals, 3))
+  result.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
+  if (colors) result.setAttribute('color', new THREE.BufferAttribute(colors, 3, true))
+  if (grain) result.setAttribute('swOriginalPosition', new THREE.BufferAttribute(grain, 3))
+  const parent = new THREE.Matrix4(), scratch = new THREE.Matrix3()
+  let offset = 0, cursor = 0, processed = 0
+  for (const mesh of batch) {
+    if (++processed % 32 === 0) yield
+    mesh.updateMatrix()
+    // A stone course is nested one level below the transformed abutment.
+    const transform = mesh.parent === path ? mesh.matrix : parent.multiplyMatrices(mesh.parent!.matrix, mesh.matrix)
+    const { position, normal, uv, color } = mesh.geometry.attributes
+    // Treads in the path's own frame must keep the original normal rounding.
+    if (!local && transform.equals(identity)) {
+      positions.set(position.array, offset * 3)
+      normals.set(normal.array, offset * 3)
+    } else writeTransform(result, offset, mesh.geometry, transform, scratch)
+    uvs.set(uv.array, offset * 2)
+    colors?.set(color.array, offset * 3)
+    grain?.set(position.array, offset * 3)
+    const ids = mesh.geometry.index!
+    for (let i = 0; i < ids.count; i++) index[cursor++] = ids.getX(i) + offset
+    offset += position.count
+  }
+  setGeometryBounds(result, positions)
+  return result
+}
+
 export function batchPathParts(root: THREE.Group, tracker: ResourceTracker) {
+  finishBuild(batchPathPartSteps(root, tracker))
+}
+
+export function* batchPathPartSteps(root: THREE.Group, tracker: ResourceTracker) {
   for (const path of root.children) {
     if (!(path instanceof THREE.Group) || !path.userData.pathId) continue
     const batches = new Map<string, Part[]>()
@@ -39,19 +98,10 @@ export function batchPathParts(root: THREE.Group, tracker: ResourceTracker) {
     }
     for (const batch of batches.values()) {
       if (batch.length < 2) continue
+      yield
       const first = batch[0], source = first.material
       const local = mergedSurfaceDetail(source)?.worldGrain === false
-      const buffers = batch.map(mesh => {
-        mesh.updateMatrix()
-        // Treads are already in the path's frame. Avoid an extra transform
-        // and normal renormalization for them.
-        const transform = mesh.parent === path ? mesh.matrix : new THREE.Matrix4().multiplyMatrices(mesh.parent!.matrix, mesh.matrix)
-        if (!local && transform.equals(identity)) return mesh.geometry
-        const copy = new THREE.BufferGeometry().copy(mesh.geometry).applyMatrix4(transform)
-        if (local) copy.setAttribute('swOriginalPosition', mesh.geometry.getAttribute('position'))
-        return copy
-      })
-      const geometry = mergeGeometries(buffers)
+      const geometry = yield* pathGeometry(batch, path, local)
       if (!geometry) continue
       if (local) {
         // Surface detail has chosen the grain axis on each original piece.

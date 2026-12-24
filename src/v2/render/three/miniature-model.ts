@@ -180,7 +180,7 @@ export class MiniatureModel {
       let material = materials.get(paintKey)
       if (!material) {
         material = cuboid ? new THREE.MeshStandardMaterial({ color: map ? '#ffffff' : tokenColor(design, f.paint),
-          map, roughness: .91, transparent: cutout, alphaTest: cutout ? 1 / 255 : 0 })
+          map: map ?? null, roughness: .91, transparent: cutout, alphaTest: cutout ? 1 / 255 : 0 })
           : miniaturePaint(f.paint, tokenColor(design, f.paint), true, trim && tokenColor(design, trim), plate)
         if (decoration) this.finish.apply(material, f.paint === 'wood' ? 'wood'
           : ['metal', 'gold'].includes(f.paint) ? 'metal' : 'decoration')

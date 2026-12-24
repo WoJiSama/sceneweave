@@ -1,6 +1,8 @@
 import * as THREE from 'three'
 import { mediumOptics, type OpticalUniforms } from './medium-optics.js'
-import { compileMaterials, releaseMaterial } from './material-link.js'
+import { releaseMaterial } from './material-link.js'
+import type { A4WarmupJob } from './a4-contract.js'
+import { installIndirectCapture, requiresResolvedAlpha } from './indirect-capture.js'
 import { plainLampShader, registerPlainOptics } from './lamp-shadows.js'
 
 // A batch may copy the source material's shader hooks. A later lamp or
@@ -56,7 +58,7 @@ export class MediumTransparency {
   private noOcean = false
   count = 0
 
-  constructor(private readonly uniforms: OpticalUniforms) {
+  constructor(private readonly uniforms: OpticalUniforms, private readonly captureScope?: object) {
     this.bubbles = bubbleField(uniforms)
   }
 
@@ -115,6 +117,8 @@ export class MediumTransparency {
     material.addEventListener('dispose', release)
   }
 
+  private transport = true
+
   private readonly collect = (node: THREE.Object3D) => {
     const draw = node as THREE.Object3D & { material?: THREE.Material | THREE.Material[] }
     if (!draw.material) return
@@ -125,32 +129,36 @@ export class MediumTransparency {
 
   private include(m: THREE.Material, name: string) {
     if (!m.visible) return
-    if (!m.transparent) {
+    if (!requiresResolvedAlpha(m)) {
+      if (this.captureScope) installIndirectCapture(m, this.captureScope)
       this.opaque.add(m)
       return
     }
-    this.bind(m, name)
+    if (this.transport) this.bind(m, name)
     this.transparent.add(m)
   }
 
-  prepareBubbles(renderer: THREE.WebGLRenderer, camera: THREE.Camera, world: THREE.Scene) {
-    const probe = new THREE.Scene().add(this.bubbles)
+  bubbleJob(camera: THREE.Camera, world: THREE.Scene, target: A4WarmupJob['target']): A4WarmupJob {
+    const probe = new THREE.Scene()
+    probe.children.push(this.bubbles)
     // Three includes the visible shadow and light counts in the key even
     // for unlit ShaderMaterial. Borrow the lights without reparenting them
     // and keep the fog-free scene used by the transparent pass.
     world.traverseVisible(node => { if (node instanceof THREE.Light) probe.children.push(node) })
-    try { return compileMaterials(renderer, probe, camera) }
-    finally { this.bubbles.removeFromParent() }
+    return { scene: probe, camera, target }
   }
 
-  stage(scene: THREE.Object3D) {
+  stage(scene: THREE.Object3D, transport = true) {
+    this.transport = transport
     this.opaque.clear()
     this.transparent.clear()
     scene.traverseVisible(this.collect)
   }
 
-  drawOpaque(scene: THREE.Scene, draw: () => void) {
-    this.stage(scene)
+  get hasTransparent() { return this.transparent.size > 0 }
+
+  drawOpaque(scene: THREE.Scene, draw: () => void, transport = true) {
+    this.stage(scene, transport)
     try {
       for (const m of this.transparent) m.visible = false
       draw()
@@ -163,7 +171,7 @@ export class MediumTransparency {
     amount: number, elapsed: number, viewportHeight: number) {
     const { background } = scene
     const { autoClear } = renderer
-    this.count = this.uniforms.swOcean.value.x > 0 ? Math.round(amount * 1450) : 0
+    this.count = this.transport && this.uniforms.swOcean.value.x > 0 ? Math.round(amount * 1450) : 0
     if (!this.transparent.size && !this.count) {
       this.opaque.clear()
       return false
@@ -182,7 +190,7 @@ export class MediumTransparency {
         this.bubbles.material.uniforms.swBubbleScale.value = viewportHeight * camera.projectionMatrix.elements[5] * .5
         scene.add(this.bubbles)
       }
-      this.uniforms.swProject.value = true
+      this.uniforms.swProject.value = this.transport
       renderer.render(scene, camera)
       return true
     } finally {

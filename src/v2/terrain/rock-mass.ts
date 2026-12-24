@@ -11,6 +11,7 @@ import {
 import { collectSlopeRockCandidates } from './rock-mass-slopes.js'
 import type { RockMassInstanceV3, RockMassPlanV3 } from './rock-mass-types.js'
 import { rockNominalHeightForPhysicalRatio } from './rock-shape-contract.js'
+import { sourceFloor } from './terrain-projection.js'
 
 // Custom fits can propose several pieces. Every retry has to seat the final
 // integer dimensions and clear the same conservative YXZ box as collision.
@@ -92,7 +93,10 @@ export function compileRockMassPlan(view: WorldViewV2, scene?: AudienceSceneV2):
   const { floor: { id: floorId }, audience } = view
   if (!hasRockMassHosts(view)) return { floorId, audience, instances: [], protections: [], rejectedCount: 0 }
   const projection = rockScene(view, scene)
-  const previous = projection && compiled.get(projection)?.get(view)
+  // A caller may pass a copy of the unshifted view. Keep it distinct
+  // from a supported floor if foundation projection changed its inputs.
+  const source = projection && scene ? sourceFloor(sourceFloor(view, scene), projection) : view
+  const previous = projection && compiled.get(projection)?.get(source)
   if (previous) return previous
   const protection = rockProtectionIndex(view, projection)
   const geology = projection ? compileGeology(projection) : geologyForView(view)
@@ -134,7 +138,7 @@ export function compileRockMassPlan(view: WorldViewV2, scene?: AudienceSceneV2):
   const plan = { floorId, audience, instances, protections: protection.volumes, rejectedCount }
   if (projection) {
     const plans = compiled.get(projection) ?? new WeakMap<WorldViewV2, RockMassPlanV3>()
-    plans.set(view, plan)
+    plans.set(source, plan)
     compiled.set(projection, plans)
   }
   return plan

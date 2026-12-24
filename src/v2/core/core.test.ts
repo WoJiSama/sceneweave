@@ -5,7 +5,7 @@ import type { ExporterPlugin, ThemePack3D } from './pack.js'
 import { PackRegistry } from './registry.js'
 import { sameJsonValue } from './safe-json.js'
 import { environmentSchema, parseWorldBlueprint, serializeWorldBlueprint } from './validate.js'
-import { ATMOSPHERE_MOODS, defaultWeatheringForPack, moodEnvironmentPatch, resolveMood, resolveWeathering } from './world.js'
+import { ATMOSPHERE_MOODS, defaultWeatheringForPack, LIGHTING_LOOKS, moodEnvironmentPatch, resolveLookStyle, resolveMood, resolveWeathering } from './world.js'
 import type { LightV2, OpeningV2, PointMm, PropV2, ResolvedMaskPolygonV2, WallV2, WorldDocumentV2 } from './world.js'
 
 const floorId = 'ground'
@@ -319,6 +319,40 @@ describe('atmosphere mood and weathering', () => {
     const legacy = parseWorldBlueprint(serializeWorldBlueprint(doc))
     expect(resolveMood(legacy.environment, legacy.packId)).toBe('grim')
     expect(resolveWeathering(legacy.environment, legacy.packId)).toBe('lived-in')
+  })
+})
+
+describe('lighting looks', () => {
+  it('validates and round-trips both explicit looks', () => {
+    expect(LIGHTING_LOOKS).toEqual(['miniature', 'monumental'])
+    for (const lookStyle of LIGHTING_LOOKS) {
+      const doc = world()
+      doc.environment.lookStyle = lookStyle
+      expect(environmentSchema.parse(doc.environment)).toStrictEqual(doc.environment)
+      const restored = parseWorldBlueprint(serializeWorldBlueprint(doc))
+      expect(restored.environment).toStrictEqual(doc.environment)
+      expect(resolveLookStyle(restored.environment)).toBe(lookStyle)
+    }
+  })
+
+  it.each(['Miniature', 'grim', '', null, 1])('rejects invalid lookStyle %s', lookStyle => {
+    const doc = world()
+    const environment = { ...doc.environment, lookStyle }
+    expect(environmentSchema.safeParse(environment).success).toBe(false)
+    expect(() => parseWorldBlueprint({ ...doc, environment })).toThrow()
+  })
+
+  it('keeps the legacy field absent and resolves miniature independently of atmosphere', () => {
+    const doc = world()
+    doc.packId = 'cthulhu-investigation'
+    doc.environment = { ...doc.environment, timeOfDay: 'night', weather: 'fog', mood: 'grim', weathering: 'ruined' }
+    expect(environmentSchema.parse(doc.environment)).not.toHaveProperty('lookStyle')
+    const parsed = parseWorldBlueprint(doc)
+    expect(parsed.environment).not.toHaveProperty('lookStyle')
+    const restored = parseWorldBlueprint(serializeWorldBlueprint(parsed))
+    expect(restored.environment).toStrictEqual(doc.environment)
+    expect(restored.environment).not.toHaveProperty('lookStyle')
+    expect(resolveLookStyle(restored.environment)).toBe('miniature')
   })
 })
 

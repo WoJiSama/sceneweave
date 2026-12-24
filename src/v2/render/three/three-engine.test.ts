@@ -25,6 +25,7 @@ import { windowGlazing } from './building-detail-meshes.js'
 import { edgeEcologyUniforms } from './edge-ecology-frame.js'
 import * as edgeFoliage from './edge-foliage.js'
 import { SunShadowCadence } from './sun-shadow-focus.js'
+import { A4_LOOK_CALIBRATIONS, skyVisibilityUniforms } from './a4-contract.js'
 
 vi.mock('three', async importOriginal => ({ ...await importOriginal<typeof THREE>(), WebGLRenderer: vi.fn() }))
 
@@ -1099,6 +1100,7 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
     initTexture: vi.fn(),
     compile: vi.fn((scene: THREE.Scene) => scene.children.filter(o => !(o instanceof THREE.Light)).length),
     getViewport: (v: THREE.Vector4) => v.set(0, 0, 800, 600), setViewport: vi.fn(), clear: vi.fn(),
+    getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0,
     getRenderTarget: () => renderTarget, setRenderTarget: vi.fn((target: THREE.WebGLRenderTarget | null) => { renderTarget = target }),
     render: vi.fn((scene: THREE.Scene, camera: THREE.Camera) => { scene.updateMatrixWorld(); camera.updateMatrixWorld() }),
     dispose: vi.fn(), forceContextLoss: vi.fn(),
@@ -1719,6 +1721,102 @@ describe('spatial viewport transactions', () => {
       load(0)
       expect(engine.getViewportRoot()!.getObjectByName('player-privacy-mask')?.visible).toBe(true)
       expect(engine.getRenderMetrics().effects!.performance).toMatchObject({ installations: 2, floorActivations: 5 })
+    } finally { engine.dispose() }
+  })
+
+  it.each(['single', 'xray', 'world'] as const)('changes lighting in %s without remounting floors, resources or the spatial query', composition => {
+    const { engine, renderer, frame } = createTestEngine({ interactive: true, quality: 'high' })
+    renderer.extensions.has.mockImplementation(name => name === 'EXT_color_buffer_float')
+    const store = new WorldStore(createBlankWorld())
+    store.addFloor({ name: 'Upper', elevationMm: 4900 })
+    store.setEnvironment({ mood: 'bright', timeOfDay: 'noon', sky: {}, weather: 'clear' })
+    const pack = mockPack({ renderRecipe: { grade: { coolAmbient: '#abcbde', warmSun: '#ffecac', ambientOcclusion: .42 } } })
+    const project = () => prepareSpatialScene(filterSceneForAudience(store.getSnapshot(), 'gm'))
+    const load = (scene: ReturnType<typeof project>) => engine.loadView(scene.floors[0], pack, { spatial: { scene, composition } }, 'edit')
+    const stack = (scene: ReturnType<typeof project>) => {
+      if (composition === 'xray') engine.setMultiFloorContext([{ view: scene.floors[1], relative: 'above' }])
+    }
+    try {
+      const initial = project()
+      load(initial)
+      stack(initial)
+      for (let i = 1; i <= 12; ++i) frame(16 * i)
+      const root = engine.getViewportRoot()!
+      const scene = root.parent!
+      const query = engine.getSpatialQuery()
+      const sun = scene.getObjectByProperty('type', 'DirectionalLight') as THREE.DirectionalLight
+      const hemisphere = scene.getObjectByProperty('type', 'HemisphereLight') as THREE.HemisphereLight
+      const shadow = sun.shadow
+      const trackers = engine['rockResourceTrackers']()
+      expect(trackers.length).toBeGreaterThan(composition === 'single' ? 2 : 3)
+      const resources = () => {
+        const ids: string[] = []
+        scene.traverse(o => {
+          if (o instanceof THREE.Mesh) ids.push(o.geometry.uuid, ...[o.material].flat().map(m => m.uuid + '/' + m.customProgramCacheKey()))
+        })
+        return ids.sort()
+      }
+      const before = resources()
+      expect(before.length).toBeGreaterThan(0)
+      const programs = renderer.compile.mock.calls.length
+      let now = 192
+      for (const lookStyle of ['monumental', 'miniature', 'monumental', undefined] as const) {
+        store.setEnvironment({ lookStyle })
+        const next = project()
+        if (lookStyle === 'monumental') {
+          engine.setEnvironment(next.environment)
+          engine.syncLayerView(next.floors[0])
+        } else load(next)
+        stack(next)
+        frame(now += 16)
+        const cal = A4_LOOK_CALIBRATIONS[lookStyle ?? 'miniature']
+        expect(engine.getViewportRoot()).toBe(root)
+        expect(engine.getSpatialQuery()).toBe(query)
+        expect(sun.shadow).toBe(shadow)
+        expect(sun.intensity).toBeCloseTo(cal.lighting.bright.key)
+        expect(hemisphere.intensity).toBeCloseTo(cal.lighting.bright.hemi)
+        expect(renderer.toneMappingExposure).toBeCloseTo(cal.lighting.bright.exposure)
+        expect(engine.getRenderMetrics().effects!.performance!.installations).toBe(1)
+        expect(engine['rockResourceTrackers']().every((tracker, i) => tracker === trackers[i])).toBe(true)
+        for (const tracker of trackers) expect(skyVisibilityUniforms(tracker).swSkyVisStrength.value).toBe(cal.skyStrength)
+        expect(resources()).toEqual(before)
+        expect(renderer.compile.mock.calls).toHaveLength(programs)
+      }
+    } finally { engine.dispose() }
+  })
+
+  it('clears portal and AO data before a new audience receives its floor, even across an intervening animation frame', () => {
+    const { engine, renderer, frame } = createTestEngine({ interactive: true, quality: 'high' })
+    renderer.extensions.has.mockImplementation(name => name === 'EXT_color_buffer_float')
+    const doc = createBlankWorld()
+    doc.environment.sky = {}
+    doc.lights.push({ id: 'lamp', floorId: doc.floors[0].id, positionMm: { x: 5000, y: 5000 },
+      elevationMm: 2000, radiusMm: 5000, intensity: 8, color: '#ffbb55', visibility: 'public' })
+    const pack = mockPack({ renderRecipe: { grade: { coolAmbient: '#abcbde', warmSun: '#ffecac', ambientOcclusion: .42 } } })
+    const gm = filterWorldForAudience(doc, 'gm')
+    const player = filterWorldForAudience({ ...doc, lights: [] }, 'player')
+    try {
+      engine.loadView(gm, pack)
+      frame(16)
+      const pass = engine['visualPass']!
+      const data = pass['uniforms'].swPortalData.value
+      expect(engine.getRenderMetrics().effects).toMatchObject({ portalCount: 1, aoSamples: 18 })
+      expect(data.some(x => x !== 0)).toBe(true)
+      renderer.render.mockClear()
+      renderer.clear.mockClear()
+      engine.syncLayerView(player)
+      expect(renderer.clear).toHaveBeenCalledOnce()
+      expect(engine.getRenderMetrics().effects).toMatchObject({ portalCount: 0, aoSamples: 0, a4Bytes: 0 })
+      expect(data.every(x => x === 0)).toBe(true)
+      expect(pass.ao.bytes).toBe(0)
+      frame(32)
+      expect(renderer.render).not.toHaveBeenCalled()
+      engine.loadView(player, pack)
+      frame(48)
+      expect(engine.getRenderMetrics().effects?.portalCount).toBe(0)
+      engine.loadView(gm, pack)
+      frame(64)
+      expect(engine.getRenderMetrics().effects).toMatchObject({ portalCount: 1, aoSamples: 18 })
     } finally { engine.dispose() }
   })
 
@@ -4110,6 +4208,29 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
       expect(material.uniforms.vignette.value).toBe(true)
       engine.capturePng()
       expect(material.uniforms.vignette.value).toBe(false)
+    } finally { engine.dispose() }
+  })
+
+  it('keeps settled lamp energy and the stationary bake stable across unequal frame intervals', () => {
+    const { engine, renderer, frame } = createTestEngine({ interactive: true, quality: 'high' })
+    renderer.extensions.has.mockImplementation(name => name === 'EXT_color_buffer_float')
+    const pack = mockPack({ renderRecipe: { grade: { coolAmbient: '#abcbde', warmSun: '#ffecac', ambientOcclusion: .42 } } })
+    const preset = pack.getAtmosphere('dusk', 'clear')
+    pack.getAtmosphere = () => ({ ...preset, lighting: { ...preset.lighting, pointLightMultiplier: 1.55 } })
+    const view = fixtureView()
+    view.environment = { ...view.environment, timeOfDay: 'dusk', mood: 'warm' }
+    try {
+      engine.loadView(view, pack)
+      let now = 0
+      for (let i = 0; i < 20; i++) frame(now += 17)
+      const before = engine.getRenderMetrics().effects!
+      expect(before.staticReuseCount).toBeGreaterThan(0)
+      for (const gap of [16, 17, 19, 33, 16, 100, 16, 17]) {
+        frame(now += gap)
+        expect(engine['pointMultiplier']).toBe(1.55 * 1.15)
+        expect(engine.getRenderMetrics().effects?.aoSamples).toBe(0)
+      }
+      expect(engine.getRenderMetrics().effects?.staticCaptureCount).toBe(before.staticCaptureCount)
     } finally { engine.dispose() }
   })
 

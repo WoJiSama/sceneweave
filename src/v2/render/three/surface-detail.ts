@@ -22,8 +22,13 @@ export interface SurfaceDetailOptions {
   waterLayer?: SurfaceWaterLayer
   imported?: boolean
   localGrain?: 'x' | 'y' | 'z'
+  pathShade?: number
   mossTint?: THREE.ColorRepresentation
 }
+
+// The signed amount distinguishes a post (with a contact gradient) from a
+// tread or rail. Keep it out of serialized objects and program identities.
+export const nativePathShading = new WeakMap<THREE.BufferGeometry, number>()
 
 const kinds: Record<SurfaceDetailKind, number> = { wall: 0, stone: 1, wood: 2, roof: 3, terrain: 4 }
 const frames = new WeakMap<ResourceTracker, { value: THREE.Vector4 }>()
@@ -117,7 +122,8 @@ export function setSurfaceDetailSettings(tracker: ResourceTracker, settings: Sur
 }
 
 const vertex = /* glsl */ `
-varying vec3 swDetailWorld;
+uniform vec4 swDetailPlacement;
+varying vec4 swDetailWorld;
 varying vec3 swDetailLocal;
 #ifdef SW_BATCH_LOCAL_GRAIN
   attribute vec3 swOriginalPosition;
@@ -132,16 +138,23 @@ vec4 swDetailPosition = vec4( transformed, 1.0 );
 #ifdef USE_INSTANCING
   swDetailPosition = instanceMatrix * swDetailPosition;
 #endif
-swDetailWorld = ( modelMatrix * swDetailPosition ).xyz;
+swDetailWorld = vec4((modelMatrix * swDetailPosition).xyz, 1.0);
 #ifdef SW_BATCH_LOCAL_GRAIN
   swDetailLocal = swOriginalPosition;
 #else
   swDetailLocal = transformed;
 #endif
+// Reconstruct the exported vertex value without another USE_COLOR variant.
+// Native paths are rigid and their batched normals already include rotation.
+if (swDetailPlacement.w != 0.0) {
+  float pathUp = clamp((mat3(modelMatrix) * normal).y, -1.0, 1.0);
+  float foot = swDetailPlacement.w < 0.0 && swDetailLocal.y < 0.0 ? 0.12 : 0.0;
+  swDetailWorld.w = floor(255.0 * (1.0 - abs(swDetailPlacement.w) * (1.0 - pathUp) - foot) + 0.5) / 255.0;
+}
 `
 
 const fragment = /* glsl */ `
-varying vec3 swDetailWorld;
+varying vec4 swDetailWorld;
 varying vec3 swDetailLocal;
 uniform sampler2D swSurfaceNoise;
 uniform vec4 swDetailFrame;
@@ -193,9 +206,10 @@ vec3 swDetailNormal( vec3 base, vec3 vx, vec3 vy, float height ) {
 `
 
 const finish = /* glsl */ `
+diffuseColor.rgb *= swDetailWorld.w;
 if (swDetailFrame.x > 0.0) {
-  vec3 worldDx = dFdx(swDetailWorld);
-  vec3 worldDy = dFdy(swDetailWorld);
+  vec3 worldDx = dFdx(swDetailWorld.xyz);
+  vec3 worldDy = dFdy(swDetailWorld.xyz);
   vec3 plane = cross(worldDx, worldDy);
   vec3 steepness = abs(plane) / max(1e-10, length(plane));
   vec3 weights = steepness * steepness;
@@ -207,12 +221,12 @@ if (swDetailFrame.x > 0.0) {
   float terrain = step(3.5,kind);
   float stone = max(terrain, 1.0 - step(0.1,abs(kind - 1.0)));
   float masonry = 1.0 - step(1.5,kind);
-  vec4 grain = swDetailSample(swDetailWorld * (0.59 + kind * 0.06), weights);
+  vec4 grain = swDetailSample(swDetailWorld.xyz * (0.59 + kind * 0.06), weights);
   float weather = grain.b;
   float relief = mix(grain.r - 0.5, (grain.g - 0.46) * 0.64 + (grain.r - 0.5) * 0.36, stone);
   if (timber > 0.0) {
     vec3 wood = swDetailLocal;
-    if (swDetailPlacement.z < 0.5) wood = swDetailWorld;
+    if (swDetailPlacement.z < 0.5) wood = swDetailWorld.xyz;
     vec2 axis = swDetailPlacement.z > 2.5 ? wood.zx
       : swDetailPlacement.z > 1.5 ? wood.yz : wood.xz;
     vec2 strand = axis * vec2(0.22, 1.65);
@@ -233,7 +247,7 @@ if (swDetailFrame.x > 0.0) {
   float wallBase = wallFace * (1.0 - smoothstep(0.05,0.55,groundLine))
     * (0.82 + 0.18 * weather) * swDetailRecipe.y;
   capillary *= 1.0 - wallFace * 0.48;
-  float nearWater = swDetailShore(swDetailWorld);
+  float nearWater = swDetailShore(swDetailWorld.xyz);
   float wet = clamp(max(nearWater,capillary * (0.54 + weather * 0.46))
     * swDetailRecipe.y * (0.78 + swDetailFrame.z + swDetailFrame.w * 0.25),0.0,1.0);
   float mottling = smoothstep(0.48,0.81,weather + grain.r * 0.12);
@@ -319,7 +333,7 @@ export function attachSurfaceDetail(source: Standard, tracker: ResourceTracker, 
   const grain = localGrain === 'z' ? 3 : localGrain === 'y' ? 2 : localGrain === 'x' ? 1 : 0
   // Geometry batches share actual material objects. Retain their complete
   // uniform identity here and keep it out of Three's GLSL program cache.
-  const variantKey = [kind, recipe.relief, recipe.staining, recipe.moss, weight, grain,
+  const variantKey = [kind, recipe.relief, recipe.staining, recipe.moss, weight, grain, options.pathShade ?? 0,
     options.elevationMm, moss.r, moss.g, moss.b, waterLayer?.id ?? waterId(water)].join('/')
   let sourceVariants = variants.get(tracker)
   if (!sourceVariants) { sourceVariants = new WeakMap(); variants.set(tracker, sourceVariants) }
@@ -345,7 +359,7 @@ export function attachSurfaceDetail(source: Standard, tracker: ResourceTracker, 
   const uniforms = {
     swSurfaceNoise: { value: surfaceNoiseTexture(tracker) }, swDetailFrame: frame,
     swDetailRecipe: { value: new THREE.Vector4(recipe.relief, recipe.staining, recipe.moss, weight) },
-    swDetailPlacement: { value: new THREE.Vector4(options.elevationMm / 1000, kinds[kind], grain, 0) },
+    swDetailPlacement: { value: new THREE.Vector4(options.elevationMm / 1000, kinds[kind], grain, options.pathShade ?? 0) },
     swDetailMoss: { value: moss },
     ...(waterLayer ? {
       swShoreAtlas: waterLayer.swShoreAtlas, swShoreRect: waterLayer.swShoreRect, swShoreElevations: waterLayer.swShoreElevations,

@@ -4,6 +4,7 @@ import type { BoundsMm, NaturalSurfaceV2, TerrainHeightfieldV2, WorldViewV2 } fr
 import { decodeHeightfieldRle, grassWave, hasNonZeroHeightfield, naturalChanges, reliefChanges, sampleHeightfieldMm,
   type NaturalField, type NaturalSample, type TerrainBoundsM } from '@sceneweave/terrain'
 import { GrassFootprints, grassFootprintShader } from './grass-footprints.js'
+import { finishBuild, type BuildSteps } from './build-steps.js'
 import type { EffectFrame } from './effect-frame.js'
 import { environmentSampler } from './environment-atlas.js'
 import { enclosureShader, enclosureUniforms, setEnclosureUniforms } from './enclosure-uniforms.js'
@@ -92,6 +93,13 @@ interface GrassChunk {
   originalY?: Float32Array
 }
 
+interface GrassData {
+  anchor: Float32Array
+  traits: Float32Array
+  tint: Uint8Array
+  bounds: THREE.Box3
+}
+
 function touchesChunk(key: string, changes: BoundsMm[], pad: number) {
   const [cx, cz] = key.split(',').map(Number)
   const size = chunkSize * 1000, x = cx * size, z = cz * size
@@ -132,6 +140,10 @@ export class NaturalGrassRendering {
   private readonly wave = new THREE.Vector2(1.32, 0.68)
   private readonly chunks = new Map<string, GrassChunk>()
   private readonly emptyChunks = new Set<string>()
+  // A second, CPU-only cache. The renderer instance fixes seed, quality,
+  // ground sampler, projection, masks and field. Remove data on consumption
+  // so a live relief preview can never mutate an entry in the cache.
+  private readonly prepared = new Map<string, GrassData | undefined>()
   private readonly outsideView = new Set<string>()
   private readonly candidates: { x: number; z: number; distance: number }[] = []
   private readonly boundsBox = new THREE.Box3()
@@ -156,6 +168,7 @@ export class NaturalGrassRendering {
     this.group.userData.ignorePlacement = true
     Object.assign(this.group.userData, { viewportOnly: true, sceneweaveDynamic: true, exportExclude: true })
     this.budget = grassQuality[quality]
+    tracker.onDispose(() => this.prepared.clear())
     this.bladeMesh = bladeGeometry(this.budget.blades)
     this.protectedAreas = view.audience === 'player' ? view.privacyMasks.map(mask => {
       const xs = mask.outerMm.map(point => point.x), zs = mask.outerMm.map(point => point.y)
@@ -217,31 +230,36 @@ export class NaturalGrassRendering {
     return new THREE.Mesh(geometry, this.material)
   }
 
-  private createChunk(cx: number, cz: number): GrassChunk | undefined {
+  private *sampleChunk(cx: number, cz: number): BuildSteps<GrassData | undefined> {
     const { seed, grass } = this.settings, { grid } = this.budget
+    const field = this.field
     const total = grid * grid
-    const order = Uint16Array.from({ length: total }, (_, i) => i)
+    const order = new Uint16Array(total)
+    for (let i = 0; i < total; ++i) order[i] = i
     const chunkSeed = Math.floor(terrainRandom(cx, cz, seed) * 0x7fffffff)
     // Keep the lower-detail prefix representative of the whole chunk.
     for (let i = total - 1; i > 0; i--) {
       const j = Math.floor(terrainRandom(i, 17, chunkSeed) * (i + 1))
       const before = order[i]; order[i] = order[j]; order[j] = before
     }
-    const anchor = [], traits = [], tint = []
+    const anchor = new Float32Array(total * 4), traits = new Float32Array(total * 4), tint = new Uint8Array(total * 3)
     const color = new THREE.Color()
     const { minX, minZ, maxX, maxZ } = this.bounds
+    const cellSize = chunkSize / grid, warp = cellSize * (0.78 + 1.05 * grass.clumping)
     let low = Infinity, high = -Infinity, sample: NaturalSample | undefined
-    for (const i of order) {
+    let count = 0
+    for (let j = 0; j < total; ++j) {
+      if (j && j % 128 === 0) yield
+      const i = order[j]
       const gx = cx * grid + i % grid, gz = cz * grid + Math.floor(i / grid)
       const cellX = gx / grid * chunkSize, cellZ = gz / grid * chunkSize
-      const cellSize = chunkSize / grid, warp = cellSize * (0.78 + 1.05 * grass.clumping)
       const xMm = Math.round((cellX + cellSize * terrainRandom(gx, gz, seed + 51) +
         warp * (terrainNoise(cellX * 2.7, cellZ * 2.7, seed + 51) - 0.5)) * 1000)
       const zMm = Math.round((cellZ + cellSize * terrainRandom(gz, gx, seed + 613) +
         warp * (terrainNoise(cellX * 2.7, cellZ * 2.7, seed + 613) - 0.5)) * 1000)
       const x = xMm / 1000, z = zMm / 1000
       if (x < minX || x > maxX || z < minZ || z > maxZ || this.isProtected(xMm, zMm)) continue
-      sample = this.field.sample(xMm, zMm, sample)
+      sample = field.sample(xMm, zMm, sample)
       // The contact field already includes padded room walls, decks, and fluid banks.
       // Shorten the remaining fringe so wind cannot sweep tall blades over the edge.
       const cover = Math.max(sample.indoor, sample.road, sample.water)
@@ -251,7 +269,11 @@ export class NaturalGrassRendering {
       const height = this.groundAt(x, z)
       if (height === undefined) continue
       const y = height - 0.010
-      anchor.push(x, y, z, terrainRandom(gz, gx, seed + 433))
+      const offset = count * 4
+      anchor[offset] = x
+      anchor[offset + 1] = y
+      anchor[offset + 2] = z
+      anchor[offset + 3] = terrainRandom(gz, gx, seed + 433)
       const patch = terrainNoise(x * 0.66, z * 0.66, seed + 77) * 0.70 + terrainNoise(x * 2.8, z * 2.8, seed + 47) * 0.30
       const variation = terrainRandom(gx, gz, seed + 241)
       const colony = THREE.MathUtils.lerp(variation, patch, 0.44 + grass.clumping * 0.56)
@@ -259,23 +281,45 @@ export class NaturalGrassRendering {
       const scale = (0.27 + 0.98 * stem) * (0.77 + variation * 0.46) * (1 - sample.wear * 0.48) * clearance
       const slopeX = ((this.groundAt(x + 0.056, z) ?? height) - height) / 0.056
       const slopeZ = ((this.groundAt(x, z + 0.056) ?? height) - height) / 0.056
-      traits.push(scale, patch, THREE.MathUtils.clamp(slopeX, -2.5, 2.5), THREE.MathUtils.clamp(slopeZ, -2.5, 2.5))
-      color.set(sample.color)
-      tint.push(Math.round(color.r * 255), Math.round(color.g * 255), Math.round(color.b * 255))
+      traits[offset] = scale
+      traits[offset + 1] = patch
+      traits[offset + 2] = THREE.MathUtils.clamp(slopeX, -2.5, 2.5)
+      traits[offset + 3] = THREE.MathUtils.clamp(slopeZ, -2.5, 2.5)
+      color.setHex(Number.parseInt(sample.color.slice(1), 16))
+      tint[count * 3] = Math.round(color.r * 255)
+      tint[count * 3 + 1] = Math.round(color.g * 255)
+      tint[count * 3 + 2] = Math.round(color.b * 255)
+      count++
       low = Math.min(low, y); high = Math.max(high, y)
     }
-    const count = anchor.length / 4
     if (!count) return
+    const lift = grass.heightMm / 1000 * 2.2, padding = lift * 1.25 + 0.16
+    const bounds = new THREE.Box3(new THREE.Vector3(cx * chunkSize - padding, low, cz * chunkSize - padding),
+      new THREE.Vector3((cx + 1) * chunkSize + padding, high + lift, (cz + 1) * chunkSize + padding))
+    return { anchor: anchor.slice(0, count * 4), traits: traits.slice(0, count * 4), tint: tint.slice(0, count * 3), bounds }
+  }
+
+  private remember(key: string, data?: GrassData) {
+    // 32 high-detail cells occupy at most 817 kB, including cells evicted
+    // from the GPU. Never retain a mesh or Three.js buffer in this cache.
+    if (this.prepared.size >= 32) this.prepared.delete(this.prepared.keys().next().value!)
+    this.prepared.set(key, data)
+  }
+
+  private createChunk(cx: number, cz: number, key: string): GrassChunk | undefined {
+    const data = this.prepared.has(key) ? this.prepared.get(key) : finishBuild(this.sampleChunk(cx, cz))
+    this.prepared.delete(key)
+    if (!data) return
+    const { anchor, traits, tint, bounds } = data
+    const count = anchor.length / 4
     const geometry = this.tracker.trackGeometry(new THREE.InstancedBufferGeometry())
     geometry.setIndex(new THREE.BufferAttribute(this.bladeMesh.indices.slice(), 1))
     geometry.setAttribute('position', new THREE.BufferAttribute(this.bladeMesh.positions.slice(), 3))
-    geometry.setAttribute('grassAnchor', new THREE.InstancedBufferAttribute(new Float32Array(anchor), 4))
-    geometry.setAttribute('grassTraits', new THREE.InstancedBufferAttribute(new Float32Array(traits), 4))
-    geometry.setAttribute('grassGroundTint', new THREE.InstancedBufferAttribute(new Uint8Array(tint), 3, true))
+    geometry.setAttribute('grassAnchor', new THREE.InstancedBufferAttribute(anchor, 4))
+    geometry.setAttribute('grassTraits', new THREE.InstancedBufferAttribute(traits, 4))
+    geometry.setAttribute('grassGroundTint', new THREE.InstancedBufferAttribute(tint, 3, true))
     geometry.instanceCount = count
-    const lift = grass.heightMm / 1000 * 2.2, padding = lift * 1.25 + 0.16
-    geometry.boundingBox = new THREE.Box3(new THREE.Vector3(cx * chunkSize - padding, low, cz * chunkSize - padding),
-      new THREE.Vector3((cx + 1) * chunkSize + padding, high + lift, (cz + 1) * chunkSize + padding))
+    geometry.boundingBox = bounds
     geometry.boundingSphere = geometry.boundingBox.getBoundingSphere(new THREE.Sphere())
     const mesh = new THREE.Mesh(geometry, this.material)
     mesh.name = 'natural-grass-chunk'
@@ -284,6 +328,46 @@ export class NaturalGrassRendering {
     mesh.receiveShadow = true
     this.group.add(mesh)
     return { mesh, count }
+  }
+
+  private collectCandidates(camera: THREE.PerspectiveCamera) {
+    camera.updateMatrixWorld()
+    this.frustum.setFromProjectionMatrix(this.projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse))
+    const { far } = this.budget
+    const { bounds, candidates } = this
+    const x0 = Math.floor(Math.max(bounds.minX, camera.position.x - far) / chunkSize)
+    const z0 = Math.floor(Math.max(bounds.minZ, camera.position.z - far) / chunkSize)
+    const x1 = Math.ceil(Math.min(bounds.maxX, camera.position.x + far) / chunkSize)
+    const z1 = Math.ceil(Math.min(bounds.maxZ, camera.position.z + far) / chunkSize)
+    candidates.length = 0
+    for (let z = z0; z < z1; z++) for (let x = x0; x < x1; x++) {
+      this.boundsBox.min.set(x * chunkSize - 0.25, this.elevations[0], z * chunkSize - 0.25)
+      this.boundsBox.max.set((x + 1) * chunkSize + 0.25, this.elevations[1], (z + 1) * chunkSize + 0.25)
+      const distance = this.boundsBox.distanceToPoint(camera.position)
+      if (distance < far && this.frustum.intersectsBox(this.boundsBox)) candidates.push({ x, z, distance })
+    }
+    candidates.sort((a, b) => a.distance - b.distance)
+    return candidates
+  }
+
+  /** Warm the first two frames of a saved arrival without allocating Three
+   * resources, touching the current draw order or spending its build budget. */
+  *primeSteps(camera: THREE.PerspectiveCamera): BuildSteps<void> {
+    const field = this.field
+    const cells = this.collectCandidates(camera).slice()
+    let builds = 6
+    for (const { x, z } of cells) {
+      if (field !== this.field || this.tracker.isDisposed()) return
+      const key = `${x},${z}`
+      if (this.emptyChunks.has(key) || this.chunks.has(key)) continue
+      if (!this.prepared.has(key)) {
+        const data = yield* this.sampleChunk(x, z)
+        if (field !== this.field || this.tracker.isDisposed()) return
+        if (!this.emptyChunks.has(key) && !this.chunks.has(key)) this.remember(key, data)
+        yield
+      }
+      if (!--builds) return
+    }
   }
 
   update(camera: THREE.PerspectiveCamera, elapsedSec: number, wind?: THREE.Vector2,
@@ -310,22 +394,8 @@ export class NaturalGrassRendering {
     this.detail = detail
     this.aspect = camera.aspect; this.fov = camera.fov
     this.cameraPosition.copy(camera.position); this.cameraRotation.copy(camera.quaternion)
-    camera.updateMatrixWorld()
-    this.frustum.setFromProjectionMatrix(this.projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse))
-    const near = this.budget.near, far = this.budget.far
-    const { bounds, candidates } = this
-    const x0 = Math.floor(Math.max(bounds.minX, camera.position.x - far) / chunkSize)
-    const z0 = Math.floor(Math.max(bounds.minZ, camera.position.z - far) / chunkSize)
-    const x1 = Math.ceil(Math.min(bounds.maxX, camera.position.x + far) / chunkSize)
-    const z1 = Math.ceil(Math.min(bounds.maxZ, camera.position.z + far) / chunkSize)
-    candidates.length = 0
-    for (let z = z0; z < z1; z++) for (let x = x0; x < x1; x++) {
-      this.boundsBox.min.set(x * chunkSize - 0.25, this.elevations[0], z * chunkSize - 0.25)
-      this.boundsBox.max.set((x + 1) * chunkSize + 0.25, this.elevations[1], (z + 1) * chunkSize + 0.25)
-      const distance = this.boundsBox.distanceToPoint(camera.position)
-      if (distance < far && this.frustum.intersectsBox(this.boundsBox)) candidates.push({ x, z, distance })
-    }
-    candidates.sort((a, b) => a.distance - b.distance)
+    const { near, far } = this.budget
+    const candidates = this.collectCandidates(camera)
     for (const chunk of this.chunks.values()) chunk.mesh.visible = false
     this.visibleChunks = this.visibleTufts = 0
     let builds = fast ? 0 : Math.ceil(3 * detail)
@@ -350,7 +420,7 @@ export class NaturalGrassRendering {
       }
       if (chunk === undefined) {
         if (builds <= 0) { this.pending = true; continue }
-        chunk = this.createChunk(x, z)
+        chunk = this.createChunk(x, z, key)
         builds--
       } else this.chunks.delete(key)
       if (!chunk) {
@@ -371,6 +441,12 @@ export class NaturalGrassRendering {
     for (const [key, chunk] of this.chunks) {
       if (this.chunks.size <= this.budget.cache) break
       if (chunk.mesh.visible) continue
+      if (!chunk.dirty && !chunk.originalY) {
+        const geometry = chunk.mesh.geometry
+        this.remember(key, { anchor: geometry.getAttribute('grassAnchor').array as Float32Array,
+          traits: geometry.getAttribute('grassTraits').array as Float32Array,
+          tint: geometry.getAttribute('grassGroundTint').array as Uint8Array, bounds: geometry.boundingBox! })
+      }
       this.group.remove(chunk.mesh)
       this.tracker.disposeGeometry(chunk.mesh.geometry)
       this.chunks.delete(key)
@@ -457,6 +533,7 @@ export class NaturalGrassRendering {
     // therefore the neighbouring slope samples have not moved.
     for (const [key, chunk] of this.chunks) if (touchesChunk(key, changes, 300)) chunk.dirty = true
     for (const key of this.emptyChunks) if (touchesChunk(key, changes, 300)) this.emptyChunks.delete(key)
+    for (const key of this.prepared.keys()) if (touchesChunk(key, changes, 300)) this.prepared.delete(key)
     this.outsideView.clear()
     this.pending = true
   }
@@ -474,6 +551,7 @@ export class NaturalGrassRendering {
     const pad = 300 + Math.max(500, this.view.boundsMm.width / 256, this.view.boundsMm.height / 256)
     for (const [key, chunk] of previous.chunks) {
       if (touchesChunk(key, changes, pad)) chunk.dirty = true
+      this.prepared.delete(key)
       previous.tracker.transferGeometry(chunk.mesh.geometry, this.tracker)
       chunk.mesh.material = this.material
       this.group.add(chunk.mesh)
