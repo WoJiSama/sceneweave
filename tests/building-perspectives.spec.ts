@@ -88,12 +88,13 @@ test('a concave plan can rotate at a low angle and stretch a single edge from ov
   expect(initial.rooms[0].polygonMm.length).toBe(6)
   await chooseMapTool(page, '选择')
   await expect(handle(page, 'rotate')).toBeVisible()
-  await button(page, '联动分屏').click()
+  await button(page, '分屏').click()
   await expectThreeReady(page)
+  await page.locator('.sw-viewport-3d').dispatchEvent('wheel')
   await openStudioPanel(page, '场景')
-  const camera = page.getByRole('group', { name: '3D 镜头预设' })
-  await camera.getByRole('button', { name: '街道低角' }).click()
-  await expect(camera.getByRole('button', { name: '街道低角' })).toHaveAttribute('aria-pressed', 'true')
+  const camera = page.getByRole('complementary', { name: '视口控制' }).getByRole('combobox', { name: '取景', exact: true })
+  await camera.selectOption('street')
+  await expect(camera).toHaveValue('street')
   await button(page, '带顶').click()
   await button(page, '聚焦 F').click()
   const viewport = page.locator('.sw-viewport-3d .sw-three-host canvas')
@@ -111,8 +112,8 @@ test('a concave plan can rotate at a low angle and stretch a single edge from ov
   expect(rotated.walls.every(wall => wall.roomIds.includes(initial.rooms[0].id))).toBe(true)
   await reportScreenshot(page, 'split-concave-low-angle')
 
-  await camera.getByRole('button', { name: '战棋俯视' }).click()
-  await expect(camera.getByRole('button', { name: '战棋俯视' })).toHaveAttribute('aria-pressed', 'true')
+  await camera.selectOption('tactical')
+  await expect(camera).toHaveValue('tactical')
   const edge = handle(page, 'edge-0', '3d')
   const angle = await edge.locator('svg').evaluate(svg => {
     const angle = (svg as SVGElement).style.transform.match(/rotate\(([-\d.]+)deg\)/)?.[1]

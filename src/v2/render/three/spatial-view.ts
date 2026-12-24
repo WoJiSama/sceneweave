@@ -95,7 +95,7 @@ function plainPoses(before: WorldViewV2, after: WorldViewV2) {
     if (!sameJsonValue({ ...a, positionMm, elevationMm, rotationDeg }, b) ||
       b.roomId || b.spaceId || b.supportElevationMm !== undefined || b.mount || b.mountSource || b.pinnedMount ||
       b.pinnedGrowth || b.growth || b.joint || b.bakedJoinGroup || b.autoJoin || b.autoMount || b.autoVegetation ||
-      b.fluidContact || b.sightlineSegmentsMm || b.token || b.extras || b.modelAssetId || b.glow ||
+      b.fluidContact || b.sightlineSegmentsMm || b.token || b.extras || b.publicBackdrop || b.modelAssetId || b.glow ||
       b.category === 'bridge-rail' || b.volumeKind === 'rail' || b.volumeKind === 'lamp' || propModuleKind(b) === 'lamp' ||
       propFixtureGlow(b) || isWindTree(b) || isLayerHidden(after.layers, b.layerId)) return false
   }

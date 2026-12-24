@@ -2,10 +2,14 @@ import { boundsOfPointsMm, ringsOverlap, wallsConflict } from './assembly-geomet
 import { pointInPolygonMm } from './audience.js'
 import { mapBuildingOverridePositions } from './building-attributes.js'
 import { translatePointMm } from './drawing.js'
+import { getTokenFootprintMm } from './map-token.js'
 import { sameJsonValue } from './safe-json.js'
-import type { DistrictV2, Id, PathV2, PointMm, RoofSpecV2, StreetPatternV2, TerrainAreaV2, WallV2, WorldDocumentV2 } from './world.js'
+import { getTacticalGrid } from './tactical-grid.js'
+import type { DistrictV2, Id, PathV2, PointMm, RoofSpecV2, StreetPatternV2, WallV2, WorldDocumentV2 } from './world.js'
 
 export type DistrictEdit = Pick<DistrictV2, 'areaId' | 'kind' | 'side' | 'density' | 'seed' | 'roadId' | 'pattern' | 'generationPacks'> & {
+  /** Runtime choice. Existing canopy members retain their role across saves. */
+  forestRole?: 'backdrop' | 'solid'
   patternAssets?: WorldDocumentV2['assets']
   /** Only used to adopt the original hand-built street during the first application. */
   sourceStreet?: { roadId: Id; anchorMm: PointMm; roomIds: Id[]; propIds: Id[]; keepIds?: Id[] }
@@ -110,6 +114,8 @@ export function trackDistrictEdits(before: WorldDocumentV2, next: WorldDocumentV
       members.push({ kind: 'prop', slot: 'manual:' + p.id, entityId: p.id, pinned: true })
       attached.add(p.id)
     }
+    if (roadId === district.roadId && members.length === district.members.length &&
+      members.every((m, i) => m === district.members[i])) return [district]
     return [{ ...district, roadId, roadAnchorMm: roadId ? district.roadAnchorMm : undefined, members }]
   })
   return { ...next, districts }
@@ -159,23 +165,52 @@ export function translateDistrict(doc: WorldDocumentV2, district: DistrictV2, of
 
 /** Both the vacated and the new footprint can affect adjacent vegetation. */
 function changedFootprints(before: WorldDocumentV2, next: WorldDocumentV2) {
-  const collect = (doc: WorldDocumentV2) => new Map<string, PathV2 | TerrainAreaV2>([
-    ...doc.paths, ...doc.terrainAreas.filter(a => a.kind === 'water'),
-  ].map(item => [item.id, item]))
-  const a = collect(before), b = collect(next)
-  const changed = [...new Set([...a.keys(), ...b.keys()])].flatMap(id => {
-    const from = a.get(id), to = b.get(id)
-    return sameJsonValue(from, to) ? [] : [from, to]
+  type Item = { id: Id; floorId: Id }
+  const changes: { floorId: Id; owner?: Id; x: number; y: number; right: number; bottom: number }[] = []
+  function add(item: Item, points: PointMm[], pad: number, owner?: Id) {
+    const b = boundsOfPointsMm(points)
+    if (b) changes.push({ floorId: item.floorId, owner, x: b.x - pad, y: b.y - pad,
+      right: b.x + b.width + pad, bottom: b.y + b.height + pad })
+  }
+  function diff<T extends Item>(old: T[], current: T[], visit: (item: T, doc: WorldDocumentV2) => void,
+    affected?: (item: T) => boolean) {
+    if (old === current && !affected) return
+    const prior = new Map(old.map(item => [item.id, item]))
+    for (const item of current) {
+      const from = prior.get(item.id)
+      prior.delete(item.id)
+      if (sameJsonValue(from, item) && !affected?.(item)) continue
+      if (from) visit(from, before)
+      visit(item, next)
+    }
+    for (const item of prior.values()) visit(item, before)
+  }
+  // Broad phase only. The planner compares the exact projected obstacles, including derived paths.
+  diff(before.paths, next.paths, p => add(p, p.centerlineMm, p.widthMm + 1000))
+  diff(before.terrainAreas, next.terrainAreas, a => {
+    if (a.kind === 'water') add(a, a.polygonMm, 500)
   })
-  return changed.flatMap(item => {
-    if (!item) return []
-    const path = 'centerlineMm' in item
-    const bounds = boundsOfPointsMm(path ? item.centerlineMm : item.polygonMm)
-    // Allow for mitered paths, the shoulder and the clearance at the water's edge.
-    const pad = path ? item.widthMm + 1000 : 500
-    return bounds ? [{ floorId: item.floorId, x: bounds.x - pad, y: bounds.y - pad,
-      right: bounds.x + bounds.width + pad, bottom: bounds.y + bounds.height + pad }] : []
-  })
+  diff(before.privacyMasks, next.privacyMasks, m => add(m, m.polygonMm, 150))
+  diff(before.walls, next.walls, w => add(w, [w.startMm, w.endMm], w.thicknessMm / 2 + 900,
+    w.roomIds.length === 1 ? w.roomIds[0] : undefined))
+  if (before.rooms !== next.rooms || before.buildings !== next.buildings) {
+    const roofs = (doc: WorldDocumentV2) => new Map(doc.buildings.map(b => [b.id, b.roof]))
+    const old = roofs(before), current = roofs(next)
+    diff(before.rooms, next.rooms, (room, doc) => {
+      const roof = room.frontage?.roof ?? (room.buildingId ? (doc === before ? old : current).get(room.buildingId) : undefined)
+      add(room, room.polygonMm, 2 * (roof?.overhangMm ?? 0) + 500, room.id)
+    }, room => !!room.buildingId && !sameJsonValue(old.get(room.buildingId), current.get(room.buildingId)))
+  }
+  const gridChanged = !sameJsonValue(before.grid, next.grid)
+  diff(before.props, next.props, (prop, doc) => {
+    const { width, depth } = prop.token ? getTokenFootprintMm(prop.token, getTacticalGrid(doc)) : prop.sizeMm
+    let radius = Math.hypot(width, depth) * (prop.token ? 1 : prop.scale ?? 1) / 2
+    for (const line of prop.sightlineSegmentsMm ?? []) for (const p of line) {
+      radius = Math.max(radius, Math.hypot(p.x, p.y) * (prop.scale ?? 1))
+    }
+    add(prop, [prop.positionMm], radius + 150, prop.roomId ?? prop.id)
+  }, gridChanged ? p => !!p.token : undefined)
+  return changes
 }
 
 /** Geometry edits and generated content form a single undo step. */
@@ -184,7 +219,9 @@ export function refreshDistricts(
 ) {
   if (!before.districts?.length || next.districts !== before.districts) return next
   const tracked = trackDistrictEdits(before, next)
-  if (before.paths === next.paths && before.terrainAreas === next.terrainAreas) return tracked
+  if (before.paths === next.paths && before.terrainAreas === next.terrainAreas && before.rooms === next.rooms &&
+    before.walls === next.walls && before.props === next.props && before.buildings === next.buildings &&
+    before.privacyMasks === next.privacyMasks && before.grid === next.grid) return tracked
   const changes = changedFootprints(before, next)
   const locked = new Set(next.layers?.filter(layer => layer.locked).map(layer => layer.id))
   let doc = tracked
@@ -192,14 +229,17 @@ export function refreshDistricts(
     const area = next.terrainAreas.find(a => a.id === district.areaId)!
     const old = before.terrainAreas.find(a => a.id === area.id)!
     const reshaped = !sameJsonValue(old.polygonMm, area.polygonMm)
+    const changedSurface = old.visibility !== area.visibility || old.elevationMm !== area.elevationMm || old.layerId !== area.layerId
     const previousRoad = district.roadId ? before.paths.find(p => p.id === district.roadId) : undefined
     const road = previousRoad && next.paths.find(p => p.id === district.roadId)
     if ((area.layerId && locked.has(area.layerId)) || (road?.layerId && locked.has(road.layerId))) continue
     const changedRoad = road && (previousRoad.widthMm !== road.widthMm ||
       !sameJsonValue(previousRoad.centerlineMm, road.centerlineMm))
-    if (!reshaped && !changedRoad) {
+    if (!reshaped && !changedRoad && !changedSurface) {
       const b = boundsOfPointsMm(area.polygonMm)!
-      if (!changes.some(c => c.floorId === area.floorId && c.right >= b.x && c.bottom >= b.y &&
+      // Editing a house or its furnishings must not regenerate the same street around it.
+      const own = district.kind === 'village' ? new Set(district.members.map(m => m.entityId)) : undefined
+      if (!changes.some(c => !(c.owner && own?.has(c.owner)) && c.floorId === area.floorId && c.right >= b.x && c.bottom >= b.y &&
         c.x <= b.x + b.width && c.y <= b.y + b.height)) continue
     }
     if (!planner) {

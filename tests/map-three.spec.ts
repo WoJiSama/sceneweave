@@ -69,11 +69,11 @@ test('uses the editor camera for a terrain prop drag when water reflections are 
   const before = await blueprint(page)
   await button('3D 沙盘').click()
   await expectThreeReady(page)
-  await button('联动分屏').click()
+  await button('分屏').click()
   await chooseMapTool(page, '选择')
   const rock = before.props.find(prop => prop.category === 'boulder')!
   const bounds = before.floors[0].boundsMm
-  await button('适应画布').click()
+  await page.getByRole('complementary', { name: '视口控制' }).getByRole('button', { name: '适应画布', exact: true }).click()
   const plan = (await page.getByLabel('编辑战术地图', { exact: true }).boundingBox())!
   const scale = Math.min((plan.width - 56) / bounds.width, (plan.height - 56) / bounds.height)
   await page.mouse.click(plan.x + plan.width / 2 + (rock.positionMm.x - bounds.x - bounds.width / 2) * scale,
@@ -361,7 +361,7 @@ test('places an object with the 3D camera, adjusts it and uses the same undo his
   await page.getByLabel('3D 放置面').selectOption('ground')
   await page.mouse.move(frame.x + frame.width / 2, frame.y + frame.height / 2)
   await page.keyboard.press('r')
-  await expect(button('旋转印章')).toHaveText('旋转印章 · 45°')
+  await expect(button('旋转印章')).toHaveText('旋转 45°')
   await expect(page.locator('.sw-map-counts')).toContainText('物件 0')
   await clickScene(.5, .5)
   await expect(page.locator('.sw-map-counts')).toContainText('物件 1')
@@ -406,7 +406,7 @@ test('places a room and sculpts ground directly in 3D while camera drags do not 
   const x = (n: number) => frame.x + frame.width * n
   const y = (n: number) => frame.y + frame.height * n
   await page.mouse.click(x(.42), y(.46))
-  await expect(page.locator('.sw-tool-hint')).toContainText('请点选对角')
+  await expect(page.locator('.sw-ws-hint')).toContainText('请点选对角')
   await page.mouse.click(x(.58), y(.51))
   await expect(page.locator('.sw-map-counts')).toContainText('房间 1')
   await button('撤销').click()

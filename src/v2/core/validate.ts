@@ -26,9 +26,10 @@ import { packIdPattern, packModelPath } from './pack-assets.js'
 import { assertSafeJsonKeys } from './safe-json.js'
 import { distancePointToSegmentMm, WALL_SNAP_MM } from './topology.js'
 import { visualsSchema } from './visuals.js'
+import { createPrivateSpaceTest } from './spatial/edits.js'
 import { escarpmentsSchema, floatingShellSchema, groundSupportSchema, spatialElevation, spatialEnvironmentFields, spatialWorldFields } from './spatial/schema.js'
 import { checkSpatialReferences, protectSpatialVersion } from './spatial/validation.js'
-import { MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, OPENING_STYLE_KINDS,
+import { isTrustedPublicBackdropProp, MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, OPENING_STYLE_KINDS,
   type Id, type OpeningAssetRefV2, type SurfaceAssetRefV2, type WorldDocumentV2,
 } from './world.js'
 
@@ -562,7 +563,7 @@ const mapTokenSchema = z.object({
   footprint: tokenFootprintSchema, authoredScaleAndAnchor: z.literal(true).optional(), appearance: mapTokenAppearanceSchema.optional(),
 })
 
-export const propSchema = z.object({
+const propFields = z.object({
   moduleKind: z.enum(propModuleKinds).optional(),
   pinnedMount: z.enum(['wall', 'door-post', 'bridge-post']).optional(),
   pinnedGrowth: z.enum(['moss', 'vine']).optional(),
@@ -588,6 +589,11 @@ export const propSchema = z.object({
   glow: glow.nullish(), tint: z.string().nullish(), token: mapTokenSchema.optional(), extras,
 })
 
+export const propSchema = propFields.extend({
+  publicBackdrop: z.literal(true).optional(),
+}).refine(prop => !prop.publicBackdrop || isTrustedPublicBackdropProp(prop),
+  { path: ['publicBackdrop'], message: '公开背景仅限无房间归属、无自定义内容的公开景观装饰' })
+
 const lightSchema = glow.extend({ ...layerable, positionMm: pointMm, elevationMm: mm, visibility, roomId: id.optional() })
 const maskSchema = z.object({
   ...layerable, polygonMm: ringMm, preservePublicRooms: z.boolean(),
@@ -604,7 +610,7 @@ const assetSchema = z.object({
 }).refine(asset => asset.dataUrl === undefined || asset.dataUrl.startsWith(`data:${asset.mimeType};base64,`)
   || asset.dataUrl.startsWith('blob:'), { path: ['dataUrl'], message: 'Expected an embedded data URL or object URL' })
 
-const localProp = propSchema.omit({
+const localProp = propFields.omit({
   id: true, floorId: true, layerId: true, visibility: true, roomId: true, token: true, extras: true,
 }).strict()
 const streetHouse = z.strictObject({
@@ -745,7 +751,8 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
         const unedited = !pinned && entityId && !sampleSlot
         if (!validSlot || (pinned && !entityId) || (entityId && clearedId) || slots.has(slot) ||
           (unedited && kind === 'room' && rooms.get(entityId)?.purpose !== 'district-exterior') ||
-          (unedited && kind === 'prop' && (!prop || prop.roomId || !['pine-tree', 'broadleaf-tree', 'fern', 'grass-tuft', 'flower-patch'].includes(prop.category))) ||
+          (unedited && kind === 'prop' && (!prop || prop.roomId ||
+            (!prop.publicBackdrop && !['pine-tree', 'broadleaf-tree', 'fern', 'grass-tuft', 'flower-patch'].includes(prop.category)))) ||
           (entityId && (assigned.has(entityId) || groundIds.has(entityId) ||
           (kind === 'prop' ? props : kind === 'yard' ? grounds : rooms).get(entityId)?.floorId !== district.floorId))) {
           ctx.addIssue({ code: 'custom', path: ['districts', i, 'members'], message: 'Invalid district member' })
@@ -797,7 +804,14 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
       }
     })
   }
+  let privateSpace: ReturnType<typeof createPrivateSpaceTest> | undefined
   for (const [index, prop] of doc.props.entries()) {
+    if (prop.publicBackdrop && prop.spaceId) {
+      privateSpace ??= createPrivateSpaceTest(doc)
+      if (privateSpace(prop.spaceId)) {
+        ctx.addIssue({ code: 'custom', path: ['props', index, 'spaceId'], message: '公开背景不能属于私密空间' })
+      }
+    }
     const appearance = prop.token?.appearance
     if (!appearance) continue
     const active = appearance.poses.find(pose => pose.id === appearance.poseId)

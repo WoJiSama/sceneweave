@@ -53,11 +53,18 @@ export async function openCrawler(page: Page) {
   await page.getByRole('button', { name: '岩甲兽', exact: true }).click()
 }
 
+const toolCategories: Record<string, string> = {
+  选择: '选择',
+  房间: '室内建筑', 墙体: '室内建筑', 门: '室内建筑', 窗: '室内建筑', 楼梯: '室内建筑', 坡道: '室内建筑',
+  地形: '地形水域', 水域: '地形水域', 雕塑: '地形水域',
+  道路: '道路桥梁', 桥梁: '道路桥梁',
+  物件: '物品棋子', 撒点: '物品棋子',
+  光源: '主持人', 注记: '主持人', 遮罩: '主持人',
+}
+
 export async function chooseMapTool(page: Page, name: string) {
-  const category = ['房间', '墙体', '门', '窗', '楼梯', '坡道'].includes(name) ? '室内建筑'
-    : ['光源', '注记', '遮罩'].includes(name) ? '主持人'
-      : ['物件', '撒点'].includes(name) ? '物品库'
-        : name === '选择' ? '选择' : '室外环境'
+  const category = toolCategories[name]
+  if (!category) throw new Error(`Unknown map tool: ${name}`)
   const button = page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: category, exact: true })
   await button.click()
   if (name === '物件' || name === '选择') return

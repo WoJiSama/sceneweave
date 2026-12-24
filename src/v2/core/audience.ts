@@ -12,6 +12,7 @@ import {
 } from './spatial/privacy.js'
 export { emptyPlayerView, pointInPolygonMm, pointInResolvedMask, visibleAudienceFloors } from './spatial/privacy.js'
 import { getTacticalGrid } from './tactical-grid.js'
+import { isTrustedPublicBackdropProp } from './world.js'
 import type {
   Audience,
   BoundsMm,
@@ -410,15 +411,16 @@ function projectFloor(
     if ((item.secret && !item.revealed) || (wall.roomIds.length && wall.roomIds.every(id => privateRoomIds.has(id)))
       || privatePoint(wall.floorId, position, wall.elevationMm + item.sillMm)) privateOpeningIds.add(item.id)
   }
-  const visibleOccupant = (entity: { floorId: Id; visibility: string; roomId?: Id; positionMm: PointMm }) =>
+  type Occupant = WorldDocumentV2['props' | 'lights' | 'notes'][number] & { roomId?: Id; elevationMm?: number }
+  const visibleOccupant = (entity: Occupant, trustedBackdrop = false) =>
     visibleOnFloor(entity) && (!player || ((entity.roomId === undefined || !privateRoomIds.has(entity.roomId))
-      && !inHiddenRoom(entity.positionMm)))
+      && (trustedBackdrop || !inHiddenRoom(entity.positionMm))))
 
   function visibleRoof(original: RoofSpecV2): RoofSpecV2 {
     const roof = { ...original }
     const chimney = roof.chimneyPositionMm
     if (chimney && (privatePoint(visibleFloor.id, chimney) || doc.props.some(prop => onFloor(prop)
-      && prop.positionMm.x === chimney.x && prop.positionMm.y === chimney.y && !visibleOccupant(prop)))) {
+      && prop.positionMm.x === chimney.x && prop.positionMm.y === chimney.y && !visibleOccupant(prop, isTrustedPublicBackdropProp(prop))))) {
       delete roof.chimneyPositionMm
       roof.hasChimney = false
     }
@@ -542,8 +544,8 @@ function projectFloor(
 
   // Filter anchors before collecting media and before building any 3D, UVTT or player statistics.
   // A shared threshold on the outline of a preserved public room belongs to the open area.
-  const exposed = (entity: Parameters<typeof visibleOccupant>[0] & { elevationMm?: number; spaceId?: Id }) => {
-    if (!visibleOccupant(entity)) return false
+  const exposed = (entity: Occupant, trustedBackdrop = false) => {
+    if (!visibleOccupant(entity, trustedBackdrop)) return false
     if (!player) return true
     const anchor = entity.elevationMm ?? (entity.spaceId
       ? doc.excavations?.find(cut => cut.id === entity.spaceId)?.bottomElevationMm
@@ -555,12 +557,12 @@ function projectFloor(
       return pointInResolvedMask(mask, entity.positionMm) && !mask.holesMm.some(hole => onRingBoundary(entity.positionMm, hole))
     })
   }
-  const lights = doc.lights.filter(exposed)
-  const notes = doc.notes.filter(exposed)
+  const lights = doc.lights.filter(light => exposed(light))
+  const notes = doc.notes.filter(note => exposed(note))
   // Preserve the frozen GM array for the editor's spatial index when every
   // prop belongs to this floor and none require a projected shape.
   const props = !player && Object.isFrozen(doc.props) && doc.props.every(prop => onFloor(prop) && !prop.pinnedGrowth)
-    ? doc.props : doc.props.filter(exposed).map(source => {
+    ? doc.props : doc.props.filter(prop => exposed(prop, isTrustedPublicBackdropProp(prop))).map(source => {
     const prop = source.pinnedGrowth ? { ...source, growth: source.pinnedGrowth } : source
     if (!player) return prop
     const maskedSightlines = prop.sightlineSegmentsMm !== undefined && privacyMasks.some(mask => pointInResolvedMask(mask, prop.positionMm))

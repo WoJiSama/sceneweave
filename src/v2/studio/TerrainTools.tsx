@@ -63,6 +63,27 @@ interface Props {
   children: ReactNode
 }
 
+function applySculptMode(brush: TerrainSculptConfig, key: Mode, change: (next: TerrainSculptConfig) => void) {
+  if (key === brush.mode) return
+  change({
+    ...brush,
+    mode: key,
+    targetElevationMm: undefined,
+    shape: 'circle',
+    hardness: key === 'plateau' ? 0.66 : key === 'cliff' || key === 'slope' || key === 'basin' ? 0.5 : 0,
+  })
+}
+
+export function SculptQuickBar({ brush, change }: { brush: TerrainSculptConfig; change: (next: TerrainSculptConfig) => void }) {
+  return <div className="sw-tool-choices" role="group" aria-label="雕塑模式">
+    {(Object.keys(modes) as Mode[]).map(key => {
+      const [title, , hint] = modes[key]
+      return <button key={key} type="button" className="sw-ws-button" title={hint} aria-pressed={brush.mode === key}
+        onClick={() => applySculptMode(brush, key, change)}>{title}</button>
+    })}
+  </div>
+}
+
 export function SculptPanel({ floor, brush, change, analysis, onAnalysis, readout, show3D, drag, onDrag, children }: Props) {
   const { mode, radiusMm, strengthMm, targetElevationMm: target, hardness = 0 } = brush
   const line = isLandform(mode) || mode === 'slope'
@@ -74,11 +95,7 @@ export function SculptPanel({ floor, brush, change, analysis, onAnalysis, readou
   const cellMm = floor.heightfield?.cellSizeMm ?? Math.max(1000, Math.ceil(Math.max(floor.boundsMm.width, floor.boundsMm.height) / 256))
   const presets = (Object.keys(modes) as Mode[]).map(key => {
     const [title, path, hint] = modes[key]
-    return <button key={key} type="button" title={hint} aria-pressed={mode === key} onClick={() => {
-      if (key === mode) return
-      update({ mode: key, targetElevationMm: undefined, shape: 'circle',
-        hardness: key === 'plateau' ? 0.66 : key === 'cliff' || key === 'slope' || key === 'basin' ? 0.5 : 0 })
-    }}>
+    return <button key={key} type="button" title={hint} aria-pressed={mode === key} onClick={() => applySculptMode(brush, key, change)}>
       <svg viewBox="0 0 32 22" width="28" height="20" aria-hidden="true">
         <path d={path + ' V22 H1 Z'} fill="currentColor" opacity=".15" />
         <path d={path} fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />

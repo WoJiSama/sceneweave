@@ -2,7 +2,7 @@ import clipping from 'polygon-clipping'
 import { pointInPolygonMm } from '../audience.js'
 import { effectiveFluidBridgeProfile, measureFluidBridgeDeckMm } from '../fluid-bridge.js'
 import { distancePointToSegmentMm } from '../topology.js'
-import { measurePathDeckMm, type PointMm, type PropV2, type WallV2, type WorldViewV2 } from '../world.js'
+import { isTrustedPublicBackdropProp, measurePathDeckMm, type PointMm, type PropV2, type RoomV2, type WallV2, type WorldViewV2 } from '../world.js'
 import { createGroundSamplerMm } from './ground.js'
 import { along, compareId, difference, dot, isCovered, lineFrame, round, segmentsTouch } from './prop-relation-geometry.js'
 import type { ResolvedPropV2 } from './prop-types.js'
@@ -11,6 +11,22 @@ import { getFluidSurfaceElevationMm, pointInWaterPolygon, type WaterPolygonV2 } 
 
 const undergrowth = new Set<PropV2['category']>(['grass-tuft', 'flower-patch', 'fern', 'shrub'])
 const trees = new Set<PropV2['category']>(['pine-tree', 'broadleaf-tree', 'willow-tree', 'dead-tree'])
+
+/** Hide public scenery inside GM rooms even when vegetation adaptation is off. */
+export function suppressGmHiddenBackdropProps(view: WorldViewV2): WorldViewV2 {
+  if (view.audience !== 'gm' || !view.props.length) return view
+  const hiddenRoom = (room: RoomV2) => room.floorId === view.floor.id && room.visibility !== 'public'
+  if (!view.rooms.some(hiddenRoom) || !view.props.some(isTrustedPublicBackdropProp)) return view
+
+  const near = indexWaterBounds(view.rooms.filter(hiddenRoom).map(room => ({ bounds: waterBounds(room.polygonMm), room })))
+  const props = view.props.filter(prop => {
+    if (prop.floorId !== view.floor.id || !isTrustedPublicBackdropProp(prop)) return true
+    let inside = false
+    near.atPoint(prop.positionMm, ({ room }) => { inside ||= pointInPolygonMm(prop.positionMm, room.polygonMm) })
+    return !inside
+  })
+  return props.length === view.props.length ? view : { ...view, props }
+}
 
 export function canAdaptVegetation(prop: PropV2): boolean {
   return (undergrowth.has(prop.category) || trees.has(prop.category)) && !prop.roomId && !prop.moduleKind &&

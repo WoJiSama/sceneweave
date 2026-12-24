@@ -34,7 +34,7 @@ import {
   type StretchRoomEdgeOptions,
 } from './building-transforms.js'
 import { refreshDistricts, trackDistrictEdits, translateDistrict, type DistrictEdit, type DistrictPlanner } from './district.js'
-import { cleanPointsMm, roundPointMm, translatePointMm } from './drawing.js'
+import { cleanPointsMm, isSimpleRingMm, MIN_POLYGON_AREA_MM2, roundPointMm, translatePointMm } from './drawing.js'
 import { isSafeExtensionId, resolveExtensionRegistry, type ExtensionOptions, type ExtensionRegistry } from './extensions.js'
 import { expandedBoundsMm, previewFloorExpansion, type FloorExpansionMm } from './floor-bounds.js'
 import { buildFluidFootprintMm, transformFluidSettingsMm } from './fluid.js'
@@ -68,10 +68,10 @@ import {
   parseWorldEdit, terrainHeightfieldSchema, terrainLandformSchema, tokenFootprintSchema,
 } from './validate.js'
 import { insertWallJoint, moveWallJoint, removeWallJoint, type WallJointEnd } from './wall-joints.js'
-import { hasNonZeroHeightfield, MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, withFloorHeightfield } from './world.js'
+import { hasNonZeroHeightfield, isTrustedPublicBackdropProp, MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, withFloorHeightfield } from './world.js'
 import type {
   AssemblyV2, BoundsMm, BuildingV2, EmbeddedAssetV2, EnvironmentV2, FloorV2, FloorUnderlayV2, FluidSettingsV2, FrontageV2, Id, LightV2, NoteV2, OpeningAssetRefV2, OpeningStyleKind, OpeningV2, PathV2, PointMm, PrivacyMaskV2, PropV2,
-  MapTokenAppearanceV2, RoomV2, RoofSpecV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformEditV2,
+  MapTokenAppearanceV2, MaterialCategory, RoomV2, RoofSpecV2, SurfaceAssetRefV2, TacticalGridV2, TerrainAreaV2, TerrainHeightfieldV2, TerrainLandformEditV2,
   TokenFootprintV2, UserLayerV2,
   Visibility, WallStyleKind, WallV2, WorldDocumentV2, WorldViewV2,
 } from './world.js'
@@ -79,6 +79,21 @@ import type {
 export type { AddRoomInput } from './topology.js'
 export type { BuildingStamp } from './building-stamp.js'
 export type BatchEntityRef = { kind: 'prop' | 'light' | 'note'; id: Id }
+
+export interface CreateDistrictInput {
+  ground: {
+    floorId: Id
+    polygonMm: PointMm[]
+    material: MaterialCategory
+    layerId?: Id
+    visibility?: Visibility
+    elevationMm?: number
+    priority?: number
+    suppressFloatingShell?: boolean
+  }
+  district: Omit<DistrictEdit, 'areaId' | 'polygonMm'>
+  site?: Id | null
+}
 
 export interface SwitchPackOptions {
   syncProps?: boolean
@@ -315,8 +330,8 @@ function mergeAssets(
 }
 
 type PackPatch = { packId?: string | null }
-type PropPatch = Partial<Omit<PropV2, 'id' | 'floorId' | 'token' | 'packId' | 'textureAssetId' | 'sideTextureAssetId' | 'modelAssetId'>>
-  & { textureAssetId?: Id | null; sideTextureAssetId?: Id | null; modelAssetId?: Id | null }
+type PropPatch = Partial<Omit<PropV2, 'id' | 'floorId' | 'token' | 'packId' | 'textureAssetId' | 'sideTextureAssetId' | 'modelAssetId' | 'nameOrigin'>>
+  & { textureAssetId?: Id | null; sideTextureAssetId?: Id | null; modelAssetId?: Id | null; nameOrigin?: PropV2['nameOrigin'] | 'user' }
   & PackPatch
 type RoomPatch = Partial<Pick<RoomV2, 'name' | 'purpose' | 'floorMaterial' | 'visibility' | 'elevationMm' | 'supportElevationMm' | 'mapLabel' | 'address'>>
   & { floorTextureAssetId?: Id | null; surfaceAssetRef?: SurfaceAssetRefV2 | null }
@@ -368,6 +383,16 @@ type EditableCollection = 'terrainAreas' | 'paths' | 'lights' | 'notes'
 type EditableEntity<K extends EditableCollection> = WorldDocumentV2[K][number]
 type DeletableCollection = EditableCollection | 'walls' | 'props' | 'privacyMasks'
 type EditResult<T> = { doc: WorldDocumentV2; result: T; sites?: ReadonlyMap<Id, Id | null> }
+
+function withGroundSupport<T extends NewEntity<TerrainAreaV2>>(doc: WorldDocumentV2, input: T, site?: Id | null): T {
+  const natural = !input.townSurface && typeof input.material === 'string'
+    && (input.material.startsWith('ground-') || input.material === 'dirt-floor')
+  if (input.kind === 'ground' && natural && !input.groundSupport && !input.spaceId && !site
+    && doc.floors.find(f => f.id === input.floorId)?.terrainDomain === 'patches') {
+    return { ...input, groundSupport: { mode: 'auto', shell: 'contour' } }
+  }
+  return input
+}
 
 type WallDimensions = { thicknessMm?: number; heightMm?: number; style?: WallStyleKind; packId?: string }
 
@@ -544,10 +569,10 @@ export class WorldStore {
     return !sameJsonValue(before, validated) && this.commit(validated, skipDistrictPinning, true) ? next.result : null
   }
 
-  private change(input: unknown, apply: (doc: WorldDocumentV2) => WorldDocumentV2 | null, protectLayers = true, skipDistrictPinning = false): boolean {
+  private change(input: unknown, apply: (doc: WorldDocumentV2) => WorldDocumentV2 | EditResult<true> | null, protectLayers = true, skipDistrictPinning = false): boolean {
     return this.edit(input, doc => {
       const next = apply(doc)
-      return next && { doc: next, result: true }
+      return next && ('doc' in next ? next : { doc: next, result: true as const })
     }, protectLayers, skipDistrictPinning) === true
   }
 
@@ -666,6 +691,53 @@ export class WorldStore {
     const previous = this.districtPlanner
     this.districtPlanner = planner
     return () => { if (this.districtPlanner === planner) this.districtPlanner = previous }
+  }
+
+  previewCreateDistrict(input: CreateDistrictInput | DistrictEdit): WorldDocumentV2 {
+    const preview = this.previewCommand(draft => draft.createDistrict(input))
+    if ('error' in preview) throw new Error(preview.error)
+    return preview.doc
+  }
+
+  /** Draw the ground and its live contents together, or bind an existing ground by areaId. */
+  createDistrict(input: CreateDistrictInput | DistrictEdit, expected = this.getSnapshot()): boolean {
+    return this.change(input, doc => {
+      if (doc !== expected) return this.fail('地图已变化，请重新预览分区')
+      if (!this.districtPlanner) return this.fail('地区规划器尚未就绪。')
+      const drawing = 'ground' in input
+      const ground = drawing ? input.ground : doc.terrainAreas.find(a => a.id === input.areaId && a.kind === 'ground')
+      if (!ground) return this.fail('找不到指定的地面')
+      const floor = doc.floors.find(f => f.id === ground.floorId)
+      if (!floor) return this.fail('找不到指定的楼层')
+      if (!canAssignLayer(doc, ground.layerId)) return this.fail('目标图层不存在或已锁定')
+      const polygonMm = drawing ? ground.polygonMm : input.polygonMm ?? ground.polygonMm
+      if (!polygonMm.every(p => Number.isSafeInteger(p.x) && Number.isSafeInteger(p.y))
+        || !isSimpleRingMm(polygonMm, MIN_POLYGON_AREA_MM2)) return this.fail('分区需要无自交的简单多边形')
+
+      const site = drawing ? input.site : undefined
+      let withGround = doc
+      let edit: DistrictEdit
+      if (drawing) {
+        const areaId = createWorldIdAllocator(doc, this.reservedIds)('terrain')
+        const area: TerrainAreaV2 = {
+          id: areaId, floorId: floor.id, kind: 'ground', polygonMm, material: ground.material,
+          visibility: ground.visibility ?? 'public', elevationMm: ground.elevationMm ?? floor.elevationMm,
+          priority: ground.priority ?? 0, ...(ground.layerId !== undefined && { layerId: ground.layerId }),
+        }
+        const supported = input.ground.suppressFloatingShell === true ? area : withGroundSupport(doc, area, site)
+        withGround = this.encloseFloorPoints({ ...doc, terrainAreas: [...doc.terrainAreas, supported] }, floor.id, polygonMm)
+        edit = { ...input.district, areaId, polygonMm }
+      } else {
+        edit = input
+      }
+      const next = this.districtPlanner(withGround, edit, this.reservedIds)
+      const planned = next.districts?.find(d => d.areaId === edit.areaId)
+      if (!planned) return this.fail('规划器未创建分区')
+      const sites = site === undefined ? undefined : constructionSites(site, [
+        edit.areaId, ...planned.members.flatMap(m => m.entityId ? [m.entityId] : []), ...(planned.roadId ? [planned.roadId] : []),
+      ])
+      return { doc: next, result: true, sites }
+    })
   }
 
   previewDistrict(edit: DistrictEdit): WorldDocumentV2 {
@@ -1892,13 +1964,7 @@ export class WorldStore {
   }
 
   addTerrainArea(input: NewEntity<TerrainAreaV2>, site?: Id | null): Id | null {
-    const natural = !input.townSurface && typeof input.material === 'string'
-      && (input.material.startsWith('ground-') || input.material === 'dirt-floor')
-    if (input.kind === 'ground' && natural && !input.groundSupport && !input.spaceId && !site
-      && this.getSnapshot().floors.find(f => f.id === input.floorId)?.terrainDomain === 'patches') {
-      input = { ...input, groundSupport: { mode: 'auto', shell: 'contour' } }
-    }
-    return this.addOnFloor('terrainAreas', 'terrain', input, area => area.polygonMm, site)
+    return this.addOnFloor('terrainAreas', 'terrain', withGroundSupport(this.getSnapshot(), input, site), area => area.polygonMm, site)
   }
 
   /** A shoreline can split into multiple water polygons around islands. Undo them together. */
@@ -2242,7 +2308,12 @@ export class WorldStore {
       delete proposed.pinnedGrowth
       delete proposed.mountSource
     }
-    if (patch.name !== undefined && patch.name !== before.name && patch.nameOrigin === undefined) proposed.nameOrigin = 'custom'
+    if (patch.nameOrigin === 'user' || (patch.name !== undefined && patch.name !== before.name && patch.nameOrigin === undefined)) {
+      proposed.nameOrigin = 'custom'
+    }
+    // Recheck an inherited exemption after normalizing the edited prop. New claims must pass the schema as supplied.
+    const recheckBackdrop = before.publicBackdrop && proposed.publicBackdrop === true
+    if (recheckBackdrop) delete proposed.publicBackdrop
     let prop: PropV2
     try {
       prop = propSchema.parse(patch.packId === null ? withEntityPackId(proposed, null) : proposed)
@@ -2258,12 +2329,14 @@ export class WorldStore {
     // On an automatically lit lamp, absence means 'use the pack light'.
       if (prop.glow === null && (patch.glow === null || propModuleKind(before) === 'lamp') && propModuleKind(prop) !== 'lamp') delete prop.glow
     if (!before.token) delete prop.token
+    if (recheckBackdrop && isTrustedPublicBackdropProp({ ...prop, publicBackdrop: true })) prop.publicBackdrop = true
     if (before.token?.appearance && (before.modelAssetId !== prop.modelAssetId || before.textureAssetId !== prop.textureAssetId)) {
       return this.failFalse('棋子外观模型与贴图不可单独替换')
     }
     const assetsChanged = merged.assets !== doc.assets
     if (!assetsChanged && sameJsonValue(prop, before)) return false
-    return this.commit({ ...doc, props: doc.props.with(index, prop), assets: merged.assets })
+    const next = { ...doc, props: doc.props.with(index, prop), assets: merged.assets }
+    return before.publicBackdrop === prop.publicBackdrop ? this.commit(next) : this.change(patch, () => next)
   }
 
   setPropSightlines(propId: Id, segmentsMm: [PointMm, PointMm][] | null): boolean {
@@ -2272,7 +2345,10 @@ export class WorldStore {
       if (index < 0) return null
       const prop = { ...doc.props[index] }
       if (segmentsMm === null) delete prop.sightlineSegmentsMm
-      else prop.sightlineSegmentsMm = segmentsMm
+      else {
+        prop.sightlineSegmentsMm = segmentsMm
+        delete prop.publicBackdrop
+      }
       return { ...doc, props: doc.props.with(index, prop) }
     })
   }

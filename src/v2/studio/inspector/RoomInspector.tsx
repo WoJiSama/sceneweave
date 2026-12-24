@@ -19,6 +19,7 @@ import type {
   Visibility,
   WallStyleKind,
 } from '@sceneweave/core'
+import { ROOM_FURNISH_PURPOSES, type RoomFurnishPurpose } from '@sceneweave/generators'
 import type { UnifiedAssetEntry } from '../asset-catalog-types.js'
 import { creationThemeChoices } from '../pack-registry.js'
 import { terraceNames, townTones } from '../scenery-preview.js'
@@ -88,6 +89,25 @@ function resolveSurfaceSelectionId(
   )?.id ?? null
 }
 
+interface RoomFurnishingProps {
+  purpose: RoomFurnishPurpose
+  onPurpose: (purpose: RoomFurnishPurpose) => void
+  onApply: () => void
+  disabled: boolean
+}
+
+export function RoomFurnishing({ purpose, onPurpose, onApply, disabled }: RoomFurnishingProps) {
+  return <div className="sw-room-furnishing" role="group" aria-label="一键陈设">
+    <select aria-label="陈设用途" value={purpose} disabled={disabled}
+      onChange={event => onPurpose(event.currentTarget.value as RoomFurnishPurpose)}>
+      {ROOM_FURNISH_PURPOSES.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+    </select>
+    <button type="button" className="sw-button" onClick={onApply} disabled={disabled}>
+      <Sparkles size={14} aria-hidden="true" />一键陈设
+    </button>
+  </div>
+}
+
 export interface RoomInspectorProps {
   room: RoomV2
   building?: BuildingV2
@@ -116,6 +136,7 @@ export interface RoomInspectorProps {
   onUpdateBuilding?: (patch: Partial<BuildingV2>) => void
   onSelectRoofSurface?: (entry: UnifiedAssetEntry, ref: SurfaceAssetRefV2) => void
   onSelectRowUnit?: (roomId: string) => void
+  furnishing?: RoomFurnishingProps
   onFurnish?: () => void
   onSaveTemplate?: () => void
   onOpenImport?: (defaultRole: AssetUsageRole) => void
@@ -151,6 +172,7 @@ export function RoomInspector({
   onUpdateBuilding,
   onSelectRoofSurface,
   onSelectRowUnit,
+  furnishing,
   onFurnish,
   onSaveTemplate,
   onOpenImport,
@@ -224,6 +246,7 @@ export function RoomInspector({
         </fieldset>}
         {connectionsSlot}
 
+        {furnishing && <RoomFurnishing {...furnishing} />}
         {onFurnish && (
           <button type="button" className="sw-button" onClick={onFurnish} style={{ justifySelf: 'start' }}>
             <Sparkles size={14} aria-hidden="true" /> 布置家具

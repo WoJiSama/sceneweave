@@ -2,11 +2,13 @@ import type { Id, WorldDocumentV2 } from '@sceneweave/core'
 import type { PointDraftSnapshot2D, SceneweaveCanvas2DEditor, Tool2D } from '@sceneweave/render-canvas2d'
 
 type Viewport = ReturnType<SceneweaveCanvas2DEditor['getViewport']>
-type PendingDrawing = PointDraftSnapshot2D & { layerId?: Id }
+type PendingDrawing = PointDraftSnapshot2D & { layerId?: Id; intent?: string }
+
+const draftKey = (intent: string, tool: Tool2D) => JSON.stringify([intent, tool])
 
 // Drafts belong to an open editor. Never add them to the world, player view or exports.
 export class MapDrawingSession {
-  private readonly drafts = new Map<string, Map<Tool2D, PendingDrawing>>()
+  private readonly drafts = new Map<string, Map<string, PendingDrawing>>()
   private readonly viewports = new Map<string, Viewport>()
 
   clear() {
@@ -29,36 +31,45 @@ export class MapDrawingSession {
     return this.viewports.get(scope)
   }
 
-  pause(scope: string, editor: SceneweaveCanvas2DEditor, layerId?: Id) {
+  pause(scope: string, editor: SceneweaveCanvas2DEditor, layerId?: Id, intent = 'draw') {
     const draft = editor.getDraftSnapshot()
     if (!draft) return
-    const pending = this.drafts.get(scope) ?? new Map<Tool2D, PendingDrawing>()
-    pending.set(draft.tool, { ...draft, layerId })
+    const pending = this.drafts.get(scope) ?? new Map<string, PendingDrawing>()
+    const key = draftKey(intent, draft.tool)
+    pending.delete(key)
+    pending.set(key, { ...draft, layerId, intent })
     this.drafts.delete(scope)
     this.drafts.set(scope, pending)
     editor.cancelDraft()
   }
 
-  resume(scope: string, tool: Tool2D, editor: SceneweaveCanvas2DEditor) {
+  resume(scope: string, tool: Tool2D, editor: SceneweaveCanvas2DEditor, intent = 'draw') {
     const pending = this.drafts.get(scope)
-    const draft = pending?.get(tool)
+    const key = draftKey(intent, tool)
+    const draft = pending?.get(key)
     if (pending && draft && editor.restoreDraft(draft)) {
-      pending.delete(tool)
+      pending.delete(key)
       if (!pending.size) this.drafts.delete(scope)
       return true
     }
     return false
   }
 
-  pending(scope: string, doc: WorldDocumentV2) {
+  pending(scope: string, doc: WorldDocumentV2, intent?: string) {
     let latest: PendingDrawing | undefined
-    for (const [key, drafts] of this.drafts) {
-      const draft = Array.from(drafts.values()).at(-1)
-      if (!draft || draft.sourceId !== doc.id || !doc.floors.some(floor => floor.id === draft.floorId)
-        || (draft.layerId && !doc.layers?.some(layer => layer.id === draft.layerId))) this.drafts.delete(key)
-      else latest = draft
+    let current: PendingDrawing | undefined
+    for (const [draftScope, drafts] of this.drafts) {
+      for (const [key, draft] of drafts) {
+        if (draft.sourceId !== doc.id || !doc.floors.some(floor => floor.id === draft.floorId)
+          || (draft.layerId !== undefined && !doc.layers?.some(layer => layer.id === draft.layerId))) {
+          drafts.delete(key)
+          continue
+        }
+        latest = draft
+        if (draftScope === scope && (intent === undefined || draft.intent === intent)) current = draft
+      }
+      if (!drafts.size) this.drafts.delete(draftScope)
     }
-    const current = this.drafts.get(scope)
-    return current ? Array.from(current.values()).at(-1) : latest
+    return current ?? (intent === undefined ? latest : undefined)
   }
 }

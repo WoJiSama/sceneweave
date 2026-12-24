@@ -1,22 +1,12 @@
-import {
-  ArrowUpRight, Box, BrickWall, Bridge, DoorOpen, DoorStairwell, Grid2X2, LandPlot, Lightbulb,
-  Mountain, MousePointer2, NotebookPen, Route, SprayCan, Square, SquareDashed, Waves, type LucideIcon,
-} from 'lucide-react'
 import type { Tool2D } from '@sceneweave/render-canvas2d'
 import type { ReactNode } from 'react'
+import {
+  WORKSPACE_CATEGORIES as categories, WORKSPACE_RAIL_TOOLS as railTools, categoryOfTool as categoryOf,
+  type WorkspaceCategory as Category,
+} from './workspace/tool-registry.js'
 import './map-tool-rail.css'
 
-export const categories = [
-  { id: 'select', label: '选择', tool: 'select' },
-  { id: 'inside', label: '室内建筑', tool: 'room' },
-  { id: 'outside', label: '室外环境', tool: 'terrain' },
-  { id: 'plan', label: '区域规划', tool: 'select' },
-  { id: 'generate', label: '批量生成', tool: 'select' },
-  { id: 'houses', label: '建筑库', tool: 'select' },
-  { id: 'items', label: '物品库', tool: 'prop' },
-  { id: 'gm', label: '主持人', tool: 'note' },
-] as const
-export type Category = typeof categories[number]['id']
+export { categories, categoryOf, railTools, type Category }
 
 const illustrations = {
   select: <>
@@ -31,7 +21,7 @@ const illustrations = {
     <rect x="6" y="7" width="7" height="7" rx="1.5" fill="#79957a" />
     <path d="M7 8h5v3H7z" fill="#ced8b0" />
   </>,
-  outside: <>
+  terrain: <>
     <path d="M2 22L17 10l13 10-12 8z" fill="#9eb384" />
     <path d="M10 25c14-5 1-10 15-9l5 4c-15 0-4 5-12 8z" fill="#657e89" />
     <path d="M15 26l4-2m.5-4 3-1" stroke="#c4d3d1" strokeDasharray="2 2" />
@@ -39,13 +29,13 @@ const illustrations = {
     <path d="M3 16l7-12 7 12z" fill="#467858" />
     <path d="M20 12l5-9 5 9z" fill="#6f9463" />
   </>,
-  plan: <>
-    <path d="M3 20l13-7 13 7-13 8z" fill="#587f95" />
-    <path d="M3 15l13-7 13 7-13 8z" fill="#87adb8" stroke="#426b80" />
-    <path d="M3 11l13-7 13 7-13 8z" fill="#b4d4d8" stroke="#426b80" />
-    <path d="M8 11l8 4 8-4m-13-3 10 5m0-5-10 5" fill="none" stroke="#5d879a" />
+  paths: <>
+    <path d="M2 21l11-6 17 5-12 9z" fill="#83b0bd" />
+    <path d="M4 23l7-2m5 5 9-4" stroke="#d3e7e9" />
+    <path d="M3 17q12-16 26-2v6l-4 1q-9-14-18 1l-4-1z" fill="#d9ab77" stroke="#80563e" />
+    <path d="M4 17Q16 3 28 15M4 17v-6m8 0V6m8 5V6m8 9v-5M4 11Q16 0 28 10" fill="none" stroke="#81563c" strokeWidth="1.8" />
   </>,
-  generate: <>
+  districts: <>
     <path d="M6 26L21 11" stroke="#84533a" strokeWidth="5" />
     <path d="M7 25L20 12" stroke="#cc9163" strokeWidth="2" />
     <path d="M23 3l1.6 4.4L29 9l-4.4 1.6L23 15l-1.6-4.4L17 9l4.4-1.6z" fill="#edb660" stroke="#ad6b38" />
@@ -74,49 +64,19 @@ const illustrations = {
   </>,
 } satisfies Record<Category, ReactNode>
 
-export const railTools = [
-  { tool: 'select', label: '选择', key: 'V', group: 'select', icon: MousePointer2 },
-  { tool: 'room', label: '房间', key: null, group: 'inside', icon: Square },
-  { tool: 'wall', label: '墙体', key: null, group: 'inside', icon: BrickWall },
-  { tool: 'door', label: '门', key: null, group: 'inside', icon: DoorOpen },
-  { tool: 'window', label: '窗', key: null, group: 'inside', icon: Grid2X2 },
-  { tool: 'road', label: '道路', key: 'P', group: 'outside', icon: Route },
-  { tool: 'bridge', label: '桥梁', key: null, group: 'outside', icon: Bridge },
-  { tool: 'stairs', label: '楼梯', key: null, group: 'inside', icon: DoorStairwell },
-  { tool: 'ramp', label: '坡道', key: null, group: 'inside', icon: ArrowUpRight },
-  { tool: 'terrain', label: '地形', key: 'G', group: 'outside', icon: LandPlot },
-  { tool: 'water', label: '水域', key: null, group: 'outside', icon: Waves },
-  { tool: 'terrain-sculpt', label: '雕塑', key: 'T', group: 'outside', icon: Mountain },
-  { tool: 'prop', label: '物件', key: 'O', group: 'items', icon: Box },
-  { tool: 'prop-scatter', label: '撒点', key: 'B', group: 'items', icon: SprayCan },
-  { tool: 'light', label: '光源', key: 'L', group: 'gm', icon: Lightbulb },
-  { tool: 'mask', label: '遮罩', key: 'M', group: 'gm', icon: SquareDashed },
-  { tool: 'note', label: '注记', key: 'N', group: 'gm', icon: NotebookPen },
-] as const satisfies ReadonlyArray<{
-  tool: Tool2D
-  label: string
-  key: string | null
-  group: Category
-  icon: LucideIcon
-}>
-
-export function categoryOf(tool: Tool2D): Category {
-  return railTools.find(item => item.tool === tool)?.group ?? 'outside'
-}
-
 export function MapToolRail({ category, onChoose, radial = false }: {
   category: Category
   onChoose: (category: Category) => void
   radial?: boolean
 }) {
   return <nav className={radial ? 'sw-radial' : 'sw-map-tool-rail'} aria-label={radial ? '快捷轮盘' : '绘图工具'}>
-    {categories.map(({ id, label }, index) =>
-      <button key={id} type="button" aria-pressed={category === id}
-        title={label + ' (' + (index + 1) + ')'} onClick={() => onChoose(id)}>
+    {categories.map(({ id, label, shortcut }) =>
+      <button key={id} data-category={id} type="button" aria-pressed={category === id}
+        title={label + ' (' + shortcut + ')'} onClick={() => onChoose(id)}>
         <svg className="sw-tool-illustration" viewBox="0 0 32 32" aria-hidden="true" strokeLinecap="round" strokeLinejoin="round">
           {illustrations[id]}
         </svg>
-        {label}<kbd aria-hidden="true">{index + 1}</kbd>
+        {label}<kbd aria-hidden="true">{shortcut}</kbd>
       </button>)}
   </nav>
 }

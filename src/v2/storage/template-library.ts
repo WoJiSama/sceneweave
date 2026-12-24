@@ -72,7 +72,7 @@ const assetFields = z.strictObject({
 const embeddedAssetSchema = assetFields.extend({ dataUrl: z.string() })
 const archivedAssetSchema = assetFields.extend({ archiveEntry: z.string().refine(isAssetEntry, 'Unsafe template archive asset path') })
 const localPositionFields = { positionMm: pointSchema, visibility }
-const localPropSchema = propSchema.omit({ id: true, floorId: true, roomId: true }).extend({
+const localPropSchema = z.object(propSchema.shape).omit({ id: true, floorId: true, roomId: true, publicBackdrop: true }).extend({
   // User layers belong to the destination project. Prop-local sightlines stay with the prop.
   layerId: z.never().optional(), positionMm: pointSchema, sizeMm: propSchema.shape.sizeMm.strict(),
 }).strict()

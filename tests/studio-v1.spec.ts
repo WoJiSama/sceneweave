@@ -83,7 +83,7 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     await expect(page.locator('.sw-map-counts')).toContainText('房间')
 
     // Switch to docked split view and ensure inspector drawer does not overlap the 3D pane.
-    await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '联动分屏' }).click()
+    await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '分屏' }).click()
     await expect(page.locator('.sw-viewport-2d')).toBeVisible()
     await expect(page.locator('.sw-three-host canvas')).toBeVisible({ timeout: threeReadyTimeout })
 
@@ -95,7 +95,8 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     expect(layout).not.toBeNull()
     expect(layout!.paneRight).toBeLessThanOrEqual(layout!.drawerLeft + 2)
 
-    // Toggle roof modes in 3D view.
+    // Focus the 3D pane in split view so the single ViewportRail switches to 3D controls, then toggle roof modes.
+    await page.locator('.sw-three-host canvas').click({ position: { x: 40, y: 40 } })
     const roofGroup = page.getByRole('group', { name: '屋顶视图' })
     await expect(roofGroup).toBeVisible({ timeout: threeReadyTimeout })
     for (const label of ['带顶', '剖切', '分层']) {
@@ -187,10 +188,10 @@ test.describe('Sceneweave Unified 2D+3D Studio v1', () => {
     await format.selectOption('capture')
     await expect(playerPngButton).toBeDisabled()
     await exportDialog.getByRole('button', { name: '关闭' }).click()
-    await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '联动分屏' }).click()
+    await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '分屏' }).click()
     await expect(page.locator('.sw-viewport-2d .sw-pane-label')).toHaveText('2D 玩家视图')
     await expect(page.locator('.sw-player-name')).toHaveText('玩家地图')
-    await expect((await openMoreTools(page)).getByRole('menuitem', { name: '蓝图 JSON', exact: true })).toBeDisabled()
+    await expect((await openMoreTools(page)).getByRole('menuitem', { name: '蓝图 JSON', exact: true })).toHaveCount(0)
     const playerCounts = await page.locator('.sw-map-counts').textContent()
     expect(playerCounts).not.toEqual(gmCounts)
     await expect(page.locator('.sw-three-host canvas')).toBeVisible({ timeout: threeReadyTimeout })
@@ -305,7 +306,7 @@ test('generates a masked dungeon, filters the player delivery, and undoes a wild
   await expect(counts).toHaveText(`房间 ${publicRooms.length} · 物件 ${publicProps.length}`)
   const playerTools = await openMoreTools(page)
   for (const name of ['蓝图 JSON', '生成地图', 'AI 地图助手']) {
-    await expect(playerTools.getByRole('menuitem', { name, exact: true })).toBeDisabled()
+    await expect(playerTools.getByRole('menuitem', { name, exact: true })).toHaveCount(0)
   }
   await page.getByRole('button', { name: '导出', exact: true }).click()
   const exportDialog = page.getByRole('dialog', { name: '导出' })
@@ -440,16 +441,16 @@ test('draws stairs and a ramp and toggles stacked 3D floors on a single toolbar 
   expect(both.paths[1]).not.toHaveProperty('stepCount')
 
   const toolbar = page.getByLabel('编辑器工具栏')
-  const stack = toolbar.getByRole('button', { name: '叠层透视' })
+  const stack = page.getByRole('group', { name: '楼层组合' }).getByRole('button', { name: '叠层透视' })
   await expect(stack).toHaveCount(0)
-  await toolbar.getByRole('button', { name: '3D 沙盘' }).click()
+  await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '3D 沙盘' }).click()
   const canvas3D = page.locator('.sw-three-host canvas')
   await expect(canvas3D).toBeVisible({ timeout: threeReadyTimeout })
   await expect(stack).toHaveAttribute('aria-pressed', 'false')
   await stack.click()
   await expect(stack).toHaveAttribute('aria-pressed', 'true')
   await expect(canvas3D).toBeVisible()
-  await expect(toolbar.getByRole('group', { name: '屋顶视图' }).getByRole('button')).toHaveText(['带顶', '剖切', '分层'])
+  await expect(page.getByRole('group', { name: '屋顶视图' }).getByRole('button')).toHaveText(['带顶', '剖切', '分层'])
   for (const width of [1280, 1440, 1512]) {
     await page.setViewportSize({ width, height: 900 })
     await expect.poll(() => toolbar.evaluate(bar => {
@@ -464,7 +465,9 @@ test('draws stairs and a ramp and toggles stacked 3D floors on a single toolbar 
   await page.getByRole('button', { name: '1F', exact: true }).click()
   await expect(stack).toHaveAttribute('aria-pressed', 'true', { timeout: threeReadyTimeout })
   await expect(canvas3D).toBeVisible()
-  await stack.click()
+  const singleFloor = page.getByRole('group', { name: '楼层组合' }).getByRole('button', { name: '单层', exact: true })
+  await singleFloor.click()
+  await expect(singleFloor).toHaveAttribute('aria-pressed', 'true')
   await expect(stack).toHaveAttribute('aria-pressed', 'false')
   await expect(canvas3D).toBeVisible()
   await expect(page.getByRole('alert')).toHaveCount(0)
@@ -479,7 +482,7 @@ test('locks and hides a user layer, draws prop sightlines and stamps a room in a
   const drawer = page.locator('.sw-workspace')
   const tabs = page.locator('.sw-workspace')
   const layersTab = tabs.getByRole('button', { name: '图层', exact: true })
-  const roomTemplates = page.getByRole('button', { name: '建筑库', exact: true })
+  const roomTemplates = page.getByRole('button', { name: '建筑拼装', exact: true })
   const library = drawer.getByRole('region', { name: '房间与布景模板库' })
   const drag = async (fromX: number, fromY: number, toX: number, toY: number) => {
     await canvas.hover({ position: { x: fromX, y: fromY } })
@@ -719,7 +722,7 @@ test('sculpts outdoor terrain in one undo step and renders the landscape stage',
   await page.getByText('3D 舞台边缘', { exact: true }).click()
   await landscape.click()
   await expect(landscape).toHaveAttribute('aria-pressed', 'true')
-  await toolbar.getByRole('button', { name: '3D 沙盘' }).click()
+  await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '3D 沙盘' }).click()
   await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0),
     { timeout: threeReadyTimeout }).toBeGreaterThan(0)
   await expect(page.locator('.sw-three-host canvas')).toBeVisible()
@@ -828,7 +831,7 @@ test('wires all five Wave H extensions and keeps Home and 2D free of 3D download
   await expectNoWorldKitBridge()
 
   const toolbar = page.getByLabel('编辑器工具栏')
-  await toolbar.getByRole('button', { name: '3D 沙盘' }).click()
+  await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '3D 沙盘' }).click()
   await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0)).toBeGreaterThan(0)
   expect([...sceneScripts].some(url => threeScript.test(url))).toBe(true)
   expect([...sceneScripts].some(url => themePackScript.test(url))).toBe(true)
@@ -883,11 +886,11 @@ test('toggles the 3D walkthrough and keeps its controls within desktop and mobil
   const drawer = page.getByRole('complementary', { name: '工具设置' })
   const extensions = async () => (await openMoreTools(page)).getByRole('menuitem', { name: '扩展', exact: true })
 
-  await toolbar.getByRole('button', { name: '3D 沙盘' }).click()
+  await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '3D 沙盘' }).click()
   await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0),
     { timeout: threeReadyTimeout }).toBeGreaterThan(0)
 
-  const capsule = page.locator('.sw-viewport-3d .sw-viewport3d-extensions')
+  const capsule = page.locator('.sw-viewport3d-extensions')
   const firstPerson = capsule.getByRole('button', { name: '1P 漫游', exact: true })
   const fog = capsule.getByRole('button', { name: '3D 迷雾', exact: true })
   const freeCamera = capsule.getByRole('button', { name: '自由', exact: true })
@@ -982,7 +985,7 @@ test('draws polygon rooms, freehand water, reshapes via vertex handles, and scat
 
   const canvas = page.getByLabel('编辑战术地图')
   const rail = page.getByRole('navigation', { name: '绘图工具' })
-  const options = page.getByRole('toolbar', { name: '绘制选项' })
+  const options = page.getByRole('complementary', { name: '画布快捷属性' })
   const shape = options.getByRole('group', { name: '绘制形状' })
   const toolbar = page.getByLabel('编辑器工具栏')
   const undo = toolbar.getByRole('button', { name: '撤销', exact: true })
@@ -994,11 +997,11 @@ test('draws polygon rooms, freehand water, reshapes via vertex handles, and scat
   expect([...sceneScripts], 'Blank 2D scene scripts').toEqual([])
   const blank = await readWorkspaceBlueprint(page)
   const bounds = blank.floors[0].boundsMm
+  await chooseMapTool(page, '房间')
   const snap = options.getByRole('button', { name: '吸附设置' })
   await snap.click()
   await expect(page.getByRole('group', { name: '吸附选项' }).getByLabel('网格吸附')).toHaveValue('250')
   await snap.click()
-  await chooseMapTool(page, '房间')
   await shape.getByRole('button', { name: '多边形', exact: true }).click()
   await page.getByRole('button', { name: '适应画布', exact: true }).click()
   const box = await canvas.boundingBox()
@@ -1077,17 +1080,17 @@ test('draws polygon rooms, freehand water, reshapes via vertex handles, and scat
   expect([...sceneScripts], 'Scene scripts before switching to 3D').toEqual([])
   await expectNoWorldKitBridge()
 
-  await toolbar.getByRole('button', { name: '3D 沙盘' }).click()
+  await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '3D 沙盘' }).click()
   await expect(page.locator('.sw-three-host canvas')).toBeVisible({ timeout: threeReadyTimeout })
   await expect(rail).toBeVisible()
   await expect(page.getByRole('combobox', { name: '3D 工具' })).toBeVisible()
-  await expect(options).toBeHidden()
+  await expect(shape).toBeHidden()
   await expect.poll(() => page.evaluate(() => window.__sceneweave3dMetrics?.().drawCalls ?? 0)).toBeGreaterThan(0)
   await expect(page.getByRole('alert')).toHaveCount(0)
-  await toolbar.getByRole('button', { name: '2D 平面' }).click()
+  await page.getByRole('group', { name: '视图模式' }).getByRole('button', { name: '2D 平面' }).click()
   await toolbar.getByRole('button', { name: '玩家', exact: true }).click()
   await expect(rail).toBeHidden()
-  await expect(options).toBeHidden()
+  await expect(options).toHaveText('玩家视图 · 只读')
   await toolbar.getByRole('button', { name: '主持人 GM', exact: true }).click()
   await expect(rail).toBeVisible()
   for (const viewport of [{ width: 1280, height: 900 }, { width: 820, height: 1180 }, { width: 390, height: 844 }]) {

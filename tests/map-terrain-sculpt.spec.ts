@@ -69,7 +69,7 @@ test('pans with Space immediately after choosing a brush and keeps Space activat
 
 test('brushes a level pad in 2D and fits a straight slope to the final pointer position', async ({ page }) => {
   const plan = await openSculpt(page)
-  await button(page, '适应画布').click()
+  await page.getByRole('complementary', { name: '视口控制' }).getByRole('button', { name: '适应画布', exact: true }).click()
   const box = (await plan.boundingBox())!
   // The blank interior spans 18 × 14 metres. Allow for pointer quantisation at either end of the slope.
   const zoom = Math.min((box.width - 56) / 18, (box.height - 56) / 14)
@@ -152,7 +152,7 @@ test('previews a Shift-drag from 3D in the plan, cancels it and shows a 2D ridge
   await button(page, '山脊').click()
   await button(page, '高程').click()
   await expect(page.locator('.sw-three-host canvas')).toBeVisible()
-  await button(page, '联动分屏').click()
+  await button(page, '分屏').click()
   const move = await scenePointer(page)
   await expect(drag3D(page)).not.toBeChecked()
   await move(0.35)
@@ -206,7 +206,7 @@ test('tracks a flat 3D slope on the plan with analysis off and clears it without
   const plan = await openSculpt(page)
   await button(page, '斜坡').click()
   await page.getByRole('group', { name: '地形分析' }).getByRole('button', { name: '关闭' }).click()
-  await button(page, '联动分屏').click()
+  await button(page, '分屏').click()
   const move = await scenePointer(page)
   await expect(drag3D(page)).toBeChecked()
   await move(.35)
@@ -357,7 +357,7 @@ test.describe('touch sculpting', () => {
     await expect(button(page, '撤销')).toBeEnabled()
     await button(page, '撤销').tap()
     await expect(button(page, '撤销')).toBeDisabled()
-    await button(page, '室外环境').tap()
+    await button(page, '地形水域').tap()
     await button(page, '结束绘制').tap()
     await button(page, '收起工具设置').tap()
     const orbit = await watchCanvas(scene)

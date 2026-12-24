@@ -25,7 +25,7 @@ test('a split sandbox adjusts a plateau and shares the move preview with the pla
   const initial = await floor(page)
   expect(initial.terrainLandforms?.[0].kind).toBe('plateau')
 
-  await button(page, '联动分屏').click()
+  await button(page, '分屏').click()
   await expectThreeReady(page)
   const plan = page.getByRole('group', { name: '平面地形操控' })
   const space = page.getByRole('group', { name: '沙盘地形操控' })

@@ -30,21 +30,26 @@ test('keeps tools on the left and shows only selection properties on the right',
   const canvas = page.getByLabel('编辑战术地图')
   const rail = page.getByRole('navigation', { name: '绘图工具' })
   const options = page.getByRole('complementary', { name: '工具设置' })
+  const quick = page.getByRole('complementary', { name: '画布快捷属性' })
   const inspector = page.getByRole('complementary', { name: '对象属性' })
   await expect(rail.getByRole('button')).toHaveCount(8)
+  await expect(rail.getByRole('button')).toHaveText([
+    '选择1', '室内建筑2', '地形水域3', '道路桥梁4', '分区填充5', '建筑拼装6', '物品棋子7', '主持人8',
+  ])
   for (const [category, tools] of [
     ['室内建筑', ['房间', '门', '窗', '楼梯', '坡道']],
-    ['室外环境', ['地形', '水域', '桥梁', '道路']],
+    ['地形水域', ['地形', '水域', '雕塑']],
+    ['道路桥梁', ['道路', '桥梁']],
     ['主持人', ['光源', '遮罩', '注记']],
   ] as const) {
-    await button(page, category).click()
+    await rail.getByRole('button', { name: category, exact: true }).click()
     for (const tool of tools) {
-      const target = options.getByRole('button', { name: '工具：' + tool, exact: true })
+      const target = quick.getByRole('button', { name: '工具：' + tool, exact: true })
       await target.click()
       await expect(target).toHaveAttribute('aria-pressed', 'true')
     }
   }
-  await button(page, '物品库').click()
+  await button(page, '物品棋子').click()
   await expect(options.getByLabel('搜索物件')).toBeVisible()
   await expect(button(page, '撒点笔刷')).toBeVisible()
   await expect(inspector.getByRole('button', { name: /场景|图层|扩展/ })).toHaveCount(0)
@@ -80,7 +85,8 @@ test('WASD moves both cameras without changing tools and leaves form input alone
   await expect(search).toHaveValue('wasd')
   await canvas.press('2')
   await button(page, '工具：墙体').click()
-  const motion = button(page, '2D 环境动态')
+  const motion = page.getByRole('complementary', { name: '视口控制' })
+    .getByRole('button', { name: '2D 环境动态', exact: true })
   if (await motion.getAttribute('aria-pressed') === 'true') await motion.click()
   await page.mouse.move(0, 0)
   const pixels = () => canvas.evaluate((element: HTMLCanvasElement) => element.toDataURL())
@@ -102,8 +108,8 @@ test('WASD moves both cameras without changing tools and leaves form input alone
   await page.waitForTimeout(320)
   await page.keyboard.up('d')
   await expect(canvas).toHaveAttribute('data-tool', 'select')
-  await button(page, '联动').click()
-  await expect(button(page, '联动')).toHaveAttribute('aria-pressed', 'true')
+  await button(page, '镜头同步').click()
+  await expect(button(page, '镜头同步')).toHaveAttribute('aria-pressed', 'true')
   const linked = await pixels()
   await page.keyboard.down('a')
   await page.waitForTimeout(320)
@@ -246,7 +252,7 @@ test('searches real house styles and remembers both libraries across sessions', 
   await button(page, '侧栏').click()
   const houses = page.getByRole('group', { name: '建筑样式' })
   const search = page.getByLabel('搜索建筑样式')
-  await button(page, '建筑库').click()
+  await button(page, '建筑拼装').click()
   await expect(page.locator('.sw-house-thumb')).toHaveCount(8)
   await button(page, '收藏房型 #1').click()
   await search.fill('木屋')
@@ -260,20 +266,20 @@ test('searches real house styles and remembers both libraries across sessions', 
   await page.keyboard.press('r')
   await expect(dialog).toContainText('入口朝北')
   await button(page, '放置这栋').click()
-  await button(page, '物品库').click()
+  await button(page, '物品棋子').click()
   await button(page, '木架长桌').click()
   await button(page, '☆ 木架长桌').click()
   await page.getByLabel('编辑战术地图').click()
   await expect(page.getByLabel('物件名称')).toHaveValue('木架长桌')
   await page.reload()
   await createBlankMap(page)
-  await button(page, '物品库').click()
+  await button(page, '物品棋子').click()
   for (const label of ['最近', '收藏']) {
     await page.getByRole('group', { name: '收藏与最近' }).getByRole('button', { name: label }).click()
     await expect(page.getByRole('group', { name: '物件结果' }).getByRole('button')).toHaveText('木架长桌')
   }
   await page.setViewportSize({ width: 390, height: 844 })
-  await button(page, '建筑库').click()
+  await button(page, '建筑拼装').click()
   await houses.getByRole('button', { name: '收藏' }).click()
   await expect(button(page, '#1')).toBeVisible()
   await houses.getByRole('button', { name: '最近' }).click()

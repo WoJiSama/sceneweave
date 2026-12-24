@@ -101,7 +101,7 @@ test('places and edits an inn on a street, detaches it for delivery, and compose
   await expect(page.getByRole('button', { name: /退出建筑|草稿/ })).toHaveCount(0)
   await button('主持人 GM').click()
   await expect(page.getByRole('button', { name: /退出建筑/ })).toBeVisible()
-  await expect(button('完成绘制')).toHaveAttribute('title', '已画 1 点')
+  await expect(page.getByRole('complementary', { name: '画布快捷属性' }).getByRole('status')).toHaveText('已定 1 点')
   await button('取消绘制').click()
   await chooseMapTool(page, '物件')
   await page.getByLabel('连续放置').check()

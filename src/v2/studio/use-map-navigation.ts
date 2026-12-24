@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import type { SceneweaveCanvas2DEditor } from '@sceneweave/render-canvas2d'
 import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import type { StudioViewMode } from './studio-types.js'
@@ -48,7 +48,15 @@ export function inControl(event: KeyboardEvent) {
 
 export function useMapNavigation(mode: StudioViewMode, editor: RefObject<SceneweaveCanvas2DEditor | null>,
   engine: SceneweaveThreeEngine | undefined, blocked: boolean, gm: boolean, onRadial: (index: number) => void) {
-  const active = useRef<'2d' | '3d'>('2d')
+  const [activeViewport, setActiveViewportState] = useState<'2d' | '3d'>(mode === '3d' ? '3d' : '2d')
+  const active = useRef(activeViewport)
+  const setActiveViewport = useCallback((pane: '2d' | '3d') => {
+    active.current = pane
+    setActiveViewportState(pane)
+  }, [])
+  useLayoutEffect(() => {
+    if (mode !== 'split') setActiveViewport(mode)
+  }, [mode, setActiveViewport])
   const [linked, setLinked] = useState(false)
   const [radial, setRadial] = useState<number | null>(null)
   const [bindings, setBindings] = useState(loadBindings)
@@ -149,5 +157,5 @@ export function useMapNavigation(mode: StudioViewMode, editor: RefObject<Scenewe
       document.removeEventListener('focusin', focus)
     }
   }, [mode, engine, editor, blocked, linked, gm, bindings])
-  return { active, linked, setLinked, radial, space, bindings, setBindings }
+  return { active, activeViewport, setActiveViewport, linked, setLinked, radial, space, bindings, setBindings }
 }

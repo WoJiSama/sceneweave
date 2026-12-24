@@ -23,6 +23,7 @@ interface Props {
   view: WorldViewV2
   store: WorldStore
   links: readonly MapLinkV2[]
+  initialPatternMode?: 'make' | 'switch'
   areaId?: string
   roadId?: string
   onClose: () => void
@@ -36,7 +37,7 @@ export default function DistrictDialog(props: Props) {
   const yards = new Set(owners?.flatMap(d => d.members.filter(m => m.kind === 'yard').map(m => m.entityId)))
   const areas = view.terrainAreas.filter(a => a.kind === 'ground' && !yards.has(a.id) && !isLayerLocked(doc, a.layerId)
     && !doc.layers?.some(layer => layer.id === a.layerId && layer.assemblyId))
-  const [making, setMaking] = useState(false)
+  const [making, setMaking] = useState(props.initialPatternMode === 'make')
   const [selected, setSelected] = useState(areaId ?? (roadId && owners?.find(d => d.roadId === roadId)?.areaId)
     ?? owners?.at(-1)?.areaId)
   const area = areas.find(a => a.id === selected) ?? areas.at(-1)
@@ -56,14 +57,14 @@ export default function DistrictDialog(props: Props) {
   </StudioDialog>
 }
 
-function DistrictEditor({ area, doc, view, store, links, roadId, onClose, onApply, onInspect, making, setMaking }: Props & {
+function DistrictEditor({ area, doc, view, store, links, roadId, initialPatternMode, onClose, onApply, onInspect, making, setMaking }: Props & {
   area: TerrainAreaV2; making: boolean; setMaking: (value: boolean) => void
 }) {
   const district = doc.districts?.find(d => d.areaId === area.id)
   const roads = view.paths.filter(p => p.kind === 'road' && !isLayerLocked(doc, p.layerId) &&
     (area.visibility !== 'public' || p.visibility === 'public'))
   const initial = districtBounds(area.polygonMm)
-  const [kind, setKind] = useState<DistrictV2['kind']>(roadId ? 'village' : district?.kind ?? 'meadow')
+  const [kind, setKind] = useState<DistrictV2['kind']>(roadId || initialPatternMode ? 'village' : district?.kind ?? 'meadow')
   const [side, setSide] = useState<DistrictV2['side']>(district?.side ?? 'both')
   const [road, setRoad] = useState(roadId ?? district?.roadId ?? roads.at(-1)?.id ?? '')
   const [width, setWidth] = useState(String(initial.width / 1000))
@@ -153,6 +154,7 @@ function DistrictEditor({ area, doc, view, store, links, roadId, onClose, onAppl
     roads={roads.filter(p => p.visibility === 'public')} roadId={road}
     onBack={() => setMaking(false)} onSave={async (entry, source) => {
       await storePattern(entry)
+      setKind('village')
       setPatternId(entry.pattern.id)
       setOriginal({ id: entry.pattern.id, source })
       setRoad(source.roadId)
@@ -174,7 +176,7 @@ function DistrictEditor({ area, doc, view, store, links, roadId, onClose, onAppl
       <label>宽度（米）<input type="number" min="0.001" step="0.001" value={width} onChange={e => setWidth(e.currentTarget.value)} /></label>
       <label>纵深（米）<input type="number" min="0.001" step="0.001" value={height} onChange={e => setHeight(e.currentTarget.value)} /></label>
       <button type="button" className="sw-button" onClick={() => setWidth(String(initial.width * 3 / 1000))}>向右扩至 3 倍</button>
-      <label className="sw-district-slider">{pattern ? '额外植被' : '植被密度'} {density}%<input type="range" min="0" max="100" value={density}
+      <label className="sw-district-slider">植被密度 {density}%<input type="range" min="0" max="100" value={density}
         onChange={e => setDensity(e.currentTarget.valueAsNumber)} /></label>
       <label>种子<input type="number" step="1" value={seed} onChange={e => setSeed(e.currentTarget.value)} /></label>
     </div>
@@ -243,14 +245,14 @@ function DistrictEditor({ area, doc, view, store, links, roadId, onClose, onAppl
       </div>}
     </div>}
     <p className="sw-muted">{pending?.changed ? '应用后，拖动地块边界即可继续扩建。已编辑的内容会保留，手动删除的树木和住宅不会补回。'
-      : '点选预览中的房屋或树木，再选「定位编辑」。冻结后，内容保留并停止跟随边界变化。'}</p>
+      : '点选预览中的房屋或树木，再选「定位编辑」。解除自动填充后，保留现有内容，边界变化不再触发填充。'}</p>
     {(failure || draft.error) && <p className="sw-error-banner" role="alert">{failure || draft.error}</p>}
     {kind === 'village' && pending && !homes.length && <p role="status">没有能容纳住宅的临街空地。可增加纵深或改选道路。</p>}
     <div className="sw-modal-actions">
       {district && <button type="button" className="sw-button" onClick={() => {
         if (store.freezeDistrict(area.id)) onClose()
-        else setFailure(store.getLastError() ?? '冻结地区失败，请检查图层锁定状态。')
-      }}>冻结地区</button>}
+        else setFailure(store.getLastError() ?? '解除自动填充失败，请检查图层锁定状态。')
+      }}>解除自动填充</button>}
       <button type="button" className="sw-button" onClick={onClose}>取消</button>
       <button type="button" className="sw-button sw-button-primary" disabled={!pending?.changed} onClick={() => {
         if (!pending || !store.updateDistrict(pending.edit, doc)) setFailure(store.getLastError() ?? '地图已变化或无法放置，请重新预览。')

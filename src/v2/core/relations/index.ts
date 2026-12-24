@@ -5,7 +5,7 @@ import { solvePathAndWallRelations } from './path-relations.js'
 import { solveRoomAndWallFusion } from './room-fusion.js'
 import { resolveWaterRelations } from './water.js'
 import { resolveWaterfronts } from './waterfront.js'
-import { resolveVegetation } from './vegetation.js'
+import { resolveVegetation, suppressGmHiddenBackdropProps } from './vegetation.js'
 import {
   resolveRelationsConfig,
   type DerivedRelationRecordV2,
@@ -67,15 +67,22 @@ export function buildRecordsByEntityId(
  * Pass 2 resolves road bridges/jetties, road-wall archways/low fences, DP slope stairs, and road junctions,
  * propagating `wallSourceIds` so derived archways/fences attribute `intentOwner` back to the authored source wall.
  */
-export function resolveWorldRelations(view: WorldViewV2, reservedDoorWalls?: ReadonlySet<Id>): WorldViewV2 {
+export function resolveWorldRelations(source: WorldViewV2, reservedDoorWalls?: ReadonlySet<Id>): WorldViewV2 {
+  const view = suppressGmHiddenBackdropProps(source)
   const config = resolveRelationsConfig(view.relations)
   const join = config.autoPropJoin || view.props.some(prop => prop.bakedJoinGroup)
   const merge = config.autoWaterMerge || view.terrainAreas.some(area => area.bakedWaterGroup)
   const piersEnabled = config.autoWaterfront || view.rooms.some(room => room.bakedWaterGroup)
-  if (!config.enabled && !join && !merge && !piersEnabled) return view
+  if (!config.enabled && !join && !merge && !piersEnabled) {
+    if (view !== source) editableSources.set(view, source)
+    return view
+  }
   if (view.excavations?.some(cut => cut.floorId === view.floor.id)) {
     const separated = resolveExcavationRelations(view, reservedDoorWalls)
-    if (separated) return separated
+    if (separated) {
+      if (view.audience === 'gm') editableSources.set(separated, source)
+      return separated
+    }
   }
   // A fixed set of members stays connected with all automatic switches off.
   config.enabled = true
@@ -145,7 +152,7 @@ export function resolveWorldRelations(view: WorldViewV2, reservedDoorWalls?: Rea
     effective.derivedRelations = { ...derived, records: combined, byEntityId: buildRecordsByEntityId(combined) }
   }
   if (config.autoVegetation && effective.props.length) effective.props = resolveVegetation(effective)
-  if (view.audience === 'gm') editableSources.set(effective, view)
+  if (view.audience === 'gm') editableSources.set(effective, source)
   return effective
 }
 
@@ -184,7 +191,6 @@ function resolveExcavationRelations(view: WorldViewV2, reservedDoorWalls?: Reado
       ...(sets.some(s => s.waterfronts) && { waterfronts: sets.flatMap(s => s.waterfronts ?? []) }),
     },
   }
-  if (view.audience === 'gm') editableSources.set(resolved, view)
   return resolved
 }
 

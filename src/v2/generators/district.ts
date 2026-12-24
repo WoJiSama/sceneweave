@@ -1,5 +1,6 @@
+import polygonClipping, { type Polygon } from 'polygon-clipping'
 import {
-  createWorldIdAllocator, expandedBoundsMm, FILL_MODEL_SEEDS, insertBuildingStamp, isLayerLocked, isSimplePolygonMm,
+  createWorldIdAllocator, expandedBoundsMm, FILL_MODEL_SEEDS, filterWorldForAudience, insertBuildingStamp, isLayerLocked, isSimplePolygonMm,
   measurePathDeckMm, pointInPolygonMm, removeRoomFromTopology, resolveDistrictGenerationPack, sameJsonValue, worldEntityIds,
   type BoundsMm, type DistrictEdit, type DistrictMemberV2, type DistrictV2, type Id, type PathV2, type PointMm,
   type PropV2, type TerrainAreaV2, type WorldDocumentV2,
@@ -31,6 +32,64 @@ function boundary(ring: PointMm[]) {
     pointInPolygonMm(shape.points[0], ring) && !index.blocks(shape, inset)
 }
 
+/** Street and pattern planners accept a document. Only use this projection as their scratch space. */
+function streetSource(doc: WorldDocumentV2, area: TerrainAreaV2): WorldDocumentV2 {
+  if (area.visibility !== 'public') return doc
+  const view = filterWorldForAudience(doc, 'player', area.floorId)
+  return {
+    ...doc, floors: [view.floor], rooms: view.rooms, buildings: view.buildings, walls: view.walls,
+    paths: view.paths, terrainAreas: view.terrainAreas, props: view.props, lights: view.lights,
+    excavations: view.excavations, enclosures: view.enclosures,
+    privacyMasks: view.privacyMasks.map(({ id, floorId, outerMm }) =>
+      ({ id, floorId, polygonMm: outerMm, preservePublicRooms: false })),
+  }
+}
+
+function privateRooms(doc: WorldDocumentV2, floorId: Id) {
+  let index: FillClearance | undefined
+  for (const room of doc.rooms) {
+    if (room.floorId !== floorId || room.visibility !== 'gm') continue
+    index ??= new FillClearance(4000)
+    index.add(streetFootprint(room.polygonMm))
+  }
+  return index
+}
+
+function propShape(p: PropV2) {
+  const scale = p.scale ?? 1
+  return propFootprint(p.positionMm, p.sizeMm.width * scale, p.sizeMm.depth * scale, p.rotationDeg)
+}
+
+function checkPublicStreet(
+  doc: WorldDocumentV2, source: WorldDocumentV2, planned: WorldDocumentV2, road: PathV2, district: DistrictV2,
+) {
+  if (doc === source) return planned
+  // Detached stamps never join an existing wall. Preserve original rows, including all private metadata.
+  const rooms = planned.rooms.slice(source.rooms.length)
+  const props = planned.props.slice(source.props.length)
+  const hidden = privateRooms(doc, road.floorId)
+  if (hidden) {
+    const homes = new Set(district.members.filter(m => m.kind === 'room').map(m => m.entityId))
+    if (planned.rooms.some(r => homes.has(r.id) && hidden.blocks(streetFootprint(r.polygonMm), 0))) {
+      throw new Error('公开住宅与私密房间冲突，请调整地区边界或添加玩家遮罩。')
+    }
+    for (let i = 1; i < road.centerlineMm.length; i++) {
+      if (hidden.blocks(streetFootprint([road.centerlineMm[i - 1], road.centerlineMm[i]]), road.widthMm / 2)) {
+        throw new Error('公开道路与私密房间冲突，请调整道路。')
+      }
+    }
+    if (props.some(p => hidden.blocks(propShape(p), 0))) {
+      throw new Error('公开街景与私密房间冲突，请调整街道或添加玩家遮罩。')
+    }
+  }
+  return {
+    ...doc, rooms: [...doc.rooms, ...rooms], props: [...doc.props, ...props],
+    buildings: [...doc.buildings, ...planned.buildings.slice(source.buildings.length)],
+    walls: [...doc.walls, ...planned.walls.slice(source.walls.length)],
+    terrainAreas: [...doc.terrainAreas, ...planned.terrainAreas.slice(source.terrainAreas.length)],
+  }
+}
+
 function extendStreet(road: PathV2, old: BoundsMm, bounds: BoundsMm, area: TerrainAreaV2, doc: WorldDocumentV2) {
   const points = road.centerlineMm
   const end = (a: PointMm, b: PointMm) => {
@@ -45,7 +104,8 @@ function extendStreet(road: PathV2, old: BoundsMm, bounds: BoundsMm, area: Terra
     if (!grew) return a
     const segment = streetFootprint([a, target])
     const blocked = (ring: PointMm[]) => streetFootprintsOverlap(segment, streetFootprint(ring), road.widthMm / 2 + 100)
-    if (doc.terrainAreas.some(w => w.floorId === area.floorId && w.kind === 'water' && blocked(w.polygonMm))
+    if (doc.privacyMasks.some(m => m.floorId === area.floorId && blocked(m.polygonMm))
+      || doc.terrainAreas.some(w => w.floorId === area.floorId && w.kind === 'water' && blocked(w.polygonMm))
       || doc.rooms.some(r => r.floorId === area.floorId && blocked(r.polygonMm))) return a
     return target
   }
@@ -92,14 +152,17 @@ function growStreet(
   const minStation = Math.floor(-originMm / TARGET_SPACING_MM)
   const maxStation = Math.floor((deck.lengthMm - originMm) / TARGET_SPACING_MM)
   if (maxStation - minStation >= 256) throw new Error('这条街超过 256 个地块，请分段规划。')
-  const planningDoc = packId === doc.packId ? doc : { ...doc, packId }
-  const lots = planStreet(planningDoc, road.id, {
+  // planStreet hashes the road ID into every facade. Keep the original first street's appearance
+  // even when a GM entity already occupies its usual ID. This local key never enters the document.
+  const key = area.visibility === 'public' ? 'path-1' : road.id
+  const planningDoc = { ...doc, packId, paths: [{ ...road, id: key }, ...doc.paths.filter(p => p.id !== road.id)] }
+  const lots = planStreet(planningDoc, key, {
     layout: 'detached', seed: district.seed, side: district.side, setbackMm: 900,
     district: { originMm, minStation, maxStation },
   })
   const used = new Set(district.members.map(member => member.slot))
   for (const lot of lots) {
-    const slot = 'home' + lot.key.slice(road.id.length)
+    const slot = 'home' + lot.key.slice(key.length)
     if (used.has(slot) || !fits(streetFootprint(lot.room.polygonMm), lot.roof.overhangMm + 150)) continue
     const room = { ...lot.room, layerId: area.layerId, visibility: area.visibility, elevationMm: area.elevationMm, purpose: 'district-exterior',
       ...(packId === doc.packId ? {} : { packId }) }
@@ -119,30 +182,174 @@ const plants = {
   'grass-tuft': ['野草簇', 440, 380, 260], 'flower-patch': ['野花小簇', 620, 480, 310], fern: ['林下蕨丛', 700, 650, 460],
 } as const
 
+const COMPETITION_MM = 550
+const CLEARANCE_MM = 120
+const MAX_SCALE_PERCENT = 110
+const radius = ([, w, d]: readonly [string, number, number, number]) => Math.ceil(Math.hypot(w, d) * MAX_SCALE_PERCENT / 200)
+const MAX_RADIUS_MM = Math.max(...Object.values(plants).map(radius))
+const GROUND_RADIUS_MM = Math.max(radius(plants.fern), radius(plants['grass-tuft']), radius(plants['flower-patch']))
+
+export interface DistrictPlanStats {
+  readonly mode: 'incremental' | 'full'
+  readonly evaluatedCells: number
+  readonly totalCells: number
+  readonly reusedProps: number
+  readonly fallbackReason?: string
+}
+
+type Box = ReturnType<typeof streetFootprint>['bounds']
+type ObstacleBounds = ReturnType<FillClearance['footprintBounds']>
+interface PlantBaseline {
+  rules: string
+  polygon: PointMm[]
+  obstacles: ObstacleBounds
+  generated: ReadonlyMap<string, PropV2>
+}
+
+// District identity survives immutable direct edits. WorldStore reparses district rows, but keeps
+// its reservation set. In either case a baseline is usable only after checking every reusable binding.
+const byDistrict = new WeakMap<DistrictV2, PlantBaseline>()
+const byStore = new WeakMap<ReadonlySet<Id>, Map<Id, PlantBaseline>>()
+
+function hasSolidCanopy(prior: DistrictV2, props: ReadonlyMap<Id, PropV2>) {
+  let pinnedSolid = false, generatedBackdrop = false
+  for (const m of prior.members) {
+    if (!m.entityId || !m.slot.startsWith('tree:')) continue
+    const p = props.get(m.entityId)
+    if (p?.layer !== 'canopy' || p.visibility !== 'public') continue
+    // Renaming scenery removes its trust flag. Do not let one pinned decoration convert the forest.
+    if (m.pinned) pinnedSolid ||= !p.publicBackdrop && !p.isDecoration
+    else if (p.publicBackdrop) generatedBackdrop = true
+    else return true
+  }
+  return pinnedSolid && !generatedBackdrop
+}
+
+function plantGrid(canopy: boolean, bounds: BoundsMm, origin: PointMm) {
+  const pitch = canopy ? 5600 : 3200
+  const left = Math.floor((bounds.x - origin.x) / pitch) - 1
+  const top = Math.floor((bounds.y - origin.y) / pitch) - 1
+  const right = Math.floor((bounds.x + bounds.width - origin.x) / pitch) + 1
+  const bottom = Math.floor((bounds.y + bounds.height - origin.y) / pitch) + 1
+  const rows = bottom - top + 1
+  const cells = (right - left + 1) * rows
+  if (!Number.isSafeInteger(cells) || cells > 24000) throw new Error('地区太大，请分成较小的地块。')
+  return { canopy, pitch, left, top, right, bottom, rows, cells, origin }
+}
+type Grid = ReturnType<typeof plantGrid>
+
+function changedBoxes(prior: PlantBaseline, polygon: PointMm[], obstacles: ObstacleBounds) {
+  const boxes: Box[] = []
+  if (!sameJsonValue(prior.polygon, polygon)) {
+    const ring = (points: PointMm[]): Polygon => [points.map(p => [p.x, p.y])]
+    // XOR removes the shared length of edges, e.g. both long sides of an eastward extension.
+    for (const [outer] of polygonClipping.xor(ring(prior.polygon), ring(polygon))) {
+      boxes.push(streetFootprint(outer.map(([x, y]) => ({ x, y }))).bounds)
+    }
+  }
+  for (const [key, box] of prior.obstacles) if (!obstacles.has(key)) boxes.push(box)
+  for (const [key, box] of obstacles) if (!prior.obstacles.has(key)) boxes.push(box)
+  return boxes
+}
+
+function markCells(grid: Grid, box: Box, reach: number, cells: Set<number>) {
+  const { origin, pitch, left, top, right, bottom, rows } = grid
+  const x0 = Math.max(left, Math.floor((box.minX - reach - origin.x) / pitch))
+  const x1 = Math.min(right, Math.floor((box.maxX + reach - origin.x) / pitch))
+  const y0 = Math.max(top, Math.floor((box.minY - reach - origin.y) / pitch))
+  const y1 = Math.min(bottom, Math.floor((box.maxY + reach - origin.y) / pitch))
+  for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) cells.add((x - left) * rows + y - top)
+}
+
+function localCells(grids: Grid[], boxes: Box[], total: number) {
+  const dirty = new Set<string>()
+  const windows: Set<number>[] = []
+  let count = 0
+  for (const grid of grids) {
+    const targets = new Set<number>(), halo = new Set<number>()
+    const reach = (grid.canopy ? MAX_RADIUS_MM : GROUND_RADIUS_MM) + CLEARANCE_MM
+    // Every candidate competes, even one rejected by a higher rank, an obstacle or the boundary.
+    // Thus only direct neighbours can affect a target. Include a whole jitter cell and the maximum
+    // rotated diameter. Canopy is processed first, so only trees can displace other trees.
+    const influence = reach + grid.pitch + 2 * MAX_RADIUS_MM + COMPETITION_MM
+    for (const box of boxes) {
+      markCells(grid, box, reach, targets)
+      markCells(grid, box, influence, halo)
+      if (count + halo.size > total * .6) return
+    }
+    for (const i of targets) dirty.add(cellSlot(grid, i))
+    windows.push(halo)
+    count += halo.size
+  }
+  return { dirty, windows }
+}
+
+function cellSlot(grid: Grid, i: number) {
+  return (grid.canopy ? 'tree:' : 'plant:') + (grid.left + Math.floor(i / grid.rows)) + ':' + (grid.top + i % grid.rows)
+}
+
+function* allCells(count: number) {
+  for (let i = 0; i < count; i++) yield i
+}
+
 function growPlants(
   doc: WorldDocumentV2, district: DistrictV2, area: TerrainAreaV2, bounds: BoundsMm, fits: ReturnType<typeof boundary>,
-  previous: Map<string, PropV2>, allocate: (kind: string) => string, packId: string,
-) {
+  previous: Map<string, PropV2>, allocate: (kind: string) => string, packId: string, solid: boolean,
+  prior: DistrictV2 | undefined, reserved: ReadonlySet<Id>, forceFull: boolean,
+): { doc: WorldDocumentV2; stats: DistrictPlanStats } {
   const { anchorMm: origin, seed, density, kind } = district
-  if (!density) return doc
-  const obstacles = collectFillBlockers(doc, area.floorId, 4000)
+  if (!density) return { doc, stats: { mode: 'full', evaluatedCells: 0, totalCells: 0, reusedProps: 0, fallbackReason: 'zero-density' } }
+  const grids = [plantGrid(true, bounds, origin), plantGrid(false, bounds, origin)]
+  const totalCells = grids[0].cells + grids[1].cells
+  const isPublic = area.visibility === 'public'
+  const obstacles = isPublic ? collectFillBlockers(doc, area.floorId, 4000, undefined, undefined, 0, { publicOnly: true })
+    : collectFillBlockers(doc, area.floorId, 4000)
   if (!obstacles) throw new Error('这片地区的障碍物过多，请分区编辑。')
-  const blocked = new Set(district.members.map(member => member.slot))
-  const candidateIndex = new FillClearance(4000)
-  const output: PropV2[] = []
+  const blocked = new Set(district.members.map(member => member.slot).filter(s => s.startsWith('tree:') || s.startsWith('plant:')))
   const storey = doc.floors.find(f => f.id === area.floorId)!
-  // Compete against a fixed neighbourhood before clipping. Changing the border never changes an interior draw.
-  for (const canopy of [true, false]) {
-    const pitch = canopy ? 5600 : 3200
-    const left = Math.floor((bounds.x - origin.x) / pitch) - 1
-    const top = Math.floor((bounds.y - origin.y) / pitch) - 1
-    const right = Math.floor((bounds.x + bounds.width - origin.x) / pitch) + 1
-    const bottom = Math.floor((bounds.y + bounds.height - origin.y) / pitch) + 1
-    const cells = (right - left + 1) * (bottom - top + 1)
-    if (!Number.isSafeInteger(cells) || cells > 24000) throw new Error('地区太大，请分成较小的地块。')
+  const elevationMm = storey.heightfield ? storey.elevationMm : area.elevationMm
+  const rules = JSON.stringify([doc.id, area.id, area.floorId, area.spaceId, area.layerId, area.visibility, elevationMm, packId, doc.packId,
+    origin.x, origin.y, seed, density, kind, solid, [...blocked].sort()])
+  const footprints = obstacles.footprintBounds()
+  const baseline = !forceFull && prior && (byDistrict.get(prior) ?? byStore.get(reserved)?.get(area.id))
+  let local: ReturnType<typeof localCells>, fallbackReason: string | undefined
+  if (forceFull) fallbackReason = 'full-reference'
+  else if (!prior) fallbackReason = 'new-district'
+  else if (!baseline) fallbackReason = 'missing-baseline'
+  else if (baseline.rules !== rules) fallbackReason = 'rules-changed'
+  else if (previous.size !== baseline.generated.size || [...previous].some(([slot, p]) => !sameJsonValue(p, baseline.generated.get(slot)))) {
+    fallbackReason = 'members-changed'
+  } else {
+    try {
+      local = localCells(grids, changedBoxes(baseline, area.polygonMm, footprints), totalCells)
+      if (!local) fallbackReason = 'dirty-coverage-over-60%'
+    } catch {
+      fallbackReason = 'uncertain-geometry'
+    }
+  }
+
+  const candidateIndex = new FillClearance(4000)
+  const generated = new Map<string, PropV2>()
+  const accept = (slot: string, prop: PropV2) => {
+    generated.set(slot, prop)
+    district.members.push({ kind: 'prop', slot, entityId: prop.id })
+    if (generated.size > 10000) throw new Error('自动填充超过 10,000 件，请降低密度或缩小地区。')
+  }
+  if (local) for (const [slot, prop] of previous) {
+    const { x, y } = prop.positionMm
+    // On retreat the old grid can extend beyond the new grid, where no cell will be visited.
+    if (x < bounds.x || x > bounds.x + bounds.width || y < bounds.y || y > bounds.y + bounds.height) continue
+    if (!local.dirty.has(slot)) accept(slot, prop)
+  }
+  const reusedProps = generated.size
+  let evaluatedCells = 0
+  for (const [layer, grid] of grids.entries()) {
+    const { pitch, canopy } = grid
     const candidates = []
-    for (let x = left; x <= right; x++) for (let y = top; y <= bottom; y++) {
-      const slot = (canopy ? 'tree:' : 'plant:') + x + ':' + y
+    for (const i of local?.windows[layer] ?? allCells(grid.cells)) {
+      evaluatedCells++
+      const x = grid.left + Math.floor(i / grid.rows), y = grid.top + i % grid.rows
+      const slot = cellSlot(grid, i)
       const rng = createSeededRng(stableHash(slot) ^ seed)
       const limit = canopy ? (kind === 'forest' ? 1 : kind === 'village' ? 0.72 : 0.15) : 1
       if (!rng.chance(limit * density / 100)) continue
@@ -150,30 +357,53 @@ function growPlants(
         : rng.pick(['grass-tuft', 'grass-tuft', 'flower-patch', 'fern'] as const)
       const [name, width, depth, height] = plants[category]
       const positionMm = { x: origin.x + x * pitch + rng.int(0, pitch - 1), y: origin.y + y * pitch + rng.int(0, pitch - 1) }
-      const scale = rng.int(70, 110) / 100, rotationDeg = rng.int(0, 359)
+      const scale = rng.int(70, MAX_SCALE_PERCENT) / 100, rotationDeg = rng.int(0, 359)
       const shape = propFootprint(positionMm, width * scale, depth * scale, rotationDeg)
       const data: Omit<PropV2, 'id'> = {
         name, category, sizeMm: { width, depth, height }, positionMm, scale, rotationDeg, modelSeed: rng.pick(FILL_MODEL_SEEDS),
-        floorId: area.floorId, layerId: area.layerId, visibility: area.visibility,
-        elevationMm: storey.heightfield ? storey.elevationMm : area.elevationMm,
+        floorId: area.floorId, layerId: area.layerId, visibility: area.visibility, elevationMm,
         ...(packId === doc.packId ? {} : { packId }),
         ...(canopy ? { layer: 'canopy', volumeKind: 'tree' } : { layer: 'ground', isDecoration: true }),
+        ...(isPublic && (!canopy || !solid) ? { publicBackdrop: true, isDecoration: true, nameOrigin: 'generated' } : {}),
       }
       candidates.push({ slot, shape, data, rank: rng.next() })
     }
     candidates.sort((a, b) => a.rank - b.rank || (a.slot < b.slot ? -1 : 1))
     for (const { slot, shape, data } of candidates) {
-      const overlaps = candidateIndex.blocks(shape, 550)
+      const target = !local || local.dirty.has(slot)
+      const overlaps = target && candidateIndex.blocks(shape, COMPETITION_MM)
       candidateIndex.add(shape)
-      if (overlaps || blocked.has(slot) || !fits(shape) || obstacles.blocks(shape, 120)) continue
+      if (!target || overlaps || blocked.has(slot) || !fits(shape) || obstacles.blocks(shape, CLEARANCE_MM)) continue
       const old = previous.get(slot)
       const prop = { id: old?.id ?? allocate('prop'), ...data }
-      output.push(old && sameJsonValue(old, prop) ? old : prop)
-      district.members.push({ kind: 'prop', slot, entityId: prop.id })
-      if (output.length > 10000) throw new Error('自动填充超过 10,000 件，请降低密度或缩小地区。')
+      accept(slot, old && sameJsonValue(old, prop) ? old : prop)
     }
   }
-  return { ...doc, props: [...doc.props, ...output] }
+
+  // A private room can invalidate a solid plan, including a reused tree, but cannot influence any draw.
+  const hidden = isPublic && solid && privateRooms(doc, area.floorId)
+  if (hidden) {
+    const pinned = new Set(district.members.filter(m => m.pinned && m.slot.startsWith('tree:')).map(m => m.entityId))
+    const conflicts = (p: PropV2) => p.layer === 'canopy' && p.visibility === 'public' && !p.isDecoration && hidden.blocks(propShape(p), 0)
+    if ([...generated.values()].some(conflicts) || doc.props.some(p => pinned.has(p.id) && conflicts(p))) {
+      throw new Error('公开实体林与私密房间冲突，请改用景观林、调整范围或添加玩家遮罩。')
+    }
+  }
+  const snapshot = { rules, polygon: area.polygonMm.map(p => ({ ...p })), obstacles: footprints, generated }
+  byDistrict.set(district, snapshot)
+  if (!forceFull) {
+    const cache = byStore.get(reserved) ?? new Map<Id, PlantBaseline>()
+    if (cache.size > 1) {
+      const live = new Set(doc.districts?.map(d => d.areaId))
+      for (const id of cache.keys()) if (!live.has(id)) cache.delete(id)
+    }
+    cache.set(area.id, snapshot)
+    byStore.set(reserved, cache)
+  }
+  return {
+    doc: { ...doc, props: [...doc.props, ...generated.values()] },
+    stats: { mode: local ? 'incremental' : 'full', evaluatedCells, totalCells, reusedProps, ...(fallbackReason && { fallbackReason }) },
+  }
 }
 
 /** A preview is an immutable proposal. Only WorldStore commits it and records the undo step. */
@@ -181,6 +411,27 @@ export function planDistrict(
   before: WorldDocumentV2, edit: DistrictEdit, reserved: ReadonlySet<Id> = new Set(),
   linkedRooms: ReadonlySet<Id> = new Set(),
 ): WorldDocumentV2 {
+  return planDistrictWithStats(before, edit, reserved, linkedRooms).doc
+}
+
+export function planDistrictWithStats(
+  before: WorldDocumentV2, edit: DistrictEdit, reserved: ReadonlySet<Id> = new Set(),
+  linkedRooms: ReadonlySet<Id> = new Set(),
+) {
+  return plan(before, edit, reserved, linkedRooms, false)
+}
+
+/** Reference path enumerates both grids from scratch, including all rejected candidates. */
+export function planPlantsFullReference(
+  before: WorldDocumentV2, edit: DistrictEdit, reserved: ReadonlySet<Id> = new Set(),
+  linkedRooms: ReadonlySet<Id> = new Set(),
+): WorldDocumentV2 {
+  return plan(before, edit, reserved, linkedRooms, true).doc
+}
+
+function plan(
+  before: WorldDocumentV2, edit: DistrictEdit, reserved: ReadonlySet<Id>, linkedRooms: ReadonlySet<Id>, forceFull: boolean,
+) {
   const index = before.terrainAreas.findIndex(a => a.id === edit.areaId && a.kind === 'ground')
   const source = before.terrainAreas[index]
   if (!source || isLayerLocked(before, source.layerId)) throw new Error('请选择未锁定的地面。')
@@ -215,7 +466,7 @@ export function planDistrict(
     const path = before.paths.find(p => p.id === edit.roadId)
     if (edit.roadId && (!path || path.kind !== 'road' || path.floorId !== floorId || isLayerLocked(doc, path.layerId)
       || (area.visibility === 'public' && path.visibility === 'gm'))) throw new Error('请选择同层可用的道路。')
-    road = path ? edit.extendRoad ? extendStreet(path, districtBounds(source.polygonMm), bounds, area, doc) : path
+    road = path ? edit.extendRoad ? extendStreet(path, districtBounds(source.polygonMm), bounds, area, streetSource(doc, area)) : path
       : makeRoad(area, allocate('path'), bounds, surfacesPackId === doc.packId ? undefined : surfacesPackId)
     if (!path && district.pattern) {
       road.widthMm = district.pattern.roadWidthMm
@@ -236,6 +487,7 @@ export function planDistrict(
     m.entityId && keep.has(m.entityId) ? { ...m, pinned: true } : m) } : prior
   if (previousDistrict) doc = retainStreet(doc, previousDistrict, district, edit, fits, linkedRooms)
   const props = new Map(doc.props.map(p => [p.id, p]))
+  const solid = edit.forestRole ? edit.forestRole === 'solid' : !!prior && prior.kind === edit.kind && hasSolidCanopy(prior, props)
   const rooms = new Map(doc.rooms.map(r => [r.id, r]))
   const previous = new Map<string, PropV2>()
   const detached = new Set<string>()
@@ -272,16 +524,20 @@ export function planDistrict(
   doc = { ...doc, props: doc.props.filter(p => !detached.has(p.id)) }
   if (road) {
     const occupied = new Set([...reserved, ...worldEntityIds(before)])
-    doc = district.pattern
-      ? growPattern(doc, district, road, area, fits, stationOrigin(road, district.roadAnchorMm), occupied, allocate,
+    const street = streetSource(doc, area)
+    if (!street.paths.some(p => p.id === road.id)) throw new Error('请选择同层可用的公开道路。')
+    const planned = district.pattern
+      ? growPattern(street, district, road, area, fits, stationOrigin(road, district.roadAnchorMm), occupied, allocate,
         buildingsPackId, propsPackId, surfacesPackId)
-      : growStreet(doc, district, road, area, fits, occupied, buildingsPackId)
+      : growStreet(street, district, road, area, fits, occupied, buildingsPackId)
+    doc = checkPublicStreet(doc, street, planned, road, district)
   }
-  doc = growPlants(doc, district, area, bounds, fits, previous, allocate, propsPackId)
+  const plants = growPlants(doc, district, area, bounds, fits, previous, allocate, propsPackId, solid, prior, reserved, forceFull)
+  doc = plants.doc
   // Keep the draw order of pre-existing props, including hand-placed additions and edited trees.
   const priorOrder = new Map(before.props.map((p, i) => [p.id, i]))
   doc.props = doc.props.toSorted((a, b) => (priorOrder.get(a.id) ?? priorOrder.size) - (priorOrder.get(b.id) ?? priorOrder.size))
   district.members.sort((a, b) => a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0)
   const districts = prior ? before.districts!.map(d => d === prior ? district : d) : [...before.districts ?? [], district]
-  return { ...doc, districts }
+  return { doc: { ...doc, districts }, stats: plants.stats }
 }

@@ -153,7 +153,7 @@ async function run(page, scenario, round, report) {
   const button = name => page.getByRole('button', { name, exact: true })
   const rail = name => page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name, exact: true })
   const sculptTool = async () => {
-    await rail('室外环境').click()
+    await rail('地形水域').click()
     await button('工具：雕塑').click()
   }
   const ready = () => page.waitForFunction(() => window.__sceneweave3dMetrics?.().drawCalls > 0)
@@ -358,7 +358,7 @@ async function run(page, scenario, round, report) {
     return
   }
   if (scenario === 'bank') {
-    await measure('split', () => button('联动分屏').click())
+    await measure('split', () => button('分屏').click())
     await rail('选择').click()
     const blueprint = async () => {
       await button('更多工具').click()
@@ -408,11 +408,11 @@ async function run(page, scenario, round, report) {
     return
   }
   if (scenario === 'fill') {
-    await rail('批量生成').click()
+    await rail('分区填充').click()
     const dialog = page.getByRole('dialog', { name: '批量填充' })
     const place = dialog.getByRole('button', { name: /^放置 [1-9]\d* 件$/, disabled: false })
     for (const count of [96, 512, 2000]) {
-      if (!(await button('批量填充').isVisible())) await rail('批量生成').click()
+      if (!(await button('批量填充').isVisible())) await rail('分区填充').click()
       await measure('dialog-open-' + count, async () => {
         await button('批量填充').click()
         await place.waitFor()
@@ -442,7 +442,7 @@ async function run(page, scenario, round, report) {
     await measure('plan-undo', undo, reset)
     await measure('plan-stroke', () => drag(center, 94, 45), valid)
     await measure('plan-undo-stroke', undo, reset)
-    await rail('物品库').click()
+    await rail('物品棋子').click()
     await button('木架长桌').click()
     await measure('plan-place', () => page.mouse.click(...center), valid)
     await measure('plan-undo-place', undo, reset)
@@ -534,7 +534,7 @@ async function run(page, scenario, round, report) {
     const before = await metrics()
     await page.keyboard.down('Alt')
     await measure(mode + '-corner', () => page.mouse.click(x, y))
-    assert.match(await page.locator('.sw-tool-hint').innerText(), /对角/)
+    assert.match(await page.locator('.sw-ws-hint').innerText(), /对角/)
     await measure(mode, () => page.mouse.click(...next), async m => {
       await valid()
       if (mode === 'water') assert((m.fluid?.surfaces ?? 0) > (before.fluid?.surfaces ?? 0))
@@ -603,7 +603,7 @@ async function run(page, scenario, round, report) {
   }, props(2))
   await measure('zoom', () => page.mouse.wheel(0, -90))
   await solid.selectOption('terrain-sculpt')
-  await measure('split', () => button('联动分屏').click())
+  await measure('split', () => button('分屏').click())
   {
     const center = await xy(plan, 0.46, 0.49)
     await measure('split-raise', () => page.mouse.click(...center), valid)
@@ -641,7 +641,7 @@ async function run(page, scenario, round, report) {
   await sculptTool()
   const xyPlan = await xy(plan, 0.44, 0.48)
   await measure('plan-sculpt', () => page.mouse.click(...xyPlan), valid)
-  await rail('物品库').click()
+  await rail('物品棋子').click()
   await button('木架长桌').click()
   await measure('plan-place', () => page.mouse.click(...xyPlan), valid)
   await measure('warm-combined', three, async (m, data) => {

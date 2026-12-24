@@ -863,6 +863,8 @@ export interface PropV2 extends SpaceMembershipV2 {
   visibility: Visibility
   roomId?: Id
   isDecoration?: boolean
+  /** Explicit public scenery may overlap a hidden room, but never bypass a player mask. */
+  publicBackdrop?: true
   fluidContact?: FluidContactBankV2
   /** Optional Tier-B fallback volume kind & embedded 2D texture / GLB asset. */
   volumeKind?: PropVolumeKind
@@ -873,6 +875,23 @@ export interface PropV2 extends SpaceMembershipV2 {
   tint?: string | null
   token?: MapTokenV2
   extras?: Record<string, unknown>
+}
+
+export const PUBLIC_BACKDROP_CATEGORIES: readonly PropCategory[] = Object.freeze([
+  'pine-tree', 'broadleaf-tree', 'willow-tree', 'dead-tree', 'shrub', 'fern', 'grass-tuft', 'flower-patch', 'fallen-log',
+] as const)
+
+/** Space ownership is checked against the complete document during validation. */
+export function isTrustedPublicBackdropProp(prop: PropV2): boolean {
+  return prop.publicBackdrop === true && prop.visibility === 'public' && prop.isDecoration === true
+    && PUBLIC_BACKDROP_CATEGORIES.includes(prop.category)
+    && (prop.nameOrigin === undefined || prop.nameOrigin === 'catalog' || prop.nameOrigin === 'generated')
+    && prop.roomId === undefined && prop.token === undefined && prop.extras === undefined
+    && prop.modelAssetId === undefined && prop.textureAssetId === undefined && prop.sideTextureAssetId === undefined
+    && prop.glow === undefined && prop.sightlineSegmentsMm === undefined
+    // A lamp module or fixture volume emits light even without an explicit glow.
+    && prop.moduleKind === undefined
+    && (prop.volumeKind === undefined || prop.volumeKind === 'tree')
 }
 
 export interface LightV2 extends SpaceMembershipV2 {
@@ -929,7 +948,7 @@ export interface MapRegionV2 {
 }
 
 /** Local X follows the road. Positive Y points to its right. */
-export type StreetPatternPropV2 = Omit<PropV2, 'id' | 'floorId' | 'layerId' | 'visibility' | 'roomId' | 'token' | 'extras'>
+export type StreetPatternPropV2 = Omit<PropV2, 'id' | 'floorId' | 'layerId' | 'visibility' | 'roomId' | 'token' | 'extras' | 'publicBackdrop'>
 
 export interface StreetPatternHouseV2 {
   name: string

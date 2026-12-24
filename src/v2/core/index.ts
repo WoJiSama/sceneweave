@@ -22,6 +22,8 @@ export * from './commands.js'
 export * from './building-transforms.js'
 export * from './building-layout.js'
 export * from './district.js'
+export * from './district-geometry.js'
+export * from './elastic-insert.js'
 export { insertBuildingStamp } from './building-stamp.js'
 export { detachAssemblyMap, getAssemblyFloors, getAssemblyFocus, getAssemblySourceAnchor, planAssemblyDuplicate,
   planAssemblyImport, planAssemblyMove, planAssemblyUpdate, retainFloorAssemblies,

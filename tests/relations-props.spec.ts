@@ -121,7 +121,7 @@ test('a wall lamp uses source dimensions, stops emitting and restores its fixed 
   expect(authoredLamp(restored).pinnedMount).toBeUndefined()
   expect(authoredLamp(restored).mountSource).toBeUndefined()
 
-  await button(page, '联动分屏').click()
+  await button(page, '分屏').click()
   await expectThreeReady(page)
   const liveLights = () => page.evaluate(() => window.__sceneweave3dMetrics?.()?.effects?.activeLocalLights)
   await expect.poll(liveLights).toBe(1)

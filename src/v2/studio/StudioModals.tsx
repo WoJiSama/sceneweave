@@ -8,6 +8,7 @@ import { prepareUvtt, UvttProof } from './UvttProof.js'
 import PlayerImagePanel, { RasterExportSettings } from './PlayerImageDialog.js'
 import { validateProjectMedia } from '@sceneweave/storage'
 import type { StudioBlueprintModalProps, StudioExportModalProps } from './studio-types.js'
+import { WORKSPACE_CATEGORIES } from './workspace/tool-registry.js'
 import { gridLabel } from './MapUnits.js'
 import { CREATION_THEME_LABELS } from './pack-registry.js'
 import type { StudioExtensionHost } from './extension-host.js'
@@ -585,7 +586,7 @@ export function StudioShortcutsModal({ onClose, bindings, onBindings }: {
     <span className="sw-muted" role="status"> {message}</span>
     <p className="sw-muted">Shift 加速，升降仅用于 3D。分屏跟随最后操作的一侧。左拖平移，右拖环绕沙盘，先选中物件再拖动可移动它。</p>
     <dl className="sw-shortcuts">
-      <dt>1 – 8 / 长按 Tab</dt><dd>选择、室内建筑、室外环境、区域规划、批量生成、建筑库、物品库、主持人</dd>
+      <dt>1 – 8 / 长按 Tab</dt><dd>{WORKSPACE_CATEGORIES.map(item => item.label).join('、')}</dd>
       <dt>{keyLabel(bindings.focus)} / 双击 · {keyLabel(bindings.fit)}</dt><dd>聚焦所选对象 · 查看全图</dd>
       <dt>{keyLabel(bindings.panels)}</dt><dd>收起或展开侧栏</dd>
       <dt>V / G / P / T</dt><dd>选择、地形、道路、地形雕塑</dd>

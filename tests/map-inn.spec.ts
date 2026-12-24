@@ -223,7 +223,11 @@ for (const route of ['从空白练习', '描示范底图']) {
       expect(underlay.boundsMm).toEqual(empty.floors[0].boundsMm)
       expect(empty.assets[underlay.assetId]).toMatchObject({ mimeType: 'image/png', pixelWidth: 1152, pixelHeight: 768 })
     } else expect(empty.floors[0].underlay).toBeUndefined()
-    await click('适应画布')
+    if (trace) {
+      await click('展开视口控制')
+      await click('适应画布')
+      await click('收起视口控制')
+    } else await click('适应画布')
     const canvas = page.getByLabel('编辑战术地图')
     const move = async (x: number, y: number, steps = 1) => {
       const box = (await canvas.boundingBox())!

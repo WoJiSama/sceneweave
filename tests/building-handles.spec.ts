@@ -224,7 +224,7 @@ test('the plan and sandbox share one snapped rotation and one free rotation, inc
   allowLongThreeSequence(page, 4)
   await draw(page, false)
   const initial = await blueprint(page)
-  await button(page, '联动分屏').click()
+  await button(page, '分屏').click()
   await expectThreeReady(page)
   const space = handle(page, 'rotate', true)
   const plan = handle(page, 'rotate')

@@ -29,7 +29,7 @@ async function blank(page: Page) {
   await button(page, '创建地图').click()
   const canvas = page.getByLabel('编辑战术地图')
   await expect(canvas).toBeVisible()
-  await button(page, '适应画布').click()
+  await page.getByRole('complementary', { name: '视口控制' }).getByRole('button', { name: '适应画布', exact: true }).click()
   const box = (await canvas.boundingBox())!
   return (x: number, y: number) => page.mouse.move(box.x + box.width * x, box.y + box.height * y)
 }
@@ -47,7 +47,7 @@ test('a drawn road previews and places native editable houses in one undo step',
   await button(page, '完成绘制').click()
   const road = await blueprint(page)
   expect(road.paths).toHaveLength(1)
-  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '批量生成' }).click()
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '分区填充', exact: true }).click()
   await button(page, '沿路建房').click()
   const dialog = page.getByRole('dialog', { name: '沿路建房' })
   await button(page, '独栋住宅').click()
@@ -96,7 +96,7 @@ test('a drawn fantasy street defaults to editable rows with shared walls and pin
   }
   await button(page, '完成绘制').click()
   const road = await blueprint(page)
-  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '批量生成' }).click()
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '分区填充', exact: true }).click()
   await button(page, '沿路建房').click()
   await expect(button(page, '连排街坊')).toHaveAttribute('aria-pressed', 'true')
   const dialog = page.getByRole('dialog', { name: '沿路建房' })
@@ -132,7 +132,7 @@ test('planting a painted patch respects preview, cancel, controls, undo and redo
   await page.mouse.down()
   await point(.8, .75)
   await page.mouse.up()
-  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '批量生成' }).click()
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '分区填充', exact: true }).click()
   await button(page, '区域植林').click()
   await page.getByLabel('目标棵数').fill('10001')
   const plant = page.getByRole('button', { name: /^种下 \d+ 棵树$/ })
@@ -141,7 +141,7 @@ test('planting a painted patch respects preview, cancel, controls, undo and redo
   const painted = await blueprint(page)
   expect(painted.props).toHaveLength(0)
   expect(painted.terrainAreas).toHaveLength(2)
-  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '批量生成' }).click()
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '分区填充', exact: true }).click()
   await button(page, '区域植林').click()
   await page.getByLabel('目标棵数').fill('6')
   await page.getByLabel('林地类型').selectOption('pine-tree')
@@ -163,10 +163,10 @@ for (const mode of ['play', 'reduce', 'pause'] as const) {
   test(`a numbered house respects ${mode} motion without changing the undo record`, async ({ page }) => {
     await page.emulateMedia({ reducedMotion: mode === 'reduce' ? 'reduce' : 'no-preference' })
     await blank(page)
-    if (mode === 'pause') await button(page, '2D 环境动态').click()
+    if (mode === 'pause') await page.getByRole('complementary', { name: '视口控制' }).getByRole('button', { name: '2D 环境动态', exact: true }).click()
     const before = await blueprint(page)
     await chooseMapTool(page, '房间')
-    await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '建筑库' }).click()
+    await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '建筑拼装' }).click()
     await button(page, '编号建房').click()
     await page.getByLabel('房型编号').fill('200000000')
     const scales = await page.evaluateHandle(() => {
@@ -197,7 +197,7 @@ for (const mode of ['play', 'reduce', 'pause'] as const) {
 test('a numbered house can be rotated, placed, moved off an occupied site and kept private', async ({ page }) => {
   await blank(page)
   await chooseMapTool(page, '房间')
-  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '建筑库' }).click()
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '建筑拼装' }).click()
   await button(page, '编号建房').click()
   const dialog = page.getByRole('dialog', { name: '编号建房' })
   const number = dialog.getByLabel('房型编号')
@@ -217,7 +217,7 @@ test('a numbered house can be rotated, placed, moved off an occupied site and ke
   expect(doorway.startMm.x).toBe(doorway.endMm.x)
   expect(doorway.startMm.x).toBe(Math.max(...first.rooms[0].polygonMm.map(p => p.x)))
   await chooseMapTool(page, '房间')
-  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '建筑库' }).click()
+  await page.getByRole('navigation', { name: '绘图工具' }).getByRole('button', { name: '建筑拼装' }).click()
   await button(page, '编号建房').click()
   await expect(button(page, '放置这栋')).toBeDisabled()
   await number.fill('200000000')
@@ -260,7 +260,7 @@ test('riverside district creates a complete map, persists edits and opens in the
   expect(original.walls.some(w => w.roomIds.length === 2)).toBe(true)
   expect(original.paths.filter(path => path.kind === 'bridge')).toHaveLength(1)
   expect(original.props.filter(prop => prop.modelSeed !== undefined).length).toBeGreaterThanOrEqual(4)
-  await button(page, '建筑库').click()
+  await button(page, '建筑拼装').click()
   await page.getByRole('region', { name: '地图中的建筑' }).getByRole('button').first().click()
   await page.getByText('本户外观', { exact: true }).first().click()
   await page.getByLabel('墙脚风化', { exact: true }).selectOption('1')
@@ -282,7 +282,7 @@ test('riverside district creates a complete map, persists edits and opens in the
   await page.getByRole('combobox', { name: '天台布置' }).selectOption('garden')
   await expect(page.getByRole('group', { name: '本户瓦色' })).toHaveCount(0)
   await roof.selectOption('gable')
-  await button(page, '青碧').click()
+  await page.getByRole('group', { name: '本户瓦色' }).getByRole('button', { name: '青碧', exact: true }).click()
   const updated = await blueprint(page)
   expect(updated.rooms.find(room => room.id === id)?.frontage).toMatchObject({
     storeys: Number(next), roofTone: 'teal', terrace: 'garden', roof: { style: 'gable', material: 'slate' },
