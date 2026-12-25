@@ -1,17 +1,26 @@
-import type { BoundsMm, PropV2, resolveVisuals, WorldViewV2 } from '@sceneweave/core'
+import { CARTOGRAPHY_STYLES, resolveCartographyStyleId } from '@sceneweave/core'
+import type { BoundsMm, DetailMode2D, PropV2, resolveVisuals, WorldViewV2 } from '@sceneweave/core'
 import { cloudDensity, cloudOffset, cloudSize, cloudSpanMm, isWindTree, mapLight } from '@sceneweave/terrain'
 import type { CrownMotion, PlanLayerCache2D } from './environment-motion.js'
 import { spriteBatch } from './sprite-batch.js'
 
 type Context = CanvasRenderingContext2D
+type Rgb = readonly [number, number, number]
+const DEFAULT_SHADE_RGB: Rgb = [12, 26, 39]
 const skies = new WeakMap<Document, HTMLCanvasElement>()
-const shadeTiles = new WeakMap<Document, HTMLCanvasElement>()
+const shadeTiles = new WeakMap<Document, Map<string, HTMLCanvasElement>>()
+
+function hexToRgb(hex: string): Rgb {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) return DEFAULT_SHADE_RGB
+  const value = Number.parseInt(hex.slice(1), 16)
+  return [(value >> 16) & 255, (value >> 8) & 255, value & 255]
+}
 
 // A distant canopy can cover just a handful of pixels. Project the same
 // radial stops into a transparent layer once, avoiding two canvas commands
 // and a texture resample for every tree. Only an isolated layer may be filled
 // this way since putImageData ignores the current clip and transform.
-export function canopyShadeLayer(ctx: Context, opacity: number) {
+export function canopyShadeLayer(ctx: Context, opacity: number, rgb: Rgb = DEFAULT_SHADE_RGB) {
   const { a, b, c, d, e, f } = ctx.getTransform()
   if (b || c || a <= 0 || d <= 0) return
   const { width, height } = ctx.canvas
@@ -32,26 +41,32 @@ export function canopyShadeLayer(ctx: Context, opacity: number) {
       const t = Math.max(0, (distance - 0.12) / 0.43)
       const alpha = t <= 0.72 ? 0.38 - 0.11 * t / 0.72 : 0.27 * (1 - t) / 0.28
       const i = (y * width + x) * 4
-      pixels[i] = 12
-      pixels[i + 1] = 26
-      pixels[i + 2] = 39
+      pixels[i] = rgb[0]
+      pixels[i + 1] = rgb[1]
+      pixels[i + 2] = rgb[2]
       pixels[i + 3] += (255 - pixels[i + 3]) * opacity * alpha
     }
   }
   return { stamp, finish: () => ctx.putImageData(image, 0, 0) }
 }
 
-function shade(ctx: Context) {
+function shade(ctx: Context, rgb: Rgb) {
+  const [r, g, b] = rgb
   const base = ctx.createRadialGradient(0, 0, 0.12, 0, 0, 0.55)
-  base.addColorStop(0, 'rgba(12,26,39,0.38)')
-  base.addColorStop(0.72, 'rgba(12,26,39,0.27)')
-  base.addColorStop(1, 'rgba(12,26,39,0)')
+  base.addColorStop(0, `rgba(${r},${g},${b},0.38)`)
+  base.addColorStop(0.72, `rgba(${r},${g},${b},0.27)`)
+  base.addColorStop(1, `rgba(${r},${g},${b},0)`)
   ctx.fillStyle = base
   ctx.fillRect(-0.56, -0.56, 1.12, 1.12)
 }
 
-function shadeTile(doc: Document) {
-  let tile = shadeTiles.get(doc)
+function shadeTile(doc: Document, shadowHex: string, rgb: Rgb) {
+  let byColor = shadeTiles.get(doc)
+  if (!byColor) {
+    byColor = new Map()
+    shadeTiles.set(doc, byColor)
+  }
+  let tile = byColor.get(shadowHex)
   if (!tile) {
     tile = doc.createElement('canvas')
     tile.width = tile.height = 56
@@ -59,8 +74,8 @@ function shadeTile(doc: Document) {
     // separate GPU raster pass when first zooming in from a dense overview.
     const ctx = tile.getContext('2d', { willReadFrequently: true })!
     ctx.setTransform(50, 0, 0, 50, 28, 28)
-    shade(ctx)
-    shadeTiles.set(doc, tile)
+    shade(ctx, rgb)
+    byColor.set(shadowHex, tile)
   }
   return tile
 }
@@ -91,8 +106,13 @@ export function prepareCloudTile(doc: Document, samples?: Uint8Array) {
 
 /** Outdoor light is cast before room floors, grid, objects, masks and handles. */
 export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly PropV2[], visible: BoundsMm,
-  settings: ReturnType<typeof resolveVisuals>, pixel: number, crowns?: ReadonlyMap<PropV2, CrownMotion>, preparing = false) {
+  settings: ReturnType<typeof resolveVisuals>, pixel: number, crowns?: ReadonlyMap<PropV2, CrownMotion>, preparing = false,
+  detailMode?: DetailMode2D) {
   const sun = mapLight(view.environment, settings.light)
+  const styleId = resolveCartographyStyleId(view.packId, view.environment.artStyle2D)
+  const shadowHex = CARTOGRAPHY_STYLES[styleId].shadow.color
+  const shadowRgb = hexToRgb(shadowHex)
+  const trunkFill = `rgba(${shadowRgb[0]},${shadowRgb[1]},${shadowRgb[2]},0.26)`
   const grass = view.floor.nature?.enabled === false ? undefined : view.floor.nature?.grass
   const density = settings.light.canopy / 100
   const trees = density && sun.opacity ? props.filter(isWindTree) : []
@@ -148,7 +168,7 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
         const dx = cx - base.x, dy = cy - base.y
         const nx = -sun.shadowY * trunk, ny = sun.shadowX * trunk
         const fork = 0.40 + Math.sin(phase) * 0.09
-        ctx.fillStyle = 'rgba(12,26,39,0.26)'
+        ctx.fillStyle = trunkFill
         ctx.beginPath()
         ctx.moveTo(base.x + nx * 0.055, base.y + ny * 0.055)
         ctx.lineTo(base.x + dx * fork + nx * 0.04, base.y + dy * fork + ny * 0.04)
@@ -164,9 +184,9 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
       ctx.rotate(tree.angle)
       ctx.scale(width, depth)
       if (Math.max(width, depth) <= pixel * 22 && ctx.canvas?.ownerDocument) {
-        ctx.drawImage(shadeTile(ctx.canvas.ownerDocument), -0.56, -0.56, 1.12, 1.12)
-      } else shade(ctx)
-      if (density < 1 && width > pixel * 18) {
+        ctx.drawImage(shadeTile(ctx.canvas.ownerDocument, shadowHex, shadowRgb), -0.56, -0.56, 1.12, 1.12)
+      } else shade(ctx, shadowRgb)
+      if (detailMode !== 'sketch' && density < 1 && width > pixel * 18) {
         ctx.globalAlpha *= (1 - density) * 0.65
         ctx.fillStyle = '#efefb4'
         ctx.beginPath()
@@ -187,16 +207,16 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
   return { moving, draw, drawStill: (cache?: PlanLayerCache2D['shadows']) => {
     if (!overview) return project(still, 0)
     if (!cache || !ctx.canvas.ownerDocument) return project(trees.map(shadow), 0)
-    cache.draw(ctx, [view.audience, trees, sun, density], target => {
+    cache.draw(ctx, [view.audience, trees, sun, density, shadowHex], target => {
       const opacity = Math.min(1, sun.opacity * density)
       const layer = target !== ctx && trees.length >= 2048 && pixel * Math.max(target.getTransform().a, target.getTransform().d) <= 2
-        ? canopyShadeLayer(target, opacity) : undefined
+        ? canopyShadeLayer(target, opacity, shadowRgb) : undefined
       if (layer) {
         for (const tree of trees) layer.stamp(shadow(tree))
         layer.finish()
         return
       }
-      const tile = shadeTile(ctx.canvas.ownerDocument)
+      const tile = shadeTile(ctx.canvas.ownerDocument, shadowHex, shadowRgb)
       target.save()
       target.globalAlpha = opacity
       const paint = spriteBatch(target)

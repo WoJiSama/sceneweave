@@ -1,4 +1,7 @@
-import type { ArtStyle2D, BoundsMm, FluidContactBankV2, PointMm, PropV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
+import {
+  CARTOGRAPHY_STYLES, resolveCartographyStyleId,
+  type ArtStyle2D, type BoundsMm, type FluidContactBankV2, type PointMm, type PropV2, type TerrainAreaV2, type WorldViewV2,
+} from '@sceneweave/core'
 import { createFluidField, isWindTree, type LocalEnvironment, measureFluidBridgeDeckMm, type FluidBoundarySegment, type FluidProfile } from '@sceneweave/terrain'
 
 // Caches belong to the filtered view, never to the source id shared by GM and player.
@@ -182,7 +185,10 @@ export function waterPainter(view: WorldViewV2, areas: TerrainAreaV2[], visible:
       .slice(0, budget)
     const wakes = pixel < 90 ? pierWakes(view, profile) : []
     if (!marks.length && !wakes.length) continue
-    groups.push({ marks, wakes, showers, color: colourFor(view.environment.artStyle2D, liquids[liquid][2]),
+    const highlight = view.environment.artStyle2D !== 'lineArt' && liquid === 'water'
+      ? cartographyWaterPalette(view.packId, view.environment.artStyle2D)[2]
+      : colourFor(view.environment.artStyle2D, liquids[liquid][2])
+    groups.push({ marks, wakes, showers, color: highlight,
       brightness: liquid === 'lava' ? 0.76 : Math.min(0.94, ripple * (0.72 + glint)) })
     budget -= marks.length
     if (!budget) break
@@ -418,12 +424,21 @@ function colourFor(style: ArtStyle2D, colour: string) {
   return 'rgb(' + tint.map((v, i) => Math.round(((shade >> (16 - 8 * i)) & 255) * (1 - blend) + v * blend)).join(',') + ')'
 }
 
+function cartographyWaterPalette(packId: string, style: ArtStyle2D): readonly [string, string, string] {
+  const recipe = CARTOGRAPHY_STYLES[resolveCartographyStyleId(packId, style)].water
+  return [recipe.deep, recipe.shallow, recipe.ripple]
+}
+
 /** The caller clips to the authored polygon. Only solid contacts generate shoreline strokes. */
 export function paintFluid(ctx: Context, view: WorldViewV2, profile: FluidProfile, style: ArtStyle2D, pixel: number,
   hide: boolean, props: readonly PropV2[], animated: boolean) {
   const { liquid, depthMm, opacity, foam, wetness } = profile.settings
   const ink = style === 'lineArt', lava = liquid === 'lava'
-  const [deep, shallows, light] = ink ? ['#e7eceb', '#faf9f2', '#544e43'] : liquids[liquid].map(c => colourFor(style, c))
+  const [deep, shallows, light] = ink
+    ? ['#e7eceb', '#faf9f2', '#544e43']
+    : liquid === 'water'
+      ? cartographyWaterPalette(view.packId, style)
+      : liquids[liquid].map(c => colourFor(style, c))
   const groups = bankStrips(profile)
   ctx.fillStyle = deep
   ctx.globalAlpha = ink ? 0.82 : (lava ? 0.98 : Math.min(0.97, opacity * (0.43 + Math.min(0.75, depthMm / 720))))

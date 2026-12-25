@@ -6,13 +6,13 @@ import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayou
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { BufferGeometry, Material, Object3D, Texture } from 'three'
 import {
-  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, districtForestRole, emptyPlayerView, filterWorldForAudience, visibleAudienceFloors, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
-  clampOpeningOnWall, createNaturalSurface, footprintInside, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, matchesConstructionSite, MAX_NATURAL_STROKES, PackRegistry, pointInPolygonMm,
-  adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, moodEnvironmentPatch, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveLookStyle, resolveMood, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
+  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, districtForestRole, emptyPlayerView, filterWorldForAudience, visibleAudienceFloors, getMapStylePreset, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
+  clampOpeningOnWall, createNaturalSurface, footprintInside, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, MAP_STYLE_PRESETS, matchesConstructionSite, MAX_NATURAL_STROKES, PackRegistry, pointInPolygonMm,
+  adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, moodEnvironmentPatch, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveLookStyle, resolveMapStylePresetId, resolveMood, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
 } from '@sceneweave/core'
 import type {
   CreateDistrictInput, DistrictEdit, DistrictV2,
-  ArtStyle2D, AssetUsageRole, AtmosphereMood, Audience, AudienceSceneV2, BoundsMm, BuildingV2, CameraViewpointV2, FloorCompositionV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
+  ArtStyle2D, AssetUsageRole, AtmosphereMood, Audience, AudienceSceneV2, BoundsMm, BuildingV2, CameraViewpointV2, FlagshipMapStyleId, FloorCompositionV2, DerivedRelationRecordV2, EmbeddedAssetV2, EnvironmentV2, FloorUnderlayV2, FloorV2, FluidSettingsV2, Id, MapTokenPlacementV2, MaterialCategory, NoteV2, OpeningAssetRefV2, OpeningV2, PathV2, PointMm, PropV2,
   FrontageV2, LightingLook, NaturalSeasonV2, NaturalSurfaceV2, RoofMaterialKind, RoofMode, RoomFusionModeV2, StageMode3D, SurfaceAssetRefV2, TimeOfDay, TokenFootprintV2, TownRoofTone, Visibility, WallStyleKind, WeatheringLevel, WorldDocumentV2, WorldViewV2,
 } from '@sceneweave/core'
 import {
@@ -107,7 +107,7 @@ import { DEFAULT_FLUID_BANK_BRUSH, DEFAULT_FLUID_PREVIEW, FluidCreationControls,
 } from './FluidInspector.js'
 import './prop-catalog.css'
 import { bindingKey, inControl, keyLabel, useMapNavigation } from './use-map-navigation.js'
-import { controlPreference, controlPresets, planPreference, planQualities, type ControlPreset, type PlanQuality } from './viewport-preferences.js'
+import { controlPreference, controlPresets, isOrthoPlanQuality, planPreference, planQualities, type ControlPreset, type PlanQuality } from './viewport-preferences.js'
 import { Check as SpatialCheck, Metres, SpaceField } from './SpatialFields.js'
 import type { SpatialTool } from './spatial-tools-model.js'
 import { escarpmentPlacementSupport, hasPublicPortalSource, openingView, projectWorkspace, workspaceProjection, workspaceProjectionWithLook, workspacePublicScene,
@@ -1035,7 +1035,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [controlPreset, setControlPreset] = useState(controlPreference.read)
   const [topDown, setTopDown] = useState(false)
   // A split view dedicates the single WebGL canvas to the interactive sandbox.
-  const orthoPlan = viewMode === '2d' && planQuality !== 'vector'
+  const orthoPlan = viewMode === '2d' && isOrthoPlanQuality(planQuality)
   const orthoPreview = viewMode === '3d' && topDown
   const needsThree = viewMode !== '2d' || orthoPlan
   const lastViewport = useRef<{ scope: string; plan: ReturnType<SceneweaveCanvas2DEditor['getViewport']> } | null>(null)
@@ -1638,6 +1638,34 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setPackSwitchOptions({ syncProps: true, syncBuildings: true, syncSurfaces: true })
     setPendingPackSwitch(packId)
     setModal('pack-switch')
+  }
+
+  function applyMapStylePreset(presetId: FlagshipMapStyleId) {
+    const preset = getMapStylePreset(presetId)
+    const samePack = doc.packId === preset.packId
+    const sameStyle = doc.environment.artStyle2D === preset.artStyle2D
+    if (samePack && sameStyle) return
+    if (samePack) {
+      apply(() => store.setEnvironment({ artStyle2D: preset.artStyle2D }))
+      return
+    }
+    if (sameStyle) {
+      if (apply(() => store.switchPack(preset.packId, { syncProps: true, syncBuildings: true, syncSurfaces: true })) === false) {
+        setEditError('存在锁定图层实体，已取消本次风格切换。')
+      }
+      return
+    }
+    const preview = store.previewCommand(draft =>
+      draft.switchPack(preset.packId, { syncProps: true, syncBuildings: true, syncSurfaces: true })
+      && draft.setEnvironment({ artStyle2D: preset.artStyle2D }),
+    )
+    if ('error' in preview) {
+      setEditError(preview.error || '存在锁定图层实体，已取消本次风格切换。')
+      return
+    }
+    if (apply(() => store.replaceDocument(preview.doc)) === false) {
+      setEditError('存在锁定图层实体，已取消本次风格切换。')
+    }
   }
 
   function toggleNaturalSurface(enabled: boolean) {
@@ -3886,12 +3914,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   useLayoutEffect(() => {
     editor.current?.setEditorGuides(isGM ? makeGuides(guides, doc.districts) : undefined)
     editor.current?.setOptions({ backdropMode: overlay ? 'transparent-overlay' : 'vector', controlPreset,
+      detailMode: planQuality === 'sketch' ? 'sketch' : 'illustrated',
       supportWarnings: cleanView ? undefined : supportWarnings,
       terrainAnalysis: isGM ? relief : undefined, showGrid, labelMode, showGuides, showClearanceHints: showClearance, clearanceWarnings: clearance,
       showBuildingRoofs: roofMode === 'exterior' && (effects.planRoofs
         || (isGM && tool === 'select' && buildingFocus?.mode === 'attachment')),
       showSightlines: isGM && showSightlines, hideFluidDecorations: isGM && fluidPreview.hideDecorations })
-  }, [show2D, isGM, overlay, controlPreset, supportWarnings, cleanView, guides, doc.districts, relief, showGrid, labelMode, showGuides, showClearance, clearance, showSightlines,
+  }, [show2D, isGM, overlay, controlPreset, planQuality, supportWarnings, cleanView, guides, doc.districts, relief, showGrid, labelMode, showGuides, showClearance, clearance, showSightlines,
     fluidPreview.hideDecorations, buildingFocus?.mode, roofMode, tool, effects.planRoofs])
 
   useLayoutEffect(() => {
@@ -3945,7 +3974,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (next === viewMode) return
     setTopDown(false)
     if (next !== '2d' && !show3D) setThreeError(null)
-    setOutgoing(planQuality === 'vector' && animateMap && viewMode !== 'split' && next !== 'split' && !preparing && !threeError
+    setOutgoing(!isOrthoPlanQuality(planQuality) && animateMap && viewMode !== 'split' && next !== 'split' && !preparing && !threeError
       ? { pane: viewMode, scope: runtimeScope } : undefined)
     if (!show2D && next !== '3d' && runtime && activeThreePack && !orthoPreview) {
       const focus = runtime.engine.getEditedPlanFocus()
@@ -5422,8 +5451,35 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </div>
   }
 
+  const activeMapStylePreset = resolveMapStylePresetId(doc.packId, doc.environment.artStyle2D)
+
+  function renderMapStylePresets(label: string, compact = false) {
+    return <div className="sw-mood-pills" role="group" aria-label={label}
+      style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+      {MAP_STYLE_PRESETS.map(preset => {
+        const active = activeMapStylePreset === preset.id
+        return <button key={preset.id} type="button" className="sw-button"
+          aria-pressed={active} title={preset.description}
+          style={{ display: 'grid', justifyItems: 'center', gap: 4, padding: compact ? '6px 4px' : '7px 5px', fontSize: '0.76rem', lineHeight: 1.2 }}
+          onClick={() => applyMapStylePreset(preset.id)}>
+          <span aria-hidden="true" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+            {preset.swatches.map((color, idx) => <i key={idx} style={{
+              width: 9, height: 9, borderRadius: '50%', backgroundColor: color,
+              border: '1px solid rgba(0, 0, 0, 0.22)',
+            }} />)}
+          </span>
+          <span>{preset.label}</span>
+        </button>
+      })}
+    </div>
+  }
+
   function renderAtmosphere() {
     return <>
+      <PanelSection title="2D 地图风格">
+        {renderMapStylePresets('2D 地图风格')}
+        <p className="sw-muted">一键切换三种平级 2D 地图风格，线稿与茶绘可在下方「画风」微调。</p>
+      </PanelSection>
       <PanelSection title="主题包">
         <SelectField label="地图主题" choices={creationThemeChoices(doc.packId)} value={doc.packId} onChange={requestPackSwitch} />
         <div className="sw-field">
@@ -6768,7 +6824,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       {(show2D || fading === '2d') && <section className="sw-viewport-pane sw-viewport-2d" aria-label={isGM ? '2D 战术编辑' : '2D 玩家视图'}
         onPointerDownCapture={() => nav.setActiveViewport('2d')} onWheelCapture={() => nav.setActiveViewport('2d')}
         onClickCapture={() => nav.setActiveViewport('2d')} onFocusCapture={() => nav.setActiveViewport('2d')}
-        data-plan-quality={overlay ? planQuality : 'vector'} aria-busy={orthoPlan && !overlay && !threeError}
+        data-plan-quality={overlay ? planQuality : planQuality === 'sketch' ? 'sketch' : 'vector'} aria-busy={orthoPlan && !overlay && !threeError}
         data-leaving={fading === '2d' || undefined} inert={!show2D} aria-hidden={!show2D}>
         <canvas onDoubleClick={() => { if (tool === 'select') focusSelection() }}
           key={audience} ref={canvas} className="sw-canvas2d" data-tool={editingSightlines ? 'sightline' : editingFluid ?? canvasTool}
@@ -6850,6 +6906,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         </button>}
       </>}
       environment={doc.environment} clockMinute={clock.minute} atmosphere={<>
+        <div className="sw-field"><span>2D 地图风格</span>{renderMapStylePresets('快捷 2D 地图风格', true)}</div>
         <div className="sw-field"><span>氛围基调</span>{renderMoodPills('场景氛围基调')}</div>
         {renderLookStyle()}
         <div className="sw-field"><span>时段</span>
@@ -7215,7 +7272,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         : <StudioExportModal open doc={doc} extensionHost={extensionHost} activeFloorId={activeFloor.id} defaultAudience={audience} {...exportScope}
         initialCutaway={roofChoice === 'cutaway'} initialWorld={composition === 'world'}
         capture3DReady={show3D && !!activeThreePack && !threeError}
-        defaultImageEngine={show3D || planQuality !== 'vector' ? 'ortho' : 'vector'}
+        defaultImageEngine={show3D || isOrthoPlanQuality(planQuality) ? 'ortho' : 'vector'}
         onExportFloor={isGM && atlas?.onExportScope ? () => {
           setModal(null)
           atlas.onExportScope!({ kind: 'floor', mapId: doc.id, floorId: activeFloor.id })

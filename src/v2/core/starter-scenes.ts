@@ -1,7 +1,7 @@
 import { createNaturalSurface } from './natural-surface.js'
 import { addRoomWithSharedWalls, clampOpeningOnWall, distancePointToSegmentMm } from './topology.js'
 import { assertSafeJsonKeys, tacticalGridSchema } from './validate.js'
-import type { EnvironmentV2, MaterialCategory, OpeningV2, PointMm, PropV2, TacticalGridV2, WorldDocumentV2 } from './world.js'
+import type { ArtStyle2D, EnvironmentV2, MaterialCategory, OpeningV2, PointMm, PropV2, TacticalGridV2, WorldDocumentV2 } from './world.js'
 
 type StarterTheme = 'outdoor' | 'indoor' | 'cyberpunk'
 
@@ -9,6 +9,7 @@ interface BlankWorldOptions {
   name?: string
   theme?: StarterTheme
   packId?: string
+  artStyle2D?: ArtStyle2D
   widthMm?: number
   heightMm?: number
   grid?: TacticalGridV2
@@ -54,7 +55,8 @@ export function createBlankWorld(options: BlankWorldOptions = {}): WorldDocument
   return {
     format: 'sceneweave-world', schemaVersion: 2, id: `blank-${theme}`, name: options.name ?? defaults.name,
     ...(grid && { grid }),
-    packId: options.packId ?? defaults.packId, environment: { ...defaults.environment },
+    packId: options.packId ?? defaults.packId,
+    environment: { ...defaults.environment, ...(options.artStyle2D ? { artStyle2D: options.artStyle2D } : {}) },
     floors: [{ id: floorId, name: defaults.floorName, index: 0, elevationMm: 0, boundsMm: { x: 0, y: 0, width, height } }],
     rooms: [], buildings: [], walls: [],
     terrainAreas: [{

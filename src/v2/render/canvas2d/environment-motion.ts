@@ -1,6 +1,7 @@
-import type { BoundsMm, EnvironmentStrokeV2, EnvironmentV2, PropV2, resolveVisuals, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
-import { sameJsonValue } from '@sceneweave/core'
+import type { BoundsMm, EnvironmentStrokeV2, EnvironmentV2, PointMm, PropV2, TerrainAreaV2, WorldViewV2 } from '@sceneweave/core'
+import { CARTOGRAPHY_STYLES, cartographyHash, pointInPolygonMm, pointInResolvedMask, resolveCartographyStyleId, resolveVisuals, sameJsonValue } from '@sceneweave/core'
 import { grassPhase, groundWind, isWindTree, treeBend, type LocalEnvironment } from '@sceneweave/terrain'
+import { getBuildingDetails2D } from './building-appearance.js'
 import { waterPainter } from './fluid-paint.js'
 import type { grassPainter } from './grass-paint.js'
 import { PlanGround2D } from './plan-ground.js'
@@ -15,6 +16,158 @@ interface TreeLayer {
   paint: (draw: PaintProp) => void
 }
 const frameInterval = 1000 / 60
+const SMOKE_MAX_PIXEL = 130
+const SMOKE_DEDUP_MM = 260
+const SMOKE_MARGIN_MM = 2600
+const SMOKE_DEFAULT_WIND = { x: 0.76, y: -0.65 }
+
+export interface SmokeOptions2D {
+  readonly showBuildingRoofs?: boolean
+  readonly wind?: { readonly x: number; readonly y: number }
+}
+
+interface SmokeEmitter {
+  readonly x: number
+  readonly y: number
+  readonly scale: number
+  readonly seed: number
+}
+
+function smokeHiddenForPlayer(view: WorldViewV2, pt: PointMm): boolean {
+  return view.audience === 'player' && view.privacyMasks.some(mask => pointInResolvedMask(mask, pt))
+}
+
+function smokeNearBounds(pt: PointMm, bounds: BoundsMm, margin: number): boolean {
+  return pt.x >= bounds.x - margin && pt.x <= bounds.x + bounds.width + margin
+    && pt.y >= bounds.y - margin && pt.y <= bounds.y + bounds.height + margin
+}
+
+function collectSmokeEmitters(view: WorldViewV2, visible: BoundsMm, showBuildingRoofs: boolean): SmokeEmitter[] {
+  const emitters: SmokeEmitter[] = []
+  const add = (pt: PointMm | undefined, scale: number, seed: number) => {
+    if (!pt || !smokeNearBounds(pt, visible, SMOKE_MARGIN_MM) || smokeHiddenForPlayer(view, pt)) return
+    for (const existing of emitters) {
+      if (Math.hypot(existing.x - pt.x, existing.y - pt.y) < SMOKE_DEDUP_MM) return
+    }
+    emitters.push({ x: pt.x, y: pt.y, scale, seed })
+  }
+
+  const roomIds = new Set(view.rooms.map(room => room.id))
+  for (const building of view.buildings) {
+    if (building.roof.style !== 'none' && building.roof.hasChimney !== false && building.roof.chimneyPositionMm) {
+      add(building.roof.chimneyPositionMm, 1, cartographyHash(building.id))
+    }
+    for (const override of building.profile?.attachmentOverrides ?? []) {
+      if (override.kind === 'chimney' && !override.deleted && override.positionMm) {
+        add(override.positionMm, 1, cartographyHash(`${building.id}:${override.id}`))
+      }
+    }
+    for (const [roomId, roomOv] of Object.entries(building.profile?.roomOverrides ?? {})) {
+      if (!roomIds.has(roomId)) continue
+      for (const override of roomOv.attachmentOverrides ?? []) {
+        if (override.kind === 'chimney' && !override.deleted && override.positionMm) {
+          add(override.positionMm, 1, cartographyHash(`${roomId}:${override.id}`))
+        }
+      }
+    }
+  }
+
+  const roofedRooms: WorldViewV2['rooms'][number][] = []
+  for (const room of view.rooms) {
+    if (room.frontage?.roof.style !== 'none' && room.frontage?.roof.hasChimney && room.frontage.roof.chimneyPositionMm) {
+      add(room.frontage.roof.chimneyPositionMm, 0.95, cartographyHash(room.id))
+    }
+    const showsRoof = (room.purpose === 'district-exterior' || showBuildingRoofs) && room.storeySection?.hasRoof !== false
+    if (!showsRoof) continue
+    const layout = getBuildingDetails2D(view, room, showBuildingRoofs)
+    if (layout && layout.roof.style !== 'none') {
+      roofedRooms.push(room)
+      for (const piece of layout.attachments) {
+        if (piece.kind === 'chimney') {
+          add(piece.positionMm, 0.95, cartographyHash(`${room.id}:${piece.id}`))
+        }
+      }
+    } else if (room.frontage && room.frontage.roof.style !== 'none') {
+      roofedRooms.push(room)
+    }
+  }
+
+  for (const prop of view.props) {
+    if (prop.category !== 'campfire' && prop.category !== 'stove-masonry' && prop.category !== 'forge') continue
+    if (prop.glow === null) continue
+    if (prop.category !== 'campfire' && roofedRooms.some(room => pointInPolygonMm(prop.positionMm, room.polygonMm))) continue
+    add(prop.positionMm, prop.category === 'campfire' ? 0.78 : 0.85, prop.modelSeed ?? cartographyHash(prop.id))
+  }
+
+  return emitters
+}
+
+function resolveSmokeWind(view: WorldViewV2, override?: { readonly x: number; readonly y: number }) {
+  const vector = override ?? groundWind(
+    view.floor.nature?.enabled === false ? undefined : view.floor.nature?.grass,
+    resolveVisuals(view.environment).wind,
+  )
+  const len = Math.hypot(vector.x, vector.y)
+  if (len > 1e-4) return { x: vector.x / len, y: vector.y / len }
+  return SMOKE_DEFAULT_WIND
+}
+
+function paintSmokeEmitters(ctx: Context, emitters: readonly SmokeEmitter[], view: WorldViewV2, pixel: number,
+  timeSec: number, wind: { readonly x: number; readonly y: number }): void {
+  if (!emitters.length) return
+  const styleId = resolveCartographyStyleId(view.packId, view.environment.artStyle2D)
+  const style = CARTOGRAPHY_STYLES[styleId]
+  const smokeColor = style.roof.smokeColor
+  const inkColor = style.ink.soft
+  const penInk = styleId === 'pen-parchment'
+  const px = -wind.y, py = wind.x
+  const windAngle = Math.atan2(wind.y, wind.x)
+  const puffCount = 5
+
+  ctx.save()
+  ctx.lineCap = 'round'
+  for (const emitter of emitters) {
+    const basePhase = (emitter.seed % 997) / 997
+    const drift = (1350 + (emitter.seed % 450)) * emitter.scale
+    const swayPhase = (emitter.seed % 61) * 0.1
+    for (let i = 0; i < puffCount; i++) {
+      const raw = (timeSec * 0.22 + basePhase + i / puffCount) % 1
+      const phase = raw < 0 ? raw + 1 : raw
+      const curl = Math.sin(phase * Math.PI * 2.4 + swayPhase) * (120 + 210 * phase) * emitter.scale
+      const cx = emitter.x + wind.x * drift * phase + px * curl
+      const cy = emitter.y + wind.y * drift * phase + py * curl
+      const radius = (90 + 240 * phase) * emitter.scale
+      const alpha = Math.sin(phase * Math.PI) * (1 - phase * 0.35) * (penInk ? 0.34 : 0.28)
+      if (alpha <= 0.01) continue
+      const angle = windAngle + Math.sin(phase * Math.PI * 2 + swayPhase) * 0.35
+      ctx.globalAlpha = alpha
+      ctx.fillStyle = smokeColor
+      ctx.beginPath()
+      ctx.ellipse(cx, cy, radius, radius * 0.74, angle, 0, Math.PI * 2)
+      ctx.fill()
+      if (penInk) {
+        ctx.globalAlpha = alpha * 0.45
+        ctx.strokeStyle = inkColor
+        ctx.lineWidth = Math.max(12, pixel * 0.72)
+        ctx.beginPath()
+        ctx.arc(cx, cy, radius * 0.86, windAngle - 0.85, windAngle + 0.75)
+        ctx.stroke()
+      }
+    }
+  }
+  ctx.restore()
+}
+
+/** Draw subtle curling downwind smoke wisps from visible roof chimneys and active hearths/campfires. */
+export function drawChimneySmoke2D(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number,
+  timeSec = 0, options: SmokeOptions2D = {}): number {
+  if (view.environment.artStyle2D === 'lineArt' || pixel >= SMOKE_MAX_PIXEL) return 0
+  const emitters = collectSmokeEmitters(view, visible, !!options.showBuildingRoofs)
+  if (!emitters.length) return 0
+  const wind = resolveSmokeWind(view, options.wind)
+  paintSmokeEmitters(ctx, emitters, view, pixel, timeSec, wind)
+  return emitters.length
+}
 
 function buffer(ctx: Context, previous?: Context, width = ctx.canvas.width, height = ctx.canvas.height, cpu = false) {
   const { ownerDocument } = ctx.canvas
@@ -238,7 +391,28 @@ export class EnvironmentMotion2D {
   }
 
   daylight(ctx: Context, bounds: BoundsMm, interactive: boolean, light: { moving: boolean; draw: (t: number) => void }) {
-    this.layer(ctx, bounds, !interactive && this.enabled && light.moving && !this.host.document.hidden, light.draw)
+    this.layer(ctx, bounds, !interactive && this.enabled && light.moving && !this.host.document?.hidden, light.draw)
+  }
+
+  smoke(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number, interactive: boolean,
+    settings: ReturnType<typeof resolveVisuals>, options: SmokeOptions2D = {}): number {
+    if (view.environment.artStyle2D === 'lineArt' || pixel >= SMOKE_MAX_PIXEL) return 0
+    const emitters = collectSmokeEmitters(view, visible, !!options.showBuildingRoofs)
+    if (!emitters.length) return 0
+    const blades = view.floor.nature?.enabled === false ? undefined : view.floor.nature?.grass
+    const wind = resolveSmokeWind(view, options.wind ?? groundWind(blades, settings.wind))
+    const now = this.host.performance?.now?.()
+    if (now !== undefined) this.advance(now)
+    const moving = !interactive && this.enabled && !this.host.document?.hidden
+    const time = this.enabled ? this.time.grass : 0
+    if (!moving) {
+      paintSmokeEmitters(ctx, emitters, view, pixel, time, wind)
+      return emitters.length
+    }
+    this.layer(ctx, view.boundsMm, true, t => {
+      paintSmokeEmitters(ctx, emitters, view, pixel, t, wind)
+    })
+    return emitters.length
   }
 
   private capture(ctx: Context) {

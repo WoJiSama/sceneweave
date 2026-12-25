@@ -1,5 +1,5 @@
-import { buildingRoofPieceFootprint, isRoofAttachment, layoutBuildingDetails, pointInResolvedMask, TERRACE_GARDEN_MM, themePlanAppearance } from '@sceneweave/core'
-import type { BuildingDetailLayout, BuildingDetailPlacement, BuildingFaceLayout, BuildingV2, PointMm, RoomV2, WorldViewV2 } from '@sceneweave/core'
+import { buildingRoofPieceFootprint, CARTOGRAPHY_STYLES, cartographyHash, isRoofAttachment, layoutBuildingDetails, pointInResolvedMask, TERRACE_GARDEN_MM, themePlanAppearance } from '@sceneweave/core'
+import type { BuildingDetailLayout, BuildingDetailPlacement, BuildingFaceLayout, BuildingV2, CartographyStyleId, CartographyStyleRecipe, PointMm, RoomV2, WorldViewV2 } from '@sceneweave/core'
 
 type Context = CanvasRenderingContext2D
 interface BuildingPalette2D {
@@ -155,7 +155,207 @@ export function drawBuildingFacade2D(ctx: Context, view: WorldViewV2, layout: Bu
   }
 }
 
-function drawRoofPiece(ctx: Context, placement: BuildingDetailPlacement, face: BuildingFaceLayout, palette: BuildingPalette2D, monochrome: boolean) {
+function fillPoly(ctx: Context, points: readonly PointMm[], fill: string, alpha = 1) {
+  if (!points.length) return
+  ctx.save()
+  ctx.globalAlpha *= alpha
+  ctx.beginPath()
+  trace(ctx, points, true)
+  ctx.fillStyle = fill
+  ctx.fill()
+  ctx.restore()
+}
+
+function strokeSeg(ctx: Context, a: PointMm, b: PointMm, color: string, width: number, alpha = 1) {
+  ctx.save()
+  ctx.globalAlpha *= alpha
+  ctx.strokeStyle = color
+  ctx.lineWidth = width
+  ctx.lineCap = 'round'
+  ctx.beginPath()
+  ctx.moveTo(a.x, a.y)
+  ctx.lineTo(b.x, b.y)
+  ctx.stroke()
+  ctx.restore()
+}
+
+function strokeWobbledSeg(ctx: Context, a: PointMm, b: PointMm, color: string, width: number, alpha: number, wobbleMm: number, seed: number) {
+  ctx.save()
+  ctx.globalAlpha *= alpha
+  ctx.strokeStyle = color
+  ctx.lineWidth = width
+  ctx.lineCap = 'round'
+  ctx.beginPath()
+  ctx.moveTo(a.x, a.y)
+  if (wobbleMm > 1) {
+    const dx = b.x - a.x, dy = b.y - a.y
+    const len = Math.hypot(dx, dy) || 1
+    const nx = -dy / len, ny = dx / len
+    const h = (cartographyHash(seed) / 4294967296 - 0.5) * 2 * wobbleMm
+    ctx.quadraticCurveTo((a.x + b.x) * 0.5 + nx * h, (a.y + b.y) * 0.5 + ny * h, b.x, b.y)
+  } else {
+    ctx.lineTo(b.x, b.y)
+  }
+  ctx.stroke()
+  ctx.restore()
+}
+
+function drawTimberBeam(ctx: Context, a: PointMm, b: PointMm, halfWidth: number, style: CartographyStyleRecipe, pixel: number) {
+  const dx = b.x - a.x, dy = b.y - a.y
+  const len = Math.hypot(dx, dy)
+  if (len < 1) return
+  const nx = -dy / len, ny = dx / len
+  const quad: PointMm[] = [
+    { x: a.x + nx * halfWidth, y: a.y + ny * halfWidth },
+    { x: b.x + nx * halfWidth, y: b.y + ny * halfWidth },
+    { x: b.x - nx * halfWidth, y: b.y - ny * halfWidth },
+    { x: a.x - nx * halfWidth, y: a.y - ny * halfWidth },
+  ]
+  ctx.save()
+  ctx.strokeStyle = style.ink.primary
+  ctx.lineWidth = Math.max(24, 0.85 * pixel)
+  ctx.lineJoin = 'round'
+  path(ctx, quad, style.roof.ridgeBeam)
+  // Warm sunlit top edge highlight along upper-left side of beam
+  const litSign = (nx + ny) <= 0 ? 1 : -1
+  const hiOffset = halfWidth * 0.42 * litSign
+  strokeSeg(
+    ctx,
+    { x: a.x + nx * hiOffset, y: a.y + ny * hiOffset },
+    { x: b.x + nx * hiOffset, y: b.y + ny * hiOffset },
+    style.roof.litSlopeTint,
+    Math.max(18, 0.55 * pixel),
+    0.42,
+  )
+  ctx.restore()
+}
+
+function drawRidgeFinial(ctx: Context, center: PointMm, radius: number, style: CartographyStyleRecipe, pixel: number) {
+  ctx.save()
+  ctx.globalAlpha = 0.34
+  fillDot(ctx, center.x + radius * 0.35, center.y + radius * 0.4, radius * 1.05, style.roof.shadeSlopeTint)
+  ctx.globalAlpha = 1
+  ctx.beginPath()
+  ctx.arc(center.x, center.y, radius, 0, 2 * Math.PI)
+  ctx.fillStyle = style.roof.ridgeBeam
+  ctx.fill()
+  ctx.strokeStyle = style.ink.primary
+  ctx.lineWidth = Math.max(24, 0.85 * pixel)
+  ctx.stroke()
+  ctx.globalAlpha = 0.68
+  fillDot(ctx, center.x - radius * 0.22, center.y - radius * 0.22, radius * 0.36, style.roof.litSlopeTint)
+  ctx.restore()
+}
+
+function drawIllustratedRoofPiece(ctx: Context, placement: BuildingDetailPlacement, face: BuildingFaceLayout,
+  palette: BuildingPalette2D, pixel: number, style: CartographyStyleRecipe) {
+  const { kind } = placement
+  const roofStyle = style.roof
+  const ink = style.ink
+  const lineW = Math.max(26, 0.9 * pixel)
+
+  if (kind === 'chimney') {
+    const points = buildingRoofPieceFootprint('chimney', placement.positionMm, face.normal)
+    const { x, y } = placement.positionMm
+    const stoneFill = drawingColor(
+      placement.color,
+      placement.style === 'brick' ? style.prop.fabricPrimary
+        : placement.style === 'industrial' ? style.prop.metal : roofStyle.chimneyStone,
+      false,
+    )
+    // Drop shadow cast onto the roof slope toward bottom-right
+    fillPoly(ctx, points.map(p => ({ x: p.x + 95, y: p.y + 115 })), roofStyle.shadeSlopeTint, 0.34)
+
+    // Outer dressed stone masonry collar
+    ctx.strokeStyle = ink.primary
+    ctx.lineWidth = lineW
+    ctx.lineJoin = 'round'
+    path(ctx, points, stoneFill)
+
+    // Sunlit top-left masonry rim highlight
+    strokeSeg(ctx, points[3], points[0], roofStyle.litSlopeTint, lineW * 0.85, 0.48)
+    strokeSeg(ctx, points[0], points[1], roofStyle.litSlopeTint, lineW * 0.65, 0.34)
+
+    // Stepped inner stone cap & corner mortar joints
+    const inner = points.map(p => ({ x: x + (p.x - x) * 0.72, y: y + (p.y - y) * 0.72 }))
+    ctx.strokeStyle = ink.soft
+    ctx.lineWidth = Math.max(20, 0.65 * pixel)
+    path(ctx, inner, style.prop.stoneHighlight)
+    for (let i = 0; i < 4; i++) {
+      strokeSeg(ctx, points[i], inner[i], ink.soft, Math.max(18, 0.55 * pixel), 0.62)
+    }
+
+    // Deep soot-dark recessed flue opening
+    const flue = points.map(p => ({ x: x + (p.x - x) * 0.40, y: y + (p.y - y) * 0.40 }))
+    fillPoly(ctx, flue, '#1b1612', 0.95)
+    ctx.strokeStyle = ink.primary
+    ctx.lineWidth = Math.max(22, 0.7 * pixel)
+    ctx.beginPath()
+    trace(ctx, flue, true)
+    ctx.stroke()
+  } else if (kind === 'dormer') {
+    const points = buildingRoofPieceFootprint('dormer', placement.positionMm, face.normal)
+    const [fl, fr, br, bl] = points
+    const frontMid = { x: (fl.x + fr.x) * 0.5, y: (fl.y + fr.y) * 0.5 }
+    const backMid = { x: (bl.x + br.x) * 0.5, y: (bl.y + br.y) * 0.5 }
+    const baseFill = drawingColor(placement.color, style.prop.wood, false)
+
+    // Eave shadow cast onto main roof slope
+    fillPoly(ctx, points.map(p => ({ x: p.x + 80, y: p.y + 95 })), roofStyle.shadeSlopeTint, 0.28)
+    fillPoly(ctx, points, baseFill, 1)
+
+    // Split dormer into sunlit & shaded pitched mini slopes
+    const slopeA = [fl, frontMid, backMid, bl]
+    const slopeB = [frontMid, fr, br, backMid]
+    const sideVec = { x: fl.x - fr.x, y: fl.y - fr.y }
+    const len = Math.hypot(sideVec.x, sideVec.y) || 1
+    const aLit = (-(sideVec.x / len) - (sideVec.y / len)) >= 0
+    fillPoly(ctx, aLit ? slopeA : slopeB, roofStyle.litSlopeTint, Math.max(0.24, roofStyle.litSlopeAlpha))
+    fillPoly(ctx, aLit ? slopeB : slopeA, roofStyle.shadeSlopeTint, Math.max(0.24, roofStyle.shadeSlopeAlpha))
+
+    // Mini shingle course ticks on each slope
+    for (const frac of [0.34, 0.68]) {
+      const a0 = { x: fl.x + (bl.x - fl.x) * frac, y: fl.y + (bl.y - fl.y) * frac }
+      const a1 = { x: frontMid.x + (backMid.x - frontMid.x) * frac, y: frontMid.y + (backMid.y - frontMid.y) * frac }
+      const b1 = { x: fr.x + (br.x - fr.x) * frac, y: fr.y + (br.y - fr.y) * frac }
+      strokeSeg(ctx, a0, a1, roofStyle.hatchColor, Math.max(18, 0.55 * pixel), 0.45)
+      strokeSeg(ctx, a1, b1, roofStyle.hatchColor, Math.max(18, 0.55 * pixel), 0.45)
+    }
+
+    // Crisp outer eave outline + mini raised timber ridge beam
+    ctx.strokeStyle = ink.primary
+    ctx.lineWidth = lineW
+    ctx.lineJoin = 'round'
+    ctx.beginPath()
+    trace(ctx, points, true)
+    ctx.stroke()
+    drawTimberBeam(ctx, frontMid, backMid, Math.max(44, 0.95 * pixel), style, pixel)
+  } else if (kind === 'pennant') {
+    const { x, y } = placement.positionMm
+    const { x: nx, y: ny } = face.normal
+    const flag = [
+      { x, y },
+      { x: x + nx * 560 + ny * 110, y: y + ny * 560 - nx * 110 },
+      { x: x + nx * 140 - ny * 220, y: y + ny * 140 + nx * 220 },
+    ]
+    fillPoly(ctx, flag.map(p => ({ x: p.x + 55, y: p.y + 65 })), roofStyle.shadeSlopeTint, 0.24)
+    ctx.strokeStyle = ink.primary
+    ctx.lineWidth = lineW
+    path(ctx, flag, drawingColor(placement.color, style.prop.fabricPrimary, false))
+    strokeSeg(ctx, flag[0], flag[1], roofStyle.litSlopeTint, Math.max(18, 0.55 * pixel), 0.45)
+    fillDot(ctx, x, y, 66, ink.primary)
+    fillDot(ctx, x, y, 38, style.prop.ember)
+  } else {
+    void palette
+  }
+}
+
+function drawRoofPiece(ctx: Context, placement: BuildingDetailPlacement, face: BuildingFaceLayout, palette: BuildingPalette2D,
+  monochrome: boolean, pixel = 30, styleId?: CartographyStyleId) {
+  if (styleId && styleId !== 'line-art' && !monochrome) {
+    drawIllustratedRoofPiece(ctx, placement, face, palette, pixel, CARTOGRAPHY_STYLES[styleId])
+    return
+  }
   const { kind } = placement
   if (kind === 'chimney' || kind === 'dormer') {
     const masonry = placement.style === 'brick' ? palette.cloth : placement.style === 'industrial' ? palette.metal : palette.stone
@@ -224,17 +424,17 @@ function drawFacadePiece(ctx: Context, placement: BuildingDetailPlacement, face:
 }
 
 export function drawBuildingAttachments2D(ctx: Context, layout: BuildingDetailLayout, palette: BuildingPalette2D,
-  pixel: number, monochrome: boolean, roof: boolean) {
+  pixel: number, monochrome: boolean, roof: boolean, styleId?: CartographyStyleId) {
   if (pixel > 85) return
   ctx.save()
-  ctx.strokeStyle = palette.ink
+  ctx.strokeStyle = styleId && styleId !== 'line-art' && !monochrome ? CARTOGRAPHY_STYLES[styleId].ink.primary : palette.ink
   ctx.lineWidth = Math.max(30, pixel)
   for (const item of layout.attachments) {
     if (isRoofAttachment(item.kind) !== roof) continue
     const face = layout.faces[item.edgeIndex]
     if (!face) continue
     ctx.save()
-    if (roof) drawRoofPiece(ctx, item, face, palette, monochrome)
+    if (roof) drawRoofPiece(ctx, item, face, palette, monochrome, pixel, styleId)
     else drawFacadePiece(ctx, item, face, palette, monochrome)
     ctx.restore()
   }
@@ -260,13 +460,372 @@ function drawTerraceGarden(ctx: Context, layout: BuildingDetailLayout, palette: 
     facePoint(entrance, width - side, rear - depth), facePoint(entrance, side, rear - depth)], monochrome ? palette.paper : lawn)
 }
 
+function drawIllustratedRoofPattern2D(ctx: Context, room: RoomV2, layout: BuildingDetailLayout,
+  palette: BuildingPalette2D, pixel: number, style: CartographyStyleRecipe) {
+  const { roof, profile } = layout
+  const ring = room.polygonMm
+  const tower = room.footprintKind === 'circle' ? room.tower : undefined
+  const roofStyle = style.roof
+  const ink = style.ink
+  const roomSeed = cartographyHash(room.id)
+  const wobbleMm = Math.min(44, Math.max(10, pixel * 0.85)) * ink.wobbleStrength
+  const courseW = Math.max(24, 0.85 * pixel)
+
+  if (tower && roof.style === 'spire') {
+    const { centerMm: center, radiusMm: radius } = tower
+    const phase = (tower.phaseDeg ?? 0) * Math.PI / 180
+
+    // Directional conical sunlit-vs-shaded wedges for instant 3D tower form
+    const wedges = 16
+    const wedgeStep = (2 * Math.PI) / wedges
+    for (let w = 0; w < wedges; w++) {
+      const a0 = w * wedgeStep
+      const a1 = a0 + wedgeStep + 0.01
+      const midA = (a0 + a1) * 0.5
+      const sunDot = (-Math.cos(midA) - Math.sin(midA)) * 0.7071
+      if (Math.abs(sunDot) < 0.06) continue
+      ctx.save()
+      ctx.beginPath()
+      ctx.moveTo(center.x, center.y)
+      ctx.arc(center.x, center.y, radius * 1.05, a0, a1)
+      ctx.closePath()
+      if (sunDot > 0) {
+        ctx.fillStyle = roofStyle.litSlopeTint
+        ctx.globalAlpha = roofStyle.litSlopeAlpha * (0.28 + sunDot * 0.85)
+      } else {
+        ctx.fillStyle = roofStyle.shadeSlopeTint
+        ctx.globalAlpha = roofStyle.shadeSlopeAlpha * (0.28 + (-sunDot) * 0.95)
+      }
+      ctx.fill()
+      ctx.restore()
+    }
+
+    // Concentric staggered shingle courses or radiating thatch straw ribs
+    const courses = Math.min(18, Math.max(3, Math.floor(radius / Math.max(210, 4.4 * pixel))))
+    ctx.strokeStyle = roofStyle.hatchColor
+    ctx.lineWidth = courseW
+    ctx.lineCap = 'round'
+    for (let i = 1; i <= courses; i++) {
+      const ringRadius = (i / courses) * radius
+      const prevRadius = ((i - 1) / courses) * radius
+      const columns = Math.max(6, 4 * Math.ceil(ringRadius / 310))
+      const step = (2 * Math.PI) / columns
+      ctx.beginPath()
+      for (let col = 0; col < columns; col++) {
+        const start = phase + (col + (i % 2) * 0.5) * step
+        const end = start + step * (roof.material === 'thatch' ? 0.78 : 0.90)
+        ctx.moveTo(center.x + Math.cos(start) * ringRadius, center.y + Math.sin(start) * ringRadius)
+        ctx.arc(center.x, center.y, ringRadius, start, end)
+        if (i > 1 && (roof.material === 'thatch' || (col + i) % 2 === 0)) {
+          const tickA = start + step * 0.45
+          const innerR = prevRadius + (ringRadius - prevRadius) * (roof.material === 'thatch' ? 0.1 : 0.25)
+          ctx.moveTo(center.x + Math.cos(tickA) * innerR, center.y + Math.sin(tickA) * innerR)
+          ctx.lineTo(center.x + Math.cos(tickA) * ringRadius, center.y + Math.sin(tickA) * ringRadius)
+        }
+      }
+      ctx.globalAlpha = i === courses ? 0.62 : 0.40
+      ctx.stroke()
+    }
+
+    // Subtle eave shadow halo around outer tower perimeter
+    ctx.save()
+    ctx.globalAlpha = 0.22
+    ctx.strokeStyle = roofStyle.shadeSlopeTint
+    ctx.lineWidth = Math.max(85, 2.2 * pixel)
+    ctx.beginPath()
+    ctx.arc(center.x, center.y, Math.max(10, radius - Math.max(40, pixel)), 0, 2 * Math.PI)
+    ctx.stroke()
+    ctx.restore()
+
+    // Ornate central pinnacle finial
+    ctx.globalAlpha = 1
+    drawRidgeFinial(ctx, center, Math.max(92, 2.5 * pixel), style, pixel)
+    return
+  }
+
+  if (roof.style === 'battlement' || roof.style === 'terrace' || roof.style === 'flat') {
+    if (roof.style !== 'battlement' && room.frontage?.terrace === 'garden') drawTerraceGarden(ctx, layout, palette, false)
+    if (roof.style === 'battlement') {
+      const walkDepth = 255
+      const recessDepth = 430
+      // Dark inner recess shadow beneath the parapet walkway
+      for (const face of layout.faces) {
+        fillPoly(ctx, [
+          facePoint(face, 0, -walkDepth),
+          facePoint(face, face.lengthMm, -walkDepth),
+          facePoint(face, face.lengthMm, -recessDepth),
+          facePoint(face, 0, -recessDepth),
+        ], roofStyle.shadeSlopeTint, 0.30)
+      }
+      // Dressed stone parapet walkway ring + paving joint ticks
+      for (const face of layout.faces) {
+        const strip = [
+          facePoint(face, 0, 0),
+          facePoint(face, face.lengthMm, 0),
+          facePoint(face, face.lengthMm, -walkDepth),
+          facePoint(face, 0, -walkDepth),
+        ]
+        fillPoly(ctx, strip, roofStyle.chimneyStone, 0.78)
+        strokeSeg(ctx, facePoint(face, 0, -walkDepth), facePoint(face, face.lengthMm, -walkDepth), ink.primary, courseW, 0.78)
+        const joints = Math.min(20, Math.max(2, Math.floor(face.lengthMm / 620)))
+        for (let j = 1; j < joints; j++) {
+          const along = (face.lengthMm * j) / joints
+          strokeSeg(ctx, facePoint(face, along, -20), facePoint(face, along, -walkDepth + 15), ink.soft, Math.max(18, 0.55 * pixel), 0.45)
+        }
+      }
+      // Alternating crenellation merlons with drop shadow, top highlight & masonry detail
+      ctx.strokeStyle = ink.primary
+      ctx.lineWidth = courseW
+      ctx.lineJoin = 'round'
+      for (const face of layout.faces) {
+        const count = Math.min(20, Math.max(1, Math.round(face.lengthMm / 850)))
+        for (let i = 0; i < count; i++) {
+          const t = face.lengthMm * (i + 0.5) / count
+          const half = Math.min(face.lengthMm / (count * 3.8), 185)
+          const merlon = [
+            facePoint(face, t - half),
+            facePoint(face, t + half),
+            facePoint(face, t + half, -245),
+            facePoint(face, t - half, -245),
+          ]
+          fillPoly(ctx, merlon.map(p => ({ x: p.x + 55, y: p.y + 65 })), roofStyle.shadeSlopeTint, 0.28)
+          path(ctx, merlon, roofStyle.chimneyStone)
+          strokeSeg(ctx, merlon[0], merlon[1], roofStyle.litSlopeTint, Math.max(20, 0.6 * pixel), 0.50)
+          if (half > 110) {
+            strokeSeg(ctx, facePoint(face, t, -20), facePoint(face, t, -225), ink.soft, Math.max(16, 0.45 * pixel), 0.42)
+          }
+        }
+      }
+    } else if (roof.style === 'terrace') {
+      for (const face of layout.faces) {
+        const strip = [
+          facePoint(face, 0, 0),
+          facePoint(face, face.lengthMm, 0),
+          facePoint(face, face.lengthMm, -165),
+          facePoint(face, 0, -165),
+        ]
+        fillPoly(ctx, strip, roofStyle.chimneyStone, 0.55)
+        strokeSeg(ctx, facePoint(face, 0, -165), facePoint(face, face.lengthMm, -165), ink.primary, courseW, 0.65)
+      }
+    } else {
+      // Subtle roof membrane seam lines on flat roofs
+      for (const face of layout.faces) {
+        strokeSeg(ctx, facePoint(face, 0, -110), facePoint(face, face.lengthMm, -110), roofStyle.hatchColor, Math.max(18, 0.6 * pixel), 0.25)
+      }
+    }
+    return
+  }
+
+  // Pitched roofs: gable, hip, saltbox, gambrel, polygonal spire
+  const mirrored = !!profile.mirroredX !== !!profile.mirroredY
+  const oriented = mirrored ? ring.toReversed() : ring
+  const a = oriented[0], b = oriented[1]
+  const dx = b.x - a.x, dy = b.y - a.y
+  const length = Math.hypot(dx, dy) || 1
+  const xAxis = { x: dx / length, y: dy / length }, yAxis = { x: -xAxis.y, y: xAxis.x }
+  const dot = (p: PointMm, axis: PointMm) => (p.x - a.x) * axis.x + (p.y - a.y) * axis.y
+  const xs = ring.map(p => dot(p, xAxis)), ys = ring.map(p => dot(p, yAxis))
+  const alongX = roof.ridgeAxis === 'auto' ? Math.max(...xs) - Math.min(...xs) >= Math.max(...ys) - Math.min(...ys) : roof.ridgeAxis === 'x'
+  const [u, v, us, vs] = alongX ? [xAxis, yAxis, xs, ys] : [yAxis, xAxis, ys, xs]
+  const [u0, u1, v0, v1] = [Math.min(...us), Math.max(...us), Math.min(...vs), Math.max(...vs)]
+  const at = (x: number, y: number) => ({ x: a.x + u.x * x + v.x * y, y: a.y + u.y * x + v.y * y })
+  const mid = (u0 + u1) / 2
+  const bias = roof.style === 'saltbox' ? profile.saltboxSide * (mirrored && !alongX ? -0.12 : 0.12) : 0
+  const ridge = v0 + (v1 - v0) * (0.5 + bias)
+  const inset = roof.style === 'hip' ? Math.min((u1 - u0) / 2, (v1 - v0) / 2) : 0
+  const low = at(u0 + inset, ridge), high = at(u1 - inset, ridge)
+  const ridgeHalf = Math.max(82, 1.85 * pixel)
+
+  if (roof.style === 'spire') {
+    const center = at(mid, ridge)
+    for (let i = 0; i < ring.length; i++) {
+      const p0 = ring[i], p1 = ring[(i + 1) % ring.length]
+      const mx = (p0.x + p1.x) * 0.5 - center.x
+      const my = (p0.y + p1.y) * 0.5 - center.y
+      const mLen = Math.hypot(mx, my) || 1
+      const sunDot = (-(mx / mLen) - (my / mLen)) * 0.7071
+      if (sunDot >= 0) {
+        fillPoly(ctx, [p0, p1, center], roofStyle.litSlopeTint, roofStyle.litSlopeAlpha * (0.35 + sunDot * 0.75))
+      } else {
+        fillPoly(ctx, [p0, p1, center], roofStyle.shadeSlopeTint, roofStyle.shadeSlopeAlpha * (0.35 + (-sunDot) * 0.85))
+      }
+      const steps = Math.min(10, Math.max(2, Math.floor(mLen / Math.max(260, 4.8 * pixel))))
+      for (let s = 1; s < steps; s++) {
+        const t = s / steps
+        const c0 = { x: center.x + (p0.x - center.x) * t, y: center.y + (p0.y - center.y) * t }
+        const c1 = { x: center.x + (p1.x - center.x) * t, y: center.y + (p1.y - center.y) * t }
+        strokeWobbledSeg(ctx, c0, c1, roofStyle.hatchColor, courseW * 0.85, 0.36, wobbleMm * 0.6, roomSeed ^ (i * 97 + s))
+      }
+    }
+    for (const point of ring) drawTimberBeam(ctx, point, center, ridgeHalf * 0.72, style, pixel)
+    drawRidgeFinial(ctx, center, Math.max(85, 2.2 * pixel), style, pixel)
+    return
+  }
+
+  // Sunlit slope vs cool shaded slope based on top-left sun (-0.707, -0.707)
+  const slope0Lit = (v.x + v.y) >= 0
+  const slope0 = [at(u0, v0), at(u1, v0), high, low]
+  const slope1 = [low, high, at(u1, v1), at(u0, v1)]
+  fillPoly(ctx, slope0Lit ? slope0 : slope1, roofStyle.litSlopeTint, Math.min(0.45, roofStyle.litSlopeAlpha * 1.18))
+  fillPoly(ctx, slope0Lit ? slope1 : slope0, roofStyle.shadeSlopeTint, Math.min(0.42, roofStyle.shadeSlopeAlpha * 1.42))
+
+  if (roof.style === 'hip' && inset > 1) {
+    const end0Sun = (u.x + u.y) * 0.7071
+    const end1Sun = (-u.x - u.y) * 0.7071
+    const hip0 = [at(u0, v0), low, at(u0, v1)]
+    const hip1 = [at(u1, v0), at(u1, v1), high]
+    fillPoly(
+      ctx,
+      hip0,
+      end0Sun >= 0 ? roofStyle.litSlopeTint : roofStyle.shadeSlopeTint,
+      (end0Sun >= 0 ? roofStyle.litSlopeAlpha : roofStyle.shadeSlopeAlpha) * (0.35 + Math.abs(end0Sun) * 0.75),
+    )
+    fillPoly(
+      ctx,
+      hip1,
+      end1Sun >= 0 ? roofStyle.litSlopeTint : roofStyle.shadeSlopeTint,
+      (end1Sun >= 0 ? roofStyle.litSlopeAlpha : roofStyle.shadeSlopeAlpha) * (0.35 + Math.abs(end1Sun) * 0.75),
+    )
+  }
+
+  // Hand-crafted roof material courses tailored to roof.material
+  const spanV = Math.max(1, v1 - v0)
+  const spanU = Math.max(1, u1 - u0)
+  const rows = Math.min(36, Math.max(4, Math.floor(spanV / Math.max(255, 4.4 * pixel))))
+  const rowStep = spanV / rows
+  const colStep = Math.max(270, 4.6 * pixel)
+  const cols = Math.min(44, Math.max(2, Math.floor(spanU / colStep)))
+  const cellU = spanU / cols
+
+  if (roof.material === 'thatch') {
+    // Organic wobbled thatch straw courses & down-slope bundled straw hatches
+    for (let r = 0; r < rows; r++) {
+      const y0 = v0 + r * rowStep
+      const isLitRow = slope0Lit ? (y0 + rowStep * 0.5) < ridge : (y0 + rowStep * 0.5) >= ridge
+      if (r > 0) {
+        strokeWobbledSeg(ctx, at(u0, y0), at(u1, y0), roofStyle.hatchColor, courseW * 0.9, 0.34, wobbleMm, roomSeed ^ (r * 31))
+      }
+      const strawCols = Math.min(64, Math.max(4, Math.floor(spanU / Math.max(150, 2.8 * pixel))))
+      for (let c = 0; c < strawCols; c++) {
+        const h = cartographyHash(roomSeed ^ (r * 137 + c * 29))
+        if (!isLitRow && (h & 3) === 3) continue
+        if (isLitRow && (h & 3) > 1) continue
+        const uPos = u0 + ((c + ((h >> 4) & 15) / 16) / strawCols) * spanU
+        const lenFrac = 0.52 + ((h >> 8) & 15) / 32
+        const slant = (((h >> 12) & 7) - 3.5) * 14
+        strokeSeg(
+          ctx,
+          at(uPos, y0 + rowStep * 0.08),
+          at(uPos + slant, y0 + rowStep * lenFrac),
+          isLitRow && (h & 7) === 0 ? roofStyle.litSlopeTint : roofStyle.hatchColor,
+          Math.max(16, 0.55 * pixel),
+          isLitRow ? 0.32 : 0.42,
+        )
+      }
+    }
+  } else if (roof.material === 'slate' || roof.material === 'stone') {
+    // Clean slate courses with deterministic subtle tonal variation on select slates
+    for (let r = 0; r < rows; r++) {
+      const y0 = v0 + r * rowStep
+      const y1 = y0 + rowStep
+      const stagger = (r % 2) * 0.5
+      for (let c = 0; c < cols; c++) {
+        const h = cartographyHash(roomSeed ^ (r * 131 + c * 17))
+        const tileU0 = Math.max(u0, u0 + (c + stagger - 0.5) * cellU)
+        const tileU1 = Math.min(u1, tileU0 + cellU)
+        if ((h % 9) === 0) {
+          fillPoly(ctx, [at(tileU0, y0), at(tileU1, y0), at(tileU1, y1), at(tileU0, y1)], roofStyle.litSlopeTint, 0.14)
+        } else if ((h % 9) === 1) {
+          fillPoly(ctx, [at(tileU0, y0), at(tileU1, y0), at(tileU1, y1), at(tileU0, y1)], roofStyle.shadeSlopeTint, 0.14)
+        }
+        if (tileU0 > u0 + 4) {
+          strokeSeg(ctx, at(tileU0, y0), at(tileU0, y1), roofStyle.hatchColor, courseW * 0.72, 0.30)
+        }
+      }
+      if (r > 0) {
+        strokeWobbledSeg(ctx, at(u0, y0), at(u1, y0), roofStyle.hatchColor, courseW * 0.9, 0.36, wobbleMm * 0.55, roomSeed ^ (r * 43))
+      }
+    }
+  } else {
+    // wood-shingle & terracotta: overlapping course lines with staggered tile/shingle notches
+    const isClay = roof.material === 'terracotta'
+    for (let r = 0; r < rows; r++) {
+      const y0 = v0 + r * rowStep
+      const y1 = y0 + rowStep
+      const isLitRow = slope0Lit ? (y0 + rowStep * 0.5) < ridge : (y0 + rowStep * 0.5) >= ridge
+      const stagger = (r % 2) * 0.5
+      if (r > 0) {
+        strokeWobbledSeg(ctx, at(u0, y0), at(u1, y0), roofStyle.hatchColor, courseW * 0.92, 0.38, wobbleMm * 0.75, roomSeed ^ (r * 53))
+      }
+      for (let c = 0; c < cols; c++) {
+        const h = cartographyHash(roomSeed ^ (r * 149 + c * 23))
+        const jitter = isClay ? 0 : (((h & 15) / 15) - 0.5) * cellU * 0.24
+        const notchU = u0 + (c + stagger) * cellU + jitter
+        if (notchU <= u0 + 12 || notchU >= u1 - 12) continue
+        if (!isClay && (h % 11) === 0) {
+          const nextU = Math.min(u1, notchU + cellU)
+          fillPoly(ctx, [at(notchU, y0), at(nextU, y0), at(nextU, y1), at(notchU, y1)], roofStyle.shadeSlopeTint, 0.12)
+        }
+        strokeSeg(ctx, at(notchU, y0), at(notchU, y1), roofStyle.hatchColor, courseW * 0.75, isClay ? 0.34 : 0.36)
+        if (isClay && isLitRow && (h & 3) === 0) {
+          strokeSeg(ctx, at(notchU + cellU * 0.22, y0 + rowStep * 0.18), at(notchU + cellU * 0.22, y1 - rowStep * 0.18),
+            roofStyle.litSlopeTint, Math.max(16, 0.5 * pixel), 0.26)
+        }
+      }
+    }
+  }
+
+  // Gambrel slope break moldings
+  if (roof.style === 'gambrel') {
+    for (const edge of [v0, v1]) {
+      const bend = (edge + ridge) * 0.5
+      drawTimberBeam(ctx, at(u0, bend), at(u1, bend), ridgeHalf * 0.55, style, pixel)
+    }
+  }
+
+  // Diagonal hip rafters
+  if (roof.style === 'hip') {
+    for (const end of [v0, v1]) {
+      drawTimberBeam(ctx, at(u0, end), low, ridgeHalf * 0.76, style, pixel)
+      drawTimberBeam(ctx, at(u1, end), high, ridgeHalf * 0.76, style, pixel)
+    }
+  }
+
+  // Subtle cast shadow strip immediately along shaded side of main ridge beam
+  const shadeSign = slope0Lit ? 1 : -1
+  strokeSeg(
+    ctx,
+    { x: low.x + v.x * shadeSign * ridgeHalf * 1.45, y: low.y + v.y * shadeSign * ridgeHalf * 1.45 },
+    { x: high.x + v.x * shadeSign * ridgeHalf * 1.45, y: high.y + v.y * shadeSign * ridgeHalf * 1.45 },
+    roofStyle.shadeSlopeTint,
+    ridgeHalf * 1.35,
+    0.26,
+  )
+
+  // Prominent raised timber ridge beam + capped end finials
+  drawTimberBeam(ctx, low, high, ridgeHalf, style, pixel)
+  if (Math.hypot(high.x - low.x, high.y - low.y) > ridgeHalf * 3) {
+    drawRidgeFinial(ctx, low, ridgeHalf * 1.15, style, pixel)
+    drawRidgeFinial(ctx, high, ridgeHalf * 1.15, style, pixel)
+  } else {
+    drawRidgeFinial(ctx, low, ridgeHalf * 1.25, style, pixel)
+  }
+}
+
 export function drawBuildingRoofPattern2D(ctx: Context, room: RoomV2, layout: BuildingDetailLayout,
-  palette: BuildingPalette2D, pixel: number, monochrome: boolean) {
+  palette: BuildingPalette2D, pixel: number, monochrome: boolean, styleId?: CartographyStyleId) {
   const { roof, profile } = layout
   const ring = room.polygonMm
   const tower = room.footprintKind === 'circle' ? room.tower : undefined
   ctx.save()
   ctx.clip()
+  if (styleId && styleId !== 'line-art' && !monochrome) {
+    drawIllustratedRoofPattern2D(ctx, room, layout, palette, pixel, CARTOGRAPHY_STYLES[styleId])
+    ctx.restore()
+    ctx.beginPath()
+    trace(ctx, ring, true)
+    return
+  }
   ctx.strokeStyle = palette.ink
   ctx.lineWidth = Math.max(32, pixel)
   if (tower && roof.style === 'spire') {

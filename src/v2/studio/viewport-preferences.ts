@@ -1,9 +1,18 @@
 export const controlPresets = { standard: '主流 3D 软件键位（防右键手势）', classic: '经典右键旋转' }
 export type ControlPreset = keyof typeof controlPresets
-export const planQualities = { vector: '极速矢量', 'ortho-balanced': '标准俯视', 'ortho-high': '最高画质俯视' }
+export const planQualities = {
+  vector: '2D 精绘',
+  sketch: '简明草图',
+  'ortho-balanced': '3D 流畅俯视',
+  'ortho-high': '3D 实景俯视',
+} as const
 export type PlanQuality = keyof typeof planQualities
 
-function preference<T extends string>(key: string, choices: Record<T, string>, fallback: T) {
+export function isOrthoPlanQuality(quality: PlanQuality | undefined): boolean {
+  return quality === 'ortho-balanced' || quality === 'ortho-high'
+}
+
+function preference<T extends string>(key: string, choices: Readonly<Record<T, string>>, fallback: T) {
   return {
     read(): T {
       try {

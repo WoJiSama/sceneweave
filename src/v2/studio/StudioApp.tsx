@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { WorldDocumentV2 } from '@sceneweave/core'
+import type { ArtStyle2D, WorldDocumentV2 } from '@sceneweave/core'
 import type { MiniaturePreset } from '@sceneweave/pack-miniatures'
 import type { createMiniatureLibrary, createProjectStorage, MapArchiveScope, MapDirectoryImportV2, MapLinkV2, MapLocationV2, StoredMiniature } from '@sceneweave/storage'
 import { readHomeMapDirectory, readHomeMiniatures, type HomeMiniatureSummary, type MapDirectoryV2, type MapSummaryV2 } from '@sceneweave/storage/home-index'
@@ -469,10 +469,10 @@ export function StudioApp() {
     })
   }, [open, prepareShowcase])
 
-  function createBlankMap(theme: BlankStarterKey, size: BlankMapSize, packId: CreationThemeId, containerId: string | null) {
+  function createBlankMap(theme: BlankStarterKey, size: BlankMapSize, packId: CreationThemeId, containerId: string | null, artStyle2D?: ArtStyle2D) {
     runHomeTask('正在加载地图引擎…', async () => {
       const { createBlankMapProject } = await loadCore()
-      const doc = createBlankMapProject({ ...size, theme, packId, name: blankNames[theme] })
+      const doc = createBlankMapProject({ ...size, theme, packId, ...(artStyle2D ? { artStyle2D } : {}), name: blankNames[theme] })
       await open(copyProject(doc), { containerId })
     })
   }
@@ -911,7 +911,7 @@ export function StudioApp() {
       onClose={closeHomeModal} onSelect={selectTokenPreset} />}
     {homeModal?.kind === 'new-map' && <Suspense fallback={<p className="sw-busy" role="status">正在打开新建地图…</p>}>
       <StudioNewMapModal entry={homeModal.entry} busyLabel={busyLabel} download={download} error={homeError} onClose={closeHomeModal}
-        onCreateBlank={(theme, size, packId) => createBlankMap(theme, size, packId, homeModal.containerId)}
+        onCreateBlank={(theme, size, packId, artStyle2D) => createBlankMap(theme, size, packId, homeModal.containerId, artStyle2D)}
         onCreateFromUnderlay={draft => createMapFromUnderlay(draft, homeModal.containerId)}
         onStartInn={(size, draft) => {
           const containerId = homeModal.containerId

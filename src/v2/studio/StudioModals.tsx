@@ -100,7 +100,7 @@ async function copyText(text: string): Promise<void> {
 
 export function StudioExportModal(props: StudioExportModalProps) {
   if (!props.open) return null
-  return <ExportDialog key={JSON.stringify([props.doc.id, props.activeFloorId, props.defaultAudience])} {...props} />
+  return <ExportDialog key={JSON.stringify([props.doc.id, props.activeFloorId, props.defaultAudience, props.defaultImageEngine])} {...props} />
 }
 
 export function useDocumentExtensionsReady(host: StudioExtensionHost, doc: WorldDocumentV2) {

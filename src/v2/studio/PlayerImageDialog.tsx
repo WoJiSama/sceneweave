@@ -28,8 +28,8 @@ export function RasterExportSettings({ options, onChange, canPad }: {
     <label className="sw-field"><span>渲染引擎</span>
       <select value={options.engine ?? 'vector'} onChange={event => onChange({ ...options,
         engine: event.currentTarget.value === 'ortho' ? 'ortho' : 'vector' })}>
-        <option value="vector">极速矢量</option>
-        <option value="ortho">高画质真实俯视（3D 同源）</option>
+        <option value="vector">2D 精绘插画</option>
+        <option value="ortho">3D 实景俯视</option>
       </select>
     </label>
     <label className="sw-field"><span>长边分辨率</span>
@@ -122,6 +122,7 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
       entranceOpeningId: labelMode !== 'none' && entranceList.some(entry => entry.id === entranceOpeningId) ? entranceOpeningId : undefined,
       showBuildingRoofs,
       surfaceTheme: 'light' as const,
+      ...(vectorStyle === 'map' ? { detailMode: 'illustrated' as const } : {}),
     },
     layout: {
       frame: decoratedFrame, title: title.trim(), north, scale,

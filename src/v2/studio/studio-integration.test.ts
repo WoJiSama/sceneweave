@@ -354,10 +354,10 @@ describe('Studio theme packs and prop catalog', () => {
     expect(WEATHERING_LEVELS.map(level => WEATHERING_LABELS[level])).toEqual(['整洁', '日常', '陈旧', '破败'])
   })
 
-  it('offers three creation themes and keeps old packs available for reading', () => {
-    expect(Object.keys(CREATION_THEME_LABELS)).toEqual(['fantasy-medieval', 'fairytale-riverside', 'modern-urban'])
+  it('offers fantasy creation themes and keeps modern and legacy packs available for reading', () => {
+    expect(Object.keys(CREATION_THEME_LABELS)).toEqual(['fantasy-medieval', 'fairytale-riverside'])
     expect(isCreationThemeId('fairytale-riverside')).toBe(true)
-    for (const id of ['cyberpunk-industrial', 'cthulhu-investigation', 'ocean-archipelago']) {
+    for (const id of ['modern-urban', 'cyberpunk-industrial', 'cthulhu-investigation', 'ocean-archipelago']) {
       expect(isCreationThemeId(id)).toBe(false)
       expect(isKnownStudioPackId(id)).toBe(true)
     }

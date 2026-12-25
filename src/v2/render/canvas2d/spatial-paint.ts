@@ -1,5 +1,6 @@
-import { escarpmentTrace, type BoundsMm, type EnclosureV2, type PointMm, type WorldViewV2 } from '@sceneweave/core'
-import { excavationWallSegments, geologyForView } from '@sceneweave/terrain'
+import { CARTOGRAPHY_STYLES, escarpmentTrace, type BoundsMm, type CartographyStyleId, type EnclosureV2, type PointMm, type WorldViewV2 } from '@sceneweave/core'
+import { excavationWallSegments, geologyForView, type mapLight } from '@sceneweave/terrain'
+import { drawCartographyCliff2D } from './cartography-surface.js'
 import type { PlanGroundResult } from './plan-ground.js'
 
 type Context = CanvasRenderingContext2D
@@ -44,7 +45,8 @@ function excludeDryInteriors(ctx: Context, view: WorldViewV2, visible: BoundsMm,
   }
 }
 
-function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?: PlanGroundResult) {
+function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?: PlanGroundResult,
+  cartography?: SpatialCartographyOptions) {
   const level = view.environment.globalWaterLevelMm
   if (level === undefined) return
   const cuts = view.excavations?.filter(item => item.floorId === view.floor.id && item.bottomElevationMm < level)
@@ -56,7 +58,10 @@ function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?
   const opacity = (height: number) => .22 + Math.min(.14,
     Math.max(0, level - height) / (view.environment.underwater?.depthFadeMm ?? 30000) * .14)
   ctx.save()
-  ctx.fillStyle = view.environment.underwater?.shallowColor ?? '#63d8da'
+  const defaultOcean = cartography?.illustrated && cartography.styleId === 'pen-parchment'
+    ? CARTOGRAPHY_STYLES['pen-parchment'].water.mid
+    : '#63d8da'
+  ctx.fillStyle = view.environment.underwater?.shallowColor ?? defaultOcean
   if (relief || view.floor.elevationMm < level) {
     ctx.save()
     ctx.globalAlpha = opacity(view.floor.elevationMm)
@@ -110,9 +115,15 @@ function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?
   ctx.restore()
 }
 
+export interface SpatialCartographyOptions {
+  readonly styleId: CartographyStyleId
+  readonly sun: ReturnType<typeof mapLight>
+  readonly illustrated: boolean
+}
+
 /** Draw below furniture, buildings, labels and the final opaque privacy pass. */
 export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number, color: boolean,
-  prepared?: PlanGroundResult | null) {
+  prepared?: PlanGroundResult | null, cartography?: SpatialCartographyOptions) {
   if (!view.excavations?.length && !view.escarpments?.length && !view.spatialReferences?.length && view.environment.globalWaterLevelMm === undefined) return
   ctx.save()
   for (const cut of view.excavations ?? []) {
@@ -129,8 +140,12 @@ export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: Boun
     }
   }
   ctx.globalAlpha = 1
-  if (color && prepared !== null) drawOcean(ctx, view, visible, prepared)
+  if (color && prepared !== null) drawOcean(ctx, view, visible, prepared, cartography)
   for (const cliff of view.escarpments ?? []) {
+    if (cartography?.illustrated && cartography.styleId !== 'line-art') {
+      drawCartographyCliff2D(ctx, cliff, cartography.styleId, pixel, cartography.sun, color)
+      continue
+    }
     const outline = escarpmentTrace(cliff)
     ctx.strokeStyle = color ? '#634635' : '#272522'
     ctx.lineWidth = Math.max(55, pixel * 1.5)

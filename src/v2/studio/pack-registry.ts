@@ -1,6 +1,8 @@
-import type { WeatheringLevel } from '@sceneweave/core'
+import type { FlagshipMapStyleId, MapStylePreset, WeatheringLevel } from '@sceneweave/core'
 import type { GeneratorPackId } from '@sceneweave/generators'
 import type { ThreeThemePack } from '@sceneweave/render-three'
+
+export type { FlagshipMapStyleId, MapStylePreset }
 
 export const STUDIO_PACK_LABELS = {
   'fantasy-medieval': '中世纪',
@@ -14,7 +16,6 @@ export const STUDIO_PACK_LABELS = {
 export const CREATION_THEME_LABELS = {
   'fantasy-medieval': STUDIO_PACK_LABELS['fantasy-medieval'],
   'fairytale-riverside': STUDIO_PACK_LABELS['fairytale-riverside'],
-  'modern-urban': STUDIO_PACK_LABELS['modern-urban'],
 } as const
 
 export type CreationThemeId = keyof typeof CREATION_THEME_LABELS

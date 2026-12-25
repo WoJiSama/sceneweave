@@ -4,7 +4,7 @@ import {
 } from 'lucide-react'
 import type { Audience, CameraViewpointV2, FloorCompositionV2, Id, RoofMode } from '@sceneweave/core'
 import type { StudioViewMode } from '../studio-types.js'
-import { planQualities, type PlanQuality } from '../viewport-preferences.js'
+import { isOrthoPlanQuality, planQualities, type PlanQuality } from '../viewport-preferences.js'
 
 export type ActiveViewport = Exclude<StudioViewMode, 'split'>
 
@@ -85,8 +85,8 @@ export function ViewportRail(props: ViewportRailProps) {
     <div className="sw-ws-rail-body" id={controlsId}>
       {viewport === '2d' ? <div className="sw-ws-rail-controls" role="group" aria-label="2D 视口">
         {props.onPlanQualityChange && <select className="sw-ws-story sw-plan-quality" aria-label="2D 画质"
-          value={viewMode === 'split' ? 'vector' : props.planQuality}
-          title={viewMode === 'split' ? '分屏使用矢量底图，切回平面恢复俯视画质' : '2D 画质'}
+          value={viewMode === 'split' ? (props.planQuality === 'sketch' ? 'sketch' : 'vector') : props.planQuality}
+          title={viewMode === 'split' ? '分屏使用 2D 平面底图，切回平面恢复俯视画质' : '2D 画质'}
           disabled={viewMode === 'split'}
           onChange={event => props.onPlanQualityChange?.(event.currentTarget.value as PlanQuality)}>
           {Object.entries(planQualities).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -104,7 +104,7 @@ export function ViewportRail(props: ViewportRailProps) {
           aria-pressed={showGrid} onClick={() => props.onGridChange(!showGrid)}>
           <Grid2X2 size={15} aria-hidden="true" />格线
         </button>
-        {viewMode === '2d' && props.planQuality && props.planQuality !== 'vector' ? <>
+        {viewMode === '2d' && isOrthoPlanQuality(props.planQuality) ? <>
           <select className="sw-ws-story" aria-label="俯视屋顶" value={roofMode}
             onChange={event => onRoofModeChange(event.currentTarget.value as RoofMode)}>
             {roofModes.map(([mode, label]) => <option value={mode} key={mode}>{label}</option>)}

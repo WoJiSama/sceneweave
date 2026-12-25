@@ -617,7 +617,7 @@ test('switches creation themes and 3D quality, and docks the editor drawer on mo
         .getByRole('button', { name: '确认切换', exact: true }).click()
       await expect(theme.locator('option:checked')).toHaveText(label)
     }
-    const themeNames = ['中世纪', '童话', '现代']
+    const themeNames = ['中世纪', '童话']
     await expect.poll(async () => (await theme.locator('option').allTextContents()).sort()).toEqual(themeNames.sort())
     await switchTheme('童话')
     expect(packRequests(), 'Theme packs requested by Home or 2D').toEqual([])
@@ -641,7 +641,7 @@ test('switches creation themes and 3D quality, and docks the editor drawer on mo
     const quality = page.getByRole('group', { name: '3D 画质档位' })
     await quality.getByRole('button', { name: '流畅模式' }).click()
     await expect.poll(async () => (await readMetrics())?.quality, { timeout: threeReadyTimeout }).toBe('balanced')
-    for (const [id, label] of [['modern-urban', '现代'], ['fantasy-medieval', '中世纪']]) {
+    for (const [id, label] of [['fantasy-medieval', '中世纪']]) {
       await switchTheme(label)
       await expect.poll(packRequests).toContain(id)
       await expect(page.locator('.sw-viewport-3d')).toHaveAttribute('data-preparing', 'false', { timeout: threeReadyTimeout })
