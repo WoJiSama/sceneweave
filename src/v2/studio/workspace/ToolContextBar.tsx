@@ -115,7 +115,7 @@ export function ToolContextBar(props: ToolContextBarProps) {
     </div>
     {(mode === 'drawingParams' || mode === 'activeDraft') && drawingParams &&
       <DrawingConstraints params={drawingParams} menus={props.menus} drafting={mode === 'activeDraft'} />}
-    {mode !== 'player' && layout === 'canvas' &&
+    {mode !== 'player' && mode !== 'previewingGeneration' && layout === 'canvas' &&
       <button type="button" className="sw-ws-button sw-ws-settings" aria-label="全部设置" title="全部设置" onClick={props.onOpenSettings}>
         <Settings2 size={15} aria-hidden="true" /><span>全部设置</span>
       </button>}

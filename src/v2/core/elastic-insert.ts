@@ -2,6 +2,7 @@ import polygonClipping, { type Polygon } from 'polygon-clipping'
 import { boundsOfPointsMm, ringsOverlap, wallsConflict } from './assembly-geometry.js'
 import { createPublicSegmentClipper, filterWorldForAudience, pointInPolygonMm, pointInResolvedMask } from './audience.js'
 import { mapBuildingOverridePositions } from './building-attributes.js'
+import { districtGround, seamIntact } from './district.js'
 import { polygonAreaTwiceBigInt, signedTwiceAreaBigInt } from './district-geometry.js'
 import { cleanPointsMm, isSimplePolylineMm, isSimpleRingMm, roundPointMm } from './drawing.js'
 import { expandedBoundsMm } from './floor-bounds.js'
@@ -419,7 +420,12 @@ function boundaryContacts(view: WorldViewV2, ring: PointMm[]) {
         if (hit.length !== 1) continue
         const exterior = turn(a, b, c) * BigInt(winding) < 0n ? c : turn(a, b, d) * BigInt(winding) < 0n ? d : undefined
         if (!exterior) continue
-        const pointMm = roundPointMm(at(a, b, hit[0]))
+        const junction = at(a, b, hit[0])
+        const pointMm = roundPointMm(junction)
+        const hasPublicApproach = clip(junction, exterior).some(([p, q]) =>
+          Math.hypot(p.x - junction.x, p.y - junction.y) <= 1e-6
+          && Math.hypot(p.x - q.x, p.y - q.y) > 1e-6 && !masked(at(p, q, 0.5)))
+        if (!hasPublicApproach) continue
         const key = JSON.stringify([road.id, side, pointMm])
         if (seen.has(key) || masked(pointMm)) continue
         seen.add(key)
@@ -433,9 +439,9 @@ function boundaryContacts(view: WorldViewV2, ring: PointMm[]) {
   return { ports, material }
 }
 
-/** 空腔环按正侧递增链、负侧递减链排列，与 planElasticInsert 返回值一致。 */
+/** 插块按两条等长链区分推挤侧。普通嫁接环只依赖接触点和朝内法线。 */
 export function extractPublicBoundaryPorts(doc: WorldDocumentV2, floorId: Id, cavityPolygonMm: PointMm[]): BoundaryPort[] {
-  if (cavityPolygonMm.length % 2 || !cavityPolygonMm.every(safe) || !isSimpleRingMm(cavityPolygonMm, 0)) return []
+  if (!cavityPolygonMm.every(safe) || !isSimpleRingMm(cavityPolygonMm, 0)) return []
   return boundaryContacts(filterWorldForAudience(doc, 'player', floorId), cavityPolygonMm).ports
 }
 
@@ -599,6 +605,11 @@ function collectMotion(doc: WorldDocumentV2, request: ElasticInsertRequest, s: S
     }
   }
   for (const district of districts) {
+    if (district.domain?.kind === 'outline') {
+      const shift = delta(s, locateRing(s, district.domain.polygonMm))
+      if (shift === undefined) return conflict(district.areaId)
+      shifts.set(district.areaId, shift)
+    }
     for (const member of district.members) connect(district.areaId, member.entityId)
     if (!district.roadId) continue
     if (!roads.has(district.roadId)) connect(district.areaId, district.roadId)
@@ -712,6 +723,11 @@ function applyMotion(doc: WorldDocumentV2, s: Strip, motion: Motion, floorId: Id
     if (!shifts.get(district.areaId)) continue
     const shift = translate(district.areaId)
     district.anchorMm = shift(district.anchorMm)
+    if (district.domain?.kind === 'outline') district.domain.polygonMm = district.domain.polygonMm.map(shift)
+    for (const m of district.members) {
+      if (m.clearedAnchorMm) m.clearedAnchorMm = shift(m.clearedAnchorMm)
+      if (m.seamEdgeMm) m.seamEdgeMm = [shift(m.seamEdgeMm[0]), shift(m.seamEdgeMm[1])]
+    }
     if (district.roadAnchorMm) district.roadAnchorMm = shift(district.roadAnchorMm)
   }
   for (const group of next.assemblies ?? []) {
@@ -723,6 +739,38 @@ function applyMotion(doc: WorldDocumentV2, s: Strip, motion: Motion, floorId: Id
     if (offsets.size === 1 && !offsets.has(undefined)) stroke.pointsMm = stroke.pointsMm.map(move(s.axis, [...offsets][0]!))
   }
   return next
+}
+
+function checkRoadExtensions(before: WorldDocumentV2, doc: WorldDocumentV2, floorId: Id, motion: Motion, s: Strip): Rejection | undefined {
+  if (!motion.roads.size) return
+  const here = (item: { floorId: Id }) => item.floorId === floorId
+  const hosts = [
+    ...doc.rooms.filter(here).map(item => ({ id: item.id, ring: item.polygonMm })),
+    ...doc.privacyMasks.filter(here).map(item => ({ id: item.id, ring: item.polygonMm })),
+    ...doc.props.filter(here).map(item => ({ id: item.id, ring: footprint(doc, item) })),
+    ...doc.walls.filter(here).map(wall => {
+      const { startMm: a, endMm: b, thicknessMm } = wall
+      return { id: wall.id, ring: box(at(a, b, 0.5), Math.hypot(b.x - a.x, b.y - a.y), thicknessMm,
+        Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI) }
+    }),
+  ]
+  const polygon = (points: PointMm[]): Polygon => [points.map(({ x, y }) => [x, y])]
+  for (const road of doc.paths.filter(item => motion.roads.has(item.id))) {
+    const ring = deck(road), original = deck(before.paths.find(item => item.id === road.id)!)
+    const addedByShift = new Map<number, ReturnType<typeof polygonClipping.difference>>()
+    for (const host of hosts) {
+      if (!ringsOverlap(ring, host.ring)) continue
+      const shift = motion.shifts.get(host.id) ?? 0
+      if (!addedByShift.has(shift)) {
+        const translated = original.map(point => ({ ...point, [s.axis]: point[s.axis] + shift }))
+        addedByShift.set(shift, polygonClipping.difference(polygon(ring), polygon(translated)))
+      }
+      const added = addedByShift.get(shift)!
+      if (added.length && polygonClipping.intersection(added, polygon(host.ring)).length) {
+        return reject('post-move-collision', '道路续接会增加与墙体、遮罩或物件的重叠。', road.id, host.id)
+      }
+    }
+  }
 }
 
 function collision(doc: WorldDocumentV2, floorId: Id, motion: Motion, s: Strip): Rejection | undefined {
@@ -753,6 +801,7 @@ function collision(doc: WorldDocumentV2, floorId: Id, motion: Motion, s: Strip):
       if (b.bounds.y >= a.bounds.y + a.bounds.height || a.bounds.y >= b.bounds.y + b.bounds.height) continue
       if (offset(a.id) === offset(b.id) && !motion.roads.has(a.id) && !motion.roads.has(b.id)) continue
       if (a.kind === 'path' || b.kind === 'path') {
+        if (motion.roads.has(a.id) || motion.roads.has(b.id)) continue
         // 水路交叉由派生桥梁护栏检查，不把路口当成建筑碰撞。
         const other = a.kind === 'path' ? b : a
         if (other.kind !== 'room' && other.kind !== 'mask') continue
@@ -812,10 +861,18 @@ function publicBounds(view: WorldViewV2, motion: Motion, cavity: PointMm[]) {
   return expandedBoundsMm(view.floor.boundsMm, [{ x, y }, { x: x + width, y: y + height }])
 }
 
+/** Recheck after the injected filler adds connecting roads or houses. */
+export function checkCavityRelations(before: WorldDocumentV2, after: WorldDocumentV2, floorId: Id) {
+  if (!after.relations?.enabled || (before.paths === after.paths && before.rooms === after.rooms)) return
+  const previous = new Set([...before.rooms, ...before.paths, ...before.terrainAreas].map(item => item.id))
+  const additions = new Set([...after.rooms, ...after.paths, ...after.terrainAreas].map(item => item.id).filter(id => !previous.has(id)))
+  return changedRelation(filterWorldForAudience(before, 'player', floorId), filterWorldForAudience(after, 'player', floorId), additions)
+}
+
 const areaOf = (bounds: ElasticScopeBoundsMm) => BigInt(bounds.width) * BigInt(bounds.height)
 
 /** 只构造一次最终世界。调用者可用 WorldStore.replaceDocument 单步提交整个计划。 */
-export function planElasticInsert(doc: WorldDocumentV2, request: ElasticInsertRequest): ElasticInsertResult {
+export function planElasticInsert(doc: WorldDocumentV2, request: ElasticInsertRequest, reserved?: ReadonlySet<Id>): ElasticInsertResult {
   const { floorId } = request
   const floor = doc.floors.find(f => f.id === floorId)
   if (!floor) return reject('invalid-floor', '找不到要插块的楼层。', floorId)
@@ -825,11 +882,11 @@ export function planElasticInsert(doc: WorldDocumentV2, request: ElasticInsertRe
   if (blocked) return blocked
 
   try {
-    const allocate = createWorldIdAllocator(doc)
+    const allocate = createWorldIdAllocator(doc, reserved)
     const motion = collectMotion(doc, request, strip, allocate)
     if ('ok' in motion) return motion
     const next = applyMotion(doc, strip, motion, floorId)
-    const hit = collision(next, floorId, motion, strip)
+    const hit = checkRoadExtensions(doc, next, floorId, motion, strip) ?? collision(next, floorId, motion, strip)
     if (hit) return hit
 
     // filterWorldForAudience 在隐私投影后调用 resolveWorldRelations，含未揭示暗门的占位信息。
@@ -839,6 +896,17 @@ export function planElasticInsert(doc: WorldDocumentV2, request: ElasticInsertRe
     const { ports, material } = boundaryContacts(moved, strip.cavity)
     const target = next.floors.find(f => f.id === floorId)!
     if (moved.floor.id === floorId) target.boundsMm = publicBounds(moved, motion, request.fillCompatibleGround === false ? [] : strip.cavity)
+    for (const district of next.districts ?? []) {
+      if (district.floorId !== floorId || !district.members.some(member => member.seamHeld)) continue
+      const area = districtGround(next, district)
+      if (!area) continue
+      for (const member of district.members) {
+        if (member.seamEdgeMm && !seamIntact(next, area, member.seamEdgeMm)) {
+          delete member.seamHeld
+          delete member.seamEdgeMm
+        }
+      }
+    }
     let cavityGroundId: Id | undefined
     if (request.fillCompatibleGround !== false) {
       cavityGroundId = allocate('elastic-ground')

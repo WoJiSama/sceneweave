@@ -33,7 +33,12 @@ import {
   type ResizeRoundTowerPatch,
   type StretchRoomEdgeOptions,
 } from './building-transforms.js'
-import { refreshDistricts, trackDistrictEdits, translateDistrict, type DistrictEdit, type DistrictPlanner } from './district.js'
+import { planDistrictBrush, planElasticStrip, planMergeDistricts, planSplitDistrict, planTransferDistrictRegion,
+  type DistrictBrushMode, type DistrictDependencies, type DistrictRejection, type ElasticCavityFiller,
+  type ElasticCavityFillOptions, type MergeDistrictOptions, type TransferDistrictOptions } from './district-ops.js'
+import type { ElasticInsertRequest } from './elastic-insert.js'
+import { planStructureGraft, type StructureGraftRequest } from './structure-graft.js'
+import { districtGround, seamIntact, refreshDistricts, trackDistrictEdits, translateDistrict, type DistrictEdit, type DistrictPlanner } from './district.js'
 import { cleanPointsMm, isSimpleRingMm, MIN_POLYGON_AREA_MM2, roundPointMm, translatePointMm } from './drawing.js'
 import { isSafeExtensionId, resolveExtensionRegistry, type ExtensionOptions, type ExtensionRegistry } from './extensions.js'
 import { expandedBoundsMm, previewFloorExpansion, type FloorExpansionMm } from './floor-bounds.js'
@@ -373,6 +378,7 @@ const previewSource = Symbol('previewSource')
 type WorldStoreOptions = ExtensionOptions & {
   readonly [previewSource]?: WorldStore
   readonly districtPlanner?: DistrictPlanner
+  readonly elasticCavityFiller?: ElasticCavityFiller
   /** Grow floor bounds atomically with drawing edits in the studio. */
   readonly expandFloorBounds?: boolean
   /** Loader-only snapshot for one reversible automatic geometry migration. */
@@ -442,6 +448,7 @@ function translateEntity<T extends MovableEntity>(doc: WorldDocumentV2, entity: 
 
 export class WorldStore {
   private districtPlanner?: DistrictPlanner
+  private elasticCavityFiller?: ElasticCavityFiller
   private linkedDoors: ReadonlySet<Id> = new Set()
   private readonly collectionLocks = new Set<{ keys: ReadonlySet<LayerCollection>; blocked?: (key: LayerCollection) => void }>()
   private readonly history: UndoStack<WorldDocumentV2>
@@ -453,6 +460,7 @@ export class WorldStore {
 
   constructor(doc: WorldDocumentV2, options?: WorldStoreOptions) {
     this.districtPlanner = options?.districtPlanner
+    this.elasticCavityFiller = options?.elasticCavityFiller
     this.extensionRegistry = resolveExtensionRegistry(options)
     this.expandFloorBounds = options?.expandFloorBounds === true
     const source = options?.[previewSource]
@@ -489,7 +497,8 @@ export class WorldStore {
   previewCommand(command: (draft: WorldStore) => boolean): { doc: WorldDocumentV2 } | { error: string } {
     const draft = new WorldStore(this.getSnapshot(), {
       [previewSource]: this,
-      districtPlanner: this.districtPlanner, expandFloorBounds: this.expandFloorBounds, extensions: this.extensionRegistry,
+      districtPlanner: this.districtPlanner, elasticCavityFiller: this.elasticCavityFiller,
+      expandFloorBounds: this.expandFloorBounds, extensions: this.extensionRegistry,
     })
     for (const { keys } of this.collectionLocks) draft.bindCollectionLocks([...keys])
     draft.linkedDoors = this.linkedDoors
@@ -687,6 +696,90 @@ export class WorldStore {
     return !needed.size || this.failFalse('请先解除门的地图关联，再执行此操作。')
   }
 
+  bindElasticCavityFiller(filler: ElasticCavityFiller) {
+    const previous = this.elasticCavityFiller
+    this.elasticCavityFiller = filler
+    return () => { if (this.elasticCavityFiller === filler) this.elasticCavityFiller = previous }
+  }
+
+  /** Use the same locks, linked doors, spatial inference and schema for previews and commits. */
+  private districtOperation<T extends { ok: true; doc: WorldDocumentV2 } | DistrictRejection>(
+    preview: boolean, input: unknown, plan: (doc: WorldDocumentV2, deps: DistrictDependencies) => T,
+  ): Extract<T, { ok: true }> | DistrictRejection {
+    let proposal: T | undefined
+    const apply = (store: WorldStore) => store.change(input, doc => {
+      proposal = plan(doc, { reserved: store.reservedIds, planner: store.districtPlanner, filler: store.elasticCavityFiller })
+      if (!proposal.ok) return store.fail(proposal.reason)
+      return proposal.doc
+    }, true, true)
+    const result = preview ? this.previewCommand(apply) : apply(this)
+      ? { doc: this.getSnapshot() } : { error: this.lastError ?? '分区没有变化。' }
+    if (proposal && !proposal.ok) return proposal as DistrictRejection
+    if ('error' in result) return { ok: false, reason: result.error }
+    return { ...proposal, doc: result.doc } as Extract<T, { ok: true }>
+  }
+
+  previewSplitDistrict(areaId: Id, curve: PointMm[]) {
+    return this.districtOperation(true, curve, (doc, deps) => planSplitDistrict(doc, areaId, curve, deps))
+  }
+
+  splitDistrict(areaId: Id, curve: PointMm[]) {
+    return this.districtOperation(false, curve, (doc, deps) => planSplitDistrict(doc, areaId, curve, deps)).ok
+  }
+
+  previewMergeDistricts(a: Id, b: Id, options: MergeDistrictOptions = {}) {
+    return this.districtOperation(true, options, (doc, deps) => planMergeDistricts(doc, a, b, options, deps))
+  }
+
+  mergeDistricts(a: Id, b: Id, options: MergeDistrictOptions = {}) {
+    return this.districtOperation(false, options, (doc, deps) => planMergeDistricts(doc, a, b, options, deps)).ok
+  }
+
+  previewTransferDistrictRegion(a: Id, b: Id, lasso: PointMm[], options: TransferDistrictOptions = {}) {
+    return this.districtOperation(true, [lasso, options], (doc, deps) => planTransferDistrictRegion(doc, a, b, lasso, options, deps))
+  }
+
+  transferDistrictRegion(a: Id, b: Id, lasso: PointMm[], options: TransferDistrictOptions = {}) {
+    return this.districtOperation(false, [lasso, options], (doc, deps) => planTransferDistrictRegion(doc, a, b, lasso, options, deps)).ok
+  }
+
+  previewElasticInsertStrip(request: ElasticInsertRequest, options: ElasticCavityFillOptions = {}) {
+    return this.districtOperation(true, [request, options], (doc, deps) => planElasticStrip(doc, request, options, deps))
+  }
+
+  elasticInsertStrip(request: ElasticInsertRequest, options: ElasticCavityFillOptions = {}) {
+    return this.districtOperation(false, [request, options], (doc, deps) => planElasticStrip(doc, request, options, deps)).ok
+  }
+
+  previewStructureGraft(request: StructureGraftRequest) {
+    return this.districtOperation(true, request, doc => planStructureGraft(doc, request))
+  }
+
+  graftStructure(request: StructureGraftRequest) {
+    return this.districtOperation(false, request, doc => planStructureGraft(doc, request)).ok
+  }
+
+  previewDistrictBrush(areaId: Id, center: PointMm | PointMm[], radiusMm: number, mode: DistrictBrushMode) {
+    const points = Array.isArray(center) ? center : [center]
+    return this.districtOperation(true, points, (doc, deps) => planDistrictBrush(doc, areaId, points, radiusMm, mode, deps))
+  }
+
+  applyDistrictBrush(areaId: Id, center: PointMm | PointMm[], radiusMm: number, mode: DistrictBrushMode) {
+    const points = Array.isArray(center) ? center : [center]
+    return this.districtOperation(false, points, (doc, deps) => planDistrictBrush(doc, areaId, points, radiusMm, mode, deps)).ok
+  }
+
+  private refreshSeparatedSeams(next: WorldDocumentV2) {
+    for (const d of next.districts ?? []) {
+      const area = districtGround(next, d)
+      if (area && d.members.some(m => m.seamEdgeMm && !seamIntact(next, area, m.seamEdgeMm))) {
+        if (!this.districtPlanner) throw new Error('切缝分离需要地区规划器。')
+        next = this.districtPlanner(next, d, this.reservedIds)
+      }
+    }
+    return next
+  }
+
   bindDistrictPlanner(planner: DistrictPlanner) {
     const previous = this.districtPlanner
     this.districtPlanner = planner
@@ -744,7 +837,7 @@ export class WorldStore {
     if (!this.districtPlanner) throw new Error('地区规划器尚未就绪。')
     assertSafeJsonKeys(edit)
     const before = this.getSnapshot()
-    const next = this.districtPlanner(before, edit, this.reservedIds)
+    const next = this.refreshSeparatedSeams(this.districtPlanner(before, edit, this.reservedIds))
     if (!preservesLockedEntities(before, next)) throw new Error('地区内有已锁定的图层。')
     return next
   }
@@ -755,9 +848,9 @@ export class WorldStore {
 
   freezeDistrict(areaId: Id): boolean {
     return this.change(areaId, doc => {
-      const area = doc.terrainAreas.find(a => a.id === areaId)
-      if (!area || isLayerLocked(doc, area.layerId) || !doc.districts?.some(d => d.areaId === areaId)) return null
-      return { ...doc, districts: doc.districts.filter(d => d.areaId !== areaId) }
+      const district = doc.districts?.find(d => d.areaId === areaId)
+      if (!district || isLayerLocked(doc, districtGround(doc, district)?.layerId)) return null
+      return { ...doc, districts: doc.districts!.filter(d => d.areaId !== areaId) }
     })
   }
 
@@ -1957,7 +2050,7 @@ export class WorldStore {
           return this.encloseFloorPoints(shifted, moved.floorId, points)
         }
       }
-      const next = district ? translateDistrict(shifted, district, offset) : shifted
+      const next = district ? this.refreshSeparatedSeams(translateDistrict(shifted, district, offset)) : shifted
       return key === 'privacyMasks' ? next
         : this.encloseFloorPoints(next, moved.floorId, 'centerlineMm' in moved ? moved.centerlineMm : moved.polygonMm)
     })

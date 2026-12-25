@@ -3,7 +3,7 @@ import {
   Mountain, MousePointer2, NotebookPen, Route, SprayCan, Square, SquareDashed, Waves, type LucideIcon,
 } from 'lucide-react'
 import type { DistrictV2, Id } from '@sceneweave/core'
-import type { Tool2D } from '@sceneweave/render-canvas2d'
+import type { DistrictEditOverlay, Tool2D } from '@sceneweave/render-canvas2d'
 
 /** UI session state only. Several intents share the same underlying canvas tool. */
 export type WorkspaceIntent =
@@ -13,6 +13,17 @@ export type WorkspaceIntent =
   | { kind: 'editDistrict'; areaId: Id }
   | { kind: 'fill'; targetKind?: 'ground' | 'room' | 'road' }
   | { kind: 'placeAssembly' }
+
+export const WORKSPACE_DISTRICT_INSERT_LABEL = '弹性插块'
+
+export const WORKSPACE_DISTRICT_OPERATIONS = [
+  { mode: 'split', label: '切分' },
+  { mode: 'merge', label: '合并' },
+  { mode: 'transfer', label: '划转' },
+  { mode: 'erase', label: '擦除画笔' },
+  { mode: 'restore', label: '恢复画笔' },
+  { mode: 'graft', label: '结构嫁接' },
+] as const satisfies readonly { mode: Exclude<DistrictEditOverlay['mode'], 'insert'>; label: string }[]
 
 export const WORKSPACE_DISTRICT_ACTIONS = [
   { label: '画分区', intent: { kind: 'drawDistrict', districtKind: 'meadow' } },

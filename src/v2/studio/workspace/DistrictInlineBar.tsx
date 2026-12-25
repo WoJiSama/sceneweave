@@ -1,6 +1,7 @@
 import type { DistrictV2, Id } from '@sceneweave/core'
 import type { DrawShapeMode } from '@sceneweave/render-canvas2d'
-import { WORKSPACE_DISTRICT_ACTIONS, type WorkspaceIntent } from './tool-registry.js'
+import type { DistrictMode } from '../district-session.js'
+import { WORKSPACE_DISTRICT_ACTIONS, WORKSPACE_DISTRICT_INSERT_LABEL, WORKSPACE_DISTRICT_OPERATIONS, type WorkspaceIntent } from './tool-registry.js'
 
 type ForestRole = NonNullable<Extract<WorkspaceIntent, { kind: 'drawDistrict' }>['forestRole']>
 type DistrictShape = Extract<DrawShapeMode, 'rect' | 'polygon' | 'freehand'>
@@ -32,16 +33,21 @@ export type DistrictInlineBarProps = {
   onDetach: () => void
   onMakePattern: () => void
   onSwitchPattern: () => void
+  onOperation?: (mode: Exclude<DistrictMode, 'insert'>) => void
+  canGraft?: boolean
+  activeOperation?: DistrictMode
 })
 
 const purposes = [['meadow', '草地'], ['forest', '森林'], ['village', '住宅区']] as const
 const shapes = [['rect', '矩形'], ['polygon', '多边形'], ['freehand', '手绘']] as const
 const forestRoles = [['backdrop', '背景景观'], ['solid', '实体阻挡']] as const
 
-export function DistrictActions({ onIntent }: { onIntent: (intent: WorkspaceIntent) => void }) {
+export function DistrictActions({ onIntent, onInsert }: { onIntent: (intent: WorkspaceIntent) => void; onInsert?: () => void }) {
   return <div className="sw-ws-segments" data-category="districts" role="group" aria-label="分区填充">
     {WORKSPACE_DISTRICT_ACTIONS.map(action => <button key={action.label} type="button"
       onClick={() => onIntent(action.intent)}>{action.label}</button>)}
+    {onInsert && <button type="button" className="sw-ws-district-launch" data-district-action="insert"
+      onClick={onInsert}>{WORKSPACE_DISTRICT_INSERT_LABEL}</button>}
   </div>
 }
 
@@ -50,6 +56,11 @@ export function DistrictInlineBar(props: DistrictInlineBarProps) {
   return <div className="sw-ws-district" role="group" data-category="districts" data-mode={props.mode}
     aria-label={props.mode === 'draw' ? '画分区' : '编辑分区'}>
     <fieldset disabled={props.disabled}>
+      {props.mode === 'edit' && props.onOperation && <div className="sw-ws-segments" role="group" aria-label="分区剪拼">
+        {WORKSPACE_DISTRICT_OPERATIONS.filter(operation => operation.mode !== 'graft' || props.canGraft).map(operation =>
+          <button key={operation.mode} type="button" data-district-action={operation.mode} aria-pressed={props.activeOperation === operation.mode}
+            onClick={() => props.onOperation?.(operation.mode)}>{operation.label}</button>)}
+      </div>}
       <div className="sw-ws-segments" role="group" aria-label="分区用途">
         {purposes.map(([value, label]) => <button type="button" key={value} aria-pressed={kind === value}
           onClick={() => props.onChange({ kind: value })}>{label}</button>)}

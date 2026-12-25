@@ -5,15 +5,68 @@ import { translatePointMm } from './drawing.js'
 import { getTokenFootprintMm } from './map-token.js'
 import { sameJsonValue } from './safe-json.js'
 import { getTacticalGrid } from './tactical-grid.js'
-import type { DistrictV2, Id, PathV2, PointMm, RoofSpecV2, StreetPatternV2, WallV2, WorldDocumentV2 } from './world.js'
+import type { DistrictMemberV2, TerrainAreaV2, DistrictV2, Id, PathV2, PointMm, PropV2, RoofSpecV2, StreetPatternV2, WallV2, WorldDocumentV2 } from './world.js'
+
+/** Older maps encoded forest role only in the canopy. Imported members retain their own semantics. */
+export function districtForestRole(district: DistrictV2, props: ReadonlyMap<Id, PropV2>): 'solid' | 'backdrop' {
+  if (district.forestRole) return district.forestRole
+  let pinnedSolid = false, generatedBackdrop = false
+  for (const m of district.members) {
+    if (!m.entityId || m.originKey || !m.slot.startsWith('tree:')) continue
+    const p = props.get(m.entityId)
+    if (p?.layer !== 'canopy' || p.visibility !== 'public') continue
+    if (m.pinned) pinnedSolid ||= !p.publicBackdrop && !p.isDecoration
+    else if (p.publicBackdrop) generatedBackdrop = true
+    else return 'solid'
+  }
+  return pinnedSolid && !generatedBackdrop ? 'solid' : 'backdrop'
+}
+
+/** Logical outlines never create a second physical surface or island. */
+export function districtGround(doc: WorldDocumentV2, district: DistrictV2): TerrainAreaV2 | undefined {
+  const { areaId, floorId, domain } = district
+  if (domain?.kind !== 'outline') return doc.terrainAreas.find(a => a.id === areaId && a.floorId === floorId && a.kind === 'ground')
+  return { id: areaId, floorId, kind: 'ground', polygonMm: domain.polygonMm, material: 'ground-grass', priority: 0,
+    visibility: domain.visibility ?? 'public', layerId: domain.layerId, spaceId: domain.spaceId,
+    elevationMm: domain.elevationMm ?? doc.floors.find(f => f.id === floorId)?.elevationMm ?? 0 }
+}
+
+/** A seam stays put when collinear vertices are inserted or removed. */
+export function edgeOnRing([a, b]: [PointMm, PointMm], ring: PointMm[]): boolean {
+  const axis = a.x === b.x ? 'y' : 'x'
+  const lo = Math.min(a[axis], b[axis]), hi = Math.max(a[axis], b[axis])
+  const dx = BigInt(b.x) - BigInt(a.x), dy = BigInt(b.y) - BigInt(a.y)
+  const aligned = (p: PointMm) => dx * (BigInt(p.y) - BigInt(a.y)) === dy * (BigInt(p.x) - BigInt(a.x))
+  let coverage = 0
+  for (let i = 0; i < ring.length; i++) {
+    const p = ring[i], q = ring[(i + 1) % ring.length]
+    const length = Math.min(hi, Math.max(p[axis], q[axis])) - Math.max(lo, Math.min(p[axis], q[axis]))
+    if (length > 0 && aligned(p) && aligned(q)) coverage += length
+  }
+  return coverage === hi - lo
+}
+
+export function seamIntact(doc: WorldDocumentV2, area: TerrainAreaV2, edge: [PointMm, PointMm]) {
+  const neighbor = (a: TerrainAreaV2 | undefined) => a && a.id !== area.id && a.floorId === area.floorId &&
+    a.kind === 'ground' && a.visibility === area.visibility && a.spaceId === area.spaceId && edgeOnRing(edge, a.polygonMm)
+  return edgeOnRing(edge, area.polygonMm) && (doc.terrainAreas.some(neighbor) ||
+    doc.districts?.some(d => d.domain?.kind === 'outline' && neighbor(districtGround(doc, d))))
+}
+
+export function pinMember(member: DistrictMemberV2): DistrictMemberV2 {
+  const { seamHeld: _held, seamEdgeMm: _edge, ...rest } = member
+  return { ...rest, pinned: true }
+}
 
 export type DistrictEdit = Pick<DistrictV2, 'areaId' | 'kind' | 'side' | 'density' | 'seed' | 'roadId' | 'pattern' | 'generationPacks'> & {
-  /** Runtime choice. Existing canopy members retain their role across saves. */
+  /** Explicit role changes override an existing forest's saved role. */
   forestRole?: 'backdrop' | 'solid'
   patternAssets?: WorldDocumentV2['assets']
   /** Only used to adopt the original hand-built street during the first application. */
   sourceStreet?: { roadId: Id; anchorMm: PointMm; roomIds: Id[]; propIds: Id[]; keepIds?: Id[] }
   polygonMm?: PointMm[]
+  /** Transient, targeted regrowth. Existing members, buildings and roads stay untouched. */
+  regrow?: { slots: string[] } | { regions: PointMm[][] }
   /** Extend along the existing bearings only when the author asks for a longer street. */
   extendRoad?: boolean
   /** Used during a road edit to compare the old and new frontages at a given lot. */
@@ -76,7 +129,7 @@ export function trackDistrictEdits(before: WorldDocumentV2, next: WorldDocumentV
   const added = next.props.filter(p => !oldProps.has(p.id) && !p.token && !p.roomId)
   const attached = new Set<Id>()
   const districts = before.districts.flatMap(district => {
-    const ground = next.terrainAreas.find(a => a.kind === 'ground' && a.id === district.areaId && a.floorId === district.floorId)
+    const ground = districtGround(next, district)
     if (!ground) return []
     const roadId = next.paths.some(p => p.id === district.roadId && p.floorId === ground.floorId && p.kind === 'road')
       ? district.roadId : undefined
@@ -98,7 +151,9 @@ export function trackDistrictEdits(before: WorldDocumentV2, next: WorldDocumentV
       const prop = member.kind === 'prop'
       const current = prop ? props.get(id) : rooms.get(id)
       if (!current || current.floorId !== ground.floorId) {
-        return { kind: member.kind, slot: member.slot, clearedId: current ? undefined : id }
+        return { kind: member.kind, slot: member.slot, clearedId: current ? undefined : id,
+          ...(member.originKey && { originKey: member.originKey }),
+          ...(prop && oldProps.has(id) && { clearedAnchorMm: oldProps.get(id)!.positionMm }) }
       }
       if (member.pinned) return member
       const building = rooms.get(id)?.buildingId
@@ -106,7 +161,7 @@ export function trackDistrictEdits(before: WorldDocumentV2, next: WorldDocumentV
         : (member.slot.startsWith('street:') ? editedInteriors.has(id) : occupied.has(id))
           || !sameJsonValue(oldRooms.get(id), current) || !sameJsonValue(oldWalls.get(id), walls.get(id))
           || (building && !sameJsonValue(oldBuildings.get(building), buildings.get(building)))
-      return changed ? { ...member, pinned: true } : member
+      return changed ? pinMember(member) : member
     })
     // Hand-placed scenery travels with its patch. It is never a candidate for automatic removal.
     for (const p of added) if (p.floorId === ground.floorId && p.layerId === ground.layerId &&
@@ -159,6 +214,7 @@ export function translateDistrict(doc: WorldDocumentV2, district: DistrictV2, of
       ...(b.profile && { profile: mapBuildingOverridePositions(b.profile, move) }) } : b),
     paths: doc.paths.map(p => p.id === district.roadId ? { ...p, centerlineMm: p.centerlineMm.map(move) } : p),
     districts: doc.districts!.map(d => d !== district ? d : { ...d, anchorMm: move(d.anchorMm),
+      members: d.members.map(m => m.clearedAnchorMm ? { ...m, clearedAnchorMm: move(m.clearedAnchorMm) } : m),
       roadAnchorMm: d.roadAnchorMm && move(d.roadAnchorMm) }),
   }
 }
@@ -208,7 +264,7 @@ function changedFootprints(before: WorldDocumentV2, next: WorldDocumentV2) {
     for (const line of prop.sightlineSegmentsMm ?? []) for (const p of line) {
       radius = Math.max(radius, Math.hypot(p.x, p.y) * (prop.scale ?? 1))
     }
-    add(prop, [prop.positionMm], radius + 150, prop.roomId ?? prop.id)
+    add(prop, [prop.positionMm], radius + 550, prop.roomId ?? prop.id)
   }, gridChanged ? p => !!p.token : undefined)
   return changes
 }
@@ -226,8 +282,8 @@ export function refreshDistricts(
   const locked = new Set(next.layers?.filter(layer => layer.locked).map(layer => layer.id))
   let doc = tracked
   for (const district of tracked.districts ?? []) {
-    const area = next.terrainAreas.find(a => a.id === district.areaId)!
-    const old = before.terrainAreas.find(a => a.id === area.id)!
+    const area = districtGround(next, district)!
+    const old = districtGround(before, district)!
     const reshaped = !sameJsonValue(old.polygonMm, area.polygonMm)
     const changedSurface = old.visibility !== area.visibility || old.elevationMm !== area.elevationMm || old.layerId !== area.layerId
     const previousRoad = district.roadId ? before.paths.find(p => p.id === district.roadId) : undefined
@@ -235,7 +291,8 @@ export function refreshDistricts(
     if ((area.layerId && locked.has(area.layerId)) || (road?.layerId && locked.has(road.layerId))) continue
     const changedRoad = road && (previousRoad.widthMm !== road.widthMm ||
       !sameJsonValue(previousRoad.centerlineMm, road.centerlineMm))
-    if (!reshaped && !changedRoad && !changedSurface) {
+    if (!reshaped && !changedRoad && !changedSurface &&
+      !district.members.some(m => m.seamEdgeMm && !seamIntact(next, area, m.seamEdgeMm))) {
       const b = boundsOfPointsMm(area.polygonMm)!
       // Editing a house or its furnishings must not regenerate the same street around it.
       const own = district.kind === 'village' ? new Set(district.members.map(m => m.entityId)) : undefined

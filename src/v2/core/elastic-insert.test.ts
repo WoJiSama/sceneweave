@@ -446,6 +446,44 @@ describe('结构依赖与最终态护栏', () => {
     refuses(doc, request(), 'shared-road-conflict', 'main', 'B', 'D')
   })
 
+  it('拒绝续接新增路面碰到剪切边旁物件，保留既有重叠', () => {
+    const doc = blank()
+    doc.paths = [road('diagonal', [p(16000, 4000), p(20000, 12000)])]
+    doc.props = [{ id: 'post', floorId, category: 'stool', name: '标志', positionMm: p(17530, 8300),
+      elevationMm: 0, sizeMm: { width: 32, depth: 32, height: 500 }, rotationDeg: 0, layer: 'object', visibility: 'public' }]
+    const req = request({ cutCurveMm: [p(12000, 14000), p(24000, 2000)] })
+    refuses(doc, req, 'post-move-collision', 'diagonal', 'post')
+    doc.props[0].positionMm = p(17700, 8200)
+    const result = success(doc, req)
+    expect(result.doc.props[0].positionMm).toEqual(p(17700, 6200))
+    expect(result.doc.paths[0].id).toBe('diagonal')
+  })
+
+  it('细分遮罩覆盖外侧道路接入时，即使端口的取整点公开也不显示', () => {
+    const doc = blank()
+    const cavity = rect(12000, 8000, 12000, 2000)
+    doc.paths = [road('approach', [p(14000, 5499), p(16000, 10499)])]
+    const visible = () => extractPublicBoundaryPorts(doc, floorId, cavity).filter(port => port.pointMm.y === 8000)
+    expect(visible()).toContainEqual(expect.objectContaining({ sourceId: 'approach', pointMm: p(15000, 8000) }))
+    doc.privacyMasks = [{ id: 'thin-mask', floorId, polygonMm: [p(15000, 7999), p(15500, 7999), p(15500, 8004), p(15001, 8004)],
+      preservePublicRooms: false }]
+    expect(visible()).toEqual([])
+  })
+
+  it('剪缝分离时保留植被和身份，清理已失效的 seamHeld 标记', () => {
+    const doc = blank()
+    doc.terrainAreas = [ground('west', rect(0, 0, 12000, 8000)), ground('east', rect(12000, 0, 12000, 8000))]
+    doc.props = [{ id: 'tree', floorId, category: 'pine-tree', name: '松树', positionMm: p(12200, 3500),
+      elevationMm: 0, sizeMm: { width: 100, depth: 100, height: 500 }, rotationDeg: 0, layer: 'object', visibility: 'public' }]
+    doc.districts = [{ areaId: 'east', floorId, anchorMm: p(15000, 4000), seed: 1, density: 45, kind: 'forest', side: 'both',
+      members: [{ slot: 'tree:0:0', kind: 'prop', entityId: 'tree', seamHeld: true, seamEdgeMm: [p(12000, 0), p(12000, 8000)] }] }]
+    const result = success(doc, request())
+    expect(result.doc.props[0]).toEqual({ ...doc.props[0], positionMm: p(12200, 1500) })
+    expect(result.doc.districts?.[0].members).toEqual([{ slot: 'tree:0:0', kind: 'prop', entityId: 'tree' }])
+    expect(doc.districts[0].members[0].seamHeld).toBe(true)
+    expect(success(doc, request({ pushMode: 'push-positive' })).doc.districts?.[0].members).toEqual(doc.districts[0].members)
+  })
+
   it('道路续接关闭、非直路、路幅侵入剪切边或多次横切时整单拒绝', () => {
     const doc = blank()
     doc.paths = [road('main', [p(18000, 500), p(18000, 15500)])]

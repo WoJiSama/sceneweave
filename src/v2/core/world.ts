@@ -992,7 +992,22 @@ export interface DistrictGenerationPacksV2 {
 }
 
 /** Authored on an existing ground polygon. Binding keys are local to that ground, never to a building row. */
+export type DistrictDomainV2 = { kind: 'ground'; areaId: Id } | {
+  kind: 'outline'
+  polygonMm: PointMm[]
+  layerId?: Id
+  visibility?: Visibility
+  elevationMm?: number
+  spaceId?: Id
+}
+
 export interface DistrictV2 {
+  /** Keep the generation role even if the last canopy is erased or moved into another piece. */
+  forestRole?: 'backdrop' | 'solid'
+  /** Legacy worlds use areaId as their stable binding key. */
+  id?: Id
+  domain?: DistrictDomainV2
+  originKey?: string
   areaId: Id
   floorId: Id
   anchorMm: PointMm
@@ -1007,7 +1022,15 @@ export interface DistrictV2 {
   members: DistrictMemberV2[]
 }
 
+export type DistrictVNext = DistrictV2
+
 export interface DistrictMemberV2 {
+  /** Position at deletion, independent of later seed changes. */
+  clearedAnchorMm?: PointMm
+  seamHeld?: boolean
+  seamEdgeMm?: [PointMm, PointMm]
+  /** Foreign slots stay in their original namespace after a preserve transfer. */
+  originKey?: string
   slot: string
   kind: 'prop' | 'room' | 'yard'
   /** Missing for a deliberately cleared slot. An automatic retreat leaves no binding. */

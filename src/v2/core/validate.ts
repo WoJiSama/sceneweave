@@ -636,12 +636,20 @@ export const streetPatternSchema = z.strictObject({
   t.houses.reduce((n, h) => n + h.furniture.length, t.scenery.length) <= 1024)
 
 const districtSchema = z.strictObject({
+  forestRole: z.enum(['backdrop', 'solid']).optional(),
+  id: id.optional(), originKey: id.optional(),
+  domain: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('ground'), areaId: id }),
+    z.strictObject({ kind: z.literal('outline'), polygonMm: ringMm.max(2048).refine(p => isSimpleRingMm(p, 0)),
+      visibility: visibility.optional(), layerId: id.optional(), elevationMm: mm.optional(), spaceId: id.optional() }),
+  ]).optional(),
   areaId: id, floorId: id, anchorMm: pointMm, kind: z.enum(['meadow', 'forest', 'village']),
   seed: mm, density: mm.min(0).max(100), roadId: id.optional(), roadAnchorMm: pointMm.optional(), side: z.enum(['left', 'right', 'both']),
   pattern: streetPatternSchema.optional(), generationPacks: districtGenerationPacksSchema.optional(),
   members: z.array(z.strictObject({
     kind: z.enum(['prop', 'room', 'yard']), slot: z.string().min(1).max(160), entityId: id.optional(),
-    clearedId: id.optional(), pinned: z.boolean().optional(),
+    clearedId: id.optional(), pinned: z.boolean().optional(), clearedAnchorMm: pointMm.optional(),
+    seamHeld: z.boolean().optional(), seamEdgeMm: z.tuple([pointMm, pointMm]).optional(), originKey: id.optional(),
   })).max(50_000),
 })
 
@@ -724,9 +732,22 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
     const props = new Map(doc.props.filter(p => !p.token).map(p => [p.id, p]))
     const owners = new Set<string>(), assigned = new Set<string>()
     const groundIds = new Set(doc.districts.map(d => d.areaId))
+    const districtIds = new Set<string>()
+    const districtSpaces = new Map([...grounds.values(), ...doc.excavations ?? [], ...doc.enclosures ?? [],
+      ...doc.escarpments ?? []].map(space => [space.id, space.floorId]))
+    const isPrivateSpace = createPrivateSpaceTest(doc)
     doc.districts.forEach((district, i) => {
       const area = grounds.get(district.areaId), slots = new Set<string>()
-      if (!area || owners.has(area.id) || area.floorId !== district.floorId ||
+      const domain = district.domain
+      const outline = domain?.kind === 'outline'
+      if (owners.has(district.areaId) || districtIds.has(district.id ?? district.areaId) ||
+        (district.id !== undefined && district.id !== district.areaId && groundIds.has(district.id)) ||
+        (district.forestRole && district.kind !== 'forest') ||
+        (!outline && !area) || (area && area.floorId !== district.floorId) ||
+        (domain?.kind === 'ground' && domain.areaId !== district.areaId) ||
+        (outline && domain.layerId && !doc.layers?.some(l => l.id === domain.layerId)) ||
+        (outline && domain.spaceId && (districtSpaces.get(domain.spaceId) !== district.floorId ||
+          (domain.visibility !== 'gm' && isPrivateSpace(domain.spaceId)))) ||
         (district.kind !== 'village' && (district.roadId !== undefined || district.pattern)) ||
         (district.pattern && [...streetPatternAssets(district.pattern)].some(key => !Object.hasOwn(doc.assets, key))) ||
         (!!district.roadId !== !!district.roadAnchorMm) ||
@@ -735,7 +756,9 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
         ctx.addIssue({ code: 'custom', path: ['districts', i], message: 'Invalid district ground or road' })
       }
       owners.add(district.areaId)
-      for (const { slot, kind, entityId, clearedId, pinned } of district.members) {
+      districtIds.add(district.id ?? district.areaId)
+      for (const { slot, kind, entityId, clearedId, pinned, seamHeld, seamEdgeMm, clearedAnchorMm, originKey } of district.members) {
+        const key = JSON.stringify([originKey ?? district.originKey ?? district.areaId, slot])
         const prop = entityId ? props.get(entityId) : undefined
         const sampleSlot = /^street:([a-zA-Z0-9_-]{1,64}):(house|yard|prop|lamp):(0|[1-9]\d{0,2}):(0|-?[1-9]\d{0,14})$/.exec(slot)
         const sample = district.pattern
@@ -749,7 +772,10 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
           : slot.startsWith('manual:') ? pinned && entityId && slot === 'manual:' + entityId
           : /^(tree|plant):-?\d+:-?\d+$/.test(slot)
         const unedited = !pinned && entityId && !sampleSlot
-        if (!validSlot || (pinned && !entityId) || (entityId && clearedId) || slots.has(slot) ||
+        if (!validSlot || (pinned && !entityId) || (entityId && clearedId) || slots.has(key) ||
+          (clearedAnchorMm && entityId) || (!!seamHeld !== !!seamEdgeMm) ||
+          (seamHeld && (!entityId || pinned || kind !== 'prop' || !/^(tree|plant):/.test(slot) ||
+            (seamEdgeMm![0].x === seamEdgeMm![1].x && seamEdgeMm![0].y === seamEdgeMm![1].y))) ||
           (unedited && kind === 'room' && rooms.get(entityId)?.purpose !== 'district-exterior') ||
           (unedited && kind === 'prop' && (!prop || prop.roomId ||
             (!prop.publicBackdrop && !['pine-tree', 'broadleaf-tree', 'fern', 'grass-tuft', 'flower-patch'].includes(prop.category)))) ||
@@ -758,7 +784,7 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
           ctx.addIssue({ code: 'custom', path: ['districts', i, 'members'], message: 'Invalid district member' })
           break
         }
-        slots.add(slot)
+        slots.add(key)
         if (entityId) assigned.add(entityId)
       }
     })

@@ -13,6 +13,7 @@ import { generateStreet } from './street-generator.js'
 import type { StreetOptions } from './street-planner.js'
 import { wildernessTerrainProfile } from './wilderness-terrain.js'
 
+export { fillElasticCavity } from './elastic-cavity-fill.js'
 export { planStreet, type StreetLot, type StreetOptions } from './street-planner.js'
 export { planDistrict, planDistrictWithStats, planPlantsFullReference, districtBounds, resizeDistrict, type DistrictPlanStats } from './district.js'
 export { planRoomFurnishing, ROOM_FURNISH_PURPOSES, type RoomFurnishOptions, type RoomFurnishPurpose, type RoomFurnishResult } from './room-furnish.js'

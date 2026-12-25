@@ -1,6 +1,6 @@
 import polygonClipping, { type Polygon } from 'polygon-clipping'
 import {
-  createWorldIdAllocator, expandedBoundsMm, FILL_MODEL_SEEDS, filterWorldForAudience, insertBuildingStamp, isLayerLocked, isSimplePolygonMm,
+  createWorldIdAllocator, districtForestRole, districtGround, pinMember, seamIntact, expandedBoundsMm, FILL_MODEL_SEEDS, filterWorldForAudience, insertBuildingStamp, isLayerLocked, isSimplePolygonMm,
   measurePathDeckMm, pointInPolygonMm, removeRoomFromTopology, resolveDistrictGenerationPack, sameJsonValue, worldEntityIds,
   type BoundsMm, type DistrictEdit, type DistrictMemberV2, type DistrictV2, type Id, type PathV2, type PointMm,
   type PropV2, type TerrainAreaV2, type WorldDocumentV2,
@@ -50,7 +50,7 @@ function privateRooms(doc: WorldDocumentV2, floorId: Id) {
   for (const room of doc.rooms) {
     if (room.floorId !== floorId || room.visibility !== 'gm') continue
     index ??= new FillClearance(4000)
-    index.add(streetFootprint(room.polygonMm))
+    index.add(streetFootprint(room.polygonMm), 0, undefined, room.id)
   }
   return index
 }
@@ -70,17 +70,17 @@ function checkPublicStreet(
   const hidden = privateRooms(doc, road.floorId)
   if (hidden) {
     const homes = new Set(district.members.filter(m => m.kind === 'room').map(m => m.entityId))
-    if (planned.rooms.some(r => homes.has(r.id) && hidden.blocks(streetFootprint(r.polygonMm), 0))) {
-      throw new Error('公开住宅与私密房间冲突，请调整地区边界或添加玩家遮罩。')
+    const check = (shape: ReturnType<typeof streetFootprint>, gap: number, message: string) => {
+      const conflictIds = hidden.conflictIds(shape, gap)
+      if (conflictIds.length) throw Object.assign(new Error(message), { conflictIds })
+    }
+    for (const room of planned.rooms) if (homes.has(room.id)) {
+      check(streetFootprint(room.polygonMm), 0, '公开住宅与私密房间冲突，请调整地区边界或添加玩家遮罩。')
     }
     for (let i = 1; i < road.centerlineMm.length; i++) {
-      if (hidden.blocks(streetFootprint([road.centerlineMm[i - 1], road.centerlineMm[i]]), road.widthMm / 2)) {
-        throw new Error('公开道路与私密房间冲突，请调整道路。')
-      }
+      check(streetFootprint([road.centerlineMm[i - 1], road.centerlineMm[i]]), road.widthMm / 2, '公开道路与私密房间冲突，请调整道路。')
     }
-    if (props.some(p => hidden.blocks(propShape(p), 0))) {
-      throw new Error('公开街景与私密房间冲突，请调整街道或添加玩家遮罩。')
-    }
+    for (const prop of props) check(propShape(prop), 0, '公开街景与私密房间冲突，请调整街道或添加玩家遮罩。')
   }
   return {
     ...doc, rooms: [...doc.rooms, ...rooms], props: [...doc.props, ...props],
@@ -211,20 +211,6 @@ interface PlantBaseline {
 const byDistrict = new WeakMap<DistrictV2, PlantBaseline>()
 const byStore = new WeakMap<ReadonlySet<Id>, Map<Id, PlantBaseline>>()
 
-function hasSolidCanopy(prior: DistrictV2, props: ReadonlyMap<Id, PropV2>) {
-  let pinnedSolid = false, generatedBackdrop = false
-  for (const m of prior.members) {
-    if (!m.entityId || !m.slot.startsWith('tree:')) continue
-    const p = props.get(m.entityId)
-    if (p?.layer !== 'canopy' || p.visibility !== 'public') continue
-    // Renaming scenery removes its trust flag. Do not let one pinned decoration convert the forest.
-    if (m.pinned) pinnedSolid ||= !p.publicBackdrop && !p.isDecoration
-    else if (p.publicBackdrop) generatedBackdrop = true
-    else return true
-  }
-  return pinnedSolid && !generatedBackdrop
-}
-
 function plantGrid(canopy: boolean, bounds: BoundsMm, origin: PointMm) {
   const pitch = canopy ? 5600 : 3200
   const left = Math.floor((bounds.x - origin.x) / pitch) - 1
@@ -295,17 +281,17 @@ function* allCells(count: number) {
 function growPlants(
   doc: WorldDocumentV2, district: DistrictV2, area: TerrainAreaV2, bounds: BoundsMm, fits: ReturnType<typeof boundary>,
   previous: Map<string, PropV2>, allocate: (kind: string) => string, packId: string, solid: boolean,
-  prior: DistrictV2 | undefined, reserved: ReadonlySet<Id>, forceFull: boolean,
+  prior: DistrictV2 | undefined, reserved: ReadonlySet<Id>, forceFull: boolean, regrow?: DistrictEdit['regrow'],
 ): { doc: WorldDocumentV2; stats: DistrictPlanStats } {
   const { anchorMm: origin, seed, density, kind } = district
   if (!density) return { doc, stats: { mode: 'full', evaluatedCells: 0, totalCells: 0, reusedProps: 0, fallbackReason: 'zero-density' } }
   const grids = [plantGrid(true, bounds, origin), plantGrid(false, bounds, origin)]
   const totalCells = grids[0].cells + grids[1].cells
   const isPublic = area.visibility === 'public'
-  const obstacles = isPublic ? collectFillBlockers(doc, area.floorId, 4000, undefined, undefined, 0, { publicOnly: true })
-    : collectFillBlockers(doc, area.floorId, 4000)
+  const obstacles = collectFillBlockers(doc, area.floorId, 4000, undefined, undefined, 0,
+    { publicOnly: isPublic, vegetationPaddingMm: COMPETITION_MM - CLEARANCE_MM })
   if (!obstacles) throw new Error('这片地区的障碍物过多，请分区编辑。')
-  const blocked = new Set(district.members.map(member => member.slot).filter(s => s.startsWith('tree:') || s.startsWith('plant:')))
+  const blocked = new Set(district.members.filter(m => !m.originKey).map(member => member.slot).filter(s => s.startsWith('tree:') || s.startsWith('plant:')))
   const storey = doc.floors.find(f => f.id === area.floorId)!
   const elevationMm = storey.heightfield ? storey.elevationMm : area.elevationMm
   const rules = JSON.stringify([doc.id, area.id, area.floorId, area.spaceId, area.layerId, area.visibility, elevationMm, packId, doc.packId,
@@ -313,7 +299,18 @@ function growPlants(
   const footprints = obstacles.footprintBounds()
   const baseline = !forceFull && prior && (byDistrict.get(prior) ?? byStore.get(reserved)?.get(area.id))
   let local: ReturnType<typeof localCells>, fallbackReason: string | undefined
-  if (forceFull) fallbackReason = 'full-reference'
+  const slots = regrow && 'slots' in regrow ? new Set(regrow.slots) : undefined
+  const regions = regrow && 'regions' in regrow ? regrow.regions : undefined
+  if (regrow && !forceFull) {
+    const boxes = regions?.map(ring => streetFootprint(ring).bounds) ?? [...slots!].map(slot => {
+      const [kind, x, y] = slot.split(':')
+      const pitch = kind === 'tree' ? 5600 : 3200
+      const minX = origin.x + Number(x) * pitch, minY = origin.y + Number(y) * pitch
+      return { minX, minY, maxX: minX + pitch, maxY: minY + pitch }
+    })
+    local = localCells(grids, boxes, totalCells)
+    if (!local) fallbackReason = 'dirty-coverage-over-60%'
+  } else if (forceFull) fallbackReason = 'full-reference'
   else if (!prior) fallbackReason = 'new-district'
   else if (!baseline) fallbackReason = 'missing-baseline'
   else if (baseline.rules !== rules) fallbackReason = 'rules-changed'
@@ -362,6 +359,7 @@ function growPlants(
       const data: Omit<PropV2, 'id'> = {
         name, category, sizeMm: { width, depth, height }, positionMm, scale, rotationDeg, modelSeed: rng.pick(FILL_MODEL_SEEDS),
         floorId: area.floorId, layerId: area.layerId, visibility: area.visibility, elevationMm,
+        ...(area.spaceId && { spaceId: area.spaceId }),
         ...(packId === doc.packId ? {} : { packId }),
         ...(canopy ? { layer: 'canopy', volumeKind: 'tree' } : { layer: 'ground', isDecoration: true }),
         ...(isPublic && (!canopy || !solid) ? { publicBackdrop: true, isDecoration: true, nameOrigin: 'generated' } : {}),
@@ -370,7 +368,8 @@ function growPlants(
     }
     candidates.sort((a, b) => a.rank - b.rank || (a.slot < b.slot ? -1 : 1))
     for (const { slot, shape, data } of candidates) {
-      const target = !local || local.dirty.has(slot)
+      const target = (!local || local.dirty.has(slot)) && (!slots || slots.has(slot))
+        && (!regions || regions.some(ring => pointInPolygonMm(data.positionMm, ring)))
       const overlaps = target && candidateIndex.blocks(shape, COMPETITION_MM)
       candidateIndex.add(shape)
       if (!target || overlaps || blocked.has(slot) || !fits(shape) || obstacles.blocks(shape, CLEARANCE_MM)) continue
@@ -383,15 +382,15 @@ function growPlants(
   // A private room can invalidate a solid plan, including a reused tree, but cannot influence any draw.
   const hidden = isPublic && solid && privateRooms(doc, area.floorId)
   if (hidden) {
-    const pinned = new Set(district.members.filter(m => m.pinned && m.slot.startsWith('tree:')).map(m => m.entityId))
+    const pinned = new Set(district.members.filter(m => (m.pinned || m.seamHeld) && m.slot.startsWith('tree:')).map(m => m.entityId))
     const conflicts = (p: PropV2) => p.layer === 'canopy' && p.visibility === 'public' && !p.isDecoration && hidden.blocks(propShape(p), 0)
     if ([...generated.values()].some(conflicts) || doc.props.some(p => pinned.has(p.id) && conflicts(p))) {
       throw new Error('公开实体林与私密房间冲突，请改用景观林、调整范围或添加玩家遮罩。')
     }
   }
   const snapshot = { rules, polygon: area.polygonMm.map(p => ({ ...p })), obstacles: footprints, generated }
-  byDistrict.set(district, snapshot)
-  if (!forceFull) {
+  if (!regrow) byDistrict.set(district, snapshot)
+  if (!forceFull && !regrow) {
     const cache = byStore.get(reserved) ?? new Map<Id, PlantBaseline>()
     if (cache.size > 1) {
       const live = new Set(doc.districts?.map(d => d.areaId))
@@ -433,9 +432,9 @@ function plan(
   before: WorldDocumentV2, edit: DistrictEdit, reserved: ReadonlySet<Id>, linkedRooms: ReadonlySet<Id>, forceFull: boolean,
 ) {
   const index = before.terrainAreas.findIndex(a => a.id === edit.areaId && a.kind === 'ground')
-  const source = before.terrainAreas[index]
+  const prior = before.districts?.find(d => d.areaId === edit.areaId)
+  const source = prior ? districtGround(before, prior) : before.terrainAreas[index]
   if (!source || isLayerLocked(before, source.layerId)) throw new Error('请选择未锁定的地面。')
-  const prior = before.districts?.find(d => d.areaId === source.id)
   const area = { ...source, polygonMm: edit.polygonMm ?? source.polygonMm }
   if (area.polygonMm.length > 2048 || !isSimplePolygonMm(area.polygonMm)) throw new Error('请使用无自交的简单地块。')
   if (!Number.isSafeInteger(edit.seed) || !Number.isInteger(edit.density) || edit.density < 0 || edit.density > 100) {
@@ -447,8 +446,11 @@ function plan(
   const floorId = area.floorId
   const floors = before.floors.map(floor => floor.id === floorId
     ? { ...floor, boundsMm: expandedBoundsMm(floor.boundsMm, area.polygonMm) } : floor)
-  let doc = { ...before, floors, terrainAreas: before.terrainAreas.with(index, area) }
+  const outline = prior?.domain?.kind === 'outline' ? prior.domain : undefined
+  let doc = { ...before, floors, terrainAreas: outline ? before.terrainAreas : before.terrainAreas.with(index, area) }
   const district: DistrictV2 = {
+    id: prior?.id ?? area.id, originKey: prior?.originKey ?? area.id,
+    domain: outline ? { ...outline, polygonMm: area.polygonMm } : { kind: 'ground', areaId: area.id },
     floorId, areaId: area.id, anchorMm: prior?.anchorMm ?? { x: bounds.x, y: bounds.y },
     seed: edit.seed, density: edit.density, kind: edit.kind, side: edit.side, members: [],
     ...(prior?.generationPacks ? { generationPacks: prior.generationPacks } : {}),
@@ -456,6 +458,14 @@ function plan(
   const buildingsPackId = resolveDistrictGenerationPack(district, 'buildings', doc.packId)
   const propsPackId = resolveDistrictGenerationPack(district, 'props', doc.packId)
   const surfacesPackId = resolveDistrictGenerationPack(district, 'surfaces', doc.packId)
+  if (edit.regrow && prior) {
+    const repair = { ...prior, members: prior.members.slice() }
+    const solid = prior.kind === 'forest' && districtForestRole(prior, new Map(before.props.map(p => [p.id, p]))) === 'solid'
+    const growth = growPlants(before, repair, area, bounds, fits, new Map(), allocate,
+      propsPackId, solid, prior, reserved, forceFull, edit.regrow)
+    repair.members.sort((a, b) => a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0)
+    return { doc: { ...growth.doc, districts: before.districts!.map(d => d === prior ? repair : d) }, stats: growth.stats }
+  }
   let road: PathV2 | undefined
   if (edit.kind === 'village') {
     if (edit.pattern) {
@@ -487,24 +497,41 @@ function plan(
     m.entityId && keep.has(m.entityId) ? { ...m, pinned: true } : m) } : prior
   if (previousDistrict) doc = retainStreet(doc, previousDistrict, district, edit, fits, linkedRooms)
   const props = new Map(doc.props.map(p => [p.id, p]))
-  const solid = edit.forestRole ? edit.forestRole === 'solid' : !!prior && prior.kind === edit.kind && hasSolidCanopy(prior, props)
+  const previousRole = prior?.kind === 'forest' ? districtForestRole(prior, props) : 'backdrop'
+  if (edit.kind === 'forest') district.forestRole = edit.forestRole ?? previousRole
+  const solid = district.forestRole === 'solid'
   const rooms = new Map(doc.rooms.map(r => [r.id, r]))
   const previous = new Map<string, PropV2>()
   const detached = new Set<string>()
   const retained: DistrictMemberV2[] = [...district.members]
   const adopted = new Set(retained.map(m => m.entityId))
   const sameFront = unchangedFrontage(edit.previousRoad, road, district.roadAnchorMm)
+  // Test held footprints against projected obstacles without their own generated peers.
+  const held = previousDistrict?.members.some(m => m.seamHeld) && prior?.kind === edit.kind &&
+    prior.density === edit.density && prior.seed === edit.seed &&
+    (!edit.forestRole || edit.forestRole === previousRole)
+  let seamBlockers: FillClearance | undefined
+  if (held && prior) {
+    const auto = new Set(prior.members.filter(m => !m.pinned && (!m.originKey || m.seamHeld)).map(m => m.entityId))
+    seamBlockers = collectFillBlockers({ ...doc, props: doc.props.filter(p => !auto.has(p.id)) },
+      floorId, 4000, undefined, undefined, 0, { publicOnly: area.visibility === 'public',
+        vegetationPaddingMm: COMPETITION_MM - CLEARANCE_MM })
+    if (!seamBlockers) throw new Error('地区的障碍物过多，请分区编辑。')
+  }
   for (const member of previousDistrict?.members ?? []) {
     const id = member.entityId
     if (member.slot.startsWith('street:') || (id && adopted.has(id))) continue
-    if (!id || member.pinned || linkedRooms.has(id)) {
-      retained.push(id && linkedRooms.has(id) ? { ...member, pinned: true } : member)
+    if (!id || member.pinned || (member.originKey && !member.seamHeld) || linkedRooms.has(id)) {
+      retained.push(id && linkedRooms.has(id) ? pinMember(member) : member)
       continue
     }
     if (member.kind === 'prop') {
       const prop = props.get(id)
-      if (prop && !isLayerLocked(doc, prop.layerId)) {
-        previous.set(member.slot, prop)
+      if (prop && member.seamEdgeMm && seamBlockers && seamIntact(doc, area, member.seamEdgeMm) &&
+        !seamBlockers.blocks(propShape(prop), CLEARANCE_MM)) {
+        retained.push(member)
+      } else if (prop && !isLayerLocked(doc, prop.layerId)) {
+        if (!member.originKey) previous.set(member.slot, prop)
         detached.add(id)
       } else retained.push(member)
     } else {

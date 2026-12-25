@@ -6,7 +6,7 @@ import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayou
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type { BufferGeometry, Material, Object3D, Texture } from 'three'
 import {
-  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, emptyPlayerView, filterWorldForAudience, visibleAudienceFloors, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
+  ARCHIVE_LIMITS, ATMOSPHERE_MOODS, buildDefaultPropSightlinesMm, collectViewPackIds, computeClearanceWarnings, defaultWeatheringForPack, districtForestRole, emptyPlayerView, filterWorldForAudience, visibleAudienceFloors, getPackPropLabel, inspectImageBytes as inspectStaticImageBytes,
   clampOpeningOnWall, createNaturalSurface, footprintInside, getAssemblyFocus, getTacticalGrid, getTokenFootprintMm, isBuildingLocked, isLayerLocked, matchesConstructionSite, MAX_NATURAL_STROKES, PackRegistry, pointInPolygonMm,
   adaptsVegetation, canAdaptVegetation, joinedPropIds, layoutBuildingDetails, moodEnvironmentPatch, propFixtureGlow, relationGroupIds, resolveAssemblyLayerId, resolveLookStyle, resolveMood, resolveWeathering, sameJsonValue, setNaturalSurfacePreset, wallLengthMm, WorldStore, type BatchEntityRef, type RelationGroupRef,
 } from '@sceneweave/core'
@@ -38,15 +38,17 @@ import { defaultExtensions } from './extension-catalog.js'
 import { CREATION_THEME_LABELS, DEFAULT_CREATION_THEME, creationThemeChoices, isCreationThemeId, isKnownStudioPackId, loadThreeThemePack, loadThemePacks,
   studioPackLabel as packLabel, WEATHERING_LABELS, WEATHERING_LEVELS } from './pack-registry.js'
 import { getPropCatalogItem, PROP_CATALOG, PROP_GROUP_LABELS, PROP_MODULE_PRESETS } from './prop-catalog.js'
+import { districtCanConfirm, districtFooterHints } from './district-session.js'
+import { useDistrictEdit } from './use-district-edit.js'
 import { MapDrawingSession } from './map-drawing-session.js'
 import { MapLabelEditor } from './MapLabels.js'
 import type { MapLabelMode } from '@sceneweave/core'
 import { DrawingOptions } from './DrawingOptions.js'
-import { districtBounds, FILL_VARIANT_SEEDS, planDistrict, planRoomFurnishing, ROOM_FURNISH_PURPOSES, type RoomFurnishPurpose } from '@sceneweave/generators'
+import { districtBounds, fillElasticCavity, FILL_VARIANT_SEEDS, planDistrict, planRoomFurnishing, ROOM_FURNISH_PURPOSES, type RoomFurnishPurpose } from '@sceneweave/generators'
 import { placementMotion } from './placement-motion.js'
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import {
-  DistrictActions, DistrictInlineBar, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
+  DistrictActions, DistrictCutInsertBar, DistrictInlineBar, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
   readWorkspaceLayout, saveWorkspaceLayout, shouldAutoOpenLeftPanel,
   type DistrictDrawingSettings, type DistrictInlineBarProps, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
 } from './workspace/index.js'
@@ -1006,6 +1008,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const linkedRooms = useMemo(() => new Set(doc.walls.filter(w => w.openings.some(o => doorLinks.has(o.id)))
     .flatMap(w => w.roomIds)), [doorLinks, doc.walls])
   useLayoutEffect(() => store.bindLinkedDoors(doorLinks.keys()), [store, doorLinks])
+  useLayoutEffect(() => store.bindElasticCavityFiller(fillElasticCavity), [store])
   useLayoutEffect(() => store.bindDistrictPlanner((snapshot, edit, reserved) => {
     const protectedRooms = new Set(snapshot.walls.filter(wall => wall.openings.some(o => doorLinks.has(o.id))).flatMap(w => w.roomIds))
     return planDistrict(snapshot, edit, reserved, protectedRooms)
@@ -1321,7 +1324,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const [gesturePreview, setGesturePreview] = useState<WorldDocumentV2>()
   const [roomPreview, setRoomPreview] = useState<WorldDocumentV2>()
   const outlining = !!roomPreview && isGM && tool === 'select' && !modal && show3D && !!activeThreePack
-  const previewDocument = isGM && tool === 'select' && !modal && gesturePreview ? gesturePreview : doc
+  const districtEdit = useDistrictEdit(store, doc, activeFloor, isGM && tool === 'select' && !modal, atlas?.links, apply)
+  const previewDocument = isGM && tool === 'select' && !modal
+    ? districtEdit.preview?.doc ?? gesturePreview ?? doc : doc
   // The plan can draw the draft directly. Keep the sandbox on its committed
   // scene while its handle overlay projects just the rooms being manipulated.
   const planDocument = outlining && show2D ? roomPreview : previewDocument
@@ -1702,6 +1707,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function chooseTool(next: Tool2D, group = categoryOf(next), intent?: WorkspaceIntent) {
+    districtEdit.cancel()
     if (drawerPage === 'spatial') {
       setSpatialTool(null)
       setDrawerPage('selection')
@@ -1806,6 +1812,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     focusDrawing()
   }
 
+  function startInsert() {
+    chooseTool('select', 'districts')
+    if (!show2D) setViewMode('split')
+    districtEdit.begin('insert')
+  }
+
   function districtAction(intent: WorkspaceIntent) {
     if (intent.kind === 'drawDistrict') {
       const ground = floatingFloor && selectedArea?.kind === 'ground' && !selectedLocked
@@ -1818,9 +1830,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         Object.assign(settings, { kind, density, seed, roadId, side })
       }
       if (ground && selectedDistrict?.kind === 'forest') {
-        const trees = new Set(selectedDistrict.members.filter(m => !m.pinned && m.slot.startsWith('tree:')).map(m => m.entityId))
-        const tree = doc.props.find(p => trees.has(p.id) && p.layer === 'canopy' && p.visibility === 'public')
-        settings.forestRole = tree && !tree.publicBackdrop ? 'solid' : 'backdrop'
+        settings.forestRole = districtForestRole(selectedDistrict, new Map(doc.props.map(p => [p.id, p])))
       }
       beginDistrict(settings, ground?.id)
       if (floatingFloor) notifyToast(ground
@@ -1974,6 +1984,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function changeFloor(next: FloorV2['id'], selectTerrainId?: Id) {
     if (next !== activeFloor.id) {
+      districtEdit.cancel()
+      setGesturePreview(undefined)
       setBindGroundId(undefined)
       setDistrictSettings(current => current.roadId ? { ...current, roadId: undefined } : current)
       setCamera(undefined)
@@ -2088,6 +2100,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function changeAudience(next: Audience) {
     if (next === audience) return
+    districtEdit.cancel()
+    setGesturePreview(undefined)
+    setRoomPreview(undefined)
     clearToasts()
     tokenRequest.current++
     setCamera(undefined)
@@ -3386,6 +3401,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     // The mounted editor keeps this object. Refresh its handlers without interrupting a pointer gesture.
     Object.assign(editorCallbacks.current, {
       isSelectionLocked: isGroupLocked,
+      onDistrictPointer: districtEdit.pointer,
       onSelect(next) {
         const preview = drag.current
         const prop = preview && next?.kind === 'prop' && view.props.find(item => item.id === next.id)
@@ -3622,6 +3638,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       ? { ...editorView, floor: { ...editorView.floor, boundsMm: sculptFloor.boundsMm } } : editorView
     editor.current?.setView(previewFloor === floorView ? scoped : previewFloor, audience === 'gm' ? doc.privacyMasks : undefined)
   }, [show2D, floorView, previewFloor, audience, doc.privacyMasks, extensionHost, tool, pose, tokenStamp, armedAsset, libraryItems, sculptFloor, activeFloor, lockedGroups])
+
+  useLayoutEffect(() => {
+    editor.current?.setDistrictEdit(districtEdit.preview?.overlay)
+  }, [show2D, audience, extensionHost, districtEdit.preview])
 
   useLayoutEffect(() => {
     if (!show2D || !editor.current) return
@@ -4311,6 +4331,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   // vertex edits first, including when a pane has just been remounted.
   const workspaceShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || event.isComposing || event.altKey) return
+    const modalOpen = () => document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]:not(dialog)')
+    if (event.key === 'Escape' && districtEdit.active && !unifiedImport.open && !editingPersonalAsset
+      && !contextMenu && !popoverOpen && !modalOpen()) {
+      event.preventDefault()
+      districtEdit.cancel()
+      return
+    }
     if (inControl(event) && modal !== 'shortcuts' && (!contextMenu || event.key !== 'Escape')) return
     const key = bindingKey(event)
     const modifier = event.ctrlKey || event.metaKey
@@ -4328,6 +4355,14 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       return
     }
     if (modal || unifiedImport.open || editingPersonalAsset || (key !== 'escape' && (contextMenu || popoverOpen))) return
+    if (event.key === 'Enter' && !modifier && !event.shiftKey && !event.repeat && event.keyCode !== 229
+      && districtCanConfirm(districtEdit.active, !!districtEdit.preview?.doc)
+      && !(event.target instanceof Element && event.target.closest('button, a[href], summary, [role="button"], [role="combobox"], [role="listbox"]'))
+      && !modalOpen()) {
+      event.preventDefault()
+      districtEdit.confirm()
+      return
+    }
     if (key === 'escape') {
       if (contextMenu || popoverOpen) {
         setContextMenu(null)
@@ -5303,10 +5338,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         <SelectField label="地面材质" choices={terrainMaterials} value={terrainMaterial} onChange={setTerrainMaterial} />
         <p className="sw-muted">闭合轮廓即可创建分区，地面与生成内容可一起撤销。</p>
       </> : <>
-        <p className="sw-muted">在快捷条选择画分区、区域填充或沿路填充。选中已有分区后可直接调整用途和植被密度。</p>
+        <p className="sw-muted">从快捷条画分区，或用弹性插块拉开空间。选中已有分区后可切分、合并、划转、用画笔擦除或恢复填充，也可进行结构嫁接。</p>
         <div className="sw-actions">
           <button type="button" className="sw-button" onClick={() => openDistrictDialog()}>地区</button>
           <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill' })}>批量填充</button>
+          <button type="button" className="sw-button" onClick={startInsert}>弹性插块</button>
           {scenerySource && <button type="button" className="sw-button" disabled={selectedLocked}
             onClick={() => setModal('scenery')}>{scenerySource.kind === 'road' ? '沿路建房' : '区域植林'}</button>}
         </div>
@@ -6205,6 +6241,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     extensions: () => <ExtensionsTabPanel host={extensionHost} context={slotContext} />,
   }
 
+  const districtHints = districtEdit.active && districtFooterHints(districtEdit.active, !!districtEdit.preview?.doc)
   const planHint = editingSightlines ? '拖动绘制遮挡线 · Esc 结束'
     : editingFluid ? `${fluidToolHints[editingFluid]} · Esc 结束`
     : boundGround ? '确认沿用所选地面 · 选择「另画地面」新建分区'
@@ -6381,6 +6418,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     return <>
       {selectedDistrict && <DistrictEditBar doc={doc} store={store} district={selectedDistrict} disabled={selectedLocked}
         onPreview={setGesturePreview}
+        canGraft={doc.rooms.some(r => r.floorId === activeFloor.id)}
+        onOperation={mode => {
+          if (!show2D) setViewMode('split')
+          districtEdit.begin(mode, selectedDistrict.areaId)
+        }}
         onChange={updateSelectedDistrict} onReroll={() => updateSelectedDistrict({ seed: (selectedDistrict.seed + 1) >>> 0 })}
         onDetach={() => {
           if (apply(() => store.freezeDistrict(selectedDistrict.areaId))) {
@@ -6615,7 +6657,12 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         onFinish: () => { editor.current?.finishDraft(); focusDrawing() },
         onCancel: () => { editor.current?.cancelDraft(); focusDrawing() },
       } : undefined}
-      previewingGeneration={modal === 'fill' || modal === 'district' || modal === 'scenery' || modal === 'catalog'
+      previewingGeneration={districtEdit.active && districtEdit.preview
+        ? <DistrictCutInsertBar draft={districtEdit.active} overlay={districtEdit.preview.overlay}
+          added={districtEdit.preview.added} removed={districtEdit.preview.removed}
+          canConfirm={districtCanConfirm(districtEdit.active, !!districtEdit.preview.doc)}
+          onChange={districtEdit.change} onConfirm={districtEdit.confirm} onCancel={districtEdit.cancel} />
+        : modal === 'fill' || modal === 'district' || modal === 'scenery' || modal === 'catalog'
         ? <span role="status">正在预览生成内容</span> : undefined}
       drawingParams={isGM && tool !== 'select' ? {
         controls: renderDrawingControls(), snapSummary, relations: doc.relations,
@@ -6644,7 +6691,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           </div>
         </>,
       } : undefined}
-      selectionQuick={districtActions ? { label: '分区填充', actions: <DistrictActions onIntent={districtAction} /> }
+      selectionQuick={districtActions ? { label: '分区填充', actions: <DistrictActions onIntent={districtAction} onInsert={startInsert} /> }
         : isGM && tool === 'select' && visibleSelection.length ? { label: quickLabel, actions: renderSelectionActions(), owners: selectionOwners() }
         : undefined}
       onPromoteSelection={promoteSelection} onOpenSettings={() => toggleToolSettings(true)}
@@ -6728,9 +6775,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         if (show3D) runtime?.engine.centerOn(item.positionMm)
       } }}
       onExpandMap={() => setModal('expand')} onEditGrid={() => setModal('grid')}
-      hint={show2D ? planHint + ' · 空格拖动平移' : sceneHint}
-      touchHint={show2D ? touchHint + ' · 双指缩放' : tool === 'terrain-sculpt' && drawing3D
-        ? dragTerrain ? '单指拖刷 · 双指取消笔画并缩放' : '点按雕塑 · 单指平移 · 双指缩放' : sceneHint} />
+      hint={districtHints?.hint ?? (show2D ? planHint + ' · 空格拖动平移' : sceneHint)}
+      touchHint={districtHints?.touchHint ?? (show2D ? touchHint + ' · 双指缩放' : tool === 'terrain-sculpt' && drawing3D
+        ? dragTerrain ? '单指拖刷 · 双指取消笔画并缩放' : '点按雕塑 · 单指平移 · 双指缩放' : sceneHint)} />
     {isGM && canvasTool === 'terrain-sculpt' && <span ref={terrainHint} aria-hidden="true"
       className="sw-terrain-live" data-panel={drawerOpen && tab === 'inspect'} />}
 

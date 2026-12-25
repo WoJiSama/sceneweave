@@ -46,13 +46,15 @@ describe('workspace registry', () => {
     expect(categoryOfTool('note')).toBe('gm')
   })
 
-  it('offers only three local actions in category five', () => {
+  it('offers the existing fill actions and a host-supplied insertion entry in category five', () => {
     expect(WORKSPACE_CATEGORIES[4].actions.map(item => item.intent)).toEqual([
       { kind: 'drawDistrict', districtKind: 'meadow' }, { kind: 'fill' }, { kind: 'fill', targetKind: 'road' },
     ])
     const html = renderToStaticMarkup(createElement(DistrictActions, { onIntent: noop }))
     expect(html).toMatch(/画分区.*区域填充.*沿路填充/)
     expect(html).not.toContain('生成地图')
+    const withInsertion = renderToStaticMarkup(createElement(DistrictActions, { onIntent: noop, onInsert: noop }))
+    expect(withInsertion).toMatch(/data-district-action="insert">弹性插块/)
   })
 })
 
@@ -133,6 +135,13 @@ describe('ToolContextBar', () => {
     expect(render({})).toMatch(/已定 2 点.*退一点.*disabled=""[^>]*>完成绘制.*取消绘制/)
     expect(render({})).not.toMatch(/生成预览|落笔宽度|河岸森林/)
     expect(render({ activeDraft: undefined })).toContain('生成预览')
+  })
+
+  it('omits the settings shortcut during previews and restores it for quick selection', () => {
+    const preview = render({ activeDraft: undefined })
+    expect(preview).toContain('生成预览')
+    expect(preview).not.toContain('全部设置')
+    expect(render({ activeDraft: undefined, previewingGeneration: null, drawingParams: undefined })).toContain('全部设置')
   })
 
   it('keeps live constraints with drawing controls and promotes explicit owners only in selection mode', () => {

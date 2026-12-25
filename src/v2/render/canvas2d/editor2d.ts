@@ -24,6 +24,7 @@ import { previewBuildingPlan2D } from './building-appearance.js'
 import { advanceFluidCanvasGesture, beginFluidCanvasGesture, drawFluidEditorOverlay2D, drawFluidStrokeGuide2D, fluidCanvasDraft,
   type FluidCanvasDraft, type FluidCanvasGesture, type FluidEditorOptions2D,
 } from './fluid-edit2d.js'
+import { districtEditHud, drawDistrictEdit2D, type DistrictEditOverlay } from './district-edit2d.js'
 import { canvasFluidField } from './fluid-paint.js'
 import { EnvironmentMotion2D, type PlanLayerCache2D } from './environment-motion.js'
 
@@ -408,6 +409,7 @@ export interface Editor2DCallbacks {
   /** In resizable patches, dragging the midpoint moves the edge. Shift keeps vertex insertion. */
   resizeTerrainEdge?: (id: Id) => boolean
   onMoveTerrainArea?: (id: Id, deltaMm: PointMm) => void
+  onDistrictPointer?: (phase: 'start' | 'move' | 'end' | 'cancel', point: PointMm) => void
   onEditFluid?: (id: Id, patch: Partial<FluidSettingsV2>) => void
   /** Returning false preserves a path extension draft when the edit is rejected. */
   onUpdatePathPoints?: (id: Id, centerlineMm: PointMm[]) => unknown
@@ -478,6 +480,7 @@ type Gesture =
   | GeometryGesture | StrokeGesture | FluidCanvasGesture
   | TerrainSculptGesture | NaturalBrushGesture
   | { kind: 'pan'; pointerId: number; startPx: ScreenPoint; centerMm: PointMm; moved?: boolean; click?: HitResult2D[]; place?: boolean; context?: boolean; lockedWarning?: boolean }
+  | { kind: 'district'; pointerId: number; pointMm: PointMm }
   | { kind: 'draw'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; straightPath: boolean }
   | { kind: 'sightline'; pointerId: number; startMm: PointMm; propId: Id; transform: PropPlanTransform }
   | { kind: 'marquee'; pointerId: number; startPx: ScreenPoint; startMm: PointMm; hit: HitResult2D | null; additive: boolean; bounds?: BoundsMm }
@@ -752,6 +755,7 @@ export class SceneweaveCanvas2DEditor {
   private managedHeight?: string
   private pendingBitmap?: { width: number; height: number }
   private view?: WorldViewV2
+  private districtEdit?: DistrictEditOverlay
   private movables: ReturnType<typeof movableLookup> = new Map()
   private viewport: Viewport2D = { centerMm: { x: 0, y: 0 }, zoomPxPerM: defaultPanZoom, widthPx: 1, heightPx: 1 }
   private options: Render2DOptions
@@ -871,7 +875,10 @@ export class SceneweaveCanvas2DEditor {
     const heightfieldChanged = gesture?.kind === 'sculpt' && !sameHeightfield(this.view?.floor.heightfield, view.floor.heightfield)
     const fluidChanged = gesture?.kind === 'fluid' && (this.fluidArea(view) !== gesture.area || isLayerLocked(view, gesture.area.layerId))
     const natureChanged = gesture?.kind === 'nature' && !sameJsonValue(this.view?.floor.nature, view.floor.nature)
-    if (scopeChanged) this.fluidEditor = null
+    if (scopeChanged) {
+      this.fluidEditor = null
+      this.districtEdit = undefined
+    }
     if (scopeChanged || gesture?.kind === 'geometry' || sightlineChanged || heightfieldChanged || fluidChanged || natureChanged || (gesture?.kind === 'move' && gesture.items.some(item => {
       const current = this.movables.get(item.id)
       return current?.kind !== item.kind || current.locked || this.callbacks.isSelectionLocked?.(item)
@@ -921,6 +928,14 @@ export class SceneweaveCanvas2DEditor {
   setTerrainPreview(preview?: TerrainStrokePreview): void {
     if (preview === this.terrainPreview || this.view?.audience !== 'gm' || this.tool !== 'terrain-sculpt') return
     this.terrainPreview = preview
+    this.invalidate()
+  }
+
+  setDistrictEdit(edit?: DistrictEditOverlay | null): void {
+    const active = this.view?.audience === 'gm' ? edit ?? undefined : undefined
+    if (active?.mode !== this.districtEdit?.mode && (active || this.gesture?.kind === 'district')) this.cancelDraft()
+    this.districtEdit = active
+    this.refreshHover()
     this.invalidate()
   }
 
@@ -1205,7 +1220,9 @@ export class SceneweaveCanvas2DEditor {
     if (gesture?.kind === 'geometry' && gesture.change) {
       view = geometryView(view, gesture.selection, gesture.change)
     }
-    const sculpting = this.tool === 'terrain-sculpt' && view.audience === 'gm'
+    const districtEdit = view.audience === 'gm' ? this.districtEdit : undefined
+    const districtCursor = districtEdit && this.cursor && !this.pinch && gesture?.kind !== 'pan' ? screenToWorldMm(this.cursor, this.viewport) : undefined
+    const sculpting = !districtEdit && this.tool === 'terrain-sculpt' && view.audience === 'gm'
     const terrainDraft = sculpting ? this.terrainPreview?.draft ?? (gesture?.kind === 'sculpt' ? gesture.stroke.draft : undefined) : undefined
     if (sculpting && !this.terrainPreview && this.cursor && !this.pinch) {
       const point = screenToWorldMm(this.cursor, this.viewport)
@@ -1235,11 +1252,18 @@ export class SceneweaveCanvas2DEditor {
     }
     this.ctx.setTransform(this.canvas.width / this.viewport.widthPx, 0, 0, this.canvas.height / this.viewport.heightPx, 0, 0)
     const fluidDraft = gesture?.kind === 'fluid' ? fluidCanvasDraft(gesture) : undefined
-    const preview = this.editorOverlay(view, fluidDraft)
+    const preview = districtEdit
+      ? (this.pinch ? undefined : districtEditHud(districtEdit, districtCursor))
+      : this.editorOverlay(view, fluidDraft)
+    const overlayDrawers = [...(this.options.overlayDrawers ?? [])]
+    if (this.guides) overlayDrawers.push(this.guides)
+    if (districtEdit && !this.pinch) {
+      overlayDrawers.push(({ ctx, view: overlayView }) => drawDistrictEdit2D(ctx, this.viewport, overlayView, districtEdit, districtCursor))
+    }
     const options = {
       ...this.options,
       surfaceTheme: this.surfaceTheme,
-      overlayDrawers: this.guides ? [...(this.options.overlayDrawers ?? []), this.guides] : this.options.overlayDrawers,
+      overlayDrawers,
       traceOverlay: this.traceOverlay,
       terrainAnalysis: sculpting ? this.terrainAnalysis : this.options.terrainAnalysis,
       showSightlines: this.options.showSightlines || !!this.editableSightlineProp(),
@@ -1270,7 +1294,7 @@ export class SceneweaveCanvas2DEditor {
     } else renderWorldView2D(this.ctx, view, this.viewport, options, this.textures, this.motion,
       !!gesture || !!terrainDraft || !!this.pinch || this.wheelEnd !== undefined || !!this.motion?.placement)
     const fluid = this.fluidArea(view)
-    if (view.audience === 'gm' && !this.pinch && fluid && this.fluidEditor) {
+    if (!districtEdit && view.audience === 'gm' && !this.pinch && fluid && this.fluidEditor) {
       const config = this.fluidEditor
       const profile = config.mode === 'bank' || config.diagnostic && config.diagnostic !== 'surface' ? canvasFluidField(view).profile(fluid) : undefined
       const cursorMm = this.cursor && !gesture ? screenToWorldMm(this.cursor, this.viewport) : undefined
@@ -1298,7 +1322,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private refreshHover(): void {
-    this.hoveredId = this.tool === 'select' && !this.fluidEditor?.mode && this.sightlineEditPropId === null && !this.gesture && this.cursor
+    this.hoveredId = !this.districtEdit && this.tool === 'select' && !this.fluidEditor?.mode && this.sightlineEditPropId === null && !this.gesture && this.cursor
       ? this.pick(this.cursor)?.id ?? null : null
   }
 
@@ -2451,6 +2475,7 @@ export class SceneweaveCanvas2DEditor {
   private endGesture(committing = false): void {
     const gesture = this.gesture
     this.gesture = null
+    if (gesture?.kind === 'district' && !committing && this.view?.audience === 'gm') this.callbacks.onDistrictPointer?.('cancel', gesture.pointMm)
     if (gesture?.kind === 'sculpt') this.callbacks.onTerrainPreview?.()
     if (!committing && gesture?.kind === 'nature' && 'channel' in gesture.stroke) this.callbacks.onPreviewEnvironmentStroke?.()
     // Touch capture belongs to the contact, including the transition from a draft to a pinch.
@@ -2520,7 +2545,11 @@ export class SceneweaveCanvas2DEditor {
     this.alt = event.altKey
     const pointerId = event.pointerId
     this.suppressContext = false
-    if (pan || this.tool === 'prop') this.gesture = {
+    if (!pan && this.districtEdit && this.view.audience === 'gm') {
+      const pointMm = screenToWorldMm(point, this.viewport)
+      this.gesture = { kind: 'district', pointerId, pointMm }
+      this.callbacks.onDistrictPointer?.('start', pointMm)
+    } else if (pan || this.tool === 'prop') this.gesture = {
       kind: 'pan', pointerId, startPx: point, centerMm: { ...this.viewport.centerMm },
       context: event.button === 2, place: !pan && this.view.audience === 'gm',
     }
@@ -2582,6 +2611,11 @@ export class SceneweaveCanvas2DEditor {
     this.cursor = point
     this.shift = event.shiftKey
     this.alt = event.altKey
+    if (this.districtEdit && this.view?.audience === 'gm' && (!gesture || gesture.kind === 'district')) {
+      const pointMm = screenToWorldMm(point, this.viewport)
+      if (gesture) gesture.pointMm = pointMm
+      this.callbacks.onDistrictPointer?.('move', pointMm)
+    }
     if (gesture?.kind === 'geometry') this.geometryPreview(gesture, point)
     if (gesture?.kind === 'fluid') {
       for (const sample of event.getCoalescedEvents?.() ?? []) advanceFluidCanvasGesture(gesture, screenToWorldMm(this.screenPoint(sample), this.viewport))
@@ -2615,6 +2649,9 @@ export class SceneweaveCanvas2DEditor {
     this.shift = event.shiftKey
     this.alt = event.altKey
     this.endGesture(true)
+    if (gesture.kind === 'district' && this.districtEdit && this.view?.audience === 'gm') {
+      this.callbacks.onDistrictPointer?.('end', screenToWorldMm(point, this.viewport))
+    }
     if (gesture.kind === 'geometry') {
       this.geometryPreview(gesture, point)
       if (gesture.clickHit && distance(gesture.startPx, point) < 2) this.selectItems([gesture.clickHit])
@@ -2828,7 +2865,7 @@ export class SceneweaveCanvas2DEditor {
   }
 
   private openContext(event: MouseEvent): void {
-    if (!this.view || this.pinch || this.fluidEditor?.mode) return
+    if (!this.view || this.pinch || this.fluidEditor?.mode || this.districtEdit) return
     if (this.drawsClicks && this.draftPoints.length) {
       this.undoDraftPoint()
       return
