@@ -235,11 +235,14 @@ describe('workspace shell controls', () => {
       expect(top).toContain('aria-label="' + label + '"')
     }
     expect(top).toContain('正午 · 晴')
+    expect(top).toContain('aria-label="撤销"')
+    expect(top).toContain('aria-label="重做"')
     expect(top).not.toMatch(/屋顶|叠层透视|天地同显|故事机位|联动分屏/)
     expect(render({ viewMode: '3d' })).not.toMatch(/镜头同步|屋顶|叠层透视|天地同显|故事机位/)
     expect(render({ menus: { ...menus, open: 'atmosphere' } })).toContain('快捷天气')
     expect(render({ menus: { ...menus, open: 'more' } })).toContain('生成地图')
-    expect(render({ audience: 'player', menus: { ...menus, open: 'more' } })).not.toMatch(/秘密工程|备份工程|世界建造|生成地图/)
+    const playerTop = render({ audience: 'player', menus: { ...menus, open: 'more' } })
+    expect(playerTop).not.toMatch(/秘密工程|备份工程|世界建造|生成地图|撤销|重做/)
   })
 
   it('renders scale and location controls from the projected view without duplicating viewport toggles', () => {
@@ -257,5 +260,30 @@ describe('workspace shell controls', () => {
     expect(html).not.toMatch(/aria-label="网格"|净宽提示|2D 环境动态|屋顶/)
     const player = renderToStaticMarkup(createElement(WorkspaceFooter, { ...props, view: filterWorldForAudience(doc, 'player') }))
     expect(player).not.toMatch(/隐藏工坊|新增楼层|图层|扩图|战术网格|空格拖动平移/)
+  })
+
+  it('marks non-consecutive floor indices with a subtle gap separator and elevation titles', () => {
+    const doc = createBlankWorld()
+    const floors = [
+      { ...doc.floors[0], id: 'b1', name: '地牢', index: -1, elevationMm: -4000 },
+      { ...doc.floors[0], id: 'f1', name: '下层', index: 0, elevationMm: 0 },
+      { ...doc.floors[0], id: 'f2', name: '中层', index: 1, elevationMm: 4000 },
+      { ...doc.floors[0], id: 'f4', name: '崖顶', index: 3, elevationMm: 12000 },
+    ]
+    const props: WorkspaceFooterProps = {
+      layout: 'canvas', view: filterWorldForAudience({ ...doc, floors }, 'gm'), floors, menus, onFloorChange: noop,
+      floorActions: { onRename: noop, onUpdateElevation: noop, onDelete: noop }, onAddFloor: noop,
+      mapView: 'standard', viewsOpen: false, layersOpen: false, onToggleLayers: noop, onToggleViews: noop,
+      labels: { mode: 'auto', onLocate: noop, onMode: noop }, onExpandMap: noop, onEditGrid: noop, hint: '',
+    }
+    const gmHtml = renderToStaticMarkup(createElement(WorkspaceFooter, props))
+    expect(gmHtml.match(/sw-ws-floor-gap/g)).toHaveLength(1)
+    expect(gmHtml).toMatch(/B1<\/button><button[^>]*>1F<\/button><button[^>]*>2F<\/button><span[^>]*sw-ws-floor-gap[^>]*>·<\/span><button[^>]*>4F<\/button>/)
+    expect(gmHtml).toContain('title="崖顶（+12 m，右键调整楼层设置）"')
+    expect(gmHtml).toContain('title="地牢（-4 m，右键调整楼层设置）"')
+    const playerHtml = renderToStaticMarkup(createElement(WorkspaceFooter, { ...props, view: filterWorldForAudience({ ...doc, floors }, 'player') }))
+    expect(playerHtml.match(/sw-ws-floor-gap/g)).toHaveLength(1)
+    expect(playerHtml).toContain('title="崖顶"')
+    expect(playerHtml).not.toContain('右键调整楼层设置')
   })
 })

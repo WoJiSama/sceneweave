@@ -36,6 +36,12 @@ function floorLabel(index: number): string {
   return index < 0 ? 'B' + -index : index + 1 + 'F'
 }
 
+function formatElevation(elevationMm: number): string {
+  const meters = elevationMm / 1000
+  const formatted = Number.isInteger(meters) ? String(meters) : meters.toFixed(1)
+  return `${meters >= 0 ? '+' : ''}${formatted} m`
+}
+
 export function WorkspaceFooter(props: WorkspaceFooterProps) {
   const { layout, view, menus, floors, assembly } = props
   const gm = view.audience === 'gm'
@@ -54,15 +60,25 @@ export function WorkspaceFooter(props: WorkspaceFooterProps) {
             title="查看悬空告警" onClick={props.onToggleLayers}>悬空告警 · {props.supportCount}</button>}
         </>}
         <div className="sw-ws-floor-list">
-          {[...floors].sort((a, b) => a.index - b.index).map(floor => <button key={floor.id} type="button"
-            className="sw-ws-button" aria-pressed={floor.id === view.floor.id}
-            title={gm ? floor.name + '（右键调整楼层设置）' : floorLabel(floor.index)}
-            onClick={() => props.onFloorChange(floor.id)}
-            onContextMenu={gm ? event => {
-              event.preventDefault()
-              if (floor.id !== view.floor.id) props.onFloorChange(floor.id)
-              menus.onChange('floor')
-            } : undefined}>{floorLabel(floor.index)}</button>)}
+          {[...floors].sort((a, b) => a.index - b.index).flatMap((floor, idx, sorted) => {
+            const prev = idx > 0 ? sorted[idx - 1] : undefined
+            const hasGap = !!prev && (floor.index - prev.index > 1)
+            const title = gm
+              ? `${floor.name}（${formatElevation(floor.elevationMm)}，右键调整楼层设置）`
+              : floor.name
+            const button = <button key={floor.id} type="button"
+              className="sw-ws-button" aria-pressed={floor.id === view.floor.id}
+              title={title}
+              onClick={() => props.onFloorChange(floor.id)}
+              onContextMenu={gm ? event => {
+                event.preventDefault()
+                if (floor.id !== view.floor.id) props.onFloorChange(floor.id)
+                menus.onChange('floor')
+              } : undefined}>{floorLabel(floor.index)}</button>
+            return hasGap
+              ? [<span key={`gap-${floor.id}`} className="sw-ws-floor-gap" aria-hidden="true" title="楼层海拔跨度">·</span>, button]
+              : [button]
+          })}
         </div>
         {gm && <>
           <WorkspacePopover name="floor" menus={menus} label="当前楼层设置"

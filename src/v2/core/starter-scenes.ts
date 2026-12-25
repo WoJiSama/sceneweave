@@ -16,17 +16,17 @@ interface BlankWorldOptions {
 
 const blankThemes = {
   outdoor: {
-    name: 'Meadow', floorName: 'Ground', widthMm: 24000, heightMm: 18000,
+    name: '草地空白', floorName: '一层', widthMm: 24000, heightMm: 18000,
     packId: 'fantasy-medieval', material: 'ground-grass',
     environment: { timeOfDay: 'noon', weather: 'clear', artStyle2D: 'original', sunAzimuthDeg: 135, sunElevationDeg: 50 },
   },
   indoor: {
-    name: 'Blank Interior', floorName: 'Ground Floor', widthMm: 18000, heightMm: 14000,
+    name: '空白室内', floorName: '一层', widthMm: 18000, heightMm: 14000,
     packId: 'fantasy-medieval', material: 'wood-floor',
-    environment: { timeOfDay: 'dusk', weather: 'clear', artStyle2D: 'original', sunAzimuthDeg: 235, sunElevationDeg: 14 },
+    environment: { timeOfDay: 'dusk', weather: 'clear', artStyle2D: 'original', sunAzimuthDeg: 235, sunElevationDeg: 34 },
   },
   cyberpunk: {
-    name: 'Industrial Deck', floorName: 'Main Deck', widthMm: 24000, heightMm: 18000,
+    name: '工业甲板', floorName: '主甲板', widthMm: 24000, heightMm: 18000,
     packId: 'cyberpunk-industrial', material: 'basalt-floor',
     environment: { timeOfDay: 'night', weather: 'rain', artStyle2D: 'original', sunAzimuthDeg: 250, sunElevationDeg: -18 },
   },

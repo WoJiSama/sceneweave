@@ -425,7 +425,7 @@ function groupBuilding(
   const metadata = inherited ?? base
   const id = base?.id ?? allocate('building')
   let building: BuildingV2 = metadata ? { ...metadata, id, roomIds: members, visibility } : {
-    id, floorId: room.floorId, name: `Building ${doc.buildings.length + 1}`,
+    id, floorId: room.floorId, name: `建筑 ${doc.buildings.length + 1}`,
     roomIds: members, visibility, wallStyle: style, roof: roofForWallStyle(style),
   }
   const owners = new Map(floorBuildings.flatMap(owner => owner.roomIds.map(member => [member, owner] as const)))
@@ -444,7 +444,7 @@ export function addRoomWithSharedWalls(doc: WorldDocumentV2, input: AddRoomInput
   const spaceId = input.spaceId ?? cavity?.id ?? islandOwner(doc, input.floorId, input.polygonMm)?.id
   const room: RoomV2 = {
     ...(spaceId && { spaceId }),
-    id: allocate('room'), floorId: floor.id, name: input.name ?? 'Room', purpose: input.purpose ?? '',
+    id: allocate('room'), floorId: floor.id, name: input.name ?? '房间', purpose: input.purpose ?? '',
     ...(input.layerId !== undefined && { layerId: input.layerId }),
     ...(input.packId !== undefined && { packId: input.packId }),
     ...(input.supportElevationMm !== undefined && { supportElevationMm: input.supportElevationMm }),

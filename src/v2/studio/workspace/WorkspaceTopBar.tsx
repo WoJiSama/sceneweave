@@ -155,10 +155,12 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
           }} />
         <div className="sw-ws-save">{props.saveControls}</div>
       </> : <span className="sw-ws-name sw-player-name">玩家地图</span>}
-      <button type="button" className="sw-ws-button" aria-label="撤销" title="撤销 (Ctrl+Z)"
-        disabled={!gm || !props.canUndo} onClick={props.onUndo}><Undo2 size={16} aria-hidden="true" /></button>
-      <button type="button" className="sw-ws-button" aria-label="重做" title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
-        disabled={!gm || !props.canRedo} onClick={props.onRedo}><Redo2 size={16} aria-hidden="true" /></button>
+      {gm && <>
+        <button type="button" className="sw-ws-button" aria-label="撤销" title="撤销 (Ctrl+Z)"
+          disabled={!props.canUndo} onClick={props.onUndo}><Undo2 size={16} aria-hidden="true" /></button>
+        <button type="button" className="sw-ws-button" aria-label="重做" title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
+          disabled={!props.canRedo} onClick={props.onRedo}><Redo2 size={16} aria-hidden="true" /></button>
+      </>}
       <button type="button" className="sw-ws-button" ref={props.hideHudButtonRef} aria-label="隐藏界面"
         title="隐藏界面 (H)" aria-keyshortcuts="H" onClick={props.onHideHud}><EyeOff size={16} aria-hidden="true" /></button>
     </div>

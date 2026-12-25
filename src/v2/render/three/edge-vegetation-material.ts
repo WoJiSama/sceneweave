@@ -44,15 +44,27 @@ void swEcoDirect(const in IncidentLight light, const in vec3 p, const in vec3 n,
 #define RE_Direct swEcoDirect
 `
 
+const nearCameraFade = /* glsl */ `
+#include <alphatest_fragment>
+if (vEcoCamDist < 1.4) {
+  float ecoNearMask = smoothstep(0.45, 1.4, vEcoCamDist);
+  float ecoDither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  if (ecoDither > ecoNearMask) discard;
+}
+`
+
 function animate(material: THREE.Material, uniforms: EdgeEcologyUniformsV3, translucent: boolean) {
   material.customProgramCacheKey = () => 'sw-ecology-v3.2/' + material.type + (translucent ? '/leaf' : '/solid')
   material.onBeforeCompile = shader => {
     shader.uniforms.swEcologyWind = uniforms.swEcologyWind
     shader.vertexShader = wind + shader.vertexShader.replace('#include <begin_vertex>', displacement)
     if (translucent) {
-      shader.vertexShader = 'varying float vEcoTip;\n' +
+      shader.vertexShader = 'varying float vEcoTip;\nvarying float vEcoCamDist;\n' +
         shader.vertexShader.replace('#include <uv_vertex>', '#include <uv_vertex>\nvEcoTip = aEcoWind.w;')
-      shader.fragmentShader = shader.fragmentShader.replace('#include <lights_physical_pars_fragment>', transmission)
+          .replace('#include <project_vertex>', '#include <project_vertex>\nvEcoCamDist = projectionMatrix[3][3] > 0.5 ? 999.0 : length(mvPosition.xyz);')
+      shader.fragmentShader = 'varying float vEcoCamDist;\n' +
+        shader.fragmentShader.replace('#include <alphatest_fragment>', nearCameraFade)
+          .replace('#include <lights_physical_pars_fragment>', transmission)
     }
   }
 }

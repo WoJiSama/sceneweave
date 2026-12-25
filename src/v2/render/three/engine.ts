@@ -3595,7 +3595,7 @@ export class SceneweaveThreeEngine {
       for (const terrain of mounted.world?.terrains ?? []) tintLandscape(terrain.group, color)
     }
     this.configurePaint(mounted, environment)
-    this.sun.shadow.intensity = settings.light.shadow / 100
+    this.sun.shadow.intensity = this.effectiveShadowIntensity(settings.light.shadow / 100, environment)
     this.rain = groundRain(environment.weather)
     const sun = mapLight(environment, settings.light)
     mounted.surfaces.applySurface(settings.surface, this.rain, sun, mounted.view)
@@ -3672,6 +3672,7 @@ export class SceneweaveThreeEngine {
     this.scene.background = mode === 'perspective' ? null : this.sky.uniformColors.skyHorizon.value
     this.scene.fog = mode === 'perspective' ? this.fog : null
     this.lastPose = undefined
+    this.applyAtmosphere(1)
     this.sun.shadow.needsUpdate = true
     this.viewportRevision++
   }
@@ -4814,9 +4815,41 @@ export class SceneweaveThreeEngine {
     }
   }
 
+  private isNightEnvironment(environment = this.layerView?.environment ?? this.mounted?.view.environment): boolean {
+    return environment?.timeOfDay === 'night' || environment?.mood === 'night'
+  }
+
+  private effectiveShadowIntensity(authored: number, environment?: EnvironmentV2): number {
+    if (this.projectionMode !== 'ortho-topdown' || this.isNightEnvironment(environment)) return authored
+    return Math.min(authored, 0.72)
+  }
+
+  private orthoLightingTarget(state: Atmosphere) {
+    if (this.projectionMode !== 'ortho-topdown' || this.isNightEnvironment()) {
+      return { direction: state.direction, hemiIntensity: state.hemiIntensity, ambientIntensity: state.ambientIntensity }
+    }
+    let direction = state.direction
+    const minY = Math.sin(THREE.MathUtils.degToRad(45))
+    if (direction.y < minY) {
+      const horiz = Math.hypot(direction.x, direction.z)
+      const horizTarget = Math.sqrt(1 - minY * minY)
+      const scale = horiz > 1e-4 ? horizTarget / horiz : 0
+      direction = new THREE.Vector3(
+        horiz > 1e-4 ? direction.x * scale : 0,
+        minY,
+        horiz > 1e-4 ? direction.z * scale : horizTarget,
+      ).normalize()
+    }
+    const fillOn = state.hemiIntensity > 0 || state.ambientIntensity > 0
+    const hemiIntensity = fillOn ? Math.max(state.hemiIntensity, 1.35) : state.hemiIntensity
+    const ambientIntensity = fillOn ? Math.max(state.ambientIntensity, 0.22) : state.ambientIntensity
+    return { direction, hemiIntensity, ambientIntensity }
+  }
+
   private applyAtmosphere(blend: number): void {
     const state = this.targetAtmosphere
     if (!state) return
+    const target = this.orthoLightingTarget(state)
     // Interpolating identical endpoints as two products can toggle the last
     // bit at a cache rounding boundary and rebake an entirely still scene.
     const ease = (from: number, to: number) => blend === 1 ? to : from + (to - from) * blend
@@ -4830,17 +4863,18 @@ export class SceneweaveThreeEngine {
     this.fogClarity = ease(this.fogClarity, state.fogClarity)
     this.sun.color.lerp(state.sunColor, blend)
     this.sun.intensity = ease(this.sun.intensity, state.sunIntensity)
-    if (this.sunDirection.distanceToSquared(state.direction) > 0.00000001) {
+    this.sun.shadow.intensity = ease(this.sun.shadow.intensity, this.effectiveShadowIntensity(this.visuals.light.shadow / 100))
+    if (this.sunDirection.distanceToSquared(target.direction) > 0.00000001) {
       this.sunOrientation.setFromUnitVectors(new THREE.Vector3(0, 1, 0), this.sunDirection)
-      this.sunTarget.setFromUnitVectors(new THREE.Vector3(0, 1, 0), state.direction)
+      this.sunTarget.setFromUnitVectors(new THREE.Vector3(0, 1, 0), target.direction)
       this.sunDirection.set(0, 1, 0).applyQuaternion(this.sunOrientation.slerp(this.sunTarget, blend))
       this.fitSunShadow()
     }
     this.hemisphere.color.lerp(state.hemiSky, blend)
     this.hemisphere.groundColor.lerp(state.hemiGround, blend)
-    this.hemisphere.intensity = ease(this.hemisphere.intensity, state.hemiIntensity)
+    this.hemisphere.intensity = ease(this.hemisphere.intensity, target.hemiIntensity)
     this.ambient.color.lerp(state.ambientColor, blend)
-    this.ambient.intensity = ease(this.ambient.intensity, state.ambientIntensity)
+    this.ambient.intensity = ease(this.ambient.intensity, target.ambientIntensity)
     this.renderer.toneMappingExposure = ease(this.renderer.toneMappingExposure, state.exposure)
     this.windowColor.lerp(state.windowColor, blend)
     this.windowIntensity = ease(this.windowIntensity, state.windowIntensity)
@@ -5053,7 +5087,8 @@ export class SceneweaveThreeEngine {
     if (!prepare) {
       this.airEffects.update(effect, { view, architecture: surfaces.architecture.group, camera, wind: this.wind, resolvePack,
         groundY: (x, z) => surfaces.terrainProvider?.getGroundHeightAt(x, z) ?? mounted.datum, darkness })
-      this.canopy.update(effect, { view, props: mounted.props, camera, resolvePack, batches: mounted.batches })
+      this.canopy.update(effect, { view, props: mounted.props, camera, resolvePack, batches: mounted.batches,
+        siblings: world?.canopyFloors })
     }
     this.effectMetrics.particles = this.airEffects.count
     this.effectMetrics.treesWithLeaves = this.canopy.count

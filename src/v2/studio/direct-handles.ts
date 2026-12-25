@@ -83,6 +83,42 @@ function describeFootprint(polygon: PointMm[], storeys: number) {
   return Number(((box.right - box.left) / 1000).toFixed(2)) + ' × ' + m(Math.round(box.bottom - box.top)) + ' · ' + storeys + ' 层'
 }
 
+const COMPACT_ROOM_WIDTH_PX = 220
+const COMPACT_ROOM_HEIGHT_PX = 160
+const HANDLE_MIN_GAP_PX = 36
+const EDGE_OFFSET_3D_PX = 24
+const EDGE_OFFSET_2D_PX = 22
+const CORNER_OFFSET_PX = 26
+const FLIP_CORNER_OFFSET_PX = 28
+const FLIP_TANGENT_SPREAD_PX = 18
+const BUTTON_PRIORITY: Partial<Record<HandleKind, number>> = {
+  height: 0,
+  rotate: 1,
+  move: 2,
+  pitch: 3,
+  'flip-x': 4,
+  'flip-y': 5,
+}
+
+function outwardUnit(anchor: PointMm, origin: PointMm, fallback: PointMm): PointMm {
+  const d = delta(origin, anchor)
+  const len = Math.hypot(d.x, d.y)
+  if (len < 1) {
+    const flen = Math.hypot(fallback.x, fallback.y) || 1
+    return { x: fallback.x / flen, y: fallback.y / flen }
+  }
+  return { x: d.x / len, y: d.y / len }
+}
+
+function roomScreenBounds(room: RoomV2, projection: HandleProjection) {
+  const projected = room.polygonMm
+    .map(p => projection.project(p, room.elevationMm))
+    .filter((p): p is PointMm => !!p)
+  if (!projected.length) return undefined
+  const box = limits(projected)
+  return { ...box, width: box.right - box.left, height: box.bottom - box.top }
+}
+
 function normalPixels(projection: HandleProjection, p: PointMm, elevation: number, axis: PointMm, length: number) {
   const a = projection.project(p, elevation)
   const b = projection.project(shift(p, axis, 1000), elevation)
@@ -156,7 +192,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
     const pitched = room.storeySection?.hasRoof !== false && ['gable', 'saltbox', 'gambrel', 'hip', 'spire'].includes(layout.roof.style)
     // Keep the roof grips clear of the two-line sign and address in plan view.
     const labelY = !space && (room.mapLabel || room.address) ? projection.project(center, top)?.y : undefined
-    const roofOffsetY = labelY == null ? -20 : labelY < 56 ? 42 : -42
+    const roofOffsetY = labelY == null ? (space ? -26 : -22) : labelY < 56 ? 42 : -42
     function pitchChange({ dyMm }: DragInput) {
       const pitchDeg = clamp(layout!.roof.pitchDeg + Math.round(dyMm / 100), 0, 75)
       return { text: '屋顶坡度 ' + pitchDeg + '°', previewKey: 'pitch-' + pitchDeg,
@@ -179,7 +215,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
         } })
     }
     if (pitched) handles.push({ key: 'pitch', kind: 'pitch', label: '拖动调整屋顶坡度', point: center, elevation: top,
-      offset: { x: 38, y: roofOffsetY }, change: pitchChange })
+      offset: { x: 36, y: roofOffsetY }, change: pitchChange })
     if (room.tower) {
       const tower = room.tower
       handles.push({ key: 'radius', kind: 'radius', label: '拖动调整圆塔半径', elevation, point: shift(center, { x: tower.radiusMm, y: 0 }),
@@ -194,7 +230,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
       for (const face of layout.faces) {
         const { edgeIndex, normal } = face
         const point = buildingFacePoint(face, .5)
-        const offset = normalPixels(projection, point, elevation, normal, space ? 12 : 23)
+        const offset = normalPixels(projection, point, elevation, normal, space ? EDGE_OFFSET_3D_PX : EDGE_OFFSET_2D_PX)
         handles.push({ kind: 'edge', key: 'edge-' + edgeIndex, label: '拉伸第 ' + (edgeIndex + 1) + ' 面', point,
           elevation, offset, angle: Math.atan2(offset.y, offset.x) * 180 / Math.PI,
           change({ from, to, altKey }) {
@@ -223,7 +259,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
       store.transformPlanSelection(view.floor.id, plan, { ...edit, pivotMm: center })
     const group = entities.length > 1
     if (!prop || space) handles.push({ kind: 'rotate', key: 'rotate', label: '拖动旋转 · Alt 自由旋转',
-      point: { x: right, y: top }, elevation, offset: { x: 22, y: -22 },
+      point: { x: right, y: top }, elevation, offset: { x: 24, y: -24 },
       guide: { center, radiusMm: Math.hypot(right - center.x, top - center.y) },
       change({ from, to, altKey }) {
         const angle = (p: PointMm) => Math.atan2(p.y - center.y, p.x - center.x) * 180 / Math.PI
@@ -234,7 +270,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
           previewKey: 'rotate-' + deltaDeg, action: deltaDeg ? transform({ kind: 'rotate', deltaDeg }) : undefined }
       } })
     if (space && room) handles.push({ kind: 'move', key: 'room-move', label: '拖动移动本房间',
-      point: center, elevation,
+      point: { x: left, y: bottom }, elevation, offset: { x: -24, y: 24 },
       change({ from, to }) {
         const offset = delta(from, to)
         return { text: '平移 ' + m(dist(from, to)), previewKey: offset.x + ',' + offset.y,
@@ -250,7 +286,7 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
     for (const axis of ['x', 'y'] as const) {
       handles.push({ kind: axis === 'x' ? 'flip-x' : 'flip-y', key: 'flip-' + axis,
         label: axis === 'x' ? '图内水平翻转' : '图内垂直翻转', point: { x: left, y: top }, elevation,
-        offset: { x: axis === 'x' ? -23 : 15, y: -28 }, activate: transform({ kind: 'flip', axis }) })
+        offset: { x: axis === 'x' ? -24 : 8, y: -26 }, activate: transform({ kind: 'flip', axis }) })
     }
     if (prop) handles.push({ kind: 'height', key: 'prop-height', label: '拖动调整物件高度', point: prop.positionMm,
       elevation: Math.round(elevation + prop.sizeMm.height * (prop.scale ?? 1)), offset: { x: 32, y: -24 },
@@ -259,38 +295,91 @@ export function buildDirectHandles(target: HandleTarget, projection: HandleProje
         return { text: '标高 ' + m(elevationMm), action: store => store.updateProp(prop.id, { elevationMm }) }
       } })
   }
-  if (space && room) spaceRoomControls(handles, projection)
+  if (space && room) spaceRoomControls(handles, room, projection)
   return [...handles, ...lineHandles(target, projection, space)]
 }
 
-/** Leave edge grips on their own face. A low camera can project the flip
- * buttons directly over the storey control, even on a full-size house. */
-function spaceRoomControls(handles: DirectHandle[], projection: HandleProjection) {
+/** Frame rooms from the outside in 3D: keep edge/radius grips anchored to their
+ * faces, fold secondary controls on compact footprints, and avoid piling
+ * buttons onto each other or over interior furniture. */
+function spaceRoomControls(handles: DirectHandle[], room: RoomV2, projection: HandleProjection) {
+  const floor = roomScreenBounds(room, projection)
+  const hasHeight = handles.some(h => h.kind === 'height')
+  const isSecondary = (kind: HandleKind) => kind === 'flip-x' || kind === 'flip-y' || (kind === 'pitch' && hasHeight)
+  const compact = !!floor && (floor.width < COMPACT_ROOM_WIDTH_PX || floor.height < COMPACT_ROOM_HEIGHT_PX)
+  if (compact) {
+    for (let i = handles.length - 1; i >= 0; i--) {
+      if (isSecondary(handles[i].kind)) handles.splice(i, 1)
+    }
+  }
   const occupied: PointMm[] = []
-  const buttons: { handle: DirectHandle; anchor: PointMm; point: PointMm }[] = []
+  const buttons: { handle: DirectHandle; anchor: PointMm; point: PointMm; outward: PointMm }[] = []
   for (const handle of handles) {
     const anchor = projection.project(handle.point, handle.elevation)
     if (!anchor) continue
+    let outward: PointMm = { x: 0, y: -1 }
+    if (floor && (handle.kind === 'rotate' || handle.kind === 'move')) {
+      const fallback = handle.kind === 'rotate' ? { x: 1, y: -1 } : { x: -1, y: 1 }
+      outward = outwardUnit(anchor, floor.center, fallback)
+      handle.offset = { x: Math.round(outward.x * CORNER_OFFSET_PX), y: Math.round(outward.y * CORNER_OFFSET_PX) }
+    } else if (floor && (handle.kind === 'flip-x' || handle.kind === 'flip-y')) {
+      outward = outwardUnit(anchor, floor.center, { x: -1, y: -1 })
+      const tangent = { x: -outward.y, y: outward.x }
+      const sign = handle.kind === 'flip-x' ? -1 : 1
+      handle.offset = {
+        x: Math.round(outward.x * FLIP_CORNER_OFFSET_PX + tangent.x * sign * FLIP_TANGENT_SPREAD_PX),
+        y: Math.round(outward.y * FLIP_CORNER_OFFSET_PX + tangent.y * sign * FLIP_TANGENT_SPREAD_PX),
+      }
+    } else if (floor && handle.kind !== 'edge' && handle.kind !== 'radius') {
+      outward = handle.kind === 'height' || handle.kind === 'pitch'
+        ? { x: 0, y: -1 }
+        : outwardUnit(anchor, floor.center, { x: 0, y: -1 })
+    }
     const origin = handle.offset ?? { x: 0, y: 0 }
     const point = shift(anchor, origin)
-    if (handle.kind === 'edge' || handle.guide) occupied.push(point)
-    else buttons.push({ handle, anchor, point })
+    if (handle.kind === 'edge' || handle.kind === 'radius') occupied.push(point)
+    else buttons.push({ handle, anchor, point, outward })
   }
-  const free = (p: PointMm) => p.x >= 18 && p.y >= 19 && p.x <= projection.width - 18
-    && p.y <= projection.height - 19 && occupied.every(other => dist(other, p) >= 36)
-  for (const { handle, anchor, point } of buttons) {
-    let next = point
-    if (!free(point)) {
-      for (const step of [38, 76, 114]) {
-        const available = [{ x: point.x - step, y: point.y }, { x: point.x, y: point.y - step },
-          { x: point.x + step, y: point.y }, { x: point.x, y: point.y + step }].find(free)
-        if (!available) continue
-        next = available
-        handle.offset = delta(anchor, next)
-        break
+  buttons.sort((a, b) => (BUTTON_PRIORITY[a.handle.kind] ?? 9) - (BUTTON_PRIORITY[b.handle.kind] ?? 9))
+  const inBounds = (p: PointMm) => p.x >= 16 && p.y >= 16 && p.x <= projection.width - 16 && p.y <= projection.height - 16
+  const inInterior = (p: PointMm) => !!floor && floor.width > 24 && floor.height > 24
+    && p.x > floor.left + 8 && p.x < floor.right - 8 && p.y > floor.top + 8 && p.y < floor.bottom - 8
+  const clearOfOthers = (p: PointMm) => occupied.every(other => dist(other, p) >= HANDLE_MIN_GAP_PX)
+  const freeOutside = (p: PointMm) => inBounds(p) && !inInterior(p) && clearOfOthers(p)
+  const freeAny = (p: PointMm) => inBounds(p) && clearOfOthers(p)
+  const dropped = new Set<string>()
+  const search = (point: PointMm, outward: PointMm, predicate: (p: PointMm) => boolean) => {
+    const tangent = { x: -outward.y, y: outward.x }
+    const directions = [
+      outward,
+      tangent,
+      { x: -tangent.x, y: -tangent.y },
+      { x: -outward.x, y: -outward.y },
+    ]
+    for (const step of [38, 44, 56, 76, 114, 152]) {
+      for (const dir of directions) {
+        const candidate = { x: Math.round(point.x + dir.x * step), y: Math.round(point.y + dir.y * step) }
+        if (predicate(candidate)) return candidate
       }
     }
+    return undefined
+  }
+  for (const { handle, anchor, point, outward } of buttons) {
+    let next: PointMm | undefined = freeOutside(point) ? point : search(point, outward, freeOutside)
+    if (!next && !isSecondary(handle.kind)) {
+      next = freeAny(point) ? point : search(point, outward, freeAny) ?? point
+    }
+    if (!next) {
+      dropped.add(handle.key)
+      continue
+    }
+    if (next !== point) handle.offset = delta(anchor, next)
     occupied.push(next)
+  }
+  if (dropped.size) {
+    for (let i = handles.length - 1; i >= 0; i--) {
+      if (dropped.has(handles[i].key)) handles.splice(i, 1)
+    }
   }
 }
 

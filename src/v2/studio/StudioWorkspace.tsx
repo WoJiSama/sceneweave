@@ -1,6 +1,6 @@
 import {
   Bot, Box, ChevronDown, ChevronUp, Download, Eye, FileCode2, Image, LockKeyhole, LockKeyholeOpen, Minus,
-  MousePointer2, Plus, RotateCw, Settings2, SprayCan, Upload,
+  MousePointer2, Pause, Play, Plus, RotateCw, Settings2, SprayCan, Upload,
 } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
@@ -51,7 +51,7 @@ import { groundOnly, groundProjection, placementChecks } from './placement-suppo
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import {
   DistrictActions, DistrictCutInsertBar, DistrictInlineBar, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
-  readWorkspaceLayout, saveWorkspaceLayout, shouldAutoOpenLeftPanel,
+  atmospherePeriod, readWorkspaceLayout, saveWorkspaceLayout, shouldAutoOpenLeftPanel,
   type DistrictDrawingSettings, type DistrictInlineBarProps, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
 } from './workspace/index.js'
 import './workspace/workspace.css'
@@ -382,6 +382,22 @@ export function parsePreviewLookOverride(search?: string): LightingLook | undefi
 export function withPreviewLook(doc: WorldDocumentV2, lookStyle?: LightingLook): WorldDocumentV2 {
   if (!lookStyle || lookStyle === doc.environment.lookStyle) return doc
   return { ...doc, environment: { ...doc.environment, lookStyle } }
+}
+
+export function resolveEffectiveLookPreview(
+  saveKind: 'saved' | 'saving' | 'temporary' | 'preview' | 'error',
+  showcaseLookPreview?: LightingLook,
+  urlLookOverride?: LightingLook,
+): LightingLook | undefined {
+  return (saveKind === 'preview' ? showcaseLookPreview : undefined) ?? urlLookOverride
+}
+
+export function resolveDistrictCategoryAction(
+  hasSelectedDistrict: boolean,
+  isDrawingDistrict: boolean,
+): 'draw' | 'keep-drawing' | 'edit' {
+  if (hasSelectedDistrict) return 'edit'
+  return isDrawingDistrict ? 'keep-drawing' : 'draw'
 }
 
 function sameExceptLook(a: WorldDocumentV2, b: WorldDocumentV2) {
@@ -999,7 +1015,10 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   atlas, plugins = defaultExtensions, innPractice = false, startIn3D = false, uiTheme, onChangeUiTheme }: WorkspaceProps) {
   const { host: extensionHost, enabledPlugins, registryRevision } = useStudioExtensions(plugins)
   const doc = useSyncExternalStore(store.subscribe, store.getSnapshot)
-  const [previewLookStyle] = useState(() => parsePreviewLookOverride(window.location.search))
+  const [urlLookOverride] = useState(() => parsePreviewLookOverride(window.location.search))
+  const [showcaseLookPreview, setShowcaseLookPreview] = useState<LightingLook | undefined>()
+  const previewLookStyle = resolveEffectiveLookPreview(saveStatus.kind, showcaseLookPreview, urlLookOverride)
+  useEffect(() => { setShowcaseLookPreview(undefined) }, [doc.id])
   const doorLinks = useMemo(() => new Map(atlas?.links.flatMap(link =>
     link.source.kind === 'door' && link.source.mapId === doc.id ? [[link.source.openingId, link] as const] : [])), [doc.id, atlas?.links])
   const linkedRooms = useMemo(() => new Set(doc.walls.filter(w => w.openings.some(o => doorLinks.has(o.id)))
@@ -1826,6 +1845,17 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   }
 
   function chooseCategory(next: Category) {
+    if (next === 'districts') {
+      const action = resolveDistrictCategoryAction(Boolean(selectedDistrict), drawingDistrict)
+      if (action === 'draw') {
+        beginDistrict(districtSettings)
+        return
+      }
+      if (action === 'keep-drawing') {
+        focusDrawing()
+        return
+      }
+    }
     const entry = categories.find(item => item.id === next)!
     const nextTool = next === category && next !== 'districts' ? tool : entry.tool
     chooseTool(nextTool, next, next === 'houses' ? { kind: 'placeAssembly' } : undefined)
@@ -5384,8 +5414,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function renderLookStyle() {
     return <div className="sw-field"><span>光影风格</span>
-      <Segmented label="光影风格" choices={lightingLookLabels} value={resolveLookStyle(doc.environment)}
-        onChange={lookStyle => atmosphere({ lookStyle })} />
+      <Segmented label="光影风格" choices={lightingLookLabels} value={resolveLookStyle(view.environment)}
+        onChange={lookStyle => {
+          if (saveStatus.kind === 'preview') setShowcaseLookPreview(lookStyle)
+          else atmosphere({ lookStyle })
+        }} />
     </div>
   }
 
@@ -5535,6 +5568,11 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         {renderSiteChoice()}
         <SelectField label="地面材质" choices={terrainMaterials} value={terrainMaterial} onChange={setTerrainMaterial} />
         <p className="sw-muted">闭合轮廓即可创建分区，地面与生成内容可一起撤销。</p>
+        <div className="sw-actions">
+          <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill' })}>区域填充</button>
+          <button type="button" className="sw-button" onClick={() => districtAction({ kind: 'fill', targetKind: 'road' })}>沿路填充</button>
+          <button type="button" className="sw-button" onClick={startInsert}>弹性插块</button>
+        </div>
       </> : <>
         <p className="sw-muted">从快捷条画分区，或用弹性插块拉开空间。选中已有分区后可切分、合并、划转、用画笔擦除或恢复填充，也可进行结构嫁接。</p>
         <div className="sw-actions">
@@ -6566,7 +6604,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           }}
           onReroll={() => setDistrictSettings(current => ({ ...current, seed: (current.seed + 1) >>> 0 }))}
           canConfirm={!!boundGround && !selectedLocked} onConfirm={() => { if (boundGround) commitDistrict(boundGround.polygonMm) }}
-          onCancel={() => { editor.current?.cancelDraft(); chooseRailTool('select') }} />
+          onCancel={() => { editor.current?.cancelDraft(); chooseTool('select', 'districts'); canvas.current?.focus({ preventScroll: true }) }} />
       </>
     }
     return <DrawingOptions resetKey={tool} actions={(tool === 'prop' || (show2D && traceUnderlay)) && <>
@@ -6694,6 +6732,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     } : undefined
   return <main className="sw-workspace" data-view={preparing ? '2d' : viewMode} data-layout={layout} data-clean={cleanView || undefined}
     data-opening={preparing ? viewMode : anticipating ? '3d' : undefined}
+    data-scene-tone={atmospherePeriod(view.environment, clock.minute) === 'night' ? 'night' : undefined}
     data-left={isGM && leftOpen} data-gm={isGM} data-drawer={drawerOpen && isGM} data-saving={saveStatus.kind === 'saving' || undefined}>
     {isGM && <>
       <MapToolRail category={category} onChoose={chooseCategory} />
@@ -6753,7 +6792,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
           </div>}
         {viewMode === 'split' && !preparing && <span className="sw-pane-label">{isGM ? '2D 战术编辑' : '2D 玩家视图'}</span>}
       </section>}
-      {keepThree && <section className="sw-viewport-pane sw-viewport-3d" aria-label="Three.js 3D 实时同步"
+      {keepThree && <section className="sw-viewport-pane sw-viewport-3d" aria-label="3D 实时沙盘"
         onPointerDownCapture={() => nav.setActiveViewport('3d')} onWheelCapture={() => nav.setActiveViewport('3d')}
         onClickCapture={() => nav.setActiveViewport('3d')} onFocusCapture={() => nav.setActiveViewport('3d')}
         hidden={!needsThree && !anticipating && fading !== '3d'} data-preparing={preparing || anticipating || (orthoPlan && !overlay)}
@@ -6773,7 +6812,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       </Suspense>}
       {show3D && !orthoPreview && !preparing && !threeError && runtime && spatialHandles && <Suspense fallback={null}>
           <SpatialHandles {...spatialHandles} editor={editor} runtime={runtime} /></Suspense>}
-        {viewMode === 'split' && !preparing && <span className="sw-pane-label">Three.js 3D 实时同步</span>}
+        {viewMode === 'split' && !preparing && <span className="sw-pane-label">3D 实时沙盘</span>}
         {isGM && show3D && blocked3D && <span className="sw-support-reason" role="status">{blocked3D}</span>}
         {threeError ? <div className="sw-canvas-message" role="alert">
           <strong>3D 视图暂时不可用</strong><p>{threeError}</p>
@@ -6950,13 +6989,19 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         if (next) visitViewpoint(next, !!next.arrivalFeetMm)
       }}
       sceneExtras={activeThreePack && !threeError && <>
-        <SelectField label="取景" choices={cameraOptions} value={camera} onChange={changeCamera} />
+        <select className="sw-ws-story" aria-label="取景" title="取景机位" value={camera}
+          onChange={event => changeCamera(event.currentTarget.value as CameraPreset)}>
+          {entries(cameraOptions).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
         {viewMode === '3d' && <button type="button" className="sw-ws-button" aria-pressed={orthoPreview}
           title="正交对照平面取景，按 Esc 恢复透视操作" onClick={() => setTopDown(value => !value)}>
           {orthoPreview ? '返回透视' : '垂直俯视'}
         </button>}
-        {isGM && <button type="button" className="sw-ws-button" aria-pressed={animateMap}
-          onClick={() => setAnimateMap(value => !value)}>{animateMap ? '暂停入场动效' : '播放入场动效'}</button>}
+        {isGM && <button type="button" className="sw-ws-button" aria-label="3D 环境动态"
+          title={animateMap ? '暂停动效' : '播放动效'} aria-pressed={animateMap}
+          onClick={() => setAnimateMap(value => !value)}>
+          {animateMap ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}动效
+        </button>}
       </>}
       extensions3D={activeThreePack && !threeError
         && <ExtensionSlotRender slot="viewport3d" plugins={enabledPlugins} context={slotContext} host={extensionHost} />} />

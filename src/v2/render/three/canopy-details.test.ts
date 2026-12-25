@@ -122,6 +122,79 @@ describe('nearby tree canopy', () => {
     } finally { canopy.dispose() }
   })
 
+  it('cuts off-axis and inside-crown canopies in perspective but never in ortho top-down', () => {
+    const fixture = scene()
+    const { node, camera, batches, crown, trunk } = fixture
+    const canopy = new CanopyDetails()
+    const original = crown.scale.clone(), keep = trunk.scale.clone()
+    try {
+      // Off-center tree occupying half the screen (~1.05 * crownRadius lateral offset).
+      // node at (15, 0, 14), size width=4m/depth=4.2m/height=6.5m -> crownRadius=2.1m, at=(15, 4.55, 14)
+      camera.position.set(17.2, 4.55, 17.0)
+      camera.lookAt(17.2, 4.55, 10.0)
+      for (let i = 0; i < 8; i++) canopy.update({ ...frame, elapsed: i * .032 + 1 }, fixture)
+      expect(canopy.obscuring).toBe(true)
+      expect(batches.exclude).toHaveBeenCalledWith(node, true)
+      canopy.render(() => {
+        expect(crown.scale.x).toBeLessThan(.2)
+        expect(trunk.scale).toEqual(keep)
+      })
+      expect(crown.scale).toEqual(original)
+
+      // Camera inside the crown looking away from its center still cuts it out.
+      camera.position.set(15, 3.6, 14.8)
+      camera.lookAt(15, 3.6, 20)
+      for (let i = 0; i < 8; i++) canopy.update({ ...frame, elapsed: i * .032 + 2 }, fixture)
+      expect(canopy.obscuring).toBe(true)
+
+      // Orthographic top-down view never cuts crowns even when directly over the tree.
+      const ortho = new THREE.OrthographicCamera(-10, 10, 10, -10, .1, 100)
+      ortho.position.set(15, 5.2, 14)
+      ortho.up.set(0, 0, -1)
+      ortho.lookAt(15, 0, 14)
+      ortho.updateProjectionMatrix()
+      ortho.updateMatrixWorld()
+      const orthoFixture = { ...fixture, camera: ortho }
+      for (let i = 0; i < 16; i++) canopy.update({ ...frame, elapsed: i * .06 + 3 }, orthoFixture)
+      expect(canopy.obscuring).toBe(false)
+      expect(batches.exclude).toHaveBeenLastCalledWith(node, false)
+    } finally { canopy.dispose() }
+  })
+
+  it('cuts obscuring trees on sibling floors using the sibling floor batches', () => {
+    const primary = scene()
+    const sibling = scene()
+    // Move the sibling tree near the camera while the primary tree stays far away.
+    sibling.node.position.set(15, 0, 14)
+    primary.node.position.set(55, 0, 55)
+    primary.camera.position.set(17.1, 4.55, 16.5)
+    primary.camera.lookAt(17.1, 4.55, 10)
+    const canopy = new CanopyDetails()
+    const original = sibling.crown.scale.clone(), keep = sibling.trunk.scale.clone()
+    try {
+      const input = {
+        ...primary,
+        siblings: [{ view: sibling.view, props: sibling.props, batches: sibling.batches }],
+      }
+      for (let i = 0; i < 8; i++) canopy.update({ ...frame, elapsed: i * .032 + 1 }, input)
+      expect(canopy.obscuring).toBe(true)
+      expect(sibling.batches.exclude).toHaveBeenCalledWith(sibling.node, true)
+      expect(primary.batches.exclude).not.toHaveBeenCalled()
+      canopy.render(() => {
+        expect(sibling.crown.scale.x).toBeLessThan(.2)
+        expect(sibling.trunk.scale).toEqual(keep)
+      })
+      expect(sibling.crown.scale).toEqual(original)
+
+      // Pulling away restores exclusion on the sibling floor's batches.
+      primary.camera.position.set(17.1, 4.55, 34)
+      primary.camera.lookAt(17.1, 4.55, 10)
+      for (let i = 0; i < 16; i++) canopy.update({ ...frame, elapsed: i * .06 + 2 }, input)
+      expect(canopy.obscuring).toBe(false)
+      expect(sibling.batches.exclude).toHaveBeenLastCalledWith(sibling.node, false)
+    } finally { canopy.dispose() }
+  })
+
   it('resamples a newly loaded canopy with descriptive imported geometry names', () => {
     const fixture = scene()
     const canopy = new CanopyDetails()

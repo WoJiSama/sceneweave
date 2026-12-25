@@ -11,17 +11,23 @@ import { isWindCrown } from './wind-field.js'
 type CanopyRecipe = NonNullable<PackRenderRecipe['canopy']>
 type Crown = THREE.Mesh<THREE.BufferGeometry>
 
-export interface CanopyFrameInput {
+export interface CanopyFloor {
   view: WorldViewV2
   props: ReadonlyMap<string, PropNode3D>
+  batches?: Pick<StaticPropBatches, 'exclude'>
+}
+
+export interface CanopyFrameInput extends CanopyFloor {
   camera: THREE.Camera
   resolvePack: PackResolver
-  batches?: Pick<StaticPropBatches, 'exclude'>
+  siblings?: readonly CanopyFloor[]
 }
 
 interface Tree {
   prop: PropV2
   node: PropNode3D
+  props: ReadonlyMap<string, PropNode3D>
+  batches?: Pick<StaticPropBatches, 'exclude'>
   recipe: CanopyRecipe
   pixels: number
   distance2: number
@@ -91,6 +97,7 @@ export class CanopyDetails {
   private readonly cutting = new Set<Tree>()
   private readonly candidates: Tree[] = []
   private input?: CanopyFrameInput
+  private siblings: CanopyFloor[] = []
   private material?: THREE.MeshStandardMaterial
   private geometry?: THREE.BufferGeometry
   private warmup?: THREE.InstancedMesh
@@ -124,9 +131,20 @@ export class CanopyDetails {
     return mesh
   }
 
+  private sameSiblings(siblings?: readonly CanopyFloor[]) {
+    const next = siblings ?? []
+    if (next.length !== this.siblings.length) return false
+    for (let i = 0; i < next.length; i++) {
+      const a = this.siblings[i], b = next[i]
+      if (a.view !== b.view || a.props !== b.props || a.batches !== b.batches) return false
+    }
+    return true
+  }
+
   private register(input: CanopyFrameInput) {
     const previous = this.input
     if (previous && previous.props === input.props && previous.batches === input.batches &&
+      this.sameSiblings(input.siblings) &&
       previous.view.audience === 'gm' && input.view.audience === 'gm' &&
       previous.view.sourceId === input.view.sourceId && previous.view.floor.id === input.view.floor.id &&
       input.view.props.length === input.props.size) {
@@ -137,37 +155,45 @@ export class CanopyDetails {
       // instances and linked shader only if the mounted nodes also survived.
       if ((before === current || shorter.every((_, i) => before[i] === current[i]))
         && (before.length === current.length || !longer.slice(shorter.length).some(isWindTree))
-        && this.sameTreeNodes(input)) {
+        && this.sameTreeNodes()) {
         this.input = input
         return
       }
     }
     this.reset()
     this.input = input
-    for (const prop of input.view.props) {
-      if (prop.floorId !== input.view.floor.id || !isWindTree(prop)) continue
-      if (input.view.audience === 'player' && input.view.privacyMasks.some(mask => pointInResolvedMask(mask, prop.positionMm))) continue
-      const node = input.props.get(prop.id)
-      const recipe = input.resolvePack(prop.packId)?.renderRecipe?.canopy
-      if (!node || !recipe || recipe.density <= 0) continue
-      const tree = { prop, node, recipe, pixels: 0, distance2: 0, cut: 1, seen: 0 }
-      const key = Math.floor(node.position.x / cellSize) + '/' + Math.floor(node.position.z / cellSize)
-      const cell = this.cells.get(key)
-      if (cell) cell.push(tree)
-      else this.cells.set(key, [tree])
+    const addFloor = ({ view, props, batches }: CanopyFloor) => {
+      for (const prop of view.props) {
+        if (prop.floorId !== view.floor.id || !isWindTree(prop)) continue
+        if (view.audience === 'player' && view.privacyMasks.some(mask => pointInResolvedMask(mask, prop.positionMm))) continue
+        const node = props.get(prop.id)
+        const recipe = input.resolvePack(prop.packId)?.renderRecipe?.canopy
+        if (!node || !recipe || recipe.density <= 0) continue
+        const tree: Tree = { prop, node, props, batches, recipe, pixels: 0, distance2: 0, cut: 1, seen: 0 }
+        const key = Math.floor(node.position.x / cellSize) + '/' + Math.floor(node.position.z / cellSize)
+        const cell = this.cells.get(key)
+        if (cell) cell.push(tree)
+        else this.cells.set(key, [tree])
+      }
     }
+    addFloor(input)
+    this.siblings = (input.siblings ?? []).map(sibling => {
+      addFloor(sibling)
+      return { view: sibling.view, props: sibling.props, batches: sibling.batches }
+    })
   }
 
-  private sameTreeNodes(input: CanopyFrameInput) {
+  private sameTreeNodes() {
     for (const cell of this.cells.values()) for (const tree of cell) {
-      if (input.props.get(tree.prop.id) !== tree.node) return false
+      if (tree.props.get(tree.prop.id) !== tree.node) return false
     }
     return true
   }
 
   update(frame: EffectFrame, input: CanopyFrameInput) {
     if (frame.purpose === 'export') return this.reset()
-    if (this.input?.view !== input.view || this.input.props !== input.props || this.input.batches !== input.batches) this.register(input)
+    if (this.input?.view !== input.view || this.input.props !== input.props || this.input.batches !== input.batches
+      || !this.sameSiblings(input.siblings)) this.register(input)
     if (!this.cells.size) return
     const { camera } = input
     const capture = frame.purpose === 'capture'
@@ -199,9 +225,12 @@ export class CanopyDetails {
         this.clip.copy(this.at).project(camera)
         const outside = .13 + 1.7 * tree.pixels / Math.max(1, frame.heightPx)
         const visible = forward >= -crownRadius && Math.abs(this.clip.x) < 1 + outside && Math.abs(this.clip.y) < 1 + outside
-        const nearLens = forward >= -crownRadius * .65 && forward < Math.min(4.2, crownRadius * 2.1)
-          && d2 - forward * forward < (crownRadius * .72) ** 2
-        const target = !capture && visible && nearLens ? .015 : 1
+        const lateral2 = Math.max(0, d2 - forward * forward)
+        const nearSphere = d2 < (crownRadius * 1.45) ** 2
+        const nearCone = forward >= -crownRadius && forward < Math.min(6.4, crownRadius * 2.05)
+          && lateral2 < (crownRadius * 1.32) ** 2
+        const nearLens = !ortho && (nearSphere || nearCone)
+        const target = !capture && nearLens ? .015 : 1
         this.applyCut(tree, target, blend)
         if (!frame.fast && visible && tree.cut > .35 && tree.pixels >= (capture ? 40 : tier.pixels * (this.active.has(tree) ? .79 : 1))) {
           this.candidates.push(tree)
@@ -243,9 +272,9 @@ export class CanopyDetails {
     if (tree.cut < .995) {
       if (!this.cutting.has(tree)) {
         this.cutting.add(tree)
-        this.input?.batches?.exclude(tree.node, true)
+        tree.batches?.exclude(tree.node, true)
       }
-    } else if (this.cutting.delete(tree)) this.input?.batches?.exclude(tree.node, false)
+    } else if (this.cutting.delete(tree)) tree.batches?.exclude(tree.node, false)
   }
 
   private wake(tree: Tree, crowns: Crown[], budget: number): Detail | undefined {
@@ -372,7 +401,7 @@ export class CanopyDetails {
     for (const [tree, detail] of this.active) this.retire(tree, detail)
     for (const tree of this.cutting) {
       tree.cut = 1
-      this.input?.batches?.exclude(tree.node, false)
+      tree.batches?.exclude(tree.node, false)
     }
     this.cutting.clear()
     this.releaseShared()
@@ -381,6 +410,7 @@ export class CanopyDetails {
   reset() {
     this.sleepAll()
     this.input = undefined
+    this.siblings = []
     this.cells.clear()
     this.candidates.length = 0
   }

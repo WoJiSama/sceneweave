@@ -11,7 +11,8 @@ import type { EnvironmentAtlas } from './environment-atlas.js'
 import type { LightSource } from './floor-lights.js'
 import { disposeFloor, mountFloor, playableBounds, type MountedSurfaces, type ResidentFloor } from './floor-mount.js'
 import type { LampShadows } from './lamp-shadows.js'
-import type { ThreeQuality } from './prop-adapter.js'
+import type { PropNode3D, ThreeQuality } from './prop-adapter.js'
+import type { StaticPropBatches } from './static-prop-batches.js'
 import { ResourceTracker } from './resource-tracker.js'
 import { setSurfaceDetailFrame } from './surface-detail.js'
 import type { TerrainScene } from './terrain.js'
@@ -51,6 +52,7 @@ export class WorldComposition {
 
   private readonly layers: ResidentFloor[] = []
   labelFloors: {view: WorldViewV2; architecture: ArchitectureScene; terrainProvider: MountedSurfaces['terrainProvider']}[] = []
+  canopyFloors: { view: WorldViewV2; props: ReadonlyMap<string, PropNode3D>; batches: StaticPropBatches }[] = []
   private readonly breeze = new THREE.Vector2()
   private readonly sun = new THREE.Vector3()
   private camera?: RenderCamera
@@ -128,6 +130,7 @@ export class WorldComposition {
       this.bounds.union(playableBounds(view, group, surfaces.terrain, staticBounds))
       return { view, architecture: surfaces.architecture, terrainProvider: surfaces.terrainProvider }
     })
+    this.canopyFloors = this.layers.map(({ view, props, batches }) => ({ view, props, batches }))
   }
 
   /** Exchange editable roots without cloning meshes, disposing resources or
@@ -180,6 +183,7 @@ export class WorldComposition {
       const view = views[i]
       layer.view = view
       if (this.labelFloors[i]) this.labelFloors[i].view = view
+      if (this.canopyFloors[i]) this.canopyFloors[i].view = view
       layer.surfaces.terrain.grass?.setSpatialShelter(view)
     })
   }
@@ -263,6 +267,7 @@ export class WorldComposition {
     this.group.removeFromParent()
     for (const layer of this.layers) disposeFloor(layer, retire)
     this.labelFloors = []
+    this.canopyFloors = []
     this.layers.length = this.architectures.length = this.terrains.length = this.surfaces.length = 0
     this.lights.length = this.propCount = 0
     this.group.clear()

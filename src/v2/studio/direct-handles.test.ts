@@ -111,6 +111,94 @@ describe('shared plan and sandbox controls', () => {
     expect(store.getSnapshot()).toBe(before)
   })
 
+  it('de-clutters a compact 5m×4m room in 3D split view and keeps interior furniture clear', () => {
+    const store = new WorldStore(createBlankWorld())
+    const floorId = store.getSnapshot().floors[0].id
+    const room = store.addRoom({ floorId, polygonMm: [
+      { x: 0, y: 0 }, { x: 5000, y: 0 }, { x: 5000, y: 4000 }, { x: 0, y: 4000 },
+    ] })!
+    // Typical 3D split-pane projection: 5m×4m room spans ~160×120px on a 640×700 pane.
+    const splitCamera: HandleProjection = {
+      width: 640, height: 700,
+      project: (p, elev) => ({ x: 240 + p.x * 0.032, y: 290 + p.y * 0.03 - elev * 0.018 }),
+      unproject: p => ({ x: Math.round((p.x - 240) / 0.032), y: Math.round((p.y - 290) / 0.03) }),
+      verticalDelta: (_, __, a, b) => Math.round((a.y - b.y) * 55),
+    }
+    const view = filterWorldForAudience(store.getSnapshot(), 'gm')
+    const handles = buildDirectHandles({
+      doc: store.getSnapshot(), view, selection: [{ kind: 'room', id: room.roomId }], buildingLocked: false,
+    }, splitCamera, true)
+    const keys = handles.map(h => h.key)
+    expect(keys).toHaveLength(7)
+    expect(keys).toEqual(expect.arrayContaining(['height', 'rotate', 'room-move', 'edge-0', 'edge-1', 'edge-2', 'edge-3']))
+    expect(keys).not.toContain('pitch')
+    expect(keys).not.toContain('flip-x')
+    expect(keys).not.toContain('flip-y')
+    const screenPos = (h: (typeof handles)[number]) => {
+      const p = splitCamera.project(h.point, h.elevation)!
+      return { x: p.x + (h.offset?.x ?? 0), y: p.y + (h.offset?.y ?? 0) }
+    }
+    // Floor box is [240..400] × [290..410]; no handle may sit inside the interior furniture zone.
+    for (const handle of handles) {
+      const p = screenPos(handle)
+      const inside = p.x > 248 && p.x < 392 && p.y > 298 && p.y < 402
+      expect(inside, `${handle.key} landed inside room interior at (${p.x}, ${p.y})`).toBe(false)
+    }
+    // Non-edge buttons maintain at least 36px clearance from every other handle.
+    const buttons = handles.filter(h => h.kind !== 'edge' && h.kind !== 'radius')
+    for (const btn of buttons) {
+      const a = screenPos(btn)
+      for (const other of handles) {
+        if (other.key === btn.key) continue
+        const b = screenPos(other)
+        expect(Math.hypot(a.x - b.x, a.y - b.y), `${btn.key} crowded ${other.key}`).toBeGreaterThanOrEqual(36)
+      }
+    }
+  })
+
+  it('frames a large 3D room from outside and pushes corner handles outward even when camera orbits 180°', () => {
+    const store = new WorldStore(createBlankWorld())
+    const floorId = store.getSnapshot().floors[0].id
+    const room = store.addRoom({ floorId, polygonMm: [
+      { x: 0, y: 0 }, { x: 8000, y: 0 }, { x: 8000, y: 6000 }, { x: 0, y: 6000 },
+    ] })!
+    const largeCamera: HandleProjection = {
+      width: 1200, height: 900,
+      project: (p, elev) => ({ x: 400 + p.x * 0.04, y: 300 + p.y * 0.04 - elev * 0.02 }),
+      unproject: p => ({ x: Math.round((p.x - 400) / 0.04), y: Math.round((p.y - 300) / 0.04) }),
+      verticalDelta: (_, __, a, b) => Math.round((a.y - b.y) * 50),
+    }
+    const view = filterWorldForAudience(store.getSnapshot(), 'gm')
+    const full = buildDirectHandles({
+      doc: store.getSnapshot(), view, selection: [{ kind: 'room', id: room.roomId }], buildingLocked: false,
+    }, largeCamera, true)
+    expect(full.map(h => h.key)).toEqual(expect.arrayContaining(['height', 'rotate', 'room-move', 'flip-x', 'flip-y']))
+    const pos = (list: typeof full, cam: HandleProjection, key: string) => {
+      const h = list.find(item => item.key === key)!
+      const p = cam.project(h.point, h.elevation)!
+      return { x: p.x + (h.offset?.x ?? 0), y: p.y + (h.offset?.y ?? 0) }
+    }
+    // room-move sits outside the floor interior [400..720] × [300..540].
+    const move = pos(full, largeCamera, 'room-move')
+    expect(move.x < 400 || move.y > 540).toBe(true)
+    const flipX = pos(full, largeCamera, 'flip-x')
+    const flipY = pos(full, largeCamera, 'flip-y')
+    expect(Math.hypot(flipX.x - flipY.x, flipX.y - flipY.y)).toBeGreaterThanOrEqual(36)
+
+    // Orbited 180° camera: corner offsets must still push away from center (560, 420).
+    const orbit180: HandleProjection = {
+      ...largeCamera,
+      project: (p, elev) => ({ x: 720 - p.x * 0.04, y: 540 - p.y * 0.04 - elev * 0.02 }),
+    }
+    const orbited = buildDirectHandles({
+      doc: store.getSnapshot(), view, selection: [{ kind: 'room', id: room.roomId }], buildingLocked: false,
+    }, orbit180, true)
+    const oRotate = pos(orbited, orbit180, 'rotate')
+    const oMove = pos(orbited, orbit180, 'room-move')
+    expect(Math.hypot(oRotate.x - 560, oRotate.y - 420)).toBeGreaterThan(Math.hypot(400 - 560, 540 - 420))
+    expect(Math.hypot(oMove.x - 560, oMove.y - 420)).toBeGreaterThan(Math.hypot(720 - 560, 300 - 420))
+  })
+
   it('retains the ID, colour and room of an added piece across a mirror, removal and undo', () => {
     const { store, getView } = setup()
     const view = getView(), room = view.rooms[0], building = view.buildings[0]

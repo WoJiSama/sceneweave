@@ -44,9 +44,11 @@ const forestRoles = [['backdrop', '背景景观'], ['solid', '实体阻挡']] as
 
 export function DistrictActions({ onIntent, onInsert }: { onIntent: (intent: WorkspaceIntent) => void; onInsert?: () => void }) {
   return <div className="sw-ws-segments" data-category="districts" role="group" aria-label="分区填充">
-    {WORKSPACE_DISTRICT_ACTIONS.map(action => <button key={action.label} type="button"
+    {WORKSPACE_DISTRICT_ACTIONS.map((action, index) => <button key={action.label} type="button"
+      className={index === 0 ? 'sw-ws-district-primary' : undefined}
+      data-district-action={index === 0 ? 'draw' : 'targetKind' in action.intent && action.intent.targetKind === 'road' ? 'fill-road' : 'fill'}
       onClick={() => onIntent(action.intent)}>{action.label}</button>)}
-    {onInsert && <button type="button" className="sw-ws-district-launch" data-district-action="insert"
+    {onInsert && <button type="button" data-district-action="insert"
       onClick={onInsert}>{WORKSPACE_DISTRICT_INSERT_LABEL}</button>}
   </div>
 }

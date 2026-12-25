@@ -54,8 +54,14 @@ function handleGuide(handle: DirectHandle, projection: HandleProjection) {
   if (!start || !handle.offset) return
   const { x, y } = start
   const hx = x + handle.offset.x, hy = y + handle.offset.y
-  return 'M' + x + ',' + y + ' Q' + x + ',' + hy + ' ' + hx + ',' + hy
-    + ' M' + (hx - 22) + ',' + hy + ' Q' + hx + ',' + (hy - 4) + ' ' + (hx + 4) + ',' + (hy + 22)
+  const len = Math.hypot(handle.offset.x, handle.offset.y) || 1
+  const ux = handle.offset.x / len, uy = handle.offset.y / len
+  const px = -uy, py = ux
+  const r = 15
+  return 'M' + x + ',' + y + ' L' + hx + ',' + hy
+    + ' M' + (hx + px * r) + ',' + (hy + py * r)
+    + ' Q' + (hx + ux * r) + ',' + (hy + uy * r) + ' '
+    + (hx - px * r) + ',' + (hy - py * r)
 }
 
 function localPoint(owner: HTMLElement, event: Pick<PointerEvent, 'clientX' | 'clientY'>) {
@@ -232,7 +238,7 @@ export function DirectHandles(props: Props) {
       const x = base.x + (handle.offset?.x ?? 0), y = base.y + (handle.offset?.y ?? 0)
       if (x < 0 || y < 0 || x > projection.width || y > projection.height) return null
       const Icon = icons[handle.kind]
-      const iconSize = handle.kind === 'attachment' ? 12 : handle.kind === 'point' || handle.kind === 'insert' ? 13 : 18
+      const iconSize = handle.kind === 'attachment' ? 11 : handle.kind === 'point' || handle.kind === 'insert' ? 12 : 14
       const selected = handle.focus && (handle.kind === 'attachment' ? focus?.attachmentId === handle.focus.attachmentId
         : focus?.edgeIndex === handle.focus.edgeIndex)
       return <button type="button" key={handle.key} className="sw-direct-handle" data-handle={handle.key}
