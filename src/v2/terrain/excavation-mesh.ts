@@ -213,8 +213,12 @@ export function appendCell(host: Host, facets: GeologyFacetV2[], col: number, ro
     const C = vertex ? vertex(i + xs.length) : worldPoint(c, heightAt(i + xs.length))
     const D = vertex ? vertex(i + xs.length + 1) : worldPoint(d, heightAt(i + xs.length + 1))
     const id = host.sample.areaAt(center)?.id
-    emit(facets, A, B, D, 'ground', id)
-    emit(facets, A, D, C, 'ground', id)
+    // A triangle that rises above the waterline takes the bank material.
+    // Otherwise the bed's finish extends outside the water in grid wedges.
+    const ab = host.shore ? host.shore.groundFinish(center, id, Math.max(A.elevationMm, B.elevationMm, D.elevationMm)) : id
+    const ac = host.shore ? host.shore.groundFinish(center, id, Math.max(A.elevationMm, D.elevationMm, C.elevationMm)) : id
+    emit(facets, A, B, D, 'ground', ab)
+    emit(facets, A, D, C, 'ground', ac)
     if (patch && !patch.shell) {
       const kind = patch.suspendedAt(center, (A.elevationMm + D.elevationMm) / 2) ? 'floating-rock' : 'rock'
       const a0 = worldPoint(a, heightAt(i, patch)), b0 = worldPoint(b, heightAt(i + 1, patch))

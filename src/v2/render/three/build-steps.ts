@@ -52,7 +52,6 @@ type TaskScheduler = { postTask(task: () => void): Promise<void> }
 export async function prepareBuild<T>(steps: BuildSteps<T>, signal: AbortSignal, budgetMs = 14, hiddenMount = false): Promise<T> {
   let start = performance.now()
   const scheduler = hiddenMount ? (globalThis as { scheduler?: TaskScheduler }).scheduler : undefined
-  let posted = false
   try {
     while (true) {
       signal.throwIfAborted()
@@ -61,13 +60,8 @@ export async function prepareBuild<T>(steps: BuildSteps<T>, signal: AbortSignal,
       if (step.value !== 'frame' && performance.now() - start < budgetMs) continue
       // A CPU slice can resume between vsyncs while the viewport is hidden.
       // Never poll a worker/GPU fence in a task loop, or starve presentation.
-      if (scheduler?.postTask && !posted && step.value !== 'frame') {
-        posted = true
-        await scheduler.postTask(() => {})
-      } else {
-        posted = false
-        await yieldToBrowser()
-      }
+      if (scheduler?.postTask && step.value !== 'frame') await scheduler.postTask(() => {})
+      else await yieldToBrowser()
       start = performance.now()
     }
   } finally {

@@ -236,7 +236,7 @@ async function reef(w: Layout) {
   const shoal = await fish.embed(w, 'silver-dart', '银梭鱼群')
   for (const [x, y, z, s, direction] of [[48, 66, 8, 1.15, -14], [82, 67, 13.3, .86, 202], [63, 52, 22, 1.45, 144],
     [38, 32, 28.6, 1.35, 46], [23, 60, 16, 1.58, 18], [70, 21, 12, 1.2, 257], [62.2, 73.6, 12.2, 1.08, -32]]) {
-    shoal(x, y, s, { elevationMm: mm(z), rotationDeg: direction })
+    shoal(x, y, s, { airborne: true, elevationMm: mm(z), rotationDeg: direction })
   }
 }
 

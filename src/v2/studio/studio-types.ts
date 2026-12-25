@@ -54,6 +54,7 @@ export interface StudioExportModalProps {
   defaultAudience: Audience
   capture3DReady: boolean
   initialCutaway?: boolean
+  initialWorld?: boolean
   initialBounds?: BoundsMm
   viewportBounds?: BoundsMm
   onClose: () => void

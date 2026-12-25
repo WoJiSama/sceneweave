@@ -71,6 +71,7 @@ export const visualShader = /* glsl */`
 
   float viewDepth(vec2 uv) {
     float d = textureLod(sceneDepth, uv, 0.0).r;
+    if (orthographic) return mix(clipRange.x, clipRange.y, d);
     return clipRange.x * clipRange.y / mix(clipRange.y, clipRange.x, d);
   }
 

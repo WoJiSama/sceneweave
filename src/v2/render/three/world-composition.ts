@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { resolveVisuals, type SpatialQueryV2, type WorldViewV2 } from '@sceneweave/core'
 import { mapLight } from '@sceneweave/terrain'
@@ -52,7 +53,7 @@ export class WorldComposition {
   labelFloors: {view: WorldViewV2; architecture: ArchitectureScene; terrainProvider: MountedSurfaces['terrainProvider']}[] = []
   private readonly breeze = new THREE.Vector2()
   private readonly sun = new THREE.Vector3()
-  private camera?: THREE.PerspectiveCamera
+  private camera?: RenderCamera
   private frame?: EffectFrame
   private sway = 0
   private started = false
@@ -195,7 +196,7 @@ export class WorldComposition {
     return maxSwayMm
   }
 
-  update(camera: THREE.PerspectiveCamera, effect: EffectFrame, wind: THREE.Vector2, sway: number,
+  update(camera: RenderCamera, effect: EffectFrame, wind: THREE.Vector2, sway: number,
     atlas: EnvironmentAtlas, query: SpatialQueryV2, dt: number, visuals = this.defaults, sunDirection?: THREE.Vector3) {
     const view = this.layers[0]?.view
     if (!view || !visuals || this.retired) return

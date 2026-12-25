@@ -153,8 +153,8 @@ export function paintRainFilm(ctx: CanvasRenderingContext2D, view: WorldViewV2, 
   ctx.drawImage(sheet, x, y, width, height)
 }
 
-export function drawNaturalGround2D(ctx: CanvasRenderingContext2D, view: WorldViewV2, visible: BoundsMm,
-  mmPerPixel: number, showProtection: boolean, coarse = false, defer?: (tiles: Generator<void>) => void, owner = ctx): GrassTuft[] {
+export function* drawNaturalGround2D(ctx: CanvasRenderingContext2D, view: WorldViewV2, visible: BoundsMm,
+  mmPerPixel: number, showProtection: boolean, coarse = false, defer?: (tiles: Generator<void>) => void, owner = ctx): Generator<void, GrassTuft[]> {
   const tufts: GrassTuft[] = []
   if (visible.width <= 0 || visible.height <= 0) return tufts
   let raster = rasters.get(owner)
@@ -175,6 +175,7 @@ export function drawNaturalGround2D(ctx: CanvasRenderingContext2D, view: WorldVi
     const paintKey = [view.environment.artStyle2D, showProtection, grass.rootColor, grass.tipColor, grass.density, grass.heightMm].join('/')
     raster = { view, showProtection, field, tiles, paintKey }
     rasters.set(owner, raster)
+    yield
   }
   let step = 2 ** Math.ceil(Math.log2(Math.max(8, mmPerPixel * 3.5, Math.sqrt(visible.width * visible.height / sampleLimit))))
     * (coarse ? 2 : 1)
@@ -224,6 +225,7 @@ export function drawNaturalGround2D(ctx: CanvasRenderingContext2D, view: WorldVi
   for (let row = firstRow; row < endRow; row++) for (let col = firstCol; col < endCol; col++) {
     const left = col * span, top = row * span
     const tile = getTile(step, col, row)
+    yield
     // Adjacent tiles share their padded samples and overlap below the visible scale.
     ctx.drawImage(tile.tile, 0.75, 0.75, tileCells + 0.5, tileCells + 0.5,
       left - step / 4, top - step / 4, span + step / 2, span + step / 2)

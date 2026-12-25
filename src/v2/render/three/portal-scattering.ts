@@ -4,7 +4,7 @@ import {
   propFixtureGlow, propGlowPoint, propModuleKind, sameJsonValue, type AudienceSceneV2, type PointMm, type ResolvedMaskPolygonV2,
   type ResolvedMaskVolumeV2, type SpatialQueryV2, type TerrainExcavationV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { A4_PORTAL_USERDATA_KEY, compileRockMassPlan, compileSpatialQuery, geologyForView, hasRockMassHosts, prepareSpatialScene,
+import { A4_PORTAL_USERDATA_KEY, compileRockMassPlanSteps, compileSpatialQuery, geologyForView, hasRockMassHosts, prepareSpatialScene,
   resolveSupportedFloors, spatialSceneWithEnvironment, type PortalApertureV3, type RockMassInstanceV3 } from '@sceneweave/terrain'
 import {
   A4_PORTAL_SHAPE_TYPE, BALANCED_PORTAL_SLOTS, MAX_PORTAL_SLOTS, PORTAL_RECORDS_PER_SLOT,
@@ -494,7 +494,8 @@ class PortalSight {
   *indexRocks(scene: AudienceSceneV2): BuildSteps<void> {
     for (const floor of scene.floors) {
       if (!hasRockMassHosts(floor)) continue
-      for (const rock of compileRockMassPlan(floor, scene).instances) {
+      const plan = yield* compileRockMassPlanSteps(floor, scene)
+      for (const rock of plan.instances) {
         if (rock.role === 'structural') this.rocks.push(rock)
       }
       yield

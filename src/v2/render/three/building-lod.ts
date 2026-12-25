@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import type { EffectFrame } from './effect-frame.js'
 
@@ -33,7 +34,7 @@ export class BuildingPartLod {
 
   get active() { return this.roots.size > 0 }
 
-  update(camera: THREE.PerspectiveCamera, frame: EffectFrame) {
+  update(camera: RenderCamera, frame: EffectFrame) {
     camera.updateWorldMatrix(true, false)
     this.camera.setFromMatrixPosition(camera.matrixWorld)
     this.forward.set(0, 0, -1).transformDirection(camera.matrixWorld)
@@ -41,7 +42,7 @@ export class BuildingPartLod {
     for (const [root, { parts, bounds }] of this.roots) {
       root.localToWorld(bounds.getCenter(this.position))
       const depth = this.position.sub(this.camera).dot(this.forward)
-      const projected = depth > 0 ? pixelsPerMetre * .22 / Math.max(camera.near, depth) : 0
+      const projected = depth > 0 ? pixelsPerMetre * .22 / (camera instanceof THREE.OrthographicCamera ? 1 : Math.max(camera.near, depth)) : 0
       const before = this.tiers.get(root)
       const near = frame.quality === 'high' ? 12.5 : 16
       const tier = frame.purpose !== 'viewport' ? 2 : frame.fast ? 0 : projected > near - (before === 2 ? 2 : 0) ? 2

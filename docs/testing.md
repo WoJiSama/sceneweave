@@ -14,6 +14,7 @@
 | 本机 MCP 测试 | `npm run test:mcp` | Node test runner 验证 stdio JSON-RPC 2.0 协议、受众隐私过滤与工作区路径隔离 |
 | 类型与生产构建 | `npm run typecheck` / `npm run build` | TypeScript 全量检查与 Vite 生产分包构建（`base: /sceneweave/`） |
 | 首页精选工程 | `npm run showcases:build -- --check` | 只在内存重建四份 ZIP 并比对发布文件。核对素材、编辑撤销、两种受众的机位和抵达点、飞瀑、围护体通行、暗门遮罩和叠洞。生产 E2E 另验首页 3 个 JS/CSS 响应合计低于 115 KiB gzip、相对 110,867 字节基线增量低于 819 字节，四张缩略图合计低于 180,000 字节。 [首页 E2E](../tests/studio-home.spec.ts) |
+| 打开卡顿 | `npm run bench:opening` | 空闲时串行冷开四张精选地图的 2D 和 3D。设置 `SCENEWEAVE_DIST` 与可选的 `SCENEWEAVE_BASELINE_DIST` 指向两个生产构建，交替测量三轮。每次打开的最长主线程任务、帧间隔和总等待分别写入 `work/opening-bench/`。加 `-- --budget` 检查每轮最长任务是否降至同轮基线的十分之一。 |
 | 立体地形 | `npm test -- src/v2/terrain` · `npm run test:e2e:production -- tests/escarpment-editor.spec.ts tests/spatial-world.spec.ts` | 检查岩体几何、浮岛岩壳与浏览器空间编辑。 [回归覆盖](#立体地形回归) |
 | 精选实机基准 | `npm run bench:showcases -- --budget` · `npm run check:showcase-glb` | 生产构建后分别设 `SCENEWEAVE_E2E_GPU=d3d11` 和 `vulkan`。High 首机位每图 3 轮各 120 帧，记录调用与三角面中位数、帧时间 P95、刷新峰值、冷开与机位切换。紧凑 GLB 须低于 25 MB 并可重读。 |
 | 开发环境 E2E | `npm run test:e2e` | Playwright 在开发服并行检查地图和棋子工坊。支持 `SCENEWEAVE_E2E_WORKERS` 覆盖并发数，本机自动启用硬件 ANGLE（可用 `SCENEWEAVE_E2E_GPU=off` 回退软件渲染）。 [起稿和扩图](../tests/map-start.spec.ts) · [地图场景](../tests/studio-v1.spec.ts) · [棋子场景](../tests/miniature-workshop.spec.ts) |

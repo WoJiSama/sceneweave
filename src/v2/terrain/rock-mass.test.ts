@@ -8,7 +8,8 @@ import {
 } from '@sceneweave/core'
 import { advance, fluidRing } from './fluid-geometry.js'
 import { compileGeology } from './geology.js'
-import { compileRockMassPlan } from './rock-mass.js'
+import { compileRockMassPlan, compileRockMassPlanSteps } from './rock-mass.js'
+import { finishTerrain } from './steps.js'
 import { compileRockMassProtection, createRockMassProtectionIndex, protectionIntersectsBox } from './rock-mass-protection.js'
 import type { RockMassInstanceV3, RockMassPlanV3 } from './rock-mass-types.js'
 import { ROCK_SHAPE_CONTRACTS, rockPhysicalSizeMm } from './rock-shape-contract.js'
@@ -115,6 +116,22 @@ function covers(i: RockMassInstanceV3, p: PointMm, z: number) {
 const wallBlock = (i: RockMassInstanceV3) => i.archetype === 'sedimentary-pillar' || i.archetype === 'fissured-block'
 
 describe('audience-scoped rock protection', () => {
+  it('publishes only a complete rock plan after a cancelled or overlapping build', () => {
+    const { doc } = seededWorld()
+    const scene = prepareSpatialScene(filterSceneForAudience(doc, 'player'))
+    const start = () => compileRockMassPlanSteps(scene.floors[0], scene)
+    const cancelled = start()
+    for (let i = 0; i < 5; i++) expect(cancelled.next().done).toBe(false)
+    cancelled.return(undefined as never)
+    const pending = start()
+    expect(pending.next().done).toBe(false)
+    const ready = finishTerrain(start())
+    expect(ready.instances.length).toBeGreaterThan(0)
+    expect(ready).toEqual(playerPlan(doc))
+    expect(finishTerrain(pending)).toBe(ready)
+    expect(compileRockMassPlan(scene.floors[0], scene)).toBe(ready)
+  })
+
   it('exits before preparing protections when the floor has no eligible host', () => {
     const { doc, floorId } = seededWorld()
     doc.escarpments = []

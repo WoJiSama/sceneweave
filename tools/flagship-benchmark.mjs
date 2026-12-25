@@ -10,7 +10,7 @@ const quality = process.env.SCENEWEAVE_QUALITY ?? 'high'
 const samples = Number(process.env.SCENEWEAVE_SAMPLES ?? 3)
 const frames = Number(process.env.SCENEWEAVE_FRAMES ?? 120)
 const viewport = { width: 1520, height: 855 }
-const output = new URL('../work/flagship-bench/', import.meta.url)
+const output = new URL(process.env.SCENEWEAVE_BENCH_OUTPUT ?? '../work/flagship-bench/', import.meta.url)
 const round = v => Math.round(v * 10) / 10
 const pct = (a, q) => round([...a].sort((x, y) => x - y)[Math.ceil(a.length * q) - 1])
 const stats = a => ({ median: pct(a, .5), p95: pct(a, .95), p99: pct(a, .99), max: round(Math.max(...a)) })

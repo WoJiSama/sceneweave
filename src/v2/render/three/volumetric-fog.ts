@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { cloudDensity, cloudOffset, cloudSize, cloudSpanMm } from '@sceneweave/terrain'
 import { releaseMaterial } from './material-link.js'
@@ -39,24 +40,38 @@ function makeNoiseTexture(): THREE.Data3DTexture {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
         return seed / 4294967296
       })
-      const at = (x: number, y: number, z: number) => lattice[((z % period) * period + y % period) * period + x % period]
       const coordinates = Array.from({ length: noiseSize }, (_, i) => {
         const position = (i + 0.5) * period / noiseSize
         const index = Math.floor(position)
         return { index, weight: smoothstep(position - index, 0, 1) }
       })
-      let texel = 0
-      for (const { index: z, weight: w } of coordinates) {
-        for (const { index: y, weight: v } of coordinates) {
-          for (const { index: x, weight: u } of coordinates) {
-            const front = lerp(lerp(at(x, y, z), at(x + 1, y, z), u), lerp(at(x, y + 1, z), at(x + 1, y + 1, z), u), v)
-            const back = lerp(lerp(at(x, y, z + 1), at(x + 1, y, z + 1), u), lerp(at(x, y + 1, z + 1), at(x + 1, y + 1, z + 1), u), v)
-            field[texel++] += amplitude * lerp(front, back, w)
-          }
+      // Trilinear interpolation is separable. Reuse each row and plane,
+      // retaining double precision until the original Float32 accumulation.
+      const rows = new Float64Array(period * period * noiseSize)
+      for (let row = 0; row < period * period; row++) {
+        const base = row * period
+        for (let x = 0; x < noiseSize; x++) {
+          const { index, weight } = coordinates[x]
+          rows[row * noiseSize + x] = lerp(lattice[base + index], lattice[base + (index + 1) % period], weight)
         }
       }
+      const area = noiseSize ** 2
+      const planes = new Float64Array(period * area)
+      for (let z = 0; z < period; z++) for (let y = 0; y < noiseSize; y++) {
+        const { index, weight } = coordinates[y]
+        const a = (z * period + index) * noiseSize
+        const b = (z * period + (index + 1) % period) * noiseSize
+        const start = z * area + y * noiseSize
+        for (let x = 0; x < noiseSize; x++) planes[start + x] = lerp(rows[a + x], rows[b + x], weight)
+      }
+      for (let z = 0; z < noiseSize; z++) {
+        const { index, weight } = coordinates[z]
+        const a = index * area, b = (index + 1) % period * area
+        for (let i = 0; i < area; i++) field[z * area + i] += amplitude * lerp(planes[a + i], planes[b + i], weight)
+      }
     }
-    noiseData = Uint8Array.from(field, value => Math.round(value * 255))
+    noiseData = new Uint8Array(field.length)
+    for (let i = 0; i < field.length; i++) noiseData[i] = Math.round(field[i] * 255)
   }
   const noise = new THREE.Data3DTexture(noiseData, noiseSize, noiseSize, noiseSize)
   noise.name = 'fog-density-field'
@@ -71,11 +86,14 @@ const vertexShader = /* glsl */`
   uniform mat4 clipToView;
   uniform mat3 viewToWorld;
   out vec2 fogUV;
+  uniform bool orthographic;
   out vec3 fogRay;
+  out vec3 fogOriginOffset;
   void main() {
     fogUV = position.xy * 0.5 + 0.5;
     vec3 viewRay = (clipToView * vec4(position.xy, 0.0, 1.0)).xyz;
-    fogRay = viewToWorld * (viewRay / -viewRay.z);
+    fogRay = viewToWorld * (orthographic ? vec3(0.0, 0.0, -1.0) : viewRay / -viewRay.z);
+    fogOriginOffset = orthographic ? viewToWorld * vec3(viewRay.xy, 0.0) : vec3(0.0);
     gl_Position = vec4(position.xy, 0.0, 1.0);
   }
 `
@@ -84,7 +102,9 @@ const fragmentShader = /* glsl */`
   uniform sampler2D sceneColor;
   uniform sampler2D sceneDepth;
   uniform highp sampler3D densityField;
-  uniform vec3 eye;
+  uniform vec3 eyePosition;
+  uniform bool orthographic;
+  vec3 eye;
   uniform vec2 clipRange;
   uniform vec4 mapBounds;
   uniform sampler2D localMap;
@@ -99,6 +119,7 @@ const fragmentShader = /* glsl */`
   uniform bool vignette;
   in vec2 fogUV;
   in vec3 fogRay;
+  in vec3 fogOriginOffset;
   out vec4 fogColor;
   #define gl_FragColor fogColor
   #ifdef SW_SPATIAL
@@ -124,7 +145,9 @@ const fragmentShader = /* glsl */`
     if (!swReflectScene || reflected.y < .012) return sky;
     vec4 origin = swWorldToClip * vec4(p, 1.0);
     vec4 advance = swWorldToClip * vec4(reflected, 0.0);
-    if (advance.w <= .08 || origin.w > 135.0) return sky;
+    float depthOrigin = orthographic ? mix(clipRange.x, clipRange.y, origin.z * .5 + .5) : origin.w;
+    float depthStep = orthographic ? advance.z * .5 * (clipRange.y - clipRange.x) : advance.w;
+    if (abs(depthStep) <= .08 || depthOrigin > 135.0) return sky;
     float previous = .0;
     for (int i = 1; i <= 8; i++) {
       float travel = 1.43 * float(i*i);
@@ -132,12 +155,14 @@ const fragmentShader = /* glsl */`
       vec2 uv = probe.xy / probe.w * .5 + .5;
       if (any(greaterThan(abs(uv - .5), vec2(.498)))) break;
       float depth = viewDepth(uv);
-      if (depth < probe.w) {
-        float distanceM = (depth - origin.w) / advance.w;
+      float probeDepth = depthOrigin + travel * depthStep;
+      if (orthographic ? depth >= probeDepth : depth < probeDepth) {
+        if (depth >= clipRange.y - .001) break;
+        float distanceM = (depth - depthOrigin) / depthStep;
         if (distanceM < max(.025, previous - .45)) break;
         vec4 hit = origin + advance * distanceM;
         uv = hit.xy / hit.w * .5 + .5;
-        float err = abs(viewDepth(uv) - hit.w);
+        float err = abs(viewDepth(uv) - (depthOrigin + distanceM * depthStep));
         float weight = (1.0 - smoothstep(.10, 1.65, err)) * (1.0 - smoothstep(55.0, 92.0, distanceM));
         weight *= 1.0 - smoothstep(.45, .498, max(abs(uv.x-.5),abs(uv.y-.5)));
         vec3 surface = textureLod(sceneColor, uv, .0).rgb;
@@ -236,6 +261,10 @@ const fragmentShader = /* glsl */`
   }
 
   void main() {
+    eye = eyePosition + fogOriginOffset;
+    #ifdef SW_SPATIAL
+    swSetRayOrigin(fogOriginOffset);
+    #endif
     vec4 color = texture(sceneColor, fogUV);
     float z = viewDepth(fogUV);
     bool sky = textureLod(sceneDepth, fogUV, 0.0).r >= 1.0;
@@ -256,7 +285,7 @@ const fragmentShader = /* glsl */`
     #ifdef SW_SPATIAL
     float distanceM = z * length(fogRay);
     vec3 ray = normalize(fogRay);
-    color.rgb = sky ? swDome(color.rgb, ray) : swIlluminated(color.rgb, swEye + ray * distanceM);
+    color.rgb = sky ? swDome(color.rgb, ray) : swIlluminated(color.rgb, swRayEye + ray * distanceM);
     color.rgb = swLowClouds(color.rgb, ray, distanceM);
     #endif
     color.rgb = mix(color.rgb, scatter * 1.55, paintedMist(z));
@@ -357,7 +386,8 @@ export class SceneVisualPass {
     densityField: { value: this.noise },
     clipToView: { value: new THREE.Matrix4() },
     viewToWorld: { value: new THREE.Matrix3() },
-    eye: { value: new THREE.Vector3() },
+    eyePosition: { value: new THREE.Vector3() },
+    orthographic: { value: false },
     clipRange: { value: new THREE.Vector2() },
     mapBounds: { value: new THREE.Vector4() },
     localMap: { value: null as THREE.DataTexture | null },
@@ -596,7 +626,7 @@ export class SceneVisualPass {
     return day
   }
 
-  render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: VisualFrame, drawScene: () => void): void {
+  render(renderer: THREE.WebGLRenderer, camera: RenderCamera, frame: VisualFrame, drawScene: () => void): void {
     const original = renderer.getRenderTarget()
     const width = Math.max(1, original?.width ?? renderer.domElement.width)
     const height = Math.max(1, original?.height ?? renderer.domElement.height)
@@ -684,7 +714,7 @@ export class SceneVisualPass {
     }
   }
 
-  private compose(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, frame: VisualFrame, drawScene: () => void,
+  private compose(renderer: THREE.WebGLRenderer, camera: RenderCamera, frame: VisualFrame, drawScene: () => void,
     phase: ReturnType<StaticFrameCache['step']>, width: number, height: number, captureWidth: number, captureHeight: number,
     steps: number, day: number) {
     if (!this.target) return
@@ -726,9 +756,10 @@ export class SceneVisualPass {
     const { min, max } = frame.bounds
     this.uniforms.clipToView.value.copy(camera.projectionMatrixInverse)
     this.uniforms.viewToWorld.value.setFromMatrix4(camera.matrixWorld)
-    this.uniforms.eye.value.setFromMatrixPosition(camera.matrixWorld)
-    this.uniforms.eye.value.y -= frame.datum
+    this.uniforms.eyePosition.value.setFromMatrixPosition(camera.matrixWorld)
+    this.uniforms.eyePosition.value.y -= frame.datum
     this.uniforms.clipRange.value.set(camera.near, camera.far)
+    this.uniforms.orthographic.value = camera instanceof THREE.OrthographicCamera
     this.uniforms.vignette.value = frame.vignette === true && original === null
     this.uniforms.mapBounds.value.set(min.x, min.z, max.x, max.z)
     if (frame.atlas) this.uniforms.localRegion.value.copy(frame.atlas.region)

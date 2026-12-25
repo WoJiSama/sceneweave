@@ -3,10 +3,29 @@ import { createBlankWorld, filterWorldForAudience, WorldStore } from '@sceneweav
 import { houseId, readCatalogList } from './catalog-preferences.js'
 import { filterGroups, hitGroup } from './map-views.js'
 import { defaults, loadBindings, rebind } from './use-map-navigation.js'
+import { controlPreference, planPreference } from './viewport-preferences.js'
 
 afterEach(() => vi.unstubAllGlobals())
 
 describe('workshop key and catalog preferences', () => {
+  it('remembers optional orthographic rendering and mouse presets separately from keyboard bindings', () => {
+    const saved = new Map<string, string>()
+    vi.stubGlobal('localStorage', { getItem: (key: string) => saved.get(key), setItem: (k: string, v: string) => saved.set(k, v) })
+    expect(controlPreference.read()).toBe('standard')
+    expect(planPreference.read()).toBe('vector')
+    controlPreference.save('classic')
+    for (const quality of ['ortho-balanced', 'ortho-high'] as const) {
+      planPreference.save(quality)
+      expect(planPreference.read()).toBe(quality)
+      expect(controlPreference.read()).toBe('classic')
+    }
+    expect(rebind(defaults, 'orbitLeft', 'arrowright')).toMatchObject({
+      q: 'q', e: 'e', orbitLeft: 'arrowright', orbitRight: 'arrowleft',
+    })
+    vi.stubGlobal('localStorage', { getItem() { throw new Error('unavailable') } })
+    expect(controlPreference.read()).toBe('standard')
+    expect(planPreference.read()).toBe('vector')
+  })
   it('upgrades movement-only settings and swaps collisions across movement and editing', () => {
     const legacy = { w: 'i', a: 'j', s: 'k', d: 'd', q: 'q', e: 'e' }
     vi.stubGlobal('localStorage', { getItem: () => JSON.stringify(legacy) })

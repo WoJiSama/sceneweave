@@ -43,6 +43,8 @@ export function decodeBase64(input: string, remainingBytes: number): Uint8Array 
 }
 
 export function encodeBase64(bytes: Uint8Array): string {
+  const native = (bytes as Uint8Array & { toBase64?: () => string }).toBase64
+  if (native) return native.call(bytes)
   const chunks: string[] = []
   const chunkLength = 12 * 1024 // A multiple of three so only the last chunk needs padding.
   for (let offset = 0; offset < bytes.length; offset += chunkLength) {
@@ -184,10 +186,5 @@ export async function assetDataId(dataUrl: string): Promise<string> {
 }
 
 export function dataUrlFromBytes(mimeType: PersonalAssetBinaryV2['mimeType'], bytes: Uint8Array): string {
-  const chunks = [`data:${mimeType};base64,`]
-  const chunkLength = 12 * 1024 // Only the last chunk can need padding.
-  for (let offset = 0; offset < bytes.length; offset += chunkLength) {
-    chunks.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + chunkLength))))
-  }
-  return chunks.join('')
+  return `data:${mimeType};base64,${encodeBase64(bytes)}`
 }

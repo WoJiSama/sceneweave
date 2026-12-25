@@ -139,3 +139,18 @@ describe('orbit camera inside terrain', () => {
     expect(eye.x).toBe(-20)
   })
 })
+
+it('orbits through a full turn around a map-edge target below the surface', () => {
+  const query = compileSpatialQuery(context(mine()).scene)
+  const boundary = new OrbitBoundary()
+  const target = new Vector3(0, -8, 9)
+  const eye = new Vector3(-2, -9, 9)
+  boundary.remember(eye, target)
+  for (let step = 1; step <= 72; step++) {
+    const angle = step * Math.PI / 36
+    eye.set(-2 * Math.cos(angle), -9, 9 + 2 * Math.sin(angle))
+    const expected = eye.clone()
+    boundary.constrain(eye, target, query, 0, true)
+    expect(eye.distanceTo(expected)).toBeLessThan(1e-6)
+  }
+})

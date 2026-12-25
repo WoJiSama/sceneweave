@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { architectureDetailVersion } from './arch-assets.js'
+import { finishBuild } from './build-steps.js'
 import { BeveledWindowTrim } from './building-detail-meshes.js'
 import { canInstance } from './instance-transform.js'
 import { plainLampShader } from './lamp-shadows.js'
@@ -180,25 +181,39 @@ export class BuildingDrawBatches {
   private readonly batches: DetailBatch[] = []
   private readonly hits = new Map<THREE.Mesh, number>()
   private version = -1
+  private generation = 0
 
   constructor(private readonly root: THREE.Group, private readonly group: THREE.Group) {}
 
-  private build() {
+  /** Snapshot the remaining layers inside the wall draw. All source layer
+   * masks are restored before the first asynchronous merge. */
+  prepare() {
     this.clear()
-    this.version = architectureDetailVersion(this.root)
+    const version = architectureDetailVersion(this.root)
     // Async replacements can arrive between the frame's transform sweep
     // and shader warmup. Never freeze their pre-attachment world matrices.
     this.root.updateWorldMatrix(true, true)
-    const buckets = new Map<string, { instances: boolean; count: number; sources: Mesh[] }>()
+    const nodes: THREE.Mesh[] = []
     this.root.traverseVisible(node => {
-      if (!(node instanceof THREE.Mesh) || node.layers.mask !== 1) return
-      if (node.userData.archwayHitbox && !node.material.opacity && !node.material.depthWrite) {
-        this.hits.set(node, 1)
-        return
+      if (node instanceof THREE.Mesh && node.layers.mask === 1) nodes.push(node)
+    })
+    return this.build(nodes, version, this.generation)
+  }
+
+  private *build(nodes: THREE.Mesh[], version: number, generation: number) {
+    const buckets = new Map<string, { instances: boolean; count: number; sources: Mesh[] }>()
+    for (const [i, node] of nodes.entries()) {
+      if (i % 64 === 0) {
+        yield
+        if (this.generation !== generation) return
       }
-      if (!eligible(node)) return
+      if (node.userData.archwayHitbox && !Array.isArray(node.material) && !node.material.opacity && !node.material.depthWrite) {
+        this.hits.set(node, 1)
+        continue
+      }
+      if (!eligible(node)) continue
       const instance = !node.material.transparent && !!node.userData.ignorePlacement && node.parent?.name !== 'roof'
-      if (!instance && !canJoin(node)) return
+      if (!instance && !canJoin(node)) continue
       const { geometry: g, material: m } = node
       if (!g.boundingSphere) g.computeBoundingSphere()
       origin.copy(g.boundingSphere!.center).applyMatrix4(node.matrixWorld)
@@ -207,15 +222,20 @@ export class BuildingDrawBatches {
         +g.hasAttribute('uv1'), +!!node.userData.buildingPartLod, instance ? g.id : ''].join('/')
       let bucket = buckets.get(key)
       const count = instance ? 0 : g.attributes.position.count
-      if (count > wallVertexLimit) return
+      if (count > wallVertexLimit) continue
       if (!bucket || bucket.count + count > wallVertexLimit) {
         if (bucket) this.add(bucket.sources, bucket.instances)
         buckets.set(key, bucket = { instances: instance, count: 0, sources: [] })
       }
       bucket.sources.push(node)
       bucket.count += count
-    })
-    for (const bucket of buckets.values()) this.add(bucket.sources, bucket.instances)
+    }
+    for (const bucket of buckets.values()) {
+      yield
+      if (this.generation !== generation) return
+      this.add(bucket.sources, bucket.instances)
+    }
+    this.version = version
   }
 
   private add(sources: Mesh[], shared: boolean) {
@@ -236,7 +256,7 @@ export class BuildingDrawBatches {
   }
 
   render(draw: () => void, camera: THREE.Camera) {
-    if (this.version !== architectureDetailVersion(this.root)) this.build()
+    if (this.version !== architectureDetailVersion(this.root)) finishBuild(this.prepare())
     try {
       for (const hit of this.hits.keys()) {
         this.hits.set(hit, hit.layers.mask)
@@ -270,6 +290,7 @@ export class BuildingDrawBatches {
   }
 
   clear() {
+    this.generation++
     for (const { mesh, members } of this.batches) {
       mesh.removeFromParent()
       if (mesh instanceof THREE.InstancedMesh) mesh.dispose()

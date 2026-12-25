@@ -1,4 +1,5 @@
 import type { AudienceSceneV2, WorldViewV2 } from '@sceneweave/core'
+import { finishTerrain } from './steps.js'
 import { compileGeology, geologyForView, type GeologyV2 } from './geology.js'
 import { collectCliffRockCandidates } from './rock-mass-cliffs.js'
 import { hasRockMassHosts } from './rock-mass-eligibility.js'
@@ -8,7 +9,7 @@ import {
   ROCK_PLAN_LIMIT, rockBoxAttached, rockHash, rockNoise, rockProxyBox, rockShallowDip, rockTileKey,
   type RockAttempt, type RockCandidate, type RockRotationRad,
 } from './rock-mass-shared.js'
-import { collectSlopeRockCandidates } from './rock-mass-slopes.js'
+import { slopeRockSteps } from './rock-mass-slopes.js'
 import type { RockMassInstanceV3, RockMassPlanV3 } from './rock-mass-types.js'
 import { rockNominalHeightForPhysicalRatio } from './rock-shape-contract.js'
 import { sourceFloor } from './terrain-projection.js'
@@ -90,6 +91,12 @@ function budget(candidates: RockCandidate[]) {
 /** Compile only the supplied audience projection. Picking, collision and
  * rendering share a plan for the lifetime of an immutable prepared scene. */
 export function compileRockMassPlan(view: WorldViewV2, scene?: AudienceSceneV2): RockMassPlanV3 {
+  return finishTerrain(compileRockMassPlanSteps(view, scene))
+}
+
+/** Yield between candidate groups and placement attempts. A cancelled
+ * viewport must never publish an incomplete collision or lighting plan. */
+export function* compileRockMassPlanSteps(view: WorldViewV2, scene?: AudienceSceneV2): Generator<void, RockMassPlanV3> {
   const { floor: { id: floorId }, audience } = view
   if (!hasRockMassHosts(view)) return { floorId, audience, instances: [], protections: [], rejectedCount: 0 }
   const projection = rockScene(view, scene)
@@ -98,33 +105,39 @@ export function compileRockMassPlan(view: WorldViewV2, scene?: AudienceSceneV2):
   const source = projection && scene ? sourceFloor(sourceFloor(view, scene), projection) : view
   const previous = projection && compiled.get(projection)?.get(source)
   if (previous) return previous
+  yield
   const protection = rockProtectionIndex(view, projection)
   const geology = projection ? compileGeology(projection) : geologyForView(view)
-  function generate(scale: number) {
+  function* generate(scale: number) {
     const candidates: RockCandidate[] = []
+    yield
     collectCliffRockCandidates(view, geology, candidates, scale, protection, projection)
+    yield
     collectIslandRockCandidates(view, geology, candidates, scale, protection, projection)
-    collectSlopeRockCandidates(view, geology, candidates, scale, protection, projection)
+    yield
+    yield* slopeRockSteps(view, geology, candidates, scale, protection, projection)
     return candidates
   }
 
   // Enlarge oversized runs together before solving, using the number of
   // structural stations, independent of their eventual clearance.
-  let scale = 1, candidates = generate(scale)
+  let scale = 1, candidates = yield* generate(scale)
   for (let pass = 0; pass < 4; pass++) {
     const primary = candidates.filter(c => c.priority === 0).length
     if (primary <= ROCK_PLAN_LIMIT) break
     scale *= 1.05 * primary / ROCK_PLAN_LIMIT
-    candidates = generate(scale)
+    candidates = yield* generate(scale)
   }
   const instances: RockMassInstanceV3[] = []
   let rejectedCount = candidates.length
+  let attempts = 0
   for (const { slots, layers } of budget(candidates)) {
     const end = instances.length + slots
     for (const layer of layers) {
       const repairs: RockMassInstanceV3[] = []
       for (const c of layer) {
         if (instances.length >= end) break
+        if (attempts++ % 4 === 0) yield
         const [first, ...rest] = place(c, protection, geology)
         if (!first) continue
         rejectedCount--
@@ -138,6 +151,8 @@ export function compileRockMassPlan(view: WorldViewV2, scene?: AudienceSceneV2):
   const plan = { floorId, audience, instances, protections: protection.volumes, rejectedCount }
   if (projection) {
     const plans = compiled.get(projection) ?? new WeakMap<WorldViewV2, RockMassPlanV3>()
+    const completed = plans.get(source)
+    if (completed) return completed
     plans.set(source, plan)
     compiled.set(projection, plans)
   }

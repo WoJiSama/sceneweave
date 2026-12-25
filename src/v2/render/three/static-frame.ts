@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { requiresResolvedAlpha } from './indirect-capture.js'
 
@@ -150,7 +151,7 @@ export class StaticFrameCache {
     return 'bake'
   }
 
-  drawStatic(plan: StaticFramePlan, renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera) {
+  drawStatic(plan: StaticFramePlan, renderer: THREE.WebGLRenderer, camera: RenderCamera) {
     this.tree = partitionFrame(plan)
     try {
       without(this.tree.moving, () => renderer.render(plan.scene, camera))

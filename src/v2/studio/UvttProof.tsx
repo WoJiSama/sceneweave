@@ -2,20 +2,22 @@ import { useEffect, useId, useState } from 'react'
 import { getTacticalGrid, measureGridBounds, type WorldViewV2 } from '@sceneweave/core'
 import { buildUvttDocument, type UvttDocumentV03 } from '@sceneweave/exporters'
 import { renderWorldView2DToCanvas } from '@sceneweave/render-canvas2d'
+import type { RasterRenderer } from './ortho-export.js'
 import './uvtt-proof.css'
 
 // Produce one bitmap for the selected audience and settings. The preview and the download use the same document.
-export function prepareUvtt(view: WorldViewV2, longEdgePx: number, pad: boolean, transparentBackground: boolean) {
+export function prepareUvtt(view: WorldViewV2, longEdgePx: number, pad: boolean, transparentBackground: boolean,
+  renderRaster: RasterRenderer = renderWorldView2DToCanvas, showBuildingRoofs?: boolean) {
   const grid = getTacticalGrid(view)
   const bounds = pad && grid.kind === 'square' ? measureGridBounds(view.boundsMm, grid).paddedBoundsMm : view.boundsMm
   if (!bounds) return null
   const boundsMm = bounds
   const pixelsPerGrid = Math.floor(longEdgePx * grid.sizeMm / Math.max(bounds.width, bounds.height))
   if (pixelsPerGrid < 1) return null
-  async function generate() {
-    const canvas = await renderWorldView2DToCanvas(view, {
-      boundsMm, transparentBackground, showGrid: false, labelMode: 'none', pixelPerMeter: pixelsPerGrid * 1000 / grid.sizeMm,
-    })
+  async function generate(signal: AbortSignal) {
+    const canvas = await renderRaster(view, {
+      boundsMm, transparentBackground, showBuildingRoofs, showGrid: false, labelMode: 'none', pixelPerMeter: pixelsPerGrid * 1000 / grid.sizeMm,
+    }, signal)
     const url = canvas.toDataURL('image/png')
     const prefix = 'data:image/png;base64,'
     if (!url.startsWith(prefix) || url.length === prefix.length) throw new Error('请降低分辨率后重试。')
@@ -25,11 +27,26 @@ export function prepareUvtt(view: WorldViewV2, longEdgePx: number, pad: boolean,
     }
   }
   let promise: ReturnType<typeof generate> | undefined
+  let capture: AbortController | undefined
   return {
     pixelsPerGrid,
     read() {
-      promise ??= generate().catch(error => { promise = undefined; throw error })
+      if (promise) return promise
+      const controller = new AbortController()
+      capture = controller
+      promise = generate(controller.signal).catch(error => {
+        if (capture === controller) {
+          promise = undefined
+          capture = undefined
+        }
+        throw error
+      })
       return promise
+    },
+    cancel() {
+      capture?.abort()
+      capture = undefined
+      promise = undefined
     },
   }
 }

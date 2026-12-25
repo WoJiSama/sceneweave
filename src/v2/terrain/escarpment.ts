@@ -1,4 +1,5 @@
 import earcut from 'earcut'
+import { finishTerrain } from './steps.js'
 import {
   createEscarpmentProfile, escarpmentCourses, escarpmentMeshStations, escarpmentReachMm, escarpmentSeed,
   type BoundsMm, type EscarpmentV2, type PointMm, type SpatialNormalV2, type WorldPointMm,
@@ -314,8 +315,16 @@ function loft(cliff: EscarpmentV2, sample: (p: PointMm) => number, infill = true
   }
 }
 
-export function escarpmentPanels(cliffs: EscarpmentV2[], sample: (p: PointMm) => number) {
-  const lofts = cliffs.map(c => loft(c, sample))
+export function escarpmentPanels(...args: Parameters<typeof escarpmentPanelSteps>) {
+  return finishTerrain(escarpmentPanelSteps(...args))
+}
+
+export function* escarpmentPanelSteps(cliffs: EscarpmentV2[], sample: (p: PointMm) => number) {
+  const lofts = []
+  for (const cliff of cliffs) {
+    lofts.push(loft(cliff, sample))
+    yield
+  }
   const panels = lofts.flatMap(l => l.panels)
   const rockKnots = new Set<WorldPointMm>()
   // Cut each common edge once. Only the rim and a truly vertical panel
@@ -336,6 +345,7 @@ export function escarpmentPanels(cliffs: EscarpmentV2[], sample: (p: PointMm) =>
       else if (!shared.vertical && level) shared.cliff = undefined
     }
   }
+  if (panels.length) yield
   const projected = spatialIndex([...edges.values()], e => segmentBounds(e.a, e.b))
   const outer = spatialIndex(lofts.flatMap(l => l.boundary), b => b)
   const index = spatialIndex(panels, p => p.bounds)

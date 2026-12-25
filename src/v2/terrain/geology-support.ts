@@ -1,4 +1,4 @@
-import type { PointMm, RoomV2, WorldViewV2 } from '@sceneweave/core'
+import { hasAbsolutePropElevation, type PointMm, type RoomV2, type WorldViewV2 } from '@sceneweave/core'
 import { cross, difference, fluidRing, segmentBounds } from './fluid-geometry.js'
 import type { GeologyV2 } from './geology.js'
 
@@ -37,7 +37,7 @@ function foundationLevel(geology: GeologyV2, host: string, room: RoomV2, datum: 
   return Number.isFinite(level) ? Math.ceil(level - 1e-6) : undefined
 }
 
-export function projectSupportedView(view: WorldViewV2, geology: GeologyV2): WorldViewV2 {
+export function* projectSupportedView(view: WorldViewV2, geology: GeologyV2): Generator<void, WorldViewV2> {
   const { id, surfaceHostFloorId: host, elevationMm: datum } = view.floor
   if (!host && !view.rooms.some(r => r.supportElevationMm !== undefined)) return view
   const caveIds = new Set(view.excavations?.map(cut => cut.id))
@@ -54,6 +54,7 @@ export function projectSupportedView(view: WorldViewV2, geology: GeologyV2): Wor
     const group = new Set([first])
     let highest = -Infinity
     for (const key of group) {
+      yield
       const room = rooms.get(key)!
       const candidate = foundationLevel(geology, host ?? id, room, datum)
       if (candidate !== undefined) highest = Math.max(highest, candidate)
@@ -87,7 +88,7 @@ export function projectSupportedView(view: WorldViewV2, geology: GeologyV2): Wor
     }),
     props: view.props.map(prop => {
       // Ground-standing props already query the provider at their anchor.
-      if (!onRock(prop) || !(prop.roomId || prop.mount || prop.pinnedMount || prop.growth)) return prop
+      if (!onRock(prop) || hasAbsolutePropElevation(prop) || !(prop.roomId || prop.mount || prop.pinnedMount || prop.growth)) return prop
       const offset = prop.mount ? wallOffsets.get(prop.mount.hostId) ?? offsetAt(prop) : offsetAt(prop)
       if (!offset) return prop
       const mount = prop.mount, light = mount?.lightPositionMm
@@ -96,7 +97,7 @@ export function projectSupportedView(view: WorldViewV2, geology: GeologyV2): Wor
           ...(light && { lightPositionMm: { ...light, elevationMm: light.elevationMm + offset } }) } }) }
     }),
     lights: view.lights.map(light => {
-      const offset = onRock(light) ? offsetAt(light) : 0
+      const offset = onRock(light) && !light.airborne && light.supportElevationMm === undefined ? offsetAt(light) : 0
       return offset ? { ...light, elevationMm: light.elevationMm + offset } : light
     }),
   }

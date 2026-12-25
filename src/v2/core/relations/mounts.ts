@@ -142,7 +142,7 @@ export function resolvePropMounts(view: WorldViewV2, ground: (p: PointMm) => num
   const occupied: Occupied[] = []
   for (const prop of view.props) {
     const kind = propModuleKind(prop)
-    if (!kind || !isMountablePropModule(kind) || prop.floorId !== view.floor.id || !acceptsPropRelationGeometry(prop)) continue
+    if (prop.airborne || !kind || !isMountablePropModule(kind) || prop.floorId !== view.floor.id || !acceptsPropRelationGeometry(prop)) continue
     if (view.audience === 'player' && prop.visibility !== 'public') continue
     if (prop.pinnedMount) { occupied.push(frozenFootprint(prop)); continue }
     if (prop.autoMount === false) continue

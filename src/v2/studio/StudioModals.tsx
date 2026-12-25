@@ -1,17 +1,17 @@
 import { Box, Camera, Copy, Download, FileArchive, FileCode, LoaderCircle, Map, X } from 'lucide-react'
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
 import { projectForExport } from './spatial-scene.js'
-import { getTacticalGrid, parseWorldBlueprint, serializeWorldBlueprint, type Audience, type WorldDocumentV2 } from '@sceneweave/core'
+import { getTacticalGrid, parseWorldBlueprint, serializeWorldBlueprint, visibleAudienceFloors, type Audience, type WorldDocumentV2 } from '@sceneweave/core'
 import { buildEchoisBlueprint, buildScene3DBundle } from '@sceneweave/exporters'
 import { prepareUvtt, UvttProof } from './UvttProof.js'
-import PlayerImagePanel, { RasterExportSettings } from './PlayerImageDialog.js'
+import PlayerImagePanel, { RasterExportSettings, type ImageOptions } from './PlayerImageDialog.js'
 import { validateProjectMedia } from '@sceneweave/storage'
 import type { StudioBlueprintModalProps, StudioExportModalProps } from './studio-types.js'
-import { WORKSPACE_CATEGORIES } from './workspace/tool-registry.js'
 import { gridLabel } from './MapUnits.js'
 import { CREATION_THEME_LABELS } from './pack-registry.js'
 import type { StudioExtensionHost } from './extension-host.js'
+import type { RasterRenderer } from './ortho-export.js'
 import { downloadBlob } from './download-blob.js'
 
 export { downloadBlob }
@@ -119,12 +119,13 @@ export function ExportExtensionStatus({ readiness, retry }: ReturnType<typeof us
 }
 
 function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capture3DReady, initialBounds, viewportBounds,
-  initialCutaway, onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
+  initialCutaway, initialWorld, onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
   const [audience, setAudience] = useState<Audience>('player')
   const [playerName] = useState(newPlayerExportName)
   const [tab, setTab] = useState<'image' | 'other'>('image')
   const [format, setFormat] = useState('uvtt')
-  const [imageOptions, setImageOptions] = useState({ longEdgePx: 2048, transparentBackground: false, pad: false })
+  const [imageOptions, setImageOptions] = useState<ImageOptions>({ longEdgePx: 2048, transparentBackground: false, pad: false,
+    engine: 'vector', world: initialWorld })
   const [showProof, setShowProof] = useState(false)
   const [pending, setPending] = useState<string | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -139,7 +140,13 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
   const { readiness, registryRevision } = extensions
   const [wholeWorld, setWholeWorld] = useState(false)
   const [compactGlb, setCompactGlb] = useState(false)
-  const world = tab === 'other' && format === 'glb' && wholeWorld
+  const canShowWorld = useMemo(() => {
+    const floors = visibleAudienceFloors(doc, audience)
+    return floors.length > 1 && floors.some(f => f.id === activeFloorId)
+  }, [doc, audience, activeFloorId])
+  // UVTT geometry and its raster must always describe the same single floor.
+  const imageWorld = tab === 'image' && imageOptions.engine === 'ortho' && canShowWorld && !!imageOptions.world
+  const world = imageWorld || tab === 'other' && format === 'glb' && wholeWorld
   const { view, scene, issue } = useMemo(() => {
     if (defaultAudience === 'player' && audience === 'gm') {
       return { view: null, scene: undefined, issue: '请先在工作区切换到主持人视角，再打开导出。' }
@@ -162,9 +169,17 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
   const privateLabel = audience === 'gm' ? '（含秘密）' : ''
   const grid = getTacticalGrid(view ?? {})
   const regions = view && audience === 'gm' ? doc.regions?.filter(region => region.floorId === activeFloorId) : undefined
-  const { longEdgePx, pad, transparentBackground } = imageOptions
-  const uvtt = useMemo(() => view && tab === 'other' && format === 'uvtt' && prepareUvtt(view, longEdgePx, pad, transparentBackground),
-    [view, tab, format, longEdgePx, pad, transparentBackground])
+  const { longEdgePx, pad, transparentBackground, engine } = imageOptions
+  const orthoRenderer = useCallback<RasterRenderer>(async (source, settings, signal) => {
+    const { renderOrthoRaster } = await import('./ortho-export.js')
+    return renderOrthoRaster(source, settings, scene, extensionHost, signal, imageWorld)
+  }, [scene, extensionHost, imageWorld])
+  const uvtt = useMemo(() => view && tab === 'other' && format === 'uvtt' && prepareUvtt(view, longEdgePx, pad, transparentBackground,
+    engine === 'ortho' ? orthoRenderer : undefined, initialCutaway ? false : undefined),
+    [view, tab, format, longEdgePx, pad, transparentBackground, engine, orthoRenderer, initialCutaway])
+  useEffect(() => () => {
+    if (uvtt) uvtt.cancel()
+  }, [uvtt])
 
   function selectAudience(next: Audience) {
     setAudience(next)
@@ -290,8 +305,8 @@ function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capt
       {pending && <p className="sw-busy" role="status"><LoaderCircle size={16} aria-hidden="true" /> 正在{pending}…</p>}
       <ModalNotice notice={notice} />
 
-      {view && <PlayerImagePanel active={tab === 'image'} audience={audience} view={view} initialBounds={initialBounds} viewportBounds={viewportBounds}
-        initialCutaway={initialCutaway} regions={regions} filename={name} options={imageOptions} onOptionsChange={setImageOptions} />}
+      {view && <PlayerImagePanel active={tab === 'image'} canShowWorld={canShowWorld} audience={audience} view={view} initialBounds={initialBounds} viewportBounds={viewportBounds}
+        initialCutaway={initialCutaway} regions={regions} filename={name} orthoRenderer={orthoRenderer} options={imageOptions} onOptionsChange={setImageOptions} />}
 
       {tab === 'other' && <section className="sw-export-other" aria-label="其他导出格式">
         <label className="sw-field"><span>格式</span>
@@ -398,7 +413,7 @@ const AI_BLUEPRINT_PROMPT = `为 Sceneweave 生成一张可编辑的 2D 战棋�
 - 门窗在所属墙的 openings 中，含 id、wallId、kind (door/window)、centerOffsetMm（距起点的中心距离，整体须落在墙内）、widthMm、sillMm、heightMm、state (open/closed)、locked、secret、revealed。后三项为布尔值。
 - 地表含 id、floorId、kind (ground/water)、polygonMm、elevationMm、priority、material、visibility。道路和桥含 id、floorId、kind (road/bridge)、centerlineMm（至少两点）、widthMm、elevationMm、material、visibility。
 - 道具含 id、floorId、name、category、positionMm、elevationMm、rotationDeg、sizeMm {width,depth,height}、layer (ground/object/canopy)、visibility，可填 roomId 或 glow {color,radiusMm,intensity,flicker?}。PropCategory 示例有 trestle-table、wooden-bench、crate、pine-tree、boulder、tent、bridge-rail、sarcophagus、stone-altar、lantern、campfire、brazier 与 generic。
-- 独立灯光含 id、floorId、positionMm、elevationMm、color、radiusMm、intensity、visibility，可填 flicker、roomId。注记含 id、floorId、positionMm、text、kind (note/clue/label)、visibility。用 gm 标注秘密实体，在需要屏蔽的位置用 privacyMasks 的 id、floorId、polygonMm、preservePublicRooms 设置保密遮罩。
+- 独立灯光含 id、floorId、positionMm、elevationMm、color、radiusMm、intensity、visibility，可填 flicker、roomId。物件和灯光默认需要支撑，有意悬空时填 airborne: true 并用 elevationMm 指定绝对标高。注记含 id、floorId、positionMm、text、kind (note/clue/label)、visibility。用 gm 标注秘密实体，在需要屏蔽的位置用 privacyMasks 的 id、floorId、polygonMm、preservePublicRooms 设置保密遮罩。
 
 场景需求写在这里。替换这一行，说明题材、地图尺寸、空间用途和需要公开或隐藏的内容。`
 
@@ -548,77 +563,4 @@ function BlueprintDialog({ doc, onClose, onApplyBlueprint }: StudioBlueprintModa
       </div>
     </StudioDialog>
   )
-}
-
-import { commands, commandKeys, defaults, keyLabel, rebind, usableKeys, type Bindings } from './use-map-navigation.js'
-
-export function StudioShortcutsModal({ onClose, bindings, onBindings }: {
-  onClose: () => void
-  bindings: Bindings
-  onBindings: (value: Bindings) => void
-}) {
-  const [message, setMessage] = useState('')
-  function update(value: Bindings, notice: string) {
-    onBindings(value)
-    try {
-      localStorage.setItem('sceneweave.navigation', JSON.stringify(value))
-      setMessage(notice)
-    } catch { setMessage(notice + '。浏览器不允许保存，仅本次有效。') }
-  }
-  return <StudioDialog title="快捷键与操作指南" onClose={onClose}>
-    <h3 className="sw-shortcuts-heading">2D / 3D 快捷键设置</h3>
-    <p className="sw-muted">选择已使用的按键会交换两个操作的快捷键。工具键已预留。</p>
-    <dl className="sw-tool-shortcuts">
-      {commandKeys.map(key => <div key={key}><dt>
-        <select aria-label={commands[key]} value={bindings[key]} onChange={event => {
-          const next = event.currentTarget.value
-          const old = commandKeys.find(k => bindings[k] === next)
-          update(rebind(bindings, key, next), old
-            ? `已交换「${commands[key]}」与「${commands[old]}」的快捷键`
-            : `已将「${commands[key]}」设为 ${keyLabel(next)}`)
-        }}>{usableKeys.map(letter => {
-          const other = commandKeys.find(k => k !== key && bindings[k] === letter)
-          return <option key={letter} value={letter}>{keyLabel(letter)}{other && ' · ' + commands[other]}</option>
-        })}</select>
-      </dt><dd>{commands[key]}</dd></div>)}
-    </dl>
-    <button type="button" className="sw-button" onClick={() => update(defaults, '已恢复默认快捷键')}>恢复默认</button>
-    <span className="sw-muted" role="status"> {message}</span>
-    <p className="sw-muted">Shift 加速，升降仅用于 3D。分屏跟随最后操作的一侧。左拖平移，右拖环绕沙盘，先选中物件再拖动可移动它。</p>
-    <dl className="sw-shortcuts">
-      <dt>1 – 8 / 长按 Tab</dt><dd>{WORKSPACE_CATEGORIES.map(item => item.label).join('、')}</dd>
-      <dt>{keyLabel(bindings.focus)} / 双击 · {keyLabel(bindings.fit)}</dt><dd>聚焦所选对象 · 查看全图</dd>
-      <dt>{keyLabel(bindings.panels)}</dt><dd>收起或展开侧栏</dd>
-      <dt>V / G / P / T</dt><dd>选择、地形、道路、地形雕塑</dd>
-      <dt>O / B / L / M / N</dt><dd>物件、撒点、光源、遮罩、注记</dd>
-    </dl>
-    <h3 className="sw-shortcuts-heading">绘制与编辑</h3>
-    <dl className="sw-shortcuts">
-      <dt>{keyLabel(bindings.rotate)} / Shift + {keyLabel(bindings.rotate)}</dt><dd>正向 / 反向旋转印章 45°、所选物件或房型 90°</dd>
-      <dt>Ctrl + S</dt><dd>下载完整工程备份（仅主持人）</dd>
-      <dt>Enter / 双击</dt><dd>闭合多边形，完成折线或连续墙</dd>
-      <dt>Backspace / Ctrl + Z</dt><dd>逐点绘制时先撤回最后一个点</dd>
-      <dt>Ctrl + Y / Ctrl + Shift + Z</dt><dd>逐点绘制时恢复刚退回的点</dd>
-      <dt>Esc</dt><dd>取消草稿或当前操作，无草稿时返回选择工具</dd>
-      <dt>道路、桥梁</dt><dd>拖出直线，或逐点转弯。选中已有道路或桥梁后可从末端续画。</dd>
-      <dt>草稿</dt><dd>切换工具后可继续逐点绘制。完成后才会保存、导出，离开地图会丢弃草稿。</dd>
-      <dt>Alt</dt><dd>按住绕过普通吸附，门窗仍须附墙</dd>
-      <dt>Shift</dt><dd>绘制线段时锁定 45° 倍角（含 90° 正交），拖动物件旋转手柄时按 15° 对齐</dd>
-      <dt>Shift + 点击</dt><dd>增减选中项，Ctrl 拖动框选</dd>
-      <dt>Delete</dt><dd>删除选中的顶点或实体</dd>
-      <dt>Ctrl + Z / Y</dt><dd>撤销 / 重做</dd>
-      <dt>Ctrl + C / V / D</dt><dd>复制 / 粘贴 / 创建副本</dd>
-    </dl>
-    <h3 className="sw-shortcuts-heading">视图与素材</h3>
-    <dl className="sw-shortcuts">
-      <dt>Shift + 1 / 2 / 3</dt><dd>切换平面、分屏、沙盘</dd>
-      <dt>空格 + 拖动</dt><dd>平移 2D 画布</dd>
-      <dt>Shift + 拖动</dt><dd>在 3D 沙盘中移动所选物件。使用雕塑时连续拖刷地形。</dd>
-      <dt>Alt + 拖动</dt><dd>雕塑时临时转动 3D 视角，松开后继续使用当前笔刷。</dd>
-      <dt>3D 点放</dt><dd>悬停预览落点，按 {keyLabel(bindings.rotate)} 旋转，再点地面、墙或桌面。画房间时依次点击两个对角。</dd>
-      <dt>地形 → 描图底图</dt><dd>导入参考图，调整大小和位置</dd>
-      <dt>物件 → 个人素材库</dt><dd>保存素材，在其他工程中放置</dd>
-    </dl>
-    <p className="sw-muted">Mac 使用 ⌘ 代替 Ctrl。按 ? 或 Esc 关闭。</p>
-  </StudioDialog>
 }

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { createBlankWorld, WorldStore } from '@sceneweave/core'
 import { compileSpatialQuery, geologyForView, migrateFloatingShells, spatialSceneWithEnvironment } from '@sceneweave/terrain'
-import { escarpmentPlacementSupport, openingView, previousFloatingGeometry, projectForExport, projectWorkspace, workspaceProjection } from './spatial-scene.js'
+import { makeWorkspaceSession } from './open-project.js'
+import { escarpmentPlacementSupport, openingView, prepareOpeningScene, previousFloatingGeometry, projectForExport, projectWorkspace, workspaceProjection } from './spatial-scene.js'
 
 function workshop() {
   const store = new WorldStore(createBlankWorld({ widthMm: 12000, heightMm: 12000 }))
@@ -17,6 +18,41 @@ function workshop() {
 }
 
 describe('workshop scene projection', () => {
+  it('prepares the same geometry for local, new and preview maps with independent edits and save state', async () => {
+    const { store, upper } = workshop()
+    const doc = store.getSnapshot()
+    for (const [saved, preview] of [[true, false], [false, false], [false, true]]) {
+      const session = await makeWorkspaceSession(doc, saved, 'folder', undefined, preview)
+      const snapshot = session.store.getSnapshot()
+      expect(session.preview).toBe(preview ? snapshot : null)
+      expect(session.saved).toBe(saved ? snapshot : null)
+      expect(session.containerId).toBe('folder')
+      const first = projectWorkspace(snapshot, 'gm', upper, 'world')
+      expect(first.scene).toBe(projectWorkspace(snapshot, 'gm', upper, 'single').scene)
+      expect(first.view.rooms[0].elevationMm).toBe(30000)
+      expect(session.store.addFloor({ name: 'Extra' })).toBeTruthy()
+      expect(session.store.undo()).toBe(true)
+      expect(session.store.getSnapshot()).toBe(snapshot)
+      expect(store.getSnapshot()).toBe(doc)
+    }
+  })
+
+  it('keeps prepared opening geometry tied to one immutable unfiltered host snapshot', async () => {
+    const { store, upper, secret } = workshop()
+    const doc = store.getSnapshot()
+    await prepareOpeningScene(doc)
+    const initial = workspaceProjection(doc, 'gm', 'world')(upper)
+    expect(initial.scene).toBeDefined()
+    expect(initial.scene).toBe(workspaceProjection(doc, 'gm', 'single')(secret).scene)
+    expect(initial.view.rooms[0].elevationMm).toBe(30000)
+    expect(workspaceProjection(doc, 'gm', 'world', ['rooms'])(upper).view.rooms).toEqual([])
+    const player = workspaceProjection(doc, 'player', 'world')(upper)
+    expect(player.scene).not.toBe(initial.scene)
+    expect(JSON.stringify(player.scene)).not.toContain('Private layer')
+    store.undo()
+    expect(workspaceProjection(store.getSnapshot(), 'gm', 'world')(upper).view.rooms).toEqual([])
+  })
+
   it('reuses a prepared world across floors only within its audience and layer projection', () => {
     const { store, secret, upper } = workshop()
     const doc = store.getSnapshot()

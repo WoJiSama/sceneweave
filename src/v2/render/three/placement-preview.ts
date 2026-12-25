@@ -8,6 +8,7 @@ export type PlacementPreview3D = {
   placement: PropPlacement3D
   sizeMm: PropV2['sizeMm']
   scale?: number
+  invalid?: boolean
   /** Tactical footprint in world millimetres, unaffected by the model scale. */
   footprintMm?: { width: number; depth: number }
   parts?: readonly { sizeMm: PropV2['sizeMm']; offsetMm: PointMm; rotationDeg: number }[]
@@ -17,6 +18,7 @@ export type PlacementPreview3D = {
   endMm: PointMm
   worldElevationMm: number
   tool: 'room' | 'terrain' | 'water'
+  invalid?: boolean
 }
 
 const propColors = { ground: '#ffcd87', surface: '#92e0c2', wall: '#ffae93' }
@@ -120,7 +122,7 @@ export function createPlacementPreview(tracker: ResourceTracker) {
     }
     volumes.visible = arrow.visible = preview.kind === 'prop'
     footprint.visible = preview.kind === 'rectangle' || !preview.parts?.length
-    for (const material of [outline, volumeMaterial, surfaceMaterial, arrowMaterial]) material.color.set(color)
+    for (const material of [outline, volumeMaterial, surfaceMaterial, arrowMaterial]) material.color.set(preview.invalid ? '#ff4646' : color)
     root.visible = true
   }
 

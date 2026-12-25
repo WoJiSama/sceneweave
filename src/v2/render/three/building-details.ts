@@ -408,15 +408,17 @@ function addRoofAttachment(context: BuildingDetailContext, face: BuildingFaceLay
   }
 }
 
-export function addBuildingDetails(context: BuildingDetailContext): void {
+export function* addBuildingDetails(context: BuildingDetailContext) {
   const { view, room, building } = context
   if (!building.profile && room.footprintKind !== 'circle' && !context.themedRoofChimney) return
   const layout = layoutFor(view, room, building)
   const facade = new Map<number, BuildingDetailPlacement[]>()
   const roofChimney = usesBuildingRoofChimney(building, room) || context.themedRoofChimney === true
   for (const piece of layout.attachments) {
-    if (isRoofAttachment(piece.kind)) addRoofAttachment(context, layout.faces[piece.edgeIndex], piece, roofChimney)
-    else {
+    if (isRoofAttachment(piece.kind)) {
+      addRoofAttachment(context, layout.faces[piece.edgeIndex], piece, roofChimney)
+      yield
+    } else {
       let group = facade.get(piece.edgeIndex)
       if (!group) facade.set(piece.edgeIndex, group = [])
       group.push(piece)
@@ -429,5 +431,6 @@ export function addBuildingDetails(context: BuildingDetailContext): void {
     addFaceWindows(context, layout, face, group)
     for (const piece of attachments ?? []) addFacadeAttachment(context, layout, face, piece, group)
     if (group.children.length) (context.facadeGroup ?? context.group).add(group)
+    yield
   }
 }

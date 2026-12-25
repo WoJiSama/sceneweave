@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { createEscarpmentProfile, type EscarpmentV2 } from '@sceneweave/core'
 import { naturalNoise } from '@sceneweave/terrain'
-import { Layout, mm, pt, rect, smooth, type XY } from './layout.js'
+import { Layout, mm, pt, rect, smooth, xyz, type XY } from './layout.js'
 import { Detail, tile } from './details.js'
 import { carpentry, cutStone } from './cliff-carpentry.js'
 
@@ -145,7 +145,8 @@ function hollow(w: Layout, name: string, x: number, width: number, wall: number,
   for (const dir of [-1, 1]) {
     const u = x + dir * width * .32
     w.light(u, depth + 7.7, h + 2.07, 7, gate ? 15 : 7, '#ffb255', cut.id)
-    w.prop('lantern', u, depth + 7.7, [.38, .38, .85], { ...at, elevationMm: mm(h + 1.58) })
+    // Projecting brackets meet the masonry beyond the windows on the front wall.
+    w.prop('lantern', u, depth + 7.7, [.38, .38, .85], { ...at, fixtureOffsetMm: xyz([0, -1.4, .8]), elevationMm: mm(h + 1.58) })
     w.prop('wooden-bench', x + dir * width * .23, depth + 2.9, [1.45, .69, .82],
       { ...at, roomId: room.id, rotationDeg: 90 })
   }
@@ -188,7 +189,7 @@ async function lowGate(w: Layout) {
       vault.part('#ffb54c/1.43', new THREE.SphereGeometry(.45, 10, 6).scale(1, 1.54, 1), [lamp, 3.79, z + .71])
       for (const h of [3.21, 4.35]) vault.box('#7c4527', [.82, .18, .84], [lamp, h, z + .71])
       for (const s of [-1, 1]) vault.box('#6f4526', [.098, 1.14, .07], [lamp + s * .25, 3.79, z + 1.16])
-      w.light(57 + dir * 3.36, 29 + z, 4.1, 8.2, 19, '#ffad46', at.spaceId)
+      w.light(57 + dir * 3.36, 29 + z, 4.1, 8.2, 19, '#ffad46', at.spaceId, [57 + x, 28.15 + z, 4.1])
     }
     for (let j = 0; j < 20; j++) {
       const a = (j + .5) * Math.PI / 20
@@ -197,7 +198,7 @@ async function lowGate(w: Layout) {
       vault.box('#905c3c', [.32, .94, 1.88], [at[0] * .83, 8.5 + Math.sin(a) * 4.15, z], a)
       if (!i) vault.box('#a97846', [.13, .62, .24], [at[0], at[1], z + 1.01], a)
     }
-    w.light(57, 26.8 + z, 7.89, 10.8, 23, '#ffb959', at.spaceId)
+    w.light(57, 26.8 + z, 7.89, 10.8, 23, '#ffb959', at.spaceId, [57, 28.15 + z, base + 13.5])
   }
   const place = await vault.embed(w, 'stone-threshold', '长明关内券')
   place(57, 21.35, 1, at)
@@ -256,8 +257,10 @@ function galleries(w: Layout, kit: Timber) {
   w.path('stairs', [[48.26, 15.41], [48.26, 27.91]], 2.18, { ...at, railing: true,
     fromElevationMm: mm(mid), toElevationMm: mm(high) })
   for (const [x, z, h] of [[44, 23, 15.71], [46.7, 13.6, 19.54], [49.4, 24, 23.62]]) {
+    const ceiling = stairwell.bottomElevationMm + stairwell.clearHeightMm
     w.light(x, z, h, 6.5, 11, '#ffba55', at.spaceId)
-    w.prop('lantern', x, z, [.49, .49, .94], { ...at, elevationMm: mm(h - .44) })
+    w.prop('lantern', x, z, [.49, .49, .94], { ...at, elevationMm: mm(h - .44),
+      fixtureOffsetMm: { x: 0, y: 0, elevationMm: ceiling - mm(h - .44) } })
   }
 
   w.layer('library', '悬廊 · 松风阁', high)

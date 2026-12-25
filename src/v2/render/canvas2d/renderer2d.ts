@@ -79,6 +79,7 @@ export type PreviewOverlay2D = (
   handles?: readonly SelectionHandle2D[]
   hud?: { pointMm: PointMm; text: string; hint?: string }
   guide?: SnapGuide2D
+  forbiddenMm?: BoundsMm
   expansion?: { boundsMm: BoundsMm; pointMm: PointMm }
   sketch?: {
     pointsMm: readonly PointMm[]
@@ -225,6 +226,9 @@ export interface Render2DOptions {
   previewOverlay?: PreviewOverlay2D | null
   bakedPropThumbnails?: ReadonlyMap<Id, HTMLImageElement | HTMLCanvasElement>
   transparentBackground?: boolean
+  backdropMode?: 'vector' | 'transparent-overlay'
+  controlPreset?: 'standard' | 'classic'
+  supportWarnings?: readonly Id[]
 }
 
 type PreviewReplacements<T> = ReadonlyMap<T, T>
@@ -891,8 +895,8 @@ function terrainSheet(ctx: Context, hf: TerrainHeightfieldV2, mode: 'elevation' 
   return result
 }
 
-function drawHeightfield(ctx: Context, hf: TerrainHeightfieldV2 | undefined, style: ArtStyle2D, visible: BoundsMm, pixel: number,
-  analysis: TerrainAnalysis = 'contours'): void {
+function* drawHeightfield(ctx: Context, hf: TerrainHeightfieldV2 | undefined, style: ArtStyle2D, visible: BoundsMm, pixel: number,
+  analysis: TerrainAnalysis = 'contours'): Generator<void> {
   const band = analysis === 'slope' || analysis === 'elevation'
   if (!hf || !hasNonZeroHeightfield(hf)) {
     if (band) {
@@ -922,6 +926,7 @@ function drawHeightfield(ctx: Context, hf: TerrainHeightfieldV2 | undefined, sty
   }
   const range = !raster && band ? terrainRange(hf) : undefined
   for (let row = cells.firstRow; !raster && row < cells.endRow; row++) {
+    if (row % 16 === 0) yield
     for (let col = cells.firstCol; col < cells.endCol; col++) {
       const x = originMm.x + col * size, y = originMm.y + row * size
       if (range) {
@@ -946,6 +951,7 @@ function drawHeightfield(ctx: Context, hf: TerrainHeightfieldV2 | undefined, sty
     return
   }
   for (const major of [false, true]) {
+    yield
     ctx.strokeStyle = major || style === 'original' ? palette.ink : palette.softInk
     ctx.lineWidth = (major ? 1.5 : 0.9) * pixel
     ctx.globalAlpha = (major ? 0.66 : 0.46) + (style === 'lineArt' ? 0.14 : 0)
@@ -956,6 +962,7 @@ function drawHeightfield(ctx: Context, hf: TerrainHeightfieldV2 | undefined, sty
       ctx.lineTo(b.x, b.y)
       if (++count === CONTOUR_STROKE_BATCH_SIZE) {
         ctx.stroke()
+        yield
         ctx.beginPath()
         count = 0
       }
@@ -2102,9 +2109,10 @@ function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DO
   const style = view.environment.artStyle2D
   const { width, depth } = propFootprint(prop)
   const thumbnail = image ?? opts.bakedPropThumbnails?.get(prop.id)
-  const small = editor && Math.max(width, depth) <= pixel * 22 && !prop.token && !thumbnail && !prop.tint && !hasModuleSymbol(prop)
+  const airborneSymbol = prop.airborne && !drawableThumbnail(thumbnail)
+  const small = editor && !airborneSymbol && Math.max(width, depth) <= pixel * 22 && !prop.token && !thumbnail && !prop.tint && !hasModuleSymbol(prop)
     && ctx.canvas?.ownerDocument && style !== 'lineArt'
-  if ((!small || !isWindTree(prop)) && style !== 'lineArt') drawPropShadow(ctx, prop, view, sun, opts.transparentBackground)
+  if (!prop.airborne && (!small || !isWindTree(prop)) && style !== 'lineArt') drawPropShadow(ctx, prop, view, sun, opts.transparentBackground)
   ctx.save()
   ctx.translate(prop.positionMm.x, prop.positionMm.y)
   if (dx || dy) {
@@ -2113,7 +2121,25 @@ function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DO
   }
   ctx.rotate(prop.rotationDeg * DEG)
   if (prop.mirrored) ctx.scale(1, -1)
-  if (small) {
+  if (airborneSymbol) {
+    ctx.save()
+    ctx.rotate(-prop.rotationDeg * DEG)
+    const radius = Math.max(5 * pixel, Math.min(11 * pixel, Math.min(width, depth) / 3))
+    ctx.fillStyle = '#15344d'
+    ctx.strokeStyle = '#9bedfa'
+    ctx.lineWidth = 1.5 * pixel
+    circle(ctx, 0, 0, radius)
+    ctx.fill()
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.moveTo(-radius * .4, 0)
+    ctx.lineTo(0, -radius * .42)
+    ctx.lineTo(radius * .4, 0)
+    ctx.moveTo(0, -radius * .42)
+    ctx.lineTo(0, radius * .46)
+    ctx.stroke()
+    ctx.restore()
+  } else if (small) {
     const sprite = smallSymbol(ctx.canvas.ownerDocument, prop, style, Math.max(width, depth) * 1.12 / pixel, view.packId)
     ctx.imageSmoothingQuality = 'low'
     ctx.drawImage(sprite, -width * 0.56, -depth * 0.56, width * 1.12, depth * 1.12)
@@ -2796,12 +2822,9 @@ function drawMasks(ctx: Context, view: WorldViewV2, masks: readonly ResolvedMask
   ctx.restore()
 }
 
-function tag(ctx: Context, position: PointMm, text: string, pixel: number, fill: string, ink: string, maxWidth = 224 * pixel): void {
-  ctx.save()
-  ctx.font = `600 ${11 * pixel}px system-ui, sans-serif`
+function paintTag(ctx: Context, position: PointMm, text: string, pixel: number, fill: string, ink: string, width: number, maxTextWidth?: number): void {
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
-  const width = Math.min(ctx.measureText(text).width + 14 * pixel, maxWidth)
   ctx.beginPath()
   ctx.roundRect(position.x - width / 2, position.y - 9 * pixel, width, 18 * pixel, 8 * pixel)
   ctx.fillStyle = fill
@@ -2810,7 +2833,15 @@ function tag(ctx: Context, position: PointMm, text: string, pixel: number, fill:
   ctx.lineWidth = 0.8 * pixel
   ctx.stroke()
   ctx.fillStyle = ink
-  ctx.fillText(text, position.x, position.y + pixel * 0.25, width - 10 * pixel)
+  if (maxTextWidth === undefined) ctx.fillText(text, position.x, position.y + pixel * 0.25)
+  else ctx.fillText(text, position.x, position.y + pixel * 0.25, maxTextWidth)
+}
+
+function tag(ctx: Context, position: PointMm, text: string, pixel: number, fill: string, ink: string): void {
+  ctx.save()
+  ctx.font = `600 ${11 * pixel}px system-ui, sans-serif`
+  const width = Math.min(ctx.measureText(text).width + 14 * pixel, 224 * pixel)
+  paintTag(ctx, position, text, pixel, fill, ink, width, width - 10 * pixel)
   ctx.restore()
 }
 
@@ -2884,6 +2915,67 @@ function lengthLabel(length: number): string {
 
 function metres(length: number): string {
   return String(Number((length / 1000).toFixed(3)))
+}
+
+function drawSupportOverlays(ctx: Context, view: WorldViewV2, props: readonly PropV2[], visible: BoundsMm,
+  pixel: number, options: Render2DOptions, replacements?: PositionedReplacements): void {
+  const warnings = view.audience === 'gm' ? new Set(options.supportWarnings) : undefined
+  const symbol = (position: PointMm, elevationMm: number, width: number, depth: number, rotation: number,
+    airborne: boolean | undefined, unsupported: boolean) => {
+    if ((!airborne && !unsupported) || !nearBounds(position, visible, Math.max(width, depth))) return
+    if (view.audience === 'player' && maskedForPlayer(view, position)) return
+    const x = Math.max(width / 2, 6 * pixel), y = Math.max(depth / 2, 6 * pixel)
+    ctx.save()
+    ctx.translate(position.x, position.y)
+    ctx.rotate(rotation * DEG)
+    if (airborne) {
+      ctx.fillStyle = 'rgba(13, 31, 53, .24)'
+      ctx.shadowColor = 'rgba(13, 31, 53, .42)'
+      ctx.shadowBlur = 8
+      ctx.beginPath()
+      ctx.ellipse(6 * pixel, 6 * pixel, x, y, 0, 0, 2 * Math.PI)
+      ctx.fill()
+      ctx.shadowBlur = 0
+    }
+    ctx.lineWidth = 2 * pixel
+    ctx.strokeStyle = unsupported ? '#ff9d3f' : '#82e8fa'
+    ctx.setLineDash([5 * pixel, 3 * pixel])
+    ctx.strokeRect(-x, -y, x * 2, y * 2)
+    ctx.restore()
+    const height = elevationMm - view.floor.elevationMm
+    const magnitude = (Math.abs(height) / 1000).toFixed(1)
+    const direction = height > 0 ? '↑ ' : height < 0 && magnitude !== '0.0' ? '↓ ' : ''
+    tag(ctx, { x: position.x, y: position.y - y - 9 * pixel },
+      unsupported ? '失去支撑' : `${direction}${magnitude} m`,
+      pixel, unsupported ? '#ffa14c' : '#15344d', unsupported ? '#352213' : '#d7faff')
+  }
+  for (const prop of props) {
+    if (!prop.airborne && !warnings?.has(prop.id)) continue
+    const { width, depth } = propFootprint(prop)
+    symbol(prop.positionMm, prop.elevationMm, width, depth, prop.rotationDeg, prop.airborne, !!warnings?.has(prop.id))
+  }
+  for (const original of view.lights) {
+    const light = replacements?.lights.get(original) ?? original
+    symbol(light.positionMm, light.elevationMm, 12 * pixel, 12 * pixel, 0, light.airborne, !!warnings?.has(light.id))
+  }
+  if (!warnings?.size) return
+  for (const room of view.rooms) {
+    if (!warnings.has(room.id)) continue
+    const bounds = boundsOfPlanPoints(room.polygonMm)
+    if (bounds) symbol({ x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }, 0, bounds.width, bounds.height, 0, false, true)
+  }
+  for (const wall of view.walls) {
+    if (!warnings.has(wall.id)) continue
+    const { startMm: a, endMm: b } = wall
+    symbol({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, 0, Math.hypot(b.x - a.x, b.y - a.y), wall.thicknessMm,
+      Math.atan2(b.y - a.y, b.x - a.x) / DEG, false, true)
+  }
+  for (const path of view.paths) {
+    if (!warnings.has(path.id)) continue
+    const bounds = boundsOfPlanPoints(path.centerlineMm)
+    if (bounds) symbol({ x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }, 0,
+      bounds.width + path.widthMm, bounds.height + path.widthMm, 0, false, true)
+  }
 }
 
 function drawWarnings(ctx: Context, warnings: NonNullable<Render2DOptions['clearanceWarnings']>, pixel: number): void {
@@ -3424,14 +3516,29 @@ function drawExpansion(ctx: Context, original: BoundsMm, expanded: BoundsMm, pix
 }
 
 function drawCursorTag(ctx: Context, viewport: Viewport2D, x: number, y: number, text: string, invalid: boolean): void {
-  const maxWidth = Math.min(224, viewport.widthPx - 4)
-  if (maxWidth <= 14) return
+  const margin = 2, padding = 7
+  const available = viewport.widthPx - 2 * (margin + padding)
+  if (available <= 0 || viewport.heightPx < 22) return
+  ctx.save()
   ctx.font = '600 11px system-ui, sans-serif'
-  const halfWidth = Math.min(ctx.measureText(text).width + 14, maxWidth) / 2
-  const side = x + 12 + 2 * halfWidth <= viewport.widthPx - 2 ? 1 : -1
-  const edge = halfWidth + 2
-  const labelX = Math.max(edge, Math.min(viewport.widthPx - edge, x + side * (12 + halfWidth)))
-  tag(ctx, { x: labelX, y }, text, 1, invalid ? '#49272b' : '#183c39', invalid ? '#ffb0a9' : '#adf1e4', maxWidth)
+  let textWidth = ctx.measureText(text).width
+  if (textWidth > available) {
+    const characters = Array.from(text)
+    do {
+      characters.pop()
+      text = `${characters.join('')}…`
+      textWidth = ctx.measureText(text).width
+    } while (textWidth > available && characters.length)
+  }
+  if (textWidth <= available) {
+    const width = textWidth + 2 * padding
+    const edge = width / 2 + margin
+    const side = x + 12 + width <= viewport.widthPx - margin ? 1 : -1
+    const labelX = Math.max(edge, Math.min(viewport.widthPx - edge, x + side * (12 + width / 2)))
+    const labelY = Math.max(9 + margin, Math.min(viewport.heightPx - 9 - margin, y))
+    paintTag(ctx, { x: labelX, y: labelY }, text, 1, invalid ? '#49272b' : '#183c39', invalid ? '#ffb0a9' : '#adf1e4', width)
+  }
+  ctx.restore()
 }
 
 const guideLabels: Record<NonNullable<SnapGuide2D['kind']>, string> = {
@@ -3581,9 +3688,26 @@ export function renderWorldPositionPreview2D(ctx: Context, view: WorldViewV2, vi
   drawWorldView(ctx, view, viewport, options, textures, undefined, replacements, motion, true)
 }
 
-function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
+function drawWorldView(...args: Parameters<typeof drawWorldSteps>) {
+  for (const _step of drawWorldSteps(...args)) { /* Synchronous interaction or export. */ }
+}
+
+/** The first drawing is isolated from the live canvas until masks and labels
+ * are complete. Reuse its sampled tiles for the first animated repaint. */
+export function* drawOpeningPlan(ctx: Context, view: WorldViewV2, viewport: Viewport2D, options: Render2DOptions,
+  textures: TextureCache2D, motion: EnvironmentMotion2D) {
+  const sheet = ctx.canvas.ownerDocument.createElement('canvas')
+  sheet.width = ctx.canvas.width
+  sheet.height = ctx.canvas.height
+  const target = sheet.getContext('2d')!
+  target.scale(sheet.width / viewport.widthPx, sheet.height / viewport.heightPx)
+  yield* drawWorldSteps(target, view, viewport, options, textures, undefined, undefined, motion, true, undefined, ctx)
+  return sheet
+}
+
+function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
   options: Render2DOptions, textureCache: TextureCache2D, prepared?: VisibleSurfaces, replacements?: PositionedReplacements,
-  motion?: EnvironmentMotion2D, interactive = false, cameraOwner?: Context): void {
+  motion?: EnvironmentMotion2D, interactive = false, cameraOwner?: Context, owner = cameraOwner): Generator<void> {
   const { centerMm, zoomPxPerM, widthPx, heightPx } = viewport
   if (![zoomPxPerM, widthPx, heightPx].every(value => Number.isFinite(value) && value > 0)) return
   const pixel = 1000 / zoomPxPerM
@@ -3602,7 +3726,8 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
   const originalBounds = view.boundsMm
   const bounds = expansion?.boundsMm ?? originalBounds
   const visible = visibleBoardRect(bounds, viewport, pixel)
-  const transparent = options.transparentBackground === true
+  const overlay = options.backdropMode === 'transparent-overlay'
+  const transparent = overlay || options.transparentBackground === true
   const grid = options.grid ?? getTacticalGrid(view)
   const exportTexture = prepared && createExportTextures()
   const texture = (id: Id | undefined, token = false) => {
@@ -3669,273 +3794,311 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
     ctx.clip()
 
     const { terrain, rooms, props, underlay } = prepared ?? visibleSurfaces(view, visible, pixel, grid, replacements)
-    const traceOverlay = view.audience === 'gm' && options.traceOverlay === true
-    const underlayImage = underlay && textureCache.get(view.assets[underlay.assetId])
-    const hideDecorations = view.audience === 'gm' && options.hideFluidDecorations === true
-    const paintView = motion && motion.preview !== null && view.audience === 'gm'
-      ? { ...view, environment: { ...view.environment, visuals3D: motion.preview } } : view
-    const settings = resolveVisuals(paintView.environment)
-    const sun = mapLight(view.environment, settings.light)
-    const local = style !== 'lineArt' && !traceOverlay && !transparent
-      ? planEnvironment(source, localEnvironment(paintView, view.audience === 'gm' ? motion?.draft : undefined)) : undefined
-    const useNature = view.floor.nature && view.floor.nature.enabled !== false
-    let tufts: GrassTuft[] | undefined
-    if (useNature) {
-      ctx.save()
-      const { x, y, width, height } = originalBounds
-      ctx.beginPath()
-      ctx.rect(x, y, width, height)
-      ctx.clip()
-      const contactView = replacements?.props.size
-        ? { ...view, props: view.props.map(prop => replacements.props.get(prop) ?? prop) } : view
-      tufts = drawNaturalGround2D(ctx, contactView, expansion ? visibleBoardRect(originalBounds, viewport, pixel) : visible, pixel,
-        view.audience === 'gm' && options.showNaturalProtection === true, motion?.coarseGround, motion?.deferGround, cameraOwner)
-      const wet = settings.surface.wet
-      if (wet && style !== 'lineArt' && !options.showNaturalProtection) {
-        ctx.fillStyle = `rgba(10,33,41,${wet * 0.0028})`
-        ctx.fillRect(x, y, width, height)
-      }
-      ctx.restore()
-      if (!transparent) ctx.strokeRect(x, y, width, height)
-    }
-    const environmentVisible = !tactical && style !== 'lineArt' && !traceOverlay && !options.showNaturalProtection && !transparent
-    const paving = townPavingMm(view)
-    const paintArea = (area: TerrainAreaV2) => {
-      if (paving?.pieces.has(area)) return
-      if (!useNature || !usesNaturalSurfaceColor(area)) {
-        drawTerrain(ctx, view, area, style, pixel, hideDecorations, surfaceArtwork(area.surfaceAssetRef, area.textureAssetId), tactical, props, !!motion && environmentVisible)
+    const paintGrid = () => {
+      if (options.showGrid ?? true) {
+        drawGrid(ctx, visible, options.grid === undefined && options.gridSizeMm !== undefined
+          ? { ...grid, sizeMm: options.gridSizeMm } : grid, pixel, style, tactical, onPaper)
       }
     }
-    // The starter ground is opaque. Keep the reference above it but below painted features.
-    let firstFeature = 0
-    if (underlay && underlayImage && !traceOverlay) {
-      while (firstFeature < terrain.length && terrain[firstFeature].kind === 'ground' && terrain[firstFeature].priority <= 0) {
-        paintArea(terrain[firstFeature++])
-      }
-      const { x, y, width, height } = underlay.boundsMm
-      ctx.save()
-      ctx.globalAlpha = underlay.opacity
-      ctx.drawImage(underlayImage, x, y, width, height)
-      ctx.restore()
-    }
-    for (let i = firstFeature; i < terrain.length; i++) paintArea(terrain[i])
-    drawWaterRelations2D(ctx, view, style, pixel, visible)
-    let trees: ReturnType<EnvironmentMotion2D['prepare']>
-    if (environmentVisible) {
-      const grass = tufts?.length && !underlayImage ? grassPainter(tufts, view.floor.nature!.grass, style, pixel, local) : undefined
-      if (motion) trees = motion.prepare(ctx, paintView, visible, pixel, terrain.filter(area => area.kind === 'water'), grass, interactive, props, settings, local)
-      else grass?.(ctx, { x: 0, y: 0 }, 0)
-    }
-    drawHeightfield(ctx, preview?.terrainDraft ?? view.floor.heightfield, style, visible, pixel,
-      view.audience === 'gm' ? options.terrainAnalysis : undefined)
-    drawSpatialGround(ctx, source, visible, pixel, style !== 'lineArt' && !traceOverlay && !transparent)
-    const paths = queryPaths(view.paths, visible, 8 * pixel).sort((a, b) => a.elevationMm - b.elevationMm)
-    const roads = paths.filter(path => path.kind === 'road' && !paving?.pieces.has(path))
-    if (paving) drawTownPaving(ctx, paving, style, pixel, view.packId)
-    if (useNature && style !== 'lineArt') drawNaturalRoads(ctx, view, roads, style, surfaceArtwork)
-    else for (const road of roads) drawRoad(ctx, road, style, pixel, view.packId, surfaceArtwork(road.surfaceAssetRef))
-    if (view.derivedRelations?.junctions?.length) {
-      const junctions = view.derivedRelations.junctions.filter(j => !paving?.coveredJunctions.has(j.id))
-      drawRoadJunctions(ctx, junctions, style, visible, view.packId, surfaceArtwork)
-    }
-    const rails = paths.some(path => path.kind === 'bridge') ? props.filter(p => p.category === 'bridge-rail') : []
-    const isJettyPath = (path: PathV2) => effectiveFluidBridgeProfile(view, path) === 'jetty'
-    const touchesWater = paths.some(path => isJettyPath(path))
-      ? (point: PointMm) => view.derivedRelations?.waterRegions
-        ? view.derivedRelations.waterRegions.some(region => region.polygons.some(polygon => pointInWaterPolygon(point, polygon)))
-        : terrain.some(area => area.kind === 'water' && pointInPlanPolygon(point, area.polygonMm))
-      : undefined
-    for (const path of paths) {
-      if (path.kind === 'bridge') {
-        const isJetty = isJettyPath(path)
-        drawBridge(ctx, path, style, pixel, visible, sun, view.paths, rails, view.packId, surfaceArtwork(path.surfaceAssetRef), isJetty, touchesWater)
-      }
-    }
-    if (environmentVisible) {
-      paintRainFilm(ctx, view, settings.surface.drying, sun, motion?.deferGround, cameraOwner)
-      const daylight = daylightPainter(ctx, view, props, visible, settings, pixel, trees?.crowns)
-      if (daylight && motion) motion.daylight(ctx, originalBounds, interactive, daylight)
-      else daylight?.draw(0)
-      daylight?.drawStill(motion?.cache.shadows)
-    }
-    // Cast onto the exterior before drawing floors. Keep narrow passages readable at low sun.
-    if (style !== 'lineArt' && !transparent && !traceOverlay && sun.opacity) {
-      const reach = 1850
-      ctx.save()
-      ctx.globalAlpha = 0.22 * sun.opacity
-      ctx.fillStyle = '#142232'
-      ctx.beginPath()
-      for (const wall of queryWalls(view.walls, visible, reach)) {
-        if (motion?.placement) {
-          ctx.save()
-          scalePlacement(ctx, motion.placement, wall.id)
-        }
-        const { startMm: a, endMm: b } = wall
-        const travel = Math.min(reach, wall.heightMm * 0.38 * sun.length)
-        const dx = sun.shadowX * travel, dy = sun.shadowY * travel
-        const [p, q] = (b.x - a.x) * dy > (b.y - a.y) * dx ? [a, b] : [b, a]
-        ctx.moveTo(p.x, p.y)
-        ctx.lineTo(q.x, q.y)
-        ctx.lineTo(q.x + dx, q.y + dy)
-        ctx.lineTo(p.x + dx, p.y + dy)
-        ctx.closePath()
-        if (motion?.placement) ctx.restore()
-      }
-      ctx.fill()
-      ctx.restore()
-    }
-
-    const buildingDetails = !tactical
-      ? rooms.flatMap(room => {
-        if (pixel > 85 && !options.showBuildingRoofs && room.purpose !== 'district-exterior') return []
-        const layout = getBuildingDetails2D(view, room, options.showBuildingRoofs)
-        return layout ? [{ room, layout }] : []
-      }) : []
-    const detailsByRoomId = new Map(buildingDetails.map(item => [item.room.id, item.layout]))
-    const hasExterior = (room: WorldViewV2['rooms'][number]) => {
-      const layout = detailsByRoomId.get(room.id)
-      return (room.purpose === 'district-exterior' || (!tactical && options.showBuildingRoofs && layout))
-        && room.storeySection?.hasRoof !== false && (layout?.roof.style ?? room.frontage?.roof.style) !== 'none'
-    }
-    const exteriorRooms = options.showBuildingRoofs && !tactical ? rooms.filter(hasExterior) : []
-    const underRoof = (point: PointMm) => exteriorRooms.some(room => pointInPolygonMm(point, room.polygonMm))
-    for (const room of rooms) {
-      ctx.save()
-      scalePlacement(ctx, motion?.placement, room.id)
-      ctx.beginPath()
-      trace(ctx, room.polygonMm, true)
-      if (hasExterior(room)) {
-        const layout = detailsByRoomId.get(room.id)
-        drawExteriorRoof(ctx, room, palette, pixel, view.packId, layout)
-        if (layout) {
-          ctx.save()
-          ctx.clip()
-          drawBuildingAttachments2D(ctx, layout, palette, pixel, style === 'lineArt', true)
-          ctx.restore()
-          ctx.beginPath()
-          trace(ctx, room.polygonMm, true)
-        }
-      } else if (tactical) {
-        ctx.fillStyle = surfaceTones(room.floorMaterial, 'lineArt')[0]
-        ctx.fill()
-      } else {
-        ctx.strokeStyle = 'rgba(32, 24, 19, 0.24)'
-        ctx.lineWidth = 7 * pixel
-        ctx.stroke()
-        const roomSurface = surfaceArtwork(room.surfaceAssetRef, room.floorTextureAssetId)
-        fillSurface(ctx, room.floorMaterial, style, roomSurface?.image, roomSurface?.tileSizeMm)
-      }
-      ctx.strokeStyle = palette.softInk
-      ctx.lineWidth = 1.2 * pixel
-      ctx.stroke()
-      ctx.restore()
-    }
-    for (const path of paths) if ((path.kind === 'stairs' || path.kind === 'ramp') && !path.centerlineMm.every(underRoof)) {
-      drawInclinedPath(ctx, path, style, pixel, surfaceArtwork(path.surfaceAssetRef))
-    }
-    if (local) paintEnvironment(ctx, local, view.audience === 'gm' && !!motion?.shelterOverlay, settings.light.lamps)
-    if (traceOverlay && underlay && underlayImage) {
-      const { x, y, width, height } = underlay.boundsMm
-      ctx.save()
-      ctx.globalAlpha = 0.65
-      ctx.drawImage(underlayImage, x, y, width, height)
-      ctx.restore()
-    }
-    if (options.showGrid ?? true) {
-      drawGrid(ctx, visible, options.grid === undefined && options.gridSizeMm !== undefined
-        ? { ...grid, sizeMm: options.gridSizeMm } : grid, pixel, style, tactical, onPaper)
-    }
-
-    const paint = (prop: PropV2, dx?: number, dy?: number) => {
-      if (underRoof(prop.positionMm)) return
-      const tokenFootprint = prop.token && getTokenFootprintMm(prop.token, grid)
-      const source = texture(prop.textureAssetId, !!prop.token)
-      const image = source && trees?.crowns.has(prop) && 'naturalWidth' in source ? crownImage(ctx, source, prop, pixel) : source
-      const placing = motion?.placement?.has(prop.id)
-      if (placing) {
-        ctx.save()
-        scalePlacement(ctx, motion?.placement, prop.id)
-      }
-      drawProp(ctx, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion, surface)
-      if (placing) ctx.restore()
-    }
-    if (trees) trees.paint(paint)
-    else if (motion && !transparent && !exteriorRooms.length && props.length >= 256 &&
-      !options.bakedPropThumbnails?.size && !props.some(p => p.textureAssetId || p.token)) {
-      // Props are ordered by layer. Placing a table underneath a large
-      // canopy does not change a single tree or the order they are drawn in.
-      const canopy = props.findIndex(p => p.layer === 'canopy')
-      const separate = canopy >= 0 && canopy < 256 && props.length - canopy >= 256
-      let start = separate ? canopy : 0, end = props.length
-      // Keep one contiguous static run in the bitmap. Moving a symbol to
-      // the front would incorrectly draw it over the surrounding canopy.
-      const placement = motion.placement
-      if (placement) {
-        const first = props.findIndex((p, i) => i >= start && placement.has(p.id))
-        if (first >= 0) {
-          const last = props.findLastIndex(p => placement.has(p.id))
-          if (first - start >= end - last - 1) end = first
-          else start = last + 1
-        }
-      }
-      for (let i = 0; i < start; i++) paint(props[i])
-      const cached = start || end !== props.length ? props.slice(start, end) : props
-      motion.cache.props.draw(ctx, [view.audience, view.packId, cached, style, pixel, sun, view.floor.elevationMm], target => {
-        // A distant grove needs only its symbols. Its canopy shadows have
-        // already been projected underneath the grid.
-        const still = { ...options, hoveredId: null }
-        let stamp: ReturnType<typeof spriteBatch> | undefined
-        for (const prop of cached) {
-          const { width, depth } = propFootprint(prop)
-          const span = Math.max(width, depth)
-          if (style !== 'lineArt' && target.canvas.ownerDocument && span <= pixel * 22 && !prop.tint && !prop.mirrored && isWindTree(prop)) {
-            if (!stamp) {
-              target.save()
-              stamp = spriteBatch(target)
-            }
-            const image = smallSymbol(target.canvas.ownerDocument, prop, style, span * 1.12 / pixel, view.packId)
-            stamp(image, prop.positionMm.x, prop.positionMm.y, width, depth, prop.rotationDeg * DEG)
-          } else {
-            if (stamp) target.restore()
-            stamp = undefined
-            drawProp(target, prop, view, still, false, pixel, sun, undefined, undefined, 0, 0, true)
-          }
-        }
-        if (stamp) target.restore()
-      }, bounds)
-      // Pointer feedback must never invalidate thousands of unchanged stamps.
-      // The bitmap contains only non-token props and keeps their paint order.
-      if (selectedIds.size || options.hoveredId) for (const prop of cached) {
+    if (overlay) {
+      paintGrid()
+      for (const prop of props) {
         const selected = selectedIds.has(prop.id)
         if (!selected && prop.id !== options.hoveredId) continue
+        if (view.audience === 'player' && maskedForPlayer(view, prop.positionMm)) continue
         ctx.save()
         ctx.translate(prop.positionMm.x, prop.positionMm.y)
         ctx.rotate(prop.rotationDeg * DEG)
         drawPropFrame(ctx, prop, view, options, selected, pixel, surface)
         ctx.restore()
       }
-      for (let i = end; i < props.length; i++) paint(props[i])
-    } else for (const prop of props) paint(prop)
-    const walls = queryWalls(view.walls, visible, 27 * pixel)
-    const paintWalls = (target: Context) => drawWalls(target, walls.map(wallSpan).filter(span => span !== null), paintView, pixel, tactical, motion?.placement, texture)
-    // Even one wall pattern can move the whole animated canvas to software
-    // rendering. Isolate it before capturing the grass and water layers.
-    if (motion && !transparent && walls.length && (walls.length >= 64 || useNature || terrain.some(area => area.kind === 'water'))
-      && !(motion.placement && walls.some(wall => motion.placement?.has(wall.id)))) {
-      const { minute, lamps } = settings.light
-      motion.cache.walls.draw(ctx, [view.audience, walls, style, pixel, tactical, view.environment.timeOfDay, minute, lamps, view.derivedRelations?.fenceWallIds], paintWalls)
-    } else paintWalls(ctx)
-    for (const { room, layout } of buildingDetails) {
-      if (pixel > 85) break
-      ctx.save()
-      scalePlacement(ctx, motion?.placement, room.id)
-      drawBuildingFacade2D(ctx, view, layout, palette, pixel, style === 'lineArt', Boolean(hasExterior(room)), !!room.tower)
-      drawBuildingAttachments2D(ctx, layout, palette, pixel, style === 'lineArt', false)
-      ctx.restore()
+      if (preview?.terrainDraft || options.terrainAnalysis) {
+        yield* drawHeightfield(ctx, preview?.terrainDraft ?? view.floor.heightfield, style, visible, pixel,
+          view.audience === 'gm' ? options.terrainAnalysis : undefined)
+      }
+    } else {
+      yield
+      const traceOverlay = view.audience === 'gm' && options.traceOverlay === true
+      const underlayImage = underlay && textureCache.get(view.assets[underlay.assetId])
+      const hideDecorations = view.audience === 'gm' && options.hideFluidDecorations === true
+      const paintView = motion && motion.preview !== null && view.audience === 'gm'
+        ? { ...view, environment: { ...view.environment, visuals3D: motion.preview } } : view
+      const settings = resolveVisuals(paintView.environment)
+      const sun = mapLight(view.environment, settings.light)
+      const local = style !== 'lineArt' && !traceOverlay && !transparent
+        ? planEnvironment(source, localEnvironment(paintView, view.audience === 'gm' ? motion?.draft : undefined)) : undefined
+      const useNature = view.floor.nature && view.floor.nature.enabled !== false
+      let tufts: GrassTuft[] | undefined
+      if (useNature) {
+        ctx.save()
+        const { x, y, width, height } = originalBounds
+        ctx.beginPath()
+        ctx.rect(x, y, width, height)
+        ctx.clip()
+        const contactView = replacements?.props.size
+          ? { ...view, props: view.props.map(prop => replacements.props.get(prop) ?? prop) } : view
+        tufts = yield* drawNaturalGround2D(ctx, contactView, expansion ? visibleBoardRect(originalBounds, viewport, pixel) : visible, pixel,
+          view.audience === 'gm' && options.showNaturalProtection === true, motion?.coarseGround, motion?.deferGround, owner)
+        const wet = settings.surface.wet
+        if (wet && style !== 'lineArt' && !options.showNaturalProtection) {
+          ctx.fillStyle = `rgba(10,33,41,${wet * 0.0028})`
+          ctx.fillRect(x, y, width, height)
+        }
+        ctx.restore()
+        if (!transparent) ctx.strokeRect(x, y, width, height)
+      }
+      const environmentVisible = !tactical && style !== 'lineArt' && !traceOverlay && !options.showNaturalProtection && !transparent
+      const paving = townPavingMm(view)
+      const paintArea = (area: TerrainAreaV2) => {
+        if (paving?.pieces.has(area)) return
+        if (!useNature || !usesNaturalSurfaceColor(area)) {
+          drawTerrain(ctx, view, area, style, pixel, hideDecorations, surfaceArtwork(area.surfaceAssetRef, area.textureAssetId), tactical, props, !!motion && environmentVisible)
+        }
+      }
+      // The starter ground is opaque. Keep the reference above it but below painted features.
+      let firstFeature = 0
+      if (underlay && underlayImage && !traceOverlay) {
+        while (firstFeature < terrain.length && terrain[firstFeature].kind === 'ground' && terrain[firstFeature].priority <= 0) {
+          paintArea(terrain[firstFeature++])
+        }
+        const { x, y, width, height } = underlay.boundsMm
+        ctx.save()
+        ctx.globalAlpha = underlay.opacity
+        ctx.drawImage(underlayImage, x, y, width, height)
+        ctx.restore()
+      }
+      for (let i = firstFeature; i < terrain.length; i++) {
+        paintArea(terrain[i])
+        yield
+      }
+      drawWaterRelations2D(ctx, view, style, pixel, visible)
+      let trees: ReturnType<EnvironmentMotion2D['prepare']>
+      if (environmentVisible) {
+        const grass = tufts?.length && !underlayImage ? grassPainter(tufts, view.floor.nature!.grass, style, pixel, local) : undefined
+        if (motion) trees = motion.prepare(ctx, paintView, visible, pixel, terrain.filter(area => area.kind === 'water'), grass, interactive, props, settings, local)
+        else grass?.(ctx, { x: 0, y: 0 }, 0)
+      }
+      yield
+      const field = preview?.terrainDraft ?? view.floor.heightfield
+      const analysis = view.audience === 'gm' ? options.terrainAnalysis : undefined
+      const paintRelief = (target: Context) => drawHeightfield(target, field, style, visible, pixel, analysis)
+      if (motion && !preview?.terrainDraft && field && field.cols * field.rows >= 4096 && !cameraOwner) {
+        yield* motion.cache.relief.steps(ctx, [view.audience, field, style, visible, pixel, analysis], paintRelief)
+      } else yield* paintRelief(ctx)
+      yield
+      const ground = motion?.ground.forView(source)
+      drawSpatialGround(ctx, source, visible, pixel, style !== 'lineArt' && !traceOverlay && !transparent, ground)
+      const paths = queryPaths(view.paths, visible, 8 * pixel).sort((a, b) => a.elevationMm - b.elevationMm)
+      const roads = paths.filter(path => path.kind === 'road' && !paving?.pieces.has(path))
+      if (paving) drawTownPaving(ctx, paving, style, pixel, view.packId)
+      if (useNature && style !== 'lineArt') drawNaturalRoads(ctx, view, roads, style, surfaceArtwork)
+      else for (const road of roads) drawRoad(ctx, road, style, pixel, view.packId, surfaceArtwork(road.surfaceAssetRef))
+      if (view.derivedRelations?.junctions?.length) {
+        const junctions = view.derivedRelations.junctions.filter(j => !paving?.coveredJunctions.has(j.id))
+        drawRoadJunctions(ctx, junctions, style, visible, view.packId, surfaceArtwork)
+      }
+      const rails = paths.some(path => path.kind === 'bridge') ? props.filter(p => p.category === 'bridge-rail') : []
+      const isJettyPath = (path: PathV2) => effectiveFluidBridgeProfile(view, path) === 'jetty'
+      const touchesWater = paths.some(path => isJettyPath(path))
+        ? (point: PointMm) => view.derivedRelations?.waterRegions
+          ? view.derivedRelations.waterRegions.some(region => region.polygons.some(polygon => pointInWaterPolygon(point, polygon)))
+          : terrain.some(area => area.kind === 'water' && pointInPlanPolygon(point, area.polygonMm))
+        : undefined
+      for (const path of paths) {
+        if (path.kind === 'bridge') {
+          const isJetty = isJettyPath(path)
+          drawBridge(ctx, path, style, pixel, visible, sun, view.paths, rails, view.packId, surfaceArtwork(path.surfaceAssetRef), isJetty, touchesWater)
+        }
+      }
+      if (environmentVisible) {
+        paintRainFilm(ctx, view, settings.surface.drying, sun, motion?.deferGround, owner)
+        const daylight = daylightPainter(ctx, view, props, visible, settings, pixel, trees?.crowns, ground === null)
+        if (daylight && motion) motion.daylight(ctx, originalBounds, interactive, daylight)
+        else daylight?.draw(0)
+        daylight?.drawStill(motion?.cache.shadows)
+      }
+      // Cast onto the exterior before drawing floors. Keep narrow passages readable at low sun.
+      yield
+      if (style !== 'lineArt' && !transparent && !traceOverlay && sun.opacity) {
+        const reach = 1850
+        ctx.save()
+        ctx.globalAlpha = 0.22 * sun.opacity
+        ctx.fillStyle = '#142232'
+        ctx.beginPath()
+        for (const wall of queryWalls(view.walls, visible, reach)) {
+          if (motion?.placement) {
+            ctx.save()
+            scalePlacement(ctx, motion.placement, wall.id)
+          }
+          const { startMm: a, endMm: b } = wall
+          const travel = Math.min(reach, wall.heightMm * 0.38 * sun.length)
+          const dx = sun.shadowX * travel, dy = sun.shadowY * travel
+          const [p, q] = (b.x - a.x) * dy > (b.y - a.y) * dx ? [a, b] : [b, a]
+          ctx.moveTo(p.x, p.y)
+          ctx.lineTo(q.x, q.y)
+          ctx.lineTo(q.x + dx, q.y + dy)
+          ctx.lineTo(p.x + dx, p.y + dy)
+          ctx.closePath()
+          if (motion?.placement) ctx.restore()
+        }
+        ctx.fill()
+        ctx.restore()
+      }
+
+      const buildingDetails = !tactical
+        ? rooms.flatMap(room => {
+          if (pixel > 85 && !options.showBuildingRoofs && room.purpose !== 'district-exterior') return []
+          const layout = getBuildingDetails2D(view, room, options.showBuildingRoofs)
+          return layout ? [{ room, layout }] : []
+        }) : []
+      const detailsByRoomId = new Map(buildingDetails.map(item => [item.room.id, item.layout]))
+      const hasExterior = (room: WorldViewV2['rooms'][number]) => {
+        const layout = detailsByRoomId.get(room.id)
+        return (room.purpose === 'district-exterior' || (!tactical && options.showBuildingRoofs && layout))
+          && room.storeySection?.hasRoof !== false && (layout?.roof.style ?? room.frontage?.roof.style) !== 'none'
+      }
+      const exteriorRooms = options.showBuildingRoofs && !tactical ? rooms.filter(hasExterior) : []
+      const underRoof = (point: PointMm) => exteriorRooms.some(room => pointInPolygonMm(point, room.polygonMm))
+      for (const room of rooms) {
+        ctx.save()
+        scalePlacement(ctx, motion?.placement, room.id)
+        ctx.beginPath()
+        trace(ctx, room.polygonMm, true)
+        if (hasExterior(room)) {
+          const layout = detailsByRoomId.get(room.id)
+          drawExteriorRoof(ctx, room, palette, pixel, view.packId, layout)
+          if (layout) {
+            ctx.save()
+            ctx.clip()
+            drawBuildingAttachments2D(ctx, layout, palette, pixel, style === 'lineArt', true)
+            ctx.restore()
+            ctx.beginPath()
+            trace(ctx, room.polygonMm, true)
+          }
+        } else if (tactical) {
+          ctx.fillStyle = surfaceTones(room.floorMaterial, 'lineArt')[0]
+          ctx.fill()
+        } else {
+          ctx.strokeStyle = 'rgba(32, 24, 19, 0.24)'
+          ctx.lineWidth = 7 * pixel
+          ctx.stroke()
+          const roomSurface = surfaceArtwork(room.surfaceAssetRef, room.floorTextureAssetId)
+          fillSurface(ctx, room.floorMaterial, style, roomSurface?.image, roomSurface?.tileSizeMm)
+        }
+        ctx.strokeStyle = palette.softInk
+        ctx.lineWidth = 1.2 * pixel
+        ctx.stroke()
+        ctx.restore()
+      }
+      for (const path of paths) if ((path.kind === 'stairs' || path.kind === 'ramp') && !path.centerlineMm.every(underRoof)) {
+        drawInclinedPath(ctx, path, style, pixel, surfaceArtwork(path.surfaceAssetRef))
+      }
+      if (local) paintEnvironment(ctx, local, view.audience === 'gm' && !!motion?.shelterOverlay, settings.light.lamps)
+      if (traceOverlay && underlay && underlayImage) {
+        const { x, y, width, height } = underlay.boundsMm
+        ctx.save()
+        ctx.globalAlpha = 0.65
+        ctx.drawImage(underlayImage, x, y, width, height)
+        ctx.restore()
+      }
+      paintGrid()
+
+      const paint = (prop: PropV2, dx?: number, dy?: number) => {
+        if (underRoof(prop.positionMm)) return
+        const tokenFootprint = prop.token && getTokenFootprintMm(prop.token, grid)
+        const source = texture(prop.textureAssetId, !!prop.token)
+        const image = source && trees?.crowns.has(prop) && 'naturalWidth' in source ? crownImage(ctx, source, prop, pixel) : source
+        const placing = motion?.placement?.has(prop.id)
+        if (placing) {
+          ctx.save()
+          scalePlacement(ctx, motion?.placement, prop.id)
+        }
+        drawProp(ctx, prop, view, options, selectedIds.has(prop.id), pixel, sun, image, tokenFootprint, dx, dy, !!motion, surface)
+        if (placing) ctx.restore()
+      }
+      yield
+      if (trees) trees.paint(paint)
+      else if (motion && !transparent && !exteriorRooms.length && props.length >= 256 &&
+        !options.bakedPropThumbnails?.size && !props.some(p => p.textureAssetId || p.token)) {
+        // Props are ordered by layer. Placing a table underneath a large
+        // canopy does not change a single tree or the order they are drawn in.
+        const canopy = props.findIndex(p => p.layer === 'canopy')
+        const separate = canopy >= 0 && canopy < 256 && props.length - canopy >= 256
+        let start = separate ? canopy : 0, end = props.length
+        // Keep one contiguous static run in the bitmap. Moving a symbol to
+        // the front would incorrectly draw it over the surrounding canopy.
+        const placement = motion.placement
+        if (placement) {
+          const first = props.findIndex((p, i) => i >= start && placement.has(p.id))
+          if (first >= 0) {
+            const last = props.findLastIndex(p => placement.has(p.id))
+            if (first - start >= end - last - 1) end = first
+            else start = last + 1
+          }
+        }
+        for (let i = 0; i < start; i++) paint(props[i])
+        const cached = start || end !== props.length ? props.slice(start, end) : props
+        motion.cache.props.draw(ctx, [view.audience, view.packId, cached, style, pixel, sun, view.floor.elevationMm], target => {
+          // A distant grove needs only its symbols. Its canopy shadows have
+          // already been projected underneath the grid.
+          const still = { ...options, hoveredId: null }
+          let stamp: ReturnType<typeof spriteBatch> | undefined
+          for (const prop of cached) {
+            const { width, depth } = propFootprint(prop)
+            const span = Math.max(width, depth)
+            if (style !== 'lineArt' && target.canvas.ownerDocument && span <= pixel * 22 && !prop.tint && !prop.mirrored && isWindTree(prop)) {
+              if (!stamp) {
+                target.save()
+                stamp = spriteBatch(target)
+              }
+              const image = smallSymbol(target.canvas.ownerDocument, prop, style, span * 1.12 / pixel, view.packId)
+              stamp(image, prop.positionMm.x, prop.positionMm.y, width, depth, prop.rotationDeg * DEG)
+            } else {
+              if (stamp) target.restore()
+              stamp = undefined
+              drawProp(target, prop, view, still, false, pixel, sun, undefined, undefined, 0, 0, true)
+            }
+          }
+          if (stamp) target.restore()
+        }, bounds)
+        // Pointer feedback must never invalidate thousands of unchanged stamps.
+        // The bitmap contains only non-token props and keeps their paint order.
+        if (selectedIds.size || options.hoveredId) for (const prop of cached) {
+          const selected = selectedIds.has(prop.id)
+          if (!selected && prop.id !== options.hoveredId) continue
+          ctx.save()
+          ctx.translate(prop.positionMm.x, prop.positionMm.y)
+          ctx.rotate(prop.rotationDeg * DEG)
+          drawPropFrame(ctx, prop, view, options, selected, pixel, surface)
+          ctx.restore()
+        }
+        for (let i = end; i < props.length; i++) paint(props[i])
+      } else for (const prop of props) paint(prop)
+      yield
+      const walls = queryWalls(view.walls, visible, 27 * pixel)
+      const paintWalls = (target: Context) => drawWalls(target, walls.map(wallSpan).filter(span => span !== null), paintView, pixel, tactical, motion?.placement, texture)
+      // Even one wall pattern can move the whole animated canvas to software
+      // rendering. Isolate it before capturing the grass and water layers.
+      if (motion && !transparent && walls.length && (walls.length >= 64 || useNature || terrain.some(area => area.kind === 'water'))
+        && !(motion.placement && walls.some(wall => motion.placement?.has(wall.id)))) {
+        const { minute, lamps } = settings.light
+        motion.cache.walls.draw(ctx, [view.audience, walls, style, pixel, tactical, view.environment.timeOfDay, minute, lamps, view.derivedRelations?.fenceWallIds], paintWalls)
+      } else paintWalls(ctx)
+      for (const { room, layout } of buildingDetails) {
+        if (pixel > 85) break
+        ctx.save()
+        scalePlacement(ctx, motion?.placement, room.id)
+        drawBuildingFacade2D(ctx, view, layout, palette, pixel, style === 'lineArt', Boolean(hasExterior(room)), !!room.tower)
+        drawBuildingAttachments2D(ctx, layout, palette, pixel, style === 'lineArt', false)
+        ctx.restore()
+      }
+      yield
+      if (!tactical) drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements)
+      yield
     }
-    if (!tactical) drawAtmosphere(ctx, view, visible, transparent, settings.light, motion, replacements)
-    drawEnclosures2D(ctx, view, pixel, style === 'lineArt', selectedIds)
+    if (!overlay) drawEnclosures2D(ctx, view, pixel, style === 'lineArt', selectedIds)
     drawHighlights(ctx, view, visible, selectedIds, options.hoveredId, props, pixel, surface, replacements, motion?.placement)
+    drawSupportOverlays(ctx, view, props, visible, pixel, options, replacements)
     if (drawers && cssToBitmap) {
       const frame = { ...viewport, centerMm: { ...centerMm } }
       let overlayView = replacements ? { ...view,
@@ -3981,6 +4144,14 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
       if (options.showClearanceHints && options.clearanceWarnings) drawWarnings(ctx, options.clearanceWarnings, pixel)
       if (preview?.kind && preview.kind !== 'overlay') {
         drawPreview(ctx, preview, style, pixel, grid, texture, view.packId, onPaper)
+      }
+      if (preview?.forbiddenMm) {
+        const { x, y, width, height } = preview.forbiddenMm
+        ctx.save()
+        ctx.strokeStyle = '#ff555c'
+        ctx.lineWidth = 2 * pixel
+        ctx.strokeRect(x, y, width, height)
+        ctx.restore()
       }
       if (preview?.sketch) drawSketch(ctx, preview.sketch, pixel)
       if (preview?.scatter) drawScatter(ctx, preview.scatter, pixel, style, texture, view.packId)
@@ -4029,7 +4200,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
           const spacing = gaps ? Math.min(20, Math.max(0, heightPx - 20) / gaps) : 0
           const stackHeight = 20 + spacing * gaps
           const labelY = Math.max(10, Math.min(heightPx - stackHeight + 10, y > stackHeight + 10 ? y - stackHeight : y + 20))
-          const invalid = !!(preview?.guide?.invalid || preview?.sketch?.invalid)
+          const invalid = !!(preview?.forbiddenMm || preview?.guide?.invalid || preview?.sketch?.invalid)
           labels.forEach((label, i) => drawCursorTag(ctx, viewport, x, labelY + spacing * i, label, invalid))
         }
       } finally {
@@ -4039,7 +4210,7 @@ function drawWorldView(ctx: Context, source: WorldViewV2, viewport: Viewport2D,
   }
 }
 
-export interface Raster2DOptions extends Pick<Render2DOptions, 'grid' | 'showGrid' | 'transparentBackground' | 'tacticalContrast' | 'entranceOpeningId' | 'showBuildingRoofs' | 'labelMode'> {
+export interface Raster2DOptions extends Pick<Render2DOptions, 'grid' | 'showGrid' | 'transparentBackground' | 'tacticalContrast' | 'entranceOpeningId' | 'showBuildingRoofs' | 'labelMode' | 'backdropMode'> {
   boundsMm?: BoundsMm
   longEdgePx?: number
   pixelPerMeter?: number
@@ -4075,7 +4246,7 @@ export async function renderWorldView2DToCanvas(view: WorldViewV2, options: Rast
   const surfaces = visible.width > 0 && visible.height > 0
     ? visibleSurfaces(exportView, visible, pixel, options.grid ?? getTacticalGrid(exportView)) : undefined
   const ids = new Set<Id | undefined>()
-  if (surfaces) {
+  if (surfaces && options.backdropMode !== 'transparent-overlay') {
     if (surfaces.underlay) ids.add(surfaces.underlay.assetId)
     const lineArt = options.tacticalContrast || exportView.environment.artStyle2D === 'lineArt'
     if (!lineArt) {
@@ -4101,8 +4272,8 @@ export async function renderWorldView2DToCanvas(view: WorldViewV2, options: Rast
   await textures.preload(Array.from(ids, id => id === undefined ? undefined : view.assets[id]))
   // Use the full integer bitmap when one axis ends between pixels at the requested scale.
   ctx.scale(bitmapWidth / widthPx, bitmapHeight / heightPx)
-  const { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode } = options
-  drawWorldView(ctx, exportView, viewport, { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode }, textures, surfaces)
+  const { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode, backdropMode } = options
+  drawWorldView(ctx, exportView, viewport, { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode, backdropMode }, textures, surfaces)
   textures.clear()
   return canvas
 }

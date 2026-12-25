@@ -19,7 +19,7 @@ import type {
 import type { Visuals3D } from './visuals.js'
 import type {
   CameraViewpointV2, DerivedSpillV2, EnclosureV2, EscarpmentV2, FloatingRockShellV2, GroundSupportV2, LandscapeV2, Opening3DV2, ResolvedMaskVolumeV2,
-  SkyV2, SpaceMembershipV2, TerrainDomainV2, TerrainExcavationV2, UnderwaterV2,
+  SkyV2, SpaceMembershipV2, TerrainDomainV2, TerrainExcavationV2, UnderwaterV2, WorldPointMm,
 } from './spatial/types.js'
 
 export * from './spatial/types.js'
@@ -845,6 +845,12 @@ export interface PropV2 extends SpaceMembershipV2 {
   positionMm: PointMm
   /** Base elevation off floor datum in mm (includes table/crate contact height). */
   elevationMm: number
+  /** Depth from the waterline to the base in mm. Enables floating with an absolute base elevation. */
+  waterDraftMm?: number
+  /** World-axis offset from a lamp's absolute base to its bracket or suspension point. */
+  fixtureOffsetMm?: WorldPointMm
+  /** Intentional suspension. Elevation is absolute when enabled. */
+  airborne?: true
   rotationDeg: number
   /** Reverse the instance's local depth axis. */
   mirrored?: boolean
@@ -900,12 +906,21 @@ export interface LightV2 extends SpaceMembershipV2 {
   layerId?: Id
   positionMm: PointMm
   elevationMm: number
+  /** World-axis offset from the emitter to its physical fixture, without a host ID. */
+  fixtureOffsetMm?: WorldPointMm
+  airborne?: true
   color: string
   radiusMm: number
   intensity: number
   flicker?: number
   visibility: Visibility
   roomId?: Id
+}
+
+/** Draft and suspension are measured from an absolute base, as are landed and airborne poses. */
+export function hasAbsolutePropElevation(prop: Pick<PropV2, 'airborne' | 'elevationMm' | 'supportElevationMm' | 'waterDraftMm' | 'fixtureOffsetMm'>): boolean {
+  return prop.airborne === true || prop.waterDraftMm !== undefined || prop.fixtureOffsetMm !== undefined ||
+    prop.supportElevationMm === prop.elevationMm
 }
 
 export interface PrivacyMaskV2 extends SpaceMembershipV2 {

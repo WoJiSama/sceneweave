@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
@@ -367,7 +368,7 @@ export function prepareRoofTilePrograms(root: THREE.Group) {
   return lodByRoot.get(root)?.prepareWarmup()
 }
 
-export function* primeRoofTileSteps(root: THREE.Group, camera: THREE.PerspectiveCamera, frame: EffectFrame): BuildSteps<void> {
+export function* primeRoofTileSteps(root: THREE.Group, camera: RenderCamera, frame: EffectFrame): BuildSteps<void> {
   const lod = lodByRoot.get(root)
   if (lod) yield* lod.primeSteps(camera, frame)
 }
@@ -503,7 +504,7 @@ export class RoofTileLod {
     return shape
   }
 
-  private rank(camera: THREE.PerspectiveCamera, frame: EffectFrame, unused?: TileRoof[]) {
+  private rank(camera: RenderCamera, frame: EffectFrame, unused?: TileRoof[]) {
     camera.updateWorldMatrix(true, false)
     this.cameraPosition.setFromMatrixPosition(camera.matrixWorld)
     this.front.set(0, 0, -1).transformDirection(camera.matrixWorld)
@@ -520,7 +521,7 @@ export class RoofTileLod {
       this.sphere.copy(roof.bounds).applyMatrix4(root.matrixWorld)
       const distance = this.center.copy(this.sphere.center).sub(this.cameraPosition).dot(this.front)
       const visible = (!unused || root.visible) && (exportAll || this.frustum.intersectsSphere(this.sphere))
-      const pixels = focal * detail * roof.widthM / Math.max(camera.near, distance - this.sphere.radius * .38)
+      const pixels = focal * detail * roof.widthM / (camera instanceof THREE.OrthographicCamera ? 1 : Math.max(camera.near, distance - this.sphere.radius * .38))
       const hi = frame.quality === 'high' ? 15 : 20
       const tier: Lod = !visible || (viewport && (frame.fast || !tiles)) ? 0 : !viewport || pixels >= hi - (roof.lod === 2 ? 2 : 0) ? 2
         : pixels >= (roof.lod >= 1 ? 5 : 6.5) ? 1 : 0
@@ -540,7 +541,7 @@ export class RoofTileLod {
 
   /** Prepare up to two viewport frames of a saved arrival without changing
    * the presented tiers, revision, visibility, materials or GPU ownership. */
-  *primeSteps(camera: THREE.PerspectiveCamera, frame: EffectFrame): BuildSteps<void> {
+  *primeSteps(camera: RenderCamera, frame: EffectFrame): BuildSteps<void> {
     if (!this.active || this.tracker.isDisposed()) return
     const { eligible, tiles, detail } = this.rank(camera, frame)
     let budget = 2 * Math.ceil(maxViewportChunksPerFrame * detail * detail)
@@ -552,7 +553,7 @@ export class RoofTileLod {
     }
   }
 
-  update(camera: THREE.PerspectiveCamera, frame: EffectFrame): ArchitectureDetailMetrics {
+  update(camera: RenderCamera, frame: EffectFrame): ArchitectureDetailMetrics {
     if (this.tracker.isDisposed()) return { tileInstances: 0, clippedTiles: 0, nearBuildings: 0, pending: false, revision: this.revision }
     this.tick++
     const unused: TileRoof[] = []

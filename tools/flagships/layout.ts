@@ -221,10 +221,11 @@ export class Layout {
     }
   }
 
-  light(x: number, y: number, height: number, radius: number, intensity: number, color = '#ffb553', spaceId?: string) {
+  light(x: number, y: number, height: number, radius: number, intensity: number, color = '#ffb553', spaceId?: string, anchor?: XYZ) {
     this.doc.lights.push({
       ...this.entity('light'), positionMm: pt([x, y]), elevationMm: mm(height),
-      radiusMm: mm(radius), intensity, color, spaceId
+      radiusMm: mm(radius), intensity, color, spaceId,
+      ...(anchor && { fixtureOffsetMm: xyz([anchor[0] - x, anchor[1] - y, anchor[2] - height]) })
     })
   }
 

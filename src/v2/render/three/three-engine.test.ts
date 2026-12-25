@@ -1080,8 +1080,8 @@ async function glbFixture(scene: THREE.Group, scenes = [scene]) {
 
 function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeEngine>[1] = {}) {
   let frame: FrameRequestCallback
-  const browser = { devicePixelRatio: 3, requestAnimationFrame: (callback: FrameRequestCallback) => { frame = callback; return 1 },
-    cancelAnimationFrame: vi.fn(), setTimeout, clearTimeout }
+  const browser = Object.assign(new EventTarget(), { devicePixelRatio: 3, requestAnimationFrame: (callback: FrameRequestCallback) => { frame = callback; return 1 },
+    cancelAnimationFrame: vi.fn(), setTimeout, clearTimeout })
   const ownerDocument = Object.assign(new EventTarget(), { defaultView: browser })
   const canvas = Object.assign(new EventTarget(), { ownerDocument, style: { touchAction: '' }, clientWidth: 800, clientHeight: 600, width: 800, height: 600,
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }), remove: vi.fn(),
@@ -1091,6 +1091,12 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
   let pixelRatio = 1
   let renderTarget: THREE.WebGLRenderTarget | null = null
   const renderer = {
+    capabilities: { maxTextureSize: 4096, getMaxAnisotropy: () => 1 },
+    setDrawingBufferSize: vi.fn((width: number, height: number, ratio: number) => {
+      pixelRatio = ratio
+      canvas.width = width * ratio
+      canvas.height = height * ratio
+    }),
     domElement: canvas, shadowMap: {}, renderLists: { dispose: vi.fn() },
     toneMapping: THREE.NoToneMapping, toneMappingExposure: 1, outputColorSpace: THREE.SRGBColorSpace,
     info: { render: { frame: 0, triangles: 0, calls: 0 }, memory: { geometries: 0, textures: 0 } },
@@ -1108,6 +1114,53 @@ function createTestEngine(options: ConstructorParameters<typeof SceneweaveThreeE
   vi.mocked(THREE.WebGLRenderer).mockImplementation(function () { return renderer as unknown as THREE.WebGLRenderer })
   return { engine: new SceneweaveThreeEngine(container, options), renderer, container, canvas, frame: (time: number) => frame(time) }
 }
+
+it('renders the same filtered scene through both projections and captures at exact pixel size', () => {
+  const { engine, renderer, canvas } = createTestEngine({ interactive: true })
+  const perspective = engine.getViewportCamera()
+  const before = perspective.position.clone()
+  try {
+    engine.setProjectionMode('ortho-topdown')
+    engine.syncOrthoViewport({ centerMm: { x: 850, y: 1700 }, zoomPxPerM: 40, widthPx: 513, heightPx: 307 })
+    expect(engine.capturePng({ widthPx: 513, heightPx: 307 })).toMatch(/^data:image\/png/)
+    const orthoRender = renderer.render.mock.lastCall!
+    expect(orthoRender[1]).toBeInstanceOf(THREE.OrthographicCamera)
+    const center = new THREE.Vector3(.85, 0, 1.7).project(orthoRender[1])
+    expect(Math.hypot(center.x, center.y)).toBeLessThan(1e-10)
+    expect([canvas.width, canvas.height, renderer.getPixelRatio()]).toEqual([513, 307, 1])
+    engine.setProjectionMode('perspective')
+    engine.capturePng()
+    expect(renderer.render.mock.lastCall).toEqual([orthoRender[0], perspective])
+    expect(perspective.position).toEqual(before)
+  } finally { engine.dispose() }
+})
+
+it('keeps unsupported entity outlines in interactive GM frames only', () => {
+  const { engine, renderer, frame } = createTestEngine({ interactive: true })
+  const pack = mockPack()
+  engine.loadView(fixtureView({ props: [{ ...testProp, visibility: 'gm' }] }), pack)
+  try {
+    engine.setEditorGuides(false)
+    engine.setSupportWarnings([testProp.id])
+    engine.setProjectionMode('ortho-topdown')
+    frame(16.7)
+    const scene = renderer.render.mock.lastCall![0]
+    const warnings = scene.getObjectByName('gm-support-warnings')!
+    expect(warnings.visible).toBe(true)
+    expect(warnings.children.filter(child => child.visible)).toHaveLength(1)
+    renderer.render.mockImplementationOnce(() => { expect(warnings.visible).toBe(false) })
+    engine.capturePng()
+    frame(33.4)
+    expect(warnings.visible).toBe(true)
+    engine.loadView(fixtureView({ audience: 'player', privacyMasks: [{
+      id: 'hidden', floorId: 'floor', outerMm: rect(1000, 1000, 4000, 4000), holesMm: [],
+    }] }), pack)
+    frame(50.1)
+    const cover = scene.getObjectByName('privacy-mask-top') as THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>
+    expect(cover.material).toMatchObject({ opacity: 1, transparent: false, depthWrite: true })
+    expect(warnings.visible).toBe(false)
+  } finally { engine.dispose() }
+})
 
 it('uses one linear-alpha glazing texture while retaining the live night-light controls', () => {
   const tracker = new ResourceTracker()
@@ -2068,6 +2121,33 @@ describe('interactive viewport edits', () => {
     expect(liveBitmap.close).toHaveBeenCalledOnce()
     expect(engine.getRenderMetrics().rockPbrGpuBytes).toBe(0)
   }, 15_000)
+
+  it('confirms a prepared opening camera without drawing the same frame twice, then redraws a changed shot', async () => {
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
+    const { engine, renderer } = createTestEngine({ interactive: true })
+    // WebGLShadowMap clears this flag after drawing the requested shadow.
+    renderer.render.mockImplementation((scene, camera) => {
+      scene.updateMatrixWorld()
+      camera.updateMatrixWorld()
+      for (const light of scene.children) if (light instanceof THREE.DirectionalLight) light.shadow.needsUpdate = false
+    })
+    const store = new WorldStore(createBlankWorld())
+    store.addCameraViewpoint({ name: 'Survey', floorId: 'ground', composition: 'world',
+      roofMode: 'exterior', verticalFovDeg: 50, visibility: 'public',
+      positionMm: { x: 4000, y: 8000, elevationMm: 9000 }, targetMm: { x: 5000, y: 3000, elevationMm: 0 } })
+    const scene = prepareSpatialScene(filterSceneForAudience(store.getSnapshot(), 'gm'))
+    const pose = scene.cameraViewpoints[0]
+    try {
+      await engine.prepareViewport(scene.floors[0], mockPack(), 'overview', undefined, undefined,
+        { spatial: { scene, composition: 'world', openingPose: pose } })
+      const first = engine.getRenderMetrics().frame
+      expect(first).toBeGreaterThan(0)
+      expect(engine.applyViewpoint(pose)).toBe(true)
+      expect(engine.getRenderMetrics().frame).toBe(first)
+      expect(engine.applyViewpoint({ ...pose, verticalFovDeg: 40 })).toBe(true)
+      expect(engine.getRenderMetrics().frame).toBeGreaterThan(first)
+    } finally { engine.dispose() }
+  })
 
   it('cancels an in-flight GM build on clear even without a caller signal', async () => {
     vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => queueMicrotask(() => run(16)))
@@ -3447,6 +3527,10 @@ describe('Three view prop placement', () => {
       expect(engine.capturePng()).toBe('data:image/png;base64,')
       expect(overlay.visible).toBe(true)
 
+      engine.setPlacementPreview({ ...preview, invalid: true })
+      const outline = box.children[1] as THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial>
+      expect(outline.material.color.getHexString()).toBe('ff4646')
+
       engine.syncLayerView({ ...view, audience: 'player' })
       expect(overlay.visible).toBe(false)
       engine.setPlacementPreview(preview)
@@ -4419,7 +4503,7 @@ describe('SceneweaveThreeEngine rendering budgets', () => {
       const material = (composite.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>).material
       const uniforms = material.uniforms
       expect(uniforms.sceneDepth.value).toBe(target.depthTexture)
-      expect(uniforms.eye.value.y).toBeCloseTo(worldCamera.position.y - 6)
+      expect(uniforms.eyePosition.value.y).toBeCloseTo(worldCamera.position.y - 6)
       expect(uniforms.maxSteps.value).toBe(8)
       expect(engine.getRenderMetrics()).toMatchObject({ volumetricFog: true, drawCalls: 16, triangles: 43 })
       expect(engine.getExportSceneRoot()).toBe(root)

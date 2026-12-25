@@ -64,6 +64,30 @@ function looseEdges(geology: GeologyV2, id: string, allowBorder: boolean, extent
 }
 
 describe('one rock model for geometry, sections and spatial queries', () => {
+  it('grades shallow oblique banks across the geological grid and keeps the wet bed finish submerged', () => {
+    const land = view('plain', 0)
+    field(land, () => 240)
+    const stream: TerrainAreaV2 = {
+      id: 'stream', floorId: land.floor.id, kind: 'water', material: 'water-stream',
+      elevationMm: -850, priority: 2, visibility: 'public',
+      polygonMm: [p(1000, 1600), p(11000, 4600), p(11000, 7800), p(1000, 4800)],
+      fluid: { mode: 'river', bank: 'soil', liquid: 'water', surfaceElevationMm: 0, depthMm: 850 },
+    }
+    land.terrainAreas = [stream]
+    const smooth = compileGeology(scene([land]))
+    const hard = compileGeology(scene([{ ...land, terrainAreas: [{ ...stream, fluid: { ...stream.fluid!, bank: 'masonry' } }] }]))
+    const bankElevation = (geology: GeologyV2, x: number) => geology.groundAt(land.floor.id, p(x, 1300 + x * .3))!
+    const stations = Array.from({ length: 21 }, (_, i) => 3000 + i * 250)
+    const bankDeviation = (geology: GeologyV2) => stations.reduce((error, x) => error + Math.abs(bankElevation(geology, x)), 0)
+    expect(bankDeviation(smooth)).toBeLessThan(bankDeviation(hard) / 2)
+    expect(smooth.groundAt(land.floor.id, p(8500, 9500))).toBe(240)
+    expect(smooth.groundAt(land.floor.id, p(7000, 5000))).toBe(-850)
+    const facets = [...smooth.tiles(land.floor.id)].flatMap(tile => tile.facets)
+    const bed = facets.filter(face => face.entityId === stream.id)
+    expect(bed.length).toBeGreaterThan(0)
+    expect(bed.every(({ a, b, c }) => Math.max(a.elevationMm, b.elevationMm, c.elevationMm) <= 0)).toBe(true)
+  })
+
   it('welds the seeded weathered lip and spine to the same surface used by a tunnel', () => {
     const build = (seed: number) => {
       const sky = island()

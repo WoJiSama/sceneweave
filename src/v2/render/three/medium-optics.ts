@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { MAX_SEALED_ENCLOSURES, type EnclosureV2, type EnvironmentV2 } from '@sceneweave/core'
 import { enclosureShader, enclosureUniforms, setEnclosureUniforms } from './enclosure-uniforms.js'
@@ -6,6 +7,8 @@ export function opticalUniforms() {
   return {
     ...enclosureUniforms(),
     swEye: { value: new THREE.Vector3() },
+    swOrtho: { value: false },
+    swOrthoDirection: { value: new THREE.Vector3() },
     swSun: { value: new THREE.Vector3() },
     swBeam: { value: new THREE.Vector4() }, // refracted slope.xz, projected eye.xz
     swLight: { value: new THREE.Color() },
@@ -31,14 +34,16 @@ export function opticalUniforms() {
 export type OpticalUniforms = ReturnType<typeof opticalUniforms>
 
 export function configureOptics(u: OpticalUniforms, env: EnvironmentV2, items: readonly EnclosureV2[],
-  camera: THREE.PerspectiveCamera, width: number, height: number, sun: THREE.DirectionalLight,
+  camera: RenderCamera, width: number, height: number, sun: THREE.DirectionalLight,
   elapsed: number, color: THREE.Color, fog: THREE.Scene['fog']) {
   const sea = env.underwater, horizon = env.sky?.horizonMist
   setEnclosureUniforms(u, items, env.globalWaterLevelMm)
   u.swEye.value.setFromMatrixPosition(camera.matrixWorld)
   u.swReconstruct.value.multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse)
   u.swViewport.value.set(2 / width, 2 / height)
-  u.swDepthUnit.value = 2 ** -22 / camera.near
+  u.swOrtho.value = camera instanceof THREE.OrthographicCamera
+  camera.getWorldDirection(u.swOrthoDirection.value)
+  u.swDepthUnit.value = 2 ** -22 * (u.swOrtho.value ? camera.far - camera.near : 1 / camera.near)
   u.swPixelAngle.value = 2 / (height * camera.projectionMatrix.elements[5])
   u.swSun.value.subVectors(sun.position, sun.target.position)
   if (u.swSun.value.lengthSq() < 1e-12) u.swSun.value.set(0, 1, 0)
@@ -59,6 +64,9 @@ export function configureOptics(u: OpticalUniforms, env: EnvironmentV2, items: r
     u.swHorizon.value.set(32 * gain, 210 * gain, .90)
   } else if (fog instanceof THREE.Fog) u.swHorizon.value.set(fog.near, fog.far, 1)
   else u.swHorizon.value.set(0, 1, 0)
+  // Keep nearby fields of mist and water transport, while suppressing the
+  // long horizontal aerial perspective authored for eye-level framing.
+  if (u.swOrtho.value) u.swHorizon.value.z *= .16
   u.swShallow.value.set(sea?.shallowColor ?? '#63c6cf')
   u.swDeep.value.set(sea?.deepColor ?? '#12477b')
   u.swSea.value.set(1000 / (sea?.visibilityMm ?? 52000), 1000 / (sea?.depthFadeMm ?? 50000),
@@ -73,8 +81,16 @@ export function configureOptics(u: OpticalUniforms, env: EnvironmentV2, items: r
 export const mediumOptics = /* glsl */ `
   ${enclosureShader}
   uniform vec4 swTint[SW_SEALS];
-  uniform vec3 swEye, swSun, swLight, swAir, swShallow, swDeep, swHorizon;
+  uniform vec3 swEye, swOrthoDirection, swSun, swLight, swAir, swShallow, swDeep, swHorizon;
   uniform vec4 swSea, swBeam, swAerial;
+  uniform bool swOrtho;
+  vec3 swRayOffset = vec3(0.0);
+  #define swRayEye (swEye + swRayOffset)
+  void swSetRayOrigin(vec3 offset) { swRayOffset = offset; }
+  void swSetSurfaceOrigin(vec3 surface) {
+    vec3 relative = surface - swEye;
+    swSetRayOrigin(swOrtho ? relative - swOrthoDirection * dot(relative, swOrthoDirection) : vec3(0.0));
+  }
   uniform vec3 swSkyFill, swForward, swBeamColor;
   uniform vec2 swWaves;
   uniform float swQuality, swDepthUnit, swPixelAngle, swNight;
@@ -90,7 +106,7 @@ export const mediumOptics = /* glsl */ `
   // Only pad the endpoint reconstructed from depth. Interior crossings,
   // including close but disjoint glass walls, keep their exact distances.
   float swDepthPadding(float distanceSq) {
-    return clamp(swDepthUnit * distanceSq, .0005, .02);
+    return clamp(swDepthUnit * (swOrtho ? 1.0 : distanceSq), .0005, .02);
   }
 
   struct SwPath {
@@ -103,7 +119,7 @@ export const mediumOptics = /* glsl */ `
   #ifndef SW_NO_SEALS
   // Parametric distance is measured in world metres along a unit ray.
   vec2 swCrossing(int i, vec3 ray) {
-    vec3 q = swEye - swCenter[i].xyz;
+    vec3 q = swRayEye - swCenter[i].xyz;
     vec3 nearPoint = q + ray * max(0.0, -dot(q, ray));
     float radius = swScale[i].w;
     if (dot(nearPoint, nearPoint) > radius * radius) return vec2(1.0, -1.0);
@@ -139,7 +155,7 @@ export const mediumOptics = /* glsl */ `
   }
 
   void swGlass(inout SwPath path, vec3 ray, float t, int i) {
-    vec3 n = swNormal(i, swEye + t * ray);
+    vec3 n = swNormal(i, swRayEye + t * ray);
     vec3 mirrored = reflect(ray, n);
     vec4 tint = swTint[i];
     float edge = pow(clamp(1.0 - abs(dot(n, ray)), 0.0, 1.0), 4.0);
@@ -168,7 +184,7 @@ export const mediumOptics = /* glsl */ `
   float swCaustic(vec3 p) {
     float depth = max(0.0, swOcean.y - p.y);
     vec2 q = p.xz + swBeam.xy * depth;
-    float range = length(p - swEye);
+    float range = length(p - swRayEye);
     if (range > 49.0) return 0.0;
     vec2 wave = swRipple(q * .91);
     float t = swWaves.x * .38;
@@ -206,7 +222,7 @@ export const mediumOptics = /* glsl */ `
     float speed = max(.0001, length(slope));
     vec2 dir = slope / speed;
     float range = min(54.0, speed * (min(b, 72.0) - a));
-    vec2 origin = swBeam.zw + a * slope;
+    vec2 origin = swBeam.zw + swRayOffset.xz + a * slope;
     vec2 cell = floor(origin / 20.0);
     vec2 stepDir = mix(vec2(-1.0), vec2(1.0), step(vec2(0.0), dir));
     vec2 increment = 20.0 / max(abs(dir), vec2(.00001));
@@ -226,7 +242,7 @@ export const mediumOptics = /* glsl */ `
       float radius = 1.5 + seed.x * 1.65;
       if (abs(side) < radius && along > -radius && along < range + radius) {
         float t = clamp(along, 0.0, range) / speed;
-        float depth = max(0.0, swOcean.y - swEye.y - (a + t) * ray.y);
+        float depth = max(0.0, swOcean.y - swRayEye.y - (a + t) * ray.y);
         float fade = exp(-1.67 * depth * swSea.y - 1.38 * t * swSea.x)
           * (1.0 - smoothstep(32.0, 54.0, along)) * (1.0 - smoothstep(43.0, 72.0, a + t));
         float phase = seed.y * 23.0 + swWaves.x * .24 * swWaves.y;
@@ -250,7 +266,7 @@ export const mediumOptics = /* glsl */ `
   void swWater(inout SwPath path, vec3 ray, float a, float b) {
     if (b <= a) return;
     float span = b - a;
-    vec3 mid = swEye + ray * (a + min(span, 1.4 / swSea.x) * .5);
+    vec3 mid = swRayEye + ray * (a + min(span, 1.4 / swSea.x) * .5);
     float depth = max(0.0, swOcean.y - mid.y);
     float deep = 1.0 - exp(-depth * swSea.y);
     vec3 h = mix(swShallow, swDeep, deep) * .74 * mix(vec3(1.0), vec3(.155,.13,.215), swNight);
@@ -271,7 +287,7 @@ export const mediumOptics = /* glsl */ `
     return .5 * c * c + max(0.0, h - 1.0);
   }
   float swAirDistance(float a, float b, vec3 ray) {
-    vec2 h = (swEye.y + ray.y * vec2(a, b) - swAerial.x) / swAerial.y;
+    vec2 h = (swRayEye.y + ray.y * vec2(a, b) - swAerial.x) / swAerial.y;
     float low = min(h.x, h.y), high = max(h.x, h.y);
     float mean = .5 * (clamp(low, 0.0, 1.0) + clamp(high, 0.0, 1.0));
     if (high - low > .0001 && ((low < 0.0 && high > 0.0) || (low < 1.0 && high > 1.0)))
@@ -293,9 +309,9 @@ export const mediumOptics = /* glsl */ `
     #ifdef SW_SPATIAL
       bool surface = !sky && b == swOpaqueStop;
       #ifndef SW_NO_OCEAN
-        surface = surface || (swOcean.x > .5 && abs(swEye.y + ray.y * b - swOcean.y) < .001);
+        surface = surface || (swOcean.x > .5 && abs(swRayEye.y + ray.y * b - swOcean.y) < .001);
       #endif
-      vec4 portal = swPortals(swEye, ray, a, b, surface);
+      vec4 portal = swPortals(swRayEye, ray, a, b, surface);
       path.light += path.through * portal.rgb * (1.0 - .5 * (alpha.x + alpha.y));
       path.coverage = max(path.coverage, portal.a);
     #endif
@@ -308,10 +324,10 @@ export const mediumOptics = /* glsl */ `
   #ifndef SW_NO_OCEAN
   void swWaterline(inout SwPath path, vec3 ray, float t) {
     path.coverage = 1.0;
-    vec3 p = swEye + t * ray;
+    vec3 p = swRayEye + t * ray;
     // A single grazing pixel may cover metres of ocean. Filter each wave
     // band by that footprint before applying the nonlinear specular term.
-    float span = t * swPixelAngle / max(.015, abs(ray.y));
+    float span = (swOrtho ? 1.0 : t) * swPixelAngle / max(.015, abs(ray.y));
     float detail = 1.0 - smoothstep(.035, .21, span);
     float fade = (1.0 - smoothstep(.10, .78, span)) * (1.0 - smoothstep(28.0, 146.0, t));
     vec2 drift = swRipple(p.xz * .11) * (1.0 - smoothstep(.62, 4.6, span));
@@ -349,11 +365,11 @@ export const mediumOptics = /* glsl */ `
     // There is at most one crossing of a plane in a disjoint open
     // interval. Compose air, surface and water in ray order, keeping a
     // single instance of each expensive function in the driver IR.
-    bool wetA = swEye.y + a * ray.y < swOcean.y;
-    bool wetB = swEye.y + b * ray.y < swOcean.y;
+    bool wetA = swRayEye.y + a * ray.y < swOcean.y;
+    bool wetB = swRayEye.y + b * ray.y < swOcean.y;
     bool crossing = wetA != wetB;
     float t = b;
-    if (crossing) t = clamp((swOcean.y - swEye.y) / ray.y, a, b);
+    if (crossing) t = clamp((swOcean.y - swRayEye.y) / ray.y, a, b);
     SwPath water = SwPath(vec3(0.0), vec3(1.0), 0.0, 0.0);
     if (wetA || wetB) swWater(water, ray, wetA ? a : t, wetB ? b : t);
     if (wetA) {
@@ -422,7 +438,7 @@ export const mediumOptics = /* glsl */ `
     return base;
     #else
     if (swSea.z <= 0.0 || swOcean.x < .5) return base;
-    float padding = swDepthPadding(dot(p - swEye, p - swEye));
+    float padding = swDepthPadding(dot(p - swRayEye, p - swRayEye));
     if (p.y >= swOcean.y - padding || swInShell(p, padding)) return base;
     return base + (base + .16) * swLight * vec3(.88,1.0,.51) * swCaustic(p);
     #endif

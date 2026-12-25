@@ -13,6 +13,7 @@ import {
 } from './rock-mass-shared.js'
 import type { RockMassArchetype } from './rock-mass-types.js'
 import { ROCK_SHAPE_CONTRACTS } from './rock-shape-contract.js'
+import { finishTerrain } from './steps.js'
 
 const grow = Math.tan(33 * ROCK_DEG)
 const halfWindow = 7500
@@ -46,17 +47,19 @@ function dipAt(ground: Ground, floorId: Id, p: PointMm): Dip | undefined {
 
 // Flood from steep, exposed seeds only. A 33-degree shoulder can continue
 // a run, but cannot start one or connect through a completely covered cell.
-function steepCells(hf: TerrainHeightfieldV2, floorId: Id, ground: Ground, sea: number) {
+function* steepCells(hf: TerrainHeightfieldV2, floorId: Id, ground: Ground, sea: number) {
   const { cols, rows, originMm, cellSizeMm: cell } = hf
   const z = decodeHeightfieldRle(hf)
   const cells: (Dip | undefined)[] = new Array(z.length)
   const active = new Uint8Array(z.length)
   const queue: number[] = []
   const minRise = (grow * cell) ** 2
+  let probes = 0
   for (let y = 0; y < rows - 1; y++) for (let x = 0; x < cols - 1; x++) {
     const i = y * cols + x, a = z[i], d = z[i + cols + 1]
     const upper = slopeRiseSquared(a, z[i + 1], d), lower = slopeRiseSquared(a, z[i + cols], d)
     if (Math.max(upper, lower) < minRise) continue
+    if (++probes % 128 === 0) yield
     // Try the steeper triangle first. Its neighbour can still be exposed
     // when a cut, patch of water or authored cliff covers this side.
     for (const top of [upper >= lower, upper < lower]) {
@@ -134,18 +137,20 @@ function profile(dip: Dip, hf: TerrainHeightfieldV2, ground: Ground, floorId: Id
 
 type Profile = NonNullable<ReturnType<typeof profile>>
 
-function stations(hf: TerrainHeightfieldV2, floorId: Id, ground: Ground, sea: number, scale: number) {
+function* stations(hf: TerrainHeightfieldV2, floorId: Id, ground: Ground, sea: number, scale: number) {
   // Reduce dense brush grids to local representatives before tracing.
   const samples = new Map<string, Dip>()
   const bin = 1200 * scale
-  for (const dip of steepCells(hf, floorId, ground, sea)) {
+  for (const dip of yield* steepCells(hf, floorId, ground, sea)) {
     const key = Math.floor(dip.x / bin) + ':' + Math.floor(dip.y / bin)
     const previous = samples.get(key)
     if (!previous || dip.grade > previous.grade) samples.set(key, dip)
   }
   type Station = Profile & { spacing: number; score: number }
   const runs: Station[] = []
+  let profiles = 0
   for (const dip of samples.values()) {
+    if (++profiles % 32 === 0) yield
     const run = profile(dip, hf, ground, floorId, sea)
     if (!run) continue
     const spacing = rockClamp(4200 + .08 * run.relief, 4500, 6600) * scale
@@ -162,6 +167,7 @@ function stations(hf: TerrainHeightfieldV2, floorId: Id, ground: Ground, sea: nu
   const selected: Station[] = []
   let pending = runs
   for (let pass = 0; pass < 3 && pending.length; pass++) {
+    yield
     const index = spatialIndex(pending, r => pointBounds(r.center))
     const best = pending.filter(a => !index.search(pointBounds(a.center, 6600 * scale), b => {
       if (a === b || !near(a, b)) return false
@@ -311,20 +317,24 @@ function dress(run: Profile & { spacing: number }, view: WorldViewV2, ground: Gr
 }
 
 /** Collect structural outcrops on exposed continuous terrain, before the shared floor budget is allocated. */
-export function collectSlopeRockCandidates(
+export function collectSlopeRockCandidates(...args: Parameters<typeof slopeRockSteps>) {
+  finishTerrain(slopeRockSteps(...args))
+}
+
+export function* slopeRockSteps(
   view: WorldViewV2,
   geology: GeologyV2,
   out: RockCandidate[],
   scale: number,
   protection: RockMassProtectionIndex,
   _scene?: AudienceSceneV2,
-): void {
+): Generator<void> {
   if (!hasSteepHeightfieldHost(view)) return
   if (geology.audience !== undefined && geology.audience !== view.audience
     || geology.sourceId !== undefined && geology.sourceId !== view.sourceId) return
   const ground = exposedGround(view, geology)
   const sea = view.environment.globalWaterLevelMm ?? -Infinity
-  for (const run of stations(view.floor.heightfield!, view.floor.id, ground, sea, scale)) {
+  for (const run of yield* stations(view.floor.heightfield!, view.floor.id, ground, sea, scale)) {
     dress(run, view, ground, protection, out)
   }
 }

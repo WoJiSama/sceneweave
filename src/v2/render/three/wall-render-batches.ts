@@ -266,6 +266,7 @@ export class WallRenderBatches {
   private readonly scratchPosition = new THREE.Vector3()
   private fast: FastBatches | undefined
   private fastDirty = false
+  private revision = 0
 
   constructor(architecture: THREE.Group, private readonly tracker: ResourceTracker, defer = false) {
     this.group.name = 'wall-render-batches'
@@ -333,6 +334,7 @@ export class WallRenderBatches {
   }
 
   dispose(retiring?: ResourceTracker): void {
+    this.revision++
     this.group.removeFromParent()
     this.releaseFast(retiring)
     for (const { proxy } of this.batches) this.tracker.disposeGeometry(proxy.geometry)
@@ -344,6 +346,7 @@ export class WallRenderBatches {
   }
 
   invalidateFast(): void {
+    this.revision++
     this.fastDirty = true
   }
 
@@ -360,7 +363,11 @@ export class WallRenderBatches {
     this.fast = undefined
   }
 
-  private buildFast(): FastBatches {
+  /** Build detached CPU buffers between frames. Never hide a source or
+   * attach a partial proxy while the viewport can still be cancelled. */
+  *prepareFast(viewport?: WallRenderViewport): Generator<void> {
+    if (this.fast) return
+    const revision = this.revision
     const buckets = new Map<string, Batch[][]>()
     const candidates: Batch[] = []
     const consider = (batch: Batch) => {
@@ -374,15 +381,20 @@ export class WallRenderBatches {
       else if (layouts.length) layouts.push([batch])
       else buckets.set(key, [[batch]])
     }
-    for (const batch of this.batches) consider(batch)
+    for (const batch of this.batches) {
+      if (candidates.length % 16 === 0) yield
+      consider(batch)
+    }
     const extra: THREE.BufferGeometry[] = []
     for (const parts of this.unmatched) {
+      yield
       const batch = makeBatch(parts, true)
       if (!batch) continue
       extra.push(batch.proxy.geometry)
       consider(batch)
     }
     for (const parts of this.roofs) {
+      yield
       if (!canInstance(parts.wall.matrixWorld)) continue
       const batch = makeBatch(parts, true)
       if (!batch) continue
@@ -403,14 +415,17 @@ export class WallRenderBatches {
       // their material draws. A dense street benefits more from one regional
       // draw per material, while long repeated rows still share a buffer.
       if (layout.length < (candidates.length > 32 ? 16 : 2)) continue
+      yield
       const batch = instanceWalls(layout, this.scratchMatrix)
       instances.push(batch)
       shared.add(batch.proxy.geometry)
       for (const member of layout) grouped.add(member)
-      this.group.add(batch.proxy)
     }
     const originalBatches = new Set(this.batches)
-    const regions = buildWallRegions(candidates.filter(batch => !grouped.has(batch))).map((region): RegionBatch => {
+    const merged = yield* buildWallRegions(candidates.filter(batch => !grouped.has(batch)))
+    if (revision !== this.revision || this.fast) return
+    for (const { proxy } of instances) this.group.add(proxy)
+    const regions = merged.map((region): RegionBatch => {
       const members = region.members.map(({ batch }) => batch)
       configureProxy(region.proxy, members[0].proxy, members[0].roofCenter ? 'render-roof-region' : 'render-wall-region')
       for (const member of members) {
@@ -426,14 +441,26 @@ export class WallRenderBatches {
       return true
     })
     for (const { proxy } of regions) geometries.push(this.tracker.trackGeometry(proxy.geometry))
-    return { instances, regions, ordinary: this.batches.filter(batch => !grouped.has(batch)), geometries }
+    this.fast = { instances, regions, ordinary: this.batches.filter(batch => !grouped.has(batch)), geometries }
+    this.fastDirty = false
+    if (viewport && this.extras) {
+      yield
+      if (revision !== this.revision || !this.fast) return
+      let details: Generator<void> | undefined
+      this.draw(() => { details = this.extras?.prepare() }, true, true, viewport, true)
+      if (details) yield* details
+    }
   }
 
   /** Fast rendering requires stable wall descendants. The caller updates world matrices before rendering. */
   render(draw: () => void, enabled = true, fast = false, viewport?: WallRenderViewport): void {
+    this.draw(draw, enabled, fast, viewport, false)
+  }
+
+  private draw(draw: () => void, enabled: boolean, fast: boolean, viewport: WallRenderViewport | undefined, preparing: boolean) {
     if (!enabled) { draw(); return }
     if (!fast || this.fastDirty) this.releaseFast()
-    if (fast && !this.fast) this.fast = this.buildFast()
+    if (fast && !this.fast) finishBuild(this.prepareFast())
     this.fastDirty = false
     const active: RenderBatch[] = []
     const distant = this.distantDetails(viewport)
@@ -464,7 +491,7 @@ export class WallRenderBatches {
         source.layers.mask = 0
         unbatchedDetails.push(source)
       }
-      if (fast && viewport && this.extras) this.extras.render(draw, viewport.camera)
+      if (!preparing && fast && viewport && this.extras) this.extras.render(draw, viewport.camera)
       else draw()
     } finally {
       for (const { proxy, sources } of active) {

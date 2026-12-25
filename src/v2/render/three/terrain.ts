@@ -1081,9 +1081,9 @@ function roadAtCuts(view: WorldViewV2, path: PathV2) {
   }
 }
 
-function roadGeometry(curve: PathCurve, width: number, clearance: number, joins: RoadJoins,
+function* roadGeometry(curve: PathCurve, width: number, clearance: number, joins: RoadJoins,
   flatHeight: (x: number, z: number) => number, spacing: number, repeat: [number, number] = [1, 1], ground?: RoadGround,
-  feather = false, atCuts?: ReturnType<typeof roadAtCuts>): THREE.BufferGeometry {
+  feather = false, atCuts?: ReturnType<typeof roadAtCuts>): BuildSteps<THREE.BufferGeometry> {
   const positions: number[] = [], uvs: number[] = [], indices: number[] = []
   const edgeDistances = feather ? [] as number[] : undefined
   const vertices = new Map<string, number>()
@@ -1094,6 +1094,7 @@ function roadGeometry(curve: PathCurve, width: number, clearance: number, joins:
     return [center.x + across.x * offset, center.y + across.y * offset]
   }
   for (let i = 1; i < stations.length; i++) {
+    if (i % 16 === 0) yield
     const start = stations[i - 1], end = stations[i]
     const quad = [section(start, 1), section(end, 1), section(end, -1), section(start, -1)]
     // A tight switchback can fold the inner side of a wide ribbon. Resolve only those exceptional sections.
@@ -1209,11 +1210,11 @@ function buildTownPaving(group: THREE.Group, paving: NonNullable<ReturnType<type
   }
 }
 
-function buildRoad(
+function* buildRoad(
   group: THREE.Group, path: PathV2, curve: PathCurve, groundHeight: GroundHeight, joins: RoadJoins,
   pack: ThreeThemePack, tracker: ResourceTracker, view: WorldViewV2, surfaceTextureMode: SurfaceTextureMode,
   groundFacets?: RoadGround, spacing = 0.23, natural?: NaturalGround,
-): void {
+): BuildSteps<void> {
   const width = path.widthMm / 1000
   const datum = path.elevationMm / 1000
   const groundAt = view.floor.surfaceHostFloorId && !path.spaceId
@@ -1227,7 +1228,7 @@ function buildRoad(
   const geometry = (span: number, lift: number, feather = false) => roadGeometry(curve, span, lift, joins, groundAt, spacing,
     triple.repeatMeters, groundFacets, feather, atCuts)
   natural?.featherRoad(material, width, !town && path.material === 'path-gravel')
-  const deck = geometry(width, 0.016, Boolean(natural))
+  const deck = yield* geometry(width, 0.016, Boolean(natural))
   // Crossing ribbons need the same texture phase and orientation at a shared world point.
   if (town) tileInPlan(deck, triple.repeatMeters)
   const road = addMesh(group, 'road-ribbon', deck, material)
@@ -1235,7 +1236,8 @@ function buildRoad(
   road.userData.pickTarget = { kind: 'path' as const, id: path.id }
   road.castShadow = false
   const edgeWidth = width + roadEdgeWidth * 2
-  const edgeGeometry = geometry(edgeWidth, 0.008)
+  yield
+  const edgeGeometry = yield* geometry(edgeWidth, 0.008)
   if (town && !natural) tileInPlan(edgeGeometry, triple.repeatMeters)
   const edge = natural ? natural.apply(edgeGeometry, { width: edgeWidth, fade: roadEdgeWidth, tileWidth: triple.repeatMeters?.[1] ?? 1 })
     : tracker.trackMaterial(material.clone())
@@ -2088,7 +2090,7 @@ export function* buildTerrainSteps(
     const deck = decksByPath.get(path)
     if (deck) yield* buildBridge(group, deck, pierBottom, effectivePack, tracker, pathGround(path, groundHeight), view, surfaceTextureMode, bridgeRails.occupied.get(deck),
       isJettyPath(path), waterAt)
-    else buildRoad(group, path, curve, pathGround(path, groundHeight), joins.get(path) ?? [undefined, undefined], effectivePack, tracker, view, surfaceTextureMode, roadSurface,
+    else yield* buildRoad(group, path, curve, pathGround(path, groundHeight), joins.get(path) ?? [undefined, undefined], effectivePack, tracker, view, surfaceTextureMode, roadSurface,
       Math.min(0.23, (view.floor.heightfield?.cellSizeMm ?? 1000) / 2000), natural)
   }
   if (view.derivedRelations?.junctions?.length) {

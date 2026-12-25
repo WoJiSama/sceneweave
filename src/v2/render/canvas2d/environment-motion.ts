@@ -3,6 +3,7 @@ import { sameJsonValue } from '@sceneweave/core'
 import { grassPhase, groundWind, isWindTree, treeBend, type LocalEnvironment } from '@sceneweave/terrain'
 import { waterPainter } from './fluid-paint.js'
 import type { grassPainter } from './grass-paint.js'
+import { PlanGround2D } from './plan-ground.js'
 
 type Context = CanvasRenderingContext2D
 type EnvironmentTime = { grass: number; water: number }
@@ -32,6 +33,10 @@ class StaticLayer {
   constructor(private readonly cpu = false) {}
 
   draw(ctx: Context, inputs: unknown[], paint: (target: Context) => void, board?: BoundsMm) {
+    for (const _step of this.steps(ctx, inputs, paint, board)) { /* synchronous layer */ }
+  }
+
+  *steps(ctx: Context, inputs: unknown[], paint: (target: Context) => Generator<void> | void, board?: BoundsMm) {
     let { width, height } = ctx.canvas
     const { a, b, c, d, e: x, f: y } = ctx.getTransform()
     let e = x, f = y
@@ -44,7 +49,11 @@ class StaticLayer {
       e = 1 - board.x * a
       f = 1 - board.y * d
     }
-    if (width * height > 4_000_000) return paint(ctx)
+    if (width * height > 4_000_000) {
+      const drawing = paint(ctx)
+      if (drawing) yield* drawing
+      return
+    }
     const key = [width, height, a, b, c, d, e, f, ctx.globalCompositeOperation, ...inputs]
     if (!this.image || !sameJsonValue(this.inputs, key)) {
       this.inputs = undefined
@@ -56,7 +65,8 @@ class StaticLayer {
         next.globalCompositeOperation = ctx.globalCompositeOperation
         next.imageSmoothingQuality = ctx.imageSmoothingQuality
         next.lineJoin = ctx.lineJoin
-        paint(next)
+        const drawing = paint(next)
+        if (drawing) yield* drawing
         this.inputs = key
       } finally { next.restore() }
     }
@@ -74,6 +84,7 @@ class StaticLayer {
 /** Retain only expensive static drawings across a short trip to the sand
  * table. No editor callbacks, gesture state or animation frames are kept. */
 export class PlanLayerCache2D {
+  readonly relief = new StaticLayer()
   readonly props = new StaticLayer()
   readonly shadows = new StaticLayer()
   readonly lights = new StaticLayer()
@@ -82,6 +93,7 @@ export class PlanLayerCache2D {
   readonly walls = new StaticLayer(true)
 
   clear() {
+    this.relief.clear()
     this.props.clear()
     this.shadows.clear()
     this.lights.clear()
@@ -112,7 +124,8 @@ export class EnvironmentMotion2D {
   private nextPaint = 0
   private time = { grass: 0, water: 0 }
 
-  get refining() { return this.pending.length !== 0 }
+  readonly ground = new PlanGround2D()
+  get refining() { return this.pending.length !== 0 || this.ground.pending }
 
   constructor(private readonly host: Window, invalidate?: () => void, readonly cache = new PlanLayerCache2D()) {
     if (invalidate) this.deferGround = tiles => {

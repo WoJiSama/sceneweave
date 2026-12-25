@@ -3,7 +3,7 @@ import type { A4WarmupJob } from './a4-contract.js'
 import { warmA4Programs } from './a4-warmup.js'
 import type { BuildSteps } from './build-steps.js'
 import type { StaticPropBatches } from './static-prop-batches.js'
-import { collectPrograms, compileMaterials, initializePrograms, releaseMaterial, type Program } from './material-link.js'
+import { collectPrograms, compileMaterials, initializePrograms, releaseMaterial, waitForUploads, type Program } from './material-link.js'
 import { TreeShadowDepth } from './tree-shadow.js'
 import { stagePackLayers } from './pack-layers.js'
 import type { ResourceTracker } from './resource-tracker.js'
@@ -211,6 +211,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
     const shadows = lights.flatMap(light => light instanceof THREE.DirectionalLight && light.castShadow ? [light.shadow] : [])
     const objects: Drawable[] = []
     const compileOnly = new Set<Drawable>()
+    const materialSamples: Drawable[] = []
     const variants = new Set<string>(), materialKeys = new Map<THREE.Material, string>(), shaderKeys = new Map<string, number>()
     const uploads: Drawable[] = [], buffers = new Set<THREE.BufferGeometry>()
     const depths = new Map<string, { node: THREE.Mesh; sample: THREE.Mesh<THREE.BufferGeometry, THREE.MeshDepthMaterial> }>()
@@ -243,7 +244,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       if (depthSamples.length || warmCount && (parallel || background || spatial || programsOnly || firstDraws > 0)) {
         const { children } = scene
         const groupSize = background ? 3 : spatial ? 12 : 6
-        const compile = [...objects.slice(0, firstDraws), ...depthSamples, ...objects.slice(firstDraws, warmCount)]
+        const compile = [...objects.slice(0, firstDraws), ...depthSamples, ...objects.slice(firstDraws, warmCount), ...materialSamples]
         // Match the actual light budget, target colour space and instancing.
         // Poll without issuing the first draw (which asks for LINK_STATUS).
         for (let start = 0; start < compile.length; start += groupSize) {
@@ -308,11 +309,18 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
           }
         }
       }
-      if (pendingBuffers.size && renderer instanceof THREE.WebGLRenderer) yield* uploadBuffers()
+      if (pendingBuffers.size && renderer instanceof THREE.WebGLRenderer) {
+        // A large bufferData can synchronously drain all earlier shader and
+        // texture commands. Poll the queue before allocating the first buffer.
+        if (spatial && !replacement) yield* waitForUploads(renderer)
+        yield* uploadBuffers()
+      }
       while (compiling) if (yield 'frame') break
       if (failure) throw failure
       if (programs.size) {
-        if (!parallel && replacement) yield* waitForUploads(renderer)
+        if (!parallel && replacement || spatial && !replacement && pendingBuffers.size && renderer instanceof THREE.WebGLRenderer) {
+          yield* waitForUploads(renderer)
+        }
         yield* initializePrograms(renderer, programs)
       }
       if (replacement && renderer instanceof THREE.WebGLRenderer) yield* waitForUploads(renderer)
@@ -378,6 +386,9 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
           yield* waitForUploads(renderer)
         } else yield
       }
+      // Let the driver drain the hidden draws before the full-resolution
+      // frame starts uploading uniforms and allocating shadow targets.
+      if (spatial && owner && !pending && !replacement && renderer instanceof THREE.WebGLRenderer) yield* waitForUploads(renderer)
     } finally {
       a4Warmup?.abort()
       for (const { sample } of depths.values()) {
@@ -444,6 +455,7 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
 
     function represent(node: Drawable, sample: boolean, programOnly: boolean) {
       const assigned = Array.isArray(node.material) ? node.material : [node.material]
+      const coldMaterial = spatial && owner && !background && !sample && assigned.some(m => !materialKeys.has(m))
       const keys = assigned.map(material => {
         let key = materialKeys.get(material)
         if (key !== undefined) return key
@@ -469,8 +481,10 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
         ...Object.keys(node.geometry.attributes), ...keys].join('|')
       const m = node.material
       const ecologyDepth = node instanceof THREE.Mesh && node.customDepthMaterial?.userData.ecologyShadowDepth === true
+      // Fine facade parts only cast shadows at the closest LOD. Include their
+      // depth variant without changing the opening camera's visibility or LOD.
       const newDepth = (prepareDepth || ecologyDepth && renderer.shadowMap.enabled) && node instanceof THREE.Mesh &&
-        node.castShadow && m instanceof THREE.MeshStandardMaterial && collectDepth(node, m)
+        (node.castShadow || node.userData.buildingPartLod === true) && m instanceof THREE.MeshStandardMaterial && collectDepth(node, m)
       if (!variants.has(key)) {
         variants.add(key)
         objects.push(node)
@@ -485,7 +499,13 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
           represent(source, true, programOnly)
         }
       } else if (newDepth && !programOnly) objects.push(node)
-      else if (upload && !sample && !buffers.has(node.geometry)) uploads.push(node)
+      else {
+        // Three stores the material uniforms and onBeforeCompile result per
+        // material even when the shader program is shared. Prepare those
+        // in small compile batches without duplicating the hidden draws.
+        if (coldMaterial) materialSamples.push(node)
+        if (upload && !sample && !buffers.has(node.geometry)) uploads.push(node)
+      }
       buffers.add(node.geometry)
     }
 
@@ -511,22 +531,6 @@ export function warmViewport(renderer: THREE.WebGLRenderer, scene: THREE.Scene, 
       if (sample instanceof THREE.InstancedMesh && instanced && node.instanceColor) sample.setColorAt(0, new THREE.Color(1, 1, 1))
       depths.set(slot, { node, sample })
       return true
-    }
-  }
-}
-
-function* waitForUploads(renderer: THREE.WebGLRenderer): BuildSteps<void> {
-  const gl = renderer.getContext() as WebGL2RenderingContext
-  const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
-  if (fence) {
-    try {
-      gl.flush()
-      const deadline = performance.now() + 250
-      while (performance.now() < deadline && gl.clientWaitSync(fence, 0, 0) === gl.TIMEOUT_EXPIRED) {
-        if (yield 'frame') break
-      }
-    } finally {
-      gl.deleteSync(fence)
     }
   }
 }

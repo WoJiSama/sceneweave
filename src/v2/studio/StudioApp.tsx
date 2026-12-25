@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { ExtensionRegistry, WorldDocumentV2, WorldStore } from '@sceneweave/core'
+import type { WorldDocumentV2 } from '@sceneweave/core'
 import type { MiniaturePreset } from '@sceneweave/pack-miniatures'
 import type { createMiniatureLibrary, createProjectStorage, MapArchiveScope, MapDirectoryImportV2, MapLinkV2, MapLocationV2, StoredMiniature } from '@sceneweave/storage'
 import { readHomeMapDirectory, readHomeMiniatures, type HomeMiniatureSummary, type MapDirectoryV2, type MapSummaryV2 } from '@sceneweave/storage/home-index'
@@ -7,11 +7,12 @@ import { StudioHome, type HomeGallery, type HomeTab } from './StudioHome.js'
 import { StudioNewTokenModal } from './StudioTokenHome.js'
 import type { HomeActionError } from './studio-home-ui.js'
 import { cacheStudioImport, lazyStudioView } from './studio-loading.js'
+import type { WorkspaceSession } from './open-project.js'
 import { downloadBlob } from './download-blob.js'
 import type { DirectoryEdit } from './StudioMapDirectory.js'
 import type { BlankMapSize, BlankStarterKey, StarterShowcaseKey, StudioAtlasProps, StudioBlueprintModalProps, StudioNewMapEntry } from './studio-types.js'
 import { DEFAULT_CREATION_THEME, type CreationThemeId } from './pack-registry.js'
-import { readShowcaseBytes, riversideShowcaseThemes, showcases, showcaseUrl, type ShowcaseProgress } from './studio-showcases.js'
+import { riversideShowcaseThemes, showcases, showcaseUrl, type ShowcaseProgress } from './studio-showcases.js'
 import type { UnderlayMapDraft } from './underlay-import.js'
 import type { UvttMap } from './uvtt-import.js'
 import { applyUiTheme, readUiTheme, writeUiTheme, type UiTheme } from './ui-theme.js'
@@ -19,6 +20,7 @@ import './studio-home.css'
 import type { StudioSaveStatus } from './StudioWorkspace.js'
 
 const loadCore = cacheStudioImport(() => import('@sceneweave/core'))
+const loadProjectTools = cacheStudioImport(() => import('./open-project.js'))
 const loadStorage = cacheStudioImport(() => import('@sceneweave/storage'))
 const loadMiniaturePack = cacheStudioImport(() => import('@sceneweave/pack-miniatures'))
 const loadWorkspace = cacheStudioImport(() => import('./StudioWorkspace.js'))
@@ -57,6 +59,13 @@ function prefetchMaps() {
   void Promise.all([loadCore(), loadStorage(), loadWorkspace()]).catch(() => {})
 }
 
+// Separate schema initialization from the editor bundle's module evaluation.
+// This also overlaps worker validation with the remaining downloads.
+function prefetchWorkspace(startIn3D = false) {
+  void loadCore().then(() => Promise.all([loadWorkspace(), loadWorkspaceStyles(),
+    startIn3D && import('@sceneweave/render-three')])).catch(() => {})
+}
+
 function prefetchTokens() {
   void Promise.all([loadCore(), loadStorage(), loadMiniaturePack(), loadTokenWorkshop()]).catch(() => {})
 }
@@ -72,15 +81,6 @@ const cachedMapLimit = 2
 const lastMapKey = 'sceneweave.last-opened-map.v2'
 const autoResumeKey = 'sceneweave.v2.auto-resume'
 const blankNames: Record<BlankStarterKey, string> = { outdoor: '空白野外', indoor: '空白室内' }
-
-interface WorkspaceSession {
-  store: WorldStore
-  saved: WorldDocumentV2 | null
-  pending: Promise<void> | null
-  containerId: string | null
-  preview: WorldDocumentV2 | null
-  conflict?: string
-}
 
 interface WorkshopOrigin {
   location: MapLocationV2
@@ -178,41 +178,19 @@ export async function loadShowcase(key: StarterShowcaseKey, report?: (progress: 
     return { ...doc, environment: { ...doc.environment, stageMode: 'landscape' } }
   }
   const cached = cache?.get(key)
-  if (cached) return (await loadStorage()).importProjectArchiveV2(cached)
+  if (cached) return (await loadStorage()).readProjectArchiveV2(cached)
   report?.({ name, received: 0 })
-  const [response, { ARCHIVE_LIMITS }, { importProjectArchiveV2 }] = await Promise.all([
-    fetch(showcaseUrl(key)), loadCore(), loadStorage(),
+  const [response, { ARCHIVE_LIMITS }, { readProjectArchiveV2 }, { readShowcaseBytes }] = await Promise.all([
+    fetch(showcaseUrl(key)), loadCore(), loadStorage(), loadProjectTools(),
   ])
   if (!response.ok) throw new Error(`样板下载失败（${response.status}）`)
   const bytes = await readShowcaseBytes(response, ARCHIVE_LIMITS.compressedBytes, name, report)
-  // Let the progress UI commit before synchronous archive validation and decoding.
+  // Let the progress UI commit even when a worker isn't available.
   if (report) await new Promise(resolve => setTimeout(resolve, 0))
-  const doc = importProjectArchiveV2(bytes)
+  const doc = await readProjectArchiveV2(bytes)
   // Retain only validated, ready-to-download ZIPs. Each preview gets a fresh document.
   if (doc.name === name && bytes.length <= 1024 * 1024) cache?.set(key, bytes)
   return { ...doc, name }
-}
-
-async function readArchiveBytes(file: File): Promise<Uint8Array> {
-  const { ARCHIVE_LIMITS } = await loadCore()
-  if (file.size > ARCHIVE_LIMITS.compressedBytes) {
-    throw new Error(`ZIP 工程包大小超出 ${ARCHIVE_LIMITS.compressedBytes / 1024 / 1024} MiB。`)
-  }
-  if (file.size < 22) throw new Error('ZIP 工程包不完整。')
-  return new Uint8Array(await file.arrayBuffer())
-}
-
-async function readProjectFile(file: File): Promise<WorldDocumentV2> {
-  const name = file.name.toLowerCase()
-  if (name.endsWith('.json')) {
-    const { parseWorldBlueprint } = await loadCore()
-    return parseWorldBlueprint(await file.text())
-  }
-  if (name.endsWith('.sceneweave2.zip')) {
-    const [bytes, { importProjectArchiveV2 }] = await Promise.all([readArchiveBytes(file), loadStorage()])
-    return importProjectArchiveV2(bytes)
-  }
-  throw new Error('请选择 .sceneweave2.zip 或 .json 工程文件。')
 }
 
 async function withProjectLock<T>(id: string, action: () => Promise<T>): Promise<T> {
@@ -398,37 +376,9 @@ export function StudioApp() {
   }, [homeTab, miniatureRevision, session])
 
   const makeSession = useCallback(async (doc: WorldDocumentV2, saved: boolean, containerId: string | null,
-    preview = false): Promise<WorkspaceSession> => {
-    const { ExtensionRegistry, MINIATURE_ID, sameJsonValue, tokenDescriptor, WorldStore } = await loadCore()
-    const cached = saved ? openedMaps.current.get(doc.id) : undefined
-    if (cached && sameJsonValue(cached.saved, doc)) {
-      cached.containerId = containerId
-      return cached
-    }
-    let registry: ExtensionRegistry | undefined
-    if (doc.packId === 'miniatures') {
-      if (!Object.hasOwn(doc.extensions ?? {}, MINIATURE_ID)) throw new Error('棋子工程缺少骨架数据')
-      registry = new ExtensionRegistry()
-      registry.register(tokenDescriptor)
-    }
-    const mayNeedShell = doc.packId !== 'miniatures' && (
-      doc.terrainAreas.some(({ groundSupport: s }) => (s?.mode === 'auto' || s?.mode === 'floating') && s.shell === undefined)
-      || doc.floors.some(f => f.terrainDomain === 'patches' && !f.floatingShell && !!f.heightfield)
-    )
-    const { next, restoredGeometry } = mayNeedShell
-      ? (await loadWorkspace()).prepareOpeningFloatingShells(doc)
-      : { next: doc, restoredGeometry: undefined }
-    const store = new WorldStore(next, { extensions: registry, expandFloorBounds: doc.packId !== 'miniatures', restoredGeometry })
-    if (registry) {
-      const design = tokenDescriptor.parse(store.getSnapshot().extensions![MINIATURE_ID])
-      const baseTextureId = design.baseStyle?.textureAssetId
-      await Promise.all([
-        design.playerSkin && import('./miniatures/player-skin.js').then(({ validateSkinAsset }) => validateSkinAsset(design, doc.assets)),
-        baseTextureId && import('./miniatures/base-texture.js').then(({ validateBaseTexture }) => validateBaseTexture(doc.assets[baseTextureId])),
-      ])
-    }
-    return { store, saved: saved ? next === doc ? store.getSnapshot() : doc : null, pending: null,
-      preview: preview ? store.getSnapshot() : null, containerId: registry ? null : containerId }
+    preview = false, startIn3D = false) => {
+    const { makeWorkspaceSession } = await loadProjectTools()
+    return makeWorkspaceSession(doc, saved, containerId, saved ? openedMaps.current.get(doc.id) : undefined, preview, startIn3D)
   }, [])
 
   const activate = useCallback((next: WorkspaceSession, arrival: MapLocationV2 | null = null,
@@ -451,7 +401,7 @@ export function StudioApp() {
   const open = useCallback(async (doc: WorldDocumentV2, options: WorkspaceStart & {
     saved?: boolean; preview?: boolean; previous?: WorkspaceSession; containerId?: string | null
   } = {}) => {
-    const next = await makeSession(doc, options.saved === true, options.containerId ?? null, options.preview)
+    const next = await makeSession(doc, options.saved === true, options.containerId ?? null, options.preview, options.startIn3D)
     if (options.previous && !(await flush(options.previous))) return
     setBusyLabel(doc.packId === 'miniatures' ? '正在打开棋子工坊…' : '正在打开工作区…')
     activate(next, null, { workshopOrigin: options.workshopOrigin, innPractice: options.innPractice, startIn3D: options.startIn3D })
@@ -512,9 +462,7 @@ export function StudioApp() {
   }, [runHomeTask])
 
   const openShowcase = useCallback((key: StarterShowcaseKey, startIn3D = false, containerId: string | null = null) => {
-    // Begin downloads only after explicit 3D intent. The workspace handles
-    // network errors and retries through its regular lazy loaders.
-    if (startIn3D) void Promise.all([loadWorkspace(), loadWorkspaceStyles(), import('@sceneweave/render-three')]).catch(() => {})
+    prefetchWorkspace(startIn3D)
     prepareShowcase(key, async doc => {
       setBusyLabel('正在打开工作区…')
       await open(copyProject(doc), { containerId, startIn3D, preview: true })
@@ -628,6 +576,7 @@ export function StudioApp() {
   }
 
   const openStoredMap = useCallback(async (id: string, active?: WorkspaceSession) => {
+    if (directory.maps.some(map => map.id === id && map.packId !== 'miniatures')) prefetchWorkspace()
     const doc = await directoryStorage.loadProject(id)
     if (!doc || (active && doc.packId === 'miniatures')) throw new Error('找不到这张本地地图。')
     const next = await makeSession(doc, true, directory.maps.find(map => map.id === id)?.containerId ?? null)
@@ -770,7 +719,7 @@ export function StudioApp() {
     if (!fromTokens && filename.endsWith('.zip') && !filename.endsWith('.sceneweave2.zip')) {
       runDirectoryTask('正在导入地图目录…', async () => {
         if (filename.endsWith('.sceneweave-player.zip')) throw new Error('请解压玩家地图包查看其中的战术图。')
-        const [bytes, { importMapArchive }] = await Promise.all([readArchiveBytes(file), loadStorage()])
+        const [bytes, { importMapArchive }] = await Promise.all([loadProjectTools().then(tools => tools.readArchiveBytes(file)), loadStorage()])
         const batch = importMapArchive(bytes)
         const folderImport: MapDirectoryImportV2 = target === null ? batch : {
           ...batch,
@@ -788,7 +737,7 @@ export function StudioApp() {
     let next: WorkspaceSession | undefined
     runHomeTask('正在导入工程…', async () => {
       if (!next) {
-        const imported = await readProjectFile(file)
+        const imported = await (await loadProjectTools()).readProjectFile(file)
         assertEmbeddedAssets(imported)
         const storage = await getStorage()
         const projects = await storage.listProjects()

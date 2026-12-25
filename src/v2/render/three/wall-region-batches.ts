@@ -134,7 +134,7 @@ function mergeRegion<T extends RegionWall>(batches: T[]): WallRegion<T> | undefi
 }
 
 /** Combine differing wall layouts without requiring a multi-draw extension. */
-export function buildWallRegions<T extends RegionWall>(batches: readonly T[]): WallRegion<T>[] {
+export function* buildWallRegions<T extends RegionWall>(batches: readonly T[]): Generator<void, WallRegion<T>[]> {
   const cells = new Map<string, T[]>()
   for (const batch of batches) {
     const { x, y, z } = worldAnchor(batch, anchor)
@@ -152,6 +152,7 @@ export function buildWallRegions<T extends RegionWall>(batches: readonly T[]): W
     for (let i = 0; i < cell.length; i++) {
       const count = cell[i].proxy.geometry.getAttribute('position').count
       if (vertices + count > wallVertexLimit) {
+        yield
         const region = mergeRegion(cell.slice(start, i))
         if (region) regions.push(region)
         start = i
@@ -159,6 +160,7 @@ export function buildWallRegions<T extends RegionWall>(batches: readonly T[]): W
       }
       vertices += count
     }
+    yield
     const region = mergeRegion(cell.slice(start))
     if (region) regions.push(region)
   }

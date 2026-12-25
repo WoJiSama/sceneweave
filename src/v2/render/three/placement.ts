@@ -14,6 +14,9 @@ export interface PropPlacementOptions3D {
   ignorePropId?: Id
   /** Steep ground remains editable even where it cannot support a prop. */
   sculpt?: boolean
+  /** The editor needs a candidate on the active floor even over empty space.
+   * The support policy determines whether the candidate can be committed. */
+  previewVoid?: boolean
 }
 
 export interface PropPlacement3D {
@@ -28,6 +31,7 @@ export interface PropPlacement3D {
   roomId?: Id
   targetId?: Id
   rotationDeg?: number
+  void?: true
 }
 
 export interface PropPlacementResolution3D {
@@ -37,7 +41,7 @@ export interface PropPlacementResolution3D {
 
 export const PLACEMENT_REJECT_REASONS = {
   outOfBounds: '落点超出地图边界，请在地图范围内放置。',
-  roofOrWater: '无法直接放到屋顶或水面上，请切到剖切视图或选择地面。',
+  roofOrWater: '请将物件放在平整屋面、楼板或地面上。',
   steepGround: '此处坡度过陡，无法平稳放置物件。',
   tiltedPropTop: '目标物件顶面不平，无法叠放。',
   modeMismatch: '当前放置模式与所指表面不匹配，可切换贴地/贴墙/桌面模式。',
@@ -126,9 +130,15 @@ export function resolveSurfacePlacementWithReason(raycaster: THREE.Raycaster, ro
       if (node.parent === root && node.userData.entity?.kind === 'prop') propId = node.userData.entity.id
     }
     if (concealed || object.name === 'window-pane' || (propId !== undefined && propId === ignorePropId)) continue
-    if (roof || object.name === 'water-surface') return { placement: null, reason: PLACEMENT_REJECT_REASONS.roofOrWater }
+    if (object.name === 'water-surface') return { placement: null, reason: PLACEMENT_REJECT_REASONS.roofOrWater }
     const normal = surfaceNormal(hit)
     if (!normal || normal.dot(raycaster.ray.direction) >= 0) continue
+    if (roof) {
+      if ((mode === 'surface' || mode === 'auto') && normal.y >= .72 && /deck|terrace|roof-slab/.test(object.name)) {
+        return placementAt(view, point, 'surface', terrain, object.userData.roomId, heading)
+      }
+      return { placement: null, reason: PLACEMENT_REJECT_REASONS.roofOrWater }
+    }
 
     if (propId !== undefined) {
       if (mode === 'surface' || mode === 'auto') {
@@ -163,6 +173,15 @@ export function resolveSurfacePlacementWithReason(raycaster: THREE.Raycaster, ro
       if (mode !== 'ground' && mode !== 'auto') return { placement: null, reason: PLACEMENT_REJECT_REASONS.modeMismatch }
       const targetId = object.userData.roomId ?? object.userData.terrainId ?? object.userData.pathId
       return placementAt(view, point, 'ground', terrain, targetId, heading)
+    }
+  }
+  if (!firstRejectReason && options.previewVoid && (mode === 'ground' || mode === 'auto')) {
+    const point = raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -view.floor.elevationMm / 1000),
+      new THREE.Vector3())
+    if (point) {
+      const candidate = placementAt(view, point, 'ground', undefined, undefined, heading)
+      if (candidate.placement) candidate.placement.void = true
+      return candidate
     }
   }
   return { placement: null, reason: firstRejectReason ?? PLACEMENT_REJECT_REASONS.outOfBounds }

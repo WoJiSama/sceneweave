@@ -17,6 +17,7 @@
     "bench:edit": "node tools/edit-latency.mjs",
     "bench:spatial": "node tools/spatial-benchmark.mjs",
     "bench:showcases": "node tools/flagship-benchmark.mjs",
+    "bench:opening": "node tools/opening-benchmark.mjs",
     "check:showcase-glb": "node tools/flagship-glb.mjs",
     "typecheck": "node tools/check-architecture.mjs && tsc -b",
     "check:architecture": "node tools/check-architecture.mjs",

@@ -1,6 +1,6 @@
 import { HalfFloatType, RGBAFormat, UnsignedByteType, WebGLRenderTarget, type WebGLRenderer } from 'three'
 import type { A4WarmupJob } from './a4-contract.js'
-import { collectPrograms, compileMaterials, initializePrograms, type Program } from './material-link.js'
+import { collectPrograms, compileMaterials, initializePrograms, waitForUploads, type Program } from './material-link.js'
 import { yieldToBrowser } from './build-steps.js'
 
 /** Submit each pass against its real framebuffer format. Snapshot all linked
@@ -29,11 +29,22 @@ export function warmA4Programs(renderer: WebGLRenderer, jobs: readonly A4WarmupJ
     const steps = initializePrograms(renderer, pending)
     const gl = renderer.getContext()
     try {
-      if (!parallel) await yieldToBrowser()
+      // KHR completion only covers the linked program. A first uniform
+      // lookup can still block on other queued pass and target setup.
+      for (const _step of waitForUploads(renderer)) {
+        if (signal?.aborted || gl.isContextLost()) return
+        await yieldToBrowser()
+      }
+      let start = performance.now()
       while (!signal?.aborted && !gl.isContextLost()) {
         const step = steps.next()
         if (step.done) return
-        if (step.value === 'frame') await yieldToBrowser()
+        // Several links may complete together. Querying all uniforms in
+        // one frame can monopolize it even with parallel shader compilation.
+        if (step.value === 'frame' || performance.now() - start >= 4) {
+          await yieldToBrowser()
+          start = performance.now()
+        }
       }
     } finally { steps.return() }
   }

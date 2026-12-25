@@ -5,6 +5,7 @@ import { filterWorldForAudience, parseWorldBlueprint, pointInPolygonMm, pointInR
 import type { Audience, BoundsMm, EmbeddedAssetV2, PointMm, WorldDocumentV2 } from '@sceneweave/core'
 import { assetDataId, readBinary } from './archive-io.js'
 import { getIncomingMapLinks, linkedSurvivingMap } from './home-index.js'
+import { readStoredProject } from './project-reader.js'
 
 export { getIncomingMapLinks } from './home-index.js'
 
@@ -289,7 +290,7 @@ async function persistProject(
   await discardUnusedAssets(db, previous?.assetKeys?.filter(key => !data.has(key)) ?? [])
 }
 
-async function restoreProject(row: ProjectRow | undefined, db: ProjectDatabase | undefined, id: string) {
+async function readProjectRow(row: ProjectRow | undefined, db: ProjectDatabase | undefined) {
   if (!row) return undefined
   let world = row.doc
   if (db && row.assetRefs?.length) {
@@ -305,7 +306,10 @@ async function restoreProject(row: ProjectRow | undefined, db: ProjectDatabase |
     }
     world = { ...world, assets }
   }
-  const doc = parseWorldBlueprint(world)
+  return world
+}
+
+function verifyProjectId(doc: WorldDocumentV2, id: string) {
   if (doc.id !== id) throw new Error('Saved project ID does not match its record')
   return doc
 }
@@ -376,10 +380,14 @@ export function createProjectStorage() {
 
   async function loadProject(id: string): Promise<WorldDocumentV2 | undefined> {
     const db = await getDatabase()
-    const doc = db
-      ? await db.transaction('r', [db.projects, db.assetData], async () => restoreProject(await db.projects.get(id), db, id))
-      : await restoreProject(memory.get(id), undefined, id)
-    if (doc) checkedMedia.set(doc, await snapshotMedia(doc))
+    // Read a consistent snapshot, then release the transaction before
+    // waiting for the worker to validate large terrain and object lists.
+    const world = db
+      ? await db.transaction('r', [db.projects, db.assetData], async () => readProjectRow(await db.projects.get(id), db))
+      : memory.get(id)?.doc
+    if (!world) return
+    const doc = verifyProjectId(db ? await readStoredProject(world) : parseWorldBlueprint(world), id)
+    checkedMedia.set(doc, await snapshotMedia(doc))
     return doc
   }
 
@@ -403,7 +411,10 @@ export function createProjectStorage() {
     return db.transaction('rw', [db.projects, db.mapSummaries, db.containers, db.assetData], async () => {
       if (containerId != null && !(await db.containers.get(containerId))) throw new Error('找不到目标工程或分组。')
       const [previous, previousSummary] = await Promise.all([db.projects.get(world.id), db.mapSummaries.get(world.id)])
-      if (expected !== undefined) verifyExpectedProject(await restoreProject(previous, db, world.id), expected)
+      if (expected !== undefined) {
+        const before = await readProjectRow(previous, db)
+        verifyExpectedProject(before && verifyProjectId(parseWorldBlueprint(before), world.id), expected)
+      }
       const summary = makeMapSummary(world, containerId === undefined ? previousSummary?.containerId ?? null : containerId)
       await persistProject(db, project, previous)
       await db.mapSummaries.put(summary)

@@ -1,4 +1,5 @@
 import earcut, { flatten } from 'earcut'
+import { finishTerrain } from './steps.js'
 import clipping, { type MultiPolygon, type Pair, type Polygon } from 'polygon-clipping'
 import type { BoundsMm, PointMm, WorldPointMm } from '@sceneweave/core'
 import type { GeologyFacetV2 } from './excavation-mesh.js'
@@ -90,7 +91,7 @@ type PlanFace = GeologyFacetV2 & { band?: ReadonlyMap<string, number> }
 const plans = new Map<string, readonly PlanFace[]>()
 const keyOf = (p: PointMm) => p.x + '/' + p.y
 
-function contourPlan(rings: readonly FluidRing[], stations: readonly number[], distance: (p: PointMm) => number, scope?: string) {
+function* contourPlan(rings: readonly FluidRing[], stations: readonly number[], distance: (p: PointMm) => number, scope?: string) {
   const signature = scope && JSON.stringify([scope, stations, rings.map(ring => ring.points)])
   const cached = signature && plans.get(signature)
   if (cached) {
@@ -133,7 +134,9 @@ function contourPlan(rings: readonly FluidRing[], stations: readonly number[], d
   let inner: MultiPolygon = [rings.map(ring => ring.points.map(({ x, y }) => [x, y]))]
   for (const d of stations) {
     if (!inner.length) break
+    yield
     const next = insetShape(inner, rings, d)
+    yield
     for (const poly of inner) {
       const intersection = next.length && clipping.intersection(poly, next)
       if (!intersection || !intersection.length) mesh(poly, true)
@@ -145,7 +148,7 @@ function contourPlan(rings: readonly FluidRing[], stations: readonly number[], d
 
   // Earcut can discard collinear boundary vertices on one side of a band.
   // Match the edges in plan before lifting, so both faces share every knot.
-  for (const _step of stitchFacets(planar, planar.length)) { /* Completed shell is atomic. */ }
+  yield* stitchFacets(planar, planar.length)
   if (signature && planar.length <= 4000) {
     if (plans.size >= 32) plans.delete(plans.keys().next().value!)
     plans.set(signature, planar)
@@ -317,7 +320,11 @@ function pinRoots(plan: readonly PlanFace[], roots: readonly IslandRoot[]) {
   return faces
 }
 
-export function buildFloatingShell({ rings, depth, extent, seed, profile, areaId, cacheScope, base, suspendedAt }: ShellShape): FloatingShell {
+export function buildFloatingShell(shape: ShellShape) {
+  return finishTerrain(buildFloatingShellSteps(shape))
+}
+
+export function* buildFloatingShellSteps({ rings, depth, extent, seed, profile, areaId, cacheScope, base, suspendedAt }: ShellShape): Generator<void, FloatingShell> {
   const morphology = islandMorphology(rings, seed)
   const shallow = morphology.shallowness(depth)
   // Adjacent bands have separate point objects. Intern the exact XY pair
@@ -347,7 +354,8 @@ export function buildFloatingShell({ rings, depth, extent, seed, profile, areaId
     return 1
   }
   const stations = [collar, ...bands.slice(0, -1).map(([t]) => extent * t)].filter((d, i) => !i || d > collar)
-  const original = contourPlan(rings, stations, p => knot(p).distance, cacheScope)
+  const original = yield* contourPlan(rings, stations, p => knot(p).distance, cacheScope)
+  yield
   const bevel = (d: number) => Math.min(1, d / collar) * Math.min(depth * .045, 420)
   function originalSlope({ x, y }: PointMm, t: number) {
     const lean = naturalNoise((x + y * .31) / 11300, (y - x * .18) / 7900, seed)
@@ -396,10 +404,13 @@ export function buildFloatingShell({ rings, depth, extent, seed, profile, areaId
     entry.vertex = { x, y, elevationMm }
     return entry.vertex
   }
-  const faces: GeologyFacetV2[] = plan.map(({ a, b, c }) => {
+  const faces: GeologyFacetV2[] = []
+  for (const { a, b, c } of plan) {
+    if (faces.length % 128 === 0) yield
     const p = { x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3 }
-    return { a: vertex(a), b: vertex(b), c: vertex(c), kind: suspendedAt(p) ? 'floating-rock' : 'rock', entityId: areaId }
-  })
+    faces.push({ a: vertex(a), b: vertex(b), c: vertex(c), kind: suspendedAt(p) ? 'floating-rock' : 'rock', entityId: areaId })
+  }
+  yield
   return improveBands(plan, faces, depth, base)
 }
 

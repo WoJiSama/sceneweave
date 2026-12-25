@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { expect, it, vi } from 'vitest'
 import { SceneAirEffects } from './air-effects.js'
 import { finishBuild } from './build-steps.js'
+import { BuildingPartLod } from './building-lod.js'
 import { CanopyDetails } from './canopy-details.js'
 import { opticalUniforms } from './medium-optics.js'
 import { MediumTransparency } from './medium-transparent.js'
@@ -279,6 +280,39 @@ it('collects both final shader keys when pack array assembly splits equivalent m
     for (const texture of textures) texture.dispose()
     geometry.dispose()
     owner.dispose()
+  }
+})
+
+it('links hidden facade instances and their near-only shadow without switching LOD', () => {
+  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera()
+  const sun = new THREE.DirectionalLight(), facade = new THREE.Group()
+  sun.castShadow = true
+  scene.add(sun, facade)
+  const leaf = new THREE.InstancedMesh(new THREE.OctahedronGeometry(), new THREE.MeshStandardMaterial(), 3)
+  facade.add(leaf)
+  new BuildingPartLod().add(leaf, undefined, true)
+  leaf.visible = false
+  const compiled: THREE.Material[] = []
+  const renderer = {
+    shadowMap: { enabled: true, type: THREE.PCFShadowMap }, extensions: { has: () => false },
+    getViewport: (v: THREE.Vector4) => v, getRenderTarget: () => null, setRenderTarget() {},
+    getContext: () => ({ flush() {} }),
+    compile: (stage: THREE.Scene) => stage.traverse(node => {
+      if (node instanceof THREE.InstancedMesh && !node.instanceColor) compiled.push(node.material)
+    }),
+  } as unknown as THREE.WebGLRenderer
+  try {
+    finishBuild(warmViewport(renderer, scene, camera, true, { spatial: true, residentSources: [facade], programsOnly: true }))
+    expect(compiled).toContain(leaf.material)
+    expect(compiled.find(m => m instanceof THREE.MeshDepthMaterial)?.side).toBe(THREE.BackSide)
+    expect(leaf.visible).toBe(false)
+    expect(leaf.castShadow).toBe(false)
+    expect(leaf.parent).toBe(facade)
+  } finally {
+    leaf.dispose()
+    leaf.geometry.dispose()
+    leaf.material.dispose()
+    sun.dispose()
   }
 })
 

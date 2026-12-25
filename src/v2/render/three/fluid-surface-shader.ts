@@ -195,7 +195,7 @@ normal = normalize(mat3(viewMatrix) * fWorldNormal);
 `
 
 export const fluidFragmentColor = /* glsl */ `
-vec3 fView = normalize(cameraPosition - vFluidWorld);
+vec3 fView = isOrthographic ? vec3(viewMatrix[0][2], viewMatrix[1][2], viewMatrix[2][2]) : normalize(cameraPosition - vFluidWorld);
 // Keep the captured scene in its original light. Only the liquid, foam, and sky pick up this surface's lighting.
 vec3 fBase = max(diffuseColor.rgb, vec3(0.006));
 vec3 fDirect = reflectedLight.directDiffuse / fBase;

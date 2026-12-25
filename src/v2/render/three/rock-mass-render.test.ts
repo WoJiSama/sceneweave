@@ -77,8 +77,8 @@ function mountedSlot(view: WorldViewV2, tracker: ResourceTracker) {
 
 function buildTestEngine() {
   let animate: FrameRequestCallback
-  const browser = { devicePixelRatio: 1, requestAnimationFrame: (fn: FrameRequestCallback) => { animate = fn; return 1 },
-    cancelAnimationFrame: vi.fn() }
+  const browser = Object.assign(new EventTarget(), { devicePixelRatio: 1, requestAnimationFrame: (fn: FrameRequestCallback) => { animate = fn; return 1 },
+    cancelAnimationFrame: vi.fn() })
   const ownerDocument = Object.assign(new EventTarget(), { defaultView: browser })
   const domElement = Object.assign(new EventTarget(), { ownerDocument,
     style: { filter: '', touchAction: '' }, width: 800, height: 600, remove: vi.fn(),

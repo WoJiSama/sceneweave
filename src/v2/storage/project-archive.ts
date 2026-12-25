@@ -52,5 +52,7 @@ export function importProjectArchiveV2(bytes: Uint8Array): WorldDocumentV2 {
     files.delete(entry)
   }
   if (files.size) throw new Error('Project archive contains unreferenced asset entries')
-  return parseWorldBlueprint(doc)
+  // The schema already owns and validated the whole document. The only
+  // additions are canonical URLs constructed here from verified bytes.
+  return doc
 }

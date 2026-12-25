@@ -50,6 +50,37 @@
 .sw-viewport-pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
 .sw-viewport-3d { background: radial-gradient(ellipse at 48% 42%, var(--sw-panel), var(--sw-bg) 76%); }
 .sw-viewport-3d[hidden] { display: none; }
+.sw-viewport-3d[data-projection="ortho-plan"] {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.sw-viewport-2d[data-plan-quality^="ortho-"] { z-index: 1; }
+.sw-viewport-2d[data-plan-quality^="ortho-"] .sw-canvas2d { background: transparent; }
+.sw-ws-rail .sw-plan-quality { width: 8em; }
+.sw-support-list { max-height: 36vh; overflow: auto; border-left: 3px solid #d99426; padding-left: 8px; }
+.sw-support-list > div { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+.sw-support-list > div > span { flex-basis: 100%; }
+.sw-workspace .sw-support-count, .sw-support-reason {
+  position: absolute;
+  z-index: 5;
+  left: 50%;
+  top: calc(var(--sw-top, 60px) + 12px);
+  transform: translateX(-50%);
+  color: #6c4302;
+  border: 1px solid #d99426;
+  border-radius: 12px;
+  background: #fff0c3;
+  font-size: 13px;
+  padding: 6px 12px;
+}
+.sw-support-reason {
+  pointer-events: none;
+  top: calc(var(--sw-top, 60px) + 56px);
+  color: #a51919;
+  border-color: #da4940;
+  background: #fff3f0;
+}
 /* Keep the plan and its hit targets stationary until the first 3D frame.
    Size the hidden canvas for its final pane without displacing the plan. */
 .sw-workspace[data-opening] .sw-viewport-3d {

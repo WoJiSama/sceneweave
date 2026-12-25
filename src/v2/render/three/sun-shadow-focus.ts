@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { passBudget } from './adaptive-quality.js'
 import { movingMergeMembers, type MergeMember } from './merged-prop-mesh.js'
@@ -317,7 +318,7 @@ export class SunShadowFocus {
       new THREE.Vector3(left, bottom, -far - depthPadding), new THREE.Vector3(right, top, -near + depthPadding))
   }
 
-  private visibleReceivers(camera: THREE.PerspectiveCamera, light: THREE.OrthographicCamera, sceneBounds?: THREE.Box3, fogFar?: number) {
+  private visibleReceivers(camera: RenderCamera, light: THREE.OrthographicCamera, sceneBounds?: THREE.Box3, fogFar?: number) {
     camera.updateWorldMatrix(true, false)
     const clip = this.viewClip.copy(camera.matrixWorldInverse)
     if (sceneBounds) setClipBox(this.sceneCorners, this.scenePlanes, sceneBounds.min, sceneBounds.max)
@@ -351,7 +352,7 @@ export class SunShadowFocus {
     return this.receivers
   }
 
-  private extent(camera: THREE.PerspectiveCamera, light: THREE.OrthographicCamera, sceneBounds?: THREE.Box3, fogFar?: number) {
+  private extent(camera: RenderCamera, light: THREE.OrthographicCamera, sceneBounds?: THREE.Box3, fogFar?: number) {
     const visible = this.visibleReceivers(camera, light, sceneBounds, fogFar)
     if (visible.isEmpty() || !Number.isFinite(area(visible))) return this.overview
     // Leave room for shadow filtering and keep the same frame through small camera motions.
@@ -369,7 +370,7 @@ export class SunShadowFocus {
     return this.focus.copy(candidate)
   }
 
-  update(camera: THREE.PerspectiveCamera, light: THREE.OrthographicCamera, enabled: boolean, sceneBounds?: THREE.Box3, fogFar?: number): boolean {
+  update(camera: RenderCamera, light: THREE.OrthographicCamera, enabled: boolean, sceneBounds?: THREE.Box3, fogFar?: number): boolean {
     if (this.overview.isEmpty()) return false
     const extent = enabled ? this.extent(camera, light, sceneBounds, fogFar) : this.overview
     if (light.left === extent.min.x && light.right === extent.max.x && light.bottom === extent.min.y && light.top === extent.max.y) return false

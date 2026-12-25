@@ -4,6 +4,7 @@ import {
 } from 'lucide-react'
 import type { Audience, CameraViewpointV2, FloorCompositionV2, Id, RoofMode } from '@sceneweave/core'
 import type { StudioViewMode } from '../studio-types.js'
+import { planQualities, type PlanQuality } from '../viewport-preferences.js'
 
 export type ActiveViewport = Exclude<StudioViewMode, 'split'>
 
@@ -21,6 +22,8 @@ export interface ViewportRailProps {
   onRoofModeChange: (mode: RoofMode) => void
   onFit: (viewport: ActiveViewport) => void
   onZoom: (factor: number) => void
+  planQuality?: PlanQuality
+  onPlanQualityChange?: (quality: PlanQuality) => void
   showGrid: boolean
   onGridChange: (show: boolean) => void
   planRoofs: boolean
@@ -49,7 +52,7 @@ const roofModes = [['exterior', '带顶'], ['cutaway', '剖切'], ['floor', '分
 const compositions = [['single', '单层'], ['xray', '叠层透视'], ['world', '天地同显']] as const
 
 export function ViewportRail(props: ViewportRailProps) {
-  const { roofMode, onRoofModeChange, showGrid, showClearance, animateMap } = props
+  const { viewMode, roofMode, onRoofModeChange, showGrid, showClearance, animateMap } = props
   const viewport = resolveActiveViewport(props.viewMode, props.activeViewport)
   const viewpoints = props.audience === 'player' ? props.viewpoints.filter(v => v.visibility === 'public') : props.viewpoints
   const [expanded, setExpanded] = useState(false)
@@ -81,6 +84,13 @@ export function ViewportRail(props: ViewportRailProps) {
     </button>
     <div className="sw-ws-rail-body" id={controlsId}>
       {viewport === '2d' ? <div className="sw-ws-rail-controls" role="group" aria-label="2D 视口">
+        {props.onPlanQualityChange && <select className="sw-ws-story sw-plan-quality" aria-label="2D 画质"
+          value={viewMode === 'split' ? 'vector' : props.planQuality}
+          title={viewMode === 'split' ? '分屏使用矢量底图，切回平面恢复俯视画质' : '2D 画质'}
+          disabled={viewMode === 'split'}
+          onChange={event => props.onPlanQualityChange?.(event.currentTarget.value as PlanQuality)}>
+          {Object.entries(planQualities).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>}
         <button type="button" className="sw-ws-button" aria-label="放大" title="放大" onClick={() => props.onZoom(1.2)}>
           <Plus size={17} aria-hidden="true" />
         </button>
@@ -94,7 +104,16 @@ export function ViewportRail(props: ViewportRailProps) {
           aria-pressed={showGrid} onClick={() => props.onGridChange(!showGrid)}>
           <Grid2X2 size={15} aria-hidden="true" />格线
         </button>
-        {props.planRoofs && <button type="button" className="sw-ws-button" aria-pressed={roofMode === 'exterior'}
+        {viewMode === '2d' && props.planQuality && props.planQuality !== 'vector' ? <>
+          <select className="sw-ws-story" aria-label="俯视屋顶" value={roofMode}
+            onChange={event => onRoofModeChange(event.currentTarget.value as RoofMode)}>
+            {roofModes.map(([mode, label]) => <option value={mode} key={mode}>{label}</option>)}
+          </select>
+          {props.floorCount > 1 && <select className="sw-ws-story" aria-label="俯视楼层组合" value={props.composition}
+            onChange={event => props.onCompositionChange(event.currentTarget.value as FloorCompositionV2)}>
+            {compositions.map(([mode, label]) => <option value={mode} key={mode}>{label}</option>)}
+          </select>}
+        </> : props.planRoofs && <button type="button" className="sw-ws-button" aria-pressed={roofMode === 'exterior'}
           aria-label={roofMode === 'exterior' ? '剖切屋顶' : '显示屋顶'}
           onClick={() => onRoofModeChange(roofMode === 'exterior' ? 'cutaway' : 'exterior')}>
           <House size={15} aria-hidden="true" />屋顶

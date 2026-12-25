@@ -6,7 +6,8 @@ import {
 import { fluidRing, padBounds, pointBounds, spatialIndex, type FluidRing } from './fluid-geometry.js'
 import { naturalNoise } from './natural-noise.js'
 import { decodeHeightfieldRle } from './heightfield.js'
-import { buildFloatingShell, type FloatingShell } from './floating-shell.js'
+import { buildFloatingShellSteps, type FloatingShell } from './floating-shell.js'
+import { finishTerrain } from './steps.js'
 
 export interface GroundPatch {
   rings: FluidRing[]
@@ -20,7 +21,7 @@ export interface GroundPatch {
   /** Sample only at grid stations. Between them both collision and render
    * interpolate the same triangular underside, including through tunnels. */
   baseAtVertex(p: PointMm, top: number, marginMm: number): number
-  contour(top: (p: PointMm) => number): FloatingShell
+  contour(top: (p: PointMm) => number): Generator<void, FloatingShell>
 }
 
 export type SupportLevel = (p: PointMm, elevationMm: number, marginMm?: number) => number | undefined
@@ -172,7 +173,7 @@ function patch(rings: FluidRing[], areaId: string | undefined, support: GroundSu
       // Thin, full-depth and fitted probes at one knot differ only in
       // thickness. Its terrain and supporting deck stay fixed throughout.
       let last: PointMm | undefined, surface: number, level: number | undefined
-      return buildFloatingShell({ rings, depth, extent: inset, areaId, seed, cacheScope: scope,
+      return buildFloatingShellSteps({ rings, depth, extent: inset, areaId, seed, cacheScope: scope,
         profile: 'profile' in support ? support.profile : undefined,
         base(p, thickness) {
           if (last !== p) {
@@ -188,11 +189,15 @@ function patch(rings: FluidRing[], areaId: string | undefined, support: GroundSu
   }
 }
 
-export function prepareShell(patch: GroundPatch, top: (p: PointMm) => number, preserveLegacy = false): FloatingShell | undefined {
+export function prepareShell(...args: Parameters<typeof prepareShellSteps>) {
+  return finishTerrain(prepareShellSteps(...args))
+}
+
+export function* prepareShellSteps(patch: GroundPatch, top: (p: PointMm) => number, preserveLegacy = false) {
   const { support } = patch
   if (support.mode !== 'auto' && support.mode !== 'floating') return
   if (support.shell === 'legacy' || preserveLegacy && support.shell !== 'contour') return
-  return patch.contour(top)
+  return yield* patch.contour(top)
 }
 
 function sculptedPatches(view: WorldViewV2, below: SupportLevel, scope: string) {

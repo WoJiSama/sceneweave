@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { createBlankWorld, filterWorldForAudience, type PointMm } from '@sceneweave/core'
 import { fluidRing } from './fluid-geometry.js'
 import { floatingClearanceRisk, prepareShell, type GroundPatch } from './floating.js'
-import { buildFloatingShell } from './floating-shell.js'
+import { buildFloatingShell, buildFloatingShellSteps } from './floating-shell.js'
 import { islandMorphology } from './island-morphology.js'
 import { normalOf } from './escarpment.js'
 import { prepareCavity, prepareHost } from './excavation.js'
@@ -226,7 +226,7 @@ describe('contour-aligned floating rock', () => {
 
   it('protects legacy clearances and resamples new elevation against the cached plan', () => {
     const outer = rect(0, 0, 18000, 12000)
-    const contour = (top: (p: PointMm) => number) => buildFloatingShell({
+    const contour = (top: (p: PointMm) => number) => buildFloatingShellSteps({
       rings: [outer], depth: 8000, extent: 3800, seed: 9, cacheScope: 'test/gm/upper',
       base: (p, thickness) => top(p) - thickness, suspendedAt: () => true,
     })

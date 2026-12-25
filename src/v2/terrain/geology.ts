@@ -4,7 +4,8 @@ import {
   type SpatialQueryOptionsV2, type SpatialSurfaceHitV2, type SpatialTraceHitV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
 import { stitchFacets } from './excavation-weld.js'
-import { gridCell, islandContacts, prepareCavity, prepareHost, type Host } from './excavation.js'
+import { gridCell, islandContacts, prepareCavity, prepareHostSteps, type Host } from './excavation.js'
+import { finishTerrain } from './steps.js'
 import { appendCell, bakeTile, facetNormal, tileExtents, type GeologyFacetV2, type GeologyTileV2, type TileExtent } from './excavation-mesh.js'
 import { floatingClearanceRisk, roofSupport } from './floating.js'
 import { overlaps, padBounds, pointBounds, segmentBounds, spatialIndex, type SpatialIndex } from './fluid-geometry.js'
@@ -246,6 +247,10 @@ function* cachedTile(host: Host, view: WorldViewV2, extent: TileExtent) {
 }
 
 export function compileGeology(scene: ProjectedScene): GeologyV2 {
+  return finishTerrain(compileGeologySteps(scene))
+}
+
+export function* compileGeologySteps(scene: ProjectedScene): Generator<void, GeologyV2> {
   const previous = compiled.get(scene)
   if (previous) return previous
   const { sourceId, audience } = scene.floors[0] ?? {}
@@ -267,7 +272,7 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
   for (const view of ordered) {
     if (view.floor.terrainDomain === 'none') continue
     const beneath = [...hosts.values()].filter(h => h.floor.elevationMm < view.floor.elevationMm)
-    const host = prepareHost(view, cavities, (p, top, margin) => {
+    const host = yield* prepareHostSteps(view, cavities, (p, top, margin) => {
       let support = decks?.(p, top, margin)
       for (const lower of beneath) {
         if (!lower.patchy && !lower.cuts.length && !lower.relief.panels.length) {
@@ -286,7 +291,10 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
       || ordered.some(v => v.rooms.some(r => overlaps(footprint(r.polygonMm), bounds))))
     hosts.set(view.floor.id, host)
     tilesByHost.set(view.floor.id, new Map())
+    yield
   }
+  const ready = compiled.get(scene)
+  if (ready) return ready
 
   // Geometry sharing depends on the final shell decision. Moving an object
   // with ample overhead clearance must not rebuild a multi-floor island.
@@ -496,11 +504,19 @@ export function compileGeology(scene: ProjectedScene): GeologyV2 {
 /** Project once, after audience filtering. Neither the document nor its
  * shared rooms/walls are changed, including when the terrain host is hidden. */
 export function resolveSupportedFloors(scene: AudienceSceneV2): AudienceSceneV2 {
+  return finishTerrain(resolveSupportedFloorSteps(scene))
+}
+
+export function* resolveSupportedFloorSteps(scene: AudienceSceneV2): Generator<void, AudienceSceneV2> {
   const prior = supported.get(scene)
   if (prior) return prior
   if (!scene.floors.some(v => v.floor.surfaceHostFloorId || v.rooms.some(room => room.spaceId || room.supportElevationMm !== undefined))) return scene
-  const source = compileGeology(scene)
-  const result = { ...scene, floors: scene.floors.map(view => projectSupportedView(view, source)) }
+  const source = yield* compileGeologySteps(scene)
+  const floors: WorldViewV2[] = []
+  for (const view of scene.floors) floors.push(yield* projectSupportedView(view, source))
+  const ready = supported.get(scene)
+  if (ready) return ready
+  const result = { ...scene, floors }
   // Foundation projection also creates new arrays when every lift is zero.
   // In that case the source already owns the exact fitted shells and panels.
   if (sameJsonValue(scene.floors, result.floors)) {

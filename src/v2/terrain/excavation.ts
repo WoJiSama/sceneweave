@@ -6,8 +6,10 @@ import {
 import { terrainRange } from './analysis.js'
 import { fluidRing, overlaps, pointBounds, spatialIndex } from './fluid-geometry.js'
 import type { GeologyFacetV2 } from './excavation-mesh.js'
-import { escarpmentPanels, heightOn, normalOf, triangleBounds } from './escarpment.js'
-import { groundPatches, prepareShell, type GroundPatch, type SupportLevel } from './floating.js'
+import { escarpmentPanelSteps, heightOn, normalOf, triangleBounds } from './escarpment.js'
+import { groundPatches, prepareShellSteps, type GroundPatch, type SupportLevel } from './floating.js'
+import { finishTerrain } from './steps.js'
+import { gradeGeologicalShore } from './geological-shore.js'
 import type { FloatingShell } from './floating-shell.js'
 import type { GeologyV2 } from './geology.js'
 
@@ -203,7 +205,11 @@ function incline(point: PointMm, height: Height, sign: number): SpatialNormalV2 
   return { x: dx * s, y: dy * s, z: s }
 }
 
-export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: SupportLevel, legacySupportRisk?: (b: BoundsMm, minimum: number, maximum: number) => boolean) {
+export function prepareHost(...args: Parameters<typeof prepareHostSteps>) {
+  return finishTerrain(prepareHostSteps(...args))
+}
+
+export function* prepareHostSteps(view: WorldViewV2, cavities: Cavity[], below: SupportLevel, legacySupportRisk?: (b: BoundsMm, minimum: number, maximum: number) => boolean) {
   const { floor, boundsMm } = view
   const patchy = floor.terrainDomain === 'patches'
   const patches = patchy ? groundPatches(view, below) : []
@@ -217,11 +223,13 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
       ? { ...area, elevationMm: Math.min(area.elevationMm, getFluidSurfaceElevationMm(view, area) - resolveFluidSettings(area).depthMm) }
       : area)
   const sample = createGroundSamplerMm({ ...view, rooms, terrainAreas })
-  const grid = heightGrid(view, sample)
+  const shore = patchy ? undefined : gradeGeologicalShore({ ...view, rooms, terrainAreas }, sample)
+  const grid = heightGrid(view, shore?.ground ?? sample)
   const cliffs = (view.escarpments ?? []).filter(c => c.floorId === floor.id &&
     (view.audience !== 'player' || c.visibility === 'public') && !isLayerHidden(view.layers, c.layerId))
   const supported = patchy ? cliffs.filter(c => patches.some(p => c.spaceId && p.sourceAreaIds?.includes(c.spaceId))) : cliffs
-  const relief = escarpmentPanels(supported, grid.level)
+  yield
+  const relief = yield* escarpmentPanelSteps(supported, grid.level)
   const { min, max } = terrainRange(floor.heightfield)
   let lowBed = floor.elevationMm + min, highBed = floor.elevationMm + max
   for (const a of [...rooms, ...terrainAreas]) {
@@ -233,7 +241,8 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
     // Only new shells or safe old islands opt into a change of physical shape.
     const b = patch.rings[0].bounds
     const risk = cavityIndex.search(b, () => true) || legacySupportRisk?.(b, lowBed - patch.maxDepthMm, highBed)
-    const shell = prepareShell(patch, grid.level, risk)
+    const shell = yield* prepareShellSteps(patch, grid.level, risk)
+    yield
     if (shell) patch.shell = fitShellUnderSurface(shell, grid, patch.maxDepthMm, below, free)
   }
 
@@ -397,6 +406,6 @@ export function prepareHost(view: WorldViewV2, cavities: Cavity[], below: Suppor
   function intersectsCavity(bounds: BoundsMm) {
     return cavityIndex.search(bounds, () => true)
   }
-  return { floor, boundsMm, low, high, grid, relief, broad, broadIndex, intact, column, excavate, cuts, patches, patchy, sample,
+  return { floor, boundsMm, low, high, grid, relief, broad, broadIndex, intact, column, excavate, cuts, patches, patchy, sample, shore,
     intervals, surface, candidates, contact, patchAt, intersectsCavity }
 }

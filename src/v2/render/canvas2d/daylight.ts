@@ -65,14 +65,18 @@ function shadeTile(doc: Document) {
   return tile
 }
 
-function cloudTile(doc: Document) {
+export function hasCloudTile(doc: Document) { return skies.has(doc) }
+
+export function prepareCloudTile(doc: Document, samples?: Uint8Array) {
   const previous = skies.get(doc)
   if (previous) return previous
   const tile = doc.createElement('canvas')
   tile.width = tile.height = cloudSize
-  const ctx = tile.getContext('2d', { willReadFrequently: true })!
+  // This tile is written once and then sampled on every animated frame.
+  // A CPU-backed repeat pattern can force the entire destination off the GPU.
+  const ctx = tile.getContext('2d')!
   const pixels = ctx.createImageData(cloudSize, cloudSize)
-  const density = cloudDensity()
+  const density = samples ?? cloudDensity()
   for (let i = 0; i < density.length; i++) {
     const k = i * 4
     pixels.data[k] = 29
@@ -87,13 +91,14 @@ function cloudTile(doc: Document) {
 
 /** Outdoor light is cast before room floors, grid, objects, masks and handles. */
 export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly PropV2[], visible: BoundsMm,
-  settings: ReturnType<typeof resolveVisuals>, pixel: number, crowns?: ReadonlyMap<PropV2, CrownMotion>) {
+  settings: ReturnType<typeof resolveVisuals>, pixel: number, crowns?: ReadonlyMap<PropV2, CrownMotion>, preparing = false) {
   const sun = mapLight(view.environment, settings.light)
   const grass = view.floor.nature?.enabled === false ? undefined : view.floor.nature?.grass
   const density = settings.light.canopy / 100
   const trees = density && sun.opacity ? props.filter(isWindTree) : []
-  const cloud = settings.air.clouds && settings.light.sun && ctx.canvas?.ownerDocument
-    ? cloudTile(ctx.canvas.ownerDocument) : undefined
+  const doc = ctx.canvas?.ownerDocument
+  const cloud = settings.air.clouds && settings.light.sun && doc && (!preparing || hasCloudTile(doc))
+    ? ctx.createPattern(prepareCloudTile(doc), 'repeat') : undefined
   if (!cloud && !trees.length) return
   const overview = !crowns?.size && trees.length >= 256 && trees.every(p =>
     Math.max(p.sizeMm.width, p.sizeMm.depth) * (p.scale ?? 1) <= pixel * 18)
@@ -123,15 +128,10 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
       const ox = shift.x + span * Math.floor((visible.x - shift.x) / span)
       const oy = shift.y + span * Math.floor((visible.y - shift.y) / span)
       ctx.globalAlpha = settings.air.clouds * 0.0032 * Math.min(1, settings.light.sun / 100)
-      const pattern = ctx.createPattern(cloud, 'repeat')
-      if (pattern) {
-        ctx.save()
-        ctx.translate(ox, oy)
-        ctx.scale(span / cloudSize, span / cloudSize)
-        ctx.fillStyle = pattern
-        ctx.fillRect(0, 0, (visible.width / span + 1) * cloudSize, (visible.height / span + 1) * cloudSize)
-        ctx.restore()
-      }
+      ctx.translate(ox, oy)
+      ctx.scale(span / cloudSize, span / cloudSize)
+      ctx.fillStyle = cloud
+      ctx.fillRect(0, 0, (visible.width / span + 1) * cloudSize, (visible.height / span + 1) * cloudSize)
     }
     ctx.restore()
     project(live, time)

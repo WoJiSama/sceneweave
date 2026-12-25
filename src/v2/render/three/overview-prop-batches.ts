@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { plainLampShader } from './lamp-shadows.js'
 import { TreeShadowDepth } from './tree-shadow.js'
@@ -93,13 +94,14 @@ function isOverviewTemplate(object: THREE.Object3D): object is Template {
     && !Object.values(material).some(value => value instanceof THREE.Texture) && !requiresOriginalDraw(material)
 }
 
-function projectedDiameter(layout: Layout, camera: THREE.PerspectiveCamera, viewportHeight: number): number {
+function projectedDiameter(layout: Layout, camera: RenderCamera, viewportHeight: number): number {
   const { bounds: { min, max }, maxDiameter } = layout
   const view = camera.matrixWorldInverse.elements
   const nearest = -(view[2] * (view[2] < 0 ? min.x : max.x)
     + view[6] * (view[6] < 0 ? min.y : max.y) + view[10] * (view[10] < 0 ? min.z : max.z) + view[14])
   if (!(nearest > camera.near)) return Infinity
   const projection = camera.projectionMatrix.elements
+  if (camera instanceof THREE.OrthographicCamera) return maxDiameter * Math.abs(projection[5]) * viewportHeight / 2
   // The near edge of the entire layout controls the swap. Account for perspective at the screen edge.
   const screenEdge = Math.hypot(1, (1 + Math.abs(projection[8])) / projection[0], (1 + Math.abs(projection[9])) / projection[5])
   return maxDiameter * Math.abs(projection[5]) * viewportHeight * screenEdge / (2 * nearest)
@@ -161,7 +163,7 @@ export class OverviewPropBatches {
   }
 
   /** Run the interactive draw with simplified props when every source is small enough on screen. */
-  renderIfDistant(camera: THREE.PerspectiveCamera, viewportHeight: number, draw: () => void): boolean {
+  renderIfDistant(camera: RenderCamera, viewportHeight: number, draw: () => void): boolean {
     if (this.invalid || (!this.models && !this.resolvePack) || !(viewportHeight > 0) || !Number.isFinite(viewportHeight)
       || !this.group.parent || !this.root.visible || this.root.renderOrder !== 0) return false
     if (this.layout === undefined) this.layout = this.collectLayout()

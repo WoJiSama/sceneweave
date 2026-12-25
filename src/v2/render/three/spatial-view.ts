@@ -288,7 +288,7 @@ export class OrbitBoundary {
 
   reset() { this.valid = false }
 
-  constrain(position: THREE.Vector3, target: THREE.Vector3, query: SpatialQueryV2, top: number) {
+  constrain(position: THREE.Vector3, target: THREE.Vector3, query: SpatialQueryV2, top: number, orbiting = false) {
     if (this.valid && this.eye.distanceToSquared(position) < 1e-12 && this.aim.distanceToSquared(target) < 1e-12) return
     const b = query.boundsMm
     const left = b.x / 1000, front = b.y / 1000
@@ -304,8 +304,16 @@ export class OrbitBoundary {
     const distance = position.distanceTo(target)
     const apron = Math.max(0, distance - extent * .38) * 1.5
       * THREE.MathUtils.smoothstep(position.y - target.y, 0, Math.max(1, extent * .25))
-    position.x = soften(position.x, this.valid ? this.eye.x : position.x, left - apron, right + apron)
-    position.z = soften(position.z, this.valid ? this.eye.z : position.z, front - apron, back + apron)
+    // Let the orbit arm sweep outside the footprint. The target still stays
+    // on the map, and the swept eye slides against solid surfaces.
+    if (!orbiting) {
+      // Preserve room for an arm which a preceding rotation took outside.
+      const margin = this.valid ? this.eye.distanceTo(this.aim) : 0
+      const wasOutside = this.valid && (this.eye.x < left || this.eye.x > right || this.eye.z < front || this.eye.z > back)
+      const limit = wasOutside ? Math.max(apron, margin) : apron
+      position.x = soften(position.x, this.valid ? this.eye.x : position.x, left - limit, right + limit)
+      position.z = soften(position.z, this.valid ? this.eye.z : position.z, front - limit, back + limit)
+    }
     if (this.valid && Math.min(position.y, this.eye.y) < top + 1) this.slide(position, query)
     if (position.y < top + 1) {
       // Only raise the eye to a nearby floor. Do not snap to the top of

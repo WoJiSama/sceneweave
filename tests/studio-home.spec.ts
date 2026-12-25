@@ -362,6 +362,41 @@ test('imports a PNG from Token home and routes an imported map to its editor', a
   await expect(page.getByRole('region', { name: '本地工程库' }).getByRole('heading', { name })).toHaveCount(0)
 })
 
+test('prepares an imported heightfield and its stored copy off the main thread without a showcase', async ({ page }) => {
+  const doc = createBlankWorld({ name: '自建潮汐谷', widthMm: 64000, heightMm: 64000 })
+  doc.relations = { enabled: false, spatialVersion: 2 }
+  doc.environment.globalWaterLevelMm = 0
+  doc.floors[0].heightfield = {
+    originMm: { x: 0, y: 0 }, cellSizeMm: 500, cols: 129, rows: 129,
+    rleMm: Array.from({ length: 129 ** 2 }, (_, i) => [1, (i % 129 - 64) * 35]).flat(),
+  }
+  const workers: string[] = []
+  const errors: string[] = []
+  page.on('worker', worker => workers.push(worker.url()))
+  page.on('pageerror', error => errors.push(error.message))
+  const requests = requestsFrom(page)
+  const checkReady = async () => {
+    await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue(doc.name)
+    await expect(page.locator('.sw-canvas2d:not([data-refining])')).toBeVisible()
+    await expect.poll(() => workers).toEqual(expect.arrayContaining([
+      expect.stringContaining('project-reader.worker'), expect.stringContaining('plan-ground.worker'),
+    ]))
+  }
+  await page.goto('./')
+  await page.getByLabel('选择要导入的地图或工程').setInputFiles({
+    name: 'valley.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(doc)),
+  })
+  await checkReady()
+  await page.getByRole('button', { name: '首页', exact: true }).click()
+  await expect(page.locator('.sw-project-row')).toContainText(doc.name)
+  await page.reload()
+  workers.length = 0
+  await page.locator('.sw-project-row').getByRole('button', { name: '继续编辑' }).click()
+  await checkReady()
+  expect(requests.filter(path => heavyAssets.test(path))).toEqual([])
+  expect(errors).toEqual([])
+})
+
 test('starts from either home image picker, offers the inn practice, and resumes on the first mobile screen', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('./')

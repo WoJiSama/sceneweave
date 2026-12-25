@@ -97,7 +97,7 @@ function candidatePairs(view: WorldViewV2, ground: (p: PointMm) => number, autom
   for (const prop of stable) {
     const kind = propModuleKind(prop)
     if (!prop.bakedJoinGroup && (!automatic || prop.autoJoin === false)) continue
-    if (!kind || isMountablePropModule(kind) || prop.floorId !== view.floor.id || !acceptsPropRelationGeometry(prop)) continue
+    if (prop.airborne || !kind || isMountablePropModule(kind) || prop.floorId !== view.floor.id || !acceptsPropRelationGeometry(prop)) continue
     if (view.audience === 'player' && prop.visibility !== 'public') continue
     const terrain = prop.roomId ? 0 : ground(prop.positionMm) - view.floor.elevationMm
     for (const port of endpoints(prop, kind, prop.elevationMm + terrain)) {

@@ -20,15 +20,26 @@ try {
     const page = await browser.newPage({ viewport })
     try {
       const errors = []
+      await page.addInitScript(() => localStorage.setItem('sceneweave-v2-three-quality', 'high'))
       page.on('pageerror', error => errors.push(error.message))
       page.on('console', msg => {
         if (msg.type() === 'error' && !msg.location().url.endsWith('.webp')) errors.push(msg.text())
       })
       await page.goto(server.resolvedUrls.local[0])
       await page.locator(`[data-${plan ? 'showcase' : 'open-3d'}="${key}"]`).click()
-      const canvas = page.locator(plan ? '.sw-canvas2d' : '.sw-viewport-3d[data-preparing="false"] .sw-three-host canvas')
+      if (plan) {
+        await page.getByLabel('2D 画质', { exact: true }).selectOption('ortho-high')
+        await page.locator('[data-plan-quality="ortho-high"]').waitFor({ timeout: 90_000 })
+      }
+      const canvas = page.locator('.sw-viewport-3d[data-preparing="false"] .sw-three-host canvas')
       await canvas.waitFor({ timeout: 90_000 })
-      if (!plan) await page.waitForFunction(() => window.__sceneweave3dMetrics?.().frame >= 8)
+      await page.waitForFunction(() => {
+        const m = window.__sceneweave3dMetrics?.()
+        return m?.frame >= 8 && !m.refining && m.effects.performance.level === 0
+      })
+      await page.evaluate(() => document.activeElement?.blur())
+      await page.keyboard.press('h')
+      await page.locator('.sw-workspace[data-clean="true"]').waitFor()
       await page.evaluate(() => document.fonts.ready)
       await page.mouse.move(0, 0)
       await page.waitForTimeout(750)
@@ -42,6 +53,11 @@ try {
         const w = plan ? (source.height - 48) * 104 / 88 : source.width
         const h = plan ? w * height / width : source.height
         ctx.drawImage(source, (source.width - w) / 2, plan ? 24 : 0, w, h, 0, 0, width, height)
+        if (plan) {
+          const overlay = document.querySelector('[data-plan-quality="ortho-high"] .sw-canvas2d')
+          const sx = overlay.width / source.width, sy = overlay.height / source.height
+          ctx.drawImage(overlay, (source.width - w) / 2 * sx, 24 * sy, w * sx, h * sy, 0, 0, width, height)
+        }
         if (!ctx.getImageData(0, 0, width, height).data.some(pixel => pixel > 0)) throw Error('Empty canvas')
         let quality = thumb ? .92 : .91
         let data
@@ -69,6 +85,7 @@ try {
     total += await capture(item.key, 'thumbs/' + item.thumb, 640, 480)
   }
   assert(total < 180_000, 'Thumbnails exceed the home page budget')
+  console.log('Thumbnails:', total, 'bytes')
   for (const [name, bytes] of files) await writeFile(home + name, bytes)
 } finally {
   await browser?.close()

@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { passBudget } from './adaptive-quality.js'
 import type { PlanRing } from './architecture.js'
@@ -59,9 +60,11 @@ function mirrorWindow(bounds: THREE.Box2, width: number, height: number) {
 
 /** Reflect a perspective camera across the actual water plane. The modified
  * near row clips submerged meshes before rasterization, including shadowed geometry. */
-export function mirrorWaterCamera(source: THREE.PerspectiveCamera, mirror: THREE.PerspectiveCamera, y: number) {
+export function mirrorWaterCamera(source: RenderCamera, mirror: RenderCamera, y: number) {
   source.updateWorldMatrix(true, false)
-  mirror.copy(source, false)
+  if (mirror instanceof THREE.OrthographicCamera && source instanceof THREE.OrthographicCamera) mirror.copy(source, false)
+  else if (mirror instanceof THREE.PerspectiveCamera && source instanceof THREE.PerspectiveCamera) mirror.copy(source, false)
+  else return false
   mirror.matrixAutoUpdate = mirror.matrixWorldAutoUpdate = true
   mirror.scale.setScalar(1)
   mirror.position.setFromMatrixPosition(source.matrixWorld)
@@ -125,7 +128,8 @@ function visibleTo(node: THREE.Object3D, camera: THREE.Camera) {
 
 export class ReflectionPass {
   private readonly reflections = new Map<number, Reflection>()
-  private readonly mirror = new THREE.PerspectiveCamera()
+  private readonly perspectiveMirror = new THREE.PerspectiveCamera()
+  private readonly orthoMirror = new THREE.OrthographicCamera()
   private readonly sourceProjection = new THREE.Matrix4()
   private readonly localProjection = new THREE.Matrix4()
   private readonly crop = new THREE.Matrix4()
@@ -184,7 +188,7 @@ export class ReflectionPass {
     return Math.max(0, Math.min(1, area))
   }
 
-  private planes(surfaces: readonly THREE.Mesh[], camera: THREE.PerspectiveCamera, pixels: number) {
+  private planes(surfaces: readonly THREE.Mesh[], camera: RenderCamera, pixels: number) {
     const levels = new Map<number, Plane>()
     const maxRange = Math.min(maxDistance, camera.far)
     this.eye.setFromMatrixPosition(camera.matrixWorld)
@@ -245,7 +249,7 @@ export class ReflectionPass {
     return reflection
   }
 
-  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, terrain: TerrainScene,
+  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: RenderCamera, terrain: TerrainScene,
     enabled: boolean, helpers: readonly (THREE.Object3D | undefined)[], draw: () => void, reuse = false, generation = 0,
     siblings?: readonly TerrainScene[], policy?: MirrorFrame): void {
     if (this.rendering) return
@@ -301,18 +305,19 @@ export class ReflectionPass {
       frame.deferred = true
       return true
     }
+    const mirror = camera instanceof THREE.OrthographicCamera ? this.orthoMirror : this.perspectiveMirror
     this.rendering = true
     try {
       if (next) {
         const [level, plane] = next
         const prior = this.reflections.get(level)
-        if (!(valid(prior, plane) && current(prior, plane, true)) && mirrorWaterCamera(camera, this.mirror, plane.y)) {
+        if (!(valid(prior, plane) && current(prior, plane, true)) && mirrorWaterCamera(camera, mirror, plane.y)) {
           const depthReady = !renderer.shadowMap.autoUpdate && !renderer.shadowMap.needsUpdate
           const sameSource = prior?.generation === generation && prior.revision === policy?.revision && policy?.stable
           const { x, y, z: w, w: h } = plane.window
           this.crop.makeScale(1 / w, 1 / h, 1).setPosition((1 - 2 * x - w) / w, (1 - 2 * y - h) / h, 0)
-          this.mirror.projectionMatrix.premultiply(this.crop)
-          this.mirror.projectionMatrixInverse.copy(this.mirror.projectionMatrix).invert()
+          mirror.projectionMatrix.premultiply(this.crop)
+          mirror.projectionMatrixInverse.copy(mirror.projectionMatrix).invert()
           const frame = this.target(level, Math.round(width * w), Math.round(height * h), renderer, plane.y)
           frame.generation = undefined
           const excluded = new Set([...helpers, ...surfaces])
@@ -332,16 +337,16 @@ export class ReflectionPass {
           })
           captureScene(renderer, frame.target, excluded, () => {
             const sky = scene.getObjectByName('sky-dome')
-            const skyPosition = sky && visibleTo(sky, this.mirror) ? sky.position.clone() : undefined
+            const skyPosition = sky && visibleTo(sky, mirror) ? sky.position.clone() : undefined
             try {
               for (const light of pending) light.castShadow = false
               if (sky && skyPosition) {
                 // The small dome must enclose the reflected eye so the horizon fills the target.
-                sky.position.copy(this.mirror.position)
+                sky.position.copy(mirror.position)
                 sky.parent?.worldToLocal(sky.position)
                 sky.updateWorldMatrix(false, false)
               }
-              renderer.render(scene, this.mirror)
+              renderer.render(scene, mirror)
             } finally {
               for (const light of pending) light.castShadow = true
               if (sky && skyPosition) {
@@ -353,7 +358,7 @@ export class ReflectionPass {
             this.calls = renderer.info.render.calls
             this.triangles = renderer.info.render.triangles
           }, false)
-          frame.reflected.multiplyMatrices(this.mirror.projectionMatrix, this.mirror.matrixWorldInverse)
+          frame.reflected.multiplyMatrices(mirror.projectionMatrix, mirror.matrixWorldInverse)
           frame.view.copy(camera.matrixWorld)
           frame.projection.copy(camera.projectionMatrix)
           frame.layers = camera.layers.mask

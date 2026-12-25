@@ -4,7 +4,7 @@ import {
   type OpeningV2, type PointMm, type TerrainAreaV2, type WallV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import {
-  SceneweaveCanvas2DEditor, worldMmToScreen,
+  SceneweaveCanvas2DEditor, screenToWorldMm, worldMmToScreen,
   type Canvas2DEditorOptions,
 } from './index.js'
 import { beginFluidCanvasGesture, fluidCanvasDraft } from './fluid-edit2d.js'
@@ -17,6 +17,8 @@ const rect = (x0: number, y0: number, x1: number, y1: number): PointMm[] => [
 
 function makeCtx() {
   const labels: string[] = []
+  const fillText = vi.fn((text: string, _x: number, _y: number, _maxWidth?: number) => { labels.push(text) })
+  const roundRect = vi.fn()
   const ctx = new Proxy({
     canvas: { width: 900, height: 650 },
     measureText: (text: string) => ({ width: text.length * 7 }),
@@ -24,7 +26,8 @@ function makeCtx() {
     createRadialGradient: () => ({ addColorStop: () => {} }),
     createPattern: () => ({ setTransform: () => {} }),
     getLineDash: () => [],
-    fillText: (text: string) => { labels.push(String(text)) },
+    fillText,
+    roundRect,
     strokeText: (text: string) => { labels.push(String(text)) },
     save: () => {},
     restore: () => {},
@@ -59,7 +62,7 @@ function makeCtx() {
       return true
     },
   })
-  return { ctx: ctx as unknown as CanvasRenderingContext2D, labels }
+  return { ctx: ctx as unknown as CanvasRenderingContext2D, labels, fillText, roundRect }
 }
 
 function makeWorld(): WorldDocumentV2 {
@@ -107,7 +110,7 @@ function makeWorld(): WorldDocumentV2 {
 }
 
 function createHarness(options: Canvas2DEditorOptions = {}, doc = makeWorld()) {
-  const { ctx, labels } = makeCtx()
+  const { ctx, labels, fillText, roundRect } = makeCtx()
   const host = Object.assign(new EventTarget(), { devicePixelRatio: 1 })
   const ownerDocument: { defaultView: typeof host; activeElement?: EventTarget } = { defaultView: host }
   const bounds = { left: 0, top: 0, width: 900, height: 650 }
@@ -127,10 +130,10 @@ function createHarness(options: Canvas2DEditorOptions = {}, doc = makeWorld()) {
     renderOptions: { showGrid: false, transparentBackground: true },
   })
 
-  function send(type: string, worldMm: PointMm, extra: { shiftKey?: boolean; altKey?: boolean; detail?: number } = {}) {
+  function send(type: string, worldMm: PointMm, extra: { shiftKey?: boolean; altKey?: boolean; detail?: number; button?: number } = {}) {
     const px = worldMmToScreen(worldMm, editor.getViewport())
     const event = Object.assign(new Event(type, { cancelable: true }), {
-      clientX: bounds.left + px.x, clientY: bounds.top + px.y, button: type === 'contextmenu' ? 2 : 0,
+      clientX: bounds.left + px.x, clientY: bounds.top + px.y, button: extra.button ?? (type === 'contextmenu' ? 2 : 0),
       pointerId: 1, shiftKey: !!extra.shiftKey, altKey: !!extra.altKey, detail: extra.detail ?? 1,
     })
     canvas.dispatchEvent(event)
@@ -153,7 +156,7 @@ function createHarness(options: Canvas2DEditorOptions = {}, doc = makeWorld()) {
     host.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }), { key: k }))
   }
 
-  return { editor, doc, labels, onDrawingError, onCreate, send, drag, click, key }
+  return { editor, doc, labels, fillText, roundRect, onDrawingError, onCreate, send, drag, click, key }
 }
 
 describe('editor2d tiered feedback & silent failure elimination', () => {
@@ -407,5 +410,96 @@ describe('editor2d tiered feedback & silent failure elimination', () => {
     const strokeSettings = { ...settings, footprint: 'stroke' as const }
     expect(beginFluidCanvasGesture(area, strokeSettings, { areaId: area.id, mode: 'width' }, { x: 3000, y: 3100 }, 1, 100, undefined, onError)).toBeNull()
     expect(onError).toHaveBeenLastCalledWith('请点击引导线控制点或中心线进行调整。')
+  })
+})
+
+
+describe('viewport controls and support previews', () => {
+  it('labels air objects above their floor datum and keeps support warnings GM-only in both rendering modes', () => {
+    const doc = makeWorld()
+    doc.floors[0].elevationMm = 22_000
+    doc.props[0].elevationMm = 36_300
+    doc.props[0].airborne = true
+    doc.lights.push({ id: 'unsupported', floorId, positionMm: { x: 6700, y: 1100 },
+      elevationMm: 22_000, color: '#ffccaa', radiusMm: 1500, intensity: 1, visibility: 'public' })
+    const { editor, labels } = createHarness({}, doc)
+    for (const backdropMode of ['vector', 'transparent-overlay'] as const) {
+      editor.setView(filterWorldForAudience(doc, 'gm'))
+      labels.length = 0
+      editor.setOptions({ backdropMode, supportWarnings: ['unsupported'] })
+      expect(labels).toContain('↑ 14.3 m')
+      expect(labels).toContain('失去支撑')
+      labels.length = 0
+      editor.setView(filterWorldForAudience(doc, 'player'))
+      expect(labels).toContain('↑ 14.3 m')
+      expect(labels).not.toContain('失去支撑')
+    }
+    editor.dispose()
+  })
+
+  it.each([
+    [-1200, '↓ 1.2 m'],
+    [-1, '0.0 m'],
+    [0, '0.0 m'],
+  ])('formats an air object at %i mm relative to its floor datum', (height, badge) => {
+    const doc = makeWorld()
+    doc.floors[0].elevationMm = 22_000
+    doc.props[0].elevationMm = 22_000 + height
+    doc.props[0].airborne = true
+    const { editor, labels } = createHarness({}, doc)
+    expect(labels).toContain(badge)
+    expect(labels.some(text => text.startsWith('↑') || text.includes('-0.0'))).toBe(false)
+    editor.dispose()
+  })
+
+  it('reserves right-click for context in standard controls and pans with right drag in classic controls', () => {
+    const context = vi.fn()
+    const { editor, send } = createHarness({ onContextMenu: context })
+    const from = { x: 6000, y: 3000 }, to = { x: 6500, y: 3600 }
+    const right = { button: 2 }
+    const initial = editor.getViewport().centerMm
+    send('pointerdown', from, right)
+    send('pointerup', from, right)
+    expect(context).toHaveBeenCalledOnce()
+    send('pointerdown', from, right)
+    send('pointermove', to, right)
+    send('pointerup', to, right)
+    expect(editor.getViewport().centerMm).toEqual(initial)
+    editor.setOptions({ controlPreset: 'classic' })
+    send('pointerdown', from, right)
+    send('pointermove', to, right)
+    send('pointerup', from, right)
+    expect(editor.getViewport().centerMm).not.toEqual(initial)
+    expect(context).toHaveBeenCalledOnce()
+    editor.dispose()
+  })
+
+  it('shows an uncompressed placement label inside the canvas edges and reports the full error on click', () => {
+    const reason = '此处无支撑平面。请移至地面、楼板或台面，或为道具与灯光勾选「允许悬空」。'
+    const badge = '此处无支撑平面'
+    const { editor, send, click, fillText, roundRect, onCreate, onDrawingError } = createHarness({
+      onCheckPlacement: draft => draft.tool === 'light' ? reason : undefined,
+    })
+    editor.setTool('light', { snapMode: 'free' })
+    const { widthPx, heightPx } = editor.getViewport()
+    for (const point of [{ x: 1, y: 1 }, { x: widthPx - 1, y: heightPx - 1 }]) {
+      fillText.mockClear()
+      roundRect.mockClear()
+      send('pointermove', screenToWorldMm(point, editor.getViewport()))
+      const textCall = fillText.mock.calls.find(([text]) => text === badge)
+      expect(textCall).toHaveLength(3)
+      const width = badge.length * 7 + 14
+      const rectCall = roundRect.mock.calls.find(([, , w, h]) => w === width && h === 18)
+      expect(rectCall).toBeDefined()
+      const [left, top] = rectCall!
+      expect(left).toBeGreaterThanOrEqual(2)
+      expect(top).toBeGreaterThanOrEqual(2)
+      expect(left + width).toBeLessThanOrEqual(widthPx - 2)
+      expect(top + 18).toBeLessThanOrEqual(heightPx - 2)
+    }
+    click({ x: 6100, y: 2700 })
+    expect(onCreate).not.toHaveBeenCalled()
+    expect(onDrawingError).toHaveBeenCalledWith(reason)
+    editor.dispose()
   })
 })

@@ -2,6 +2,7 @@ import { Copy, Download } from 'lucide-react'
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { collectMapLabels, getTacticalGrid, measureGridBounds, type Audience, type BoundsMm, type MapLabelMode, type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
 import { getPlayerEntrances2D, renderWorldView2DToCanvas } from '@sceneweave/render-canvas2d'
+import type { RasterRenderer } from './ortho-export.js'
 import { downloadBlob } from './download-blob.js'
 import { ExportCrop } from './ExportCrop.js'
 import { formatSize } from './MapUnits.js'
@@ -12,8 +13,10 @@ import './player-image.css'
 type ImageScope = 'floor' | 'viewport' | 'crop' | 'region'
 const legendOrder = new Intl.Collator('zh-CN', { numeric: true })
 
-interface ImageOptions {
+export interface ImageOptions {
   longEdgePx: number
+  engine?: 'vector' | 'ortho'
+  world?: boolean
   transparentBackground: boolean
   pad: boolean
 }
@@ -22,6 +25,13 @@ export function RasterExportSettings({ options, onChange, canPad }: {
   options: ImageOptions; onChange: (options: ImageOptions) => void; canPad: boolean
 }) {
   return <>
+    <label className="sw-field"><span>渲染引擎</span>
+      <select value={options.engine ?? 'vector'} onChange={event => onChange({ ...options,
+        engine: event.currentTarget.value === 'ortho' ? 'ortho' : 'vector' })}>
+        <option value="vector">极速矢量</option>
+        <option value="ortho">高画质真实俯视（3D 同源）</option>
+      </select>
+    </label>
     <label className="sw-field"><span>长边分辨率</span>
       <select value={options.longEdgePx} onChange={event => onChange({ ...options, longEdgePx: Number(event.currentTarget.value) })}>
         {[1024, 2048, 4096].map(size => <option key={size} value={size}>{size} px</option>)}
@@ -29,7 +39,8 @@ export function RasterExportSettings({ options, onChange, canPad }: {
     </label>
     <div className="sw-export-checks">
       <label><input type="checkbox" checked={options.transparentBackground}
-        onChange={event => onChange({ ...options, transparentBackground: event.currentTarget.checked })} />透明背景</label>
+        onChange={event => onChange({ ...options, transparentBackground: event.currentTarget.checked })} />
+        {options.engine === 'ortho' ? '透明地图外缘' : '透明背景'}</label>
       {canPad && <label><input type="checkbox" checked={options.pad}
         onChange={event => onChange({ ...options, pad: event.currentTarget.checked })} />仅导出时补齐整格</label>}
     </div>
@@ -38,6 +49,7 @@ export function RasterExportSettings({ options, onChange, canPad }: {
 
 interface ImagePanelProps {
   active: boolean
+  canShowWorld?: boolean
   audience: Audience
   view: WorldViewV2 | null
   initialCutaway?: boolean
@@ -46,11 +58,12 @@ interface ImagePanelProps {
   regions?: WorldDocumentV2['regions']
   filename: string
   options: ImageOptions
+  orthoRenderer?: RasterRenderer
   onOptionsChange: (options: ImageOptions) => void
 }
 
-export default function PlayerImagePanel({ active, audience, view, initialCutaway, initialBounds, viewportBounds, regions,
-  filename, options, onOptionsChange }: ImagePanelProps) {
+export default function PlayerImagePanel({ active, canShowWorld, audience, view, initialCutaway, initialBounds, viewportBounds, regions,
+  filename, options, orthoRenderer, onOptionsChange }: ImagePanelProps) {
   const [style, setStyle] = useState<'map' | 'lineArt' | 'tactical'>('map')
   const [showGrid, setShowGrid] = useState(true)
   const [showRoofs, setShowRoofs] = useState<boolean | undefined>(initialCutaway ? false : undefined)
@@ -80,7 +93,9 @@ export default function PlayerImagePanel({ active, audience, view, initialCutawa
   const grid = useMemo(() => getTacticalGrid(view ?? {}), [view])
   const secret = audience === 'gm' ? '（含秘密）' : ''
   const defaultRoofs = useMemo(() => !!view && hasPlanRoofs(view), [view])
-  const showBuildingRoofs = style !== 'tactical' && (showRoofs ?? defaultRoofs)
+  const ortho = options.engine === 'ortho' && !!orthoRenderer
+  const vectorStyle = ortho ? 'map' : style
+  const showBuildingRoofs = vectorStyle !== 'tactical' && (showRoofs ?? (ortho ? !initialCutaway : defaultRoofs))
   const currentRegion = scope === 'region' && regions?.find(region => region.id === regionId)
   const activeScope = scope === 'region' && !currentRegion ? 'floor' : scope
   const bounds = (activeScope === 'crop' ? crop : activeScope === 'viewport' ? viewportBounds
@@ -88,19 +103,21 @@ export default function PlayerImagePanel({ active, audience, view, initialCutawa
   const padding = useMemo(() => options.pad && grid.kind === 'square' && bounds
     ? measureGridBounds(bounds, grid) : null, [bounds, grid, options.pad])
   const frame = padding ? padding.paddedBoundsMm : bounds
+  const renderRaster = ortho ? orthoRenderer : renderWorldView2DToCanvas
   const request = useMemo(() => active && !draft && view && frame && bounds ? {
-    source: bounds === view.boundsMm && style !== 'lineArt' ? view : {
+    source: bounds === view.boundsMm && vectorStyle !== 'lineArt' ? view : {
       ...view,
       // The map is clipped to the selection before padding. Surrounding content stays outside the raster.
       boundsMm: bounds,
-      environment: style === 'lineArt' ? { ...view.environment, artStyle2D: 'lineArt' as const } : view.environment,
+      environment: vectorStyle === 'lineArt' ? { ...view.environment, artStyle2D: 'lineArt' as const } : view.environment,
     },
+    renderRaster,
     raster: {
       boundsMm: frame,
       longEdgePx: options.longEdgePx,
       transparentBackground: options.transparentBackground,
       showGrid: showGrid && grid.kind !== 'none',
-      tacticalContrast: style === 'tactical',
+      tacticalContrast: vectorStyle === 'tactical',
       labelMode,
       entranceOpeningId: labelMode !== 'none' && entranceList.some(entry => entry.id === entranceOpeningId) ? entranceOpeningId : undefined,
       showBuildingRoofs,
@@ -113,8 +130,8 @@ export default function PlayerImagePanel({ active, audience, view, initialCutawa
           || legendOrder.compare(a.name || a.address, b.name || b.address))
         .map(entry => [entry.name, entry.address].filter(Boolean).join(' · ')))) : [],
     },
-  } : null, [active, draft, view, frame, bounds, style, options.longEdgePx, options.transparentBackground, showGrid,
-    grid.kind, labelMode, entranceList, entranceOpeningId, showBuildingRoofs, decoratedFrame, title, legend, north, scale])
+  } : null, [active, draft, view, frame, bounds, vectorStyle, options.longEdgePx, options.transparentBackground, showGrid,
+    grid.kind, labelMode, entranceList, entranceOpeningId, showBuildingRoofs, decoratedFrame, title, legend, north, scale, renderRaster])
   const [output, setOutput] = useState<{ request: typeof request; image?: {
     url: string; blob: Blob; canvas: HTMLCanvasElement
   }; error?: string } | null>(null)
@@ -124,11 +141,12 @@ export default function PlayerImagePanel({ active, audience, view, initialCutawa
   useLayoutEffect(() => {
     if (!request) return
     let live = true
+    const capture = new AbortController()
     let url: string | undefined
     canAct.current = request
     const timer = window.setTimeout(async () => {
       try {
-        const map = await renderWorldView2DToCanvas(request.source, request.raster)
+        const map = await request.renderRaster(request.source, request.raster, capture.signal)
         if (!live) return
         const canvas = composeMapImage(map, request.raster.boundsMm, request.layout)
         const blob = await encodeMapImage(canvas, 'png')
@@ -141,6 +159,7 @@ export default function PlayerImagePanel({ active, audience, view, initialCutawa
     }, 80)
     return () => {
       live = false
+      capture.abort()
       canAct.current = null
       window.clearTimeout(timer)
       if (url) URL.revokeObjectURL(url)
@@ -245,6 +264,8 @@ export default function PlayerImagePanel({ active, audience, view, initialCutawa
       <fieldset disabled={!!draft}>
         <legend>画面</legend>
         <RasterExportSettings options={options} onChange={onOptionsChange} canPad={grid.kind === 'square'} />
+        {ortho && canShowWorld && <label className="sw-check"><input type="checkbox" checked={!!options.world}
+          onChange={event => onOptionsChange({ ...options, world: event.currentTarget.checked })} />整景俯视（受众可见楼层，标注取当前层）</label>}
         <label className="sw-field"><span>标注</span>
           <select value={labelMode} onChange={event => setLabelMode(event.currentTarget.value as MapLabelMode)}>
             <option value="auto">自动</option>
@@ -255,12 +276,14 @@ export default function PlayerImagePanel({ active, audience, view, initialCutawa
         <div className="sw-export-checks">
           {grid.kind !== 'none' && <label><input type="checkbox" checked={showGrid}
             onChange={event => setShowGrid(event.currentTarget.checked)} />显示战术网格</label>}
-          <label><input type="checkbox" checked={showBuildingRoofs} disabled={style === 'tactical'}
+          <label><input type="checkbox" checked={showBuildingRoofs} disabled={vectorStyle === 'tactical'}
             onChange={event => setShowRoofs(event.currentTarget.checked)} />显示屋顶</label>
-          <label><input type="checkbox" checked={style === 'lineArt'}
-            onChange={event => setStyle(event.currentTarget.checked ? 'lineArt' : 'map')} />简明线稿</label>
-          <label><input type="checkbox" checked={style === 'tactical'}
-            onChange={event => setStyle(event.currentTarget.checked ? 'tactical' : 'map')} />战术高对比</label>
+          {!ortho && <>
+            <label><input type="checkbox" checked={style === 'lineArt'}
+              onChange={event => setStyle(event.currentTarget.checked ? 'lineArt' : 'map')} />简明线稿</label>
+            <label><input type="checkbox" checked={style === 'tactical'}
+              onChange={event => setStyle(event.currentTarget.checked ? 'tactical' : 'map')} />战术高对比</label>
+          </>}
         </div>
         {entranceList.length > 0 && <label className="sw-field"><span>标记入口</span>
           <select disabled={labelMode === 'none'} value={entranceList.some(entry => entry.id === entranceOpeningId) ? entranceOpeningId : ''}

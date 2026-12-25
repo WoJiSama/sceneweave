@@ -1,11 +1,12 @@
 import {
-  emptyPlayerView, filterSceneForAudience, filterWorldForAudience, hasNonZeroHeightfield, visibleAudienceFloors,
+  emptyPlayerView, filterSceneForAudience, filterWorldForAudience, hasNonZeroHeightfield, propFixtureGlow, visibleAudienceFloors,
   type Audience, type AudienceSceneV2, type CameraViewpointV2, type FloorCompositionV2, type Id, type LightingLook, type WorldPointMm,
   type WorldDocumentV2, type WorldViewV2,
 } from '@sceneweave/core'
-import { bindGeologyToView, geologyForView, migrateFloatingShells, prepareSpatialScene } from '@sceneweave/terrain'
+import { bindGeologyToView, geologyForView, migrateFloatingShells, prepareSpatialScene, prepareSpatialSceneSteps } from '@sceneweave/terrain'
 import { visibleLayerView2D } from '@sceneweave/render-canvas2d'
 import { filterGroups, type LayerGroup } from './map-views.js'
+import { runOpeningSteps } from './opening-steps.js'
 
 export function openingView(doc: WorldDocumentV2, arrivalFloor?: Id, audience: Audience = 'gm') {
   const source = !arrivalFloor && audience === 'player' && doc.opening3D ? filterSceneForAudience(doc, audience) : doc
@@ -67,23 +68,62 @@ export function projectWorkspace(doc: WorldDocumentV2, audience: Audience, floor
   return workspaceProjection(doc, audience, composition, hidden, publishing)(floorId)
 }
 
+function projectedLayer(view: WorldViewV2, publishing: boolean) {
+  const v = visibleLayerView2D(view)
+  return publishing && v.audience === 'player'
+    ? { ...v, name: 'Sceneweave 玩家地图', floor: { ...v.floor, name: `楼层 ${v.floor.index}` } } : v
+}
+
+function sceneLayers(doc: WorldDocumentV2, audience: Audience, hidden: LayerGroup[], publishing: boolean) {
+  const projection = filterSceneForAudience(doc, audience)
+  const plans = projection.floors.map(v => filterGroups(v, hidden))
+  const floors = plans.map(v => projectedLayer(v, publishing))
+  const filtered = floors.some((v, i) => v !== projection.floors[i])
+  const input = filtered ? sceneWithFloors(projection, floors,
+    audience === 'gm' && hidden.includes('privacyMasks') ? [] : projection.privacyVolumes) : projection
+  return { projection, plans, floors, input }
+}
+
+// An opening snapshot is immutable. Never reuse its GM projection for a
+// publication, a filtered layer set, another document or a player view.
+const openings = new WeakMap<WorldDocumentV2, ReturnType<typeof sceneLayers>>()
+const publicOpenings = new WeakMap<WorldDocumentV2, AudienceSceneV2 & { readonly audience: 'player' }>()
+
+export function hasPublicPortalSource(doc: WorldDocumentV2) {
+  return doc.lights.some(light => light.visibility === 'public')
+    || doc.props.some(prop => prop.visibility === 'public' && !!propFixtureGlow(prop))
+}
+
+export async function prepareOpeningScene(doc: WorldDocumentV2, startIn3D = false) {
+  if (!Object.isFrozen(doc) || doc.relations?.spatialVersion === undefined || doc.extensions || openings.has(doc)) return
+  await runOpeningSteps((function* () {
+    const layers = sceneLayers(doc, 'gm', [], false)
+    yield
+    yield* prepareSpatialSceneSteps(layers.input)
+    openings.set(doc, layers)
+    yield
+    if (startIn3D && hasPublicPortalSource(doc)) {
+      const input = publicLayers(doc, [])
+      yield
+      const ready = yield* prepareSpatialSceneSteps(input)
+      if (ready.audience === 'player') publicOpenings.set(doc, ready as AudienceSceneV2 & { readonly audience: 'player' })
+      yield
+    }
+  })())
+}
+
 /** The audience and visible groups determine the complete scene. Choosing an
  * editing floor must not independently filter it or re-weld its geology. */
 export function workspaceProjection(doc: WorldDocumentV2, audience: Audience,
   composition: FloorCompositionV2, hidden: LayerGroup[] = [], publishing = false) {
-  const publish = (v: WorldViewV2) => publishing && audience === 'player'
-    ? { ...v, name: 'Sceneweave 玩家地图', floor: { ...v.floor, name: `楼层 ${v.floor.index}` } } : v
   if (doc.relations?.spatialVersion === undefined && composition !== 'world') return (floorId: Id) => {
     const authorized = filterWorldForAudience(doc, audience, floorId)
     const plan = filterGroups(authorized, hidden)
-    return { authorized, plan, view: publish(visibleLayerView2D(plan)), scene: undefined }
+    return { authorized, plan, view: projectedLayer(plan, publishing), scene: undefined }
   }
-  const projection = filterSceneForAudience(doc, audience)
-  const plans = projection.floors.map(v => filterGroups(v, hidden))
-  const floors = plans.map(v => publish(visibleLayerView2D(v)))
-  const filtered = floors.some((v, i) => v !== projection.floors[i])
-  const scene = prepareSpatialScene(filtered ? sceneWithFloors(projection, floors,
-    audience === 'gm' && hidden.includes('privacyMasks') ? [] : projection.privacyVolumes) : projection)
+  const opening = audience === 'gm' && !hidden.length && !publishing ? openings.get(doc) : undefined
+  const { projection, plans, floors, input } = opening ?? sceneLayers(doc, audience, hidden, publishing)
+  const scene = prepareSpatialScene(input)
   return (floorId: Id) => {
     const index = projection.floors.findIndex(v => v.floor.id === floorId)
     if (index < 0) {
@@ -110,6 +150,12 @@ function sceneWithFloors(scene: AudienceSceneV2, floors: WorldViewV2[], privacyV
 export function workspacePublicScene(doc: WorldDocumentV2, audience: Audience, spatial: boolean,
   hidden: readonly LayerGroup[]): (AudienceSceneV2 & { readonly audience: 'player' }) | undefined {
   if (audience !== 'gm' || !spatial) return
+  const cached = !hidden.length && publicOpenings.get(doc)
+  if (cached) return cached
+  return prepareSpatialScene(publicLayers(doc, hidden)) as AudienceSceneV2 & { readonly audience: 'player' }
+}
+
+function publicLayers(doc: WorldDocumentV2, hidden: readonly LayerGroup[]) {
   const projection = filterSceneForAudience(doc, 'player')
   const hiddenLayers = new Set(doc.layers?.filter(layer => !layer.visible).map(layer => layer.id))
   const showMasks = !hidden.includes('privacyMasks') && !doc.privacyMasks.some(mask => mask.layerId && hiddenLayers.has(mask.layerId))
@@ -133,8 +179,8 @@ export function workspacePublicScene(doc: WorldDocumentV2, audience: Audience, s
     }
   }) : undefined
   const source = floors ? sceneWithFloors(projection, floors) : projection
-  if (!showMasks) return prepareSpatialScene({ ...source, privacyVolumes: [], floors: source.floors.map(view => ({ ...view, privacyMasks: [], privacyVolumes: [] })) }) as AudienceSceneV2 & { readonly audience: 'player' }
-  return prepareSpatialScene(source) as AudienceSceneV2 & { readonly audience: 'player' }
+  if (!showMasks) return { ...source, privacyVolumes: [], floors: source.floors.map(view => ({ ...view, privacyMasks: [], privacyVolumes: [] })) }
+  return source
 }
 
 type FloorProjection = ReturnType<ReturnType<typeof workspaceProjection>>

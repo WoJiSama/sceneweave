@@ -3,7 +3,9 @@ import type { SceneweaveCanvas2DEditor } from '@sceneweave/render-canvas2d'
 import type { SceneweaveThreeEngine } from '@sceneweave/render-three'
 import type { StudioViewMode } from './studio-types.js'
 
-export const movement = { w: '前进', s: '后退', a: '左移', d: '右移', q: '下降', e: '上升' }
+export const movement = {
+  w: '前进', s: '后退', a: '左移', d: '右移', q: '下降', e: '上升', orbitLeft: '左环绕', orbitRight: '右环绕',
+}
 export type MoveKey = keyof typeof movement
 const moveKeys = Object.keys(movement) as MoveKey[]
 export const commands = { ...movement, focus: '聚焦所选', fit: '查看全图', rotate: '旋转', panels: '切换侧栏' }
@@ -11,11 +13,13 @@ export type Command = keyof typeof commands
 export type Bindings = Record<Command, string>
 export const commandKeys = Object.keys(commands) as Command[]
 export const defaults: Bindings = {
+  orbitLeft: 'arrowleft', orbitRight: 'arrowright',
   w: 'w', s: 's', a: 'a', d: 'd', q: 'q', e: 'e', focus: 'f', fit: 'home', rotate: 'r', panels: '\\',
 }
 // The remaining letters belong to the tool rail and the underlay shortcut.
-export const usableKeys = [...'acdefhijkqrswxyz', 'home', '\\']
-export const keyLabel = (key: string) => key === 'home' ? 'Home' : key.toUpperCase()
+export const usableKeys = [...'acdefhijkqrswxyz', 'home', '\\', 'arrowleft', 'arrowright']
+const labels: Record<string, string> = { home: 'Home', arrowleft: '←', arrowright: '→' }
+export const keyLabel = (key: string) => labels[key] ?? key.toUpperCase()
 export const bindingKey = (event: KeyboardEvent) =>
   event.code === 'Backslash' ? '\\' : event.key.toLowerCase()
 
@@ -83,6 +87,8 @@ export function useMapNavigation(mode: StudioViewMode, editor: RefObject<Scenewe
       const x = +keys.has('d') - +keys.has('a')
       const y = +keys.has('w') - +keys.has('s')
       const z = three ? +keys.has('e') - +keys.has('q') : 0
+      const turn = three ? +keys.has('orbitRight') - +keys.has('orbitLeft') : 0
+      if (turn) engine?.orbitHorizontal(turn * dt * (fast ? Math.PI : Math.PI / 2))
       const distance = dt * (fast ? 2.5 : 1) / (Math.hypot(x, y, z) || 1)
       if (x || y || z) {
         if (three) engine?.moveCamera(x * distance, y * distance, z * distance)
@@ -110,7 +116,7 @@ export function useMapNavigation(mode: StudioViewMode, editor: RefObject<Scenewe
       if (wheel && event.key === 'Escape') { clear(); event.preventDefault(); return }
       fast = event.shiftKey
       const key = moveKeys.find(k => bindings[k] === bindingKey(event))
-      if (!key) return
+      if (!key || ((key === 'orbitLeft' || key === 'orbitRight') && active.current !== '3d')) return
       event.preventDefault()
       if (event.repeat || keys.has(key)) return
       keys.add(key)

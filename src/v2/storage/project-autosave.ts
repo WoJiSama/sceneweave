@@ -1,5 +1,6 @@
 import type { WorldDocumentV2 } from '@sceneweave/core'
 import { ProjectSaveConflictError, type createProjectStorage, type MapSummaryV2 } from './project-db.js'
+import { largeSnapshot } from './project-size.js'
 
 export type SnapshotRequest = {
   doc: WorldDocumentV2
@@ -42,20 +43,6 @@ async function saveInWorker(request: SnapshotRequest): Promise<MapSummaryV2 | un
     clearTimeout(timeout)
     worker.terminate()
   }
-}
-
-// Validation walks every encoded height value, including the previous
-// revision for conflict detection. A dense field can outweigh thousands
-// of props even when almost nothing is visible on its floor.
-function largeSnapshot(doc: WorldDocumentV2 | null) {
-  if (!doc) return false
-  if (doc.props.length >= 4096) return true
-  let values = 0
-  for (const floor of doc.floors) {
-    values += floor.heightfield?.rleMm.length ?? 0
-    if (values >= 16_384) return true
-  }
-  return false
 }
 
 /** Only pass snapshots owned by WorldStore. Raw imports go through saveProject. */

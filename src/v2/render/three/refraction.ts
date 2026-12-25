@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import type { TerrainScene } from './terrain.js'
 
@@ -69,7 +70,7 @@ export class RefractionPass {
     this.calls = this.triangles = 0
   }
 
-  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, terrain: TerrainScene,
+  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: RenderCamera, terrain: TerrainScene,
     enabled: boolean, helpers: readonly (THREE.Object3D | undefined)[]): void {
     this.calls = this.triangles = 0
     if (!enabled || !terrain.hasFluidRefraction || !renderer.extensions?.has('EXT_color_buffer_float')) {

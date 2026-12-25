@@ -101,6 +101,8 @@ for (const key of featuredKeys) {
 for (const [category, names] of Object.entries(groups)) {
   test(`opens the ${category} examples in 2D without installing unedited copies`, async ({ page }) => {
     const heavy: string[] = []
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
     page.on('request', req => {
       if (/\/render\/three\/|\/render-three-|\/three\.module|\.glb$/.test(req.url())) heavy.push(req.url())
     })
@@ -119,11 +121,22 @@ for (const [category, names] of Object.entries(groups)) {
       await expect(title(page)).toHaveValue(name)
       await expect(page.getByText('示范预览 · 编辑后另存')).toBeVisible()
       await expect(page.getByLabel('编辑战术地图')).toBeVisible()
+      if (category === '精选') {
+        const plan = page.locator('.sw-canvas2d')
+        await expect.poll(() => plan.evaluate((canvas: HTMLCanvasElement) => {
+          if (canvas.hasAttribute('data-refining')) return false
+          const ctx = document.createElement('canvas').getContext('2d')!
+          ctx.drawImage(canvas, 0, 0, 100, 80)
+          const pixels = ctx.getImageData(0, 0, 100, 80).data
+          return new Set(new Uint32Array(pixels.buffer)).size > 100
+        })).toBe(true)
+      }
       await button(page, '首页').click()
       await expect(button(page, category)).toHaveAttribute('aria-pressed', 'true')
       await expect(page.locator('.sw-project-library .sw-empty-state')).toBeVisible()
     }
     expect(heavy).toEqual([])
+    expect(errors).toEqual([])
   })
 }
 

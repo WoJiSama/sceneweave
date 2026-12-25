@@ -115,7 +115,7 @@ export const mediumSky = /* glsl */`
       vec2 cloudParams = k == 0 ? swCloudStrength.xz : swCloudStrength.yw;
       if (band.y <= 0.0 || band.w <= 0.0 || cloudParams.x <= 0.0) continue;
       float slope = abs(ray.y) < .00001 ? .00001 : ray.y;
-      vec2 heights = (vec2(band.x, band.x + band.y) - swEye.y) / slope;
+      vec2 heights = (vec2(band.x, band.x + band.y) - swRayEye.y) / slope;
       float entry = max(0.0, min(heights.x, heights.y));
       float exitAt = min(stop, max(heights.x, heights.y));
       float travel = min(exitAt - entry, max(125.0, 7.5 / band.z));
@@ -127,7 +127,7 @@ export const mediumSky = /* glsl */`
         float t = entry + (float(i) + .5) * stride;
         float weight = swLowCloudWeight(t, stop, sky);
         if (weight <= 0.0) continue;
-        vec3 p = swEye + ray * t;
+        vec3 p = swRayEye + ray * t;
         if (!swExteriorAir(p)) continue;
         float h = clamp((p.y - band.x) / band.y, 0.0, 1.0);
         vec3 uv = vec3(p.xz * band.z * .14 - swCloudDrift * .20, h * .083) + cloudParams.y;

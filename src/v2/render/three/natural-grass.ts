@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { pointInResolvedMask } from '@sceneweave/core'
 import type { BoundsMm, NaturalSurfaceV2, TerrainHeightfieldV2, WorldViewV2 } from '@sceneweave/core'
@@ -330,7 +331,7 @@ export class NaturalGrassRendering {
     return { mesh, count }
   }
 
-  private collectCandidates(camera: THREE.PerspectiveCamera) {
+  private collectCandidates(camera: RenderCamera) {
     camera.updateMatrixWorld()
     this.frustum.setFromProjectionMatrix(this.projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse))
     const { far } = this.budget
@@ -352,7 +353,7 @@ export class NaturalGrassRendering {
 
   /** Warm the first two frames of a saved arrival without allocating Three
    * resources, touching the current draw order or spending its build budget. */
-  *primeSteps(camera: THREE.PerspectiveCamera): BuildSteps<void> {
+  *primeSteps(camera: RenderCamera): BuildSteps<void> {
     const field = this.field
     const cells = this.collectCandidates(camera).slice()
     let builds = 6
@@ -370,7 +371,7 @@ export class NaturalGrassRendering {
     }
   }
 
-  update(camera: THREE.PerspectiveCamera, elapsedSec: number, wind?: THREE.Vector2,
+  update(camera: RenderCamera, elapsedSec: number, wind?: THREE.Vector2,
     atlas?: import('./environment-atlas.js').EnvironmentAtlas, effect?: EffectFrame): void {
     const fast = effect?.fast === true
     const detail = effect?.detailScale ?? 1
@@ -385,14 +386,15 @@ export class NaturalGrassRendering {
       this.wave.copy(this.baseWind).setLength(grassWave.frequency)
     }
     this.footprints?.upload()
-    const framingChanged = this.detail !== detail || this.fast !== fast || this.aspect !== camera.aspect || this.fov !== camera.fov ||
+    const projection = camera.projectionMatrix.elements
+    const framingChanged = this.detail !== detail || this.fast !== fast || this.aspect !== projection[0] || this.fov !== projection[5] ||
       this.cameraPosition.distanceToSquared(camera.position) >= 0.0025 || this.cameraRotation.angleTo(camera.quaternion) >= 0.008
     if (!this.pending && !framingChanged) return
     if (framingChanged) this.outsideView.clear()
     this.pending = false
     this.fast = fast
     this.detail = detail
-    this.aspect = camera.aspect; this.fov = camera.fov
+    this.aspect = projection[0]; this.fov = projection[5]
     this.cameraPosition.copy(camera.position); this.cameraRotation.copy(camera.quaternion)
     const { near, far } = this.budget
     const candidates = this.collectCandidates(camera)

@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import earcut from 'earcut'
 import clipping from 'polygon-clipping'
 import * as THREE from 'three'
@@ -66,7 +67,7 @@ export interface ArchitectureScene {
   applyRoofMode(mode: RoofMode, cameraPosition: THREE.Vector3, blend?: number): void
   setWindowLighting(color: THREE.ColorRepresentation, intensity: number): void
   updateWind(seconds: number, direction: THREE.Vector2, sway: number, spatial?: SpatialQueryV2): void
-  updateDetails?(camera: THREE.PerspectiveCamera, frame: EffectFrame): ArchitectureDetailMetrics
+  updateDetails?(camera: RenderCamera, frame: EffectFrame): ArchitectureDetailMetrics
 }
 
 function planPoint({ x, y }: PointMm): PlanPoint {
@@ -2826,7 +2827,7 @@ export function* buildArchitectureSteps(
       }
       const style = frontageStyleFor(roomPack)
       yield
-      addBuildingDetails({ group: roof, facadeGroup: exteriorDetails, view, room: plan.room, building,
+      yield* addBuildingDetails({ group: roof, facadeGroup: exteriorDetails, view, room: plan.room, building,
         baseY: plan.room.elevationMm / 1000, groundTopY: plan.base, eaveY: plan.top, sampleRoof: roofSampler([shape], neighbours), tracker,
         registerDetail: roomPack.renderRecipe ? visualDetail.add : undefined, registerLight, relationStyle, themedRoofChimney,
         facadeDepth: (face, _alongMm, y) => {
@@ -2865,7 +2866,7 @@ export function* buildArchitectureSteps(
           preserveMaps: Boolean(finish.surfaceAssetRef), material: tower.materials.roof, trim: tower.materials.trim })
       }
       yield
-      addBuildingDetails({ group: roof, facadeGroup: exteriorDetails, view, room, building, baseY: tower.baseY,
+      yield* addBuildingDetails({ group: roof, facadeGroup: exteriorDetails, view, room, building, baseY: tower.baseY,
         groundTopY: tower.wallTopY, eaveY: envelope.baseY, sampleRoof: (x, z) => sampleRoofSurface(envelope, neighbours, x, z),
         registerDetail: roomPack.renderRecipe ? visualDetail.add : undefined, registerLight, relationStyle: roomPack.getRelationStyle?.(),
         materials: face => detailsMaterials(room, building, face?.override?.wallStyle), tracker })
@@ -2889,7 +2890,7 @@ export function* buildArchitectureSteps(
       for (const room of shape.rooms) {
         yield
         const roomPack = pickPack(room.packId ?? building.packId)
-        addBuildingDetails({ group: roof, facadeGroup: exteriorDetails, view, room, building,
+        yield* addBuildingDetails({ group: roof, facadeGroup: exteriorDetails, view, room, building,
           baseY: room.elevationMm / 1000, groundTopY: shape.base, eaveY: shape.base, sampleRoof: roofSampler(shape.patches, neighbours),
           registerDetail: roomPack.renderRecipe ? visualDetail.add : undefined, registerLight: registerLightsFor(room, roomPack),
           relationStyle: roomPack.getRelationStyle?.(), themedRoofChimney: room === firstRoom && themedRoofChimney,
@@ -2926,7 +2927,7 @@ export function* buildArchitectureSteps(
   return {
     group,
     ...(exteriorLights.length && { exteriorLights }),
-    ...((tileLod.active || visualDetail.active) && { updateDetails: (camera: THREE.PerspectiveCamera, frame: EffectFrame) => {
+    ...((tileLod.active || visualDetail.active) && { updateDetails: (camera: RenderCamera, frame: EffectFrame) => {
       visualDetail.update(camera, frame)
       const metrics = tileLod.update(camera, frame)
       return { ...metrics, revision: metrics.revision + visualDetail.revision }

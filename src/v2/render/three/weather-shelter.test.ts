@@ -18,8 +18,8 @@ function rectangle(left: number, top: number, right: number, bottom: number): Po
 function createEngine() {
   let animate: FrameRequestCallback
   let now = 0
-  const browser = { devicePixelRatio: 1, requestAnimationFrame: (callback: FrameRequestCallback) => { animate = callback; return 1 },
-    cancelAnimationFrame: vi.fn(), setTimeout, clearTimeout }
+  const browser = Object.assign(new EventTarget(), { devicePixelRatio: 1, requestAnimationFrame: (callback: FrameRequestCallback) => { animate = callback; return 1 },
+    cancelAnimationFrame: vi.fn(), setTimeout, clearTimeout })
   const ownerDocument = Object.assign(new EventTarget(), { defaultView: browser })
   const canvas = Object.assign(new EventTarget(), { ownerDocument, style: {}, clientWidth: 800, clientHeight: 600, remove: vi.fn() })
   const container = { ownerDocument, clientWidth: 800, clientHeight: 600, appendChild: vi.fn() } as unknown as HTMLElement

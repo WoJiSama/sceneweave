@@ -23,7 +23,7 @@ import { resolveExtensionRegistry, type ExtensionOptions } from './extensions.js
 import { isFluidGuideInsideMm, MAX_FLUID_BANK_OVERRIDES, MAX_FLUID_CENTERLINE_POINTS, MAX_FLUID_POLYGON_POINTS, MAX_FLUID_WIDTH_POINTS } from './fluid.js'
 import { MAX_NATURAL_STROKE_POINTS, MAX_NATURAL_STROKES, NATURAL_BIOMES, NATURAL_SEASONS } from './natural-surface.js'
 import { packIdPattern, packModelPath } from './pack-assets.js'
-import { assertSafeJsonKeys } from './safe-json.js'
+import { assertSafeJsonKeys, isSafeJsonKey } from './safe-json.js'
 import { distancePointToSegmentMm, WALL_SNAP_MM } from './topology.js'
 import { visualsSchema } from './visuals.js'
 import { createPrivateSpaceTest } from './spatial/edits.js'
@@ -115,9 +115,18 @@ const underlaySchema = z.object({
   assetId: id, boundsMm: z.object({ x: mm, y: mm, width: mm.positive(), height: mm.positive() }),
   opacity: z.number().min(0).max(1), locked: z.boolean().optional(), visibility: visibility.optional(),
 })
+// Copy once into an owned, dense array. Check integers together with the
+// run bounds below instead of allocating a schema result for every sample.
+const terrainRuns = z.custom<number[]>(value =>
+  Array.isArray(value) && value.length >= 2 && value.length <= 2 * 257 * 257
+).transform(input => {
+  const runs = new Array<number>(input.length)
+  for (let i = 0; i < runs.length; i++) runs[i] = input[i]
+  return runs
+})
 const heightfieldGridSchema = z.strictObject({
   originMm: pointMm, cellSizeMm: mm.min(250).max(10000), cols: mm.min(2).max(257), rows: mm.min(2).max(257),
-  rleMm: z.array(mm).min(2).max(2 * 257 * 257),
+  rleMm: terrainRuns,
 })
 
 function validTerrainRuns({ rleMm, cols, rows }: z.infer<typeof heightfieldGridSchema>, limit: number) {
@@ -126,7 +135,7 @@ function validTerrainRuns({ rleMm, cols, rows }: z.infer<typeof heightfieldGridS
   let total = 0
   for (let i = 0; i < rleMm.length; i += 2) {
     const count = rleMm[i], elevation = rleMm[i + 1]
-    if (count <= 0 || Math.abs(elevation) > limit) return false
+    if (!Number.isSafeInteger(count) || !Number.isSafeInteger(elevation) || count <= 0 || Math.abs(elevation) > limit) return false
     total += count
     if (total > size) return false
   }
@@ -563,6 +572,7 @@ const mapTokenSchema = z.object({
   footprint: tokenFootprintSchema, authoredScaleAndAnchor: z.literal(true).optional(), appearance: mapTokenAppearanceSchema.optional(),
 })
 
+const fixtureOffsetMm = pointMm.extend({ elevationMm: mm }).strict().optional()
 const propFields = z.object({
   moduleKind: z.enum(propModuleKinds).optional(),
   pinnedMount: z.enum(['wall', 'door-post', 'bridge-post']).optional(),
@@ -575,8 +585,8 @@ const propFields = z.object({
   bakedJoinGroup: id.optional(),
   autoMount: z.boolean().optional(),
   autoVegetation: z.boolean().optional(),
-  ...layerable, packId: id.optional(), name: z.string(), nameOrigin: nameOriginSchema.optional(), category: propCategory, positionMm: pointMm, elevationMm: mm, rotationDeg: z.number(),
-  sizeMm: propSizeMm, scale: z.number().positive().optional(),
+  ...layerable, packId: id.optional(), name: z.string(), nameOrigin: nameOriginSchema.optional(), category: propCategory, positionMm: pointMm, elevationMm: mm, airborne: z.literal(true).optional(), rotationDeg: z.number(),
+  sizeMm: propSizeMm, scale: z.number().positive().optional(), waterDraftMm: mm.nonnegative().optional(), fixtureOffsetMm,
   mirrored: z.boolean().optional(),
   modelSeed: z.number().int().min(0).max(0xffffffff).optional(),
   packAssetId: z.string().min(1).nullish(),
@@ -594,7 +604,7 @@ export const propSchema = propFields.extend({
 }).refine(prop => !prop.publicBackdrop || isTrustedPublicBackdropProp(prop),
   { path: ['publicBackdrop'], message: '公开背景仅限无房间归属、无自定义内容的公开景观装饰' })
 
-const lightSchema = glow.extend({ ...layerable, positionMm: pointMm, elevationMm: mm, visibility, roomId: id.optional() })
+const lightSchema = glow.extend({ ...layerable, positionMm: pointMm, elevationMm: mm, fixtureOffsetMm, airborne: z.literal(true).optional(), visibility, roomId: id.optional() })
 const maskSchema = z.object({
   ...layerable, polygonMm: ringMm, preservePublicRooms: z.boolean(),
   bottomElevationMm: spatialElevation.optional(), topElevationMm: spatialElevation.optional(),
@@ -891,6 +901,44 @@ function checkWorldRelations(doc: WorldDocumentV2, ctx: z.RefinementCtx) {
 }
 
 const worldSchema = worldFields.superRefine(checkWorldRelations)
+
+// A fresh JSON parse has no accessors, cycles or sparse arrays. Inspect
+// unknown keys too, before the field schemas strip them. Raw object input
+// must continue to go through the descriptor checks in parseWorldBlueprint.
+function checkParsedKeys(value: unknown): void {
+  if (!value || typeof value !== 'object') return
+  if (Array.isArray(value)) {
+    for (const child of value) checkParsedKeys(child)
+    return
+  }
+  for (const key of Object.keys(value)) {
+    if (!isSafeJsonKey(key)) throw new Error(`Unsafe JSON key: ${key}`)
+    checkParsedKeys((value as Record<string, unknown>)[key])
+  }
+}
+
+/** Validate a serialized opening snapshot in independently schedulable
+ * groups, then apply the usual cross-collection rules to the whole world. */
+export function* parseOpeningSteps(text: string, options: ExtensionOptions): Generator<void, WorldDocumentV2> {
+  const raw: unknown = JSON.parse(text)
+  checkParsedKeys(raw)
+  yield
+  const extensions = resolveExtensionRegistry(options).validateDocumentExtensions(
+    raw && typeof raw === 'object' ? Object.getOwnPropertyDescriptor(raw, 'extensions')?.value : undefined)
+  const terrain = { floors: true, terrainAreas: true, escarpments: true } as const
+  const structures = { buildings: true, rooms: true, walls: true } as const
+  const contents = { paths: true, props: true, notes: true, lights: true } as const
+  const a = worldFields.pick(terrain).parse(raw)
+  yield
+  const b = worldFields.pick(structures).parse(raw)
+  yield
+  const c = worldFields.pick(contents).parse(raw)
+  yield
+  const doc = worldFields.omit({ ...terrain, ...structures, ...contents })
+    .transform(rest => ({ ...rest, ...a, ...b, ...c })).superRefine(checkWorldRelations).parse(raw)
+  if (extensions !== undefined) doc.extensions = extensions
+  return protectSpatialVersion(doc)
+}
 
 /** Internal command path only. WorldStore owns the frozen, already parsed
  * previous snapshot. Reuse its rows by reference, never by id or value.

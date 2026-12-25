@@ -70,7 +70,7 @@ import {
 import type { AddRoomInput } from './topology.js'
 import {
   assertSafeJsonKeys, environmentPaintSchema, environmentSchema, fluidSettingsSchema, mapTokenAppearanceSchema, naturalSurfaceSchema, parseWorldBlueprint, propSchema, roofSchema, tacticalGridSchema,
-  parseWorldEdit, terrainHeightfieldSchema, terrainLandformSchema, tokenFootprintSchema,
+  parseOpeningSteps, parseWorldEdit, terrainHeightfieldSchema, terrainLandformSchema, tokenFootprintSchema,
 } from './validate.js'
 import { insertWallJoint, moveWallJoint, removeWallJoint, type WallJointEnd } from './wall-joints.js'
 import { hasNonZeroHeightfield, isTrustedPublicBackdropProp, MAX_TERRAIN_LANDFORM_RUNS, MAX_TERRAIN_LANDFORMS, withFloorHeightfield } from './world.js'
@@ -375,10 +375,18 @@ function changesSpace(before: { spaceId?: Id }, patch: object) {
 const SPACE_TRANSFER_REQUIRED = '请通过所属空间单独调整归属'
 // Only a store can supply a validated, frozen snapshot to its own preview.
 const previewSource = Symbol('previewSource')
+const openingSnapshots = new WeakSet<WorldDocumentV2>()
+export type SupportEntityKind = 'prop' | 'light'
+export type SupportEditRequest = { kind: SupportEntityKind; id: Id; action: 'drop' | 'enable-airborne' }
+export type SupportEditPolicy = (
+  before: WorldDocumentV2, next: WorldDocumentV2, request?: SupportEditRequest,
+) => WorldDocumentV2 | { error: string }
+
 type WorldStoreOptions = ExtensionOptions & {
   readonly [previewSource]?: WorldStore
   readonly districtPlanner?: DistrictPlanner
   readonly elasticCavityFiller?: ElasticCavityFiller
+  readonly supportEditPolicy?: SupportEditPolicy
   /** Grow floor bounds atomically with drawing edits in the studio. */
   readonly expandFloorBounds?: boolean
   /** Loader-only snapshot for one reversible automatic geometry migration. */
@@ -388,7 +396,7 @@ type WorldStoreOptions = ExtensionOptions & {
 type EditableCollection = 'terrainAreas' | 'paths' | 'lights' | 'notes'
 type EditableEntity<K extends EditableCollection> = WorldDocumentV2[K][number]
 type DeletableCollection = EditableCollection | 'walls' | 'props' | 'privacyMasks'
-type EditResult<T> = { doc: WorldDocumentV2; result: T; sites?: ReadonlyMap<Id, Id | null> }
+type EditResult<T> = { doc: WorldDocumentV2; result: T; sites?: ReadonlyMap<Id, Id | null>; supportRequest?: SupportEditRequest }
 
 function withGroundSupport<T extends NewEntity<TerrainAreaV2>>(doc: WorldDocumentV2, input: T, site?: Id | null): T {
   const natural = !input.townSurface && typeof input.material === 'string'
@@ -447,8 +455,20 @@ function translateEntity<T extends MovableEntity>(doc: WorldDocumentV2, entity: 
 }
 
 export class WorldStore {
+  /** A serialized input is owned by the parser throughout every pause.
+   * No caller-provided object can be installed without schema validation. */
+  static *openSteps(text: string, options?: WorldStoreOptions): Generator<void, WorldStore> {
+    const extensions = resolveExtensionRegistry(options)
+    const doc = yield* parseOpeningSteps(text, extensions)
+    yield
+    const snapshot = freezeSnapshot(doc)
+    openingSnapshots.add(snapshot)
+    return new WorldStore(snapshot, { ...options, extensions })
+  }
+
   private districtPlanner?: DistrictPlanner
   private elasticCavityFiller?: ElasticCavityFiller
+  private supportEditPolicy?: SupportEditPolicy
   private linkedDoors: ReadonlySet<Id> = new Set()
   private readonly collectionLocks = new Set<{ keys: ReadonlySet<LayerCollection>; blocked?: (key: LayerCollection) => void }>()
   private readonly history: UndoStack<WorldDocumentV2>
@@ -461,10 +481,11 @@ export class WorldStore {
   constructor(doc: WorldDocumentV2, options?: WorldStoreOptions) {
     this.districtPlanner = options?.districtPlanner
     this.elasticCavityFiller = options?.elasticCavityFiller
+    this.supportEditPolicy = options?.supportEditPolicy
     this.extensionRegistry = resolveExtensionRegistry(options)
     this.expandFloorBounds = options?.expandFloorBounds === true
     const source = options?.[previewSource]
-    const initial = source && source.getSnapshot() === doc
+    const initial = openingSnapshots.delete(doc) || source && source.getSnapshot() === doc
       ? doc : freezeSnapshot(parseWorldBlueprint(doc, this.extensionRegistry))
     const prior = options?.restoredGeometry
     const restore = prior && prior.id === initial.id ? freezeSnapshot(parseWorldBlueprint(prior, this.extensionRegistry)) : undefined
@@ -479,6 +500,10 @@ export class WorldStore {
 
   clearLastError(): void {
     this.lastError = null
+  }
+
+  setSupportEditPolicy(policy?: SupportEditPolicy): void {
+    this.supportEditPolicy = policy
   }
 
   private fail(message: string): null {
@@ -499,6 +524,7 @@ export class WorldStore {
       [previewSource]: this,
       districtPlanner: this.districtPlanner, elasticCavityFiller: this.elasticCavityFiller,
       expandFloorBounds: this.expandFloorBounds, extensions: this.extensionRegistry,
+      supportEditPolicy: this.supportEditPolicy,
     })
     for (const { keys } of this.collectionLocks) draft.bindCollectionLocks([...keys])
     draft.linkedDoors = this.linkedDoors
@@ -515,7 +541,8 @@ export class WorldStore {
     return true
   }
 
-  private commit(next: WorldDocumentV2, skipDistrictPinning = false, parsed = false): boolean {
+  private commit(next: WorldDocumentV2, skipDistrictPinning = false, parsed = false, supportRequest?: SupportEditRequest,
+    checkSupport = true): boolean {
     if (!parsed) {
       next = protectSpatialVersion(next)
       if (next.relations?.spatialVersion) {
@@ -527,10 +554,23 @@ export class WorldStore {
     const exteriors = new Set(next.rooms.filter(r => r.purpose === 'district-exterior').map(r => r.id))
     if (exteriors.size && (next.props.some(p => p.roomId && exteriors.has(p.roomId)) ||
       next.lights.some(p => p.roomId && exteriors.has(p.roomId)))) return this.failFalse('仅外观建筑不能包含室内道具或灯光')
-    if (!skipDistrictPinning) next = trackDistrictEdits(this.getSnapshot(), next)
+    const before = this.getSnapshot()
+    if (checkSupport && this.supportEditPolicy) {
+      try {
+        const supported = this.supportEditPolicy(before, next, supportRequest)
+        if ('error' in supported) return this.failFalse(supported.error)
+        if (supported !== next) {
+          if (!preservesLockedEntities(next, supported)) return this.failFalse('操作会影响已锁定图层上的对象')
+          next = parseWorldEdit(next, supported)
+        }
+        if (supportRequest && sameJsonValue(before, next)) return false
+      } catch (error) {
+        return this.failFalse(formatStoreError(error))
+      }
+    }
+    if (!skipDistrictPinning) next = trackDistrictEdits(before, next)
     // Check the complete result, including indirect edits such as a shared wall
     // changing when a room moves. Fast-path commands also enter through here.
-    const before = this.getSnapshot()
     for (const { keys, blocked } of this.collectionLocks) {
       for (const key of keys) {
         if (sameJsonValue(before[key], next[key]) &&
@@ -575,7 +615,8 @@ export class WorldStore {
     } catch (error) {
       return this.fail(formatStoreError(error))
     }
-    return !sameJsonValue(before, validated) && this.commit(validated, skipDistrictPinning, true) ? next.result : null
+    return (next.supportRequest || !sameJsonValue(before, validated))
+      && this.commit(validated, skipDistrictPinning, true, next.supportRequest) ? next.result : null
   }
 
   private change(input: unknown, apply: (doc: WorldDocumentV2) => WorldDocumentV2 | EditResult<true> | null, protectLayers = true, skipDistrictPinning = false): boolean {
@@ -934,7 +975,7 @@ export class WorldStore {
     }, true, true)
   }
 
-  replaceDocument(doc: WorldDocumentV2): boolean {
+  replaceDocument(doc: WorldDocumentV2, options?: { checkSupport?: boolean }): boolean {
     const before = this.getSnapshot()
     if (doc === before) return false
     let next: WorldDocumentV2
@@ -943,7 +984,8 @@ export class WorldStore {
     } catch {
       return false
     }
-    return this.getSnapshot() === before && !sameJsonValue(before, next) && this.commit(next)
+    return this.getSnapshot() === before && !sameJsonValue(before, next)
+      && this.commit(next, false, false, undefined, options?.checkSupport === true)
   }
 
   placeAssembly(source: WorldDocumentV2, input: AssemblyImportV2): AssemblyV2 {
@@ -2169,7 +2211,20 @@ export class WorldStore {
   }
 
   deleteTerrainArea(id: Id): boolean {
-    return this.deleteEntity('terrainAreas', id)
+    if (!this.supportEditPolicy) return this.deleteEntity('terrainAreas', id)
+    return this.change(id, doc => {
+      const area = doc.terrainAreas.find(item => item.id === id)
+      if (!area || isLayerLocked(doc, area.layerId)) return null
+      const release = <T extends PropV2 | LightV2>(item: T): T => {
+        if (item.spaceId !== id) return item
+        const next = { ...item }
+        delete next.spaceId
+        if (area.visibility === 'gm') next.visibility = 'gm'
+        return next
+      }
+      return { ...doc, terrainAreas: doc.terrainAreas.filter(item => item.id !== id),
+        props: doc.props.map(release), lights: doc.lights.map(release) }
+    })
   }
 
   addPath(input: NewEntity<PathV2>, site?: Id | null): Id | null {
@@ -2272,6 +2327,7 @@ export class WorldStore {
 
   placeMapToken(input: MapTokenPlacementV2 & {
     floorId: Id; positionMm: PointMm; layerId?: Id; elevationMm?: number; spaceId?: Id; supportElevationMm?: number; rotationDeg?: number; visibility?: Visibility
+    airborne?: true
   }, site?: Id | null): Id | null {
     return this.edit(input, doc => {
       const floor = doc.floors.find(floor => floor.id === input.floorId)
@@ -2300,6 +2356,7 @@ export class WorldStore {
       const prop: PropV2 = {
         id, floorId: floor.id, name: input.name, category: 'generic', layer: 'object', volumeKind: 'flat',
         positionMm, elevationMm: input.elevationMm ?? floor.elevationMm, rotationDeg: input.rotationDeg ?? 0,
+        ...(input.airborne !== undefined && { airborne: input.airborne }),
         ...(input.spaceId && { spaceId: input.spaceId }),
         ...(input.supportElevationMm !== undefined && { supportElevationMm: input.supportElevationMm }),
         ...(input.layerId !== undefined && { layerId: input.layerId }), ...(room && { roomId: room.id }),
@@ -2468,6 +2525,35 @@ export class WorldStore {
 
   updateLight(id: Id, patch: Partial<Omit<LightV2, 'id' | 'floorId'>>): boolean {
     return this.updateOnFloor('lights', id, patch)
+  }
+
+  setEntityAirborne(kind: SupportEntityKind, id: Id, airborne: boolean): boolean {
+    return this.change({ kind, id, airborne }, doc => {
+      const key = kind === 'prop' ? 'props' : 'lights'
+      const entity = doc[key].find(item => item.id === id)
+      if (!entity || isLayerLocked(doc, entity.layerId) || !!entity.airborne === airborne) return null
+      if (!airborne && this.supportEditPolicy) {
+        return { doc: { ...doc }, result: true, supportRequest: { kind, id, action: 'drop' } }
+      }
+      const apply = <T extends PropV2 | LightV2>(item: T): T => {
+        if (item.id !== id) return item
+        if (airborne) return { ...item, airborne: true }
+        const { airborne: _airborne, ...grounded } = item
+        return grounded as T
+      }
+      const next = key === 'props' ? { ...doc, props: doc.props.map(apply) } : { ...doc, lights: doc.lights.map(apply) }
+      return { doc: next, result: true,
+        ...(airborne && this.supportEditPolicy && { supportRequest: { kind, id, action: 'enable-airborne' } }) }
+    })
+  }
+
+  dropEntityToSupport(kind: SupportEntityKind, id: Id): boolean {
+    if (!this.supportEditPolicy) return false
+    return this.change({ kind, id }, doc => {
+      const entity = (kind === 'prop' ? doc.props : doc.lights).find(item => item.id === id)
+      if (!entity || isLayerLocked(doc, entity.layerId)) return null
+      return { doc: { ...doc }, result: true, supportRequest: { kind, id, action: 'drop' } }
+    })
   }
 
   deleteLight(id: Id): boolean {

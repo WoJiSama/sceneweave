@@ -191,7 +191,7 @@ describe('short masonry footings', () => {
 })
 
 function testEngine(): SceneweaveThreeEngine {
-  const browser = { devicePixelRatio: 1, requestAnimationFrame: vi.fn(), cancelAnimationFrame: vi.fn() }
+  const browser = Object.assign(new EventTarget(), { devicePixelRatio: 1, requestAnimationFrame: vi.fn(), cancelAnimationFrame: vi.fn() })
   const ownerDocument = Object.assign(new EventTarget(), { defaultView: browser })
   const canvas = Object.assign(new EventTarget(), { ownerDocument, style: {}, clientWidth: 800, clientHeight: 600, remove: vi.fn() })
   const container = { ownerDocument, clientWidth: 800, clientHeight: 600, appendChild: vi.fn() } as unknown as HTMLElement

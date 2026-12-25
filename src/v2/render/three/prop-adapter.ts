@@ -4,7 +4,7 @@ import type { GLTF } from 'three/addons/loaders/GLTFLoader.js'
 import { clone as cloneSkinnedScene } from 'three/addons/utils/SkeletonUtils.js'
 import { z } from 'zod'
 import {
-  getTacticalGrid, getTokenFootprintMm, packAssetManifestSchema, packIdPattern, packModelPath, resolveWeathering,
+  getTacticalGrid, getTokenFootprintMm, hasAbsolutePropElevation, packAssetManifestSchema, packIdPattern, packModelPath, resolveWeathering,
   usesAuthoredTokenTransform, weatheringStrength, type PackAssetManifest,
 } from '@sceneweave/core'
 import type { BuiltProp3D, BuiltPropLight, EmbeddedAssetV2, PropV2, ResolvedPropV2, WeatheringLevel, WorldViewV2 } from '@sceneweave/core'
@@ -1106,7 +1106,7 @@ function buildPackProp(
 }
 
 export function propGroundY(prop: ResolvedPropV2, floor: WorldViewV2['floor'], terrain?: TerrainProviderV2) {
-  if (!terrain || prop.roomId || prop.mount || prop.pinnedMount || prop.growth
+  if (!terrain || hasAbsolutePropElevation(prop) || prop.roomId || prop.mount || prop.pinnedMount || prop.growth
     || (prop.spaceId && terrain.isExcavation?.(prop.spaceId))) return prop.elevationMm / 1000
   return terrain.getGroundHeightAt(prop.positionMm.x / 1000, prop.positionMm.y / 1000, prop.spaceId, prop.supportElevationMm) + (prop.elevationMm - floor.elevationMm) / 1000
 }

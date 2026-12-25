@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import type { RenderCamera } from './render-camera.js'
 import { passBudget } from './adaptive-quality.js'
 import { A4_LOOK_CALIBRATIONS, type A4LookCalibration, type A4WarmupJob } from './a4-contract.js'
 import { releaseMaterial } from './material-link.js'
@@ -25,15 +26,17 @@ export function aoWeights(recipe: number, cal: A4LookCalibration = A4_LOOK_CALIB
 const fragmentShader = /* glsl */ `
   uniform sampler2D sceneDepth;
   uniform vec2 viewSlope, clipRange;
+  uniform bool orthographic;
   uniform ivec2 radialTaps;
   out vec4 obscurance;
   vec2 pixelStep;
 
   float metres(float d) {
+    if (orthographic) return mix(clipRange.x, clipRange.y, d);
     return clipRange.x * clipRange.y / mix(clipRange.y, clipRange.x, d);
   }
   vec3 viewPosition(vec2 uv, float z) {
-    return vec3((2.0 * uv - 1.0) * viewSlope, -1.0) * z;
+    return vec3((2.0 * uv - 1.0) * viewSlope * (orthographic ? 1.0 : z), -z);
   }
   vec3 surfaceDelta(vec2 uv, vec3 p, vec2 delta) {
     vec2 a = uv + delta, b = uv - delta;
@@ -44,7 +47,7 @@ const fragmentShader = /* glsl */ `
   }
   float radial(vec2 center, vec3 p, vec3 normal, float radius, float pixelM, vec2 direction, int count) {
     float bias = min(.24 * radius, .016 * radius + .58 * pixelM);
-    vec2 scale = radius / (-2.0 * p.z * viewSlope);
+    vec2 scale = radius / (2.0 * (orthographic ? 1.0 : -p.z) * viewSlope);
     float sum = 0.0, weight = 0.0;
     for (int i = 0; i < count; ++i) {
       vec2 sampleUV = center + direction * scale * ((float(i) + .6) / float(count));
@@ -83,7 +86,7 @@ const fragmentShader = /* glsl */ `
     vec3 axis = cross(surfaceDelta(uv, p, vec2(pixelStep.x, 0.0)), surfaceDelta(uv, p, vec2(0.0, pixelStep.y)));
     if (dot(axis, axis) < 1e-16) return;
     vec3 normal = normalize(axis);
-    float pixelM = 2.0 * depthM * viewSlope.y * pixelStep.y;
+    float pixelM = 2.0 * (orthographic ? 1.0 : depthM) * viewSlope.y * pixelStep.y;
     float Rc = clamp(.035 * depthM, .25, 1.20);
     float Rm = clamp(1.40 + .12 * depthM, 2.80, 8.00);
     obscurance.r = radial(uv, p, normal, Rc, pixelM, vec2(.9238795, .3826834), radialTaps.x);
@@ -95,7 +98,7 @@ export const bilateralAO = /* glsl */ `
   uniform sampler2D swObscurance;
   uniform vec3 swAoWeights;
   float combinedOcclusion(float depthM) {
-    float metresPerPixel = 2.0 * depthM * viewSlope.y * pixelStep.y;
+    float metresPerPixel = 2.0 * (orthographic ? 1.0 : depthM) * viewSlope.y * pixelStep.y;
     float sigma = clamp(2.5 * metresPerPixel, .025, .25);
     vec2 texel = fogUV / pixelStep * .5 - .5;
     vec2 f = fract(texel);
@@ -126,6 +129,7 @@ export class DualScaleAoPass {
   private readonly uniforms = {
     sceneDepth: { value: null as THREE.DepthTexture | null },
     clipRange: { value: new THREE.Vector2() },
+    orthographic: { value: false },
     viewSlope: { value: new THREE.Vector2() },
     radialTaps: { value: new THREE.Vector2() },
   }
@@ -146,7 +150,7 @@ export class DualScaleAoPass {
     this.scene.add(mesh)
   }
 
-  render(renderer: THREE.WebGLRenderer, source: THREE.WebGLRenderTarget, camera: THREE.PerspectiveCamera,
+  render(renderer: THREE.WebGLRenderer, source: THREE.WebGLRenderTarget, camera: RenderCamera,
     taps: readonly [number, number]) {
     const width = Math.ceil(source.width / 2), height = Math.ceil(source.height / 2)
     this.target ??= new THREE.WebGLRenderTarget(width, height, {
@@ -156,6 +160,7 @@ export class DualScaleAoPass {
     this.target.setSize(width, height)
     this.uniforms.sceneDepth.value = source.depthTexture
     this.uniforms.clipRange.value.set(camera.near, camera.far)
+    this.uniforms.orthographic.value = camera instanceof THREE.OrthographicCamera
     this.uniforms.viewSlope.value.set(1 / camera.projectionMatrix.elements[0], 1 / camera.projectionMatrix.elements[5])
     this.uniforms.radialTaps.value.set(...taps)
     const previous = renderer.getRenderTarget()

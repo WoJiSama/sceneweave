@@ -1,3 +1,4 @@
+import type { RenderCamera } from './render-camera.js'
 import * as THREE from 'three'
 import { mediumOptics, type OpticalUniforms } from './medium-optics.js'
 import { releaseMaterial } from './material-link.js'
@@ -35,7 +36,8 @@ function transparentFragment(source: string, exterior: boolean, submergedClip: b
         vec3 p = q.xyz / max(q.w, 1e-7);
         ${exterior ? 'if (!swExteriorAir(p)) discard;' : ''}
         ${submergedClip ? 'if (swOcean.x > .5 && p.y < swOcean.y + .001 && !swSheltered(p)) discard;' : ''}
-        vec3 direction = p - swEye;
+        swSetSurfaceOrigin(p);
+        vec3 direction = p - swRayEye;
         float distanceM = max(.00001, length(direction));
         SwPath path = swTransport(direction / distanceM, distanceM, false);
         ${output}.rgb = ${additive ? `path.through * ${output}.rgb`
@@ -167,7 +169,7 @@ export class MediumTransparency {
     }
   }
 
-  drawTransparent(scene: THREE.Scene, renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera,
+  drawTransparent(scene: THREE.Scene, renderer: THREE.WebGLRenderer, camera: RenderCamera,
     amount: number, elapsed: number, viewportHeight: number) {
     const { background } = scene
     const { autoClear } = renderer
@@ -243,7 +245,7 @@ function bubbleField(uniforms: OpticalUniforms) {
         vec3 relative = mod(position * 40.0 + rise - cameraPosition + 20.0, 40.0) - 20.0;
         bubble = relative + cameraPosition;
         vec4 view = viewMatrix * vec4(bubble, 1.0);
-        float size = (.012 + .065 * position.x) * swBubbleScale / max(.1, -view.z);
+        float size = (.012 + .065 * position.x) * swBubbleScale / (isOrthographic ? 1.0 : max(.1, -view.z));
         alpha = (1.0 - smoothstep(13.0, 20.0, length(relative))) * smoothstep(.14,.62, -view.z);
         gl_Position = projectionMatrix * view;
         gl_PointSize = clamp(size, 1.35, 21.0);
@@ -260,7 +262,8 @@ function bubbleField(uniforms: OpticalUniforms) {
         if (r > 1.0) discard;
         float glint = 1.0 - smoothstep(.08, .45, length(v + vec2(.24,.43)));
         float edge = smoothstep(.24,.81,r) * (1.0 - smoothstep(.73,1.0,r));
-        vec3 ray = bubble - swEye;
+        swSetSurfaceOrigin(bubble);
+        vec3 ray = bubble - swRayEye;
         float len = max(.001, length(ray));
         SwPath path = swTransport(ray / len, len, false);
         gl_FragColor = vec4(path.light + path.through * vec3(.83,1.25,1.32),

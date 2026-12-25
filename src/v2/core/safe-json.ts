@@ -1,9 +1,8 @@
-const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype'])
-
 type JsonMode = 'keys' | 'copy' | 'copyDocument'
 
 export function isSafeJsonKey(key: string): boolean {
-  return !forbiddenKeys.has(key)
+  // Avoid hashing every decimal index of large terrain arrays.
+  return key !== '__proto__' && key !== 'constructor' && key !== 'prototype'
 }
 
 /** Inspect descriptors before reading values, so validating or copying input never invokes its accessors. */

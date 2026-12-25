@@ -1,4 +1,6 @@
 import * as THREE from 'three'
+import { filterSceneForAudience } from '@sceneweave/core'
+import { resolveSupportPlane } from '@sceneweave/terrain'
 import { Detail } from './details.js'
 import { Layout, mm, oval, pt, smooth, type XY } from './layout.js'
 
@@ -187,10 +189,17 @@ export default async function compose(id: string, title: string) {
   await marketBunting(w)
   await millSails(w)
   const ferry = await airFerry(w)
-  ferry(25, 26, 1.28, { elevationMm: 36300 })
-  ferry(77, 29, .91, { elevationMm: 27700 })
+  ferry(25, 26, 1.28, { elevationMm: 36300, airborne: true })
+  ferry(77, 29, .91, { elevationMm: 27700, airborne: true })
   w.floor = w.base
-  for (const [x, y] of [[31, 70.8], [59.5, 77.5], [55.98, 65.2]]) w.prop('lantern', x, y, [.42, .42, .82], { elevationMm: 570 })
+  // Set the lamps on the pavilion floor and the two ends of the jetty.
+  const supports = filterSceneForAudience(w.doc, 'gm')
+  for (const [x, y] of [[31, 70.8], [59.5, 77.5], [55.75, 65.6]]) {
+    const support = resolveSupportPlane(supports, { ...pt([x, y]), elevationMm: 1000 }, { floorId: w.base.id })
+    if (!support || support.pointMm.elevationMm < 0) throw Error('Missing pavilion or jetty under a lantern')
+    const level = support.pointMm.elevationMm
+    w.prop('lantern', x, y, [.42, .42, .82], { elevationMm: level, supportElevationMm: level })
+  }
   for (let i = 0; i < 32; i++) {
     const x = 42 + w.random() * 21, y = 77 + w.random() * 6
     if (Math.abs(x - 53) < 2.8 || Math.abs(x - 59) < 1.45) continue

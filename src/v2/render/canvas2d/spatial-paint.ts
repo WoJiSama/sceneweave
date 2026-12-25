@@ -1,5 +1,6 @@
 import { escarpmentTrace, type BoundsMm, type EnclosureV2, type PointMm, type WorldViewV2 } from '@sceneweave/core'
 import { excavationWallSegments, geologyForView } from '@sceneweave/terrain'
+import type { PlanGroundResult } from './plan-ground.js'
 
 type Context = CanvasRenderingContext2D
 function ring(ctx: Context, points: readonly PointMm[]) {
@@ -43,7 +44,7 @@ function excludeDryInteriors(ctx: Context, view: WorldViewV2, visible: BoundsMm,
   }
 }
 
-function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm) {
+function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm, prepared?: PlanGroundResult) {
   const level = view.environment.globalWaterLevelMm
   if (level === undefined) return
   const cuts = view.excavations?.filter(item => item.floorId === view.floor.id && item.bottomElevationMm < level)
@@ -75,7 +76,7 @@ function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm) {
     ctx.rect(x, y, width, height)
     if (relief) {
       const host = view.floor.surfaceHostFloorId ?? view.floor.id
-      for (const polygon of geologyForView(view).solidSlice(host, level, 'surface')) {
+      for (const polygon of prepared?.ocean ?? geologyForView(view).solidSlice(host, level, 'surface')) {
         for (const outline of polygon) {
           for (const [i, [u, v]] of outline.entries()) {
             if (!i) ctx.moveTo(u, v)
@@ -110,7 +111,8 @@ function drawOcean(ctx: Context, view: WorldViewV2, visible: BoundsMm) {
 }
 
 /** Draw below furniture, buildings, labels and the final opaque privacy pass. */
-export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number, color: boolean) {
+export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: BoundsMm, pixel: number, color: boolean,
+  prepared?: PlanGroundResult | null) {
   if (!view.excavations?.length && !view.escarpments?.length && !view.spatialReferences?.length && view.environment.globalWaterLevelMm === undefined) return
   ctx.save()
   for (const cut of view.excavations ?? []) {
@@ -127,7 +129,7 @@ export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: Boun
     }
   }
   ctx.globalAlpha = 1
-  if (color) drawOcean(ctx, view, visible)
+  if (color && prepared !== null) drawOcean(ctx, view, visible, prepared)
   for (const cliff of view.escarpments ?? []) {
     const outline = escarpmentTrace(cliff)
     ctx.strokeStyle = color ? '#634635' : '#272522'
@@ -141,7 +143,7 @@ export function drawSpatialGround(ctx: Context, view: WorldViewV2, visible: Boun
     }
   }
   ctx.setLineDash([])
-  const section = excavationWallSegments(view)
+  const section = prepared === null ? [] : prepared?.walls ?? excavationWallSegments(view)
   if (section.length) {
     ctx.beginPath()
     ctx.lineCap = 'round'

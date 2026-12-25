@@ -14,13 +14,14 @@ interface GestureOptions {
   brush: TerrainSculptConfig
   analysis: TerrainAnalysis
   drag: boolean
+  space: RefObject<boolean>
   onCommit: (heightfield: TerrainHeightfieldV2, landform?: TerrainLandformStampV2) => void
   onError: (message: string) => void
   onRead: (reading?: TerrainReading) => void
 }
 
 /** Catch an explicit paint drag before OrbitControls. Unmodified camera gestures keep their normal bindings. */
-export function useTerrainGestures({ host, engine, floor, brush, analysis, drag, editor, onCommit, onError, onRead }: GestureOptions) {
+export function useTerrainGestures({ host, engine, floor, brush, analysis, drag, space, editor, onCommit, onError, onRead }: GestureOptions) {
   const commit = useEffectEvent(onCommit)
   const report = useEffectEvent(onError)
   const read = useEffectEvent(onRead)
@@ -56,7 +57,7 @@ export function useTerrainGestures({ host, engine, floor, brush, analysis, drag,
         if (!touch) event.stopPropagation()
         return
       }
-      if (!event.isPrimary || event.button !== 0 || !(drag || event.shiftKey) || event.altKey) return preview()
+      if (!event.isPrimary || event.button !== 0 || !(drag || event.shiftKey) || event.altKey || space.current) return preview()
       event.preventDefault()
       // Touch events reach the canvas so a second finger can take over for pinch/pan.
       if (!touch) event.stopPropagation()
@@ -124,5 +125,5 @@ export function useTerrainGestures({ host, engine, floor, brush, analysis, drag,
       editor.current?.setTerrainPreview()
       read()
     }
-  }, [engine, host, floor, brush, analysis, drag, editor])
+  }, [engine, host, floor, brush, analysis, drag, space, editor])
 }

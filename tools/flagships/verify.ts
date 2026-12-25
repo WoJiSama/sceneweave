@@ -4,7 +4,8 @@ import {
   type AudienceSceneV2, type EnvironmentV2, type PointMm, type SpatialQueryV2, type WorldDocumentV2,
 } from '@sceneweave/core'
 import { importProjectArchiveV2 } from '@sceneweave/storage'
-import { compileColliders, compileGeology, compileSpatialQuery, prepareSpatialScene, resolveWalkArrival } from '@sceneweave/terrain'
+import { collectSupportDiagnostics, compileColliders, compileGeology, compileSpatialQuery, evaluateEntitySupport,
+  prepareSpatialScene, resolveWalkArrival } from '@sceneweave/terrain'
 
 // Keep all scene-specific expectations in the authoring tools.
 export const flagshipSpecs = {
@@ -59,6 +60,26 @@ export function verifyFlagship(key: keyof typeof flagshipSpecs, title: string, s
   assert(store.redo() && store.getSnapshot().rooms[0].name === 'Preview')
   for (const audience of ['gm', 'player'] as const) {
     const scene = prepareSpatialScene(filterSceneForAudience(doc, audience))
+    if (audience === 'gm') {
+      assert.deepEqual(collectSupportDiagnostics(scene), [])
+      const airborne = doc.props.filter(prop => prop.airborne).map(prop => prop.modelAssetId)
+      assert.deepEqual(airborne, key === 'sky-island' ? Array(2).fill('air-ferry') :
+        key === 'atlantis' ? Array(7).fill('silver-dart') : [])
+      assert(!doc.lights.some(light => light.airborne))
+      for (const fixture of [...doc.props, ...doc.lights].filter(item => item.fixtureOffsetMm)) {
+        const plane = evaluateEntitySupport(scene, fixture).plane
+        assert(plane && plane.normal.z <= 0, fixture.id + ' must reach an actual fixture support')
+      }
+      if (key === 'cliff-fortress') {
+        const boats = doc.props.filter(prop => prop.modelAssetId === 'fishing-cutter')
+        assert.equal(boats.length, 4)
+        for (const boat of boats) {
+          assert.equal(boat.waterDraftMm, 180)
+          const plane = evaluateEntitySupport(scene, boat).plane
+          assert(plane?.kind === 'water' && plane.pointMm.elevationMm === boat.elevationMm + boat.waterDraftMm)
+        }
+      }
+    }
     verifyLook(scene.environment)
     for (const floor of scene.floors) verifyLook(floor.environment)
     const query = compileSpatialQuery(scene)
@@ -71,7 +92,12 @@ export function verifyFlagship(key: keyof typeof flagshipSpecs, title: string, s
       assert.notEqual(query.mediumAt(view.positionMm), 'solid', view.name)
       if (view.arrivalFeetMm) assert(resolveWalkArrival(query, view.arrivalFeetMm), view.name)
     }
-    if (key === 'sky-island') verifyIslands(scene, query)
+    if (key === 'sky-island') {
+      verifyIslands(scene, query)
+      const ferries = scene.floors.flatMap(f => f.props.filter(prop => prop.modelAssetId === 'air-ferry'))
+      assert.equal(ferries.length, 2)
+      assert(ferries.every(prop => prop.airborne))
+    }
     if (key === 'atlantis') verifyEnclosures(scene, query)
     if (key === 'cliff-fortress') verifyFortress(doc, scene, query)
     if (key === 'canyon-city') verifyCanyon(scene, query)

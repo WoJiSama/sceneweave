@@ -1,6 +1,6 @@
 import earcut from 'earcut'
 import {
-  effectiveOpeningBlocksMovement, effectiveOpeningBlocksSight, getFluidSurfaceElevationMm, isLayerHidden,
+  effectiveOpeningBlocksMovement, effectiveOpeningBlocksSight, getFluidSurfaceElevationMm, hasAbsolutePropElevation, isLayerHidden,
   propJointFootprintsMm, propRotationAxes, wallLengthMm,
   type Id, type MaterialCategory, type PathSectionMm, type PathV2, type PointMm, type ResolvedMaskVolumeV2, type SpatialNormalV2, type SpatialSurfaceKindV2,
   type TracePurposeV2, type WallV2, type WorldPointMm, type WorldViewV2,
@@ -227,7 +227,8 @@ function wallPieces(wall: WallV2, add: (src: SolidSource, ring: PointMm[], low: 
   emit(cursor, length)
 }
 
-export function spatialSolids(views: readonly WorldViewV2[], masks: readonly ResolvedMaskVolumeV2[], geology: GeologyV2) {
+export function spatialSolids(views: readonly WorldViewV2[], masks: readonly ResolvedMaskVolumeV2[], geology: GeologyV2,
+  editingSupport = false) {
   const parts: Solid[] = []
   function add(src: SolidSource, ring: PointMm[], low: number, high: number, holes: PointMm[][] = []) {
     if (ring.length < 3 || !Number.isFinite(low + high)) return
@@ -239,10 +240,19 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
     const source = (item: { id: Id; spaceId?: Id }, kind: SpatialSurfaceKindV2) => ({ floorId, entityId: item.id, spaceId: item.spaceId, kind })
     const heights = new Map<Id, number>()
     const buildings = new Map(view.buildings.map(b => [b.id, b]))
+    const rooms = new Map(view.rooms.filter(visible).map(room => [room.id, room]))
     for (const wall of view.walls) {
       if (!visible(wall)) continue
       wallPieces(wall, add)
       for (const room of wall.roomIds) heights.set(room, Math.max(heights.get(room) ?? 0, wall.heightMm))
+      if (editingSupport && wall.roomIds.length === 1) {
+        const room = rooms.get(wall.roomIds[0])
+        const building = buildings.get(room?.buildingId ?? '')
+        const count = room?.storeySection?.storeys ?? room?.frontage?.storeys ?? building?.profile?.storeys ?? 1
+        const step = room?.storeySection?.heightMm ?? building?.profile?.storeyHeightMm ?? wall.heightMm
+        const extend = count * step - wall.heightMm
+        if (extend > 0) wallPieces({ ...wall, elevationMm: wall.elevationMm + wall.heightMm, heightMm: extend, openings: [] }, add)
+      }
     }
     for (const room of view.rooms) {
       if (!visible(room)) continue
@@ -250,7 +260,7 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
       add(source(room, 'floor'), room.polygonMm, base - 100, base)
       const building = buildings.get(room.buildingId ?? '')
       const roof = room.frontage?.roof ?? building?.roof
-      if (!roof || roof.style === 'none') continue
+      if (!roof || roof.style === 'none' || room.storeySection?.hasRoof === false) continue
       const height = room.storeySection?.heightMm ?? building?.profile?.storeyHeightMm ?? heights.get(room.id) ?? 3000
       const storeys = room.storeySection ? 1 : room.frontage?.storeys ?? building?.profile?.storeys ?? 1
       const roofBase = base + height * storeys
@@ -258,10 +268,11 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
     }
     const cavities = new Set(view.excavations?.map(c => c.id))
     for (const prop of view.props) {
-      if (!visible(prop) || prop.isDecoration || prop.growth || prop.volumeKind === 'flat' || prop.layer === 'ground') continue
+      if (!visible(prop) || (prop.isDecoration && !(editingSupport && prop.modelAssetId)) || prop.growth ||
+          prop.volumeKind === 'flat' || prop.layer === 'ground') continue
       const { positionMm: p, sizeMm, scale = 1 } = prop
       if (sizeMm.height * scale < 100) continue
-      const base = prop.roomId || prop.mount || prop.pinnedMount || (prop.spaceId && cavities.has(prop.spaceId))
+      const base = hasAbsolutePropElevation(prop) || prop.roomId || prop.mount || prop.pinnedMount || (prop.spaceId && cavities.has(prop.spaceId))
         ? prop.elevationMm : (geology.groundAt(floorId, p, prop.spaceId, prop.supportElevationMm) ?? view.floor.elevationMm) + prop.elevationMm - view.floor.elevationMm
       const w = sizeMm.width * scale / 2, d = sizeMm.depth * scale / 2
       const { cos, sin } = propRotationAxes(prop.rotationDeg)
@@ -301,6 +312,16 @@ export function spatialSolids(views: readonly WorldViewV2[], masks: readonly Res
       if (area.kind !== 'water' || !visible(area)) continue
       const level = getFluidSurfaceElevationMm(view, area)
       add(source(area, 'water'), area.polygonMm, level, level)
+    }
+    if (editingSupport) {
+      for (const pier of view.derivedRelations?.waterfronts ?? []) {
+        for (const polygon of pier.platforms) {
+          add(source(pier, 'bridge'), polygon.outerMm, pier.elevationMm - PATH_SLAB_MM, pier.elevationMm, polygon.holesMm)
+        }
+        for (const { polygon, elevationMm } of pier.steps ?? []) {
+          add(source(pier, 'stairs'), polygon.outerMm, elevationMm - PATH_SLAB_MM, elevationMm, polygon.holesMm)
+        }
+      }
     }
   }
   for (const mask of masks) add({ kind: 'privacy-mask', entityId: mask.id, floorId: mask.floorId },

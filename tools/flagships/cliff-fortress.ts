@@ -178,8 +178,9 @@ async function passage(w: Layout) {
   }
   const doors = await bronzeGate(w)
   doors(52, 8, 1, { ...place, isDecoration: false })
-  for (const [y, h, power] of [[10.5, 7.6, 28], [13, 15.6, 24], [19.5, 4, 11], [25, 9, 13]]) {
-    w.light(52, y, h, 16, power, '#ffb65d', spaceId)
+  // Keep the emitters inside the passage, suspended from the stone keystones.
+  for (const [y, h, power, ring] of [[10.5, 7.6, 28, 10.8], [13, 15.6, 24, 10.8], [19.5, 4, 11, 18], [25, 9, 13, 26.6]]) {
+    w.light(52, y, h, 16, power, '#ffb65d', spaceId, [52, ring, .68 + 12.44 + 7.31])
   }
   // Slightly projecting courses pick up moonlight on the tower drums.
   const trim = new Detail()
@@ -298,7 +299,8 @@ export default async function compose(id: string, title: string) {
   await inn(w)
   const boat = await cutter(w)
   for (const [x, y, s, deg] of [[24, 73, .97, 89], [38.1, 72.12, .86, 113], [73.2, 61, .76, 166], [86, 47.3, .72, 131]]) {
-    boat(x, y, s, { rotationDeg: deg, elevationMm: mm(4.12 - .45 * Math.cos(x * .43 + y * .12)) })
+    // Keep the hull at the waterline, independent of changes to the seabed.
+    boat(x, y, s, { rotationDeg: deg, waterDraftMm: 180, elevationMm: (env.globalWaterLevelMm ?? 0) - 180 })
   }
   w.pose('01 远望 · 夜潮入港', [64.2, 85.4, 5.15], [51.72, 19.1, 15.8], 61)
   w.pose('02 余烬 · 归港夜客', [35.2, 55.17, 2.29], [26.35, 54.04, 2.15], 78, [35.2, 55.17, .68])

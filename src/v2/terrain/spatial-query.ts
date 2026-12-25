@@ -4,7 +4,8 @@ import {
   type SpatialScopeV2, type SpatialSurfaceHitV2, type SpatialSurfaceKindV2, type SpatialTraceHitV2,
   type TracePurposeV2, type WorldPointMm, type WorldViewV2,
 } from '@sceneweave/core'
-import { bindGeologyToView, compileGeology, resolveSupportedFloors } from './geology.js'
+import { bindGeologyToView, compileGeology, compileGeologySteps, resolveSupportedFloorSteps } from './geology.js'
+import { finishTerrain } from './steps.js'
 import { fluidRing, padBounds, pointBounds, segmentBounds, spatialIndex } from './fluid-geometry.js'
 import { deriveSpills } from './spills.js'
 import { facetsOf, interpolateSpace, spatialSolids, surfaceBlocks, traceSolid } from './spatial-solids.js'
@@ -46,6 +47,11 @@ function structuralRocks(scene: AudienceSceneV2, views: readonly WorldViewV2[]) 
 /** Only accepts audience projections. A single layer can still use hidden
  * support, rock and spill landings without displaying any ghost geometry. */
 export function prepareSpatialScene(input: AudienceSceneV2): AudienceSceneV2 {
+  return finishTerrain(prepareSpatialSceneSteps(input))
+}
+
+/** Yield only between complete geometry operations, before publishing the scene. */
+export function* prepareSpatialSceneSteps(input: AudienceSceneV2): Generator<void, AudienceSceneV2> {
   const previous = prepared.get(input)
   if (previous) return previous
   // A floor reference only locates a candidate. Verify the complete ordered
@@ -63,8 +69,10 @@ export function prepareSpatialScene(input: AudienceSceneV2): AudienceSceneV2 {
       return candidate
     }
   }
-  const scene = resolveSupportedFloors(input)
-  const geology = compileGeology(scene)
+  const scene = yield* resolveSupportedFloorSteps(input)
+  const geology = yield* compileGeologySteps(scene)
+  const ready = prepared.get(input)
+  if (ready) return ready
   let result = scene
   if (scene.floors.some(view => view.floor.terrainDomain === 'patches' && view.terrainAreas.some(a => a.kind === 'water'))) {
     // Falls land on the original hosts. Only the completed spill paths
@@ -122,9 +130,14 @@ export function compileSpatialQuery(input: AudienceSceneV2, scope?: SpatialScope
   return buildQuery(prepareSpatialScene(input), scope)
 }
 
-function buildQuery(scene: AudienceSceneV2, scope?: SpatialScopeV2, forSpills = false): SpatialQueryV2 {
+/** Editor contact checks use authored solids and geological host intervals. */
+export function compileEditingSupportQuery(input: AudienceSceneV2): SpatialQueryV2 {
+  return buildQuery(prepareSpatialScene(input), undefined, false, true)
+}
+
+function buildQuery(scene: AudienceSceneV2, scope?: SpatialScopeV2, forSpills = false, forSupport = false): SpatialQueryV2 {
   const all = !scope || scope.composition === 'world'
-  const key = forSpills ? 'spills' : all ? '*' : 'floor:' + scope.activeFloorId
+  const key = forSupport ? 'editing-support' : forSpills ? 'spills' : all ? '*' : 'floor:' + scope.activeFloorId
   const queries = cache.get(scene) ?? new Map<string, QueryIndexes>()
   const indexes: QueryIndexes = queries.get(key) ?? {}
   if (indexes.query) return indexes.query
@@ -158,7 +171,7 @@ function buildQuery(scene: AudienceSceneV2, scope?: SpatialScopeV2, forSpills = 
   // support floor behind a single editing layer. Never walk on box tops.
   function rocks(bounds: BoundsMm, opt: SpatialQueryOptionsV2 | undefined,
     visit: (part: Parameters<typeof facetsOf>[0]) => void) {
-    if (forSpills) return
+    if (forSpills || forSupport) return
     indexes.rocks ??= structuralRocks(scene, scene.floors.filter(v => relevantHost(v.floor.id)))
     indexes.rocks.search(bounds, part => {
       if (relevantHost(part.floorId, opt) && opt?.excludeEntityId !== part.entityId) visit(part)
@@ -166,7 +179,7 @@ function buildQuery(scene: AudienceSceneV2, scope?: SpatialScopeV2, forSpills = 
   }
   // A sky-only scene never pays to prepare all object footprints.
   function solids() {
-    return indexes.solids ??= spatialSolids(views, masks, geology)
+    return indexes.solids ??= spatialSolids(views, masks, geology, forSupport)
   }
 
   function intervals(p: PointMm, options?: SpatialQueryOptionsV2) {
@@ -184,7 +197,7 @@ function buildQuery(scene: AudienceSceneV2, scope?: SpatialScopeV2, forSpills = 
     solids().at(p, part => {
       if (part.kind === 'water' || !relevant(part, options)) return
       result.push({ bottomElevationMm: part.bottom(p), topElevationMm: part.top(p), bottom: part.kind, top: part.kind,
-        floorId: part.floorId, entityId: part.entityId })
+        floorId: part.floorId, entityId: part.entityId, topNormal: part.normal, bottomNormal: part.bottomNormal })
     })
     return result.sort((a, b) => a.bottomElevationMm - b.bottomElevationMm || a.topElevationMm - b.topElevationMm)
   }

@@ -10,6 +10,24 @@ export type Program = NonNullable<WebGLRenderer['info']['programs']>[number] & {
 // cannot make a later program with the same key appear ready.
 const initialized = new WeakMap<WebGLRenderer, WeakSet<Program>>()
 
+/** Poll without draining the render queue from the main thread. */
+export function* waitForUploads(renderer: WebGLRenderer): BuildSteps<void> {
+  const gl = renderer.getContext() as WebGL2RenderingContext
+  if (!gl.fenceSync) return
+  const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+  if (fence) {
+    try {
+      gl.flush()
+      const deadline = performance.now() + 250
+      while (performance.now() < deadline && gl.clientWaitSync(fence, 0, 0) === gl.TIMEOUT_EXPIRED) {
+        if (yield 'frame') break
+      }
+    } finally {
+      gl.deleteSync(fence)
+    }
+  }
+}
+
 export function collectPrograms(renderer: WebGLRenderer, materials: Set<Material>, programs: Set<Program>) {
   for (const m of materials) {
     const state = renderer.properties.get(m) as { programs?: Map<string, Program> }

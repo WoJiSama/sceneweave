@@ -1,6 +1,6 @@
 import { sameJsonValue, type AudienceSceneV2, type WorldViewV2 } from '@sceneweave/core'
 import {
-  compileRockMassPlan, geologyForView, hasRockMassHosts, prepareSpatialScene,
+  compileRockMassPlanSteps, geologyForView, hasRockMassHosts, prepareSpatialScene,
   type bakeSkyVisibility, type EdgeEcologyPlanV3, type GeologyV2, type RockContactFieldV3, type RockMassPlanV3,
   type RockSurfaceSetV3, type SkyVisibilityInput,
 } from '@sceneweave/terrain'
@@ -130,7 +130,8 @@ function launch(scene: AudienceSceneV2, quality: ThreeQuality, limits: Limits, u
         if (!hasRockMassHosts(view)) continue
         yield
         if (stopped) return
-        const plan = compileRockMassPlan(view, scene)
+        const plan = yield* compileRockMassPlanSteps(view, scene)
+        if (stopped) return
         floors.get(view)!.plan = plan
         solved.push(plan)
       }

@@ -1726,6 +1726,35 @@ describe('atmosphere mood edits', () => {
   })
 })
 
+describe('lighting look edits', () => {
+  it('sets, switches and removes only the look with one undo step each', () => {
+    const doc = createBlankWorld()
+    doc.environment = { ...doc.environment, mood: 'grim', weather: 'fog', timeOfDay: 'night', weathering: 'weathered' }
+    const store = new WorldStore(doc)
+    const before = store.getSnapshot()
+
+    expect(store.setEnvironment({ lookStyle: undefined })).toBe(false)
+    expect(store.canUndo()).toBe(false)
+    expect(store.setEnvironment({ lookStyle: 'monumental' })).toBe(true)
+    const monumental = store.getSnapshot()
+    expect(monumental.environment).toStrictEqual({ ...before.environment, lookStyle: 'monumental' })
+    expect(store.setEnvironment({ lookStyle: 'monumental' })).toBe(false)
+    roundTrip(store, before)
+
+    expect(store.setEnvironment({ lookStyle: 'miniature' })).toBe(true)
+    const miniature = store.getSnapshot()
+    expect(miniature.environment).toStrictEqual({ ...before.environment, lookStyle: 'miniature' })
+    roundTrip(store, monumental)
+
+    expect(store.setEnvironment({ lookStyle: undefined })).toBe(true)
+    const cleared = store.getSnapshot()
+    expect(cleared.environment).toStrictEqual(before.environment)
+    expect(cleared.environment).not.toHaveProperty('lookStyle')
+    expect(store.setEnvironment({ lookStyle: undefined })).toBe(false)
+    roundTrip(store, miniature)
+  })
+})
+
 describe('native starter worlds', () => {
   it.each([
     ['outdoor', 24000, 18000, 'ground-grass', 'fantasy-medieval'],

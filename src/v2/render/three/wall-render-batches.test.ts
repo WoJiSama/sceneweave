@@ -139,6 +139,27 @@ function visibleRegions(batches: WallRenderBatches): DrawMesh[] {
   return batches.group.children.filter(child => child.visible && child.name === 'render-wall-region') as DrawMesh[]
 }
 
+it('never exposes incomplete wall batches or hides original sources between build steps', () => {
+  const { walls, mount } = fixture(48)
+  const batches = mount()
+  const initial = batches.group.children.slice()
+  const viewport = { camera: new THREE.PerspectiveCamera(), viewportHeight: 720 }
+  const pending = batches.prepareFast(viewport)
+  expect(pending.next().done).toBe(false)
+  batches.invalidateFast()
+  for (const _step of pending) expect(batches.group.children).toEqual(initial)
+  expect(batches.group.children).toEqual(initial)
+  for (const _step of batches.prepareFast(viewport)) {
+    expect(walls.every(({ slab }) => slab.layers.mask === 1)).toBe(true)
+    expect(batches.group.children.every(node => !node.visible)).toBe(true)
+  }
+  batches.render(() => {
+    expect(walls.every(({ slab }) => slab.layers.mask === 0)).toBe(true)
+    expect(visibleInstances(batches).length).toBeGreaterThan(0)
+  }, true, true, viewport)
+  expect(walls.every(({ slab }) => slab.layers.mask === 1)).toBe(true)
+})
+
 it('keeps the street proxy after a pending door model hides its fallback geometry', async () => {
   const { walls, tracker, mount, scene } = fixture(24)
   walls.forEach(({ slab }, i) => slab.geometry.scale(1 + i / 50, 1, 1))
