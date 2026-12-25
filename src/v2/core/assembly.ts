@@ -239,7 +239,10 @@ function transformContent(content: AssemblyContent, point: (value: PointMm) => P
       return moved
     }),
     walls: content.walls.map(wall => height({ ...wall, startMm: point(wall.startMm), endMm: point(wall.endMm) })),
-    terrainAreas: content.terrainAreas.map(area => height({ ...polygon(area), fluid: transformFluidSettingsMm(area.fluid, point, direction, elevationOffset) })),
+    terrainAreas: content.terrainAreas.map(area => height({ ...polygon(area),
+      ...(area.furrowAngleDeg !== undefined && turns && { furrowAngleDeg: (area.furrowAngleDeg % 180 + turns * 90 + 180) % 180 }),
+      fluid: transformFluidSettingsMm(area.fluid, point, direction, elevationOffset),
+    })),
     paths: content.paths.map(path => height({ ...path, centerlineMm: path.centerlineMm.map(point),
       fromElevationMm: path.fromElevationMm === undefined ? undefined : numberMm(path.fromElevationMm + elevationOffset),
       toElevationMm: path.toElevationMm === undefined ? undefined : numberMm(path.toElevationMm + elevationOffset) })),

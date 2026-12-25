@@ -5,6 +5,7 @@ import { getBuildingDetails2D } from './building-appearance.js'
 import { waterPainter } from './fluid-paint.js'
 import type { grassPainter } from './grass-paint.js'
 import { PlanGround2D } from './plan-ground.js'
+import type { PlacementFrame2D } from './stage-motion.js'
 
 type Context = CanvasRenderingContext2D
 type EnvironmentTime = { grass: number; water: number }
@@ -259,7 +260,7 @@ export class PlanLayerCache2D {
  * re-run hit tests, overlay callbacks, tile sampling or edits. */
 export class EnvironmentMotion2D {
   enabled = true
-  placement?: ReadonlyMap<string, { xMm: number; yMm: number; scale: number }>
+  placement?: PlacementFrame2D
   coarseGround = false
   waterPaused = false
   draft?: EnvironmentStrokeV2

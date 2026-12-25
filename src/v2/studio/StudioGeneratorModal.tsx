@@ -7,6 +7,7 @@ import {
 import { CREATION_THEME_LABELS, DEFAULT_CREATION_THEME, isCreationThemeId } from './pack-registry.js'
 import { MapPreview } from './MapPreview.js'
 import { sceneEffects, weatherLabels } from './scene-effects.js'
+import './studio-generator.css'
 
 const covers = { interior: 'thumbs/fantasy.webp', dungeon: 'thumbs/ruins.webp', wilderness: 'thumbs/wilderness.webp', street: 'street-stage1.png' }
 const sizes = { small: '小', medium: '中', large: '大' } as const

@@ -1,3 +1,4 @@
+import { House, Mountain, Sprout, Trees, Waves, Wheat } from 'lucide-react'
 import type { DistrictV2, Id } from '@sceneweave/core'
 import type { DrawShapeMode } from '@sceneweave/render-canvas2d'
 import type { DistrictMode } from '../district-session.js'
@@ -5,7 +6,7 @@ import { WORKSPACE_DISTRICT_ACTIONS, WORKSPACE_DISTRICT_INSERT_LABEL, WORKSPACE_
 
 type ForestRole = NonNullable<Extract<WorkspaceIntent, { kind: 'drawDistrict' }>['forestRole']>
 type DistrictShape = Extract<DrawShapeMode, 'rect' | 'polygon' | 'freehand'>
-type DistrictSettings = Pick<DistrictV2, 'kind' | 'density' | 'seed'>
+type DistrictSettings = Pick<DistrictV2, 'kind' | 'density' | 'seed' | 'waterForm' | 'plateauHeightMm'>
 
 export interface DistrictDrawingSettings extends DistrictSettings {
   shape: DistrictShape
@@ -17,9 +18,11 @@ export interface DistrictDrawingSettings extends DistrictSettings {
 
 export type DistrictInlineBarProps = {
   disabled?: boolean
+  resolvedWaterForm?: 'river' | 'lake' | 'elongated' | 'basin' | 'submerged'
   onReroll: () => void
 } & ({
   mode: 'draw'
+  drafting?: boolean
   value: DistrictDrawingSettings
   roads?: readonly { id: Id; name: string }[]
   onChange: (patch: Partial<DistrictDrawingSettings>) => void
@@ -38,7 +41,15 @@ export type DistrictInlineBarProps = {
   activeOperation?: DistrictMode
 })
 
-const purposes = [['meadow', '草地'], ['forest', '森林'], ['village', '住宅区']] as const
+export const DISTRICT_ECOLOGIES = [
+  ['meadow', '草地', Sprout], ['forest', '森林', Trees], ['village', '住宅区', House],
+  ['water', '河流或水域', Waves], ['farmland', '农田', Wheat], ['plateau', '悬崖高台', Mountain],
+] as const
+
+const waterReadout = {
+  river: '顺坡成河', lake: '平地成湖', elongated: '沿长轴成溪', basin: '洼地成湖', submerged: '低于水位成湖',
+}
+const waterForms = [['auto', '自动'], ['river', '河流'], ['lake', '湖泊']] as const
 const shapes = [['rect', '矩形'], ['polygon', '多边形'], ['freehand', '手绘']] as const
 const forestRoles = [['backdrop', '背景景观'], ['solid', '实体阻挡']] as const
 
@@ -54,26 +65,61 @@ export function DistrictActions({ onIntent, onInsert }: { onIntent: (intent: Wor
 }
 
 export function DistrictInlineBar(props: DistrictInlineBarProps) {
-  const { kind, seed, density } = props.value
+  const { kind, seed, density, waterForm = 'auto', plateauHeightMm = 2200 } = props.value
+  const densityLabel = kind === 'water' ? '岸边密度' : kind === 'plateau' ? '台顶密度' : kind === 'farmland' ? '农具与植被密度' : '植被密度'
   return <div className="sw-ws-district" role="group" data-category="districts" data-mode={props.mode}
     aria-label={props.mode === 'draw' ? '画分区' : '编辑分区'}>
     <fieldset disabled={props.disabled}>
+      <div className="sw-ws-district-ecology">
+        <div className="sw-ws-segments sw-ws-ecologies" role="group" aria-label="分区用途">
+          {DISTRICT_ECOLOGIES.map(([value, label, Icon]) => <button type="button" key={value} data-ecology={value}
+            aria-pressed={kind === value} onClick={() => props.onChange({ kind: value })}>
+            <Icon size={14} aria-hidden="true" />{label}
+          </button>)}
+        </div>
+        {kind === 'water' && <>
+          <div className="sw-ws-segments" role="group" aria-label="分区水域形态">
+            {waterForms.map(([value, label]) => <button type="button" key={value}
+              aria-pressed={waterForm === value} onClick={() => props.onChange({ waterForm: value })}>{label}</button>)}
+          </div>
+          {waterForm === 'auto' && <output className="sw-ws-water-result" aria-label="地势判定">
+            {props.resolvedWaterForm ? '地势判定：' + waterReadout[props.resolvedWaterForm]
+              : props.mode === 'draw' ? '绘制分区后判定地势' : '未生成水域'}
+          </output>}
+        </>}
+        {kind === 'plateau' && <label>高台高度
+          <input key={plateauHeightMm} type="number" aria-label="高台高度（毫米）"
+            min={600} max={12000} step={1} defaultValue={plateauHeightMm}
+            onBlur={event => {
+              const value = event.currentTarget.valueAsNumber
+              if (Number.isInteger(value) && value >= 600 && value <= 12000) props.onChange({ plateauHeightMm: value })
+              event.currentTarget.value = String(plateauHeightMm)
+            }}
+            onKeyDown={event => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                event.currentTarget.blur()
+              }
+            }} />
+          <span>mm</span>
+        </label>}
+      </div>
       {props.mode === 'edit' && props.onOperation && <div className="sw-ws-segments" role="group" aria-label="分区剪拼">
-        {WORKSPACE_DISTRICT_OPERATIONS.filter(operation => operation.mode !== 'graft' || props.canGraft).map(operation =>
+        {WORKSPACE_DISTRICT_OPERATIONS.filter(operation => {
+          if (operation.mode === 'graft') return props.canGraft
+          if (operation.mode === 'erase' || operation.mode === 'restore') return kind === 'forest' || kind === 'meadow' || kind === 'village'
+          return true
+        }).map(operation =>
           <button key={operation.mode} type="button" data-district-action={operation.mode} aria-pressed={props.activeOperation === operation.mode}
             onClick={() => props.onOperation?.(operation.mode)}>{operation.label}</button>)}
       </div>}
-      <div className="sw-ws-segments" role="group" aria-label="分区用途">
-        {purposes.map(([value, label]) => <button type="button" key={value} aria-pressed={kind === value}
-          onClick={() => props.onChange({ kind: value })}>{label}</button>)}
-      </div>
       {props.mode === 'draw' && kind === 'forest' && <div className="sw-ws-segments" role="group" aria-label="森林模式">
         {forestRoles.map(([role, label]) => <button type="button" key={role}
           aria-pressed={(props.value.forestRole ?? 'backdrop') === role}
           onClick={() => props.onChange({ forestRole: role })}>{label}</button>)}
       </div>}
-      <label>植被密度
-        <input type="range" aria-label="植被密度" min={0} max={100} step={1} value={density} aria-valuetext={density + '%'}
+      <label>{densityLabel}
+        <input type="range" aria-label={densityLabel} min={0} max={100} step={1} value={density} aria-valuetext={density + '%'}
           onChange={event => props.onChange({ density: event.currentTarget.valueAsNumber })} />
         <span>{density}%</span>
       </label>
@@ -104,11 +150,13 @@ export function DistrictInlineBar(props: DistrictInlineBarProps) {
         </>}
       </> : <>
         <button type="button" className="sw-ws-button" onClick={props.onDetach}>解除自动填充（保留实体）</button>
-        <button type="button" className="sw-ws-button" onClick={props.onMakePattern}>制作街道样板</button>
-        <button type="button" className="sw-ws-button" onClick={props.onSwitchPattern}>切换街道样板</button>
+        {(kind === 'meadow' || kind === 'forest' || kind === 'village') && <>
+          <button type="button" className="sw-ws-button" onClick={props.onMakePattern}>制作街道样板</button>
+          <button type="button" className="sw-ws-button" onClick={props.onSwitchPattern}>切换街道样板</button>
+        </>}
       </>}
     </fieldset>
-    {props.mode === 'draw' && <>
+    {props.mode === 'draw' && !props.drafting && <>
       <button type="button" className="sw-ws-button sw-ws-primary" disabled={props.disabled || !props.canConfirm}
         onClick={props.onConfirm}>确认</button>
       <button type="button" className="sw-ws-button" onClick={props.onCancel}>取消</button>

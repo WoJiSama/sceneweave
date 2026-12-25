@@ -210,6 +210,17 @@ describe('DistrictInlineBar', () => {
     expect(village).not.toContain('背景景观')
   })
 
+  it('offers six peer ecologies and shows the resolved automatic water form', () => {
+    const water = { ...draw, value: { ...draw.value, kind: 'water' } } as const
+    const river = render({ ...water, resolvedWaterForm: 'river' })
+    expect(river).toMatch(/草地.*森林.*住宅区.*河流或水域.*农田.*悬崖高台/)
+    expect(river).toMatch(/自动.*河流.*湖泊.*地势判定：顺坡成河/)
+    expect(render({ ...water, resolvedWaterForm: 'lake' })).toContain('地势判定：平地成湖')
+    expect(render({ ...water, value: { ...water.value, waterForm: 'lake' } })).not.toContain('地势判定')
+    const plateau = render({ ...draw, value: { ...draw.value, kind: 'plateau', plateauHeightMm: 3600 } })
+    expect(plateau).toMatch(/高台高度（毫米）.*min="600".*max="12000".*value="3600"/)
+  })
+
   it('keeps rule detachment and street patterns separate from drawing an outline', () => {
     const html = render({ mode: 'edit', value: draw.value, onReroll: noop, onChange: noop,
       onDetach: noop, onMakePattern: noop, onSwitchPattern: noop })

@@ -1068,6 +1068,15 @@ export class WorldStore {
     return this.getSnapshot() === before && this.setExtensionData(extensionId, next)
   }
 
+  private commitRelief(next: WorldDocumentV2): boolean {
+    const doc = this.getSnapshot()
+    // Only the affected districts need the planner. Keep the fast sculpt
+    // path for ordinary worlds without a terrain-dependent water district.
+    return this.districtPlanner && doc.districts?.some(d => d.kind === 'water' && (d.waterForm ?? 'auto') === 'auto')
+      ? this.change(null, () => next)
+      : this.commit(next)
+  }
+
   setEnvironment(patch: Partial<EnvironmentV2>): boolean {
     const doc = this.getSnapshot()
     assertSafeJsonKeys(patch)
@@ -1083,7 +1092,9 @@ export class WorldStore {
     for (const key of ['globalWaterLevelMm', 'sky', 'landscape', 'underwater'] as const) {
       if (environment[key] === undefined) delete environment[key]
     }
-    return !sameJsonValue(environment, doc.environment) && this.commit({ ...doc, environment })
+    if (sameJsonValue(environment, doc.environment)) return false
+    if (environment.globalWaterLevelMm !== doc.environment.globalWaterLevelMm) return this.commitRelief({ ...doc, environment })
+    return this.commit({ ...doc, environment })
   }
 
   setVisualModule<K extends VisualModule>(key: K, patch: Visuals3D[K] | null): boolean {
@@ -1240,7 +1251,7 @@ export class WorldStore {
     }
     const updated = withFloorHeightfield(floor, heightfield)
     if (clearLandforms) delete updated.terrainLandforms
-    return this.commit({ ...doc, floors: doc.floors.with(index, updated) })
+    return this.commitRelief({ ...doc, floors: doc.floors.with(index, updated) })
   }
 
   commitTerrainLandform(floorId: Id, edit: TerrainLandformEditV2): Id | null {
@@ -1268,7 +1279,7 @@ export class WorldStore {
       }
       if (sameJsonValue(heightfield, floor.heightfield) && sameJsonValue(all, previous)) return null
       const next = { ...withFloorHeightfield(floor, heightfield), terrainLandforms: all }
-      return this.commit({ ...doc, floors: doc.floors.with(index, next) }) ? id : null
+      return this.commitRelief({ ...doc, floors: doc.floors.with(index, next) }) ? id : null
     } catch {
       return null
     }
@@ -2066,17 +2077,22 @@ export class WorldStore {
 
   private moveFloorShape(key: 'terrainAreas' | 'paths' | 'privacyMasks', id: Id, deltaMm: PointMm): boolean {
     return this.change(deltaMm, doc => {
-      const shapes: (TerrainAreaV2 | PathV2 | PrivacyMaskV2)[] = doc[key]
-      const index = shapes.findIndex(shape => shape.id === id)
-      if (index < 0) return null
-      const shape = shapes[index]
-      if ('layerId' in shape && isLayerLocked(doc, shape.layerId)) return null
       const offset = roundPointMm(deltaMm)
       if (!offset.x && !offset.y) return null
+      const shapes: (TerrainAreaV2 | PathV2 | PrivacyMaskV2)[] = doc[key]
+      const index = shapes.findIndex(shape => shape.id === id)
+      const district = key === 'terrainAreas' && doc.districts?.find(d => d.areaId === id)
+      if (index < 0) {
+        if (!district || district.domain?.kind !== 'outline' || isLayerLocked(doc, district.domain.layerId)) return null
+        const next = this.refreshSeparatedSeams(translateDistrict(doc, district, offset))
+        const polygon = district.domain.polygonMm.map(point => translatePointMm(point, offset))
+        return this.encloseFloorPoints(next, district.floorId, polygon)
+      }
+      const shape = shapes[index]
+      if ('layerId' in shape && isLayerLocked(doc, shape.layerId)) return null
       const move = (point: PointMm) => translatePointMm(point, offset)
       const moved = 'centerlineMm' in shape ? { ...shape, centerlineMm: shape.centerlineMm.map(move) }
         : 'kind' in shape ? translateTerrainArea(shape, offset) : { ...shape, polygonMm: shape.polygonMm.map(move) }
-      const district = key === 'terrainAreas' && doc.districts?.find(d => d.areaId === id)
       const shifted = { ...doc, [key]: shapes.with(index, moved) }
       if ('centerlineMm' in moved && moved.kind === 'bridge') {
         const ids = bridgeRailIds(doc.paths, doc.props, id)

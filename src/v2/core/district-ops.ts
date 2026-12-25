@@ -1,4 +1,5 @@
 import { mergeAdjacentPolygonsMm, partitionPointsAcrossSeamMm, splitPolygonByOpenCurveMm, transferPolygonRegionMm } from './district-geometry.js'
+import { boundsCenterMm, boundsOfPointsMm } from './assembly-geometry.js'
 import { pointInPolygonMm } from './audience.js'
 import { districtForestRole, districtGround, edgeOnRing, type DistrictPlanner } from './district.js'
 import { checkCavityRelations, planElasticInsert, type ElasticInsertRequest, type ElasticInsertResult } from './elastic-insert.js'
@@ -55,7 +56,16 @@ function plantShape(p: PropV2): PointMm[] {
 
 function positions(doc: WorldDocumentV2, district: DistrictV2) {
   const props = new Map(doc.props.map(p => [p.id, p]))
+  const surfaces = new Map([...doc.terrainAreas, ...doc.escarpments ?? [], ...doc.paths].map(item => [item.id, item]))
   return district.members.map(member => {
+    if (member.kind === 'terrain' || member.kind === 'escarpment' || member.kind === 'path') {
+      const entity = member.entityId && surfaces.get(member.entityId)
+      const points = entity && ('guideMm' in entity ? entity.guideMm :
+        'centerlineMm' in entity ? entity.centerlineMm : entity.polygonMm)
+      const bounds = points && boundsOfPointsMm(points)
+      // Preserve each authored surface intact, keyed to one side of the seam.
+      return { member, anchorMm: bounds ? boundsCenterMm(bounds) : member.clearedAnchorMm ?? district.anchorMm }
+    }
     const prop = member.entityId && props.get(member.entityId)
     if (member.kind !== 'prop' || member.slot.startsWith('street:')) throw new Error('涉及住宅或街道依赖，请使用结构嫁接。')
     const anchorMm = prop ? prop.positionMm : member.clearedAnchorMm
@@ -136,7 +146,8 @@ export function planSplitDistrict(doc: WorldDocumentV2, areaId: Id, cutCurveMm: 
 
 function compatible(a: DistrictV2, b: DistrictV2) {
   return (a.originKey ?? a.areaId) === (b.originKey ?? b.areaId) && a.seed === b.seed && a.kind === b.kind &&
-    a.forestRole === b.forestRole && a.density === b.density && a.side === b.side && sameJsonValue(a.anchorMm, b.anchorMm) &&
+    a.forestRole === b.forestRole && (a.waterForm ?? 'auto') === (b.waterForm ?? 'auto') &&
+    a.plateauHeightMm === b.plateauHeightMm && a.density === b.density && a.side === b.side && sameJsonValue(a.anchorMm, b.anchorMm) &&
     sameJsonValue(a.generationPacks, b.generationPacks)
 }
 
@@ -188,7 +199,9 @@ export function planMergeDistricts(doc: WorldDocumentV2, a: Id, b: Id, options: 
   const districts = doc.districts!.filter(d => d !== second).map(d => d === first ? district : d)
   const terrainAreas = first.domain?.kind === 'outline' ? doc.terrainAreas :
     doc.terrainAreas.filter(g => g.id !== b).map(g => g.id === a ? { ...g, polygonMm } : g)
-  const proposal = { ...doc, terrainAreas, districts, props: doc.props.filter(p => !removed.has(p.id)) }
+  const proposal = { ...doc, districts, terrainAreas: terrainAreas.filter(a => !removed.has(a.id)),
+    ...(doc.escarpments && { escarpments: doc.escarpments.filter(c => !removed.has(c.id)) }),
+    paths: doc.paths.filter(p => !removed.has(p.id)), props: doc.props.filter(p => !removed.has(p.id)) }
   const next = keep ? proposal : replan(proposal, district, deps)
   return { ...merged, doc: next, ...changes(doc, next) }
 }

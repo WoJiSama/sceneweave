@@ -26,6 +26,7 @@ export interface ToolContextBarProps {
   audience: Audience
   menus: WorkspaceMenus
   activeDraft?: {
+    controls?: ReactNode
     pointCount: number
     canFinish: boolean
     onUndoPoint: () => void
@@ -93,6 +94,7 @@ export function ToolContextBar(props: ToolContextBarProps) {
     <div className="sw-ws-track" key={mode}>
       {mode === 'player' && <span>玩家视图 · 只读</span>}
       {mode === 'activeDraft' && activeDraft && <>
+        {activeDraft.controls}
         <strong role="status">已定 {activeDraft.pointCount} 点</strong>
         <button type="button" className="sw-ws-button" disabled={activeDraft.pointCount === 0}
           onClick={activeDraft.onUndoPoint}>退一点</button>

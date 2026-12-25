@@ -19,7 +19,7 @@ import {
   PlanLayerCache2D, roundTowerDraft, SceneweaveCanvas2DEditor, snapPointMm, snapToBoardMm, togglePlanSelection, visibleLayerView2D, type Canvas2DEditorOptions, type DrawShapeMode, type Editor2DCallbacks, type EditorDraft2D, type HitResult2D,
   type FluidEditMode2D, type NaturalBrushConfig2D, type PointDraftState2D, type PropScatterConfig2D, type SnapMode2D, type SnapStepMm, type Tool2D, type WallDrawMode,
 } from '@sceneweave/render-canvas2d'
-import { beginTerrainStroke, createNaturalRelief, createSupportEditPolicy, floodLowlands, getFluidSurfaceElevationMm, gradeRoad, gradeTerrain,
+import { analyzeRegionHydrology, beginTerrainStroke, createNaturalRelief, createSupportEditPolicy, floodLowlands, getFluidSurfaceElevationMm, gradeRoad, gradeTerrain,
   NO_SUPPORT_PLANE, type SupportDiagnostic,
   hasNonZeroHeightfield, heightfieldFromGrayscale, mapClock, timeAnchors, reliefBounds, resolveFluidSettings, type TerrainAnalysis } from '@sceneweave/terrain'
 import { defaultSculpt, Grading, RoadGrading, SculptPanel, SculptQuickBar, SeaLevel, type TerrainOperation } from './TerrainTools.js'
@@ -50,7 +50,7 @@ import { placementMotion } from './placement-motion.js'
 import { groundOnly, groundProjection, placementChecks } from './placement-support.js'
 import { categories, categoryOf, MapToolRail, railTools, ToolChoices, type Category } from './MapToolRail.js'
 import {
-  DistrictActions, DistrictCutInsertBar, DistrictInlineBar, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
+  DISTRICT_ECOLOGIES, DistrictActions, DistrictCutInsertBar, DistrictInlineBar, ToolContextBar, ViewportRail, WorkspaceFooter, WorkspaceTopBar,
   atmospherePeriod, readWorkspaceLayout, saveWorkspaceLayout, shouldAutoOpenLeftPanel,
   type DistrictDrawingSettings, type DistrictInlineBarProps, type SelectionOwner, type WorkspaceIntent, type WorkspaceLayout, type WorkspaceMenu,
 } from './workspace/index.js'
@@ -298,7 +298,7 @@ const templateRotations = [0, 1, 2, 3] as const
 const tabs: Record<StudioPanelTab, string> = {
   inspect: '属性', layers: '图层', scene: '场景', extensions: '扩展',
 }
-const districtLabels: Record<DistrictV2['kind'], string> = { meadow: '草地', forest: '森林', village: '住宅区' }
+const districtLabels = Object.fromEntries(DISTRICT_ECOLOGIES.map(([kind, label]) => [kind, label]))
 type QualityMode = ThreeQuality | 'auto'
 const threeQualities: Record<QualityMode, string> = { auto: '智能画质', high: '高画质', balanced: '流畅模式' }
 const threeQualityKey = 'sceneweave-v2-three-quality'
@@ -943,14 +943,31 @@ function bindCanvasTouches(viewport: HTMLDivElement | null) {
   return () => viewport.removeEventListener('touchmove', preventFling)
 }
 
-type DistrictPatch = Partial<Pick<DistrictV2, 'kind' | 'density' | 'seed'>>
+type DistrictPatch = Partial<Pick<DistrictV2, 'kind' | 'density' | 'seed' | 'waterForm' | 'plateauHeightMm'>>
 
 function districtRule(district: DistrictV2, patch: DistrictPatch): DistrictEdit {
-  const { areaId, kind, density, seed, side, roadId, pattern } = district
+  const { areaId, kind, density, seed, side, roadId, pattern, waterForm, plateauHeightMm } = district
+  const next = { kind, density, seed, waterForm, plateauHeightMm, ...patch }
   return {
-    areaId, kind, density, seed, side, ...patch,
-    ...((patch.kind ?? kind) === 'village' && { roadId, pattern }),
+    areaId, side, kind: next.kind, density: next.density, seed: next.seed,
+    ...(next.kind === 'village' && { roadId, pattern }),
+    ...(next.kind === 'water' && { waterForm: next.waterForm }),
+    ...(next.kind === 'plateau' && { plateauHeightMm: next.plateauHeightMm }),
   }
+}
+
+function districtWaterForm(doc: WorldDocumentV2, floorId: Id, visibility: Visibility, polygonMm: PointMm[],
+  district?: DistrictV2): DistrictInlineBarProps['resolvedWaterForm'] {
+  const view = filterWorldForAudience(doc, visibility === 'public' ? 'player' : 'gm', floorId)
+  const id = district?.members.find(item => item.slot === 'eco:water:surface:0')?.entityId
+  const water = id && view.terrainAreas.find(area => area.kind === 'water' && area.id === id)
+  if (district?.kind === 'water' && !water) return
+  const terrain = id ? { ...view, terrainAreas: view.terrainAreas.filter(a => a.id !== id) } : view
+  const { form, reason } = analyzeRegionHydrology(terrain, polygonMm, district?.areaId)
+  if (water && (water.fluid?.mode === 'river') !== (form === 'river')) {
+    return water.fluid?.mode === 'river' ? 'river' : 'lake'
+  }
+  return reason === 'flat' || reason === 'slope' ? form : reason
 }
 
 // Keep a slider drag out of history until release. Keyboard changes commit immediately.
@@ -1475,6 +1492,18 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const floatingFloor = activeFloor.terrainDomain === 'patches'
   const boundGround = drawingDistrict && floatingFloor && selectedArea?.kind === 'ground' && selectedArea.id === bindGroundId
     ? selectedArea : undefined
+  const draftVisibility = boundGround?.visibility ?? roomCaves.find(cave => cave.id === buildSpaceId)?.visibility ?? 'public'
+  const resolvedWaterForm = useMemo(() => {
+    if (!isGM) return
+    if (drawingDistrict) {
+      if (districtSettings.kind !== 'water' || (districtSettings.waterForm ?? 'auto') !== 'auto') return
+      const points = boundGround?.polygonMm ?? (pointDraft?.canFinish && editor.current?.getDraftSnapshot()?.pointsMm)
+      if (points) return districtWaterForm(doc, activeFloor.id, draftVisibility, [...points], boundGround && selectedDistrict)
+    } else if (selectedDistrict?.kind === 'water' && selectedArea && (selectedDistrict.waterForm ?? 'auto') === 'auto') {
+      return districtWaterForm(doc, activeFloor.id, selectedArea.visibility, selectedArea.polygonMm, selectedDistrict)
+    }
+  }, [isGM, drawingDistrict, districtSettings.kind, districtSettings.waterForm, pointDraft, activeFloor.id, doc,
+    draftVisibility, boundGround, selectedDistrict, selectedArea])
   const districtRoads = drawingDistrict ? view.paths.filter(path => path.kind === 'road' && !isLayerLocked(doc, path.layerId)
     && (boundGround?.visibility === 'gm' || path.visibility === 'public')) : []
   const districtRoadId = districtRoads.find(road => road.id === districtSettings.roadId)?.id
@@ -1596,7 +1625,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     selectedProp.moduleKind, selectedProp.mount, selectedProp.pinnedMount, selectedProp.joint, selectedProp.growth]) : ''
   const currentScope = useRef<{ gm: boolean; floor: Id; show3D: boolean } | null>(null)
 
-  function apply<T>(action: () => T): T | null {
+  function apply<T>(action: () => T, animateChanges = true): T | null {
     setEditError(null)
     collectionLockNotified.current = false
     try {
@@ -1608,6 +1637,15 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         }
         return result
       }
+      const after = store.getSnapshot()
+      if (animateChanges && animateMap && after !== doc && isGM && !modal
+        && after.packId === doc.packId && after.environment.artStyle2D === doc.environment.artStyle2D
+        && (after.props.length !== doc.props.length || after.rooms.length !== doc.rooms.length
+          || after.paths.length !== doc.paths.length || after.terrainAreas.length !== doc.terrainAreas.length
+          || after.escarpments?.length !== doc.escarpments?.length
+          || (after.props !== doc.props && after.props.some((p, i) => p.id !== doc.props[i]?.id
+            || p.category !== doc.props[i]?.category || p.modelSeed !== doc.props[i]?.modelSeed
+            || p.textureAssetId !== doc.props[i]?.textureAssetId || p.modelAssetId !== doc.props[i]?.modelAssetId)))) markPlacement()
       clearToasts()
       return result
     } catch (error) {
@@ -1761,9 +1799,29 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     if (terrainHint.current && terrainHint.current.textContent !== reading) terrainHint.current.textContent = reading
   }
 
+  function districtSelection(hit: HitResult2D): HitResult2D {
+    if (!isGM || tool !== 'select' || hit.kind !== 'terrainArea') return hit
+    return districtTerrainOwner(hit.id, 'terrain') ?? hit
+  }
+
+  function districtTerrainOwner(id: Id, kind: 'terrain' | 'escarpment'): HitResult2D | undefined {
+    const district = doc.districts?.find(item => item.floorId === activeFloor.id &&
+      item.members.some(member => member.kind === kind && member.entityId === id))
+    if (district && view.terrainAreas.some(area => area.id === district.areaId)) {
+      return { kind: 'terrainArea', id: district.areaId }
+    }
+  }
+
+  function selectEscarpment(id: Id) {
+    const owner = districtTerrainOwner(id, 'escarpment')
+    if (owner) selectHit(owner)
+    else openSpatialTool('escarpment', id)
+  }
+
   function selectHit(next: HitResult2D | null, activeTool = tool) {
-    setSelectedItems(next ? [next] : [])
-    inspectHit(next, activeTool)
+    const selection = next && districtSelection(next)
+    setSelectedItems(selection ? [selection] : [])
+    inspectHit(selection, activeTool)
   }
 
   function inspectHit(next: HitResult2D | null, activeTool = tool) {
@@ -1932,8 +1990,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         ? selectedArea : undefined
       const settings = { ...districtSettings }
       if (ground && selectedDistrict) {
-        const { kind, density, seed, roadId, side } = selectedDistrict
-        Object.assign(settings, { kind, density, seed, roadId, side })
+        const { kind, density, seed, roadId, side, waterForm, plateauHeightMm } = selectedDistrict
+        Object.assign(settings, { kind, density, seed, roadId, side, waterForm, plateauHeightMm })
       }
       if (ground && selectedDistrict?.kind === 'forest') {
         settings.forestRole = districtForestRole(selectedDistrict, new Map(doc.props.map(p => [p.id, p])))
@@ -1957,15 +2015,16 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     setModal('fill')
   }
 
-  function commitDistrict(polygonMm: PointMm[], site?: Id | null) {
-    if (!isGM || !drawingDistrict || modal || store.getSnapshot() !== doc) return
-    const { kind, density, seed, side, forestRole } = districtSettings
+  function districtInput(polygonMm: PointMm[], site?: Id | null): CreateDistrictInput {
+    const { kind, density, seed, side, forestRole, waterForm, plateauHeightMm } = districtSettings
     const district: CreateDistrictInput['district'] = {
       kind, density, seed, side,
       ...(kind === 'forest' && { forestRole }),
+      ...(kind === 'water' && { waterForm }),
+      ...(kind === 'plateau' && { plateauHeightMm }),
       ...(kind === 'village' && { roadId: districtRoadId, pattern: boundGround ? selectedDistrict?.pattern : undefined }),
     }
-    const input: CreateDistrictInput = {
+    return {
       ground: {
         floorId: activeFloor.id, layerId: activeLayerId, polygonMm, material: terrainMaterial,
         visibility: roomCaves.find(cave => cave.id === site)?.visibility ?? 'public', elevationMm: siteDatum(site),
@@ -1974,8 +2033,13 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       },
       district, site: site ?? null,
     }
+  }
+
+  function commitDistrict(polygonMm: PointMm[], site?: Id | null) {
+    if (!isGM || !drawingDistrict || modal || store.getSnapshot() !== doc) return
+    const input = districtInput(polygonMm, site)
     const ok = apply(() => boundGround
-      ? store.updateDistrict({ areaId: boundGround.id, ...district }, doc)
+      ? store.updateDistrict({ areaId: boundGround.id, ...input.district }, doc)
       : store.createDistrict(input, doc))
     if (!ok) {
       // finishDraft clears its points before onCreate. Keep a rejected polygon editable.
@@ -1988,15 +2052,19 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     markPlacement()
     chooseTool('select')
     if (areaId) selectHit({ kind: 'terrainArea', id: areaId }, 'select')
-    if (kind === 'village') setRoofMode('exterior')
+    if (input.district.kind === 'village') setRoofMode('exterior')
     if (floatingFloor) notifyToast(boundGround ? '已在所选地面设置分区，保留原岛形。' : '已新建分区地面，未生成浮岛岩壳。', { tone: 'info' })
   }
 
   function updateSelectedDistrict(patch: DistrictPatch) {
     if (!isGM || selectedLocked || !selectedDistrict) return
-    const { kind, density, seed } = selectedDistrict
-    if ((patch.kind ?? kind) === kind && (patch.density ?? density) === density && (patch.seed ?? seed) === seed) return
-    apply(() => store.updateDistrict(districtRule(selectedDistrict, patch), doc))
+    const current = { ...selectedDistrict, waterForm: selectedDistrict.waterForm ?? 'auto',
+      plateauHeightMm: selectedDistrict.plateauHeightMm ?? 2200 }
+    if (Object.entries(patch).every(([key, value]) => current[key as keyof DistrictPatch] === value)) return
+    if (apply(() => store.updateDistrict(districtRule(selectedDistrict, patch), doc))) {
+      markPlacement()
+      if (patch.kind === 'village') setRoofMode('exterior')
+    }
   }
 
   function openDistrictDialog(mode?: 'make' | 'switch') {
@@ -3564,8 +3632,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         }
         inspectHit(next)
       },
-      onSelectionChange: setSelectedItems,
-      onSelectEscarpment: id => { if (isGM && !modal) openSpatialTool('escarpment', id) },
+      onSelectionChange: items => setSelectedItems(items.length === 1 ? [districtSelection(items[0])] : items),
+      onSelectEscarpment: id => { if (isGM && !modal) selectEscarpment(id) },
       onPointDraftChange: setPointDraft,
       onDrawingError: message => notifyToast(message, { tone: 'warning' }),
       onCheckPlacement: draft => checks?.placement(draft, siteDatum(buildSpaceId), buildSpaceId ?? undefined, allowAirborne),
@@ -3691,7 +3759,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       },
     } satisfies Editor2DCallbacks)
     onSpatialPick.current = (kind, id) => {
-      if (isGM && tool === 'select') openSpatialTool(kind, id)
+      if (!isGM || tool !== 'select') return
+      if (kind === 'escarpment') selectEscarpment(id)
+      else openSpatialTool(kind, id)
     }
     onThreeSelection.current = (hit, pick, additive) => {
       if (isGM && additive) {
@@ -4240,8 +4310,9 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   useLayoutEffect(() => {
     const edit = placed.current
     placed.current = null
-    if (!animateMap || !isGM || !edit || edit.after !== doc || modal) return
-    const motion = placementMotion(edit.before, view)
+    if (!animateMap || !isGM || !edit || edit.after !== doc || modal
+      || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const motion = placementMotion(edit.before, visibleLayerView2D(view), !sameJsonValue(edit.before.districts, doc.districts))
     if (!motion) return
     const plan = show2D && view.environment.artStyle2D !== 'lineArt' ? editor.current : null
     const sandTable = show3D && activeThreePack ? runtime?.engine : undefined
@@ -4452,7 +4523,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function undoEdit() {
     if (!pointDraft) {
-      if (store.canUndo()) apply(() => store.undo())
+      if (store.canUndo()) apply(() => store.undo(), false)
     } else {
       editor.current?.undoDraftPoint()
       focusDrawing()
@@ -4461,7 +4532,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
   function redoEdit() {
     if (!pointDraft) {
-      if (store.canRedo()) apply(() => store.redo())
+      if (store.canRedo()) apply(() => store.redo(), false)
     } else {
       editor.current?.redoDraftPoint()
       focusDrawing()
@@ -6647,7 +6718,8 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       return <>
         {boundGround && <><span>沿用所选地面</span><button type="button" className="sw-ws-button"
           onClick={() => { setBindGroundId(undefined); setCorner(null) }}>另画地面</button></>}
-        <DistrictInlineBar mode="draw" value={{ ...districtSettings, roadId: districtRoadId }}
+        <DistrictInlineBar mode="draw" drafting={!!pointDraft} value={{ ...districtSettings, roadId: districtRoadId }}
+          resolvedWaterForm={resolvedWaterForm}
           roads={districtRoads.map((road, index) => ({ id: road.id, name: road.mapLabel?.name || `道路 ${index + 1}` }))}
           onChange={patch => {
             const next = { ...districtSettings, ...patch }
@@ -6718,6 +6790,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
     </>
     return <>
       {selectedDistrict && <DistrictEditBar doc={doc} store={store} district={selectedDistrict} disabled={selectedLocked}
+        resolvedWaterForm={resolvedWaterForm}
         onPreview={setGesturePreview}
         canGraft={doc.rooms.some(r => r.floorId === activeFloor.id)}
         onOperation={mode => {
@@ -6962,6 +7035,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
 
     <ToolContextBar layout={layout} category={category} audience={audience} menus={menus}
       activeDraft={pointDraft ? {
+        controls: drawingDistrict ? renderDrawingControls() : undefined,
         pointCount: pointDraft.pointCount, canFinish: pointDraft.canFinish, onUndoPoint: undoEdit,
         onFinish: () => { editor.current?.finishDraft(); focusDrawing() },
         onCancel: () => { editor.current?.cancelDraft(); focusDrawing() },
@@ -6974,7 +7048,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         : modal === 'fill' || modal === 'district' || modal === 'scenery' || modal === 'catalog'
         ? <span role="status">正在预览生成内容</span> : undefined}
       drawingParams={isGM && tool !== 'select' ? {
-        controls: renderDrawingControls(), snapSummary, relations: doc.relations,
+        controls: drawingDistrict && pointDraft ? undefined : renderDrawingControls(), snapSummary, relations: doc.relations,
         onRelationsChange: patch => apply(() => store.setWorldRelations(patch)),
         snapOptions: <>
           <p className="sw-muted">吸附决定落笔位置。战术格距在下方「格距」设置。</p>

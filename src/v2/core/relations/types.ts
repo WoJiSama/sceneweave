@@ -19,6 +19,8 @@ export interface WorldRelationsConfigV2 {
   enabled: boolean
   /** Capability guard for readers with a strict pre-spatial relations schema. */
   spatialVersion?: 1 | 2
+  /** Preserve an explicit opt-out when a spatial compatibility guard also sets enabled=false. */
+  districtCrossings?: false
   autoBridge?: boolean
   autoArchway?: boolean
   autoRoadDoor?: boolean

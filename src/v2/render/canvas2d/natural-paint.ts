@@ -19,6 +19,7 @@ interface GroundRaster {
 const rasters = new WeakMap<CanvasRenderingContext2D, GroundRaster>()
 
 const styleWash: Record<ArtStyle2D, number> = { original: 0.08, handDrawn: 0.26, tea: 0.42, lineArt: 0.8 }
+const storybookMeadow = [144, 202, 92] as const
 const channelShifts = [16, 8, 0] as const
 const protectionColor = [146, 104, 187] as const
 
@@ -48,6 +49,7 @@ function paintTile(document: Document, raster: GroundRaster, left: number, top: 
   const ctx = tile.getContext('2d', { willReadFrequently: true })!
   const image = ctx.createImageData(paddedCells, paddedCells)
   const style = raster.view.environment.artStyle2D
+  const storybookLift = raster.view.packId === 'fairytale-riverside' && style === 'original' ? 0.42 : 0
   const wash = styleWash[style]
   const { grass: settings, seed } = raster.view.floor.nature!
   const tufts: GrassTuft[] = []
@@ -74,7 +76,9 @@ function paintTile(document: Document, raster: GroundRaster, left: number, top: 
       const shift = channelShifts[channel]
       const base = (ground >> shift) & 255
       const blade = 0.35 * ((root >> shift) & 255) + 0.65 * ((tip >> shift) & 255)
-      const tone = (base + (blade - base) * vegetation) * (1 + grain)
+      const rawTone = (base + (blade - base) * vegetation) * (1 + grain)
+      const lift = storybookLift * grass * (1 - Number(samples.blocked[index]))
+      const tone = rawTone + (storybookMeadow[channel] * (1 + grain * 0.7) - rawTone) * lift
       const paper = style === 'lineArt' ? 247 : 228 - channel * 18
       const washed = tone + (paper - tone) * wash
       image.data[offset + channel] = washed + (protectionColor[channel] - washed) * protection
@@ -172,7 +176,7 @@ export function* drawNaturalGround2D(ctx: CanvasRenderingContext2D, view: WorldV
       if (changes.some(r => r.x <= b.x + b.width && r.y <= b.y + b.height && r.x + r.width >= b.x && r.y + r.height >= b.y)) tiles.delete(key)
     }
     const field = changes?.length === 0 && raster ? raster.field : createNaturalField(view)
-    const paintKey = [view.environment.artStyle2D, showProtection, grass.rootColor, grass.tipColor, grass.density, grass.heightMm].join('/')
+    const paintKey = [view.packId, view.environment.artStyle2D, showProtection, grass.rootColor, grass.tipColor, grass.density, grass.heightMm].join('/')
     raster = { view, showProtection, field, tiles, paintKey }
     rasters.set(owner, raster)
     yield

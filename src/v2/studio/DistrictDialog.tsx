@@ -13,7 +13,9 @@ import { streetRecord } from './street-capture.js'
 import { StudioDialog } from './StudioModals.js'
 import './district.css'
 
-const labels = { meadow: '草地', forest: '森林', village: '住宅区' }
+const labels: Record<DistrictV2['kind'], string> = {
+  meadow: '草地', forest: '森林', village: '住宅区', water: '河流或水域', farmland: '农田', plateau: '悬崖高台',
+}
 const choices = { meadow: Wheat, forest: Trees, village: House }
 const sides = { both: '道路两侧', left: '绘制方向左侧', right: '绘制方向右侧' }
 const library = createDistrictLibrary()
@@ -121,7 +123,10 @@ function DistrictEditor({ area, doc, view, store, links, roadId, initialPatternM
       if (widthMm <= 0 || heightMm <= 0 || !seed.trim()) throw new Error('请填写有效的尺寸和种子。')
       const polygonMm = resizeDistrict(area.polygonMm, { ...districtBounds(area.polygonMm), width: widthMm, height: heightMm })
       const edit: DistrictEdit = { areaId: area.id, seed: Number(seed), density, kind, side, polygonMm, pattern, patternAssets, sourceStreet,
-        roadId: kind === 'village' && road || undefined, extendRoad: resized && extend }
+        roadId: kind === 'village' && road || undefined, extendRoad: resized && extend,
+        ...(kind === 'water' && { waterForm: district?.waterForm }),
+        ...(kind === 'plateau' && { plateauHeightMm: district?.plateauHeightMm }),
+      }
       // Show the actual edited map until the author changes a setting.
       const unchanged = district && !resized && kind === district.kind && side === district.side &&
         Number(seed) === district.seed && density === district.density && edit.roadId === district.roadId && pattern === embedded

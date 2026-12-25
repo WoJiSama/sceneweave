@@ -12,7 +12,8 @@ import { drawEnclosures2D, drawSpatialGround } from './spatial-paint.js'
 import type { MapLabelMode } from '@sceneweave/core'
 import { drawBuildingAttachments2D, drawBuildingFacade2D, drawBuildingRoofPattern2D, getBuildingDetails2D } from './building-appearance.js'
 import { getIllustratedPropSprite, hasIllustratedPropSprite } from './cartography-sprites.js'
-import { drawCartographyPaperOverlay, drawCartographyRoad2D, drawFeatheredWater2D, drawStructureShadows2D } from './cartography-surface.js'
+import { prepareStage2D, type Stage2D } from './stage-motion.js'
+import { drawCartographyPaperOverlay, drawFieldRows2D, drawCartographyRoad2D, drawFeatheredWater2D, drawStructureShadows2D } from './cartography-surface.js'
 import { daylightPainter } from './daylight.js'
 import { spriteBatch } from './sprite-batch.js'
 import { grassPainter, type GrassTuft } from './grass-paint.js'
@@ -2062,17 +2063,17 @@ function drawPropShadow(ctx: Context, prop: PropV2, view: WorldViewV2, sun: Retu
   transparent?: boolean, shadowColor?: string): void {
   const { width, depth } = propFootprint(prop)
   const height = prop.sizeMm.height * (prop.scale ?? 1)
-  const raised = Math.max(0, prop.elevationMm - view.floor.elevationMm)
+  const raised = Math.max(0, prop.elevationMm - (prop.supportElevationMm ?? view.floor.elevationMm))
   const tree = isWindTree(prop)
   const offset = tree ? 0 : Math.min(PROP_SHADOW_TRAVEL_MM, (height * 0.24 + raised * 0.42) * sun.length)
   ctx.save()
   // A transparent crop can contain a prop with no ground underneath it.
   // Shade existing receivers without adding alpha to the empty pixels.
   if (transparent) ctx.globalCompositeOperation = 'source-atop'
-  ctx.globalAlpha *= 0.30 + sun.opacity * 0.70
+  ctx.globalAlpha *= (0.30 + sun.opacity * 0.70) * (shadowColor ? 0.56 : 1)
   ctx.translate(prop.positionMm.x + sun.shadowX * offset, prop.positionMm.y + sun.shadowY * offset)
   ctx.rotate(prop.rotationDeg * DEG)
-  const spread = tree ? 0.22 : PROP_SHADOW_SCALE
+  const spread = tree ? 0.22 : shadowColor ? 0.53 : PROP_SHADOW_SCALE
   ctx.scale(width * spread, depth * spread)
   ctx.fillStyle = propShadow(ctx, !!prop.isDecoration, shadowColor)
   ctx.fillRect(-1, -1, 2, 2)
@@ -3765,6 +3766,39 @@ export function renderWorldView2D(ctx: CanvasRenderingContext2D, source: WorldVi
   drawWorldView(ctx, visibleLayerView2D(source), viewport, options, textureCache, undefined, undefined, motion, interactive)
 }
 
+/** Bake only editor-local projections. No stage is available to the export path. */
+export function prepareEditorStage(canvas: HTMLCanvasElement, view: WorldViewV2, viewport: Viewport2D,
+  options: Render2DOptions, textures: TextureCache2D, stage: Stage2D) {
+  const pixel = 1000 / viewport.zoomPxPerM
+  const settings = resolveVisuals(view.environment)
+  const sun = mapLight(view.environment, settings.light)
+  const still = { ...options, selectedId: null, selectedItem: null, selectedItems: [],
+    hoveredId: null, previewOverlay: undefined, overlayDrawers: undefined }
+  const grid = options.grid ?? getTacticalGrid(view)
+  return prepareStage2D(canvas, stage, view, viewport, (target, through) => {
+    const visible = ({ id }: { id: string }) => (stage.parts.get(id)?.wave ?? 0) <= Math.min(3, through)
+    const phase = projectEditorView(view, source => ({
+      ...source, props: source.props.filter(p => !stage.parts.has(p.id) || (stage.parts.get(p.id)?.wave === 3 && through >= 3)),
+      buildings: source.buildings.filter(visible),
+      rooms: source.rooms.filter(visible), walls: source.walls.filter(visible),
+      terrainAreas: source.terrainAreas.filter(visible).map(a =>
+        through < 4 && a.furrowAngleDeg !== undefined && stage.parts.has(a.id) ? { ...a, furrowAngleDeg: undefined } : a),
+      paths: source.paths.filter(visible), escarpments: source.escarpments?.filter(visible),
+    }))
+    // The relation pass can regenerate a bridge when the water is first added.
+    const scene = through === 1 ? { ...phase, paths: phase.paths.filter(visible) } : phase
+    drawWorldView(target, scene, viewport, still, textures)
+  }, (target, props) => {
+    if (props.some(isWindTree)) {
+      daylightPainter(target, view, props, view.boundsMm, settings, pixel, undefined, true, options.detailMode)?.drawStill()
+    }
+    for (const prop of props.sort(compareProps)) {
+      drawProp(target, prop, view, still, false, pixel, sun, textures.get(view.assets[prop.textureAssetId ?? '']),
+        prop.token && getTokenFootprintMm(prop.token, grid), 0, 0, true)
+    }
+  })
+}
+
 export interface CameraRaster2D {
   viewport: Viewport2D
   canvas: HTMLCanvasElement
@@ -4029,9 +4063,10 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       const paving = townPavingMm(view)
       const paintArea = (area: TerrainAreaV2) => {
         if (paving?.pieces.has(area)) return
-        if (!paintNaturalGround || !usesNaturalSurfaceColor(area)) {
+        if (!paintNaturalGround || !usesNaturalSurfaceColor(area) || area.furrowAngleDeg !== undefined) {
           drawTerrain(ctx, view, area, style, pixel, hideDecorations, surfaceArtwork(area.surfaceAssetRef, area.textureAssetId), tactical, props, !!motion && environmentVisible, styleId, illustrated, transparent)
         }
+        if (illustrated && area.furrowAngleDeg !== undefined) drawFieldRows2D(ctx, area, styleId, pixel)
       }
       // The starter ground is opaque. Keep the reference above it but below painted features.
       let firstFeature = 0

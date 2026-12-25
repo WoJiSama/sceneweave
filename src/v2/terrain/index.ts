@@ -57,3 +57,4 @@ export {
   type ReactiveFoundationPlanMm, type ReactiveFoundationSegmentMm, type ReactiveGradingOptions,
   type ReactiveGradingResult, type RoomPlinthClusterMm,
 } from './reactive-grading.js'
+export { analyzeRegionHydrology, type RegionHydrology } from './region-hydrology.js'

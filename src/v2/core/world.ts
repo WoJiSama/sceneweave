@@ -674,10 +674,14 @@ export interface TerrainAreaV2 extends SpaceMembershipV2 {
   visibility: Visibility
   /** Water appearance and editable flow geometry. The physical bed remains elevationMm. */
   fluid?: FluidSettingsV2
+  /** Derive road crossings on this water when the map has no explicit relation settings. */
+  autoCrossings?: boolean
   autoWaterMerge?: boolean
   bakedWaterGroup?: Id
   /** Explicit contact material when this is a ground surface. */
   fluidContact?: FluidContactBankV2
+  /** Direction of agricultural rows, in degrees along the field's principal axis. */
+  furrowAngleDeg?: number
 }
 
 export interface PathV2 extends SpaceMembershipV2 {
@@ -887,10 +891,24 @@ export const PUBLIC_BACKDROP_CATEGORIES: readonly PropCategory[] = Object.freeze
   'pine-tree', 'broadleaf-tree', 'willow-tree', 'dead-tree', 'shrub', 'fern', 'grass-tuft', 'flower-patch', 'fallen-log',
 ] as const)
 
+/** These non-vegetation symbols are public scenery only in their generated form.
+ * Never grant the same exemption to ordinary furniture or custom art. */
+export const DISTRICT_SCENERY_NAMES = Object.freeze({
+  boulder: '岩石', 'hay-bale': '干草垛', 'grain-sack': '粮袋', handcart: '手推车', 'wooden-fence': '木栅栏',
+} as const)
+
+function isGeneratedDistrictScenery(prop: PropV2) {
+  return prop.nameOrigin === 'generated' && prop.layer === 'object' && prop.modelSeed !== undefined
+    && Object.hasOwn(DISTRICT_SCENERY_NAMES, prop.category)
+    && prop.name === DISTRICT_SCENERY_NAMES[prop.category as keyof typeof DISTRICT_SCENERY_NAMES]
+    && prop.packAssetId === undefined && prop.fluidContact === undefined && prop.volumeKind === undefined
+    && prop.mountSource === undefined && prop.pinnedMount === undefined && prop.pinnedGrowth === undefined
+}
+
 /** Space ownership is checked against the complete document during validation. */
 export function isTrustedPublicBackdropProp(prop: PropV2): boolean {
   return prop.publicBackdrop === true && prop.visibility === 'public' && prop.isDecoration === true
-    && PUBLIC_BACKDROP_CATEGORIES.includes(prop.category)
+    && (PUBLIC_BACKDROP_CATEGORIES.includes(prop.category) || isGeneratedDistrictScenery(prop))
     && (prop.nameOrigin === undefined || prop.nameOrigin === 'catalog' || prop.nameOrigin === 'generated')
     && prop.roomId === undefined && prop.token === undefined && prop.extras === undefined
     && prop.modelAssetId === undefined && prop.textureAssetId === undefined && prop.sideTextureAssetId === undefined
@@ -1026,7 +1044,9 @@ export interface DistrictV2 {
   areaId: Id
   floorId: Id
   anchorMm: PointMm
-  kind: 'meadow' | 'forest' | 'village'
+  kind: 'meadow' | 'forest' | 'village' | 'water' | 'farmland' | 'plateau'
+  waterForm?: 'auto' | 'river' | 'lake'
+  plateauHeightMm?: number
   seed: number
   density: number
   roadId?: Id
@@ -1047,7 +1067,7 @@ export interface DistrictMemberV2 {
   /** Foreign slots stay in their original namespace after a preserve transfer. */
   originKey?: string
   slot: string
-  kind: 'prop' | 'room' | 'yard'
+  kind: 'prop' | 'room' | 'yard' | 'terrain' | 'escarpment' | 'path'
   /** Missing for a deliberately cleared slot. An automatic retreat leaves no binding. */
   entityId?: Id
   /** Do not allocate the retired object's ID to a different lot when reopening a smaller map. */

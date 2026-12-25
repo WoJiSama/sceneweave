@@ -24,7 +24,9 @@ export function protectSpatialVersion(doc: WorldDocumentV2): WorldDocumentV2 {
     || memberships.some(key => doc[key].some(item => item.supportElevationMm !== undefined))
   const spatialVersion = needsV2 ? 2 : hasSpatialFeatures(doc) ? 1 : undefined
   if (!spatialVersion || (doc.relations?.spatialVersion ?? 0) >= spatialVersion) return doc
-  return { ...doc, relations: { ...doc.relations, enabled: doc.relations?.enabled ?? false, spatialVersion } }
+  const optedOut = doc.relations?.enabled === false && !doc.relations.spatialVersion
+  return { ...doc, relations: { ...doc.relations, enabled: doc.relations?.enabled ?? false, spatialVersion,
+    ...(optedOut && { districtCrossings: false as const }) } }
 }
 
 type Issue = (path: (string | number)[], message: string) => void

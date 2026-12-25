@@ -568,12 +568,13 @@ function drawLilyPadCluster(
   styleId: CartographyStyleId,
   pixel: number,
   rng: () => number,
+  pond = false,
 ): void {
   const recipe = CARTOGRAPHY_STYLES[styleId]
   const w = recipe.water
   const isLineArt = styleId === 'line-art'
   const padCount = 2 + Math.floor(rng() * 3)
-  const hasFlower = rng() < (styleId === 'cartoon-storybook' ? 0.52 : 0.36)
+  const hasFlower = rng() < (pond ? 0.73 : styleId === 'cartoon-storybook' ? 0.52 : 0.36)
 
   for (let i = 0; i < padCount; i++) {
     const a = (i / padCount) * TAU + rng() * 0.9
@@ -620,7 +621,7 @@ function drawLilyPadCluster(
 
     if (i === 0 && hasFlower) {
       const petals = 5
-      const pr = radius * 0.34
+      const pr = radius * (pond ? 0.62 : 0.34)
       ctx.fillStyle = w.lilyFlower
       ctx.globalAlpha = 0.95
       for (let p = 0; p < petals; p++) {
@@ -776,18 +777,24 @@ export function drawFeatheredWater2D(
     }
 
     const lilyStep = Math.max(2600, sampledShore.totalLength / 16)
-    const lilyChance = styleId === 'cartoon-storybook' ? 0.62 : styleId === 'medieval-illustrated' ? 0.48 : 0.42
+    const pond = area.autoCrossings && area.fluid?.mode === 'still'
+    const lilyChance = pond ? 0.62 : styleId === 'cartoon-storybook' ? 0.62 : styleId === 'medieval-illustrated' ? 0.48 : 0.42
     let liliesPlaced = 0
     for (let s = lilyStep * 0.7; s < sampledShore.totalLength && liliesPlaced < 16; s += lilyStep * (0.75 + decoRng() * 0.6)) {
       if (decoRng() > lilyChance) continue
       const sample = samplePolylineAt(sampledShore, s)
       const inX = sample.nx * ringSign
       const inY = sample.ny * ringSign
-      const inset = Math.min(feather * 0.42, 230 + decoRng() * 240)
+      const inset = pond ? 760 + decoRng() * 940 : Math.min(feather * 0.42, 230 + decoRng() * 240)
       const lx = sample.x + inX * inset
       const ly = sample.y + inY * inset
       if (!pointInPolygonMm({ x: lx, y: ly }, smoothRing)) continue
-      drawLilyPadCluster(ctx, lx, ly, styleId, safePx, decoRng)
+      ctx.save()
+      ctx.translate(lx, ly)
+      const scale = pond ? 2.15 + decoRng() * 0.65 : 1
+      ctx.scale(scale, scale)
+      drawLilyPadCluster(ctx, 0, 0, styleId, safePx / scale, decoRng, pond)
+      ctx.restore()
       liliesPlaced++
     }
   }
@@ -1265,13 +1272,27 @@ export function drawCartographyCliff2D(
     const sy = sun.shadowY * reach
     if (Math.hypot(sx, sy) > 1) {
       ctx.save()
-      ctx.fillStyle = c.shadowColor
-      ctx.globalAlpha = Math.min(0.55, c.shadowAlpha * Math.max(0.45, sun.opacity))
-      ctx.beginPath()
-      for (let i = 0; i < toe.length - 1; i++) {
-        addPositiveExtrudedQuad(ctx, toe[i], toe[i + 1], sx, sy)
+      // A closed outcrop casts onto its low side only. Exclude the sunlit top
+      // even when a long shadow from a distant edge would cross it.
+      if (closed) {
+        const topInside = (signedPolygonArea(crest) > 0) === (cliff.highSide === 'right')
+        const bounds = boundsOfPlanPoints(toe)!
+        const pad = reach + avgFaceWidth * 3
+        ctx.beginPath()
+        if (topInside) ctx.rect(bounds.x - pad, bounds.y - pad, bounds.width + pad * 2, bounds.height + pad * 2)
+        tracePoints(ctx, crest, true)
+        ctx.clip('evenodd')
       }
-      ctx.fill('nonzero')
+      ctx.fillStyle = c.shadowColor
+      const strength = Math.min(0.55, c.shadowAlpha * Math.max(0.45, sun.opacity))
+      for (const fraction of [1, 0.84, 0.64, 0.38]) {
+        ctx.globalAlpha = strength * 0.25
+        ctx.beginPath()
+        for (let i = 0; i < toe.length - 1; i++) {
+          addPositiveExtrudedQuad(ctx, toe[i], toe[i + 1], sx * fraction, sy * fraction)
+        }
+        ctx.fill('nonzero')
+      }
       ctx.restore()
     }
   }
@@ -1483,11 +1504,11 @@ export function drawCartographyCliff2D(
       const outY = dir * pt.tx
       const rocksInCluster = 1 + Math.floor(rng() * 3)
       for (let k = 0; k < rocksInCluster; k++) {
-        const outDist = 45 + rng() * 290
+        const outDist = 70 + rng() * 390
         const alongShift = (rng() - 0.5) * 240
         const rx = pt.x + outX * outDist + pt.tx * alongShift
         const ry = pt.y + outY * outDist + pt.ty * alongShift
-        const radius = (k === 0 ? 58 : 26) + rng() * (k === 0 ? 96 : 42)
+        const radius = (k === 0 ? 80 : 38) + rng() * (k === 0 ? 150 : 68)
         const sides = k === 0 ? 5 + Math.floor(rng() * 2) : 4
         const baseAngle = rng() * TAU
         const rockPts: PointMm[] = []
@@ -1733,5 +1754,101 @@ export function drawStructureShadows2D(
     ctx.globalAlpha = baseAlpha
     ctx.fill('nonzero')
   }
+  ctx.restore()
+}
+
+/** The field angle belongs to the soil, so it survives detaching a district,
+ * saves, audience filtering and tiled export. Ordinary loam remains bare. */
+export function drawFieldRows2D(ctx: Context, area: TerrainAreaV2, styleId: CartographyStyleId, pixel: number) {
+  const bounds = boundsOfPlanPoints(area.polygonMm)
+  if (!bounds || area.furrowAngleDeg === undefined || styleId === 'line-art') return
+  const pen = styleId === 'pen-parchment', cartoon = styleId === 'cartoon-storybook'
+  const recipe = CARTOGRAPHY_STYLES[styleId]
+  const rng = seededRng(area.id + ':furrows')
+  const theta = area.furrowAngleDeg * Math.PI / 180
+  const c = Math.abs(Math.cos(theta)), s = Math.abs(Math.sin(theta))
+  const width = c * bounds.width + s * bounds.height, height = s * bounds.width + c * bounds.height
+  const pitch = Math.max(790, 6 * pixel, height / 110)
+  const spacing = Math.max(280, 2.6 * pixel, width / 180)
+  ctx.save()
+  ctx.beginPath()
+  for (const p of area.polygonMm) ctx.lineTo(p.x, p.y)
+  ctx.closePath()
+  ctx.clip()
+  ctx.save()
+  ctx.translate(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+  ctx.rotate(theta)
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  for (let row = 0; row * pitch < height + pitch; row++) {
+    const y = row * pitch - height / 2
+    const yellow = Math.floor(row / 4) % 2 === 0
+    const leaf = yellow ? (pen ? '#b38c3f' : cartoon ? '#f2ba47' : '#cd9636') : recipe.foliage.shrub[1]
+    const light = yellow ? '#ffdf85' : cartoon ? '#d5ed6d' : '#cbd87d'
+    const wiggle = (x: number) => 24 * Math.sin(x / 825 + row * 0.51) + 13 * Math.cos(x / 422 + row)
+    const ridge = (offset: number, weight: number, tone: string, opacity: number) => {
+      ctx.globalAlpha = opacity
+      ctx.lineWidth = weight
+      ctx.strokeStyle = tone
+      ctx.beginPath()
+      for (let x = -width / 2; x <= width / 2 + spacing; x += spacing) ctx.lineTo(x, y + wiggle(x) + offset)
+      ctx.stroke()
+    }
+    ridge(85, pitch * 0.68, recipe.prop.woodShadow, pen ? 0.16 : 0.32)
+    ridge(210, Math.max(29, pixel * 0.9), recipe.ink.soft, pen ? 0.68 : 0.46)
+    ridge(-176, 82, recipe.paper.base, 0.54)
+    ridge(0, pitch * 0.32, leaf, 0.52)
+    if (pixel > 95) continue
+    for (let x = -width / 2 + rng() * 210; x < width / 2; x += spacing * (0.85 + rng() * 0.3)) {
+      const at = y + wiggle(x) + (rng() - 0.5) * 64
+      const h = 92 + rng() * 90
+      if (rng() < 0.085 || (row % 3 && Math.sin(x / 560 + row * .15) > .96)) continue
+      ctx.globalAlpha = pen ? 0.76 : 0.92
+      ctx.fillStyle = leaf
+      ctx.strokeStyle = pen ? recipe.ink.soft : recipe.prop.woodShadow
+      ctx.lineWidth = Math.max(pixel * 0.72, 12)
+      ctx.beginPath()
+      ctx.moveTo(x, at + 78)
+      ctx.quadraticCurveTo(x - h, at - 20, x - h * 0.7, at - h)
+      ctx.quadraticCurveTo(x, at - h * 0.54, x, at)
+      ctx.quadraticCurveTo(x + 50, at - h, x + h, at - h * 0.7)
+      ctx.quadraticCurveTo(x + h * 0.7, at + 44, x, at + 78)
+      ctx.fill()
+      ctx.stroke()
+      ctx.fillStyle = light
+      ctx.beginPath()
+      ctx.ellipse(x + 14, at - 48, 38, h * 0.58, 0.38, 0, TAU)
+      ctx.fill()
+      if (pen) {
+        ctx.beginPath()
+        ctx.moveTo(x - 96, at + 175)
+        ctx.lineTo(x + 3, at + 109)
+        ctx.stroke()
+      }
+    }
+  }
+  ctx.restore()
+  // Leave a compact earthen headland for the fence, handcarts and stored grain.
+  const margin = Math.min(2060, Math.min(bounds.width, bounds.height) * .15)
+  ctx.beginPath()
+  tracePoints(ctx, area.polygonMm, true)
+  ctx.lineJoin = 'round'
+  ctx.strokeStyle = recipe.prop.woodShadow
+  ctx.globalAlpha = .55
+  ctx.lineWidth = margin * 2 + Math.max(75, pixel * 2)
+  ctx.stroke()
+  ctx.strokeStyle = pen ? '#d5be91' : cartoon ? '#bc874b' : '#987043'
+  ctx.globalAlpha = .99
+  ctx.lineWidth = 2 * margin
+  ctx.stroke()
+  ctx.strokeStyle = recipe.ink.highlight
+  ctx.lineWidth = margin * 1.85
+  ctx.globalAlpha = pen ? .18 : .11
+  ctx.stroke()
+  ctx.setLineDash([86, 315, 48, 340, 235, 412])
+  ctx.lineWidth = Math.min(margin, 1950)
+  ctx.globalAlpha = .07
+  ctx.strokeStyle = recipe.prop.woodShadow
+  ctx.stroke()
   ctx.restore()
 }

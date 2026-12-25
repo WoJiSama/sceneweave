@@ -1,4 +1,4 @@
-import { projectEditorView, type LayerCollection, type PointMm, type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
+import { projectEditorView, type DistrictV2, type LayerCollection, type PointMm, type WorldDocumentV2, type WorldViewV2 } from '@sceneweave/core'
 import type { CanvasOverlayDrawerV2, HitResult2D } from '@sceneweave/render-canvas2d'
 
 export const mapViews = { standard: '标准', building: '建筑', plan: '区域规划', relief: '地形', lighting: '灯光', access: '通行' }
@@ -23,6 +23,11 @@ export function filterGroups(view: WorldViewV2, hidden: LayerGroup[]): WorldView
   if (!hidden.length || view.audience !== 'gm') return view
   return projectEditorView(view, source => ({ ...source, ...Object.fromEntries(hidden.map(key => [key, []])),
     ...(hidden.includes('privacyMasks') && source.privacyVolumes && { privacyVolumes: [] }) }))
+}
+
+const zoneStyle: Record<DistrictV2['kind'], [color: string, label: string]> = {
+  meadow: ['#cef67a', '草地'], forest: ['#43e7ad', '林地'], village: ['#ffb566', '住宅区'],
+  water: ['#79ceff', '水域'], farmland: ['#f0cd78', '农田'], plateau: ['#d0b0a6', '悬崖高台'],
 }
 
 export function makeGuides(enabled: Aid[], districts: WorldDocumentV2['districts']): CanvasOverlayDrawerV2 | undefined {
@@ -55,14 +60,15 @@ export function makeGuides(enabled: Aid[], districts: WorldDocumentV2['districts
     if (enabled.includes('zones') || enabled.includes('names')) for (const area of view.terrainAreas) {
       const kind = zones.get(area.id)
       if (!kind || !area.polygonMm.length) continue
-      const [color, label] = { meadow: ['#cef67a', '草地'], forest: ['#43e7ad', '林地'], village: ['#ffb566', '住宅区'] }[kind]
+      const [color, label] = zoneStyle[kind]
       if (enabled.includes('zones')) trace(area.polygonMm, color)
       if (enabled.includes('names')) {
         const center = area.polygonMm.reduce((c, p) => ({ x: c.x + p.x / area.polygonMm.length, y: c.y + p.y / area.polygonMm.length }), { x: 0, y: 0 })
         const { x, y } = worldToScreen(center)
         ctx.fillStyle = '#102421ec'
-        ctx.fillRect(x - 30, y - 12, 60, 24)
         ctx.font = 'bold 13px sans-serif'
+        const width = Math.max(60, ctx.measureText(label).width + 16)
+        ctx.fillRect(x - width / 2, y - 12, width, 24)
         ctx.textAlign = 'center'
         ctx.fillStyle = color
         ctx.fillText(label, x, y + 5)

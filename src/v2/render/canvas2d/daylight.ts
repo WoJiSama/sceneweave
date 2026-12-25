@@ -115,6 +115,7 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
   const trunkFill = `rgba(${shadowRgb[0]},${shadowRgb[1]},${shadowRgb[2]},0.26)`
   const grass = view.floor.nature?.enabled === false ? undefined : view.floor.nature?.grass
   const density = settings.light.canopy / 100
+  const canopyOpacity = Math.min(1, sun.opacity * density) * 0.68
   const trees = density && sun.opacity ? props.filter(isWindTree) : []
   const doc = ctx.canvas?.ownerDocument
   const cloud = settings.air.clouds && settings.light.sun && doc && (!preparing || hasCloudTile(doc))
@@ -126,7 +127,7 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
     const { x, y } = prop.positionMm
     const scale = prop.scale ?? 1
     const height = prop.sizeMm.height * scale
-    const travel = Math.min(3500, sun.length * height * 0.57)
+    const travel = Math.min(3500, sun.length * height * 0.41)
     const width = prop.sizeMm.width * scale
     const depth = prop.sizeMm.depth * scale
     const trunk = travel > Math.max(pixel * 5, Math.min(width, depth) * 0.36) && Math.max(width, depth) > pixel * 22
@@ -162,7 +163,7 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
       const shift = tree.offset?.(time)
       const cx = x + (shift?.x ?? 0), cy = y + (shift?.y ?? 0)
       ctx.save()
-      ctx.globalAlpha = Math.min(1, sun.opacity * density)
+      ctx.globalAlpha = canopyOpacity
       if (trunk) {
         // The trunk stays rooted as wind displaces the crown and the ends of the branches.
         const dx = cx - base.x, dy = cy - base.y
@@ -208,7 +209,7 @@ export function daylightPainter(ctx: Context, view: WorldViewV2, props: readonly
     if (!overview) return project(still, 0)
     if (!cache || !ctx.canvas.ownerDocument) return project(trees.map(shadow), 0)
     cache.draw(ctx, [view.audience, trees, sun, density, shadowHex], target => {
-      const opacity = Math.min(1, sun.opacity * density)
+      const opacity = canopyOpacity
       const layer = target !== ctx && trees.length >= 2048 && pixel * Math.max(target.getTransform().a, target.getTransform().d) <= 2
         ? canopyShadeLayer(target, opacity, shadowRgb) : undefined
       if (layer) {
