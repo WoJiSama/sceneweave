@@ -286,15 +286,17 @@ export function StudioAssetLibraryHomeHost() {
 
   return (
     <div id="sw-asset-library-home" tabIndex={-1}>
-      <label className="sw-lib-select">
-        <span>素材主题</span>
-        <select value={packId} disabled={busy} onChange={event => setPackId(event.currentTarget.value as CreationThemeId)}>
-          {Object.entries(CREATION_THEME_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-        </select>
-      </label>
       <StudioAssetLibraryHome
         entries={catalog.entries}
         packId={packId}
+        themeControl={
+          <label className="sw-home-lib-theme-picker">
+            <span>素材主题</span>
+            <select value={packId} disabled={busy} onChange={event => setPackId(event.currentTarget.value as CreationThemeId)}>
+              {Object.entries(CREATION_THEME_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+          </label>
+        }
         packSummaries={catalog.packSummaries}
         favoriteIds={favoriteIds}
         recentIds={recentIds}

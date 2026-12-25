@@ -353,6 +353,51 @@
 }
 
 /* ---- Home Screen StudioAssetLibraryHome ---- */
+.sw-home-lib-hero-top {
+  display: flex;
+  flex-basis: 100%;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+}
+
+.sw-home-lib-theme-picker {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 8px;
+  padding: 5px 6px 5px 14px;
+  border: 1px solid var(--sw-line);
+  border-radius: 999px;
+  background: var(--sw-surface-subtle, rgba(47, 100, 78, .06));
+  color: var(--sw-muted);
+  font-size: .82rem;
+  white-space: nowrap;
+}
+
+.sw-home-lib-theme-picker > span {
+  font-weight: 600;
+}
+
+.sw-home-lib-theme-picker select {
+  width: auto;
+  min-width: 7.5em;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--sw-line-strong);
+  border-radius: 999px;
+  background: var(--sw-panel);
+  color: var(--sw-text);
+  font-size: .85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sw-home-lib-theme-picker select:hover:not(:disabled) {
+  border-color: var(--sw-gold);
+}
+
 .sw-home-lib-packs {
   display: flex;
   flex-wrap: wrap;

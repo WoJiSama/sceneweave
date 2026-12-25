@@ -277,4 +277,21 @@ describe('editor support planes', () => {
     expect(store.undo()).toBe(true)
     expect(store.getSnapshot()).toBe(before)
   })
+
+  it('does not let a floor prop climb onto a tabletop prop supported only by itself during batch insert', () => {
+    const store = setUp(islands())
+    const counter: PropV2 = {
+      ...prop(), id: 'counter', category: 'counter-kitchen',
+      sizeMm: { width: 2000, depth: 680, height: 1020 },
+    }
+    const cups: PropV2 = {
+      ...prop(counter.positionMm, skyMm + 1020), id: 'cups', category: 'tableware',
+      sizeMm: { width: 360, depth: 260, height: 140 },
+    }
+    expect(store.addPropsBatch([counter, cups], { requireAll: true })).toEqual(['counter', 'cups'])
+    const doc = store.getSnapshot()
+    expect(doc.props[0]).toMatchObject({ id: 'counter', elevationMm: skyMm })
+    expect(doc.props[1]).toMatchObject({ id: 'cups', elevationMm: skyMm + 1020, supportElevationMm: skyMm + 1020 })
+    expect(collectSupportDiagnostics(scene(doc))).toEqual([])
+  })
 })

@@ -118,14 +118,14 @@ export function ExportExtensionStatus({ readiness, retry }: ReturnType<typeof us
   </div>
 }
 
-function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capture3DReady, initialBounds, viewportBounds,
+function ExportDialog({ doc, extensionHost, activeFloorId, defaultAudience, capture3DReady, defaultImageEngine, initialBounds, viewportBounds,
   initialCutaway, initialWorld, onClose, onCapture3DPng, onExportGlb, onExportFloor }: StudioExportModalProps) {
   const [audience, setAudience] = useState<Audience>('player')
   const [playerName] = useState(newPlayerExportName)
   const [tab, setTab] = useState<'image' | 'other'>('image')
   const [format, setFormat] = useState('uvtt')
   const [imageOptions, setImageOptions] = useState<ImageOptions>({ longEdgePx: 2048, transparentBackground: false, pad: false,
-    engine: 'vector', world: initialWorld })
+    engine: defaultImageEngine ?? (capture3DReady ? 'ortho' : 'vector'), world: initialWorld })
   const [showProof, setShowProof] = useState(false)
   const [pending, setPending] = useState<string | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)

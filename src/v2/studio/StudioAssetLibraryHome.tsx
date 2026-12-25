@@ -1,5 +1,5 @@
 import { CheckCircle2, Download, Plus, Trash2, TriangleAlert, Upload, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { AssetUsageRole, PropV2 } from '@sceneweave/core'
 import type { InstalledPackSummary, UnifiedAssetEntry } from './asset-catalog-types.js'
 import { PRESET_ASSET_TAGS, ROLE_LABELS } from './pack-asset-metadata.js'
@@ -23,6 +23,7 @@ export interface PersonalAssetUpdatePatch {
 export interface StudioAssetLibraryHomeProps {
   entries: readonly UnifiedAssetEntry[]
   packId?: string
+  themeControl?: ReactNode
   packSummaries?: readonly InstalledPackSummary[]
   favoriteIds?: ReadonlySet<string>
   recentIds?: readonly string[]
@@ -39,6 +40,7 @@ export interface StudioAssetLibraryHomeProps {
 export function StudioAssetLibraryHome({
   entries,
   packId,
+  themeControl,
   packSummaries,
   favoriteIds,
   recentIds,
@@ -124,9 +126,12 @@ export function StudioAssetLibraryHome({
   return (
     <>
       <header className="sw-home-hero sw-token-hero">
-        <div>
-          <h1>素材库</h1>
-          <p>统一管理外部 CC0 3D 素材包、内置门窗与模型，以及你导入打标的个人模型、贴图与材质。</p>
+        <div className="sw-home-lib-hero-top">
+          <div>
+            <h1>素材库</h1>
+            <p>统一管理外部 CC0 3D 素材包、内置门窗与模型，以及你导入打标的个人模型、贴图与材质。</p>
+          </div>
+          {themeControl}
         </div>
         <div className="sw-home-actions">
           <button type="button" className="sw-button sw-button-primary" disabled={busy} onClick={onOpenImport}>

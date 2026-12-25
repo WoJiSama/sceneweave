@@ -497,11 +497,9 @@ function buildSupportIndex(input: AudienceSceneV2, placed?: ReadonlyMap<Id, Prop
       return findLanding(p, pose, contactMm, placementDropMm)
     }
     if (!forceDrop && 'sizeMm' in pose) {
+      const visiting = new Set<Id>([pose.id])
       const table = planeAt(p, { floorId: pose.floorId, spaceId: pose.spaceId, excludeEntityId: pose.id,
-        maxRiseMm: implicitTableRiseMm, maxDropMm: contactMm }, hit => {
-        const host = indexProp(hit)
-        return !!host && status(host).supported
-      })
+        maxRiseMm: implicitTableRiseMm, maxDropMm: contactMm }, hit => hit.kind === 'prop' && supportsProp(hit, visiting))
       if (table) return table
     }
     return findLanding(p, pose, forceDrop ? contactMm : foundationMm, forceDrop ? Infinity : placementDropMm)

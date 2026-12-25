@@ -53,6 +53,7 @@ export interface StudioExportModalProps {
   activeFloorId: string
   defaultAudience: Audience
   capture3DReady: boolean
+  defaultImageEngine?: 'vector' | 'ortho'
   initialCutaway?: boolean
   initialWorld?: boolean
   initialBounds?: BoundsMm

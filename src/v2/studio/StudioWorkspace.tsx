@@ -6450,7 +6450,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
   const touchHint = pointDraft ? '点按添加节点 · 点「完成绘制」结束'
     : editingSightlines ? '拖动绘制遮挡线' : editingFluid ? fluidToolHints[editingFluid]
     : tool === 'prop' ? '点按放置 · 点「旋转」转向 · 点「选择」退出'
-    : canvasTool === 'select' ? '点按选择 · 拖动移动'
+    : canvasTool === 'select' ? '点选对象 · 单指拖移'
     : isPathTool(tool) && pathShape === 'polygon' ? drawingIncline ? '逐点绘制' : '拖出直线或点按添加转角'
     : (areaTool && shapeMode === 'polygon') || (tool === 'wall' && wallMode === 'chain') ? '点按添加节点'
     : activeHint.split(' · Esc')[0]
@@ -6933,8 +6933,6 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
       {(hit || movable.length > 0) && <button type="button" role="menuitem" className="sw-danger-text" disabled={selectedLocked} onClick={deleteSelection}>删除 <kbd>Delete</kbd></button>}
     </div>}
 
-    {isGM && !cleanView && supportIssues.length > 0 && <button type="button" className="sw-button sw-support-count"
-      onClick={() => openPanel('layers')}>悬空告警 · {supportIssues.length}</button>}
     <ViewportRail viewMode={preparing && show2D ? '2d' : viewMode} activeViewport={nav.activeViewport}
       planQuality={planQuality} onPlanQualityChange={changePlanQuality}
       audience={audience} drawerOpen={isGM && drawerOpen} roofMode={roofMode} onRoofModeChange={setRoofMode}
@@ -6995,6 +6993,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         if (show3D) runtime?.engine.centerOn(item.positionMm)
       } }}
       onExpandMap={() => setModal('expand')} onEditGrid={() => setModal('grid')}
+      supportCount={isGM && !cleanView ? supportIssues.length : 0}
       hint={districtHints?.hint ?? (show2D ? planHint + ' · 空格拖动平移' : sceneHint)}
       touchHint={districtHints?.touchHint ?? (show2D ? touchHint + ' · 双指缩放' : tool === 'terrain-sculpt' && drawing3D
         ? dragTerrain ? '单指拖刷 · 双指取消笔画并缩放' : '点按雕塑 · 单指平移 · 双指缩放' : sceneHint)} />
@@ -7171,6 +7170,7 @@ export function StudioWorkspace({ store, saveStatus, onHome, onRetrySave, saveCo
         : <StudioExportModal open doc={doc} extensionHost={extensionHost} activeFloorId={activeFloor.id} defaultAudience={audience} {...exportScope}
         initialCutaway={roofChoice === 'cutaway'} initialWorld={composition === 'world'}
         capture3DReady={show3D && !!activeThreePack && !threeError}
+        defaultImageEngine={show3D || planQuality !== 'vector' ? 'ortho' : 'vector'}
         onExportFloor={isGM && atlas?.onExportScope ? () => {
           setModal(null)
           atlas.onExportScope!({ kind: 'floor', mapId: doc.id, floorId: activeFloor.id })

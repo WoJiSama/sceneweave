@@ -297,7 +297,7 @@ export function planRoomFurnishing(
   if (!connected) return { ok: false, reason: '已有家具或棋子阻挡门口或通道，请先腾出通往房间中心的空间。' }
   const meta = {
     floorId: room.floorId, roomId, layerId: room.layerId, visibility: room.visibility, packId: room.packId,
-    elevationMm: room.elevationMm, spaceId: room.spaceId, nameOrigin: 'generated' as const,
+    elevationMm: room.elevationMm, supportElevationMm: room.elevationMm, spaceId: room.spaceId, nameOrigin: 'generated' as const,
   }
   const props: Placed[] = []
   const place = (item: Item, near?: Placed): Placed | undefined => {
@@ -322,7 +322,7 @@ export function planRoomFurnishing(
         props.push(prop)
         if (item === bar) props.push({
           ...prop, category: 'tableware', name: '吧台杯盘', sizeMm: { width: 360, depth: 260, height: 140 },
-          elevationMm: prop.elevationMm + height,
+          elevationMm: prop.elevationMm + height, supportElevationMm: prop.elevationMm + height,
         })
         return prop
       }

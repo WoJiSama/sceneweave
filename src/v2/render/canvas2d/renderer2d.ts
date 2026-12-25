@@ -2103,6 +2103,10 @@ function smallSymbol(doc: Document, prop: PropV2, style: ArtStyle2D, spanPx: num
   return image
 }
 
+function airborneBadgeScale(pixel: number): number {
+  return Math.max(0.55, Math.min(1, (1000 / pixel) / 12))
+}
+
 function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DOptions, selected: boolean, pixel: number, sun: ReturnType<typeof mapLight>,
   image?: HTMLImageElement | HTMLCanvasElement, tokenFootprint?: { width: number; depth: number }, dx = 0, dy = 0, editor = false,
   surface?: SurfaceAppearance2D): void {
@@ -2124,10 +2128,11 @@ function drawProp(ctx: Context, prop: PropV2, view: WorldViewV2, opts: Render2DO
   if (airborneSymbol) {
     ctx.save()
     ctx.rotate(-prop.rotationDeg * DEG)
-    const radius = Math.max(5 * pixel, Math.min(11 * pixel, Math.min(width, depth) / 3))
+    const badgeScale = airborneBadgeScale(pixel)
+    const radius = Math.max(5 * pixel * badgeScale, Math.min(11 * pixel * badgeScale, Math.min(width, depth) / 3))
     ctx.fillStyle = '#15344d'
     ctx.strokeStyle = '#9bedfa'
-    ctx.lineWidth = 1.5 * pixel
+    ctx.lineWidth = 1.5 * pixel * badgeScale
     circle(ctx, 0, 0, radius)
     ctx.fill()
     ctx.stroke()
@@ -2920,34 +2925,36 @@ function metres(length: number): string {
 function drawSupportOverlays(ctx: Context, view: WorldViewV2, props: readonly PropV2[], visible: BoundsMm,
   pixel: number, options: Render2DOptions, replacements?: PositionedReplacements): void {
   const warnings = view.audience === 'gm' ? new Set(options.supportWarnings) : undefined
+  const badgeScale = airborneBadgeScale(pixel)
+  const badgePixel = pixel * badgeScale
   const symbol = (position: PointMm, elevationMm: number, width: number, depth: number, rotation: number,
     airborne: boolean | undefined, unsupported: boolean) => {
     if ((!airborne && !unsupported) || !nearBounds(position, visible, Math.max(width, depth))) return
     if (view.audience === 'player' && maskedForPlayer(view, position)) return
-    const x = Math.max(width / 2, 6 * pixel), y = Math.max(depth / 2, 6 * pixel)
+    const x = Math.max(width / 2, 6 * badgePixel), y = Math.max(depth / 2, 6 * badgePixel)
     ctx.save()
     ctx.translate(position.x, position.y)
     ctx.rotate(rotation * DEG)
     if (airborne) {
       ctx.fillStyle = 'rgba(13, 31, 53, .24)'
       ctx.shadowColor = 'rgba(13, 31, 53, .42)'
-      ctx.shadowBlur = 8
+      ctx.shadowBlur = 8 * badgeScale
       ctx.beginPath()
-      ctx.ellipse(6 * pixel, 6 * pixel, x, y, 0, 0, 2 * Math.PI)
+      ctx.ellipse(6 * badgePixel, 6 * badgePixel, x, y, 0, 0, 2 * Math.PI)
       ctx.fill()
       ctx.shadowBlur = 0
     }
-    ctx.lineWidth = 2 * pixel
+    ctx.lineWidth = 2 * badgePixel
     ctx.strokeStyle = unsupported ? '#ff9d3f' : '#82e8fa'
-    ctx.setLineDash([5 * pixel, 3 * pixel])
+    ctx.setLineDash([5 * badgePixel, 3 * badgePixel])
     ctx.strokeRect(-x, -y, x * 2, y * 2)
     ctx.restore()
     const height = elevationMm - view.floor.elevationMm
     const magnitude = (Math.abs(height) / 1000).toFixed(1)
     const direction = height > 0 ? '↑ ' : height < 0 && magnitude !== '0.0' ? '↓ ' : ''
-    tag(ctx, { x: position.x, y: position.y - y - 9 * pixel },
+    tag(ctx, { x: position.x, y: position.y - y - 9 * badgePixel },
       unsupported ? '失去支撑' : `${direction}${magnitude} m`,
-      pixel, unsupported ? '#ffa14c' : '#15344d', unsupported ? '#352213' : '#d7faff')
+      badgePixel, unsupported ? '#ffa14c' : '#15344d', unsupported ? '#352213' : '#d7faff')
   }
   for (const prop of props) {
     if (!prop.airborne && !warnings?.has(prop.id)) continue
@@ -2956,7 +2963,7 @@ function drawSupportOverlays(ctx: Context, view: WorldViewV2, props: readonly Pr
   }
   for (const original of view.lights) {
     const light = replacements?.lights.get(original) ?? original
-    symbol(light.positionMm, light.elevationMm, 12 * pixel, 12 * pixel, 0, light.airborne, !!warnings?.has(light.id))
+    symbol(light.positionMm, light.elevationMm, 12 * badgePixel, 12 * badgePixel, 0, light.airborne, !!warnings?.has(light.id))
   }
   if (!warnings?.size) return
   for (const room of view.rooms) {
@@ -3793,6 +3800,26 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
     ctx.rect(bounds.x, bounds.y, bounds.width, bounds.height)
     ctx.clip()
 
+    const patchOutlines = view.floor.terrainDomain === 'patches' && !preview?.terrainDraft
+      ? geologyForView(source).patchOutlines(view.floor.id) : undefined
+    function* drawRelief(target: Context, field: TerrainHeightfieldV2 | undefined, analysis: TerrainAnalysis | undefined) {
+      if (!patchOutlines) {
+        yield* drawHeightfield(target, field, style, visible, pixel, analysis)
+        return
+      }
+      if (!patchOutlines.length) return
+      target.save()
+      try {
+        target.beginPath()
+        for (const patch of patchOutlines) {
+          for (const outline of patch) trace(target, outline, true)
+        }
+        target.clip('evenodd')
+        yield* drawHeightfield(target, field, style, visible, pixel, analysis)
+      } finally {
+        target.restore()
+      }
+    }
     const { terrain, rooms, props, underlay } = prepared ?? visibleSurfaces(view, visible, pixel, grid, replacements)
     const paintGrid = () => {
       if (options.showGrid ?? true) {
@@ -3813,7 +3840,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
         ctx.restore()
       }
       if (preview?.terrainDraft || options.terrainAnalysis) {
-        yield* drawHeightfield(ctx, preview?.terrainDraft ?? view.floor.heightfield, style, visible, pixel,
+        yield* drawRelief(ctx, preview?.terrainDraft ?? view.floor.heightfield,
           view.audience === 'gm' ? options.terrainAnalysis : undefined)
       }
     } else {
@@ -3881,9 +3908,9 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
       yield
       const field = preview?.terrainDraft ?? view.floor.heightfield
       const analysis = view.audience === 'gm' ? options.terrainAnalysis : undefined
-      const paintRelief = (target: Context) => drawHeightfield(target, field, style, visible, pixel, analysis)
+      const paintRelief = (target: Context) => drawRelief(target, field, analysis)
       if (motion && !preview?.terrainDraft && field && field.cols * field.rows >= 4096 && !cameraOwner) {
-        yield* motion.cache.relief.steps(ctx, [view.audience, field, style, visible, pixel, analysis], paintRelief)
+        yield* motion.cache.relief.steps(ctx, [view.audience, field, style, visible, pixel, analysis, ...(patchOutlines ? [view.floor.terrainDomain, view.terrainAreas] : [])], paintRelief)
       } else yield* paintRelief(ctx)
       yield
       const ground = motion?.ground.forView(source)
@@ -4210,7 +4237,7 @@ function* drawWorldSteps(ctx: Context, source: WorldViewV2, viewport: Viewport2D
   }
 }
 
-export interface Raster2DOptions extends Pick<Render2DOptions, 'grid' | 'showGrid' | 'transparentBackground' | 'tacticalContrast' | 'entranceOpeningId' | 'showBuildingRoofs' | 'labelMode' | 'backdropMode'> {
+export interface Raster2DOptions extends Pick<Render2DOptions, 'grid' | 'showGrid' | 'transparentBackground' | 'tacticalContrast' | 'entranceOpeningId' | 'showBuildingRoofs' | 'labelMode' | 'backdropMode' | 'surfaceTheme'> {
   boundsMm?: BoundsMm
   longEdgePx?: number
   pixelPerMeter?: number
@@ -4272,8 +4299,8 @@ export async function renderWorldView2DToCanvas(view: WorldViewV2, options: Rast
   await textures.preload(Array.from(ids, id => id === undefined ? undefined : view.assets[id]))
   // Use the full integer bitmap when one axis ends between pixels at the requested scale.
   ctx.scale(bitmapWidth / widthPx, bitmapHeight / heightPx)
-  const { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode, backdropMode } = options
-  drawWorldView(ctx, exportView, viewport, { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode, backdropMode }, textures, surfaces)
+  const { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode, backdropMode, surfaceTheme } = options
+  drawWorldView(ctx, exportView, viewport, { grid, showGrid, transparentBackground, tacticalContrast, entranceOpeningId, showBuildingRoofs, labelMode, backdropMode, surfaceTheme }, textures, surfaces)
   textures.clear()
   return canvas
 }

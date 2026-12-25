@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { filterWorldForAudience, hexCellCornersMm, isSimplePolygonMm, layoutBuildingDetails, resolveVisuals, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
+import { createBlankWorld, filterWorldForAudience, hexCellCornersMm, isSimplePolygonMm, layoutBuildingDetails, resolveVisuals, simplifyAndSmoothPolygonMm, simplifyAndSmoothPolylineMm,
   strokeFootprintMm, WorldStore } from '@sceneweave/core'
 import type { OpeningV2, PathV2, PointMm, PropV2, TerrainHeightfieldV2, WallV2, WorldDocumentV2 } from '@sceneweave/core'
 import { applyTerrainBrush, createEmptyHeightfield, encodeHeightfieldRle, localEnvironment, sampleHeightfieldMm } from '@sceneweave/terrain'
@@ -3639,5 +3639,110 @@ describe('Canvas2D prop scatter brush', () => {
     expect(onScatterProps).toHaveBeenCalledTimes(1)
     expect(onScatterProps.mock.calls[0][0].length).toBeGreaterThan(0)
     editor.dispose()
+  })
+})
+
+describe('patches floor relief clipping, raster surfaceTheme, and airborne badge zoom clamping', () => {
+  it('clips heightfield contours and hillshade to patch outlines on patches floors', () => {
+    const doc = createBlankWorld()
+    doc.floors[0].terrainDomain = 'patches'
+    const cols = 10, rows = 10
+    const samples = Array.from({ length: cols * rows }, (_, i) => (i % cols) * 1000)
+    doc.floors[0].heightfield = { originMm: { x: 0, y: 0 }, cellSizeMm: 1000, cols, rows, rleMm: encodeHeightfieldRle(samples) }
+    doc.rooms = []
+    doc.walls = []
+    doc.props = []
+    doc.paths = []
+    doc.lights = []
+    doc.notes = []
+    doc.enclosures = []
+    doc.terrainAreas = [{
+      id: 'island', floorId: doc.floors[0].id, kind: 'ground', material: 'ground-grass',
+      polygonMm: rectangle(2000, 2000, 7000, 7000), elevationMm: 0, priority: 1, visibility: 'public',
+    }]
+    const viewport = { centerMm: { x: 4500, y: 4500 }, zoomPxPerM: 40, widthPx: 400, heightPx: 400 }
+
+    const clipped = recordingContext()
+    const clipRules: (CanvasFillRule | undefined)[] = []
+    const clipSpy = vi.spyOn(clipped.ctx, 'clip').mockImplementation((...args) => {
+      clipRules.push(typeof args[0] === 'string' ? args[0] : undefined)
+    })
+    renderWorldView2D(clipped.ctx, filterWorldForAudience(doc, 'player'), viewport, { showGrid: false, transparentBackground: true })
+    expect(clipSpy).toHaveBeenCalledTimes(2) // board clip + patches evenodd clip
+    expect(clipRules).toContain('evenodd')
+
+    // Verify the evenodd clip path traces the exact painted island polygon instead of the full heightfield.
+    const moved = { ...doc, terrainAreas: [{ ...doc.terrainAreas[0], polygonMm: rectangle(0, 0, 500, 500) }] }
+    const outside = recordingContext()
+    const clippedPoints: PointMm[] = []
+    const moveTo = outside.ctx.moveTo.bind(outside.ctx)
+    const lineTo = outside.ctx.lineTo.bind(outside.ctx)
+    let recordingPatch = false
+    let currentPath: PointMm[] = []
+    vi.spyOn(outside.ctx, 'beginPath').mockImplementation(() => { currentPath = [] })
+    vi.spyOn(outside.ctx, 'moveTo').mockImplementation((x, y) => { currentPath.push({ x, y }); moveTo(x, y) })
+    vi.spyOn(outside.ctx, 'lineTo').mockImplementation((x, y) => { currentPath.push({ x, y }); lineTo(x, y) })
+    vi.spyOn(outside.ctx, 'clip').mockImplementation((...args: unknown[]) => {
+      if (args[0] === 'evenodd') {
+        recordingPatch = true
+        clippedPoints.push(...currentPath)
+      }
+    })
+    renderWorldView2D(outside.ctx, filterWorldForAudience(moved, 'player'), viewport, { showGrid: false, transparentBackground: true })
+    expect(recordingPatch).toBe(true)
+    expect(clippedPoints.length).toBeGreaterThanOrEqual(4)
+    expect(Math.max(...clippedPoints.map(p => p.x))).toBeLessThanOrEqual(500)
+    expect(Math.max(...clippedPoints.map(p => p.y))).toBeLessThanOrEqual(500)
+  })
+
+  it('forwards surfaceTheme in renderWorldView2DToCanvas so exports use cream paper instead of olive board', async () => {
+    const doc = createBlankWorld()
+    doc.floors[0].nature = undefined
+    doc.rooms = []
+    doc.walls = []
+    doc.terrainAreas = []
+    const { ctx, fills } = recordingContext()
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => ctx }) })
+    try {
+      await renderWorldView2DToCanvas(filterWorldForAudience(doc, 'player'), { pixelPerMeter: 20, showGrid: false, surfaceTheme: 'light' })
+      expect(fills.some(fill => fill.color === '#efe9d8')).toBe(true)
+      expect(fills.some(fill => fill.color === '#5b5943')).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('scales airborne altitude badges down smoothly when zoomed far out on mobile', () => {
+    const doc = createBlankWorld()
+    doc.floors[0].boundsMm = { x: 0, y: 0, width: 104000, height: 88000 }
+    doc.rooms = []
+    doc.walls = []
+    doc.props = [{
+      id: 'ferry', floorId: doc.floors[0].id, name: '浮空渡船', category: 'generic',
+      positionMm: { x: 25000, y: 26000 }, elevationMm: 14300, rotationDeg: 0,
+      sizeMm: { width: 2000, depth: 2000, height: 1500 }, layer: 'object', visibility: 'public', airborne: true,
+    }]
+    const measureBadgeFont = (zoomPxPerM: number) => {
+      const { ctx } = recordingContext()
+      let capturedFont = ''
+      const fillText = ctx.fillText.bind(ctx)
+      vi.spyOn(ctx, 'fillText').mockImplementation((text, ...rest) => {
+        if (String(text).includes('14.3')) capturedFont = ctx.font
+        return fillText(text, ...rest)
+      })
+      renderWorldView2D(ctx, filterWorldForAudience(doc, 'player'),
+        { centerMm: { x: 25000, y: 26000 }, zoomPxPerM, widthPx: 390, heightPx: 844 },
+        { showGrid: false, transparentBackground: true })
+      const match = /([\d.]+)px/.exec(capturedFont)
+      return match ? Number(match[1]) : 0
+    }
+    const desktopPx = measureBadgeFont(14)
+    const mobilePx = measureBadgeFont(3.2)
+    expect(desktopPx).toBeCloseTo(11 * 1000 / 14, 1)
+    expect(mobilePx).toBeCloseTo(11 * (1000 / 3.2) * 0.55, 1)
+    // Screen-space font size: 11px on desktop, compact 6.05px on zoomed-out mobile.
+    expect(desktopPx * 14 / 1000).toBeCloseTo(11, 1)
+    expect(mobilePx * 3.2 / 1000).toBeLessThan(7)
+    expect(mobilePx * 3.2 / 1000).toBeGreaterThanOrEqual(5.5)
   })
 })

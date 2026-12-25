@@ -98,6 +98,21 @@
   background: none;
   backdrop-filter: none;
 }
+.sw-ws-track .sw-options-track:has(> .sw-options-arrow:last-child:enabled) .sw-draw-subbar {
+  padding-inline-end: 8px;
+  scroll-padding-inline: 10px;
+  mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
+}
+.sw-ws-track .sw-options-track:has(> .sw-options-arrow:first-child:enabled) .sw-draw-subbar {
+  padding-inline-start: 8px;
+  scroll-padding-inline: 10px;
+  mask-image: linear-gradient(to left, #000 calc(100% - 18px), transparent);
+}
+.sw-ws-track .sw-options-track:has(> .sw-options-arrow:first-child:enabled):has(> .sw-options-arrow:last-child:enabled) .sw-draw-subbar {
+  padding-inline: 8px;
+  scroll-padding-inline: 10px;
+  mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 18px), transparent);
+}
 .sw-ws-track .sw-tool-choices { display: flex; margin: 0; gap: 2px; }
 .sw-ws-track .sw-tool-choices button { padding-inline: 7px; }
 .sw-district-edit { display: contents; }

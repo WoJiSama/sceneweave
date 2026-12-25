@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
-  addRoomWithSharedWalls, createBlankWorld, distancePointToSegmentMm, pointInPolygonMm, propSchema, wallLengthMm,
-  type OpeningV2, type PointMm, type PropV2, type WallV2, type WorldDocumentV2,
+  addRoomWithSharedWalls, createBlankWorld, distancePointToSegmentMm, filterSceneForAudience, pointInPolygonMm,
+  propSchema, wallLengthMm, WorldStore,
+  type OpeningV2, type PropV2, type WallV2, type WorldDocumentV2,
 } from '@sceneweave/core'
+import { collectSupportDiagnostics, createSupportEditPolicy } from '@sceneweave/terrain'
 import { propFootprint } from './prop-fill-clearance.js'
 import {
   planRoomFurnishing, ROOM_FURNISH_PURPOSES, type RoomFurnishOptions, type RoomFurnishPurpose,
@@ -335,6 +337,31 @@ describe('普通房间一键陈设', () => {
       sizeMm: { width: 8750, depth: 5750, height: 1500 },
     })
     expect(planRoomFurnishing(doc, id, options)).toMatchObject({ ok: false, reason: expect.stringContaining('已有家具') })
+  })
+
+  it.each(ROOM_FURNISH_PURPOSES)('经支撑策略批量写入$label陈设后无悬空告警，且吧台与杯盘保持正确堆叠', ({ value }) => {
+    const doc = roomDoc(rectangle(5000, 4000))
+    const result = plan(doc, value)
+    const store = new WorldStore(doc, { supportEditPolicy: createSupportEditPolicy(() => 'gm', () => false) })
+    const preview = store.previewCommand(draft => {
+      const ids = draft.addPropsBatch(result.props, { requireAll: true })
+      return ids.length === result.props.length && result.lights.every(light => !!draft.addLight(light))
+    })
+    expect('error' in preview).toBe(false)
+    if ('error' in preview) return
+    expect(store.replaceDocument(preview.doc)).toBe(true)
+    const next = store.getSnapshot()
+    expect(collectSupportDiagnostics(filterSceneForAudience(next, 'gm'))).toEqual([])
+    expect(collectSupportDiagnostics(filterSceneForAudience(next, 'player'))).toEqual([])
+    if (value === 'tavern') {
+      const counter = next.props.find(p => p.category === 'counter-kitchen')!
+      const tableware = next.props.find(p => p.category === 'tableware')!
+      expect(counter).toMatchObject({ elevationMm: 0, supportElevationMm: 0 })
+      expect(tableware).toMatchObject({
+        elevationMm: counter.sizeMm.height,
+        supportElevationMm: counter.sizeMm.height,
+      })
+    }
   })
 
   it('每种用途重放 200 个种子，布局有变化且双门通道始终畅通', () => {

@@ -57,29 +57,39 @@
 }
 .sw-viewport-2d[data-plan-quality^="ortho-"] { z-index: 1; }
 .sw-viewport-2d[data-plan-quality^="ortho-"] .sw-canvas2d { background: transparent; }
-.sw-ws-rail .sw-plan-quality { width: 8em; }
+.sw-ws-rail .sw-plan-quality { width: auto; min-width: 9.75em; max-width: 11em; }
+.sw-ws-rail .sw-ws-story:not(.sw-plan-quality) { width: 100%; min-width: 6.5em; }
 .sw-support-list { max-height: 36vh; overflow: auto; border-left: 3px solid #d99426; padding-left: 8px; }
 .sw-support-list > div { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
 .sw-support-list > div > span { flex-basis: 100%; }
-.sw-workspace .sw-support-count, .sw-support-reason {
+.sw-ws-floors .sw-support-count, .sw-support-count {
+  flex: none;
+  color: #6c4302;
+  border: 1px solid #d99426;
+  border-radius: 10px;
+  background: #fff0c3;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 8px;
+  white-space: nowrap;
+}
+.sw-ws-floors .sw-support-count:hover:enabled, .sw-support-count:hover:enabled {
+  background: #ffe6a0;
+  border-color: #c27d12;
+}
+.sw-support-reason {
   position: absolute;
   z-index: 5;
   left: 50%;
-  top: calc(var(--sw-top, 60px) + 12px);
+  top: calc(var(--sw-top, 60px) + 56px);
   transform: translateX(-50%);
-  color: #6c4302;
-  border: 1px solid #d99426;
+  pointer-events: none;
+  color: #a51919;
+  border: 1px solid #da4940;
   border-radius: 12px;
-  background: #fff0c3;
+  background: #fff3f0;
   font-size: 13px;
   padding: 6px 12px;
-}
-.sw-support-reason {
-  pointer-events: none;
-  top: calc(var(--sw-top, 60px) + 56px);
-  color: #a51919;
-  border-color: #da4940;
-  background: #fff3f0;
 }
 /* Keep the plan and its hit targets stationary until the first 3D frame.
    Size the hidden canvas for its final pane without displacing the plan. */
@@ -301,7 +311,7 @@
 .sw-drawing-actions .sw-button { padding-inline: 7px; font-size: .78rem; white-space: nowrap; }
 .sw-drawing-actions .sw-trace-peek { touch-action: none; user-select: none; }
 .sw-drawing-actions .sw-trace-peek[aria-pressed="true"] { border-color: var(--sw-gold); background: var(--sw-gold-soft); color: var(--sw-gold); }
-.sw-options-track { display: flex; max-width: 100%; min-width: 0; gap: 2px; }
+.sw-options-track { display: flex; max-width: 100%; min-width: 0; gap: 4px; }
 .sw-options-arrow {
   flex: none;
   display: grid;
@@ -705,7 +715,7 @@ input.sw-project-name:hover, input.sw-project-name:focus { border-color: var(--s
   font-size: .78rem;
 }
 .sw-hint-touch { display: none; }
-@media (pointer: coarse) {
+@media (max-width: 720px), (pointer: coarse) {
   .sw-hint-touch { display: inline; }
   .sw-hint-keys { display: none; }
 }

@@ -27,6 +27,7 @@ export interface WorkspaceFooterProps {
   labels: Pick<ComponentProps<typeof MapLabelMenu>, 'mode' | 'onMode' | 'onLocate'>
   onExpandMap: () => void
   onEditGrid: () => void
+  supportCount?: number
   hint: string
   touchHint?: string
 }
@@ -49,6 +50,8 @@ export function WorkspaceFooter(props: WorkspaceFooterProps) {
           <button type="button" className="sw-ws-button" aria-pressed={props.layersOpen} onClick={props.onToggleLayers}>
             <Layers size={14} aria-hidden="true" />图层
           </button>
+          {!!props.supportCount && props.supportCount > 0 && <button type="button" className="sw-ws-button sw-support-count"
+            title="查看悬空告警" onClick={props.onToggleLayers}>悬空告警 · {props.supportCount}</button>}
         </>}
         <div className="sw-ws-floor-list">
           {[...floors].sort((a, b) => a.index - b.index).map(floor => <button key={floor.id} type="button"

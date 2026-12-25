@@ -121,6 +121,7 @@ export default function PlayerImagePanel({ active, canShowWorld, audience, view,
       labelMode,
       entranceOpeningId: labelMode !== 'none' && entranceList.some(entry => entry.id === entranceOpeningId) ? entranceOpeningId : undefined,
       showBuildingRoofs,
+      surfaceTheme: 'light' as const,
     },
     layout: {
       frame: decoratedFrame, title: title.trim(), north, scale,
